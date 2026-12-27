@@ -539,6 +539,7 @@ setup_stage2_full_case() {
     "$DECK_DIR/usb_pull.py" \
     "$DECK_DIR/lte_decode.py" \
     "$DECK_DIR/deck_supervisor.py" \
+    "$DECK_DIR/rndis_keep.py" \
     "$DECK_DIR/launch_keep.sh"; do
     printf '#!/bin/sh\n' > "$_s2_script"
     chmod 700 "$_s2_script"
@@ -923,6 +924,157 @@ done
 LAUNCH_KEEP_CONTENT=$(cat "$REPO_ROOT/deck/launch_keep.sh")
 assert_contains "deck/launch_keep.sh exports Linux PATH" "export PATH=/usr/bin:/bin:/usr/sbin:/sbin" "$LAUNCH_KEEP_CONTENT"
 teardown_case
+
+# 11g. Symlinked rndis_keep.py is refused with DEGRADED health even when launch_keep.sh is trusted
+setup_stage2_full_case "stage2_untrusted_rndis_keep_symlink"
+rm -f "$DECK_DIR/rndis_keep.py"
+printf '#!/usr/bin/env python3\n' > "$CASE_DIR/decoy_rndis_keep.py"
+chmod 700 "$CASE_DIR/decoy_rndis_keep.py"
+ln -s "$CASE_DIR/decoy_rndis_keep.py" "$DECK_DIR/rndis_keep.py"
+S2_EDGE="$CASE_DIR/edge-core"
+mkdir -p "$S2_EDGE"
+chmod 700 "$S2_EDGE"
+S2_HEALTH="$S2_EDGE/stage2-health.state"
+
+S2_OUT=$(
+  STAGE2_NO_EXEC_LOG=1 \
+  STAGE2_WAIT_MAX_ATTEMPTS=1 \
+  STAGE2_WAIT_INTERVAL=1 \
+  EDGE_CORE_DIR="$S2_EDGE" \
+  STAGE2_HEALTH_FILE="$S2_HEALTH" \
+  STAGE2_DECK_LOG="$STATE_DIR/deck.log" \
+  DECK_BOOT_LIB="$REPO_ROOT/boot/99-deck.sh" \
+  CH="$CH" \
+  DECK_DIR="$DECK_DIR" \
+  LOG_DIR="$LOG_DIR" \
+  HOST_LOG="$HOST_LOG" \
+  PROC_MOUNTS="$PROC_MOUNTS" \
+  WIFI_SOCKETS_SRC="/data/misc/wifi/sockets" \
+  WIFI_SOCKETS_DST="$WIFI_DST" \
+  sh "$REPO_ROOT/boot/stage2-service.sh" 2>&1
+)
+wait_for_lines "$STATE_DIR/chroot.log" 5 || true
+CHROOT_LOG_CONTENT=$(cat "$STATE_DIR/chroot.log")
+HEALTH_CONTENT=$(cat "$S2_HEALTH")
+assert_contains "stage2 logs TRUST_ERR for symlinked rndis_keep.py" "REFUSED rndis_keep.py: TRUST_ERR=" "$S2_OUT"
+assert_contains "stage2 mentions symlink for rndis_keep.py" "symlink" "$S2_OUT"
+assert_not_contains "stage2 skips launch_keep.sh when rndis_keep.py is symlinked" "launch_keep.sh" "$CHROOT_LOG_CONTENT"
+assert_contains "stage2 records DEGRADED health for symlinked rndis_keep.py" "status=DEGRADED" "$HEALTH_CONTENT"
+assert_contains "stage2 health last_error names rndis_keep.py" "rndis_keep.py" "$HEALTH_CONTENT"
+teardown_case
+
+# 11h. World-writable rndis_keep.py is refused with DEGRADED health
+setup_stage2_full_case "stage2_untrusted_rndis_keep_writable"
+chmod 666 "$DECK_DIR/rndis_keep.py"
+S2_EDGE="$CASE_DIR/edge-core"
+mkdir -p "$S2_EDGE"
+chmod 700 "$S2_EDGE"
+S2_HEALTH="$S2_EDGE/stage2-health.state"
+
+S2_OUT=$(
+  STAGE2_NO_EXEC_LOG=1 \
+  STAGE2_WAIT_MAX_ATTEMPTS=1 \
+  STAGE2_WAIT_INTERVAL=1 \
+  EDGE_CORE_DIR="$S2_EDGE" \
+  STAGE2_HEALTH_FILE="$S2_HEALTH" \
+  STAGE2_DECK_LOG="$STATE_DIR/deck.log" \
+  DECK_BOOT_LIB="$REPO_ROOT/boot/99-deck.sh" \
+  CH="$CH" \
+  DECK_DIR="$DECK_DIR" \
+  LOG_DIR="$LOG_DIR" \
+  HOST_LOG="$HOST_LOG" \
+  PROC_MOUNTS="$PROC_MOUNTS" \
+  WIFI_SOCKETS_SRC="/data/misc/wifi/sockets" \
+  WIFI_SOCKETS_DST="$WIFI_DST" \
+  sh "$REPO_ROOT/boot/stage2-service.sh" 2>&1
+)
+wait_for_lines "$STATE_DIR/chroot.log" 5 || true
+CHROOT_LOG_CONTENT=$(cat "$STATE_DIR/chroot.log")
+HEALTH_CONTENT=$(cat "$S2_HEALTH")
+assert_contains "stage2 logs TRUST_ERR for writable rndis_keep.py" "REFUSED rndis_keep.py: TRUST_ERR=" "$S2_OUT"
+assert_contains "stage2 mentions group/world-writable for rndis_keep.py" "group/world-writable" "$S2_OUT"
+assert_not_contains "stage2 skips launch_keep.sh when rndis_keep.py is writable" "launch_keep.sh" "$CHROOT_LOG_CONTENT"
+assert_contains "stage2 records DEGRADED health for writable rndis_keep.py" "status=DEGRADED" "$HEALTH_CONTENT"
+assert_contains "stage2 health last_error names rndis_keep.py for writable mode" "rndis_keep.py" "$HEALTH_CONTENT"
+teardown_case
+
+# 11i. Symlinked deck.log passes DECK_KEEP_LOG=/dev/null to launch_keep.sh and logs warning
+setup_stage2_full_case "stage2_launch_keep_symlink_deck_log"
+DECOY_KEEP_LOG="$CASE_DIR/decoy_keep_log.txt"
+SYM_KEEP_LOG="$LOG_DIR/deck.log"
+printf 'KEEP_CANARY_UNTOUCHED\n' > "$DECOY_KEEP_LOG"
+chmod 600 "$DECOY_KEEP_LOG"
+rm -f "$SYM_KEEP_LOG"
+ln -s "$DECOY_KEEP_LOG" "$SYM_KEEP_LOG"
+
+S2_OUT=$(
+  STAGE2_NO_EXEC_LOG=1 \
+  STAGE2_WAIT_MAX_ATTEMPTS=1 \
+  STAGE2_WAIT_INTERVAL=1 \
+  DECK_LOG_DIR="$LOG_DIR" \
+  STAGE2_DECK_LOG="$SYM_KEEP_LOG" \
+  DECK_BOOT_LIB="$REPO_ROOT/boot/99-deck.sh" \
+  CH="$CH" \
+  DECK_DIR="$DECK_DIR" \
+  LOG_DIR="$LOG_DIR" \
+  HOST_LOG="$HOST_LOG" \
+  PROC_MOUNTS="$PROC_MOUNTS" \
+  WIFI_SOCKETS_SRC="/data/misc/wifi/sockets" \
+  WIFI_SOCKETS_DST="$WIFI_DST" \
+  sh "$REPO_ROOT/boot/stage2-service.sh" 2>&1
+)
+wait_for_lines "$STATE_DIR/chroot.log" 6 || true
+LAUNCH_KEEP_LINE=$(grep -- "/root/deck/launch_keep.sh" "$STATE_DIR/chroot.log" | head -n 1)
+assert_contains "stage2 logs untrusted deck log warning for launch_keep.sh" "launching launch_keep.sh without log file" "$S2_OUT"
+assert_contains "stage2 passes DECK_KEEP_LOG=/dev/null for symlinked deck.log" "DECK_KEEP_LOG=/dev/null" "$LAUNCH_KEEP_LINE"
+assert_eq "stage2 symlinked deck.log leaves decoy target untouched" "KEEP_CANARY_UNTOUCHED" "$(cat "$DECOY_KEEP_LOG")"
+teardown_case
+
+# 11j. Missing deck.log and log dir under permissive umask (0000, 0002) are created with 0700/0600 and stay trusted
+for _s2_umask in 0000 0002; do
+  setup_stage2_full_case "stage2_missing_deck_log_umask_${_s2_umask}"
+  rm -rf "$LOG_DIR"
+  cat > "$MOCK_BIN/pgrep" <<'EOF'
+#!/bin/sh
+exit 0
+EOF
+  chmod 755 "$MOCK_BIN/pgrep"
+
+  S2_OUT=$(
+    umask "$_s2_umask"
+    STAGE2_NO_EXEC_LOG=1 \
+    STAGE2_WAIT_MAX_ATTEMPTS=1 \
+    STAGE2_WAIT_INTERVAL=1 \
+    DECK_LOG_DIR="$LOG_DIR" \
+    STAGE2_DECK_LOG="$LOG_DIR/deck.log" \
+    DECK_BOOT_LIB="$REPO_ROOT/boot/99-deck.sh" \
+    CH="$CH" \
+    DECK_DIR="$DECK_DIR" \
+    LOG_DIR="$LOG_DIR" \
+    HOST_LOG="$HOST_LOG" \
+    PROC_MOUNTS="$PROC_MOUNTS" \
+    WIFI_SOCKETS_SRC="/data/misc/wifi/sockets" \
+    WIFI_SOCKETS_DST="$WIFI_DST" \
+    sh "$REPO_ROOT/boot/stage2-service.sh" 2>&1
+  )
+  S2_RC=$?
+  wait_for_lines "$STATE_DIR/chroot.log" 1 || true
+  LAUNCH_KEEP_LINE=$(grep -- "/root/deck/launch_keep.sh" "$STATE_DIR/chroot.log" | head -n 1)
+  LOG_DIR_MODE=$("$REAL_STAT" -c '%a' "$LOG_DIR" 2>/dev/null || printf 'MISSING')
+  LOG_FILE_MODE=$("$REAL_STAT" -c '%a' "$LOG_DIR/deck.log" 2>/dev/null || printf 'MISSING')
+
+  assert_eq "stage2 umask $_s2_umask exits 0" "0" "$S2_RC"
+  assert_eq "stage2 umask $_s2_umask creates DECK_LOG_DIR with mode 700" "700" "$LOG_DIR_MODE"
+  assert_eq "stage2 umask $_s2_umask creates STAGE2_DECK_LOG with mode 600" "600" "$LOG_FILE_MODE"
+  if verify_trusted_log "$LOG_DIR/deck.log" 0; then
+    pass "stage2 umask $_s2_umask STAGE2_DECK_LOG passes verify_trusted_log"
+  else
+    fail "stage2 umask $_s2_umask STAGE2_DECK_LOG passes verify_trusted_log" "TRUST_ERR=$TRUST_ERR"
+  fi
+  assert_contains "stage2 umask $_s2_umask invokes launch_keep.sh" "/root/deck/launch_keep.sh" "$LAUNCH_KEEP_LINE"
+  assert_not_contains "stage2 umask $_s2_umask does not pass DECK_KEEP_LOG=/dev/null" "DECK_KEEP_LOG=/dev/null" "$LAUNCH_KEEP_LINE"
+  teardown_case
+done
 
 # ==============================================================================
 # 12. boot/stage2-service.sh bootstrap, mount-order, and log trust regressions

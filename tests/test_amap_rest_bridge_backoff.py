@@ -43,7 +43,7 @@ class TestAmapRestBridgeBackoff(unittest.TestCase):
         self.assertNotIn(".sim", rb_block)
 
         # MapCore._svc must have no sim fabrication
-        svc_start = src.index("async _svc(svc, data) {")
+        svc_start = src.index("async _svc(svc, data, opts) {")
         svc_end = src.index("normalizePct(pct) {", svc_start)
         svc_block = src[svc_start:svc_end]
         self.assertNotIn(".sim", svc_block)
@@ -1171,6 +1171,1182 @@ function fireNextTimer() {
             if orig_kiosk_token is not None:
                 os.environ["DECK_KIOSK_TOKEN"] = orig_kiosk_token
             shutil.rmtree(tmpdir, ignore_errors=True)
+
+    def test_ws_lifecycle_event_parsing_auth_invalid_and_teardown(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not available")
+
+        js_test = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+const src = fs.readFileSync(process.argv[1], "utf8");
+const rbStart = src.indexOf("class RestBridge {");
+const rbEnd = src.indexOf("class HassBridge {");
+assert(rbStart > 0 && rbEnd > rbStart, "Could not locate RestBridge class");
+const restBridgeCode = src.slice(rbStart, rbEnd) + "\nmodule.exports = RestBridge;";
+
+function flushMicrotasks() {
+  return new Promise((r) => setImmediate(r))
+    .then(() => new Promise((r) => setImmediate(r)))
+    .then(() => new Promise((r) => setImmediate(r)));
+}
+
+function makeHarness(opts) {
+  opts = opts || {};
+  const store = Object.assign({
+    amap_origin: "http://ha.local:8123",
+    hassTokens: JSON.stringify({ access_token: "direct-token-1" }),
+  }, opts.store || {});
+  const localStorage = {
+    getItem: (k) => (Object.prototype.hasOwnProperty.call(store, k) ? store[k] : null),
+    setItem: (k, v) => { store[k] = String(v); },
+    removeItem: (k) => { delete store[k]; },
+  };
+
+  const listeners = {};
+  const doc = {
+    hidden: !!opts.initialHidden,
+    addEventListener: (ev, fn) => {
+      (listeners[ev] = listeners[ev] || []).push(fn);
+    },
+    removeEventListener: (ev, fn) => {
+      const list = listeners[ev];
+      if (!list) return;
+      const idx = list.indexOf(fn);
+      if (idx >= 0) list.splice(idx, 1);
+    },
+  };
+
+  let nextTimerId = 1;
+  const timers = new Map();
+  const setTimeoutMock = (fn, delay) => {
+    const id = nextTimerId++;
+    timers.set(id, { fn, delay });
+    return id;
+  };
+  const clearTimeoutMock = (id) => {
+    timers.delete(id);
+  };
+
+  const sockets = [];
+  let wsThrow = false;
+  class FakeWebSocket {
+    constructor(url) {
+      if (wsThrow) throw new Error("ws constructor blocked");
+      this.url = url;
+      this.readyState = 0;
+      this.sent = [];
+      this.closedCount = 0;
+      this.onopen = null;
+      this.onmessage = null;
+      this.onerror = null;
+      this.onclose = null;
+      sockets.push(this);
+    }
+    send(data) {
+      this.sent.push(JSON.parse(data));
+    }
+    close() {
+      this.closedCount += 1;
+      this.readyState = 3;
+    }
+  }
+
+  let fetchHandler = opts.fetchHandler || (() => Promise.resolve({
+    ok: true,
+    status: 200,
+    headers: { get: (k) => (k.toLowerCase() === "etag" ? '"etag-1"' : null) },
+    json: () => Promise.resolve([
+      { entity_id: "light.kitchen_ki1", state: "off", attributes: { brightness: 0 } },
+    ]),
+  }));
+
+  const sandbox = {
+    localStorage,
+    document: doc,
+    location: { origin: "http://127.0.0.1:8400", search: "?kiosk=1" },
+    URLSearchParams,
+    fetch: (url, init) => fetchHandler(url, init),
+    WebSocket: FakeWebSocket,
+    setTimeout: setTimeoutMock,
+    clearTimeout: clearTimeoutMock,
+    setInterval: () => { throw new Error("setInterval not allowed"); },
+    clearInterval: () => {},
+    module: { exports: null },
+  };
+
+  vm.runInNewContext(restBridgeCode, sandbox);
+  const RestBridge = sandbox.module.exports;
+
+  const connCalls = [];
+  const paintedEntities = [];
+  const dayCalls = [];
+  let chipsCalls = 0;
+  const core = {
+    states: {},
+    setBridge: () => {},
+    setConn: (label, warn) => connCalls.push({ label, warn: !!warn }),
+    setStates: (m) => { core.states = m; },
+    setDay: (on) => dayCalls.push(!!on),
+    paintEntity: (id) => paintedEntities.push(id),
+    paintChips: () => { chipsCalls += 1; },
+    L: { rooms: [], lights: [] },
+    paint: () => {},
+    toast: () => {},
+  };
+
+  return {
+    RestBridge,
+    core,
+    doc,
+    listeners,
+    timers,
+    sockets,
+    connCalls,
+    paintedEntities,
+    dayCalls,
+    getChipsCalls: () => chipsCalls,
+    setFetchHandler: (fn) => { fetchHandler = fn; },
+    setWsThrow: (v) => { wsThrow = !!v; },
+  };
+}
+
+(async () => {
+  // 1. Standard HA state_changed (m.event.data.new_state) + sun.sun + malformed JSON tolerance
+  {
+    const h = makeHarness();
+    const bridge = new h.RestBridge(h.core);
+    bridge._layoutPulled = true;
+    await flushMicrotasks();
+
+    assert.strictEqual(h.sockets.length, 1, "Direct token mode should open WebSocket");
+    const ws = h.sockets[0];
+    ws.readyState = 1;
+    ws.onopen();
+    assert.deepStrictEqual(ws.sent[0], { type: "auth", access_token: "direct-token-1" });
+
+    ws.onmessage({ data: JSON.stringify({ type: "auth_ok" }) });
+    assert.strictEqual(bridge._wsAuthed, true);
+    assert.strictEqual(ws.sent[1].type, "subscribe_events");
+    assert.strictEqual(ws.sent[1].event_type, "state_changed");
+
+    // Malformed JSON frames must not throw and must keep WS session healthy
+    assert.doesNotThrow(() => ws.onmessage({ data: "{not valid json" }));
+    assert.doesNotThrow(() => ws.onmessage({ data: "null" }));
+    assert.doesNotThrow(() => ws.onmessage({ data: "" }));
+
+    const genBefore = bridge._stateGen;
+    assert.strictEqual(bridge._etag, '"etag-1"');
+    const chipsBefore = h.getChipsCalls();
+
+    ws.onmessage({
+      data: JSON.stringify({
+        id: 1,
+        type: "event",
+        event: {
+          event_type: "state_changed",
+          data: {
+            entity_id: "light.kitchen_ki1",
+            new_state: {
+              entity_id: "light.kitchen_ki1",
+              state: "on",
+              attributes: { brightness: 180 },
+            },
+          },
+        },
+      }),
+    });
+
+    assert.strictEqual(h.core.states["light.kitchen_ki1"].state, "on");
+    assert.strictEqual(h.core.states["light.kitchen_ki1"].attributes.brightness, 180);
+    assert.strictEqual(bridge._stateGen, genBefore + 1, "_stateGen must increment");
+    assert.strictEqual(bridge._etag, null, "ETag must be invalidated");
+    assert.deepStrictEqual(h.paintedEntities, ["light.kitchen_ki1"]);
+    assert.strictEqual(h.getChipsCalls(), chipsBefore + 1, "HUD chips must repaint on light event");
+
+    // sun.sun event updates daylight state and chips
+    ws.onmessage({
+      data: JSON.stringify({
+        id: 1,
+        type: "event",
+        event: {
+          event_type: "state_changed",
+          data: {
+            entity_id: "sun.sun",
+            new_state: { entity_id: "sun.sun", state: "below_horizon", attributes: {} },
+          },
+        },
+      }),
+    });
+    assert.deepStrictEqual(h.dayCalls, [false]);
+    assert.strictEqual(h.getChipsCalls(), chipsBefore + 2);
+  }
+
+  // 2. 4+ ws.onclose events while disconnected must NOT overwrite offline/HTTP auth error with live label
+  {
+    const h = makeHarness({
+      fetchHandler: () => Promise.resolve({ ok: false, status: 502, headers: { get: () => null } }),
+    });
+    const bridge = new h.RestBridge(h.core);
+    bridge.autoTried = true;
+    await flushMicrotasks();
+    // Simulate a poll failure so bridge.connected === false and offline chip is shown
+    bridge._onPollFailure({ status: 502 });
+    assert.strictEqual(bridge.connected, false);
+    const offlineLabel = h.connCalls[h.connCalls.length - 1].label;
+    assert.ok(/offline/i.test(offlineLabel));
+
+    for (let i = 0; i < 5; i++) {
+      bridge.wsConnect();
+      const ws = h.sockets[h.sockets.length - 1];
+      ws.onclose();
+    }
+    const labels = h.connCalls.map((c) => c.label);
+    assert.ok(
+      !labels.some((l) => /live \(websocket down, polling\)/i.test(l)),
+      "Disconnected bridge must never set live (websocket down, polling), got: " + JSON.stringify(labels)
+    );
+    assert.strictEqual(h.connCalls[h.connCalls.length - 1].label, offlineLabel);
+
+    // WebSocket constructor throw while disconnected must not set live (websocket unavailable)
+    h.setWsThrow(true);
+    bridge.closeWS();
+    bridge.wsConnect();
+    assert.ok(
+      !h.connCalls.some((c) => /live \(websocket unavailable\)/i.test(c.label)),
+      "Disconnected bridge must never set live (websocket unavailable)"
+    );
+  }
+
+  // 3. auth_invalid closes socket, rejects pending callWS immediately, clears 9s timers, schedules zero reconnects
+  {
+    const h = makeHarness();
+    const bridge = new h.RestBridge(h.core);
+    bridge._layoutPulled = true;
+    await flushMicrotasks();
+
+    // Clear poll timer so we only observe WS timers
+    bridge.clearPollTimer();
+    assert.strictEqual(h.timers.size, 0);
+
+    const ws = h.sockets[0];
+    ws.readyState = 1;
+    ws.onopen();
+    // Queue a callWS before auth_ok (registers 1200ms delayed-send timer)
+    const pendingBeforeAuth = bridge.callWS("lovelace/config", { url_path: "amap-layout" });
+    assert.strictEqual(h.timers.size, 1, "Delayed callWS timer should be tracked");
+
+    ws.onmessage({ data: JSON.stringify({ type: "auth_invalid", message: "Invalid access token" }) });
+    assert.strictEqual(ws.closedCount, 1, "auth_invalid must close socket");
+    assert.strictEqual(bridge.ws, null);
+    assert.strictEqual(bridge._wsAuthFailed, true);
+    assert.strictEqual(h.timers.size, 0, "auth_invalid must cancel callWS timers and schedule zero reconnect timers");
+
+    let err = null;
+    try {
+      await pendingBeforeAuth;
+    } catch (e) {
+      err = e;
+    }
+    assert.ok(err && /Invalid access token/i.test(err.message), "Pending callWS must reject with auth_invalid message");
+    assert.ok(/auth failed/i.test(h.connCalls[h.connCalls.length - 1].label));
+
+    // Subsequent wsConnect() while _wsAuthFailed === true must be a no-op
+    const countBefore = h.sockets.length;
+    bridge.wsConnect();
+    assert.strictEqual(h.sockets.length, countBefore, "wsConnect must not retry after auth_invalid");
+  }
+
+  // 4. callWS: waits for auth_ok, flushes on auth_ok, clears 9s timer on result, rejects immediately on close
+  {
+    const h = makeHarness();
+    const bridge = new h.RestBridge(h.core);
+    bridge._layoutPulled = true;
+    await flushMicrotasks();
+    bridge.clearPollTimer();
+
+    const ws = h.sockets[0];
+    ws.readyState = 1;
+    ws.onopen();
+
+    // Call before auth_ok -> waits in _wsCallTimers, then flushes on auth_ok
+    const p1 = bridge.callWS("lovelace/config", { url_path: "amap-layout" });
+    assert.strictEqual(h.timers.size, 1, "1200ms wait timer scheduled");
+    ws.onmessage({ data: JSON.stringify({ type: "auth_ok" }) });
+    // Now flushed -> 1200ms timer cleared, 9000ms request timer active
+    assert.strictEqual(h.timers.size, 1, "9000ms request timer should be active");
+    const cmd1 = ws.sent.find((m) => m.type === "lovelace/config");
+    assert.ok(cmd1, "callWS should flush immediately on auth_ok");
+
+    // Result arrives -> resolves and clears 9000ms timer
+    ws.onmessage({ data: JSON.stringify({ id: cmd1.id, type: "result", success: true, result: { ok: 1 } }) });
+    const res1 = await p1;
+    assert.deepStrictEqual(Object.assign({}, res1), { ok: 1 });
+    assert.strictEqual(h.timers.size, 0, "Result must clear 9000ms timeout timer");
+
+    // In-flight callWS when socket closes -> rejects immediately and clears 9000ms timer
+    const p2 = bridge.callWS("lovelace/config/save", { url_path: "amap-layout" });
+    assert.strictEqual(h.timers.size, 1, "9000ms timer active for p2");
+    ws.onclose();
+    // Reconnect timer is now the only timer; 9000ms timer must be cleared
+    const activeDelays = Array.from(h.timers.values()).map((t) => t.delay);
+    assert.ok(!activeDelays.includes(9000), "9000ms timer must be cleared on socket close");
+    let closeErr = null;
+    try {
+      await p2;
+    } catch (e) {
+      closeErr = e;
+    }
+    assert.ok(closeErr && /closed/i.test(closeErr.message), "p2 must reject immediately on socket close");
+  }
+
+  // 5. applySettings closes prior socket, cancels _wsTimer, resets wsRetry, ignores late callbacks from old socket
+  {
+    const h = makeHarness();
+    const bridge = new h.RestBridge(h.core);
+    bridge._layoutPulled = true;
+    await flushMicrotasks();
+
+    const oldWs = h.sockets[0];
+    oldWs.readyState = 1;
+    oldWs.onopen();
+    oldWs.onmessage({ data: JSON.stringify({ type: "auth_ok" }) });
+
+    // Force a close to create a pending _wsTimer and non-zero wsRetry
+    oldWs.onclose();
+    assert.strictEqual(bridge.wsRetry, 1);
+    assert.ok(bridge._wsTimer !== null, "Pending _wsTimer should exist");
+
+    // Reconnect and open another socket, then call applySettings
+    bridge.wsConnect();
+    const replacedWs = h.sockets[1];
+    replacedWs.readyState = 1;
+    const savedReplacedOnClose = replacedWs.onclose;
+
+    bridge.applySettings({
+      origin: "http://ha2.local:8123",
+      token: "direct-token-2",
+      bmode: "instant",
+    });
+    assert.strictEqual(replacedWs.closedCount, 1, "applySettings must close prior socket");
+    assert.strictEqual(bridge._wsTimer, null, "applySettings must cancel pending _wsTimer");
+    assert.strictEqual(bridge.wsRetry, 0, "applySettings must reset wsRetry");
+
+    await flushMicrotasks();
+    const newWs = h.sockets[h.sockets.length - 1];
+    assert.ok(newWs !== replacedWs && newWs.url.indexOf("ha2.local:8123") >= 0);
+
+    // Late callbacks from replaced socket must be ignored and must not null bridge.ws or bump wsRetry
+    replacedWs.onclose();
+    savedReplacedOnClose();
+    replacedWs.onmessage({ data: JSON.stringify({ type: "auth_invalid" }) });
+    assert.strictEqual(bridge.ws, newWs, "Late onclose from old socket must not null new ws");
+    assert.strictEqual(bridge.wsRetry, 0, "Late onclose from old socket must not increment wsRetry");
+    assert.strictEqual(bridge._wsAuthFailed, false, "Late auth_invalid from old socket must be ignored");
+  }
+
+  // 6. document.hidden pauses WS + clears _wsTimer, visible resumes WS in direct mode (and stays off in proxy mode)
+  {
+    const h = makeHarness();
+    const bridge = new h.RestBridge(h.core);
+    bridge._layoutPulled = true;
+    await flushMicrotasks();
+
+    const ws1 = h.sockets[0];
+    ws1.readyState = 1;
+    assert.strictEqual(bridge.connected, true);
+
+    h.doc.hidden = true;
+    h.listeners.visibilitychange[0]();
+    assert.strictEqual(ws1.closedCount, 1, "Hiding document must close active WS");
+    assert.strictEqual(bridge.ws, null);
+    assert.strictEqual(bridge._wsTimer, null);
+    assert.strictEqual(h.timers.size, 0, "Hiding document must clear all poll and WS timers");
+
+    // Returning to visible reconnects WS immediately when connected === true in direct-token mode
+    h.doc.hidden = false;
+    h.listeners.visibilitychange[0]();
+    assert.strictEqual(h.sockets.length, 2, "Returning to visible must reconnect WS in direct-token mode");
+    assert.strictEqual(bridge.ws, h.sockets[1]);
+
+    // destroy() cleans up everything including visibilitychange listener
+    const ws2 = h.sockets[1];
+    bridge.destroy();
+    assert.strictEqual(ws2.closedCount, 1, "destroy() must close active WS");
+    assert.strictEqual(bridge.ws, null);
+    assert.strictEqual(h.timers.size, 0, "destroy() must clear all timers");
+    assert.strictEqual((h.listeners.visibilitychange || []).length, 0, "destroy() must remove visibilitychange listener");
+  }
+})().catch((e) => {
+  console.error(e);
+  process.exit(1);
+});
+"""
+        proc = subprocess.run(
+            [node, "-e", js_test, AMAP_JS],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(
+            proc.returncode,
+            0,
+            f"RestBridge WS lifecycle Node.js test failed:\n{proc.stdout}\n{proc.stderr}",
+        )
+
+    def test_apply_settings_resets_layout_sync_and_cancels_pending_save(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not available")
+
+        js_test = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+const src = fs.readFileSync(process.argv[1], "utf8");
+const pStart = src.indexOf("const P =");
+const mcStart = src.indexOf("class MapCore {");
+const rbStart = src.indexOf("class RestBridge {");
+const hbStart = src.indexOf("class HassBridge {");
+assert.ok(pStart >= 0 && mcStart > pStart && rbStart > mcStart && hbStart > rbStart);
+
+const code = [
+  src.slice(pStart, mcStart),
+  src.slice(rbStart, hbStart),
+  "module.exports = { DEFAULT, validateLayout, RestBridge };"
+].join("\n");
+
+function flushMicrotasks() {
+  return new Promise((resolve) => setImmediate(resolve));
+}
+
+function makeHarness() {
+  let nextTimerId = 1;
+  const timers = new Map();
+  const sockets = [];
+  const store = {
+    amap_origin: "http://ha1.local:8123",
+    hassTokens: JSON.stringify({ access_token: "tok-1" }),
+    amap_layout_at: "1700000000000",
+  };
+  const listeners = {};
+  const doc = {
+    hidden: false,
+    addEventListener: (ev, fn) => {
+      if (!listeners[ev]) listeners[ev] = [];
+      listeners[ev].push(fn);
+    },
+    removeEventListener: (ev, fn) => {
+      if (!listeners[ev]) return;
+      listeners[ev] = listeners[ev].filter((f) => f !== fn);
+    },
+  };
+
+  class FakeWebSocket {
+    constructor(url) {
+      this.url = url;
+      this.readyState = 0;
+      this.sent = [];
+      this.closedCount = 0;
+      sockets.push(this);
+    }
+    send(data) {
+      this.sent.push(JSON.parse(data));
+    }
+    close() {
+      this.closedCount += 1;
+      this.readyState = 3;
+    }
+  }
+
+  const sandbox = {
+    localStorage: {
+      getItem: (k) => (Object.prototype.hasOwnProperty.call(store, k) ? store[k] : null),
+      setItem: (k, v) => { store[k] = String(v); },
+      removeItem: (k) => { delete store[k]; },
+    },
+    location: { origin: "http://ha1.local:8123" },
+    document: doc,
+    WebSocket: FakeWebSocket,
+    fetch: () => Promise.resolve({
+      ok: true,
+      status: 200,
+      headers: { get: () => null },
+      json: () => Promise.resolve([]),
+    }),
+    setTimeout: (fn, delay) => {
+      const id = nextTimerId++;
+      timers.set(id, { fn, delay });
+      return id;
+    },
+    clearTimeout: (id) => {
+      timers.delete(id);
+    },
+    Date,
+    Math,
+    JSON,
+    Object,
+    Array,
+    Number,
+    String,
+    Boolean,
+    RegExp,
+    Promise,
+    Error,
+    parseInt,
+    encodeURIComponent,
+    module: { exports: null },
+  };
+  vm.runInNewContext(code, sandbox);
+  const { DEFAULT, RestBridge } = sandbox.module.exports;
+
+  const toasts = [];
+  const core = {
+    L: JSON.parse(JSON.stringify(DEFAULT)),
+    states: {},
+    toasts,
+    mergeEntities: () => {},
+    setBridge: () => {},
+    setConn: () => {},
+    setStates: (m) => { core.states = m; },
+    paint: () => {},
+    toast: (msg, isErr) => { toasts.push({ msg, isErr: !!isErr }); },
+  };
+
+  return { RestBridge, DEFAULT, core, store, timers, sockets };
+}
+
+(async () => {
+  // 1. Origin switch cancels armed _saveT, increments _layoutGen, resets _layoutPulled/_pullingLayout,
+  //    clears amap_layout_at, and triggers a fresh pullLayout() on reconnect.
+  {
+    const h = makeHarness();
+    const bridge = new h.RestBridge(h.core);
+    await flushMicrotasks();
+
+    // Mark initial layout as pulled and arm a pending 1200ms save
+    bridge._layoutPulled = true;
+    bridge._pullingLayout = false;
+    const genBefore = bridge._layoutGen;
+    const savePromise = bridge.saveLayout(h.core.L);
+    assert.ok(bridge._saveT !== null, "Pending _saveT must be armed");
+    assert.ok(h.store.amap_layout_at, "amap_layout_at must be stamped");
+
+    let pullCalls = 0;
+    const origPull = bridge.pullLayout.bind(bridge);
+    bridge.pullLayout = function() {
+      pullCalls += 1;
+      return origPull();
+    };
+
+    bridge.applySettings({
+      origin: "http://ha2.local:8123",
+      token: "tok-1",
+      bmode: "instant",
+    });
+
+    const saveRes = await savePromise;
+    assert.strictEqual(saveRes && saveRes.target, "superseded", "Origin switch must supersede pending save");
+    assert.strictEqual(bridge._saveT, null, "Origin switch must clear _saveT");
+    assert.strictEqual(bridge._layoutGen, genBefore + 1, "Origin switch must increment _layoutGen");
+    assert.strictEqual(bridge._layoutPulled, false, "Origin switch must reset _layoutPulled");
+    assert.strictEqual(bridge._pullingLayout, false, "Origin switch must reset _pullingLayout");
+    assert.strictEqual(h.store.amap_layout_at, undefined, "Origin switch must remove amap_layout_at");
+
+    await flushMicrotasks();
+    assert.strictEqual(pullCalls, 1, "Reconnect after origin switch must trigger a fresh pullLayout()");
+    const newWs = h.sockets[h.sockets.length - 1];
+    assert.ok(newWs.url.indexOf("ha2.local:8123") >= 0);
+    newWs.readyState = 1;
+    newWs.onopen();
+    newWs.onmessage({ data: JSON.stringify({ type: "auth_ok" }) });
+    assert.ok(
+      newWs.sent.some((m) => m.type === "lovelace/config"),
+      "New server socket must receive lovelace/config pull"
+    );
+    assert.ok(
+      !newWs.sent.some((m) => m.type === "lovelace/config/save"),
+      "Cancelled save from previous origin must never be sent to new server"
+    );
+  }
+
+  // 2. Token switch (same origin) cancels armed _saveT, increments _layoutGen, resets _layoutPulled,
+  //    preserves amap_layout_at, and triggers a fresh pullLayout().
+  {
+    const h = makeHarness();
+    const bridge = new h.RestBridge(h.core);
+    await flushMicrotasks();
+
+    bridge._layoutPulled = true;
+    const genBefore = bridge._layoutGen;
+    const savePromise = bridge.saveLayout(h.core.L);
+    const stampedAt = h.store.amap_layout_at;
+    assert.ok(bridge._saveT !== null);
+
+    let pullCalls = 0;
+    bridge.pullLayout = () => {
+      pullCalls += 1;
+      return Promise.resolve();
+    };
+
+    bridge.applySettings({
+      origin: "http://ha1.local:8123",
+      token: "tok-2",
+      bmode: "instant",
+    });
+
+    const saveRes = await savePromise;
+    assert.strictEqual(saveRes && saveRes.target, "superseded", "Token switch must supersede pending save");
+    assert.strictEqual(bridge._saveT, null, "Token switch must clear _saveT");
+    assert.strictEqual(bridge._layoutGen, genBefore + 1, "Token switch must increment _layoutGen");
+    assert.strictEqual(bridge._layoutPulled, false, "Token switch must reset _layoutPulled");
+    assert.strictEqual(h.store.amap_layout_at, stampedAt, "Token switch on same origin must preserve amap_layout_at");
+
+    await flushMicrotasks();
+    assert.strictEqual(pullCalls, 1, "Reconnect after token switch must trigger a fresh pullLayout()");
+  }
+
+  // 3. Changing only bmode or voiceUrl (same origin and token) preserves _layoutPulled, _layoutGen,
+  //    amap_layout_at, and armed _saveT.
+  {
+    const h = makeHarness();
+    const bridge = new h.RestBridge(h.core);
+    await flushMicrotasks();
+
+    bridge._layoutPulled = true;
+    const genBefore = bridge._layoutGen;
+    let settled = false;
+    const savePromise = bridge.saveLayout(h.core.L).then((r) => { settled = true; return r; });
+    const armedTimer = bridge._saveT;
+    const stampedAt = h.store.amap_layout_at;
+    assert.ok(armedTimer !== null);
+
+    let pullCalls = 0;
+    bridge.pullLayout = () => {
+      pullCalls += 1;
+      return Promise.resolve();
+    };
+
+    bridge.applySettings({
+      origin: "http://ha1.local:8123/",
+      token: "tok-1",
+      voiceUrl: "http://voice.local:9000",
+      bmode: "smooth",
+    });
+
+    await flushMicrotasks();
+    assert.strictEqual(bridge._saveT, armedTimer, "bmode/voiceUrl edit must keep _saveT armed");
+    assert.strictEqual(settled, false, "bmode/voiceUrl edit must not supersede pending save");
+    assert.strictEqual(bridge._layoutGen, genBefore, "bmode/voiceUrl edit must not increment _layoutGen");
+    assert.strictEqual(bridge._layoutPulled, true, "bmode/voiceUrl edit must keep _layoutPulled true");
+    assert.strictEqual(h.store.amap_layout_at, stampedAt, "bmode/voiceUrl edit must preserve amap_layout_at");
+    assert.strictEqual(pullCalls, 0, "bmode/voiceUrl edit must not trigger a fresh pullLayout()");
+
+    bridge.destroy();
+    const res = await savePromise;
+    assert.strictEqual(res && res.target, "superseded");
+  }
+
+  // 4. Stale in-flight pullLayout() settling after origin switch is ignored via _layoutGen
+  {
+    const h = makeHarness();
+    const bridge = new h.RestBridge(h.core);
+    await flushMicrotasks();
+
+    const origRoomId = h.core.L.rooms[0].id;
+    let resolveStalePull;
+    bridge._layoutPulled = false;
+    bridge._pullingLayout = false;
+    bridge.callWS = () => new Promise((res) => { resolveStalePull = res; });
+
+    const stalePullP = bridge.pullLayout();
+    assert.strictEqual(bridge._pullingLayout, true);
+
+    bridge.applySettings({
+      origin: "http://ha2.local:8123",
+      token: "tok-2",
+      bmode: "instant",
+    });
+
+    // Stale response from ha1 arrives after switching to ha2
+    const staleLayout = {
+      meta: { name: "Stale HA1", grid: 25, planRev: h.DEFAULT.meta.planRev },
+      rooms: [{ id: "stale_ha1", name: "Stale", p: [[0, 0], [200, 0], [200, 200], [0, 200]] }],
+      lights: [],
+    };
+    resolveStalePull({
+      views: [{ title: "internal", cards: [{ type: "markdown", content: JSON.stringify({
+        __kind: h.RestBridge.STORE_MARK,
+        at: "2026-06-01T12:00:00.000Z",
+        layout: staleLayout,
+      }) }] }],
+    });
+    await stalePullP;
+    assert.strictEqual(h.core.L.rooms[0].id, origRoomId, "Stale pullLayout from previous origin must not overwrite core.L");
+    assert.strictEqual(bridge._layoutPulled, false, "Stale pullLayout from previous origin must not mark new origin as pulled");
+  }
+})().catch((e) => {
+  console.error(e);
+  process.exit(1);
+});
+"""
+        proc = subprocess.run(
+            [node, "-e", js_test, AMAP_JS],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(
+            proc.returncode,
+            0,
+            f"RestBridge applySettings layout sync test failed:\n{proc.stdout}\n{proc.stderr}",
+        )
+
+    def test_ws_auth_completion_and_stalled_layout_pull_recovery(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not available")
+
+        js_test = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+const src = fs.readFileSync(process.argv[1], "utf8");
+const pStart = src.indexOf("const P =");
+const mcStart = src.indexOf("class MapCore {");
+const rbStart = src.indexOf("class RestBridge {");
+const hbStart = src.indexOf("class HassBridge {");
+assert.ok(pStart >= 0 && mcStart > pStart && rbStart > mcStart && hbStart > rbStart);
+
+const code = [
+  src.slice(pStart, mcStart),
+  src.slice(rbStart, hbStart),
+  "module.exports = { DEFAULT, validateLayout, RestBridge };"
+].join("\n");
+
+function flushMicrotasks() {
+  return new Promise((resolve) => setImmediate(resolve));
+}
+
+function makeLayoutCard(RestBridge, DEFAULT, roomId, roomName) {
+  const layout = {
+    meta: { name: roomName, grid: 25, planRev: DEFAULT.meta.planRev },
+    rooms: [{ id: roomId, name: roomName, p: [[0, 0], [200, 0], [200, 200], [0, 200]] }],
+    lights: [],
+  };
+  return {
+    views: [{
+      title: "internal",
+      cards: [{
+        type: "markdown",
+        content: JSON.stringify({
+          __kind: RestBridge.STORE_MARK,
+          at: "2026-06-01T12:00:00.000Z",
+          layout,
+        }),
+      }],
+    }],
+  };
+}
+
+function makeHarness(opts) {
+  const cfg = opts || {};
+  let nextTimerId = 1;
+  const timers = new Map();
+  const sockets = [];
+  const store = Object.assign({
+    amap_origin: "http://ha1.local:8123",
+    hassTokens: JSON.stringify({ access_token: "tok-direct-1" }),
+  }, cfg.store || {});
+  const listeners = {};
+  const doc = {
+    hidden: !!cfg.hidden,
+    addEventListener: (ev, fn) => {
+      if (!listeners[ev]) listeners[ev] = [];
+      listeners[ev].push(fn);
+    },
+    removeEventListener: (ev, fn) => {
+      if (!listeners[ev]) return;
+      listeners[ev] = listeners[ev].filter((f) => f !== fn);
+    },
+  };
+
+  class FakeWebSocket {
+    constructor(url) {
+      this.url = url;
+      this.readyState = 0;
+      this.sent = [];
+      this.closedCount = 0;
+      sockets.push(this);
+    }
+    send(data) {
+      this.sent.push(JSON.parse(data));
+    }
+    close() {
+      this.closedCount += 1;
+      this.readyState = 3;
+    }
+  }
+
+  let fetchCalls = 0;
+  const sandbox = {
+    localStorage: {
+      getItem: (k) => (Object.prototype.hasOwnProperty.call(store, k) ? store[k] : null),
+      setItem: (k, v) => { store[k] = String(v); },
+      removeItem: (k) => { delete store[k]; },
+    },
+    location: { origin: "http://ha1.local:8123" },
+    document: doc,
+    WebSocket: FakeWebSocket,
+    fetch: () => {
+      fetchCalls += 1;
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        headers: { get: () => '"etag-' + fetchCalls + '"' },
+        json: () => Promise.resolve([]),
+      });
+    },
+    setTimeout: (fn, delay) => {
+      const id = nextTimerId++;
+      timers.set(id, { fn, delay });
+      return id;
+    },
+    clearTimeout: (id) => {
+      timers.delete(id);
+    },
+    Date,
+    Math,
+    JSON,
+    Object,
+    Array,
+    Number,
+    String,
+    Boolean,
+    RegExp,
+    Promise,
+    Error,
+    parseInt,
+    encodeURIComponent,
+    module: { exports: null },
+  };
+  vm.runInNewContext(code, sandbox);
+  const { DEFAULT, RestBridge } = sandbox.module.exports;
+
+  const connCalls = [];
+  const paintedEntities = [];
+  let paintCalls = 0;
+  let chipsCalls = 0;
+  const core = {
+    L: JSON.parse(JSON.stringify(DEFAULT)),
+    states: {},
+    mergeEntities: () => {},
+    setBridge: () => {},
+    setConn: (label, warn) => { connCalls.push({ label, warn: !!warn }); },
+    setStates: (m) => { core.states = m; },
+    paintEntity: (id) => { paintedEntities.push(id); },
+    paintChips: () => { chipsCalls += 1; },
+    paint: () => { paintCalls += 1; },
+    toast: () => {},
+  };
+
+  function fireTimersByDelay(delay) {
+    const entries = Array.from(timers.entries()).filter(([, t]) => t.delay === delay);
+    for (const [id, t] of entries) {
+      timers.delete(id);
+      t.fn();
+    }
+    return entries.length;
+  }
+
+  return {
+    RestBridge,
+    DEFAULT,
+    core,
+    doc,
+    listeners,
+    store,
+    timers,
+    sockets,
+    connCalls,
+    paintedEntities,
+    getPaintCalls: () => paintCalls,
+    getChipsCalls: () => chipsCalls,
+    fireTimersByDelay,
+  };
+}
+
+(async () => {
+  // 1. Slow handshake (>1200ms callWS miss): auth_ok recovers pullLayout() automatically
+  {
+    const h = makeHarness();
+    const bridge = new h.RestBridge(h.core);
+    await flushMicrotasks();
+
+    assert.strictEqual(bridge.connected, true);
+    assert.strictEqual(bridge._layoutPulled, false);
+    assert.strictEqual(bridge._pullingLayout, true, "Initial connect should start pullLayout()");
+    assert.strictEqual(h.sockets.length, 1);
+
+    const ws = h.sockets[0];
+    ws.readyState = 1;
+    ws.onopen();
+
+    // Simulate slow auth handshake: 1200ms callWS wait timer expires before auth_ok arrives
+    const fired = h.fireTimersByDelay(1200);
+    assert.strictEqual(fired, 1, "1200ms callWS wait timer must fire");
+    await flushMicrotasks();
+
+    assert.strictEqual(bridge._pullingLayout, false, "Failed pullLayout must reset _pullingLayout");
+    assert.strictEqual(bridge._layoutPulled, false, "Failed pullLayout must leave _layoutPulled false");
+    assert.ok(/not connected/i.test(bridge._layoutErr || ""), "Expected websocket not connected error");
+    assert.strictEqual(
+      ws.sent.filter((m) => m.type === "lovelace/config").length,
+      0,
+      "No lovelace/config should be sent before auth completes"
+    );
+
+    // auth_ok finally arrives -> _onWsAuthed retries pullLayout() once
+    ws.onmessage({ data: JSON.stringify({ type: "auth_ok" }) });
+    const pulls = ws.sent.filter((m) => m.type === "lovelace/config");
+    assert.strictEqual(pulls.length, 1, "auth_ok must retry stalled pullLayout() once");
+    assert.strictEqual(bridge._pullingLayout, true);
+
+    ws.onmessage({
+      data: JSON.stringify({
+        id: pulls[0].id,
+        type: "result",
+        success: true,
+        result: makeLayoutCard(h.RestBridge, h.DEFAULT, "slow_room", "Slow Handshake Room"),
+      }),
+    });
+    await flushMicrotasks();
+
+    assert.strictEqual(bridge._layoutPulled, true, "Recovered pullLayout must mark _layoutPulled true");
+    assert.strictEqual(bridge._pullingLayout, false);
+    assert.strictEqual(h.core.L.rooms[0].id, "slow_room", "Recovered remote layout must be applied");
+    assert.strictEqual(h.getPaintCalls(), 1);
+  }
+
+  // 1b. Fast handshake (<1200ms): _flushWsCallTimers sends queued pullLayout once without duplicate
+  {
+    const h = makeHarness();
+    const bridge = new h.RestBridge(h.core);
+    await flushMicrotasks();
+
+    assert.strictEqual(bridge._pullingLayout, true);
+    const ws = h.sockets[0];
+    ws.readyState = 1;
+    ws.onopen();
+    ws.onmessage({ data: JSON.stringify({ type: "auth_ok" }) });
+
+    const pulls = ws.sent.filter((m) => m.type === "lovelace/config");
+    assert.strictEqual(pulls.length, 1, "Fast handshake must flush queued pullLayout without duplicating it");
+  }
+
+  // 2. Hidden boot followed by visibility resume: no wasted 1200ms churn while hidden, pulls on visible + auth
+  {
+    const h = makeHarness({ hidden: true });
+    const bridge = new h.RestBridge(h.core);
+    await flushMicrotasks();
+
+    assert.strictEqual(bridge.connected, true, "REST connect succeeds while hidden");
+    assert.strictEqual(h.sockets.length, 0, "wsConnect must exit early while document.hidden is true");
+    assert.strictEqual(bridge._pullingLayout, false, "pullLayout must exit early while document.hidden is true");
+    assert.strictEqual(bridge._layoutPulled, false);
+    assert.strictEqual(bridge._layoutErr, undefined, "Hidden boot must not record spurious _layoutErr");
+    assert.strictEqual(h.timers.size, 0, "Hidden boot must not arm 1200ms callWS or poll timers");
+
+    // Tab becomes visible -> _onVis reconnects WS and polls (recovered = false)
+    h.doc.hidden = false;
+    h.listeners.visibilitychange[0]();
+    await flushMicrotasks();
+
+    assert.strictEqual(h.sockets.length, 1, "Visibility resume must open WebSocket");
+    const ws = h.sockets[0];
+    ws.readyState = 1;
+    ws.onopen();
+    ws.onmessage({ data: JSON.stringify({ type: "auth_ok" }) });
+
+    const pulls = ws.sent.filter((m) => m.type === "lovelace/config");
+    assert.strictEqual(pulls.length, 1, "Visibility resume auth_ok must trigger pullLayout()");
+
+    ws.onmessage({
+      data: JSON.stringify({
+        id: pulls[0].id,
+        type: "result",
+        success: true,
+        result: makeLayoutCard(h.RestBridge, h.DEFAULT, "vis_room", "Visibility Resume Room"),
+      }),
+    });
+    await flushMicrotasks();
+
+    assert.strictEqual(bridge._layoutPulled, true);
+    assert.strictEqual(h.core.L.rooms[0].id, "vis_room");
+  }
+
+  // 3. Transient pullLayout failure retried on subsequent healthy poll while authenticated;
+  //    auth_invalid stops retries
+  {
+    const h = makeHarness();
+    const bridge = new h.RestBridge(h.core);
+    await flushMicrotasks();
+
+    const ws = h.sockets[0];
+    ws.readyState = 1;
+    ws.onopen();
+    ws.onmessage({ data: JSON.stringify({ type: "auth_ok" }) });
+
+    const firstPull = ws.sent.find((m) => m.type === "lovelace/config");
+    assert.ok(firstPull);
+
+    // Simulate transient HA error on lovelace/config
+    ws.onmessage({
+      data: JSON.stringify({
+        id: firstPull.id,
+        type: "result",
+        success: false,
+        error: { message: "transient lovelace error" },
+      }),
+    });
+    await flushMicrotasks();
+
+    assert.strictEqual(bridge._layoutPulled, false);
+    assert.strictEqual(bridge._pullingLayout, false);
+
+    // Routine healthy poll (wasConnected === true -> recovered === false) while WS is open & authed
+    await bridge.poll();
+    const pullsAfterPoll = ws.sent.filter((m) => m.type === "lovelace/config");
+    assert.strictEqual(pullsAfterPoll.length, 2, "Healthy poll while WS authenticated must retry pullLayout()");
+
+    ws.onmessage({
+      data: JSON.stringify({
+        id: pullsAfterPoll[1].id,
+        type: "result",
+        success: true,
+        result: makeLayoutCard(h.RestBridge, h.DEFAULT, "poll_room", "Poll Retry Room"),
+      }),
+    });
+    await flushMicrotasks();
+
+    assert.strictEqual(bridge._layoutPulled, true);
+    assert.strictEqual(h.core.L.rooms[0].id, "poll_room");
+
+    // Further polls after _layoutPulled === true must NOT re-pull
+    await bridge.poll();
+    assert.strictEqual(
+      ws.sent.filter((m) => m.type === "lovelace/config").length,
+      2,
+      "Completed layout pull must not be re-triggered on later polls"
+    );
+
+    // Guard check: pullLayout() must return early when _wsAuthFailed is true
+    bridge._layoutPulled = false;
+    bridge._wsAuthFailed = true;
+    await bridge.pullLayout();
+    assert.strictEqual(bridge._pullingLayout, false, "pullLayout must return early when _wsAuthFailed is true");
+    assert.strictEqual(
+      ws.sent.filter((m) => m.type === "lovelace/config").length,
+      2,
+      "pullLayout must not send lovelace/config when _wsAuthFailed is true"
+    );
+  }
+
+  // 4. auth_not_required parity: subscribes to state_changed, clears degraded live chip,
+  //    resets wsRetry, flushes queued callWS, triggers pullLayout(), and receives live events
+  {
+    const h = makeHarness();
+    const bridge = new h.RestBridge(h.core);
+    await flushMicrotasks();
+
+    const ws1 = h.sockets[0];
+    ws1.readyState = 1;
+    ws1.onopen();
+    // Expire initial 1200ms pullLayout timer so _pullingLayout resets to false
+    h.fireTimersByDelay(1200);
+    await flushMicrotasks();
+    assert.strictEqual(bridge._pullingLayout, false);
+    assert.strictEqual(bridge._layoutPulled, false);
+
+    // Simulate prior WS drop leaving degraded chip and non-zero wsRetry
+    bridge.wsRetry = 4;
+    h.core.setConn("live (websocket down, polling)", true);
+    assert.strictEqual(h.connCalls[h.connCalls.length - 1].warn, true);
+
+    // Queue an explicit callWS before auth_not_required to verify timer flush too
+    const extraCallP = bridge.callWS("ping", {});
+    ws1.onmessage({ data: JSON.stringify({ type: "auth_not_required" }) });
+
+    assert.strictEqual(bridge.wsRetry, 0, "auth_not_required must reset wsRetry");
+    assert.strictEqual(bridge._wsAuthed, true, "auth_not_required must set _wsAuthed");
+    assert.strictEqual(bridge._wsAuthFailed, false);
+
+    const subFrame = ws1.sent.find((m) => m.type === "subscribe_events" && m.event_type === "state_changed");
+    assert.ok(subFrame, "auth_not_required must subscribe to state_changed events");
+
+    const lastConn = h.connCalls[h.connCalls.length - 1];
+    assert.strictEqual(lastConn.label, "live", "auth_not_required must restore live chip");
+    assert.strictEqual(lastConn.warn, false, "auth_not_required must clear degraded warning flag");
+
+    const pingFrame = ws1.sent.find((m) => m.type === "ping");
+    assert.ok(pingFrame, "auth_not_required must flush queued _wsCallTimers");
+    ws1.onmessage({ data: JSON.stringify({ id: pingFrame.id, type: "result", success: true, result: "pong" }) });
+    assert.strictEqual(await extraCallP, "pong");
+
+    const pullFrame = ws1.sent.find((m) => m.type === "lovelace/config");
+    assert.ok(pullFrame, "auth_not_required must trigger stalled pullLayout()");
+    ws1.onmessage({
+      data: JSON.stringify({
+        id: pullFrame.id,
+        type: "result",
+        success: true,
+        result: makeLayoutCard(h.RestBridge, h.DEFAULT, "noauth_room", "No-Auth Room"),
+      }),
+    });
+    await flushMicrotasks();
+    assert.strictEqual(bridge._layoutPulled, true);
+    assert.strictEqual(h.core.L.rooms[0].id, "noauth_room");
+
+    // Verify state_changed events work under auth_not_required session
+    const chipsBefore = h.getChipsCalls();
+    ws1.onmessage({
+      data: JSON.stringify({
+        id: 1,
+        type: "event",
+        event: {
+          event_type: "state_changed",
+          data: {
+            entity_id: "light.hall_h1",
+            new_state: { entity_id: "light.hall_h1", state: "on", attributes: { brightness: 200 } },
+          },
+        },
+      }),
+    });
+    assert.strictEqual(h.core.states["light.hall_h1"].state, "on");
+    assert.deepStrictEqual(h.paintedEntities, ["light.hall_h1"]);
+    assert.strictEqual(h.getChipsCalls(), chipsBefore + 1);
+  }
+})().catch((e) => {
+  console.error(e);
+  process.exit(1);
+});
+"""
+        proc = subprocess.run(
+            [node, "-e", js_test, AMAP_JS],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(
+            proc.returncode,
+            0,
+            f"RestBridge WS auth completion and layout recovery test failed:\n{proc.stdout}\n{proc.stderr}",
+        )
 
 
 if __name__ == "__main__":

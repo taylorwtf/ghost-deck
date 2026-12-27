@@ -428,6 +428,159 @@ class TestRadiotapAndDot11Parser(unittest.TestCase):
         self.assertEqual(flushed["bssids"]["aa:bb:cc:dd:ee:01"]["count"], 1)
         self.assertEqual(flushed["bssids"]["aa:bb:cc:dd:ee:01"]["rssi_mean_dbm"], -50.0)
 
+    def test_radiotap_sentinel_rssi_and_noise_discarded_and_boundaries_accepted(self) -> None:
+        # Driver sentinels (0, -128, +127) and out-of-range RSSI (-121) become None;
+        # valid frames remain parseable with snr_db=None so frame counts stay accurate.
+        for bad_sig in (0, -128, 127, -121):
+            pkt = _build_beacon_frame(signal_dbm=bad_sig, noise_dbm=-95)
+            rt = wmp.parse_radiotap_header(pkt)
+            self.assertIsNotNone(rt)
+            assert rt is not None
+            self.assertIsNone(rt.signal_dbm)
+            self.assertEqual(rt.noise_dbm, -95)
+            frame = wmp.parse_radiotap_frame(pkt, ts=1.0)
+            self.assertIsNotNone(frame)
+            assert frame is not None
+            self.assertIsNone(frame.signal_dbm)
+            self.assertEqual(frame.noise_dbm, -95)
+            self.assertIsNone(frame.snr_db)
+
+        for bad_noise in (0, -128, 127):
+            pkt = _build_beacon_frame(signal_dbm=-55, noise_dbm=bad_noise)
+            rt = wmp.parse_radiotap_header(pkt)
+            self.assertIsNotNone(rt)
+            assert rt is not None
+            self.assertEqual(rt.signal_dbm, -55)
+            self.assertIsNone(rt.noise_dbm)
+            frame = wmp.parse_radiotap_frame(pkt, ts=1.0)
+            self.assertIsNotNone(frame)
+            assert frame is not None
+            self.assertEqual(frame.signal_dbm, -55)
+            self.assertIsNone(frame.noise_dbm)
+            self.assertIsNone(frame.snr_db)
+
+        # Valid boundary values: RSSI in [-120, -1], noise in [-127, -1]
+        for valid_sig, valid_noise in ((-120, -127), (-1, -1), (-120, -1), (-1, -127)):
+            pkt = _build_beacon_frame(signal_dbm=valid_sig, noise_dbm=valid_noise)
+            frame = wmp.parse_radiotap_frame(pkt, ts=1.0)
+            self.assertIsNotNone(frame)
+            assert frame is not None
+            self.assertEqual(frame.signal_dbm, valid_sig)
+            self.assertEqual(frame.noise_dbm, valid_noise)
+            self.assertEqual(frame.snr_db, valid_sig - valid_noise)
+
+    def test_rssi_bin_aggregator_rejects_out_of_range_signal_and_noise_directly(self) -> None:
+        agg = wmp.RssiBinAggregator(bin_ms=100)
+        base = wmp.parse_radiotap_frame(
+            _build_beacon_frame(bssid="aa:bb:cc:dd:ee:01", signal_dbm=-60, noise_dbm=-95),
+            ts=20.01,
+        )
+        assert base is not None
+        self.assertIsNone(agg.add_frame(base))
+
+        # Direct callers passing sentinel signal/noise values must not poison bin stats
+        for idx, (sig, noise) in enumerate(((0, 0), (-128, -128), (127, 127), (-121, -90))):
+            bad_frame = wmp.RadiotapFrame(
+                **{
+                    **base.__dict__,
+                    "ts": 20.02 + idx * 0.01,
+                    "signal_dbm": sig,
+                    "noise_dbm": noise,
+                    "snr_db": None,
+                }
+            )
+            self.assertIsNone(agg.add_frame(bad_frame))
+
+        # Valid boundary values are accepted
+        boundary_frame = wmp.RadiotapFrame(
+            **{
+                **base.__dict__,
+                "ts": 20.07,
+                "signal_dbm": -120,
+                "noise_dbm": -127,
+                "snr_db": 7,
+            }
+        )
+        self.assertIsNone(agg.add_frame(boundary_frame))
+
+        flushed = agg.flush()
+        self.assertIsNotNone(flushed)
+        assert flushed is not None
+        bssid_stats = flushed["bssids"]["aa:bb:cc:dd:ee:01"]
+        self.assertEqual(bssid_stats["count"], 6)
+        # Valid RSSI samples: -60 and -120 -> mean -90.0
+        self.assertEqual(bssid_stats["rssi_mean_dbm"], -90.0)
+        self.assertEqual(bssid_stats["rssi_min_dbm"], -120)
+        self.assertEqual(bssid_stats["rssi_max_dbm"], -60)
+        # Valid noise samples: -95, -90, -127 -> mean -104.0
+        self.assertEqual(bssid_stats["noise_mean_dbm"], -104.0)
+
+        # Bin with only sentinel signal/noise leaves stats as None
+        agg_only_bad = wmp.RssiBinAggregator(bin_ms=100)
+        for idx, bad_val in enumerate((0, -128, 127)):
+            pkt = _build_beacon_frame(
+                bssid="aa:bb:cc:dd:ee:02",
+                signal_dbm=bad_val,
+                noise_dbm=bad_val,
+            )
+            parsed = wmp.parse_radiotap_frame(pkt, ts=30.01 + idx * 0.01)
+            self.assertIsNotNone(parsed)
+            assert parsed is not None
+            agg_only_bad.add_frame(parsed)
+        only_bad_bin = agg_only_bad.flush()
+        self.assertIsNotNone(only_bad_bin)
+        assert only_bad_bin is not None
+        stats = only_bad_bin["bssids"]["aa:bb:cc:dd:ee:02"]
+        self.assertEqual(stats["count"], 3)
+        self.assertIsNone(stats["rssi_mean_dbm"])
+        self.assertIsNone(stats["rssi_min_dbm"])
+        self.assertIsNone(stats["rssi_max_dbm"])
+        self.assertIsNone(stats["noise_mean_dbm"])
+
+    def test_dot11_rejects_reserved_ext_type_and_truncated_mac_headers(self) -> None:
+        rt = _build_radiotap(present_words=[1 << 5], fields=struct.pack("<b", -65))
+
+        # Reserved frame_type == 3 (ext) must be rejected regardless of length
+        ext_fc = (3 << 2) | (0 << 4)
+        self.assertIsNone(wmp.parse_dot11_header(struct.pack("<H", ext_fc)))
+        self.assertIsNone(wmp.parse_dot11_header(struct.pack("<H", ext_fc) + b"\x00" * 22))
+        self.assertIsNone(wmp.parse_radiotap_frame(rt + struct.pack("<H", ext_fc) + b"\x00" * 22, ts=1.0))
+
+        # Control CTS (12) and ACK (13) require >= 10 bytes
+        for subtype in (12, 13):
+            ctrl_fc = (1 << 2) | (subtype << 4)
+            self.assertIsNone(wmp.parse_dot11_header(struct.pack("<H", ctrl_fc)))
+            self.assertIsNone(wmp.parse_dot11_header(struct.pack("<H", ctrl_fc) + b"\x00" * 7))  # 9 bytes
+            valid = wmp.parse_dot11_header(
+                struct.pack("<HH", ctrl_fc, 0) + _mac_bytes("aa:aa:aa:aa:aa:aa")
+            )
+            self.assertIsNotNone(valid)
+
+        # Other Control frames (e.g. RTS=11, PS-Poll=10) require >= 16 bytes
+        for subtype in (10, 11):
+            ctrl_fc = (1 << 2) | (subtype << 4)
+            self.assertIsNone(wmp.parse_dot11_header(struct.pack("<H", ctrl_fc) + b"\x00" * 8))   # 10 bytes
+            self.assertIsNone(wmp.parse_dot11_header(struct.pack("<H", ctrl_fc) + b"\x00" * 13))  # 15 bytes
+            valid = wmp.parse_dot11_header(
+                struct.pack("<HH", ctrl_fc, 0)
+                + _mac_bytes("aa:aa:aa:aa:aa:aa")
+                + _mac_bytes("bb:bb:bb:bb:bb:bb")
+            )
+            self.assertIsNotNone(valid)
+
+        # Management (type=0) and Data (type=2) require >= 22 bytes
+        for ftype, subtype in ((0, 8), (2, 0)):
+            fc = (ftype << 2) | (subtype << 4)
+            self.assertIsNone(wmp.parse_dot11_header(struct.pack("<H", fc)))
+            self.assertIsNone(wmp.parse_dot11_header(struct.pack("<H", fc) + b"\x00" * 19))  # 21 bytes
+            valid_22 = wmp.parse_dot11_header(
+                struct.pack("<HH", fc, 0)
+                + _mac_bytes("ff:ff:ff:ff:ff:ff")
+                + _mac_bytes("11:22:33:44:55:66")
+                + _mac_bytes("aa:bb:cc:dd:ee:ff")
+            )
+            self.assertIsNotNone(valid_22)
+
 
 class TestConModeLifecycleAndStandby(unittest.TestCase):
     def setUp(self) -> None:
@@ -436,6 +589,10 @@ class TestConModeLifecycleAndStandby(unittest.TestCase):
         self.lockfile = os.path.join(self.tmpdir, "probe.lock")
         self.state_file = os.path.join(self.tmpdir, "con_mode_state.json")
         self.jsonl_file = os.path.join(self.tmpdir, "capture.jsonl")
+        self.sys_net_dir = os.path.join(self.tmpdir, "sys_class_net")
+        os.makedirs(os.path.join(self.sys_net_dir, "wlan0"), exist_ok=True)
+        with open(os.path.join(self.sys_net_dir, "wlan0", "type"), "w", encoding="utf-8") as fh:
+            fh.write("1\n")
         self.usb_state = os.path.join(self.tmpdir, "usb_state")
         self.usb_functions = os.path.join(self.tmpdir, "usb_functions")
         with open(self.usb_state, "w", encoding="utf-8") as fh:
@@ -456,6 +613,9 @@ class TestConModeLifecycleAndStandby(unittest.TestCase):
             "usb_state_path": self.usb_state,
             "usb_functions_path": self.usb_functions,
             "command_runner": self._ok_runner,
+            "sys_net_dir": self.sys_net_dir,
+            "sta_settle_timeout_s": 0.1,
+            "sta_settle_poll_s": 0.005,
         }
 
     def tearDown(self) -> None:
@@ -657,6 +817,9 @@ class TestConModeLifecycleAndStandby(unittest.TestCase):
             f"    jsonl_path={self.jsonl_file!r},\n"
             f"    usb_state_path={self.usb_state!r},\n"
             f"    usb_functions_path={self.usb_functions!r},\n"
+            f"    sys_net_dir={self.sys_net_dir!r},\n"
+            "    sta_settle_timeout_s=0.1,\n"
+            "    sta_settle_poll_s=0.005,\n"
             "    env={},\n"
             "    command_runner=ok_runner,\n"
             "    packet_source=SlowSrc(),\n"
@@ -913,6 +1076,10 @@ class TestRawPacketSourceAndHardening(unittest.TestCase):
         self.jsonl_file = os.path.join(self.tmpdir, "capture.jsonl")
         self.sys_net_dir = os.path.join(self.tmpdir, "sys_class_net")
         os.makedirs(self.sys_net_dir, exist_ok=True)
+        self.sta_sys_net_dir = os.path.join(self.tmpdir, "sta_sys_class_net")
+        os.makedirs(os.path.join(self.sta_sys_net_dir, "wlan0"), exist_ok=True)
+        with open(os.path.join(self.sta_sys_net_dir, "wlan0", "type"), "w", encoding="utf-8") as fh:
+            fh.write("1\n")
         self.usb_state = os.path.join(self.tmpdir, "usb_state")
         self.usb_functions = os.path.join(self.tmpdir, "usb_functions")
         with open(self.usb_state, "w", encoding="utf-8") as fh:
@@ -933,6 +1100,9 @@ class TestRawPacketSourceAndHardening(unittest.TestCase):
             "usb_state_path": self.usb_state,
             "usb_functions_path": self.usb_functions,
             "command_runner": self._ok_runner,
+            "sys_net_dir": self.sta_sys_net_dir,
+            "sta_settle_timeout_s": 0.1,
+            "sta_settle_poll_s": 0.005,
         }
 
     def tearDown(self) -> None:
@@ -1096,21 +1266,57 @@ class TestRawPacketSourceAndHardening(unittest.TestCase):
         fake_sock = mock.MagicMock()
         src._sock = fake_sock
 
-        # InterruptedError on select and BlockingIOError/InterruptedError on recv return None
+        # InterruptedError on select and BlockingIOError/InterruptedError on recvfrom return None
         with mock.patch.object(wmp.select, "select", side_effect=InterruptedError):
             self.assertIsNone(src.recv(0.01))
 
         with mock.patch.object(wmp.select, "select", return_value=([fake_sock], [], [])):
-            fake_sock.recv.side_effect = BlockingIOError
+            fake_sock.recvfrom.side_effect = BlockingIOError
             self.assertIsNone(src.recv(0.01))
-            fake_sock.recv.side_effect = InterruptedError
+            fake_sock.recvfrom.side_effect = InterruptedError
             self.assertIsNone(src.recv(0.01))
 
             for err_no in (errno.ENETDOWN, errno.ENXIO):
-                fake_sock.recv.side_effect = OSError(err_no, os.strerror(err_no))
+                fake_sock.recvfrom.side_effect = OSError(err_no, os.strerror(err_no))
                 with self.assertRaises(OSError) as ctx:
                     src.recv(0.01)
                 self.assertEqual(ctx.exception.errno, err_no)
+
+    def test_raw_packet_source_recv_verifies_radiotap_hatype(self) -> None:
+        src = wmp.RawPacketSource(iface="wlan0")
+        fake_sock = mock.MagicMock()
+        src._sock = fake_sock
+        pkt = _build_beacon_frame()
+
+        with mock.patch.object(wmp.select, "select", return_value=([fake_sock], [], [])):
+            # Accepts ARPHRD_IEEE80211_RADIOTAP (803)
+            fake_sock.recvfrom.return_value = (
+                pkt,
+                ("wlan0", 0x0003, 0, wmp.ARPHRD_IEEE80211_RADIOTAP, b""),
+            )
+            res = src.recv(0.01)
+            self.assertIsNotNone(res)
+            assert res is not None
+            ts, data = res
+            self.assertIsInstance(ts, float)
+            self.assertEqual(data, pkt)
+
+            # Rejects non-radiotap hardware types (e.g., ARPHRD_ETHER=1, ARPHRD_IEEE80211=801)
+            for bad_hatype in (1, 801, 0):
+                fake_sock.recvfrom.return_value = (
+                    pkt,
+                    ("wlan0", 0x0003, 0, bad_hatype, b""),
+                )
+                self.assertIsNone(src.recv(0.01))
+
+            # Rejects truncated addr tuple and empty payloads
+            fake_sock.recvfrom.return_value = (pkt, ("wlan0", 0x0003, 0))
+            self.assertIsNone(src.recv(0.01))
+            fake_sock.recvfrom.return_value = (
+                b"",
+                ("wlan0", 0x0003, 0, wmp.ARPHRD_IEEE80211_RADIOTAP, b""),
+            )
+            self.assertIsNone(src.recv(0.01))
 
     def test_run_capture_handles_enetdown_and_enxio_during_recv(self) -> None:
         for err_no in (errno.ENETDOWN, errno.ENXIO):
@@ -1417,6 +1623,419 @@ class TestRawPacketSourceAndHardening(unittest.TestCase):
         self.assertEqual(res_both["reason"], wmp.REASON_RAW_SOCKET_UNAVAILABLE)
         self.assertEqual(res_both["restore"]["error"], "iface_up_failed:rc=2")
 
+    def test_run_capture_and_main_entry_rollback_failure_and_success(self) -> None:
+        # 1. Persistent entry rollback failure: readback mismatch + rollback write/link failure
+        #    must keep STATUS_STANDBY, REASON_CON_MODE_UNAVAILABLE, breadcrumb on disk,
+        #    populated restore.error, and exit code 1 from main().
+        self._write_sysfs("2\n")
+        if os.path.exists(self.state_file):
+            os.unlink(self.state_file)
+        jsonl_fail = os.path.join(self.tmpdir, "entry_rollback_fail.jsonl")
+
+        def fail_rollback_write(path: str, val: int) -> str | None:
+            if val == wmp.CON_MODE_MONITOR:
+                # Simulate driver ignoring write of 4 so readback sees 2
+                return None
+            return "os_error:5"
+
+        with (
+            mock.patch.object(wmp, "_write_con_mode_value", side_effect=fail_rollback_write),
+            mock.patch.object(
+                wmp,
+                "bring_interface_up",
+                return_value=(False, "iface_up_failed:rc=1"),
+            ),
+        ):
+            res_fail = wmp.run_capture(
+                allow_monitor_mode=True,
+                duration_s=0.05,
+                con_mode_path=self.con_mode,
+                lockfile=self.lockfile,
+                state_file=self.state_file,
+                jsonl_path=jsonl_fail,
+                packet_source=_FakePacketSource([]),
+                poll_timeout_s=0.01,
+                **self._safe_kwargs(),
+            )
+        self.assertEqual(res_fail["status"], wmp.STATUS_STANDBY)
+        self.assertEqual(res_fail["reason"], wmp.REASON_CON_MODE_UNAVAILABLE)
+        self.assertIn("readback_mismatch", res_fail["detail"])
+        self.assertFalse(res_fail["restore"]["restored"])
+        self.assertEqual(res_fail["restore"]["target"], 2)
+        self.assertEqual(res_fail["restore"]["error"], "os_error:5")
+        self.assertEqual(self._read_sysfs(), "2")
+        self.assertTrue(os.path.exists(self.state_file))
+
+        # Verify main() surfaces restore.error and exits 1
+        self._write_sysfs("2\n")
+        if os.path.exists(self.state_file):
+            os.unlink(self.state_file)
+        main_fail_jsonl = os.path.join(self.tmpdir, "main_entry_rollback_fail.jsonl")
+        stdout_fail = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, {}, clear=True),
+            mock.patch.object(wmp, "default_command_runner", self._ok_runner),
+            mock.patch.object(wmp, "_write_con_mode_value", side_effect=fail_rollback_write),
+            mock.patch.object(
+                wmp,
+                "bring_interface_up",
+                return_value=(False, "iface_up_failed:rc=1"),
+            ),
+            mock.patch.object(wmp, "DEFAULT_STA_SETTLE_TIMEOUT_S", 0.02),
+            mock.patch.object(wmp, "DEFAULT_STA_SETTLE_POLL_S", 0.005),
+            mock.patch("sys.stdout", stdout_fail),
+        ):
+            rc_fail = wmp.main(
+                [
+                    "--allow-monitor-mode",
+                    "--duration-s",
+                    "0.05",
+                    "--con-mode-path",
+                    self.con_mode,
+                    "--usb-state-path",
+                    self.usb_state,
+                    "--usb-functions-path",
+                    self.usb_functions,
+                    "--lockfile",
+                    self.lockfile,
+                    "--state-file",
+                    self.state_file,
+                    "--jsonl",
+                    main_fail_jsonl,
+                    "--json",
+                ]
+            )
+        self.assertEqual(rc_fail, 1)
+        emitted_fail = json.loads(stdout_fail.getvalue())
+        self.assertEqual(emitted_fail["status"], wmp.STATUS_STANDBY)
+        self.assertEqual(emitted_fail["reason"], wmp.REASON_CON_MODE_UNAVAILABLE)
+        self.assertEqual(emitted_fail["restore"]["error"], "os_error:5")
+        self.assertTrue(os.path.exists(self.state_file))
+
+        # 2. Transient entry rollback failure that succeeds on finally retry:
+        #    run_capture() retries restore, clears breadcrumb, and main() exits 0.
+        self._write_sysfs("2\n")
+        if os.path.exists(self.state_file):
+            os.unlink(self.state_file)
+        rollback_attempts = {"n": 0}
+
+        def transient_rollback_write(path: str, val: int) -> str | None:
+            if val == wmp.CON_MODE_MONITOR:
+                return None
+            rollback_attempts["n"] += 1
+            if rollback_attempts["n"] == 1:
+                return "os_error:5"
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(f"{val}\n")
+            return None
+
+        jsonl_transient = os.path.join(self.tmpdir, "entry_rollback_transient.jsonl")
+        with (
+            mock.patch.object(wmp, "_write_con_mode_value", side_effect=transient_rollback_write),
+            mock.patch.object(wmp, "bring_interface_up", return_value=(True, None)),
+        ):
+            res_transient = wmp.run_capture(
+                allow_monitor_mode=True,
+                duration_s=0.05,
+                con_mode_path=self.con_mode,
+                lockfile=self.lockfile,
+                state_file=self.state_file,
+                jsonl_path=jsonl_transient,
+                packet_source=_FakePacketSource([]),
+                poll_timeout_s=0.01,
+                **self._safe_kwargs(),
+            )
+        self.assertEqual(rollback_attempts["n"], 2)
+        self.assertEqual(res_transient["status"], wmp.STATUS_STANDBY)
+        self.assertEqual(res_transient["reason"], wmp.REASON_CON_MODE_UNAVAILABLE)
+        self.assertTrue(res_transient["restore"]["restored"])
+        self.assertIsNone(res_transient["restore"]["error"])
+        self.assertFalse(os.path.exists(self.state_file))
+
+        # 3. Successful inline entry rollback: run_capture() reports STATUS_STANDBY +
+        #    restore.error=None, clears breadcrumb, and main() exits 0.
+        self._write_sysfs("0\n")
+        if os.path.exists(self.state_file):
+            os.unlink(self.state_file)
+
+        def ok_rollback_write(path: str, val: int) -> str | None:
+            if val != wmp.CON_MODE_MONITOR:
+                with open(path, "w", encoding="utf-8") as fh:
+                    fh.write(f"{val}\n")
+            return None
+
+        main_ok_jsonl = os.path.join(self.tmpdir, "main_entry_rollback_ok.jsonl")
+        stdout_ok = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, {}, clear=True),
+            mock.patch.object(wmp, "default_command_runner", self._ok_runner),
+            mock.patch.object(wmp, "_write_con_mode_value", side_effect=ok_rollback_write),
+            mock.patch.object(wmp, "bring_interface_up", return_value=(True, None)),
+            mock.patch.object(wmp, "DEFAULT_STA_SETTLE_TIMEOUT_S", 0.02),
+            mock.patch.object(wmp, "DEFAULT_STA_SETTLE_POLL_S", 0.005),
+            mock.patch("sys.stdout", stdout_ok),
+        ):
+            rc_ok = wmp.main(
+                [
+                    "--allow-monitor-mode",
+                    "--duration-s",
+                    "0.05",
+                    "--con-mode-path",
+                    self.con_mode,
+                    "--usb-state-path",
+                    self.usb_state,
+                    "--usb-functions-path",
+                    self.usb_functions,
+                    "--lockfile",
+                    self.lockfile,
+                    "--state-file",
+                    self.state_file,
+                    "--jsonl",
+                    main_ok_jsonl,
+                    "--json",
+                ]
+            )
+        self.assertEqual(rc_ok, 0)
+        emitted_ok = json.loads(stdout_ok.getvalue())
+        self.assertEqual(emitted_ok["status"], wmp.STATUS_STANDBY)
+        self.assertEqual(emitted_ok["reason"], wmp.REASON_CON_MODE_UNAVAILABLE)
+        self.assertIn("readback_mismatch", emitted_ok["detail"])
+        self.assertIsNone(emitted_ok["restore"]["error"])
+        self.assertFalse(os.path.exists(self.state_file))
+
+    def test_run_capture_and_main_surface_failed_inline_rollback_and_exit_one(self) -> None:
+        self._write_sysfs("0\n")
+        if os.path.exists(self.state_file):
+            os.unlink(self.state_file)
+        jsonl_path = os.path.join(self.tmpdir, "rollback_fail.jsonl")
+
+        def _ignore_monitor_write(path: str, val: int) -> str | None:
+            if val != wmp.CON_MODE_MONITOR:
+                with open(path, "w", encoding="utf-8") as fh:
+                    fh.write(f"{val}\n")
+            return None
+
+        with (
+            mock.patch.object(wmp, "_write_con_mode_value", side_effect=_ignore_monitor_write),
+            mock.patch.object(
+                wmp,
+                "bring_interface_up",
+                return_value=(False, "iface_up_failed:rc=2"),
+            ),
+        ):
+            res = wmp.run_capture(
+                allow_monitor_mode=True,
+                duration_s=0.05,
+                con_mode_path=self.con_mode,
+                lockfile=self.lockfile,
+                state_file=self.state_file,
+                jsonl_path=jsonl_path,
+                packet_source=_FakePacketSource([]),
+                poll_timeout_s=0.01,
+                **self._safe_kwargs(),
+            )
+
+        self.assertEqual(res["status"], wmp.STATUS_STANDBY)
+        self.assertEqual(res["reason"], wmp.REASON_CON_MODE_UNAVAILABLE)
+        self.assertIn("readback_mismatch", res["detail"])
+        self.assertFalse(res["restore"]["restored"])
+        self.assertEqual(res["restore"]["target"], 0)
+        self.assertEqual(res["restore"]["error"], "iface_up_failed:rc=2")
+        self.assertTrue(os.path.exists(self.state_file))
+
+        # Verify main() surfaces the same failure and exits 1
+        self._write_sysfs("0\n")
+        if os.path.exists(self.state_file):
+            os.unlink(self.state_file)
+        main_jsonl = os.path.join(self.tmpdir, "rollback_fail_main.jsonl")
+        stdout_buf = io.StringIO()
+        args = [
+            "--allow-monitor-mode",
+            "--duration-s",
+            "0.05",
+            "--con-mode-path",
+            self.con_mode,
+            "--usb-state-path",
+            self.usb_state,
+            "--usb-functions-path",
+            self.usb_functions,
+            "--lockfile",
+            self.lockfile,
+            "--state-file",
+            self.state_file,
+            "--jsonl",
+            main_jsonl,
+            "--json",
+        ]
+        orig_ctrl_init = wmp.ConModeController.__init__
+
+        def _fast_ctrl_init(ctrl_self, *a, **kw):
+            kw["command_runner"] = self._ok_runner
+            kw["sys_net_dir"] = self.sta_sys_net_dir
+            kw["sta_settle_timeout_s"] = 0.02
+            kw["sta_settle_poll_s"] = 0.005
+            return orig_ctrl_init(ctrl_self, *a, **kw)
+
+        with (
+            mock.patch.dict(os.environ, {}, clear=True),
+            mock.patch.object(wmp, "default_command_runner", self._ok_runner),
+            mock.patch.object(wmp.ConModeController, "__init__", _fast_ctrl_init),
+            mock.patch.object(wmp, "_write_con_mode_value", side_effect=_ignore_monitor_write),
+            mock.patch.object(
+                wmp,
+                "bring_interface_up",
+                return_value=(False, "iface_up_failed:rc=2"),
+            ),
+            mock.patch("sys.stdout", stdout_buf),
+        ):
+            rc = wmp.main(args)
+
+        self.assertEqual(rc, 1)
+        emitted = json.loads(stdout_buf.getvalue())
+        self.assertEqual(emitted["status"], wmp.STATUS_STANDBY)
+        self.assertEqual(emitted["reason"], wmp.REASON_CON_MODE_UNAVAILABLE)
+        self.assertIn("readback_mismatch", emitted["detail"])
+        self.assertFalse(emitted["restore"]["restored"])
+        self.assertEqual(emitted["restore"]["error"], "iface_up_failed:rc=2")
+        self.assertTrue(os.path.exists(self.state_file))
+
+    def test_run_capture_and_main_recover_transient_inline_rollback_failure_and_exit_zero(
+        self,
+    ) -> None:
+        self._write_sysfs("0\n")
+        if os.path.exists(self.state_file):
+            os.unlink(self.state_file)
+        jsonl_path = os.path.join(self.tmpdir, "rollback_transient.jsonl")
+        writes: list[int] = []
+
+        def _transient_rollback_write(path: str, val: int) -> str | None:
+            writes.append(val)
+            # 1st write: monitor mode (4) is ignored by driver -> readback mismatch
+            if val == wmp.CON_MODE_MONITOR:
+                return None
+            # 2nd write: inline rollback fails transiently
+            if len(writes) == 2:
+                return "os_error:5"
+            # 3rd write: finally restore retry succeeds
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(f"{val}\n")
+            return None
+
+        with mock.patch.object(wmp, "_write_con_mode_value", side_effect=_transient_rollback_write):
+            res = wmp.run_capture(
+                allow_monitor_mode=True,
+                duration_s=0.05,
+                con_mode_path=self.con_mode,
+                lockfile=self.lockfile,
+                state_file=self.state_file,
+                jsonl_path=jsonl_path,
+                packet_source=_FakePacketSource([]),
+                poll_timeout_s=0.01,
+                **self._safe_kwargs(),
+            )
+
+        self.assertEqual(writes, [4, 0, 0])
+        self.assertEqual(res["status"], wmp.STATUS_STANDBY)
+        self.assertEqual(res["reason"], wmp.REASON_CON_MODE_UNAVAILABLE)
+        self.assertIn("readback_mismatch", res["detail"])
+        self.assertTrue(res["restore"]["restored"])
+        self.assertIsNone(res["restore"]["error"])
+        self.assertFalse(os.path.exists(self.state_file))
+        self.assertEqual(self._read_sysfs(), "0")
+
+        # Verify main() exits 0 when finally retry recovers the transient inline rollback failure
+        self._write_sysfs("0\n")
+        writes.clear()
+        main_jsonl = os.path.join(self.tmpdir, "rollback_transient_main.jsonl")
+        stdout_buf = io.StringIO()
+        args = [
+            "--allow-monitor-mode",
+            "--duration-s",
+            "0.05",
+            "--con-mode-path",
+            self.con_mode,
+            "--usb-state-path",
+            self.usb_state,
+            "--usb-functions-path",
+            self.usb_functions,
+            "--lockfile",
+            self.lockfile,
+            "--state-file",
+            self.state_file,
+            "--jsonl",
+            main_jsonl,
+            "--json",
+        ]
+        orig_ctrl_init = wmp.ConModeController.__init__
+
+        def _fast_ctrl_init(ctrl_self, *a, **kw):
+            kw["command_runner"] = self._ok_runner
+            kw["sys_net_dir"] = self.sta_sys_net_dir
+            kw["sta_settle_timeout_s"] = 0.02
+            kw["sta_settle_poll_s"] = 0.005
+            return orig_ctrl_init(ctrl_self, *a, **kw)
+
+        with (
+            mock.patch.dict(os.environ, {}, clear=True),
+            mock.patch.object(wmp, "default_command_runner", self._ok_runner),
+            mock.patch.object(wmp.ConModeController, "__init__", _fast_ctrl_init),
+            mock.patch.object(wmp, "_write_con_mode_value", side_effect=_transient_rollback_write),
+            mock.patch("sys.stdout", stdout_buf),
+        ):
+            rc = wmp.main(args)
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(writes, [4, 0, 0])
+        emitted = json.loads(stdout_buf.getvalue())
+        self.assertEqual(emitted["status"], wmp.STATUS_STANDBY)
+        self.assertEqual(emitted["reason"], wmp.REASON_CON_MODE_UNAVAILABLE)
+        self.assertTrue(emitted["restore"]["restored"])
+        self.assertIsNone(emitted["restore"]["error"])
+        self.assertFalse(os.path.exists(self.state_file))
+
+    def test_atexit_restore_retries_pending_original_mode_after_failed_inline_rollback(
+        self,
+    ) -> None:
+        self._write_sysfs("0\n")
+        if os.path.exists(self.state_file):
+            os.unlink(self.state_file)
+        ctrl = wmp.ConModeController(
+            con_mode_path=self.con_mode,
+            state_path=self.state_file,
+            **self._safe_kwargs(),
+        )
+        writes: list[int] = []
+
+        def _fail_first_rollback(path: str, val: int) -> str | None:
+            writes.append(val)
+            if val == wmp.CON_MODE_MONITOR:
+                return None
+            if len(writes) == 2:
+                return "os_error:5"
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(f"{val}\n")
+            return None
+
+        with (
+            mock.patch.object(wmp, "_write_con_mode_value", side_effect=_fail_first_rollback),
+            mock.patch.object(wmp.atexit, "register") as register_mock,
+        ):
+            entered, detail = ctrl.enter_monitor_mode()
+            self.assertFalse(entered)
+            self.assertIn("readback_mismatch", detail)
+            self.assertFalse(ctrl.in_monitor_mode)
+            self.assertEqual(ctrl.original_mode, 0)
+            self.assertTrue(os.path.exists(self.state_file))
+            register_mock.assert_called_once_with(ctrl._atexit_restore)
+
+            # Shutdown hook retries recovery because _original_mode is still set
+            ctrl._atexit_restore()
+
+        self.assertEqual(writes, [4, 0, 0])
+        self.assertFalse(ctrl.in_monitor_mode)
+        self.assertIsNone(ctrl.original_mode)
+        self.assertFalse(os.path.exists(self.state_file))
+
     def test_run_capture_zero_frames_reports_standby_and_main_exits_zero(self) -> None:
         # 1. Clean empty capture -> STATUS_STANDBY + NO_RADIOTAP_FRAMES_OBSERVED
         self._write_sysfs("0\n")
@@ -1580,6 +2199,10 @@ class TestSharedPrimaConModeSafetyAndLocking(unittest.TestCase):
         self.lockfile = os.path.join(self.tmpdir, "shared.lock")
         self.state_file = os.path.join(self.tmpdir, "con_mode_state.json")
         self.jsonl_file = os.path.join(self.tmpdir, "capture.jsonl")
+        self.sys_net_dir = os.path.join(self.tmpdir, "sys_class_net")
+        os.makedirs(os.path.join(self.sys_net_dir, "wlan0"), exist_ok=True)
+        with open(os.path.join(self.sys_net_dir, "wlan0", "type"), "w", encoding="utf-8") as fh:
+            fh.write("1\n")
 
     def tearDown(self) -> None:
         shutil.rmtree(self.tmpdir, ignore_errors=True)
@@ -1883,6 +2506,9 @@ class TestSharedPrimaConModeSafetyAndLocking(unittest.TestCase):
             usb_state_path=self.usb_state,
             usb_functions_path=self.usb_functions,
             command_runner=tracking_runner,
+            sys_net_dir=self.sys_net_dir,
+            sta_settle_timeout_s=0.05,
+            sta_settle_poll_s=0.005,
         )
         with mock.patch.object(wmp, "_write_con_mode_value", side_effect=fake_write):
             entered, detail = ctrl.enter_monitor_mode()
@@ -1932,12 +2558,20 @@ class TestSharedPrimaConModeSafetyAndLocking(unittest.TestCase):
         self.assertEqual(writes, [4, 2])
         self.assertEqual(self._read_sysfs(), "2")
         self.assertFalse(ctrl.in_monitor_mode)
-        self.assertIsNone(ctrl.original_mode)
+        self.assertEqual(ctrl.original_mode, 2)
+        self.assertTrue(ctrl._atexit_registered)
         # Breadcrumb must be preserved when bring_interface_up() fails
         self.assertTrue(os.path.exists(self.state_file))
         saved = runtime.load_json_opt(self.state_file)
         assert isinstance(saved, dict)
         self.assertEqual(saved["original_con_mode"], 2)
+
+        # _atexit_restore must retry recovery while original_mode remains armed
+        ctrl.command_runner = self._ok_ip_runner
+        with mock.patch.object(wmp, "_write_con_mode_value", side_effect=fake_write):
+            ctrl._atexit_restore()
+        self.assertIsNone(ctrl.original_mode)
+        self.assertFalse(os.path.exists(self.state_file))
 
         # When bring_interface_up() succeeds, non-STA rollback writes 2 and clears breadcrumb
         writes.clear()
@@ -1956,6 +2590,8 @@ class TestSharedPrimaConModeSafetyAndLocking(unittest.TestCase):
         self.assertIn("readback_mismatch", detail_ok)
         self.assertEqual(writes, [4, 2])
         self.assertEqual(self._read_sysfs(), "2")
+        self.assertIsNone(ctrl_ok.original_mode)
+        self.assertFalse(ctrl_ok._atexit_registered)
         self.assertFalse(os.path.exists(self.state_file))
 
     def test_restore_and_watchdog_restore_fail_when_iface_link_up_fails(self) -> None:
@@ -1974,6 +2610,9 @@ class TestSharedPrimaConModeSafetyAndLocking(unittest.TestCase):
             usb_state_path=self.usb_state,
             usb_functions_path=self.usb_functions,
             command_runner=failing_ip_runner,
+            sys_net_dir=self.sys_net_dir,
+            sta_settle_timeout_s=0.03,
+            sta_settle_poll_s=0.005,
         )
         entered, detail = ctrl.enter_monitor_mode()
         self.assertTrue(entered, detail)
@@ -2037,6 +2676,560 @@ class TestSharedPrimaConModeSafetyAndLocking(unittest.TestCase):
             self.assertEqual(wmp_res["reason"], runtime.STANDBY_LOCK_CONTENDED)
             self.assertEqual(wmp_res["lockfile"], str(shared_lock_path))
             self.assertEqual(self._read_sysfs(), "0")
+
+
+class TestStaSettleAndLinkUpRetries(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.mkdtemp(prefix="wifi_mon_sta_settle_")
+        self.con_mode = os.path.join(self.tmpdir, "con_mode")
+        with open(self.con_mode, "w", encoding="utf-8") as fh:
+            fh.write("0\n")
+        self.usb_state = os.path.join(self.tmpdir, "usb_state")
+        self.usb_functions = os.path.join(self.tmpdir, "usb_functions")
+        with open(self.usb_state, "w", encoding="utf-8") as fh:
+            fh.write("CONFIGURED\n")
+        with open(self.usb_functions, "w", encoding="utf-8") as fh:
+            fh.write("adb\n")
+        self.lockfile = os.path.join(self.tmpdir, "probe.lock")
+        self.state_file = os.path.join(self.tmpdir, "con_mode_state.json")
+        self.jsonl_file = os.path.join(self.tmpdir, "capture.jsonl")
+        self.sys_net_dir = os.path.join(self.tmpdir, "sys_class_net")
+        os.makedirs(self.sys_net_dir, exist_ok=True)
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def _set_iface_type(self, iface: str, type_str: str) -> str:
+        iface_dir = os.path.join(self.sys_net_dir, iface)
+        os.makedirs(iface_dir, exist_ok=True)
+        path = os.path.join(iface_dir, "type")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(type_str)
+        return path
+
+    def _remove_iface_type(self, iface: str) -> None:
+        path = os.path.join(self.sys_net_dir, iface, "type")
+        if os.path.lexists(path):
+            os.unlink(path)
+
+    def _make_controller(
+        self,
+        *,
+        command_runner,
+        sta_settle_timeout_s: float = 1.0,
+        sta_settle_poll_s: float = 0.01,
+    ) -> wmp.ConModeController:
+        return wmp.ConModeController(
+            con_mode_path=self.con_mode,
+            state_path=self.state_file,
+            iface="wlan0",
+            command_runner=command_runner,
+            env={},
+            usb_state_path=self.usb_state,
+            usb_functions_path=self.usb_functions,
+            sys_net_dir=self.sys_net_dir,
+            sta_settle_timeout_s=sta_settle_timeout_s,
+            sta_settle_poll_s=sta_settle_poll_s,
+        )
+
+    def test_restore_polls_803_to_missing_to_ether_then_brings_iface_up(self) -> None:
+        self._set_iface_type("wlan0", "803\n")
+        events: list[str] = []
+        sleeps = {"n": 0}
+
+        def _fake_sleep(_s: float) -> None:
+            sleeps["n"] += 1
+            if sleeps["n"] == 1:
+                events.append("sysfs:missing")
+                self._remove_iface_type("wlan0")
+            elif sleeps["n"] == 2:
+                events.append("sysfs:1")
+                self._set_iface_type("wlan0", "1\n")
+
+        def _runner(cmd, timeout_s: float = 5.0) -> wmp.CommandResult:
+            if list(cmd)[:3] == ["ip", "link", "set"]:
+                events.append("ip_up")
+                return wmp.CommandResult(returncode=0)
+            return wmp.CommandResult(returncode=1)
+
+        ctrl = self._make_controller(command_runner=_runner)
+        entered, detail = ctrl.enter_monitor_mode()
+        self.assertTrue(entered, detail)
+
+        with mock.patch.object(wmp.time, "sleep", side_effect=_fake_sleep):
+            res = ctrl.restore()
+
+        self.assertTrue(res["restored"])
+        self.assertTrue(res["iface_up"])
+        self.assertIsNone(res["iface_up_error"])
+        self.assertIsNone(res["error"])
+        self.assertEqual(res["verified_con_mode"], 0)
+        self.assertEqual(sleeps["n"], 2)
+        self.assertEqual(events, ["sysfs:missing", "sysfs:1", "ip_up"])
+        self.assertFalse(os.path.exists(self.state_file))
+
+    def test_restore_retries_transient_ip_link_up_failures_until_success(self) -> None:
+        self._set_iface_type("wlan0", "1\n")
+        ip_calls = {"n": 0}
+
+        def _transient_runner(cmd, timeout_s: float = 5.0) -> wmp.CommandResult:
+            if list(cmd)[:3] == ["ip", "link", "set"]:
+                ip_calls["n"] += 1
+                if ip_calls["n"] < 3:
+                    return wmp.CommandResult(
+                        returncode=1,
+                        stderr='Cannot find device "wlan0"\n',
+                    )
+                return wmp.CommandResult(returncode=0)
+            return wmp.CommandResult(returncode=1)
+
+        ctrl = self._make_controller(command_runner=_transient_runner)
+        entered, detail = ctrl.enter_monitor_mode()
+        self.assertTrue(entered, detail)
+
+        with mock.patch.object(wmp.time, "sleep", return_value=None):
+            res = ctrl.restore()
+
+        self.assertTrue(res["restored"])
+        self.assertTrue(res["iface_up"])
+        self.assertIsNone(res["iface_up_error"])
+        self.assertIsNone(res["error"])
+        self.assertEqual(ip_calls["n"], 3)
+        self.assertFalse(os.path.exists(self.state_file))
+
+    def test_watchdog_restore_polls_803_to_missing_to_ether_and_retries_link_up(self) -> None:
+        with open(self.con_mode, "w", encoding="utf-8") as fh:
+            fh.write("4\n")
+        runtime.write_json_atomic(
+            self.state_file,
+            {"active": True, "pid": 54321, "original_con_mode": 0, "target_con_mode": 4},
+        )
+        self._set_iface_type("wlan0", "803\n")
+        sleeps = {"n": 0}
+        ip_calls = {"n": 0}
+
+        def _fake_sleep(_s: float) -> None:
+            sleeps["n"] += 1
+            if sleeps["n"] == 1:
+                self._remove_iface_type("wlan0")
+            elif sleeps["n"] == 2:
+                self._set_iface_type("wlan0", "1\n")
+
+        def _runner(cmd, timeout_s: float = 5.0) -> wmp.CommandResult:
+            if list(cmd)[:3] == ["ip", "link", "set"]:
+                ip_calls["n"] += 1
+                if ip_calls["n"] == 1:
+                    return wmp.CommandResult(returncode=1, stderr='Cannot find device "wlan0"\n')
+                return wmp.CommandResult(returncode=0)
+            return wmp.CommandResult(returncode=1)
+
+        ctrl = self._make_controller(command_runner=_runner)
+        with mock.patch.object(wmp.time, "sleep", side_effect=_fake_sleep):
+            res = ctrl.watchdog_restore()
+
+        self.assertEqual(res["status"], wmp.STATUS_LIVE)
+        self.assertEqual(res["reason"], wmp.REASON_WATCHDOG_RESTORED)
+        self.assertTrue(res["restored"])
+        self.assertTrue(res["iface_up"])
+        self.assertIsNone(res["iface_up_error"])
+        self.assertEqual(ip_calls["n"], 2)
+        self.assertFalse(os.path.exists(self.state_file))
+
+    def test_enter_monitor_mode_rollback_retries_and_preserves_state_on_link_up_failure(self) -> None:
+        self._set_iface_type("wlan0", "803\n")
+        sleeps = {"n": 0}
+        ip_calls = {"n": 0}
+
+        def _fake_sleep(_s: float) -> None:
+            sleeps["n"] += 1
+            if sleeps["n"] == 1:
+                self._set_iface_type("wlan0", "1\n")
+
+        def _retry_ok_runner(cmd, timeout_s: float = 5.0) -> wmp.CommandResult:
+            if list(cmd)[:3] == ["ip", "link", "set"]:
+                ip_calls["n"] += 1
+                if ip_calls["n"] == 1:
+                    return wmp.CommandResult(returncode=1, stderr='Cannot find device "wlan0"\n')
+                return wmp.CommandResult(returncode=0)
+            return wmp.CommandResult(returncode=1)
+
+        def _ignore_4_write(path: str, val: int) -> str | None:
+            if val == 0:
+                with open(path, "w", encoding="utf-8") as fh:
+                    fh.write("0\n")
+            return None
+
+        ctrl = self._make_controller(command_runner=_retry_ok_runner)
+        with (
+            mock.patch.object(wmp, "_write_con_mode_value", side_effect=_ignore_4_write),
+            mock.patch.object(wmp.time, "sleep", side_effect=_fake_sleep),
+        ):
+            entered, detail = ctrl.enter_monitor_mode()
+
+        self.assertFalse(entered)
+        self.assertIn("readback_mismatch", detail)
+        self.assertEqual(ip_calls["n"], 2)
+        self.assertFalse(os.path.exists(self.state_file))
+
+        # When rollback link-up persistently fails, state breadcrumb must be preserved
+        def _always_fail_ip(cmd, timeout_s: float = 5.0) -> wmp.CommandResult:
+            if list(cmd)[:3] == ["ip", "link", "set"]:
+                return wmp.CommandResult(returncode=1, stderr='Cannot find device "wlan0"\n')
+            return wmp.CommandResult(returncode=1)
+
+        ctrl_fail = self._make_controller(
+            command_runner=_always_fail_ip,
+            sta_settle_timeout_s=0.02,
+            sta_settle_poll_s=0.005,
+        )
+        with mock.patch.object(wmp, "_write_con_mode_value", side_effect=_ignore_4_write):
+            entered2, detail2 = ctrl_fail.enter_monitor_mode()
+
+        self.assertFalse(entered2)
+        self.assertIn("readback_mismatch", detail2)
+        self.assertTrue(os.path.exists(self.state_file))
+
+    def test_persistent_settle_timeout_preserves_state_and_skips_ip_up(self) -> None:
+        self._set_iface_type("wlan0", "803\n")
+        ip_calls = {"n": 0}
+
+        def _ok_runner(cmd, timeout_s: float = 5.0) -> wmp.CommandResult:
+            if list(cmd)[:3] == ["ip", "link", "set"]:
+                ip_calls["n"] += 1
+                return wmp.CommandResult(returncode=0)
+            return wmp.CommandResult(returncode=1)
+
+        ctrl = self._make_controller(
+            command_runner=_ok_runner,
+            sta_settle_timeout_s=0.02,
+            sta_settle_poll_s=0.005,
+        )
+        entered, detail = ctrl.enter_monitor_mode()
+        self.assertTrue(entered, detail)
+
+        res = ctrl.restore()
+        self.assertFalse(res["restored"])
+        self.assertFalse(res["iface_up"])
+        self.assertIn("sta_settle_timeout", res["iface_up_error"])
+        self.assertIn("sta_settle_timeout", res["error"])
+        self.assertEqual(ip_calls["n"], 0)
+        self.assertTrue(os.path.exists(self.state_file))
+
+        # Watchdog restore also fails closed and preserves state file
+        with open(self.con_mode, "w", encoding="utf-8") as fh:
+            fh.write("4\n")
+        wd_res = ctrl.watchdog_restore()
+        self.assertEqual(wd_res["status"], wmp.STATUS_STANDBY)
+        self.assertFalse(wd_res["restored"])
+        self.assertFalse(wd_res["iface_up"])
+        self.assertIn("sta_settle_timeout", wd_res["detail"])
+        self.assertEqual(ip_calls["n"], 0)
+        self.assertTrue(os.path.exists(self.state_file))
+
+    def test_symlink_iface_type_fails_closed_immediately(self) -> None:
+        real_type = os.path.join(self.tmpdir, "real_type")
+        with open(real_type, "w", encoding="utf-8") as fh:
+            fh.write("1\n")
+        iface_dir = os.path.join(self.sys_net_dir, "wlan0")
+        os.makedirs(iface_dir, exist_ok=True)
+        os.symlink(real_type, os.path.join(iface_dir, "type"))
+
+        ip_calls = {"n": 0}
+
+        def _ok_runner(cmd, timeout_s: float = 5.0) -> wmp.CommandResult:
+            if list(cmd)[:3] == ["ip", "link", "set"]:
+                ip_calls["n"] += 1
+                return wmp.CommandResult(returncode=0)
+            return wmp.CommandResult(returncode=1)
+
+        ctrl = self._make_controller(command_runner=_ok_runner, sta_settle_timeout_s=5.0)
+        entered, detail = ctrl.enter_monitor_mode()
+        self.assertTrue(entered, detail)
+
+        with mock.patch.object(wmp.time, "sleep") as sleep_mock:
+            res = ctrl.restore()
+        sleep_mock.assert_not_called()
+        self.assertFalse(res["restored"])
+        self.assertFalse(res["iface_up"])
+        self.assertEqual(res["iface_up_error"], "unsafe_symlink")
+        self.assertEqual(res["error"], "unsafe_symlink")
+        self.assertEqual(ip_calls["n"], 0)
+        self.assertTrue(os.path.exists(self.state_file))
+
+        # Watchdog restore also refuses symlinked type path with REASON_UNSAFE_SYMLINK
+        with open(self.con_mode, "w", encoding="utf-8") as fh:
+            fh.write("4\n")
+        with mock.patch.object(wmp.time, "sleep") as sleep_mock:
+            wd_res = ctrl.watchdog_restore()
+        sleep_mock.assert_not_called()
+        self.assertEqual(wd_res["status"], wmp.STATUS_STANDBY)
+        self.assertEqual(wd_res["reason"], prima_con_mode.REASON_UNSAFE_SYMLINK)
+        self.assertFalse(wd_res["restored"])
+        self.assertFalse(wd_res["iface_up"])
+        self.assertEqual(wd_res["detail"], "unsafe_symlink")
+        self.assertEqual(ip_calls["n"], 0)
+        self.assertTrue(os.path.exists(self.state_file))
+
+        # ELOOP from read_text_no_symlink also fails closed immediately
+        with (
+            mock.patch.object(
+                wmp,
+                "read_text_no_symlink",
+                return_value=(None, f"OPEN_ERROR:{errno.ELOOP}:/sys/class/net/wlan0/type"),
+            ),
+            mock.patch.object(wmp.time, "sleep") as sleep_mock,
+        ):
+            eloop_res = ctrl.restore()
+        sleep_mock.assert_not_called()
+        self.assertFalse(eloop_res["restored"])
+        self.assertFalse(eloop_res["iface_up"])
+        self.assertEqual(eloop_res["error"], "unsafe_symlink")
+        self.assertEqual(ip_calls["n"], 0)
+
+    def test_non_sta_original_con_mode_skips_arphrd_ether_wait(self) -> None:
+        with open(self.con_mode, "w", encoding="utf-8") as fh:
+            fh.write("2\n")
+        # Leave sysfs type at 803; restoring con_mode=2 must NOT wait for ARPHRD_ETHER (1)
+        self._set_iface_type("wlan0", "803\n")
+        ip_calls = {"n": 0}
+
+        def _ok_runner(cmd, timeout_s: float = 5.0) -> wmp.CommandResult:
+            if list(cmd)[:3] == ["ip", "link", "set"]:
+                ip_calls["n"] += 1
+                return wmp.CommandResult(returncode=0)
+            return wmp.CommandResult(returncode=1)
+
+        ctrl = self._make_controller(command_runner=_ok_runner, sta_settle_timeout_s=5.0)
+        entered, detail = ctrl.enter_monitor_mode()
+        self.assertTrue(entered, detail)
+        self.assertEqual(ctrl.original_mode, 2)
+
+        with mock.patch.object(wmp.time, "sleep") as sleep_mock:
+            res = ctrl.restore()
+        sleep_mock.assert_not_called()
+        self.assertTrue(res["restored"])
+        self.assertTrue(res["iface_up"])
+        self.assertEqual(res["target"], 2)
+        self.assertEqual(res["verified_con_mode"], 2)
+        self.assertEqual(ip_calls["n"], 1)
+        self.assertFalse(os.path.exists(self.state_file))
+
+    def test_run_capture_forwards_sta_settle_params(self) -> None:
+        self._set_iface_type("wlan0", "803\n")
+        ip_calls = {"n": 0}
+
+        def _ok_runner(cmd, timeout_s: float = 5.0) -> wmp.CommandResult:
+            if list(cmd)[:3] == ["ip", "link", "set"]:
+                ip_calls["n"] += 1
+                return wmp.CommandResult(returncode=0)
+            return wmp.CommandResult(returncode=1)
+
+        res = wmp.run_capture(
+            allow_monitor_mode=True,
+            duration_s=0.05,
+            con_mode_path=self.con_mode,
+            lockfile=self.lockfile,
+            state_file=self.state_file,
+            jsonl_path=self.jsonl_file,
+            packet_source=_FakePacketSource([]),
+            poll_timeout_s=0.01,
+            env={},
+            usb_state_path=self.usb_state,
+            usb_functions_path=self.usb_functions,
+            command_runner=_ok_runner,
+            sys_net_dir=self.sys_net_dir,
+            sta_settle_timeout_s=0.02,
+            sta_settle_poll_s=0.005,
+        )
+        self.assertFalse(res["restore"]["restored"])
+        self.assertFalse(res["restore"]["iface_up"])
+        self.assertIn("sta_settle_timeout", res["restore"]["error"])
+        self.assertEqual(ip_calls["n"], 0)
+        self.assertTrue(os.path.exists(self.state_file))
+
+    def test_missing_sysfs_type_leaves_independent_retry_budget_for_link_up(self) -> None:
+        # Ensure /sys/class/net/wlan0/type does not exist so _wait_for_sta_iface
+        # consumes the full settle budget before returning (True, None).
+        self._remove_iface_type("wlan0")
+        now = [100.0]
+        ip_calls = {"n": 0}
+
+        def _fake_monotonic() -> float:
+            return now[0]
+
+        def _fake_sleep(secs: float) -> None:
+            now[0] += max(0.0, secs)
+
+        def _runner(cmd, timeout_s: float = 5.0) -> wmp.CommandResult:
+            if list(cmd)[:3] == ["ip", "link", "set"]:
+                ip_calls["n"] += 1
+                if ip_calls["n"] == 1:
+                    return wmp.CommandResult(
+                        returncode=1,
+                        stderr='Cannot find device "wlan0"\n',
+                    )
+                return wmp.CommandResult(returncode=0)
+            return wmp.CommandResult(returncode=1)
+
+        ctrl = self._make_controller(
+            command_runner=_runner,
+            sta_settle_timeout_s=0.05,
+            sta_settle_poll_s=0.01,
+        )
+        entered, detail = ctrl.enter_monitor_mode()
+        self.assertTrue(entered, detail)
+
+        with (
+            mock.patch.object(wmp.time, "monotonic", side_effect=_fake_monotonic),
+            mock.patch.object(wmp.time, "sleep", side_effect=_fake_sleep),
+        ):
+            res = ctrl.restore()
+
+        self.assertTrue(res["restored"])
+        self.assertTrue(res["iface_up"])
+        self.assertIsNone(res["iface_up_error"])
+        self.assertIsNone(res["error"])
+        self.assertEqual(ip_calls["n"], 2)
+        self.assertGreater(now[0], 100.05)
+        self.assertFalse(os.path.exists(self.state_file))
+
+    def test_slow_803_to_ether_near_settle_deadline_still_retries_link_up(self) -> None:
+        self._set_iface_type("wlan0", "803\n")
+        now = [200.0]
+        ip_calls = {"n": 0}
+
+        def _fake_monotonic() -> float:
+            return now[0]
+
+        def _fake_sleep(secs: float) -> None:
+            now[0] += max(0.0, secs)
+            # Transition from 803 to 1 right at the end of the settle window.
+            if now[0] >= 200.049:
+                self._set_iface_type("wlan0", "1\n")
+
+        def _runner(cmd, timeout_s: float = 5.0) -> wmp.CommandResult:
+            if list(cmd)[:3] == ["ip", "link", "set"]:
+                ip_calls["n"] += 1
+                if ip_calls["n"] == 1:
+                    # Simulate attempt 1 taking long enough to cross the original settle deadline.
+                    now[0] += 0.005
+                    return wmp.CommandResult(
+                        returncode=1,
+                        stderr='Cannot find device "wlan0"\n',
+                    )
+                return wmp.CommandResult(returncode=0)
+            return wmp.CommandResult(returncode=1)
+
+        ctrl = self._make_controller(
+            command_runner=_runner,
+            sta_settle_timeout_s=0.05,
+            sta_settle_poll_s=0.01,
+        )
+        entered, detail = ctrl.enter_monitor_mode()
+        self.assertTrue(entered, detail)
+
+        with (
+            mock.patch.object(wmp.time, "monotonic", side_effect=_fake_monotonic),
+            mock.patch.object(wmp.time, "sleep", side_effect=_fake_sleep),
+        ):
+            res = ctrl.restore()
+
+        self.assertTrue(res["restored"])
+        self.assertTrue(res["iface_up"])
+        self.assertIsNone(res["iface_up_error"])
+        self.assertIsNone(res["error"])
+        self.assertEqual(ip_calls["n"], 2)
+        self.assertFalse(os.path.exists(self.state_file))
+
+    def test_link_up_fails_fast_on_rc_127_and_command_timeout(self) -> None:
+        self._set_iface_type("wlan0", "1\n")
+
+        # 1. returncode == 127 (ip binary not found) must fail immediately without sleeping
+        rc127_calls = {"n": 0}
+
+        def _rc127_runner(cmd, timeout_s: float = 5.0) -> wmp.CommandResult:
+            if list(cmd)[:3] == ["ip", "link", "set"]:
+                rc127_calls["n"] += 1
+                return wmp.CommandResult(returncode=127, stderr="not found")
+            return wmp.CommandResult(returncode=1)
+
+        ctrl_127 = self._make_controller(
+            command_runner=_rc127_runner,
+            sta_settle_timeout_s=2.0,
+            sta_settle_poll_s=0.05,
+        )
+        entered, detail = ctrl_127.enter_monitor_mode()
+        self.assertTrue(entered, detail)
+
+        with mock.patch.object(wmp.time, "sleep") as sleep_mock:
+            res_127 = ctrl_127.restore()
+        sleep_mock.assert_not_called()
+        self.assertFalse(res_127["restored"])
+        self.assertFalse(res_127["iface_up"])
+        self.assertEqual(res_127["iface_up_error"], "iface_up_failed:rc=127")
+        self.assertEqual(res_127["error"], "iface_up_failed:rc=127")
+        self.assertEqual(rc127_calls["n"], 1)
+        self.assertTrue(os.path.exists(self.state_file))
+
+        # 2. command timeout must fail immediately without sleeping
+        timeout_calls = {"n": 0}
+
+        def _timeout_runner(cmd, timeout_s: float = 5.0) -> wmp.CommandResult:
+            if list(cmd)[:3] == ["ip", "link", "set"]:
+                timeout_calls["n"] += 1
+                return wmp.CommandResult(returncode=-1, timed_out=True)
+            return wmp.CommandResult(returncode=1)
+
+        with open(self.con_mode, "w", encoding="utf-8") as fh:
+            fh.write("0\n")
+        if os.path.exists(self.state_file):
+            os.unlink(self.state_file)
+
+        ctrl_to = self._make_controller(
+            command_runner=_timeout_runner,
+            sta_settle_timeout_s=2.0,
+            sta_settle_poll_s=0.05,
+        )
+        entered_to, detail_to = ctrl_to.enter_monitor_mode()
+        self.assertTrue(entered_to, detail_to)
+
+        with mock.patch.object(wmp.time, "sleep") as sleep_mock:
+            res_to = ctrl_to.restore()
+        sleep_mock.assert_not_called()
+        self.assertFalse(res_to["restored"])
+        self.assertFalse(res_to["iface_up"])
+        self.assertEqual(res_to["iface_up_error"], "iface_up_timeout:wlan0")
+        self.assertEqual(res_to["error"], "iface_up_timeout:wlan0")
+        self.assertEqual(timeout_calls["n"], 1)
+        self.assertTrue(os.path.exists(self.state_file))
+
+    def test_zero_settle_timeout_runs_single_shot_without_sleeping(self) -> None:
+        self._remove_iface_type("wlan0")
+        ip_calls = {"n": 0}
+
+        def _fail_runner(cmd, timeout_s: float = 5.0) -> wmp.CommandResult:
+            if list(cmd)[:3] == ["ip", "link", "set"]:
+                ip_calls["n"] += 1
+                return wmp.CommandResult(returncode=1)
+            return wmp.CommandResult(returncode=1)
+
+        ctrl = self._make_controller(
+            command_runner=_fail_runner,
+            sta_settle_timeout_s=0.0,
+            sta_settle_poll_s=0.05,
+        )
+        entered, detail = ctrl.enter_monitor_mode()
+        self.assertTrue(entered, detail)
+
+        with mock.patch.object(wmp.time, "sleep") as sleep_mock:
+            res = ctrl.restore()
+        sleep_mock.assert_not_called()
+        self.assertFalse(res["restored"])
+        self.assertFalse(res["iface_up"])
+        self.assertEqual(res["iface_up_error"], "iface_up_failed:rc=1")
+        self.assertEqual(res["error"], "iface_up_failed:rc=1")
+        self.assertEqual(ip_calls["n"], 1)
+        self.assertTrue(os.path.exists(self.state_file))
 
 
 if __name__ == "__main__":

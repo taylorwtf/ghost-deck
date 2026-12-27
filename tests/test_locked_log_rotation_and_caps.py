@@ -230,10 +230,12 @@ class TestLockedLogRotationRace(unittest.TestCase):
             self.assertEqual(mode, 0o600)
             with open(owner_path, "r", encoding="utf-8") as fh:
                 parts = fh.read().strip().split()
-            self.assertEqual(len(parts), 3)
+            self.assertEqual(len(parts), 4)
             self.assertEqual(int(parts[0]), os.getpid())
             self.assertGreaterEqual(int(parts[1]), 0)
             self.assertEqual(parts[2], token)
+            expected_boot_id = deck_supervisor._read_boot_id() or "-"
+            self.assertEqual(parts[3], expected_boot_id)
         finally:
             released = deck_supervisor._release_rotate_lock(
                 lock_dir, expected_pid=os.getpid(), expected_token=token
@@ -406,6 +408,151 @@ class TestLockedLogRotationRace(unittest.TestCase):
             handle = deck_supervisor._acquire_rotate_lock(log_path, stale_secs=30, wait_secs=1)
             self.assertIsNotNone(handle)
             lock_dir, tok = handle
+            self.assertTrue(
+                deck_supervisor._release_rotate_lock(
+                    lock_dir, expected_pid=os.getpid(), expected_token=tok
+                )
+            )
+            self.assertFalse(os.path.exists(lock_dir))
+
+    def test_prior_boot_id_mismatch_reclaims_immediately_even_when_owner_mono_less_than_cur(self):
+        """Early-boot crash loop: different boot_id with reused live PID and owner_mono < cur_mono."""
+        log_path = os.path.join(self.tmpdir, "early_boot_crash.log")
+        lock_dir = log_path + ".rotate.lock"
+        with open(log_path, "w", encoding="utf-8") as fh:
+            fh.write("E" * 2048)
+
+        boot_id_file = os.path.join(self.tmpdir, "boot_id")
+        with open(boot_id_file, "w", encoding="utf-8") as fh:
+            fh.write("22222222-2222-2222-2222-222222222222\n")
+        uptime_file = os.path.join(self.tmpdir, "uptime")
+        with open(uptime_file, "w", encoding="utf-8") as fh:
+            fh.write("15.00 10.00\n")
+
+        os.mkdir(lock_dir, 0o700)
+        with open(os.path.join(lock_dir, "owner"), "w", encoding="utf-8") as fh:
+            fh.write(f"{os.getpid()} 10 prior_tok 11111111-1111-1111-1111-111111111111\n")
+
+        with mock.patch.object(deck_supervisor, "PROC_BOOT_ID_PATH", boot_id_file), mock.patch.object(
+            deck_supervisor, "PROC_UPTIME_PATH", uptime_file
+        ):
+            self.assertTrue(deck_supervisor._rotate_lock_is_stale(lock_dir, 30))
+            t0 = time.monotonic()
+            rotated = deck_supervisor.rotate_log(
+                log_path, max_bytes=512, max_backups=3, lock_stale_secs=30, lock_wait_secs=5
+            )
+            elapsed = time.monotonic() - t0
+
+        self.assertTrue(rotated)
+        self.assertLess(elapsed, 0.5, f"Prior-boot lock took too long to reclaim: {elapsed:.3f}s")
+        self.assertEqual(os.path.getsize(log_path), 0)
+        self.assertEqual(os.path.getsize(log_path + ".1"), 2048)
+        self.assertFalse(os.path.exists(lock_dir))
+
+    def test_prior_boot_3field_monotonic_regression_reclaims_immediately(self):
+        """Legacy 3-field lock from long-uptime prior boot with reused live PID and owner_mono > cur_mono + 1."""
+        log_path = os.path.join(self.tmpdir, "mono_reset.log")
+        lock_dir = log_path + ".rotate.lock"
+        with open(log_path, "w", encoding="utf-8") as fh:
+            fh.write("M" * 2048)
+
+        uptime_file = os.path.join(self.tmpdir, "uptime_reset")
+        with open(uptime_file, "w", encoding="utf-8") as fh:
+            fh.write("15.00 10.00\n")
+
+        os.mkdir(lock_dir, 0o700)
+        with open(os.path.join(lock_dir, "owner"), "w", encoding="utf-8") as fh:
+            fh.write(f"{os.getpid()} 86400 prior_3field_tok\n")
+        old_wall = time.time() - 86400 * 365
+        os.utime(lock_dir, (old_wall, old_wall))
+
+        with mock.patch.object(deck_supervisor, "PROC_UPTIME_PATH", uptime_file):
+            self.assertTrue(deck_supervisor._rotate_lock_is_stale(lock_dir, 30))
+            t0 = time.monotonic()
+            rotated = deck_supervisor.rotate_log(
+                log_path, max_bytes=512, max_backups=3, lock_stale_secs=30, lock_wait_secs=5
+            )
+            elapsed = time.monotonic() - t0
+
+        self.assertTrue(rotated)
+        self.assertLess(elapsed, 0.5, f"Monotonic-reset lock took too long to reclaim: {elapsed:.3f}s")
+        self.assertEqual(os.path.getsize(log_path), 0)
+        self.assertEqual(os.path.getsize(log_path + ".1"), 2048)
+        self.assertFalse(os.path.exists(lock_dir))
+
+    def test_same_boot_active_lock_with_1s_skew_is_respected(self):
+        """Same-boot active lock with matching boot_id and owner_mono == cur_mono + 1 is not reclaimed."""
+        log_path = os.path.join(self.tmpdir, "skew_1s.log")
+        lock_dir = log_path + ".rotate.lock"
+        with open(log_path, "w", encoding="utf-8") as fh:
+            fh.write("S" * 2048)
+
+        boot_id_file = os.path.join(self.tmpdir, "boot_id_same")
+        with open(boot_id_file, "w", encoding="utf-8") as fh:
+            fh.write("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee\n")
+        uptime_file = os.path.join(self.tmpdir, "uptime_same")
+        with open(uptime_file, "w", encoding="utf-8") as fh:
+            fh.write("15.00 10.00\n")
+
+        os.mkdir(lock_dir, 0o700)
+        owner_content = f"{os.getpid()} 16 same_boot_tok aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee\n"
+        with open(os.path.join(lock_dir, "owner"), "w", encoding="utf-8") as fh:
+            fh.write(owner_content)
+        old_wall = time.time() - 86400
+        os.utime(lock_dir, (old_wall, old_wall))
+
+        with mock.patch.object(deck_supervisor, "PROC_BOOT_ID_PATH", boot_id_file), mock.patch.object(
+            deck_supervisor, "PROC_UPTIME_PATH", uptime_file
+        ):
+            self.assertFalse(deck_supervisor._rotate_lock_is_stale(lock_dir, 30))
+            rotated = deck_supervisor.rotate_log(
+                log_path, max_bytes=512, max_backups=3, lock_stale_secs=30, lock_wait_secs=0
+            )
+
+        self.assertFalse(rotated)
+        self.assertTrue(os.path.isdir(lock_dir))
+        with open(os.path.join(lock_dir, "owner"), "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), owner_content)
+        self.assertEqual(os.path.getsize(log_path), 2048)
+
+    def test_unreadable_boot_id_writes_dash_and_falls_back_cleanly(self):
+        """When PROC_BOOT_ID_PATH is unreadable, write '-' and fall back to PID, monotonic reset, and age."""
+        log_path = os.path.join(self.tmpdir, "no_boot_id.log")
+        uptime_file = os.path.join(self.tmpdir, "uptime_noboot")
+        with open(uptime_file, "w", encoding="utf-8") as fh:
+            fh.write("100.00 50.00\n")
+
+        with mock.patch.object(
+            deck_supervisor, "PROC_BOOT_ID_PATH", "/nonexistent/proc/sys/kernel/random/boot_id"
+        ), mock.patch.object(deck_supervisor, "PROC_UPTIME_PATH", uptime_file):
+            handle = deck_supervisor._acquire_rotate_lock(log_path, stale_secs=30, wait_secs=1)
+            self.assertIsNotNone(handle)
+            lock_dir, tok = handle
+            owner_path = os.path.join(lock_dir, "owner")
+            mode = os.stat(owner_path).st_mode & 0o777
+            self.assertEqual(mode, 0o600)
+            with open(owner_path, "r", encoding="utf-8") as fh:
+                parts = fh.read().strip().split()
+            self.assertEqual(len(parts), 4)
+            self.assertEqual(parts[3], "-")
+            # Fresh same-boot lock with '-' is respected
+            self.assertFalse(deck_supervisor._rotate_lock_is_stale(lock_dir, 30))
+            # Monotonic regression still reclaims when boot_id is '-'
+            with open(owner_path, "w", encoding="utf-8") as fh:
+                fh.write(f"{os.getpid()} 5000 {tok} -\n")
+            self.assertTrue(deck_supervisor._rotate_lock_is_stale(lock_dir, 30))
+            # Staleness age still reclaims when boot_id is '-'
+            with open(owner_path, "w", encoding="utf-8") as fh:
+                fh.write(f"{os.getpid()} 50 {tok} -\n")
+            self.assertTrue(deck_supervisor._rotate_lock_is_stale(lock_dir, 30))
+            # Dead PID still reclaims when boot_id is '-'
+            dead_pid = self._get_dead_pid()
+            with open(owner_path, "w", encoding="utf-8") as fh:
+                fh.write(f"{dead_pid} 100 {tok} -\n")
+            self.assertTrue(deck_supervisor._rotate_lock_is_stale(lock_dir, 30))
+            # Restore valid owner for ownership-verified release
+            with open(owner_path, "w", encoding="utf-8") as fh:
+                fh.write(f"{os.getpid()} 100 {tok} -\n")
             self.assertTrue(
                 deck_supervisor._release_rotate_lock(
                     lock_dir, expected_pid=os.getpid(), expected_token=tok

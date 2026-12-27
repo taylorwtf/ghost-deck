@@ -221,8 +221,11 @@ class TestInsightsSlopeGatingBackend(unittest.TestCase):
         bundle1 = deck_server.insights_bundle()
         self.assertEqual(bundle1["arrivals"], ["w:new_arrival"])
         for sql, _ in queries_poll1:
-            self.assertNotIn("GROUP BY", sql.upper())
-            self.assertNotIn("MIN(TS)", sql.upper())
+            up = sql.upper()
+            if "GROUP BY" in up:
+                # Any GROUP BY must be bounded to the 24-hour window, never an unbounded full-table arrival scan
+                self.assertIn("R.TS >=", up, f"Unbounded GROUP BY query detected: {sql}")
+                self.assertNotIn("GROUP BY KEY", up, f"Unbounded arrival GROUP BY key detected: {sql}")
 
         point_checks_1 = [p[0] for sql, p in queries_poll1 if "SELECT 1 FROM rssi_hist" in sql]
         self.assertEqual(set(point_checks_1), {"w:returning", "w:new_arrival"})

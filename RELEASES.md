@@ -1,3 +1,173 @@
+## 2026.12.27.1 (2026-12-27 10:16 MST)
+- #1124 Make WI-FI, LTE, and ALERTS renderers respect Time Machine replay 
+- #1122 Adaptive text-measured HUD scope callouts with stem-aware placement 
+- #1116 Prune stale HUD hover and make +N LOCK overflow pill interactive 
+- #1120 Bucket rssi_hist in SQLite and cache /api/field snapshots with ETag 
+- #1119 Push 24-hour insights aggregation into SQLite 
+- #1118 Enforce reachability and dimming guards in map sheet and turnOn 
+- #1117 fix(hud): schedule SLEEP HUD scope redraw on heartbeat recovery 
+- #1115 Filter same-inode SIB1 cursor resets by last_sib1_ts 
+- #1114 Hydrate saved SLEEP scene before cached startup render 
+- #1112 Cancel active tray lamp drags in MapCore.undo 
+
+## 2026.12.26.12 (2026-12-26 22:05 MST)
+- #1110 Gate operator rig rAF loop on active state and alert pulse 
+- #1085 Merge branch 'main' into stitch/scale-presence-matrix-cells-rem-jm1-ab05e791-a169-4fb8-811
+- #1109 Update HUD callout lane expectations in test_spectrum_projection.py 
+
+## 2026.12.26.11 (2026-12-26 21:31 MST)
+- #1056 Merge remote-tracking branch 'origin/main' into stitch/fix-amap-sheet-contrast-chips-viewp
+
+## 2026.12.26.10 (2026-12-26 20:55 MST)
+- #1105 fix(acoustic_probe): match FMCW edge floor gain to coherent sweep FFT 
+- #1103 Require explicit LIVE or STANDBY status in Android bridges 
+- #1102 Merge remote-tracking branch 'origin/main' into stitch/wrap-command-palette-ssids-jm1-9fc3
+- #1101 Bound apartment map toast inside stage and mobile viewport 
+- #1100 fix(rtl_sdr): track all soak PID transitions, deaths, and absent daemons 
+
+## 2026.12.26.9 (2026-12-26 19:57 MST)
+- #1099 Verify captured WAV sample rate and non-null metrics in ultrasonic lab 
+- #1098 Gate vault sealing key creation and live state on sealed segments 
+- #1097 Add finiteness guards to 9DOF fusion and barometer updates 
+- #1096 fix(optical_probe): reject non-finite and boolean values in verifier 
+- #1095 Harden sensor probe barometer, heading, and state verification checks 
+- #1094 vault_sentinel: fail fast on unreadable trace_pipe and report standby state 
+- #1093 Merge remote-tracking branch 'origin/main' into stitch/rfmap-validate-calibration-fail-clo
+- #1092 Merge branch 'main' into stitch/fix-rf-scope-header-metadata-wrap-jm1-d4f0d7aa-6c45-48a3-a
+- #1091 Expose canvas drag cancel hook and guard edit exit, undo, and destroy 
+- #1090 Filter unmapped animations on restore and layout sync 
+- #1089 Merge remote-tracking branch 'origin/main' into stitch/delegate-entry-rollback-to-restore-
+- #1087 Wrap overlay headers and key-value body text in Chrome 56 CSS 
+- #1086 Flush recent observations on roam resets and skip warmup frames 
+- #1084 mainline_probe: handle read errors and fail closed on unsafe manifests 
+- #1083 Clamp calibration delay and abort on fatal WPA errors 
+- #1082 Merge branch 'main' into stitch/fix-sleep-mute-and-hud-redraws-jm0-983bac29-ffa3-4cdb-9ff5
+- #1081 Merge branch 'main' into stitch/fix-sta-settle-errors-gate-wifi-recovered-jm1-f4dd42ab-22f
+- #1080 Maintain rssi_hist_keys last-seen table for single-query 24h /api/hists 
+
+## 2026.12.26.8 (2026-12-26 18:48 MST)
+- #1079 Preserve rollback state and surface failed restore in wifi_monitor_probe 
+- #1078 Fix LTE sparkline scaling and Time Machine replay filtering in updateSparkNode 
+- #1076 fix(rf_room_map): track newest fresh record before vector filtering 
+- #1075 rfmap: add shared variance validation to scorer and snapshot parser 
+- #1074 Guard x.arc call in hudScopeLoop for minimal mock canvas contexts 
+- #1073 Allowlist CAPTURING state and validate status timestamp in read_rtl_sdr_adapter 
+- #1072 Reject non-COMPLETED wpa_state in Wi-Fi motion lab 
+- #1071 Give STA link-up retries an independent timeout budget 
+
+## 2026.12.26.7 (2026-12-26 18:10 MST)
+- #1069 Align sensor orientation lookback with Wi-Fi window and rotated backups 
+- #1068 Gate BSSID perturbation vectors by scan recency 
+- #1067 Fail closed on STA settle errors and gate recovery in prima_monitor_probe 
+- #1066 kernel_tier1: stage rollback backup files until repack verification succeeds 
+- #1064 fix(amap): unify WebSocket auth completion and retry stalled layout pulls 
+- #1063 Guard brightness drag and seed off lamps at 0% 
+- #1062 kernel_tier1: fail closed on corrupt or unreadable kernel files 
+- #1061 Use SQLite time-bucketed decimation for PHY history in hist_bundle 
+- #1060 Scope idx_events_kind_data to partial index for NEW_BSSID events 
+- #1059 Reap timed-out guard child and probe power_supply only 
+- #1058 Restrict umask when creating deck.log in launch_keep.sh and stage2 
+- #1057 Guard CW Doppler scoring and Gate 2 on FFT resolution 
+- #1055 Decouple live alerts and status pill from Time Machine replay 
+- #1054 Enforce RTL-SDR byte-loss cap and early-exit failure 
+- #1053 Merge remote-tracking branch 'origin/main' into stitch/hud-offscreen-backdrop-terrain-cach
+- #1047 Merge remote-tracking branch 'origin/main' into stitch/freeze-field-loop-filter-tm-markers
+- #1045 Add boot-ID and monotonic-reset lock checks to watchdog and PIL 
+
+## 2026.12.26.6 (2026-12-26 16:32 MST)
+- #1051 Gate kiosk display polling with sysfs fast path and monotonic clock 
+- #1050 Anchor FIELD watch rings, labels, and event pulses to replay time 
+- #1049 Preserve monotonic timing and telemetry-gated ridges in Sleep mode 
+- #1048 Cap edit hint height and enforce tray minimum height floor 
+- #1044 Skip rate anomaly scoring on truncated poll windows in TracepointSentinel 
+
+## 2026.12.26.5 (2026-12-26 15:49 MST)
+- #1043 Use rem-scaled column tracks inside contact table scroll wrappers 
+- #1042 hud: collision-free greedy lane allocator with horizontal dodge and overflow pill 
+- #1041 Fail closed on unreadable, truncated, and repeated dmesg VBUS checks 
+- #1040 fix(acoustic_probe): replace fixed FMCW edge ratio floor with noise-referenced check 
+- #1039 Recompute sheetMode and swatch state in syncSheet 
+- #1038 Fix HF sweep per-rate probing and hardware assumption checks 
+- #1037 Track production daemon restarts in RTL-SDR soak and enforce zero restarts in Gate 3 
+- #1036 Enforce causal timestamp bounds in tmCons replay filtering 
+- #1035 Re-anchor sensor event timestamps per slot on clock drift 
+- #1034 Load rotated JSONL backups and skip corrupt lines in sensor probe verifier 
+
+## 2026.12.26.4 (2026-12-26 15:11 MST)
+- #1033 Merge remote-tracking branch 'origin/main' into stitch/wrap-hud-alerts-and-intel-ticker-jm
+
+## 2026.12.26.3 (2026-12-26 14:01 MST)
+- #1030 Allow operator dock bio scrolling and wrapping at 200% text scale 
+- #1029 Guard map animation offline start, deferred recovery, removal, and all-off 
+- #1028 Handle layout save errors and reset sync state on origin switches 
+- #1027 Enforce Time Machine cutoff in FIELD clicks and replay-relative toasts 
+- #1026 Convert remaining inline pixel font sizes to rem units 
+- #1025 Enable flexbox wrapping on desktop telemetry ribbon 
+
+## 2026.12.26.2 (2026-12-26 08:47 MST)
+- #1015 Merge remote-tracking branch 'origin/main' into stitch/unified-replay-time-hud-timeline-jm
+- #1012 Merge remote-tracking branch 'origin/main' into stitch/merge-polls-skip-anim-refresh-jm1-e
+- #1008 Merge remote-tracking branch 'origin/main' into stitch/fix-sleep-scene-quieting-and-hydrat
+- #1005 Merge remote-tracking branch 'origin/main' into stitch/fix-chrome56-map-overlay-css-flatma
+- #1002 Merge branch 'main' into stitch/settle-iface-type-before-link-up-retries-jm1-64ec38d1-a355
+- #996 Merge branch 'main' into stitch/fix-field-loop-future-rings-scanline-jm1-265b6d4d-065c-432
+- #980 Merge branch 'main' into stitch/filter-gnss-init-guard-provenance-jm0-f8ae1d6e-5a51-4612-9
+
+## 2026.12.26.1 (2026-12-26 07:47 MST)
+- #994 Stub drawBootBandLabel in test_spectrum_projection boot tick harness 
+- #971 Fix boot tick Node harness after drawBootBandLabel merge 
+- #968 test(spectrum): stub drawBootBandLabel in boot tick Node harness 
+- #914 Enforce non-LIVE and stale-state guards in read_lte_phy_adapter 
+- #890 Add boot ID and monotonic reset checks to rotation locks 
+- #872 Require readable baselines and snapshot coverage before profile writes 
+- #871 Harden Vault Sentinel verifier and rollover input checks 
+- #797 Merge remote-tracking branch 'origin/main' into stitch/fix-guard-stop-pid-verification-jm1
+- #708 Gate rf_collector prune timer on completed runs and allow boot-hour pruning 
+- #700 Stub drawBootBandLabel in test_spectrum_projection boot tick Node harness 
+- #697 Refresh sensor bridge clock anchor, guard future ages, and persist APK keystore 
+- #690 Stub drawBootBandLabel in test_spectrum_projection boot tick harness 
+- #692 Use monotonic sliding-window regression in RtcDriftMonitor 
+- #689 Guard Tier-1 backups and resolve tool symlinks 
+- #687 Honor half-duplex mode in HF sweep and align modem window payload limits 
+- #681 test(spectrum): stub drawBootBandLabel in boot tick Node harness 
+- #674 Stub drawBootBandLabel in test_spectrum_projection boot tick harness 
+- #685 Unify 3GPP TS 36.101 EARFCN tables and fix modem_log.py 
+- #680 test: include transmitter identity in rotated RTL-SDR adapter test 
+- #677 Fall back to Home Assistant REST API and validate webhook URLs 
+- #671 Verify rndis_keep.py trust and gate deck.log in stage2 and launch_keep.sh 
+- #664 ci: re-trigger pr-gate for backlog PR (empty commit) 
+- #655 Harden prima monitor probe transport and capture guards 
+- #642 Compact phone chrome, fix Wi-Fi header clipping, and raise dimmed contrast 
+- #633 Show responsive edit panel below 1100px in apartment map 
+- #616 talk_ptt: add SIGTERM cleanup handler and millisecond WAV naming 
+- #615 Add timeout watchdog, generation guard, and state whitelist to voice poller 
+- #1022 Fix test_spectrum_projection.py boot tick Node harness for drawBootBandLabel 
+- #1021 ci: run Tier-1 kernel script tests in pr-gate workflow 
+- #1020 Unify LTE contacts on c:<pci> with per-EARFCN waterfall tracks 
+- #1018 Bound cells scan and timestamp-merge LTE contact facts 
+- #1017 Stub drawBootBandLabel in test_spectrum_projection boot tick harness 
+- #1016 Compact responsive boot slot budget and pin #bootCanvas to viewport 
+- #1014 Merge remote-tracking branch 'origin/main' into stitch/sync-open-map-sheets-jm1-04392665-9
+- #1013 Add top-bar TM toggle, close control, and button semantics 
+- #1011 Unify Wi-Fi heatmap target height across canvas sync and paintHeat 
+
+## 2026.12.25.12 (2026-12-25 23:34 MST)
+- #1010 Catch BaseException in atomic_write_text to unlink temp files 
+- #1007 Fix RTL-SDR transmitter fixture fields in test_rf_room_map.py 
+- #1006 Gate FMCW sweeps with in-band dechirped edge ratios 
+- #1004 Harden RestBridge WebSocket lifecycle and event parsing 
+- #1003 fix(mainline_probe): defer runtime dir creation and add host fallback 
+- #1001 Allow non-zero su probes in QCSuper ADB root fallback 
+- #1000 Fix amap layout entity merge, server cache, and card write guard 
+- #999 Fix RTL-SDR transmitter identity fields in test_rf_room_map backward-window test 
+- #998 Guard HUD scope history reset on continuous Time Machine playback ticks 
+- #997 Derive HUD scope marker and callout geometry from plot headroom 
+- #995 Add narrow band label tier and width clamp to boot spectrum 
+- #993 Acquire rfmap.lock before live Wi-Fi sampling in worker main 
+- #992 Validate radiotap RSSI bounds, 802.11 frames, and link type 
+- #991 scout_ingest: use monotonic timing and guard dedup key updates 
+- #990 Track monotonic reference age and reject clock steps in LanNtpServer 
+
 ## 2026.12.25.11 (2026-12-25 22:36 MST)
 - #989 Harden RTL-SDR Gate 1 and Gate 2 checks 
 - #988 Unify HUD signal validity and count only active carriers 

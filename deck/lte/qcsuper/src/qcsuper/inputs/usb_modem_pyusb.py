@@ -20,6 +20,16 @@ class UsbModemPyusbConnector(HdlcMixin, BaseInput):
 
         self.dev_intf = dev_intf
 
+        if (
+            not self.dev_intf
+            or self.dev_intf.read_endpoint is None
+            or self.dev_intf.write_endpoint is None
+        ):
+            error(
+                'The selected USB modem interface is missing required IN/OUT endpoints.'
+            )
+            exit()
+
         try:
             status = self.dev_intf.device.is_kernel_driver_active(
                 self.dev_intf.interface.index
@@ -60,6 +70,13 @@ class UsbModemPyusbConnector(HdlcMixin, BaseInput):
             bytes([packet_type]) + packet_payload
         )
 
+        if not self.dev_intf or self.dev_intf.write_endpoint is None:
+            error('USB modem write endpoint is not available')
+            if hasattr(self, 'shutdown_event'):
+                with self.shutdown_event:
+                    self.shutdown_event.notify()
+            exit()
+
         try:
             self.dev_intf.write_endpoint.write(raw_payload)
         except USBError:
@@ -68,8 +85,19 @@ class UsbModemPyusbConnector(HdlcMixin, BaseInput):
                 + 'root/administrator privileges, or that the device was unplugged? '
                 + format_exc()
             )
+            if hasattr(self, 'shutdown_event'):
+                with self.shutdown_event:
+                    self.shutdown_event.notify()
+            exit()
 
     def read_loop(self):
+
+        if not self.dev_intf or self.dev_intf.read_endpoint is None:
+            error('USB modem read endpoint is not available')
+            if hasattr(self, 'shutdown_event'):
+                with self.shutdown_event:
+                    self.shutdown_event.notify()
+            exit()
 
         read_buffer = b''
 

@@ -61,12 +61,37 @@ class TestHudWaterfallStatic(unittest.TestCase):
     def test_two_pass_waterfall_and_state_gating_present(self):
         self.assertIn("if(p3.watched)continue;", self.hud_body)
         self.assertIn("if(!p4.watched)continue;", self.hud_body)
-        self.assertIn('wx.fillStyle="#000000";wx.fillRect(wx0,0,16,rows);', self.hud_body)
+        self.assertNotIn('wx.fillRect(wx0,0,16,rows);', self.hud_body)
+        self.assertIn("SPEC_PROJ.bandForBin", self.hud_body)
+        self.assertIn("HUD_WF._dpr=dpr", self.hud_body)
+        self.assertIn("x.drawImage(HUD_WF,0,0,HUD_WF.width,HUD_WF.height,0,SH+2,W,WH);", self.hud_body)
+        self.assertIn("if(wx0.setTransform)wx0.setTransform(1,0,0,1,0,0);", self.wf_clear_body)
         self.assertIn("PAUSED", self.hud_body)
         self.assertIn("REPLAY", self.hud_body)
         self.assertIn("STALE", self.hud_body)
         self.assertIn('typeof hudWfClear==="function"', self.tm_set_body)
         self.assertIn('typeof hudWfClear==="function"', self.tm_live_body)
+
+    def test_sleep_mode_waterfall_dirty_gating_present(self):
+        update_body = _extract_function_body(self.html, "function updateHudScope(cons)")
+        self.assertIn("var HUD_WF_DIRTY=false;", self.html)
+        self.assertIn("HUD_WF_DIRTY=true;", update_body)
+        self.assertIn("HUD_WF_DIRTY=false;", self.wf_clear_body)
+        self.assertIn("isSleep&&!wfDirty", self.hud_body)
+        self.assertIn("var wfMaxGapMs=isSleep?5000:1000;", self.hud_body)
+        self.assertIn("if(elapsed>wfMaxGapMs)", self.hud_body)
+        for pattern, label in (
+            (r"\bconst\b", "const"),
+            (r"\blet\b", "let"),
+            (r"=>", "arrow function"),
+            (r"`", "template literal"),
+            (r"\?\.", "optional chaining"),
+            (r"\?\?", "nullish coalescing"),
+        ):
+            self.assertIsNone(
+                re.search(pattern, update_body),
+                f"ES5 violation ({label}) found in updateHudScope",
+            )
 
 
 @unittest.skipIf(sync_playwright is None, "playwright is not installed")
@@ -92,8 +117,11 @@ class TestHudWaterfallBrowser(unittest.TestCase):
         cls.httpd.shutdown()
         cls.httpd.server_close()
 
-    def _open_hud_page(self, viewport=None):
-        ctx = self.browser.new_context(viewport=viewport or {"width": 1280, "height": 800})
+    def _open_hud_page(self, viewport=None, dpr=1):
+        ctx = self.browser.new_context(
+            viewport=viewport or {"width": 1280, "height": 800},
+            device_scale_factor=dpr,
+        )
         page = ctx.new_page()
         errors = []
         page.on("pageerror", lambda err: errors.append(str(err)))
@@ -114,8 +142,10 @@ class TestHudWaterfallBrowser(unittest.TestCase):
             res = page.evaluate(
                 """() => {
                     var origDateNow = Date.now;
+                    var origPerfNow = performance.now;
                     var simNow = 1766000000000;
                     Date.now = function() { return simNow; };
+                    performance.now = function() { return simNow; };
                     try {
                         window.VIEW = "hud";
                         window.TM.on = false;
@@ -146,40 +176,51 @@ class TestHudWaterfallBrowser(unittest.TestCase):
                                 break;
                             }
                         }
-                        var wx0 = Math.round(targetPeak.x - 8);
+                        var pW = window.HUD_SCOPE_PLOT.pR - window.HUD_SCOPE_PLOT.pL;
+                        var binW = pW / (window.HUD_BINS - 1);
+                        var watchW = Math.max(4, Math.min(16, Math.round(binW)));
+                        var gW = Math.max(1, Math.min(4, Math.floor(watchW * 0.25)));
+                        var rW = Math.max(1, Math.floor((watchW - gW) / 2));
+                        var gapSpan = watchW - rW * 2;
+                        var wx0 = Math.round(targetPeak.x - watchW * 0.5);
+                        var wfDpr = (typeof window.HUD_WF._dpr === "number" && window.HUD_WF._dpr > 0) ? window.HUD_WF._dpr : 1;
                         var wctx = window.HUD_WF.getContext("2d");
                         function pxAt(xPos, yPos) {
-                            var d = wctx.getImageData(xPos, yPos, 1, 1).data;
+                            var d = wctx.getImageData(Math.round(xPos * wfDpr), Math.round(yPos * wfDpr), 1, 1).data;
                             return [d[0], d[1], d[2], d[3]];
                         }
-                        var leftRail = pxAt(wx0 + 2, 0);
+                        var leftRail = pxAt(wx0 + Math.floor(rW / 2), 0);
                         var centerGap = [];
-                        for (var gx = 0; gx < 4; gx++) {
-                            centerGap.push(pxAt(wx0 + 6 + gx, 0));
+                        for (var gx = 0; gx < gapSpan; gx++) {
+                            centerGap.push(pxAt(wx0 + rW + gx, 0));
                         }
-                        var rightRail = pxAt(wx0 + 12, 0);
+                        var rightRail = pxAt(wx0 + watchW - Math.ceil(rW / 2), 0);
 
                         // Hovering an unwatched target must NOT paint magenta rails or erase blocks into HUD_WF
                         window.WATCH = {};
                         window.hudWfClear();
                         window.HUD_HOVER = "w:aa:bb:cc:dd:ee:01";
-                        var wfStepMs = Math.ceil(10000 / window.HUD_WF.height);
+                        var wfLogH = window.HUD_WF._logH || window.HUD_WF.height;
+                        var wfStepMs = Math.ceil(10000 / wfLogH);
                         for (var hs = 0; hs < 4; hs++) {
                             simNow += wfStepMs;
                             window.hudScopeLoop();
                         }
 
-                        var hoverWfStrip = wctx.getImageData(wx0, 0, 16, 4).data;
+                        var stripW = Math.max(1, Math.round(watchW * wfDpr));
+                        var stripH = Math.max(1, Math.round(4 * wfDpr));
+                        var hoverWfStrip = wctx.getImageData(Math.round(wx0 * wfDpr), 0, stripW, stripH).data;
                         var hoverMagentaPx = 0;
                         var hoverCenterErased = 0;
                         var hoverCyanCenterPx = 0;
-                        for (var hy = 0; hy < 4; hy++) {
-                            for (var hx = 0; hx < 16; hx++) {
-                                var off = (hy * 16 + hx) * 4;
+                        var centerCol = Math.floor(stripW / 2);
+                        for (var hy = 0; hy < stripH; hy++) {
+                            for (var hx = 0; hx < stripW; hx++) {
+                                var off = (hy * stripW + hx) * 4;
                                 var r0 = hoverWfStrip[off], g0 = hoverWfStrip[off + 1], b0 = hoverWfStrip[off + 2];
                                 if (r0 > 120 && g0 < 60 && b0 > 60) hoverMagentaPx++;
                             }
-                            var cOff = (hy * 16 + 8) * 4;
+                            var cOff = (hy * stripW + centerCol) * 4;
                             var cr = hoverWfStrip[cOff], cg = hoverWfStrip[cOff + 1], cb = hoverWfStrip[cOff + 2];
                             if (cr === 0 && cg === 0 && cb === 0) hoverCenterErased++;
                             if (cg > 60 && cb > 60 && cr < 80) hoverCyanCenterPx++;
@@ -190,7 +231,7 @@ class TestHudWaterfallBrowser(unittest.TestCase):
                         var sctx = scopeC.getContext("2d");
                         var sdpr = (typeof scopeC._dpr === "number" && scopeC._dpr > 0) ? scopeC._dpr : 1;
                         var hoverProbeX = Math.round(targetPeak.x * sdpr);
-                        var hoverProbeY = Math.round((window.HUD_SCOPE_PLOT.SH + 2 + Math.floor(window.HUD_WF.height / 2)) * sdpr);
+                        var hoverProbeY = Math.round((window.HUD_SCOPE_PLOT.SH + 2 + Math.floor(wfLogH / 2)) * sdpr);
                         var mainHoverPx = sctx.getImageData(hoverProbeX, hoverProbeY, 1, 1).data;
                         window.HUD_HOVER = null;
                         window.hudScopeLoop();
@@ -199,6 +240,7 @@ class TestHudWaterfallBrowser(unittest.TestCase):
                         return {
                             bn: targetPeak.bn,
                             wx0: wx0,
+                            watchW: watchW,
                             leftRail: leftRail,
                             centerGap: centerGap,
                             rightRail: rightRail,
@@ -208,19 +250,20 @@ class TestHudWaterfallBrowser(unittest.TestCase):
                             mainHoverPx: [mainHoverPx[0], mainHoverPx[1], mainHoverPx[2]],
                             mainAfterLeavePx: [mainAfterLeavePx[0], mainAfterLeavePx[1], mainAfterLeavePx[2]],
                             canvasDims: [
-                                document.getElementById("hudScopeC").width,
-                                document.getElementById("hudScopeC").height,
+                                scopeC.width,
+                                scopeC.height,
                                 window.HUD_WF.width,
                                 window.HUD_WF.height
                             ],
                             plotDims: [
-                                window.HUD_SCOPE_PLOT.W,
-                                window.HUD_SCOPE_PLOT.H,
-                                window.HUD_SCOPE_PLOT.W,
-                                window.HUD_SCOPE_PLOT.H - window.HUD_SCOPE_PLOT.SH - 2
+                                Math.round(window.HUD_SCOPE_PLOT.W * sdpr),
+                                Math.round(window.HUD_SCOPE_PLOT.H * sdpr),
+                                Math.round(window.HUD_SCOPE_PLOT.W * sdpr),
+                                Math.round((window.HUD_SCOPE_PLOT.H - window.HUD_SCOPE_PLOT.SH - 2) * sdpr)
                             ]
                         };
                     } finally {
+                        performance.now = origPerfNow;
                         Date.now = origDateNow;
                     }
                 }"""
@@ -259,8 +302,10 @@ class TestHudWaterfallBrowser(unittest.TestCase):
             res = page.evaluate(
                 """() => {
                     var origDateNow = Date.now;
+                    var origPerfNow = performance.now;
                     var simNow = 1766000000000;
                     Date.now = function() { return simNow; };
+                    performance.now = function() { return simNow; };
                     try {
                         window.VIEW = "hud";
                         window.TM.on = false;
@@ -359,6 +404,7 @@ class TestHudWaterfallBrowser(unittest.TestCase):
                             afterTmSetZeroLit: afterTmSetZeroLit
                         };
                     } finally {
+                        performance.now = origPerfNow;
                         Date.now = origDateNow;
                     }
                 }"""
@@ -382,10 +428,12 @@ class TestHudWaterfallBrowser(unittest.TestCase):
             res = page.evaluate(
                 """() => {
                     var origDateNow = Date.now;
+                    var origPerfNow = performance.now;
                     var origFillRect = CanvasRenderingContext2D.prototype.fillRect;
                     var origFillText = CanvasRenderingContext2D.prototype.fillText;
                     var simNow = 1766000000000;
                     Date.now = function() { return simNow; };
+                    performance.now = function() { return simNow; };
 
                     try {
                         window.VIEW = "hud";
@@ -526,6 +574,7 @@ class TestHudWaterfallBrowser(unittest.TestCase):
                     } finally {
                         CanvasRenderingContext2D.prototype.fillRect = origFillRect;
                         CanvasRenderingContext2D.prototype.fillText = origFillText;
+                        performance.now = origPerfNow;
                         Date.now = origDateNow;
                     }
                 }"""
@@ -560,10 +609,12 @@ class TestHudWaterfallBrowser(unittest.TestCase):
             res = page.evaluate(
                 """() => {
                     var origDateNow = Date.now;
+                    var origPerfNow = performance.now;
                     var origFillText = CanvasRenderingContext2D.prototype.fillText;
                     var origFillRect = CanvasRenderingContext2D.prototype.fillRect;
                     var simNow = 1766000000000;
                     Date.now = function() { return simNow; };
+                    performance.now = function() { return simNow; };
 
                     function captureCallouts() {
                         var scopeCanvas = document.getElementById("hudScopeC");
@@ -577,8 +628,9 @@ class TestHudWaterfallBrowser(unittest.TestCase):
                             return origFillText.apply(this, arguments);
                         };
                         CanvasRenderingContext2D.prototype.fillRect = function(x, y, w, h) {
-                            if (this.canvas === scopeCanvas && h === 28 && (w === 160 || w === 136)) {
-                                lastBox = { x: x, y: y, w: w, h: h, hot: w === 160, fill: String(this.fillStyle).toLowerCase() };
+                            var fl = String(this.fillStyle).toLowerCase();
+                            if (this.canvas === scopeCanvas && h === 28 && w >= 48 && w <= 160 && (fl === "#e21b79" || fl === "#0a101d")) {
+                                lastBox = { x: x, y: y, w: w, h: h, hot: fl === "#e21b79", fill: fl };
                                 boxes.push(lastBox);
                             }
                             return origFillRect.apply(this, arguments);
@@ -667,6 +719,7 @@ class TestHudWaterfallBrowser(unittest.TestCase):
                             scenD: scenD
                         };
                     } finally {
+                        performance.now = origPerfNow;
                         Date.now = origDateNow;
                     }
                 }"""
@@ -726,17 +779,234 @@ class TestHudWaterfallBrowser(unittest.TestCase):
         finally:
             ctx.close()
 
+    def test_dpr_backing_band_clamping_and_adjacent_channel_preservation(self):
+        for vw, vh in ((390, 844), (430, 932), (1280, 800)):
+            with self.subTest(viewport=f"{vw}x{vh}@2x"):
+                ctx, page, errors = self._open_hud_page(
+                    viewport={"width": vw, "height": vh}, dpr=2
+                )
+                try:
+                    res = page.evaluate(
+                        """() => {
+                            var origDateNow = Date.now;
+                            var origPerfNow = performance.now;
+                            var simNow = 1766000000000;
+                            Date.now = function() { return simNow; };
+                            performance.now = function() { return simNow; };
+                            try {
+                                window.VIEW = "hud";
+                                window.TM.on = false;
+                                window.TM.play = false;
+                                window.IS_CACHED = false;
+                                window.lastMsg = simNow;
+                                window.HUD_HOVER = null;
+                                window.WATCH = {};
+                                window.HUD_CONS = [];
+                                window.hudScopeLoop();
+
+                                var sc = document.getElementById("hudScopeC");
+                                var dpr = sc._dpr;
+                                var W = window.HUD_SCOPE_PLOT.W;
+                                var H = window.HUD_SCOPE_PLOT.H;
+                                var SH = window.HUD_SCOPE_PLOT.SH;
+                                var WH = H - SH - 2;
+                                var pL = window.HUD_SCOPE_PLOT.pL;
+                                var pR = window.HUD_SCOPE_PLOT.pR;
+                                var pW = pR - pL;
+                                var bd1 = pL + (30 / (window.HUD_BINS - 1)) * pW;
+                                var bd2 = pL + (70 / (window.HUD_BINS - 1)) * pW;
+                                var wfStepMs = Math.ceil(10000 / WH);
+
+                                function countLit(ctx, x0, y0, w, h) {
+                                    if (w <= 0 || h <= 0) return 0;
+                                    var d = ctx.getImageData(x0, y0, w, h).data;
+                                    var n = 0;
+                                    for (var i = 0; i < d.length; i += 4) {
+                                        if (d[i] > 0 || d[i + 1] > 0 || d[i + 2] > 0) n++;
+                                    }
+                                    return n;
+                                }
+
+                                function countCyan(ctx, x0, y0, w, h) {
+                                    if (w <= 0 || h <= 0) return 0;
+                                    var d = ctx.getImageData(x0, y0, w, h).data;
+                                    var n = 0;
+                                    for (var i = 0; i < d.length; i += 4) {
+                                        if (d[i + 1] > 60 && d[i + 2] > 60 && d[i] < 80) n++;
+                                    }
+                                    return n;
+                                }
+
+                                function countMagenta(ctx, x0, y0, w, h) {
+                                    if (w <= 0 || h <= 0) return 0;
+                                    var d = ctx.getImageData(x0, y0, w, h).data;
+                                    var n = 0;
+                                    for (var i = 0; i < d.length; i += 4) {
+                                        if (d[i] > 120 && d[i + 1] < 60 && d[i + 2] > 60) n++;
+                                    }
+                                    return n;
+                                }
+
+                                var wctx = window.HUD_WF.getContext("2d");
+                                var sctx = sc.getContext("2d");
+                                var bandBleeds = {};
+
+                                // 1. Band-edge emitters (normal, watched, hovered) must never bleed across pL, bd1, bd2, pR
+                                var edgeCases = [
+                                    {
+                                        name: "bandA_max_watched",
+                                        cons: [{ skey: "c:edgeA", id: "EDGE_A", type: "LTE CELL", mhz: 2690, sig: -42 }],
+                                        watch: { "c:edgeA": 1 },
+                                        hover: null,
+                                        forbidden: [
+                                            [0, Math.floor(pL * dpr)],
+                                            [Math.ceil(bd1 * dpr), window.HUD_WF.width - Math.ceil(bd1 * dpr)]
+                                        ]
+                                    },
+                                    {
+                                        name: "bandB_min_watched",
+                                        cons: [{ skey: "w:edgeB1", id: "EDGE_B1", type: "WIFI BSS", mhz: 2400, sig: -42 }],
+                                        watch: { "w:edgeB1": 1 },
+                                        hover: null,
+                                        forbidden: [
+                                            [0, Math.floor(bd1 * dpr)],
+                                            [Math.ceil(bd2 * dpr), window.HUD_WF.width - Math.ceil(bd2 * dpr)]
+                                        ]
+                                    },
+                                    {
+                                        name: "bandB_max_normal_and_hover",
+                                        cons: [{ skey: "w:edgeB2", id: "EDGE_B2", type: "WIFI BSS", mhz: 2485, sig: -42 }],
+                                        watch: {},
+                                        hover: "w:edgeB2",
+                                        forbidden: [
+                                            [0, Math.floor(bd1 * dpr)],
+                                            [Math.ceil(bd2 * dpr), window.HUD_WF.width - Math.ceil(bd2 * dpr)]
+                                        ]
+                                    },
+                                    {
+                                        name: "bandC_min_watched",
+                                        cons: [{ skey: "w:edgeC1", id: "EDGE_C1", type: "WIFI BSS", mhz: 5150, sig: -42 }],
+                                        watch: { "w:edgeC1": 1 },
+                                        hover: null,
+                                        forbidden: [
+                                            [0, Math.floor(bd2 * dpr)],
+                                            [Math.ceil(pR * dpr), window.HUD_WF.width - Math.ceil(pR * dpr)]
+                                        ]
+                                    }
+                                ];
+
+                                for (var ec = 0; ec < edgeCases.length; ec++) {
+                                    var tc = edgeCases[ec];
+                                    window.hudWfClear();
+                                    window.WATCH = tc.watch;
+                                    window.HUD_HOVER = tc.hover;
+                                    window.HUD_CONS = tc.cons;
+                                    simNow += wfStepMs * 2;
+                                    window.lastMsg = simNow;
+                                    window.hudScopeLoop();
+                                    var wfBleed = 0;
+                                    for (var fi = 0; fi < tc.forbidden.length; fi++) {
+                                        wfBleed += countLit(wctx, tc.forbidden[fi][0], 0, tc.forbidden[fi][1], Math.round(4 * dpr));
+                                    }
+                                    var hoverBleed = 0;
+                                    if (tc.hover) {
+                                        // Check main canvas in Band C area right of bd2 for magenta hover bleed
+                                        var wfTopPx = Math.round((SH + 2) * dpr);
+                                        var wfHPx = Math.round(WH * dpr);
+                                        hoverBleed = countMagenta(sctx, Math.ceil((bd2 + 1) * dpr), wfTopPx, window.HUD_WF.width - Math.ceil((bd2 + 1) * dpr), wfHPx);
+                                    }
+                                    bandBleeds[tc.name] = { wfBleed: wfBleed, hoverBleed: hoverBleed };
+                                }
+
+                                // 2. Adjacent channel preservation next to a watched lock
+                                window.hudWfClear();
+                                window.HUD_HOVER = null;
+                                window.WATCH = {};
+                                window.HUD_CONS = [
+                                    { skey: "w:adj:ch7", id: "ADJ_CH7", type: "WIFI BSS", mhz: 2442, sig: -52 }
+                                ];
+                                simNow += wfStepMs * 2;
+                                window.lastMsg = simNow;
+                                window.hudScopeLoop();
+                                var adjBaselineCyan = countCyan(wctx, 0, 0, window.HUD_WF.width, Math.round(4 * dpr));
+
+                                window.hudWfClear();
+                                window.WATCH = { "w:watch:ch6": 1 };
+                                window.HUD_CONS = [
+                                    { skey: "w:watch:ch6", id: "WATCH_CH6", type: "WIFI BSS", mhz: 2437, sig: -45 },
+                                    { skey: "w:adj:ch7", id: "ADJ_CH7", type: "WIFI BSS", mhz: 2442, sig: -52 }
+                                ];
+                                simNow += wfStepMs * 2;
+                                window.lastMsg = simNow;
+                                window.hudScopeLoop();
+                                var adjWithWatchCyan = countCyan(wctx, 0, 0, window.HUD_WF.width, Math.round(4 * dpr));
+                                var watchMagentaPx = countMagenta(wctx, 0, 0, window.HUD_WF.width, Math.round(4 * dpr));
+
+                                // 3. hudWfClear must clear full 2x backing buffer after DPR transform
+                                window.hudWfClear();
+                                var litAfterClear = countLit(wctx, 0, 0, window.HUD_WF.width, window.HUD_WF.height);
+
+                                return {
+                                    dpr: dpr,
+                                    wfDpr: window.HUD_WF._dpr,
+                                    wfDims: [window.HUD_WF.width, window.HUD_WF.height],
+                                    expectedWfDims: [Math.round(W * dpr), Math.round(WH * dpr)],
+                                    scWidth: sc.width,
+                                    bandBleeds: bandBleeds,
+                                    adjBaselineCyan: adjBaselineCyan,
+                                    adjWithWatchCyan: adjWithWatchCyan,
+                                    watchMagentaPx: watchMagentaPx,
+                                    litAfterClear: litAfterClear
+                                };
+                            } finally {
+                                performance.now = origPerfNow;
+                                Date.now = origDateNow;
+                            }
+                        }"""
+                    )
+
+                    self.assertEqual(errors, [], f"Unexpected browser errors: {errors}")
+                    self.assertEqual(res["dpr"], 2)
+                    self.assertEqual(res["wfDpr"], 2)
+                    self.assertEqual(res["wfDims"], res["expectedWfDims"])
+                    self.assertEqual(res["wfDims"][0], res["scWidth"])
+
+                    for case_name, bleed in res["bandBleeds"].items():
+                        self.assertEqual(
+                            bleed["wfBleed"],
+                            0,
+                            f"{case_name} bled {bleed['wfBleed']} px across band divider in HUD_WF",
+                        )
+                        self.assertEqual(
+                            bleed["hoverBleed"],
+                            0,
+                            f"{case_name} bled {bleed['hoverBleed']} hover px across band divider",
+                        )
+
+                    self.assertGreater(res["adjBaselineCyan"], 0)
+                    self.assertEqual(
+                        res["adjWithWatchCyan"],
+                        res["adjBaselineCyan"],
+                        f"Watched lock erased adjacent channel pixels: {res['adjWithWatchCyan']} vs {res['adjBaselineCyan']}",
+                    )
+                    self.assertGreater(res["watchMagentaPx"], 0)
+                    self.assertEqual(res["litAfterClear"], 0)
+                finally:
+                    ctx.close()
+
     def test_resume_after_view_switch_hidden_reconnect_and_frame_stall(self):
         ctx, page, errors = self._open_hud_page()
         try:
             res = page.evaluate(
                 """() => {
                     var origDateNow = Date.now;
+                    var origPerfNow = performance.now;
                     var origHiddenDesc = Object.getOwnPropertyDescriptor(Document.prototype, "hidden")
                         || Object.getOwnPropertyDescriptor(document, "hidden");
                     var simNow = 1766000000000;
                     var simHidden = false;
                     Date.now = function() { return simNow; };
+                    performance.now = function() { return simNow; };
                     Object.defineProperty(document, "hidden", {
                         configurable: true,
                         get: function() { return simHidden; }
@@ -880,6 +1150,7 @@ class TestHudWaterfallBrowser(unittest.TestCase):
                         } else {
                             delete document.hidden;
                         }
+                        performance.now = origPerfNow;
                         Date.now = origDateNow;
                     }
                 }"""
@@ -911,6 +1182,234 @@ class TestHudWaterfallBrowser(unittest.TestCase):
             self.assertTrue(res["tsAfterStallMatchesNow"])
             self.assertEqual(res["stallNextTickTopLit"], 1)
             self.assertEqual(res["stallNextTickGapLit"], 0)
+        finally:
+            ctx.close()
+
+    def test_sleep_mode_waterfall_telemetry_gating_and_isolation(self):
+        ctx, page, errors = self._open_hud_page()
+        try:
+            res = page.evaluate(
+                """() => {
+                    var origDateNow = Date.now;
+                    var origPerfNow = performance.now;
+                    var simNow = 1766000000000;
+                    Date.now = function() { return simNow; };
+                    performance.now = function() { return simNow; };
+                    try {
+                        if (typeof window.pauseLiveLink === "function") window.pauseLiveLink();
+                        window.VIEW = "hud";
+                        window.SCENE = "sleep";
+                        window.TM.on = false;
+                        window.TM.play = false;
+                        window.IS_CACHED = false;
+                        window.lastMsg = simNow;
+                        window.HUD_HOVER = null;
+                        window.WATCH = { "w:aa:bb:cc:dd:ee:01": 1 };
+                        var cons = [
+                            { skey: "w:aa:bb:cc:dd:ee:01", id: "SLEEP_LOCK", type: "WIFI BSS", mhz: 2437, sig: -46 },
+                            { skey: "w:22:33:44:55:66:02", id: "SLEEP_PEER", type: "WIFI BSS", mhz: 5180, sig: -58 }
+                        ];
+
+                        window.HUD_CONS = cons;
+                        window.hudScopeLoop();
+                        window.hudWfClear();
+                        var dirtyAfterClear = window.HUD_WF_DIRTY;
+
+                        var wf = window.HUD_WF;
+                        var wctx = wf.getContext("2d");
+                        var wfDpr = (typeof wf._dpr === "number" && wf._dpr > 0) ? wf._dpr : 1;
+                        var WH = wf._logH || wf.height;
+                        var stepTickMs = Math.ceil(10000 / WH);
+
+                        function countAllLit() {
+                            var curWf = window.HUD_WF;
+                            var c = curWf.getContext("2d");
+                            var d = c.getImageData(0, 0, curWf.width, curWf.height).data;
+                            var n = 0;
+                            for (var p = 0; p < d.length; p += 4) {
+                                if (d[p] > 0 || d[p + 1] > 0 || d[p + 2] > 0) n++;
+                            }
+                            return n;
+                        }
+
+                        function wfChecksum() {
+                            var curWf = window.HUD_WF;
+                            var c = curWf.getContext("2d");
+                            var d = c.getImageData(0, 0, curWf.width, curWf.height).data;
+                            var sum = 0;
+                            for (var p = 0; p < d.length; p++) {
+                                sum = (sum * 31 + d[p]) % 1000000007;
+                            }
+                            return sum;
+                        }
+
+                        function findPeakX(skey) {
+                            for (var i = 0; i < window.HUD_PEAKS.length; i++) {
+                                if (window.HUD_PEAKS[i].c.skey === skey) {
+                                    return Math.round(window.HUD_PEAKS[i].x * wfDpr);
+                                }
+                            }
+                            return -1;
+                        }
+
+                        function countColLitRows(sampleX, fromY, toY) {
+                            var curWf = window.HUD_WF;
+                            var c = curWf.getContext("2d");
+                            var n = 0;
+                            for (var y = fromY; y < toY; y++) {
+                                var d = c.getImageData(sampleX, y, 1, 1).data;
+                                if (d[0] > 10 || d[1] > 10 || d[2] > 10) n++;
+                            }
+                            return n;
+                        }
+
+                        // 1. Five consecutive Sleep-mode snapshots spaced 2000ms apart (WS cadence)
+                        var sleep2sLit = [];
+                        var sleep2sDirtyAfter = [];
+                        for (var s2 = 0; s2 < 5; s2++) {
+                            simNow += 2000;
+                            window.lastMsg = simNow;
+                            window.updateHudScope(cons);
+                            window.hudScopeLoop();
+                            sleep2sLit.push(countAllLit());
+                            sleep2sDirtyAfter.push(window.HUD_WF_DIRTY);
+                        }
+
+                        // 2. Sleep-mode snapshots spaced 3000ms apart (HTTP fallback cadence)
+                        window.hudWfClear();
+                        var sleep3sLit = [];
+                        for (var s3 = 0; s3 < 2; s3++) {
+                            simNow += 3000;
+                            window.lastMsg = simNow;
+                            window.updateHudScope(cons);
+                            window.hudScopeLoop();
+                            sleep3sLit.push(countAllLit());
+                        }
+
+                        // 3. Pointer hover transitions spaced 300ms apart in Sleep mode must not paint or advance HUD_WF_TS
+                        var beforeHoverChecksum = wfChecksum();
+                        var beforeHoverTs = window.HUD_WF_TS;
+                        var peerPeakX = findPeakX("w:22:33:44:55:66:02");
+                        var hoverStates = ["w:22:33:44:55:66:02", null, "w:22:33:44:55:66:02"];
+                        for (var hv = 0; hv < hoverStates.length; hv++) {
+                            simNow += 300;
+                            window.HUD_HOVER = hoverStates[hv];
+                            window.hudScopeLoop();
+                        }
+                        var afterHoverChecksum = wfChecksum();
+                        var afterHoverTs = window.HUD_WF_TS;
+                        var scopeC = document.getElementById("hudScopeC");
+                        var sctx = scopeC.getContext("2d");
+                        var sdpr = (typeof scopeC._dpr === "number" && scopeC._dpr > 0) ? scopeC._dpr : 1;
+                        var hoverGuidePx = sctx.getImageData(
+                            peerPeakX,
+                            Math.round((window.HUD_SCOPE_PLOT.SH + 2 + Math.floor(WH / 2)) * sdpr),
+                            1,
+                            1
+                        ).data;
+                        window.HUD_HOVER = null;
+
+                        // 4. Canvas resize in Sleep mode without new telemetry stays blank until next updateHudScope
+                        window.HUD_WF._logW = -1;
+                        simNow += 500;
+                        window.hudScopeLoop();
+                        var afterResizeBlankLit = countAllLit();
+                        simNow += 2000;
+                        window.lastMsg = simNow;
+                        window.updateHudScope(cons);
+                        window.hudScopeLoop();
+                        var afterResizeNextTelemetryLit = countAllLit();
+
+                        // 5. Sleep-mode gap > 5000ms fills a black anti-extrusion gap and resets HUD_WF_TS
+                        var sleepGapMs = 6000;
+                        var sleepExpectedGapRows = Math.min(WH, Math.floor(sleepGapMs / (10000 / WH)));
+                        simNow += sleepGapMs;
+                        window.lastMsg = simNow;
+                        window.updateHudScope(cons);
+                        window.hudScopeLoop();
+                        var peerXAfterResize = findPeakX("w:22:33:44:55:66:02");
+                        var sleepGapTopLit = countColLitRows(peerXAfterResize, 0, Math.round(sleepExpectedGapRows * wfDpr));
+                        var sleepGapTsMatched = (window.HUD_WF_TS === simNow);
+                        simNow += 2000;
+                        window.lastMsg = simNow;
+                        window.updateHudScope(cons);
+                        window.hudScopeLoop();
+                        var sleepPostGapTopLit = countColLitRows(peerXAfterResize, 0, Math.max(1, Math.round(2 * wfDpr)));
+
+                        // 6. Non-Sleep (Patrol) stall > 1000ms (1500ms) still triggers the 1000ms anti-extrusion cutoff
+                        window.SCENE = "patrol";
+                        window.hudWfClear();
+                        simNow += stepTickMs;
+                        window.lastMsg = simNow;
+                        window.updateHudScope(cons);
+                        window.hudScopeLoop();
+                        var patrolSeedLit = countColLitRows(peerXAfterResize, 0, Math.max(1, Math.round(1 * wfDpr)));
+                        var patrolStallMs = 1500;
+                        var patrolExpectedGapRows = Math.min(WH, Math.floor(patrolStallMs / (10000 / WH)));
+                        simNow += patrolStallMs;
+                        window.lastMsg = simNow;
+                        window.updateHudScope(cons);
+                        window.hudScopeLoop();
+                        var patrolStallGapLit = countColLitRows(peerXAfterResize, 0, Math.round(patrolExpectedGapRows * wfDpr));
+                        var patrolStallTsMatched = (window.HUD_WF_TS === simNow);
+                        var patrolDirtyAfter = window.HUD_WF_DIRTY;
+
+                        return {
+                            dirtyAfterClear: dirtyAfterClear,
+                            sleep2sLit: sleep2sLit,
+                            sleep2sDirtyAfter: sleep2sDirtyAfter,
+                            sleep3sLit: sleep3sLit,
+                            hoverUnchanged: beforeHoverChecksum === afterHoverChecksum,
+                            hoverTsUnchanged: beforeHoverTs === afterHoverTs,
+                            hoverGuideR: hoverGuidePx[0],
+                            afterResizeBlankLit: afterResizeBlankLit,
+                            afterResizeNextTelemetryLit: afterResizeNextTelemetryLit,
+                            sleepExpectedGapRows: sleepExpectedGapRows,
+                            sleepGapTopLit: sleepGapTopLit,
+                            sleepGapTsMatched: sleepGapTsMatched,
+                            sleepPostGapTopLit: sleepPostGapTopLit,
+                            patrolSeedLit: patrolSeedLit,
+                            patrolExpectedGapRows: patrolExpectedGapRows,
+                            patrolStallGapLit: patrolStallGapLit,
+                            patrolStallTsMatched: patrolStallTsMatched,
+                            patrolDirtyAfter: patrolDirtyAfter
+                        };
+                    } finally {
+                        performance.now = origPerfNow;
+                        Date.now = origDateNow;
+                    }
+                }"""
+            )
+
+            self.assertEqual(errors, [], f"Unexpected browser errors: {errors}")
+            self.assertFalse(res["dirtyAfterClear"])
+            # 1. 2000ms Sleep snapshots stay live and populated
+            self.assertEqual(len(res["sleep2sLit"]), 5)
+            for idx, lit in enumerate(res["sleep2sLit"]):
+                self.assertGreater(lit, 0, f"Sleep 2s snapshot {idx} blacked out HUD_WF")
+            self.assertEqual(res["sleep2sDirtyAfter"], [False] * 5)
+            self.assertGreater(res["sleep2sLit"][-1], res["sleep2sLit"][0])
+            # 2. 3000ms HTTP fallback cadence paints and grows
+            self.assertGreater(res["sleep3sLit"][0], 0)
+            self.assertGreater(res["sleep3sLit"][1], res["sleep3sLit"][0])
+            # 3. Hover transitions in Sleep mode leave HUD_WF and HUD_WF_TS untouched
+            self.assertTrue(res["hoverUnchanged"])
+            self.assertTrue(res["hoverTsUnchanged"])
+            self.assertGreater(res["hoverGuideR"], 20)
+            # 4. Resize in Sleep mode without telemetry stays blank until next updateHudScope
+            self.assertEqual(res["afterResizeBlankLit"], 0)
+            self.assertGreater(res["afterResizeNextTelemetryLit"], 0)
+            # 5. Sleep gap > 5000ms inserts black gap and resumes on next 2s snapshot
+            self.assertGreater(res["sleepExpectedGapRows"], 20)
+            self.assertEqual(res["sleepGapTopLit"], 0)
+            self.assertTrue(res["sleepGapTsMatched"])
+            self.assertGreater(res["sleepPostGapTopLit"], 0)
+            # 6. Patrol stall > 1000ms still triggers 1000ms anti-extrusion black gap
+            self.assertGreater(res["patrolSeedLit"], 0)
+            self.assertGreater(res["patrolExpectedGapRows"], 5)
+            self.assertEqual(res["patrolStallGapLit"], 0)
+            self.assertTrue(res["patrolStallTsMatched"])
+            self.assertFalse(res["patrolDirtyAfter"])
         finally:
             ctx.close()
 

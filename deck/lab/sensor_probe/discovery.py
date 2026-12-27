@@ -25,6 +25,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from . import (
     DEFAULT_BRIDGE_COORDINATE_FRAME,
     DEFAULT_BRIDGE_FILENAME,
+    DEFAULT_BRIDGE_FUTURE_SKEW_SEC,
     DEFAULT_BRIDGE_STALE_SEC,
     MAX_BRIDGE_FILE_BYTES,
     SENSOR_TYPES,
@@ -519,11 +520,13 @@ class SensorBridgeBackend:
         *,
         filename: str = DEFAULT_BRIDGE_FILENAME,
         stale_sec: float = DEFAULT_BRIDGE_STALE_SEC,
+        future_skew_sec: float = DEFAULT_BRIDGE_FUTURE_SKEW_SEC,
         max_file_bytes: int = MAX_BRIDGE_FILE_BYTES,
     ) -> None:
         self.bridge_dir = bridge_dir if bridge_dir is not None else get_bridge_dir()
         self.filename = filename
         self.stale_sec = max(0.1, float(stale_sec))
+        self.future_skew_sec = max(0.0, float(future_skew_sec))
         self.max_file_bytes = max(256, min(MAX_BRIDGE_FILE_BYTES, int(max_file_bytes)))
 
     @property
@@ -643,6 +646,7 @@ class SensorBridgeBackend:
         snap_ts: float,
         ts_now: float,
         effective_stale_sec: float,
+        effective_future_skew_sec: Optional[float] = None,
     ) -> BridgeSensorReading:
         expected_unit = SENSOR_UNITS[stype]
         if raw_entry is None:
@@ -693,7 +697,15 @@ class SensorBridgeBackend:
                 )
             sensor_ts = parsed_ts
 
+        future_tol = (
+            min(self.future_skew_sec, effective_stale_sec)
+            if effective_future_skew_sec is None
+            else min(max(0.0, float(effective_future_skew_sec)), effective_stale_sec)
+        )
         sensor_age = ts_now - sensor_ts
+        sensor_stale_by_age = (
+            sensor_age > effective_stale_sec or sensor_age < -future_tol
+        )
 
         raw_name = raw_entry.get("sensor_name")
         if raw_name is None:
@@ -731,21 +743,51 @@ class SensorBridgeBackend:
             )
 
         entry_status = raw_entry.get("status")
-        if isinstance(entry_status, str) and entry_status.strip().upper().startswith("STANDBY"):
+        if entry_status is not None:
+            if not isinstance(entry_status, str):
+                return BridgeSensorReading(
+                    sensor_type=stype,
+                    status=STATUS_STANDBY_BRIDGE_INVALID,
+                    ts=sensor_ts,
+                    unit=expected_unit,
+                    accuracy=accuracy,
+                    stale=raw_stale or sensor_stale_by_age,
+                    age_s=sensor_age,
+                    sensor_name=sensor_name,
+                    error="invalid_status",
+                )
             st_upper = entry_status.strip().upper()
-            return BridgeSensorReading(
-                sensor_type=stype,
-                status=st_upper,
-                ts=sensor_ts,
-                unit=expected_unit,
-                accuracy=accuracy,
-                stale=raw_stale or (sensor_age > effective_stale_sec),
-                age_s=sensor_age,
-                sensor_name=sensor_name,
-                error=f"helper_reported_{st_upper.lower()}",
-            )
+            if st_upper.startswith("STANDBY"):
+                return BridgeSensorReading(
+                    sensor_type=stype,
+                    status=st_upper,
+                    ts=sensor_ts,
+                    unit=expected_unit,
+                    accuracy=accuracy,
+                    stale=raw_stale or sensor_stale_by_age,
+                    age_s=sensor_age,
+                    sensor_name=sensor_name,
+                    error=f"helper_reported_{st_upper.lower()}",
+                )
+            if st_upper != STATUS_LIVE:
+                return BridgeSensorReading(
+                    sensor_type=stype,
+                    status=STATUS_STANDBY_BRIDGE_INVALID,
+                    ts=sensor_ts,
+                    unit=expected_unit,
+                    accuracy=accuracy,
+                    stale=raw_stale or sensor_stale_by_age,
+                    age_s=sensor_age,
+                    sensor_name=sensor_name,
+                    error=f"unexpected_status:{st_upper}" if st_upper else "invalid_status",
+                )
 
-        if raw_stale or sensor_age > effective_stale_sec:
+        if raw_stale or sensor_stale_by_age:
+            stale_err = (
+                "sensor_sample_future_skew"
+                if (not raw_stale and sensor_age < -future_tol)
+                else "sensor_sample_stale"
+            )
             return BridgeSensorReading(
                 sensor_type=stype,
                 status=STATUS_STANDBY_BRIDGE_STALE,
@@ -755,7 +797,7 @@ class SensorBridgeBackend:
                 stale=True,
                 age_s=sensor_age,
                 sensor_name=sensor_name,
-                error="sensor_sample_stale",
+                error=stale_err,
             )
 
         if stype == "baro":
@@ -886,11 +928,18 @@ class SensorBridgeBackend:
                 )
             effective_stale_sec = min(self.stale_sec, parsed_stale)
 
+        effective_future_skew_sec = min(self.future_skew_sec, effective_stale_sec)
         age_s = ts_now - snap_ts
-        if age_s > effective_stale_sec:
+        if age_s > effective_stale_sec or age_s < -effective_future_skew_sec:
+            if age_s > effective_stale_sec:
+                stale_err = f"snapshot_stale:{age_s:.2f}s>{effective_stale_sec:.2f}s"
+            else:
+                stale_err = (
+                    f"snapshot_future_skew:{age_s:.2f}s<-{effective_future_skew_sec:.2f}s"
+                )
             return self._empty_snapshot(
                 STATUS_STANDBY_BRIDGE_STALE,
-                f"snapshot_stale:{age_s:.2f}s>{effective_stale_sec:.2f}s",
+                stale_err,
                 ts=snap_ts,
                 age_s=age_s,
                 source=source,
@@ -898,7 +947,21 @@ class SensorBridgeBackend:
                 stale=True,
             )
 
-        helper_status = str(doc.get("status") or STATUS_LIVE).strip().upper()
+        raw_status = doc.get("status")
+        if raw_status is None:
+            helper_status = STATUS_LIVE
+        elif not isinstance(raw_status, str):
+            return self._empty_snapshot(
+                STATUS_STANDBY_BRIDGE_INVALID,
+                "invalid_status",
+                ts=snap_ts,
+                age_s=age_s,
+                source=source,
+                coordinate_frame=coordinate_frame,
+            )
+        else:
+            helper_status = raw_status.strip().upper()
+
         if helper_status.startswith("STANDBY"):
             return self._empty_snapshot(
                 helper_status,
@@ -909,6 +972,15 @@ class SensorBridgeBackend:
                 coordinate_frame=coordinate_frame,
                 stale=(helper_status == STATUS_STANDBY_BRIDGE_STALE),
             )
+        if helper_status != STATUS_LIVE:
+            return self._empty_snapshot(
+                STATUS_STANDBY_BRIDGE_INVALID,
+                f"unexpected_status:{helper_status}" if helper_status else "invalid_status",
+                ts=snap_ts,
+                age_s=age_s,
+                source=source,
+                coordinate_frame=coordinate_frame,
+            )
 
         sensors: Dict[str, BridgeSensorReading] = {}
         for stype in SENSOR_TYPES:
@@ -918,6 +990,7 @@ class SensorBridgeBackend:
                 snap_ts=snap_ts,
                 ts_now=ts_now,
                 effective_stale_sec=effective_stale_sec,
+                effective_future_skew_sec=effective_future_skew_sec,
             )
 
         statuses = {r.status for r in sensors.values()}

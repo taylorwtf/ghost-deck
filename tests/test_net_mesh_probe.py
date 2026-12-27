@@ -1630,6 +1630,407 @@ class TestWireGuardAndHtbLogic(unittest.TestCase):
         self.assertEqual(cnt_reason, f"{net_mesh_probe.STANDBY_HTB_COUNTERS_ZERO}:1:20")
         self.assertEqual(cnt_summary["zero_classes"], ["1:20"])
 
+    def test_htb_netns_command_prefixing(self) -> None:
+        root_cmds = htb_qos.build_htb_setup_commands("wg-lab1", tc_path="/sbin/tc")
+        netns_cmds = htb_qos.build_htb_setup_commands(
+            "wg-lab1",
+            tc_path="/sbin/tc",
+            netns="wg-lab-peer-42",
+            ip_path="/sbin/ip",
+        )
+        self.assertEqual(len(netns_cmds), len(root_cmds))
+        for raw, prefixed in zip(root_cmds, netns_cmds):
+            self.assertEqual(raw[0], "/sbin/tc")
+            self.assertEqual(
+                prefixed,
+                ["/sbin/ip", "netns", "exec", "wg-lab-peer-42", *raw],
+            )
+
+        seen_snap_cmds: List[List[str]] = []
+
+        def fake_snap_run(cmd: Sequence[str], _timeout: float) -> Tuple[int, str, str]:
+            seen_snap_cmds.append(list(cmd))
+            return 0, "qdisc noqueue 0: dev wg-lab1 root refcnt 2\n", ""
+
+        snap = htb_qos.snapshot_interface_qdisc(
+            "wg-lab1",
+            tc_path="/sbin/tc",
+            netns="wg-lab-peer-42",
+            ip_path="/sbin/ip",
+            run_cmd=fake_snap_run,
+        )
+        self.assertTrue(snap["ok"])
+        self.assertEqual(snap["root_kind"], "noqueue")
+        self.assertEqual(
+            seen_snap_cmds,
+            [
+                [
+                    "/sbin/ip",
+                    "netns",
+                    "exec",
+                    "wg-lab-peer-42",
+                    "/sbin/tc",
+                    "qdisc",
+                    "show",
+                    "dev",
+                    "wg-lab1",
+                ]
+            ],
+        )
+
+    def test_htb_stage2_shapes_and_verifies_peer_egress_and_min_bulk_bytes(self) -> None:
+        wg0_stats = (
+            "class htb 1:10 parent 1:1 dev wg-lab0 prio 1 rate 4Mbit ceil 10Mbit\n"
+            " Sent 2048 bytes 15 pkt (dropped 0, overlimits 0 requeues 0)\n"
+            "class htb 1:20 parent 1:1 dev wg-lab0 prio 3 rate 2Mbit ceil 6Mbit\n"
+            " Sent 1024 bytes 10 pkt (dropped 0, overlimits 0 requeues 0)\n"
+        )
+        wg1_stats_full = (
+            "class htb 1:10 parent 1:1 dev wg-lab1 prio 1 rate 4Mbit ceil 10Mbit\n"
+            " Sent 4096 bytes 12 pkt (dropped 0, overlimits 0 requeues 0)\n"
+            "class htb 1:20 parent 1:1 dev wg-lab1 prio 3 rate 2Mbit ceil 6Mbit\n"
+            " Sent 1100000 bytes 800 pkt (dropped 0, overlimits 15 requeues 0)\n"
+        )
+        wg1_stats_small_bulk = (
+            "class htb 1:10 parent 1:1 dev wg-lab1 prio 1 rate 4Mbit ceil 10Mbit\n"
+            " Sent 4096 bytes 12 pkt (dropped 0, overlimits 0 requeues 0)\n"
+            "class htb 1:20 parent 1:1 dev wg-lab1 prio 3 rate 2Mbit ceil 6Mbit\n"
+            " Sent 65536 bytes 50 pkt (dropped 0, overlimits 0 requeues 0)\n"
+        )
+        wg1_stats_zero_ctrl = (
+            "class htb 1:10 parent 1:1 dev wg-lab1 prio 1 rate 4Mbit ceil 10Mbit\n"
+            " Sent 0 bytes 0 pkt (dropped 0, overlimits 0 requeues 0)\n"
+            "class htb 1:20 parent 1:1 dev wg-lab1 prio 3 rate 2Mbit ceil 6Mbit\n"
+            " Sent 1100000 bytes 800 pkt (dropped 0, overlimits 15 requeues 0)\n"
+        )
+        wg1_stats_zero_bulk = (
+            "class htb 1:10 parent 1:1 dev wg-lab1 prio 1 rate 4Mbit ceil 10Mbit\n"
+            " Sent 4096 bytes 12 pkt (dropped 0, overlimits 0 requeues 0)\n"
+            "class htb 1:20 parent 1:1 dev wg-lab1 prio 3 rate 2Mbit ceil 6Mbit\n"
+            " Sent 0 bytes 0 pkt (dropped 0, overlimits 0 requeues 0)\n"
+        )
+
+        def _make_runner(peer_stats_stdout: str, seen: List[List[str]]):
+            def _run(cmd: Sequence[str], _timeout: float) -> Tuple[int, str, str]:
+                seen.append(list(cmd))
+                if cmd[1:3] == ["route", "get"]:
+                    return 0, "10.99.77.2 dev wg-lab0 src 10.99.77.1\n", ""
+                if cmd[1:3] == ["qdisc", "show"]:
+                    return 0, "qdisc noqueue 0: dev wg-lab0 root refcnt 2\n", ""
+                if cmd == ["/sbin/tc", "-s", "class", "show", "dev", "wg-lab0"]:
+                    return 0, wg0_stats, ""
+                if cmd == [
+                    "/sbin/ip",
+                    "netns",
+                    "exec",
+                    "wg-lab-peer-99",
+                    "/sbin/tc",
+                    "-s",
+                    "class",
+                    "show",
+                    "dev",
+                    "wg-lab1",
+                ]:
+                    return 0, peer_stats_stdout, ""
+                return 0, "", ""
+
+            return _run
+
+        bulk_phase = {
+            "status": "OK",
+            "reason": "OK",
+            "bulk": {"bytes_transferred": 1048576},
+        }
+        common = {
+            "target_iface": "wg-lab0",
+            "peer_iface": "wg-lab1",
+            "peer_netns": "wg-lab-peer-99",
+            "control_url": "http://10.99.77.2:8400/api/meta",
+            "bulk_url": "http://10.99.77.2:8400/ring/bench.bin",
+            "which_fn": lambda name: f"/sbin/{name}" if name in ("ip", "tc") else None,
+            "phase_runner": lambda **_kw: bulk_phase,
+        }
+
+        # 1. Passing case: wg-lab1 HTB commands executed in peer_netns and 1:20 bytes >= 1 MiB.
+        seen_ok: List[List[str]] = []
+        res_ok = htb_qos.run_htb_stage2(run_cmd=_make_runner(wg1_stats_full, seen_ok), **common)
+        self.assertEqual(res_ok["status"], "VERIFIED")
+        self.assertEqual(res_ok["reason"], "OK")
+        peer_tc_setup_cmds = [
+            c
+            for c in seen_ok
+            if c[:5] == ["/sbin/ip", "netns", "exec", "wg-lab-peer-99", "/sbin/tc"]
+            and "replace" in c
+            and "wg-lab1" in c
+        ]
+        self.assertEqual(len(peer_tc_setup_cmds), 8)
+        self.assertEqual(len(res_ok["peer_tc_class_stats"]), 2)
+        self.assertEqual(
+            res_ok["peer_class_counter_verification"]["min_bulk_bytes"],
+            1048576,
+        )
+        self.assertTrue(res_ok["peer_class_counter_verification"]["bulk_bytes_ok"])
+
+        # 2. Failing case: wg-lab1 1:20 sent_bytes < transferred bulk payload -> STANDBY.
+        seen_small: List[List[str]] = []
+        res_small = htb_qos.run_htb_stage2(
+            run_cmd=_make_runner(wg1_stats_small_bulk, seen_small),
+            **common,
+        )
+        self.assertEqual(res_small["status"], "STANDBY")
+        self.assertEqual(
+            res_small["reason"],
+            f"{net_mesh_probe.STANDBY_HTB_COUNTERS_ZERO}:1:20_bytes_65536_lt_1048576",
+        )
+        self.assertFalse(res_small["peer_class_counter_verification"]["bulk_bytes_ok"])
+
+        # 3. Failing case: wg-lab1 1:10 packets == 0 -> STANDBY.
+        seen_zctrl: List[List[str]] = []
+        res_zctrl = htb_qos.run_htb_stage2(
+            run_cmd=_make_runner(wg1_stats_zero_ctrl, seen_zctrl),
+            **common,
+        )
+        self.assertEqual(res_zctrl["status"], "STANDBY")
+        self.assertEqual(res_zctrl["reason"], f"{net_mesh_probe.STANDBY_HTB_COUNTERS_ZERO}:1:10")
+
+        # 4. Bulk disabled (bulk_url=None): min_bulk_bytes stays 0, small non-zero packets pass,
+        #    while zero 1:20 packets still fail with STANDBY.
+        no_bulk_common = dict(common)
+        no_bulk_common["bulk_url"] = None
+        no_bulk_common["phase_runner"] = lambda **_kw: {
+            "status": "OK",
+            "reason": "OK",
+            "bulk": {"bytes_transferred": 0},
+        }
+        seen_nobulk_ok: List[List[str]] = []
+        res_nobulk_ok = htb_qos.run_htb_stage2(
+            run_cmd=_make_runner(wg1_stats_small_bulk, seen_nobulk_ok),
+            **no_bulk_common,
+        )
+        self.assertEqual(res_nobulk_ok["status"], "VERIFIED")
+        self.assertEqual(res_nobulk_ok["peer_class_counter_verification"]["min_bulk_bytes"], 0)
+
+        seen_nobulk_zero: List[List[str]] = []
+        res_nobulk_zero = htb_qos.run_htb_stage2(
+            run_cmd=_make_runner(wg1_stats_zero_bulk, seen_nobulk_zero),
+            **no_bulk_common,
+        )
+        self.assertEqual(res_nobulk_zero["status"], "STANDBY")
+        self.assertEqual(
+            res_nobulk_zero["reason"],
+            f"{net_mesh_probe.STANDBY_HTB_COUNTERS_ZERO}:1:20",
+        )
+
+        # 5. Protected peer_iface is rejected before running tc.
+        protected_cmds: List[List[str]] = []
+        res_prot = htb_qos.run_htb_stage2(
+            target_iface="wg-lab0",
+            peer_iface="wlan0",
+            peer_netns="wg-lab-peer-99",
+            which_fn=lambda name: f"/sbin/{name}" if name in ("ip", "tc") else None,
+            run_cmd=lambda cmd, _t: (protected_cmds.append(list(cmd)) or 0, "", ""),
+            phase_runner=lambda **_kw: bulk_phase,
+        )
+        self.assertEqual(res_prot["status"], "STANDBY")
+        self.assertTrue(res_prot["reason"].startswith(net_mesh_probe.STANDBY_INTERFACE_PROTECTED))
+        self.assertEqual(protected_cmds, [])
+
+    def test_htb_stage2_peer_tc_setup_failure_returns_standby(self) -> None:
+        for stderr_text, expected_reason in (
+            ("RTNETLINK answers: Operation not permitted", net_mesh_probe.STANDBY_PERMISSION_DENIED),
+            ("Cannot find device \"wg-lab1\"", net_mesh_probe.STANDBY_HTB_SETUP_FAILED),
+        ):
+            def _run(
+                cmd: Sequence[str], _timeout: float, _err: str = stderr_text
+            ) -> Tuple[int, str, str]:
+                if cmd[1:3] == ["route", "get"]:
+                    return 0, "10.99.77.2 dev wg-lab0 src 10.99.77.1\n", ""
+                if cmd[1:3] == ["qdisc", "show"]:
+                    return 0, "qdisc noqueue 0: dev wg-lab0 root refcnt 2\n", ""
+                if (
+                    cmd[:5] == ["/sbin/ip", "netns", "exec", "wg-lab-peer-99", "/sbin/tc"]
+                    and "qdisc" in cmd
+                    and "replace" in cmd
+                ):
+                    return 2, "", _err
+                return 0, "", ""
+
+            res = htb_qos.run_htb_stage2(
+                target_iface="wg-lab0",
+                peer_iface="wg-lab1",
+                peer_netns="wg-lab-peer-99",
+                control_url="http://10.99.77.2:8400/api/meta",
+                bulk_url="http://10.99.77.2:8400/ring/bench.bin",
+                which_fn=lambda name: f"/sbin/{name}" if name in ("ip", "tc") else None,
+                run_cmd=_run,
+                phase_runner=lambda **_kw: {"status": "OK", "reason": "OK"},
+            )
+            self.assertEqual(res["status"], "STANDBY")
+            self.assertEqual(res["reason"], expected_reason)
+            self.assertTrue(res["qdisc_attached"])
+            self.assertIn("wg-lab1", res.get("detail", ""))
+
+    def test_run_probe_propagates_peer_htb_only_in_loopback_wg_mode(self) -> None:
+        fake_diag = os.path.join(self.tmpdir, "diag")
+        with open(fake_diag, "w", encoding="utf-8") as fh:
+            fh.write("diag")
+        env = {
+            runtime.ENV_RUNTIME_ROOT: self.tmpdir,
+            net_mesh_probe.ENV_OPT_IN: "1",
+        }
+        expected_ns = wireguard.default_peer_netns_name()
+
+        def fake_which(name: str) -> Optional[str]:
+            return f"/usr/bin/{name}" if name in ("ip", "tc", "wg", "bridge") else None
+
+        def fake_run(cmd: Sequence[str], _timeout: float) -> Tuple[int, str, str]:
+            if cmd[1:] == ["-V"]:
+                return 0, "ip utility", ""
+            if cmd[1:4] == ["addr", "show", "dev"]:
+                return 0, "inet 10.77.77.2/24 brd 10.77.77.255 scope global rndis0\n", ""
+            if cmd[1:3] == ["link", "show"]:
+                return 1, "", "does not exist"
+            if cmd[1:3] == ["netns", "list"]:
+                return 0, "", ""
+            return 0, "", ""
+
+        def fake_wg(**kwargs: Any) -> Dict[str, Any]:
+            return {
+                "status": "VERIFIED",
+                "reason": "OK",
+                "peer_netns": kwargs.get("peer_netns"),
+            }
+
+        def fake_peer_server(**kwargs: Any) -> Dict[str, Any]:
+            return {
+                "ok": True,
+                "pid": None,
+                "bind_host": kwargs["bind_host"],
+                "port": kwargs["port"],
+                "peer_netns": kwargs["peer_netns"],
+                "error": None,
+            }
+
+        netlink_ok = lambda: {
+            "available": True,
+            "status": "OK",
+            "reason": "OK",
+            "family_id": 29,
+            "family_name": "wireguard",
+            "detail": "ok",
+        }
+
+        # 1. Local loopback mode targeting wg-lab0 passes peer_iface and peer_netns.
+        seen_loopback: Dict[str, Any] = {}
+        report_lb = probe.run_probe(
+            probe.ProbeConfig(
+                stage2_active=True,
+                duration_s=10,
+                diag_path=fake_diag,
+                install_signals=False,
+                enable_watchdog=False,
+            ),
+            env=env,
+            which_fn=fake_which,
+            run_cmd=fake_run,
+            netlink_probe_fn=netlink_ok,
+            deck_probe_fn=lambda **_kw: {"healthy": True, "http_status": 200},
+            wg_runner=fake_wg,
+            htb_runner=lambda **kw: (seen_loopback.update(kw) or {"status": "VERIFIED", "reason": "OK"}),
+            peer_server_starter=fake_peer_server,
+        )
+        self.assertEqual(report_lb["status"], "VERIFIED")
+        self.assertEqual(seen_loopback.get("peer_iface"), "wg-lab1")
+        self.assertEqual(seen_loopback.get("peer_netns"), expected_ns)
+
+        # 2. Custom htb_runner stub without peer_iface/peer_netns remains compatible.
+        def legacy_htb_runner(
+            *,
+            target_iface: str,
+            allow_rndis_qdisc: bool,
+            control_url: str,
+            bulk_url: Optional[str],
+            samples: int,
+            which_fn: Any,
+            run_cmd: Any,
+            phase_runner: Any,
+        ) -> Dict[str, Any]:
+            return {"status": "VERIFIED", "reason": "OK", "interface": target_iface}
+
+        report_legacy = probe.run_probe(
+            probe.ProbeConfig(
+                stage2_active=True,
+                duration_s=10,
+                diag_path=fake_diag,
+                install_signals=False,
+                enable_watchdog=False,
+            ),
+            env=env,
+            which_fn=fake_which,
+            run_cmd=fake_run,
+            netlink_probe_fn=netlink_ok,
+            deck_probe_fn=lambda **_kw: {"healthy": True, "http_status": 200},
+            wg_runner=fake_wg,
+            htb_runner=legacy_htb_runner,
+            peer_server_starter=fake_peer_server,
+        )
+        self.assertEqual(report_legacy["status"], "VERIFIED")
+
+        # 3. Remote-peer mode skips peer_iface and peer_netns.
+        remote_key_path = os.path.join(self.tmpdir, "remote_wg_lab0.key")
+        with open(remote_key_path, "w", encoding="utf-8") as fh:
+            fh.write("cHJlcmVnaXN0ZXJlZHByaXZhdGVrZXlmb3J0ZXN0MTI=\n")
+        os.chmod(remote_key_path, 0o600)
+        seen_remote: Dict[str, Any] = {}
+        report_remote = probe.run_probe(
+            probe.ProbeConfig(
+                stage2_active=True,
+                duration_s=10,
+                peer_endpoint="192.168.1.50:51820",
+                peer_public_key="cHVibGlja2V5=",
+                wg_private_key_file=remote_key_path,
+                diag_path=fake_diag,
+                install_signals=False,
+                enable_watchdog=False,
+            ),
+            env=env,
+            which_fn=fake_which,
+            run_cmd=fake_run,
+            netlink_probe_fn=netlink_ok,
+            deck_probe_fn=lambda **_kw: {"healthy": True, "http_status": 200},
+            wg_runner=fake_wg,
+            htb_runner=lambda **kw: (seen_remote.update(kw) or {"status": "VERIFIED", "reason": "OK"}),
+            peer_server_starter=fake_peer_server,
+        )
+        self.assertEqual(report_remote["status"], "VERIFIED")
+        self.assertNotIn("peer_iface", seen_remote)
+        self.assertNotIn("peer_netns", seen_remote)
+
+        # 4. rndis0 mode (--allow-rndis-qdisc) skips peer_iface and peer_netns.
+        seen_rndis: Dict[str, Any] = {}
+        report_rndis = probe.run_probe(
+            probe.ProbeConfig(
+                stage2_active=True,
+                duration_s=10,
+                htb_iface="rndis0",
+                allow_rndis_qdisc=True,
+                diag_path=fake_diag,
+                install_signals=False,
+                enable_watchdog=False,
+            ),
+            env=env,
+            which_fn=fake_which,
+            run_cmd=fake_run,
+            netlink_probe_fn=netlink_ok,
+            deck_probe_fn=lambda **_kw: {"healthy": True, "http_status": 200},
+            wg_runner=fake_wg,
+            htb_runner=lambda **kw: (seen_rndis.update(kw) or {"status": "VERIFIED", "reason": "OK"}),
+            peer_server_starter=fake_peer_server,
+        )
+        self.assertEqual(report_rndis["status"], "VERIFIED")
+        self.assertNotIn("peer_iface", seen_rndis)
+        self.assertNotIn("peer_netns", seen_rndis)
+
     def test_run_probe_skips_stage2b_htb_and_qdisc_teardown_when_stage2a_fails(self) -> None:
         fake_diag = os.path.join(self.tmpdir, "diag")
         with open(fake_diag, "w", encoding="utf-8") as fh:

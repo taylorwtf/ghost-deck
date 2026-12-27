@@ -178,14 +178,34 @@ def validate_benchmark_url_route(
     )
 
 
+def _with_netns(
+    cmd: List[str],
+    *,
+    netns: Optional[str] = None,
+    ip_path: str = "ip",
+) -> List[str]:
+    """Prefix ``cmd`` with ``ip netns exec <netns>`` when ``netns`` is provided."""
+    ns = (netns or "").strip()
+    if not ns:
+        return cmd
+    return [ip_path or "ip", "netns", "exec", ns, *cmd]
+
+
 def snapshot_interface_qdisc(
     iface: str,
     *,
     tc_path: str,
     run_cmd: CommandRunner = default_run_command,
+    netns: Optional[str] = None,
+    ip_path: str = "ip",
 ) -> Dict[str, Any]:
     """Capture the existing root qdisc on ``iface`` before attaching HTB."""
-    rc, out, err = run_cmd([tc_path, "qdisc", "show", "dev", iface], 5.0)
+    cmd = _with_netns(
+        [tc_path, "qdisc", "show", "dev", iface],
+        netns=netns,
+        ip_path=ip_path,
+    )
+    rc, out, err = run_cmd(cmd, 5.0)
     if rc != 0:
         return {
             "ok": False,
@@ -221,6 +241,8 @@ def build_htb_setup_commands(
     bulk_ceil: str = "6mbit",
     control_port: int = EXPECTED_DECK_PORT,
     ssh_port: int = EXPECTED_SSH_PORT,
+    netns: Optional[str] = None,
+    ip_path: str = "ip",
 ) -> List[List[str]]:
     """Build ``tc`` HTB + ``u32`` filter commands isolating control from bulk traffic.
 
@@ -232,7 +254,7 @@ def build_htb_setup_commands(
     - Lower-priority class ``1:20`` (prio 3): default class for bulk ``/ring/``
       and ``/api/export/`` downloads.
     """
-    return [
+    raw_cmds = [
         [tc_path, "qdisc", "replace", "dev", iface, "root", "handle", "1:", "htb", "default", "20"],
         [
             tc_path,
@@ -385,6 +407,7 @@ def build_htb_setup_commands(
             "1:10",
         ],
     ]
+    return [_with_netns(cmd, netns=netns, ip_path=ip_path) for cmd in raw_cmds]
 
 
 def parse_tc_class_stats(stdout: str) -> List[Dict[str, Any]]:
@@ -424,8 +447,12 @@ def parse_tc_class_stats(stdout: str) -> List[Dict[str, Any]]:
 
 def verify_htb_class_counters(
     class_stats: Sequence[Dict[str, Any]],
+    *,
+    min_bulk_bytes: int = 0,
 ) -> Tuple[bool, str, Dict[str, Any]]:
-    """Assert non-zero packet counters for both priority (1:10) and bulk (1:20) classes."""
+    """Assert non-zero packet counters for both priority (1:10) and bulk (1:20) classes,
+    and optionally require class ``1:20`` ``sent_bytes`` to meet ``min_bulk_bytes``.
+    """
     by_class = {
         str(entry["classid"]): entry
         for entry in class_stats
@@ -437,20 +464,38 @@ def verify_htb_class_counters(
     pkt_20 = int(by_class["1:20"]["sent_packets"]) if (
         "1:20" in by_class and by_class["1:20"].get("sent_packets") is not None
     ) else 0
+    bytes_10 = int(by_class["1:10"]["sent_bytes"]) if (
+        "1:10" in by_class and by_class["1:10"].get("sent_bytes") is not None
+    ) else 0
+    bytes_20 = int(by_class["1:20"]["sent_bytes"]) if (
+        "1:20" in by_class and by_class["1:20"].get("sent_bytes") is not None
+    ) else 0
 
+    min_bulk = max(0, int(min_bulk_bytes))
     zero_classes: List[str] = []
     if pkt_10 <= 0:
         zero_classes.append("1:10")
     if pkt_20 <= 0:
         zero_classes.append("1:20")
+    bulk_bytes_ok = bytes_20 >= min_bulk
 
     summary: Dict[str, Any] = {
         "class_1_10_packets": pkt_10,
         "class_1_20_packets": pkt_20,
+        "class_1_10_bytes": bytes_10,
+        "class_1_20_bytes": bytes_20,
+        "min_bulk_bytes": min_bulk,
+        "bulk_bytes_ok": bulk_bytes_ok,
         "zero_classes": zero_classes,
     }
     if zero_classes:
         return False, f"{STANDBY_HTB_COUNTERS_ZERO}:{','.join(zero_classes)}", summary
+    if not bulk_bytes_ok:
+        return (
+            False,
+            f"{STANDBY_HTB_COUNTERS_ZERO}:1:20_bytes_{bytes_20}_lt_{min_bulk}",
+            summary,
+        )
     return True, "OK", summary
 
 
@@ -661,12 +706,16 @@ def run_htb_stage2(
     control_url: str = f"http://{_DEFAULT_WG_PEER_IP}:{EXPECTED_DECK_PORT}/api/meta",
     bulk_url: Optional[str] = None,
     samples: int = 10,
+    peer_iface: Optional[str] = None,
+    peer_netns: Optional[str] = None,
     which_fn: Callable[[str], Optional[str]] = shutil.which,
     run_cmd: CommandRunner = default_run_command,
     phase_runner: Callable[..., Dict[str, Any]] = measure_control_and_bulk_phase,
     on_pre_qdisc: Optional[Callable[[Dict[str, Any]], None]] = None,
 ) -> Dict[str, Any]:
-    """Attach temporary HTB hierarchy on ``target_iface`` and run real latency benchmark."""
+    """Attach temporary HTB hierarchy on ``target_iface`` (and optional loopback
+    ``peer_iface`` inside ``peer_netns``) and run real latency benchmark.
+    """
     allowed, reason = validate_htb_target_interface(
         target_iface,
         allow_rndis_qdisc=allow_rndis_qdisc,
@@ -683,7 +732,30 @@ def run_htb_stage2(
             "shaped": None,
             "tc_class_stats": [],
             "class_counter_verification": None,
+            "peer_tc_class_stats": [],
+            "peer_class_counter_verification": None,
         }
+
+    if peer_iface is not None:
+        peer_allowed, peer_reason = validate_htb_target_interface(
+            peer_iface,
+            allow_rndis_qdisc=allow_rndis_qdisc,
+        )
+        if not peer_allowed:
+            return {
+                "status": "STANDBY",
+                "reason": peer_reason,
+                "interface": target_iface,
+                "qdisc_attached": False,
+                "pre_qdisc": None,
+                "route_validation": None,
+                "unshaped": None,
+                "shaped": None,
+                "tc_class_stats": [],
+                "class_counter_verification": None,
+                "peer_tc_class_stats": [],
+                "peer_class_counter_verification": None,
+            }
 
     # Validate that benchmark URLs route over target_iface (rejecting lo bypasses).
     ip_path = which_fn("ip")
@@ -706,6 +778,8 @@ def run_htb_stage2(
             "shaped": None,
             "tc_class_stats": [],
             "class_counter_verification": None,
+            "peer_tc_class_stats": [],
+            "peer_class_counter_verification": None,
         }
 
     if bulk_url:
@@ -728,6 +802,8 @@ def run_htb_stage2(
                 "shaped": None,
                 "tc_class_stats": [],
                 "class_counter_verification": None,
+                "peer_tc_class_stats": [],
+                "peer_class_counter_verification": None,
             }
 
     tc_path = which_fn("tc")
@@ -743,6 +819,8 @@ def run_htb_stage2(
             "shaped": None,
             "tc_class_stats": [],
             "class_counter_verification": None,
+            "peer_tc_class_stats": [],
+            "peer_class_counter_verification": None,
         }
 
     # 1. Snapshot pre-test root qdisc.
@@ -760,6 +838,8 @@ def run_htb_stage2(
             "shaped": None,
             "tc_class_stats": [],
             "class_counter_verification": None,
+            "peer_tc_class_stats": [],
+            "peer_class_counter_verification": None,
         }
 
     # Notify caller immediately after pre_qdisc is captured and BEFORE replacing root qdisc.
@@ -773,7 +853,7 @@ def run_htb_stage2(
         samples=samples,
     )
 
-    # 3. Attach temporary HTB hierarchy.
+    # 3. Attach temporary HTB hierarchy on target_iface (and peer_iface if provided).
     parsed_ctrl = urllib.parse.urlsplit(control_url)
     control_port = parsed_ctrl.port or EXPECTED_DECK_PORT
     htb_cmds = build_htb_setup_commands(
@@ -802,7 +882,45 @@ def run_htb_stage2(
                 "shaped": None,
                 "tc_class_stats": [],
                 "class_counter_verification": None,
+                "peer_tc_class_stats": [],
+                "peer_class_counter_verification": None,
             }
+
+    if peer_iface is not None:
+        peer_htb_cmds = build_htb_setup_commands(
+            peer_iface,
+            tc_path=tc_path,
+            control_port=control_port,
+            netns=peer_netns,
+            ip_path=ip_path or "ip",
+        )
+        for idx, cmd in enumerate(peer_htb_cmds):
+            rc, _, stderr = run_cmd(cmd, 5.0)
+            if rc != 0:
+                low = stderr.lower()
+                fail_reason = (
+                    STANDBY_PERMISSION_DENIED
+                    if ("operation not permitted" in low or "permission denied" in low)
+                    else STANDBY_HTB_SETUP_FAILED
+                )
+                return {
+                    "status": "STANDBY",
+                    "reason": fail_reason,
+                    "detail": (
+                        f"peer ({peer_iface}) tc command #{idx} failed (rc={rc}): "
+                        f"{stderr.strip()[:256]}"
+                    ),
+                    "interface": target_iface,
+                    "qdisc_attached": True,
+                    "pre_qdisc": pre_qdisc,
+                    "route_validation": route_validation,
+                    "unshaped": unshaped,
+                    "shaped": None,
+                    "tc_class_stats": [],
+                    "class_counter_verification": None,
+                    "peer_tc_class_stats": [],
+                    "peer_class_counter_verification": None,
+                }
 
     # 4. Measure shaped latency & bulk throughput with HTB active.
     shaped = phase_runner(
@@ -816,12 +934,34 @@ def run_htb_stage2(
     class_stats = parse_tc_class_stats(stat_out) if stat_rc == 0 else []
     counters_ok, counters_reason, counter_summary = verify_htb_class_counters(class_stats)
 
+    peer_class_stats: List[Dict[str, Any]] = []
+    peer_counters_ok = True
+    peer_counters_reason = "OK"
+    peer_counter_summary: Optional[Dict[str, Any]] = None
+    if peer_iface is not None:
+        peer_stat_cmd = _with_netns(
+            [tc_path, "-s", "class", "show", "dev", peer_iface],
+            netns=peer_netns,
+            ip_path=ip_path or "ip",
+        )
+        peer_stat_rc, peer_stat_out, _ = run_cmd(peer_stat_cmd, 5.0)
+        peer_class_stats = parse_tc_class_stats(peer_stat_out) if peer_stat_rc == 0 else []
+        min_bulk_bytes = 0
+        if bulk_url and isinstance(shaped, dict) and isinstance(shaped.get("bulk"), dict):
+            min_bulk_bytes = max(0, int(shaped["bulk"].get("bytes_transferred") or 0))
+        peer_counters_ok, peer_counters_reason, peer_counter_summary = (
+            verify_htb_class_counters(peer_class_stats, min_bulk_bytes=min_bulk_bytes)
+        )
+
     if shaped.get("status") != "OK":
         overall_status = "STANDBY"
         overall_reason = shaped.get("reason", "STANDBY")
     elif not counters_ok:
         overall_status = "STANDBY"
         overall_reason = counters_reason
+    elif peer_iface is not None and not peer_counters_ok:
+        overall_status = "STANDBY"
+        overall_reason = peer_counters_reason
     else:
         overall_status = "VERIFIED"
         overall_reason = "OK"
@@ -837,4 +977,6 @@ def run_htb_stage2(
         "shaped": shaped,
         "tc_class_stats": class_stats,
         "class_counter_verification": counter_summary,
+        "peer_tc_class_stats": peer_class_stats,
+        "peer_class_counter_verification": peer_counter_summary,
     }

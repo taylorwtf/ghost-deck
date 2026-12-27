@@ -13,7 +13,7 @@ This package (`deck/lab/mainline_probe/`) establishes a strictly isolated, non-d
 - **Zero flash writes**: `ram_boot.py` only permits volatile-RAM `fastboot boot <image>` and rejects `fastboot flash`, `fastboot erase`, `fastboot format`, `fastboot oem`, `fastboot flashing`, and any `boot`/`recovery`/`modem`/`misc` partition write arguments.
 - **Offline SHA-256 verification**: Requires a verified 64-hex SHA-256 digest (`--expected-sha256` or `--sha256-manifest`) before invoking `fastboot boot`.
 - **ZERO-MOCK**: Never fabricates `dmesg`, DRM connector states, `wcn36xx` interfaces, or QMI/DIAG frames. Reports explicit `STANDBY` reason codes when tools, devices, images, or live observations are absent.
-- **SELF-HEALING**: Reuses `LabInstanceLock`, `RotatingJsonlWriter`, and `lab_runtime_dir` from `deck/lab/runtime.py` (state under `/data/local/lab/mainline_probe/` or `$DECK_LAB_RUNTIME_ROOT/mainline_probe/`). A cold reboot restores LineageOS 18.1, `deck_watchdog.sh`, `/dev/diag`, and `:8400` automatically with zero manual recovery steps.
+- **SELF-HEALING**: Reuses `LabInstanceLock`, `RotatingJsonlWriter`, and `lab_runtime_dir` from `deck/lab/runtime.py`. Runtime state resolves in strict precedence order: explicit `--runtime-dir`, `$DECK_LAB_RUNTIME_ROOT/mainline_probe/`, on-device `/data/local/lab/mainline_probe/` (when `/data/local/lab` or `/data/local` exists and is writable), and automatic host fallback under `<tempdir>/ghost_deck_lab/mainline_probe/`. Explicit unwritable paths report structured `STANDBY_LOCK_IO_ERROR` JSON (`rc=0`) rather than silently falling back. A cold reboot restores LineageOS 18.1, `deck_watchdog.sh`, `/dev/diag`, and `:8400` automatically with zero manual recovery steps.
 - **No proprietary blobs in Git**: Never commit `a506_zap` firmware binaries, prebuilt `lk2nd-msm8953.img`, or compiled kernel images.
 
 ## Package Contents
@@ -28,12 +28,18 @@ This package (`deck/lab/mainline_probe/`) establishes a strictly isolated, non-d
 
 ## Usage
 
+On Linux hosts where `/data/local` is unavailable, opted-in runs automatically fall back to `<tempdir>/ghost_deck_lab/mainline_probe/` (while TB-X704V keeps `/data/local/lab/mainline_probe/`). To pin state to a specific path, pass `--runtime-dir <path>` (highest precedence) or set `DECK_LAB_RUNTIME_ROOT=<root>`.
+
 ```sh
 # Without opt-in -> STANDBY with zero side effects
 python3 -m deck.lab.mainline_probe
 
 # Offline validation of TB-X704V DTS draft and NT51021B manifest
 DECK_LAB_MAINLINE_PROBE=1 python3 -m deck.lab.mainline_probe validate
+
+# Override runtime state directory explicitly (works before or after subcommand)
+DECK_LAB_MAINLINE_PROBE=1 python3 -m deck.lab.mainline_probe status \
+  --runtime-dir /tmp/my_mainline_probe
 
 # Dry-run RAM-boot verification (offline SHA-256 + command guard check)
 DECK_LAB_MAINLINE_PROBE=1 python3 -m deck.lab.mainline_probe ram-boot \

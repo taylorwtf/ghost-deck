@@ -65,6 +65,7 @@ SPEED_OF_SOUND_M_S = 343.0
 ANALYSIS_MODE_CW_DOPPLER = "cw_doppler"
 ANALYSIS_MODE_FMCW_DECHIRP = "fmcw_dechirp"
 BLACKMAN_HARRIS_SIDELOBE_FLOOR_DB = -90.0
+BLACKMAN_HARRIS_MAINLOBE_HALF_BINS = 4.0
 
 STANDBY_ALSA_BUSY = "STANDBY_ALSA_BUSY"
 STANDBY_UNSUPPORTED_RATE = "STANDBY_UNSUPPORTED_RATE"
@@ -673,6 +674,8 @@ def analyze_spectrum(
         return None
 
     df = float(sample_rate) / float(n_fft)
+    mainlobe_half_bw_hz = BLACKMAN_HARRIS_MAINLOBE_HALF_BINS * df
+    doppler_resolved = mainlobe_half_bw_hz < doppler_min_hz
     carrier_half_bw = max(15.0, df * 1.5)
     # Keep carrier search strictly inside doppler_min_hz so sidebands never overlap carrier
     carrier_half_bw = min(carrier_half_bw, doppler_min_hz * 0.9)
@@ -718,7 +721,7 @@ def analyze_spectrum(
     snr_db = 10.0 * math.log10(max(carrier_peak_power, eps) / noise_floor_power)
 
     def _sideband_stats(bin_indices):
-        if not bin_indices:
+        if not doppler_resolved or not bin_indices:
             return {
                 "peak_hz": None,
                 "shift_hz": None,
@@ -742,16 +745,25 @@ def analyze_spectrum(
     lower = _sideband_stats(lower_bins)
     upper = _sideband_stats(upper_bins)
 
-    if upper["peak_power"] >= lower["peak_power"]:
-        dom_shift = upper["shift_hz"]
-        dom_snr = upper["peak_snr_db"]
+    if not doppler_resolved:
+        dom_shift = None
+        dom_snr = None
+        asymmetry_db = None
     else:
-        dom_shift = lower["shift_hz"]
-        dom_snr = lower["peak_snr_db"]
+        if upper["peak_power"] >= lower["peak_power"]:
+            dom_shift = upper["shift_hz"]
+            dom_snr = upper["peak_snr_db"]
+        else:
+            dom_shift = lower["shift_hz"]
+            dom_snr = lower["peak_snr_db"]
 
-    asymmetry_db = 10.0 * math.log10(
-        max(upper["band_energy"], eps) / max(lower["band_energy"], eps)
-    )
+        asymmetry_db = round(
+            10.0
+            * math.log10(
+                max(upper["band_energy"], eps) / max(lower["band_energy"], eps)
+            ),
+            2,
+        )
 
     return {
         "analysis_mode": ANALYSIS_MODE_CW_DOPPLER,
@@ -766,12 +778,13 @@ def analyze_spectrum(
         "noise_floor_power": noise_floor_power,
         "snr_db": round(snr_db, 2),
         "doppler_band_hz": [doppler_min_hz, doppler_max_hz],
+        "doppler_resolved": doppler_resolved,
         "doppler": {
             "lower": lower,
             "upper": upper,
             "dominant_shift_hz": dom_shift,
             "dominant_snr_db": dom_snr,
-            "asymmetry_db": round(asymmetry_db, 2),
+            "asymmetry_db": asymmetry_db,
         },
     }
 
@@ -841,6 +854,74 @@ def _find_chirp_sync_offset(samples, sweep_frames, ref_exp):
     return best_lag, peak_ratio
 
 
+def _inband_segment_energy(dechirped, start, end, block_win, inv_win_sum_sq):
+    """Average squared magnitude of 50%-overlapping Hann-windowed baseband blocks."""
+    seg_len = end - start
+    if seg_len <= 0:
+        return 0.0
+    block_len = len(block_win)
+    if block_len <= 1 or seg_len < block_len:
+        total = 0.0
+        for i in range(start, end):
+            c = dechirped[i]
+            total += c.real * c.real + c.imag * c.imag
+        return total / float(seg_len)
+
+    hop = max(1, block_len // 2)
+    last_start = end - block_len
+    total_pow = 0.0
+    n_blocks = 0
+    pos = start
+    while pos <= last_start:
+        acc_re = 0.0
+        acc_im = 0.0
+        for j in range(block_len):
+            w = block_win[j]
+            c = dechirped[pos + j]
+            acc_re += c.real * w
+            acc_im += c.imag * w
+        total_pow += (acc_re * acc_re + acc_im * acc_im) * inv_win_sum_sq
+        n_blocks += 1
+        if pos == last_start:
+            break
+        pos += hop
+        if pos > last_start:
+            pos = last_start
+    return total_pow / float(n_blocks)
+
+
+def _coherent_segment_power(
+    dechirped, start, end, seg_win, seg_win_norm, freq_hz, sample_rate
+):
+    """Windowed single-bin DFT power at freq_hz over [start, end), normalized by seg_win_norm.
+
+    Dividing by sum(w^2) gives white-noise expectation equal to the full-sweep
+    FFT noise_floor_m while preserving coherent integration gain across the edge.
+    """
+    seg_len = end - start
+    if seg_len <= 0:
+        return 0.0
+    if seg_len < 2 or len(seg_win) < seg_len or seg_win_norm <= 0.0:
+        total = 0.0
+        for i in range(start, end):
+            c = dechirped[i]
+            total += c.real * c.real + c.imag * c.imag
+        return total / float(seg_len)
+
+    omega = 2.0 * math.pi * float(freq_hz) / float(sample_rate)
+    acc_re = 0.0
+    acc_im = 0.0
+    for j in range(seg_len):
+        w = seg_win[j]
+        c = dechirped[start + j]
+        theta = omega * j
+        cos_t = math.cos(theta)
+        sin_t = math.sin(theta)
+        acc_re += w * (c.real * cos_t + c.imag * sin_t)
+        acc_im += w * (c.imag * cos_t - c.real * sin_t)
+    return (acc_re * acc_re + acc_im * acc_im) / float(seg_win_norm)
+
+
 def analyze_fmcw(
     samples,
     sample_rate,
@@ -908,26 +989,43 @@ def analyze_fmcw(
 
     eps = 1e-20
     edge_len = max(1, sweep_frames // 8)
-    interior_len = sweep_frames - 2 * edge_len
+    block_len = min(
+        edge_len,
+        max(1, int(round(float(sample_rate) / (2.0 * max(float(beat_max_hz), 250.0))))),
+    )
+    block_win = _hann_window(block_len)
+    block_win_sum = sum(block_win)
+    inv_block_win_sum_sq = 1.0 / (block_win_sum * block_win_sum)
+    edge_win = _hann_window(edge_len)
+    edge_win_norm = sum(w * w for w in edge_win)
+
     all_specs = []
     sweep_beat_pow = []
     sweep_beat_snr_db = []
-    sweep_lead_energy = []
-    sweep_interior_energy = []
-    sweep_trail_energy = []
+    sweep_lead_ratio = []
+    sweep_trail_ratio = []
+    sweep_lead_coh_pow = []
+    sweep_trail_coh_pow = []
+    sweep_noise_floor = []
     for m in range(available_sweeps):
         st = sync_offset + m * sweep_frames
+        dechirped = [samples[st + i] * ref_exp[i] for i in range(sweep_frames)]
         buf = [0j] * n_fft
         for i in range(sweep_frames):
-            buf[i] = samples[st + i] * ref_exp[i] * win[i]
+            buf[i] = dechirped[i] * win[i]
         _fft_radix2(buf)
         sp = buf[:max_bin]
         all_specs.append(sp)
 
-        beat_pow_m = max(
-            (sp[k].real * sp[k].real + sp[k].imag * sp[k].imag) / win_norm
-            for k in beat_bins
+        beat_pk_k_m = max(
+            beat_bins,
+            key=lambda k: sp[k].real * sp[k].real + sp[k].imag * sp[k].imag,
         )
+        beat_pow_m = (
+            sp[beat_pk_k_m].real * sp[beat_pk_k_m].real
+            + sp[beat_pk_k_m].imag * sp[beat_pk_k_m].imag
+        ) / win_norm
+        beat_hz_m = freqs[beat_pk_k_m]
         noise_floor_m = max(
             sum(
                 (sp[k].real * sp[k].real + sp[k].imag * sp[k].imag) / win_norm
@@ -940,35 +1038,50 @@ def analyze_fmcw(
         sweep_beat_snr_db.append(
             10.0 * math.log10(max(beat_pow_m, eps) / noise_floor_m)
         )
-        lead_e = (
-            sum(samples[st + i] * samples[st + i] for i in range(edge_len))
-            / float(edge_len)
+        lead_e = _inband_segment_energy(
+            dechirped, 0, edge_len, block_win, inv_block_win_sum_sq
         )
-        interior_e = (
-            sum(
-                samples[st + i] * samples[st + i]
-                for i in range(edge_len, sweep_frames - edge_len)
-            )
-            / float(interior_len)
+        interior_e = _inband_segment_energy(
+            dechirped, edge_len, sweep_frames - edge_len, block_win, inv_block_win_sum_sq
         )
-        trail_e = (
-            sum(
-                samples[st + i] * samples[st + i]
-                for i in range(sweep_frames - edge_len, sweep_frames)
-            )
-            / float(edge_len)
+        trail_e = _inband_segment_energy(
+            dechirped, sweep_frames - edge_len, sweep_frames, block_win, inv_block_win_sum_sq
         )
-        sweep_lead_energy.append(lead_e)
-        sweep_interior_energy.append(interior_e)
-        sweep_trail_energy.append(trail_e)
+        lead_coh_pow = _coherent_segment_power(
+            dechirped, 0, edge_len, edge_win, edge_win_norm, beat_hz_m, sample_rate
+        )
+        trail_coh_pow = _coherent_segment_power(
+            dechirped,
+            sweep_frames - edge_len,
+            sweep_frames,
+            edge_win,
+            edge_win_norm,
+            beat_hz_m,
+            sample_rate,
+        )
+        sweep_lead_coh_pow.append(lead_coh_pow)
+        sweep_trail_coh_pow.append(trail_coh_pow)
+        sweep_noise_floor.append(noise_floor_m)
+        if interior_e > eps:
+            sweep_lead_ratio.append(lead_e / interior_e)
+            sweep_trail_ratio.append(trail_e / interior_e)
+        else:
+            sweep_lead_ratio.append(0.0)
+            sweep_trail_ratio.append(0.0)
 
     # Isolate the longest contiguous run of complete active sweeps using per-sweep
-    # beat SNR and within-sweep edge-vs-interior completeness so leading pre-roll,
-    # trailing silence, and partial boundary sweeps are excluded without dropping
-    # attenuated or AGC-stepped sweeps. Fall back to the original slice when no
-    # sweep exceeds the noise floor.
+    # beat SNR, in-band dechirped edge-to-interior ratios compared against the
+    # cross-sweep median ratio, and a noise-referenced coherent edge power floor.
+    # Comparing gain-invariant in-band ratios against the median and checking
+    # coherent beat-frequency edge power against each sweep's FFT noise floor
+    # preserves complete sweeps under steep ultrasonic transducer/codec roll-off,
+    # moderate beat SNR, low-frequency ambient audio, and AGC gain steps while
+    # still excluding pre-roll, trailing silence, partial boundary sweeps, and
+    # truncated/noise-only sweeps. Fall back to the original slice when no sweep
+    # exceeds the noise floor.
     active_sweep_min_snr_db = 10.0
     edge_steady_ratio = 0.5
+    edge_min_snr = 2.5
 
     if sync_peak_ratio >= 6.0 and max(sweep_beat_snr_db) >= active_sweep_min_snr_db:
         strong_indices = [
@@ -977,14 +1090,22 @@ def analyze_fmcw(
             if sweep_beat_snr_db[m] >= active_sweep_min_snr_db
         ]
         peak_m = max(strong_indices, key=lambda m: sweep_beat_pow[m])
+        ref_lead_r = _median([sweep_lead_ratio[m] for m in strong_indices])
+        ref_trail_r = _median([sweep_trail_ratio[m] for m in strong_indices])
+        lead_thresh = ref_lead_r * edge_steady_ratio
+        trail_thresh = ref_trail_r * edge_steady_ratio
 
         is_active = [False] * available_sweeps
         for m in strong_indices:
-            interior_e = sweep_interior_energy[m]
-            if interior_e <= 0.0:
-                continue
-            lead_ok = sweep_lead_energy[m] >= interior_e * edge_steady_ratio
-            trail_ok = sweep_trail_energy[m] >= interior_e * edge_steady_ratio
+            edge_floor_m = edge_min_snr * sweep_noise_floor[m]
+            lead_ok = (
+                sweep_lead_ratio[m] >= lead_thresh
+                and sweep_lead_coh_pow[m] >= edge_floor_m
+            )
+            trail_ok = (
+                sweep_trail_ratio[m] >= trail_thresh
+                and sweep_trail_coh_pow[m] >= edge_floor_m
+            )
             if lead_ok and trail_ok:
                 is_active[m] = True
 
@@ -1414,6 +1535,24 @@ def evaluate_graduation_gates(probes, active_probe=None, min_snr_db=10.0):
                 gate2_pass = True
                 break
         else:
+            if spec.get("doppler_resolved") is False:
+                continue
+            bin_width_hz = spec.get("bin_width_hz")
+            if bin_width_hz is not None:
+                doppler_band = spec.get("doppler_band_hz")
+                if (
+                    isinstance(doppler_band, (list, tuple))
+                    and len(doppler_band) >= 1
+                    and doppler_band[0] is not None
+                ):
+                    doppler_min_hz = float(doppler_band[0])
+                else:
+                    doppler_min_hz = 20.0
+                if float(bin_width_hz) <= 0.0 or (
+                    BLACKMAN_HARRIS_MAINLOBE_HALF_BINS * float(bin_width_hz)
+                    >= doppler_min_hz
+                ):
+                    continue
             snr = spec.get("snr_db")
             dop = spec.get("doppler") or {}
             dom_snr = dop.get("dominant_snr_db")

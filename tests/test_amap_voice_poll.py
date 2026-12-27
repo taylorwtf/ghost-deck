@@ -487,6 +487,322 @@ function makeHarness(opts) {
             f"Voice polling Node.js test failed:\n{proc.stdout}\n{proc.stderr}",
         )
 
+    def test_voice_poll_watchdog_generation_guard_and_state_whitelist(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not available")
+
+        js_test = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+const src = fs.readFileSync(process.argv[1], "utf8");
+const start = src.indexOf("class MapCore {");
+const end = src.indexOf("class RestBridge {");
+assert(start > 0 && end > start, "Could not locate MapCore class");
+const mapCoreCode = src.slice(start, end) + "\nmodule.exports = MapCore;";
+
+function flushMicrotasks() {
+  return new Promise((r) => setImmediate(r)).then(() => new Promise((r) => setImmediate(r)));
+}
+
+function makeHarness() {
+  const store = { amap_voice: "http://127.0.0.1:8321" };
+  const localStorage = {
+    getItem: (k) => (Object.prototype.hasOwnProperty.call(store, k) ? store[k] : null),
+    setItem: (k, v) => { store[k] = String(v); },
+    removeItem: (k) => { delete store[k]; },
+  };
+
+  const listeners = {};
+  const doc = {
+    hidden: false,
+    createElement: (tag) => ({ tagName: tag.toUpperCase() }),
+    addEventListener: (ev, fn) => {
+      (listeners[ev] = listeners[ev] || []).push(fn);
+    },
+  };
+
+  let nextTimerId = 1;
+  const timers = new Map();
+  const scheduledDelays = [];
+
+  const setTimeoutMock = (fn, delay) => {
+    const id = nextTimerId++;
+    timers.set(id, { fn, delay });
+    scheduledDelays.push(delay);
+    return id;
+  };
+  const clearTimeoutMock = (id) => {
+    timers.delete(id);
+  };
+
+  const fetchCalls = [];
+  let fetchHandler = () => new Promise(() => {});
+
+  const fetchMock = (url, init) => {
+    fetchCalls.push({ url, init });
+    return fetchHandler(url, init);
+  };
+
+  const sandbox = {
+    localStorage,
+    document: doc,
+    fetch: fetchMock,
+    setTimeout: setTimeoutMock,
+    clearTimeout: clearTimeoutMock,
+    setInterval: () => { throw new Error("setInterval must not be called"); },
+    clearInterval: () => {},
+    safeImageUrl: () => null,
+    module: { exports: null },
+  };
+
+  vm.runInNewContext(mapCoreCode, sandbox);
+  const MapCore = sandbox.module.exports;
+
+  const classes = new Set();
+  const hico = { textContent: "", appendChild: () => {} };
+  const htx = { textContent: "" };
+  const btn = {
+    onclick: null,
+    classList: {
+      remove: (...args) => {
+        args.forEach((c) => classes.delete(c));
+      },
+      add: (...args) => {
+        args.forEach((c) => {
+          if (!c || /\s/.test(c)) {
+            const err = new Error("The token provided ('" + c + "') contains HTML space characters, which are not valid in tokens.");
+            err.name = "InvalidCharacterError";
+            throw err;
+          }
+          classes.add(c);
+        });
+      },
+      contains: (c) => classes.has(c),
+    },
+    querySelector: (sel) => {
+      if (sel === ".hico") return hico;
+      if (sel === ".htx") return htx;
+      return null;
+    },
+  };
+
+  const toasts = [];
+  const core = Object.create(MapCore.prototype);
+  core.el = (sel) => (sel === "#bHermes" ? btn : null);
+  core.toast = (msg) => toasts.push(msg);
+
+  function fireNextTimer() {
+    const first = timers.entries().next();
+    assert(!first.done, "Expected a pending timer to fire");
+    const [id, entry] = first.value;
+    timers.delete(id);
+    entry.fn();
+    return entry.delay;
+  }
+
+  return {
+    core,
+    btn,
+    htx,
+    classes,
+    doc,
+    listeners,
+    timers,
+    scheduledDelays,
+    fetchCalls,
+    setFetchHandler: (fn) => { fetchHandler = fn; },
+    toasts,
+    fireNextTimer,
+  };
+}
+
+(async () => {
+  // 1. Never-settling /status fetch triggers 5000ms watchdog, clears _voicePolling, paints offline, schedules backoff
+  const h = makeHarness();
+  h.core.voiceInit();
+  assert.strictEqual(h.core._voiceWatchdog, null);
+  assert.ok(h.core._voicePollGen >= 1);
+
+  let resolveHung1 = null;
+  h.setFetchHandler(() => new Promise((resolve) => {
+    resolveHung1 = resolve;
+  }));
+  const initDelay = h.fireNextTimer();
+  assert.strictEqual(initDelay, 1500);
+  assert.strictEqual(h.core._voicePolling, true);
+  assert.strictEqual(h.timers.size, 1, "Watchdog timer must be armed during in-flight fetch");
+  assert.ok(h.core._voiceWatchdog !== null);
+
+  const watchdogDelay = h.fireNextTimer();
+  assert.strictEqual(watchdogDelay, 5000, "Watchdog timeout should be 5000ms");
+  assert.strictEqual(h.core._voiceWatchdog, null, "Watchdog handle must be cleared on timeout");
+  assert.strictEqual(h.core._voicePolling, false, "_voicePolling must be cleared on watchdog timeout");
+  assert.strictEqual(h.core._voiceFails, 1, "_voiceFails must increment on watchdog timeout");
+  assert.strictEqual(h.core._vState, "offline");
+  assert.strictEqual(h.htx.textContent, "OFFLINE");
+  assert.ok(h.classes.has("st-offline"));
+  assert.strictEqual(h.timers.size, 1, "Backoff timer must be scheduled after watchdog timeout");
+  assert.strictEqual(h.scheduledDelays[h.scheduledDelays.length - 1], 3000, "1st watchdog fail -> 3000ms backoff");
+
+  // 2. Late response from timed-out generation is ignored and does not overwrite newer state or schedule extra timers
+  // Start a newer poll that stays in flight while the stale poll resolves
+  let resolveNewPoll = null;
+  h.setFetchHandler(() => new Promise((resolve) => {
+    resolveNewPoll = resolve;
+  }));
+  const backoffDelay = h.fireNextTimer();
+  assert.strictEqual(backoffDelay, 3000);
+  assert.strictEqual(h.core._voicePolling, true);
+  const activeWatchdogId = h.core._voiceWatchdog;
+  assert.ok(activeWatchdogId !== null);
+  const timersCountBeforeStale = h.timers.size;
+
+  // Stale generation resolves with "speaking" and a toast reply — must be completely ignored
+  resolveHung1({
+    ok: true,
+    status: 200,
+    json: () => Promise.resolve({ state: "speaking", reply: "stale reply" }),
+  });
+  await flushMicrotasks();
+  assert.strictEqual(h.core._voicePolling, true, "Stale resolve must not clear active _voicePolling");
+  assert.strictEqual(h.core._voiceWatchdog, activeWatchdogId, "Stale resolve must not clear active _voiceWatchdog");
+  assert.strictEqual(h.core._vState, "offline", "Stale resolve must not overwrite state");
+  assert.strictEqual(h.toasts.length, 0, "Stale resolve must not emit toast");
+  assert.strictEqual(h.timers.size, timersCountBeforeStale, "Stale resolve must not schedule extra timers");
+
+  // Newer poll now resolves with "listening"
+  resolveNewPoll({
+    ok: true,
+    status: 200,
+    json: () => Promise.resolve({ state: "listening", reply: "" }),
+  });
+  await flushMicrotasks();
+  assert.strictEqual(h.core._voicePolling, false);
+  assert.strictEqual(h.core._voiceWatchdog, null);
+  assert.strictEqual(h.core._voiceFails, 0);
+  assert.strictEqual(h.core._vState, "listening");
+  assert.strictEqual(h.htx.textContent, "LISTENING");
+  assert.strictEqual(h.timers.size, 1);
+  assert.strictEqual(h.scheduledDelays[h.scheduledDelays.length - 1], 1500);
+
+  // Also verify late rejection from a timed-out generation is ignored
+  let rejectHung = null;
+  h.setFetchHandler(() => new Promise((_, reject) => {
+    rejectHung = reject;
+  }));
+  h.fireNextTimer();
+  assert.strictEqual(h.core._voicePolling, true);
+  assert.strictEqual(h.fireNextTimer(), 5000); // watchdog fires
+  assert.strictEqual(h.core._voiceFails, 1);
+
+  // Recover via #bHermes click after hung fetch timed out
+  const callsBeforeClick = h.fetchCalls.length;
+  h.setFetchHandler((url) => {
+    if (url.endsWith("/hold")) return Promise.resolve({ ok: true, status: 200 });
+    return Promise.resolve({
+      ok: true,
+      status: 200,
+      json: () => Promise.resolve({ state: "idle", reply: "" }),
+    });
+  });
+  h.btn.onclick();
+  await flushMicrotasks();
+  assert.strictEqual(h.fetchCalls.length, callsBeforeClick + 2, "#bHermes click must POST /hold and poll /status");
+  assert.strictEqual(h.core._voiceFails, 0);
+  assert.strictEqual(h.core._vState, "idle");
+  assert.strictEqual(h.htx.textContent, "HERMES");
+
+  // Now reject the old hung fetch — must not corrupt recovered "idle" state or bump _voiceFails
+  rejectHung(new Error("late network abort"));
+  await flushMicrotasks();
+  assert.strictEqual(h.core._voiceFails, 0, "Late rejection must not increment _voiceFails");
+  assert.strictEqual(h.core._vState, "idle", "Late rejection must not overwrite recovered state");
+  assert.strictEqual(h.timers.size, 1, "Late rejection must not schedule extra timers");
+
+  // 3. visibilitychange hidden while fetch is hung clears all timers and allows immediate resume on visible
+  let resolveHungDuringHide = null;
+  h.setFetchHandler(() => new Promise((resolve) => {
+    resolveHungDuringHide = resolve;
+  }));
+  h.fireNextTimer(); // starts fetch + watchdog
+  assert.strictEqual(h.core._voicePolling, true);
+  assert.strictEqual(h.timers.size, 1);
+
+  h.doc.hidden = true;
+  h.listeners.visibilitychange[0]();
+  assert.strictEqual(h.timers.size, 0, "Hiding during hung fetch must leave zero active timers");
+  assert.strictEqual(h.core._voiceWatchdog, null, "Hiding must clear _voiceWatchdog");
+  assert.strictEqual(h.core._voicePolling, false, "Hiding must clear _voicePolling");
+
+  // Becoming visible again immediately starts a fresh poll even though old fetch never settled
+  const callsBeforeResume = h.fetchCalls.length;
+  h.setFetchHandler(() => Promise.resolve({
+    ok: true,
+    status: 200,
+    json: () => Promise.resolve({ state: "thinking", reply: "" }),
+  }));
+  h.doc.hidden = false;
+  h.listeners.visibilitychange[0]();
+  await flushMicrotasks();
+  assert.strictEqual(h.fetchCalls.length, callsBeforeResume + 1, "Visible resume must poll immediately after hung fetch");
+  assert.strictEqual(h.core._vState, "thinking");
+  assert.strictEqual(h.htx.textContent, "THINKING");
+
+  // Old hung fetch from before hide resolves late -> ignored
+  resolveHungDuringHide({
+    ok: true,
+    status: 200,
+    json: () => Promise.resolve({ state: "offline", reply: "ghost" }),
+  });
+  await flushMicrotasks();
+  assert.strictEqual(h.core._vState, "thinking", "Stale pre-hide fetch must not overwrite post-resume state");
+  assert.strictEqual(h.toasts.length, 0);
+
+  // 4. voiceState whitelist: whitespace, unknown, prototype keys, and non-strings fall back to "offline" without throwing
+  const invalidStates = ["busy now", "idle listening", "unknown", "toString", "constructor", "__proto__", "", null, undefined, 123, {}];
+  for (const bad of invalidStates) {
+    h.core.voiceState(h.btn, bad, null);
+    assert.strictEqual(h.core._vState, "offline", "Invalid state " + String(bad) + " must fall back to offline");
+    assert.strictEqual(h.htx.textContent, "OFFLINE");
+    assert.ok(h.classes.has("st-offline"));
+  }
+
+  // Known valid states still paint accurately
+  const expectedLabels = {
+    idle: "HERMES",
+    listening: "LISTENING",
+    transcribing: "HEARING",
+    thinking: "THINKING",
+    speaking: "SPEAKING",
+    offline: "OFFLINE",
+  };
+  for (const st of Object.keys(expectedLabels)) {
+    h.core.voiceState(h.btn, st, null);
+    assert.strictEqual(h.core._vState, st);
+    assert.strictEqual(h.htx.textContent, expectedLabels[st]);
+    assert.ok(h.classes.has("st-" + st));
+  }
+})().catch((e) => {
+  console.error(e);
+  process.exit(1);
+});
+"""
+        proc = subprocess.run(
+            [node, "-e", js_test, AMAP_JS],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(
+            proc.returncode,
+            0,
+            f"Voice watchdog/whitelist Node.js test failed:\n{proc.stdout}\n{proc.stderr}",
+        )
+
     def test_voice_url_default_settings_validation_destroy_and_card_lifecycle(self):
         node = shutil.which("node")
         if not node:

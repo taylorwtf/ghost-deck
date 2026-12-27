@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 import errno
 import json
+import math
 import os
 import socket
 import struct
@@ -54,7 +55,9 @@ from deck.lab.chronometer.io_utils import (
 )
 from deck.lab.chronometer.ntp_server import (
     LanNtpServer,
+    MAX_CLOCK_STEP_S,
     MODEM_QC_ROOT_DISPERSION_S,
+    NTP_HOLDOVER_DRIFT_RATE,
     NTP_LI_NONE,
     NTP_LI_UNSYNC,
     NTP_MODE_SERVER,
@@ -76,6 +79,7 @@ from deck.lab.chronometer.sources import (
     MAX_GNSS_STREAM_BUF_BYTES,
     RtcDriftMonitor,
     TimeSample,
+    _monotonic_now,
     ingest_gnss_stream_bytes,
     ingest_nmea_rmc,
     ingest_ubx_nav_pvt,
@@ -296,10 +300,27 @@ class TestChronometerLab(unittest.TestCase):
         self.assertEqual(iso, "2026-12-18T12:00:00Z")
         self.assertAlmostEqual(epoch, parse_utc_iso("2026-12-18T12:00:00Z"), places=3)  # type: ignore[arg-type]
 
-        # Simulate RTC drifting +1 second over 100 seconds (+10000 ppm)
+        def pack_rtc_epoch(epoch_s: float) -> bytes:
+            tm = time.gmtime(int(math.floor(epoch_s)))
+            return struct.pack(
+                RTC_TIME_STRUCT_FMT,
+                tm.tm_sec,
+                tm.tm_min,
+                tm.tm_hour,
+                tm.tm_mday,
+                tm.tm_mon - 1,
+                tm.tm_year - 1900,
+                (tm.tm_wday + 1) % 7,
+                tm.tm_yday - 1,
+                0,
+            )
+
+        # Simulate RTC drifting +1 second per 100 seconds (+10000 ppm) over 300s
         readings = [
-            struct.pack(RTC_TIME_STRUCT_FMT, 0, 0, 12, 18, 11, 126, 5, 351, 0),
-            struct.pack(RTC_TIME_STRUCT_FMT, 41, 1, 12, 18, 11, 126, 5, 351, 0),  # +101s
+            pack_rtc_epoch(epoch),
+            pack_rtc_epoch(epoch + 101.0),
+            pack_rtc_epoch(epoch + 202.0),
+            pack_rtc_epoch(epoch + 303.0),
         ]
         idx = {"i": 0}
 
@@ -312,15 +333,261 @@ class TestChronometerLab(unittest.TestCase):
             fake_rtc = Path(tmp) / "rtc0"
             fake_rtc.write_bytes(b"")
             mon = RtcDriftMonitor(rtc_path=fake_rtc, ioctl_fn=fake_ioctl)
-            s1 = mon.sample(local_ts=epoch)
+
+            s1 = mon.sample(local_ts=epoch, mono_ts=1000.0)
             self.assertTrue(s1["available"])
             self.assertAlmostEqual(s1["rtc_offset_s"], 0.0, places=3)
             self.assertIsNone(s1["rtc_drift_ppm"])
 
-            s2 = mon.sample(local_ts=epoch + 100.0)
+            # Below default min_window_s=300.0 -> drift suppressed during warmup
+            s2 = mon.sample(local_ts=epoch + 100.0, mono_ts=1100.0)
             self.assertTrue(s2["available"])
             self.assertAlmostEqual(s2["rtc_offset_s"], 1.0, places=3)
-            self.assertAlmostEqual(s2["rtc_drift_ppm"], 10000.0, places=1)
+            self.assertIsNone(s2["rtc_drift_ppm"])
+
+            s3 = mon.sample(local_ts=epoch + 200.0, mono_ts=1200.0)
+            self.assertTrue(s3["available"])
+            self.assertAlmostEqual(s3["rtc_offset_s"], 2.0, places=3)
+            self.assertIsNone(s3["rtc_drift_ppm"])
+
+            s4 = mon.sample(local_ts=epoch + 300.0, mono_ts=1300.0)
+            self.assertTrue(s4["available"])
+            self.assertAlmostEqual(s4["rtc_offset_s"], 3.0, places=3)
+            self.assertAlmostEqual(s4["rtc_drift_ppm"], 10000.0, places=1)
+
+    def test_rtc_drift_quantization_jitter_and_warmup(self) -> None:
+        base_epoch = parse_utc_iso("2026-12-18T12:00:00Z")
+        assert base_epoch is not None
+        current_rtc = {"epoch": base_epoch}
+
+        def fake_ioctl(_fd: int, _req: int, buf: bytearray, _mutate: bool) -> int:
+            tm = time.gmtime(int(math.floor(current_rtc["epoch"])))
+            buf[:] = struct.pack(
+                RTC_TIME_STRUCT_FMT,
+                tm.tm_sec,
+                tm.tm_min,
+                tm.tm_hour,
+                tm.tm_mday,
+                tm.tm_mon - 1,
+                tm.tm_year - 1900,
+                (tm.tm_wday + 1) % 7,
+                tm.tm_yday - 1,
+                0,
+            )
+            return 0
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_rtc = Path(tmp) / "rtc0"
+            fake_rtc.write_bytes(b"")
+            mon = RtcDriftMonitor(rtc_path=fake_rtc, ioctl_fn=fake_ioctl)
+
+            # Poll a 0 ppm RTC at 2.015s intervals (1-second integer quantization)
+            dt = 2.015
+            max_abs_ppm = 0.0
+            last_res: dict[str, Any] = {}
+            for step in range(300):
+                elapsed = step * dt
+                now = base_epoch + 0.37 + elapsed
+                current_rtc["epoch"] = now
+                res = mon.sample(local_ts=now, mono_ts=5000.0 + elapsed)
+                last_res = res
+                if elapsed < 300.0:
+                    self.assertIsNone(res["rtc_drift_ppm"])
+                else:
+                    self.assertIsNotNone(res["rtc_drift_ppm"])
+                    max_abs_ppm = max(max_abs_ppm, abs(res["rtc_drift_ppm"]))
+
+            # Quantization noise over >=300s stays bounded well below legacy +488,833 ppm spikes
+            self.assertLess(max_abs_ppm, 1000.0)
+            self.assertLess(abs(last_res["rtc_drift_ppm"]), 150.0)
+
+    def test_rtc_drift_immune_to_wall_clock_slew_and_step(self) -> None:
+        base_epoch = parse_utc_iso("2026-12-18T12:00:00Z")
+        assert base_epoch is not None
+        current_rtc = {"epoch": base_epoch}
+
+        def fake_ioctl(_fd: int, _req: int, buf: bytearray, _mutate: bool) -> int:
+            tm = time.gmtime(int(math.floor(current_rtc["epoch"])))
+            buf[:] = struct.pack(
+                RTC_TIME_STRUCT_FMT,
+                tm.tm_sec,
+                tm.tm_min,
+                tm.tm_hour,
+                tm.tm_mday,
+                tm.tm_mon - 1,
+                tm.tm_year - 1900,
+                (tm.tm_wday + 1) % 7,
+                tm.tm_yday - 1,
+                0,
+            )
+            return 0
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_rtc = Path(tmp) / "rtc0"
+            fake_rtc.write_bytes(b"")
+            mon = RtcDriftMonitor(rtc_path=fake_rtc, ioctl_fn=fake_ioctl)
+
+            # Warm up 0 ppm RTC for 300s at exact 2s intervals
+            for elapsed in range(0, 302, 2):
+                current_rtc["epoch"] = base_epoch + elapsed
+                res = mon.sample(
+                    local_ts=base_epoch + elapsed,
+                    mono_ts=1000.0 + elapsed,
+                )
+            self.assertAlmostEqual(res["rtc_drift_ppm"], 0.0, places=3)
+
+            # +500 ms CLOCK_REALTIME slew changes rtc_offset_s but leaves rtc_drift_ppm at 0
+            current_rtc["epoch"] = base_epoch + 302
+            slew_res = mon.sample(
+                local_ts=base_epoch + 302.5,
+                mono_ts=1302.0,
+            )
+            self.assertAlmostEqual(slew_res["rtc_offset_s"], -0.5, places=3)
+            self.assertAlmostEqual(slew_res["rtc_drift_ppm"], 0.0, places=3)
+
+            # -10 s CLOCK_REALTIME backward step changes rtc_offset_s but leaves rtc_drift_ppm at 0
+            current_rtc["epoch"] = base_epoch + 304
+            step_res = mon.sample(
+                local_ts=base_epoch + 294.0,
+                mono_ts=1304.0,
+            )
+            self.assertAlmostEqual(step_res["rtc_offset_s"], 10.0, places=3)
+            self.assertAlmostEqual(step_res["rtc_drift_ppm"], 0.0, places=3)
+
+    def test_rtc_drift_step_reset_non_monotonic_and_read_failure(self) -> None:
+        base_epoch = parse_utc_iso("2026-12-18T12:00:00Z")
+        assert base_epoch is not None
+        state: dict[str, Any] = {"epoch": base_epoch, "fail": False}
+
+        def fake_ioctl(_fd: int, _req: int, buf: bytearray, _mutate: bool) -> int:
+            if state["fail"]:
+                raise OSError(errno.EIO, "simulated rtc read failure")
+            tm = time.gmtime(int(math.floor(state["epoch"])))
+            buf[:] = struct.pack(
+                RTC_TIME_STRUCT_FMT,
+                tm.tm_sec,
+                tm.tm_min,
+                tm.tm_hour,
+                tm.tm_mday,
+                tm.tm_mon - 1,
+                tm.tm_year - 1900,
+                (tm.tm_wday + 1) % 7,
+                tm.tm_yday - 1,
+                0,
+            )
+            return 0
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_rtc = Path(tmp) / "rtc0"
+            fake_rtc.write_bytes(b"")
+            mon = RtcDriftMonitor(rtc_path=fake_rtc, ioctl_fn=fake_ioctl)
+
+            # Warm up to 300s
+            for elapsed in range(0, 302, 2):
+                state["epoch"] = base_epoch + elapsed
+                res = mon.sample(local_ts=base_epoch + elapsed, mono_ts=100.0 + elapsed)
+            self.assertAlmostEqual(res["rtc_drift_ppm"], 0.0, places=3)
+            window_len_before_fail = len(mon._samples)
+
+            # Failed read must return unavailable payload without altering sample window
+            state["fail"] = True
+            fail_res = mon.sample(local_ts=base_epoch + 302, mono_ts=402.0)
+            self.assertFalse(fail_res["available"])
+            self.assertEqual(fail_res["errno"], errno.EIO)
+            self.assertIsNone(fail_res["rtc_offset_s"])
+            self.assertAlmostEqual(fail_res["rtc_drift_ppm"], 0.0, places=3)
+            self.assertEqual(len(mon._samples), window_len_before_fail)
+
+            # Recovery read continues using existing window
+            state["fail"] = False
+            state["epoch"] = base_epoch + 304
+            ok_res = mon.sample(local_ts=base_epoch + 304, mono_ts=404.0)
+            self.assertTrue(ok_res["available"])
+            self.assertAlmostEqual(ok_res["rtc_drift_ppm"], 0.0, places=3)
+
+            # RTC step (+10s > step_threshold_s=2.0) resets window and clears drift
+            state["epoch"] = base_epoch + 316
+            step_res = mon.sample(local_ts=base_epoch + 306, mono_ts=406.0)
+            self.assertTrue(step_res["available"])
+            self.assertIsNone(step_res["rtc_drift_ppm"])
+            self.assertEqual(len(mon._samples), 1)
+
+            # Re-warming for < 300s stays None, then recovers at 300s
+            for extra in range(2, 300, 2):
+                state["epoch"] = base_epoch + 316 + extra
+                mid_res = mon.sample(
+                    local_ts=base_epoch + 306 + extra,
+                    mono_ts=406.0 + extra,
+                )
+                self.assertIsNone(mid_res["rtc_drift_ppm"])
+            state["epoch"] = base_epoch + 316 + 300
+            recovered = mon.sample(local_ts=base_epoch + 606, mono_ts=706.0)
+            self.assertAlmostEqual(recovered["rtc_drift_ppm"], 0.0, places=3)
+
+            # Non-advancing mono_ts resets window and clears drift
+            non_mono = mon.sample(local_ts=base_epoch + 608, mono_ts=706.0)
+            self.assertIsNone(non_mono["rtc_drift_ppm"])
+            self.assertEqual(len(mon._samples), 1)
+
+    def test_rtc_drift_max_window_eviction_fusion_forward_and_mono_fallback(self) -> None:
+        base_epoch = parse_utc_iso("2026-12-18T12:00:00Z")
+        assert base_epoch is not None
+        current_rtc = {"epoch": base_epoch}
+
+        def fake_ioctl(_fd: int, _req: int, buf: bytearray, _mutate: bool) -> int:
+            tm = time.gmtime(int(math.floor(current_rtc["epoch"])))
+            buf[:] = struct.pack(
+                RTC_TIME_STRUCT_FMT,
+                tm.tm_sec,
+                tm.tm_min,
+                tm.tm_hour,
+                tm.tm_mday,
+                tm.tm_mon - 1,
+                tm.tm_year - 1900,
+                (tm.tm_wday + 1) % 7,
+                tm.tm_yday - 1,
+                0,
+            )
+            return 0
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_rtc = root / "rtc0"
+            fake_rtc.write_bytes(b"")
+
+            # Verify max_window_s eviction keeps only recent samples
+            mon = RtcDriftMonitor(
+                rtc_path=fake_rtc,
+                ioctl_fn=fake_ioctl,
+                min_window_s=100.0,
+                max_window_s=200.0,
+            )
+            for elapsed in range(0, 501, 100):
+                current_rtc["epoch"] = base_epoch + elapsed
+                mon.sample(local_ts=base_epoch + elapsed, mono_ts=float(elapsed))
+            self.assertLessEqual(mon._samples[-1][0] - mon._samples[0][0], 200.0)
+
+            # Verify ChronometerFusion.poll forwards mono_ts to RtcDriftMonitor
+            fusion = ChronometerFusion(
+                gnss_status_path=root / "gnss_status.json",
+                gnss_jsonl_path=root / "gnss_lab.jsonl",
+                decode_state_path=root / "decode_state.json",
+                rtc_path=fake_rtc,
+                ioctl_fn=fake_ioctl,
+            )
+            for elapsed in range(0, 301, 100):
+                current_rtc["epoch"] = base_epoch + elapsed
+                # Introduce wall-clock jitter on the last poll; mono_ts remains steady
+                wall_ts = base_epoch + elapsed + (5.0 if elapsed == 300 else 0.0)
+                polled = fusion.poll(now_ts=wall_ts, mono_ts=2000.0 + elapsed)
+            self.assertTrue(polled["rtc"]["available"])
+            self.assertAlmostEqual(polled["rtc"]["rtc_offset_s"], -5.0, places=3)
+            self.assertAlmostEqual(polled["rtc"]["rtc_drift_ppm"], 0.0, places=3)
+
+        # Verify _monotonic_now falls back to time.monotonic() when CLOCK_MONOTONIC_RAW is absent
+        with mock.patch.object(time, "CLOCK_MONOTONIC_RAW", None, create=True):
+            with mock.patch.object(time, "monotonic", return_value=12345.678):
+                self.assertAlmostEqual(_monotonic_now(), 12345.678, places=6)
 
     def test_gnss_nmea_and_ubx_utc_ingestion(self) -> None:
         # Valid NMEA RMC
@@ -1133,7 +1400,12 @@ class TestChronometerLab(unittest.TestCase):
             libc=libc_ok,
             monotonic_fn=lambda: mono_now[0],
         )
-        server = LanNtpServer(bind_addr="127.0.0.1", port=0, clock_fn=lambda: clock_now[0])
+        server = LanNtpServer(
+            bind_addr="127.0.0.1",
+            port=0,
+            clock_fn=lambda: clock_now[0],
+            monotonic_fn=lambda: mono_now[0],
+        )
         self.assertTrue(server.start())
         assert server.bound_port is not None
 
@@ -1388,10 +1660,12 @@ class TestChronometerLab(unittest.TestCase):
 
     def test_ntp_holdover_ttl_gnss_and_lte_expiry_and_dispersion(self) -> None:
         clock_now = [1766061300.0]
+        mono_now = [5000.0]
         server = LanNtpServer(
             bind_addr="127.0.0.1",
             port=0,
             clock_fn=lambda: clock_now[0],
+            monotonic_fn=lambda: mono_now[0],
             max_gnss_age_s=30.0,
             max_decode_state_age_s=120.0,
         )
@@ -1438,6 +1712,7 @@ class TestChronometerLab(unittest.TestCase):
 
                 # Still live at total age 25s (10s initial + 15s elapsed), with larger dispersion
                 clock_now[0] += 15.0
+                mono_now[0] += 15.0
                 rep_holdover = _query(sock)
                 self.assertEqual(rep_holdover["li"], NTP_LI_NONE)
                 self.assertEqual(rep_holdover["stratum"], 1)
@@ -1445,6 +1720,7 @@ class TestChronometerLab(unittest.TestCase):
 
                 # Past 30s TTL (total age 31s) -> STANDBY (LI=3, stratum=16, ref_id=INIT)
                 clock_now[0] += 6.0
+                mono_now[0] += 6.0
                 rep_expired = _query(sock)
                 self.assertEqual(rep_expired["li"], NTP_LI_UNSYNC)
                 self.assertEqual(rep_expired["stratum"], NTP_STRATUM_UNSYNC)
@@ -1452,6 +1728,7 @@ class TestChronometerLab(unittest.TestCase):
 
                 # 2. Live LTE modem qc_offset with 120s TTL
                 clock_now[0] = 1766065000.0
+                mono_now[0] = 8700.0
                 lte_sample = TimeSample(
                     source="modem_qc_offset",
                     state=STATE_LIVE_MODEM_QC,
@@ -1479,6 +1756,7 @@ class TestChronometerLab(unittest.TestCase):
 
                 # At age 60s -> still live with higher dispersion
                 clock_now[0] += 60.0
+                mono_now[0] += 60.0
                 rep_lte_mid = _query(sock)
                 self.assertEqual(rep_lte_mid["li"], NTP_LI_NONE)
                 self.assertEqual(rep_lte_mid["stratum"], MODEM_QC_STRATUM)
@@ -1488,6 +1766,7 @@ class TestChronometerLab(unittest.TestCase):
 
                 # At age 121s -> expired to STANDBY
                 clock_now[0] += 61.0
+                mono_now[0] += 61.0
                 rep_lte_expired = _query(sock)
                 self.assertEqual(rep_lte_expired["li"], NTP_LI_UNSYNC)
                 self.assertEqual(rep_lte_expired["stratum"], NTP_STRATUM_UNSYNC)
@@ -1501,7 +1780,7 @@ class TestChronometerLab(unittest.TestCase):
         now = 1766069000.0
         req = build_client_query(tx_unix=now - 0.05)
 
-        # Backward wall-clock step during slewing: recv_unix < updated_unix does not expire
+        # Backward wall-clock step: recv_unix < updated_unix must demote to STANDBY
         ref_backstep = NtpReferenceState(
             state=STATE_LIVE_GNSS,
             stratum=1,
@@ -1514,10 +1793,12 @@ class TestChronometerLab(unittest.TestCase):
         built_back = build_ntp_reply(req, ref_backstep, recv_unix=now, tx_unix=now + 0.001)
         assert built_back is not None
         reply_back, is_standby_back = built_back
-        self.assertFalse(is_standby_back)
+        self.assertTrue(is_standby_back)
         dec_back = decode_ntp_packet(reply_back)
         assert dec_back is not None
-        self.assertEqual(dec_back["root_dispersion"], seconds_to_ntp_short(0.015))
+        self.assertEqual(dec_back["li"], NTP_LI_UNSYNC)
+        self.assertEqual(dec_back["stratum"], NTP_STRATUM_UNSYNC)
+        self.assertEqual(dec_back["ref_id_ascii"], "INIT")
 
         # Direct caller setting max_age_s without updated_unix cannot prove freshness -> STANDBY
         ref_no_ts_with_ttl = NtpReferenceState(
@@ -1537,6 +1818,303 @@ class TestChronometerLab(unittest.TestCase):
         assert dec_missing is not None
         self.assertEqual(dec_missing["li"], NTP_LI_UNSYNC)
         self.assertEqual(dec_missing["stratum"], NTP_STRATUM_UNSYNC)
+
+    def test_ntp_monotonic_age_and_clock_step_rejection(self) -> None:
+        base_unix = 1766069500.0
+        base_mono = 1000.0
+        req = build_client_query(tx_unix=base_unix - 0.05)
+
+        def _assert_standby(reply_bytes: bytes, is_standby: bool) -> None:
+            self.assertTrue(is_standby)
+            dec = decode_ntp_packet(reply_bytes)
+            assert dec is not None
+            self.assertEqual(dec["li"], NTP_LI_UNSYNC)
+            self.assertEqual(dec["stratum"], NTP_STRATUM_UNSYNC)
+            self.assertEqual(dec["ref_id_ascii"], "INIT")
+
+        ref_live = NtpReferenceState(
+            state=STATE_LIVE_GNSS,
+            stratum=1,
+            ref_id="GNSS",
+            offset_s=0.25,
+            ref_epoch=base_unix + 0.25,
+            updated_unix=base_unix,
+            updated_mono=base_mono,
+            max_age_s=30.0,
+        )
+
+        # 1. Unit checks on build_ntp_reply: backward -3600s step with +120s elapsed -> STANDBY
+        built_step_back = build_ntp_reply(
+            req,
+            ref_live,
+            recv_unix=base_unix - 3600.0 + 120.0,
+            tx_unix=base_unix - 3600.0 + 120.001,
+            recv_mono=base_mono + 120.0,
+        )
+        assert built_step_back is not None
+        _assert_standby(*built_step_back)
+
+        # Forward wall-clock step within TTL (+5s wall vs +1s mono, delta=4s > MAX_CLOCK_STEP_S)
+        built_step_fwd = build_ntp_reply(
+            req,
+            ref_live,
+            recv_unix=base_unix + 5.0,
+            tx_unix=base_unix + 5.001,
+            recv_mono=base_mono + 1.0,
+        )
+        assert built_step_fwd is not None
+        _assert_standby(*built_step_fwd)
+
+        # Inverted tx_unix < recv_unix (mid-reply clock step) -> STANDBY
+        built_inverted = build_ntp_reply(
+            req,
+            ref_live,
+            recv_unix=base_unix + 2.0,
+            tx_unix=base_unix + 1.9,
+            recv_mono=base_mono + 2.0,
+        )
+        assert built_inverted is not None
+        _assert_standby(*built_inverted)
+
+        # Monotonic TTL expiration (mono_age_s=31s > 30s) even if wall clock stayed within TTL
+        built_mono_ttl = build_ntp_reply(
+            req,
+            ref_live,
+            recv_unix=base_unix + 10.0,
+            tx_unix=base_unix + 10.001,
+            recv_mono=base_mono + 31.0,
+        )
+        assert built_mono_ttl is not None
+        _assert_standby(*built_mono_ttl)
+
+        # Negative mono_age_s -> STANDBY
+        built_neg_mono = build_ntp_reply(
+            req,
+            ref_live,
+            recv_unix=base_unix + 1.0,
+            tx_unix=base_unix + 1.001,
+            recv_mono=base_mono - 0.1,
+        )
+        assert built_neg_mono is not None
+        _assert_standby(*built_neg_mono)
+
+        # Non-finite recv_mono or updated_mono -> STANDBY
+        for bad_mono in (float("nan"), float("inf"), float("-inf")):
+            built_bad_recv = build_ntp_reply(
+                req,
+                ref_live,
+                recv_unix=base_unix + 1.0,
+                tx_unix=base_unix + 1.001,
+                recv_mono=bad_mono,
+            )
+            assert built_bad_recv is not None
+            _assert_standby(*built_bad_recv)
+
+            ref_bad_mono = NtpReferenceState(
+                state=STATE_LIVE_GNSS,
+                stratum=1,
+                ref_id="GNSS",
+                offset_s=0.25,
+                ref_epoch=base_unix + 0.25,
+                updated_unix=base_unix,
+                updated_mono=bad_mono,
+                max_age_s=30.0,
+            )
+            built_bad_updated = build_ntp_reply(
+                req,
+                ref_bad_mono,
+                recv_unix=base_unix + 1.0,
+                tx_unix=base_unix + 1.001,
+                recv_mono=base_mono + 1.0,
+            )
+            assert built_bad_updated is not None
+            _assert_standby(*built_bad_updated)
+
+        # Small kernel slew within MAX_CLOCK_STEP_S stays live and uses mono_age_s for dispersion
+        slew_mono_age = 20.0
+        slew_raw_age = slew_mono_age + (MAX_CLOCK_STEP_S * 0.2)
+        built_slew = build_ntp_reply(
+            req,
+            ref_live,
+            recv_unix=base_unix + slew_raw_age,
+            tx_unix=base_unix + slew_raw_age + 0.001,
+            recv_mono=base_mono + slew_mono_age,
+        )
+        assert built_slew is not None
+        reply_slew, is_standby_slew = built_slew
+        self.assertFalse(is_standby_slew)
+        dec_slew = decode_ntp_packet(reply_slew)
+        assert dec_slew is not None
+        self.assertEqual(dec_slew["stratum"], 1)
+        self.assertEqual(
+            dec_slew["root_dispersion"],
+            seconds_to_ntp_short(0.015 + slew_mono_age * NTP_HOLDOVER_DRIFT_RATE),
+        )
+
+        # Early-boot negative updated_mono (mono_ts < sample_age_s) stays live while mono_age_s >= 0
+        ref_early_boot = NtpReferenceState(
+            state=STATE_LIVE_GNSS,
+            stratum=1,
+            ref_id="GNSS",
+            offset_s=0.1,
+            ref_epoch=base_unix + 0.1,
+            updated_unix=base_unix - 10.0,
+            updated_mono=-8.0,
+            max_age_s=30.0,
+        )
+        built_boot = build_ntp_reply(
+            req,
+            ref_early_boot,
+            recv_unix=base_unix + 2.0,
+            tx_unix=base_unix + 2.001,
+            recv_mono=4.0,
+        )
+        assert built_boot is not None
+        reply_boot, is_standby_boot = built_boot
+        self.assertFalse(is_standby_boot)
+        dec_boot = decode_ntp_packet(reply_boot)
+        assert dec_boot is not None
+        self.assertEqual(dec_boot["stratum"], 1)
+        self.assertEqual(
+            dec_boot["root_dispersion"],
+            seconds_to_ntp_short(0.015 + 12.0 * NTP_HOLDOVER_DRIFT_RATE),
+        )
+
+        # 2. Live UDP LanNtpServer tests for clock steps, non-finite monotonic, and recovery
+        clock_now = [base_unix]
+        mono_now: list[float] = [2.0]  # Early-boot monotonic clock
+        server = LanNtpServer(
+            bind_addr="127.0.0.1",
+            port=0,
+            clock_fn=lambda: clock_now[0],
+            monotonic_fn=lambda: mono_now[0],
+            max_gnss_age_s=30.0,
+            max_decode_state_age_s=120.0,
+        )
+        self.assertTrue(server.start())
+        assert server.bound_port is not None
+
+        def _query(sock: socket.socket) -> dict[str, Any]:
+            pkt = build_client_query(tx_unix=clock_now[0] - 0.05)
+            sock.sendto(pkt, ("127.0.0.1", server.bound_port))
+            raw, _ = sock.recvfrom(512)
+            dec = decode_ntp_packet(raw)
+            assert dec is not None
+            return dec
+
+        def _push_gnss(offset_s: float = 0.25, age_s: float = 0.0) -> None:
+            sample = TimeSample(
+                source="gnss_status",
+                state=STATE_LIVE_GNSS,
+                stratum=1,
+                ref_id="GNSS",
+                ref_epoch=clock_now[0] + offset_s,
+                local_ts=clock_now[0],
+                offset_s=offset_s,
+                utc_time="2026-12-18T14:51:40.250000Z",
+                age_s=age_s,
+            )
+            server.update_reference(
+                {
+                    "state": STATE_LIVE_GNSS,
+                    "stratum": 1,
+                    "ref_id": "GNSS",
+                    "offset_s": offset_s,
+                    "sample": sample,
+                }
+            )
+
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.settimeout(2.0)
+            try:
+                # Early-boot sample (mono_ts=2.0, age_s=10.0 -> updated_mono=-8.0) is live
+                _push_gnss(offset_s=0.25, age_s=10.0)
+                rep_boot = _query(sock)
+                self.assertEqual(rep_boot["li"], NTP_LI_NONE)
+                self.assertEqual(rep_boot["stratum"], 1)
+                self.assertEqual(rep_boot["ref_id_ascii"], "GNSS")
+
+                # Backward -3600s wall-clock step with +120s monotonic elapsed -> STANDBY
+                mono_now[0] = 5000.0
+                _push_gnss(offset_s=0.25, age_s=0.0)
+                rep_ok = _query(sock)
+                self.assertEqual(rep_ok["stratum"], 1)
+
+                clock_now[0] = base_unix - 3600.0 + 120.0
+                mono_now[0] += 120.0
+                rep_back_3600 = _query(sock)
+                self.assertEqual(rep_back_3600["li"], NTP_LI_UNSYNC)
+                self.assertEqual(rep_back_3600["stratum"], NTP_STRATUM_UNSYNC)
+                self.assertEqual(rep_back_3600["ref_id_ascii"], "INIT")
+
+                # Recovery on fresh GNSS update after -3600s step -> live again with new anchor
+                _push_gnss(offset_s=3600.25, age_s=0.0)
+                rep_recovered = _query(sock)
+                self.assertEqual(rep_recovered["li"], NTP_LI_NONE)
+                self.assertEqual(rep_recovered["stratum"], 1)
+                self.assertEqual(rep_recovered["ref_id_ascii"], "GNSS")
+                self.assertAlmostEqual(
+                    rep_recovered["tx_unix"], clock_now[0] + 3600.25, places=4
+                )
+
+                # Backward -600s wall-clock step within TTL (+5s mono) -> STANDBY
+                clock_now[0] -= 600.0
+                mono_now[0] += 5.0
+                rep_back_600 = _query(sock)
+                self.assertEqual(rep_back_600["li"], NTP_LI_UNSYNC)
+                self.assertEqual(rep_back_600["stratum"], NTP_STRATUM_UNSYNC)
+                self.assertEqual(rep_back_600["ref_id_ascii"], "INIT")
+
+                # Recovery then forward +5s wall-clock step within TTL (+1s mono) -> STANDBY
+                _push_gnss(offset_s=0.1, age_s=0.0)
+                self.assertEqual(_query(sock)["stratum"], 1)
+                clock_now[0] += 5.0
+                mono_now[0] += 1.0
+                rep_fwd_step = _query(sock)
+                self.assertEqual(rep_fwd_step["li"], NTP_LI_UNSYNC)
+                self.assertEqual(rep_fwd_step["stratum"], NTP_STRATUM_UNSYNC)
+                self.assertEqual(rep_fwd_step["ref_id_ascii"], "INIT")
+
+                # Monotonic TTL expiration (mono +31s) -> STANDBY
+                _push_gnss(offset_s=0.1, age_s=0.0)
+                self.assertEqual(_query(sock)["stratum"], 1)
+                clock_now[0] += 31.0
+                mono_now[0] += 31.0
+                rep_ttl = _query(sock)
+                self.assertEqual(rep_ttl["li"], NTP_LI_UNSYNC)
+                self.assertEqual(rep_ttl["stratum"], NTP_STRATUM_UNSYNC)
+
+                # Non-finite monotonic in update_reference() demotes to STANDBY
+                saved_mono = mono_now[0]
+                for bad_mono in (float("nan"), float("inf"), float("-inf")):
+                    mono_now[0] = bad_mono
+                    _push_gnss(offset_s=0.1, age_s=0.0)
+                    mono_now[0] = saved_mono
+                    rep_bad_upd = _query(sock)
+                    self.assertEqual(rep_bad_upd["li"], NTP_LI_UNSYNC)
+                    self.assertEqual(rep_bad_upd["stratum"], NTP_STRATUM_UNSYNC)
+                    self.assertTrue(server.status()["running"])
+
+                # Non-finite monotonic during _serve_loop() demotes to STANDBY without crashing
+                _push_gnss(offset_s=0.1, age_s=0.0)
+                self.assertEqual(_query(sock)["stratum"], 1)
+                mono_now[0] = float("nan")
+                rep_bad_serve = _query(sock)
+                self.assertEqual(rep_bad_serve["li"], NTP_LI_UNSYNC)
+                self.assertEqual(rep_bad_serve["stratum"], NTP_STRATUM_UNSYNC)
+                self.assertTrue(server.status()["running"])
+
+                # Recovers cleanly once monotonic clock is finite again
+                mono_now[0] = saved_mono + 1.0
+                clock_now[0] += 1.0
+                rep_back_ok = _query(sock)
+                self.assertEqual(rep_back_ok["li"], NTP_LI_NONE)
+                self.assertEqual(rep_back_ok["stratum"], 1)
+            finally:
+                sock.close()
+        finally:
+            server.stop()
 
     def test_ntp_non_finite_guards_and_udp_thread_resilience(self) -> None:
         # Codec finite guards

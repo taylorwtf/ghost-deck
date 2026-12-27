@@ -486,13 +486,19 @@ class TestAmapRoomAllOnAndHeaderAllOff(unittest.TestCase):
                 page.evaluate(f'() => {{ window.amap.core.ringOn = true; window.amap.core.ringPct = 80; window.amap.core.endRing("{sw_id}"); }}')
                 page.wait_for_timeout(150)
 
-                # 5. Light sheet controls on switch.*: On, 25%, 50%, 100%, and #barB drag
+                # 5. Light sheet controls on switch.*: #barB and percentage presets are hidden; On/Off/Close remain
                 page.evaluate(f'() => window.amap.core.openLightSheet("{sw_id}")')
-                for act in ("on", "25", "50", "100"):
-                    page.locator(f'#sheet button[data-act="{act}"]').click()
-                    page.wait_for_timeout(80)
-                self._drag_bar(page, "#barB", 0.65)
-                page.wait_for_timeout(150)
+                self.assertEqual(page.locator("#barB").count(), 0, "switch.* sheet must omit #barB")
+                for pct_act in ("25", "50", "100"):
+                    self.assertEqual(
+                        page.locator(f'#sheet button[data-act="{pct_act}"]').count(),
+                        0,
+                        f"switch.* sheet must omit {pct_act}% button",
+                    )
+                page.locator('#sheet button[data-act="on"]').click()
+                page.wait_for_timeout(120)
+                sw_header = page.locator("#sheet .hd span").text_content()
+                self.assertEqual(sw_header, "Kitchen \u00b7 on", "Non-dimmable lit switch header must show 'on' without '100%'")
 
                 # 6. Zero percentage still calls switch/turn_off
                 page.evaluate(f'async () => {{ await window.amap.core.turnOn("{sw_id}", 0); }}')
@@ -504,7 +510,7 @@ class TestAmapRoomAllOnAndHeaderAllOff(unittest.TestCase):
                 sw_off = [c for c in calls if c["path"] == "/api/services/switch/turn_off"]
                 light_on = [c for c in calls if c["path"] == "/api/services/light/turn_on"]
 
-                self.assertGreaterEqual(len(sw_on), 9, f"Expected switch/turn_on calls in {bmode} mode, got {len(sw_on)}")
+                self.assertGreaterEqual(len(sw_on), 5, f"Expected switch/turn_on calls in {bmode} mode, got {len(sw_on)}")
                 for c in sw_on:
                     self.assertEqual(c["status"], 200, f"switch/turn_on rejected in {bmode}: {c}")
                     self.assertEqual(c["data"], {"entity_id": sw_id}, f"Unexpected keys in switch/turn_on ({bmode}): {c['data']}")
@@ -884,39 +890,88 @@ class TestAmapRoomAllOnAndHeaderAllOff(unittest.TestCase):
                 page.mouse.up()
                 page.wait_for_timeout(150)
 
-            # 1. Unreachable "on" lamp sheet
+            # 1. Unreachable "on" lamp sheet: controls are disabled and send zero calls; Close stays active
             hall_sheet = page.evaluate(
                 """() => {
                     window.amap.core.openLightSheet("light.hallway_hall");
+                    const acts = Array.from(document.querySelectorAll("#sheet button[data-act]")).map((b) => ({
+                        act: b.dataset.act,
+                        disabled: b.disabled,
+                        ariaDisabled: b.getAttribute("aria-disabled"),
+                        hasCls: b.classList.contains("is-disabled"),
+                    }));
+                    const bars = Array.from(document.querySelectorAll("#sheet .bar")).map((el) => ({
+                        id: el.id,
+                        ariaDisabled: el.getAttribute("aria-disabled"),
+                        hasCls: el.classList.contains("is-disabled"),
+                    }));
+                    const swatchesDisabled = Array.from(document.querySelectorAll("#sheet .swatch")).every(
+                        (el) => el.getAttribute("aria-disabled") === "true" && el.classList.contains("is-disabled")
+                    );
+                    const startChipsDisabled = Array.from(document.querySelectorAll("#sheet .achip"))
+                        .filter((el) => el.dataset.anim !== "stop")
+                        .every((el) => el.getAttribute("aria-disabled") === "true" && el.classList.contains("is-disabled"));
                     return {
                         span: document.querySelector("#sheet .hd span").textContent,
                         fillWidth: document.querySelector("#barB .fill").style.width,
                         pct: document.querySelector("#barB .pct").textContent,
                         sheetKBefore: window.amap.core.sheetK,
+                        sheetHBefore: window.amap.core.sheetH,
+                        sheetSBefore: window.amap.core.sheetS,
+                        acts,
+                        bars,
+                        swatchesDisabled,
+                        startChipsDisabled,
                     };
                 }"""
             )
             self.assertEqual(hall_sheet["span"], "Hallway \u00b7 no link")
             self.assertEqual(hall_sheet["fillWidth"], "0%")
             self.assertEqual(hall_sheet["pct"], "\u2014")
+            for btn in hall_sheet["acts"]:
+                if btn["act"] == "close":
+                    self.assertFalse(btn["disabled"], "Close button must stay enabled on unreachable sheet")
+                    self.assertIsNone(btn["ariaDisabled"])
+                    self.assertFalse(btn["hasCls"])
+                else:
+                    self.assertTrue(btn["disabled"], f"Button {btn['act']} must be disabled on unreachable sheet")
+                    self.assertEqual(btn["ariaDisabled"], "true")
+                    self.assertTrue(btn["hasCls"])
+            self.assertGreaterEqual(len(hall_sheet["bars"]), 4)
+            for bar in hall_sheet["bars"]:
+                self.assertEqual(bar["ariaDisabled"], "true", f"Bar {bar['id']} must have aria-disabled=true")
+                self.assertTrue(bar["hasCls"], f"Bar {bar['id']} must have is-disabled class")
+            self.assertTrue(hall_sheet["swatchesDisabled"], "Swatches must be disabled on unreachable sheet")
+            self.assertTrue(hall_sheet["startChipsDisabled"], "Animation start chips must be disabled on unreachable sheet")
 
             drag_bar_k(0.8)
-            hall_k_after = page.evaluate("() => window.amap.core.sheetK")
-            self.assertNotEqual(hall_k_after, hall_sheet["sheetKBefore"])
-            with self.mock_ha_store.lock:
-                turn_on_calls = [c for c in self.mock_ha_store.service_calls if c["service"] == "turn_on"]
-            self.assertEqual(len(turn_on_calls), 0, "#barK drag on unreachable 'on' lamp must not call turn_on")
-
-            # Explicit On button remains functional for retrying a recovering lamp
-            page.locator('#sheet button[data-act="on"]').click()
+            self._drag_bar(page, "#barB", 0.7)
+            self._drag_bar(page, "#barH", 0.6)
+            self._drag_bar(page, "#barS", 0.5)
+            page.locator("#sheet .swatch").first.click()
+            page.locator('#sheet .achip:not(.stop)').first.click()
+            # Even forced invocation of disabled button onclick must not dispatch HA calls
+            page.evaluate(
+                """() => {
+                    const btn = document.querySelector('#sheet button[data-act="on"]');
+                    if (btn && btn.onclick) btn.onclick();
+                }"""
+            )
             page.wait_for_timeout(150)
+            hall_after = page.evaluate(
+                "() => ({ k: window.amap.core.sheetK, h: window.amap.core.sheetH, s: window.amap.core.sheetS })"
+            )
+            self.assertEqual(hall_after["k"], hall_sheet["sheetKBefore"])
+            self.assertEqual(hall_after["h"], hall_sheet["sheetHBefore"])
+            self.assertEqual(hall_after["s"], hall_sheet["sheetSBefore"])
             with self.mock_ha_store.lock:
-                retry_calls = [
-                    c for c in self.mock_ha_store.service_calls
-                    if c["service"] == "turn_on" and c["data"].get("entity_id") == "light.hallway_hall"
-                ]
-                self.mock_ha_store.service_calls.clear()
-            self.assertEqual(len(retry_calls), 1, "Explicit On button should still dispatch turn_on")
+                hall_calls = list(self.mock_ha_store.service_calls)
+            self.assertEqual(len(hall_calls), 0, "Unreachable light sheet controls must send zero HA calls")
+
+            # Close button remains clickable and closes the sheet
+            page.locator('#sheet button[data-act="close"]').click()
+            page.wait_for_timeout(100)
+            self.assertFalse(page.evaluate('() => document.querySelector("#sheet").classList.contains("show")'))
 
             # 2. "unavailable" lamp sheet
             ki2_sheet = page.evaluate(
@@ -927,16 +982,18 @@ class TestAmapRoomAllOnAndHeaderAllOff(unittest.TestCase):
                         fillWidth: document.querySelector("#barB .fill").style.width,
                         pct: document.querySelector("#barB .pct").textContent,
                         sheetKBefore: window.amap.core.sheetK,
+                        onDisabled: document.querySelector('#sheet button[data-act="on"]').disabled,
                     };
                 }"""
             )
             self.assertEqual(ki2_sheet["span"], "Kitchen \u00b7 no link")
             self.assertEqual(ki2_sheet["fillWidth"], "0%")
             self.assertEqual(ki2_sheet["pct"], "\u2014")
+            self.assertTrue(ki2_sheet["onDisabled"])
 
             drag_bar_k(0.75)
             ki2_k_after = page.evaluate("() => window.amap.core.sheetK")
-            self.assertNotEqual(ki2_k_after, ki2_sheet["sheetKBefore"])
+            self.assertEqual(ki2_k_after, ki2_sheet["sheetKBefore"])
             with self.mock_ha_store.lock:
                 turn_on_calls = [c for c in self.mock_ha_store.service_calls if c["service"] == "turn_on"]
             self.assertEqual(len(turn_on_calls), 0, "#barK drag on unavailable lamp must not call turn_on")
@@ -1379,6 +1436,948 @@ class TestAmapRoomAllOnAndHeaderAllOff(unittest.TestCase):
             self.assertEqual(len(bad_calls), 1)
             self.assertEqual(bad_calls[0]["status"], 200)
             self.assertNotIn("kelvin", bad_calls[0]["data"])
+        finally:
+            context.close()
+
+    def test_open_light_sheet_syncs_in_place_across_presets_polls_ws_and_drag(self):
+        eid = "light.living_room_lr1"
+        self.mock_ha_store.reset_states(all_on=False)
+        with self.mock_ha_store.lock:
+            st = self.mock_ha_store.states[eid]
+            st["state"] = "on"
+            st["attributes"] = {
+                "friendly_name": "Living 1",
+                "supported_color_modes": ["color_temp", "hs"],
+                "brightness": 204,  # 80%
+                "color_temp_kelvin": 3200,
+                "hs_color": [210, 60],
+                "reachable": True,
+            }
+
+        context, page = self._open_map_page(wait_live=True)
+        try:
+            # Open light sheet and tag DOM node to confirm in-place patching (no innerHTML wipe)
+            init = page.evaluate(
+                f"""() => {{
+                    const core = window.amap.core;
+                    core.openLightSheet("{eid}");
+                    const barB = document.querySelector("#barB");
+                    barB.dataset.keepNode = "1";
+                    return {{
+                        sheetE: core.sheetE,
+                        sheetRoom: core.sheetRoom,
+                        hdB: document.querySelector("#sheet .hd b").textContent,
+                        hdSpan: document.querySelector("#sheet .hd span").textContent,
+                        fillB: document.querySelector("#barB .fill").style.width,
+                        pctB: document.querySelector("#barB .pct").textContent,
+                        selLamps: Array.from(document.querySelectorAll("#gLamps g.lamp.sel")).map((g) => g.dataset.light),
+                    }};
+                }}"""
+            )
+            self.assertEqual(init["sheetE"], eid)
+            self.assertIsNone(init["sheetRoom"])
+            self.assertEqual(init["hdB"], "Living 1")
+            self.assertEqual(init["hdSpan"], "Living Room \u00b7 on 80%")
+            self.assertEqual(init["fillB"], "80%")
+            self.assertEqual(init["pctB"], "80%")
+            self.assertEqual(init["selLamps"], [eid])
+
+            # 1. Tap 25% preset -> updates #sheet in place without replacing #barB
+            page.locator('#sheet button[data-act="25"]').click()
+            page.wait_for_function(
+                '() => document.querySelector("#sheet .hd span").textContent === "Living Room \u00b7 on 25%"'
+            )
+            after_25 = page.evaluate(
+                """() => ({
+                    keepNode: document.querySelector("#barB").dataset.keepNode,
+                    hdSpan: document.querySelector("#sheet .hd span").textContent,
+                    fillB: document.querySelector("#barB .fill").style.width,
+                    pctB: document.querySelector("#barB .pct").textContent,
+                })"""
+            )
+            self.assertEqual(after_25["keepNode"], "1")
+            self.assertEqual(after_25["fillB"], "25%")
+            self.assertEqual(after_25["pctB"], "25%")
+
+            # Tap Off preset -> updates #sheet in place to off
+            page.locator('#sheet button[data-act="off"]').click()
+            page.wait_for_function(
+                '() => document.querySelector("#sheet .hd span").textContent === "Living Room \u00b7 off"'
+            )
+            after_off = page.evaluate(
+                """() => ({
+                    keepNode: document.querySelector("#barB").dataset.keepNode,
+                    fillB: document.querySelector("#barB .fill").style.width,
+                    pctB: document.querySelector("#barB .pct").textContent,
+                })"""
+            )
+            self.assertEqual(after_off["keepNode"], "1")
+            self.assertEqual(after_off["fillB"], "0%")
+            self.assertEqual(after_off["pctB"], "\u2014")
+
+            # 2. Transition to unavailable via setStates -> header shows no link, #barB shows 0% / em-dash
+            after_unavail = page.evaluate(
+                f"""() => {{
+                    const core = window.amap.core;
+                    const next = JSON.parse(JSON.stringify(core.states));
+                    next["{eid}"].state = "unavailable";
+                    core.setStates(next);
+                    return {{
+                        keepNode: document.querySelector("#barB").dataset.keepNode,
+                        hdSpan: document.querySelector("#sheet .hd span").textContent,
+                        fillB: document.querySelector("#barB .fill").style.width,
+                        pctB: document.querySelector("#barB .pct").textContent,
+                    }};
+                }}"""
+            )
+            self.assertEqual(after_unavail["keepNode"], "1")
+            self.assertEqual(after_unavail["hdSpan"], "Living Room \u00b7 no link")
+            self.assertEqual(after_unavail["fillB"], "0%")
+            self.assertEqual(after_unavail["pctB"], "\u2014")
+
+            # 3. WebSocket state_changed event via RestBridge.wsConnect -> updates brightness, kelvin, hue/sat, swatch, and anim chips
+            ws_res = page.evaluate(
+                f"""() => {{
+                    const bridge = window.amap.bridge;
+                    const core = window.amap.core;
+                    const OrigWS = window.WebSocket;
+                    const origIsProxy = bridge.isProxyBase;
+                    const origToken = bridge.token;
+                    const origBase = bridge.base;
+                    const origWs = bridge.ws;
+                    let fakeWs = null;
+                    class FakeWS {{
+                        constructor(url) {{
+                            this.url = url;
+                            this.readyState = 1;
+                            this.sent = [];
+                            fakeWs = this;
+                        }}
+                        send(msg) {{ this.sent.push(msg); }}
+                        close() {{ this.readyState = 3; }}
+                    }}
+                    try {{
+                        window.WebSocket = FakeWS;
+                        bridge.isProxyBase = () => false;
+                        bridge.token = "ws-test-token";
+                        bridge.base = "http://127.0.0.1:8123";
+                        bridge.ws = null;
+                        bridge.wsConnect();
+                        fakeWs.onmessage({{ data: JSON.stringify({{ type: "auth_ok" }}) }});
+                        fakeWs.onmessage({{
+                            data: JSON.stringify({{
+                                type: "event",
+                                event: {{
+                                    new_state: {{
+                                        entity_id: "{eid}",
+                                        state: "on",
+                                        attributes: {{
+                                            friendly_name: "Living 1 WS",
+                                            supported_color_modes: ["color_temp", "hs"],
+                                            brightness: 153,
+                                            color_temp_kelvin: 4500,
+                                            hs_color: [225, 92],
+                                            reachable: true,
+                                        }},
+                                    }},
+                                }},
+                            }}),
+                        }});
+                    }} finally {{
+                        window.WebSocket = OrigWS;
+                        bridge.isProxyBase = origIsProxy;
+                        bridge.token = origToken;
+                        bridge.base = origBase;
+                        bridge.ws = origWs;
+                    }}
+                    const selSwatches = Array.from(document.querySelectorAll("#sheet .swatch.sel")).map((el) => [
+                        Number(el.dataset.hue),
+                        Number(el.dataset.sat),
+                    ]);
+                    return {{
+                        keepNode: document.querySelector("#barB").dataset.keepNode,
+                        hdB: document.querySelector("#sheet .hd b").textContent,
+                        hdSpan: document.querySelector("#sheet .hd span").textContent,
+                        fillB: document.querySelector("#barB .fill").style.width,
+                        pctB: document.querySelector("#barB .pct").textContent,
+                        pctK: document.querySelector("#barK .pct").textContent,
+                        pctH: document.querySelector("#barH .pct").textContent,
+                        pctS: document.querySelector("#barS .pct").textContent,
+                        selSwatches,
+                    }};
+                }}"""
+            )
+            self.assertEqual(ws_res["keepNode"], "1")
+            self.assertEqual(ws_res["hdB"], "Living 1 WS")
+            self.assertEqual(ws_res["hdSpan"], "Living Room \u00b7 on 60%")
+            self.assertEqual(ws_res["fillB"], "60%")
+            self.assertEqual(ws_res["pctB"], "60%")
+            self.assertEqual(ws_res["pctK"], "4500K")
+            self.assertEqual(ws_res["pctH"], "225\u00b0")
+            self.assertEqual(ws_res["pctS"], "92%")
+            self.assertEqual(ws_res["selSwatches"], [[225, 92]])
+
+            # 4. Active bar drag protection on #barB (pointerdown protects, pointercancel releases)
+            drag_res = page.evaluate(
+                f"""() => {{
+                    const core = window.amap.core;
+                    const barB = document.querySelector("#barB");
+                    const rect = barB.getBoundingClientRect();
+                    barB.dispatchEvent(new PointerEvent("pointerdown", {{
+                        bubbles: true,
+                        pointerId: 1,
+                        buttons: 1,
+                        clientX: rect.left + rect.width * 0.30,
+                        clientY: rect.top + rect.height * 0.5,
+                    }}));
+                    const draggingDuring = core._draggingBar;
+                    const fillDuringBeforeSync = barB.querySelector(".fill").style.width;
+                    const next = JSON.parse(JSON.stringify(core.states));
+                    next["{eid}"].attributes.brightness = 255; // 100%
+                    core.setStates(next);
+                    const fillDuringAfterSync = barB.querySelector(".fill").style.width;
+
+                    // pointercancel clears drag state so next sync updates #barB
+                    barB.dispatchEvent(new PointerEvent("pointercancel", {{ bubbles: true, pointerId: 1 }}));
+                    const draggingAfterCancel = core._draggingBar;
+                    core.syncSheet();
+                    const fillAfterCancelSync = barB.querySelector(".fill").style.width;
+                    return {{
+                        draggingDuring,
+                        fillDuringBeforeSync,
+                        fillDuringAfterSync,
+                        draggingAfterCancel,
+                        fillAfterCancelSync,
+                    }};
+                }}"""
+            )
+            self.assertEqual(drag_res["draggingDuring"], "#barB")
+            self.assertEqual(drag_res["fillDuringAfterSync"], drag_res["fillDuringBeforeSync"])
+            self.assertNotEqual(drag_res["fillDuringAfterSync"], "100%")
+            self.assertIsNone(drag_res["draggingAfterCancel"])
+            self.assertEqual(drag_res["fillAfterCancelSync"], "100%")
+
+            # 5. Layout reload removing the open entity closes #sheet safely
+            closed_res = page.evaluate(
+                f"""() => {{
+                    const core = window.amap.core;
+                    core.L.lights = core.L.lights.filter((l) => l.e !== "{eid}");
+                    core.paint();
+                    return {{
+                        shown: document.querySelector("#sheet").classList.contains("show"),
+                        sheetE: core.sheetE,
+                        sheetRoom: core.sheetRoom,
+                        draggingBar: core._draggingBar,
+                    }};
+                }}"""
+            )
+            self.assertFalse(closed_res["shown"])
+            self.assertIsNone(closed_res["sheetE"])
+            self.assertIsNone(closed_res["sheetRoom"])
+            self.assertIsNone(closed_res["draggingBar"])
+        finally:
+            context.close()
+
+    def test_open_room_sheet_switches_cleanly_syncs_in_place_and_protects_drag(self):
+        self.mock_ha_store.reset_states(all_on=True)
+        context, page = self._open_map_page(wait_live=True)
+        try:
+            # First open a light sheet so a lamp has .sel, then switch to Kitchen room sheet
+            switched = page.evaluate(
+                """() => {
+                    const core = window.amap.core;
+                    core.openLightSheet("light.living_room_lr1");
+                    const selBefore = Array.from(document.querySelectorAll("#gLamps g.lamp.sel")).map((g) => g.dataset.light);
+                    core.openRoomSheet("kitchen");
+                    document.querySelector("#barR").dataset.keepNode = "1";
+                    const selAfter = Array.from(document.querySelectorAll("#gLamps g.lamp.sel")).map((g) => g.dataset.light);
+                    return {
+                        selBefore,
+                        selAfter,
+                        sheetE: core.sheetE,
+                        sheetRoom: core.sheetRoom,
+                        hdB: document.querySelector("#sheet .hd b").textContent,
+                        hdSpan: document.querySelector("#sheet .hd span").textContent,
+                        fillR: document.querySelector("#barR .fill").style.width,
+                        pR: document.querySelector("#pR").textContent,
+                    };
+                }"""
+            )
+            self.assertEqual(switched["selBefore"], ["light.living_room_lr1"])
+            self.assertEqual(switched["selAfter"], [])
+            self.assertIsNone(switched["sheetE"])
+            self.assertEqual(switched["sheetRoom"], "kitchen")
+            self.assertEqual(switched["hdB"], "Kitchen")
+            self.assertEqual(switched["hdSpan"], "4/4 on")
+            self.assertEqual(switched["fillR"], "71%")
+            self.assertEqual(switched["pR"], "71%")
+
+            # Click "All off" -> room sheet updates in place to 0/4 on, 0%, em-dash
+            page.locator('#sheet button[data-act="off"]').click()
+            page.wait_for_function(
+                '() => document.querySelector("#sheet .hd span").textContent === "0/4 on"'
+            )
+            after_off = page.evaluate(
+                """() => ({
+                    keepNode: document.querySelector("#barR").dataset.keepNode,
+                    hdSpan: document.querySelector("#sheet .hd span").textContent,
+                    fillR: document.querySelector("#barR .fill").style.width,
+                    pR: document.querySelector("#pR").textContent,
+                })"""
+            )
+            self.assertEqual(after_off["keepNode"], "1")
+            self.assertEqual(after_off["fillR"], "0%")
+            self.assertEqual(after_off["pR"], "\u2014")
+
+            # Click "50%" -> room sheet updates in place to 4/4 on, 50%
+            page.locator('#sheet button[data-act="50"]').click()
+            page.wait_for_function(
+                '() => document.querySelector("#sheet .hd span").textContent === "4/4 on" && document.querySelector("#pR").textContent === "50%"'
+            )
+            after_50 = page.evaluate(
+                """() => ({
+                    keepNode: document.querySelector("#barR").dataset.keepNode,
+                    fillR: document.querySelector("#barR .fill").style.width,
+                    pR: document.querySelector("#pR").textContent,
+                })"""
+            )
+            self.assertEqual(after_50["keepNode"], "1")
+            self.assertEqual(after_50["fillR"], "50%")
+            self.assertEqual(after_50["pR"], "50%")
+
+            # Active drag on #barR protects #barR from setStates clobbering; pointerup clears drag state
+            drag_room = page.evaluate(
+                """() => {
+                    const core = window.amap.core;
+                    const barR = document.querySelector("#barR");
+                    const rect = barR.getBoundingClientRect();
+                    barR.dispatchEvent(new PointerEvent("pointerdown", {
+                        bubbles: true,
+                        pointerId: 2,
+                        buttons: 1,
+                        clientX: rect.left + rect.width * 0.25,
+                        clientY: rect.top + rect.height * 0.5,
+                    }));
+                    const draggingDuring = core._draggingBar;
+                    const fillBefore = barR.querySelector(".fill").style.width;
+                    const pBefore = document.querySelector("#pR").textContent;
+                    const next = JSON.parse(JSON.stringify(core.states));
+                    for (const eid of ["light.kitchen_ki1", "light.kitchen_ki2", "light.kitchen_ki3", "light.kitchen_ki4"]) {
+                        next[eid].state = "on";
+                        next[eid].attributes.brightness = 255;
+                    }
+                    core.setStates(next);
+                    const fillAfter = barR.querySelector(".fill").style.width;
+                    const pAfter = document.querySelector("#pR").textContent;
+                    barR.dispatchEvent(new PointerEvent("pointercancel", { bubbles: true, pointerId: 2 }));
+                    const draggingAfter = core._draggingBar;
+                    core.syncSheet();
+                    return {
+                        draggingDuring,
+                        fillBefore,
+                        fillAfter,
+                        pBefore,
+                        pAfter,
+                        draggingAfter,
+                        fillSynced: barR.querySelector(".fill").style.width,
+                        pSynced: document.querySelector("#pR").textContent,
+                    };
+                }"""
+            )
+            self.assertEqual(drag_room["draggingDuring"], "#barR")
+            self.assertEqual(drag_room["fillAfter"], drag_room["fillBefore"])
+            self.assertEqual(drag_room["pAfter"], drag_room["pBefore"])
+            self.assertIsNone(drag_room["draggingAfter"])
+            self.assertEqual(drag_room["fillSynced"], "100%")
+            self.assertEqual(drag_room["pSynced"], "100%")
+
+            # Layout reload removing the open room closes #sheet safely
+            removed_room = page.evaluate(
+                """() => {
+                    const core = window.amap.core;
+                    core.L.rooms = core.L.rooms.filter((r) => r.id !== "kitchen");
+                    core.paint();
+                    return {
+                        shown: document.querySelector("#sheet").classList.contains("show"),
+                        sheetRoom: core.sheetRoom,
+                        sheetE: core.sheetE,
+                    };
+                }"""
+            )
+            self.assertFalse(removed_room["shown"])
+            self.assertIsNone(removed_room["sheetRoom"])
+            self.assertIsNone(removed_room["sheetE"])
+        finally:
+            context.close()
+
+    def test_open_light_sheet_syncs_color_mode_transitions_swatches_and_drag_protection(self):
+        eid = "light.living_room_lr1"
+        self.mock_ha_store.reset_states(all_on=False)
+        with self.mock_ha_store.lock:
+            st = self.mock_ha_store.states[eid]
+            st["state"] = "on"
+            st["attributes"] = {
+                "friendly_name": "Living 1",
+                "supported_color_modes": ["color_temp", "hs"],
+                "brightness": 204,  # 80%
+                "hs_color": [0, 0],  # White swatch
+                "reachable": True,
+            }
+
+        context, page = self._open_map_page(wait_live=True)
+        try:
+            # Open in HS White [0, 0] -> sheetMode is "hs" and White swatch is selected
+            init = page.evaluate(
+                f"""() => {{
+                    const core = window.amap.core;
+                    core.openLightSheet("{eid}");
+                    return {{
+                        sheetMode: core.sheetMode,
+                        sheetH: core.sheetH,
+                        sheetS: core.sheetS,
+                        selSwatches: Array.from(document.querySelectorAll("#sheet .swatch.sel")).map((el) => [
+                            Number(el.dataset.hue),
+                            Number(el.dataset.sat),
+                        ]),
+                    }};
+                }}"""
+            )
+            self.assertEqual(init["sheetMode"], "hs")
+            self.assertEqual(init["sheetH"], 0)
+            self.assertEqual(init["sheetS"], 0)
+            self.assertEqual(init["selSwatches"], [[0, 0]])
+
+            # 1. External HS (White [0, 0]) -> Kelvin transition clears swatch selection and resets HS
+            to_kelvin = page.evaluate(
+                f"""() => {{
+                    const core = window.amap.core;
+                    const next = JSON.parse(JSON.stringify(core.states));
+                    next["{eid}"].state = "on";
+                    next["{eid}"].attributes = {{
+                        friendly_name: "Living 1",
+                        supported_color_modes: ["color_temp", "hs"],
+                        brightness: 179,
+                        color_temp_kelvin: 2700,
+                        reachable: true,
+                    }};
+                    core.setStates(next);
+                    return {{
+                        sheetMode: core.sheetMode,
+                        sheetK: core.sheetK,
+                        sheetH: core.sheetH,
+                        sheetS: core.sheetS,
+                        pctK: document.querySelector("#barK .pct").textContent,
+                        pctH: document.querySelector("#barH .pct").textContent,
+                        pctS: document.querySelector("#barS .pct").textContent,
+                        selSwatches: Array.from(document.querySelectorAll("#sheet .swatch.sel")).map((el) => [
+                            Number(el.dataset.hue),
+                            Number(el.dataset.sat),
+                        ]),
+                    }};
+                }}"""
+            )
+            self.assertEqual(to_kelvin["sheetMode"], "kelvin")
+            self.assertEqual(to_kelvin["sheetK"], 2700)
+            self.assertEqual(to_kelvin["sheetH"], 200)
+            self.assertEqual(to_kelvin["sheetS"], 0)
+            self.assertEqual(to_kelvin["pctK"], "2700K")
+            self.assertEqual(to_kelvin["pctH"], "200\u00b0")
+            self.assertEqual(to_kelvin["pctS"], "0%")
+            self.assertEqual(to_kelvin["selSwatches"], [])
+
+            # Keep mock HA store aligned so poll/response does not revert state mid-interaction
+            with self.mock_ha_store.lock:
+                self.mock_ha_store.states[eid]["state"] = "on"
+                self.mock_ha_store.states[eid]["attributes"] = {
+                    "friendly_name": "Living 1",
+                    "supported_color_modes": ["color_temp", "hs"],
+                    "brightness": 179,
+                    "color_temp_kelvin": 2700,
+                    "reachable": True,
+                }
+                self.mock_ha_store.service_calls.clear()
+
+            # #barB drag and preset taps dispatch only kelvin (no hs_color)
+            self._drag_bar(page, "#barB", 0.6)
+            page.wait_for_timeout(120)
+            for act in ("on", "25", "50", "100"):
+                page.locator(f'#sheet button[data-act="{act}"]').click()
+                page.wait_for_timeout(80)
+
+            with self.mock_ha_store.lock:
+                kelvin_calls = [c for c in self.mock_ha_store.service_calls if c["path"] == "/api/services/light/turn_on"]
+            self.assertGreaterEqual(len(kelvin_calls), 5)
+            for c in kelvin_calls:
+                self.assertEqual(c["status"], 200)
+                self.assertEqual(c["data"].get("kelvin"), 2700)
+                self.assertNotIn("hs_color", c["data"])
+
+            # 2. External Kelvin -> HS transition updates sheetMode, selects Blue swatch [225, 92]
+            to_hs = page.evaluate(
+                f"""() => {{
+                    const core = window.amap.core;
+                    const next = JSON.parse(JSON.stringify(core.states));
+                    next["{eid}"].state = "on";
+                    next["{eid}"].attributes = {{
+                        friendly_name: "Living 1",
+                        supported_color_modes: ["color_temp", "hs"],
+                        brightness: 153,
+                        hs_color: [225, 92],
+                        reachable: true,
+                    }};
+                    core.setStates(next);
+                    return {{
+                        sheetMode: core.sheetMode,
+                        sheetK: core.sheetK,
+                        sheetH: core.sheetH,
+                        sheetS: core.sheetS,
+                        pctK: document.querySelector("#barK .pct").textContent,
+                        pctH: document.querySelector("#barH .pct").textContent,
+                        pctS: document.querySelector("#barS .pct").textContent,
+                        selSwatches: Array.from(document.querySelectorAll("#sheet .swatch.sel")).map((el) => [
+                            Number(el.dataset.hue),
+                            Number(el.dataset.sat),
+                        ]),
+                    }};
+                }}"""
+            )
+            self.assertEqual(to_hs["sheetMode"], "hs")
+            self.assertIsNone(to_hs["sheetK"])
+            self.assertEqual(to_hs["sheetH"], 225)
+            self.assertEqual(to_hs["sheetS"], 92)
+            self.assertEqual(to_hs["pctK"], "\u2014")
+            self.assertEqual(to_hs["pctH"], "225\u00b0")
+            self.assertEqual(to_hs["pctS"], "92%")
+            self.assertEqual(to_hs["selSwatches"], [[225, 92]])
+
+            with self.mock_ha_store.lock:
+                self.mock_ha_store.states[eid]["state"] = "on"
+                self.mock_ha_store.states[eid]["attributes"] = {
+                    "friendly_name": "Living 1",
+                    "supported_color_modes": ["color_temp", "hs"],
+                    "brightness": 153,
+                    "hs_color": [225, 92],
+                    "reachable": True,
+                }
+                self.mock_ha_store.service_calls.clear()
+
+            # #barB drag and preset taps dispatch only hs_color (no kelvin)
+            self._drag_bar(page, "#barB", 0.7)
+            page.wait_for_timeout(120)
+            for act in ("on", "25", "50", "100"):
+                page.locator(f'#sheet button[data-act="{act}"]').click()
+                page.wait_for_timeout(80)
+
+            with self.mock_ha_store.lock:
+                hs_calls = [c for c in self.mock_ha_store.service_calls if c["path"] == "/api/services/light/turn_on"]
+            self.assertGreaterEqual(len(hs_calls), 5)
+            for c in hs_calls:
+                self.assertEqual(c["status"], 200)
+                self.assertEqual(c["data"].get("hs_color"), [225, 92])
+                self.assertNotIn("kelvin", c["data"])
+
+            # 3. External HS (Blue) -> Kelvin clears Blue swatch selection
+            back_to_kelvin = page.evaluate(
+                f"""() => {{
+                    const core = window.amap.core;
+                    const next = JSON.parse(JSON.stringify(core.states));
+                    next["{eid}"].state = "on";
+                    next["{eid}"].attributes = {{
+                        friendly_name: "Living 1",
+                        supported_color_modes: ["color_temp", "hs"],
+                        brightness: 204,
+                        color_temp_kelvin: 4100,
+                        reachable: true,
+                    }};
+                    core.setStates(next);
+                    return {{
+                        sheetMode: core.sheetMode,
+                        sheetK: core.sheetK,
+                        sheetH: core.sheetH,
+                        sheetS: core.sheetS,
+                        selSwatches: Array.from(document.querySelectorAll("#sheet .swatch.sel")).map((el) => [
+                            Number(el.dataset.hue),
+                            Number(el.dataset.sat),
+                        ]),
+                    }};
+                }}"""
+            )
+            self.assertEqual(back_to_kelvin["sheetMode"], "kelvin")
+            self.assertEqual(back_to_kelvin["sheetK"], 4100)
+            self.assertEqual(back_to_kelvin["sheetH"], 200)
+            self.assertEqual(back_to_kelvin["sheetS"], 0)
+            self.assertEqual(back_to_kelvin["selSwatches"], [])
+
+            # 4. External transition to off with no color attributes -> sheetMode becomes null, no swatches selected
+            to_null = page.evaluate(
+                f"""() => {{
+                    const core = window.amap.core;
+                    const next = JSON.parse(JSON.stringify(core.states));
+                    next["{eid}"].state = "off";
+                    next["{eid}"].attributes = {{
+                        friendly_name: "Living 1",
+                        supported_color_modes: ["color_temp", "hs"],
+                        reachable: true,
+                    }};
+                    core.setStates(next);
+                    return {{
+                        sheetMode: core.sheetMode,
+                        selSwatches: Array.from(document.querySelectorAll("#sheet .swatch.sel")).length,
+                    }};
+                }}"""
+            )
+            self.assertIsNone(to_null["sheetMode"])
+            self.assertEqual(to_null["selSwatches"], 0)
+
+            # 5. Active drag protection on #barK, #barH, and #barS preserves sheetMode during setStates
+            drag_modes = page.evaluate(
+                f"""() => {{
+                    const core = window.amap.core;
+                    const startDrag = (sel, frac, pid) => {{
+                        const el = document.querySelector(sel);
+                        const rect = el.getBoundingClientRect();
+                        el.dispatchEvent(new PointerEvent("pointerdown", {{
+                            bubbles: true,
+                            pointerId: pid,
+                            buttons: 1,
+                            clientX: rect.left + rect.width * frac,
+                            clientY: rect.top + rect.height * 0.5,
+                        }}));
+                        return el;
+                    }};
+                    const pushState = (attrs) => {{
+                        const next = JSON.parse(JSON.stringify(core.states));
+                        next["{eid}"].state = "on";
+                        next["{eid}"].attributes = Object.assign({{
+                            friendly_name: "Living 1",
+                            supported_color_modes: ["color_temp", "hs"],
+                            brightness: 204,
+                            reachable: true,
+                        }}, attrs);
+                        core.setStates(next);
+                    }};
+
+                    // Drag #barK -> sheetMode "kelvin" preserved against incoming HS state
+                    const barK = startDrag("#barK", 0.5, 11);
+                    const kDragBefore = core.sheetMode;
+                    pushState({{ hs_color: [132, 85] }});
+                    const kDragDuring = core.sheetMode;
+                    barK.dispatchEvent(new PointerEvent("pointercancel", {{ bubbles: true, pointerId: 11 }}));
+                    core.syncSheet();
+                    const kDragAfter = core.sheetMode;
+
+                    // Drag #barH -> sheetMode "hs" preserved against incoming Kelvin state
+                    const barH = startDrag("#barH", 0.6, 12);
+                    const hDragBefore = core.sheetMode;
+                    pushState({{ color_temp_kelvin: 3000 }});
+                    const hDragDuring = core.sheetMode;
+                    barH.dispatchEvent(new PointerEvent("pointercancel", {{ bubbles: true, pointerId: 12 }}));
+                    core.syncSheet();
+                    const hDragAfter = core.sheetMode;
+
+                    // Drag #barS -> sheetMode "hs" preserved against incoming Kelvin state
+                    const barS = startDrag("#barS", 0.7, 13);
+                    const sDragBefore = core.sheetMode;
+                    pushState({{ color_temp_kelvin: 2900 }});
+                    const sDragDuring = core.sheetMode;
+                    barS.dispatchEvent(new PointerEvent("pointercancel", {{ bubbles: true, pointerId: 13 }}));
+                    core.syncSheet();
+                    const sDragAfter = core.sheetMode;
+
+                    return {{
+                        kDragBefore, kDragDuring, kDragAfter,
+                        hDragBefore, hDragDuring, hDragAfter,
+                        sDragBefore, sDragDuring, sDragAfter,
+                    }};
+                }}"""
+            )
+            self.assertEqual(drag_modes["kDragBefore"], "kelvin")
+            self.assertEqual(drag_modes["kDragDuring"], "kelvin")
+            self.assertEqual(drag_modes["kDragAfter"], "hs")
+            self.assertEqual(drag_modes["hDragBefore"], "hs")
+            self.assertEqual(drag_modes["hDragDuring"], "hs")
+            self.assertEqual(drag_modes["hDragAfter"], "kelvin")
+            self.assertEqual(drag_modes["sDragBefore"], "hs")
+            self.assertEqual(drag_modes["sDragDuring"], "hs")
+            self.assertEqual(drag_modes["sDragAfter"], "kelvin")
+        finally:
+            context.close()
+
+    def test_sync_sheet_uses_strict_chrome56_es5_syntax(self):
+        amap_path = os.path.join(DECK_DIR, "amap_es56.js")
+        proc = subprocess.run(["node", "--check", amap_path], capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, f"node --check failed: {proc.stderr}")
+
+        with open(amap_path, "r", encoding="utf-8") as f:
+            src = f.read()
+        start = src.index("  syncSheet() {")
+        end = src.index("  closeSheet() {", start)
+        block = src[start:end]
+        self.assertNotIn("?.", block)
+        self.assertNotIn("??", block)
+        self.assertNotIn("=>", block)
+        self.assertNotIn("`", block)
+        self.assertIsNone(re.search(r"\b(let|const)\b", block), "syncSheet must use var (ES5) instead of let/const")
+
+        helper_start = src.index("  resolveSheetMode(")
+        helper_end = src.index("  openLightSheet(", helper_start)
+        helper_block = src[helper_start:helper_end]
+        self.assertNotIn("?.", helper_block)
+        self.assertNotIn("??", helper_block)
+        self.assertNotIn("=>", helper_block)
+        self.assertNotIn("`", helper_block)
+        self.assertIsNone(re.search(r"\b(let|const)\b", helper_block), "resolveSheetMode must use var (ES5) instead of let/const")
+
+    def test_onoff_only_light_omits_brightness_and_hides_dimming_controls(self):
+        self.mock_ha_store.reset_states(all_on=False)
+        onoff_id = "light.kitchen_ki1"
+        empty_modes_id = "light.kitchen_ki2"
+        with self.mock_ha_store.lock:
+            s1 = self.mock_ha_store.states[onoff_id]
+            s1["state"] = "off"
+            s1["attributes"] = {
+                "friendly_name": "Ki1 Relay",
+                "supported_color_modes": ["onoff"],
+                "reachable": True,
+            }
+            s2 = self.mock_ha_store.states[empty_modes_id]
+            s2["state"] = "off"
+            s2["attributes"] = {
+                "friendly_name": "Ki2 Relay",
+                "supported_color_modes": [],
+                "reachable": True,
+            }
+
+        context, page = self._open_map_page(wait_live=True)
+        try:
+            for bmode in ("default", "transition"):
+                if bmode == "transition":
+                    page.evaluate('() => localStorage.setItem("amap_bmode", "transition")')
+                else:
+                    page.evaluate('() => localStorage.removeItem("amap_bmode")')
+
+                with self.mock_ha_store.lock:
+                    self.mock_ha_store.service_calls.clear()
+
+                page.evaluate(
+                    f"""async () => {{
+                        await window.amap.core.turnOn("{onoff_id}", 75);
+                        await window.amap.core.turnOn("{empty_modes_id}", 50);
+                        await window.amap.core.turnOn("{onoff_id}", 0);
+                    }}"""
+                )
+                with self.mock_ha_store.lock:
+                    calls = list(self.mock_ha_store.service_calls)
+
+                turn_on_calls = [c for c in calls if c["service"] == "turn_on"]
+                turn_off_calls = [c for c in calls if c["service"] == "turn_off"]
+                self.assertEqual(len(turn_on_calls), 2, f"Expected 2 turn_on calls in {bmode} mode")
+                for c in turn_on_calls:
+                    self.assertEqual(
+                        set(c["data"].keys()),
+                        {"entity_id"},
+                        f"onoff-only light must only receive entity_id in {bmode} mode, got {c['data']}",
+                    )
+                self.assertEqual(len(turn_off_calls), 1)
+                self.assertEqual(turn_off_calls[0]["data"], {"entity_id": onoff_id})
+
+            # Open sheet while off -> no #barB, no 25/50/100 presets, header shows 'off'
+            sheet_off = page.evaluate(
+                f"""() => {{
+                    window.amap.core.openLightSheet("{onoff_id}");
+                    return {{
+                        span: document.querySelector("#sheet .hd span").textContent,
+                        hasBarB: !!document.querySelector("#barB"),
+                        acts: Array.from(document.querySelectorAll("#sheet button[data-act]")).map((b) => b.dataset.act),
+                        hasAnim: !!document.querySelector("#sheet .animsec"),
+                    }};
+                }}"""
+            )
+            self.assertEqual(sheet_off["span"], "Kitchen \u00b7 off")
+            self.assertFalse(sheet_off["hasBarB"])
+            self.assertEqual(sheet_off["acts"], ["on", "off", "close"])
+            self.assertFalse(sheet_off["hasAnim"])
+
+            # Click On -> entity turns on without brightness, syncSheet updates header to 'Kitchen · on'
+            with self.mock_ha_store.lock:
+                self.mock_ha_store.service_calls.clear()
+            page.locator('#sheet button[data-act="on"]').click()
+            page.wait_for_timeout(150)
+            with self.mock_ha_store.lock:
+                sheet_on_calls = [c for c in self.mock_ha_store.service_calls if c["service"] == "turn_on"]
+            self.assertEqual(len(sheet_on_calls), 1)
+            self.assertEqual(sheet_on_calls[0]["data"], {"entity_id": onoff_id})
+
+            header_lit = page.evaluate(
+                f"""() => {{
+                    window.amap.core.setStates({{
+                        ...window.amap.core.states,
+                        "{onoff_id}": {{
+                            entity_id: "{onoff_id}",
+                            state: "on",
+                            attributes: {{ friendly_name: "Ki1 Relay", supported_color_modes: ["onoff"], reachable: true }},
+                        }},
+                    }});
+                    return document.querySelector("#sheet .hd span").textContent;
+                }}"""
+            )
+            self.assertEqual(header_lit, "Kitchen \u00b7 on")
+        finally:
+            context.close()
+
+    def test_pick_hs_rejects_unreachable_light_without_mutating_state(self):
+        self.mock_ha_store.reset_states(all_on=False)
+        eid = "light.hallway_hall"
+        with self.mock_ha_store.lock:
+            hall = self.mock_ha_store.states[eid]
+            hall["state"] = "on"
+            hall["attributes"].update(
+                {
+                    "brightness": 200,
+                    "reachable": False,
+                    "supported_color_modes": ["color_temp", "hs"],
+                    "hs_color": [30, 80],
+                    "color_temp_kelvin": 3200,
+                }
+            )
+
+        context, page = self._open_map_page(wait_live=True)
+        try:
+            with self.mock_ha_store.lock:
+                self.mock_ha_store.service_calls.clear()
+
+            res = page.evaluate(
+                f"""() => {{
+                    const core = window.amap.core;
+                    core.openLightSheet("{eid}");
+                    const before = {{ h: core.sheetH, s: core.sheetS, k: core.sheetK, mode: core.sheetMode }};
+                    core.pickHs("{eid}", 220, 95);
+                    const after = {{ h: core.sheetH, s: core.sheetS, k: core.sheetK, mode: core.sheetMode }};
+                    const toast = document.querySelector("#toast");
+                    return {{
+                        before,
+                        after,
+                        toastText: toast ? toast.textContent : "",
+                        toastBad: toast ? toast.classList.contains("bad") : false,
+                    }};
+                }}"""
+            )
+            self.assertEqual(res["after"], res["before"], "pickHs on unreachable light must not mutate sheet state")
+            self.assertTrue(res["toastBad"], "pickHs on unreachable light must show error toast")
+            self.assertIn("unreachable at the bridge", res["toastText"])
+            with self.mock_ha_store.lock:
+                self.assertEqual(len(self.mock_ha_store.service_calls), 0, "pickHs on unreachable light must send zero calls")
+        finally:
+            context.close()
+
+    def test_sync_sheet_live_reachability_transitions_toggle_disabled_controls(self):
+        self.mock_ha_store.reset_states(all_on=False)
+        eid = "light.kitchen_ki1"
+        with self.mock_ha_store.lock:
+            ki1 = self.mock_ha_store.states[eid]
+            ki1["state"] = "on"
+            ki1["attributes"].update(
+                {
+                    "brightness": 102,
+                    "reachable": True,
+                    "supported_color_modes": ["color_temp", "hs"],
+                    "hs_color": [210, 60],
+                    "color_temp_kelvin": 3500,
+                }
+            )
+
+        context, page = self._open_map_page(wait_live=True)
+        try:
+            def snapshot():
+                return page.evaluate(
+                    """() => {
+                        const s = document.querySelector("#sheet");
+                        return {
+                            open: s.classList.contains("show"),
+                            span: s.querySelector(".hd span").textContent,
+                            onDisabled: s.querySelector('button[data-act="on"]').disabled,
+                            p50Disabled: s.querySelector('button[data-act="50"]').disabled,
+                            closeDisabled: s.querySelector('button[data-act="close"]').disabled,
+                            barBDisabled: s.querySelector("#barB").getAttribute("aria-disabled"),
+                            swatchDisabled: s.querySelector(".swatch").getAttribute("aria-disabled"),
+                            chipDisabled: s.querySelector(".achip:not(.stop)").getAttribute("aria-disabled"),
+                        };
+                    }"""
+                )
+
+            page.evaluate(f'() => window.amap.core.openLightSheet("{eid}")')
+            s_init = snapshot()
+            self.assertTrue(s_init["open"])
+            self.assertEqual(s_init["span"], "Kitchen \u00b7 on 40%")
+            self.assertFalse(s_init["onDisabled"])
+            self.assertFalse(s_init["p50Disabled"])
+            self.assertFalse(s_init["closeDisabled"])
+            self.assertIsNone(s_init["barBDisabled"])
+            self.assertIsNone(s_init["swatchDisabled"])
+            self.assertIsNone(s_init["chipDisabled"])
+
+            # Transition to unreachable while sheet stays open
+            page.evaluate(
+                f"""() => {{
+                    const st = Object.assign({{}}, window.amap.core.states);
+                    st["{eid}"] = {{
+                        entity_id: "{eid}",
+                        state: "unavailable",
+                        attributes: Object.assign({{}}, st["{eid}"].attributes, {{ reachable: false }}),
+                    }};
+                    window.amap.core.setStates(st);
+                }}"""
+            )
+            s_ur = snapshot()
+            self.assertTrue(s_ur["open"], "syncSheet must keep sheet open when lamp loses link")
+            self.assertEqual(s_ur["span"], "Kitchen \u00b7 no link")
+            self.assertTrue(s_ur["onDisabled"])
+            self.assertTrue(s_ur["p50Disabled"])
+            self.assertFalse(s_ur["closeDisabled"], "Close must stay enabled when lamp loses link")
+            self.assertEqual(s_ur["barBDisabled"], "true")
+            self.assertEqual(s_ur["swatchDisabled"], "true")
+            self.assertEqual(s_ur["chipDisabled"], "true")
+
+            with self.mock_ha_store.lock:
+                self.mock_ha_store.service_calls.clear()
+            self._drag_bar(page, "#barB", 0.75)
+            page.locator("#sheet .swatch").first.click()
+            page.wait_for_timeout(100)
+            with self.mock_ha_store.lock:
+                self.assertEqual(len(self.mock_ha_store.service_calls), 0)
+
+            # Transition back to reachable while sheet stays open
+            page.evaluate(
+                f"""() => {{
+                    const st = Object.assign({{}}, window.amap.core.states);
+                    st["{eid}"] = {{
+                        entity_id: "{eid}",
+                        state: "on",
+                        attributes: Object.assign({{}}, st["{eid}"].attributes, {{ reachable: true, brightness: 102 }}),
+                    }};
+                    window.amap.core.setStates(st);
+                }}"""
+            )
+            s_back = snapshot()
+            self.assertTrue(s_back["open"])
+            self.assertEqual(s_back["span"], "Kitchen \u00b7 on 40%")
+            self.assertFalse(s_back["onDisabled"])
+            self.assertFalse(s_back["p50Disabled"])
+            self.assertFalse(s_back["closeDisabled"])
+            self.assertIsNone(s_back["barBDisabled"])
+            self.assertIsNone(s_back["swatchDisabled"])
+            self.assertIsNone(s_back["chipDisabled"])
+
+            # Controls work again immediately without reopening the sheet
+            page.locator('#sheet button[data-act="50"]').click()
+            page.wait_for_timeout(150)
+            with self.mock_ha_store.lock:
+                recovery_calls = [
+                    c for c in self.mock_ha_store.service_calls
+                    if c["service"] == "turn_on" and c["data"].get("entity_id") == eid
+                ]
+            self.assertEqual(len(recovery_calls), 1)
+            self.assertEqual(recovery_calls[0]["data"].get("brightness"), 127)
         finally:
             context.close()
 

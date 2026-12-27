@@ -328,7 +328,29 @@ def _open_log_append(path):
 
 
 PROC_UPTIME_PATH = "/proc/uptime"
+PROC_BOOT_ID_PATH = "/proc/sys/kernel/random/boot_id"
 PROC_ROOT = "/proc"
+
+
+def _is_valid_boot_id(val):
+    """Return True if val is a non-empty ASCII boot ID token other than '-'."""
+    return (
+        bool(val)
+        and val != "-"
+        and all(ch.isascii() and (ch.isalnum() or ch in "._-") for ch in val)
+    )
+
+
+def _read_boot_id():
+    """Read kernel boot ID from PROC_BOOT_ID_PATH; return None if unavailable."""
+    try:
+        with open(PROC_BOOT_ID_PATH, "r", encoding="utf-8", errors="replace") as fh:
+            val = fh.read(128).strip()
+        if _is_valid_boot_id(val):
+            return val
+    except OSError:
+        pass
+    return None
 
 
 def _read_monotonic_uptime():
@@ -416,13 +438,19 @@ def _read_owner_parts(owner_path):
 
 
 def _rotate_lock_is_stale(lock_dir, stale_secs, now=None):
-    """Return True if lock_dir owner is dead/zombie or lock age exceeds stale_secs."""
+    """Return True if lock_dir is from a prior boot, owner is dead/zombie, or lock age exceeds stale_secs."""
     cur_mono = _read_monotonic_uptime() if now is None else float(now)
     owner_path = os.path.join(lock_dir, "owner")
     parts = _read_owner_parts(owner_path)
     pid_alive = None
 
     if parts:
+        # 4-field format: "<pid> <monotonic_sec> <token> <boot_id>"
+        if len(parts) >= 4 and _is_valid_boot_id(parts[3]):
+            cur_boot_id = _read_boot_id()
+            if cur_boot_id is not None and parts[3] != cur_boot_id:
+                return True
+
         try:
             owner_pid = int(parts[0])
         except ValueError:
@@ -432,11 +460,13 @@ def _rotate_lock_is_stale(lock_dir, stale_secs, now=None):
             if pid_alive is False:
                 return True
 
-        # New 3-field format: "<pid> <monotonic_sec> <token>"
+        # 3- or 4-field format: "<pid> <monotonic_sec> <token> [<boot_id>]"
         if len(parts) >= 3:
             try:
                 owner_mono = float(parts[1])
                 if math.isfinite(owner_mono) and owner_mono >= 0.0:
+                    if owner_mono > (cur_mono + 1.0):
+                        return True
                     return (cur_mono - owner_mono) >= stale_secs
             except ValueError:
                 pass
@@ -484,6 +514,7 @@ def _acquire_rotate_lock(log_path, stale_secs=None, wait_secs=None):
             owner_path = os.path.join(lock_dir, "owner")
             token = _generate_rotate_lock_token()
             mono_sec = int(_read_monotonic_uptime())
+            boot_id = _read_boot_id() or "-"
             try:
                 fd = os.open(
                     owner_path,
@@ -494,7 +525,7 @@ def _acquire_rotate_lock(log_path, stale_secs=None, wait_secs=None):
                     os.fchmod(fd, 0o600)
                     os.write(
                         fd,
-                        ("%d %d %s\n" % (os.getpid(), mono_sec, token)).encode("ascii"),
+                        ("%d %d %s %s\n" % (os.getpid(), mono_sec, token, boot_id)).encode("ascii"),
                     )
                 finally:
                     os.close(fd)

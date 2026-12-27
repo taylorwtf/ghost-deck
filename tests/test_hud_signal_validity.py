@@ -39,13 +39,15 @@ class TestHudSignalValidityStatic(unittest.TestCase):
         cls.update_cb_row_src = _extract_function_full(cls.html, "function updateCbRow(row,c,nowS)")
         cls.update_hud_scope_src = _extract_function_full(cls.html, "function updateHudScope(cons)")
         cls.hud_scope_loop_src = _extract_function_full(cls.html, "function hudScopeLoop()")
-        cls.draw_op_rig_src = _extract_function_full(cls.html, "function drawOpRig()")
+        cls.draw_op_rig_src = _extract_function_full(cls.html, "function drawOpRig(now)")
+        cls.load_boot_data_src = _extract_function_full(cls.html, "function loadBootData(d)")
 
     def test_shared_helper_used_and_strict_es5(self):
         self.assertIn("isValidSig(c.sig)", self.update_cb_row_src)
         self.assertIn("isValidSig(", self.update_hud_scope_src)
         self.assertIn("isValidSig", self.hud_scope_loop_src)
         self.assertIn("isValidSig", self.draw_op_rig_src)
+        self.assertIn("isValidSig(", self.load_boot_data_src)
 
         forbidden = [
             (r"\bconst\b", "const"),
@@ -62,6 +64,7 @@ class TestHudSignalValidityStatic(unittest.TestCase):
             ("updateHudScope", self.update_hud_scope_src),
             ("hudScopeLoop", self.hud_scope_loop_src),
             ("drawOpRig", self.draw_op_rig_src),
+            ("loadBootData", self.load_boot_data_src),
         ):
             for pat, label in forbidden:
                 self.assertIsNone(

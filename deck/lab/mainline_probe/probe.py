@@ -12,12 +12,15 @@ import argparse
 import json
 import os
 import sys
+import tempfile
 import time
 from pathlib import Path
-from typing import Any, Callable, Dict, Mapping, Optional, Sequence
+from typing import Any, Callable, Dict, Mapping, Optional, Sequence, Union
 
 if __package__ in (None, ""):  # pragma: no cover - direct script execution
-    _pkg_parent = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    _pkg_parent = os.path.dirname(
+        os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    )
     if _pkg_parent not in sys.path:
         sys.path.append(_pkg_parent)
     from deck.lab.mainline_probe import (
@@ -42,6 +45,7 @@ if __package__ in (None, ""):  # pragma: no cover - direct script execution
         load_qmi_observation_file,
     )
     from deck.lab.mainline_probe.ram_boot import detect_fastboot_devices, run_ram_boot
+    from deck.lab.runtime import ENV_RUNTIME_ROOT
 else:
     from . import (
         DEFAULT_LOG_BACKUPS,
@@ -62,6 +66,7 @@ else:
     from .feasibility_matrix import build_feasibility_matrix
     from .lte_parity_gate import evaluate_lte_parity, load_qmi_observation_file
     from .ram_boot import detect_fastboot_devices, run_ram_boot
+    from ..runtime import ENV_RUNTIME_ROOT
 
 
 def _utc_iso() -> str:
@@ -88,10 +93,54 @@ def _standby_opt_in_payload(action: str) -> Dict[str, Any]:
     }
 
 
+def _is_writable_dir(path: Path) -> bool:
+    return path.is_dir() and os.access(path, os.W_OK | os.X_OK)
+
+
+def _is_default_runtime_writable(default_dir: Path) -> bool:
+    """Return True when the nearest existing ancestor in /data/local/... is writable."""
+    for candidate in (default_dir, default_dir.parent, default_dir.parent.parent):
+        if candidate.exists():
+            return _is_writable_dir(candidate)
+    return False
+
+
+def resolve_runtime_dir(
+    runtime_dir: Optional[Union[str, os.PathLike[str]]] = None,
+    *,
+    env: Optional[Mapping[str, str]] = None,
+) -> Path:
+    """Resolve the mainline_probe runtime directory without creating it.
+
+    Precedence:
+    1. Explicit ``--runtime-dir`` (never falls back if unwritable).
+    2. Explicit ``DECK_LAB_RUNTIME_ROOT`` (never falls back if unwritable).
+    3. Default ``/data/local/lab/mainline_probe`` when ``/data/local/lab`` or
+       ``/data/local`` exists and is writable (TB-X704V on-device default).
+    4. Host fallback under ``tempfile.gettempdir()`` when no explicit root is
+       configured and ``/data/local`` is unavailable.
+    """
+    if runtime_dir is not None:
+        explicit = os.fspath(runtime_dir).strip()
+        if explicit:
+            return Path(explicit)
+
+    source = os.environ if env is None else env
+    if source.get(ENV_RUNTIME_ROOT, "").strip():
+        return lab_runtime_dir(MODULE_NAME, create=False, env=source)
+
+    default_dir = lab_runtime_dir(MODULE_NAME, create=False, env=source)
+    if _is_default_runtime_writable(default_dir):
+        return default_dir
+
+    return Path(tempfile.gettempdir()) / "ghost_deck_lab" / MODULE_NAME
+
+
 def execute_probe(
     action: str = "status",
     *,
     env: Optional[Mapping[str, str]] = None,
+    runtime_dir: Optional[Union[str, os.PathLike[str]]] = None,
     image_path: Optional[str] = None,
     expected_sha256: Optional[str] = None,
     sha256_manifest: Optional[str] = None,
@@ -108,9 +157,9 @@ def execute_probe(
     if not is_opt_in_enabled(env=env):
         return _standby_opt_in_payload(action)
 
-    runtime_dir = lab_runtime_dir(MODULE_NAME, create=True, env=env)
-    lock_path = runtime_dir / "mainline_probe.lock"
-    log_path = runtime_dir / "mainline_probe.jsonl"
+    resolved_runtime_dir = resolve_runtime_dir(runtime_dir=runtime_dir, env=env)
+    lock_path = resolved_runtime_dir / "mainline_probe.lock"
+    log_path = resolved_runtime_dir / "mainline_probe.jsonl"
 
     lock = LabInstanceLock(lock_path)
     lock_res = lock.try_acquire()
@@ -232,7 +281,7 @@ def execute_probe(
                     "detail": obs_error,
                     "error": obs_error,
                     "qmi_observation_path": str(qmi_observation_path),
-                    "runtime_dir": str(runtime_dir),
+                    "runtime_dir": str(resolved_runtime_dir),
                     "artifacts": artifacts,
                     "fastboot": fb_res,
                 }
@@ -260,7 +309,7 @@ def execute_probe(
                     "timestamp": ts,
                     "status": overall_status,
                     "reason": overall_reason,
-                    "runtime_dir": str(runtime_dir),
+                    "runtime_dir": str(resolved_runtime_dir),
                     "artifacts": artifacts,
                     "fastboot": fb_res,
                     "parity": parity_res,
@@ -293,18 +342,26 @@ def build_parser() -> argparse.ArgumentParser:
             "and LTE QMI vs /dev/diag parity gate (requires DECK_LAB_MAINLINE_PROBE=1)."
         ),
     )
+    runtime_dir_help = (
+        "Override runtime directory for lock/JSONL state "
+        "(takes precedence over DECK_LAB_RUNTIME_ROOT and host fallback)."
+    )
+    parser.add_argument("--runtime-dir", default=None, help=runtime_dir_help)
     sub = parser.add_subparsers(dest="command")
 
     p_status = sub.add_parser("status", help="Run offline readiness check (default).")
+    p_status.add_argument("--runtime-dir", default=argparse.SUPPRESS, help=runtime_dir_help)
     p_status.add_argument("--fastboot-bin", default="fastboot")
     p_status.add_argument("--qmi-observation", default=None)
     p_status.add_argument("--allow-qmi-only-waiver", action="store_true")
 
     p_val = sub.add_parser("validate", help="Validate TB-X704V DTS draft and NT51021B manifest offline.")
+    p_val.add_argument("--runtime-dir", default=argparse.SUPPRESS, help=runtime_dir_help)
     p_val.add_argument("--dts", default=None)
     p_val.add_argument("--panel-manifest", default=None)
 
     p_boot = sub.add_parser("ram-boot", help="Verify SHA-256 and RAM-boot an image via fastboot boot.")
+    p_boot.add_argument("--runtime-dir", default=argparse.SUPPRESS, help=runtime_dir_help)
     p_boot.add_argument("--image", default=None, help="Path to local prebuilt lk2nd/kernel image.")
     p_boot.add_argument("--expected-sha256", default=None, help="Expected 64-hex SHA-256 digest.")
     p_boot.add_argument("--sha256-manifest", default=None, help="Local .sha256 manifest file.")
@@ -313,6 +370,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_boot.add_argument("--dry-run", action="store_true", help="Verify offline without running fastboot.")
 
     p_parity = sub.add_parser("parity", help="Evaluate mainline QMI vs /dev/diag LTE telemetry parity.")
+    p_parity.add_argument("--runtime-dir", default=argparse.SUPPRESS, help=runtime_dir_help)
     p_parity.add_argument("--qmi-observation", default=None, help="Path to captured QMI/DIAG JSON.")
     p_parity.add_argument(
         "--allow-qmi-only-waiver",
@@ -320,7 +378,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="Explicit operator sign-off waiving 0xB0C0/0xB112 /dev/diag gap.",
     )
 
-    sub.add_parser("matrix", help="Print structured hardware feasibility matrix and graduation criteria.")
+    p_matrix = sub.add_parser(
+        "matrix", help="Print structured hardware feasibility matrix and graduation criteria."
+    )
+    p_matrix.add_argument("--runtime-dir", default=argparse.SUPPRESS, help=runtime_dir_help)
     return parser
 
 
@@ -336,6 +397,7 @@ def main(
     result = execute_probe(
         action=cmd,
         env=env,
+        runtime_dir=getattr(args, "runtime_dir", None),
         image_path=getattr(args, "image", None),
         expected_sha256=getattr(args, "expected_sha256", None),
         sha256_manifest=getattr(args, "sha256_manifest", None),

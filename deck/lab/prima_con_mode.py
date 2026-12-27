@@ -376,8 +376,10 @@ def bring_interface_up(
 ) -> Tuple[bool, Optional[str]]:
     """Bring ``interface`` up via ``ip link set <interface> up``.
 
-    Retries non-zero exit codes (such as transient ``ENODEV`` during driver
-    mode transitions) until ``retry_timeout_s`` expires. Defaults to single-shot
+    When ``retry_timeout_s > 0``, retries transient non-zero exit codes (such
+    as transient ``ENODEV`` during driver mode transitions) until the timeout
+    expires, while returning immediately on invalid interface names, command
+    timeouts, or ``returncode == 127`` (``NOT_FOUND``). Defaults to single-shot
     behavior (``retry_timeout_s=0.0``).
     """
     iface = (interface or "").strip()
@@ -395,6 +397,8 @@ def bring_interface_up(
         if res.returncode == 0:
             return True, None
         last_error = f"iface_up_failed:rc={res.returncode}"
+        if res.returncode == 127:
+            return False, last_error
         remaining = deadline - time.monotonic()
         if retry_window_s <= 0.0 or remaining <= 0.0:
             return False, last_error
