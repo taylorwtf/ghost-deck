@@ -918,7 +918,7 @@ class TestAcousticSignalMathAndFixtures(unittest.TestCase):
             "while running:\n"
             "    time.sleep(0.02)\n"
             "rng = random.Random(7)\n"
-            "n = int(rate * 0.25)\n"
+            "n = int(rate * 0.4)\n"
             "buf = []\n"
             "for i in range(n):\n"
             "    t = i / float(rate)\n"
@@ -2835,6 +2835,214 @@ class TestCwSteadyStateIsolation(unittest.TestCase):
                 }
                 gates = acoustic_probe.evaluate_graduation_gates([], active_probe=probe)
                 self.assertEqual(gates["gate_2_signal_and_doppler"]["status"], "FAIL")
+
+    def test_short_cw_captures_mark_doppler_unresolved_and_fail_gate2(self):
+        for rate in (48000, 96000):
+            cases = (
+                (0.30, 0.0, False),
+                (0.55, 0.25, True),
+            )
+            for duration_s, preroll_s, isolate in cases:
+                for sigma in (0.0, 0.01):
+                    samples = self._make_cw_samples(
+                        sample_rate=rate,
+                        duration_s=duration_s,
+                        preroll_s=preroll_s,
+                        sigma=sigma,
+                        seed=970 + rate // 1000 + int(preroll_s * 100) + int(sigma * 100),
+                    )
+                    spec = acoustic_probe.analyze_spectrum(
+                        samples,
+                        sample_rate=rate,
+                        carrier_hz=19000.0,
+                        isolate_steady_state=isolate,
+                    )
+                    self.assertIsNotNone(spec)
+                    self.assertAlmostEqual(spec["carrier_peak_hz"], 19000.0, delta=10.0)
+                    self.assertGreater(spec["snr_db"], 20.0)
+                    self.assertFalse(spec["doppler_resolved"])
+                    self.assertGreaterEqual(
+                        acoustic_probe.BLACKMAN_HARRIS_MAINLOBE_HALF_BINS
+                        * spec["bin_width_hz"],
+                        20.0,
+                    )
+                    dop = spec["doppler"]
+                    self.assertIsNone(dop["dominant_shift_hz"])
+                    self.assertIsNone(dop["dominant_snr_db"])
+                    self.assertIsNone(dop["asymmetry_db"])
+                    for side in ("lower", "upper"):
+                        self.assertIsNone(dop[side]["peak_hz"])
+                        self.assertIsNone(dop[side]["shift_hz"])
+                        self.assertIsNone(dop[side]["peak_snr_db"])
+
+                    probe = {
+                        "status": "OK",
+                        "rate_hz": rate,
+                        "clean_sigint_exit": True,
+                        "non_zero_frames": len(samples),
+                        "spectrum": spec,
+                    }
+                    gates = acoustic_probe.evaluate_graduation_gates(
+                        [], active_probe=probe
+                    )
+                    self.assertEqual(
+                        gates["gate_2_signal_and_doppler"]["status"], "FAIL"
+                    )
+
+    def test_cw_captures_at_or_above_fft_resolution_threshold_preserve_doppler_gating(self):
+        for rate, expected_fft in ((48000, 16384), (96000, 32768)):
+            min_resolved_s = expected_fft / float(rate)
+
+            stat_samples = self._make_cw_samples(
+                sample_rate=rate,
+                duration_s=min_resolved_s,
+                sigma=0.01,
+                seed=980 + rate // 1000,
+            )
+            stat_spec = acoustic_probe.analyze_spectrum(
+                stat_samples,
+                sample_rate=rate,
+                carrier_hz=19000.0,
+            )
+            self.assertIsNotNone(stat_spec)
+            self.assertEqual(stat_spec["fft_size"], expected_fft)
+            self.assertTrue(stat_spec["doppler_resolved"])
+            self.assertIsNotNone(stat_spec["doppler"]["dominant_snr_db"])
+            self.assertLess(stat_spec["doppler"]["dominant_snr_db"], 10.0)
+            stat_probe = {
+                "status": "OK",
+                "rate_hz": rate,
+                "clean_sigint_exit": True,
+                "non_zero_frames": len(stat_samples),
+                "spectrum": stat_spec,
+            }
+            stat_gates = acoustic_probe.evaluate_graduation_gates(
+                [], active_probe=stat_probe
+            )
+            self.assertEqual(
+                stat_gates["gate_2_signal_and_doppler"]["status"], "FAIL"
+            )
+
+            mov_samples = self._make_cw_samples(
+                sample_rate=rate,
+                duration_s=min_resolved_s,
+                doppler_hz=75.0,
+                doppler_amp=0.1,
+                sigma=0.01,
+                seed=990 + rate // 1000,
+            )
+            mov_spec = acoustic_probe.analyze_spectrum(
+                mov_samples,
+                sample_rate=rate,
+                carrier_hz=19000.0,
+            )
+            self.assertIsNotNone(mov_spec)
+            self.assertEqual(mov_spec["fft_size"], expected_fft)
+            self.assertTrue(mov_spec["doppler_resolved"])
+            self.assertIsNotNone(mov_spec["doppler"]["dominant_snr_db"])
+            self.assertGreaterEqual(mov_spec["doppler"]["dominant_snr_db"], 10.0)
+            mov_probe = {
+                "status": "OK",
+                "rate_hz": rate,
+                "clean_sigint_exit": True,
+                "non_zero_frames": len(mov_samples),
+                "spectrum": mov_spec,
+            }
+            mov_gates = acoustic_probe.evaluate_graduation_gates(
+                [], active_probe=mov_probe
+            )
+            self.assertEqual(
+                mov_gates["gate_2_signal_and_doppler"]["status"], "PASS"
+            )
+
+    def test_evaluate_graduation_gates_enforces_cw_fft_resolution_and_compat(self):
+        def _probe(spectrum):
+            return {
+                "status": "OK",
+                "rate_hz": 48000,
+                "clean_sigint_exit": True,
+                "non_zero_frames": 48000,
+                "spectrum": spectrum,
+            }
+
+        # Explicit doppler_resolved=False must fail even with high SNR numbers
+        gates_flag = acoustic_probe.evaluate_graduation_gates(
+            [
+                _probe(
+                    {
+                        "analysis_mode": acoustic_probe.ANALYSIS_MODE_CW_DOPPLER,
+                        "doppler_resolved": False,
+                        "snr_db": 40.0,
+                        "doppler": {"dominant_snr_db": 30.0},
+                    }
+                )
+            ]
+        )
+        self.assertEqual(gates_flag["gate_2_signal_and_doppler"]["status"], "FAIL")
+
+        # Insufficient bin_width_hz against default doppler_min_hz (20.0 Hz) must fail
+        gates_df = acoustic_probe.evaluate_graduation_gates(
+            [
+                _probe(
+                    {
+                        "analysis_mode": acoustic_probe.ANALYSIS_MODE_CW_DOPPLER,
+                        "bin_width_hz": 5.859,
+                        "snr_db": 40.0,
+                        "doppler": {"dominant_snr_db": 30.0},
+                    }
+                )
+            ]
+        )
+        self.assertEqual(gates_df["gate_2_signal_and_doppler"]["status"], "FAIL")
+
+        # Insufficient bin_width_hz against custom doppler_band_hz[0] must fail
+        gates_custom_band = acoustic_probe.evaluate_graduation_gates(
+            [
+                _probe(
+                    {
+                        "analysis_mode": acoustic_probe.ANALYSIS_MODE_CW_DOPPLER,
+                        "bin_width_hz": 2.93,
+                        "doppler_band_hz": [10.0, 200.0],
+                        "snr_db": 40.0,
+                        "doppler": {"dominant_snr_db": 30.0},
+                    }
+                )
+            ]
+        )
+        self.assertEqual(
+            gates_custom_band["gate_2_signal_and_doppler"]["status"], "FAIL"
+        )
+
+        # Resolved bin_width_hz passes
+        gates_resolved = acoustic_probe.evaluate_graduation_gates(
+            [
+                _probe(
+                    {
+                        "analysis_mode": acoustic_probe.ANALYSIS_MODE_CW_DOPPLER,
+                        "bin_width_hz": 2.93,
+                        "doppler_band_hz": [20.0, 200.0],
+                        "doppler_resolved": True,
+                        "snr_db": 40.0,
+                        "doppler": {"dominant_snr_db": 30.0},
+                    }
+                )
+            ]
+        )
+        self.assertEqual(gates_resolved["gate_2_signal_and_doppler"]["status"], "PASS")
+
+        # Minimal synthetic dict omitting doppler_resolved and bin_width_hz remains compatible
+        gates_minimal = acoustic_probe.evaluate_graduation_gates(
+            [
+                _probe(
+                    {
+                        "analysis_mode": acoustic_probe.ANALYSIS_MODE_CW_DOPPLER,
+                        "snr_db": 25.0,
+                        "doppler": {"dominant_snr_db": 20.0},
+                    }
+                )
+            ]
+        )
+        self.assertEqual(gates_minimal["gate_2_signal_and_doppler"]["status"], "PASS")
 
 
 if __name__ == "__main__":
