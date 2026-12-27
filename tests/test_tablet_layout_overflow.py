@@ -870,6 +870,153 @@ class TestTabletLayoutOverflow(unittest.TestCase):
                 finally:
                     context.close()
 
+    def test_scope_head_wraps_without_overflow_at_200_percent_on_tablet(self):
+        tol = 0.5
+        viewports = ((600, 960), (960, 600))
+        carrier_cases = (
+            ("5_carriers_neg54", 5, -54, "5 ACTIVE CARRIERS", "PEAK -54 dBm"),
+            ("24_carriers_neg108", 24, -108, "24 ACTIVE CARRIERS", "PEAK -108 dBm"),
+            ("0_carriers_floor", 0, None, "0 ACTIVE CARRIERS", "PEAK FLOOR"),
+        )
+        for width, height in viewports:
+            context, page = self._open_deck(width, height)
+            try:
+                self._switch_view(page, "hud")
+                for root_px in ("16px", "32px"):
+                    page.evaluate(
+                        "(sz) => { document.documentElement.style.fontSize = sz; }",
+                        root_px,
+                    )
+                    page.wait_for_timeout(80)
+                    for case_name, count, peak_sig, expect_cnt, expect_peak in carrier_cases:
+                        with self.subTest(
+                            viewport=f"{width}x{height}",
+                            root_font_size=root_px,
+                            case=case_name,
+                        ):
+                            metrics = page.evaluate(
+                                """(arg) => {
+                                    if (typeof OCC !== 'undefined') {
+                                        OCC['2.4G'] = 18;
+                                        OCC['SUB5'] = 7;
+                                        OCC['5G'] = 11;
+                                    }
+                                    if (typeof PRES !== 'undefined') PRES = 24;
+                                    if (typeof occStrip === 'function') occStrip();
+                                    var cons = [];
+                                    for (var i = 0; i < arg.count; i++) {
+                                        cons.push({ sig: arg.peakSig - i, freq: 2412 + (i % 12) * 5 });
+                                    }
+                                    if (typeof updateHudScope === 'function') updateHudScope(cons);
+
+                                    var main = document.getElementById('main');
+                                    var head = document.getElementById('scopeHead');
+                                    var title = head.querySelector('.sc-title');
+                                    var meta = document.getElementById('scopeMeta');
+                                    var canvas = document.getElementById('hudScopeC');
+
+                                    var mainRect = main.getBoundingClientRect();
+                                    var headRect = head.getBoundingClientRect();
+                                    var titleRect = title.getBoundingClientRect();
+                                    var metaRect = meta.getBoundingClientRect();
+                                    var canvasRect = canvas.getBoundingClientRect();
+
+                                    return {
+                                        vw: window.innerWidth,
+                                        docScrollW: document.documentElement.scrollWidth,
+                                        mainClientW: main.clientWidth,
+                                        mainScrollW: main.scrollWidth,
+                                        mainRight: mainRect.right,
+                                        headClientW: head.clientWidth,
+                                        headScrollW: head.scrollWidth,
+                                        headClientH: head.clientHeight,
+                                        headScrollH: head.scrollHeight,
+                                        headLeft: headRect.left,
+                                        headRight: headRect.right,
+                                        headBottom: headRect.bottom,
+                                        titleLeft: titleRect.left,
+                                        titleRight: titleRect.right,
+                                        titleWidth: titleRect.width,
+                                        titleHeight: titleRect.height,
+                                        metaClientW: meta.clientWidth,
+                                        metaScrollW: meta.scrollWidth,
+                                        metaLeft: metaRect.left,
+                                        metaRight: metaRect.right,
+                                        metaWidth: metaRect.width,
+                                        metaHeight: metaRect.height,
+                                        metaText: (meta.textContent || '').trim(),
+                                        canvasTop: canvasRect.top,
+                                        canvasHeight: canvasRect.height,
+                                    };
+                                }""",
+                                {"count": count, "peakSig": peak_sig},
+                            )
+
+                            self.assertIn(expect_cnt, metrics["metaText"])
+                            self.assertIn(expect_peak, metrics["metaText"])
+                            self.assertLessEqual(
+                                metrics["docScrollW"],
+                                width + tol,
+                                f"Document horizontal overflow at {width}x{height} ({root_px}, {case_name}): {metrics}",
+                            )
+                            self.assertLessEqual(
+                                metrics["mainScrollW"],
+                                metrics["mainClientW"] + tol,
+                                f"#main horizontal overflow at {width}x{height} ({root_px}, {case_name}): {metrics}",
+                            )
+                            self.assertLessEqual(
+                                metrics["headScrollW"],
+                                metrics["headClientW"] + tol,
+                                f"#scopeHead horizontal overflow at {width}x{height} ({root_px}, {case_name}): {metrics}",
+                            )
+                            self.assertLessEqual(
+                                metrics["headScrollH"],
+                                metrics["headClientH"] + tol,
+                                f"#scopeHead vertical clipping at {width}x{height} ({root_px}, {case_name}): {metrics}",
+                            )
+                            self.assertLessEqual(
+                                metrics["headRight"],
+                                metrics["mainRight"] + tol,
+                                f"#scopeHead extended past #main at {width}x{height} ({root_px}, {case_name}): {metrics}",
+                            )
+                            self.assertLessEqual(
+                                metrics["metaScrollW"],
+                                metrics["metaClientW"] + tol,
+                                f"#scopeMeta horizontal overflow at {width}x{height} ({root_px}, {case_name}): {metrics}",
+                            )
+                            self.assertGreaterEqual(
+                                metrics["titleLeft"],
+                                metrics["headLeft"] - tol,
+                                f".sc-title overflowed left at {width}x{height} ({root_px}, {case_name}): {metrics}",
+                            )
+                            self.assertLessEqual(
+                                metrics["titleRight"],
+                                metrics["headRight"] + tol,
+                                f".sc-title overflowed right at {width}x{height} ({root_px}, {case_name}): {metrics}",
+                            )
+                            self.assertGreaterEqual(
+                                metrics["metaLeft"],
+                                metrics["headLeft"] - tol,
+                                f"#scopeMeta overflowed left at {width}x{height} ({root_px}, {case_name}): {metrics}",
+                            )
+                            self.assertLessEqual(
+                                metrics["metaRight"],
+                                metrics["headRight"] + tol,
+                                f"#scopeMeta overflowed right at {width}x{height} ({root_px}, {case_name}): {metrics}",
+                            )
+                            self.assertGreaterEqual(
+                                metrics["canvasTop"],
+                                metrics["headBottom"] - tol,
+                                f"#scopeHead overlapped #hudScopeC at {width}x{height} ({root_px}, {case_name}): {metrics}",
+                            )
+                            self.assertGreater(
+                                metrics["canvasHeight"],
+                                0,
+                                f"#hudScopeC collapsed at {width}x{height} ({root_px}, {case_name}): {metrics}",
+                            )
+            finally:
+                context.close()
+
     def _populate_presence_grid(self, page):
         page.evaluate(
             """() => {

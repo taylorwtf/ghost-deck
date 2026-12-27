@@ -586,6 +586,104 @@ class TestStageBBackendsAndCorrelator(unittest.TestCase):
         self.assertEqual(s3.camera_id, "0")
         self.assertIsNone(s3.mean_luma)
 
+    def test_camera2_bridge_status_allowlist_and_motion_history_reset(self) -> None:
+        backend = backends.Camera2BridgeBackend(
+            bridge_dir=self.bridge_dir, stale_sec=30.0
+        )
+        frame_path = os.path.join(self.bridge_dir, "optical_frame.json")
+        base_ts = 1_766_198_500.0
+
+        def _write_frame(ts: float, luma: list[int], status: object = ...) -> None:
+            doc: dict = {
+                "ts": ts,
+                "camera_id": "0",
+                "width": 4,
+                "height": 4,
+                "luma_grid": luma,
+            }
+            if status is not ...:
+                doc["status"] = status
+            with open(frame_path, "w", encoding="utf-8") as fh:
+                json.dump(doc, fh)
+
+        # Allowed LIVE variants: omitted, None, explicit "LIVE", mixed-case/padded " live "
+        for idx, allowed_status in enumerate((..., None, "LIVE", " live ")):
+            t = base_ts + idx * 1.0
+            _write_frame(t, [100 + idx * 10] * 16, status=allowed_status)
+            sample = backend.read_sample(now=t + 0.1)
+            self.assertEqual(
+                sample.status,
+                STATUS_LIVE,
+                f"expected LIVE for status={allowed_status!r}",
+            )
+            self.assertEqual(sample.reason, "OK")
+            self.assertAlmostEqual(sample.mean_luma, 100.0 + idx * 10.0, places=3)
+
+        # Confirm motion history is currently populated (next live frame yields motion_energy)
+        t_live_prev = base_ts + 4.0
+        _write_frame(t_live_prev, [200] * 16, status="LIVE")
+        s_motion = backend.read_sample(now=t_live_prev + 0.1)
+        self.assertEqual(s_motion.status, STATUS_LIVE)
+        self.assertIsNotNone(s_motion.motion_energy)
+
+        # Rejected statuses must fail closed to STANDBY and reset motion history
+        rejected_statuses: list[object] = [
+            "ERROR",
+            "FAILED",
+            "STOPPED",
+            "INITIALIZING",
+            "MOCK",
+            "",
+            "   ",
+            True,
+            False,
+            0,
+            123,
+            ["LIVE"],
+            {"state": "LIVE"},
+        ]
+        for idx, bad_status in enumerate(rejected_statuses):
+            # Seed motion history with a valid frame first
+            t_seed = base_ts + 10.0 + idx * 3.0
+            _write_frame(t_seed, [100] * 16, status="LIVE")
+            seeded = backend.read_sample(now=t_seed + 0.1)
+            self.assertEqual(seeded.status, STATUS_LIVE)
+
+            # Deliver rejected status with otherwise valid luma_grid
+            t_bad = t_seed + 1.0
+            _write_frame(t_bad, [180] * 16, status=bad_status)
+            rejected = backend.read_sample(now=t_bad + 0.1)
+            self.assertEqual(
+                rejected.status,
+                STATUS_STANDBY,
+                f"expected STANDBY for status={bad_status!r}",
+            )
+            self.assertEqual(
+                rejected.reason,
+                f"{REASON_BRIDGE_INVALID}:unexpected_status",
+                f"unexpected reason for status={bad_status!r}",
+            )
+            self.assertIsNone(rejected.mean_luma)
+            self.assertIsNone(rejected.motion_energy)
+
+            # Next LIVE frame must have motion_energy=None because motion history was reset
+            t_after = t_seed + 2.0
+            _write_frame(t_after, [220] * 16, status="LIVE")
+            after = backend.read_sample(now=t_after + 0.1)
+            self.assertEqual(after.status, STATUS_LIVE)
+            self.assertIsNone(
+                after.motion_energy,
+                f"motion history was not reset after rejected status={bad_status!r}",
+            )
+
+        # STANDBY* variants continue to propagate cleanly
+        t_standby = base_ts + 100.0
+        _write_frame(t_standby, [100] * 16, status=" standby_camera_busy ")
+        s_standby = backend.read_sample(now=t_standby + 0.1)
+        self.assertEqual(s_standby.status, STATUS_STANDBY)
+        self.assertEqual(s_standby.reason, "STANDBY_CAMERA_BUSY")
+        self.assertIsNone(s_standby.mean_luma)
+
     def test_android_helper_java_producer_output_compatible_with_backend(self) -> None:
         javac = shutil.which("javac")
         java = shutil.which("java")
@@ -2073,6 +2171,210 @@ class TestStageBWitnessGuardsAndVerification(unittest.TestCase):
         self.assertTrue(luma_res["passed"])
         self.assertEqual(luma_res["sample_count"], 2)
         self.assertAlmostEqual(luma_res["delta_luma"], 60.0, places=3)
+
+    def test_verify_luminance_and_motion_reject_non_finite_and_bool_values(self) -> None:
+        t0 = 1_766_198_400.0
+        bad_values = [float("inf"), float("-inf"), float("nan"), True, False]
+
+        # 1. All-corrupt streams (plus a single valid baseline) must FAIL cleanly
+        for idx, bad in enumerate(bad_values):
+            samples = [
+                {
+                    "ts": t0 + idx * 10.0,
+                    "status": STATUS_LIVE,
+                    "backend": "camera2_bridge",
+                    "mean_luma": 10.0,
+                    "motion_energy": 1.0,
+                },
+                {
+                    "ts": t0 + idx * 10.0 + 1.0,
+                    "status": STATUS_LIVE,
+                    "backend": "camera2_bridge",
+                    "mean_luma": bad,
+                    "motion_energy": bad,
+                },
+            ]
+            luma_res = verify.verify_luminance_delta(samples)
+            self.assertFalse(luma_res["passed"], f"Expected luma FAIL for {bad!r}: {luma_res}")
+            self.assertEqual(luma_res["reason"], "insufficient_live_luma_samples")
+            self.assertEqual(luma_res["sample_count"], 1)
+            json.dumps(luma_res, allow_nan=False)
+
+            motion_res = verify.verify_motion_energy_spike(samples)
+            self.assertFalse(motion_res["passed"], f"Expected motion FAIL for {bad!r}: {motion_res}")
+            self.assertEqual(motion_res["reason"], "insufficient_motion_samples")
+            self.assertEqual(motion_res["sample_count"], 1)
+            json.dumps(motion_res, allow_nan=False)
+
+        # 2. Mixed stream with below-threshold valid samples + corrupt Infinity/NaN/bool:
+        #    corrupt samples must be ignored rather than inflating max_luma or peak_motion_energy.
+        mixed_below_threshold = [
+            {
+                "ts": t0,
+                "status": STATUS_LIVE,
+                "backend": "camera2_bridge",
+                "mean_luma": 100.0,
+                "motion_energy": 1.0,
+            },
+            {
+                "ts": t0 + 1.0,
+                "status": STATUS_LIVE,
+                "backend": "camera2_bridge",
+                "mean_luma": 105.0,
+                "motion_energy": 1.2,
+            },
+            {
+                "ts": t0 + 2.0,
+                "status": STATUS_LIVE,
+                "backend": "camera2_bridge",
+                "mean_luma": float("inf"),
+                "motion_energy": float("inf"),
+            },
+            {
+                "ts": t0 + 3.0,
+                "status": STATUS_LIVE,
+                "backend": "camera2_bridge",
+                "mean_luma": float("-inf"),
+                "motion_energy": float("-inf"),
+            },
+            {
+                "ts": t0 + 4.0,
+                "status": STATUS_LIVE,
+                "backend": "camera2_bridge",
+                "mean_luma": float("nan"),
+                "motion_energy": float("nan"),
+            },
+            {
+                "ts": t0 + 5.0,
+                "status": STATUS_LIVE,
+                "backend": "camera2_bridge",
+                "mean_luma": True,
+                "motion_energy": False,
+            },
+        ]
+        luma_mixed = verify.verify_luminance_delta(mixed_below_threshold)
+        self.assertFalse(luma_mixed["passed"])
+        self.assertEqual(luma_mixed["reason"], "luminance_delta_below_threshold")
+        self.assertEqual(luma_mixed["sample_count"], 2)
+        self.assertAlmostEqual(luma_mixed["min_luma"], 100.0, places=4)
+        self.assertAlmostEqual(luma_mixed["max_luma"], 105.0, places=4)
+        self.assertAlmostEqual(luma_mixed["delta_luma"], 5.0, places=4)
+        json.dumps(luma_mixed, allow_nan=False)
+
+        motion_mixed = verify.verify_motion_energy_spike(mixed_below_threshold)
+        self.assertFalse(motion_mixed["passed"])
+        self.assertEqual(motion_mixed["reason"], "motion_spike_below_threshold")
+        self.assertEqual(motion_mixed["sample_count"], 2)
+        self.assertAlmostEqual(motion_mixed["static_floor"], 1.0, places=4)
+        self.assertAlmostEqual(motion_mixed["peak_motion_energy"], 1.2, places=4)
+        json.dumps(motion_mixed, allow_nan=False)
+
+        # 3. Valid finite inputs still pass and serialize cleanly with allow_nan=False
+        valid_samples = [
+            {
+                "ts": t0,
+                "status": STATUS_LIVE,
+                "backend": "camera2_bridge",
+                "mean_luma": 10.0,
+                "motion_energy": 1.0,
+            },
+            {
+                "ts": t0 + 1.0,
+                "status": STATUS_LIVE,
+                "backend": "camera2_bridge",
+                "mean_luma": 120.0,
+                "motion_energy": 45.0,
+            },
+        ]
+        luma_ok = verify.verify_luminance_delta(valid_samples)
+        self.assertTrue(luma_ok["passed"])
+        self.assertAlmostEqual(luma_ok["delta_luma"], 110.0, places=4)
+        json.dumps(luma_ok, allow_nan=False)
+
+        motion_ok = verify.verify_motion_energy_spike(valid_samples)
+        self.assertTrue(motion_ok["passed"])
+        self.assertAlmostEqual(motion_ok["peak_motion_energy"], 45.0, places=4)
+        json.dumps(motion_ok, allow_nan=False)
+
+    def test_verify_alert_correlation_rejects_non_finite_bool_and_non_dict_fields(self) -> None:
+        bad_values = [float("inf"), float("-inf"), float("nan"), True, False]
+        corrupt_records = []
+        for bad in bad_values:
+            # Corrupt mean_luma with valid delta
+            corrupt_records.append(
+                {
+                    "record_type": "rf_optical_witness",
+                    "alert": {"rule": "EVIL_TWIN"},
+                    "optical_window": {
+                        "correlated": True,
+                        "optical_status": STATUS_LIVE,
+                        "mean_luma": bad,
+                        "nearest_sample_delta_s": 1.0,
+                    },
+                }
+            )
+            # Corrupt nearest_sample_delta_s with valid mean_luma
+            corrupt_records.append(
+                {
+                    "record_type": "rf_optical_witness",
+                    "alert": {"rule": "NEW_BSSID"},
+                    "optical_window": {
+                        "correlated": True,
+                        "optical_status": STATUS_LIVE,
+                        "mean_luma": 120.0,
+                        "nearest_sample_delta_s": bad,
+                    },
+                }
+            )
+
+        # Non-dict record / alert / optical_window must not crash
+        corrupt_records.extend(
+            [
+                "not-a-dict",  # type: ignore[list-item]
+                {
+                    "record_type": "rf_optical_witness",
+                    "alert": "not-a-dict",
+                    "optical_window": "not-a-dict",
+                },
+                {
+                    "record_type": "rf_optical_witness",
+                    "alert": {"rule": "WATCHLIST_SEEN"},
+                    "optical_window": ["not", "a", "dict"],
+                },
+            ]
+        )
+
+        corr_fail = verify.verify_alert_correlation(corrupt_records)
+        self.assertFalse(corr_fail["passed"])
+        self.assertEqual(corr_fail["reason"], "no_aligned_rf_optical_witness")
+        self.assertEqual(corr_fail["aligned_count"], 0)
+        # 2 * len(bad_values) target-rule corrupt records + 1 target-rule non-dict window
+        self.assertEqual(corr_fail["unaligned_count"], 2 * len(bad_values) + 1)
+        self.assertIsNone(corr_fail["best_abs_delta_s"])
+        json.dumps(corr_fail, allow_nan=False)
+
+        # Adding one valid finite witness record alongside corrupt ones should pass cleanly
+        mixed_records = corrupt_records + [
+            {
+                "record_type": "rf_optical_witness",
+                "alert": {"rule": "EVIL_TWIN"},
+                "optical_window": {
+                    "correlated": True,
+                    "optical_status": STATUS_LIVE,
+                    "mean_luma": 115.5,
+                    "nearest_sample_delta_s": -2.25,
+                    "peak_motion_energy": 18.0,
+                },
+            }
+        ]
+        corr_ok = verify.verify_alert_correlation(mixed_records)
+        self.assertTrue(corr_ok["passed"])
+        self.assertEqual(corr_ok["reason"], "ok")
+        self.assertEqual(corr_ok["aligned_count"], 1)
+        self.assertEqual(corr_ok["unaligned_count"], 2 * len(bad_values) + 1)
+        self.assertEqual(corr_ok["rules_matched"], ["EVIL_TWIN"])
+        self.assertAlmostEqual(corr_ok["best_abs_delta_s"], 2.25, places=3)
+        json.dumps(corr_ok, allow_nan=False)
 
 
 class TestOpticalProbeIsolationAndDirectExecution(unittest.TestCase):
