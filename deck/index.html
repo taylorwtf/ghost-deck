@@ -2650,24 +2650,77 @@ if(typeof addEventListener==="function"){
  addEventListener("orientationchange",onCanvasResize);
 }
 function renderWifi(){var s=M.state||{},i;
+ var tmOn=!!(typeof TM==="object"&&TM&&TM.on&&typeof TM.t==="number"&&isFinite(TM.t));
+ var refT=(typeof refTimeS==="function")?refTimeS():(tmOn?TM.t:((typeof NOW==="number"&&isFinite(NOW))?(NOW/1000):(Date.now()/1000)));
+ var srcWifi=M.wifi||[],w=[];
+ if(tmOn){
+  var byBssid={};
+  for(i=0;i<srcWifi.length;i++){if(srcWifi[i]&&srcWifi[i].bssid)byBssid[srcWifi[i].bssid]=srcWifi[i];}
+  var rCons=(typeof _renderCons!=="undefined"&&_renderCons)?_renderCons:[];
+  for(i=0;i<rCons.length;i++){
+   var rc=rCons[i];
+   if(!rc||rc.type!=="WIFI BSS")continue;
+   var bssid=rc.id2||(rc.key&&rc.key.indexOf("W:")===0?rc.key.slice(2):"");
+   var meta=byBssid[bssid]||{};
+   w.push({
+    bssid:bssid||meta.bssid||"",
+    ssid:meta.ssid!=null?meta.ssid:(rc.id||"<hidden>"),
+    mhz:meta.mhz!=null?meta.mhz:rc.mhz,
+    chan:meta.chan!=null?meta.chan:null,
+    rssi:rc.sig!=null?rc.sig:null,
+    cipher:meta.cipher!=null?meta.cipher:"-",
+    first:rc.first!=null?rc.first:meta.first,
+    last:rc.last!=null?rc.last:meta.last
+   });
+  }
+ }else{
+  w=srcWifi;
+ }
  var rEl=document.querySelector("#v-wifi > .h2 .r");
- if(rEl)rEl.textContent=(s.wifi_src||"wpa_ctrl")+" - "+(M.wifi||[]).length+" BSS observed";
- var cards=[["BLE",s.ble,"tracker rules armed"],["GNSS",s.gnss,"schema ready in rf.db"],["RTL-SDR",s.rtl_sdr,"hot-plug poll live"]];
+ if(rEl)rEl.textContent=(s.wifi_src||"wpa_ctrl")+" - "+w.length+" BSS observed"+(tmOn?" (REPLAY)":"");
+ var cards=[["BLE",s.ble,tmOn?"live-only · tracker rules armed":"tracker rules armed"],
+  ["GNSS",s.gnss,tmOn?"live-only · schema ready in rf.db":"schema ready in rf.db"],
+  ["RTL-SDR",s.rtl_sdr,tmOn?"live-only · hot-plug poll live":"hot-plug poll live"]];
  var ch="";for(i=0;i<cards.length;i++)ch+=stTile(cards[i][0],cards[i][1],null,cards[i][2]);
  $("sensorCards").innerHTML=ch;
- var w=M.wifi||[];
  var rows="";
  for(i=0;i<w.length;i++){var wf=w[i];
   var rss=(wf.rssi!=null)?wf.rssi:"-";
   var fq=(wf.mhz!=null?((wf.mhz>=3000?(wf.mhz/1000).toFixed(2)+" GHz":wf.mhz+" MHz")):"-")+" ch"+(wf.chan!=null?wf.chan:"?");
+  var firstAgo=(typeof agoAt==="function")?agoAt(wf.first,refT):ago(wf.first);
+  var lastAgo=(typeof agoAt==="function")?agoAt(wf.last,refT):ago(wf.last);
   rows+='<div class="row"><div class="rt">'+esc(wf.bssid)+'</div><div class="ri">'+esc(wf.ssid||"<hidden>")+'</div>'+
    '<div class="rf">'+fq+'</div><div class="rs">'+rss+(wf.rssi!=null?" dBm":"")+'</div>'+
-   '<div class="rd dim">'+esc(wf.cipher||"-")+'</div><div class="ro">'+ago(wf.first)+'</div>'+
-   '<div class="rc">'+ago(wf.last)+'</div></div>';}
- if(!rows)rows='<div class="quiet">NO BSS OBSERVED - ENVIRONMENT QUIET</div>';
+   '<div class="rd dim">'+esc(wf.cipher||"-")+'</div><div class="ro">'+firstAgo+'</div>'+
+   '<div class="rc">'+lastAgo+'</div></div>';}
+ if(!rows)rows='<div class="quiet">'+(tmOn?"NO REPLAY BSS OBSERVED":"NO BSS OBSERVED - ENVIRONMENT QUIET")+'</div>';
  $("wifiRows").innerHTML=rows;}
 function renderLte(){var s=M.state||{},i;
+ var tmOn=!!(typeof TM==="object"&&TM&&TM.on&&typeof TM.t==="number"&&isFinite(TM.t));
+ var tmT=tmOn?TM.t:null;
  var cells=s.lte_cells||[];
+ if(tmOn){
+  var rCons=(typeof _renderCons!=="undefined"&&_renderCons)?_renderCons:[];
+  var lteByKey={},lteBySkey={};
+  for(i=0;i<rCons.length;i++){
+   var rc=rCons[i];
+   if(!rc||rc.type!=="LTE CELL")continue;
+   if(rc.key)lteByKey[rc.key]=rc;
+   if(rc.skey&&!lteBySkey[rc.skey])lteBySkey[rc.skey]=rc;
+  }
+  var fCells=[];
+  for(i=0;i<cells.length;i++){
+   var lc=cells[i];if(!lc)continue;
+   var lk="L:"+(lc.pci!=null?lc.pci:"?")+":"+(lc.earfcn!=null?lc.earfcn:"?");
+   var lsk="c:"+(lc.pci!=null?lc.pci:"?");
+   var match=lteByKey[lk]||lteBySkey[lsk];
+   if(!match)continue;
+   var copy={};for(var ck in lc)copy[ck]=lc[ck];
+   copy.rsrp=(match.sig!=null)?match.sig:null;
+   fCells.push(copy);
+  }
+  cells=fCells;
+ }
  var html="";
  for(i=0;i<cells.length;i++){var c=cells[i];
   var bd=bandOf(c.earfcn),fr=bandFreq(bd,c.earfcn);
@@ -2678,17 +2731,27 @@ function renderLte(){var s=M.state||{},i;
    '<div class="k">TAC</div><div class="v">'+esc(c.tac!=null?c.tac:"not decoded")+'</div>'+
    '<div class="k">MIB fingerprint</div><div class="v">'+(mib.dl_bw?("dl-BW "+mib.dl_bw+" / PHICH "+mib.phich+" / schedBR "+mib.sched_br+" / partEARFCN "+mib.part_earfcn):"no MIB yet")+'</div>'+
    '<div class="k">SOURCE</div><div class="v">'+esc(c.src||"diag")+'</div></div></div>';}
- if(!html)html='<div class="quiet">NO CELLS DECODED</div>';
+ if(!html)html='<div class="quiet">'+(tmOn?"NO REPLAY CELLS AT THIS TIMESTAMP":"NO CELLS DECODED")+'</div>';
  $("lteCells").innerHTML=html;
- var ring=M.ring||[];
- $("ringCount").textContent=ring.length+" files";
- var rl="";
- for(i=0;i<ring.length&&i<14;i++){var rf=ring[i];
-  rl+='<div class="k">'+esc(typeof rf==="string"?rf:(rf.name||JSON.stringify(rf)))+'</div><div class="v">'+
-   (typeof rf==="object"&&rf.size!=null?(rf.size/1048576).toFixed(1)+" MB":"")+'</div>';}
- $("ringList").innerHTML=rl||'<div class="k">-</div><div class="v">ring empty</div>';
- var pst=[["RRC logs parsed",s.rrc_logs_total],["MIB observations",s.mib_obs],["Paging msgs (win)",s.paging_win],
-  ["DIAG bytes 15m",((s.lte_diag_bytes||0)/1024).toFixed(0)+" KB"],["SIM",s.lte_sim],["Bridge clients",s.bridge_clients]];
+ if(tmOn){
+  $("ringCount").textContent="- (live-only)";
+  $("ringList").innerHTML='<div class="k">-</div><div class="v">live-only (unavailable in replay)</div>';
+ }else{
+  var ring=M.ring||[];
+  $("ringCount").textContent=ring.length+" files";
+  var rl="";
+  for(i=0;i<ring.length&&i<14;i++){var rf=ring[i];
+   rl+='<div class="k">'+esc(typeof rf==="string"?rf:(rf.name||JSON.stringify(rf)))+'</div><div class="v">'+
+    (typeof rf==="object"&&rf.size!=null?(rf.size/1048576).toFixed(1)+" MB":"")+'</div>';}
+  $("ringList").innerHTML=rl||'<div class="k">-</div><div class="v">ring empty</div>';
+ }
+ var pst=tmOn?[
+  ["RRC logs parsed (live-only)","-"],["MIB observations (live-only)","-"],["Paging msgs (win) (live-only)","-"],
+  ["DIAG bytes 15m (live-only)","-"],["SIM (live-only)","-"],["Bridge clients (live-only)","-"]
+ ]:[
+  ["RRC logs parsed",s.rrc_logs_total],["MIB observations",s.mib_obs],["Paging msgs (win)",s.paging_win],
+  ["DIAG bytes 15m",((s.lte_diag_bytes||0)/1024).toFixed(0)+" KB"],["SIM",s.lte_sim],["Bridge clients",s.bridge_clients]
+ ];
  var ds="";for(i=0;i<pst.length;i++)ds+='<div class="k">'+pst[i][0]+'</div><div class="v">'+esc(pst[i][1])+'</div>';
  $("decStats").innerHTML=ds;
  var c=$("phyBig");if(!c)return;
@@ -2700,47 +2763,59 @@ function renderLte(){var s=M.state||{},i;
  var xLeft=58,xRight=Math.max(xLeft+40,W-14),yTop=20,yBot=Math.max(yTop+40,H-24),yMin=-130,yMax=-20;
  var yTicks=[{v:-20,label:"-20 dBm"},{v:-50,label:"-50 dBm"},{v:-80,label:"-80 dBm"},{v:-110,label:"-110 dBm"},{v:-130,label:"-130 dBm"}];
  TSChart.drawGrid(x,{xLeft:xLeft,xRight:xRight,yTop:yTop,yBot:yBot,yMin:yMin,yMax:yMax,yTicks:yTicks,vDivs:4,gridColor:"#1a2234",yLabelColor:"#8c98b0",yLabelX:4,yFont:"10px 'JetBrains Mono',monospace"});
- var liveRv=(M&&M.phy&&M.phy.vals)||[],liveValid=0;
+ var liveRv=tmOn?[]:((M&&M.phy&&M.phy.vals)||[]),liveValid=0;
  for(i=0;i<liveRv.length;i++){if(TSChart.isNum(liveRv[i]))liveValid++;}
+ var noPhyTxt=tmOn?"NO REPLAY PHY DATA":"no PHY samples yet";
  if(liveValid>=2){
   TSChart.drawSeries(x,liveRv,{xLeft:xLeft,xRight:xRight,yTop:yTop,yBot:yBot,yMin:yMin,yMax:yMax,timed:false,strokeStyle:"#0a8a8e",lineWidth:2});
   TSChart.drawSampleLabels(x,{xLeft:xLeft,xRight:xRight,y:H-6,count:liveRv.length,label:(W<420)?("RECENT "+liveRv.length+" (LIVE)"):("RECENT "+liveRv.length+" SAMPLES (LIVE)"),color:"#8c98b0",font:"10px 'JetBrains Mono',monospace"});
  }else if(HIST&&HIST.phy&&HIST.phy.length>1){
-  var hPhy=HIST.phy,pMin=Infinity,pMax=-Infinity,pValid=0;
-  for(i=0;i<hPhy.length;i++){
-   if(hPhy[i]&&TSChart.isNum(hPhy[i][0])&&TSChart.isNum(hPhy[i][1])){
-    if(hPhy[i][0]<pMin)pMin=hPhy[i][0];
-    if(hPhy[i][0]>pMax)pMax=hPhy[i][0];
+  var rawPhy=HIST.phy,hPhy=tmOn?[]:rawPhy,pMin=Infinity,pMax=-Infinity,pValid=0;
+  for(i=0;i<rawPhy.length;i++){
+   var pr=rawPhy[i];
+   if(tmOn){
+    if(pr&&TSChart.isNum(pr[0])&&pr[0]>tmT)continue;
+    hPhy.push(pr);
+   }
+   if(pr&&TSChart.isNum(pr[0])&&TSChart.isNum(pr[1])){
+    if(pr[0]<pMin)pMin=pr[0];
+    if(pr[0]>pMax)pMax=pr[0];
     pValid++;
    }
   }
   if(pValid>=2){
    var pSpan=Math.max(0,pMax-pMin);
    var gapSec=pSpan>3600?Math.max(1800,pSpan*0.2):0;
-   var nowS=(typeof NOW==="number"&&isFinite(NOW))?(NOW/1000):(Date.now()/1000);
+   var nowS=tmOn?tmT:((typeof NOW==="number"&&isFinite(NOW))?(NOW/1000):(Date.now()/1000));
    TSChart.drawSeries(x,hPhy,{xLeft:xLeft,xRight:xRight,yTop:yTop,yBot:yBot,yMin:yMin,yMax:yMax,timed:true,tMin:pMin,tSpan:pSpan,gapSec:gapSec,strokeStyle:"#0a8a8e",lineWidth:2});
    TSChart.drawTimeTicks(x,{xLeft:xLeft,xRight:xRight,y:H-6,tickY:yBot,tMin:pMin,tMax:pMax,nowSec:nowS,count:(W<420)?3:5,color:"#8c98b0",font:"10px 'JetBrains Mono',monospace"});
   }else{
-   x.fillStyle="#2dccd3";x.font="16px 'JetBrains Mono'";x.fillText("no PHY samples yet",xLeft+8,42);
+   x.fillStyle="#2dccd3";x.font="16px 'JetBrains Mono'";x.fillText(noPhyTxt,xLeft+8,42);
   }
  }else{
-  x.fillStyle="#2dccd3";x.font="16px 'JetBrains Mono'";x.fillText("no PHY samples yet",xLeft+8,42);
+  x.fillStyle="#2dccd3";x.font="16px 'JetBrains Mono'";x.fillText(noPhyTxt,xLeft+8,42);
  }}
 function renderAlerts(){var w=M.watchdog||{},i;
+ var tmOn=!!(typeof TM==="object"&&TM&&TM.on&&typeof TM.t==="number"&&isFinite(TM.t));
  var rules=w.rules_active||[];
  var rl="";for(i=0;i<rules.length;i++)rl+='<span class="pill">'+esc(rules[i])+'</span>';
  $("rulesList").innerHTML=rl||'<div class="quiet dim">rules not reported</div>';
- $("haBox").innerHTML='<div class="k">last successful push</div><div class="v">'+
-  (M.ha_ts?(ago(M.ha_ts)+" ago ("+new Date(M.ha_ts*1000).toISOString().slice(0,19)+"Z)"):"never")+'</div>'+
-  '<div class="k">entities</div><div class="v">sensor.rfdeck_link (60s heartbeat) / sensor.rfdeck_alert (per alert)</div>';
- var alerts=w.alerts||[];
+ if(tmOn){
+  $("haBox").innerHTML='<div class="k">last successful push (live-only)</div><div class="v">- (live-only)</div>'+
+   '<div class="k">entities</div><div class="v">sensor.rfdeck_link (60s heartbeat) / sensor.rfdeck_alert (per alert)</div>';
+ }else{
+  $("haBox").innerHTML='<div class="k">last successful push</div><div class="v">'+
+   (M.ha_ts?(ago(M.ha_ts)+" ago ("+new Date(M.ha_ts*1000).toISOString().slice(0,19)+"Z)"):"never")+'</div>'+
+   '<div class="k">entities</div><div class="v">sensor.rfdeck_link (60s heartbeat) / sensor.rfdeck_alert (per alert)</div>';
+ }
+ var alerts=(typeof tmAlerts==="function")?tmAlerts(w.alerts||[]):(w.alerts||[]);
  var ah="";
- for(i=alerts.length-1;i>=0;i--){var a=alerts[i];
+ for(i=alerts.length-1;i>=0;i--){var a=alerts[i];if(!a)continue;
   var sc=(a.sev==="HIGH")?"HIGH":((a.sev==="INFO")?"INFO":"OTHER");
   ah+='<div class="alr sev-'+a.sev+'"><div class="at">'+esc(a.ts||"")+'</div>'+
    '<div class="ar"><span class="sevchip sev-'+sc+'chip">'+sc+'</span>'+esc(a.rule)+'</div>'+
    '<div class="dim">'+esc(a.data||a.key||"")+'</div></div>';}
- if(!ah)ah='<div class="quiet">NO ALERTS</div>';
+ if(!ah)ah='<div class="quiet">'+(tmOn?"NO REPLAY ALERTS":"NO ALERTS")+'</div>';
  $("alertRows").innerHTML=ah;}
 function renderFx(){var s=(M&&M.state)||{},i,el=$("exportsList");
  $("fxLegend").innerHTML='ring files SHA256-manifested in rf.db; nightly 00:00 CSV bundle with per-table hashes under /data/adb/edge-core/export/';
