@@ -69,6 +69,8 @@ GUARD_SCRIPT = os.path.join(DECK_DIR, "lab", "power_profile", "battery_guard.py"
 GUARD_EXTRA_ARGS = ()
 GUARD_READY_TIMEOUT = 1.5
 GUARD_READY_POLL_INTERVAL = 0.02
+GUARD_ABORT_TERM_TIMEOUT = 1.0
+GUARD_ABORT_KILL_TIMEOUT = 1.0
 LOGTAIL = [f"{SENT}/guard.log", "/root/deck/logs/deck.log"]
 def parse_heartbeat_target(raw=None):
     """Parse DECK_HEARTBEAT_TARGET ('host:port' or '[ipv6]:port') into (host, port) or None."""
@@ -1524,14 +1526,33 @@ def heat(hours=6, bucket=300):
     grid = dict((chan, [len(seen.get((chan, b), ())) for b in range(nb)]) for chan in chans)
     return {"ts": now, "t0": t0, "bucket": bucket, "chans": chans, "grid": grid}
 
+_ATLAS_IN_CHUNK = 500
+
 def atlas(n=24):
     out = []
     try:
+        if not n or n <= 0:
+            return out
         with contextlib.closing(s2_db()) as c:
             rows = c.execute("select bssid,ssid,chan,mhz,rssi,first,last from wifi "
                              "order by last desc limit ?", (n,)).fetchall()
-            labels = dict((k, t) for k, t in c.execute("select key,txt from notes"))
-            hist = dict((k, cnt) for k, cnt in c.execute("select key,count(*) from rssi_hist group by key"))
+            if not rows:
+                return out
+            keys = list(dict.fromkeys("w:" + r[0] for r in rows))
+            selected = set(r[0].lower() for r in rows)
+            labels = {}
+            hist = {}
+            chunk_size = max(1, int(_ATLAS_IN_CHUNK))
+            for i in range(0, len(keys), chunk_size):
+                chunk = keys[i:i + chunk_size]
+                ph = ",".join("?" * len(chunk))
+                for k, t in c.execute(f"select key,txt from notes where key in ({ph})", chunk):
+                    labels[k] = t
+                for k, cnt in c.execute(
+                    f"select key,count(*) from rssi_hist where key in ({ph}) group by key",
+                    chunk,
+                ):
+                    hist[k] = cnt
             sight = {}
             for (mac,) in c.execute("select data from events where kind='NEW_BSSID'"):
                 if not mac:
@@ -1540,7 +1561,8 @@ def atlas(n=24):
                 if not parts:
                     continue
                 key = parts[0].lower()
-                sight[key] = sight.get(key, 0) + 1
+                if key in selected:
+                    sight[key] = sight.get(key, 0) + 1
             for r in rows:
                 b = r[0]
                 first, last = r[5], r[6]
@@ -2313,6 +2335,41 @@ def _clear_guard_pid_file(pidf):
         LOGGER.warning("failed to clear %s: %s", pidf, exc)
 
 
+def _reap_failed_guard_proc(proc, *, grace_timeout=0.0, term_timeout=None, kill_timeout=None):
+    """Ensure a failed or timed-out guard child is terminated and reaped."""
+    if proc.poll() is not None:
+        return
+    term_s = GUARD_ABORT_TERM_TIMEOUT if term_timeout is None else max(0.0, float(term_timeout))
+    kill_s = GUARD_ABORT_KILL_TIMEOUT if kill_timeout is None else max(0.0, float(kill_timeout))
+    if grace_timeout > 0:
+        try:
+            proc.wait(timeout=float(grace_timeout))
+            return
+        except subprocess.TimeoutExpired:
+            pass
+        except OSError:
+            return
+    try:
+        proc.terminate()
+    except OSError:
+        pass
+    try:
+        proc.wait(timeout=term_s)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    except OSError:
+        return
+    try:
+        proc.kill()
+    except OSError:
+        pass
+    try:
+        proc.wait(timeout=kill_s)
+    except (subprocess.TimeoutExpired, OSError):
+        LOGGER.warning("guard child pid %s did not exit after SIGKILL", getattr(proc, "pid", "?"))
+
+
 def _handle_guard_toggle(value):
     with _GUARD_TOGGLE_LOCK:
         pidf = f"{SENT}/guard-daemon.pid"
@@ -2406,6 +2463,7 @@ def _handle_guard_toggle(value):
         except OSError as exc:
             return {"ok": False, "err": str(exc)}
 
+        handled_proc = False
         try:
             deadline = time.monotonic() + GUARD_READY_TIMEOUT
             ready_payload = None
@@ -2434,22 +2492,24 @@ def _handle_guard_toggle(value):
                         _write_op_file_atomic(pidf, f"{proc.pid}\n".encode("utf-8"))
                     except OSError as exc:
                         LOGGER.warning("failed to record guard pid in %s: %s", pidf, exc)
+                    handled_proc = True
                     evt("CTRL", f"guard ON (pid {proc.pid})")
                     return {"ok": True, "pid": proc.pid}
-                reason = f"guard exited immediately after ready (rc={proc.poll()})"
+                rc = proc.poll()
+                _reap_failed_guard_proc(proc)
+                handled_proc = True
+                reason = f"guard exited immediately after ready (rc={rc})"
             elif isinstance(ready_payload, dict):
                 reason = str(ready_payload.get("reason") or status or "standby")
-                try:
-                    proc.wait(timeout=0.2)
-                except (subprocess.TimeoutExpired, OSError):
-                    pass
+                _reap_failed_guard_proc(proc, grace_timeout=0.2)
+                handled_proc = True
             elif exit_code is not None:
+                _reap_failed_guard_proc(proc)
+                handled_proc = True
                 reason = f"guard exited during startup (rc={exit_code})"
             else:
-                try:
-                    proc.terminate()
-                except OSError:
-                    pass
+                _reap_failed_guard_proc(proc)
+                handled_proc = True
                 reason = f"guard startup timed out after {GUARD_READY_TIMEOUT:.1f}s"
 
             _clear_guard_pid_file(pidf)
@@ -2457,6 +2517,8 @@ def _handle_guard_toggle(value):
             evt("CTRL", f"guard standby: {reason}")
             return {"ok": False, "err": f"guard entered standby: {reason}"}
         finally:
+            if not handled_proc and proc.poll() is None:
+                _reap_failed_guard_proc(proc)
             try:
                 os.unlink(ready_path)
             except OSError:
@@ -3071,27 +3133,46 @@ ORDER BY r.key, r.ts
 """
 
 _HISTS_BUCKETED_NODE_SQL = """
-WITH bucketed AS (
-    SELECT
-        key,
-        MIN(?, CAST(ts - ? AS INTEGER) / ?) AS bkt,
-        AVG(ts) AS ts,
-        ROUND(AVG(v), 1) AS v,
-        MAX(ts) AS max_ts
-    FROM rssi_hist
-    WHERE node_id = ? AND ts >= ?
-    GROUP BY bkt, +key
-)
-SELECT key, ts, v
-FROM bucketed
-WHERE key IN (
+WITH top_keys AS (
     SELECT key
-    FROM bucketed
-    GROUP BY key
-    ORDER BY MAX(max_ts) DESC
+    FROM rssi_hist_keys
+    WHERE node_id = ? AND last_ts >= ?
+    ORDER BY last_ts DESC
     LIMIT ?
 )
-ORDER BY key, bkt
+SELECT key, ts, v FROM (
+    SELECT
+        r.key AS key,
+        MIN(?, CAST(r.ts - ? AS INTEGER) / ?) AS bkt,
+        AVG(r.ts) AS ts,
+        ROUND(AVG(r.v), 1) AS v
+    FROM top_keys tk
+    CROSS JOIN rssi_hist r ON r.key = tk.key AND r.ts >= ? AND +r.node_id = ?
+    GROUP BY r.key, bkt
+    ORDER BY r.key, bkt
+)
+"""
+
+_HISTS_BUCKETED_NODE_LEGACY_SQL = """
+WITH top_keys AS (
+    SELECT key
+    FROM rssi_hist
+    WHERE node_id = ? AND ts >= ?
+    GROUP BY +key
+    ORDER BY MAX(ts) DESC
+    LIMIT ?
+)
+SELECT key, ts, v FROM (
+    SELECT
+        r.key AS key,
+        MIN(?, CAST(r.ts - ? AS INTEGER) / ?) AS bkt,
+        AVG(r.ts) AS ts,
+        ROUND(AVG(r.v), 1) AS v
+    FROM top_keys tk
+    CROSS JOIN rssi_hist r ON r.key = tk.key AND r.ts >= ? AND +r.node_id = ?
+    GROUP BY r.key, bkt
+    ORDER BY r.key, bkt
+)
 """
 
 
@@ -3116,27 +3197,47 @@ ORDER BY r.key, r.ts
 """
 
 _HISTS_BUCKETED_SQL = """
-WITH bucketed AS (
-    SELECT
-        key,
-        MIN(?, CAST(ts - ? AS INTEGER) / ?) AS bkt,
-        AVG(ts) AS ts,
-        ROUND(AVG(v), 1) AS v,
-        MAX(ts) AS max_ts
-    FROM rssi_hist
-    WHERE ts >= ?
-    GROUP BY bkt, +key
-)
-SELECT key, ts, v
-FROM bucketed
-WHERE key IN (
+WITH top_keys AS (
     SELECT key
-    FROM bucketed
+    FROM rssi_hist_keys
+    WHERE last_ts >= ?
     GROUP BY key
-    ORDER BY MAX(max_ts) DESC
+    ORDER BY MAX(last_ts) DESC
     LIMIT ?
 )
-ORDER BY key, bkt
+SELECT key, ts, v FROM (
+    SELECT
+        r.key AS key,
+        MIN(?, CAST(r.ts - ? AS INTEGER) / ?) AS bkt,
+        AVG(r.ts) AS ts,
+        ROUND(AVG(r.v), 1) AS v
+    FROM top_keys tk
+    CROSS JOIN rssi_hist r ON r.key = tk.key AND r.ts >= ?
+    GROUP BY r.key, bkt
+    ORDER BY r.key, bkt
+)
+"""
+
+_HISTS_BUCKETED_LEGACY_SQL = """
+WITH top_keys AS (
+    SELECT key
+    FROM rssi_hist
+    WHERE ts >= ?
+    GROUP BY +key
+    ORDER BY MAX(ts) DESC
+    LIMIT ?
+)
+SELECT key, ts, v FROM (
+    SELECT
+        r.key AS key,
+        MIN(?, CAST(r.ts - ? AS INTEGER) / ?) AS bkt,
+        AVG(r.ts) AS ts,
+        ROUND(AVG(r.v), 1) AS v
+    FROM top_keys tk
+    CROSS JOIN rssi_hist r ON r.key = tk.key AND r.ts >= ?
+    GROUP BY r.key, bkt
+    ORDER BY r.key, bkt
+)
 """
 
 
@@ -3150,16 +3251,18 @@ def _hists_bucket_params(mins):
     return bucket_s, max_buckets
 
 
-def _hists_query_spec(mins, t0, node_id=None):
+def _hists_query_spec(mins, t0, node_id=None, *, legacy=False):
     """Return (sql, params) for a single indexed /api/hists query."""
     bucket_s, max_buckets = _hists_bucket_params(mins)
     if node_id is not None:
         if bucket_s <= 0:
             return _HISTS_FULL_NODE_SQL, (node_id, t0, HISTS_KEY_LIMIT, node_id, t0)
-        return _HISTS_BUCKETED_NODE_SQL, (max_buckets - 1, t0, bucket_s, node_id, t0, HISTS_KEY_LIMIT)
+        sql = _HISTS_BUCKETED_NODE_LEGACY_SQL if legacy else _HISTS_BUCKETED_NODE_SQL
+        return sql, (node_id, t0, HISTS_KEY_LIMIT, max_buckets - 1, t0, bucket_s, t0, node_id)
     if bucket_s <= 0:
         return _HISTS_FULL_SQL, (t0, HISTS_KEY_LIMIT, t0)
-    return _HISTS_BUCKETED_SQL, (max_buckets - 1, t0, bucket_s, t0, HISTS_KEY_LIMIT)
+    sql = _HISTS_BUCKETED_LEGACY_SQL if legacy else _HISTS_BUCKETED_SQL
+    return sql, (t0, HISTS_KEY_LIMIT, max_buckets - 1, t0, bucket_s, t0)
 
 
 def query_hists(conn, mins=40, now=None, node_id=None):
@@ -3172,8 +3275,17 @@ def query_hists(conn, mins=40, now=None, node_id=None):
             return {}
         effective_node = None
     sql, params = _hists_query_spec(mins, t0, node_id=effective_node)
+    try:
+        cur = conn.execute(sql, params)
+    except sqlite3.OperationalError as exc:
+        msg = str(exc).lower()
+        if "no such table" in msg and "rssi_hist_keys" in msg:
+            sql, params = _hists_query_spec(mins, t0, node_id=effective_node, legacy=True)
+            cur = conn.execute(sql, params)
+        else:
+            raise
     out = {}
-    for k, ts, v in conn.execute(sql, params):
+    for k, ts, v in cur:
         pts = out.get(k)
         if pts is None:
             out[k] = [[round(ts), v]]
@@ -3264,6 +3376,94 @@ def ring_files(usb_entries=None):
     out.sort(key=lambda item: (item[0], item[1]), reverse=True)
     return [{"name": name, "size": size} for _mtime, name, size in out[:40]]
 
+HIST_PHY_MAX_POINTS = 400
+
+
+def _query_hist_phy(conn, cutoff_ts, node_id=None, local_nid=None, max_points=HIST_PHY_MAX_POINTS):
+    """Fetch up to max_points 24h phy [int(ts), rssi] points using SQLite time-bucketed decimation."""
+    max_points = max(2, int(max_points))
+    if node_id is not None and table_has_column(conn, "phy", "node_id"):
+        where_sql = "node_id=? AND ts>?"
+        base_params = (node_id, cutoff_ts)
+    elif node_id is not None:
+        if local_nid is None:
+            local_nid = get_local_node_id()
+        if node_id != local_nid:
+            return []
+        where_sql = "ts>?"
+        base_params = (cutoff_ts,)
+    else:
+        where_sql = "ts>?"
+        base_params = (cutoff_ts,)
+
+    count_row = conn.execute(
+        f"SELECT COUNT(*) FROM phy WHERE {where_sql}",
+        base_params,
+    ).fetchone()
+    n = int(count_row[0]) if count_row else 0
+    if n <= 0:
+        return []
+
+    if n <= max_points:
+        return [
+            [int(ts), rssi]
+            for ts, rssi in conn.execute(
+                f"SELECT ts, rssi FROM phy WHERE {where_sql} ORDER BY ts ASC, rowid ASC",
+                base_params,
+            )
+        ]
+
+    first_row = conn.execute(
+        f"SELECT rowid, ts, rssi FROM phy WHERE {where_sql} ORDER BY ts ASC, rowid ASC LIMIT 1",
+        base_params,
+    ).fetchone()
+    last_row = conn.execute(
+        f"SELECT rowid, ts, rssi FROM phy WHERE {where_sql} ORDER BY ts DESC, rowid DESC LIMIT 1",
+        base_params,
+    ).fetchone()
+    if first_row is None or last_row is None:
+        return []
+
+    first_rowid, t_min, first_rssi = first_row
+    last_rowid, t_max, last_rssi = last_row
+    if first_rowid == last_rowid:
+        return [[int(t_min), first_rssi]]
+
+    interior_buckets = max_points - 2
+    span = float(t_max) - float(t_min)
+    if span <= 0.0:
+        interior = [
+            [int(ts), rssi]
+            for ts, rssi in conn.execute(
+                f"SELECT ts, rssi FROM phy "
+                f"WHERE {where_sql} AND rowid NOT IN (?, ?) AND ts >= ? AND ts <= ? "
+                f"ORDER BY ts ASC, rowid ASC LIMIT ?",
+                base_params + (first_rowid, last_rowid, t_min, t_max, interior_buckets),
+            )
+        ]
+    else:
+        interior = [
+            [int(ts), rssi]
+            for _bkt, ts, rssi in conn.execute(
+                f"SELECT "
+                f"MIN(?, MAX(0, CAST(((ts - ?) * ?) / ? AS INTEGER))) AS bkt, "
+                f"ts, MIN(rssi) AS rssi "
+                f"FROM phy "
+                f"WHERE {where_sql} AND rowid NOT IN (?, ?) AND ts >= ? AND ts <= ? "
+                f"GROUP BY bkt "
+                f"ORDER BY bkt ASC",
+                (interior_buckets - 1, float(t_min), float(interior_buckets), span)
+                + base_params
+                + (first_rowid, last_rowid, t_min, t_max),
+            )
+        ]
+
+    out = [[int(t_min), first_rssi]]
+    out.extend(interior)
+    out.append([int(t_max), last_rssi])
+    return out
+
+
 def hist_bundle(node_id=None):
     import collections, time as _t
     nowS = _t.time()
@@ -3273,25 +3473,7 @@ def hist_bundle(node_id=None):
     try:
         with contextlib.closing(s2_db()) as c:
             local_nid = get_local_node_id()
-            if node_id is not None and table_has_column(c, "phy", "node_id"):
-                rows = c.execute(
-                    "select ts,rssi from phy where node_id=? and ts>? order by ts",
-                    (node_id, nowS - 86400),
-                ).fetchall()
-            elif node_id is not None and node_id != local_nid:
-                rows = []
-            else:
-                rows = c.execute(
-                    "select ts,rssi from phy where ts>? order by ts",
-                    (nowS - 86400,),
-                ).fetchall()
-            n = len(rows)
-            if n > 400:
-                last = n - 1
-                sampled = [rows[(i * last) // 399] for i in range(400)]
-            else:
-                sampled = rows
-            out["phy"] = [[int(a), b] for a, b in sampled]
+            out["phy"] = _query_hist_phy(c, nowS - 86400, node_id=node_id, local_nid=local_nid)
             seen_hours = collections.defaultdict(set)
             if node_id is not None and table_has_column(c, "cells", "node_id"):
                 cell_cur = c.execute(
@@ -6017,10 +6199,12 @@ class H(BaseHTTPRequestHandler):
         self._send(404, json.dumps({"ok": False, "err": "not found"}))
 
 LAST_KIOSK_TS = [0.0]
+LAST_KIOSK_MONO = [0.0]
 KIOSK_SILENCE_TIMEOUT = 300
 KIOSK_WAKE_GRACE_TIMEOUT = 60
 KIOSK_WAKE_GRACE_SECONDS = KIOSK_WAKE_GRACE_TIMEOUT
 KIOSK_CMD_TIMEOUT = 10
+BACKLIGHT_BRIGHTNESS_PATH = "/sys/class/leds/lcd-backlight/brightness"
 
 
 def new_kiosk_watch_state():
@@ -6046,6 +6230,7 @@ def touch_kiosk_liveness(ua, now=None):
     if not is_kiosk_user_agent(ua):
         return False
     LAST_KIOSK_TS[0] = time.time() if now is None else now
+    LAST_KIOSK_MONO[0] = time.monotonic()
     return True
 
 
@@ -6079,8 +6264,21 @@ def parse_display_awake(output):
     return None
 
 
-def is_display_awake(env=None, timeout=KIOSK_CMD_TIMEOUT):
-    """Query Android display wakefulness via dumpsys power with a bounded timeout."""
+def is_display_awake(env=None, timeout=KIOSK_CMD_TIMEOUT, backlight_path=None):
+    """Query Android display wakefulness via sysfs backlight fast path, falling back to dumpsys power."""
+    path = BACKLIGHT_BRIGHTNESS_PATH if backlight_path is None else backlight_path
+    if path:
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                raw = fh.read().strip()
+            val = int(raw)
+        except (OSError, ValueError):
+            pass
+        else:
+            if val == 0:
+                return False
+            if val > 0:
+                return True
     try:
         res = subprocess.run(
             ["/system/bin/dumpsys", "power"],
@@ -6136,9 +6334,20 @@ def kiosk_watch_step(
     try:
         m = os.path.getmtime(idx_path)
         hot_reload = last_mtime is not None and m != last_mtime
-        cur_now = time.time() if now is None else now
-        kiosk_ts = LAST_KIOSK_TS[0]
-        silent = bool(kiosk_ts and (cur_now - kiosk_ts) > KIOSK_SILENCE_TIMEOUT)
+        if now is None:
+            cur_now = time.monotonic()
+            kiosk_ts = LAST_KIOSK_MONO[0]
+        else:
+            cur_now = now
+            kiosk_ts = LAST_KIOSK_TS[0]
+        elapsed = (cur_now - kiosk_ts) if kiosk_ts else 0.0
+        silent = bool(kiosk_ts and elapsed > KIOSK_SILENCE_TIMEOUT)
+        effective_grace = grace_timeout if (grace_timeout and grace_timeout > 0) else 0
+        near_silence = bool(
+            not legacy_watch_state
+            and kiosk_ts
+            and elapsed >= max(0, KIOSK_SILENCE_TIMEOUT - effective_grace)
+        )
 
         if legacy_watch_state and not silent:
             state["asleep"] = False
@@ -6146,8 +6355,20 @@ def kiosk_watch_step(
             state["wake_grace_until"] = clear_grace_val
             state["wake_grace_base_ts"] = None
 
+        if state.get("wake_grace_until"):
+            base_ts = state.get("wake_grace_base_ts")
+            if (base_ts is not None and kiosk_ts > base_ts) or cur_now >= state["wake_grace_until"]:
+                state["wake_grace_until"] = clear_grace_val
+                state["wake_grace_base_ts"] = None
+
         awake = None
-        if not legacy_watch_state or hot_reload or silent:
+        if (
+            hot_reload
+            or silent
+            or bool(state.get("asleep"))
+            or state.get("last_awake") is False
+            or near_silence
+        ):
             awake = is_display_awake(env=env)
 
         prev_awake = state.get("last_awake")
@@ -6167,11 +6388,6 @@ def kiosk_watch_step(
                     state["wake_grace_base_ts"] = kiosk_ts
                     evt("KIOSK", f"display awake (grace {int(grace_timeout)}s)")
                 else:
-                    state["wake_grace_until"] = clear_grace_val
-                    state["wake_grace_base_ts"] = None
-            elif state.get("wake_grace_until"):
-                base_ts = state.get("wake_grace_base_ts")
-                if (base_ts is not None and kiosk_ts > base_ts) or cur_now >= state["wake_grace_until"]:
                     state["wake_grace_until"] = clear_grace_val
                     state["wake_grace_base_ts"] = None
             state["last_awake"] = True
@@ -6194,6 +6410,7 @@ def kiosk_watch_step(
         if need_restart:
             _run_kiosk_cmd(["/system/bin/am", "force-stop", "com.local.deckkiosk"], env=env)
             LAST_KIOSK_TS[0] = time.time() if now is None else now
+            LAST_KIOSK_MONO[0] = time.monotonic()
             state["asleep"] = False
             state["wake_grace_until"] = clear_grace_val
             state["wake_grace_base_ts"] = None
