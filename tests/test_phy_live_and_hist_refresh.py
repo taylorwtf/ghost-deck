@@ -161,6 +161,203 @@ class TestHistBundleDownsamplingAndEvents(unittest.TestCase):
         parsed = json.loads(json.dumps(out))
         self.assertEqual(set(parsed.keys()), {"phy", "cellcounts", "events"})
 
+    def test_hist_bundle_uneven_density_sparse_hours_and_fade_preservation(self):
+        now_ts = time.time()
+        db_path = os.path.join(self.tmpdir, "rf_uneven.db")
+        conn = sqlite3.connect(db_path)
+        conn.execute("CREATE TABLE phy (ts REAL, rssi INT)")
+        conn.execute("CREATE TABLE cells (ts REAL, sim TEXT, data TEXT)")
+
+        # 23 sparse hours: 12 samples/hour (every 300s) = 276 rows
+        t_start = now_ts - 86000.0
+        burst_start = now_ts - 3600.0
+        sparse_rows = []
+        for hr in range(23):
+            hr_base = t_start + hr * 3600.0
+            for j in range(12):
+                ts = hr_base + j * 300.0
+                if ts >= burst_start:
+                    continue
+                rssi = -72
+                # Inject a -105 dBm fade in sparse hour 5
+                if hr == 5 and j == 6:
+                    rssi = -105
+                sparse_rows.append((ts, rssi))
+
+        # 1 burst hour: 7,200 rows (240 rows per 120s cycle, 0.5s apart)
+        burst_rows = []
+        fade_burst_idx = 3600  # midpoint of burst hour
+        for k in range(7200):
+            ts = burst_start + k * (3590.0 / 7199.0)
+            rssi = -108 if k == fade_burst_idx else -64
+            burst_rows.append((ts, rssi))
+
+        all_rows = sparse_rows + burst_rows
+        conn.executemany("INSERT INTO phy VALUES (?, ?)", all_rows)
+        conn.commit()
+        conn.close()
+
+        deck_server.RFDB = db_path
+
+        # Spy on cursor row yields to prove Python memory stays bounded to <= 400 rows
+        max_rows_from_any_query = [0]
+        orig_s2_db = self._orig_s2_db
+
+        class _CountingCursor:
+            def __init__(self, inner):
+                self._inner = inner
+                self._seen = 0
+
+            def _bump(self, count):
+                self._seen += count
+                if self._seen > max_rows_from_any_query[0]:
+                    max_rows_from_any_query[0] = self._seen
+
+            def fetchone(self):
+                row = self._inner.fetchone()
+                if row is not None:
+                    self._bump(1)
+                return row
+
+            def fetchall(self):
+                rows = self._inner.fetchall()
+                self._bump(len(rows))
+                return rows
+
+            def __iter__(self):
+                for row in self._inner:
+                    self._bump(1)
+                    yield row
+
+        class _CountingConn:
+            def __init__(self, inner):
+                self._inner = inner
+
+            def execute(self, sql, *args, **kwargs):
+                return _CountingCursor(self._inner.execute(sql, *args, **kwargs))
+
+            def close(self):
+                return self._inner.close()
+
+        deck_server.s2_db = lambda: _CountingConn(orig_s2_db())
+        out = deck_server.hist_bundle()
+        phy = out["phy"]
+
+        # Bounded output and bounded SQLite-to-Python fetch; empty buckets are not padded
+        self.assertLessEqual(len(phy), 400)
+        self.assertLess(len(phy), 400, "Sparse hours should not be padded to 400 points")
+        self.assertLessEqual(
+            max_rows_from_any_query[0],
+            400,
+            f"Expected bounded SQLite fetch <= 400 rows, saw {max_rows_from_any_query[0]}",
+        )
+
+        # Exact endpoints preserved & monotonically non-decreasing integer timestamps
+        self.assertEqual(phy[0], [int(all_rows[0][0]), all_rows[0][1]])
+        self.assertEqual(phy[-1], [int(all_rows[-1][0]), all_rows[-1][1]])
+        for pt in phy:
+            self.assertIsInstance(pt[0], int)
+        for a, b in zip(phy, phy[1:]):
+            self.assertLessEqual(a[0], b[0])
+
+        # Every sparse hour (0..22) must retain samples (zero empty sparse hours)
+        sparse_pts = [p for p in phy if p[0] < int(burst_start)]
+        burst_pts = [p for p in phy if p[0] >= int(burst_start)]
+        self.assertGreater(len(sparse_pts), 200)
+        self.assertLessEqual(len(burst_pts), 25, f"Burst hour starved sparse hours: {len(burst_pts)} pts")
+        for hr in range(23):
+            hr_lo = int(t_start + hr * 3600.0)
+            hr_hi = int(min(burst_start, t_start + (hr + 1) * 3600.0))
+            in_hr = [p for p in phy if hr_lo <= p[0] < hr_hi]
+            self.assertGreaterEqual(len(in_hr), 1, f"Sparse hour {hr} was emptied by decimation")
+
+        # 40-minute HUD slice in the sparse region retains >= 2 points
+        slice_lo = int(t_start + 10 * 3600.0)
+        slice_hi = slice_lo + 2400
+        hud_slice = [p for p in phy if slice_lo <= p[0] <= slice_hi]
+        self.assertGreaterEqual(len(hud_slice), 2, f"40-min sparse HUD slice starved: {hud_slice}")
+
+        # Both the sparse -105 dBm fade and the in-burst -108 dBm fade are preserved verbatim
+        rssis = [p[1] for p in phy]
+        self.assertIn(-105, rssis, "Sparse -105 dBm fade was dropped")
+        self.assertIn(-108, rssis, "Burst -108 dBm fade was dropped or averaged")
+
+    def test_hist_bundle_zero_span_timestamps_over_400_rows(self):
+        now_ts = time.time()
+        db_path = os.path.join(self.tmpdir, "rf_zero_span.db")
+        conn = sqlite3.connect(db_path)
+        conn.execute("CREATE TABLE phy (ts REAL, rssi INT)")
+        conn.execute("CREATE TABLE cells (ts REAL, sim TEXT, data TEXT)")
+
+        fixed_ts = now_ts - 120.0
+        rows = [(fixed_ts, -50 - (i % 60)) for i in range(600)]
+        rows[0] = (fixed_ts, -42)
+        rows[-1] = (fixed_ts, -111)
+        conn.executemany("INSERT INTO phy VALUES (?, ?)", rows)
+        conn.commit()
+        conn.close()
+
+        deck_server.RFDB = db_path
+        out = deck_server.hist_bundle()
+        phy = out["phy"]
+
+        self.assertEqual(len(phy), 400)
+        self.assertEqual(phy[0], [int(fixed_ts), -42])
+        self.assertEqual(phy[-1], [int(fixed_ts), -111])
+        for a, b in zip(phy, phy[1:]):
+            self.assertLessEqual(a[0], b[0])
+
+    def test_hist_bundle_node_id_filtering_with_and_without_column(self):
+        now_ts = time.time()
+        # 1) Multi-node schema with phy.node_id column and >400 rows per node
+        db_multi = os.path.join(self.tmpdir, "rf_multi_node.db")
+        conn = sqlite3.connect(db_multi)
+        conn.execute("CREATE TABLE phy (ts REAL, rssi INT, node_id TEXT)")
+        conn.execute("CREATE TABLE cells (ts REAL, sim TEXT, data TEXT, node_id TEXT)")
+
+        t0 = now_ts - 86000.0
+        rows_a = [(t0 + i * 100.0, -70 if i != 250 else -106, "node-a") for i in range(600)]
+        rows_a[0] = (t0, -55, "node-a")
+        rows_a[-1] = (t0 + 599 * 100.0, -61, "node-a")
+        rows_b = [(t0 + 50.0 + i * 100.0, -82, "node-b") for i in range(500)]
+        rows_b[0] = (t0 + 50.0, -80, "node-b")
+        rows_b[-1] = (t0 + 50.0 + 499 * 100.0, -89, "node-b")
+        conn.executemany("INSERT INTO phy VALUES (?, ?, ?)", rows_a + rows_b)
+        conn.commit()
+        conn.close()
+
+        deck_server.RFDB = db_multi
+        out_a = deck_server.hist_bundle(node_id="node-a")
+        self.assertEqual(out_a["node_id"], "node-a")
+        self.assertEqual(len(out_a["phy"]), 400)
+        self.assertEqual(out_a["phy"][0], [int(rows_a[0][0]), -55])
+        self.assertEqual(out_a["phy"][-1], [int(rows_a[-1][0]), -61])
+        self.assertIn(-106, [p[1] for p in out_a["phy"]])
+        self.assertNotIn(-82, [p[1] for p in out_a["phy"]])
+
+        out_b = deck_server.hist_bundle(node_id="node-b")
+        self.assertEqual(out_b["node_id"], "node-b")
+        self.assertEqual(len(out_b["phy"]), 400)
+        self.assertEqual(out_b["phy"][0], [int(rows_b[0][0]), -80])
+        self.assertEqual(out_b["phy"][-1], [int(rows_b[-1][0]), -89])
+        self.assertNotIn(-106, [p[1] for p in out_b["phy"]])
+
+        # 2) Legacy schema without phy.node_id column
+        db_legacy = os.path.join(self.tmpdir, "rf_legacy_node.db")
+        inserted = _create_hist_db(db_legacy, 600, now_ts)
+        deck_server.RFDB = db_legacy
+        local_nid = deck_server.get_local_node_id()
+
+        out_local = deck_server.hist_bundle(node_id=local_nid)
+        self.assertEqual(out_local["node_id"], local_nid)
+        self.assertEqual(len(out_local["phy"]), 400)
+        self.assertEqual(out_local["phy"][0], [int(inserted[0][0]), inserted[0][1]])
+        self.assertEqual(out_local["phy"][-1], [int(inserted[-1][0]), inserted[-1][1]])
+
+        out_other = deck_server.hist_bundle(node_id="foreign-node-xyz")
+        self.assertEqual(out_other["node_id"], "foreign-node-xyz")
+        self.assertEqual(out_other["phy"], [])
+
 
 def _sample_stage2(phy_vals):
     now = time.time()

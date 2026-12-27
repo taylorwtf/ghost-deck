@@ -126,6 +126,57 @@ class TestRemTypographyStaticAudit(unittest.TestCase):
         self.assertIsNotNone(fk_sw)
         self.assertIn("flex:0 0 auto", fk_sw.group(0))
 
+    def test_hud_narr_and_alrbox_wrapping_rules(self):
+        css = self._read_index_style()
+
+        narr_rule = re.search(r"#narr\{[^}]*\}", css)
+        self.assertIsNotNone(narr_rule, "Expected #narr CSS rule in deck/index.html")
+        self.assertIn("white-space:normal", narr_rule.group(0))
+        self.assertIn("overflow-wrap:break-word", narr_rule.group(0))
+        self.assertIn("word-wrap:break-word", narr_rule.group(0))
+        self.assertIn("flex:0 0 auto", narr_rule.group(0))
+        self.assertNotIn("white-space:nowrap", narr_rule.group(0))
+        self.assertNotIn("text-overflow:ellipsis", narr_rule.group(0))
+
+        alr_row = re.search(r"#alrBox \.alr\{[^}]*\}", css)
+        self.assertIsNotNone(alr_row, "Expected #alrBox .alr CSS rule")
+        self.assertIn("flex-wrap:wrap", alr_row.group(0))
+
+        alr_at = re.search(r"#alrBox \.alr \.at\{[^}]*\}", css)
+        self.assertIsNotNone(alr_at, "Expected #alrBox .alr .at CSS rule")
+        self.assertIn("width:auto", alr_at.group(0))
+        self.assertIn("min-width:3.5em", alr_at.group(0))
+        self.assertIn("flex:0 0 auto", alr_at.group(0))
+        self.assertIn("white-space:nowrap", alr_at.group(0))
+        self.assertIsNone(re.search(r"\b\d+px\b", alr_at.group(0)), f"Fixed px width found in #alrBox .alr .at: {alr_at.group(0)}")
+
+        alr_ar = re.search(r"#alrBox \.alr \.ar\{[^}]*\}", css)
+        self.assertIsNotNone(alr_ar, "Expected #alrBox .alr .ar CSS rule")
+        self.assertIn("width:auto", alr_ar.group(0))
+        self.assertIn("flex:0 1 auto", alr_ar.group(0))
+        self.assertIn("min-width:0", alr_ar.group(0))
+        self.assertIn("max-width:100%", alr_ar.group(0))
+        self.assertIn("white-space:normal", alr_ar.group(0))
+        self.assertIn("overflow-wrap:break-word", alr_ar.group(0))
+        self.assertIsNone(re.search(r"\b\d+px\b", alr_ar.group(0)), f"Fixed px width found in #alrBox .alr .ar: {alr_ar.group(0)}")
+
+        alr_dim = re.search(r"#alrBox \.alr>\.dim\{[^}]*\}", css)
+        self.assertIsNotNone(alr_dim, "Expected #alrBox .alr>.dim CSS rule")
+        self.assertIn("flex:1 1 10rem", alr_dim.group(0))
+        self.assertIn("min-width:0", alr_dim.group(0))
+        self.assertIn("white-space:normal", alr_dim.group(0))
+        self.assertIn("word-wrap:break-word", alr_dim.group(0))
+        self.assertIn("overflow-wrap:break-word", alr_dim.group(0))
+        self.assertIsNone(
+            re.search(r"#alrBox \.alr>div:last-child\{", css),
+            "Stale #alrBox .alr>div:last-child rule should be replaced by #alrBox .alr>.dim",
+        )
+
+        alr_act = re.search(r"#alrBox \.alr \.alr-act\{[^}]*\}", css)
+        self.assertIsNotNone(alr_act, "Expected #alrBox .alr .alr-act CSS rule")
+        self.assertIn("flex:0 0 auto", alr_act.group(0))
+        self.assertIn("white-space:nowrap", alr_act.group(0))
+
     def test_desktop_ribbon_wrapping_rules(self):
         css = self._read_index_style()
         ribbon_rule = re.search(r"(?:^|\n)#ribbon\{([^}]*)\}", css)
@@ -165,6 +216,119 @@ class TestRemTypographyStaticAudit(unittest.TestCase):
         self.assertIn("flex:1 1 100%", tablet_ribbon.group(1))
         self.assertNotIn("flex-wrap:wrap", tablet_ribbon.group(1))
         self.assertNotIn("overflow:visible", tablet_ribbon.group(1))
+
+    def test_contact_table_tracks_use_rem_units(self):
+        css = self._read_index_style()
+        tbl_inner = re.search(r"(?:^|\n)\.tbl-inner\{([^}]*)\}", css)
+        self.assertIsNotNone(tbl_inner, "Expected .tbl-inner rule in deck/index.html")
+        self.assertRegex(tbl_inner.group(1), r"min-width:\d+(?:\.\d+)?rem")
+        self.assertNotIn("min-width:720px", tbl_inner.group(1))
+
+        wifi_inner = re.search(r"(?:^|\n)#v-wifi \.tbl-inner\{([^}]*)\}", css)
+        self.assertIsNotNone(wifi_inner, "Expected #v-wifi .tbl-inner rule in deck/index.html")
+        self.assertRegex(wifi_inner.group(1), r"min-width:\d+(?:\.\d+)?rem")
+        self.assertNotIn("min-width:720px", wifi_inner.group(1))
+
+        for cls in ("rt", "ri", "rf", "rs", "rd", "ro", "rc"):
+            m = re.search(rf"(?:^|\n)\.row \.{cls}\{{([^}}]*)\}}", css)
+            self.assertIsNotNone(m, f"Expected .row .{cls} rule in deck/index.html")
+            body = m.group(1)
+            self.assertNotRegex(body, r"width:\d+(?:\.\d+)?px", f"Fixed px width found on .row .{cls}: {body}")
+            self.assertRegex(body, r"flex:\d+\s+\d+\s+\d+(?:\.\d+)?rem", f"Expected rem flex basis on .row .{cls}: {body}")
+            self.assertRegex(body, r"min-width:\d+(?:\.\d+)?rem", f"Expected rem min-width on .row .{cls}: {body}")
+
+        for cls in ("sigwrap", "sigv", "spkg"):
+            m = re.search(rf"(?:^|\n)\.{cls}\{{([^}}]*)\}}", css)
+            self.assertIsNotNone(m, f"Expected .{cls} rule in deck/index.html")
+            body = m.group(1)
+            self.assertRegex(body, r"width:\d+(?:\.\d+)?rem", f"Expected rem width on .{cls}: {body}")
+            self.assertRegex(body, r"flex:0 0 \d+(?:\.\d+)?rem", f"Expected rem flex basis on .{cls}: {body}")
+
+    def test_overlay_header_and_kv_value_wrapping_rules(self):
+        css = self._read_index_style()
+
+        ovh_rule = re.search(r"(?:^|\n)\.ovh\{([^}]*)\}", css)
+        self.assertIsNotNone(ovh_rule, "Expected .ovh CSS rule in deck/index.html")
+        ovh_body = ovh_rule.group(1)
+        self.assertIn("flex-wrap:wrap", ovh_body)
+        self.assertIn("align-items:flex-start", ovh_body)
+
+        ovh_first = re.search(r"(?:^|\n)\.ovh\s*>\s*:first-child\{([^}]*)\}", css)
+        self.assertIsNotNone(ovh_first, "Expected .ovh > :first-child CSS rule in deck/index.html")
+        ovh_first_body = ovh_first.group(1)
+        for prop in (
+            "flex:1 1 0",
+            "min-width:0",
+            "max-width:100%",
+            "margin-right:12px",
+            "overflow-wrap:break-word",
+            "word-wrap:break-word",
+            "word-break:break-word",
+            "line-height:1.35",
+        ):
+            self.assertIn(prop, ovh_first_body, f"Missing {prop} in .ovh > :first-child: {ovh_first_body}")
+
+        x_rule = re.search(r"(?:^|\n)\.x\{([^}]*)\}", css)
+        self.assertIsNotNone(x_rule, "Expected .x CSS rule in deck/index.html")
+        x_body = x_rule.group(1)
+        for prop in ("flex:0 0 auto", "flex-shrink:0", "white-space:nowrap", "margin-left:auto"):
+            self.assertIn(prop, x_body, f"Missing {prop} in .x: {x_body}")
+
+        kv_v_rule = re.search(r"(?:^|\n)\.kv \.v\{([^}]*)\}", css)
+        self.assertIsNotNone(kv_v_rule, "Expected .kv .v CSS rule in deck/index.html")
+        kv_v_body = kv_v_rule.group(1)
+        for prop in (
+            "min-width:0",
+            "max-width:100%",
+            "overflow-wrap:break-word",
+            "word-wrap:break-word",
+            "word-break:break-word",
+        ):
+            self.assertIn(prop, kv_v_body, f"Missing {prop} in .kv .v: {kv_v_body}")
+
+        # Chrome 56-safe properties only: no gap, grid, overflow-wrap:anywhere, inset, or min/max/clamp()
+        for name, body in (
+            (".ovh", ovh_body),
+            (".ovh > :first-child", ovh_first_body),
+            (".x", x_body),
+            (".kv .v", kv_v_body),
+        ):
+            self.assertIsNone(re.search(r"(?:^|;)\s*(?:row-|column-)?gap\s*:", body), f"Found CSS gap in {name}: {body}")
+            self.assertIsNone(re.search(r"display\s*:\s*(?:inline-)?grid\b", body), f"Found CSS grid in {name}: {body}")
+            self.assertNotIn("overflow-wrap:anywhere", body, f"Found overflow-wrap:anywhere in {name}: {body}")
+            self.assertIsNone(re.search(r"(?:^|;)\s*inset\s*:", body), f"Found CSS inset in {name}: {body}")
+            self.assertIsNone(re.search(r"\b(?:min|max|clamp)\s*\(", body), f"Found min/max/clamp() in {name}: {body}")
+
+    def test_command_palette_row_wrapping_rules(self):
+        css = self._read_index_style()
+
+        pr_rule = re.search(r"(?:^|\n)\.pr\{([^}]*)\}", css)
+        self.assertIsNotNone(pr_rule, "Expected .pr CSS rule in deck/index.html")
+        pr_body = pr_rule.group(1)
+        self.assertIn("font-size:0.8125rem", pr_body)
+        self.assertIn("white-space:normal", pr_body)
+        self.assertIn("overflow-wrap:break-word", pr_body)
+        self.assertIn("word-wrap:break-word", pr_body)
+        self.assertIn("word-break:break-word", pr_body)
+        self.assertIn("min-width:0", pr_body)
+        self.assertIn("max-width:100%", pr_body)
+        self.assertIn("box-sizing:border-box", pr_body)
+        self.assertIn("line-height:1.4", pr_body)
+        # Chrome 56-safe properties only
+        self.assertNotIn("overflow-wrap:anywhere", pr_body)
+        self.assertIsNone(re.search(r"(?:^|;)\s*(?:row-|column-)?gap\s*:", pr_body))
+        self.assertIsNone(re.search(r"display\s*:\s*(?:inline-)?grid", pr_body))
+        self.assertIsNone(re.search(r"\b(?:min|max|clamp)\(", pr_body))
+
+        pall_rule = re.search(r"(?:^|\n)#palL\{([^}]*)\}", css)
+        self.assertIsNotNone(pall_rule, "Expected #palL CSS rule in deck/index.html")
+        self.assertIn("min-width:0", pall_rule.group(1))
+        self.assertIn("max-width:100%", pall_rule.group(1))
+
+        pr_inline_rule = re.search(r"(?:^|\n)\.pr b,\s*\.pr span\{([^}]*)\}", css)
+        self.assertIsNotNone(pr_inline_rule, "Expected .pr b,.pr span CSS rule in deck/index.html")
+        self.assertIn("min-width:0", pr_inline_rule.group(1))
+        self.assertIn("max-width:100%", pr_inline_rule.group(1))
 
 
 @unittest.skipUnless(sync_playwright is not None, "playwright is not installed")
@@ -411,8 +575,122 @@ class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
         finally:
             ctx.close()
 
+    def test_presence_grid_cells_scale_without_clipping_at_100_and_200_percent(self):
+        ctx, page = self._open_deck(960, 600)
+        try:
+            page.evaluate(
+                """() => {
+                    var tab = document.querySelector('#tabs .tab[data-v="pres"]');
+                    if (tab) tab.click();
+                    INS = {
+                        contacts: {
+                            "w:aa:bb:cc:dd:ee:01": {
+                                label: "HIGH-VOLUME-AP",
+                                last_ago: 5,
+                                dwell_h: 12.0,
+                                slope: 0.1,
+                                close: -52,
+                                hours: [0, 1, 5, 9, 10, 42, 99, 100, 250, 0, 0, 3, 18, 75, 120, 0, 2, 7, 14, 55, 88, 101, 0, 6]
+                            },
+                            "b:11:22:33:44:55:66": {
+                                label: "SPARSE-BEACON",
+                                last_ago: 45,
+                                dwell_h: 4.5,
+                                slope: -0.2,
+                                close: -68,
+                                hours: [0, 0, 0, 0, 0, 1, 0, 0, 12, 0, 0, 0, 0, 150, 0, 0, 0, 0, 8, 0, 0, 0, 0, 99]
+                            }
+                        }
+                    };
+                    if (typeof loadPres === 'function') loadPres();
+                }"""
+            )
+            page.wait_for_function("() => document.querySelectorAll('#presGrid .prow').length === 2")
+
+            for root_px, expected_w in (("16px", 26.0), ("32px", 52.0)):
+                with self.subTest(root_font_size=root_px):
+                    page.evaluate("(sz) => { document.documentElement.style.fontSize = sz; }", root_px)
+                    page.wait_for_timeout(80)
+                    m = page.evaluate(
+                        """() => {
+                            var vw = window.innerWidth;
+                            var docScrollW = document.documentElement.scrollWidth;
+                            var rows = Array.from(document.querySelectorAll('#presGrid .prow'));
+                            var rowStats = [];
+                            var clipped = [];
+                            var labelsSeen = [];
+                            for (var i = 0; i < rows.length; i++) {
+                                var cells = Array.from(rows[i].querySelectorAll('.ph i'));
+                                var widths = cells.map(c => c.getBoundingClientRect().width);
+                                rowStats.push({
+                                    count: cells.length,
+                                    minW: Math.min.apply(null, widths),
+                                    maxW: Math.max.apply(null, widths),
+                                });
+                                for (var j = 0; j < cells.length; j++) {
+                                    var cell = cells[j];
+                                    var span = cell.querySelector('.ph-n');
+                                    if (!span) continue;
+                                    var txt = span.textContent.trim();
+                                    labelsSeen.push(txt);
+                                    var cs = getComputedStyle(cell);
+                                    var bl = parseFloat(cs.borderLeftWidth) || 0;
+                                    var br = parseFloat(cs.borderRightWidth) || 0;
+                                    var bt = parseFloat(cs.borderTopWidth) || 0;
+                                    var bb = parseFloat(cs.borderBottomWidth) || 0;
+                                    var cr = cell.getBoundingClientRect();
+                                    var sr = span.getBoundingClientRect();
+                                    var horizClip = (
+                                        cell.scrollWidth > cell.clientWidth + 0.5 ||
+                                        sr.left < cr.left + bl - 0.5 ||
+                                        sr.right > cr.right - br + 0.5
+                                    );
+                                    var vertClip = (
+                                        cell.scrollHeight > cell.clientHeight + 0.5 ||
+                                        sr.top < cr.top + bt - 0.5 ||
+                                        sr.bottom > cr.bottom - bb + 0.5
+                                    );
+                                    if (horizClip || vertClip) {
+                                        clipped.push({
+                                            row: i,
+                                            col: j,
+                                            text: txt,
+                                            clientW: cell.clientWidth,
+                                            scrollW: cell.scrollWidth,
+                                            clientH: cell.clientHeight,
+                                            scrollH: cell.scrollHeight,
+                                            cellRect: { left: cr.left, right: cr.right, top: cr.top, bottom: cr.bottom },
+                                            spanRect: { left: sr.left, right: sr.right, top: sr.top, bottom: sr.bottom },
+                                        });
+                                    }
+                                }
+                            }
+                            return {
+                                vw: vw,
+                                docScrollW: docScrollW,
+                                rowStats: rowStats,
+                                clipped: clipped,
+                                labelsSeen: labelsSeen,
+                            };
+                        }"""
+                    )
+                    self.assertLessEqual(m["docScrollW"], m["vw"] + 0.5, f"Document overflow at {root_px}: {m}")
+                    self.assertIn("1", m["labelsSeen"])
+                    self.assertIn("42", m["labelsSeen"])
+                    self.assertIn("99+", m["labelsSeen"])
+                    self.assertEqual(m["clipped"], [], f"Clipped .ph-n labels at {root_px}: {m['clipped']}")
+                    self.assertEqual(len(m["rowStats"]), 2)
+                    for idx, rs in enumerate(m["rowStats"]):
+                        self.assertEqual(rs["count"], 24, f"Row {idx} expected 24 cells at {root_px}")
+                        self.assertAlmostEqual(rs["minW"], expected_w, delta=0.5, msg=f"Row {idx} minW at {root_px}: {rs}")
+                        self.assertAlmostEqual(rs["maxW"], expected_w, delta=0.5, msg=f"Row {idx} maxW at {root_px}: {rs}")
+                        self.assertEqual(rs["minW"], rs["maxW"], f"Row {idx} non-uniform cell widths at {root_px}: {rs}")
+        finally:
+            ctx.close()
+
     def test_containers_expand_without_clipping_at_200_percent(self):
         deck_viewports = (
+            (600, 960),
             (960, 600),
             (1280, 720),
             (1280, 800),
@@ -435,8 +713,13 @@ class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
                                 return {
                                     sel,
                                     h: r.height,
+                                    w: r.width,
+                                    left: r.left,
+                                    right: r.right,
                                     scrollH: el.scrollHeight,
                                     clientH: el.clientHeight,
+                                    scrollW: el.scrollWidth,
+                                    clientW: el.clientWidth,
                                     overflowY: getComputedStyle(el).overflowY,
                                 };
                             };
@@ -474,10 +757,12 @@ class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
                             return {
                                 docScrollW: document.documentElement.scrollWidth,
                                 vw: window.innerWidth,
+                                main: check('#main'),
                                 top: check('#top'),
                                 keysBtn: check('#keysBtn'),
                                 tab: check('#tabs .tab'),
                                 scopeHead: check('#scopeHead'),
+                                scopeMeta: check('#scopeMeta'),
                                 panHd: check('.pan-hd'),
                                 foot: check('#foot'),
                                 opDock: {
@@ -509,11 +794,17 @@ class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
                         }"""
                     )
                     self.assertLessEqual(m["docScrollW"], vw + 1.0, f"Horizontal overflow at {vw}x{vh} @ 200%: {m}")
+                    self.assertLessEqual(m["main"]["scrollW"], m["main"]["clientW"] + 1.0, f"#main horizontal overflow at {vw}x{vh} @ 200%: {m['main']}")
                     self.assertGreater(m["top"]["h"], 52.0, f"#top did not expand at 200%: {m['top']}")
-                    self.assertGreater(m["keysBtn"]["h"], 26.0, f"#keysBtn did not expand at 200%: {m['keysBtn']}")
+                    expected_keys_min_h = 22.0 if vw <= 600 else 26.0
+                    self.assertGreater(m["keysBtn"]["h"], expected_keys_min_h, f"#keysBtn did not expand at 200%: {m['keysBtn']}")
                     self.assertLessEqual(m["keysBtn"]["scrollH"], m["keysBtn"]["clientH"] + 2, f"#keysBtn clipped: {m['keysBtn']}")
                     self.assertLessEqual(m["tab"]["scrollH"], m["tab"]["clientH"] + 2, f".tab clipped: {m['tab']}")
                     self.assertLessEqual(m["scopeHead"]["scrollH"], m["scopeHead"]["clientH"] + 2, f"#scopeHead clipped: {m['scopeHead']}")
+                    self.assertLessEqual(m["scopeHead"]["scrollW"], m["scopeHead"]["clientW"] + 1.0, f"#scopeHead horizontal overflow at {vw}x{vh} @ 200%: {m['scopeHead']}")
+                    self.assertLessEqual(m["scopeHead"]["right"], m["main"]["right"] + 1.0, f"#scopeHead extended past #main at {vw}x{vh} @ 200%: {m['scopeHead']}")
+                    self.assertLessEqual(m["scopeMeta"]["scrollW"], m["scopeMeta"]["clientW"] + 1.0, f"#scopeMeta horizontal overflow at {vw}x{vh} @ 200%: {m['scopeMeta']}")
+                    self.assertLessEqual(m["scopeMeta"]["right"], m["scopeHead"]["right"] + 1.0, f"#scopeMeta extended past #scopeHead at {vw}x{vh} @ 200%: {m['scopeMeta']}")
                     self.assertLessEqual(m["foot"]["scrollH"], m["foot"]["clientH"] + 2, f"#foot clipped: {m['foot']}")
 
                     op = m["opDock"]
@@ -590,6 +881,155 @@ class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
                         self.assertLessEqual(m["item"]["scrollH"], m["item"]["clientH"] + 2, f".item clipped: {m['item']}")
                 finally:
                     ctx.close()
+
+    def test_hud_narr_and_alrbox_wrap_without_overlap_or_clipping(self):
+        for vw, vh in ((960, 600), (800, 600), (1280, 800), (767, 600)):
+            ctx, page = self._open_deck(vw, vh)
+            try:
+                page.evaluate(
+                    """() => {
+                        var nowS = Math.floor(Date.now() / 1000);
+                        window.INS = {
+                            contacts: {
+                                'w:11': { label: 'CORP-GUEST-5G', slope: 6.4, last_rssi: -52, last_ago: 12 },
+                                'w:22': { label: 'LAB-IOT-MESH-ALPHA', slope: -5.2, last_rssi: -78, last_ago: 20 },
+                                'w:33': { label: 'SILENT-NODE', slope: 0, last_rssi: -80, last_ago: 1800 }
+                            },
+                            arrivals: ['w:11', 'w:22'],
+                            approaching: ['w:11'],
+                            receding: ['w:22']
+                        };
+                        if (typeof narr === 'function') narr();
+
+                        var alerts = [
+                            {
+                                id: 'alr-1',
+                                ts: new Date((nowS - 45000) * 1000).toISOString(),
+                                sev: 'HIGH',
+                                rule: 'EVIL_TWIN_SSID_CONFLICT',
+                                data: 'bssid=aa:bb:cc:dd:ee:01,ff:ee:dd:cc:bb:02 ssid=CORP-SECURE-ENTERPRISE-5GHZ'
+                            },
+                            {
+                                id: 'alr-2',
+                                ts: new Date((nowS - 3600) * 1000).toISOString(),
+                                sev: 'INFO',
+                                rule: 'OPEN_CIPHER_DETECTED',
+                                data: 'unencrypted beacon on ch149 00:11:22:33:44:55:66:77:88:99:aa:bb:cc:dd'
+                            },
+                            {
+                                id: 'alr-3',
+                                ts: new Date((nowS - 180) * 1000).toISOString(),
+                                sev: 'HIGH',
+                                rule: 'NEW_BSSID_WATCHLIST_HIT',
+                                data: 'seen on 5.8GHz band near north perimeter'
+                            }
+                        ];
+                        window.ACKS = { 'alr-1': 'ACK' };
+                        if (typeof reconcileAlrBox === 'function') reconcileAlrBox(alerts, nowS);
+                    }"""
+                )
+                page.wait_for_timeout(100)
+
+                for root_px in ("16px", "32px"):
+                    with self.subTest(viewport=f"{vw}x{vh}", root_font_size=root_px):
+                        page.evaluate("(sz) => { document.documentElement.style.fontSize = sz; }", root_px)
+                        page.wait_for_timeout(100)
+                        m = page.evaluate(
+                            """() => {
+                                var narr = document.getElementById('narr');
+                                var alrMod = document.getElementById('alrMod');
+                                var alrBox = document.getElementById('alrBox');
+                                var alrFoot = document.getElementById('alrFoot');
+                                var boxRect = alrBox.getBoundingClientRect();
+                                var modRect = alrMod.getBoundingClientRect();
+                                var footRect = alrFoot.getBoundingClientRect();
+                                var rows = Array.from(alrBox.querySelectorAll('.alr')).map(function(row) {
+                                    var at = row.querySelector('.at');
+                                    var ar = row.querySelector('.ar');
+                                    var dim = row.querySelector('.dim');
+                                    var acts = Array.from(row.querySelectorAll('.alr-act')).map(function(a) {
+                                        var r = a.getBoundingClientRect();
+                                        return { text: a.textContent.trim(), left: r.left, right: r.right, top: r.top, bottom: r.bottom };
+                                    });
+                                    var atR = at.getBoundingClientRect();
+                                    var arR = ar.getBoundingClientRect();
+                                    var dimR = dim.getBoundingClientRect();
+                                    return {
+                                        atText: at.textContent.trim(),
+                                        atRect: { left: atR.left, right: atR.right, top: atR.top, bottom: atR.bottom },
+                                        arRect: { left: arR.left, right: arR.right, top: arR.top, bottom: arR.bottom },
+                                        arScrollW: ar.scrollWidth,
+                                        arClientW: ar.clientWidth,
+                                        dimRect: { left: dimR.left, right: dimR.right, top: dimR.top, bottom: dimR.bottom },
+                                        dimScrollW: dim.scrollWidth,
+                                        dimClientW: dim.clientWidth,
+                                        acts: acts
+                                    };
+                                });
+                                return {
+                                    narrScrollW: narr.scrollWidth,
+                                    narrClientW: narr.clientWidth,
+                                    narrWhiteSpace: getComputedStyle(narr).whiteSpace,
+                                    alrBoxScrollW: alrBox.scrollWidth,
+                                    alrBoxClientW: alrBox.clientWidth,
+                                    boxLeft: boxRect.left,
+                                    boxRight: boxRect.right,
+                                    modBottom: modRect.bottom,
+                                    footBottom: footRect.bottom,
+                                    rows: rows
+                                };
+                            }"""
+                        )
+                        self.assertEqual(m["narrWhiteSpace"], "normal", f"#narr white-space not normal: {m}")
+                        self.assertLessEqual(
+                            m["narrScrollW"],
+                            m["narrClientW"] + 1.0,
+                            f"#narr clipped horizontally at {vw}x{vh} @ {root_px}: {m}",
+                        )
+                        self.assertLessEqual(
+                            m["alrBoxScrollW"],
+                            m["alrBoxClientW"] + 1.0,
+                            f"#alrBox overflowed horizontally at {vw}x{vh} @ {root_px}: {m}",
+                        )
+                        self.assertLessEqual(
+                            m["footBottom"],
+                            m["modBottom"] + 1.5,
+                            f"#alrFoot pushed outside #alrMod at {vw}x{vh} @ {root_px}: {m}",
+                        )
+                        self.assertEqual(len(m["rows"]), 3, f"Expected 3 alert rows: {m}")
+                        for row in m["rows"]:
+                            at_r = row["atRect"]
+                            ar_r = row["arRect"]
+                            same_line_no_overlap = at_r["right"] <= ar_r["left"] + 0.5
+                            wrapped_below = ar_r["top"] >= at_r["bottom"] - 0.5
+                            self.assertTrue(
+                                same_line_no_overlap or wrapped_below,
+                                f".at overlapped .ar at {vw}x{vh} @ {root_px}: {row}",
+                            )
+                            self.assertLessEqual(
+                                row["arScrollW"],
+                                row["arClientW"] + 1.0,
+                                f".ar clipped horizontally at {vw}x{vh} @ {root_px}: {row}",
+                            )
+                            self.assertLessEqual(
+                                row["dimScrollW"],
+                                row["dimClientW"] + 1.0,
+                                f".dim clipped horizontally at {vw}x{vh} @ {root_px}: {row}",
+                            )
+                            self.assertEqual(len(row["acts"]), 2, f"Expected ACK and DIS actions: {row}")
+                            for act in row["acts"]:
+                                self.assertGreaterEqual(
+                                    act["left"],
+                                    m["boxLeft"] - 0.5,
+                                    f"Action {act['text']} overflowed left of #alrBox at {vw}x{vh} @ {root_px}: {act}",
+                                )
+                                self.assertLessEqual(
+                                    act["right"],
+                                    m["boxRight"] + 0.5,
+                                    f"Action {act['text']} overflowed right of #alrBox at {vw}x{vh} @ {root_px}: {act}",
+                                )
+            finally:
+                ctx.close()
 
     def test_desktop_ribbon_zero_clipping_and_overlap(self):
         states = {
@@ -722,6 +1162,515 @@ class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
                                     60.0,
                                     f"Expected compact single-row masthead at 1920x1080 @ 100% ({state_name}): {t_box}",
                                 )
+            finally:
+                ctx.close()
+
+    def test_contact_tables_zero_clipping_at_100_and_200_percent(self):
+        viewports = (
+            (960, 600),
+            (1280, 800),
+            (360, 640),
+        )
+        expected_hud_16px = {
+            "rt": 76.0,
+            "rf": 168.0,
+            "rs": 236.0,
+            "rd": 58.0,
+            "ro": 62.0,
+            "rc": 48.0,
+        }
+        for vw, vh in viewports:
+            ctx, page = self._open_deck(vw, vh)
+            try:
+                page.evaluate(
+                    """() => {
+                        if (typeof pauseLiveLink === 'function') pauseLiveLink();
+                        var now = Date.now() / 1000;
+                        M = M || {};
+                        M.state = {
+                            wifi_src: 'wpa_ctrl',
+                            ble: 'STANDBY',
+                            gnss: 'STANDBY',
+                            rtl_sdr: 'STANDBY',
+                            lte_cells: [
+                                {pci: 312, earfcn: 5110, rsrp: -84, tac: 12045, src: 'diag', first: now - 400, last: now - 2},
+                                {pci: 108, earfcn: 1000, rsrp: null, tac: 12045, src: 'diag', first: now - 900, last: now - 5}
+                            ]
+                        };
+                        M.wifi = [
+                            {bssid: 'aa:bb:cc:dd:ee:01', ssid: 'CORP-5G-OFFICE', mhz: 5180, chan: 36, rssi: -52, cipher: 'WPA2-CCMP', first: now - 300, last: now - 1},
+                            {bssid: '11:22:33:44:55:66', ssid: '<hidden>', mhz: 2437, chan: 6, rssi: -78, cipher: 'WPA3-SAE', first: now - 1200, last: now - 15}
+                        ];
+                        if (typeof HISTS !== 'undefined') {
+                            HISTS['wifi:aa:bb:cc:dd:ee:01'] = [[now - 120, -60], [now - 60, -56], [now, -52]];
+                            HISTS['lte:312:5110'] = [[now - 120, -88], [now - 60, -85], [now, -84]];
+                        }
+                        if (typeof INS !== 'undefined') {
+                            INS = INS || {};
+                            INS.contacts = INS.contacts || {};
+                            INS.contacts['wifi:aa:bb:cc:dd:ee:01'] = {slope: 0.45};
+                        }
+                        if (typeof render === 'function') render();
+                        if (typeof renderWifi === 'function') renderWifi();
+                    }"""
+                )
+                page.wait_for_timeout(100)
+
+                for root_px in ("16px", "32px"):
+                    with self.subTest(viewport=f"{vw}x{vh}", root_font_size=root_px):
+                        page.evaluate("(sz) => { document.documentElement.style.fontSize = sz; }", root_px)
+                        page.wait_for_timeout(80)
+
+                        # HUD view inspection
+                        page.evaluate("() => setView('hud')")
+                        page.wait_for_timeout(60)
+                        hud = page.evaluate(
+                            """() => {
+                                const inspectRow = (row) => Array.from(row.children).map((el, idx) => ({
+                                    idx,
+                                    cls: el.className,
+                                    text: el.textContent.trim(),
+                                    clientW: el.clientWidth,
+                                    scrollW: el.scrollWidth,
+                                    rectW: el.getBoundingClientRect().width,
+                                }));
+                                const head = document.querySelector('#conHead');
+                                const rows = Array.from(document.querySelectorAll('#cb .row'));
+                                const sc = document.querySelector('#conWrap .tbl-scroll');
+                                if (sc) sc.focus();
+                                return {
+                                    docScrollW: document.documentElement.scrollWidth,
+                                    vw: window.innerWidth,
+                                    focusReached: document.activeElement === sc,
+                                    head: head ? inspectRow(head) : [],
+                                    rows: rows.map(inspectRow),
+                                };
+                            }"""
+                        )
+                        self.assertLessEqual(
+                            hud["docScrollW"],
+                            vw + 1.0,
+                            f"HUD document horizontal overflow at {vw}x{vh} @ {root_px}: {hud}",
+                        )
+                        self.assertTrue(hud["focusReached"], f"Keyboard focus did not reach HUD .tbl-scroll at {vw}x{vh} @ {root_px}")
+                        self.assertEqual(len(hud["head"]), 7, f"Expected 7 HUD header cells: {hud['head']}")
+                        self.assertGreaterEqual(len(hud["rows"]), 4, f"Expected >=4 seeded HUD rows: {hud['rows']}")
+
+                        for cell in hud["head"]:
+                            self.assertLessEqual(
+                                cell["scrollW"],
+                                cell["clientW"] + 1,
+                                f"HUD header cell clipped at {vw}x{vh} @ {root_px}: {cell}",
+                            )
+                        for r_idx, row in enumerate(hud["rows"]):
+                            for cell in row:
+                                self.assertLessEqual(
+                                    cell["scrollW"],
+                                    cell["clientW"] + 1,
+                                    f"HUD row {r_idx} cell clipped at {vw}x{vh} @ {root_px}: {cell}",
+                                )
+
+                        if root_px == "16px":
+                            for cell in hud["head"]:
+                                cls = cell["cls"].split()[0]
+                                if cls in expected_hud_16px:
+                                    self.assertAlmostEqual(
+                                        cell["rectW"],
+                                        expected_hud_16px[cls],
+                                        delta=2.0,
+                                        msg=f"HUD 16px baseline width mismatch for .{cls} at {vw}x{vh}: {cell}",
+                                    )
+                                elif cls == "ri":
+                                    self.assertGreaterEqual(
+                                        cell["rectW"],
+                                        238.0,
+                                        f"HUD .ri collapsed at {vw}x{vh} @ 16px: {cell}",
+                                    )
+
+                        # WI-FI view inspection
+                        page.evaluate("() => setView('wifi')")
+                        page.wait_for_timeout(60)
+                        wifi = page.evaluate(
+                            """() => {
+                                const inspectRow = (row) => Array.from(row.children).map((el, idx) => ({
+                                    idx,
+                                    cls: el.className,
+                                    text: el.textContent.trim(),
+                                    clientW: el.clientWidth,
+                                    scrollW: el.scrollWidth,
+                                    rectW: el.getBoundingClientRect().width,
+                                }));
+                                const head = document.querySelector('#v-wifi .conhead');
+                                const rows = Array.from(document.querySelectorAll('#wifiRows .row'));
+                                const sc = document.querySelector('#v-wifi .tbl-scroll');
+                                if (sc) sc.focus();
+                                return {
+                                    docScrollW: document.documentElement.scrollWidth,
+                                    vw: window.innerWidth,
+                                    focusReached: document.activeElement === sc,
+                                    head: head ? inspectRow(head) : [],
+                                    rows: rows.map(inspectRow),
+                                };
+                            }"""
+                        )
+                        self.assertLessEqual(
+                            wifi["docScrollW"],
+                            vw + 1.0,
+                            f"WI-FI document horizontal overflow at {vw}x{vh} @ {root_px}: {wifi}",
+                        )
+                        self.assertTrue(wifi["focusReached"], f"Keyboard focus did not reach WI-FI .tbl-scroll at {vw}x{vh} @ {root_px}")
+                        self.assertEqual(len(wifi["head"]), 7, f"Expected 7 WI-FI header cells: {wifi['head']}")
+                        self.assertGreaterEqual(len(wifi["rows"]), 2, f"Expected >=2 seeded WI-FI rows: {wifi['rows']}")
+
+                        for cell in wifi["head"]:
+                            self.assertLessEqual(
+                                cell["scrollW"],
+                                cell["clientW"] + 1,
+                                f"WI-FI header cell clipped at {vw}x{vh} @ {root_px}: {cell}",
+                            )
+                        for r_idx, row in enumerate(wifi["rows"]):
+                            self.assertEqual(len(row), 7, f"Expected 7 WI-FI row cells: {row}")
+                            for cell in row:
+                                self.assertLessEqual(
+                                    cell["scrollW"],
+                                    cell["clientW"] + 1,
+                                    f"WI-FI row {r_idx} cell clipped at {vw}x{vh} @ {root_px}: {cell}",
+                                )
+                            if vw > 600:
+                                for h_cell, r_cell in zip(wifi["head"], row):
+                                    self.assertAlmostEqual(
+                                        h_cell["rectW"],
+                                        r_cell["rectW"],
+                                        delta=1.5,
+                                        msg=f"WI-FI header/row track width mismatch at {vw}x{vh} @ {root_px}: {h_cell} vs {r_cell}",
+                                    )
+            finally:
+                ctx.close()
+
+    def test_contact_drawer_header_and_kv_reflow_at_100_and_200_percent(self):
+        cases = (
+            ("ssid_30", "wifi:aa:bb:cc:dd:ee:30", "CORPNETWORKSUPERLONGUNSPACED30"),
+            ("ssid_32", "wifi:aa:bb:cc:dd:ee:32", "ABCDEFGHIJKLMNOPQRSTUVWXYZ012345"),
+        )
+        viewports = (
+            (360, 640),
+            (600, 960),
+            (1280, 800),
+        )
+        for vw, vh in viewports:
+            ctx, page = self._open_deck(vw, vh)
+            try:
+                page.evaluate("() => { if (typeof pauseLiveLink === 'function') pauseLiveLink(); }")
+                contacts_by_key = {
+                    key: {
+                        "key": key,
+                        "note": "",
+                        "watch": False,
+                        "active_days_7d": 3,
+                        "hist": [[1700000000, -64], [1700000060, -58]],
+                        "facts": {
+                            "ssid": ssid,
+                            "bssid": key.replace("wifi:", ""),
+                            "mhz": 5180,
+                            "chan": 36,
+                            "rssi": -58,
+                            "cipher": "WPA2-CCMP",
+                            "first": 1700000000,
+                            "last": 1700000060,
+                        },
+                    }
+                    for _, key, ssid in cases
+                }
+
+                def _handle_contact(route):
+                    req_url = route.request.url
+                    matched = None
+                    for k, payload in contacts_by_key.items():
+                        if k in req_url or k.replace(":", "%3A") in req_url or k.replace(":", "%3a") in req_url:
+                            matched = payload
+                            break
+                    body = json.dumps(matched or next(iter(contacts_by_key.values())))
+                    route.fulfill(status=200, content_type="application/json", body=body)
+
+                page.route("**/api/contact*", _handle_contact)
+
+                for root_px in ("16px", "32px"):
+                    page.evaluate("(sz) => { document.documentElement.style.fontSize = sz; }", root_px)
+                    page.wait_for_timeout(60)
+                    for label, key, ssid in cases:
+                        with self.subTest(viewport=f"{vw}x{vh}", root_font_size=root_px, case=label):
+                            page.evaluate("(k) => openDrawer(k)", key)
+                            page.wait_for_function(
+                                """(expected) => {
+                                    var dr = document.getElementById('drawer');
+                                    var t = document.getElementById('dwT');
+                                    return dr && getComputedStyle(dr).display === 'block' && t && t.textContent === expected;
+                                }""",
+                                arg=ssid.upper(),
+                                timeout=5000,
+                            )
+                            page.wait_for_timeout(60)
+
+                            metrics = page.evaluate(
+                                """() => {
+                                    var dr = document.getElementById('drawer');
+                                    var t = document.getElementById('dwT');
+                                    var x = document.getElementById('dwX');
+                                    var drR = dr.getBoundingClientRect();
+                                    var tR = t.getBoundingClientRect();
+                                    var xR = x.getBoundingClientRect();
+                                    var kvs = Array.from(dr.querySelectorAll('.kv .v')).map(function(el) {
+                                        var r = el.getBoundingClientRect();
+                                        return {
+                                            text: el.textContent,
+                                            left: r.left,
+                                            right: r.right,
+                                            clientW: el.clientWidth,
+                                            scrollW: el.scrollWidth
+                                        };
+                                    });
+                                    return {
+                                        vw: window.innerWidth,
+                                        vh: window.innerHeight,
+                                        docScrollW: document.documentElement.scrollWidth,
+                                        drawer: {
+                                            left: drR.left,
+                                            right: drR.right,
+                                            top: drR.top,
+                                            bottom: drR.bottom,
+                                            clientW: dr.clientWidth,
+                                            scrollW: dr.scrollWidth
+                                        },
+                                        title: {
+                                            left: tR.left,
+                                            right: tR.right,
+                                            top: tR.top,
+                                            bottom: tR.bottom,
+                                            width: tR.width,
+                                            height: tR.height
+                                        },
+                                        closeBtn: {
+                                            left: xR.left,
+                                            right: xR.right,
+                                            top: xR.top,
+                                            bottom: xR.bottom,
+                                            width: xR.width,
+                                            height: xR.height,
+                                            whiteSpace: getComputedStyle(x).whiteSpace
+                                        },
+                                        kvs: kvs
+                                    };
+                                }"""
+                            )
+
+                            dr = metrics["drawer"]
+                            t = metrics["title"]
+                            x = metrics["closeBtn"]
+
+                            # Zero horizontal overflow on drawer and document
+                            self.assertLessEqual(
+                                dr["scrollW"],
+                                dr["clientW"] + 1,
+                                f"#drawer horizontal overflow at {vw}x{vh} @ {root_px} ({label}): {metrics}",
+                            )
+                            self.assertLessEqual(
+                                metrics["docScrollW"],
+                                vw + 1,
+                                f"Document horizontal overflow at {vw}x{vh} @ {root_px} ({label}): {metrics}",
+                            )
+
+                            # #dwX stays completely inside #drawer and the viewport
+                            self.assertGreater(x["width"], 0)
+                            self.assertGreater(x["height"], 0)
+                            self.assertGreaterEqual(x["left"], dr["left"] - 1.0, f"#dwX left outside #drawer: {metrics}")
+                            self.assertLessEqual(x["right"], dr["right"] + 1.0, f"#dwX right outside #drawer: {metrics}")
+                            self.assertLessEqual(x["right"], vw + 1.0, f"#dwX right outside viewport: {metrics}")
+                            self.assertGreaterEqual(x["top"], dr["top"] - 1.0, f"#dwX top outside #drawer: {metrics}")
+                            self.assertLessEqual(x["bottom"], dr["bottom"] + 1.0, f"#dwX bottom outside #drawer: {metrics}")
+                            self.assertEqual(x["whiteSpace"], "nowrap")
+
+                            # #dwX must not overlap #dwT
+                            horiz_overlap = t["left"] < x["right"] - 0.5 and x["left"] < t["right"] - 0.5
+                            vert_overlap = t["top"] < x["bottom"] - 0.5 and x["top"] < t["bottom"] - 0.5
+                            self.assertFalse(
+                                horiz_overlap and vert_overlap,
+                                f"#dwX overlaps #dwT at {vw}x{vh} @ {root_px} ({label}): {metrics}",
+                            )
+
+                            # .kv .v values must not overflow #drawer
+                            self.assertGreaterEqual(len(metrics["kvs"]), 2)
+                            for kv in metrics["kvs"]:
+                                self.assertLessEqual(
+                                    kv["right"],
+                                    dr["right"] + 1.0,
+                                    f".kv .v overflows #drawer right edge at {vw}x{vh} @ {root_px} ({label}): {kv} vs {dr}",
+                                )
+                                self.assertLessEqual(
+                                    kv["scrollW"],
+                                    kv["clientW"] + 1,
+                                    f".kv .v has internal horizontal overflow at {vw}x{vh} @ {root_px} ({label}): {kv}",
+                                )
+
+                            # Verify #dwX is actually clickable and closes #drawer
+                            page.click("#dwX")
+                            page.wait_for_function(
+                                "() => getComputedStyle(document.getElementById('drawer')).display === 'none'",
+                                timeout=3000,
+                            )
+            finally:
+                ctx.close()
+
+    def test_command_palette_wraps_long_ssids_without_horizontal_overflow(self):
+        ssid_32 = "CORP_UPLINK_5GHZ_ENTERPRISE_0001"
+        ssid_58 = "UltraLongUnbrokenEnterpriseWirelessSSIDName_01_5GHz_Secure"
+        viewports = (
+            (1280, 800),
+            (600, 960),
+            (360, 640),
+        )
+        for vw, vh in viewports:
+            ctx, page = self._open_deck(vw, vh)
+            try:
+                page.route(
+                    "**/api/contact*",
+                    lambda route: route.fulfill(
+                        status=200,
+                        content_type="application/json",
+                        body=json.dumps(
+                            {
+                                "key": "w:aa:bb:cc:dd:ee:02",
+                                "facts": {
+                                    "ssid": ssid_58,
+                                    "bssid": "aa:bb:cc:dd:ee:02",
+                                    "mhz": 5240,
+                                    "chan": 48,
+                                    "rssi": -58,
+                                    "cipher": "WPA3-SAE",
+                                },
+                                "watch": False,
+                                "note": "",
+                                "active_days_7d": 1,
+                                "hist": [],
+                            }
+                        ),
+                    ),
+                )
+                page.evaluate(
+                    """(ssids) => {
+                        if (typeof pauseLiveLink === 'function') pauseLiveLink();
+                        var now = Date.now() / 1000;
+                        M = M || {};
+                        M.state = {
+                            wifi_src: 'wpa_ctrl',
+                            ble: 'STANDBY',
+                            gnss: 'STANDBY',
+                            rtl_sdr: 'STANDBY',
+                            lte_cells: []
+                        };
+                        M.wifi = [
+                            {bssid: 'aa:bb:cc:dd:ee:01', ssid: ssids.s32, mhz: 5180, chan: 36, rssi: -52, cipher: 'WPA2-CCMP', first: now - 300, last: now - 1},
+                            {bssid: 'aa:bb:cc:dd:ee:02', ssid: ssids.s58, mhz: 5240, chan: 48, rssi: -58, cipher: 'WPA3-SAE', first: now - 250, last: now - 2},
+                            {bssid: '10:22:33:44:55:66', ssid: 'Studio_Guest_5G', mhz: 5745, chan: 149, rssi: -68, cipher: 'WPA2-CCMP', first: now - 120, last: now - 5}
+                        ];
+                        if (typeof render === 'function') render();
+                    }""",
+                    {"s32": ssid_32, "s58": ssid_58},
+                )
+                page.wait_for_timeout(80)
+
+                for root_px in ("16px", "32px"):
+                    with self.subTest(viewport=f"{vw}x{vh}", root_font_size=root_px):
+                        page.evaluate("(sz) => { document.documentElement.style.fontSize = sz; }", root_px)
+                        page.wait_for_timeout(80)
+                        page.locator("#findBtn").click()
+                        page.wait_for_selector("#pal", state="visible", timeout=5000)
+                        page.wait_for_timeout(60)
+
+                        m = page.evaluate(
+                            """() => {
+                                var pal = document.getElementById('pal');
+                                var palL = document.getElementById('palL');
+                                var ovh = pal.querySelector('.ovh');
+                                var palX = document.getElementById('palX');
+                                var palR = pal.getBoundingClientRect();
+                                var ovhR = ovh.getBoundingClientRect();
+                                var palXR = palX.getBoundingClientRect();
+                                var rows = Array.from(palL.querySelectorAll('.pr')).map(function(el) {
+                                    var r = el.getBoundingClientRect();
+                                    return {
+                                        text: el.textContent.trim(),
+                                        dataK: el.getAttribute('data-k') || '',
+                                        scrollW: el.scrollWidth,
+                                        clientW: el.clientWidth,
+                                        left: r.left,
+                                        right: r.right,
+                                        height: r.height
+                                    };
+                                });
+                                return {
+                                    palScrollW: pal.scrollWidth,
+                                    palClientW: pal.clientWidth,
+                                    palRect: { left: palR.left, right: palR.right },
+                                    ovhRect: { left: ovhR.left, right: ovhR.right },
+                                    palXRect: { left: palXR.left, right: palXR.right },
+                                    rows: rows
+                                };
+                            }"""
+                        )
+
+                        self.assertLessEqual(
+                            m["palScrollW"],
+                            m["palClientW"] + 1,
+                            f"#pal overflowed horizontally at {vw}x{vh} @ {root_px}: {m}",
+                        )
+                        self.assertGreaterEqual(
+                            m["ovhRect"]["left"],
+                            m["palRect"]["left"] - 1.0,
+                            f".ovh overflowed #pal left at {vw}x{vh} @ {root_px}: {m}",
+                        )
+                        self.assertLessEqual(
+                            m["ovhRect"]["right"],
+                            m["palRect"]["right"] + 1.0,
+                            f".ovh overflowed #pal right at {vw}x{vh} @ {root_px}: {m}",
+                        )
+                        self.assertGreaterEqual(
+                            m["palXRect"]["left"],
+                            m["palRect"]["left"] - 1.0,
+                            f"#palX overflowed #pal left at {vw}x{vh} @ {root_px}: {m}",
+                        )
+                        self.assertLessEqual(
+                            m["palXRect"]["right"],
+                            m["palRect"]["right"] + 1.0,
+                            f"#palX overflowed #pal right at {vw}x{vh} @ {root_px}: {m}",
+                        )
+
+                        row_texts = [r["text"] for r in m["rows"]]
+                        self.assertTrue(any(ssid_32 in t for t in row_texts), f"Missing 32-char SSID row: {row_texts}")
+                        self.assertTrue(any(ssid_58 in t for t in row_texts), f"Missing 58-char SSID row: {row_texts}")
+                        for r in m["rows"]:
+                            self.assertLessEqual(
+                                r["scrollW"],
+                                r["clientW"] + 1,
+                                f".pr row overflowed horizontally at {vw}x{vh} @ {root_px}: {r}",
+                            )
+
+                        # Clicking a wrapped row must close #pal and open #drawer
+                        target_row = page.locator("#palL .pr", has_text=ssid_58).first
+                        target_row.click()
+                        page.wait_for_selector("#drawer", state="visible", timeout=5000)
+                        drawer_state = page.evaluate(
+                            """() => ({
+                                palDisplay: getComputedStyle(document.getElementById('pal')).display,
+                                drawerDisplay: getComputedStyle(document.getElementById('drawer')).display,
+                                drawerTitle: (document.getElementById('dwT') || {}).textContent || ''
+                            })"""
+                        )
+                        self.assertEqual(drawer_state["palDisplay"], "none")
+                        self.assertNotEqual(drawer_state["drawerDisplay"], "none")
+                        self.assertIn(ssid_58.upper(), drawer_state["drawerTitle"])
+                        # Close drawer before next subtest iteration
+                        page.evaluate("() => { if (typeof closeDrawer === 'function') closeDrawer(); else document.getElementById('drawer').style.display = 'none'; }")
+                        page.wait_for_timeout(40)
             finally:
                 ctx.close()
 
