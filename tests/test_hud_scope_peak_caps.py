@@ -160,6 +160,7 @@ class TestHudScopePeakCapsBrowser(unittest.TestCase):
                     window.HUD_CONS = arg.emitters;
                     window.HUD_LAST_TS = 0;
                     var lastCaps = [];
+                    var curCaps = [];
                     CanvasRenderingContext2D.prototype.fillRect = function(rx, ry, rw, rh) {
                         if (
                             this.canvas &&
@@ -168,14 +169,18 @@ class TestHudScopePeakCapsBrowser(unittest.TestCase):
                             typeof this.fillStyle === 'string' &&
                             this.fillStyle.indexOf('255, 255, 255') !== -1
                         ) {
-                            lastCaps.push({ x: rx, y: ry, w: rw, h: rh });
+                            curCaps.push({ x: rx, y: ry, w: rw, h: rh });
                         }
                         return origFillRect.call(this, rx, ry, rw, rh);
                     };
                     for (var f = 0; f < arg.frames; f++) {
-                        lastCaps = [];
+                        curCaps = [];
+                        var frmBefore = window.HUD_FRM;
                         simNow += arg.dtMs;
                         window.hudScopeLoop();
+                        if (window.HUD_FRM !== frmBefore) {
+                            lastCaps = curCaps;
+                        }
                     }
                     var pW = window.HUD_SCOPE_PLOT.pR - window.HUD_SCOPE_PLOT.pL;
                     var pxPerBin = pW / (window.HUD_BINS - 1);
