@@ -3291,6 +3291,89 @@ def query_hists(conn, mins=40, now=None, node_id=None):
             pts.append([round(ts), v])
     return out
 
+
+HIST_ROWS_CACHE_TTL = 300.0
+_HIST_ROWS_CACHE_LOCK = threading.Lock()
+_HIST_ROWS_CACHE = {}
+
+
+def _local_day_windows_7d(now=None):
+    """Return local calendar-day (lo, hi, strict_lo) bounds from now-7d through today."""
+    now_ts = time.time() if now is None else float(now)
+    cutoff = now_ts - 7 * 86400
+    start_lt = time.localtime(cutoff)
+    y, m, d = start_lt.tm_year, start_lt.tm_mon, start_lt.tm_mday
+    windows = []
+    day_idx = 0
+    cur_lo = cutoff
+    strict_lo = True
+    while True:
+        day_idx += 1
+        next_mid = time.mktime((y, m, d + day_idx, 0, 0, 0, 0, 0, -1))
+        windows.append((cur_lo, next_mid, strict_lo))
+        if next_mid > now_ts:
+            break
+        cur_lo = next_mid
+        strict_lo = False
+    return windows
+
+
+def _count_active_days_7d(conn, key, now=None):
+    """Count distinct local calendar days with rssi_hist rows over the last 7 days via indexed EXISTS probes."""
+    active = 0
+    for lo, hi, strict_lo in _local_day_windows_7d(now=now):
+        if strict_lo:
+            hit = conn.execute(
+                "SELECT EXISTS (SELECT 1 FROM rssi_hist WHERE key=? AND ts>? AND ts<?)",
+                (key, lo, hi),
+            ).fetchone()[0]
+        else:
+            hit = conn.execute(
+                "SELECT EXISTS (SELECT 1 FROM rssi_hist WHERE key=? AND ts>=? AND ts<?)",
+                (key, lo, hi),
+            ).fetchone()[0]
+        if hit:
+            active += 1
+    return active
+
+
+def _query_presence_1h(conn, since_ts):
+    """Count distinct keys seen since since_ts using rssi_hist_keys, with legacy fallback to rssi_hist."""
+    try:
+        pres = conn.execute(
+            "SELECT COUNT(DISTINCT key) FROM rssi_hist_keys WHERE last_ts > ?",
+            (since_ts,),
+        ).fetchone()[0]
+        if pres > 0:
+            return pres
+        if conn.execute("SELECT 1 FROM rssi_hist_keys LIMIT 1").fetchone() is not None:
+            return 0
+    except sqlite3.OperationalError as exc:
+        msg = str(exc).lower()
+        if not ("no such table" in msg and "rssi_hist_keys" in msg):
+            raise
+    return conn.execute(
+        "SELECT COUNT(DISTINCT key) FROM rssi_hist WHERE ts > ?",
+        (since_ts,),
+    ).fetchone()[0]
+
+
+def _get_hist_rows(conn, db_path=None, ttl=None):
+    """Return cached rssi_hist row count keyed by RFDB path."""
+    cache_key = RFDB if db_path is None else db_path
+    cache_ttl = HIST_ROWS_CACHE_TTL if ttl is None else float(ttl)
+    now = time.monotonic()
+    with _HIST_ROWS_CACHE_LOCK:
+        entry = _HIST_ROWS_CACHE.get(cache_key)
+        if entry is not None and (now - entry[0]) < cache_ttl:
+            return entry[1]
+    count = conn.execute("SELECT COUNT(*) FROM rssi_hist").fetchone()[0]
+    with _HIST_ROWS_CACHE_LOCK:
+        if len(_HIST_ROWS_CACHE) >= 32 and cache_key not in _HIST_ROWS_CACHE:
+            _HIST_ROWS_CACHE.clear()
+        _HIST_ROWS_CACHE[cache_key] = (time.monotonic(), count)
+    return count
+
 def wifi_rows(n=24, conn=None, node_id=None):
     own = conn is None
     c = conn
@@ -6237,7 +6320,10 @@ class H(BaseHTTPRequestHandler):
         out = {"key": key, "hist": [], "facts": None, "note": "", "watch": False}
         with contextlib.closing(s2_db()) as c:
             if key.startswith("w:"):
-                r = c.execute("SELECT bssid,ssid,chan,mhz,rssi,cipher,vendor,first,last FROM wifi WHERE bssid=?", (key[2:],)).fetchone()
+                r = c.execute(
+                    "SELECT bssid,ssid,chan,mhz,rssi,cipher,vendor,first,last FROM wifi WHERE bssid=? ORDER BY last DESC LIMIT 1",
+                    (key[2:],),
+                ).fetchone()
                 if r:
                     out["facts"] = dict(zip(("bssid", "ssid", "chan", "mhz", "rssi", "cipher", "vendor", "first", "last"), r))
             elif lte_pci is not None:
@@ -6263,10 +6349,7 @@ class H(BaseHTTPRequestHandler):
                 w = c.execute("SELECT ts FROM watch WHERE key=?", (key,)).fetchone()
             if n: out["note"] = n[0]
             if w: out["watch"] = True
-            days = set()
-            for ts, v in c.execute("SELECT ts,v FROM rssi_hist WHERE key=? AND ts>?", (key, time.time() - 7 * 86400)):
-                days.add(time.strftime("%Y%m%d", time.localtime(ts)))
-            out["active_days_7d"] = len(days)
+            out["active_days_7d"] = _count_active_days_7d(c, key)
         self._send(200, json.dumps(out))
 
     def hists_api(self, mins=40):
@@ -6294,10 +6377,15 @@ class H(BaseHTTPRequestHandler):
                     seen_watch.add(wk)
                     watch.append(wk)
             occ = {}
-            for b, nn in c.execute('SELECT CASE WHEN mhz>4900 THEN "5G" WHEN mhz>2480 THEN "SUB5" ELSE "2.4G" END,COUNT(*) FROM wifi GROUP BY 1'):
+            for b, nn in c.execute(
+                "SELECT CASE WHEN CAST(mhz AS INTEGER) > 4900 THEN '5G' "
+                "WHEN CAST(mhz AS INTEGER) > 2480 THEN 'SUB5' ELSE '2.4G' END, "
+                "COUNT(DISTINCT LOWER(bssid)) FROM wifi "
+                "WHERE mhz IS NOT NULL AND CAST(mhz AS INTEGER) > 0 GROUP BY 1"
+            ):
                 occ[b] = nn
-            pres = c.execute("SELECT COUNT(DISTINCT key) FROM rssi_hist WHERE ts>?", (time.time() - 3600,)).fetchone()[0]
-            hist_n = c.execute("SELECT COUNT(*) FROM rssi_hist").fetchone()[0]
+            pres = _query_presence_1h(c, time.time() - 3600)
+            hist_n = _get_hist_rows(c, db_path=RFDB)
         self._send(200, json.dumps({"watch": watch, "occ": occ, "presence_1h": pres, "hist_rows": hist_n}))
 
     def do_POST(self):
