@@ -733,7 +733,7 @@ class TestSpectrumProjectionBrowser(unittest.TestCase):
                 CanvasRenderingContext2D.prototype.fillText = function(text) {
                     if (this.canvas && this.canvas.id === 'bootCanvas') {
                         window.__bootCanvasTexts.push(String(text));
-                    } else if (this.canvas && this.canvas.id === 'hudScopeC') {
+                    } else if (this.canvas && (this.canvas.id === 'hudScopeC' || (window.HUD_BG && this.canvas === window.HUD_BG))) {
                         window.__hudCanvasTexts.push(String(text));
                     }
                     return origFillText.apply(this, arguments);
