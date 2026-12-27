@@ -546,6 +546,7 @@ class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
 
     def test_containers_expand_without_clipping_at_200_percent(self):
         deck_viewports = (
+            (600, 960),
             (960, 600),
             (1280, 720),
             (1280, 800),
@@ -568,8 +569,13 @@ class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
                                 return {
                                     sel,
                                     h: r.height,
+                                    w: r.width,
+                                    left: r.left,
+                                    right: r.right,
                                     scrollH: el.scrollHeight,
                                     clientH: el.clientHeight,
+                                    scrollW: el.scrollWidth,
+                                    clientW: el.clientWidth,
                                     overflowY: getComputedStyle(el).overflowY,
                                 };
                             };
@@ -607,10 +613,12 @@ class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
                             return {
                                 docScrollW: document.documentElement.scrollWidth,
                                 vw: window.innerWidth,
+                                main: check('#main'),
                                 top: check('#top'),
                                 keysBtn: check('#keysBtn'),
                                 tab: check('#tabs .tab'),
                                 scopeHead: check('#scopeHead'),
+                                scopeMeta: check('#scopeMeta'),
                                 panHd: check('.pan-hd'),
                                 foot: check('#foot'),
                                 opDock: {
@@ -642,11 +650,17 @@ class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
                         }"""
                     )
                     self.assertLessEqual(m["docScrollW"], vw + 1.0, f"Horizontal overflow at {vw}x{vh} @ 200%: {m}")
+                    self.assertLessEqual(m["main"]["scrollW"], m["main"]["clientW"] + 1.0, f"#main horizontal overflow at {vw}x{vh} @ 200%: {m['main']}")
                     self.assertGreater(m["top"]["h"], 52.0, f"#top did not expand at 200%: {m['top']}")
-                    self.assertGreater(m["keysBtn"]["h"], 26.0, f"#keysBtn did not expand at 200%: {m['keysBtn']}")
+                    expected_keys_min_h = 22.0 if vw <= 600 else 26.0
+                    self.assertGreater(m["keysBtn"]["h"], expected_keys_min_h, f"#keysBtn did not expand at 200%: {m['keysBtn']}")
                     self.assertLessEqual(m["keysBtn"]["scrollH"], m["keysBtn"]["clientH"] + 2, f"#keysBtn clipped: {m['keysBtn']}")
                     self.assertLessEqual(m["tab"]["scrollH"], m["tab"]["clientH"] + 2, f".tab clipped: {m['tab']}")
                     self.assertLessEqual(m["scopeHead"]["scrollH"], m["scopeHead"]["clientH"] + 2, f"#scopeHead clipped: {m['scopeHead']}")
+                    self.assertLessEqual(m["scopeHead"]["scrollW"], m["scopeHead"]["clientW"] + 1.0, f"#scopeHead horizontal overflow at {vw}x{vh} @ 200%: {m['scopeHead']}")
+                    self.assertLessEqual(m["scopeHead"]["right"], m["main"]["right"] + 1.0, f"#scopeHead extended past #main at {vw}x{vh} @ 200%: {m['scopeHead']}")
+                    self.assertLessEqual(m["scopeMeta"]["scrollW"], m["scopeMeta"]["clientW"] + 1.0, f"#scopeMeta horizontal overflow at {vw}x{vh} @ 200%: {m['scopeMeta']}")
+                    self.assertLessEqual(m["scopeMeta"]["right"], m["scopeHead"]["right"] + 1.0, f"#scopeMeta extended past #scopeHead at {vw}x{vh} @ 200%: {m['scopeMeta']}")
                     self.assertLessEqual(m["foot"]["scrollH"], m["foot"]["clientH"] + 2, f"#foot clipped: {m['foot']}")
 
                     op = m["opDock"]

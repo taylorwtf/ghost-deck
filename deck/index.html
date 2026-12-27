@@ -131,8 +131,8 @@ body{font-family:-apple-system,'Helvetica Neue',Helvetica,Arial,sans-serif;color
 /* ==== HERO SPECTRUM ANALYZER BAY (SPLASH-MATCHED PURE #000000 2.5D OPTICAL INSTRUMENT) ==== */
 #scopeBay{flex:0 0 auto;background:#000000;border:1px solid #1e273a;border-radius:2px;display:flex;flex-direction:column;margin-bottom:12px}
 #scopeHead{min-height:34px;height:auto;display:flex;flex-wrap:wrap;align-items:center;padding:4px 14px;background:#05080f;border-bottom:1px solid #1a2234}
-.sc-title{font-size:0.625rem;font-weight:800;letter-spacing:2px;color:#ffffff;margin-right:14px}
-.sc-meta{font-size:0.625rem;letter-spacing:1.1px;color:#a8b4ca;margin-right:14px}
+.sc-title{font-size:0.625rem;font-weight:800;letter-spacing:2px;color:#ffffff;margin-right:14px;min-width:0;max-width:100%;overflow-wrap:break-word;word-wrap:break-word}
+.sc-meta{font-size:0.625rem;letter-spacing:1.1px;color:#a8b4ca;margin-right:14px;min-width:0;max-width:100%;overflow-wrap:break-word;word-wrap:break-word}
 .sc-meta b{color:#2dccd3;font-weight:700}
 .sc-key{display:inline-flex;align-items:center;font-size:0.5625rem;font-weight:700;letter-spacing:1.1px;color:#a8b4ca;padding-left:14px;border-left:1px solid #1e273a;white-space:nowrap}
 .sc-key i{display:inline-block;width:7px;height:7px;margin-right:4px;flex:0 0 auto}
@@ -535,9 +535,6 @@ body.sleep #light.alert,body.sleep #bootOpImg,body.sleep #bootz .bootbar i.scan{
 .bmsg-bar #bootMsg{font-size:0.6875rem;font-weight:700;letter-spacing:1.4px;color:#2dccd3}
 
 /* ==== RESPONSIVE FLEXBOX BREAKPOINTS (CHROME 56 SAFE: NO CSS GAP / NO GRID) ==== */
-@media (min-width:600px){
- .sc-title,.sc-meta{white-space:nowrap}
-}
 @media (min-width:1280px){
  #stage{height:100vh;overflow:hidden}
 }
