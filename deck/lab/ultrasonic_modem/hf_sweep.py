@@ -303,6 +303,7 @@ def run_sequential_half_duplex_probe(
     result: Dict[str, Any] = {
         "mode": "sequential_half_duplex",
         "rate_hz": int(rate),
+        "captured_sample_rate_hz": None,
         "tone_hz": float(tone_hz),
         "window_s": win,
         "status": None,
@@ -442,8 +443,17 @@ def run_sequential_half_duplex_probe(
             result["detail"] = f"invalid wav output: {exc}"
             return result
 
+        captured_rate = int(pcm["sample_rate"])
+        result["captured_sample_rate_hz"] = captured_rate
         result["n_frames"] = pcm["n_frames"]
         result["non_zero_frames"] = pcm["non_zero_frames"]
+        if captured_rate != int(rate):
+            result["status"] = STANDBY_UNSUPPORTED_RATE
+            result["detail"] = (
+                f"captured WAV sample rate mismatch: requested {int(rate)} Hz, "
+                f"got {captured_rate} Hz"
+            )
+            return result
         if pcm["n_frames"] <= 0 or pcm["non_zero_frames"] <= 0:
             result["status"] = STANDBY_UNSUPPORTED_RATE
             result["detail"] = "empty or all-zero PCM capture"
@@ -488,6 +498,7 @@ def run_concurrent_duplex_probe(
     result: Dict[str, Any] = {
         "mode": "concurrent_duplex",
         "rate_hz": int(rate),
+        "captured_sample_rate_hz": None,
         "tone_hz": float(tone_hz),
         "window_s": win,
         "status": None,
@@ -622,8 +633,17 @@ def run_concurrent_duplex_probe(
             result["detail"] = f"invalid wav output: {exc}"
             return result
 
+        captured_rate = int(pcm["sample_rate"])
+        result["captured_sample_rate_hz"] = captured_rate
         result["n_frames"] = pcm["n_frames"]
         result["non_zero_frames"] = pcm["non_zero_frames"]
+        if captured_rate != int(rate):
+            result["status"] = STANDBY_UNSUPPORTED_RATE
+            result["detail"] = (
+                f"captured WAV sample rate mismatch: requested {int(rate)} Hz, "
+                f"got {captured_rate} Hz"
+            )
+            return result
         if pcm["n_frames"] <= 0 or pcm["non_zero_frames"] <= 0:
             result["status"] = STANDBY_UNSUPPORTED_RATE
             result["detail"] = "empty or all-zero PCM capture"
@@ -632,6 +652,13 @@ def run_concurrent_duplex_probe(
         result["metrics"] = analyze_tone_response(
             pcm["channel_samples"][0], pcm["sample_rate"], tone_hz
         )
+        if result["metrics"] is None:
+            result["status"] = STANDBY_UNSUPPORTED_RATE
+            result["detail"] = (
+                f"unable to compute tone metrics for {float(tone_hz):.1f} Hz at "
+                f"{captured_rate} Hz ({pcm['n_frames']} frames)"
+            )
+            return result
         result["status"] = "OK"
         return result
     finally:
@@ -653,17 +680,26 @@ def _evaluate_hardware_assumptions(
     passband: Dict[str, Any],
 ) -> Dict[str, str]:
     assumptions = dict(UNVERIFIED_HARDWARE_ASSUMPTIONS)
-    ok_rate_set = {
-        int(r["rate_hz"])
-        for r in bin_results
-        if r.get("status") == "OK" and r.get("rate_hz") is not None
-    }
+    ok_rate_set = set()
+
+    def _probe_rate_matches(probe: Mapping[str, Any], fallback_rate: Any = None) -> bool:
+        rate_val = probe.get("rate_hz", fallback_rate)
+        captured_rate = probe.get("captured_sample_rate_hz")
+        if captured_rate is not None and rate_val is not None:
+            return int(captured_rate) == int(rate_val)
+        return True
 
     def _collect_ok_probe_rate(probe: Any, fallback_rate: Any = None) -> None:
         if isinstance(probe, Mapping) and probe.get("status") == "OK":
             rate_val = probe.get("rate_hz", fallback_rate)
-            if rate_val is not None:
-                ok_rate_set.add(int(rate_val))
+            if rate_val is None:
+                return
+            if not _probe_rate_matches(probe, fallback_rate):
+                return
+            ok_rate_set.add(int(rate_val))
+
+    for r in bin_results:
+        _collect_ok_probe_rate(r)
 
     _collect_ok_probe_rate(duplex_matrix.get("sequential_half_duplex"))
     _collect_ok_probe_rate(duplex_matrix.get("concurrent_duplex"))
@@ -701,9 +737,17 @@ def _evaluate_hardware_assumptions(
 
     seq = duplex_matrix.get("sequential_half_duplex") or {}
     conc = duplex_matrix.get("concurrent_duplex") or {}
-    if conc.get("status") == "OK":
+    if (
+        conc.get("status") == "OK"
+        and conc.get("metrics") is not None
+        and _probe_rate_matches(conc)
+    ):
         assumptions["concurrent_tinyplay_capture_duplex"] = "VERIFIED_CONCURRENT_OK"
-    elif seq.get("status") == "OK" and conc.get("status") == STANDBY_UNSUPPORTED_RATE:
+    elif (
+        seq.get("status") == "OK"
+        and _probe_rate_matches(seq)
+        and conc.get("status") == STANDBY_UNSUPPORTED_RATE
+    ):
         assumptions["concurrent_tinyplay_capture_duplex"] = "FAILED_USE_HALF_DUPLEX"
 
     return assumptions
