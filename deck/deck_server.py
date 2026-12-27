@@ -2572,6 +2572,7 @@ def do_action(p, auth_token=None):
                 )
             c.execute("INSERT OR REPLACE INTO watch VALUES(?,?)", (wkey, time.time()))
             c.commit()
+        invalidate_field_cache()
         evt("CTRL", "watch " + wkey); return {"ok": True}
     if p.get("action") == "watch_del" and p.get("key"):
         raw_key = str(p["key"])
@@ -2593,6 +2594,7 @@ def do_action(p, auth_token=None):
             else:
                 c.execute("DELETE FROM watch WHERE key=? OR key=?", (wkey, raw_key))
             c.commit()
+        invalidate_field_cache()
         evt("CTRL", "unwatch " + wkey); return {"ok": True}
     if p.get("action") == "note_set" and p.get("key") is not None:
         raw_key = str(p["key"])
@@ -4078,6 +4080,7 @@ def fleet_ingest(payload, now=None, authenticated_node_id=None):
         c.close()
 
     invalidate_s2_cache()
+    invalidate_field_cache()
     counts = {tbl: len(rows) for tbl, rows in validated.items()}
     return {
         "ok": True,
@@ -4958,86 +4961,104 @@ def field_bundle():
     prev_fp = {}
     try:
         conn = s2_db()
-    except sqlite3.OperationalError:
-        return {"t0": t0, "t1": now, "mins": mins, "keys": [], "evts": [], "watch": []}
-    with contextlib.closing(conn) as c:
-        for b, mhz, ssid in c.execute("select bssid,mhz,ssid from wifi"):
-            if b and mhz:
-                b_norm = str(b).strip().lower()
-                mhz_map["w:" + b_norm] = float(mhz)
-                labels["w:" + b_norm] = ssid or b_norm
-        for k, ts, v in c.execute("select key,ts,v from rssi_hist where ts>=?", (t0,)):
-            if isinstance(k, str) and k.startswith("w:"):
-                k = "w:" + k[2:].strip().lower()
-            mi = int((ts - t0) // 60)
-            if 0 <= mi < mins:
-                d = rows.setdefault(k, {})
-                cur = d.get(mi)
-                if cur is None or v > cur:
-                    d[mi] = v
-        for ts, data in c.execute("select ts,data from cells where ts>=? order by ts", (t0,)):
-            for cell in _parse_cells_payload(data):
-                pci = cell.get("pci")
-                e = cell.get("earfcn")
-                if pci is None or e is None:
+        with contextlib.closing(conn) as c:
+            for b, mhz, ssid in c.execute("select bssid,mhz,ssid from wifi"):
+                if b and mhz:
+                    b_norm = str(b).strip().lower()
+                    mhz_map["w:" + b_norm] = float(mhz)
+                    labels["w:" + b_norm] = ssid or b_norm
+            for k, mi, v in c.execute(
+                "SELECT key, CAST((ts - ?) / 60 AS INTEGER) AS mi, MAX(v) "
+                "FROM rssi_hist "
+                "WHERE ts >= ? AND ts < ? AND v IS NOT NULL AND typeof(v) IN ('integer', 'real') "
+                "GROUP BY key, mi",
+                (t0, t0, now),
+            ):
+                if not isinstance(k, str):
                     continue
-                mhz = earfcn_mhz(e)
+                if k.startswith("w:"):
+                    k = "w:" + k[2:].strip().lower()
+                if k not in mhz_map and not k.startswith("c:"):
+                    continue
+                if v is None or isinstance(v, bool) or mi is None:
+                    continue
+                try:
+                    val = float(v)
+                    mi_i = int(mi)
+                except (TypeError, ValueError):
+                    continue
+                if not math.isfinite(val):
+                    continue
+                if 0 <= mi_i < mins:
+                    d = rows.setdefault(k, {})
+                    cur = d.get(mi_i)
+                    if cur is None or val > cur:
+                        d[mi_i] = val
+            for ts, data in c.execute("select ts,data from cells where ts>=? order by ts", (t0,)):
+                for cell in _parse_cells_payload(data):
+                    pci = cell.get("pci")
+                    e = cell.get("earfcn")
+                    if pci is None or e is None:
+                        continue
+                    mhz = earfcn_mhz(e)
+                    if mhz is None:
+                        continue
+                    k = "L:%s:%s" % (pci, e)
+                    pci_val = _parse_lte_pci(pci)
+                    ck = f"c:{pci_val}" if pci_val is not None else None
+                    if ck is not None:
+                        ck_map[k] = ck
+                    mhz_map[k] = mhz
+                    pci_mhz.setdefault(str(pci), set()).add(mhz)
+                    pci_keys.setdefault(str(pci), set()).add(k)
+                    all_lte_mhz.add(mhz)
+                    all_lte_keys.add(k)
+                    labels.setdefault(k, "PCI " + str(pci))
+                    mi = int((ts - t0) // 60)
+                    if 0 <= mi < mins:
+                        sig = _parse_lte_dbm(cell.get("rsrp"))
+                        if sig is None:
+                            sig = _parse_lte_dbm(cell.get("rssi"))
+                        if sig is None and ck is not None:
+                            hist_d = rows.get(ck)
+                            if hist_d is not None and mi in hist_d:
+                                sig = _parse_lte_dbm(hist_d[mi])
+                        d = rows.setdefault(k, {})
+                        if sig is not None:
+                            cur = d.get(mi)
+                            if cur is None or sig > cur:
+                                d[mi] = sig
+                        else:
+                            d.setdefault(mi, None)
+                    fp = mib_fp(cell.get("mib"))
+                    if fp:
+                        if k in prev_fp and prev_fp[k] != fp:
+                            evts.append({"t": ts, "mhz": mhz, "rule": "CELL_RECONFIG", "layer": "lte",
+                                         "k": k, "detail": "PCI %s EARFCN %s MIB change" % (pci, e)})
+                        prev_fp[k] = fp
+            for ts, kind, data in c.execute(
+                    "select ts,kind,data from events where ts>=? and ("
+                    "kind in ('NEW_BSSID','NEW_CELL','CELL_RECONFIG','WATCHLIST_SEEN','EVIL_TWIN') "
+                    "or kind like 'CIPHER_%') order by ts", (t0,)):
+                mhz, ekey, layer = _resolve_event_meta(kind, data, mhz_map, pci_mhz, all_lte_mhz, pci_keys, all_lte_keys)
                 if mhz is None:
                     continue
-                k = "L:%s:%s" % (pci, e)
-                pci_val = _parse_lte_pci(pci)
-                ck = f"c:{pci_val}" if pci_val is not None else None
-                if ck is not None:
-                    ck_map[k] = ck
-                mhz_map[k] = mhz
-                pci_mhz.setdefault(str(pci), set()).add(mhz)
-                pci_keys.setdefault(str(pci), set()).add(k)
-                all_lte_mhz.add(mhz)
-                all_lte_keys.add(k)
-                labels.setdefault(k, "PCI " + str(pci))
-                mi = int((ts - t0) // 60)
-                if 0 <= mi < mins:
-                    sig = _parse_lte_dbm(cell.get("rsrp"))
-                    if sig is None:
-                        sig = _parse_lte_dbm(cell.get("rssi"))
-                    if sig is None and ck is not None:
-                        hist_d = rows.get(ck)
-                        if hist_d is not None and mi in hist_d:
-                            sig = _parse_lte_dbm(hist_d[mi])
-                    d = rows.setdefault(k, {})
-                    if sig is not None:
-                        cur = d.get(mi)
-                        if cur is None or sig > cur:
-                            d[mi] = sig
-                    else:
-                        d.setdefault(mi, None)
-                fp = mib_fp(cell.get("mib"))
-                if fp:
-                    if k in prev_fp and prev_fp[k] != fp:
-                        evts.append({"t": ts, "mhz": mhz, "rule": "CELL_RECONFIG", "layer": "lte",
-                                     "k": k, "detail": "PCI %s EARFCN %s MIB change" % (pci, e)})
-                    prev_fp[k] = fp
-        for ts, kind, data in c.execute(
-                "select ts,kind,data from events where ts>=? and ("
-                "kind in ('NEW_BSSID','NEW_CELL','CELL_RECONFIG','WATCHLIST_SEEN','EVIL_TWIN') "
-                "or kind like 'CIPHER_%') order by ts", (t0,)):
-            mhz, ekey, layer = _resolve_event_meta(kind, data, mhz_map, pci_mhz, all_lte_mhz, pci_keys, all_lte_keys)
-            if mhz is None:
-                continue
-            item = {"t": ts, "mhz": mhz, "rule": kind, "layer": layer}
-            if ekey:
-                item["k"] = ekey
-            detail = _format_event_detail(kind, data)
-            if detail:
-                item["detail"] = detail
-            evts.append(item)
-        watch = []
-        seen_watch = set()
-        for r in c.execute("select key from watch"):
-            wk = _norm_watch_key(r[0])
-            if wk and wk not in seen_watch:
-                seen_watch.add(wk)
-                watch.append(wk)
+                item = {"t": ts, "mhz": mhz, "rule": kind, "layer": layer}
+                if ekey:
+                    item["k"] = ekey
+                detail = _format_event_detail(kind, data)
+                if detail:
+                    item["detail"] = detail
+                evts.append(item)
+            watch = []
+            seen_watch = set()
+            for r in c.execute("select key from watch"):
+                wk = _norm_watch_key(r[0])
+                if wk and wk not in seen_watch:
+                    seen_watch.add(wk)
+                    watch.append(wk)
+    except sqlite3.DatabaseError:
+        return {"t0": t0, "t1": now, "mins": mins, "keys": [], "evts": [], "watch": []}
     keys_out = []
     for k, d in rows.items():
         if len(d) < 3 or k not in mhz_map:
@@ -5090,6 +5111,191 @@ def field_bundle():
     return {"t0": t0, "t1": now, "mins": mins, "keys": keys_out,
             "evts": evts_out,
             "watch": watch}
+
+
+FIELD_CACHE_TTL = 15.0
+_FIELD_CACHE_LOCK = threading.Lock()
+_FIELD_CACHE = {
+    "built_at": 0.0,
+    "key": None,
+    "payload_bytes": None,
+    "etag": None,
+    "fingerprint": None,
+    "generation": 0,
+    "inflight": {},
+    "refreshing": {},
+}
+
+
+def _field_source_fingerprint(rfdb):
+    return (
+        _stat_sig(rfdb),
+        _stat_sig(f"{rfdb}-wal"),
+        _stat_sig(f"{rfdb}-shm"),
+    )
+
+
+def _field_only_self_wal_touch(fp_before, fp_after):
+    if fp_before[0] != fp_after[0]:
+        return False
+    wal_before, wal_after = fp_before[1], fp_after[1]
+    if wal_before != wal_after:
+        if not (wal_before is None and wal_after is not None and wal_after[1] == 0):
+            return False
+    return True
+
+
+def invalidate_field_cache():
+    with _FIELD_CACHE_LOCK:
+        _FIELD_CACHE["built_at"] = 0.0
+        _FIELD_CACHE["key"] = None
+        _FIELD_CACHE["payload_bytes"] = None
+        _FIELD_CACHE["etag"] = None
+        _FIELD_CACHE["fingerprint"] = None
+        _FIELD_CACHE["generation"] += 1
+        _FIELD_CACHE["inflight"].clear()
+        _FIELD_CACHE["refreshing"].clear()
+
+
+def _serialize_field_bundle(bundle):
+    payload_bytes = json.dumps(bundle, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    etag = f'"{hashlib.sha256(payload_bytes).hexdigest()}"'
+    return payload_bytes, etag
+
+
+def _build_field_snapshot():
+    return _serialize_field_bundle(field_bundle())
+
+
+def _build_field_snapshot_with_fp(cache_key):
+    fp_before = _field_source_fingerprint(cache_key)
+    payload_bytes, etag = _build_field_snapshot()
+    fp_after = _field_source_fingerprint(cache_key)
+    if _field_only_self_wal_touch(fp_before, fp_after):
+        return payload_bytes, etag, fp_after
+    return payload_bytes, etag, fp_before
+
+
+def _refresh_field_snapshot_bg(cache_key, gen, token):
+    try:
+        payload_bytes, etag, fingerprint = _build_field_snapshot_with_fp(cache_key)
+    except Exception:
+        LOGGER.exception("Background field_bundle refresh failed")
+        with _FIELD_CACHE_LOCK:
+            if _FIELD_CACHE["refreshing"].get(cache_key) is token:
+                del _FIELD_CACHE["refreshing"][cache_key]
+        return
+    with _FIELD_CACHE_LOCK:
+        if _FIELD_CACHE["refreshing"].get(cache_key) is token:
+            del _FIELD_CACHE["refreshing"][cache_key]
+        if _FIELD_CACHE["generation"] == gen and RFDB == cache_key:
+            _FIELD_CACHE["built_at"] = time.monotonic()
+            _FIELD_CACHE["key"] = cache_key
+            _FIELD_CACHE["payload_bytes"] = payload_bytes
+            _FIELD_CACHE["etag"] = etag
+            _FIELD_CACHE["fingerprint"] = fingerprint
+
+
+def get_field_snapshot():
+    cache_key = RFDB
+    flight = None
+    is_leader = False
+    stale_snapshot = None
+    need_stat_check = False
+    cached_fp = None
+    cached_gen = None
+    refresh_args = None
+
+    with _FIELD_CACHE_LOCK:
+        now_mono = time.monotonic()
+        if _FIELD_CACHE["payload_bytes"] is not None and _FIELD_CACHE["key"] == cache_key:
+            stale_snapshot = (_FIELD_CACHE["payload_bytes"], _FIELD_CACHE["etag"])
+            if (now_mono - _FIELD_CACHE["built_at"]) < FIELD_CACHE_TTL:
+                return stale_snapshot
+            if cache_key not in _FIELD_CACHE["refreshing"]:
+                token = object()
+                _FIELD_CACHE["refreshing"][cache_key] = token
+                need_stat_check = True
+                cached_fp = _FIELD_CACHE["fingerprint"]
+                cached_gen = _FIELD_CACHE["generation"]
+                refresh_args = (cache_key, cached_gen, token)
+        else:
+            flight = _FIELD_CACHE["inflight"].get(cache_key)
+            if flight is None:
+                flight = {
+                    "event": threading.Event(),
+                    "generation": _FIELD_CACHE["generation"],
+                    "result": None,
+                    "error": None,
+                }
+                _FIELD_CACHE["inflight"][cache_key] = flight
+                is_leader = True
+
+    if stale_snapshot is not None:
+        if need_stat_check:
+            spawn_refresh = False
+            try:
+                current_fp = _field_source_fingerprint(cache_key)
+                if cached_fp is not None and current_fp == cached_fp:
+                    with _FIELD_CACHE_LOCK:
+                        if _FIELD_CACHE["refreshing"].get(cache_key) is refresh_args[2]:
+                            del _FIELD_CACHE["refreshing"][cache_key]
+                        if (
+                            _FIELD_CACHE["generation"] == cached_gen
+                            and _FIELD_CACHE["key"] == cache_key
+                            and _FIELD_CACHE["fingerprint"] == current_fp
+                        ):
+                            _FIELD_CACHE["built_at"] = time.monotonic()
+                    return stale_snapshot
+                spawn_refresh = True
+            except Exception:
+                with _FIELD_CACHE_LOCK:
+                    if _FIELD_CACHE["refreshing"].get(cache_key) is refresh_args[2]:
+                        del _FIELD_CACHE["refreshing"][cache_key]
+                raise
+            if spawn_refresh:
+                try:
+                    t = threading.Thread(
+                        target=_refresh_field_snapshot_bg,
+                        args=refresh_args,
+                        daemon=True,
+                        name="field-snapshot-refresh",
+                    )
+                    t.start()
+                except Exception:
+                    with _FIELD_CACHE_LOCK:
+                        if _FIELD_CACHE["refreshing"].get(cache_key) is refresh_args[2]:
+                            del _FIELD_CACHE["refreshing"][cache_key]
+        return stale_snapshot
+
+    if not is_leader:
+        flight["event"].wait()
+        if flight["error"] is not None:
+            raise flight["error"]
+        return flight["result"]
+
+    try:
+        payload_bytes, etag, fingerprint = _build_field_snapshot_with_fp(cache_key)
+        result = (payload_bytes, etag)
+        flight["result"] = result
+        with _FIELD_CACHE_LOCK:
+            if _FIELD_CACHE["generation"] == flight["generation"] and RFDB == cache_key:
+                _FIELD_CACHE["built_at"] = time.monotonic()
+                _FIELD_CACHE["key"] = cache_key
+                _FIELD_CACHE["payload_bytes"] = payload_bytes
+                _FIELD_CACHE["etag"] = etag
+                _FIELD_CACHE["fingerprint"] = fingerprint
+            if _FIELD_CACHE["inflight"].get(cache_key) is flight:
+                del _FIELD_CACHE["inflight"][cache_key]
+        return result
+    except BaseException as exc:
+        flight["error"] = exc
+        with _FIELD_CACHE_LOCK:
+            if _FIELD_CACHE["inflight"].get(cache_key) is flight:
+                del _FIELD_CACHE["inflight"][cache_key]
+        raise
+    finally:
+        flight["event"].set()
 
 class H(BaseHTTPRequestHandler):
     timeout = DEFAULT_REQUEST_TIMEOUT
@@ -5959,7 +6165,12 @@ class H(BaseHTTPRequestHandler):
                 self._send_json_error(500, "internal server error")
         elif path_only == "/api/field":
             try:
-                self._send(200, json.dumps(field_bundle()))
+                payload_bytes, etag = get_field_snapshot()
+                inm = self.headers.get("If-None-Match")
+                if _etag_matches(inm, etag):
+                    self._send(304, b"", "application/json", extra_headers={"ETag": etag})
+                    return
+                self._send(200, payload_bytes, "application/json", extra_headers={"ETag": etag})
             except Exception:
                 LOGGER.exception("API error on %s", path_only)
                 self._send_json_error(500, "internal server error")
