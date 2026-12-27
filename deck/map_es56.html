@@ -20,8 +20,8 @@
   #deckAuthInput{border:1px solid #627394;border-color:var(--ui-border-default,#627394)}
   #deckAuthInput:hover{border-color:#8aa0c8;border-color:var(--ui-border-hover,#8aa0c8)}
   #deckAuthBtn{border:1px solid #2dccd3;border-color:var(--ui-border-active,#2dccd3)}
-  .amap button:focus,.amap input:focus,.amap select:focus,.amap textarea:focus,.amap .hermes:focus,.amap .bar:focus,.amap .swatch:focus,.amap .achip:focus,#tray:focus,#deckAuthInput:focus,#deckAuthBtn:focus{outline:2px solid #2dccd3;outline-color:var(--ui-border-active,#2dccd3);outline-offset:2px}
-  #tray:focus{outline-offset:-2px}
+  .amap button:focus,.amap input:focus,.amap select:focus,.amap textarea:focus,.amap .hermes:focus,.amap .bar:focus,.amap .swatch:focus,.amap .achip:focus,#tray:focus,.amap #hint:focus,#deckAuthInput:focus,#deckAuthBtn:focus{outline:2px solid #2dccd3;outline-color:var(--ui-border-active,#2dccd3);outline-offset:2px}
+  #tray:focus,.amap #hint:focus{outline-offset:-2px}
   .amap input:focus,.amap select:focus,.amap textarea:focus,.amap .item input:focus,.amap dialog input:focus,.amap dialog select:focus,.amap dialog textarea:focus,#deckAuthInput:focus{border-color:#2dccd3;border-color:var(--ui-border-active,#2dccd3)}
   .amap button.solid:focus,#deckAuthBtn:focus{box-shadow:0 0 0 2px #05070B}
 </style>
@@ -151,10 +151,10 @@ if (typeof Blob !== "undefined" && !Blob.prototype.text) {
     ov.style.cssText = "position:fixed;top:0;right:0;bottom:0;left:0;z-index:99999;background:rgba(5,7,11,0.92);display:flex;align-items:center;justify-content:center;font-family:monospace;color:#e8ecf4";
     ov.innerHTML =
       '<div class="deck-auth-card" style="width:420px;max-width:92vw;box-sizing:border-box;background:#080c17;padding:24px">' +
-        '<div style="color:#2dccd3;font-size:12px;font-weight:700;letter-spacing:1.4px;margin-bottom:8px">GHOST DECK // MAP AUTH REQUIRED</div>' +
-        '<div style="color:#98a2b6;font-size:12px;margin-bottom:14px">Enter bearer token from /root/deck/deck_token</div>' +
-        '<input id="deckAuthInput" type="password" autocomplete="off" placeholder="Bearer token" style="width:100%;box-sizing:border-box;padding:10px;background:#05080f;color:#ffffff;font-family:inherit;font-size:13px;margin-bottom:10px">' +
-        '<div id="deckAuthErr" style="color:#e2554f;font-size:12px;min-height:18px;margin-bottom:10px"></div>' +
+        '<div style="color:#2dccd3;font-size:0.75rem;font-weight:700;letter-spacing:1.4px;margin-bottom:8px">GHOST DECK // MAP AUTH REQUIRED</div>' +
+        '<div style="color:#98a2b6;font-size:0.75rem;margin-bottom:14px">Enter bearer token from /root/deck/deck_token</div>' +
+        '<input id="deckAuthInput" type="password" autocomplete="off" placeholder="Bearer token" style="width:100%;box-sizing:border-box;padding:10px;background:#05080f;color:#ffffff;font-family:inherit;font-size:0.8125rem;margin-bottom:10px">' +
+        '<div id="deckAuthErr" style="color:#e2554f;font-size:0.75rem;min-height:18px;margin-bottom:10px"></div>' +
         '<button id="deckAuthBtn" type="button" style="width:100%;box-sizing:border-box;padding:10px;background:#2dccd3;color:#000000;font-family:inherit;font-weight:700;letter-spacing:1px;cursor:pointer">AUTHENTICATE</button>' +
       '</div>';
     document.body.appendChild(ov);
@@ -302,7 +302,7 @@ if (typeof Blob !== "undefined" && !Blob.prototype.text) {
     })
     .catch(function (e) {
       var d = document.createElement("div");
-      d.style.cssText = "position:fixed;left:12px;bottom:12px;color:#E2554F;font:13px/1.5 monospace";
+      d.style.cssText = "position:fixed;left:12px;bottom:12px;color:#E2554F;font:0.8125rem/1.5 monospace";
       d.textContent = "apartment-map es56 load failed: " + e;
       document.body.appendChild(d);
     });

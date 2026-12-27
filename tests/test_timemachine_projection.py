@@ -172,7 +172,8 @@ class TestTimeMachineProjection(unittest.TestCase):
         ago_block = _extract_js_block(html, "function fmtDur(", "var TSChart=(function(){")
         hud_block = _extract_js_block(html, "function updateCbRow(", "function shortSt(")
         occ_block = _extract_js_block(html, "var _hudOccSlots=null;", "var cbEl=$(\"cb\");")
-        combined = "\n".join([ago_block, tm_block, hud_block, spark_block, timeline_block, occ_block])
+        tabs_block = _extract_js_block(html, "function renderWifi(){", "function renderFx(){")
+        combined = "\n".join([ago_block, tm_block, hud_block, spark_block, timeline_block, occ_block, tabs_block])
         forbidden_patterns = [
             (r"\blet\s+", "ES6 let"),
             (r"\bconst\s+", "ES6 const"),
@@ -183,6 +184,7 @@ class TestTimeMachineProjection(unittest.TestCase):
             (r"\bawait\s+", "ES2017 await"),
             (r"\?\.", "ES2020 optional chaining"),
             (r"\?\?", "ES2020 nullish coalescing"),
+            (r"Number\.isFinite", "ES6 Number.isFinite"),
         ]
         for pat, desc in forbidden_patterns:
             self.assertIsNone(
@@ -692,7 +694,7 @@ class TestTimeMachineProjection(unittest.TestCase):
 
   var replayT = nowS - 3600 * 6;
   var wifiSampleT = replayT - 45;
-  var lteSampleT = replayT + 120;
+  var lteSampleT = replayT - 120;
   var liveCons = [
     { key: "W:11:22:33:44:55:66", skey: "w:11:22:33:44:55:66", first: nowS - 250000, last: nowS - 30, sig: -55 },
     { key: "L:42:66786", skey: "c:42", first: nowS - 14400, last: nowS - 15, sig: -88 }
@@ -749,10 +751,65 @@ class TestTimeMachineProjection(unittest.TestCase):
         self.assertEqual(res["replayedLasts"], res["expectedLasts"])
         for got, exp in zip(res["rectXs"], res["expectedRectXs"]):
             self.assertAlmostEqual(got, exp, places=2)
-        self.assertEqual(res["rectStyles"], ["#2dccd3", "rgba(45,204,211,0.28)"])
+        self.assertEqual(res["rectStyles"], ["#2dccd3", "#2dccd3"])
         self.assertTrue(res["liveUnmutated"])
         self.assertTrue(res["fallbackSameRef"])
         self.assertEqual(res["fallbackRectCount"], 2)
+
+    def test_tmCons_enforces_causal_timestamp_bounds(self):
+        script = _build_harness_prefix() + """
+(function() {
+  var nowS = NOW / 1000;
+  var replayT = nowS - 3600 * 3;
+  var liveCons = [
+    { key: "W:future-only-1", skey: "w:future-only-1", first: replayT + 1, last: nowS - 10, sig: -48 },
+    { key: "W:future-only-120", skey: "w:future-only-120", first: replayT + 120, last: nowS - 10, sig: -50 },
+    { key: "W:stale-301", skey: "w:stale-301", first: replayT - 600, last: nowS - 10, sig: -82 },
+    { key: "W:exact-t", skey: "w:exact-t", first: replayT - 600, last: nowS - 10, sig: -55 },
+    { key: "W:exact-300", skey: "w:exact-300", first: replayT - 600, last: nowS - 10, sig: -79 },
+    { key: "W:dual-sided", skey: "w:dual-sided", first: replayT - 600, last: nowS - 10, sig: -44 },
+    { key: "W:malformed-mixed", skey: "w:malformed-mixed", first: replayT - 600, last: nowS - 10, sig: -60 },
+    { key: "W:malformed-only", skey: "w:malformed-only", first: replayT - 600, last: nowS - 10, sig: -60 }
+  ];
+  TM.on = true;
+  TM.t = replayT;
+  TM_HISTS = {
+    "w:future-only-1": [[replayT + 1, -48], [replayT + 60, -49]],
+    "w:future-only-120": [[replayT + 120, -50]],
+    "w:stale-301": [[replayT - 301, -82]],
+    "w:exact-t": [[replayT - 120, -61], [replayT, -52], [replayT + 1, -40]],
+    "w:exact-300": [[replayT - 301, -85], [replayT - 300, -78], [replayT + 10, -42]],
+    "w:dual-sided": [[replayT - 200, -71], [replayT + 5, -45]],
+    "w:malformed-mixed": [null, [], [NaN, -60], [Infinity, -60], ["bad", -60], [replayT - 50, -66], [replayT + 1, -40]],
+    "w:malformed-only": [null, [], [NaN, -60], [Infinity, -60], [-Infinity, -60], ["123", -60]]
+  };
+
+  var replayed = tmCons(liveCons);
+
+  TM.on = false;
+  var liveResult = tmCons(liveCons);
+
+  console.log(JSON.stringify({
+    replayT: replayT,
+    replayed: replayed.map(function(c) {
+      return { key: c.key, last: c.last, sig: c.sig, age: c._age };
+    }),
+    liveSameRef: liveResult === liveCons
+  }));
+})();
+"""
+        res = _run_node(script)
+        replay_t = res["replayT"]
+        self.assertEqual(
+            res["replayed"],
+            [
+                {"key": "W:exact-t", "last": replay_t, "sig": -52, "age": 0},
+                {"key": "W:malformed-mixed", "last": replay_t - 50, "sig": -66, "age": 50},
+                {"key": "W:dual-sided", "last": replay_t - 200, "sig": -71, "age": 200},
+                {"key": "W:exact-300", "last": replay_t - 300, "sig": -78, "age": 300},
+            ],
+        )
+        self.assertTrue(res["liveSameRef"])
 
     def test_timeline_filters_and_bounds_cellcounts_at_hour_boundaries(self):
         script = _build_harness_prefix() + """
@@ -1296,6 +1353,562 @@ function renderActiveView() {{ if (VIEW === "hud" && DIRTY.hud) {{ DIRTY.hud = f
         self.assertIn("-120m", res["noDataTexts"][0])
         self.assertEqual(res["livePhyCount"], 1)
         self.assertTrue(any("RECENT 6 SAMPLES" in t for t in res["liveAxisTexts"]))
+
+    def test_live_alerts_and_status_pill_decoupled_from_tm_replay(self):
+        html = _read_index_html()
+        ago_block = _extract_js_block(html, "function fmtDur(", "var TSChart=(function(){")
+        norm_block = _extract_js_block(html, "function bandOf(", "var TM_HISTS=null;")
+        tm_block = _extract_js_block(html, "var TM_HISTS=null;", "var DIRTY={hud:true")
+        render_block = _extract_js_block(html, "function renderHud(){", "function shortSt(")
+        rtone_block = _extract_js_block(html, "var RTONE={", "function sfx(kind){")
+        alert_sound_block = _extract_js_block(html, "function alertSound(alerts){", "function openDrawer(")
+        script = f"""
+var FIXED_NOW_MS = 1766000000000;
+Date.now = function() {{ return FIXED_NOW_MS; }};
+var NOW = FIXED_NOW_MS;
+var t0 = 0;
+var VIEW = "hud";
+var DIRTY = {{ hud: true, wifi: true, lte: true, alr: true, fx: true }};
+var IS_CACHED = false, CACHE_TS = 0, lastMsg = FIXED_NOW_MS;
+var HISTS = {{}}, HISTS_REV = 0, HIST = null, hist = [], seen = {{}}, OCC = {{}}, PRES = 0, INS = null, WATCH = {{}};
+var ALKNOWN = {{}}, SND = true;
+var document = {{ hidden: false }};
+var pulseCalls = [], chirpCalls = [], sfxCalls = [], lastPTiles = null;
+var window = {{
+  _opPulse: function(v) {{ pulseCalls.push(v); }}
+}};
+var domNodes = {{}};
+function $(id) {{
+  if (!domNodes[id]) {{
+    domNodes[id] = {{ id: id, style: {{}}, textContent: "", value: 0, className: "", setAttribute: function() {{}} }};
+  }}
+  return domNodes[id];
+}}
+function fetch() {{ return Promise.resolve({{ ok: true, json: function() {{ return Promise.resolve({{}}); }} }}); }}
+function shortSt(x) {{ return String(x || "-"); }}
+function updateHudRibbon() {{}}
+function renderFoot() {{}}
+function reconcileCb() {{}}
+function occStrip() {{}}
+function reconcileAlrBox() {{}}
+function updateHudPTiles(pv) {{ lastPTiles = pv; }}
+function spark() {{}}
+function timeline() {{}}
+function updateHudScope() {{}}
+function chirp(n, f, dur) {{ chirpCalls.push([n, f, dur]); }}
+function sfx(kind) {{ sfxCalls.push(kind); }}
+function renderActiveView() {{ if (VIEW === "hud" && DIRTY.hud) {{ DIRTY.hud = false; renderHud(); }} }}
+{ago_block}
+{norm_block}
+{tm_block}
+{render_block}
+{rtone_block}
+{alert_sound_block}
+(function() {{
+  var nowS = FIXED_NOW_MS / 1000;
+  var replayT = nowS - 6 * 3600; // -6h
+
+  // 1. Live alert arrives during -6h replay (with a sparse null entry in allAlerts)
+  M = {{
+    state: {{ lte: "LIVE", wifi: "SCANNING", lte_diag_bytes: 10240, lte_cells: [] }},
+    wifi: [],
+    watchdog: {{
+      alerts: [
+        null,
+        {{ ts: new Date((nowS - 10) * 1000).toISOString(), rule: "EVIL_TWIN", sev: "HIGH" }},
+        {{ ts: new Date((nowS - 5) * 1000).toISOString(), rule: "CUSTOM_INFO", sev: "INFO" }}
+      ]
+    }},
+    phy: {{ last_rssi: -70, vals: [-70] }},
+    ring: []
+  }};
+  TM_HISTS = {{}};
+  TM.on = true;
+  TM.t = replayT;
+  TM.deep = true;
+  render();
+
+  var liveDuringReplay = {{
+    sub: $("sub").textContent,
+    light: $("light").className,
+    chirpCalls: chirpCalls.slice(),
+    sfxCalls: sfxCalls.slice(),
+    pulseCalls: pulseCalls.slice(),
+    alertsTile: lastPTiles[4]
+  }};
+
+  // Returning to LIVE after 160s must NOT re-fire already-sounded live alerts
+  FIXED_NOW_MS += 160000;
+  lastMsg = FIXED_NOW_MS;
+  tmLive();
+  var afterTmLive = {{
+    chirpCount: chirpCalls.length,
+    sfxCount: sfxCalls.length,
+    pulseCount: pulseCalls.length,
+    sub: $("sub").textContent,
+    light: $("light").className
+  }};
+
+  // 2. 6-hour-old historical alert during -6h replay must NOT set #sub to ALERT ACTIVE
+  //    or fire audio/pulse, while replay HUD ALERTS KPI tile remains "hot"
+  FIXED_NOW_MS = 1766000000000;
+  lastMsg = FIXED_NOW_MS;
+  nowS = FIXED_NOW_MS / 1000;
+  replayT = nowS - 6 * 3600;
+  ALKNOWN = {{}};
+  chirpCalls = []; sfxCalls = []; pulseCalls = [];
+  M = {{
+    state: {{ lte: "LIVE", wifi: "SCANNING", lte_diag_bytes: 10240, lte_cells: [] }},
+    wifi: [],
+    watchdog: {{
+      alerts: [
+        {{ ts: new Date((replayT - 60) * 1000).toISOString(), rule: "EVIL_TWIN", sev: "HIGH" }}
+      ]
+    }},
+    phy: {{ last_rssi: -70, vals: [-70] }},
+    ring: []
+  }};
+  TM.on = true;
+  TM.t = replayT;
+  render();
+  var oldReplayAlert = {{
+    sub: $("sub").textContent,
+    light: $("light").className,
+    chirpCount: chirpCalls.length,
+    sfxCount: sfxCalls.length,
+    pulseCount: pulseCalls.length,
+    alertsTile: lastPTiles[4]
+  }};
+
+  // 3. #sub reflects live allCons.length ("CONTACTS LIVE") even when replay cons.length is 0
+  M = {{
+    state: {{ lte: "LIVE", wifi: "SCANNING", lte_diag_bytes: 10240, lte_cells: [] }},
+    wifi: [
+      {{ bssid: "aa:bb:cc:00:00:99", ssid: "LIVE_AP", mhz: 2437, chan: 6, rssi: -55, first: nowS - 120, last: nowS - 5 }}
+    ],
+    watchdog: {{ alerts: [] }},
+    phy: {{ last_rssi: -70, vals: [-70] }},
+    ring: []
+  }};
+  TM.on = true;
+  TM.t = replayT;
+  render();
+  var liveConsDuringEmptyReplay = {{
+    sub: $("sub").textContent,
+    light: $("light").className,
+    emittersTile: lastPTiles[3]
+  }};
+
+  // 4. LINK DOWN (staleSec > 20) and IS_CACHED keep priority over liveFreshAl > 0
+  M.watchdog.alerts = [{{ ts: new Date((nowS - 10) * 1000).toISOString(), rule: "EVIL_TWIN", sev: "HIGH" }}];
+  lastMsg = FIXED_NOW_MS - 30000;
+  render();
+  var linkDownPriority = {{ sub: $("sub").textContent, light: $("light").className }};
+
+  IS_CACHED = true;
+  CACHE_TS = FIXED_NOW_MS - 5000;
+  render();
+  var cachedPriority = {{ sub: $("sub").textContent, light: $("light").className }};
+
+  console.log(JSON.stringify({{
+    liveDuringReplay: liveDuringReplay,
+    afterTmLive: afterTmLive,
+    oldReplayAlert: oldReplayAlert,
+    liveConsDuringEmptyReplay: liveConsDuringEmptyReplay,
+    linkDownPriority: linkDownPriority,
+    cachedPriority: cachedPriority
+  }}));
+}})();
+"""
+        res = _run_node(script)
+
+        # 1. Live alert fires audio, _opPulse(1.0), and ALERT ACTIVE during replay
+        ldr = res["liveDuringReplay"]
+        self.assertTrue(ldr["sub"].startswith("ALERT ACTIVE"))
+        self.assertEqual(ldr["light"], "alert")
+        self.assertEqual(ldr["chirpCalls"], [[3, 1180, 0.13]])
+        self.assertEqual(ldr["sfxCalls"], ["alert"])
+        self.assertEqual(ldr["pulseCalls"], [1.0, 1.0])
+        self.assertEqual(ldr["alertsTile"], ["ALERTS", 0, ""])
+
+        # Does not re-fire on tmLive()
+        atl = res["afterTmLive"]
+        self.assertEqual(atl["chirpCount"], 1)
+        self.assertEqual(atl["sfxCount"], 1)
+        self.assertEqual(atl["pulseCount"], 2)
+        self.assertTrue(atl["sub"].startswith("ALERT ACTIVE"))
+        self.assertEqual(atl["light"], "alert")
+
+        # 2. 6h-old replay alert does not trigger ALERT ACTIVE or sound, but replay HUD tile is hot
+        ora = res["oldReplayAlert"]
+        self.assertTrue(ora["sub"].startswith("MONITORING"))
+        self.assertEqual(ora["light"], "")
+        self.assertEqual(ora["chirpCount"], 0)
+        self.assertEqual(ora["sfxCount"], 0)
+        self.assertEqual(ora["pulseCount"], 0)
+        self.assertEqual(ora["alertsTile"], ["ALERTS", 1, "hot"])
+
+        # 3. #sub reflects allCons.length ("CONTACTS LIVE") even when replay cons.length is 0
+        lc = res["liveConsDuringEmptyReplay"]
+        self.assertTrue(lc["sub"].startswith("CONTACTS LIVE"))
+        self.assertEqual(lc["light"], "")
+        self.assertEqual(lc["emittersTile"], ["EMITTERS", 0, ""])
+
+        # 4. LINK DOWN and IS_CACHED keep priority over liveFreshAl > 0
+        self.assertTrue(res["linkDownPriority"]["sub"].startswith("LINK DOWN"))
+        self.assertEqual(res["linkDownPriority"]["light"], "alert")
+        self.assertTrue(res["cachedPriority"]["sub"].startswith("CACHED "))
+        self.assertEqual(res["cachedPriority"]["light"], "")
+
+    def test_render_wifi_replay_projection_and_live_mode(self):
+        html = _read_index_html()
+        ago_block = _extract_js_block(html, "function fmtDur(", "var TSChart=(function(){")
+        norm_block = _extract_js_block(html, "function bandOf(", "var TM_HISTS=null;")
+        tm_block = _extract_js_block(html, "var TM_HISTS=null;", "var DIRTY={hud:true")
+        st_block = _extract_js_block(html, "function shortSt(", "function spark(){")
+        wifi_block = _extract_js_block(html, "function renderWifi(){", "function renderLte(){")
+        script = f"""
+var FIXED_NOW_MS = 1766000000000;
+Date.now = function() {{ return FIXED_NOW_MS; }};
+var NOW = FIXED_NOW_MS;
+var VIEW = "wifi";
+var HISTS = {{}}, HISTS_REV = 0, HIST = null, hist = [], seen = {{}};
+function esc(s) {{ return String(s == null ? "" : s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;"); }}
+var headerNode = {{ textContent: "" }};
+var document = {{
+  querySelector: function(sel) {{ return sel === "#v-wifi > .h2 .r" ? headerNode : null; }}
+}};
+var domNodes = {{}};
+function $(id) {{
+  if (!domNodes[id]) {{
+    domNodes[id] = {{ id: id, style: {{}}, textContent: "", innerHTML: "", value: 0, setAttribute: function() {{}} }};
+  }}
+  return domNodes[id];
+}}
+{ago_block}
+{norm_block}
+{tm_block}
+{st_block}
+{wifi_block}
+(function() {{
+  var nowS = FIXED_NOW_MS / 1000;
+  var replayT = nowS - 7200; // -2h
+
+  M = {{
+    state: {{ wifi_src: "wpa_ctrl", ble: "STANDBY", gnss: "STANDBY", rtl_sdr: "STANDBY" }},
+    wifi: [
+      {{ bssid: "aa:bb:cc:00:00:01", ssid: "CORP_5G", mhz: 5180, chan: 36, rssi: -48, cipher: "WPA2", first: replayT - 600, last: nowS - 5 }},
+      {{ bssid: "aa:bb:cc:00:00:02", ssid: "FUTURE_ONLY", mhz: 2437, chan: 6, rssi: -52, cipher: "WPA3", first: replayT + 1800, last: nowS - 10 }}
+    ]
+  }};
+  TM_HISTS = {{
+    "w:aa:bb:cc:00:00:01": [[replayT - 30, -71], [nowS - 5, -48]],
+    "w:aa:bb:cc:00:00:02": [[replayT + 1800, -52]]
+  }};
+
+  // 1. Replay mode with 1 projected BSS
+  TM.on = true;
+  TM.t = replayT;
+  _renderCons = tmCons(normContacts());
+  renderWifi();
+  var replayState = {{
+    header: headerNode.textContent,
+    sensorCards: $("sensorCards").innerHTML,
+    rows: $("wifiRows").innerHTML
+  }};
+
+  // 2. Replay mode with empty projected contacts
+  _renderCons = [];
+  renderWifi();
+  var emptyReplayState = {{
+    header: headerNode.textContent,
+    rows: $("wifiRows").innerHTML
+  }};
+
+  // 3. Live mode
+  TM.on = false;
+  TM.t = 0;
+  _renderCons = normContacts();
+  renderWifi();
+  var liveState = {{
+    header: headerNode.textContent,
+    sensorCards: $("sensorCards").innerHTML,
+    rows: $("wifiRows").innerHTML
+  }};
+
+  console.log(JSON.stringify({{
+    replayState: replayState,
+    emptyReplayState: emptyReplayState,
+    liveState: liveState
+  }}));
+}})();
+"""
+        res = _run_node(script)
+        rp = res["replayState"]
+        self.assertIn("1 BSS observed", rp["header"])
+        self.assertIn("REPLAY", rp["header"])
+        self.assertIn("live-only", rp["sensorCards"])
+        self.assertIn("aa:bb:cc:00:00:01", rp["rows"])
+        self.assertIn("CORP_5G", rp["rows"])
+        self.assertIn("5.18 GHz ch36", rp["rows"])
+        self.assertIn("-71 dBm", rp["rows"])
+        self.assertIn("WPA2", rp["rows"])
+        self.assertNotIn("-48 dBm", rp["rows"])
+        self.assertNotIn("FUTURE_ONLY", rp["rows"])
+        # Ages anchored to TM.t: first = replayT - 600 -> 10m, last = replayT - 30 -> 30s
+        self.assertIn('<div class="ro">10m</div>', rp["rows"])
+        self.assertIn('<div class="rc">30s</div>', rp["rows"])
+
+        er = res["emptyReplayState"]
+        self.assertIn("0 BSS observed", er["header"])
+        self.assertIn("NO REPLAY BSS OBSERVED", er["rows"])
+
+        lv = res["liveState"]
+        self.assertEqual(lv["header"], "wpa_ctrl - 2 BSS observed")
+        self.assertNotIn("live-only", lv["sensorCards"])
+        self.assertIn("CORP_5G", lv["rows"])
+        self.assertIn("FUTURE_ONLY", lv["rows"])
+        self.assertIn("-48 dBm", lv["rows"])
+        self.assertIn('<div class="rc">5s</div>', lv["rows"])
+
+    def test_render_lte_replay_projection_masking_and_phybig(self):
+        html = _read_index_html()
+        ts_block = _extract_js_block(html, "var TSChart=(function(){", "function fit(){}")
+        norm_block = _extract_js_block(html, "function bandOf(", "var TM_HISTS=null;")
+        tm_block = _extract_js_block(html, "var TM_HISTS=null;", "var DIRTY={hud:true")
+        lte_block = _extract_js_block(html, "function renderLte(){", "function renderAlerts(){")
+        script = f"""
+var FIXED_NOW_MS = 1766000000000;
+Date.now = function() {{ return FIXED_NOW_MS; }};
+var NOW = FIXED_NOW_MS;
+var VIEW = "lte";
+var HISTS = {{}}, HISTS_REV = 0, HIST = null, hist = [], seen = {{}};
+function esc(s) {{ return String(s == null ? "" : s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;"); }}
+var phyOps = [];
+var phyCtx = {{
+  fillStyle: "", strokeStyle: "", lineWidth: 1, font: "", _path: [],
+  fillRect: function(x,y,w,h) {{ phyOps.push({{op:"fillRect", fillStyle:this.fillStyle, x:x, y:y, w:w, h:h}}); }},
+  fillText: function(t,x,y) {{ phyOps.push({{op:"fillText", fillStyle:this.fillStyle, txt:String(t), x:x, y:y}}); }},
+  measureText: function(t) {{ return {{ width: String(t).length * 6 }}; }},
+  beginPath: function() {{ this._path = []; }},
+  moveTo: function(x,y) {{ this._path.push(["M", x, y]); }},
+  lineTo: function(x,y) {{ this._path.push(["L", x, y]); }},
+  stroke: function() {{ phyOps.push({{op:"stroke", strokeStyle:this.strokeStyle, lineWidth:this.lineWidth, path:this._path.slice()}}); }}
+}};
+var domNodes = {{}};
+function $(id) {{
+  if (!domNodes[id]) {{
+    domNodes[id] = {{
+      id: id, width: 820, height: 230, style: {{}}, textContent: "", innerHTML: "", value: 0,
+      setAttribute: function() {{}},
+      getContext: function() {{ return phyCtx; }}
+    }};
+  }}
+  return domNodes[id];
+}}
+{ts_block}
+{norm_block}
+{tm_block}
+{lte_block}
+(function() {{
+  var nowS = FIXED_NOW_MS / 1000;
+  var replayT = nowS - 7200; // -2h
+
+  M = {{
+    state: {{
+      lte_cells: [
+        {{ pci: 101, earfcn: 5110, rsrp: -72, tac: 42, src: "diag", t: nowS - 5 }},
+        {{ pci: 202, earfcn: 5230, rsrp: -81, tac: 99, src: "diag", t: nowS - 3 }}
+      ],
+      rrc_logs_total: 123,
+      mib_obs: 45,
+      paging_win: 9,
+      lte_diag_bytes: 51200,
+      lte_sim: "NO_SIM",
+      bridge_clients: 2
+    }},
+    ring: [{{ name: "diag_001.qmdl", size: 2097152 }}],
+    phy: {{ last_rssi: -60, vals: [-60, -61, -62, -63, -64] }}
+  }};
+  TM_HISTS = {{
+    "c:101": [[replayT - 45, -94], [nowS - 5, -72]],
+    "c:202": [[replayT + 1800, -81]]
+  }};
+  HIST = {{
+    phy: [
+      [replayT - 1800, -96],
+      [replayT - 900, -92],
+      [replayT - 30, -90],
+      [replayT + 1800, -61],
+      [nowS - 10, -60]
+    ]
+  }};
+
+  // 1. Replay mode with >=2 PHY samples <= TM.t
+  TM.on = true;
+  TM.t = replayT;
+  _renderCons = tmCons(normContacts());
+  phyOps.length = 0;
+  renderLte();
+  var replayState = {{
+    lteCells: $("lteCells").innerHTML,
+    ringCount: $("ringCount").textContent,
+    ringList: $("ringList").innerHTML,
+    decStats: $("decStats").innerHTML,
+    origCellRsrp: M.state.lte_cells[0].rsrp,
+    phyStrokes: phyOps.filter(function(o) {{ return o.op === "stroke" && o.strokeStyle === "#0a8a8e"; }}).map(function(o) {{ return o.path.length; }}),
+    xLabels: phyOps.filter(function(o) {{ return o.op === "fillText" && o.y >= 220; }}).map(function(o) {{ return o.txt; }})
+  }};
+
+  // 2. Replay mode with <2 PHY samples <= TM.t and no replayed cells
+  HIST = {{ phy: [[replayT - 30, -90], [replayT + 600, -65]] }};
+  _renderCons = [];
+  phyOps.length = 0;
+  renderLte();
+  var noDataReplay = {{
+    lteCells: $("lteCells").innerHTML,
+    phyStrokes: phyOps.filter(function(o) {{ return o.op === "stroke" && o.strokeStyle === "#0a8a8e"; }}).length,
+    noDataTexts: phyOps.filter(function(o) {{ return o.op === "fillText" && o.txt.indexOf("NO REPLAY PHY DATA") >= 0; }}).map(function(o) {{ return o.txt; }})
+  }};
+
+  // 3. Live mode restores live cells, ring, decStats, and M.phy.vals (LIVE)
+  TM.on = false;
+  TM.t = 0;
+  _renderCons = normContacts();
+  phyOps.length = 0;
+  renderLte();
+  var liveState = {{
+    lteCells: $("lteCells").innerHTML,
+    ringCount: $("ringCount").textContent,
+    ringList: $("ringList").innerHTML,
+    decStats: $("decStats").innerHTML,
+    xLabels: phyOps.filter(function(o) {{ return o.op === "fillText" && o.y >= 220; }}).map(function(o) {{ return o.txt; }})
+  }};
+
+  console.log(JSON.stringify({{
+    replayState: replayState,
+    noDataReplay: noDataReplay,
+    liveState: liveState
+  }}));
+}})();
+"""
+        res = _run_node(script)
+        rp = res["replayState"]
+        self.assertIn("PCI 101", rp["lteCells"])
+        self.assertIn("-94 dBm", rp["lteCells"])
+        self.assertNotIn("-72 dBm", rp["lteCells"])
+        self.assertNotIn("PCI 202", rp["lteCells"])
+        # Must not mutate M.state.lte_cells in place
+        self.assertEqual(rp["origCellRsrp"], -72)
+        self.assertEqual(rp["ringCount"], "- (live-only)")
+        self.assertIn("live-only", rp["ringList"])
+        self.assertNotIn("diag_001.qmdl", rp["ringList"])
+        self.assertIn("live-only", rp["decStats"])
+        self.assertNotIn("123", rp["decStats"])
+        self.assertNotIn("50 KB", rp["decStats"])
+        # Exactly 3 points <= replayT plotted (future 2 points excluded)
+        self.assertEqual(rp["phyStrokes"], [3])
+        # Ticks anchored to TM.t (not live M.phy.vals RECENT ... LIVE, and right edge near NOW)
+        self.assertTrue(any(t == "NOW" for t in rp["xLabels"]))
+        self.assertFalse(any("LIVE" in t for t in rp["xLabels"]))
+
+        nd = res["noDataReplay"]
+        self.assertIn("NO REPLAY CELLS", nd["lteCells"])
+        self.assertEqual(nd["phyStrokes"], 0)
+        self.assertEqual(nd["noDataTexts"], ["NO REPLAY PHY DATA"])
+
+        lv = res["liveState"]
+        self.assertIn("PCI 101", lv["lteCells"])
+        self.assertIn("-72 dBm", lv["lteCells"])
+        self.assertIn("PCI 202", lv["lteCells"])
+        self.assertEqual(lv["ringCount"], "1 files")
+        self.assertIn("diag_001.qmdl", lv["ringList"])
+        self.assertIn("123", lv["decStats"])
+        self.assertIn("50 KB", lv["decStats"])
+        self.assertNotIn("live-only", lv["decStats"])
+        self.assertTrue(any("RECENT 5 SAMPLES (LIVE)" in t for t in lv["xLabels"]))
+
+    def test_render_alerts_replay_filtering_and_ha_live_only(self):
+        html = _read_index_html()
+        ago_block = _extract_js_block(html, "function fmtDur(", "var TSChart=(function(){")
+        tm_block = _extract_js_block(html, "var TM_HISTS=null;", "var DIRTY={hud:true")
+        alr_block = _extract_js_block(html, "function renderAlerts(){", "function renderFx(){")
+        script = f"""
+var FIXED_NOW_MS = 1766000000000;
+Date.now = function() {{ return FIXED_NOW_MS; }};
+var NOW = FIXED_NOW_MS;
+var VIEW = "alr";
+var HISTS = {{}}, HISTS_REV = 0, HIST = null, hist = [], seen = {{}};
+function esc(s) {{ return String(s == null ? "" : s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;"); }}
+var domNodes = {{}};
+function $(id) {{
+  if (!domNodes[id]) {{
+    domNodes[id] = {{ id: id, style: {{}}, textContent: "", innerHTML: "", value: 0, setAttribute: function() {{}} }};
+  }}
+  return domNodes[id];
+}}
+{ago_block}
+{tm_block}
+{alr_block}
+(function() {{
+  var nowS = FIXED_NOW_MS / 1000;
+  var replayT = nowS - 7200; // -2h
+
+  M = {{
+    ha_ts: nowS - 15,
+    watchdog: {{
+      rules_active: ["EVIL_TWIN", "IMSI_CATCHER"],
+      alerts: [
+        {{ ts: new Date((replayT - 300) * 1000).toISOString(), rule: "PAST_RULE", sev: "HIGH", data: "before tm" }},
+        {{ ts: new Date((replayT + 600) * 1000).toISOString(), rule: "FUTURE_RULE", sev: "HIGH", data: "after tm" }}
+      ]
+    }}
+  }};
+
+  // 1. Replay mode filters out FUTURE_RULE and masks #haBox as live-only
+  TM.on = true;
+  TM.t = replayT;
+  renderAlerts();
+  var replayState = {{
+    haBox: $("haBox").innerHTML,
+    alertRows: $("alertRows").innerHTML
+  }};
+
+  // 2. Replay mode before any alerts shows NO REPLAY ALERTS
+  TM.t = replayT - 3600;
+  renderAlerts();
+  var emptyReplayRows = $("alertRows").innerHTML;
+
+  // 3. Live mode shows both alerts and live HA push age
+  TM.on = false;
+  TM.t = 0;
+  renderAlerts();
+  var liveState = {{
+    haBox: $("haBox").innerHTML,
+    alertRows: $("alertRows").innerHTML
+  }};
+
+  console.log(JSON.stringify({{
+    replayState: replayState,
+    emptyReplayRows: emptyReplayRows,
+    liveState: liveState
+  }}));
+}})();
+"""
+        res = _run_node(script)
+        rp = res["replayState"]
+        self.assertIn("live-only", rp["haBox"])
+        self.assertNotIn("15s ago", rp["haBox"])
+        self.assertIn("PAST_RULE", rp["alertRows"])
+        self.assertNotIn("FUTURE_RULE", rp["alertRows"])
+
+        self.assertIn("NO REPLAY ALERTS", res["emptyReplayRows"])
+
+        lv = res["liveState"]
+        self.assertNotIn("live-only", lv["haBox"])
+        self.assertIn("15s ago", lv["haBox"])
+        self.assertIn("PAST_RULE", lv["alertRows"])
+        self.assertIn("FUTURE_RULE", lv["alertRows"])
 
 
 if __name__ == "__main__":

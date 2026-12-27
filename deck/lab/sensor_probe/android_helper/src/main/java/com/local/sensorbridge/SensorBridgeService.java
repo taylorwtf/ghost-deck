@@ -48,6 +48,7 @@ public final class SensorBridgeService extends Service implements SensorEventLis
     private static final long LOG_WARN_INTERVAL_MS = 10_000L;
     private static final double DEFAULT_STALE_AFTER_S = 5.0;
     private static final double CLOCK_STEP_REANCHOR_THRESHOLD_S = 0.5;
+    private static final double EVENT_DRIFT_REANCHOR_THRESHOLD_S = 0.5;
 
     private static final class SensorSlot {
         final String key;
@@ -82,12 +83,10 @@ public final class SensorBridgeService extends Service implements SensorEventLis
     private Handler workerHandler;
     private volatile boolean running;
 
-    private double anchorWallSec;
-    private long anchorMonoNs;
-    private boolean hasTimeAnchor;
-    private double eventAnchorWallSec;
-    private long eventAnchorNs;
-    private boolean hasEventTimeAnchor;
+    private final EventTimeAnchor timeAnchor = new EventTimeAnchor(
+            CLOCK_STEP_REANCHOR_THRESHOLD_S,
+            EVENT_DRIFT_REANCHOR_THRESHOLD_S
+    );
     private long lastWriteWarnMonoMs;
 
     private final Runnable writerTask = new Runnable() {
@@ -212,39 +211,26 @@ public final class SensorBridgeService extends Service implements SensorEventLis
 
     private void ensureTimeAnchorLocked(long nowMonoNs) {
         double liveWallSec = System.currentTimeMillis() / 1000.0;
-        if (!hasTimeAnchor) {
-            anchorWallSec = liveWallSec;
-            anchorMonoNs = nowMonoNs;
-            hasTimeAnchor = true;
-            return;
-        }
-        double anchoredWallSec = anchorWallSec + ((nowMonoNs - anchorMonoNs) / 1_000_000_000.0);
-        if (Math.abs(liveWallSec - anchoredWallSec) > CLOCK_STEP_REANCHOR_THRESHOLD_S) {
-            anchorWallSec = liveWallSec;
-            anchorMonoNs = nowMonoNs;
-            eventAnchorWallSec = liveWallSec;
-            eventAnchorNs = 0L;
-            hasEventTimeAnchor = false;
+        if (timeAnchor.ensureTimeAnchor(nowMonoNs, liveWallSec)) {
+            timeAnchor.resetSlotEventAnchor(accelSlot.key);
+            timeAnchor.resetSlotEventAnchor(gyroSlot.key);
+            timeAnchor.resetSlotEventAnchor(magSlot.key);
+            timeAnchor.resetSlotEventAnchor(baroSlot.key);
         }
     }
 
     private double currentAnchoredWallSecLocked(long nowMonoNs) {
-        ensureTimeAnchorLocked(nowMonoNs);
-        return anchorWallSec + ((nowMonoNs - anchorMonoNs) / 1_000_000_000.0);
+        double liveWallSec = System.currentTimeMillis() / 1000.0;
+        return timeAnchor.currentAnchoredWallSec(nowMonoNs, liveWallSec);
     }
 
-    private double eventTimestampToWallSecLocked(long eventTimestampNs, long nowMonoNs) {
-        double nowSec = currentAnchoredWallSecLocked(nowMonoNs);
-        if (eventTimestampNs <= 0L) {
-            return nowSec;
-        }
-        if (!hasEventTimeAnchor) {
-            eventAnchorNs = eventTimestampNs;
-            eventAnchorWallSec = nowSec;
-            hasEventTimeAnchor = true;
-            return nowSec;
-        }
-        return eventAnchorWallSec + ((eventTimestampNs - eventAnchorNs) / 1_000_000_000.0);
+    private double eventTimestampToWallSecLocked(
+            SensorSlot slot,
+            long eventTimestampNs,
+            long nowMonoNs
+    ) {
+        double liveWallSec = System.currentTimeMillis() / 1000.0;
+        return timeAnchor.eventTimestampToWallSec(slot.key, eventTimestampNs, nowMonoNs, liveWallSec);
     }
 
     private void logWriteWarningRateLimited(String message, Throwable exc) {
@@ -295,7 +281,7 @@ public final class SensorBridgeService extends Service implements SensorEventLis
             long nowMonoNs = SystemClock.elapsedRealtimeNanos();
             slot.accuracy = event.accuracy;
             slot.lastMonoNs = nowMonoNs;
-            slot.lastTsSec = eventTimestampToWallSecLocked(event.timestamp, nowMonoNs);
+            slot.lastTsSec = eventTimestampToWallSecLocked(slot, event.timestamp, nowMonoNs);
             slot.hasValue = true;
         }
     }
