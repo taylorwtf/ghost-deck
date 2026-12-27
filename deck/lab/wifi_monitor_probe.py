@@ -830,31 +830,27 @@ class ConModeController:
         target_con_mode: int,
     ) -> Tuple[bool, Optional[str]]:
         """Wait for STA netdev settle (when restoring STA) and retry link-up."""
-        deadline = time.monotonic() + max(0.0, self.sta_settle_timeout_s)
+        timeout_s = max(0.0, self.sta_settle_timeout_s)
         poll_s = max(0.001, self.sta_settle_poll_s)
 
         if target_con_mode == CON_MODE_STA:
+            settle_deadline = time.monotonic() + timeout_s
             settled, settle_err = self._wait_for_sta_iface(
-                deadline=deadline,
+                deadline=settle_deadline,
                 poll_s=poll_s,
             )
             if not settled:
                 return False, settle_err
 
-        while True:
-            link_up_ok, link_up_err = bring_interface_up(
-                self.iface,
-                command_runner=self.command_runner,
-            )
-            if link_up_ok:
-                return True, None
-            err_msg = link_up_err or "iface_up_failed"
-            if err_msg.startswith("invalid_interface:"):
-                return False, err_msg
-            rem = deadline - time.monotonic()
-            if rem <= 0.0:
-                return False, err_msg
-            time.sleep(min(poll_s, rem))
+        link_up_ok, link_up_err = bring_interface_up(
+            self.iface,
+            command_runner=self.command_runner,
+            retry_timeout_s=timeout_s,
+            retry_poll_s=poll_s,
+        )
+        if link_up_ok:
+            return True, None
+        return False, link_up_err or "iface_up_failed"
 
     def watchdog_restore(self) -> Dict[str, Any]:
         """Recover from a prior crashed run that left ``con_mode == 4``.
@@ -1012,8 +1008,8 @@ class ConModeController:
                 else f"readback_mismatch:expected={CON_MODE_MONITOR},actual={actual_val}"
             )
             self._in_monitor = False
-            rollback = self.restore()
-            if not rollback["restored"] and not self._atexit_registered:
+            rb_res = self.restore()
+            if not rb_res["restored"] and not self._atexit_registered:
                 atexit.register(self._atexit_restore)
                 self._atexit_registered = True
             return False, fail_detail
