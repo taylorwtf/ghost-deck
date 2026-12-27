@@ -443,47 +443,89 @@ class TestHudScopeHoverAndKeyboardBrowser(unittest.TestCase):
             self.assertEqual(st["hover"], expected_x_order[1])
             self.assertEqual(st["hi"], [expected_x_order[1]])
 
-            # Enter opens Contact Drawer for active HUD_HOVER
+            # Enter opens Contact Drawer for active HUD_HOVER and moves focus to #drawer
             page.keyboard.press("Enter")
             page.wait_for_timeout(120)
             drawer_state = page.evaluate(
                 """() => ({
                     display: window.getComputedStyle(document.getElementById("drawer")).display,
-                    drawk: window.DRAWK
+                    drawk: window.DRAWK,
+                    activeId: document.activeElement ? document.activeElement.id : null
                 })"""
             )
             self.assertNotEqual(drawer_state["display"], "none")
             self.assertEqual(drawer_state["drawk"], expected_x_order[1])
+            self.assertEqual(drawer_state["activeId"], "drawer")
 
-            # Re-focus scope with drawer open and HUD_HOVER set:
-            # 1st Escape clears HUD_HOVER and stops propagation (drawer stays open)
-            # 2nd Escape bubbles to document handler (drawer closes)
+            # First Escape closes #drawer and restores focus to #hudScopeC
+            page.keyboard.press("Escape")
+            after_esc1 = page.evaluate(
+                """() => ({
+                    drawerDisplay: window.getComputedStyle(document.getElementById("drawer")).display,
+                    activeId: document.activeElement ? document.activeElement.id : null
+                })"""
+            )
+            self.assertEqual(after_esc1["drawerDisplay"], "none")
+            self.assertEqual(after_esc1["activeId"], "hudScopeC")
+
+            # Even if user re-focuses #hudScopeC while #drawer is open and HUD_HOVER is set,
+            # the 1st Escape clears HUD_HOVER AND bubbles to close #drawer
+            page.evaluate(
+                """() => {
+                    window.openDrawer("w:aa:00:00:00:00:02");
+                }"""
+            )
+            page.wait_for_timeout(120)
             page.evaluate(
                 """() => {
                     var sc = document.getElementById("hudScopeC");
                     sc.focus();
                     window.HUD_HOVER = "w:aa:00:00:00:00:02";
+                    var rows = document.querySelectorAll("#cb .row");
+                    for (var i = 0; i < rows.length; i++) {
+                        rows[i].classList.toggle("hi", rows[i].getAttribute("data-k") === "w:aa:00:00:00:00:02");
+                    }
                 }"""
             )
             page.keyboard.press("Escape")
-            after_esc1 = page.evaluate(
+            after_refocus_esc = page.evaluate(
                 """() => ({
                     hover: window.HUD_HOVER,
                     hiCount: document.querySelectorAll("#cb .row.hi").length,
                     drawerDisplay: window.getComputedStyle(document.getElementById("drawer")).display
                 })"""
             )
-            self.assertIsNone(after_esc1["hover"])
-            self.assertEqual(after_esc1["hiCount"], 0)
-            self.assertNotEqual(after_esc1["drawerDisplay"], "none")
+            self.assertIsNone(after_refocus_esc["hover"])
+            self.assertEqual(after_refocus_esc["hiCount"], 0)
+            self.assertEqual(after_refocus_esc["drawerDisplay"], "none")
 
-            page.keyboard.press("Escape")
-            after_esc2 = page.evaluate(
-                """() => ({
-                    drawerDisplay: window.getComputedStyle(document.getElementById("drawer")).display
-                })"""
+            # With no overlay open, Escape on #hudScopeC clears HUD_HOVER and stops propagation
+            page.evaluate(
+                """() => {
+                    window._testDocEscCount = 0;
+                    window._testDocEscFn = function(ev) {
+                        if (ev.key === "Escape") window._testDocEscCount++;
+                    };
+                    document.addEventListener("keydown", window._testDocEscFn);
+                    document.getElementById("hudScopeC").focus();
+                }"""
             )
-            self.assertEqual(after_esc2["drawerDisplay"], "none")
+            page.keyboard.press("ArrowRight")
+            self.assertEqual(read_hover_and_hi()["hover"], expected_x_order[0])
+            page.keyboard.press("Escape")
+            no_ovl_esc = page.evaluate(
+                """() => {
+                    document.removeEventListener("keydown", window._testDocEscFn);
+                    return {
+                        hover: window.HUD_HOVER,
+                        hiCount: document.querySelectorAll("#cb .row.hi").length,
+                        docEscCount: window._testDocEscCount
+                    };
+                }"""
+            )
+            self.assertIsNone(no_ovl_esc["hover"])
+            self.assertEqual(no_ovl_esc["hiCount"], 0)
+            self.assertEqual(no_ovl_esc["docEscCount"], 0)
 
             # Edge case: removed HUD_HOVER target during live refresh falls back to first (Right) or last (Left)
             page.evaluate(
@@ -518,6 +560,243 @@ class TestHudScopeHoverAndKeyboardBrowser(unittest.TestCase):
             page.keyboard.press("ArrowLeft")
             page.keyboard.press("Enter")
             self.assertIsNone(page.evaluate("() => window.HUD_HOVER"))
+            self.assertEqual(errors, [], f"Unexpected browser errors: {errors}")
+        finally:
+            ctx.close()
+
+    def test_multi_row_hovered_lock_border_clearance_desktop_and_compact(self):
+        cases = [
+            ("desktop", {"width": 1280, "height": 800}, None),
+            ("compact_viewport", {"width": 1024, "height": 600}, None),
+            ("compact_height_220", {"width": 1024, "height": 600}, 220),
+        ]
+        for label, viewport, forced_h in cases:
+            with self.subTest(case=label):
+                ctx, page, errors = self._open_hud_page(viewport=viewport)
+                try:
+                    res = page.evaluate(
+                        """(forcedH) => {
+                            var origDateNow = Date.now;
+                            var simNow = 1766000000000;
+                            Date.now = function() { return simNow; };
+                            var sc = document.getElementById("hudScopeC");
+                            var sctx = sc.getContext("2d");
+                            var origStrokeRect = sctx.strokeRect;
+                            var origFillRect = sctx.fillRect;
+                            try {
+                                window.VIEW = "hud";
+                                window.TM.on = false;
+                                window.TM.play = false;
+                                window.IS_CACHED = false;
+                                window.lastMsg = simNow;
+                                // 7 closely spaced 2.4 GHz watched emitters force vertical [LOCK] stacking and +N LOCK pill
+                                var wifi = [
+                                    { bssid: "aa:bb:cc:77:00:01", ssid: "LOCK_CH01", mhz: 2412, chan: 1, rssi: -18, first: simNow / 1000 - 60, last: simNow / 1000 },
+                                    { bssid: "aa:bb:cc:77:00:02", ssid: "LOCK_CH02", mhz: 2417, chan: 2, rssi: -22, first: simNow / 1000 - 60, last: simNow / 1000 },
+                                    { bssid: "aa:bb:cc:77:00:03", ssid: "LOCK_CH03", mhz: 2422, chan: 3, rssi: -26, first: simNow / 1000 - 60, last: simNow / 1000 },
+                                    { bssid: "aa:bb:cc:77:00:04", ssid: "LOCK_CH04", mhz: 2427, chan: 4, rssi: -30, first: simNow / 1000 - 60, last: simNow / 1000 },
+                                    { bssid: "aa:bb:cc:77:00:05", ssid: "LOCK_CH05", mhz: 2432, chan: 5, rssi: -34, first: simNow / 1000 - 60, last: simNow / 1000 },
+                                    { bssid: "aa:bb:cc:77:00:06", ssid: "LOCK_CH06", mhz: 2437, chan: 6, rssi: -38, first: simNow / 1000 - 60, last: simNow / 1000 },
+                                    { bssid: "aa:bb:cc:77:00:07", ssid: "LOCK_CH07", mhz: 2442, chan: 7, rssi: -42, first: simNow / 1000 - 60, last: simNow / 1000 }
+                                ];
+                                var watch = {};
+                                for (var wi = 0; wi < wifi.length; wi++) watch["w:" + wifi[wi].bssid] = 1;
+                                window.WATCH = watch;
+                                window.HUD_HOVER = null;
+                                window.HISTS = {};
+                                window.M = {
+                                    ts: simNow / 1000,
+                                    state: { lte_cells: [] },
+                                    watchdog: { alerts: [] },
+                                    wifi: wifi,
+                                    cells: []
+                                };
+                                window.render();
+                                if (forcedH) {
+                                    sc.style.height = forcedH + "px";
+                                    sc._logH = forcedH;
+                                    window.updateHudScopePlot(window.HUD_SCOPE_PLOT.W, forcedH);
+                                }
+
+                                function traceWithHover(hoverKey) {
+                                    var whiteBorders = [];
+                                    var cyanBorders = [];
+                                    var freqChips = [];
+                                    var lockPills = [];
+                                    window.HUD_HOVER = hoverKey;
+                                    sctx.fillRect = function(x, y, w, h) {
+                                        var fs = String(this.fillStyle).toLowerCase();
+                                        if (fs === "#0b1120" && y === 10 && h === 15 && w === 84) {
+                                            freqChips.push({ x: x, y: y, w: w, h: h });
+                                        }
+                                        if (fs === "#e21b79" && y === 9 && h === 15) {
+                                            lockPills.push({ x: x, y: y, w: w, h: h });
+                                        }
+                                        return origFillRect.apply(this, arguments);
+                                    };
+                                    sctx.strokeRect = function(x, y, w, h) {
+                                        var st = String(this.strokeStyle).toLowerCase();
+                                        if (st === "#ffffff" && h === 31 && this.lineWidth === 1) {
+                                            whiteBorders.push({
+                                                l: x - 0.5, r: x + w + 0.5,
+                                                t: y - 0.5, b: y + h + 0.5,
+                                                bty: y + 1.5
+                                            });
+                                        } else if (st === "#2dccd3" && h === 34 && this.lineWidth === 2) {
+                                            cyanBorders.push({
+                                                l: x - 1, r: x + w + 1,
+                                                t: y - 1, b: y + h + 1,
+                                                bty: y + 3
+                                            });
+                                        }
+                                        return origStrokeRect.apply(this, arguments);
+                                    };
+                                    try {
+                                        window.hudScopeLoop();
+                                    } finally {
+                                        sctx.strokeRect = origStrokeRect;
+                                        sctx.fillRect = origFillRect;
+                                    }
+                                    return {
+                                        whiteBorders: whiteBorders,
+                                        cyanBorders: cyanBorders,
+                                        freqChips: freqChips,
+                                        lockPills: lockPills,
+                                        plot: {
+                                            H: window.HUD_SCOPE_PLOT.H,
+                                            SH: window.HUD_SCOPE_PLOT.SH,
+                                            topY: window.HUD_SCOPE_PLOT.baseNear - window.HUD_SCOPE_PLOT.peakH
+                                        }
+                                    };
+                                }
+
+                                return {
+                                    hoverFirst: traceWithHover("w:aa:bb:cc:77:00:01"),
+                                    hoverSecond: traceWithHover("w:aa:bb:cc:77:00:02")
+                                };
+                            } finally {
+                                Date.now = origDateNow;
+                            }
+                        }""",
+                        forced_h,
+                    )
+                    self.assertEqual(errors, [], f"Unexpected browser errors ({label}): {errors}")
+
+                    for sub_key in ("hoverFirst", "hoverSecond"):
+                        tr = res[sub_key]
+                        whites = tr["whiteBorders"]
+                        cyans = tr["cyanBorders"]
+                        self.assertEqual(len(cyans), 1, f"Expected 1 hovered cyan border ({label}/{sub_key})")
+                        distinct_rows = sorted(set(round(w["bty"]) for w in whites))
+                        self.assertGreaterEqual(
+                            len(distinct_rows),
+                            2,
+                            f"Expected >= 2 stacked [LOCK] lanes ({label}/{sub_key}), got {distinct_rows}",
+                        )
+                        cyan = cyans[0]
+                        # Cyan top edge must stay strictly below freq chip (y=10..25) and +N LOCK pill (y=9..24)
+                        self.assertGreaterEqual(
+                            cyan["t"],
+                            26,
+                            f"Cyan border top {cyan['t']} collided with top margin chips ({label}/{sub_key})",
+                        )
+                        for chip in tr["freqChips"]:
+                            self.assertGreater(cyan["t"], chip["y"] + chip["h"])
+                        for pill in tr["lockPills"]:
+                            self.assertGreater(cyan["t"], pill["y"] + pill["h"])
+
+                        # Must keep >= 2px vertical clearance from every other horizontally overlapping [LOCK] white border
+                        for wb in whites:
+                            if abs(wb["bty"] - cyan["bty"]) < 0.5 and abs(wb["l"] - (cyan["l"] + 2)) < 0.5:
+                                continue  # Same box's own inner white border
+                            if cyan["l"] < wb["r"] and cyan["r"] > wb["l"]:
+                                v_gap = max(wb["t"] - cyan["b"], cyan["t"] - wb["b"])
+                                self.assertGreaterEqual(
+                                    v_gap,
+                                    2.0,
+                                    f"Cyan border {cyan} overlapped adjacent white border {wb} (gap={v_gap}) ({label}/{sub_key})",
+                                )
+                        # Must stay within plot area without clipping
+                        self.assertLessEqual(cyan["b"], tr["plot"]["SH"])
+                finally:
+                    ctx.close()
+
+    def test_cb_pointer_hover_clears_keyboard_hi_and_mouseleave_resets(self):
+        ctx, page, errors = self._open_hud_page()
+        try:
+            page.evaluate(
+                """() => {
+                    var nowSec = Date.now() / 1000;
+                    window.VIEW = "hud";
+                    window.WATCH = { "w:aa:11:00:00:00:02": 1 };
+                    window.HUD_HOVER = null;
+                    window.HISTS = {};
+                    window.M = {
+                        ts: nowSec,
+                        state: { lte_cells: [] },
+                        watchdog: { alerts: [] },
+                        wifi: [
+                            { bssid: "aa:11:00:00:00:01", ssid: "ROW_ONE", mhz: 2412, chan: 1, rssi: -45, first: nowSec - 60, last: nowSec },
+                            { bssid: "aa:11:00:00:00:02", ssid: "ROW_TWO", mhz: 2462, chan: 11, rssi: -38, first: nowSec - 60, last: nowSec },
+                            { bssid: "aa:11:00:00:00:03", ssid: "ROW_THREE", mhz: 5180, chan: 36, rssi: -55, first: nowSec - 60, last: nowSec }
+                        ],
+                        cells: []
+                    };
+                    window.render();
+                    window.hudScopeLoop();
+                    document.getElementById("hudScopeC").focus();
+                }"""
+            )
+            page.keyboard.press("ArrowRight")
+
+            def read_state():
+                return page.evaluate(
+                    """() => {
+                        var hi = [];
+                        var rows = document.querySelectorAll("#cb .row.hi");
+                        for (var i = 0; i < rows.length; i++) hi.push(rows[i].getAttribute("data-k"));
+                        return { hover: window.HUD_HOVER, hi: hi };
+                    }"""
+                )
+
+            kb_state = read_state()
+            self.assertEqual(kb_state["hover"], "w:aa:11:00:00:00:01")
+            self.assertEqual(kb_state["hi"], ["w:aa:11:00:00:00:01"])
+
+            # Pointer hover over a different contact row in #cb must clear the prior keyboard .hi highlight
+            page.evaluate(
+                """() => {
+                    var target = document.querySelector('#cb .row[data-k="w:aa:11:00:00:00:03"]');
+                    target.dispatchEvent(new MouseEvent("mouseover", { bubbles: true }));
+                }"""
+            )
+            ptr_state = read_state()
+            self.assertEqual(ptr_state["hover"], "w:aa:11:00:00:00:03")
+            self.assertEqual(ptr_state["hi"], ["w:aa:11:00:00:00:03"])
+
+            # Pointer leaving #cb clears both HUD_HOVER and .hi
+            page.evaluate(
+                """() => {
+                    var cb = document.getElementById("cb");
+                    cb.dispatchEvent(new MouseEvent("mouseleave", { bubbles: false }));
+                }"""
+            )
+            leave_state = read_state()
+            self.assertIsNone(leave_state["hover"])
+            self.assertEqual(leave_state["hi"], [])
+
+            # Fallback: stale .hi with HUD_HOVER === null is still cleared on cb.onmouseleave
+            page.evaluate(
+                """() => {
+                    var target = document.querySelector('#cb .row[data-k="w:aa:11:00:00:00:02"]');
+                    target.classList.add("hi");
+                    window.HUD_HOVER = null;
+                    document.getElementById("cb").dispatchEvent(new MouseEvent("mouseleave", { bubbles: false }));
+                }"""
+            )
+            fallback_state = read_state()
+            self.assertIsNone(fallback_state["hover"])
+            self.assertEqual(fallback_state["hi"], [])
             self.assertEqual(errors, [], f"Unexpected browser errors: {errors}")
         finally:
             ctx.close()
