@@ -1400,6 +1400,11 @@ class MapCore {
   undo() {
     if (!this.EDIT || this.kiosk) return;
     var hadPushedDrag = !!(this.act && this.act.pushed);
+    if (this._cancelTrayDrag) {
+      if (this._cancelTrayDrag()) {
+        hadPushedDrag = true;
+      }
+    }
     if (this._cancelCanvasDrag) {
       this._cancelCanvasDrag();
     }
@@ -3846,9 +3851,10 @@ class MapCore {
         }
       };
       const cleanup = (rollback) => {
-        if (!active) return;
+        if (!active) return false;
         active = false;
         const shouldRollback = rollback !== false;
+        var revertedPushed = false;
         if (typeof document !== "undefined" && document.removeEventListener) {
           document.removeEventListener("pointermove", move);
           document.removeEventListener("pointerup", up);
@@ -3858,6 +3864,7 @@ class MapCore {
           this._cancelTrayDrag = null;
         }
         if (shouldRollback && pushed) {
+          revertedPushed = true;
           l.x = startX;
           l.y = startY;
           if (prevUndo) {
@@ -3872,6 +3879,7 @@ class MapCore {
           }
         }
         restoreHint();
+        return revertedPushed;
       };
       const move = (m) => {
         if (!active || m.pointerId !== pointerId) return;
