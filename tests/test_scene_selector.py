@@ -42,11 +42,17 @@ def _extract_js_block(html, start_marker, end_marker):
 
 def _extract_scene_block():
     html = _read_index_html()
-    return _extract_js_block(
+    boot_scene = _extract_js_block(
+        html,
+        "// ================= SCENE BOOTSTRAP =================",
+        "// ================= END SCENE BOOTSTRAP =================",
+    )
+    w5_scene = _extract_js_block(
         html,
         "// ================= W5 SCENES =================",
         "// ================= W6 SHIFT REPORT =================",
     )
+    return boot_scene + "\n" + w5_scene
 
 
 def _run_node(script_body):
@@ -1042,6 +1048,192 @@ class TestSleepSceneQuietingBrowser(unittest.TestCase):
             self.assertEqual(rearmed["hudFrames"], 1)
             self.assertEqual(rearmed["opDraws"], 1)
             self.assertEqual(rearmed["hudRaf"], 0)
+            self.assertEqual(errors, [])
+        finally:
+            ctx.close()
+
+    def test_sleep_gates_boot_canvas_video_and_preserves_420ms_morph(self):
+        ctx = self.browser.new_context(viewport={"width": 1920, "height": 1200})
+        ctx.add_init_script(
+            """
+            localStorage.setItem('deck_scene', 'sleep');
+            window.__bootFrames = 0;
+            var origClear = CanvasRenderingContext2D.prototype.clearRect;
+            CanvasRenderingContext2D.prototype.clearRect = function() {
+                if (this.canvas && this.canvas.id === 'bootCanvas') {
+                    window.__bootFrames++;
+                }
+                return origClear.apply(this, arguments);
+            };
+            """
+        )
+        page = ctx.new_page()
+        errors = []
+        page.on("pageerror", lambda err: errors.append(str(err)))
+        _install_api_stubs(page)
+        try:
+            page.goto(self.base_url, wait_until="domcontentloaded")
+            page.wait_for_selector("#bootz", timeout=10000)
+            page.wait_for_timeout(400)
+            page.evaluate("if (typeof pauseLiveLink === 'function') pauseLiveLink();")
+
+            hydrated = page.evaluate(
+                """() => {
+                    var bv = document.getElementById('bootVid');
+                    var bi = document.getElementById('bootOpImg');
+                    var bs = document.getElementById('bootOpStat');
+                    return {
+                        scene: SCENE,
+                        bootFrames: window.__bootFrames,
+                        bootRaf: BOOT_RAF,
+                        vidPaused: bv ? bv.paused : null,
+                        vidTime: bv ? bv.currentTime : null,
+                        vidDisplay: bv ? bv.style.display : null,
+                        imgDisplay: bi ? bi.style.display : null,
+                        statText: bs ? bs.textContent : ''
+                    };
+                }"""
+            )
+            self.assertEqual(hydrated["scene"], "sleep")
+            self.assertGreaterEqual(hydrated["bootFrames"], 1)
+            self.assertLessEqual(hydrated["bootFrames"], 3)
+            self.assertEqual(hydrated["bootRaf"], 0)
+            self.assertTrue(hydrated["vidPaused"])
+            self.assertEqual(hydrated["vidTime"], 0)
+            self.assertEqual(hydrated["vidDisplay"], "none")
+            self.assertEqual(hydrated["imgDisplay"], "block")
+            self.assertIn("STATIC LOCK", hydrated["statText"])
+
+            # Idle window in SLEEP: 0 bootCanvas callbacks per second.
+            page.evaluate("window.__bootFrames = 0;")
+            page.wait_for_timeout(600)
+            idle = page.evaluate(
+                """() => {
+                    var bv = document.getElementById('bootVid');
+                    return {
+                        bootFrames: window.__bootFrames,
+                        bootRaf: BOOT_RAF,
+                        vidPaused: bv ? bv.paused : null,
+                        vidTime: bv ? bv.currentTime : null
+                    };
+                }"""
+            )
+            self.assertEqual(idle["bootFrames"], 0)
+            self.assertEqual(idle["bootRaf"], 0)
+            self.assertTrue(idle["vidPaused"])
+            self.assertEqual(idle["vidTime"], 0)
+
+            # Switching to patrol while #bootz is mounted resumes bootCanvas; switching back to sleep stops it.
+            page.evaluate("window.__bootFrames = 0; applyScene('patrol');")
+            page.wait_for_timeout(250)
+            patrol_boot = page.evaluate("() => ({ bootFrames: window.__bootFrames, bootRaf: BOOT_RAF })")
+            self.assertGreaterEqual(patrol_boot["bootFrames"], 3)
+            self.assertGreater(patrol_boot["bootRaf"], 0)
+
+            page.evaluate("applyScene('sleep');")
+            page.wait_for_timeout(120)
+            page.evaluate("window.__bootFrames = 0;")
+            page.wait_for_timeout(400)
+            reslept = page.evaluate(
+                """() => {
+                    var bv = document.getElementById('bootVid');
+                    return {
+                        bootFrames: window.__bootFrames,
+                        bootRaf: BOOT_RAF,
+                        vidPaused: bv ? bv.paused : null
+                    };
+                }"""
+            )
+            self.assertEqual(reslept["bootFrames"], 0)
+            self.assertEqual(reslept["bootRaf"], 0)
+            self.assertTrue(reslept["vidPaused"])
+
+            # Dismissing boot splash in SLEEP runs the 420ms morph and stops BOOT_RAF cleanly.
+            page.evaluate("window.__bootFrames = 0;")
+            page.locator("#enterB").click()
+            page.wait_for_selector("#bootz.morph", timeout=3000)
+            page.wait_for_function("() => !document.getElementById('bootz')", timeout=3000)
+            after_morph = page.evaluate("() => ({ bootFrames: window.__bootFrames, bootRaf: BOOT_RAF, view: VIEW })")
+            self.assertGreaterEqual(after_morph["bootFrames"], 3)
+            self.assertEqual(after_morph["bootRaf"], 0)
+            self.assertEqual(after_morph["view"], "hud")
+            self.assertEqual(errors, [])
+        finally:
+            ctx.close()
+
+    def test_sleep_gates_field_loop_and_redraws_once_on_interactions(self):
+        ctx = self.browser.new_context(viewport={"width": 1920, "height": 1200})
+        ctx.add_init_script("localStorage.setItem('deck_scene', 'sleep');")
+        page = ctx.new_page()
+        errors = []
+        page.on("pageerror", lambda err: errors.append(str(err)))
+        _install_api_stubs(page)
+        try:
+            page.goto(self.base_url, wait_until="domcontentloaded")
+            page.wait_for_selector("#enterB", timeout=10000)
+            page.locator("#enterB").click()
+            page.wait_for_function("() => !document.getElementById('bootz')", timeout=3000)
+
+            # Pause live polling and instrument fieldLoop rAF callbacks.
+            page.evaluate(
+                """() => {
+                    if (typeof pauseLiveLink === 'function') pauseLiveLink();
+                    window.__fieldRuns = 0;
+                    var origRaf = window.requestAnimationFrame;
+                    window.requestAnimationFrame = function(cb) {
+                        if (cb === fieldLoop) {
+                            return origRaf.call(window, function(ts) {
+                                window.__fieldRuns++;
+                                return cb(ts);
+                            });
+                        }
+                        return origRaf.apply(window, arguments);
+                    };
+                }"""
+            )
+
+            # Switch to FIELD tab in SLEEP mode: renders once, then 0 idle callbacks/sec.
+            page.evaluate("setView('field');")
+            page.wait_for_function("() => !!FIMG && window.__fieldRuns >= 1", timeout=5000)
+            page.wait_for_timeout(120)
+            page.evaluate("window.__fieldRuns = 0;")
+            page.wait_for_timeout(600)
+            idle = page.evaluate("() => ({ runs: window.__fieldRuns, fraf: FRAF, scene: SCENE, view: VIEW })")
+            self.assertEqual(idle["scene"], "sleep")
+            self.assertEqual(idle["view"], "field")
+            self.assertEqual(idle["runs"], 0)
+            self.assertEqual(idle["fraf"], 0)
+
+            # Toggling a #fbar .tb filter triggers exactly 1 redraw, then returns to 0 idle callbacks.
+            page.evaluate("window.__fieldRuns = 0;")
+            page.locator('#fbar .tb[data-l="evt"]').click()
+            page.wait_for_timeout(150)
+            after_toggle = page.evaluate("() => ({ runs: window.__fieldRuns, fraf: FRAF })")
+            self.assertEqual(after_toggle["runs"], 1)
+            self.assertEqual(after_toggle["fraf"], 0)
+
+            # Scrubbing Time Machine triggers exactly 1 redraw, then returns to 0 idle callbacks.
+            page.evaluate("window.__fieldRuns = 0; tmSet(60);")
+            page.wait_for_timeout(150)
+            after_tm = page.evaluate("() => ({ runs: window.__fieldRuns, fraf: FRAF })")
+            self.assertEqual(after_tm["runs"], 1)
+            self.assertEqual(after_tm["fraf"], 0)
+
+            # Resizing viewport triggers exactly 1 redraw, then returns to 0 idle callbacks.
+            page.evaluate("window.__fieldRuns = 0;")
+            page.set_viewport_size({"width": 1600, "height": 1000})
+            page.wait_for_timeout(350)
+            after_resize = page.evaluate("() => ({ runs: window.__fieldRuns, fraf: FRAF })")
+            self.assertEqual(after_resize["runs"], 1)
+            self.assertEqual(after_resize["fraf"], 0)
+
+            # Leaving SLEEP via applyScene('patrol') resumes continuous fieldLoop when on FIELD tab.
+            page.evaluate("tmLive(); applyScene('patrol'); setView('field'); window.__fieldRuns = 0;")
+            page.wait_for_timeout(350)
+            resumed = page.evaluate("() => ({ runs: window.__fieldRuns, fraf: FRAF, scene: SCENE })")
+            self.assertEqual(resumed["scene"], "patrol")
+            self.assertGreaterEqual(resumed["runs"], 5)
+            self.assertGreater(resumed["fraf"], 0)
             self.assertEqual(errors, [])
         finally:
             ctx.close()
