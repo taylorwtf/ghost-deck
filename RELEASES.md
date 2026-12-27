@@ -1,3 +1,6 @@
+## 2026.12.26.11 (2026-12-26 21:31 MST)
+- #1056 Merge remote-tracking branch 'origin/main' into stitch/fix-amap-sheet-contrast-chips-viewp
+
 ## 2026.12.26.10 (2026-12-26 20:55 MST)
 - #1105 fix(acoustic_probe): match FMCW edge floor gain to coherent sweep FFT 
 - #1103 Require explicit LIVE or STANDBY status in Android bridges 
