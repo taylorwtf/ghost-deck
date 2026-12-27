@@ -341,43 +341,44 @@ PYEOF
   exit 0
 fi
 
-# Step 3: Archive stock boot.img with verified SHA-256 manifest before repacking
-mkdir -p "$BACKUP_DIR"
-BACKUP_DIR_ABS=$(CDPATH= cd -- "$BACKUP_DIR" && pwd)
-ARCHIVED_STOCK="$BACKUP_DIR_ABS/stock_boot.img"
-SHA_MANIFEST="$BACKUP_DIR_ABS/stock_boot.sha256"
-ROLLBACK_MANIFEST="$BACKUP_DIR_ABS/rollback_manifest.json"
-
-refuse_symlink "$ARCHIVED_STOCK" "archived stock_boot.img"
-refuse_symlink "$SHA_MANIFEST" "stock_boot.sha256"
-refuse_symlink "$ROLLBACK_MANIFEST" "rollback_manifest.json"
-
+# Step 3: Preflight-validate --backup-dir without creating or modifying files before repacking
 REUSE_EXISTING_BACKUP=0
-if [ -e "$ARCHIVED_STOCK" ] || [ -e "$SHA_MANIFEST" ] || [ -e "$ROLLBACK_MANIFEST" ]; then
-  if [ "$OVERWRITE_BACKUP" -eq 0 ]; then
-    [ -f "$ARCHIVED_STOCK" ] || \
-      die "existing backup in $BACKUP_DIR_ABS is incomplete: missing stock_boot.img (pass --overwrite-backup to replace)"
-    [ -f "$SHA_MANIFEST" ] || \
-      die "existing backup in $BACKUP_DIR_ABS is incomplete: missing stock_boot.sha256 (pass --overwrite-backup to replace)"
-    [ -f "$ROLLBACK_MANIFEST" ] || \
-      die "existing backup in $BACKUP_DIR_ABS is incomplete: missing rollback_manifest.json (pass --overwrite-backup to replace)"
+if [ -e "$BACKUP_DIR" ]; then
+  [ -d "$BACKUP_DIR" ] || die "--backup-dir exists and is not a directory: $BACKUP_DIR"
+  BACKUP_DIR_ABS=$(CDPATH= cd -- "$BACKUP_DIR" && pwd)
+  ARCHIVED_STOCK="$BACKUP_DIR_ABS/stock_boot.img"
+  SHA_MANIFEST="$BACKUP_DIR_ABS/stock_boot.sha256"
+  ROLLBACK_MANIFEST="$BACKUP_DIR_ABS/rollback_manifest.json"
 
-    EXISTING_EXPECTED_SHA=$(awk 'NR==1 {print $1}' "$SHA_MANIFEST")
-    case "$EXISTING_EXPECTED_SHA" in
-      ''|*[!0-9a-fA-F]*)
-        die "malformed SHA-256 in existing $SHA_MANIFEST (pass --overwrite-backup to replace)"
-        ;;
-    esac
-    [ "${#EXISTING_EXPECTED_SHA}" -eq 64 ] || \
-      die "invalid SHA-256 length in existing $SHA_MANIFEST (pass --overwrite-backup to replace)"
-    [ "$EXISTING_EXPECTED_SHA" = "$STOCK_SHA256" ] || \
-      die "existing backup SHA-256 mismatch in $SHA_MANIFEST ($EXISTING_EXPECTED_SHA != $STOCK_SHA256; pass --overwrite-backup to replace)"
+  refuse_symlink "$ARCHIVED_STOCK" "archived stock_boot.img"
+  refuse_symlink "$SHA_MANIFEST" "stock_boot.sha256"
+  refuse_symlink "$ROLLBACK_MANIFEST" "rollback_manifest.json"
 
-    EXISTING_ACTUAL_SHA=$(sha256_file "$ARCHIVED_STOCK")
-    [ "$EXISTING_ACTUAL_SHA" = "$STOCK_SHA256" ] || \
-      die "existing backup SHA-256 mismatch in $ARCHIVED_STOCK ($EXISTING_ACTUAL_SHA != $STOCK_SHA256; pass --overwrite-backup to replace)"
+  if [ -e "$ARCHIVED_STOCK" ] || [ -e "$SHA_MANIFEST" ] || [ -e "$ROLLBACK_MANIFEST" ]; then
+    if [ "$OVERWRITE_BACKUP" -eq 0 ]; then
+      [ -f "$ARCHIVED_STOCK" ] || \
+        die "existing backup in $BACKUP_DIR_ABS is incomplete: missing stock_boot.img (pass --overwrite-backup to replace)"
+      [ -f "$SHA_MANIFEST" ] || \
+        die "existing backup in $BACKUP_DIR_ABS is incomplete: missing stock_boot.sha256 (pass --overwrite-backup to replace)"
+      [ -f "$ROLLBACK_MANIFEST" ] || \
+        die "existing backup in $BACKUP_DIR_ABS is incomplete: missing rollback_manifest.json (pass --overwrite-backup to replace)"
 
-    EXISTING_MANIFEST_SHA=$("$PYTHON_BIN" - "$ROLLBACK_MANIFEST" <<'PYEOF' || true
+      EXISTING_EXPECTED_SHA=$(awk 'NR==1 {print $1}' "$SHA_MANIFEST")
+      case "$EXISTING_EXPECTED_SHA" in
+        ''|*[!0-9a-fA-F]*)
+          die "malformed SHA-256 in existing $SHA_MANIFEST (pass --overwrite-backup to replace)"
+          ;;
+      esac
+      [ "${#EXISTING_EXPECTED_SHA}" -eq 64 ] || \
+        die "invalid SHA-256 length in existing $SHA_MANIFEST (pass --overwrite-backup to replace)"
+      [ "$EXISTING_EXPECTED_SHA" = "$STOCK_SHA256" ] || \
+        die "existing backup SHA-256 mismatch in $SHA_MANIFEST ($EXISTING_EXPECTED_SHA != $STOCK_SHA256; pass --overwrite-backup to replace)"
+
+      EXISTING_ACTUAL_SHA=$(sha256_file "$ARCHIVED_STOCK")
+      [ "$EXISTING_ACTUAL_SHA" = "$STOCK_SHA256" ] || \
+        die "existing backup SHA-256 mismatch in $ARCHIVED_STOCK ($EXISTING_ACTUAL_SHA != $STOCK_SHA256; pass --overwrite-backup to replace)"
+
+      EXISTING_MANIFEST_SHA=$("$PYTHON_BIN" - "$ROLLBACK_MANIFEST" <<'PYEOF' || true
 import json, sys
 try:
     with open(sys.argv[1], "r", encoding="utf-8") as fh:
@@ -392,32 +393,17 @@ except Exception:
     sys.exit(1)
 PYEOF
 )
-    [ -n "$EXISTING_MANIFEST_SHA" ] || \
-      die "malformed existing $ROLLBACK_MANIFEST (pass --overwrite-backup to replace)"
-    [ "$EXISTING_MANIFEST_SHA" = "$STOCK_SHA256" ] || \
-      die "existing backup SHA-256 mismatch in $ROLLBACK_MANIFEST ($EXISTING_MANIFEST_SHA != $STOCK_SHA256; pass --overwrite-backup to replace)"
+      [ -n "$EXISTING_MANIFEST_SHA" ] || \
+        die "malformed existing $ROLLBACK_MANIFEST (pass --overwrite-backup to replace)"
+      [ "$EXISTING_MANIFEST_SHA" = "$STOCK_SHA256" ] || \
+        die "existing backup SHA-256 mismatch in $ROLLBACK_MANIFEST ($EXISTING_MANIFEST_SHA != $STOCK_SHA256; pass --overwrite-backup to replace)"
 
-    REUSE_EXISTING_BACKUP=1
+      REUSE_EXISTING_BACKUP=1
+    fi
   fi
 fi
 
-if [ "$REUSE_EXISTING_BACKUP" -eq 0 ]; then
-  ARCHIVED_TMP=$(mktemp "$BACKUP_DIR_ABS/.stock_boot.img.tmp.XXXXXX")
-  cp "$BOOT_IMG_ABS" "$ARCHIVED_TMP"
-  chmod 0600 "$ARCHIVED_TMP"
-  ARCHIVED_SHA256=$(sha256_file "$ARCHIVED_TMP")
-  [ "$ARCHIVED_SHA256" = "$STOCK_SHA256" ] || \
-    die "archived stock_boot.img SHA-256 mismatch ($ARCHIVED_SHA256 != $STOCK_SHA256)"
-  mv -f "$ARCHIVED_TMP" "$ARCHIVED_STOCK"
-  ARCHIVED_TMP=""
-
-  SHA_MANIFEST_TMP=$(mktemp "$BACKUP_DIR_ABS/.stock_boot.sha256.tmp.XXXXXX")
-  printf '%s  stock_boot.img\n' "$STOCK_SHA256" > "$SHA_MANIFEST_TMP"
-  mv -f "$SHA_MANIFEST_TMP" "$SHA_MANIFEST"
-  SHA_MANIFEST_TMP=""
-fi
-
-# Step 4: Repack boot image into a staged temp file, verify embedded kernel & ramdisk, then mv atomically
+# Step 4: Repack boot image into a staged temp file and verify embedded kernel & ramdisk
 OUT_TMP=$(mktemp "$OUT_DIR_PARENT_ABS/.$(basename -- "$OUT_IMG_ABS").tmp.XXXXXX")
 (
   cd "$UNPACK_DIR"
@@ -448,10 +434,26 @@ REPACKED_RAMDISK_SHA=$(sha256_file "$VERIFY_DIR/ramdisk.cpio")
 [ "$REPACKED_RAMDISK_SHA" = "$RAMDISK_SHA_BEFORE" ] || \
   die "post-repack verification failed: ramdisk.cpio SHA-256 mismatch ($REPACKED_RAMDISK_SHA != $RAMDISK_SHA_BEFORE)"
 
-mv -f "$OUT_TMP" "$OUT_IMG_ABS"
-OUT_TMP=""
+# Step 5: Stage backup files and rollback manifest, then commit backup before --out
+mkdir -p "$BACKUP_DIR"
+BACKUP_DIR_ABS=$(CDPATH= cd -- "$BACKUP_DIR" && pwd)
+ARCHIVED_STOCK="$BACKUP_DIR_ABS/stock_boot.img"
+SHA_MANIFEST="$BACKUP_DIR_ABS/stock_boot.sha256"
+ROLLBACK_MANIFEST="$BACKUP_DIR_ABS/rollback_manifest.json"
 
-OUT_SHA256=$(sha256_file "$OUT_IMG_ABS")
+if [ "$REUSE_EXISTING_BACKUP" -eq 0 ]; then
+  ARCHIVED_TMP=$(mktemp "$BACKUP_DIR_ABS/.stock_boot.img.tmp.XXXXXX")
+  cp "$BOOT_IMG_ABS" "$ARCHIVED_TMP"
+  chmod 0600 "$ARCHIVED_TMP"
+  ARCHIVED_SHA256=$(sha256_file "$ARCHIVED_TMP")
+  [ "$ARCHIVED_SHA256" = "$STOCK_SHA256" ] || \
+    die "archived stock_boot.img SHA-256 mismatch ($ARCHIVED_SHA256 != $STOCK_SHA256)"
+
+  SHA_MANIFEST_TMP=$(mktemp "$BACKUP_DIR_ABS/.stock_boot.sha256.tmp.XXXXXX")
+  printf '%s  stock_boot.img\n' "$STOCK_SHA256" > "$SHA_MANIFEST_TMP"
+fi
+
+OUT_SHA256=$(sha256_file "$OUT_TMP")
 TS_UTC=$(date -u '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || echo "1970-01-01T00:00:00Z")
 
 ROLLBACK_MANIFEST_TMP=$(mktemp "$BACKUP_DIR_ABS/.rollback_manifest.json.tmp.XXXXXX")
@@ -501,6 +503,15 @@ Path(manifest_tmp_path).write_text(json.dumps(payload, indent=2, sort_keys=True)
 print(json.dumps(payload, separators=(",", ":"), sort_keys=True))
 PYEOF
 )
+
+if [ "$REUSE_EXISTING_BACKUP" -eq 0 ]; then
+  mv -f "$ARCHIVED_TMP" "$ARCHIVED_STOCK"
+  ARCHIVED_TMP=""
+  mv -f "$SHA_MANIFEST_TMP" "$SHA_MANIFEST"
+  SHA_MANIFEST_TMP=""
+fi
 mv -f "$ROLLBACK_MANIFEST_TMP" "$ROLLBACK_MANIFEST"
 ROLLBACK_MANIFEST_TMP=""
+mv -f "$OUT_TMP" "$OUT_IMG_ABS"
+OUT_TMP=""
 printf '%s\n' "$RESULT_JSON"
