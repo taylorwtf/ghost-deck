@@ -728,8 +728,8 @@ body.sleep #light.alert,body.sleep #bootOpImg,body.sleep #bootz .bootbar i.scan{
 }
 
 /* ==== WCAG 2.2 G195 KEYBOARD FOCUS INDICATORS (CHROME 56 SAFE) ==== */
-button:focus,input:focus,textarea:focus,select:focus,.ui-ctrl:focus,.tb:focus,.btn:focus,.tmbtn:focus,.op-mini:focus,.op-card:focus,.op-chip:focus,#presNow .chip:focus,.tab:focus,#bootz #enterB:focus,.scroll-region:focus,.view:focus,.tbl-scroll:focus,.ovl:focus{outline:2px solid var(--ui-border-active);outline-offset:1px}
-.scroll-region:focus,.view:focus,.tbl-scroll:focus,.ovl:focus{outline-offset:-2px}
+button:focus,input:focus,textarea:focus,select:focus,.ui-ctrl:focus,.tb:focus,.btn:focus,.tmbtn:focus,.op-mini:focus,.op-card:focus,.op-chip:focus,#presNow .chip:focus,.tab:focus,#bootz #enterB:focus,.scroll-region:focus,.view:focus,.tbl-scroll:focus,.ovl:focus,#hudScopeC:focus{outline:2px solid var(--ui-border-active);outline-offset:1px}
+.scroll-region:focus,.view:focus,.tbl-scroll:focus,.ovl:focus,#hudScopeC:focus{outline-offset:-2px}
 button:focus{outline-offset:2px}
 input:focus,textarea:focus,select:focus,.ui-ctrl:focus,.tb:focus,.btn:focus,.tmbtn:focus,.op-mini:focus,.op-card:focus,.op-chip:focus,#presNow .chip:focus{border-color:var(--ui-border-active)}
 
@@ -776,7 +776,7 @@ input:focus,textarea:focus,select:focus,.ui-ctrl:focus,.tb:focus,.btn:focus,.tmb
       <span class="sc-key"><i class="sk-c" aria-hidden="true"></i><em class="sk-ln sk-ln-c" aria-hidden="true"></em>LIVE<i class="sk-h" aria-hidden="true"></i><em class="sk-ln sk-ln-h" aria-hidden="true"></em>[LOCK] WATCH / LOCK</span>
       <div id="occ"></div>
      </div>
-     <canvas id="hudScopeC" width="1818" height="404"></canvas>
+     <canvas id="hudScopeC" width="1818" height="404" tabindex="0" role="application" aria-label="Live RF spectrum and emitter scope. Use Left and Right arrow keys to select peaks, Enter to inspect dossier, Escape to clear selection."></canvas>
      <div id="tlcWrap"><canvas id="tlc" width="1818" height="58"></canvas></div>
     </div>
     <div id="estateBar">
@@ -3874,7 +3874,7 @@ function hudScopeLoop(){if(VIEW!=="hud"||document.hidden){HUD_LAST_TS=0;HUD_RIDG
    var co=placedCallouts[i],cp=co.p;
    if((cp1===0&&cp.hot)||(cp1===1&&!cp.hot))continue;
    var cey=co.ey,cty=co.ty,ctx=co.tx,ctw=co.tw,midY=cty+14;
-   x.strokeStyle=cp.hot?"#e21b79":"rgba(45,204,211,0.82)";x.lineWidth=cp.hot?1.5:1;
+   x.strokeStyle=cp.hovered?"#2dccd3":(cp.hot?"#e21b79":"rgba(45,204,211,0.82)");x.lineWidth=cp.hovered?2:(cp.hot?1.5:1);
    if(x.setLineDash)x.setLineDash(cp.hot?A11Y.DASH_WATCH:A11Y.DASH_SOLID);
    if(cp.x>=ctx&&cp.x<=ctx+ctw){
     if(cty+28<=cey-5){
@@ -3906,6 +3906,10 @@ function hudScopeLoop(){if(VIEW!=="hud"||document.hidden){HUD_LAST_TS=0;HUD_RIDG
     x.beginPath();x.moveTo(pm.x,mey2-5);x.lineTo(pm.x+5,mey2);x.lineTo(pm.x,mey2+5);x.lineTo(pm.x-5,mey2);x.closePath();
     x.fillStyle="#e21b79";x.fill();
     x.strokeStyle="#ffffff";x.lineWidth=1.2;x.stroke();
+    if(pm.hovered&&x.arc){
+     x.beginPath();x.arc(pm.x,mey2,9,0,Math.PI*2);
+     x.strokeStyle="#2dccd3";x.lineWidth=1.5;x.stroke();
+    }
    }else{
     x.fillStyle="#ffffff";x.fillRect(pm.x-2,mey2-2,4,4);
    }
@@ -3930,6 +3934,9 @@ function hudScopeLoop(){if(VIEW!=="hud"||document.hidden){HUD_LAST_TS=0;HUD_RIDG
     x.fillStyle="#e21b79";x.fillRect(btx,bty,btw,28);
     x.strokeStyle="#ffffff";x.lineWidth=1;x.strokeRect(btx-1.5,bty-1.5,btw+3,31);
     x.strokeStyle="#000000";x.lineWidth=1;x.strokeRect(btx+1.5,bty+1.5,btw-3,25);
+    if(pb2.hovered){
+     x.strokeStyle="#2dccd3";x.lineWidth=2;x.strokeRect(btx-3,bty-3,btw+6,34);
+    }
    }else{
     x.fillStyle="#0a101d";x.fillRect(btx,bty,btw,28);
     x.strokeStyle="#25324a";x.lineWidth=1;x.strokeRect(btx+0.5,bty+0.5,btw-1,27);
@@ -4030,13 +4037,13 @@ function hudScopeLoop(){if(VIEW!=="hud"||document.hidden){HUD_LAST_TS=0;HUD_RIDG
   }
  }
  x.fillStyle="#1a2234";x.fillRect(0,SH,W,2);x.drawImage(HUD_WF,0,0,HUD_WF.width,HUD_WF.height,0,SH+2,W,WH);
- for(i=0;i<peaks.length;i++){var p5=peaks[i];if(!p5.hovered||p5.watched)continue;
+ for(i=0;i<peaks.length;i++){var p5=peaks[i];if(!p5.hovered)continue;
   var b5=wfBandBounds(p5.bn);
   var hRawL=Math.round(p5.x-watchW*0.5),hClL=Math.max(b5[0],hRawL),hClR=Math.min(b5[1],hRawL+watchW);
   if(hClR<=hClL)continue;
-  x.fillStyle="rgba(226,27,121,0.16)";x.fillRect(hClL,SH+2,hClR-hClL,WH);
+  x.fillStyle=p5.watched?"rgba(45,204,211,0.18)":"rgba(226,27,121,0.16)";x.fillRect(hClL,SH+2,hClR-hClL,WH);
   var hLineX=Math.max(b5[0],Math.min(b5[1]-1,Math.round(p5.x)));
-  x.strokeStyle="rgba(226,27,121,0.85)";x.lineWidth=1;
+  x.strokeStyle=p5.watched?"#2dccd3":"rgba(226,27,121,0.85)";x.lineWidth=1;
   if(x.setLineDash)x.setLineDash(A11Y.DASH_WATCH);
   x.beginPath();x.moveTo(hLineX+0.5,SH+2);x.lineTo(hLineX+0.5,H);x.stroke();
   if(x.setLineDash)x.setLineDash(A11Y.DASH_SOLID);}
@@ -4064,13 +4071,77 @@ function hudScopeLoop(){if(VIEW!=="hud"||document.hidden){HUD_LAST_TS=0;HUD_RIDG
   }
   return (best&&best.c)?best.c.skey:null;
  }
- sc.onmousemove=function(ev){var nk=hudScopeHit(ev);
-  if(nk!==HUD_HOVER){HUD_HOVER=nk;var rows=document.querySelectorAll("#cb .row");
-   for(var j=0;j<rows.length;j++){var rk=rows[j].getAttribute("data-k");rows[j].classList.toggle("hi",!!(nk&&rk===nk));}
-   scheduleHudScope();if(typeof window!=="undefined"&&typeof window._opSchedule==="function")window._opSchedule();}};
- sc.onmouseleave=function(){var hadHover=(HUD_HOVER!==null);HUD_HOVER=null;var rows=document.querySelectorAll("#cb .row.hi");for(var j=0;j<rows.length;j++)rows[j].classList.remove("hi");
-  if(hadHover){scheduleHudScope();if(typeof window!=="undefined"&&typeof window._opSchedule==="function")window._opSchedule();}};
+ function syncHoverRows(nk){
+  var rows=document.querySelectorAll("#cb .row");
+  for(var j=0;j<rows.length;j++){
+   var rk=rows[j].getAttribute("data-k");
+   rows[j].classList.toggle("hi",!!(nk&&rk===nk));
+  }
+ }
+ function setScopeHover(nk){
+  if(nk===HUD_HOVER)return;
+  HUD_HOVER=nk;
+  syncHoverRows(nk);
+  scheduleHudScope();
+  if(typeof window!=="undefined"&&typeof window._opSchedule==="function")window._opSchedule();
+ }
+ function orderedScopePeaks(){
+  if(!HUD_PEAKS||!HUD_PEAKS.length)return [];
+  var list=[];
+  for(var i=0;i<HUD_PEAKS.length;i++){
+   var pk=HUD_PEAKS[i];
+   if(pk&&pk.c&&pk.c.skey)list.push(pk);
+  }
+  list.sort(function(a,b){
+   if(a.x!==b.x)return a.x-b.x;
+   if(a.sig!==b.sig)return b.sig-a.sig;
+   var ka=String(a.c.skey),kb=String(b.c.skey);
+   return ka<kb?-1:(ka>kb?1:0);
+  });
+  return list;
+ }
+ sc.onmousemove=function(ev){setScopeHover(hudScopeHit(ev));};
+ sc.onmouseleave=function(){
+  if(HUD_HOVER!==null){setScopeHover(null);}
+  else{syncHoverRows(null);}
+ };
  sc.onclick=function(ev){var hit=hudScopeHit(ev);if(hit)openDrawer(hit);};
+ sc.addEventListener("keydown",function(ev){
+  if(!ev)return;
+  var k=ev.key,kc=ev.keyCode;
+  if(k==="ArrowRight"||k==="Right"||kc===39||k==="ArrowLeft"||k==="Left"||kc===37){
+   if(ev.altKey||ev.ctrlKey||ev.metaKey)return;
+   ev.preventDefault();
+   var list=orderedScopePeaks();
+   if(!list.length){if(HUD_HOVER!==null)setScopeHover(null);return;}
+   var curIdx=-1;
+   if(HUD_HOVER){
+    for(var i=0;i<list.length;i++){
+     if(list[i].c.skey===HUD_HOVER){curIdx=i;break;}
+    }
+   }
+   var isRight=(k==="ArrowRight"||k==="Right"||kc===39);
+   var nextIdx;
+   if(curIdx===-1){
+    nextIdx=isRight?0:(list.length-1);
+   }else{
+    nextIdx=isRight?((curIdx+1)%list.length):((curIdx-1+list.length)%list.length);
+   }
+   setScopeHover(list[nextIdx].c.skey);
+  }else if(k==="Enter"||kc===13){
+   if(ev.altKey||ev.ctrlKey||ev.metaKey)return;
+   if(HUD_HOVER){ev.preventDefault();openDrawer(HUD_HOVER);}
+  }else if(k==="Escape"||k==="Esc"||kc===27){
+   if(HUD_HOVER!==null){
+    setScopeHover(null);
+    ev.preventDefault();
+    ev.stopPropagation();
+   }
+  }
+ });
+ sc.addEventListener("blur",function(){
+  if(HUD_HOVER!==null)setScopeHover(null);
+ });
  var cb=$("cb");if(cb){cb.onmouseover=function(ev){var t=ev.target;while(t&&t!==cb&&!t.getAttribute("data-k"))t=t.parentNode;
   var nk=(t&&t.getAttribute("data-k"))||null;
   if(nk&&nk!==HUD_HOVER){HUD_HOVER=nk;scheduleHudScope();if(typeof window!=="undefined"&&typeof window._opSchedule==="function")window._opSchedule();}};
