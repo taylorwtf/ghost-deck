@@ -995,6 +995,7 @@ def demodulate_wav(
 ) -> Dict[str, Any]:
     """Read a 16-bit PCM WAV file and demodulate an ultrasonic FSK packet."""
     pcm = acoustic_probe.read_wav_pcm16(wav_path)
+    captured_rate = int(pcm["sample_rate"])
     if pcm["n_frames"] <= 0 or pcm["non_zero_frames"] <= 0:
         return {
             "decoded": False,
@@ -1007,15 +1008,18 @@ def demodulate_wav(
             "preamble_corr": 0.0,
             "modulation": modulation,
             "fec": fec,
+            "sample_rate_hz": captured_rate,
         }
-    return demodulate_samples(
+    result = demodulate_samples(
         pcm["channel_samples"][0],
         modulation=modulation,
         fec=fec,
         carriers_hz=carriers_hz,
-        sample_rate=pcm["sample_rate"],
+        sample_rate=captured_rate,
         samples_per_symbol=samples_per_symbol,
     )
+    result["sample_rate_hz"] = captured_rate
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -1404,6 +1408,24 @@ def receive_packet(
                 status=STANDBY_UNSUPPORTED_RATE,
                 reason=STANDBY_UNSUPPORTED_RATE,
                 detail=f"invalid captured wav: {exc}",
+            )
+
+        captured_rate = demod.get("sample_rate_hz")
+        if captured_rate is None or int(captured_rate) != int(sample_rate):
+            return standby_report(
+                stage="stage2_modem_rx",
+                status=STANDBY_UNSUPPORTED_RATE,
+                reason=STANDBY_UNSUPPORTED_RATE,
+                detail=(
+                    f"captured WAV sample rate mismatch: requested {int(sample_rate)} Hz, "
+                    f"got {captured_rate} Hz"
+                ),
+                extra={
+                    "sample_rate_hz": int(sample_rate),
+                    "captured_sample_rate_hz": (
+                        int(captured_rate) if captured_rate is not None else None
+                    ),
+                },
             )
 
         # JSON-safe payload representation (only emit payload when CRC-16 passes)
