@@ -109,6 +109,7 @@ DEFAULT_WINDOW_S = 30.0
 DEFAULT_CALIBRATION_WINDOW_S = 30.0
 DEFAULT_CALIBRATION_MIN_SAMPLES = 3
 DEFAULT_INTERVAL_S = 2.0
+DEFAULT_BSSID_MAX_AGE_S = 6.0
 DEFAULT_MAX_AGE_S = 60.0
 DEFAULT_MIN_VAR_FLOOR = 0.25
 DEFAULT_MIN_STD_FLOOR = 0.5
@@ -1156,7 +1157,10 @@ def read_sensor_orientation_adapter(
             if heading is not None:
                 recent_headings.append(heading)
 
-    if jsonl_file and os.path.isfile(jsonl_file):
+    has_jsonl = bool(
+        jsonl_file and (os.path.isfile(jsonl_file) or os.path.isfile(f"{jsonl_file}.1"))
+    )
+    if has_jsonl and jsonl_file:
         for rec in _read_jsonl_window(jsonl_file, cutoff=cutoff, ts_keys=("ts", "ts_epoch")):
             ts_val = parse_ts_epoch(rec, keys=("ts", "ts_epoch"))
             if ts_val is None or ts_val < cutoff:
@@ -1184,7 +1188,7 @@ def read_sensor_orientation_adapter(
 
     if pitch is None or roll is None:
         reason = "SENSOR_PROBE_ABSENT"
-        if (state_file and os.path.isfile(state_file)) or (jsonl_file and os.path.isfile(jsonl_file)):
+        if (state_file and os.path.isfile(state_file)) or has_jsonl:
             reason = "SENSOR_PROBE_STANDBY_OR_STALE"
         return {
             "adapter": "sensor_probe",
@@ -1416,6 +1420,7 @@ def compute_perturbation_vectors(
     min_var_floor: float = DEFAULT_MIN_VAR_FLOOR,
     min_std_floor: float = DEFAULT_MIN_STD_FLOOR,
     link_threshold: float = DEFAULT_LINK_THRESHOLD,
+    max_bssid_age_s: float = DEFAULT_BSSID_MAX_AGE_S,
 ) -> List[Dict[str, Any]]:
     """Compute normalized band- and width-weighted perturbation vectors per BSSID."""
     if not observations:
@@ -1426,6 +1431,11 @@ def compute_perturbation_vectors(
 
     series_by_bssid: Dict[str, List[float]] = collections.defaultdict(list)
     latest_by_bssid: Dict[str, Dict[str, Any]] = {}
+    last_seen_ts_by_bssid: Dict[str, Optional[float]] = {}
+    last_seen_idx_by_bssid: Dict[str, int] = {}
+    latest_live_ts: Optional[float] = None
+    latest_live_idx = -1
+    live_frame_idx = 0
 
     for obs in observations:
         if not is_live_wifi_motion_observation(obs):
@@ -1433,6 +1443,8 @@ def compute_perturbation_vectors(
         vecs = obs.get("bssid_vectors")
         if not isinstance(vecs, list):
             continue
+        obs_ts = parse_ts_epoch(obs)
+        obs_had_valid = False
         for item in vecs:
             if not isinstance(item, Mapping):
                 continue
@@ -1440,15 +1452,39 @@ def compute_perturbation_vectors(
             rssi = _coerce_float(item.get("rssi_dbm"))
             if not isinstance(bssid, str) or not bssid.strip() or rssi is None:
                 continue
+            obs_had_valid = True
             key = bssid.strip().lower()
             series_by_bssid[key].append(rssi)
             latest_by_bssid[key] = dict(item)
+            last_seen_idx_by_bssid[key] = live_frame_idx
+            if obs_ts is not None:
+                prev_ts = last_seen_ts_by_bssid.get(key)
+                if prev_ts is None or obs_ts >= prev_ts:
+                    last_seen_ts_by_bssid[key] = obs_ts
+        if obs_had_valid:
+            latest_live_idx = live_frame_idx
+            if obs_ts is not None and (latest_live_ts is None or obs_ts >= latest_live_ts):
+                latest_live_ts = obs_ts
+            live_frame_idx += 1
 
     if not latest_by_bssid:
         return []
 
+    max_age = float(max_bssid_age_s)
     results: List[Dict[str, Any]] = []
     for bssid in sorted(latest_by_bssid.keys()):
+        bssid_ts = last_seen_ts_by_bssid.get(bssid)
+        bssid_idx = last_seen_idx_by_bssid[bssid]
+        if max_age <= 0.0:
+            if bssid_idx != latest_live_idx:
+                continue
+        elif latest_live_ts is not None and bssid_ts is not None:
+            if (latest_live_ts - bssid_ts) > max_age:
+                continue
+        else:
+            if (latest_live_idx - bssid_idx) > 2:
+                continue
+
         latest = latest_by_bssid[bssid]
         vals = series_by_bssid[bssid]
         rssi = float(latest["rssi_dbm"])
@@ -1805,6 +1841,7 @@ def infer_room_occupancy(
     link_threshold: float = DEFAULT_LINK_THRESHOLD,
     corr_threshold: float = DEFAULT_CORR_THRESHOLD,
     min_corr_overlap: int = DEFAULT_MIN_CORR_OVERLAP,
+    max_bssid_age_s: float = DEFAULT_BSSID_MAX_AGE_S,
     now: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Run full multi-BSSID perturbation, correlation, zone clustering, and radio fusion."""
@@ -1886,6 +1923,7 @@ def infer_room_occupancy(
         min_var_floor=min_var_floor,
         min_std_floor=min_std_floor,
         link_threshold=link_threshold,
+        max_bssid_age_s=max_bssid_age_s,
     )
     if not pert_vecs:
         return {
@@ -2066,7 +2104,7 @@ class RfRoomMapDaemon:
             state_file=self.sensor_state_path,
             jsonl_file=self.sensor_jsonl_path,
             now=now,
-            max_age_s=max(self.max_age_s, float(calibration_window_s)),
+            max_age_s=float(calibration_window_s),
         )
         baseline = calibrate_room_baseline(
             observations,
@@ -2114,7 +2152,7 @@ class RfRoomMapDaemon:
             jsonl_file=self.sensor_jsonl_path,
             baseline_orientation=base_orient,
             now=now,
-            max_age_s=self.max_age_s,
+            max_age_s=self.window_s,
         )
 
         snapshot = infer_room_occupancy(

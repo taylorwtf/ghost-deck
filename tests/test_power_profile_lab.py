@@ -59,6 +59,7 @@ from deck.lab.power_profile.io_utils import (
     validate_finite_seconds,
 )
 from deck.lab.power_profile.probe import (
+    probe_power_supplies,
     read_battery_telemetry,
     read_thermal_zones,
     read_zram_stats,
@@ -3281,7 +3282,7 @@ class TestBatteryGuard(unittest.TestCase):
             with SingleInstanceLock(lock_path):
                 pass
 
-    def test_early_sigterm_during_probe_before_pmic_mutation_writes_off_state(self) -> None:
+    def test_early_sigterm_during_probe_before_pmic_mutation_writes_standby_state(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             sys_root = _build_synthetic_sysfs(
                 Path(tmp) / "sys",
@@ -3290,6 +3291,7 @@ class TestBatteryGuard(unittest.TestCase):
                 capacity="85",
             )
             state_path = os.path.join(tmp, "guard.state")
+            ready_path = os.path.join(tmp, "ready.json")
             lock_path = os.path.join(tmp, "guard.lock")
             log_path = os.path.join(tmp, "guard.jsonl")
             Path(state_path).write_text("paused 85 1700000000\n", encoding="utf-8")
@@ -3300,6 +3302,7 @@ class TestBatteryGuard(unittest.TestCase):
                 lock_path=lock_path,
                 guard_state_path=state_path,
                 log_path=log_path,
+                ready_file=ready_path,
                 env={ENV_OPT_IN: "1"},
                 install_signals=True,
             )
@@ -3308,13 +3311,19 @@ class TestBatteryGuard(unittest.TestCase):
 
             def probe_and_signal(*args, **kwargs):
                 sigterm_handler_in_probe.append(signal.getsignal(signal.SIGTERM))
-                res = run_capability_probe(*args, **kwargs)
+                res = probe_power_supplies(*args, **kwargs)
                 os.kill(os.getpid(), signal.SIGTERM)
                 return res
 
             with mock.patch(
-                "deck.lab.power_profile.battery_guard.run_capability_probe",
+                "deck.lab.power_profile.battery_guard.probe_power_supplies",
                 side_effect=probe_and_signal,
+            ), mock.patch(
+                "deck.lab.power_profile.probe.probe_cpufreq",
+                side_effect=AssertionError("BatteryGuard.run must not probe cpufreq"),
+            ), mock.patch(
+                "deck.lab.power_profile.probe.probe_devfreq",
+                side_effect=AssertionError("BatteryGuard.run must not probe devfreq"),
             ):
                 res = guard.run()
 
@@ -3325,9 +3334,10 @@ class TestBatteryGuard(unittest.TestCase):
             self.assertIsNone(res["restored_pmic"])
             parts = Path(state_path).read_text(encoding="utf-8").strip().split()
             self.assertEqual(len(parts), 3)
-            self.assertEqual(parts[0], "off")
+            self.assertEqual(parts[0], "standby")
             self.assertEqual(parts[1], "85")
             self.assertTrue(parts[2].isdigit())
+            self.assertFalse(Path(ready_path).exists())
             with SingleInstanceLock(lock_path):
                 pass
 
@@ -3420,7 +3430,7 @@ class TestBatteryGuard(unittest.TestCase):
             self.assertEqual(ready_lock_err["status"], "standby")
             self.assertEqual(ready_lock_err["reason"], STANDBY_WRITE_ERROR)
 
-            # 4. Failed capability probe writes standby to guard.state and ready_file
+            # 4. Empty power_supply probe writes standby to guard.state and ready_file
             Path(state_path).write_text("off 85 1700000000\n", encoding="utf-8")
             Path(ready_path).unlink()
             guard_probe = BatteryGuard(
@@ -3433,16 +3443,16 @@ class TestBatteryGuard(unittest.TestCase):
                 install_signals=False,
             )
             with mock.patch(
-                "deck.lab.power_profile.battery_guard.run_capability_probe",
-                return_value={"status": STATUS_STANDBY, "reason": STANDBY_SYSFS_UNAVAILABLE},
+                "deck.lab.power_profile.battery_guard.probe_power_supplies",
+                return_value={"pmic_controls": {}},
             ):
                 res_probe = guard_probe.run(once=True)
             self.assertEqual(res_probe["status"], STATUS_STANDBY)
-            self.assertEqual(res_probe["reason"], STANDBY_SYSFS_UNAVAILABLE)
+            self.assertEqual(res_probe["reason"], STANDBY_NO_WRITABLE_PMIC)
             self.assertEqual(Path(state_path).read_text(encoding="utf-8").split()[0], "standby")
             ready_probe = json.loads(Path(ready_path).read_text(encoding="utf-8"))
             self.assertEqual(ready_probe["status"], "standby")
-            self.assertEqual(ready_probe["reason"], STANDBY_SYSFS_UNAVAILABLE)
+            self.assertEqual(ready_probe["reason"], STANDBY_NO_WRITABLE_PMIC)
 
             # 5. STANDBY_LOCK_CONTENTION writes ready_file but MUST NOT overwrite guard.state
             Path(state_path).write_text("paused 85 1700000000\n", encoding="utf-8")
