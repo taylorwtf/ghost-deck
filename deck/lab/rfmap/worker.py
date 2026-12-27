@@ -57,6 +57,7 @@ from deck.lab.rfmap.model import (
     RoomOccupancyScorer,
     ScorerConfig,
     is_valid_rssi,
+    is_valid_variance,
     normalize_bssid,
 )
 from deck.lab.runtime import (
@@ -108,11 +109,8 @@ def parse_live_snapshot(
                 if is_valid_rssi(rssi):
                     entry["rssi_dbm"] = float(rssi)
                 var = raw_v.get("variance_dbm2", raw_v.get("variance"))
-                if var is not None:
-                    try:
-                        entry["variance_dbm2"] = max(0.0, float(var))
-                    except (TypeError, ValueError):
-                        pass
+                if is_valid_variance(var):
+                    entry["variance_dbm2"] = float(var)
                 if entry:
                     observations[bssid] = entry
             elif is_valid_rssi(raw_v):
@@ -129,11 +127,8 @@ def parse_live_snapshot(
             if is_valid_rssi(rssi):
                 entry["rssi_dbm"] = float(rssi)
             var = item.get("variance_dbm2", item.get("variance"))
-            if var is not None:
-                try:
-                    entry["variance_dbm2"] = max(0.0, float(var))
-                except (TypeError, ValueError):
-                    pass
+            if is_valid_variance(var):
+                entry["variance_dbm2"] = float(var)
             if entry:
                 observations[bssid] = entry
 

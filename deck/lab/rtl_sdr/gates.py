@@ -29,7 +29,12 @@ from deck.lab.gates import (
     evaluate_soak_gate,
     run_gates_cli,
 )
-from deck.lab.rtl_sdr import DEFAULT_OUT_DIR, RSS_BUDGET_MB
+from deck.lab.rtl_sdr import (
+    DEFAULT_MAX_LOSS_PCT,
+    DEFAULT_MAX_LOST_BYTES,
+    DEFAULT_OUT_DIR,
+    RSS_BUDGET_MB,
+)
 from deck.lab.runtime import load_json_opt as _load_json_opt
 
 
@@ -92,6 +97,9 @@ def evaluate_gate_1(out_dir: Path) -> Dict[str, Any]:
     rss_budget = checks.get("rss_budget")
     usb_reset = bool(vbus.get("usb_reset_detected"))
 
+    raw_metrics = rtl.get("metrics")
+    metrics = raw_metrics if isinstance(raw_metrics, dict) else {}
+
     failures: List[str] = []
     if overall_status != "PASS":
         failures.append(f"probe overall_status={overall_status!r} (expected 'PASS')")
@@ -99,6 +107,33 @@ def evaluate_gate_1(out_dir: Path) -> Dict[str, Any]:
         failures.append(f"/dev/bus/usb permissions: {perm.get('status')}")
     if rtl.get("status") != "PASS":
         failures.append(f"rtl_test status={rtl.get('status')} ({rtl.get('reason')})")
+    if rtl.get("early_exit") is True:
+        failures.append("rtl_test exited early before requested duration")
+
+    if "total_lost_bytes" in metrics:
+        raw_lost_bytes = metrics["total_lost_bytes"]
+        lost_bytes = _as_finite_number(raw_lost_bytes)
+        if lost_bytes is None or lost_bytes < 0.0:
+            failures.append(
+                f"rtl_test metrics.total_lost_bytes is invalid ({raw_lost_bytes!r})"
+            )
+        elif lost_bytes > DEFAULT_MAX_LOST_BYTES:
+            lost_bytes_fmt = int(lost_bytes) if lost_bytes.is_integer() else lost_bytes
+            failures.append(
+                f"rtl_test total_lost_bytes {lost_bytes_fmt} > max {DEFAULT_MAX_LOST_BYTES}"
+            )
+
+    if "sample_loss_pct" in metrics:
+        raw_loss_pct = metrics["sample_loss_pct"]
+        loss_pct = _as_finite_number(raw_loss_pct)
+        if loss_pct is None or loss_pct < 0.0:
+            failures.append(
+                f"rtl_test metrics.sample_loss_pct is invalid ({raw_loss_pct!r})"
+            )
+        elif loss_pct > DEFAULT_MAX_LOSS_PCT:
+            failures.append(
+                f"rtl_test sample_loss_pct {loss_pct}% > max {DEFAULT_MAX_LOSS_PCT}%"
+            )
 
     raw_elapsed = rtl.get("elapsed_sec")
     elapsed = _as_finite_number(raw_elapsed)
@@ -186,8 +221,6 @@ def evaluate_gate_1(out_dir: Path) -> Dict[str, Any]:
             "elapsed_sec": elapsed_out,
         }
 
-    raw_metrics = rtl.get("metrics")
-    metrics = raw_metrics if isinstance(raw_metrics, dict) else {}
     return {
         "gate": 1,
         "name": "rtl_test_60s_stability",
