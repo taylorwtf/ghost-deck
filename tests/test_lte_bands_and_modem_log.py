@@ -23,6 +23,7 @@ if DECK_DIR not in sys.path:
 import deck_server  # noqa: E402
 import lte_bands  # noqa: E402
 import modem_log  # noqa: E402
+import rf_collector  # noqa: E402
 
 
 EXPECTED_BANDS = (
@@ -247,6 +248,224 @@ class TestModemLogFixes(unittest.TestCase):
         sib1_recs3 = [r for r in recs3 if r["type"] == "sib1"]
         self.assertEqual([r["cell_id"] for r in sib1_recs3], [201, 202])
         self.assertEqual(state["last_sib1_rowid"], 2)
+
+        # Recreate rf.db on a distinct inode with older timestamps than the unlinked DB
+        # -> db_recreated resets last_sib1_ts so all rows in the new DB are emitted.
+        old_inode = os.stat(self.db_path).st_ino
+        recreated_path = self.db_path + ".new"
+        _make_sib1_db(
+            recreated_path,
+            rows=[
+                (500.0, 60, 1650, json.dumps({"cell_id": 301, "tac": 6, "mcc": "310", "mnc": "410"})),
+            ],
+        )
+        os.replace(recreated_path, self.db_path)
+        self.assertNotEqual(os.stat(self.db_path).st_ino, old_inode)
+        _, recs4 = self._run_cycle(state, t0=1070.0)
+        sib1_recs4 = [r for r in recs4 if r["type"] == "sib1"]
+        self.assertEqual([r["cell_id"] for r in sib1_recs4], [301])
+        self.assertEqual(state["last_sib1_rowid"], 1)
+        self.assertEqual(state["last_sib1_ts"], 500.0)
+
+    def test_sib1_same_inode_prune_db_no_replay_and_emits_new_rows(self):
+        now = 1_750_000_000.0
+        # 5 recent surviving rows (rowids 1..5) followed by 3 high-rowid expired rows
+        # (e.g., 1970-epoch RTC boot rows or >7-day expired rows at rowids 6..8).
+        surviving = [
+            (now - 300.0 + i * 10.0, 10 + i, 1650, json.dumps({"cell_id": 1000 + i}))
+            for i in range(5)
+        ]
+        expired = [
+            (10.0 + i, 50 + i, 2000, json.dumps({"cell_id": 2000 + i}))
+            for i in range(3)
+        ]
+        _make_sib1_db(self.db_path, rows=surviving + expired)
+        state = {"off": {}, "cells_seen": {}}
+
+        _, recs1 = self._run_cycle(state, t0=now)
+        sib1_recs1 = [r for r in recs1 if r["type"] == "sib1"]
+        self.assertEqual(len(sib1_recs1), 8)
+        self.assertEqual(state["last_sib1_rowid"], 8)
+        self.assertEqual(state["last_sib1_ts"], now - 260.0)
+        inode_before = os.stat(self.db_path).st_ino
+
+        conn = sqlite3.connect(self.db_path)
+        try:
+            self.assertEqual(
+                conn.execute("SELECT COUNT(*) FROM events WHERE kind='modem_sib1'").fetchone()[0],
+                8,
+            )
+            pruned = rf_collector.prune_db(conn, now=now, db_path=self.db_path)
+            self.assertTrue(pruned)
+            max_rowid = conn.execute("SELECT max(rowid) FROM sib1").fetchone()[0]
+            self.assertEqual(max_rowid, 5)
+        finally:
+            conn.close()
+        self.assertEqual(os.stat(self.db_path).st_ino, inode_before)
+
+        # Cycle after high-rowid pruning: cursor resets to surviving max_rowid without replay.
+        _, recs2 = self._run_cycle(state, t0=now + 30.0)
+        self.assertEqual([r for r in recs2 if r["type"] == "sib1"], [])
+        self.assertEqual(state["last_sib1_rowid"], 5)
+
+        conn = sqlite3.connect(self.db_path)
+        try:
+            self.assertEqual(
+                conn.execute("SELECT COUNT(*) FROM events WHERE kind='modem_sib1'").fetchone()[0],
+                8,
+            )
+            # Second idle cycle also emits zero duplicates (proving cursor advanced to 5, not 0).
+            _, recs3 = self._run_cycle(state, t0=now + 60.0)
+            self.assertEqual([r for r in recs3 if r["type"] == "sib1"], [])
+            self.assertEqual(state["last_sib1_rowid"], 5)
+
+            # A newer row inserted after pruning is emitted once.
+            conn.execute(
+                "INSERT INTO sib1(ts,pci,earfcn,data) VALUES(?,?,?,?)",
+                (now + 70.0, 99, 5110, json.dumps({"cell_id": 3001})),
+            )
+            conn.commit()
+            new_rowid = conn.execute("SELECT max(rowid) FROM sib1").fetchone()[0]
+        finally:
+            conn.close()
+
+        _, recs4 = self._run_cycle(state, t0=now + 80.0)
+        sib1_recs4 = [r for r in recs4 if r["type"] == "sib1"]
+        self.assertEqual([r["cell_id"] for r in sib1_recs4], [3001])
+        self.assertEqual(state["last_sib1_rowid"], new_rowid)
+        self.assertEqual(state["last_sib1_ts"], now + 70.0)
+
+        conn = sqlite3.connect(self.db_path)
+        try:
+            self.assertEqual(
+                conn.execute("SELECT COUNT(*) FROM events WHERE kind='modem_sib1'").fetchone()[0],
+                9,
+            )
+        finally:
+            conn.close()
+
+    def test_sib1_same_inode_vacuum_renumbering_no_replay_and_emits_new_rows(self):
+        now = 1_750_000_000.0
+        # Insert 15 rows (rowids 1..15), delete first 10 so surviving 5 rows have rowids 11..15.
+        rows = [
+            (now - 500.0 + i * 10.0, 10 + i, 1650, json.dumps({"cell_id": 4000 + i}))
+            for i in range(15)
+        ]
+        _make_sib1_db(self.db_path, rows=rows)
+        conn = sqlite3.connect(self.db_path)
+        try:
+            conn.execute("DELETE FROM sib1 WHERE rowid <= 10")
+            conn.commit()
+            self.assertEqual(conn.execute("SELECT min(rowid), max(rowid) FROM sib1").fetchone(), (11, 15))
+        finally:
+            conn.close()
+
+        state = {"off": {}, "cells_seen": {}}
+        _, recs1 = self._run_cycle(state, t0=now)
+        self.assertEqual(len([r for r in recs1 if r["type"] == "sib1"]), 5)
+        self.assertEqual(state["last_sib1_rowid"], 15)
+        inode_before = os.stat(self.db_path).st_ino
+
+        # Drop any secondary indexes on sib1 so SQLite VACUUM deterministically renumbers
+        # implicit rowids from 11..15 down to 1..5 on the same inode.
+        conn = sqlite3.connect(self.db_path)
+        try:
+            idx_names = [
+                r[0]
+                for r in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='sib1'"
+                ).fetchall()
+            ]
+            for name in idx_names:
+                conn.execute(f'DROP INDEX IF EXISTS "{name}"')
+            conn.commit()
+            conn.execute("VACUUM")
+            self.assertEqual(conn.execute("SELECT min(rowid), max(rowid) FROM sib1").fetchone(), (1, 5))
+        finally:
+            conn.close()
+        self.assertEqual(os.stat(self.db_path).st_ino, inode_before)
+
+        # Cycle after VACUUM: zero duplicate modem.jsonl or events rows; cursor advances to 5.
+        _, recs2 = self._run_cycle(state, t0=now + 30.0)
+        self.assertEqual([r for r in recs2 if r["type"] == "sib1"], [])
+        self.assertEqual(state["last_sib1_rowid"], 5)
+
+        conn = sqlite3.connect(self.db_path)
+        try:
+            self.assertEqual(
+                conn.execute("SELECT COUNT(*) FROM events WHERE kind='modem_sib1'").fetchone()[0],
+                5,
+            )
+            # Insert a newer row after VACUUM and verify it is emitted.
+            conn.execute(
+                "INSERT INTO sib1(ts,pci,earfcn,data) VALUES(?,?,?,?)",
+                (now + 40.0, 77, 2000, json.dumps({"cell_id": 5001})),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        _, recs3 = self._run_cycle(state, t0=now + 50.0)
+        sib1_recs3 = [r for r in recs3 if r["type"] == "sib1"]
+        self.assertEqual([r["cell_id"] for r in sib1_recs3], [5001])
+        self.assertEqual(state["last_sib1_rowid"], 6)
+        self.assertEqual(state["last_sib1_ts"], now + 40.0)
+
+        conn = sqlite3.connect(self.db_path)
+        try:
+            self.assertEqual(
+                conn.execute("SELECT COUNT(*) FROM events WHERE kind='modem_sib1'").fetchone()[0],
+                6,
+            )
+        finally:
+            conn.close()
+
+    def test_sib1_same_inode_empty_table_and_zero_ts_fallback(self):
+        now = 1_750_000_000.0
+        _make_sib1_db(
+            self.db_path,
+            rows=[
+                (now - 20.0, 10, 1650, json.dumps({"cell_id": 6001})),
+                (now - 10.0, 20, 2000, json.dumps({"cell_id": 6002})),
+            ],
+        )
+        state = {"off": {}, "cells_seen": {}}
+        self._run_cycle(state, t0=now)
+        self.assertEqual(state["last_sib1_rowid"], 2)
+
+        # Prune all rows -> sib1_max_rowid is None -> cursor resets to 0.
+        conn = sqlite3.connect(self.db_path)
+        try:
+            conn.execute("DELETE FROM sib1")
+            conn.commit()
+        finally:
+            conn.close()
+
+        _, recs_empty = self._run_cycle(state, t0=now + 10.0)
+        self.assertEqual([r for r in recs_empty if r["type"] == "sib1"], [])
+        self.assertEqual(state["last_sib1_rowid"], 0)
+
+        # Next inserted row is emitted cleanly.
+        conn = sqlite3.connect(self.db_path)
+        try:
+            conn.execute(
+                "INSERT INTO sib1(ts,pci,earfcn,data) VALUES(?,?,?,?)",
+                (now + 20.0, 30, 5110, json.dumps({"cell_id": 6003})),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        _, recs_after = self._run_cycle(state, t0=now + 30.0)
+        self.assertEqual([r["cell_id"] for r in recs_after if r["type"] == "sib1"], [6003])
+        self.assertEqual(state["last_sib1_rowid"], 1)
+
+        # Same-inode reset when last_sib1_ts is 0 falls back to WHERE rowid > 0.
+        state["last_sib1_rowid"] = 10
+        state["last_sib1_ts"] = 0
+        _, recs_fallback = self._run_cycle(state, t0=now + 40.0)
+        self.assertEqual([r["cell_id"] for r in recs_fallback if r["type"] == "sib1"], [6003])
+        self.assertEqual(state["last_sib1_rowid"], 1)
 
     def test_sib1_legacy_state_without_last_sib1_rowid_migrates_without_reemit(self):
         _make_sib1_db(
