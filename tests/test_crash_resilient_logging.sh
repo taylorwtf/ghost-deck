@@ -1176,7 +1176,7 @@ EOF
   CAP_OWNER_LOCK="${_rb_fmt_log}.rotate.lock" CAP_OWNER_OUT="$_rb_fmt_cap" CAP_OWNER_MODE="$_rb_fmt_mode_cap" \
     LOG_ROTATE_PROC_BOOT_ID="$_rb_fmt_boot" LOG_ROTATE_PROC_UPTIME="$_rb_fmt_up" \
     PATH="$RL_TEST_ROOT/bin_cap_owner:$_ORIG_PATH" \
-    sh -c "$_rb_load_cmd; rotate_log \"\$1\" 32 3 30 1" _ "$_rb_fmt_log"
+    sh -c "$_rb_load_cmd; $_rb_rot_fn \"\$1\" 32 3 30 1" _ "$_rb_fmt_log"
   assert_eq "$_rb_label: 4-field owner capture rotation returns 0" "0" "$?"
   _rb_c_pid=""; _rb_c_mono=""; _rb_c_tok=""; _rb_c_bid=""; _rb_c_extra=""
   read -r _rb_c_pid _rb_c_mono _rb_c_tok _rb_c_bid _rb_c_extra < "$_rb_fmt_cap" 2>/dev/null || true
@@ -1199,7 +1199,7 @@ EOF
   CAP_OWNER_LOCK="${_rb_dash_log}.rotate.lock" CAP_OWNER_OUT="$_rb_fmt_cap" CAP_OWNER_MODE="$_rb_fmt_mode_cap" \
     LOG_ROTATE_PROC_BOOT_ID="/nonexistent/boot_id" LOG_ROTATE_PROC_UPTIME="$_rb_fmt_up" \
     PATH="$RL_TEST_ROOT/bin_cap_owner:$_ORIG_PATH" \
-    sh -c "$_rb_load_cmd; rotate_log \"\$1\" 32 3 30 1" _ "$_rb_dash_log"
+    sh -c "$_rb_load_cmd; $_rb_rot_fn \"\$1\" 32 3 30 1" _ "$_rb_dash_log"
   assert_eq "$_rb_label: unreadable boot_id rotation returns 0" "0" "$?"
   _rb_d_pid=""; _rb_d_mono=""; _rb_d_tok=""; _rb_d_bid=""; _rb_d_extra=""
   read -r _rb_d_pid _rb_d_mono _rb_d_tok _rb_d_bid _rb_d_extra < "$_rb_fmt_cap" 2>/dev/null || true
@@ -1216,7 +1216,7 @@ EOF
   printf '%s 10 prior_tok 11111111-1111-1111-1111-111111111111\n' "$$" > "${_rb_early_log}.rotate.lock/owner"
   _rb_et0=$(awk '{split($1,a,"."); print a[1]}' /proc/uptime 2>/dev/null || echo 0)
   LOG_ROTATE_PROC_BOOT_ID="$_rb_cur_boot" LOG_ROTATE_PROC_UPTIME="$_rb_cur_up" \
-    sh -c "$_rb_load_cmd; rotate_log \"\$1\" 32 3 30 5" _ "$_rb_early_log"
+    sh -c "$_rb_load_cmd; $_rb_rot_fn \"\$1\" 32 3 30 5" _ "$_rb_early_log"
   _rb_early_rc=$?
   _rb_et1=$(awk '{split($1,a,"."); print a[1]}' /proc/uptime 2>/dev/null || echo 0)
   assert_eq "$_rb_label: prior-boot boot_id mismatch returns 0" "0" "$_rb_early_rc"
@@ -1241,7 +1241,7 @@ EOF
   touch -t 202001010000 "${_rb_mreset_log}.rotate.lock" 2>/dev/null || true
   _rb_mt0=$(awk '{split($1,a,"."); print a[1]}' /proc/uptime 2>/dev/null || echo 0)
   LOG_ROTATE_PROC_UPTIME="$_rb_cur_up" \
-    sh -c "$_rb_load_cmd; rotate_log \"\$1\" 32 3 30 5" _ "$_rb_mreset_log"
+    sh -c "$_rb_load_cmd; $_rb_rot_fn \"\$1\" 32 3 30 5" _ "$_rb_mreset_log"
   _rb_mreset_rc=$?
   _rb_mt1=$(awk '{split($1,a,"."); print a[1]}' /proc/uptime 2>/dev/null || echo 0)
   assert_eq "$_rb_label: 3-field monotonic regression returns 0" "0" "$_rb_mreset_rc"
@@ -1265,7 +1265,7 @@ EOF
   printf '%s 16 same_boot_tok 22222222-2222-2222-2222-222222222222\n' "$$" > "${_rb_skew_log}.rotate.lock/owner"
   touch -t 202001010000 "${_rb_skew_log}.rotate.lock" 2>/dev/null || true
   LOG_ROTATE_PROC_BOOT_ID="$_rb_cur_boot" LOG_ROTATE_PROC_UPTIME="$_rb_cur_up" \
-    sh -c "$_rb_load_cmd; rotate_log \"\$1\" 32 3 30 0" _ "$_rb_skew_log"
+    sh -c "$_rb_load_cmd; $_rb_rot_fn \"\$1\" 32 3 30 0" _ "$_rb_skew_log"
   assert_eq "$_rb_label: same-boot 1s skew returns 0" "0" "$?"
   if [ -d "${_rb_skew_log}.rotate.lock" ] && [ -f "${_rb_skew_log}.rotate.lock/owner" ]; then
     pass "$_rb_label: same-boot 1s skew lock is respected"

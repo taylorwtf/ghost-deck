@@ -363,6 +363,40 @@ console.log(JSON.stringify(snapshot()));
         self.assertTrue(res["nightClass"])
         self.assertEqual(res["sndClicks"], 0)
 
+    def test_startup_sleep_mutes_when_sound_is_on_and_preserves_manual_unmute(self):
+        script = _build_harness({"deck_scene": "sleep"}, initial_snd=True) + """
+var results = {};
+results.startup = snapshot();
+sndBtn.click();
+results.unmuted = snapshot();
+syncSceneDom(SCENE);
+results.afterSync = snapshot();
+console.log(JSON.stringify(results));
+"""
+        res = _run_node(script)
+        self.assertEqual(res["startup"]["SCENE"], "sleep")
+        self.assertTrue(res["startup"]["sleepClass"])
+        self.assertFalse(res["startup"]["SND"])
+        self.assertEqual(res["startup"]["sndClicks"], 1)
+
+        self.assertTrue(res["unmuted"]["SND"])
+        self.assertEqual(res["unmuted"]["sndClicks"], 2)
+
+        self.assertTrue(res["afterSync"]["SND"])
+        self.assertEqual(res["afterSync"]["sndClicks"], 2)
+
+        for non_sleep in ("patrol", "hunt"):
+            with self.subTest(scene=non_sleep):
+                script = _build_harness(
+                    {"deck_scene": non_sleep}, initial_snd=True
+                ) + """
+console.log(JSON.stringify(snapshot()));
+"""
+                res_ns = _run_node(script)
+                self.assertEqual(res_ns["SCENE"], non_sleep)
+                self.assertTrue(res_ns["SND"])
+                self.assertEqual(res_ns["sndClicks"], 0)
+
 
 @unittest.skipIf(sync_playwright is None, "playwright is not installed")
 class TestSleepSceneQuietingBrowser(unittest.TestCase):
@@ -611,6 +645,405 @@ class TestSleepSceneQuietingBrowser(unittest.TestCase):
             self.assertEqual(errors, [])
         finally:
             ctx.close()
+
+    def test_sleep_reload_mutes_audio_and_preserves_manual_unmute(self):
+        ctx, page, errors = self._open_page(
+            init_script="localStorage.setItem('deck_scene', 'sleep');",
+            boot_param="0",
+        )
+        try:
+            first = page.evaluate(
+                """() => {
+                    var btn = document.getElementById('sndBtn');
+                    return {
+                        scene: SCENE,
+                        snd: SND,
+                        text: btn ? btn.textContent : null,
+                        hasOn: btn ? btn.classList.contains('on') : null
+                    };
+                }"""
+            )
+            self.assertEqual(first["scene"], "sleep")
+            self.assertFalse(first["snd"])
+            self.assertEqual(first["text"], "MUTE")
+            self.assertFalse(first["hasOn"])
+
+            page.reload(wait_until="domcontentloaded")
+            page.wait_for_selector("#main", timeout=10000)
+            page.wait_for_timeout(200)
+
+            reloaded = page.evaluate(
+                """() => {
+                    var bz = document.getElementById('bootz');
+                    if (bz) bz.style.display = 'none';
+                    var btn = document.getElementById('sndBtn');
+                    return {
+                        scene: SCENE,
+                        snd: SND,
+                        text: btn ? btn.textContent : null,
+                        hasOn: btn ? btn.classList.contains('on') : null
+                    };
+                }"""
+            )
+            self.assertEqual(reloaded["scene"], "sleep")
+            self.assertFalse(reloaded["snd"])
+            self.assertEqual(reloaded["text"], "MUTE")
+            self.assertFalse(reloaded["hasOn"])
+
+            # Manual unmute during SLEEP must persist across syncSceneDom(SCENE).
+            page.click("#sndBtn")
+            after_unmute = page.evaluate(
+                """() => {
+                    syncSceneDom(SCENE);
+                    var btn = document.getElementById('sndBtn');
+                    return {
+                        scene: SCENE,
+                        snd: SND,
+                        text: btn ? btn.textContent : null,
+                        hasOn: btn ? btn.classList.contains('on') : null
+                    };
+                }"""
+            )
+            self.assertEqual(after_unmute["scene"], "sleep")
+            self.assertTrue(after_unmute["snd"])
+            self.assertEqual(after_unmute["text"], "SND")
+            self.assertTrue(after_unmute["hasOn"])
+            self.assertEqual(errors, [])
+        finally:
+            ctx.close()
+
+    def test_sleep_time_machine_pause_and_drawer_open_trigger_one_shot_redraws(self):
+        ctx, page, errors = self._open_page(boot_param="0")
+        try:
+            page.evaluate(
+                """() => {
+                    window.__drawCounts = { hud: 0, op: 0 };
+                    window.__hudTexts = [];
+                    var hudC = document.getElementById('hudScopeC');
+                    var opC = document.getElementById('opCanvas');
+                    var hudCtx = hudC.getContext('2d');
+                    var opCtx = opC.getContext('2d');
+                    var origHudFill = hudCtx.fillRect.bind(hudCtx);
+                    hudCtx.fillRect = function() {
+                        window.__drawCounts.hud++;
+                        return origHudFill.apply(this, arguments);
+                    };
+                    var origHudText = hudCtx.fillText.bind(hudCtx);
+                    hudCtx.fillText = function(txt) {
+                        window.__hudTexts.push(String(txt));
+                        return origHudText.apply(this, arguments);
+                    };
+                    var origOpClear = opCtx.clearRect.bind(opCtx);
+                    opCtx.clearRect = function() {
+                        window.__drawCounts.op++;
+                        return origOpClear.apply(this, arguments);
+                    };
+
+                    IS_CACHED = false;
+                    lastMsg = Date.now();
+                    updateHudScope([
+                        { id: 'CORP-AP-01', skey: 'wifi:aa:bb:cc:dd:ee:01', type: 'WIFI BSS', mhz: 2437, sig: -48 }
+                    ]);
+                    tickClock();
+                    applyScene('sleep');
+                }"""
+            )
+            page.wait_for_timeout(150)
+
+            # Enter Time Machine replay and start playback so clicking #tmpb takes the pause branch.
+            page.evaluate(
+                """() => {
+                    tmSet(10);
+                    document.getElementById('tmpb').click();
+                }"""
+            )
+            page.wait_for_timeout(120)
+
+            page.evaluate(
+                """() => {
+                    window.__drawCounts.hud = 0;
+                    window.__drawCounts.op = 0;
+                    window.__hudTexts = [];
+                    window.__hudFrmStart = HUD_FRM;
+                    document.getElementById('tmpb').click();
+                }"""
+            )
+            page.wait_for_timeout(160)
+            paused = page.evaluate(
+                """() => ({
+                    tmPlay: TM.play,
+                    hudFrames: HUD_FRM - window.__hudFrmStart,
+                    hudDraws: window.__drawCounts.hud,
+                    opDraws: window.__drawCounts.op,
+                    hudRaf: HUD_RAF,
+                    hudTexts: window.__hudTexts.slice(),
+                    opState: document.getElementById('opState').textContent
+                })"""
+            )
+            self.assertFalse(paused["tmPlay"])
+            self.assertEqual(paused["hudFrames"], 1)
+            self.assertGreater(paused["hudDraws"], 0)
+            self.assertEqual(paused["opDraws"], 1)
+            self.assertEqual(paused["hudRaf"], 0)
+            self.assertIn("PAUSED", paused["hudTexts"])
+            self.assertEqual(paused["opState"], "PAUSED")
+
+            # Confirm zero idle redraws after Time Machine pause.
+            page.evaluate(
+                """() => {
+                    window.__drawCounts.hud = 0;
+                    window.__drawCounts.op = 0;
+                    window.__hudFrmStart = HUD_FRM;
+                }"""
+            )
+            page.wait_for_timeout(350)
+            idle_after_pause = page.evaluate(
+                """() => ({
+                    hudFrames: HUD_FRM - window.__hudFrmStart,
+                    opDraws: window.__drawCounts.op
+                })"""
+            )
+            self.assertEqual(idle_after_pause["hudFrames"], 0)
+            self.assertEqual(idle_after_pause["opDraws"], 0)
+
+            # Return to LIVE, keep telemetry fresh, and open contact drawer in SLEEP.
+            page.evaluate(
+                """() => {
+                    tmLive();
+                    IS_CACHED = false;
+                    lastMsg = Date.now();
+                    updateHudScope([
+                        { id: 'CORP-AP-01', skey: 'wifi:aa:bb:cc:dd:ee:01', type: 'WIFI BSS', mhz: 2437, sig: -48 }
+                    ]);
+                    tickClock();
+                }"""
+            )
+            page.wait_for_timeout(150)
+
+            page.evaluate(
+                """() => {
+                    window.__drawCounts.op = 0;
+                    openDrawer('wifi:aa:bb:cc:dd:ee:01');
+                }"""
+            )
+            page.wait_for_function(
+                "() => document.getElementById('drawer').style.display === 'block'",
+                timeout=5000,
+            )
+            page.wait_for_timeout(150)
+            opened = page.evaluate(
+                """() => ({
+                    opDraws: window.__drawCounts.op,
+                    opState: document.getElementById('opState').textContent,
+                    opFocus: document.getElementById('opFocus').textContent
+                })"""
+            )
+            self.assertEqual(opened["opDraws"], 1)
+            self.assertEqual(opened["opState"], "TARGET LOCK")
+            self.assertEqual(opened["opFocus"], "CORP-AP-01")
+            self.assertEqual(errors, [])
+        finally:
+            ctx.close()
+
+    def test_sleep_disconnect_and_staleness_boundary_trigger_one_shot_redraws(self):
+        ws_stub_init = """
+        window.__wsInstances = [];
+        window.WebSocket = function(url) {
+            this.url = url;
+            this.readyState = 1;
+            this.close = function() { this.readyState = 3; };
+            window.__wsInstances.push(this);
+        };
+        """
+        ctx, page, errors = self._open_page(init_script=ws_stub_init, boot_param="0")
+        try:
+            page.evaluate(
+                """() => {
+                    window.__drawCounts = { hud: 0, op: 0 };
+                    window.__hudTexts = [];
+                    var hudC = document.getElementById('hudScopeC');
+                    var opC = document.getElementById('opCanvas');
+                    var hudCtx = hudC.getContext('2d');
+                    var opCtx = opC.getContext('2d');
+                    var origHudFill = hudCtx.fillRect.bind(hudCtx);
+                    hudCtx.fillRect = function() {
+                        window.__drawCounts.hud++;
+                        return origHudFill.apply(this, arguments);
+                    };
+                    var origHudText = hudCtx.fillText.bind(hudCtx);
+                    hudCtx.fillText = function(txt) {
+                        window.__hudTexts.push(String(txt));
+                        return origHudText.apply(this, arguments);
+                    };
+                    var origOpClear = opCtx.clearRect.bind(opCtx);
+                    opCtx.clearRect = function() {
+                        window.__drawCounts.op++;
+                        return origOpClear.apply(this, arguments);
+                    };
+
+                    IS_CACHED = false;
+                    lastMsg = Date.now();
+                    updateHudScope([
+                        { id: 'CORP-AP-01', skey: 'wifi:aa:bb:cc:dd:ee:01', type: 'WIFI BSS', mhz: 2437, sig: -48 }
+                    ]);
+                    tickClock();
+                    applyScene('sleep');
+                }"""
+            )
+            page.wait_for_timeout(150)
+
+            # 1) WebSocket close sets lastMsg = 0 and triggers one-shot STALE redraws.
+            page.evaluate(
+                """() => {
+                    window.__drawCounts.hud = 0;
+                    window.__drawCounts.op = 0;
+                    window.__hudTexts = [];
+                    window.__hudFrmStart = HUD_FRM;
+                    var sock = window.__wsInstances[window.__wsInstances.length - 1];
+                    if (sock && typeof sock.onclose === 'function') sock.onclose();
+                }"""
+            )
+            page.wait_for_timeout(160)
+            after_close = page.evaluate(
+                """() => ({
+                    lastMsg: lastMsg,
+                    hudFrames: HUD_FRM - window.__hudFrmStart,
+                    opDraws: window.__drawCounts.op,
+                    hudRaf: HUD_RAF,
+                    hudTexts: window.__hudTexts.slice(),
+                    opState: document.getElementById('opState').textContent
+                })"""
+            )
+            self.assertEqual(after_close["lastMsg"], 0)
+            self.assertEqual(after_close["hudFrames"], 1)
+            self.assertEqual(after_close["opDraws"], 1)
+            self.assertEqual(after_close["hudRaf"], 0)
+            self.assertIn("STALE", after_close["hudTexts"])
+            self.assertEqual(after_close["opState"], "STALE")
+
+            # Crossing a 1s tickClock interval while steady-stale produces zero idle redraws.
+            page.evaluate(
+                """() => {
+                    window.__drawCounts.hud = 0;
+                    window.__drawCounts.op = 0;
+                    window.__hudFrmStart = HUD_FRM;
+                }"""
+            )
+            page.wait_for_timeout(1150)
+            steady_stale_after_close = page.evaluate(
+                """() => ({
+                    hudFrames: HUD_FRM - window.__hudFrmStart,
+                    opDraws: window.__drawCounts.op
+                })"""
+            )
+            self.assertEqual(steady_stale_after_close["hudFrames"], 0)
+            self.assertEqual(steady_stale_after_close["opDraws"], 0)
+
+            # 2) Restore fresh telemetry, verify no redraw while fresh, then cross 20s staleness edge.
+            page.evaluate(
+                """() => {
+                    IS_CACHED = false;
+                    lastMsg = Date.now();
+                    updateHudScope([
+                        { id: 'CORP-AP-01', skey: 'wifi:aa:bb:cc:dd:ee:01', type: 'WIFI BSS', mhz: 2437, sig: -48 }
+                    ]);
+                    tickClock();
+                }"""
+            )
+            page.wait_for_timeout(150)
+
+            page.evaluate(
+                """() => {
+                    window.__drawCounts.hud = 0;
+                    window.__drawCounts.op = 0;
+                    window.__hudFrmStart = HUD_FRM;
+                    tickClock();
+                }"""
+            )
+            page.wait_for_timeout(120)
+            while_fresh = page.evaluate(
+                """() => ({
+                    hudFrames: HUD_FRM - window.__hudFrmStart,
+                    opDraws: window.__drawCounts.op,
+                    opState: document.getElementById('opState').textContent
+                })"""
+            )
+            self.assertEqual(while_fresh["hudFrames"], 0)
+            self.assertEqual(while_fresh["opDraws"], 0)
+            self.assertEqual(while_fresh["opState"], "TRACKING 1")
+
+            page.evaluate(
+                """() => {
+                    window.__drawCounts.hud = 0;
+                    window.__drawCounts.op = 0;
+                    window.__hudTexts = [];
+                    window.__hudFrmStart = HUD_FRM;
+                    lastMsg = Date.now() - 25000;
+                    tickClock();
+                }"""
+            )
+            page.wait_for_timeout(160)
+            at_stale_edge = page.evaluate(
+                """() => ({
+                    hudFrames: HUD_FRM - window.__hudFrmStart,
+                    opDraws: window.__drawCounts.op,
+                    hudRaf: HUD_RAF,
+                    hudTexts: window.__hudTexts.slice(),
+                    opState: document.getElementById('opState').textContent
+                })"""
+            )
+            self.assertEqual(at_stale_edge["hudFrames"], 1)
+            self.assertEqual(at_stale_edge["opDraws"], 1)
+            self.assertEqual(at_stale_edge["hudRaf"], 0)
+            self.assertIn("STALE", at_stale_edge["hudTexts"])
+            self.assertEqual(at_stale_edge["opState"], "STALE")
+
+            # Subsequent tickClock calls and 1s interval ticks while steady-stale produce zero redraws.
+            page.evaluate(
+                """() => {
+                    window.__drawCounts.hud = 0;
+                    window.__drawCounts.op = 0;
+                    window.__hudFrmStart = HUD_FRM;
+                    tickClock();
+                }"""
+            )
+            page.wait_for_timeout(1150)
+            steady_stale = page.evaluate(
+                """() => ({
+                    hudFrames: HUD_FRM - window.__hudFrmStart,
+                    opDraws: window.__drawCounts.op
+                })"""
+            )
+            self.assertEqual(steady_stale["hudFrames"], 0)
+            self.assertEqual(steady_stale["opDraws"], 0)
+
+            # Fresh telemetry resets _sleepWasStale so a later 20s timeout re-triggers once.
+            page.evaluate(
+                """() => {
+                    lastMsg = Date.now();
+                    tickClock();
+                    window.__drawCounts.hud = 0;
+                    window.__drawCounts.op = 0;
+                    window.__hudFrmStart = HUD_FRM;
+                    lastMsg = Date.now() - 25000;
+                    tickClock();
+                }"""
+            )
+            page.wait_for_timeout(160)
+            rearmed = page.evaluate(
+                """() => ({
+                    hudFrames: HUD_FRM - window.__hudFrmStart,
+                    opDraws: window.__drawCounts.op,
+                    hudRaf: HUD_RAF
+                })"""
+            )
+            self.assertEqual(rearmed["hudFrames"], 1)
+            self.assertEqual(rearmed["opDraws"], 1)
+            self.assertEqual(rearmed["hudRaf"], 0)
+            self.assertEqual(errors, [])
+        finally:
+            ctx.close()
+
 
 
 if __name__ == "__main__":
