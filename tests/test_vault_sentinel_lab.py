@@ -28,6 +28,7 @@ from deck.lab.vault_sentinel import (
     STATE_DEGRADED_LEDGER_CORRUPT,
     STATE_LIVE_SENTINEL,
     STATE_LIVE_VAULT_SEALED,
+    STATE_PREFLIGHT_DEGRADED,
     STATE_PREFLIGHT_READY,
     STATE_STANDBY_LOCK_CONTENTION,
     STATE_STANDBY_NO_DEBUGFS,
@@ -1383,6 +1384,139 @@ class TestSignedVaultLedgerAndVerification(unittest.TestCase):
         )
         self.assertTrue(ver["passed"], ver)
         self.assertEqual(ver["verified_count"], 5)
+
+    def test_seal_missing_rfdb_returns_degraded_without_orphaned_key(self) -> None:
+        missing_out = self.root / "missing_rfdb_out"
+        res = seal_ring_manifest(
+            out_dir=missing_out,
+            rfdb_path=self.root / "nonexistent_rf.db",
+            ring_dirs=(self.ring_dir,),
+            hwrng_path=self.hwrng,
+        )
+        self.assertEqual(res["state"], STATE_PREFLIGHT_DEGRADED)
+        self.assertEqual(res["sealed_new"], 0)
+        self.assertEqual(res["total_sealed"], 0)
+        self.assertIsNone(res["key_id"])
+        self.assertEqual(res["synthetic_records"], 0)
+        self.assertFalse((missing_out / "vault_key.json").exists())
+        self.assertFalse((missing_out / "vault_ledger.jsonl").exists())
+
+    def test_seal_empty_ring_manifest_returns_degraded_without_orphaned_key(self) -> None:
+        empty_db = self.root / "empty_rf.db"
+        conn = sqlite3.connect(str(empty_db))
+        try:
+            conn.execute(
+                "CREATE TABLE ring_manifest"
+                "(path TEXT PRIMARY KEY, size INTEGER, sha TEXT, ts REAL)"
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        empty_out = self.root / "empty_manifest_out"
+        res = seal_ring_manifest(
+            out_dir=empty_out,
+            rfdb_path=empty_db,
+            ring_dirs=(self.ring_dir,),
+            hwrng_path=self.hwrng,
+        )
+        self.assertEqual(res["state"], STATE_PREFLIGHT_DEGRADED)
+        self.assertEqual(res["sealed_new"], 0)
+        self.assertEqual(res["total_sealed"], 0)
+        self.assertIsNone(res["key_id"])
+        self.assertEqual(res["synthetic_records"], 0)
+        self.assertFalse((empty_out / "vault_key.json").exists())
+        self.assertFalse((empty_out / "vault_ledger.jsonl").exists())
+
+    def test_seal_all_skipped_segments_returns_degraded_not_live(self) -> None:
+        skipped_db = self.root / "skipped_rf.db"
+        skipped_ring = self.root / "skipped_ring"
+        skipped_ring.mkdir()
+        bad_file = skipped_ring / "bad_sha.dlf"
+        bad_file.write_bytes(b"ACTUAL-BYTES")
+        conn = sqlite3.connect(str(skipped_db))
+        try:
+            conn.execute(
+                "CREATE TABLE ring_manifest"
+                "(path TEXT PRIMARY KEY, size INTEGER, sha TEXT, ts REAL)"
+            )
+            conn.execute(
+                "INSERT INTO ring_manifest VALUES(?,?,?,?)",
+                ("missing_seg.dlf", 128, "a" * 64, 1760000001.0),
+            )
+            conn.execute(
+                "INSERT INTO ring_manifest VALUES(?,?,?,?)",
+                ("bad_sha.dlf", 12, "b" * 64, 1760000002.0),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        skipped_out = self.root / "skipped_out"
+        res = seal_ring_manifest(
+            out_dir=skipped_out,
+            rfdb_path=skipped_db,
+            ring_dirs=(skipped_ring,),
+            hwrng_path=self.hwrng,
+        )
+        self.assertEqual(res["state"], STATE_PREFLIGHT_DEGRADED)
+        self.assertEqual(res["sealed_new"], 0)
+        self.assertEqual(res["total_sealed"], 0)
+        self.assertEqual(len(res["skipped"]), 2)
+        self.assertEqual(res["synthetic_records"], 0)
+        self.assertFalse((skipped_out / "vault_ledger.jsonl").exists())
+
+    def test_seal_corrupt_ledger_with_missing_rfdb_still_returns_corrupt(self) -> None:
+        corrupt_out = self.root / "corrupt_missing_rfdb_out"
+        corrupt_out.mkdir(parents=True, exist_ok=True)
+        (corrupt_out / "vault_ledger.jsonl").write_text(
+            "{not valid json\n", encoding="utf-8"
+        )
+        res = seal_ring_manifest(
+            out_dir=corrupt_out,
+            rfdb_path=self.root / "nonexistent_rf.db",
+            ring_dirs=(self.ring_dir,),
+            hwrng_path=self.hwrng,
+        )
+        self.assertEqual(res["state"], STATE_DEGRADED_LEDGER_CORRUPT)
+        self.assertEqual(res["sealed_new"], 0)
+        self.assertEqual(res["total_sealed"], 0)
+        self.assertFalse((corrupt_out / "vault_key.json").exists())
+
+    def test_run_probe_seal_vault_preserves_standby_no_debugfs_when_rfdb_missing(
+        self,
+    ) -> None:
+        probe_out = self.root / "probe_standby_out"
+        code, report = run_probe(
+            out_dir=probe_out,
+            env={ENV_OPT_IN: "1"},
+            hwrng_path=self.hwrng,
+            tracing_dir=self.root / "no_tracing",
+            proc_mounts_path=self.root / "no_mounts",
+            rfdb_path=self.root / "nonexistent_rf.db",
+            ring_dirs=(self.ring_dir,),
+            sys_root=self.root / "no_sys",
+            seal_vault=True,
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(report["state"], STATE_STANDBY_NO_DEBUGFS)
+        self.assertEqual(report["preflight"]["state"], STATE_STANDBY_NO_DEBUGFS)
+        self.assertIsNotNone(report["vault_seal"])
+        self.assertEqual(report["vault_seal"]["state"], STATE_PREFLIGHT_DEGRADED)
+        self.assertEqual(report["vault_seal"]["sealed_new"], 0)
+        self.assertEqual(report["vault_seal"]["total_sealed"], 0)
+        self.assertIsNone(report["vault_seal"]["key_id"])
+        self.assertFalse((probe_out / "vault_key.json").exists())
+        self.assertFalse((probe_out / "vault_ledger.jsonl").exists())
+
+        status = json.loads((probe_out / "status.json").read_text(encoding="utf-8"))
+        self.assertEqual(status["state"], STATE_STANDBY_NO_DEBUGFS)
+        self.assertFalse(status["ring_manifest_ready"])
+        latest = json.loads(
+            (probe_out / "latest_probe.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(latest["state"], STATE_STANDBY_NO_DEBUGFS)
+        self.assertEqual(latest["vault_seal"]["state"], STATE_PREFLIGHT_DEGRADED)
 
     def test_verify_fails_closed_on_non_ascii_digests_and_signatures(self) -> None:
         seal_ring_manifest(
