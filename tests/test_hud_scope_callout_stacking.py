@@ -154,7 +154,7 @@ class TestHudScopeCalloutStackingStatic(unittest.TestCase):
         self.assertIn("minTopY=66", self.plot_body)
         self.assertNotIn("Math.max(58,", self.hud_body)
         self.assertIn("minMarkerY=Math.max(12,topY)", self.hud_body)
-        self.assertIn("topLaneY=Math.max(26,Math.min(30,topY-34))", self.hud_body)
+        self.assertIn("topLaneY=Math.max(30,Math.min(34,topY-34))", self.hud_body)
 
     def test_collision_free_lane_allocator_overflow_pill_and_maxwidth_clamping(self):
         # Marker-unaware fallback loop and forced lane-2 fallback must be removed
@@ -504,10 +504,12 @@ class TestHudScopeCalloutStackingBrowser(unittest.TestCase):
     def test_level_diamond_side_vertex_and_edge_clamping(self):
         ctx, page, errors = self._open_hud_page(viewport={"width": 1280, "height": 800})
         try:
-            # Scenario A: 3 clustered emitters at same channel so the 3rd box lands at ty=62 (midY=76),
-            # with the 3rd emitter's RSSI chosen from the live responsive HUD_SCOPE_PLOT so ey ~= 76.
+            # Scenario A: 3 clustered emitters at same channel so the 3rd box lands on lane 2 (topLaneY + 36),
+            # with the 3rd emitter's RSSI chosen from the live responsive HUD_SCOPE_PLOT so ey ~= lane2 midY.
             plot = page.evaluate("() => ({baseNear: HUD_SCOPE_PLOT.baseNear, peakH: HUD_SCOPE_PLOT.peakH})")
-            target_amp = (plot["baseNear"] - 76.0) * 100.0 / plot["peakH"]
+            top_lane_y = max(30.0, min(34.0, (plot["baseNear"] - plot["peakH"]) - 34.0))
+            lane2_mid_y = top_lane_y + 36.0 + 14.0
+            target_amp = (plot["baseNear"] - lane2_mid_y) * 100.0 / plot["peakH"]
             lvl_rssi = max(-105, min(-14, int(round(target_amp - 110.0))))
             wifi_level = [
                 {"bssid": "aa:bb:cc:11:00:01", "ssid": "LVL_ONE", "mhz": 2437, "chan": 6, "rssi": -10},
@@ -636,10 +638,10 @@ class TestHudScopeCalloutStackingBrowser(unittest.TestCase):
                         )
 
                     # Every top-lane callout box must stay clear of the -10 dBm gridline and below the frequency chip
-                    top_boxes = [b for b in trace["boxes"] if b["y"] <= 30]
+                    top_boxes = [b for b in trace["boxes"] if b["y"] <= 34]
                     self.assertGreater(len(top_boxes), 0, f"Expected top-lane callouts at {width}x{height}")
                     for box in top_boxes:
-                        self.assertGreaterEqual(box["y"], 26)
+                        self.assertGreaterEqual(box["y"], 30)
                         self.assertLess(
                             box["y"] + box["h"],
                             top_y,
@@ -663,7 +665,7 @@ class TestHudScopeCalloutStackingBrowser(unittest.TestCase):
             self.assertAlmostEqual(trace_sat["diamonds"][0]["cy"], trace_sat["peaks"][0]["y"], places=4)
             self.assertLess(trace_sat["boxes"][0]["y"] + trace_sat["boxes"][0]["h"], trace_sat["plot"]["topY"])
 
-            # 2. Custom HUD_SCOPE_PLOT with topY < 64 clamps topLaneY at 26px while keeping marker on py
+            # 2. Custom HUD_SCOPE_PLOT with topY < 64 clamps topLaneY at 30px while keeping marker on py
             page.evaluate("""() => {
                 window.HUD_SCOPE_PLOT.baseNear = 150;
                 window.HUD_SCOPE_PLOT.peakH = 100;
@@ -674,7 +676,7 @@ class TestHudScopeCalloutStackingBrowser(unittest.TestCase):
             self.assertEqual(len(trace_low["diamonds"]), 1)
             self.assertEqual(len(trace_low["boxes"]), 1)
             self.assertAlmostEqual(trace_low["diamonds"][0]["cy"], 50.0, places=4)
-            self.assertEqual(trace_low["boxes"][0]["y"], 26)
+            self.assertEqual(trace_low["boxes"][0]["y"], 30)
         finally:
             ctx.close()
 
