@@ -330,6 +330,47 @@ class TestRemTypographyStaticAudit(unittest.TestCase):
         self.assertIn("min-width:0", pr_inline_rule.group(1))
         self.assertIn("max-width:100%", pr_inline_rule.group(1))
 
+    def test_alrmod_responsive_height_and_header_flex_rules(self):
+        css = self._read_index_style()
+
+        alr_hd_rule = re.search(r"(?:^|\n)#alrMod\s*>\s*\.pan-hd\{([^}]*)\}", css)
+        self.assertIsNotNone(alr_hd_rule, "Expected #alrMod > .pan-hd CSS rule in deck/index.html")
+        alr_hd_body = alr_hd_rule.group(1)
+        self.assertIn("flex:0 0 auto", alr_hd_body)
+
+        tablet_media = re.search(r"@media \(max-width:1279px\)\{(.*?)\n\}", css, re.DOTALL)
+        self.assertIsNotNone(tablet_media, "Expected @media (max-width:1279px) block")
+        tablet_css = tablet_media.group(1)
+
+        alr_mod_rule = re.search(r"#alrMod\{([^}]*)\}", tablet_css)
+        self.assertIsNotNone(alr_mod_rule, "Expected #alrMod rule under @media (max-width:1279px)")
+        alr_mod_body = alr_mod_rule.group(1)
+        self.assertIn("flex:0 0 auto", alr_mod_body)
+        self.assertIn("height:auto", alr_mod_body)
+        self.assertIn("max-height:none", alr_mod_body)
+        self.assertNotIn("max-height:380px", alr_mod_body)
+
+        alr_box_rule = re.search(r"#alrBox\{([^}]*)\}", tablet_css)
+        self.assertIsNotNone(alr_box_rule, "Expected #alrBox rule under @media (max-width:1279px)")
+        alr_box_body = alr_box_rule.group(1)
+        self.assertIn("flex:0 1 auto", alr_box_body)
+        self.assertIn("min-height:0", alr_box_body)
+        self.assertIn("max-height:300px", alr_box_body)
+        self.assertIn("overflow-y:auto", alr_box_body)
+
+        # Chrome 56-safe properties only: no gap, grid, inset, aspect-ratio, overflow-wrap:anywhere, or min/max/clamp()
+        for name, body in (
+            ("#alrMod > .pan-hd", alr_hd_body),
+            ("@media(max-width:1279px) #alrMod", alr_mod_body),
+            ("@media(max-width:1279px) #alrBox", alr_box_body),
+        ):
+            self.assertIsNone(re.search(r"(?:^|;)\s*(?:row-|column-)?gap\s*:", body), f"Found CSS gap in {name}: {body}")
+            self.assertIsNone(re.search(r"display\s*:\s*(?:inline-)?grid\b", body), f"Found CSS grid in {name}: {body}")
+            self.assertIsNone(re.search(r"(?:^|;)\s*inset\s*:", body), f"Found CSS inset in {name}: {body}")
+            self.assertIsNone(re.search(r"(?:^|;)\s*aspect-ratio\s*:", body), f"Found CSS aspect-ratio in {name}: {body}")
+            self.assertNotIn("overflow-wrap:anywhere", body, f"Found overflow-wrap:anywhere in {name}: {body}")
+            self.assertIsNone(re.search(r"\b(?:min|max|clamp)\s*\(", body), f"Found min/max/clamp() in {name}: {body}")
+
 
 @unittest.skipUnless(sync_playwright is not None, "playwright is not installed")
 class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
@@ -1030,6 +1071,214 @@ class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
                                 )
             finally:
                 ctx.close()
+
+    def test_alrmod_uncapped_height_no_clipping_at_200pct_text_scale(self):
+        def _measure(page):
+            return page.evaluate(
+                """() => {
+                    var mod = document.getElementById('alrMod');
+                    var hd = mod.querySelector(':scope > .pan-hd');
+                    var box = document.getElementById('alrBox');
+                    var foot = document.getElementById('alrFoot');
+                    var exp = document.getElementById('alrExport');
+                    var cnt = document.getElementById('alrCount');
+                    var modCs = getComputedStyle(mod);
+                    var borderTop = parseFloat(modCs.borderTopWidth) || 0;
+                    var borderBottom = parseFloat(modCs.borderBottomWidth) || 0;
+                    var mr = mod.getBoundingClientRect();
+                    var hr = hd.getBoundingClientRect();
+                    var br = box.getBoundingClientRect();
+                    var fr = foot.getBoundingClientRect();
+                    var er = exp.getBoundingClientRect();
+                    var innerTop = mr.top + borderTop;
+                    var innerBottom = mr.bottom - borderBottom;
+                    return {
+                        alrCountText: cnt ? cnt.textContent.trim() : '',
+                        rowCount: box.querySelectorAll('.alr').length,
+                        mod: {
+                            top: mr.top,
+                            bottom: mr.bottom,
+                            height: mr.height,
+                            innerTop: innerTop,
+                            innerBottom: innerBottom,
+                            scrollH: mod.scrollHeight,
+                            clientH: mod.clientHeight
+                        },
+                        hd: {
+                            top: hr.top,
+                            bottom: hr.bottom,
+                            height: hr.height,
+                            scrollH: hd.scrollHeight,
+                            clientH: hd.clientHeight
+                        },
+                        box: {
+                            top: br.top,
+                            bottom: br.bottom,
+                            height: br.height,
+                            scrollH: box.scrollHeight,
+                            clientH: box.clientHeight
+                        },
+                        foot: {
+                            top: fr.top,
+                            bottom: fr.bottom,
+                            height: fr.height,
+                            scrollH: foot.scrollHeight,
+                            clientH: foot.clientHeight
+                        },
+                        exp: {
+                            top: er.top,
+                            bottom: er.bottom,
+                            height: er.height,
+                            scrollH: exp.scrollHeight,
+                            clientH: exp.clientHeight
+                        }
+                    };
+                }"""
+            )
+
+        def _populate_alerts(page, count):
+            page.evaluate(
+                """(n) => {
+                    var nowS = Math.floor(Date.now() / 1000);
+                    var alerts = [];
+                    for (var i = 0; i < n; i++) {
+                        alerts.push({
+                            id: 'alr-scale-' + i,
+                            ts: new Date((nowS - (i + 1) * 120) * 1000).toISOString(),
+                            sev: i % 2 === 0 ? 'HIGH' : 'INFO',
+                            rule: i % 2 === 0 ? 'EVIL_TWIN_SSID_CONFLICT' : 'NEW_BSSID_WATCHLIST_HIT',
+                            data: 'bssid=aa:bb:cc:dd:ee:0' + i + ' ssid=CORP-SECURE-ENTERPRISE-5GHZ ch=149'
+                        });
+                    }
+                    window.ACKS = {};
+                    window.M = { state: { lte_diag_bytes: 0 }, phy: { last_rssi: -62 }, ring: [] };
+                    window._renderCons = [];
+                    window._renderAllCons = [];
+                    window._renderAlerts = alerts;
+                    window._renderAllAlerts = alerts;
+                    window._renderFreshAl = alerts.length;
+                    if (typeof renderHud === 'function') {
+                        renderHud();
+                    } else {
+                        if (typeof reconcileAlrBox === 'function') reconcileAlrBox(alerts, nowS);
+                        var ac = document.getElementById('alrCount');
+                        if (ac) ac.textContent = alerts.length + ' EVENTS · SCROLL';
+                    }
+                }""",
+                count,
+            )
+            page.wait_for_timeout(80)
+
+        for vw, vh in ((360, 640), (600, 960)):
+            ctx, page = self._open_deck(vw, vh)
+            try:
+                _populate_alerts(page, 6)
+                for root_px in ("16px", "24px", "32px"):
+                    with self.subTest(viewport=f"{vw}x{vh}", root_font_size=root_px, alerts=6):
+                        page.evaluate("(sz) => { document.documentElement.style.fontSize = sz; }", root_px)
+                        page.wait_for_timeout(80)
+                        m = _measure(page)
+
+                        self.assertEqual(m["rowCount"], 6, f"Expected 6 alerts at {vw}x{vh} @ {root_px}: {m}")
+                        self.assertIn("6 EVENTS", m["alrCountText"])
+                        self.assertIn("SCROLL", m["alrCountText"])
+
+                        # Zero vertical clipping on #alrMod, #alrMod > .pan-hd, #alrFoot, and #alrExport
+                        self.assertLessEqual(
+                            m["mod"]["scrollH"],
+                            m["mod"]["clientH"] + 1,
+                            f"#alrMod clipped vertically at {vw}x{vh} @ {root_px}: {m}",
+                        )
+                        self.assertLessEqual(
+                            m["hd"]["scrollH"],
+                            m["hd"]["clientH"] + 1,
+                            f"#alrMod > .pan-hd clipped vertically at {vw}x{vh} @ {root_px}: {m}",
+                        )
+                        self.assertLessEqual(
+                            m["hd"]["bottom"],
+                            m["box"]["top"] + 1.0,
+                            f"#alrMod > .pan-hd overlapped #alrBox at {vw}x{vh} @ {root_px}: {m}",
+                        )
+                        self.assertLessEqual(
+                            m["foot"]["scrollH"],
+                            m["foot"]["clientH"] + 1,
+                            f"#alrFoot clipped vertically at {vw}x{vh} @ {root_px}: {m}",
+                        )
+                        self.assertLessEqual(
+                            m["foot"]["bottom"],
+                            m["mod"]["innerBottom"] + 1.0,
+                            f"#alrFoot clipped by #alrMod bottom at {vw}x{vh} @ {root_px}: {m}",
+                        )
+                        self.assertGreater(
+                            m["exp"]["height"],
+                            0.0,
+                            f"#alrExport has zero height at {vw}x{vh} @ {root_px}: {m}",
+                        )
+                        self.assertGreaterEqual(
+                            m["exp"]["top"],
+                            m["mod"]["innerTop"] - 1.0,
+                            f"#alrExport clipped at #alrMod top at {vw}x{vh} @ {root_px}: {m}",
+                        )
+                        self.assertLessEqual(
+                            m["exp"]["bottom"],
+                            m["mod"]["innerBottom"] + 1.0,
+                            f"#alrExport clipped at #alrMod bottom at {vw}x{vh} @ {root_px}: {m}",
+                        )
+                        self.assertLessEqual(
+                            m["exp"]["scrollH"],
+                            m["exp"]["clientH"] + 1,
+                            f"#alrExport text clipped vertically at {vw}x{vh} @ {root_px}: {m}",
+                        )
+
+                        # #alrBox preserves its 300px scrollable cap
+                        self.assertLessEqual(
+                            m["box"]["height"],
+                            301.0,
+                            f"#alrBox exceeded 300px cap at {vw}x{vh} @ {root_px}: {m}",
+                        )
+                        if root_px == "32px":
+                            self.assertGreater(
+                                m["box"]["scrollH"],
+                                m["box"]["clientH"],
+                                f"#alrBox should scroll with 6 alerts at {vw}x{vh} @ {root_px}: {m}",
+                            )
+            finally:
+                ctx.close()
+
+        # Edge cases on 360x640 @ 200% text scale: 10 alerts (capped + scrollable), 0 and 1 alerts (shrink-wrap)
+        ctx, page = self._open_deck(360, 640)
+        try:
+            page.evaluate("() => { document.documentElement.style.fontSize = '32px'; }")
+            page.wait_for_timeout(80)
+
+            with self.subTest(viewport="360x640", root_font_size="32px", alerts=10):
+                _populate_alerts(page, 10)
+                m = _measure(page)
+                self.assertEqual(m["rowCount"], 10)
+                self.assertLessEqual(m["box"]["height"], 301.0, f"#alrBox exceeded 300px cap with 10 alerts: {m}")
+                self.assertGreater(m["box"]["scrollH"], m["box"]["clientH"], f"#alrBox not scrollable with 10 alerts: {m}")
+                self.assertLessEqual(m["mod"]["scrollH"], m["mod"]["clientH"] + 1, f"#alrMod clipped with 10 alerts: {m}")
+                self.assertLessEqual(m["hd"]["scrollH"], m["hd"]["clientH"] + 1, f"#alrMod > .pan-hd clipped with 10 alerts: {m}")
+                self.assertLessEqual(m["foot"]["bottom"], m["mod"]["innerBottom"] + 1.0, f"#alrFoot clipped with 10 alerts: {m}")
+                self.assertLessEqual(m["exp"]["bottom"], m["mod"]["innerBottom"] + 1.0, f"#alrExport clipped with 10 alerts: {m}")
+
+            for alert_count in (0, 1):
+                with self.subTest(viewport="360x640", root_font_size="32px", alerts=alert_count):
+                    _populate_alerts(page, alert_count)
+                    m = _measure(page)
+                    self.assertEqual(m["rowCount"], alert_count)
+                    expected_inner = m["hd"]["height"] + m["box"]["height"] + m["foot"]["height"]
+                    self.assertAlmostEqual(
+                        m["mod"]["clientH"],
+                        expected_inner,
+                        delta=2.0,
+                        msg=f"#alrMod did not shrink-wrap cleanly with {alert_count} alert(s): {m}",
+                    )
+                    self.assertLess(m["box"]["height"], 300.0, f"#alrBox should be shorter than 300px with {alert_count} alert(s): {m}")
+                    self.assertLessEqual(m["foot"]["bottom"], m["mod"]["innerBottom"] + 1.0, f"#alrFoot clipped with {alert_count} alert(s): {m}")
+                    self.assertLessEqual(m["exp"]["bottom"], m["mod"]["innerBottom"] + 1.0, f"#alrExport clipped with {alert_count} alert(s): {m}")
+        finally:
+            ctx.close()
 
     def test_desktop_ribbon_zero_clipping_and_overlap(self):
         states = {
