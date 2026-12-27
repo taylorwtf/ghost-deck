@@ -450,22 +450,22 @@ const STYLE = `
 .amap .bar{position:relative;min-height:62px;height:auto;background:${P.panel2};border:1px solid #627394;border-color:var(--ui-border-default,#627394);border-radius:4px;
  overflow:hidden;cursor:pointer;touch-action:none}
 .amap .bar:hover{border-color:#8aa0c8;border-color:var(--ui-border-hover,#8aa0c8)}
-.amap .bar .fill{position:absolute;left:0;top:0;bottom:0;background:linear-gradient(90deg,#4A3A1B,${P.lamp});opacity:.85}
-.amap .bar .pct{position:absolute;right:14px;top:50%;transform:translateY(-50%);font-size:1.25rem;font-weight:600;
- font-variant-numeric:tabular-nums;text-shadow:0 1px 4px #000}
-.amap .bar .cap{position:absolute;left:14px;top:10px;font-size:0.59375rem;letter-spacing:.16em;text-transform:uppercase;color:${P.dim}}
+.amap .bar .fill{position:absolute;left:0;top:0;bottom:0;z-index:0;background:linear-gradient(90deg,#4A3A1B,${P.lamp});opacity:.85}
+.amap .bar .pct{position:absolute;right:14px;top:50%;transform:translateY(-50%);z-index:2;pointer-events:none;background:#05070B;border-radius:3px;padding:2px 6px;font-size:1.25rem;line-height:1.2;font-weight:600;
+ font-variant-numeric:tabular-nums;color:${P.txt}}
+.amap .bar .cap{position:absolute;left:14px;top:10px;z-index:2;pointer-events:none;background:#05070B;border-radius:3px;padding:2px 6px;font-size:0.59375rem;line-height:1.2;letter-spacing:.16em;text-transform:uppercase;color:${P.txt}}
 .amap .row{display:flex;margin:12px -8px -8px 0;flex-wrap:wrap}
 .amap .row>*{margin:0 8px 8px 0}
 .amap .row button{flex:1 1 0;justify-content:center}
 .amap .bar.hue,.amap .bar.sat{background:transparent}
-.amap .bar .bg{position:absolute;left:0;right:0;top:0;bottom:0}
+.amap .bar .bg{position:absolute;left:0;right:0;top:0;bottom:0;z-index:0}
 .amap .bar.hue .bg{background:linear-gradient(90deg,#FF3B30,#FF9500,#FFE000,#3ED44F,#00CFE8,#2F7BFF,#B14BFF,#FF2D9B,#FF3B30)}
-.amap .bar .thumb{position:absolute;top:0;bottom:0;width:3px;margin-left:-2px;background:${P.txt};
+.amap .bar .thumb{position:absolute;top:0;bottom:0;z-index:1;width:3px;margin-left:-2px;background:${P.txt};
  box-shadow:0 0 0 1px rgba(0,0,0,.6),0 0 10px rgba(0,0,0,.45);pointer-events:none}
 .amap .swatches{display:flex;margin:10px -7px -7px 0;flex-wrap:wrap}
 .amap .swatches>*{margin:0 7px 7px 0}
-.amap .swatch{flex:1 1 0;min-width:54px;min-height:46px;height:auto;border-radius:4px;border:1px solid #627394;border-color:var(--ui-border-default,#627394);cursor:pointer;
- display:flex;align-items:flex-end;justify-content:center;padding:5px 4px 6px;font-size:0.5625rem;letter-spacing:.1em;
+.amap .swatch{flex:1 0 auto;width:auto;min-width:3.5rem;max-width:100%;min-height:46px;height:auto;border-radius:4px;border:1px solid #627394;border-color:var(--ui-border-default,#627394);cursor:pointer;
+ display:flex;align-items:flex-end;justify-content:center;padding:5px 8px 6px;font-size:0.5625rem;letter-spacing:.1em;
  text-transform:uppercase;color:#05080C;font-weight:600}
 .amap .swatch:hover{border-color:#8aa0c8;border-color:var(--ui-border-hover,#8aa0c8)}
 .amap .swatch.w{color:${P.txt};box-shadow:inset 0 0 0 1px ${P.line2}}
@@ -474,13 +474,13 @@ const STYLE = `
 .amap .animsec .ac{font-size:0.59375rem;letter-spacing:.16em;text-transform:uppercase;color:${P.dim}}
 .amap .achips{display:flex;margin:9px -6px -6px 0;flex-wrap:wrap}
 .amap .achips>*{margin:0 6px 6px 0}
-.amap .achip{flex:1 1 calc(20% - 7px);min-width:70px;min-height:34px;height:auto;padding:4px 6px;border:1px solid #627394;border-color:var(--ui-border-default,#627394);border-radius:4px;
+.amap .achip{flex:1 0 auto;width:auto;min-width:4.5rem;max-width:100%;min-height:44px;height:auto;padding:6px 10px;border:1px solid #627394;border-color:var(--ui-border-default,#627394);border-radius:4px;
  display:flex;align-items:center;justify-content:center;font-size:0.5625rem;letter-spacing:.08em;text-transform:uppercase;
  font-weight:600;color:#F4F8FC;text-shadow:0 1px 3px rgba(0,0,0,.75);cursor:pointer}
 .amap .achip:hover{border-color:#8aa0c8;border-color:var(--ui-border-hover,#8aa0c8)}
 .amap .achip.sel{outline:2px solid ${P.txt};outline-offset:2px}
-.amap .achip.stop{background:${P.panel2};color:${P.bad};min-width:60px;flex:0 0 auto;padding:0 14px}
-.amap #toast{position:absolute;top:16px;left:50%;transform:translateX(-50%) translateY(-6px);background:rgba(17,26,38,.96);
+.amap .achip.stop{background:${P.panel2};color:${P.bad};min-width:4rem;flex:0 0 auto;padding:6px 14px}
+.amap #toast{position:absolute;top:16px;left:50%;margin-right:-50%;transform:translateX(-50%) translateY(-6px);max-width:calc(100% - 24px);max-height:calc(100% - 32px);overflow-y:auto;box-sizing:border-box;word-wrap:break-word;overflow-wrap:break-word;text-align:center;background:rgba(17,26,38,.96);
  border:1px solid #627394;border-color:var(--ui-border-default,#627394);color:${P.txt};padding:9px 16px;border-radius:4px;font-size:0.6875rem;letter-spacing:.08em;
  text-transform:uppercase;opacity:0;transition:opacity .2s,transform .2s;pointer-events:none;z-index:20}
 .amap #toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
@@ -520,9 +520,11 @@ const STYLE = `
  .amap button.scene,.amap .hermes{font-size:0.71875rem;letter-spacing:.1em}
  .amap main{flex:1 0 auto;min-height:260px}
  .amap #stage{min-height:260px}
+ .amap #sheet{position:fixed;left:0;right:0;bottom:0;max-height:calc(100vh - 16px);z-index:15;touch-action:pan-y}
  .amap.edit main{flex-direction:column}
  .amap.edit #stage{flex:1 0 260px;min-height:260px}
  .amap.edit aside{display:flex;width:100%;flex:0 1 auto;max-height:55vh;border-left:0;border-top:1px solid ${P.line};min-height:0}
+ .amap #toast{position:fixed;top:auto;bottom:16px;max-width:calc(100% - 24px);max-height:calc(100vh - 32px);transform:translateX(-50%) translateY(6px)}
 }
 `;
 const SKELETON = `
@@ -3441,7 +3443,7 @@ class MapCore {
       <div class="bar" id="barB"><div class="cap">Brightness</div><div class="fill" style="width:${lit ? b : 0}%"></div><div class="pct">${lit ? b + "%" : "\u2014"}</div></div>
       ${canT ? `<div class="bar" id="barK" style="min-height:2.875rem;margin-top:10px"><div class="cap">Warm \u21C4 Cool</div><div class="fill" style="width:${kPct}%;background:linear-gradient(90deg,#FF9D4A,#E6F0FF)"></div><div class="pct" style="font-size:0.9375rem">${this.sheetK ? this.sheetK + "K" : "\u2014"}</div></div>` : ""}
       ${col ? `<div class="bar hue" id="barH" style="min-height:3.375rem;margin-top:10px"><div class="bg"></div><div class="cap">Hue</div><div class="thumb" style="left:${(this.sheetH / 3.6).toFixed(2)}%"></div><div class="pct" style="font-size:0.9375rem">${Math.round(this.sheetH)}\xB0</div></div>
-      <div class="bar sat" id="barS" style="min-height:2.375rem;margin-top:8px"><div class="bg" style="background:linear-gradient(90deg,#FFFFFF,${hsHex(this.sheetH, 100, 100)})"></div><div class="cap">Saturation</div><div class="thumb" style="left:${this.sheetS.toFixed(1)}%"></div><div class="pct" style="font-size:0.9375rem">${Math.round(this.sheetS)}%</div></div>
+      <div class="bar sat" id="barS" style="min-height:2.875rem;margin-top:8px"><div class="bg" style="background:linear-gradient(90deg,#FFFFFF,${hsHex(this.sheetH, 100, 100)})"></div><div class="cap">Saturation</div><div class="thumb" style="left:${this.sheetS.toFixed(1)}%"></div><div class="pct" style="font-size:0.9375rem">${Math.round(this.sheetS)}%</div></div>
       <div class="swatches">${SWATCHES.map((w) => `<div class="swatch${w.s ? "" : " w"}" data-hue="${w.h}" data-sat="${w.s}" style="background:${w.s ? hsHex(w.h, w.s, 100) : "transparent"}">${w.n}</div>`).join("")}</div>` : ""}
       <div class="row">
         <button data-act="on">On</button><button data-act="off">Off</button>

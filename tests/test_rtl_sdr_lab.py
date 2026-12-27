@@ -10,8 +10,10 @@ import stat
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
+import unittest
 from pathlib import Path
 
 import pytest
@@ -1703,6 +1705,11 @@ class TestSoakAndGates:
                 "total_rss_mb": 132.0,
                 "mem_available_mb": 2200.0,
                 "process_count": 6,
+                "tracked_pids": {
+                    "deck_server.py": [101],
+                    "rf_collector.py": [102],
+                    "lte_watch.py": [103],
+                },
             },
             oom_fn=lambda: {"accessible": True, "oom_events": []},
             sleep_fn=lambda _s: None,
@@ -2482,3 +2489,192 @@ class TestIsolationAndDirectCli:
         )
         assert proc_gates.returncode == 1
         assert "BLOCKED" in proc_gates.stdout
+
+
+class TestSoakPidTransitionAndDaemonPresenceRegression(unittest.TestCase):
+    """Stdlib unittest-compatible regression tests for soak PID transitions, deaths, and absent daemons."""
+
+    @staticmethod
+    def _make_sample(tracked_pids: dict[str, list[int]], idx: int = 0) -> dict[str, object]:
+        return {
+            "ts": f"2026-12-21T00:{idx:02d}:00Z",
+            "production_rss_mb": 110.0,
+            "lab_rss_mb": 22.0,
+            "total_rss_mb": 132.0,
+            "mem_available_mb": 2100.0,
+            "process_count": sum(len(pids) for pids in tracked_pids.values()) + 1,
+            "tracked_pids": tracked_pids,
+        }
+
+    def test_overlapping_pid_restart_fails_soak_and_gate3(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out_overlap"
+            seq = iter([
+                self._make_sample({"deck_server.py": [100], "rf_collector.py": [101], "lte_watch.py": [102]}, 0),
+                self._make_sample({"deck_server.py": [100, 200], "rf_collector.py": [101], "lte_watch.py": [102]}, 1),
+                self._make_sample({"deck_server.py": [200], "rf_collector.py": [101], "lte_watch.py": [102]}, 2),
+            ])
+            report = run_soak(
+                samples_count=3,
+                interval_sec=600.0,
+                out_dir=out_dir,
+                sample_fn=lambda: next(seq),
+                oom_fn=lambda: {"accessible": True, "oom_events": []},
+                sleep_fn=lambda _s: None,
+            )
+            self.assertEqual(report["status"], "FAIL")
+            self.assertEqual(
+                report["production_restarts"],
+                {"deck_server.py": 1, "rf_collector.py": 0, "lte_watch.py": 0},
+            )
+            self.assertEqual(report["restarted_processes"], ["deck_server.py"])
+            self.assertEqual(report["dead_processes"], [])
+            self.assertEqual(report["absent_processes"], [])
+
+            g3 = evaluate_gate_3(out_dir)
+            self.assertEqual(g3["status"], "FAIL")
+            self.assertEqual(g3["production_restarts"], 1)
+
+    def test_split_worker_respawn_fails_soak_and_gate3(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out_split"
+            seq = iter([
+                self._make_sample({"deck_server.py": [100, 101], "rf_collector.py": [200], "lte_watch.py": [300]}, 0),
+                self._make_sample({"deck_server.py": [100], "rf_collector.py": [200], "lte_watch.py": [300]}, 1),
+                self._make_sample({"deck_server.py": [100, 102], "rf_collector.py": [200], "lte_watch.py": [300]}, 2),
+            ])
+            report = run_soak(
+                samples_count=3,
+                interval_sec=600.0,
+                out_dir=out_dir,
+                sample_fn=lambda: next(seq),
+                oom_fn=lambda: {"accessible": True, "oom_events": []},
+                sleep_fn=lambda _s: None,
+            )
+            self.assertEqual(report["status"], "FAIL")
+            self.assertEqual(
+                report["production_restarts"],
+                {"deck_server.py": 1, "rf_collector.py": 0, "lte_watch.py": 0},
+            )
+            self.assertEqual(report["restarted_processes"], ["deck_server.py"])
+            self.assertEqual(report["dead_processes"], [])
+            self.assertEqual(report["absent_processes"], [])
+
+            g3 = evaluate_gate_3(out_dir)
+            self.assertEqual(g3["status"], "FAIL")
+            self.assertEqual(g3["production_restarts"], 1)
+
+    def test_transient_disappearance_and_new_pid_has_no_dead_processes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out_transient_clean"
+            seq = iter([
+                self._make_sample({"deck_server.py": [500], "rf_collector.py": [501], "lte_watch.py": [502]}, 0),
+                self._make_sample({"deck_server.py": [], "rf_collector.py": [501], "lte_watch.py": [502]}, 1),
+                self._make_sample({"deck_server.py": [600], "rf_collector.py": [501], "lte_watch.py": [502]}, 2),
+            ])
+            report = run_soak(
+                samples_count=3,
+                interval_sec=600.0,
+                out_dir=out_dir,
+                sample_fn=lambda: next(seq),
+                oom_fn=lambda: {"accessible": True, "oom_events": []},
+                sleep_fn=lambda _s: None,
+            )
+            self.assertEqual(report["status"], "FAIL")
+            self.assertEqual(report["production_restarts"]["deck_server.py"], 1)
+            self.assertEqual(report["dead_processes"], [])
+            self.assertEqual(report["absent_processes"], [])
+            self.assertEqual(evaluate_gate_3(out_dir)["status"], "FAIL")
+
+    def test_permanent_mid_soak_daemon_death_fails_soak_and_gate3(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out_death"
+            seq = iter([
+                self._make_sample({"deck_server.py": [100], "rf_collector.py": [101], "lte_watch.py": [102, 103]}, 0),
+                self._make_sample({"deck_server.py": [100], "rf_collector.py": [], "lte_watch.py": [102]}, 1),
+                self._make_sample({"deck_server.py": [100], "rf_collector.py": [], "lte_watch.py": [102]}, 2),
+            ])
+            report = run_soak(
+                samples_count=3,
+                interval_sec=600.0,
+                out_dir=out_dir,
+                sample_fn=lambda: next(seq),
+                oom_fn=lambda: {"accessible": True, "oom_events": []},
+                sleep_fn=lambda _s: None,
+            )
+            self.assertEqual(report["status"], "FAIL")
+            self.assertEqual(report["dead_processes"], ["rf_collector.py", "lte_watch.py"])
+            self.assertEqual(report["absent_processes"], [])
+            self.assertIn("rf_collector.py", report["reason"])
+            self.assertIn("lte_watch.py", report["reason"])
+
+            persisted = json.loads((out_dir / "latest_soak.json").read_text(encoding="utf-8"))
+            self.assertEqual(persisted["dead_processes"], ["rf_collector.py", "lte_watch.py"])
+            self.assertEqual(persisted["absent_processes"], [])
+
+            g3 = evaluate_gate_3(out_dir)
+            self.assertEqual(g3["status"], "FAIL")
+
+    def test_zero_running_production_daemons_marks_inconclusive_and_fails_gate3(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out_absent"
+            empty = {"deck_server.py": [], "rf_collector.py": [], "lte_watch.py": []}
+            report = run_soak(
+                samples_count=3,
+                interval_sec=600.0,
+                out_dir=out_dir,
+                sample_fn=lambda: self._make_sample(empty),
+                oom_fn=lambda: {"accessible": True, "oom_events": []},
+                sleep_fn=lambda _s: None,
+            )
+            self.assertEqual(report["status"], "INCONCLUSIVE")
+            self.assertEqual(report["dead_processes"], [])
+            self.assertEqual(
+                report["absent_processes"],
+                ["deck_server.py", "rf_collector.py", "lte_watch.py"],
+            )
+            self.assertIn("never observed", report["reason"])
+
+            persisted = json.loads((out_dir / "latest_soak.json").read_text(encoding="utf-8"))
+            self.assertEqual(
+                persisted["absent_processes"],
+                ["deck_server.py", "rf_collector.py", "lte_watch.py"],
+            )
+
+            g3 = evaluate_gate_3(out_dir)
+            self.assertEqual(g3["status"], "FAIL")
+
+    def test_single_sample_soak_passes_with_all_daemons_and_inconclusive_when_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_pass = Path(tmp) / "out_single_pass"
+            present = {"deck_server.py": [100], "rf_collector.py": [101], "lte_watch.py": [102]}
+            report_pass = run_soak(
+                samples_count=1,
+                interval_sec=60.0,
+                out_dir=out_pass,
+                sample_fn=lambda: self._make_sample(present),
+                oom_fn=lambda: {"accessible": True, "oom_events": []},
+                sleep_fn=lambda _s: None,
+            )
+            self.assertEqual(report_pass["status"], "PASS")
+            self.assertEqual(
+                report_pass["production_restarts"],
+                {"deck_server.py": 0, "rf_collector.py": 0, "lte_watch.py": 0},
+            )
+            self.assertEqual(report_pass["dead_processes"], [])
+            self.assertEqual(report_pass["absent_processes"], [])
+
+            out_missing = Path(tmp) / "out_single_missing"
+            partial = {"deck_server.py": [100], "rf_collector.py": [101], "lte_watch.py": []}
+            report_missing = run_soak(
+                samples_count=1,
+                interval_sec=60.0,
+                out_dir=out_missing,
+                sample_fn=lambda: self._make_sample(partial),
+                oom_fn=lambda: {"accessible": True, "oom_events": []},
+                sleep_fn=lambda _s: None,
+            )
+            self.assertEqual(report_missing["status"], "INCONCLUSIVE")
+            self.assertEqual(report_missing["dead_processes"], [])
+            self.assertEqual(report_missing["absent_processes"], ["lte_watch.py"])
+            self.assertEqual(evaluate_gate_3(out_missing)["status"], "FAIL")
