@@ -72,6 +72,27 @@ class TestHudWaterfallStatic(unittest.TestCase):
         self.assertIn('typeof hudWfClear==="function"', self.tm_set_body)
         self.assertIn('typeof hudWfClear==="function"', self.tm_live_body)
 
+    def test_sleep_mode_waterfall_dirty_gating_present(self):
+        update_body = _extract_function_body(self.html, "function updateHudScope(cons)")
+        self.assertIn("var HUD_WF_DIRTY=false;", self.html)
+        self.assertIn("HUD_WF_DIRTY=true;", update_body)
+        self.assertIn("HUD_WF_DIRTY=false;", self.wf_clear_body)
+        self.assertIn("isSleep&&!wfDirty", self.hud_body)
+        self.assertIn("var wfMaxGapMs=isSleep?5000:1000;", self.hud_body)
+        self.assertIn("if(elapsed>wfMaxGapMs)", self.hud_body)
+        for pattern, label in (
+            (r"\bconst\b", "const"),
+            (r"\blet\b", "let"),
+            (r"=>", "arrow function"),
+            (r"`", "template literal"),
+            (r"\?\.", "optional chaining"),
+            (r"\?\?", "nullish coalescing"),
+        ):
+            self.assertIsNone(
+                re.search(pattern, update_body),
+                f"ES5 violation ({label}) found in updateHudScope",
+            )
+
 
 @unittest.skipIf(sync_playwright is None, "playwright is not installed")
 class TestHudWaterfallBrowser(unittest.TestCase):
@@ -1248,6 +1269,7 @@ class TestHudWaterfallBrowser(unittest.TestCase):
                         simNow += 2000;
                         window.lastMsg = simNow;
                         window.HUD_SLEEP_DIRTY = true;
+                        window.HUD_WF_DIRTY = true;
                         window.hudScopeLoop();
                         var rows2s = Math.min(WH, Math.floor(2000 / stepMs));
                         var normLit2s = countLitRowsAt(normX, 0, rows2s, "cyan");
@@ -1264,6 +1286,7 @@ class TestHudWaterfallBrowser(unittest.TestCase):
                         simNow += 3000;
                         window.lastMsg = simNow;
                         window.HUD_SLEEP_DIRTY = true;
+                        window.HUD_WF_DIRTY = true;
                         window.hudScopeLoop();
                         var rows3s = Math.min(WH, Math.floor(3000 / stepMs));
                         var normLit3s = countLitRowsAt(normX, 0, rows3s, "cyan");
@@ -1277,6 +1300,7 @@ class TestHudWaterfallBrowser(unittest.TestCase):
                         simNow += 2000;
                         window.lastMsg = simNow;
                         window.HUD_SLEEP_DIRTY = true;
+                        window.HUD_WF_DIRTY = true;
                         window.hudScopeLoop();
                         var pkAfter2sDrop = window.HUD_PK[normBin];
                         var wfTsBeforeHover = window.HUD_WF_TS;
@@ -1287,11 +1311,12 @@ class TestHudWaterfallBrowser(unittest.TestCase):
                         simNow += 3000;
                         window.lastMsg = simNow;
                         window.HUD_SLEEP_DIRTY = true;
+                        window.HUD_WF_DIRTY = true;
                         window.hudScopeLoop();
                         var pkAfter3sDrop = window.HUD_PK[normBin];
                         var rafAfterDecay = window.HUD_RAF;
 
-                        // 4. Real outage gap > 6000ms (7000ms) in SLEEP stays black and does not fabricate emitter history
+                        // 4. Real outage gap > 5000ms (7000ms) in SLEEP stays black and does not fabricate emitter history
                         window.HUD_CONS = [
                             { id: "SLEEP_NORM", skey: "w:aa:bb:cc:dd:ee:11", type: "WIFI BSS", mhz: 2437, sig: -45 }
                         ];
@@ -1300,6 +1325,7 @@ class TestHudWaterfallBrowser(unittest.TestCase):
                         simNow += 2000;
                         window.lastMsg = simNow;
                         window.HUD_SLEEP_DIRTY = true;
+                        window.HUD_WF_DIRTY = true;
                         window.hudScopeLoop();
                         var preGapLit = countLitRowsAt(normX, 0, rows2s, "cyan");
                         var gapMs = 7000;
@@ -1307,6 +1333,7 @@ class TestHudWaterfallBrowser(unittest.TestCase):
                         simNow += gapMs;
                         window.lastMsg = simNow;
                         window.HUD_SLEEP_DIRTY = true;
+                        window.HUD_WF_DIRTY = true;
                         window.hudScopeLoop();
                         var gapTopLit = countLitRowsAt(normX, 0, gapRows, "any");
                         var gapShiftedSeedLit = countLitRowsAt(normX, gapRows, Math.min(WH, gapRows + rows2s), "cyan");
@@ -1315,6 +1342,7 @@ class TestHudWaterfallBrowser(unittest.TestCase):
                         simNow += 2000;
                         window.lastMsg = simNow;
                         window.HUD_SLEEP_DIRTY = true;
+                        window.HUD_WF_DIRTY = true;
                         window.hudScopeLoop();
                         var postGapTopLit = countLitRowsAt(normX, 0, rows2s, "cyan");
 
@@ -1375,13 +1403,241 @@ class TestHudWaterfallBrowser(unittest.TestCase):
             self.assertAlmostEqual(res["pkAfterHover"] - res["pkAfter3sDrop"], 14.4, places=2)
             self.assertEqual(res["rafAfterDecay"], 0)
 
-            # 4. >6000ms outage gap stays black in SLEEP
+            # 4. >5000ms outage gap stays black in SLEEP
             self.assertEqual(res["preGapLit"], res["rows2s"])
             self.assertGreater(res["gapRows"], res["rows3s"])
             self.assertEqual(res["gapTopLit"], 0)
             self.assertGreater(res["gapShiftedSeedLit"], 0)
             self.assertTrue(res["tsAfterGapMatchesNow"])
             self.assertEqual(res["postGapTopLit"], res["rows2s"])
+        finally:
+            ctx.close()
+
+    def test_sleep_mode_waterfall_telemetry_gating_and_isolation(self):
+        ctx, page, errors = self._open_hud_page()
+        try:
+            res = page.evaluate(
+                """() => {
+                    var origDateNow = Date.now;
+                    var origPerfNow = performance.now;
+                    var simNow = 1766000000000;
+                    Date.now = function() { return simNow; };
+                    performance.now = function() { return simNow; };
+                    try {
+                        if (typeof window.pauseLiveLink === "function") window.pauseLiveLink();
+                        window.VIEW = "hud";
+                        window.SCENE = "sleep";
+                        window.TM.on = false;
+                        window.TM.play = false;
+                        window.IS_CACHED = false;
+                        window.lastMsg = simNow;
+                        window.HUD_HOVER = null;
+                        window.WATCH = { "w:aa:bb:cc:dd:ee:01": 1 };
+                        var cons = [
+                            { skey: "w:aa:bb:cc:dd:ee:01", id: "SLEEP_LOCK", type: "WIFI BSS", mhz: 2437, sig: -46 },
+                            { skey: "w:22:33:44:55:66:02", id: "SLEEP_PEER", type: "WIFI BSS", mhz: 5180, sig: -58 }
+                        ];
+
+                        window.HUD_CONS = cons;
+                        window.hudScopeLoop();
+                        window.hudWfClear();
+                        var dirtyAfterClear = window.HUD_WF_DIRTY;
+
+                        var wf = window.HUD_WF;
+                        var wctx = wf.getContext("2d");
+                        var wfDpr = (typeof wf._dpr === "number" && wf._dpr > 0) ? wf._dpr : 1;
+                        var WH = wf._logH || wf.height;
+                        var stepTickMs = Math.ceil(10000 / WH);
+
+                        function countAllLit() {
+                            var curWf = window.HUD_WF;
+                            var c = curWf.getContext("2d");
+                            var d = c.getImageData(0, 0, curWf.width, curWf.height).data;
+                            var n = 0;
+                            for (var p = 0; p < d.length; p += 4) {
+                                if (d[p] > 0 || d[p + 1] > 0 || d[p + 2] > 0) n++;
+                            }
+                            return n;
+                        }
+
+                        function wfChecksum() {
+                            var curWf = window.HUD_WF;
+                            var c = curWf.getContext("2d");
+                            var d = c.getImageData(0, 0, curWf.width, curWf.height).data;
+                            var sum = 0;
+                            for (var p = 0; p < d.length; p++) {
+                                sum = (sum * 31 + d[p]) % 1000000007;
+                            }
+                            return sum;
+                        }
+
+                        function findPeakX(skey) {
+                            for (var i = 0; i < window.HUD_PEAKS.length; i++) {
+                                if (window.HUD_PEAKS[i].c.skey === skey) {
+                                    return Math.round(window.HUD_PEAKS[i].x * wfDpr);
+                                }
+                            }
+                            return -1;
+                        }
+
+                        function countColLitRows(sampleX, fromY, toY) {
+                            var curWf = window.HUD_WF;
+                            var c = curWf.getContext("2d");
+                            var n = 0;
+                            for (var y = fromY; y < toY; y++) {
+                                var d = c.getImageData(sampleX, y, 1, 1).data;
+                                if (d[0] > 10 || d[1] > 10 || d[2] > 10) n++;
+                            }
+                            return n;
+                        }
+
+                        // 1. Five consecutive Sleep-mode snapshots spaced 2000ms apart (WS cadence)
+                        var sleep2sLit = [];
+                        var sleep2sDirtyAfter = [];
+                        for (var s2 = 0; s2 < 5; s2++) {
+                            simNow += 2000;
+                            window.lastMsg = simNow;
+                            window.updateHudScope(cons);
+                            window.hudScopeLoop();
+                            sleep2sLit.push(countAllLit());
+                            sleep2sDirtyAfter.push(window.HUD_WF_DIRTY);
+                        }
+
+                        // 2. Sleep-mode snapshots spaced 3000ms apart (HTTP fallback cadence)
+                        window.hudWfClear();
+                        var sleep3sLit = [];
+                        for (var s3 = 0; s3 < 2; s3++) {
+                            simNow += 3000;
+                            window.lastMsg = simNow;
+                            window.updateHudScope(cons);
+                            window.hudScopeLoop();
+                            sleep3sLit.push(countAllLit());
+                        }
+
+                        // 3. Pointer hover transitions spaced 300ms apart in Sleep mode must not paint or advance HUD_WF_TS
+                        var beforeHoverChecksum = wfChecksum();
+                        var beforeHoverTs = window.HUD_WF_TS;
+                        var peerPeakX = findPeakX("w:22:33:44:55:66:02");
+                        var hoverStates = ["w:22:33:44:55:66:02", null, "w:22:33:44:55:66:02"];
+                        for (var hv = 0; hv < hoverStates.length; hv++) {
+                            simNow += 300;
+                            window.HUD_HOVER = hoverStates[hv];
+                            window.hudScopeLoop();
+                        }
+                        var afterHoverChecksum = wfChecksum();
+                        var afterHoverTs = window.HUD_WF_TS;
+                        var scopeC = document.getElementById("hudScopeC");
+                        var sctx = scopeC.getContext("2d");
+                        var sdpr = (typeof scopeC._dpr === "number" && scopeC._dpr > 0) ? scopeC._dpr : 1;
+                        var hoverGuidePx = sctx.getImageData(
+                            peerPeakX,
+                            Math.round((window.HUD_SCOPE_PLOT.SH + 2 + Math.floor(WH / 2)) * sdpr),
+                            1,
+                            1
+                        ).data;
+                        window.HUD_HOVER = null;
+
+                        // 4. Canvas resize in Sleep mode without new telemetry stays blank until next updateHudScope
+                        window.HUD_WF._logW = -1;
+                        simNow += 500;
+                        window.hudScopeLoop();
+                        var afterResizeBlankLit = countAllLit();
+                        simNow += 2000;
+                        window.lastMsg = simNow;
+                        window.updateHudScope(cons);
+                        window.hudScopeLoop();
+                        var afterResizeNextTelemetryLit = countAllLit();
+
+                        // 5. Sleep-mode gap > 5000ms fills a black anti-extrusion gap and resets HUD_WF_TS
+                        var sleepGapMs = 6000;
+                        var sleepExpectedGapRows = Math.min(WH, Math.floor(sleepGapMs / (10000 / WH)));
+                        simNow += sleepGapMs;
+                        window.lastMsg = simNow;
+                        window.updateHudScope(cons);
+                        window.hudScopeLoop();
+                        var peerXAfterResize = findPeakX("w:22:33:44:55:66:02");
+                        var sleepGapTopLit = countColLitRows(peerXAfterResize, 0, Math.round(sleepExpectedGapRows * wfDpr));
+                        var sleepGapTsMatched = (window.HUD_WF_TS === simNow);
+                        simNow += 2000;
+                        window.lastMsg = simNow;
+                        window.updateHudScope(cons);
+                        window.hudScopeLoop();
+                        var sleepPostGapTopLit = countColLitRows(peerXAfterResize, 0, Math.max(1, Math.round(2 * wfDpr)));
+
+                        // 6. Non-Sleep (Patrol) stall > 1000ms (1500ms) still triggers the 1000ms anti-extrusion cutoff
+                        window.SCENE = "patrol";
+                        window.hudWfClear();
+                        simNow += stepTickMs;
+                        window.lastMsg = simNow;
+                        window.updateHudScope(cons);
+                        window.hudScopeLoop();
+                        var patrolSeedLit = countColLitRows(peerXAfterResize, 0, Math.max(1, Math.round(1 * wfDpr)));
+                        var patrolStallMs = 1500;
+                        var patrolExpectedGapRows = Math.min(WH, Math.floor(patrolStallMs / (10000 / WH)));
+                        simNow += patrolStallMs;
+                        window.lastMsg = simNow;
+                        window.updateHudScope(cons);
+                        window.hudScopeLoop();
+                        var patrolStallGapLit = countColLitRows(peerXAfterResize, 0, Math.round(patrolExpectedGapRows * wfDpr));
+                        var patrolStallTsMatched = (window.HUD_WF_TS === simNow);
+                        var patrolDirtyAfter = window.HUD_WF_DIRTY;
+
+                        return {
+                            dirtyAfterClear: dirtyAfterClear,
+                            sleep2sLit: sleep2sLit,
+                            sleep2sDirtyAfter: sleep2sDirtyAfter,
+                            sleep3sLit: sleep3sLit,
+                            hoverUnchanged: beforeHoverChecksum === afterHoverChecksum,
+                            hoverTsUnchanged: beforeHoverTs === afterHoverTs,
+                            hoverGuideR: hoverGuidePx[0],
+                            afterResizeBlankLit: afterResizeBlankLit,
+                            afterResizeNextTelemetryLit: afterResizeNextTelemetryLit,
+                            sleepExpectedGapRows: sleepExpectedGapRows,
+                            sleepGapTopLit: sleepGapTopLit,
+                            sleepGapTsMatched: sleepGapTsMatched,
+                            sleepPostGapTopLit: sleepPostGapTopLit,
+                            patrolSeedLit: patrolSeedLit,
+                            patrolExpectedGapRows: patrolExpectedGapRows,
+                            patrolStallGapLit: patrolStallGapLit,
+                            patrolStallTsMatched: patrolStallTsMatched,
+                            patrolDirtyAfter: patrolDirtyAfter
+                        };
+                    } finally {
+                        performance.now = origPerfNow;
+                        Date.now = origDateNow;
+                    }
+                }"""
+            )
+
+            self.assertEqual(errors, [], f"Unexpected browser errors: {errors}")
+            self.assertFalse(res["dirtyAfterClear"])
+            # 1. 2000ms Sleep snapshots stay live and populated
+            self.assertEqual(len(res["sleep2sLit"]), 5)
+            for idx, lit in enumerate(res["sleep2sLit"]):
+                self.assertGreater(lit, 0, f"Sleep 2s snapshot {idx} blacked out HUD_WF")
+            self.assertEqual(res["sleep2sDirtyAfter"], [False] * 5)
+            self.assertGreater(res["sleep2sLit"][-1], res["sleep2sLit"][0])
+            # 2. 3000ms HTTP fallback cadence paints and grows
+            self.assertGreater(res["sleep3sLit"][0], 0)
+            self.assertGreater(res["sleep3sLit"][1], res["sleep3sLit"][0])
+            # 3. Hover transitions in Sleep mode leave HUD_WF and HUD_WF_TS untouched
+            self.assertTrue(res["hoverUnchanged"])
+            self.assertTrue(res["hoverTsUnchanged"])
+            self.assertGreater(res["hoverGuideR"], 20)
+            # 4. Resize in Sleep mode without telemetry stays blank until next updateHudScope
+            self.assertEqual(res["afterResizeBlankLit"], 0)
+            self.assertGreater(res["afterResizeNextTelemetryLit"], 0)
+            # 5. Sleep gap > 5000ms inserts black gap and resumes on next 2s snapshot
+            self.assertGreater(res["sleepExpectedGapRows"], 20)
+            self.assertEqual(res["sleepGapTopLit"], 0)
+            self.assertTrue(res["sleepGapTsMatched"])
+            self.assertGreater(res["sleepPostGapTopLit"], 0)
+            # 6. Patrol stall > 1000ms still triggers 1000ms anti-extrusion black gap
+            self.assertGreater(res["patrolSeedLit"], 0)
+            self.assertGreater(res["patrolExpectedGapRows"], 5)
+            self.assertEqual(res["patrolStallGapLit"], 0)
+            self.assertTrue(res["patrolStallTsMatched"])
+            self.assertFalse(res["patrolDirtyAfter"])
         finally:
             ctx.close()
 
