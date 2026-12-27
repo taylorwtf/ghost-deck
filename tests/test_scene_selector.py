@@ -597,6 +597,8 @@ class TestSleepSceneQuietingBrowser(unittest.TestCase):
                     window.__drawCounts.hud = 0;
                     window.__drawCounts.op = 0;
                     window.__hudFrmStart = HUD_FRM;
+                    IS_CACHED = false;
+                    lastMsg = Date.now();
                     updateHudScope([
                         { id: 'SLEEP-AP', skey: 'wifi:aa:bb:cc:dd:ee:01', type: 'WIFI BSS', mhz: 2437, sig: -48 }
                     ]);
