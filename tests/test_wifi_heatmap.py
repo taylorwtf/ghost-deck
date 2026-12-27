@@ -55,7 +55,7 @@ def _extract_draw_heat():
     with open(index_path, "r", encoding="utf-8") as fh:
         html = fh.read()
     m = re.search(
-        r"var _HEAT_DATA=null;\s*function paintHeat\(d\).*?function drawHeat\(\).*?catch\(function\(\)\{\}\)\}",
+        r"var _HEAT_DATA=null;\s*function paintHeat\(d\).*?function _heatErr\(status\).*?function drawHeat\(\).*?\.catch\(function\(\)\{if\(!failed\)_heatErr\(0\);\}\);\s*\}",
         html,
         re.DOTALL,
     )
@@ -135,6 +135,8 @@ var sandbox = {
   },
   fetch: function(url) {
     return Promise.resolve({
+      ok: true,
+      status: 200,
       json: function() { return Promise.resolve(currentPayload); }
     });
   }

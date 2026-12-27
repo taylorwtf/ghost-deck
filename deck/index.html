@@ -3260,23 +3260,61 @@ function paintHeat(d){
  var chLbl=(rendered<chans.length)?(rendered+"/"+chans.length+" CH"):(rendered+" CH");
  var hm=$("heatMeta");if(hm)hm.textContent=hrs+"H · "+chLbl+" · "+nb+" BUCKETS · PEAK "+peak+" CONTACTS/BUCKET";
 }
-function drawHeat(){_LAST_FETCH.heat=Date.now();fetch("/api/heat").then(function(r){return r.json()}).then(function(d){_HEAT_DATA=d;paintHeat(d);}).catch(function(){})}
+function _heatErr(status){
+ _LAST_FETCH.heat=0;
+ var hm=$("heatMeta");
+ if(hm)hm.textContent=status?("HEATMAP ERROR (HTTP "+status+")"):"HEATMAP TEMPORARILY UNAVAILABLE";
+}
+function drawHeat(){
+ _LAST_FETCH.heat=Date.now();
+ var failed=false;
+ fetch("/api/heat").then(function(r){
+  if(!r.ok){failed=true;_heatErr(r.status);return null;}
+  return r.json().then(function(d){return d;},function(){return null;});
+ }).then(function(d){
+  if(failed)return;
+  if(!d||typeof d!=="object"||!Array.isArray(d.chans)){_heatErr(0);return;}
+  _HEAT_DATA=d;
+  paintHeat(d);
+ }).catch(function(){if(!failed)_heatErr(0);});
+}
 setInterval(function(){if(!document.hidden&&VIEW==="wifi")drawHeat();},60000);setTimeout(function(){if(!document.hidden&&VIEW==="wifi")drawHeat();},2500);
 function fmtDwell(s){if(s>=86400)return Math.floor(s/86400)+"d"+Math.floor((s%86400)/3600)+"h";if(s>=3600)return Math.floor(s/3600)+"h"+Math.floor((s%3600)/60)+"m";return Math.floor(s/60)+"m";}
-function drawFP(){_LAST_FETCH.fp=Date.now();fetch("/api/atlas").then(function(r){return r.json()}).then(function(rows){
- var grid=$("fpGrid");if(!grid||!rows||!rows.length)return;
- var html="",i,d;
- for(i=0;i<rows.length;i++){d=rows[i];
-  var nm=d.label||d.ssid||"(hidden ssid)";
-  html+='<div class="fp-card">';
-  html+='<div class="fp-id"><span class="fp-name">'+esc(nm)+'</span></div>';
-  html+='<div class="fp-mac">'+esc(d.bssid)+' · OUI '+esc(d.oui)+'</div>';
-  html+='<div class="fp-row">CH <b>'+(d.chan==null?"--":d.chan)+'</b> · RSSI <b>'+(d.rssi==null?"--":d.rssi)+'dBm</b></div>';
-  html+='<div class="fp-row">DWELL <b>'+fmtDwell(d.dwell_s)+'</b> · HIST <b>'+d.hist_n+'</b> · SIGHTS <b>'+d.sight_n+'</b></div>';
-  html+='</div>';}
- grid.innerHTML=html;
- var fm=$("fpMeta");if(fm)fm.textContent=rows.length+" fingerprints · recent bss ledger";
-}).catch(function(){})}
+function _fpErr(status){
+ _LAST_FETCH.fp=0;
+ var grid=$("fpGrid");
+ if(grid&&!(grid.textContent||"").replace(/\s+/g,"")){grid.innerHTML='<div class="quiet">FINGERPRINTS TEMPORARILY UNAVAILABLE</div>';}
+ var fm=$("fpMeta");
+ if(fm)fm.textContent=status?("FINGERPRINTS ERROR (HTTP "+status+")"):"FINGERPRINTS TEMPORARILY UNAVAILABLE";
+}
+function drawFP(){
+ _LAST_FETCH.fp=Date.now();
+ var failed=false;
+ fetch("/api/atlas").then(function(r){
+  if(!r.ok){failed=true;_fpErr(r.status);return null;}
+  return r.json().then(function(d){return d;},function(){return null;});
+ }).then(function(rows){
+  if(failed)return;
+  if(!Array.isArray(rows)){_fpErr(0);return;}
+  var grid=$("fpGrid");if(!grid)return;
+  if(!rows.length){
+   grid.innerHTML='<div class="quiet">NO FINGERPRINTS RECORDED</div>';
+   var fm0=$("fpMeta");if(fm0)fm0.textContent="0 fingerprints · recent bss ledger";
+   return;
+  }
+  var html="",i,d;
+  for(i=0;i<rows.length;i++){d=rows[i];
+   var nm=d.label||d.ssid||"(hidden ssid)";
+   html+='<div class="fp-card">';
+   html+='<div class="fp-id"><span class="fp-name">'+esc(nm)+'</span></div>';
+   html+='<div class="fp-mac">'+esc(d.bssid)+' · OUI '+esc(d.oui)+'</div>';
+   html+='<div class="fp-row">CH <b>'+(d.chan==null?"--":d.chan)+'</b> · RSSI <b>'+(d.rssi==null?"--":d.rssi)+'dBm</b></div>';
+   html+='<div class="fp-row">DWELL <b>'+fmtDwell(d.dwell_s)+'</b> · HIST <b>'+d.hist_n+'</b> · SIGHTS <b>'+d.sight_n+'</b></div>';
+   html+='</div>';}
+  grid.innerHTML=html;
+  var fm=$("fpMeta");if(fm)fm.textContent=rows.length+" fingerprints · recent bss ledger";
+ }).catch(function(){if(!failed)_fpErr(0);});
+}
 setInterval(function(){if(!document.hidden&&VIEW==="wifi")drawFP();},60000);setTimeout(function(){if(!document.hidden&&VIEW==="wifi")drawFP();},3000);
 var _LTE_TRUTH_DATA=null;
 function paintLTETruth(d){
@@ -3366,7 +3404,24 @@ function paintLTETruth(d){
   }
   kv.innerHTML=h;}
 }
-function drawLTETruth(){_LAST_FETCH.lteTruth=Date.now();fetch("/api/lte_truth").then(function(r){return r.json()}).then(function(d){_LTE_TRUTH_DATA=d;paintLTETruth(d);}).catch(function(){})}
+function _lteTruthErr(status){
+ _LAST_FETCH.lteTruth=0;
+ var m=$("lteTruthMeta");
+ if(m)m.textContent=status?("LTE TRUTH ERROR (HTTP "+status+")"):"LTE TRUTH TEMPORARILY UNAVAILABLE";
+}
+function drawLTETruth(){
+ _LAST_FETCH.lteTruth=Date.now();
+ var failed=false;
+ fetch("/api/lte_truth").then(function(r){
+  if(!r.ok){failed=true;_lteTruthErr(r.status);return null;}
+  return r.json().then(function(d){return d;},function(){return null;});
+ }).then(function(d){
+  if(failed)return;
+  if(!d||typeof d!=="object"||!Array.isArray(d.cells)){_lteTruthErr(0);return;}
+  _LTE_TRUTH_DATA=d;
+  paintLTETruth(d);
+ }).catch(function(){if(!failed)_lteTruthErr(0);});
+}
 setInterval(function(){if(!document.hidden&&VIEW==="lte")drawLTETruth();},60000);setTimeout(function(){if(!document.hidden&&VIEW==="lte")drawLTETruth();},3500);
 window.ACKS={};
 function fetchACKS(){fetch("/api/acks").then(function(r){return r.json()}).then(function(d){window.ACKS=d||{};if(window.M)render();}).catch(function(){})}
