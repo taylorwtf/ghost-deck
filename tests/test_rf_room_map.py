@@ -622,6 +622,125 @@ class TestPerturbationClusteringAndBandWeighting(unittest.TestCase):
         )
         self.assertEqual(zero_denom["position_3d"]["z_layer"], "MID_TORSO_LINE_OF_SIGHT")
 
+    def test_vanished_perturbed_bssid_expires_after_quiet_scans_returning_empty(self) -> None:
+        now = 1_750_000_450.0
+        stationary = [
+            {"bssid": "ap:01", "freq_mhz": 5180, "rssi_dbm": -50.0, "ewma_dbm": -50.0, "short_var": 0.05, "z_score": 0.0},
+            {"bssid": "ap:02", "freq_mhz": 5240, "rssi_dbm": -54.0, "ewma_dbm": -54.0, "short_var": 0.05, "z_score": 0.0},
+            {"bssid": "ap:03", "freq_mhz": 2437, "rssi_dbm": -60.0, "ewma_dbm": -60.0, "short_var": 0.05, "z_score": 0.0},
+        ]
+        # Transient perturbed BSSID appears once at now - 25.0s, followed by 10 quiet scans every 2s
+        obs = [
+            _make_obs(
+                now - 25.0,
+                stationary
+                + [
+                    {
+                        "bssid": "ff:99:99:99:99:01",
+                        "freq_mhz": 5180,
+                        "rssi_dbm": -62.0,
+                        "ewma_dbm": -55.0,
+                        "short_var": 4.0,
+                        "z_score": 4.5,
+                    }
+                ],
+            )
+        ]
+        for i in range(10):
+            obs.append(_make_obs(now - 20.0 + i * 2.0, stationary))
+
+        snap = rrm.infer_room_occupancy(obs, now=now)
+        self.assertEqual(snap["status"], "LIVE")
+        self.assertEqual(snap["occupancy_zone"], rrm.ZONE_EMPTY)
+        self.assertEqual(snap["confidence"], 0.0)
+        self.assertEqual(snap["active_sectors"], [])
+        tracked = [v["bssid"] for v in snap["perturbation_vectors"]]
+        self.assertEqual(tracked, ["ap:01", "ap:02", "ap:03"])
+        self.assertNotIn("ff:99:99:99:99:01", tracked)
+        self.assertNotIn("ff:99:99:99:99:01", snap["correlation_matrix"]["bssids"])
+
+    def test_single_missed_beacon_stays_tracked_and_zero_max_age_is_strict(self) -> None:
+        now = 1_750_000_460.0
+        obs = [
+            _make_obs(
+                now - 4.0,
+                [
+                    {"bssid": "ap:01", "freq_mhz": 5180, "rssi_dbm": -50.0, "short_var": 0.1, "z_score": 0.0},
+                    {"bssid": "ap:02", "freq_mhz": 5240, "rssi_dbm": -55.0, "short_var": 0.1, "z_score": 0.0},
+                ],
+            ),
+            _make_obs(
+                now - 2.0,
+                [
+                    {"bssid": "ap:01", "freq_mhz": 5180, "rssi_dbm": -50.0, "short_var": 0.1, "z_score": 0.0},
+                    {"bssid": "ap:02", "freq_mhz": 5240, "rssi_dbm": -55.0, "short_var": 0.1, "z_score": 0.0},
+                ],
+            ),
+            # ap:02 misses one beacon (age = 2.0s <= DEFAULT_BSSID_MAX_AGE_S)
+            _make_obs(
+                now,
+                [
+                    {"bssid": "ap:01", "freq_mhz": 5180, "rssi_dbm": -50.0, "short_var": 0.1, "z_score": 0.0},
+                ],
+            ),
+        ]
+        vecs_default = rrm.compute_perturbation_vectors(obs)
+        self.assertEqual([v["bssid"] for v in vecs_default], ["ap:01", "ap:02"])
+
+        # Strict latest-scan mode (max_bssid_age_s=0.0) drops ap:02 immediately
+        vecs_strict = rrm.compute_perturbation_vectors(obs, max_bssid_age_s=0.0)
+        self.assertEqual([v["bssid"] for v in vecs_strict], ["ap:01"])
+
+        snap_strict = rrm.infer_room_occupancy(obs, max_bssid_age_s=0.0, now=now)
+        self.assertEqual([v["bssid"] for v in snap_strict["perturbation_vectors"]], ["ap:01"])
+        self.assertEqual(snap_strict["correlation_matrix"]["bssids"], ["ap:01"])
+
+        # Clock skew against wall `now` does not expire fresh BSSIDs (anchored to latest live scan)
+        snap_skewed = rrm.infer_room_occupancy(obs, now=now + 600.0)
+        self.assertEqual(snap_skewed["status"], "LIVE")
+        self.assertEqual([v["bssid"] for v in snap_skewed["perturbation_vectors"]], ["ap:01", "ap:02"])
+
+    def test_timestampless_observations_use_frame_index_recency_fallback(self) -> None:
+        def _obs_no_ts(vectors: list[dict]) -> dict:
+            return {
+                "state": "MOTION",
+                "sensing_mode": "unassociated_scan",
+                "bssid_vectors": vectors,
+            }
+
+        ap_steady = {"bssid": "ap:01", "freq_mhz": 5180, "rssi_dbm": -50.0, "short_var": 0.05, "z_score": 0.0}
+        ap_transient = {
+            "bssid": "ff:99:99:99:99:02",
+            "freq_mhz": 5240,
+            "rssi_dbm": -62.0,
+            "ewma_dbm": -54.0,
+            "short_var": 4.0,
+            "z_score": 4.0,
+        }
+
+        # Two missed trailing frames -> still tracked
+        obs_two_missed = [
+            _obs_no_ts([ap_steady, ap_transient]),
+            _obs_no_ts([ap_steady]),
+            _obs_no_ts([ap_steady]),
+        ]
+        vecs_two = rrm.compute_perturbation_vectors(obs_two_missed)
+        self.assertEqual([v["bssid"] for v in vecs_two], ["ap:01", "ff:99:99:99:99:02"])
+
+        # Strict max_bssid_age_s=0.0 allows zero missed frames even without timestamps
+        vecs_strict = rrm.compute_perturbation_vectors(obs_two_missed, max_bssid_age_s=0.0)
+        self.assertEqual([v["bssid"] for v in vecs_strict], ["ap:01"])
+
+        # Three missed trailing frames -> transient BSSID expires and room returns EMPTY
+        obs_three_missed = obs_two_missed + [_obs_no_ts([ap_steady])]
+        vecs_three = rrm.compute_perturbation_vectors(obs_three_missed)
+        self.assertEqual([v["bssid"] for v in vecs_three], ["ap:01"])
+
+        snap = rrm.infer_room_occupancy(obs_three_missed)
+        self.assertEqual(snap["status"], "LIVE")
+        self.assertEqual(snap["occupancy_zone"], rrm.ZONE_EMPTY)
+        self.assertEqual(snap["confidence"], 0.0)
+
 
 class TestOptionalAdaptersAndZeroMockIsolation(unittest.TestCase):
     def setUp(self) -> None:
