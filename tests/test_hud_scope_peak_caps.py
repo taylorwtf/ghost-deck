@@ -148,9 +148,11 @@ class TestHudScopePeakCapsBrowser(unittest.TestCase):
         return page.evaluate(
             """(arg) => {
                 var origDateNow = Date.now;
+                var origPerfNow = performance.now;
                 var origFillRect = CanvasRenderingContext2D.prototype.fillRect;
                 var simNow = 1766100000000;
                 Date.now = function() { return simNow; };
+                performance.now = function() { return simNow; };
                 try {
                     if (arg.resetFirst && typeof window.resetHudScopeHistory === 'function') {
                         window.resetHudScopeHistory();
@@ -186,6 +188,7 @@ class TestHudScopePeakCapsBrowser(unittest.TestCase):
                     };
                 } finally {
                     CanvasRenderingContext2D.prototype.fillRect = origFillRect;
+                    performance.now = origPerfNow;
                     Date.now = origDateNow;
                 }
             }""",
@@ -243,9 +246,11 @@ class TestHudScopePeakCapsBrowser(unittest.TestCase):
             res = page.evaluate(
                 """() => {
                     var origDateNow = Date.now;
+                    var origPerfNow = performance.now;
                     var origFillRect = CanvasRenderingContext2D.prototype.fillRect;
                     var simNow = 1766200000000;
                     Date.now = function() { return simNow; };
+                    performance.now = function() { return simNow; };
                     try {
                         window.resetHudScopeHistory();
                         window.HUD_LAST_TS = 0;
@@ -295,6 +300,7 @@ class TestHudScopePeakCapsBrowser(unittest.TestCase):
                         };
                     } finally {
                         CanvasRenderingContext2D.prototype.fillRect = origFillRect;
+                        performance.now = origPerfNow;
                         Date.now = origDateNow;
                     }
                 }"""
@@ -350,9 +356,11 @@ class TestHudScopePeakCapsBrowser(unittest.TestCase):
             res = page.evaluate(
                 """() => {
                     var origDateNow = Date.now;
+                    var origPerfNow = performance.now;
                     var origFillRect = CanvasRenderingContext2D.prototype.fillRect;
                     var simNow = 1766300000000;
                     Date.now = function() { return simNow; };
+                    performance.now = function() { return simNow; };
                     try {
                         window.resetHudScopeHistory();
                         window.HUD_CONS = [];
@@ -380,12 +388,315 @@ class TestHudScopePeakCapsBrowser(unittest.TestCase):
                         return { count: caps.length, caps: caps };
                     } finally {
                         CanvasRenderingContext2D.prototype.fillRect = origFillRect;
+                        performance.now = origPerfNow;
                         Date.now = origDateNow;
                     }
                 }"""
             )
             self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
             self.assertEqual(res["count"], 3)
+        finally:
+            ctx.close()
+
+    def test_sleep_mode_decays_peaks_across_quiet_snapshots(self):
+        ctx, page, errors = self._open_hud_page(1280, 800)
+        try:
+            res = page.evaluate(
+                """() => {
+                    var origDateNow = Date.now;
+                    var origPerfNow = performance.now;
+                    var origRAF = window.requestAnimationFrame;
+                    var simNow = 1766400000000;
+                    var simMono = 10000;
+                    Date.now = function() { return simNow; };
+                    performance.now = function() { return simMono; };
+                    window.requestAnimationFrame = function() { return 0; };
+                    try {
+                        window.applyScene("sleep");
+                        window.resetHudScopeHistory();
+                        window.HUD_LAST_TS = 0;
+                        window.HUD_RAF = 0;
+
+                        var hot = [
+                            { skey: "wifi:hot", id: "HOT_AP", type: "WIFI", mhz: 2437, sig: -20 }
+                        ];
+                        var hotBin = window.hudMapBin(2437, "WIFI");
+                        window.updateHudScope(hot);
+                        window.hudScopeLoop();
+                        var pkInitial = window.HUD_PK[hotBin];
+                        var lastTsAfterSeed = window.HUD_LAST_TS;
+
+                        // Deliver 5 quiet snapshots spaced 2.0s apart (10.0s total -> 48.0 decay at 4.8/s)
+                        var pkTrace = [];
+                        for (var s = 0; s < 5; s++) {
+                            simNow += 2000;
+                            simMono += 2000;
+                            window.updateHudScope([]);
+                            window.hudScopeLoop();
+                            pkTrace.push(window.HUD_PK[hotBin]);
+                        }
+                        var pkAfter10s = window.HUD_PK[hotBin];
+
+                        // Leaving HUD view must still reset HUD_LAST_TS so returning later does not apply a huge jump
+                        var pkBeforeLeave = window.HUD_PK[hotBin];
+                        window.VIEW = "map";
+                        window.hudScopeLoop();
+                        var lastTsOffTab = window.HUD_LAST_TS;
+                        simNow += 4000;
+                        simMono += 4000;
+                        window.VIEW = "hud";
+                        window.updateHudScope([]);
+                        window.hudScopeLoop();
+                        var pkImmediatelyOnReturn = window.HUD_PK[hotBin];
+
+                        return {
+                            hotBin: hotBin,
+                            pkInitial: pkInitial,
+                            lastTsAfterSeed: lastTsAfterSeed,
+                            pkTrace: pkTrace,
+                            pkAfter10s: pkAfter10s,
+                            pkBeforeLeave: pkBeforeLeave,
+                            lastTsOffTab: lastTsOffTab,
+                            pkImmediatelyOnReturn: pkImmediatelyOnReturn
+                        };
+                    } finally {
+                        window.requestAnimationFrame = origRAF;
+                        performance.now = origPerfNow;
+                        Date.now = origDateNow;
+                    }
+                }"""
+            )
+            self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
+            self.assertAlmostEqual(res["pkInitial"], 90.0, delta=0.05)
+            self.assertGreater(res["lastTsAfterSeed"], 0)
+            # Each 2.0s snapshot decays by 9.6 units (5 * 9.6 = 48.0 -> 90 - 48 = 42)
+            self.assertAlmostEqual(res["pkAfter10s"], 42.0, delta=0.2)
+            for idx in range(1, len(res["pkTrace"])):
+                self.assertLess(res["pkTrace"][idx], res["pkTrace"][idx - 1])
+            self.assertEqual(res["lastTsOffTab"], 0)
+            self.assertAlmostEqual(res["pkImmediatelyOnReturn"], res["pkBeforeLeave"], delta=0.05)
+        finally:
+            ctx.close()
+
+    def test_sleep_mode_hover_preserves_ridges_and_sweep_and_patrol_transition(self):
+        ctx, page, errors = self._open_hud_page(1280, 800)
+        try:
+            res = page.evaluate(
+                """() => {
+                    var origDateNow = Date.now;
+                    var origPerfNow = performance.now;
+                    var origRAF = window.requestAnimationFrame;
+                    var origUnshift = window.HUD_R.unshift;
+                    var origMoveTo = CanvasRenderingContext2D.prototype.moveTo;
+                    var simNow = 1766500000000;
+                    var simMono = 25000;
+                    Date.now = function() { return simNow; };
+                    performance.now = function() { return simMono; };
+                    window.requestAnimationFrame = function() { return 0; };
+                    try {
+                        var emitters = [
+                            { skey: "wifi:a", id: "SLEEP_2G", type: "WIFI", mhz: 2437, sig: -35 },
+                            { skey: "wifi:b", id: "SLEEP_5G", type: "WIFI", mhz: 5240, sig: -48 }
+                        ];
+                        var scopeC = document.getElementById("hudScopeC");
+                        var lastSweepX = null;
+                        CanvasRenderingContext2D.prototype.moveTo = function(mx, my) {
+                            if (this.canvas === scopeC && my === 25) {
+                                lastSweepX = mx - 0.5;
+                            }
+                            return origMoveTo.call(this, mx, my);
+                        };
+
+                        function sweepUFromX(sx) {
+                            var pL = window.HUD_SCOPE_PLOT.pL;
+                            var pW = window.HUD_SCOPE_PLOT.pR - pL;
+                            return (sx - pL) / pW;
+                        }
+
+                        // Run Patrol first so HUD_SLEEP_NOW tracks live monotonic time
+                        window.applyScene("patrol");
+                        window.resetHudScopeHistory();
+                        window.HUD_LAST_TS = 0;
+                        window.HUD_RAF = 0;
+                        window.updateHudScope(emitters);
+                        for (var p = 0; p < 4; p++) {
+                            simNow += 70;
+                            simMono += 70;
+                            window.hudScopeLoop();
+                        }
+                        var patrolSweepU = sweepUFromX(lastSweepX);
+                        var sleepNowBeforeSwitch = window.HUD_SLEEP_NOW;
+
+                        // Switch Patrol -> Sleep via applyScene: sweep must not snap to 0 and no extra ridge push
+                        var switchPushes = 0;
+                        window.HUD_R.unshift = function() {
+                            switchPushes++;
+                            return origUnshift.apply(this, arguments);
+                        };
+                        simNow += 500;
+                        simMono += 500;
+                        window.applyScene("sleep");
+                        window.hudScopeLoop();
+                        var afterSwitchSweepU = sweepUFromX(lastSweepX);
+                        var sleepNowAfterSwitch = window.HUD_SLEEP_NOW;
+
+                        // Deliver one telemetry snapshot in Sleep mode -> pushes 1 ridge and advances sweepU
+                        var telemetryPushes = 0;
+                        window.HUD_R.unshift = function() {
+                            telemetryPushes++;
+                            return origUnshift.apply(this, arguments);
+                        };
+                        simNow += 2000;
+                        simMono += 2000;
+                        window.updateHudScope(emitters);
+                        window.hudScopeLoop();
+                        var afterTelemetrySweepU = sweepUFromX(lastSweepX);
+                        var slicesBeforeHover = window.HUD_R.map(function(row) {
+                            return Array.prototype.slice.call(row, 45, 52);
+                        });
+
+                        // Trigger 8 hover transitions while advancing time -> 0 HUD_R pushes, stationary sweepU
+                        var hoverPushes = 0;
+                        window.HUD_R.unshift = function() {
+                            hoverPushes++;
+                            return origUnshift.apply(this, arguments);
+                        };
+                        var hoverSweepUs = [];
+                        for (var h = 0; h < 8; h++) {
+                            simNow += 500;
+                            simMono += 500;
+                            window.HUD_HOVER = (h % 2 === 0) ? "wifi:a" : null;
+                            window.scheduleHudScope();
+                            window.hudScopeLoop();
+                            hoverSweepUs.push(sweepUFromX(lastSweepX));
+                        }
+                        var slicesAfterHover = window.HUD_R.map(function(row) {
+                            return Array.prototype.slice.call(row, 45, 52);
+                        });
+
+                        return {
+                            patrolSweepU: patrolSweepU,
+                            sleepNowBeforeSwitch: sleepNowBeforeSwitch,
+                            sleepNowAfterSwitch: sleepNowAfterSwitch,
+                            afterSwitchSweepU: afterSwitchSweepU,
+                            switchPushes: switchPushes,
+                            telemetryPushes: telemetryPushes,
+                            afterTelemetrySweepU: afterTelemetrySweepU,
+                            hoverPushes: hoverPushes,
+                            hoverSweepUs: hoverSweepUs,
+                            slicesIdentical: JSON.stringify(slicesBeforeHover) === JSON.stringify(slicesAfterHover)
+                        };
+                    } finally {
+                        CanvasRenderingContext2D.prototype.moveTo = origMoveTo;
+                        window.HUD_R.unshift = origUnshift;
+                        window.requestAnimationFrame = origRAF;
+                        performance.now = origPerfNow;
+                        Date.now = origDateNow;
+                    }
+                }"""
+            )
+            self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
+            self.assertGreater(res["sleepNowBeforeSwitch"], 0)
+            self.assertAlmostEqual(res["sleepNowAfterSwitch"], res["sleepNowBeforeSwitch"], delta=1e-6)
+            self.assertAlmostEqual(res["afterSwitchSweepU"], res["patrolSweepU"], delta=1e-4)
+            self.assertEqual(res["switchPushes"], 0)
+            self.assertEqual(res["telemetryPushes"], 1)
+            self.assertNotAlmostEqual(res["afterTelemetrySweepU"], res["afterSwitchSweepU"], places=3)
+            self.assertEqual(res["hoverPushes"], 0)
+            self.assertTrue(res["slicesIdentical"])
+            for su in res["hoverSweepUs"]:
+                self.assertAlmostEqual(su, res["afterTelemetrySweepU"], delta=1e-5)
+        finally:
+            ctx.close()
+
+    def test_backward_date_now_jump_does_not_stall_monotonic_scope_timing(self):
+        ctx, page, errors = self._open_hud_page(1280, 800)
+        try:
+            res = page.evaluate(
+                """() => {
+                    var origDateNow = Date.now;
+                    var origPerfNow = performance.now;
+                    var origRAF = window.requestAnimationFrame;
+                    var origUnshift = window.HUD_R.unshift;
+                    var origFillRect = CanvasRenderingContext2D.prototype.fillRect;
+                    var origMoveTo = CanvasRenderingContext2D.prototype.moveTo;
+                    var simWall = 1766600000000;
+                    var simMono = 50000;
+                    Date.now = function() { return simWall; };
+                    performance.now = function() { return simMono; };
+                    window.requestAnimationFrame = function() { return 0; };
+                    try {
+                        window.applyScene("patrol");
+                        window.resetHudScopeHistory();
+                        window.IS_CACHED = false;
+                        window.TM.on = false;
+                        window.TM.play = false;
+                        window.lastMsg = simWall;
+                        window.HUD_CONS = [];
+                        window.HUD_LAST_TS = 0;
+                        window.HUD_RIDGE_ACC = 0;
+                        window.HUD_WF_TS = simMono;
+                        window.hudScopeLoop();
+                        window.HUD_WF_TS = simMono;
+
+                        for (var b = 0; b < window.HUD_BINS; b++) {
+                            window.HUD_PK[b] = 80.0;
+                        }
+                        var wfCanvas = window.HUD_WF;
+                        var scopeC = document.getElementById("hudScopeC");
+                        var ridgeShifts = 0;
+                        var wfRows = 0;
+                        var sweepXs = [];
+
+                        window.HUD_R.unshift = function() {
+                            ridgeShifts++;
+                            return origUnshift.apply(this, arguments);
+                        };
+                        CanvasRenderingContext2D.prototype.fillRect = function(x, y, w, h) {
+                            if (this.canvas === wfCanvas && x === 0 && y === 0 && w === wfCanvas.width && this.fillStyle === "#000000") {
+                                wfRows += h;
+                            }
+                            return origFillRect.apply(this, arguments);
+                        };
+                        CanvasRenderingContext2D.prototype.moveTo = function(mx, my) {
+                            if (this.canvas === scopeC && my === 25) {
+                                sweepXs.push(mx - 0.5);
+                            }
+                            return origMoveTo.call(this, mx, my);
+                        };
+
+                        // Jump wall-clock Date.now() backward by 60 seconds while performance.now() advances 1.0s
+                        simWall -= 60000;
+                        window.lastMsg = simWall;
+                        for (var f = 0; f < 20; f++) {
+                            simWall += 50;
+                            simMono += 50;
+                            window.lastMsg = simWall;
+                            window.hudScopeLoop();
+                        }
+
+                        return {
+                            pkDecay: 80.0 - window.HUD_PK[0],
+                            ridgeShifts: ridgeShifts,
+                            wfRows: wfRows,
+                            firstSweepX: sweepXs[0],
+                            lastSweepX: sweepXs[sweepXs.length - 1]
+                        };
+                    } finally {
+                        CanvasRenderingContext2D.prototype.moveTo = origMoveTo;
+                        CanvasRenderingContext2D.prototype.fillRect = origFillRect;
+                        window.HUD_R.unshift = origUnshift;
+                        window.requestAnimationFrame = origRAF;
+                        performance.now = origPerfNow;
+                        Date.now = origDateNow;
+                    }
+                }"""
+            )
+            self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
+            self.assertAlmostEqual(res["pkDecay"], 4.8, delta=0.1)
+            self.assertTrue(14 <= res["ridgeShifts"] <= 16, f"Expected ~15 ridge shifts, got {res['ridgeShifts']}")
+            self.assertGreater(res["wfRows"], 0)
+            self.assertNotAlmostEqual(res["firstSweepX"], res["lastSweepX"], places=2)
         finally:
             ctx.close()
 
