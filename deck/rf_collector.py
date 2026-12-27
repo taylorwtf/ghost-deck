@@ -9,9 +9,19 @@ if _DECK_DIR not in sys.path:
     sys.path.insert(0, _DECK_DIR)
 import trusted_io
 try:
-    from rfdb_fleet import get_local_node_id, migrate_rfdb_node_provenance, table_has_column
+    from rfdb_fleet import (
+        ensure_rssi_hist_keys,
+        get_local_node_id,
+        migrate_rfdb_node_provenance,
+        table_has_column,
+    )
 except ImportError:  # pragma: no cover - package import path
-    from deck.rfdb_fleet import get_local_node_id, migrate_rfdb_node_provenance, table_has_column
+    from deck.rfdb_fleet import (
+        ensure_rssi_hist_keys,
+        get_local_node_id,
+        migrate_rfdb_node_provenance,
+        table_has_column,
+    )
 try:
     from deck.lab.wifi_sockets import (
         DEFAULT_WPA_SOCK_CANDIDATES,
@@ -166,11 +176,13 @@ def db_init():
     CREATE INDEX IF NOT EXISTS idx_rssi_hist_ts ON rssi_hist(ts);
     CREATE INDEX IF NOT EXISTS idx_rssi_hist_key_ts ON rssi_hist(key, ts);
     CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts);
+    CREATE INDEX IF NOT EXISTS idx_events_kind_data ON events(kind, data) WHERE kind='NEW_BSSID';
     CREATE INDEX IF NOT EXISTS idx_cells_ts ON cells(ts);
     CREATE INDEX IF NOT EXISTS idx_gnss_ts ON gnss(ts);
     CREATE INDEX IF NOT EXISTS idx_wifi_last ON wifi(last);
     """)
     migrate_rfdb_node_provenance(c, default_node_id=node_id)
+    ensure_rssi_hist_keys(c)
     _migrate_watch_and_notes_uniqueness(c)
     c.commit()
     return c
@@ -786,6 +798,15 @@ def prune_db(
             (table, TABLE_TS_COL.get(table, "ts"), window_s)
             for table, window_s in TABLE_RETENTION_S.items()
         ]
+        table_tiers = TABLE_SIZE_CAP_TIER
+        if "rssi_hist_keys" in existing:
+            db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_rssi_hist_keys_last_ts "
+                "ON rssi_hist_keys(last_ts DESC)"
+            )
+            specs.append(("rssi_hist_keys", "last_ts", RETENTION_S))
+            table_tiers = dict(TABLE_SIZE_CAP_TIER)
+            table_tiers["rssi_hist_keys"] = 0
         result = prune_sqlite_tables(
             db,
             specs,
@@ -797,7 +818,7 @@ def prune_db(
             min_valid_epoch=MIN_SYNCED_EPOCH_S,
             skip_missing_tables=True,
             always_checkpoint=True,
-            table_tiers=TABLE_SIZE_CAP_TIER,
+            table_tiers=table_tiers,
             table_min_recency_s=TABLE_MIN_RECENCY_S,
         )
         return not result.get("skipped", False)
