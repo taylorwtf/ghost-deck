@@ -480,7 +480,7 @@ const STYLE = `
 .amap .achip:hover{border-color:#8aa0c8;border-color:var(--ui-border-hover,#8aa0c8)}
 .amap .achip.sel{outline:2px solid ${P.txt};outline-offset:2px}
 .amap .achip.stop{background:${P.panel2};color:${P.bad};min-width:60px;flex:0 0 auto;padding:0 14px}
-.amap #toast{position:absolute;top:16px;left:50%;transform:translateX(-50%) translateY(-6px);background:rgba(17,26,38,.96);
+.amap #toast{position:absolute;top:16px;left:50%;margin-right:-50%;transform:translateX(-50%) translateY(-6px);max-width:calc(100% - 24px);max-height:calc(100% - 32px);overflow-y:auto;box-sizing:border-box;word-wrap:break-word;overflow-wrap:break-word;text-align:center;background:rgba(17,26,38,.96);
  border:1px solid #627394;border-color:var(--ui-border-default,#627394);color:${P.txt};padding:9px 16px;border-radius:4px;font-size:0.6875rem;letter-spacing:.08em;
  text-transform:uppercase;opacity:0;transition:opacity .2s,transform .2s;pointer-events:none;z-index:20}
 .amap #toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
@@ -523,6 +523,7 @@ const STYLE = `
  .amap.edit main{flex-direction:column}
  .amap.edit #stage{flex:1 0 260px;min-height:260px}
  .amap.edit aside{display:flex;width:100%;flex:0 1 auto;max-height:55vh;border-left:0;border-top:1px solid ${P.line};min-height:0}
+ .amap #toast{position:fixed;top:auto;bottom:16px;max-width:calc(100% - 24px);max-height:calc(100vh - 32px);transform:translateX(-50%) translateY(6px)}
 }
 `;
 const SKELETON = `
