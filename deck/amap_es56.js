@@ -418,10 +418,10 @@ const STYLE = `
 .amap .guide{stroke:${P.ui};stroke-width:1;stroke-dasharray:4 4;opacity:.85;pointer-events:none}
 .amap .coord{fill:${P.ui};font-size:0.6875rem;pointer-events:none}
 .amap aside{width:320px;flex:0 0 320px;background:${P.panel};border-left:1px solid ${P.line};
- display:flex;flex-direction:column;min-height:0}
+ display:flex;flex-direction:column;min-height:0;overflow:hidden}
 .amap aside h2{font-size:0.625rem;letter-spacing:.16em;text-transform:uppercase;color:${P.faint};
  margin:0;padding:14px 14px 6px}
-.amap #tray{overflow-y:auto;flex:1 1 auto;min-height:0;touch-action:pan-y}
+.amap #tray{overflow-y:auto;flex:1 9999 auto;min-height:120px;touch-action:pan-y}
 .amap .tray-tools{display:flex;flex-wrap:wrap;align-items:center;padding:10px 14px;border-bottom:1px solid #0E141D}
 .amap .tray-tools>button{margin:3px 6px 3px 0}
 .amap .item{position:relative;display:flex;align-items:center;padding:8px 14px;min-height:52px;height:auto;cursor:pointer;
@@ -436,7 +436,7 @@ const STYLE = `
 .amap .item input{flex:1;min-width:0;min-height:44px;padding:4px 8px;background:${P.bg};color:${P.txt};border:1px solid #627394;border-color:var(--ui-border-default,#627394);border-radius:3px;font:inherit}
 .amap .item input:hover{border-color:#8aa0c8;border-color:var(--ui-border-hover,#8aa0c8)}
 .amap #hint{padding:10px 14px;color:${P.faint};font-size:0.65625rem;letter-spacing:.04em;border-top:1px solid ${P.line};
- flex:0 0 auto;line-height:1.5}
+ flex:0 1 auto;min-height:0;max-height:120px;overflow-y:auto;touch-action:pan-y;line-height:1.5}
 .amap #sheet{position:absolute;left:0;right:0;bottom:0;background:rgba(10,14,21,.98);
  border-top:1px solid ${P.line2};transform:translateY(100%);visibility:hidden;pointer-events:none;
  transition:transform .2s cubic-bezier(.2,.7,.2,1),visibility 0s linear .2s;
@@ -496,8 +496,8 @@ const STYLE = `
 .amap .trow{display:flex;margin-top:16px}
 .amap .trow>*+*{margin-left:8px}
 .amap .trow button{flex:1;justify-content:center}
-.amap button:focus,.amap input:focus,.amap select:focus,.amap textarea:focus,.amap .hermes:focus,.amap .bar:focus,.amap .swatch:focus,.amap .achip:focus,.amap #tray:focus{outline:2px solid #2dccd3;outline-color:var(--ui-border-active,#2dccd3);outline-offset:2px}
-.amap #tray:focus{outline-offset:-2px}
+.amap button:focus,.amap input:focus,.amap select:focus,.amap textarea:focus,.amap .hermes:focus,.amap .bar:focus,.amap .swatch:focus,.amap .achip:focus,.amap #tray:focus,.amap #hint:focus{outline:2px solid #2dccd3;outline-color:var(--ui-border-active,#2dccd3);outline-offset:2px}
+.amap #tray:focus,.amap #hint:focus{outline-offset:-2px}
 .amap input:focus,.amap select:focus,.amap textarea:focus,.amap .item input:focus,.amap dialog input:focus,.amap dialog select:focus,.amap dialog textarea:focus{border-color:#2dccd3;border-color:var(--ui-border-active,#2dccd3)}
 .amap button.solid:focus{box-shadow:0 0 0 2px #05070B}
 @media (max-width:1100px){
@@ -553,7 +553,7 @@ const SKELETON = `
   <aside id="aside">
     <h2 id="trayTitle">Lights</h2>
     <div id="tray"></div>
-    <div id="hint"></div>
+    <div id="hint" tabindex="0"></div>
   </aside>
 </main>
 <dialog id="dlgSettings">
@@ -2898,7 +2898,7 @@ class MapCore {
       };
       if (lamp) {
         lamp.classList.add("press");
-        this.act.b0 = this.brightness(lamp.dataset.light) || 100;
+        this.act.b0 = this.isOn(this.act.e) ? (this.brightness(this.act.e) || 100) : 0;
         if (ev.pointerType !== "mouse") this.act.hold = setTimeout(() => {
           if (this.act && !this.act.moved) {
             const e = this.act.e;
@@ -2923,7 +2923,7 @@ class MapCore {
         }
         if (a.kind === "vtx") {
         } else if (a.kind === "lamp" && this.EDIT) a.mode = "move";
-        else if (a.kind === "lamp" && Math.abs(dy) > Math.abs(dx)) {
+        else if (a.kind === "lamp" && Math.abs(dy) > Math.abs(dx) && this.live(a.e) && !this.unreachable(a.e) && this.canDim(a.e)) {
           a.mode = "bright";
           this.startRing(a.e, a.b0);
         } else a.mode = "pan";
@@ -3293,19 +3293,30 @@ class MapCore {
     this.ringOn = true;
   }
   setRing(e, pct) {
+    var lights = this.L && this.L.lights ? this.L.lights : [];
+    var l = null;
+    for (var i = 0; i < lights.length; i++) {
+      if (lights[i] && lights[i].e === e) {
+        l = lights[i];
+        break;
+      }
+    }
+    if (!l) {
+      this.cancelRing();
+      return;
+    }
     this.ringPct = pct;
-    const g = this.gLamps.querySelector(`[data-light="${window.CSS.escape(e)}"]`);
+    var g = this.gLamps.querySelector('[data-light="' + window.CSS.escape(e) + '"]');
     if (!g) return;
-    let arc = g.querySelector(".dragarc");
-    const l = this.L.lights.find((x) => x.e === e);
+    var arc = g.querySelector(".dragarc");
     if (!arc) {
       arc = this.el0("circle", { class: "dragarc arc", cx: l.x, cy: l.y, r: 26 });
       g.appendChild(arc);
     }
-    const C = 2 * Math.PI * 26;
+    var C = 2 * Math.PI * 26;
     arc.setAttribute("stroke-dasharray", (pct / 100 * C).toFixed(1) + " " + C.toFixed(1));
-    arc.setAttribute("transform", `rotate(-90 ${l.x} ${l.y})`);
-    this.setHint(`${this.nameFor(e)} ${pct}%`, P.lamp, " \xB7 release to apply");
+    arc.setAttribute("transform", "rotate(-90 " + l.x + " " + l.y + ")");
+    this.setHint(this.nameFor(e) + " " + pct + "%", P.lamp, " \xB7 release to apply");
   }
   clearRing() {
     this.ringOn = false;
@@ -3324,7 +3335,7 @@ class MapCore {
   endRing(e) {
     var pct = this.ringPct;
     this.clearRing();
-    if (pct == null) return;
+    if (pct == null || this.unreachable(e)) return;
     if (pct <= 0) this.call("turn_off", { entity_id: e });
     else this.turnOn(e, pct);
   }
@@ -4296,7 +4307,8 @@ class RestBridge {
     }
     this.schedulePoll(20000);
     if (!this.ws || this.ws.readyState > 1) this.wsConnect();
-    if (recovered && !this._layoutPulled) this.pullLayout();
+    var wsReady = !!(this.ws && this.ws.readyState === 1 && this._wsAuthed);
+    if (!this._layoutPulled && !this._pullingLayout && (recovered || wsReady)) this.pullLayout();
   }
   _onPollFailure(err) {
     this.connected = false;
@@ -4476,6 +4488,20 @@ class RestBridge {
       this._onPollFailure(e);
     }
   }
+  _onWsAuthed(ws) {
+    this.wsRetry = 0;
+    this._wsAuthed = true;
+    this._wsAuthFailed = false;
+    try {
+      ws.send(JSON.stringify({ id: 1, type: "subscribe_events", event_type: "state_changed" }));
+    } catch (e) {
+    }
+    if (this.connected) this.core.setConn("live", false);
+    this._flushWsCallTimers();
+    if (this.connected && !this._layoutPulled && !this._pullingLayout) {
+      this.pullLayout();
+    }
+  }
   wsConnect() {
     if (this._destroyed || this._wsAuthFailed) return;
     if (this.isProxyBase() || !this.token) return;
@@ -4508,15 +4534,7 @@ class RestBridge {
         }
         if (!m || typeof m !== "object") return;
         if (m.type === "auth_ok") {
-          this.wsRetry = 0;
-          this._wsAuthed = true;
-          this._wsAuthFailed = false;
-          try {
-            ws.send(JSON.stringify({ id: 1, type: "subscribe_events", event_type: "state_changed" }));
-          } catch (e) {
-          }
-          if (this.connected) this.core.setConn("live", false);
-          this._flushWsCallTimers();
+          this._onWsAuthed(ws);
         } else if (m.type === "auth_invalid") {
           this._wsAuthFailed = true;
           this._wsAuthed = false;
@@ -4545,10 +4563,7 @@ class RestBridge {
           if (m.success) p.resolve(m.result);
           else p.reject(new Error(m.error && m.error.message || "ws command failed"));
         } else if (m.type === "auth_not_required") {
-          this.wsRetry = 0;
-          this._wsAuthed = true;
-          this._wsAuthFailed = false;
-          this._flushWsCallTimers();
+          this._onWsAuthed(ws);
         }
       };
       ws.onclose = () => {
@@ -4718,7 +4733,8 @@ class RestBridge {
   }
   async pullLayout() {
     if (this._destroyed || !this.connected || this._layoutPulled || this._pullingLayout) return;
-    if (this.isProxyBase() || !this.token) return;
+    if (this._wsAuthFailed || this.isProxyBase() || !this.token) return;
+    if (typeof document !== "undefined" && document.hidden) return;
     var gen = this._layoutGen || 0;
     this._pullingLayout = true;
     let cfg;
