@@ -485,10 +485,18 @@ class WpaSignalClient:
 
         status, _status_err = self.query_status()
         if status:
+            raw_wpa_state = status.get("wpa_state")
+            wpa_state = (
+                raw_wpa_state.strip().upper()
+                if isinstance(raw_wpa_state, str)
+                else ""
+            )
+            if wpa_state and wpa_state != "COMPLETED":
+                return None, "WIFI_DISCONNECTED"
             if "bssid" in status:
                 reading["bssid"] = status["bssid"]
-            if "wpa_state" in status:
-                reading["wpa_state"] = status["wpa_state"]
+            if wpa_state:
+                reading["wpa_state"] = wpa_state
         return reading, None
 
     def trigger_scan(self) -> Tuple[bool, Optional[str]]:
@@ -580,12 +588,30 @@ class RssiSampler:
         if self.wpa_client is not None:
             reading, wpa_reason = self.wpa_client.query_signal_poll()
             if reading is not None:
-                self._last_ambient_rows = None
-                reading["sensing_mode"] = "associated"
-                has_bssid = bool(reading.get("bssid"))
-                reading["roam_guard_active"] = has_bssid
-                reading["degraded_reason"] = None if has_bssid else "WPA_STATUS_BSSID_MISSING"
-                return reading, None
+                raw_wpa_state = reading.get("wpa_state")
+                wpa_state = (
+                    raw_wpa_state.strip().upper()
+                    if isinstance(raw_wpa_state, str)
+                    else ""
+                )
+                if wpa_state and wpa_state != "COMPLETED":
+                    reading = None
+                    wpa_reason = "WIFI_DISCONNECTED"
+                else:
+                    if wpa_state:
+                        reading["wpa_state"] = wpa_state
+                    self._last_ambient_rows = None
+                    reading["sensing_mode"] = "associated"
+                    has_bssid = bool(reading.get("bssid"))
+                    reading["roam_guard_active"] = has_bssid
+                    reading["degraded_reason"] = None if has_bssid else "WPA_STATUS_BSSID_MISSING"
+                    return reading, None
+
+        if wpa_reason == "WIFI_DISCONNECTED":
+            if self.unassociated_scan_mode:
+                return self._sample_unassociated_scan()
+            self._last_ambient_rows = None
+            return None, "WIFI_DISCONNECTED"
 
         proc_reading, proc_reason = read_proc_wireless(self.proc_wireless_path, self.iface)
         if proc_reading is not None:
@@ -599,7 +625,7 @@ class RssiSampler:
             self._last_ambient_rows = None
             return None, wpa_reason
 
-        if wpa_reason == "WIFI_DISCONNECTED" or proc_reason == "WIFI_DISCONNECTED":
+        if proc_reason == "WIFI_DISCONNECTED":
             if self.unassociated_scan_mode:
                 return self._sample_unassociated_scan()
             self._last_ambient_rows = None
