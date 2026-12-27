@@ -51,6 +51,19 @@ DEFAULT_MIN_MOTION_SNR = 2.5
 DEFAULT_MAX_ALIGN_SEC = 15.0
 
 
+def _parse_finite_float(value: Any) -> Optional[float]:
+    """Return ``float(value)`` for finite non-boolean numbers, else ``None``."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        parsed = float(value)
+    except (OverflowError, ValueError):
+        return None
+    if not math.isfinite(parsed):
+        return None
+    return parsed
+
+
 def load_jsonl_stream(base_path: str) -> List[Dict[str, Any]]:
     """Load records from an active JSONL file and any rotated ``.N`` backups."""
     records: List[Dict[str, Any]] = []
@@ -95,13 +108,9 @@ def deduplicate_live_samples(
             continue
         if rec.get("is_duplicate") is True:
             continue
-        raw_ts = rec.get("ts")
-        if (
-            not isinstance(raw_ts, bool)
-            and isinstance(raw_ts, (int, float))
-            and math.isfinite(float(raw_ts))
-        ):
-            key = (rec.get("backend"), float(raw_ts))
+        parsed_ts = _parse_finite_float(rec.get("ts"))
+        if parsed_ts is not None:
+            key = (rec.get("backend"), parsed_ts)
             if key in seen_keys:
                 continue
             seen_keys.add(key)
@@ -116,12 +125,11 @@ def verify_luminance_delta(
 ) -> Dict[str, Any]:
     """Check lens-covered (dark) vs. lit-room luminance separation."""
     live_samples = deduplicate_live_samples(samples)
-    lumas = [
-        float(rec["mean_luma"])
-        for rec in live_samples
-        if isinstance(rec.get("mean_luma"), (int, float))
-        and not isinstance(rec.get("mean_luma"), bool)
-    ]
+    lumas: List[float] = []
+    for rec in live_samples:
+        luma_val = _parse_finite_float(rec.get("mean_luma"))
+        if luma_val is not None:
+            lumas.append(luma_val)
     if len(lumas) < 2:
         return {
             "passed": False,
@@ -155,12 +163,11 @@ def verify_motion_energy_spike(
 ) -> Dict[str, Any]:
     """Check hand-wave motion energy spike above the static noise floor."""
     live_samples = deduplicate_live_samples(samples)
-    motions = [
-        float(rec["motion_energy"])
-        for rec in live_samples
-        if isinstance(rec.get("motion_energy"), (int, float))
-        and not isinstance(rec.get("motion_energy"), bool)
-    ]
+    motions: List[float] = []
+    for rec in live_samples:
+        motion_val = _parse_finite_float(rec.get("motion_energy"))
+        if motion_val is not None:
+            motions.append(motion_val)
     if len(motions) < 2:
         return {
             "passed": False,
@@ -204,27 +211,34 @@ def verify_alert_correlation(
     unaligned_count = 0
 
     for rec in witness_records:
+        if not isinstance(rec, dict):
+            continue
         if rec.get("record_type") != "rf_optical_witness":
             continue
-        alert = rec.get("alert") or {}
-        window = rec.get("optical_window") or {}
+        raw_alert = rec.get("alert")
+        alert = raw_alert if isinstance(raw_alert, dict) else {}
+        raw_window = rec.get("optical_window")
+        window = raw_window if isinstance(raw_window, dict) else {}
         rule = str(alert.get("rule") or "")
         if rule not in target_set:
             continue
-        delta = window.get("nearest_sample_delta_s")
+        luma_val = _parse_finite_float(window.get("mean_luma"))
+        delta_val = _parse_finite_float(window.get("nearest_sample_delta_s"))
         if (
             window.get("correlated") is True
             and window.get("optical_status") == STATUS_LIVE
-            and isinstance(window.get("mean_luma"), (int, float))
-            and isinstance(delta, (int, float))
-            and abs(float(delta)) <= float(max_align_sec)
+            and luma_val is not None
+            and delta_val is not None
+            and abs(delta_val) <= float(max_align_sec)
         ):
             aligned.append(
                 {
                     "rule": rule,
-                    "nearest_sample_delta_s": float(delta),
-                    "mean_luma": window.get("mean_luma"),
-                    "peak_motion_energy": window.get("peak_motion_energy"),
+                    "nearest_sample_delta_s": delta_val,
+                    "mean_luma": luma_val,
+                    "peak_motion_energy": _parse_finite_float(
+                        window.get("peak_motion_energy")
+                    ),
                 }
             )
         else:
