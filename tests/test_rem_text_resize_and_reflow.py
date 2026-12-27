@@ -244,6 +244,61 @@ class TestRemTypographyStaticAudit(unittest.TestCase):
             self.assertRegex(body, r"width:\d+(?:\.\d+)?rem", f"Expected rem width on .{cls}: {body}")
             self.assertRegex(body, r"flex:0 0 \d+(?:\.\d+)?rem", f"Expected rem flex basis on .{cls}: {body}")
 
+    def test_overlay_header_and_kv_value_wrapping_rules(self):
+        css = self._read_index_style()
+
+        ovh_rule = re.search(r"(?:^|\n)\.ovh\{([^}]*)\}", css)
+        self.assertIsNotNone(ovh_rule, "Expected .ovh CSS rule in deck/index.html")
+        ovh_body = ovh_rule.group(1)
+        self.assertIn("flex-wrap:wrap", ovh_body)
+        self.assertIn("align-items:flex-start", ovh_body)
+
+        ovh_first = re.search(r"(?:^|\n)\.ovh\s*>\s*:first-child\{([^}]*)\}", css)
+        self.assertIsNotNone(ovh_first, "Expected .ovh > :first-child CSS rule in deck/index.html")
+        ovh_first_body = ovh_first.group(1)
+        for prop in (
+            "flex:1 1 0",
+            "min-width:0",
+            "max-width:100%",
+            "margin-right:12px",
+            "overflow-wrap:break-word",
+            "word-wrap:break-word",
+            "word-break:break-word",
+            "line-height:1.35",
+        ):
+            self.assertIn(prop, ovh_first_body, f"Missing {prop} in .ovh > :first-child: {ovh_first_body}")
+
+        x_rule = re.search(r"(?:^|\n)\.x\{([^}]*)\}", css)
+        self.assertIsNotNone(x_rule, "Expected .x CSS rule in deck/index.html")
+        x_body = x_rule.group(1)
+        for prop in ("flex:0 0 auto", "flex-shrink:0", "white-space:nowrap", "margin-left:auto"):
+            self.assertIn(prop, x_body, f"Missing {prop} in .x: {x_body}")
+
+        kv_v_rule = re.search(r"(?:^|\n)\.kv \.v\{([^}]*)\}", css)
+        self.assertIsNotNone(kv_v_rule, "Expected .kv .v CSS rule in deck/index.html")
+        kv_v_body = kv_v_rule.group(1)
+        for prop in (
+            "min-width:0",
+            "max-width:100%",
+            "overflow-wrap:break-word",
+            "word-wrap:break-word",
+            "word-break:break-word",
+        ):
+            self.assertIn(prop, kv_v_body, f"Missing {prop} in .kv .v: {kv_v_body}")
+
+        # Chrome 56-safe properties only: no gap, grid, overflow-wrap:anywhere, inset, or min/max/clamp()
+        for name, body in (
+            (".ovh", ovh_body),
+            (".ovh > :first-child", ovh_first_body),
+            (".x", x_body),
+            (".kv .v", kv_v_body),
+        ):
+            self.assertIsNone(re.search(r"(?:^|;)\s*(?:row-|column-)?gap\s*:", body), f"Found CSS gap in {name}: {body}")
+            self.assertIsNone(re.search(r"display\s*:\s*(?:inline-)?grid\b", body), f"Found CSS grid in {name}: {body}")
+            self.assertNotIn("overflow-wrap:anywhere", body, f"Found overflow-wrap:anywhere in {name}: {body}")
+            self.assertIsNone(re.search(r"(?:^|;)\s*inset\s*:", body), f"Found CSS inset in {name}: {body}")
+            self.assertIsNone(re.search(r"\b(?:min|max|clamp)\s*\(", body), f"Found min/max/clamp() in {name}: {body}")
+
     def test_wifi_mobile_card_wrapping_rules(self):
         css = self._read_index_style()
         mobile_media = re.search(r"@media \(max-width:600px\)\{(.*?)\n\}", css, re.DOTALL)
@@ -515,6 +570,7 @@ class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
 
     def test_containers_expand_without_clipping_at_200_percent(self):
         deck_viewports = (
+            (600, 960),
             (960, 600),
             (1280, 720),
             (1280, 800),
@@ -537,8 +593,13 @@ class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
                                 return {
                                     sel,
                                     h: r.height,
+                                    w: r.width,
+                                    left: r.left,
+                                    right: r.right,
                                     scrollH: el.scrollHeight,
                                     clientH: el.clientHeight,
+                                    scrollW: el.scrollWidth,
+                                    clientW: el.clientWidth,
                                     overflowY: getComputedStyle(el).overflowY,
                                 };
                             };
@@ -576,10 +637,12 @@ class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
                             return {
                                 docScrollW: document.documentElement.scrollWidth,
                                 vw: window.innerWidth,
+                                main: check('#main'),
                                 top: check('#top'),
                                 keysBtn: check('#keysBtn'),
                                 tab: check('#tabs .tab'),
                                 scopeHead: check('#scopeHead'),
+                                scopeMeta: check('#scopeMeta'),
                                 panHd: check('.pan-hd'),
                                 foot: check('#foot'),
                                 opDock: {
@@ -611,11 +674,17 @@ class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
                         }"""
                     )
                     self.assertLessEqual(m["docScrollW"], vw + 1.0, f"Horizontal overflow at {vw}x{vh} @ 200%: {m}")
+                    self.assertLessEqual(m["main"]["scrollW"], m["main"]["clientW"] + 1.0, f"#main horizontal overflow at {vw}x{vh} @ 200%: {m['main']}")
                     self.assertGreater(m["top"]["h"], 52.0, f"#top did not expand at 200%: {m['top']}")
-                    self.assertGreater(m["keysBtn"]["h"], 26.0, f"#keysBtn did not expand at 200%: {m['keysBtn']}")
+                    expected_keys_min_h = 22.0 if vw <= 600 else 26.0
+                    self.assertGreater(m["keysBtn"]["h"], expected_keys_min_h, f"#keysBtn did not expand at 200%: {m['keysBtn']}")
                     self.assertLessEqual(m["keysBtn"]["scrollH"], m["keysBtn"]["clientH"] + 2, f"#keysBtn clipped: {m['keysBtn']}")
                     self.assertLessEqual(m["tab"]["scrollH"], m["tab"]["clientH"] + 2, f".tab clipped: {m['tab']}")
                     self.assertLessEqual(m["scopeHead"]["scrollH"], m["scopeHead"]["clientH"] + 2, f"#scopeHead clipped: {m['scopeHead']}")
+                    self.assertLessEqual(m["scopeHead"]["scrollW"], m["scopeHead"]["clientW"] + 1.0, f"#scopeHead horizontal overflow at {vw}x{vh} @ 200%: {m['scopeHead']}")
+                    self.assertLessEqual(m["scopeHead"]["right"], m["main"]["right"] + 1.0, f"#scopeHead extended past #main at {vw}x{vh} @ 200%: {m['scopeHead']}")
+                    self.assertLessEqual(m["scopeMeta"]["scrollW"], m["scopeMeta"]["clientW"] + 1.0, f"#scopeMeta horizontal overflow at {vw}x{vh} @ 200%: {m['scopeMeta']}")
+                    self.assertLessEqual(m["scopeMeta"]["right"], m["scopeHead"]["right"] + 1.0, f"#scopeMeta extended past #scopeHead at {vw}x{vh} @ 200%: {m['scopeMeta']}")
                     self.assertLessEqual(m["foot"]["scrollH"], m["foot"]["clientH"] + 2, f"#foot clipped: {m['foot']}")
 
                     op = m["opDock"]
@@ -1155,6 +1224,179 @@ class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
                                         delta=1.5,
                                         msg=f"WI-FI header/row track width mismatch at {vw}x{vh} @ {root_px}: {h_cell} vs {r_cell}",
                                     )
+            finally:
+                ctx.close()
+
+    def test_contact_drawer_header_and_kv_reflow_at_100_and_200_percent(self):
+        cases = (
+            ("ssid_30", "wifi:aa:bb:cc:dd:ee:30", "CORPNETWORKSUPERLONGUNSPACED30"),
+            ("ssid_32", "wifi:aa:bb:cc:dd:ee:32", "ABCDEFGHIJKLMNOPQRSTUVWXYZ012345"),
+        )
+        viewports = (
+            (360, 640),
+            (600, 960),
+            (1280, 800),
+        )
+        for vw, vh in viewports:
+            ctx, page = self._open_deck(vw, vh)
+            try:
+                page.evaluate("() => { if (typeof pauseLiveLink === 'function') pauseLiveLink(); }")
+                contacts_by_key = {
+                    key: {
+                        "key": key,
+                        "note": "",
+                        "watch": False,
+                        "active_days_7d": 3,
+                        "hist": [[1700000000, -64], [1700000060, -58]],
+                        "facts": {
+                            "ssid": ssid,
+                            "bssid": key.replace("wifi:", ""),
+                            "mhz": 5180,
+                            "chan": 36,
+                            "rssi": -58,
+                            "cipher": "WPA2-CCMP",
+                            "first": 1700000000,
+                            "last": 1700000060,
+                        },
+                    }
+                    for _, key, ssid in cases
+                }
+
+                def _handle_contact(route):
+                    req_url = route.request.url
+                    matched = None
+                    for k, payload in contacts_by_key.items():
+                        if k in req_url or k.replace(":", "%3A") in req_url or k.replace(":", "%3a") in req_url:
+                            matched = payload
+                            break
+                    body = json.dumps(matched or next(iter(contacts_by_key.values())))
+                    route.fulfill(status=200, content_type="application/json", body=body)
+
+                page.route("**/api/contact*", _handle_contact)
+
+                for root_px in ("16px", "32px"):
+                    page.evaluate("(sz) => { document.documentElement.style.fontSize = sz; }", root_px)
+                    page.wait_for_timeout(60)
+                    for label, key, ssid in cases:
+                        with self.subTest(viewport=f"{vw}x{vh}", root_font_size=root_px, case=label):
+                            page.evaluate("(k) => openDrawer(k)", key)
+                            page.wait_for_function(
+                                """(expected) => {
+                                    var dr = document.getElementById('drawer');
+                                    var t = document.getElementById('dwT');
+                                    return dr && getComputedStyle(dr).display === 'block' && t && t.textContent === expected;
+                                }""",
+                                arg=ssid.upper(),
+                                timeout=5000,
+                            )
+                            page.wait_for_timeout(60)
+
+                            metrics = page.evaluate(
+                                """() => {
+                                    var dr = document.getElementById('drawer');
+                                    var t = document.getElementById('dwT');
+                                    var x = document.getElementById('dwX');
+                                    var drR = dr.getBoundingClientRect();
+                                    var tR = t.getBoundingClientRect();
+                                    var xR = x.getBoundingClientRect();
+                                    var kvs = Array.from(dr.querySelectorAll('.kv .v')).map(function(el) {
+                                        var r = el.getBoundingClientRect();
+                                        return {
+                                            text: el.textContent,
+                                            left: r.left,
+                                            right: r.right,
+                                            clientW: el.clientWidth,
+                                            scrollW: el.scrollWidth
+                                        };
+                                    });
+                                    return {
+                                        vw: window.innerWidth,
+                                        vh: window.innerHeight,
+                                        docScrollW: document.documentElement.scrollWidth,
+                                        drawer: {
+                                            left: drR.left,
+                                            right: drR.right,
+                                            top: drR.top,
+                                            bottom: drR.bottom,
+                                            clientW: dr.clientWidth,
+                                            scrollW: dr.scrollWidth
+                                        },
+                                        title: {
+                                            left: tR.left,
+                                            right: tR.right,
+                                            top: tR.top,
+                                            bottom: tR.bottom,
+                                            width: tR.width,
+                                            height: tR.height
+                                        },
+                                        closeBtn: {
+                                            left: xR.left,
+                                            right: xR.right,
+                                            top: xR.top,
+                                            bottom: xR.bottom,
+                                            width: xR.width,
+                                            height: xR.height,
+                                            whiteSpace: getComputedStyle(x).whiteSpace
+                                        },
+                                        kvs: kvs
+                                    };
+                                }"""
+                            )
+
+                            dr = metrics["drawer"]
+                            t = metrics["title"]
+                            x = metrics["closeBtn"]
+
+                            # Zero horizontal overflow on drawer and document
+                            self.assertLessEqual(
+                                dr["scrollW"],
+                                dr["clientW"] + 1,
+                                f"#drawer horizontal overflow at {vw}x{vh} @ {root_px} ({label}): {metrics}",
+                            )
+                            self.assertLessEqual(
+                                metrics["docScrollW"],
+                                vw + 1,
+                                f"Document horizontal overflow at {vw}x{vh} @ {root_px} ({label}): {metrics}",
+                            )
+
+                            # #dwX stays completely inside #drawer and the viewport
+                            self.assertGreater(x["width"], 0)
+                            self.assertGreater(x["height"], 0)
+                            self.assertGreaterEqual(x["left"], dr["left"] - 1.0, f"#dwX left outside #drawer: {metrics}")
+                            self.assertLessEqual(x["right"], dr["right"] + 1.0, f"#dwX right outside #drawer: {metrics}")
+                            self.assertLessEqual(x["right"], vw + 1.0, f"#dwX right outside viewport: {metrics}")
+                            self.assertGreaterEqual(x["top"], dr["top"] - 1.0, f"#dwX top outside #drawer: {metrics}")
+                            self.assertLessEqual(x["bottom"], dr["bottom"] + 1.0, f"#dwX bottom outside #drawer: {metrics}")
+                            self.assertEqual(x["whiteSpace"], "nowrap")
+
+                            # #dwX must not overlap #dwT
+                            horiz_overlap = t["left"] < x["right"] - 0.5 and x["left"] < t["right"] - 0.5
+                            vert_overlap = t["top"] < x["bottom"] - 0.5 and x["top"] < t["bottom"] - 0.5
+                            self.assertFalse(
+                                horiz_overlap and vert_overlap,
+                                f"#dwX overlaps #dwT at {vw}x{vh} @ {root_px} ({label}): {metrics}",
+                            )
+
+                            # .kv .v values must not overflow #drawer
+                            self.assertGreaterEqual(len(metrics["kvs"]), 2)
+                            for kv in metrics["kvs"]:
+                                self.assertLessEqual(
+                                    kv["right"],
+                                    dr["right"] + 1.0,
+                                    f".kv .v overflows #drawer right edge at {vw}x{vh} @ {root_px} ({label}): {kv} vs {dr}",
+                                )
+                                self.assertLessEqual(
+                                    kv["scrollW"],
+                                    kv["clientW"] + 1,
+                                    f".kv .v has internal horizontal overflow at {vw}x{vh} @ {root_px} ({label}): {kv}",
+                                )
+
+                            # Verify #dwX is actually clickable and closes #drawer
+                            page.click("#dwX")
+                            page.wait_for_function(
+                                "() => getComputedStyle(document.getElementById('drawer')).display === 'none'",
+                                timeout=3000,
+                            )
             finally:
                 ctx.close()
 
