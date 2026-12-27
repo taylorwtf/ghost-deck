@@ -618,6 +618,144 @@ class TestFusionMath(unittest.TestCase):
         self.assertGreater(alt_up - alt_sea, 9.0)
         self.assertLess(alt_up - alt_sea, 11.0)
 
+    def test_math_helpers_reject_non_finite_inputs(self) -> None:
+        bad_vals = (float("nan"), float("inf"), float("-inf"))
+        for bad in bad_vals:
+            self.assertIsNone(accel_to_roll_pitch_rad(bad, 0.0, 9.81))
+            self.assertIsNone(accel_to_roll_pitch_rad(0.0, bad, 9.81))
+            self.assertIsNone(accel_to_roll_pitch_rad(0.0, 0.0, bad))
+
+            self.assertIsNone(tilt_compensated_heading_rad(bad, 0.0, -40.0, 0.0, 0.0))
+            self.assertIsNone(tilt_compensated_heading_rad(25.0, bad, -40.0, 0.0, 0.0))
+            self.assertIsNone(tilt_compensated_heading_rad(25.0, 0.0, bad, 0.0, 0.0))
+            self.assertIsNone(tilt_compensated_heading_rad(25.0, 0.0, -40.0, bad, 0.0))
+            self.assertIsNone(tilt_compensated_heading_rad(25.0, 0.0, -40.0, 0.0, bad))
+
+            self.assertIsNone(pressure_to_altitude_m(bad))
+            self.assertIsNone(pressure_to_altitude_m(1013.25, sea_level_hpa=bad))
+
+        # Overflowing vector norms and pressure ratios also return None
+        self.assertIsNone(accel_to_roll_pitch_rad(1e200, 0.0, 9.81))
+        self.assertIsNone(tilt_compensated_heading_rad(1e200, 0.0, -40.0, 0.0, 0.0))
+        self.assertIsNone(pressure_to_altitude_m(1e308, sea_level_hpa=1e-308))
+
+    def test_filter_first_sample_non_finite_preserves_none_defaults(self) -> None:
+        bad_vals = (float("nan"), float("inf"), float("-inf"))
+        for bad in bad_vals:
+            flt = Complementary9DOFFilter()
+            flt.update_accel(bad, 0.0, 9.81)
+            flt.update_accel(0.0, bad, 9.81)
+            flt.update_accel(0.0, 0.0, bad)
+            flt.update_gyro(bad, 0.0, 0.0, 1.0)
+            flt.update_gyro(0.0, bad, 0.0, 1.0)
+            flt.update_gyro(0.0, 0.0, bad, 1.0)
+            flt.update_gyro(0.0, 0.0, 0.0, bad)
+            flt.update_mag(bad, 0.0, -40.0)
+            flt.update_mag(25.0, bad, -40.0)
+            flt.update_mag(25.0, 0.0, bad)
+            flt.update_pressure(bad)
+
+            snap = flt.snapshot()
+            self.assertIsNone(snap.roll_deg)
+            self.assertIsNone(snap.pitch_deg)
+            self.assertIsNone(snap.heading_deg)
+            self.assertIsNone(snap.gravity_mps2)
+            self.assertIsNone(snap.pressure_hpa)
+            self.assertIsNone(snap.altitude_m)
+            self.assertIsNone(snap.altitude_delta_m)
+            self.assertIsNone(flt._last_gyro_ts)
+            self.assertIsNone(flt._baseline_altitude_m)
+
+    def test_filter_survives_non_finite_injections_and_recovers(self) -> None:
+        bad_vals = (float("nan"), float("inf"), float("-inf"))
+        flt = Complementary9DOFFilter(alpha=0.96, mag_alpha=0.92)
+        ax0, ay0, az0 = _rotate_body_vector(
+            0.0, 0.0, 9.81, math.radians(15.0), math.radians(-10.0)
+        )
+        mx0, my0, mz0 = _rotate_body_vector(
+            25.0, 0.0, -40.0, math.radians(15.0), math.radians(-10.0)
+        )
+        flt.update_accel(ax0, ay0, az0)
+        flt.update_mag(mx0, my0, mz0)
+        flt.update_gyro(0.0, 0.0, 0.0, 10.0)
+        flt.update_pressure(1013.25)
+
+        baseline = flt.snapshot()
+        self.assertIsNotNone(baseline.roll_deg)
+        self.assertIsNotNone(baseline.pitch_deg)
+        self.assertIsNotNone(baseline.heading_deg)
+        self.assertIsNotNone(baseline.gravity_mps2)
+        self.assertIsNotNone(baseline.pressure_hpa)
+        self.assertAlmostEqual(baseline.altitude_delta_m, 0.0, places=3)
+
+        for bad in bad_vals:
+            flt.update_accel(bad, ay0, az0)
+            flt.update_accel(ax0, bad, az0)
+            flt.update_accel(ax0, ay0, bad)
+            flt.update_gyro(bad, 0.0, 0.0, 10.05)
+            flt.update_gyro(0.0, bad, 0.0, 10.05)
+            flt.update_gyro(0.0, 0.0, bad, 10.05)
+            flt.update_gyro(0.0, 0.0, 0.0, bad)
+            flt.update_mag(bad, my0, mz0)
+            flt.update_mag(mx0, bad, mz0)
+            flt.update_mag(mx0, my0, bad)
+            flt.update_pressure(bad)
+
+            after = flt.snapshot()
+            self.assertEqual(after, baseline, msg=f"state corrupted by {bad!r}")
+            self.assertEqual(flt._last_gyro_ts, 10.0)
+
+        # Overflowing finite gyro rates must not poison state
+        flt.update_gyro(0.0, 1.7e308, 1.7e308, 10.05)
+        after_overflow = flt.snapshot()
+        self.assertTrue(math.isfinite(after_overflow.roll_deg))
+        self.assertTrue(math.isfinite(after_overflow.pitch_deg))
+        self.assertTrue(math.isfinite(after_overflow.heading_deg))
+        self.assertEqual(after_overflow, baseline)
+
+        # Subsequent valid samples fuse normally (including barometer delta and gyro dt)
+        flt.update_pressure(1012.05)
+        for step in range(1, 1001):
+            t = 10.05 + step * 0.02
+            flt.update_gyro(0.0, 0.0, 0.0, t)
+            flt.update_accel(0.0, 0.0, 9.81)
+            flt.update_mag(0.0, 25.0, -40.0)  # East -> 90 deg
+
+        recovered = flt.snapshot()
+        for field_name in (
+            "roll_deg",
+            "pitch_deg",
+            "heading_deg",
+            "gravity_mps2",
+            "pressure_hpa",
+            "altitude_m",
+            "altitude_delta_m",
+        ):
+            val = getattr(recovered, field_name)
+            self.assertIsNotNone(val, msg=field_name)
+            self.assertTrue(math.isfinite(val), msg=f"{field_name}={val!r}")
+        self.assertAlmostEqual(recovered.roll_deg, 0.0, delta=0.5)
+        self.assertAlmostEqual(recovered.pitch_deg, 0.0, delta=0.5)
+        self.assertAlmostEqual(recovered.heading_deg, 90.0, delta=0.5)
+        self.assertGreater(recovered.altitude_delta_m, 9.0)
+        self.assertLess(recovered.altitude_delta_m, 11.0)
+
+    def test_gyro_non_finite_timestamp_preserves_last_ts_for_next_dt(self) -> None:
+        flt = Complementary9DOFFilter(alpha=1.0, mag_alpha=1.0)
+        flt.update_accel(0.0, 0.0, 9.81)
+        flt.update_mag(25.0, 0.0, -40.0)
+        flt.update_gyro(0.0, 0.0, 0.0, 5.0)
+
+        for bad_ts in (float("nan"), float("inf"), float("-inf")):
+            flt.update_gyro(0.0, 0.0, -math.radians(30.0), bad_ts)
+            self.assertEqual(flt._last_gyro_ts, 5.0)
+            self.assertAlmostEqual(flt.snapshot().heading_deg, 0.0, places=3)
+
+        # Next valid sample at t=5.5 computes dt=0.5s -> 15 deg clockwise heading
+        flt.update_gyro(0.0, 0.0, -math.radians(30.0), 5.5)
+        self.assertEqual(flt._last_gyro_ts, 5.5)
+        self.assertAlmostEqual(flt.snapshot().heading_deg, 15.0, delta=0.05)
+
 
 class TestIOAndDaemonLifecycle(unittest.TestCase):
     def setUp(self) -> None:
