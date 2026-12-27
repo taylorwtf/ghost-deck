@@ -1061,10 +1061,147 @@ class TestConModeLifecycleAndStandby(unittest.TestCase):
         )
 
     def test_invalid_duration_rejected(self) -> None:
-        with self.assertRaises(ValueError):
-            wmp.run_capture(allow_monitor_mode=True, duration_s=0.0)
-        with self.assertRaises(ValueError):
-            wmp.run_capture(allow_monitor_mode=True, duration_s=wmp.MAX_DURATION_S + 1.0)
+        self._write_sysfs("0\n")
+        for bad_duration in (
+            0.0,
+            -1.0,
+            wmp.MAX_DURATION_S + 1.0,
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+        ):
+            source = _FakePacketSource([])
+            with self.assertRaises(ValueError):
+                wmp.run_capture(
+                    allow_monitor_mode=True,
+                    duration_s=bad_duration,
+                    con_mode_path=self.con_mode,
+                    lockfile=self.lockfile,
+                    state_file=self.state_file,
+                    jsonl_path=self.jsonl_file,
+                    packet_source=source,
+                    **self._safe_kwargs(),
+                )
+            self.assertEqual(self._read_sysfs(), "0")
+            self.assertFalse(os.path.exists(self.lockfile))
+            self.assertFalse(source.opened)
+            self.assertFalse(source.closed)
+
+    def test_invalid_bin_ms_rejected_upfront_in_binned_mode(self) -> None:
+        self._write_sysfs("0\n")
+        for bad_bin_ms in (0, -10):
+            source = _FakePacketSource([])
+            with self.assertRaisesRegex(ValueError, "bin_ms must be > 0"):
+                wmp.run_capture(
+                    allow_monitor_mode=True,
+                    duration_s=0.1,
+                    mode="binned",
+                    bin_ms=bad_bin_ms,
+                    con_mode_path=self.con_mode,
+                    lockfile=self.lockfile,
+                    state_file=self.state_file,
+                    jsonl_path=self.jsonl_file,
+                    packet_source=source,
+                    **self._safe_kwargs(),
+                )
+            self.assertEqual(self._read_sysfs(), "0")
+            self.assertFalse(os.path.exists(self.lockfile))
+            self.assertFalse(source.opened)
+            self.assertFalse(source.closed)
+
+    def test_watchdog_only_bypasses_duration_and_bin_ms_validation(self) -> None:
+        self._write_sysfs("0\n")
+        res = wmp.run_capture(
+            watchdog_only=True,
+            duration_s=float("nan"),
+            mode="binned",
+            bin_ms=0,
+            con_mode_path=self.con_mode,
+            lockfile=self.lockfile,
+            state_file=self.state_file,
+            jsonl_path=self.jsonl_file,
+            **self._safe_kwargs(),
+        )
+        self.assertEqual(res["kind"], "watchdog")
+        self.assertEqual(res["status"], wmp.STATUS_LIVE)
+
+    def test_frames_mode_allows_non_positive_bin_ms(self) -> None:
+        self._write_sysfs("0\n")
+        pkt = _build_beacon_frame(bssid="aa:bb:cc:dd:ee:01", signal_dbm=-55)
+        source = _FakePacketSource([(1750000000.01, pkt)])
+        res = wmp.run_capture(
+            allow_monitor_mode=True,
+            duration_s=0.05,
+            mode="frames",
+            bin_ms=0,
+            con_mode_path=self.con_mode,
+            lockfile=self.lockfile,
+            state_file=self.state_file,
+            jsonl_path=self.jsonl_file,
+            packet_source=source,
+            poll_timeout_s=0.01,
+            **self._safe_kwargs(),
+        )
+        self.assertEqual(res["status"], wmp.STATUS_LIVE)
+        self.assertEqual(res["frames_parsed"], 1)
+        self.assertIsNone(res["bin_ms"])
+        self.assertTrue(source.opened)
+        self.assertTrue(source.closed)
+
+    def test_cli_main_returns_exit_code_2_on_invalid_duration_or_bin_ms(self) -> None:
+        cases = [
+            ["--allow-monitor-mode", "--duration-s", "nan"],
+            ["--allow-monitor-mode", "--duration-s", "inf"],
+            ["--allow-monitor-mode", "--duration-s=-inf"],
+            ["--allow-monitor-mode", "--mode", "binned", "--bin-ms", "0"],
+            ["--allow-monitor-mode", "--mode", "binned", "--bin-ms=-5"],
+        ]
+        for argv in cases:
+            stderr_buf = io.StringIO()
+            with mock.patch.object(sys, "stderr", stderr_buf):
+                rc = wmp.main(
+                    argv
+                    + [
+                        "--con-mode-path",
+                        self.con_mode,
+                        "--lockfile",
+                        self.lockfile,
+                        "--state-file",
+                        self.state_file,
+                        "--jsonl",
+                        self.jsonl_file,
+                    ]
+                )
+            self.assertEqual(rc, 2, f"Expected exit code 2 for {argv}, got {rc}")
+            self.assertIn("error=", stderr_buf.getvalue())
+
+    def test_source_closed_and_con_mode_restored_when_post_open_setup_raises(self) -> None:
+        self._write_sysfs("0\n")
+        source = _FakePacketSource([])
+        with (
+            mock.patch.object(
+                wmp,
+                "RssiBinAggregator",
+                side_effect=RuntimeError("post-open setup failure"),
+            ),
+            self.assertRaisesRegex(RuntimeError, "post-open setup failure"),
+        ):
+            wmp.run_capture(
+                allow_monitor_mode=True,
+                duration_s=0.1,
+                mode="binned",
+                bin_ms=100,
+                con_mode_path=self.con_mode,
+                lockfile=self.lockfile,
+                state_file=self.state_file,
+                jsonl_path=self.jsonl_file,
+                packet_source=source,
+                **self._safe_kwargs(),
+            )
+        self.assertTrue(source.opened)
+        self.assertTrue(source.closed)
+        self.assertEqual(self._read_sysfs(), "0")
+        self.assertFalse(os.path.exists(self.state_file))
 
 
 class TestRawPacketSourceAndHardening(unittest.TestCase):

@@ -29,6 +29,7 @@ import dataclasses
 import errno
 import fcntl
 import json
+import math
 import os
 import select
 import signal
@@ -1223,10 +1224,17 @@ def run_capture(
     """Run a bounded radiotap capture (or watchdog restore) with full safety guards."""
     if mode not in ("binned", "frames"):
         raise ValueError(f"Unsupported capture mode: {mode!r}")
-    if not watchdog_only and (duration_s <= 0.0 or duration_s > MAX_DURATION_S):
-        raise ValueError(
-            f"duration_s must be in (0, {MAX_DURATION_S}], got {duration_s}"
-        )
+    if not watchdog_only:
+        if (
+            not math.isfinite(duration_s)
+            or duration_s <= 0.0
+            or duration_s > MAX_DURATION_S
+        ):
+            raise ValueError(
+                f"duration_s must be in (0, {MAX_DURATION_S}], got {duration_s}"
+            )
+        if mode == "binned" and bin_ms <= 0:
+            raise ValueError("bin_ms must be > 0")
 
     source_env = os.environ if env is None else env
     if lockfile is None or (
@@ -1402,9 +1410,11 @@ def run_capture(
                     reason = REASON_RAW_SOCKET_UNAVAILABLE
                     detail = f"{type(exc).__name__}:{exc.errno}"
                 else:
-                    aggregator = RssiBinAggregator(bin_ms=bin_ms) if mode == "binned" else None
-                    deadline = time.monotonic() + float(duration_s)
+                    aggregator: Optional[RssiBinAggregator] = None
                     try:
+                        if mode == "binned":
+                            aggregator = RssiBinAggregator(bin_ms=bin_ms)
+                        deadline = time.monotonic() + float(duration_s)
                         while not stop_flag:
                             rem = deadline - time.monotonic()
                             if rem <= 0.0:
@@ -1434,12 +1444,14 @@ def run_capture(
                         reason = REASON_RAW_SOCKET_UNAVAILABLE
                         detail = f"{type(exc).__name__}:{exc.errno}"
                     finally:
-                        if aggregator is not None:
-                            final_bin = aggregator.flush()
-                            if final_bin is not None and writer is not None:
-                                writer.append(final_bin)
-                                records_written += 1
-                        source.close()
+                        try:
+                            if aggregator is not None:
+                                final_bin = aggregator.flush()
+                                if final_bin is not None and writer is not None:
+                                    writer.append(final_bin)
+                                    records_written += 1
+                        finally:
+                            source.close()
         finally:
             restore_info = controller.restore()
             if install_signals:
