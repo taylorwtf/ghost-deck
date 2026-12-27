@@ -1120,14 +1120,15 @@ EOF
 chmod 755 "$MOCK_CP_INSPECT_BIN/cp"
 _saved_path_pil_lock="$PATH"
 PATH="$MOCK_CP_INSPECT_BIN:$_saved_path_pil_lock"
-assert_pass "pil_rotate_log rotates cleanly while capturing 3-field owner record" \
+assert_pass "pil_rotate_log rotates cleanly while capturing 4-field owner record" \
   pil_rotate_log "$PIL_BOOT_LOG" 32 2 30 1
 PATH="$_saved_path_pil_lock"
-read -r _cap_pid _cap_mono _cap_tok _cap_extra < "$PIL_OWNER_CAPTURE"
+read -r _cap_pid _cap_mono _cap_tok _cap_boot _cap_extra < "$PIL_OWNER_CAPTURE"
 assert_eq "pil_rotate_log owner record field 1 is current PID" "$$" "$_cap_pid"
 assert_pass "pil_rotate_log owner record field 2 is numeric monotonic sec" sh -c 'case "$1" in 0|[1-9]*[!0-9]*) [ "$1" = "0" ] ;; [1-9]*) exit 0 ;; *) exit 1 ;; esac' _ "$_cap_mono"
 assert_pass "pil_rotate_log owner record field 3 is non-empty token" test -n "$_cap_tok"
-assert_eq "pil_rotate_log owner record has exactly 3 fields" "" "$_cap_extra"
+assert_pass "pil_rotate_log owner record field 4 is non-empty boot_id" test -n "$_cap_boot"
+assert_eq "pil_rotate_log owner record has exactly 4 fields" "" "$_cap_extra"
 assert_eq "pil_rotate_log owner file has mode 600" "600" "$(cat "$PIL_OWNER_MODE_CAPTURE")"
 assert_eq "pil_rotate_log lock dir has mode 700" "700" "$(cat "$PIL_LOCK_MODE_CAPTURE")"
 assert_eq "pil_rotate_log removes lock dir after rotation" "0" "$([ -e "${PIL_BOOT_LOG}.rotate.lock" ] && echo 1 || echo 0)"
