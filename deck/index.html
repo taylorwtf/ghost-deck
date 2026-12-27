@@ -212,12 +212,11 @@ body{font-family:-apple-system,'Helvetica Neue',Helvetica,Arial,sans-serif;color
 
 /* Right Console: PHY Oscilloscope + Hero Numerals (splash bay grammar) */
 #phyMod{background:#000000;border:1px solid #1e273a;border-radius:2px;margin-bottom:12px;flex:0 0 auto;overflow:hidden}
-#pTiles{display:flex!important;align-items:stretch;justify-content:space-between;padding:8px 10px;border-bottom:1px solid #1a2234;background:#05080f}
-.pstat{position:relative;flex:1 1 0;min-width:0;padding:7px 9px 5px;background:#000000;border:1px solid #161d2c;border-radius:2px;margin-right:6px}
+#pTiles{display:flex!important;flex-wrap:wrap;align-items:stretch;justify-content:flex-start;padding:8px 4px 2px 10px;border-bottom:1px solid #1a2234;background:#05080f}
+.pstat{position:relative;flex:1 1 4.5rem;min-width:4.5rem;max-width:100%;padding:7px 9px 5px;background:#000000;border:1px solid #161d2c;border-radius:2px;margin:0 6px 6px 0}
 .pstat::before{content:"";position:absolute;top:0;left:0;right:0;height:2px;background:#1e2536}
 .pstat.accent::before{background:#2dccd3}
 .pstat.hot::before{background:#e21b79}
-.pstat:last-child{margin-right:0}
 .pstat .l{font-size:0.5625rem;font-weight:700;letter-spacing:1.2px;color:#9aa6bd;margin-bottom:3px}
 .pstat .n{font-size:1.3125rem;font-weight:700;color:#ffffff;line-height:1;letter-spacing:-.4px}
 .pstat.accent .n{color:#2dccd3}
@@ -225,7 +224,7 @@ body{font-family:-apple-system,'Helvetica Neue',Helvetica,Arial,sans-serif;color
 .spkcard{background:#000000;padding:6px 10px 8px}
 
 /* Right Console: Anomaly Stream */
-#alrMod{flex:1 1 0;min-height:0;display:flex;flex-direction:column;background:#000000;border:1px solid #1e273a;border-radius:2px;overflow:hidden}
+#alrMod{flex:1 1 0;min-height:10rem;display:flex;flex-direction:column;background:#000000;border:1px solid #1e273a;border-radius:2px;overflow:hidden}
 #alrBox{flex:1 1 0;min-height:0;overflow-y:auto;background:#000000}
 #alrFoot{flex:0 0 auto;min-height:24px;height:auto;padding:4px 12px;background:#05080f;border-top:1px solid #1a2234;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;font-family:'JetBrains Mono','SF Mono',Menlo,Consolas,monospace;font-size:0.5625rem;letter-spacing:1.1px;color:#94a0b8;color:var(--ink-secondary)}
 .alr{display:flex!important;align-items:flex-start;padding:7px 12px;border-bottom:1px solid #131928;border-left:2px solid #2b3347;font-size:0.75rem}
@@ -653,7 +652,7 @@ body.sleep #light.alert,body.sleep #bootOpImg,body.sleep #bootz .bootbar i.scan{
  .tab.on{border-left-color:transparent;border-bottom-color:#2dccd3}
  .view,#v-hud,#v-field{padding:8px}
  .pan-hd{height:auto;flex-wrap:wrap;padding:6px 10px}
- #pTiles{flex-wrap:wrap;padding:6px 8px}
+ #pTiles{padding:6px 8px}
  .pstat{flex:1 1 45%;margin:0 4px 6px 0}
  #conFoot,#alrFoot{height:auto;flex:0 0 auto;flex-wrap:wrap;padding:6px 10px}
  .alr{flex-wrap:wrap;padding:8px 10px}

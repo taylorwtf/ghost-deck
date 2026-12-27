@@ -244,6 +244,40 @@ class TestRemTypographyStaticAudit(unittest.TestCase):
             self.assertRegex(body, r"width:\d+(?:\.\d+)?rem", f"Expected rem width on .{cls}: {body}")
             self.assertRegex(body, r"flex:0 0 \d+(?:\.\d+)?rem", f"Expected rem flex basis on .{cls}: {body}")
 
+    def test_hud_ptiles_wrapping_and_rem_sizing_rules(self):
+        css = self._read_index_style()
+
+        ptiles_rule = re.search(r"(?:^|\n)#pTiles\{([^}]*)\}", css)
+        self.assertIsNotNone(ptiles_rule, "Expected base #pTiles CSS rule in deck/index.html")
+        ptiles_body = ptiles_rule.group(1)
+        self.assertIn("flex-wrap:wrap", ptiles_body)
+        self.assertIn("justify-content:flex-start", ptiles_body)
+        self.assertIn("padding:8px 4px 2px 10px", ptiles_body)
+        # Chrome 56-safe properties only: no CSS gap or grid
+        self.assertIsNone(re.search(r"(?:^|;)\s*(?:row-|column-)?gap\s*:", ptiles_body))
+        self.assertIsNone(re.search(r"display\s*:\s*(?:inline-)?grid", ptiles_body))
+
+        pstat_rule = re.search(r"(?:^|\n)\.pstat\{([^}]*)\}", css)
+        self.assertIsNotNone(pstat_rule, "Expected base .pstat CSS rule in deck/index.html")
+        pstat_body = pstat_rule.group(1)
+        self.assertRegex(pstat_body, r"flex:\d+\s+\d+\s+\d+(?:\.\d+)?rem", f"Expected rem flex-basis on .pstat: {pstat_body}")
+        self.assertRegex(pstat_body, r"min-width:\d+(?:\.\d+)?rem", f"Expected rem min-width on .pstat: {pstat_body}")
+        self.assertIn("max-width:100%", pstat_body)
+        self.assertIn("margin:0 6px 6px 0", pstat_body)
+        self.assertIsNone(re.search(r"(?:^|;)\s*(?:row-|column-)?gap\s*:", pstat_body))
+        self.assertIsNone(re.search(r"display\s*:\s*(?:inline-)?grid", pstat_body))
+
+        self.assertIsNone(
+            re.search(r"(?:^|\n)\.pstat:last-child\{", css),
+            "Stale .pstat:last-child rule should be removed so wrapped rows keep uniform right spacing",
+        )
+
+        mobile_media = re.search(r"@media \(max-width:767px\)\{(.*?)\n\}", css, re.DOTALL)
+        self.assertIsNotNone(mobile_media, "Expected @media (max-width:767px) block")
+        mobile_ptiles = re.search(r"#pTiles\{([^}]*)\}", mobile_media.group(1))
+        self.assertIsNotNone(mobile_ptiles, "Expected #pTiles rule in @media (max-width:767px)")
+        self.assertNotIn("flex-wrap:wrap", mobile_ptiles.group(1))
+
 
 @unittest.skipUnless(sync_playwright is not None, "playwright is not installed")
 class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
@@ -1131,6 +1165,170 @@ class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
                                         delta=1.5,
                                         msg=f"WI-FI header/row track width mismatch at {vw}x{vh} @ {root_px}: {h_cell} vs {r_cell}",
                                     )
+            finally:
+                ctx.close()
+
+    def test_hud_ptiles_wrap_without_overflow_or_overlap(self):
+        viewports = (
+            (1280, 720),
+            (1280, 800),
+            (1440, 900),
+            (1920, 1080),
+            (960, 600),
+            (360, 640),
+        )
+        for vw, vh in viewports:
+            ctx, page = self._open_deck(vw, vh)
+            try:
+                diag_val = 16384 if vw <= 767 else 4096
+                page.evaluate(
+                    """(diagVal) => {
+                        if (typeof pauseLiveLink === 'function') pauseLiveLink();
+                        if (typeof updateHudPTiles === 'function') {
+                            updateHudPTiles([
+                                ['PHY dBm', -92, 'accent'],
+                                ['DIAG KB', diagVal, ''],
+                                ['RING', 14, ''],
+                                ['EMITTERS', 19, ''],
+                                ['ALERTS', 12, 'hot']
+                            ]);
+                        }
+                    }""",
+                    diag_val,
+                )
+                page.wait_for_timeout(80)
+
+                for root_px in ("16px", "32px"):
+                    with self.subTest(viewport=f"{vw}x{vh}", root_font_size=root_px):
+                        page.evaluate("(sz) => { document.documentElement.style.fontSize = sz; }", root_px)
+                        page.wait_for_timeout(80)
+                        m = page.evaluate(
+                            """() => {
+                                const rectOf = (el) => {
+                                    const r = el.getBoundingClientRect();
+                                    return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height };
+                                };
+                                const pTiles = document.getElementById('pTiles');
+                                const alrMod = document.getElementById('alrMod');
+                                const alrBox = document.getElementById('alrBox');
+                                const alrFoot = document.getElementById('alrFoot');
+                                const tiles = Array.from(pTiles.querySelectorAll('.pstat')).map((el) => {
+                                    const l = el.querySelector('.l');
+                                    const n = el.querySelector('.n');
+                                    return {
+                                        label: l ? l.textContent.trim() : '',
+                                        val: n ? n.textContent.trim() : '',
+                                        rect: rectOf(el),
+                                        scrollW: el.scrollWidth,
+                                        clientW: el.clientWidth,
+                                        lScrollW: l ? l.scrollWidth : 0,
+                                        lClientW: l ? l.clientWidth : 0,
+                                        nScrollW: n ? n.scrollWidth : 0,
+                                        nClientW: n ? n.clientWidth : 0,
+                                    };
+                                });
+                                return {
+                                    vw: window.innerWidth,
+                                    docScrollW: document.documentElement.scrollWidth,
+                                    pTilesRect: rectOf(pTiles),
+                                    pTilesScrollW: pTiles.scrollWidth,
+                                    pTilesClientW: pTiles.clientWidth,
+                                    pTilesFlexWrap: getComputedStyle(pTiles).flexWrap,
+                                    alrModBottom: alrMod.getBoundingClientRect().bottom,
+                                    alrFootBottom: alrFoot.getBoundingClientRect().bottom,
+                                    alrBoxOverflowY: getComputedStyle(alrBox).overflowY,
+                                    tiles,
+                                };
+                            }"""
+                        )
+                        self.assertEqual(m["pTilesFlexWrap"], "wrap")
+                        self.assertLessEqual(
+                            m["docScrollW"],
+                            vw + 1.0,
+                            f"Document horizontal overflow at {vw}x{vh} @ {root_px}: {m}",
+                        )
+                        self.assertLessEqual(
+                            m["pTilesScrollW"],
+                            m["pTilesClientW"] + 1.0,
+                            f"#pTiles horizontal overflow at {vw}x{vh} @ {root_px}: {m}",
+                        )
+                        tiles = m["tiles"]
+                        self.assertEqual(len(tiles), 5, f"Expected 5 .pstat tiles, got {len(tiles)}")
+
+                        p_box = m["pTilesRect"]
+                        for t in tiles:
+                            tr = t["rect"]
+                            self.assertGreater(tr["width"], 0.0, f"Zero-width tile: {t}")
+                            self.assertGreater(tr["height"], 0.0, f"Zero-height tile: {t}")
+                            self.assertLessEqual(
+                                t["scrollW"],
+                                t["clientW"] + 1,
+                                f".pstat tile overflowed at {vw}x{vh} @ {root_px}: {t}",
+                            )
+                            self.assertLessEqual(
+                                t["lScrollW"],
+                                t["lClientW"] + 1,
+                                f".pstat .l overflowed at {vw}x{vh} @ {root_px}: {t}",
+                            )
+                            self.assertLessEqual(
+                                t["nScrollW"],
+                                t["nClientW"] + 1,
+                                f".pstat .n overflowed at {vw}x{vh} @ {root_px}: {t}",
+                            )
+                            self.assertGreaterEqual(
+                                tr["left"],
+                                p_box["left"] - 1.0,
+                                f"Tile clipped left of #pTiles at {vw}x{vh} @ {root_px}: {t} vs {p_box}",
+                            )
+                            self.assertLessEqual(
+                                tr["right"],
+                                p_box["right"] + 1.0,
+                                f"Tile clipped right of #pTiles at {vw}x{vh} @ {root_px}: {t} vs {p_box}",
+                            )
+                            self.assertGreaterEqual(
+                                tr["top"],
+                                p_box["top"] - 1.0,
+                                f"Tile clipped top of #pTiles at {vw}x{vh} @ {root_px}: {t} vs {p_box}",
+                            )
+                            self.assertLessEqual(
+                                tr["bottom"],
+                                p_box["bottom"] + 1.0,
+                                f"Tile clipped bottom of #pTiles at {vw}x{vh} @ {root_px}: {t} vs {p_box}",
+                            )
+
+                        for i in range(len(tiles)):
+                            for j in range(i + 1, len(tiles)):
+                                a = tiles[i]["rect"]
+                                b = tiles[j]["rect"]
+                                overlapped = (
+                                    a["left"] < b["right"] - 0.5
+                                    and a["right"] > b["left"] + 0.5
+                                    and a["top"] < b["bottom"] - 0.5
+                                    and a["bottom"] > b["top"] + 0.5
+                                )
+                                self.assertFalse(
+                                    overlapped,
+                                    f"Tiles overlapped at {vw}x{vh} @ {root_px}: {tiles[i]} vs {tiles[j]}",
+                                )
+
+                        if root_px == "16px" and vw >= 960:
+                            tops = [t["rect"]["top"] for t in tiles]
+                            self.assertLessEqual(
+                                max(tops) - min(tops),
+                                2.0,
+                                f"Expected single row at {vw}x{vh} @ 16px, got tops={tops}: {tiles}",
+                            )
+
+                        self.assertLessEqual(
+                            m["alrFootBottom"],
+                            m["alrModBottom"] + 1.5,
+                            f"#alrFoot clipped by #alrMod at {vw}x{vh} @ {root_px}: {m}",
+                        )
+                        self.assertEqual(
+                            m["alrBoxOverflowY"],
+                            "auto",
+                            f"#alrBox should remain scrollable at {vw}x{vh} @ {root_px}: {m}",
+                        )
             finally:
                 ctx.close()
 
