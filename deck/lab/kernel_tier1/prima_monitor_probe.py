@@ -299,15 +299,22 @@ def _wait_for_iface_type(
     settle_poll_s: float = DEFAULT_MONITOR_SETTLE_POLL_S,
     error_prefix: str = "AF_PACKET",
     mismatch_code: str = "IFACE_TYPE_MISMATCH",
+    allow_unobserved_missing: bool = False,
 ) -> Optional[str]:
     """Poll ``iface_type_path`` until it reports ``expected_type`` or times out.
 
     Fails closed immediately on symlink or non-transient OS errors, while
     retrying transient missing/driver-transition states until ``settle_timeout_s``.
+    When ``allow_unobserved_missing`` is ``True`` and the type file is never
+    observed (remaining missing or returning transient ``ENOENT``/``ENODEV``/``EAGAIN``
+    errors throughout the settle window), returns ``None`` at timeout for offline
+    test harness compatibility.
     """
     deadline = time.monotonic() + max(0.0, float(settle_timeout_s))
     poll_s = max(0.001, float(settle_poll_s))
     last_error: str = f"{error_prefix}_IFACE_TYPE_ERROR:UNOBSERVED:{iface_type_path}"
+    saw_iface_type = False
+    last_transient_missing = False
 
     while True:
         type_raw, type_err = _read_text_no_symlink(iface_type_path)
@@ -316,6 +323,7 @@ def _wait_for_iface_type(
                 return f"{error_prefix}_IFACE_TYPE_ERROR:{type_err}"
             if type_err.startswith("MISSING_FILE:"):
                 last_error = f"{error_prefix}_IFACE_TYPE_ERROR:{type_err}"
+                last_transient_missing = True
             else:
                 err_no: Optional[int] = None
                 for prefix in ("OPEN_ERROR:", "READ_ERROR:"):
@@ -327,11 +335,15 @@ def _wait_for_iface_type(
                         break
                 if err_no in (errno.ENOENT, errno.ENODEV, errno.EAGAIN):
                     last_error = f"{error_prefix}_IFACE_TYPE_ERROR:{type_err}"
+                    last_transient_missing = True
                 else:
                     return f"{error_prefix}_IFACE_TYPE_ERROR:{type_err}"
         elif type_raw is None:
             last_error = f"{error_prefix}_IFACE_TYPE_ERROR:{type_err}"
+            last_transient_missing = False
         else:
+            saw_iface_type = True
+            last_transient_missing = False
             try:
                 iface_type = int(type_raw.strip(), 0)
             except ValueError:
@@ -345,6 +357,8 @@ def _wait_for_iface_type(
 
         remaining = deadline - time.monotonic()
         if remaining <= 0.0:
+            if allow_unobserved_missing and not saw_iface_type and last_transient_missing:
+                return None
             return last_error
         time.sleep(min(poll_s, remaining))
 
@@ -746,6 +760,7 @@ def run_probe(
                 if restore_write_err is not None:
                     failures.append(f"RESTORE_CON_MODE_WRITE_ERROR:{restore_write_err}")
 
+                restore_settle_err: Optional[str] = None
                 if capture_fn is None:
                     restore_settle_err = _wait_for_iface_type(
                         iface_type_path,
@@ -753,18 +768,22 @@ def run_probe(
                         settle_timeout_s=settle_timeout_s,
                         settle_poll_s=settle_poll_s,
                         error_prefix="RESTORE",
+                        allow_unobserved_missing=True,
                     )
-                    if restore_settle_err is not None and "UNSAFE_SYMLINK:" in restore_settle_err:
+                    if restore_settle_err is not None:
                         failures.append(restore_settle_err)
 
-                restore_up_ok, restore_up_err = bring_interface_up(
-                    interface,
-                    command_runner=command_runner,
-                    retry_timeout_s=settle_timeout_s,
-                    retry_poll_s=settle_poll_s,
-                )
-                if not restore_up_ok:
-                    failures.append(f"RESTORE_IFACE_UP_FAILED:{restore_up_err}")
+                if restore_settle_err is None:
+                    restore_up_ok, restore_up_err = bring_interface_up(
+                        interface,
+                        command_runner=command_runner,
+                        retry_timeout_s=settle_timeout_s,
+                        retry_poll_s=settle_poll_s,
+                    )
+                    if not restore_up_ok:
+                        failures.append(f"RESTORE_IFACE_UP_FAILED:{restore_up_err}")
+                else:
+                    restore_up_ok = False
 
                 con_mode_after, after_err = read_con_mode(con_mode_path)
                 if after_err is not None:
@@ -774,6 +793,7 @@ def run_probe(
 
                 wifi_recovered = (
                     restore_write_err is None
+                    and restore_settle_err is None
                     and con_mode_after == STA_CON_MODE
                     and restore_up_ok
                 )

@@ -51,6 +51,10 @@ STATE_ERROR = "ERROR"
 RSS_BUDGET_MB = 350.0
 DEFAULT_RSS_CEILING_MB = 340.0
 
+# Shared rtl_test sample/byte loss thresholds for probe and Gate 1
+DEFAULT_MAX_LOSS_PCT = 0.5
+DEFAULT_MAX_LOST_BYTES = 65536
+
 # Production process patterns matching deck/soak_sample.py + lte_decode
 PRODUCTION_PROC_PATTERNS = (
     "deck_server",

@@ -57,7 +57,7 @@ if [ "${DECK_KEEP_LOG:-}" = "/dev/null" ]; then
 else
   if [ ! -e "$LOG_DIR" ] && [ ! -L "$LOG_DIR" ]; then
     if _lk_is_trusted_dir "$(dirname "$LOG_DIR")"; then
-      mkdir -p "$LOG_DIR" 2>/dev/null && chmod 700 "$LOG_DIR" 2>/dev/null
+      ( umask 077 && mkdir -p "$LOG_DIR" 2>/dev/null && chmod 700 "$LOG_DIR" 2>/dev/null )
     fi
   fi
   if ! _lk_is_trusted_dir "$LOG_DIR"; then
@@ -66,6 +66,10 @@ else
     LOG="/dev/null"
   elif [ -e "$LOG" ]; then
     if ! _lk_is_trusted_file "$LOG"; then
+      LOG="/dev/null"
+    fi
+  else
+    if ! ( umask 077 && : >> "$LOG" 2>/dev/null ) || ! _lk_is_trusted_file "$LOG"; then
       LOG="/dev/null"
     fi
   fi
