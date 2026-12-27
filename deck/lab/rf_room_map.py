@@ -949,18 +949,37 @@ def read_rtl_sdr_adapter(
         }
 
     status_obj = load_json_opt(os.path.join(rtl_dir, "status.json"))
-    if status_obj is not None and str(status_obj.get("state", "")).upper() == "STANDBY":
-        return {
-            "adapter": "rtl_sdr",
-            "status": "STANDBY",
-            "reason": str(status_obj.get("reason") or "RTL_SDR_STANDBY"),
-            "sample_count": 0,
-            "rssi_var": None,
-            "perturbed": False,
-            "confidence_boost": 0.0,
-            "transmitter_count": 0,
-            "eligible_transmitter_count": 0,
-        }
+    if status_obj is not None:
+        rtl_state = str(status_obj.get("state") or "").strip().upper()
+        if rtl_state != "CAPTURING":
+            raw_reason = status_obj.get("reason")
+            reason = str(raw_reason).strip() if raw_reason is not None else ""
+            if not reason:
+                reason = rtl_state if rtl_state and rtl_state != "STANDBY" else "RTL_SDR_STANDBY"
+            return {
+                "adapter": "rtl_sdr",
+                "status": "STANDBY",
+                "reason": reason,
+                "sample_count": 0,
+                "rssi_var": None,
+                "perturbed": False,
+                "confidence_boost": 0.0,
+                "transmitter_count": 0,
+                "eligible_transmitter_count": 0,
+            }
+        status_ts = parse_ts_epoch(status_obj, keys=("ts", "ts_epoch"))
+        if status_ts is not None and status_ts < cutoff:
+            return {
+                "adapter": "rtl_sdr",
+                "status": "STANDBY",
+                "reason": "RTL_SDR_STATUS_STALE",
+                "sample_count": 0,
+                "rssi_var": None,
+                "perturbed": False,
+                "confidence_boost": 0.0,
+                "transmitter_count": 0,
+                "eligible_transmitter_count": 0,
+            }
 
     try:
         capture_files = [
