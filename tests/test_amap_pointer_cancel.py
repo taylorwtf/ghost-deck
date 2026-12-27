@@ -705,6 +705,538 @@ class TestAmapPointerCancel(unittest.TestCase):
         finally:
             context.close()
 
+    def test_escape_and_done_during_vertex_and_lamp_drag_cancel_and_revert(self):
+        context, page = self._open_map_page()
+        try:
+            res = page.evaluate(
+                """() => {
+                    const core = window.amap.core;
+                    const liveHint = core.el("#hint").textContent;
+                    let saveCalls = 0;
+                    const origSave = core.save.bind(core);
+                    core.save = () => { saveCalls += 1; return origSave(); };
+
+                    function runDragAndExit(kind, exitVia, pid) {
+                        core.setEdit(true);
+                        const initialLayout = JSON.stringify(core.L);
+                        const target = kind === "vtx"
+                            ? core.svg.querySelector("rect.vtx")
+                            : core.gLamps.querySelector('g[data-light="light.living_room_lr1"]');
+                        const r = target.getBoundingClientRect();
+                        const sx = r.left + r.width / 2;
+                        const sy = r.top + r.height / 2;
+
+                        target.dispatchEvent(new PointerEvent("pointerdown", {
+                            bubbles: true, cancelable: true, button: 0,
+                            pointerId: pid, pointerType: "touch",
+                            clientX: sx, clientY: sy,
+                        }));
+                        core.svg.dispatchEvent(new PointerEvent("pointermove", {
+                            bubbles: true, cancelable: true,
+                            pointerId: pid, pointerType: "touch",
+                            clientX: sx + 50, clientY: sy + 40,
+                        }));
+                        const pushedDuring = Boolean(core.act && core.act.pushed);
+                        const mutatedDuring = JSON.stringify(core.L) !== initialLayout;
+                        const savesBeforeExit = saveCalls;
+
+                        if (exitVia === "escape") {
+                            document.dispatchEvent(new KeyboardEvent("keydown", {
+                                key: "Escape", bubbles: true, cancelable: true,
+                            }));
+                        } else {
+                            core.el("#bDone").click();
+                        }
+
+                        const afterExit = {
+                            edit: core.EDIT,
+                            act: core.act,
+                            layoutRestored: JSON.stringify(core.L) === initialLayout,
+                            hint: core.el("#hint").textContent,
+                            guides: core.gGuides.children.length,
+                            undoLen: core.undoStack.length,
+                            undoHidden: core.el("#bUndo").classList.contains("hide"),
+                            saveDelta: saveCalls - savesBeforeExit,
+                        };
+
+                        // Subsequent pointermove and pointerup from the aborted gesture must be no-ops
+                        core.svg.dispatchEvent(new PointerEvent("pointermove", {
+                            bubbles: true, cancelable: true,
+                            pointerId: pid, pointerType: "touch",
+                            clientX: sx + 120, clientY: sy + 90,
+                        }));
+                        core.svg.dispatchEvent(new PointerEvent("pointerup", {
+                            bubbles: true, cancelable: true,
+                            pointerId: pid, pointerType: "touch",
+                            clientX: sx + 120, clientY: sy + 90,
+                        }));
+
+                        return {
+                            pushedDuring,
+                            mutatedDuring,
+                            afterExit,
+                            afterTrailingEvents: {
+                                edit: core.EDIT,
+                                act: core.act,
+                                layoutRestored: JSON.stringify(core.L) === initialLayout,
+                                hint: core.el("#hint").textContent,
+                                saveDelta: saveCalls - savesBeforeExit,
+                            },
+                        };
+                    }
+
+                    return {
+                        liveHint,
+                        vtxEscape: runDragAndExit("vtx", "escape", 50),
+                        lampEscape: runDragAndExit("lamp", "escape", 51),
+                        vtxDone: runDragAndExit("vtx", "done", 52),
+                        lampDone: runDragAndExit("lamp", "done", 53),
+                    };
+                }"""
+            )
+            for key in ("vtxEscape", "lampEscape", "vtxDone", "lampDone"):
+                case = res[key]
+                self.assertTrue(case["pushedDuring"], key)
+                self.assertTrue(case["mutatedDuring"], key)
+                self.assertFalse(case["afterExit"]["edit"], key)
+                self.assertIsNone(case["afterExit"]["act"], key)
+                self.assertTrue(case["afterExit"]["layoutRestored"], key)
+                self.assertEqual(case["afterExit"]["hint"], res["liveHint"], key)
+                self.assertEqual(case["afterExit"]["guides"], 0, key)
+                self.assertEqual(case["afterExit"]["undoLen"], 0, key)
+                self.assertTrue(case["afterExit"]["undoHidden"], key)
+                self.assertEqual(case["afterExit"]["saveDelta"], 0, key)
+
+                self.assertFalse(case["afterTrailingEvents"]["edit"], key)
+                self.assertIsNone(case["afterTrailingEvents"]["act"], key)
+                self.assertTrue(case["afterTrailingEvents"]["layoutRestored"], key)
+                self.assertEqual(case["afterTrailingEvents"]["hint"], res["liveHint"], key)
+                self.assertEqual(case["afterTrailingEvents"]["saveDelta"], 0, key)
+        finally:
+            context.close()
+
+    def test_set_edit_true_cancels_live_brightness_drag_and_touch_hold(self):
+        context, page = self._open_map_page()
+        try:
+            res = page.evaluate(
+                """() => {
+                    const core = window.amap.core;
+                    const lamp = core.gLamps.querySelector('g[data-light="light.living_room_lr1"]');
+                    const r = lamp.getBoundingClientRect();
+                    const sx = r.left + r.width / 2;
+                    const sy = r.top + r.height / 2;
+
+                    // 1) Brightness drag canceled when entering edit mode
+                    lamp.dispatchEvent(new PointerEvent("pointerdown", {
+                        bubbles: true, cancelable: true, button: 0,
+                        pointerId: 60, pointerType: "touch",
+                        clientX: sx, clientY: sy,
+                    }));
+                    for (let i = 1; i <= 12; i++) {
+                        core.svg.dispatchEvent(new PointerEvent("pointermove", {
+                            bubbles: true, cancelable: true,
+                            pointerId: 60, pointerType: "touch",
+                            clientX: sx, clientY: sy - i * 3,
+                        }));
+                    }
+                    const ringOnBefore = core.ringOn;
+                    core.setEdit(true);
+                    const editHint = core.el("#hint").textContent;
+                    const afterBrightEdit = {
+                        ringOnBefore,
+                        act: core.act,
+                        ringOn: core.ringOn,
+                        ringPct: core.ringPct,
+                        dragArcs: core.gLamps.querySelectorAll(".dragarc").length,
+                        hint: core.el("#hint").textContent,
+                    };
+                    core.svg.dispatchEvent(new PointerEvent("pointerup", {
+                        bubbles: true, cancelable: true,
+                        pointerId: 60, pointerType: "touch",
+                        clientX: sx, clientY: sy - 36,
+                    }));
+
+                    // 2) Touch-hold canceled when entering edit mode
+                    core.setEdit(false);
+                    const lamp2 = core.gLamps.querySelector('g[data-light="light.living_room_lr1"]');
+                    const r2 = lamp2.getBoundingClientRect();
+                    lamp2.dispatchEvent(new PointerEvent("pointerdown", {
+                        bubbles: true, cancelable: true, button: 0,
+                        pointerId: 61, pointerType: "touch",
+                        clientX: r2.left + r2.width / 2, clientY: r2.top + r2.height / 2,
+                    }));
+                    const hadHold = Boolean(core.act && core.act.hold);
+                    core.setEdit(true);
+                    return {
+                        editHint,
+                        afterBrightEdit,
+                        hadHold,
+                        actAfterHoldEdit: core.act,
+                    };
+                }"""
+            )
+            self.assertTrue(res["afterBrightEdit"]["ringOnBefore"])
+            self.assertIsNone(res["afterBrightEdit"]["act"])
+            self.assertFalse(res["afterBrightEdit"]["ringOn"])
+            self.assertIsNone(res["afterBrightEdit"]["ringPct"])
+            self.assertEqual(res["afterBrightEdit"]["dragArcs"], 0)
+            self.assertTrue(res["hadHold"])
+            self.assertIsNone(res["actAfterHoldEdit"])
+
+            page.wait_for_timeout(600)
+            sheet_open = page.evaluate(
+                '() => window.amap.core.el("#sheet").classList.contains("show")'
+            )
+            self.assertFalse(sheet_open)
+            self.assertEqual(self.mock_ha_store.get_calls(), [])
+        finally:
+            context.close()
+
+    def test_undo_mid_drag_reverts_active_drag_once_and_unpushed_act_pops_history(self):
+        context, page = self._open_map_page()
+        try:
+            res = page.evaluate(
+                """() => {
+                    const core = window.amap.core;
+                    core.setEdit(true);
+                    const editHint = core.el("#hint").textContent;
+                    let saveCalls = 0;
+                    const origSave = core.save.bind(core);
+                    core.save = () => { saveCalls += 1; return origSave(); };
+
+                    // Commit a prior change so undoStack has 1 entry before starting a drag
+                    const committedBefore = JSON.stringify(core.L);
+                    core.pushUndo();
+                    const light = core.L.lights.find((x) => x.e === "light.living_room_lr1");
+                    light.x += 20;
+                    core.paint();
+                    const preDragLayout = JSON.stringify(core.L);
+
+                    // 1) Active pushed vertex drag + undo() -> reverts only active drag, keeps prior entry
+                    const vtx = core.svg.querySelector("rect.vtx");
+                    const vr = vtx.getBoundingClientRect();
+                    const vx = vr.left + vr.width / 2;
+                    const vy = vr.top + vr.height / 2;
+                    vtx.dispatchEvent(new PointerEvent("pointerdown", {
+                        bubbles: true, cancelable: true, button: 0,
+                        pointerId: 70, pointerType: "touch",
+                        clientX: vx, clientY: vy,
+                    }));
+                    core.svg.dispatchEvent(new PointerEvent("pointermove", {
+                        bubbles: true, cancelable: true,
+                        pointerId: 70, pointerType: "touch",
+                        clientX: vx + 50, clientY: vy + 40,
+                    }));
+                    const vtxUndoLenDuring = core.undoStack.length;
+                    const vtxMutatedDuring = JSON.stringify(core.L) !== preDragLayout;
+                    core.undo();
+                    const afterVtxUndo = {
+                        act: core.act,
+                        restoredToPreDrag: JSON.stringify(core.L) === preDragLayout,
+                        undoLen: core.undoStack.length,
+                        undoHidden: core.el("#bUndo").classList.contains("hide"),
+                        hint: core.el("#hint").textContent,
+                        guides: core.gGuides.children.length,
+                        saveCalls,
+                    };
+                    // Trailing move/up must be ignored
+                    core.svg.dispatchEvent(new PointerEvent("pointermove", {
+                        bubbles: true, cancelable: true,
+                        pointerId: 70, pointerType: "touch",
+                        clientX: vx + 120, clientY: vy + 90,
+                    }));
+                    core.svg.dispatchEvent(new PointerEvent("pointerup", {
+                        bubbles: true, cancelable: true,
+                        pointerId: 70, pointerType: "touch",
+                        clientX: vx + 120, clientY: vy + 90,
+                    }));
+                    const afterVtxTrailing = {
+                        restoredToPreDrag: JSON.stringify(core.L) === preDragLayout,
+                        saveCalls,
+                    };
+
+                    // 2) Active pushed lamp drag + Ctrl+Z -> reverts only active drag, keeps prior entry
+                    const lamp = core.gLamps.querySelector('g[data-light="light.living_room_lr1"]');
+                    const lr = lamp.getBoundingClientRect();
+                    const lx = lr.left + lr.width / 2;
+                    const ly = lr.top + lr.height / 2;
+                    lamp.dispatchEvent(new PointerEvent("pointerdown", {
+                        bubbles: true, cancelable: true, button: 0,
+                        pointerId: 71, pointerType: "touch",
+                        clientX: lx, clientY: ly,
+                    }));
+                    core.svg.dispatchEvent(new PointerEvent("pointermove", {
+                        bubbles: true, cancelable: true,
+                        pointerId: 71, pointerType: "touch",
+                        clientX: lx + 60, clientY: ly + 50,
+                    }));
+                    document.dispatchEvent(new KeyboardEvent("keydown", {
+                        key: "z", ctrlKey: true, bubbles: true, cancelable: true,
+                    }));
+                    const afterLampUndo = {
+                        act: core.act,
+                        restoredToPreDrag: JSON.stringify(core.L) === preDragLayout,
+                        undoLen: core.undoStack.length,
+                        saveCalls,
+                    };
+
+                    // 3) Unpushed active pointerdown (this.act exists, pushed is falsy) + undo()
+                    //    must clear this.act AND pop the prior committed undo entry.
+                    const vtx2 = core.svg.querySelector("rect.vtx");
+                    const vr2 = vtx2.getBoundingClientRect();
+                    vtx2.dispatchEvent(new PointerEvent("pointerdown", {
+                        bubbles: true, cancelable: true, button: 0,
+                        pointerId: 72, pointerType: "touch",
+                        clientX: vr2.left + vr2.width / 2, clientY: vr2.top + vr2.height / 2,
+                    }));
+                    const unpushedActBefore = Boolean(core.act && !core.act.pushed);
+                    core.undo();
+                    const afterUnpushedUndo = {
+                        unpushedActBefore,
+                        act: core.act,
+                        restoredToCommittedBefore: JSON.stringify(core.L) === committedBefore,
+                        undoLen: core.undoStack.length,
+                        undoHidden: core.el("#bUndo").classList.contains("hide"),
+                        saveCalls,
+                    };
+
+                    return {
+                        editHint,
+                        vtxUndoLenDuring,
+                        vtxMutatedDuring,
+                        afterVtxUndo,
+                        afterVtxTrailing,
+                        afterLampUndo,
+                        afterUnpushedUndo,
+                    };
+                }"""
+            )
+            self.assertEqual(res["vtxUndoLenDuring"], 2)
+            self.assertTrue(res["vtxMutatedDuring"])
+            self.assertIsNone(res["afterVtxUndo"]["act"])
+            self.assertTrue(res["afterVtxUndo"]["restoredToPreDrag"])
+            self.assertEqual(res["afterVtxUndo"]["undoLen"], 1)
+            self.assertFalse(res["afterVtxUndo"]["undoHidden"])
+            self.assertEqual(res["afterVtxUndo"]["hint"], res["editHint"])
+            self.assertEqual(res["afterVtxUndo"]["guides"], 0)
+            self.assertEqual(res["afterVtxUndo"]["saveCalls"], 0)
+            self.assertTrue(res["afterVtxTrailing"]["restoredToPreDrag"])
+            self.assertEqual(res["afterVtxTrailing"]["saveCalls"], 0)
+
+            self.assertIsNone(res["afterLampUndo"]["act"])
+            self.assertTrue(res["afterLampUndo"]["restoredToPreDrag"])
+            self.assertEqual(res["afterLampUndo"]["undoLen"], 1)
+            self.assertEqual(res["afterLampUndo"]["saveCalls"], 0)
+
+            self.assertTrue(res["afterUnpushedUndo"]["unpushedActBefore"])
+            self.assertIsNone(res["afterUnpushedUndo"]["act"])
+            self.assertTrue(res["afterUnpushedUndo"]["restoredToCommittedBefore"])
+            self.assertEqual(res["afterUnpushedUndo"]["undoLen"], 0)
+            self.assertTrue(res["afterUnpushedUndo"]["undoHidden"])
+            self.assertEqual(res["afterUnpushedUndo"]["saveCalls"], 1)
+        finally:
+            context.close()
+
+    def test_destroy_mid_drag_with_detached_dom_and_active_hold_timer(self):
+        context, page = self._open_map_page()
+        try:
+            page_errors = []
+            page.on("pageerror", lambda err: page_errors.append(str(err)))
+
+            # 1) Destroy during a pushed vertex drag on a detached DOM
+            res_drag = page.evaluate(
+                """() => {
+                    const core = window.amap.core;
+                    core.setEdit(true);
+                    let saveCalls = 0;
+                    const origSave = core.save.bind(core);
+                    core.save = () => { saveCalls += 1; return origSave(); };
+
+                    const initialLayout = JSON.stringify(core.L);
+                    const vtx = core.svg.querySelector("rect.vtx");
+                    const vr = vtx.getBoundingClientRect();
+                    const sx = vr.left + vr.width / 2;
+                    const sy = vr.top + vr.height / 2;
+
+                    vtx.dispatchEvent(new PointerEvent("pointerdown", {
+                        bubbles: true, cancelable: true, button: 0,
+                        pointerId: 80, pointerType: "touch",
+                        clientX: sx, clientY: sy,
+                    }));
+                    core.svg.dispatchEvent(new PointerEvent("pointermove", {
+                        bubbles: true, cancelable: true,
+                        pointerId: 80, pointerType: "touch",
+                        clientX: sx + 50, clientY: sy + 40,
+                    }));
+                    const pushedDuring = Boolean(core.act && core.act.pushed);
+
+                    // Detach DOM before destroy
+                    if (core.wrap && core.wrap.parentNode) {
+                        core.wrap.parentNode.removeChild(core.wrap);
+                    }
+                    core.destroy();
+
+                    // Trailing pointer events after destroy must not throw or save
+                    core.svg.dispatchEvent(new PointerEvent("pointermove", {
+                        bubbles: true, cancelable: true,
+                        pointerId: 80, pointerType: "touch",
+                        clientX: sx + 90, clientY: sy + 80,
+                    }));
+                    core.svg.dispatchEvent(new PointerEvent("pointerup", {
+                        bubbles: true, cancelable: true,
+                        pointerId: 80, pointerType: "touch",
+                        clientX: sx + 90, clientY: sy + 80,
+                    }));
+
+                    return {
+                        pushedDuring,
+                        destroyed: core._destroyed,
+                        act: core.act,
+                        layoutRestored: JSON.stringify(core.L) === initialLayout,
+                        undoLen: core.undoStack.length,
+                        saveCalls,
+                    };
+                }"""
+            )
+            self.assertTrue(res_drag["pushedDuring"])
+            self.assertTrue(res_drag["destroyed"])
+            self.assertIsNone(res_drag["act"])
+            self.assertTrue(res_drag["layoutRestored"])
+            self.assertEqual(res_drag["undoLen"], 0)
+            self.assertEqual(res_drag["saveCalls"], 0)
+            self.assertEqual(page_errors, [])
+        finally:
+            context.close()
+
+        # 2) Destroy during a live touch-hold with detached DOM cancels the 480ms timer
+        context2, page2 = self._open_map_page()
+        try:
+            page_errors2 = []
+            page2.on("pageerror", lambda err: page_errors2.append(str(err)))
+
+            res_hold = page2.evaluate(
+                """() => {
+                    const core = window.amap.core;
+                    let openSheetCalls = 0;
+                    const origOpen = core.openLightSheet.bind(core);
+                    core.openLightSheet = (e) => { openSheetCalls += 1; return origOpen(e); };
+                    window.__openSheetCalls = () => openSheetCalls;
+
+                    const lamp = core.gLamps.querySelector('g[data-light="light.living_room_lr1"]');
+                    const r = lamp.getBoundingClientRect();
+                    lamp.dispatchEvent(new PointerEvent("pointerdown", {
+                        bubbles: true, cancelable: true, button: 0,
+                        pointerId: 81, pointerType: "touch",
+                        clientX: r.left + r.width / 2, clientY: r.top + r.height / 2,
+                    }));
+                    const hadHold = Boolean(core.act && core.act.hold);
+
+                    if (core.wrap && core.wrap.parentNode) {
+                        core.wrap.parentNode.removeChild(core.wrap);
+                    }
+                    core.destroy();
+
+                    return {
+                        hadHold,
+                        destroyed: core._destroyed,
+                        act: core.act,
+                    };
+                }"""
+            )
+            self.assertTrue(res_hold["hadHold"])
+            self.assertTrue(res_hold["destroyed"])
+            self.assertIsNone(res_hold["act"])
+
+            page2.wait_for_timeout(600)
+            open_calls = page2.evaluate("() => window.__openSheetCalls()")
+            self.assertEqual(open_calls, 0)
+            self.assertEqual(page_errors2, [])
+        finally:
+            context2.close()
+
+    def test_pointermove_and_finish_guards_when_edit_flag_cleared_directly(self):
+        context, page = self._open_map_page()
+        try:
+            res = page.evaluate(
+                """() => {
+                    const core = window.amap.core;
+                    const liveHint = core.el("#hint").textContent;
+                    let saveCalls = 0;
+                    const origSave = core.save.bind(core);
+                    core.save = () => { saveCalls += 1; return origSave(); };
+
+                    // 1) pointermove guard for vtx when EDIT becomes false
+                    core.setEdit(true);
+                    const initialLayout = JSON.stringify(core.L);
+                    const vtx = core.svg.querySelector("rect.vtx");
+                    const vr = vtx.getBoundingClientRect();
+                    const vx = vr.left + vr.width / 2;
+                    const vy = vr.top + vr.height / 2;
+                    vtx.dispatchEvent(new PointerEvent("pointerdown", {
+                        bubbles: true, cancelable: true, button: 0,
+                        pointerId: 90, pointerType: "touch",
+                        clientX: vx, clientY: vy,
+                    }));
+                    core.svg.dispatchEvent(new PointerEvent("pointermove", {
+                        bubbles: true, cancelable: true,
+                        pointerId: 90, pointerType: "touch",
+                        clientX: vx + 40, clientY: vy + 40,
+                    }));
+                    core.EDIT = false;
+                    core.svg.dispatchEvent(new PointerEvent("pointermove", {
+                        bubbles: true, cancelable: true,
+                        pointerId: 90, pointerType: "touch",
+                        clientX: vx + 80, clientY: vy + 80,
+                    }));
+                    const afterMoveGuard = {
+                        act: core.act,
+                        layoutRestored: JSON.stringify(core.L) === initialLayout,
+                        hint: core.el("#hint").textContent,
+                        saveCalls,
+                    };
+
+                    // 2) finish guard for lamp move when EDIT becomes false before pointerup
+                    core.setEdit(true);
+                    const lamp = core.gLamps.querySelector('g[data-light="light.living_room_lr1"]');
+                    const lr = lamp.getBoundingClientRect();
+                    const lx = lr.left + lr.width / 2;
+                    const ly = lr.top + lr.height / 2;
+                    lamp.dispatchEvent(new PointerEvent("pointerdown", {
+                        bubbles: true, cancelable: true, button: 0,
+                        pointerId: 91, pointerType: "touch",
+                        clientX: lx, clientY: ly,
+                    }));
+                    core.svg.dispatchEvent(new PointerEvent("pointermove", {
+                        bubbles: true, cancelable: true,
+                        pointerId: 91, pointerType: "touch",
+                        clientX: lx + 50, clientY: ly + 50,
+                    }));
+                    core.EDIT = false;
+                    core.svg.dispatchEvent(new PointerEvent("pointerup", {
+                        bubbles: true, cancelable: true,
+                        pointerId: 91, pointerType: "touch",
+                        clientX: lx + 50, clientY: ly + 50,
+                    }));
+                    const afterFinishGuard = {
+                        act: core.act,
+                        hint: core.el("#hint").textContent,
+                        saveCalls,
+                    };
+
+                    return { liveHint, afterMoveGuard, afterFinishGuard };
+                }"""
+            )
+            self.assertIsNone(res["afterMoveGuard"]["act"])
+            self.assertTrue(res["afterMoveGuard"]["layoutRestored"])
+            self.assertEqual(res["afterMoveGuard"]["hint"], res["liveHint"])
+            self.assertEqual(res["afterMoveGuard"]["saveCalls"], 0)
+
+            self.assertIsNone(res["afterFinishGuard"]["act"])
+            self.assertEqual(res["afterFinishGuard"]["hint"], res["liveHint"])
+            self.assertEqual(res["afterFinishGuard"]["saveCalls"], 0)
+        finally:
+            context.close()
+
     def test_chrome56_syntax_compatibility(self):
         amap_path = os.path.join(DECK_DIR, "amap_es56.js")
         proc = subprocess.run(["node", "--check", amap_path], capture_output=True, text=True)
@@ -747,15 +1279,27 @@ class TestAmapPointerCancel(unittest.TestCase):
         self.assertIsNone(re.search(r"\?\?", scanned), "Nullish coalescing (??) is not supported in Chrome 56")
         self.assertIsNone(re.search(r"\bAbortController\b", scanned), "AbortController is not supported in Chrome 56")
 
-        # Verify our new/modified pointer teardown and ring cleanup sections strictly use ES5
+        # Verify our new/modified pointer teardown, ring cleanup, undo, setEdit, and drag-cancel sections strictly use ES5
         pc_start = src.index("    var clearPress = function() {")
         pc_end = src.index('    svg.addEventListener("wheel",')
         ring_start = src.index("  clearRing() {")
         ring_end = src.index("  /* ---------- sheets ---------- */")
+        undo_start = src.index("  undo() {")
+        undo_end = src.index("  save() {")
+        set_edit_start = src.index("  setEdit(on) {")
+        set_edit_end = src.index("  async allOff(requireConfirm) {")
+        destroy_start = src.index("  destroy() {")
+        destroy_voice = src.index("    this.voiceDestroy();", destroy_start)
+        vtx_guard_start = src.index('      if (a.kind === "vtx") {')
+        vtx_guard_end = src.index('      if (a.mode === "move") {')
 
         for label, chunk in (
             ("pointerup/pointercancel handlers", src[pc_start:pc_end]),
             ("clearRing/cancelRing/endRing", src[ring_start:ring_end]),
+            ("undo()", src[undo_start:undo_end]),
+            ("setEdit()", src[set_edit_start:set_edit_end]),
+            ("destroy() drag cancel", src[destroy_start:destroy_voice]),
+            ("pointermove vtx guard", src[vtx_guard_start:vtx_guard_end]),
         ):
             self.assertIsNone(re.search(r"\b(let|const|async|await)\b", chunk), f"ES6 keyword found in {label}")
             self.assertNotIn("=>", chunk, f"Arrow function found in {label}")
