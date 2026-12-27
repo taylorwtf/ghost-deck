@@ -1019,9 +1019,95 @@ class TestSleepSceneQuietingBrowser(unittest.TestCase):
             self.assertEqual(steady_stale["hudFrames"], 0)
             self.assertEqual(steady_stale["opDraws"], 0)
 
+            # 3) WebSocket heartbeat after a 25s stall recovers HUD scope from STALE to 10s in one frame,
+            #    returns HUD_RAF to 0, and a subsequent fresh heartbeat schedules zero HUD redraws.
+            page.evaluate(
+                """() => {
+                    if (!ws) connect();
+                    window.__drawCounts.hud = 0;
+                    window.__drawCounts.op = 0;
+                    window.__hudTexts = [];
+                    window.__hudFrmStart = HUD_FRM;
+                    var sock = window.__wsInstances[window.__wsInstances.length - 1];
+                    if (sock && typeof sock.onmessage === 'function') {
+                        sock.onmessage({ data: '{"hb":true}' });
+                    }
+                }"""
+            )
+            page.wait_for_timeout(160)
+            after_hb_recover = page.evaluate(
+                """() => ({
+                    hudFrames: HUD_FRM - window.__hudFrmStart,
+                    opDraws: window.__drawCounts.op,
+                    hudRaf: HUD_RAF,
+                    wfDirty: HUD_WF_DIRTY,
+                    sleepDirty: HUD_SLEEP_DIRTY,
+                    hudTexts: window.__hudTexts.slice(),
+                    opState: document.getElementById('opState').textContent
+                })"""
+            )
+            self.assertEqual(after_hb_recover["hudFrames"], 1)
+            self.assertGreaterEqual(after_hb_recover["opDraws"], 1)
+            self.assertEqual(after_hb_recover["hudRaf"], 0)
+            self.assertFalse(after_hb_recover["wfDirty"])
+            self.assertFalse(after_hb_recover["sleepDirty"])
+            self.assertIn("10s", after_hb_recover["hudTexts"])
+            self.assertNotIn("STALE", after_hb_recover["hudTexts"])
+            self.assertEqual(after_hb_recover["opState"], "TRACKING 1")
+
+            # Subsequent healthy heartbeat while fresh schedules zero HUD redraws.
+            page.evaluate(
+                """() => {
+                    window.__drawCounts.hud = 0;
+                    window.__hudTexts = [];
+                    window.__hudFrmStart = HUD_FRM;
+                    var sock = window.__wsInstances[window.__wsInstances.length - 1];
+                    if (sock && typeof sock.onmessage === 'function') {
+                        sock.onmessage({ data: '{"hb":true}' });
+                    }
+                }"""
+            )
+            page.wait_for_timeout(160)
+            after_fresh_hb = page.evaluate(
+                """() => ({
+                    hudFrames: HUD_FRM - window.__hudFrmStart,
+                    hudRaf: HUD_RAF
+                })"""
+            )
+            self.assertEqual(after_fresh_hb["hudFrames"], 0)
+            self.assertEqual(after_fresh_hb["hudRaf"], 0)
+
+            # Cached boot snapshots stay stale on heartbeat until full telemetry arrives.
+            page.evaluate(
+                """() => {
+                    IS_CACHED = true;
+                    _sleepWasStale = true;
+                    lastMsg = 0;
+                    window.__hudFrmStart = HUD_FRM;
+                    var sock = window.__wsInstances[window.__wsInstances.length - 1];
+                    if (sock && typeof sock.onmessage === 'function') {
+                        sock.onmessage({ data: '{"hb":true}' });
+                    }
+                }"""
+            )
+            page.wait_for_timeout(160)
+            after_cached_hb = page.evaluate(
+                """() => ({
+                    hudFrames: HUD_FRM - window.__hudFrmStart,
+                    hudRaf: HUD_RAF,
+                    wasStale: _sleepWasStale
+                })"""
+            )
+            self.assertEqual(after_cached_hb["hudFrames"], 0)
+            self.assertEqual(after_cached_hb["hudRaf"], 0)
+            self.assertTrue(after_cached_hb["wasStale"])
+            page.evaluate("() => { IS_CACHED = false; }")
+
             # Fresh telemetry resets _sleepWasStale so a later 20s timeout re-triggers once.
             page.evaluate(
                 """() => {
+                    lastMsg = Date.now() - 25000;
+                    tickClock();
                     lastMsg = Date.now();
                     tickClock();
                     window.__drawCounts.hud = 0;
