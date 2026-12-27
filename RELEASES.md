@@ -1,3 +1,13 @@
+## 2026.12.26.8 (2026-12-26 18:48 MST)
+- #1079 Preserve rollback state and surface failed restore in wifi_monitor_probe 
+- #1078 Fix LTE sparkline scaling and Time Machine replay filtering in updateSparkNode 
+- #1076 fix(rf_room_map): track newest fresh record before vector filtering 
+- #1075 rfmap: add shared variance validation to scorer and snapshot parser 
+- #1074 Guard x.arc call in hudScopeLoop for minimal mock canvas contexts 
+- #1073 Allowlist CAPTURING state and validate status timestamp in read_rtl_sdr_adapter 
+- #1072 Reject non-COMPLETED wpa_state in Wi-Fi motion lab 
+- #1071 Give STA link-up retries an independent timeout budget 
+
 ## 2026.12.26.7 (2026-12-26 18:10 MST)
 - #1069 Align sensor orientation lookback with Wi-Fi window and rotated backups 
 - #1068 Gate BSSID perturbation vectors by scan recency 
