@@ -2805,7 +2805,7 @@ class MapCore {
       };
       if (lamp) {
         lamp.classList.add("press");
-        this.act.b0 = this.brightness(lamp.dataset.light) || 100;
+        this.act.b0 = this.isOn(this.act.e) ? (this.brightness(this.act.e) || 100) : 0;
         if (ev.pointerType !== "mouse") this.act.hold = setTimeout(() => {
           if (this.act && !this.act.moved) {
             const e = this.act.e;
@@ -2830,7 +2830,7 @@ class MapCore {
         }
         if (a.kind === "vtx") {
         } else if (a.kind === "lamp" && this.EDIT) a.mode = "move";
-        else if (a.kind === "lamp" && Math.abs(dy) > Math.abs(dx)) {
+        else if (a.kind === "lamp" && Math.abs(dy) > Math.abs(dx) && this.live(a.e) && !this.unreachable(a.e) && this.canDim(a.e)) {
           a.mode = "bright";
           this.startRing(a.e, a.b0);
         } else a.mode = "pan";
@@ -3200,19 +3200,30 @@ class MapCore {
     this.ringOn = true;
   }
   setRing(e, pct) {
+    var lights = this.L && this.L.lights ? this.L.lights : [];
+    var l = null;
+    for (var i = 0; i < lights.length; i++) {
+      if (lights[i] && lights[i].e === e) {
+        l = lights[i];
+        break;
+      }
+    }
+    if (!l) {
+      this.cancelRing();
+      return;
+    }
     this.ringPct = pct;
-    const g = this.gLamps.querySelector(`[data-light="${window.CSS.escape(e)}"]`);
+    var g = this.gLamps.querySelector('[data-light="' + window.CSS.escape(e) + '"]');
     if (!g) return;
-    let arc = g.querySelector(".dragarc");
-    const l = this.L.lights.find((x) => x.e === e);
+    var arc = g.querySelector(".dragarc");
     if (!arc) {
       arc = this.el0("circle", { class: "dragarc arc", cx: l.x, cy: l.y, r: 26 });
       g.appendChild(arc);
     }
-    const C = 2 * Math.PI * 26;
+    var C = 2 * Math.PI * 26;
     arc.setAttribute("stroke-dasharray", (pct / 100 * C).toFixed(1) + " " + C.toFixed(1));
-    arc.setAttribute("transform", `rotate(-90 ${l.x} ${l.y})`);
-    this.setHint(`${this.nameFor(e)} ${pct}%`, P.lamp, " \xB7 release to apply");
+    arc.setAttribute("transform", "rotate(-90 " + l.x + " " + l.y + ")");
+    this.setHint(this.nameFor(e) + " " + pct + "%", P.lamp, " \xB7 release to apply");
   }
   clearRing() {
     this.ringOn = false;
@@ -3231,7 +3242,7 @@ class MapCore {
   endRing(e) {
     var pct = this.ringPct;
     this.clearRing();
-    if (pct == null) return;
+    if (pct == null || this.unreachable(e)) return;
     if (pct <= 0) this.call("turn_off", { entity_id: e });
     else this.turnOn(e, pct);
   }
