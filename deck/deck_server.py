@@ -3632,8 +3632,15 @@ def _serialize_ingest_json_field(val, field_name, max_len=None):
     raise ValueError(f"invalid_{field_name}")
 
 
-def fleet_status(usb_entries=None, state=None, conn=None, now=None):
-    """Build per-node fleet status map with heartbeat age, DIAG state, and record counts."""
+def fleet_status(
+    usb_entries=None,
+    state=None,
+    conn=None,
+    now=None,
+    include_counts=True,
+    include_heartbeat_age=True,
+):
+    """Build per-node fleet status map with optional heartbeat age and record counts."""
     now_ts = time.time() if now is None else float(now)
     local_nid = get_local_node_id()
     nodes = {}
@@ -3645,13 +3652,15 @@ def fleet_status(usb_entries=None, state=None, conn=None, now=None):
                 "node_id": nid,
                 "role": role,
                 "last_seen": None,
-                "heartbeat_age_s": None,
                 "diag_state": "UNKNOWN",
                 "diag_bytes": 0,
                 "meta": {},
-                "counts": {},
-                "total_rows": 0,
             }
+            if include_heartbeat_age:
+                ent["heartbeat_age_s"] = None
+            if include_counts:
+                ent["counts"] = {}
+                ent["total_rows"] = 0
             nodes[nid] = ent
         return ent
 
@@ -3737,28 +3746,29 @@ def fleet_status(usb_entries=None, state=None, conn=None, now=None):
                                 ent["meta"] = parsed_meta
                         except Exception:
                             pass
-            existing_tables = {
-                r[0]
-                for r in c.execute(
-                    "SELECT name FROM sqlite_master WHERE type='table'"
-                ).fetchall()
-            }
-            for tbl in TELEMETRY_TABLES:
-                if tbl not in existing_tables:
-                    continue
-                if table_has_column(c, tbl, "node_id"):
-                    for nid, cnt in c.execute(
-                        f"SELECT node_id, COUNT(*) FROM {tbl} GROUP BY node_id"
-                    ):
-                        if not nid:
-                            nid = local_nid
-                        ent = _ensure_node(nid)
-                        ent["counts"][tbl] = cnt
-                else:
-                    cnt = c.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0]
-                    if cnt:
-                        ent = _ensure_node(local_nid, role="local")
-                        ent["counts"][tbl] = cnt
+            if include_counts:
+                existing_tables = {
+                    r[0]
+                    for r in c.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table'"
+                    ).fetchall()
+                }
+                for tbl in TELEMETRY_TABLES:
+                    if tbl not in existing_tables:
+                        continue
+                    if table_has_column(c, tbl, "node_id"):
+                        for nid, cnt in c.execute(
+                            f"SELECT node_id, COUNT(*) FROM {tbl} GROUP BY node_id"
+                        ):
+                            if not nid:
+                                nid = local_nid
+                            ent = _ensure_node(nid)
+                            ent["counts"][tbl] = cnt
+                    else:
+                        cnt = c.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0]
+                        if cnt:
+                            ent = _ensure_node(local_nid, role="local")
+                            ent["counts"][tbl] = cnt
     except Exception:
         pass
     finally:
@@ -3768,10 +3778,12 @@ def fleet_status(usb_entries=None, state=None, conn=None, now=None):
             except Exception:
                 pass
 
-    for ent in nodes.values():
-        if ent["last_seen"] is not None:
-            ent["heartbeat_age_s"] = round(max(0.0, now_ts - float(ent["last_seen"])), 1)
-        ent["total_rows"] = sum(ent["counts"].values())
+    if include_heartbeat_age or include_counts:
+        for ent in nodes.values():
+            if include_heartbeat_age and ent["last_seen"] is not None:
+                ent["heartbeat_age_s"] = round(max(0.0, now_ts - float(ent["last_seen"])), 1)
+            if include_counts:
+                ent["total_rows"] = sum(ent["counts"].values())
     return nodes
 
 
@@ -4153,7 +4165,13 @@ def s2_bundle(node_id=None):
             c = s2_db()
         except Exception:
             c = None
-        fleet_map = fleet_status(usb_entries=usb_entries, state=b.get("state"), conn=c)
+        fleet_map = fleet_status(
+            usb_entries=usb_entries,
+            state=b.get("state"),
+            conn=c,
+            include_counts=False,
+            include_heartbeat_age=False,
+        )
         b["fleet"] = fleet_map
         usb_node = fleet_map.get(USB_DIAG_NODE_ID)
         if usb_node and usb_node.get("diag_state") == "DIAG_LIVE_VIA_USB" and isinstance(b.get("state"), dict):

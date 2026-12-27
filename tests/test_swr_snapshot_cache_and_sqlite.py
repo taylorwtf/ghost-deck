@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """Tests for stale-while-revalidate snapshot cache, single-pass JSON hashing, and SQLite connection lifecycle."""
 
+import base64
 import json
 import os
 import shutil
+import socket
 import sqlite3
+import struct
 import sys
 import tempfile
 import threading
@@ -19,6 +22,7 @@ DECK_DIR = os.path.join(REPO_ROOT, "deck")
 sys.path.insert(0, DECK_DIR)
 
 import deck_server  # noqa: E402
+import rfdb_fleet  # noqa: E402
 
 
 def _init_full_wal_db(db_path):
@@ -129,6 +133,8 @@ class TestSWRSnapshotCacheAndSQLite(unittest.TestCase):
             "RING_MANIFEST": deck_server.RING_MANIFEST,
             "AUTH_TOKEN": deck_server.AUTH_TOKEN,
             "S2_CACHE_TTL": deck_server.S2_CACHE_TTL,
+            "WS_POLL_INTERVAL": deck_server.WS_POLL_INTERVAL,
+            "WS_HEARTBEAT_INTERVAL": deck_server.WS_HEARTBEAT_INTERVAL,
             "s2_db": deck_server.s2_db,
             "wr_db": deck_server.wr_db,
             "s2_bundle": deck_server.s2_bundle,
@@ -477,6 +483,192 @@ class TestSWRSnapshotCacheAndSQLite(unittest.TestCase):
             finally:
                 writer.close()
         finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+    def _seed_fleet_and_usb_capture(self):
+        conn = sqlite3.connect(self.db_path)
+        try:
+            rfdb_fleet.migrate_rfdb_node_provenance(conn)
+            now = time.time()
+            conn.execute(
+                "INSERT OR REPLACE INTO fleet_nodes(node_id, role, last_seen, diag_state, diag_bytes, meta) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                ("scout", "mobile", now - 5.0, "DIAG_SIB_LIVE", 4096, json.dumps({"hw": "pi-zero-2w"})),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        cap_path = os.path.join(self.usb_ring, "usb_live.dlf")
+        with open(cap_path, "wb") as fh:
+            fh.write(b"U" * 2048)
+
+    def test_s2_bundle_fleet_projection_omits_counts_and_heartbeat_age_and_stabilizes_hash(self):
+        self._seed_fleet_and_usb_capture()
+
+        b1 = deck_server.s2_bundle()
+        _, h1 = deck_server._serialize_s2_bundle(b1)
+
+        # Verify Stage 2 fleet nodes retain core metadata and omit volatile/count fields (ZERO-MOCK)
+        local_nid = deck_server.get_local_node_id()
+        for expected_nid in (local_nid, deck_server.USB_DIAG_NODE_ID, "scout"):
+            self.assertIn(expected_nid, b1["fleet"])
+            node = b1["fleet"][expected_nid]
+            for kept_key in ("node_id", "role", "last_seen", "diag_state", "diag_bytes", "meta"):
+                self.assertIn(kept_key, node)
+            for omitted_key in ("counts", "total_rows", "heartbeat_age_s"):
+                self.assertNotIn(omitted_key, node)
+        self.assertEqual(b1["state"]["lte"], "DIAG_LIVE_VIA_USB")
+        self.assertEqual(b1["state"]["lte_diag_bytes"], 2048)
+        self.assertEqual(b1["fleet"]["scout"]["meta"], {"hw": "pi-zero-2w"})
+
+        # Two consecutive s2_bundle() calls 150ms apart with unchanged inputs produce identical content_hash
+        time.sleep(0.15)
+        b2 = deck_server.s2_bundle()
+        _, h2 = deck_server._serialize_s2_bundle(b2)
+        self.assertEqual(h1, h2, "Stage 2 content_hash must remain identical across wall-clock ticks")
+
+        # Inserting a row into rssi_hist must not change Stage 2 content_hash
+        conn = sqlite3.connect(self.db_path)
+        try:
+            conn.execute(
+                "INSERT INTO rssi_hist(ts, key, v, node_id) VALUES (?, ?, ?, ?)",
+                (time.time(), "w:aa:bb:cc:dd:ee:01", -52, local_nid),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        b3 = deck_server.s2_bundle()
+        _, h3 = deck_server._serialize_s2_bundle(b3)
+        self.assertEqual(h1, h3, "Inserting into rssi_hist must not change Stage 2 content_hash")
+
+        # Default fleet_status() (used by GET /api/fleet) still includes counts, total_rows, and heartbeat_age_s
+        full_fleet = deck_server.fleet_status()
+        for expected_nid in (local_nid, deck_server.USB_DIAG_NODE_ID, "scout"):
+            self.assertIn(expected_nid, full_fleet)
+            node = full_fleet[expected_nid]
+            for full_key in ("heartbeat_age_s", "counts", "total_rows", "diag_state", "diag_bytes", "meta"):
+                self.assertIn(full_key, node)
+            self.assertIsNotNone(node["heartbeat_age_s"])
+        self.assertGreaterEqual(full_fleet[local_nid]["counts"]["rssi_hist"], 7)
+        self.assertEqual(full_fleet[local_nid]["total_rows"], sum(full_fleet[local_nid]["counts"].values()))
+
+    def test_s2_bundle_skips_telemetry_group_by_scans_and_limits_query_count(self):
+        self._seed_fleet_and_usb_capture()
+        orig_s2_db = deck_server.s2_db
+        queries = []
+
+        class _RecordingConn:
+            def __init__(self, inner):
+                self._inner = inner
+
+            def execute(self, sql, *args, **kwargs):
+                queries.append(sql)
+                return self._inner.execute(sql, *args, **kwargs)
+
+            def close(self):
+                return self._inner.close()
+
+        deck_server.s2_db = lambda: _RecordingConn(orig_s2_db())
+        try:
+            bundle = deck_server.s2_bundle()
+        finally:
+            deck_server.s2_db = orig_s2_db
+
+        self.assertIn("scout", bundle["fleet"])
+        self.assertLessEqual(
+            len(queries),
+            8,
+            f"Expected <= 8 SQLite queries in s2_bundle(), got {len(queries)}: {queries}",
+        )
+        group_by_scans = [q for q in queries if "GROUP BY node_id" in q.upper() or "GROUP BY NODE_ID" in q.upper()]
+        self.assertEqual(group_by_scans, [], f"s2_bundle() must not run GROUP BY node_id scans: {group_by_scans}")
+
+    def test_ws_emits_compact_heartbeat_after_rssi_hist_insert(self):
+        self._seed_fleet_and_usb_capture()
+        deck_server.S2_CACHE_TTL = 0.05
+        deck_server.WS_POLL_INTERVAL = 0.05
+        deck_server.WS_HEARTBEAT_INTERVAL = 0.15
+
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), deck_server.H)
+        port = httpd.server_address[1]
+        server_thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        server_thread.start()
+
+        sock = None
+        try:
+            sock = socket.create_connection(("127.0.0.1", port), timeout=3.0)
+            key = base64.b64encode(os.urandom(16)).decode("ascii")
+            req = (
+                f"GET /ws?token={self.token} HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{port}\r\n"
+                f"Origin: http://127.0.0.1:{port}\r\n"
+                f"Upgrade: websocket\r\n"
+                f"Connection: Upgrade\r\n"
+                f"Sec-WebSocket-Key: {key}\r\n"
+                f"Sec-WebSocket-Version: 13\r\n\r\n"
+            )
+            sock.sendall(req.encode("utf-8"))
+            buf = b""
+            while b"\r\n\r\n" not in buf:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    self.fail("WS handshake closed prematurely")
+                buf += chunk
+            head, rest = buf.split(b"\r\n\r\n", 1)
+            self.assertIn(b"101 ", head.split(b"\r\n", 1)[0])
+            ws_buf = bytearray(rest)
+
+            def _recv_frame(timeout=3.0):
+                sock.settimeout(timeout)
+                def _read_exact(n):
+                    while len(ws_buf) < n:
+                        chunk = sock.recv(4096)
+                        if not chunk:
+                            raise EOFError("WS connection closed")
+                        ws_buf.extend(chunk)
+                    out = bytes(ws_buf[:n])
+                    del ws_buf[:n]
+                    return out
+                b0, b1 = _read_exact(2)
+                length = b1 & 0x7F
+                if length == 126:
+                    length = struct.unpack("!H", _read_exact(2))[0]
+                elif length == 127:
+                    length = struct.unpack("!Q", _read_exact(8))[0]
+                return b0 & 0x0F, _read_exact(length)
+
+            # First frame is the full Stage 2 snapshot including fleet
+            opcode1, frame1 = _recv_frame()
+            self.assertEqual(opcode1, 0x1)
+            msg1 = json.loads(frame1.decode("utf-8"))
+            self.assertIn("fleet", msg1)
+            self.assertNotIn("hb", msg1)
+
+            # Append an rssi_hist row (simulating rf_collector.py) and wait past TTL + heartbeat interval
+            conn = sqlite3.connect(self.db_path)
+            try:
+                conn.execute(
+                    "INSERT INTO rssi_hist(ts, key, v, node_id) VALUES (?, ?, ?, ?)",
+                    (time.time(), "w:aa:bb:cc:dd:ee:01", -50, deck_server.get_local_node_id()),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+            # Next frame must be a compact {"hb": true} heartbeat, NOT a full Stage 2 payload
+            opcode2, frame2 = _recv_frame()
+            self.assertEqual(opcode2, 0x1)
+            msg2 = json.loads(frame2.decode("utf-8"))
+            self.assertTrue(msg2.get("hb"), f"Expected compact heartbeat after rssi_hist insert, got {msg2!r}")
+            self.assertLess(len(frame2), 64)
+        finally:
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
             httpd.shutdown()
             httpd.server_close()
 
