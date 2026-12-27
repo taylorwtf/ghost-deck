@@ -164,6 +164,7 @@ def db_init():
     CREATE INDEX IF NOT EXISTS idx_rssi_hist_ts ON rssi_hist(ts);
     CREATE INDEX IF NOT EXISTS idx_rssi_hist_key_ts ON rssi_hist(key, ts);
     CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts);
+    CREATE INDEX IF NOT EXISTS idx_events_kind_data ON events(kind, data) WHERE kind='NEW_BSSID';
     CREATE INDEX IF NOT EXISTS idx_cells_ts ON cells(ts);
     CREATE INDEX IF NOT EXISTS idx_gnss_ts ON gnss(ts);
     CREATE INDEX IF NOT EXISTS idx_wifi_last ON wifi(last);
