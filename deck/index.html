@@ -724,7 +724,8 @@ body.sleep #light.alert,body.sleep #bootOpImg,body.sleep #bootz .bootbar i.scan{
  #v-wifi .conhead>div{flex:0 1 auto!important;width:auto!important;min-width:0!important;margin:2px 8px 2px 0}
  #v-wifi .conhead>div:last-child{margin-right:0}
  #v-wifi #wifiRows .row{flex-wrap:wrap;height:auto;padding:6px 8px}
- #v-wifi #wifiRows .row>*{flex:0 1 auto!important;width:auto!important;min-width:0!important;margin:2px 8px 2px 0;white-space:normal}
+ #v-wifi #wifiRows .row>*{flex:0 1 auto!important;width:auto!important;min-width:0!important;max-width:100%;margin:2px 0;padding-right:8px;white-space:normal;overflow:visible;text-overflow:clip;overflow-wrap:break-word;word-wrap:break-word;word-break:break-word}
+ #v-wifi #wifiRows .row>*:last-child{padding-right:0}
 }
 
 /* ==== WCAG 2.2 G195 KEYBOARD FOCUS INDICATORS (CHROME 56 SAFE) ==== */

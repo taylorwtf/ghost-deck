@@ -244,6 +244,30 @@ class TestRemTypographyStaticAudit(unittest.TestCase):
             self.assertRegex(body, r"width:\d+(?:\.\d+)?rem", f"Expected rem width on .{cls}: {body}")
             self.assertRegex(body, r"flex:0 0 \d+(?:\.\d+)?rem", f"Expected rem flex basis on .{cls}: {body}")
 
+    def test_wifi_mobile_card_wrapping_rules(self):
+        css = self._read_index_style()
+        mobile_media = re.search(r"@media \(max-width:600px\)\{(.*?)\n\}", css, re.DOTALL)
+        self.assertIsNotNone(mobile_media, "Expected @media (max-width:600px) block in deck/index.html")
+        mobile_css = mobile_media.group(1)
+
+        wifi_cell = re.search(r"#v-wifi #wifiRows \.row>\*\{([^}]*)\}", mobile_css)
+        self.assertIsNotNone(wifi_cell, "Expected #v-wifi #wifiRows .row>* rule inside @media (max-width:600px)")
+        body = wifi_cell.group(1)
+        self.assertIn("min-width:0!important", body)
+        self.assertIn("max-width:100%", body)
+        self.assertIn("white-space:normal", body)
+        self.assertIn("overflow:visible", body)
+        self.assertIn("text-overflow:clip", body)
+        self.assertIn("overflow-wrap:break-word", body)
+        self.assertIn("word-wrap:break-word", body)
+        self.assertIn("word-break:break-word", body)
+        # Chrome 56-safe properties only: no CSS gap, grid, inset, min/max/clamp, or overflow-wrap:anywhere
+        self.assertIsNone(re.search(r"(?:^|;)\s*(?:row-|column-)?gap\s*:", body))
+        self.assertIsNone(re.search(r"display\s*:\s*(?:inline-)?grid", body))
+        self.assertIsNone(re.search(r"(?:^|;)\s*inset\s*:", body))
+        self.assertIsNone(re.search(r"\b(?:min|max|clamp)\s*\(", body))
+        self.assertNotIn("anywhere", body)
+
 
 @unittest.skipUnless(sync_playwright is not None, "playwright is not installed")
 class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
@@ -1131,6 +1155,116 @@ class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
                                         delta=1.5,
                                         msg=f"WI-FI header/row track width mismatch at {vw}x{vh} @ {root_px}: {h_cell} vs {r_cell}",
                                     )
+            finally:
+                ctx.close()
+
+    def test_wifi_mobile_cards_wrap_unbroken_ssids_without_clipping(self):
+        ssid_32 = "CorpWireless_Production_5GHz_001"
+        ssid_58 = "UltraLongUnbrokenEnterpriseWirelessSSIDName_01_5GHz_Secure"
+        self.assertEqual(len(ssid_32), 32)
+        self.assertEqual(len(ssid_58), 58)
+
+        for vw, vh in ((360, 640), (600, 960)):
+            ctx, page = self._open_deck(vw, vh)
+            try:
+                page.evaluate(
+                    """([s32, s58]) => {
+                        if (typeof pauseLiveLink === 'function') pauseLiveLink();
+                        var now = Date.now() / 1000;
+                        M = M || {};
+                        M.state = {
+                            wifi_src: 'wpa_ctrl',
+                            ble: 'STANDBY',
+                            gnss: 'STANDBY',
+                            rtl_sdr: 'STANDBY',
+                            lte_cells: []
+                        };
+                        M.wifi = [
+                            {bssid: 'AA:BB:CC:DD:EE:01', ssid: s32, mhz: 5180, chan: 36, rssi: -54, cipher: 'WPA2-PSK-CCMP', first: now - 300, last: now - 1},
+                            {bssid: 'AA:BB:CC:DD:EE:02', ssid: s58, mhz: 5220, chan: 44, rssi: -61, cipher: 'WPA3-SAE-CCMP', first: now - 300, last: now - 1},
+                            {bssid: 'AA:BB:CC:DD:EE:03', ssid: 'ShortNet', mhz: 2437, chan: 6, rssi: -72, cipher: 'WPA2-PSK', first: now - 300, last: now - 1},
+                            {bssid: 'AA:BB:CC:DD:EE:04', ssid: '', mhz: 2412, chan: 1, rssi: -81, cipher: 'OPEN', first: now - 600, last: now - 5}
+                        ];
+                        if (typeof renderWifi === 'function') renderWifi();
+                        setView('wifi');
+                    }""",
+                    [ssid_32, ssid_58],
+                )
+                page.wait_for_timeout(100)
+
+                for root_px in ("16px", "32px"):
+                    with self.subTest(viewport=f"{vw}x{vh}", root_font_size=root_px):
+                        page.evaluate("(sz) => { document.documentElement.style.fontSize = sz; }", root_px)
+                        page.wait_for_timeout(80)
+
+                        metrics = page.evaluate(
+                            """() => {
+                                const sc = document.querySelector('#v-wifi .tbl-scroll');
+                                const rows = Array.from(document.querySelectorAll('#wifiRows .row')).map((row) =>
+                                    Array.from(row.children).map((el, idx) => {
+                                        const rect = el.getBoundingClientRect();
+                                        return {
+                                            idx,
+                                            cls: el.className,
+                                            text: el.textContent.trim(),
+                                            clientW: el.clientWidth,
+                                            scrollW: el.scrollWidth,
+                                            rectW: rect.width,
+                                            rectH: rect.height,
+                                        };
+                                    })
+                                );
+                                return {
+                                    docScrollW: document.documentElement.scrollWidth,
+                                    vw: window.innerWidth,
+                                    tblClientW: sc ? sc.clientWidth : 0,
+                                    tblScrollW: sc ? sc.scrollWidth : 0,
+                                    rows,
+                                };
+                            }"""
+                        )
+
+                        self.assertLessEqual(
+                            metrics["docScrollW"],
+                            metrics["vw"] + 1,
+                            f"Document horizontal overflow on WI-FI mobile cards at {vw}x{vh} @ {root_px}: {metrics}",
+                        )
+                        self.assertLessEqual(
+                            metrics["tblScrollW"],
+                            metrics["tblClientW"] + 1,
+                            f"#v-wifi .tbl-scroll horizontal overflow at {vw}x{vh} @ {root_px}: {metrics}",
+                        )
+                        self.assertEqual(len(metrics["rows"]), 4, f"Expected 4 Wi-Fi rows: {metrics['rows']}")
+
+                        for r_idx, row in enumerate(metrics["rows"]):
+                            self.assertEqual(len(row), 7, f"Expected 7 cells in Wi-Fi row {r_idx}: {row}")
+                            for cell in row:
+                                self.assertLessEqual(
+                                    cell["scrollW"],
+                                    cell["clientW"] + 1,
+                                    f"Wi-Fi mobile card cell clipped (row {r_idx}) at {vw}x{vh} @ {root_px}: {cell}",
+                                )
+                                self.assertGreater(
+                                    cell["rectH"],
+                                    0,
+                                    f"Wi-Fi mobile card cell collapsed (row {r_idx}) at {vw}x{vh} @ {root_px}: {cell}",
+                                )
+
+                        # Verify <hidden> empty SSID row renders without layout collapse
+                        hidden_ri = metrics["rows"][3][1]
+                        self.assertEqual(hidden_ri["text"], "<hidden>")
+                        self.assertGreater(hidden_ri["rectW"], 0)
+                        self.assertGreater(hidden_ri["rectH"], 0)
+
+                        # Verify 58-char unbroken SSID actually wraps onto multiple lines at 360px (and 600px @ 32px)
+                        short_ri = metrics["rows"][2][1]
+                        long58_ri = metrics["rows"][1][1]
+                        if vw == 360 or root_px == "32px":
+                            self.assertGreater(
+                                long58_ri["rectH"],
+                                short_ri["rectH"] * 1.4,
+                                f"Expected 58-char SSID to wrap across lines at {vw}x{vh} @ {root_px}: {long58_ri} vs {short_ri}",
+                            )
             finally:
                 ctx.close()
 
