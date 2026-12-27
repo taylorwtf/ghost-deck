@@ -450,22 +450,22 @@ const STYLE = `
 .amap .bar{position:relative;min-height:62px;height:auto;background:${P.panel2};border:1px solid #627394;border-color:var(--ui-border-default,#627394);border-radius:4px;
  overflow:hidden;cursor:pointer;touch-action:none}
 .amap .bar:hover{border-color:#8aa0c8;border-color:var(--ui-border-hover,#8aa0c8)}
-.amap .bar .fill{position:absolute;left:0;top:0;bottom:0;background:linear-gradient(90deg,#4A3A1B,${P.lamp});opacity:.85}
-.amap .bar .pct{position:absolute;right:14px;top:50%;transform:translateY(-50%);font-size:1.25rem;font-weight:600;
- font-variant-numeric:tabular-nums;text-shadow:0 1px 4px #000}
-.amap .bar .cap{position:absolute;left:14px;top:10px;font-size:0.59375rem;letter-spacing:.16em;text-transform:uppercase;color:${P.dim}}
+.amap .bar .fill{position:absolute;left:0;top:0;bottom:0;z-index:0;background:linear-gradient(90deg,#4A3A1B,${P.lamp});opacity:.85}
+.amap .bar .pct{position:absolute;right:14px;top:50%;transform:translateY(-50%);z-index:2;pointer-events:none;background:#05070B;border-radius:3px;padding:2px 6px;font-size:1.25rem;line-height:1.2;font-weight:600;
+ font-variant-numeric:tabular-nums;color:${P.txt}}
+.amap .bar .cap{position:absolute;left:14px;top:10px;z-index:2;pointer-events:none;background:#05070B;border-radius:3px;padding:2px 6px;font-size:0.59375rem;line-height:1.2;letter-spacing:.16em;text-transform:uppercase;color:${P.txt}}
 .amap .row{display:flex;margin:12px -8px -8px 0;flex-wrap:wrap}
 .amap .row>*{margin:0 8px 8px 0}
 .amap .row button{flex:1 1 0;justify-content:center}
 .amap .bar.hue,.amap .bar.sat{background:transparent}
-.amap .bar .bg{position:absolute;left:0;right:0;top:0;bottom:0}
+.amap .bar .bg{position:absolute;left:0;right:0;top:0;bottom:0;z-index:0}
 .amap .bar.hue .bg{background:linear-gradient(90deg,#FF3B30,#FF9500,#FFE000,#3ED44F,#00CFE8,#2F7BFF,#B14BFF,#FF2D9B,#FF3B30)}
-.amap .bar .thumb{position:absolute;top:0;bottom:0;width:3px;margin-left:-2px;background:${P.txt};
+.amap .bar .thumb{position:absolute;top:0;bottom:0;z-index:1;width:3px;margin-left:-2px;background:${P.txt};
  box-shadow:0 0 0 1px rgba(0,0,0,.6),0 0 10px rgba(0,0,0,.45);pointer-events:none}
 .amap .swatches{display:flex;margin:10px -7px -7px 0;flex-wrap:wrap}
 .amap .swatches>*{margin:0 7px 7px 0}
-.amap .swatch{flex:1 1 0;min-width:54px;min-height:46px;height:auto;border-radius:4px;border:1px solid #627394;border-color:var(--ui-border-default,#627394);cursor:pointer;
- display:flex;align-items:flex-end;justify-content:center;padding:5px 4px 6px;font-size:0.5625rem;letter-spacing:.1em;
+.amap .swatch{flex:1 0 auto;width:auto;min-width:3.5rem;max-width:100%;min-height:46px;height:auto;border-radius:4px;border:1px solid #627394;border-color:var(--ui-border-default,#627394);cursor:pointer;
+ display:flex;align-items:flex-end;justify-content:center;padding:5px 8px 6px;font-size:0.5625rem;letter-spacing:.1em;
  text-transform:uppercase;color:#05080C;font-weight:600}
 .amap .swatch:hover{border-color:#8aa0c8;border-color:var(--ui-border-hover,#8aa0c8)}
 .amap .swatch.w{color:${P.txt};box-shadow:inset 0 0 0 1px ${P.line2}}
@@ -474,12 +474,15 @@ const STYLE = `
 .amap .animsec .ac{font-size:0.59375rem;letter-spacing:.16em;text-transform:uppercase;color:${P.dim}}
 .amap .achips{display:flex;margin:9px -6px -6px 0;flex-wrap:wrap}
 .amap .achips>*{margin:0 6px 6px 0}
-.amap .achip{flex:1 1 calc(20% - 7px);min-width:70px;min-height:34px;height:auto;padding:4px 6px;border:1px solid #627394;border-color:var(--ui-border-default,#627394);border-radius:4px;
+.amap .achip{flex:1 0 auto;width:auto;min-width:4.5rem;max-width:100%;min-height:44px;height:auto;padding:6px 10px;border:1px solid #627394;border-color:var(--ui-border-default,#627394);border-radius:4px;
  display:flex;align-items:center;justify-content:center;font-size:0.5625rem;letter-spacing:.08em;text-transform:uppercase;
  font-weight:600;color:#F4F8FC;text-shadow:0 1px 3px rgba(0,0,0,.75);cursor:pointer}
 .amap .achip:hover{border-color:#8aa0c8;border-color:var(--ui-border-hover,#8aa0c8)}
 .amap .achip.sel{outline:2px solid ${P.txt};outline-offset:2px}
-.amap .achip.stop{background:${P.panel2};color:${P.bad};min-width:60px;flex:0 0 auto;padding:0 14px}
+.amap .achip.stop{background:${P.panel2};color:${P.bad};min-width:4rem;flex:0 0 auto;padding:6px 14px}
+.amap #sheet button:disabled,.amap #sheet .is-disabled{opacity:.42;cursor:not-allowed}
+.amap #sheet button:disabled:hover{border-color:#627394;border-color:var(--ui-border-default,#627394);background:transparent}
+.amap #sheet .bar.is-disabled:hover,.amap #sheet .swatch.is-disabled:hover,.amap #sheet .achip.is-disabled:hover{border-color:#627394;border-color:var(--ui-border-default,#627394)}
 .amap #toast{position:absolute;top:16px;left:50%;margin-right:-50%;transform:translateX(-50%) translateY(-6px);max-width:calc(100% - 24px);max-height:calc(100% - 32px);overflow-y:auto;box-sizing:border-box;word-wrap:break-word;overflow-wrap:break-word;text-align:center;background:rgba(17,26,38,.96);
  border:1px solid #627394;border-color:var(--ui-border-default,#627394);color:${P.txt};padding:9px 16px;border-radius:4px;font-size:0.6875rem;letter-spacing:.08em;
  text-transform:uppercase;opacity:0;transition:opacity .2s,transform .2s;pointer-events:none;z-index:20}
@@ -520,6 +523,7 @@ const STYLE = `
  .amap button.scene,.amap .hermes{font-size:0.71875rem;letter-spacing:.1em}
  .amap main{flex:1 0 auto;min-height:260px}
  .amap #stage{min-height:260px}
+ .amap #sheet{position:fixed;left:0;right:0;bottom:0;max-height:calc(100vh - 16px);z-index:15;touch-action:pan-y}
  .amap.edit main{flex-direction:column}
  .amap.edit #stage{flex:1 0 260px;min-height:260px}
  .amap.edit aside{display:flex;width:100%;flex:0 1 auto;max-height:55vh;border-left:0;border-top:1px solid ${P.line};min-height:0}
@@ -1399,6 +1403,11 @@ class MapCore {
   undo() {
     if (!this.EDIT || this.kiosk) return;
     var hadPushedDrag = !!(this.act && this.act.pushed);
+    if (this._cancelTrayDrag) {
+      if (this._cancelTrayDrag()) {
+        hadPushedDrag = true;
+      }
+    }
     if (this._cancelCanvasDrag) {
       this._cancelCanvasDrag();
     }
@@ -1459,17 +1468,22 @@ class MapCore {
     return Number.isFinite(raw) ? Math.max(0, Math.min(100, raw)) : 100;
   }
   async turnOn(e, pct, kelvinV, colorV) {
-    const p = this.normalizePct(pct);
+    var p = this.normalizePct(pct);
     if (p <= 0) return this.call("turn_off", { entity_id: e });
-    const dom = typeof e === "string" ? e.split(".")[0] : "";
+    var dom = typeof e === "string" ? e.split(".")[0] : "";
     if (dom !== "light") return this.call("turn_on", { entity_id: e });
-    const d = { entity_id: e, brightness: Math.max(1, Math.round(p * 2.55)) };
-    if (typeof kelvinV === "number" && Number.isFinite(kelvinV) && kelvinV > 0 && this.canTemp(e)) {
+    var d = { entity_id: e };
+    if (this.canDim(e)) {
+      d.brightness = Math.max(1, Math.round(p * 2.55));
+    }
+    if (typeof kelvinV === "number" && isFinite(kelvinV) && kelvinV > 0 && this.canTemp(e)) {
       d.kelvin = kelvinV;
-    } else if (Array.isArray(colorV) && colorV.length === 2 && Number.isFinite(colorV[0]) && Number.isFinite(colorV[1]) && this.canColor(e)) {
+    } else if (Array.isArray(colorV) && colorV.length === 2 && typeof colorV[0] === "number" && isFinite(colorV[0]) && typeof colorV[1] === "number" && isFinite(colorV[1]) && this.canColor(e)) {
       d.hs_color = [Math.round(colorV[0]), Math.round(Math.max(0, Math.min(100, colorV[1])))];
     }
-    if (localStorage.getItem("amap_bmode") === "transition") d.transition = 0.4;
+    if ((d.brightness != null || d.kelvin != null || d.hs_color != null) && localStorage.getItem("amap_bmode") === "transition") {
+      d.transition = 0.4;
+    }
     return this.call("turn_on", d);
   }
   /* Paint the two bars + swatch selection from sheetH/sheetS. Kept separate from
@@ -1505,6 +1519,7 @@ class MapCore {
   /* One colour command, from either bar or a swatch. Picking a colour on an off lamp
      turns it on: a slider that does nothing until you also press On reads as broken. */
   pickHs(e, h, sv) {
+    if (this.unreachable(e)) return this.toast(this.nameFor(e) + " is unreachable at the bridge \u2014 not sending", true);
     if (!this.canColor(e)) return this.toast(this.nameFor(e) + " has no colour control", true);
     this.sheetH = (h % 360 + 360) % 360;
     this.sheetS = Math.max(0, Math.min(100, sv));
@@ -3316,6 +3331,44 @@ class MapCore {
     if (kVal) return "kelvin";
     return null;
   }
+  syncLightSheetDisabled(e) {
+    var s = this.el ? this.el("#sheet") : null;
+    if (!s || !s.querySelectorAll) return;
+    var ur = this.unreachable(e);
+    if (ur) this._draggingBar = null;
+    var btns = s.querySelectorAll("[data-act]");
+    var i;
+    for (i = 0; i < btns.length; i++) {
+      var btn = btns[i];
+      var isClose = btn.dataset && btn.dataset.act === "close";
+      if (isClose) {
+        btn.disabled = false;
+        btn.removeAttribute("aria-disabled");
+        if (btn.classList) btn.classList.remove("is-disabled");
+      } else {
+        btn.disabled = ur;
+        if (ur) {
+          btn.setAttribute("aria-disabled", "true");
+          if (btn.classList) btn.classList.add("is-disabled");
+        } else {
+          btn.removeAttribute("aria-disabled");
+          if (btn.classList) btn.classList.remove("is-disabled");
+        }
+      }
+    }
+    var controls = s.querySelectorAll(".bar, .swatch, .achip");
+    for (i = 0; i < controls.length; i++) {
+      var ctrl = controls[i];
+      var isStop = ctrl.classList && ctrl.classList.contains("achip") && ctrl.dataset && ctrl.dataset.anim === "stop";
+      if (ur && !isStop) {
+        ctrl.setAttribute("aria-disabled", "true");
+        if (ctrl.classList) ctrl.classList.add("is-disabled");
+      } else {
+        ctrl.removeAttribute("aria-disabled");
+        if (ctrl.classList) ctrl.classList.remove("is-disabled");
+      }
+    }
+  }
   openLightSheet(e) {
     var s = this.el("#sheet");
     this._recordSheetOpener(s);
@@ -3323,58 +3376,85 @@ class MapCore {
     this._draggingBar = null;
     this.sheetE = e;
     this.sheetK = this.canTemp(e) ? this.kelvin(e) : null;
-    const seed = this.hsOf(e);
+    var seed = this.hsOf(e);
     this.sheetH = seed ? seed[0] : 200;
     this.sheetS = seed ? seed[1] : 0;
     var self = this;
+    var dim = this.canDim(e);
     var ur = this.unreachable(e), lit = this.isLit(e), b = this.brightness(e) || 100;
-    var status = ur ? "no link" : lit ? "on " + b + "%" : "off";
-    const col = this.canColor(e);
+    var status = ur ? "no link" : lit ? (dim ? "on " + b + "%" : "on") : "off";
+    var col = this.canColor(e);
     this.sheetMode = this.resolveSheetMode(this.sheetK, col, seed);
     var kPct = this.sheetK ? Math.max(0, Math.min(100, (this.sheetK - 2e3) / 4535 * 100)) : 60;
+    var barBHtml = dim ? `<div class="bar" id="barB"><div class="cap">Brightness</div><div class="fill" style="width:${lit ? b : 0}%"></div><div class="pct">${lit ? b + "%" : "\u2014"}</div></div>` : "";
+    var pctBtnsHtml = dim ? `<button data-act="25">25%</button><button data-act="50">50%</button><button data-act="100">100%</button>` : "";
     s.innerHTML = `<div class="hd"><b>${escHtml(this.nameFor(e))}</b><span>${escHtml(this.roomFor(e) ? this.roomFor(e).name : "unplaced")} \xB7 ${status}</span></div>
-      <div class="bar" id="barB"><div class="cap">Brightness</div><div class="fill" style="width:${lit ? b : 0}%"></div><div class="pct">${lit ? b + "%" : "\u2014"}</div></div>
+      ${barBHtml}
       ${this.canTemp(e) ? `<div class="bar" id="barK" style="min-height:2.875rem;margin-top:10px"><div class="cap">Warm \u21C4 Cool</div><div class="fill" style="width:${kPct}%;background:linear-gradient(90deg,#FF9D4A,#E6F0FF)"></div><div class="pct" style="font-size:0.9375rem">${this.sheetK ? this.sheetK + "K" : "\u2014"}</div></div>` : ""}
       ${col ? `<div class="bar hue" id="barH" style="min-height:3.375rem;margin-top:10px"><div class="bg"></div><div class="cap">Hue</div><div class="thumb" style="left:${(this.sheetH / 3.6).toFixed(2)}%"></div><div class="pct" style="font-size:0.9375rem">${Math.round(this.sheetH)}\xB0</div></div>
-      <div class="bar sat" id="barS" style="min-height:2.375rem;margin-top:8px"><div class="bg" style="background:linear-gradient(90deg,#FFFFFF,${hsHex(this.sheetH, 100, 100)})"></div><div class="cap">Saturation</div><div class="thumb" style="left:${this.sheetS.toFixed(1)}%"></div><div class="pct" style="font-size:0.9375rem">${Math.round(this.sheetS)}%</div></div>
+      <div class="bar sat" id="barS" style="min-height:2.875rem;margin-top:8px"><div class="bg" style="background:linear-gradient(90deg,#FFFFFF,${hsHex(this.sheetH, 100, 100)})"></div><div class="cap">Saturation</div><div class="thumb" style="left:${this.sheetS.toFixed(1)}%"></div><div class="pct" style="font-size:0.9375rem">${Math.round(this.sheetS)}%</div></div>
       <div class="swatches">${SWATCHES.map((w) => `<div class="swatch${w.s ? "" : " w"}" data-hue="${w.h}" data-sat="${w.s}" style="background:${w.s ? hsHex(w.h, w.s, 100) : "transparent"}">${w.n}</div>`).join("")}</div>` : ""}
       <div class="row">
         <button data-act="on">On</button><button data-act="off">Off</button>
-        <button data-act="25">25%</button><button data-act="50">50%</button><button data-act="100">100%</button>
+        ${pctBtnsHtml}
         <button data-act="close">Close</button></div>
       ${this.animSectionHtml(e)}`;
     s.setAttribute("aria-hidden", "false");
     s.classList.add("show");
-    this.bindBar("#barB", lit ? b : 0, function(v) {
-      if (v <= 0) self.call("turn_off", { entity_id: e });
-      else {
-        var kv = self.sheetMode === "kelvin" ? self.sheetK : null;
-        var cv = self.sheetMode === "hs" && col ? [self.sheetH, self.sheetS] : null;
-        self.turnOn(e, v, kv, cv);
-      }
-    });
+    if (dim) {
+      this.bindBar("#barB", lit ? b : 0, function(v) {
+        if (self.unreachable(e)) return;
+        if (v <= 0) self.call("turn_off", { entity_id: e });
+        else {
+          var kv = self.sheetMode === "kelvin" ? self.sheetK : null;
+          var cv = self.sheetMode === "hs" && col ? [self.sheetH, self.sheetS] : null;
+          self.turnOn(e, v, kv, cv);
+        }
+      });
+    }
     if (this.canTemp(e)) this.bindBar("#barK", kPct, function(v) {
+      if (self.unreachable(e)) return;
       self.sheetK = Math.round(2e3 + 4535 * v / 100);
       self.sheetS = 0;
       self.sheetMode = "kelvin";
       if (self.isLit(e)) self.call("turn_on", { entity_id: e, kelvin: self.sheetK });
     });
     if (col) {
-      this.bindBar("#barH", this.sheetH / 3.6, (v) => this.pickHs(e, v * 3.6, this.sheetS), null, (v) => Math.round(v * 3.6) + "\xB0");
-      this.bindBar("#barS", this.sheetS, (v) => this.pickHs(e, this.sheetH, v), null, (v) => Math.round(v) + "%");
-      s.querySelectorAll(".swatch").forEach((w) => w.onclick = () => {
-        if (!s.classList.contains("show")) return;
-        this.pickHs(e, +w.dataset.hue, +w.dataset.sat);
-      });
+      this.bindBar("#barH", this.sheetH / 3.6, function(v) {
+        if (self.unreachable(e)) return;
+        self.pickHs(e, v * 3.6, self.sheetS);
+      }, null, function(v) { return Math.round(v * 3.6) + "\xB0"; });
+      this.bindBar("#barS", this.sheetS, function(v) {
+        if (self.unreachable(e)) return;
+        self.pickHs(e, self.sheetH, v);
+      }, null, function(v) { return Math.round(v) + "%"; });
+      var swatches = s.querySelectorAll(".swatch");
+      for (var si = 0; si < swatches.length; si++) {
+        (function(w) {
+          w.onclick = function() {
+            if (!s.classList.contains("show") || self.unreachable(e) || w.getAttribute("aria-disabled") === "true") return;
+            self.pickHs(e, +w.dataset.hue, +w.dataset.sat);
+          };
+        })(swatches[si]);
+      }
       this.paintHs();
     }
     this.bindSheetButtons("light", e);
-    s.querySelectorAll(".achip").forEach((c) => c.onclick = () => {
-      if (!s.classList.contains("show")) return;
-      const id = c.dataset.anim;
-      if (id === "stop") this.stopAnim(e, this.nameFor(e) + " \xB7 animation stopped");
-      else this.startAnim(e, id);
-    });
+    var chips = s.querySelectorAll(".achip");
+    for (var ci = 0; ci < chips.length; ci++) {
+      (function(c) {
+        c.onclick = function() {
+          if (!s.classList.contains("show")) return;
+          var id = c.dataset.anim;
+          if (id === "stop") self.stopAnim(e, self.nameFor(e) + " \xB7 animation stopped");
+          else {
+            if (self.unreachable(e) || c.getAttribute("aria-disabled") === "true") return;
+            self.startAnim(e, id);
+          }
+        };
+      })(chips[ci]);
+    }
+    this.syncLightSheetDisabled(e);
     this.paintLamps();
   }
   openRoomSheet(roomId) {
@@ -3425,6 +3505,7 @@ class MapCore {
           var s = self.el("#sheet");
           if (!s || !s.classList.contains("show")) return;
           if (kind === "light") {
+            if (b.disabled || b.getAttribute("aria-disabled") === "true" || self.unreachable(id)) return;
             var kv = self.sheetMode === "kelvin" ? self.sheetK : null;
             var col = self.sheetMode === "hs" && self.canColor(id) ? [self.sheetH, self.sheetS] : null;
             if (a === "off") self.call("turn_off", { entity_id: id });
@@ -3458,10 +3539,11 @@ class MapCore {
         this.closeSheet();
         return;
       }
+      var dim = this.canDim(e);
       var ur = this.unreachable(e);
       var lit = this.isLit(e);
       var b = this.brightness(e) || 100;
-      var status = ur ? "no link" : lit ? "on " + b + "%" : "off";
+      var status = ur ? "no link" : lit ? (dim ? "on " + b + "%" : "on") : "off";
       var room = this.roomFor(e);
       var hdB = s.querySelector(".hd b");
       if (hdB) hdB.textContent = this.nameFor(e);
@@ -3504,6 +3586,7 @@ class MapCore {
         this.paintHs();
       }
       this.refreshAnimChips();
+      this.syncLightSheetDisabled(e);
       return;
     }
     if (this.sheetRoom) {
@@ -3604,7 +3687,11 @@ class MapCore {
     let last = start, fired = 0;
     const fill = bar.querySelector(".fill"), pctEl = bar.querySelector(".pct");
     const thumb = bar.querySelector(".thumb");
+    var isBarDisabled = function() {
+      return bar.getAttribute("aria-disabled") === "true" || (bar.classList && bar.classList.contains("is-disabled"));
+    };
     const set = (ev) => {
+      if (isBarDisabled()) return;
       const r = bar.getBoundingClientRect();
       const v = Math.max(0, Math.min(100, Math.round((ev.clientX - r.left) / r.width * 100)));
       last = v;
@@ -3619,15 +3706,22 @@ class MapCore {
       }
     };
     bar.addEventListener("pointerdown", function(ev) {
+      if (isBarDisabled()) return;
       self._draggingBar = sel;
       self.cap(bar, ev);
       set(ev);
     });
     bar.addEventListener("pointermove", function(ev) {
+      if (isBarDisabled()) {
+        if (self._draggingBar === sel) self._draggingBar = null;
+        return;
+      }
       if (ev.buttons) set(ev);
     });
     bar.addEventListener("pointerup", function() {
-      if (self._draggingBar === sel) self._draggingBar = null;
+      var wasDragging = self._draggingBar === sel;
+      if (wasDragging) self._draggingBar = null;
+      if (!wasDragging || isBarDisabled()) return;
       (cbUp || cb)(last);
     });
     bar.addEventListener("pointercancel", function() {
@@ -3845,9 +3939,10 @@ class MapCore {
         }
       };
       const cleanup = (rollback) => {
-        if (!active) return;
+        if (!active) return false;
         active = false;
         const shouldRollback = rollback !== false;
+        var revertedPushed = false;
         if (typeof document !== "undefined" && document.removeEventListener) {
           document.removeEventListener("pointermove", move);
           document.removeEventListener("pointerup", up);
@@ -3857,6 +3952,7 @@ class MapCore {
           this._cancelTrayDrag = null;
         }
         if (shouldRollback && pushed) {
+          revertedPushed = true;
           l.x = startX;
           l.y = startY;
           if (prevUndo) {
@@ -3871,6 +3967,7 @@ class MapCore {
           }
         }
         restoreHint();
+        return revertedPushed;
       };
       const move = (m) => {
         if (!active || m.pointerId !== pointerId) return;
