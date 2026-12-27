@@ -1708,6 +1708,10 @@ class WifiMotionLabDaemon:
             maxlen=self.recent_obs_max_len
         )
         self._last_recent_obs_mono: Optional[float] = None
+        self._last_recent_roam_count: Optional[int] = None
+        self._last_recent_sensing_mode: Optional[str] = None
+        self._last_recent_roam_guard_active: Optional[bool] = None
+        self._last_recent_bssid: Optional[str] = None
 
     def request_stop(self) -> None:
         self._stop = True
@@ -1733,10 +1737,45 @@ class WifiMotionLabDaemon:
         while self._recent_observations and self._recent_observations[0][0] < obs_cutoff:
             self._recent_observations.popleft()
 
-        if res["link_status"] != "LIVE":
+        cur_roam_count = res.get("roam_count")
+        cur_sensing_mode = res.get("sensing_mode")
+        cur_roam_guard_active = bool(res.get("roam_guard_active", False))
+        cur_bssid = res.get("bssid") if cur_sensing_mode == "associated" else None
+        boundary_changed = (
+            (
+                self._last_recent_roam_count is not None
+                and cur_roam_count != self._last_recent_roam_count
+            )
+            or (
+                self._last_recent_sensing_mode is not None
+                and cur_sensing_mode != self._last_recent_sensing_mode
+            )
+            or (
+                self._last_recent_roam_guard_active is not None
+                and cur_roam_guard_active != self._last_recent_roam_guard_active
+            )
+            or (
+                self._last_recent_sensing_mode == "associated"
+                and cur_sensing_mode == "associated"
+                and cur_bssid != self._last_recent_bssid
+            )
+        )
+        is_live_obs = (
+            res["link_status"] == "LIVE"
+            and res["state"] != "STANDBY"
+            and res.get("warmup_complete") is not False
+        )
+
+        if not is_live_obs or boundary_changed:
             self._recent_observations.clear()
             self._last_recent_obs_mono = None
-        else:
+
+        self._last_recent_roam_count = cur_roam_count
+        self._last_recent_sensing_mode = cur_sensing_mode
+        self._last_recent_roam_guard_active = cur_roam_guard_active
+        self._last_recent_bssid = cur_bssid
+
+        if is_live_obs:
             bssid_vectors = res.get("bssid_vectors")
             is_fresh_reading = not (isinstance(reading, dict) and reading.get("scan_fresh") is False)
             if (

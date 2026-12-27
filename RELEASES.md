@@ -1,3 +1,33 @@
+## 2026.12.26.11 (2026-12-26 21:31 MST)
+- #1056 Merge remote-tracking branch 'origin/main' into stitch/fix-amap-sheet-contrast-chips-viewp
+
+## 2026.12.26.10 (2026-12-26 20:55 MST)
+- #1105 fix(acoustic_probe): match FMCW edge floor gain to coherent sweep FFT 
+- #1103 Require explicit LIVE or STANDBY status in Android bridges 
+- #1102 Merge remote-tracking branch 'origin/main' into stitch/wrap-command-palette-ssids-jm1-9fc3
+- #1101 Bound apartment map toast inside stage and mobile viewport 
+- #1100 fix(rtl_sdr): track all soak PID transitions, deaths, and absent daemons 
+
+## 2026.12.26.9 (2026-12-26 19:57 MST)
+- #1099 Verify captured WAV sample rate and non-null metrics in ultrasonic lab 
+- #1098 Gate vault sealing key creation and live state on sealed segments 
+- #1097 Add finiteness guards to 9DOF fusion and barometer updates 
+- #1096 fix(optical_probe): reject non-finite and boolean values in verifier 
+- #1095 Harden sensor probe barometer, heading, and state verification checks 
+- #1094 vault_sentinel: fail fast on unreadable trace_pipe and report standby state 
+- #1093 Merge remote-tracking branch 'origin/main' into stitch/rfmap-validate-calibration-fail-clo
+- #1092 Merge branch 'main' into stitch/fix-rf-scope-header-metadata-wrap-jm1-d4f0d7aa-6c45-48a3-a
+- #1091 Expose canvas drag cancel hook and guard edit exit, undo, and destroy 
+- #1090 Filter unmapped animations on restore and layout sync 
+- #1089 Merge remote-tracking branch 'origin/main' into stitch/delegate-entry-rollback-to-restore-
+- #1087 Wrap overlay headers and key-value body text in Chrome 56 CSS 
+- #1086 Flush recent observations on roam resets and skip warmup frames 
+- #1084 mainline_probe: handle read errors and fail closed on unsafe manifests 
+- #1083 Clamp calibration delay and abort on fatal WPA errors 
+- #1082 Merge branch 'main' into stitch/fix-sleep-mute-and-hud-redraws-jm0-983bac29-ffa3-4cdb-9ff5
+- #1081 Merge branch 'main' into stitch/fix-sta-settle-errors-gate-wifi-recovered-jm1-f4dd42ab-22f
+- #1080 Maintain rssi_hist_keys last-seen table for single-query 24h /api/hists 
+
 ## 2026.12.26.8 (2026-12-26 18:48 MST)
 - #1079 Preserve rollback state and surface failed restore in wifi_monitor_probe 
 - #1078 Fix LTE sparkline scaling and Time Machine replay filtering in updateSparkNode 

@@ -57,6 +57,15 @@ _FTRACE_EVENT_RE = re.compile(r":\s+([a-zA-Z0-9_]+):")
 _OOM_RE = re.compile(r"(out of memory|oom-killer|killed process)", re.IGNORECASE)
 MAX_PARTIAL_LINE_BYTES = 8 * 1024  # 8 KiB cap for carry-over partial ftrace line
 MIN_SCORE_WINDOW_RATIO = 0.5  # Skip rate scoring on truncated poll windows
+_FATAL_TRACE_PIPE_ERRNOS = frozenset(
+    {
+        errno.EBUSY,
+        errno.EACCES,
+        errno.EPERM,
+        errno.ENODEV,
+        errno.ENOENT,
+    }
+)
 
 
 def _check_dmesg_oom() -> Dict[str, Any]:
@@ -511,7 +520,12 @@ class TracepointSentinel:
         while remaining > 0:
             try:
                 readable, _, _ = select.select([fd], [], [], timeout)
-            except (OSError, ValueError):
+            except OSError as exc:
+                self._trace_pipe_errors += 1
+                if exc.errno in _FATAL_TRACE_PIPE_ERRNOS:
+                    self._stop_requested = True
+                break
+            except ValueError:
                 self._trace_pipe_errors += 1
                 break
             if not readable:
@@ -524,6 +538,8 @@ class TracepointSentinel:
                 if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
                     break
                 self._trace_pipe_errors += 1
+                if exc.errno in _FATAL_TRACE_PIPE_ERRNOS:
+                    self._stop_requested = True
                 break
             if not chunk:
                 break
@@ -555,8 +571,10 @@ class TracepointSentinel:
             fd: Optional[int] = None
             try:
                 fd = os.open(str(pipe_path), os.O_RDONLY | os.O_NONBLOCK)
-            except OSError:
+            except OSError as exc:
                 self._trace_pipe_errors += 1
+                if exc.errno in _FATAL_TRACE_PIPE_ERRNOS:
+                    self._stop_requested = True
                 return ""
 
             if self._keep_trace_pipe_open:
@@ -719,6 +737,7 @@ class TracepointSentinel:
                 except OSError:
                     self._trace_pipe_errors += 1
                     self._trace_pipe_fd = None
+                    self._stop_requested = True
 
             last_poll_t = time.monotonic()
             deadline = (
@@ -860,9 +879,15 @@ class TracepointSentinel:
         else:
             reason = "sentinel_budget_or_teardown_failed"
 
+        soak_state = (
+            STATE_STANDBY_NO_DEBUGFS
+            if self._trace_pipe_errors > 0
+            else STATE_LIVE_SENTINEL
+        )
+
         soak_report = {
             "ts": utc_iso(),
-            "state": STATE_LIVE_SENTINEL,
+            "state": soak_state,
             "status": "PASS" if passed else "FAIL",
             "reason": reason,
             "elapsed_sec": elapsed_sec,
