@@ -131,11 +131,16 @@ def extract_bssid_series(
     - ``{"bssids": {"aa:bb:...": -55.0, ...}}``
     - ``{"ambient_bssids": [{"bssid": "aa:bb:...", "rssi_dbm": -55.0}, ...]}``
     - ``{"bssid": "aa:bb:...", "rssi_dbm": -55.0}``
+
+    Within each frame, duplicate or mixed-case BSSID entries are deduplicated
+    by keeping only the strongest valid finite RSSI so every frame contributes
+    at most one sample per normalized BSSID.
     """
     series: Dict[str, List[float]] = {}
     for frame in frames:
         if not isinstance(frame, Mapping):
             continue
+        frame_rssi: Dict[str, float] = {}
         if isinstance(frame.get("bssids"), Mapping):
             for raw_b, raw_val in frame["bssids"].items():
                 bssid = normalize_bssid(raw_b)
@@ -146,20 +151,31 @@ def extract_bssid_series(
                 else:
                     rssi = raw_val
                 if is_valid_rssi(rssi):
-                    series.setdefault(bssid, []).append(float(rssi))
-        elif isinstance(frame.get("ambient_bssids"), Sequence):
+                    val = float(rssi)
+                    prev = frame_rssi.get(bssid)
+                    if prev is None or val > prev:
+                        frame_rssi[bssid] = val
+        elif isinstance(frame.get("ambient_bssids"), Sequence) and not isinstance(
+            frame.get("ambient_bssids"), (str, bytes, bytearray)
+        ):
             for entry in frame["ambient_bssids"]:
                 if not isinstance(entry, Mapping):
                     continue
                 bssid = normalize_bssid(entry.get("bssid"))
                 rssi = entry.get("rssi_dbm", entry.get("rssi"))
                 if bssid and is_valid_rssi(rssi):
-                    series.setdefault(bssid, []).append(float(rssi))
+                    val = float(rssi)
+                    prev = frame_rssi.get(bssid)
+                    if prev is None or val > prev:
+                        frame_rssi[bssid] = val
         elif "bssid" in frame:
             bssid = normalize_bssid(frame.get("bssid"))
             rssi = frame.get("rssi_dbm", frame.get("rssi"))
             if bssid and is_valid_rssi(rssi):
-                series.setdefault(bssid, []).append(float(rssi))
+                frame_rssi[bssid] = float(rssi)
+
+        for bssid, val in frame_rssi.items():
+            series.setdefault(bssid, []).append(val)
     return series
 
 

@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import collections
 import time
-from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
+from typing import Any, Callable, Deque, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from deck.lab.rfmap.model import is_valid_rssi, normalize_bssid
 from deck.lab.wifi_motion_lab import WpaSignalClient
@@ -158,14 +158,37 @@ class LiveWpaSampler:
         self.last_error = None
         return rows, None, True
 
+    @staticmethod
+    def _deduplicate_scan_rows(rows: Sequence[Any]) -> List[Dict[str, Any]]:
+        """Normalize BSSIDs and keep only the strongest valid RSSI row per scan."""
+        best_rows: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+        for row in rows:
+            if not isinstance(row, Mapping):
+                continue
+            bssid = normalize_bssid(row.get("bssid"))
+            rssi = row.get("rssi_dbm")
+            if bssid and is_valid_rssi(rssi):
+                val = float(rssi)
+                prev = best_rows.get(bssid)
+                if prev is None or val > prev[0]:
+                    normalized_row = dict(row)
+                    normalized_row["bssid"] = bssid
+                    normalized_row["rssi_dbm"] = val
+                    best_rows[bssid] = (val, normalized_row)
+        return [entry[1] for entry in best_rows.values()]
+
     def sample_frame(self) -> Optional[Dict[str, Any]]:
-        """Collect one fresh raw multi-BSSID frame for ``calibrate.py``."""
+        """Collect one fresh deduplicated multi-BSSID frame for ``calibrate.py``."""
         rows, err, fresh = self.fetch_scan_rows()
         if err is not None or not fresh or not rows:
             return None
+        deduped_rows = self._deduplicate_scan_rows(rows)
+        if not deduped_rows:
+            self.last_error = "WPA_NO_VALID_RSSI"
+            return None
         return {
             "ts": float(self._time()),
-            "ambient_bssids": rows,
+            "ambient_bssids": deduped_rows,
         }
 
     def _prune_windows(self, now_mono: float) -> None:
@@ -205,25 +228,16 @@ class LiveWpaSampler:
         now_ts = float(self._time())
 
         # Deduplicate within a single scan frame (keep strongest valid RSSI per BSSID)
-        frame_rssi: Dict[str, float] = {}
-        for row in rows:
-            if not isinstance(row, dict):
-                continue
-            bssid = normalize_bssid(row.get("bssid"))
-            rssi = row.get("rssi_dbm")
-            if bssid and is_valid_rssi(rssi):
-                val = float(rssi)
-                prev = frame_rssi.get(bssid)
-                if prev is None or val > prev:
-                    frame_rssi[bssid] = val
-
-        if not frame_rssi:
+        deduped_rows = self._deduplicate_scan_rows(rows)
+        if not deduped_rows:
             self.last_error = "WPA_NO_VALID_RSSI"
             return self._last_obs, self._last_fresh_scan_ts
 
         cutoff = now_mono - self.window_max_age_s
         obs: Dict[str, Dict[str, float]] = {}
-        for bssid, rssi_val in frame_rssi.items():
+        for row in deduped_rows:
+            bssid = row["bssid"]
+            rssi_val = row["rssi_dbm"]
             buf = self._windows.get(bssid)
             if buf is None:
                 buf = collections.deque(maxlen=self.window_max_samples)

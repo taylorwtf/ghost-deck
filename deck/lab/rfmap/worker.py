@@ -79,6 +79,27 @@ class _WorkerShutdown(BaseException):
     """Internal exception raised by termination signal handlers for clean teardown."""
 
 
+def _merge_snapshot_entry(
+    observations: Dict[str, Dict[str, float]],
+    bssid: str,
+    entry: Dict[str, float],
+) -> None:
+    """Keep the entry with the strongest valid ``rssi_dbm`` per normalized BSSID."""
+    if not entry:
+        return
+    prev = observations.get(bssid)
+    if prev is None:
+        observations[bssid] = entry
+        return
+    new_rssi = entry.get("rssi_dbm")
+    prev_rssi = prev.get("rssi_dbm")
+    if new_rssi is None:
+        # Never let a variance-only duplicate overwrite an existing entry.
+        return
+    if prev_rssi is None or new_rssi > prev_rssi:
+        observations[bssid] = entry
+
+
 def parse_live_snapshot(
     payload: Optional[Mapping[str, Any]],
 ) -> Tuple[Optional[Dict[str, Dict[str, float]]], Optional[float]]:
@@ -113,11 +134,16 @@ def parse_live_snapshot(
                 var = raw_v.get("variance_dbm2", raw_v.get("variance"))
                 if is_valid_variance(var):
                     entry["variance_dbm2"] = float(var)
-                if entry:
-                    observations[bssid] = entry
+                _merge_snapshot_entry(observations, bssid, entry)
             elif is_valid_rssi(raw_v):
-                observations[bssid] = {"rssi_dbm": float(raw_v), "variance_dbm2": 0.0}
-    elif isinstance(payload.get("ambient_bssids"), Sequence):
+                _merge_snapshot_entry(
+                    observations,
+                    bssid,
+                    {"rssi_dbm": float(raw_v), "variance_dbm2": 0.0},
+                )
+    elif isinstance(payload.get("ambient_bssids"), Sequence) and not isinstance(
+        payload.get("ambient_bssids"), (str, bytes, bytearray)
+    ):
         for item in payload["ambient_bssids"]:
             if not isinstance(item, Mapping):
                 continue
@@ -131,8 +157,7 @@ def parse_live_snapshot(
             var = item.get("variance_dbm2", item.get("variance"))
             if is_valid_variance(var):
                 entry["variance_dbm2"] = float(var)
-            if entry:
-                observations[bssid] = entry
+            _merge_snapshot_entry(observations, bssid, entry)
 
     return (observations or None), sample_ts
 

@@ -63,6 +63,7 @@ from deck.lab.rfmap.model import (
     build_quiet_baseline,
     build_room_profile,
     compute_bssid_perturbation,
+    extract_bssid_series,
     is_room_calibrated,
     is_valid_variance,
 )
@@ -3697,6 +3698,265 @@ class TestCalibrationValidationAndFailClosedWorker(unittest.TestCase):
             assert saved is not None
             self.assertEqual(saved["overall_state"], STATE_STANDBY)
             self.assertEqual(saved["reason"], REASON_UNCALIBRATED)
+
+    def test_duplicate_bssid_rows_per_frame_cannot_bypass_min_samples_and_use_strongest_rssi(
+        self,
+    ) -> None:
+        now = 1_750_000_000.0
+        bssid_norm = "aa:bb:cc:dd:ee:01"
+        dup_rows_desc = [
+            {"bssid": "AA:BB:CC:DD:EE:01", "rssi_dbm": -55.0, "freq_mhz": 5180},
+            {"bssid": "aa:bb:cc:dd:ee:01", "rssi_dbm": -56.0, "freq_mhz": 2437},
+            {"bssid": "Aa:Bb:Cc:Dd:Ee:01", "rssi_dbm": -57.0, "freq_mhz": 2412},
+        ]
+        dup_rows_mid = [
+            {"bssid": "aa:bb:cc:dd:ee:01", "rssi_dbm": -57.0, "freq_mhz": 2412},
+            {"bssid": "AA:BB:CC:DD:EE:01", "rssi_dbm": -55.0, "freq_mhz": 5180},
+            {"bssid": "Aa:Bb:Cc:Dd:Ee:01", "rssi_dbm": -56.0, "freq_mhz": 2437},
+        ]
+        mixed_case_bssids_frame = {
+            "ts": now,
+            "bssids": {
+                "aa:bb:cc:dd:ee:01": -57.0,
+                "AA:BB:CC:DD:EE:01": -55.0,
+                "Aa:Bb:Cc:Dd:Ee:01": -56.0,
+            },
+        }
+        mixed_case_bssids_map_frame = {
+            "ts": now,
+            "bssids": {
+                "aa:bb:cc:dd:ee:01": {"rssi_dbm": -56.0},
+                "AA:BB:CC:DD:EE:01": {"rssi_dbm": -55.0},
+                "Aa:Bb:Cc:Dd:Ee:01": {"rssi_dbm": -57.0},
+            },
+        }
+
+        # 1. All 4 paths (sample_frame, extract_bssid_series, sample_observations, parse_live_snapshot)
+        #    agree on the strongest RSSI (-55.0 dBm) regardless of row order or BSSID casing.
+        for raw_rows in (dup_rows_desc, dup_rows_mid):
+            stub_frame = _StubWpaSignalClient(scan_results=[(raw_rows, None)])
+            with rfmap_live_wpa.LiveWpaSampler(
+                client=stub_frame,
+                min_scan_interval_s=0.0,
+                scan_settle_s=0.0,
+                time_fn=lambda: now,
+                sleep_fn=lambda _s: None,
+            ) as sampler:
+                live_frame = sampler.sample_frame()
+                self.assertIsNotNone(live_frame)
+                assert live_frame is not None
+                self.assertEqual(len(live_frame["ambient_bssids"]), 1)
+                self.assertEqual(live_frame["ambient_bssids"][0]["bssid"], bssid_norm)
+                self.assertEqual(live_frame["ambient_bssids"][0]["rssi_dbm"], -55.0)
+                self.assertEqual(live_frame["ambient_bssids"][0]["freq_mhz"], 5180)
+
+            stub_obs = _StubWpaSignalClient(scan_results=[(raw_rows, None)])
+            with rfmap_live_wpa.LiveWpaSampler(
+                client=stub_obs,
+                min_scan_interval_s=0.0,
+                scan_settle_s=0.0,
+                time_fn=lambda: now,
+                sleep_fn=lambda _s: None,
+            ) as obs_sampler:
+                obs, sample_ts = obs_sampler.sample_observations()
+                self.assertEqual(sample_ts, now)
+                self.assertEqual(obs, {bssid_norm: {"rssi_dbm": -55.0, "variance_dbm2": 0.0}})
+
+            series = extract_bssid_series([{"ts": now, "ambient_bssids": raw_rows}])
+            self.assertEqual(series, {bssid_norm: [-55.0]})
+
+            snap_obs, snap_ts = rfmap_worker.parse_live_snapshot(
+                {"ts": now, "ambient_bssids": raw_rows}
+            )
+            self.assertEqual(snap_ts, now)
+            self.assertEqual(snap_obs, {bssid_norm: {"rssi_dbm": -55.0}})
+
+        self.assertEqual(extract_bssid_series([mixed_case_bssids_frame]), {bssid_norm: [-55.0]})
+        self.assertEqual(extract_bssid_series([mixed_case_bssids_map_frame]), {bssid_norm: [-55.0]})
+
+        # 2. A single frame with 3 duplicate/mixed-case rows must NOT satisfy min_samples=3
+        #    in build_quiet_baseline, build_room_profile, or run_calibration.
+        single_dup_frames = [
+            {"ts": now, "ambient_bssids": dup_rows_desc},
+            mixed_case_bssids_frame,
+            mixed_case_bssids_map_frame,
+        ]
+        # Also test via collect_live_wpa_frames(samples=1)
+        stub_cal = _StubWpaSignalClient(scan_results=[(dup_rows_desc, None)])
+        live_single_frames = rfmap_calibrate.collect_live_wpa_frames(
+            samples=1,
+            interval_s=0.0,
+            min_scan_interval_s=0.0,
+            scan_settle_s=0.0,
+            wpa_client=stub_cal,
+            time_fn=lambda: now,
+            sleep_fn=lambda _s: None,
+        )
+        self.assertEqual(len(live_single_frames), 1)
+        single_dup_frames.append(live_single_frames[0])
+
+        valid_quiet_frames = [
+            {"ambient_bssids": [{"bssid": bssid_norm, "rssi_dbm": -58.0}]},
+            {"ambient_bssids": [{"bssid": bssid_norm, "rssi_dbm": -60.0}]},
+            {"ambient_bssids": [{"bssid": bssid_norm, "rssi_dbm": -62.0}]},
+        ]
+        valid_quiet = build_quiet_baseline(valid_quiet_frames, min_samples=3)
+        self.assertIn(bssid_norm, valid_quiet)
+        self.assertEqual(valid_quiet[bssid_norm]["sample_count"], 3)
+        self.assertAlmostEqual(valid_quiet[bssid_norm]["mean_rssi_dbm"], -60.0, places=4)
+        self.assertAlmostEqual(valid_quiet[bssid_norm]["variance_dbm2"], 8.0 / 3.0, places=4)
+
+        cal_path = self.tmpdir / "dedupe_cal" / "room_calibration.json"
+        for idx, frame in enumerate(single_dup_frames):
+            self.assertEqual(
+                build_quiet_baseline([frame], min_samples=3),
+                {},
+                f"frame case {idx} should not pass min_samples=3 in build_quiet_baseline",
+            )
+            room_prof = build_room_profile(
+                "kitchen",
+                [frame],
+                valid_quiet,
+                min_samples=3,
+            )
+            self.assertFalse(room_prof["calibrated"], f"frame case {idx}")
+            self.assertEqual(room_prof["sample_count"], 0, f"frame case {idx}")
+            self.assertEqual(room_prof["bssid_profiles"], {}, f"frame case {idx}")
+
+            res_q = rfmap_calibrate.run_calibration(
+                mode="quiet",
+                calibration_path=cal_path,
+                frames=[frame],
+                min_samples=3,
+            )
+            self.assertEqual(res_q["status"], "STANDBY", f"frame case {idx}")
+            self.assertEqual(res_q["reason"], "INSUFFICIENT_QUIET_SAMPLES", f"frame case {idx}")
+
+        # Establish valid quiet baseline, then confirm 1 duplicate-row frame fails room calibration
+        ok_q = rfmap_calibrate.run_calibration(
+            mode="quiet",
+            calibration_path=cal_path,
+            frames=valid_quiet_frames,
+            min_samples=3,
+        )
+        self.assertEqual(ok_q["status"], "OK")
+        for idx, frame in enumerate(single_dup_frames):
+            res_r = rfmap_calibrate.run_calibration(
+                mode="room",
+                room_id="kitchen",
+                calibration_path=cal_path,
+                frames=[frame],
+                min_samples=3,
+            )
+            self.assertEqual(res_r["status"], "STANDBY", f"frame case {idx}")
+            self.assertEqual(res_r["reason"], "INSUFFICIENT_ROOM_SAMPLES", f"frame case {idx}")
+
+    def test_sample_frame_all_invalid_rows_and_parse_live_snapshot_duplicate_edge_cases(
+        self,
+    ) -> None:
+        now = 1_750_000_000.0
+        bssid_norm = "aa:bb:cc:dd:ee:01"
+
+        # 1. sample_frame returns None with last_error="WPA_NO_VALID_RSSI" when all rows are invalid
+        invalid_rows = [
+            "not_a_dict",
+            {"bssid": "not-a-bssid", "rssi_dbm": -55.0},
+            {"bssid": bssid_norm, "rssi_dbm": float("nan")},
+            {"bssid": bssid_norm, "rssi_dbm": 0.0},
+            {"bssid": bssid_norm, "rssi_dbm": -150.0},
+            {"bssid": bssid_norm, "rssi_dbm": None},
+        ]
+        stub_invalid = _StubWpaSignalClient(scan_results=[(invalid_rows, None)])
+        with rfmap_live_wpa.LiveWpaSampler(
+            client=stub_invalid,
+            min_scan_interval_s=0.0,
+            scan_settle_s=0.0,
+            time_fn=lambda: now,
+            sleep_fn=lambda _s: None,
+        ) as sampler:
+            self.assertIsNone(sampler.sample_frame())
+            self.assertEqual(sampler.last_error, "WPA_NO_VALID_RSSI")
+
+        # 2. parse_live_snapshot keeps strongest rssi_dbm across mixed-case bssids (scalar and mapping)
+        obs_scalar, _ = rfmap_worker.parse_live_snapshot(
+            {
+                "ts": now,
+                "bssids": {
+                    "aa:bb:cc:dd:ee:01": -55.0,
+                    "AA:BB:CC:DD:EE:01": -59.0,
+                },
+            }
+        )
+        self.assertEqual(obs_scalar, {bssid_norm: {"rssi_dbm": -55.0, "variance_dbm2": 0.0}})
+
+        obs_scalar_rev, _ = rfmap_worker.parse_live_snapshot(
+            {
+                "ts": now,
+                "bssids": {
+                    "aa:bb:cc:dd:ee:01": -59.0,
+                    "AA:BB:CC:DD:EE:01": -55.0,
+                },
+            }
+        )
+        self.assertEqual(obs_scalar_rev, {bssid_norm: {"rssi_dbm": -55.0, "variance_dbm2": 0.0}})
+
+        # 3. Variance-only duplicate must NOT overwrite an entry with valid rssi_dbm (bssids & ambient_bssids)
+        obs_map_var_after, _ = rfmap_worker.parse_live_snapshot(
+            {
+                "ts": now,
+                "bssids": {
+                    "aa:bb:cc:dd:ee:01": {"rssi_dbm": -55.0, "variance_dbm2": 0.4},
+                    "AA:BB:CC:DD:EE:01": {"variance_dbm2": 9.0},
+                },
+            }
+        )
+        self.assertEqual(
+            obs_map_var_after,
+            {bssid_norm: {"rssi_dbm": -55.0, "variance_dbm2": 0.4}},
+        )
+
+        obs_amb_var_after, _ = rfmap_worker.parse_live_snapshot(
+            {
+                "ts": now,
+                "ambient_bssids": [
+                    {"bssid": "aa:bb:cc:dd:ee:01", "rssi_dbm": -55.0, "variance_dbm2": 0.4},
+                    {"bssid": "AA:BB:CC:DD:EE:01", "variance_dbm2": 9.0},
+                ],
+            }
+        )
+        self.assertEqual(
+            obs_amb_var_after,
+            {bssid_norm: {"rssi_dbm": -55.0, "variance_dbm2": 0.4}},
+        )
+
+        # 4. Entry with valid rssi_dbm replaces an earlier variance-only entry (bssids & ambient_bssids)
+        obs_map_var_before, _ = rfmap_worker.parse_live_snapshot(
+            {
+                "ts": now,
+                "bssids": {
+                    "aa:bb:cc:dd:ee:01": {"variance_dbm2": 9.0},
+                    "AA:BB:CC:DD:EE:01": {"rssi_dbm": -55.0, "variance_dbm2": 0.4},
+                },
+            }
+        )
+        self.assertEqual(
+            obs_map_var_before,
+            {bssid_norm: {"rssi_dbm": -55.0, "variance_dbm2": 0.4}},
+        )
+
+        obs_amb_var_before, _ = rfmap_worker.parse_live_snapshot(
+            {
+                "ts": now,
+                "ambient_bssids": [
+                    {"bssid": "aa:bb:cc:dd:ee:01", "variance_dbm2": 9.0},
+                    {"bssid": "AA:BB:CC:DD:EE:01", "rssi_dbm": -55.0, "variance_dbm2": 0.4},
+                ],
+            }
+        )
+        self.assertEqual(
+            obs_amb_var_before,
+            {bssid_norm: {"rssi_dbm": -55.0, "variance_dbm2": 0.4}},
+        )
 
 
 if __name__ == "__main__":
