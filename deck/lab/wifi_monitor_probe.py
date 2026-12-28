@@ -1277,6 +1277,32 @@ def run_capture(
         sta_settle_poll_s=sta_settle_poll_s,
     )
     try:
+        if jsonl_path and os.path.islink(os.fspath(jsonl_path)):
+            return {
+                "kind": "summary",
+                "ts": time.time(),
+                "utc": utc_iso(),
+                "status": STATUS_STANDBY,
+                "reason": REASON_UNSAFE_SYMLINK,
+                "detail": "unsafe_symlink",
+                "jsonl_path": os.fspath(jsonl_path),
+                "con_mode_path": con_mode_path,
+                "frames_parsed": 0,
+                "frames_malformed": 0,
+                "records_written": 0,
+            }
+
+        def _persist_summary(summary: Dict[str, Any]) -> Dict[str, Any]:
+            if writer is not None:
+                write_res = writer.try_append(summary)
+                if (
+                    not write_res.written
+                    and write_res.error is not None
+                    and "jsonl_write_error" not in summary
+                ):
+                    summary["jsonl_write_error"] = write_res.error
+            return summary
+
         # Always run crash-recovery check while holding the exclusive lock.
         watchdog_res = controller.watchdog_restore()
         if watchdog_only:
@@ -1286,9 +1312,7 @@ def run_capture(
                 "utc": utc_iso(),
                 **watchdog_res,
             }
-            if writer is not None:
-                writer.append(summary)
-            return summary
+            return _persist_summary(summary)
 
         if not allow_monitor_mode:
             summary = {
@@ -1303,9 +1327,7 @@ def run_capture(
                 "frames_malformed": 0,
                 "records_written": 0,
             }
-            if writer is not None:
-                writer.append(summary)
-            return summary
+            return _persist_summary(summary)
 
         transport = check_transport_safety(
             env=source_env,
@@ -1329,9 +1351,7 @@ def run_capture(
                 "frames_malformed": 0,
                 "records_written": 0,
             }
-            if writer is not None:
-                writer.append(summary)
-            return summary
+            return _persist_summary(summary)
 
         available, _, avail_detail = controller.check_available()
         if not available:
@@ -1353,9 +1373,7 @@ def run_capture(
                 "frames_malformed": 0,
                 "records_written": 0,
             }
-            if writer is not None:
-                writer.append(summary)
-            return summary
+            return _persist_summary(summary)
 
         stop_flag = False
         received_signal: Optional[int] = None
@@ -1381,6 +1399,7 @@ def run_capture(
         frames_parsed = 0
         frames_malformed = 0
         records_written = 0
+        jsonl_write_error: Optional[str] = None
         bssids_seen: set[str] = set()
         status = STATUS_LIVE
         reason = REASON_OK
@@ -1422,13 +1441,25 @@ def run_capture(
                                 bssids_seen.add(parsed.bssid)
                             if mode == "frames":
                                 if writer is not None:
-                                    writer.append(parsed.to_dict())
-                                    records_written += 1
+                                    write_res = writer.try_append(parsed.to_dict())
+                                    if write_res.written:
+                                        records_written += 1
+                                    elif (
+                                        jsonl_write_error is None
+                                        and write_res.error is not None
+                                    ):
+                                        jsonl_write_error = write_res.error
                             elif aggregator is not None:
                                 completed_bin = aggregator.add_frame(parsed)
                                 if completed_bin is not None and writer is not None:
-                                    writer.append(completed_bin)
-                                    records_written += 1
+                                    write_res = writer.try_append(completed_bin)
+                                    if write_res.written:
+                                        records_written += 1
+                                    elif (
+                                        jsonl_write_error is None
+                                        and write_res.error is not None
+                                    ):
+                                        jsonl_write_error = write_res.error
                     except OSError as exc:
                         status = STATUS_STANDBY
                         reason = REASON_RAW_SOCKET_UNAVAILABLE
@@ -1437,8 +1468,14 @@ def run_capture(
                         if aggregator is not None:
                             final_bin = aggregator.flush()
                             if final_bin is not None and writer is not None:
-                                writer.append(final_bin)
-                                records_written += 1
+                                write_res = writer.try_append(final_bin)
+                                if write_res.written:
+                                    records_written += 1
+                                elif (
+                                    jsonl_write_error is None
+                                    and write_res.error is not None
+                                ):
+                                    jsonl_write_error = write_res.error
                         source.close()
         finally:
             restore_info = controller.restore()
@@ -1481,9 +1518,9 @@ def run_capture(
             "watchdog": watchdog_res,
             "restore": restore_info,
         }
-        if writer is not None:
-            writer.append(summary)
-        return summary
+        if jsonl_write_error is not None:
+            summary["jsonl_write_error"] = jsonl_write_error
+        return _persist_summary(summary)
     finally:
         lock.release()
 

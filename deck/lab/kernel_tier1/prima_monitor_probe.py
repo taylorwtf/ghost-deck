@@ -553,7 +553,13 @@ def run_probe(
 
     try:
         # Fail closed on symlinks for any inspected or written path
-        for candidate in (con_mode_path, usb_state_path, usb_functions_path, resolved_report):
+        for candidate in (
+            con_mode_path,
+            usb_state_path,
+            usb_functions_path,
+            resolved_report,
+            resolved_history,
+        ):
             if os.path.islink(os.fspath(candidate)):
                 return _base_report(
                     timestamp=timestamp,
@@ -594,7 +600,7 @@ def run_probe(
                 max_total_bytes=max_history_bytes,
                 backup_count=2,
             )
-            writer.append(
+            hist_res = writer.try_append(
                 {
                     "timestamp_utc": timestamp,
                     "status": rep["status"],
@@ -608,6 +614,8 @@ def run_probe(
                     "failures": rep["failures"],
                 }
             )
+            if not hist_res.written and hist_res.error is not None:
+                rep["history_write_error"] = hist_res.error
             return rep
 
         if not con_mode_exists:

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import ast
 import contextlib
+import errno
 import io
 import json
 import os
@@ -121,6 +122,95 @@ class TestRuntimeHelper(unittest.TestCase):
         self.assertTrue(os.path.exists(f"{jsonl_path}.1"))
         self.assertTrue(os.path.exists(f"{jsonl_path}.2"))
         self.assertFalse(os.path.exists(f"{jsonl_path}.3"))
+
+    def test_rotating_jsonl_writer_refuses_symlink_active_and_backups(self) -> None:
+        # 1. Symlinked active file must be refused with ELOOP without modifying target
+        target_active = os.path.join(self.tmpdir, "victim_active.txt")
+        with open(target_active, "w", encoding="utf-8") as fh:
+            fh.write("DO_NOT_MODIFY\n")
+        sym_active = os.path.join(self.tmpdir, "sym_active.jsonl")
+        os.symlink(target_active, sym_active)
+
+        writer_active = runtime.RotatingJsonlWriter(
+            sym_active, max_file_bytes=512, backup_count=2
+        )
+        with self.assertRaises(OSError) as ctx_append:
+            writer_active.append({"seq": 1})
+        self.assertEqual(ctx_append.exception.errno, errno.ELOOP)
+
+        res_active = writer_active.try_append({"seq": 1})
+        self.assertIsInstance(res_active, runtime.JsonlWriteResult)
+        self.assertFalse(res_active.written)
+        self.assertEqual(res_active.bytes_written, 0)
+        self.assertEqual(res_active.error_code, "UNSAFE_SYMLINK")
+        self.assertIn("UNSAFE_SYMLINK", res_active.error or "")
+
+        with self.assertRaises(OSError) as ctx_total:
+            writer_active.total_bytes()
+        self.assertEqual(ctx_total.exception.errno, errno.ELOOP)
+
+        with open(target_active, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), "DO_NOT_MODIFY\n")
+
+        # 2. Dangling symlink active file must also be refused
+        dangling_sym = os.path.join(self.tmpdir, "dangling.jsonl")
+        os.symlink(os.path.join(self.tmpdir, "nonexistent_target"), dangling_sym)
+        res_dangling = runtime.RotatingJsonlWriter(dangling_sym).try_append({"seq": 1})
+        self.assertFalse(res_dangling.written)
+        self.assertEqual(res_dangling.error_code, "UNSAFE_SYMLINK")
+        self.assertFalse(os.path.exists(os.path.join(self.tmpdir, "nonexistent_target")))
+
+        # 3. Symlinked rotated backup (.1 .. .N) must be refused before write/rotate/unlink
+        target_backup = os.path.join(self.tmpdir, "victim_backup.txt")
+        with open(target_backup, "w", encoding="utf-8") as fh:
+            fh.write("BACKUP_VICTIM\n")
+        base_jsonl = os.path.join(self.tmpdir, "rotated.jsonl")
+        sym_backup = f"{base_jsonl}.1"
+        os.symlink(target_backup, sym_backup)
+
+        writer_rot = runtime.RotatingJsonlWriter(
+            base_jsonl, max_file_bytes=256, backup_count=2
+        )
+        with self.assertRaises(OSError) as ctx_b_append:
+            writer_rot.append({"seq": 1, "pad": "a" * 300})
+        self.assertEqual(ctx_b_append.exception.errno, errno.ELOOP)
+        self.assertFalse(os.path.exists(base_jsonl))
+
+        res_backup = writer_rot.try_append({"seq": 2})
+        self.assertFalse(res_backup.written)
+        self.assertEqual(res_backup.error_code, "UNSAFE_SYMLINK")
+
+        with self.assertRaises(OSError) as ctx_rotate:
+            writer_rot._rotate()
+        self.assertEqual(ctx_rotate.exception.errno, errno.ELOOP)
+
+        with self.assertRaises(OSError) as ctx_cap:
+            writer_rot._enforce_total_cap()
+        self.assertEqual(ctx_cap.exception.errno, errno.ELOOP)
+
+        self.assertTrue(os.path.islink(sym_backup))
+        with open(target_backup, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), "BACKUP_VICTIM\n")
+
+    def test_rotating_jsonl_writer_try_append_success_and_write_error(self) -> None:
+        good_path = os.path.join(self.tmpdir, "good.jsonl")
+        writer = runtime.RotatingJsonlWriter(good_path, max_file_bytes=512, backup_count=1)
+        ok_res = writer.try_append({"k": "v"})
+        self.assertTrue(ok_res.written)
+        self.assertGreater(ok_res.bytes_written, 0)
+        self.assertIsNone(ok_res.error_code)
+        self.assertIsNone(ok_res.error)
+
+        # Unwritable path (existing directory) returns WRITE_ERROR:<EISDIR> without raising
+        dir_path = os.path.join(self.tmpdir, "as_dir.jsonl")
+        os.mkdir(dir_path)
+        dir_writer = runtime.RotatingJsonlWriter(dir_path, max_file_bytes=256, backup_count=1)
+        err_res = dir_writer.try_append({"k": "v"})
+        self.assertFalse(err_res.written)
+        self.assertEqual(err_res.bytes_written, 0)
+        self.assertEqual(err_res.error_code, f"WRITE_ERROR:{errno.EISDIR}")
+        self.assertIn(f"WRITE_ERROR:{errno.EISDIR}", err_res.error or "")
+        self.assertTrue(os.path.isdir(dir_path))
 
     def test_sqlite_pruner_clock_guard_batches_and_size_cap(self) -> None:
         db_path = os.path.join(self.tmpdir, "test.db")

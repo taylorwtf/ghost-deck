@@ -1066,5 +1066,68 @@ class TestFeasibilityMatrixAndIsolation(unittest.TestCase):
                 )
 
 
+class TestMainlineProbeJsonlHardening(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.mkdtemp(prefix="mainline_jsonl_test_")
+        self.env_on = {pkg.ENV_OPT_IN: "1"}
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def test_symlinked_log_path_refused_without_modifying_target(self) -> None:
+        runtime_dir = Path(self.tmpdir) / "rt_sym"
+        runtime_dir.mkdir(parents=True, exist_ok=True)
+        victim = Path(self.tmpdir) / "victim.txt"
+        victim.write_text("MAINLINE_VICTIM\n", encoding="utf-8")
+        os.symlink(victim, runtime_dir / "mainline_probe.jsonl")
+
+        res = probe.execute_probe(
+            "matrix",
+            env=self.env_on,
+            runtime_dir=runtime_dir,
+        )
+        self.assertEqual(res["status"], pkg.STATUS_STANDBY)
+        self.assertEqual(res["reason"], "UNSAFE_SYMLINK")
+        self.assertEqual(victim.read_text(encoding="utf-8"), "MAINLINE_VICTIM\n")
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = probe.main(
+                ["--runtime-dir", str(runtime_dir), "matrix"],
+                env=self.env_on,
+            )
+        self.assertEqual(rc, 0)
+        cli_data = json.loads(buf.getvalue())
+        self.assertEqual(cli_data["status"], pkg.STATUS_STANDBY)
+        self.assertEqual(cli_data["reason"], "UNSAFE_SYMLINK")
+        self.assertEqual(victim.read_text(encoding="utf-8"), "MAINLINE_VICTIM\n")
+
+    def test_unwritable_log_path_records_log_write_error_and_prints_json(self) -> None:
+        runtime_dir = Path(self.tmpdir) / "rt_dir"
+        runtime_dir.mkdir(parents=True, exist_ok=True)
+        (runtime_dir / "mainline_probe.jsonl").mkdir()
+
+        res = probe.execute_probe(
+            "matrix",
+            env=self.env_on,
+            runtime_dir=runtime_dir,
+        )
+        self.assertEqual(res["status"], pkg.STATUS_OK)
+        self.assertIn("log_write_error", res)
+        self.assertTrue(res["log_write_error"].startswith("WRITE_ERROR:"))
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = probe.main(
+                ["--runtime-dir", str(runtime_dir), "matrix"],
+                env=self.env_on,
+            )
+        self.assertEqual(rc, 0)
+        cli_data = json.loads(buf.getvalue())
+        self.assertEqual(cli_data["status"], pkg.STATUS_OK)
+        self.assertIn("log_write_error", cli_data)
+        self.assertTrue(cli_data["log_write_error"].startswith("WRITE_ERROR:"))
+
+
 if __name__ == "__main__":
     unittest.main()

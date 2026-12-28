@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import io
 import json
@@ -964,6 +965,106 @@ class TestConModeLifecycleAndStandby(unittest.TestCase):
         self.assertEqual(res_frames["frames_parsed"], 40)
         writer_check = runtime.RotatingJsonlWriter(frames_jsonl, max_total_bytes=2048, backup_count=1)
         self.assertLessEqual(writer_check.total_bytes(), 2048)
+
+    def test_run_capture_refuses_symlink_jsonl_without_modifying_target(self) -> None:
+        self._write_sysfs("0\n")
+        victim = os.path.join(self.tmpdir, "wifi_jsonl_victim.txt")
+        with open(victim, "w", encoding="utf-8") as fh:
+            fh.write("WIFI_VICTIM\n")
+        sym_jsonl = os.path.join(self.tmpdir, "sym_capture.jsonl")
+        os.symlink(victim, sym_jsonl)
+
+        res = wmp.run_capture(
+            allow_monitor_mode=False,
+            duration_s=0.05,
+            con_mode_path=self.con_mode,
+            lockfile=self.lockfile,
+            state_file=self.state_file,
+            jsonl_path=sym_jsonl,
+            **self._safe_kwargs(),
+        )
+        self.assertEqual(res["status"], wmp.STATUS_STANDBY)
+        self.assertEqual(res["reason"], prima_con_mode.REASON_UNSAFE_SYMLINK)
+        with open(victim, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), "WIFI_VICTIM\n")
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = wmp.main(
+                [
+                    "--con-mode-path",
+                    self.con_mode,
+                    "--lockfile",
+                    self.lockfile,
+                    "--state-file",
+                    self.state_file,
+                    "--jsonl",
+                    sym_jsonl,
+                    "--json",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        cli_data = json.loads(buf.getvalue())
+        self.assertEqual(cli_data["status"], wmp.STATUS_STANDBY)
+        self.assertEqual(cli_data["reason"], prima_con_mode.REASON_UNSAFE_SYMLINK)
+        with open(victim, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), "WIFI_VICTIM\n")
+
+    def test_run_capture_unwritable_jsonl_preserves_capture_and_restore(self) -> None:
+        for mode in ("frames", "binned"):
+            self._write_sysfs("0\n")
+            dir_jsonl = os.path.join(self.tmpdir, f"unwritable_{mode}.jsonl")
+            os.mkdir(dir_jsonl)
+            pkts = [
+                (1750000001.00, _build_beacon_frame(bssid="aa:bb:cc:dd:ee:01", signal_dbm=-52)),
+                (1750000001.25, _build_beacon_frame(bssid="aa:bb:cc:dd:ee:01", signal_dbm=-54)),
+            ]
+            res = wmp.run_capture(
+                allow_monitor_mode=True,
+                duration_s=0.1,
+                mode=mode,
+                bin_ms=100,
+                con_mode_path=self.con_mode,
+                lockfile=self.lockfile,
+                state_file=self.state_file,
+                jsonl_path=dir_jsonl,
+                packet_source=_FakePacketSource(pkts),
+                poll_timeout_s=0.005,
+                **self._safe_kwargs(),
+            )
+            self.assertEqual(res["status"], wmp.STATUS_LIVE, msg=f"mode={mode} res={res}")
+            self.assertNotEqual(res["reason"], wmp.REASON_RAW_SOCKET_UNAVAILABLE)
+            self.assertEqual(res["frames_parsed"], 2)
+            self.assertEqual(res["records_written"], 0)
+            self.assertTrue(res["restore"]["restored"])
+            self.assertIn("jsonl_write_error", res)
+            self.assertTrue(res["jsonl_write_error"].startswith("WRITE_ERROR:"))
+            with open(self.con_mode, "r", encoding="utf-8") as fh:
+                self.assertEqual(fh.read().strip(), "0")
+
+        # CLI with unwritable --jsonl must emit valid JSON stdout instead of crashing
+        cli_dir_jsonl = os.path.join(self.tmpdir, "cli_unwritable.jsonl")
+        os.mkdir(cli_dir_jsonl)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = wmp.main(
+                [
+                    "--con-mode-path",
+                    self.con_mode,
+                    "--lockfile",
+                    self.lockfile,
+                    "--state-file",
+                    self.state_file,
+                    "--jsonl",
+                    cli_dir_jsonl,
+                    "--json",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        cli_data = json.loads(buf.getvalue())
+        self.assertEqual(cli_data["status"], wmp.STATUS_STANDBY)
+        self.assertIn("jsonl_write_error", cli_data)
+        self.assertTrue(cli_data["jsonl_write_error"].startswith("WRITE_ERROR:"))
 
     def test_run_capture_excludes_badfcs_and_invalid_dot11_from_bins_and_bssids(self) -> None:
         self._write_sysfs("0\n")

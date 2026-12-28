@@ -181,6 +181,17 @@ def execute_probe(
     )
 
     try:
+        if os.path.islink(os.fspath(log_path)):
+            return {
+                "module": MODULE_NAME,
+                "action": action,
+                "timestamp": _utc_iso(),
+                "status": STATUS_STANDBY,
+                "reason": "UNSAFE_SYMLINK",
+                "unsafe_path": os.fspath(log_path),
+                "detail": f"Refusing symlinked JSONL log path: {log_path}",
+            }
+
         ts = _utc_iso()
         if action == "validate":
             artifacts = validate_all_offline_artifacts(
@@ -321,7 +332,7 @@ def execute_probe(
                     },
                 }
 
-        writer.append(
+        write_res = writer.try_append(
             {
                 "timestamp": payload["timestamp"],
                 "action": payload["action"],
@@ -329,6 +340,8 @@ def execute_probe(
                 "reason": payload["reason"],
             }
         )
+        if not write_res.written and write_res.error is not None:
+            payload["log_write_error"] = write_res.error
         return payload
     finally:
         lock.release()

@@ -28,6 +28,7 @@ import json
 import os
 import re
 import sqlite3
+import stat
 import time
 import uuid
 from pathlib import Path
@@ -557,6 +558,24 @@ def measure_pipeline_rss_mb(
     return round(total_kb / 1024.0, 2), per_proc
 
 
+@dataclasses.dataclass(frozen=True)
+class JsonlWriteResult:
+    """Structured outcome of a non-throwing ``RotatingJsonlWriter.try_append`` call."""
+
+    written: bool
+    bytes_written: int = 0
+    error_code: Optional[str] = None
+    error: Optional[str] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "written": self.written,
+            "bytes_written": self.bytes_written,
+            "error_code": self.error_code,
+            "error": self.error,
+        }
+
+
 class RotatingJsonlWriter:
     """Size-bounded rotating JSONL writer keeping total bytes strictly capped.
 
@@ -600,21 +619,49 @@ class RotatingJsonlWriter:
             self.segment_cap = max(256, self.max_total_bytes // (self.backup_count + 1))
             self.max_file_bytes = self.segment_cap
 
+    def _candidate_paths(self) -> List[str]:
+        return [self.path] + [
+            f"{self.path}.{i}" for i in range(1, self.backup_count + 1)
+        ]
+
+    @staticmethod
+    def _lstat_no_symlink(path: str) -> Optional[os.stat_result]:
+        if os.path.islink(path):
+            raise OSError(errno.ELOOP, os.strerror(errno.ELOOP), path)
+        try:
+            st = os.lstat(path)
+        except FileNotFoundError:
+            return None
+        if stat.S_ISLNK(st.st_mode):
+            raise OSError(errno.ELOOP, os.strerror(errno.ELOOP), path)
+        return st
+
+    def _assert_no_symlinks(self) -> None:
+        for candidate in self._candidate_paths():
+            self._lstat_no_symlink(candidate)
+
     def _rotate(self) -> None:
+        self._assert_no_symlinks()
         if self.backup_count == 0:
-            try:
-                os.unlink(self.path)
-            except OSError:
-                pass
+            active_st = self._lstat_no_symlink(self.path)
+            if active_st is not None:
+                try:
+                    os.unlink(self.path)
+                except OSError:
+                    pass
             return
 
         for idx in range(self.backup_count, 1, -1):
             src = f"{self.path}.{idx - 1}"
             dst = f"{self.path}.{idx}"
-            if os.path.exists(src):
+            self._lstat_no_symlink(dst)
+            src_st = self._lstat_no_symlink(src)
+            if src_st is not None:
                 os.replace(src, dst)
 
-        if os.path.exists(self.path):
+        self._lstat_no_symlink(f"{self.path}.1")
+        active_st = self._lstat_no_symlink(self.path)
+        if active_st is not None:
             os.replace(self.path, f"{self.path}.1")
 
     def _enforce_total_cap(self) -> None:
@@ -622,7 +669,8 @@ class RotatingJsonlWriter:
             if self.total_bytes() <= self.max_total_bytes:
                 return
             candidate = f"{self.path}.{idx}"
-            if os.path.exists(candidate):
+            cand_st = self._lstat_no_symlink(candidate)
+            if cand_st is not None:
                 try:
                     os.unlink(candidate)
                 except OSError:
@@ -630,6 +678,7 @@ class RotatingJsonlWriter:
 
     def append(self, record: Any) -> int:
         """Append one compact JSON record, rotating before exceeding the cap."""
+        self._assert_no_symlinks()
         abs_path = os.path.abspath(self.path)
         parent = os.path.dirname(abs_path)
         if parent:
@@ -639,17 +688,30 @@ class RotatingJsonlWriter:
             json.dumps(record, separators=(",", ":"), sort_keys=True) + "\n"
         ).encode("utf-8")
 
-        try:
-            current_size = os.path.getsize(self.path)
-        except OSError:
-            current_size = 0
+        active_st = self._lstat_no_symlink(self.path)
+        is_dir = active_st is not None and stat.S_ISDIR(active_st.st_mode)
+        current_size = 0 if (active_st is None or is_dir) else active_st.st_size
 
         if current_size > 0 and current_size + len(line) > self.segment_cap:
             self._rotate()
 
-        with open(self.path, "ab") as fh:
-            fh.write(line)
-            fh.flush()
+        if os.path.islink(self.path):
+            raise OSError(errno.ELOOP, os.strerror(errno.ELOOP), self.path)
+        flags = os.O_CREAT | os.O_APPEND | os.O_WRONLY
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        fd = os.open(self.path, flags, 0o644)
+        try:
+            with os.fdopen(fd, "ab") as fh:
+                fd = -1
+                fh.write(line)
+                fh.flush()
+        finally:
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
 
         if self.total_bytes() > self.max_total_bytes:
             self._enforce_total_cap()
@@ -658,17 +720,47 @@ class RotatingJsonlWriter:
 
     write = append
 
+    def try_append(self, record: Any) -> JsonlWriteResult:
+        """Attempt to append one JSONL record without raising ``OSError``."""
+        try:
+            written = self.append(record)
+        except OSError as exc:
+            target = exc.filename or self.path
+            if exc.errno == errno.ELOOP:
+                return JsonlWriteResult(
+                    written=False,
+                    bytes_written=0,
+                    error_code="UNSAFE_SYMLINK",
+                    error=f"UNSAFE_SYMLINK:{target}",
+                )
+            return JsonlWriteResult(
+                written=False,
+                bytes_written=0,
+                error_code=f"WRITE_ERROR:{exc.errno}",
+                error=f"WRITE_ERROR:{exc.errno}:{target}",
+            )
+        return JsonlWriteResult(
+            written=True,
+            bytes_written=written,
+            error_code=None,
+            error=None,
+        )
+
     def total_bytes(self) -> int:
         """Return aggregate bytes on disk across active file and rotated backups."""
         total = 0
-        paths = [self.path] + [
-            f"{self.path}.{i}" for i in range(1, self.backup_count + 1)
-        ]
-        for p in paths:
+        for p in self._candidate_paths():
+            if os.path.islink(p):
+                raise OSError(errno.ELOOP, os.strerror(errno.ELOOP), p)
             try:
-                total += os.path.getsize(p)
-            except OSError:
-                pass
+                st = os.lstat(p)
+            except OSError as exc:
+                if exc.errno == errno.ELOOP:
+                    raise
+                continue
+            if stat.S_ISLNK(st.st_mode):
+                raise OSError(errno.ELOOP, os.strerror(errno.ELOOP), p)
+            total += st.st_size
         return total
 
 
@@ -1003,6 +1095,7 @@ __all__ = [
     "DEFAULT_SQLITE_PRUNE_BATCH",
     "DEFAULT_SQLITE_RETENTION_S",
     "ENV_RUNTIME_ROOT",
+    "JsonlWriteResult",
     "LabInstanceLock",
     "LockContentionError",
     "LockResult",

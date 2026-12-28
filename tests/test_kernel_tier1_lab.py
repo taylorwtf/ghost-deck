@@ -675,6 +675,68 @@ class TestAuditProbeAndIsolation(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
 
+    def test_symlink_and_unwritable_history_path_handled_safely(self) -> None:
+        cfg_gz, modules, version, pstore = self._create_passing_proc_tree()
+        victim = self.tmpdir / "audit_history_victim.txt"
+        victim.write_text("AUDIT_VICTIM\n", encoding="utf-8")
+        sym_hist = self.tmpdir / "sym_audit_history.jsonl"
+        os.symlink(victim, sym_hist)
+
+        report_sym = audit_probe.run_audit(
+            env=self.env_on,
+            config_gz_path=cfg_gz,
+            modules_path=modules,
+            version_path=version,
+            pstore_dir=pstore,
+            history_path=sym_hist,
+        )
+        self.assertEqual(report_sym["status"], "STANDBY")
+        self.assertEqual(report_sym["reason"], kernel_tier1.REASON_UNSAFE_SYMLINK)
+        self.assertEqual(victim.read_text(encoding="utf-8"), "AUDIT_VICTIM\n")
+
+        # Unwritable history path (directory) records history_write_error and prints JSON on CLI
+        dir_hist = self.tmpdir / "dir_audit_history.jsonl"
+        dir_hist.mkdir()
+        report_err = audit_probe.run_audit(
+            env=self.env_on,
+            config_gz_path=cfg_gz,
+            modules_path=modules,
+            version_path=version,
+            pstore_dir=pstore,
+            history_path=dir_hist,
+        )
+        self.assertEqual(report_err["status"], "PASS")
+        self.assertIn("history_write_error", report_err)
+        self.assertTrue(report_err["history_write_error"].startswith("WRITE_ERROR:"))
+
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(REPO_ROOT / "deck" / "lab" / "kernel_tier1" / "audit_probe.py"),
+                "--config-gz",
+                str(cfg_gz),
+                "--modules",
+                str(modules),
+                "--version",
+                str(version),
+                "--pstore-dir",
+                str(pstore),
+                "--history",
+                str(dir_hist),
+                "--compact",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            env={**os.environ, **self.env_on},
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        parsed = json.loads(proc.stdout)
+        self.assertEqual(parsed["status"], "PASS")
+        self.assertIn("history_write_error", parsed)
+        self.assertTrue(parsed["history_write_error"].startswith("WRITE_ERROR:"))
+
     def test_build_manifest_malformed_or_missing_kernel_release_fails_closed(self) -> None:
         cfg_gz, modules, version, pstore = self._create_passing_proc_tree()
         cases = [
@@ -911,6 +973,63 @@ class TestPrimaMonitorProbe(unittest.TestCase):
         )
         self.assertEqual(report["status"], "STANDBY")
         self.assertEqual(report["reason"], kernel_tier1.REASON_UNSAFE_SYMLINK)
+
+    def test_symlink_and_unwritable_history_path_handled_safely(self) -> None:
+        victim = self.tmpdir / "prima_history_victim.txt"
+        victim.write_text("PRIMA_VICTIM\n", encoding="utf-8")
+        sym_hist = self.tmpdir / "sym_prima_history.jsonl"
+        os.symlink(victim, sym_hist)
+
+        report_sym = prima_monitor_probe.run_probe(
+            env=self.env_on,
+            execute=False,
+            con_mode_path=self.con_mode,
+            usb_state_path=self.usb_state,
+            usb_functions_path=self.usb_functions,
+            history_path=sym_hist,
+        )
+        self.assertEqual(report_sym["status"], "STANDBY")
+        self.assertEqual(report_sym["reason"], kernel_tier1.REASON_UNSAFE_SYMLINK)
+        self.assertEqual(victim.read_text(encoding="utf-8"), "PRIMA_VICTIM\n")
+
+        # Unwritable history path (directory) records history_write_error and prints JSON on CLI
+        dir_hist = self.tmpdir / "dir_prima_history.jsonl"
+        dir_hist.mkdir()
+        report_err = prima_monitor_probe.run_probe(
+            env=self.env_on,
+            execute=False,
+            con_mode_path=self.con_mode,
+            usb_state_path=self.usb_state,
+            usb_functions_path=self.usb_functions,
+            history_path=dir_hist,
+        )
+        self.assertEqual(report_err["status"], "STANDBY")
+        self.assertIn("history_write_error", report_err)
+        self.assertTrue(report_err["history_write_error"].startswith("WRITE_ERROR:"))
+
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(REPO_ROOT / "deck" / "lab" / "kernel_tier1" / "prima_monitor_probe.py"),
+                "--con-mode-path",
+                str(self.con_mode),
+                "--usb-state-path",
+                str(self.usb_state),
+                "--usb-functions-path",
+                str(self.usb_functions),
+                "--history",
+                str(dir_hist),
+                "--compact",
+            ],
+            capture_output=True,
+            text=True,
+            env={**os.environ, **self.env_on},
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        parsed = json.loads(proc.stdout)
+        self.assertIn("history_write_error", parsed)
+        self.assertTrue(parsed["history_write_error"].startswith("WRITE_ERROR:"))
 
     def test_wifi_ssh_transport_refusal_blocks_execute(self) -> None:
         ssh_env = dict(self.env_on)

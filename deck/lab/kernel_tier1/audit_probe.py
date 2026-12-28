@@ -436,7 +436,14 @@ def run_audit(
             resolved_expected_vermagic = EXPECTED_KERNEL_RELEASE
 
         # Check for unsafe symlinks first
-        for candidate in (config_gz_path, modules_path, version_path, pstore_dir, resolved_report):
+        for candidate in (
+            config_gz_path,
+            modules_path,
+            version_path,
+            pstore_dir,
+            resolved_report,
+            resolved_history,
+        ):
             if os.path.islink(os.fspath(candidate)):
                 return {
                     "timestamp_utc": timestamp,
@@ -562,7 +569,7 @@ def run_audit(
             max_total_bytes=max_history_bytes,
             backup_count=2,
         )
-        writer.append(
+        hist_res = writer.try_append(
             {
                 "timestamp_utc": timestamp,
                 "status": status,
@@ -577,6 +584,8 @@ def run_audit(
                 "failures": failures,
             }
         )
+        if not hist_res.written and hist_res.error is not None:
+            report["history_write_error"] = hist_res.error
         return report
     finally:
         lock.release()
