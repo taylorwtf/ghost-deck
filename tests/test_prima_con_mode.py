@@ -118,6 +118,120 @@ class TestDetectWirelessTcpAdb(unittest.TestCase):
         )
         self.assertIsNone(info)
 
+    def test_detects_android_11_service_adb_tls_port(self) -> None:
+        def runner(cmd: Sequence[str], timeout_s: float = 5.0) -> prima_con_mode.CommandResult:
+            if list(cmd) == ["getprop", "service.adb.tls.port"]:
+                return prima_con_mode.CommandResult(returncode=0, stdout="39421\n")
+            return prima_con_mode.CommandResult(returncode=1)
+
+        info = prima_con_mode.detect_wireless_tcp_adb({}, command_runner=runner)
+        self.assertEqual(
+            info,
+            {
+                "tcp_adb_detected": True,
+                "tcp_adb_source": "service.adb.tls.port",
+                "adb_tcp_port": 39421,
+            },
+        )
+
+    def test_detects_android_11_persist_adb_tls_server_enable(self) -> None:
+        for enabled_val in ("1\n", "true\n", "TRUE\n", " True \n"):
+            with self.subTest(enabled_val=enabled_val):
+                def runner(
+                    cmd: Sequence[str],
+                    timeout_s: float = 5.0,
+                    val: str = enabled_val,
+                ) -> prima_con_mode.CommandResult:
+                    if list(cmd) == ["getprop", "persist.adb.tls_server.enable"]:
+                        return prima_con_mode.CommandResult(returncode=0, stdout=val)
+                    return prima_con_mode.CommandResult(returncode=1)
+
+                info = prima_con_mode.detect_wireless_tcp_adb({}, command_runner=runner)
+                self.assertEqual(
+                    info,
+                    {
+                        "tcp_adb_detected": True,
+                        "tcp_adb_source": "persist.adb.tls_server.enable",
+                        "adb_tls_enabled": True,
+                    },
+                )
+
+    def test_ignores_disabled_malformed_or_failed_tls_properties(self) -> None:
+        inactive_cases = [
+            ("service.adb.tls.port", "0\n", 0, False),
+            ("service.adb.tls.port", "-1\n", 0, False),
+            ("service.adb.tls.port", "", 0, False),
+            ("service.adb.tls.port", "not-a-port\n", 0, False),
+            ("service.adb.tls.port", "39421\n", 1, False),
+            ("service.adb.tls.port", "39421\n", 0, True),
+            ("persist.adb.tls_server.enable", "0\n", 0, False),
+            ("persist.adb.tls_server.enable", "false\n", 0, False),
+            ("persist.adb.tls_server.enable", "FALSE\n", 0, False),
+            ("persist.adb.tls_server.enable", "", 0, False),
+            ("persist.adb.tls_server.enable", "malformed\n", 0, False),
+            ("persist.adb.tls_server.enable", "1\n", 1, False),
+            ("persist.adb.tls_server.enable", "1\n", 0, True),
+        ]
+        for prop, stdout, rc, timed_out in inactive_cases:
+            with self.subTest(prop=prop, stdout=stdout, rc=rc, timed_out=timed_out):
+                def runner(
+                    cmd: Sequence[str],
+                    timeout_s: float = 5.0,
+                    target_prop: str = prop,
+                    out: str = stdout,
+                    code: int = rc,
+                    to: bool = timed_out,
+                ) -> prima_con_mode.CommandResult:
+                    if list(cmd) == ["getprop", target_prop]:
+                        return prima_con_mode.CommandResult(
+                            returncode=code,
+                            stdout=out,
+                            timed_out=to,
+                        )
+                    return prima_con_mode.CommandResult(returncode=1)
+
+                self.assertIsNone(
+                    prima_con_mode.detect_wireless_tcp_adb({}, command_runner=runner)
+                )
+
+    def test_check_transport_safety_refuses_tls_wireless_adb_even_when_usb_configured(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmpdir = Path(tmp)
+            usb_state = tmpdir / "state"
+            usb_functions = tmpdir / "functions"
+            usb_state.write_text("CONFIGURED\n", encoding="utf-8")
+            usb_functions.write_text("mtp,adb\n", encoding="utf-8")
+
+            cases = [
+                ("service.adb.tls.port", "39421\n", {"adb_tcp_port": 39421}),
+                ("persist.adb.tls_server.enable", "1\n", {"adb_tls_enabled": True}),
+            ]
+            for prop, val, expected_extra in cases:
+                with self.subTest(prop=prop, val=val):
+                    def runner(
+                        cmd: Sequence[str],
+                        timeout_s: float = 5.0,
+                        target_prop: str = prop,
+                        out: str = val,
+                    ) -> prima_con_mode.CommandResult:
+                        if list(cmd) == ["getprop", target_prop]:
+                            return prima_con_mode.CommandResult(returncode=0, stdout=out)
+                        return prima_con_mode.CommandResult(returncode=1)
+
+                    res = prima_con_mode.check_transport_safety(
+                        env={},
+                        usb_state_path=usb_state,
+                        usb_functions_path=usb_functions,
+                        command_runner=runner,
+                    )
+                    self.assertFalse(res["safe"])
+                    self.assertFalse(res["usb_adb_verified"])
+                    self.assertEqual(res["reason"], prima_con_mode.REASON_WIFI_TRANSPORT_REFUSED)
+                    self.assertTrue(res.get("tcp_adb_detected"))
+                    self.assertEqual(res.get("tcp_adb_source"), prop)
+                    for key, expected in expected_extra.items():
+                        self.assertEqual(res.get(key), expected)
+
 
 class TestParseAdbDevices(unittest.TestCase):
     def test_parse_adb_usb_and_online_devices_filters_wireless_and_non_online(self) -> None:

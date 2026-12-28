@@ -30,7 +30,11 @@ if __package__ in (None, ""):
         str(Path(__file__).resolve().parent.parent.parent.parent),
     )
 
-from deck.lab.rfmap import DEFAULT_OUT_DIR
+from deck.lab.rfmap import (
+    DEFAULT_OUT_DIR,
+    REASON_LOCK_CONTENDED,
+    STATE_STANDBY,
+)
 from deck.lab.rfmap.floorplan import (
     APAnchor,
     DEFAULT_CEILING_Z_M,
@@ -53,7 +57,7 @@ from deck.lab.rfmap.model import (
     new_baseline_epoch,
     recompute_bssid_profile,
 )
-from deck.lab.runtime import load_jsonl, utc_iso
+from deck.lab.runtime import LabInstanceLock, load_jsonl, utc_iso
 
 
 def parse_xyz(raw: str) -> Tuple[float, float, float]:
@@ -141,6 +145,28 @@ def collect_live_wpa_frames(
     return frames
 
 
+def _lock_standby_result(
+    *,
+    lock_res: Any,
+    lock_path: Path,
+    mode: str,
+    calibration_path: Path,
+    room_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Build a STANDBY payload when calibration lock acquisition fails."""
+    result: Dict[str, Any] = {
+        "status": STATE_STANDBY,
+        "reason": lock_res.reason or REASON_LOCK_CONTENDED,
+        "owner_pid": lock_res.owner_pid,
+        "lock_path": str(lock_path),
+        "mode": mode,
+        "calibration_path": str(calibration_path),
+    }
+    if mode == "room" and room_id is not None:
+        result["room_id"] = room_id
+    return result
+
+
 def run_calibration(
     *,
     mode: str,
@@ -151,6 +177,8 @@ def run_calibration(
     tablet_anchor: Optional[Tuple[float, float, float]] = None,
     ap_anchors: Optional[Sequence[APAnchor]] = None,
     min_samples: int = DEFAULT_MIN_CALIBRATION_SAMPLES,
+    acquire_lock: bool = True,
+    lock_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Update and atomically save ``room_calibration.json`` from measured frames."""
     if isinstance(min_samples, bool) or int(min_samples) < DEFAULT_MIN_CALIBRATION_SAMPLES:
@@ -158,116 +186,131 @@ def run_calibration(
             f"min_samples must be >= {DEFAULT_MIN_CALIBRATION_SAMPLES}, got {min_samples!r}"
         )
     min_samples = int(min_samples)
+    if mode not in ("quiet", "room"):
+        raise ValueError(f"Unsupported calibration mode: {mode!r}")
+    if mode == "room" and (not room_id or room_id not in ROOM_IDS):
+        raise ValueError(
+            f"Invalid room_id {room_id!r}; expected one of {ROOM_IDS}"
+        )
 
-    store = RoomCalibrationStore(calibration_path)
-    existing = store.load()
-
-    if existing is not None and isinstance(existing.get("floorplan"), Mapping):
-        fp = FloorplanConfig.from_dict(existing["floorplan"])
-    else:
-        fp = FloorplanConfig.default()
-
-    # Apply explicit geometry overrides if supplied
-    eff_z = float(ceiling_z_m) if ceiling_z_m is not None else fp.ceiling_z_m
-    eff_tablet = (
-        tablet_anchor
-        if tablet_anchor is not None
-        else (fp.tablet_anchor.x, fp.tablet_anchor.y, fp.tablet_anchor.z)
-    )
-    merged_aps = dict(fp.ap_anchors)
-    for ap in ap_anchors or ():
-        merged_aps[ap.bssid] = ap
-
-    fp = FloorplanConfig.default(
-        ceiling_z_m=eff_z,
-        units_per_meter=fp.units_per_meter,
-        tablet_anchor=eff_tablet,
-        ap_anchors=merged_aps,
-    )
-
-    data = existing if existing is not None else store.load_or_init(floorplan=fp)
-    data["floorplan"] = fp.to_dict()
-
-    if mode == "quiet":
-        baseline = build_quiet_baseline(frames, min_samples=min_samples)
-        if not baseline:
-            return {
-                "status": "STANDBY",
-                "reason": "INSUFFICIENT_QUIET_SAMPLES",
-                "calibration_path": str(calibration_path),
-                "bssids_recorded": 0,
-            }
-        new_epoch = new_baseline_epoch()
-        data["quiet_baseline"] = baseline
-        data["quiet_baseline_epoch"] = new_epoch
-        recomputed_rooms: List[str] = []
-        invalidated_rooms: List[str] = []
-        rooms_dict = data.get("rooms")
-        if isinstance(rooms_dict, dict):
-            for rid, profile in rooms_dict.items():
-                if not isinstance(profile, dict):
-                    continue
-                was_calibrated = profile.get("calibrated") is True
-                bssid_profs = profile.get("bssid_profiles")
-                if isinstance(bssid_profs, dict):
-                    recomputed_profs: Dict[str, Dict[str, Any]] = {}
-                    for b, p in bssid_profs.items():
-                        if b not in baseline or not isinstance(p, Mapping):
-                            continue
-                        updated_p = recompute_bssid_profile(p, baseline[b])
-                        if updated_p is not None:
-                            recomputed_profs[b] = updated_p
-                    profile["bssid_profiles"] = recomputed_profs
-                    remaining_counts = [
-                        int(p["sample_count"])
-                        for p in recomputed_profs.values()
-                        if isinstance(p, Mapping)
-                        and not isinstance(p.get("sample_count"), bool)
-                        and isinstance(p.get("sample_count"), (int, float))
-                        and math.isfinite(float(p["sample_count"]))
-                    ]
-                    if remaining_counts:
-                        profile["sample_count"] = max(remaining_counts)
-                    elif not recomputed_profs:
-                        profile["sample_count"] = 0
-                else:
-                    recomputed_profs = {}
-                    profile["bssid_profiles"] = {}
-                    profile["sample_count"] = 0
-
-                if (
-                    recomputed_profs
-                    and was_calibrated
-                    and is_room_calibrated(
-                        profile, baseline, min_samples=min_samples
-                    )
-                ):
-                    profile["baseline_epoch"] = new_epoch
-                    profile["calibrated"] = True
-                    recomputed_rooms.append(rid)
-                else:
-                    profile["calibrated"] = False
-                    if was_calibrated:
-                        invalidated_rooms.append(rid)
-        recomputed_rooms.sort()
-        invalidated_rooms.sort()
-        store.save(data)
-        return {
-            "status": "OK",
-            "mode": "quiet",
-            "calibration_path": str(calibration_path),
-            "bssids_recorded": len(baseline),
-            "quiet_baseline_epoch": new_epoch,
-            "recomputed_rooms": recomputed_rooms,
-            "invalidated_rooms": invalidated_rooms,
-            "updated_utc": data["updated_utc"],
-        }
-
-    if mode == "room":
-        if not room_id or room_id not in ROOM_IDS:
-            raise ValueError(
-                f"Invalid room_id {room_id!r}; expected one of {ROOM_IDS}"
+    store = RoomCalibrationStore(calibration_path, lock_path=lock_path)
+    lock: Optional[LabInstanceLock] = None
+    if acquire_lock:
+        lock = LabInstanceLock(store.lock_path)
+        lock_res = lock.try_acquire()
+        if not lock_res.acquired:
+            return _lock_standby_result(
+                lock_res=lock_res,
+                lock_path=store.lock_path,
+                mode=mode,
+                calibration_path=calibration_path,
+                room_id=room_id,
             )
+
+    try:
+        existing = store.load()
+
+        if existing is not None and isinstance(existing.get("floorplan"), Mapping):
+            fp = FloorplanConfig.from_dict(existing["floorplan"])
+        else:
+            fp = FloorplanConfig.default()
+
+        # Apply explicit geometry overrides if supplied
+        eff_z = float(ceiling_z_m) if ceiling_z_m is not None else fp.ceiling_z_m
+        eff_tablet = (
+            tablet_anchor
+            if tablet_anchor is not None
+            else (fp.tablet_anchor.x, fp.tablet_anchor.y, fp.tablet_anchor.z)
+        )
+        merged_aps = dict(fp.ap_anchors)
+        for ap in ap_anchors or ():
+            merged_aps[ap.bssid] = ap
+
+        fp = FloorplanConfig.default(
+            ceiling_z_m=eff_z,
+            units_per_meter=fp.units_per_meter,
+            tablet_anchor=eff_tablet,
+            ap_anchors=merged_aps,
+        )
+
+        data = existing if existing is not None else store.load_or_init(floorplan=fp)
+        data["floorplan"] = fp.to_dict()
+
+        if mode == "quiet":
+            baseline = build_quiet_baseline(frames, min_samples=min_samples)
+            if not baseline:
+                return {
+                    "status": "STANDBY",
+                    "reason": "INSUFFICIENT_QUIET_SAMPLES",
+                    "calibration_path": str(calibration_path),
+                    "bssids_recorded": 0,
+                }
+            new_epoch = new_baseline_epoch()
+            data["quiet_baseline"] = baseline
+            data["quiet_baseline_epoch"] = new_epoch
+            recomputed_rooms: List[str] = []
+            invalidated_rooms: List[str] = []
+            rooms_dict = data.get("rooms")
+            if isinstance(rooms_dict, dict):
+                for rid, profile in rooms_dict.items():
+                    if not isinstance(profile, dict):
+                        continue
+                    was_calibrated = profile.get("calibrated") is True
+                    bssid_profs = profile.get("bssid_profiles")
+                    if isinstance(bssid_profs, dict):
+                        recomputed_profs: Dict[str, Dict[str, Any]] = {}
+                        for b, p in bssid_profs.items():
+                            if b not in baseline or not isinstance(p, Mapping):
+                                continue
+                            updated_p = recompute_bssid_profile(p, baseline[b])
+                            if updated_p is not None:
+                                recomputed_profs[b] = updated_p
+                        profile["bssid_profiles"] = recomputed_profs
+                        remaining_counts = [
+                            int(p["sample_count"])
+                            for p in recomputed_profs.values()
+                            if isinstance(p, Mapping)
+                            and not isinstance(p.get("sample_count"), bool)
+                            and isinstance(p.get("sample_count"), (int, float))
+                            and math.isfinite(float(p["sample_count"]))
+                        ]
+                        if remaining_counts:
+                            profile["sample_count"] = max(remaining_counts)
+                        elif not recomputed_profs:
+                            profile["sample_count"] = 0
+                    else:
+                        recomputed_profs = {}
+                        profile["bssid_profiles"] = {}
+                        profile["sample_count"] = 0
+
+                    if (
+                        recomputed_profs
+                        and was_calibrated
+                        and is_room_calibrated(
+                            profile, baseline, min_samples=min_samples
+                        )
+                    ):
+                        profile["baseline_epoch"] = new_epoch
+                        profile["calibrated"] = True
+                        recomputed_rooms.append(rid)
+                    else:
+                        profile["calibrated"] = False
+                        if was_calibrated:
+                            invalidated_rooms.append(rid)
+            recomputed_rooms.sort()
+            invalidated_rooms.sort()
+            store.save(data)
+            return {
+                "status": "OK",
+                "mode": "quiet",
+                "calibration_path": str(calibration_path),
+                "bssids_recorded": len(baseline),
+                "quiet_baseline_epoch": new_epoch,
+                "recomputed_rooms": recomputed_rooms,
+                "invalidated_rooms": invalidated_rooms,
+                "updated_utc": data["updated_utc"],
+            }
+
         quiet = data.get("quiet_baseline")
         if not isinstance(quiet, Mapping) or not quiet:
             return {
@@ -310,8 +353,9 @@ def run_calibration(
             "sample_count": profile["sample_count"],
             "updated_utc": data["updated_utc"],
         }
-
-    raise ValueError(f"Unsupported calibration mode: {mode!r}")
+    finally:
+        if lock is not None:
+            lock.release()
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -408,30 +452,55 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         )
 
     cal_path = args.out_dir / "room_calibration.json"
-    if args.input_file is not None:
-        frames = load_frames_from_file(args.input_file)
-    else:
-        frames = collect_live_wpa_frames(
-            samples=args.samples,
-            interval_s=args.interval_s,
-            sock_path=args.wpa_sock,
-            min_scan_interval_s=args.min_scan_interval_s,
-            scan_settle_s=args.scan_settle_s,
-        )
-
     tablet_xyz = parse_xyz(args.tablet_anchor) if args.tablet_anchor else None
     ap_list = [parse_ap_anchor_spec(spec) for spec in args.ap_anchor]
 
-    result = run_calibration(
-        mode=args.mode,
-        calibration_path=cal_path,
-        frames=frames,
-        room_id=args.room_id,
-        ceiling_z_m=args.ceiling_z,
-        tablet_anchor=tablet_xyz,
-        ap_anchors=ap_list,
-        min_samples=args.min_samples,
-    )
+    lock_path = RoomCalibrationStore(cal_path).lock_path
+    lock = LabInstanceLock(lock_path)
+    lock_res = lock.try_acquire()
+    if not lock_res.acquired:
+        result = _lock_standby_result(
+            lock_res=lock_res,
+            lock_path=lock_path,
+            mode=args.mode,
+            calibration_path=cal_path,
+            room_id=args.room_id,
+        )
+        if args.json:
+            print(json.dumps(result, indent=2, sort_keys=True))
+        else:
+            print(
+                f"[RFMAP CALIBRATE] status={result['status']} "
+                f"reason={result['reason']} mode={args.mode} path={cal_path}"
+            )
+        return 1
+
+    try:
+        if args.input_file is not None:
+            frames = load_frames_from_file(args.input_file)
+        else:
+            frames = collect_live_wpa_frames(
+                samples=args.samples,
+                interval_s=args.interval_s,
+                sock_path=args.wpa_sock,
+                min_scan_interval_s=args.min_scan_interval_s,
+                scan_settle_s=args.scan_settle_s,
+            )
+
+        result = run_calibration(
+            mode=args.mode,
+            calibration_path=cal_path,
+            frames=frames,
+            room_id=args.room_id,
+            ceiling_z_m=args.ceiling_z,
+            tablet_anchor=tablet_xyz,
+            ap_anchors=ap_list,
+            min_samples=args.min_samples,
+            acquire_lock=False,
+            lock_path=lock_path,
+        )
+    finally:
+        lock.release()
     if args.json:
         print(json.dumps(result, indent=2, sort_keys=True))
     else:

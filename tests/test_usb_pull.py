@@ -1076,6 +1076,317 @@ class TestUsbPull(unittest.TestCase):
         self.assertFalse(os.path.exists(hidden_orphan))
         self.assertEqual(os.listdir(self.out_dir), ["fresh.pcap"])
 
+    def test_state_writers_sign_evicted_with_domain_separated_hmac_and_census_compat(self):
+        import census
+
+        usb_pull.CAP = 100 * 1024
+        self.remote_files["a_old.pcap"] = _make_valid_pcap(80 * 1024, b"1")
+        self.remote_files["b_new.pcap"] = _make_valid_pcap(80 * 1024, b"2")
+        self.assertEqual(usb_pull.sync(), 2)
+
+        with open(self.state_file, "r", encoding="utf-8") as fh:
+            raw_text = fh.read()
+        self.assertNotIn(self.test_token, raw_text)
+        st = json.loads(raw_text)
+        self.assertEqual(st["status"], "ok")
+        self.assertEqual(st["pulled"], 2)
+        self.assertEqual(st["files"], 1)
+        self.assertEqual(st["errors"], 0)
+        self.assertEqual(st["evicted"], ["a_old.pcap"])
+        self.assertEqual(st["eviction_sig_version"], usb_pull.EVICTION_SIG_VERSION)
+        expected_sig = usb_pull.compute_eviction_signature(
+            self.test_token, st["evicted"]
+        )
+        self.assertEqual(st["eviction_sig"], expected_sig)
+
+        # deck/census.py continues to parse signed usb_pull_state.json without regression
+        census_res = census.read_usb_pull_state(state_path=self.state_file)
+        self.assertTrue(census_res["present"])
+        self.assertIsNone(census_res["error"])
+        self.assertEqual(census_res["status"], "ok")
+        self.assertEqual(census_res["pulled"], 2)
+        self.assertEqual(census_res["files"], 1)
+
+        # _update_state_channel_down preserves evicted and signs it
+        self.server_enabled = False
+        self.assertEqual(usb_pull.sync(), "channel_down")
+        with open(self.state_file, "r", encoding="utf-8") as fh:
+            st_down = json.load(fh)
+        self.assertEqual(st_down["status"], "channel_down")
+        self.assertEqual(st_down["evicted"], ["a_old.pcap"])
+        self.assertEqual(st_down["eviction_sig_version"], usb_pull.EVICTION_SIG_VERSION)
+        self.assertEqual(st_down["eviction_sig"], expected_sig)
+
+        # _update_state_auth_unconfigured signs when a token is provided
+        usb_pull._update_state_auth_unconfigured(
+            state_path=self.state_file, out_dir=self.out_dir, token=self.test_token
+        )
+        with open(self.state_file, "r", encoding="utf-8") as fh:
+            st_auth = json.load(fh)
+        self.assertEqual(st_auth["status"], "auth_unconfigured")
+        self.assertEqual(st_auth["evicted"], ["a_old.pcap"])
+        self.assertEqual(st_auth["eviction_sig"], expected_sig)
+
+    def test_auth_unconfigured_without_token_never_fabricates_signature(self):
+        os.environ.pop("USB_PULL_TOKEN", None)
+        usb_pull.TOKEN_FILE = os.path.join(self.tmpdir, "no_such_token")
+        # Fresh state with no token must omit eviction_sig (ZERO-MOCK)
+        usb_pull._update_state_auth_unconfigured(
+            state_path=self.state_file, out_dir=self.out_dir
+        )
+        with open(self.state_file, "r", encoding="utf-8") as fh:
+            st = json.load(fh)
+        self.assertEqual(st["status"], "auth_unconfigured")
+        self.assertEqual(st["evicted"], [])
+        self.assertNotIn("eviction_sig", st)
+        self.assertNotIn("eviction_sig_version", st)
+
+    def test_channel_down_and_auth_unconfigured_refuse_to_sign_forged_or_stripped_evictions(self):
+        forged_sig = "0" * 64
+        forged_state = {
+            "ts": "2026-01-01T00:00:00+0000",
+            "status": "ok",
+            "pulled": 0,
+            "files": 0,
+            "evicted": ["victim.dlf"],
+            "eviction_sig_version": usb_pull.EVICTION_SIG_VERSION,
+            "eviction_sig": forged_sig,
+        }
+        with open(self.state_file, "w", encoding="utf-8") as fh:
+            json.dump(forged_state, fh)
+
+        valid_sig = usb_pull.compute_eviction_signature(
+            self.test_token, ["victim.dlf"]
+        )
+        self.assertNotEqual(forged_sig, valid_sig)
+
+        # Direct _update_state_channel_down must not mint a valid signature
+        with self.assertLogs("usb_pull", level="WARNING") as cm:
+            usb_pull._update_state_channel_down(
+                state_path=self.state_file, out_dir=self.out_dir, token=self.test_token
+            )
+        self.assertTrue(
+            any("failed verification during channel_down" in m for m in cm.output),
+            cm.output,
+        )
+        with open(self.state_file, "r", encoding="utf-8") as fh:
+            st_down = json.load(fh)
+        self.assertEqual(st_down["status"], "channel_down")
+        self.assertEqual(st_down["evicted"], ["victim.dlf"])
+        self.assertEqual(st_down["eviction_sig"], forged_sig)
+        self.assertNotEqual(st_down["eviction_sig"], valid_sig)
+        self.assertTrue(st_down["eviction_sig_tampered"])
+        self.assertEqual(st_down["eviction_sig_error"], "eviction_sig_mismatch")
+
+        # sync() during channel_down must also refuse to launder the forged signature
+        self.server_enabled = False
+        with self.assertLogs("usb_pull", level="WARNING"):
+            self.assertEqual(usb_pull.sync(), "channel_down")
+        with open(self.state_file, "r", encoding="utf-8") as fh:
+            st_sync_down = json.load(fh)
+        self.assertEqual(st_sync_down["eviction_sig"], forged_sig)
+        self.assertNotEqual(st_sync_down["eviction_sig"], valid_sig)
+        self.assertTrue(st_sync_down["eviction_sig_tampered"])
+
+        # _update_state_auth_unconfigured with a token must not mint a valid signature
+        with self.assertLogs("usb_pull", level="WARNING"):
+            usb_pull._update_state_auth_unconfigured(
+                state_path=self.state_file, out_dir=self.out_dir, token=self.test_token
+            )
+        with open(self.state_file, "r", encoding="utf-8") as fh:
+            st_auth = json.load(fh)
+        self.assertEqual(st_auth["status"], "auth_unconfigured")
+        self.assertEqual(st_auth["evicted"], ["victim.dlf"])
+        self.assertEqual(st_auth["eviction_sig"], forged_sig)
+        self.assertNotEqual(st_auth["eviction_sig"], valid_sig)
+        self.assertTrue(st_auth["eviction_sig_tampered"])
+
+        # Stripped signature case: no eviction_sig / eviction_sig_version in prior state
+        stripped_state = {
+            "ts": "2026-01-01T00:00:00+0000",
+            "status": "ok",
+            "pulled": 0,
+            "files": 0,
+            "evicted": ["victim.dlf"],
+        }
+        with open(self.state_file, "w", encoding="utf-8") as fh:
+            json.dump(stripped_state, fh)
+
+        with self.assertLogs("usb_pull", level="WARNING"):
+            usb_pull._update_state_channel_down(
+                state_path=self.state_file, out_dir=self.out_dir, token=self.test_token
+            )
+        with open(self.state_file, "r", encoding="utf-8") as fh:
+            st_stripped = json.load(fh)
+        self.assertEqual(st_stripped["evicted"], ["victim.dlf"])
+        self.assertNotIn("eviction_sig", st_stripped)
+        self.assertNotIn("eviction_sig_version", st_stripped)
+        self.assertTrue(st_stripped["eviction_sig_tampered"])
+        self.assertEqual(
+            st_stripped["eviction_sig_error"], "invalid_eviction_sig_version"
+        )
+
+        # auth_unconfigured without token still detects stripped signature and never signs
+        os.environ.pop("USB_PULL_TOKEN", None)
+        with self.assertLogs("usb_pull", level="WARNING"):
+            usb_pull._update_state_auth_unconfigured(
+                state_path=self.state_file, out_dir=self.out_dir
+            )
+        with open(self.state_file, "r", encoding="utf-8") as fh:
+            st_stripped_auth = json.load(fh)
+        self.assertEqual(st_stripped_auth["evicted"], ["victim.dlf"])
+        self.assertNotIn("eviction_sig", st_stripped_auth)
+        self.assertNotIn("eviction_sig_version", st_stripped_auth)
+        self.assertTrue(st_stripped_auth["eviction_sig_tampered"])
+
+    def test_sync_and_update_state_ok_refuse_to_sign_tampered_evictions_and_exclude_from_evicted_set(self):
+        # Tampered state claims victim.dlf was evicted, with forged signature
+        forged_sig = "a" * 64
+        with open(self.state_file, "w", encoding="utf-8") as fh:
+            json.dump(
+                {
+                    "ts": "2026-01-01T00:00:00+0000",
+                    "status": "ok",
+                    "pulled": 1,
+                    "files": 0,
+                    "evicted": ["victim.dlf"],
+                    "eviction_sig_version": usb_pull.EVICTION_SIG_VERSION,
+                    "eviction_sig": forged_sig,
+                },
+                fh,
+            )
+
+        # Untrusted entries must be excluded from _load_evicted / evicted_set
+        with self.assertLogs("usb_pull", level="WARNING"):
+            self.assertEqual(
+                usb_pull._load_evicted(
+                    state_path=self.state_file, token=self.test_token
+                ),
+                [],
+            )
+
+        # Because victim.dlf is excluded from evicted_set, sync() will pull it if listed,
+        # while refusing to sign the tampered prior state.
+        self.remote_files["victim.dlf"] = _make_valid_dlf(128, b"V")
+        with self.assertLogs("usb_pull", level="WARNING") as cm:
+            got = usb_pull.sync()
+        self.assertEqual(got, 1)
+        self.assertTrue(os.path.exists(os.path.join(self.out_dir, "victim.dlf")))
+        self.assertTrue(
+            any("refusing to sign" in m for m in cm.output),
+            cm.output,
+        )
+
+        with open(self.state_file, "r", encoding="utf-8") as fh:
+            st = json.load(fh)
+        self.assertEqual(st["status"], "degraded")
+        self.assertEqual(st["evicted"], ["victim.dlf"])
+        self.assertEqual(st["eviction_sig"], forged_sig)
+        self.assertNotEqual(
+            st["eviction_sig"],
+            usb_pull.compute_eviction_signature(self.test_token, ["victim.dlf"]),
+        )
+        self.assertTrue(st["eviction_sig_tampered"])
+        self.assertEqual(st["eviction_sig_error"], "eviction_sig_mismatch")
+
+        # Stripped signature on _update_state_ok also refuses to sign
+        with open(self.state_file, "w", encoding="utf-8") as fh:
+            json.dump(
+                {
+                    "ts": "2026-01-01T00:00:00+0000",
+                    "status": "ok",
+                    "pulled": 0,
+                    "files": 0,
+                    "evicted": ["unsigned.dlf"],
+                },
+                fh,
+            )
+        with self.assertLogs("usb_pull", level="WARNING"):
+            usb_pull._update_state_ok(
+                pulled=0,
+                newly_evicted=[],
+                state_path=self.state_file,
+                out_dir=self.out_dir,
+                token=self.test_token,
+            )
+        with open(self.state_file, "r", encoding="utf-8") as fh:
+            st_stripped = json.load(fh)
+        self.assertEqual(st_stripped["status"], "degraded")
+        self.assertEqual(st_stripped["evicted"], ["unsigned.dlf"])
+        self.assertNotIn("eviction_sig", st_stripped)
+        self.assertNotIn("eviction_sig_version", st_stripped)
+        self.assertTrue(st_stripped["eviction_sig_tampered"])
+
+    def test_concurrent_tampering_between_load_evicted_and_update_state_ok_is_caught_atomically(self):
+        # Seed a valid signed state first
+        usb_pull.CAP = 100 * 1024
+        self.remote_files["a_old.pcap"] = _make_valid_pcap(80 * 1024, b"1")
+        self.remote_files["b_new.pcap"] = _make_valid_pcap(80 * 1024, b"2")
+        self.assertEqual(usb_pull.sync(), 2)
+
+        # Now add a third file; tamper with usb_pull_state.json mid-sync during _download_file
+        # (after _load_evicted has already validated the prior state).
+        self.remote_files["c_third.pcap"] = _make_valid_pcap(80 * 1024, b"3")
+        orig_download = usb_pull._download_file
+        forged_sig = "f" * 64
+
+        def tamper_mid_sync(fname, tmp_path, tok, max_bytes, base=None):
+            written = orig_download(fname, tmp_path, tok, max_bytes, base=base)
+            with open(self.state_file, "w", encoding="utf-8") as fh:
+                json.dump(
+                    {
+                        "ts": "2026-01-01T00:00:00+0000",
+                        "status": "ok",
+                        "pulled": 2,
+                        "files": 1,
+                        "evicted": ["a_old.pcap", "injected_victim.pcap"],
+                        "eviction_sig_version": usb_pull.EVICTION_SIG_VERSION,
+                        "eviction_sig": forged_sig,
+                    },
+                    fh,
+                )
+            return written
+
+        with mock.patch(
+            "usb_pull._download_file", side_effect=tamper_mid_sync
+        ), self.assertLogs("usb_pull", level="WARNING") as cm:
+            got = usb_pull.sync()
+
+        self.assertEqual(got, 1)
+        self.assertTrue(any("refusing to sign" in m for m in cm.output), cm.output)
+        with open(self.state_file, "r", encoding="utf-8") as fh:
+            st = json.load(fh)
+        self.assertEqual(st["status"], "degraded")
+        self.assertEqual(st["evicted"], ["a_old.pcap", "injected_victim.pcap"])
+        self.assertEqual(st["eviction_sig"], forged_sig)
+        self.assertNotEqual(
+            st["eviction_sig"],
+            usb_pull.compute_eviction_signature(self.test_token, st["evicted"]),
+        )
+        self.assertTrue(st["eviction_sig_tampered"])
+        self.assertEqual(st["eviction_sig_error"], "eviction_sig_mismatch")
+
+    def test_empty_or_absent_evicted_baseline_initializes_cleanly_on_first_eviction(self):
+        # Unsigned prior state with empty evicted list is a valid baseline
+        with open(self.state_file, "w", encoding="utf-8") as fh:
+            json.dump({"status": "ok", "pulled": 0, "files": 0, "evicted": []}, fh)
+
+        usb_pull.CAP = 100 * 1024
+        self.remote_files["first_old.pcap"] = _make_valid_pcap(80 * 1024, b"1")
+        self.remote_files["second_new.pcap"] = _make_valid_pcap(80 * 1024, b"2")
+        self.assertEqual(usb_pull.sync(), 2)
+
+        with open(self.state_file, "r", encoding="utf-8") as fh:
+            st = json.load(fh)
+        self.assertEqual(st["status"], "ok")
+        self.assertEqual(st["evicted"], ["first_old.pcap"])
+        self.assertNotIn("eviction_sig_tampered", st)
+        self.assertEqual(st["eviction_sig_version"], usb_pull.EVICTION_SIG_VERSION)
+        self.assertEqual(
+            st["eviction_sig"],
+            usb_pull.compute_eviction_signature(self.test_token, ["first_old.pcap"]),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
