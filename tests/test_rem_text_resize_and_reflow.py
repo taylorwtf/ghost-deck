@@ -126,6 +126,32 @@ class TestRemTypographyStaticAudit(unittest.TestCase):
         self.assertIsNotNone(fk_sw)
         self.assertIn("flex:0 0 auto", fk_sw.group(0))
 
+    def test_presence_now_chip_wrapping_rules(self):
+        css = self._read_index_style()
+        chip_rule = re.search(r"#presNow \.chip\{([^}]*)\}", css)
+        self.assertIsNotNone(chip_rule, "Expected #presNow .chip CSS rule in deck/index.html")
+        body = chip_rule.group(1)
+        for prop in (
+            "display:inline-block",
+            "max-width:100%",
+            "box-sizing:border-box",
+            "white-space:normal",
+            "word-wrap:break-word",
+            "overflow-wrap:break-word",
+            "word-break:break-word",
+            "vertical-align:top",
+            "padding:5px 11px",
+            "margin:0 8px 8px 0",
+            "font-size:0.6875rem",
+        ):
+            self.assertIn(prop, body)
+        # Chrome 56-safe properties only
+        self.assertIsNone(re.search(r"(?:^|;)\s*(?:row-|column-)?gap\s*:", body))
+        self.assertIsNone(re.search(r"display\s*:\s*(?:inline-)?grid", body))
+        self.assertIsNone(re.search(r"(?:^|;)\s*(?:inset|aspect-ratio)\s*:", body))
+        self.assertIsNone(re.search(r"\b(?:min|max|clamp)\(", body))
+        self.assertNotIn(":focus-visible", css)
+
     def test_hud_narr_and_alrbox_wrapping_rules(self):
         css = self._read_index_style()
 
@@ -633,6 +659,178 @@ class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
                         self.assertLessEqual(item["right"], 320.5, f"Legend item overflowed 320px at {root_px}: {item}")
         finally:
             ctx.close()
+
+    def test_presence_now_chips_wrap_without_overflow_and_open_drawer(self):
+        long_ssid = "UltraLongUnbrokenEnterpriseWirelessSSIDName_01_5GHz_Secure"
+        short_ssid = "Studio_5G"
+        long_key = "w:aa:bb:cc:dd:ee:91"
+        short_key = "w:aa:bb:cc:dd:ee:92"
+        viewports = (
+            (320, 568),
+            (360, 640),
+            (600, 960),
+        )
+        for vw, vh in viewports:
+            ctx, page = self._open_deck(vw, vh)
+            try:
+                page.route(
+                    "**/api/contact*",
+                    lambda route: route.fulfill(
+                        status=200,
+                        content_type="application/json",
+                        body=json.dumps(
+                            {
+                                "key": long_key,
+                                "facts": {
+                                    "ssid": long_ssid,
+                                    "bssid": "aa:bb:cc:dd:ee:91",
+                                    "mhz": 5180,
+                                    "chan": 36,
+                                    "rssi": -49,
+                                    "cipher": "WPA3-SAE",
+                                },
+                                "watch": False,
+                                "note": "",
+                                "active_days_7d": 1,
+                                "hist": [],
+                            }
+                        ),
+                    ),
+                )
+                page.evaluate(
+                    """(cfg) => {
+                        if (typeof pauseLiveLink === 'function') pauseLiveLink();
+                        var tab = document.querySelector('#tabs .tab[data-v="pres"]');
+                        if (tab) tab.click();
+                        INS = {
+                            contacts: {}
+                        };
+                        INS.contacts[cfg.longKey] = {
+                            label: cfg.longSsid,
+                            last_ago: 12,
+                            dwell_h: 2.5,
+                            slope: 0.0,
+                            close: -49,
+                            hours: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 3]
+                        };
+                        INS.contacts[cfg.shortKey] = {
+                            label: cfg.shortSsid,
+                            last_ago: 20,
+                            dwell_h: 1.0,
+                            slope: 0.0,
+                            close: -62,
+                            hours: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]
+                        };
+                        if (typeof loadPres === 'function') loadPres();
+                    }""",
+                    {
+                        "longKey": long_key,
+                        "longSsid": long_ssid,
+                        "shortKey": short_key,
+                        "shortSsid": short_ssid,
+                    },
+                )
+                page.wait_for_function("() => document.querySelectorAll('#presNow .chip').length === 2")
+
+                for root_px in ("16px", "32px"):
+                    with self.subTest(viewport=f"{vw}x{vh}", root_font_size=root_px):
+                        page.evaluate("(sz) => { document.documentElement.style.fontSize = sz; }", root_px)
+                        page.wait_for_timeout(80)
+                        m = page.evaluate(
+                            """() => {
+                                var main = document.getElementById('main');
+                                var vp = document.getElementById('v-pres');
+                                var pn = document.getElementById('presNow');
+                                var mainR = main.getBoundingClientRect();
+                                var pnR = pn.getBoundingClientRect();
+                                var chips = Array.from(pn.querySelectorAll('.chip')).map(function(el) {
+                                    var r = el.getBoundingClientRect();
+                                    return {
+                                        text: el.textContent.trim(),
+                                        dataK: el.getAttribute('data-k') || '',
+                                        left: r.left,
+                                        right: r.right,
+                                        width: r.width,
+                                        height: r.height,
+                                        scrollW: el.scrollWidth,
+                                        clientW: el.clientWidth
+                                    };
+                                });
+                                return {
+                                    vw: window.innerWidth,
+                                    docScrollW: document.documentElement.scrollWidth,
+                                    vpClientW: vp.clientWidth,
+                                    vpScrollW: vp.scrollWidth,
+                                    pnClientW: pn.clientWidth,
+                                    pnScrollW: pn.scrollWidth,
+                                    pnRect: { left: pnR.left, right: pnR.right },
+                                    mainRect: { left: mainR.left, right: mainR.right },
+                                    chips: chips
+                                };
+                            }"""
+                        )
+
+                        self.assertLessEqual(
+                            m["vpScrollW"],
+                            m["vpClientW"],
+                            f"#v-pres overflowed horizontally at {vw}x{vh} @ {root_px}: {m}",
+                        )
+                        self.assertLessEqual(
+                            m["pnScrollW"],
+                            m["pnClientW"],
+                            f"#presNow overflowed horizontally at {vw}x{vh} @ {root_px}: {m}",
+                        )
+                        self.assertLessEqual(
+                            m["docScrollW"],
+                            vw + 0.5,
+                            f"Document overflowed horizontally at {vw}x{vh} @ {root_px}: {m}",
+                        )
+                        self.assertEqual(len(m["chips"]), 2, f"Expected 2 #presNow chips: {m}")
+                        for chip in m["chips"]:
+                            self.assertGreaterEqual(
+                                chip["left"],
+                                m["pnRect"]["left"] - 1.0,
+                                f"Chip left outside #presNow at {vw}x{vh} @ {root_px}: {chip} vs {m['pnRect']}",
+                            )
+                            self.assertLessEqual(
+                                chip["right"],
+                                m["pnRect"]["right"] + 1.0,
+                                f"Chip right outside #presNow at {vw}x{vh} @ {root_px}: {chip} vs {m['pnRect']}",
+                            )
+                            self.assertGreaterEqual(
+                                chip["left"],
+                                m["mainRect"]["left"] - 1.0,
+                                f"Chip left outside #main at {vw}x{vh} @ {root_px}: {chip} vs {m['mainRect']}",
+                            )
+                            self.assertLessEqual(
+                                chip["right"],
+                                m["mainRect"]["right"] + 1.0,
+                                f"Chip right outside #main at {vw}x{vh} @ {root_px}: {chip} vs {m['mainRect']}",
+                            )
+                            self.assertLessEqual(
+                                chip["scrollW"],
+                                chip["clientW"] + 1,
+                                f"Chip text overflowed chip box at {vw}x{vh} @ {root_px}: {chip}",
+                            )
+
+                        # Clicking a wrapped chip must open #drawer
+                        target_chip = page.locator("#presNow .chip", has_text=long_ssid).first
+                        target_chip.click()
+                        page.wait_for_selector("#drawer", state="visible", timeout=5000)
+                        drawer_state = page.evaluate(
+                            """() => ({
+                                display: getComputedStyle(document.getElementById('drawer')).display,
+                                title: (document.getElementById('dwT') || {}).textContent || ''
+                            })"""
+                        )
+                        self.assertNotEqual(drawer_state["display"], "none")
+                        self.assertIn(long_ssid.upper(), drawer_state["title"])
+                        page.evaluate(
+                            "() => { if (typeof closeDrawer === 'function') closeDrawer(); else document.getElementById('drawer').style.display = 'none'; }"
+                        )
+                        page.wait_for_timeout(40)
+            finally:
+                ctx.close()
 
     def test_presence_grid_cells_scale_without_clipping_at_100_and_200_percent(self):
         ctx, page = self._open_deck(960, 600)
