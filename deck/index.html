@@ -5502,7 +5502,7 @@ var BOOT_RAF=0;
  var bootRX=(typeof Float32Array==="function")?new Float32Array(BINS):new Array(BINS);
  var bootRY=(typeof Float32Array==="function")?new Float32Array(BINS):new Array(BINS);
  var W=1920,H=1200,scaleX=1,scaleY=1,pL=64,pR=1856,pTop=496,pBot=1086,baseFar0=584,baseNear0=1054,peakH0=420;
- var hudL=140,hudR=1884,hudTop=129,hudBaseNear=433,hudBot=433,hudBaseFar=203,hudPeakH=236,hudPIn=84,resizeTimer=0;
+ var hudL=140,hudR=1884,hudTop=129,hudBaseNear=433,hudBot=433,hudBaseFar=203,hudPeakH=236,hudPIn=84,resizeTimer=0,morphTimer=0,stage2Timer=0,armTimer=0,wvTimer=0,cascadeTimers=[],countUpRafs=[];
  for(var bi0=0;bi0<BINS;bi0++){binVal.push(0);binVel.push(0);binPeak.push(0);binArmed.push(0);}
  for(var hi=0;hi<HIST_SLICES;hi++){var r0=[];for(var bi2=0;bi2<BINS;bi2++)r0.push(0);HIST_R.push(r0);}
  function syncBootLayout(){
@@ -5592,11 +5592,23 @@ var BOOT_RAF=0;
  }
  function stopAnim(){if(BOOT_RAF){cancelAnimationFrame(BOOT_RAF);BOOT_RAF=0;}
   if(resizeTimer){clearTimeout(resizeTimer);resizeTimer=0;}
+  if(morphTimer){clearTimeout(morphTimer);morphTimer=0;}
+  if(stage2Timer){clearTimeout(stage2Timer);stage2Timer=0;}
+  if(armTimer){clearTimeout(armTimer);armTimer=0;}
+  if(wvTimer){clearTimeout(wvTimer);wvTimer=0;}
+  for(var ci=0;ci<cascadeTimers.length;ci++)clearTimeout(cascadeTimers[ci]);
+  cascadeTimers.length=0;
+  for(var ri0=0;ri0<countUpRafs.length;ri0++)cancelAnimationFrame(countUpRafs[ri0]);
+  countUpRafs.length=0;
   teardownBootVid(true);
   window.removeEventListener("resize",onBootResize);
   window.removeEventListener("orientationchange",onBootResize);
   window.removeEventListener("load",onBootLoad);
-  if(bz&&typeof bz.removeEventListener==="function")bz.removeEventListener("scroll",onBootScroll);}
+  document.removeEventListener("keydown",onBootKeydown);
+  if(bz&&typeof bz.removeEventListener==="function")bz.removeEventListener("scroll",onBootScroll);
+  if(eb)eb.onclick=null;
+  window.bootFeed=null;
+  if(cv){cv.width=0;cv.height=0;}}
  function done(){if(exiting)return;exiting=true;teardownBootVid(false);setView("hud");syncBootLayout();
   var scEl=$("hudScopeC"),cvRect=cv?cv.getBoundingClientRect():{left:0,top:0};
   var scRect=scEl?scEl.getBoundingClientRect():null;
@@ -5620,14 +5632,15 @@ var BOOT_RAF=0;
   if(window.__bootGeom){window.__bootGeom.hudL=hudL;window.__bootGeom.hudR=hudR;window.__bootGeom.hudTop=hudTop;window.__bootGeom.hudBot=hudBot;window.__bootGeom.hudBaseNear=hudBaseNear;window.__bootGeom.hudBaseFar=hudBaseFar;window.__bootGeom.hudPeakH=hudPeakH;window.__bootGeom.hudPIn=hudPIn;}
   morphing=true;morphStart=Date.now();relayTick(2400);
   if(bz)bz.className="morph";
-  setTimeout(function(){stopAnim();if(bz&&bz.parentNode)bz.parentNode.removeChild(bz);},440);}
+  morphTimer=setTimeout(function(){morphTimer=0;stopAnim();if(bz&&bz.parentNode)bz.parentNode.removeChild(bz);},440);}
  function leave(){done();}
- eb.onclick=leave;
- document.addEventListener("keydown",function(ev){
-  if((ev.key==="Enter"||ev.keyCode===13)&&bz&&bz.parentNode)done();});
+ if(eb)eb.onclick=leave;
+ function onBootKeydown(ev){
+  if((ev.key==="Enter"||ev.keyCode===13)&&bz&&bz.parentNode)done();}
+ document.addEventListener("keydown",onBootKeydown);
  if(bi)bi.className="scan";
  function bar(p,msg){if(bi){bi.className="";bi.style.width=p+"%";}if(msg&&bm)bm.textContent=msg;}
- function arm(){armed=true;eb.className="go";}
+ function arm(){armed=true;if(eb)eb.className="go";}
  function mapBin(mhz){return SPEC_PROJ.mapBin(mhz,arguments[1]);}
  function easeOut4(u){u=Math.max(0,Math.min(1,u));return 1-Math.pow(1-u,4);}
  function easeOut3(u){u=Math.max(0,Math.min(1,u));return 1-Math.pow(1-u,3);}
@@ -5823,11 +5836,12 @@ var BOOT_RAF=0;
  window.bootFeed=function(d){if(exiting||!bz||!bz.parentNode)return;if(typeof IS_CACHED!=="undefined"&&IS_CACHED&&d===M)return;if(d&&(d.state||d.wifi))loadBootData(d);};
  function countUp(el,target,suffix){
   var st0=Date.now(),dur=220;
-  function step(){var u=Math.min(1,(Date.now()-st0)/dur);
+  function step(){if(exiting)return;var u=Math.min(1,(Date.now()-st0)/dur);
    el.innerHTML='<i></i>'+Math.round(target*easeOut3(u))+suffix;
-   if(u<1)requestAnimationFrame(step);}
+   if(u<1)countUpRafs.push(requestAnimationFrame(step));}
   step();}
  function loadBootData(d){
+  if(typeof exiting!=="undefined"&&exiting)return;
   var s=d.state||{},keys=["wifi","lte","ble","gnss","rtl_sdr","sdcard"],
       live=0,tot=keys.length,i;
   var raw=[],wf=d.wifi||[];
@@ -5862,7 +5876,7 @@ var BOOT_RAF=0;
   bar(22,"CALIBRATING 6 HARDWARE BUSES");
   for(var idx=0;idx<bays.length&&idx<states.length;idx++){
    (function(biIdx,stObj,bayEl){
-    setTimeout(function(){
+    cascadeTimers.push(setTimeout(function(){
      if(exiting)return;
      bayEl.className="bb-bay flash "+(stObj.ok?"ok":"sb");
      relayTick(1500+biIdx*140);
@@ -5871,19 +5885,19 @@ var BOOT_RAF=0;
       if(stObj.num!=null)countUp(stEl,stObj.num,stObj.suf);
       else stEl.innerHTML=(stObj.ok?'<i></i>':'')+stObj.txt;
      }
-     setTimeout(function(){bayEl.className="bb-bay "+(stObj.ok?"ok":"sb");},65);
+     cascadeTimers.push(setTimeout(function(){if(exiting)return;bayEl.className="bb-bay "+(stObj.ok?"ok":"sb");},65));
      if(biIdx===states.length-1)bar(Math.max(35,Math.round(live/tot*100)),live+"/"+tot+" SUBSYSTEMS LIVE · "+(s.wifi_networks||wf.length)+" CARRIERS LOCKED");
-    },40+biIdx*55);
+    },40+biIdx*55));
    })(idx,states[idx],bays[idx]);
   }
   arm();
  }
  if(M&&!IS_CACHED)loadBootData(M);
- setTimeout(function(){if(bootLoaded||exiting)return;
-  fetch("/api/stage2").then(function(r){if(!r.ok)throw new Error(r.status);return r.json()}).then(function(d){if(!bootLoaded)loadBootData(d);}).catch(function(){});
+ stage2Timer=setTimeout(function(){stage2Timer=0;if(bootLoaded||exiting)return;
+  fetch("/api/stage2").then(function(r){if(!r.ok)throw new Error(r.status);return r.json();}).then(function(d){if(!bootLoaded&&!exiting)loadBootData(d);}).catch(function(){});
  },250);
- setTimeout(function(){if(!armed)bar(100,"TELEMETRY ARMED · READY");arm();},8000);
- if(navigator.userAgent.indexOf(" wv")>=0){setTimeout(done,3600);}
+ armTimer=setTimeout(function(){armTimer=0;if(exiting)return;if(!armed)bar(100,"TELEMETRY ARMED · READY");arm();},8000);
+ if(navigator.userAgent.indexOf(" wv")>=0){wvTimer=setTimeout(function(){wvTimer=0;if(!exiting)done();},3600);}
 })();
 
 
