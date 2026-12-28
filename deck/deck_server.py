@@ -478,6 +478,45 @@ def _upsert_op_roster(adir, entry):
         _write_op_roster(adir, roster)
 
 
+def _preserve_op_roster(adir, prev, next_portrait=None):
+    if not isinstance(prev, dict):
+        return
+    prev_portrait = prev.get("portrait")
+    if not isinstance(prev_portrait, str) or not prev_portrait:
+        return
+    if next_portrait and prev_portrait == next_portrait:
+        return
+    try:
+        validated_portrait = _validate_op_asset(prev_portrait, "image", adir)
+    except ValueError:
+        return
+    entry = dict(prev)
+    entry["portrait"] = validated_portrait
+    if "video" in entry and isinstance(entry.get("video"), str):
+        try:
+            entry["video"] = _validate_op_asset(entry["video"], "video", adir)
+        except ValueError:
+            entry["video"] = ""
+    with _OP_ROSTER_LOCK:
+        roster = _read_op_roster(adir)
+        if validated_portrait in roster:
+            return
+        rec = {}
+        name = entry.get("name")
+        if isinstance(name, str) and name.strip():
+            rec["name"] = name.strip()
+        if "video" in entry and isinstance(entry.get("video"), str):
+            rec["video"] = entry["video"]
+        src = entry.get("source")
+        if isinstance(src, str) and src in ALLOWED_OP_SOURCES:
+            rec["source"] = src
+        prompt = entry.get("prompt")
+        if isinstance(prompt, str) and prompt.strip():
+            rec["prompt"] = prompt.strip()
+        roster[validated_portrait] = rec
+        _write_op_roster(adir, roster)
+
+
 def _write_op_key(key_file, api_key):
     parent = os.path.dirname(key_file)
     if parent:
@@ -5791,8 +5830,9 @@ class H(BaseHTTPRequestHandler):
         for fn in sorted(os.listdir(adir)):
             if fn.lower().endswith(ALLOWED_OP_IMAGE_EXTS) and os.path.isfile(os.path.join(adir, fn)):
                 portrait = '/assets/' + fn
-                name = os.path.splitext(fn)[0].upper()
-                video = '/assets/operator_splash.mp4' if (has_splash and fn in ('operator_hud.webp', 'operator_hud.png')) else ''
+                is_default_hud = fn in ('operator_hud.webp', 'operator_hud.png')
+                name = 'RECON01' if is_default_hud else os.path.splitext(fn)[0].upper()
+                video = '/assets/operator_splash.mp4' if (has_splash and is_default_hud) else ''
                 source = 'grok' if fn.lower().startswith('grok_') else 'local'
                 prompt = None
                 meta = roster.get(portrait)
@@ -5934,6 +5974,7 @@ class H(BaseHTTPRequestHandler):
                 return {'ok': False, 'err': 'unsupported or invalid image data'}
             adir = os.path.join(DECK_DIR, 'assets')
             os.makedirs(adir, exist_ok=True)
+            prev = dict(self._op_active())
             ts = int(time.time())
             op_id = f'grok_{ts}_{secrets.token_hex(4)}'
             fn = f'{op_id}{img_ext}'
@@ -5942,6 +5983,7 @@ class H(BaseHTTPRequestHandler):
             op_name = raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else f'GROK-{str(ts)[-4:]}'
             active = {'id': op_id, 'name': op_name.upper(), 'video': '', 'portrait': '/assets/' + fn, 'source': 'grok', 'prompt': prompt}
             _write_op_active(adir, active)
+            _preserve_op_roster(adir, prev, next_portrait=active['portrait'])
             _upsert_op_roster(adir, active)
             if should_save_key:
                 try:
@@ -6361,6 +6403,7 @@ class H(BaseHTTPRequestHandler):
                 adir = os.path.join(DECK_DIR, 'assets')
                 os.makedirs(adir, exist_ok=True)
                 cur = self._op_active()
+                prev = dict(cur)
                 prev_portrait = cur.get('portrait', '')
                 if 'portrait' in p:
                     cur['portrait'] = _validate_op_asset(p['portrait'], 'image', adir)
@@ -6381,6 +6424,8 @@ class H(BaseHTTPRequestHandler):
                     raise ValueError('invalid source')
                 cur['source'] = src
                 _write_op_active(adir, cur)
+                if cur['portrait'] != prev_portrait:
+                    _preserve_op_roster(adir, prev, next_portrait=cur['portrait'])
                 _upsert_op_roster(adir, cur)
                 self._send(200, json.dumps({'ok': True, 'active': cur}))
             except Exception as e:
