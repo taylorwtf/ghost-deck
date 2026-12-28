@@ -1000,12 +1000,15 @@ assert(idxStart > 0 && idxEnd > idxStart, "Could not locate auth IIFE in index.h
 const idxAuthIife = indexHtml.slice(idxStart, idxEnd);
 assert(!/\b(let|const|async|await)\b/.test(idxAuthIife), "index.html auth IIFE must remain Chrome 56 ES5");
 assert(!/=>/.test(idxAuthIife), "index.html auth IIFE must not use arrow functions");
+assert(!/`/.test(idxAuthIife), "index.html auth IIFE must not use template literals");
 assert(!/\?\./.test(idxAuthIife), "index.html auth IIFE must not use optional chaining");
 assert(!/\?\?/.test(idxAuthIife), "index.html auth IIFE must not use nullish coalescing");
 
-function makeIndexEnv(fetchImpl) {
+function makeIndexEnv(fetchImpl, metaToken) {
+  const tokenVal = metaToken === undefined ? "tok-123" : metaToken;
   const elements = {};
   const ss = {};
+  let reloads = 0;
   function makeEl(tag) {
     return {
       tagName: tag.toUpperCase(),
@@ -1029,7 +1032,9 @@ function makeIndexEnv(fetchImpl) {
     cookie: "",
     body: { appendChild: function (el) { if (el && el.id) elements[el.id] = el; } },
     querySelector: function (sel) {
-      if (sel === 'meta[name="deck-token"]') return { getAttribute: function () { return "tok-123"; } };
+      if (sel === 'meta[name="deck-token"]' && tokenVal) {
+        return { getAttribute: function () { return tokenVal; } };
+      }
       return null;
     },
     getElementById: function (id) { return elements[id] || null; },
@@ -1037,13 +1042,20 @@ function makeIndexEnv(fetchImpl) {
   };
   const sandbox = {
     document,
-    location: { origin: "http://127.0.0.1:8400", pathname: "/", search: "", hash: "", reload: function () {} },
+    location: {
+      origin: "http://127.0.0.1:8400",
+      pathname: "/",
+      search: "",
+      hash: "",
+      reload: function () { reloads += 1; },
+    },
     sessionStorage: {
       getItem: function (k) { return Object.prototype.hasOwnProperty.call(ss, k) ? ss[k] : null; },
       setItem: function (k, v) { ss[k] = String(v); },
     },
     history: { replaceState: function () {} },
     Headers,
+    Request,
     setTimeout: function (fn) { fn(); return 1; },
     setFieldError: function () {},
     clearFieldError: function () {},
@@ -1051,7 +1063,7 @@ function makeIndexEnv(fetchImpl) {
   };
   sandbox.window = sandbox;
   vm.runInNewContext(idxAuthIife, sandbox);
-  return { sandbox, elements };
+  return { sandbox, elements, document, ss, getReloads: () => reloads };
 }
 
 (async () => {
@@ -1079,18 +1091,119 @@ function makeIndexEnv(fetchImpl) {
 
   // Test index.html: 401 without realm or wrong realm -> NO overlay; 401 with realm="ghost-deck" -> overlay
   let idxResp = { ok: false, status: 401, headers: new Headers() };
-  const idxEnv = makeIndexEnv(() => Promise.resolve(idxResp));
+  const idxCalls = [];
+  const idxEnv = makeIndexEnv((input, init) => {
+    idxCalls.push({ input, init });
+    return Promise.resolve(idxResp);
+  }, "tok-123");
 
   await idxEnv.sandbox.window.fetch("/ham/api/states?scope=map");
   assert.strictEqual(idxEnv.elements["deckAuthOverlay"], undefined, "index.html: 401 without WWW-Authenticate must not open overlay");
+  assert.strictEqual(idxCalls[0].init.credentials, "same-origin", "index.html: /ham/ fetch must default credentials to same-origin");
+  assert.strictEqual(idxCalls[0].init.headers["Authorization"], "Bearer tok-123");
 
   idxResp = { ok: false, status: 401, headers: new Headers({ "WWW-Authenticate": 'Bearer realm="home-assistant"' }) };
   await idxEnv.sandbox.window.fetch("/ham/api/states?scope=map");
   assert.strictEqual(idxEnv.elements["deckAuthOverlay"], undefined, "index.html: 401 with non-deck realm must not open overlay");
 
+  // Cross-origin and prefix-spoofed origins must pass through untouched and never trigger auth overlay
   idxResp = { ok: false, status: 401, headers: new Headers({ "WWW-Authenticate": 'Bearer realm="ghost-deck"' }) };
-  await idxEnv.sandbox.window.fetch("/api/meta");
-  assert(idxEnv.elements["deckAuthOverlay"], "index.html: 401 with realm=\"ghost-deck\" must open overlay");
+  const extInit = { method: "GET" };
+  await idxEnv.sandbox.window.fetch("https://example.com/api/meta", extInit);
+  const extCall = idxCalls[idxCalls.length - 1];
+  assert.strictEqual(extCall.init, extInit, "index.html: cross-origin init must pass through untouched");
+  assert.strictEqual(extCall.init.credentials, undefined, "index.html: cross-origin must not receive injected credentials");
+  assert.strictEqual(extCall.init.headers, undefined, "index.html: cross-origin must not receive injected auth headers");
+  assert.strictEqual(idxEnv.elements["deckAuthOverlay"], undefined, "index.html: cross-origin 401 must not open overlay");
+
+  const spoofInit = { method: "GET" };
+  await idxEnv.sandbox.window.fetch("http://127.0.0.1:8400.evil.test/api/meta", spoofInit);
+  const spoofCall = idxCalls[idxCalls.length - 1];
+  assert.strictEqual(spoofCall.init, spoofInit, "index.html: prefix-spoofed origin init must pass through untouched");
+  assert.strictEqual(spoofCall.init.credentials, undefined, "index.html: prefix-spoofed origin must not receive credentials");
+  assert.strictEqual(spoofCall.init.headers, undefined, "index.html: prefix-spoofed origin must not receive auth headers");
+  assert.strictEqual(idxEnv.elements["deckAuthOverlay"], undefined, "index.html: prefix-spoofed origin 401 must not open overlay");
+
+  await idxEnv.sandbox.window.fetch("/assets/logo.png");
+  assert.strictEqual(idxCalls[idxCalls.length - 1].init, undefined, "index.html: unprotected same-origin path without init must stay undefined");
+
+  // Header preservation (Headers, array-of-pairs, plain object, explicit Authorization) and explicit credential overrides
+  idxResp = { ok: true, status: 200, headers: new Headers() };
+  await idxEnv.sandbox.window.fetch("/api/hdrs", { headers: new Headers({ "X-Custom": "yes" }) });
+  const hInstCall = idxCalls[idxCalls.length - 1];
+  assert.strictEqual(hInstCall.init.credentials, "same-origin");
+  assert.strictEqual(hInstCall.init.headers["x-custom"] || hInstCall.init.headers["X-Custom"], "yes");
+  assert.strictEqual(hInstCall.init.headers["Authorization"], "Bearer tok-123");
+
+  await idxEnv.sandbox.window.fetch("/ring/latest", {
+    method: "POST",
+    headers: [["X-Pair", "pair-val"], ["Content-Type", "application/json"]],
+  });
+  const hArrCall = idxCalls[idxCalls.length - 1];
+  assert.strictEqual(hArrCall.init.credentials, "same-origin");
+  assert.strictEqual(hArrCall.init.headers["X-Pair"], "pair-val");
+  assert.strictEqual(hArrCall.init.headers["Content-Type"], "application/json");
+  assert.strictEqual(hArrCall.init.headers["Authorization"], "Bearer tok-123");
+
+  await idxEnv.sandbox.window.fetch("/ham", { headers: { "X-Plain": "plain-val", "Authorization": "Bearer custom-tok" } });
+  const hPlainCall = idxCalls[idxCalls.length - 1];
+  assert.strictEqual(hPlainCall.init.credentials, "same-origin");
+  assert.strictEqual(hPlainCall.init.headers["X-Plain"], "plain-val");
+  assert.strictEqual(hPlainCall.init.headers["Authorization"], "Bearer custom-tok", "Explicit Authorization header must be preserved");
+
+  await idxEnv.sandbox.window.fetch("/api/omit", { credentials: "omit" });
+  assert.strictEqual(idxCalls[idxCalls.length - 1].init.credentials, "omit", "Explicit credentials:'omit' must be preserved");
+
+  await idxEnv.sandbox.window.fetch("/map/apartment-map.js", { credentials: "include" });
+  assert.strictEqual(idxCalls[idxCalls.length - 1].init.credentials, "include", "Explicit credentials:'include' must be preserved");
+
+  // Same-origin absolute URLs and Request objects receive credentials, headers, and realm-gated 401 handling
+  await idxEnv.sandbox.window.fetch("http://127.0.0.1:8400/api/telemetry");
+  const absApiCall = idxCalls[idxCalls.length - 1];
+  assert.strictEqual(absApiCall.init.credentials, "same-origin", "Same-origin absolute /api/ URL must default credentials to same-origin");
+  assert.strictEqual(absApiCall.init.headers["Authorization"], "Bearer tok-123");
+
+  await idxEnv.sandbox.window.fetch("http://127.0.0.1:8400/ham");
+  assert.strictEqual(idxCalls[idxCalls.length - 1].init.credentials, "same-origin", "Same-origin absolute /ham URL must default credentials to same-origin");
+
+  const reqObj = new Request("http://127.0.0.1:8400/api/meta", {
+    headers: { "X-Req-Hdr": "from-request" },
+  });
+  idxResp = { ok: false, status: 401, headers: new Headers({ "WWW-Authenticate": 'Bearer realm="ghost-deck"' }) };
+  await idxEnv.sandbox.window.fetch(reqObj);
+  const reqCall = idxCalls[idxCalls.length - 1];
+  assert.strictEqual(reqCall.init.credentials, "same-origin", "Same-origin Request object must default credentials to same-origin");
+  assert.strictEqual(reqCall.init.headers["x-req-hdr"] || reqCall.init.headers["X-Req-Hdr"], "from-request", "Request object headers must be preserved");
+  assert.strictEqual(reqCall.init.headers["Authorization"], "Bearer tok-123", "Same-origin Request object must receive bearer token");
+  assert(idxEnv.elements["deckAuthOverlay"], "index.html: 401 with realm=\"ghost-deck\" on Request object must open overlay");
+
+  // Cookie-only mode (no meta/query/sessionStorage token): credentials default to same-origin, no Authorization header,
+  // and showDeckAuthPrompt verifies token with cache:'no-store' and credentials:'same-origin'.
+  const cookieCalls = [];
+  const cookieEnv = makeIndexEnv((input, init) => {
+    cookieCalls.push({ input, init });
+    if (input === "/api/version") {
+      return Promise.resolve({ ok: true, status: 200, headers: new Headers() });
+    }
+    return Promise.resolve({ ok: false, status: 401, headers: new Headers({ "WWW-Authenticate": 'Bearer realm="ghost-deck"' }) });
+  }, "");
+
+  await cookieEnv.sandbox.window.fetch("/api/telemetry");
+  assert.strictEqual(cookieCalls[0].init.credentials, "same-origin", "Cookie-only /api/telemetry fetch must send same-origin credentials");
+  assert.strictEqual(cookieCalls[0].init.headers["Authorization"], undefined, "Cookie-only fetch must not inject Authorization header");
+  assert(cookieEnv.elements["deckAuthOverlay"], "Cookie-only 401 with realm=\"ghost-deck\" must open overlay");
+
+  cookieEnv.elements["deckAuthInput"].value = "verified-tok-456";
+  cookieEnv.elements["deckAuthBtn"].onclick();
+  await new Promise((r) => setImmediate(r));
+  const verifyCall = cookieCalls.find((c) => c.input === "/api/version");
+  assert(verifyCall, "showDeckAuthPrompt must verify token against /api/version");
+  assert.strictEqual(verifyCall.init.method, "GET");
+  assert.strictEqual(verifyCall.init.cache, "no-store", "showDeckAuthPrompt /api/version fetch must set cache:'no-store'");
+  assert.strictEqual(verifyCall.init.credentials, "same-origin", "showDeckAuthPrompt /api/version fetch must set credentials:'same-origin'");
+  assert.strictEqual(verifyCall.init.headers["Authorization"], "Bearer verified-tok-456");
+  assert.strictEqual(cookieEnv.getReloads(), 1, "Valid token verification must reload");
+  assert(cookieEnv.document.cookie.includes("deck_token=verified-tok-456"), "Valid token verification must set deck_token cookie");
 })().catch((err) => {
   console.error(err);
   process.exit(1);
