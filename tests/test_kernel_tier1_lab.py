@@ -1291,12 +1291,15 @@ class TestPrimaMonitorProbe(unittest.TestCase):
         self.assertEqual(report_port["preflight"]["transport"].get("adb_tcp_port"), 5555)
         self.assertEqual(self.con_mode.read_text(encoding="utf-8").strip(), "0")
 
-        # Case 3: service.adb.tcp.port of -1 or 0 is treated as disabled (USB ADB passes)
+        # Case 3: service.adb.tcp.port / service.adb.tls.port of -1 or 0 is treated as disabled (USB ADB passes)
         for disabled_val in ("-1\n", "0\n", ""):
             def tcp_port_disabled_runner(
                 cmd: list[str], timeout_s: float, val: str = disabled_val
             ) -> prima_monitor_probe.CommandResult:
-                if cmd == ["getprop", "service.adb.tcp.port"]:
+                if cmd in (
+                    ["getprop", "service.adb.tcp.port"],
+                    ["getprop", "service.adb.tls.port"],
+                ):
                     return prima_monitor_probe.CommandResult(returncode=0, stdout=val)
                 return prima_monitor_probe.CommandResult(returncode=1)
 
@@ -1308,6 +1311,33 @@ class TestPrimaMonitorProbe(unittest.TestCase):
             )
             self.assertTrue(transport["safe"], f"Expected safe=True for port={disabled_val!r}")
             self.assertTrue(transport["usb_adb_verified"])
+
+        # Case 4: Android 11 TLS getprop service.adb.tls.port reports an active positive port
+        def tls_port_enabled_runner(
+            cmd: list[str], timeout_s: float
+        ) -> prima_monitor_probe.CommandResult:
+            if list(cmd) == ["getprop", "service.adb.tls.port"]:
+                return prima_monitor_probe.CommandResult(returncode=0, stdout="39421\n")
+            return prima_monitor_probe.CommandResult(returncode=1)
+
+        report_tls_port = prima_monitor_probe.run_probe(
+            env=self.env_on,
+            execute=True,
+            con_mode_path=self.con_mode,
+            usb_state_path=self.usb_state,
+            usb_functions_path=self.usb_functions,
+            command_runner=tls_port_enabled_runner,
+        )
+        self.assertEqual(report_tls_port["status"], "FAIL")
+        self.assertEqual(report_tls_port["reason"], kernel_tier1.REASON_WIFI_TRANSPORT_REFUSED)
+        self.assertFalse(report_tls_port["preflight"]["transport"]["safe"])
+        self.assertTrue(report_tls_port["preflight"]["transport"].get("tcp_adb_detected"))
+        self.assertEqual(
+            report_tls_port["preflight"]["transport"].get("tcp_adb_source"),
+            "service.adb.tls.port",
+        )
+        self.assertEqual(report_tls_port["preflight"]["transport"].get("adb_tcp_port"), 39421)
+        self.assertEqual(self.con_mode.read_text(encoding="utf-8").strip(), "0")
 
     def test_af_packet_rejects_non_radiotap_and_missing_interface_type(self) -> None:
         sys_net = self.tmpdir / "sys_net"
@@ -1551,6 +1581,29 @@ class TestPrimaMonitorProbe(unittest.TestCase):
         self.assertEqual(report_persist["reason"], kernel_tier1.REASON_WIFI_TRANSPORT_REFUSED)
         self.assertEqual(report_persist["preflight"]["transport"]["tcp_adb_source"], "persist.adb.tcp.port")
         self.assertEqual(report_persist["preflight"]["transport"]["adb_tcp_port"], 5555)
+        self.assertEqual(self.con_mode.read_text(encoding="utf-8").strip(), "0")
+
+        # getprop persist.adb.tls_server.enable=1 must refuse execute
+        def persist_tls_runner(cmd: list[str], timeout_s: float) -> prima_monitor_probe.CommandResult:
+            if list(cmd) == ["getprop", "persist.adb.tls_server.enable"]:
+                return prima_monitor_probe.CommandResult(returncode=0, stdout="1\n")
+            return prima_monitor_probe.CommandResult(returncode=1)
+
+        report_persist_tls = prima_monitor_probe.run_probe(
+            env=self.env_on,
+            execute=True,
+            con_mode_path=self.con_mode,
+            usb_state_path=self.usb_state,
+            usb_functions_path=self.usb_functions,
+            command_runner=persist_tls_runner,
+        )
+        self.assertEqual(report_persist_tls["status"], "FAIL")
+        self.assertEqual(report_persist_tls["reason"], kernel_tier1.REASON_WIFI_TRANSPORT_REFUSED)
+        self.assertEqual(
+            report_persist_tls["preflight"]["transport"]["tcp_adb_source"],
+            "persist.adb.tls_server.enable",
+        )
+        self.assertTrue(report_persist_tls["preflight"]["transport"]["adb_tls_enabled"])
         self.assertEqual(self.con_mode.read_text(encoding="utf-8").strip(), "0")
 
     def test_second_sigterm_during_cleanup_still_restores_con_mode_and_handlers(self) -> None:
