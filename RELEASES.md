@@ -1,3 +1,6 @@
+## 2026.12.28.5 (2026-12-28 09:32 MST)
+- #1169 Merge remote-tracking branch 'origin/main' into stitch/fix-hud-overflow-rotation-pinned-lo
+
 ## 2026.12.28.4 (2026-12-28 09:06 MST)
 - #1146 Merge branch 'main' into stitch/defer-signing-key-creation-jm0-d936e4c1-4dfb-47f6-9fe6-663
 - #1180 Update amap rem font-size audit count for .drag-grip 
