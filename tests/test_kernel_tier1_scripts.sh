@@ -1036,5 +1036,158 @@ RC=$?
 assert_eq "rollback_boot still refuses symlinked stock_boot.img artifact" "1" "$RC"
 assert_contains "rollback_boot symlinked stock_boot.img error" "$OUT" "refusing symlink"
 
+# ==============================================================================
+# 6. Directory target rejection & trailing-slash symlink validation tests
+# ==============================================================================
+# Existing directory --out (without and with trailing slash) must fail closed without creating temp files
+OUT_IS_DIR="$TMPDIR_ROOT/out_existing_dir"
+OUT_IS_DIR_BAK="$TMPDIR_ROOT/bak_out_existing_dir"
+mkdir -p "$OUT_IS_DIR"
+OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/swap_boot_kernel.sh" \
+  --boot "$STOCK_BOOT" --kernel "$VALID_IMG" --dtb "$VALID_DTB" \
+  --backup-dir "$OUT_IS_DIR_BAK" --out "$OUT_IS_DIR" \
+  --magiskboot "$MOCK_BIN/mock_magiskboot" 2>&1)
+RC=$?
+assert_eq "swap_boot_kernel rejects existing directory --out" "1" "$RC"
+assert_contains "swap_boot_kernel directory --out error message" "$OUT" "is a directory"
+assert_eq "swap_boot_kernel directory --out leaves target directory empty" "" "$(ls -A "$OUT_IS_DIR")"
+assert_eq "swap_boot_kernel directory --out does not create backup dir" "0" "$([ -e "$OUT_IS_DIR_BAK" ] && echo 1 || echo 0)"
+
+OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/swap_boot_kernel.sh" \
+  --boot "$STOCK_BOOT" --kernel "$VALID_IMG" --dtb "$VALID_DTB" \
+  --backup-dir "$OUT_IS_DIR_BAK" --out "$OUT_IS_DIR/" \
+  --magiskboot "$MOCK_BIN/mock_magiskboot" 2>&1)
+RC=$?
+assert_eq "swap_boot_kernel rejects existing directory --out with trailing slash" "1" "$RC"
+assert_contains "swap_boot_kernel trailing-slash directory --out error message" "$OUT" "is a directory"
+assert_eq "swap_boot_kernel trailing-slash directory --out leaves target directory empty" "" "$(ls -A "$OUT_IS_DIR")"
+
+# Root / and repeated slashes /// are preserved by refuse_symlink and rejected as a directory
+OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/swap_boot_kernel.sh" \
+  --boot "$STOCK_BOOT" --kernel "$VALID_IMG" --dtb "$VALID_DTB" \
+  --backup-dir "$OUT_IS_DIR_BAK" --out "/" \
+  --magiskboot "$MOCK_BIN/mock_magiskboot" 2>&1)
+RC=$?
+assert_eq "swap_boot_kernel rejects root / as --out directory" "1" "$RC"
+assert_contains "swap_boot_kernel root / --out error message" "$OUT" "is a directory"
+
+OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/swap_boot_kernel.sh" \
+  --boot "$STOCK_BOOT" --kernel "$VALID_IMG" --dtb "$VALID_DTB" \
+  --backup-dir "$OUT_IS_DIR_BAK" --out "///" \
+  --magiskboot "$MOCK_BIN/mock_magiskboot" 2>&1)
+RC=$?
+assert_eq "swap_boot_kernel rejects /// as --out directory" "1" "$RC"
+assert_contains "swap_boot_kernel /// --out error message" "$OUT" "is a directory"
+
+# Existing directory backup artifacts must fail closed even under --overwrite-backup
+for _art in stock_boot.img stock_boot.sha256 rollback_manifest.json; do
+  ART_DIR_BAK="$TMPDIR_ROOT/bak_dir_art_$_art"
+  ART_OUT_PARENT="$TMPDIR_ROOT/out_parent_art_$_art"
+  mkdir -p "$ART_DIR_BAK/$_art" "$ART_OUT_PARENT"
+  OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/swap_boot_kernel.sh" \
+    --boot "$STOCK_BOOT" --kernel "$VALID_IMG" --dtb "$VALID_DTB" \
+    --backup-dir "$ART_DIR_BAK" --out "$ART_OUT_PARENT/tier1.img" \
+    --magiskboot "$MOCK_BIN/mock_magiskboot" --overwrite-backup 2>&1)
+  RC=$?
+  assert_eq "swap_boot_kernel rejects directory $_art under --overwrite-backup" "1" "$RC"
+  assert_contains "swap_boot_kernel directory $_art error message" "$OUT" "is a directory"
+  assert_eq "swap_boot_kernel directory $_art leaves artifact directory empty" "" "$(ls -A "$ART_DIR_BAK/$_art")"
+  assert_eq "swap_boot_kernel directory $_art leaves output parent empty" "" "$(ls -A "$ART_OUT_PARENT")"
+done
+
+# Trailing-slash directory symlinks refused across all three Tier-1 scripts
+SYM_KSRC="$TMPDIR_ROOT/sym_ksrc"
+SYM_BOUT="$TMPDIR_ROOT/sym_bout"
+REAL_BOUT="$TMPDIR_ROOT/real_bout_target"
+mkdir -p "$REAL_BOUT"
+ln -s "$KSRC" "$SYM_KSRC"
+ln -s "$REAL_BOUT" "$SYM_BOUT"
+
+OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/build_tier1.sh" \
+  --kernel-src "$SYM_KSRC/" --out-dir "$TMPDIR_ROOT/bout_sym_ksrc_slash" \
+  --git-bin "$MOCK_BIN/mock_git" --make-bin "$MOCK_BIN/mock_make" \
+  --cross-compile "$MOCK_BIN/mock_aarch64-linux-gnu-" 2>&1)
+RC=$?
+assert_eq "build_tier1 refuses trailing-slash symlink --kernel-src" "1" "$RC"
+assert_contains "build_tier1 trailing-slash symlink --kernel-src error" "$OUT" "refusing symlink"
+
+OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/build_tier1.sh" \
+  --kernel-src "$SYM_KSRC///" --out-dir "$TMPDIR_ROOT/bout_sym_ksrc_slashes" \
+  --git-bin "$MOCK_BIN/mock_git" --make-bin "$MOCK_BIN/mock_make" \
+  --cross-compile "$MOCK_BIN/mock_aarch64-linux-gnu-" 2>&1)
+RC=$?
+assert_eq "build_tier1 refuses multi-trailing-slash symlink --kernel-src" "1" "$RC"
+assert_contains "build_tier1 multi-trailing-slash symlink --kernel-src error" "$OUT" "refusing symlink"
+
+OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/build_tier1.sh" \
+  --kernel-src "$KSRC" --out-dir "$SYM_BOUT/" \
+  --git-bin "$MOCK_BIN/mock_git" --make-bin "$MOCK_BIN/mock_make" \
+  --cross-compile "$MOCK_BIN/mock_aarch64-linux-gnu-" 2>&1)
+RC=$?
+assert_eq "build_tier1 refuses trailing-slash symlink --out-dir" "1" "$RC"
+assert_contains "build_tier1 trailing-slash symlink --out-dir error" "$OUT" "refusing symlink"
+
+OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/swap_boot_kernel.sh" \
+  --boot "$STOCK_BOOT" --kernel "$VALID_IMG" --backup-dir "$SYM_BAK_DIR/" \
+  --magiskboot "$MOCK_BIN/mock_magiskboot" --dry-run 2>&1)
+RC=$?
+assert_eq "swap_boot_kernel refuses trailing-slash symlink --backup-dir" "1" "$RC"
+assert_contains "swap_boot_kernel trailing-slash symlink --backup-dir error" "$OUT" "refusing symlink"
+
+OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/swap_boot_kernel.sh" \
+  --boot "$STOCK_BOOT" --kernel "$VALID_IMG" --backup-dir "$SYM_BAK_DIR///" \
+  --magiskboot "$MOCK_BIN/mock_magiskboot" --dry-run 2>&1)
+RC=$?
+assert_eq "swap_boot_kernel refuses multi-trailing-slash symlink --backup-dir" "1" "$RC"
+assert_contains "swap_boot_kernel multi-trailing-slash symlink --backup-dir error" "$OUT" "refusing symlink"
+
+SYM_OUT_DIR="$TMPDIR_ROOT/sym_out_dir"
+ln -s "$OUT_IS_DIR" "$SYM_OUT_DIR"
+OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/swap_boot_kernel.sh" \
+  --boot "$STOCK_BOOT" --kernel "$VALID_IMG" --backup-dir "$TMPDIR_ROOT/bak_sym_out_slash" \
+  --out "$SYM_OUT_DIR/" --magiskboot "$MOCK_BIN/mock_magiskboot" 2>&1)
+RC=$?
+assert_eq "swap_boot_kernel refuses trailing-slash symlink --out" "1" "$RC"
+assert_contains "swap_boot_kernel trailing-slash symlink --out error" "$OUT" "refusing symlink"
+
+OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/rollback_boot.sh" \
+  --backup-dir "$SYM_BAK_DIR/" 2>&1)
+RC=$?
+assert_eq "rollback_boot refuses trailing-slash symlink --backup-dir" "1" "$RC"
+assert_contains "rollback_boot trailing-slash symlink --backup-dir error" "$OUT" "refusing symlink"
+
+OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/rollback_boot.sh" \
+  --backup-dir "$SYM_BAK_DIR///" 2>&1)
+RC=$?
+assert_eq "rollback_boot refuses multi-trailing-slash symlink --backup-dir" "1" "$RC"
+assert_contains "rollback_boot multi-trailing-slash symlink --backup-dir error" "$OUT" "refusing symlink"
+
+# Normal (non-symlink) directories with trailing slashes still work across all three scripts
+NORMAL_BOUT_SLASH="$TMPDIR_ROOT/bout_trailing_slash_ok"
+mkdir -p "$NORMAL_BOUT_SLASH"
+OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/build_tier1.sh" \
+  --kernel-src "$KSRC/" --out-dir "$NORMAL_BOUT_SLASH/" \
+  --git-bin "$MOCK_BIN/mock_git" --make-bin "$MOCK_BIN/mock_make" \
+  --cross-compile "$MOCK_BIN/mock_aarch64-linux-gnu-")
+RC=$?
+assert_eq "build_tier1 accepts normal directories with trailing slashes" "0" "$RC"
+assert_contains "build_tier1 trailing-slash normal dirs status PASS" "$OUT" '"status":"PASS"'
+
+NORMAL_BAK_SLASH="$TMPDIR_ROOT/bak_trailing_slash_ok"
+mkdir -p "$NORMAL_BAK_SLASH"
+OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/swap_boot_kernel.sh" \
+  --boot "$STOCK_BOOT" --kernel "$VALID_IMG" --dtb "$VALID_DTB" \
+  --backup-dir "$NORMAL_BAK_SLASH/" --out "$TMPDIR_ROOT/tier1-trailing-slash.img" \
+  --magiskboot "$MOCK_BIN/mock_magiskboot")
+RC=$?
+assert_eq "swap_boot_kernel accepts normal --backup-dir with trailing slash" "0" "$RC"
+assert_contains "swap_boot_kernel trailing-slash normal --backup-dir status PASS" "$OUT" '"status":"PASS"'
+
+OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/rollback_boot.sh" \
+  --backup-dir "$NORMAL_BAK_SLASH/")
+RC=$?
+assert_eq "rollback_boot accepts normal --backup-dir with trailing slash" "0" "$RC"
+assert_contains "rollback_boot trailing-slash normal --backup-dir status READY" "$OUT" '"status":"READY"'
+
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

@@ -68,7 +68,15 @@ die() {
 refuse_symlink() {
   _p="$1"
   _label="$2"
-  if [ -n "$_p" ] && [ -L "$_p" ]; then
+  [ -n "$_p" ] || return 0
+  _check="$_p"
+  while [ "$_check" != "/" ]; do
+    case "$_check" in
+      */) _check="${_check%/}" ;;
+      *) break ;;
+    esac
+  done
+  if [ -L "$_check" ]; then
     die "refusing symlink for $_label: $_p"
   fi
 }
@@ -221,10 +229,12 @@ BOOT_IMG_ABS=$(resolve_existing_path "$BOOT_IMG")
 KERNEL_IMG_ABS=$(resolve_existing_path "$KERNEL_IMG")
 
 if [ "$DRY_RUN" -eq 0 ]; then
+  [ ! -d "$OUT_IMG" ] || die "--out exists and is a directory: $OUT_IMG"
   OUT_DIR_PARENT=$(dirname -- "$OUT_IMG")
   [ -d "$OUT_DIR_PARENT" ] || die "output directory does not exist: $OUT_DIR_PARENT"
   OUT_DIR_PARENT_ABS=$(CDPATH= cd -- "$OUT_DIR_PARENT" && pwd)
   OUT_IMG_ABS="$OUT_DIR_PARENT_ABS/$(basename -- "$OUT_IMG")"
+  [ ! -d "$OUT_IMG_ABS" ] || die "--out exists and is a directory: $OUT_IMG_ABS"
 else
   OUT_DIR_PARENT_ABS=""
   OUT_IMG_ABS=""
@@ -353,6 +363,10 @@ if [ -e "$BACKUP_DIR" ]; then
   refuse_symlink "$ARCHIVED_STOCK" "archived stock_boot.img"
   refuse_symlink "$SHA_MANIFEST" "stock_boot.sha256"
   refuse_symlink "$ROLLBACK_MANIFEST" "rollback_manifest.json"
+
+  [ ! -d "$ARCHIVED_STOCK" ] || die "archived stock_boot.img exists and is a directory: $ARCHIVED_STOCK"
+  [ ! -d "$SHA_MANIFEST" ] || die "stock_boot.sha256 exists and is a directory: $SHA_MANIFEST"
+  [ ! -d "$ROLLBACK_MANIFEST" ] || die "rollback_manifest.json exists and is a directory: $ROLLBACK_MANIFEST"
 
   if [ -e "$ARCHIVED_STOCK" ] || [ -e "$SHA_MANIFEST" ] || [ -e "$ROLLBACK_MANIFEST" ]; then
     if [ "$OVERWRITE_BACKUP" -eq 0 ]; then

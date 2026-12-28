@@ -54,7 +54,15 @@ die() {
 refuse_symlink() {
   _p="$1"
   _label="$2"
-  if [ -n "$_p" ] && [ -L "$_p" ]; then
+  [ -n "$_p" ] || return 0
+  _check="$_p"
+  while [ "$_check" != "/" ]; do
+    case "$_check" in
+      */) _check="${_check%/}" ;;
+      *) break ;;
+    esac
+  done
+  if [ -L "$_check" ]; then
     die "refusing symlink for $_label: $_p"
   fi
 }
