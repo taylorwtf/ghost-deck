@@ -6,6 +6,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import math
 import os
 import random
 import shutil
@@ -4252,6 +4253,227 @@ class TestBackwardWindowJsonlReaders(unittest.TestCase):
         )
         self.assertEqual(imu_stale["status"], "STANDBY")
         self.assertEqual(imu_stale["reason"], "SENSOR_PROBE_STANDBY_OR_STALE")
+
+
+class TestOrderingBaselineValidationAndStrictJson(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.mkdtemp(prefix="rf_room_map_reg_")
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def test_out_of_order_frames_keep_newest_observation_per_bssid(self) -> None:
+        base_ts = 1_750_020_000.0
+        baseline = {
+            "status": "CALIBRATED",
+            "links": {
+                "aa:00:00:00:00:01": {
+                    "mean_rssi_dbm": -55.0,
+                    "baseline_var": 0.25,
+                    "freq_mhz": 5180,
+                    "band": "5 GHz",
+                    "channel_width": "80 MHz",
+                }
+            },
+        }
+        # Newer frame (T+10s) followed by stale out-of-order frame (T+5s)
+        obs_out_of_order = [
+            _make_obs(
+                base_ts + 10.0,
+                [
+                    {
+                        "bssid": "aa:00:00:00:00:01",
+                        "freq_mhz": 5180,
+                        "rssi_dbm": -63.0,
+                        "short_var": 4.0,
+                        "z_score": 5.0,
+                    }
+                ],
+            ),
+            _make_obs(
+                base_ts + 5.0,
+                [
+                    {
+                        "bssid": "aa:00:00:00:00:01",
+                        "freq_mhz": 5180,
+                        "rssi_dbm": -55.0,
+                        "short_var": 0.1,
+                        "z_score": 0.2,
+                    }
+                ],
+            ),
+        ]
+        vecs = rrm.compute_perturbation_vectors(obs_out_of_order, baseline=baseline)
+        self.assertEqual(len(vecs), 1)
+        vec = vecs[0]
+        self.assertEqual(vec["rssi_dbm"], -63.0)
+        self.assertEqual(vec["short_var"], 4.0)
+        self.assertGreaterEqual(vec["z_score"], 5.0)
+        self.assertTrue(vec["active"])
+
+        # Untimestamped frame arriving after a timestamped frame must not overwrite it
+        obs_with_untimestamped = list(obs_out_of_order) + [
+            {
+                "state": "MOTION",
+                "sensing_mode": "unassociated_scan",
+                "bssid_vectors": [
+                    {
+                        "bssid": "aa:00:00:00:00:01",
+                        "freq_mhz": 5180,
+                        "rssi_dbm": -54.0,
+                        "short_var": 0.05,
+                        "z_score": 0.1,
+                    }
+                ],
+            }
+        ]
+        vecs_untimestamped = rrm.compute_perturbation_vectors(
+            obs_with_untimestamped,
+            baseline=baseline,
+        )
+        self.assertEqual(len(vecs_untimestamped), 1)
+        self.assertEqual(vecs_untimestamped[0]["rssi_dbm"], -63.0)
+        self.assertEqual(vecs_untimestamped[0]["short_var"], 4.0)
+
+        # Purely untimestamped stream continues to keep the last observed frame
+        untimestamped_only = [
+            {
+                "state": "MOTION",
+                "sensing_mode": "unassociated_scan",
+                "bssid_vectors": [
+                    {"bssid": "aa:00:00:00:00:01", "freq_mhz": 5180, "rssi_dbm": -55.0, "short_var": 0.1, "z_score": 0.2}
+                ],
+            },
+            {
+                "state": "MOTION",
+                "sensing_mode": "unassociated_scan",
+                "bssid_vectors": [
+                    {"bssid": "aa:00:00:00:00:01", "freq_mhz": 5180, "rssi_dbm": -62.0, "short_var": 3.5, "z_score": 4.2}
+                ],
+            },
+        ]
+        vecs_no_ts = rrm.compute_perturbation_vectors(untimestamped_only, baseline=baseline)
+        self.assertEqual(len(vecs_no_ts), 1)
+        self.assertEqual(vecs_no_ts[0]["rssi_dbm"], -62.0)
+        self.assertEqual(vecs_no_ts[0]["short_var"], 3.5)
+
+    def test_invalid_baseline_var_falls_back_to_min_var_floor_without_nan(self) -> None:
+        now = 1_750_020_100.0
+        obs = [
+            _make_obs(
+                now - 1.0,
+                [
+                    {
+                        "bssid": "aa:00:00:00:00:01",
+                        "freq_mhz": 5180,
+                        "rssi_dbm": -62.0,
+                        "short_var": 2.0,
+                        "z_score": 3.0,
+                    }
+                ],
+            )
+        ]
+        min_var_floor = 0.1
+        expected_baseline = {
+            "status": "CALIBRATED",
+            "links": {
+                "aa:00:00:00:00:01": {
+                    "mean_rssi_dbm": -55.0,
+                    "baseline_var": min_var_floor,
+                    "freq_mhz": 5180,
+                    "band": "5 GHz",
+                    "channel_width": "80 MHz",
+                }
+            },
+        }
+        expected_vec = rrm.compute_perturbation_vectors(
+            obs,
+            baseline=expected_baseline,
+            min_var_floor=min_var_floor,
+        )[0]
+
+        invalid_values = [
+            None,
+            True,
+            False,
+            "not-a-number",
+            -1.0,
+            float("inf"),
+            float("-inf"),
+            float("nan"),
+        ]
+        for bad_var in invalid_values:
+            with self.subTest(baseline_var=bad_var):
+                bad_baseline = {
+                    "status": "CALIBRATED",
+                    "links": {
+                        "aa:00:00:00:00:01": {
+                            "mean_rssi_dbm": -55.0,
+                            "baseline_var": bad_var,
+                            "freq_mhz": 5180,
+                            "band": "5 GHz",
+                            "channel_width": "80 MHz",
+                        }
+                    },
+                }
+                vecs = rrm.compute_perturbation_vectors(
+                    obs,
+                    baseline=bad_baseline,
+                    min_var_floor=min_var_floor,
+                )
+                self.assertEqual(len(vecs), 1)
+                vec = vecs[0]
+                self.assertTrue(vec["calibrated"])
+                self.assertEqual(vec["weighted_score"], expected_vec["weighted_score"])
+                self.assertEqual(vec["norm_perturbation"], expected_vec["norm_perturbation"])
+                self.assertTrue(math.isfinite(vec["weighted_score"]))
+                self.assertTrue(math.isfinite(vec["norm_perturbation"]))
+
+                # Also verify end-to-end infer_room_occupancy + strict JSON persistence
+                snap = rrm.infer_room_occupancy(
+                    obs,
+                    baseline=bad_baseline,
+                    now=now,
+                    min_var_floor=min_var_floor,
+                )
+                state_path = os.path.join(self.tmpdir, "room_map_state.json")
+                runtime.write_json_atomic(state_path, snap)
+                parsed = json.loads(Path(state_path).read_text(encoding="utf-8"))
+                self.assertEqual(parsed["status"], "LIVE")
+
+        # Baseline omitting baseline_var entirely remains backward compatible
+        missing_var_baseline = {
+            "status": "CALIBRATED",
+            "links": {
+                "aa:00:00:00:00:01": {
+                    "mean_rssi_dbm": -55.0,
+                    "freq_mhz": 5180,
+                    "band": "5 GHz",
+                    "channel_width": "80 MHz",
+                }
+            },
+        }
+        vecs_missing = rrm.compute_perturbation_vectors(
+            obs,
+            baseline=missing_var_baseline,
+            min_var_floor=min_var_floor,
+        )
+        self.assertEqual(vecs_missing[0]["weighted_score"], expected_vec["weighted_score"])
+
+    def test_strict_json_writers_reject_non_finite_floats(self) -> None:
+        state_path = os.path.join(self.tmpdir, "strict_state.json")
+        jsonl_path = os.path.join(self.tmpdir, "strict_events.jsonl")
+        writer = runtime.RotatingJsonlWriter(jsonl_path)
+
+        for bad_float in (float("nan"), float("inf"), float("-inf")):
+            with self.subTest(value=bad_float):
+                with self.assertRaises(ValueError):
+                    runtime.write_json_atomic(state_path, {"weighted_score": bad_float})
+                self.assertFalse(os.path.exists(state_path))
+
+                with self.assertRaises(ValueError):
+                    writer.append({"weighted_score": bad_float})
+                self.assertFalse(os.path.exists(jsonl_path))
 
 
 if __name__ == "__main__":
