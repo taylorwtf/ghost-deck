@@ -1674,8 +1674,8 @@ class TestPrimaMonitorProbe(unittest.TestCase):
             def setblocking(self, flag: bool) -> None:
                 self.blocking = flag
 
-            def recv(self, bufsize: int) -> bytes:
-                return valid_rt
+            def recvfrom(self, bufsize: int) -> tuple[bytes, tuple[str, int, int, int, bytes]]:
+                return valid_rt, ("wlan0", 0x0003, 0, 803, b"")
 
             def close(self) -> None:
                 self.closed = True
@@ -1823,12 +1823,12 @@ class TestPrimaMonitorProbe(unittest.TestCase):
             def setblocking(self, flag: bool) -> None:
                 self.blocking = flag
 
-            def recv(self, bufsize: int) -> bytes:
+            def recvfrom(self, bufsize: int) -> tuple[bytes, tuple[str, int, int, int, bytes]]:
                 outcome = self._outcomes.pop(0)
                 if isinstance(outcome, BaseException):
                     raise outcome
                 assert isinstance(outcome, bytes)
-                return outcome
+                return outcome, ("wlan0", 0x0003, 0, 803, b"")
 
             def close(self) -> None:
                 self.closed = True
@@ -1913,6 +1913,111 @@ class TestPrimaMonitorProbe(unittest.TestCase):
                     settle_poll_s=0.01,
                 )
         self.assertTrue(signal_sock.closed)
+
+    def test_af_packet_capture_filters_non_radiotap_sll_hatype_and_malformed_addrs(self) -> None:
+        sys_net = self.tmpdir / "sys_net_sll_hatype"
+        (sys_net / "wlan0").mkdir(parents=True)
+        (sys_net / "wlan0" / "type").write_text("803\n", encoding="utf-8")
+
+        # Ethernet II frames with 00:00:xx:00 dst MACs that pass _is_plausible_radiotap_frame
+        # VRRP/IANA (00:00:5e:00:01:01 -> it_len=94, 114 bytes total -> 20 trailing bytes >= 10)
+        vrrp_eth = (
+            bytes.fromhex("00005e000101" + "001122334455" + "0800") + b"\x00" * 100
+        )
+        # Cisco (00:00:0c:00:01:02 -> it_len=12, 60 bytes total -> 48 trailing bytes >= 10)
+        cisco_eth = (
+            bytes.fromhex("00000c000102" + "001122334455" + "0800") + b"\x00" * 46
+        )
+        valid_rt = struct.pack("<BBHI", 0, 0, 8, 0) + b"\xd4\x00\x00\x00" + b"\xaa" * 6
+
+        self.assertTrue(prima_monitor_probe._is_plausible_radiotap_frame(vrrp_eth))
+        self.assertTrue(prima_monitor_probe._is_plausible_radiotap_frame(cisco_eth))
+        self.assertTrue(prima_monitor_probe._is_plausible_radiotap_frame(valid_rt))
+
+        class QueueSocket:
+            def __init__(self, items: list[tuple[bytes, object]]) -> None:
+                self._items = list(items)
+                self.closed = False
+
+            def bind(self, addr: object) -> None:
+                self.addr = addr
+
+            def setblocking(self, flag: bool) -> None:
+                self.blocking = flag
+
+            def recvfrom(self, bufsize: int) -> tuple[bytes, object]:
+                return self._items.pop(0)
+
+            def close(self) -> None:
+                self.closed = True
+
+        # 1. Only ARPHRD_ETHER (1) frames, empty payloads, and malformed addrs -> 0 observed
+        bad_only_items: list[tuple[bytes, object]] = [
+            (vrrp_eth, ("wlan0", 0x0003, 0, prima_monitor_probe.ARPHRD_ETHER, b"")),
+            (cisco_eth, ("wlan0", 0x0003, 0, prima_monitor_probe.ARPHRD_ETHER, b"")),
+            (b"", ("wlan0", 0x0003, 0, prima_monitor_probe.ARPHRD_IEEE80211_RADIOTAP, b"")),
+            (valid_rt, None),
+            (valid_rt, "wlan0"),
+            (valid_rt, ("wlan0", 0x0003, 0)),
+        ]
+        bad_sock = QueueSocket(bad_only_items)
+
+        def select_until_empty(
+            rlist: object, wlist: object, xlist: object, timeout: float
+        ) -> tuple[list[object], list[object], list[object]]:
+            if bad_sock._items:
+                return ([bad_sock], [], [])
+            time.sleep(min(timeout, 0.01))
+            return ([], [], [])
+
+        with (
+            mock.patch.object(prima_monitor_probe.socket, "socket", return_value=bad_sock),
+            mock.patch.object(
+                prima_monitor_probe.select, "select", side_effect=select_until_empty
+            ),
+        ):
+            frames, cap_err = prima_monitor_probe._capture_with_af_packet(
+                "wlan0",
+                0.05,
+                2,
+                sys_net_root=sys_net,
+                settle_timeout_s=0.1,
+                settle_poll_s=0.01,
+            )
+        self.assertIsNone(cap_err)
+        self.assertEqual(frames, 0)
+        self.assertEqual(bad_sock._items, [])
+        self.assertTrue(bad_sock.closed)
+
+        # 2. Rejected Ethernet/malformed/empty frames do not abort capture before valid radiotap frame
+        mixed_items: list[tuple[bytes, object]] = [
+            (vrrp_eth, ("wlan0", 0x0003, 0, prima_monitor_probe.ARPHRD_ETHER, b"")),
+            (cisco_eth, ("wlan0", 0x0003, 0, prima_monitor_probe.ARPHRD_ETHER, b"")),
+            (b"", ("wlan0", 0x0003, 0, prima_monitor_probe.ARPHRD_IEEE80211_RADIOTAP, b"")),
+            (valid_rt, ("wlan0", 0x0003, 0)),
+            (valid_rt, ("wlan0", 0x0003, 0, prima_monitor_probe.ARPHRD_IEEE80211_RADIOTAP, b"")),
+        ]
+        mixed_sock = QueueSocket(mixed_items)
+        with (
+            mock.patch.object(prima_monitor_probe.socket, "socket", return_value=mixed_sock),
+            mock.patch.object(
+                prima_monitor_probe.select,
+                "select",
+                return_value=([mixed_sock], [], []),
+            ),
+        ):
+            frames, cap_err = prima_monitor_probe._capture_with_af_packet(
+                "wlan0",
+                0.5,
+                1,
+                sys_net_root=sys_net,
+                settle_timeout_s=0.1,
+                settle_poll_s=0.01,
+            )
+        self.assertIsNone(cap_err)
+        self.assertEqual(frames, 1)
+        self.assertEqual(mixed_sock._items, [])
+        self.assertTrue(mixed_sock.closed)
 
     def test_bring_interface_up_retry_and_immediate_failure_modes(self) -> None:
         # Invalid interface fails immediately without invoking runner or sleeping
