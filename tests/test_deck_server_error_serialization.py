@@ -224,8 +224,8 @@ class TestDeckServerErrorSerialization(unittest.TestCase):
         self.assertEqual(parsed["watch"], [])
         self.assertEqual(parsed["mins"], 1440)
 
-    def test_field_empty_zero_byte_and_corrupt_rfdb_return_200_empty_bundle(self):
-        """GET /api/field degrades cleanly to HTTP 200 empty bundle on 0-byte or corrupt rf.db."""
+    def test_field_empty_zero_byte_and_corrupt_rfdb_degrade_cleanly(self):
+        """GET /api/field returns 200 empty bundle on 0-byte rf.db and non-poisoning 503 on corrupt rf.db."""
         zero_db = os.path.join(self.tmpdir, "zero_rf.db")
         open(zero_db, "wb").close()
 
@@ -235,19 +235,38 @@ class TestDeckServerErrorSerialization(unittest.TestCase):
 
         orig_rfdb = deck_server.RFDB
         try:
-            for label, db_path in (("zero_byte", zero_db), ("corrupt", corrupt_db)):
-                with self.subTest(rfdb=label):
-                    deck_server.RFDB = db_path
-                    status, body, headers = self._get("/api/field")
-                    self.assertEqual(status, 200)
-                    self._assert_security_and_json_headers(headers)
-                    parsed = json.loads(body)
-                    self.assertEqual(parsed["keys"], [])
-                    self.assertEqual(parsed["evts"], [])
-                    self.assertEqual(parsed["watch"], [])
-                    self.assertEqual(parsed["mins"], 1440)
+            deck_server.RFDB = zero_db
+            deck_server.invalidate_field_cache()
+            status, body, headers = self._get("/api/field")
+            self.assertEqual(status, 200)
+            self._assert_security_and_json_headers(headers, cache_control="no-cache")
+            parsed = json.loads(body)
+            self.assertEqual(parsed["keys"], [])
+            self.assertEqual(parsed["evts"], [])
+            self.assertEqual(parsed["watch"], [])
+            self.assertEqual(parsed["mins"], 1440)
+
+            deck_server.RFDB = corrupt_db
+            deck_server.invalidate_field_cache()
+            with self.assertLogs("deck_server", level="WARNING") as cm:
+                status, body, headers = self._get("/api/field")
+            self.assertEqual(status, 503)
+            self._assert_security_and_json_headers(headers, cache_control="no-store")
+            self.assertEqual(
+                json.loads(body),
+                {"error": "field database temporarily unavailable"},
+            )
+            self.assertTrue(any("/api/field" in msg for msg in cm.output))
+
+            # Direct field_bundle() still degrades cleanly to an empty bundle on corrupt rf.db.
+            direct = deck_server.field_bundle()
+            self.assertEqual(direct["keys"], [])
+            self.assertEqual(direct["evts"], [])
+            self.assertEqual(direct["watch"], [])
+            self.assertEqual(direct["mins"], 1440)
         finally:
             deck_server.RFDB = orig_rfdb
+            deck_server.invalidate_field_cache()
 
     def test_field_null_rssi_sharing_minute_bucket_with_numeric_sample(self):
         """NULL rssi_hist.v sharing a minute bucket with a numeric sample does not crash or corrupt."""
@@ -281,7 +300,7 @@ class TestDeckServerErrorSerialization(unittest.TestCase):
 
         status, body, headers = self._get("/api/field")
         self.assertEqual(status, 200)
-        self._assert_security_and_json_headers(headers)
+        self._assert_security_and_json_headers(headers, cache_control="no-cache")
         parsed = json.loads(body)
         self.assertEqual(len(parsed["keys"]), 1)
         entry = parsed["keys"][0]
@@ -320,7 +339,7 @@ class TestDeckServerErrorSerialization(unittest.TestCase):
 
         status, body, headers = self._get("/api/field")
         self.assertEqual(status, 200)
-        self._assert_security_and_json_headers(headers)
+        self._assert_security_and_json_headers(headers, cache_control="no-cache")
         parsed = json.loads(body)
         self.assertEqual(len(parsed["keys"]), 1)
         entry = parsed["keys"][0]
