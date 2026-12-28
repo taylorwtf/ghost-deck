@@ -1,3 +1,15 @@
+## 2026.12.28.5 (2026-12-28 09:32 MST)
+- #1169 Merge remote-tracking branch 'origin/main' into stitch/fix-hud-overflow-rotation-pinned-lo
+
+## 2026.12.28.4 (2026-12-28 09:06 MST)
+- #1146 Merge branch 'main' into stitch/defer-signing-key-creation-jm0-d936e4c1-4dfb-47f6-9fe6-663
+- #1180 Update amap rem font-size audit count for .drag-grip 
+- #1179 Merge remote-tracking branch 'origin/main' into stitch/fix-boot-teardown-resource-leaks-jm
+- #1178 Merge branch 'main' into stitch/es5-map-loader-timeout-backoff-retry-jm0-d9f55508-4173-463
+- #1177 Merge branch 'main' into stitch/fix-hud-overflow-pill-cycling-jm1-3a1998bd-76dc-47e3-9518-
+- #1176 Merge branch 'main' into stitch/add-rest-bridge-poll-watchdog-jm1-c94ce1d7-3d8b-4acc-a008-
+- #1175 Merge branch 'main' into stitch/fix-deck-fetch-same-origin-credentials-jm1-f33e5995-9d69-4
+
 ## 2026.12.28.3 (2026-12-28 08:34 MST)
 - #1174 Merge branch 'main' into stitch/fix-fmcw-chirp-sync-gate2-jm1-2c547ea4-8521-4689-a438-941d
 - #1173 Merge branch 'main' into stitch/fix-passband-per-rate-auto-load-jm0-6e0e0afe-64ea-4db4-a1a
