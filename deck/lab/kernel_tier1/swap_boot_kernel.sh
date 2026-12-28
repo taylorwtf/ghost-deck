@@ -265,7 +265,17 @@ cleanup() {
     rm -f "$OUT_TMP"
   fi
 }
-trap cleanup EXIT INT TERM
+
+handle_signal() {
+  _sig_rc="$1"
+  trap - EXIT INT TERM
+  cleanup
+  exit "$_sig_rc"
+}
+
+trap cleanup EXIT
+trap 'handle_signal 130' INT
+trap 'handle_signal 143' TERM
 
 INSPECT_DIR="$WORK_DIR/inspect"
 UNPACK_DIR="$WORK_DIR/unpack"
