@@ -29,6 +29,7 @@ import dataclasses
 import errno
 import fcntl
 import json
+import math
 import os
 import select
 import signal
@@ -70,7 +71,6 @@ try:
         RotatingJsonlWriter,
         STANDBY_LOCK_CONTENDED,
         lab_runtime_path,
-        load_json_opt,
         utc_iso,
         write_json_atomic,
     )
@@ -107,7 +107,6 @@ except ImportError:  # pragma: no cover - direct script execution inside chroot
         RotatingJsonlWriter,
         STANDBY_LOCK_CONTENDED,
         lab_runtime_path,
-        load_json_opt,
         utc_iso,
         write_json_atomic,
     )
@@ -134,6 +133,10 @@ DEFAULT_STA_SETTLE_TIMEOUT_S = 2.0
 DEFAULT_STA_SETTLE_POLL_S = 0.05
 DEFAULT_SYS_NET_DIR = "/sys/class/net"
 
+# Valid Qualcomm prima/qcacld VOS con_mode integer bounds (0=STA .. 8=OCB).
+MIN_VALID_CON_MODE = 0
+MAX_VALID_CON_MODE = 8
+
 DEFAULT_LOCKFILE = DEFAULT_CON_MODE_LOCKFILE
 DEFAULT_STATE_FILE = str(lab_runtime_path(MODULE_NAME, "con_mode_state.json"))
 DEFAULT_JSONL_FILE = str(lab_runtime_path(MODULE_NAME, "radiotap_capture.jsonl"))
@@ -145,6 +148,7 @@ REASON_OK = "OK"
 REASON_OPT_IN_REQUIRED = "MONITOR_MODE_OPT_IN_REQUIRED"
 REASON_CON_MODE_UNAVAILABLE = "CON_MODE_UNAVAILABLE"
 REASON_RAW_SOCKET_UNAVAILABLE = "RAW_SOCKET_UNAVAILABLE"
+REASON_STORAGE_WRITE_FAILED = "STORAGE_WRITE_FAILED"
 REASON_WATCHDOG_RESTORED = "WATCHDOG_RESTORED"
 REASON_WATCHDOG_CLEAN = "WATCHDOG_CLEAN"
 REASON_RESTORE_FAILED = "RESTORE_FAILED"
@@ -710,6 +714,61 @@ def _write_con_mode_value(path: str, value: int) -> Optional[str]:
     return None
 
 
+def _read_state_json_no_symlink(
+    path: Union[str, os.PathLike[str]],
+) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """Read JSON state file without following symlinks.
+
+    Fails closed with ``(None, "unsafe_symlink")`` if ``path`` is a symlink or
+    triggers ``ELOOP``. Treats missing or malformed non-symlink files as absent
+    state ``(None, None)`` so crash recovery can still restore a stuck
+    ``con_mode=4`` interface to ``CON_MODE_STA``.
+    """
+    raw_text, read_err = read_text_no_symlink(path)
+    if read_err is not None:
+        if _translate_sysfs_error(read_err) == "unsafe_symlink":
+            return None, "unsafe_symlink"
+        return None, None
+    if raw_text is None:
+        return None, None
+    try:
+        data = json.loads(raw_text)
+    except ValueError:
+        return None, None
+    return (data, None) if isinstance(data, dict) else (None, None)
+
+
+def _validate_restore_con_mode(candidate: Any) -> int:
+    """Validate a candidate restore ``con_mode`` value, falling back to ``CON_MODE_STA``.
+
+    Rejects Python ``bool``, non-integers, negative values, ``CON_MODE_MONITOR``
+    (``4``), and out-of-range integers while preserving valid non-monitor modes
+    such as ``0`` and ``2``.
+    """
+    if isinstance(candidate, bool) or not isinstance(candidate, int):
+        return CON_MODE_STA
+    if (
+        candidate < MIN_VALID_CON_MODE
+        or candidate > MAX_VALID_CON_MODE
+        or candidate == CON_MODE_MONITOR
+    ):
+        return CON_MODE_STA
+    return candidate
+
+
+def _map_enter_monitor_refusal_reason(detail: str) -> str:
+    """Map an ``enter_monitor_mode()`` failure detail to a standby summary reason."""
+    if detail in (
+        REASON_UNSAFE_SYMLINK,
+        REASON_WIFI_TRANSPORT_REFUSED,
+        REASON_USB_ADB_UNVERIFIED,
+    ):
+        return detail
+    if detail == "unsafe_symlink" or detail == "readback_failed:unsafe_symlink":
+        return REASON_UNSAFE_SYMLINK
+    return REASON_CON_MODE_UNAVAILABLE
+
+
 class ConModeController:
     """Guarded sysfs ``con_mode`` manager with crash-recovery watchdog."""
 
@@ -758,9 +817,15 @@ class ConModeController:
             return False, None, err
         if not os.access(self.con_mode_path, os.W_OK):
             return False, val, "permission_denied"
+        type_path = os.path.join(self.sys_net_dir, self.iface, "type")
+        _, type_err = read_text_no_symlink(type_path)
+        if type_err is not None and _translate_sysfs_error(type_err) == "unsafe_symlink":
+            return False, val, "unsafe_symlink"
         return True, val, "ok"
 
     def _clear_state_file(self) -> None:
+        if os.path.islink(self.state_path):
+            return
         try:
             os.unlink(self.state_path)
         except OSError:
@@ -858,7 +923,21 @@ class ConModeController:
         Must be called while holding ``LabInstanceLock`` so no active probe
         instance is disturbed.
         """
-        state = load_json_opt(self.state_path)
+        state, state_err = _read_state_json_no_symlink(self.state_path)
+        if state_err is not None:
+            return {
+                "status": STATUS_STANDBY,
+                "reason": (
+                    REASON_UNSAFE_SYMLINK
+                    if state_err == "unsafe_symlink"
+                    else REASON_CON_MODE_UNAVAILABLE
+                ),
+                "detail": state_err,
+                "restored": False,
+                "con_mode_path": self.con_mode_path,
+                "state_path": self.state_path,
+            }
+
         cur_val, read_err = _read_con_mode_value(self.con_mode_path)
         if read_err is not None:
             return {
@@ -870,6 +949,7 @@ class ConModeController:
                 ),
                 "detail": read_err,
                 "restored": False,
+                "recovery_attempted": False,
                 "con_mode_path": self.con_mode_path,
             }
 
@@ -883,15 +963,14 @@ class ConModeController:
                 "status": STATUS_LIVE,
                 "reason": REASON_WATCHDOG_CLEAN,
                 "restored": False,
+                "recovery_attempted": False,
                 "current_con_mode": cur_val,
                 "con_mode_path": self.con_mode_path,
             }
 
-        target_restore = CON_MODE_STA
-        if state and isinstance(state.get("original_con_mode"), int):
-            candidate = int(state["original_con_mode"])
-            if candidate != CON_MODE_MONITOR:
-                target_restore = candidate
+        target_restore = _validate_restore_con_mode(
+            state.get("original_con_mode") if state else None
+        )
 
         write_err = _write_con_mode_value(self.con_mode_path, target_restore)
         if write_err is not None:
@@ -904,6 +983,7 @@ class ConModeController:
                 ),
                 "detail": write_err,
                 "restored": False,
+                "recovery_attempted": True,
                 "con_mode_path": self.con_mode_path,
             }
 
@@ -928,6 +1008,7 @@ class ConModeController:
                 ),
                 "detail": detail,
                 "restored": False,
+                "recovery_attempted": True,
                 "previous_con_mode": cur_val,
                 "target_con_mode": target_restore,
                 "restored_con_mode": after_val,
@@ -943,6 +1024,7 @@ class ConModeController:
             "status": STATUS_LIVE,
             "reason": REASON_WATCHDOG_RESTORED,
             "restored": True,
+            "recovery_attempted": True,
             "previous_con_mode": cur_val,
             "restored_con_mode": after_val,
             "iface": self.iface,
@@ -970,29 +1052,39 @@ class ConModeController:
 
         # Never record monitor mode (4) as the restore target; fall back to STA (0)
         # or a prior breadcrumb's original value.
-        restore_target = cur_val
-        if restore_target == CON_MODE_MONITOR:
-            prior_state = load_json_opt(self.state_path)
-            if prior_state and isinstance(prior_state.get("original_con_mode"), int):
-                cand = int(prior_state["original_con_mode"])
-                restore_target = cand if cand != CON_MODE_MONITOR else CON_MODE_STA
-            else:
-                restore_target = CON_MODE_STA
+        if cur_val == CON_MODE_MONITOR:
+            prior_state, state_err = _read_state_json_no_symlink(self.state_path)
+            if state_err is not None:
+                return False, state_err
+            restore_target = _validate_restore_con_mode(
+                prior_state.get("original_con_mode") if prior_state else None
+            )
+        else:
+            restore_target = _validate_restore_con_mode(cur_val)
+
+        if os.path.islink(self.state_path):
+            return False, "unsafe_symlink"
+
+        try:
+            write_json_atomic(
+                self.state_path,
+                {
+                    "active": True,
+                    "pid": os.getpid(),
+                    "con_mode_path": self.con_mode_path,
+                    "original_con_mode": restore_target,
+                    "target_con_mode": CON_MODE_MONITOR,
+                    "ts": time.time(),
+                    "utc": utc_iso(),
+                },
+            )
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                return False, "unsafe_symlink"
+            err_no = exc.errno if exc.errno is not None else type(exc).__name__
+            return False, f"state_write_failed:{err_no}"
 
         self._original_mode = restore_target
-
-        write_json_atomic(
-            self.state_path,
-            {
-                "active": True,
-                "pid": os.getpid(),
-                "con_mode_path": self.con_mode_path,
-                "original_con_mode": restore_target,
-                "target_con_mode": CON_MODE_MONITOR,
-                "ts": time.time(),
-                "utc": utc_iso(),
-            },
-        )
 
         write_err = _write_con_mode_value(self.con_mode_path, CON_MODE_MONITOR)
         if write_err is not None:
@@ -1073,7 +1165,7 @@ class RawPacketSource:
         *,
         settle_timeout_s: float = DEFAULT_MONITOR_SETTLE_TIMEOUT_S,
         settle_poll_s: float = DEFAULT_MONITOR_SETTLE_POLL_S,
-        sys_net_dir: str = DEFAULT_SYS_NET_DIR,
+        sys_net_dir: Union[str, os.PathLike[str]] = DEFAULT_SYS_NET_DIR,
     ) -> None:
         self.iface = iface
         self.bufsize = int(bufsize)
@@ -1223,10 +1315,17 @@ def run_capture(
     """Run a bounded radiotap capture (or watchdog restore) with full safety guards."""
     if mode not in ("binned", "frames"):
         raise ValueError(f"Unsupported capture mode: {mode!r}")
-    if not watchdog_only and (duration_s <= 0.0 or duration_s > MAX_DURATION_S):
-        raise ValueError(
-            f"duration_s must be in (0, {MAX_DURATION_S}], got {duration_s}"
-        )
+    if not watchdog_only:
+        if (
+            not math.isfinite(duration_s)
+            or duration_s <= 0.0
+            or duration_s > MAX_DURATION_S
+        ):
+            raise ValueError(
+                f"duration_s must be in (0, {MAX_DURATION_S}], got {duration_s}"
+            )
+        if mode == "binned" and bin_ms <= 0:
+            raise ValueError("bin_ms must be > 0")
 
     source_env = os.environ if env is None else env
     if lockfile is None or (
@@ -1333,6 +1432,25 @@ def run_capture(
                 writer.append(summary)
             return summary
 
+        if watchdog_res.get("status") != STATUS_LIVE:
+            summary = {
+                "kind": "summary",
+                "ts": time.time(),
+                "utc": utc_iso(),
+                "status": STATUS_STANDBY,
+                "reason": str(watchdog_res.get("reason") or REASON_CON_MODE_UNAVAILABLE),
+                "detail": str(watchdog_res.get("detail") or "watchdog_restore_failed"),
+                "con_mode_path": con_mode_path,
+                "transport": transport,
+                "watchdog": watchdog_res,
+                "frames_parsed": 0,
+                "frames_malformed": 0,
+                "records_written": 0,
+            }
+            if writer is not None:
+                writer.append(summary)
+            return summary
+
         available, _, avail_detail = controller.check_available()
         if not available:
             summary = {
@@ -1377,7 +1495,11 @@ def run_capture(
             signal.signal(signal.SIGINT, _handle_signal)
             signal.signal(signal.SIGTERM, _handle_signal)
 
-        source = packet_source if packet_source is not None else RawPacketSource(iface=iface)
+        source = (
+            packet_source
+            if packet_source is not None
+            else RawPacketSource(iface=iface, sys_net_dir=sys_net_dir)
+        )
         frames_parsed = 0
         frames_malformed = 0
         records_written = 0
@@ -1392,7 +1514,7 @@ def run_capture(
             entered, enter_detail = controller.enter_monitor_mode()
             if not entered:
                 status = STATUS_STANDBY
-                reason = REASON_CON_MODE_UNAVAILABLE
+                reason = _map_enter_monitor_refusal_reason(enter_detail)
                 detail = enter_detail
             else:
                 try:
@@ -1402,9 +1524,11 @@ def run_capture(
                     reason = REASON_RAW_SOCKET_UNAVAILABLE
                     detail = f"{type(exc).__name__}:{exc.errno}"
                 else:
-                    aggregator = RssiBinAggregator(bin_ms=bin_ms) if mode == "binned" else None
-                    deadline = time.monotonic() + float(duration_s)
+                    aggregator: Optional[RssiBinAggregator] = None
                     try:
+                        if mode == "binned":
+                            aggregator = RssiBinAggregator(bin_ms=bin_ms)
+                        deadline = time.monotonic() + float(duration_s)
                         while not stop_flag:
                             rem = deadline - time.monotonic()
                             if rem <= 0.0:
@@ -1422,24 +1546,42 @@ def run_capture(
                                 bssids_seen.add(parsed.bssid)
                             if mode == "frames":
                                 if writer is not None:
-                                    writer.append(parsed.to_dict())
+                                    try:
+                                        writer.append(parsed.to_dict())
+                                    except OSError as exc:
+                                        status = STATUS_STANDBY
+                                        reason = REASON_STORAGE_WRITE_FAILED
+                                        detail = f"{type(exc).__name__}:{exc.errno}"
+                                        break
                                     records_written += 1
                             elif aggregator is not None:
                                 completed_bin = aggregator.add_frame(parsed)
                                 if completed_bin is not None and writer is not None:
-                                    writer.append(completed_bin)
+                                    try:
+                                        writer.append(completed_bin)
+                                    except OSError as exc:
+                                        status = STATUS_STANDBY
+                                        reason = REASON_STORAGE_WRITE_FAILED
+                                        detail = f"{type(exc).__name__}:{exc.errno}"
+                                        break
                                     records_written += 1
                     except OSError as exc:
                         status = STATUS_STANDBY
                         reason = REASON_RAW_SOCKET_UNAVAILABLE
                         detail = f"{type(exc).__name__}:{exc.errno}"
                     finally:
+                        source.close()
                         if aggregator is not None:
                             final_bin = aggregator.flush()
                             if final_bin is not None and writer is not None:
-                                writer.append(final_bin)
-                                records_written += 1
-                        source.close()
+                                try:
+                                    writer.append(final_bin)
+                                    records_written += 1
+                                except OSError as exc:
+                                    if status == STATUS_LIVE:
+                                        status = STATUS_STANDBY
+                                        reason = REASON_STORAGE_WRITE_FAILED
+                                        detail = f"{type(exc).__name__}:{exc.errno}"
         finally:
             restore_info = controller.restore()
             if install_signals:
@@ -1482,7 +1624,16 @@ def run_capture(
             "restore": restore_info,
         }
         if writer is not None:
-            writer.append(summary)
+            try:
+                writer.append(summary)
+            except OSError as exc:
+                if status == STATUS_LIVE:
+                    status = STATUS_STANDBY
+                    reason = REASON_STORAGE_WRITE_FAILED
+                    detail = f"{type(exc).__name__}:{exc.errno}"
+                    summary["status"] = status
+                    summary["reason"] = reason
+                    summary["detail"] = detail
         return summary
     finally:
         lock.release()
@@ -1620,6 +1771,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     restore_info = summary.get("restore")
     if isinstance(restore_info, dict) and restore_info.get("error"):
         return 1
+    if summary.get("status") != STATUS_LIVE:
+        watchdog_info = summary.get("watchdog")
+        if (
+            isinstance(watchdog_info, dict)
+            and watchdog_info.get("status") != STATUS_LIVE
+            and bool(watchdog_info.get("recovery_attempted"))
+        ):
+            return 1
     return 0
 
 
