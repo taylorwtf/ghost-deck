@@ -2541,5 +2541,388 @@ class TestPerRatePassbandAndAutoLoad(unittest.TestCase):
         self.assertEqual(data["ber"]["bit_errors"], 0)
 
 
+class TestFailClosedSweepReportLoader(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.mkdtemp(prefix="test_ultrasonic_fail_closed_")
+        self.alsa_lock = os.path.join(self.tmpdir, "alsa.lock")
+        self.inst_lock = os.path.join(self.tmpdir, "inst.lock")
+        self.jsonl_path = os.path.join(self.tmpdir, "events.jsonl")
+        self.sentinel = os.path.join(self.tmpdir, "spawned.flag")
+        self.sentinel_bin = _write_executable(
+            os.path.join(self.tmpdir, "sentinel_audio.py"),
+            "#!/usr/bin/env python3\n"
+            "import sys\n"
+            f"open({self.sentinel!r}, 'w').write('SPAWNED')\n"
+            "sys.exit(0)\n",
+        )
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def _write_text(self, name: str, content: str) -> str:
+        path = os.path.join(self.tmpdir, name)
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(content)
+        return path
+
+    def _write_json(self, name: str, obj: object) -> str:
+        return self._write_text(name, json.dumps(obj))
+
+    def test_corrupt_unreadable_non_object_and_non_regular_reports_fail_closed(self) -> None:
+        invalid_utf8 = os.path.join(self.tmpdir, "invalid_utf8.json")
+        with open(invalid_utf8, "wb") as fh:
+            fh.write(b"\xff\xfe\xfd")
+
+        dir_path = os.path.join(self.tmpdir, "report_dir")
+        os.mkdir(dir_path)
+
+        broken_link = os.path.join(self.tmpdir, "broken_link.json")
+        os.symlink(os.path.join(self.tmpdir, "does_not_exist.json"), broken_link)
+
+        cases = [
+            ("truncated", self._write_text("truncated.json", '{"status": "OK", "passband": {')),
+            ("empty", self._write_text("empty.json", "")),
+            ("list_root", self._write_text("list_root.json", "[]")),
+            ("null_root", self._write_text("null_root.json", "null")),
+            ("string_root", self._write_text("string_root.json", '"not-an-object"')),
+            ("int_root", self._write_text("int_root.json", "48000")),
+            ("invalid_utf8", invalid_utf8),
+            ("directory", dir_path),
+            ("broken_symlink", broken_link),
+            ("passband_null", self._write_json("pb_null.json", {"passband": None})),
+            ("passband_list", self._write_json("pb_list.json", {"passband": [19000, 20000]})),
+            ("passband_str", self._write_json("pb_str.json", {"passband": "bad"})),
+            (
+                "per_rate_list",
+                self._write_json(
+                    "pr_list.json",
+                    {
+                        "passband": {
+                            "usable": True,
+                            "recommended_bfsk_hz": [19000.0, 20000.0],
+                            "per_rate": [],
+                        }
+                    },
+                ),
+            ),
+            (
+                "per_rate_null",
+                self._write_json(
+                    "pr_null.json",
+                    {
+                        "passband": {
+                            "usable": True,
+                            "recommended_bfsk_hz": [19000.0, 20000.0],
+                            "per_rate": None,
+                        }
+                    },
+                ),
+            ),
+        ]
+
+        for label, path in cases:
+            with self.subTest(case=label):
+                prof_auto = modem.load_profile_from_sweep_report(
+                    path, modulation=modem.MOD_BFSK, sample_rate=None
+                )
+                self.assertFalse(prof_auto["usable"])
+                self.assertEqual(prof_auto["carriers_hz"], ())
+                self.assertEqual(prof_auto["report_path"], path)
+                self.assertTrue(prof_auto["detail"])
+
+                prof_48k = modem.load_profile_from_sweep_report(
+                    path, modulation=modem.MOD_BFSK, sample_rate=48000
+                )
+                self.assertFalse(prof_48k["usable"])
+                self.assertEqual(prof_48k["carriers_hz"], ())
+                self.assertTrue(prof_48k["detail"])
+
+                # Backward-compatible carrier helper continues returning defaults
+                self.assertEqual(
+                    modem.load_carriers_from_sweep_report(path, modulation=modem.MOD_BFSK),
+                    modem.DEFAULT_BFSK_CARRIERS,
+                )
+
+        # Non-mapping per_rate entry for an explicit rate also fails closed
+        bad_entry = self._write_json(
+            "bad_per_rate_entry.json",
+            {
+                "passband": {
+                    "usable": True,
+                    "recommended_sample_rate_hz": 48000,
+                    "recommended_bfsk_hz": [19000.0, 20000.0],
+                    "per_rate": {"48000": "corrupt"},
+                }
+            },
+        )
+        prof_bad_entry = modem.load_profile_from_sweep_report(
+            bad_entry, modulation=modem.MOD_BFSK, sample_rate=48000
+        )
+        self.assertFalse(prof_bad_entry["usable"])
+        self.assertTrue(prof_bad_entry["detail"])
+
+        # Unreadable file (skip permission check only if running as root)
+        if hasattr(os, "geteuid") and os.geteuid() != 0:
+            unreadable = self._write_json(
+                "unreadable.json",
+                {"passband": {"usable": True, "recommended_bfsk_hz": [19000.0, 20000.0]}},
+            )
+            os.chmod(unreadable, 0o000)
+            try:
+                prof_unreadable = modem.load_profile_from_sweep_report(
+                    unreadable, modulation=modem.MOD_BFSK, sample_rate=None
+                )
+                self.assertFalse(prof_unreadable["usable"])
+                self.assertTrue(prof_unreadable["detail"])
+                self.assertEqual(
+                    modem.load_carriers_from_sweep_report(unreadable, modulation=modem.MOD_BFSK),
+                    modem.DEFAULT_BFSK_CARRIERS,
+                )
+            finally:
+                os.chmod(unreadable, 0o600)
+
+    def test_malformed_recommended_sample_rate_fails_closed_without_legacy_fallthrough(self) -> None:
+        bad_rates = ["96000Hz", "48000", True, False, 48000.0, 0, -48000]
+        for idx, bad_rate in enumerate(bad_rates):
+            with self.subTest(bad_rate=bad_rate):
+                # With per_rate marking 48000 unusable and 96000 usable
+                with_per_rate = self._write_json(
+                    f"malformed_rec_pr_{idx}.json",
+                    {
+                        "status": "OK",
+                        "passband": {
+                            "usable": True,
+                            "recommended_sample_rate_hz": bad_rate,
+                            "recommended_bfsk_hz": [19500.0, 20500.0],
+                            "per_rate": {
+                                "48000": {"rate_hz": 48000, "usable": False, "recommended_bfsk_hz": []},
+                                "96000": {
+                                    "rate_hz": 96000,
+                                    "usable": True,
+                                    "recommended_bfsk_hz": [19500.0, 20500.0],
+                                },
+                            },
+                        },
+                    },
+                )
+                for req in (None, 48000):
+                    prof = modem.load_profile_from_sweep_report(
+                        with_per_rate, modulation=modem.MOD_BFSK, sample_rate=req
+                    )
+                    self.assertFalse(prof["usable"])
+                    self.assertEqual(prof["usable_rates_hz"], [96000])
+                    self.assertIn("recommended_sample_rate_hz", prof["detail"])
+
+                # Without per_rate: must NOT fall through to legacy unlabeled branch
+                without_per_rate = self._write_json(
+                    f"malformed_rec_nopr_{idx}.json",
+                    {
+                        "status": "OK",
+                        "passband": {
+                            "usable": True,
+                            "recommended_sample_rate_hz": bad_rate,
+                            "recommended_bfsk_hz": [19000.0, 20000.0],
+                        },
+                    },
+                )
+                for req in (None, 48000):
+                    prof = modem.load_profile_from_sweep_report(
+                        without_per_rate, modulation=modem.MOD_BFSK, sample_rate=req
+                    )
+                    self.assertFalse(prof["usable"])
+                    self.assertEqual(prof["usable_rates_hz"], [])
+                    self.assertIn("recommended_sample_rate_hz", prof["detail"])
+
+    def test_absent_recommended_rate_checks_per_rate_and_preserves_legacy_and_missing(self) -> None:
+        # 1. Absent recommended_sample_rate_hz + per_rate marks 48000 unusable -> fail closed
+        no_rec_48k_unusable = self._write_json(
+            "no_rec_48k_unusable.json",
+            {
+                "status": "OK",
+                "passband": {
+                    "usable": True,
+                    "recommended_bfsk_hz": [19500.0, 20500.0],
+                    "per_rate": {
+                        "48000": {"rate_hz": 48000, "usable": False, "recommended_bfsk_hz": []},
+                        "96000": {
+                            "rate_hz": 96000,
+                            "usable": True,
+                            "recommended_bfsk_hz": [19500.0, 20500.0],
+                        },
+                    },
+                },
+            },
+        )
+        prof_unusable = modem.load_profile_from_sweep_report(
+            no_rec_48k_unusable, modulation=modem.MOD_BFSK, sample_rate=None
+        )
+        self.assertFalse(prof_unusable["usable"])
+        self.assertEqual(prof_unusable["usable_rates_hz"], [96000])
+        self.assertTrue(prof_unusable["detail"])
+
+        # 2. Absent recommended_sample_rate_hz + per_rate omits 48000 -> fail closed
+        no_rec_48k_missing = self._write_json(
+            "no_rec_48k_missing.json",
+            {
+                "status": "OK",
+                "passband": {
+                    "usable": True,
+                    "recommended_bfsk_hz": [19500.0, 20500.0],
+                    "per_rate": {
+                        "96000": {
+                            "rate_hz": 96000,
+                            "usable": True,
+                            "recommended_bfsk_hz": [19500.0, 20500.0],
+                        },
+                    },
+                },
+            },
+        )
+        prof_missing_48k = modem.load_profile_from_sweep_report(
+            no_rec_48k_missing, modulation=modem.MOD_BFSK, sample_rate=None
+        )
+        self.assertFalse(prof_missing_48k["usable"])
+        self.assertEqual(prof_missing_48k["usable_rates_hz"], [96000])
+
+        # 3. Absent recommended_sample_rate_hz + per_rate marks 48000 usable -> resolves 48000
+        no_rec_48k_ok = self._write_json(
+            "no_rec_48k_ok.json",
+            {
+                "status": "OK",
+                "passband": {
+                    "usable": True,
+                    "recommended_bfsk_hz": [19000.0, 20000.0],
+                    "per_rate": {
+                        "48000": {
+                            "rate_hz": 48000,
+                            "usable": True,
+                            "recommended_bfsk_hz": [19000.0, 20000.0],
+                        },
+                    },
+                },
+            },
+        )
+        prof_48k_ok = modem.load_profile_from_sweep_report(
+            no_rec_48k_ok, modulation=modem.MOD_BFSK, sample_rate=None
+        )
+        self.assertTrue(prof_48k_ok["usable"])
+        self.assertEqual(prof_48k_ok["sample_rate_hz"], 48000)
+        self.assertEqual(prof_48k_ok["carriers_hz"], (19000.0, 20000.0))
+
+        # 4. Valid legacy unlabeled report (no per_rate, no recommended_sample_rate_hz)
+        legacy_path = self._write_json(
+            "legacy_ok.json",
+            {
+                "status": "OK",
+                "passband": {
+                    "usable": True,
+                    "recommended_bfsk_hz": [19000.0, 20000.0],
+                },
+            },
+        )
+        for req in (None, 48000):
+            prof_legacy = modem.load_profile_from_sweep_report(
+                legacy_path, modulation=modem.MOD_BFSK, sample_rate=req
+            )
+            self.assertTrue(prof_legacy["usable"])
+            self.assertEqual(prof_legacy["sample_rate_hz"], 48000)
+            self.assertEqual(prof_legacy["carriers_hz"], (19000.0, 20000.0))
+
+        # 5. Absent report path still returns default fallback
+        absent_path = os.path.join(self.tmpdir, "absent_sweep_report.json")
+        prof_default = modem.load_profile_from_sweep_report(
+            absent_path, modulation=modem.MOD_BFSK, sample_rate=None
+        )
+        self.assertTrue(prof_default["usable"])
+        self.assertEqual(prof_default["source"], "default")
+        self.assertEqual(prof_default["sample_rate_hz"], modem.DEFAULT_SAMPLE_RATE)
+        self.assertEqual(prof_default["carriers_hz"], modem.DEFAULT_BFSK_CARRIERS)
+
+    def test_tx_and_rx_standby_hf_unusable_zero_spawns_and_zero_alsa_lock_on_corrupt_reports(self) -> None:
+        from unittest import mock
+
+        dir_path = os.path.join(self.tmpdir, "dir_report")
+        os.mkdir(dir_path)
+
+        malformed_rate_path = self._write_json(
+            "tx_rx_malformed_rate.json",
+            {
+                "status": "OK",
+                "passband": {
+                    "usable": True,
+                    "recommended_sample_rate_hz": "96000Hz",
+                    "recommended_bfsk_hz": [19500.0, 20500.0],
+                    "per_rate": {
+                        "48000": {"rate_hz": 48000, "usable": False, "recommended_bfsk_hz": []},
+                        "96000": {
+                            "rate_hz": 96000,
+                            "usable": True,
+                            "recommended_bfsk_hz": [19500.0, 20500.0],
+                        },
+                    },
+                },
+            },
+        )
+
+        fixtures = [
+            ("truncated", self._write_text("tx_rx_trunc.json", '{"passband": {'), []),
+            ("empty", self._write_text("tx_rx_empty.json", ""), []),
+            ("list_root", self._write_text("tx_rx_list.json", "[]"), []),
+            ("null_root", self._write_text("tx_rx_null.json", "null"), []),
+            ("directory", dir_path, []),
+            ("non_mapping_passband", self._write_json("tx_rx_pb_list.json", {"passband": []}), []),
+            ("malformed_rate", malformed_rate_path, [96000]),
+        ]
+
+        for label, fixture_path, expected_rates in fixtures:
+            with self.subTest(fixture=label):
+                with mock.patch.object(
+                    modem.acoustic_probe,
+                    "acquire_alsa_lock_nb",
+                    side_effect=AssertionError("ALSA_LOCK must not be acquired on unusable report"),
+                ) as mock_alsa:
+                    tx_res = modem.transmit_packet(
+                        b"FAIL-CLOSED-TX",
+                        modulation=modem.MOD_BFSK,
+                        fec=modem.FEC_HAMMING74,
+                        sweep_report_path=fixture_path,
+                        sample_rate=None,
+                        window_s=2.0,
+                        tinyplay_bin=self.sentinel_bin,
+                        alsa_lock=self.alsa_lock,
+                        lock_file=self.inst_lock,
+                        jsonl_path=self.jsonl_path,
+                        env={ENV_OPT_IN: "1"},
+                    )
+                    self.assertEqual(tx_res["status"], STANDBY_HF_UNUSABLE)
+                    self.assertTrue(tx_res["standby"])
+                    self.assertEqual(tx_res["reason"], STANDBY_HF_UNUSABLE)
+                    self.assertEqual(tx_res["sweep_report_path"], fixture_path)
+                    self.assertEqual(tx_res["usable_sample_rates_hz"], expected_rates)
+                    self.assertTrue(tx_res["detail"])
+
+                    rx_res = modem.receive_packet(
+                        modulation=modem.MOD_BFSK,
+                        fec=modem.FEC_HAMMING74,
+                        sweep_report_path=fixture_path,
+                        sample_rate=None,
+                        window_s=1.0,
+                        tinycap_bin=self.sentinel_bin,
+                        alsa_lock=self.alsa_lock,
+                        lock_file=self.inst_lock,
+                        jsonl_path=self.jsonl_path,
+                        env={ENV_OPT_IN: "1"},
+                    )
+                    self.assertEqual(rx_res["status"], STANDBY_HF_UNUSABLE)
+                    self.assertTrue(rx_res["standby"])
+                    self.assertEqual(rx_res["reason"], STANDBY_HF_UNUSABLE)
+                    self.assertEqual(rx_res["sweep_report_path"], fixture_path)
+                    self.assertEqual(rx_res["usable_sample_rates_hz"], expected_rates)
+                    self.assertTrue(rx_res["detail"])
+
+                    mock_alsa.assert_not_called()
+                    self.assertFalse(os.path.exists(self.sentinel))
+
+
 if __name__ == "__main__":
     unittest.main()
