@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import re
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
@@ -30,6 +31,16 @@ REQUIRED_DTS_BINDINGS = (
 
 _BLOCK_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
 _LINE_COMMENT_RE = re.compile(r"//[^\n]*")
+_SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+
+
+def _is_valid_utc_timestamp(value: str) -> bool:
+    normalized = f"{value[:-1]}+00:00" if value.endswith("Z") else value
+    try:
+        parsed = datetime.fromisoformat(normalized)
+    except ValueError:
+        return False
+    return parsed.tzinfo is not None and parsed.utcoffset() == timedelta(0)
 
 
 def _strip_dts_comments(text: str) -> str:
@@ -195,6 +206,28 @@ def validate_panel_manifest(
         if sec not in data:
             errors.append(f"Missing required manifest section: '{sec}'")
 
+    physical = data.get("physical")
+    physical_verified = False
+    if isinstance(physical, dict):
+        raw_physical_verified = physical.get("verified")
+        if not isinstance(raw_physical_verified, bool):
+            errors.append("physical.verified must be a boolean")
+        else:
+            physical_verified = raw_physical_verified
+    elif "physical" in data:
+        errors.append("physical section must be a JSON object")
+
+    dsi = data.get("dsi")
+    dsi_verified = False
+    if isinstance(dsi, dict):
+        raw_dsi_verified = dsi.get("verified")
+        if not isinstance(raw_dsi_verified, bool):
+            errors.append("dsi.verified must be a boolean")
+        else:
+            dsi_verified = raw_dsi_verified
+    elif "dsi" in data:
+        errors.append("dsi section must be a JSON object")
+
     timings = data.get("timings")
     timings_verified = False
     timing_keys = (
@@ -223,8 +256,53 @@ def validate_panel_manifest(
                     errors.append(
                         f"Verified timings.{timing_key} must be a positive integer"
                     )
+            else:
+                if timings[timing_key] is not None:
+                    errors.append(
+                        f"ZERO-MOCK violation: unverified timings.{timing_key} must remain null"
+                    )
     elif "timings" in data:
         errors.append("timings section must be a JSON object")
+
+    regulators = data.get("regulators")
+    regulators_flags: List[bool] = []
+    if isinstance(regulators, list):
+        if len(regulators) == 0:
+            errors.append("regulators must be a non-empty list")
+        else:
+            for idx, entry in enumerate(regulators):
+                if not isinstance(entry, dict):
+                    errors.append(f"regulators[{idx}] must be a JSON object")
+                    regulators_flags.append(False)
+                    continue
+                raw_reg_verified = entry.get("verified")
+                if not isinstance(raw_reg_verified, bool):
+                    errors.append(f"regulators[{idx}].verified must be a boolean")
+                    regulators_flags.append(False)
+                else:
+                    regulators_flags.append(raw_reg_verified)
+    elif "regulators" in data:
+        errors.append("regulators section must be a non-empty list")
+
+    gpios = data.get("gpios")
+    gpios_flags: List[bool] = []
+    if isinstance(gpios, dict):
+        if len(gpios) == 0:
+            errors.append("gpios must be a non-empty JSON object")
+        else:
+            for gpio_name, entry in gpios.items():
+                if not isinstance(entry, dict):
+                    errors.append(f"gpios.{gpio_name} must be a JSON object")
+                    gpios_flags.append(False)
+                    continue
+                raw_gpio_verified = entry.get("verified")
+                if not isinstance(raw_gpio_verified, bool):
+                    errors.append(f"gpios.{gpio_name}.verified must be a boolean")
+                    gpios_flags.append(False)
+                else:
+                    gpios_flags.append(raw_gpio_verified)
+    elif "gpios" in data:
+        errors.append("gpios section must be a non-empty JSON object")
 
     init_seq = data.get("init_sequence_placeholders")
     init_verified = False
@@ -238,24 +316,65 @@ def validate_panel_manifest(
         if init_verified:
             on_cmds = init_seq.get("on_commands")
             off_cmds = init_seq.get("off_commands")
+            reset_seq = init_seq.get("reset_sequence")
             if not isinstance(on_cmds, list) or len(on_cmds) == 0:
                 errors.append(
                     "Verified init_sequence_placeholders.on_commands must be a non-empty list"
+                )
+            elif any(not isinstance(cmd, str) or not cmd.strip() for cmd in on_cmds):
+                errors.append(
+                    "Verified init_sequence_placeholders.on_commands entries must be non-empty strings"
                 )
             if not isinstance(off_cmds, list) or len(off_cmds) == 0:
                 errors.append(
                     "Verified init_sequence_placeholders.off_commands must be a non-empty list"
                 )
-        else:
-            if init_seq.get("on_commands") != [] or init_seq.get("off_commands") != []:
+            elif any(not isinstance(cmd, str) or not cmd.strip() for cmd in off_cmds):
                 errors.append(
-                    "ZERO-MOCK violation: unverified init_sequence_placeholders commands must remain empty lists"
+                    "Verified init_sequence_placeholders.off_commands entries must be non-empty strings"
+                )
+            if not isinstance(reset_seq, list) or len(reset_seq) == 0:
+                errors.append(
+                    "Verified init_sequence_placeholders.reset_sequence must be a non-empty list"
+                )
+            elif any(
+                item is None or (isinstance(item, str) and not item.strip())
+                for item in reset_seq
+            ):
+                errors.append(
+                    "Verified init_sequence_placeholders.reset_sequence must not contain empty strings or null values"
+                )
+        else:
+            if (
+                init_seq.get("on_commands") != []
+                or init_seq.get("off_commands") != []
+                or init_seq.get("reset_sequence") != []
+            ):
+                errors.append(
+                    "ZERO-MOCK violation: unverified init_sequence_placeholders commands "
+                    "and reset_sequence must remain empty lists"
                 )
     elif "init_sequence_placeholders" in data:
         errors.append("init_sequence_placeholders must be a JSON object")
 
-    any_verified = timings_verified or init_verified
-    all_verified = timings_verified and init_verified
+    any_verified = (
+        physical_verified
+        or dsi_verified
+        or timings_verified
+        or init_verified
+        or any(regulators_flags)
+        or any(gpios_flags)
+    )
+    all_verified = (
+        physical_verified
+        and dsi_verified
+        and timings_verified
+        and init_verified
+        and bool(regulators_flags)
+        and all(regulators_flags)
+        and bool(gpios_flags)
+        and all(gpios_flags)
+    )
 
     has_valid_provenance = False
     if any_verified:
@@ -277,16 +396,31 @@ def validate_panel_manifest(
                 "(source_dtb_sha256, extracted_at_utc, device_model)"
             )
         else:
+            prov_errors: List[str] = []
             missing_prov = [
                 key
                 for key in required_provenance_keys
                 if not isinstance(provenance.get(key), str) or not provenance[key].strip()
             ]
             if missing_prov:
-                errors.append(
+                prov_errors.append(
                     "extraction_provenance missing required non-empty string field(s): "
                     + ", ".join(missing_prov)
                 )
+            raw_sha = provenance.get("source_dtb_sha256")
+            if isinstance(raw_sha, str) and raw_sha.strip():
+                if not _SHA256_RE.fullmatch(raw_sha):
+                    prov_errors.append(
+                        "extraction_provenance.source_dtb_sha256 must be a 64-character hex SHA-256 digest"
+                    )
+            raw_ts = provenance.get("extracted_at_utc")
+            if isinstance(raw_ts, str) and raw_ts.strip():
+                if not _is_valid_utc_timestamp(raw_ts):
+                    prov_errors.append(
+                        "extraction_provenance.extracted_at_utc must be a valid ISO-8601 UTC timestamp"
+                    )
+            if prov_errors:
+                errors.extend(prov_errors)
             else:
                 has_valid_provenance = True
 
