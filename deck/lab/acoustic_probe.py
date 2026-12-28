@@ -1315,7 +1315,9 @@ def run_capture_probe(
     window_s = max(0.05, min(MAX_WINDOW_S, float(window_s)))
     base = {
         "rate_hz": int(rate),
+        "captured_sample_rate_hz": None,
         "channels": int(channels),
+        "captured_channels": None,
         "bits": DEFAULT_BITS,
         "window_s": window_s,
         "active_mode": bool(active_mode),
@@ -1459,9 +1461,29 @@ def run_capture_probe(
             base["detail"] = "invalid wav output: %s" % exc
             return base
 
+        captured_rate = int(pcm["sample_rate"])
+        captured_channels = int(pcm["channels"])
+        base["captured_sample_rate_hz"] = captured_rate
+        base["captured_channels"] = captured_channels
         base["n_frames"] = pcm["n_frames"]
         base["non_zero_frames"] = pcm["non_zero_frames"]
         base["channel_rms"] = [round(r, 6) for r in pcm["channel_rms"]]
+
+        if captured_rate != int(rate):
+            base["status"] = STANDBY_UNSUPPORTED_RATE
+            base["detail"] = (
+                "captured WAV sample rate mismatch: requested %d Hz, got %d Hz"
+                % (int(rate), captured_rate)
+            )
+            return base
+
+        if captured_channels != int(channels):
+            base["status"] = STANDBY_UNSUPPORTED_RATE
+            base["detail"] = (
+                "captured WAV channel mismatch: requested %d, got %d"
+                % (int(channels), captured_channels)
+            )
+            return base
 
         if pcm["n_frames"] <= 0 or pcm["non_zero_frames"] <= 0:
             base["status"] = STANDBY_UNSUPPORTED_RATE
@@ -1484,6 +1506,24 @@ def run_capture_probe(
                 isolate_steady_state=bool(active_mode),
             )
         base["spectrum"] = spec
+        if spec is None:
+            base["status"] = STANDBY_UNSUPPORTED_RATE
+            if active_mode and stimulus_waveform == "fmcw":
+                base["detail"] = (
+                    "unable to compute FMCW spectrum for %.1f-%.1f Hz at %d Hz (%d frames)"
+                    % (
+                        float(carrier_hz),
+                        float(chirp_end_hz),
+                        captured_rate,
+                        pcm["n_frames"],
+                    )
+                )
+            else:
+                base["detail"] = (
+                    "unable to compute spectrum for %.1f Hz at %d Hz (%d frames)"
+                    % (float(carrier_hz), captured_rate, pcm["n_frames"])
+                )
+            return base
         base["status"] = "OK"
         return base
     finally:
@@ -1499,6 +1539,33 @@ def run_capture_probe(
                     pass
 
 
+def _probe_capture_format_matches(probe):
+    """Return True if recorded WAV rate/channels match requested values (or were omitted)."""
+    if not isinstance(probe, dict):
+        return False
+    rate_val = probe.get("rate_hz")
+    captured_rate = probe.get("captured_sample_rate_hz")
+    if captured_rate is not None:
+        if rate_val is None:
+            return False
+        try:
+            if int(captured_rate) != int(rate_val):
+                return False
+        except (TypeError, ValueError):
+            return False
+    channels_val = probe.get("channels")
+    captured_channels = probe.get("captured_channels")
+    if captured_channels is not None:
+        if channels_val is None:
+            return False
+        try:
+            if int(captured_channels) != int(channels_val):
+                return False
+        except (TypeError, ValueError):
+            return False
+    return True
+
+
 def evaluate_graduation_gates(probes, active_probe=None, min_snr_db=10.0):
     """Evaluate graduation gates from real measured probe results."""
     all_runs = list(probes)
@@ -1507,7 +1574,13 @@ def evaluate_graduation_gates(probes, active_probe=None, min_snr_db=10.0):
 
     gate1_pass = any(
         p.get("status") == "OK"
-        and p.get("rate_hz") in (48000, 96000)
+        and _probe_capture_format_matches(p)
+        and (
+            int(p["captured_sample_rate_hz"])
+            if p.get("captured_sample_rate_hz") is not None
+            else p.get("rate_hz")
+        )
+        in (48000, 96000)
         and p.get("clean_sigint_exit") is True
         and (p.get("non_zero_frames") or 0) > 0
         for p in all_runs
@@ -1516,6 +1589,8 @@ def evaluate_graduation_gates(probes, active_probe=None, min_snr_db=10.0):
     gate2_pass = False
     for p in all_runs:
         if p.get("status") != "OK":
+            continue
+        if not _probe_capture_format_matches(p):
             continue
         spec = p.get("spectrum")
         if not spec:
@@ -1610,7 +1685,9 @@ def run_probe_suite(
                 probes.append(
                     {
                         "rate_hz": int(rate),
+                        "captured_sample_rate_hz": None,
                         "channels": int(ch),
+                        "captured_channels": None,
                         "bits": DEFAULT_BITS,
                         "window_s": window_s,
                         "active_mode": False,
@@ -1643,7 +1720,13 @@ def run_probe_suite(
     active_result = None
     if active_mode:
         # Prefer highest passing rate, else first configured rate
-        passing_rates = [p["rate_hz"] for p in probes if p.get("status") == "OK"]
+        passing_rates = [
+            int(p["rate_hz"])
+            for p in probes
+            if p.get("status") == "OK"
+            and p.get("spectrum") is not None
+            and _probe_capture_format_matches(p)
+        ]
         active_rate = max(passing_rates) if passing_rates else int(rates[0])
         active_result = run_capture_probe(
             rate=active_rate,

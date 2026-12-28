@@ -3324,5 +3324,296 @@ class TestCwSteadyStateIsolation(unittest.TestCase):
         self.assertEqual(gates_minimal["gate_2_signal_and_doppler"]["status"], "PASS")
 
 
+class TestAcousticProbeWavValidationAndNullSpectrum(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix="ghost_probe_wav_test_")
+        self.lock_path = os.path.join(self.tmpdir, "alsa_pcm0c8.lock")
+        self.out_path = os.path.join(self.tmpdir, "lab_acoustic.json")
+        acoustic_probe.reset_stop_flag()
+
+    def tearDown(self):
+        acoustic_probe.reset_stop_flag()
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def _write_stub_tinycap(
+        self,
+        name,
+        force_rate=None,
+        force_channels=None,
+        n_frames=None,
+        fallback_96k_to_48k=False,
+    ):
+        script = (
+            "#!/usr/bin/env python3\n"
+            "import math, random, signal, struct, sys, time, wave\n"
+            "args = sys.argv[1:]\n"
+            "out = args[0]\n"
+            "req_rate = int(args[args.index('-r') + 1])\n"
+            "req_ch = int(args[args.index('-c') + 1])\n"
+            f"force_rate = {force_rate!r}\n"
+            f"force_channels = {force_channels!r}\n"
+            f"fixed_frames = {n_frames!r}\n"
+            f"fallback_96k = {fallback_96k_to_48k!r}\n"
+            "actual_rate = force_rate if force_rate is not None else req_rate\n"
+            "if fallback_96k and req_rate == 96000:\n"
+            "    actual_rate = 48000\n"
+            "actual_ch = force_channels if force_channels is not None else req_ch\n"
+            "running = True\n"
+            "def on_int(s, f):\n"
+            "    global running\n"
+            "    running = False\n"
+            "signal.signal(signal.SIGINT, on_int)\n"
+            "with wave.open(out, 'wb') as wf:\n"
+            "    wf.setnchannels(actual_ch)\n"
+            "    wf.setsampwidth(2)\n"
+            "    wf.setframerate(actual_rate)\n"
+            "    wf.writeframes(b'')\n"
+            "while running:\n"
+            "    time.sleep(0.01)\n"
+            "n = fixed_frames if fixed_frames is not None else int(actual_rate * 0.25)\n"
+            "rng = random.Random(11)\n"
+            "buf = []\n"
+            "for i in range(n):\n"
+            "    t = i / float(actual_rate)\n"
+            "    v = 0.35 * math.sin(2.0 * math.pi * 19000.0 * t) + rng.uniform(-0.01, 0.01)\n"
+            "    s = int(max(-32767, min(32767, round(v * 32767))))\n"
+            "    for _ in range(actual_ch):\n"
+            "        buf.append(s)\n"
+            "with wave.open(out, 'wb') as wf:\n"
+            "    wf.setnchannels(actual_ch)\n"
+            "    wf.setsampwidth(2)\n"
+            "    wf.setframerate(actual_rate)\n"
+            "    wf.writeframes(struct.pack('<%dh' % len(buf), *buf))\n"
+            "sys.exit(0)\n"
+        )
+        return _write_executable(os.path.join(self.tmpdir, name), script)
+
+    def _write_stub_tinyplay(self, name="stub_tinyplay.py"):
+        return _write_executable(
+            os.path.join(self.tmpdir, name),
+            "#!/usr/bin/env python3\nimport time\ntime.sleep(5)\n",
+        )
+
+    def test_wav_sample_rate_fallback_fails_closed_and_fails_gate1(self):
+        stub_cap = self._write_stub_tinycap("stub_cap_16k.py", force_rate=16000)
+        probe = acoustic_probe.run_capture_probe(
+            rate=48000,
+            channels=1,
+            window_s=0.1,
+            carrier_hz=19000.0,
+            tinycap_bin=stub_cap,
+            alsa_lock=self.lock_path,
+        )
+        self.assertEqual(probe["status"], acoustic_probe.STANDBY_UNSUPPORTED_RATE)
+        self.assertEqual(probe["rate_hz"], 48000)
+        self.assertEqual(probe["captured_sample_rate_hz"], 16000)
+        self.assertEqual(probe["captured_channels"], 1)
+        self.assertIsNone(probe["spectrum"])
+        self.assertIn("sample rate mismatch", probe["detail"])
+        self.assertIn("48000", probe["detail"])
+        self.assertIn("16000", probe["detail"])
+
+        gates = acoustic_probe.evaluate_graduation_gates([probe])
+        self.assertEqual(gates["gate_1_high_rate_capture"]["status"], "FAIL")
+        self.assertEqual(gates["gate_2_signal_and_doppler"]["status"], "FAIL")
+
+    def test_wav_channel_mismatch_fails_closed_and_fails_gate1(self):
+        stub_cap = self._write_stub_tinycap("stub_cap_mono.py", force_channels=1)
+        probe = acoustic_probe.run_capture_probe(
+            rate=48000,
+            channels=2,
+            window_s=0.1,
+            carrier_hz=19000.0,
+            tinycap_bin=stub_cap,
+            alsa_lock=self.lock_path,
+        )
+        self.assertEqual(probe["status"], acoustic_probe.STANDBY_UNSUPPORTED_RATE)
+        self.assertEqual(probe["rate_hz"], 48000)
+        self.assertEqual(probe["captured_sample_rate_hz"], 48000)
+        self.assertEqual(probe["channels"], 2)
+        self.assertEqual(probe["captured_channels"], 1)
+        self.assertIsNone(probe["spectrum"])
+        self.assertIn("channel mismatch", probe["detail"])
+
+        gates = acoustic_probe.evaluate_graduation_gates([probe])
+        self.assertEqual(gates["gate_1_high_rate_capture"]["status"], "FAIL")
+
+    def test_null_cw_spectrum_fails_closed(self):
+        # 32 non-zero frames at 48 kHz is too short for compute_psd() -> analyze_spectrum() returns None
+        stub_cap = self._write_stub_tinycap("stub_cap_short_cw.py", n_frames=32)
+        probe = acoustic_probe.run_capture_probe(
+            rate=48000,
+            channels=1,
+            window_s=0.1,
+            carrier_hz=19000.0,
+            tinycap_bin=stub_cap,
+            alsa_lock=self.lock_path,
+        )
+        self.assertEqual(probe["status"], acoustic_probe.STANDBY_UNSUPPORTED_RATE)
+        self.assertEqual(probe["captured_sample_rate_hz"], 48000)
+        self.assertEqual(probe["captured_channels"], 1)
+        self.assertIsNone(probe["spectrum"])
+        self.assertIn("unable to compute spectrum", probe["detail"])
+
+        gates = acoustic_probe.evaluate_graduation_gates([probe])
+        self.assertEqual(gates["gate_1_high_rate_capture"]["status"], "FAIL")
+
+    def test_null_fmcw_spectrum_fails_closed(self):
+        # 1000 non-zero frames at 48 kHz is shorter than one 50 ms FMCW sweep (2400 frames) -> analyze_fmcw() returns None
+        stub_cap = self._write_stub_tinycap("stub_cap_short_fmcw.py", n_frames=1000)
+        stub_play = self._write_stub_tinyplay()
+        probe = acoustic_probe.run_capture_probe(
+            rate=48000,
+            channels=1,
+            window_s=0.1,
+            carrier_hz=19000.0,
+            chirp_end_hz=21000.0,
+            active_mode=True,
+            stimulus_waveform="fmcw",
+            tinycap_bin=stub_cap,
+            tinyplay_bin=stub_play,
+            alsa_lock=self.lock_path,
+        )
+        self.assertEqual(probe["status"], acoustic_probe.STANDBY_UNSUPPORTED_RATE)
+        self.assertEqual(probe["captured_sample_rate_hz"], 48000)
+        self.assertEqual(probe["captured_channels"], 1)
+        self.assertIsNone(probe["spectrum"])
+        self.assertIn("unable to compute FMCW spectrum", probe["detail"])
+
+    def test_evaluate_graduation_gates_rejects_mismatched_captured_rate_and_channels(self):
+        cw_spec = {
+            "analysis_mode": acoustic_probe.ANALYSIS_MODE_CW_DOPPLER,
+            "snr_db": 30.0,
+            "doppler": {"dominant_snr_db": 22.0},
+        }
+        fmcw_spec = {
+            "analysis_mode": acoustic_probe.ANALYSIS_MODE_FMCW_DECHIRP,
+            "sweeps_analyzed": 4,
+            "beat_snr_db": 25.0,
+            "motion_contrast_db": 18.0,
+        }
+
+        # Mismatched captured_sample_rate_hz (16 kHz when 48 kHz requested) fails Gate 1 and Gate 2
+        rate_mismatch_cw = {
+            "status": "OK",
+            "rate_hz": 48000,
+            "captured_sample_rate_hz": 16000,
+            "channels": 1,
+            "captured_channels": 1,
+            "clean_sigint_exit": True,
+            "non_zero_frames": 16000,
+            "spectrum": cw_spec,
+        }
+        gates_cw = acoustic_probe.evaluate_graduation_gates([rate_mismatch_cw])
+        self.assertEqual(gates_cw["gate_1_high_rate_capture"]["status"], "FAIL")
+        self.assertEqual(gates_cw["gate_2_signal_and_doppler"]["status"], "FAIL")
+
+        # Even if captured rate is 48 kHz, mismatching requested 96 kHz fails Gate 1 and Gate 2
+        rate_mismatch_fmcw = {
+            "status": "OK",
+            "rate_hz": 96000,
+            "captured_sample_rate_hz": 48000,
+            "channels": 1,
+            "captured_channels": 1,
+            "clean_sigint_exit": True,
+            "non_zero_frames": 48000,
+            "spectrum": fmcw_spec,
+        }
+        gates_fmcw = acoustic_probe.evaluate_graduation_gates(
+            [], active_probe=rate_mismatch_fmcw
+        )
+        self.assertEqual(gates_fmcw["gate_1_high_rate_capture"]["status"], "FAIL")
+        self.assertEqual(gates_fmcw["gate_2_signal_and_doppler"]["status"], "FAIL")
+
+        # Mismatched captured_channels fails Gate 1 and Gate 2
+        channel_mismatch = {
+            "status": "OK",
+            "rate_hz": 48000,
+            "captured_sample_rate_hz": 48000,
+            "channels": 2,
+            "captured_channels": 1,
+            "clean_sigint_exit": True,
+            "non_zero_frames": 48000,
+            "spectrum": cw_spec,
+        }
+        gates_ch = acoustic_probe.evaluate_graduation_gates([channel_mismatch])
+        self.assertEqual(gates_ch["gate_1_high_rate_capture"]["status"], "FAIL")
+        self.assertEqual(gates_ch["gate_2_signal_and_doppler"]["status"], "FAIL")
+
+        # Matching captured_sample_rate_hz and captured_channels pass both gates
+        matching = {
+            "status": "OK",
+            "rate_hz": 48000,
+            "captured_sample_rate_hz": 48000,
+            "channels": 1,
+            "captured_channels": 1,
+            "clean_sigint_exit": True,
+            "non_zero_frames": 48000,
+            "spectrum": cw_spec,
+        }
+        gates_ok = acoustic_probe.evaluate_graduation_gates([matching])
+        self.assertEqual(gates_ok["gate_1_high_rate_capture"]["status"], "PASS")
+        self.assertEqual(gates_ok["gate_2_signal_and_doppler"]["status"], "PASS")
+
+    def test_run_probe_suite_skips_fallback_96khz_and_selects_verified_48khz_active_rate(self):
+        stub_cap = self._write_stub_tinycap(
+            "stub_cap_fallback_96k.py", fallback_96k_to_48k=True
+        )
+        stub_play = self._write_stub_tinyplay()
+
+        res = acoustic_probe.run_probe_suite(
+            rates=(48000, 96000),
+            channels=(1,),
+            window_s=0.1,
+            carrier_hz=19000.0,
+            active_mode=True,
+            stimulus_waveform="sine",
+            tinycap_bin=stub_cap,
+            tinyplay_bin=stub_play,
+            alsa_lock=self.lock_path,
+            out_path=self.out_path,
+        )
+
+        self.assertEqual(res["status"], "OK")
+        self.assertEqual(len(res["probes"]), 2)
+        p48, p96 = res["probes"]
+        self.assertEqual(p48["rate_hz"], 48000)
+        self.assertEqual(p48["captured_sample_rate_hz"], 48000)
+        self.assertEqual(p48["captured_channels"], 1)
+        self.assertEqual(p48["status"], "OK")
+        self.assertIsNotNone(p48["spectrum"])
+
+        self.assertEqual(p96["rate_hz"], 96000)
+        self.assertEqual(p96["captured_sample_rate_hz"], 48000)
+        self.assertEqual(p96["captured_channels"], 1)
+        self.assertEqual(p96["status"], acoustic_probe.STANDBY_UNSUPPORTED_RATE)
+        self.assertIsNone(p96["spectrum"])
+
+        self.assertIsNotNone(res["active_probe"])
+        self.assertEqual(res["active_probe"]["rate_hz"], 48000)
+        self.assertEqual(res["active_probe"]["captured_sample_rate_hz"], 48000)
+        self.assertEqual(res["active_probe"]["status"], "OK")
+        self.assertEqual(
+            res["graduation_gates"]["gate_1_high_rate_capture"]["status"], "PASS"
+        )
+
+    def test_stop_signal_standby_entry_initializes_captured_fields_to_none(self):
+        acoustic_probe._STOP_REQUESTED = True
+        res = acoustic_probe.run_probe_suite(
+            rates=(48000,),
+            channels=(1,),
+            window_s=0.1,
+            tinycap_bin=os.path.join(self.tmpdir, "unused"),
+            alsa_lock=self.lock_path,
+            out_path=self.out_path,
+        )
+        self.assertEqual(res["status"], acoustic_probe.STANDBY_ALSA_BUSY)
+        self.assertEqual(len(res["probes"]), 1)
+        self.assertIn("captured_sample_rate_hz", res["probes"][0])
+        self.assertIn("captured_channels", res["probes"][0])
+        self.assertIsNone(res["probes"][0]["captured_sample_rate_hz"])
+        self.assertIsNone(res["probes"][0]["captured_channels"])
+
+
 if __name__ == "__main__":
     unittest.main()
