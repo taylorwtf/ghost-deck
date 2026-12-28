@@ -330,6 +330,65 @@ class TestRemTypographyStaticAudit(unittest.TestCase):
         self.assertIn("min-width:0", pr_inline_rule.group(1))
         self.assertIn("max-width:100%", pr_inline_rule.group(1))
 
+    def test_operator_roster_card_wrapping_rules(self):
+        css = self._read_index_style()
+        html = self._read_deck_file("index.html")
+
+        roster_rule = re.search(r"(?:^|\n)#opRoster\{([^}]*)\}", css)
+        self.assertIsNotNone(roster_rule, "Expected #opRoster CSS rule in deck/index.html")
+        roster_body = roster_rule.group(1)
+        for prop in ("display:flex", "flex-wrap:wrap", "min-width:0", "max-width:100%"):
+            self.assertIn(prop, roster_body, f"Missing {prop} in #opRoster: {roster_body}")
+
+        card_rule = re.search(r"(?:^|\n)\.op-card\{([^}]*)\}", css)
+        self.assertIsNotNone(card_rule, "Expected .op-card CSS rule in deck/index.html")
+        card_body = card_rule.group(1)
+        for prop in ("display:flex", "min-width:0", "max-width:100%", "box-sizing:border-box"):
+            self.assertIn(prop, card_body, f"Missing {prop} in .op-card: {card_body}")
+
+        img_rule = re.search(r"(?:^|\n)\.op-card img\{([^}]*)\}", css)
+        self.assertIsNotNone(img_rule, "Expected .op-card img CSS rule in deck/index.html")
+        img_body = img_rule.group(1)
+        self.assertIn("flex:0 0 auto", img_body, f"Missing flex:0 0 auto in .op-card img: {img_body}")
+        self.assertIn("width:34px", img_body, f"Expected width:34px in .op-card img: {img_body}")
+
+        label_rule = re.search(r"(?:^|\n)\.op-card \.oc-n\{([^}]*)\}", css)
+        self.assertIsNotNone(label_rule, "Expected .op-card .oc-n CSS rule in deck/index.html")
+        label_body = label_rule.group(1)
+        for prop in (
+            "flex:1 1 auto",
+            "min-width:0",
+            "max-width:100%",
+            "font-size:0.6875rem",
+            "line-height:1.35",
+            "white-space:normal",
+            "overflow-wrap:break-word",
+            "word-wrap:break-word",
+            "word-break:break-word",
+        ):
+            self.assertIn(prop, label_body, f"Missing {prop} in .op-card .oc-n: {label_body}")
+
+        # Chrome 56-safe properties only: no gap, grid, inset, aspect-ratio, overflow-wrap:anywhere, or min/max/clamp()
+        for name, body in (
+            ("#opRoster", roster_body),
+            (".op-card", card_body),
+            (".op-card img", img_body),
+            (".op-card .oc-n", label_body),
+        ):
+            self.assertIsNone(re.search(r"(?:^|;)\s*(?:row-|column-)?gap\s*:", body), f"Found CSS gap in {name}: {body}")
+            self.assertIsNone(re.search(r"display\s*:\s*(?:inline-)?grid\b", body), f"Found CSS grid in {name}: {body}")
+            self.assertIsNone(re.search(r"(?:^|;)\s*inset\s*:", body), f"Found CSS inset in {name}: {body}")
+            self.assertIsNone(re.search(r"(?:^|;)\s*aspect-ratio\s*:", body), f"Found aspect-ratio in {name}: {body}")
+            self.assertNotIn("overflow-wrap:anywhere", body, f"Found overflow-wrap:anywhere in {name}: {body}")
+            self.assertIsNone(re.search(r"\b(?:min|max|clamp)\s*\(", body), f"Found min/max/clamp() in {name}: {body}")
+
+        # renderRoster() must emit .oc-n and not the unstyled .op-cn class
+        render_roster_match = re.search(r"function renderRoster\(\)\{.*?\n \}", html, re.DOTALL)
+        self.assertIsNotNone(render_roster_match, "Expected renderRoster() in deck/index.html")
+        render_roster_src = render_roster_match.group(0)
+        self.assertIn('class="oc-n"', render_roster_src)
+        self.assertNotIn('class="op-cn"', render_roster_src)
+
 
 @unittest.skipUnless(sync_playwright is not None, "playwright is not installed")
 class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
@@ -1671,6 +1730,237 @@ class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
                         # Close drawer before next subtest iteration
                         page.evaluate("() => { if (typeof closeDrawer === 'function') closeDrawer(); else document.getElementById('drawer').style.display = 'none'; }")
                         page.wait_for_timeout(40)
+            finally:
+                ctx.close()
+
+    def test_operator_roster_wraps_long_callsigns_without_horizontal_overflow(self):
+        operators = [
+            {
+                "name": "OPERATOR_HUD",
+                "portrait": "/assets/operator_rig.webp",
+                "video": "",
+                "source": "local",
+            },
+            {
+                "name": "GROK_1735325600_A1B2C3D4",
+                "portrait": "/assets/grok_1735325600_a1b2c3d4.png",
+                "video": "",
+                "source": "grok",
+            },
+            {
+                "name": "GROK_1735325600_CYBER_RECON_02",
+                "portrait": "/assets/grok_1735325600_cyber_recon_02.png",
+                "video": "",
+                "source": "grok",
+            },
+        ]
+        # 1x1 transparent PNG so portrait <img> loads cleanly without 404s
+        tiny_png = (
+            b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+            b"\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\rIDATx\x9cc`\x00\x01"
+            b"\x00\x00\x05\x00\x01\r\n-\xb4\x00\x00\x00\x00IEND\xaeB`\x82"
+        )
+        viewports = (
+            (1280, 800),
+            (600, 960),
+            (360, 640),
+        )
+        for vw, vh in viewports:
+            ctx, page = self._open_deck(vw, vh)
+            try:
+                active_state = {"active": dict(operators[0])}
+                selected_calls = []
+
+                def _handle_op_list(route):
+                    route.fulfill(
+                        status=200,
+                        content_type="application/json",
+                        body=json.dumps(
+                            {
+                                "ok": True,
+                                "items": operators,
+                                "active": active_state["active"],
+                                "grok_ready": False,
+                            }
+                        ),
+                    )
+
+                def _handle_op_select(route):
+                    payload = json.loads(route.request.post_data or "{}")
+                    selected_calls.append(payload.get("name"))
+                    active_state["active"] = payload
+                    route.fulfill(
+                        status=200,
+                        content_type="application/json",
+                        body=json.dumps({"ok": True, "active": payload}),
+                    )
+
+                page.route("**/api/operator/list*", _handle_op_list)
+                page.route("**/api/operator/select*", _handle_op_select)
+                page.route(
+                    "**/assets/grok_*.png*",
+                    lambda route: route.fulfill(status=200, content_type="image/png", body=tiny_png),
+                )
+
+                for root_px, expected_font_px in (("16px", 11.0), ("32px", 22.0)):
+                    with self.subTest(viewport=f"{vw}x{vh}", root_font_size=root_px):
+                        page.evaluate("(sz) => { document.documentElement.style.fontSize = sz; }", root_px)
+                        page.wait_for_timeout(80)
+
+                        # Open Operator Studio drawer
+                        page.evaluate("() => { if (typeof openOpDrawer === 'function') openOpDrawer(); else document.getElementById('opBtn').click(); }")
+                        page.wait_for_selector("#opDrawer", state="visible", timeout=5000)
+                        page.wait_for_function(
+                            "() => document.querySelectorAll('#opRoster .op-card').length === 3",
+                            timeout=5000,
+                        )
+                        page.wait_for_timeout(80)
+
+                        m = page.evaluate(
+                            """() => {
+                                var dr = document.getElementById('opDrawer');
+                                var roster = document.getElementById('opRoster');
+                                var drR = dr.getBoundingClientRect();
+                                var rR = roster.getBoundingClientRect();
+                                var legacyCnCount = roster.querySelectorAll('.op-cn').length;
+                                var cards = Array.from(roster.querySelectorAll('.op-card')).map(function(card) {
+                                    var cr = card.getBoundingClientRect();
+                                    var img = card.querySelector('img');
+                                    var lbl = card.querySelector('.oc-n');
+                                    var ir = img ? img.getBoundingClientRect() : null;
+                                    var lr = lbl ? lbl.getBoundingClientRect() : null;
+                                    var lcs = lbl ? getComputedStyle(lbl) : null;
+                                    return {
+                                        name: lbl ? lbl.textContent.trim() : '',
+                                        active: card.classList.contains('on'),
+                                        left: cr.left,
+                                        right: cr.right,
+                                        top: cr.top,
+                                        bottom: cr.bottom,
+                                        width: cr.width,
+                                        height: cr.height,
+                                        clientW: card.clientWidth,
+                                        scrollW: card.scrollWidth,
+                                        imgW: ir ? ir.width : 0,
+                                        hasOcN: Boolean(lbl),
+                                        labelFontPx: lcs ? parseFloat(lcs.fontSize) : 0,
+                                        labelLeft: lr ? lr.left : 0,
+                                        labelRight: lr ? lr.right : 0,
+                                        labelClientW: lbl ? lbl.clientWidth : 0,
+                                        labelScrollW: lbl ? lbl.scrollWidth : 0
+                                    };
+                                });
+                                return {
+                                    vw: window.innerWidth,
+                                    docScrollW: document.documentElement.scrollWidth,
+                                    drawer: {
+                                        left: drR.left,
+                                        right: drR.right,
+                                        width: drR.width,
+                                        clientW: dr.clientWidth,
+                                        scrollW: dr.scrollWidth
+                                    },
+                                    roster: {
+                                        left: rR.left,
+                                        right: rR.right,
+                                        width: rR.width,
+                                        clientW: roster.clientWidth,
+                                        scrollW: roster.scrollWidth
+                                    },
+                                    legacyCnCount: legacyCnCount,
+                                    cards: cards
+                                };
+                            }"""
+                        )
+
+                        self.assertEqual(m["legacyCnCount"], 0, f"Found unstyled .op-cn elements: {m}")
+                        self.assertEqual(len(m["cards"]), 3)
+
+                        # Zero horizontal overflow on document, #opDrawer, and #opRoster
+                        self.assertLessEqual(
+                            m["docScrollW"],
+                            vw + 1.0,
+                            f"Document overflowed at {vw}x{vh} @ {root_px}: {m}",
+                        )
+                        self.assertLessEqual(
+                            m["drawer"]["scrollW"],
+                            m["drawer"]["clientW"] + 1.0,
+                            f"#opDrawer overflowed horizontally at {vw}x{vh} @ {root_px}: {m}",
+                        )
+                        self.assertLessEqual(
+                            m["drawer"]["right"],
+                            vw + 1.0,
+                            f"#opDrawer extended past viewport at {vw}x{vh} @ {root_px}: {m}",
+                        )
+                        self.assertLessEqual(
+                            m["roster"]["scrollW"],
+                            m["roster"]["clientW"] + 1.0,
+                            f"#opRoster overflowed horizontally at {vw}x{vh} @ {root_px}: {m}",
+                        )
+
+                        for card in m["cards"]:
+                            self.assertTrue(card["hasOcN"], f"Missing .oc-n label in card: {card}")
+                            self.assertAlmostEqual(
+                                card["labelFontPx"],
+                                expected_font_px,
+                                delta=0.15,
+                                msg=f"Unexpected .oc-n font-size at {vw}x{vh} @ {root_px}: {card}",
+                            )
+                            self.assertGreaterEqual(
+                                card["imgW"],
+                                33.5,
+                                f"Portrait thumbnail shrank below 34px at {vw}x{vh} @ {root_px}: {card}",
+                            )
+                            self.assertLessEqual(
+                                card["scrollW"],
+                                card["clientW"] + 1.0,
+                                f".op-card internal horizontal overflow at {vw}x{vh} @ {root_px}: {card}",
+                            )
+                            self.assertLessEqual(
+                                card["right"],
+                                m["drawer"]["right"] + 1.0,
+                                f".op-card overflowed #opDrawer right edge at {vw}x{vh} @ {root_px}: {card} vs {m['drawer']}",
+                            )
+                            self.assertLessEqual(
+                                card["labelRight"],
+                                card["right"] + 1.0,
+                                f".oc-n overflowed .op-card right edge at {vw}x{vh} @ {root_px}: {card}",
+                            )
+                            self.assertLessEqual(
+                                card["labelScrollW"],
+                                card["labelClientW"] + 1.0,
+                                f".oc-n internal horizontal overflow at {vw}x{vh} @ {root_px}: {card}",
+                            )
+
+                        # On wide desktop at 100%, short card should not stretch to full drawer width
+                        if vw == 1280 and root_px == "16px":
+                            hud_card = next(c for c in m["cards"] if c["name"] == "OPERATOR_HUD")
+                            self.assertLess(
+                                hud_card["width"],
+                                m["roster"]["width"] * 0.6,
+                                f"Short card stretched unnecessarily on desktop: {hud_card} vs {m['roster']}",
+                            )
+
+                        # Clicking a wrapped card must select that operator and mark it .on
+                        target_name = "GROK_1735325600_CYBER_RECON_02"
+                        page.locator("#opRoster .op-card", has_text=target_name).first.click()
+                        page.wait_for_function(
+                            """(name) => {
+                                var onCard = document.querySelector('#opRoster .op-card.on .oc-n');
+                                return Boolean(onCard && onCard.textContent.trim() === name);
+                            }""",
+                            arg=target_name,
+                            timeout=5000,
+                        )
+                        self.assertIn(target_name, selected_calls)
+
+                        # Reset active operator & close drawer before next subtest iteration
+                        active_state["active"] = dict(operators[0])
+                        page.click("#opDrwX")
+                        page.wait_for_function(
+                            "() => getComputedStyle(document.getElementById('opDrawer')).display === 'none'",
+                            timeout=3000,
+                        )
             finally:
                 ctx.close()
 

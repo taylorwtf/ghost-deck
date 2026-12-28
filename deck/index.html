@@ -357,12 +357,12 @@ a{color:#2dccd3;color:var(--accent-cold);text-decoration:none}
 #opSrc{flex:1 1 auto;min-width:0;white-space:normal;overflow-wrap:break-word;word-wrap:break-word}
 .op-dot{flex:0 0 auto;width:6px;height:6px;margin-left:8px;border-radius:50%;background:#2dccd3}
 .op-sec-lbl{font-size:0.625rem;font-weight:800;letter-spacing:1.6px;color:#9aa6bd;margin-bottom:8px;font-family:'JetBrains Mono','SF Mono',Menlo,Consolas,monospace}
-#opRoster{display:flex;flex-wrap:wrap}
-.op-card{display:flex;align-items:center;padding:6px 10px;margin:0 8px 8px 0;background:#050810;border:1px solid var(--ui-border-default);border-radius:2px;cursor:pointer;transition:border-color .12s}
+#opRoster{display:flex;flex-wrap:wrap;min-width:0;max-width:100%}
+.op-card{display:flex;align-items:center;min-width:0;max-width:100%;box-sizing:border-box;padding:6px 10px;margin:0 8px 8px 0;background:#050810;border:1px solid var(--ui-border-default);border-radius:2px;cursor:pointer;transition:border-color .12s}
 .op-card:hover{border-color:var(--ui-border-hover)}
 .op-card.on{border-color:var(--ui-border-active);background:#0d1a26}
-.op-card img{width:34px;height:34px;object-fit:cover;border-radius:2px;margin-right:9px;background:#000000;border:1px solid #1e273a}
-.op-card .oc-n{font-size:0.6875rem;font-weight:700;color:#ffffff;letter-spacing:1px}
+.op-card img{flex:0 0 auto;width:34px;height:34px;object-fit:cover;border-radius:2px;margin-right:9px;background:#000000;border:1px solid #1e273a}
+.op-card .oc-n{flex:1 1 auto;min-width:0;max-width:100%;font-size:0.6875rem;font-weight:700;color:#ffffff;letter-spacing:1px;line-height:1.35;white-space:normal;overflow-wrap:break-word;word-wrap:break-word;word-break:break-word}
 .op-card .oc-s{font-size:0.5625rem;color:#8c98b0;letter-spacing:1px;margin-top:2px}
 #opPresets{display:flex;flex-wrap:wrap;margin-bottom:2px}
 .op-chip{display:inline-block;padding:4px 9px;margin:0 6px 6px 0;background:#0d1322;border:1px solid var(--ui-border-default);border-radius:2px;color:#c2cce0;font-size:0.625rem;font-weight:700;letter-spacing:1px;cursor:pointer}
@@ -6265,7 +6265,7 @@ $("repCopy").onclick=function(){var t=document.createRange();t.selectNodeContent
    var it=items[i],on=(act.portrait&&it.portrait===act.portrait);
    h+='<div class="op-card'+(on?' on':'')+'" data-idx="'+i+'">'
     +'<img src="'+esc(it.portrait)+'" alt="'+esc(it.name)+'"/>'
-    +'<div class="op-cn">'+esc(it.name)+'</div></div>';
+    +'<div class="oc-n">'+esc(it.name)+'</div></div>';
   }
   box.innerHTML=h;
   var cards=box.querySelectorAll(".op-card");
