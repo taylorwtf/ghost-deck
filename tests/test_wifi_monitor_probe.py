@@ -130,12 +130,14 @@ class _FakePacketSource:
         *,
         on_open: callable | None = None,
         on_recv: callable | None = None,
+        on_close: callable | None = None,
         raise_on_open: Exception | None = None,
     ) -> None:
         self._packets = list(packets)
         self._idx = 0
         self._on_open = on_open
         self._on_recv = on_recv
+        self._on_close = on_close
         self._raise_on_open = raise_on_open
         self.opened = False
         self.closed = False
@@ -159,6 +161,8 @@ class _FakePacketSource:
 
     def close(self) -> None:
         self.closed = True
+        if self._on_close is not None:
+            self._on_close()
 
 
 class TestRadiotapAndDot11Parser(unittest.TestCase):
@@ -1061,10 +1065,304 @@ class TestConModeLifecycleAndStandby(unittest.TestCase):
         )
 
     def test_invalid_duration_rejected(self) -> None:
-        with self.assertRaises(ValueError):
-            wmp.run_capture(allow_monitor_mode=True, duration_s=0.0)
-        with self.assertRaises(ValueError):
-            wmp.run_capture(allow_monitor_mode=True, duration_s=wmp.MAX_DURATION_S + 1.0)
+        self._write_sysfs("0\n")
+        for bad_duration in (
+            0.0,
+            -1.0,
+            wmp.MAX_DURATION_S + 1.0,
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+        ):
+            with self.subTest(duration_s=bad_duration):
+                with self.assertRaises(ValueError):
+                    wmp.run_capture(
+                        allow_monitor_mode=True,
+                        duration_s=bad_duration,
+                        con_mode_path=self.con_mode,
+                        lockfile=self.lockfile,
+                        state_file=self.state_file,
+                        jsonl_path=self.jsonl_file,
+                        **self._safe_kwargs(),
+                    )
+                self.assertEqual(self._read_sysfs(), "0")
+
+        for cli_val in ("nan", "inf", "-inf"):
+            with self.subTest(cli_duration_s=cli_val):
+                stderr_buf = io.StringIO()
+                with mock.patch("sys.stderr", stderr_buf):
+                    rc = wmp.main(
+                        [
+                            "--allow-monitor-mode",
+                            f"--duration-s={cli_val}",
+                            "--con-mode-path",
+                            self.con_mode,
+                            "--usb-state-path",
+                            self.usb_state,
+                            "--usb-functions-path",
+                            self.usb_functions,
+                            "--lockfile",
+                            self.lockfile,
+                            "--state-file",
+                            self.state_file,
+                            "--jsonl",
+                            self.jsonl_file,
+                        ]
+                    )
+                self.assertEqual(rc, 2)
+                self.assertIn("duration_s", stderr_buf.getvalue())
+                self.assertEqual(self._read_sysfs(), "0")
+
+    def test_source_closed_before_restore_on_final_bin_write_oserror(self) -> None:
+        self._write_sysfs("0\n")
+        events: list[str] = []
+        pkt = _build_beacon_frame(bssid="aa:bb:cc:dd:ee:01", signal_dbm=-52, noise_dbm=-90)
+        source = _FakePacketSource(
+            [(1750000000.01, pkt)],
+            on_close=lambda: events.append("source_close"),
+        )
+        orig_restore = wmp.ConModeController.restore
+
+        def _tracked_restore(ctrl_self):
+            events.append("restore")
+            self.assertTrue(source.closed)
+            return orig_restore(ctrl_self)
+
+        with (
+            mock.patch.object(
+                wmp.RotatingJsonlWriter,
+                "append",
+                side_effect=OSError(errno.ENOSPC, "No space left on device"),
+            ),
+            mock.patch.object(wmp.ConModeController, "restore", autospec=True, side_effect=_tracked_restore),
+        ):
+            res = wmp.run_capture(
+                allow_monitor_mode=True,
+                duration_s=0.05,
+                mode="binned",
+                bin_ms=100,
+                con_mode_path=self.con_mode,
+                lockfile=self.lockfile,
+                state_file=self.state_file,
+                jsonl_path=self.jsonl_file,
+                packet_source=source,
+                poll_timeout_s=0.01,
+                **self._safe_kwargs(),
+            )
+
+        self.assertEqual(events, ["source_close", "restore"])
+        self.assertEqual(res["status"], wmp.STATUS_STANDBY)
+        self.assertEqual(res["reason"], wmp.REASON_STORAGE_WRITE_FAILED)
+        self.assertEqual(res["detail"], f"OSError:{errno.ENOSPC}")
+        self.assertEqual(res["frames_parsed"], 1)
+        self.assertEqual(res["records_written"], 0)
+        self.assertTrue(res["restore"]["restored"])
+        self.assertEqual(self._read_sysfs(), "0")
+
+    def test_in_loop_writer_oserror_reports_storage_error_in_frames_and_binned_modes(self) -> None:
+        pkt1 = _build_beacon_frame(bssid="aa:bb:cc:dd:ee:01", signal_dbm=-50, noise_dbm=-90)
+        pkt2 = _build_beacon_frame(bssid="aa:bb:cc:dd:ee:02", signal_dbm=-60, noise_dbm=-90)
+
+        for mode, packets in (
+            ("frames", [(1750000000.01, pkt1)]),
+            ("binned", [(1750000000.01, pkt1), (1750000000.25, pkt2)]),
+        ):
+            with self.subTest(mode=mode):
+                self._write_sysfs("0\n")
+                events: list[str] = []
+                source = _FakePacketSource(
+                    packets,
+                    on_close=lambda: events.append("source_close"),
+                )
+                orig_restore = wmp.ConModeController.restore
+
+                def _tracked_restore(ctrl_self):
+                    events.append("restore")
+                    self.assertTrue(source.closed)
+                    return orig_restore(ctrl_self)
+
+                with (
+                    mock.patch.object(
+                        wmp.RotatingJsonlWriter,
+                        "append",
+                        side_effect=OSError(errno.ENOSPC, "No space left on device"),
+                    ),
+                    mock.patch.object(
+                        wmp.ConModeController,
+                        "restore",
+                        autospec=True,
+                        side_effect=_tracked_restore,
+                    ),
+                ):
+                    res = wmp.run_capture(
+                        allow_monitor_mode=True,
+                        duration_s=0.1,
+                        mode=mode,
+                        bin_ms=100,
+                        con_mode_path=self.con_mode,
+                        lockfile=self.lockfile,
+                        state_file=self.state_file,
+                        jsonl_path=self.jsonl_file,
+                        packet_source=source,
+                        poll_timeout_s=0.01,
+                        **self._safe_kwargs(),
+                    )
+
+                self.assertEqual(events, ["source_close", "restore"])
+                self.assertEqual(res["status"], wmp.STATUS_STANDBY)
+                self.assertEqual(res["reason"], wmp.REASON_STORAGE_WRITE_FAILED)
+                self.assertNotEqual(res["reason"], wmp.REASON_RAW_SOCKET_UNAVAILABLE)
+                self.assertEqual(res["detail"], f"OSError:{errno.ENOSPC}")
+                self.assertTrue(res["restore"]["restored"])
+                self.assertEqual(self._read_sysfs(), "0")
+
+    def test_summary_writer_oserror_records_storage_error_and_returns_summary(self) -> None:
+        self._write_sysfs("0\n")
+        pkt = _build_beacon_frame(bssid="aa:bb:cc:dd:ee:01", signal_dbm=-55, noise_dbm=-90)
+        source = _FakePacketSource([(1750000000.01, pkt)])
+        orig_append = wmp.RotatingJsonlWriter.append
+
+        def _fail_only_summary(writer_self, record):
+            if record.get("kind") == "summary":
+                raise OSError(errno.ENOSPC, "No space left on device")
+            return orig_append(writer_self, record)
+
+        with mock.patch.object(
+            wmp.RotatingJsonlWriter,
+            "append",
+            autospec=True,
+            side_effect=_fail_only_summary,
+        ):
+            res = wmp.run_capture(
+                allow_monitor_mode=True,
+                duration_s=0.05,
+                mode="frames",
+                con_mode_path=self.con_mode,
+                lockfile=self.lockfile,
+                state_file=self.state_file,
+                jsonl_path=self.jsonl_file,
+                packet_source=source,
+                poll_timeout_s=0.01,
+                **self._safe_kwargs(),
+            )
+
+        self.assertEqual(res["status"], wmp.STATUS_STANDBY)
+        self.assertEqual(res["reason"], wmp.REASON_STORAGE_WRITE_FAILED)
+        self.assertEqual(res["detail"], f"OSError:{errno.ENOSPC}")
+        self.assertEqual(res["frames_parsed"], 1)
+        self.assertEqual(res["records_written"], 1)
+        self.assertTrue(res["restore"]["restored"])
+        self.assertEqual(self._read_sysfs(), "0")
+
+    def test_socket_oserror_preserved_when_flush_and_summary_writes_also_fail(self) -> None:
+        self._write_sysfs("0\n")
+        events: list[str] = []
+        pkt = _build_beacon_frame(bssid="aa:bb:cc:dd:ee:01", signal_dbm=-52, noise_dbm=-90)
+
+        def _on_recv(idx: int) -> None:
+            if idx >= 1:
+                raise OSError(errno.ENETDOWN, "Network is down")
+
+        source = _FakePacketSource(
+            [(1750000000.01, pkt)],
+            on_recv=_on_recv,
+            on_close=lambda: events.append("source_close"),
+        )
+        orig_restore = wmp.ConModeController.restore
+
+        def _tracked_restore(ctrl_self):
+            events.append("restore")
+            self.assertTrue(source.closed)
+            return orig_restore(ctrl_self)
+
+        with (
+            mock.patch.object(
+                wmp.RotatingJsonlWriter,
+                "append",
+                side_effect=OSError(errno.ENOSPC, "No space left on device"),
+            ),
+            mock.patch.object(
+                wmp.ConModeController,
+                "restore",
+                autospec=True,
+                side_effect=_tracked_restore,
+            ),
+        ):
+            res = wmp.run_capture(
+                allow_monitor_mode=True,
+                duration_s=0.2,
+                mode="binned",
+                bin_ms=100,
+                con_mode_path=self.con_mode,
+                lockfile=self.lockfile,
+                state_file=self.state_file,
+                jsonl_path=self.jsonl_file,
+                packet_source=source,
+                poll_timeout_s=0.01,
+                **self._safe_kwargs(),
+            )
+
+        self.assertEqual(events, ["source_close", "restore"])
+        self.assertEqual(res["status"], wmp.STATUS_STANDBY)
+        self.assertEqual(res["reason"], wmp.REASON_RAW_SOCKET_UNAVAILABLE)
+        self.assertEqual(res["detail"], f"OSError:{errno.ENETDOWN}")
+        self.assertTrue(res["restore"]["restored"])
+        self.assertEqual(self._read_sysfs(), "0")
+
+    def test_restore_failure_after_storage_write_error_keeps_standby_and_exits_1(self) -> None:
+        self._write_sysfs("0\n")
+        pkt = _build_beacon_frame(bssid="aa:bb:cc:dd:ee:01", signal_dbm=-52, noise_dbm=-90)
+        source = _FakePacketSource([(1750000000.01, pkt)])
+        stdout_buf = io.StringIO()
+
+        with (
+            mock.patch.object(wmp, "RawPacketSource", return_value=source),
+            mock.patch.object(
+                wmp,
+                "check_transport_safety",
+                return_value={"safe": True, "reason": "OK"},
+            ),
+            mock.patch.object(
+                wmp.RotatingJsonlWriter,
+                "append",
+                side_effect=OSError(errno.ENOSPC, "No space left on device"),
+            ),
+            mock.patch.object(
+                wmp.ConModeController,
+                "restore",
+                return_value={"restored": False, "target": 0, "error": "con_mode_restore_failed"},
+            ),
+            mock.patch("sys.stdout", stdout_buf),
+        ):
+            rc = wmp.main(
+                [
+                    "--allow-monitor-mode",
+                    "--duration-s",
+                    "0.05",
+                    "--mode",
+                    "frames",
+                    "--con-mode-path",
+                    self.con_mode,
+                    "--usb-state-path",
+                    self.usb_state,
+                    "--usb-functions-path",
+                    self.usb_functions,
+                    "--lockfile",
+                    self.lockfile,
+                    "--state-file",
+                    self.state_file,
+                    "--jsonl",
+                    self.jsonl_file,
+                    "--json",
+                ]
+            )
+
+        self.assertEqual(rc, 1)
+        summary = json.loads(stdout_buf.getvalue().strip())
+        self.assertEqual(summary["status"], wmp.STATUS_STANDBY)
+        self.assertEqual(summary["reason"], wmp.REASON_STORAGE_WRITE_FAILED)
+        self.assertEqual(summary["restore"]["error"], "con_mode_restore_failed")
+        self.assertTrue(source.closed)
 
 
 class TestRawPacketSourceAndHardening(unittest.TestCase):
