@@ -21,7 +21,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
 import signal
 import sys
 import time
@@ -61,6 +60,7 @@ from deck.lab.rfmap.model import (
     is_valid_rssi,
     is_valid_variance,
     normalize_bssid,
+    parse_finite_timestamp,
 )
 from deck.lab.runtime import (
     LabInstanceLock,
@@ -113,12 +113,7 @@ def parse_live_snapshot(
     if not isinstance(payload, Mapping):
         return None, None
     raw_ts = payload.get("sample_ts", payload.get("ts"))
-    sample_ts: Optional[float] = None
-    if raw_ts is not None:
-        try:
-            sample_ts = float(raw_ts)
-        except (TypeError, ValueError):
-            sample_ts = None
+    sample_ts = parse_finite_timestamp(raw_ts)
 
     observations: Dict[str, Dict[str, float]] = {}
     if isinstance(payload.get("bssids"), Mapping):
@@ -249,14 +244,7 @@ class RfmapInferenceWorker:
             calibration=None,
             config=self.scorer_config,
         )
-        safe_sample_ts: Optional[float] = None
-        if sample_ts is not None and not isinstance(sample_ts, bool):
-            try:
-                v = float(sample_ts)
-                if math.isfinite(v):
-                    safe_sample_ts = v
-            except (TypeError, ValueError):
-                safe_sample_ts = None
+        safe_sample_ts = parse_finite_timestamp(sample_ts)
         rooms_out = [
             scorer._standby_room_entry(r.room_id, REASON_UNCALIBRATED)
             for r in fp.rooms
