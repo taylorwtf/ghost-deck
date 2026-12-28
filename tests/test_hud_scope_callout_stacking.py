@@ -360,7 +360,7 @@ class TestHudScopeCalloutStackingBrowser(unittest.TestCase):
                                 w: w,
                                 h: h
                             });
-                        } else if (fl === "#e21b79" && h === 15) {
+                        } else if (fl === "#e21b79" && h === 24) {
                             pills.push({
                                 seq: seq,
                                 x: x,
