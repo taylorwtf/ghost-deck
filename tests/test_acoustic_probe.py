@@ -2559,6 +2559,143 @@ class TestBlackmanHarrisAndFmcwDechirp(unittest.TestCase):
                     gates["gate_2_signal_and_doppler"]["status"], "FAIL"
                 )
 
+    def test_fmcw_ambient_ultrasonic_tones_fail_closed_without_chirp_sync(self):
+        rate = 48000
+        n = int(round(rate * 1.5))
+        for tone_hz in (19503.0, 19753.0):
+            rng = random.Random(int(tone_hz))
+            raw = [
+                0.05 * math.sin(2.0 * math.pi * tone_hz * (i / float(rate)))
+                + rng.gauss(0.0, 0.002)
+                for i in range(n)
+            ]
+            samples = self._quantize_samples(raw)
+            spec = acoustic_probe.analyze_fmcw(
+                samples,
+                sample_rate=rate,
+                freq_start_hz=19000.0,
+                freq_end_hz=21000.0,
+                sweep_s=0.1,
+            )
+            self.assertIsNotNone(spec)
+            self.assertFalse(spec["chirp_synced"])
+            self.assertLess(
+                spec["sync_peak_ratio"], acoustic_probe.FMCW_MIN_SYNC_PEAK_RATIO
+            )
+            self.assertIsNotNone(spec["beat_snr_db"])
+            self.assertIsNone(spec["motion_peak_hz"])
+            self.assertIsNone(spec["motion_range_m"])
+            self.assertIsNone(spec["motion_noise_floor_power"])
+            self.assertIsNone(spec["motion_contrast_db"])
+
+            probe = {
+                "status": "OK",
+                "rate_hz": rate,
+                "clean_sigint_exit": True,
+                "non_zero_frames": n,
+                "spectrum": spec,
+            }
+            gates = acoustic_probe.evaluate_graduation_gates([], active_probe=probe)
+            self.assertEqual(gates["gate_2_signal_and_doppler"]["status"], "FAIL")
+
+    def test_evaluate_graduation_gates_enforces_fmcw_chirp_sync(self):
+        def _probe(spectrum):
+            return {
+                "status": "OK",
+                "rate_hz": 48000,
+                "clean_sigint_exit": True,
+                "non_zero_frames": 48000,
+                "spectrum": spectrum,
+            }
+
+        # Explicit chirp_synced=False must fail even with high SNR/contrast and sync_peak_ratio
+        gates_unsynced_flag = acoustic_probe.evaluate_graduation_gates(
+            [],
+            active_probe=_probe(
+                {
+                    "analysis_mode": acoustic_probe.ANALYSIS_MODE_FMCW_DECHIRP,
+                    "sweeps_analyzed": 8,
+                    "sync_peak_ratio": 12.0,
+                    "chirp_synced": False,
+                    "beat_snr_db": 42.0,
+                    "motion_contrast_db": 42.0,
+                }
+            ),
+        )
+        self.assertEqual(
+            gates_unsynced_flag["gate_2_signal_and_doppler"]["status"], "FAIL"
+        )
+        self.assertIn(
+            "chirp-synchronized",
+            gates_unsynced_flag["gate_2_signal_and_doppler"]["requirement"],
+        )
+
+        # sync_peak_ratio below threshold must fail whether chirp_synced is omitted or True
+        for extra in ({}, {"chirp_synced": True}):
+            spec = {
+                "analysis_mode": acoustic_probe.ANALYSIS_MODE_FMCW_DECHIRP,
+                "sweeps_analyzed": 8,
+                "sync_peak_ratio": acoustic_probe.FMCW_MIN_SYNC_PEAK_RATIO - 0.1,
+                "beat_snr_db": 42.0,
+                "motion_contrast_db": 42.0,
+            }
+            spec.update(extra)
+            gates_low_ratio = acoustic_probe.evaluate_graduation_gates(
+                [], active_probe=_probe(spec)
+            )
+            self.assertEqual(
+                gates_low_ratio["gate_2_signal_and_doppler"]["status"], "FAIL"
+            )
+
+        # Omitting both chirp_synced and sync_peak_ratio must fail closed
+        gates_missing_sync = acoustic_probe.evaluate_graduation_gates(
+            [],
+            active_probe=_probe(
+                {
+                    "analysis_mode": acoustic_probe.ANALYSIS_MODE_FMCW_DECHIRP,
+                    "sweeps_analyzed": 8,
+                    "beat_snr_db": 42.0,
+                    "motion_contrast_db": 42.0,
+                }
+            ),
+        )
+        self.assertEqual(
+            gates_missing_sync["gate_2_signal_and_doppler"]["status"], "FAIL"
+        )
+
+        # Synchronized payload with chirp_synced=True and ratio >= threshold passes
+        gates_synced = acoustic_probe.evaluate_graduation_gates(
+            [],
+            active_probe=_probe(
+                {
+                    "analysis_mode": acoustic_probe.ANALYSIS_MODE_FMCW_DECHIRP,
+                    "sweeps_analyzed": 8,
+                    "sync_peak_ratio": acoustic_probe.FMCW_MIN_SYNC_PEAK_RATIO,
+                    "chirp_synced": True,
+                    "beat_snr_db": 25.0,
+                    "motion_contrast_db": 18.0,
+                }
+            ),
+        )
+        self.assertEqual(gates_synced["gate_2_signal_and_doppler"]["status"], "PASS")
+
+        # Saved legacy payload omitting chirp_synced passes when sync_peak_ratio >= threshold
+        gates_legacy_synced = acoustic_probe.evaluate_graduation_gates(
+            [],
+            active_probe=_probe(
+                {
+                    "analysis_mode": acoustic_probe.ANALYSIS_MODE_FMCW_DECHIRP,
+                    "sweeps_analyzed": 8,
+                    "sync_peak_ratio": acoustic_probe.FMCW_MIN_SYNC_PEAK_RATIO + 2.0,
+                    "beat_snr_db": 25.0,
+                    "motion_contrast_db": 18.0,
+                }
+            ),
+        )
+        self.assertEqual(
+            gates_legacy_synced["gate_2_signal_and_doppler"]["status"], "PASS"
+        )
+
 
 class TestCwSteadyStateIsolation(unittest.TestCase):
     def setUp(self):

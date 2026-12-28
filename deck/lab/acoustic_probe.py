@@ -64,6 +64,7 @@ SPEED_OF_SOUND_M_S = 343.0
 
 ANALYSIS_MODE_CW_DOPPLER = "cw_doppler"
 ANALYSIS_MODE_FMCW_DECHIRP = "fmcw_dechirp"
+FMCW_MIN_SYNC_PEAK_RATIO = 6.0
 BLACKMAN_HARRIS_SIDELOBE_FLOOR_DB = -90.0
 BLACKMAN_HARRIS_MAINLOBE_HALF_BINS = 4.0
 
@@ -832,7 +833,7 @@ def _find_chirp_sync_offset(samples, sweep_frames, ref_exp):
     best_lag, peak_ratio = _correlate_period(folded)
     # Fallback to highest-energy single-sweep correlation if coherent folding
     # had weak stationary direct path or was diluted by pre-roll silence/noise
-    if peak_ratio < 6.0 and n_full > 1:
+    if peak_ratio < FMCW_MIN_SYNC_PEAK_RATIO and n_full > 1:
         best_period = 0
         best_energy = -1.0
         for m in range(n_full):
@@ -1083,7 +1084,9 @@ def analyze_fmcw(
     edge_steady_ratio = 0.5
     edge_min_snr = 2.5
 
-    if sync_peak_ratio >= 6.0 and max(sweep_beat_snr_db) >= active_sweep_min_snr_db:
+    chirp_synced = bool(sync_peak_ratio >= FMCW_MIN_SYNC_PEAK_RATIO)
+
+    if chirp_synced and max(sweep_beat_snr_db) >= active_sweep_min_snr_db:
         strong_indices = [
             m
             for m in range(available_sweeps)
@@ -1163,7 +1166,7 @@ def analyze_fmcw(
     motion_peak_power = 0.0
     motion_noise_floor = None
 
-    if n_sweeps >= 2:
+    if chirp_synced and n_sweeps >= 2:
         # Normalize each active sweep's complex spectrum by its own RMS amplitude
         # before clutter subtraction so scalar gain changes (e.g., Android AGC
         # steps) do not create false stationary clutter residuals.
@@ -1231,6 +1234,7 @@ def analyze_fmcw(
         "sync_offset_samples": sync_offset,
         "sync_offset_s": round(sync_offset / float(sample_rate), 6),
         "sync_peak_ratio": round(sync_peak_ratio, 2),
+        "chirp_synced": chirp_synced,
         "beat_band_hz": [beat_min_hz, beat_max_hz],
         "beat_peak_hz": round(beat_pk_hz, 2),
         "beat_range_m": round(beat_range_m, 3),
@@ -1597,6 +1601,22 @@ def evaluate_graduation_gates(probes, active_probe=None, min_snr_db=10.0):
             continue
         analysis_mode = spec.get("analysis_mode")
         if analysis_mode == ANALYSIS_MODE_FMCW_DECHIRP:
+            chirp_synced = spec.get("chirp_synced")
+            if chirp_synced is not None and chirp_synced is not True:
+                continue
+            sync_peak_ratio = spec.get("sync_peak_ratio")
+            if sync_peak_ratio is not None:
+                try:
+                    sync_ratio_val = float(sync_peak_ratio)
+                except (TypeError, ValueError):
+                    continue
+                if (
+                    not math.isfinite(sync_ratio_val)
+                    or sync_ratio_val < FMCW_MIN_SYNC_PEAK_RATIO
+                ):
+                    continue
+            elif chirp_synced is not True:
+                continue
             sweeps = spec.get("sweeps_analyzed") or 0
             beat_snr = spec.get("beat_snr_db")
             motion_contrast = spec.get("motion_contrast_db")
@@ -1646,7 +1666,12 @@ def evaluate_graduation_gates(probes, active_probe=None, min_snr_db=10.0):
             "status": "PASS" if gate1_pass else "FAIL",
         },
         "gate_2_signal_and_doppler": {
-            "requirement": "CW: >= 10 dB carrier SNR and >= 10 dB Doppler shift (+/- 20 to 200 Hz); FMCW: >= 10 dB dechirped beat SNR and >= 10 dB multi-sweep motion contrast.",
+            "requirement": (
+                "CW: >= 10 dB carrier SNR and >= 10 dB Doppler shift (+/- 20 to 200 Hz); "
+                "FMCW: chirp-synchronized (sync peak ratio >= %.1f), >= 10 dB dechirped beat SNR, "
+                "and >= 10 dB multi-sweep motion contrast."
+                % FMCW_MIN_SYNC_PEAK_RATIO
+            ),
             "status": "PASS" if gate2_pass else "FAIL",
         },
         "gate_3_ptt_soak": {
