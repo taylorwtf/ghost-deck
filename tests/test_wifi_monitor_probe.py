@@ -3765,5 +3765,336 @@ class TestStaSettleAndLinkUpRetries(unittest.TestCase):
         self.assertFalse(emitted["watchdog"]["recovery_attempted"])
 
 
+class TestStateFileRestoreAndRefusalGuards(unittest.TestCase):
+    """Regression tests for state-file symlink/write guards, restore validation, and refusal mapping."""
+
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.mkdtemp(prefix="wmp_state_guards_")
+        self.con_mode = os.path.join(self.tmpdir, "con_mode")
+        with open(self.con_mode, "w", encoding="utf-8") as fh:
+            fh.write("0\n")
+        self.lockfile = os.path.join(self.tmpdir, "prima_con_mode.lock")
+        self.state_file = os.path.join(self.tmpdir, "con_mode_state.json")
+        self.jsonl_file = os.path.join(self.tmpdir, "capture.jsonl")
+        self.usb_state = os.path.join(self.tmpdir, "usb_state")
+        self.usb_functions = os.path.join(self.tmpdir, "usb_functions")
+        with open(self.usb_state, "w", encoding="utf-8") as fh:
+            fh.write("CONFIGURED\n")
+        with open(self.usb_functions, "w", encoding="utf-8") as fh:
+            fh.write("adb\n")
+        self.sys_net_dir = os.path.join(self.tmpdir, "sys_class_net")
+        os.makedirs(os.path.join(self.sys_net_dir, "wlan0"), exist_ok=True)
+        with open(os.path.join(self.sys_net_dir, "wlan0", "type"), "w", encoding="utf-8") as fh:
+            fh.write("1\n")
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def _read_con_mode(self) -> str:
+        with open(self.con_mode, "r", encoding="utf-8") as fh:
+            return fh.read().strip()
+
+    def _ok_runner(self, cmd: list[str], timeout_s: float = 5.0) -> wmp.CommandResult:
+        if list(cmd)[:3] == ["ip", "link", "set"]:
+            return wmp.CommandResult(returncode=0)
+        return wmp.CommandResult(returncode=1)
+
+    def test_failed_state_write_leaves_con_mode_untouched_and_skips_spurious_restore(self) -> None:
+        with open(self.con_mode, "w", encoding="utf-8") as fh:
+            fh.write("2\n")
+        blocked_parent = os.path.join(self.tmpdir, "blocked_parent_file")
+        with open(blocked_parent, "w", encoding="utf-8") as fh:
+            fh.write("not a directory\n")
+        blocked_state = os.path.join(blocked_parent, "con_mode_state.json")
+
+        ip_calls = {"n": 0}
+
+        def _counting_runner(cmd, timeout_s: float = 5.0) -> wmp.CommandResult:
+            if list(cmd)[:3] == ["ip", "link", "set"]:
+                ip_calls["n"] += 1
+                return wmp.CommandResult(returncode=0)
+            return wmp.CommandResult(returncode=1)
+
+        ctrl = wmp.ConModeController(
+            con_mode_path=self.con_mode,
+            state_path=blocked_state,
+            env={},
+            usb_state_path=self.usb_state,
+            usb_functions_path=self.usb_functions,
+            command_runner=_counting_runner,
+            sys_net_dir=self.sys_net_dir,
+        )
+        entered, detail = ctrl.enter_monitor_mode()
+        self.assertFalse(entered)
+        self.assertTrue(detail.startswith("state_write_failed:"), detail)
+        self.assertIsNone(ctrl.original_mode)
+        self.assertFalse(ctrl.in_monitor_mode)
+        self.assertEqual(self._read_con_mode(), "2")
+        self.assertEqual(ip_calls["n"], 0)
+
+        summary = wmp.run_capture(
+            allow_monitor_mode=True,
+            duration_s=0.05,
+            con_mode_path=self.con_mode,
+            lockfile=self.lockfile,
+            state_file=blocked_state,
+            jsonl_path=self.jsonl_file,
+            packet_source=_FakePacketSource([]),
+            poll_timeout_s=0.01,
+            env={},
+            usb_state_path=self.usb_state,
+            usb_functions_path=self.usb_functions,
+            command_runner=_counting_runner,
+            sys_net_dir=self.sys_net_dir,
+        )
+        self.assertEqual(summary["status"], wmp.STATUS_STANDBY)
+        self.assertEqual(summary["reason"], wmp.REASON_CON_MODE_UNAVAILABLE)
+        self.assertTrue(summary["detail"].startswith("state_write_failed:"), summary["detail"])
+        self.assertEqual(
+            summary["restore"],
+            {"restored": False, "target": None, "error": None},
+        )
+        self.assertEqual(self._read_con_mode(), "2")
+        self.assertEqual(ip_calls["n"], 0)
+
+    def test_symlinked_state_file_fails_closed_without_unlinking_or_writing_con_mode(self) -> None:
+        target_json = os.path.join(self.tmpdir, "real_state.json")
+        runtime.write_json_atomic(
+            target_json,
+            {"active": True, "pid": 99999, "original_con_mode": 1, "target_con_mode": 4},
+        )
+        os.symlink(target_json, self.state_file)
+
+        # 1. watchdog_restore with con_mode=4 must fail closed and leave symlink & con_mode intact
+        with open(self.con_mode, "w", encoding="utf-8") as fh:
+            fh.write("4\n")
+        ctrl = wmp.ConModeController(
+            con_mode_path=self.con_mode,
+            state_path=self.state_file,
+            env={},
+            usb_state_path=self.usb_state,
+            usb_functions_path=self.usb_functions,
+            command_runner=self._ok_runner,
+            sys_net_dir=self.sys_net_dir,
+        )
+        wd_res = ctrl.watchdog_restore()
+        self.assertEqual(wd_res["status"], wmp.STATUS_STANDBY)
+        self.assertEqual(wd_res["reason"], wmp.REASON_UNSAFE_SYMLINK)
+        self.assertEqual(wd_res["detail"], "unsafe_symlink")
+        self.assertFalse(wd_res["restored"])
+        self.assertTrue(os.path.islink(self.state_file))
+        self.assertEqual(self._read_con_mode(), "4")
+
+        # 2. enter_monitor_mode with con_mode=4 and con_mode=0 must reject symlinked state_path
+        for initial_mode in ("4", "0"):
+            with self.subTest(initial_mode=initial_mode):
+                with open(self.con_mode, "w", encoding="utf-8") as fh:
+                    fh.write(f"{initial_mode}\n")
+                entered, detail = ctrl.enter_monitor_mode()
+                self.assertFalse(entered)
+                self.assertEqual(detail, "unsafe_symlink")
+                self.assertIsNone(ctrl.original_mode)
+                self.assertTrue(os.path.islink(self.state_file))
+                self.assertEqual(self._read_con_mode(), initial_mode)
+
+        # 3. run_capture returns STATUS_STANDBY + REASON_UNSAFE_SYMLINK without unlinking or writing
+        with open(self.con_mode, "w", encoding="utf-8") as fh:
+            fh.write("0\n")
+        summary = wmp.run_capture(
+            allow_monitor_mode=True,
+            duration_s=0.05,
+            con_mode_path=self.con_mode,
+            lockfile=self.lockfile,
+            state_file=self.state_file,
+            jsonl_path=self.jsonl_file,
+            packet_source=_FakePacketSource([]),
+            poll_timeout_s=0.01,
+            env={},
+            usb_state_path=self.usb_state,
+            usb_functions_path=self.usb_functions,
+            command_runner=self._ok_runner,
+            sys_net_dir=self.sys_net_dir,
+        )
+        self.assertEqual(summary["status"], wmp.STATUS_STANDBY)
+        self.assertEqual(summary["reason"], wmp.REASON_UNSAFE_SYMLINK)
+        self.assertEqual(summary["detail"], "unsafe_symlink")
+        self.assertTrue(os.path.islink(self.state_file))
+        self.assertEqual(self._read_con_mode(), "0")
+
+    def test_missing_and_malformed_state_file_still_recovers_stuck_monitor_mode(self) -> None:
+        for case_name, content in (
+            ("missing", None),
+            ("malformed_json", "{not-valid-json"),
+            ("non_dict_json", "[1, 2, 3]\n"),
+        ):
+            with self.subTest(case=case_name):
+                with open(self.con_mode, "w", encoding="utf-8") as fh:
+                    fh.write("4\n")
+                if content is None:
+                    if os.path.exists(self.state_file):
+                        os.unlink(self.state_file)
+                else:
+                    with open(self.state_file, "w", encoding="utf-8") as fh:
+                        fh.write(content)
+                ctrl = wmp.ConModeController(
+                    con_mode_path=self.con_mode,
+                    state_path=self.state_file,
+                    env={},
+                    usb_state_path=self.usb_state,
+                    usb_functions_path=self.usb_functions,
+                    command_runner=self._ok_runner,
+                    sys_net_dir=self.sys_net_dir,
+                )
+                res = ctrl.watchdog_restore()
+                self.assertEqual(res["status"], wmp.STATUS_LIVE)
+                self.assertEqual(res["reason"], wmp.REASON_WATCHDOG_RESTORED)
+                self.assertTrue(res["restored"])
+                self.assertEqual(res["restored_con_mode"], wmp.CON_MODE_STA)
+                self.assertEqual(self._read_con_mode(), "0")
+
+    def test_invalid_original_con_mode_values_fall_back_to_sta_and_valid_preserved(self) -> None:
+        invalid_candidates = [True, False, -7, wmp.CON_MODE_MONITOR, 99, "2"]
+        for bad_val in invalid_candidates:
+            with self.subTest(path="watchdog_restore", bad_val=bad_val):
+                with open(self.con_mode, "w", encoding="utf-8") as fh:
+                    fh.write("4\n")
+                runtime.write_json_atomic(
+                    self.state_file,
+                    {"active": True, "pid": 12345, "original_con_mode": bad_val},
+                )
+                ctrl = wmp.ConModeController(
+                    con_mode_path=self.con_mode,
+                    state_path=self.state_file,
+                    env={},
+                    usb_state_path=self.usb_state,
+                    usb_functions_path=self.usb_functions,
+                    command_runner=self._ok_runner,
+                    sys_net_dir=self.sys_net_dir,
+                )
+                res = ctrl.watchdog_restore()
+                self.assertTrue(res["restored"])
+                self.assertEqual(res["restored_con_mode"], wmp.CON_MODE_STA)
+                self.assertEqual(self._read_con_mode(), "0")
+
+            with self.subTest(path="enter_monitor_mode", bad_val=bad_val):
+                with open(self.con_mode, "w", encoding="utf-8") as fh:
+                    fh.write("4\n")
+                runtime.write_json_atomic(
+                    self.state_file,
+                    {"active": True, "pid": 12345, "original_con_mode": bad_val},
+                )
+                ctrl = wmp.ConModeController(
+                    con_mode_path=self.con_mode,
+                    state_path=self.state_file,
+                    env={},
+                    usb_state_path=self.usb_state,
+                    usb_functions_path=self.usb_functions,
+                    command_runner=self._ok_runner,
+                    sys_net_dir=self.sys_net_dir,
+                )
+                entered, detail = ctrl.enter_monitor_mode()
+                self.assertTrue(entered, detail)
+                self.assertEqual(ctrl.original_mode, wmp.CON_MODE_STA)
+                restored = ctrl.restore()
+                self.assertTrue(restored["restored"])
+                self.assertEqual(restored["target"], wmp.CON_MODE_STA)
+                self.assertEqual(self._read_con_mode(), "0")
+
+        # Valid non-STA mode (2) must remain preserved in both paths
+        with open(self.con_mode, "w", encoding="utf-8") as fh:
+            fh.write("4\n")
+        runtime.write_json_atomic(
+            self.state_file,
+            {"active": True, "pid": 12345, "original_con_mode": 2},
+        )
+        ctrl_valid = wmp.ConModeController(
+            con_mode_path=self.con_mode,
+            state_path=self.state_file,
+            env={},
+            usb_state_path=self.usb_state,
+            usb_functions_path=self.usb_functions,
+            command_runner=self._ok_runner,
+            sys_net_dir=self.sys_net_dir,
+        )
+        entered_v, detail_v = ctrl_valid.enter_monitor_mode()
+        self.assertTrue(entered_v, detail_v)
+        self.assertEqual(ctrl_valid.original_mode, 2)
+        restored_v = ctrl_valid.restore()
+        self.assertTrue(restored_v["restored"])
+        self.assertEqual(restored_v["target"], 2)
+        self.assertEqual(self._read_con_mode(), "2")
+
+    def test_run_capture_forwards_sys_net_dir_to_raw_packet_source(self) -> None:
+        captured_kwargs: dict[str, object] = {}
+        custom_sys_net = Path(self.sys_net_dir)
+
+        # Verify RawPacketSource accepts PathLike directly
+        direct_src = wmp.RawPacketSource(iface="wlan0", sys_net_dir=custom_sys_net)
+        self.assertEqual(direct_src.sys_net_dir, os.fspath(custom_sys_net))
+
+        class _SpyPacketSource(_FakePacketSource):
+            def __init__(self, *, iface: str = wmp.DEFAULT_IFACE, sys_net_dir=wmp.DEFAULT_SYS_NET_DIR) -> None:
+                super().__init__([])
+                captured_kwargs["iface"] = iface
+                captured_kwargs["sys_net_dir"] = sys_net_dir
+
+        with mock.patch.object(wmp, "RawPacketSource", side_effect=_SpyPacketSource):
+            summary = wmp.run_capture(
+                allow_monitor_mode=True,
+                duration_s=0.05,
+                iface="wlan0",
+                con_mode_path=self.con_mode,
+                lockfile=self.lockfile,
+                state_file=self.state_file,
+                jsonl_path=self.jsonl_file,
+                packet_source=None,
+                poll_timeout_s=0.01,
+                env={},
+                usb_state_path=self.usb_state,
+                usb_functions_path=self.usb_functions,
+                command_runner=self._ok_runner,
+                sys_net_dir=custom_sys_net,
+            )
+
+        self.assertEqual(captured_kwargs.get("iface"), "wlan0")
+        self.assertEqual(captured_kwargs.get("sys_net_dir"), custom_sys_net)
+        self.assertEqual(summary["status"], wmp.STATUS_STANDBY)
+        self.assertEqual(summary["reason"], wmp.REASON_NO_FRAMES_CAPTURED)
+
+    def test_run_capture_preserves_specific_enter_monitor_mode_refusal_reasons(self) -> None:
+        cases = [
+            ("unsafe_symlink", wmp.REASON_UNSAFE_SYMLINK),
+            ("readback_failed:unsafe_symlink", wmp.REASON_UNSAFE_SYMLINK),
+            (wmp.REASON_WIFI_TRANSPORT_REFUSED, wmp.REASON_WIFI_TRANSPORT_REFUSED),
+            (wmp.REASON_USB_ADB_UNVERIFIED, wmp.REASON_USB_ADB_UNVERIFIED),
+            ("permission_denied", wmp.REASON_CON_MODE_UNAVAILABLE),
+        ]
+        for enter_detail, expected_reason in cases:
+            with self.subTest(enter_detail=enter_detail):
+                with mock.patch.object(
+                    wmp.ConModeController,
+                    "enter_monitor_mode",
+                    return_value=(False, enter_detail),
+                ):
+                    summary = wmp.run_capture(
+                        allow_monitor_mode=True,
+                        duration_s=0.05,
+                        con_mode_path=self.con_mode,
+                        lockfile=self.lockfile,
+                        state_file=self.state_file,
+                        jsonl_path=self.jsonl_file,
+                        packet_source=_FakePacketSource([]),
+                        poll_timeout_s=0.01,
+                        env={},
+                        usb_state_path=self.usb_state,
+                        usb_functions_path=self.usb_functions,
+                        command_runner=self._ok_runner,
+                        sys_net_dir=self.sys_net_dir,
+                    )
+                self.assertEqual(summary["status"], wmp.STATUS_STANDBY)
+                self.assertEqual(summary["reason"], expected_reason)
+                self.assertEqual(summary["detail"], enter_detail)
+
+
 if __name__ == "__main__":
     unittest.main()
