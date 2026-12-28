@@ -1305,6 +1305,7 @@ def demodulate_wav(
     """Read a 16-bit PCM WAV file and demodulate an ultrasonic FSK packet."""
     pcm = acoustic_probe.read_wav_pcm16(wav_path)
     captured_rate = int(pcm["sample_rate"])
+    captured_channels = int(pcm["channels"])
     if pcm["n_frames"] <= 0 or pcm["non_zero_frames"] <= 0:
         return {
             "decoded": False,
@@ -1318,6 +1319,7 @@ def demodulate_wav(
             "modulation": modulation,
             "fec": fec,
             "sample_rate_hz": captured_rate,
+            "captured_channels": captured_channels,
         }
     result = demodulate_samples(
         pcm["channel_samples"][0],
@@ -1328,6 +1330,7 @@ def demodulate_wav(
         samples_per_symbol=samples_per_symbol,
     )
     result["sample_rate_hz"] = captured_rate
+    result["captured_channels"] = captured_channels
     return result
 
 
@@ -1726,6 +1729,27 @@ def receive_packet(
                 detail=f"tinycap exited with code {rc}",
             )
 
+        pcm, wav_err = acoustic_probe.read_and_validate_wav_pcm16(
+            cap_wav, expected_rate=resolved_rate, expected_channels=1
+        )
+        if wav_err is not None:
+            return standby_report(
+                stage="stage2_modem_rx",
+                status=STANDBY_UNSUPPORTED_RATE,
+                reason=STANDBY_UNSUPPORTED_RATE,
+                detail=wav_err,
+                extra={
+                    "sample_rate_hz": int(resolved_rate),
+                    "captured_sample_rate_hz": (
+                        int(pcm["sample_rate"]) if pcm is not None else None
+                    ),
+                    "channels": 1,
+                    "captured_channels": (
+                        int(pcm["channels"]) if pcm is not None else None
+                    ),
+                },
+            )
+
         try:
             demod = demodulate_wav(
                 cap_wav,
@@ -1759,6 +1783,25 @@ def receive_packet(
                 },
             )
 
+        captured_channels = demod.get("captured_channels")
+        if captured_channels is None or int(captured_channels) != 1:
+            return standby_report(
+                stage="stage2_modem_rx",
+                status=STANDBY_UNSUPPORTED_RATE,
+                reason=STANDBY_UNSUPPORTED_RATE,
+                detail=(
+                    f"captured WAV channel mismatch: requested 1, got {captured_channels}"
+                ),
+                extra={
+                    "sample_rate_hz": int(resolved_rate),
+                    "captured_sample_rate_hz": int(captured_rate),
+                    "channels": 1,
+                    "captured_channels": (
+                        int(captured_channels) if captured_channels is not None else None
+                    ),
+                },
+            )
+
         # JSON-safe payload representation (only emit payload when CRC-16 passes)
         record: Dict[str, Any] = {
             "ts": time.strftime("%FT%T%z"),
@@ -1779,6 +1822,9 @@ def receive_packet(
             "fec": fec,
             "carriers_hz": list(validated_carriers),
             "sample_rate_hz": int(resolved_rate),
+            "captured_sample_rate_hz": int(captured_rate),
+            "channels": 1,
+            "captured_channels": int(captured_channels),
             "window_s": win,
             "max_payload_bytes": max_payload,
             "unverified_hardware_assumptions": dict(UNVERIFIED_HARDWARE_ASSUMPTIONS),
