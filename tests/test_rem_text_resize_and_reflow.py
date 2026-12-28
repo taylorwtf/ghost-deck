@@ -130,6 +130,32 @@ class TestRemTypographyStaticAudit(unittest.TestCase):
         self.assertIsNotNone(fk_sw)
         self.assertIn("flex:0 0 auto", fk_sw.group(0))
 
+    def test_presence_now_chip_wrapping_rules(self):
+        css = self._read_index_style()
+        chip_rule = re.search(r"#presNow \.chip\{([^}]*)\}", css)
+        self.assertIsNotNone(chip_rule, "Expected #presNow .chip CSS rule in deck/index.html")
+        body = chip_rule.group(1)
+        for prop in (
+            "display:inline-block",
+            "max-width:100%",
+            "box-sizing:border-box",
+            "white-space:normal",
+            "word-wrap:break-word",
+            "overflow-wrap:break-word",
+            "word-break:break-word",
+            "vertical-align:top",
+            "padding:5px 11px",
+            "margin:0 8px 8px 0",
+            "font-size:0.6875rem",
+        ):
+            self.assertIn(prop, body)
+        # Chrome 56-safe properties only
+        self.assertIsNone(re.search(r"(?:^|;)\s*(?:row-|column-)?gap\s*:", body))
+        self.assertIsNone(re.search(r"display\s*:\s*(?:inline-)?grid", body))
+        self.assertIsNone(re.search(r"(?:^|;)\s*(?:inset|aspect-ratio)\s*:", body))
+        self.assertIsNone(re.search(r"\b(?:min|max|clamp)\(", body))
+        self.assertNotIn(":focus-visible", css)
+
     def test_hud_narr_and_alrbox_wrapping_rules(self):
         css = self._read_index_style()
 
@@ -333,6 +359,65 @@ class TestRemTypographyStaticAudit(unittest.TestCase):
         self.assertIsNotNone(pr_inline_rule, "Expected .pr b,.pr span CSS rule in deck/index.html")
         self.assertIn("min-width:0", pr_inline_rule.group(1))
         self.assertIn("max-width:100%", pr_inline_rule.group(1))
+
+    def test_operator_roster_card_wrapping_rules(self):
+        css = self._read_index_style()
+        html = self._read_deck_file("index.html")
+
+        roster_rule = re.search(r"(?:^|\n)#opRoster\{([^}]*)\}", css)
+        self.assertIsNotNone(roster_rule, "Expected #opRoster CSS rule in deck/index.html")
+        roster_body = roster_rule.group(1)
+        for prop in ("display:flex", "flex-wrap:wrap", "min-width:0", "max-width:100%"):
+            self.assertIn(prop, roster_body, f"Missing {prop} in #opRoster: {roster_body}")
+
+        card_rule = re.search(r"(?:^|\n)\.op-card\{([^}]*)\}", css)
+        self.assertIsNotNone(card_rule, "Expected .op-card CSS rule in deck/index.html")
+        card_body = card_rule.group(1)
+        for prop in ("display:flex", "min-width:0", "max-width:100%", "box-sizing:border-box"):
+            self.assertIn(prop, card_body, f"Missing {prop} in .op-card: {card_body}")
+
+        img_rule = re.search(r"(?:^|\n)\.op-card img\{([^}]*)\}", css)
+        self.assertIsNotNone(img_rule, "Expected .op-card img CSS rule in deck/index.html")
+        img_body = img_rule.group(1)
+        self.assertIn("flex:0 0 auto", img_body, f"Missing flex:0 0 auto in .op-card img: {img_body}")
+        self.assertIn("width:34px", img_body, f"Expected width:34px in .op-card img: {img_body}")
+
+        label_rule = re.search(r"(?:^|\n)\.op-card \.oc-n\{([^}]*)\}", css)
+        self.assertIsNotNone(label_rule, "Expected .op-card .oc-n CSS rule in deck/index.html")
+        label_body = label_rule.group(1)
+        for prop in (
+            "flex:1 1 auto",
+            "min-width:0",
+            "max-width:100%",
+            "font-size:0.6875rem",
+            "line-height:1.35",
+            "white-space:normal",
+            "overflow-wrap:break-word",
+            "word-wrap:break-word",
+            "word-break:break-word",
+        ):
+            self.assertIn(prop, label_body, f"Missing {prop} in .op-card .oc-n: {label_body}")
+
+        # Chrome 56-safe properties only: no gap, grid, inset, aspect-ratio, overflow-wrap:anywhere, or min/max/clamp()
+        for name, body in (
+            ("#opRoster", roster_body),
+            (".op-card", card_body),
+            (".op-card img", img_body),
+            (".op-card .oc-n", label_body),
+        ):
+            self.assertIsNone(re.search(r"(?:^|;)\s*(?:row-|column-)?gap\s*:", body), f"Found CSS gap in {name}: {body}")
+            self.assertIsNone(re.search(r"display\s*:\s*(?:inline-)?grid\b", body), f"Found CSS grid in {name}: {body}")
+            self.assertIsNone(re.search(r"(?:^|;)\s*inset\s*:", body), f"Found CSS inset in {name}: {body}")
+            self.assertIsNone(re.search(r"(?:^|;)\s*aspect-ratio\s*:", body), f"Found aspect-ratio in {name}: {body}")
+            self.assertNotIn("overflow-wrap:anywhere", body, f"Found overflow-wrap:anywhere in {name}: {body}")
+            self.assertIsNone(re.search(r"\b(?:min|max|clamp)\s*\(", body), f"Found min/max/clamp() in {name}: {body}")
+
+        # renderRoster() must emit .oc-n and not the unstyled .op-cn class
+        render_roster_match = re.search(r"function renderRoster\(\)\{.*?\n \}", html, re.DOTALL)
+        self.assertIsNotNone(render_roster_match, "Expected renderRoster() in deck/index.html")
+        render_roster_src = render_roster_match.group(0)
+        self.assertIn('class="oc-n"', render_roster_src)
+        self.assertNotIn('class="op-cn"', render_roster_src)
 
 
 @unittest.skipUnless(sync_playwright is not None, "playwright is not installed")
@@ -578,6 +663,178 @@ class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
                         self.assertLessEqual(item["right"], 320.5, f"Legend item overflowed 320px at {root_px}: {item}")
         finally:
             ctx.close()
+
+    def test_presence_now_chips_wrap_without_overflow_and_open_drawer(self):
+        long_ssid = "UltraLongUnbrokenEnterpriseWirelessSSIDName_01_5GHz_Secure"
+        short_ssid = "Studio_5G"
+        long_key = "w:aa:bb:cc:dd:ee:91"
+        short_key = "w:aa:bb:cc:dd:ee:92"
+        viewports = (
+            (320, 568),
+            (360, 640),
+            (600, 960),
+        )
+        for vw, vh in viewports:
+            ctx, page = self._open_deck(vw, vh)
+            try:
+                page.route(
+                    "**/api/contact*",
+                    lambda route: route.fulfill(
+                        status=200,
+                        content_type="application/json",
+                        body=json.dumps(
+                            {
+                                "key": long_key,
+                                "facts": {
+                                    "ssid": long_ssid,
+                                    "bssid": "aa:bb:cc:dd:ee:91",
+                                    "mhz": 5180,
+                                    "chan": 36,
+                                    "rssi": -49,
+                                    "cipher": "WPA3-SAE",
+                                },
+                                "watch": False,
+                                "note": "",
+                                "active_days_7d": 1,
+                                "hist": [],
+                            }
+                        ),
+                    ),
+                )
+                page.evaluate(
+                    """(cfg) => {
+                        if (typeof pauseLiveLink === 'function') pauseLiveLink();
+                        var tab = document.querySelector('#tabs .tab[data-v="pres"]');
+                        if (tab) tab.click();
+                        INS = {
+                            contacts: {}
+                        };
+                        INS.contacts[cfg.longKey] = {
+                            label: cfg.longSsid,
+                            last_ago: 12,
+                            dwell_h: 2.5,
+                            slope: 0.0,
+                            close: -49,
+                            hours: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 3]
+                        };
+                        INS.contacts[cfg.shortKey] = {
+                            label: cfg.shortSsid,
+                            last_ago: 20,
+                            dwell_h: 1.0,
+                            slope: 0.0,
+                            close: -62,
+                            hours: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]
+                        };
+                        if (typeof loadPres === 'function') loadPres();
+                    }""",
+                    {
+                        "longKey": long_key,
+                        "longSsid": long_ssid,
+                        "shortKey": short_key,
+                        "shortSsid": short_ssid,
+                    },
+                )
+                page.wait_for_function("() => document.querySelectorAll('#presNow .chip').length === 2")
+
+                for root_px in ("16px", "32px"):
+                    with self.subTest(viewport=f"{vw}x{vh}", root_font_size=root_px):
+                        page.evaluate("(sz) => { document.documentElement.style.fontSize = sz; }", root_px)
+                        page.wait_for_timeout(80)
+                        m = page.evaluate(
+                            """() => {
+                                var main = document.getElementById('main');
+                                var vp = document.getElementById('v-pres');
+                                var pn = document.getElementById('presNow');
+                                var mainR = main.getBoundingClientRect();
+                                var pnR = pn.getBoundingClientRect();
+                                var chips = Array.from(pn.querySelectorAll('.chip')).map(function(el) {
+                                    var r = el.getBoundingClientRect();
+                                    return {
+                                        text: el.textContent.trim(),
+                                        dataK: el.getAttribute('data-k') || '',
+                                        left: r.left,
+                                        right: r.right,
+                                        width: r.width,
+                                        height: r.height,
+                                        scrollW: el.scrollWidth,
+                                        clientW: el.clientWidth
+                                    };
+                                });
+                                return {
+                                    vw: window.innerWidth,
+                                    docScrollW: document.documentElement.scrollWidth,
+                                    vpClientW: vp.clientWidth,
+                                    vpScrollW: vp.scrollWidth,
+                                    pnClientW: pn.clientWidth,
+                                    pnScrollW: pn.scrollWidth,
+                                    pnRect: { left: pnR.left, right: pnR.right },
+                                    mainRect: { left: mainR.left, right: mainR.right },
+                                    chips: chips
+                                };
+                            }"""
+                        )
+
+                        self.assertLessEqual(
+                            m["vpScrollW"],
+                            m["vpClientW"],
+                            f"#v-pres overflowed horizontally at {vw}x{vh} @ {root_px}: {m}",
+                        )
+                        self.assertLessEqual(
+                            m["pnScrollW"],
+                            m["pnClientW"],
+                            f"#presNow overflowed horizontally at {vw}x{vh} @ {root_px}: {m}",
+                        )
+                        self.assertLessEqual(
+                            m["docScrollW"],
+                            vw + 0.5,
+                            f"Document overflowed horizontally at {vw}x{vh} @ {root_px}: {m}",
+                        )
+                        self.assertEqual(len(m["chips"]), 2, f"Expected 2 #presNow chips: {m}")
+                        for chip in m["chips"]:
+                            self.assertGreaterEqual(
+                                chip["left"],
+                                m["pnRect"]["left"] - 1.0,
+                                f"Chip left outside #presNow at {vw}x{vh} @ {root_px}: {chip} vs {m['pnRect']}",
+                            )
+                            self.assertLessEqual(
+                                chip["right"],
+                                m["pnRect"]["right"] + 1.0,
+                                f"Chip right outside #presNow at {vw}x{vh} @ {root_px}: {chip} vs {m['pnRect']}",
+                            )
+                            self.assertGreaterEqual(
+                                chip["left"],
+                                m["mainRect"]["left"] - 1.0,
+                                f"Chip left outside #main at {vw}x{vh} @ {root_px}: {chip} vs {m['mainRect']}",
+                            )
+                            self.assertLessEqual(
+                                chip["right"],
+                                m["mainRect"]["right"] + 1.0,
+                                f"Chip right outside #main at {vw}x{vh} @ {root_px}: {chip} vs {m['mainRect']}",
+                            )
+                            self.assertLessEqual(
+                                chip["scrollW"],
+                                chip["clientW"] + 1,
+                                f"Chip text overflowed chip box at {vw}x{vh} @ {root_px}: {chip}",
+                            )
+
+                        # Clicking a wrapped chip must open #drawer
+                        target_chip = page.locator("#presNow .chip", has_text=long_ssid).first
+                        target_chip.click()
+                        page.wait_for_selector("#drawer", state="visible", timeout=5000)
+                        drawer_state = page.evaluate(
+                            """() => ({
+                                display: getComputedStyle(document.getElementById('drawer')).display,
+                                title: (document.getElementById('dwT') || {}).textContent || ''
+                            })"""
+                        )
+                        self.assertNotEqual(drawer_state["display"], "none")
+                        self.assertIn(long_ssid.upper(), drawer_state["title"])
+                        page.evaluate(
+                            "() => { if (typeof closeDrawer === 'function') closeDrawer(); else document.getElementById('drawer').style.display = 'none'; }"
+                        )
+                        page.wait_for_timeout(40)
+            finally:
+                ctx.close()
 
     def test_presence_grid_cells_scale_without_clipping_at_100_and_200_percent(self):
         ctx, page = self._open_deck(960, 600)
@@ -1353,11 +1610,14 @@ class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
 
     def test_contact_drawer_header_and_kv_reflow_at_100_and_200_percent(self):
         cases = (
-            ("ssid_30", "wifi:aa:bb:cc:dd:ee:30", "CORPNETWORKSUPERLONGUNSPACED30"),
-            ("ssid_32", "wifi:aa:bb:cc:dd:ee:32", "ABCDEFGHIJKLMNOPQRSTUVWXYZ012345"),
+            ("ssid_30", "wifi:aa:bb:cc:dd:ee:30", "CORPNETWORKSUPERLONGUNSPACED30", False),
+            ("ssid_32", "wifi:aa:bb:cc:dd:ee:32", "ABCDEFGHIJKLMNOPQRSTUVWXYZ012345", True),
         )
         viewports = (
+            (320, 568),
             (360, 640),
+            (375, 667),
+            (390, 844),
             (600, 960),
             (1280, 800),
         )
@@ -1369,7 +1629,7 @@ class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
                     key: {
                         "key": key,
                         "note": "",
-                        "watch": False,
+                        "watch": watch_state,
                         "active_days_7d": 3,
                         "hist": [[1700000000, -64], [1700000060, -58]],
                         "facts": {
@@ -1383,7 +1643,7 @@ class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
                             "last": 1700000060,
                         },
                     }
-                    for _, key, ssid in cases
+                    for _, key, ssid, watch_state in cases
                 }
 
                 def _handle_contact(route):
@@ -1401,7 +1661,8 @@ class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
                 for root_px in ("16px", "32px"):
                     page.evaluate("(sz) => { document.documentElement.style.fontSize = sz; }", root_px)
                     page.wait_for_timeout(60)
-                    for label, key, ssid in cases:
+                    for label, key, ssid, watch_state in cases:
+                        expected_watch_label = "UNWATCH" if watch_state else "WATCH *"
                         with self.subTest(viewport=f"{vw}x{vh}", root_font_size=root_px, case=label):
                             page.evaluate("(k) => openDrawer(k)", key)
                             page.wait_for_function(
@@ -1420,9 +1681,26 @@ class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
                                     var dr = document.getElementById('drawer');
                                     var t = document.getElementById('dwT');
                                     var x = document.getElementById('dwX');
+                                    var row = dr.querySelector('.dwrow.fld-row');
+                                    var fld = row ? row.querySelector('.fld') : null;
+                                    var inp = document.getElementById('dwN');
+                                    var saveBtn = document.getElementById('dwNB');
+                                    var watchBtn = document.getElementById('dwS');
+                                    var errEl = document.getElementById('dwNErr');
+                                    if (errEl) {
+                                        errEl.textContent = 'NOTE SAVE FAILED · RETRY';
+                                    }
                                     var drR = dr.getBoundingClientRect();
                                     var tR = t.getBoundingClientRect();
                                     var xR = x.getBoundingClientRect();
+                                    var rowR = row.getBoundingClientRect();
+                                    var fldR = fld.getBoundingClientRect();
+                                    var inpR = inp.getBoundingClientRect();
+                                    var inpCs = getComputedStyle(inp);
+                                    var inpInnerW = inp.clientWidth - (parseFloat(inpCs.paddingLeft) || 0) - (parseFloat(inpCs.paddingRight) || 0);
+                                    var nbR = saveBtn.getBoundingClientRect();
+                                    var sR = watchBtn.getBoundingClientRect();
+                                    var errR = errEl.getBoundingClientRect();
                                     var kvs = Array.from(dr.querySelectorAll('.kv .v')).map(function(el) {
                                         var r = el.getBoundingClientRect();
                                         return {
@@ -1433,7 +1711,7 @@ class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
                                             scrollW: el.scrollWidth
                                         };
                                     });
-                                    return {
+                                    var res = {
                                         vw: window.innerWidth,
                                         vh: window.innerHeight,
                                         docScrollW: document.documentElement.scrollWidth,
@@ -1462,14 +1740,71 @@ class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
                                             height: xR.height,
                                             whiteSpace: getComputedStyle(x).whiteSpace
                                         },
+                                        dwRow: {
+                                            left: rowR.left,
+                                            right: rowR.right,
+                                            top: rowR.top,
+                                            bottom: rowR.bottom,
+                                            clientW: row.clientWidth
+                                        },
+                                        fld: {
+                                            left: fldR.left,
+                                            right: fldR.right,
+                                            top: fldR.top,
+                                            bottom: fldR.bottom,
+                                            width: fldR.width
+                                        },
+                                        noteInput: {
+                                            left: inpR.left,
+                                            right: inpR.right,
+                                            top: inpR.top,
+                                            bottom: inpR.bottom,
+                                            width: inpR.width,
+                                            clientW: inp.clientWidth,
+                                            innerW: inpInnerW
+                                        },
+                                        saveBtn: {
+                                            left: nbR.left,
+                                            right: nbR.right,
+                                            top: nbR.top,
+                                            bottom: nbR.bottom,
+                                            width: nbR.width,
+                                            height: nbR.height
+                                        },
+                                        watchBtn: {
+                                            text: watchBtn.textContent,
+                                            left: sR.left,
+                                            right: sR.right,
+                                            top: sR.top,
+                                            bottom: sR.bottom,
+                                            width: sR.width,
+                                            height: sR.height
+                                        },
+                                        noteErr: {
+                                            left: errR.left,
+                                            right: errR.right,
+                                            top: errR.top,
+                                            bottom: errR.bottom,
+                                            width: errR.width,
+                                            height: errR.height
+                                        },
                                         kvs: kvs
                                     };
+                                    if (errEl) {
+                                        errEl.textContent = '';
+                                    }
+                                    return res;
                                 }"""
                             )
 
                             dr = metrics["drawer"]
                             t = metrics["title"]
                             x = metrics["closeBtn"]
+                            dw_row = metrics["dwRow"]
+                            note_inp = metrics["noteInput"]
+                            save_btn = metrics["saveBtn"]
+                            watch_btn = metrics["watchBtn"]
+                            note_err = metrics["noteErr"]
 
                             # Zero horizontal overflow on drawer and document
                             self.assertLessEqual(
@@ -1499,6 +1834,63 @@ class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
                             self.assertFalse(
                                 horiz_overlap and vert_overlap,
                                 f"#dwX overlaps #dwT at {vw}x{vh} @ {root_px} ({label}): {metrics}",
+                            )
+
+                            # #dwN keeps usable inner width and stays inside #drawer
+                            self.assertEqual(watch_btn["text"], expected_watch_label)
+                            self.assertGreaterEqual(
+                                note_inp["innerW"],
+                                120.0,
+                                f"#dwN inner width collapsed at {vw}x{vh} @ {root_px} ({label}): {note_inp}",
+                            )
+                            self.assertGreaterEqual(note_inp["left"], dr["left"] - 1.0, f"#dwN left outside #drawer: {note_inp}")
+                            self.assertLessEqual(note_inp["right"], dr["right"] + 1.0, f"#dwN right outside #drawer: {note_inp}")
+                            if vw <= 767:
+                                # On mobile, .fld occupies full row width above #dwNB and #dwS
+                                self.assertGreaterEqual(
+                                    note_inp["width"],
+                                    dw_row["clientW"] * 0.9,
+                                    f"#dwN not full-width on mobile at {vw}x{vh} @ {root_px} ({label}): {note_inp} vs {dw_row}",
+                                )
+                                self.assertGreaterEqual(
+                                    save_btn["top"],
+                                    note_inp["bottom"] + 4.0,
+                                    f"#dwNB should sit below #dwN with vertical gap at {vw}x{vh} @ {root_px}: {save_btn} vs {note_inp}",
+                                )
+
+                            # #dwNB and #dwS stay inside #drawer and viewport without overlapping
+                            for btn_name, btn in (("#dwNB", save_btn), ("#dwS", watch_btn)):
+                                self.assertGreater(btn["width"], 0)
+                                self.assertGreater(btn["height"], 0)
+                                self.assertGreaterEqual(btn["left"], dr["left"] - 1.0, f"{btn_name} left outside #drawer: {btn}")
+                                self.assertLessEqual(btn["right"], dr["right"] + 1.0, f"{btn_name} right outside #drawer: {btn}")
+                                self.assertLessEqual(btn["right"], vw + 1.0, f"{btn_name} right outside viewport: {btn}")
+
+                            btn_h_overlap = save_btn["left"] < watch_btn["right"] - 0.5 and watch_btn["left"] < save_btn["right"] - 0.5
+                            btn_v_overlap = save_btn["top"] < watch_btn["bottom"] - 0.5 and watch_btn["top"] < save_btn["bottom"] - 0.5
+                            self.assertFalse(
+                                btn_h_overlap and btn_v_overlap,
+                                f"#dwNB and #dwS overlap at {vw}x{vh} @ {root_px} ({label}): {save_btn} vs {watch_btn}",
+                            )
+                            # When #dwS wraps onto a new line below #dwNB, preserve positive vertical spacing
+                            if watch_btn["top"] >= save_btn["bottom"] - 1.0:
+                                self.assertGreaterEqual(
+                                    watch_btn["top"] - save_btn["bottom"],
+                                    4.0,
+                                    f"Wrapped #dwS lacks vertical gap below #dwNB at {vw}x{vh} @ {root_px} ({label}): {save_btn} vs {watch_btn}",
+                                )
+
+                            # #dwNErr aligns below the wrapped row and stays inside #drawer
+                            self.assertGreater(note_err["height"], 0)
+                            self.assertGreaterEqual(
+                                note_err["top"],
+                                max(save_btn["bottom"], watch_btn["bottom"]) - 0.5,
+                                f"#dwNErr does not sit below .dwrow buttons at {vw}x{vh} @ {root_px} ({label}): {note_err}",
+                            )
+                            self.assertLessEqual(
+                                note_err["right"],
+                                dr["right"] + 1.0,
+                                f"#dwNErr overflows #drawer right edge at {vw}x{vh} @ {root_px} ({label}): {note_err} vs {dr}",
                             )
 
                             # .kv .v values must not overflow #drawer
@@ -1675,6 +2067,237 @@ class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
                         # Close drawer before next subtest iteration
                         page.evaluate("() => { if (typeof closeDrawer === 'function') closeDrawer(); else document.getElementById('drawer').style.display = 'none'; }")
                         page.wait_for_timeout(40)
+            finally:
+                ctx.close()
+
+    def test_operator_roster_wraps_long_callsigns_without_horizontal_overflow(self):
+        operators = [
+            {
+                "name": "OPERATOR_HUD",
+                "portrait": "/assets/operator_rig.webp",
+                "video": "",
+                "source": "local",
+            },
+            {
+                "name": "GROK_1735325600_A1B2C3D4",
+                "portrait": "/assets/grok_1735325600_a1b2c3d4.png",
+                "video": "",
+                "source": "grok",
+            },
+            {
+                "name": "GROK_1735325600_CYBER_RECON_02",
+                "portrait": "/assets/grok_1735325600_cyber_recon_02.png",
+                "video": "",
+                "source": "grok",
+            },
+        ]
+        # 1x1 transparent PNG so portrait <img> loads cleanly without 404s
+        tiny_png = (
+            b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+            b"\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\rIDATx\x9cc`\x00\x01"
+            b"\x00\x00\x05\x00\x01\r\n-\xb4\x00\x00\x00\x00IEND\xaeB`\x82"
+        )
+        viewports = (
+            (1280, 800),
+            (600, 960),
+            (360, 640),
+        )
+        for vw, vh in viewports:
+            ctx, page = self._open_deck(vw, vh)
+            try:
+                active_state = {"active": dict(operators[0])}
+                selected_calls = []
+
+                def _handle_op_list(route):
+                    route.fulfill(
+                        status=200,
+                        content_type="application/json",
+                        body=json.dumps(
+                            {
+                                "ok": True,
+                                "items": operators,
+                                "active": active_state["active"],
+                                "grok_ready": False,
+                            }
+                        ),
+                    )
+
+                def _handle_op_select(route):
+                    payload = json.loads(route.request.post_data or "{}")
+                    selected_calls.append(payload.get("name"))
+                    active_state["active"] = payload
+                    route.fulfill(
+                        status=200,
+                        content_type="application/json",
+                        body=json.dumps({"ok": True, "active": payload}),
+                    )
+
+                page.route("**/api/operator/list*", _handle_op_list)
+                page.route("**/api/operator/select*", _handle_op_select)
+                page.route(
+                    "**/assets/grok_*.png*",
+                    lambda route: route.fulfill(status=200, content_type="image/png", body=tiny_png),
+                )
+
+                for root_px, expected_font_px in (("16px", 11.0), ("32px", 22.0)):
+                    with self.subTest(viewport=f"{vw}x{vh}", root_font_size=root_px):
+                        page.evaluate("(sz) => { document.documentElement.style.fontSize = sz; }", root_px)
+                        page.wait_for_timeout(80)
+
+                        # Open Operator Studio drawer
+                        page.evaluate("() => { if (typeof openOpDrawer === 'function') openOpDrawer(); else document.getElementById('opBtn').click(); }")
+                        page.wait_for_selector("#opDrawer", state="visible", timeout=5000)
+                        page.wait_for_function(
+                            "() => document.querySelectorAll('#opRoster .op-card').length === 3",
+                            timeout=5000,
+                        )
+                        page.wait_for_timeout(80)
+
+                        m = page.evaluate(
+                            """() => {
+                                var dr = document.getElementById('opDrawer');
+                                var roster = document.getElementById('opRoster');
+                                var drR = dr.getBoundingClientRect();
+                                var rR = roster.getBoundingClientRect();
+                                var legacyCnCount = roster.querySelectorAll('.op-cn').length;
+                                var cards = Array.from(roster.querySelectorAll('.op-card')).map(function(card) {
+                                    var cr = card.getBoundingClientRect();
+                                    var img = card.querySelector('img');
+                                    var lbl = card.querySelector('.oc-n');
+                                    var ir = img ? img.getBoundingClientRect() : null;
+                                    var lr = lbl ? lbl.getBoundingClientRect() : null;
+                                    var lcs = lbl ? getComputedStyle(lbl) : null;
+                                    return {
+                                        name: lbl ? lbl.textContent.trim() : '',
+                                        active: card.classList.contains('on'),
+                                        left: cr.left,
+                                        right: cr.right,
+                                        top: cr.top,
+                                        bottom: cr.bottom,
+                                        width: cr.width,
+                                        height: cr.height,
+                                        clientW: card.clientWidth,
+                                        scrollW: card.scrollWidth,
+                                        imgW: ir ? ir.width : 0,
+                                        hasOcN: Boolean(lbl),
+                                        labelFontPx: lcs ? parseFloat(lcs.fontSize) : 0,
+                                        labelLeft: lr ? lr.left : 0,
+                                        labelRight: lr ? lr.right : 0,
+                                        labelClientW: lbl ? lbl.clientWidth : 0,
+                                        labelScrollW: lbl ? lbl.scrollWidth : 0
+                                    };
+                                });
+                                return {
+                                    vw: window.innerWidth,
+                                    docScrollW: document.documentElement.scrollWidth,
+                                    drawer: {
+                                        left: drR.left,
+                                        right: drR.right,
+                                        width: drR.width,
+                                        clientW: dr.clientWidth,
+                                        scrollW: dr.scrollWidth
+                                    },
+                                    roster: {
+                                        left: rR.left,
+                                        right: rR.right,
+                                        width: rR.width,
+                                        clientW: roster.clientWidth,
+                                        scrollW: roster.scrollWidth
+                                    },
+                                    legacyCnCount: legacyCnCount,
+                                    cards: cards
+                                };
+                            }"""
+                        )
+
+                        self.assertEqual(m["legacyCnCount"], 0, f"Found unstyled .op-cn elements: {m}")
+                        self.assertEqual(len(m["cards"]), 3)
+
+                        # Zero horizontal overflow on document, #opDrawer, and #opRoster
+                        self.assertLessEqual(
+                            m["docScrollW"],
+                            vw + 1.0,
+                            f"Document overflowed at {vw}x{vh} @ {root_px}: {m}",
+                        )
+                        self.assertLessEqual(
+                            m["drawer"]["scrollW"],
+                            m["drawer"]["clientW"] + 1.0,
+                            f"#opDrawer overflowed horizontally at {vw}x{vh} @ {root_px}: {m}",
+                        )
+                        self.assertLessEqual(
+                            m["drawer"]["right"],
+                            vw + 1.0,
+                            f"#opDrawer extended past viewport at {vw}x{vh} @ {root_px}: {m}",
+                        )
+                        self.assertLessEqual(
+                            m["roster"]["scrollW"],
+                            m["roster"]["clientW"] + 1.0,
+                            f"#opRoster overflowed horizontally at {vw}x{vh} @ {root_px}: {m}",
+                        )
+
+                        for card in m["cards"]:
+                            self.assertTrue(card["hasOcN"], f"Missing .oc-n label in card: {card}")
+                            self.assertAlmostEqual(
+                                card["labelFontPx"],
+                                expected_font_px,
+                                delta=0.15,
+                                msg=f"Unexpected .oc-n font-size at {vw}x{vh} @ {root_px}: {card}",
+                            )
+                            self.assertGreaterEqual(
+                                card["imgW"],
+                                33.5,
+                                f"Portrait thumbnail shrank below 34px at {vw}x{vh} @ {root_px}: {card}",
+                            )
+                            self.assertLessEqual(
+                                card["scrollW"],
+                                card["clientW"] + 1.0,
+                                f".op-card internal horizontal overflow at {vw}x{vh} @ {root_px}: {card}",
+                            )
+                            self.assertLessEqual(
+                                card["right"],
+                                m["drawer"]["right"] + 1.0,
+                                f".op-card overflowed #opDrawer right edge at {vw}x{vh} @ {root_px}: {card} vs {m['drawer']}",
+                            )
+                            self.assertLessEqual(
+                                card["labelRight"],
+                                card["right"] + 1.0,
+                                f".oc-n overflowed .op-card right edge at {vw}x{vh} @ {root_px}: {card}",
+                            )
+                            self.assertLessEqual(
+                                card["labelScrollW"],
+                                card["labelClientW"] + 1.0,
+                                f".oc-n internal horizontal overflow at {vw}x{vh} @ {root_px}: {card}",
+                            )
+
+                        # On wide desktop at 100%, short card should not stretch to full drawer width
+                        if vw == 1280 and root_px == "16px":
+                            hud_card = next(c for c in m["cards"] if c["name"] == "OPERATOR_HUD")
+                            self.assertLess(
+                                hud_card["width"],
+                                m["roster"]["width"] * 0.6,
+                                f"Short card stretched unnecessarily on desktop: {hud_card} vs {m['roster']}",
+                            )
+
+                        # Clicking a wrapped card must select that operator and mark it .on
+                        target_name = "GROK_1735325600_CYBER_RECON_02"
+                        page.locator("#opRoster .op-card", has_text=target_name).first.click()
+                        page.wait_for_function(
+                            """(name) => {
+                                var onCard = document.querySelector('#opRoster .op-card.on .oc-n');
+                                return Boolean(onCard && onCard.textContent.trim() === name);
+                            }""",
+                            arg=target_name,
+                            timeout=5000,
+                        )
+                        self.assertIn(target_name, selected_calls)
+
+                        # Reset active operator & close drawer before next subtest iteration
+                        active_state["active"] = dict(operators[0])
+                        page.click("#opDrwX")
+                        page.wait_for_function(
+                            "() => getComputedStyle(document.getElementById('opDrawer')).display === 'none'",
+                            timeout=3000,
+                        )
             finally:
                 ctx.close()
 
