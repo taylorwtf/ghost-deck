@@ -701,6 +701,7 @@ class TestStageBBackendsAndCorrelator(unittest.TestCase):
                 classes_dir,
                 str(helper_dir / "src" / "main" / "java" / "com" / "local" / "camera2bridge" / "LumaDownsampler.java"),
                 str(helper_dir / "src" / "main" / "java" / "com" / "local" / "camera2bridge" / "OpticalFrameWriter.java"),
+                str(helper_dir / "src" / "main" / "java" / "com" / "local" / "camera2bridge" / "ReconnectBackoff.java"),
                 str(helper_dir / "test" / "OpticalBridgeContractTest.java"),
             ],
             capture_output=True,
@@ -774,6 +775,95 @@ class TestStageBBackendsAndCorrelator(unittest.TestCase):
         self.assertEqual(s_standby.status, STATUS_STANDBY)
         self.assertEqual(s_standby.reason, "STANDBY_CAMERA_BUSY")
         self.assertIsNone(s_standby.mean_luma)
+
+    def test_camera2_bridge_standby_heartbeat_persists_past_stale_and_recovers_to_live(
+        self,
+    ) -> None:
+        backend = backends.Camera2BridgeBackend(
+            bridge_dir=self.bridge_dir, stale_sec=30.0
+        )
+        frame_path = os.path.join(self.bridge_dir, "optical_frame.json")
+        t0 = 1_766_199_000.0
+
+        def _write_standby(ts: float, reason: str, camera_id: str | None) -> None:
+            doc: dict = {
+                "ts": ts,
+                "status": "STANDBY",
+                "reason": reason,
+            }
+            if camera_id is not None:
+                doc["camera_id"] = camera_id
+            with open(frame_path, "w", encoding="utf-8") as fh:
+                json.dump(doc, fh)
+
+        def _write_live(ts: float, luma: list[int], camera_id: str = "0") -> None:
+            doc = {
+                "ts": ts,
+                "status": "LIVE",
+                "camera_id": camera_id,
+                "width": 16,
+                "height": 12,
+                "pixel_format": "CAMERA2_LUMA",
+                "luma_grid": luma,
+            }
+            with open(frame_path, "w", encoding="utf-8") as fh:
+                json.dump(doc, fh)
+
+        # 1. Capped-backoff heartbeat schedule (0s, +5s, +15s, +30s, +45s) keeps
+        #    STANDBY_PERMISSION_DENIED fresh well past the 30s staleness window.
+        heartbeat_offsets = (0.0, 5.0, 15.0, 30.0, 45.0)
+        for offset in heartbeat_offsets:
+            ts_hb = t0 + offset
+            _write_standby(ts_hb, "STANDBY_PERMISSION_DENIED", "0")
+            # Sample right before the next 15s heartbeat (e.g. +14.9s) and right after
+            sample_immediate = backend.read_sample(now=ts_hb + 0.1)
+            self.assertEqual(sample_immediate.status, STATUS_STANDBY)
+            self.assertEqual(sample_immediate.reason, "STANDBY_PERMISSION_DENIED")
+            self.assertIsNone(sample_immediate.mean_luma)
+
+            sample_mid = backend.read_sample(now=ts_hb + 14.9)
+            self.assertEqual(sample_mid.status, STATUS_STANDBY)
+            self.assertEqual(sample_mid.reason, "STANDBY_PERMISSION_DENIED")
+            self.assertIsNone(sample_mid.mean_luma)
+
+        # 2. Runtime pm grant transitions cleanly from STANDBY_PERMISSION_DENIED to LIVE.
+        t_live_1 = t0 + 50.0
+        _write_live(t_live_1, [120] * 192)
+        s_live_1 = backend.read_sample(now=t_live_1 + 0.1)
+        self.assertEqual(s_live_1.status, STATUS_LIVE)
+        self.assertEqual(s_live_1.reason, "OK")
+        self.assertAlmostEqual(s_live_1.mean_luma, 120.0, places=3)
+        self.assertIsNone(s_live_1.motion_energy)
+
+        t_live_2 = t0 + 51.0
+        _write_live(t_live_2, [120] * 96 + [20] * 96)
+        s_live_2 = backend.read_sample(now=t_live_2 + 0.1)
+        self.assertEqual(s_live_2.status, STATUS_LIVE)
+        self.assertAlmostEqual(s_live_2.mean_luma, 70.0, places=3)
+        self.assertAlmostEqual(s_live_2.motion_energy, 50.0, places=3)
+
+        # 3. Refreshed STANDBY_NO_CAMERA frames also persist past 30s without decaying
+        #    into STANDBY_BRIDGE_STALE.
+        t_nocam = t0 + 100.0
+        for offset in heartbeat_offsets:
+            ts_hb = t_nocam + offset
+            _write_standby(ts_hb, "STANDBY_NO_CAMERA", None)
+            sample = backend.read_sample(now=ts_hb + 14.5)
+            self.assertEqual(sample.status, STATUS_STANDBY)
+            self.assertEqual(sample.reason, "STANDBY_NO_CAMERA")
+            self.assertIsNone(sample.mean_luma)
+
+        # 4. If the helper stops or freezes (no more refreshes), Camera2BridgeBackend
+        #    still fails over to STANDBY_BRIDGE_STALE after 30 seconds.
+        last_standby_ts = t_nocam + heartbeat_offsets[-1]
+        s_still_fresh = backend.read_sample(now=last_standby_ts + 29.9)
+        self.assertEqual(s_still_fresh.status, STATUS_STANDBY)
+        self.assertEqual(s_still_fresh.reason, "STANDBY_NO_CAMERA")
+
+        s_stale = backend.read_sample(now=last_standby_ts + 30.1)
+        self.assertEqual(s_stale.status, STATUS_STANDBY)
+        self.assertEqual(s_stale.reason, REASON_BRIDGE_STALE)
+        self.assertIsNone(s_stale.mean_luma)
 
     def test_v4l2_backend_missing_node_returns_clean_standby(self) -> None:
         v = backends.V4L2Backend(

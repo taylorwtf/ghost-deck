@@ -34,6 +34,7 @@ from . import (
     STATE_LIVE_MODEM_QC,
     STATE_STANDBY,
 )
+from .discipline import DEFAULT_SLEW_RATE_PPM
 from .io_utils import errno_name
 
 NTP_PACKET_LEN = 48
@@ -260,6 +261,33 @@ def validate_lan_bind_address(bind_addr: str) -> Tuple[str, int]:
     return str(ip), family
 
 
+def _directional_slew_bounds(
+    remaining_slew_s: float,
+    elapsed_mono_s: float,
+    slew_rate_ppm: float = DEFAULT_SLEW_RATE_PPM,
+) -> Tuple[float, float]:
+    """Return directional ``(low_s, high_s)`` wall-vs-mono slew bounds."""
+    if remaining_slew_s == 0.0 or elapsed_mono_s <= 0.0 or slew_rate_ppm <= 0.0:
+        return 0.0, 0.0
+    max_mag_s = elapsed_mono_s * (slew_rate_ppm * 1e-6)
+    if remaining_slew_s > 0.0:
+        return 0.0, min(remaining_slew_s, max_mag_s)
+    return max(remaining_slew_s, -max_mag_s), 0.0
+
+
+def _unexplained_divergence_from_interval(
+    divergence_s: float,
+    low_s: float,
+    high_s: float,
+) -> float:
+    """Return signed divergence outside the directional interval ``[low_s, high_s]``."""
+    if divergence_s < low_s:
+        return divergence_s - low_s
+    if divergence_s > high_s:
+        return divergence_s - high_s
+    return 0.0
+
+
 @dataclass
 class NtpReferenceState:
     """Thread-safe snapshot of current chronometer reference state for NTP replies."""
@@ -272,6 +300,9 @@ class NtpReferenceState:
     updated_unix: Optional[float] = None
     updated_mono: Optional[float] = None
     max_age_s: Optional[float] = None
+    remaining_slew_s: float = 0.0
+    slew_snapshot_mono: Optional[float] = None
+    slew_rate_ppm: float = DEFAULT_SLEW_RATE_PPM
 
 
 def build_ntp_reply(
@@ -357,6 +388,26 @@ def build_ntp_reply(
             if not math.isfinite(recv_mono_now):
                 is_live = False
 
+        remaining_slew_s = 0.0
+        slew_snapshot_mono: Optional[float] = None
+        slew_rate_ppm = DEFAULT_SLEW_RATE_PPM
+        if is_live:
+            try:
+                remaining_slew_s = float(ref_state.remaining_slew_s)
+                slew_rate_ppm = float(ref_state.slew_rate_ppm)
+                if ref_state.slew_snapshot_mono is not None:
+                    slew_snapshot_mono = float(ref_state.slew_snapshot_mono)
+            except (TypeError, ValueError):
+                is_live = False
+            else:
+                if not (
+                    math.isfinite(remaining_slew_s)
+                    and math.isfinite(slew_rate_ppm)
+                    and slew_rate_ppm >= 0.0
+                    and (slew_snapshot_mono is None or math.isfinite(slew_snapshot_mono))
+                ):
+                    is_live = False
+
         if is_live:
             if updated_mono is not None and recv_mono_now is not None:
                 mono_age_s = recv_mono_now - updated_mono
@@ -364,8 +415,26 @@ def build_ntp_reply(
                     is_live = False
                 elif max_age_s is not None and mono_age_s > max_age_s:
                     is_live = False
-                elif raw_age_s is not None and abs(raw_age_s - mono_age_s) > MAX_CLOCK_STEP_S:
-                    is_live = False
+                elif raw_age_s is not None:
+                    slew_elapsed_s = (
+                        recv_mono_now - slew_snapshot_mono
+                        if slew_snapshot_mono is not None
+                        else mono_age_s
+                    )
+                    low_s, high_s = _directional_slew_bounds(
+                        remaining_slew_s,
+                        max(0.0, slew_elapsed_s),
+                        slew_rate_ppm,
+                    )
+                    unexplained_s = _unexplained_divergence_from_interval(
+                        raw_age_s - mono_age_s,
+                        low_s,
+                        high_s,
+                    )
+                    if abs(unexplained_s) > MAX_CLOCK_STEP_S:
+                        is_live = False
+                    else:
+                        holdover_age_s = mono_age_s
                 else:
                     holdover_age_s = mono_age_s
             else:
@@ -453,8 +522,12 @@ class LanNtpServer:
         self._anchor_updated_mono: Optional[float] = None
         self._anchor_wall_minus_mono: Optional[float] = None
         self._anchor_absorbed_slew_s: float = 0.0
+        self._anchor_cumulative_absorbed_slew_s: Optional[float] = None
         self._last_wall_minus_mono: Optional[float] = None
+        self._last_mono_ts: Optional[float] = None
         self._last_absorbed_slew_s: float = 0.0
+        self._last_cumulative_absorbed_slew_s: Optional[float] = None
+        self._last_remaining_slew_s: float = 0.0
         self._step_mono: Optional[float] = None
         self._tainted_sample_key: Optional[Tuple[Any, ...]] = None
         self._tainted_sample_keys: set[Tuple[Any, ...]] = set()
@@ -508,26 +581,57 @@ class LanNtpServer:
             demote_standby = True
 
         absorbed_slew_s: Optional[float] = None
-        if (
-            not demote_standby
-            and effective_offset is not None
-            and state == STATE_LIVE_GNSS
-            and isinstance(discipline_status, dict)
-            and discipline_status.get("mode") == "slew"
-            and "absorbed_slew_us" in discipline_status
-        ):
-            raw_absorbed = discipline_status["absorbed_slew_us"]
-            try:
-                absorbed_us = 0.0 if raw_absorbed is None else float(raw_absorbed)
-            except (TypeError, ValueError):
-                absorbed_us = float("nan")
-            if not math.isfinite(absorbed_us):
-                demote_standby = True
-            else:
-                absorbed_slew_s = absorbed_us / 1_000_000.0
-                effective_offset = effective_offset - absorbed_slew_s
-                if not math.isfinite(effective_offset):
+        cumulative_absorbed_slew_s: Optional[float] = None
+        remaining_slew_s: float = 0.0
+        if not demote_standby and isinstance(discipline_status, dict):
+            if (
+                effective_offset is not None
+                and state == STATE_LIVE_GNSS
+                and discipline_status.get("mode") == "slew"
+                and "absorbed_slew_us" in discipline_status
+            ):
+                raw_absorbed = discipline_status["absorbed_slew_us"]
+                try:
+                    absorbed_us = 0.0 if raw_absorbed is None else float(raw_absorbed)
+                except (TypeError, ValueError):
+                    absorbed_us = float("nan")
+                if not math.isfinite(absorbed_us):
                     demote_standby = True
+                else:
+                    absorbed_slew_s = absorbed_us / 1_000_000.0
+                    effective_offset = effective_offset - absorbed_slew_s
+                    if not math.isfinite(effective_offset):
+                        demote_standby = True
+
+            if (
+                not demote_standby
+                and "cumulative_absorbed_slew_us" in discipline_status
+                and discipline_status["cumulative_absorbed_slew_us"] is not None
+            ):
+                raw_cum = discipline_status["cumulative_absorbed_slew_us"]
+                try:
+                    cum_us = float(raw_cum)
+                except (TypeError, ValueError):
+                    cum_us = float("nan")
+                if not math.isfinite(cum_us):
+                    demote_standby = True
+                else:
+                    cumulative_absorbed_slew_s = cum_us / 1_000_000.0
+
+            if (
+                not demote_standby
+                and "remaining_slew_us" in discipline_status
+                and discipline_status["remaining_slew_us"] is not None
+            ):
+                raw_rem = discipline_status["remaining_slew_us"]
+                try:
+                    rem_us = float(raw_rem)
+                except (TypeError, ValueError):
+                    rem_us = float("nan")
+                if not math.isfinite(rem_us):
+                    demote_standby = True
+                else:
+                    remaining_slew_s = rem_us / 1_000_000.0
 
         if demote_standby:
             with self._lock:
@@ -555,11 +659,47 @@ class LanNtpServer:
                 self._ref_state = NtpReferenceState()
             return
 
+        def _detect_wall_step(
+            *,
+            same_sample_flag: bool,
+            current_sample_absorbed_s: float,
+        ) -> bool:
+            if self._last_wall_minus_mono is None:
+                return False
+            wall_delta_s = wall_minus_mono - self._last_wall_minus_mono
+            if (
+                cumulative_absorbed_slew_s is not None
+                and self._last_cumulative_absorbed_slew_s is not None
+            ):
+                slew_delta_s = (
+                    cumulative_absorbed_slew_s - self._last_cumulative_absorbed_slew_s
+                )
+                return abs(wall_delta_s - slew_delta_s) > MAX_CLOCK_STEP_S
+            if same_sample_flag and absorbed_slew_s is not None:
+                slew_delta_s = current_sample_absorbed_s - self._last_absorbed_slew_s
+                return abs(wall_delta_s - slew_delta_s) > MAX_CLOCK_STEP_S
+            elapsed_mono_s = (
+                max(0.0, mono_ts - self._last_mono_ts)
+                if self._last_mono_ts is not None
+                else 0.0
+            )
+            low_s, high_s = _directional_slew_bounds(
+                self._last_remaining_slew_s,
+                elapsed_mono_s,
+                DEFAULT_SLEW_RATE_PPM,
+            )
+            unexplained_s = _unexplained_divergence_from_interval(
+                wall_delta_s,
+                low_s,
+                high_s,
+            )
+            return abs(unexplained_s) > MAX_CLOCK_STEP_S
+
         if not is_live_state:
             with self._lock:
-                if (
-                    self._last_wall_minus_mono is not None
-                    and abs(wall_minus_mono - self._last_wall_minus_mono) > MAX_CLOCK_STEP_S
+                if _detect_wall_step(
+                    same_sample_flag=False,
+                    current_sample_absorbed_s=0.0,
                 ):
                     self._step_mono = mono_ts
                     if self._anchor_sample_key is not None:
@@ -570,14 +710,21 @@ class LanNtpServer:
                     self._anchor_updated_mono = None
                     self._anchor_wall_minus_mono = None
                     self._anchor_absorbed_slew_s = 0.0
+                    self._anchor_cumulative_absorbed_slew_s = None
                     self._last_absorbed_slew_s = 0.0
                 self._last_wall_minus_mono = wall_minus_mono
+                self._last_mono_ts = mono_ts
+                self._last_cumulative_absorbed_slew_s = cumulative_absorbed_slew_s
+                self._last_remaining_slew_s = remaining_slew_s
                 self._ref_state = NtpReferenceState(
                     state=state,
                     stratum=int(fusion_result.get("stratum", NTP_STRATUM_UNSYNC)),
                     ref_id=str(fusion_result.get("ref_id", "INIT")),
                     offset_s=effective_offset,
                     ref_epoch=ref_epoch,
+                    remaining_slew_s=remaining_slew_s,
+                    slew_snapshot_mono=mono_ts,
+                    slew_rate_ppm=DEFAULT_SLEW_RATE_PPM,
                 )
             return
 
@@ -610,27 +757,28 @@ class LanNtpServer:
             else:
                 current_absorbed_slew_s = 0.0
 
-            step_detected = False
-            if self._last_wall_minus_mono is not None:
-                slew_delta_s = (
-                    current_absorbed_slew_s - self._last_absorbed_slew_s
-                    if same_sample
-                    else 0.0
-                )
-                unexplained_delta_s = (
-                    (wall_minus_mono - self._last_wall_minus_mono) - slew_delta_s
-                )
-                if abs(unexplained_delta_s) > MAX_CLOCK_STEP_S:
-                    step_detected = True
+            step_detected = _detect_wall_step(
+                same_sample_flag=same_sample,
+                current_sample_absorbed_s=current_absorbed_slew_s,
+            )
 
             if (
                 not step_detected
                 and same_sample
                 and self._anchor_wall_minus_mono is not None
             ):
-                anchor_slew_delta_s = (
-                    current_absorbed_slew_s - self._anchor_absorbed_slew_s
-                )
+                if (
+                    cumulative_absorbed_slew_s is not None
+                    and self._anchor_cumulative_absorbed_slew_s is not None
+                ):
+                    anchor_slew_delta_s = (
+                        cumulative_absorbed_slew_s
+                        - self._anchor_cumulative_absorbed_slew_s
+                    )
+                else:
+                    anchor_slew_delta_s = (
+                        current_absorbed_slew_s - self._anchor_absorbed_slew_s
+                    )
                 anchor_unexplained_s = (
                     (wall_minus_mono - self._anchor_wall_minus_mono)
                     - anchor_slew_delta_s
@@ -648,10 +796,14 @@ class LanNtpServer:
                 self._anchor_updated_mono = None
                 self._anchor_wall_minus_mono = None
                 self._anchor_absorbed_slew_s = 0.0
+                self._anchor_cumulative_absorbed_slew_s = None
                 same_sample = False
 
             self._last_wall_minus_mono = wall_minus_mono
+            self._last_mono_ts = mono_ts
             self._last_absorbed_slew_s = current_absorbed_slew_s
+            self._last_cumulative_absorbed_slew_s = cumulative_absorbed_slew_s
+            self._last_remaining_slew_s = remaining_slew_s
 
             if self._step_mono is not None:
                 elapsed_since_step_s = mono_ts - self._step_mono
@@ -684,10 +836,20 @@ class LanNtpServer:
                 and self._anchor_updated_unix is not None
                 and self._anchor_updated_mono is not None
             ):
+                if (
+                    cumulative_absorbed_slew_s is not None
+                    and self._anchor_cumulative_absorbed_slew_s is not None
+                ):
+                    anchor_slew_progress_s = (
+                        cumulative_absorbed_slew_s
+                        - self._anchor_cumulative_absorbed_slew_s
+                    )
+                else:
+                    anchor_slew_progress_s = (
+                        current_absorbed_slew_s - self._anchor_absorbed_slew_s
+                    )
                 updated_mono = self._anchor_updated_mono
-                updated_unix = self._anchor_updated_unix + (
-                    current_absorbed_slew_s - self._anchor_absorbed_slew_s
-                )
+                updated_unix = self._anchor_updated_unix + anchor_slew_progress_s
             else:
                 updated_unix = now_ts - sample_age_s
                 updated_mono = mono_ts - sample_age_s
@@ -697,6 +859,7 @@ class LanNtpServer:
                     self._anchor_updated_mono = updated_mono
                     self._anchor_wall_minus_mono = wall_minus_mono
                     self._anchor_absorbed_slew_s = current_absorbed_slew_s
+                    self._anchor_cumulative_absorbed_slew_s = cumulative_absorbed_slew_s
 
             if not (math.isfinite(updated_unix) and math.isfinite(updated_mono)):
                 self._ref_state = NtpReferenceState()
@@ -711,6 +874,9 @@ class LanNtpServer:
                 updated_unix=updated_unix,
                 updated_mono=updated_mono,
                 max_age_s=max_age_s,
+                remaining_slew_s=remaining_slew_s,
+                slew_snapshot_mono=mono_ts,
+                slew_rate_ppm=DEFAULT_SLEW_RATE_PPM,
             )
 
     def start(self) -> bool:
