@@ -285,27 +285,121 @@ if (typeof Blob !== "undefined" && !Blob.prototype.text) {
 
   try { localStorage.removeItem("amap_token"); } catch (e) {}
   localStorage.setItem("amap_origin", location.origin + "/ham");
-  fetch("apartment-map.js", { cache: "no-store" })
-    .then(function (r) {
-      if (r.status === 401) {
-        showDeckAuthPrompt();
-        return null;
+  var MAP_LOAD_TIMEOUT_MS = 10000;
+  var MAP_RETRY_BASE_MS = 2000;
+  var MAP_RETRY_MAX_MS = 30000;
+  var mapLoaded = false;
+  var loadGeneration = 0;
+  var retryTimer = null;
+  var retryDelayMs = MAP_RETRY_BASE_MS;
+
+  function clearTimerSafe(id) {
+    if (id !== null && typeof clearTimeout === "function") {
+      clearTimeout(id);
+    }
+  }
+
+  function clearRetryTimer() {
+    if (retryTimer !== null) {
+      clearTimerSafe(retryTimer);
+      retryTimer = null;
+    }
+  }
+
+  function setMapLoadStatus(msg) {
+    var el = document.getElementById("deckMapLoadStatus");
+    if (!el) {
+      el = document.createElement("div");
+      el.id = "deckMapLoadStatus";
+      el.style.cssText = "position:fixed;left:12px;bottom:12px;z-index:9999;color:#E2554F;font:0.8125rem/1.5 monospace";
+      document.body.appendChild(el);
+    }
+    el.textContent = msg;
+  }
+
+  function clearMapLoadStatus() {
+    var el = document.getElementById("deckMapLoadStatus");
+    if (el) {
+      if (el.parentNode && typeof el.parentNode.removeChild === "function") {
+        el.parentNode.removeChild(el);
+      } else if (typeof el.remove === "function") {
+        el.remove();
       }
-      if (!r.ok) throw new Error("HTTP " + r.status);
-      return r.text();
-    })
-    .then(function (t) {
-      if (t === null) return;
-      var s = document.createElement("script");
-      s.src = URL.createObjectURL(new Blob([t], { type: "text/javascript" }));
-      document.body.appendChild(s);
-    })
-    .catch(function (e) {
-      var d = document.createElement("div");
-      d.style.cssText = "position:fixed;left:12px;bottom:12px;color:#E2554F;font:0.8125rem/1.5 monospace";
-      d.textContent = "apartment-map es56 load failed: " + e;
-      document.body.appendChild(d);
-    });
+    }
+  }
+
+  function scheduleMapRetry(reason) {
+    if (mapLoaded || authPromptOpen) return;
+    clearRetryTimer();
+    var delay = retryDelayMs;
+    retryDelayMs = Math.min(retryDelayMs * 2, MAP_RETRY_MAX_MS);
+    setMapLoadStatus(
+      "apartment-map es56 load failed (" + reason + "); retrying in " + Math.round(delay / 1000) + "s..."
+    );
+    retryTimer = setTimeout(function () {
+      retryTimer = null;
+      loadApartmentMap();
+    }, delay);
+  }
+
+  function loadApartmentMap() {
+    if (mapLoaded || authPromptOpen) return;
+    clearRetryTimer();
+    loadGeneration += 1;
+    var attemptGen = loadGeneration;
+    var settled = false;
+    var deadlineTimer = null;
+
+    function clearDeadline() {
+      if (deadlineTimer !== null) {
+        clearTimerSafe(deadlineTimer);
+        deadlineTimer = null;
+      }
+    }
+
+    deadlineTimer = setTimeout(function () {
+      deadlineTimer = null;
+      if (settled || mapLoaded || attemptGen !== loadGeneration) return;
+      settled = true;
+      scheduleMapRetry("timeout after " + Math.round(MAP_LOAD_TIMEOUT_MS / 1000) + "s");
+    }, MAP_LOAD_TIMEOUT_MS);
+
+    fetch("apartment-map.js", { cache: "no-store" })
+      .then(function (r) {
+        if (settled || mapLoaded || attemptGen !== loadGeneration) return null;
+        if (!r) throw new Error("empty response");
+        if (r.status === 401) {
+          settled = true;
+          clearDeadline();
+          clearRetryTimer();
+          clearMapLoadStatus();
+          showDeckAuthPrompt();
+          return null;
+        }
+        if (!r.ok) throw new Error("HTTP " + r.status);
+        return r.text();
+      })
+      .then(function (t) {
+        if (t === null) return;
+        if (settled || mapLoaded || attemptGen !== loadGeneration) return;
+        settled = true;
+        clearDeadline();
+        clearRetryTimer();
+        mapLoaded = true;
+        clearMapLoadStatus();
+        var s = document.createElement("script");
+        s.src = URL.createObjectURL(new Blob([t], { type: "text/javascript" }));
+        document.body.appendChild(s);
+      })
+      .catch(function (e) {
+        if (settled || mapLoaded || attemptGen !== loadGeneration) return;
+        settled = true;
+        clearDeadline();
+        scheduleMapRetry(e && e.message ? e.message : String(e));
+      });
+  }
+
+  loadApartmentMap();
   /* ensure #tray scrollable region is keyboard-focusable once apartment-map.js mounts */
   var amapRoot = document.getElementById("amap-root");
   if (amapRoot) {
