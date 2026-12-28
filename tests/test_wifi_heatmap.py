@@ -9,8 +9,13 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
+import urllib.error
+import urllib.request
+from http.server import ThreadingHTTPServer
+from unittest import mock
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DECK_DIR = os.path.join(REPO_ROOT, "deck")
@@ -263,15 +268,153 @@ class TestWifiHeatmapBackend(unittest.TestCase):
         self.assertEqual(res["grid"], {})
 
     def test_query_plan_uses_idx_rssi_hist_ts(self):
-        plan_rows = self.conn.execute(
-            "EXPLAIN QUERY PLAN "
-            "select r.ts, w.chan, r.key from rssi_hist r "
-            "join wifi w on w.bssid = substr(r.key,3) COLLATE NOCASE "
-            "where r.ts > ? and r.key like 'w:%'",
-            (time.time() - 21600,),
-        ).fetchall()
-        plan_text = " ".join(str(row[-1]) for row in plan_rows)
-        self.assertIn("idx_rssi_hist_ts", plan_text)
+        t0 = time.time() - 21600
+        for has_node, nid in ((True, None), (True, "scout"), (False, None)):
+            sql, params = deck_server._heat_query_spec(t0, 300, 72, has_node=has_node, node_id=nid)
+            plan_rows = self.conn.execute("EXPLAIN QUERY PLAN " + sql, params).fetchall()
+            plan_text = " ".join(str(row[-1]) for row in plan_rows)
+            self.assertIn(
+                "idx_rssi_hist_ts",
+                plan_text,
+                f"Expected idx_rssi_hist_ts in query plan for has_node={has_node}, node_id={nid}: {plan_text}",
+            )
+
+    def test_multi_node_channel_disagreement_emits_zero_phantom_buckets(self):
+        now = time.time()
+        ts_bkt_a = now - 450
+        ts_bkt_b = now - 1050
+        # Node A (tb-x704v) sees BSSID on ch 6; Node B (scout) recorded same BSSID on ch 165
+        self.conn.execute(
+            "INSERT INTO wifi(bssid, ssid, chan, mhz, rssi, first, last, node_id) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            ("AA:BB:CC:DD:EE:10", "SharedAP", 6, 2437, -55, now - 3600, now, "tb-x704v"),
+        )
+        self.conn.execute(
+            "INSERT INTO wifi(bssid, ssid, chan, mhz, rssi, first, last, node_id) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            ("aa:bb:cc:dd:ee:10", "SharedAP", 165, 5825, -60, now - 7200, now - 3600, "scout"),
+        )
+        # Another BSSID seen by BOTH nodes on ch 36 in the same bucket -> must count as 1, not 2
+        self.conn.execute(
+            "INSERT INTO wifi(bssid, ssid, chan, mhz, rssi, first, last, node_id) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            ("AA:BB:CC:DD:EE:20", "Common5G", 36, 5180, -58, now - 3600, now, "tb-x704v"),
+        )
+        self.conn.execute(
+            "INSERT INTO wifi(bssid, ssid, chan, mhz, rssi, first, last, node_id) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            ("AA:BB:CC:DD:EE:20", "Common5G", 36, 5180, -61, now - 3600, now, "scout"),
+        )
+        # Only tb-x704v has recent rssi_hist for SharedAP -> ch 165 must have ZERO phantom buckets
+        self.conn.execute(
+            "INSERT INTO rssi_hist(key, ts, v, node_id) VALUES (?, ?, ?, ?)",
+            ("w:aa:bb:cc:dd:ee:10", ts_bkt_a, -55, "tb-x704v"),
+        )
+        self.conn.execute(
+            "INSERT INTO rssi_hist(key, ts, v, node_id) VALUES (?, ?, ?, ?)",
+            ("w:AA:BB:CC:DD:EE:10", ts_bkt_a + 15, -56, "tb-x704v"),
+        )
+        # Both nodes observe Common5G on ch 36 in the same bucket
+        self.conn.execute(
+            "INSERT INTO rssi_hist(key, ts, v, node_id) VALUES (?, ?, ?, ?)",
+            ("w:aa:bb:cc:dd:ee:20", ts_bkt_b, -58, "tb-x704v"),
+        )
+        self.conn.execute(
+            "INSERT INTO rssi_hist(key, ts, v, node_id) VALUES (?, ?, ?, ?)",
+            ("w:AA:BB:CC:DD:EE:20", ts_bkt_b + 5, -61, "scout"),
+        )
+        self.conn.commit()
+
+        res_all = deck_server.heat(hours=6, bucket=300)
+        self.assertEqual(res_all["chans"], [6, 36])
+        self.assertNotIn(165, res_all["grid"])
+        self.assertEqual(sum(res_all["grid"][6]), 1)
+        self.assertEqual(max(res_all["grid"][36]), 1)
+        self.assertEqual(sum(res_all["grid"][36]), 1)
+
+        # Filtering by node_id isolates each node's observations
+        res_local = deck_server.heat(hours=6, bucket=300, node_id="tb-x704v")
+        self.assertEqual(res_local["chans"], [6, 36])
+        self.assertEqual(sum(res_local["grid"][6]), 1)
+        self.assertEqual(sum(res_local["grid"][36]), 1)
+
+        res_scout = deck_server.heat(hours=6, bucket=300, node_id="scout")
+        self.assertEqual(res_scout["chans"], [36])
+        self.assertEqual(sum(res_scout["grid"][36]), 1)
+
+    def test_null_chan_excluded_and_future_ts_clamped(self):
+        now = time.time()
+        self.conn.execute(
+            "INSERT INTO wifi(bssid, ssid, chan, mhz, rssi, first, last, node_id) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            ("AA:BB:CC:DD:EE:30", "NullChanAP", None, None, -70, now - 600, now, "local"),
+        )
+        self.conn.execute(
+            "INSERT INTO wifi(bssid, ssid, chan, mhz, rssi, first, last, node_id) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            ("AA:BB:CC:DD:EE:31", "FutureAP", 11, 2462, -55, now - 600, now, "local"),
+        )
+        self.conn.execute(
+            "INSERT INTO rssi_hist(key, ts, v, node_id) VALUES (?, ?, ?, ?)",
+            ("w:aa:bb:cc:dd:ee:30", now - 100, -70, "local"),
+        )
+        # Timestamp slightly ahead of now must clamp into the final bucket (nb - 1)
+        self.conn.execute(
+            "INSERT INTO rssi_hist(key, ts, v, node_id) VALUES (?, ?, ?, ?)",
+            ("w:aa:bb:cc:dd:ee:31", now + 600, -55, "local"),
+        )
+        self.conn.commit()
+
+        res = deck_server.heat(hours=6, bucket=300)
+        self.assertEqual(res["chans"], [11])
+        self.assertEqual(res["grid"][11][-1], 1)
+        self.assertEqual(sum(res["grid"][11]), 1)
+
+    def test_legacy_schema_without_node_id_fallback(self):
+        legacy_db = os.path.join(self.tmpdir, "legacy_rf.db")
+        lconn = sqlite3.connect(legacy_db)
+        try:
+            lconn.executescript(
+                """
+                CREATE TABLE wifi(
+                    bssid TEXT PRIMARY KEY, ssid TEXT, chan INTEGER, mhz INTEGER, rssi INTEGER,
+                    cipher TEXT, vendor TEXT, first REAL, last REAL
+                );
+                CREATE TABLE rssi_hist(key TEXT, ts REAL, v REAL);
+                CREATE INDEX idx_rssi_hist_ts ON rssi_hist(ts);
+                """
+            )
+            now = time.time()
+            # Two mixed-case rows for the same BSSID: newer row (ch 44) must win over older (ch 1)
+            lconn.execute(
+                "INSERT INTO wifi(bssid, ssid, chan, mhz, rssi, first, last) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                ("aa:bb:cc:dd:ee:99", "LegacyAP", 1, 2412, -65, now - 7200, now - 1000),
+            )
+            lconn.execute(
+                "INSERT INTO wifi(bssid, ssid, chan, mhz, rssi, first, last) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                ("AA:BB:CC:DD:EE:99", "LegacyAP", 44, 5220, -55, now - 7200, now - 10),
+            )
+            lconn.execute(
+                "INSERT INTO rssi_hist(key, ts, v) VALUES (?, ?, ?)",
+                ("w:Aa:Bb:Cc:Dd:Ee:99", now - 450, -55),
+            )
+            lconn.commit()
+        finally:
+            lconn.close()
+
+        deck_server.RFDB = legacy_db
+        with mock.patch.object(deck_server, "get_local_node_id", return_value="tb-x704v"):
+            res_all = deck_server.heat(hours=6, bucket=300)
+            self.assertEqual(res_all["chans"], [44])
+            self.assertEqual(sum(res_all["grid"][44]), 1)
+
+            res_local = deck_server.heat(hours=6, bucket=300, node_id="tb-x704v")
+            self.assertEqual(res_local["chans"], [44])
+            self.assertEqual(sum(res_local["grid"][44]), 1)
+
+            res_other = deck_server.heat(hours=6, bucket=300, node_id="scout")
+            self.assertEqual(res_other["chans"], [])
+            self.assertEqual(res_other["grid"], {})
 
     def test_dual_band_36_channels_returned_sorted(self):
         now = time.time()
@@ -295,6 +438,90 @@ class TestWifiHeatmapBackend(unittest.TestCase):
         for ch in DUAL_BAND_36_CHANNELS:
             self.assertEqual(len(res["grid"][ch]), 72)
             self.assertEqual(sum(res["grid"][ch]), 1)
+
+
+class TestWifiHeatmapHttpApi(unittest.TestCase):
+    """HTTP route tests for /api/heat ?node_id= filtering and validation."""
+
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix="wifi_heatmap_http_")
+        self.db_path = os.path.join(self.tmpdir, "rf.db")
+        self.conn = _init_wifi_db(self.db_path)
+        now = time.time()
+        self.conn.execute(
+            "INSERT INTO wifi(bssid, ssid, chan, mhz, rssi, first, last, node_id) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            ("AA:BB:CC:DD:EE:01", "NodeA", 6, 2437, -55, now - 3600, now, "tb-x704v"),
+        )
+        self.conn.execute(
+            "INSERT INTO wifi(bssid, ssid, chan, mhz, rssi, first, last, node_id) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            ("AA:BB:CC:DD:EE:01", "NodeB", 165, 5825, -60, now - 3600, now, "scout"),
+        )
+        self.conn.execute(
+            "INSERT INTO rssi_hist(key, ts, v, node_id) VALUES (?, ?, ?, ?)",
+            ("w:aa:bb:cc:dd:ee:01", now - 450, -55, "tb-x704v"),
+        )
+        self.conn.execute(
+            "INSERT INTO rssi_hist(key, ts, v, node_id) VALUES (?, ?, ?, ?)",
+            ("w:aa:bb:cc:dd:ee:01", now - 450, -60, "scout"),
+        )
+        self.conn.commit()
+
+        self._orig_rfdb = deck_server.RFDB
+        self._orig_token = deck_server.AUTH_TOKEN
+        self.token = "test-heat-token"
+        deck_server.RFDB = self.db_path
+        deck_server.AUTH_TOKEN = self.token
+
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), deck_server.H)
+        self.port = self.httpd.server_address[1]
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+
+    def tearDown(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.thread.join(timeout=5)
+        try:
+            self.conn.close()
+        except Exception:
+            pass
+        deck_server.RFDB = self._orig_rfdb
+        deck_server.AUTH_TOKEN = self._orig_token
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def _get(self, path):
+        url = f"http://127.0.0.1:{self.port}{path}"
+        req = urllib.request.Request(url, headers={"Authorization": f"Bearer {self.token}"})
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                return resp.status, json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            return exc.code, json.loads(exc.read().decode("utf-8"))
+
+    def test_api_heat_node_id_filtering_and_validation(self):
+        status, body_all = self._get("/api/heat")
+        self.assertEqual(status, 200)
+        self.assertEqual(body_all["chans"], [6, 165])
+
+        status, body_empty_param = self._get("/api/heat?node_id=")
+        self.assertEqual(status, 200)
+        self.assertEqual(body_empty_param["chans"], [6, 165])
+
+        status, body_local = self._get("/api/heat?node_id=tb-x704v")
+        self.assertEqual(status, 200)
+        self.assertEqual(body_local["chans"], [6])
+        self.assertNotIn("165", body_local["grid"])
+
+        status, body_scout = self._get("/api/heat?node_id=scout")
+        self.assertEqual(status, 200)
+        self.assertEqual(body_scout["chans"], [165])
+        self.assertNotIn("6", body_scout["grid"])
+
+        status, body_bad = self._get("/api/heat?node_id=../etc")
+        self.assertEqual(status, 400)
+        self.assertEqual(body_bad, {"ok": False, "err": "invalid_node_id"})
 
 
 class TestWifiHeatmapCanvasRendering(unittest.TestCase):
