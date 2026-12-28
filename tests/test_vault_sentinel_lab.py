@@ -1462,9 +1462,76 @@ class TestSignedVaultLedgerAndVerification(unittest.TestCase):
         self.assertEqual(res["state"], STATE_PREFLIGHT_DEGRADED)
         self.assertEqual(res["sealed_new"], 0)
         self.assertEqual(res["total_sealed"], 0)
+        self.assertIsNone(res["key_id"])
         self.assertEqual(len(res["skipped"]), 2)
         self.assertEqual(res["synthetic_records"], 0)
+        self.assertFalse((skipped_out / "vault_key.json").exists())
         self.assertFalse((skipped_out / "vault_ledger.jsonl").exists())
+
+    def test_seal_all_skipped_segments_with_corrupt_or_symlink_key_fails_closed(
+        self,
+    ) -> None:
+        skipped_db = self.root / "skipped_corrupt_key_rf.db"
+        skipped_ring = self.root / "skipped_corrupt_key_ring"
+        skipped_ring.mkdir()
+        conn = sqlite3.connect(str(skipped_db))
+        try:
+            conn.execute(
+                "CREATE TABLE ring_manifest"
+                "(path TEXT PRIMARY KEY, size INTEGER, sha TEXT, ts REAL)"
+            )
+            conn.execute(
+                "INSERT INTO ring_manifest VALUES(?,?,?,?)",
+                ("missing_seg.dlf", 128, "a" * 64, 1760000001.0),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        corrupt_out = self.root / "skipped_corrupt_key_out"
+        corrupt_out.mkdir()
+        (corrupt_out / "vault_key.json").write_text("{corrupt", encoding="utf-8")
+        res_corrupt = seal_ring_manifest(
+            out_dir=corrupt_out,
+            rfdb_path=skipped_db,
+            ring_dirs=(skipped_ring,),
+            hwrng_path=self.hwrng,
+        )
+        self.assertEqual(res_corrupt["state"], STATE_DEGRADED_LEDGER_CORRUPT)
+        self.assertEqual(res_corrupt["error"]["err"], "invalid_key_file")
+        self.assertEqual(res_corrupt["sealed_new"], 0)
+        self.assertEqual(res_corrupt["total_sealed"], 0)
+        self.assertIsNone(res_corrupt["key_id"])
+
+        symlink_out = self.root / "skipped_symlink_key_out"
+        symlink_out.mkdir()
+        os.symlink(self.root / "dangling_target.json", symlink_out / "vault_key.json")
+        res_sym = seal_ring_manifest(
+            out_dir=symlink_out,
+            rfdb_path=skipped_db,
+            ring_dirs=(skipped_ring,),
+            hwrng_path=self.hwrng,
+        )
+        self.assertEqual(res_sym["state"], STATE_DEGRADED_LEDGER_CORRUPT)
+        self.assertEqual(res_sym["error"]["err"], "symlink_rejected")
+        self.assertEqual(res_sym["sealed_new"], 0)
+        self.assertEqual(res_sym["total_sealed"], 0)
+        self.assertIsNone(res_sym["key_id"])
+
+    def test_seal_fresh_vault_hwrng_failure_does_not_leave_orphaned_key(self) -> None:
+        fresh_out = self.root / "fresh_hwrng_fail_out"
+        res = seal_ring_manifest(
+            out_dir=fresh_out,
+            rfdb_path=self.rfdb,
+            ring_dirs=(self.ring_dir,),
+            hwrng_path=self.root / "nonexistent_hwrng",
+        )
+        self.assertEqual(res["state"], STATE_STANDBY_NO_HWRNG)
+        self.assertEqual(res["sealed_new"], 0)
+        self.assertEqual(res["total_sealed"], 0)
+        self.assertIsNone(res["key_id"])
+        self.assertFalse((fresh_out / "vault_key.json").exists())
+        self.assertFalse((fresh_out / "vault_ledger.jsonl").exists())
 
     def test_seal_corrupt_ledger_with_missing_rfdb_still_returns_corrupt(self) -> None:
         corrupt_out = self.root / "corrupt_missing_rfdb_out"
