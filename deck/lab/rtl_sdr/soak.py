@@ -68,9 +68,14 @@ def _extract_sample_tracked_pids(
 ) -> Dict[str, Set[int]]:
     """Extract per-process PID sets from ``tracked_pids`` or ``processes``."""
     result: Dict[str, Set[int]] = {proc: set() for proc in tracked_processes}
+    missing_from_tracked: List[str] = list(tracked_processes)
     raw_tracked = sample.get("tracked_pids")
     if isinstance(raw_tracked, Mapping):
+        missing_from_tracked = []
         for proc in tracked_processes:
+            if proc not in raw_tracked:
+                missing_from_tracked.append(proc)
+                continue
             raw_val = raw_tracked.get(proc)
             if isinstance(raw_val, bool) or raw_val is None:
                 continue
@@ -80,7 +85,8 @@ def _extract_sample_tracked_pids(
                 for item in raw_val:
                     if isinstance(item, int) and not isinstance(item, bool):
                         result[proc].add(item)
-        return result
+        if not missing_from_tracked:
+            return result
 
     raw_procs = sample.get("processes")
     if isinstance(raw_procs, list):
@@ -91,7 +97,7 @@ def _extract_sample_tracked_pids(
             cmdline = str(entry.get("cmdline") or "")
             if not isinstance(pid, int) or isinstance(pid, bool):
                 continue
-            for proc in tracked_processes:
+            for proc in missing_from_tracked:
                 if _match_tracked_process(cmdline, proc):
                     result[proc].add(pid)
     return result
@@ -119,15 +125,21 @@ def run_soak(
     min_avail_mb: Optional[float] = None
     prev_pids: Dict[str, Set[int]] = {proc: set() for proc in tracked_processes}
     ever_seen: Dict[str, bool] = {proc: False for proc in tracked_processes}
+    absent_at_start: Dict[str, bool] = {proc: False for proc in tracked_processes}
     pending_disappearances: Dict[str, int] = {proc: 0 for proc in tracked_processes}
-    pending_spawns: Dict[str, int] = {proc: 0 for proc in tracked_processes}
+    pending_spawn_pids: Dict[str, Set[int]] = {proc: set() for proc in tracked_processes}
     production_restarts: Dict[str, int] = {proc: 0 for proc in tracked_processes}
 
     for idx in range(max(1, samples_count)):
-        s = sample_fn()
+        if sample_fn is sample_pipeline_rss:
+            s = sample_pipeline_rss(tracked_processes=tracked_processes)
+        else:
+            s = sample_fn()
         cur_tracked = _extract_sample_tracked_pids(s, tracked_processes)
         for proc in tracked_processes:
             current_pids = cur_tracked[proc]
+            if idx == 0 and not current_pids:
+                absent_at_start[proc] = True
             if not ever_seen[proc]:
                 if current_pids:
                     ever_seen[proc] = True
@@ -138,26 +150,32 @@ def run_soak(
             removed = prev_pids[proc] - current_pids
             prev_pids[proc] = set(current_pids)
 
+            transient_exits = removed & pending_spawn_pids[proc]
+            if transient_exits:
+                pending_spawn_pids[proc] -= transient_exits
+                removed = removed - transient_exits
+
             direct = min(len(added), len(removed))
             if direct:
                 production_restarts[proc] += direct
-            rem_added = len(added) - direct
+            unmatched_added = sorted(added)[direct:]
             rem_removed = len(removed) - direct
 
-            if rem_added:
-                closed = min(rem_added, pending_disappearances[proc])
+            if unmatched_added:
+                closed = min(len(unmatched_added), pending_disappearances[proc])
                 if closed:
                     production_restarts[proc] += closed
                     pending_disappearances[proc] -= closed
-                    rem_added -= closed
-                if rem_added:
-                    pending_spawns[proc] += rem_added
+                    unmatched_added = unmatched_added[closed:]
+                if unmatched_added:
+                    pending_spawn_pids[proc].update(unmatched_added)
 
             if rem_removed:
-                closed = min(rem_removed, pending_spawns[proc])
+                closed = min(rem_removed, len(pending_spawn_pids[proc]))
                 if closed:
                     production_restarts[proc] += closed
-                    pending_spawns[proc] -= closed
+                    for pid in sorted(pending_spawn_pids[proc])[:closed]:
+                        pending_spawn_pids[proc].remove(pid)
                     rem_removed -= closed
                 if rem_removed:
                     pending_disappearances[proc] += rem_removed
@@ -216,6 +234,9 @@ def run_soak(
     absent_processes = [
         proc for proc in tracked_processes if not ever_seen[proc]
     ]
+    late_started_processes = [
+        proc for proc in tracked_processes if ever_seen[proc] and absent_at_start[proc]
+    ]
     total_restarts = sum(production_restarts.values())
 
     fail_reasons: List[str] = []
@@ -232,6 +253,10 @@ def run_soak(
     if dead_processes:
         fail_reasons.append(
             f"{len(dead_processes)} production daemon(s) died during soak ({', '.join(dead_processes)})"
+        )
+    if late_started_processes:
+        fail_reasons.append(
+            f"{len(late_started_processes)} production daemon(s) absent at soak start and started late ({', '.join(late_started_processes)})"
         )
 
     inconclusive_reasons: List[str] = []
@@ -278,6 +303,7 @@ def run_soak(
         "restarted_processes": restarted_processes,
         "dead_processes": dead_processes,
         "absent_processes": absent_processes,
+        "late_started_processes": late_started_processes,
         "samples": samples,
     }
 
