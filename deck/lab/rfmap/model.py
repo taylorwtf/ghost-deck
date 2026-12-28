@@ -74,6 +74,17 @@ def is_valid_variance(value: Any) -> bool:
     return math.isfinite(v) and v >= 0.0
 
 
+def parse_finite_timestamp(value: Any) -> Optional[float]:
+    """Return a finite float timestamp, or None for missing/bool/non-finite inputs."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        v = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return v if math.isfinite(v) else None
+
+
 def normalize_bssid(bssid: Any) -> Optional[str]:
     """Normalize a BSSID string to lowercase or return None if invalid."""
     if not isinstance(bssid, str):
@@ -549,9 +560,10 @@ class RoomOccupancyScorer:
         (either field may be provided; variance defaults to 0.0 if omitted).
         """
         ts_now = time.time() if now is None else float(now)
+        safe_sample_ts = parse_finite_timestamp(sample_ts)
 
         # 1. Strict ZERO-MOCK: missing or stale RF inputs -> all rooms STANDBY
-        if not live_observations or sample_ts is None:
+        if not live_observations or safe_sample_ts is None:
             rooms_out = [
                 self._standby_room_entry(r.room_id, REASON_NO_RF_INPUT)
                 for r in self.floorplan.rooms
@@ -559,14 +571,14 @@ class RoomOccupancyScorer:
             return self._wrap_result(
                 overall_state=STATE_STANDBY,
                 reason=REASON_NO_RF_INPUT,
-                sample_ts=sample_ts,
+                sample_ts=safe_sample_ts,
                 now=ts_now,
                 rooms_out=rooms_out,
                 active_room=None,
                 perturbation_energy=None,
             )
 
-        age_sec = ts_now - float(sample_ts)
+        age_sec = ts_now - safe_sample_ts
         if age_sec > self.cfg.max_stale_sec or age_sec < -self.cfg.max_stale_sec:
             rooms_out = [
                 self._standby_room_entry(r.room_id, REASON_STALE_RF_INPUT)
@@ -575,7 +587,7 @@ class RoomOccupancyScorer:
             return self._wrap_result(
                 overall_state=STATE_STANDBY,
                 reason=REASON_STALE_RF_INPUT,
-                sample_ts=float(sample_ts),
+                sample_ts=safe_sample_ts,
                 now=ts_now,
                 rooms_out=rooms_out,
                 active_room=None,
@@ -593,7 +605,7 @@ class RoomOccupancyScorer:
             return self._wrap_result(
                 overall_state=STATE_STANDBY,
                 reason=REASON_UNCALIBRATED,
-                sample_ts=float(sample_ts),
+                sample_ts=safe_sample_ts,
                 now=ts_now,
                 rooms_out=rooms_out,
                 active_room=None,
@@ -609,7 +621,7 @@ class RoomOccupancyScorer:
             return self._wrap_result(
                 overall_state=STATE_STANDBY,
                 reason=REASON_UNCALIBRATED,
-                sample_ts=float(sample_ts),
+                sample_ts=safe_sample_ts,
                 now=ts_now,
                 rooms_out=rooms_out,
                 active_room=None,
@@ -739,7 +751,7 @@ class RoomOccupancyScorer:
             return self._wrap_result(
                 overall_state=STATE_STANDBY,
                 reason=overall_reason,
-                sample_ts=float(sample_ts),
+                sample_ts=safe_sample_ts,
                 now=ts_now,
                 rooms_out=rooms_out,
                 active_room=None,
@@ -872,7 +884,7 @@ class RoomOccupancyScorer:
         return self._wrap_result(
             overall_state=overall_state,
             reason=REASON_OK,
-            sample_ts=float(sample_ts),
+            sample_ts=safe_sample_ts,
             now=ts_now,
             rooms_out=rooms_out,
             active_room=active_room,

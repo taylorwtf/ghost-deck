@@ -113,8 +113,9 @@ class TestAmapTrayDragCancel(unittest.TestCase):
             os.environ["DECK_KIOSK_TOKEN"] = cls.orig_kiosk_token
         shutil.rmtree(cls.tmpdir, ignore_errors=True)
 
-    def _open_map_page(self, extra_query=""):
-        context = self.browser.new_context(viewport={"width": 1280, "height": 800})
+    def _open_map_page(self, extra_query="", viewport=None, has_touch=False):
+        vp = viewport or {"width": 1280, "height": 800}
+        context = self.browser.new_context(viewport=vp, has_touch=has_touch)
         page = context.new_page()
         suffix = f"&{extra_query}" if extra_query else ""
         page.goto(
@@ -123,6 +124,32 @@ class TestAmapTrayDragCancel(unittest.TestCase):
         )
         page.wait_for_function("() => Boolean(window.amap && window.amap.core && window.amap.core.svg)")
         return context, page
+
+    @staticmethod
+    def _cdp_touch_drag(cdp, points):
+        first_x, first_y = points[0]
+        cdp.send(
+            "Input.dispatchTouchEvent",
+            {
+                "type": "touchStart",
+                "touchPoints": [{"x": round(first_x), "y": round(first_y), "id": 1}],
+            },
+        )
+        for x, y in points[1:]:
+            cdp.send(
+                "Input.dispatchTouchEvent",
+                {
+                    "type": "touchMove",
+                    "touchPoints": [{"x": round(x), "y": round(y), "id": 1}],
+                },
+            )
+        cdp.send(
+            "Input.dispatchTouchEvent",
+            {
+                "type": "touchEnd",
+                "touchPoints": [],
+            },
+        )
 
     def test_pointercancel_before_exit_does_not_leak_listeners_to_live_mode(self):
         context, page = self._open_map_page()
@@ -1430,6 +1457,247 @@ class TestAmapTrayDragCancel(unittest.TestCase):
         self.assertIsNone(re.search(r"\?\.", scanned), "Optional chaining (?.) is not supported in Chrome 56")
         self.assertIsNone(re.search(r"\?\?", scanned), "Nullish coalescing (??) is not supported in Chrome 56")
         self.assertIsNone(re.search(r"\bAbortController\b", scanned), "AbortController is not supported in Chrome 56")
+
+    def test_edit_tray_drag_grip_structure_and_chrome56_css(self):
+        amap_path = os.path.join(DECK_DIR, "amap_es56.js")
+        with open(amap_path, "r", encoding="utf-8") as f:
+            src = f.read()
+
+        grip_rule = re.search(r"\.amap \.item \.drag-grip\{(?:\$\{[^}]+\}|[^}])*\}", src)
+        self.assertIsNotNone(grip_rule, "Expected .amap .item .drag-grip CSS rule")
+        rule_text = grip_rule.group(0)
+        self.assertIn("touch-action:none", rule_text)
+        self.assertIn("cursor:grab", rule_text)
+        self.assertIn("flex:0 0 auto", rule_text)
+        self.assertIsNone(re.search(r"(?<![a-zA-Z-])gap\s*:", rule_text), f"Chrome 56 guard: found gap in {rule_text}")
+        self.assertIsNone(re.search(r"\bgrid\b", rule_text), f"Chrome 56 guard: found grid in {rule_text}")
+        self.assertIsNone(re.search(r"\binset\s*:", rule_text), f"Chrome 56 guard: found inset in {rule_text}")
+
+        context, page = self._open_map_page()
+        try:
+            res = page.evaluate(
+                """() => {
+                    const core = window.amap.core;
+                    const liveGripCount = core.el("#tray").querySelectorAll(".drag-grip").length;
+                    core.setEdit(true);
+                    const tray = core.el("#tray");
+                    const trayTouchAction = getComputedStyle(tray).touchAction;
+                    const headings = Array.prototype.slice.call(tray.querySelectorAll("h2")).map((h) => h.textContent);
+                    const rows = Array.prototype.slice.call(tray.querySelectorAll(".item[data-light]"));
+                    const grips = rows.map((row) => {
+                        const g = row.querySelector(".drag-grip");
+                        if (!g) return null;
+                        const cs = getComputedStyle(g);
+                        const r = g.getBoundingClientRect();
+                        return {
+                            tag: g.tagName,
+                            touchAction: cs.touchAction,
+                            cursor: cs.cursor,
+                            width: r.width,
+                            height: r.height,
+                            title: g.title,
+                            ariaLabel: g.getAttribute("aria-label"),
+                            text: g.textContent,
+                        };
+                    });
+                    return {
+                        liveGripCount,
+                        trayTouchAction,
+                        headings,
+                        rowCount: rows.length,
+                        grips,
+                    };
+                }"""
+            )
+            self.assertEqual(res["liveGripCount"], 0)
+            self.assertEqual(res["trayTouchAction"], "pan-y")
+            self.assertTrue(any("grip" in h.lower() for h in res["headings"]), res["headings"])
+            self.assertGreater(res["rowCount"], 0)
+            for g in res["grips"]:
+                self.assertIsNotNone(g)
+                self.assertEqual(g["tag"], "SPAN")
+                self.assertEqual(g["touchAction"], "none")
+                self.assertEqual(g["cursor"], "grab")
+                self.assertGreaterEqual(g["width"], 44)
+                self.assertGreaterEqual(g["height"], 44)
+                self.assertTrue(g["title"])
+                self.assertTrue(g["ariaLabel"])
+                self.assertTrue(g["text"])
+        finally:
+            context.close()
+
+    def test_cdp_touch_vertical_drag_on_grip_at_412x915_moves_lamp_without_pointercancel(self):
+        context, page = self._open_map_page(viewport={"width": 412, "height": 915}, has_touch=True)
+        try:
+            cdp = context.new_cdp_session(page)
+            setup = page.evaluate(
+                """() => {
+                    const core = window.amap.core;
+                    core.setEdit(true);
+                    window.__dragTest = { cancelCount: 0, saveCalls: 0 };
+                    document.addEventListener("pointercancel", () => { window.__dragTest.cancelCount += 1; });
+                    const origSave = core.save.bind(core);
+                    core.save = () => { window.__dragTest.saveCalls += 1; return origSave(); };
+
+                    const tray = core.el("#tray");
+                    const item = tray.querySelector('.item[data-light="light.living_room_lr1"]');
+                    item.scrollIntoView({ block: "center" });
+
+                    const light = core.L.lights.find((x) => x.e === "light.living_room_lr1");
+                    const gripRect = item.querySelector(".drag-grip").getBoundingClientRect();
+                    const svgRect = core.svg.getBoundingClientRect();
+                    return {
+                        before: { x: light.x, y: light.y },
+                        trayScrollable: tray.scrollHeight > tray.clientHeight,
+                        gripCenter: { x: gripRect.left + gripRect.width / 2, y: gripRect.top + gripRect.height / 2 },
+                        target: { x: gripRect.left + gripRect.width / 2, y: svgRect.top + svgRect.height * 0.45 },
+                    };
+                }"""
+            )
+            self.assertTrue(setup["trayScrollable"])
+            sx, sy = setup["gripCenter"]["x"], setup["gripCenter"]["y"]
+            tx, ty = setup["target"]["x"], setup["target"]["y"]
+            steps = 16
+            points = [(sx + (tx - sx) * i / steps, sy + (ty - sy) * i / steps) for i in range(steps + 1)]
+            self._cdp_touch_drag(cdp, points)
+            page.wait_for_timeout(100)
+
+            after = page.evaluate(
+                """() => {
+                    const core = window.amap.core;
+                    const light = core.L.lights.find((x) => x.e === "light.living_room_lr1");
+                    return {
+                        after: { x: light.x, y: light.y },
+                        cancelCount: window.__dragTest.cancelCount,
+                        saveCalls: window.__dragTest.saveCalls,
+                        cleared: core._cancelTrayDrag === null,
+                    };
+                }"""
+            )
+            self.assertEqual(after["cancelCount"], 0)
+            self.assertNotEqual(after["after"], setup["before"])
+            self.assertEqual(after["saveCalls"], 1)
+            self.assertTrue(after["cleared"])
+        finally:
+            context.close()
+
+    def test_cdp_touch_steep_diagonal_drag_on_grip_at_1280x800_moves_lamp_without_pointercancel(self):
+        context, page = self._open_map_page(viewport={"width": 1280, "height": 800}, has_touch=True)
+        try:
+            cdp = context.new_cdp_session(page)
+            setup = page.evaluate(
+                """() => {
+                    const core = window.amap.core;
+                    core.setEdit(true);
+                    window.__dragTest = { cancelCount: 0, saveCalls: 0 };
+                    document.addEventListener("pointercancel", () => { window.__dragTest.cancelCount += 1; });
+                    const origSave = core.save.bind(core);
+                    core.save = () => { window.__dragTest.saveCalls += 1; return origSave(); };
+
+                    const tray = core.el("#tray");
+                    const item = tray.querySelector('.item[data-light="light.living_room_lr1"]');
+                    item.scrollIntoView({ block: "end" });
+
+                    const light = core.L.lights.find((x) => x.e === "light.living_room_lr1");
+                    const gripRect = item.querySelector(".drag-grip").getBoundingClientRect();
+                    const svgRect = core.svg.getBoundingClientRect();
+                    return {
+                        before: { x: light.x, y: light.y },
+                        trayScrollable: tray.scrollHeight > tray.clientHeight,
+                        gripCenter: { x: gripRect.left + gripRect.width / 2, y: gripRect.top + gripRect.height / 2 },
+                        mid: { x: gripRect.left + gripRect.width / 2 - 40, y: Math.max(80, gripRect.top - 180) },
+                        target: { x: svgRect.left + svgRect.width * 0.35, y: svgRect.top + svgRect.height * 0.25 },
+                    };
+                }"""
+            )
+            self.assertTrue(setup["trayScrollable"])
+            sx, sy = setup["gripCenter"]["x"], setup["gripCenter"]["y"]
+            mx, my = setup["mid"]["x"], setup["mid"]["y"]
+            tx, ty = setup["target"]["x"], setup["target"]["y"]
+            # Steep upward-left initial segment (|dy| >> |dx|) followed by diagonal into #svg
+            points = [(sx + (mx - sx) * i / 8, sy + (my - sy) * i / 8) for i in range(9)]
+            points.extend([(mx + (tx - mx) * i / 8, my + (ty - my) * i / 8) for i in range(1, 9)])
+            self._cdp_touch_drag(cdp, points)
+            page.wait_for_timeout(100)
+
+            after = page.evaluate(
+                """() => {
+                    const core = window.amap.core;
+                    const light = core.L.lights.find((x) => x.e === "light.living_room_lr1");
+                    return {
+                        after: { x: light.x, y: light.y },
+                        cancelCount: window.__dragTest.cancelCount,
+                        saveCalls: window.__dragTest.saveCalls,
+                        cleared: core._cancelTrayDrag === null,
+                    };
+                }"""
+            )
+            self.assertEqual(after["cancelCount"], 0)
+            self.assertNotEqual(after["after"], setup["before"])
+            self.assertEqual(after["saveCalls"], 1)
+            self.assertTrue(after["cleared"])
+        finally:
+            context.close()
+
+    def test_cdp_touch_vertical_swipe_on_label_scrolls_tray_without_moving_lamp(self):
+        context, page = self._open_map_page(viewport={"width": 412, "height": 915}, has_touch=True)
+        try:
+            cdp = context.new_cdp_session(page)
+            setup = page.evaluate(
+                """() => {
+                    const core = window.amap.core;
+                    core.setEdit(true);
+                    window.__swipeTest = { saveCalls: 0 };
+                    const origSave = core.save.bind(core);
+                    core.save = () => { window.__swipeTest.saveCalls += 1; return origSave(); };
+
+                    const tray = core.el("#tray");
+                    const item = tray.querySelector('.item[data-light="light.living_room_lr1"]');
+                    item.scrollIntoView({ block: "center" });
+
+                    const light = core.L.lights.find((x) => x.e === "light.living_room_lr1");
+                    const nmRect = item.querySelector(".nm").getBoundingClientRect();
+                    const trayRect = tray.getBoundingClientRect();
+                    return {
+                        before: { x: light.x, y: light.y },
+                        undoBefore: core.undoStack.length,
+                        scrollBefore: tray.scrollTop,
+                        trayScrollable: tray.scrollHeight > tray.clientHeight,
+                        startX: nmRect.left + nmRect.width / 2,
+                        startY: nmRect.top + nmRect.height / 2,
+                        endY: Math.min(trayRect.bottom - 12, nmRect.top + nmRect.height / 2 + 120),
+                    };
+                }"""
+            )
+            self.assertTrue(setup["trayScrollable"])
+            self.assertGreater(setup["scrollBefore"], 0)
+            sx, sy, ey = setup["startX"], setup["startY"], setup["endY"]
+            steps = 12
+            points = [(sx, sy + (ey - sy) * i / steps) for i in range(steps + 1)]
+            self._cdp_touch_drag(cdp, points)
+            page.wait_for_timeout(150)
+
+            after = page.evaluate(
+                """() => {
+                    const core = window.amap.core;
+                    const tray = core.el("#tray");
+                    const light = core.L.lights.find((x) => x.e === "light.living_room_lr1");
+                    return {
+                        after: { x: light.x, y: light.y },
+                        undoAfter: core.undoStack.length,
+                        scrollAfter: tray.scrollTop,
+                        saveCalls: window.__swipeTest.saveCalls,
+                        cleared: core._cancelTrayDrag === null,
+                    };
+                }"""
+            )
+            self.assertLess(after["scrollAfter"], setup["scrollBefore"])
+            self.assertEqual(after["after"], setup["before"])
+            self.assertEqual(after["undoAfter"], setup["undoBefore"])
+            self.assertEqual(after["saveCalls"], 0)
+            self.assertTrue(after["cleared"])
+        finally:
+            context.close()
 
 
 if __name__ == "__main__":
