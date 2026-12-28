@@ -110,30 +110,39 @@ def evaluate_gate_1(out_dir: Path) -> Dict[str, Any]:
     if rtl.get("early_exit") is True:
         failures.append("rtl_test exited early before requested duration")
 
-    if "total_lost_bytes" in metrics:
-        raw_lost_bytes = metrics["total_lost_bytes"]
-        lost_bytes = _as_finite_number(raw_lost_bytes)
-        if lost_bytes is None or lost_bytes < 0.0:
-            failures.append(
-                f"rtl_test metrics.total_lost_bytes is invalid ({raw_lost_bytes!r})"
-            )
-        elif lost_bytes > DEFAULT_MAX_LOST_BYTES:
-            lost_bytes_fmt = int(lost_bytes) if lost_bytes.is_integer() else lost_bytes
-            failures.append(
-                f"rtl_test total_lost_bytes {lost_bytes_fmt} > max {DEFAULT_MAX_LOST_BYTES}"
-            )
+    if not isinstance(raw_metrics, dict):
+        failures.append(f"rtl_test metrics is missing or malformed ({raw_metrics!r})")
+    else:
+        if "total_lost_bytes" not in metrics:
+            failures.append("rtl_test metrics.total_lost_bytes is missing")
+        else:
+            raw_lost_bytes = metrics["total_lost_bytes"]
+            lost_bytes = _as_finite_number(raw_lost_bytes)
+            if lost_bytes is None or lost_bytes < 0.0:
+                failures.append(
+                    f"rtl_test metrics.total_lost_bytes is invalid ({raw_lost_bytes!r})"
+                )
+            elif lost_bytes > DEFAULT_MAX_LOST_BYTES:
+                lost_bytes_fmt = (
+                    int(lost_bytes) if lost_bytes.is_integer() else lost_bytes
+                )
+                failures.append(
+                    f"rtl_test total_lost_bytes {lost_bytes_fmt} > max {DEFAULT_MAX_LOST_BYTES}"
+                )
 
-    if "sample_loss_pct" in metrics:
-        raw_loss_pct = metrics["sample_loss_pct"]
-        loss_pct = _as_finite_number(raw_loss_pct)
-        if loss_pct is None or loss_pct < 0.0:
-            failures.append(
-                f"rtl_test metrics.sample_loss_pct is invalid ({raw_loss_pct!r})"
-            )
-        elif loss_pct > DEFAULT_MAX_LOSS_PCT:
-            failures.append(
-                f"rtl_test sample_loss_pct {loss_pct}% > max {DEFAULT_MAX_LOSS_PCT}%"
-            )
+        if "sample_loss_pct" not in metrics:
+            failures.append("rtl_test metrics.sample_loss_pct is missing")
+        else:
+            raw_loss_pct = metrics["sample_loss_pct"]
+            loss_pct = _as_finite_number(raw_loss_pct)
+            if loss_pct is None or loss_pct < 0.0:
+                failures.append(
+                    f"rtl_test metrics.sample_loss_pct is invalid ({raw_loss_pct!r})"
+                )
+            elif loss_pct > DEFAULT_MAX_LOSS_PCT:
+                failures.append(
+                    f"rtl_test sample_loss_pct {loss_pct}% > max {DEFAULT_MAX_LOSS_PCT}%"
+                )
 
     raw_elapsed = rtl.get("elapsed_sec")
     elapsed = _as_finite_number(raw_elapsed)
@@ -314,7 +323,12 @@ def evaluate_gate_3(out_dir: Path) -> Dict[str, Any]:
         min_duration_sec=MIN_SOAK_DURATION_SEC,
         rss_budget_mb=RSS_BUDGET_MB,
         use_nominal_duration=True,
+        require_positive_rss=True,
         max_production_restarts=0,
+        require_dmesg_accessible=True,
+        require_positive_lab_rss=True,
+        require_process_liveness=True,
+        require_new_oom_count=True,
     )
 
 

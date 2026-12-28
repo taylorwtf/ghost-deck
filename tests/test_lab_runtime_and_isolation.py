@@ -1265,6 +1265,165 @@ class TestExpandedRuntimeAndGates(unittest.TestCase):
         self.assertEqual(strict_pass["status"], "PASS")
         self.assertEqual(strict_pass["production_restarts"], 0)
 
+    def test_shared_soak_gate_two_tier_liveness_oom_dmesg_and_lab_rss_guardrails(
+        self,
+    ) -> None:
+        out_dir = Path(self.tmpdir) / "soak_two_tier"
+        out_dir.mkdir()
+
+        def write_soak(payload: Dict[str, Any]) -> None:
+            runtime.write_json_atomic(out_dir / "latest_soak.json", payload)
+
+        minimal_base: Dict[str, Any] = {
+            "status": "PASS",
+            "duration_nominal_sec": 1200.0,
+            "elapsed_sec": 1205.0,
+            "peak_total_rss_mb": 140.0,
+            "new_oom_events": [],
+        }
+
+        # Default flags preserve compatibility with minimal soak payloads,
+        # dmesg_accessible=False (vault_sentinel vmstat fallback), and peak_lab_rss_mb=0.0.
+        write_soak({**minimal_base, "dmesg_accessible": False, "peak_lab_rss_mb": 0.0})
+        compat_res = lab_gates.evaluate_soak_gate(
+            out_dir, gate_number=3, gate_name="compat_two_tier"
+        )
+        self.assertEqual(compat_res["status"], "PASS")
+
+        # Default flags still fail closed whenever explicit telemetry is degraded or malformed.
+        degraded_default_cases = [
+            ("dead_processes non-empty", {"dead_processes": ["rf_collector.py"]}),
+            ("dead_processes malformed", {"dead_processes": "rf_collector.py"}),
+            ("dead_processes non-str item", {"dead_processes": [42]}),
+            ("absent_processes non-empty", {"absent_processes": ["lte_watch.py"]}),
+            ("absent_processes malformed", {"absent_processes": None}),
+            ("new_oom_count positive", {"new_oom_count": 2}),
+            ("new_oom_count negative", {"new_oom_count": -1}),
+            ("new_oom_count bool", {"new_oom_count": False}),
+            ("new_oom_count float", {"new_oom_count": 0.0}),
+            ("new_oom_count str", {"new_oom_count": "0"}),
+            ("peak_lab_rss_mb negative", {"peak_lab_rss_mb": -0.5}),
+            ("peak_lab_rss_mb at budget", {"peak_lab_rss_mb": 350.0}),
+            ("peak_lab_rss_mb over budget", {"peak_lab_rss_mb": 360.0}),
+            ("peak_lab_rss_mb bool", {"peak_lab_rss_mb": True}),
+            ("peak_lab_rss_mb None", {"peak_lab_rss_mb": None}),
+            ("peak_lab_rss_mb str", {"peak_lab_rss_mb": "12.0"}),
+            ("peak_lab_rss_mb nan", {"peak_lab_rss_mb": float("nan")}),
+            ("peak_lab_rss_mb inf", {"peak_lab_rss_mb": float("inf")}),
+        ]
+        for label, extra in degraded_default_cases:
+            write_soak({**minimal_base, **extra})
+            res = lab_gates.evaluate_soak_gate(
+                out_dir, gate_number=3, gate_name="default_fail_closed"
+            )
+            self.assertEqual(res["status"], "FAIL", f"expected FAIL for {label}")
+
+        # Opt-in require_dmesg_accessible rejects missing, False, and non-bool truthy values.
+        for bad_dmesg in (None, False, 1, "yes"):
+            payload = dict(minimal_base)
+            if bad_dmesg is not None:
+                payload["dmesg_accessible"] = bad_dmesg
+            write_soak(payload)
+            res = lab_gates.evaluate_soak_gate(
+                out_dir,
+                gate_number=3,
+                gate_name="strict_dmesg",
+                require_dmesg_accessible=True,
+            )
+            self.assertEqual(res["status"], "FAIL", f"expected FAIL for dmesg={bad_dmesg!r}")
+        write_soak({**minimal_base, "dmesg_accessible": True})
+        self.assertEqual(
+            lab_gates.evaluate_soak_gate(
+                out_dir,
+                gate_number=3,
+                gate_name="strict_dmesg",
+                require_dmesg_accessible=True,
+            )["status"],
+            "PASS",
+        )
+
+        # Opt-in require_positive_lab_rss rejects missing, 0.0, negative, and >= budget.
+        for bad_lab_rss in (None, 0.0, -1.0, 350.0, True, float("nan")):
+            payload = dict(minimal_base)
+            if bad_lab_rss is not None:
+                payload["peak_lab_rss_mb"] = bad_lab_rss
+            write_soak(payload)
+            res = lab_gates.evaluate_soak_gate(
+                out_dir,
+                gate_number=3,
+                gate_name="strict_lab_rss",
+                require_positive_lab_rss=True,
+            )
+            self.assertEqual(
+                res["status"], "FAIL", f"expected FAIL for peak_lab_rss_mb={bad_lab_rss!r}"
+            )
+        write_soak({**minimal_base, "peak_lab_rss_mb": 18.5})
+        self.assertEqual(
+            lab_gates.evaluate_soak_gate(
+                out_dir,
+                gate_number=3,
+                gate_name="strict_lab_rss",
+                require_positive_lab_rss=True,
+            )["status"],
+            "PASS",
+        )
+
+        # Opt-in require_process_liveness requires both empty lists of strings.
+        for bad_liveness in (
+            {},
+            {"dead_processes": []},
+            {"absent_processes": []},
+            {"dead_processes": ["deck_server.py"], "absent_processes": []},
+            {"dead_processes": [], "absent_processes": ["lte_watch.py"]},
+            {"dead_processes": [], "absent_processes": [1]},
+        ):
+            write_soak({**minimal_base, **bad_liveness})
+            res = lab_gates.evaluate_soak_gate(
+                out_dir,
+                gate_number=3,
+                gate_name="strict_liveness",
+                require_process_liveness=True,
+            )
+            self.assertEqual(
+                res["status"], "FAIL", f"expected FAIL for liveness={bad_liveness!r}"
+            )
+        write_soak({**minimal_base, "dead_processes": [], "absent_processes": []})
+        self.assertEqual(
+            lab_gates.evaluate_soak_gate(
+                out_dir,
+                gate_number=3,
+                gate_name="strict_liveness",
+                require_process_liveness=True,
+            )["status"],
+            "PASS",
+        )
+
+        # Opt-in require_new_oom_count requires integer 0.
+        for bad_oom in (None, 1, -1, False, True, 0.0, "0"):
+            payload = dict(minimal_base)
+            if bad_oom is not None:
+                payload["new_oom_count"] = bad_oom
+            write_soak(payload)
+            res = lab_gates.evaluate_soak_gate(
+                out_dir,
+                gate_number=3,
+                gate_name="strict_oom_count",
+                require_new_oom_count=True,
+            )
+            self.assertEqual(
+                res["status"], "FAIL", f"expected FAIL for new_oom_count={bad_oom!r}"
+            )
+        write_soak({**minimal_base, "new_oom_count": 0})
+        self.assertEqual(
+            lab_gates.evaluate_soak_gate(
+                out_dir,
+                gate_number=3,
+                gate_name="strict_oom_count",
+                require_new_oom_count=True,
+            )["status"],
+            "PASS",
+        )
+
 
 class TestLabStructuralDriftGuard(unittest.TestCase):
     def test_no_raw_flock_or_unbounded_jsonl_appenders_outside_runtime(self) -> None:

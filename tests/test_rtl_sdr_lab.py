@@ -1674,7 +1674,12 @@ class TestSoakAndGates:
                     "rtl_test": {
                         "status": "PASS",
                         "elapsed_sec": 62.5,
-                        "metrics": {"tuner": "Rafael Micro R820T", "ppm_offset": 2.0},
+                        "metrics": {
+                            "tuner": "Rafael Micro R820T",
+                            "ppm_offset": 2.0,
+                            "total_lost_bytes": 0,
+                            "sample_loss_pct": 0.0,
+                        },
                     },
                     "rss_budget": {
                         "status": "PASS",
@@ -2204,7 +2209,12 @@ class TestSoakAndGates:
                 "rtl_test": {
                     "status": "PASS",
                     "elapsed_sec": 62.5,
-                    "metrics": {"tuner": "Rafael Micro R820T", "ppm_offset": 2.0},
+                    "metrics": {
+                        "tuner": "Rafael Micro R820T",
+                        "ppm_offset": 2.0,
+                        "total_lost_bytes": 0,
+                        "sample_loss_pct": 0.0,
+                    },
                 },
                 "rss_budget": {
                     "status": "PASS",
@@ -2378,6 +2388,155 @@ class TestSoakAndGates:
         (out_dir / "latest_probe.json").write_text(json.dumps(ok))
         g1_ok = evaluate_gate_1(out_dir)
         assert g1_ok["status"] == "PASS"
+
+    def _valid_soak_payload(self) -> dict:
+        return {
+            "status": "PASS",
+            "duration_nominal_sec": 1200.0,
+            "elapsed_sec": 1200.5,
+            "peak_total_rss_mb": 132.0,
+            "peak_lab_rss_mb": 22.0,
+            "dmesg_accessible": True,
+            "new_oom_count": 0,
+            "new_oom_events": [],
+            "production_restarts": {
+                "deck_server.py": 0,
+                "rf_collector.py": 0,
+                "lte_watch.py": 0,
+            },
+            "restarted_processes": [],
+            "dead_processes": [],
+            "absent_processes": [],
+        }
+
+    def _write_passing_gate2_capture(self, out_dir: Path) -> None:
+        (out_dir / "capture_adsb1090_20261217T000000Z.jsonl").write_text(
+            json.dumps({
+                "ts": "2026-12-17T00:00:05Z",
+                "mode": "adsb1090",
+                "source": "dump1090",
+                "df": 17,
+                "icao": "4840D6",
+                "raw_hex": "8D4840D6202CC371C32CE0576098",
+            }) + "\n"
+        )
+
+    def test_gate1_fails_closed_on_missing_null_or_malformed_metrics_and_loss_keys(
+        self, tmp_path: Path
+    ) -> None:
+        out_dir = tmp_path / "out_g1_strict"
+        out_dir.mkdir()
+        self._write_passing_gate2_capture(out_dir)
+        (out_dir / "latest_soak.json").write_text(json.dumps(self._valid_soak_payload()))
+
+        # Baseline valid artifacts pass all gates and mark Gate 4 READY
+        (out_dir / "latest_probe.json").write_text(json.dumps(self._valid_probe_payload()))
+        baseline = evaluate_all_gates(out_dir)
+        assert baseline["graduation_ready"] is True
+        assert [g["status"] for g in baseline["gates"]] == ["PASS", "PASS", "PASS", "READY"]
+
+        cases = [
+            ("missing metrics", lambda p: p["checks"]["rtl_test"].pop("metrics"), "metrics"),
+            ("null metrics", lambda p: p["checks"]["rtl_test"].__setitem__("metrics", None), "metrics"),
+            ("list metrics", lambda p: p["checks"]["rtl_test"].__setitem__("metrics", []), "metrics"),
+            ("str metrics", lambda p: p["checks"]["rtl_test"].__setitem__("metrics", "bad"), "metrics"),
+            ("int metrics", lambda p: p["checks"]["rtl_test"].__setitem__("metrics", 42), "metrics"),
+            (
+                "omitted total_lost_bytes",
+                lambda p: p["checks"]["rtl_test"]["metrics"].pop("total_lost_bytes"),
+                "total_lost_bytes",
+            ),
+            (
+                "omitted sample_loss_pct",
+                lambda p: p["checks"]["rtl_test"]["metrics"].pop("sample_loss_pct"),
+                "sample_loss_pct",
+            ),
+            (
+                "empty metrics dict",
+                lambda p: p["checks"]["rtl_test"].__setitem__("metrics", {}),
+                "total_lost_bytes",
+            ),
+        ]
+        for label, mutate, expected_substr in cases:
+            payload = self._valid_probe_payload()
+            mutate(payload)
+            (out_dir / "latest_probe.json").write_text(json.dumps(payload))
+            g1 = evaluate_gate_1(out_dir)
+            assert g1["status"] == "FAIL", f"expected FAIL for {label}"
+            assert expected_substr in g1["reason"], f"missing {expected_substr!r} in {g1['reason']!r}"
+
+            report = evaluate_all_gates(out_dir)
+            assert report["graduation_ready"] is False, f"expected graduation_ready=False for {label}"
+            assert report["gates"][0]["status"] == "FAIL"
+            assert report["gates"][3]["status"] == "BLOCKED"
+
+    def test_gate3_fails_closed_on_degraded_or_missing_soak_telemetry_and_blocks_gate4(
+        self, tmp_path: Path
+    ) -> None:
+        out_dir = tmp_path / "out_g3_strict"
+        out_dir.mkdir()
+        (out_dir / "latest_probe.json").write_text(json.dumps(self._valid_probe_payload()))
+        self._write_passing_gate2_capture(out_dir)
+
+        # Baseline valid soak passes Gate 3 and marks Gate 4 READY
+        (out_dir / "latest_soak.json").write_text(json.dumps(self._valid_soak_payload()))
+        baseline = evaluate_all_gates(out_dir)
+        assert baseline["graduation_ready"] is True
+        assert [g["status"] for g in baseline["gates"]] == ["PASS", "PASS", "PASS", "READY"]
+
+        cases = [
+            # dead_processes
+            ("non-empty dead_processes", lambda s: s.__setitem__("dead_processes", ["rf_collector.py"]), "dead_processes"),
+            ("omitted dead_processes", lambda s: s.pop("dead_processes"), "dead_processes"),
+            ("null dead_processes", lambda s: s.__setitem__("dead_processes", None), "dead_processes"),
+            ("str dead_processes", lambda s: s.__setitem__("dead_processes", "rf_collector.py"), "dead_processes"),
+            ("non-str element dead_processes", lambda s: s.__setitem__("dead_processes", [123]), "dead_processes"),
+            # absent_processes
+            ("non-empty absent_processes", lambda s: s.__setitem__("absent_processes", ["lte_watch.py"]), "absent_processes"),
+            ("omitted absent_processes", lambda s: s.pop("absent_processes"), "absent_processes"),
+            ("null absent_processes", lambda s: s.__setitem__("absent_processes", None), "absent_processes"),
+            ("non-str element absent_processes", lambda s: s.__setitem__("absent_processes", [None]), "absent_processes"),
+            # dmesg_accessible
+            ("dmesg_accessible False", lambda s: s.__setitem__("dmesg_accessible", False), "dmesg_accessible"),
+            ("dmesg_accessible omitted", lambda s: s.pop("dmesg_accessible"), "dmesg_accessible"),
+            ("dmesg_accessible None", lambda s: s.__setitem__("dmesg_accessible", None), "dmesg_accessible"),
+            ("dmesg_accessible truthy int", lambda s: s.__setitem__("dmesg_accessible", 1), "dmesg_accessible"),
+            ("dmesg_accessible str", lambda s: s.__setitem__("dmesg_accessible", "true"), "dmesg_accessible"),
+            # new_oom_count
+            ("new_oom_count positive", lambda s: s.__setitem__("new_oom_count", 1), "new_oom_count"),
+            ("new_oom_count omitted", lambda s: s.pop("new_oom_count"), "new_oom_count"),
+            ("new_oom_count None", lambda s: s.__setitem__("new_oom_count", None), "new_oom_count"),
+            ("new_oom_count negative", lambda s: s.__setitem__("new_oom_count", -1), "new_oom_count"),
+            ("new_oom_count bool False", lambda s: s.__setitem__("new_oom_count", False), "new_oom_count"),
+            ("new_oom_count bool True", lambda s: s.__setitem__("new_oom_count", True), "new_oom_count"),
+            ("new_oom_count float", lambda s: s.__setitem__("new_oom_count", 0.0), "new_oom_count"),
+            ("new_oom_count str", lambda s: s.__setitem__("new_oom_count", "0"), "new_oom_count"),
+            # peak_lab_rss_mb
+            ("peak_lab_rss_mb zero", lambda s: s.__setitem__("peak_lab_rss_mb", 0.0), "peak lab RSS"),
+            ("peak_lab_rss_mb negative", lambda s: s.__setitem__("peak_lab_rss_mb", -1.0), "peak lab RSS"),
+            ("peak_lab_rss_mb at budget", lambda s: s.__setitem__("peak_lab_rss_mb", 350.0), "peak lab RSS"),
+            ("peak_lab_rss_mb over budget", lambda s: s.__setitem__("peak_lab_rss_mb", 400.0), "peak lab RSS"),
+            ("peak_lab_rss_mb omitted", lambda s: s.pop("peak_lab_rss_mb"), "peak_lab_rss_mb"),
+            ("peak_lab_rss_mb None", lambda s: s.__setitem__("peak_lab_rss_mb", None), "peak_lab_rss_mb"),
+            ("peak_lab_rss_mb bool", lambda s: s.__setitem__("peak_lab_rss_mb", True), "peak_lab_rss_mb"),
+            ("peak_lab_rss_mb str", lambda s: s.__setitem__("peak_lab_rss_mb", "22.0"), "peak_lab_rss_mb"),
+            ("peak_lab_rss_mb nan", lambda s: s.__setitem__("peak_lab_rss_mb", float("nan")), "peak_lab_rss_mb"),
+            ("peak_lab_rss_mb inf", lambda s: s.__setitem__("peak_lab_rss_mb", float("inf")), "peak_lab_rss_mb"),
+            # peak_total_rss_mb (require_positive_rss=True)
+            ("peak_total_rss_mb zero", lambda s: s.__setitem__("peak_total_rss_mb", 0.0), "peak total RSS"),
+        ]
+        for label, mutate, expected_substr in cases:
+            soak = self._valid_soak_payload()
+            mutate(soak)
+            (out_dir / "latest_soak.json").write_text(json.dumps(soak))
+            g3 = evaluate_gate_3(out_dir)
+            assert g3["status"] == "FAIL", f"expected FAIL for {label}"
+            assert expected_substr in g3["reason"], f"missing {expected_substr!r} in {g3['reason']!r}"
+
+            report = evaluate_all_gates(out_dir)
+            assert report["graduation_ready"] is False, f"expected graduation_ready=False for {label}"
+            assert report["gates"][2]["status"] == "FAIL"
+            assert report["gates"][3]["status"] == "BLOCKED"
 
     def test_gate2_scans_rotated_jsonl_backups_and_skips_non_numeric_suffixes(
         self, tmp_path: Path

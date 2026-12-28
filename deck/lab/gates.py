@@ -154,6 +154,10 @@ def evaluate_soak_gate(
     require_zero_tracepoints: bool = False,
     require_positive_rss: bool = False,
     max_production_restarts: Optional[int] = None,
+    require_dmesg_accessible: bool = False,
+    require_positive_lab_rss: bool = False,
+    require_process_liveness: bool = False,
+    require_new_oom_count: bool = False,
 ) -> Dict[str, Any]:
     """Evaluate a recorded soak report against duration, RSS, OOM, and optional budgets."""
     soak_path = Path(out_dir) / soak_filename
@@ -264,6 +268,35 @@ def evaluate_soak_gate(
                 f"peak total RSS {peak_rss} MB >= {rss_budget_mb} MB budget"
             )
 
+    if "peak_lab_rss_mb" in soak:
+        raw_lab_rss = soak["peak_lab_rss_mb"]
+        parsed_lab_rss = _as_finite_number(raw_lab_rss)
+        if parsed_lab_rss is None:
+            failures.append(
+                f"peak_lab_rss_mb is missing or non-numeric ({raw_lab_rss!r})"
+            )
+        else:
+            if require_positive_lab_rss:
+                if parsed_lab_rss <= 0.0:
+                    failures.append(
+                        f"peak lab RSS {parsed_lab_rss} MB must be > 0.0 MB"
+                    )
+            elif parsed_lab_rss < 0.0:
+                failures.append(
+                    f"peak lab RSS {parsed_lab_rss} MB must be >= 0.0 MB"
+                )
+            if parsed_lab_rss >= rss_budget_mb:
+                failures.append(
+                    f"peak lab RSS {parsed_lab_rss} MB >= {rss_budget_mb} MB budget"
+                )
+    elif require_positive_lab_rss:
+        failures.append("peak_lab_rss_mb is missing from soak report")
+
+    if require_dmesg_accessible and soak.get("dmesg_accessible") is not True:
+        failures.append(
+            f"dmesg_accessible={soak.get('dmesg_accessible')!r} (expected True)"
+        )
+
     remaining_tp: Optional[int] = None
     if require_zero_tracepoints:
         raw_tp = soak.get("enabled_after_teardown")
@@ -299,6 +332,37 @@ def evaluate_soak_gate(
                 )
             elif oom_count > 0:
                 failures.append(f"{oom_count} OOM event(s) detected")
+
+    if "new_oom_count" in soak:
+        raw_oom_count = soak["new_oom_count"]
+        if (
+            isinstance(raw_oom_count, bool)
+            or not isinstance(raw_oom_count, int)
+            or raw_oom_count < 0
+        ):
+            failures.append(
+                f"new_oom_count is invalid ({raw_oom_count!r}); expected non-negative integer"
+            )
+        elif raw_oom_count != 0:
+            failures.append(f"{raw_oom_count} OOM event(s) reported in new_oom_count")
+    elif require_new_oom_count:
+        failures.append("new_oom_count is missing from soak report")
+
+    for liveness_field in ("dead_processes", "absent_processes"):
+        if liveness_field in soak:
+            raw_procs = soak[liveness_field]
+            if not isinstance(raw_procs, list) or not all(
+                isinstance(item, str) for item in raw_procs
+            ):
+                failures.append(
+                    f"{liveness_field} is invalid ({raw_procs!r}); expected list of strings"
+                )
+            elif len(raw_procs) > 0:
+                failures.append(
+                    f"{liveness_field} is non-empty ({', '.join(raw_procs)})"
+                )
+        elif require_process_liveness:
+            failures.append(f"{liveness_field} is missing from soak report")
 
     restart_count: Optional[int] = None
     if max_production_restarts is not None:
