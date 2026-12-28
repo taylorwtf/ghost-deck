@@ -104,7 +104,11 @@ class TestRemTypographyStaticAudit(unittest.TestCase):
         self._assert_zero_px_fonts_in_source("amap_es56.js")
         css = self._read_amap_style()
         rem_font_sizes = re.findall(r"font-size\s*:\s*\d+(?:\.\d+)?rem", css)
-        self.assertEqual(len(rem_font_sizes), 28, f"Expected 28 rem font-size rules in deck/amap_es56.js, got {len(rem_font_sizes)}")
+        self.assertGreaterEqual(
+            len(rem_font_sizes),
+            29,
+            f"Expected at least 29 rem font-size rules in deck/amap_es56.js, got {len(rem_font_sizes)}",
+        )
         self.assertIn("font:0.8125rem/1.45 ", css)
 
     def test_zero_px_font_sizes_in_map_es56_html(self):
@@ -2294,6 +2298,225 @@ class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
                             "() => getComputedStyle(document.getElementById('opDrawer')).display === 'none'",
                             timeout=3000,
                         )
+            finally:
+                ctx.close()
+
+    def test_amap_room_labels_scale_without_overlap_or_clipping_at_100_and_200_percent(self):
+        viewports = (
+            (360, 640),
+            (600, 960),
+            (960, 600),
+            (1280, 800),
+        )
+        for vw, vh in viewports:
+            ctx, page = self._open_map(vw, vh)
+            try:
+                for root_px, scale in (("16px", 1.0), ("32px", 2.0)):
+                    with self.subTest(viewport=f"{vw}x{vh}", root_font_size=root_px):
+                        page.evaluate(
+                            """(sz) => {
+                                document.documentElement.style.fontSize = sz;
+                                window.dispatchEvent(new Event('resize'));
+                            }""",
+                            root_px,
+                        )
+                        page.wait_for_timeout(80)
+
+                        metrics = page.evaluate(
+                            """() => {
+                                var core = window.amap && window.amap.core;
+                                var svg = document.getElementById('svg');
+                                var svgR = svg.getBoundingClientRect();
+                                var rooms = core.L.rooms.map(function(r) {
+                                    var els = core._roomEls[r.id];
+                                    var c = core.centroid(r.p);
+                                    var xs = [];
+                                    for (var i = 0, j = r.p.length - 1; i < r.p.length; j = i++) {
+                                        var xi = r.p[i][0], yi = r.p[i][1];
+                                        var xj = r.p[j][0], yj = r.p[j][1];
+                                        if ((yi > c.y) !== (yj > c.y)) {
+                                            xs.push(xi + (c.y - yi) * (xj - xi) / (yj - yi));
+                                        }
+                                    }
+                                    xs.sort(function(a, b) { return a - b; });
+                                    var leftX = Math.min.apply(null, r.p.map(function(q) { return q[0]; }));
+                                    var rightX = Math.max.apply(null, r.p.map(function(q) { return q[0]; }));
+                                    for (var k = 0; k + 1 < xs.length; k += 2) {
+                                        if (xs[k] <= c.x && c.x <= xs[k + 1]) {
+                                            leftX = xs[k];
+                                            rightX = xs[k + 1];
+                                            break;
+                                        }
+                                    }
+                                    var minY = Math.min.apply(null, r.p.map(function(q) { return q[1]; }));
+                                    var maxY = Math.max.apply(null, r.p.map(function(q) { return q[1]; }));
+                                    var lb = els.lab.getBBox();
+                                    var sb = els.stat.getBBox();
+                                    var lr = els.lab.getBoundingClientRect();
+                                    var sr = els.stat.getBoundingClientRect();
+                                    return {
+                                        id: r.id,
+                                        name: r.name,
+                                        cx: c.x,
+                                        cy: c.y,
+                                        leftX: leftX,
+                                        rightX: rightX,
+                                        minY: minY,
+                                        maxY: maxY,
+                                        labY: parseFloat(els.lab.getAttribute('y')),
+                                        statY: parseFloat(els.stat.getAttribute('y')),
+                                        labTextLength: els.lab.getAttribute('textLength'),
+                                        labLengthAdjust: els.lab.getAttribute('lengthAdjust'),
+                                        statTextLength: els.stat.getAttribute('textLength'),
+                                        statLengthAdjust: els.stat.getAttribute('lengthAdjust'),
+                                        labBox: { x: lb.x, y: lb.y, w: lb.width, h: lb.height },
+                                        statBox: { x: sb.x, y: sb.y, w: sb.width, h: sb.height },
+                                        labRect: { left: lr.left, right: lr.right, top: lr.top, bottom: lr.bottom },
+                                        statRect: { left: sr.left, right: sr.right, top: sr.top, bottom: sr.bottom }
+                                    };
+                                });
+                                return {
+                                    svgRect: { left: svgR.left, right: svgR.right, top: svgR.top, bottom: svgR.bottom },
+                                    rooms: rooms
+                                };
+                            }"""
+                        )
+
+                        svg_rect = metrics["svgRect"]
+                        rooms = metrics["rooms"]
+                        self.assertEqual(len(rooms), 8, f"Expected 8 rooms, got {len(rooms)}")
+
+                        for rm in rooms:
+                            lb = rm["labBox"]
+                            sb = rm["statBox"]
+                            lr = rm["labRect"]
+                            sr = rm["statRect"]
+
+                            # Zero vertical overlap between .roomlab and .roomstat
+                            self.assertLessEqual(
+                                lb["y"] + lb["h"],
+                                sb["y"] + 0.01,
+                                f"Vertical SVG overlap in {rm['id']} at {vw}x{vh} @ {root_px}: {rm}",
+                            )
+                            self.assertLessEqual(
+                                lr["bottom"],
+                                sr["top"] + 0.5,
+                                f"Vertical screen overlap in {rm['id']} at {vw}x{vh} @ {root_px}: {rm}",
+                            )
+
+                            # Both labels stay within their room polygon horizontal & vertical bounds
+                            for label_name, box in (("roomlab", lb), ("roomstat", sb)):
+                                self.assertGreaterEqual(
+                                    box["x"],
+                                    rm["leftX"] - 0.5,
+                                    f"{label_name} overflowed polygon left in {rm['id']} at {vw}x{vh} @ {root_px}: {rm}",
+                                )
+                                self.assertLessEqual(
+                                    box["x"] + box["w"],
+                                    rm["rightX"] + 0.5,
+                                    f"{label_name} overflowed polygon right in {rm['id']} at {vw}x{vh} @ {root_px}: {rm}",
+                                )
+                                self.assertGreaterEqual(
+                                    box["y"],
+                                    rm["minY"] - 0.5,
+                                    f"{label_name} overflowed polygon top in {rm['id']} at {vw}x{vh} @ {root_px}: {rm}",
+                                )
+                                self.assertLessEqual(
+                                    box["y"] + box["h"],
+                                    rm["maxY"] + 0.5,
+                                    f"{label_name} overflowed polygon bottom in {rm['id']} at {vw}x{vh} @ {root_px}: {rm}",
+                                )
+
+                            # Both labels stay inside #svg without clipping
+                            for label_name, rect in (("roomlab", lr), ("roomstat", sr)):
+                                self.assertGreaterEqual(
+                                    rect["left"],
+                                    svg_rect["left"] - 0.5,
+                                    f"{label_name} clipped left of #svg in {rm['id']} at {vw}x{vh} @ {root_px}: {rm} vs {svg_rect}",
+                                )
+                                self.assertLessEqual(
+                                    rect["right"],
+                                    svg_rect["right"] + 0.5,
+                                    f"{label_name} clipped right of #svg in {rm['id']} at {vw}x{vh} @ {root_px}: {rm} vs {svg_rect}",
+                                )
+                                self.assertGreaterEqual(
+                                    rect["top"],
+                                    svg_rect["top"] - 0.5,
+                                    f"{label_name} clipped top of #svg in {rm['id']} at {vw}x{vh} @ {root_px}: {rm} vs {svg_rect}",
+                                )
+                                self.assertLessEqual(
+                                    rect["bottom"],
+                                    svg_rect["bottom"] + 0.5,
+                                    f"{label_name} clipped bottom of #svg in {rm['id']} at {vw}x{vh} @ {root_px}: {rm} vs {svg_rect}",
+                                )
+
+                            if scale == 1.0:
+                                self.assertAlmostEqual(
+                                    rm["labY"],
+                                    rm["cy"] - 6.0,
+                                    delta=0.1,
+                                    msg=f"100% baseline changed for {rm['id']}: {rm}",
+                                )
+                                self.assertAlmostEqual(
+                                    rm["statY"],
+                                    rm["cy"] + 18.0,
+                                    delta=0.1,
+                                    msg=f"100% stat baseline changed for {rm['id']}: {rm}",
+                                )
+                                if rm["id"] in ("living_room", "hallway", "kitchen"):
+                                    self.assertIsNone(
+                                        rm["labTextLength"],
+                                        f"Expected natural spacing at 100% for {rm['id']}: {rm}",
+                                    )
+                            else:
+                                if rm["id"] == "patio":
+                                    self.assertIsNotNone(
+                                        rm["labTextLength"],
+                                        f"Expected Enclosed Patio textLength clamp at 200%: {rm}",
+                                    )
+                                    self.assertEqual(rm["labLengthAdjust"], "spacingAndGlyphs")
+
+                # Verify dynamic .roomstat updates clamp when long and clear textLength when short
+                if (vw, vh) == (1280, 800):
+                    dyn = page.evaluate(
+                        """() => {
+                            var core = window.amap.core;
+                            document.documentElement.style.fontSize = '32px';
+                            core.layoutRoomLabels();
+                            var closet = core._roomEls.closet;
+                            // Add a temporary lit lamp inside Closet (x=325, y=100) with 100% brightness
+                            var testEnt = 'light.closet_test_clamp';
+                            core.L.lights.push({ e: testEnt, x: 325, y: 100, kind: 'spot' });
+                            core.states[testEnt] = { entity_id: testEnt, state: 'on', attributes: { brightness: 255 } };
+                            core.paintRoomsDynamic();
+                            var longText = closet.stat.textContent;
+                            var longTL = closet.stat.getAttribute('textLength');
+                            var longBox = closet.stat.getBBox();
+
+                            // Turn lamp off -> short "0/1" should fit naturally and remove textLength
+                            core.states[testEnt] = { entity_id: testEnt, state: 'off', attributes: {} };
+                            core.paintRoomsDynamic();
+                            var shortText = closet.stat.textContent;
+                            var shortTL = closet.stat.getAttribute('textLength');
+                            var shortLA = closet.stat.getAttribute('lengthAdjust');
+                            return {
+                                longText: longText,
+                                longTL: longTL,
+                                longBoxLeft: longBox.x,
+                                longBoxRight: longBox.x + longBox.width,
+                                shortText: shortText,
+                                shortTL: shortTL,
+                                shortLA: shortLA
+                            };
+                        }"""
+                    )
+                    self.assertIn("100%", dyn["longText"])
+                    self.assertIsNotNone(dyn["longTL"], f"Expected Closet long .roomstat to clamp at 200%: {dyn}")
+                    self.assertGreaterEqual(dyn["longBoxLeft"], 250.0 - 0.5, f"Closet .roomstat overflowed left: {dyn}")
+                    self.assertLessEqual(dyn["longBoxRight"], 400.0 + 0.5, f"Closet .roomstat overflowed right: {dyn}")
+                    self.assertEqual(dyn["shortText"], "0/1")
+                    self.assertIsNone(dyn["shortTL"], f"Expected Closet short .roomstat to clear textLength: {dyn}")
+                    self.assertIsNone(dyn["shortLA"], f"Expected Closet short .roomstat to clear lengthAdjust: {dyn}")
             finally:
                 ctx.close()
 

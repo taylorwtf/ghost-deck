@@ -1,3 +1,39 @@
+## 2026.12.28.3 (2026-12-28 08:34 MST)
+- #1174 Merge branch 'main' into stitch/fix-fmcw-chirp-sync-gate2-jm1-2c547ea4-8521-4689-a438-941d
+- #1173 Merge branch 'main' into stitch/fix-passband-per-rate-auto-load-jm0-6e0e0afe-64ea-4db4-a1a
+- #1172 Merge branch 'main' into stitch/fix-tone-analysis-fft-noise-guards-jm0-d6ac2b59-dd28-4fa7-
+- #1171 Merge branch 'main' into stitch/preserve-recon01-operator-name-jm0-5f93bbc5-227c-4858-936f
+- #1170 Merge branch 'main' into stitch/fix-unlatch-camera2-bridge-on-standby-jm0-ef1c3028-366c-43
+- #1168 Authenticate USB eviction records with domain-separated HMAC-SHA256 
+- #1167 Fail closed on WAV mismatch and null spectrum in acoustic probe 
+- #1165 Fix async background fetch race in live-link browser test 
+- #1164 Harden wireless ADB serial detection and USB target matching 
+- #1163 Merge branch 'main' into stitch/track-cumulative-kernel-slew-jm1-e19810b0-a027-4462-98ed-e
+- #1162 Merge remote-tracking branch 'origin/main' into stitch/scale-amap-room-label-baselines-wid
+- #1161 Merge remote-tracking branch 'origin/main' into stitch/fix-close-raw-socket-and-non-finite
+- #1159 Fix RF room map ordering, baseline_var validation, and strict JSON 
+- #1158 Add capped-backoff reconnect and standby heartbeat in Camera2LumaProducer 
+- #1157 Harden state-file, restore, and refusal guards in wifi_monitor_probe 
+- #1156 fix(kernel_tier1): separate signal traps from exit cleanup in swap_boot_kernel.sh 
+- #1155 fix(kernel_tier1): reject directory targets and normalize trailing-slash symlinks 
+- #1154 Prevent field cache error poisoning, window freeze, and ETag blocking 
+- #1153 Gate boot splash hydration on live telemetry 
+- #1152 Merge remote-tracking branch 'origin/main' into stitch/harden-gate-2-freshness-bounds-cons
+- #1150 Fix RTL-SDR soak PID tracking and full cmdline matching 
+- #1149 Enforce full section, provenance, and command validation in panel manifest 
+- #1148 kernel_tier1: wrap makedirs and mkstemp in _atomic_write_json try block 
+
+## 2026.12.28.2 (2026-12-28 07:16 MST)
+- #1145 Harden QMI, diag, and panel manifest validators 
+- #1144 Fail closed on corrupt manifests and fastboot device errors 
+- #1143 Fix contact drawer note input reflow and button spacing on mobile 
+- #1141 Merge branch 'main' into stitch/abort-capture-on-watchdog-failure-jm1-3cbd8a67-c76b-4cf2-9
+- #1140 Verify wpa_state via STATUS before /proc/net/wireless fallback 
+- #1139 Merge branch 'main' into stitch/expand-hud-overflow-pill-hit-target-jm1-739e25fc-6af4-4c7d
+- #1138 Merge branch 'main' into stitch/wrap-presence-contact-chips-jm0-6f4057bf-f3bf-40da-bc73-b3
+- #1137 Merge branch 'main' into stitch/fix-operator-roster-card-overflow-jm0-e7285447-4599-408d-a
+- #1136 Validate duration_s and bin_ms upfront and guard packet source teardown 
+
 ## 2026.12.28.1 (2026-12-28 06:44 MST)
 - #1135 Enforce reset boundaries for vector-less standby records in rf_room_map 
 - #1132 Restrict RTL-SDR adapter to active mode captures 
