@@ -1138,6 +1138,172 @@ class TestSleepSceneQuietingBrowser(unittest.TestCase):
         finally:
             ctx.close()
 
+    def test_live_link_header_and_ribbon_refresh_on_stall_close_and_heartbeat(self):
+        ws_stub_init = """
+        window.__wsInstances = [];
+        window.WebSocket = function(url) {
+            this.url = url;
+            this.readyState = 1;
+            this.close = function() { this.readyState = 3; };
+            window.__wsInstances.push(this);
+        };
+        var _origFetch = window.fetch;
+        window.fetch = function(url) {
+            var u = String(url || '');
+            if (u.indexOf('/api/acks') >= 0 || u.indexOf('/api/hist') >= 0 ||
+                u.indexOf('/api/insights') >= 0 || u.indexOf('/api/meta') >= 0 ||
+                u.indexOf('/api/hists') >= 0) {
+                return Promise.reject(new Error('stubbed in test'));
+            }
+            return _origFetch.apply(this, arguments);
+        };
+        """
+        ctx, page, errors = self._open_page(init_script=ws_stub_init, boot_param="0")
+        try:
+            read_chrome_js = """() => {
+                var items = document.querySelectorAll('#ribbon .rb-item');
+                var linkCls = null, linkVal = null;
+                for (var i = 0; i < items.length; i++) {
+                    var k = items[i].querySelector('.rb-k');
+                    if (k && k.textContent === 'LINK') {
+                        linkCls = items[i].className;
+                        var v = items[i].querySelector('.rb-v');
+                        linkVal = v ? v.textContent : null;
+                    }
+                }
+                return {
+                    sub: document.getElementById('sub').textContent,
+                    light: document.getElementById('light').className,
+                    linkCls: linkCls,
+                    linkVal: linkVal,
+                    histLen: hist.length,
+                    dirtyAny: !!(DIRTY.hud || DIRTY.wifi || DIRTY.lte || DIRTY.alr || DIRTY.fx),
+                    isCached: IS_CACHED,
+                    hudFrm: HUD_FRM
+                };
+            }"""
+
+            # Deliver an initial live snapshot so M, #sub, #light, and #ribbon are populated.
+            page.evaluate(
+                """() => {
+                    _LAST_FETCH.hist = Date.now();
+                    _LAST_FETCH.ins = Date.now();
+                    _LAST_FETCH.fm = Date.now();
+                    var nowS = Date.now() / 1000;
+                    var sock = window.__wsInstances[window.__wsInstances.length - 1];
+                    sock.onmessage({
+                        data: JSON.stringify({
+                            state: { lte: 'DIAG_LIVE_VIA_USB', wifi: 'SCANNING', wifi_networks: 1, lte_diag_bytes: 4096, lte_cells: [] },
+                            wifi: [{ bssid: 'aa:bb:cc:dd:ee:01', ssid: 'CORP-AP-01', mhz: 2437, chan: 6, rssi: -48, first: nowS - 60, last: nowS - 2 }],
+                            watchdog: { alerts: [] },
+                            phy: { last_rssi: -62, vals: [-62] },
+                            ring: []
+                        })
+                    });
+                    tickClock();
+                }"""
+            )
+            page.wait_for_timeout(150)
+            initial = page.evaluate(read_chrome_js)
+            self.assertTrue(initial["sub"].startswith("CONTACTS LIVE"))
+            self.assertEqual(initial["light"], "")
+            self.assertEqual(initial["linkVal"], "WS LIVE")
+            self.assertEqual(initial["linkCls"], "rb-item st-live")
+
+            # 1) Crossing the 20s staleness boundary in tickClock() updates header & ribbon even on wifi view.
+            page.evaluate(
+                """() => {
+                    setView('wifi');
+                    lastMsg = Date.now() - 25000;
+                    tickClock();
+                }"""
+            )
+            page.wait_for_timeout(120)
+            after_tick_stale = page.evaluate(read_chrome_js)
+            self.assertTrue(after_tick_stale["sub"].startswith("LINK DOWN"))
+            self.assertEqual(after_tick_stale["light"], "alert")
+            self.assertEqual(after_tick_stale["linkVal"], "WS DOWN")
+            self.assertEqual(after_tick_stale["linkCls"], "rb-item st-sb")
+
+            # 2) Heartbeat recovery after 25s stall clears LINK DOWN, #light, and sets LINK to WS LIVE
+            #    without incrementing hist or setting DIRTY flags.
+            page.evaluate(
+                """() => {
+                    setView('hud');
+                    DIRTY.hud = DIRTY.wifi = DIRTY.lte = DIRTY.alr = DIRTY.fx = false;
+                    window.__histBefore = hist.length;
+                    var sock = window.__wsInstances[window.__wsInstances.length - 1];
+                    sock.onmessage({ data: '{"hb":true}' });
+                }"""
+            )
+            page.wait_for_timeout(150)
+            after_hb = page.evaluate(read_chrome_js)
+            hist_before = page.evaluate("() => window.__histBefore")
+            self.assertTrue(after_hb["sub"].startswith("CONTACTS LIVE"))
+            self.assertEqual(after_hb["light"], "")
+            self.assertEqual(after_hb["linkVal"], "WS LIVE")
+            self.assertEqual(after_hb["linkCls"], "rb-item st-live")
+            self.assertEqual(after_hb["histLen"], hist_before)
+            self.assertFalse(after_hb["dirtyAny"])
+
+            # 3) In sleep scene, a subsequent healthy heartbeat schedules zero HUD scope redraws.
+            page.evaluate(
+                """() => {
+                    applyScene('sleep');
+                }"""
+            )
+            page.wait_for_timeout(150)
+            page.evaluate(
+                """() => {
+                    window.__hudFrmBefore = HUD_FRM;
+                    var sock = window.__wsInstances[window.__wsInstances.length - 1];
+                    sock.onmessage({ data: '{"hb":true}' });
+                }"""
+            )
+            page.wait_for_timeout(150)
+            after_fresh_hb = page.evaluate("() => ({ frames: HUD_FRM - window.__hudFrmBefore, raf: HUD_RAF })")
+            self.assertEqual(after_fresh_hb["frames"], 0)
+            self.assertEqual(after_fresh_hb["raf"], 0)
+
+            # 4) sock.onclose immediately sets LINK DOWN, alert, and WS DOWN.
+            page.evaluate(
+                """() => {
+                    var sock = window.__wsInstances[window.__wsInstances.length - 1];
+                    sock.onclose();
+                }"""
+            )
+            page.wait_for_timeout(120)
+            after_close = page.evaluate(read_chrome_js)
+            self.assertTrue(after_close["sub"].startswith("LINK DOWN"))
+            self.assertEqual(after_close["light"], "alert")
+            self.assertEqual(after_close["linkVal"], "WS DOWN")
+            self.assertEqual(after_close["linkCls"], "rb-item st-sb")
+
+            # 5) Cold boot with IS_CACHED=true stays on CACHED ... SYNC and WS DOWN on heartbeat.
+            page.evaluate(
+                """() => {
+                    if (!ws) connect();
+                    IS_CACHED = true;
+                    CACHE_TS = Date.now() - 8000;
+                    _sleepWasStale = true;
+                    lastMsg = 0;
+                    render();
+                    var sock = window.__wsInstances[window.__wsInstances.length - 1];
+                    sock.onmessage({ data: '{"hb":true}' });
+                }"""
+            )
+            page.wait_for_timeout(150)
+            after_cached_hb = page.evaluate(read_chrome_js)
+            self.assertTrue(after_cached_hb["sub"].startswith("CACHED "))
+            self.assertIn("SYNC", after_cached_hb["sub"])
+            self.assertEqual(after_cached_hb["light"], "")
+            self.assertEqual(after_cached_hb["linkVal"], "WS DOWN")
+            self.assertEqual(after_cached_hb["linkCls"], "rb-item st-sb")
+            self.assertTrue(after_cached_hb["isCached"])
+            self.assertEqual(errors, [])
+        finally:
+            ctx.close()
+
     def test_sleep_startup_cached_alert_plays_zero_oscillators(self):
         def build_init_script(scene_name):
             return f"""
