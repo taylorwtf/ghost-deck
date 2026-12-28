@@ -1263,92 +1263,95 @@ def seal_ring_manifest(
                 "synthetic_records": 0,
             }
 
-        try:
-            key_bytes, key_meta = anchor_or_load_signing_key(
-                key_path=key_path,
-                hwrng_path=hwrng_path,
-                timeout_sec=hwrng_timeout_sec,
-                allow_create=(len(existing_rows) == 0),
-            )
-        except HwrngUnavailableError as exc:
-            return {
-                "ts": utc_iso(),
-                "state": STATE_STANDBY_NO_HWRNG,
-                "reason": str(exc),
-                "sealed_new": 0,
-                "total_sealed": existing_sealed_count,
-                "skipped": [],
-                "key_id": None,
-                "ledger_path": str(ledger_path),
-                "synthetic_records": 0,
-            }
-        except LedgerCorruptionError as exc:
-            return {
-                "ts": utc_iso(),
-                "state": STATE_DEGRADED_LEDGER_CORRUPT,
-                "reason": str(exc),
-                "error": {
-                    "err": exc.err,
-                    "file": exc.file_name,
-                    "line": exc.line,
-                    "detail": str(exc),
-                },
-                "sealed_new": 0,
-                "total_sealed": existing_sealed_count,
-                "skipped": [],
-                "key_id": None,
-                "ledger_path": str(ledger_path),
-                "synthetic_records": 0,
-            }
+        key_bytes: Optional[bytes] = None
+        key_id: Optional[str] = None
+        if existing_rows or key_path.exists() or key_path.is_symlink():
+            try:
+                key_bytes, key_meta = anchor_or_load_signing_key(
+                    key_path=key_path,
+                    hwrng_path=hwrng_path,
+                    timeout_sec=hwrng_timeout_sec,
+                    allow_create=False,
+                )
+            except HwrngUnavailableError as exc:
+                return {
+                    "ts": utc_iso(),
+                    "state": STATE_STANDBY_NO_HWRNG,
+                    "reason": str(exc),
+                    "sealed_new": 0,
+                    "total_sealed": existing_sealed_count,
+                    "skipped": [],
+                    "key_id": None,
+                    "ledger_path": str(ledger_path),
+                    "synthetic_records": 0,
+                }
+            except LedgerCorruptionError as exc:
+                return {
+                    "ts": utc_iso(),
+                    "state": STATE_DEGRADED_LEDGER_CORRUPT,
+                    "reason": str(exc),
+                    "error": {
+                        "err": exc.err,
+                        "file": exc.file_name,
+                        "line": exc.line,
+                        "detail": str(exc),
+                    },
+                    "sealed_new": 0,
+                    "total_sealed": existing_sealed_count,
+                    "skipped": [],
+                    "key_id": None,
+                    "ledger_path": str(ledger_path),
+                    "synthetic_records": 0,
+                }
 
-        key_id = str(key_meta["key_id"])
+            key_id = str(key_meta["key_id"])
 
-        try:
-            _verify_loaded_ledger_epochs(
-                loaded_epochs,
-                ledger_path=ledger_path,
-                key_bytes=key_bytes,
-                key_id=key_id,
-            )
-            last_seq, prev_chain_hash = _recover_incomplete_rollover(
-                ledger_path=ledger_path,
-                last_seq=last_seq,
-                prev_chain_hash=prev_chain_hash,
-                key_bytes=key_bytes,
-                key_id=key_id,
-                hwrng_path=hwrng_path,
-                hwrng_timeout_sec=hwrng_timeout_sec,
-            )
-        except HwrngUnavailableError as exc:
-            return {
-                "ts": utc_iso(),
-                "state": STATE_STANDBY_NO_HWRNG,
-                "reason": str(exc),
-                "sealed_new": 0,
-                "total_sealed": existing_sealed_count,
-                "skipped": [],
-                "key_id": key_id,
-                "ledger_path": str(ledger_path),
-                "synthetic_records": 0,
-            }
-        except LedgerCorruptionError as exc:
-            return {
-                "ts": utc_iso(),
-                "state": STATE_DEGRADED_LEDGER_CORRUPT,
-                "reason": str(exc),
-                "error": {
-                    "err": exc.err,
-                    "file": exc.file_name,
-                    "line": exc.line,
-                    "detail": str(exc),
-                },
-                "sealed_new": 0,
-                "total_sealed": existing_sealed_count,
-                "skipped": [],
-                "key_id": key_id,
-                "ledger_path": str(ledger_path),
-                "synthetic_records": 0,
-            }
+            try:
+                _verify_loaded_ledger_epochs(
+                    loaded_epochs,
+                    ledger_path=ledger_path,
+                    key_bytes=key_bytes,
+                    key_id=key_id,
+                )
+                last_seq, prev_chain_hash = _recover_incomplete_rollover(
+                    ledger_path=ledger_path,
+                    last_seq=last_seq,
+                    prev_chain_hash=prev_chain_hash,
+                    key_bytes=key_bytes,
+                    key_id=key_id,
+                    hwrng_path=hwrng_path,
+                    hwrng_timeout_sec=hwrng_timeout_sec,
+                )
+            except HwrngUnavailableError as exc:
+                return {
+                    "ts": utc_iso(),
+                    "state": STATE_STANDBY_NO_HWRNG,
+                    "reason": str(exc),
+                    "sealed_new": 0,
+                    "total_sealed": existing_sealed_count,
+                    "skipped": [],
+                    "key_id": key_id,
+                    "ledger_path": str(ledger_path),
+                    "synthetic_records": 0,
+                }
+            except LedgerCorruptionError as exc:
+                return {
+                    "ts": utc_iso(),
+                    "state": STATE_DEGRADED_LEDGER_CORRUPT,
+                    "reason": str(exc),
+                    "error": {
+                        "err": exc.err,
+                        "file": exc.file_name,
+                        "line": exc.line,
+                        "detail": str(exc),
+                    },
+                    "sealed_new": 0,
+                    "total_sealed": existing_sealed_count,
+                    "skipped": [],
+                    "key_id": key_id,
+                    "ledger_path": str(ledger_path),
+                    "synthetic_records": 0,
+                }
 
         sealed_new = 0
         skipped: List[Dict[str, Any]] = []
@@ -1398,6 +1401,46 @@ def seal_ring_manifest(
                     "ledger_path": str(ledger_path),
                     "synthetic_records": 0,
                 }
+
+            if key_bytes is None or key_id is None:
+                try:
+                    key_bytes, key_meta = anchor_or_load_signing_key(
+                        key_path=key_path,
+                        hwrng_path=hwrng_path,
+                        timeout_sec=hwrng_timeout_sec,
+                        allow_create=True,
+                    )
+                except HwrngUnavailableError as exc:
+                    return {
+                        "ts": utc_iso(),
+                        "state": STATE_STANDBY_NO_HWRNG,
+                        "reason": str(exc),
+                        "sealed_new": sealed_new,
+                        "total_sealed": existing_sealed_count + sealed_new,
+                        "skipped": skipped,
+                        "key_id": None,
+                        "ledger_path": str(ledger_path),
+                        "synthetic_records": 0,
+                    }
+                except LedgerCorruptionError as exc:
+                    return {
+                        "ts": utc_iso(),
+                        "state": STATE_DEGRADED_LEDGER_CORRUPT,
+                        "reason": str(exc),
+                        "error": {
+                            "err": exc.err,
+                            "file": exc.file_name,
+                            "line": exc.line,
+                            "detail": str(exc),
+                        },
+                        "sealed_new": sealed_new,
+                        "total_sealed": existing_sealed_count + sealed_new,
+                        "skipped": skipped,
+                        "key_id": None,
+                        "ledger_path": str(ledger_path),
+                        "synthetic_records": 0,
+                    }
+                key_id = str(key_meta["key_id"])
 
             ts_now = utc_iso()
             seq = last_seq + 1

@@ -64,6 +64,7 @@ SPEED_OF_SOUND_M_S = 343.0
 
 ANALYSIS_MODE_CW_DOPPLER = "cw_doppler"
 ANALYSIS_MODE_FMCW_DECHIRP = "fmcw_dechirp"
+FMCW_MIN_SYNC_PEAK_RATIO = 6.0
 BLACKMAN_HARRIS_SIDELOBE_FLOOR_DB = -90.0
 BLACKMAN_HARRIS_MAINLOBE_HALF_BINS = 4.0
 
@@ -832,7 +833,7 @@ def _find_chirp_sync_offset(samples, sweep_frames, ref_exp):
     best_lag, peak_ratio = _correlate_period(folded)
     # Fallback to highest-energy single-sweep correlation if coherent folding
     # had weak stationary direct path or was diluted by pre-roll silence/noise
-    if peak_ratio < 6.0 and n_full > 1:
+    if peak_ratio < FMCW_MIN_SYNC_PEAK_RATIO and n_full > 1:
         best_period = 0
         best_energy = -1.0
         for m in range(n_full):
@@ -1083,7 +1084,9 @@ def analyze_fmcw(
     edge_steady_ratio = 0.5
     edge_min_snr = 2.5
 
-    if sync_peak_ratio >= 6.0 and max(sweep_beat_snr_db) >= active_sweep_min_snr_db:
+    chirp_synced = bool(sync_peak_ratio >= FMCW_MIN_SYNC_PEAK_RATIO)
+
+    if chirp_synced and max(sweep_beat_snr_db) >= active_sweep_min_snr_db:
         strong_indices = [
             m
             for m in range(available_sweeps)
@@ -1163,7 +1166,7 @@ def analyze_fmcw(
     motion_peak_power = 0.0
     motion_noise_floor = None
 
-    if n_sweeps >= 2:
+    if chirp_synced and n_sweeps >= 2:
         # Normalize each active sweep's complex spectrum by its own RMS amplitude
         # before clutter subtraction so scalar gain changes (e.g., Android AGC
         # steps) do not create false stationary clutter residuals.
@@ -1231,6 +1234,7 @@ def analyze_fmcw(
         "sync_offset_samples": sync_offset,
         "sync_offset_s": round(sync_offset / float(sample_rate), 6),
         "sync_peak_ratio": round(sync_peak_ratio, 2),
+        "chirp_synced": chirp_synced,
         "beat_band_hz": [beat_min_hz, beat_max_hz],
         "beat_peak_hz": round(beat_pk_hz, 2),
         "beat_range_m": round(beat_range_m, 3),
@@ -1315,7 +1319,9 @@ def run_capture_probe(
     window_s = max(0.05, min(MAX_WINDOW_S, float(window_s)))
     base = {
         "rate_hz": int(rate),
+        "captured_sample_rate_hz": None,
         "channels": int(channels),
+        "captured_channels": None,
         "bits": DEFAULT_BITS,
         "window_s": window_s,
         "active_mode": bool(active_mode),
@@ -1459,9 +1465,29 @@ def run_capture_probe(
             base["detail"] = "invalid wav output: %s" % exc
             return base
 
+        captured_rate = int(pcm["sample_rate"])
+        captured_channels = int(pcm["channels"])
+        base["captured_sample_rate_hz"] = captured_rate
+        base["captured_channels"] = captured_channels
         base["n_frames"] = pcm["n_frames"]
         base["non_zero_frames"] = pcm["non_zero_frames"]
         base["channel_rms"] = [round(r, 6) for r in pcm["channel_rms"]]
+
+        if captured_rate != int(rate):
+            base["status"] = STANDBY_UNSUPPORTED_RATE
+            base["detail"] = (
+                "captured WAV sample rate mismatch: requested %d Hz, got %d Hz"
+                % (int(rate), captured_rate)
+            )
+            return base
+
+        if captured_channels != int(channels):
+            base["status"] = STANDBY_UNSUPPORTED_RATE
+            base["detail"] = (
+                "captured WAV channel mismatch: requested %d, got %d"
+                % (int(channels), captured_channels)
+            )
+            return base
 
         if pcm["n_frames"] <= 0 or pcm["non_zero_frames"] <= 0:
             base["status"] = STANDBY_UNSUPPORTED_RATE
@@ -1484,6 +1510,24 @@ def run_capture_probe(
                 isolate_steady_state=bool(active_mode),
             )
         base["spectrum"] = spec
+        if spec is None:
+            base["status"] = STANDBY_UNSUPPORTED_RATE
+            if active_mode and stimulus_waveform == "fmcw":
+                base["detail"] = (
+                    "unable to compute FMCW spectrum for %.1f-%.1f Hz at %d Hz (%d frames)"
+                    % (
+                        float(carrier_hz),
+                        float(chirp_end_hz),
+                        captured_rate,
+                        pcm["n_frames"],
+                    )
+                )
+            else:
+                base["detail"] = (
+                    "unable to compute spectrum for %.1f Hz at %d Hz (%d frames)"
+                    % (float(carrier_hz), captured_rate, pcm["n_frames"])
+                )
+            return base
         base["status"] = "OK"
         return base
     finally:
@@ -1499,6 +1543,33 @@ def run_capture_probe(
                     pass
 
 
+def _probe_capture_format_matches(probe):
+    """Return True if recorded WAV rate/channels match requested values (or were omitted)."""
+    if not isinstance(probe, dict):
+        return False
+    rate_val = probe.get("rate_hz")
+    captured_rate = probe.get("captured_sample_rate_hz")
+    if captured_rate is not None:
+        if rate_val is None:
+            return False
+        try:
+            if int(captured_rate) != int(rate_val):
+                return False
+        except (TypeError, ValueError):
+            return False
+    channels_val = probe.get("channels")
+    captured_channels = probe.get("captured_channels")
+    if captured_channels is not None:
+        if channels_val is None:
+            return False
+        try:
+            if int(captured_channels) != int(channels_val):
+                return False
+        except (TypeError, ValueError):
+            return False
+    return True
+
+
 def evaluate_graduation_gates(probes, active_probe=None, min_snr_db=10.0):
     """Evaluate graduation gates from real measured probe results."""
     all_runs = list(probes)
@@ -1507,7 +1578,13 @@ def evaluate_graduation_gates(probes, active_probe=None, min_snr_db=10.0):
 
     gate1_pass = any(
         p.get("status") == "OK"
-        and p.get("rate_hz") in (48000, 96000)
+        and _probe_capture_format_matches(p)
+        and (
+            int(p["captured_sample_rate_hz"])
+            if p.get("captured_sample_rate_hz") is not None
+            else p.get("rate_hz")
+        )
+        in (48000, 96000)
         and p.get("clean_sigint_exit") is True
         and (p.get("non_zero_frames") or 0) > 0
         for p in all_runs
@@ -1517,11 +1594,29 @@ def evaluate_graduation_gates(probes, active_probe=None, min_snr_db=10.0):
     for p in all_runs:
         if p.get("status") != "OK":
             continue
+        if not _probe_capture_format_matches(p):
+            continue
         spec = p.get("spectrum")
         if not spec:
             continue
         analysis_mode = spec.get("analysis_mode")
         if analysis_mode == ANALYSIS_MODE_FMCW_DECHIRP:
+            chirp_synced = spec.get("chirp_synced")
+            if chirp_synced is not None and chirp_synced is not True:
+                continue
+            sync_peak_ratio = spec.get("sync_peak_ratio")
+            if sync_peak_ratio is not None:
+                try:
+                    sync_ratio_val = float(sync_peak_ratio)
+                except (TypeError, ValueError):
+                    continue
+                if (
+                    not math.isfinite(sync_ratio_val)
+                    or sync_ratio_val < FMCW_MIN_SYNC_PEAK_RATIO
+                ):
+                    continue
+            elif chirp_synced is not True:
+                continue
             sweeps = spec.get("sweeps_analyzed") or 0
             beat_snr = spec.get("beat_snr_db")
             motion_contrast = spec.get("motion_contrast_db")
@@ -1571,7 +1666,12 @@ def evaluate_graduation_gates(probes, active_probe=None, min_snr_db=10.0):
             "status": "PASS" if gate1_pass else "FAIL",
         },
         "gate_2_signal_and_doppler": {
-            "requirement": "CW: >= 10 dB carrier SNR and >= 10 dB Doppler shift (+/- 20 to 200 Hz); FMCW: >= 10 dB dechirped beat SNR and >= 10 dB multi-sweep motion contrast.",
+            "requirement": (
+                "CW: >= 10 dB carrier SNR and >= 10 dB Doppler shift (+/- 20 to 200 Hz); "
+                "FMCW: chirp-synchronized (sync peak ratio >= %.1f), >= 10 dB dechirped beat SNR, "
+                "and >= 10 dB multi-sweep motion contrast."
+                % FMCW_MIN_SYNC_PEAK_RATIO
+            ),
             "status": "PASS" if gate2_pass else "FAIL",
         },
         "gate_3_ptt_soak": {
@@ -1610,7 +1710,9 @@ def run_probe_suite(
                 probes.append(
                     {
                         "rate_hz": int(rate),
+                        "captured_sample_rate_hz": None,
                         "channels": int(ch),
+                        "captured_channels": None,
                         "bits": DEFAULT_BITS,
                         "window_s": window_s,
                         "active_mode": False,
@@ -1643,7 +1745,13 @@ def run_probe_suite(
     active_result = None
     if active_mode:
         # Prefer highest passing rate, else first configured rate
-        passing_rates = [p["rate_hz"] for p in probes if p.get("status") == "OK"]
+        passing_rates = [
+            int(p["rate_hz"])
+            for p in probes
+            if p.get("status") == "OK"
+            and p.get("spectrum") is not None
+            and _probe_capture_format_matches(p)
+        ]
         active_rate = max(passing_rates) if passing_rates else int(rates[0])
         active_result = run_capture_probe(
             rate=active_rate,

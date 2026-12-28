@@ -465,6 +465,17 @@ def is_live_wifi_motion_observation(rec: Mapping[str, Any]) -> bool:
     return True
 
 
+def _slice_post_reset_live_observations(
+    observations: Sequence[Mapping[str, Any]],
+) -> List[Mapping[str, Any]]:
+    """Return only live observations occurring strictly after the latest non-live reset boundary."""
+    last_reset_idx = -1
+    for idx, obs in enumerate(observations):
+        if not is_live_wifi_motion_observation(obs):
+            last_reset_idx = idx
+    return list(observations[last_reset_idx + 1 :])
+
+
 def _wifi_motion_standby_reason(rec: Mapping[str, Any]) -> str:
     """Return an explicit STANDBY reason code for a filtered wifi_motion_lab record."""
     if isinstance(rec, Mapping):
@@ -543,20 +554,26 @@ def read_wifi_motion_observations(
     parsed_by_ts: Dict[float, Dict[str, Any]] = {}
     has_fresh_raw_record = False
     newest_fresh_record: Optional[Tuple[float, Mapping[str, Any]]] = None
+    latest_non_live_ts: Optional[float] = None
+    latest_non_live_rec: Optional[Mapping[str, Any]] = None
     for rec in ordered_raw:
         ts = parse_ts_epoch(rec, keys=("ts_epoch", "ts"))
         if ts is not None and ts >= cutoff:
             has_fresh_raw_record = True
+            is_live_rec = is_live_wifi_motion_observation(rec)
             if (
                 newest_fresh_record is None
                 or ts > newest_fresh_record[0]
                 or (
                     ts == newest_fresh_record[0]
                     and is_live_wifi_motion_observation(newest_fresh_record[1])
-                    and not is_live_wifi_motion_observation(rec)
+                    and not is_live_rec
                 )
             ):
                 newest_fresh_record = (ts, rec)
+            if not is_live_rec and (latest_non_live_ts is None or ts > latest_non_live_ts):
+                latest_non_live_ts = ts
+                latest_non_live_rec = rec
         vecs = _extract_vectors_from_motion_record(rec)
         if ts is None or not vecs:
             continue
@@ -601,14 +618,15 @@ def read_wifi_motion_observations(
     if not is_live_wifi_motion_observation(recent[-1]):
         return [], _wifi_motion_standby_reason(recent[-1])
 
-    last_reset_idx = -1
-    for idx, obs in enumerate(recent):
-        if not is_live_wifi_motion_observation(obs):
-            last_reset_idx = idx
-    live_recent = recent[last_reset_idx + 1 :]
-    if not live_recent:
-        return [], _wifi_motion_standby_reason(recent[-1])
-    return live_recent, "OK"
+    if latest_non_live_ts is not None:
+        live_recent = [obs for obs in recent if obs["ts"] > latest_non_live_ts]
+        if not live_recent:
+            return [], _wifi_motion_standby_reason(
+                latest_non_live_rec if latest_non_live_rec is not None else recent[-1]
+            )
+        return live_recent, "OK"
+
+    return recent, "OK"
 
 
 _PHY_DB_RECENT_QUERY = (
@@ -1018,15 +1036,14 @@ def read_rtl_sdr_adapter(
         if isinstance(raw_mode, str) and raw_mode.strip():
             active_mode = raw_mode.strip()
 
-    selected_pool = capture_files
     if active_mode:
         mode_prefix = f"capture_{active_mode}_"
-        mode_files = [
+        selected_pool = [
             path for path in capture_files
             if os.path.basename(path).startswith(mode_prefix)
         ]
-        if mode_files:
-            selected_pool = mode_files
+    else:
+        selected_pool = capture_files
 
     selected_pool = sorted(selected_pool, key=_rtl_capture_sort_key)
     active_output_path = _resolve_rtl_output_file(rtl_dir, status_obj)
@@ -1035,6 +1052,19 @@ def read_rtl_sdr_adapter(
         target_files = other_files[-1:] + [active_output_path]
     else:
         target_files = selected_pool[-2:]
+
+    if not target_files:
+        return {
+            "adapter": "rtl_sdr",
+            "status": "STANDBY",
+            "reason": "RTL_SDR_NO_CAPTURES",
+            "sample_count": 0,
+            "rssi_var": None,
+            "perturbed": False,
+            "confidence_boost": 0.0,
+            "transmitter_count": 0,
+            "eligible_transmitter_count": 0,
+        }
 
     tx_rssis: Dict[Tuple[str, str, str], List[float]] = {}
     frame_count = 0
@@ -1322,7 +1352,7 @@ def calibrate_room_baseline(
     samples_by_bssid: Dict[str, List[float]] = collections.defaultdict(list)
     freq_by_bssid: Dict[str, int] = {}
 
-    live_observations = [obs for obs in observations if is_live_wifi_motion_observation(obs)]
+    live_observations = _slice_post_reset_live_observations(observations)
 
     for obs in live_observations:
         vecs = obs.get("bssid_vectors")
@@ -1465,9 +1495,7 @@ def compute_perturbation_vectors(
     latest_live_idx = -1
     live_frame_idx = 0
 
-    for obs in observations:
-        if not is_live_wifi_motion_observation(obs):
-            continue
+    for obs in _slice_post_reset_live_observations(observations):
         vecs = obs.get("bssid_vectors")
         if not isinstance(vecs, list):
             continue
@@ -1483,12 +1511,15 @@ def compute_perturbation_vectors(
             obs_had_valid = True
             key = bssid.strip().lower()
             series_by_bssid[key].append(rssi)
-            latest_by_bssid[key] = dict(item)
-            last_seen_idx_by_bssid[key] = live_frame_idx
+            prev_ts = last_seen_ts_by_bssid.get(key)
             if obs_ts is not None:
-                prev_ts = last_seen_ts_by_bssid.get(key)
                 if prev_ts is None or obs_ts >= prev_ts:
+                    latest_by_bssid[key] = dict(item)
+                    last_seen_idx_by_bssid[key] = live_frame_idx
                     last_seen_ts_by_bssid[key] = obs_ts
+            elif prev_ts is None:
+                latest_by_bssid[key] = dict(item)
+                last_seen_idx_by_bssid[key] = live_frame_idx
         if obs_had_valid:
             latest_live_idx = live_frame_idx
             if obs_ts is not None and (latest_live_ts is None or obs_ts >= latest_live_ts):
@@ -1539,9 +1570,13 @@ def compute_perturbation_vectors(
         )
         weight = compute_link_weight(band, ch_width)
 
-        if isinstance(base_rec, Mapping) and _coerce_float(base_rec.get("mean_rssi_dbm")) is not None:
-            base_mean = float(base_rec["mean_rssi_dbm"])
-            base_var = max(float(base_rec.get("baseline_var", 0.0)), float(min_var_floor))
+        base_mean = _coerce_float(base_rec.get("mean_rssi_dbm")) if isinstance(base_rec, Mapping) else None
+        if base_mean is not None:
+            raw_base_var = _coerce_float(base_rec.get("baseline_var"))
+            if raw_base_var is not None and raw_base_var >= 0.0:
+                base_var = max(raw_base_var, float(min_var_floor))
+            else:
+                base_var = float(min_var_floor)
             base_std = max(math.sqrt(base_var), float(min_std_floor))
             delta_rssi = rssi - base_mean
             excess_var_ratio = max(0.0, effective_var - base_var) / base_var
@@ -1614,9 +1649,7 @@ def compute_link_correlation_matrix(
     obs_maps: List[Dict[str, float]] = []
     mag_obs_maps: List[Dict[str, float]] = []
     discovered: Set[str] = set()
-    for obs in observations:
-        if not is_live_wifi_motion_observation(obs):
-            continue
+    for obs in _slice_post_reset_live_observations(observations):
         vecs = obs.get("bssid_vectors")
         if not isinstance(vecs, list):
             continue
@@ -1923,7 +1956,7 @@ def infer_room_occupancy(
             "adapters": adapters,
         }
 
-    live_observations = [obs for obs in observations if is_live_wifi_motion_observation(obs)]
+    live_observations = _slice_post_reset_live_observations(observations)
     if not live_observations or not is_live_wifi_motion_observation(observations[-1]):
         return {
             "ts": utc_iso(ts_now),
