@@ -628,7 +628,7 @@ class TestCalibrateWorkerAndGates(unittest.TestCase):
             },
         )
 
-        ready_report = rfmap_gates.evaluate_all_gates(full_dir)
+        ready_report = rfmap_gates.evaluate_all_gates(full_dir, now=now)
         self.assertTrue(ready_report["graduation_ready"])
         self.assertEqual(ready_report["gates"][0]["status"], "PASS")
         self.assertEqual(ready_report["gates"][1]["status"], "PASS")
@@ -657,7 +657,7 @@ class TestCalibrateWorkerAndGates(unittest.TestCase):
                 "new_oom_events": [],
             },
         )
-        fail_report = rfmap_gates.evaluate_all_gates(bad_dir)
+        fail_report = rfmap_gates.evaluate_all_gates(bad_dir, now=now)
         self.assertFalse(fail_report["graduation_ready"])
         self.assertEqual(fail_report["gates"][1]["status"], "FAIL")
         self.assertIn("ZERO-MOCK", fail_report["gates"][1]["reason"])
@@ -722,7 +722,7 @@ class TestCalibrateWorkerAndGates(unittest.TestCase):
             d.mkdir()
             write_json_atomic(d / "room_calibration.json", cal_obj)
             write_json_atomic(d / "occupancy_state.json", state_obj)
-            return rfmap_gates.evaluate_gate_2(d)
+            return rfmap_gates.evaluate_gate_2(d, now=now)
 
         # 1. Valid partially calibrated live state -> PASS
         partial_cal = dict(cal)
@@ -869,7 +869,7 @@ class TestCalibrateWorkerAndGates(unittest.TestCase):
         self.assertEqual(by_id["closet"]["state"], STATE_STANDBY)
         self.assertEqual(by_id["closet"]["reason"], REASON_UNCALIBRATED)
 
-        g2 = rfmap_gates.evaluate_gate_2(out_dir)
+        g2 = rfmap_gates.evaluate_gate_2(out_dir, now=now)
         self.assertEqual(g2["status"], "PASS", g2)
         self.assertEqual(g2["calibrated_rooms"], 1)
 
@@ -934,7 +934,7 @@ class TestCalibrateWorkerAndGates(unittest.TestCase):
         self.assertEqual(by_id["living_room"]["state"], STATE_OCCUPIED)
         self.assertIsNotNone(by_id["living_room"]["probability"])
 
-        g2_pass = rfmap_gates.evaluate_gate_2(out_dir)
+        g2_pass = rfmap_gates.evaluate_gate_2(out_dir, now=now)
         self.assertEqual(g2_pass["status"], "PASS", g2_pass)
         self.assertEqual(g2_pass["calibrated_rooms"], 2)
 
@@ -943,7 +943,7 @@ class TestCalibrateWorkerAndGates(unittest.TestCase):
             d.mkdir()
             shutil.copy2(cal_path, d / "room_calibration.json")
             write_json_atomic(d / "occupancy_state.json", mutated_state)
-            return rfmap_gates.evaluate_gate_2(d)
+            return rfmap_gates.evaluate_gate_2(d, now=now)
 
         # 2. Invalid STANDBY with reason=OK (even with probability=None, matched_bssids=0) -> FAIL
         bad_reason_rooms = [dict(r) for r in live_state["rooms"]]
@@ -1136,7 +1136,7 @@ class TestCalibrateWorkerAndGates(unittest.TestCase):
         self.assertEqual(by_id["kitchen"]["reason"], REASON_UNCALIBRATED)
         self.assertEqual(by_id["living_room"]["state"], STATE_OCCUPIED)
 
-        g2 = rfmap_gates.evaluate_gate_2(out_dir)
+        g2 = rfmap_gates.evaluate_gate_2(out_dir, now=now)
         self.assertEqual(g2["status"], "PASS", g2)
         self.assertEqual(g2["calibrated_rooms"], 1)
 
@@ -1300,7 +1300,7 @@ class TestCalibrateWorkerAndGates(unittest.TestCase):
         self.assertIsNone(by_id["kitchen"]["probability"])
         self.assertEqual(by_id["living_room"]["state"], STATE_OCCUPIED)
 
-        g2_partial = rfmap_gates.evaluate_gate_2(out_dir)
+        g2_partial = rfmap_gates.evaluate_gate_2(out_dir, now=now)
         self.assertEqual(g2_partial["status"], "PASS", g2_partial)
         self.assertEqual(g2_partial["calibrated_rooms"], 1)
 
@@ -1320,7 +1320,7 @@ class TestCalibrateWorkerAndGates(unittest.TestCase):
         self.assertEqual(state_all_stale["reason"], REASON_UNCALIBRATED)
         self.assertIsNone(state_all_stale["active_room"])
 
-        g2_fail = rfmap_gates.evaluate_gate_2(out_dir)
+        g2_fail = rfmap_gates.evaluate_gate_2(out_dir, now=now)
         self.assertEqual(g2_fail["status"], "FAIL")
         self.assertEqual(g2_fail["calibrated_rooms"], 0)
         self.assertIn("zero calibrated rooms", g2_fail["reason"])
@@ -3697,6 +3697,246 @@ class TestCalibrationValidationAndFailClosedWorker(unittest.TestCase):
             assert saved is not None
             self.assertEqual(saved["overall_state"], STATE_STANDBY)
             self.assertEqual(saved["reason"], REASON_UNCALIBRATED)
+
+    def test_gate_2_wall_clock_freshness_bounds_and_consistency(self) -> None:
+        fp, cal, bssids = _build_synthetic_8room_fixture(with_ap_anchors=True)
+        now = 1_750_000_000.0
+        scorer = RoomOccupancyScorer(floorplan=fp, calibration=cal)
+        live_quiet = scorer.score(
+            {b: {"rssi_dbm": -58.0, "variance_dbm2": 0.04} for b in bssids},
+            sample_ts=now - 1.0,
+            now=now,
+        )
+        live_occupied = scorer.score(
+            {
+                b: (
+                    {"rssi_dbm": -66.0, "variance_dbm2": 3.5}
+                    if idx == 0
+                    else {"rssi_dbm": -58.0, "variance_dbm2": 0.04}
+                )
+                for idx, b in enumerate(bssids)
+            },
+            sample_ts=now - 1.0,
+            now=now,
+        )
+        self.assertEqual(live_occupied["overall_state"], STATE_OCCUPIED)
+        occupied_room_id = live_occupied["active_room"]
+        self.assertIsInstance(occupied_room_id, str)
+
+        def _eval_case(
+            name: str,
+            cal_obj: Dict[str, Any],
+            state_obj: Dict[str, Any],
+            *,
+            eval_now: Optional[float] = now,
+            max_state_age_s: float = 30.0,
+        ) -> Dict[str, Any]:
+            d = self.tmpdir / f"g2_hardened_{name}"
+            d.mkdir()
+            write_json_atomic(d / "room_calibration.json", cal_obj)
+            write_json_atomic(d / "occupancy_state.json", state_obj)
+            return rfmap_gates.evaluate_gate_2(
+                d, now=eval_now, max_state_age_s=max_state_age_s
+            )
+
+        # 1. Invalid now / max_state_age_s inputs raise ValueError cleanly
+        empty_dir = self.tmpdir / "g2_invalid_args"
+        empty_dir.mkdir()
+        for bad_now in (0.0, -10.0, float("nan"), float("inf"), float("-inf"), True, False):
+            with self.assertRaises(ValueError):
+                rfmap_gates.evaluate_gate_2(empty_dir, now=bad_now)  # type: ignore[arg-type]
+        for bad_age in (0.0, -1.0, float("nan"), float("inf"), float("-inf"), True, False):
+            with self.assertRaises(ValueError):
+                rfmap_gates.evaluate_gate_2(
+                    empty_dir, now=now, max_state_age_s=bad_age  # type: ignore[arg-type]
+                )
+
+        # 2. Stale wall-clock ts & sample_ts (ts == sample_ts, but old relative to now) -> FAIL
+        old_state = dict(live_quiet, ts=now - 31.0, sample_ts=now - 31.0)
+        res_old = _eval_case("stale_wall_clock", cal, old_state)
+        self.assertEqual(res_old["status"], "FAIL")
+        self.assertIn("ts is stale", res_old["reason"])
+        self.assertIn("sample_ts is stale", res_old["reason"])
+
+        # 3. Future-skewed wall-clock ts & sample_ts -> FAIL
+        future_wall = dict(live_quiet, ts=now + 31.0, sample_ts=now + 31.0)
+        res_future = _eval_case("future_wall_clock", cal, future_wall)
+        self.assertEqual(res_future["status"], "FAIL")
+        self.assertIn("ts is in the future", res_future["reason"])
+        self.assertIn("sample_ts is in the future", res_future["reason"])
+
+        # 4. Exact boundary wall-clock age (== max_state_age_s) -> PASS
+        boundary_state = dict(live_quiet, ts=now - 10.0, sample_ts=now - 30.0)
+        res_boundary = _eval_case("boundary_age", cal, boundary_state, max_state_age_s=30.0)
+        self.assertEqual(res_boundary["status"], "PASS", res_boundary)
+
+        # 5. Live fresh time.time() default (now=None) -> PASS; old artifact with now=None -> FAIL
+        fresh_now = time.time()
+        fresh_live = scorer.score(
+            {b: {"rssi_dbm": -58.0, "variance_dbm2": 0.04} for b in bssids},
+            sample_ts=fresh_now - 0.5,
+            now=fresh_now,
+        )
+        res_fresh = _eval_case("fresh_live_time", cal, fresh_live, eval_now=None)
+        self.assertEqual(res_fresh["status"], "PASS", res_fresh)
+
+        res_old_real_clock = _eval_case("old_real_clock", cal, live_quiet, eval_now=None)
+        self.assertEqual(res_old_real_clock["status"], "FAIL")
+        self.assertIn("ts is stale", res_old_real_clock["reason"])
+
+        # 6. Out-of-range and bool probabilities -> FAIL; boundary 0.0 and 1.0 -> PASS
+        for label, bad_prob in (
+            ("neg", -99.5),
+            ("neg_eps", -0.0001),
+            ("gt_one", 1.0001),
+            ("bool_true", True),
+            ("bool_false", False),
+        ):
+            rooms_bad = [dict(r) for r in live_quiet["rooms"]]
+            rooms_bad[0]["probability"] = bad_prob
+            res_prob = _eval_case(f"bad_prob_{label}", cal, dict(live_quiet, rooms=rooms_bad))
+            self.assertEqual(res_prob["status"], "FAIL", (label, res_prob))
+            if isinstance(bad_prob, bool):
+                self.assertIn("non-numeric probability", res_prob["reason"])
+            else:
+                self.assertIn("out-of-range probability", res_prob["reason"])
+
+        # Single calibrated room with out-of-range probability is excluded from scored_calibrated_ids
+        partial_cal = dict(cal)
+        partial_cal["rooms"] = {"living_room": cal["rooms"]["living_room"]}
+        partial_scorer = RoomOccupancyScorer(floorplan=fp, calibration=partial_cal)
+        partial_quiet = partial_scorer.score(
+            {b: {"rssi_dbm": -58.0, "variance_dbm2": 0.04} for b in bssids},
+            sample_ts=now,
+            now=now,
+        )
+        partial_bad_rooms = [dict(r) for r in partial_quiet["rooms"]]
+        for r in partial_bad_rooms:
+            if r["room_id"] == "living_room":
+                r["probability"] = -0.5
+        res_partial_oob = _eval_case(
+            "partial_oob", partial_cal, dict(partial_quiet, rooms=partial_bad_rooms)
+        )
+        self.assertEqual(res_partial_oob["status"], "FAIL")
+        self.assertIn("out-of-range probability", res_partial_oob["reason"])
+        self.assertIn("zero calibrated rooms scored", res_partial_oob["reason"])
+
+        # Boundary probabilities 0.0 and 1.0 -> PASS
+        boundary_prob_rooms = [dict(r) for r in live_occupied["rooms"]]
+        for r in boundary_prob_rooms:
+            r["probability"] = 1.0 if r["room_id"] == occupied_room_id else 0.0
+        res_prob_bounds = _eval_case(
+            "valid_prob_bounds", cal, dict(live_occupied, rooms=boundary_prob_rooms)
+        )
+        self.assertEqual(res_prob_bounds["status"], "PASS", res_prob_bounds)
+
+        # 7. Cross-field consistency: OCCUPIED requires active_room to be a calibrated OCCUPIED room
+        for label, bad_active in (
+            ("none", None),
+            ("int", 123),
+            ("list", [occupied_room_id]),
+            ("unknown", "garage"),
+        ):
+            res_act = _eval_case(
+                f"occ_active_{label}", cal, dict(live_occupied, active_room=bad_active)
+            )
+            self.assertEqual(res_act["status"], "FAIL", (label, res_act))
+            self.assertIn("active_room", res_act["reason"])
+
+        # active_room pointing to a calibrated QUIET room -> FAIL
+        quiet_other_id = next(
+            r["room_id"] for r in live_occupied["rooms"] if r["room_id"] != occupied_room_id
+        )
+        res_act_quiet = _eval_case(
+            "occ_active_quiet_room", cal, dict(live_occupied, active_room=quiet_other_id)
+        )
+        self.assertEqual(res_act_quiet["status"], "FAIL")
+        self.assertIn("active_room", res_act_quiet["reason"])
+
+        # active_room pointing to a calibrated STANDBY room -> FAIL
+        standby_rooms = [dict(r) for r in live_occupied["rooms"]]
+        for r in standby_rooms:
+            if r["room_id"] == quiet_other_id:
+                r["state"] = STATE_STANDBY
+                r["reason"] = REASON_NO_OVERLAPPING_BSSIDS
+                r["probability"] = None
+                r["matched_bssids"] = 0
+        res_act_standby = _eval_case(
+            "occ_active_standby_room",
+            cal,
+            dict(live_occupied, active_room=quiet_other_id, rooms=standby_rooms),
+        )
+        self.assertEqual(res_act_standby["status"], "FAIL")
+        self.assertIn("active_room", res_act_standby["reason"])
+
+        # active_room pointing to an uncalibrated room -> FAIL
+        partial_occ_rooms = [dict(r) for r in partial_quiet["rooms"]]
+        for r in partial_occ_rooms:
+            if r["room_id"] == "living_room":
+                r["state"] = STATE_OCCUPIED
+                r["probability"] = 0.9
+        res_act_uncal = _eval_case(
+            "occ_active_uncal_room",
+            partial_cal,
+            dict(
+                partial_quiet,
+                overall_state=STATE_OCCUPIED,
+                active_room="closet",
+                rooms=partial_occ_rooms,
+            ),
+        )
+        self.assertEqual(res_act_uncal["status"], "FAIL")
+        self.assertIn("not a calibrated room", res_act_uncal["reason"])
+
+        # Multiple calibrated rooms OCCUPIED with active_room naming one of them -> PASS
+        multi_occ_rooms = [dict(r) for r in live_occupied["rooms"]]
+        for r in multi_occ_rooms:
+            if r["room_id"] == quiet_other_id:
+                r["state"] = STATE_OCCUPIED
+                r["probability"] = 0.75
+        res_multi_occ = _eval_case(
+            "multi_occ_pass",
+            cal,
+            dict(live_occupied, active_room=quiet_other_id, rooms=multi_occ_rooms),
+        )
+        self.assertEqual(res_multi_occ["status"], "PASS", res_multi_occ)
+
+        # 8. Cross-field consistency: QUIET requires active_room=None and zero OCCUPIED rooms
+        res_quiet_active = _eval_case(
+            "quiet_with_active_room", cal, dict(live_quiet, active_room="living_room")
+        )
+        self.assertEqual(res_quiet_active["status"], "FAIL")
+        self.assertIn("active_room=None", res_quiet_active["reason"])
+
+        quiet_contradict_rooms = [dict(r) for r in live_quiet["rooms"]]
+        quiet_contradict_rooms[0]["state"] = STATE_OCCUPIED
+        res_quiet_occ_room = _eval_case(
+            "quiet_with_occupied_room",
+            cal,
+            dict(live_quiet, active_room=None, rooms=quiet_contradict_rooms),
+        )
+        self.assertEqual(res_quiet_occ_room["status"], "FAIL")
+        self.assertIn("contradicts OCCUPIED room(s)", res_quiet_occ_room["reason"])
+
+        # 9. Exact 0e837c6f reproduction: 3+ year old contradictory state with probability=-99.5 -> FAIL
+        repro_rooms = [dict(r) for r in partial_quiet["rooms"]]
+        for r in repro_rooms:
+            if r["room_id"] == "living_room":
+                r["state"] = STATE_QUIET
+                r["probability"] = -99.5
+        repro_state = dict(
+            partial_quiet,
+            ts=1_700_000_000.0,
+            sample_ts=1_700_000_000.0,
+            overall_state=STATE_OCCUPIED,
+            active_room=None,
+            rooms=repro_rooms,
+        )
+        res_repro = _eval_case("repro_0e837c6f", partial_cal, repro_state, eval_now=None)
+        self.assertEqual(res_repro["status"], "FAIL")
+        self.assertIn("ts is stale", res_repro["reason"])
+        self.assertIn("out-of-range probability", res_repro["reason"])
+        self.assertIn("active_room", res_repro["reason"])
 
 
 if __name__ == "__main__":
