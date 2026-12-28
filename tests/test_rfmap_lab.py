@@ -65,6 +65,7 @@ from deck.lab.rfmap.model import (
     compute_bssid_perturbation,
     is_room_calibrated,
     is_valid_variance,
+    parse_finite_timestamp,
 )
 from deck.lab.runtime import (
     LabInstanceLock,
@@ -3937,6 +3938,162 @@ class TestCalibrationValidationAndFailClosedWorker(unittest.TestCase):
         self.assertIn("ts is stale", res_repro["reason"])
         self.assertIn("out-of-range probability", res_repro["reason"])
         self.assertIn("active_room", res_repro["reason"])
+
+    def test_nonfinite_and_bool_sample_ts_fail_closed_in_parser_scorer_and_worker(
+        self,
+    ) -> None:
+        now = 1_750_000_000.0
+        fp, cal, bssids = _build_synthetic_8room_fixture(with_ap_anchors=True)
+        scorer = RoomOccupancyScorer(floorplan=fp, calibration=cal)
+        live_closet = {
+            b: (
+                {"rssi_dbm": -66.0, "variance_dbm2": 4.0}
+                if i == 0
+                else (
+                    {"rssi_dbm": -59.5, "variance_dbm2": 0.16}
+                    if i == 1
+                    else {"rssi_dbm": -58.0, "variance_dbm2": 0.06}
+                )
+            )
+            for i, b in enumerate(bssids)
+        }
+
+        def _parse_strict_rfc8259_json(raw_text: str) -> Dict[str, Any]:
+            def _reject_constant(token: str) -> Any:
+                raise AssertionError(f"Non-RFC-8259 JSON constant emitted: {token}")
+
+            parsed = json.loads(raw_text, parse_constant=_reject_constant)
+            self.assertIsInstance(parsed, dict)
+            return parsed
+
+        # Sanity check: valid finite timestamp scores OCCUPIED in closet
+        valid_res = scorer.score(live_closet, sample_ts=now, now=now)
+        self.assertEqual(valid_res["overall_state"], STATE_OCCUPIED)
+        self.assertEqual(valid_res["active_room"], "closet")
+        self.assertEqual(valid_res["sample_ts"], now)
+
+        # 1. parse_finite_timestamp accepts finite numbers/numeric strings (including 0.0)
+        for raw_ok, expected in (
+            (0, 0.0),
+            (0.0, 0.0),
+            ("0", 0.0),
+            (now, now),
+            (str(now), now),
+            (-12.5, -12.5),
+        ):
+            self.assertEqual(parse_finite_timestamp(raw_ok), expected, f"raw_ok={raw_ok!r}")
+
+        invalid_ts_values: Tuple[Any, ...] = (
+            "nan",
+            "NaN",
+            "inf",
+            "-inf",
+            "Infinity",
+            "-Infinity",
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            True,
+            False,
+            None,
+            "not_a_number",
+        )
+
+        # 2. parse_finite_timestamp and parse_live_snapshot reject non-finite and bool timestamps
+        for bad_ts in invalid_ts_values:
+            self.assertIsNone(
+                parse_finite_timestamp(bad_ts), f"parse_finite_timestamp({bad_ts!r}) should be None"
+            )
+            obs_ts, parsed_ts = rfmap_worker.parse_live_snapshot(
+                {"ts": bad_ts, "bssids": live_closet}
+            )
+            self.assertIsNotNone(obs_ts)
+            self.assertIsNone(parsed_ts, f"parse_live_snapshot(ts={bad_ts!r}) should return None")
+
+            obs_sts, parsed_sts = rfmap_worker.parse_live_snapshot(
+                {"sample_ts": bad_ts, "ts": now, "bssids": live_closet}
+            )
+            self.assertIsNotNone(obs_sts)
+            self.assertIsNone(
+                parsed_sts,
+                f"parse_live_snapshot(sample_ts={bad_ts!r}, ts=now) should fail closed to None",
+            )
+
+        # 3. RoomOccupancyScorer.score fails closed to STANDBY (NO_RF_INPUT) with sample_ts=None
+        for bad_ts in invalid_ts_values:
+            res = scorer.score(live_closet, sample_ts=bad_ts, now=now)
+            self.assertEqual(res["overall_state"], STATE_STANDBY, f"bad_ts={bad_ts!r}")
+            self.assertEqual(res["reason"], REASON_NO_RF_INPUT, f"bad_ts={bad_ts!r}")
+            self.assertIsNone(res["sample_ts"], f"bad_ts={bad_ts!r}")
+            self.assertIsNone(res["active_room"], f"bad_ts={bad_ts!r}")
+            self.assertIsNone(res["perturbation_energy"], f"bad_ts={bad_ts!r}")
+            self.assertEqual(len(res["rooms"]), 8)
+            for room_entry in res["rooms"]:
+                self.assertEqual(room_entry["state"], STATE_STANDBY)
+                self.assertEqual(room_entry["reason"], REASON_NO_RF_INPUT)
+                self.assertIsNone(room_entry["probability"])
+            # Must be strictly RFC 8259 JSON serializable
+            json.dumps(res, allow_nan=False)
+
+            # Also verify missing observations + invalid sample_ts does not leak NaN/Inf/1.0
+            res_empty = scorer.score(None, sample_ts=bad_ts, now=now)
+            self.assertEqual(res_empty["overall_state"], STATE_STANDBY)
+            self.assertEqual(res_empty["reason"], REASON_NO_RF_INPUT)
+            self.assertIsNone(res_empty["sample_ts"])
+            json.dumps(res_empty, allow_nan=False)
+
+        # 4. Finite out-of-window sample_ts=0.0 remains valid and triggers STALE_RF_INPUT
+        obs_zero, ts_zero = rfmap_worker.parse_live_snapshot(
+            {"ts": 0.0, "bssids": live_closet}
+        )
+        self.assertEqual(ts_zero, 0.0)
+        res_zero = scorer.score(obs_zero, sample_ts=ts_zero, now=now)
+        self.assertEqual(res_zero["overall_state"], STATE_STANDBY)
+        self.assertEqual(res_zero["reason"], REASON_STALE_RF_INPUT)
+        self.assertEqual(res_zero["sample_ts"], 0.0)
+
+        # 5. RfmapInferenceWorker.run_once writes strict RFC 8259 JSON for all invalid timestamps
+        out_dir = self.tmpdir / "worker_bad_sample_ts"
+        out_dir.mkdir()
+        write_json_atomic(out_dir / "room_calibration.json", cal)
+        worker = rfmap_worker.RfmapInferenceWorker(out_dir=out_dir)
+
+        for bad_ts in ("nan", "inf", "-inf", float("nan"), float("inf"), float("-inf"), True, False):
+            # Direct worker.run_once call with invalid sample_ts
+            res_direct = worker.run_once(live_closet, sample_ts=bad_ts, now=now)
+            self.assertEqual(res_direct["overall_state"], STATE_STANDBY, f"direct bad_ts={bad_ts!r}")
+            self.assertEqual(res_direct["reason"], REASON_NO_RF_INPUT, f"direct bad_ts={bad_ts!r}")
+            self.assertIsNone(res_direct["sample_ts"], f"direct bad_ts={bad_ts!r}")
+
+            raw_disk = (out_dir / "occupancy_state.json").read_text(encoding="utf-8")
+            parsed_disk = _parse_strict_rfc8259_json(raw_disk)
+            self.assertEqual(parsed_disk["overall_state"], STATE_STANDBY)
+            self.assertEqual(parsed_disk["reason"], REASON_NO_RF_INPUT)
+            self.assertIsNone(parsed_disk["sample_ts"])
+
+            # Parsed snapshot -> worker.run_once flow
+            obs_parsed, ts_parsed = rfmap_worker.parse_live_snapshot(
+                {"ts": bad_ts, "bssids": live_closet}
+            )
+            res_parsed = worker.run_once(obs_parsed, sample_ts=ts_parsed, now=now)
+            self.assertEqual(res_parsed["overall_state"], STATE_STANDBY)
+            self.assertEqual(res_parsed["reason"], REASON_NO_RF_INPUT)
+            self.assertIsNone(res_parsed["sample_ts"])
+            parsed_disk2 = _parse_strict_rfc8259_json(
+                (out_dir / "occupancy_state.json").read_text(encoding="utf-8")
+            )
+            self.assertIsNone(parsed_disk2["sample_ts"])
+
+            # Standby uncalibrated exception fallback also sanitizes sample_ts via shared helper
+            with mock.patch.object(worker, "_build_scorer", side_effect=ValueError("boom")):
+                res_fallback = worker.run_once(live_closet, sample_ts=bad_ts, now=now)
+            self.assertEqual(res_fallback["overall_state"], STATE_STANDBY)
+            self.assertEqual(res_fallback["reason"], REASON_UNCALIBRATED)
+            self.assertIsNone(res_fallback["sample_ts"])
+            parsed_fallback = _parse_strict_rfc8259_json(
+                (out_dir / "occupancy_state.json").read_text(encoding="utf-8")
+            )
+            self.assertIsNone(parsed_fallback["sample_ts"])
 
 
 if __name__ == "__main__":
