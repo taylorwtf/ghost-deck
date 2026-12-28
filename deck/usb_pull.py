@@ -69,6 +69,10 @@ HEADER_NONCE = "X-USB-Pull-Nonce"
 HEADER_AUTH = "X-USB-Pull-Auth"
 HEADER_TOKEN = "X-USB-Pull-Token"
 
+EVICTION_SIG_VERSION = 1
+_EVICTION_KEY_DOMAIN = b"ghost-deck:usb-eviction-key:v1"
+_EVICTION_MSG_DOMAIN = "ghost-deck:usb-eviction-state"
+
 _HREF_RE = re.compile(r'href="([^"/]+?)"')
 _SAFE_FILENAME_RE = re.compile(r"^[A-Za-z0-9._-]+\.(?:pcap|dlf)$")
 _PART_PID_RE = re.compile(r"^.+\.([0-9]+)\.part$")
@@ -126,6 +130,56 @@ def _load_evicted(state_path=None):
 def _compute_hmac(token, direction, path, nonce):
     msg = f"{direction}:{path}:{nonce}".encode("utf-8")
     return hmac.new(token.encode("utf-8"), msg, hashlib.sha256).hexdigest()
+
+
+def derive_eviction_key(token):
+    """Derive a domain-separated HMAC-SHA256 subkey for USB eviction records."""
+    secret = token.encode("utf-8") if isinstance(token, str) else bytes(token)
+    return hmac.new(secret, _EVICTION_KEY_DOMAIN, hashlib.sha256).digest()
+
+
+def compute_eviction_signature(token, evicted, version=EVICTION_SIG_VERSION):
+    """Compute domain-separated HMAC-SHA256 hex digest over canonical eviction state."""
+    subkey = derive_eviction_key(token)
+    canonical = json.dumps(
+        {
+            "domain": _EVICTION_MSG_DOMAIN,
+            "evicted": list(evicted),
+            "version": int(version),
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+    ).encode("utf-8")
+    return hmac.new(subkey, canonical, hashlib.sha256).hexdigest()
+
+
+def _attach_eviction_signature(state, evicted, token=None, prev=None):
+    """Attach HMAC-SHA256 signature fields to state dict without ever fabricating a key."""
+    tok = token if token is not None else load_token()
+    if isinstance(tok, str) and tok:
+        state["eviction_sig_version"] = EVICTION_SIG_VERSION
+        state["eviction_sig"] = compute_eviction_signature(
+            tok, evicted, version=EVICTION_SIG_VERSION
+        )
+        return
+    # ZERO-MOCK: when no signing key is available, preserve an existing signature
+    # only if the evicted list is unchanged; never synthesize a fallback key.
+    if isinstance(prev, dict):
+        prev_evicted = (
+            prev.get("evicted") if isinstance(prev.get("evicted"), list) else None
+        )
+        prev_sig = prev.get("eviction_sig")
+        prev_ver = prev.get("eviction_sig_version")
+        if (
+            prev_evicted == evicted
+            and isinstance(prev_sig, str)
+            and prev_sig
+            and isinstance(prev_ver, int)
+            and not isinstance(prev_ver, bool)
+        ):
+            state["eviction_sig_version"] = prev_ver
+            state["eviction_sig"] = prev_sig
 
 
 def _validate_token_parent_dir(path, require_root_owner):
@@ -654,7 +708,7 @@ def _record_evicted(names, evicted, evicted_set):
 _last_sync_status = None
 
 
-def _update_state_auth_unconfigured(state_path=None, out_dir=None):
+def _update_state_auth_unconfigured(state_path=None, out_dir=None, token=None):
     target_state = _state_path() if state_path is None else state_path
     if not target_state:
         return
@@ -665,13 +719,15 @@ def _update_state_auth_unconfigured(state_path=None, out_dir=None):
             prev.get("evicted") if isinstance(prev.get("evicted"), list) else []
         )
         evicted = [x for x in evicted if isinstance(x, str)][-MAX_EVICTED:]
-        return {
+        state = {
             "ts": time.strftime("%FT%T%z"),
             "status": "auth_unconfigured",
             "pulled": 0,
             "files": len(_ring_files(out_dir=out_dir)),
             "evicted": evicted,
         }
+        _attach_eviction_signature(state, evicted, token=token, prev=prev)
+        return state
 
     try:
         atomic_update_json(target_state, _mark_unconfigured, default=dict)
@@ -681,7 +737,7 @@ def _update_state_auth_unconfigured(state_path=None, out_dir=None):
         )
 
 
-def _update_state_channel_down(state_path=None, out_dir=None):
+def _update_state_channel_down(state_path=None, out_dir=None, token=None):
     target_state = _state_path() if state_path is None else state_path
     if not target_state:
         return
@@ -692,13 +748,15 @@ def _update_state_channel_down(state_path=None, out_dir=None):
             prev.get("evicted") if isinstance(prev.get("evicted"), list) else []
         )
         evicted = [x for x in evicted if isinstance(x, str)][-MAX_EVICTED:]
-        return {
+        state = {
             "ts": time.strftime("%FT%T%z"),
             "status": "channel_down",
             "pulled": 0,
             "files": len(_ring_files(out_dir=out_dir)),
             "evicted": evicted,
         }
+        _attach_eviction_signature(state, evicted, token=token, prev=prev)
+        return state
 
     try:
         atomic_update_json(target_state, _mark_down, default=dict)
@@ -715,7 +773,13 @@ def _format_last_error(fname, exc):
 
 
 def _update_state_ok(
-    pulled, evicted, state_path=None, out_dir=None, errors=0, last_error=None
+    pulled,
+    evicted,
+    state_path=None,
+    out_dir=None,
+    errors=0,
+    last_error=None,
+    token=None,
 ):
     target_state = _state_path() if state_path is None else state_path
     if not target_state:
@@ -723,7 +787,7 @@ def _update_state_ok(
     bounded_evicted = evicted[-MAX_EVICTED:]
     status = "degraded" if errors > 0 else "ok"
 
-    def _mark_ok(_prev):
+    def _mark_ok(prev):
         state = {
             "ts": time.strftime("%FT%T%z"),
             "status": status,
@@ -734,6 +798,7 @@ def _update_state_ok(
         }
         if errors > 0 and last_error:
             state["last_error"] = last_error[:MAX_ERROR_LEN]
+        _attach_eviction_signature(state, bounded_evicted, token=token, prev=prev)
         return state
 
     try:
@@ -766,7 +831,9 @@ def sync(base=None, out_dir=None, state_file=None, cap=None, token=None):
     sweep_orphan_parts(target_out)
     files = listing(token=tok, base=base)
     if files is None:
-        _update_state_channel_down(state_path=target_state, out_dir=target_out)
+        _update_state_channel_down(
+            state_path=target_state, out_dir=target_out, token=tok
+        )
         _last_sync_status = "channel_down"
         return "channel_down"
 
@@ -837,6 +904,7 @@ def sync(base=None, out_dir=None, state_file=None, cap=None, token=None):
         out_dir=target_out,
         errors=errors,
         last_error=last_error,
+        token=tok,
     )
     _last_sync_status = "degraded" if errors > 0 else "ok"
     return got
