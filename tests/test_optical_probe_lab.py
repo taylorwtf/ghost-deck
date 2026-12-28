@@ -2995,6 +2995,370 @@ class TestStageBWitnessGuardsAndVerification(unittest.TestCase):
         self.assertAlmostEqual(corr_ok["best_abs_delta_s"], 2.25, places=3)
         json.dumps(corr_ok, allow_nan=False)
 
+    def test_correlator_validates_window_sec_and_epoch_ts(self) -> None:
+        for bad_window in (
+            True,
+            False,
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            "15.0",
+            None,
+        ):
+            with self.assertRaises(ValueError, msg=f"window_sec={bad_window!r}"):
+                correlator.OpticalWitnessCorrelator(window_sec=bad_window)  # type: ignore[arg-type]
+
+        # Small finite window_sec values preserve 1.0 lower clamping
+        small_corr = correlator.OpticalWitnessCorrelator(window_sec=0.25)
+        self.assertEqual(small_corr.window_sec, 1.0)
+        neg_corr = correlator.OpticalWitnessCorrelator(window_sec=-5.0)
+        self.assertEqual(neg_corr.window_sec, 1.0)
+
+        t0 = 1_766_198_400.0
+        corr = correlator.OpticalWitnessCorrelator(window_sec=15.0)
+        corr.add_sample(
+            {
+                "ts": t0 + 1.0,
+                "status": STATUS_LIVE,
+                "backend": "camera2_bridge",
+                "mean_luma": 100.0,
+                "motion_energy": 4.0,
+            }
+        )
+
+        writer = runtime.RotatingJsonlWriter(
+            str(self.runtime_dir / "correlator_epoch_validation.jsonl"),
+            max_total_bytes=64 * 1024,
+        )
+
+        # Invalid _epoch_ts falls back to valid ts
+        for bad_epoch in (
+            True,
+            False,
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            -10.0,
+            "invalid",
+        ):
+            rec = corr.correlate_alert(
+                {
+                    "rule": "EVIL_TWIN",
+                    "ts": t0,
+                    "_epoch_ts": bad_epoch,
+                },
+                now=t0 + 2.0,
+            )
+            self.assertEqual(rec["alert"]["ts_epoch"], round(t0, 3))
+            self.assertTrue(rec["optical_window"]["correlated"])
+            self.assertEqual(rec["optical_window"]["sample_count"], 1)
+            json.dumps(rec, allow_nan=False)
+            writer.append(rec)
+
+        # Invalid _epoch_ts AND missing/invalid ts yields clean uncorrelated record
+        for bad_epoch in (True, float("nan"), float("inf"), -1.0):
+            rec = corr.correlate_alert(
+                {
+                    "rule": "NEW_BSSID",
+                    "ts": "not-a-timestamp",
+                    "_epoch_ts": bad_epoch,
+                },
+                now=t0 + 2.0,
+            )
+            self.assertIsNone(rec["alert"]["ts_epoch"])
+            self.assertFalse(rec["optical_window"]["correlated"])
+            self.assertEqual(
+                rec["optical_window"]["optical_status"],
+                "STANDBY_NO_SAMPLES_IN_WINDOW",
+            )
+            self.assertEqual(rec["optical_window"]["sample_count"], 0)
+            json.dumps(rec, allow_nan=False)
+            writer.append(rec)
+
+    def test_correlator_enforces_physical_metric_bounds_and_strict_jsonl(self) -> None:
+        t0 = 1_766_198_400.0
+        writer = runtime.RotatingJsonlWriter(
+            str(self.runtime_dir / "correlator_bounds_validation.jsonl"),
+            max_total_bytes=64 * 1024,
+        )
+
+        # 1. Mixed valid + corrupt samples: sample_count and nearest_sample
+        #    must ignore samples with invalid mean_luma even if closer in time.
+        corr = correlator.OpticalWitnessCorrelator(window_sec=15.0)
+        corrupt_samples = [
+            {"ts": t0 + 0.1, "status": STATUS_LIVE, "backend": "b", "mean_luma": True, "motion_energy": 50.0},
+            {"ts": t0 + 0.2, "status": STATUS_LIVE, "backend": "b", "mean_luma": float("nan"), "motion_energy": 50.0},
+            {"ts": t0 + 0.3, "status": STATUS_LIVE, "backend": "b", "mean_luma": float("inf"), "motion_energy": 50.0},
+            {"ts": t0 + 0.4, "status": STATUS_LIVE, "backend": "b", "mean_luma": -0.5, "motion_energy": 50.0},
+            {"ts": t0 + 0.5, "status": STATUS_LIVE, "backend": "b", "mean_luma": 255.5, "motion_energy": 50.0},
+        ]
+        for sample in corrupt_samples:
+            corr.add_sample(sample)
+        # Valid luma with corrupt motion_energy (included for luma, excluded for motion)
+        corr.add_sample(
+            {
+                "ts": t0 + 2.0,
+                "status": STATUS_LIVE,
+                "backend": "camera2_bridge",
+                "mean_luma": 0.0,
+                "motion_energy": -5.0,
+            }
+        )
+        # Valid luma with bool/NaN motion_energy
+        corr.add_sample(
+            {
+                "ts": t0 + 3.0,
+                "status": STATUS_LIVE,
+                "backend": "camera2_bridge",
+                "mean_luma": 255.0,
+                "motion_energy": True,
+            }
+        )
+        # Valid luma and valid non-negative motion_energy
+        corr.add_sample(
+            {
+                "ts": t0 + 4.0,
+                "status": STATUS_LIVE,
+                "backend": "camera2_bridge",
+                "mean_luma": 105.0,
+                "motion_energy": 12.5,
+            }
+        )
+
+        rec = corr.correlate_alert({"rule": "EVIL_TWIN", "ts": t0}, now=t0 + 5.0)
+        win = rec["optical_window"]
+        self.assertTrue(win["correlated"])
+        self.assertEqual(win["sample_count"], 3)
+        self.assertEqual(win["nearest_sample_ts"], t0 + 2.0)
+        self.assertAlmostEqual(win["nearest_sample_delta_s"], 2.0, places=3)
+        self.assertAlmostEqual(win["min_luma"], 0.0, places=4)
+        self.assertAlmostEqual(win["max_luma"], 255.0, places=4)
+        self.assertAlmostEqual(win["mean_luma"], 120.0, places=4)
+        self.assertAlmostEqual(win["mean_motion_energy"], 12.5, places=4)
+        self.assertAlmostEqual(win["peak_motion_energy"], 12.5, places=4)
+        json.dumps(rec, allow_nan=False)
+        writer.append(rec)
+
+        # 2. All-corrupt samples in window return clean STANDBY_NO_SAMPLES_IN_WINDOW
+        corrupt_only = correlator.OpticalWitnessCorrelator(window_sec=15.0)
+        for sample in corrupt_samples:
+            corrupt_only.add_sample(sample)
+        rec_empty = corrupt_only.correlate_alert(
+            {"rule": "WATCHLIST_SEEN", "ts": t0}, now=t0 + 5.0
+        )
+        win_empty = rec_empty["optical_window"]
+        self.assertFalse(win_empty["correlated"])
+        self.assertEqual(win_empty["optical_status"], "STANDBY_NO_SAMPLES_IN_WINDOW")
+        self.assertEqual(win_empty["sample_count"], 0)
+        self.assertIsNone(win_empty["nearest_sample_ts"])
+        self.assertIsNone(win_empty["mean_luma"])
+        self.assertIsNone(win_empty["peak_motion_energy"])
+        json.dumps(rec_empty, allow_nan=False)
+        writer.append(rec_empty)
+
+    def test_verify_deduplicate_drops_invalid_timestamps(self) -> None:
+        t0 = 1_766_198_400.0
+        samples = [
+            {"status": STATUS_LIVE, "backend": "b", "mean_luma": 10.0, "motion_energy": 1.0},
+            {"ts": None, "status": STATUS_LIVE, "backend": "b", "mean_luma": 200.0, "motion_energy": 40.0},
+            {"ts": "1766198400.0", "status": STATUS_LIVE, "backend": "b", "mean_luma": 200.0, "motion_energy": 40.0},
+            {"ts": True, "status": STATUS_LIVE, "backend": "b", "mean_luma": 200.0, "motion_energy": 40.0},
+            {"ts": False, "status": STATUS_LIVE, "backend": "b", "mean_luma": 200.0, "motion_energy": 40.0},
+            {"ts": -1.0, "status": STATUS_LIVE, "backend": "b", "mean_luma": 200.0, "motion_energy": 40.0},
+            {"ts": float("nan"), "status": STATUS_LIVE, "backend": "b", "mean_luma": 200.0, "motion_energy": 40.0},
+            {"ts": float("inf"), "status": STATUS_LIVE, "backend": "b", "mean_luma": 200.0, "motion_energy": 40.0},
+            {"ts": float("-inf"), "status": STATUS_LIVE, "backend": "b", "mean_luma": 200.0, "motion_energy": 40.0},
+        ]
+        self.assertEqual(verify.deduplicate_live_samples(samples), [])
+
+        luma_res = verify.verify_luminance_delta(samples)
+        self.assertFalse(luma_res["passed"])
+        self.assertEqual(luma_res["reason"], "insufficient_live_luma_samples")
+        self.assertEqual(luma_res["sample_count"], 0)
+        json.dumps(luma_res, allow_nan=False)
+
+        motion_res = verify.verify_motion_energy_spike(samples)
+        self.assertFalse(motion_res["passed"])
+        self.assertEqual(motion_res["reason"], "insufficient_motion_samples")
+        self.assertEqual(motion_res["sample_count"], 0)
+        json.dumps(motion_res, allow_nan=False)
+
+        # Valid non-negative finite timestamps (including 0.0) are preserved and deduplicated
+        valid_ts = samples + [
+            {"ts": 0.0, "status": STATUS_LIVE, "backend": "b", "mean_luma": 10.0, "motion_energy": 1.0},
+            {"ts": 0.0, "status": STATUS_LIVE, "backend": "b", "mean_luma": 99.0, "motion_energy": 99.0},
+            {"ts": t0, "status": STATUS_LIVE, "backend": "b", "mean_luma": 100.0, "motion_energy": 20.0},
+        ]
+        deduped = verify.deduplicate_live_samples(valid_ts)
+        self.assertEqual(len(deduped), 2)
+        self.assertEqual([r["ts"] for r in deduped], [0.0, t0])
+
+    def test_verify_enforces_physical_bounds_and_degenerate_thresholds(self) -> None:
+        t0 = 1_766_198_400.0
+        writer = runtime.RotatingJsonlWriter(
+            str(self.runtime_dir / "verifier_reports.jsonl"),
+            max_total_bytes=64 * 1024,
+        )
+
+        # 1. Physical bounds on mean_luma [0, 255] and motion_energy >= 0
+        out_of_range_samples = [
+            {"ts": t0, "status": STATUS_LIVE, "backend": "b", "mean_luma": 100.0, "motion_energy": 2.0},
+            {"ts": t0 + 1.0, "status": STATUS_LIVE, "backend": "b", "mean_luma": 105.0, "motion_energy": 2.5},
+            {"ts": t0 + 2.0, "status": STATUS_LIVE, "backend": "b", "mean_luma": -10.0, "motion_energy": -50.0},
+            {"ts": t0 + 3.0, "status": STATUS_LIVE, "backend": "b", "mean_luma": 300.0, "motion_energy": -0.1},
+        ]
+        luma_bounds = verify.verify_luminance_delta(out_of_range_samples)
+        self.assertFalse(luma_bounds["passed"])
+        self.assertEqual(luma_bounds["reason"], "luminance_delta_below_threshold")
+        self.assertEqual(luma_bounds["sample_count"], 2)
+        self.assertAlmostEqual(luma_bounds["delta_luma"], 5.0, places=4)
+        json.dumps(luma_bounds, allow_nan=False)
+        writer.append(luma_bounds)
+
+        motion_bounds = verify.verify_motion_energy_spike(out_of_range_samples)
+        self.assertFalse(motion_bounds["passed"])
+        self.assertEqual(motion_bounds["reason"], "motion_spike_below_threshold")
+        self.assertEqual(motion_bounds["sample_count"], 2)
+        self.assertAlmostEqual(motion_bounds["static_floor"], 2.0, places=4)
+        self.assertAlmostEqual(motion_bounds["peak_motion_energy"], 2.5, places=4)
+        json.dumps(motion_bounds, allow_nan=False)
+        writer.append(motion_bounds)
+
+        # 2. Alert correlation bounds: out-of-range mean_luma & negative/corrupt peak_motion_energy
+        bad_witness_records = [
+            {
+                "record_type": "rf_optical_witness",
+                "alert": {"rule": "EVIL_TWIN"},
+                "optical_window": {
+                    "correlated": True,
+                    "optical_status": STATUS_LIVE,
+                    "mean_luma": -1.0,
+                    "nearest_sample_delta_s": 0.5,
+                    "peak_motion_energy": 5.0,
+                },
+            },
+            {
+                "record_type": "rf_optical_witness",
+                "alert": {"rule": "EVIL_TWIN"},
+                "optical_window": {
+                    "correlated": True,
+                    "optical_status": STATUS_LIVE,
+                    "mean_luma": 256.0,
+                    "nearest_sample_delta_s": 0.5,
+                    "peak_motion_energy": 5.0,
+                },
+            },
+            {
+                "record_type": "rf_optical_witness",
+                "alert": {"rule": "NEW_BSSID"},
+                "optical_window": {
+                    "correlated": True,
+                    "optical_status": STATUS_LIVE,
+                    "mean_luma": 120.0,
+                    "nearest_sample_delta_s": 0.5,
+                    "peak_motion_energy": -0.5,
+                },
+            },
+            {
+                "record_type": "rf_optical_witness",
+                "alert": {"rule": "NEW_BSSID"},
+                "optical_window": {
+                    "correlated": True,
+                    "optical_status": STATUS_LIVE,
+                    "mean_luma": 120.0,
+                    "nearest_sample_delta_s": 0.5,
+                    "peak_motion_energy": float("nan"),
+                },
+            },
+            {
+                "record_type": "rf_optical_witness",
+                "alert": {"rule": "NEW_BSSID"},
+                "optical_window": {
+                    "correlated": True,
+                    "optical_status": STATUS_LIVE,
+                    "mean_luma": 120.0,
+                    "nearest_sample_delta_s": 0.5,
+                    "peak_motion_energy": True,
+                },
+            },
+        ]
+        corr_bounds = verify.verify_alert_correlation(bad_witness_records)
+        self.assertFalse(corr_bounds["passed"])
+        self.assertEqual(corr_bounds["reason"], "no_aligned_rf_optical_witness")
+        self.assertEqual(corr_bounds["aligned_count"], 0)
+        self.assertEqual(corr_bounds["unaligned_count"], len(bad_witness_records))
+        json.dumps(corr_bounds, allow_nan=False)
+        writer.append(corr_bounds)
+
+        # 3. Degenerate thresholds must fail closed with JSON-safe None fields
+        valid_samples = [
+            {"ts": t0, "status": STATUS_LIVE, "backend": "b", "mean_luma": 10.0, "motion_energy": 1.0},
+            {"ts": t0 + 1.0, "status": STATUS_LIVE, "backend": "b", "mean_luma": 120.0, "motion_energy": 45.0},
+        ]
+        valid_witness = [
+            {
+                "record_type": "rf_optical_witness",
+                "alert": {"rule": "EVIL_TWIN"},
+                "optical_window": {
+                    "correlated": True,
+                    "optical_status": STATUS_LIVE,
+                    "mean_luma": 120.0,
+                    "nearest_sample_delta_s": 1.0,
+                    "peak_motion_energy": None,
+                },
+            }
+        ]
+        bad_thresholds = (
+            0.0,
+            -1.0,
+            True,
+            False,
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+        )
+        for bad_t in bad_thresholds:
+            luma_t = verify.verify_luminance_delta(valid_samples, min_delta=bad_t)  # type: ignore[arg-type]
+            self.assertFalse(luma_t["passed"], f"min_delta={bad_t!r}")
+            self.assertEqual(luma_t["reason"], "invalid_min_delta_threshold")
+            self.assertIsNone(luma_t["required_min_delta"])
+            json.dumps(luma_t, allow_nan=False)
+            writer.append(luma_t)
+
+            motion_d = verify.verify_motion_energy_spike(
+                valid_samples, min_delta=bad_t, min_snr=2.5  # type: ignore[arg-type]
+            )
+            self.assertFalse(motion_d["passed"], f"motion min_delta={bad_t!r}")
+            self.assertEqual(motion_d["reason"], "invalid_min_delta_threshold")
+            self.assertIsNone(motion_d["required_min_delta"])
+            self.assertEqual(motion_d["required_min_snr"], 2.5)
+            json.dumps(motion_d, allow_nan=False)
+            writer.append(motion_d)
+
+            motion_s = verify.verify_motion_energy_spike(
+                valid_samples, min_delta=5.0, min_snr=bad_t  # type: ignore[arg-type]
+            )
+            self.assertFalse(motion_s["passed"], f"motion min_snr={bad_t!r}")
+            self.assertEqual(motion_s["reason"], "invalid_min_snr_threshold")
+            self.assertEqual(motion_s["required_min_delta"], 5.0)
+            self.assertIsNone(motion_s["required_min_snr"])
+            json.dumps(motion_s, allow_nan=False)
+            writer.append(motion_s)
+
+            corr_t = verify.verify_alert_correlation(
+                valid_witness, max_align_sec=bad_t  # type: ignore[arg-type]
+            )
+            self.assertFalse(corr_t["passed"], f"max_align_sec={bad_t!r}")
+            self.assertEqual(corr_t["reason"], "invalid_max_align_sec_threshold")
+            self.assertIsNone(corr_t["max_align_sec"])
+            json.dumps(corr_t, allow_nan=False)
+            writer.append(corr_t)
+
+        # Valid witness with peak_motion_energy=None still passes
+        corr_none_motion = verify.verify_alert_correlation(valid_witness)
+        self.assertTrue(corr_none_motion["passed"])
+        json.dumps(corr_none_motion, allow_nan=False)
+
 
 class TestOpticalProbeIsolationAndDirectExecution(unittest.TestCase):
     def test_default_paths_strictly_under_data_local_lab_optical_probe(self) -> None:
