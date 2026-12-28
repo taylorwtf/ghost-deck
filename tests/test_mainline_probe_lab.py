@@ -292,6 +292,8 @@ class TestOfflineDtsAndManifestValidation(unittest.TestCase):
             "extracted_at_utc": "2026-12-20T12:00:00Z",
             "device_model": "Lenovo Tab 4 10 Plus (TB-X704V)",
         }
+        data["physical"]["verified"] = True
+        data["dsi"]["verified"] = True
         data["timings"].update(
             {
                 "hfront_porch": 80,
@@ -304,30 +306,36 @@ class TestOfflineDtsAndManifestValidation(unittest.TestCase):
                 "verified": True,
             }
         )
+        for reg in data["regulators"]:
+            reg["verified"] = True
+        for gpio in data["gpios"].values():
+            gpio["verified"] = True
         data["init_sequence_placeholders"].update(
             {
                 "on_commands": ["0x11", "0x29"],
                 "off_commands": ["0x28", "0x10"],
+                "reset_sequence": ["1 10", "0 10", "1 20"],
                 "verified": True,
             }
         )
         data["unverified_hardware_assumptions"] = []
         return data
 
+    def _write_and_validate_manifest(self, name: str, data: dict) -> dict:
+        manifest_path = Path(self.tmpdir) / name
+        manifest_path.write_text(json.dumps(data), encoding="utf-8")
+        return artifacts.validate_panel_manifest(manifest_path)
+
     def test_verified_panel_manifest_with_provenance_passes(self) -> None:
-        manifest_path = Path(self.tmpdir) / "verified_manifest.json"
-        manifest_path.write_text(
-            json.dumps(self._build_verified_manifest()), encoding="utf-8"
+        res = self._write_and_validate_manifest(
+            "verified_manifest.json", self._build_verified_manifest()
         )
-        res = artifacts.validate_panel_manifest(manifest_path)
         self.assertTrue(res["valid"], msg=f"Unexpected errors: {res['errors']}")
 
     def test_verified_panel_manifest_without_provenance_fails(self) -> None:
         data = self._build_verified_manifest()
         del data["extraction_provenance"]
-        manifest_path = Path(self.tmpdir) / "verified_no_prov.json"
-        manifest_path.write_text(json.dumps(data), encoding="utf-8")
-        res = artifacts.validate_panel_manifest(manifest_path)
+        res = self._write_and_validate_manifest("verified_no_prov.json", data)
         self.assertFalse(res["valid"])
         self.assertTrue(any("extraction_provenance" in e for e in res["errors"]))
 
@@ -336,9 +344,7 @@ class TestOfflineDtsAndManifestValidation(unittest.TestCase):
         data["timings"]["clock_khz"] = 0
         data["timings"]["hfront_porch"] = True
         data["init_sequence_placeholders"]["on_commands"] = []
-        manifest_path = Path(self.tmpdir) / "verified_bad_values.json"
-        manifest_path.write_text(json.dumps(data), encoding="utf-8")
-        res = artifacts.validate_panel_manifest(manifest_path)
+        res = self._write_and_validate_manifest("verified_bad_values.json", data)
         self.assertFalse(res["valid"])
         joined = " ".join(res["errors"])
         self.assertIn("clock_khz", joined)
@@ -351,11 +357,158 @@ class TestOfflineDtsAndManifestValidation(unittest.TestCase):
         data["init_sequence_placeholders"]["on_commands"] = []
         data["init_sequence_placeholders"]["off_commands"] = []
         data["unverified_hardware_assumptions"] = ["assumption 1", "assumption 2"]
-        manifest_path = Path(self.tmpdir) / "partial_bad_status.json"
-        manifest_path.write_text(json.dumps(data), encoding="utf-8")
-        res = artifacts.validate_panel_manifest(manifest_path)
+        res = self._write_and_validate_manifest("partial_bad_status.json", data)
         self.assertFalse(res["valid"])
         self.assertTrue(any("UNVERIFIED" in e for e in res["errors"]))
+
+    def test_verified_status_rejected_when_hardware_subsection_unverified(self) -> None:
+        cases = [
+            ("physical", lambda d: d["physical"].__setitem__("verified", False)),
+            ("dsi", lambda d: d["dsi"].__setitem__("verified", False)),
+            ("regulator_0", lambda d: d["regulators"][0].__setitem__("verified", False)),
+            ("regulator_2", lambda d: d["regulators"][2].__setitem__("verified", False)),
+            ("gpio_reset", lambda d: d["gpios"]["reset"].__setitem__("verified", False)),
+            ("gpio_vsn", lambda d: d["gpios"]["vsn_enable"].__setitem__("verified", False)),
+        ]
+        for label, mutate in cases:
+            with self.subTest(section=label):
+                data = self._build_verified_manifest()
+                mutate(data)
+                data["unverified_hardware_assumptions"] = ["assumption 1", "assumption 2"]
+                res = self._write_and_validate_manifest(f"unverified_{label}.json", data)
+                self.assertFalse(res["valid"], msg=f"Expected failure when {label} is unverified")
+                self.assertTrue(
+                    any("UNVERIFIED" in e for e in res["errors"]),
+                    msg=f"Expected UNVERIFIED status error for {label}, got {res['errors']}",
+                )
+
+    def test_verified_subsection_without_provenance_fails(self) -> None:
+        cases = [
+            ("physical", lambda d: d["physical"].__setitem__("verified", True)),
+            ("dsi", lambda d: d["dsi"].__setitem__("verified", True)),
+            ("regulator", lambda d: d["regulators"][0].__setitem__("verified", True)),
+            ("gpio", lambda d: d["gpios"]["reset"].__setitem__("verified", True)),
+        ]
+        for label, mutate in cases:
+            with self.subTest(section=label):
+                data = json.loads(pkg.PANEL_MANIFEST_PATH.read_text(encoding="utf-8"))
+                mutate(data)
+                res = self._write_and_validate_manifest(f"prov_bypass_{label}.json", data)
+                self.assertFalse(res["valid"], msg=f"Expected provenance failure for {label}")
+                self.assertTrue(
+                    any("extraction_provenance" in e for e in res["errors"]),
+                    msg=f"Expected provenance error for {label}, got {res['errors']}",
+                )
+
+    def test_malformed_sections_and_non_bool_verified_return_structured_errors(self) -> None:
+        cases = [
+            ("physical_non_dict", lambda d: d.__setitem__("physical", "bad"), "physical"),
+            ("physical_non_bool", lambda d: d["physical"].__setitem__("verified", "true"), "physical.verified"),
+            ("dsi_non_dict", lambda d: d.__setitem__("dsi", []), "dsi"),
+            ("dsi_non_bool", lambda d: d["dsi"].__setitem__("verified", 1), "dsi.verified"),
+            ("regulators_empty", lambda d: d.__setitem__("regulators", []), "regulators"),
+            ("regulators_non_list", lambda d: d.__setitem__("regulators", {}), "regulators"),
+            ("regulators_bad_item", lambda d: d["regulators"].__setitem__(0, "vsp"), "regulators[0]"),
+            ("regulators_non_bool", lambda d: d["regulators"][1].__setitem__("verified", None), "regulators[1].verified"),
+            ("gpios_empty", lambda d: d.__setitem__("gpios", {}), "gpios"),
+            ("gpios_non_dict", lambda d: d.__setitem__("gpios", []), "gpios"),
+            ("gpios_bad_item", lambda d: d["gpios"].__setitem__("reset", "tlmm 61"), "gpios.reset"),
+            ("gpios_non_bool", lambda d: d["gpios"]["backlight_enable"].__setitem__("verified", "false"), "gpios.backlight_enable.verified"),
+        ]
+        for label, mutate, expected_token in cases:
+            with self.subTest(case=label):
+                data = self._build_verified_manifest()
+                mutate(data)
+                res = self._write_and_validate_manifest(f"malformed_{label}.json", data)
+                self.assertFalse(res["valid"], msg=f"Expected failure for {label}")
+                self.assertTrue(
+                    any(expected_token in e for e in res["errors"]),
+                    msg=f"Expected '{expected_token}' in errors for {label}, got {res['errors']}",
+                )
+
+    def test_provenance_rejects_invalid_sha256_and_accepts_valid_hex(self) -> None:
+        invalid_digests = [
+            "not-a-sha256",
+            "a" * 63,
+            "a" * 65,
+            "g" * 64,
+            ("a" * 64) + "\n",
+            " " + ("a" * 64),
+        ]
+        for idx, bad_sha in enumerate(invalid_digests):
+            with self.subTest(sha=bad_sha):
+                data = self._build_verified_manifest()
+                data["extraction_provenance"]["source_dtb_sha256"] = bad_sha
+                res = self._write_and_validate_manifest(f"bad_sha_{idx}.json", data)
+                self.assertFalse(res["valid"])
+                self.assertTrue(
+                    any("source_dtb_sha256" in e for e in res["errors"]),
+                    msg=f"Expected source_dtb_sha256 error, got {res['errors']}",
+                )
+
+        # Uppercase + lowercase 64-hex digest must pass
+        data_ok = self._build_verified_manifest()
+        data_ok["extraction_provenance"]["source_dtb_sha256"] = "0123456789abcdefABCDEF" + ("0" * 42)
+        res_ok = self._write_and_validate_manifest("good_sha.json", data_ok)
+        self.assertTrue(res_ok["valid"], msg=f"Unexpected errors: {res_ok['errors']}")
+
+    def test_provenance_rejects_non_utc_or_invalid_timestamps_and_accepts_utc(self) -> None:
+        invalid_timestamps = [
+            "not-a-timestamp",
+            "2026-12-20",
+            "2026-12-20T12:00:00",
+            "2026-12-20T12:00:00+02:00",
+            "2026-12-20T12:00:00-08:00",
+            "2026-12-20T12:00:00+00:00Z",
+        ]
+        for idx, bad_ts in enumerate(invalid_timestamps):
+            with self.subTest(ts=bad_ts):
+                data = self._build_verified_manifest()
+                data["extraction_provenance"]["extracted_at_utc"] = bad_ts
+                res = self._write_and_validate_manifest(f"bad_ts_{idx}.json", data)
+                self.assertFalse(res["valid"])
+                self.assertTrue(
+                    any("extracted_at_utc" in e for e in res["errors"]),
+                    msg=f"Expected extracted_at_utc error for {bad_ts!r}, got {res['errors']}",
+                )
+
+        valid_timestamps = [
+            "2026-12-20T12:00:00Z",
+            "2026-12-20T12:00:00.123456Z",
+            "2026-12-20T12:00:00+00:00",
+        ]
+        for idx, good_ts in enumerate(valid_timestamps):
+            with self.subTest(ts=good_ts):
+                data = self._build_verified_manifest()
+                data["extraction_provenance"]["extracted_at_utc"] = good_ts
+                res = self._write_and_validate_manifest(f"good_ts_{idx}.json", data)
+                self.assertTrue(res["valid"], msg=f"Unexpected errors for {good_ts!r}: {res['errors']}")
+
+    def test_verified_init_sequence_rejects_empty_null_commands_and_reset_sequence(self) -> None:
+        command_cases = [
+            ("on_empty_str", "on_commands", ["0x11", ""]),
+            ("on_whitespace", "on_commands", ["   "]),
+            ("on_null", "on_commands", ["0x11", None]),
+            ("on_non_str", "on_commands", [0x11]),
+            ("off_empty_str", "off_commands", [""]),
+            ("off_whitespace", "off_commands", ["0x28", "\t"]),
+            ("off_null", "off_commands", [None]),
+            ("reset_empty_list", "reset_sequence", []),
+            ("reset_missing_none", "reset_sequence", None),
+            ("reset_empty_str", "reset_sequence", ["1 10", ""]),
+            ("reset_whitespace", "reset_sequence", ["   "]),
+            ("reset_null_item", "reset_sequence", ["1 10", None]),
+        ]
+        for label, field, value in command_cases:
+            with self.subTest(case=label):
+                data = self._build_verified_manifest()
+                data["init_sequence_placeholders"][field] = value
+                res = self._write_and_validate_manifest(f"bad_cmd_{label}.json", data)
+                self.assertFalse(res["valid"], msg=f"Expected failure for {label}")
+                self.assertTrue(
+                    any(field in e for e in res["errors"]),
+                    msg=f"Expected '{field}' error for {label}, got {res['errors']}",
+                )
 
     def test_dts_with_zero_unverified_and_two_verified_markers_passes(self) -> None:
         graduated_dts = Path(self.tmpdir) / "graduated.dts"
