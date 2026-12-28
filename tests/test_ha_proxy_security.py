@@ -592,17 +592,37 @@ const scriptSrc = m[1];
 assert(!/\b(let|const|async|await)\b/.test(scriptSrc), "ES56 script must not use let/const/async/await");
 assert(!/=>/.test(scriptSrc), "ES56 script must not use arrow functions");
 assert(!/\?\./.test(scriptSrc), "ES56 script must not use optional chaining");
+assert(!/\?\?/.test(scriptSrc), "ES56 script must not use nullish coalescing");
+assert(!/\bAbortController\b/.test(scriptSrc), "ES56 script must not use AbortController");
+assert(!/\.finally\s*\(/.test(scriptSrc), "ES56 script must not use Promise.prototype.finally");
 
 function makeEnv(metaToken, fetchImpl) {
   const ss = {};
   const ls = {};
   const elements = {};
+  const bodyChildren = [];
+  const scripts = [];
+  const blobUrls = [];
   let reloads = 0;
+  let nextTimerId = 1;
+  const timers = new Map();
+
+  function fakeSetTimeout(fn, ms) {
+    const id = nextTimerId++;
+    timers.set(id, { id, fn, ms: typeof ms === "number" ? ms : 0 });
+    return id;
+  }
+
+  function fakeClearTimeout(id) {
+    timers.delete(id);
+  }
 
   function makeEl(tag) {
-    return {
+    const el = {
       tagName: tag.toUpperCase(),
       id: "",
+      src: "",
+      parentNode: null,
       style: { cssText: "" },
       value: "",
       textContent: "",
@@ -611,6 +631,11 @@ function makeEnv(metaToken, fetchImpl) {
       onkeydown: null,
       focus: function () {},
       select: function () {},
+      remove: function () {
+        if (this.parentNode && typeof this.parentNode.removeChild === "function") {
+          this.parentNode.removeChild(this);
+        }
+      },
       set innerHTML(html) {
         this._innerHTML = html;
         if (html.indexOf("deckAuthInput") !== -1) {
@@ -628,13 +653,27 @@ function makeEnv(metaToken, fetchImpl) {
       },
       get innerHTML() { return this._innerHTML || ""; },
     };
+    return el;
   }
 
   const document = {
     cookie: "",
     body: {
       appendChild: function (el) {
-        if (el && el.id) elements[el.id] = el;
+        if (!el) return el;
+        el.parentNode = document.body;
+        bodyChildren.push(el);
+        if (el.id) elements[el.id] = el;
+        if (el.tagName === "SCRIPT") scripts.push(el);
+        return el;
+      },
+      removeChild: function (el) {
+        if (!el) return el;
+        const idx = bodyChildren.indexOf(el);
+        if (idx !== -1) bodyChildren.splice(idx, 1);
+        if (el.id && elements[el.id] === el) delete elements[el.id];
+        el.parentNode = null;
+        return el;
       },
     },
     querySelector: function (sel) {
@@ -665,8 +704,15 @@ function makeEnv(metaToken, fetchImpl) {
     },
     Headers,
     Blob,
-    URL: { createObjectURL: function () { return "blob:test"; } },
-    setTimeout: function (fn) { fn(); return 1; },
+    URL: {
+      createObjectURL: function () {
+        const u = "blob:test-" + (blobUrls.length + 1);
+        blobUrls.push(u);
+        return u;
+      },
+    },
+    setTimeout: fakeSetTimeout,
+    clearTimeout: fakeClearTimeout,
     fetch: fetchImpl,
   };
   sandbox.window = sandbox;
@@ -675,6 +721,24 @@ function makeEnv(metaToken, fetchImpl) {
     sandbox,
     document,
     elements,
+    bodyChildren,
+    scripts,
+    blobUrls,
+    timers,
+    getTimers: () => Array.from(timers.values()),
+    runTimer: (id) => {
+      const entry = timers.get(id);
+      assert(entry, "Timer " + id + " not found");
+      timers.delete(id);
+      entry.fn();
+    },
+    runNextTimer: () => {
+      const first = timers.values().next();
+      assert(!first.done, "Expected a pending timer");
+      timers.delete(first.value.id);
+      first.value.fn();
+      return first.value;
+    },
     ss,
     getReloads: () => reloads,
   };
@@ -768,6 +832,134 @@ function makeEnv(metaToken, fetchImpl) {
   assert(env2.document.cookie.includes("deck_token=good-token-999"), "Must set deck_token cookie");
   assert(env2.document.cookie.includes("SameSite=Strict"), "Cookie must include SameSite=Strict");
   assert.strictEqual(env2.ss["deck_token"], "good-token-999", "Must store token in sessionStorage");
+
+  const flushMicrotasks = async () => {
+    for (let i = 0; i < 6; i++) {
+      await new Promise((r) => setImmediate(r));
+    }
+  };
+
+  // 3. Transient HTTP 500 + network rejection recovery with capped exponential backoff
+  //    (2000 -> 4000 -> 8000 -> 16000 -> 30000 -> 30000), single reused status element,
+  //    and cleanup + single <script> mount on success.
+  let attempt3 = 0;
+  const env3 = makeEnv("tok-valid-123", () => {
+    attempt3 += 1;
+    if (attempt3 === 1) return Promise.resolve({ ok: false, status: 500, text: () => Promise.resolve("err") });
+    if (attempt3 === 2) return Promise.reject(new Error("ECONNREFUSED"));
+    if (attempt3 <= 6) return Promise.resolve({ ok: false, status: 503, text: () => Promise.resolve("down") });
+    return Promise.resolve({ ok: true, status: 200, text: () => Promise.resolve("// recovered") });
+  });
+
+  const expectedBackoffs = [2000, 4000, 8000, 16000, 30000, 30000];
+  let firstStatusEl = null;
+  for (let i = 0; i < expectedBackoffs.length; i++) {
+    await flushMicrotasks();
+    const statusEl = env3.elements["deckMapLoadStatus"];
+    assert(statusEl, "Transient failure must create #deckMapLoadStatus");
+    if (!firstStatusEl) {
+      firstStatusEl = statusEl;
+    } else {
+      assert.strictEqual(statusEl, firstStatusEl, "Retries must reuse the same #deckMapLoadStatus element");
+    }
+    const statusDivs = env3.bodyChildren.filter((el) => el.id === "deckMapLoadStatus");
+    assert.strictEqual(statusDivs.length, 1, "Must not stack multiple status elements");
+    const pending = env3.getTimers();
+    assert.strictEqual(pending.length, 1, "Only the retry timer should remain after failed fetch settles");
+    assert.strictEqual(pending[0].ms, expectedBackoffs[i], "Backoff delay mismatch at step " + i);
+    env3.runTimer(pending[0].id);
+  }
+  await flushMicrotasks();
+  assert.strictEqual(attempt3, 7, "Expected 7 total attempts until recovery");
+  assert.strictEqual(env3.scripts.length, 1, "Exactly one <script> must mount on recovery");
+  assert.strictEqual(env3.blobUrls.length, 1, "Exactly one Blob URL must be created on recovery");
+  assert.strictEqual(env3.elements["deckMapLoadStatus"], undefined, "#deckMapLoadStatus must be removed after bundle loads");
+  assert.strictEqual(env3.getTimers().length, 0, "All timers must be cleared after bundle loads");
+
+  // 4. Hung fetch timeout (10000 ms) + late resolution must not inject duplicate <script> or Blob URL
+  let attempt4 = 0;
+  let resolveHung1 = null;
+  let resolveHung2 = null;
+  const env4 = makeEnv("tok-valid-123", () => {
+    attempt4 += 1;
+    if (attempt4 === 1) {
+      return new Promise((resolve) => { resolveHung1 = resolve; });
+    }
+    if (attempt4 === 2) {
+      return new Promise((resolve) => { resolveHung2 = resolve; });
+    }
+    return Promise.resolve({ ok: true, status: 200, text: () => Promise.resolve("// attempt-3") });
+  });
+  await flushMicrotasks();
+  assert.strictEqual(attempt4, 1);
+  assert.strictEqual(env4.getTimers().length, 1, "Hung fetch must arm a single deadline timer");
+  assert.strictEqual(env4.getTimers()[0].ms, 10000, "Deadline timer must be 10000 ms");
+
+  // Trigger timeout for attempt 1 -> schedules 2000 ms retry
+  env4.runTimer(env4.getTimers()[0].id);
+  assert(env4.elements["deckMapLoadStatus"], "Timeout must show #deckMapLoadStatus");
+  assert(env4.elements["deckMapLoadStatus"].textContent.includes("timeout"), "Status must mention timeout");
+  assert.strictEqual(env4.getTimers().length, 1);
+  assert.strictEqual(env4.getTimers()[0].ms, 2000);
+
+  // Fire retry -> starts attempt 2 (also hung)
+  env4.runTimer(env4.getTimers()[0].id);
+  await flushMicrotasks();
+  assert.strictEqual(attempt4, 2);
+
+  // Late resolution of timed-out attempt 1 BEFORE attempt 2 resolves must be ignored
+  resolveHung1({ ok: true, status: 200, text: () => Promise.resolve("// stale-1") });
+  await flushMicrotasks();
+  assert.strictEqual(env4.scripts.length, 0, "Late resolution of timed-out attempt 1 must not mount <script>");
+  assert.strictEqual(env4.blobUrls.length, 0, "Late resolution of timed-out attempt 1 must not create Blob URL");
+
+  // Timeout attempt 2 -> schedules 4000 ms retry -> fire retry -> attempt 3 succeeds
+  const deadline2 = env4.getTimers().find((t) => t.ms === 10000);
+  assert(deadline2, "Attempt 2 must have 10000 ms deadline timer");
+  env4.runTimer(deadline2.id);
+  const retry2 = env4.getTimers().find((t) => t.ms === 4000);
+  assert(retry2, "Second timeout must schedule 4000 ms retry");
+  env4.runTimer(retry2.id);
+  await flushMicrotasks();
+  assert.strictEqual(attempt4, 3);
+  assert.strictEqual(env4.scripts.length, 1, "Attempt 3 must mount exactly one <script>");
+  assert.strictEqual(env4.blobUrls.length, 1, "Attempt 3 must create exactly one Blob URL");
+  assert.strictEqual(env4.elements["deckMapLoadStatus"], undefined, "#deckMapLoadStatus must be removed after recovery");
+
+  // Late resolution of timed-out attempt 2 AFTER attempt 3 succeeded must also be ignored
+  resolveHung2({ ok: true, status: 200, text: () => Promise.resolve("// stale-2") });
+  await flushMicrotasks();
+  assert.strictEqual(env4.scripts.length, 1, "Late resolution after mount must not inject duplicate <script>");
+  assert.strictEqual(env4.blobUrls.length, 1, "Late resolution after mount must not create duplicate Blob URL");
+
+  // 5. HTTP 401 after a transient failure opens auth prompt, removes status, and schedules no retries
+  let attempt5 = 0;
+  const env5 = makeEnv("", () => {
+    attempt5 += 1;
+    if (attempt5 === 1) {
+      return Promise.resolve({ ok: false, status: 500, text: () => Promise.resolve("err") });
+    }
+    return Promise.resolve({ ok: false, status: 401, text: () => Promise.resolve('{"ok":false}') });
+  });
+  await flushMicrotasks();
+  assert(env5.elements["deckMapLoadStatus"], "Initial 500 must show #deckMapLoadStatus");
+  assert.strictEqual(env5.getTimers().length, 1);
+  assert.strictEqual(env5.getTimers()[0].ms, 2000);
+
+  // Fire retry -> gets 401 -> stops retrying
+  env5.runTimer(env5.getTimers()[0].id);
+  await flushMicrotasks();
+  assert.strictEqual(attempt5, 2);
+  assert(env5.elements["deckAuthOverlay"], "HTTP 401 on retry must open deckAuthOverlay");
+  assert.strictEqual(env5.elements["deckMapLoadStatus"], undefined, "HTTP 401 must remove #deckMapLoadStatus");
+  const retryTimers5 = env5.getTimers().filter((t) => t.ms >= 2000);
+  assert.strictEqual(retryTimers5.length, 0, "HTTP 401 must not schedule any retry or leave deadline timer active");
+  // Flush any remaining UI timers (e.g., 50 ms input focus) and confirm no further fetches happen
+  for (const t of env5.getTimers()) {
+    env5.runTimer(t.id);
+  }
+  await flushMicrotasks();
+  assert.strictEqual(attempt5, 2, "No further apartment-map.js fetches may occur after HTTP 401");
 })().catch((err) => {
   console.error(err);
   process.exit(1);
@@ -985,7 +1177,8 @@ function makeMapEnv(fetchImpl) {
     Headers,
     Blob,
     URL: { createObjectURL: function () { return "blob:test"; } },
-    setTimeout: function (fn) { fn(); return 1; },
+    setTimeout: function () { return 1; },
+    clearTimeout: function () {},
     fetch: fetchImpl,
   };
   sandbox.window = sandbox;
