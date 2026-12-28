@@ -1,3 +1,6 @@
+## 2026.12.28.5 (2026-12-28 10:08 MST)
+- (no PR merges in this window)
+
 ## 2026.12.28.5 (2026-12-28 09:32 MST)
 - #1169 Merge remote-tracking branch 'origin/main' into stitch/fix-hud-overflow-rotation-pinned-lo
 
