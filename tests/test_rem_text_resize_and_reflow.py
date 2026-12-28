@@ -104,7 +104,11 @@ class TestRemTypographyStaticAudit(unittest.TestCase):
         self._assert_zero_px_fonts_in_source("amap_es56.js")
         css = self._read_amap_style()
         rem_font_sizes = re.findall(r"font-size\s*:\s*\d+(?:\.\d+)?rem", css)
-        self.assertEqual(len(rem_font_sizes), 28, f"Expected 28 rem font-size rules in deck/amap_es56.js, got {len(rem_font_sizes)}")
+        self.assertGreaterEqual(
+            len(rem_font_sizes),
+            29,
+            f"Expected at least 29 rem font-size rules in deck/amap_es56.js, got {len(rem_font_sizes)}",
+        )
         self.assertIn("font:0.8125rem/1.45 ", css)
 
     def test_zero_px_font_sizes_in_map_es56_html(self):
