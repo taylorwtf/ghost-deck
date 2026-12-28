@@ -1,3 +1,14 @@
+## 2026.12.28.2 (2026-12-28 07:16 MST)
+- #1145 Harden QMI, diag, and panel manifest validators 
+- #1144 Fail closed on corrupt manifests and fastboot device errors 
+- #1143 Fix contact drawer note input reflow and button spacing on mobile 
+- #1141 Merge branch 'main' into stitch/abort-capture-on-watchdog-failure-jm1-3cbd8a67-c76b-4cf2-9
+- #1140 Verify wpa_state via STATUS before /proc/net/wireless fallback 
+- #1139 Merge branch 'main' into stitch/expand-hud-overflow-pill-hit-target-jm1-739e25fc-6af4-4c7d
+- #1138 Merge branch 'main' into stitch/wrap-presence-contact-chips-jm0-6f4057bf-f3bf-40da-bc73-b3
+- #1137 Merge branch 'main' into stitch/fix-operator-roster-card-overflow-jm0-e7285447-4599-408d-a
+- #1136 Validate duration_s and bin_ms upfront and guard packet source teardown 
+
 ## 2026.12.28.1 (2026-12-28 06:44 MST)
 - #1135 Enforce reset boundaries for vector-less standby records in rf_room_map 
 - #1132 Restrict RTL-SDR adapter to active mode captures 
