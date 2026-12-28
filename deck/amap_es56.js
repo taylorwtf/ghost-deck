@@ -933,6 +933,10 @@ class MapCore {
     }
     this._resizeBound = false;
     this._onResize = null;
+    if (this._rootFontObserver && typeof this._rootFontObserver.disconnect === "function") {
+      this._rootFontObserver.disconnect();
+    }
+    this._rootFontObserver = null;
     if (this._stageScrollBound && this._onStageScroll) {
       var stg = this.el ? this.el("#stage") : null;
       if (stg && stg.removeEventListener) {
@@ -975,10 +979,30 @@ class MapCore {
     this._resizeBound = true;
     var self = this;
     this._onResize = function() {
-      if (self._destroyed || !self.EDIT) return;
-      self.syncEditVertexScale();
+      if (self._destroyed) return;
+      self.layoutRoomLabels();
+      if (self.EDIT) {
+        self.syncEditVertexScale();
+      }
     };
     window.addEventListener("resize", this._onResize);
+    if (!this._rootFontObserver && typeof MutationObserver === "function" &&
+        typeof document !== "undefined" && document.documentElement) {
+      try {
+        this._rootFontObserver = new MutationObserver(function() {
+          if (self._destroyed) return;
+          if (self._lastRoomLabelScale !== self.rootTextScale()) {
+            self.layoutRoomLabels();
+          }
+        });
+        this._rootFontObserver.observe(document.documentElement, {
+          attributes: true,
+          attributeFilter: ["style", "class"]
+        });
+      } catch (e) {
+        this._rootFontObserver = null;
+      }
+    }
   }
   wake() {
     this.lastAct = Date.now();
@@ -1951,14 +1975,148 @@ class MapCore {
       });
       g.appendChild(gi);
       const c = this.centroid(r.p);
-      const t = this.el0("text", { x: c.x, y: c.y - 6, class: "roomlab", "text-anchor": "middle" });
+      const scale = this.rootTextScale();
+      const t = this.el0("text", { x: c.x, y: c.y - 6 * scale, class: "roomlab", "text-anchor": "middle" });
       t.textContent = r.name;
-      const s = this.el0("text", { x: c.x, y: c.y + 18, class: "roomstat", "text-anchor": "middle" });
+      const s = this.el0("text", { x: c.x, y: c.y + 18 * scale, class: "roomstat", "text-anchor": "middle" });
       g.appendChild(t);
       g.appendChild(s);
-      this._roomEls[r.id] = { poly, gi, lab: t, stat: s };
+      this._roomEls[r.id] = {
+        poly,
+        gi,
+        lab: t,
+        stat: s,
+        centroid: c,
+        maxW: this.roomLabelMaxWidth(r.p, c)
+      };
     });
+    this.layoutRoomLabels();
     this.paintEditVertices();
+  }
+  rootTextScale() {
+    var px = 16;
+    if (typeof window !== "undefined" && typeof document !== "undefined" &&
+        document.documentElement && typeof window.getComputedStyle === "function") {
+      try {
+        var cs = window.getComputedStyle(document.documentElement);
+        var parsed = cs ? parseFloat(cs.fontSize) : NaN;
+        if (isFinite(parsed) && parsed > 0) {
+          px = parsed;
+        }
+      } catch (e) {}
+    }
+    return px / 16;
+  }
+  roomLabelMaxWidth(p, c) {
+    var pad = 12;
+    var minFloor = 24;
+    if (!p || !p.length || !c) return minFloor;
+    var xs = [];
+    var i, j, xi, yi, xj, yj, xInt;
+    var y = c.y;
+    for (i = 0, j = p.length - 1; i < p.length; j = i++) {
+      xi = p[i][0];
+      yi = p[i][1];
+      xj = p[j][0];
+      yj = p[j][1];
+      if ((yi > y) !== (yj > y)) {
+        xInt = xi + (y - yi) * (xj - xi) / (yj - yi);
+        if (isFinite(xInt)) xs.push(xInt);
+      }
+    }
+    xs.sort(function(a, b) { return a - b; });
+    var leftX = null;
+    var rightX = null;
+    for (i = 0; i + 1 < xs.length; i += 2) {
+      if (xs[i] <= c.x && c.x <= xs[i + 1]) {
+        leftX = xs[i];
+        rightX = xs[i + 1];
+        break;
+      }
+    }
+    if (leftX === null || rightX === null) {
+      var minX = Infinity;
+      var maxX = -Infinity;
+      for (i = 0; i < p.length; i++) {
+        if (p[i][0] < minX) minX = p[i][0];
+        if (p[i][0] > maxX) maxX = p[i][0];
+      }
+      if (isFinite(minX) && isFinite(maxX)) {
+        leftX = minX;
+        rightX = maxX;
+      } else {
+        return minFloor;
+      }
+    }
+    var halfLeft = c.x - leftX;
+    var halfRight = rightX - c.x;
+    var halfSpan = halfLeft < halfRight ? halfLeft : halfRight;
+    var avail = halfSpan > 0 ? 2 * halfSpan - 2 * pad : (rightX - leftX) - 2 * pad;
+    if (!isFinite(avail) || avail < minFloor) return minFloor;
+    return avail;
+  }
+  _fitRoomLabelEl(el, maxW) {
+    if (!el) return;
+    if (el.getAttribute("textLength") !== null) el.removeAttribute("textLength");
+    if (el.getAttribute("lengthAdjust") !== null) el.removeAttribute("lengthAdjust");
+    if (!el.textContent || !isFinite(maxW) || maxW <= 0) return;
+    var width = 0;
+    if (typeof el.getComputedTextLength === "function") {
+      try {
+        var len = el.getComputedTextLength();
+        if (isFinite(len) && len > width) width = len;
+      } catch (e) {}
+    }
+    if (typeof el.getBBox === "function") {
+      try {
+        var box = el.getBBox();
+        if (box && isFinite(box.width) && box.width > width) width = box.width;
+      } catch (e) {}
+    }
+    if (width > maxW) {
+      el.setAttribute("textLength", String(Math.round(maxW * 100) / 100));
+      el.setAttribute("lengthAdjust", "spacingAndGlyphs");
+    }
+  }
+  _layoutRoomLabelPair(els, scale) {
+    if (!els || !els.lab || !els.stat || !els.centroid) return;
+    var c = els.centroid;
+    var labY = c.y - 6 * scale;
+    var statY = c.y + 18 * scale;
+    els.lab.setAttribute("y", String(labY));
+    els.stat.setAttribute("y", String(statY));
+    this._fitRoomLabelEl(els.lab, els.maxW);
+    this._fitRoomLabelEl(els.stat, els.maxW);
+    if (els.lab.textContent && els.stat.textContent &&
+        typeof els.lab.getBBox === "function" && typeof els.stat.getBBox === "function") {
+      try {
+        var labBox = els.lab.getBBox();
+        var statBox = els.stat.getBBox();
+        if (labBox && statBox && isFinite(labBox.y) && isFinite(labBox.height) &&
+            isFinite(statBox.y) && isFinite(statBox.height) &&
+            labBox.height > 0 && statBox.height > 0) {
+          var minGap = 2 * scale;
+          var overlap = (labBox.y + labBox.height + minGap) - statBox.y;
+          if (overlap > 0) {
+            var shift = overlap / 2;
+            els.lab.setAttribute("y", String(labY - shift));
+            els.stat.setAttribute("y", String(statY + shift));
+          }
+        }
+      } catch (e) {}
+    }
+  }
+  layoutRoomLabels() {
+    if (!this._roomEls || !this.L || !this.L.rooms) return;
+    var scale = this.rootTextScale();
+    this._lastRoomLabelScale = scale;
+    var i, r, els;
+    for (i = 0; i < this.L.rooms.length; i++) {
+      r = this.L.rooms[i];
+      els = this._roomEls[r.id];
+      if (!els) continue;
+      this._layoutRoomLabelPair(els, scale);
+    }
   }
   svgUnitPerPx() {
     var svg = this.svg;
@@ -2096,8 +2254,14 @@ class MapCore {
       const statCls = "roomstat" + (lit.length ? " lit" : "");
       if (els.stat.getAttribute("class") !== statCls) els.stat.setAttribute("class", statCls);
       const statTxt = this.EDIT ? tot.length + " lamps" : lit.length ? lit.length + "/" + tot.length + " \xB7 " + avg + "%" : unreach.length && unreach.length === tot.length ? tot.length + " no link" : "0/" + tot.length;
-      if (els.stat.textContent !== statTxt) els.stat.textContent = statTxt;
+      if (els.stat.textContent !== statTxt) {
+        els.stat.textContent = statTxt;
+        this._layoutRoomLabelPair(els, this.rootTextScale());
+      }
     });
+    if (this._lastRoomLabelScale !== this.rootTextScale()) {
+      this.layoutRoomLabels();
+    }
   }
   paintFurn() {
     const g = this.gFurn;

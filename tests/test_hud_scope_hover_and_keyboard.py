@@ -653,7 +653,7 @@ class TestHudScopeHoverAndKeyboardBrowser(unittest.TestCase):
                                         if (fs === "#0b1120" && y === 10 && h === 15 && w === 84) {
                                             freqChips.push({ x: x, y: y, w: w, h: h });
                                         }
-                                        if (fs === "#e21b79" && y === 9 && h === 15) {
+                                        if (fs === "#e21b79" && y === 1 && h === 24) {
                                             lockPills.push({ x: x, y: y, w: w, h: h });
                                         }
                                         return origFillRect.apply(this, arguments);
@@ -718,7 +718,7 @@ class TestHudScopeHoverAndKeyboardBrowser(unittest.TestCase):
                             f"Expected >= 2 stacked [LOCK] lanes ({label}/{sub_key}), got {distinct_rows}",
                         )
                         cyan = cyans[0]
-                        # Cyan top edge must stay strictly below freq chip (y=10..25) and +N LOCK pill (y=9..24)
+                        # Cyan top edge must stay strictly below freq chip (y=10..25) and +N LOCK pill (y=1..25)
                         self.assertGreaterEqual(
                             cyan["t"],
                             26,
@@ -1080,6 +1080,8 @@ class TestHudScopeHoverAndKeyboardBrowser(unittest.TestCase):
                     var logH = window.HUD_SCOPE_PLOT.H;
                     var cssX = r.left + ((p.x + p.w * 0.5) * (r.width / logW));
                     var cssY = r.top + ((p.y + p.h * 0.5) * (r.height / logH));
+                    var aboveY = r.top + (p.y * (r.height / logH)) - 1;
+                    var belowY = r.top + ((p.y + p.h) * (r.height / logH)) + 2;
 
                     // Pointer move over pill should set pointer cursor without clobbering hover
                     sc.dispatchEvent(new MouseEvent("mousemove", { clientX: cssX, clientY: cssY, bubbles: true }));
@@ -1090,13 +1092,15 @@ class TestHudScopeHoverAndKeyboardBrowser(unittest.TestCase):
                         pill: { x: p.x, y: p.y, w: p.w, h: p.h, keys: p.keys.slice() },
                         cssX: cssX,
                         cssY: cssY,
+                        aboveY: aboveY,
+                        belowY: belowY,
                         pillCursor: pillCursor,
                         hoverAfterMove: hoverAfterMove
                     };
                 }"""
             )
-            self.assertEqual(setup["pill"]["y"], 9)
-            self.assertEqual(setup["pill"]["h"], 15)
+            self.assertEqual(setup["pill"]["y"], 1)
+            self.assertEqual(setup["pill"]["h"], 24)
             self.assertGreater(setup["pill"]["w"], 0)
             self.assertGreaterEqual(len(setup["pill"]["keys"]), 2)
             first_overflow = setup["pill"]["keys"][0]
@@ -1139,6 +1143,7 @@ class TestHudScopeHoverAndKeyboardBrowser(unittest.TestCase):
                     window.hudScopeLoop();
                     return {
                         hover: window.HUD_HOVER,
+                        nextKeys: window.HUD_OVERFLOW_PILL ? window.HUD_OVERFLOW_PILL.keys.slice() : null,
                         drawerDisplay: window.getComputedStyle(document.getElementById("drawer")).display
                     };
                 }""",
@@ -1147,6 +1152,43 @@ class TestHudScopeHoverAndKeyboardBrowser(unittest.TestCase):
             self.assertEqual(click2["hover"], click1["nextKeys"][0])
             self.assertNotEqual(click2["hover"], click1["hover"])
             self.assertEqual(click2["drawerDisplay"], "none")
+            self.assertIsNotNone(click2["nextKeys"])
+
+            # Near-miss tap 1 CSS px above visual pill still cycles overflow contacts without opening #drawer
+            click_above = page.evaluate(
+                """(pt) => {
+                    var sc = document.getElementById("hudScopeC");
+                    sc.dispatchEvent(new MouseEvent("click", { clientX: pt.x, clientY: pt.y, bubbles: true }));
+                    window.hudScopeLoop();
+                    return {
+                        hover: window.HUD_HOVER,
+                        nextKeys: window.HUD_OVERFLOW_PILL ? window.HUD_OVERFLOW_PILL.keys.slice() : null,
+                        drawerDisplay: window.getComputedStyle(document.getElementById("drawer")).display
+                    };
+                }""",
+                {"x": setup["cssX"], "y": setup["aboveY"]},
+            )
+            self.assertEqual(click_above["hover"], click2["nextKeys"][0])
+            self.assertNotEqual(click_above["hover"], click2["hover"])
+            self.assertEqual(click_above["drawerDisplay"], "none")
+            self.assertIsNotNone(click_above["nextKeys"])
+
+            # Near-miss tap 2 CSS px below visual pill still cycles overflow contacts without opening #drawer
+            click_below = page.evaluate(
+                """(pt) => {
+                    var sc = document.getElementById("hudScopeC");
+                    sc.dispatchEvent(new MouseEvent("click", { clientX: pt.x, clientY: pt.y, bubbles: true }));
+                    window.hudScopeLoop();
+                    return {
+                        hover: window.HUD_HOVER,
+                        drawerDisplay: window.getComputedStyle(document.getElementById("drawer")).display
+                    };
+                }""",
+                {"x": setup["cssX"], "y": setup["belowY"]},
+            )
+            self.assertEqual(click_below["hover"], click_above["nextKeys"][0])
+            self.assertNotEqual(click_below["hover"], click_above["hover"])
+            self.assertEqual(click_below["drawerDisplay"], "none")
 
             # Dropping watched count to <= maxLbl clears HUD_OVERFLOW_PILL to null
             cleared = page.evaluate(
@@ -1172,7 +1214,7 @@ class TestHudScopeHoverAndKeyboardBrowser(unittest.TestCase):
             )
             self.assertIsNone(cleared["pill"])
             # Previously hovered LOCK_03/LOCK_04 vanished or LOCK_02 stayed; if it vanished it was pruned
-            if click2["hover"] not in ("w:aa:bb:cc:99:00:01", "w:aa:bb:cc:99:00:02"):
+            if click_below["hover"] not in ("w:aa:bb:cc:99:00:01", "w:aa:bb:cc:99:00:02"):
                 self.assertIsNone(cleared["hover"])
             self.assertEqual(errors, [], f"Unexpected browser errors: {errors}")
         finally:
