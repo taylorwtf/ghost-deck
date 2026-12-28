@@ -318,21 +318,31 @@ def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> Optional[str]:
     if os.path.islink(p_str):
         return f"UNSAFE_SYMLINK:{p_str}"
     parent = os.path.dirname(os.path.abspath(p_str))
-    if parent:
-        os.makedirs(parent, exist_ok=True)
-    fd, tmp_path = tempfile.mkstemp(prefix=".audit_tmp_", dir=parent)
+    fd: Optional[int] = None
+    tmp_path: Optional[str] = None
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        fd, tmp_path = tempfile.mkstemp(prefix=".audit_tmp_", dir=parent)
+        fh = os.fdopen(fd, "w", encoding="utf-8")
+        fd = None
+        with fh:
             json.dump(payload, fh, indent=2, sort_keys=True)
             fh.write("\n")
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp_path, p_str)
     except OSError as exc:
-        try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
         return f"WRITE_ERROR:{exc.errno}:{p_str}"
     return None
 

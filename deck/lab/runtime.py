@@ -453,6 +453,7 @@ def write_json_atomic(
             indent=indent,
             sort_keys=sort_keys,
             separators=separators,
+            allow_nan=False,
         )
         + "\n"
     )
@@ -685,7 +686,13 @@ class RotatingJsonlWriter:
             os.makedirs(parent, exist_ok=True)
 
         line = (
-            json.dumps(record, separators=(",", ":"), sort_keys=True) + "\n"
+            json.dumps(
+                record,
+                separators=(",", ":"),
+                sort_keys=True,
+                allow_nan=False,
+            )
+            + "\n"
         ).encode("utf-8")
 
         active_st = self._lstat_no_symlink(self.path)

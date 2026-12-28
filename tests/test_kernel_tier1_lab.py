@@ -896,6 +896,148 @@ class TestAuditProbeAndIsolation(unittest.TestCase):
             )
             self.assertEqual(proc.returncode, 0, f"{script}: {proc.stderr}")
 
+    def test_report_write_error_on_readonly_dir_and_file_parent_emits_stdout_json(self) -> None:
+        cfg_gz, modules, version, pstore = self._create_passing_proc_tree()
+
+        # Case 1: PermissionError during tempfile.mkstemp (works even under UID 0)
+        ro_dir = self.tmpdir / "ro_audit_dir"
+        ro_dir.mkdir()
+        ro_report = ro_dir / "latest_audit.json"
+        with mock.patch.object(
+            audit_probe.tempfile,
+            "mkstemp",
+            side_effect=PermissionError(errno.EACCES, "Permission denied", str(ro_dir)),
+        ):
+            buf = io.StringIO()
+            with mock.patch.dict(os.environ, self.env_on, clear=False):
+                with contextlib.redirect_stdout(buf):
+                    rc = audit_probe.main(
+                        [
+                            "--config-gz",
+                            str(cfg_gz),
+                            "--modules",
+                            str(modules),
+                            "--version",
+                            str(version),
+                            "--pstore-dir",
+                            str(pstore),
+                            "--report-path",
+                            str(ro_report),
+                            "--compact",
+                        ]
+                    )
+        self.assertEqual(rc, 0, buf.getvalue())
+        payload = json.loads(buf.getvalue())
+        self.assertEqual(payload["status"], "PASS")
+        self.assertEqual(
+            payload.get("report_write_error"),
+            f"WRITE_ERROR:{errno.EACCES}:{ro_report}",
+        )
+
+        # Case 2: Actual 0o555 read-only directory when running as non-root
+        if hasattr(os, "geteuid") and os.geteuid() != 0:
+            real_ro_dir = self.tmpdir / "real_ro_audit_dir"
+            real_ro_dir.mkdir()
+            os.chmod(real_ro_dir, 0o555)
+            try:
+                real_ro_report = real_ro_dir / "latest_audit.json"
+                buf_ro = io.StringIO()
+                with mock.patch.dict(os.environ, self.env_on, clear=False):
+                    with contextlib.redirect_stdout(buf_ro):
+                        rc_ro = audit_probe.main(
+                            [
+                                "--config-gz",
+                                str(cfg_gz),
+                                "--modules",
+                                str(modules),
+                                "--version",
+                                str(version),
+                                "--pstore-dir",
+                                str(pstore),
+                                "--report-path",
+                                str(real_ro_report),
+                                "--compact",
+                            ]
+                        )
+            finally:
+                os.chmod(real_ro_dir, 0o700)
+            self.assertEqual(rc_ro, 0, buf_ro.getvalue())
+            payload_ro = json.loads(buf_ro.getvalue())
+            self.assertEqual(payload_ro["status"], "PASS")
+            self.assertEqual(
+                payload_ro.get("report_write_error"),
+                f"WRITE_ERROR:{errno.EACCES}:{real_ro_report}",
+            )
+
+        # Case 3: Regular file blocking report parent directory creation
+        blocking_file = self.tmpdir / "blocking_parent_file"
+        blocking_file.write_text("not a dir\n", encoding="utf-8")
+        blocked_report = blocking_file / "latest_audit.json"
+        buf_blocked = io.StringIO()
+        with mock.patch.dict(os.environ, self.env_on, clear=False):
+            with contextlib.redirect_stdout(buf_blocked):
+                rc_blocked = audit_probe.main(
+                    [
+                        "--config-gz",
+                        str(cfg_gz),
+                        "--modules",
+                        str(modules),
+                        "--version",
+                        str(version),
+                        "--pstore-dir",
+                        str(pstore),
+                        "--report-path",
+                        str(blocked_report),
+                        "--compact",
+                    ]
+                )
+        self.assertEqual(rc_blocked, 0, buf_blocked.getvalue())
+        payload_blocked = json.loads(buf_blocked.getvalue())
+        self.assertEqual(payload_blocked["status"], "PASS")
+        self.assertTrue(
+            str(payload_blocked.get("report_write_error", "")).startswith("WRITE_ERROR:"),
+            payload_blocked,
+        )
+        self.assertTrue(
+            str(payload_blocked.get("report_write_error", "")).endswith(f":{blocked_report}"),
+            payload_blocked,
+        )
+
+    def test_atomic_write_json_closes_fd_and_unlinks_tmp_on_fdopen_failure(self) -> None:
+        out_dir = self.tmpdir / "fdopen_fail_audit"
+        out_dir.mkdir()
+        target = out_dir / "latest_audit.json"
+        created_tmp: list[str] = []
+        closed_fds: list[int] = []
+        real_mkstemp = tempfile.mkstemp
+        real_close = os.close
+
+        def spy_mkstemp(*args: object, **kwargs: object) -> tuple[int, str]:
+            fd, path = real_mkstemp(*args, **kwargs)
+            created_tmp.append(path)
+            return fd, path
+
+        def spy_close(fd: int) -> None:
+            closed_fds.append(fd)
+            real_close(fd)
+
+        with (
+            mock.patch.object(audit_probe.tempfile, "mkstemp", side_effect=spy_mkstemp),
+            mock.patch.object(
+                audit_probe.os,
+                "fdopen",
+                side_effect=OSError(errno.EMFILE, "Too many open files"),
+            ),
+            mock.patch.object(audit_probe.os, "close", side_effect=spy_close),
+        ):
+            err = audit_probe._atomic_write_json(target, {"ok": True})
+
+        self.assertEqual(err, f"WRITE_ERROR:{errno.EMFILE}:{target}")
+        self.assertEqual(len(created_tmp), 1)
+        self.assertEqual(len(closed_fds), 1)
+        self.assertFalse(Path(created_tmp[0]).exists())
+
+
 
 class TestPrimaMonitorProbe(unittest.TestCase):
     def setUp(self) -> None:
@@ -3098,6 +3240,141 @@ class TestPrimaMonitorProbe(unittest.TestCase):
         self.assertTrue(report["wifi_recovered"])
         self.assertEqual(report["con_mode_after"], 0)
         self.assertEqual(ip_calls, [(["ip", "link", "set", "wlan0", "up"], "0")])
+
+    def test_report_write_error_on_readonly_dir_and_file_parent_emits_stdout_json(self) -> None:
+        # Case 1: PermissionError during tempfile.mkstemp (works even under UID 0)
+        ro_dir = self.tmpdir / "ro_prima_dir"
+        ro_dir.mkdir()
+        ro_report = ro_dir / "latest_prima_monitor_probe.json"
+        with mock.patch.object(
+            prima_monitor_probe.tempfile,
+            "mkstemp",
+            side_effect=PermissionError(errno.EACCES, "Permission denied", str(ro_dir)),
+        ):
+            buf = io.StringIO()
+            with mock.patch.dict(os.environ, self.env_on, clear=False):
+                with contextlib.redirect_stdout(buf):
+                    rc = prima_monitor_probe.main(
+                        [
+                            "--con-mode-path",
+                            str(self.con_mode),
+                            "--usb-state-path",
+                            str(self.usb_state),
+                            "--usb-functions-path",
+                            str(self.usb_functions),
+                            "--report-path",
+                            str(ro_report),
+                            "--compact",
+                        ]
+                    )
+        self.assertEqual(rc, 0, buf.getvalue())
+        payload = json.loads(buf.getvalue())
+        self.assertEqual(payload["status"], "STANDBY")
+        self.assertEqual(payload["reason"], kernel_tier1.REASON_DRY_RUN)
+        self.assertEqual(
+            payload.get("report_write_error"),
+            f"WRITE_ERROR:{errno.EACCES}:{ro_report}",
+        )
+
+        # Case 2: Actual 0o555 read-only directory when running as non-root
+        if hasattr(os, "geteuid") and os.geteuid() != 0:
+            real_ro_dir = self.tmpdir / "real_ro_prima_dir"
+            real_ro_dir.mkdir()
+            os.chmod(real_ro_dir, 0o555)
+            try:
+                real_ro_report = real_ro_dir / "latest_prima_monitor_probe.json"
+                buf_ro = io.StringIO()
+                with mock.patch.dict(os.environ, self.env_on, clear=False):
+                    with contextlib.redirect_stdout(buf_ro):
+                        rc_ro = prima_monitor_probe.main(
+                            [
+                                "--con-mode-path",
+                                str(self.con_mode),
+                                "--usb-state-path",
+                                str(self.usb_state),
+                                "--usb-functions-path",
+                                str(self.usb_functions),
+                                "--report-path",
+                                str(real_ro_report),
+                                "--compact",
+                            ]
+                        )
+            finally:
+                os.chmod(real_ro_dir, 0o700)
+            self.assertEqual(rc_ro, 0, buf_ro.getvalue())
+            payload_ro = json.loads(buf_ro.getvalue())
+            self.assertEqual(payload_ro["status"], "STANDBY")
+            self.assertEqual(
+                payload_ro.get("report_write_error"),
+                f"WRITE_ERROR:{errno.EACCES}:{real_ro_report}",
+            )
+
+        # Case 3: Regular file blocking report parent directory creation
+        blocking_file = self.tmpdir / "blocking_prima_parent_file"
+        blocking_file.write_text("not a dir\n", encoding="utf-8")
+        blocked_report = blocking_file / "latest_prima_monitor_probe.json"
+        buf_blocked = io.StringIO()
+        with mock.patch.dict(os.environ, self.env_on, clear=False):
+            with contextlib.redirect_stdout(buf_blocked):
+                rc_blocked = prima_monitor_probe.main(
+                    [
+                        "--con-mode-path",
+                        str(self.con_mode),
+                        "--usb-state-path",
+                        str(self.usb_state),
+                        "--usb-functions-path",
+                        str(self.usb_functions),
+                        "--report-path",
+                        str(blocked_report),
+                        "--compact",
+                    ]
+                )
+        self.assertEqual(rc_blocked, 0, buf_blocked.getvalue())
+        payload_blocked = json.loads(buf_blocked.getvalue())
+        self.assertEqual(payload_blocked["status"], "STANDBY")
+        self.assertTrue(
+            str(payload_blocked.get("report_write_error", "")).startswith("WRITE_ERROR:"),
+            payload_blocked,
+        )
+        self.assertTrue(
+            str(payload_blocked.get("report_write_error", "")).endswith(f":{blocked_report}"),
+            payload_blocked,
+        )
+
+    def test_atomic_write_json_closes_fd_and_unlinks_tmp_on_fdopen_failure(self) -> None:
+        out_dir = self.tmpdir / "fdopen_fail_prima"
+        out_dir.mkdir()
+        target = out_dir / "latest_prima_monitor_probe.json"
+        created_tmp: list[str] = []
+        closed_fds: list[int] = []
+        real_mkstemp = tempfile.mkstemp
+        real_close = os.close
+
+        def spy_mkstemp(*args: object, **kwargs: object) -> tuple[int, str]:
+            fd, path = real_mkstemp(*args, **kwargs)
+            created_tmp.append(path)
+            return fd, path
+
+        def spy_close(fd: int) -> None:
+            closed_fds.append(fd)
+            real_close(fd)
+
+        with (
+            mock.patch.object(prima_monitor_probe.tempfile, "mkstemp", side_effect=spy_mkstemp),
+            mock.patch.object(
+                prima_monitor_probe.os,
+                "fdopen",
+                side_effect=OSError(errno.EMFILE, "Too many open files"),
+            ),
+            mock.patch.object(prima_monitor_probe.os, "close", side_effect=spy_close),
+        ):
+            err = prima_monitor_probe._atomic_write_json(target, {"ok": True})
+
+        self.assertEqual(err, f"WRITE_ERROR:{errno.EMFILE}:{target}")
+        self.assertEqual(len(created_tmp), 1)
+        self.assertEqual(len(closed_fds), 1)
+        self.assertFalse(Path(created_tmp[0]).exists())
+
 
 
 if __name__ == "__main__":
