@@ -148,6 +148,7 @@ REASON_OK = "OK"
 REASON_OPT_IN_REQUIRED = "MONITOR_MODE_OPT_IN_REQUIRED"
 REASON_CON_MODE_UNAVAILABLE = "CON_MODE_UNAVAILABLE"
 REASON_RAW_SOCKET_UNAVAILABLE = "RAW_SOCKET_UNAVAILABLE"
+REASON_STORAGE_WRITE_FAILED = "STORAGE_WRITE_FAILED"
 REASON_WATCHDOG_RESTORED = "WATCHDOG_RESTORED"
 REASON_WATCHDOG_CLEAN = "WATCHDOG_CLEAN"
 REASON_RESTORE_FAILED = "RESTORE_FAILED"
@@ -1545,26 +1546,42 @@ def run_capture(
                                 bssids_seen.add(parsed.bssid)
                             if mode == "frames":
                                 if writer is not None:
-                                    writer.append(parsed.to_dict())
+                                    try:
+                                        writer.append(parsed.to_dict())
+                                    except OSError as exc:
+                                        status = STATUS_STANDBY
+                                        reason = REASON_STORAGE_WRITE_FAILED
+                                        detail = f"{type(exc).__name__}:{exc.errno}"
+                                        break
                                     records_written += 1
                             elif aggregator is not None:
                                 completed_bin = aggregator.add_frame(parsed)
                                 if completed_bin is not None and writer is not None:
-                                    writer.append(completed_bin)
+                                    try:
+                                        writer.append(completed_bin)
+                                    except OSError as exc:
+                                        status = STATUS_STANDBY
+                                        reason = REASON_STORAGE_WRITE_FAILED
+                                        detail = f"{type(exc).__name__}:{exc.errno}"
+                                        break
                                     records_written += 1
                     except OSError as exc:
                         status = STATUS_STANDBY
                         reason = REASON_RAW_SOCKET_UNAVAILABLE
                         detail = f"{type(exc).__name__}:{exc.errno}"
                     finally:
-                        try:
-                            if aggregator is not None:
-                                final_bin = aggregator.flush()
-                                if final_bin is not None and writer is not None:
+                        source.close()
+                        if aggregator is not None:
+                            final_bin = aggregator.flush()
+                            if final_bin is not None and writer is not None:
+                                try:
                                     writer.append(final_bin)
                                     records_written += 1
-                        finally:
-                            source.close()
+                                except OSError as exc:
+                                    if status == STATUS_LIVE:
+                                        status = STATUS_STANDBY
+                                        reason = REASON_STORAGE_WRITE_FAILED
+                                        detail = f"{type(exc).__name__}:{exc.errno}"
         finally:
             restore_info = controller.restore()
             if install_signals:
@@ -1607,7 +1624,16 @@ def run_capture(
             "restore": restore_info,
         }
         if writer is not None:
-            writer.append(summary)
+            try:
+                writer.append(summary)
+            except OSError as exc:
+                if status == STATUS_LIVE:
+                    status = STATUS_STANDBY
+                    reason = REASON_STORAGE_WRITE_FAILED
+                    detail = f"{type(exc).__name__}:{exc.errno}"
+                    summary["status"] = status
+                    summary["reason"] = reason
+                    summary["detail"] = detail
         return summary
     finally:
         lock.release()
