@@ -1511,12 +1511,15 @@ def compute_perturbation_vectors(
             obs_had_valid = True
             key = bssid.strip().lower()
             series_by_bssid[key].append(rssi)
-            latest_by_bssid[key] = dict(item)
-            last_seen_idx_by_bssid[key] = live_frame_idx
+            prev_ts = last_seen_ts_by_bssid.get(key)
             if obs_ts is not None:
-                prev_ts = last_seen_ts_by_bssid.get(key)
                 if prev_ts is None or obs_ts >= prev_ts:
+                    latest_by_bssid[key] = dict(item)
+                    last_seen_idx_by_bssid[key] = live_frame_idx
                     last_seen_ts_by_bssid[key] = obs_ts
+            elif prev_ts is None:
+                latest_by_bssid[key] = dict(item)
+                last_seen_idx_by_bssid[key] = live_frame_idx
         if obs_had_valid:
             latest_live_idx = live_frame_idx
             if obs_ts is not None and (latest_live_ts is None or obs_ts >= latest_live_ts):
@@ -1567,9 +1570,13 @@ def compute_perturbation_vectors(
         )
         weight = compute_link_weight(band, ch_width)
 
-        if isinstance(base_rec, Mapping) and _coerce_float(base_rec.get("mean_rssi_dbm")) is not None:
-            base_mean = float(base_rec["mean_rssi_dbm"])
-            base_var = max(float(base_rec.get("baseline_var", 0.0)), float(min_var_floor))
+        base_mean = _coerce_float(base_rec.get("mean_rssi_dbm")) if isinstance(base_rec, Mapping) else None
+        if base_mean is not None:
+            raw_base_var = _coerce_float(base_rec.get("baseline_var"))
+            if raw_base_var is not None and raw_base_var >= 0.0:
+                base_var = max(raw_base_var, float(min_var_floor))
+            else:
+                base_var = float(min_var_floor)
             base_std = max(math.sqrt(base_var), float(min_std_floor))
             delta_rssi = rssi - base_mean
             excess_var_ratio = max(0.0, effective_var - base_var) / base_var

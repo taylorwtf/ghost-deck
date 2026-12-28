@@ -689,11 +689,7 @@ class AutoOpticalBackend(BaseOpticalBackend):
             b_sample = self.bridge.read_sample(now=ts_now)
             if b_sample.status == STATUS_LIVE:
                 return b_sample
-            bridge_lost = b_sample.reason in (
-                REASON_BRIDGE_MISSING,
-                REASON_BRIDGE_STALE,
-            )
-            if bridge_lost and self._cooldown_expired(ts_now):
+            if self._cooldown_expired(ts_now):
                 self._latched_to_bridge = False
                 v_sample = self.v4l2.read_sample(now=ts_now)
                 if v_sample.status == STATUS_LIVE:
