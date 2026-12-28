@@ -305,7 +305,7 @@ def execute_probe(
                     overall_status = STATUS_FAIL
                     overall_reason = FAIL_ARTIFACT_VALIDATION
                 elif fb_res["status"] != STATUS_OK:
-                    overall_status = STATUS_STANDBY
+                    overall_status = fb_res["status"]
                     overall_reason = fb_res["reason"]
                 elif parity_res["status"] == STATUS_STANDBY:
                     overall_status = STATUS_STANDBY
