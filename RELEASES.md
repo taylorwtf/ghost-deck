@@ -1,3 +1,14 @@
+## 2026.12.28.1 (2026-12-28 06:44 MST)
+- #1135 Enforce reset boundaries for vector-less standby records in rf_room_map 
+- #1132 Restrict RTL-SDR adapter to active mode captures 
+- #1131 Validate finite RF sample timestamps in parser and scorer 
+- #1129 Use indexed queries in contact and meta APIs 
+- #1128 Reset WebSocket drop counter and add bounded poll-to-WebSocket recovery 
+- #1127 Pre-bucket /api/heat in SQLite with node-scoped join and ?node_id= filter 
+
+## 2026.12.27.2 (2026-12-27 11:13 MST)
+- #1046 fix(chronometer): preserve monotonic anchor and reject stepped repolls in LanNtpServer 
+
 ## 2026.12.27.1 (2026-12-27 10:16 MST)
 - #1124 Make WI-FI, LTE, and ALERTS renderers respect Time Machine replay 
 - #1122 Adaptive text-measured HUD scope callouts with stem-aware placement 
