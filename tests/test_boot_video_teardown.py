@@ -166,7 +166,26 @@ class TestBootVideoTeardownBrowser(unittest.TestCase):
 
         page.goto(self.base_url, wait_until="domcontentloaded")
         page.wait_for_selector("#bootVid", state="attached", timeout=5000)
-        page.evaluate("window.__bootVidRef = document.getElementById('bootVid');")
+        page.evaluate(
+            """() => {
+                window.__bootVidRef = document.getElementById('bootVid');
+                window.__morphSnapshot = null;
+                var bz = document.getElementById('bootz');
+                if (!bz) return;
+                var capture = function() {
+                    if (!window.__morphSnapshot && bz.classList && bz.classList.contains('morph')) {
+                        var bv = window.__bootVidRef;
+                        window.__morphSnapshot = {
+                            paused: bv ? bv.paused : null,
+                            pauseCalls: window.__vidEvents ? window.__vidEvents.pause : 0
+                        };
+                    }
+                };
+                capture();
+                var mo = new MutationObserver(capture);
+                mo.observe(bz, { attributes: true, attributeFilter: ['class'] });
+            }"""
+        )
         page.wait_for_function(
             "() => { var bv = window.__bootVidRef; return !!bv && bv.readyState >= 2 && !bv.paused; }",
             timeout=5000,
@@ -201,9 +220,16 @@ class TestBootVideoTeardownBrowser(unittest.TestCase):
         self.assertEqual(modes["img"], "normal")
 
     def _assert_morph_and_post_removal_teardown(self, page, errors):
-        page.wait_for_selector("#bootz.morph", timeout=6000)
+        page.wait_for_function(
+            "() => !!window.__morphSnapshot || !!document.querySelector('#bootz.morph')",
+            polling=50,
+            timeout=6000,
+        )
         during_morph = page.evaluate(
             """() => {
+                if (window.__morphSnapshot) {
+                    return window.__morphSnapshot;
+                }
                 var bv = window.__bootVidRef;
                 return {
                     paused: bv.paused,
