@@ -4200,7 +4200,7 @@ function hudScopeLoop(){if(VIEW!=="hud"||document.hidden){HUD_LAST_TS=0;HUD_RIDG
   }
  }
  // Overflow pill in upper-right plot margin when watched targets exceed placed callout boxes
- var pillTxt="",pillW=0,pillH=15,pillY=9,pillX=pR;
+ var pillTxt="",pillW=0,pillH=24,pillY=1,pillX=pR;
  if(overflowWatchedCount>0){
   pillTxt="+"+overflowWatchedCount+" LOCK";
   x.font="700 9px 'JetBrains Mono',monospace";
@@ -4222,7 +4222,7 @@ function hudScopeLoop(){if(VIEW!=="hud"||document.hidden){HUD_LAST_TS=0;HUD_RIDG
  if(overflowWatchedCount>0){
   x.fillStyle="#e21b79";x.fillRect(pillX,pillY,pillW,pillH);
   x.strokeStyle="#ffffff";x.lineWidth=1;x.strokeRect(pillX+0.5,pillY+0.5,pillW-1,pillH-1);
-  x.fillStyle="#ffffff";x.font="700 9px 'JetBrains Mono',monospace";x.fillText(pillTxt,pillX+6,pillY+10,Math.max(1,pillW-12));
+  x.fillStyle="#ffffff";x.font="700 9px 'JetBrains Mono',monospace";x.fillText(pillTxt,pillX+6,pillY+15,Math.max(1,pillW-12));
  }
  // Compact live frequency-locked waterfall ribbon below 2.5D terrain
  var wx=HUD_WF.getContext("2d");
@@ -4361,11 +4361,19 @@ function hudScopeLoop(){if(VIEW!=="hud"||document.hidden){HUD_LAST_TS=0;HUD_RIDG
   if(!ev||typeof HUD_OVERFLOW_PILL==="undefined"||!HUD_OVERFLOW_PILL||!HUD_OVERFLOW_PILL.keys||!HUD_OVERFLOW_PILL.keys.length)return false;
   var r=sc.getBoundingClientRect();
   if(!r||!(r.width>0)||!(r.height>0))return false;
+  var cssX=ev.clientX-r.left,cssY=ev.clientY-r.top;
   var logW=HUD_SCOPE_PLOT.W||1818,logH=HUD_SCOPE_PLOT.H||404;
-  var mx=(ev.clientX-r.left)*(logW/r.width);
-  var my=(ev.clientY-r.top)*(logH/r.height);
+  var scaleX=r.width/logW,scaleY=r.height/logH;
+  var baseNear=(typeof HUD_SCOPE_PLOT.baseNear==="number")?HUD_SCOPE_PLOT.baseNear:304;
+  var peakH=(typeof HUD_SCOPE_PLOT.peakH==="number")?HUD_SCOPE_PLOT.peakH:236;
+  var topLaneY=Math.max(30,Math.min(34,(baseNear-peakH)-34));
   var p=HUD_OVERFLOW_PILL;
-  return mx>=p.x&&mx<=p.x+p.w&&my>=p.y&&my<=p.y+p.h;
+  var left=Math.max(0,p.x*scaleX-4);
+  var right=Math.min(r.width,(p.x+p.w)*scaleX+6);
+  var top=Math.max(0,p.y*scaleY-4);
+  var maxBottom=Math.min(r.height,topLaneY*scaleY);
+  var bottom=Math.min(maxBottom,Math.max(top+24,(p.y+p.h)*scaleY+4));
+  return cssX>=left&&cssX<=right&&cssY>=top&&cssY<=bottom;
  }
  function nextOverflowWatchedKey(){
   if(typeof HUD_OVERFLOW_PILL==="undefined"||!HUD_OVERFLOW_PILL||!HUD_OVERFLOW_PILL.keys||!HUD_OVERFLOW_PILL.keys.length)return null;
