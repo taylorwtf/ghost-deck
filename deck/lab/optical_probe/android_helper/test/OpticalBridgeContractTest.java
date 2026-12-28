@@ -33,6 +33,14 @@ public final class OpticalBridgeContractTest {
             writer.writeStandby(ts, "STANDBY_CAMERA_BUSY", "0");
             return;
         }
+        if ("standby_permission_denied".equals(mode)) {
+            writer.writeStandby(ts, "STANDBY_PERMISSION_DENIED", "0");
+            return;
+        }
+        if ("standby_no_camera".equals(mode)) {
+            writer.writeStandby(ts, "STANDBY_NO_CAMERA", null);
+            return;
+        }
 
         // Simulate a 320x240 YUV_420_888 Y plane with 352-byte rowStride padding (MSM8953-like).
         final int w = 320;
@@ -119,9 +127,70 @@ public final class OpticalBridgeContractTest {
             //noinspection ResultOfMethodCallIgnored
             tmpDir.delete();
         }
+
+        // 4. Capped exponential backoff progression (5000 -> 10000 -> 15000 ms), cap < 30s, reset
+        runBackoffSelfTests();
+    }
+
+    private static void runBackoffSelfTests() {
+        final long bridgeStaleThresholdMs = 30000L;
+        ReconnectBackoff backoff = new ReconnectBackoff();
+        assertLongEq(5000L, backoff.getInitialDelayMs(), "initial backoff constant");
+        assertLongEq(15000L, backoff.getMaxDelayMs(), "max backoff constant");
+        if (backoff.getMaxDelayMs() >= bridgeStaleThresholdMs) {
+            throw new AssertionError(
+                    "Backoff cap must remain strictly below 30s bridge stale threshold: "
+                            + backoff.getMaxDelayMs());
+        }
+
+        // Progression: 5000 -> 10000 -> 15000 -> 15000 -> 15000
+        assertLongEq(5000L, backoff.currentDelayMs(), "initial peek before first retry");
+        assertLongEq(5000L, backoff.nextDelayMs(), "retry 1 delay");
+        assertLongEq(10000L, backoff.nextDelayMs(), "retry 2 delay");
+        assertLongEq(15000L, backoff.nextDelayMs(), "retry 3 delay (capped)");
+        assertLongEq(15000L, backoff.nextDelayMs(), "retry 4 delay (stays capped)");
+        assertLongEq(15000L, backoff.nextDelayMs(), "retry 5 delay (stays capped)");
+
+        // Reset restores initial delay and repeats progression cleanly
+        backoff.reset();
+        assertLongEq(5000L, backoff.currentDelayMs(), "peek after reset");
+        assertLongEq(5000L, backoff.nextDelayMs(), "retry 1 after reset");
+        assertLongEq(10000L, backoff.nextDelayMs(), "retry 2 after reset");
+        assertLongEq(15000L, backoff.nextDelayMs(), "retry 3 after reset");
+
+        // Second reset (e.g., after LIVE frame write) resets from capped state
+        backoff.reset();
+        assertLongEq(5000L, backoff.nextDelayMs(), "retry 1 after second reset");
+
+        // Invalid bounds are rejected
+        boolean rejectedZero = false;
+        try {
+            new ReconnectBackoff(0L, 15000L);
+        } catch (IllegalArgumentException expected) {
+            rejectedZero = true;
+        }
+        if (!rejectedZero) {
+            throw new AssertionError("Expected IllegalArgumentException for non-positive initialDelayMs");
+        }
+
+        boolean rejectedCap = false;
+        try {
+            new ReconnectBackoff(10000L, 5000L);
+        } catch (IllegalArgumentException expected) {
+            rejectedCap = true;
+        }
+        if (!rejectedCap) {
+            throw new AssertionError("Expected IllegalArgumentException when maxDelayMs < initialDelayMs");
+        }
     }
 
     private static void assertEq(int expected, int actual, String msg) {
+        if (expected != actual) {
+            throw new AssertionError(msg + ": expected=" + expected + " actual=" + actual);
+        }
+    }
+
+    private static void assertLongEq(long expected, long actual, String msg) {
         if (expected != actual) {
             throw new AssertionError(msg + ": expected=" + expected + " actual=" + actual);
         }
