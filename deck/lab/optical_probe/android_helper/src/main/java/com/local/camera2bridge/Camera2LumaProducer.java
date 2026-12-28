@@ -40,12 +40,14 @@ public final class Camera2LumaProducer {
     private static final String TAG = "Camera2LumaProducer";
     public static final long DEFAULT_INTERVAL_MS = 1000L;
     private static final long MIN_INTERVAL_MS = 250L;
-    private static final long RECONNECT_DELAY_MS = 5000L;
+    public static final long INITIAL_RECONNECT_DELAY_MS = ReconnectBackoff.INITIAL_DELAY_MS;
+    public static final long MAX_RECONNECT_DELAY_MS = ReconnectBackoff.MAX_DELAY_MS;
 
     private final Context context;
     private final OpticalFrameWriter writer;
     private final String requestedCameraId;
     private final long intervalMs;
+    private final ReconnectBackoff reconnectBackoff = new ReconnectBackoff();
 
     private HandlerThread workerThread;
     private Handler workerHandler;
@@ -95,6 +97,7 @@ public final class Camera2LumaProducer {
         }
         running = true;
         lastWriteElapsedMs = 0L;
+        reconnectBackoff.reset();
         workerThread = new HandlerThread("Camera2LumaWorker");
         workerThread.start();
         workerHandler = new Handler(workerThread.getLooper());
@@ -112,6 +115,8 @@ public final class Camera2LumaProducer {
         }
         running = false;
         if (workerHandler != null) {
+            workerHandler.removeCallbacks(reconnectRunnable);
+            workerHandler.removeCallbacks(captureTickRunnable);
             workerHandler.removeCallbacksAndMessages(null);
             workerHandler.post(new Runnable() {
                 @Override
@@ -141,12 +146,14 @@ public final class Camera2LumaProducer {
                         != PackageManager.PERMISSION_GRANTED) {
             Log.w(TAG, "CAMERA permission not granted; reporting STANDBY_PERMISSION_DENIED");
             emitStandby("STANDBY_PERMISSION_DENIED", requestedCameraId);
+            scheduleReconnect();
             return;
         }
 
         CameraManager manager = (CameraManager) context.getSystemService(Context.CAMERA_SERVICE);
         if (manager == null) {
             emitStandby("STANDBY_NO_CAMERA", requestedCameraId);
+            scheduleReconnect();
             return;
         }
 
@@ -155,6 +162,7 @@ public final class Camera2LumaProducer {
             if (camId == null) {
                 Log.w(TAG, "No Camera2 device available");
                 emitStandby("STANDBY_NO_CAMERA", requestedCameraId);
+                scheduleReconnect();
                 return;
             }
             activeCameraId = camId;
@@ -177,13 +185,17 @@ public final class Camera2LumaProducer {
         } catch (SecurityException se) {
             Log.e(TAG, "Camera permission denied", se);
             emitStandby("STANDBY_PERMISSION_DENIED", activeCameraId);
+            closeCameraResources();
+            scheduleReconnect();
         } catch (CameraAccessException cae) {
             Log.e(TAG, "CameraAccessException opening camera", cae);
             emitStandby("STANDBY_CAMERA_BUSY", activeCameraId);
+            closeCameraResources();
             scheduleReconnect();
         } catch (RuntimeException re) {
             Log.e(TAG, "Unexpected error opening camera", re);
             emitStandby("STANDBY_CAMERA_ERROR", activeCameraId);
+            closeCameraResources();
             scheduleReconnect();
         }
     }
@@ -248,6 +260,7 @@ public final class Camera2LumaProducer {
                         return;
                     }
                     cameraDevice = camera;
+                    reconnectBackoff.reset();
                     createCaptureSession(camera);
                 }
 
@@ -388,6 +401,7 @@ public final class Camera2LumaProducer {
                                 LumaDownsampler.GRID_HEIGHT,
                                 lumaGrid);
                         lastWriteElapsedMs = nowElapsed;
+                        reconnectBackoff.reset();
                     } catch (IOException ioe) {
                         Log.e(TAG, "Failed writing optical_frame.json", ioe);
                     } catch (RuntimeException re) {
@@ -401,6 +415,9 @@ public final class Camera2LumaProducer {
             };
 
     private void emitStandby(String reason, String camId) {
+        if (!running) {
+            return;
+        }
         try {
             double tsSec = System.currentTimeMillis() / 1000.0;
             writer.writeStandby(tsSec, reason, camId);
@@ -410,9 +427,11 @@ public final class Camera2LumaProducer {
     }
 
     private void scheduleReconnect() {
-        if (running && workerHandler != null) {
-            workerHandler.removeCallbacks(reconnectRunnable);
-            workerHandler.postDelayed(reconnectRunnable, RECONNECT_DELAY_MS);
+        Handler handler = workerHandler;
+        if (running && handler != null) {
+            long delayMs = reconnectBackoff.nextDelayMs();
+            handler.removeCallbacks(reconnectRunnable);
+            handler.postDelayed(reconnectRunnable, delayMs);
         }
     }
 

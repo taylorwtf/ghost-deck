@@ -1908,6 +1908,194 @@ function renderActiveView() {{ if (VIEW === "hud" && DIRTY.hud) {{ DIRTY.hud = f
         self.assertTrue(res["cachedPriority"]["sub"].startswith("CACHED "))
         self.assertEqual(res["cachedPriority"]["light"], "")
 
+    def test_sync_live_link_chrome_staleness_boundary_and_heartbeat_recovery(self):
+        html = _read_index_html()
+        ago_block = _extract_js_block(html, "function fmtDur(", "var TSChart=(function(){")
+        norm_block = _extract_js_block(html, "function bandOf(", "var TM_HISTS=null;")
+        tm_block = _extract_js_block(html, "var TM_HISTS=null;", "var DIRTY={hud:true")
+        render_block = _extract_js_block(html, "function renderHud(){", "function shortSt(")
+        rtone_block = _extract_js_block(html, "var RTONE={", "function sfx(kind){")
+        alert_sound_block = _extract_js_block(html, "function alertSound(alerts){", "function openDrawer(")
+        script = f"""
+var FIXED_NOW_MS = 1766000000000;
+Date.now = function() {{ return FIXED_NOW_MS; }};
+var NOW = FIXED_NOW_MS;
+var t0 = 0;
+var VIEW = "hud";
+var DIRTY = {{ hud: true, wifi: true, lte: true, alr: true, fx: true }};
+var IS_CACHED = false, CACHE_TS = 0, lastMsg = FIXED_NOW_MS, ws = {{ readyState: 1 }};
+var HISTS = {{}}, HISTS_REV = 0, HIST = null, hist = [], seen = {{}}, OCC = {{}}, PRES = 0, INS = null, WATCH = {{}};
+var ALKNOWN = {{}}, SND = true;
+var document = {{ hidden: false }};
+var lastRibbon = null, ribbonCalls = 0, chirpCalls = 0, renderHudCalls = 0;
+var window = {{ _opPulse: function() {{}} }};
+var domNodes = {{}};
+var allowNullChrome = false;
+function $(id) {{
+  if (allowNullChrome && (id === "light" || id === "sub")) return null;
+  if (!domNodes[id]) {{
+    domNodes[id] = {{ id: id, style: {{}}, textContent: "", value: 0, className: "", setAttribute: function() {{}} }};
+  }}
+  return domNodes[id];
+}}
+function fetch() {{ return Promise.resolve({{ ok: true, json: function() {{ return Promise.resolve({{}}); }} }}); }}
+function shortSt(x) {{ return String(x || "-"); }}
+function updateHudRibbon(items) {{ ribbonCalls++; lastRibbon = items; }}
+function renderFoot() {{}}
+function reconcileCb() {{}}
+function occStrip() {{}}
+function reconcileAlrBox() {{}}
+function updateHudPTiles() {{}}
+function spark() {{}}
+function timeline() {{}}
+function updateHudScope() {{}}
+function chirp() {{ chirpCalls++; }}
+function sfx() {{}}
+function renderActiveView() {{ if (VIEW === "hud" && DIRTY.hud) {{ DIRTY.hud = false; renderHudCalls++; renderHud(); }} }}
+{ago_block}
+{norm_block}
+{tm_block}
+{render_block}
+{rtone_block}
+{alert_sound_block}
+(function() {{
+  var nowS = FIXED_NOW_MS / 1000;
+  function linkTile() {{
+    if (!lastRibbon) return null;
+    for (var i = 0; i < lastRibbon.length; i++) {{
+      if (lastRibbon[i][0] === "LINK") return lastRibbon[i];
+    }}
+    return null;
+  }}
+
+  M = {{
+    state: {{ lte: "LIVE", wifi: "SCANNING", wifi_networks: 1, lte_diag_bytes: 2048, lte_cells: [] }},
+    wifi: [{{ bssid: "aa:bb:cc:00:00:01", ssid: "LAB_AP", mhz: 2437, chan: 6, rssi: -52, first: nowS - 60, last: nowS - 2 }}],
+    watchdog: {{ alerts: [] }},
+    phy: {{ last_rssi: -68, vals: [-68] }},
+    ring: [],
+    ha_ts: nowS - 5
+  }};
+
+  // 1. Unified 20s staleness boundary: staleSec === 20 is LIVE across #sub, #light, and ribbon LINK tile
+  lastMsg = FIXED_NOW_MS - 20000;
+  render();
+  var at20s = {{ sub: $("sub").textContent, light: $("light").className, link: linkTile() }};
+
+  // 2. staleSec === 25 is DOWN across #sub, #light, and ribbon LINK tile
+  lastMsg = FIXED_NOW_MS - 25000;
+  render();
+  var at25s = {{ sub: $("sub").textContent, light: $("light").className, link: linkTile() }};
+
+  // 3. Heartbeat recovery via syncLiveLinkChrome() clears LINK DOWN without hist/DIRTY/renderHud side effects
+  DIRTY.hud = DIRTY.wifi = DIRTY.lte = DIRTY.alr = DIRTY.fx = false;
+  var histBefore = hist.length;
+  var renderHudBefore = renderHudCalls;
+  var chirpBefore = chirpCalls;
+  lastMsg = FIXED_NOW_MS;
+  syncLiveLinkChrome();
+  var afterRecoverContacts = {{
+    sub: $("sub").textContent,
+    light: $("light").className,
+    link: linkTile(),
+    histDelta: hist.length - histBefore,
+    dirtyAny: !!(DIRTY.hud || DIRTY.wifi || DIRTY.lte || DIRTY.alr || DIRTY.fx),
+    renderHudDelta: renderHudCalls - renderHudBefore,
+    chirpDelta: chirpCalls - chirpBefore
+  }};
+
+  // 4. Recovery with active live alert sets ALERT ACTIVE + alert light + WS LIVE
+  M.watchdog.alerts = [{{ ts: new Date((nowS - 10) * 1000).toISOString(), rule: "EVIL_TWIN", sev: "HIGH" }}];
+  syncLiveLinkChrome();
+  var afterRecoverAlert = {{ sub: $("sub").textContent, light: $("light").className, link: linkTile() }};
+
+  // 5. Recovery with no alerts and no contacts sets MONITORING + clear light + WS LIVE
+  M.watchdog.alerts = [];
+  M.wifi = [];
+  syncLiveLinkChrome();
+  var afterRecoverQuiet = {{ sub: $("sub").textContent, light: $("light").className, link: linkTile() }};
+
+  // 6. IS_CACHED keeps CACHED ... SYNC and WS DOWN even if lastMsg is recent
+  IS_CACHED = true;
+  CACHE_TS = FIXED_NOW_MS - 12000;
+  lastMsg = FIXED_NOW_MS;
+  syncLiveLinkChrome();
+  var whileCached = {{
+    sub: $("sub").textContent,
+    light: $("light").className,
+    link: linkTile(),
+    isCached: IS_CACHED
+  }};
+  IS_CACHED = false;
+
+  // 7. Guards: document.hidden, !M, and null #light/#sub do not throw or mutate
+  var ribbonBeforeGuards = ribbonCalls;
+  document.hidden = true;
+  syncLiveLinkChrome();
+  var afterHidden = ribbonCalls - ribbonBeforeGuards;
+  document.hidden = false;
+
+  var savedM = M;
+  M = null;
+  syncLiveLinkChrome();
+  var afterNullM = ribbonCalls - ribbonBeforeGuards;
+  M = savedM;
+
+  allowNullChrome = true;
+  syncLiveLinkChrome();
+  var afterNullDom = ribbonCalls - ribbonBeforeGuards;
+  allowNullChrome = false;
+
+  console.log(JSON.stringify({{
+    at20s: at20s,
+    at25s: at25s,
+    afterRecoverContacts: afterRecoverContacts,
+    afterRecoverAlert: afterRecoverAlert,
+    afterRecoverQuiet: afterRecoverQuiet,
+    whileCached: whileCached,
+    afterHidden: afterHidden,
+    afterNullM: afterNullM,
+    afterNullDom: afterNullDom
+  }}));
+}})();
+"""
+        res = _run_node(script)
+
+        self.assertTrue(res["at20s"]["sub"].startswith("CONTACTS LIVE"))
+        self.assertEqual(res["at20s"]["light"], "")
+        self.assertEqual(res["at20s"]["link"][1], "WS LIVE")
+
+        self.assertTrue(res["at25s"]["sub"].startswith("LINK DOWN"))
+        self.assertEqual(res["at25s"]["light"], "alert")
+        self.assertEqual(res["at25s"]["link"][1], "WS DOWN")
+
+        rec = res["afterRecoverContacts"]
+        self.assertTrue(rec["sub"].startswith("CONTACTS LIVE"))
+        self.assertEqual(rec["light"], "")
+        self.assertEqual(rec["link"][1], "WS LIVE")
+        self.assertEqual(rec["histDelta"], 0)
+        self.assertFalse(rec["dirtyAny"])
+        self.assertEqual(rec["renderHudDelta"], 0)
+        self.assertEqual(rec["chirpDelta"], 0)
+
+        self.assertTrue(res["afterRecoverAlert"]["sub"].startswith("ALERT ACTIVE"))
+        self.assertEqual(res["afterRecoverAlert"]["light"], "alert")
+        self.assertEqual(res["afterRecoverAlert"]["link"][1], "WS LIVE")
+
+        self.assertTrue(res["afterRecoverQuiet"]["sub"].startswith("MONITORING"))
+        self.assertEqual(res["afterRecoverQuiet"]["light"], "")
+        self.assertEqual(res["afterRecoverQuiet"]["link"][1], "WS LIVE")
+
+        self.assertTrue(res["whileCached"]["sub"].startswith("CACHED "))
+        self.assertIn("SYNC", res["whileCached"]["sub"])
+        self.assertEqual(res["whileCached"]["light"], "")
+        self.assertEqual(res["whileCached"]["link"][1], "WS DOWN")
+        self.assertTrue(res["whileCached"]["isCached"])
+
+        self.assertEqual(res["afterHidden"], 0)
+        self.assertEqual(res["afterNullM"], 0)
+        self.assertEqual(res["afterNullDom"], 1)
+
     def test_render_wifi_replay_projection_and_live_mode(self):
         html = _read_index_html()
         ago_block = _extract_js_block(html, "function fmtDur(", "var TSChart=(function(){")

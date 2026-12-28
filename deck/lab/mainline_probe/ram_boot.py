@@ -189,14 +189,19 @@ def load_expected_sha256_from_manifest(
         line = raw_line.strip()
         if not line or line.startswith("#"):
             continue
-        parts = line.split()
+        parts = line.split(None, 1)
         if len(parts) != 2:
             continue
         digest, fname = parts[0], parts[1].lstrip("*")
         if fname.startswith("./"):
             fname = fname[2:]
-        if os.path.basename(fname) == target_base and _SHA256_RE.match(digest):
-            matches.append(digest.lower())
+        if os.path.basename(fname) != target_base:
+            continue
+        if not _SHA256_RE.match(digest):
+            raise ValueError(
+                f"Malformed SHA-256 digest for {target_base} in {mpath}: {digest!r}"
+            )
+        matches.append(digest.lower())
 
     if len(matches) == 0:
         return None
@@ -360,11 +365,28 @@ def detect_fastboot_devices(
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         return {
-            "status": STATUS_STANDBY,
-            "reason": STANDBY_NO_DEVICE,
+            "status": STATUS_FAIL,
+            "reason": FAIL_FASTBOOT_ERROR,
             "fastboot_bin": resolved_bin,
             "devices": [],
             "detail": f"fastboot devices check failed: {exc}",
+        }
+
+    if proc.returncode != 0:
+        stdout_text = (proc.stdout or "").strip()
+        stderr_text = (proc.stderr or "").strip()
+        detail = f"fastboot devices exited with code {proc.returncode}"
+        if stderr_text:
+            detail = f"{detail}: {stderr_text}"
+        return {
+            "status": STATUS_FAIL,
+            "reason": FAIL_FASTBOOT_ERROR,
+            "fastboot_bin": resolved_bin,
+            "devices": [],
+            "returncode": proc.returncode,
+            "stdout": stdout_text,
+            "stderr": stderr_text,
+            "detail": detail,
         }
 
     devices: List[Dict[str, str]] = []
@@ -472,7 +494,7 @@ def run_ram_boot(
         runner=runner,
     )
     if dev_res["status"] != STATUS_OK:
-        return {
+        res: Dict[str, Any] = {
             "status": dev_res["status"],
             "reason": dev_res["reason"],
             "executed": False,
@@ -481,6 +503,10 @@ def run_ram_boot(
             "devices": dev_res.get("devices", []),
             "detail": dev_res["detail"],
         }
+        for key in ("returncode", "stdout", "stderr"):
+            if key in dev_res:
+                res[key] = dev_res[key]
+        return res
 
     resolved_bin = dev_res["fastboot_bin"]
     exec_argv = [resolved_bin] + argv[1:]
