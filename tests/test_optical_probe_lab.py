@@ -1503,6 +1503,333 @@ class TestStageBBackendsAndCorrelator(unittest.TestCase):
         self.assertEqual(s_ok.changed_fraction, 1.0)
         self.assertTrue(math.isfinite(s_ok.motion_energy))
 
+    def test_camera2_bridge_rejects_symlinks_fifos_non_dir_and_preserves_fallback(self) -> None:
+        now = 1_766_198_400.0
+
+        # 1. Missing bridge_dir -> STANDBY_BRIDGE_MISSING
+        missing_dir = os.path.join(self.tmpdir, "does_not_exist")
+        b_missing = backends.Camera2BridgeBackend(bridge_dir=missing_dir, stale_sec=30.0)
+        s_missing = b_missing.read_sample(now=now)
+        self.assertEqual(s_missing.status, STATUS_STANDBY)
+        self.assertEqual(s_missing.reason, REASON_BRIDGE_MISSING)
+
+        # 2. Non-directory bridge_dir (regular file) -> STANDBY_BRIDGE_INVALID
+        file_as_dir = os.path.join(self.tmpdir, "not_a_dir")
+        with open(file_as_dir, "w", encoding="utf-8") as fh:
+            fh.write("{}")
+        b_file_dir = backends.Camera2BridgeBackend(bridge_dir=file_as_dir, stale_sec=30.0)
+        s_file_dir = b_file_dir.read_sample(now=now)
+        self.assertEqual(s_file_dir.status, STATUS_STANDBY)
+        self.assertTrue(s_file_dir.reason.startswith(REASON_BRIDGE_INVALID))
+
+        # 3. Symlinked bridge_dir pointing to a valid directory -> STANDBY_BRIDGE_INVALID
+        real_dir = os.path.join(self.tmpdir, "real_bridge_dir")
+        os.makedirs(real_dir, exist_ok=True)
+        with open(os.path.join(real_dir, "optical_frame.json"), "w", encoding="utf-8") as fh:
+            json.dump({"ts": now, "luma_grid": [100] * 16, "width": 4, "height": 4}, fh)
+        link_dir = os.path.join(self.tmpdir, "symlink_bridge_dir")
+        os.symlink(real_dir, link_dir)
+        b_link_dir = backends.Camera2BridgeBackend(bridge_dir=link_dir, stale_sec=30.0)
+        s_link_dir = b_link_dir.read_sample(now=now + 0.1)
+        self.assertEqual(s_link_dir.status, STATUS_STANDBY)
+        self.assertTrue(s_link_dir.reason.startswith(REASON_BRIDGE_INVALID))
+        self.assertIsNone(s_link_dir.mean_luma)
+
+        # 4. Fallback to frame_summary.json works when optical_frame.json is absent
+        backend = backends.Camera2BridgeBackend(bridge_dir=self.bridge_dir, stale_sec=30.0)
+        primary_path = os.path.join(self.bridge_dir, "optical_frame.json")
+        fallback_path = os.path.join(self.bridge_dir, "frame_summary.json")
+        with open(fallback_path, "w", encoding="utf-8") as fh:
+            json.dump({"ts": now, "mean_luma": 88.5}, fh)
+        s_fallback = backend.read_sample(now=now + 0.1)
+        self.assertEqual(s_fallback.status, STATUS_LIVE)
+        self.assertEqual(s_fallback.source, fallback_path)
+        self.assertAlmostEqual(s_fallback.mean_luma, 88.5, places=3)
+
+        # Helper to seed motion history on optical_frame.json
+        def _seed_live(ts_val: float, luma_val: int) -> None:
+            if os.path.lexists(primary_path):
+                os.unlink(primary_path)
+            with open(primary_path, "w", encoding="utf-8") as fh:
+                json.dump(
+                    {
+                        "ts": ts_val,
+                        "camera_id": "0",
+                        "width": 4,
+                        "height": 4,
+                        "luma_grid": [luma_val] * 16,
+                    },
+                    fh,
+                )
+            seeded = backend.read_sample(now=ts_val + 0.1)
+            self.assertEqual(seeded.status, STATUS_LIVE)
+
+        # 5. Symlinked optical_frame.json fails closed immediately (no fallback to frame_summary.json)
+        #    and resets motion history
+        _seed_live(now + 1.0, 100)
+        external_file = os.path.join(self.tmpdir, "external_secret.json")
+        with open(external_file, "w", encoding="utf-8") as fh:
+            json.dump({"ts": now + 2.0, "luma_grid": [180] * 16, "width": 4, "height": 4}, fh)
+        os.unlink(primary_path)
+        os.symlink(external_file, primary_path)
+        s_sym = backend.read_sample(now=now + 2.1)
+        self.assertEqual(s_sym.status, STATUS_STANDBY)
+        self.assertTrue(s_sym.reason.startswith(REASON_BRIDGE_INVALID))
+        self.assertEqual(s_sym.source, primary_path)
+        self.assertIsNone(s_sym.mean_luma)
+
+        # Next valid frame must have motion_energy=None (motion history reset)
+        os.unlink(primary_path)
+        with open(primary_path, "w", encoding="utf-8") as fh:
+            json.dump(
+                {
+                    "ts": now + 3.0,
+                    "camera_id": "0",
+                    "width": 4,
+                    "height": 4,
+                    "luma_grid": [200] * 16,
+                },
+                fh,
+            )
+        s_after_sym = backend.read_sample(now=now + 3.1)
+        self.assertEqual(s_after_sym.status, STATUS_LIVE)
+        self.assertIsNone(s_after_sym.motion_energy)
+
+        # 6. FIFO at optical_frame.json fails closed without blocking (no fallback)
+        #    and resets motion history
+        _seed_live(now + 4.0, 110)
+        os.unlink(primary_path)
+        os.mkfifo(primary_path)
+        t_start = time.monotonic()
+        s_fifo = backend.read_sample(now=now + 5.0)
+        elapsed = time.monotonic() - t_start
+        self.assertLess(elapsed, 2.0, "FIFO bridge read blocked unexpectedly")
+        self.assertEqual(s_fifo.status, STATUS_STANDBY)
+        self.assertTrue(s_fifo.reason.startswith(REASON_BRIDGE_INVALID))
+        self.assertEqual(s_fifo.source, primary_path)
+        self.assertIsNone(s_fifo.mean_luma)
+
+        os.unlink(primary_path)
+        with open(primary_path, "w", encoding="utf-8") as fh:
+            json.dump(
+                {
+                    "ts": now + 6.0,
+                    "camera_id": "0",
+                    "width": 4,
+                    "height": 4,
+                    "luma_grid": [210] * 16,
+                },
+                fh,
+            )
+        s_after_fifo = backend.read_sample(now=now + 6.1)
+        self.assertEqual(s_after_fifo.status, STATUS_LIVE)
+        self.assertIsNone(s_after_fifo.motion_energy)
+
+        # 7. Empty file -> STANDBY_BRIDGE_INVALID and resets motion history
+        _seed_live(now + 7.0, 120)
+        with open(primary_path, "w", encoding="utf-8") as fh:
+            fh.write("")
+        s_empty = backend.read_sample(now=now + 8.0)
+        self.assertEqual(s_empty.status, STATUS_STANDBY)
+        self.assertTrue(s_empty.reason.startswith(REASON_BRIDGE_INVALID))
+        self.assertIsNone(s_empty.mean_luma)
+
+        with open(primary_path, "w", encoding="utf-8") as fh:
+            json.dump(
+                {
+                    "ts": now + 9.0,
+                    "camera_id": "0",
+                    "width": 4,
+                    "height": 4,
+                    "luma_grid": [220] * 16,
+                },
+                fh,
+            )
+        s_after_empty = backend.read_sample(now=now + 9.1)
+        self.assertEqual(s_after_empty.status, STATUS_LIVE)
+        self.assertIsNone(s_after_empty.motion_energy)
+
+    def test_camera2_bridge_caps_post_open_file_growth(self) -> None:
+        backend = backends.Camera2BridgeBackend(
+            bridge_dir=self.bridge_dir, stale_sec=30.0, max_file_bytes=1024
+        )
+        frame_path = os.path.join(self.bridge_dir, "optical_frame.json")
+        now = 1_766_198_400.0
+
+        # Seed motion history with a valid frame
+        with open(frame_path, "w", encoding="utf-8") as fh:
+            json.dump(
+                {
+                    "ts": now,
+                    "camera_id": "0",
+                    "width": 4,
+                    "height": 4,
+                    "luma_grid": [100] * 16,
+                },
+                fh,
+            )
+        s_seed = backend.read_sample(now=now + 0.1)
+        self.assertEqual(s_seed.status, STATUS_LIVE)
+
+        # Write a valid JSON payload larger than max_file_bytes (1024),
+        # and simulate post-fstat growth by having os.fstat report st_size=128.
+        oversized_doc = {
+            "ts": now + 1.0,
+            "camera_id": "0",
+            "width": 4,
+            "height": 4,
+            "luma_grid": [180] * 16,
+            "padding": "x" * 4000,
+        }
+        with open(frame_path, "w", encoding="utf-8") as fh:
+            json.dump(oversized_doc, fh)
+
+        real_fstat = os.fstat
+
+        def _fake_small_fstat(fd: int) -> os.stat_result:
+            st = real_fstat(fd)
+            return os.stat_result(
+                (
+                    st.st_mode,
+                    st.st_ino,
+                    st.st_dev,
+                    st.st_nlink,
+                    st.st_uid,
+                    st.st_gid,
+                    128,
+                    st.st_atime,
+                    st.st_mtime,
+                    st.st_ctime,
+                )
+            )
+
+        with mock.patch("deck.lab.optical_probe.backends.os.fstat", side_effect=_fake_small_fstat):
+            s_grown = backend.read_sample(now=now + 1.1)
+
+        self.assertEqual(s_grown.status, STATUS_STANDBY)
+        self.assertEqual(s_grown.reason, f"{REASON_BRIDGE_INVALID}:size_1025")
+        self.assertIsNone(s_grown.mean_luma)
+
+        # Motion history must be reset after post-open oversize failure
+        with open(frame_path, "w", encoding="utf-8") as fh:
+            json.dump(
+                {
+                    "ts": now + 2.0,
+                    "camera_id": "0",
+                    "width": 4,
+                    "height": 4,
+                    "luma_grid": [220] * 16,
+                },
+                fh,
+            )
+        s_after = backend.read_sample(now=now + 2.1)
+        self.assertEqual(s_after.status, STATUS_LIVE)
+        self.assertIsNone(s_after.motion_energy)
+
+    def test_camera2_bridge_validates_explicit_frame_dimensions(self) -> None:
+        backend = backends.Camera2BridgeBackend(
+            bridge_dir=self.bridge_dir, stale_sec=30.0
+        )
+        frame_path = os.path.join(self.bridge_dir, "optical_frame.json")
+        base_ts = 1_766_198_600.0
+
+        # Omitted and None width/height remain allowed on both luma_grid and scalar payloads
+        allowed_cases = [
+            {"ts": base_ts, "luma_grid": [100] * 16},
+            {"ts": base_ts + 1.0, "luma_grid": [110] * 16, "width": None, "height": None},
+            {"ts": base_ts + 2.0, "mean_luma": 120.0},
+            {"ts": base_ts + 3.0, "mean_luma": 125.0, "width": None, "height": None},
+        ]
+        for idx, doc in enumerate(allowed_cases):
+            with open(frame_path, "w", encoding="utf-8") as fh:
+                json.dump(doc, fh)
+            sample = backend.read_sample(now=doc["ts"] + 0.1)
+            self.assertEqual(sample.status, STATUS_LIVE, f"case {idx}: {doc}")
+            self.assertIsNone(sample.frame_width)
+            self.assertIsNone(sample.frame_height)
+
+        # Boolean, zero, negative, float, and string dimensions must fail closed
+        # on both luma_grid and scalar summary payloads and reset motion history.
+        invalid_dim_pairs = [
+            (True, 4),
+            (False, 4),
+            (4, True),
+            (4, False),
+            (0, 4),
+            (4, 0),
+            (-10, 4),
+            (4, -1),
+            (4.0, 4),
+            (4, "4"),
+        ]
+        step = 0
+        for payload_kind in ("luma_grid", "scalar"):
+            for bad_w, bad_h in invalid_dim_pairs:
+                step += 1
+                t_seed = base_ts + 10.0 + step * 3.0
+                with open(frame_path, "w", encoding="utf-8") as fh:
+                    json.dump(
+                        {
+                            "ts": t_seed,
+                            "camera_id": "0",
+                            "width": 4,
+                            "height": 4,
+                            "luma_grid": [100] * 16,
+                        },
+                        fh,
+                    )
+                s_seed = backend.read_sample(now=t_seed + 0.1)
+                self.assertEqual(s_seed.status, STATUS_LIVE)
+
+                t_bad = t_seed + 1.0
+                bad_doc: dict = {
+                    "ts": t_bad,
+                    "camera_id": "0",
+                    "width": bad_w,
+                    "height": bad_h,
+                }
+                if payload_kind == "luma_grid":
+                    bad_doc["luma_grid"] = [160] * 16
+                else:
+                    bad_doc["mean_luma"] = 160.0
+
+                with open(frame_path, "w", encoding="utf-8") as fh:
+                    json.dump(bad_doc, fh)
+                s_bad = backend.read_sample(now=t_bad + 0.1)
+                self.assertEqual(
+                    s_bad.status,
+                    STATUS_STANDBY,
+                    f"expected STANDBY for {payload_kind} width={bad_w!r} height={bad_h!r}",
+                )
+                self.assertEqual(
+                    s_bad.reason,
+                    f"{REASON_BRIDGE_INVALID}:invalid_dimensions",
+                    f"unexpected reason for {payload_kind} width={bad_w!r} height={bad_h!r}",
+                )
+                self.assertIsNone(s_bad.mean_luma)
+                self.assertIsNone(s_bad.frame_width)
+                self.assertIsNone(s_bad.frame_height)
+
+                # Motion history must have been reset
+                t_after = t_seed + 2.0
+                with open(frame_path, "w", encoding="utf-8") as fh:
+                    json.dump(
+                        {
+                            "ts": t_after,
+                            "camera_id": "0",
+                            "width": 4,
+                            "height": 4,
+                            "luma_grid": [220] * 16,
+                        },
+                        fh,
+                    )
+                s_after = backend.read_sample(now=t_after + 0.1)
+                self.assertEqual(s_after.status, STATUS_LIVE)
+                self.assertIsNone(
+                    s_after.motion_energy,
+                    f"motion history not reset for {payload_kind} width={bad_w!r} height={bad_h!r}",
+                )
+
     def test_camera2_bridge_marks_duplicate_frames_path1_and_path2_and_preserves_auto_latch(self) -> None:
         frame_path = os.path.join(self.bridge_dir, "optical_frame.json")
         now = 1_766_198_400.0
