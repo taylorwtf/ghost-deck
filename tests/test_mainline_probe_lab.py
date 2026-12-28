@@ -284,6 +284,35 @@ class TestOfflineDtsAndManifestValidation(unittest.TestCase):
         self.assertFalse(res["valid"])
         self.assertTrue(any("ZERO-MOCK" in e for e in res["errors"]))
 
+    def test_panel_manifest_validator_rejects_fabricated_unverified_timings(self) -> None:
+        bad_manifest = Path(self.tmpdir) / "bad_unverified_timings.json"
+        data = json.loads(pkg.PANEL_MANIFEST_PATH.read_text(encoding="utf-8"))
+        data["timings"]["hfront_porch"] = 80
+        data["timings"]["clock_khz"] = 154000
+        bad_manifest.write_text(json.dumps(data), encoding="utf-8")
+        res = artifacts.validate_panel_manifest(bad_manifest)
+        self.assertFalse(res["valid"])
+        self.assertTrue(
+            any("ZERO-MOCK" in e and "hfront_porch" in e for e in res["errors"]),
+            msg=f"Expected ZERO-MOCK hfront_porch error, got: {res['errors']}",
+        )
+        self.assertTrue(
+            any("ZERO-MOCK" in e and "clock_khz" in e for e in res["errors"]),
+            msg=f"Expected ZERO-MOCK clock_khz error, got: {res['errors']}",
+        )
+
+    def test_panel_manifest_validator_rejects_fabricated_unverified_reset_sequence(self) -> None:
+        bad_manifest = Path(self.tmpdir) / "bad_unverified_reset_seq.json"
+        data = json.loads(pkg.PANEL_MANIFEST_PATH.read_text(encoding="utf-8"))
+        data["init_sequence_placeholders"]["reset_sequence"] = [1, 10, 0, 10]
+        bad_manifest.write_text(json.dumps(data), encoding="utf-8")
+        res = artifacts.validate_panel_manifest(bad_manifest)
+        self.assertFalse(res["valid"])
+        self.assertTrue(
+            any("ZERO-MOCK" in e and "reset_sequence" in e for e in res["errors"]),
+            msg=f"Expected ZERO-MOCK reset_sequence error, got: {res['errors']}",
+        )
+
     def _build_verified_manifest(self) -> dict:
         data = json.loads(pkg.PANEL_MANIFEST_PATH.read_text(encoding="utf-8"))
         data["panel"]["verification_status"] = "VERIFIED"
@@ -292,6 +321,8 @@ class TestOfflineDtsAndManifestValidation(unittest.TestCase):
             "extracted_at_utc": "2026-12-20T12:00:00Z",
             "device_model": "Lenovo Tab 4 10 Plus (TB-X704V)",
         }
+        data["physical"]["verified"] = True
+        data["dsi"]["verified"] = True
         data["timings"].update(
             {
                 "hfront_porch": 80,
@@ -304,30 +335,36 @@ class TestOfflineDtsAndManifestValidation(unittest.TestCase):
                 "verified": True,
             }
         )
+        for reg in data["regulators"]:
+            reg["verified"] = True
+        for gpio in data["gpios"].values():
+            gpio["verified"] = True
         data["init_sequence_placeholders"].update(
             {
                 "on_commands": ["0x11", "0x29"],
                 "off_commands": ["0x28", "0x10"],
+                "reset_sequence": ["1 10", "0 10", "1 20"],
                 "verified": True,
             }
         )
         data["unverified_hardware_assumptions"] = []
         return data
 
+    def _write_and_validate_manifest(self, name: str, data: dict) -> dict:
+        manifest_path = Path(self.tmpdir) / name
+        manifest_path.write_text(json.dumps(data), encoding="utf-8")
+        return artifacts.validate_panel_manifest(manifest_path)
+
     def test_verified_panel_manifest_with_provenance_passes(self) -> None:
-        manifest_path = Path(self.tmpdir) / "verified_manifest.json"
-        manifest_path.write_text(
-            json.dumps(self._build_verified_manifest()), encoding="utf-8"
+        res = self._write_and_validate_manifest(
+            "verified_manifest.json", self._build_verified_manifest()
         )
-        res = artifacts.validate_panel_manifest(manifest_path)
         self.assertTrue(res["valid"], msg=f"Unexpected errors: {res['errors']}")
 
     def test_verified_panel_manifest_without_provenance_fails(self) -> None:
         data = self._build_verified_manifest()
         del data["extraction_provenance"]
-        manifest_path = Path(self.tmpdir) / "verified_no_prov.json"
-        manifest_path.write_text(json.dumps(data), encoding="utf-8")
-        res = artifacts.validate_panel_manifest(manifest_path)
+        res = self._write_and_validate_manifest("verified_no_prov.json", data)
         self.assertFalse(res["valid"])
         self.assertTrue(any("extraction_provenance" in e for e in res["errors"]))
 
@@ -336,9 +373,7 @@ class TestOfflineDtsAndManifestValidation(unittest.TestCase):
         data["timings"]["clock_khz"] = 0
         data["timings"]["hfront_porch"] = True
         data["init_sequence_placeholders"]["on_commands"] = []
-        manifest_path = Path(self.tmpdir) / "verified_bad_values.json"
-        manifest_path.write_text(json.dumps(data), encoding="utf-8")
-        res = artifacts.validate_panel_manifest(manifest_path)
+        res = self._write_and_validate_manifest("verified_bad_values.json", data)
         self.assertFalse(res["valid"])
         joined = " ".join(res["errors"])
         self.assertIn("clock_khz", joined)
@@ -351,11 +386,158 @@ class TestOfflineDtsAndManifestValidation(unittest.TestCase):
         data["init_sequence_placeholders"]["on_commands"] = []
         data["init_sequence_placeholders"]["off_commands"] = []
         data["unverified_hardware_assumptions"] = ["assumption 1", "assumption 2"]
-        manifest_path = Path(self.tmpdir) / "partial_bad_status.json"
-        manifest_path.write_text(json.dumps(data), encoding="utf-8")
-        res = artifacts.validate_panel_manifest(manifest_path)
+        res = self._write_and_validate_manifest("partial_bad_status.json", data)
         self.assertFalse(res["valid"])
         self.assertTrue(any("UNVERIFIED" in e for e in res["errors"]))
+
+    def test_verified_status_rejected_when_hardware_subsection_unverified(self) -> None:
+        cases = [
+            ("physical", lambda d: d["physical"].__setitem__("verified", False)),
+            ("dsi", lambda d: d["dsi"].__setitem__("verified", False)),
+            ("regulator_0", lambda d: d["regulators"][0].__setitem__("verified", False)),
+            ("regulator_2", lambda d: d["regulators"][2].__setitem__("verified", False)),
+            ("gpio_reset", lambda d: d["gpios"]["reset"].__setitem__("verified", False)),
+            ("gpio_vsn", lambda d: d["gpios"]["vsn_enable"].__setitem__("verified", False)),
+        ]
+        for label, mutate in cases:
+            with self.subTest(section=label):
+                data = self._build_verified_manifest()
+                mutate(data)
+                data["unverified_hardware_assumptions"] = ["assumption 1", "assumption 2"]
+                res = self._write_and_validate_manifest(f"unverified_{label}.json", data)
+                self.assertFalse(res["valid"], msg=f"Expected failure when {label} is unverified")
+                self.assertTrue(
+                    any("UNVERIFIED" in e for e in res["errors"]),
+                    msg=f"Expected UNVERIFIED status error for {label}, got {res['errors']}",
+                )
+
+    def test_verified_subsection_without_provenance_fails(self) -> None:
+        cases = [
+            ("physical", lambda d: d["physical"].__setitem__("verified", True)),
+            ("dsi", lambda d: d["dsi"].__setitem__("verified", True)),
+            ("regulator", lambda d: d["regulators"][0].__setitem__("verified", True)),
+            ("gpio", lambda d: d["gpios"]["reset"].__setitem__("verified", True)),
+        ]
+        for label, mutate in cases:
+            with self.subTest(section=label):
+                data = json.loads(pkg.PANEL_MANIFEST_PATH.read_text(encoding="utf-8"))
+                mutate(data)
+                res = self._write_and_validate_manifest(f"prov_bypass_{label}.json", data)
+                self.assertFalse(res["valid"], msg=f"Expected provenance failure for {label}")
+                self.assertTrue(
+                    any("extraction_provenance" in e for e in res["errors"]),
+                    msg=f"Expected provenance error for {label}, got {res['errors']}",
+                )
+
+    def test_malformed_sections_and_non_bool_verified_return_structured_errors(self) -> None:
+        cases = [
+            ("physical_non_dict", lambda d: d.__setitem__("physical", "bad"), "physical"),
+            ("physical_non_bool", lambda d: d["physical"].__setitem__("verified", "true"), "physical.verified"),
+            ("dsi_non_dict", lambda d: d.__setitem__("dsi", []), "dsi"),
+            ("dsi_non_bool", lambda d: d["dsi"].__setitem__("verified", 1), "dsi.verified"),
+            ("regulators_empty", lambda d: d.__setitem__("regulators", []), "regulators"),
+            ("regulators_non_list", lambda d: d.__setitem__("regulators", {}), "regulators"),
+            ("regulators_bad_item", lambda d: d["regulators"].__setitem__(0, "vsp"), "regulators[0]"),
+            ("regulators_non_bool", lambda d: d["regulators"][1].__setitem__("verified", None), "regulators[1].verified"),
+            ("gpios_empty", lambda d: d.__setitem__("gpios", {}), "gpios"),
+            ("gpios_non_dict", lambda d: d.__setitem__("gpios", []), "gpios"),
+            ("gpios_bad_item", lambda d: d["gpios"].__setitem__("reset", "tlmm 61"), "gpios.reset"),
+            ("gpios_non_bool", lambda d: d["gpios"]["backlight_enable"].__setitem__("verified", "false"), "gpios.backlight_enable.verified"),
+        ]
+        for label, mutate, expected_token in cases:
+            with self.subTest(case=label):
+                data = self._build_verified_manifest()
+                mutate(data)
+                res = self._write_and_validate_manifest(f"malformed_{label}.json", data)
+                self.assertFalse(res["valid"], msg=f"Expected failure for {label}")
+                self.assertTrue(
+                    any(expected_token in e for e in res["errors"]),
+                    msg=f"Expected '{expected_token}' in errors for {label}, got {res['errors']}",
+                )
+
+    def test_provenance_rejects_invalid_sha256_and_accepts_valid_hex(self) -> None:
+        invalid_digests = [
+            "not-a-sha256",
+            "a" * 63,
+            "a" * 65,
+            "g" * 64,
+            ("a" * 64) + "\n",
+            " " + ("a" * 64),
+        ]
+        for idx, bad_sha in enumerate(invalid_digests):
+            with self.subTest(sha=bad_sha):
+                data = self._build_verified_manifest()
+                data["extraction_provenance"]["source_dtb_sha256"] = bad_sha
+                res = self._write_and_validate_manifest(f"bad_sha_{idx}.json", data)
+                self.assertFalse(res["valid"])
+                self.assertTrue(
+                    any("source_dtb_sha256" in e for e in res["errors"]),
+                    msg=f"Expected source_dtb_sha256 error, got {res['errors']}",
+                )
+
+        # Uppercase + lowercase 64-hex digest must pass
+        data_ok = self._build_verified_manifest()
+        data_ok["extraction_provenance"]["source_dtb_sha256"] = "0123456789abcdefABCDEF" + ("0" * 42)
+        res_ok = self._write_and_validate_manifest("good_sha.json", data_ok)
+        self.assertTrue(res_ok["valid"], msg=f"Unexpected errors: {res_ok['errors']}")
+
+    def test_provenance_rejects_non_utc_or_invalid_timestamps_and_accepts_utc(self) -> None:
+        invalid_timestamps = [
+            "not-a-timestamp",
+            "2026-12-20",
+            "2026-12-20T12:00:00",
+            "2026-12-20T12:00:00+02:00",
+            "2026-12-20T12:00:00-08:00",
+            "2026-12-20T12:00:00+00:00Z",
+        ]
+        for idx, bad_ts in enumerate(invalid_timestamps):
+            with self.subTest(ts=bad_ts):
+                data = self._build_verified_manifest()
+                data["extraction_provenance"]["extracted_at_utc"] = bad_ts
+                res = self._write_and_validate_manifest(f"bad_ts_{idx}.json", data)
+                self.assertFalse(res["valid"])
+                self.assertTrue(
+                    any("extracted_at_utc" in e for e in res["errors"]),
+                    msg=f"Expected extracted_at_utc error for {bad_ts!r}, got {res['errors']}",
+                )
+
+        valid_timestamps = [
+            "2026-12-20T12:00:00Z",
+            "2026-12-20T12:00:00.123456Z",
+            "2026-12-20T12:00:00+00:00",
+        ]
+        for idx, good_ts in enumerate(valid_timestamps):
+            with self.subTest(ts=good_ts):
+                data = self._build_verified_manifest()
+                data["extraction_provenance"]["extracted_at_utc"] = good_ts
+                res = self._write_and_validate_manifest(f"good_ts_{idx}.json", data)
+                self.assertTrue(res["valid"], msg=f"Unexpected errors for {good_ts!r}: {res['errors']}")
+
+    def test_verified_init_sequence_rejects_empty_null_commands_and_reset_sequence(self) -> None:
+        command_cases = [
+            ("on_empty_str", "on_commands", ["0x11", ""]),
+            ("on_whitespace", "on_commands", ["   "]),
+            ("on_null", "on_commands", ["0x11", None]),
+            ("on_non_str", "on_commands", [0x11]),
+            ("off_empty_str", "off_commands", [""]),
+            ("off_whitespace", "off_commands", ["0x28", "\t"]),
+            ("off_null", "off_commands", [None]),
+            ("reset_empty_list", "reset_sequence", []),
+            ("reset_missing_none", "reset_sequence", None),
+            ("reset_empty_str", "reset_sequence", ["1 10", ""]),
+            ("reset_whitespace", "reset_sequence", ["   "]),
+            ("reset_null_item", "reset_sequence", ["1 10", None]),
+        ]
+        for label, field, value in command_cases:
+            with self.subTest(case=label):
+                data = self._build_verified_manifest()
+                data["init_sequence_placeholders"][field] = value
+                res = self._write_and_validate_manifest(f"bad_cmd_{label}.json", data)
+                self.assertFalse(res["valid"], msg=f"Expected failure for {label}")
+                self.assertTrue(
+                    any(field in e for e in res["errors"]),
+                    msg=f"Expected '{field}' error for {label}, got {res['errors']}",
+                )
 
     def test_dts_with_zero_unverified_and_two_verified_markers_passes(self) -> None:
         graduated_dts = Path(self.tmpdir) / "graduated.dts"
@@ -943,6 +1125,201 @@ class TestRamBootHarnessSafety(unittest.TestCase):
         self.assertEqual(res_stat["status"], pkg.STATUS_FAIL)
         self.assertEqual(res_stat["reason"], pkg.FAIL_UNSAFE_IMAGE_PATH)
 
+    def test_malformed_target_manifest_digest_fails_closed_via_unit_and_cli(self) -> None:
+        corrupt_manifest = Path(self.tmpdir) / "corrupt.sha256"
+        corrupt_manifest.write_text(
+            f"# comment line\n\nnot-a-valid-sha256  {self.img_path.name}\n",
+            encoding="utf-8",
+        )
+
+        with self.assertRaises(ValueError):
+            ram_boot.load_expected_sha256_from_manifest(corrupt_manifest, self.img_path.name)
+
+        mock_runner = mock.MagicMock()
+        res_unit = ram_boot.run_ram_boot(
+            image_path=self.img_path,
+            manifest_path=corrupt_manifest,
+            runner=mock_runner,
+        )
+        self.assertEqual(res_unit["status"], pkg.STATUS_FAIL)
+        self.assertEqual(res_unit["reason"], pkg.FAIL_CHECKSUM_MISMATCH)
+        mock_runner.assert_not_called()
+
+        runtime_root = os.path.join(self.tmpdir, "rt_corrupt_manifest")
+        rc, data, entries = self._run_ram_boot_cli(
+            [
+                "ram-boot",
+                "--image",
+                str(self.img_path),
+                "--sha256-manifest",
+                str(corrupt_manifest),
+                "--dry-run",
+            ],
+            runtime_root,
+        )
+        self.assertEqual(rc, 1)
+        self.assertEqual(data["status"], pkg.STATUS_FAIL)
+        self.assertEqual(data["reason"], pkg.FAIL_CHECKSUM_MISMATCH)
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]["status"], pkg.STATUS_FAIL)
+        self.assertEqual(entries[0]["reason"], pkg.FAIL_CHECKSUM_MISMATCH)
+
+        # Malformed entry for an unrelated filename must be ignored
+        mixed_manifest = Path(self.tmpdir) / "mixed.sha256"
+        mixed_manifest.write_text(
+            f"bad-digest  unrelated image.img\n"
+            f"{self.img_sha256}  *./{self.img_path.name}\n",
+            encoding="utf-8",
+        )
+        loaded = ram_boot.load_expected_sha256_from_manifest(mixed_manifest, self.img_path.name)
+        self.assertEqual(loaded, self.img_sha256)
+
+        unrelated_only = Path(self.tmpdir) / "unrelated_bad.sha256"
+        unrelated_only.write_text("bad-digest  other.img\n", encoding="utf-8")
+        res_standby = ram_boot.verify_image_sha256(self.img_path, manifest_path=unrelated_only)
+        self.assertEqual(res_standby["status"], pkg.STATUS_STANDBY)
+        self.assertEqual(res_standby["reason"], pkg.STANDBY_CHECKSUM_MISSING)
+
+    def test_spaced_filename_in_manifest_verifies_and_malformed_fails_closed(self) -> None:
+        spaced_img = Path(self.tmpdir) / "lk2nd msm8953 test build.img"
+        spaced_img.write_bytes(self.img_bytes)
+
+        manifest = Path(self.tmpdir) / "spaced.sha256"
+        manifest.write_text(
+            f"# spaced filename manifest\n\n"
+            f"{self.img_sha256} *./nested dir/{spaced_img.name}\n",
+            encoding="utf-8",
+        )
+        loaded = ram_boot.load_expected_sha256_from_manifest(manifest, spaced_img.name)
+        self.assertEqual(loaded, self.img_sha256)
+
+        runtime_root = os.path.join(self.tmpdir, "rt_spaced_manifest")
+        rc, data, entries = self._run_ram_boot_cli(
+            [
+                "ram-boot",
+                "--image",
+                str(spaced_img),
+                "--sha256-manifest",
+                str(manifest),
+                "--dry-run",
+            ],
+            runtime_root,
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(data["status"], pkg.STATUS_OK)
+        self.assertEqual(data["reason"], "DRY_RUN_VERIFIED")
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]["status"], pkg.STATUS_OK)
+
+        bad_spaced = Path(self.tmpdir) / "bad_spaced.sha256"
+        bad_spaced.write_text(f"deadbeef  {spaced_img.name}\n", encoding="utf-8")
+        with self.assertRaises(ValueError):
+            ram_boot.load_expected_sha256_from_manifest(bad_spaced, spaced_img.name)
+        res_bad = ram_boot.verify_image_sha256(spaced_img, manifest_path=bad_spaced)
+        self.assertEqual(res_bad["status"], pkg.STATUS_FAIL)
+        self.assertEqual(res_bad["reason"], pkg.FAIL_CHECKSUM_MISMATCH)
+
+    def test_fastboot_devices_errors_fail_closed_with_details_via_unit_and_cli(self) -> None:
+        def fake_nonzero(argv, **_kwargs):
+            return subprocess.CompletedProcess(
+                argv,
+                127,
+                stdout="partial-out\n",
+                stderr="fastboot: error while loading shared libraries\n",
+            )
+
+        with mock.patch("shutil.which", return_value="/usr/bin/fastboot"):
+            dev_res = ram_boot.detect_fastboot_devices(runner=fake_nonzero)
+            boot_res = ram_boot.run_ram_boot(
+                image_path=self.img_path,
+                expected_sha256=self.img_sha256,
+                runner=fake_nonzero,
+            )
+
+        self.assertEqual(dev_res["status"], pkg.STATUS_FAIL)
+        self.assertEqual(dev_res["reason"], pkg.FAIL_FASTBOOT_ERROR)
+        self.assertEqual(dev_res["returncode"], 127)
+        self.assertEqual(dev_res["stdout"], "partial-out")
+        self.assertIn("shared libraries", dev_res["stderr"])
+
+        self.assertEqual(boot_res["status"], pkg.STATUS_FAIL)
+        self.assertEqual(boot_res["reason"], pkg.FAIL_FASTBOOT_ERROR)
+        self.assertFalse(boot_res["executed"])
+        self.assertEqual(boot_res["returncode"], 127)
+        self.assertEqual(boot_res["stdout"], "partial-out")
+        self.assertIn("shared libraries", boot_res["stderr"])
+
+        def fake_oserror(_argv, **_kwargs):
+            raise OSError("exec format error")
+
+        def fake_timeout(argv, **_kwargs):
+            raise subprocess.TimeoutExpired(argv, timeout=5.0)
+
+        with mock.patch("shutil.which", return_value="/usr/bin/fastboot"):
+            oserr_res = ram_boot.detect_fastboot_devices(runner=fake_oserror)
+            timeout_res = ram_boot.detect_fastboot_devices(runner=fake_timeout)
+        self.assertEqual(oserr_res["status"], pkg.STATUS_FAIL)
+        self.assertEqual(oserr_res["reason"], pkg.FAIL_FASTBOOT_ERROR)
+        self.assertEqual(timeout_res["status"], pkg.STATUS_FAIL)
+        self.assertEqual(timeout_res["reason"], pkg.FAIL_FASTBOOT_ERROR)
+
+        # End-to-end CLI verification for both ram-boot and status with a failing fastboot binary
+        fake_fb = Path(self.tmpdir) / "fake_fastboot_fail.sh"
+        fake_fb.write_text(
+            "#!/bin/sh\necho 'diag stdout'\necho 'usb permission denied' >&2\nexit 127\n",
+            encoding="utf-8",
+        )
+        os.chmod(fake_fb, 0o755)
+
+        rt_boot = os.path.join(self.tmpdir, "rt_fb_fail_boot")
+        rc_boot, data_boot, entries_boot = self._run_ram_boot_cli(
+            [
+                "ram-boot",
+                "--image",
+                str(self.img_path),
+                "--expected-sha256",
+                self.img_sha256,
+                "--fastboot-bin",
+                str(fake_fb),
+            ],
+            rt_boot,
+        )
+        self.assertEqual(rc_boot, 1)
+        self.assertEqual(data_boot["status"], pkg.STATUS_FAIL)
+        self.assertEqual(data_boot["reason"], pkg.FAIL_FASTBOOT_ERROR)
+        self.assertEqual(data_boot["ram_boot"]["returncode"], 127)
+        self.assertEqual(data_boot["ram_boot"]["stdout"], "diag stdout")
+        self.assertEqual(data_boot["ram_boot"]["stderr"], "usb permission denied")
+        self.assertEqual(entries_boot[-1]["status"], pkg.STATUS_FAIL)
+        self.assertEqual(entries_boot[-1]["reason"], pkg.FAIL_FASTBOOT_ERROR)
+
+        rt_status = os.path.join(self.tmpdir, "rt_fb_fail_status")
+        rc_status, data_status, entries_status = self._run_ram_boot_cli(
+            ["status", "--fastboot-bin", str(fake_fb)],
+            rt_status,
+        )
+        self.assertEqual(rc_status, 1)
+        self.assertEqual(data_status["status"], pkg.STATUS_FAIL)
+        self.assertEqual(data_status["reason"], pkg.FAIL_FASTBOOT_ERROR)
+        self.assertEqual(data_status["fastboot"]["returncode"], 127)
+        self.assertEqual(data_status["fastboot"]["stdout"], "diag stdout")
+        self.assertEqual(data_status["fastboot"]["stderr"], "usb permission denied")
+        self.assertEqual(entries_status[-1]["status"], pkg.STATUS_FAIL)
+        self.assertEqual(entries_status[-1]["reason"], pkg.FAIL_FASTBOOT_ERROR)
+
+        # Confirm zero attached devices on rc=0 still yields STANDBY and exit code 0 in status
+        fake_fb_ok = Path(self.tmpdir) / "fake_fastboot_empty.sh"
+        fake_fb_ok.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        os.chmod(fake_fb_ok, 0o755)
+        rt_ok = os.path.join(self.tmpdir, "rt_fb_empty_status")
+        rc_ok, data_ok, _ = self._run_ram_boot_cli(
+            ["status", "--fastboot-bin", str(fake_fb_ok)],
+            rt_ok,
+        )
+        self.assertEqual(rc_ok, 0)
+        self.assertEqual(data_ok["status"], pkg.STATUS_STANDBY)
+        self.assertEqual(data_ok["reason"], pkg.STANDBY_NO_DEVICE)
+
 
 class TestLteParityGate(unittest.TestCase):
     def test_no_observation_returns_standby_zero_mock(self) -> None:
@@ -1028,6 +1405,109 @@ class TestLteParityGate(unittest.TestCase):
         self.assertTrue(res["graduation_allowed"])
         self.assertFalse(res["diag_backport_required"])
         self.assertEqual(res["missing_diag_frames"], [])
+
+    def test_empty_qmi_containers_are_rejected(self) -> None:
+        obs = {
+            "qmi_fields": {
+                "pci": [],
+                "earfcn": {},
+                "tac": (),
+                "band": set(),
+                "rsrp": [],
+                "rsrq": {},
+                "rssi": [],
+            },
+            "diag_frames": {"0xB0C0": 5, "0xB112": 10},
+        }
+        res = lte_parity_gate.evaluate_lte_parity(observation=obs)
+        self.assertEqual(res["status"], pkg.STATUS_FAIL)
+        self.assertEqual(res["verdict"], pkg.VERDICT_FAIL_QMI_FIELDS_INCOMPLETE)
+        self.assertFalse(res["graduation_allowed"])
+        self.assertEqual(
+            set(res["missing_qmi_fields"]),
+            {"pci", "earfcn", "band", "rsrp", "rsrq", "rssi", "tac|cell_id|enodeb"},
+        )
+
+    def test_non_finite_qmi_floats_are_rejected(self) -> None:
+        obs = {
+            "qmi_fields": {
+                "pci": 208,
+                "earfcn": 2000,
+                "tac": 4321,
+                "band": "B7",
+                "rsrp": float("nan"),
+                "rsrq": float("inf"),
+                "rssi": float("-inf"),
+            },
+            "diag_frames": {"0xB0C0": 5, "0xB112": 10},
+        }
+        res = lte_parity_gate.evaluate_lte_parity(observation=obs)
+        self.assertEqual(res["status"], pkg.STATUS_FAIL)
+        self.assertEqual(res["verdict"], pkg.VERDICT_FAIL_QMI_FIELDS_INCOMPLETE)
+        self.assertFalse(res["graduation_allowed"])
+        self.assertEqual(set(res["missing_qmi_fields"]), {"rsrp", "rsrq", "rssi"})
+
+    def test_numeric_zero_qmi_values_are_preserved(self) -> None:
+        obs = {
+            "qmi_fields": {
+                "pci": 0,
+                "earfcn": 0,
+                "tac": 0,
+                "band": "B1",
+                "rsrp": 0.0,
+                "rsrq": 0,
+                "rssi": 0.0,
+            },
+            "diag_frames": {"0xB0C0": 1, "0xB112": 1},
+        }
+        res = lte_parity_gate.evaluate_lte_parity(observation=obs)
+        self.assertEqual(res["status"], pkg.STATUS_OK)
+        self.assertEqual(res["verdict"], pkg.VERDICT_PASS_QMI_AND_DIAG_PARITY)
+        self.assertTrue(res["graduation_allowed"])
+        self.assertEqual(res["missing_qmi_fields"], [])
+
+    def test_uppercase_and_duplicate_case_diag_frames_dicts_pass(self) -> None:
+        base_qmi = {
+            "pci": 208,
+            "earfcn": 2000,
+            "tac": 4321,
+            "band": "B7",
+            "rsrp": -92,
+            "rsrq": -9,
+            "rssi": -65,
+        }
+        for diag_frames in (
+            {"0XB0C0": 14, "0XB112": 32},
+            {" 0xb0c0 ": 1.5, " 0XB112 ": True},
+            {"0xb0c0": 0, "0XB0C0": 3, "0xb112": False, "0XB112": True},
+            [" 0xb0c0 ", " 0XB112 "],
+        ):
+            res = lte_parity_gate.evaluate_lte_parity(
+                observation={"qmi_fields": base_qmi, "diag_frames": diag_frames}
+            )
+            self.assertEqual(res["status"], pkg.STATUS_OK, msg=f"Failed for {diag_frames}")
+            self.assertEqual(res["verdict"], pkg.VERDICT_PASS_QMI_AND_DIAG_PARITY)
+            self.assertTrue(res["graduation_allowed"])
+            self.assertEqual(res["missing_diag_frames"], [])
+
+    def test_non_finite_diag_frame_counts_are_rejected(self) -> None:
+        obs = {
+            "qmi_fields": {
+                "pci": 208,
+                "earfcn": 2000,
+                "tac": 4321,
+                "band": "B7",
+                "rsrp": -92,
+                "rsrq": -9,
+                "rssi": -65,
+            },
+            "diag_frames": {"0XB0C0": float("inf"), "0XB112": float("nan")},
+        }
+        res = lte_parity_gate.evaluate_lte_parity(observation=obs)
+        self.assertEqual(res["status"], pkg.STATUS_FAIL)
+        self.assertEqual(res["verdict"], pkg.VERDICT_FAIL_DIAG_GAP_BLOCKING)
+        self.assertFalse(res["graduation_allowed"])
+        self.assertEqual(sorted(res["missing_diag_frames"]), ["0xB0C0", "0xB112"])
 
 
 class TestFeasibilityMatrixAndIsolation(unittest.TestCase):
