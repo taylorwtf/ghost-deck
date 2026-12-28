@@ -759,6 +759,10 @@ class ConModeController:
             return False, None, err
         if not os.access(self.con_mode_path, os.W_OK):
             return False, val, "permission_denied"
+        type_path = os.path.join(self.sys_net_dir, self.iface, "type")
+        _, type_err = read_text_no_symlink(type_path)
+        if type_err is not None and _translate_sysfs_error(type_err) == "unsafe_symlink":
+            return False, val, "unsafe_symlink"
         return True, val, "ok"
 
     def _clear_state_file(self) -> None:
@@ -871,6 +875,7 @@ class ConModeController:
                 ),
                 "detail": read_err,
                 "restored": False,
+                "recovery_attempted": False,
                 "con_mode_path": self.con_mode_path,
             }
 
@@ -884,6 +889,7 @@ class ConModeController:
                 "status": STATUS_LIVE,
                 "reason": REASON_WATCHDOG_CLEAN,
                 "restored": False,
+                "recovery_attempted": False,
                 "current_con_mode": cur_val,
                 "con_mode_path": self.con_mode_path,
             }
@@ -905,6 +911,7 @@ class ConModeController:
                 ),
                 "detail": write_err,
                 "restored": False,
+                "recovery_attempted": True,
                 "con_mode_path": self.con_mode_path,
             }
 
@@ -929,6 +936,7 @@ class ConModeController:
                 ),
                 "detail": detail,
                 "restored": False,
+                "recovery_attempted": True,
                 "previous_con_mode": cur_val,
                 "target_con_mode": target_restore,
                 "restored_con_mode": after_val,
@@ -944,6 +952,7 @@ class ConModeController:
             "status": STATUS_LIVE,
             "reason": REASON_WATCHDOG_RESTORED,
             "restored": True,
+            "recovery_attempted": True,
             "previous_con_mode": cur_val,
             "restored_con_mode": after_val,
             "iface": self.iface,
@@ -1341,6 +1350,25 @@ def run_capture(
                 writer.append(summary)
             return summary
 
+        if watchdog_res.get("status") != STATUS_LIVE:
+            summary = {
+                "kind": "summary",
+                "ts": time.time(),
+                "utc": utc_iso(),
+                "status": STATUS_STANDBY,
+                "reason": str(watchdog_res.get("reason") or REASON_CON_MODE_UNAVAILABLE),
+                "detail": str(watchdog_res.get("detail") or "watchdog_restore_failed"),
+                "con_mode_path": con_mode_path,
+                "transport": transport,
+                "watchdog": watchdog_res,
+                "frames_parsed": 0,
+                "frames_malformed": 0,
+                "records_written": 0,
+            }
+            if writer is not None:
+                writer.append(summary)
+            return summary
+
         available, _, avail_detail = controller.check_available()
         if not available:
             summary = {
@@ -1632,6 +1660,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     restore_info = summary.get("restore")
     if isinstance(restore_info, dict) and restore_info.get("error"):
         return 1
+    if summary.get("status") != STATUS_LIVE:
+        watchdog_info = summary.get("watchdog")
+        if (
+            isinstance(watchdog_info, dict)
+            and watchdog_info.get("status") != STATUS_LIVE
+            and bool(watchdog_info.get("recovery_attempted"))
+        ):
+            return 1
     return 0
 
 
