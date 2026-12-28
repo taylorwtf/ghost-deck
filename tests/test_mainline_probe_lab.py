@@ -943,6 +943,201 @@ class TestRamBootHarnessSafety(unittest.TestCase):
         self.assertEqual(res_stat["status"], pkg.STATUS_FAIL)
         self.assertEqual(res_stat["reason"], pkg.FAIL_UNSAFE_IMAGE_PATH)
 
+    def test_malformed_target_manifest_digest_fails_closed_via_unit_and_cli(self) -> None:
+        corrupt_manifest = Path(self.tmpdir) / "corrupt.sha256"
+        corrupt_manifest.write_text(
+            f"# comment line\n\nnot-a-valid-sha256  {self.img_path.name}\n",
+            encoding="utf-8",
+        )
+
+        with self.assertRaises(ValueError):
+            ram_boot.load_expected_sha256_from_manifest(corrupt_manifest, self.img_path.name)
+
+        mock_runner = mock.MagicMock()
+        res_unit = ram_boot.run_ram_boot(
+            image_path=self.img_path,
+            manifest_path=corrupt_manifest,
+            runner=mock_runner,
+        )
+        self.assertEqual(res_unit["status"], pkg.STATUS_FAIL)
+        self.assertEqual(res_unit["reason"], pkg.FAIL_CHECKSUM_MISMATCH)
+        mock_runner.assert_not_called()
+
+        runtime_root = os.path.join(self.tmpdir, "rt_corrupt_manifest")
+        rc, data, entries = self._run_ram_boot_cli(
+            [
+                "ram-boot",
+                "--image",
+                str(self.img_path),
+                "--sha256-manifest",
+                str(corrupt_manifest),
+                "--dry-run",
+            ],
+            runtime_root,
+        )
+        self.assertEqual(rc, 1)
+        self.assertEqual(data["status"], pkg.STATUS_FAIL)
+        self.assertEqual(data["reason"], pkg.FAIL_CHECKSUM_MISMATCH)
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]["status"], pkg.STATUS_FAIL)
+        self.assertEqual(entries[0]["reason"], pkg.FAIL_CHECKSUM_MISMATCH)
+
+        # Malformed entry for an unrelated filename must be ignored
+        mixed_manifest = Path(self.tmpdir) / "mixed.sha256"
+        mixed_manifest.write_text(
+            f"bad-digest  unrelated image.img\n"
+            f"{self.img_sha256}  *./{self.img_path.name}\n",
+            encoding="utf-8",
+        )
+        loaded = ram_boot.load_expected_sha256_from_manifest(mixed_manifest, self.img_path.name)
+        self.assertEqual(loaded, self.img_sha256)
+
+        unrelated_only = Path(self.tmpdir) / "unrelated_bad.sha256"
+        unrelated_only.write_text("bad-digest  other.img\n", encoding="utf-8")
+        res_standby = ram_boot.verify_image_sha256(self.img_path, manifest_path=unrelated_only)
+        self.assertEqual(res_standby["status"], pkg.STATUS_STANDBY)
+        self.assertEqual(res_standby["reason"], pkg.STANDBY_CHECKSUM_MISSING)
+
+    def test_spaced_filename_in_manifest_verifies_and_malformed_fails_closed(self) -> None:
+        spaced_img = Path(self.tmpdir) / "lk2nd msm8953 test build.img"
+        spaced_img.write_bytes(self.img_bytes)
+
+        manifest = Path(self.tmpdir) / "spaced.sha256"
+        manifest.write_text(
+            f"# spaced filename manifest\n\n"
+            f"{self.img_sha256} *./nested dir/{spaced_img.name}\n",
+            encoding="utf-8",
+        )
+        loaded = ram_boot.load_expected_sha256_from_manifest(manifest, spaced_img.name)
+        self.assertEqual(loaded, self.img_sha256)
+
+        runtime_root = os.path.join(self.tmpdir, "rt_spaced_manifest")
+        rc, data, entries = self._run_ram_boot_cli(
+            [
+                "ram-boot",
+                "--image",
+                str(spaced_img),
+                "--sha256-manifest",
+                str(manifest),
+                "--dry-run",
+            ],
+            runtime_root,
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(data["status"], pkg.STATUS_OK)
+        self.assertEqual(data["reason"], "DRY_RUN_VERIFIED")
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]["status"], pkg.STATUS_OK)
+
+        bad_spaced = Path(self.tmpdir) / "bad_spaced.sha256"
+        bad_spaced.write_text(f"deadbeef  {spaced_img.name}\n", encoding="utf-8")
+        with self.assertRaises(ValueError):
+            ram_boot.load_expected_sha256_from_manifest(bad_spaced, spaced_img.name)
+        res_bad = ram_boot.verify_image_sha256(spaced_img, manifest_path=bad_spaced)
+        self.assertEqual(res_bad["status"], pkg.STATUS_FAIL)
+        self.assertEqual(res_bad["reason"], pkg.FAIL_CHECKSUM_MISMATCH)
+
+    def test_fastboot_devices_errors_fail_closed_with_details_via_unit_and_cli(self) -> None:
+        def fake_nonzero(argv, **_kwargs):
+            return subprocess.CompletedProcess(
+                argv,
+                127,
+                stdout="partial-out\n",
+                stderr="fastboot: error while loading shared libraries\n",
+            )
+
+        with mock.patch("shutil.which", return_value="/usr/bin/fastboot"):
+            dev_res = ram_boot.detect_fastboot_devices(runner=fake_nonzero)
+            boot_res = ram_boot.run_ram_boot(
+                image_path=self.img_path,
+                expected_sha256=self.img_sha256,
+                runner=fake_nonzero,
+            )
+
+        self.assertEqual(dev_res["status"], pkg.STATUS_FAIL)
+        self.assertEqual(dev_res["reason"], pkg.FAIL_FASTBOOT_ERROR)
+        self.assertEqual(dev_res["returncode"], 127)
+        self.assertEqual(dev_res["stdout"], "partial-out")
+        self.assertIn("shared libraries", dev_res["stderr"])
+
+        self.assertEqual(boot_res["status"], pkg.STATUS_FAIL)
+        self.assertEqual(boot_res["reason"], pkg.FAIL_FASTBOOT_ERROR)
+        self.assertFalse(boot_res["executed"])
+        self.assertEqual(boot_res["returncode"], 127)
+        self.assertEqual(boot_res["stdout"], "partial-out")
+        self.assertIn("shared libraries", boot_res["stderr"])
+
+        def fake_oserror(_argv, **_kwargs):
+            raise OSError("exec format error")
+
+        def fake_timeout(argv, **_kwargs):
+            raise subprocess.TimeoutExpired(argv, timeout=5.0)
+
+        with mock.patch("shutil.which", return_value="/usr/bin/fastboot"):
+            oserr_res = ram_boot.detect_fastboot_devices(runner=fake_oserror)
+            timeout_res = ram_boot.detect_fastboot_devices(runner=fake_timeout)
+        self.assertEqual(oserr_res["status"], pkg.STATUS_FAIL)
+        self.assertEqual(oserr_res["reason"], pkg.FAIL_FASTBOOT_ERROR)
+        self.assertEqual(timeout_res["status"], pkg.STATUS_FAIL)
+        self.assertEqual(timeout_res["reason"], pkg.FAIL_FASTBOOT_ERROR)
+
+        # End-to-end CLI verification for both ram-boot and status with a failing fastboot binary
+        fake_fb = Path(self.tmpdir) / "fake_fastboot_fail.sh"
+        fake_fb.write_text(
+            "#!/bin/sh\necho 'diag stdout'\necho 'usb permission denied' >&2\nexit 127\n",
+            encoding="utf-8",
+        )
+        os.chmod(fake_fb, 0o755)
+
+        rt_boot = os.path.join(self.tmpdir, "rt_fb_fail_boot")
+        rc_boot, data_boot, entries_boot = self._run_ram_boot_cli(
+            [
+                "ram-boot",
+                "--image",
+                str(self.img_path),
+                "--expected-sha256",
+                self.img_sha256,
+                "--fastboot-bin",
+                str(fake_fb),
+            ],
+            rt_boot,
+        )
+        self.assertEqual(rc_boot, 1)
+        self.assertEqual(data_boot["status"], pkg.STATUS_FAIL)
+        self.assertEqual(data_boot["reason"], pkg.FAIL_FASTBOOT_ERROR)
+        self.assertEqual(data_boot["ram_boot"]["returncode"], 127)
+        self.assertEqual(data_boot["ram_boot"]["stdout"], "diag stdout")
+        self.assertEqual(data_boot["ram_boot"]["stderr"], "usb permission denied")
+        self.assertEqual(entries_boot[-1]["status"], pkg.STATUS_FAIL)
+        self.assertEqual(entries_boot[-1]["reason"], pkg.FAIL_FASTBOOT_ERROR)
+
+        rt_status = os.path.join(self.tmpdir, "rt_fb_fail_status")
+        rc_status, data_status, entries_status = self._run_ram_boot_cli(
+            ["status", "--fastboot-bin", str(fake_fb)],
+            rt_status,
+        )
+        self.assertEqual(rc_status, 1)
+        self.assertEqual(data_status["status"], pkg.STATUS_FAIL)
+        self.assertEqual(data_status["reason"], pkg.FAIL_FASTBOOT_ERROR)
+        self.assertEqual(data_status["fastboot"]["returncode"], 127)
+        self.assertEqual(data_status["fastboot"]["stdout"], "diag stdout")
+        self.assertEqual(data_status["fastboot"]["stderr"], "usb permission denied")
+        self.assertEqual(entries_status[-1]["status"], pkg.STATUS_FAIL)
+        self.assertEqual(entries_status[-1]["reason"], pkg.FAIL_FASTBOOT_ERROR)
+
+        # Confirm zero attached devices on rc=0 still yields STANDBY and exit code 0 in status
+        fake_fb_ok = Path(self.tmpdir) / "fake_fastboot_empty.sh"
+        fake_fb_ok.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        os.chmod(fake_fb_ok, 0o755)
+        rt_ok = os.path.join(self.tmpdir, "rt_fb_empty_status")
+        rc_ok, data_ok, _ = self._run_ram_boot_cli(
+            ["status", "--fastboot-bin", str(fake_fb_ok)],
+            rt_ok,
+        )
+        self.assertEqual(rc_ok, 0)
+        self.assertEqual(data_ok["status"], pkg.STATUS_STANDBY)
+        self.assertEqual(data_ok["reason"], pkg.STANDBY_NO_DEVICE)
+
 
 class TestLteParityGate(unittest.TestCase):
     def test_no_observation_returns_standby_zero_mock(self) -> None:
