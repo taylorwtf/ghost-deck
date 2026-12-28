@@ -2054,6 +2054,173 @@ class TestUltrasonicHardeningLockScopingAndCli(unittest.TestCase):
             "UNVERIFIED_ON_DEVICE",
         )
 
+    def test_analyze_tone_response_rejects_64_sample_white_noise_96khz(self) -> None:
+        rng = random.Random(42)
+        samples = [rng.uniform(-0.5, 0.5) for _ in range(64)]
+        for tone_hz in (19500.0, 21000.0):
+            self.assertIsNone(
+                hf_sweep.analyze_tone_response(samples, 96000, tone_hz),
+                f"64-sample 96 kHz white noise must be rejected at {tone_hz} Hz",
+            )
+
+    def test_analyze_tone_response_fft_resolution_boundaries(self) -> None:
+        def _tone_plus_noise(fs: int, n: int, tone_hz: float) -> list[float]:
+            rng = random.Random(17)
+            return [
+                0.4 * math.sin(2.0 * math.pi * tone_hz * i / fs) + rng.gauss(0.0, 0.005)
+                for i in range(n)
+            ]
+
+        # At 48 kHz with default noise_inner_hz=200.0:
+        # 512 samples -> df=93.75 Hz, mainlobe_half_bw_hz=375.0 Hz >= 200.0 -> rejected
+        self.assertIsNone(
+            hf_sweep.analyze_tone_response(_tone_plus_noise(48000, 512, 19000.0), 48000, 19000.0)
+        )
+        # 1024 samples -> df=46.875 Hz, mainlobe_half_bw_hz=187.5 Hz < 200.0 -> accepted
+        m_48k_1024 = hf_sweep.analyze_tone_response(
+            _tone_plus_noise(48000, 1024, 19000.0), 48000, 19000.0
+        )
+        self.assertIsNotNone(m_48k_1024)
+        self.assertEqual(m_48k_1024["fft_size"], 1024)
+        self.assertGreaterEqual(m_48k_1024["noise_bins"], hf_sweep.MIN_NOISE_BINS)
+        self.assertGreater(m_48k_1024["snr_db"], 20.0)
+
+        # Exact equality boundary (mainlobe_half_bw_hz == noise_inner_hz == 187.5 Hz) -> rejected
+        self.assertIsNone(
+            hf_sweep.analyze_tone_response(
+                _tone_plus_noise(48000, 1024, 19000.0),
+                48000,
+                19000.0,
+                noise_inner_hz=187.5,
+                noise_outer_hz=1000.0,
+            )
+        )
+
+        # At 96 kHz with default noise_inner_hz=200.0:
+        # 1024 samples -> df=93.75 Hz, mainlobe_half_bw_hz=375.0 Hz >= 200.0 -> rejected
+        self.assertIsNone(
+            hf_sweep.analyze_tone_response(_tone_plus_noise(96000, 1024, 19500.0), 96000, 19500.0)
+        )
+        # 2048 samples -> df=46.875 Hz, mainlobe_half_bw_hz=187.5 Hz < 200.0 -> accepted
+        m_96k_2048 = hf_sweep.analyze_tone_response(
+            _tone_plus_noise(96000, 2048, 19500.0), 96000, 19500.0
+        )
+        self.assertIsNotNone(m_96k_2048)
+        self.assertEqual(m_96k_2048["fft_size"], 2048)
+        self.assertGreaterEqual(m_96k_2048["noise_bins"], hf_sweep.MIN_NOISE_BINS)
+        self.assertGreater(m_96k_2048["snr_db"], 20.0)
+
+    def test_analyze_tone_response_sideband_bounds_and_min_noise_bins(self) -> None:
+        fs = 48000
+        n = 1024
+        rng = random.Random(23)
+        samples = [
+            0.4 * math.sin(2.0 * math.pi * 19000.0 * i / fs) + rng.gauss(0.0, 0.005)
+            for i in range(n)
+        ]
+
+        # Invalid sideband bounds must return None
+        for inner, outer in (
+            (0.0, 1000.0),
+            (-50.0, 1000.0),
+            (200.0, 200.0),
+            (200.0, 150.0),
+            (float("nan"), 1000.0),
+            (200.0, float("inf")),
+        ):
+            self.assertIsNone(
+                hf_sweep.analyze_tone_response(
+                    samples, fs, 19000.0, noise_inner_hz=inner, noise_outer_hz=outer
+                ),
+                f"Expected None for invalid sideband bounds ({inner}, {outer})",
+            )
+
+        # Degenerate custom sideband range passing resolution guard (187.5 < 200.0)
+        # but spanning < MIN_NOISE_BINS FFT bins (df=46.875 Hz, width=20 Hz -> <=2 bins total)
+        self.assertIsNone(
+            hf_sweep.analyze_tone_response(
+                samples, fs, 19000.0, noise_inner_hz=200.0, noise_outer_hz=220.0
+            )
+        )
+
+        # Near-Nyquist tone where upper sideband is clipped still succeeds via lower sideband
+        near_nyq_samples = [
+            0.4 * math.sin(2.0 * math.pi * 23500.0 * i / fs) + rng.gauss(0.0, 0.005)
+            for i in range(n)
+        ]
+        m_nyq = hf_sweep.analyze_tone_response(near_nyq_samples, fs, 23500.0)
+        self.assertIsNotNone(m_nyq)
+        self.assertGreaterEqual(m_nyq["noise_bins"], 16)
+
+    def test_stage1_sweep_rejects_64_sample_white_noise_96khz(self) -> None:
+        stub_play = _write_executable(
+            os.path.join(self.tmpdir, "stub_play_64wn.py"),
+            "#!/usr/bin/env python3\nimport sys\nsys.exit(0)\n",
+        )
+        stub_cap_64_wn = _write_executable(
+            os.path.join(self.tmpdir, "stub_cap_64_wn.py"),
+            "#!/usr/bin/env python3\n"
+            "import random, struct, sys, wave\n"
+            "out = sys.argv[1]\n"
+            "rate = int(sys.argv[sys.argv.index('-r') + 1])\n"
+            "rng = random.Random(42)\n"
+            "vals = [int(round(32767 * rng.uniform(-0.5, 0.5))) or 1 for _ in range(64)]\n"
+            "with wave.open(out, 'wb') as wf:\n"
+            "    wf.setnchannels(1); wf.setsampwidth(2); wf.setframerate(rate)\n"
+            "    wf.writeframes(struct.pack('<%dh' % len(vals), *vals))\n"
+            "sys.exit(0)\n",
+        )
+
+        bin_results = []
+        for tone_hz in (19500.0, 21000.0):
+            res = hf_sweep.run_concurrent_duplex_probe(
+                rate=96000,
+                tone_hz=tone_hz,
+                window_s=1.0,
+                tinycap_bin=stub_cap_64_wn,
+                tinyplay_bin=stub_play,
+                alsa_lock=self.alsa_lock,
+            )
+            self.assertEqual(res["status"], STANDBY_UNSUPPORTED_RATE)
+            self.assertEqual(res["n_frames"], 64)
+            self.assertIsNone(res["metrics"])
+            self.assertIn("tone metrics", res.get("detail", ""))
+            bin_results.append(res)
+
+        passband = hf_sweep.select_passband_carriers(bin_results)
+        self.assertFalse(passband["usable"])
+        self.assertEqual(passband["usable_bins"], [])
+        self.assertEqual(passband["recommended_bfsk_hz"], [])
+
+        gates = hf_sweep.evaluate_stage1_graduation_gates(
+            passband, {"sequential_half_duplex": {"status": "OK"}}
+        )
+        self.assertEqual(gates["stage_1_passband_above_18khz"]["status"], "FAIL")
+
+        sweep_res = hf_sweep.run_hf_sweep(
+            rates=(96000,),
+            freqs_hz=(19500.0, 21000.0),
+            window_s=1.0,
+            tinycap_bin=stub_cap_64_wn,
+            tinyplay_bin=stub_play,
+            alsa_lock=self.alsa_lock,
+            lock_file=self.inst_lock,
+            report_path=self.report_path,
+            jsonl_path=self.jsonl_path,
+            env={ENV_OPT_IN: "1"},
+        )
+        self.assertEqual(sweep_res["status"], STANDBY_HALF_DUPLEX_NO_LOOPBACK)
+        self.assertFalse(sweep_res["passband"]["usable"])
+        self.assertEqual(sweep_res["passband"]["usable_bins"], [])
+        self.assertEqual(
+            sweep_res["graduation_gates"]["stage_1_passband_above_18khz"]["status"],
+            "FAIL",
+        )
+        self.assertEqual(
+            sweep_res["unverified_hardware_assumptions"]["concurrent_tinyplay_capture_duplex"],
+            "FAILED_USE_HALF_DUPLEX",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
