@@ -603,6 +603,281 @@ class TestSwrCacheAndPoll(unittest.TestCase):
         finally:
             context.close()
 
+    def test_boot_splash_gating_on_cached_startup_and_live_reconciliation(self):
+        now = time.time()
+        cached_payload = {
+            "ts": int(now * 1000) - 120000,
+            "M": {
+                "state": {
+                    "wifi": "LIVE",
+                    "lte": "DIAG_LIVE_VIA_USB",
+                    "ble": "LIVE",
+                    "gnss": "LIVE",
+                    "rtl_sdr": "LIVE",
+                    "sdcard": "LIVE",
+                    "wifi_networks": 6,
+                    "lte_diag_bytes": 512000,
+                    "lte_cells": [],
+                    "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - 120)),
+                },
+                "wifi": _sample_wifi(),
+                "ring": [{"name": "ring_0.dlf", "size": 1048576}],
+                "watchdog": {"alerts": []},
+                "phy": {"last_rssi": -70, "vals": [-70]},
+            },
+            "OCC": {},
+            "PRES": 0,
+            "WATCH": {},
+        }
+        live_degraded = {
+            "state": {
+                "wifi": "STANDBY",
+                "lte": "DIAG_LIVE_VIA_USB",
+                "ble": "STANDBY",
+                "gnss": "STANDBY",
+                "rtl_sdr": "STANDBY",
+                "sdcard": "STANDBY",
+                "wifi_networks": 0,
+                "lte_diag_bytes": 1024,
+                "lte_cells": [],
+                "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
+            },
+            "wifi": [],
+            "ring": [],
+            "watchdog": {"alerts": []},
+            "phy": {"last_rssi": -88, "vals": [-88]},
+        }
+
+        context = self.browser.new_context(viewport={"width": 1280, "height": 800})
+        page = context.new_page()
+        page_errors = []
+        page.on("pageerror", lambda err: page_errors.append(str(err)))
+
+        stage2_hits = []
+        page.add_init_script(
+            f"""
+            localStorage.setItem("deck_swr_v1", {json.dumps(json.dumps(cached_payload))});
+            window.__mockWs = null;
+            window.WebSocket = function() {{
+                this.readyState = 1;
+                this.close = function() {{}};
+                this.send = function() {{}};
+                window.__mockWs = this;
+            }};
+            """
+        )
+
+        def handle_api(route):
+            url = route.request.url
+            if "/api/stage2" in url:
+                stage2_hits.append(time.time())
+                route.abort("failed")
+                return
+            route.fulfill(
+                status=200,
+                content_type="application/json",
+                body=json.dumps({}),
+            )
+
+        page.route("**/api/**", handle_api)
+        try:
+            page.goto(
+                f"http://127.0.0.1:{self.port}/index.html",
+                wait_until="domcontentloaded",
+            )
+            # Wait past 250ms /api/stage2 fallback + 315ms bay cascade window
+            page.wait_for_timeout(700)
+
+            offline_state = page.evaluate(
+                """
+                () => {
+                    var bays = Array.prototype.slice.call(document.querySelectorAll("#bootMods .bb-bay"));
+                    return {
+                        isCached: IS_CACHED,
+                        subText: (document.getElementById("sub") || {}).textContent || "",
+                        bootMsg: (document.getElementById("bootMsg") || {}).textContent || "",
+                        bayCount: bays.length,
+                        okCount: bays.filter(function(b) { return b.classList.contains("ok"); }).length,
+                        sbCount: bays.filter(function(b) { return b.classList.contains("sb"); }).length,
+                        stTexts: bays.map(function(b) {
+                            var el = b.querySelector(".bb-st");
+                            return el ? el.textContent.trim() : "";
+                        }),
+                    };
+                }
+                """
+            )
+            self.assertGreaterEqual(
+                len(stage2_hits),
+                1,
+                "Expected 250ms /api/stage2 fallback to fire during cached startup",
+            )
+            self.assertTrue(offline_state["isCached"])
+            self.assertIn("CACHED", offline_state["subText"])
+            self.assertEqual(offline_state["bayCount"], 6)
+            self.assertEqual(offline_state["okCount"], 0)
+            self.assertEqual(offline_state["sbCount"], 0)
+            self.assertEqual(offline_state["stTexts"], ["PROBING"] * 6)
+            self.assertNotIn("SUBSYSTEMS LIVE", offline_state["bootMsg"])
+
+            # Direct window.bootFeed(M) while IS_CACHED is still true must be ignored
+            page.evaluate("() => { if (window.bootFeed) window.bootFeed(M); }")
+            page.wait_for_timeout(450)
+            after_cached_feed = page.evaluate(
+                """
+                () => {
+                    var bays = Array.prototype.slice.call(document.querySelectorAll("#bootMods .bb-bay"));
+                    return {
+                        okCount: bays.filter(function(b) { return b.classList.contains("ok"); }).length,
+                        stTexts: bays.map(function(b) {
+                            var el = b.querySelector(".bb-st");
+                            return el ? el.textContent.trim() : "";
+                        }),
+                    };
+                }
+                """
+            )
+            self.assertEqual(after_cached_feed["okCount"], 0)
+            self.assertEqual(after_cached_feed["stTexts"], ["PROBING"] * 6)
+
+            # Deliver live degraded telemetry via WebSocket (clears IS_CACHED and calls render())
+            page.evaluate(
+                """(payload) => {
+                    window.__mockWs.onmessage({ data: JSON.stringify(payload) });
+                }""",
+                live_degraded,
+            )
+            page.wait_for_function(
+                '() => ((document.getElementById("bootMsg") || {}).textContent || "").indexOf("1/6 SUBSYSTEMS LIVE") >= 0',
+                timeout=3000,
+            )
+            live_state = page.evaluate(
+                """
+                () => {
+                    var bays = Array.prototype.slice.call(document.querySelectorAll("#bootMods .bb-bay"));
+                    return {
+                        isCached: IS_CACHED,
+                        bootMsg: (document.getElementById("bootMsg") || {}).textContent || "",
+                        okCount: bays.filter(function(b) { return b.classList.contains("ok"); }).length,
+                        sbCount: bays.filter(function(b) { return b.classList.contains("sb"); }).length,
+                    };
+                }
+                """
+            )
+            self.assertFalse(live_state["isCached"])
+            self.assertEqual(live_state["okCount"], 1)
+            self.assertEqual(live_state["sbCount"], 5)
+            self.assertIn("1/6 SUBSYSTEMS LIVE", live_state["bootMsg"])
+            self.assertEqual(page_errors, [])
+        finally:
+            context.close()
+
+    def test_boot_splash_stage2_fallback_hydrates_cached_startup(self):
+        now = time.time()
+        cached_payload = {
+            "ts": int(now * 1000) - 120000,
+            "M": {
+                "state": {
+                    "wifi": "LIVE",
+                    "lte": "LIVE",
+                    "ble": "LIVE",
+                    "gnss": "LIVE",
+                    "rtl_sdr": "LIVE",
+                    "sdcard": "LIVE",
+                    "wifi_networks": 9,
+                    "lte_cells": [],
+                    "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - 120)),
+                },
+                "wifi": _sample_wifi(),
+                "ring": [{"name": "ring_0.dlf", "size": 1048576}],
+                "watchdog": {"alerts": []},
+            },
+            "OCC": {},
+            "PRES": 0,
+            "WATCH": {},
+        }
+        live_stage2 = {
+            "state": {
+                "wifi": "LIVE",
+                "lte": "DIAG_LIVE_VIA_USB",
+                "ble": "STANDBY",
+                "gnss": "STANDBY",
+                "rtl_sdr": "STANDBY",
+                "sdcard": "STANDBY",
+                "wifi_networks": 1,
+                "lte_cells": [],
+                "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
+            },
+            "wifi": _sample_wifi()[:1],
+            "ring": [],
+            "watchdog": {"alerts": []},
+        }
+
+        context = self.browser.new_context(viewport={"width": 1280, "height": 800})
+        page = context.new_page()
+        page_errors = []
+        page.on("pageerror", lambda err: page_errors.append(str(err)))
+
+        stage2_hits = []
+        page.add_init_script(
+            f"""
+            localStorage.setItem("deck_swr_v1", {json.dumps(json.dumps(cached_payload))});
+            window.WebSocket = function() {{
+                this.readyState = 1;
+                this.close = function() {{}};
+                this.send = function() {{}};
+            }};
+            """
+        )
+
+        def handle_api(route):
+            url = route.request.url
+            if "/api/stage2" in url:
+                stage2_hits.append(time.time())
+                route.fulfill(
+                    status=200,
+                    content_type="application/json",
+                    body=json.dumps(live_stage2),
+                )
+                return
+            route.fulfill(
+                status=200,
+                content_type="application/json",
+                body=json.dumps({}),
+            )
+
+        page.route("**/api/**", handle_api)
+        try:
+            page.goto(
+                f"http://127.0.0.1:{self.port}/index.html",
+                wait_until="domcontentloaded",
+            )
+            page.wait_for_function(
+                '() => ((document.getElementById("bootMsg") || {}).textContent || "").indexOf("2/6 SUBSYSTEMS LIVE") >= 0',
+                timeout=3000,
+            )
+            res = page.evaluate(
+                """
+                () => {
+                    var bays = Array.prototype.slice.call(document.querySelectorAll("#bootMods .bb-bay"));
+                    return {
+                        isCached: IS_CACHED,
+                        bootMsg: (document.getElementById("bootMsg") || {}).textContent || "",
+                        okCount: bays.filter(function(b) { return b.classList.contains("ok"); }).length,
+                        sbCount: bays.filter(function(b) { return b.classList.contains("sb"); }).length,
+                    };
+                }
+                """
+            )
+            self.assertGreaterEqual(len(stage2_hits), 1)
+            self.assertTrue(res["isCached"])
+            self.assertEqual(res["okCount"], 2)
+            self.assertEqual(res["sbCount"], 4)
+            self.assertIn("2/6 SUBSYSTEMS LIVE", res["bootMsg"])
+            self.assertEqual(page_errors, [])
+        finally:
+            context.close()
+
 
 if __name__ == "__main__":
     unittest.main()
