@@ -67,6 +67,7 @@ ANALYSIS_MODE_FMCW_DECHIRP = "fmcw_dechirp"
 FMCW_MIN_SYNC_PEAK_RATIO = 6.0
 BLACKMAN_HARRIS_SIDELOBE_FLOOR_DB = -90.0
 BLACKMAN_HARRIS_MAINLOBE_HALF_BINS = 4.0
+MIN_NOISE_BINS = 4
 
 STANDBY_ALSA_BUSY = "STANDBY_ALSA_BUSY"
 STANDBY_UNSUPPORTED_RATE = "STANDBY_UNSUPPORTED_RATE"
@@ -452,6 +453,77 @@ def _median(values):
     return 0.5 * (s[mid - 1] + s[mid])
 
 
+def _finite_float(value):
+    """Return float(value) if value is a finite real number (excluding bool), else None."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        val = float(value)
+    except (TypeError, ValueError):
+        return None
+    return val if math.isfinite(val) else None
+
+
+def compute_adjacent_noise_floor(
+    freqs,
+    psd,
+    center_hz,
+    sample_rate,
+    n_fft,
+    noise_inner_hz,
+    noise_outer_hz,
+    min_noise_bins=MIN_NOISE_BINS,
+    eps=1e-20,
+):
+    """Estimate median PSD noise floor in adjacent bands around ``center_hz``.
+
+    Enforces finite ordered noise bounds (0 < noise_inner_hz < noise_outer_hz),
+    Blackman-Harris mainlobe clearance (mainlobe_half_bw_hz < noise_inner_hz),
+    and a minimum of ``min_noise_bins`` bins in the noise bands.
+
+    Returns ``(noise_floor_power, noise_bin_count)`` or ``None`` if validation fails.
+    """
+    inner = _finite_float(noise_inner_hz)
+    outer = _finite_float(noise_outer_hz)
+    center = _finite_float(center_hz)
+    fs = _finite_float(sample_rate)
+    if (
+        inner is None
+        or outer is None
+        or center is None
+        or fs is None
+        or inner <= 0.0
+        or outer <= inner
+        or fs <= 0.0
+    ):
+        return None
+
+    if not freqs or len(freqs) != len(psd) or n_fft <= 0:
+        return None
+
+    df = fs / float(n_fft)
+    nyquist = fs / 2.0
+    mainlobe_half_bw_hz = BLACKMAN_HARRIS_MAINLOBE_HALF_BINS * df
+    if mainlobe_half_bw_hz >= inner:
+        return None
+
+    noise_lo_1 = max(df, center - outer)
+    noise_hi_1 = max(df, center - inner)
+    noise_lo_2 = center + inner
+    noise_hi_2 = min(nyquist - df, center + outer)
+
+    noise_powers = [
+        psd[i]
+        for i, f in enumerate(freqs)
+        if (noise_lo_1 <= f <= noise_hi_1) or (noise_lo_2 <= f <= noise_hi_2)
+    ]
+    if len(noise_powers) < min_noise_bins:
+        return None
+
+    noise_floor_power = max(_median(noise_powers), eps)
+    return noise_floor_power, len(noise_powers)
+
+
 def _goertzel_power(block, coeff):
     """Return unnormalized narrowband power |X(w)|^2 for a sample block."""
     s_prev = 0.0
@@ -700,18 +772,20 @@ def analyze_spectrum(
     lower_bins = [i for i, f in enumerate(freqs) if lower_lo <= f <= lower_hi]
     upper_bins = [i for i, f in enumerate(freqs) if upper_lo <= f <= upper_hi]
 
-    noise_lo_1 = max(df, carrier_hz - noise_outer_hz)
-    noise_hi_1 = max(df, carrier_hz - noise_inner_hz)
-    noise_lo_2 = carrier_hz + noise_inner_hz
-    noise_hi_2 = min(nyquist - df, carrier_hz + noise_outer_hz)
-
-    noise_powers = [
-        psd[i]
-        for i, f in enumerate(freqs)
-        if (noise_lo_1 <= f <= noise_hi_1) or (noise_lo_2 <= f <= noise_hi_2)
-    ]
     eps = 1e-20
-    noise_floor_power = max(_median(noise_powers), eps)
+    noise_est = compute_adjacent_noise_floor(
+        freqs,
+        psd,
+        carrier_hz,
+        sample_rate,
+        n_fft,
+        noise_inner_hz,
+        noise_outer_hz,
+        eps=eps,
+    )
+    if noise_est is None:
+        return None
+    noise_floor_power, _noise_bins = noise_est
     # Respect the 4-term Blackman-Harris sidelobe dynamic range ceiling (-90 dB vs carrier)
     # so noiseless 16-bit quantization/window sidelobes cannot fabricate Doppler detections.
     sidelobe_floor_power = carrier_peak_power * (
@@ -969,6 +1043,7 @@ def analyze_fmcw(
     available_sweeps = (len(samples) - sync_offset) // sweep_frames
     if available_sweeps < 1:
         sync_offset = 0
+        sync_peak_ratio = 0.0
         available_sweeps = len(samples) // sweep_frames
     max_sweeps_limit = max(1, int(max_sweeps))
 
@@ -1590,14 +1665,15 @@ def evaluate_graduation_gates(probes, active_probe=None, min_snr_db=10.0):
         for p in all_runs
     )
 
+    min_snr_val = _finite_float(min_snr_db)
     gate2_pass = False
-    for p in all_runs:
+    for p in all_runs if min_snr_val is not None else ():
         if p.get("status") != "OK":
             continue
         if not _probe_capture_format_matches(p):
             continue
         spec = p.get("spectrum")
-        if not spec:
+        if not isinstance(spec, dict) or not spec:
             continue
         analysis_mode = spec.get("analysis_mode")
         if analysis_mode == ANALYSIS_MODE_FMCW_DECHIRP:
@@ -1606,56 +1682,63 @@ def evaluate_graduation_gates(probes, active_probe=None, min_snr_db=10.0):
                 continue
             sync_peak_ratio = spec.get("sync_peak_ratio")
             if sync_peak_ratio is not None:
-                try:
-                    sync_ratio_val = float(sync_peak_ratio)
-                except (TypeError, ValueError):
-                    continue
+                sync_ratio_val = _finite_float(sync_peak_ratio)
                 if (
-                    not math.isfinite(sync_ratio_val)
+                    sync_ratio_val is None
                     or sync_ratio_val < FMCW_MIN_SYNC_PEAK_RATIO
                 ):
                     continue
             elif chirp_synced is not True:
                 continue
-            sweeps = spec.get("sweeps_analyzed") or 0
-            beat_snr = spec.get("beat_snr_db")
-            motion_contrast = spec.get("motion_contrast_db")
+            sweeps_val = _finite_float(spec.get("sweeps_analyzed"))
+            beat_snr_val = _finite_float(spec.get("beat_snr_db"))
+            motion_contrast_val = _finite_float(spec.get("motion_contrast_db"))
             if (
-                sweeps >= 2
-                and beat_snr is not None
-                and beat_snr >= min_snr_db
-                and motion_contrast is not None
-                and motion_contrast >= min_snr_db
+                sweeps_val is not None
+                and sweeps_val >= 2
+                and beat_snr_val is not None
+                and beat_snr_val >= min_snr_val
+                and motion_contrast_val is not None
+                and motion_contrast_val >= min_snr_val
             ):
                 gate2_pass = True
                 break
         else:
             if spec.get("doppler_resolved") is False:
                 continue
+            doppler_band = spec.get("doppler_band_hz")
+            if (
+                isinstance(doppler_band, (list, tuple))
+                and len(doppler_band) >= 1
+                and doppler_band[0] is not None
+            ):
+                doppler_min_val = _finite_float(doppler_band[0])
+                if doppler_min_val is None or doppler_min_val <= 0.0:
+                    continue
+            else:
+                doppler_min_val = 20.0
             bin_width_hz = spec.get("bin_width_hz")
             if bin_width_hz is not None:
-                doppler_band = spec.get("doppler_band_hz")
+                bin_width_val = _finite_float(bin_width_hz)
                 if (
-                    isinstance(doppler_band, (list, tuple))
-                    and len(doppler_band) >= 1
-                    and doppler_band[0] is not None
-                ):
-                    doppler_min_hz = float(doppler_band[0])
-                else:
-                    doppler_min_hz = 20.0
-                if float(bin_width_hz) <= 0.0 or (
-                    BLACKMAN_HARRIS_MAINLOBE_HALF_BINS * float(bin_width_hz)
-                    >= doppler_min_hz
+                    bin_width_val is None
+                    or bin_width_val <= 0.0
+                    or BLACKMAN_HARRIS_MAINLOBE_HALF_BINS * bin_width_val
+                    >= doppler_min_val
                 ):
                     continue
-            snr = spec.get("snr_db")
-            dop = spec.get("doppler") or {}
-            dom_snr = dop.get("dominant_snr_db")
+            snr_val = _finite_float(spec.get("snr_db"))
+            dop = spec.get("doppler")
+            dom_snr_val = (
+                _finite_float(dop.get("dominant_snr_db"))
+                if isinstance(dop, dict)
+                else None
+            )
             if (
-                snr is not None
-                and snr >= min_snr_db
-                and dom_snr is not None
-                and dom_snr >= min_snr_db
+                snr_val is not None
+                and snr_val >= min_snr_val
+                and dom_snr_val is not None
+                and dom_snr_val >= min_snr_val
             ):
                 gate2_pass = True
                 break
