@@ -745,11 +745,11 @@ class TestDeckServerAuth(unittest.TestCase):
         with open(os.path.join(DECK_DIR, "index.html"), "r", encoding="utf-8") as fh:
             html = fh.read()
         self.assertIn(
-            '_origFetch.call(window,"/api/version",{method:"GET",headers:{"Authorization":"Bearer "+v}})',
+            '_origFetch.call(window,"/api/version",{method:"GET",cache:"no-store",credentials:"same-origin",headers:{"Authorization":"Bearer "+v}})',
             html,
         )
         self.assertNotIn(
-            '_origFetch.call(window,"/api/meta",{method:"GET",headers:{"Authorization":"Bearer "+v}})',
+            '_origFetch.call(window,"/api/meta",',
             html,
         )
 

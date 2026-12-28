@@ -77,10 +77,10 @@ class TestDeckServerErrorSerialization(unittest.TestCase):
         except urllib.error.HTTPError as e:
             return e.code, e.read().decode("utf-8"), dict(e.headers)
 
-    def _assert_security_and_json_headers(self, headers):
+    def _assert_security_and_json_headers(self, headers, cache_control="no-store"):
         lower = {k.lower(): v for k, v in headers.items()}
         self.assertEqual(lower.get("content-type"), "application/json")
-        self.assertEqual(lower.get("cache-control"), "no-store")
+        self.assertEqual(lower.get("cache-control"), cache_control)
         self.assertEqual(lower.get("x-content-type-options"), "nosniff")
         self.assertEqual(lower.get("x-frame-options"), "SAMEORIGIN")
 
@@ -217,7 +217,7 @@ class TestDeckServerErrorSerialization(unittest.TestCase):
             deck_server.RFDB = orig_rfdb
 
         self.assertEqual(status, 200)
-        self._assert_security_and_json_headers(headers)
+        self._assert_security_and_json_headers(headers, cache_control="no-cache")
         parsed = json.loads(body)
         self.assertEqual(parsed["keys"], [])
         self.assertEqual(parsed["evts"], [])

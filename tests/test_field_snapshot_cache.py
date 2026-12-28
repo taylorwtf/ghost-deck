@@ -14,6 +14,7 @@ import unittest
 import urllib.error
 import urllib.request
 from http.server import ThreadingHTTPServer
+from unittest import mock
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DECK_DIR = os.path.join(REPO_ROOT, "deck")
@@ -187,6 +188,7 @@ class TestFieldSnapshotCacheAndHttp(unittest.TestCase):
             "RFDB": deck_server.RFDB,
             "AUTH_TOKEN": deck_server.AUTH_TOKEN,
             "FIELD_CACHE_TTL": deck_server.FIELD_CACHE_TTL,
+            "FIELD_WINDOW_MAX_AGE": deck_server.FIELD_WINDOW_MAX_AGE,
             "field_bundle": deck_server.field_bundle,
             "evt": deck_server.evt,
         }
@@ -456,9 +458,10 @@ class TestFieldSnapshotCacheAndHttp(unittest.TestCase):
                 return err.code, body, hdrs
 
         try:
-            # First GET returns 200 OK + quoted SHA-256 ETag
+            # First GET returns 200 OK + quoted SHA-256 ETag + Cache-Control: no-cache
             status1, body1, hdrs1 = request_field()
             self.assertEqual(status1, 200)
+            self.assertEqual(hdrs1.get("Cache-Control"), "no-cache")
             etag1 = hdrs1.get("ETag")
             self.assertIsNotNone(etag1)
             expected_etag = f'"{hashlib.sha256(body1).hexdigest()}"'
@@ -467,23 +470,26 @@ class TestFieldSnapshotCacheAndHttp(unittest.TestCase):
             self.assertEqual(len(parsed1["keys"]), 1)
             self.assertEqual(parsed1["keys"][0]["k"], "w:aa:bb:cc:dd:ee:10")
 
-            # Conditional GET with matching ETag returns 304 Not Modified + ETag + empty body
+            # Conditional GET with matching ETag returns 304 Not Modified + ETag + Cache-Control: no-cache + empty body
             status2, body2, hdrs2 = request_field({"If-None-Match": etag1})
             self.assertEqual(status2, 304)
             self.assertEqual(body2, b"")
             self.assertEqual(hdrs2.get("ETag"), etag1)
+            self.assertEqual(hdrs2.get("Cache-Control"), "no-cache")
 
             # Weak ETag form also matches
             status3, body3, hdrs3 = request_field({"If-None-Match": f"W/{etag1}"})
             self.assertEqual(status3, 304)
             self.assertEqual(body3, b"")
             self.assertEqual(hdrs3.get("ETag"), etag1)
+            self.assertEqual(hdrs3.get("Cache-Control"), "no-cache")
 
             # Non-matching ETag returns 200 OK with cached body
             status4, body4, hdrs4 = request_field({"If-None-Match": '"deadbeef"'})
             self.assertEqual(status4, 200)
             self.assertEqual(body4, body1)
             self.assertEqual(hdrs4.get("ETag"), etag1)
+            self.assertEqual(hdrs4.get("Cache-Control"), "no-cache")
 
             # Mutating watchlist invalidates cache -> old ETag returns 200 OK with updated watch + new ETag
             deck_server.do_action(
@@ -492,6 +498,7 @@ class TestFieldSnapshotCacheAndHttp(unittest.TestCase):
             )
             status5, body5, hdrs5 = request_field({"If-None-Match": etag1})
             self.assertEqual(status5, 200)
+            self.assertEqual(hdrs5.get("Cache-Control"), "no-cache")
             etag5 = hdrs5.get("ETag")
             self.assertNotEqual(etag5, etag1)
             self.assertEqual(etag5, f'"{hashlib.sha256(body5).hexdigest()}"')
@@ -500,6 +507,189 @@ class TestFieldSnapshotCacheAndHttp(unittest.TestCase):
             server.shutdown()
             server.server_close()
             thread.join(timeout=2)
+
+    def test_cold_lock_error_returns_503_and_recovers_without_poisoning(self):
+        deck_server.FIELD_CACHE_TTL = 60.0
+        server = ThreadingHTTPServer(("127.0.0.1", 0), deck_server.H)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+
+        def request_field():
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/field",
+                headers={"X-Deck-Token": self.token},
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    return resp.status, resp.read(), dict(resp.headers.items())
+            except urllib.error.HTTPError as err:
+                body = err.read()
+                hdrs = dict(err.headers.items())
+                err.close()
+                return err.code, body, hdrs
+
+        try:
+            with mock.patch.object(
+                deck_server,
+                "s2_db",
+                side_effect=sqlite3.OperationalError("database is locked"),
+            ):
+                with self.assertLogs("deck_server", level="WARNING") as cm:
+                    status1, body1, hdrs1 = request_field()
+
+            self.assertEqual(status1, 503)
+            self.assertEqual(hdrs1.get("Cache-Control"), "no-store")
+            self.assertEqual(
+                json.loads(body1.decode("utf-8")),
+                {"error": "field database temporarily unavailable"},
+            )
+            self.assertTrue(any("/api/field" in msg for msg in cm.output))
+            self.assertIsNone(deck_server._FIELD_CACHE["payload_bytes"])
+
+            # Once lock clears, next request succeeds with real data (no poisoned cache)
+            status2, body2, hdrs2 = request_field()
+            self.assertEqual(status2, 200)
+            self.assertEqual(hdrs2.get("Cache-Control"), "no-cache")
+            parsed2 = json.loads(body2.decode("utf-8"))
+            self.assertEqual(len(parsed2["keys"]), 1)
+            self.assertEqual(parsed2["keys"][0]["k"], "w:aa:bb:cc:dd:ee:10")
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+
+    def test_empty_uninitialized_db_returns_200_empty_bundle(self):
+        empty_db = os.path.join(self.tmpdir, "empty_rf.db")
+        sqlite3.connect(empty_db).close()
+        deck_server.RFDB = empty_db
+        deck_server.invalidate_field_cache()
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), deck_server.H)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+
+        try:
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/field",
+                headers={"X-Deck-Token": self.token},
+            )
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                status = resp.status
+                body = resp.read()
+                hdrs = dict(resp.headers.items())
+            self.assertEqual(status, 200)
+            self.assertEqual(hdrs.get("Cache-Control"), "no-cache")
+            parsed = json.loads(body.decode("utf-8"))
+            self.assertEqual(parsed["keys"], [])
+            self.assertEqual(parsed["evts"], [])
+            self.assertEqual(parsed["watch"], [])
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+
+    def test_warm_background_lock_error_retains_last_good_snapshot(self):
+        deck_server.FIELD_CACHE_TTL = 0.02
+
+        warm_payload, warm_etag = deck_server.get_field_snapshot()
+        warm_parsed = json.loads(warm_payload.decode("utf-8"))
+        self.assertEqual(len(warm_parsed["keys"]), 1)
+        self.assertEqual(warm_parsed["watch"], [])
+
+        # Expire TTL and dirty rf.db to force a background refresh
+        time.sleep(0.03)
+        conn = sqlite3.connect(self.db_path)
+        conn.execute("INSERT INTO watch VALUES (?, ?)", ("w:aa:bb:cc:dd:ee:10", time.time()))
+        conn.commit()
+        conn.close()
+
+        lock_hit = threading.Event()
+
+        def failing_s2_db():
+            lock_hit.set()
+            raise sqlite3.OperationalError("database is locked")
+
+        with mock.patch.object(deck_server, "s2_db", side_effect=failing_s2_db):
+            with self.assertLogs("deck_server", level="ERROR"):
+                stale_payload, stale_etag = deck_server.get_field_snapshot()
+                self.assertEqual((stale_payload, stale_etag), (warm_payload, warm_etag))
+                self.assertTrue(lock_hit.wait(timeout=1.0))
+                deadline = time.monotonic() + 1.0
+                while time.monotonic() < deadline:
+                    with deck_server._FIELD_CACHE_LOCK:
+                        if not deck_server._FIELD_CACHE["refreshing"]:
+                            break
+                    time.sleep(0.005)
+
+        # Warm snapshot must still be intact (not overwritten with empty error payload)
+        with deck_server._FIELD_CACHE_LOCK:
+            self.assertEqual(deck_server._FIELD_CACHE["payload_bytes"], warm_payload)
+            self.assertEqual(deck_server._FIELD_CACHE["etag"], warm_etag)
+
+        # After lock clears, next call triggers background refresh that updates cache
+        after_payload, after_etag = deck_server.get_field_snapshot()
+        self.assertEqual((after_payload, after_etag), (warm_payload, warm_etag))
+        deadline = time.monotonic() + 1.0
+        refreshed = None
+        while time.monotonic() < deadline:
+            cur_payload, _ = deck_server.get_field_snapshot()
+            cur_parsed = json.loads(cur_payload.decode("utf-8"))
+            if cur_parsed["watch"] == ["w:aa:bb:cc:dd:ee:10"]:
+                refreshed = cur_parsed
+                break
+            time.sleep(0.005)
+        self.assertIsNotNone(refreshed)
+        self.assertEqual(len(refreshed["keys"]), 1)
+
+    def test_quiet_db_window_advances_past_field_window_max_age(self):
+        deck_server.FIELD_CACHE_TTL = 0.02
+        deck_server.FIELD_WINDOW_MAX_AGE = 0.08
+
+        p1, etag1 = deck_server.get_field_snapshot()
+        t1_initial = json.loads(p1.decode("utf-8"))["t1"]
+
+        # Past TTL but before FIELD_WINDOW_MAX_AGE on a quiet DB -> no rebuild
+        time.sleep(0.03)
+        p_mid, etag_mid = deck_server.get_field_snapshot()
+        self.assertEqual((p_mid, etag_mid), (p1, etag1))
+
+        # Past FIELD_WINDOW_MAX_AGE on a quiet DB -> bypasses fingerprint short-circuit
+        time.sleep(0.07)
+        p_stale, etag_stale = deck_server.get_field_snapshot()
+        self.assertEqual((p_stale, etag_stale), (p1, etag1))
+
+        deadline = time.monotonic() + 1.0
+        p2, etag2 = p1, etag1
+        while time.monotonic() < deadline:
+            p2, etag2 = deck_server.get_field_snapshot()
+            if etag2 != etag1:
+                break
+            time.sleep(0.005)
+
+        self.assertNotEqual(etag2, etag1)
+        t1_refreshed = json.loads(p2.decode("utf-8"))["t1"]
+        self.assertGreater(t1_refreshed, t1_initial)
+
+        # Backward wall-clock jump (e.g. NTP adjustment) also triggers window refresh
+        deck_server.FIELD_WINDOW_MAX_AGE = 60.0
+        with deck_server._FIELD_CACHE_LOCK:
+            deck_server._FIELD_CACHE["built_at"] = time.monotonic() - 1.0
+            deck_server._FIELD_CACHE["window_built_at"] = time.time() + 120.0
+
+        p_jump_stale, etag_jump_stale = deck_server.get_field_snapshot()
+        self.assertEqual((p_jump_stale, etag_jump_stale), (p2, etag2))
+
+        deadline = time.monotonic() + 1.0
+        p3, etag3 = p2, etag2
+        while time.monotonic() < deadline:
+            p3, etag3 = deck_server.get_field_snapshot()
+            if etag3 != etag2:
+                break
+            time.sleep(0.005)
+
+        self.assertNotEqual(etag3, etag2)
 
 
 if __name__ == "__main__":
