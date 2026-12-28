@@ -4167,6 +4167,8 @@ class RestBridge {
     this._globalGen = 0;
     this._polling = false;
     this._pollTimer = null;
+    this._pollWatchdog = null;
+    this._pollReqGen = 0;
     this._visBound = false;
     this._layoutPulled = false;
     this._pullingLayout = false;
@@ -4199,6 +4201,9 @@ class RestBridge {
       this._onVis = () => {
         if (typeof document !== "undefined" && document.hidden) {
           this.clearPollTimer();
+          this.clearPollWatchdog();
+          this._pollReqGen = (this._pollReqGen || 0) + 1;
+          this._polling = false;
           this.closeWS(new Error("document hidden"));
         } else {
           if (this.connected && !this.isProxyBase() && this.token && !this._wsAuthFailed) {
@@ -4216,6 +4221,12 @@ class RestBridge {
     if (this._pollTimer) {
       clearTimeout(this._pollTimer);
       this._pollTimer = null;
+    }
+  }
+  clearPollWatchdog() {
+    if (this._pollWatchdog) {
+      clearTimeout(this._pollWatchdog);
+      this._pollWatchdog = null;
     }
   }
   clearWsTimer() {
@@ -4286,6 +4297,9 @@ class RestBridge {
   destroy() {
     this._destroyed = true;
     this.clearPollTimer();
+    this.clearPollWatchdog();
+    this._pollReqGen = (this._pollReqGen || 0) + 1;
+    this._polling = false;
     this.cancelPendingSave();
     if (this._visBound && this._onVis && typeof document !== "undefined" && document.removeEventListener) {
       document.removeEventListener("visibilitychange", this._onVis);
@@ -4461,9 +4475,10 @@ class RestBridge {
     }
     return map;
   }
-  fetchStates(useEtag) {
+  fetchStates(useEtag, reqGen) {
     var self = this;
     var genAtStart = this._stateGen || 0;
+    var checkReqGen = typeof reqGen === "number";
     var headers = { "Content-Type": "application/json" };
     if (this.token && !this.isProxyBase()) {
       headers.Authorization = "Bearer " + this.token;
@@ -4473,6 +4488,9 @@ class RestBridge {
     }
     var path = this.statesPath();
     return fetch(this.base + path, { headers: headers }).then(function(r) {
+      if (self._destroyed || (checkReqGen && self._pollReqGen !== reqGen)) {
+        return null;
+      }
       var et = null;
       if (r.headers && typeof r.headers.get === "function") {
         et = r.headers.get("ETag") || r.headers.get("etag");
@@ -4491,6 +4509,9 @@ class RestBridge {
         });
       }
       return r.json().then(function(data) {
+        if (self._destroyed || (checkReqGen && self._pollReqGen !== reqGen)) {
+          return null;
+        }
         if ((self._stateGen || 0) === genAtStart) {
           if (et) self._etag = et;
         } else {
@@ -4501,7 +4522,10 @@ class RestBridge {
     });
   }
   async connect() {
+    if (this._destroyed) return;
+    var self = this;
     this.clearPollTimer();
+    this.clearPollWatchdog();
     this.closeWS(new Error("reconnecting"));
     this.wsRetry = 0;
     this._wsAuthFailed = false;
@@ -4510,11 +4534,29 @@ class RestBridge {
     this._entityGen = {};
     this._globalGen = 0;
     this._polling = true;
+    this._pollReqGen = (this._pollReqGen || 0) + 1;
+    var reqGen = this._pollReqGen;
+    this._pollWatchdog = setTimeout(function() {
+      if (self._destroyed || self._pollReqGen !== reqGen) return;
+      self._pollWatchdog = null;
+      self._pollReqGen = (self._pollReqGen || 0) + 1;
+      self._polling = false;
+      if (!self.isProxyBase() && !self.autoTried) {
+        self.autoTried = true;
+        self.autoAuth();
+        return;
+      }
+      self._onPollFailure(new Error("states request timeout"));
+    }, 10000);
     try {
-      const st = await this.fetchStates(false);
+      const st = await this.fetchStates(false, reqGen);
+      if (this._destroyed || this._pollReqGen !== reqGen) return;
+      this.clearPollWatchdog();
       this._polling = false;
       this._onStatesSuccess(st, true);
     } catch (e) {
+      if (this._destroyed || this._pollReqGen !== reqGen) return;
+      this.clearPollWatchdog();
       this._polling = false;
       if (!this.isProxyBase() && !this.autoTried) {
         this.autoTried = true;
@@ -4635,10 +4677,22 @@ class RestBridge {
     if (this._polling) return Promise.resolve();
     var self = this;
     this.clearPollTimer();
+    this.clearPollWatchdog();
     this._polling = true;
+    this._pollReqGen = (this._pollReqGen || 0) + 1;
+    var reqGen = this._pollReqGen;
     var wasConnected = this.connected;
     var pollGen = this._stateGen || 0;
-    return this.fetchStates(wasConnected).then(function(st) {
+    this._pollWatchdog = setTimeout(function() {
+      if (self._destroyed || self._pollReqGen !== reqGen) return;
+      self._pollWatchdog = null;
+      self._pollReqGen = (self._pollReqGen || 0) + 1;
+      self._polling = false;
+      self._onPollFailure(new Error("states request timeout"));
+    }, 10000);
+    return this.fetchStates(wasConnected, reqGen).then(function(st) {
+      if (self._destroyed || self._pollReqGen !== reqGen) return;
+      self.clearPollWatchdog();
       self._polling = false;
       if ((self._stateGen || 0) !== pollGen) {
         self._etag = null;
@@ -4652,6 +4706,8 @@ class RestBridge {
       self._entityGen = {};
       self._onStatesSuccess(st, !wasConnected);
     }, function(e) {
+      if (self._destroyed || self._pollReqGen !== reqGen) return;
+      self.clearPollWatchdog();
       self._polling = false;
       self._onPollFailure(e);
     });
