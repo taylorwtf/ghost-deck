@@ -1141,6 +1141,16 @@ class TestSleepSceneQuietingBrowser(unittest.TestCase):
             this.close = function() { this.readyState = 3; };
             window.__wsInstances.push(this);
         };
+        var _origFetch = window.fetch;
+        window.fetch = function(url) {
+            var u = String(url || '');
+            if (u.indexOf('/api/acks') >= 0 || u.indexOf('/api/hist') >= 0 ||
+                u.indexOf('/api/insights') >= 0 || u.indexOf('/api/meta') >= 0 ||
+                u.indexOf('/api/hists') >= 0) {
+                return Promise.reject(new Error('stubbed in test'));
+            }
+            return _origFetch.apply(this, arguments);
+        };
         """
         ctx, page, errors = self._open_page(init_script=ws_stub_init, boot_param="0")
         try:
@@ -1172,6 +1182,7 @@ class TestSleepSceneQuietingBrowser(unittest.TestCase):
                 """() => {
                     _LAST_FETCH.hist = Date.now();
                     _LAST_FETCH.ins = Date.now();
+                    _LAST_FETCH.fm = Date.now();
                     var nowS = Date.now() / 1000;
                     var sock = window.__wsInstances[window.__wsInstances.length - 1];
                     sock.onmessage({
