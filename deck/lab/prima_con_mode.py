@@ -249,7 +249,11 @@ def detect_wireless_tcp_adb(
     env: Mapping[str, str],
     command_runner: CommandRunner = default_command_runner,
 ) -> Optional[Dict[str, Any]]:
-    """Detect wireless TCP/mDNS ADB via ``ANDROID_SERIAL``, ``service.adb.tcp.port``, or ``persist.adb.tcp.port``."""
+    """Detect wireless TCP/TLS/mDNS ADB via ``ANDROID_SERIAL`` or Android ADB system properties.
+
+    Inspects ``ANDROID_SERIAL``, ``service.adb.tcp.port``, ``persist.adb.tcp.port``,
+    Android 11+ TLS ``service.adb.tls.port``, and ``persist.adb.tls_server.enable``.
+    """
     android_serial = env.get("ANDROID_SERIAL", "").strip()
     if android_serial and is_wireless_adb_serial(android_serial):
         return {
@@ -258,7 +262,7 @@ def detect_wireless_tcp_adb(
             "android_serial": android_serial,
         }
 
-    for prop in ("service.adb.tcp.port", "persist.adb.tcp.port"):
+    for prop in ("service.adb.tcp.port", "persist.adb.tcp.port", "service.adb.tls.port"):
         tcp_port_res = command_runner(["getprop", prop], 3.0)
         if tcp_port_res.returncode == 0 and not tcp_port_res.timed_out:
             raw_port = tcp_port_res.stdout.strip()
@@ -273,6 +277,15 @@ def detect_wireless_tcp_adb(
                         "tcp_adb_source": prop,
                         "adb_tcp_port": port_val,
                     }
+
+    tls_enable_res = command_runner(["getprop", "persist.adb.tls_server.enable"], 3.0)
+    if tls_enable_res.returncode == 0 and not tls_enable_res.timed_out:
+        if tls_enable_res.stdout.strip().lower() in {"1", "true"}:
+            return {
+                "tcp_adb_detected": True,
+                "tcp_adb_source": "persist.adb.tls_server.enable",
+                "adb_tls_enabled": True,
+            }
     return None
 
 
@@ -283,7 +296,7 @@ def check_transport_safety(
     usb_functions_path: PathLike = Path(DEFAULT_USB_FUNCTIONS_PATH),
     command_runner: CommandRunner = default_command_runner,
 ) -> Dict[str, Any]:
-    """Verify session is NOT over Wi-Fi SSH or wireless TCP ADB and USB ADB is active."""
+    """Verify session is NOT over Wi-Fi SSH or wireless TCP/TLS ADB and USB ADB is active."""
     ssh_vars_present = [var for var in _SSH_ENV_VARS if env.get(var, "").strip()]
     if ssh_vars_present:
         return {
