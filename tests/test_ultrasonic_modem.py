@@ -2633,14 +2633,27 @@ class TestFailClosedAudioProbeAndGateValidation(unittest.TestCase):
             "sys.exit(0)\n",
         )
 
-        conc = hf_sweep.run_concurrent_duplex_probe(
-            rate=48000,
-            tone_hz=19000.0,
-            window_s=1.0,
-            tinycap_bin=fast_cap,
-            tinyplay_bin=tracking_play,
-            alsa_lock=self.alsa_lock,
-        )
+        from unittest import mock
+
+        orig_wait = hf_sweep.acoustic_probe._wait_capture_ready
+
+        def _wait_after_fast_exit(proc, cap_wav, *args, **kwargs):
+            proc.wait(timeout=5.0)
+            return orig_wait(proc, cap_wav, *args, **kwargs)
+
+        with mock.patch.object(
+            hf_sweep.acoustic_probe,
+            "_wait_capture_ready",
+            side_effect=_wait_after_fast_exit,
+        ):
+            conc = hf_sweep.run_concurrent_duplex_probe(
+                rate=48000,
+                tone_hz=19000.0,
+                window_s=1.0,
+                tinycap_bin=fast_cap,
+                tinyplay_bin=tracking_play,
+                alsa_lock=self.alsa_lock,
+            )
         self.assertEqual(conc["status"], STANDBY_UNSUPPORTED_RATE)
         self.assertIsNone(conc["play_returncode"])
         self.assertIsNone(conc["metrics"])

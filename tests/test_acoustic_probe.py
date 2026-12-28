@@ -3776,16 +3776,27 @@ class TestAcousticProbeWavValidationAndNullSpectrum(unittest.TestCase):
             "sys.exit(0)\n",
         )
 
-        probe = acoustic_probe.run_capture_probe(
-            rate=48000,
-            channels=1,
-            window_s=0.2,
-            carrier_hz=19000.0,
-            active_mode=True,
-            tinycap_bin=fast_cap,
-            tinyplay_bin=tracking_play,
-            alsa_lock=self.lock_path,
-        )
+        from unittest import mock
+
+        orig_wait = acoustic_probe._wait_capture_ready
+
+        def _wait_after_fast_exit(proc, cap_wav, *args, **kwargs):
+            proc.wait(timeout=5.0)
+            return orig_wait(proc, cap_wav, *args, **kwargs)
+
+        with mock.patch.object(
+            acoustic_probe, "_wait_capture_ready", side_effect=_wait_after_fast_exit
+        ):
+            probe = acoustic_probe.run_capture_probe(
+                rate=48000,
+                channels=1,
+                window_s=0.2,
+                carrier_hz=19000.0,
+                active_mode=True,
+                tinycap_bin=fast_cap,
+                tinyplay_bin=tracking_play,
+                alsa_lock=self.lock_path,
+            )
         self.assertEqual(probe["status"], acoustic_probe.STANDBY_UNSUPPORTED_RATE)
         self.assertIsNone(probe["play_returncode"])
         self.assertIsNone(probe["spectrum"])
