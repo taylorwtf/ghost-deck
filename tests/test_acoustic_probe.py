@@ -3820,5 +3820,286 @@ class TestAcousticProbeWavValidationAndNullSpectrum(unittest.TestCase):
         self.assertIn("channel mismatch", probe.get("detail", ""))
 
 
+class TestNoiseFloorGuardsAndFailClosedGates(unittest.TestCase):
+    def test_analyze_spectrum_rejects_64_sample_96khz_gaussian_noise(self):
+        rng = random.Random(42)
+        samples = [rng.gauss(0.0, 0.05) for _ in range(64)]
+        self.assertIsNone(
+            acoustic_probe.analyze_spectrum(samples, 96000, carrier_hz=19000.0)
+        )
+
+    def test_analyze_spectrum_rejects_inverted_and_invalid_noise_bounds(self):
+        rng = random.Random(101)
+        fs = 48000
+        samples = [rng.gauss(0.0, 0.05) for _ in range(16384)]
+
+        # Inverted bounds (250.0, 200.0) and other invalid bounds must return None
+        for inner, outer in (
+            (250.0, 200.0),
+            (250.0, 250.0),
+            (0.0, 1000.0),
+            (-100.0, 1000.0),
+            (float("nan"), 1000.0),
+            (250.0, float("inf")),
+            (250.0, float("nan")),
+            ("bad", 1000.0),
+        ):
+            self.assertIsNone(
+                acoustic_probe.analyze_spectrum(
+                    samples,
+                    fs,
+                    carrier_hz=19000.0,
+                    noise_inner_hz=inner,
+                    noise_outer_hz=outer,
+                ),
+                "Expected None for invalid noise bounds (%r, %r)" % (inner, outer),
+            )
+
+        # Narrow band spanning fewer than MIN_NOISE_BINS FFT bins (n=1024 -> df=46.875 Hz, width=20 Hz -> <=2 bins)
+        short_samples = [
+            0.4 * math.sin(2.0 * math.pi * 19000.0 * i / fs) + rng.gauss(0.0, 0.005)
+            for i in range(1024)
+        ]
+        self.assertIsNone(
+            acoustic_probe.analyze_spectrum(
+                short_samples,
+                fs,
+                carrier_hz=19000.0,
+                noise_inner_hz=250.0,
+                noise_outer_hz=270.0,
+            )
+        )
+
+    def test_analyze_spectrum_mainlobe_clearance_boundaries(self):
+        rng = random.Random(17)
+        fs = 48000
+
+        def _tone(n):
+            return [
+                0.4 * math.sin(2.0 * math.pi * 19000.0 * i / fs) + rng.gauss(0.0, 0.005)
+                for i in range(n)
+            ]
+
+        # 512 samples -> df=93.75 Hz, mainlobe_half_bw_hz=375.0 Hz >= 250.0 -> rejected
+        self.assertIsNone(
+            acoustic_probe.analyze_spectrum(_tone(512), fs, carrier_hz=19000.0)
+        )
+        # 1024 samples -> df=46.875 Hz, mainlobe_half_bw_hz=187.5 Hz < 250.0 -> accepted
+        spec = acoustic_probe.analyze_spectrum(_tone(1024), fs, carrier_hz=19000.0)
+        self.assertIsNotNone(spec)
+        self.assertGreater(spec["snr_db"], 20.0)
+        # Exact equality boundary (mainlobe_half_bw_hz == noise_inner_hz == 187.5 Hz) -> rejected
+        self.assertIsNone(
+            acoustic_probe.analyze_spectrum(
+                _tone(1024),
+                fs,
+                carrier_hz=19000.0,
+                noise_inner_hz=187.5,
+                noise_outer_hz=1000.0,
+            )
+        )
+
+    def test_evaluate_graduation_gates_rejects_non_finite_cw_and_fmcw_metrics(self):
+        def _cw_probe(**spec_overrides):
+            spec = {
+                "analysis_mode": acoustic_probe.ANALYSIS_MODE_CW_DOPPLER,
+                "bin_width_hz": 2.93,
+                "doppler_band_hz": [20.0, 200.0],
+                "doppler_resolved": True,
+                "snr_db": 30.0,
+                "doppler": {"dominant_snr_db": 22.0},
+            }
+            spec.update(spec_overrides)
+            return {
+                "status": "OK",
+                "rate_hz": 48000,
+                "captured_sample_rate_hz": 48000,
+                "channels": 1,
+                "captured_channels": 1,
+                "clean_sigint_exit": True,
+                "non_zero_frames": 48000,
+                "spectrum": spec,
+            }
+
+        def _fmcw_probe(**spec_overrides):
+            spec = {
+                "analysis_mode": acoustic_probe.ANALYSIS_MODE_FMCW_DECHIRP,
+                "chirp_synced": True,
+                "sync_peak_ratio": 12.0,
+                "sweeps_analyzed": 4,
+                "beat_snr_db": 25.0,
+                "motion_contrast_db": 18.0,
+            }
+            spec.update(spec_overrides)
+            return {
+                "status": "OK",
+                "rate_hz": 48000,
+                "captured_sample_rate_hz": 48000,
+                "channels": 1,
+                "captured_channels": 1,
+                "clean_sigint_exit": True,
+                "non_zero_frames": 48000,
+                "spectrum": spec,
+            }
+
+        # Sanity: valid CW and FMCW probes pass Gate 2
+        self.assertEqual(
+            acoustic_probe.evaluate_graduation_gates([_cw_probe()])[
+                "gate_2_signal_and_doppler"
+            ]["status"],
+            "PASS",
+        )
+        self.assertEqual(
+            acoustic_probe.evaluate_graduation_gates([_fmcw_probe()])[
+                "gate_2_signal_and_doppler"
+            ]["status"],
+            "PASS",
+        )
+
+        bad_values = (float("nan"), float("inf"), float("-inf"), "bad", True)
+
+        # CW malformed metrics must all FAIL Gate 2
+        for bad in bad_values:
+            for label, probe in (
+                ("bin_width_hz", _cw_probe(bin_width_hz=bad)),
+                ("doppler_min_hz", _cw_probe(doppler_band_hz=[bad, 200.0])),
+                ("snr_db", _cw_probe(snr_db=bad)),
+                ("dominant_snr_db", _cw_probe(doppler={"dominant_snr_db": bad})),
+            ):
+                gates = acoustic_probe.evaluate_graduation_gates([probe])
+                self.assertEqual(
+                    gates["gate_2_signal_and_doppler"]["status"],
+                    "FAIL",
+                    "CW Gate 2 must FAIL for %s=%r" % (label, bad),
+                )
+
+        # FMCW malformed metrics must all FAIL Gate 2
+        for bad in bad_values:
+            for label, probe in (
+                ("beat_snr_db", _fmcw_probe(beat_snr_db=bad)),
+                ("motion_contrast_db", _fmcw_probe(motion_contrast_db=bad)),
+                ("sync_peak_ratio", _fmcw_probe(sync_peak_ratio=bad)),
+                ("sweeps_analyzed", _fmcw_probe(sweeps_analyzed=bad)),
+            ):
+                gates = acoustic_probe.evaluate_graduation_gates([probe])
+                self.assertEqual(
+                    gates["gate_2_signal_and_doppler"]["status"],
+                    "FAIL",
+                    "FMCW Gate 2 must FAIL for %s=%r" % (label, bad),
+                )
+
+        # Malformed min_snr_db must FAIL Gate 2 even for valid probes
+        for bad in bad_values:
+            gates_cw = acoustic_probe.evaluate_graduation_gates(
+                [_cw_probe()], min_snr_db=bad
+            )
+            self.assertEqual(
+                gates_cw["gate_2_signal_and_doppler"]["status"],
+                "FAIL",
+                "CW Gate 2 must FAIL for min_snr_db=%r" % (bad,),
+            )
+            gates_fmcw = acoustic_probe.evaluate_graduation_gates(
+                [_fmcw_probe()], min_snr_db=bad
+            )
+            self.assertEqual(
+                gates_fmcw["gate_2_signal_and_doppler"]["status"],
+                "FAIL",
+                "FMCW Gate 2 must FAIL for min_snr_db=%r" % (bad,),
+            )
+
+    def test_analyze_fmcw_1_5_sweep_fallback_clears_sync_state(self):
+        from unittest import mock
+
+        fs = 48000
+        sweep_s = 0.1
+        sweep_frames = int(round(fs * sweep_s))  # 4800
+        f0 = 19000.0
+        f1 = 21000.0
+        bw = f1 - f0
+        k_slope = bw / (sweep_frames / float(fs))
+
+        # Construct a 1.5-sweep capture (7200 samples) where the chirp begins at offset 3000,
+        # leaving only 4200 < 4800 samples after sync_offset -> available_sweeps == 0 -> fallback to 0.
+        chirp = [
+            0.5
+            * math.sin(
+                2.0
+                * math.pi
+                * (f0 * (i / float(fs)) + 0.5 * k_slope * (i / float(fs)) ** 2)
+            )
+            for i in range(sweep_frames)
+        ]
+        n_total = int(1.5 * sweep_frames)  # 7200
+        samples = [0.0] * 3000 + chirp[: n_total - 3000]
+        self.assertEqual(len(samples), 7200)
+
+        # Verify both natural sync detection and explicit sync_offset=3000 fallback
+        with mock.patch.object(
+            acoustic_probe,
+            "_find_chirp_sync_offset",
+            return_value=(3000, 14.5),
+        ):
+            res = acoustic_probe.analyze_fmcw(
+                samples,
+                fs,
+                freq_start_hz=f0,
+                freq_end_hz=f1,
+                sweep_s=sweep_s,
+            )
+        self.assertIsNotNone(res)
+        self.assertEqual(res["sync_offset_samples"], 0)
+        self.assertFalse(res["chirp_synced"])
+        self.assertEqual(res["sync_peak_ratio"], 0.0)
+
+        # Also verify unmocked 1.5-sweep shifted capture never reports chirp_synced=True with sync_offset_samples=0
+        res_unmocked = acoustic_probe.analyze_fmcw(
+            samples,
+            fs,
+            freq_start_hz=f0,
+            freq_end_hz=f1,
+            sweep_s=sweep_s,
+        )
+        self.assertIsNotNone(res_unmocked)
+        self.assertEqual(res_unmocked["sync_offset_samples"], 0)
+        self.assertFalse(res_unmocked["chirp_synced"])
+        self.assertEqual(res_unmocked["sync_peak_ratio"], 0.0)
+
+    def test_shared_noise_floor_helper_used_by_cw_and_hf_sweep(self):
+        from unittest import mock
+
+        if REPO_ROOT not in sys.path:
+            sys.path.insert(0, REPO_ROOT)
+        from deck.lab import acoustic_probe as pkg_acoustic_probe
+        from deck.lab.ultrasonic_modem import hf_sweep
+
+        self.assertEqual(acoustic_probe.MIN_NOISE_BINS, 4)
+        self.assertEqual(hf_sweep.MIN_NOISE_BINS, 4)
+
+        rng = random.Random(7)
+        fs = 48000
+        samples = [
+            0.4 * math.sin(2.0 * math.pi * 19000.0 * i / fs) + rng.gauss(0.0, 0.005)
+            for i in range(2048)
+        ]
+
+        with mock.patch.object(
+            acoustic_probe,
+            "compute_adjacent_noise_floor",
+            wraps=acoustic_probe.compute_adjacent_noise_floor,
+        ) as spy_cw:
+            cw_res = acoustic_probe.analyze_spectrum(samples, fs, carrier_hz=19000.0)
+            self.assertIsNotNone(cw_res)
+            self.assertEqual(spy_cw.call_count, 1)
+
+        with mock.patch.object(
+            pkg_acoustic_probe,
+            "compute_adjacent_noise_floor",
+            wraps=pkg_acoustic_probe.compute_adjacent_noise_floor,
+        ) as spy_hf:
+            hf_res = hf_sweep.analyze_tone_response(samples, fs, 19000.0)
+            self.assertIsNotNone(hf_res)
+            self.assertEqual(spy_hf.call_count, 1)
+
+
 if __name__ == "__main__":
     unittest.main()
