@@ -84,6 +84,7 @@ from deck.lab.chronometer.sources import (
     ingest_gnss_stream_bytes,
     ingest_nmea_rmc,
     ingest_ubx_nav_pvt,
+    monotonic_raw_now,
     read_gnss_jsonl_tail,
     read_gnss_status_file,
     read_modem_qc_offset,
@@ -3243,6 +3244,175 @@ class TestChronometerLab(unittest.TestCase):
         self.assertEqual(st_c["cumulative_absorbed_slew_us"], 400_000)
         self.assertEqual(st_c["remaining_slew_us"], 100_000)
         self.assertFalse(disc_fb.eperm_latched)
+
+    def test_default_monotonic_raw_clock_and_fallbacks(self) -> None:
+        """LanNtpServer and ClockDiscipliner default to monotonic_raw_now with safe fallbacks."""
+        self.assertIs(_monotonic_now, monotonic_raw_now)
+
+        discipliner = ClockDiscipliner(apply_enabled=False, capabilities={})
+        server = LanNtpServer(bind_addr="127.0.0.1", port=0)
+        self.assertIs(discipliner._monotonic_fn, monotonic_raw_now)
+        self.assertIs(server.monotonic_fn, monotonic_raw_now)
+
+        raw_clock_id = getattr(time, "CLOCK_MONOTONIC_RAW", 4)
+        with mock.patch.object(time, "CLOCK_MONOTONIC_RAW", raw_clock_id, create=True):
+            with mock.patch.object(
+                time, "clock_gettime", return_value=4321.5, create=True
+            ) as mock_gettime:
+                with mock.patch.object(time, "monotonic", return_value=9999.0):
+                    self.assertAlmostEqual(monotonic_raw_now(), 4321.5, places=6)
+                    mock_gettime.assert_called_once_with(raw_clock_id)
+
+        # Fallback when CLOCK_MONOTONIC_RAW is unavailable
+        with mock.patch.object(time, "CLOCK_MONOTONIC_RAW", None, create=True):
+            with mock.patch.object(time, "monotonic", return_value=5432.125):
+                self.assertAlmostEqual(monotonic_raw_now(), 5432.125, places=6)
+
+        # Fallback when clock_gettime raises OSError
+        with mock.patch.object(time, "CLOCK_MONOTONIC_RAW", raw_clock_id, create=True):
+            with mock.patch.object(
+                time,
+                "clock_gettime",
+                side_effect=OSError(errno.EINVAL, "CLOCK_MONOTONIC_RAW unsupported"),
+                create=True,
+            ):
+                with mock.patch.object(time, "monotonic", return_value=6543.25):
+                    self.assertAlmostEqual(monotonic_raw_now(), 6543.25, places=6)
+
+    def test_default_monotonic_raw_prevents_false_standby_during_slew(self) -> None:
+        """Default CLOCK_MONOTONIC_RAW keeps LIVE_GNSS across +0.40s slews (60s polls and 540s gap)."""
+        caps_ok = {
+            "can_discipline": True,
+            "clock_adjtime": {"supported": True},
+            "adjtimex": {"supported": True},
+        }
+        raw_clock_id = getattr(time, "CLOCK_MONOTONIC_RAW", 4)
+        req = build_client_query(tx_unix=1766091000.0)
+
+        def _run_slew_scenario(poll_dts: list[float]) -> None:
+            wall_now = [1766091000.0]
+            true_utc = [1766091000.40]
+            raw_mono = [1000.0]
+            slewed_mono = [1000.0]
+            libc_ok = _FakeLibc(rc=0)
+
+            def _fake_clock_gettime(clk_id: int) -> float:
+                if clk_id == raw_clock_id:
+                    return raw_mono[0]
+                return slewed_mono[0]
+
+            with (
+                mock.patch.object(time, "CLOCK_MONOTONIC_RAW", raw_clock_id, create=True),
+                mock.patch.object(
+                    time, "clock_gettime", side_effect=_fake_clock_gettime, create=True
+                ),
+                mock.patch.object(
+                    time, "monotonic", side_effect=lambda: slewed_mono[0]
+                ),
+            ):
+                # Instantiate with default monotonic_fn (monotonic_raw_now)
+                discipliner = ClockDiscipliner(
+                    apply_enabled=True,
+                    capabilities=caps_ok,
+                    libc=libc_ok,
+                )
+                server = LanNtpServer(
+                    bind_addr="127.0.0.1",
+                    port=0,
+                    clock_fn=lambda: wall_now[0],
+                    max_gnss_age_s=1500.0,
+                )
+
+                sample = TimeSample(
+                    source="gnss_status",
+                    state=STATE_LIVE_GNSS,
+                    stratum=1,
+                    ref_id="GNSS",
+                    ref_epoch=true_utc[0],
+                    local_ts=wall_now[0],
+                    offset_s=0.40,
+                    age_s=0.0,
+                    utc_time=utc_iso(true_utc[0]),
+                )
+                disc = discipliner.apply(sample)
+                self.assertEqual(disc["remaining_slew_us"], 400_000)
+                server.update_reference(
+                    {
+                        "state": STATE_LIVE_GNSS,
+                        "stratum": 1,
+                        "ref_id": "GNSS",
+                        "offset_s": sample.offset_s,
+                        "sample": sample,
+                    },
+                    discipline_status=disc,
+                )
+
+                for dt in poll_dts:
+                    raw_mono[0] += dt
+                    true_utc[0] += dt
+                    absorbed_us = libc_ok.advance_slew(dt)
+                    absorbed_s = absorbed_us / 1_000_000.0
+                    # On Linux, both CLOCK_REALTIME and CLOCK_MONOTONIC slew together,
+                    # whereas CLOCK_MONOTONIC_RAW advances unadjusted by dt only.
+                    wall_now[0] += dt + absorbed_s
+                    slewed_mono[0] += dt + absorbed_s
+
+                    disc = discipliner.apply(sample)
+                    server.update_reference(
+                        {
+                            "state": STATE_LIVE_GNSS,
+                            "stratum": 1,
+                            "ref_id": "GNSS",
+                            "offset_s": sample.offset_s,
+                            "sample": sample,
+                        },
+                        discipline_status=disc,
+                    )
+                    self.assertIsNone(server._step_mono)
+                    self.assertEqual(server._ref_state.state, STATE_LIVE_GNSS)
+                    self.assertEqual(server._ref_state.stratum, 1)
+                    self.assertEqual(server._ref_state.ref_id, "GNSS")
+
+                    built = build_ntp_reply(
+                        req,
+                        server._ref_state,
+                        recv_unix=wall_now[0],
+                        tx_unix=wall_now[0] + 0.001,
+                        recv_mono=monotonic_raw_now(),
+                    )
+                    assert built is not None
+                    pkt, is_standby = built
+                    self.assertFalse(is_standby)
+                    rep = decode_ntp_packet(pkt)
+                    assert rep is not None
+                    self.assertEqual(rep["li"], NTP_LI_NONE)
+                    self.assertEqual(rep["stratum"], 1)
+                    self.assertEqual(rep["ref_id_ascii"], "GNSS")
+
+                # A genuine external wall-clock step (> MAX_CLOCK_STEP_S) must still demote
+                raw_mono[0] += 10.0
+                slewed_mono[0] += 10.0
+                wall_now[0] += 10.0 + 0.40
+                disc = discipliner.apply(sample)
+                server.update_reference(
+                    {
+                        "state": STATE_LIVE_GNSS,
+                        "stratum": 1,
+                        "ref_id": "GNSS",
+                        "offset_s": sample.offset_s,
+                        "sample": sample,
+                    },
+                    discipline_status=disc,
+                )
+                self.assertIsNotNone(server._step_mono)
+                self.assertEqual(server._ref_state.state, STATE_STANDBY)
+                self.assertEqual(server._ref_state.stratum, NTP_STRATUM_UNSYNC)
+
+        # 1. Periodic 60s polls across 840s (crosses 270ms at 540s and completes +0.40s at 800s)
+        _run_slew_scenario([60.0] * 14)
+
+        # 2. Single 540s gap absorbing +0.270s (> MAX_CLOCK_STEP_S=0.25s) in one jump, then finishing slew
+        _run_slew_scenario([540.0, 260.0])
 
 
 if __name__ == "__main__":
