@@ -166,8 +166,17 @@ case "$cmd" in
     fi
     img_path="$1"
     python3 - "$img_path" "$no_decomp" <<'PYEOF'
-import gzip, os, struct, sys, zlib
+import gzip, os, struct, sys, time, zlib
 from pathlib import Path
+
+ready_file = os.environ.get("MOCK_UNPACK_READY_FILE")
+release_file = os.environ.get("MOCK_UNPACK_RELEASE_FILE")
+if ready_file and not os.path.exists(ready_file):
+    Path(ready_file).write_text("ready\n", encoding="utf-8")
+    if release_file:
+        deadline = time.monotonic() + 5.0
+        while not os.path.exists(release_file) and time.monotonic() < deadline:
+            time.sleep(0.02)
 
 img_bytes = Path(sys.argv[1]).read_bytes()
 no_decomp = sys.argv[2] == "1"
@@ -724,6 +733,95 @@ print(f"kernel_match={k_match},ramdisk_match={r_match}")
 PYEOF
 )
 assert_eq "repack without -n double-compresses payloads and fails raw SHA-256 check" "kernel_match=False,ramdisk_match=False" "$NEG_SHA_CHECK"
+
+# Signal interruption tests: SIGINT (130) and SIGTERM (143) run cleanup once and exit immediately
+for _sig_pair in "INT:130" "TERM:143"; do
+  _sig_name="${_sig_pair%%:*}"
+  _sig_expected_rc="${_sig_pair#*:}"
+  SIG_CASE_DIR="$TMPDIR_ROOT/sig_${_sig_name}"
+  SIG_TMPDIR="$SIG_CASE_DIR/tmp"
+  SIG_OUT_DIR="$SIG_CASE_DIR/out"
+  SIG_BAK_DIR="$SIG_CASE_DIR/bak"
+  SIG_READY="$SIG_CASE_DIR/unpack.ready"
+  SIG_RELEASE="$SIG_CASE_DIR/unpack.release"
+  mkdir -p "$SIG_TMPDIR" "$SIG_OUT_DIR"
+
+  SIG_RESULT=$(python3 - "$LAB_DIR/swap_boot_kernel.sh" "$STOCK_BOOT" "$VALID_IMG" \
+    "$SIG_BAK_DIR" "$SIG_OUT_DIR/swapped.img" "$MOCK_BIN/mock_magiskboot" \
+    "$SIG_TMPDIR" "$SIG_READY" "$SIG_RELEASE" "$_sig_name" <<'PYEOF'
+import os, signal, subprocess, sys, time
+from pathlib import Path
+
+(
+    script_path,
+    boot_img,
+    kernel_img,
+    backup_dir,
+    out_img,
+    magiskboot,
+    sig_tmpdir,
+    ready_file,
+    release_file,
+    sig_name,
+) = sys.argv[1:11]
+
+env = os.environ.copy()
+env["DECK_LAB_KERNEL_TIER1"] = "1"
+env["TMPDIR"] = sig_tmpdir
+env["MOCK_UNPACK_READY_FILE"] = ready_file
+env["MOCK_UNPACK_RELEASE_FILE"] = release_file
+
+def reset_signals():
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+
+proc = subprocess.Popen(
+    [
+        "/bin/sh",
+        script_path,
+        "--boot", boot_img,
+        "--kernel", kernel_img,
+        "--backup-dir", backup_dir,
+        "--out", out_img,
+        "--magiskboot", magiskboot,
+    ],
+    env=env,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+    text=True,
+    preexec_fn=reset_signals,
+)
+
+deadline = time.monotonic() + 5.0
+while not os.path.exists(ready_file) and time.monotonic() < deadline:
+    if proc.poll() is not None:
+        break
+    time.sleep(0.02)
+
+saw_workdir = any(
+    name.startswith("deck_tier1_swap.") for name in os.listdir(sig_tmpdir)
+)
+sig_num = getattr(signal, f"SIG{sig_name}")
+if proc.poll() is None:
+    os.kill(proc.pid, sig_num)
+Path(release_file).write_text("go\n", encoding="utf-8")
+_, stderr = proc.communicate(timeout=10)
+leftover_tmp = sorted(os.listdir(sig_tmpdir))
+leftover_out = sorted(os.listdir(os.path.dirname(out_img)))
+bak_exists = os.path.exists(backup_dir)
+print(
+    f"rc={proc.returncode},saw_workdir={saw_workdir},"
+    f"leftover_tmp={len(leftover_tmp)},leftover_out={len(leftover_out)},"
+    f"bak_exists={bak_exists}"
+)
+if stderr.strip():
+    sys.stderr.write(stderr)
+PYEOF
+  )
+  assert_eq "swap_boot_kernel SIG${_sig_name} exits ${_sig_expected_rc} and cleans up all artifacts" \
+    "rc=${_sig_expected_rc},saw_workdir=True,leftover_tmp=0,leftover_out=0,bak_exists=False" \
+    "$SIG_RESULT"
+done
 
 # ==============================================================================
 # 3. rollback_boot.sh tests
