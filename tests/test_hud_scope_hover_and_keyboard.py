@@ -653,7 +653,7 @@ class TestHudScopeHoverAndKeyboardBrowser(unittest.TestCase):
                                         if (fs === "#0b1120" && y === 10 && h === 15 && w === 84) {
                                             freqChips.push({ x: x, y: y, w: w, h: h });
                                         }
-                                        if (fs === "#e21b79" && y === 9 && h === 15) {
+                                        if (fs === "#e21b79" && y === 1 && h === 24) {
                                             lockPills.push({ x: x, y: y, w: w, h: h });
                                         }
                                         return origFillRect.apply(this, arguments);
@@ -718,7 +718,7 @@ class TestHudScopeHoverAndKeyboardBrowser(unittest.TestCase):
                             f"Expected >= 2 stacked [LOCK] lanes ({label}/{sub_key}), got {distinct_rows}",
                         )
                         cyan = cyans[0]
-                        # Cyan top edge must stay strictly below freq chip (y=10..25) and +N LOCK pill (y=9..24)
+                        # Cyan top edge must stay strictly below freq chip (y=10..25) and +N LOCK pill (y=1..25)
                         self.assertGreaterEqual(
                             cyan["t"],
                             26,
@@ -1085,14 +1085,16 @@ class TestHudScopeHoverAndKeyboardBrowser(unittest.TestCase):
                     var scaleY = r.height / logH;
                     var cssX = r.left + ((p.x + p.w * 0.5) * scaleX);
                     var cssY = r.top + ((p.y + p.h * 0.5) * scaleY);
+                    var aboveY = r.top + (p.y * scaleY) - 1;
+                    var belowY = r.top + ((p.y + p.h) * scaleY) + 2;
 
                     // Pointer move over pill should set pointer cursor without clobbering hover/pin
                     sc.dispatchEvent(new MouseEvent("mousemove", { clientX: cssX, clientY: cssY, bubbles: true }));
                     var pillCursor = sc.style.cursor;
                     var hoverAfterMove = window.HUD_HOVER;
 
-                    // Expanded hit area: 4px above and 5px left of visual pill still hit pill
-                    sc.dispatchEvent(new MouseEvent("mousemove", { clientX: r.left + ((p.x - 5) * scaleX), clientY: r.top + ((p.y - 4) * scaleY), bubbles: true }));
+                    // Expanded hit area: 3 CSS px left and 1 CSS px above visual pill still hit pill
+                    sc.dispatchEvent(new MouseEvent("mousemove", { clientX: r.left + (p.x * scaleX) - 3, clientY: aboveY, bubbles: true }));
                     var expandedCursor = sc.style.cursor;
 
                     // 5px below visual pill over empty canvas is outside pill hit area
@@ -1103,6 +1105,8 @@ class TestHudScopeHoverAndKeyboardBrowser(unittest.TestCase):
                         pill: { x: p.x, y: p.y, w: p.w, h: p.h, keys: p.keys.slice(), cycleKeys: p.cycleKeys.slice(), label: p.label },
                         cssX: cssX,
                         cssY: cssY,
+                        aboveY: aboveY,
+                        belowY: belowY,
                         belowPillCssY: belowPillCssY,
                         emptyCanvasCssX: emptyCanvasCssX,
                         pillCursor: pillCursor,
@@ -1111,8 +1115,8 @@ class TestHudScopeHoverAndKeyboardBrowser(unittest.TestCase):
                     };
                 }"""
             )
-            self.assertEqual(setup["pill"]["y"], 9)
-            self.assertEqual(setup["pill"]["h"], 15)
+            self.assertEqual(setup["pill"]["y"], 1)
+            self.assertEqual(setup["pill"]["h"], 24)
             self.assertGreater(setup["pill"]["w"], 0)
             self.assertEqual(setup["pill"]["label"], "+3 LOCK")
             self.assertEqual(
@@ -1188,22 +1192,67 @@ class TestHudScopeHoverAndKeyboardBrowser(unittest.TestCase):
             self.assertEqual(after_move["cursorBelow"], "")
             self.assertEqual(after_move["pillLabel"], "+3 LOCK \u00b7 1/3")
 
-            # Click 2 -> LOCK_04, Click 3 -> LOCK_05, Click 4 -> wraps to LOCK_03 (zero oscillation)
+            # Click 2 -> LOCK_04 (+3 LOCK · 2/3)
             click2 = click_pill_and_read()
             self.assertEqual(click2["pinned"], "w:aa:bb:cc:99:00:04")
             self.assertEqual(click2["hi"], ["w:aa:bb:cc:99:00:04"])
             self.assertEqual(click2["pillLabel"], "+3 LOCK \u00b7 2/3")
             self.assertEqual(click2["drawerDisplay"], "none")
+            self.assertIsNotNone(click2["nextKeys"])
 
-            click3 = click_pill_and_read()
-            self.assertEqual(click3["pinned"], "w:aa:bb:cc:99:00:05")
-            self.assertEqual(click3["hi"], ["w:aa:bb:cc:99:00:05"])
-            self.assertEqual(click3["pillLabel"], "+3 LOCK \u00b7 3/3")
-            self.assertEqual(click3["drawerDisplay"], "none")
+            # Near-miss tap 1 CSS px above visual pill -> LOCK_05 (+3 LOCK · 3/3) without opening #drawer
+            click_above = page.evaluate(
+                """(pt) => {
+                    var sc = document.getElementById("hudScopeC");
+                    var r = sc.getBoundingClientRect();
+                    var p = window.HUD_OVERFLOW_PILL;
+                    var cx = r.left + ((p.x + p.w * 0.5) * (r.width / window.HUD_SCOPE_PLOT.W));
+                    sc.dispatchEvent(new MouseEvent("click", { clientX: cx, clientY: pt.y, bubbles: true }));
+                    window.hudScopeLoop();
+                    var hi = [];
+                    var rows = document.querySelectorAll("#cb .row.hi");
+                    for (var i = 0; i < rows.length; i++) hi.push(rows[i].getAttribute("data-k"));
+                    return {
+                        pinned: window.HUD_PINNED_LOCK,
+                        hover: window.HUD_HOVER,
+                        hi: hi,
+                        pillLabel: window.HUD_OVERFLOW_PILL ? window.HUD_OVERFLOW_PILL.label : null,
+                        drawerDisplay: window.getComputedStyle(document.getElementById("drawer")).display
+                    };
+                }""",
+                {"y": setup["aboveY"]},
+            )
+            self.assertEqual(click_above["pinned"], "w:aa:bb:cc:99:00:05")
+            self.assertEqual(click_above["hi"], ["w:aa:bb:cc:99:00:05"])
+            self.assertEqual(click_above["pillLabel"], "+3 LOCK \u00b7 3/3")
+            self.assertEqual(click_above["drawerDisplay"], "none")
 
-            click4 = click_pill_and_read()
-            self.assertEqual(click4["pinned"], "w:aa:bb:cc:99:00:03")
-            self.assertEqual(click4["pillLabel"], "+3 LOCK \u00b7 1/3")
+            # Near-miss tap 2 CSS px below visual pill -> wraps cleanly to LOCK_03 (+3 LOCK · 1/3)
+            click_below = page.evaluate(
+                """(pt) => {
+                    var sc = document.getElementById("hudScopeC");
+                    var r = sc.getBoundingClientRect();
+                    var p = window.HUD_OVERFLOW_PILL;
+                    var cx = r.left + ((p.x + p.w * 0.5) * (r.width / window.HUD_SCOPE_PLOT.W));
+                    sc.dispatchEvent(new MouseEvent("click", { clientX: cx, clientY: pt.y, bubbles: true }));
+                    window.hudScopeLoop();
+                    var hi = [];
+                    var rows = document.querySelectorAll("#cb .row.hi");
+                    for (var i = 0; i < rows.length; i++) hi.push(rows[i].getAttribute("data-k"));
+                    return {
+                        pinned: window.HUD_PINNED_LOCK,
+                        hover: window.HUD_HOVER,
+                        hi: hi,
+                        pillLabel: window.HUD_OVERFLOW_PILL ? window.HUD_OVERFLOW_PILL.label : null,
+                        drawerDisplay: window.getComputedStyle(document.getElementById("drawer")).display
+                    };
+                }""",
+                {"y": setup["belowY"]},
+            )
+            self.assertEqual(click_below["pinned"], "w:aa:bb:cc:99:00:03")
+            self.assertEqual(click_below["hi"], ["w:aa:bb:cc:99:00:03"])
+            self.assertEqual(click_below["pillLabel"], "+3 LOCK \u00b7 1/3")
+            self.assertEqual(click_below["drawerDisplay"], "none")
 
             # Clicking empty canvas clears HUD_PINNED_LOCK and #cb .row.hi
             after_empty_click = page.evaluate(

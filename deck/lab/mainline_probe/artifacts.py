@@ -223,6 +223,11 @@ def validate_panel_manifest(
                     errors.append(
                         f"Verified timings.{timing_key} must be a positive integer"
                     )
+            else:
+                if timings[timing_key] is not None:
+                    errors.append(
+                        f"ZERO-MOCK violation: unverified timings.{timing_key} must remain null"
+                    )
     elif "timings" in data:
         errors.append("timings section must be a JSON object")
 
@@ -247,9 +252,14 @@ def validate_panel_manifest(
                     "Verified init_sequence_placeholders.off_commands must be a non-empty list"
                 )
         else:
-            if init_seq.get("on_commands") != [] or init_seq.get("off_commands") != []:
+            if (
+                init_seq.get("on_commands") != []
+                or init_seq.get("off_commands") != []
+                or init_seq.get("reset_sequence") != []
+            ):
                 errors.append(
-                    "ZERO-MOCK violation: unverified init_sequence_placeholders commands must remain empty lists"
+                    "ZERO-MOCK violation: unverified init_sequence_placeholders commands "
+                    "and reset_sequence must remain empty lists"
                 )
     elif "init_sequence_placeholders" in data:
         errors.append("init_sequence_placeholders must be a JSON object")
