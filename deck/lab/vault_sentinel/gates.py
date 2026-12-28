@@ -44,6 +44,7 @@ from deck.lab.vault_sentinel import (
     DEFAULT_RING_DIR,
     DEFAULT_SOAK_REPORT_PATH,
     DEFAULT_TAMPER_REPORT_PATH,
+    DEFAULT_USB_EVICTION_KEY_PATH,
     DEFAULT_USB_RING_DIR,
     DEFAULT_USB_STATE_PATH,
     MIN_SEALED_SEGMENTS,
@@ -54,8 +55,12 @@ from deck.lab.vault_sentinel.io_utils import load_json_opt
 from deck.lab.vault_sentinel.verify import verify_ledger_and_files
 
 
-def evaluate_gate_1(out_dir: Path) -> Dict[str, Any]:
-    """Gate 1: Preflight verified interfaces + >=5 sealed segments + 1-byte tamper check."""
+def evaluate_gate_1(
+    out_dir: Path,
+    usb_eviction_key_path: Optional[Union[str, Path]] = DEFAULT_USB_EVICTION_KEY_PATH,
+) -> Dict[str, Any]:
+    """Gate 1: Preflight verified interfaces + >=5 sealed segments + tamper checks."""
+    _ = usb_eviction_key_path
     probe_path = out_dir / DEFAULT_PROBE_REPORT_PATH.name
     tamper_path = out_dir / DEFAULT_TAMPER_REPORT_PATH.name
     probe = load_json_opt(probe_path)
@@ -103,6 +108,8 @@ def evaluate_gate_1(out_dir: Path) -> Dict[str, Any]:
         failures.append("1-byte ring file tamper not detected")
     if not tamper.get("ledger_tamper_detected"):
         failures.append("1-byte ledger row tamper not detected")
+    if not tamper.get("eviction_tamper_detected"):
+        failures.append("forged USB eviction tamper not detected")
 
     if failures:
         return {
@@ -194,6 +201,7 @@ def evaluate_gate_3(
     ring_dirs: Optional[Sequence[Union[str, Path]]] = None,
     check_files: bool = True,
     usb_state_path: Optional[Union[str, Path]] = DEFAULT_USB_STATE_PATH,
+    usb_eviction_key_path: Optional[Union[str, Path]] = DEFAULT_USB_EVICTION_KEY_PATH,
 ) -> Dict[str, Any]:
     """Gate 3: Offline chain, signature, and ring-file verification."""
     ledger_path = out_dir / DEFAULT_LEDGER_PATH.name
@@ -219,6 +227,7 @@ def evaluate_gate_3(
         ring_dirs=effective_rings,
         check_files=check_files,
         usb_state_path=usb_state_path,
+        usb_eviction_key_path=usb_eviction_key_path,
     )
     failures: List[str] = []
     if not res["passed"]:
@@ -263,14 +272,16 @@ def evaluate_all_gates(
     ring_dirs: Optional[Sequence[Union[str, Path]]] = None,
     check_files: bool = True,
     usb_state_path: Optional[Union[str, Path]] = DEFAULT_USB_STATE_PATH,
+    usb_eviction_key_path: Optional[Union[str, Path]] = DEFAULT_USB_EVICTION_KEY_PATH,
 ) -> Dict[str, Any]:
-    g1 = evaluate_gate_1(out_dir)
+    g1 = evaluate_gate_1(out_dir, usb_eviction_key_path=usb_eviction_key_path)
     g2 = evaluate_gate_2(out_dir)
     g3 = evaluate_gate_3(
         out_dir,
         ring_dirs=ring_dirs,
         check_files=check_files,
         usb_state_path=usb_state_path,
+        usb_eviction_key_path=usb_eviction_key_path,
     )
     return assemble_gate_report(
         out_dir,
@@ -304,6 +315,12 @@ def _add_vault_cli_args(parser: argparse.ArgumentParser) -> None:
         help="Path to read-only usb_pull_state.json for Gate 3 USB eviction cross-reference.",
     )
     parser.add_argument(
+        "--usb-eviction-key",
+        type=Path,
+        default=Path(DEFAULT_USB_EVICTION_KEY_PATH),
+        help="Path to root-only (0600/0400) key file for Gate 3 USB eviction HMAC verification.",
+    )
+    parser.add_argument(
         "--chain-only",
         action="store_true",
         help="Verify chain/signatures only in Gate 3.",
@@ -320,6 +337,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             ring_dirs=args.ring_dirs,
             check_files=not args.chain_only,
             usb_state_path=args.usb_state,
+            usb_eviction_key_path=args.usb_eviction_key,
         ),
         extra_args_fn=_add_vault_cli_args,
         argv=argv,
