@@ -429,6 +429,9 @@ const STYLE = `
 .amap .item>*+*:not(.lvl){margin-left:10px}
 .amap .item:hover{background:${P.panel2}}
 .amap .item .lvl{position:absolute;left:0;bottom:0;height:3px;opacity:.85;transition:width .25s}
+.amap .item .drag-grip{display:inline-flex;align-items:center;justify-content:center;flex:0 0 auto;width:44px;height:44px;min-width:44px;min-height:44px;border:1px solid ${P.line2};border-radius:4px;background:${P.bg};color:${P.dim};font-size:1rem;line-height:1;letter-spacing:-2px;cursor:grab;touch-action:none;user-select:none;-webkit-user-select:none;transition:border-color .15s,color .15s}
+.amap .item .drag-grip:hover{color:${P.txt};border-color:#8aa0c8;border-color:var(--ui-border-hover,#8aa0c8)}
+.amap .item .drag-grip:active{cursor:grabbing}
 .amap .sw{width:9px;height:9px;border-radius:50%;flex:0 0 auto;background:${P.off}}
 .amap .sw.on{background:${P.lamp};box-shadow:0 0 9px ${P.lamp}}
 .amap .item .nm{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:${P.txt}}
@@ -933,6 +936,10 @@ class MapCore {
     }
     this._resizeBound = false;
     this._onResize = null;
+    if (this._rootFontObserver && typeof this._rootFontObserver.disconnect === "function") {
+      this._rootFontObserver.disconnect();
+    }
+    this._rootFontObserver = null;
     if (this._stageScrollBound && this._onStageScroll) {
       var stg = this.el ? this.el("#stage") : null;
       if (stg && stg.removeEventListener) {
@@ -975,10 +982,30 @@ class MapCore {
     this._resizeBound = true;
     var self = this;
     this._onResize = function() {
-      if (self._destroyed || !self.EDIT) return;
-      self.syncEditVertexScale();
+      if (self._destroyed) return;
+      self.layoutRoomLabels();
+      if (self.EDIT) {
+        self.syncEditVertexScale();
+      }
     };
     window.addEventListener("resize", this._onResize);
+    if (!this._rootFontObserver && typeof MutationObserver === "function" &&
+        typeof document !== "undefined" && document.documentElement) {
+      try {
+        this._rootFontObserver = new MutationObserver(function() {
+          if (self._destroyed) return;
+          if (self._lastRoomLabelScale !== self.rootTextScale()) {
+            self.layoutRoomLabels();
+          }
+        });
+        this._rootFontObserver.observe(document.documentElement, {
+          attributes: true,
+          attributeFilter: ["style", "class"]
+        });
+      } catch (e) {
+        this._rootFontObserver = null;
+      }
+    }
   }
   wake() {
     this.lastAct = Date.now();
@@ -1951,14 +1978,148 @@ class MapCore {
       });
       g.appendChild(gi);
       const c = this.centroid(r.p);
-      const t = this.el0("text", { x: c.x, y: c.y - 6, class: "roomlab", "text-anchor": "middle" });
+      const scale = this.rootTextScale();
+      const t = this.el0("text", { x: c.x, y: c.y - 6 * scale, class: "roomlab", "text-anchor": "middle" });
       t.textContent = r.name;
-      const s = this.el0("text", { x: c.x, y: c.y + 18, class: "roomstat", "text-anchor": "middle" });
+      const s = this.el0("text", { x: c.x, y: c.y + 18 * scale, class: "roomstat", "text-anchor": "middle" });
       g.appendChild(t);
       g.appendChild(s);
-      this._roomEls[r.id] = { poly, gi, lab: t, stat: s };
+      this._roomEls[r.id] = {
+        poly,
+        gi,
+        lab: t,
+        stat: s,
+        centroid: c,
+        maxW: this.roomLabelMaxWidth(r.p, c)
+      };
     });
+    this.layoutRoomLabels();
     this.paintEditVertices();
+  }
+  rootTextScale() {
+    var px = 16;
+    if (typeof window !== "undefined" && typeof document !== "undefined" &&
+        document.documentElement && typeof window.getComputedStyle === "function") {
+      try {
+        var cs = window.getComputedStyle(document.documentElement);
+        var parsed = cs ? parseFloat(cs.fontSize) : NaN;
+        if (isFinite(parsed) && parsed > 0) {
+          px = parsed;
+        }
+      } catch (e) {}
+    }
+    return px / 16;
+  }
+  roomLabelMaxWidth(p, c) {
+    var pad = 12;
+    var minFloor = 24;
+    if (!p || !p.length || !c) return minFloor;
+    var xs = [];
+    var i, j, xi, yi, xj, yj, xInt;
+    var y = c.y;
+    for (i = 0, j = p.length - 1; i < p.length; j = i++) {
+      xi = p[i][0];
+      yi = p[i][1];
+      xj = p[j][0];
+      yj = p[j][1];
+      if ((yi > y) !== (yj > y)) {
+        xInt = xi + (y - yi) * (xj - xi) / (yj - yi);
+        if (isFinite(xInt)) xs.push(xInt);
+      }
+    }
+    xs.sort(function(a, b) { return a - b; });
+    var leftX = null;
+    var rightX = null;
+    for (i = 0; i + 1 < xs.length; i += 2) {
+      if (xs[i] <= c.x && c.x <= xs[i + 1]) {
+        leftX = xs[i];
+        rightX = xs[i + 1];
+        break;
+      }
+    }
+    if (leftX === null || rightX === null) {
+      var minX = Infinity;
+      var maxX = -Infinity;
+      for (i = 0; i < p.length; i++) {
+        if (p[i][0] < minX) minX = p[i][0];
+        if (p[i][0] > maxX) maxX = p[i][0];
+      }
+      if (isFinite(minX) && isFinite(maxX)) {
+        leftX = minX;
+        rightX = maxX;
+      } else {
+        return minFloor;
+      }
+    }
+    var halfLeft = c.x - leftX;
+    var halfRight = rightX - c.x;
+    var halfSpan = halfLeft < halfRight ? halfLeft : halfRight;
+    var avail = halfSpan > 0 ? 2 * halfSpan - 2 * pad : (rightX - leftX) - 2 * pad;
+    if (!isFinite(avail) || avail < minFloor) return minFloor;
+    return avail;
+  }
+  _fitRoomLabelEl(el, maxW) {
+    if (!el) return;
+    if (el.getAttribute("textLength") !== null) el.removeAttribute("textLength");
+    if (el.getAttribute("lengthAdjust") !== null) el.removeAttribute("lengthAdjust");
+    if (!el.textContent || !isFinite(maxW) || maxW <= 0) return;
+    var width = 0;
+    if (typeof el.getComputedTextLength === "function") {
+      try {
+        var len = el.getComputedTextLength();
+        if (isFinite(len) && len > width) width = len;
+      } catch (e) {}
+    }
+    if (typeof el.getBBox === "function") {
+      try {
+        var box = el.getBBox();
+        if (box && isFinite(box.width) && box.width > width) width = box.width;
+      } catch (e) {}
+    }
+    if (width > maxW) {
+      el.setAttribute("textLength", String(Math.round(maxW * 100) / 100));
+      el.setAttribute("lengthAdjust", "spacingAndGlyphs");
+    }
+  }
+  _layoutRoomLabelPair(els, scale) {
+    if (!els || !els.lab || !els.stat || !els.centroid) return;
+    var c = els.centroid;
+    var labY = c.y - 6 * scale;
+    var statY = c.y + 18 * scale;
+    els.lab.setAttribute("y", String(labY));
+    els.stat.setAttribute("y", String(statY));
+    this._fitRoomLabelEl(els.lab, els.maxW);
+    this._fitRoomLabelEl(els.stat, els.maxW);
+    if (els.lab.textContent && els.stat.textContent &&
+        typeof els.lab.getBBox === "function" && typeof els.stat.getBBox === "function") {
+      try {
+        var labBox = els.lab.getBBox();
+        var statBox = els.stat.getBBox();
+        if (labBox && statBox && isFinite(labBox.y) && isFinite(labBox.height) &&
+            isFinite(statBox.y) && isFinite(statBox.height) &&
+            labBox.height > 0 && statBox.height > 0) {
+          var minGap = 2 * scale;
+          var overlap = (labBox.y + labBox.height + minGap) - statBox.y;
+          if (overlap > 0) {
+            var shift = overlap / 2;
+            els.lab.setAttribute("y", String(labY - shift));
+            els.stat.setAttribute("y", String(statY + shift));
+          }
+        }
+      } catch (e) {}
+    }
+  }
+  layoutRoomLabels() {
+    if (!this._roomEls || !this.L || !this.L.rooms) return;
+    var scale = this.rootTextScale();
+    this._lastRoomLabelScale = scale;
+    var i, r, els;
+    for (i = 0; i < this.L.rooms.length; i++) {
+      r = this.L.rooms[i];
+      els = this._roomEls[r.id];
+      if (!els) continue;
+      this._layoutRoomLabelPair(els, scale);
+    }
   }
   svgUnitPerPx() {
     var svg = this.svg;
@@ -2096,8 +2257,14 @@ class MapCore {
       const statCls = "roomstat" + (lit.length ? " lit" : "");
       if (els.stat.getAttribute("class") !== statCls) els.stat.setAttribute("class", statCls);
       const statTxt = this.EDIT ? tot.length + " lamps" : lit.length ? lit.length + "/" + tot.length + " \xB7 " + avg + "%" : unreach.length && unreach.length === tot.length ? tot.length + " no link" : "0/" + tot.length;
-      if (els.stat.textContent !== statTxt) els.stat.textContent = statTxt;
+      if (els.stat.textContent !== statTxt) {
+        els.stat.textContent = statTxt;
+        this._layoutRoomLabelPair(els, this.rootTextScale());
+      }
     });
+    if (this._lastRoomLabelScale !== this.rootTextScale()) {
+      this.layoutRoomLabels();
+    }
   }
   paintFurn() {
     const g = this.gFurn;
@@ -4058,7 +4225,7 @@ class MapCore {
     });
     const order = Object.keys(groups).sort((a, b) => a === "Unplaced" ? -1 : b === "Unplaced" ? 1 : a.localeCompare(b));
     const h0 = document.createElement("h2");
-    h0.textContent = "Lamps \xB7 drag onto the map to move";
+    h0.textContent = "Lamps \xB7 drag grip onto the map to move";
     tray.appendChild(h0);
     order.forEach((k) => {
       const h = document.createElement("h2");
@@ -4069,11 +4236,17 @@ class MapCore {
         const d = document.createElement("div");
         d.className = "item";
         d.dataset.light = l.e;
+        const lampName = this.nameFor(l.e);
+        const grip = document.createElement("span");
+        grip.className = "drag-grip";
+        grip.textContent = "\u22EE\u22EE";
+        grip.title = "Drag " + lampName + " onto the map";
+        grip.setAttribute("aria-label", "Drag " + lampName + " onto the map");
         const sw = document.createElement("span");
         sw.className = "sw" + (this.isLit(l.e) ? " on" : "");
         const nm = document.createElement("span");
         nm.className = "nm";
-        nm.textContent = this.nameFor(l.e);
+        nm.textContent = lampName;
         const rm = document.createElement("button");
         rm.className = "icon";
         rm.setAttribute("data-rm", l.e == null ? "" : String(l.e));
@@ -4088,6 +4261,7 @@ class MapCore {
           this.save();
           this.paint();
         };
+        d.appendChild(grip);
         d.appendChild(sw);
         d.appendChild(nm);
         d.appendChild(rm);
@@ -4167,6 +4341,8 @@ class RestBridge {
     this._globalGen = 0;
     this._polling = false;
     this._pollTimer = null;
+    this._pollWatchdog = null;
+    this._pollReqGen = 0;
     this._visBound = false;
     this._layoutPulled = false;
     this._pullingLayout = false;
@@ -4199,6 +4375,9 @@ class RestBridge {
       this._onVis = () => {
         if (typeof document !== "undefined" && document.hidden) {
           this.clearPollTimer();
+          this.clearPollWatchdog();
+          this._pollReqGen = (this._pollReqGen || 0) + 1;
+          this._polling = false;
           this.closeWS(new Error("document hidden"));
         } else {
           if (this.connected && !this.isProxyBase() && this.token && !this._wsAuthFailed) {
@@ -4216,6 +4395,12 @@ class RestBridge {
     if (this._pollTimer) {
       clearTimeout(this._pollTimer);
       this._pollTimer = null;
+    }
+  }
+  clearPollWatchdog() {
+    if (this._pollWatchdog) {
+      clearTimeout(this._pollWatchdog);
+      this._pollWatchdog = null;
     }
   }
   clearWsTimer() {
@@ -4286,6 +4471,9 @@ class RestBridge {
   destroy() {
     this._destroyed = true;
     this.clearPollTimer();
+    this.clearPollWatchdog();
+    this._pollReqGen = (this._pollReqGen || 0) + 1;
+    this._polling = false;
     this.cancelPendingSave();
     if (this._visBound && this._onVis && typeof document !== "undefined" && document.removeEventListener) {
       document.removeEventListener("visibilitychange", this._onVis);
@@ -4461,9 +4649,10 @@ class RestBridge {
     }
     return map;
   }
-  fetchStates(useEtag) {
+  fetchStates(useEtag, reqGen) {
     var self = this;
     var genAtStart = this._stateGen || 0;
+    var checkReqGen = typeof reqGen === "number";
     var headers = { "Content-Type": "application/json" };
     if (this.token && !this.isProxyBase()) {
       headers.Authorization = "Bearer " + this.token;
@@ -4473,6 +4662,9 @@ class RestBridge {
     }
     var path = this.statesPath();
     return fetch(this.base + path, { headers: headers }).then(function(r) {
+      if (self._destroyed || (checkReqGen && self._pollReqGen !== reqGen)) {
+        return null;
+      }
       var et = null;
       if (r.headers && typeof r.headers.get === "function") {
         et = r.headers.get("ETag") || r.headers.get("etag");
@@ -4491,6 +4683,9 @@ class RestBridge {
         });
       }
       return r.json().then(function(data) {
+        if (self._destroyed || (checkReqGen && self._pollReqGen !== reqGen)) {
+          return null;
+        }
         if ((self._stateGen || 0) === genAtStart) {
           if (et) self._etag = et;
         } else {
@@ -4501,7 +4696,10 @@ class RestBridge {
     });
   }
   async connect() {
+    if (this._destroyed) return;
+    var self = this;
     this.clearPollTimer();
+    this.clearPollWatchdog();
     this.closeWS(new Error("reconnecting"));
     this.wsRetry = 0;
     this._wsAuthFailed = false;
@@ -4510,11 +4708,29 @@ class RestBridge {
     this._entityGen = {};
     this._globalGen = 0;
     this._polling = true;
+    this._pollReqGen = (this._pollReqGen || 0) + 1;
+    var reqGen = this._pollReqGen;
+    this._pollWatchdog = setTimeout(function() {
+      if (self._destroyed || self._pollReqGen !== reqGen) return;
+      self._pollWatchdog = null;
+      self._pollReqGen = (self._pollReqGen || 0) + 1;
+      self._polling = false;
+      if (!self.isProxyBase() && !self.autoTried) {
+        self.autoTried = true;
+        self.autoAuth();
+        return;
+      }
+      self._onPollFailure(new Error("states request timeout"));
+    }, 10000);
     try {
-      const st = await this.fetchStates(false);
+      const st = await this.fetchStates(false, reqGen);
+      if (this._destroyed || this._pollReqGen !== reqGen) return;
+      this.clearPollWatchdog();
       this._polling = false;
       this._onStatesSuccess(st, true);
     } catch (e) {
+      if (this._destroyed || this._pollReqGen !== reqGen) return;
+      this.clearPollWatchdog();
       this._polling = false;
       if (!this.isProxyBase() && !this.autoTried) {
         this.autoTried = true;
@@ -4635,10 +4851,22 @@ class RestBridge {
     if (this._polling) return Promise.resolve();
     var self = this;
     this.clearPollTimer();
+    this.clearPollWatchdog();
     this._polling = true;
+    this._pollReqGen = (this._pollReqGen || 0) + 1;
+    var reqGen = this._pollReqGen;
     var wasConnected = this.connected;
     var pollGen = this._stateGen || 0;
-    return this.fetchStates(wasConnected).then(function(st) {
+    this._pollWatchdog = setTimeout(function() {
+      if (self._destroyed || self._pollReqGen !== reqGen) return;
+      self._pollWatchdog = null;
+      self._pollReqGen = (self._pollReqGen || 0) + 1;
+      self._polling = false;
+      self._onPollFailure(new Error("states request timeout"));
+    }, 10000);
+    return this.fetchStates(wasConnected, reqGen).then(function(st) {
+      if (self._destroyed || self._pollReqGen !== reqGen) return;
+      self.clearPollWatchdog();
       self._polling = false;
       if ((self._stateGen || 0) !== pollGen) {
         self._etag = null;
@@ -4652,6 +4880,8 @@ class RestBridge {
       self._entityGen = {};
       self._onStatesSuccess(st, !wasConnected);
     }, function(e) {
+      if (self._destroyed || self._pollReqGen !== reqGen) return;
+      self.clearPollWatchdog();
       self._polling = false;
       self._onPollFailure(e);
     });
