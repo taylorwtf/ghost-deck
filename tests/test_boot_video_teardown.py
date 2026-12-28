@@ -166,7 +166,30 @@ class TestBootVideoTeardownBrowser(unittest.TestCase):
 
         page.goto(self.base_url, wait_until="domcontentloaded")
         page.wait_for_selector("#bootVid", state="attached", timeout=5000)
-        page.evaluate("window.__bootVidRef = document.getElementById('bootVid');")
+        page.evaluate(
+            """() => {
+                window.__bootVidRef = document.getElementById('bootVid');
+                window.__morphSnap = null;
+                var bz = document.getElementById('bootz');
+                function snapIfMorph() {
+                    if (window.__morphSnap || !bz || !bz.classList.contains('morph')) return;
+                    var bv = window.__bootVidRef;
+                    window.__morphSnap = {
+                        seen: true,
+                        paused: bv ? bv.paused : null,
+                        pauseCalls: window.__vidEvents ? window.__vidEvents.pause : 0
+                    };
+                }
+                snapIfMorph();
+                if (bz && typeof MutationObserver === 'function') {
+                    var mo = new MutationObserver(function() {
+                        snapIfMorph();
+                        if (window.__morphSnap) mo.disconnect();
+                    });
+                    mo.observe(bz, { attributes: true, attributeFilter: ['class'] });
+                }
+            }"""
+        )
         page.wait_for_function(
             "() => { var bv = window.__bootVidRef; return !!bv && bv.readyState >= 2 && !bv.paused; }",
             timeout=5000,
@@ -201,16 +224,11 @@ class TestBootVideoTeardownBrowser(unittest.TestCase):
         self.assertEqual(modes["img"], "normal")
 
     def _assert_morph_and_post_removal_teardown(self, page, errors):
-        page.wait_for_selector("#bootz.morph", timeout=6000)
-        during_morph = page.evaluate(
-            """() => {
-                var bv = window.__bootVidRef;
-                return {
-                    paused: bv.paused,
-                    pauseCalls: window.__vidEvents.pause
-                };
-            }"""
+        page.wait_for_function(
+            "() => !!(window.__morphSnap && window.__morphSnap.seen)",
+            timeout=6000,
         )
+        during_morph = page.evaluate("() => window.__morphSnap")
         self.assertTrue(during_morph["paused"], "#bootVid must be paused during 440ms morph")
         self.assertGreaterEqual(during_morph["pauseCalls"], 1)
 
@@ -280,7 +298,10 @@ class TestBootVideoTeardownBrowser(unittest.TestCase):
         try:
             page.evaluate("window.__vidEvents.play = 0; window.__vidEvents.setSrc = [];")
             page.locator("#enterB").click()
-            page.wait_for_selector("#bootz.morph", timeout=3000)
+            page.wait_for_function(
+                "() => !!(window.__morphSnap && window.__morphSnap.seen)",
+                timeout=3000,
+            )
 
             self.assertGreaterEqual(len(pending_routes), 1)
             payload = json.dumps(
