@@ -3817,11 +3817,7 @@ function hudScopeLoop(){if(VIEW!=="hud"||document.hidden){HUD_LAST_TS=0;HUD_RIDG
   var pinnedLock=(typeof HUD_PINNED_LOCK!=="undefined"&&HUD_PINNED_LOCK)?HUD_PINNED_LOCK:null;
   var watched=!!WATCH[c0.skey],hovered=(HUD_HOVER===c0.skey),pinned=!!(pinnedLock&&pinnedLock===c0.skey),focused=(hovered||pinned),hot=(watched||focused);
   peaks.push({c:c0,x:px,y:py,bn:bn,bw:16,watched:watched,hovered:hovered,pinned:pinned,focused:focused,hot:hot,sig:c0.sig});}
- peaks.sort(function(a,b){
-  if(a.sig!==b.sig)return b.sig-a.sig;
-  var ka=String((a.c&&a.c.skey)||""),kb=String((b.c&&b.c.skey)||"");
-  return ka<kb?-1:(ka>kb?1:0);
- });
+ peaks.sort(function(a,b){return b.sig-a.sig;});
  HUD_PEAKS=peaks;
  var pkDt=isSleep?Math.min(5.0,rawDt):dt;
  var pkDecay=4.8*pkDt;
@@ -3952,12 +3948,21 @@ function hudScopeLoop(){if(VIEW!=="hud"||document.hidden){HUD_LAST_TS=0;HUD_RIDG
  for(i=0;i<HUD_BINS;i++){var pk=HUD_PK[i];if(pk>3.8){var pkL=(i>0)?HUD_PK[i-1]:0,pkR=(i<HUD_BINS-1)?HUD_PK[i+1]:0;if(pk>=pkL&&pk>pkR){x.fillRect(pL+i*invHudBins*pW-capHalf,baseNear-(pk*peakH/100)-2,capW,2);}}}
  x.restore();
  // Real emitter vertical leader stems + dark callout boxes (unified baseline, generous right inset, deduped tags)
+ var canonicalWatchedPeaks=[];
+ for(i=0;i<peaks.length;i++){if(peaks[i].watched)canonicalWatchedPeaks.push(peaks[i]);}
+ if(canonicalWatchedPeaks.length>1){
+  canonicalWatchedPeaks.sort(function(a,b){
+   if(a.sig!==b.sig)return b.sig-a.sig;
+   var ka=String((a.c&&a.c.skey)||""),kb=String((b.c&&b.c.skey)||"");
+   return ka<kb?-1:(ka>kb?1:0);
+  });
+ }
  var canonicalWatchedKeys=[];
- for(i=0;i<peaks.length;i++){if(peaks[i].watched&&peaks[i].c&&peaks[i].c.skey)canonicalWatchedKeys.push(peaks[i].c.skey);}
+ for(i=0;i<canonicalWatchedPeaks.length;i++){if(canonicalWatchedPeaks[i].c&&canonicalWatchedPeaks[i].c.skey)canonicalWatchedKeys.push(canonicalWatchedPeaks[i].c.skey);}
  var calloutOrder=[];
  for(i=0;i<peaks.length;i++){if(peaks[i].hot&&peaks[i].hovered)calloutOrder.push(peaks[i]);}
  for(i=0;i<peaks.length;i++){if(peaks[i].hot&&peaks[i].pinned&&!peaks[i].hovered)calloutOrder.push(peaks[i]);}
- for(i=0;i<peaks.length;i++){if(peaks[i].hot&&!peaks[i].hovered&&!peaks[i].pinned)calloutOrder.push(peaks[i]);}
+ for(i=0;i<canonicalWatchedPeaks.length;i++){if(!canonicalWatchedPeaks[i].hovered&&!canonicalWatchedPeaks[i].pinned)calloutOrder.push(canonicalWatchedPeaks[i]);}
  for(i=0;i<peaks.length;i++){if(!peaks[i].hot)calloutOrder.push(peaks[i]);}
  var topY=baseNear-peakH,minMarkerY=Math.max(12,topY),topLaneY=Math.max(30,Math.min(34,topY-34));
  var placedBoxes=[],placedCallouts=[],placedStems=[],placedOrderIdx={},markerBoxes=[],markerSeen={},lblCount=0,usedTag={},maxLbl=(W<480)?2:((W<760)?4:6),rInset=(W<480)?8:24,maxTy=Math.max(topLaneY,SH-60);
