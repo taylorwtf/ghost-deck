@@ -619,6 +619,403 @@ class TestHiddenWsPauseE2E(unittest.TestCase):
             httpd.shutdown()
             httpd.server_close()
 
+    def test_separated_ws_disconnects_reset_wcl_and_avoid_poll(self):
+        httpd = _ReusableTCPServer(("127.0.0.1", 0), _QuietStaticHandler)
+        port = httpd.server_address[1]
+        t = threading.Thread(target=httpd.serve_forever, daemon=True)
+        t.start()
+
+        stage2_hits = []
+        context = self.browser.new_context(viewport={"width": 1280, "height": 800})
+        page = context.new_page()
+        page_errors = []
+        page.on("pageerror", lambda err: page_errors.append(str(err)))
+
+        page.add_init_script(
+            """
+            window._wsConstructs = [];
+            window.WebSocket = function(url) {
+                var inst = {
+                    url: url,
+                    readyState: 0,
+                    close: function() { this.readyState = 3; },
+                    send: function() {}
+                };
+                window._wsConstructs.push(inst);
+                return inst;
+            };
+            """
+        )
+
+        def handle_api(route):
+            if "/api/stage2" in route.request.url:
+                stage2_hits.append(time.time())
+                body = {"ts": 1000.0, "state": {"lte": "DIAG_LIVE_VIA_USB"}, "watchdog": {"alerts": []}, "wifi": [], "ring": []}
+            else:
+                body = {}
+            route.fulfill(status=200, content_type="application/json", body=json.dumps(body))
+
+        page.route("**/api/**", handle_api)
+
+        try:
+            page.goto(f"http://127.0.0.1:{port}/index.html", wait_until="domcontentloaded")
+            page.evaluate("var b=document.getElementById('bootz'); if(b) b.style.display='none';")
+            page.wait_for_function("() => window._wsConstructs.length >= 1")
+
+            res = page.evaluate(
+                """
+                () => {
+                    // 1. First socket opens, then drops -> WCL becomes 1, no poll
+                    var s0 = window._wsConstructs[0];
+                    s0.readyState = 1;
+                    if (s0.onopen) s0.onopen();
+                    s0.readyState = 3;
+                    if (s0.onclose) s0.onclose();
+                    var afterDrop1 = { wcl: window.WCL || 0, pollOn: window.pollOn || 0 };
+
+                    // 2. Retry opens via onopen -> WCL resets to 0; drop again -> WCL becomes 1 (not 2), still no poll
+                    connect();
+                    var s1 = window._wsConstructs[window._wsConstructs.length - 1];
+                    s1.readyState = 1;
+                    if (s1.onopen) s1.onopen();
+                    var afterOpen2 = { wcl: window.WCL || 0, pollOn: window.pollOn || 0 };
+                    s1.readyState = 3;
+                    if (s1.onclose) s1.onclose();
+                    var afterDrop2 = { wcl: window.WCL || 0, pollOn: window.pollOn || 0 };
+
+                    // 3. Mock socket without onopen receives heartbeat onmessage -> WCL resets to 0; drop -> WCL becomes 1
+                    connect();
+                    var s2 = window._wsConstructs[window._wsConstructs.length - 1];
+                    s2.readyState = 1;
+                    if (s2.onmessage) s2.onmessage({ data: JSON.stringify({ hb: true }) });
+                    var afterHb3 = { wcl: window.WCL || 0, pollOn: window.pollOn || 0 };
+                    s2.readyState = 3;
+                    if (s2.onclose) s2.onclose();
+                    var afterDrop3 = { wcl: window.WCL || 0, pollOn: window.pollOn || 0 };
+
+                    if (_wsRetryT) { clearTimeout(_wsRetryT); _wsRetryT = 0; }
+                    return {
+                        afterDrop1: afterDrop1,
+                        afterOpen2: afterOpen2,
+                        afterDrop2: afterDrop2,
+                        afterHb3: afterHb3,
+                        afterDrop3: afterDrop3,
+                    };
+                }
+                """
+            )
+            self.assertEqual(res["afterDrop1"], {"wcl": 1, "pollOn": 0})
+            self.assertEqual(res["afterOpen2"], {"wcl": 0, "pollOn": 0})
+            self.assertEqual(res["afterDrop2"], {"wcl": 1, "pollOn": 0})
+            self.assertEqual(res["afterHb3"], {"wcl": 0, "pollOn": 0})
+            self.assertEqual(res["afterDrop3"], {"wcl": 1, "pollOn": 0})
+            self.assertEqual(len(stage2_hits), 0)
+            self.assertEqual(page_errors, [])
+        finally:
+            context.close()
+            httpd.shutdown()
+            httpd.server_close()
+
+    def test_consecutive_drops_poll_dedup_field_parity_ribbon_and_ws_upgrade(self):
+        httpd = _ReusableTCPServer(("127.0.0.1", 0), _QuietStaticHandler)
+        port = httpd.server_address[1]
+        t = threading.Thread(target=httpd.serve_forever, daemon=True)
+        t.start()
+
+        stage2_state = {"ts": 1700000001.0, "diag_bytes": 204800, "hits": 0}
+        context = self.browser.new_context(viewport={"width": 1280, "height": 800})
+        page = context.new_page()
+        page_errors = []
+        page.on("pageerror", lambda err: page_errors.append(str(err)))
+
+        page.add_init_script(
+            """
+            window._wsConstructs = [];
+            window._capturedPollTimers = [];
+            var _nativeSetTimeout = window.setTimeout;
+            var _nativeClearTimeout = window.clearTimeout;
+            window.setTimeout = function(fn, ms) {
+                if (ms === 3000) {
+                    var id = _nativeSetTimeout(function() {}, 600000);
+                    window._capturedPollTimers.push({ id: id, fn: fn, ms: ms, cleared: false });
+                    return id;
+                }
+                return _nativeSetTimeout.apply(window, arguments);
+            };
+            window.clearTimeout = function(id) {
+                for (var i = 0; i < window._capturedPollTimers.length; i++) {
+                    if (window._capturedPollTimers[i].id === id) {
+                        window._capturedPollTimers[i].cleared = true;
+                    }
+                }
+                return _nativeClearTimeout.apply(window, arguments);
+            };
+            window.WebSocket = function(url) {
+                var inst = {
+                    url: url,
+                    readyState: 0,
+                    close: function() { this.readyState = 3; },
+                    send: function() {}
+                };
+                window._wsConstructs.push(inst);
+                return inst;
+            };
+            """
+        )
+
+        def handle_api(route):
+            if "/api/stage2" in route.request.url:
+                stage2_state["hits"] += 1
+                body = {
+                    "ts": stage2_state["ts"],
+                    "state": {
+                        "lte": "DIAG_LIVE_VIA_USB",
+                        "wifi": "SCANNING",
+                        "ble": "STANDBY",
+                        "gnss": "STANDBY",
+                        "rtl_sdr": "STANDBY",
+                        "wifi_networks": 1,
+                        "lte_diag_bytes": stage2_state["diag_bytes"],
+                        "lte_cells": [{"pci": 101, "earfcn": 2100, "rsrp": -76}],
+                    },
+                    "watchdog": {"alerts": []},
+                    "wifi": [{"bssid": "aa:bb:cc:dd:ee:01", "ssid": "TEST_AP", "rssi": -55, "chan": 6, "first": 100, "last": 200}],
+                    "ring": [],
+                    "fleet": {"local": {"diag_state": "DIAG_LIVE_VIA_USB", "diag_bytes": stage2_state["diag_bytes"]}},
+                    "cells_n": 1,
+                    "gnss_n": 0,
+                }
+            else:
+                body = {}
+            route.fulfill(status=200, content_type="application/json", body=json.dumps(body))
+
+        page.route("**/api/**", handle_api)
+
+        try:
+            page.goto(f"http://127.0.0.1:{port}/index.html", wait_until="domcontentloaded")
+            page.evaluate("var b=document.getElementById('bootz'); if(b) b.style.display='none';")
+            page.wait_for_function("() => window._wsConstructs.length >= 1")
+
+            # Initial WS open + message -> ribbon shows WS LIVE
+            ws_live_label = page.evaluate(
+                """
+                () => {
+                    window._renderCount = 0;
+                    window._saveCacheCount = 0;
+                    window._opScheduleCount = 0;
+                    var origRender = render;
+                    render = function() { window._renderCount++; return origRender.apply(this, arguments); };
+                    var origSave = saveCache;
+                    saveCache = function() { window._saveCacheCount++; return origSave.apply(this, arguments); };
+                    var origOp = window._opSchedule;
+                    window._opSchedule = function() { window._opScheduleCount++; if (typeof origOp === "function") return origOp.apply(this, arguments); };
+
+                    var s0 = window._wsConstructs[0];
+                    s0.readyState = 1;
+                    if (s0.onopen) s0.onopen();
+                    if (s0.onmessage) s0.onmessage({
+                        data: JSON.stringify({
+                            ts: 1700000000.0,
+                            state: { lte: "DIAG_LIVE_VIA_USB", wifi: "SCANNING", wifi_networks: 1, lte_diag_bytes: 102400 },
+                            watchdog: { alerts: [] },
+                            wifi: [],
+                            ring: [],
+                            fleet: { local: { diag_state: "DIAG_LIVE_VIA_USB" } }
+                        })
+                    });
+                    var items = document.querySelectorAll("#ribbon .rb-item");
+                    return items.length ? items[items.length - 1].querySelector(".rb-v").textContent : "";
+                }
+                """
+            )
+            self.assertEqual(ws_live_label, "WS LIVE")
+
+            # Two consecutive WS drops -> enters poll()
+            page.evaluate(
+                """
+                () => {
+                    window._renderCount = 0;
+                    window._saveCacheCount = 0;
+                    var s0 = window._wsConstructs[0];
+                    s0.readyState = 3;
+                    if (s0.onclose) s0.onclose();
+                    connect();
+                    var s1 = window._wsConstructs[window._wsConstructs.length - 1];
+                    s1.readyState = 3;
+                    if (s1.onclose) s1.onclose();
+                }
+                """
+            )
+            page.wait_for_function("() => window._renderCount === 1 && window.pollOn === 1")
+
+            poll1 = page.evaluate(
+                """
+                () => {
+                    var items = document.querySelectorAll("#ribbon .rb-item");
+                    return {
+                        linkText: items.length ? items[items.length - 1].querySelector(".rb-v").textContent : "",
+                        renderCount: window._renderCount,
+                        saveCacheCount: window._saveCacheCount,
+                        fleetDiag: M && M.fleet && M.fleet.local ? M.fleet.local.diag_state : null,
+                        ts: M ? M.ts : null,
+                        pollTicks: _pollTicks,
+                        wsIsNull: ws === null,
+                    };
+                }
+                """
+            )
+            self.assertEqual(poll1["linkText"], "HTTP POLL")
+            self.assertEqual(poll1["renderCount"], 1)
+            self.assertEqual(poll1["saveCacheCount"], 1)
+            self.assertEqual(poll1["fleetDiag"], "DIAG_LIVE_VIA_USB")
+            self.assertEqual(poll1["ts"], 1700000001.0)
+            self.assertEqual(poll1["pollTicks"], 1)
+            self.assertTrue(poll1["wsIsNull"])
+
+            # Capture screenshot verifying HUD LINK ribbon in HTTP POLL mode
+            page.screenshot(path="/tmp/ghost_deck_http_poll_ribbon.png")
+
+            # Tick 2: unchanged payload except ts -> skips render() & saveCache(), refreshes lastMsg & M.ts, calls _opSchedule
+            stage2_state["ts"] = 1700000004.0
+            hits_before_t2 = stage2_state["hits"]
+            page.evaluate(
+                """
+                () => {
+                    window._opScheduleCount = 0;
+                    window._prevLastMsg = lastMsg;
+                    lastMsg = Date.now() - 2500;
+                    var t = window._capturedPollTimers[window._capturedPollTimers.length - 1];
+                    t.fn();
+                }
+                """
+            )
+            page.wait_for_function("() => _pollTicks === 2")
+            self.assertEqual(stage2_state["hits"], hits_before_t2 + 1)
+
+            poll2 = page.evaluate(
+                """
+                () => ({
+                    renderCount: window._renderCount,
+                    saveCacheCount: window._saveCacheCount,
+                    opScheduleCount: window._opScheduleCount,
+                    ts: M ? M.ts : null,
+                    fleetDiag: M && M.fleet && M.fleet.local ? M.fleet.local.diag_state : null,
+                    lastMsgRefreshed: lastMsg > (Date.now() - 2000),
+                })
+                """
+            )
+            self.assertEqual(poll2["renderCount"], 1)
+            self.assertEqual(poll2["saveCacheCount"], 1)
+            self.assertGreaterEqual(poll2["opScheduleCount"], 1)
+            self.assertEqual(poll2["ts"], 1700000004.0)
+            self.assertEqual(poll2["fleetDiag"], "DIAG_LIVE_VIA_USB")
+            self.assertTrue(poll2["lastMsgRefreshed"])
+
+            # Tick 3: payload changes -> runs render() & saveCache()
+            stage2_state["ts"] = 1700000007.0
+            stage2_state["diag_bytes"] = 409600
+            page.evaluate("window._capturedPollTimers[window._capturedPollTimers.length - 1].fn();")
+            page.wait_for_function("() => _pollTicks === 3 && window._renderCount === 2")
+
+            # Advance ticks 4..10 -> tick 10 resets _pollTicks=0 and schedules connect() upgrade
+            for expected_tick in range(4, 10):
+                stage2_state["ts"] += 3.0
+                page.evaluate("window._capturedPollTimers[window._capturedPollTimers.length - 1].fn();")
+                page.wait_for_function(f"() => _pollTicks === {expected_tick}")
+
+            stage2_state["ts"] += 3.0
+            ws_count_before_upgrade = page.evaluate("window._wsConstructs.length")
+            page.evaluate("window._capturedPollTimers[window._capturedPollTimers.length - 1].fn();")
+            page.wait_for_function("() => _pollTicks === 0")
+
+            # Fire the scheduled upgrade timer -> calls connect()
+            page.evaluate("window._capturedPollTimers[window._capturedPollTimers.length - 1].fn();")
+            self.assertEqual(page.evaluate("window._wsConstructs.length"), ws_count_before_upgrade + 1)
+
+            # Simulate failed upgrade attempt -> sock.onclose returns cleanly to poll() without duplicate timers
+            hits_before_failed_upgrade = stage2_state["hits"]
+            page.evaluate(
+                """
+                () => {
+                    var s = window._wsConstructs[window._wsConstructs.length - 1];
+                    s.readyState = 3;
+                    if (s.onclose) s.onclose();
+                }
+                """
+            )
+            page.wait_for_function("() => _pollTicks === 1 && window.pollOn === 1")
+            self.assertEqual(stage2_state["hits"], hits_before_failed_upgrade + 1)
+            active_timers = page.evaluate(
+                "window._capturedPollTimers.filter(function(t){ return !t.cleared && t.id === _pollT; }).length"
+            )
+            self.assertEqual(active_timers, 1)
+
+            # Advance ticks 2..10 again, then succeed on the next WS upgrade -> back to WS LIVE
+            for expected_tick in range(2, 10):
+                stage2_state["ts"] += 3.0
+                page.evaluate("window._capturedPollTimers[window._capturedPollTimers.length - 1].fn();")
+                page.wait_for_function(f"() => _pollTicks === {expected_tick}")
+            stage2_state["ts"] += 3.0
+            page.evaluate("window._capturedPollTimers[window._capturedPollTimers.length - 1].fn();")
+            page.wait_for_function("() => _pollTicks === 0")
+
+            ws_count_before_ok = page.evaluate("window._wsConstructs.length")
+            page.evaluate("window._capturedPollTimers[window._capturedPollTimers.length - 1].fn();")
+            self.assertEqual(page.evaluate("window._wsConstructs.length"), ws_count_before_ok + 1)
+
+            recovered = page.evaluate(
+                """
+                () => {
+                    var s = window._wsConstructs[window._wsConstructs.length - 1];
+                    s.readyState = 1;
+                    if (s.onopen) s.onopen();
+                    var items = document.querySelectorAll("#ribbon .rb-item");
+                    return {
+                        linkText: items.length ? items[items.length - 1].querySelector(".rb-v").textContent : "",
+                        pollOn: window.pollOn,
+                        pollT: _pollT,
+                        wcl: window.WCL,
+                    };
+                }
+                """
+            )
+            self.assertEqual(recovered["linkText"], "WS LIVE")
+            self.assertEqual(recovered["pollOn"], 0)
+            self.assertEqual(recovered["pollT"], 0)
+            self.assertEqual(recovered["wcl"], 0)
+
+            # Capture screenshot verifying HUD LINK ribbon recovered to WS LIVE
+            page.screenshot(path="/tmp/ghost_deck_ws_live_recovery.png")
+
+            # Verify WS DOWN when neither transport is active or lastMsg is stale
+            down_states = page.evaluate(
+                """
+                () => {
+                    var s = window._wsConstructs[window._wsConstructs.length - 1];
+                    ws = null;
+                    window.pollOn = 0;
+                    lastMsg = Date.now();
+                    render();
+                    var items = document.querySelectorAll("#ribbon .rb-item");
+                    var noTransport = items[items.length - 1].querySelector(".rb-v").textContent;
+
+                    ws = s;
+                    ws.readyState = 1;
+                    lastMsg = Date.now() - 25000;
+                    render();
+                    var staleWs = items[items.length - 1].querySelector(".rb-v").textContent;
+                    return { noTransport: noTransport, staleWs: staleWs };
+                }
+                """
+            )
+            self.assertEqual(down_states["noTransport"], "WS DOWN")
+            self.assertEqual(down_states["staleWs"], "WS DOWN")
+            self.assertEqual(page_errors, [])
+        finally:
+            context.close()
+            httpd.shutdown()
+            httpd.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

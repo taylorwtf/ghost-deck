@@ -1457,6 +1457,198 @@ class TestOperatorAssets(unittest.TestCase):
                 self.assertNotIn("PORTRAIT UNAVAILABLE", out["postGenRefresh500Texts"])
                 self.assertEqual(out["postGenLoadedImages"], 1)
 
+    def test_recon01_preserved_across_round_trip_select_switch(self):
+        # Test with canonical operator_hud.webp on disk
+        os.unlink(os.path.join(self.assets_dir, "operator_hud.png"))
+        with open(os.path.join(self.assets_dir, "operator_hud.webp"), "wb") as fh:
+            fh.write(b"RIFF\x00\x00\x00\x00WEBP")
+
+        status, list_init = self._request("GET", "/api/operator/list")
+        self.assertEqual(status, 200)
+        self.assertEqual(list_init["active"]["name"], "RECON01")
+        by_portrait = {item["portrait"]: item for item in list_init["items"]}
+        self.assertEqual(by_portrait["/assets/operator_hud.webp"]["name"], "RECON01")
+
+        # Switch away to OPERATOR_RIG using the exact item from /api/operator/list
+        rig_item = by_portrait["/assets/operator_rig.png"]
+        status, sel_rig = self._request("POST", "/api/operator/select", rig_item)
+        self.assertEqual(status, 200)
+        self.assertTrue(sel_rig["ok"])
+        self.assertEqual(sel_rig["active"]["portrait"], "/assets/operator_rig.png")
+
+        # Listing after switch away must still report RECON01 for operator_hud.webp
+        status, list_after = self._request("GET", "/api/operator/list")
+        self.assertEqual(status, 200)
+        by_portrait_after = {item["portrait"]: item for item in list_after["items"]}
+        hud_item = by_portrait_after["/assets/operator_hud.webp"]
+        self.assertEqual(hud_item["name"], "RECON01")
+
+        # Switch back using the exact item returned by /api/operator/list
+        status, sel_back = self._request("POST", "/api/operator/select", hud_item)
+        self.assertEqual(status, 200)
+        self.assertTrue(sel_back["ok"])
+        self.assertEqual(sel_back["active"]["name"], "RECON01")
+        self.assertEqual(sel_back["active"]["portrait"], "/assets/operator_hud.webp")
+
+        with open(os.path.join(self.assets_dir, "active.json"), "r", encoding="utf-8") as fh:
+            saved_active = json.load(fh)
+        self.assertEqual(saved_active["name"], "RECON01")
+
+        with open(os.path.join(self.assets_dir, "roster.json"), "r", encoding="utf-8") as fh:
+            saved_roster = json.load(fh)
+        self.assertEqual(saved_roster["/assets/operator_hud.webp"]["name"], "RECON01")
+
+    def test_recon01_preserved_across_grok_generate_and_switch_back(self):
+        os.unlink(os.path.join(self.assets_dir, "operator_hud.png"))
+        with open(os.path.join(self.assets_dir, "operator_hud.webp"), "wb") as fh:
+            fh.write(b"RIFF\x00\x00\x00\x00WEBP")
+
+        png_bytes = b"\x89PNG\r\n\x1a\nFAKE_GROK_PNG"
+        api_reply = json.dumps({"data": [{"b64_json": base64.b64encode(png_bytes).decode("ascii")}]}).encode("utf-8")
+        patcher, _ = self._patch_external_urlopen(
+            lambda target, req, *a, **kw: self._make_fake_url_resp(api_reply)
+        )
+        with patcher:
+            status, gen_res = self._request(
+                "POST",
+                "/api/operator/generate",
+                {"prompt": "cyberpunk recon", "name": "NOVA", "api_key": "xai-test", "save_key": False},
+            )
+        self.assertEqual(status, 200)
+        self.assertTrue(gen_res["ok"])
+        self.assertEqual(gen_res["active"]["name"], "NOVA")
+
+        with open(os.path.join(self.assets_dir, "roster.json"), "r", encoding="utf-8") as fh:
+            roster_data = json.load(fh)
+        self.assertEqual(roster_data["/assets/operator_hud.webp"]["name"], "RECON01")
+
+        # Verify /api/operator/list still returns RECON01 and switching back preserves it
+        status, list_payload = self._request("GET", "/api/operator/list")
+        self.assertEqual(status, 200)
+        by_portrait = {item["portrait"]: item for item in list_payload["items"]}
+        hud_item = by_portrait["/assets/operator_hud.webp"]
+        self.assertEqual(hud_item["name"], "RECON01")
+
+        status, sel_back = self._request("POST", "/api/operator/select", hud_item)
+        self.assertEqual(status, 200)
+        self.assertEqual(sel_back["active"]["name"], "RECON01")
+
+    def test_custom_active_name_persists_across_switch_and_grok_generate(self):
+        os.unlink(os.path.join(self.assets_dir, "operator_hud.png"))
+        with open(os.path.join(self.assets_dir, "operator_hud.webp"), "wb") as fh:
+            fh.write(b"RIFF\x00\x00\x00\x00WEBP")
+
+        # Seed active.json with an explicit custom name on operator_hud.webp (no roster.json yet)
+        active_path = os.path.join(self.assets_dir, "active.json")
+        with open(active_path, "w", encoding="utf-8") as fh:
+            json.dump(
+                {
+                    "id": "custom_hud",
+                    "name": "SHADOW01",
+                    "portrait": "/assets/operator_hud.webp",
+                    "video": "/assets/operator_splash.mp4",
+                    "source": "local",
+                },
+                fh,
+            )
+
+        # Switch away to operator_rig.png; SHADOW01 must be preserved in roster.json
+        status, _ = self._request(
+            "POST",
+            "/api/operator/select",
+            {
+                "name": "OPERATOR_RIG",
+                "portrait": "/assets/operator_rig.png",
+                "video": "",
+                "source": "local",
+            },
+        )
+        self.assertEqual(status, 200)
+
+        status, list_payload = self._request("GET", "/api/operator/list")
+        self.assertEqual(status, 200)
+        by_portrait = {item["portrait"]: item for item in list_payload["items"]}
+        self.assertEqual(by_portrait["/assets/operator_hud.webp"]["name"], "SHADOW01")
+
+        # Also verify custom active.json name on operator_rig.png survives Grok generation
+        os.unlink(os.path.join(self.assets_dir, "roster.json"))
+        with open(active_path, "w", encoding="utf-8") as fh:
+            json.dump(
+                {
+                    "id": "custom_rig",
+                    "name": "VANGUARD",
+                    "portrait": "/assets/operator_rig.png",
+                    "video": "",
+                    "source": "local",
+                },
+                fh,
+            )
+
+        png_bytes = b"\x89PNG\r\n\x1a\nFAKE_GROK_PNG2"
+        api_reply = json.dumps({"data": [{"b64_json": base64.b64encode(png_bytes).decode("ascii")}]}).encode("utf-8")
+        patcher, _ = self._patch_external_urlopen(
+            lambda target, req, *a, **kw: self._make_fake_url_resp(api_reply)
+        )
+        with patcher:
+            status, gen_res = self._request(
+                "POST",
+                "/api/operator/generate",
+                {"prompt": "neon operator", "name": "SPECTRE", "api_key": "xai-test", "save_key": False},
+            )
+        self.assertEqual(status, 200)
+        self.assertTrue(gen_res["ok"])
+
+        status, list_after_gen = self._request("GET", "/api/operator/list")
+        self.assertEqual(status, 200)
+        by_portrait_gen = {item["portrait"]: item for item in list_after_gen["items"]}
+        self.assertEqual(by_portrait_gen["/assets/operator_rig.png"]["name"], "VANGUARD")
+        self.assertEqual(by_portrait_gen["/assets/operator_hud.webp"]["name"], "RECON01")
+
+    def test_outgoing_roster_skips_missing_phantom_default_and_invalid_select_leaves_roster_unchanged(self):
+        # Default setUp has operator_hud.png on disk (no operator_hud.webp, no active.json)
+        status, sel_rig = self._request(
+            "POST",
+            "/api/operator/select",
+            {
+                "name": "OPERATOR_RIG",
+                "portrait": "/assets/operator_rig.png",
+                "video": "",
+                "source": "local",
+            },
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(sel_rig["ok"])
+
+        roster_path = os.path.join(self.assets_dir, "roster.json")
+        with open(roster_path, "r", encoding="utf-8") as fh:
+            roster_before = fh.read()
+        roster_data = json.loads(roster_before)
+        self.assertNotIn("/assets/operator_hud.webp", roster_data)
+
+        # /api/operator/list still defaults operator_hud.png to RECON01
+        status, list_payload = self._request("GET", "/api/operator/list")
+        self.assertEqual(status, 200)
+        by_portrait = {item["portrait"]: item for item in list_payload["items"]}
+        self.assertEqual(by_portrait["/assets/operator_hud.png"]["name"], "RECON01")
+
+        # Invalid select payload must leave both active.json and roster.json unchanged
+        active_path = os.path.join(self.assets_dir, "active.json")
+        with open(active_path, "r", encoding="utf-8") as fh:
+            active_before = fh.read()
+
+        status, err_res = self._request(
+            "POST",
+            "/api/operator/select",
+            {"portrait": "/assets/does_not_exist.png", "video": "", "source": "local"},
+        )
+        self.assertEqual(status, 400)
+        self.assertFalse(err_res["ok"])
+
+        with open(active_path, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), active_before)
+        with open(roster_path, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), roster_before)
+
 
 if __name__ == "__main__":
     unittest.main()
