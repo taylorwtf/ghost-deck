@@ -400,8 +400,17 @@ def make_empty_calibration(
 class RoomCalibrationStore:
     """Atomic JSON persistence for ``room_calibration.json``."""
 
-    def __init__(self, path: Union[str, Path] = DEFAULT_CALIBRATION_PATH) -> None:
+    def __init__(
+        self,
+        path: Union[str, Path] = DEFAULT_CALIBRATION_PATH,
+        lock_path: Optional[Union[str, Path]] = None,
+    ) -> None:
         self.path = Path(path)
+        self.lock_path = (
+            Path(lock_path)
+            if lock_path is not None
+            else self.path.parent / f"{self.path.stem}.lock"
+        )
 
     def load(self) -> Optional[Dict[str, Any]]:
         data = load_json_opt(self.path)

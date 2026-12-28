@@ -1705,7 +1705,7 @@ class TestLiveWpaSamplerAndWorkerLifecycle(unittest.TestCase):
         # Fatal WPA errors map to missing RF input -> STANDBY (NO_RF_INPUT)
         fp, cal, _bssids = _build_synthetic_8room_fixture(with_ap_anchors=False)
         scorer = RoomOccupancyScorer(floorplan=fp, calibration=cal)
-        for fatal_err in ("WPA_SOCKET_MOUNT_MISSING", "WPA_CTRL_UNRESPONSIVE"):
+        for fatal_err in ("WPA_SOCKET_MOUNT_MISSING", "WPA_CTRL_UNRESPONSIVE", "WPA_CTRL_TRUNCATED"):
             err_stub = _StubWpaSignalClient(
                 trigger_responses=[(False, fatal_err)],
                 scan_results=[([{"bssid": "aa:bb:cc:dd:ee:01", "rssi_dbm": -55.0}], None)],
@@ -1723,6 +1723,68 @@ class TestLiveWpaSamplerAndWorkerLifecycle(unittest.TestCase):
                 self.assertEqual(scored["overall_state"], STATE_STANDBY)
                 self.assertEqual(scored["reason"], REASON_NO_RF_INPUT)
             self.assertEqual(err_stub.close_calls, 1)
+
+    def test_scan_results_truncation_fails_closed_to_standby_without_stale_cache(self) -> None:
+        fp, cal, _bssids = _build_synthetic_8room_fixture(with_ap_anchors=False)
+        scorer = RoomOccupancyScorer(floorplan=fp, calibration=cal)
+        mono = [100.0]
+        wall = [1_750_000_000.0]
+
+        # 1. Stub client: first scan succeeds and populates cache, second scan truncates -> must NOT return stale cache
+        stub = _StubWpaSignalClient(
+            scan_results=[
+                ([{"bssid": "aa:bb:cc:dd:ee:01", "rssi_dbm": -55.0}], None),
+                (None, "WPA_CTRL_TRUNCATED"),
+                (None, "WPA_CTRL_TRUNCATED"),
+            ]
+        )
+        with rfmap_live_wpa.LiveWpaSampler(
+            client=stub,
+            min_scan_interval_s=2.0,
+            scan_settle_s=0.0,
+            monotonic_fn=lambda: mono[0],
+            time_fn=lambda: wall[0],
+        ) as sampler:
+            obs1, ts1 = sampler.sample_observations()
+            self.assertIsNotNone(obs1)
+            self.assertEqual(ts1, wall[0])
+
+            mono[0] += 2.0
+            wall[0] += 2.0
+            rows, err, fresh = sampler.fetch_scan_rows()
+            self.assertIsNone(rows)
+            self.assertEqual(err, "WPA_CTRL_TRUNCATED")
+            self.assertFalse(fresh)
+            self.assertEqual(sampler.last_error, "WPA_CTRL_TRUNCATED")
+
+            mono[0] += 2.0
+            wall[0] += 2.0
+            obs2, ts2 = sampler.sample_observations()
+            self.assertIsNone(obs2)
+            self.assertIsNone(ts2)
+            self.assertEqual(sampler.last_error, "WPA_CTRL_TRUNCATED")
+
+            scored = scorer.score(obs2, sample_ts=ts2, now=wall[0])
+            self.assertEqual(scored["overall_state"], STATE_STANDBY)
+            self.assertEqual(scored["reason"], REASON_NO_RF_INPUT)
+
+        # 2. collect_live_wpa_frames breaks immediately on WPA_CTRL_TRUNCATED
+        cal_stub = _StubWpaSignalClient(
+            scan_results=[
+                (None, "WPA_CTRL_TRUNCATED"),
+                ([{"bssid": "aa:bb:cc:dd:ee:01", "rssi_dbm": -55.0}], None),
+            ]
+        )
+        frames = rfmap_calibrate.collect_live_wpa_frames(
+            samples=3,
+            interval_s=0.0,
+            min_scan_interval_s=0.0,
+            scan_settle_s=0.0,
+            wpa_client=cal_stub,
+            sleep_fn=lambda _s: None,
+        )
+        self.assertEqual(frames, [])
+        self.assertEqual(cal_stub.query_calls, 1)
 
     def test_sliding_window_bounds_samples_age_and_tracked_bssids(self) -> None:
         mono = [10.0]
@@ -4366,6 +4428,416 @@ class TestCalibrationValidationAndFailClosedWorker(unittest.TestCase):
                 (out_dir / "occupancy_state.json").read_text(encoding="utf-8")
             )
             self.assertIsNone(parsed_fallback["sample_ts"])
+
+
+class TestCalibrationLockSerialization(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmpdir = Path(tempfile.mkdtemp(prefix="rfmap_cal_lock_test_"))
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    @staticmethod
+    def _quiet_frames(bssids: List[str], rssi: float = -58.0, count: int = 5) -> List[Dict[str, Any]]:
+        return [{"bssids": {b: rssi for b in bssids}} for _ in range(count)]
+
+    @staticmethod
+    def _room_frames(bssids: List[str], primary_idx: int, count: int = 5) -> List[Dict[str, Any]]:
+        frames: List[Dict[str, Any]] = []
+        for i in range(count):
+            obs: Dict[str, float] = {}
+            for idx, b in enumerate(bssids):
+                if idx == primary_idx:
+                    obs[b] = -66.0 + (i % 2) * 2.0
+                else:
+                    obs[b] = -58.0
+            frames.append({"bssids": obs})
+        return frames
+
+    def test_store_lock_path_defaults_and_does_not_conflict_with_worker_lock(self) -> None:
+        out_dir = self.tmpdir / "store_lock"
+        cal_path = out_dir / "room_calibration.json"
+        store = RoomCalibrationStore(cal_path)
+        self.assertEqual(store.lock_path, out_dir / "room_calibration.lock")
+        self.assertNotEqual(store.lock_path, out_dir / "rfmap.lock")
+
+        custom_lock = self.tmpdir / "custom_cal.lock"
+        custom_store = RoomCalibrationStore(cal_path, lock_path=custom_lock)
+        self.assertEqual(custom_store.lock_path, custom_lock)
+
+        # Holding the worker lock (rfmap.lock) must not block calibration
+        bssids = ["aa:bb:cc:dd:ee:01", "aa:bb:cc:dd:ee:02"]
+        worker_lock = LabInstanceLock(out_dir / "rfmap.lock")
+        worker_lock.acquire()
+        try:
+            res = rfmap_calibrate.run_calibration(
+                mode="quiet",
+                calibration_path=cal_path,
+                frames=self._quiet_frames(bssids),
+            )
+            self.assertEqual(res["status"], "OK")
+        finally:
+            worker_lock.release()
+
+    def test_overlapping_run_calibration_calls_serialize_and_prevent_lost_updates(self) -> None:
+        out_dir = self.tmpdir / "overlap_rmw"
+        cal_path = out_dir / "room_calibration.json"
+        bssids = ["aa:bb:cc:dd:ee:01", "aa:bb:cc:dd:ee:02"]
+
+        # Seed quiet baseline first
+        seed = rfmap_calibrate.run_calibration(
+            mode="quiet",
+            calibration_path=cal_path,
+            frames=self._quiet_frames(bssids, rssi=-58.0),
+        )
+        self.assertEqual(seed["status"], "OK")
+        initial_epoch = seed["quiet_baseline_epoch"]
+
+        # Pause thread 1 inside RoomCalibrationStore.save while it holds room_calibration.lock
+        entered_save = threading.Event()
+        release_save = threading.Event()
+        orig_save = RoomCalibrationStore.save
+
+        def _slow_save(store_self: RoomCalibrationStore, payload: Dict[str, Any]) -> None:
+            entered_save.set()
+            release_save.wait(timeout=5.0)
+            orig_save(store_self, payload)
+
+        t1_result: Dict[str, Any] = {}
+        t1_exc: List[BaseException] = []
+
+        def _run_kitchen() -> None:
+            try:
+                t1_result.update(
+                    rfmap_calibrate.run_calibration(
+                        mode="room",
+                        calibration_path=cal_path,
+                        frames=self._room_frames(bssids, primary_idx=0),
+                        room_id="kitchen",
+                    )
+                )
+            except BaseException as exc:  # pragma: no cover - diagnostic
+                t1_exc.append(exc)
+
+        with mock.patch.object(RoomCalibrationStore, "save", _slow_save):
+            t1 = threading.Thread(target=_run_kitchen)
+            t1.start()
+            self.assertTrue(entered_save.wait(timeout=5.0), "thread 1 did not enter save()")
+
+            # Concurrent room calibration must fail closed with STANDBY_LOCK_CONTENDED
+            contended_room = rfmap_calibrate.run_calibration(
+                mode="room",
+                calibration_path=cal_path,
+                frames=self._room_frames(bssids, primary_idx=1),
+                room_id="bedroom",
+            )
+            self.assertEqual(contended_room["status"], STATE_STANDBY)
+            self.assertEqual(contended_room["reason"], REASON_LOCK_CONTENDED)
+            self.assertEqual(contended_room["owner_pid"], os.getpid())
+            self.assertEqual(contended_room["lock_path"], str(out_dir / "room_calibration.lock"))
+            self.assertEqual(contended_room["mode"], "room")
+            self.assertEqual(contended_room["room_id"], "bedroom")
+            self.assertEqual(contended_room["calibration_path"], str(cal_path))
+
+            # Concurrent quiet recalibration must also fail closed without reverting baseline
+            contended_quiet = rfmap_calibrate.run_calibration(
+                mode="quiet",
+                calibration_path=cal_path,
+                frames=self._quiet_frames(bssids, rssi=-60.0),
+            )
+            self.assertEqual(contended_quiet["status"], STATE_STANDBY)
+            self.assertEqual(contended_quiet["reason"], REASON_LOCK_CONTENDED)
+            self.assertEqual(contended_quiet["mode"], "quiet")
+            self.assertEqual(contended_quiet["lock_path"], str(out_dir / "room_calibration.lock"))
+            self.assertEqual(contended_quiet["calibration_path"], str(cal_path))
+
+            release_save.set()
+            t1.join(timeout=5.0)
+
+        self.assertFalse(t1_exc, f"unexpected error in thread 1: {t1_exc}")
+        self.assertEqual(t1_result.get("status"), "OK")
+
+        # Verify kitchen was persisted and quiet_baseline_epoch was not reverted
+        saved = RoomCalibrationStore(cal_path).load()
+        self.assertIsNotNone(saved)
+        assert saved is not None
+        self.assertIn("kitchen", saved["rooms"])
+        self.assertNotIn("bedroom", saved["rooms"])
+        self.assertEqual(saved["quiet_baseline_epoch"], initial_epoch)
+
+        # Once thread 1 finishes, lock is released and bedroom calibration succeeds without dropping kitchen
+        res_bedroom = rfmap_calibrate.run_calibration(
+            mode="room",
+            calibration_path=cal_path,
+            frames=self._room_frames(bssids, primary_idx=1),
+            room_id="bedroom",
+        )
+        self.assertEqual(res_bedroom["status"], "OK")
+        saved_final = RoomCalibrationStore(cal_path).load()
+        assert saved_final is not None
+        self.assertIn("kitchen", saved_final["rooms"])
+        self.assertIn("bedroom", saved_final["rooms"])
+
+    def test_validation_runs_before_lock_acquisition(self) -> None:
+        out_dir = self.tmpdir / "validate_first"
+        cal_path = out_dir / "room_calibration.json"
+        bssids = ["aa:bb:cc:dd:ee:01"]
+        frames = self._quiet_frames(bssids)
+
+        # Even with lock held, invalid min_samples, mode, and room_id raise ValueError immediately
+        held = LabInstanceLock(RoomCalibrationStore(cal_path).lock_path)
+        held.acquire()
+        try:
+            with self.assertRaises(ValueError):
+                rfmap_calibrate.run_calibration(
+                    mode="quiet",
+                    calibration_path=cal_path,
+                    frames=frames,
+                    min_samples=1,
+                )
+            with self.assertRaises(ValueError):
+                rfmap_calibrate.run_calibration(
+                    mode="invalid_mode",
+                    calibration_path=cal_path,
+                    frames=frames,
+                )
+            with self.assertRaises(ValueError):
+                rfmap_calibrate.run_calibration(
+                    mode="room",
+                    calibration_path=cal_path,
+                    frames=frames,
+                    room_id="nonexistent_room",
+                )
+        finally:
+            held.release()
+
+        # Without a pre-existing lock file, invalid inputs should not create the lock file
+        fresh_dir = self.tmpdir / "validate_no_lock_created"
+        fresh_cal = fresh_dir / "room_calibration.json"
+        with self.assertRaises(ValueError):
+            rfmap_calibrate.run_calibration(
+                mode="bad",
+                calibration_path=fresh_cal,
+                frames=frames,
+            )
+        self.assertFalse((fresh_dir / "room_calibration.lock").exists())
+
+    def test_cli_main_fails_fast_on_contention_before_sampling_and_holds_lock(self) -> None:
+        out_dir = self.tmpdir / "cli_contended"
+        cal_path = out_dir / "room_calibration.json"
+        lock_path = RoomCalibrationStore(cal_path).lock_path
+        bssids = ["aa:bb:cc:dd:ee:01", "aa:bb:cc:dd:ee:02"]
+
+        # 1. Held lock -> main() skips live sampling and exits 1 with STANDBY JSON
+        held = LabInstanceLock(lock_path)
+        held.acquire()
+        try:
+            buf_json = io.StringIO()
+            with (
+                mock.patch.object(
+                    rfmap_calibrate,
+                    "collect_live_wpa_frames",
+                    side_effect=AssertionError("live sampling must not run when contended"),
+                ),
+                contextlib.redirect_stdout(buf_json),
+            ):
+                rc_live = rfmap_calibrate.main(
+                    ["--mode", "quiet", "--out-dir", str(out_dir), "--json"]
+                )
+            self.assertEqual(rc_live, 1)
+            payload = json.loads(buf_json.getvalue())
+            self.assertEqual(payload["status"], STATE_STANDBY)
+            self.assertEqual(payload["reason"], REASON_LOCK_CONTENDED)
+            self.assertEqual(payload["owner_pid"], os.getpid())
+            self.assertEqual(payload["lock_path"], str(lock_path))
+            self.assertEqual(payload["mode"], "quiet")
+            self.assertEqual(payload["calibration_path"], str(cal_path))
+            self.assertFalse(cal_path.exists())
+
+            # Text mode also exits 1 and reports STANDBY_LOCK_CONTENDED without loading input file
+            input_file = self.tmpdir / "unused_input.json"
+            write_json_atomic(input_file, self._quiet_frames(bssids))
+            buf_text = io.StringIO()
+            with (
+                mock.patch.object(
+                    rfmap_calibrate,
+                    "load_frames_from_file",
+                    side_effect=AssertionError("input file must not be read when contended"),
+                ),
+                contextlib.redirect_stdout(buf_text),
+            ):
+                rc_text = rfmap_calibrate.main(
+                    [
+                        "--mode",
+                        "room",
+                        "--room-id",
+                        "kitchen",
+                        "--out-dir",
+                        str(out_dir),
+                        "--input-file",
+                        str(input_file),
+                    ]
+                )
+            self.assertEqual(rc_text, 1)
+            self.assertIn(STATE_STANDBY, buf_text.getvalue())
+            self.assertIn(REASON_LOCK_CONTENDED, buf_text.getvalue())
+        finally:
+            held.release()
+
+        # 2. Normal live CLI run holds room_calibration.lock during live sampling and releases on exit
+        lock_held_during_sample: List[bool] = []
+
+        def _fake_collect(**_kwargs: Any) -> List[Dict[str, Any]]:
+            probe = LabInstanceLock(lock_path)
+            res = probe.try_acquire()
+            lock_held_during_sample.append(
+                (not res.acquired) and res.reason == REASON_LOCK_CONTENDED
+            )
+            probe.release()
+            return self._quiet_frames(bssids)
+
+        buf_ok = io.StringIO()
+        with (
+            mock.patch.object(
+                rfmap_calibrate, "collect_live_wpa_frames", side_effect=_fake_collect
+            ),
+            contextlib.redirect_stdout(buf_ok),
+        ):
+            rc_ok = rfmap_calibrate.main(
+                ["--mode", "quiet", "--out-dir", str(out_dir), "--json"]
+            )
+        self.assertEqual(rc_ok, 0)
+        self.assertEqual(lock_held_during_sample, [True])
+        self.assertEqual(json.loads(buf_ok.getvalue())["status"], "OK")
+
+        # Lock must be released after main() returns
+        probe_after = LabInstanceLock(lock_path)
+        self.assertTrue(probe_after.try_acquire().acquired)
+        probe_after.release()
+
+    def test_lock_released_after_standby_and_errors(self) -> None:
+        out_dir = self.tmpdir / "release_on_err"
+        cal_path = out_dir / "room_calibration.json"
+        lock_path = RoomCalibrationStore(cal_path).lock_path
+        bssids = ["aa:bb:cc:dd:ee:01"]
+
+        # 1. run_calibration STANDBY (insufficient samples) releases lock
+        res_standby = rfmap_calibrate.run_calibration(
+            mode="quiet",
+            calibration_path=cal_path,
+            frames=[],
+        )
+        self.assertEqual(res_standby["status"], STATE_STANDBY)
+        self.assertEqual(res_standby["reason"], "INSUFFICIENT_QUIET_SAMPLES")
+        probe = LabInstanceLock(lock_path)
+        self.assertTrue(probe.try_acquire().acquired)
+        probe.release()
+
+        # 2. run_calibration exception releases lock
+        with mock.patch.object(
+            RoomCalibrationStore, "save", side_effect=RuntimeError("disk full")
+        ):
+            with self.assertRaises(RuntimeError):
+                rfmap_calibrate.run_calibration(
+                    mode="quiet",
+                    calibration_path=cal_path,
+                    frames=self._quiet_frames(bssids),
+                )
+        probe2 = LabInstanceLock(lock_path)
+        self.assertTrue(probe2.try_acquire().acquired)
+        probe2.release()
+
+        # 3. main() exception during live sampling releases lock
+        with mock.patch.object(
+            rfmap_calibrate,
+            "collect_live_wpa_frames",
+            side_effect=RuntimeError("wpa boom"),
+        ):
+            with self.assertRaises(RuntimeError):
+                rfmap_calibrate.main(["--mode", "quiet", "--out-dir", str(out_dir)])
+        probe3 = LabInstanceLock(lock_path)
+        self.assertTrue(probe3.try_acquire().acquired)
+        probe3.release()
+
+    def test_symlink_lock_refusal_and_io_error_propagation(self) -> None:
+        bssids = ["aa:bb:cc:dd:ee:01", "aa:bb:cc:dd:ee:02"]
+        frames = self._quiet_frames(bssids)
+
+        # 1. Unsafe symlink lockfile -> STANDBY_LOCK_UNSAFE_SYMLINK in run_calibration and main()
+        sym_dir = self.tmpdir / "symlink_lock"
+        sym_dir.mkdir()
+        target = self.tmpdir / "symlink_target.txt"
+        target.write_text("do-not-touch", encoding="utf-8")
+        sym_cal = sym_dir / "room_calibration.json"
+        sym_lock = sym_dir / "room_calibration.lock"
+        sym_lock.symlink_to(target)
+
+        res_sym = rfmap_calibrate.run_calibration(
+            mode="quiet",
+            calibration_path=sym_cal,
+            frames=frames,
+        )
+        self.assertEqual(res_sym["status"], STATE_STANDBY)
+        self.assertEqual(res_sym["reason"], STANDBY_LOCK_UNSAFE_SYMLINK)
+        self.assertEqual(res_sym["lock_path"], str(sym_lock))
+        self.assertEqual(res_sym["mode"], "quiet")
+        self.assertEqual(res_sym["calibration_path"], str(sym_cal))
+        self.assertFalse(sym_cal.exists())
+        self.assertEqual(target.read_text(encoding="utf-8"), "do-not-touch")
+
+        buf_sym = io.StringIO()
+        with (
+            mock.patch.object(
+                rfmap_calibrate,
+                "collect_live_wpa_frames",
+                side_effect=AssertionError("sampling must not run on unsafe symlink"),
+            ),
+            contextlib.redirect_stdout(buf_sym),
+        ):
+            rc_sym = rfmap_calibrate.main(
+                ["--mode", "quiet", "--out-dir", str(sym_dir), "--json"]
+            )
+        self.assertEqual(rc_sym, 1)
+        payload_sym = json.loads(buf_sym.getvalue())
+        self.assertEqual(payload_sym["status"], STATE_STANDBY)
+        self.assertEqual(payload_sym["reason"], STANDBY_LOCK_UNSAFE_SYMLINK)
+        self.assertFalse(sym_cal.exists())
+
+        # 2. Lock I/O error (parent path is a regular file) -> STANDBY_LOCK_IO_ERROR:*
+        blocker = self.tmpdir / "file_not_dir"
+        blocker.write_text("blocker", encoding="utf-8")
+        bad_cal = blocker / "room_calibration.json"
+
+        res_io = rfmap_calibrate.run_calibration(
+            mode="quiet",
+            calibration_path=bad_cal,
+            frames=frames,
+        )
+        self.assertEqual(res_io["status"], STATE_STANDBY)
+        self.assertTrue(
+            str(res_io["reason"]).startswith(STANDBY_LOCK_IO_ERROR_PREFIX),
+            f"expected {STANDBY_LOCK_IO_ERROR_PREFIX}*, got {res_io['reason']!r}",
+        )
+
+        buf_io = io.StringIO()
+        with (
+            mock.patch.object(
+                rfmap_calibrate,
+                "collect_live_wpa_frames",
+                side_effect=AssertionError("sampling must not run on lock IO error"),
+            ),
+            contextlib.redirect_stdout(buf_io),
+        ):
+            rc_io = rfmap_calibrate.main(
+                ["--mode", "quiet", "--out-dir", str(blocker), "--json"]
+            )
+        self.assertEqual(rc_io, 1)
+        payload_io = json.loads(buf_io.getvalue())
+        self.assertEqual(payload_io["status"], STATE_STANDBY)
+        self.assertTrue(
+            str(payload_io["reason"]).startswith(STANDBY_LOCK_IO_ERROR_PREFIX),
+            f"expected {STANDBY_LOCK_IO_ERROR_PREFIX}*, got {payload_io['reason']!r}",
+        )
 
 
 if __name__ == "__main__":
