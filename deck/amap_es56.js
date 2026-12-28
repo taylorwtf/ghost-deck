@@ -429,6 +429,9 @@ const STYLE = `
 .amap .item>*+*:not(.lvl){margin-left:10px}
 .amap .item:hover{background:${P.panel2}}
 .amap .item .lvl{position:absolute;left:0;bottom:0;height:3px;opacity:.85;transition:width .25s}
+.amap .item .drag-grip{display:inline-flex;align-items:center;justify-content:center;flex:0 0 auto;width:44px;height:44px;min-width:44px;min-height:44px;border:1px solid ${P.line2};border-radius:4px;background:${P.bg};color:${P.dim};font-size:1rem;line-height:1;letter-spacing:-2px;cursor:grab;touch-action:none;user-select:none;-webkit-user-select:none;transition:border-color .15s,color .15s}
+.amap .item .drag-grip:hover{color:${P.txt};border-color:#8aa0c8;border-color:var(--ui-border-hover,#8aa0c8)}
+.amap .item .drag-grip:active{cursor:grabbing}
 .amap .sw{width:9px;height:9px;border-radius:50%;flex:0 0 auto;background:${P.off}}
 .amap .sw.on{background:${P.lamp};box-shadow:0 0 9px ${P.lamp}}
 .amap .item .nm{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:${P.txt}}
@@ -4058,7 +4061,7 @@ class MapCore {
     });
     const order = Object.keys(groups).sort((a, b) => a === "Unplaced" ? -1 : b === "Unplaced" ? 1 : a.localeCompare(b));
     const h0 = document.createElement("h2");
-    h0.textContent = "Lamps \xB7 drag onto the map to move";
+    h0.textContent = "Lamps \xB7 drag grip onto the map to move";
     tray.appendChild(h0);
     order.forEach((k) => {
       const h = document.createElement("h2");
@@ -4069,11 +4072,17 @@ class MapCore {
         const d = document.createElement("div");
         d.className = "item";
         d.dataset.light = l.e;
+        const lampName = this.nameFor(l.e);
+        const grip = document.createElement("span");
+        grip.className = "drag-grip";
+        grip.textContent = "\u22EE\u22EE";
+        grip.title = "Drag " + lampName + " onto the map";
+        grip.setAttribute("aria-label", "Drag " + lampName + " onto the map");
         const sw = document.createElement("span");
         sw.className = "sw" + (this.isLit(l.e) ? " on" : "");
         const nm = document.createElement("span");
         nm.className = "nm";
-        nm.textContent = this.nameFor(l.e);
+        nm.textContent = lampName;
         const rm = document.createElement("button");
         rm.className = "icon";
         rm.setAttribute("data-rm", l.e == null ? "" : String(l.e));
@@ -4088,6 +4097,7 @@ class MapCore {
           this.save();
           this.paint();
         };
+        d.appendChild(grip);
         d.appendChild(sw);
         d.appendChild(nm);
         d.appendChild(rm);
