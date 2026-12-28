@@ -334,6 +334,128 @@ class TestInsightsSqliteAggregation(unittest.TestCase):
         finally:
             conn.close()
 
+    def _run_null_and_non_numeric_rssi_case(self, with_keys_table):
+        cur_h = 472900
+        fixed_now = cur_h * 3600 + 2400.0
+        conn = _init_fleet_db(self.db_path, with_keys_table=with_keys_table)
+        try:
+            rows = []
+
+            # 1) 50 steady -75.0 dBm samples in the last 60 min + 1 recent NULL v row
+            k_null = "w:aa:00:00:00:00:01"
+            for i in range(50):
+                rows.append((k_null, fixed_now - 3000.0 + i * 50.0, -75.0, "tb-x704v"))
+            rows.append((k_null, fixed_now - 10.0, None, "tb-x704v"))
+
+            # 2) 50 steady -75.0 dBm samples in the last 60 min + 1 recent non-numeric text v row
+            k_text = "w:aa:00:00:00:00:02"
+            for i in range(50):
+                rows.append((k_text, fixed_now - 3000.0 + i * 50.0, -75.0, "tb-x704v"))
+            rows.append((k_text, fixed_now - 10.0, "bad", "tb-x704v"))
+
+            # 3) Single-bucket contact whose only rows are NULL v in the recent hour
+            k_all_null_single = "w:aa:00:00:00:00:03"
+            for i in range(8):
+                rows.append((k_all_null_single, fixed_now - 600.0 + i * 60.0, None, "tb-x704v"))
+
+            # 4) Multi-bucket contact: 50 steady -75.0 dBm rows in an earlier hour + all-NULL recent hour bucket
+            k_all_null_multi = "w:aa:00:00:00:00:04"
+            earlier_base = (cur_h - 3) * 3600 + 100.0
+            for i in range(50):
+                rows.append((k_all_null_multi, earlier_base + i * 30.0, -75.0, "tb-x704v"))
+            for i in range(6):
+                rows.append((k_all_null_multi, fixed_now - 500.0 + i * 60.0, None, "tb-x704v"))
+
+            # 5) Contact with non-numeric text ts (compares > numeric t24 under SQLite type ordering)
+            k_text_ts = "w:aa:00:00:00:00:05"
+            for i in range(8):
+                rows.append((k_text_ts, f"not-a-timestamp-{i}", -60.0, "tb-x704v"))
+
+            # 6) Contact with non-finite +inf v sample (stored as REAL in SQLite, rejected in Python)
+            k_inf = "w:aa:00:00:00:00:06"
+            for i in range(6):
+                rows.append((k_inf, fixed_now - 600.0 + i * 60.0, float("inf"), "tb-x704v"))
+
+            conn.executemany("INSERT INTO rssi_hist(key, ts, v, node_id) VALUES (?,?,?,?)", rows)
+            conn.commit()
+        finally:
+            conn.close()
+
+        if not with_keys_table:
+            deck_server.s2_db = lambda: sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True)
+
+        with mock.patch.object(deck_server.time, "time", return_value=fixed_now):
+            actual = deck_server.insights_bundle()
+
+        self.assertEqual(actual["approaching"], [])
+        self.assertEqual(actual["receding"], [])
+
+        for k in (k_null, k_text, k_all_null_multi):
+            self.assertIn(k, actual["contacts"])
+            c = actual["contacts"][k]
+            self.assertEqual(c["n"], 50)
+            self.assertEqual(c["last_rssi"], -75.0)
+            self.assertEqual(c["close"], -75.0)
+            self.assertEqual(c["slope"], 0.0)
+
+        self.assertNotIn(k_all_null_single, actual["contacts"])
+        self.assertNotIn(k_text_ts, actual["contacts"])
+        self.assertNotIn(k_inf, actual["contacts"])
+
+    def test_null_and_non_numeric_rssi_filtered_indexed_path(self):
+        self._run_null_and_non_numeric_rssi_case(with_keys_table=True)
+
+    def test_null_and_non_numeric_rssi_filtered_legacy_path(self):
+        self._run_null_and_non_numeric_rssi_case(with_keys_table=False)
+
+    def test_python_accumulator_guards_against_none_and_non_finite_rows(self):
+        cur_h = 473000
+        fixed_now = cur_h * 3600 + 1800.0
+        valid_last = f"{fixed_now - 10.0:023.9f}|{99925.0:020.9f}|-75"
+        valid_peak = f"{100075.0:020.9f}|{fixed_now - 10.0:023.9f}|-75|{fixed_now - 10.0}"
+
+        fake_rows = [
+            # Multi-bucket contact where first bucket has None regression sums and second has valid sums
+            ("w:bb:00:00:00:00:01", 20, 5, fixed_now - 7200.0, fixed_now - 7000.0, valid_last, valid_peak, 3, fixed_now - 500.0, fixed_now - 400.0, None, None, None, None),
+            ("w:bb:00:00:00:00:01", 23, 5, fixed_now - 300.0, fixed_now - 10.0, valid_last, valid_peak, 5, fixed_now - 300.0, fixed_now - 10.0, -0.2, -375.0, 0.01, 15.0),
+            # Single-bucket contact with None regression sums (must not crash on slope calculation)
+            ("w:bb:00:00:00:00:02", 23, 6, fixed_now - 300.0, fixed_now - 10.0, valid_last, valid_peak, 6, fixed_now - 300.0, fixed_now - 10.0, None, None, None, None),
+            # Malformed last_pack / peak_pack (must be skipped safely)
+            ("w:bb:00:00:00:00:03", 23, 6, fixed_now - 300.0, fixed_now - 10.0, None, valid_peak, 0, None, None, 0.0, 0.0, 0.0, 0.0),
+            ("w:bb:00:00:00:00:04", 23, 6, fixed_now - 300.0, fixed_now - 10.0, "bad_pack", "bad_peak", 0, None, None, 0.0, 0.0, 0.0, 0.0),
+        ]
+
+        class _FakeConn:
+            def execute(self, sql, params=()):
+                if "FROM wifi" in sql or "FROM notes" in sql or "SELECT 1 FROM rssi_hist" in sql:
+                    return _FakeCursor([])
+                return _FakeCursor(fake_rows)
+
+            def close(self):
+                pass
+
+        class _FakeCursor:
+            def __init__(self, rows):
+                self._rows = rows
+
+            def __iter__(self):
+                return iter(self._rows)
+
+            def fetchone(self):
+                return self._rows[0] if self._rows else None
+
+        deck_server.s2_db = lambda: _FakeConn()
+        with mock.patch.object(deck_server.time, "time", return_value=fixed_now):
+            actual = deck_server.insights_bundle()
+
+        self.assertIn("w:bb:00:00:00:00:01", actual["contacts"])
+        self.assertEqual(actual["contacts"]["w:bb:00:00:00:00:01"]["n"], 10)
+        self.assertEqual(actual["contacts"]["w:bb:00:00:00:00:01"]["last_rssi"], -75.0)
+        self.assertIn("w:bb:00:00:00:00:02", actual["contacts"])
+        self.assertEqual(actual["contacts"]["w:bb:00:00:00:00:02"]["slope"], 0.0)
+        self.assertNotIn("w:bb:00:00:00:00:03", actual["contacts"])
+        self.assertNotIn("w:bb:00:00:00:00:04", actual["contacts"])
+
 
 if __name__ == "__main__":
     unittest.main()
