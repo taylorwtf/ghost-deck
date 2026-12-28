@@ -194,7 +194,11 @@ class TestLteTruthBucketProjection(unittest.TestCase):
         index_path = os.path.join(DECK_DIR, "index.html")
         with open(index_path, "r", encoding="utf-8") as fh:
             html = fh.read()
-        m = re.search(r"function drawLTETruth\(\).*?\}\)\(\)|function drawLTETruth\(\).*?catch\(function\(\)\{\}\)\}", html, re.DOTALL)
+        m = re.search(
+            r"function _lteTruthErr\(status\)\{.*?function drawLTETruth\(\).*?\.catch\(function\(\)\{if\(!failed\)_lteTruthErr\(0\);\}\);\s*\}",
+            html,
+            re.DOTALL,
+        )
         self.assertIsNotNone(m, "Expected drawLTETruth() in deck/index.html")
         fn_src = m.group(0)
         self.assertIsNone(re.search(r"\b(let|const)\b", fn_src), "ES6 let/const found in drawLTETruth")
