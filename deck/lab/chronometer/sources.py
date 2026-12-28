@@ -87,7 +87,7 @@ def _is_finite_number(val: Any) -> bool:
     return math.isfinite(float(val))
 
 
-def _monotonic_now() -> float:
+def monotonic_raw_now() -> float:
     """Return an unadjusted monotonic timestamp in seconds."""
     clock_raw = getattr(time, "CLOCK_MONOTONIC_RAW", None)
     if clock_raw is not None and hasattr(time, "clock_gettime"):
@@ -96,6 +96,9 @@ def _monotonic_now() -> float:
         except OSError:
             pass
     return float(time.monotonic())
+
+
+_monotonic_now = monotonic_raw_now
 
 
 def ingest_nmea_rmc(
