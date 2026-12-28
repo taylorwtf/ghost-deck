@@ -1141,7 +1141,7 @@ function clearFieldError(inputEl,errEl){
    _submitting=true;
    btn.disabled=true;
    btn.textContent="VERIFYING...";
-   _origFetch.call(window,"/api/version",{method:"GET",headers:{"Authorization":"Bearer "+v}})
+   _origFetch.call(window,"/api/version",{method:"GET",cache:"no-store",credentials:"same-origin",headers:{"Authorization":"Bearer "+v}})
     .then(function(resp){
      _submitting=false;
      btn.disabled=false;
@@ -1179,33 +1179,67 @@ function clearFieldError(inputEl,errEl){
   }
   return String(wwwAuth).toLowerCase().indexOf('realm="ghost-deck"')!==-1;
  }
+ function isProtectedUrl(url){
+  if(!url)return false;
+  var path=url;
+  var origin=(typeof location!=="undefined"&&location&&location.origin&&location.origin!=="null")?location.origin:"";
+  if(origin&&url.indexOf(origin+"/")===0){
+   path=url.slice(origin.length);
+  }
+  return (
+   path.indexOf("/api/")===0||
+   path.indexOf("/ring/")===0||
+   path.indexOf("/ham/")===0||
+   path==="/ham"||
+   path.indexOf("/ham?")===0||
+   path.indexOf("/map")===0
+  );
+ }
+ function copyHeaders(src){
+  var out={};
+  if(!src)return out;
+  if(typeof Headers!=="undefined"&&src instanceof Headers){
+   src.forEach(function(val,key){out[key]=val;});
+  }else if(Array.isArray(src)){
+   for(var i=0;i<src.length;i++){
+    if(src[i]&&src[i].length>=2){
+     out[String(src[i][0])]=String(src[i][1]);
+    }
+   }
+  }else if(typeof src==="object"){
+   for(var k in src){
+    if(Object.prototype.hasOwnProperty.call(src,k)){
+     out[k]=src[k];
+    }
+   }
+  }
+  return out;
+ }
  var _origFetch=window.fetch;
  if(_origFetch){
   window.fetch=function(input,init){
    var url=typeof input==="string"?input:(input&&input.url?input.url:"");
-   var isProtected=url&&(url.indexOf("/api/")===0||url.indexOf("/ring/")===0||url.indexOf("/ham/")===0||url.indexOf("/map")===0);
+   var isProtected=isProtectedUrl(url);
    if(isProtected){
     var tok=window.deckToken();
-    init=init?Object.assign({},init):{};
-    var hdrs={};
-    if(init.headers){
-     if(typeof Headers!=="undefined"&&init.headers instanceof Headers){
-      init.headers.forEach(function(v,k){hdrs[k]=v;});
-     }else{
-      for(var k in init.headers){if(init.headers.hasOwnProperty(k))hdrs[k]=init.headers[k];}
-     }
+    var nextInit=init?Object.assign({},init):{};
+    if(typeof nextInit.credentials==="undefined"){
+     nextInit.credentials="same-origin";
     }
+    var srcHeaders=nextInit.headers||(input&&typeof input==="object"&&input.headers?input.headers:null);
+    var hdrs=copyHeaders(srcHeaders);
     if(tok&&!hdrs["Authorization"]&&!hdrs["authorization"]){
      hdrs["Authorization"]="Bearer "+tok;
     }
-    init.headers=hdrs;
+    nextInit.headers=hdrs;
+    return _origFetch.call(window,input,nextInit).then(function(resp){
+     if(isDeckAuthChallenge(resp)){
+      window.showDeckAuthPrompt("Session unauthorized or token expired (HTTP 401). Enter a valid bearer token.");
+     }
+     return resp;
+    });
    }
-   return _origFetch.call(window,input,init).then(function(resp){
-    if(isProtected&&isDeckAuthChallenge(resp)){
-     window.showDeckAuthPrompt("Session unauthorized or token expired (HTTP 401). Enter a valid bearer token.");
-    }
-    return resp;
-   });
+   return _origFetch.call(window,input,init);
   };
  }
 })();
