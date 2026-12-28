@@ -1349,11 +1349,14 @@ class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
 
     def test_contact_drawer_header_and_kv_reflow_at_100_and_200_percent(self):
         cases = (
-            ("ssid_30", "wifi:aa:bb:cc:dd:ee:30", "CORPNETWORKSUPERLONGUNSPACED30"),
-            ("ssid_32", "wifi:aa:bb:cc:dd:ee:32", "ABCDEFGHIJKLMNOPQRSTUVWXYZ012345"),
+            ("ssid_30", "wifi:aa:bb:cc:dd:ee:30", "CORPNETWORKSUPERLONGUNSPACED30", False),
+            ("ssid_32", "wifi:aa:bb:cc:dd:ee:32", "ABCDEFGHIJKLMNOPQRSTUVWXYZ012345", True),
         )
         viewports = (
+            (320, 568),
             (360, 640),
+            (375, 667),
+            (390, 844),
             (600, 960),
             (1280, 800),
         )
@@ -1365,7 +1368,7 @@ class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
                     key: {
                         "key": key,
                         "note": "",
-                        "watch": False,
+                        "watch": watch_state,
                         "active_days_7d": 3,
                         "hist": [[1700000000, -64], [1700000060, -58]],
                         "facts": {
@@ -1379,7 +1382,7 @@ class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
                             "last": 1700000060,
                         },
                     }
-                    for _, key, ssid in cases
+                    for _, key, ssid, watch_state in cases
                 }
 
                 def _handle_contact(route):
@@ -1397,7 +1400,8 @@ class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
                 for root_px in ("16px", "32px"):
                     page.evaluate("(sz) => { document.documentElement.style.fontSize = sz; }", root_px)
                     page.wait_for_timeout(60)
-                    for label, key, ssid in cases:
+                    for label, key, ssid, watch_state in cases:
+                        expected_watch_label = "UNWATCH" if watch_state else "WATCH *"
                         with self.subTest(viewport=f"{vw}x{vh}", root_font_size=root_px, case=label):
                             page.evaluate("(k) => openDrawer(k)", key)
                             page.wait_for_function(
@@ -1416,9 +1420,26 @@ class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
                                     var dr = document.getElementById('drawer');
                                     var t = document.getElementById('dwT');
                                     var x = document.getElementById('dwX');
+                                    var row = dr.querySelector('.dwrow.fld-row');
+                                    var fld = row ? row.querySelector('.fld') : null;
+                                    var inp = document.getElementById('dwN');
+                                    var saveBtn = document.getElementById('dwNB');
+                                    var watchBtn = document.getElementById('dwS');
+                                    var errEl = document.getElementById('dwNErr');
+                                    if (errEl) {
+                                        errEl.textContent = 'NOTE SAVE FAILED · RETRY';
+                                    }
                                     var drR = dr.getBoundingClientRect();
                                     var tR = t.getBoundingClientRect();
                                     var xR = x.getBoundingClientRect();
+                                    var rowR = row.getBoundingClientRect();
+                                    var fldR = fld.getBoundingClientRect();
+                                    var inpR = inp.getBoundingClientRect();
+                                    var inpCs = getComputedStyle(inp);
+                                    var inpInnerW = inp.clientWidth - (parseFloat(inpCs.paddingLeft) || 0) - (parseFloat(inpCs.paddingRight) || 0);
+                                    var nbR = saveBtn.getBoundingClientRect();
+                                    var sR = watchBtn.getBoundingClientRect();
+                                    var errR = errEl.getBoundingClientRect();
                                     var kvs = Array.from(dr.querySelectorAll('.kv .v')).map(function(el) {
                                         var r = el.getBoundingClientRect();
                                         return {
@@ -1429,7 +1450,7 @@ class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
                                             scrollW: el.scrollWidth
                                         };
                                     });
-                                    return {
+                                    var res = {
                                         vw: window.innerWidth,
                                         vh: window.innerHeight,
                                         docScrollW: document.documentElement.scrollWidth,
@@ -1458,14 +1479,71 @@ class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
                                             height: xR.height,
                                             whiteSpace: getComputedStyle(x).whiteSpace
                                         },
+                                        dwRow: {
+                                            left: rowR.left,
+                                            right: rowR.right,
+                                            top: rowR.top,
+                                            bottom: rowR.bottom,
+                                            clientW: row.clientWidth
+                                        },
+                                        fld: {
+                                            left: fldR.left,
+                                            right: fldR.right,
+                                            top: fldR.top,
+                                            bottom: fldR.bottom,
+                                            width: fldR.width
+                                        },
+                                        noteInput: {
+                                            left: inpR.left,
+                                            right: inpR.right,
+                                            top: inpR.top,
+                                            bottom: inpR.bottom,
+                                            width: inpR.width,
+                                            clientW: inp.clientWidth,
+                                            innerW: inpInnerW
+                                        },
+                                        saveBtn: {
+                                            left: nbR.left,
+                                            right: nbR.right,
+                                            top: nbR.top,
+                                            bottom: nbR.bottom,
+                                            width: nbR.width,
+                                            height: nbR.height
+                                        },
+                                        watchBtn: {
+                                            text: watchBtn.textContent,
+                                            left: sR.left,
+                                            right: sR.right,
+                                            top: sR.top,
+                                            bottom: sR.bottom,
+                                            width: sR.width,
+                                            height: sR.height
+                                        },
+                                        noteErr: {
+                                            left: errR.left,
+                                            right: errR.right,
+                                            top: errR.top,
+                                            bottom: errR.bottom,
+                                            width: errR.width,
+                                            height: errR.height
+                                        },
                                         kvs: kvs
                                     };
+                                    if (errEl) {
+                                        errEl.textContent = '';
+                                    }
+                                    return res;
                                 }"""
                             )
 
                             dr = metrics["drawer"]
                             t = metrics["title"]
                             x = metrics["closeBtn"]
+                            dw_row = metrics["dwRow"]
+                            note_inp = metrics["noteInput"]
+                            save_btn = metrics["saveBtn"]
+                            watch_btn = metrics["watchBtn"]
+                            note_err = metrics["noteErr"]
 
                             # Zero horizontal overflow on drawer and document
                             self.assertLessEqual(
@@ -1495,6 +1573,63 @@ class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
                             self.assertFalse(
                                 horiz_overlap and vert_overlap,
                                 f"#dwX overlaps #dwT at {vw}x{vh} @ {root_px} ({label}): {metrics}",
+                            )
+
+                            # #dwN keeps usable inner width and stays inside #drawer
+                            self.assertEqual(watch_btn["text"], expected_watch_label)
+                            self.assertGreaterEqual(
+                                note_inp["innerW"],
+                                120.0,
+                                f"#dwN inner width collapsed at {vw}x{vh} @ {root_px} ({label}): {note_inp}",
+                            )
+                            self.assertGreaterEqual(note_inp["left"], dr["left"] - 1.0, f"#dwN left outside #drawer: {note_inp}")
+                            self.assertLessEqual(note_inp["right"], dr["right"] + 1.0, f"#dwN right outside #drawer: {note_inp}")
+                            if vw <= 767:
+                                # On mobile, .fld occupies full row width above #dwNB and #dwS
+                                self.assertGreaterEqual(
+                                    note_inp["width"],
+                                    dw_row["clientW"] * 0.9,
+                                    f"#dwN not full-width on mobile at {vw}x{vh} @ {root_px} ({label}): {note_inp} vs {dw_row}",
+                                )
+                                self.assertGreaterEqual(
+                                    save_btn["top"],
+                                    note_inp["bottom"] + 4.0,
+                                    f"#dwNB should sit below #dwN with vertical gap at {vw}x{vh} @ {root_px}: {save_btn} vs {note_inp}",
+                                )
+
+                            # #dwNB and #dwS stay inside #drawer and viewport without overlapping
+                            for btn_name, btn in (("#dwNB", save_btn), ("#dwS", watch_btn)):
+                                self.assertGreater(btn["width"], 0)
+                                self.assertGreater(btn["height"], 0)
+                                self.assertGreaterEqual(btn["left"], dr["left"] - 1.0, f"{btn_name} left outside #drawer: {btn}")
+                                self.assertLessEqual(btn["right"], dr["right"] + 1.0, f"{btn_name} right outside #drawer: {btn}")
+                                self.assertLessEqual(btn["right"], vw + 1.0, f"{btn_name} right outside viewport: {btn}")
+
+                            btn_h_overlap = save_btn["left"] < watch_btn["right"] - 0.5 and watch_btn["left"] < save_btn["right"] - 0.5
+                            btn_v_overlap = save_btn["top"] < watch_btn["bottom"] - 0.5 and watch_btn["top"] < save_btn["bottom"] - 0.5
+                            self.assertFalse(
+                                btn_h_overlap and btn_v_overlap,
+                                f"#dwNB and #dwS overlap at {vw}x{vh} @ {root_px} ({label}): {save_btn} vs {watch_btn}",
+                            )
+                            # When #dwS wraps onto a new line below #dwNB, preserve positive vertical spacing
+                            if watch_btn["top"] >= save_btn["bottom"] - 1.0:
+                                self.assertGreaterEqual(
+                                    watch_btn["top"] - save_btn["bottom"],
+                                    4.0,
+                                    f"Wrapped #dwS lacks vertical gap below #dwNB at {vw}x{vh} @ {root_px} ({label}): {save_btn} vs {watch_btn}",
+                                )
+
+                            # #dwNErr aligns below the wrapped row and stays inside #drawer
+                            self.assertGreater(note_err["height"], 0)
+                            self.assertGreaterEqual(
+                                note_err["top"],
+                                max(save_btn["bottom"], watch_btn["bottom"]) - 0.5,
+                                f"#dwNErr does not sit below .dwrow buttons at {vw}x{vh} @ {root_px} ({label}): {note_err}",
+                            )
+                            self.assertLessEqual(
+                                note_err["right"],
+                                dr["right"] + 1.0,
+                                f"#dwNErr overflows #drawer right edge at {vw}x{vh} @ {root_px} ({label}): {note_err} vs {dr}",
                             )
 
                             # .kv .v values must not overflow #drawer
