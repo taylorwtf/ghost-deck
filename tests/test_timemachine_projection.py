@@ -1575,7 +1575,7 @@ var NOW = FIXED_NOW_MS;
 var t0 = 0;
 var VIEW = "hud";
 var DIRTY = {{ hud: true, wifi: true, lte: true, alr: true, fx: true }};
-var IS_CACHED = false, CACHE_TS = 0, lastMsg = FIXED_NOW_MS;
+var IS_CACHED = false, CACHE_TS = 0, lastMsg = FIXED_NOW_MS, ws = {{ readyState: 1 }};
 var HISTS = {{}}, HISTS_REV = 0, HIST = null, hist = [], seen = {{}}, OCC = {{}}, PRES = 0, INS = null, WATCH = {{}};
 var ALKNOWN = {{}}, SND = true;
 var document = {{ hidden: false }};
