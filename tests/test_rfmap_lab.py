@@ -1704,7 +1704,7 @@ class TestLiveWpaSamplerAndWorkerLifecycle(unittest.TestCase):
         # Fatal WPA errors map to missing RF input -> STANDBY (NO_RF_INPUT)
         fp, cal, _bssids = _build_synthetic_8room_fixture(with_ap_anchors=False)
         scorer = RoomOccupancyScorer(floorplan=fp, calibration=cal)
-        for fatal_err in ("WPA_SOCKET_MOUNT_MISSING", "WPA_CTRL_UNRESPONSIVE"):
+        for fatal_err in ("WPA_SOCKET_MOUNT_MISSING", "WPA_CTRL_UNRESPONSIVE", "WPA_CTRL_TRUNCATED"):
             err_stub = _StubWpaSignalClient(
                 trigger_responses=[(False, fatal_err)],
                 scan_results=[([{"bssid": "aa:bb:cc:dd:ee:01", "rssi_dbm": -55.0}], None)],
@@ -1722,6 +1722,68 @@ class TestLiveWpaSamplerAndWorkerLifecycle(unittest.TestCase):
                 self.assertEqual(scored["overall_state"], STATE_STANDBY)
                 self.assertEqual(scored["reason"], REASON_NO_RF_INPUT)
             self.assertEqual(err_stub.close_calls, 1)
+
+    def test_scan_results_truncation_fails_closed_to_standby_without_stale_cache(self) -> None:
+        fp, cal, _bssids = _build_synthetic_8room_fixture(with_ap_anchors=False)
+        scorer = RoomOccupancyScorer(floorplan=fp, calibration=cal)
+        mono = [100.0]
+        wall = [1_750_000_000.0]
+
+        # 1. Stub client: first scan succeeds and populates cache, second scan truncates -> must NOT return stale cache
+        stub = _StubWpaSignalClient(
+            scan_results=[
+                ([{"bssid": "aa:bb:cc:dd:ee:01", "rssi_dbm": -55.0}], None),
+                (None, "WPA_CTRL_TRUNCATED"),
+                (None, "WPA_CTRL_TRUNCATED"),
+            ]
+        )
+        with rfmap_live_wpa.LiveWpaSampler(
+            client=stub,
+            min_scan_interval_s=2.0,
+            scan_settle_s=0.0,
+            monotonic_fn=lambda: mono[0],
+            time_fn=lambda: wall[0],
+        ) as sampler:
+            obs1, ts1 = sampler.sample_observations()
+            self.assertIsNotNone(obs1)
+            self.assertEqual(ts1, wall[0])
+
+            mono[0] += 2.0
+            wall[0] += 2.0
+            rows, err, fresh = sampler.fetch_scan_rows()
+            self.assertIsNone(rows)
+            self.assertEqual(err, "WPA_CTRL_TRUNCATED")
+            self.assertFalse(fresh)
+            self.assertEqual(sampler.last_error, "WPA_CTRL_TRUNCATED")
+
+            mono[0] += 2.0
+            wall[0] += 2.0
+            obs2, ts2 = sampler.sample_observations()
+            self.assertIsNone(obs2)
+            self.assertIsNone(ts2)
+            self.assertEqual(sampler.last_error, "WPA_CTRL_TRUNCATED")
+
+            scored = scorer.score(obs2, sample_ts=ts2, now=wall[0])
+            self.assertEqual(scored["overall_state"], STATE_STANDBY)
+            self.assertEqual(scored["reason"], REASON_NO_RF_INPUT)
+
+        # 2. collect_live_wpa_frames breaks immediately on WPA_CTRL_TRUNCATED
+        cal_stub = _StubWpaSignalClient(
+            scan_results=[
+                (None, "WPA_CTRL_TRUNCATED"),
+                ([{"bssid": "aa:bb:cc:dd:ee:01", "rssi_dbm": -55.0}], None),
+            ]
+        )
+        frames = rfmap_calibrate.collect_live_wpa_frames(
+            samples=3,
+            interval_s=0.0,
+            min_scan_interval_s=0.0,
+            scan_settle_s=0.0,
+            wpa_client=cal_stub,
+            sleep_fn=lambda _s: None,
+        )
+        self.assertEqual(frames, [])
+        self.assertEqual(cal_stub.query_calls, 1)
 
     def test_sliding_window_bounds_samples_age_and_tracked_bssids(self) -> None:
         mono = [10.0]
