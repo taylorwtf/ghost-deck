@@ -592,17 +592,37 @@ const scriptSrc = m[1];
 assert(!/\b(let|const|async|await)\b/.test(scriptSrc), "ES56 script must not use let/const/async/await");
 assert(!/=>/.test(scriptSrc), "ES56 script must not use arrow functions");
 assert(!/\?\./.test(scriptSrc), "ES56 script must not use optional chaining");
+assert(!/\?\?/.test(scriptSrc), "ES56 script must not use nullish coalescing");
+assert(!/\bAbortController\b/.test(scriptSrc), "ES56 script must not use AbortController");
+assert(!/\.finally\s*\(/.test(scriptSrc), "ES56 script must not use Promise.prototype.finally");
 
 function makeEnv(metaToken, fetchImpl) {
   const ss = {};
   const ls = {};
   const elements = {};
+  const bodyChildren = [];
+  const scripts = [];
+  const blobUrls = [];
   let reloads = 0;
+  let nextTimerId = 1;
+  const timers = new Map();
+
+  function fakeSetTimeout(fn, ms) {
+    const id = nextTimerId++;
+    timers.set(id, { id, fn, ms: typeof ms === "number" ? ms : 0 });
+    return id;
+  }
+
+  function fakeClearTimeout(id) {
+    timers.delete(id);
+  }
 
   function makeEl(tag) {
-    return {
+    const el = {
       tagName: tag.toUpperCase(),
       id: "",
+      src: "",
+      parentNode: null,
       style: { cssText: "" },
       value: "",
       textContent: "",
@@ -611,6 +631,11 @@ function makeEnv(metaToken, fetchImpl) {
       onkeydown: null,
       focus: function () {},
       select: function () {},
+      remove: function () {
+        if (this.parentNode && typeof this.parentNode.removeChild === "function") {
+          this.parentNode.removeChild(this);
+        }
+      },
       set innerHTML(html) {
         this._innerHTML = html;
         if (html.indexOf("deckAuthInput") !== -1) {
@@ -628,13 +653,27 @@ function makeEnv(metaToken, fetchImpl) {
       },
       get innerHTML() { return this._innerHTML || ""; },
     };
+    return el;
   }
 
   const document = {
     cookie: "",
     body: {
       appendChild: function (el) {
-        if (el && el.id) elements[el.id] = el;
+        if (!el) return el;
+        el.parentNode = document.body;
+        bodyChildren.push(el);
+        if (el.id) elements[el.id] = el;
+        if (el.tagName === "SCRIPT") scripts.push(el);
+        return el;
+      },
+      removeChild: function (el) {
+        if (!el) return el;
+        const idx = bodyChildren.indexOf(el);
+        if (idx !== -1) bodyChildren.splice(idx, 1);
+        if (el.id && elements[el.id] === el) delete elements[el.id];
+        el.parentNode = null;
+        return el;
       },
     },
     querySelector: function (sel) {
@@ -665,8 +704,15 @@ function makeEnv(metaToken, fetchImpl) {
     },
     Headers,
     Blob,
-    URL: { createObjectURL: function () { return "blob:test"; } },
-    setTimeout: function (fn) { fn(); return 1; },
+    URL: {
+      createObjectURL: function () {
+        const u = "blob:test-" + (blobUrls.length + 1);
+        blobUrls.push(u);
+        return u;
+      },
+    },
+    setTimeout: fakeSetTimeout,
+    clearTimeout: fakeClearTimeout,
     fetch: fetchImpl,
   };
   sandbox.window = sandbox;
@@ -675,6 +721,24 @@ function makeEnv(metaToken, fetchImpl) {
     sandbox,
     document,
     elements,
+    bodyChildren,
+    scripts,
+    blobUrls,
+    timers,
+    getTimers: () => Array.from(timers.values()),
+    runTimer: (id) => {
+      const entry = timers.get(id);
+      assert(entry, "Timer " + id + " not found");
+      timers.delete(id);
+      entry.fn();
+    },
+    runNextTimer: () => {
+      const first = timers.values().next();
+      assert(!first.done, "Expected a pending timer");
+      timers.delete(first.value.id);
+      first.value.fn();
+      return first.value;
+    },
     ss,
     getReloads: () => reloads,
   };
@@ -768,6 +832,134 @@ function makeEnv(metaToken, fetchImpl) {
   assert(env2.document.cookie.includes("deck_token=good-token-999"), "Must set deck_token cookie");
   assert(env2.document.cookie.includes("SameSite=Strict"), "Cookie must include SameSite=Strict");
   assert.strictEqual(env2.ss["deck_token"], "good-token-999", "Must store token in sessionStorage");
+
+  const flushMicrotasks = async () => {
+    for (let i = 0; i < 6; i++) {
+      await new Promise((r) => setImmediate(r));
+    }
+  };
+
+  // 3. Transient HTTP 500 + network rejection recovery with capped exponential backoff
+  //    (2000 -> 4000 -> 8000 -> 16000 -> 30000 -> 30000), single reused status element,
+  //    and cleanup + single <script> mount on success.
+  let attempt3 = 0;
+  const env3 = makeEnv("tok-valid-123", () => {
+    attempt3 += 1;
+    if (attempt3 === 1) return Promise.resolve({ ok: false, status: 500, text: () => Promise.resolve("err") });
+    if (attempt3 === 2) return Promise.reject(new Error("ECONNREFUSED"));
+    if (attempt3 <= 6) return Promise.resolve({ ok: false, status: 503, text: () => Promise.resolve("down") });
+    return Promise.resolve({ ok: true, status: 200, text: () => Promise.resolve("// recovered") });
+  });
+
+  const expectedBackoffs = [2000, 4000, 8000, 16000, 30000, 30000];
+  let firstStatusEl = null;
+  for (let i = 0; i < expectedBackoffs.length; i++) {
+    await flushMicrotasks();
+    const statusEl = env3.elements["deckMapLoadStatus"];
+    assert(statusEl, "Transient failure must create #deckMapLoadStatus");
+    if (!firstStatusEl) {
+      firstStatusEl = statusEl;
+    } else {
+      assert.strictEqual(statusEl, firstStatusEl, "Retries must reuse the same #deckMapLoadStatus element");
+    }
+    const statusDivs = env3.bodyChildren.filter((el) => el.id === "deckMapLoadStatus");
+    assert.strictEqual(statusDivs.length, 1, "Must not stack multiple status elements");
+    const pending = env3.getTimers();
+    assert.strictEqual(pending.length, 1, "Only the retry timer should remain after failed fetch settles");
+    assert.strictEqual(pending[0].ms, expectedBackoffs[i], "Backoff delay mismatch at step " + i);
+    env3.runTimer(pending[0].id);
+  }
+  await flushMicrotasks();
+  assert.strictEqual(attempt3, 7, "Expected 7 total attempts until recovery");
+  assert.strictEqual(env3.scripts.length, 1, "Exactly one <script> must mount on recovery");
+  assert.strictEqual(env3.blobUrls.length, 1, "Exactly one Blob URL must be created on recovery");
+  assert.strictEqual(env3.elements["deckMapLoadStatus"], undefined, "#deckMapLoadStatus must be removed after bundle loads");
+  assert.strictEqual(env3.getTimers().length, 0, "All timers must be cleared after bundle loads");
+
+  // 4. Hung fetch timeout (10000 ms) + late resolution must not inject duplicate <script> or Blob URL
+  let attempt4 = 0;
+  let resolveHung1 = null;
+  let resolveHung2 = null;
+  const env4 = makeEnv("tok-valid-123", () => {
+    attempt4 += 1;
+    if (attempt4 === 1) {
+      return new Promise((resolve) => { resolveHung1 = resolve; });
+    }
+    if (attempt4 === 2) {
+      return new Promise((resolve) => { resolveHung2 = resolve; });
+    }
+    return Promise.resolve({ ok: true, status: 200, text: () => Promise.resolve("// attempt-3") });
+  });
+  await flushMicrotasks();
+  assert.strictEqual(attempt4, 1);
+  assert.strictEqual(env4.getTimers().length, 1, "Hung fetch must arm a single deadline timer");
+  assert.strictEqual(env4.getTimers()[0].ms, 10000, "Deadline timer must be 10000 ms");
+
+  // Trigger timeout for attempt 1 -> schedules 2000 ms retry
+  env4.runTimer(env4.getTimers()[0].id);
+  assert(env4.elements["deckMapLoadStatus"], "Timeout must show #deckMapLoadStatus");
+  assert(env4.elements["deckMapLoadStatus"].textContent.includes("timeout"), "Status must mention timeout");
+  assert.strictEqual(env4.getTimers().length, 1);
+  assert.strictEqual(env4.getTimers()[0].ms, 2000);
+
+  // Fire retry -> starts attempt 2 (also hung)
+  env4.runTimer(env4.getTimers()[0].id);
+  await flushMicrotasks();
+  assert.strictEqual(attempt4, 2);
+
+  // Late resolution of timed-out attempt 1 BEFORE attempt 2 resolves must be ignored
+  resolveHung1({ ok: true, status: 200, text: () => Promise.resolve("// stale-1") });
+  await flushMicrotasks();
+  assert.strictEqual(env4.scripts.length, 0, "Late resolution of timed-out attempt 1 must not mount <script>");
+  assert.strictEqual(env4.blobUrls.length, 0, "Late resolution of timed-out attempt 1 must not create Blob URL");
+
+  // Timeout attempt 2 -> schedules 4000 ms retry -> fire retry -> attempt 3 succeeds
+  const deadline2 = env4.getTimers().find((t) => t.ms === 10000);
+  assert(deadline2, "Attempt 2 must have 10000 ms deadline timer");
+  env4.runTimer(deadline2.id);
+  const retry2 = env4.getTimers().find((t) => t.ms === 4000);
+  assert(retry2, "Second timeout must schedule 4000 ms retry");
+  env4.runTimer(retry2.id);
+  await flushMicrotasks();
+  assert.strictEqual(attempt4, 3);
+  assert.strictEqual(env4.scripts.length, 1, "Attempt 3 must mount exactly one <script>");
+  assert.strictEqual(env4.blobUrls.length, 1, "Attempt 3 must create exactly one Blob URL");
+  assert.strictEqual(env4.elements["deckMapLoadStatus"], undefined, "#deckMapLoadStatus must be removed after recovery");
+
+  // Late resolution of timed-out attempt 2 AFTER attempt 3 succeeded must also be ignored
+  resolveHung2({ ok: true, status: 200, text: () => Promise.resolve("// stale-2") });
+  await flushMicrotasks();
+  assert.strictEqual(env4.scripts.length, 1, "Late resolution after mount must not inject duplicate <script>");
+  assert.strictEqual(env4.blobUrls.length, 1, "Late resolution after mount must not create duplicate Blob URL");
+
+  // 5. HTTP 401 after a transient failure opens auth prompt, removes status, and schedules no retries
+  let attempt5 = 0;
+  const env5 = makeEnv("", () => {
+    attempt5 += 1;
+    if (attempt5 === 1) {
+      return Promise.resolve({ ok: false, status: 500, text: () => Promise.resolve("err") });
+    }
+    return Promise.resolve({ ok: false, status: 401, text: () => Promise.resolve('{"ok":false}') });
+  });
+  await flushMicrotasks();
+  assert(env5.elements["deckMapLoadStatus"], "Initial 500 must show #deckMapLoadStatus");
+  assert.strictEqual(env5.getTimers().length, 1);
+  assert.strictEqual(env5.getTimers()[0].ms, 2000);
+
+  // Fire retry -> gets 401 -> stops retrying
+  env5.runTimer(env5.getTimers()[0].id);
+  await flushMicrotasks();
+  assert.strictEqual(attempt5, 2);
+  assert(env5.elements["deckAuthOverlay"], "HTTP 401 on retry must open deckAuthOverlay");
+  assert.strictEqual(env5.elements["deckMapLoadStatus"], undefined, "HTTP 401 must remove #deckMapLoadStatus");
+  const retryTimers5 = env5.getTimers().filter((t) => t.ms >= 2000);
+  assert.strictEqual(retryTimers5.length, 0, "HTTP 401 must not schedule any retry or leave deadline timer active");
+  // Flush any remaining UI timers (e.g., 50 ms input focus) and confirm no further fetches happen
+  for (const t of env5.getTimers()) {
+    env5.runTimer(t.id);
+  }
+  await flushMicrotasks();
+  assert.strictEqual(attempt5, 2, "No further apartment-map.js fetches may occur after HTTP 401");
 })().catch((err) => {
   console.error(err);
   process.exit(1);
@@ -985,7 +1177,8 @@ function makeMapEnv(fetchImpl) {
     Headers,
     Blob,
     URL: { createObjectURL: function () { return "blob:test"; } },
-    setTimeout: function (fn) { fn(); return 1; },
+    setTimeout: function () { return 1; },
+    clearTimeout: function () {},
     fetch: fetchImpl,
   };
   sandbox.window = sandbox;
@@ -1000,12 +1193,15 @@ assert(idxStart > 0 && idxEnd > idxStart, "Could not locate auth IIFE in index.h
 const idxAuthIife = indexHtml.slice(idxStart, idxEnd);
 assert(!/\b(let|const|async|await)\b/.test(idxAuthIife), "index.html auth IIFE must remain Chrome 56 ES5");
 assert(!/=>/.test(idxAuthIife), "index.html auth IIFE must not use arrow functions");
+assert(!/`/.test(idxAuthIife), "index.html auth IIFE must not use template literals");
 assert(!/\?\./.test(idxAuthIife), "index.html auth IIFE must not use optional chaining");
 assert(!/\?\?/.test(idxAuthIife), "index.html auth IIFE must not use nullish coalescing");
 
-function makeIndexEnv(fetchImpl) {
+function makeIndexEnv(fetchImpl, metaToken) {
+  const tokenVal = metaToken === undefined ? "tok-123" : metaToken;
   const elements = {};
   const ss = {};
+  let reloads = 0;
   function makeEl(tag) {
     return {
       tagName: tag.toUpperCase(),
@@ -1029,7 +1225,9 @@ function makeIndexEnv(fetchImpl) {
     cookie: "",
     body: { appendChild: function (el) { if (el && el.id) elements[el.id] = el; } },
     querySelector: function (sel) {
-      if (sel === 'meta[name="deck-token"]') return { getAttribute: function () { return "tok-123"; } };
+      if (sel === 'meta[name="deck-token"]' && tokenVal) {
+        return { getAttribute: function () { return tokenVal; } };
+      }
       return null;
     },
     getElementById: function (id) { return elements[id] || null; },
@@ -1037,13 +1235,20 @@ function makeIndexEnv(fetchImpl) {
   };
   const sandbox = {
     document,
-    location: { origin: "http://127.0.0.1:8400", pathname: "/", search: "", hash: "", reload: function () {} },
+    location: {
+      origin: "http://127.0.0.1:8400",
+      pathname: "/",
+      search: "",
+      hash: "",
+      reload: function () { reloads += 1; },
+    },
     sessionStorage: {
       getItem: function (k) { return Object.prototype.hasOwnProperty.call(ss, k) ? ss[k] : null; },
       setItem: function (k, v) { ss[k] = String(v); },
     },
     history: { replaceState: function () {} },
     Headers,
+    Request,
     setTimeout: function (fn) { fn(); return 1; },
     setFieldError: function () {},
     clearFieldError: function () {},
@@ -1051,7 +1256,7 @@ function makeIndexEnv(fetchImpl) {
   };
   sandbox.window = sandbox;
   vm.runInNewContext(idxAuthIife, sandbox);
-  return { sandbox, elements };
+  return { sandbox, elements, document, ss, getReloads: () => reloads };
 }
 
 (async () => {
@@ -1079,18 +1284,119 @@ function makeIndexEnv(fetchImpl) {
 
   // Test index.html: 401 without realm or wrong realm -> NO overlay; 401 with realm="ghost-deck" -> overlay
   let idxResp = { ok: false, status: 401, headers: new Headers() };
-  const idxEnv = makeIndexEnv(() => Promise.resolve(idxResp));
+  const idxCalls = [];
+  const idxEnv = makeIndexEnv((input, init) => {
+    idxCalls.push({ input, init });
+    return Promise.resolve(idxResp);
+  }, "tok-123");
 
   await idxEnv.sandbox.window.fetch("/ham/api/states?scope=map");
   assert.strictEqual(idxEnv.elements["deckAuthOverlay"], undefined, "index.html: 401 without WWW-Authenticate must not open overlay");
+  assert.strictEqual(idxCalls[0].init.credentials, "same-origin", "index.html: /ham/ fetch must default credentials to same-origin");
+  assert.strictEqual(idxCalls[0].init.headers["Authorization"], "Bearer tok-123");
 
   idxResp = { ok: false, status: 401, headers: new Headers({ "WWW-Authenticate": 'Bearer realm="home-assistant"' }) };
   await idxEnv.sandbox.window.fetch("/ham/api/states?scope=map");
   assert.strictEqual(idxEnv.elements["deckAuthOverlay"], undefined, "index.html: 401 with non-deck realm must not open overlay");
 
+  // Cross-origin and prefix-spoofed origins must pass through untouched and never trigger auth overlay
   idxResp = { ok: false, status: 401, headers: new Headers({ "WWW-Authenticate": 'Bearer realm="ghost-deck"' }) };
-  await idxEnv.sandbox.window.fetch("/api/meta");
-  assert(idxEnv.elements["deckAuthOverlay"], "index.html: 401 with realm=\"ghost-deck\" must open overlay");
+  const extInit = { method: "GET" };
+  await idxEnv.sandbox.window.fetch("https://example.com/api/meta", extInit);
+  const extCall = idxCalls[idxCalls.length - 1];
+  assert.strictEqual(extCall.init, extInit, "index.html: cross-origin init must pass through untouched");
+  assert.strictEqual(extCall.init.credentials, undefined, "index.html: cross-origin must not receive injected credentials");
+  assert.strictEqual(extCall.init.headers, undefined, "index.html: cross-origin must not receive injected auth headers");
+  assert.strictEqual(idxEnv.elements["deckAuthOverlay"], undefined, "index.html: cross-origin 401 must not open overlay");
+
+  const spoofInit = { method: "GET" };
+  await idxEnv.sandbox.window.fetch("http://127.0.0.1:8400.evil.test/api/meta", spoofInit);
+  const spoofCall = idxCalls[idxCalls.length - 1];
+  assert.strictEqual(spoofCall.init, spoofInit, "index.html: prefix-spoofed origin init must pass through untouched");
+  assert.strictEqual(spoofCall.init.credentials, undefined, "index.html: prefix-spoofed origin must not receive credentials");
+  assert.strictEqual(spoofCall.init.headers, undefined, "index.html: prefix-spoofed origin must not receive auth headers");
+  assert.strictEqual(idxEnv.elements["deckAuthOverlay"], undefined, "index.html: prefix-spoofed origin 401 must not open overlay");
+
+  await idxEnv.sandbox.window.fetch("/assets/logo.png");
+  assert.strictEqual(idxCalls[idxCalls.length - 1].init, undefined, "index.html: unprotected same-origin path without init must stay undefined");
+
+  // Header preservation (Headers, array-of-pairs, plain object, explicit Authorization) and explicit credential overrides
+  idxResp = { ok: true, status: 200, headers: new Headers() };
+  await idxEnv.sandbox.window.fetch("/api/hdrs", { headers: new Headers({ "X-Custom": "yes" }) });
+  const hInstCall = idxCalls[idxCalls.length - 1];
+  assert.strictEqual(hInstCall.init.credentials, "same-origin");
+  assert.strictEqual(hInstCall.init.headers["x-custom"] || hInstCall.init.headers["X-Custom"], "yes");
+  assert.strictEqual(hInstCall.init.headers["Authorization"], "Bearer tok-123");
+
+  await idxEnv.sandbox.window.fetch("/ring/latest", {
+    method: "POST",
+    headers: [["X-Pair", "pair-val"], ["Content-Type", "application/json"]],
+  });
+  const hArrCall = idxCalls[idxCalls.length - 1];
+  assert.strictEqual(hArrCall.init.credentials, "same-origin");
+  assert.strictEqual(hArrCall.init.headers["X-Pair"], "pair-val");
+  assert.strictEqual(hArrCall.init.headers["Content-Type"], "application/json");
+  assert.strictEqual(hArrCall.init.headers["Authorization"], "Bearer tok-123");
+
+  await idxEnv.sandbox.window.fetch("/ham", { headers: { "X-Plain": "plain-val", "Authorization": "Bearer custom-tok" } });
+  const hPlainCall = idxCalls[idxCalls.length - 1];
+  assert.strictEqual(hPlainCall.init.credentials, "same-origin");
+  assert.strictEqual(hPlainCall.init.headers["X-Plain"], "plain-val");
+  assert.strictEqual(hPlainCall.init.headers["Authorization"], "Bearer custom-tok", "Explicit Authorization header must be preserved");
+
+  await idxEnv.sandbox.window.fetch("/api/omit", { credentials: "omit" });
+  assert.strictEqual(idxCalls[idxCalls.length - 1].init.credentials, "omit", "Explicit credentials:'omit' must be preserved");
+
+  await idxEnv.sandbox.window.fetch("/map/apartment-map.js", { credentials: "include" });
+  assert.strictEqual(idxCalls[idxCalls.length - 1].init.credentials, "include", "Explicit credentials:'include' must be preserved");
+
+  // Same-origin absolute URLs and Request objects receive credentials, headers, and realm-gated 401 handling
+  await idxEnv.sandbox.window.fetch("http://127.0.0.1:8400/api/telemetry");
+  const absApiCall = idxCalls[idxCalls.length - 1];
+  assert.strictEqual(absApiCall.init.credentials, "same-origin", "Same-origin absolute /api/ URL must default credentials to same-origin");
+  assert.strictEqual(absApiCall.init.headers["Authorization"], "Bearer tok-123");
+
+  await idxEnv.sandbox.window.fetch("http://127.0.0.1:8400/ham");
+  assert.strictEqual(idxCalls[idxCalls.length - 1].init.credentials, "same-origin", "Same-origin absolute /ham URL must default credentials to same-origin");
+
+  const reqObj = new Request("http://127.0.0.1:8400/api/meta", {
+    headers: { "X-Req-Hdr": "from-request" },
+  });
+  idxResp = { ok: false, status: 401, headers: new Headers({ "WWW-Authenticate": 'Bearer realm="ghost-deck"' }) };
+  await idxEnv.sandbox.window.fetch(reqObj);
+  const reqCall = idxCalls[idxCalls.length - 1];
+  assert.strictEqual(reqCall.init.credentials, "same-origin", "Same-origin Request object must default credentials to same-origin");
+  assert.strictEqual(reqCall.init.headers["x-req-hdr"] || reqCall.init.headers["X-Req-Hdr"], "from-request", "Request object headers must be preserved");
+  assert.strictEqual(reqCall.init.headers["Authorization"], "Bearer tok-123", "Same-origin Request object must receive bearer token");
+  assert(idxEnv.elements["deckAuthOverlay"], "index.html: 401 with realm=\"ghost-deck\" on Request object must open overlay");
+
+  // Cookie-only mode (no meta/query/sessionStorage token): credentials default to same-origin, no Authorization header,
+  // and showDeckAuthPrompt verifies token with cache:'no-store' and credentials:'same-origin'.
+  const cookieCalls = [];
+  const cookieEnv = makeIndexEnv((input, init) => {
+    cookieCalls.push({ input, init });
+    if (input === "/api/version") {
+      return Promise.resolve({ ok: true, status: 200, headers: new Headers() });
+    }
+    return Promise.resolve({ ok: false, status: 401, headers: new Headers({ "WWW-Authenticate": 'Bearer realm="ghost-deck"' }) });
+  }, "");
+
+  await cookieEnv.sandbox.window.fetch("/api/telemetry");
+  assert.strictEqual(cookieCalls[0].init.credentials, "same-origin", "Cookie-only /api/telemetry fetch must send same-origin credentials");
+  assert.strictEqual(cookieCalls[0].init.headers["Authorization"], undefined, "Cookie-only fetch must not inject Authorization header");
+  assert(cookieEnv.elements["deckAuthOverlay"], "Cookie-only 401 with realm=\"ghost-deck\" must open overlay");
+
+  cookieEnv.elements["deckAuthInput"].value = "verified-tok-456";
+  cookieEnv.elements["deckAuthBtn"].onclick();
+  await new Promise((r) => setImmediate(r));
+  const verifyCall = cookieCalls.find((c) => c.input === "/api/version");
+  assert(verifyCall, "showDeckAuthPrompt must verify token against /api/version");
+  assert.strictEqual(verifyCall.init.method, "GET");
+  assert.strictEqual(verifyCall.init.cache, "no-store", "showDeckAuthPrompt /api/version fetch must set cache:'no-store'");
+  assert.strictEqual(verifyCall.init.credentials, "same-origin", "showDeckAuthPrompt /api/version fetch must set credentials:'same-origin'");
+  assert.strictEqual(verifyCall.init.headers["Authorization"], "Bearer verified-tok-456");
+  assert.strictEqual(cookieEnv.getReloads(), 1, "Valid token verification must reload");
+  assert(cookieEnv.document.cookie.includes("deck_token=verified-tok-456"), "Valid token verification must set deck_token cookie");
 })().catch((err) => {
   console.error(err);
   process.exit(1);

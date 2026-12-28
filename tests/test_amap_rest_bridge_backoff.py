@@ -2348,6 +2348,427 @@ function makeHarness(opts) {
             f"RestBridge WS auth completion and layout recovery test failed:\n{proc.stdout}\n{proc.stderr}",
         )
 
+    def test_poll_and_connect_watchdog_timeout_late_settlement_visibility_and_destroy(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not available")
+
+        js_test = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+const src = fs.readFileSync(process.argv[1], "utf8");
+const rbStart = src.indexOf("class RestBridge {");
+const rbEnd = src.indexOf("class HassBridge {");
+assert(rbStart > 0 && rbEnd > rbStart, "Could not locate RestBridge class");
+const restBridgeCode = src.slice(rbStart, rbEnd) + "\nmodule.exports = RestBridge;";
+
+function flushMicrotasks() {
+  return new Promise((r) => setImmediate(r))
+    .then(() => new Promise((r) => setImmediate(r)))
+    .then(() => new Promise((r) => setImmediate(r)));
+}
+
+function makeHeaders(map) {
+  return { get: (k) => map[k] || map[k.toLowerCase()] || null };
+}
+
+function makeHarness(opts) {
+  opts = opts || {};
+  const store = Object.assign({ amap_origin: "http://127.0.0.1:8400/ham" }, opts.store || {});
+  const localStorage = {
+    getItem: (k) => (Object.prototype.hasOwnProperty.call(store, k) ? store[k] : null),
+    setItem: (k, v) => { store[k] = String(v); },
+    removeItem: (k) => { delete store[k]; },
+  };
+
+  const listeners = {};
+  const doc = {
+    hidden: !!opts.initialHidden,
+    addEventListener: (ev, fn) => {
+      (listeners[ev] = listeners[ev] || []).push(fn);
+    },
+    removeEventListener: (ev, fn) => {
+      if (!listeners[ev]) return;
+      listeners[ev] = listeners[ev].filter((f) => f !== fn);
+    },
+  };
+
+  let nextTimerId = 1;
+  const timers = new Map();
+  const scheduledDelays = [];
+  const setTimeoutMock = (fn, delay) => {
+    const id = nextTimerId++;
+    timers.set(id, { fn, delay });
+    scheduledDelays.push(delay);
+    return id;
+  };
+  const clearTimeoutMock = (id) => {
+    timers.delete(id);
+  };
+
+  const fetchCalls = [];
+  let fetchHandler = opts.fetchHandler || (() => new Promise(() => {}));
+  const fetchMock = (url, init) => {
+    fetchCalls.push({ url, init });
+    return fetchHandler(url, init);
+  };
+
+  const sandbox = {
+    localStorage,
+    document: doc,
+    location: { origin: "http://127.0.0.1:8400", search: "?kiosk=1" },
+    URLSearchParams,
+    fetch: fetchMock,
+    WebSocket: class {},
+    setTimeout: setTimeoutMock,
+    clearTimeout: clearTimeoutMock,
+    setInterval: () => { throw new Error("setInterval not allowed"); },
+    clearInterval: () => {},
+    module: { exports: null },
+  };
+
+  vm.runInNewContext(restBridgeCode, sandbox);
+  const RestBridge = sandbox.module.exports;
+
+  const connCalls = [];
+  const statesCalls = [];
+  const core = {
+    states: {},
+    setBridge: () => {},
+    setConn: (label, warn) => connCalls.push({ label, warn: !!warn }),
+    setStates: (m) => {
+      core.states = m;
+      statesCalls.push(m);
+    },
+    L: { rooms: [], lights: [] },
+    paint: () => {},
+    toast: () => {},
+  };
+
+  function fireTimersByDelay(targetDelay) {
+    let fired = 0;
+    for (const [id, entry] of Array.from(timers.entries())) {
+      if (entry.delay === targetDelay) {
+        timers.delete(id);
+        entry.fn();
+        fired += 1;
+      }
+    }
+    return fired;
+  }
+
+  return {
+    RestBridge,
+    core,
+    doc,
+    listeners,
+    timers,
+    scheduledDelays,
+    fetchCalls,
+    setFetchHandler: (fn) => { fetchHandler = fn; },
+    connCalls,
+    statesCalls,
+    fireTimersByDelay,
+  };
+}
+
+(async () => {
+  // 1. Hung boot connect() in proxy mode: 10,000ms watchdog resets _polling, reports offline, schedules 2,000ms backoff, and recovers
+  {
+    let resolveBootHung = null;
+    const h = makeHarness({
+      fetchHandler: () => new Promise((resolve) => { resolveBootHung = resolve; }),
+    });
+    const bridge = new h.RestBridge(h.core);
+    bridge.pullLayout = () => { bridge._layoutPulled = true; };
+
+    assert.strictEqual(bridge._polling, true, "Boot connect must set _polling");
+    assert.strictEqual(h.timers.size, 1, "Boot connect must arm 10000ms watchdog timer");
+    assert.strictEqual(h.scheduledDelays[h.scheduledDelays.length - 1], 10000);
+
+    // Fire 10,000ms watchdog
+    assert.strictEqual(h.fireTimersByDelay(10000), 1);
+    assert.strictEqual(bridge._polling, false, "Watchdog timeout must clear _polling");
+    assert.strictEqual(bridge._pollWatchdog, null);
+    assert.strictEqual(bridge.connected, false);
+    assert.strictEqual(bridge.failCount, 1);
+    assert.strictEqual(bridge.lastErrorStatus, 0);
+    assert.strictEqual(h.connCalls[h.connCalls.length - 1].warn, true);
+    assert.ok(/offline/i.test(h.connCalls[h.connCalls.length - 1].label));
+    assert.strictEqual(h.timers.size, 1, "Watchdog timeout must schedule backoff poll timer");
+    assert.strictEqual(h.scheduledDelays[h.scheduledDelays.length - 1], 2000);
+
+    // Retry succeeds with fresh state & ETag
+    h.setFetchHandler(() => Promise.resolve({
+      ok: true,
+      status: 200,
+      headers: makeHeaders({ ETag: '"etag-fresh-boot"' }),
+      json: () => Promise.resolve([{ entity_id: "light.kitchen_ki1", state: "on", attributes: { brightness: 180 } }]),
+    }));
+    assert.strictEqual(h.fireTimersByDelay(2000), 1);
+    await flushMicrotasks();
+
+    assert.strictEqual(bridge.connected, true);
+    assert.strictEqual(bridge._polling, false);
+    assert.strictEqual(bridge._etag, '"etag-fresh-boot"');
+    assert.strictEqual(h.core.states["light.kitchen_ki1"].state, "on");
+    assert.strictEqual(h.timers.size, 1, "Connected steady-state must have exactly one 20000ms timer");
+    assert.strictEqual(h.scheduledDelays[h.scheduledDelays.length - 1], 20000);
+
+    // Late resolution from the original hung boot fetch must be completely ignored
+    const statesBeforeLate = h.statesCalls.length;
+    const connBeforeLate = h.connCalls.length;
+    resolveBootHung({
+      ok: true,
+      status: 200,
+      headers: makeHeaders({ ETag: '"etag-stale-boot"' }),
+      json: () => Promise.resolve([{ entity_id: "light.kitchen_ki1", state: "off", attributes: {} }]),
+    });
+    await flushMicrotasks();
+
+    assert.strictEqual(bridge._etag, '"etag-fresh-boot"', "Late boot response must not overwrite _etag");
+    assert.strictEqual(h.core.states["light.kitchen_ki1"].state, "on", "Late boot response must not mutate core.states");
+    assert.strictEqual(h.statesCalls.length, statesBeforeLate);
+    assert.strictEqual(h.connCalls.length, connBeforeLate);
+    assert.strictEqual(h.timers.size, 1, "Late boot response must not schedule a duplicate timer");
+  }
+
+  // 2. Hung boot connect() in non-proxy mode: first timeout triggers autoAuth(), second timeout triggers _onPollFailure()
+  {
+    const h = makeHarness({
+      store: {
+        amap_origin: "http://ha.local:8123",
+        hassTokens: JSON.stringify({ access_token: "initial-tok" }),
+      },
+      fetchHandler: () => new Promise(() => {}),
+    });
+    let autoAuthCalls = 0;
+    const origAutoAuth = h.RestBridge.prototype.autoAuth;
+    h.RestBridge.prototype.autoAuth = function() {
+      autoAuthCalls += 1;
+    };
+    const bridge = new h.RestBridge(h.core);
+    assert.strictEqual(bridge.isProxyBase(), false);
+    assert.strictEqual(bridge._polling, true);
+    assert.strictEqual(h.timers.size, 1);
+
+    // 1st hung connect -> calls autoAuth() once
+    assert.strictEqual(h.fireTimersByDelay(10000), 1);
+    assert.strictEqual(bridge._polling, false);
+    assert.strictEqual(autoAuthCalls, 1, "First non-proxy connect timeout must fall back to autoAuth()");
+    assert.strictEqual(bridge.autoTried, true);
+
+    // 2nd hung connect (autoTried already true) -> _onPollFailure + 2000ms backoff
+    bridge.connect();
+    assert.strictEqual(bridge._polling, true);
+    assert.strictEqual(h.fireTimersByDelay(10000), 1);
+    assert.strictEqual(bridge._polling, false);
+    assert.strictEqual(autoAuthCalls, 1);
+    assert.strictEqual(bridge.failCount, 1);
+    assert.strictEqual(h.scheduledDelays[h.scheduledDelays.length - 1], 2000);
+    h.RestBridge.prototype.autoAuth = origAutoAuth;
+  }
+
+  // 3. Hung steady-state poll() + late 200, late 304, and late rejection settlement after timeout
+  {
+    const h = makeHarness({
+      fetchHandler: () => Promise.resolve({
+        ok: true,
+        status: 200,
+        headers: makeHeaders({ ETag: '"etag-init"' }),
+        json: () => Promise.resolve([{ entity_id: "light.kitchen_ki1", state: "on", attributes: {} }]),
+      }),
+    });
+    const bridge = new h.RestBridge(h.core);
+    bridge.pullLayout = () => { bridge._layoutPulled = true; };
+    await flushMicrotasks();
+
+    assert.strictEqual(bridge.connected, true);
+    assert.strictEqual(bridge._etag, '"etag-init"');
+    assert.strictEqual(h.timers.size, 1);
+
+    // Next steady-state poll hangs
+    let resolveHung200 = null;
+    h.setFetchHandler(() => new Promise((resolve) => { resolveHung200 = resolve; }));
+    assert.strictEqual(h.fireTimersByDelay(20000), 1);
+    assert.strictEqual(bridge._polling, true);
+    assert.strictEqual(h.timers.size, 1, "In-flight poll must have 10000ms watchdog armed");
+    assert.strictEqual(h.scheduledDelays[h.scheduledDelays.length - 1], 10000);
+
+    // Watchdog fires -> resets _polling, clears _etag, enters 2000ms backoff
+    assert.strictEqual(h.fireTimersByDelay(10000), 1);
+    assert.strictEqual(bridge._polling, false);
+    assert.strictEqual(bridge.connected, false);
+    assert.strictEqual(bridge._etag, null);
+    assert.strictEqual(bridge.failCount, 1);
+    assert.strictEqual(h.timers.size, 1);
+    assert.strictEqual(h.scheduledDelays[h.scheduledDelays.length - 1], 2000);
+
+    // Another hung poll to test late rejection and late 304
+    let rejectHung = null;
+    h.setFetchHandler(() => new Promise((_, reject) => { rejectHung = reject; }));
+    assert.strictEqual(h.fireTimersByDelay(2000), 1);
+    assert.strictEqual(h.fireTimersByDelay(10000), 1);
+    assert.strictEqual(bridge.failCount, 2);
+    assert.strictEqual(h.scheduledDelays[h.scheduledDelays.length - 1], 4000);
+
+    let resolveHung304 = null;
+    h.setFetchHandler(() => new Promise((resolve) => { resolveHung304 = resolve; }));
+    assert.strictEqual(h.fireTimersByDelay(4000), 1);
+    assert.strictEqual(h.fireTimersByDelay(10000), 1);
+    assert.strictEqual(bridge.failCount, 3);
+    assert.strictEqual(h.scheduledDelays[h.scheduledDelays.length - 1], 8000);
+
+    // Now recovery succeeds
+    h.setFetchHandler(() => Promise.resolve({
+      ok: true,
+      status: 200,
+      headers: makeHeaders({ ETag: '"etag-recovered"' }),
+      json: () => Promise.resolve([{ entity_id: "light.kitchen_ki1", state: "on", attributes: { brightness: 255 } }]),
+    }));
+    assert.strictEqual(h.fireTimersByDelay(8000), 1);
+    await flushMicrotasks();
+    assert.strictEqual(bridge.connected, true);
+    assert.strictEqual(bridge.failCount, 0);
+    assert.strictEqual(bridge._etag, '"etag-recovered"');
+    assert.strictEqual(h.timers.size, 1);
+
+    const statesCount = h.statesCalls.length;
+    const connCount = h.connCalls.length;
+
+    // Settle all three stale hung requests late
+    resolveHung200({
+      ok: true,
+      status: 200,
+      headers: makeHeaders({ ETag: '"etag-stale-200"' }),
+      json: () => Promise.resolve([{ entity_id: "light.kitchen_ki1", state: "off", attributes: {} }]),
+    });
+    resolveHung304({
+      ok: false,
+      status: 304,
+      headers: makeHeaders({ ETag: '"etag-stale-304"' }),
+    });
+    rejectHung(new Error("late network reset"));
+    await flushMicrotasks();
+
+    assert.strictEqual(bridge.connected, true, "Late rejection must not disconnect live bridge");
+    assert.strictEqual(bridge.failCount, 0, "Late rejection must not increment failCount");
+    assert.strictEqual(bridge._etag, '"etag-recovered"', "Late 200/304 must not overwrite _etag");
+    assert.strictEqual(h.core.states["light.kitchen_ki1"].state, "on", "Late 200 must not mutate core.states");
+    assert.strictEqual(h.core.states["light.kitchen_ki1"].attributes.brightness, 255);
+    assert.strictEqual(h.statesCalls.length, statesCount);
+    assert.strictEqual(h.connCalls.length, connCount);
+    assert.strictEqual(h.timers.size, 1, "Late settlements must not schedule duplicate timers");
+  }
+
+  // 4. Visibility hide during an active hung fetch leaves 0 pending timers and lets screen wake start a fresh poll
+  {
+    const h = makeHarness({
+      fetchHandler: () => Promise.resolve({
+        ok: true,
+        status: 200,
+        headers: makeHeaders({ ETag: '"etag-vis-1"' }),
+        json: () => Promise.resolve([{ entity_id: "light.kitchen_ki1", state: "on", attributes: {} }]),
+      }),
+    });
+    const bridge = new h.RestBridge(h.core);
+    bridge.pullLayout = () => { bridge._layoutPulled = true; };
+    await flushMicrotasks();
+
+    let resolveBeforeHide = null;
+    h.setFetchHandler(() => new Promise((resolve) => { resolveBeforeHide = resolve; }));
+    assert.strictEqual(h.fireTimersByDelay(20000), 1);
+    assert.strictEqual(bridge._polling, true);
+    assert.strictEqual(h.timers.size, 1, "Active poll has 10000ms watchdog timer");
+
+    // Hide document while fetch is in flight
+    h.doc.hidden = true;
+    h.listeners.visibilitychange[0]();
+    assert.strictEqual(h.timers.size, 0, "Hiding document during active fetch must leave 0 pending timers");
+    assert.strictEqual(bridge._pollWatchdog, null);
+    assert.strictEqual(bridge._polling, false, "Hiding document must release _polling lock");
+
+    // Wake document -> must immediately start a fresh poll
+    const callsBeforeWake = h.fetchCalls.length;
+    h.setFetchHandler(() => Promise.resolve({
+      ok: true,
+      status: 200,
+      headers: makeHeaders({ ETag: '"etag-vis-wake"' }),
+      json: () => Promise.resolve([{ entity_id: "light.kitchen_ki1", state: "off", attributes: {} }]),
+    }));
+    h.doc.hidden = false;
+    h.listeners.visibilitychange[0]();
+    await flushMicrotasks();
+
+    assert.strictEqual(h.fetchCalls.length, callsBeforeWake + 1, "Screen wake must start a fresh poll");
+    assert.strictEqual(bridge._polling, false);
+    assert.strictEqual(bridge._etag, '"etag-vis-wake"');
+    assert.strictEqual(h.core.states["light.kitchen_ki1"].state, "off");
+    assert.strictEqual(h.timers.size, 1);
+
+    // Late settlement of pre-hide hung fetch must be ignored
+    resolveBeforeHide({
+      ok: true,
+      status: 200,
+      headers: makeHeaders({ ETag: '"etag-pre-hide-stale"' }),
+      json: () => Promise.resolve([{ entity_id: "light.kitchen_ki1", state: "on", attributes: {} }]),
+    });
+    await flushMicrotasks();
+    assert.strictEqual(bridge._etag, '"etag-vis-wake"', "Pre-hide stale fetch must not overwrite _etag");
+    assert.strictEqual(h.core.states["light.kitchen_ki1"].state, "off", "Pre-hide stale fetch must not mutate states");
+    assert.strictEqual(h.timers.size, 1);
+  }
+
+  // 5. destroy() during an active hung fetch clears watchdog, leaves 0 timers, and ignores late settlement
+  {
+    let resolveBeforeDestroy = null;
+    const h = makeHarness({
+      fetchHandler: () => new Promise((resolve) => { resolveBeforeDestroy = resolve; }),
+    });
+    const bridge = new h.RestBridge(h.core);
+    assert.strictEqual(bridge._polling, true);
+    assert.strictEqual(h.timers.size, 1, "Active connect has 10000ms watchdog timer");
+
+    bridge.destroy();
+    assert.strictEqual(bridge._destroyed, true);
+    assert.strictEqual(bridge._polling, false, "destroy() must clear _polling");
+    assert.strictEqual(bridge._pollWatchdog, null, "destroy() must clear _pollWatchdog");
+    assert.strictEqual(h.timers.size, 0, "destroy() must leave 0 pending timers");
+
+    const statesBefore = h.statesCalls.length;
+    const connBefore = h.connCalls.length;
+    resolveBeforeDestroy({
+      ok: true,
+      status: 200,
+      headers: makeHeaders({ ETag: '"etag-after-destroy"' }),
+      json: () => Promise.resolve([{ entity_id: "light.kitchen_ki1", state: "on", attributes: {} }]),
+    });
+    await flushMicrotasks();
+
+    assert.strictEqual(bridge._etag, null, "Late settlement after destroy() must not set _etag");
+    assert.strictEqual(h.statesCalls.length, statesBefore, "Late settlement after destroy() must not call setStates");
+    assert.strictEqual(h.connCalls.length, connBefore, "Late settlement after destroy() must not call setConn");
+    assert.strictEqual(h.timers.size, 0, "Late settlement after destroy() must not schedule any timer");
+  }
+})().catch((e) => {
+  console.error(e);
+  process.exit(1);
+});
+"""
+        proc = subprocess.run(
+            [node, "-e", js_test, AMAP_JS],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(
+            proc.returncode,
+            0,
+            f"RestBridge poll watchdog Node.js test failed:\n{proc.stdout}\n{proc.stderr}",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

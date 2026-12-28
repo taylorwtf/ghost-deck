@@ -331,7 +331,11 @@ class TestAtlasProjection(unittest.TestCase):
 
         # Extract fmtDwell() and drawFP() and execute drawFP() in Node.js (strict ES5).
         m_dwell = re.search(r"function fmtDwell\(s\)\{[^\n]+\}", html)
-        m_draw = re.search(r"function drawFP\(\)\{.*?\n\}\)\.catch\(function\(\)\{\}\)\}", html, re.S)
+        m_draw = re.search(
+            r"function _fpErr\(status\)\{.*?function drawFP\(\)\{.*?\.catch\(function\(\)\{if\(!failed\)_fpErr\(0\);\}\);\s*\}",
+            html,
+            re.S,
+        )
         self.assertIsNotNone(m_dwell, "fmtDwell() not found in deck/index.html")
         self.assertIsNotNone(m_draw, "drawFP() not found in deck/index.html")
 
@@ -381,7 +385,7 @@ class TestAtlasProjection(unittest.TestCase):
                 "  Math: Math,",
                 "  $: function(id) { return nodes[id] || null; },",
                 "  esc: function(s) { return String(s == null ? '' : s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); },",
-                "  fetch: function() { return Promise.resolve({ json: function() { return Promise.resolve(rows); } }); }",
+                "  fetch: function() { return Promise.resolve({ ok: true, status: 200, json: function() { return Promise.resolve(rows); } }); }",
                 "};",
                 "vm.runInNewContext(" + json.dumps(m_dwell.group(0) + "\n" + draw_src + "\ndrawFP();") + ", ctx);",
                 "setImmediate(function() {",
