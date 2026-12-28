@@ -230,21 +230,32 @@ def analyze_tone_response(
     }
 
 
-def select_passband_carriers(
-    bin_results: Sequence[Dict[str, Any]],
-    *,
-    min_hz: float = MODEM_PASSBAND_MIN_HZ,
-    max_hz: float = MODEM_PASSBAND_MAX_HZ,
-    min_snr_db: float = MIN_USABLE_SNR_DB,
-    min_spacing_hz: float = MIN_CARRIER_SPACING_HZ,
-) -> Dict[str, Any]:
-    """Select highest-SNR usable carriers in [min_hz, max_hz] for BFSK and 4-FSK.
+def _extract_bin_rate_hz(entry: Mapping[str, Any]) -> Optional[int]:
+    """Return integer sample rate for a sweep bin, falling back to metrics.sample_rate_hz."""
+    rate = entry.get("rate_hz")
+    if rate is None:
+        metrics = entry.get("metrics")
+        if isinstance(metrics, Mapping):
+            rate = metrics.get("sample_rate_hz")
+    if rate is None:
+        return None
+    try:
+        return int(rate)
+    except (TypeError, ValueError):
+        return None
 
-    Prefers non-overlapping carriers spaced by at least ``min_spacing_hz`` that meet
-    ``min_snr_db``. Returns structured passband recommendation and usability flag.
-    """
+
+def _select_carriers_for_rate_group(
+    entries: Sequence[Dict[str, Any]],
+    *,
+    min_hz: float,
+    max_hz: float,
+    min_snr_db: float,
+    min_spacing_hz: float,
+) -> Tuple[Dict[str, Any], float]:
+    """Select BFSK/4-FSK carriers strictly within a single sample-rate bin group."""
     candidates: List[Tuple[float, float]] = []
-    for entry in bin_results:
+    for entry in entries:
         if entry.get("status") != "OK":
             continue
         metrics = entry.get("metrics") or {}
@@ -256,7 +267,7 @@ def select_passband_carriers(
         if min_hz <= f_val <= max_hz and float(snr) >= min_snr_db:
             candidates.append((f_val, float(snr)))
 
-    # Deduplicate by frequency, keeping best measured SNR across rates
+    # Deduplicate by frequency within this sample rate only
     best_by_freq: Dict[float, float] = {}
     for f_val, snr in candidates:
         if f_val not in best_by_freq or snr > best_by_freq[f_val]:
@@ -285,13 +296,97 @@ def select_passband_carriers(
         for f, s in sorted(best_by_freq.items(), key=lambda kv: kv[0])
     ]
     usable = len(bfsk_carriers) >= 2
+    min_bfsk_snr = min(best_by_freq[f] for f in bfsk_carriers) if usable else float("-inf")
+    return (
+        {
+            "usable": usable,
+            "usable_bins": usable_bins,
+            "recommended_bfsk_hz": bfsk_carriers,
+            "recommended_4fsk_hz": mfsk4_carriers,
+        },
+        min_bfsk_snr,
+    )
+
+
+def select_passband_carriers(
+    bin_results: Sequence[Dict[str, Any]],
+    *,
+    min_hz: float = MODEM_PASSBAND_MIN_HZ,
+    max_hz: float = MODEM_PASSBAND_MAX_HZ,
+    min_snr_db: float = MIN_USABLE_SNR_DB,
+    min_spacing_hz: float = MIN_CARRIER_SPACING_HZ,
+) -> Dict[str, Any]:
+    """Select highest-SNR usable carriers in [min_hz, max_hz] per sample rate.
+
+    Partitions ``bin_results`` by ``rate_hz`` (falling back to ``metrics["sample_rate_hz"]``)
+    so bins from different sample rates are never merged. Selects one winning rate among
+    rates with at least two usable BFSK carriers (preferring a usable 4-FSK set, then
+    higher minimum BFSK SNR, breaking ties toward the lower sample rate). Legacy inputs
+    whose entries omit rate metadata are evaluated as a single unlabeled group with
+    ``recommended_sample_rate_hz=None``.
+    """
+    grouped_bins: Dict[Optional[int], List[Dict[str, Any]]] = {}
+    for entry in bin_results:
+        rate_key = _extract_bin_rate_hz(entry)
+        grouped_bins.setdefault(rate_key, []).append(entry)
+
+    per_rate: Dict[str, Dict[str, Any]] = {}
+    usable_candidates: List[Tuple[Tuple[int, int, float, int], Optional[int], Dict[str, Any]]] = []
+
+    labeled_rates = sorted(r for r in grouped_bins if r is not None)
+    ordered_keys: List[Optional[int]] = list(labeled_rates)
+    if None in grouped_bins:
+        ordered_keys.append(None)
+
+    for rate_key in ordered_keys:
+        group_res, min_bfsk_snr = _select_carriers_for_rate_group(
+            grouped_bins[rate_key],
+            min_hz=min_hz,
+            max_hz=max_hz,
+            min_snr_db=min_snr_db,
+            min_spacing_hz=min_spacing_hz,
+        )
+        if rate_key is not None:
+            per_rate[str(rate_key)] = {
+                "rate_hz": rate_key,
+                "usable": group_res["usable"],
+                "usable_bins": group_res["usable_bins"],
+                "recommended_bfsk_hz": group_res["recommended_bfsk_hz"],
+                "recommended_4fsk_hz": group_res["recommended_4fsk_hz"],
+            }
+        if group_res["usable"]:
+            has_4fsk = len(group_res["recommended_4fsk_hz"]) == 4
+            rank_key = (
+                0 if rate_key is not None else 1,
+                0 if has_4fsk else 1,
+                -min_bfsk_snr,
+                rate_key if rate_key is not None else 0,
+            )
+            usable_candidates.append((rank_key, rate_key, group_res))
+
+    if usable_candidates:
+        usable_candidates.sort(key=lambda item: item[0])
+        _rank, winning_rate, winning_group = usable_candidates[0]
+        return {
+            "usable": True,
+            "passband_hz": [min_hz, max_hz],
+            "min_snr_db": min_snr_db,
+            "recommended_sample_rate_hz": winning_rate,
+            "usable_bins": winning_group["usable_bins"],
+            "recommended_bfsk_hz": winning_group["recommended_bfsk_hz"],
+            "recommended_4fsk_hz": winning_group["recommended_4fsk_hz"],
+            "per_rate": per_rate,
+        }
+
     return {
-        "usable": usable,
+        "usable": False,
         "passband_hz": [min_hz, max_hz],
         "min_snr_db": min_snr_db,
-        "usable_bins": usable_bins,
-        "recommended_bfsk_hz": bfsk_carriers,
-        "recommended_4fsk_hz": mfsk4_carriers,
+        "recommended_sample_rate_hz": None,
+        "usable_bins": [],
+        "recommended_bfsk_hz": [],
+        "recommended_4fsk_hz": [],
+        "per_rate": per_rate,
     }
 
 
