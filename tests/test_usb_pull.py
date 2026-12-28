@@ -1076,6 +1076,71 @@ class TestUsbPull(unittest.TestCase):
         self.assertFalse(os.path.exists(hidden_orphan))
         self.assertEqual(os.listdir(self.out_dir), ["fresh.pcap"])
 
+    def test_state_writers_sign_evicted_with_domain_separated_hmac_and_census_compat(self):
+        import census
+
+        usb_pull.CAP = 100 * 1024
+        self.remote_files["a_old.pcap"] = _make_valid_pcap(80 * 1024, b"1")
+        self.remote_files["b_new.pcap"] = _make_valid_pcap(80 * 1024, b"2")
+        self.assertEqual(usb_pull.sync(), 2)
+
+        with open(self.state_file, "r", encoding="utf-8") as fh:
+            raw_text = fh.read()
+        self.assertNotIn(self.test_token, raw_text)
+        st = json.loads(raw_text)
+        self.assertEqual(st["status"], "ok")
+        self.assertEqual(st["pulled"], 2)
+        self.assertEqual(st["files"], 1)
+        self.assertEqual(st["errors"], 0)
+        self.assertEqual(st["evicted"], ["a_old.pcap"])
+        self.assertEqual(st["eviction_sig_version"], usb_pull.EVICTION_SIG_VERSION)
+        expected_sig = usb_pull.compute_eviction_signature(
+            self.test_token, st["evicted"]
+        )
+        self.assertEqual(st["eviction_sig"], expected_sig)
+
+        # deck/census.py continues to parse signed usb_pull_state.json without regression
+        census_res = census.read_usb_pull_state(state_path=self.state_file)
+        self.assertTrue(census_res["present"])
+        self.assertIsNone(census_res["error"])
+        self.assertEqual(census_res["status"], "ok")
+        self.assertEqual(census_res["pulled"], 2)
+        self.assertEqual(census_res["files"], 1)
+
+        # _update_state_channel_down preserves evicted and signs it
+        self.server_enabled = False
+        self.assertEqual(usb_pull.sync(), "channel_down")
+        with open(self.state_file, "r", encoding="utf-8") as fh:
+            st_down = json.load(fh)
+        self.assertEqual(st_down["status"], "channel_down")
+        self.assertEqual(st_down["evicted"], ["a_old.pcap"])
+        self.assertEqual(st_down["eviction_sig_version"], usb_pull.EVICTION_SIG_VERSION)
+        self.assertEqual(st_down["eviction_sig"], expected_sig)
+
+        # _update_state_auth_unconfigured signs when a token is provided
+        usb_pull._update_state_auth_unconfigured(
+            state_path=self.state_file, out_dir=self.out_dir, token=self.test_token
+        )
+        with open(self.state_file, "r", encoding="utf-8") as fh:
+            st_auth = json.load(fh)
+        self.assertEqual(st_auth["status"], "auth_unconfigured")
+        self.assertEqual(st_auth["evicted"], ["a_old.pcap"])
+        self.assertEqual(st_auth["eviction_sig"], expected_sig)
+
+    def test_auth_unconfigured_without_token_never_fabricates_signature(self):
+        os.environ.pop("USB_PULL_TOKEN", None)
+        usb_pull.TOKEN_FILE = os.path.join(self.tmpdir, "no_such_token")
+        # Fresh state with no token must omit eviction_sig (ZERO-MOCK)
+        usb_pull._update_state_auth_unconfigured(
+            state_path=self.state_file, out_dir=self.out_dir
+        )
+        with open(self.state_file, "r", encoding="utf-8") as fh:
+            st = json.load(fh)
+        self.assertEqual(st["status"], "auth_unconfigured")
+        self.assertEqual(st["evicted"], [])
+        self.assertNotIn("eviction_sig", st)
+        self.assertNotIn("eviction_sig_version", st)
+
 
 if __name__ == "__main__":
     unittest.main()
