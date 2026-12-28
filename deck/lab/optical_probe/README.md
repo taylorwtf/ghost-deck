@@ -81,6 +81,8 @@ adb install -r deck/lab/optical_probe/android_helper/build/camera2-bridge-debug.
 adb shell pm grant com.local.camera2bridge android.permission.CAMERA
 ```
 
+If `Camera2BridgeService` is started before `CAMERA` permission is granted (or while no Camera2 device is accessible), `Camera2LumaProducer` retries with capped exponential backoff (`5s -> 10s -> 15s` ceiling). Each retry re-checks permission and camera availability and refreshes `optical_frame.json` with an explicit `STANDBY_*` heartbeat so Stage B keeps reporting the true fault (e.g., `STANDBY_PERMISSION_DENIED` or `STANDBY_NO_CAMERA`) past the 30-second `STANDBY_BRIDGE_STALE` threshold while bounding standby `fsync` writes to at most 4 per minute. Granting `android.permission.CAMERA` at runtime via `adb shell pm grant` recovers capture to `LIVE` automatically within one retry interval (at most 15 seconds) without restarting `Camera2BridgeService`. Stopping or freezing the helper stops heartbeats and still fails over Stage B to `STANDBY_BRIDGE_STALE` after 30 seconds.
+
 #### 3. Manual bind-mount setup (do **not** modify `boot/99-deck.sh` until graduation)
 
 Mirror the `com.local.wifiscan` bind-mount pattern manually from a root Android shell:

@@ -2142,7 +2142,7 @@ function renderHud(){
  spark();timeline(tlCons,tlAlerts);updateHudScope(cons);
 }
 function render(){
- if(!M||document.hidden)return;NOW=Date.now();if(!t0)t0=NOW/1000;if(window.bootFeed)window.bootFeed(M);
+ if(!M||document.hidden)return;NOW=Date.now();if(!t0)t0=NOW/1000;if(!IS_CACHED&&window.bootFeed)window.bootFeed(M);
  var s=M.state||{},w=M.watchdog||{},i;
  var d=new Date();
  $("clock").textContent=("0"+d.getHours()).slice(-2)+":"+("0"+d.getMinutes()).slice(-2)+":"+("0"+d.getSeconds()).slice(-2);
@@ -5764,7 +5764,7 @@ var BOOT_RAF=0;
   }
   BOOT_RAF=requestAnimationFrame(tick);
  }
- window.bootFeed=function(d){if(exiting||!bz||!bz.parentNode)return;if(d&&(d.state||d.wifi))loadBootData(d);};
+ window.bootFeed=function(d){if(exiting||!bz||!bz.parentNode)return;if(typeof IS_CACHED!=="undefined"&&IS_CACHED&&d===M)return;if(d&&(d.state||d.wifi))loadBootData(d);};
  function countUp(el,target,suffix){
   var st0=Date.now(),dur=220;
   function step(){var u=Math.min(1,(Date.now()-st0)/dur);
@@ -5822,7 +5822,7 @@ var BOOT_RAF=0;
   }
   arm();
  }
- if(M)loadBootData(M);
+ if(M&&!IS_CACHED)loadBootData(M);
  setTimeout(function(){if(bootLoaded||exiting)return;
   fetch("/api/stage2").then(function(r){if(!r.ok)throw new Error(r.status);return r.json()}).then(function(d){if(!bootLoaded)loadBootData(d);}).catch(function(){});
  },250);
