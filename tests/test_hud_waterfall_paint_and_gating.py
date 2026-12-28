@@ -1541,11 +1541,12 @@ class TestHudWaterfallBrowser(unittest.TestCase):
                     window.TM.play = false;
                     window.IS_CACHED = false;
                     window.lastMsg = Date.now();
+                    if (typeof window.tickClock === "function") window.tickClock();
                     window.resetHudScopeHistory();
                     window.updateHudScope([]);
                 }"""
             )
-            page.wait_for_timeout(150)
+            page.wait_for_function("() => window.HUD_RAF === 0", timeout=2000)
 
             # 1. Empty STANDBY: settles to 0 continuous rAFs and 0 HUD_FRM increments
             page.evaluate("window.__frmStart = window.HUD_FRM;")
@@ -1588,7 +1589,7 @@ class TestHudWaterfallBrowser(unittest.TestCase):
                     window.scheduleHudScope();
                 }"""
             )
-            page.wait_for_timeout(150)
+            page.wait_for_function("() => window.HUD_RAF === 0", timeout=2000)
             page.evaluate("window.__frmStart = window.HUD_FRM;")
             page.wait_for_timeout(300)
             paused = page.evaluate(
@@ -1610,7 +1611,7 @@ class TestHudWaterfallBrowser(unittest.TestCase):
                     window.scheduleHudScope();
                 }"""
             )
-            page.wait_for_timeout(150)
+            page.wait_for_function("() => window.HUD_RAF === 0", timeout=2000)
             page.evaluate("window.__frmStart = window.HUD_FRM;")
             page.wait_for_timeout(300)
             stale = page.evaluate(
