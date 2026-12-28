@@ -5258,7 +5258,14 @@ def field_bundle():
                 if wk and wk not in seen_watch:
                     seen_watch.add(wk)
                     watch.append(wk)
-    except sqlite3.DatabaseError:
+    except sqlite3.DatabaseError as exc:
+        if getattr(_FIELD_SNAPSHOT_CTX, "raise_db_errors", False):
+            is_missing_schema = (
+                isinstance(exc, sqlite3.OperationalError)
+                and "no such table" in str(exc).lower()
+            )
+            if os.path.exists(RFDB) and not is_missing_schema:
+                raise
         return {"t0": t0, "t1": now, "mins": mins, "keys": [], "evts": [], "watch": []}
     keys_out = []
     for k, d in rows.items():
@@ -5315,9 +5322,13 @@ def field_bundle():
 
 
 FIELD_CACHE_TTL = 15.0
+FIELD_WINDOW_MAX_AGE = 60.0
+_FIELD_SNAPSHOT_CTX = threading.local()
 _FIELD_CACHE_LOCK = threading.Lock()
 _FIELD_CACHE = {
     "built_at": 0.0,
+    "window_built_at": 0.0,
+    "origin_mono": 0.0,
     "key": None,
     "payload_bytes": None,
     "etag": None,
@@ -5349,6 +5360,8 @@ def _field_only_self_wal_touch(fp_before, fp_after):
 def invalidate_field_cache():
     with _FIELD_CACHE_LOCK:
         _FIELD_CACHE["built_at"] = 0.0
+        _FIELD_CACHE["window_built_at"] = 0.0
+        _FIELD_CACHE["origin_mono"] = 0.0
         _FIELD_CACHE["key"] = None
         _FIELD_CACHE["payload_bytes"] = None
         _FIELD_CACHE["etag"] = None
@@ -5365,7 +5378,12 @@ def _serialize_field_bundle(bundle):
 
 
 def _build_field_snapshot():
-    return _serialize_field_bundle(field_bundle())
+    prev = getattr(_FIELD_SNAPSHOT_CTX, "raise_db_errors", False)
+    _FIELD_SNAPSHOT_CTX.raise_db_errors = True
+    try:
+        return _serialize_field_bundle(field_bundle())
+    finally:
+        _FIELD_SNAPSHOT_CTX.raise_db_errors = prev
 
 
 def _build_field_snapshot_with_fp(cache_key):
@@ -5390,7 +5408,10 @@ def _refresh_field_snapshot_bg(cache_key, gen, token):
         if _FIELD_CACHE["refreshing"].get(cache_key) is token:
             del _FIELD_CACHE["refreshing"][cache_key]
         if _FIELD_CACHE["generation"] == gen and RFDB == cache_key:
-            _FIELD_CACHE["built_at"] = time.monotonic()
+            now_mono = time.monotonic()
+            _FIELD_CACHE["built_at"] = now_mono
+            _FIELD_CACHE["origin_mono"] = now_mono
+            _FIELD_CACHE["window_built_at"] = time.time()
             _FIELD_CACHE["key"] = cache_key
             _FIELD_CACHE["payload_bytes"] = payload_bytes
             _FIELD_CACHE["etag"] = etag
@@ -5404,6 +5425,8 @@ def get_field_snapshot():
     stale_snapshot = None
     need_stat_check = False
     cached_fp = None
+    cached_window_built_at = 0.0
+    cached_origin_mono = 0.0
     cached_gen = None
     refresh_args = None
 
@@ -5418,6 +5441,8 @@ def get_field_snapshot():
                 _FIELD_CACHE["refreshing"][cache_key] = token
                 need_stat_check = True
                 cached_fp = _FIELD_CACHE["fingerprint"]
+                cached_window_built_at = _FIELD_CACHE["window_built_at"]
+                cached_origin_mono = _FIELD_CACHE["origin_mono"]
                 cached_gen = _FIELD_CACHE["generation"]
                 refresh_args = (cache_key, cached_gen, token)
         else:
@@ -5437,7 +5462,11 @@ def get_field_snapshot():
             spawn_refresh = False
             try:
                 current_fp = _field_source_fingerprint(cache_key)
-                if cached_fp is not None and current_fp == cached_fp:
+                window_expired = (
+                    abs(time.time() - cached_window_built_at) >= FIELD_WINDOW_MAX_AGE
+                    or (time.monotonic() - cached_origin_mono) >= FIELD_WINDOW_MAX_AGE
+                )
+                if not window_expired and cached_fp is not None and current_fp == cached_fp:
                     with _FIELD_CACHE_LOCK:
                         if _FIELD_CACHE["refreshing"].get(cache_key) is refresh_args[2]:
                             del _FIELD_CACHE["refreshing"][cache_key]
@@ -5481,7 +5510,10 @@ def get_field_snapshot():
         flight["result"] = result
         with _FIELD_CACHE_LOCK:
             if _FIELD_CACHE["generation"] == flight["generation"] and RFDB == cache_key:
-                _FIELD_CACHE["built_at"] = time.monotonic()
+                now_mono = time.monotonic()
+                _FIELD_CACHE["built_at"] = now_mono
+                _FIELD_CACHE["origin_mono"] = now_mono
+                _FIELD_CACHE["window_built_at"] = time.time()
                 _FIELD_CACHE["key"] = cache_key
                 _FIELD_CACHE["payload_bytes"] = payload_bytes
                 _FIELD_CACHE["etag"] = etag
@@ -6372,10 +6404,14 @@ class H(BaseHTTPRequestHandler):
             try:
                 payload_bytes, etag = get_field_snapshot()
                 inm = self.headers.get("If-None-Match")
+                hdrs = {"ETag": etag, "Cache-Control": "no-cache"}
                 if _etag_matches(inm, etag):
-                    self._send(304, b"", "application/json", extra_headers={"ETag": etag})
+                    self._send(304, b"", "application/json", extra_headers=hdrs)
                     return
-                self._send(200, payload_bytes, "application/json", extra_headers={"ETag": etag})
+                self._send(200, payload_bytes, "application/json", extra_headers=hdrs)
+            except sqlite3.DatabaseError as exc:
+                LOGGER.warning("Database error on %s: %s", path_only, exc)
+                self._send_json_error(503, "field database temporarily unavailable")
             except Exception:
                 LOGGER.exception("API error on %s", path_only)
                 self._send_json_error(500, "internal server error")
