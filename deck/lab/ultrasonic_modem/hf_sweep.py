@@ -104,7 +104,7 @@ MODEM_PASSBAND_MIN_HZ = 18500.0
 MODEM_PASSBAND_MAX_HZ = 21500.0
 MIN_USABLE_SNR_DB = 10.0
 MIN_CARRIER_SPACING_HZ = 500.0
-MIN_NOISE_BINS = 4
+MIN_NOISE_BINS = acoustic_probe.MIN_NOISE_BINS
 DEFAULT_TONE_AMPLITUDE = 0.4
 
 
@@ -144,18 +144,11 @@ def analyze_tone_response(
 ) -> Optional[Dict[str, Any]]:
     """Measure tone SNR, noise floor, and 2nd/3rd harmonic distortion using radix-2 FFT.
 
-    Reuses ``acoustic_probe.compute_psd`` and ``acoustic_probe._median``.
+    Reuses ``acoustic_probe.compute_psd`` and ``acoustic_probe.compute_adjacent_noise_floor``.
     Returns None if sample_rate Nyquist or sample length is insufficient.
     """
     nyquist = sample_rate / 2.0
     if tone_hz <= 0.0 or tone_hz >= nyquist - 25.0:
-        return None
-    if (
-        not math.isfinite(noise_inner_hz)
-        or not math.isfinite(noise_outer_hz)
-        or noise_inner_hz <= 0.0
-        or noise_outer_hz <= noise_inner_hz
-    ):
         return None
 
     freqs, psd, n_fft, n_avg = acoustic_probe.compute_psd(list(samples), sample_rate)
@@ -163,27 +156,25 @@ def analyze_tone_response(
         return None
 
     df = float(sample_rate) / float(n_fft)
-    mainlobe_half_bw_hz = acoustic_probe.BLACKMAN_HARRIS_MAINLOBE_HALF_BINS * df
-    if mainlobe_half_bw_hz >= noise_inner_hz:
+    eps = 1e-20
+    noise_est = acoustic_probe.compute_adjacent_noise_floor(
+        freqs,
+        psd,
+        tone_hz,
+        sample_rate,
+        n_fft,
+        noise_inner_hz,
+        noise_outer_hz,
+        min_noise_bins=MIN_NOISE_BINS,
+        eps=eps,
+    )
+    if noise_est is None:
         return None
-    half_bw = max(20.0, df * 2.0)
+    noise_floor_power, noise_bins = noise_est
 
+    half_bw = max(20.0, df * 2.0)
     peak_hz, fund_power = _peak_bin_power(freqs, psd, tone_hz, half_bw)
 
-    noise_lo_1 = max(df, tone_hz - noise_outer_hz)
-    noise_hi_1 = max(df, tone_hz - noise_inner_hz)
-    noise_lo_2 = tone_hz + noise_inner_hz
-    noise_hi_2 = min(nyquist - df, tone_hz + noise_outer_hz)
-
-    noise_powers = [
-        psd[i]
-        for i, f in enumerate(freqs)
-        if (noise_lo_1 <= f <= noise_hi_1) or (noise_lo_2 <= f <= noise_hi_2)
-    ]
-    if len(noise_powers) < MIN_NOISE_BINS:
-        return None
-    eps = 1e-20
-    noise_floor_power = max(acoustic_probe._median(noise_powers), eps)
     noise_floor_db = 10.0 * math.log10(noise_floor_power)
     snr_db = 10.0 * math.log10(max(fund_power, eps) / noise_floor_power)
 
@@ -220,7 +211,7 @@ def analyze_tone_response(
         "bin_width_hz": round(df, 3),
         "peak_hz": round(peak_hz, 2),
         "fundamental_power": fund_power,
-        "noise_bins": len(noise_powers),
+        "noise_bins": noise_bins,
         "noise_floor_power": noise_floor_power,
         "noise_floor_db": round(noise_floor_db, 2),
         "snr_db": round(snr_db, 2),
