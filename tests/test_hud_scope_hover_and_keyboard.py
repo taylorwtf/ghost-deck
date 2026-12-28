@@ -1274,6 +1274,39 @@ class TestHudScopeHoverAndKeyboardBrowser(unittest.TestCase):
             self.assertEqual(after_empty_click["hiCount"], 0)
             self.assertEqual(after_empty_click["pillLabel"], "+3 LOCK")
 
+            # Sleep mode (SCENE="sleep") multi-click cycling visits every overflow target
+            sleep_cycle = page.evaluate(
+                """() => {
+                    window.SCENE = "sleep";
+                    window.HUD_HOVER = null;
+                    window.HUD_PINNED_LOCK = null;
+                    window.HUD_OVERFLOW_CURSOR = -1;
+                    window.hudScopeLoop();
+                    var sc = document.getElementById("hudScopeC");
+                    var visited = [];
+                    for (var step = 0; step < 4; step++) {
+                        var r = sc.getBoundingClientRect();
+                        var p = window.HUD_OVERFLOW_PILL;
+                        var cx = r.left + ((p.x + p.w * 0.5) * (r.width / window.HUD_SCOPE_PLOT.W));
+                        var cy = r.top + ((p.y + p.h * 0.5) * (r.height / window.HUD_SCOPE_PLOT.H));
+                        sc.dispatchEvent(new MouseEvent("click", { clientX: cx, clientY: cy, bubbles: true }));
+                        window.hudScopeLoop();
+                        visited.push(window.HUD_PINNED_LOCK);
+                    }
+                    window.SCENE = "live";
+                    return visited;
+                }"""
+            )
+            self.assertEqual(
+                sleep_cycle,
+                [
+                    "w:aa:bb:cc:99:00:03",
+                    "w:aa:bb:cc:99:00:04",
+                    "w:aa:bb:cc:99:00:05",
+                    "w:aa:bb:cc:99:00:03",
+                ],
+            )
+
             # Re-pin LOCK_03 then drop watched count to <= maxLbl: clears pill and prunes dropped pinned contact
             click_pill_and_read()
             cleared = page.evaluate(
