@@ -284,6 +284,35 @@ class TestOfflineDtsAndManifestValidation(unittest.TestCase):
         self.assertFalse(res["valid"])
         self.assertTrue(any("ZERO-MOCK" in e for e in res["errors"]))
 
+    def test_panel_manifest_validator_rejects_fabricated_unverified_timings(self) -> None:
+        bad_manifest = Path(self.tmpdir) / "bad_unverified_timings.json"
+        data = json.loads(pkg.PANEL_MANIFEST_PATH.read_text(encoding="utf-8"))
+        data["timings"]["hfront_porch"] = 80
+        data["timings"]["clock_khz"] = 154000
+        bad_manifest.write_text(json.dumps(data), encoding="utf-8")
+        res = artifacts.validate_panel_manifest(bad_manifest)
+        self.assertFalse(res["valid"])
+        self.assertTrue(
+            any("ZERO-MOCK" in e and "hfront_porch" in e for e in res["errors"]),
+            msg=f"Expected ZERO-MOCK hfront_porch error, got: {res['errors']}",
+        )
+        self.assertTrue(
+            any("ZERO-MOCK" in e and "clock_khz" in e for e in res["errors"]),
+            msg=f"Expected ZERO-MOCK clock_khz error, got: {res['errors']}",
+        )
+
+    def test_panel_manifest_validator_rejects_fabricated_unverified_reset_sequence(self) -> None:
+        bad_manifest = Path(self.tmpdir) / "bad_unverified_reset_seq.json"
+        data = json.loads(pkg.PANEL_MANIFEST_PATH.read_text(encoding="utf-8"))
+        data["init_sequence_placeholders"]["reset_sequence"] = [1, 10, 0, 10]
+        bad_manifest.write_text(json.dumps(data), encoding="utf-8")
+        res = artifacts.validate_panel_manifest(bad_manifest)
+        self.assertFalse(res["valid"])
+        self.assertTrue(
+            any("ZERO-MOCK" in e and "reset_sequence" in e for e in res["errors"]),
+            msg=f"Expected ZERO-MOCK reset_sequence error, got: {res['errors']}",
+        )
+
     def _build_verified_manifest(self) -> dict:
         data = json.loads(pkg.PANEL_MANIFEST_PATH.read_text(encoding="utf-8"))
         data["panel"]["verification_status"] = "VERIFIED"
@@ -1028,6 +1057,109 @@ class TestLteParityGate(unittest.TestCase):
         self.assertTrue(res["graduation_allowed"])
         self.assertFalse(res["diag_backport_required"])
         self.assertEqual(res["missing_diag_frames"], [])
+
+    def test_empty_qmi_containers_are_rejected(self) -> None:
+        obs = {
+            "qmi_fields": {
+                "pci": [],
+                "earfcn": {},
+                "tac": (),
+                "band": set(),
+                "rsrp": [],
+                "rsrq": {},
+                "rssi": [],
+            },
+            "diag_frames": {"0xB0C0": 5, "0xB112": 10},
+        }
+        res = lte_parity_gate.evaluate_lte_parity(observation=obs)
+        self.assertEqual(res["status"], pkg.STATUS_FAIL)
+        self.assertEqual(res["verdict"], pkg.VERDICT_FAIL_QMI_FIELDS_INCOMPLETE)
+        self.assertFalse(res["graduation_allowed"])
+        self.assertEqual(
+            set(res["missing_qmi_fields"]),
+            {"pci", "earfcn", "band", "rsrp", "rsrq", "rssi", "tac|cell_id|enodeb"},
+        )
+
+    def test_non_finite_qmi_floats_are_rejected(self) -> None:
+        obs = {
+            "qmi_fields": {
+                "pci": 208,
+                "earfcn": 2000,
+                "tac": 4321,
+                "band": "B7",
+                "rsrp": float("nan"),
+                "rsrq": float("inf"),
+                "rssi": float("-inf"),
+            },
+            "diag_frames": {"0xB0C0": 5, "0xB112": 10},
+        }
+        res = lte_parity_gate.evaluate_lte_parity(observation=obs)
+        self.assertEqual(res["status"], pkg.STATUS_FAIL)
+        self.assertEqual(res["verdict"], pkg.VERDICT_FAIL_QMI_FIELDS_INCOMPLETE)
+        self.assertFalse(res["graduation_allowed"])
+        self.assertEqual(set(res["missing_qmi_fields"]), {"rsrp", "rsrq", "rssi"})
+
+    def test_numeric_zero_qmi_values_are_preserved(self) -> None:
+        obs = {
+            "qmi_fields": {
+                "pci": 0,
+                "earfcn": 0,
+                "tac": 0,
+                "band": "B1",
+                "rsrp": 0.0,
+                "rsrq": 0,
+                "rssi": 0.0,
+            },
+            "diag_frames": {"0xB0C0": 1, "0xB112": 1},
+        }
+        res = lte_parity_gate.evaluate_lte_parity(observation=obs)
+        self.assertEqual(res["status"], pkg.STATUS_OK)
+        self.assertEqual(res["verdict"], pkg.VERDICT_PASS_QMI_AND_DIAG_PARITY)
+        self.assertTrue(res["graduation_allowed"])
+        self.assertEqual(res["missing_qmi_fields"], [])
+
+    def test_uppercase_and_duplicate_case_diag_frames_dicts_pass(self) -> None:
+        base_qmi = {
+            "pci": 208,
+            "earfcn": 2000,
+            "tac": 4321,
+            "band": "B7",
+            "rsrp": -92,
+            "rsrq": -9,
+            "rssi": -65,
+        }
+        for diag_frames in (
+            {"0XB0C0": 14, "0XB112": 32},
+            {" 0xb0c0 ": 1.5, " 0XB112 ": True},
+            {"0xb0c0": 0, "0XB0C0": 3, "0xb112": False, "0XB112": True},
+            [" 0xb0c0 ", " 0XB112 "],
+        ):
+            res = lte_parity_gate.evaluate_lte_parity(
+                observation={"qmi_fields": base_qmi, "diag_frames": diag_frames}
+            )
+            self.assertEqual(res["status"], pkg.STATUS_OK, msg=f"Failed for {diag_frames}")
+            self.assertEqual(res["verdict"], pkg.VERDICT_PASS_QMI_AND_DIAG_PARITY)
+            self.assertTrue(res["graduation_allowed"])
+            self.assertEqual(res["missing_diag_frames"], [])
+
+    def test_non_finite_diag_frame_counts_are_rejected(self) -> None:
+        obs = {
+            "qmi_fields": {
+                "pci": 208,
+                "earfcn": 2000,
+                "tac": 4321,
+                "band": "B7",
+                "rsrp": -92,
+                "rsrq": -9,
+                "rssi": -65,
+            },
+            "diag_frames": {"0XB0C0": float("inf"), "0XB112": float("nan")},
+        }
+        res = lte_parity_gate.evaluate_lte_parity(observation=obs)
+        self.assertEqual(res["status"], pkg.STATUS_FAIL)
+        self.assertEqual(res["verdict"], pkg.VERDICT_FAIL_DIAG_GAP_BLOCKING)
+        self.assertFalse(res["graduation_allowed"])
+        self.assertEqual(sorted(res["missing_diag_frames"]), ["0xB0C0", "0xB112"])
 
 
 class TestFeasibilityMatrixAndIsolation(unittest.TestCase):
