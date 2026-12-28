@@ -3263,7 +3263,11 @@ class TestRfmapSoakRunnerAndHardenedGates(unittest.TestCase):
         def _write_and_eval(name: str, payload: Dict[str, Any]) -> Dict[str, Any]:
             d = self.tmpdir / f"malformed_{name}"
             d.mkdir()
-            write_json_atomic(d / "latest_soak.json", payload)
+            # Intentionally write non-standard NaN/Inf JSON to verify gate_3 fails closed on corrupt files
+            (d / "latest_soak.json").write_text(
+                json.dumps(payload, allow_nan=True) + "\n",
+                encoding="utf-8",
+            )
             return rfmap_gates.evaluate_gate_3(d)
 
         base: Dict[str, Any] = {
@@ -3345,14 +3349,18 @@ class TestRfmapSoakRunnerAndHardenedGates(unittest.TestCase):
         ):
             d_nom = self.tmpdir / f"nom_{label}"
             d_nom.mkdir()
-            write_json_atomic(
-                d_nom / "latest_soak.json",
-                {
-                    "status": "PASS",
-                    "duration_nominal_sec": bad_val,
-                    "peak_total_rss_mb": 180.0,
-                    "new_oom_events": [],
-                },
+            (d_nom / "latest_soak.json").write_text(
+                json.dumps(
+                    {
+                        "status": "PASS",
+                        "duration_nominal_sec": bad_val,
+                        "peak_total_rss_mb": 180.0,
+                        "new_oom_events": [],
+                    },
+                    allow_nan=True,
+                )
+                + "\n",
+                encoding="utf-8",
             )
             res_nom = lab_gates.evaluate_soak_gate(
                 d_nom, gate_number=3, gate_name="nom_check", use_nominal_duration=True
@@ -3361,15 +3369,19 @@ class TestRfmapSoakRunnerAndHardenedGates(unittest.TestCase):
 
             d_cpu = self.tmpdir / f"cpu_{label}"
             d_cpu.mkdir()
-            write_json_atomic(
-                d_cpu / "latest_soak.json",
-                {
-                    "status": "PASS",
-                    "elapsed_sec": 1205.0,
-                    "lab_cpu_pct": bad_val,
-                    "peak_total_rss_mb": 180.0,
-                    "new_oom_events": [],
-                },
+            (d_cpu / "latest_soak.json").write_text(
+                json.dumps(
+                    {
+                        "status": "PASS",
+                        "elapsed_sec": 1205.0,
+                        "lab_cpu_pct": bad_val,
+                        "peak_total_rss_mb": 180.0,
+                        "new_oom_events": [],
+                    },
+                    allow_nan=True,
+                )
+                + "\n",
+                encoding="utf-8",
             )
             res_cpu = lab_gates.evaluate_soak_gate(
                 d_cpu,
