@@ -370,6 +370,8 @@ class WpaSignalClient:
         self._sock: Optional[socket.socket] = None
         self._client_path: Optional[str] = None
         self._seq = 0
+        self._last_poll_status_checked: bool = False
+        self._last_poll_wpa_state: Optional[str] = None
 
     def _resolve_active_sock(self) -> Optional[str]:
         resolved = resolve_wpa_socket(
@@ -475,12 +477,28 @@ class WpaSignalClient:
 
     def query_signal_poll(self) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
         """Query wpa_supplicant SIGNAL_POLL and enrich with STATUS bssid/wpa_state."""
+        self._last_poll_status_checked = False
+        self._last_poll_wpa_state = None
         raw, err = self._send_command(b"SIGNAL_POLL", bufsize=4096)
         if err is not None or raw is None:
             return None, err
 
         reading, parse_err = parse_signal_poll(raw)
         if reading is None:
+            if parse_err in ("WPA_SIGNAL_POLL_FAIL", "WPA_RSSI_MISSING"):
+                status, status_err = self.query_status()
+                self._last_poll_status_checked = True
+                if status_err is not None:
+                    return None, status_err
+                raw_wpa_state = (status or {}).get("wpa_state")
+                wpa_state = (
+                    raw_wpa_state.strip().upper()
+                    if isinstance(raw_wpa_state, str)
+                    else ""
+                )
+                self._last_poll_wpa_state = wpa_state or None
+                if wpa_state and wpa_state != "COMPLETED":
+                    return None, "WIFI_DISCONNECTED"
             return None, parse_err
 
         status, _status_err = self.query_status()
@@ -585,6 +603,7 @@ class RssiSampler:
 
     def sample(self) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
         wpa_reason: Optional[str] = None
+        status_wpa_state: str = ""
         if self.wpa_client is not None:
             reading, wpa_reason = self.wpa_client.query_signal_poll()
             if reading is not None:
@@ -606,6 +625,26 @@ class RssiSampler:
                     reading["roam_guard_active"] = has_bssid
                     reading["degraded_reason"] = None if has_bssid else "WPA_STATUS_BSSID_MISSING"
                     return reading, None
+
+            if wpa_reason in ("WPA_SIGNAL_POLL_FAIL", "WPA_RSSI_MISSING"):
+                if (
+                    isinstance(self.wpa_client, WpaSignalClient)
+                    and self.wpa_client._last_poll_status_checked
+                ):
+                    status_wpa_state = self.wpa_client._last_poll_wpa_state or ""
+                else:
+                    status, status_err = self.wpa_client.query_status()
+                    if status_err is not None:
+                        wpa_reason = status_err
+                    else:
+                        raw_wpa_state = (status or {}).get("wpa_state")
+                        status_wpa_state = (
+                            raw_wpa_state.strip().upper()
+                            if isinstance(raw_wpa_state, str)
+                            else ""
+                        )
+                        if status_wpa_state and status_wpa_state != "COMPLETED":
+                            wpa_reason = "WIFI_DISCONNECTED"
 
         if wpa_reason == "WIFI_DISCONNECTED":
             if self.unassociated_scan_mode:
@@ -635,13 +674,9 @@ class RssiSampler:
             self.unassociated_scan_mode
             and self.wpa_client is not None
             and wpa_reason in ("WPA_SIGNAL_POLL_FAIL", "WPA_RSSI_MISSING")
+            and status_wpa_state != "COMPLETED"
         ):
-            status, status_err = self.wpa_client.query_status()
-            if status_err is not None:
-                self._last_ambient_rows = None
-                return None, status_err
-            if (status or {}).get("wpa_state") != "COMPLETED":
-                return self._sample_unassociated_scan()
+            return self._sample_unassociated_scan()
 
         self._last_ambient_rows = None
         if wpa_reason and proc_reason:
