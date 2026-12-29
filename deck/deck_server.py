@@ -3515,18 +3515,25 @@ def query_hists(conn, mins=40, now=None, node_id=None):
     """Fetch up to 60 active keys' ordered [ts, v] history in a single SQLite query."""
     mins = max(HISTS_FULL_RES_MINS, min(1440, int(mins)))
     t0 = (time.time() if now is None else float(now)) - mins * 60
-    effective_node = node_id
-    if node_id is not None and not table_has_column(conn, "rssi_hist", "node_id"):
-        if node_id != get_local_node_id():
-            return {}
-        effective_node = None
-    sql, params = _hists_query_spec(mins, t0, node_id=effective_node)
+    local_nid = get_local_node_id()
+    target_node = local_nid if node_id is None else node_id
+    sql, params = _hists_query_spec(mins, t0, node_id=target_node)
     try:
         cur = conn.execute(sql, params)
     except sqlite3.OperationalError as exc:
         msg = str(exc).lower()
         if "no such table" in msg and "rssi_hist_keys" in msg:
-            sql, params = _hists_query_spec(mins, t0, node_id=effective_node, legacy=True)
+            if not table_has_column(conn, "rssi_hist", "node_id"):
+                if target_node != local_nid:
+                    return {}
+                sql, params = _hists_query_spec(mins, t0, node_id=None, legacy=True)
+            else:
+                sql, params = _hists_query_spec(mins, t0, node_id=target_node, legacy=True)
+            cur = conn.execute(sql, params)
+        elif "no such column" in msg and "node_id" in msg and not table_has_column(conn, "rssi_hist", "node_id"):
+            if target_node != local_nid:
+                return {}
+            sql, params = _hists_query_spec(mins, t0, node_id=None, legacy=True)
             cur = conn.execute(sql, params)
         else:
             raise
@@ -3566,11 +3573,22 @@ def _local_day_windows_7d(now=None):
     return windows
 
 
-def _count_active_days_7d(conn, key, now=None):
+def _count_active_days_7d(conn, key, now=None, node_id=None):
     """Count distinct local calendar days with rssi_hist rows over the last 7 days via indexed EXISTS probes."""
     active = 0
     for lo, hi, strict_lo in _local_day_windows_7d(now=now):
-        if strict_lo:
+        if node_id is not None:
+            if strict_lo:
+                hit = conn.execute(
+                    "SELECT EXISTS (SELECT 1 FROM rssi_hist WHERE key=? AND ts>? AND ts<? AND +node_id=?)",
+                    (key, lo, hi, node_id),
+                ).fetchone()[0]
+            else:
+                hit = conn.execute(
+                    "SELECT EXISTS (SELECT 1 FROM rssi_hist WHERE key=? AND ts>=? AND ts<? AND +node_id=?)",
+                    (key, lo, hi, node_id),
+                ).fetchone()[0]
+        elif strict_lo:
             hit = conn.execute(
                 "SELECT EXISTS (SELECT 1 FROM rssi_hist WHERE key=? AND ts>? AND ts<?)",
                 (key, lo, hi),
@@ -3765,17 +3783,15 @@ HIST_PHY_MAX_POINTS = 400
 def _query_hist_phy(conn, cutoff_ts, node_id=None, local_nid=None, max_points=HIST_PHY_MAX_POINTS):
     """Fetch up to max_points 24h phy [int(ts), rssi] points using SQLite time-bucketed decimation."""
     max_points = max(2, int(max_points))
-    if node_id is not None and table_has_column(conn, "phy", "node_id"):
+    if local_nid is None:
+        local_nid = get_local_node_id()
+    target_node = local_nid if node_id is None else node_id
+    if table_has_column(conn, "phy", "node_id"):
         where_sql = "node_id=? AND ts>?"
-        base_params = (node_id, cutoff_ts)
-    elif node_id is not None:
-        if local_nid is None:
-            local_nid = get_local_node_id()
-        if node_id != local_nid:
-            return []
-        where_sql = "ts>?"
-        base_params = (cutoff_ts,)
+        base_params = (target_node, cutoff_ts)
     else:
+        if target_node != local_nid:
+            return []
         where_sql = "ts>?"
         base_params = (cutoff_ts,)
 
@@ -3856,14 +3872,15 @@ def hist_bundle(node_id=None):
     try:
         with contextlib.closing(s2_db()) as c:
             local_nid = get_local_node_id()
-            out["phy"] = _query_hist_phy(c, nowS - 86400, node_id=node_id, local_nid=local_nid)
+            target_node = local_nid if node_id is None else node_id
+            out["phy"] = _query_hist_phy(c, nowS - 86400, node_id=target_node, local_nid=local_nid)
             seen_hours = collections.defaultdict(set)
-            if node_id is not None and table_has_column(c, "cells", "node_id"):
+            if table_has_column(c, "cells", "node_id"):
                 cell_cur = c.execute(
                     "select ts,sim,data from cells where node_id=? and ts>?",
-                    (node_id, nowS - 86400),
+                    (target_node, nowS - 86400),
                 )
-            elif node_id is not None and node_id != local_nid:
+            elif target_node != local_nid:
                 cell_cur = ()
             else:
                 cell_cur = c.execute(
@@ -5030,6 +5047,29 @@ _INSIGHTS_AGG_SELECT = """
     COALESCE(SUM(CASE WHEN r.ts >= ? THEN ((r.ts - ?) / 3600.0) * r.v ELSE 0.0 END), 0.0) AS sxy
 """
 
+_INSIGHTS_AGG_NODE_SQL = (
+    "WITH active_keys AS (\n"
+    "    SELECT key\n"
+    "    FROM rssi_hist_keys\n"
+    "    WHERE node_id = ? AND last_ts >= ?\n"
+    ")\n"
+    "SELECT" + _INSIGHTS_AGG_SELECT +
+    "FROM active_keys ak\n"
+    "CROSS JOIN rssi_hist r ON r.key = ak.key AND r.ts >= ? AND +r.node_id = ?\n"
+    "    AND r.ts IS NOT NULL AND typeof(r.ts) IN ('integer', 'real')\n"
+    "    AND r.v IS NOT NULL AND typeof(r.v) IN ('integer', 'real')\n"
+    "GROUP BY r.key, h\n"
+)
+
+_INSIGHTS_AGG_NODE_LEGACY_SQL = (
+    "SELECT" + _INSIGHTS_AGG_SELECT +
+    "FROM rssi_hist r\n"
+    "WHERE r.node_id = ? AND r.ts >= ?\n"
+    "    AND r.ts IS NOT NULL AND typeof(r.ts) IN ('integer', 'real')\n"
+    "    AND r.v IS NOT NULL AND typeof(r.v) IN ('integer', 'real')\n"
+    "GROUP BY +r.key, h\n"
+)
+
 _INSIGHTS_AGG_SQL = (
     "WITH active_keys AS (\n"
     "    SELECT DISTINCT key\n"
@@ -5054,29 +5094,46 @@ _INSIGHTS_AGG_LEGACY_SQL = (
 )
 
 
-def _insights_agg_query_spec(now, cur_h, *, legacy=False):
+def _insights_agg_query_spec(now, cur_h, node_id=None, *, legacy=False):
     """Return (sql, params) for a single indexed 24-hour insights aggregation query."""
     base_h = cur_h - 23
     t24 = base_h * 3600
     t60 = now - 3600.0
-    common = (base_h, t60, t60, t60, t60, now, t60, t60, now, now, t60, now, t24)
+    select_params = (base_h, t60, t60, t60, t60, now, t60, t60, now, now, t60, now)
+    if node_id is not None:
+        if legacy:
+            return _INSIGHTS_AGG_NODE_LEGACY_SQL, select_params + (node_id, t24)
+        return _INSIGHTS_AGG_NODE_SQL, (node_id, t24) + select_params + (t24, node_id)
     if legacy:
-        return _INSIGHTS_AGG_LEGACY_SQL, common
-    return _INSIGHTS_AGG_SQL, (t24,) + common
+        return _INSIGHTS_AGG_LEGACY_SQL, select_params + (t24,)
+    return _INSIGHTS_AGG_SQL, (t24,) + select_params + (t24,)
 
 
-def insights_bundle():
+def insights_bundle(node_id=None):
     now = time.time()
     cur_h = int(now // 3600)
     t24 = (cur_h - 23) * 3600
+    local_nid = get_local_node_id()
+    target_node = local_nid if node_id is None else node_id
     with contextlib.closing(s2_db()) as c:
-        sql, params = _insights_agg_query_spec(now, cur_h)
+        effective_node = target_node
+        sql, params = _insights_agg_query_spec(now, cur_h, node_id=effective_node)
         try:
             cur = c.execute(sql, params)
         except sqlite3.OperationalError as exc:
             msg = str(exc).lower()
             if "no such table" in msg and "rssi_hist_keys" in msg:
-                sql, params = _insights_agg_query_spec(now, cur_h, legacy=True)
+                if not table_has_column(c, "rssi_hist", "node_id"):
+                    if target_node != local_nid:
+                        return {"now": now, "contacts": {}, "arrivals": [], "approaching": [], "receding": []}
+                    effective_node = None
+                sql, params = _insights_agg_query_spec(now, cur_h, node_id=effective_node, legacy=True)
+                cur = c.execute(sql, params)
+            elif "no such column" in msg and "node_id" in msg and not table_has_column(c, "rssi_hist", "node_id"):
+                if target_node != local_nid:
+                    return {"now": now, "contacts": {}, "arrivals": [], "approaching": [], "receding": []}
+                effective_node = None
+                sql, params = _insights_agg_query_spec(now, cur_h, node_id=None, legacy=True)
                 cur = c.execute(sql, params)
             else:
                 raise
@@ -5176,7 +5233,15 @@ def insights_bundle():
                     st[12] += row_sxy
         names = {}
         try:
-            for b, nm, m in c.execute("SELECT bssid,ssid,mhz FROM wifi"):
+            try:
+                wifi_cur = c.execute("SELECT bssid,ssid,mhz FROM wifi WHERE node_id=?", (target_node,))
+            except sqlite3.OperationalError as exc:
+                msg = str(exc).lower()
+                if "no such column" in msg and "node_id" in msg and target_node == local_nid:
+                    wifi_cur = c.execute("SELECT bssid,ssid,mhz FROM wifi")
+                else:
+                    wifi_cur = ()
+            for b, nm, m in wifi_cur:
                 names["w:" + b] = nm or "<hidden>"
         except Exception:
             pass
@@ -5251,25 +5316,32 @@ def insights_bundle():
             db_id = _rfdb_identity()
             global _FIRST_SEEN_DB_ID
             for key, first24 in arrival_candidates:
+                cache_key = (target_node, key)
                 cached_mn = None
                 if db_id is not None:
                     with _FIRST_SEEN_LOCK:
                         if _FIRST_SEEN_DB_ID != db_id:
                             _FIRST_SEEN_CACHE.clear()
                             _FIRST_SEEN_DB_ID = db_id
-                        cached_mn = _FIRST_SEEN_CACHE.get(key)
+                        cached_mn = _FIRST_SEEN_CACHE.get(cache_key)
                 if cached_mn is None:
-                    has_older = c.execute(
-                        "SELECT 1 FROM rssi_hist WHERE key=? AND ts<? LIMIT 1",
-                        (key, t24),
-                    ).fetchone()
+                    if effective_node is not None:
+                        has_older = c.execute(
+                            "SELECT 1 FROM rssi_hist WHERE key=? AND ts<? AND +node_id=? LIMIT 1",
+                            (key, t24, effective_node),
+                        ).fetchone()
+                    else:
+                        has_older = c.execute(
+                            "SELECT 1 FROM rssi_hist WHERE key=? AND ts<? LIMIT 1",
+                            (key, t24),
+                        ).fetchone()
                     cached_mn = (t24 - 1.0) if has_older is not None else first24
                     if db_id is not None:
                         with _FIRST_SEEN_LOCK:
                             if _FIRST_SEEN_DB_ID == db_id:
                                 if len(_FIRST_SEEN_CACHE) >= _FIRST_SEEN_MAX_ENTRIES:
                                     _FIRST_SEEN_CACHE.clear()
-                                _FIRST_SEEN_CACHE[key] = cached_mn
+                                _FIRST_SEEN_CACHE[cache_key] = cached_mn
                 if cached_mn and now - cached_mn < 900:
                     arr.append(key)
                     if len(arr) >= 50:
@@ -6727,8 +6799,12 @@ class H(BaseHTTPRequestHandler):
                 LOGGER.exception("API error on %s", path_only)
                 self._send_json_error(500, "internal server error")
         elif path_only == "/api/insights":
+            node_id, ok_nid = _parse_node_id_query(self.path)
+            if not ok_nid:
+                self._send(400, json.dumps({"ok": False, "err": "invalid_node_id"}))
+                return
             try:
-                self._send(200, json.dumps(insights_bundle()))
+                self._send(200, json.dumps(insights_bundle(node_id=node_id)))
             except Exception:
                 LOGGER.exception("API error on %s", path_only)
                 self._send_json_error(500, "internal server error")
@@ -6780,24 +6856,53 @@ class H(BaseHTTPRequestHandler):
         else: self._send(404, b"{}")
     def contact_api(self):
         import urllib.parse
+        node_id, ok_nid = _parse_node_id_query(self.path)
+        if not ok_nid:
+            self._send(400, json.dumps({"ok": False, "err": "invalid_node_id"}))
+            return
         q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
         raw_key = (q.get("key") or [""])[0]
         if not raw_key:
             self._send_json_error(400, "key", key="err"); return
+        local_nid = get_local_node_id()
+        target_node = local_nid if node_id is None else node_id
         key = _norm_contact_key(raw_key)
         lte_pci = _lte_pci_from_canonical_key(key)
         out = {"key": key, "hist": [], "facts": None, "note": "", "watch": False}
         with contextlib.closing(s2_db()) as c:
             if key.startswith("w:"):
-                r = c.execute(
-                    "SELECT bssid,ssid,chan,mhz,rssi,cipher,vendor,first,last FROM wifi WHERE bssid=? ORDER BY last DESC LIMIT 1",
-                    (key[2:],),
-                ).fetchone()
+                if table_has_column(c, "wifi", "node_id"):
+                    r = c.execute(
+                        "SELECT bssid,ssid,chan,mhz,rssi,cipher,vendor,first,last "
+                        "FROM wifi WHERE node_id=? AND bssid=? ORDER BY last DESC LIMIT 1",
+                        (target_node, key[2:]),
+                    ).fetchone()
+                elif target_node == local_nid:
+                    r = c.execute(
+                        "SELECT bssid,ssid,chan,mhz,rssi,cipher,vendor,first,last "
+                        "FROM wifi WHERE bssid=? ORDER BY last DESC LIMIT 1",
+                        (key[2:],),
+                    ).fetchone()
+                else:
+                    r = None
                 if r:
                     out["facts"] = dict(zip(("bssid", "ssid", "chan", "mhz", "rssi", "cipher", "vendor", "first", "last"), r))
             elif lte_pci is not None:
                 out["facts"] = _lookup_lte_contact_facts(c, lte_pci)
-            for ts, v in c.execute("SELECT ts,v FROM rssi_hist WHERE key=? ORDER BY ts DESC LIMIT 720", (key,)):
+            has_hist_node = table_has_column(c, "rssi_hist", "node_id")
+            if has_hist_node:
+                hist_cur = c.execute(
+                    "SELECT ts,v FROM rssi_hist WHERE key=? AND +node_id=? ORDER BY ts DESC LIMIT 720",
+                    (key, target_node),
+                )
+            elif target_node == local_nid:
+                hist_cur = c.execute(
+                    "SELECT ts,v FROM rssi_hist WHERE key=? ORDER BY ts DESC LIMIT 720",
+                    (key,),
+                )
+            else:
+                hist_cur = ()
+            for ts, v in hist_cur:
                 out["hist"].append([round(ts), v])
             out["hist"].reverse()
             if lte_pci is not None:
@@ -6818,7 +6923,12 @@ class H(BaseHTTPRequestHandler):
                 w = c.execute("SELECT ts FROM watch WHERE key=?", (key,)).fetchone()
             if n: out["note"] = n[0]
             if w: out["watch"] = True
-            out["active_days_7d"] = _count_active_days_7d(c, key)
+            if has_hist_node:
+                out["active_days_7d"] = _count_active_days_7d(c, key, node_id=target_node)
+            elif target_node == local_nid:
+                out["active_days_7d"] = _count_active_days_7d(c, key)
+            else:
+                out["active_days_7d"] = 0
         self._send(200, json.dumps(out))
 
     def hists_api(self, mins=40):
@@ -6827,6 +6937,8 @@ class H(BaseHTTPRequestHandler):
         if not ok_nid:
             self._send(400, json.dumps({"ok": False, "err": "invalid_node_id"}))
             return
+        if node_id is None:
+            node_id = get_local_node_id()
         q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
         try:
             mins = max(40, min(1440, int((q.get("mins") or [40])[0])))

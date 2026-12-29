@@ -452,11 +452,13 @@ class TestHistsApiIndexedDownsampling(unittest.TestCase):
                 self.assertNotIn("SCAN rssi_hist", plan_text)
                 self.assertNotIn("MATERIALIZE", plan_text)
 
-            # Verify exact parity against legacy reference SQL for global and both nodes
+            # Verify exact parity against legacy reference SQL for default (local) and explicit nodes
+            local_nid = deck_server.get_local_node_id()
             for nid in (None, "tb-x704v", "scout"):
                 actual = deck_server.query_hists(conn, mins=1440, now=now, node_id=nid)
+                ref_nid = local_nid if nid is None else nid
                 ref_sql, ref_params = deck_server._hists_query_spec(
-                    1440, t0, node_id=nid, legacy=True
+                    1440, t0, node_id=ref_nid, legacy=True
                 )
                 expected = {}
                 for k, ts, v in conn.execute(ref_sql, ref_params):
@@ -494,10 +496,11 @@ class TestHistsApiIndexedDownsampling(unittest.TestCase):
 
         ro_conn = sqlite3.connect(f"file:{legacy_path}?mode=ro", uri=True)
         try:
-            global_out = deck_server.query_hists(ro_conn, mins=1440, now=now)
-            self.assertEqual(len(global_out), 60)
+            local_out = deck_server.query_hists(ro_conn, mins=1440, now=now)
+            self.assertEqual(len(local_out), 35)
             scout_out = deck_server.query_hists(ro_conn, mins=1440, now=now, node_id="scout")
             self.assertEqual(len(scout_out), 35)
+            self.assertTrue(set(local_out.keys()).isdisjoint(set(scout_out.keys())))
             for k, pts in scout_out.items():
                 self.assertEqual(len(pts), 4)
                 tss = [p[0] for p in pts]
@@ -622,19 +625,23 @@ class TestHistsApiIndexedDownsampling(unittest.TestCase):
                 self.assertNotIn("MATERIALIZE", plan_text)
 
             # 2. Verify fixed bucket-start grid, max_gap <= 300s, and exact parity with legacy SQL
+            local_nid = deck_server.get_local_node_id()
             for nid in (None, "tb-x704v", "scout"):
                 actual = deck_server.query_hists(conn, mins=1440, now=now, node_id=nid)
+                ref_nid = local_nid if nid is None else nid
                 ref_sql, ref_params = deck_server._hists_query_spec(
-                    1440, t0, node_id=nid, legacy=True
+                    1440, t0, node_id=ref_nid, legacy=True
                 )
                 expected = {}
                 for k, ts, v in conn.execute(ref_sql, ref_params):
                     expected.setdefault(k, []).append([round(ts), v])
                 self.assertEqual(actual, expected, f"Legacy parity mismatch for node_id={nid}")
 
-            global_hists = deck_server.query_hists(conn, mins=1440, now=now)
-            # Continuous edge-clustered emitter must have all 288 buckets spaced by exactly 300s
-            cont_pts = global_hists[key_cont]
+            local_hists = deck_server.query_hists(conn, mins=1440, now=now)
+            scout_hists = deck_server.query_hists(conn, mins=1440, now=now, node_id="scout")
+            # Continuous edge-clustered emitter on scout must have all 288 buckets spaced by exactly 300s
+            self.assertNotIn(key_cont, local_hists)
+            cont_pts = scout_hists[key_cont]
             self.assertEqual(len(cont_pts), 288)
             cont_tss = [p[0] for p in cont_pts]
             self.assertEqual(cont_tss[0], t0)
@@ -643,8 +650,8 @@ class TestHistsApiIndexedDownsampling(unittest.TestCase):
             self.assertLessEqual(max(cont_gaps), 300)
             self.assertEqual(set(cont_gaps), {300})
 
-            # Adjacent populated buckets for edge/burst emitter must sit on exact bucket-start grid
-            edge_pts = global_hists[key_edge]
+            # Adjacent populated buckets for local edge/burst emitter must sit on exact bucket-start grid
+            edge_pts = local_hists[key_edge]
             expected_edge_tss = [t0 + bkt * 300 for bkt, _ in edge_offsets_per_bucket]
             self.assertEqual([p[0] for p in edge_pts], expected_edge_tss)
             # First 6 buckets are adjacent (0..5) and last 2 are adjacent (286..287)
@@ -671,8 +678,18 @@ class TestHistsApiIndexedDownsampling(unittest.TestCase):
             f"Expected 1 SQLite query for /api/hists?mins=1440, got {len(traced)}: {traced}",
         )
         data = json.loads(raw.decode("utf-8"))
-        self.assertEqual(set(data.keys()), {key_edge, key_cont})
-        cont_api_tss = [p[0] for p in data[key_cont]]
+        self.assertEqual(set(data.keys()), {key_edge})
+
+        traced.clear()
+        raw_scout = self._get_raw("/api/hists?mins=1440&node_id=scout")
+        self.assertEqual(
+            len(traced),
+            1,
+            f"Expected 1 SQLite query for /api/hists?mins=1440&node_id=scout, got {len(traced)}: {traced}",
+        )
+        data_scout = json.loads(raw_scout.decode("utf-8"))
+        self.assertEqual(set(data_scout.keys()), {key_cont})
+        cont_api_tss = [p[0] for p in data_scout[key_cont]]
         max_api_gap = max(cont_api_tss[i + 1] - cont_api_tss[i] for i in range(len(cont_api_tss) - 1))
         self.assertLessEqual(max_api_gap, 300)
 

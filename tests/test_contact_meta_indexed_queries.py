@@ -222,17 +222,35 @@ class TestContactAndMetaIndexedQueries(unittest.TestCase):
         finally:
             conn.close()
 
-        status, body = self._get(f"/api/contact?key=w:{bssid}")
+        # Default (omitted node_id) scopes to local node (tb-x704v), which has no rows for these remote-only BSSIDs.
+        status_default, body_default = self._get(f"/api/contact?key=w:{bssid}")
+        self.assertEqual(status_default, 200)
+        self.assertIsNone(body_default["facts"])
+        self.assertEqual(body_default["active_days_7d"], 0)
+
+        # Explicit ?node_id= returns that node's observation and active days without cross-node leakage.
+        status, body = self._get(f"/api/contact?key=w:{bssid}&node_id=node-z")
         self.assertEqual(status, 200)
         self.assertEqual(body["facts"]["ssid"], "FRESH-AP")
         self.assertEqual(body["facts"]["rssi"], -48)
         self.assertEqual(body["facts"]["mhz"], 5180)
         self.assertEqual(body["active_days_7d"], 3)
 
-        status2, body2 = self._get(f"/api/contact?key=w:{bssid2}")
+        status_a, body_a = self._get(f"/api/contact?key=w:{bssid}&node_id=node-a")
+        self.assertEqual(status_a, 200)
+        self.assertEqual(body_a["facts"]["ssid"], "STALE-AP")
+        self.assertEqual(body_a["facts"]["rssi"], -85)
+        self.assertEqual(body_a["active_days_7d"], 0)
+
+        status2, body2 = self._get(f"/api/contact?key=w:{bssid2}&node_id=node-a")
         self.assertEqual(status2, 200)
         self.assertEqual(body2["facts"]["ssid"], "FRESH-A")
         self.assertEqual(body2["facts"]["rssi"], -52)
+
+        status2_z, body2_z = self._get(f"/api/contact?key=w:{bssid2}&node_id=node-z")
+        self.assertEqual(status2_z, 200)
+        self.assertEqual(body2_z["facts"]["ssid"], "STALE-Z")
+        self.assertEqual(body2_z["facts"]["rssi"], -91)
 
     def test_meta_api_presence_1h_uses_rssi_hist_keys_and_falls_back_on_legacy_dbs(self):
         now = time.time()

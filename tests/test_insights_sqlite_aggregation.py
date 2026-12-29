@@ -18,14 +18,21 @@ import deck_server  # noqa: E402
 import rfdb_fleet  # noqa: E402
 
 
-def _python_baseline_insights_bundle(db_path, now):
+def _python_baseline_insights_bundle(db_path, now, node_id=None):
     """Reference implementation of the original Python-side insights_bundle()."""
     cur_h = int(now // 3600)
     t24 = (cur_h - 23) * 3600
     conn = sqlite3.connect(db_path)
     try:
         per = {}
-        for key, ts, v in conn.execute("SELECT key,ts,v FROM rssi_hist WHERE ts>=?", (t24,)):
+        if node_id is not None:
+            hist_cur = conn.execute(
+                "SELECT key,ts,v FROM rssi_hist WHERE node_id=? AND ts>=?",
+                (node_id, t24),
+            )
+        else:
+            hist_cur = conn.execute("SELECT key,ts,v FROM rssi_hist WHERE ts>=?", (t24,))
+        for key, ts, v in hist_cur:
             per.setdefault(key, []).append((ts, v))
         names = {}
         try:
@@ -279,12 +286,14 @@ class TestInsightsSqliteAggregation(unittest.TestCase):
         finally:
             conn.close()
 
-        expected = _python_baseline_insights_bundle(self.db_path, fixed_now)
-        with mock.patch.object(deck_server.time, "time", return_value=fixed_now):
-            actual = deck_server.insights_bundle()
-
-        self.assertEqual(actual["contacts"][shared_key]["n"], 18)
-        self.assertEqual(actual["contacts"][shared_key], expected["contacts"][shared_key])
+        # Default call scopes to local node (tb-x704v); explicit node_id scopes to each remote node
+        local_nid = deck_server.get_local_node_id()
+        for req_nid, exp_nid in ((None, local_nid), ("scout-a", "scout-a"), ("scout-b", "scout-b")):
+            expected = _python_baseline_insights_bundle(self.db_path, fixed_now, node_id=exp_nid)
+            with mock.patch.object(deck_server.time, "time", return_value=fixed_now):
+                actual = deck_server.insights_bundle(node_id=req_nid)
+            self.assertEqual(actual["contacts"][shared_key]["n"], 6)
+            self.assertEqual(actual["contacts"][shared_key], expected["contacts"][shared_key])
 
     def test_legacy_readonly_db_without_rssi_hist_keys_falls_back_gracefully(self):
         cur_h = 472700
