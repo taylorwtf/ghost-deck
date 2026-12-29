@@ -15,6 +15,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -106,6 +107,261 @@ class TestRuntimeHelper(unittest.TestCase):
         self.assertFalse(res_sym.acquired)
         self.assertEqual(res_sym.status, "STANDBY")
         self.assertIn("SYMLINK", res_sym.reason)
+
+    def test_lock_helpers_reject_fifo_directory_and_toctou_without_blocking_or_fd_leak(
+        self,
+    ) -> None:
+        self.assertIn("STANDBY_LOCK_INVALID_FILE", runtime.__all__)
+
+        # 1. FIFO lockfile: is_lock_held returns False quickly; try_acquire & acquire_exclusive_lock refuse
+        fifo_lock = Path(self.tmpdir) / "daemon.fifo.lock"
+        os.mkfifo(fifo_lock)
+
+        t0 = time.monotonic()
+        held = runtime.is_lock_held(fifo_lock)
+        elapsed = time.monotonic() - t0
+        self.assertFalse(held)
+        self.assertLess(elapsed, 0.1)
+
+        lock_fifo = runtime.LabInstanceLock(fifo_lock)
+        res_fifo = lock_fifo.try_acquire()
+        self.assertFalse(res_fifo.acquired)
+        self.assertEqual(res_fifo.status, "STANDBY")
+        self.assertEqual(res_fifo.reason, runtime.STANDBY_LOCK_INVALID_FILE)
+        self.assertIsNone(res_fifo.owner_pid)
+        self.assertFalse(lock_fifo.locked)
+        self.assertIsNone(runtime.acquire_exclusive_lock(fifo_lock))
+
+        # 2. Directory lockfile: refused with STANDBY_LOCK_INVALID_FILE
+        dir_lock = Path(self.tmpdir) / "dir.lock"
+        dir_lock.mkdir()
+        self.assertFalse(runtime.is_lock_held(dir_lock))
+        lock_dir = runtime.LabInstanceLock(dir_lock)
+        res_dir = lock_dir.try_acquire()
+        self.assertFalse(res_dir.acquired)
+        self.assertEqual(res_dir.status, "STANDBY")
+        self.assertEqual(res_dir.reason, runtime.STANDBY_LOCK_INVALID_FILE)
+        self.assertIsNone(res_dir.owner_pid)
+        self.assertFalse(lock_dir.locked)
+        self.assertIsNone(runtime.acquire_exclusive_lock(dir_lock))
+
+        # 3. Symlinked parent directory remains compatible (O_NOFOLLOW applies to leaf)
+        real_parent = Path(self.tmpdir) / "real_parent"
+        real_parent.mkdir()
+        sym_parent = Path(self.tmpdir) / "sym_parent"
+        os.symlink(real_parent, sym_parent)
+        nested_lock = sym_parent / "ok.lock"
+        parent_lock = runtime.LabInstanceLock(nested_lock)
+        res_parent = parent_lock.try_acquire()
+        self.assertTrue(res_parent.acquired)
+        try:
+            self.assertTrue(runtime.is_lock_held(nested_lock))
+        finally:
+            parent_lock.release()
+        self.assertFalse(runtime.is_lock_held(nested_lock))
+
+        # 4. TOCTOU EISDIR / ENXIO from os.open maps to STANDBY_LOCK_INVALID_FILE and passes O_NONBLOCK
+        observed_flags: list[int] = []
+        for err_no in (errno.EISDIR, errno.ENXIO):
+            race_path = Path(self.tmpdir) / f"race_{err_no}.lock"
+
+            def _raise_open(path: str, flags: int, mode: int = 0o600, _e: int = err_no) -> int:
+                observed_flags.append(flags)
+                raise OSError(_e, os.strerror(_e), path)
+
+            with mock.patch.object(runtime.os, "open", side_effect=_raise_open):
+                res_race = runtime.LabInstanceLock(race_path).try_acquire()
+            self.assertFalse(res_race.acquired)
+            self.assertEqual(res_race.status, "STANDBY")
+            self.assertEqual(res_race.reason, runtime.STANDBY_LOCK_INVALID_FILE)
+            self.assertIsNone(res_race.owner_pid)
+
+        expected_open_flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        for fl in observed_flags:
+            self.assertEqual(fl & expected_open_flags, expected_open_flags)
+
+        # 5. Post-open fstat sees non-regular file -> closes FD cleanly for try_acquire & is_lock_held
+        fake_fifo_st = os.stat_result((stat.S_IFIFO | 0o600, 0, 0, 1, 0, 0, 0, 0, 0, 0))
+        real_close = os.close
+
+        for mode in ("try_acquire", "is_lock_held"):
+            closed_fds: list[int] = []
+
+            def _track_close(fd: int, _closed: list[int] = closed_fds) -> None:
+                _closed.append(fd)
+                real_close(fd)
+
+            r_fd, w_fd = os.pipe()
+            try:
+                if mode == "try_acquire":
+                    target = Path(self.tmpdir) / "fstat_race.lock"
+                    with (
+                        mock.patch.object(runtime.os, "open", return_value=w_fd),
+                        mock.patch.object(runtime.os, "fstat", return_value=fake_fifo_st),
+                        mock.patch.object(runtime.os, "close", side_effect=_track_close),
+                    ):
+                        lock_race = runtime.LabInstanceLock(target)
+                        res_fstat = lock_race.try_acquire()
+                    self.assertFalse(res_fstat.acquired)
+                    self.assertEqual(res_fstat.reason, runtime.STANDBY_LOCK_INVALID_FILE)
+                    self.assertFalse(lock_race.locked)
+                    self.assertIn(w_fd, closed_fds)
+                else:
+                    target = Path(self.tmpdir) / "fstat_held_race.lock"
+                    target.write_text("", encoding="utf-8")
+                    with (
+                        mock.patch.object(runtime.os, "open", return_value=w_fd),
+                        mock.patch.object(runtime.os, "fstat", return_value=fake_fifo_st),
+                        mock.patch.object(runtime.os, "close", side_effect=_track_close),
+                    ):
+                        self.assertFalse(runtime.is_lock_held(target))
+                    self.assertIn(w_fd, closed_fds)
+            finally:
+                os.close(r_fd)
+                if w_fd not in closed_fds:
+                    os.close(w_fd)
+
+    def test_lock_try_acquire_releases_and_closes_on_pid_write_oserror(self) -> None:
+        real_open = os.open
+        real_close = os.close
+
+        for hook in ("ftruncate", "write", "fsync"):
+            with self.subTest(hook=hook):
+                lock_path = Path(self.tmpdir) / f"pid_fail_{hook}.lock"
+                opened_fds: list[int] = []
+                closed_fds: list[int] = []
+
+                def _spy_open(path: str, flags: int, mode: int = 0o777, *args, **kwargs) -> int:
+                    fd = real_open(path, flags, mode, *args, **kwargs)
+                    opened_fds.append(fd)
+                    return fd
+
+                def _spy_close(fd: int) -> None:
+                    closed_fds.append(fd)
+                    real_close(fd)
+
+                with (
+                    mock.patch.object(runtime.os, "open", side_effect=_spy_open),
+                    mock.patch.object(runtime.os, "close", side_effect=_spy_close),
+                    mock.patch.object(
+                        runtime.os,
+                        hook,
+                        side_effect=OSError(errno.ENOSPC, "No space left on device"),
+                    ),
+                ):
+                    lock = runtime.LabInstanceLock(lock_path)
+                    res = lock.try_acquire()
+
+                self.assertFalse(res.acquired)
+                self.assertEqual(res.status, "STANDBY")
+                self.assertEqual(
+                    res.reason, f"{runtime.STANDBY_LOCK_IO_ERROR_PREFIX}{errno.ENOSPC}"
+                )
+                self.assertIsNone(res.owner_pid)
+                self.assertFalse(lock.locked)
+                self.assertEqual(len(opened_fds), 1)
+                self.assertEqual(closed_fds, opened_fds)
+                # Lock must be unlocked so another handle can acquire immediately
+                self.assertFalse(runtime.is_lock_held(lock_path))
+                followup = runtime.LabInstanceLock(lock_path)
+                res_ok = followup.try_acquire()
+                self.assertTrue(res_ok.acquired)
+                followup.release()
+
+    def test_load_json_opt_and_load_jsonl_reject_symlinks_non_regular_and_oversized(
+        self,
+    ) -> None:
+        self.assertIn("DEFAULT_MAX_JSON_READ_BYTES", runtime.__all__)
+        self.assertIn("DEFAULT_MAX_JSONL_READ_BYTES", runtime.__all__)
+
+        # 1. Symlinked JSON & JSONL targets (valid and broken) are refused
+        real_json = Path(self.tmpdir) / "real.json"
+        real_json.write_text('{"secret": true}\n', encoding="utf-8")
+        sym_json = Path(self.tmpdir) / "sym.json"
+        os.symlink(real_json, sym_json)
+        broken_json = Path(self.tmpdir) / "broken.json"
+        os.symlink(Path(self.tmpdir) / "missing.json", broken_json)
+
+        self.assertEqual(runtime.load_json_opt(real_json), {"secret": True})
+        self.assertIsNone(runtime.load_json_opt(sym_json))
+        self.assertIsNone(runtime.load_json_opt(broken_json))
+
+        real_jsonl = Path(self.tmpdir) / "real.jsonl"
+        real_jsonl.write_text('{"seq": 1}\n{"seq": 2}\n', encoding="utf-8")
+        sym_jsonl = Path(self.tmpdir) / "sym.jsonl"
+        os.symlink(real_jsonl, sym_jsonl)
+        broken_jsonl = Path(self.tmpdir) / "broken.jsonl"
+        os.symlink(Path(self.tmpdir) / "missing.jsonl", broken_jsonl)
+
+        self.assertEqual(runtime.load_jsonl(real_jsonl), [{"seq": 1}, {"seq": 2}])
+        self.assertEqual(runtime.load_jsonl(sym_jsonl), [])
+        self.assertEqual(runtime.load_jsonl(broken_jsonl), [])
+
+        # 2. FIFO and directory targets are refused immediately without blocking
+        fifo_path = Path(self.tmpdir) / "reader.fifo"
+        os.mkfifo(fifo_path)
+        t0 = time.monotonic()
+        self.assertIsNone(runtime.load_json_opt(fifo_path))
+        self.assertEqual(runtime.load_jsonl(fifo_path), [])
+        self.assertLess(time.monotonic() - t0, 0.1)
+
+        dir_path = Path(self.tmpdir) / "reader_dir"
+        dir_path.mkdir()
+        self.assertIsNone(runtime.load_json_opt(dir_path))
+        self.assertEqual(runtime.load_jsonl(dir_path), [])
+
+        # 3. Byte-cap enforcement (exact boundary passes, +1 byte refused)
+        json_bytes = b'{"k":"1234"}'
+        bounded_json = Path(self.tmpdir) / "bounded.json"
+        bounded_json.write_bytes(json_bytes)
+        self.assertEqual(
+            runtime.load_json_opt(bounded_json, max_bytes=len(json_bytes)),
+            {"k": "1234"},
+        )
+        self.assertIsNone(
+            runtime.load_json_opt(bounded_json, max_bytes=len(json_bytes) - 1)
+        )
+
+        jsonl_bytes = b'{"n":1}\n{"n":2}\n'
+        bounded_jsonl = Path(self.tmpdir) / "bounded.jsonl"
+        bounded_jsonl.write_bytes(jsonl_bytes)
+        self.assertEqual(
+            runtime.load_jsonl(bounded_jsonl, max_bytes=len(jsonl_bytes)),
+            [{"n": 1}, {"n": 2}],
+        )
+        self.assertEqual(
+            runtime.load_jsonl(bounded_jsonl, max_bytes=len(jsonl_bytes) - 1),
+            [],
+        )
+
+        # 4. Bounded read enforces max_bytes even if fstat reports smaller st_size
+        growing_json = Path(self.tmpdir) / "growing.json"
+        growing_json.write_text('{"payload": "' + ("x" * 128) + '"}\n', encoding="utf-8")
+        small_reg_st = os.stat_result((stat.S_IFREG | 0o600, 0, 0, 1, 0, 0, 4, 0, 0, 0))
+        real_close = os.close
+        closed_fds: list[int] = []
+
+        def _spy_close(fd: int) -> None:
+            closed_fds.append(fd)
+            real_close(fd)
+
+        with (
+            mock.patch.object(runtime.os, "fstat", return_value=small_reg_st),
+            mock.patch.object(runtime.os, "close", side_effect=_spy_close),
+        ):
+            self.assertIsNone(runtime.load_json_opt(growing_json, max_bytes=32))
+            self.assertEqual(runtime.load_jsonl(growing_json, max_bytes=32), [])
+        self.assertEqual(len(closed_fds), 2)
+
+        # 5. Symlinked parent directory remains compatible
+        real_dir = Path(self.tmpdir) / "real_reader_dir"
+        real_dir.mkdir()
+        (real_dir / "state.json").write_text('{"ok": 1}\n', encoding="utf-8")
+        (real_dir / "events.jsonl").write_text('{"ev": 1}\n', encoding="utf-8")
+        sym_dir = Path(self.tmpdir) / "sym_reader_dir"
+        os.symlink(real_dir, sym_dir)
+        self.assertEqual(runtime.load_json_opt(sym_dir / "state.json"), {"ok": 1})
+        self.assertEqual(runtime.load_jsonl(sym_dir / "events.jsonl"), [{"ev": 1}])
 
     def test_rotating_jsonl_writer_enforces_byte_cap(self) -> None:
         jsonl_path = os.path.join(self.tmpdir, "logs", "stream.jsonl")
