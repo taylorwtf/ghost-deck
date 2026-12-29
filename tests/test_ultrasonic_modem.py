@@ -3570,6 +3570,239 @@ class TestFailClosedSweepReportLoader(unittest.TestCase):
         decoded = struct.unpack("<%dh" % (len(raw) // 2), raw)
         self.assertEqual(decoded, (-32767, -32767, 0, 16384, 32767, 32767))
 
+    def test_valid_symlink_oversized_fifo_and_toctou_sweep_reports_fail_closed(self) -> None:
+        from unittest import mock
+
+        valid_payload = {
+            "status": "OK",
+            "passband": {
+                "usable": True,
+                "recommended_sample_rate_hz": 48000,
+                "recommended_bfsk_hz": [19000.0, 20000.0],
+            },
+        }
+        valid_report = self._write_json("valid_report.json", valid_payload)
+
+        # Sanity: valid regular report loads cleanly
+        ok_prof = modem.load_profile_from_sweep_report(
+            valid_report, modulation=modem.MOD_BFSK, sample_rate=None
+        )
+        self.assertTrue(ok_prof["usable"])
+        self.assertEqual(ok_prof["source"], "sweep_report")
+        self.assertEqual(ok_prof["carriers_hz"], (19000.0, 20000.0))
+
+        # Missing report path still returns default profile
+        missing_path = os.path.join(self.tmpdir, "does_not_exist.json")
+        missing_prof = modem.load_profile_from_sweep_report(
+            missing_path, modulation=modem.MOD_BFSK, sample_rate=None
+        )
+        self.assertTrue(missing_prof["usable"])
+        self.assertEqual(missing_prof["source"], "default")
+
+        # Valid symlink pointing to valid JSON report must fail closed via O_NOFOLLOW/ELOOP
+        valid_symlink = os.path.join(self.tmpdir, "valid_symlink.json")
+        os.symlink(valid_report, valid_symlink)
+
+        # Symlinked parent directory containing a valid regular file must fail closed via lstat
+        real_subdir = os.path.join(self.tmpdir, "real_subdir")
+        os.mkdir(real_subdir)
+        nested_valid = os.path.join(real_subdir, "report.json")
+        with open(nested_valid, "w", encoding="utf-8") as fh:
+            json.dump(valid_payload, fh)
+        symlink_dir = os.path.join(self.tmpdir, "symlink_dir")
+        os.symlink(real_subdir, symlink_dir)
+        via_symlink_dir = os.path.join(symlink_dir, "report.json")
+
+        # Oversized regular JSON report (> MAX_SWEEP_REPORT_BYTES) must fail closed
+        oversized_path = os.path.join(self.tmpdir, "oversized_report.json")
+        pad = "A" * (modem.MAX_SWEEP_REPORT_BYTES + 1024)
+        with open(oversized_path, "w", encoding="utf-8") as fh:
+            json.dump({**valid_payload, "padding": pad}, fh)
+        self.assertGreater(os.path.getsize(oversized_path), modem.MAX_SWEEP_REPORT_BYTES)
+
+        # FIFO (non-regular file) must fail closed without blocking
+        fifo_path = os.path.join(self.tmpdir, "report.fifo")
+        os.mkfifo(fifo_path)
+
+        fixtures = [
+            ("valid_symlink", valid_symlink),
+            ("symlink_parent_dir", via_symlink_dir),
+            ("oversized_report", oversized_path),
+            ("fifo_non_regular", fifo_path),
+        ]
+
+        for label, fixture_path in fixtures:
+            with self.subTest(fixture=label):
+                for req in (None, 48000):
+                    prof = modem.load_profile_from_sweep_report(
+                        fixture_path, modulation=modem.MOD_BFSK, sample_rate=req
+                    )
+                    self.assertFalse(prof["usable"])
+                    self.assertEqual(prof["carriers_hz"], ())
+                    self.assertEqual(prof["report_path"], fixture_path)
+                    self.assertTrue(prof["detail"])
+
+                with mock.patch.object(
+                    modem.acoustic_probe,
+                    "acquire_alsa_lock_nb",
+                    side_effect=AssertionError("ALSA_LOCK must not be acquired on unusable report"),
+                ) as mock_alsa:
+                    tx_res = modem.transmit_packet(
+                        b"HARDENED-TX",
+                        modulation=modem.MOD_BFSK,
+                        fec=modem.FEC_HAMMING74,
+                        sweep_report_path=fixture_path,
+                        sample_rate=None,
+                        window_s=2.0,
+                        tinyplay_bin=self.sentinel_bin,
+                        alsa_lock=self.alsa_lock,
+                        lock_file=self.inst_lock,
+                        jsonl_path=self.jsonl_path,
+                        env={ENV_OPT_IN: "1"},
+                    )
+                    self.assertEqual(tx_res["status"], STANDBY_HF_UNUSABLE)
+                    self.assertTrue(tx_res["standby"])
+                    self.assertEqual(tx_res["reason"], STANDBY_HF_UNUSABLE)
+                    self.assertEqual(tx_res["sweep_report_path"], fixture_path)
+
+                    rx_res = modem.receive_packet(
+                        modulation=modem.MOD_BFSK,
+                        fec=modem.FEC_HAMMING74,
+                        sweep_report_path=fixture_path,
+                        sample_rate=None,
+                        window_s=1.0,
+                        tinycap_bin=self.sentinel_bin,
+                        alsa_lock=self.alsa_lock,
+                        lock_file=self.inst_lock,
+                        jsonl_path=self.jsonl_path,
+                        env={ENV_OPT_IN: "1"},
+                    )
+                    self.assertEqual(rx_res["status"], STANDBY_HF_UNUSABLE)
+                    self.assertTrue(rx_res["standby"])
+                    self.assertEqual(rx_res["reason"], STANDBY_HF_UNUSABLE)
+                    self.assertEqual(rx_res["sweep_report_path"], fixture_path)
+
+                    mock_alsa.assert_not_called()
+                    self.assertFalse(os.path.exists(self.sentinel))
+
+        # TOCTOU growth: file reports small size via fstat but streams > MAX_SWEEP_REPORT_BYTES
+        real_fstat = os.fstat
+
+        def _fake_small_fstat(fd: int) -> object:
+            st = real_fstat(fd)
+            return os.stat_result(
+                (st.st_mode, st.st_ino, st.st_dev, st.st_nlink, st.st_uid, st.st_gid, 64, st.st_atime, st.st_mtime, st.st_ctime)
+            )
+
+        with mock.patch("deck.lab.ultrasonic_modem.modem.os.fstat", side_effect=_fake_small_fstat):
+            toctou_prof = modem.load_profile_from_sweep_report(
+                oversized_path, modulation=modem.MOD_BFSK, sample_rate=None
+            )
+            self.assertFalse(toctou_prof["usable"])
+            self.assertEqual(toctou_prof["carriers_hz"], ())
+            self.assertIn("exceeds maximum size", toctou_prof["detail"])
+
+
+class TestDspParameterValidation(unittest.TestCase):
+    def test_samples_per_symbol_rejects_invalid_values(self) -> None:
+        bad_values = [0, 1, -4, True, False, 2.5, "96"]
+        mod_ok = modem.modulate_packet(b"OK")
+        valid_samples = mod_ok["samples"]
+
+        for bad in bad_values:
+            with self.subTest(samples_per_symbol=bad):
+                with self.assertRaises(ValueError):
+                    modem.estimate_packet_duration_s(4, samples_per_symbol=bad)  # type: ignore[arg-type]
+                with self.assertRaises(ValueError):
+                    modem.max_payload_bytes_for_window(samples_per_symbol=bad)  # type: ignore[arg-type]
+                with self.assertRaises(ValueError):
+                    modem.modulate_packet(b"TEST", samples_per_symbol=bad)  # type: ignore[arg-type]
+                with self.assertRaises(ValueError):
+                    modem.demodulate_samples(valid_samples, samples_per_symbol=bad)  # type: ignore[arg-type]
+                with self.assertRaises(ValueError):
+                    modem._estimate_cfo_hz(
+                        valid_samples, 0, bad, 19000.0, 20000.0, 48000.0, [1.0, 1.0]  # type: ignore[arg-type]
+                    )
+
+        # Boundary: samples_per_symbol=2 succeeds without IndexError
+        dur = modem.estimate_packet_duration_s(4, samples_per_symbol=2)
+        self.assertGreater(dur, 0.0)
+        mod_min = modem.modulate_packet(b"AB", samples_per_symbol=2)
+        self.assertEqual(mod_min["samples_per_symbol"], 2)
+        self.assertGreater(len(mod_min["samples"]), 0)
+
+    def test_silence_durations_reject_non_finite_negative_and_boolean(self) -> None:
+        bad_values = [-0.01, -1.0, float("nan"), float("inf"), float("-inf"), True, False, 1e308]
+        for bad in bad_values:
+            with self.subTest(lead_silence_s=bad):
+                with self.assertRaises(ValueError):
+                    modem.estimate_packet_duration_s(4, lead_silence_s=bad)  # type: ignore[arg-type]
+                with self.assertRaises(ValueError):
+                    modem.max_payload_bytes_for_window(lead_silence_s=bad)  # type: ignore[arg-type]
+                with self.assertRaises(ValueError):
+                    modem.modulate_packet(b"TEST", lead_silence_s=bad)  # type: ignore[arg-type]
+
+            with self.subTest(tail_silence_s=bad):
+                with self.assertRaises(ValueError):
+                    modem.estimate_packet_duration_s(4, tail_silence_s=bad)  # type: ignore[arg-type]
+                with self.assertRaises(ValueError):
+                    modem.max_payload_bytes_for_window(tail_silence_s=bad)  # type: ignore[arg-type]
+                with self.assertRaises(ValueError):
+                    modem.modulate_packet(b"TEST", tail_silence_s=bad)  # type: ignore[arg-type]
+
+        # Boundary: zero silence succeeds
+        mod_zero = modem.modulate_packet(b"OK", lead_silence_s=0.0, tail_silence_s=0.0)
+        self.assertGreater(len(mod_zero["samples"]), 0)
+
+    def test_max_cfo_hz_rejects_non_finite_negative_boolean_and_excessive(self) -> None:
+        mod_ok = modem.modulate_packet(b"CFO-TEST")
+        samples = mod_ok["samples"]
+        n_sym = mod_ok["samples_per_symbol"]
+        window = modem._hann_window(n_sym)
+
+        bad_values = [
+            -1.0,
+            -0.001,
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            True,
+            False,
+            modem.MAX_CFO_HZ_LIMIT + 1.0,
+            1e9,
+        ]
+        for bad in bad_values:
+            with self.subTest(max_cfo_hz=bad):
+                with self.assertRaises(ValueError):
+                    modem.demodulate_samples(samples, max_cfo_hz=bad)  # type: ignore[arg-type]
+                with self.assertRaises(ValueError):
+                    modem.demodulate_samples([], max_cfo_hz=bad)  # type: ignore[arg-type]
+                with self.assertRaises(ValueError):
+                    modem._estimate_cfo_hz(
+                        samples, 0, n_sym, 19000.0, 20000.0, 48000.0, window, max_cfo_hz=bad  # type: ignore[arg-type]
+                    )
+
+        # Boundary: 0.0 Hz and default 120.0 Hz succeed
+        res_zero = modem.demodulate_samples(samples, max_cfo_hz=0.0)
+        self.assertTrue(res_zero["decoded"])
+        self.assertEqual(res_zero["payload"], b"CFO-TEST")
+
+    def test_window_s_and_amplitude_reject_non_finite_and_boolean(self) -> None:
+        bad_values = [float("nan"), float("inf"), float("-inf"), True, False]
+        for bad in bad_values:
+            with self.subTest(value=bad):
+                with self.assertRaises(ValueError):
+                    modem._bound_window(bad)  # type: ignore[arg-type]
+                with self.assertRaises(ValueError):
+                    modem.max_payload_bytes_for_window(window_s=bad)  # type: ignore[arg-type]
+                with self.assertRaises(ValueError):
+                    modem.modulate_packet(b"AMP", amplitude=bad)  # type: ignore[arg-type]
+
+        # Finite clamping behavior is preserved
+        self.assertEqual(modem._bound_window(0.1), modem.MIN_WINDOW_S)
+        self.assertEqual(modem._bound_window(10.0), modem.MAX_WINDOW_S)
+        self.assertEqual(modem._bound_window(1.5), 1.5)
+
 
 if __name__ == "__main__":
     unittest.main()
