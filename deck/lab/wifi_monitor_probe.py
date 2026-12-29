@@ -1340,6 +1340,18 @@ class RawPacketSource:
             self._sock = None
 
 
+def _append_summary_nonfatal(
+    writer: Optional[RotatingJsonlWriter],
+    summary: Dict[str, Any],
+) -> None:
+    if writer is None:
+        return
+    try:
+        writer.append(summary)
+    except OSError as exc:
+        summary["jsonl_write_error"] = f"{type(exc).__name__}:{exc.errno}"
+
+
 def run_capture(
     *,
     allow_monitor_mode: bool = False,
@@ -1450,8 +1462,7 @@ def run_capture(
                 "utc": utc_iso(),
                 **watchdog_res,
             }
-            if writer is not None:
-                writer.append(summary)
+            _append_summary_nonfatal(writer, summary)
             return summary
 
         if not allow_monitor_mode:
@@ -1467,8 +1478,7 @@ def run_capture(
                 "frames_malformed": 0,
                 "records_written": 0,
             }
-            if writer is not None:
-                writer.append(summary)
+            _append_summary_nonfatal(writer, summary)
             return summary
 
         transport = check_transport_safety(
@@ -1493,8 +1503,7 @@ def run_capture(
                 "frames_malformed": 0,
                 "records_written": 0,
             }
-            if writer is not None:
-                writer.append(summary)
+            _append_summary_nonfatal(writer, summary)
             return summary
 
         # Run crash-recovery check only after opt-in and transport guards pass.
@@ -1514,8 +1523,7 @@ def run_capture(
                 "frames_malformed": 0,
                 "records_written": 0,
             }
-            if writer is not None:
-                writer.append(summary)
+            _append_summary_nonfatal(writer, summary)
             return summary
 
         available, _, avail_detail = controller.check_available()
@@ -1538,8 +1546,7 @@ def run_capture(
                 "frames_malformed": 0,
                 "records_written": 0,
             }
-            if writer is not None:
-                writer.append(summary)
+            _append_summary_nonfatal(writer, summary)
             return summary
 
         stop_flag = False
