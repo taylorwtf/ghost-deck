@@ -1469,6 +1469,10 @@ def atomic_write_json(path: str, payload: Dict[str, Any]) -> None:
 # Opt-in read-only reader helpers (never modify rf.db or lab runtime files)
 # ---------------------------------------------------------------------------
 
+def _reject_json_constant(constant: str) -> Any:
+    raise ValueError(f"non-RFC8259 JSON constant: {constant}")
+
+
 def read_motion_state(state_path: str = DEFAULT_STATE_FILE) -> Dict[str, Any]:
     """Read-only loader for wifi_motion_state.json.
 
@@ -1495,7 +1499,7 @@ def read_motion_state(state_path: str = DEFAULT_STATE_FILE) -> Dict[str, Any]:
         }
     try:
         with open(state_path, "r", encoding="utf-8") as fh:
-            data = json.load(fh)
+            data = json.load(fh, parse_constant=_reject_json_constant)
         if not isinstance(data, dict):
             raise ValueError("state file root is not a JSON object")
         return data
@@ -1562,9 +1566,16 @@ def build_summary(
     ts_epoch = state.get("ts_epoch")
     age_s: Optional[float] = None
     stale = False
-    if isinstance(ts_epoch, (int, float)):
-        age_s = round(max(0.0, now - float(ts_epoch)), 2)
-        stale = age_s > stale_after_s
+    if ts_epoch is not None:
+        if (
+            isinstance(ts_epoch, (int, float))
+            and not isinstance(ts_epoch, bool)
+            and math.isfinite(ts_epoch)
+        ):
+            age_s = round(max(0.0, now - float(ts_epoch)), 2)
+            stale = age_s > stale_after_s
+        else:
+            stale = True
 
     return {
         "state": state.get("state", "STANDBY"),
@@ -1746,8 +1757,13 @@ class WifiMotionLabDaemon:
         wall_time_fn: Callable[[], float] = time.time,
         sleep_fn: Callable[[float], None] = time.sleep,
     ) -> None:
-        if poll_hz <= 0:
-            raise ValueError("poll_hz must be > 0")
+        if (
+            isinstance(poll_hz, bool)
+            or not isinstance(poll_hz, (int, float))
+            or not math.isfinite(poll_hz)
+            or poll_hz <= 0
+        ):
+            raise ValueError("poll_hz must be finite and > 0")
         if not math.isfinite(state_heartbeat_s) or state_heartbeat_s < 0:
             raise ValueError("state_heartbeat_s must be finite and >= 0")
         if not math.isfinite(recent_obs_min_interval_s) or recent_obs_min_interval_s < 0:
@@ -2015,6 +2031,16 @@ class WifiMotionLabDaemon:
                 self.sampler.close()
 
 
+def _parse_positive_finite_float(raw: str) -> float:
+    try:
+        value = float(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid float value: {raw!r}") from exc
+    if not math.isfinite(value) or value <= 0:
+        raise argparse.ArgumentTypeError(f"must be finite and > 0, got {raw!r}")
+    return value
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         description="Isolated 1-2 Hz Wi-Fi multipath motion & occupancy lab detector."
@@ -2029,7 +2055,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--state-file", default=DEFAULT_STATE_FILE, help="Atomic JSON state output path")
     p.add_argument("--events-file", default=DEFAULT_EVENTS_FILE, help="Rotating JSONL events log path")
     p.add_argument("--lockfile", default=DEFAULT_LOCKFILE, help="Non-blocking flock single-instance lockfile")
-    p.add_argument("--poll-hz", type=float, default=DEFAULT_POLL_HZ, help="Polling rate in Hz (recommended 1-2)")
+    p.add_argument(
+        "--poll-hz",
+        type=_parse_positive_finite_float,
+        default=DEFAULT_POLL_HZ,
+        help="Polling rate in Hz (recommended 1-2)",
+    )
     p.add_argument(
         "--state-heartbeat-s",
         type=float,

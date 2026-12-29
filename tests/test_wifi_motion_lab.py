@@ -3370,6 +3370,159 @@ class TestSocketFallbackRotationAndCli(unittest.TestCase):
         self.assertFalse(truncated)
         self.assertEqual(sock.recv_sizes, [1024])
 
+    def test_daemon_rejects_non_finite_non_positive_and_bool_poll_hz(self):
+        td = tempfile.mkdtemp(prefix="mlab_poll_hz_")
+        self.addCleanup(shutil.rmtree, td, True)
+        state_file = os.path.join(td, "state.json")
+        events_file = os.path.join(td, "events.jsonl")
+
+        client = wml.WpaSignalClient(sock_path=os.path.join(td, "missing.sock"), timeout_s=0.1, client_dir=td)
+        self.addCleanup(client.close)
+        sampler = wml.RssiSampler(wpa_client=client, proc_wireless_path=os.path.join(td, "no_proc"))
+        self.addCleanup(sampler.close)
+        detector = wml.MotionDetector()
+        writer = wml.RotatingJsonlWriter(events_file, max_total_bytes=4096, backup_count=1)
+
+        for bad_rate in (float("inf"), float("-inf"), float("nan"), 0, 0.0, -1, -0.5, True, False):
+            with self.subTest(poll_hz=bad_rate):
+                with self.assertRaises(ValueError):
+                    wml.WifiMotionLabDaemon(
+                        sampler=sampler,
+                        detector=detector,
+                        state_path=state_file,
+                        events_writer=writer,
+                        poll_hz=bad_rate,
+                    )
+
+        daemon = wml.WifiMotionLabDaemon(
+            sampler=sampler,
+            detector=detector,
+            state_path=state_file,
+            events_writer=writer,
+            poll_hz=2.0,
+        )
+        self.assertEqual(daemon.poll_hz, 2.0)
+        self.assertEqual(daemon.interval_s, 0.5)
+
+    def test_arg_parser_rejects_invalid_poll_hz_before_lock_acquisition(self):
+        import contextlib
+        import io
+
+        parser = wml.build_arg_parser()
+        for raw_val in ("inf", "-inf", "nan", "0", "0.0", "-1", "-0.5", "True", "False", "abc"):
+            with self.subTest(raw_val=raw_val):
+                buf = io.StringIO()
+                with contextlib.redirect_stderr(buf):
+                    with self.assertRaises(SystemExit) as cm:
+                        parser.parse_args(["--poll-hz", raw_val])
+                self.assertEqual(cm.exception.code, 2)
+
+        parsed = parser.parse_args(["--poll-hz", "1.5"])
+        self.assertEqual(parsed.poll_hz, 1.5)
+
+        td = tempfile.mkdtemp(prefix="mlab_cli_lock_")
+        self.addCleanup(shutil.rmtree, td, True)
+        lock_path = os.path.join(td, "daemon.lock")
+        buf = io.StringIO()
+        with contextlib.redirect_stderr(buf):
+            with self.assertRaises(SystemExit) as cm:
+                wml.main(["--poll-hz", "inf", "--lockfile", lock_path])
+        self.assertEqual(cm.exception.code, 2)
+        self.assertFalse(os.path.exists(lock_path))
+
+    def test_read_motion_state_rejects_non_rfc8259_json_constants(self):
+        td = tempfile.mkdtemp(prefix="mlab_bad_json_const_")
+        self.addCleanup(shutil.rmtree, td, True)
+
+        for token in ("NaN", "Infinity", "-Infinity"):
+            with self.subTest(token=token):
+                state_path = os.path.join(td, f"state_{token}.json")
+                with open(state_path, "w", encoding="utf-8") as fh:
+                    fh.write(f'{{"state": "OCCUPIED", "link_status": "LIVE", "ts_epoch": {token}}}')
+                doc = wml.read_motion_state(state_path)
+                self.assertEqual(doc["state"], "STANDBY")
+                self.assertEqual(doc["link_status"], "STANDBY")
+                self.assertEqual(doc["reason"], "STATE_READ_ERROR:ValueError")
+
+    def test_build_summary_guards_non_finite_bool_and_missing_ts_epoch(self):
+        from unittest import mock
+
+        td = tempfile.mkdtemp(prefix="mlab_summary_ts_")
+        self.addCleanup(shutil.rmtree, td, True)
+        events_path = os.path.join(td, "events.jsonl")
+
+        # 1. Missing state file -> age_s=None, stale=False, no error
+        missing_summary = wml.build_summary(
+            state_path=os.path.join(td, "missing.json"),
+            events_path=events_path,
+        )
+        self.assertEqual(missing_summary["state"], "STANDBY")
+        self.assertEqual(missing_summary["reason"], "STATE_FILE_MISSING")
+        self.assertIsNone(missing_summary["age_s"])
+        self.assertFalse(missing_summary["stale"])
+
+        # 2. JSON with null or omitted ts_epoch -> age_s=None, stale=False
+        for label, payload in (
+            ("null", {"state": "OCCUPIED", "link_status": "LIVE", "ts_epoch": None}),
+            ("omitted", {"state": "OCCUPIED", "link_status": "LIVE"}),
+        ):
+            with self.subTest(case=label):
+                p = os.path.join(td, f"state_{label}.json")
+                with open(p, "w", encoding="utf-8") as fh:
+                    json.dump(payload, fh)
+                summary = wml.build_summary(state_path=p, events_path=events_path)
+                self.assertIsNone(summary["age_s"])
+                self.assertFalse(summary["stale"])
+
+        # 3. Valid RFC 8259 JSON with boolean ts_epoch -> age_s=None, stale=True
+        for bval in (True, False):
+            with self.subTest(json_bool=bval):
+                p = os.path.join(td, f"state_bool_{bval}.json")
+                with open(p, "w", encoding="utf-8") as fh:
+                    json.dump({"state": "OCCUPIED", "link_status": "LIVE", "ts_epoch": bval}, fh)
+                summary = wml.build_summary(state_path=p, events_path=events_path)
+                self.assertIsNone(summary["age_s"])
+                self.assertTrue(summary["stale"])
+
+        # 4. Non-RFC8259 JSON constants on disk -> STANDBY fallback with STATE_READ_ERROR:ValueError
+        for token in ("NaN", "Infinity", "-Infinity"):
+            with self.subTest(file_token=token):
+                p = os.path.join(td, f"state_const_{token}.json")
+                with open(p, "w", encoding="utf-8") as fh:
+                    fh.write(f'{{"state": "OCCUPIED", "link_status": "LIVE", "ts_epoch": {token}}}')
+                summary = wml.build_summary(state_path=p, events_path=events_path)
+                self.assertEqual(summary["state"], "STANDBY")
+                self.assertEqual(summary["reason"], "STATE_READ_ERROR:ValueError")
+                self.assertIsNone(summary["age_s"])
+
+        # 5. Direct non-finite / bool / string ts_epoch returned by read_motion_state -> age_s=None, stale=True
+        for bad_ts in (float("nan"), float("inf"), float("-inf"), True, False, "1700000000"):
+            with self.subTest(mock_ts_epoch=bad_ts):
+                with mock.patch.object(
+                    wml,
+                    "read_motion_state",
+                    return_value={"state": "OCCUPIED", "link_status": "LIVE", "ts_epoch": bad_ts},
+                ):
+                    summary = wml.build_summary(state_path="ignored.json", events_path=events_path)
+                self.assertIsNone(summary["age_s"])
+                self.assertTrue(summary["stale"])
+
+        # 6. Valid finite ts_epoch -> computes age_s and stale flag properly
+        now = time.time()
+        fresh_path = os.path.join(td, "state_fresh.json")
+        with open(fresh_path, "w", encoding="utf-8") as fh:
+            json.dump({"state": "OCCUPIED", "link_status": "LIVE", "ts_epoch": now - 1.0}, fh)
+        fresh = wml.build_summary(state_path=fresh_path, events_path=events_path, stale_after_s=5.0)
+        self.assertIsNotNone(fresh["age_s"])
+        self.assertFalse(fresh["stale"])
+
+        stale_path = os.path.join(td, "state_stale.json")
+        with open(stale_path, "w", encoding="utf-8") as fh:
+            json.dump({"state": "OCCUPIED", "link_status": "LIVE", "ts_epoch": now - 10.0}, fh)
+        stale_summary = wml.build_summary(state_path=stale_path, events_path=events_path, stale_after_s=5.0)
+        self.assertGreater(stale_summary["age_s"], 5.0)
+        self.assertTrue(stale_summary["stale"])
+
 
 if __name__ == "__main__":
     unittest.main()
