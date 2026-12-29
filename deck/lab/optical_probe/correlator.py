@@ -25,6 +25,7 @@ from deck.lab.optical_probe import (
     STATUS_STANDBY,
     TARGET_ALERT_RULES,
 )
+from deck.lab.validation import require_finite_float
 
 DEFAULT_CORRELATION_WINDOW_SEC = 15.0
 DEFAULT_SAMPLE_BUFFER_MAX = 600
@@ -206,7 +207,7 @@ class OpticalWitnessCorrelator:
         now: Optional[float] = None,
     ) -> Dict[str, Any]:
         """Link an RF alert to matching live optical samples within ``window_sec``."""
-        ts_now = time.time() if now is None else float(now)
+        ts_now = time.time() if now is None else require_finite_float(now, "now")
         alert_ts = _parse_finite_float(alert.get("_epoch_ts"))
         if alert_ts is None or alert_ts < 0.0:
             alert_ts = parse_alert_timestamp(alert.get("ts"))

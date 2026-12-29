@@ -13,6 +13,11 @@ import base64
 import math
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from deck.lab.validation import (
+    parse_finite_float,
+    require_non_negative_float,
+)
+
 DEFAULT_MAX_GRID_W = 32
 DEFAULT_MAX_GRID_H = 24
 DEFAULT_MOTION_PIXEL_THRESHOLD = 8.0
@@ -189,18 +194,30 @@ def compute_luminance_stats(luma: Sequence[float]) -> Optional[Dict[str, float]]
     n = len(luma)
     if n == 0:
         return None
+    values: List[float] = []
     total = 0.0
-    min_v = float(luma[0])
-    max_v = float(luma[0])
+    min_v: Optional[float] = None
+    max_v: Optional[float] = None
     for v in luma:
-        fv = float(v)
+        fv = parse_finite_float(v)
+        if fv is None:
+            return None
+        values.append(fv)
         total += fv
-        if fv < min_v:
+        if min_v is None or fv < min_v:
             min_v = fv
-        if fv > max_v:
+        if max_v is None or fv > max_v:
             max_v = fv
+    assert min_v is not None and max_v is not None
     mean = total / n
-    var = sum((float(v) - mean) ** 2 for v in luma) / n
+    if not math.isfinite(mean):
+        return None
+    try:
+        var = sum((fv - mean) ** 2 for fv in values) / n
+    except OverflowError:
+        return None
+    if not math.isfinite(var):
+        return None
     return {
         "mean_luma": round(mean, 4),
         "min_luma": round(min_v, 4),
@@ -221,6 +238,7 @@ def compute_motion_energy(
     Returns ``None`` if ``prev_luma`` is absent or dimensions do not match
     (ZERO-MOCK: never fabricates motion on the first frame).
     """
+    thresh = require_non_negative_float(pixel_threshold, "pixel_threshold")
     if prev_luma is None or curr_luma is None:
         return None
     n = len(curr_luma)
@@ -230,18 +248,27 @@ def compute_motion_energy(
     abs_sum = 0.0
     max_delta = 0.0
     changed = 0
-    thresh = float(pixel_threshold)
 
     for p, c in zip(prev_luma, curr_luma):
-        d = abs(float(c) - float(p))
+        fp = parse_finite_float(p)
+        fc = parse_finite_float(c)
+        if fp is None or fc is None:
+            return None
+        d = abs(fc - fp)
+        if not math.isfinite(d):
+            return None
         abs_sum += d
         if d > max_delta:
             max_delta = d
         if d >= thresh:
             changed += 1
 
+    motion_energy = abs_sum / n
+    if not math.isfinite(motion_energy):
+        return None
+
     return {
-        "motion_energy": round(abs_sum / n, 4),
+        "motion_energy": round(motion_energy, 4),
         "max_pixel_delta": round(max_delta, 4),
         "changed_fraction": round(changed / n, 4),
     }

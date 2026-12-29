@@ -63,6 +63,10 @@ from deck.lab.runtime import (
     RotatingJsonlWriter,
     lab_runtime_dir,
 )
+from deck.lab.validation import (
+    argparse_positive_float,
+    require_bounded_float,
+)
 
 
 class OpticalWitnessWorker:
@@ -121,9 +125,15 @@ class OpticalWitnessWorker:
         self.bridge_dir = (
             bridge_dir if bridge_dir is not None else get_bridge_dir(env=self.env)
         )
-        self.stale_sec = max(1.0, float(stale_sec))
-        self.window_sec = max(1.0, float(window_sec))
-        self.interval_sec = max(0.05, float(interval_sec))
+        self.stale_sec = require_bounded_float(
+            stale_sec, "stale_sec", min_value=1.0, clamp=True
+        )
+        self.window_sec = require_bounded_float(
+            window_sec, "window_sec", min_value=1.0, clamp=True
+        )
+        self.interval_sec = require_bounded_float(
+            interval_sec, "interval_sec", min_value=0.05, clamp=True
+        )
         self.max_total_bytes = max(1024, int(max_total_bytes))
         self._injected_backend = backend
         self._stop_requested = False
@@ -351,7 +361,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--stale-sec",
-        type=float,
+        type=argparse_positive_float,
         default=DEFAULT_BRIDGE_STALE_SEC,
         help="Maximum age in seconds for Camera2 bridge JSON (default: 30).",
     )
@@ -362,13 +372,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--window-sec",
-        type=float,
+        type=argparse_positive_float,
         default=DEFAULT_CORRELATION_WINDOW_SEC,
         help="RF alert optical correlation window in seconds (default: 15).",
     )
     parser.add_argument(
         "--interval",
-        type=float,
+        type=argparse_positive_float,
         default=1.0,
         help="Sampling interval in seconds (default: 1.0).",
     )
@@ -424,7 +434,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     summary = worker.run(once=args.once, max_cycles=args.max_cycles)
     if args.json:
-        print(json.dumps(summary, indent=2, sort_keys=True))
+        print(json.dumps(summary, indent=2, sort_keys=True, allow_nan=False))
     else:
         print(
             f"[optical_probe] stage=B status={summary['status']} "

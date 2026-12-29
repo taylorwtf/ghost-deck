@@ -3527,5 +3527,154 @@ class TestOpticalProbeAtomicWriteJson(unittest.TestCase):
         self.assertEqual(set(os.listdir(self.tmpdir)), before_entries)
 
 
+class TestOpticalProbeFiniteFloatValidation(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmpdir = Path(tempfile.mkdtemp(prefix="optical_probe_finite_"))
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def test_witness_cli_rejects_non_finite_and_non_positive_timing_flags(self) -> None:
+        parser = witness.build_arg_parser()
+        for flag in ("--stale-sec", "--window-sec", "--interval"):
+            for bad_raw in ("nan", "inf", "-inf", "0", "-1", "-0.5"):
+                with self.subTest(flag=flag, value=bad_raw):
+                    stderr = io.StringIO()
+                    with contextlib.redirect_stderr(stderr):
+                        with self.assertRaises(SystemExit) as ctx:
+                            parser.parse_args([flag, bad_raw])
+                    self.assertEqual(ctx.exception.code, 2)
+
+        parsed = parser.parse_args(
+            ["--stale-sec", "12.5", "--window-sec", "7.5", "--interval", "0.25"]
+        )
+        self.assertEqual(parsed.stale_sec, 12.5)
+        self.assertEqual(parsed.window_sec, 7.5)
+        self.assertEqual(parsed.interval, 0.25)
+
+    def test_witness_worker_validates_and_clamps_timing_inputs(self) -> None:
+        bad_values = (float("nan"), float("inf"), float("-inf"), True, False)
+        for param in ("stale_sec", "window_sec", "interval_sec"):
+            for bad_val in bad_values:
+                with self.subTest(param=param, bad_val=bad_val):
+                    with self.assertRaises(ValueError):
+                        witness.OpticalWitnessWorker(
+                            runtime_dir=self.tmpdir,
+                            **{param: bad_val},  # type: ignore[arg-type]
+                        )
+
+        clamped = witness.OpticalWitnessWorker(
+            runtime_dir=self.tmpdir,
+            stale_sec=0.2,
+            window_sec=0.5,
+            interval_sec=0.01,
+        )
+        self.assertEqual(clamped.stale_sec, 1.0)
+        self.assertEqual(clamped.window_sec, 1.0)
+        self.assertEqual(clamped.interval_sec, 0.05)
+
+        preserved = witness.OpticalWitnessWorker(
+            runtime_dir=self.tmpdir,
+            stale_sec=12.5,
+            window_sec=20.0,
+            interval_sec=0.25,
+        )
+        self.assertEqual(preserved.stale_sec, 12.5)
+        self.assertEqual(preserved.window_sec, 20.0)
+        self.assertEqual(preserved.interval_sec, 0.25)
+
+    def test_witness_main_enforces_strict_json_allow_nan_false(self) -> None:
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, {ENV_OPT_IN: "0"}, clear=False):
+            with contextlib.redirect_stdout(out):
+                rc = witness.main(
+                    ["--runtime-dir", str(self.tmpdir), "--once", "--json"]
+                )
+        self.assertEqual(rc, 0)
+        parsed = json.loads(out.getvalue())
+        self.assertEqual(parsed["status"], STATUS_STANDBY)
+        json.dumps(parsed, allow_nan=False)
+
+        for bad_val in (float("nan"), float("inf")):
+            with self.subTest(bad_val=bad_val):
+                with mock.patch.object(
+                    witness.OpticalWitnessWorker,
+                    "run",
+                    return_value={"status": STATUS_STANDBY, "ts": bad_val},
+                ):
+                    with self.assertRaises(ValueError):
+                        witness.main(
+                            ["--runtime-dir", str(self.tmpdir), "--once", "--json"]
+                        )
+
+    def test_correlator_rejects_non_finite_and_boolean_now(self) -> None:
+        corr = correlator.OpticalWitnessCorrelator(window_sec=15.0)
+        alert = {
+            "rule": "NEW_BSSID",
+            "sev": "WARN",
+            "ts": 1_766_198_400.0,
+            "key": "aa:bb:cc:dd:ee:ff",
+        }
+        for bad_now in (float("nan"), float("inf"), float("-inf"), True, False):
+            with self.subTest(now=bad_now):
+                with self.assertRaises(ValueError):
+                    corr.correlate_alert(alert, now=bad_now)  # type: ignore[arg-type]
+
+        record = corr.correlate_alert(alert, now=1_766_198_401.25)
+        self.assertEqual(record["recorded_ts"], 1_766_198_401.25)
+        self.assertTrue(math.isfinite(record["recorded_ts"]))
+        json.dumps(record, allow_nan=False)
+
+        record_default = corr.correlate_alert(alert)
+        self.assertTrue(math.isfinite(record_default["recorded_ts"]))
+        json.dumps(record_default, allow_nan=False)
+
+    def test_metrics_reject_non_finite_pixels_and_invalid_threshold(self) -> None:
+        # Empty and mismatched inputs continue to return None (ZERO-MOCK)
+        self.assertIsNone(metrics.compute_luminance_stats([]))
+        self.assertIsNone(metrics.compute_motion_energy(None, [10.0, 20.0]))
+        self.assertIsNone(metrics.compute_motion_energy([10.0, 20.0], None))
+        self.assertIsNone(metrics.compute_motion_energy([], []))
+        self.assertIsNone(metrics.compute_motion_energy([10.0], [10.0, 20.0]))
+
+        bad_pixels = (float("nan"), float("inf"), float("-inf"), True, False)
+        for bad_px in bad_pixels:
+            with self.subTest(fn="compute_luminance_stats", bad_px=bad_px):
+                self.assertIsNone(metrics.compute_luminance_stats([bad_px, 100.0]))  # type: ignore[list-item]
+                self.assertIsNone(metrics.compute_luminance_stats([100.0, bad_px]))  # type: ignore[list-item]
+
+            with self.subTest(fn="compute_motion_energy", bad_px=bad_px):
+                self.assertIsNone(
+                    metrics.compute_motion_energy([bad_px, 100.0], [100.0, 100.0])  # type: ignore[list-item]
+                )
+                self.assertIsNone(
+                    metrics.compute_motion_energy([100.0, 100.0], [100.0, bad_px])  # type: ignore[list-item]
+                )
+
+        bad_thresholds = (float("nan"), float("inf"), float("-inf"), -1.0, True, False)
+        for bad_thresh in bad_thresholds:
+            with self.subTest(pixel_threshold=bad_thresh):
+                with self.assertRaises(ValueError):
+                    metrics.compute_motion_energy(
+                        [100.0, 120.0],
+                        [110.0, 130.0],
+                        pixel_threshold=bad_thresh,  # type: ignore[arg-type]
+                    )
+
+        # Valid finite pixels and non-negative threshold produce strict-JSON-safe dicts
+        luma_stats = metrics.compute_luminance_stats([10.0, 20.0, 30.0, 40.0])
+        self.assertIsNotNone(luma_stats)
+        json.dumps(luma_stats, allow_nan=False)
+
+        motion_stats = metrics.compute_motion_energy(
+            [10.0, 20.0, 30.0, 40.0],
+            [10.0, 25.0, 30.0, 60.0],
+            pixel_threshold=0.0,
+        )
+        self.assertIsNotNone(motion_stats)
+        self.assertEqual(motion_stats["changed_fraction"], 1.0)
+        json.dumps(motion_stats, allow_nan=False)
+
+
 if __name__ == "__main__":
     unittest.main()
