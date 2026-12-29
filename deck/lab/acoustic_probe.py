@@ -269,6 +269,117 @@ def read_wav_pcm16(wav_path):
     }
 
 
+def read_and_validate_wav_pcm16(wav_path, *, expected_rate, expected_channels):
+    """Read a 16-bit PCM WAV and enforce exact sample rate, channels, and non-zero PCM.
+
+    Returns ``(pcm, error_detail)``. On validation failure, ``pcm`` still contains the
+    parsed WAV dict when the file was readable (or ``None`` on read/parse error), and
+    ``error_detail`` describes why validation failed. On success, ``error_detail`` is ``None``.
+    """
+    try:
+        pcm = read_wav_pcm16(wav_path)
+    except Exception as exc:
+        return None, "invalid wav output: %s" % exc
+
+    captured_rate = int(pcm["sample_rate"])
+    captured_channels = int(pcm["channels"])
+
+    if captured_rate != int(expected_rate):
+        return (
+            pcm,
+            "captured WAV sample rate mismatch: requested %d Hz, got %d Hz"
+            % (int(expected_rate), captured_rate),
+        )
+
+    if captured_channels != int(expected_channels):
+        return (
+            pcm,
+            "captured WAV channel mismatch: requested %d, got %d"
+            % (int(expected_channels), captured_channels),
+        )
+
+    if pcm["n_frames"] <= 0 or pcm["non_zero_frames"] <= 0:
+        return pcm, "empty or all-zero PCM capture"
+
+    return pcm, None
+
+
+def run_capture_and_playback_window(
+    *,
+    cap_cmd,
+    cap_wav,
+    window_s,
+    play_cmd=None,
+    require_playback=False,
+):
+    """Run tinycap (and optional concurrent tinyplay) for a bounded capture window.
+
+    When ``require_playback`` is True, playback status starts as failed
+    (``play_ok = False``) until ``tinyplay`` actually spawns while ``tinycap`` is
+    still active and exits with code ``0`` or expected ``-signal.SIGTERM``.
+    Child processes are always terminated and reaped in ``finally``.
+    """
+    cap_proc = None
+    play_proc = None
+    play_spawned = False
+    play_ok = not require_playback
+    cap_rc = None
+    play_rc = None
+    try:
+        cap_proc = subprocess.Popen(
+            cap_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+        )
+
+        _wait_capture_ready(cap_proc, cap_wav)
+
+        if (
+            require_playback
+            and play_cmd is not None
+            and not stop_requested()
+            and cap_proc.poll() is None
+        ):
+            play_proc = subprocess.Popen(
+                play_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+            )
+            play_spawned = True
+
+        if not stop_requested() and cap_proc.poll() is None:
+            deadline = time.monotonic() + float(window_s)
+            while time.monotonic() < deadline:
+                if stop_requested():
+                    break
+                if cap_proc.poll() is not None:
+                    break
+                if play_proc is not None:
+                    play_poll = play_proc.poll()
+                    if play_poll is not None and play_poll != 0:
+                        break
+                time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
+
+        cap_rc = _stop_child(cap_proc, prefer_sigint=True, sigint_timeout=3.0)
+        cap_proc = None
+
+        if play_proc is not None:
+            play_terminated_by_us = play_proc.poll() is None
+            play_rc = _stop_child(play_proc, prefer_sigint=False)
+            play_proc = None
+            play_ok = (play_rc == 0) or (
+                play_terminated_by_us and play_rc == -signal.SIGTERM
+            )
+
+        return {
+            "capture_returncode": cap_rc,
+            "clean_sigint_exit": cap_rc == 0,
+            "play_returncode": play_rc,
+            "play_spawned": play_spawned,
+            "play_ok": play_ok,
+            "stopped": stop_requested(),
+        }
+    finally:
+        _stop_child(play_proc, prefer_sigint=False)
+        _stop_child(cap_proc, prefer_sigint=True, sigint_timeout=2.0)
+
+
 def _fft_radix2(buf):
     """In-place iterative radix-2 Cooley-Tukey FFT on a list of complex numbers."""
     n = len(buf)
@@ -1473,47 +1584,25 @@ def run_capture_probe(
             "-r",
             str(rate),
         ]
-        cap_proc = subprocess.Popen(
-            cap_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
-        )
-
-        _wait_capture_ready(cap_proc, cap_wav)
-
-        if active_mode and not stop_requested() and cap_proc.poll() is None:
+        play_cmd = None
+        if active_mode:
             play_cmd = [tinyplay_bin, stim_wav, "-D", str(card)]
             if play_dev is not None:
                 play_cmd.extend(["-d", str(play_dev)])
-            play_proc = subprocess.Popen(
-                play_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
-            )
 
-        if not stop_requested() and cap_proc.poll() is None:
-            deadline = time.monotonic() + window_s
-            while time.monotonic() < deadline:
-                if stop_requested():
-                    break
-                if cap_proc.poll() is not None:
-                    break
-                if play_proc is not None:
-                    play_poll = play_proc.poll()
-                    if play_poll is not None and play_poll != 0:
-                        break
-                time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
-
-        rc = _stop_child(cap_proc, prefer_sigint=True, sigint_timeout=3.0)
-        cap_proc = None
+        run_res = run_capture_and_playback_window(
+            cap_cmd=cap_cmd,
+            cap_wav=cap_wav,
+            window_s=window_s,
+            play_cmd=play_cmd,
+            require_playback=bool(active_mode),
+        )
+        rc = run_res["capture_returncode"]
         base["returncode"] = rc
-        base["clean_sigint_exit"] = (rc == 0)
-
-        play_ok = True
-        if play_proc is not None:
-            play_terminated_by_us = play_proc.poll() is None
-            play_rc = _stop_child(play_proc, prefer_sigint=False)
-            play_proc = None
-            base["play_returncode"] = play_rc
-            play_ok = (play_rc == 0) or (
-                play_terminated_by_us and play_rc == -signal.SIGTERM
-            )
+        base["clean_sigint_exit"] = run_res["clean_sigint_exit"]
+        base["play_returncode"] = run_res["play_returncode"]
+        play_ok = run_res["play_ok"]
+        play_spawned = run_res["play_spawned"]
 
         release_alsa_lock(lock_fh)
         lock_fh = None
@@ -1525,7 +1614,12 @@ def run_capture_probe(
 
         if active_mode and not play_ok:
             base["status"] = STANDBY_UNSUPPORTED_RATE
-            base["detail"] = "tinyplay exited with code %s" % base["play_returncode"]
+            if play_spawned:
+                base["detail"] = "tinyplay exited with code %s" % base["play_returncode"]
+            else:
+                base["detail"] = (
+                    "tinyplay did not start because tinycap exited early (code %s)" % rc
+                )
             return base
 
         if rc != 0:
@@ -1533,40 +1627,20 @@ def run_capture_probe(
             base["detail"] = "tinycap exited with code %s" % rc
             return base
 
-        try:
-            pcm = read_wav_pcm16(cap_wav)
-        except Exception as exc:
+        pcm, wav_err = read_and_validate_wav_pcm16(
+            cap_wav, expected_rate=rate, expected_channels=channels
+        )
+        if pcm is not None:
+            captured_rate = int(pcm["sample_rate"])
+            captured_channels = int(pcm["channels"])
+            base["captured_sample_rate_hz"] = captured_rate
+            base["captured_channels"] = captured_channels
+            base["n_frames"] = pcm["n_frames"]
+            base["non_zero_frames"] = pcm["non_zero_frames"]
+            base["channel_rms"] = [round(r, 6) for r in pcm["channel_rms"]]
+        if wav_err is not None:
             base["status"] = STANDBY_UNSUPPORTED_RATE
-            base["detail"] = "invalid wav output: %s" % exc
-            return base
-
-        captured_rate = int(pcm["sample_rate"])
-        captured_channels = int(pcm["channels"])
-        base["captured_sample_rate_hz"] = captured_rate
-        base["captured_channels"] = captured_channels
-        base["n_frames"] = pcm["n_frames"]
-        base["non_zero_frames"] = pcm["non_zero_frames"]
-        base["channel_rms"] = [round(r, 6) for r in pcm["channel_rms"]]
-
-        if captured_rate != int(rate):
-            base["status"] = STANDBY_UNSUPPORTED_RATE
-            base["detail"] = (
-                "captured WAV sample rate mismatch: requested %d Hz, got %d Hz"
-                % (int(rate), captured_rate)
-            )
-            return base
-
-        if captured_channels != int(channels):
-            base["status"] = STANDBY_UNSUPPORTED_RATE
-            base["detail"] = (
-                "captured WAV channel mismatch: requested %d, got %d"
-                % (int(channels), captured_channels)
-            )
-            return base
-
-        if pcm["n_frames"] <= 0 or pcm["non_zero_frames"] <= 0:
-            base["status"] = STANDBY_UNSUPPORTED_RATE
-            base["detail"] = "empty or all-zero PCM capture"
+            base["detail"] = wav_err
             return base
 
         if active_mode and stimulus_waveform == "fmcw":
