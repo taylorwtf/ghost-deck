@@ -78,7 +78,12 @@ def evaluate_gate_1(out_dir: Path) -> Dict[str, Any]:
         }
 
     overall_status = probe.get("overall_status")
-    if overall_status == "STANDBY":
+    raw_checks = probe.get("checks")
+    checks = raw_checks if isinstance(raw_checks, dict) else {}
+    raw_perm = checks.get("dev_bus_usb_permissions")
+    perm = raw_perm if isinstance(raw_perm, dict) else {}
+
+    if overall_status == "STANDBY" and perm.get("status") != "FAIL":
         return {
             "gate": 1,
             "name": "rtl_test_60s_stability",
@@ -86,14 +91,10 @@ def evaluate_gate_1(out_dir: Path) -> Dict[str, Any]:
             "reason": "latest probe ran in STANDBY (no RTL2832U dongle attached)",
         }
 
-    raw_checks = probe.get("checks")
-    checks = raw_checks if isinstance(raw_checks, dict) else {}
     raw_rtl = checks.get("rtl_test")
     rtl = raw_rtl if isinstance(raw_rtl, dict) else {}
     raw_vbus = checks.get("otg_vbus")
     vbus = raw_vbus if isinstance(raw_vbus, dict) else {}
-    raw_perm = checks.get("dev_bus_usb_permissions")
-    perm = raw_perm if isinstance(raw_perm, dict) else {}
     rss_budget = checks.get("rss_budget")
     usb_reset = bool(vbus.get("usb_reset_detected"))
 
