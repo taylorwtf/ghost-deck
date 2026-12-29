@@ -27,6 +27,11 @@ import time
 import wave
 
 try:
+    from deck.lab.gates import (
+        as_finite_number,
+        as_positive_int,
+        is_strict_true,
+    )
     from deck.lab.runtime import (
         LabInstanceLock,
         lab_runtime_path,
@@ -36,6 +41,11 @@ except ImportError:  # pragma: no cover - direct script execution inside chroot
     _lab_dir = os.path.dirname(os.path.abspath(__file__))
     if _lab_dir not in sys.path:
         sys.path.insert(0, _lab_dir)
+    from gates import (  # type: ignore
+        as_finite_number,
+        as_positive_int,
+        is_strict_true,
+    )
     from runtime import (  # type: ignore
         LabInstanceLock,
         lab_runtime_path,
@@ -566,13 +576,7 @@ def _median(values):
 
 def _finite_float(value):
     """Return float(value) if value is a finite real number (excluding bool), else None."""
-    if value is None or isinstance(value, bool):
-        return None
-    try:
-        val = float(value)
-    except (TypeError, ValueError):
-        return None
-    return val if math.isfinite(val) else None
+    return as_finite_number(value)
 
 
 def compute_adjacent_noise_floor(
@@ -1699,23 +1703,29 @@ def _probe_capture_format_matches(probe):
     rate_val = probe.get("rate_hz")
     captured_rate = probe.get("captured_sample_rate_hz")
     if captured_rate is not None:
-        if rate_val is None:
+        parsed_rate = as_positive_int(rate_val)
+        parsed_captured_rate = as_positive_int(captured_rate)
+        if (
+            parsed_rate is None
+            or parsed_captured_rate is None
+            or parsed_captured_rate != parsed_rate
+        ):
             return False
-        try:
-            if int(captured_rate) != int(rate_val):
-                return False
-        except (TypeError, ValueError):
-            return False
+    elif rate_val is not None and as_positive_int(rate_val) is None:
+        return False
     channels_val = probe.get("channels")
     captured_channels = probe.get("captured_channels")
     if captured_channels is not None:
-        if channels_val is None:
+        parsed_channels = as_positive_int(channels_val)
+        parsed_captured_channels = as_positive_int(captured_channels)
+        if (
+            parsed_channels is None
+            or parsed_captured_channels is None
+            or parsed_captured_channels != parsed_channels
+        ):
             return False
-        try:
-            if int(captured_channels) != int(channels_val):
-                return False
-        except (TypeError, ValueError):
-            return False
+    elif channels_val is not None and as_positive_int(channels_val) is None:
+        return False
     return True
 
 
@@ -1726,25 +1736,28 @@ def evaluate_graduation_gates(probes, active_probe=None, min_snr_db=10.0):
         all_runs.append(active_probe)
 
     gate1_pass = any(
-        p.get("status") == "OK"
+        isinstance(p, dict)
+        and p.get("status") == "OK"
         and _probe_capture_format_matches(p)
-        and (
-            int(p["captured_sample_rate_hz"])
+        and as_positive_int(
+            p["captured_sample_rate_hz"]
             if p.get("captured_sample_rate_hz") is not None
             else p.get("rate_hz")
         )
         in (48000, 96000)
-        and p.get("clean_sigint_exit") is True
-        and (p.get("non_zero_frames") or 0) > 0
+        and is_strict_true(p.get("clean_sigint_exit"))
+        and as_positive_int(p.get("non_zero_frames")) is not None
         for p in all_runs
     )
 
     min_snr_val = _finite_float(min_snr_db)
     gate2_pass = False
     for p in all_runs if min_snr_val is not None else ():
-        if p.get("status") != "OK":
+        if not isinstance(p, dict) or p.get("status") != "OK":
             continue
         if not _probe_capture_format_matches(p):
+            continue
+        if "non_zero_frames" in p and as_positive_int(p.get("non_zero_frames")) is None:
             continue
         spec = p.get("spectrum")
         if not isinstance(spec, dict) or not spec:
@@ -1752,7 +1765,7 @@ def evaluate_graduation_gates(probes, active_probe=None, min_snr_db=10.0):
         analysis_mode = spec.get("analysis_mode")
         if analysis_mode == ANALYSIS_MODE_FMCW_DECHIRP:
             chirp_synced = spec.get("chirp_synced")
-            if chirp_synced is not None and chirp_synced is not True:
+            if chirp_synced is not None and not is_strict_true(chirp_synced):
                 continue
             sync_peak_ratio = spec.get("sync_peak_ratio")
             if sync_peak_ratio is not None:
@@ -1762,7 +1775,7 @@ def evaluate_graduation_gates(probes, active_probe=None, min_snr_db=10.0):
                     or sync_ratio_val < FMCW_MIN_SYNC_PEAK_RATIO
                 ):
                     continue
-            elif chirp_synced is not True:
+            elif not is_strict_true(chirp_synced):
                 continue
             sweeps_val = _finite_float(spec.get("sweeps_analyzed"))
             beat_snr_val = _finite_float(spec.get("beat_snr_db"))
@@ -1778,7 +1791,8 @@ def evaluate_graduation_gates(probes, active_probe=None, min_snr_db=10.0):
                 gate2_pass = True
                 break
         else:
-            if spec.get("doppler_resolved") is False:
+            doppler_resolved = spec.get("doppler_resolved")
+            if doppler_resolved is not None and not is_strict_true(doppler_resolved):
                 continue
             doppler_band = spec.get("doppler_band_hz")
             if (

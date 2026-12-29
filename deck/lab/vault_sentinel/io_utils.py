@@ -27,6 +27,7 @@ try:
         RotatingJsonlWriter,
         acquire_exclusive_lock,
         append_jsonl as _runtime_append_jsonl,
+        append_regular_bytes as _runtime_append_regular_bytes,
         is_lock_held,
         is_opt_in_enabled as _runtime_is_opt_in_enabled,
         load_json_opt,
@@ -47,6 +48,7 @@ except ImportError:  # pragma: no cover - direct script execution inside chroot
         RotatingJsonlWriter,
         acquire_exclusive_lock,
         append_jsonl as _runtime_append_jsonl,
+        append_regular_bytes as _runtime_append_regular_bytes,
         is_lock_held,
         is_opt_in_enabled as _runtime_is_opt_in_enabled,
         load_json_opt,
@@ -101,23 +103,37 @@ def write_json_atomic(
 
 
 def open_regular_readonly(path: Union[str, Path]) -> IO[str]:
-    """Open ``path`` for UTF-8 reading with ``O_NOFOLLOW`` and ``S_ISREG`` checks.
+    """Open ``path`` for UTF-8 reading with ``O_NOFOLLOW``, ``O_NONBLOCK``, and ``S_ISREG`` checks.
 
     Raises ``OSError(errno.ELOOP, ...)`` for symlinks, ``FileNotFoundError`` if
-    missing, and ``OSError(errno.EINVAL, ...)`` if the descriptor is not a
-    regular file.
+    missing, and ``OSError(errno.EINVAL, ...)`` if the target or opened
+    descriptor is not a regular file.
     """
-    target = Path(path)
-    if target.is_symlink():
-        raise OSError(errno.ELOOP, "refusing symlink file", str(target))
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(str(target), flags)
+    target_str = os.fspath(path)
+    pre_st = os.lstat(target_str)
+    if stat.S_ISLNK(pre_st.st_mode):
+        raise OSError(errno.ELOOP, "refusing symlink file", target_str)
+    if not stat.S_ISREG(pre_st.st_mode):
+        raise OSError(errno.EINVAL, "not a regular file", target_str)
+
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
+    try:
+        fd = os.open(target_str, flags)
+    except OSError as exc:
+        if exc.errno in (errno.EISDIR, errno.ENXIO):
+            raise OSError(errno.EINVAL, "not a regular file", target_str) from exc
+        raise
+
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
-            raise OSError(errno.EINVAL, "not a regular file", str(target))
+            raise OSError(errno.EINVAL, "not a regular file", target_str)
         return os.fdopen(fd, "r", encoding="utf-8")
-    except Exception:
+    except BaseException:
         try:
             os.close(fd)
         except OSError:
@@ -130,27 +146,52 @@ def write_jsonl_durable_new(
     record: Dict[str, Any],
     mode: int = 0o644,
 ) -> int:
-    """Create/replace ``path`` with a single compact JSONL row and fsync it (refusing symlinks)."""
+    """Create/replace ``path`` with a single compact JSONL row and fsync it (refusing symlinks and special files)."""
     target = Path(path)
+    target_str = os.fspath(target)
+    if os.path.islink(target_str):
+        raise OSError(errno.ELOOP, "refusing symlink target", target_str)
+
+    try:
+        pre_st = os.lstat(target_str)
+    except FileNotFoundError:
+        pre_st = None
+
+    if pre_st is not None:
+        if stat.S_ISLNK(pre_st.st_mode):
+            raise OSError(errno.ELOOP, "refusing symlink target", target_str)
+        if not stat.S_ISREG(pre_st.st_mode):
+            raise OSError(errno.EINVAL, "not a regular file", target_str)
+
     target.parent.mkdir(parents=True, exist_ok=True)
-    if target.is_symlink():
-        raise OSError(errno.ELOOP, "refusing symlink target", str(target))
     line = json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n"
     encoded = line.encode("utf-8")
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(str(target), flags, mode)
+    flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_TRUNC
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
+    try:
+        fd = os.open(target_str, flags, mode)
+    except OSError as exc:
+        if exc.errno in (errno.EISDIR, errno.ENXIO):
+            raise OSError(errno.EINVAL, "not a regular file", target_str) from exc
+        raise
+
     fd_owned = True
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
-            raise OSError(errno.EINVAL, "not a regular file", str(target))
+            raise OSError(errno.EINVAL, "not a regular file", target_str)
         fh = os.fdopen(fd, "wb")
         fd_owned = False
         with fh:
             fh.write(encoded)
             fh.flush()
             os.fsync(fh.fileno())
-    except Exception:
+    except BaseException:
         if fd_owned:
             try:
                 os.close(fd)
@@ -165,33 +206,15 @@ def append_jsonl_durable(
     record: Dict[str, Any],
 ) -> int:
     """Append a single compact JSON record without rotation, flushing and fsyncing per row."""
-    target = Path(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    if target.is_symlink():
-        raise OSError(errno.ELOOP, "refusing symlink target", str(target))
     line = json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n"
     encoded = line.encode("utf-8")
-    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(str(target), flags, 0o644)
-    fd_owned = True
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise OSError(errno.EINVAL, "not a regular file", str(target))
-        fh = os.fdopen(fd, "ab")
-        fd_owned = False
-        with fh:
-            fh.write(encoded)
-            fh.flush()
-            os.fsync(fh.fileno())
-    except Exception:
-        if fd_owned:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-        raise
-    return len(encoded)
+    return _runtime_append_regular_bytes(
+        path,
+        encoded,
+        mode=0o644,
+        fsync=True,
+        create_parent=True,
+    )
 
 
 def append_jsonl(
@@ -226,30 +249,41 @@ def append_bounded_jsonl(
     Returns a list of deleted rotated filenames (if any).
     """
     target = Path(path)
+    target_str = os.fspath(target)
+    if os.path.islink(target_str):
+        raise OSError(errno.ELOOP, "refusing symlink target", target_str)
+
+    cur_size = 0
+    try:
+        st = os.lstat(target_str)
+    except FileNotFoundError:
+        st = None
+
+    if st is not None:
+        if stat.S_ISLNK(st.st_mode):
+            raise OSError(errno.ELOOP, "refusing symlink target", target_str)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, "not a regular file", target_str)
+        cur_size = st.st_size
+
     target.parent.mkdir(parents=True, exist_ok=True)
     line = json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n"
-    line_bytes = len(line.encode("utf-8"))
+    encoded = line.encode("utf-8")
+    line_bytes = len(encoded)
 
-    if max_file_bytes > 0 and target.is_file():
+    if max_file_bytes > 0 and cur_size > 0 and (cur_size + line_bytes) > max_file_bytes:
+        stamp = int(time.time() * 1000)
+        rotated = target.parent / f"{target.name}.{stamp}.rot"
+        seq = 0
+        while rotated.exists() or rotated.is_symlink():
+            seq += 1
+            rotated = target.parent / f"{target.name}.{stamp}_{seq}.rot"
         try:
-            cur_size = target.stat().st_size
+            os.replace(target_str, str(rotated))
         except OSError:
-            cur_size = 0
-        if cur_size > 0 and (cur_size + line_bytes) > max_file_bytes:
-            stamp = int(time.time() * 1000)
-            rotated = target.parent / f"{target.name}.{stamp}.rot"
-            seq = 0
-            while rotated.exists():
-                seq += 1
-                rotated = target.parent / f"{target.name}.{stamp}_{seq}.rot"
-            try:
-                os.replace(str(target), str(rotated))
-            except OSError:
-                pass
+            pass
 
-    with open(target, "a", encoding="utf-8") as fh:
-        fh.write(line)
-        fh.flush()
+    _runtime_append_regular_bytes(target_str, encoded, create_parent=False)
 
     return enforce_out_cap(
         target.parent, max_bytes=max_dir_bytes, keep_file=target.name
@@ -273,13 +307,13 @@ def enforce_out_cap(
     candidates: List[Tuple[float, int, Path]] = []
     total_bytes = 0
     for entry in root.iterdir():
-        if not entry.is_file() or entry.is_symlink():
-            continue
         if is_protected_out_file(entry.name):
             continue
         try:
-            st = entry.stat()
+            st = os.lstat(entry)
         except OSError:
+            continue
+        if not stat.S_ISREG(st.st_mode):
             continue
         total_bytes += st.st_size
         # Prefer pruning rotated files before active keep_file
@@ -296,12 +330,29 @@ def enforce_out_cap(
             break
         if keep_file and path.name == keep_file:
             # Truncate active file only if even after pruning all rotated files we exceed cap
+            trunc_flags = (
+                os.O_WRONLY
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_NONBLOCK", 0)
+            )
             try:
-                os.truncate(str(path), 0)
+                fd = os.open(os.fspath(path), trunc_flags)
+            except OSError:
+                continue
+            try:
+                fd_st = os.fstat(fd)
+                if not stat.S_ISREG(fd_st.st_mode):
+                    continue
+                os.ftruncate(fd, 0)
                 total_bytes -= size
                 removed.append(f"{path.name}:truncated")
             except OSError:
                 pass
+            finally:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
             continue
         try:
             path.unlink()
