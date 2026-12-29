@@ -38,6 +38,9 @@ try:
     from deck.lab.runtime import (
         DEFAULT_JSONL_BACKUPS,
         DEFAULT_MAX_JSONL_BYTES,
+        EVENT_LOG_DEGRADED,
+        EVENT_LOG_OK,
+        JsonlAppendResult,
         LabInstanceLock,
         RotatingJsonlWriter,
         STANDBY_LOCK_CONTENDED,
@@ -54,6 +57,9 @@ except ImportError:  # pragma: no cover - direct script execution inside chroot
     from runtime import (  # type: ignore
         DEFAULT_JSONL_BACKUPS,
         DEFAULT_MAX_JSONL_BYTES,
+        EVENT_LOG_DEGRADED,
+        EVENT_LOG_OK,
+        JsonlAppendResult,
         LabInstanceLock,
         RotatingJsonlWriter,
         STANDBY_LOCK_CONTENDED,
@@ -2136,6 +2142,30 @@ class RfRoomMapDaemon:
         self._wall_time = wall_time_fn
         self._sleep = sleep_fn
         self._stop = False
+        self._event_log_status: str = EVENT_LOG_OK
+        self._event_log_error: Optional[str] = None
+        self._event_log_errno: Optional[int] = None
+        self._event_log_dropped: int = 0
+
+    def _record_event_log_result(self, append_res: JsonlAppendResult) -> None:
+        if append_res.ok:
+            self._event_log_status = EVENT_LOG_OK
+            self._event_log_error = None
+            self._event_log_errno = None
+        else:
+            self._event_log_status = EVENT_LOG_DEGRADED
+            self._event_log_error = append_res.reason
+            self._event_log_errno = append_res.errno
+            self._event_log_dropped += 1
+
+    def _event_log_health(self) -> Dict[str, Any]:
+        return {
+            "status": self._event_log_status,
+            "reason": self._event_log_error or EVENT_LOG_OK,
+            "errno": self._event_log_errno,
+            "dropped_count": self._event_log_dropped,
+            "path": self.events_writer.path,
+        }
 
     def request_stop(self) -> None:
         self._stop = True
@@ -2231,8 +2261,7 @@ class RfRoomMapDaemon:
             snapshot["reason"] = motion_reason
         snapshot["phy_status"] = phy_status
 
-        write_json_atomic(self.state_path, snapshot)
-        self.events_writer.append(
+        append_res = self.events_writer.try_append(
             {
                 "event": "room_map_snapshot",
                 "ts": snapshot["ts"],
@@ -2248,6 +2277,9 @@ class RfRoomMapDaemon:
                 "bssid_count": snapshot["bssid_count"],
             }
         )
+        self._record_event_log_result(append_res)
+        snapshot["event_log"] = self._event_log_health()
+        write_json_atomic(self.state_path, snapshot)
         return snapshot
 
     def run(
