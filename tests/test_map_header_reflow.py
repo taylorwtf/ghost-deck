@@ -242,6 +242,17 @@ class TestMapHeaderReflowStaticGuards(unittest.TestCase):
         self.assertIsNotNone(m720, "Expected @media (max-width:720px) block")
         block_720 = m720.group(1)
 
+        m_tablet_sheet = re.search(
+            r"@media\s*\(max-width:1100px\)\s*,\s*\(max-height:700px\)\{(.*?)\n\}",
+            css,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(
+            m_tablet_sheet,
+            "Expected @media (max-width:1100px), (max-height:700px) block",
+        )
+        block_tablet_sheet = m_tablet_sheet.group(1)
+
         patterns = {
             "bar": r"\.amap \.bar\{[^}]*\}",
             "bar_fill": r"\.amap \.bar \.fill\{[^}]*\}",
@@ -262,9 +273,16 @@ class TestMapHeaderReflowStaticGuards(unittest.TestCase):
             self.assertIsNotNone(match, f"Expected CSS rule for {name}: {pat}")
             rules[name] = match.group(0)
 
-        sheet_720 = re.search(r"\.amap #sheet\{[^}]*\}", block_720, re.DOTALL)
-        self.assertIsNotNone(sheet_720, "Expected .amap #sheet rule in @media (max-width:720px)")
-        rules["sheet_720"] = sheet_720.group(0)
+        sheet_tablet = re.search(r"\.amap #sheet\{[^}]*\}", block_tablet_sheet, re.DOTALL)
+        self.assertIsNotNone(
+            sheet_tablet,
+            "Expected .amap #sheet rule in @media (max-width:1100px), (max-height:700px)",
+        )
+        rules["sheet_tablet"] = sheet_tablet.group(0)
+        self.assertIsNone(
+            re.search(r"\.amap #sheet\{[^}]*\}", block_720, re.DOTALL),
+            "Duplicate .amap #sheet rule should be removed from @media (max-width:720px)",
+        )
 
         # Chrome 56: no gap, grid, inset, min(), max(), or clamp() in sheet/bar/chip rules
         for name, rule in rules.items():
@@ -320,10 +338,10 @@ class TestMapHeaderReflowStaticGuards(unittest.TestCase):
         self.assertIn("flex:0 0 auto", rules["achip_stop"])
         self.assertIn("min-width:4rem", rules["achip_stop"])
 
-        # Mobile #sheet viewport anchoring while keeping desktop absolute
+        # Tablet & short-height #sheet viewport anchoring while keeping desktop absolute
         self.assertIn("position:absolute", rules["sheet_base"])
         for prop in ("position:fixed", "left:0", "right:0", "bottom:0", "max-height:calc(100vh - 16px)", "z-index:15", "touch-action:pan-y"):
-            self.assertIn(prop, rules["sheet_720"])
+            self.assertIn(prop, rules["sheet_tablet"])
 
         # openLightSheet slider bars use rem min-heights >= 44px at 16px root and rem .pct font-size
         self.assertIn('id="barK" style="min-height:2.875rem', js)
@@ -1230,6 +1248,97 @@ class TestMapHeaderReflowBrowser(unittest.TestCase):
                                     width * 0.5 + 1.0,
                                     f"Mobile #toast unexpectedly capped at 50% of viewport width: {m}",
                                 )
+
+                self.assertEqual(console_errors, [])
+                self.assertEqual(page_errors, [])
+            finally:
+                context.close()
+
+    def test_sheet_viewport_anchoring_on_tablet_and_short_screens(self):
+        tol = 1.0
+        viewports = (
+            (960, 600),
+            (640, 480),
+            (1280, 800),
+        )
+        for width, height in viewports:
+            context, page, console_errors, page_errors = self._open_map(width, height)
+            try:
+                page.evaluate(
+                    """() => {
+                        const st = document.createElement('style');
+                        st.textContent = '.amap, .amap * { transition: none !important; }';
+                        document.head.appendChild(st);
+                        const ent = window.amap.core.states['light.living_room_lr1'];
+                        if (ent && ent.attributes) {
+                            ent.attributes.supported_color_modes = ['color_temp', 'hs'];
+                            ent.attributes.color_temp_kelvin = 3200;
+                            ent.attributes.hs_color = [35, 65];
+                        }
+                    }"""
+                )
+                for scale_label, root_px in (("100%", "16px"), ("200%", "32px")):
+                    with self.subTest(viewport=f"{width}x{height}", scale=scale_label):
+                        page.evaluate("(sz) => { document.documentElement.style.fontSize = sz; }", root_px)
+                        page.wait_for_timeout(40)
+                        page.evaluate("() => { window.amap.core.openLightSheet('light.living_room_lr1'); }")
+                        page.wait_for_selector("#sheet.show #barB", timeout=5000)
+
+                        m = page.evaluate(
+                            """() => {
+                                const sheet = document.getElementById('sheet');
+                                const toast = document.getElementById('toast');
+                                const header = document.querySelector('.amap header');
+                                const stage = document.getElementById('stage');
+                                const scs = getComputedStyle(sheet);
+                                const tcs = getComputedStyle(toast);
+                                const hcs = getComputedStyle(header);
+                                const sr = sheet.getBoundingClientRect();
+                                const stg = stage.getBoundingClientRect();
+                                return {
+                                    vw: window.innerWidth,
+                                    vh: window.innerHeight,
+                                    position: scs.position,
+                                    zIndex: parseInt(scs.zIndex || '0', 10),
+                                    touchAction: scs.touchAction,
+                                    toastZ: parseInt(tcs.zIndex || '0', 10),
+                                    headerZ: parseInt(hcs.zIndex || '0', 10),
+                                    clientHeight: sheet.clientHeight,
+                                    scrollHeight: sheet.scrollHeight,
+                                    sheetTop: sr.top,
+                                    sheetBottom: sr.bottom,
+                                    sheetLeft: sr.left,
+                                    sheetRight: sr.right,
+                                    stageHeight: stg.height,
+                                };
+                            }"""
+                        )
+
+                        self.assertEqual(m["toastZ"], 20, f"Expected #toast z-index:20: {m}")
+                        self.assertLess(m["zIndex"], m["toastZ"], f"#toast must stack above #sheet: {m}")
+                        self.assertGreater(m["zIndex"], m["headerZ"], f"#sheet must stack above header: {m}")
+                        self.assertLessEqual(m["sheetBottom"], height + tol, f"#sheet overflowed bottom: {m}")
+
+                        if width <= 1100 or height <= 700:
+                            self.assertEqual(m["position"], "fixed", f"Expected fixed #sheet on {width}x{height} @ {scale_label}: {m}")
+                            self.assertEqual(m["zIndex"], 15, f"Expected z-index:15 on {width}x{height} @ {scale_label}: {m}")
+                            self.assertEqual(m["touchAction"], "pan-y", f"Expected touch-action:pan-y on {width}x{height} @ {scale_label}: {m}")
+                            self.assertGreaterEqual(m["sheetTop"], 16.0 - tol, f"#sheet violated 16px top gap on {width}x{height} @ {scale_label}: {m}")
+                            if width == 960 and height == 600:
+                                if scale_label == "200%":
+                                    self.assertGreaterEqual(
+                                        m["clientHeight"],
+                                        550,
+                                        f"#sheet trapped below 550px at 960x600 @ 200%: {m}",
+                                    )
+                                else:
+                                    self.assertLessEqual(
+                                        m["scrollHeight"],
+                                        m["clientHeight"] + tol,
+                                        f"#sheet clipped vertically at 960x600 @ 100%: {m}",
+                                    )
+                        else:
+                            self.assertEqual(m["position"], "absolute", f"Expected desktop absolute #sheet on {width}x{height} @ {scale_label}: {m}")
 
                 self.assertEqual(console_errors, [])
                 self.assertEqual(page_errors, [])

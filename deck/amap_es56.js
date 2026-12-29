@@ -511,6 +511,9 @@ const STYLE = `
  .amap aside{display:none}
  .amap.edit aside{display:flex;width:17.5rem;flex:0 0 17.5rem;max-width:42%}
 }
+@media (max-width:1100px), (max-height:700px){
+ .amap #sheet{position:fixed;left:0;right:0;bottom:0;max-height:calc(100vh - 16px);z-index:15;touch-action:pan-y}
+}
 @media (max-width:720px){
  .amap{overflow-y:auto;overflow-x:hidden;touch-action:pan-y}
  .amap header{padding:6px 10px}
@@ -527,7 +530,6 @@ const STYLE = `
  .amap button.scene,.amap .hermes{font-size:0.71875rem;letter-spacing:.1em}
  .amap main{flex:1 0 auto;min-height:260px}
  .amap #stage{min-height:260px}
- .amap #sheet{position:fixed;left:0;right:0;bottom:0;max-height:calc(100vh - 16px);z-index:15;touch-action:pan-y}
  .amap.edit main{flex-direction:column}
  .amap.edit #stage{flex:1 0 260px;min-height:260px}
  .amap.edit aside{display:flex;width:100%;max-width:100%;flex:0 1 auto;max-height:55vh;border-left:0;border-top:1px solid ${P.line};min-height:0}
