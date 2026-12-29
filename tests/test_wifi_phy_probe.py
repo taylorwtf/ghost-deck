@@ -222,6 +222,24 @@ class TestWifiPhyProbeParsers(unittest.TestCase):
         self.assertFalse(wifi_phy_probe.is_valid_dbm(True))
         self.assertFalse(wifi_phy_probe.is_valid_dbm(False))
 
+    def test_sqlite_int64_bounds(self):
+        min_i64 = -(1 << 63)
+        max_i64 = (1 << 63) - 1
+        self.assertEqual(wifi_phy_probe._SQLITE_INT64_MIN, min_i64)
+        self.assertEqual(wifi_phy_probe._SQLITE_INT64_MAX, max_i64)
+
+        self.assertIsNone(wifi_phy_probe._sqlite_int64(min_i64 - 1))
+        self.assertEqual(wifi_phy_probe._sqlite_int64(min_i64), min_i64)
+        self.assertEqual(wifi_phy_probe._sqlite_int64(0), 0)
+        self.assertEqual(wifi_phy_probe._sqlite_int64(max_i64), max_i64)
+        self.assertIsNone(wifi_phy_probe._sqlite_int64(max_i64 + 1))
+        self.assertIsNone(wifi_phy_probe._sqlite_int64((1 << 64) - 1))
+        self.assertIsNone(wifi_phy_probe._sqlite_int64(True))
+        self.assertIsNone(wifi_phy_probe._sqlite_int64(False))
+        self.assertIsNone(wifi_phy_probe._sqlite_int64(None))
+        self.assertIsNone(wifi_phy_probe._sqlite_int64("123"))
+        self.assertIsNone(wifi_phy_probe._sqlite_int64(1.5))
+
     def test_parse_bss_beacon_ie_fallback_and_tlv_merge(self):
         vht_80 = _make_tlv(192, bytes([1, 42, 0, 0, 0]))
         ht_40 = _make_tlv(61, bytes([36, 0x04]) + bytes(20))
@@ -923,6 +941,152 @@ class TestWifiPhyProbeRuntime(unittest.TestCase):
                 conn.close()
             with open(jsonl_path, "r", encoding="utf-8") as fh:
                 self.assertEqual(len(fh.readlines()), 1)
+        finally:
+            server.stop()
+
+    def test_probe_once_and_main_guard_uint64_tsf_and_out_of_range_sqlite_ints(self):
+        sock_path = os.path.join(self.tmpdir, "tsf_overflow_wlan0")
+        db_path = os.path.join(self.tmpdir, "tsf_overflow.db")
+        jsonl_path = os.path.join(self.tmpdir, "tsf_overflow.jsonl")
+        lock_path = os.path.join(self.tmpdir, "tsf_overflow.lock")
+
+        max_i64 = (1 << 63) - 1  # 9223372036854775807
+        high_bit_tsf = 1 << 63  # 9223372036854775808
+        max_u64 = (1 << 64) - 1  # 18446744073709551615 (0xffffffffffffffff)
+        underflow_i64 = -(1 << 63) - 1
+
+        vht_80 = _make_tlv(192, bytes([1, 42, 0, 0, 0]))
+        ext_cap = _make_tlv(127, bytes(8) + bytes([0x40]))
+        ie_hex = (vht_80 + ext_cap).hex()
+
+        bssid_ok = "aa:bb:cc:dd:ee:01"
+        bssid_high = "aa:bb:cc:dd:ee:02"
+        bssid_hex = "aa:bb:cc:dd:ee:03"
+        bssid_corrupt = "aa:bb:cc:dd:ee:04"
+
+        responses = {
+            "SIGNAL_POLL": (
+                f"RSSI=-51\n"
+                f"NOISE={underflow_i64}\n"
+                f"SNR={high_bit_tsf}\n"
+                f"FREQUENCY=5180\n"
+                f"LINKSPEED={max_u64}\n"
+            ),
+            "SCAN_RESULTS": (
+                "bssid / frequency / signal level / flags / ssid\n"
+                f"{bssid_ok}\t5180\t-52\t[WPA2-PSK-CCMP][ESS]\tMaxSignedAP\n"
+                f"{bssid_high}\t5180\t-55\t[WPA2-PSK-CCMP][ESS]\tHighBitAP\n"
+                f"{bssid_hex}\t5200\t-60\t[WPA2-PSK-CCMP][ESS]\tMaxUint64AP\n"
+                f"{bssid_corrupt}\t5220\t-65\t[WPA2-PSK-CCMP][ESS]\tCorruptColsAP\n"
+            ),
+            f"BSS {bssid_ok}": (
+                f"bssid={bssid_ok}\nfreq=5180\nlevel=-52\nnoise=-92\nsnr=40\nage=1\n"
+                f"tsf={max_i64}\nie={ie_hex}\nssid=MaxSignedAP\n"
+            ),
+            f"BSS {bssid_high}": (
+                f"bssid={bssid_high}\nfreq=5180\nlevel=-55\nnoise=-93\nsnr=38\nage=2\n"
+                f"tsf={high_bit_tsf}\nie={ie_hex}\nssid=HighBitAP\n"
+            ),
+            f"BSS {bssid_hex}": (
+                f"bssid={bssid_hex}\nfreq=5200\nlevel=-60\nnoise=-95\nsnr=35\nage=3\n"
+                f"tsf=0xffffffffffffffff\nie={ie_hex}\nssid=MaxUint64AP\n"
+            ),
+            f"BSS {bssid_corrupt}": (
+                f"bssid={bssid_corrupt}\nfreq={high_bit_tsf}\nlevel=-65\nnoise=-94\n"
+                f"snr={underflow_i64}\nage={max_u64}\ntsf=0xffffffffffffffff\nssid=CorruptColsAP\n"
+            ),
+        }
+
+        server = _FakeWpaServer(sock_path, responses)
+        server.start()
+        conn = wifi_phy_probe.init_lab_db(db_path)
+        try:
+            cycle = wifi_phy_probe.probe_once(
+                sock_path=sock_path,
+                db_conn=conn,
+                jsonl_path=jsonl_path,
+                timeout=1.0,
+            )
+            self.assertEqual(cycle["status"], "LIVE")
+            self.assertEqual(cycle["bss_count"], 4)
+            self.assertEqual(cycle["unverified_prima_fields"]["tsf"], "OBSERVED")
+
+            # Exact unsigned 64-bit TSF values preserved in memory (cycle["bss"]).
+            by_bssid = {r["bssid"]: r for r in cycle["bss"]}
+            self.assertEqual(by_bssid[bssid_ok]["tsf"], max_i64)
+            self.assertEqual(by_bssid[bssid_high]["tsf"], high_bit_tsf)
+            self.assertEqual(by_bssid[bssid_hex]["tsf"], max_u64)
+            self.assertEqual(by_bssid[bssid_corrupt]["tsf"], max_u64)
+
+            # Exact values preserved in JSONL.
+            with open(jsonl_path, "r", encoding="utf-8") as fh:
+                jsonl_cycle = json.loads(fh.readline())
+            jsonl_by_bssid = {r["bssid"]: r for r in jsonl_cycle["bss"]}
+            self.assertEqual(jsonl_by_bssid[bssid_ok]["tsf"], max_i64)
+            self.assertEqual(jsonl_by_bssid[bssid_high]["tsf"], high_bit_tsf)
+            self.assertEqual(jsonl_by_bssid[bssid_hex]["tsf"], max_u64)
+            self.assertEqual(jsonl_cycle["signal_poll"]["linkspeed"], max_u64)
+
+            # SQLite committed all rows; in-range ints kept, out-of-range mapped to NULL.
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM probe_cycles").fetchone()[0], 1)
+            sig_row = conn.execute(
+                "SELECT rssi, noise, snr, freq, linkspeed FROM signal_poll"
+            ).fetchone()
+            self.assertEqual(sig_row, (-51, None, None, 5180, None))
+
+            bss_rows = {
+                row[0]: row[1:]
+                for row in conn.execute(
+                    "SELECT bssid, freq, rssi, noise, snr, age, tsf, width, ftm_responder "
+                    "FROM bss_phy"
+                ).fetchall()
+            }
+            self.assertEqual(len(bss_rows), 4)
+            self.assertEqual(bss_rows[bssid_ok], (5180, -52, -92, 40, 1, max_i64, "80 MHz", 1))
+            self.assertEqual(bss_rows[bssid_high], (5180, -55, -93, 38, 2, None, "80 MHz", 1))
+            self.assertEqual(bss_rows[bssid_hex], (5200, -60, -95, 35, 3, None, "80 MHz", 1))
+            self.assertEqual(bss_rows[bssid_corrupt], (None, -65, -94, None, None, None, None, None))
+        finally:
+            conn.close()
+
+        # End-to-end via main(["--once", ...]) with only high-bit TSF APs.
+        main_db = os.path.join(self.tmpdir, "main_tsf.db")
+        main_jsonl = os.path.join(self.tmpdir, "main_tsf.jsonl")
+        try:
+            rc = wifi_phy_probe.main(
+                [
+                    "--sock",
+                    sock_path,
+                    "--db",
+                    main_db,
+                    "--lockfile",
+                    lock_path,
+                    "--jsonl",
+                    main_jsonl,
+                    "--timeout",
+                    "1.0",
+                    "--once",
+                ]
+            )
+            self.assertEqual(rc, 0)
+            mconn = wifi_phy_probe.init_lab_db(main_db)
+            try:
+                self.assertEqual(mconn.execute("SELECT COUNT(*) FROM probe_cycles").fetchone()[0], 1)
+                self.assertEqual(mconn.execute("SELECT COUNT(*) FROM signal_poll").fetchone()[0], 1)
+                self.assertEqual(mconn.execute("SELECT COUNT(*) FROM bss_phy").fetchone()[0], 4)
+                tsf_map = dict(mconn.execute("SELECT bssid, tsf FROM bss_phy").fetchall())
+                self.assertEqual(tsf_map[bssid_ok], max_i64)
+                self.assertIsNone(tsf_map[bssid_high])
+                self.assertIsNone(tsf_map[bssid_hex])
+            finally:
+                mconn.close()
+            with open(main_jsonl, "r", encoding="utf-8") as fh:
+                lines = fh.readlines()
+            self.assertEqual(len(lines), 1)
+            main_record = json.loads(lines[0])
+            main_by_bssid = {r["bssid"]: r for r in main_record["bss"]}
+            self.assertEqual(main_by_bssid[bssid_high]["tsf"], high_bit_tsf)
+            self.assertEqual(main_by_bssid[bssid_hex]["tsf"], max_u64)
         finally:
             server.stop()
 

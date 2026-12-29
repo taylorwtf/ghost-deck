@@ -103,6 +103,17 @@ def _safe_int(val):
         return None
 
 
+_SQLITE_INT64_MIN = -(1 << 63)
+_SQLITE_INT64_MAX = (1 << 63) - 1
+
+
+def _sqlite_int64(val):
+    """Return val if it is an int (not bool) within signed 64-bit SQLite bounds, else None."""
+    if isinstance(val, int) and not isinstance(val, bool) and _SQLITE_INT64_MIN <= val <= _SQLITE_INT64_MAX:
+        return val
+    return None
+
+
 def is_valid_dbm(val):
     """Return True if val is a physically plausible Wi-Fi dBm reading in [-120, -1]."""
     return isinstance(val, int) and not isinstance(val, bool) and -120 <= val <= -1
@@ -684,11 +695,11 @@ def probe_once(
                 (
                     ts,
                     signal_data["status"],
-                    signal_data["rssi"],
-                    signal_data["noise"],
-                    signal_data["snr"],
-                    signal_data["freq"],
-                    signal_data["linkspeed"],
+                    _sqlite_int64(signal_data["rssi"]),
+                    _sqlite_int64(signal_data["noise"]),
+                    _sqlite_int64(signal_data["snr"]),
+                    _sqlite_int64(signal_data["freq"]),
+                    _sqlite_int64(signal_data["linkspeed"]),
                     signal_data["width"],
                     json.dumps(signal_data["raw"]),
                 ),
@@ -702,12 +713,12 @@ def probe_once(
                         ts,
                         rec["bssid"],
                         rec["ssid"],
-                        rec["freq"],
-                        rec["rssi"],
-                        rec["noise"],
-                        rec["snr"],
-                        rec["age"],
-                        rec["tsf"],
+                        _sqlite_int64(rec["freq"]),
+                        _sqlite_int64(rec["rssi"]),
+                        _sqlite_int64(rec["noise"]),
+                        _sqlite_int64(rec["snr"]),
+                        _sqlite_int64(rec["age"]),
+                        _sqlite_int64(rec["tsf"]),
                         rec["width"],
                         rec["ie"],
                         ftm_r,
