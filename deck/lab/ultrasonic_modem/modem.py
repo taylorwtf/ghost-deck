@@ -377,20 +377,43 @@ def load_profile_from_sweep_report(
 ) -> Dict[str, Any]:
     """Load validated (carriers_hz, sample_rate_hz) from a Stage 1 sweep report.
 
-    - When no report file exists, returns default carriers with ``sample_rate`` or
-      ``DEFAULT_SAMPLE_RATE`` (48000 Hz).
-    - When a report exists and ``sample_rate`` is ``None``, adopts
+    - When no report path exists on disk, returns default carriers with ``sample_rate``
+      or ``DEFAULT_SAMPLE_RATE`` (48000 Hz).
+    - When a report path exists on disk (``os.path.lexists``), fails closed
+      (``usable=False``) on non-regular files, read/decode/JSON errors, non-object JSON,
+      non-mapping ``passband``/``per_rate`` fields, or invalid
+      ``recommended_sample_rate_hz`` values.
+    - When a valid report exists and ``sample_rate`` is ``None``, adopts
       ``passband["recommended_sample_rate_hz"]`` (or ``DEFAULT_SAMPLE_RATE`` for legacy
-      reports without rate metadata) and the top-level recommended carriers.
-    - When a report exists and ``sample_rate`` is explicitly provided, loads carriers
-      from ``passband["per_rate"][str(sample_rate)]`` and marks ``usable=False`` if
-      that rate is unusable in the report.
+      reports without ``per_rate`` metadata, or when ``per_rate`` marks
+      ``DEFAULT_SAMPLE_RATE`` usable) and validates the recommended carriers.
+    - When a valid report exists and ``sample_rate`` is explicitly provided, loads
+      carriers from ``passband["per_rate"][str(sample_rate)]`` and marks ``usable=False``
+      if that rate is unusable in the report.
     """
     defaults = DEFAULT_BFSK_CARRIERS if modulation == MOD_BFSK else DEFAULT_4FSK_CARRIERS
     path = report_path or DEFAULT_SWEEP_REPORT_PATH
-    fallback_rate = int(sample_rate) if sample_rate is not None else DEFAULT_SAMPLE_RATE
+    req_rate: Optional[int] = int(sample_rate) if sample_rate is not None else None
+    fallback_rate = req_rate if req_rate is not None else DEFAULT_SAMPLE_RATE
 
-    if not path or not os.path.isfile(path):
+    def _unusable(
+        detail: str,
+        *,
+        source: str = "sweep_report",
+        rate_hz: Optional[int] = req_rate,
+        usable_rates_hz: Sequence[int] = (),
+    ) -> Dict[str, Any]:
+        return {
+            "usable": False,
+            "source": source,
+            "report_path": path,
+            "sample_rate_hz": rate_hz,
+            "carriers_hz": (),
+            "usable_rates_hz": list(usable_rates_hz),
+            "detail": detail,
+        }
+
+    if not path or not os.path.lexists(path):
         return {
             "usable": True,
             "source": "default",
@@ -400,93 +423,115 @@ def load_profile_from_sweep_report(
             "usable_rates_hz": [],
             "detail": None,
         }
+
+    if not os.path.isfile(path):
+        return _unusable(
+            f"Stage 1 sweep report is not a regular file: {path}."
+        )
 
     try:
         with open(path, "r", encoding="utf-8") as fh:
             data = json.load(fh)
-    except Exception:
-        return {
-            "usable": True,
-            "source": "default",
-            "report_path": path,
-            "sample_rate_hz": fallback_rate,
-            "carriers_hz": defaults,
-            "usable_rates_hz": [],
-            "detail": None,
-        }
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+        return _unusable(
+            f"Stage 1 sweep report is unreadable or corrupt ({type(exc).__name__}: {exc})."
+        )
 
     if not isinstance(data, Mapping):
-        return {
-            "usable": True,
-            "source": "default",
-            "report_path": path,
-            "sample_rate_hz": fallback_rate,
-            "carriers_hz": defaults,
-            "usable_rates_hz": [],
-            "detail": None,
-        }
+        return _unusable(
+            f"Stage 1 sweep report top-level JSON must be an object, got {type(data).__name__}."
+        )
 
-    passband = data.get("passband")
-    if not isinstance(passband, Mapping):
+    if "passband" in data:
+        passband = data["passband"]
+        if not isinstance(passband, Mapping):
+            return _unusable(
+                f"Stage 1 sweep report 'passband' field must be an object, got {type(passband).__name__}."
+            )
+    else:
         passband = {}
 
-    raw_per_rate = passband.get("per_rate")
-    per_rate: Mapping[str, Any] = raw_per_rate if isinstance(raw_per_rate, Mapping) else {}
+    if "per_rate" in passband:
+        raw_per_rate = passband["per_rate"]
+        if not isinstance(raw_per_rate, Mapping):
+            return _unusable(
+                f"Stage 1 sweep report 'passband.per_rate' field must be an object, got {type(raw_per_rate).__name__}."
+            )
+        per_rate: Mapping[str, Any] = raw_per_rate
+    else:
+        per_rate = {}
 
     usable_rate_set = set()
     for rate_str, entry in per_rate.items():
         if isinstance(entry, Mapping) and entry.get("usable"):
             r_val = entry.get("rate_hz", rate_str)
+            if isinstance(r_val, bool):
+                continue
             try:
-                usable_rate_set.add(int(r_val))
+                r_int = int(r_val)
             except (TypeError, ValueError):
-                pass
+                continue
+            if r_int > 0:
+                usable_rate_set.add(r_int)
+
     rec_rate_raw = passband.get("recommended_sample_rate_hz")
     rec_rate: Optional[int] = None
     if rec_rate_raw is not None:
-        try:
-            rec_rate = int(rec_rate_raw)
-        except (TypeError, ValueError):
-            rec_rate = None
+        if (
+            isinstance(rec_rate_raw, bool)
+            or not isinstance(rec_rate_raw, int)
+            or rec_rate_raw <= 0
+        ):
+            usable_rates = sorted(usable_rate_set)
+            return _unusable(
+                f"Stage 1 sweep report has invalid recommended_sample_rate_hz "
+                f"({rec_rate_raw!r}; {_format_usable_rates_hint(usable_rates)}).",
+                usable_rates_hz=usable_rates,
+            )
+        rec_rate = rec_rate_raw
     if passband.get("usable") and rec_rate is not None:
         usable_rate_set.add(rec_rate)
     usable_rates = sorted(usable_rate_set)
 
     key = "recommended_bfsk_hz" if modulation == MOD_BFSK else "recommended_4fsk_hz"
 
-    if sample_rate is None:
+    if req_rate is None:
         if not passband.get("usable"):
-            return {
-                "usable": False,
-                "source": "sweep_report",
-                "report_path": path,
-                "sample_rate_hz": None,
-                "carriers_hz": (),
-                "usable_rates_hz": usable_rates,
-                "detail": (
-                    f"Stage 1 sweep report marks HF passband unusable "
-                    f"({_format_usable_rates_hint(usable_rates)})."
-                ),
-            }
-        resolved_rate = rec_rate if rec_rate is not None else DEFAULT_SAMPLE_RATE
-        rec_carriers = passband.get(key) or []
+            return _unusable(
+                f"Stage 1 sweep report marks HF passband unusable "
+                f"({_format_usable_rates_hint(usable_rates)}).",
+                rate_hz=None,
+                usable_rates_hz=usable_rates,
+            )
+        if rec_rate is not None:
+            resolved_rate = rec_rate
+            rec_carriers = passband.get(key) or []
+        else:
+            resolved_rate = DEFAULT_SAMPLE_RATE
+            if per_rate:
+                default_entry = per_rate.get(str(DEFAULT_SAMPLE_RATE))
+                if not isinstance(default_entry, Mapping) or not default_entry.get("usable"):
+                    return _unusable(
+                        f"Stage 1 sweep report omits recommended_sample_rate_hz and default rate "
+                        f"{DEFAULT_SAMPLE_RATE} Hz is not usable in per_rate "
+                        f"({_format_usable_rates_hint(usable_rates)}).",
+                        rate_hz=None,
+                        usable_rates_hz=usable_rates,
+                    )
+                rec_carriers = default_entry.get(key) or passband.get(key) or []
+            else:
+                rec_carriers = passband.get(key) or []
         try:
             validated = validate_carriers(
                 rec_carriers, modulation=modulation, sample_rate=resolved_rate
             )
-        except ValueError as exc:
-            return {
-                "usable": False,
-                "source": "sweep_report",
-                "report_path": path,
-                "sample_rate_hz": resolved_rate,
-                "carriers_hz": (),
-                "usable_rates_hz": usable_rates,
-                "detail": (
-                    f"Stage 1 sweep report has no usable {modulation} carriers at "
-                    f"{resolved_rate} Hz ({exc})."
-                ),
-            }
+        except (TypeError, ValueError) as exc:
+            return _unusable(
+                f"Stage 1 sweep report has no usable {modulation} carriers at "
+                f"{resolved_rate} Hz ({exc}).",
+                rate_hz=resolved_rate,
+                usable_rates_hz=usable_rates,
+            )
         return {
             "usable": True,
             "source": "sweep_report",
@@ -497,41 +542,38 @@ def load_profile_from_sweep_report(
             "detail": None,
         }
 
-    req_rate = int(sample_rate)
     rate_key = str(req_rate)
-    if rate_key in per_rate and isinstance(per_rate[rate_key], Mapping):
+    if rate_key in per_rate:
         rate_entry = per_rate[rate_key]
+        if not isinstance(rate_entry, Mapping):
+            return _unusable(
+                f"Stage 1 sweep report 'passband.per_rate[{rate_key!r}]' must be an object, "
+                f"got {type(rate_entry).__name__} ({_format_usable_rates_hint(usable_rates)}).",
+                source="sweep_report_per_rate",
+                rate_hz=req_rate,
+                usable_rates_hz=usable_rates,
+            )
         if not rate_entry.get("usable"):
-            return {
-                "usable": False,
-                "source": "sweep_report_per_rate",
-                "report_path": path,
-                "sample_rate_hz": req_rate,
-                "carriers_hz": (),
-                "usable_rates_hz": usable_rates,
-                "detail": (
-                    f"Requested sample rate {req_rate} Hz is marked unusable in sweep report "
-                    f"({_format_usable_rates_hint(usable_rates)})."
-                ),
-            }
+            return _unusable(
+                f"Requested sample rate {req_rate} Hz is marked unusable in sweep report "
+                f"({_format_usable_rates_hint(usable_rates)}).",
+                source="sweep_report_per_rate",
+                rate_hz=req_rate,
+                usable_rates_hz=usable_rates,
+            )
         rec_carriers = rate_entry.get(key) or []
         try:
             validated = validate_carriers(
                 rec_carriers, modulation=modulation, sample_rate=req_rate
             )
-        except ValueError as exc:
-            return {
-                "usable": False,
-                "source": "sweep_report_per_rate",
-                "report_path": path,
-                "sample_rate_hz": req_rate,
-                "carriers_hz": (),
-                "usable_rates_hz": usable_rates,
-                "detail": (
-                    f"Stage 1 sweep report has no usable {modulation} carriers at "
-                    f"{req_rate} Hz ({exc})."
-                ),
-            }
+        except (TypeError, ValueError) as exc:
+            return _unusable(
+                f"Stage 1 sweep report has no usable {modulation} carriers at "
+                f"{req_rate} Hz ({exc}).",
+                source="sweep_report_per_rate",
+                rate_hz=req_rate,
+                usable_rates_hz=usable_rates,
+            )
         return {
             "usable": True,
             "source": "sweep_report_per_rate",
@@ -549,19 +591,14 @@ def load_profile_from_sweep_report(
                 validated = validate_carriers(
                     rec_carriers, modulation=modulation, sample_rate=req_rate
                 )
-            except ValueError as exc:
-                return {
-                    "usable": False,
-                    "source": "sweep_report",
-                    "report_path": path,
-                    "sample_rate_hz": req_rate,
-                    "carriers_hz": (),
-                    "usable_rates_hz": usable_rates,
-                    "detail": (
-                        f"Stage 1 sweep report has no usable {modulation} carriers at "
-                        f"{req_rate} Hz ({exc})."
-                    ),
-                }
+            except (TypeError, ValueError) as exc:
+                return _unusable(
+                    f"Stage 1 sweep report has no usable {modulation} carriers at "
+                    f"{req_rate} Hz ({exc}).",
+                    source="sweep_report",
+                    rate_hz=req_rate,
+                    usable_rates_hz=usable_rates,
+                )
             return {
                 "usable": True,
                 "source": "sweep_report",
@@ -571,48 +608,35 @@ def load_profile_from_sweep_report(
                 "usable_rates_hz": usable_rates,
                 "detail": None,
             }
-        return {
-            "usable": False,
-            "source": "sweep_report_per_rate",
-            "report_path": path,
-            "sample_rate_hz": req_rate,
-            "carriers_hz": (),
-            "usable_rates_hz": usable_rates,
-            "detail": (
-                f"Requested sample rate {req_rate} Hz is not usable in sweep report "
-                f"({_format_usable_rates_hint(usable_rates)})."
-            ),
-        }
+        return _unusable(
+            f"Requested sample rate {req_rate} Hz is not usable in sweep report "
+            f"({_format_usable_rates_hint(usable_rates)}).",
+            source="sweep_report_per_rate",
+            rate_hz=req_rate,
+            usable_rates_hz=usable_rates,
+        )
 
     # Legacy sweep report without per_rate or recommended_sample_rate_hz metadata
     if not passband.get("usable"):
-        return {
-            "usable": False,
-            "source": "sweep_report",
-            "report_path": path,
-            "sample_rate_hz": req_rate,
-            "carriers_hz": (),
-            "usable_rates_hz": usable_rates,
-            "detail": "Stage 1 sweep report marks HF passband unusable.",
-        }
+        return _unusable(
+            "Stage 1 sweep report marks HF passband unusable.",
+            source="sweep_report",
+            rate_hz=req_rate,
+            usable_rates_hz=usable_rates,
+        )
     rec_carriers = passband.get(key) or []
     try:
         validated = validate_carriers(
             rec_carriers, modulation=modulation, sample_rate=req_rate
         )
-    except ValueError as exc:
-        return {
-            "usable": False,
-            "source": "sweep_report",
-            "report_path": path,
-            "sample_rate_hz": req_rate,
-            "carriers_hz": (),
-            "usable_rates_hz": usable_rates,
-            "detail": (
-                f"Stage 1 sweep report has no usable {modulation} carriers at "
-                f"{req_rate} Hz ({exc})."
-            ),
-        }
+    except (TypeError, ValueError) as exc:
+        return _unusable(
+            f"Stage 1 sweep report has no usable {modulation} carriers at "
+            f"{req_rate} Hz ({exc}).",
+            source="sweep_report",
+            rate_hz=req_rate,
+            usable_rates_hz=usable_rates,
+        )
     return {
         "usable": True,
         "source": "sweep_report",
@@ -1305,6 +1329,7 @@ def demodulate_wav(
     """Read a 16-bit PCM WAV file and demodulate an ultrasonic FSK packet."""
     pcm = acoustic_probe.read_wav_pcm16(wav_path)
     captured_rate = int(pcm["sample_rate"])
+    captured_channels = int(pcm["channels"])
     if pcm["n_frames"] <= 0 or pcm["non_zero_frames"] <= 0:
         return {
             "decoded": False,
@@ -1318,6 +1343,7 @@ def demodulate_wav(
             "modulation": modulation,
             "fec": fec,
             "sample_rate_hz": captured_rate,
+            "captured_channels": captured_channels,
         }
     result = demodulate_samples(
         pcm["channel_samples"][0],
@@ -1328,6 +1354,7 @@ def demodulate_wav(
         samples_per_symbol=samples_per_symbol,
     )
     result["sample_rate_hz"] = captured_rate
+    result["captured_channels"] = captured_channels
     return result
 
 
@@ -1726,6 +1753,27 @@ def receive_packet(
                 detail=f"tinycap exited with code {rc}",
             )
 
+        pcm, wav_err = acoustic_probe.read_and_validate_wav_pcm16(
+            cap_wav, expected_rate=resolved_rate, expected_channels=1
+        )
+        if wav_err is not None:
+            return standby_report(
+                stage="stage2_modem_rx",
+                status=STANDBY_UNSUPPORTED_RATE,
+                reason=STANDBY_UNSUPPORTED_RATE,
+                detail=wav_err,
+                extra={
+                    "sample_rate_hz": int(resolved_rate),
+                    "captured_sample_rate_hz": (
+                        int(pcm["sample_rate"]) if pcm is not None else None
+                    ),
+                    "channels": 1,
+                    "captured_channels": (
+                        int(pcm["channels"]) if pcm is not None else None
+                    ),
+                },
+            )
+
         try:
             demod = demodulate_wav(
                 cap_wav,
@@ -1759,6 +1807,25 @@ def receive_packet(
                 },
             )
 
+        captured_channels = demod.get("captured_channels")
+        if captured_channels is None or int(captured_channels) != 1:
+            return standby_report(
+                stage="stage2_modem_rx",
+                status=STANDBY_UNSUPPORTED_RATE,
+                reason=STANDBY_UNSUPPORTED_RATE,
+                detail=(
+                    f"captured WAV channel mismatch: requested 1, got {captured_channels}"
+                ),
+                extra={
+                    "sample_rate_hz": int(resolved_rate),
+                    "captured_sample_rate_hz": int(captured_rate),
+                    "channels": 1,
+                    "captured_channels": (
+                        int(captured_channels) if captured_channels is not None else None
+                    ),
+                },
+            )
+
         # JSON-safe payload representation (only emit payload when CRC-16 passes)
         record: Dict[str, Any] = {
             "ts": time.strftime("%FT%T%z"),
@@ -1779,6 +1846,9 @@ def receive_packet(
             "fec": fec,
             "carriers_hz": list(validated_carriers),
             "sample_rate_hz": int(resolved_rate),
+            "captured_sample_rate_hz": int(captured_rate),
+            "channels": 1,
+            "captured_channels": int(captured_channels),
             "window_s": win,
             "max_payload_bytes": max_payload,
             "unverified_hardware_assumptions": dict(UNVERIFIED_HARDWARE_ASSUMPTIONS),

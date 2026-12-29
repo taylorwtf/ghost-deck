@@ -430,8 +430,16 @@ def _capture_with_af_packet(
             if not readable:
                 continue
             try:
-                pkt = sock.recv(65535)
+                pkt, addr = sock.recvfrom(65535)
             except (BlockingIOError, InterruptedError):
+                continue
+            if not pkt:
+                continue
+            if (
+                not isinstance(addr, (tuple, list))
+                or len(addr) < 4
+                or addr[3] != ARPHRD_IEEE80211_RADIOTAP
+            ):
                 continue
             if _is_plausible_radiotap_frame(pkt):
                 observed += 1
