@@ -15,6 +15,7 @@ import json
 import math
 import os
 import select
+import stat
 import struct
 import time
 from typing import Any, Dict, List, Optional, Tuple
@@ -402,38 +403,92 @@ class Camera2BridgeBackend(BaseOpticalBackend):
             return [primary]
         return [primary, fallback]
 
+    @staticmethod
+    def _parse_optional_positive_dim(raw: Any) -> Tuple[Optional[int], bool]:
+        if raw is None:
+            return None, True
+        if isinstance(raw, bool) or not isinstance(raw, int) or raw <= 0:
+            return None, False
+        return raw, True
+
+    def _read_bounded_regular_file(
+        self,
+    ) -> Tuple[Optional[bytes], str, Optional[str]]:
+        """Safely open and read bridge JSON using lstat + O_NOFOLLOW + fstat."""
+        candidates = self._candidate_paths()
+        primary = candidates[0]
+
+        try:
+            dir_st = os.lstat(self.bridge_dir)
+        except FileNotFoundError:
+            return None, primary, REASON_BRIDGE_MISSING
+        except NotADirectoryError:
+            return None, primary, f"{REASON_BRIDGE_INVALID}:bridge_dir_not_directory"
+        except OSError:
+            return None, primary, f"{REASON_BRIDGE_INVALID}:bridge_dir_stat_error"
+
+        if stat.S_ISLNK(dir_st.st_mode):
+            return None, primary, f"{REASON_BRIDGE_INVALID}:bridge_dir_is_symlink"
+        if not stat.S_ISDIR(dir_st.st_mode):
+            return None, primary, f"{REASON_BRIDGE_INVALID}:bridge_dir_not_directory"
+
+        flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+        for path in candidates:
+            fd: Optional[int] = None
+            try:
+                fd = os.open(path, flags)
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode):
+                    return None, path, f"{REASON_BRIDGE_INVALID}:bridge_file_not_regular"
+                if st.st_size <= 0 or st.st_size > self.max_file_bytes:
+                    return None, path, f"{REASON_BRIDGE_INVALID}:size_{st.st_size}"
+
+                chunks: List[bytes] = []
+                total = 0
+                limit = self.max_file_bytes + 1
+                while total < limit:
+                    chunk = os.read(fd, min(8192, limit - total))
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    total += len(chunk)
+
+                if total == 0 or total > self.max_file_bytes:
+                    return None, path, f"{REASON_BRIDGE_INVALID}:size_{total}"
+                return b"".join(chunks), path, None
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                if exc.errno == errno.ELOOP:
+                    return None, path, f"{REASON_BRIDGE_INVALID}:bridge_file_is_symlink"
+                if exc.errno == errno.ENOTDIR:
+                    return None, path, f"{REASON_BRIDGE_INVALID}:bridge_dir_not_directory"
+                return None, path, f"{REASON_BRIDGE_INVALID}:bridge_open_error"
+            finally:
+                if fd is not None:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+
+        return None, primary, REASON_BRIDGE_MISSING
+
     def read_sample(self, now: Optional[float] = None) -> OpticalSample:
         ts_now = time.time() if now is None else float(now)
-        chosen: Optional[str] = None
-        for path in self._candidate_paths():
-            if os.path.isfile(path) and not os.path.islink(path):
-                chosen = path
-                break
-
-        if chosen is None:
+        raw_bytes, chosen, read_err = self._read_bounded_regular_file()
+        if read_err is not None or raw_bytes is None:
             self._reset_motion_history()
             return OpticalSample(
                 ts=ts_now,
                 status=STATUS_STANDBY,
-                reason=REASON_BRIDGE_MISSING,
+                reason=read_err or REASON_BRIDGE_INVALID,
                 backend=self.name,
-                source=os.path.join(self.bridge_dir, self.filename),
+                source=chosen,
             )
 
         try:
-            st = os.stat(chosen)
-            if st.st_size <= 0 or st.st_size > self.max_file_bytes:
-                self._reset_motion_history()
-                return OpticalSample(
-                    ts=ts_now,
-                    status=STATUS_STANDBY,
-                    reason=f"{REASON_BRIDGE_INVALID}:size_{st.st_size}",
-                    backend=self.name,
-                    source=chosen,
-                )
-            with open(chosen, "r", encoding="utf-8") as fh:
-                doc = json.load(fh)
-        except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+            doc = json.loads(raw_bytes.decode("utf-8"))
+        except (json.JSONDecodeError, UnicodeDecodeError):
             self._reset_motion_history()
             return OpticalSample(
                 ts=ts_now,
@@ -524,8 +579,18 @@ class Camera2BridgeBackend(BaseOpticalBackend):
                 camera_id=camera_id,
             )
 
-        width = doc.get("width") if isinstance(doc.get("width"), int) else None
-        height = doc.get("height") if isinstance(doc.get("height"), int) else None
+        width, width_ok = self._parse_optional_positive_dim(doc.get("width"))
+        height, height_ok = self._parse_optional_positive_dim(doc.get("height"))
+        if not width_ok or not height_ok:
+            self._reset_motion_history()
+            return OpticalSample(
+                ts=ts_now,
+                status=STATUS_STANDBY,
+                reason=f"{REASON_BRIDGE_INVALID}:invalid_dimensions",
+                backend=self.name,
+                source=chosen,
+                camera_id=camera_id,
+            )
         pixfmt = str(doc.get("pixel_format")) if doc.get("pixel_format") else "CAMERA2_LUMA"
 
         # Path 1: compact luma grid -> compute luminance and frame-difference locally
@@ -689,11 +754,7 @@ class AutoOpticalBackend(BaseOpticalBackend):
             b_sample = self.bridge.read_sample(now=ts_now)
             if b_sample.status == STATUS_LIVE:
                 return b_sample
-            bridge_lost = b_sample.reason in (
-                REASON_BRIDGE_MISSING,
-                REASON_BRIDGE_STALE,
-            )
-            if bridge_lost and self._cooldown_expired(ts_now):
+            if self._cooldown_expired(ts_now):
                 self._latched_to_bridge = False
                 v_sample = self.v4l2.read_sample(now=ts_now)
                 if v_sample.status == STATUS_LIVE:

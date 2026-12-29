@@ -384,8 +384,17 @@ def make_empty_calibration(
 class RoomCalibrationStore:
     """Atomic JSON persistence for ``room_calibration.json``."""
 
-    def __init__(self, path: Union[str, Path] = DEFAULT_CALIBRATION_PATH) -> None:
+    def __init__(
+        self,
+        path: Union[str, Path] = DEFAULT_CALIBRATION_PATH,
+        lock_path: Optional[Union[str, Path]] = None,
+    ) -> None:
         self.path = Path(path)
+        self.lock_path = (
+            Path(lock_path)
+            if lock_path is not None
+            else self.path.parent / f"{self.path.stem}.lock"
+        )
 
     def load(self) -> Optional[Dict[str, Any]]:
         data = load_json_opt(self.path)
@@ -426,15 +435,22 @@ class ScorerConfig:
 def _weighted_cosine_similarity(
     live_vec: Mapping[str, float],
     room_vec: Mapping[str, float],
+    bssids: Sequence[str],
     weights: Mapping[str, float],
 ) -> float:
+    if len(bssids) == 1:
+        bssid = bssids[0]
+        lv = float(live_vec.get(bssid, 0.0))
+        rv = float(room_vec.get(bssid, 0.0))
+        if lv <= 1e-6 or rv <= 1e-6:
+            return 0.0
+        return max(0.0, min(1.0, min(lv, rv) / max(lv, rv)))
     dot = 0.0
     norm_a = 0.0
     norm_b = 0.0
-    for bssid, lv in live_vec.items():
-        if bssid not in room_vec:
-            continue
-        rv = room_vec[bssid]
+    for bssid in bssids:
+        lv = float(live_vec.get(bssid, 0.0))
+        rv = float(room_vec.get(bssid, 0.0))
         w = max(1e-6, float(weights.get(bssid, 1.0)))
         dot += w * lv * rv
         norm_a += w * lv * lv
@@ -447,15 +463,15 @@ def _weighted_cosine_similarity(
 def _room_log_likelihood(
     live_vec: Mapping[str, float],
     room_vec: Mapping[str, float],
+    bssids: Sequence[str],
     weights: Mapping[str, float],
     sigma: float,
 ) -> float:
     inv_2var = 0.5 / max(1e-6, sigma * sigma)
     total = 0.0
-    for bssid, lv in live_vec.items():
-        if bssid not in room_vec:
-            continue
-        rv = room_vec[bssid]
+    for bssid in bssids:
+        lv = float(live_vec.get(bssid, 0.0))
+        rv = float(room_vec.get(bssid, 0.0))
         w = max(1e-6, float(weights.get(bssid, 1.0)))
         diff = lv - rv
         total -= w * (diff * diff) * inv_2var
@@ -768,22 +784,24 @@ class RoomOccupancyScorer:
         all_candidate_bssids = sorted(
             {b for vec in room_vectors.values() for b in vec}
         )
+        num_candidate_bssids = max(1, len(all_candidate_bssids))
         log_likelihoods: Dict[str, float] = {}
         cosine_scores: Dict[str, float] = {}
 
         for rid, r_vec in room_vectors.items():
             w_map = room_weights[rid]
             cosine_scores[rid] = _weighted_cosine_similarity(
-                live_perturbations, r_vec, w_map
+                live_perturbations, r_vec, all_candidate_bssids, w_map
             )
             ll = _room_log_likelihood(
                 live_perturbations,
                 r_vec,
+                all_candidate_bssids,
                 w_map,
                 sigma=self.cfg.min_perturbation_std,
             )
-            # Normalize by matched BSSID count so rooms with different BSSID counts compare fairly
-            log_likelihoods[rid] = ll / max(1, len(r_vec))
+            # Normalize by shared candidate BSSID count so rooms and quiet compare fairly
+            log_likelihoods[rid] = ll / num_candidate_bssids
 
         # Quiet hypothesis log-likelihood on shared BSSIDs
         quiet_weights = {b: 1.0 for b in all_candidate_bssids}
@@ -792,7 +810,7 @@ class RoomOccupancyScorer:
             all_candidate_bssids,
             quiet_weights,
             sigma=self.cfg.min_perturbation_std,
-        ) / max(1, len(all_candidate_bssids))
+        ) / num_candidate_bssids
         log_likelihoods["__quiet__"] = quiet_ll
 
         posteriors = _softmax(log_likelihoods)
