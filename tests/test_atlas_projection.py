@@ -122,6 +122,8 @@ class TestAtlasProjection(unittest.TestCase):
             "hist_n",
             "sight_n",
             "label",
+            "node_id",
+            "node_count",
         }
         for idx, row in enumerate(rows):
             self.assertNotIn("probe_only", row)
@@ -196,8 +198,9 @@ class TestAtlasProjection(unittest.TestCase):
             self.assertEqual(deck_server.atlas(24), [])
 
         lowered = [s.lower() for s in traced_sql]
-        self.assertEqual(len(lowered), 1)
-        self.assertIn("from wifi", lowered[0])
+        non_pragma = [s for s in lowered if not s.startswith("pragma table_info")]
+        self.assertEqual(len(non_pragma), 1)
+        self.assertIn("from wifi", non_pragma[0])
         for table in ("notes", "rssi_hist", "events"):
             self.assertFalse(any(table in s for s in lowered), f"unexpected query against {table}: {traced_sql}")
 
@@ -357,6 +360,8 @@ class TestAtlasProjection(unittest.TestCase):
                 "hist_n": 12,
                 "sight_n": 2,
                 "label": "Lab AP",
+                "node_id": "scout",
+                "node_count": 3,
             },
             {
                 "bssid": "aa:bb:cc:dd:ee:02",
@@ -371,6 +376,8 @@ class TestAtlasProjection(unittest.TestCase):
                 "hist_n": 4,
                 "sight_n": 1,
                 "label": "",
+                "node_id": "tb-x704v",
+                "node_count": 1,
             },
         ]
 
@@ -407,6 +414,176 @@ class TestAtlasProjection(unittest.TestCase):
         self.assertNotIn("fp-card probe", res["html"])
         self.assertEqual(res["meta"], "2 fingerprints · recent bss ledger")
         self.assertNotIn("probe-only", res["meta"].lower())
+        self.assertIn("NODE <b>scout</b> · FLEET <b>3 nodes</b>", res["html"])
+        self.assertIn("NODE <b>tb-x704v</b></div>", res["html"])
+
+    def _init_fleet_rf_db(self, path):
+        conn = sqlite3.connect(path)
+        conn.executescript(
+            """
+            CREATE TABLE wifi (
+                bssid TEXT,
+                ssid TEXT,
+                chan INTEGER,
+                mhz INTEGER,
+                rssi INTEGER,
+                cipher TEXT,
+                vendor TEXT,
+                first REAL,
+                last REAL,
+                node_id TEXT NOT NULL DEFAULT 'tb-x704v',
+                PRIMARY KEY(node_id, bssid)
+            );
+            CREATE INDEX idx_wifi_last ON wifi(last);
+            CREATE INDEX idx_wifi_node_last ON wifi(node_id, last);
+            CREATE TABLE notes (
+                key TEXT PRIMARY KEY,
+                txt TEXT
+            );
+            CREATE TABLE rssi_hist (
+                ts REAL,
+                key TEXT,
+                rssi INTEGER,
+                node_id TEXT NOT NULL DEFAULT 'tb-x704v'
+            );
+            CREATE TABLE events (
+                ts REAL,
+                src TEXT,
+                kind TEXT,
+                data TEXT,
+                node_id TEXT NOT NULL DEFAULT 'tb-x704v'
+            );
+            """
+        )
+        conn.commit()
+        return conn
+
+    def test_atlas_deduplicates_two_and_three_node_overlapping_fleets_without_eviction(self):
+        now = time.time()
+        for num_nodes in (2, 3):
+            db_path = os.path.join(self.tmpdir.name, f"fleet_{num_nodes}.db")
+            nodes = [f"node-{k}" for k in range(num_nodes)]
+            conn = self._init_fleet_rf_db(db_path)
+            try:
+                for idx in range(24):
+                    bssid = f"aa:bb:cc:dd:ee:{idx:02x}"
+                    for n_i, nid in enumerate(nodes):
+                        # Highest node index has the freshest observation and strongest RSSI.
+                        last_ts = now - idx * 10 - (num_nodes - 1 - n_i)
+                        first_ts = last_ts - 600
+                        conn.execute(
+                            "INSERT INTO wifi (bssid, ssid, chan, mhz, rssi, cipher, vendor, first, last, node_id) "
+                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                            (bssid, f"AP-{idx:02d}-{nid}", 6, 2437, -70 + n_i * 5, "WPA2", "V", first_ts, last_ts, nid),
+                        )
+                conn.commit()
+            finally:
+                conn.close()
+
+            with mock.patch.object(deck_server, "RFDB", db_path):
+                rows = deck_server.atlas(n=24)
+
+            self.assertEqual(len(rows), 24)
+            bssids = [r["bssid"].lower() for r in rows]
+            self.assertEqual(len(set(bssids)), 24)
+            freshest_node = nodes[-1]
+            for idx, row in enumerate(rows):
+                self.assertEqual(row["bssid"], f"aa:bb:cc:dd:ee:{idx:02x}")
+                self.assertEqual(row["node_id"], freshest_node)
+                self.assertEqual(row["node_count"], num_nodes)
+                self.assertEqual(row["ssid"], f"AP-{idx:02d}-{freshest_node}")
+
+    def test_atlas_deduplicates_mixed_case_bssids_and_scopes_node_id_queries(self):
+        now = time.time()
+        db_path = os.path.join(self.tmpdir.name, "fleet_mixed_case.db")
+        conn = self._init_fleet_rf_db(db_path)
+        try:
+            # Mixed-case BSSID across two nodes: lowercase on scout is fresher than uppercase on tb-x704v.
+            conn.executemany(
+                "INSERT INTO wifi (bssid, ssid, chan, mhz, rssi, cipher, vendor, first, last, node_id) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    ("AA:BB:CC:DD:EE:00", "UpperAP", 1, 2412, -66, "WPA2", "V", now - 600, now - 20, "tb-x704v"),
+                    ("aa:bb:cc:dd:ee:00", "LowerAP", 6, 2437, -51, "WPA3", "V", now - 500, now - 5, "scout"),
+                    # Equal-timestamp tie-breaker: bssid DESC prefers lowercase 'aa:...' over uppercase 'AA:...'.
+                    ("AA:BB:CC:DD:EE:01", "TieUpper", 11, 2462, -62, "WPA2", "V", now - 400, now - 30, "tb-x704v"),
+                    ("aa:bb:cc:dd:ee:01", "TieLower", 11, 2462, -59, "WPA2", "V", now - 400, now - 30, "scout"),
+                    # Node-only AP on tb-x704v.
+                    ("11:22:33:44:55:66", "LocalOnly", 36, 5180, -48, "WPA3", "V", now - 300, now - 10, "tb-x704v"),
+                ],
+            )
+            conn.executemany(
+                "INSERT INTO rssi_hist (ts, key, rssi, node_id) VALUES (?, ?, ?, ?)",
+                [
+                    (now - 25, "w:aa:bb:cc:dd:ee:00", -65, "tb-x704v"),
+                    (now - 15, "w:aa:bb:cc:dd:ee:00", -64, "tb-x704v"),
+                    (now - 5, "w:aa:bb:cc:dd:ee:00", -51, "scout"),
+                ],
+            )
+            conn.executemany(
+                "INSERT INTO events (ts, src, kind, data, node_id) VALUES (?, ?, ?, ?, ?)",
+                [
+                    (now - 25, "wifi", "NEW_BSSID", "AA:BB:CC:DD:EE:00 UpperAP", "tb-x704v"),
+                    (now - 15, "wifi", "NEW_BSSID", "aa:bb:cc:dd:ee:00", "tb-x704v"),
+                    (now - 5, "wifi", "NEW_BSSID", "aa:bb:cc:dd:ee:00 LowerAP", "scout"),
+                ],
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        with mock.patch.object(deck_server, "RFDB", db_path):
+            combined = deck_server.atlas(n=24)
+            scout_only = deck_server.atlas(n=24, node_id="scout")
+
+        self.assertEqual(len(combined), 3)
+        by_bssid = {r["bssid"].lower(): r for r in combined}
+        self.assertEqual(by_bssid["aa:bb:cc:dd:ee:00"]["bssid"], "aa:bb:cc:dd:ee:00")
+        self.assertEqual(by_bssid["aa:bb:cc:dd:ee:00"]["node_id"], "scout")
+        self.assertEqual(by_bssid["aa:bb:cc:dd:ee:00"]["node_count"], 2)
+        self.assertEqual(by_bssid["aa:bb:cc:dd:ee:00"]["hist_n"], 3)
+        self.assertEqual(by_bssid["aa:bb:cc:dd:ee:00"]["sight_n"], 3)
+        # Equal timestamp tie-breaker orders by bssid DESC ('a' > 'A' in ASCII).
+        self.assertEqual(by_bssid["aa:bb:cc:dd:ee:01"]["bssid"], "aa:bb:cc:dd:ee:01")
+        self.assertEqual(by_bssid["aa:bb:cc:dd:ee:01"]["node_count"], 2)
+
+        # Single-node filter returns only scout's BSSIDs with node-scoped hist_n and sight_n.
+        self.assertEqual(len(scout_only), 2)
+        self.assertEqual({r["bssid"] for r in scout_only}, {"aa:bb:cc:dd:ee:00", "aa:bb:cc:dd:ee:01"})
+        scout_by_bssid = {r["bssid"]: r for r in scout_only}
+        self.assertEqual(scout_by_bssid["aa:bb:cc:dd:ee:00"]["node_id"], "scout")
+        self.assertEqual(scout_by_bssid["aa:bb:cc:dd:ee:00"]["node_count"], 1)
+        self.assertEqual(scout_by_bssid["aa:bb:cc:dd:ee:00"]["hist_n"], 1)
+        self.assertEqual(scout_by_bssid["aa:bb:cc:dd:ee:00"]["sight_n"], 1)
+
+    def test_atlas_legacy_schema_deduplicates_case_variants_and_handles_node_filter(self):
+        now = time.time()
+        conn = _init_rf_db(self.db_path)
+        try:
+            conn.executemany(
+                "INSERT INTO wifi (bssid, ssid, chan, mhz, rssi, first, last) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                [
+                    ("AA:BB:CC:DD:EE:00", "LegacyUpper", 1, 2412, -70, now - 600, now - 20),
+                    ("aa:bb:cc:dd:ee:00", "LegacyLower", 6, 2437, -50, now - 500, now - 5),
+                ],
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        local_nid = deck_server.get_local_node_id()
+        with mock.patch.object(deck_server, "RFDB", self.db_path):
+            rows_all = deck_server.atlas(n=24)
+            rows_local = deck_server.atlas(n=24, node_id=local_nid)
+            rows_other = deck_server.atlas(n=24, node_id="remote-scout")
+
+        self.assertEqual(len(rows_all), 1)
+        self.assertEqual(rows_all[0]["bssid"], "aa:bb:cc:dd:ee:00")
+        self.assertEqual(rows_all[0]["node_id"], local_nid)
+        self.assertEqual(rows_all[0]["node_count"], 1)
+        self.assertEqual(len(rows_local), 1)
+        self.assertEqual(rows_local[0]["node_id"], local_nid)
+        self.assertEqual(rows_other, [])
 
 
 if __name__ == "__main__":
