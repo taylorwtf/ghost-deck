@@ -335,6 +335,10 @@ class TestStage1HfSweepAnalysisAndProbes(unittest.TestCase):
             "    global running\n"
             "    running = False\n"
             "signal.signal(signal.SIGINT, _stop)\n"
+            "with open(out + '.ready', 'w') as rf:\n"
+            "    rf.write('ready')\n"
+            "while running:\n"
+            "    time.sleep(0.01)\n"
             "n = min(rate // 2, 24000)\n"
             "rng = random.Random(1)\n"
             "vals = [int(round(32767 * max(-0.99, min(0.99, "
@@ -350,9 +354,18 @@ class TestStage1HfSweepAnalysisAndProbes(unittest.TestCase):
         stub_cap_rolloff = _write_executable(
             os.path.join(self.tmpdir, "stub_tinycap_rolloff.py"),
             "#!/usr/bin/env python3\n"
-            "import random, struct, sys, wave\n"
+            "import random, signal, struct, sys, time, wave\n"
             "out = sys.argv[1]\n"
             "rate = int(sys.argv[sys.argv.index('-r') + 1])\n"
+            "running = True\n"
+            "def _stop(s, f):\n"
+            "    global running\n"
+            "    running = False\n"
+            "signal.signal(signal.SIGINT, _stop)\n"
+            "with open(out + '.ready', 'w') as rf:\n"
+            "    rf.write('ready')\n"
+            "while running:\n"
+            "    time.sleep(0.01)\n"
             "n = min(rate // 2, 16384)\n"
             "rng = random.Random(2)\n"
             "vals = [int(round(32767 * max(-0.99, min(0.99, rng.gauss(0, 0.01))))) for _ in range(n)]\n"
@@ -585,11 +598,20 @@ class TestStage1HfSweepAnalysisAndProbes(unittest.TestCase):
         rate_cap = _write_executable(
             os.path.join(self.tmpdir, "rate_cap.py"),
             "#!/usr/bin/env python3\n"
-            "import math, random, struct, sys, wave\n"
+            "import math, random, signal, struct, sys, time, wave\n"
             "out = sys.argv[1]\n"
             "rate = int(sys.argv[sys.argv.index('-r') + 1])\n"
             "if rate != 48000:\n"
             "    sys.exit(1)\n"
+            "running = True\n"
+            "def _stop(s, f):\n"
+            "    global running\n"
+            "    running = False\n"
+            "signal.signal(signal.SIGINT, _stop)\n"
+            "with open(out + '.ready', 'w') as rf:\n"
+            "    rf.write('ready')\n"
+            "while running:\n"
+            "    time.sleep(0.01)\n"
             "n = 16384\n"
             "rng = random.Random(7)\n"
             "vals = [int(round(32767 * max(-0.99, min(0.99, "
@@ -1815,9 +1837,18 @@ class TestUltrasonicHardeningLockScopingAndCli(unittest.TestCase):
         stub_cap_always_48k = _write_executable(
             os.path.join(self.tmpdir, "stub_cap_always_48k.py"),
             "#!/usr/bin/env python3\n"
-            "import math, random, struct, sys, wave\n"
+            "import math, random, signal, struct, sys, time, wave\n"
             "out = sys.argv[1]\n"
             "actual_rate = 48000\n"
+            "running = True\n"
+            "def _stop(s, f):\n"
+            "    global running\n"
+            "    running = False\n"
+            "signal.signal(signal.SIGINT, _stop)\n"
+            "with open(out + '.ready', 'w') as rf:\n"
+            "    rf.write('ready')\n"
+            "while running:\n"
+            "    time.sleep(0.01)\n"
             "n = 16384\n"
             "rng = random.Random(19)\n"
             "vals = [int(round(32767 * max(-0.99, min(0.99, "
@@ -1958,9 +1989,18 @@ class TestUltrasonicHardeningLockScopingAndCli(unittest.TestCase):
         stub_cap_32 = _write_executable(
             os.path.join(self.tmpdir, "stub_cap_32frames.py"),
             "#!/usr/bin/env python3\n"
-            "import math, struct, sys, wave\n"
+            "import math, signal, struct, sys, time, wave\n"
             "out = sys.argv[1]\n"
             "rate = int(sys.argv[sys.argv.index('-r') + 1])\n"
+            "running = True\n"
+            "def _stop(s, f):\n"
+            "    global running\n"
+            "    running = False\n"
+            "signal.signal(signal.SIGINT, _stop)\n"
+            "with open(out + '.ready', 'w') as rf:\n"
+            "    rf.write('ready')\n"
+            "while running:\n"
+            "    time.sleep(0.01)\n"
             "n = 32\n"
             "vals = [int(round(0.4 * 32767 * math.sin(2*math.pi*19000*i/rate))) or 1 for i in range(n)]\n"
             "with wave.open(out, 'wb') as wf:\n"
@@ -2160,9 +2200,18 @@ class TestUltrasonicHardeningLockScopingAndCli(unittest.TestCase):
         stub_cap_64_wn = _write_executable(
             os.path.join(self.tmpdir, "stub_cap_64_wn.py"),
             "#!/usr/bin/env python3\n"
-            "import random, struct, sys, wave\n"
+            "import random, signal, struct, sys, time, wave\n"
             "out = sys.argv[1]\n"
             "rate = int(sys.argv[sys.argv.index('-r') + 1])\n"
+            "running = True\n"
+            "def _stop(s, f):\n"
+            "    global running\n"
+            "    running = False\n"
+            "signal.signal(signal.SIGINT, _stop)\n"
+            "with open(out + '.ready', 'w') as rf:\n"
+            "    rf.write('ready')\n"
+            "while running:\n"
+            "    time.sleep(0.01)\n"
             "rng = random.Random(42)\n"
             "vals = [int(round(32767 * rng.uniform(-0.5, 0.5))) or 1 for _ in range(64)]\n"
             "with wave.open(out, 'wb') as wf:\n"
@@ -2539,6 +2588,795 @@ class TestPerRatePassbandAndAutoLoad(unittest.TestCase):
         data = json.loads(proc.stdout)
         self.assertEqual(data["status"], "OK")
         self.assertEqual(data["ber"]["bit_errors"], 0)
+
+
+class TestFailClosedAudioProbeAndGateValidation(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.mkdtemp(prefix="ghost_fail_closed_test_")
+        self.alsa_lock = os.path.join(self.tmpdir, "alsa_pcm0c8.lock")
+        self.inst_lock = os.path.join(self.tmpdir, "ultrasonic_modem.lock")
+        self.jsonl_path = os.path.join(self.tmpdir, "ultrasonic_modem.jsonl")
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def test_concurrent_duplex_fast_exiting_tinycap_returns_standby_and_not_verified(self) -> None:
+        import signal
+        import struct
+        import wave
+
+        play_sentinel = os.path.join(self.tmpdir, "conc_play_ran.sentinel")
+        pregen_wav = os.path.join(self.tmpdir, "pregen_conc_fast.wav")
+        vals = [
+            int(round(0.4 * 32767 * math.sin(2.0 * math.pi * 19000.0 * i / 48000.0)))
+            for i in range(8192)
+        ]
+        with wave.open(pregen_wav, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(48000)
+            wf.writeframes(struct.pack("<%dh" % len(vals), *vals))
+
+        fast_cap = _write_executable(
+            os.path.join(self.tmpdir, "fast_cap_0.py"),
+            "#!/usr/bin/env python3\n"
+            "import os, sys\n"
+            f"os.replace({pregen_wav!r}, sys.argv[1])\n"
+            "os._exit(0)\n",
+        )
+        tracking_play = _write_executable(
+            os.path.join(self.tmpdir, "tracking_play.py"),
+            "#!/usr/bin/env python3\n"
+            "import sys\n"
+            f"with open({play_sentinel!r}, 'w') as fh:\n"
+            "    fh.write('ran')\n"
+            "sys.exit(0)\n",
+        )
+
+        from unittest import mock
+
+        orig_wait = hf_sweep.acoustic_probe._wait_capture_ready
+
+        def _wait_after_fast_exit(proc, cap_wav, *args, **kwargs):
+            proc.wait(timeout=5.0)
+            return orig_wait(proc, cap_wav, *args, **kwargs)
+
+        with mock.patch.object(
+            hf_sweep.acoustic_probe,
+            "_wait_capture_ready",
+            side_effect=_wait_after_fast_exit,
+        ):
+            conc = hf_sweep.run_concurrent_duplex_probe(
+                rate=48000,
+                tone_hz=19000.0,
+                window_s=1.0,
+                tinycap_bin=fast_cap,
+                tinyplay_bin=tracking_play,
+                alsa_lock=self.alsa_lock,
+            )
+        self.assertEqual(conc["status"], STANDBY_UNSUPPORTED_RATE)
+        self.assertIsNone(conc["play_returncode"])
+        self.assertIsNone(conc["metrics"])
+        self.assertFalse(os.path.exists(play_sentinel))
+        self.assertIn("tinyplay did not start", conc.get("detail", ""))
+
+        assumptions = hf_sweep._evaluate_hardware_assumptions(
+            bin_results=[],
+            duplex_matrix={
+                "sequential_half_duplex": {
+                    "status": "OK",
+                    "rate_hz": 48000,
+                    "captured_sample_rate_hz": 48000,
+                    "channels": 1,
+                    "captured_channels": 1,
+                },
+                "concurrent_duplex": conc,
+            },
+            passband={"usable": False},
+        )
+        self.assertNotEqual(
+            assumptions["concurrent_tinyplay_capture_duplex"],
+            "VERIFIED_CONCURRENT_OK",
+        )
+
+        # Direct _evaluate_hardware_assumptions checks for forged OK dicts
+        valid_conc = {
+            "status": "OK",
+            "rate_hz": 48000,
+            "captured_sample_rate_hz": 48000,
+            "channels": 1,
+            "captured_channels": 1,
+            "play_returncode": 0,
+            "metrics": {"snr_db": 25.0, "sample_rate_hz": 48000},
+        }
+        ok_assumptions = hf_sweep._evaluate_hardware_assumptions(
+            bin_results=[],
+            duplex_matrix={"concurrent_duplex": valid_conc},
+            passband={"usable": False},
+        )
+        self.assertEqual(
+            ok_assumptions["concurrent_tinyplay_capture_duplex"],
+            "VERIFIED_CONCURRENT_OK",
+        )
+
+        sigterm_conc = dict(valid_conc, play_returncode=-signal.SIGTERM)
+        sigterm_assumptions = hf_sweep._evaluate_hardware_assumptions(
+            bin_results=[],
+            duplex_matrix={"concurrent_duplex": sigterm_conc},
+            passband={"usable": False},
+        )
+        self.assertEqual(
+            sigterm_assumptions["concurrent_tinyplay_capture_duplex"],
+            "VERIFIED_CONCURRENT_OK",
+        )
+
+        for bad_overrides in (
+            {"play_returncode": None},
+            {"play_returncode": 1},
+            {"captured_sample_rate_hz": 96000},
+            {"captured_sample_rate_hz": None},
+            {"captured_channels": 2},
+            {"captured_channels": None},
+            {"metrics": None},
+            {"metrics": {"snr_db": float("inf"), "sample_rate_hz": 48000}},
+            {"metrics": {"snr_db": float("nan"), "sample_rate_hz": 48000}},
+        ):
+            bad_conc = dict(valid_conc, **bad_overrides)
+            bad_assumptions = hf_sweep._evaluate_hardware_assumptions(
+                bin_results=[],
+                duplex_matrix={"concurrent_duplex": bad_conc},
+                passband={"usable": False},
+            )
+            self.assertNotEqual(
+                bad_assumptions["concurrent_tinyplay_capture_duplex"],
+                "VERIFIED_CONCURRENT_OK",
+                f"Expected failure for overrides={bad_overrides!r}",
+            )
+
+    def test_evaluate_stage1_graduation_gates_enforces_duplex_format_and_measurement(self) -> None:
+        valid_seq = {
+            "status": "OK",
+            "rate_hz": 48000,
+            "captured_sample_rate_hz": 48000,
+            "channels": 1,
+            "captured_channels": 1,
+            "clean_sigint_exit": True,
+            "non_zero_frames": 16384,
+        }
+        valid_conc_ok = {
+            "status": "OK",
+            "rate_hz": 48000,
+            "captured_sample_rate_hz": 48000,
+            "channels": 1,
+            "captured_channels": 1,
+            "play_returncode": 0,
+            "clean_sigint_exit": True,
+            "non_zero_frames": 16384,
+            "metrics": {"snr_db": 24.0, "sample_rate_hz": 48000},
+        }
+        valid_conc_half_duplex = {
+            "status": STANDBY_UNSUPPORTED_RATE,
+            "rate_hz": 48000,
+            "play_returncode": 1,
+        }
+
+        # Both sequential OK and concurrent measured (OK or STANDBY_UNSUPPORTED_RATE) -> PASS
+        for conc in (valid_conc_ok, valid_conc_half_duplex):
+            gates = hf_sweep.evaluate_stage1_graduation_gates(
+                {"usable": True},
+                {"sequential_half_duplex": valid_seq, "concurrent_duplex": conc},
+            )
+            self.assertEqual(gates["stage_1_duplex_characterization"]["status"], "PASS")
+
+        # Fail cases: concurrent_duplex=None, rate mismatch, channel mismatch,
+        # clean_sigint_exit=False, non_zero_frames=0, unverified concurrent OK
+        fail_matrices = [
+            {"sequential_half_duplex": valid_seq, "concurrent_duplex": None},
+            {
+                "sequential_half_duplex": dict(valid_seq, captured_sample_rate_hz=16000),
+                "concurrent_duplex": valid_conc_ok,
+            },
+            {
+                "sequential_half_duplex": dict(valid_seq, captured_channels=2),
+                "concurrent_duplex": valid_conc_ok,
+            },
+            {
+                "sequential_half_duplex": dict(valid_seq, clean_sigint_exit=False),
+                "concurrent_duplex": valid_conc_ok,
+            },
+            {
+                "sequential_half_duplex": dict(valid_seq, non_zero_frames=0),
+                "concurrent_duplex": valid_conc_ok,
+            },
+            {
+                "sequential_half_duplex": valid_seq,
+                "concurrent_duplex": dict(valid_conc_ok, play_returncode=None),
+            },
+        ]
+        for matrix in fail_matrices:
+            gates = hf_sweep.evaluate_stage1_graduation_gates({"usable": True}, matrix)
+            self.assertEqual(
+                gates["stage_1_duplex_characterization"]["status"],
+                "FAIL",
+                f"Expected FAIL for duplex_matrix={matrix!r}",
+            )
+
+    def test_select_passband_carriers_rejects_nonfinite_snr_rate_and_channel_mismatch(self) -> None:
+        bad_bins = [
+            {
+                "status": "OK",
+                "rate_hz": 48000,
+                "captured_sample_rate_hz": 48000,
+                "channels": 1,
+                "captured_channels": 1,
+                "tone_hz": 19000.0,
+                "metrics": {"snr_db": float("inf"), "sample_rate_hz": 48000},
+            },
+            {
+                "status": "OK",
+                "rate_hz": 48000,
+                "captured_sample_rate_hz": 48000,
+                "channels": 1,
+                "captured_channels": 1,
+                "tone_hz": 20000.0,
+                "metrics": {"snr_db": float("nan"), "sample_rate_hz": 48000},
+            },
+            {
+                "status": "OK",
+                "rate_hz": 96000,
+                "captured_sample_rate_hz": 48000,
+                "channels": 1,
+                "captured_channels": 1,
+                "tone_hz": 19000.0,
+                "metrics": {"snr_db": 28.0, "sample_rate_hz": 48000},
+            },
+            {
+                "status": "OK",
+                "rate_hz": 96000,
+                "captured_sample_rate_hz": 48000,
+                "channels": 1,
+                "captured_channels": 1,
+                "tone_hz": 20000.0,
+                "metrics": {"snr_db": 30.0, "sample_rate_hz": 48000},
+            },
+            {
+                "status": "OK",
+                "rate_hz": 48000,
+                "captured_sample_rate_hz": 48000,
+                "channels": 1,
+                "captured_channels": 2,
+                "tone_hz": 19500.0,
+                "metrics": {"snr_db": 29.0, "sample_rate_hz": 48000},
+            },
+            {
+                "status": "OK",
+                "rate_hz": 48000,
+                "captured_sample_rate_hz": 48000,
+                "channels": 1,
+                "captured_channels": 2,
+                "tone_hz": 20500.0,
+                "metrics": {"snr_db": 29.0, "sample_rate_hz": 48000},
+            },
+        ]
+        pb = hf_sweep.select_passband_carriers(bad_bins)
+        self.assertFalse(pb["usable"])
+        self.assertEqual(pb["usable_bins"], [])
+        self.assertEqual(pb["recommended_bfsk_hz"], [])
+        self.assertIsNone(pb["recommended_sample_rate_hz"])
+
+    def test_stereo_wav_for_mono_request_rejected_across_hf_sweep_and_modem_rx(self) -> None:
+        import struct
+        import wave
+        from unittest import mock
+
+        stub_play = _write_executable(
+            os.path.join(self.tmpdir, "stereo_test_play.py"),
+            "#!/usr/bin/env python3\nimport sys\nsys.exit(0)\n",
+        )
+        # Stub tinycap that writes a 2-channel stereo WAV even when -c 1 is requested
+        stub_cap_stereo = _write_executable(
+            os.path.join(self.tmpdir, "stub_cap_stereo.py"),
+            "#!/usr/bin/env python3\n"
+            "import math, signal, struct, sys, time, wave\n"
+            "out = sys.argv[1]\n"
+            "rate = int(sys.argv[sys.argv.index('-r') + 1])\n"
+            "running = True\n"
+            "def _stop(s, f):\n"
+            "    global running\n"
+            "    running = False\n"
+            "signal.signal(signal.SIGINT, _stop)\n"
+            "with open(out + '.ready', 'w') as rf:\n"
+            "    rf.write('ready')\n"
+            "while running:\n"
+            "    time.sleep(0.01)\n"
+            "n = 8192\n"
+            "buf = []\n"
+            "for i in range(n):\n"
+            "    s = int(round(0.4 * 32767 * math.sin(2*math.pi*19000*i/rate)))\n"
+            "    buf.extend((s, s))\n"
+            "with wave.open(out, 'wb') as wf:\n"
+            "    wf.setnchannels(2); wf.setsampwidth(2); wf.setframerate(rate)\n"
+            "    wf.writeframes(struct.pack('<%dh' % len(buf), *buf))\n"
+            "sys.exit(0)\n",
+        )
+
+        # 1. Sequential half-duplex probe rejects stereo WAV under -c 1
+        seq_res = hf_sweep.run_sequential_half_duplex_probe(
+            rate=48000,
+            tone_hz=19000.0,
+            window_s=1.0,
+            tinycap_bin=stub_cap_stereo,
+            tinyplay_bin=stub_play,
+            alsa_lock=self.alsa_lock,
+        )
+        self.assertEqual(seq_res["status"], STANDBY_UNSUPPORTED_RATE)
+        self.assertEqual(seq_res["captured_channels"], 2)
+        self.assertIn("channel mismatch", seq_res.get("detail", ""))
+
+        # 2. Concurrent duplex probe rejects stereo WAV under -c 1
+        conc_res = hf_sweep.run_concurrent_duplex_probe(
+            rate=48000,
+            tone_hz=19000.0,
+            window_s=1.0,
+            tinycap_bin=stub_cap_stereo,
+            tinyplay_bin=stub_play,
+            alsa_lock=self.alsa_lock,
+        )
+        self.assertEqual(conc_res["status"], STANDBY_UNSUPPORTED_RATE)
+        self.assertEqual(conc_res["captured_channels"], 2)
+        self.assertIsNone(conc_res["metrics"])
+        self.assertIn("channel mismatch", conc_res.get("detail", ""))
+
+        # 3. demodulate_wav exposes captured_channels for both stereo and mono WAVs
+        payload = b"STEREO-CHECK-0001"
+        mod = modem.modulate_packet(
+            payload,
+            modulation=modem.MOD_BFSK,
+            fec=modem.FEC_HAMMING74,
+            carriers_hz=(19000.0, 20000.0),
+            sample_rate=48000,
+        )
+        mono_wav = os.path.join(self.tmpdir, "pkt_mono.wav")
+        modem.write_pcm16_wav(mono_wav, mod["samples"], 48000)
+        mono_demod = modem.demodulate_wav(
+            mono_wav,
+            modulation=modem.MOD_BFSK,
+            fec=modem.FEC_HAMMING74,
+            carriers_hz=(19000.0, 20000.0),
+        )
+        self.assertTrue(mono_demod["decoded"])
+        self.assertEqual(mono_demod["captured_channels"], 1)
+
+        stereo_wav = os.path.join(self.tmpdir, "pkt_stereo.wav")
+        stereo_ints = []
+        for s in mod["samples"]:
+            iv = int(max(-32767, min(32767, round(s * 32767.0))))
+            stereo_ints.extend((iv, iv))
+        with wave.open(stereo_wav, "wb") as wf:
+            wf.setnchannels(2)
+            wf.setsampwidth(2)
+            wf.setframerate(48000)
+            wf.writeframes(struct.pack("<%dh" % len(stereo_ints), *stereo_ints))
+
+        stereo_demod = modem.demodulate_wav(
+            stereo_wav,
+            modulation=modem.MOD_BFSK,
+            fec=modem.FEC_HAMMING74,
+            carriers_hz=(19000.0, 20000.0),
+        )
+        self.assertEqual(stereo_demod["captured_channels"], 2)
+
+        # 4. modem.receive_packet rejects stereo WAV under -c 1 WITHOUT running demodulation
+        stub_cap_pkt_stereo = _write_executable(
+            os.path.join(self.tmpdir, "stub_cap_pkt_stereo.py"),
+            "#!/usr/bin/env python3\n"
+            "import shutil, sys\n"
+            f"shutil.copyfile({stereo_wav!r}, sys.argv[1])\n"
+            "sys.exit(0)\n",
+        )
+        rx_jsonl = os.path.join(self.tmpdir, "rx_stereo.jsonl")
+        with mock.patch.object(modem, "demodulate_wav") as mock_demod:
+            rx_res = modem.receive_packet(
+                modulation=modem.MOD_BFSK,
+                fec=modem.FEC_HAMMING74,
+                carriers_hz=(19000.0, 20000.0),
+                sample_rate=48000,
+                window_s=1.0,
+                tinycap_bin=stub_cap_pkt_stereo,
+                alsa_lock=self.alsa_lock,
+                lock_file=self.inst_lock,
+                jsonl_path=rx_jsonl,
+                env={ENV_OPT_IN: "1"},
+            )
+        mock_demod.assert_not_called()
+        self.assertEqual(rx_res["status"], STANDBY_UNSUPPORTED_RATE)
+        self.assertTrue(rx_res["standby"])
+        self.assertEqual(rx_res["captured_channels"], 2)
+        self.assertIn("channel mismatch", rx_res.get("detail", ""))
+        self.assertFalse(os.path.exists(rx_jsonl))
+
+
+class TestFailClosedSweepReportLoader(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.mkdtemp(prefix="test_ultrasonic_fail_closed_")
+        self.alsa_lock = os.path.join(self.tmpdir, "alsa.lock")
+        self.inst_lock = os.path.join(self.tmpdir, "inst.lock")
+        self.jsonl_path = os.path.join(self.tmpdir, "events.jsonl")
+        self.sentinel = os.path.join(self.tmpdir, "spawned.flag")
+        self.sentinel_bin = _write_executable(
+            os.path.join(self.tmpdir, "sentinel_audio.py"),
+            "#!/usr/bin/env python3\n"
+            "import sys\n"
+            f"open({self.sentinel!r}, 'w').write('SPAWNED')\n"
+            "sys.exit(0)\n",
+        )
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def _write_text(self, name: str, content: str) -> str:
+        path = os.path.join(self.tmpdir, name)
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(content)
+        return path
+
+    def _write_json(self, name: str, obj: object) -> str:
+        return self._write_text(name, json.dumps(obj))
+
+    def test_corrupt_unreadable_non_object_and_non_regular_reports_fail_closed(self) -> None:
+        invalid_utf8 = os.path.join(self.tmpdir, "invalid_utf8.json")
+        with open(invalid_utf8, "wb") as fh:
+            fh.write(b"\xff\xfe\xfd")
+
+        dir_path = os.path.join(self.tmpdir, "report_dir")
+        os.mkdir(dir_path)
+
+        broken_link = os.path.join(self.tmpdir, "broken_link.json")
+        os.symlink(os.path.join(self.tmpdir, "does_not_exist.json"), broken_link)
+
+        cases = [
+            ("truncated", self._write_text("truncated.json", '{"status": "OK", "passband": {')),
+            ("empty", self._write_text("empty.json", "")),
+            ("list_root", self._write_text("list_root.json", "[]")),
+            ("null_root", self._write_text("null_root.json", "null")),
+            ("string_root", self._write_text("string_root.json", '"not-an-object"')),
+            ("int_root", self._write_text("int_root.json", "48000")),
+            ("invalid_utf8", invalid_utf8),
+            ("directory", dir_path),
+            ("broken_symlink", broken_link),
+            ("passband_null", self._write_json("pb_null.json", {"passband": None})),
+            ("passband_list", self._write_json("pb_list.json", {"passband": [19000, 20000]})),
+            ("passband_str", self._write_json("pb_str.json", {"passband": "bad"})),
+            (
+                "per_rate_list",
+                self._write_json(
+                    "pr_list.json",
+                    {
+                        "passband": {
+                            "usable": True,
+                            "recommended_bfsk_hz": [19000.0, 20000.0],
+                            "per_rate": [],
+                        }
+                    },
+                ),
+            ),
+            (
+                "per_rate_null",
+                self._write_json(
+                    "pr_null.json",
+                    {
+                        "passband": {
+                            "usable": True,
+                            "recommended_bfsk_hz": [19000.0, 20000.0],
+                            "per_rate": None,
+                        }
+                    },
+                ),
+            ),
+        ]
+
+        for label, path in cases:
+            with self.subTest(case=label):
+                prof_auto = modem.load_profile_from_sweep_report(
+                    path, modulation=modem.MOD_BFSK, sample_rate=None
+                )
+                self.assertFalse(prof_auto["usable"])
+                self.assertEqual(prof_auto["carriers_hz"], ())
+                self.assertEqual(prof_auto["report_path"], path)
+                self.assertTrue(prof_auto["detail"])
+
+                prof_48k = modem.load_profile_from_sweep_report(
+                    path, modulation=modem.MOD_BFSK, sample_rate=48000
+                )
+                self.assertFalse(prof_48k["usable"])
+                self.assertEqual(prof_48k["carriers_hz"], ())
+                self.assertTrue(prof_48k["detail"])
+
+                # Backward-compatible carrier helper continues returning defaults
+                self.assertEqual(
+                    modem.load_carriers_from_sweep_report(path, modulation=modem.MOD_BFSK),
+                    modem.DEFAULT_BFSK_CARRIERS,
+                )
+
+        # Non-mapping per_rate entry for an explicit rate also fails closed
+        bad_entry = self._write_json(
+            "bad_per_rate_entry.json",
+            {
+                "passband": {
+                    "usable": True,
+                    "recommended_sample_rate_hz": 48000,
+                    "recommended_bfsk_hz": [19000.0, 20000.0],
+                    "per_rate": {"48000": "corrupt"},
+                }
+            },
+        )
+        prof_bad_entry = modem.load_profile_from_sweep_report(
+            bad_entry, modulation=modem.MOD_BFSK, sample_rate=48000
+        )
+        self.assertFalse(prof_bad_entry["usable"])
+        self.assertTrue(prof_bad_entry["detail"])
+
+        # Unreadable file (skip permission check only if running as root)
+        if hasattr(os, "geteuid") and os.geteuid() != 0:
+            unreadable = self._write_json(
+                "unreadable.json",
+                {"passband": {"usable": True, "recommended_bfsk_hz": [19000.0, 20000.0]}},
+            )
+            os.chmod(unreadable, 0o000)
+            try:
+                prof_unreadable = modem.load_profile_from_sweep_report(
+                    unreadable, modulation=modem.MOD_BFSK, sample_rate=None
+                )
+                self.assertFalse(prof_unreadable["usable"])
+                self.assertTrue(prof_unreadable["detail"])
+                self.assertEqual(
+                    modem.load_carriers_from_sweep_report(unreadable, modulation=modem.MOD_BFSK),
+                    modem.DEFAULT_BFSK_CARRIERS,
+                )
+            finally:
+                os.chmod(unreadable, 0o600)
+
+    def test_malformed_recommended_sample_rate_fails_closed_without_legacy_fallthrough(self) -> None:
+        bad_rates = ["96000Hz", "48000", True, False, 48000.0, 0, -48000]
+        for idx, bad_rate in enumerate(bad_rates):
+            with self.subTest(bad_rate=bad_rate):
+                # With per_rate marking 48000 unusable and 96000 usable
+                with_per_rate = self._write_json(
+                    f"malformed_rec_pr_{idx}.json",
+                    {
+                        "status": "OK",
+                        "passband": {
+                            "usable": True,
+                            "recommended_sample_rate_hz": bad_rate,
+                            "recommended_bfsk_hz": [19500.0, 20500.0],
+                            "per_rate": {
+                                "48000": {"rate_hz": 48000, "usable": False, "recommended_bfsk_hz": []},
+                                "96000": {
+                                    "rate_hz": 96000,
+                                    "usable": True,
+                                    "recommended_bfsk_hz": [19500.0, 20500.0],
+                                },
+                            },
+                        },
+                    },
+                )
+                for req in (None, 48000):
+                    prof = modem.load_profile_from_sweep_report(
+                        with_per_rate, modulation=modem.MOD_BFSK, sample_rate=req
+                    )
+                    self.assertFalse(prof["usable"])
+                    self.assertEqual(prof["usable_rates_hz"], [96000])
+                    self.assertIn("recommended_sample_rate_hz", prof["detail"])
+
+                # Without per_rate: must NOT fall through to legacy unlabeled branch
+                without_per_rate = self._write_json(
+                    f"malformed_rec_nopr_{idx}.json",
+                    {
+                        "status": "OK",
+                        "passband": {
+                            "usable": True,
+                            "recommended_sample_rate_hz": bad_rate,
+                            "recommended_bfsk_hz": [19000.0, 20000.0],
+                        },
+                    },
+                )
+                for req in (None, 48000):
+                    prof = modem.load_profile_from_sweep_report(
+                        without_per_rate, modulation=modem.MOD_BFSK, sample_rate=req
+                    )
+                    self.assertFalse(prof["usable"])
+                    self.assertEqual(prof["usable_rates_hz"], [])
+                    self.assertIn("recommended_sample_rate_hz", prof["detail"])
+
+    def test_absent_recommended_rate_checks_per_rate_and_preserves_legacy_and_missing(self) -> None:
+        # 1. Absent recommended_sample_rate_hz + per_rate marks 48000 unusable -> fail closed
+        no_rec_48k_unusable = self._write_json(
+            "no_rec_48k_unusable.json",
+            {
+                "status": "OK",
+                "passband": {
+                    "usable": True,
+                    "recommended_bfsk_hz": [19500.0, 20500.0],
+                    "per_rate": {
+                        "48000": {"rate_hz": 48000, "usable": False, "recommended_bfsk_hz": []},
+                        "96000": {
+                            "rate_hz": 96000,
+                            "usable": True,
+                            "recommended_bfsk_hz": [19500.0, 20500.0],
+                        },
+                    },
+                },
+            },
+        )
+        prof_unusable = modem.load_profile_from_sweep_report(
+            no_rec_48k_unusable, modulation=modem.MOD_BFSK, sample_rate=None
+        )
+        self.assertFalse(prof_unusable["usable"])
+        self.assertEqual(prof_unusable["usable_rates_hz"], [96000])
+        self.assertTrue(prof_unusable["detail"])
+
+        # 2. Absent recommended_sample_rate_hz + per_rate omits 48000 -> fail closed
+        no_rec_48k_missing = self._write_json(
+            "no_rec_48k_missing.json",
+            {
+                "status": "OK",
+                "passband": {
+                    "usable": True,
+                    "recommended_bfsk_hz": [19500.0, 20500.0],
+                    "per_rate": {
+                        "96000": {
+                            "rate_hz": 96000,
+                            "usable": True,
+                            "recommended_bfsk_hz": [19500.0, 20500.0],
+                        },
+                    },
+                },
+            },
+        )
+        prof_missing_48k = modem.load_profile_from_sweep_report(
+            no_rec_48k_missing, modulation=modem.MOD_BFSK, sample_rate=None
+        )
+        self.assertFalse(prof_missing_48k["usable"])
+        self.assertEqual(prof_missing_48k["usable_rates_hz"], [96000])
+
+        # 3. Absent recommended_sample_rate_hz + per_rate marks 48000 usable -> resolves 48000
+        no_rec_48k_ok = self._write_json(
+            "no_rec_48k_ok.json",
+            {
+                "status": "OK",
+                "passband": {
+                    "usable": True,
+                    "recommended_bfsk_hz": [19000.0, 20000.0],
+                    "per_rate": {
+                        "48000": {
+                            "rate_hz": 48000,
+                            "usable": True,
+                            "recommended_bfsk_hz": [19000.0, 20000.0],
+                        },
+                    },
+                },
+            },
+        )
+        prof_48k_ok = modem.load_profile_from_sweep_report(
+            no_rec_48k_ok, modulation=modem.MOD_BFSK, sample_rate=None
+        )
+        self.assertTrue(prof_48k_ok["usable"])
+        self.assertEqual(prof_48k_ok["sample_rate_hz"], 48000)
+        self.assertEqual(prof_48k_ok["carriers_hz"], (19000.0, 20000.0))
+
+        # 4. Valid legacy unlabeled report (no per_rate, no recommended_sample_rate_hz)
+        legacy_path = self._write_json(
+            "legacy_ok.json",
+            {
+                "status": "OK",
+                "passband": {
+                    "usable": True,
+                    "recommended_bfsk_hz": [19000.0, 20000.0],
+                },
+            },
+        )
+        for req in (None, 48000):
+            prof_legacy = modem.load_profile_from_sweep_report(
+                legacy_path, modulation=modem.MOD_BFSK, sample_rate=req
+            )
+            self.assertTrue(prof_legacy["usable"])
+            self.assertEqual(prof_legacy["sample_rate_hz"], 48000)
+            self.assertEqual(prof_legacy["carriers_hz"], (19000.0, 20000.0))
+
+        # 5. Absent report path still returns default fallback
+        absent_path = os.path.join(self.tmpdir, "absent_sweep_report.json")
+        prof_default = modem.load_profile_from_sweep_report(
+            absent_path, modulation=modem.MOD_BFSK, sample_rate=None
+        )
+        self.assertTrue(prof_default["usable"])
+        self.assertEqual(prof_default["source"], "default")
+        self.assertEqual(prof_default["sample_rate_hz"], modem.DEFAULT_SAMPLE_RATE)
+        self.assertEqual(prof_default["carriers_hz"], modem.DEFAULT_BFSK_CARRIERS)
+
+    def test_tx_and_rx_standby_hf_unusable_zero_spawns_and_zero_alsa_lock_on_corrupt_reports(self) -> None:
+        from unittest import mock
+
+        dir_path = os.path.join(self.tmpdir, "dir_report")
+        os.mkdir(dir_path)
+
+        malformed_rate_path = self._write_json(
+            "tx_rx_malformed_rate.json",
+            {
+                "status": "OK",
+                "passband": {
+                    "usable": True,
+                    "recommended_sample_rate_hz": "96000Hz",
+                    "recommended_bfsk_hz": [19500.0, 20500.0],
+                    "per_rate": {
+                        "48000": {"rate_hz": 48000, "usable": False, "recommended_bfsk_hz": []},
+                        "96000": {
+                            "rate_hz": 96000,
+                            "usable": True,
+                            "recommended_bfsk_hz": [19500.0, 20500.0],
+                        },
+                    },
+                },
+            },
+        )
+
+        fixtures = [
+            ("truncated", self._write_text("tx_rx_trunc.json", '{"passband": {'), []),
+            ("empty", self._write_text("tx_rx_empty.json", ""), []),
+            ("list_root", self._write_text("tx_rx_list.json", "[]"), []),
+            ("null_root", self._write_text("tx_rx_null.json", "null"), []),
+            ("directory", dir_path, []),
+            ("non_mapping_passband", self._write_json("tx_rx_pb_list.json", {"passband": []}), []),
+            ("malformed_rate", malformed_rate_path, [96000]),
+        ]
+
+        for label, fixture_path, expected_rates in fixtures:
+            with self.subTest(fixture=label):
+                with mock.patch.object(
+                    modem.acoustic_probe,
+                    "acquire_alsa_lock_nb",
+                    side_effect=AssertionError("ALSA_LOCK must not be acquired on unusable report"),
+                ) as mock_alsa:
+                    tx_res = modem.transmit_packet(
+                        b"FAIL-CLOSED-TX",
+                        modulation=modem.MOD_BFSK,
+                        fec=modem.FEC_HAMMING74,
+                        sweep_report_path=fixture_path,
+                        sample_rate=None,
+                        window_s=2.0,
+                        tinyplay_bin=self.sentinel_bin,
+                        alsa_lock=self.alsa_lock,
+                        lock_file=self.inst_lock,
+                        jsonl_path=self.jsonl_path,
+                        env={ENV_OPT_IN: "1"},
+                    )
+                    self.assertEqual(tx_res["status"], STANDBY_HF_UNUSABLE)
+                    self.assertTrue(tx_res["standby"])
+                    self.assertEqual(tx_res["reason"], STANDBY_HF_UNUSABLE)
+                    self.assertEqual(tx_res["sweep_report_path"], fixture_path)
+                    self.assertEqual(tx_res["usable_sample_rates_hz"], expected_rates)
+                    self.assertTrue(tx_res["detail"])
+
+                    rx_res = modem.receive_packet(
+                        modulation=modem.MOD_BFSK,
+                        fec=modem.FEC_HAMMING74,
+                        sweep_report_path=fixture_path,
+                        sample_rate=None,
+                        window_s=1.0,
+                        tinycap_bin=self.sentinel_bin,
+                        alsa_lock=self.alsa_lock,
+                        lock_file=self.inst_lock,
+                        jsonl_path=self.jsonl_path,
+                        env={ENV_OPT_IN: "1"},
+                    )
+                    self.assertEqual(rx_res["status"], STANDBY_HF_UNUSABLE)
+                    self.assertTrue(rx_res["standby"])
+                    self.assertEqual(rx_res["reason"], STANDBY_HF_UNUSABLE)
+                    self.assertEqual(rx_res["sweep_report_path"], fixture_path)
+                    self.assertEqual(rx_res["usable_sample_rates_hz"], expected_rates)
+                    self.assertTrue(rx_res["detail"])
+
+                    mock_alsa.assert_not_called()
+                    self.assertFalse(os.path.exists(self.sentinel))
 
 
 if __name__ == "__main__":

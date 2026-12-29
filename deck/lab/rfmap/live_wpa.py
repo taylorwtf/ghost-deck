@@ -8,10 +8,11 @@ Wraps ``WpaSignalClient`` from ``deck/lab/wifi_motion_lab.py`` with:
 - Bounded per-BSSID sliding window (``collections.deque`` with fixed ``maxlen``,
   maximum sample age, and tracked-BSSID cap) to compute real measured
   ``rssi_dbm`` and ``variance_dbm2`` within the 350 MB RSS budget.
-- Strict ZERO-MOCK semantics: ``WPA_SOCKET_MOUNT_MISSING`` and
-  ``WPA_CTRL_UNRESPONSIVE`` (or empty/invalid scan results) return missing RF
-  input so ``RoomOccupancyScorer`` emits ``STANDBY`` (``NO_RF_INPUT``), and
-  variance is ``0.0`` whenever fewer than two real samples exist.
+- Strict ZERO-MOCK semantics: ``WPA_SOCKET_MOUNT_MISSING``,
+  ``WPA_CTRL_UNRESPONSIVE``, and ``WPA_CTRL_TRUNCATED`` (or empty/invalid scan
+  results) return missing RF input so ``RoomOccupancyScorer`` emits ``STANDBY``
+  (``NO_RF_INPUT``), and variance is ``0.0`` whenever fewer than two real
+  samples exist.
 """
 
 from __future__ import annotations
@@ -35,6 +36,7 @@ FATAL_WPA_ERRORS = frozenset(
     {
         "WPA_SOCKET_MOUNT_MISSING",
         "WPA_CTRL_UNRESPONSIVE",
+        "WPA_CTRL_TRUNCATED",
     }
 )
 

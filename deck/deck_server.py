@@ -4879,10 +4879,10 @@ _INSIGHTS_AGG_SELECT = """
     SUM(CASE WHEN r.ts >= ? THEN 1 ELSE 0 END) AS m60,
     MIN(CASE WHEN r.ts >= ? THEN r.ts END) AS first60,
     MAX(CASE WHEN r.ts >= ? THEN r.ts END) AS last60,
-    SUM(CASE WHEN r.ts >= ? THEN (r.ts - ?) / 3600.0 ELSE 0.0 END) AS sx,
-    SUM(CASE WHEN r.ts >= ? THEN r.v ELSE 0.0 END) AS sy,
-    SUM(CASE WHEN r.ts >= ? THEN ((r.ts - ?) / 3600.0) * ((r.ts - ?) / 3600.0) ELSE 0.0 END) AS sxx,
-    SUM(CASE WHEN r.ts >= ? THEN ((r.ts - ?) / 3600.0) * r.v ELSE 0.0 END) AS sxy
+    COALESCE(SUM(CASE WHEN r.ts >= ? THEN (r.ts - ?) / 3600.0 ELSE 0.0 END), 0.0) AS sx,
+    COALESCE(SUM(CASE WHEN r.ts >= ? THEN r.v ELSE 0.0 END), 0.0) AS sy,
+    COALESCE(SUM(CASE WHEN r.ts >= ? THEN ((r.ts - ?) / 3600.0) * ((r.ts - ?) / 3600.0) ELSE 0.0 END), 0.0) AS sxx,
+    COALESCE(SUM(CASE WHEN r.ts >= ? THEN ((r.ts - ?) / 3600.0) * r.v ELSE 0.0 END), 0.0) AS sxy
 """
 
 _INSIGHTS_AGG_SQL = (
@@ -4894,6 +4894,8 @@ _INSIGHTS_AGG_SQL = (
     "SELECT" + _INSIGHTS_AGG_SELECT +
     "FROM active_keys ak\n"
     "CROSS JOIN rssi_hist r ON r.key = ak.key AND r.ts >= ?\n"
+    "    AND r.ts IS NOT NULL AND typeof(r.ts) IN ('integer', 'real')\n"
+    "    AND r.v IS NOT NULL AND typeof(r.v) IN ('integer', 'real')\n"
     "GROUP BY r.key, h\n"
 )
 
@@ -4901,6 +4903,8 @@ _INSIGHTS_AGG_LEGACY_SQL = (
     "SELECT" + _INSIGHTS_AGG_SELECT +
     "FROM rssi_hist r\n"
     "WHERE r.ts >= ?\n"
+    "    AND r.ts IS NOT NULL AND typeof(r.ts) IN ('integer', 'real')\n"
+    "    AND r.v IS NOT NULL AND typeof(r.v) IN ('integer', 'real')\n"
     "GROUP BY +r.key, h\n"
 )
 
@@ -4936,35 +4940,95 @@ def insights_bundle():
             key, h, cnt, min_ts, max_ts, last_pack, peak_pack,
             m60, first60, last60, sx, sy, sxx, sxy,
         ) in cur:
+            if (
+                key is None
+                or h is None
+                or cnt is None
+                or cnt <= 0
+                or min_ts is None
+                or max_ts is None
+                or not isinstance(last_pack, str)
+                or not isinstance(peak_pack, str)
+            ):
+                continue
+            try:
+                h_i = int(h)
+                min_ts_f = float(min_ts)
+                max_ts_f = float(max_ts)
+            except (TypeError, ValueError):
+                continue
+            if not (0 <= h_i <= 23 and math.isfinite(min_ts_f) and math.isfinite(max_ts_f)):
+                continue
+            row_m60 = 0
+            row_first60 = None
+            row_last60 = None
+            row_sx = 0.0
+            row_sy = 0.0
+            row_sxx = 0.0
+            row_sxy = 0.0
+            if (
+                m60
+                and first60 is not None
+                and last60 is not None
+                and sx is not None
+                and sy is not None
+                and sxx is not None
+                and sxy is not None
+            ):
+                try:
+                    f60 = float(first60)
+                    l60 = float(last60)
+                    fsx = float(sx)
+                    fsy = float(sy)
+                    fsxx = float(sxx)
+                    fsxy = float(sxy)
+                except (TypeError, ValueError):
+                    f60 = l60 = fsx = fsy = fsxx = fsxy = float("nan")
+                if (
+                    math.isfinite(f60)
+                    and math.isfinite(l60)
+                    and math.isfinite(fsx)
+                    and math.isfinite(fsy)
+                    and math.isfinite(fsxx)
+                    and math.isfinite(fsxy)
+                ):
+                    row_m60 = int(m60)
+                    row_first60 = f60
+                    row_last60 = l60
+                    row_sx = fsx
+                    row_sy = fsy
+                    row_sxx = fsxx
+                    row_sxy = fsxy
             st = agg.get(key)
             if st is None:
                 hours = [0] * 24
-                hours[h] = cnt
+                hours[h_i] = cnt
                 agg[key] = [
-                    cnt, min_ts, max_ts, last_pack, peak_pack,
-                    hours, m60, first60, last60, sx, sy, sxx, sxy,
+                    cnt, min_ts_f, max_ts_f, last_pack, peak_pack,
+                    hours, row_m60, row_first60, row_last60,
+                    row_sx, row_sy, row_sxx, row_sxy,
                 ]
             else:
                 st[0] += cnt
-                if min_ts < st[1]:
-                    st[1] = min_ts
-                if max_ts > st[2]:
-                    st[2] = max_ts
+                if min_ts_f < st[1]:
+                    st[1] = min_ts_f
+                if max_ts_f > st[2]:
+                    st[2] = max_ts_f
                 if last_pack > st[3]:
                     st[3] = last_pack
                 if peak_pack < st[4]:
                     st[4] = peak_pack
-                st[5][h] += cnt
-                if m60:
-                    st[6] += m60
-                    if st[7] is None or first60 < st[7]:
-                        st[7] = first60
-                    if st[8] is None or last60 > st[8]:
-                        st[8] = last60
-                    st[9] += sx
-                    st[10] += sy
-                    st[11] += sxx
-                    st[12] += sxy
+                st[5][h_i] += cnt
+                if row_m60:
+                    st[6] += row_m60
+                    if st[7] is None or row_first60 < st[7]:
+                        st[7] = row_first60
+                    if st[8] is None or row_last60 > st[8]:
+                        st[8] = row_last60
+                    st[9] += row_sx
+                    st[10] += row_sy
+                    st[11] += row_sxx
+                    st[12] += row_sxy
         names = {}
         try:
             for b, nm, m in c.execute("SELECT bssid,ssid,mhz FROM wifi"):
@@ -4989,21 +5053,40 @@ def insights_bundle():
             ) = st
             if n < INSIGHTS_MIN_SAMPLES:
                 continue
-            last_rssi = float(last_pack.rsplit("|", 1)[1])
-            peak_parts = peak_pack.split("|")
-            close_v = float(peak_parts[2])
-            close_ts = float(peak_parts[3])
+            if not isinstance(last_pack, str) or not isinstance(peak_pack, str):
+                continue
+            try:
+                last_parts = last_pack.rsplit("|", 1)
+                peak_parts = peak_pack.split("|")
+                if len(last_parts) != 2 or len(peak_parts) < 4:
+                    continue
+                last_rssi = float(last_parts[1])
+                close_v = float(peak_parts[2])
+                close_ts = float(peak_parts[3])
+            except (TypeError, ValueError):
+                continue
+            if not (
+                math.isfinite(last_rssi)
+                and math.isfinite(close_v)
+                and math.isfinite(close_ts)
+            ):
+                continue
             slope = 0.0
-            denom = m60 * sxx - sx * sx
             if (
                 m60 >= INSIGHTS_MIN_SAMPLES
                 and first60 is not None
+                and last60 is not None
+                and sx is not None
+                and sy is not None
+                and sxx is not None
+                and sxy is not None
                 and (last60 - first60) >= INSIGHTS_MIN_SPAN_S
-                and denom != 0
             ):
-                raw_slope = (m60 * sxy - sx * sy) / denom
-                if abs(round(raw_slope, 2)) <= INSIGHTS_MAX_SLOPE:
-                    slope = raw_slope
+                denom = m60 * sxx - sx * sx
+                if denom != 0 and math.isfinite(denom):
+                    raw_slope = (m60 * sxy - sx * sy) / denom
+                    if math.isfinite(raw_slope) and abs(round(raw_slope, 2)) <= INSIGHTS_MAX_SLOPE:
+                        slope = raw_slope
             note = notes.get(key, "")
             out["contacts"][key] = {
                 "n": n, "last_ago": int(now - last),

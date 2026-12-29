@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import ctypes
 import errno
-import time
 from typing import Any, Callable, Dict, Optional, Tuple
 
 from . import STATE_LIVE_GNSS
@@ -27,7 +26,7 @@ from .capabilities import (
     load_libc,
 )
 from .io_utils import errno_name
-from .sources import TimeSample
+from .sources import TimeSample, monotonic_raw_now
 
 DEFAULT_DEADBAND_S = 0.001  # 1 ms deadband
 DEFAULT_MAX_SLEW_S = 0.5  # 500 ms max per-pass kernel ADJ_OFFSET_SINGLESHOT slew
@@ -44,7 +43,7 @@ class ClockDiscipliner:
         libc: Optional[Any] = None,
         deadband_s: float = DEFAULT_DEADBAND_S,
         max_slew_s: float = DEFAULT_MAX_SLEW_S,
-        monotonic_fn: Callable[[], float] = time.monotonic,
+        monotonic_fn: Callable[[], float] = monotonic_raw_now,
     ) -> None:
         self.apply_enabled = bool(apply_enabled)
         self.capabilities = capabilities

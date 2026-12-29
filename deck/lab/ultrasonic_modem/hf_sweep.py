@@ -104,7 +104,7 @@ MODEM_PASSBAND_MIN_HZ = 18500.0
 MODEM_PASSBAND_MAX_HZ = 21500.0
 MIN_USABLE_SNR_DB = 10.0
 MIN_CARRIER_SPACING_HZ = 500.0
-MIN_NOISE_BINS = 4
+MIN_NOISE_BINS = acoustic_probe.MIN_NOISE_BINS
 DEFAULT_TONE_AMPLITUDE = 0.4
 
 
@@ -144,18 +144,11 @@ def analyze_tone_response(
 ) -> Optional[Dict[str, Any]]:
     """Measure tone SNR, noise floor, and 2nd/3rd harmonic distortion using radix-2 FFT.
 
-    Reuses ``acoustic_probe.compute_psd`` and ``acoustic_probe._median``.
+    Reuses ``acoustic_probe.compute_psd`` and ``acoustic_probe.compute_adjacent_noise_floor``.
     Returns None if sample_rate Nyquist or sample length is insufficient.
     """
     nyquist = sample_rate / 2.0
     if tone_hz <= 0.0 or tone_hz >= nyquist - 25.0:
-        return None
-    if (
-        not math.isfinite(noise_inner_hz)
-        or not math.isfinite(noise_outer_hz)
-        or noise_inner_hz <= 0.0
-        or noise_outer_hz <= noise_inner_hz
-    ):
         return None
 
     freqs, psd, n_fft, n_avg = acoustic_probe.compute_psd(list(samples), sample_rate)
@@ -163,27 +156,25 @@ def analyze_tone_response(
         return None
 
     df = float(sample_rate) / float(n_fft)
-    mainlobe_half_bw_hz = acoustic_probe.BLACKMAN_HARRIS_MAINLOBE_HALF_BINS * df
-    if mainlobe_half_bw_hz >= noise_inner_hz:
+    eps = 1e-20
+    noise_est = acoustic_probe.compute_adjacent_noise_floor(
+        freqs,
+        psd,
+        tone_hz,
+        sample_rate,
+        n_fft,
+        noise_inner_hz,
+        noise_outer_hz,
+        min_noise_bins=MIN_NOISE_BINS,
+        eps=eps,
+    )
+    if noise_est is None:
         return None
-    half_bw = max(20.0, df * 2.0)
+    noise_floor_power, noise_bins = noise_est
 
+    half_bw = max(20.0, df * 2.0)
     peak_hz, fund_power = _peak_bin_power(freqs, psd, tone_hz, half_bw)
 
-    noise_lo_1 = max(df, tone_hz - noise_outer_hz)
-    noise_hi_1 = max(df, tone_hz - noise_inner_hz)
-    noise_lo_2 = tone_hz + noise_inner_hz
-    noise_hi_2 = min(nyquist - df, tone_hz + noise_outer_hz)
-
-    noise_powers = [
-        psd[i]
-        for i, f in enumerate(freqs)
-        if (noise_lo_1 <= f <= noise_hi_1) or (noise_lo_2 <= f <= noise_hi_2)
-    ]
-    if len(noise_powers) < MIN_NOISE_BINS:
-        return None
-    eps = 1e-20
-    noise_floor_power = max(acoustic_probe._median(noise_powers), eps)
     noise_floor_db = 10.0 * math.log10(noise_floor_power)
     snr_db = 10.0 * math.log10(max(fund_power, eps) / noise_floor_power)
 
@@ -220,7 +211,7 @@ def analyze_tone_response(
         "bin_width_hz": round(df, 3),
         "peak_hz": round(peak_hz, 2),
         "fundamental_power": fund_power,
-        "noise_bins": len(noise_powers),
+        "noise_bins": noise_bins,
         "noise_floor_power": noise_floor_power,
         "noise_floor_db": round(noise_floor_db, 2),
         "snr_db": round(snr_db, 2),
@@ -259,13 +250,46 @@ def _select_carriers_for_rate_group(
         if entry.get("status") != "OK":
             continue
         metrics = entry.get("metrics") or {}
+        if not isinstance(metrics, Mapping):
+            continue
+        rate_hz = _extract_bin_rate_hz(entry)
+        captured_rate = entry.get("captured_sample_rate_hz")
+        if captured_rate is not None:
+            if rate_hz is None:
+                continue
+            try:
+                if int(captured_rate) != int(rate_hz):
+                    continue
+            except (TypeError, ValueError):
+                continue
+        metrics_rate = metrics.get("sample_rate_hz")
+        if metrics_rate is not None and entry.get("rate_hz") is not None:
+            try:
+                if int(metrics_rate) != int(entry["rate_hz"]):
+                    continue
+            except (TypeError, ValueError):
+                continue
+        captured_channels = entry.get("captured_channels")
+        if captured_channels is not None:
+            requested_channels = entry.get("channels", 1)
+            try:
+                if int(captured_channels) != int(requested_channels):
+                    continue
+            except (TypeError, ValueError):
+                continue
         snr = metrics.get("snr_db")
         freq = entry.get("tone_hz")
         if freq is None or snr is None:
             continue
-        f_val = float(freq)
-        if min_hz <= f_val <= max_hz and float(snr) >= min_snr_db:
-            candidates.append((f_val, float(snr)))
+        try:
+            f_val = float(freq)
+            snr_val = float(snr)
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(f_val) or not math.isfinite(snr_val):
+            continue
+        if min_hz <= f_val <= max_hz and snr_val >= min_snr_db:
+            candidates.append((f_val, snr_val))
 
     # Deduplicate by frequency within this sample rate only
     best_by_freq: Dict[float, float] = {}
@@ -413,6 +437,8 @@ def run_sequential_half_duplex_probe(
         "mode": "sequential_half_duplex",
         "rate_hz": int(rate),
         "captured_sample_rate_hz": None,
+        "channels": 1,
+        "captured_channels": None,
         "tone_hz": float(tone_hz),
         "window_s": win,
         "status": None,
@@ -545,27 +571,17 @@ def run_sequential_half_duplex_probe(
             result["detail"] = f"tinycap exited with code {cap_rc}"
             return result
 
-        try:
-            pcm = acoustic_probe.read_wav_pcm16(cap_wav)
-        except Exception as exc:
+        pcm, wav_err = acoustic_probe.read_and_validate_wav_pcm16(
+            cap_wav, expected_rate=rate, expected_channels=1
+        )
+        if pcm is not None:
+            result["captured_sample_rate_hz"] = int(pcm["sample_rate"])
+            result["captured_channels"] = int(pcm["channels"])
+            result["n_frames"] = pcm["n_frames"]
+            result["non_zero_frames"] = pcm["non_zero_frames"]
+        if wav_err is not None:
             result["status"] = STANDBY_UNSUPPORTED_RATE
-            result["detail"] = f"invalid wav output: {exc}"
-            return result
-
-        captured_rate = int(pcm["sample_rate"])
-        result["captured_sample_rate_hz"] = captured_rate
-        result["n_frames"] = pcm["n_frames"]
-        result["non_zero_frames"] = pcm["non_zero_frames"]
-        if captured_rate != int(rate):
-            result["status"] = STANDBY_UNSUPPORTED_RATE
-            result["detail"] = (
-                f"captured WAV sample rate mismatch: requested {int(rate)} Hz, "
-                f"got {captured_rate} Hz"
-            )
-            return result
-        if pcm["n_frames"] <= 0 or pcm["non_zero_frames"] <= 0:
-            result["status"] = STANDBY_UNSUPPORTED_RATE
-            result["detail"] = "empty or all-zero PCM capture"
+            result["detail"] = wav_err
             return result
 
         result["metrics"] = None
@@ -608,6 +624,8 @@ def run_concurrent_duplex_probe(
         "mode": "concurrent_duplex",
         "rate_hz": int(rate),
         "captured_sample_rate_hz": None,
+        "channels": 1,
+        "captured_channels": None,
         "tone_hz": float(tone_hz),
         "window_s": win,
         "status": None,
@@ -677,47 +695,23 @@ def run_concurrent_duplex_probe(
             "-r",
             str(rate),
         ]
-        cap_proc = subprocess.Popen(
-            cap_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+        play_cmd = [tinyplay_bin, stim_wav, "-D", str(card)]
+        if play_dev is not None:
+            play_cmd.extend(["-d", str(play_dev)])
+
+        run_res = acoustic_probe.run_capture_and_playback_window(
+            cap_cmd=cap_cmd,
+            cap_wav=cap_wav,
+            window_s=win,
+            play_cmd=play_cmd,
+            require_playback=True,
         )
-
-        acoustic_probe._wait_capture_ready(cap_proc, cap_wav)
-
-        if not acoustic_probe.stop_requested() and cap_proc.poll() is None:
-            play_cmd = [tinyplay_bin, stim_wav, "-D", str(card)]
-            if play_dev is not None:
-                play_cmd.extend(["-d", str(play_dev)])
-            play_proc = subprocess.Popen(
-                play_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
-            )
-
-        if not acoustic_probe.stop_requested() and cap_proc.poll() is None:
-            deadline = time.monotonic() + win
-            while time.monotonic() < deadline:
-                if acoustic_probe.stop_requested():
-                    break
-                if cap_proc.poll() is not None:
-                    break
-                if play_proc is not None:
-                    play_poll = play_proc.poll()
-                    if play_poll is not None and play_poll != 0:
-                        break
-                time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
-
-        cap_rc = acoustic_probe._stop_child(cap_proc, prefer_sigint=True, sigint_timeout=3.0)
-        cap_proc = None
+        cap_rc = run_res["capture_returncode"]
         result["capture_returncode"] = cap_rc
-        result["clean_sigint_exit"] = cap_rc == 0
-
-        play_ok = True
-        if play_proc is not None:
-            play_terminated_by_us = play_proc.poll() is None
-            play_rc = acoustic_probe._stop_child(play_proc, prefer_sigint=False)
-            play_proc = None
-            result["play_returncode"] = play_rc
-            play_ok = (play_rc == 0) or (
-                play_terminated_by_us and play_rc == -signal.SIGTERM
-            )
+        result["clean_sigint_exit"] = run_res["clean_sigint_exit"]
+        result["play_returncode"] = run_res["play_returncode"]
+        play_ok = run_res["play_ok"]
+        play_spawned = run_res["play_spawned"]
 
         acoustic_probe.release_alsa_lock(lock_fh)
         lock_fh = None
@@ -728,34 +722,30 @@ def run_concurrent_duplex_probe(
             return result
         if not play_ok:
             result["status"] = STANDBY_UNSUPPORTED_RATE
-            result["detail"] = f"tinyplay exited with code {result['play_returncode']}"
+            if play_spawned:
+                result["detail"] = f"tinyplay exited with code {result['play_returncode']}"
+            else:
+                result["detail"] = (
+                    f"tinyplay did not start because tinycap exited early (code {cap_rc})"
+                )
             return result
         if cap_rc != 0:
             result["status"] = STANDBY_UNSUPPORTED_RATE
             result["detail"] = f"tinycap exited with code {cap_rc}"
             return result
 
-        try:
-            pcm = acoustic_probe.read_wav_pcm16(cap_wav)
-        except Exception as exc:
+        pcm, wav_err = acoustic_probe.read_and_validate_wav_pcm16(
+            cap_wav, expected_rate=rate, expected_channels=1
+        )
+        if pcm is not None:
+            captured_rate = int(pcm["sample_rate"])
+            result["captured_sample_rate_hz"] = captured_rate
+            result["captured_channels"] = int(pcm["channels"])
+            result["n_frames"] = pcm["n_frames"]
+            result["non_zero_frames"] = pcm["non_zero_frames"]
+        if wav_err is not None:
             result["status"] = STANDBY_UNSUPPORTED_RATE
-            result["detail"] = f"invalid wav output: {exc}"
-            return result
-
-        captured_rate = int(pcm["sample_rate"])
-        result["captured_sample_rate_hz"] = captured_rate
-        result["n_frames"] = pcm["n_frames"]
-        result["non_zero_frames"] = pcm["non_zero_frames"]
-        if captured_rate != int(rate):
-            result["status"] = STANDBY_UNSUPPORTED_RATE
-            result["detail"] = (
-                f"captured WAV sample rate mismatch: requested {int(rate)} Hz, "
-                f"got {captured_rate} Hz"
-            )
-            return result
-        if pcm["n_frames"] <= 0 or pcm["non_zero_frames"] <= 0:
-            result["status"] = STANDBY_UNSUPPORTED_RATE
-            result["detail"] = "empty or all-zero PCM capture"
+            result["detail"] = wav_err
             return result
 
         result["metrics"] = analyze_tone_response(
@@ -783,6 +773,78 @@ def run_concurrent_duplex_probe(
                     pass
 
 
+def _probe_format_matches(
+    probe: Mapping[str, Any],
+    *,
+    fallback_rate: Any = None,
+    require_explicit: bool = False,
+) -> bool:
+    """Return True if captured WAV rate and channels match requested values."""
+    rate_val = probe.get("rate_hz", fallback_rate)
+    captured_rate = probe.get("captured_sample_rate_hz")
+    if require_explicit and (rate_val is None or captured_rate is None):
+        return False
+    if captured_rate is not None:
+        if rate_val is None:
+            return False
+        try:
+            if int(captured_rate) != int(rate_val):
+                return False
+        except (TypeError, ValueError):
+            return False
+
+    expected_channels = probe.get("channels", 1)
+    captured_channels = probe.get("captured_channels")
+    if require_explicit and captured_channels is None:
+        return False
+    if captured_channels is not None:
+        try:
+            if int(captured_channels) != int(expected_channels):
+                return False
+        except (TypeError, ValueError):
+            return False
+    return True
+
+
+def _has_valid_concurrent_metrics(probe: Mapping[str, Any]) -> bool:
+    """Return True if concurrent duplex metrics are present with finite SNR and matching rate."""
+    metrics = probe.get("metrics")
+    if not isinstance(metrics, Mapping):
+        return False
+    snr = metrics.get("snr_db")
+    if snr is None:
+        return False
+    try:
+        if not math.isfinite(float(snr)):
+            return False
+    except (TypeError, ValueError):
+        return False
+    rate_val = probe.get("rate_hz")
+    metrics_rate = metrics.get("sample_rate_hz")
+    if rate_val is not None and metrics_rate is not None:
+        try:
+            if int(metrics_rate) != int(rate_val):
+                return False
+        except (TypeError, ValueError):
+            return False
+    return True
+
+
+def _is_verified_concurrent_ok(probe: Any) -> bool:
+    """Return True only when a concurrent duplex probe passed with verified playback and PCM."""
+    if not isinstance(probe, Mapping):
+        return False
+    if probe.get("status") != "OK":
+        return False
+    if probe.get("play_returncode") not in (0, -signal.SIGTERM):
+        return False
+    if not _probe_format_matches(probe, require_explicit=True):
+        return False
+    if not _has_valid_concurrent_metrics(probe):
+        return False
+    return True
+
+
 def _evaluate_hardware_assumptions(
     bin_results: Sequence[Dict[str, Any]],
     duplex_matrix: Dict[str, Any],
@@ -791,19 +853,12 @@ def _evaluate_hardware_assumptions(
     assumptions = dict(UNVERIFIED_HARDWARE_ASSUMPTIONS)
     ok_rate_set = set()
 
-    def _probe_rate_matches(probe: Mapping[str, Any], fallback_rate: Any = None) -> bool:
-        rate_val = probe.get("rate_hz", fallback_rate)
-        captured_rate = probe.get("captured_sample_rate_hz")
-        if captured_rate is not None and rate_val is not None:
-            return int(captured_rate) == int(rate_val)
-        return True
-
     def _collect_ok_probe_rate(probe: Any, fallback_rate: Any = None) -> None:
         if isinstance(probe, Mapping) and probe.get("status") == "OK":
             rate_val = probe.get("rate_hz", fallback_rate)
             if rate_val is None:
                 return
-            if not _probe_rate_matches(probe, fallback_rate):
+            if not _probe_format_matches(probe, fallback_rate=fallback_rate):
                 return
             ok_rate_set.add(int(rate_val))
 
@@ -834,7 +889,11 @@ def _evaluate_hardware_assumptions(
         )
 
     above_18k = [
-        r for r in bin_results if r.get("status") == "OK" and float(r.get("tone_hz", 0.0)) > 18000.0
+        r
+        for r in bin_results
+        if r.get("status") == "OK"
+        and _probe_format_matches(r)
+        and float(r.get("tone_hz", 0.0)) > 18000.0
     ]
     if above_18k:
         if passband.get("usable"):
@@ -846,15 +905,11 @@ def _evaluate_hardware_assumptions(
 
     seq = duplex_matrix.get("sequential_half_duplex") or {}
     conc = duplex_matrix.get("concurrent_duplex") or {}
-    if (
-        conc.get("status") == "OK"
-        and conc.get("metrics") is not None
-        and _probe_rate_matches(conc)
-    ):
+    if _is_verified_concurrent_ok(conc):
         assumptions["concurrent_tinyplay_capture_duplex"] = "VERIFIED_CONCURRENT_OK"
     elif (
         seq.get("status") == "OK"
-        and _probe_rate_matches(seq)
+        and _probe_format_matches(seq)
         and conc.get("status") == STANDBY_UNSUPPORTED_RATE
     ):
         assumptions["concurrent_tinyplay_capture_duplex"] = "FAILED_USE_HALF_DUPLEX"
@@ -867,6 +922,25 @@ def evaluate_stage1_graduation_gates(
     duplex_matrix: Dict[str, Any],
 ) -> Dict[str, Any]:
     """Evaluate Stage 1 readiness while keeping production graduation false until Stage 2 & soak."""
+    seq = duplex_matrix.get("sequential_half_duplex")
+    conc = duplex_matrix.get("concurrent_duplex")
+
+    seq_ok = (
+        isinstance(seq, Mapping)
+        and seq.get("status") == "OK"
+        and _probe_format_matches(seq, require_explicit=True)
+        and seq.get("clean_sigint_exit") is True
+        and (seq.get("non_zero_frames") or 0) > 0
+    )
+    conc_measured = isinstance(conc, Mapping) and (
+        conc.get("status") == STANDBY_UNSUPPORTED_RATE
+        or (
+            _is_verified_concurrent_ok(conc)
+            and conc.get("clean_sigint_exit") is True
+            and (conc.get("non_zero_frames") or 0) > 0
+        )
+    )
+
     return {
         "stage_1_passband_above_18khz": {
             "requirement": "At least two 500 Hz-spaced carriers in 18.5-21.5 kHz exceed 10 dB SNR on TB-X704V.",
@@ -874,11 +948,7 @@ def evaluate_stage1_graduation_gates(
         },
         "stage_1_duplex_characterization": {
             "requirement": "Sequential half-duplex and concurrent tinyplay/tinycap behavior measured on TB-X704V.",
-            "status": (
-                "PASS"
-                if (duplex_matrix.get("sequential_half_duplex") or {}).get("status") == "OK"
-                else "FAIL"
-            ),
+            "status": "PASS" if (seq_ok and conc_measured) else "FAIL",
         },
         "stage_2_airgap_100_packet_ber_per": {
             "requirement": "100-packet real air-gap test (0.3-1.0 m) with BER < 1e-3 and PER < 5%.",
