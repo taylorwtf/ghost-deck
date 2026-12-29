@@ -323,6 +323,26 @@ def parse_kv_lines(raw):
     return kv
 
 
+_WIDTH_RANK = {
+    "20 MHz": 1,
+    "40 MHz": 2,
+    "80 MHz": 3,
+    "160 MHz": 4,
+    "80+80 MHz": 4,
+}
+
+
+def _merge_ie_widths(ie_width, beacon_width):
+    """Select the wider channel width from ie and beacon_ie, preferring ie on ties."""
+    if ie_width is None:
+        return beacon_width
+    if beacon_width is None:
+        return ie_width
+    if _WIDTH_RANK.get(beacon_width, 0) > _WIDTH_RANK.get(ie_width, 0):
+        return beacon_width
+    return ie_width
+
+
 def parse_ies(ie_hex):
     """Decode real IEEE 802.11 Information Elements from a hex TLV string.
 
@@ -356,8 +376,11 @@ def parse_ies(ie_hex):
         val = buf[val_start:val_end]
 
         if tag == 61 and len(val) >= 2:  # HT Operation (0x3d)
+            # IEEE 802.11-2020 Table 9-168:
+            # Byte 1 bits 0-1 (0x03): Secondary Channel Offset (0=SCN, 1=SCA, 2=reserved, 3=SCB)
             # Byte 1 bit 2 (0x04): STA Channel Width (0 = 20 MHz, 1 = any/40 MHz)
-            ht_width = "40 MHz" if (val[1] & 0x04) else "20 MHz"
+            sec_offset = val[1] & 0x03
+            ht_width = "40 MHz" if ((val[1] & 0x04) and sec_offset in (1, 3)) else "20 MHz"
         elif tag == 192 and len(val) >= 3:  # VHT Operation (0xc0)
             cw = val[0]
             ccfs0 = val[1]
@@ -420,7 +443,7 @@ def parse_bss(raw, fallback_bssid=None):
     beacon_ie_hex = kv.get("beacon_ie") or None
     ie_info = parse_ies(ie_hex)
     beacon_info = parse_ies(beacon_ie_hex)
-    ie_width = ie_info["width"] if ie_info["width"] is not None else beacon_info["width"]
+    ie_width = _merge_ie_widths(ie_info["width"], beacon_info["width"])
     ftm_responder = (
         ie_info["ftm_responder"]
         if ie_info["ftm_responder"] is not None
