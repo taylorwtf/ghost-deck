@@ -3391,6 +3391,18 @@ function drawFP(){
    html+='<div class="fp-mac">'+esc(d.bssid)+' · OUI '+esc(d.oui)+'</div>';
    html+='<div class="fp-row">CH <b>'+(d.chan==null?"--":d.chan)+'</b> · RSSI <b>'+(d.rssi==null?"--":d.rssi)+'dBm</b></div>';
    html+='<div class="fp-row">DWELL <b>'+fmtDwell(d.dwell_s)+'</b> · HIST <b>'+d.hist_n+'</b> · SIGHTS <b>'+d.sight_n+'</b></div>';
+   var nodeTxt="";
+   if(d.node_id){
+    nodeTxt='NODE <b>'+esc(d.node_id)+'</b>';
+    if(typeof d.node_count==="number"&&d.node_count>1){
+     nodeTxt+=' · FLEET <b>'+d.node_count+' nodes</b>';
+    }
+   }else if(typeof d.node_count==="number"&&d.node_count>1){
+    nodeTxt='FLEET <b>'+d.node_count+' nodes</b>';
+   }
+   if(nodeTxt){
+    html+='<div class="fp-row fp-node">'+nodeTxt+'</div>';
+   }
    html+='</div>';}
   grid.innerHTML=html;
   var fm=$("fpMeta");if(fm)fm.textContent=rows.length+" fingerprints · recent bss ledger";
