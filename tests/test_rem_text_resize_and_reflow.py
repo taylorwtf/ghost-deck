@@ -419,6 +419,36 @@ class TestRemTypographyStaticAudit(unittest.TestCase):
         self.assertIn('class="oc-n"', render_roster_src)
         self.assertNotIn('class="op-cn"', render_roster_src)
 
+    def test_forensics_export_header_wrapping_rules(self):
+        css = self._read_index_style()
+
+        base_h2 = re.search(r"(?:^|\n)\.h2\{([^}]*)\}", css)
+        self.assertIsNotNone(base_h2, "Expected base .h2 CSS rule in deck/index.html")
+        self.assertIn("display:flex", base_h2.group(1))
+
+        export_h2 = re.search(r"(?:^|\n)#exportsList \.card \.h2\{([^}]*)\}", css)
+        self.assertIsNotNone(export_h2, "Expected #exportsList .card .h2 CSS rule in deck/index.html")
+        body = export_h2.group(1)
+        for prop in (
+            "display:block",
+            "min-width:0",
+            "max-width:100%",
+            "white-space:normal",
+            "line-height:1.35",
+            "overflow-wrap:break-word",
+            "word-wrap:break-word",
+            "word-break:break-word",
+        ):
+            self.assertIn(prop, body, f"Missing {prop} in #exportsList .card .h2: {body}")
+
+        # Chrome 56-safe properties only: no overflow-wrap:anywhere, gap, grid, inset, aspect-ratio, or min/max/clamp()
+        self.assertNotIn("overflow-wrap:anywhere", body, f"Found overflow-wrap:anywhere in #exportsList .card .h2: {body}")
+        self.assertIsNone(re.search(r"(?:^|;)\s*(?:row-|column-)?gap\s*:", body), f"Found CSS gap in #exportsList .card .h2: {body}")
+        self.assertIsNone(re.search(r"display\s*:\s*(?:inline-)?grid\b", body), f"Found CSS grid in #exportsList .card .h2: {body}")
+        self.assertIsNone(re.search(r"(?:^|;)\s*inset\s*:", body), f"Found CSS inset in #exportsList .card .h2: {body}")
+        self.assertIsNone(re.search(r"(?:^|;)\s*aspect-ratio\s*:", body), f"Found aspect-ratio in #exportsList .card .h2: {body}")
+        self.assertIsNone(re.search(r"\b(?:min|max|clamp)\s*\(", body), f"Found min/max/clamp() in #exportsList .card .h2: {body}")
+
     def test_hud_ptiles_wrapping_and_rem_sizing_rules(self):
         css = self._read_index_style()
 
@@ -2551,6 +2581,177 @@ class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
                     self.assertEqual(dyn["shortText"], "0/1")
                     self.assertIsNone(dyn["shortTL"], f"Expected Closet short .roomstat to clear textLength: {dyn}")
                     self.assertIsNone(dyn["shortLA"], f"Expected Closet short .roomstat to clear lengthAdjust: {dyn}")
+            finally:
+                ctx.close()
+
+    def test_forensics_export_headers_wrap_without_horizontal_overflow(self):
+        exports_payload = {
+            "exports": [
+                {
+                    "dir": "2026-12-28_00-00-00_utc_nightly_rf_bundle",
+                    "tables": {
+                        "cells": [142, 4096],
+                        "phy": [980, 16384],
+                        "mib": [54, 2048],
+                        "paging": [12, 512],
+                        "events": [310, 8192],
+                        "wifi": [425, 12288],
+                        "gnss": [0, 0],
+                    },
+                },
+                {
+                    "dir": "20261228_000000",
+                    "tables": {
+                        "cells": [142, 4096],
+                        "phy": [980, 16384],
+                        "wifi": [425, 12288],
+                    },
+                },
+            ],
+            "returned": 2,
+            "total": 2,
+        }
+
+        for vw, vh in ((320, 568), (360, 640)):
+            ctx, page = self._open_deck(vw, vh)
+            try:
+                page.route(
+                    "**/api/exports*",
+                    lambda route: route.fulfill(
+                        status=200,
+                        content_type="application/json",
+                        body=json.dumps(exports_payload),
+                    ),
+                )
+                page.evaluate(
+                    """() => {
+                        var tab = document.querySelector('#tabs .tab[data-v="fx"]');
+                        if (tab) tab.click();
+                    }"""
+                )
+                page.wait_for_function(
+                    "() => document.querySelectorAll('#exportsList .card').length === 2",
+                    timeout=5000,
+                )
+
+                for root_px in ("16px", "32px"):
+                    with self.subTest(viewport=f"{vw}x{vh}", root_font_size=root_px):
+                        page.evaluate("(sz) => { document.documentElement.style.fontSize = sz; }", root_px)
+                        page.wait_for_timeout(80)
+
+                        m = page.evaluate(
+                            """() => {
+                                var vfx = document.getElementById('v-fx');
+                                var list = document.getElementById('exportsList');
+                                var outerH2 = list && list.parentElement ? list.parentElement.querySelector(':scope > .h2') : null;
+                                var cards = Array.from(list.querySelectorAll('.card')).map(function(card) {
+                                    var h2 = card.querySelector('.h2');
+                                    var cr = card.getBoundingClientRect();
+                                    var hr = h2.getBoundingClientRect();
+                                    var hcs = getComputedStyle(h2);
+                                    var btns = Array.from(card.querySelectorAll('.btn.sm')).map(function(btn) {
+                                        var br = btn.getBoundingClientRect();
+                                        return {
+                                            text: btn.textContent.trim(),
+                                            left: br.left,
+                                            right: br.right,
+                                            clientW: btn.clientWidth,
+                                            scrollW: btn.scrollWidth
+                                        };
+                                    });
+                                    return {
+                                        slug: h2.textContent.trim(),
+                                        cardLeft: cr.left,
+                                        cardRight: cr.right,
+                                        cardClientW: card.clientWidth,
+                                        cardScrollW: card.scrollWidth,
+                                        h2Left: hr.left,
+                                        h2Right: hr.right,
+                                        h2Height: hr.height,
+                                        h2ClientW: h2.clientWidth,
+                                        h2ScrollW: h2.scrollWidth,
+                                        h2Display: hcs.display,
+                                        h2LineHeight: parseFloat(hcs.lineHeight),
+                                        btns: btns
+                                    };
+                                });
+                                return {
+                                    vw: window.innerWidth,
+                                    docScrollW: document.documentElement.scrollWidth,
+                                    vfxClientW: vfx.clientWidth,
+                                    vfxScrollW: vfx.scrollWidth,
+                                    listClientW: list.clientWidth,
+                                    listScrollW: list.scrollWidth,
+                                    outerH2Display: outerH2 ? getComputedStyle(outerH2).display : '',
+                                    cards: cards
+                                };
+                            }"""
+                        )
+
+                        self.assertLessEqual(
+                            m["docScrollW"],
+                            vw + 0.5,
+                            f"Document overflowed at {vw}x{vh} @ {root_px}: {m}",
+                        )
+                        self.assertLessEqual(
+                            m["vfxScrollW"],
+                            m["vfxClientW"],
+                            f"#v-fx overflowed horizontally at {vw}x{vh} @ {root_px}: {m}",
+                        )
+                        self.assertLessEqual(
+                            m["listScrollW"],
+                            m["listClientW"],
+                            f"#exportsList overflowed horizontally at {vw}x{vh} @ {root_px}: {m}",
+                        )
+                        self.assertEqual(
+                            m["outerH2Display"],
+                            "flex",
+                            f"Outer EXPORT BUNDLES .h2 should remain display:flex at {vw}x{vh} @ {root_px}: {m}",
+                        )
+                        self.assertEqual(len(m["cards"]), 2)
+
+                        for card in m["cards"]:
+                            self.assertEqual(
+                                card["h2Display"],
+                                "block",
+                                f"Export card .h2 should use display:block for {card['slug']}: {card}",
+                            )
+                            self.assertLessEqual(
+                                card["h2ScrollW"],
+                                card["h2ClientW"],
+                                f".h2 overflowed horizontally for {card['slug']} at {vw}x{vh} @ {root_px}: {card}",
+                            )
+                            self.assertLessEqual(
+                                card["cardScrollW"],
+                                card["cardClientW"],
+                                f".card overflowed horizontally for {card['slug']} at {vw}x{vh} @ {root_px}: {card}",
+                            )
+                            self.assertLessEqual(
+                                card["h2Right"],
+                                card["cardRight"] + 0.5,
+                                f".h2 right edge exceeded .card for {card['slug']} at {vw}x{vh} @ {root_px}: {card}",
+                            )
+                            for btn in card["btns"]:
+                                self.assertLessEqual(
+                                    btn["right"],
+                                    card["cardRight"] + 0.5,
+                                    f"CSV button overflowed .card for {card['slug']} at {vw}x{vh} @ {root_px}: {btn}",
+                                )
+
+                        long_card, short_card = m["cards"]
+                        self.assertEqual(long_card["slug"], "2026-12-28_00-00-00_utc_nightly_rf_bundle")
+                        self.assertEqual(short_card["slug"], "20261228_000000")
+                        if root_px == "32px":
+                            self.assertGreater(
+                                long_card["h2Height"],
+                                long_card["h2LineHeight"] * 1.5,
+                                f"Expected long export slug to wrap onto multiple lines at {vw}x{vh} @ 32px: {long_card}",
+                            )
+                            self.assertLess(
+                                short_card["h2Height"],
+                                short_card["h2LineHeight"] * 1.5,
+                                f"Expected short timestamp slug to remain on one line at {vw}x{vh} @ 32px: {short_card}",
+                            )
             finally:
                 ctx.close()
 
