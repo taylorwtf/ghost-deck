@@ -428,6 +428,8 @@ def is_room_calibrated(
             for r, e in zip(room_anchor, exp_anchor)
         ):
             return False
+    elif exp_anchor is not None:
+        return False
 
     exp_ceiling: Optional[float] = None
     if expected_ceiling_z_m is not None:
@@ -442,6 +444,8 @@ def is_room_calibrated(
             room_ceiling, exp_ceiling, rel_tol=0.0, abs_tol=GEOMETRY_TOL_M
         ):
             return False
+    elif exp_ceiling is not None:
+        return False
 
     raw_count = room_profile.get("sample_count")
     if isinstance(raw_count, bool) or not isinstance(raw_count, (int, float)):
@@ -601,6 +605,29 @@ def _softmax(log_scores: Mapping[str, float]) -> Dict[str, float]:
     return {k: v / denom for k, v in exps.items()}
 
 
+def resolve_calibration_floorplan(
+    calibration: Optional[Mapping[str, Any]],
+) -> Tuple[FloorplanConfig, bool]:
+    """Resolve ``FloorplanConfig`` and validity flag from a calibration mapping.
+
+    Mirrors ``RoomOccupancyScorer.__init__`` so live scoring and Gate 2 enforce
+    identical floorplan geometry:
+    - Absent ``floorplan`` key (or non-mapping calibration) -> ``(FloorplanConfig.default(), True)``
+    - Valid ``floorplan`` mapping -> ``(FloorplanConfig.from_dict(raw_fp), True)``
+    - Non-mapping ``floorplan`` or ``FloorplanConfig.from_dict`` raising ``ValueError``
+      -> ``(FloorplanConfig.default(), False)`` (fail closed)
+    """
+    if isinstance(calibration, Mapping) and "floorplan" in calibration:
+        raw_fp = calibration["floorplan"]
+        if isinstance(raw_fp, Mapping):
+            try:
+                return FloorplanConfig.from_dict(raw_fp), True
+            except ValueError:
+                return FloorplanConfig.default(), False
+        return FloorplanConfig.default(), False
+    return FloorplanConfig.default(), True
+
+
 class RoomOccupancyScorer:
     """Stationary 3D room occupancy inference engine (Bayesian + cosine + Fresnel)."""
 
@@ -616,19 +643,12 @@ class RoomOccupancyScorer:
         )
         if floorplan is not None:
             self.floorplan = floorplan
-        elif valid_calibration is not None and "floorplan" in valid_calibration:
-            raw_fp = valid_calibration["floorplan"]
-            if isinstance(raw_fp, Mapping):
-                try:
-                    self.floorplan = FloorplanConfig.from_dict(raw_fp)
-                except ValueError:
-                    self.floorplan = FloorplanConfig.default()
-                    valid_calibration = None
-            else:
-                self.floorplan = FloorplanConfig.default()
-                valid_calibration = None
         else:
-            self.floorplan = FloorplanConfig.default()
+            self.floorplan, floorplan_valid = resolve_calibration_floorplan(
+                valid_calibration
+            )
+            if not floorplan_valid:
+                valid_calibration = None
 
         self.calibration: Optional[Mapping[str, Any]] = valid_calibration
         self._fresnel_matrix: Dict[str, Dict[str, float]] = (
