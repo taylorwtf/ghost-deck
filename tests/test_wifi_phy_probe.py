@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Offline unit tests for deck/lab/wifi_phy_probe.py."""
 
+import contextlib
+import errno
+import io
 import json
 import os
 import signal
@@ -1150,6 +1153,280 @@ class TestWifiPhyProbeRuntime(unittest.TestCase):
             main_by_bssid = {r["bssid"]: r for r in main_record["bss"]}
             self.assertEqual(main_by_bssid[bssid_high]["tsf"], high_bit_tsf)
             self.assertEqual(main_by_bssid[bssid_hex]["tsf"], max_u64)
+        finally:
+            server.stop()
+
+    def test_probe_once_survives_symlink_and_enospc_on_both_jsonl_branches_and_recovers(self):
+        sock_path = os.path.join(self.tmpdir, "evlog_wlan0")
+        db_path = os.path.join(self.tmpdir, "evlog.db")
+        writer_jsonl = os.path.join(self.tmpdir, "writer_events.jsonl")
+        fallback_jsonl = os.path.join(self.tmpdir, "fallback_events.jsonl")
+        victim1 = os.path.join(self.tmpdir, "victim1.txt")
+        victim2 = os.path.join(self.tmpdir, "victim2.txt")
+        with open(victim1, "w", encoding="utf-8") as fh:
+            fh.write("UNTOUCHED_1\n")
+        with open(victim2, "w", encoding="utf-8") as fh:
+            fh.write("UNTOUCHED_2\n")
+
+        bssid = "02:00:00:00:05:01"
+        responses = {
+            "SIGNAL_POLL": "RSSI=-51\nFREQUENCY=5180\n",
+            "SCAN_RESULTS": (
+                "bssid / frequency / signal level / flags / ssid\n"
+                f"{bssid}\t5180\t-54\t[WPA2-PSK-CCMP][ESS]\tEvLogAP\n"
+            ),
+            f"BSS {bssid}": f"bssid={bssid}\nfreq=5180\nlevel=-54\nssid=EvLogAP\n",
+        }
+        server = _FakeWpaServer(sock_path, responses)
+        server.start()
+        conn = wifi_phy_probe.init_lab_db(db_path)
+        try:
+            # 0. JSONL disabled -> no event_log key attached
+            cycle_no_jsonl = wifi_phy_probe.probe_once(
+                sock_path=sock_path,
+                db_conn=conn,
+                timeout=0.5,
+                max_bss=4,
+            )
+            self.assertNotIn("event_log", cycle_no_jsonl)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM probe_cycles").fetchone()[0], 1)
+
+            # 1. jsonl_writer branch: symlink (ELOOP)
+            os.symlink(victim1, writer_jsonl)
+            writer = wifi_phy_probe.RotatingJsonlWriter(writer_jsonl, max_total_bytes=65536)
+            cycle_w_eloop = wifi_phy_probe.probe_once(
+                sock_path=sock_path,
+                db_conn=conn,
+                jsonl_writer=writer,
+                timeout=0.5,
+                max_bss=4,
+            )
+            self.assertEqual(cycle_w_eloop["status"], "LIVE")
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM probe_cycles").fetchone()[0], 2)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM bss_phy").fetchone()[0], 2)
+            self.assertEqual(
+                cycle_w_eloop["event_log"],
+                {
+                    "status": wifi_phy_probe.EVENT_LOG_DEGRADED,
+                    "reason": "EVENT_LOG_UNSAFE_SYMLINK",
+                    "errno": errno.ELOOP,
+                    "dropped_count": 1,
+                    "path": writer_jsonl,
+                },
+            )
+            with open(victim1, "r", encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), "UNTOUCHED_1\n")
+
+            # 2. jsonl_writer branch: recovery after symlink removed
+            os.unlink(writer_jsonl)
+            cycle_w_ok = wifi_phy_probe.probe_once(
+                sock_path=sock_path,
+                db_conn=conn,
+                jsonl_writer=writer,
+                timeout=0.5,
+                max_bss=4,
+            )
+            self.assertEqual(
+                cycle_w_ok["event_log"],
+                {
+                    "status": wifi_phy_probe.EVENT_LOG_OK,
+                    "reason": wifi_phy_probe.EVENT_LOG_OK,
+                    "errno": None,
+                    "dropped_count": 0,
+                    "path": writer_jsonl,
+                },
+            )
+            with open(writer_jsonl, "r", encoding="utf-8") as fh:
+                self.assertEqual(len(fh.readlines()), 1)
+
+            # 3. jsonl_writer branch: simulated ENOSPC and recovery
+            with mock.patch.object(
+                writer,
+                "append",
+                side_effect=OSError(errno.ENOSPC, "No space left on device"),
+            ):
+                cycle_w_enospc = wifi_phy_probe.probe_once(
+                    sock_path=sock_path,
+                    db_conn=conn,
+                    jsonl_writer=writer,
+                    timeout=0.5,
+                    max_bss=4,
+                )
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM probe_cycles").fetchone()[0], 4)
+            self.assertEqual(
+                cycle_w_enospc["event_log"],
+                {
+                    "status": wifi_phy_probe.EVENT_LOG_DEGRADED,
+                    "reason": f"EVENT_LOG_IO_ERROR:{errno.ENOSPC}",
+                    "errno": errno.ENOSPC,
+                    "dropped_count": 1,
+                    "path": writer_jsonl,
+                },
+            )
+            cycle_w_rec2 = wifi_phy_probe.probe_once(
+                sock_path=sock_path,
+                db_conn=conn,
+                jsonl_writer=writer,
+                timeout=0.5,
+                max_bss=4,
+            )
+            self.assertEqual(cycle_w_rec2["event_log"]["status"], wifi_phy_probe.EVENT_LOG_OK)
+            with open(writer_jsonl, "r", encoding="utf-8") as fh:
+                self.assertEqual(len(fh.readlines()), 2)
+
+            # 4. jsonl_path fallback branch: symlink (ELOOP), ENOSPC, and recovery
+            os.symlink(victim2, fallback_jsonl)
+            cycle_p_eloop = wifi_phy_probe.probe_once(
+                sock_path=sock_path,
+                db_conn=conn,
+                jsonl_path=fallback_jsonl,
+                timeout=0.5,
+                max_bss=4,
+            )
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM probe_cycles").fetchone()[0], 6)
+            self.assertEqual(
+                cycle_p_eloop["event_log"],
+                {
+                    "status": wifi_phy_probe.EVENT_LOG_DEGRADED,
+                    "reason": "EVENT_LOG_UNSAFE_SYMLINK",
+                    "errno": errno.ELOOP,
+                    "dropped_count": 1,
+                    "path": fallback_jsonl,
+                },
+            )
+            with open(victim2, "r", encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), "UNTOUCHED_2\n")
+
+            with mock.patch.object(
+                wifi_phy_probe.RotatingJsonlWriter,
+                "append",
+                side_effect=OSError(errno.ENOSPC, "No space left on device"),
+            ):
+                cycle_p_enospc = wifi_phy_probe.probe_once(
+                    sock_path=sock_path,
+                    db_conn=conn,
+                    jsonl_path=fallback_jsonl,
+                    timeout=0.5,
+                    max_bss=4,
+                )
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM probe_cycles").fetchone()[0], 7)
+            self.assertEqual(
+                cycle_p_enospc["event_log"],
+                {
+                    "status": wifi_phy_probe.EVENT_LOG_DEGRADED,
+                    "reason": f"EVENT_LOG_IO_ERROR:{errno.ENOSPC}",
+                    "errno": errno.ENOSPC,
+                    "dropped_count": 1,
+                    "path": fallback_jsonl,
+                },
+            )
+
+            os.unlink(fallback_jsonl)
+            cycle_p_ok = wifi_phy_probe.probe_once(
+                sock_path=sock_path,
+                db_conn=conn,
+                jsonl_path=fallback_jsonl,
+                timeout=0.5,
+                max_bss=4,
+            )
+            self.assertEqual(
+                cycle_p_ok["event_log"],
+                {
+                    "status": wifi_phy_probe.EVENT_LOG_OK,
+                    "reason": wifi_phy_probe.EVENT_LOG_OK,
+                    "errno": None,
+                    "dropped_count": 0,
+                    "path": fallback_jsonl,
+                },
+            )
+            with open(fallback_jsonl, "r", encoding="utf-8") as fh:
+                self.assertEqual(len(fh.readlines()), 1)
+        finally:
+            conn.close()
+            server.stop()
+
+    def test_main_tracks_cumulative_event_log_dropped_and_surfaces_degraded_and_recovery(self):
+        sock_path = os.path.join(self.tmpdir, "main_evlog_wlan0")
+        db_path = os.path.join(self.tmpdir, "main_evlog.db")
+        lock_path = os.path.join(self.tmpdir, "main_evlog.lock")
+        jsonl_path = os.path.join(self.tmpdir, "main_evlog.jsonl")
+        victim_path = os.path.join(self.tmpdir, "main_victim.txt")
+        with open(victim_path, "w", encoding="utf-8") as fh:
+            fh.write("UNTOUCHED_MAIN\n")
+        os.symlink(victim_path, jsonl_path)
+
+        bssid = "02:00:00:00:06:01"
+        responses = {
+            "SIGNAL_POLL": "RSSI=-50\nFREQUENCY=5180\n",
+            "SCAN_RESULTS": (
+                "bssid / frequency / signal level / flags / ssid\n"
+                f"{bssid}\t5180\t-53\t[WPA2-PSK-CCMP][ESS]\tMainEvAP\n"
+            ),
+            f"BSS {bssid}": f"bssid={bssid}\nfreq=5180\nlevel=-53\nssid=MainEvAP\n",
+        }
+        server = _FakeWpaServer(sock_path, responses)
+        server.start()
+        try:
+            real_probe_once = wifi_phy_probe.probe_once
+            cycle_count = 0
+
+            def _stepping_probe_once(*args, **kwargs):
+                nonlocal cycle_count
+                cycle_count += 1
+                if cycle_count == 3 and os.path.islink(jsonl_path):
+                    os.unlink(jsonl_path)
+                res = real_probe_once(*args, **kwargs)
+                return res
+
+            def _sleep_and_stop(_s):
+                if cycle_count >= 3:
+                    os.kill(os.getpid(), signal.SIGTERM)
+
+            buf = io.StringIO()
+            with (
+                mock.patch.object(wifi_phy_probe, "probe_once", side_effect=_stepping_probe_once),
+                mock.patch.object(wifi_phy_probe.time, "sleep", side_effect=_sleep_and_stop),
+                contextlib.redirect_stdout(buf),
+            ):
+                rc = wifi_phy_probe.main(
+                    [
+                        "--sock",
+                        sock_path,
+                        "--db",
+                        db_path,
+                        "--lockfile",
+                        lock_path,
+                        "--jsonl",
+                        jsonl_path,
+                        "--interval",
+                        "0.5",
+                        "--timeout",
+                        "0.5",
+                        "--max-bss",
+                        "2",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            lines = [ln for ln in buf.getvalue().splitlines() if ln.startswith("[wifi_phy_probe]")]
+            self.assertEqual(len(lines), 3)
+            self.assertIn("event_log=DEGRADED", lines[0])
+            self.assertIn("event_log_reason=EVENT_LOG_UNSAFE_SYMLINK", lines[0])
+            self.assertIn("event_log_dropped=1", lines[0])
+            self.assertIn("event_log=DEGRADED", lines[1])
+            self.assertIn("event_log_reason=EVENT_LOG_UNSAFE_SYMLINK", lines[1])
+            self.assertIn("event_log_dropped=2", lines[1])
+            self.assertIn("event_log=OK", lines[2])
+            self.assertIn("event_log_dropped=2", lines[2])
+
+            conn = wifi_phy_probe.init_lab_db(db_path)
+            try:
+                self.assertEqual(conn.execute("SELECT COUNT(*) FROM probe_cycles").fetchone()[0], 3)
+            finally:
+                conn.close()
+            with open(jsonl_path, "r", encoding="utf-8") as fh:
+                self.assertEqual(len(fh.readlines()), 1)
+            with open(victim_path, "r", encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), "UNTOUCHED_MAIN\n")
         finally:
             server.stop()
 

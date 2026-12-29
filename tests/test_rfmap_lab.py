@@ -48,6 +48,8 @@ from deck.lab.wifi_motion_lab import WpaSignalClient
 from deck.lab.rfmap.floorplan import (
     APAnchor,
     DEFAULT_AMAP_ROOMS,
+    DEFAULT_CEILING_Z_M,
+    DEFAULT_TABLET_ANCHOR_M,
     FloorplanConfig,
     Point3D,
     ROOM_IDS,
@@ -69,6 +71,7 @@ from deck.lab.rfmap.model import (
     is_room_calibrated,
     is_valid_variance,
     parse_finite_timestamp,
+    resolve_calibration_floorplan,
 )
 from deck.lab.runtime import (
     EVENT_LOG_DEGRADED,
@@ -2158,6 +2161,194 @@ class TestCalibrateWorkerAndGates(unittest.TestCase):
         )
         self.assertEqual(nan_state["overall_state"], STATE_STANDBY)
         self.assertEqual(nan_state["reason"], REASON_UNCALIBRATED)
+
+    def test_gate_2_and_scorer_floorplan_resolution_parity(self) -> None:
+        """Gate 2 and RoomOccupancyScorer share identical floorplan resolution rules."""
+        b1 = "aa:bb:cc:dd:ee:41"
+        b2 = "aa:bb:cc:dd:ee:42"
+        now = 1700002000.0
+        live_obs = {
+            b1: {"rssi_dbm": -52.0, "variance_dbm2": 0.0},
+            b2: {"rssi_dbm": -60.0, "variance_dbm2": 0.0},
+        }
+        default_fp = FloorplanConfig.default()
+        default_anchor = default_fp.tablet_anchor.to_dict()
+        self.assertEqual(
+            (default_anchor["x"], default_anchor["y"], default_anchor["z"]),
+            DEFAULT_TABLET_ANCHOR_M,
+        )
+        self.assertAlmostEqual(default_fp.ceiling_z_m, DEFAULT_CEILING_Z_M, places=6)
+
+        # 1. Direct resolver unit checks
+        fp_none, ok_none = resolve_calibration_floorplan(None)
+        self.assertTrue(ok_none)
+        self.assertEqual(fp_none.tablet_anchor.to_dict(), default_anchor)
+        self.assertAlmostEqual(fp_none.ceiling_z_m, DEFAULT_CEILING_Z_M, places=6)
+
+        fp_absent, ok_absent = resolve_calibration_floorplan({"rooms": {}})
+        self.assertTrue(ok_absent)
+        self.assertEqual(fp_absent.tablet_anchor.to_dict(), default_anchor)
+        self.assertAlmostEqual(fp_absent.ceiling_z_m, DEFAULT_CEILING_Z_M, places=6)
+
+        fp_no_anchor, ok_no_anchor = resolve_calibration_floorplan(
+            {"floorplan": {"meta": {"ceiling_z_m": 2.9}}}
+        )
+        self.assertTrue(ok_no_anchor)
+        self.assertEqual(fp_no_anchor.tablet_anchor.to_dict(), default_anchor)
+        self.assertAlmostEqual(fp_no_anchor.ceiling_z_m, 2.9, places=6)
+
+        fp_no_ceiling, ok_no_ceiling = resolve_calibration_floorplan(
+            {"floorplan": {"tablet_anchor": {"x": 1.0, "y": 2.0, "z": 1.1}, "meta": {}}}
+        )
+        self.assertTrue(ok_no_ceiling)
+        self.assertEqual(
+            fp_no_ceiling.tablet_anchor.to_dict(), {"x": 1.0, "y": 2.0, "z": 1.1}
+        )
+        self.assertAlmostEqual(fp_no_ceiling.ceiling_z_m, DEFAULT_CEILING_Z_M, places=6)
+
+        # Build a valid baseline calibration tagged with default floorplan geometry
+        seed_dir = self.tmpdir / "fp_parity_seed"
+        seed_dir.mkdir()
+        seed_cal_path = seed_dir / "room_calibration.json"
+        rfmap_calibrate.run_calibration(
+            mode="quiet",
+            calibration_path=seed_cal_path,
+            frames=[{"bssids": {b1: -60.0, b2: -60.0}} for _ in range(5)],
+            tablet_anchor=DEFAULT_TABLET_ANCHOR_M,
+            ceiling_z_m=DEFAULT_CEILING_Z_M,
+        )
+        rfmap_calibrate.run_calibration(
+            mode="room",
+            room_id="living_room",
+            calibration_path=seed_cal_path,
+            frames=[{"bssids": {b1: -52.0, b2: -60.0}} for _ in range(5)],
+            tablet_anchor=DEFAULT_TABLET_ANCHOR_M,
+            ceiling_z_m=DEFAULT_CEILING_Z_M,
+        )
+        base_cal = RoomCalibrationStore(seed_cal_path).load()
+        assert base_cal is not None
+        # Generate a valid live occupancy_state.json for living_room
+        seed_worker = rfmap_worker.RfmapInferenceWorker(out_dir=seed_dir)
+        valid_state = seed_worker.run_once(live_obs, sample_ts=now, now=now)
+        self.assertEqual(valid_state["overall_state"], STATE_OCCUPIED)
+        self.assertEqual(valid_state["reason"], REASON_OK)
+
+        def _make_variants(cal_template: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
+            missing_fp = json.loads(json.dumps(cal_template))
+            missing_fp.pop("floorplan", None)
+
+            missing_anchor = json.loads(json.dumps(cal_template))
+            missing_anchor["floorplan"].pop("tablet_anchor", None)
+
+            missing_ceiling = json.loads(json.dumps(cal_template))
+            missing_ceiling["floorplan"]["meta"].pop("ceiling_z_m", None)
+
+            return {
+                "missing_floorplan": missing_fp,
+                "missing_tablet_anchor": missing_anchor,
+                "missing_ceiling_z_m": missing_ceiling,
+            }
+
+        # 2. Untagged room profiles with omitted floorplan or omitted sub-keys:
+        #    Scorer must return STANDBY/UNCALIBRATED and Gate 2 must FAIL with calibrated_rooms=0
+        #    both without and with occupancy_state.json.
+        untagged_template = json.loads(json.dumps(base_cal))
+        untagged_template["rooms"]["living_room"].pop("tablet_anchor", None)
+        untagged_template["rooms"]["living_room"].pop("ceiling_z_m", None)
+        for case_name, cal_payload in _make_variants(untagged_template).items():
+            with self.subTest(untagged_case=case_name):
+                scorer = RoomOccupancyScorer(calibration=cal_payload)
+                score_res = scorer.score(live_obs, sample_ts=now, now=now)
+                self.assertEqual(score_res["overall_state"], STATE_STANDBY)
+                self.assertEqual(score_res["reason"], REASON_UNCALIBRATED)
+
+                case_dir = self.tmpdir / f"fp_untagged_{case_name}"
+                case_dir.mkdir()
+                RoomCalibrationStore(case_dir / "room_calibration.json").save(cal_payload)
+
+                # Without occupancy_state.json
+                g2_no_state = rfmap_gates.evaluate_gate_2(case_dir, now=now)
+                self.assertEqual(g2_no_state["status"], "FAIL")
+                self.assertEqual(g2_no_state["calibrated_rooms"], 0)
+
+                # With a previously valid occupancy_state.json (must not false-PASS)
+                write_json_atomic(case_dir / "occupancy_state.json", valid_state)
+                g2_with_state = rfmap_gates.evaluate_gate_2(case_dir, now=now)
+                self.assertEqual(g2_with_state["status"], "FAIL")
+                self.assertEqual(g2_with_state["calibrated_rooms"], 0)
+
+        # 3. Default-geometry tagged room profiles with omitted floorplan or omitted sub-keys:
+        #    Both RoomOccupancyScorer and Gate 2 must accept the calibrated room.
+        for case_name, cal_payload in _make_variants(base_cal).items():
+            with self.subTest(default_tagged_case=case_name):
+                scorer = RoomOccupancyScorer(calibration=cal_payload)
+                score_res = scorer.score(live_obs, sample_ts=now, now=now)
+                self.assertEqual(score_res["overall_state"], STATE_OCCUPIED)
+                self.assertEqual(score_res["reason"], REASON_OK)
+                self.assertEqual(score_res["active_room"], "living_room")
+
+                case_dir = self.tmpdir / f"fp_default_tagged_{case_name}"
+                case_dir.mkdir()
+                RoomCalibrationStore(case_dir / "room_calibration.json").save(cal_payload)
+
+                # Without occupancy_state.json -> PENDING with 1 calibrated room
+                g2_pending = rfmap_gates.evaluate_gate_2(case_dir, now=now)
+                self.assertEqual(g2_pending["status"], "PENDING")
+                self.assertEqual(g2_pending["calibrated_rooms"], 1)
+
+                # With worker-produced occupancy_state.json -> PASS with 1 calibrated room
+                worker = rfmap_worker.RfmapInferenceWorker(out_dir=case_dir)
+                w_state = worker.run_once(live_obs, sample_ts=now, now=now)
+                self.assertEqual(w_state["overall_state"], STATE_OCCUPIED)
+                self.assertEqual(w_state["reason"], REASON_OK)
+                g2_pass = rfmap_gates.evaluate_gate_2(case_dir, now=now)
+                self.assertEqual(g2_pass["status"], "PASS")
+                self.assertEqual(g2_pass["calibrated_rooms"], 1)
+
+        # 4. Invalid / malformed floorplan payloads (non-mapping or failing FloorplanConfig.from_dict):
+        #    Both RoomOccupancyScorer and Gate 2 must fail closed with 0 calibrated rooms
+        #    and Gate 2 must include an explicit invalid-floorplan failure message.
+        invalid_floorplans: Dict[str, Any] = {
+            "none": None,
+            "string": "not-a-floorplan",
+            "list": [],
+            "int": 42,
+            "bad_ceiling": {"meta": {"ceiling_z_m": -1.0}},
+            "bad_meta_type": {"meta": "invalid"},
+            "bad_tablet_anchor": {
+                "tablet_anchor": {"x": "bad", "y": 5.5, "z": 0.9},
+            },
+            "empty_rooms": {"rooms": []},
+        }
+        for bad_name, bad_fp in invalid_floorplans.items():
+            with self.subTest(invalid_floorplan=bad_name):
+                bad_cal = json.loads(json.dumps(base_cal))
+                bad_cal["floorplan"] = bad_fp
+
+                _, fp_valid = resolve_calibration_floorplan(bad_cal)
+                self.assertFalse(fp_valid)
+
+                scorer = RoomOccupancyScorer(calibration=bad_cal)
+                score_res = scorer.score(live_obs, sample_ts=now, now=now)
+                self.assertEqual(score_res["overall_state"], STATE_STANDBY)
+                self.assertEqual(score_res["reason"], REASON_UNCALIBRATED)
+
+                case_dir = self.tmpdir / f"fp_invalid_{bad_name}"
+                case_dir.mkdir()
+                RoomCalibrationStore(case_dir / "room_calibration.json").save(bad_cal)
+
+                # Without occupancy_state.json
+                g2_no_state = rfmap_gates.evaluate_gate_2(case_dir, now=now)
+                self.assertEqual(g2_no_state["status"], "FAIL")
+                self.assertEqual(g2_no_state["calibrated_rooms"], 0)
+                self.assertIn("invalid floorplan", g2_no_state["reason"])
+
+                # With a previously valid occupancy_state.json
+                write_json_atomic(case_dir / "occupancy_state.json", valid_state)
+                g2_with_state = rfmap_gates.evaluate_gate_2(case_dir, now=now)
+                self.assertEqual(g2_with_state["status"], "FAIL")
+                self.assertEqual(g2_with_state["calibrated_rooms"], 0)
+                self.assertIn("invalid floorplan", g2_with_state["reason"])
 
     def test_gate_3_enforces_elapsed_duration_positive_rss_and_zero_restarts(self) -> None:
         def _eval_soak(name: str, payload: Dict[str, Any]) -> Dict[str, Any]:
