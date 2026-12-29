@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import ctypes
 import errno
-import time
 from typing import Any, Callable, Dict, Optional, Tuple
 
 from . import STATE_LIVE_GNSS
@@ -27,7 +26,7 @@ from .capabilities import (
     load_libc,
 )
 from .io_utils import errno_name
-from .sources import TimeSample
+from .sources import TimeSample, monotonic_raw_now
 
 DEFAULT_DEADBAND_S = 0.001  # 1 ms deadband
 DEFAULT_MAX_SLEW_S = 0.5  # 500 ms max per-pass kernel ADJ_OFFSET_SINGLESHOT slew
@@ -44,7 +43,7 @@ class ClockDiscipliner:
         libc: Optional[Any] = None,
         deadband_s: float = DEFAULT_DEADBAND_S,
         max_slew_s: float = DEFAULT_MAX_SLEW_S,
-        monotonic_fn: Callable[[], float] = time.monotonic,
+        monotonic_fn: Callable[[], float] = monotonic_raw_now,
     ) -> None:
         self.apply_enabled = bool(apply_enabled)
         self.capabilities = capabilities
@@ -70,6 +69,11 @@ class ClockDiscipliner:
         self.sample_slew_us: int = 0
         self.absorbed_slew_us: int = 0
         self.remaining_slew_us: int = 0
+        self.cumulative_absorbed_slew_us: int = 0
+        self._committed_absorbed_slew_us: int = 0
+        self._active_slew_us: int = 0
+        self._active_absorbed_slew_us: int = 0
+        self._active_remaining_slew_us: int = 0
         self._last_sample_key: Optional[Tuple[Any, ...]] = None
         self._last_sample_slew_us: int = 0
         self._last_slew_mono: Optional[float] = None
@@ -142,7 +146,9 @@ class ClockDiscipliner:
         if commanded_us == 0:
             return 0, 0
 
-        raw_remaining = self._read_remaining_slew_us()
+        raw_remaining = (
+            None if self.eperm_latched else self._read_remaining_slew_us()
+        )
         if raw_remaining is not None:
             if commanded_us > 0:
                 remaining_us = max(0, min(commanded_us, raw_remaining))
@@ -162,37 +168,61 @@ class ClockDiscipliner:
         remaining_us = commanded_us - absorbed_us
         return absorbed_us, remaining_us
 
-    def _reset_slew_telemetry(self) -> None:
+    def _refresh_active_slew_progress(self, *, commit_if_drained: bool = False) -> None:
+        """Update cumulative and remaining slew progress for any active kernel slew."""
+        if self._active_slew_us == 0:
+            self.cumulative_absorbed_slew_us = self._committed_absorbed_slew_us
+            return
+        absorbed_us, remaining_us = self._compute_slew_progress(self._active_slew_us)
+        self._active_absorbed_slew_us = absorbed_us
+        self._active_remaining_slew_us = remaining_us
+        self.cumulative_absorbed_slew_us = (
+            self._committed_absorbed_slew_us + self._active_absorbed_slew_us
+        )
+        if commit_if_drained and remaining_us == 0:
+            self._committed_absorbed_slew_us = self.cumulative_absorbed_slew_us
+            self._active_slew_us = 0
+            self._active_absorbed_slew_us = 0
+            self._active_remaining_slew_us = 0
+            self._last_slew_mono = None
+
+    def _reset_sample_slew_telemetry(self) -> None:
+        """Clear per-sample slew fields while preserving active kernel slew tracking."""
         self.last_slew_us = 0
         self.sample_slew_us = 0
         self.absorbed_slew_us = 0
-        self.remaining_slew_us = 0
+        self.remaining_slew_us = self._active_remaining_slew_us
 
     def apply(self, sample: Optional[TimeSample]) -> Dict[str, Any]:
         """Evaluate ``sample`` and either record telemetry or apply bounded slew."""
         if sample is None:
             self.last_action = "standby_noop"
-            self._reset_slew_telemetry()
+            self._refresh_active_slew_progress(commit_if_drained=True)
+            self._reset_sample_slew_telemetry()
             return self.status()
 
         if sample.state != STATE_LIVE_GNSS:
             self.last_action = "readonly_untrusted_source"
-            self._reset_slew_telemetry()
+            self._refresh_active_slew_progress(commit_if_drained=True)
+            self._reset_sample_slew_telemetry()
             return self.status()
 
         if not self.apply_enabled:
             self.last_action = "readonly_apply_disabled"
-            self._reset_slew_telemetry()
+            self._refresh_active_slew_progress(commit_if_drained=True)
+            self._reset_sample_slew_telemetry()
             return self.status()
 
         if not self.can_discipline:
             self.last_action = "readonly_capability_missing"
-            self._reset_slew_telemetry()
+            self._refresh_active_slew_progress(commit_if_drained=True)
+            self._reset_sample_slew_telemetry()
             return self.status()
 
         if self.eperm_latched:
             self.last_action = "readonly_eperm_latched"
-            self._reset_slew_telemetry()
+            self._refresh_active_slew_progress(commit_if_drained=True)
+            self._reset_sample_slew_telemetry()
             return self.status()
 
         sample_key = self._sample_key(sample)
@@ -205,29 +235,47 @@ class ClockDiscipliner:
             )
             self.absorbed_slew_us = absorbed_us
             self.remaining_slew_us = remaining_us
+            if self._active_slew_us != 0:
+                self._active_absorbed_slew_us = absorbed_us
+                self._active_remaining_slew_us = remaining_us
+                self.cumulative_absorbed_slew_us = (
+                    self._committed_absorbed_slew_us + self._active_absorbed_slew_us
+                )
             return self.status()
 
         offset_s = float(sample.offset_s)
         if abs(offset_s) < self.deadband_s:
             self.last_action = "within_deadband"
-            self._reset_slew_telemetry()
+            self._refresh_active_slew_progress(commit_if_drained=True)
+            self._reset_sample_slew_telemetry()
             return self.status()
 
         clamped_s = max(-self.max_slew_s, min(self.max_slew_s, offset_s))
         offset_us = int(round(clamped_s * 1_000_000))
+
+        # Finalize prior active kernel slew progress before ADJ_OFFSET_SINGLESHOT
+        # overwrites any remaining singleshot offset in the kernel.
+        self._refresh_active_slew_progress(commit_if_drained=False)
 
         rc, err, syscall_name = self._call_slew_syscall(offset_us)
         if rc < 0:
             err = err or errno.EPERM
             self.last_errno = err
             self.last_errno_name = errno_name(err)
-            self._reset_slew_telemetry()
+            self._reset_sample_slew_telemetry()
             if err in (errno.EPERM, errno.EACCES, errno.ENOSYS):
                 self.eperm_latched = True
                 self.last_action = f"fallback_readonly_{self.last_errno_name or err}"
             else:
                 self.last_action = f"slew_error_{syscall_name}"
             return self.status()
+
+        if self._active_slew_us != 0:
+            self._committed_absorbed_slew_us += self._active_absorbed_slew_us
+        self._active_slew_us = offset_us
+        self._active_absorbed_slew_us = 0
+        self._active_remaining_slew_us = offset_us
+        self.cumulative_absorbed_slew_us = self._committed_absorbed_slew_us
 
         self._last_sample_key = sample_key
         self._last_sample_slew_us = offset_us
@@ -255,6 +303,7 @@ class ClockDiscipliner:
             "sample_slew_us": self.sample_slew_us,
             "absorbed_slew_us": self.absorbed_slew_us,
             "remaining_slew_us": self.remaining_slew_us,
+            "cumulative_absorbed_slew_us": self.cumulative_absorbed_slew_us,
             "last_errno": self.last_errno,
             "last_errno_name": self.last_errno_name,
         }

@@ -64,8 +64,10 @@ SPEED_OF_SOUND_M_S = 343.0
 
 ANALYSIS_MODE_CW_DOPPLER = "cw_doppler"
 ANALYSIS_MODE_FMCW_DECHIRP = "fmcw_dechirp"
+FMCW_MIN_SYNC_PEAK_RATIO = 6.0
 BLACKMAN_HARRIS_SIDELOBE_FLOOR_DB = -90.0
 BLACKMAN_HARRIS_MAINLOBE_HALF_BINS = 4.0
+MIN_NOISE_BINS = 4
 
 STANDBY_ALSA_BUSY = "STANDBY_ALSA_BUSY"
 STANDBY_UNSUPPORTED_RATE = "STANDBY_UNSUPPORTED_RATE"
@@ -267,6 +269,117 @@ def read_wav_pcm16(wav_path):
     }
 
 
+def read_and_validate_wav_pcm16(wav_path, *, expected_rate, expected_channels):
+    """Read a 16-bit PCM WAV and enforce exact sample rate, channels, and non-zero PCM.
+
+    Returns ``(pcm, error_detail)``. On validation failure, ``pcm`` still contains the
+    parsed WAV dict when the file was readable (or ``None`` on read/parse error), and
+    ``error_detail`` describes why validation failed. On success, ``error_detail`` is ``None``.
+    """
+    try:
+        pcm = read_wav_pcm16(wav_path)
+    except Exception as exc:
+        return None, "invalid wav output: %s" % exc
+
+    captured_rate = int(pcm["sample_rate"])
+    captured_channels = int(pcm["channels"])
+
+    if captured_rate != int(expected_rate):
+        return (
+            pcm,
+            "captured WAV sample rate mismatch: requested %d Hz, got %d Hz"
+            % (int(expected_rate), captured_rate),
+        )
+
+    if captured_channels != int(expected_channels):
+        return (
+            pcm,
+            "captured WAV channel mismatch: requested %d, got %d"
+            % (int(expected_channels), captured_channels),
+        )
+
+    if pcm["n_frames"] <= 0 or pcm["non_zero_frames"] <= 0:
+        return pcm, "empty or all-zero PCM capture"
+
+    return pcm, None
+
+
+def run_capture_and_playback_window(
+    *,
+    cap_cmd,
+    cap_wav,
+    window_s,
+    play_cmd=None,
+    require_playback=False,
+):
+    """Run tinycap (and optional concurrent tinyplay) for a bounded capture window.
+
+    When ``require_playback`` is True, playback status starts as failed
+    (``play_ok = False``) until ``tinyplay`` actually spawns while ``tinycap`` is
+    still active and exits with code ``0`` or expected ``-signal.SIGTERM``.
+    Child processes are always terminated and reaped in ``finally``.
+    """
+    cap_proc = None
+    play_proc = None
+    play_spawned = False
+    play_ok = not require_playback
+    cap_rc = None
+    play_rc = None
+    try:
+        cap_proc = subprocess.Popen(
+            cap_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+        )
+
+        _wait_capture_ready(cap_proc, cap_wav)
+
+        if (
+            require_playback
+            and play_cmd is not None
+            and not stop_requested()
+            and cap_proc.poll() is None
+        ):
+            play_proc = subprocess.Popen(
+                play_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+            )
+            play_spawned = True
+
+        if not stop_requested() and cap_proc.poll() is None:
+            deadline = time.monotonic() + float(window_s)
+            while time.monotonic() < deadline:
+                if stop_requested():
+                    break
+                if cap_proc.poll() is not None:
+                    break
+                if play_proc is not None:
+                    play_poll = play_proc.poll()
+                    if play_poll is not None and play_poll != 0:
+                        break
+                time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
+
+        cap_rc = _stop_child(cap_proc, prefer_sigint=True, sigint_timeout=3.0)
+        cap_proc = None
+
+        if play_proc is not None:
+            play_terminated_by_us = play_proc.poll() is None
+            play_rc = _stop_child(play_proc, prefer_sigint=False)
+            play_proc = None
+            play_ok = (play_rc == 0) or (
+                play_terminated_by_us and play_rc == -signal.SIGTERM
+            )
+
+        return {
+            "capture_returncode": cap_rc,
+            "clean_sigint_exit": cap_rc == 0,
+            "play_returncode": play_rc,
+            "play_spawned": play_spawned,
+            "play_ok": play_ok,
+            "stopped": stop_requested(),
+        }
+    finally:
+        _stop_child(play_proc, prefer_sigint=False)
+        _stop_child(cap_proc, prefer_sigint=True, sigint_timeout=2.0)
+
+
 def _fft_radix2(buf):
     """In-place iterative radix-2 Cooley-Tukey FFT on a list of complex numbers."""
     n = len(buf)
@@ -449,6 +562,77 @@ def _median(values):
     if m % 2 == 1:
         return s[mid]
     return 0.5 * (s[mid - 1] + s[mid])
+
+
+def _finite_float(value):
+    """Return float(value) if value is a finite real number (excluding bool), else None."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        val = float(value)
+    except (TypeError, ValueError):
+        return None
+    return val if math.isfinite(val) else None
+
+
+def compute_adjacent_noise_floor(
+    freqs,
+    psd,
+    center_hz,
+    sample_rate,
+    n_fft,
+    noise_inner_hz,
+    noise_outer_hz,
+    min_noise_bins=MIN_NOISE_BINS,
+    eps=1e-20,
+):
+    """Estimate median PSD noise floor in adjacent bands around ``center_hz``.
+
+    Enforces finite ordered noise bounds (0 < noise_inner_hz < noise_outer_hz),
+    Blackman-Harris mainlobe clearance (mainlobe_half_bw_hz < noise_inner_hz),
+    and a minimum of ``min_noise_bins`` bins in the noise bands.
+
+    Returns ``(noise_floor_power, noise_bin_count)`` or ``None`` if validation fails.
+    """
+    inner = _finite_float(noise_inner_hz)
+    outer = _finite_float(noise_outer_hz)
+    center = _finite_float(center_hz)
+    fs = _finite_float(sample_rate)
+    if (
+        inner is None
+        or outer is None
+        or center is None
+        or fs is None
+        or inner <= 0.0
+        or outer <= inner
+        or fs <= 0.0
+    ):
+        return None
+
+    if not freqs or len(freqs) != len(psd) or n_fft <= 0:
+        return None
+
+    df = fs / float(n_fft)
+    nyquist = fs / 2.0
+    mainlobe_half_bw_hz = BLACKMAN_HARRIS_MAINLOBE_HALF_BINS * df
+    if mainlobe_half_bw_hz >= inner:
+        return None
+
+    noise_lo_1 = max(df, center - outer)
+    noise_hi_1 = max(df, center - inner)
+    noise_lo_2 = center + inner
+    noise_hi_2 = min(nyquist - df, center + outer)
+
+    noise_powers = [
+        psd[i]
+        for i, f in enumerate(freqs)
+        if (noise_lo_1 <= f <= noise_hi_1) or (noise_lo_2 <= f <= noise_hi_2)
+    ]
+    if len(noise_powers) < min_noise_bins:
+        return None
+
+    noise_floor_power = max(_median(noise_powers), eps)
+    return noise_floor_power, len(noise_powers)
 
 
 def _goertzel_power(block, coeff):
@@ -699,18 +883,20 @@ def analyze_spectrum(
     lower_bins = [i for i, f in enumerate(freqs) if lower_lo <= f <= lower_hi]
     upper_bins = [i for i, f in enumerate(freqs) if upper_lo <= f <= upper_hi]
 
-    noise_lo_1 = max(df, carrier_hz - noise_outer_hz)
-    noise_hi_1 = max(df, carrier_hz - noise_inner_hz)
-    noise_lo_2 = carrier_hz + noise_inner_hz
-    noise_hi_2 = min(nyquist - df, carrier_hz + noise_outer_hz)
-
-    noise_powers = [
-        psd[i]
-        for i, f in enumerate(freqs)
-        if (noise_lo_1 <= f <= noise_hi_1) or (noise_lo_2 <= f <= noise_hi_2)
-    ]
     eps = 1e-20
-    noise_floor_power = max(_median(noise_powers), eps)
+    noise_est = compute_adjacent_noise_floor(
+        freqs,
+        psd,
+        carrier_hz,
+        sample_rate,
+        n_fft,
+        noise_inner_hz,
+        noise_outer_hz,
+        eps=eps,
+    )
+    if noise_est is None:
+        return None
+    noise_floor_power, _noise_bins = noise_est
     # Respect the 4-term Blackman-Harris sidelobe dynamic range ceiling (-90 dB vs carrier)
     # so noiseless 16-bit quantization/window sidelobes cannot fabricate Doppler detections.
     sidelobe_floor_power = carrier_peak_power * (
@@ -832,7 +1018,7 @@ def _find_chirp_sync_offset(samples, sweep_frames, ref_exp):
     best_lag, peak_ratio = _correlate_period(folded)
     # Fallback to highest-energy single-sweep correlation if coherent folding
     # had weak stationary direct path or was diluted by pre-roll silence/noise
-    if peak_ratio < 6.0 and n_full > 1:
+    if peak_ratio < FMCW_MIN_SYNC_PEAK_RATIO and n_full > 1:
         best_period = 0
         best_energy = -1.0
         for m in range(n_full):
@@ -968,6 +1154,7 @@ def analyze_fmcw(
     available_sweeps = (len(samples) - sync_offset) // sweep_frames
     if available_sweeps < 1:
         sync_offset = 0
+        sync_peak_ratio = 0.0
         available_sweeps = len(samples) // sweep_frames
     max_sweeps_limit = max(1, int(max_sweeps))
 
@@ -1083,7 +1270,9 @@ def analyze_fmcw(
     edge_steady_ratio = 0.5
     edge_min_snr = 2.5
 
-    if sync_peak_ratio >= 6.0 and max(sweep_beat_snr_db) >= active_sweep_min_snr_db:
+    chirp_synced = bool(sync_peak_ratio >= FMCW_MIN_SYNC_PEAK_RATIO)
+
+    if chirp_synced and max(sweep_beat_snr_db) >= active_sweep_min_snr_db:
         strong_indices = [
             m
             for m in range(available_sweeps)
@@ -1163,7 +1352,7 @@ def analyze_fmcw(
     motion_peak_power = 0.0
     motion_noise_floor = None
 
-    if n_sweeps >= 2:
+    if chirp_synced and n_sweeps >= 2:
         # Normalize each active sweep's complex spectrum by its own RMS amplitude
         # before clutter subtraction so scalar gain changes (e.g., Android AGC
         # steps) do not create false stationary clutter residuals.
@@ -1231,6 +1420,7 @@ def analyze_fmcw(
         "sync_offset_samples": sync_offset,
         "sync_offset_s": round(sync_offset / float(sample_rate), 6),
         "sync_peak_ratio": round(sync_peak_ratio, 2),
+        "chirp_synced": chirp_synced,
         "beat_band_hz": [beat_min_hz, beat_max_hz],
         "beat_peak_hz": round(beat_pk_hz, 2),
         "beat_range_m": round(beat_range_m, 3),
@@ -1315,7 +1505,9 @@ def run_capture_probe(
     window_s = max(0.05, min(MAX_WINDOW_S, float(window_s)))
     base = {
         "rate_hz": int(rate),
+        "captured_sample_rate_hz": None,
         "channels": int(channels),
+        "captured_channels": None,
         "bits": DEFAULT_BITS,
         "window_s": window_s,
         "active_mode": bool(active_mode),
@@ -1392,47 +1584,25 @@ def run_capture_probe(
             "-r",
             str(rate),
         ]
-        cap_proc = subprocess.Popen(
-            cap_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
-        )
-
-        _wait_capture_ready(cap_proc, cap_wav)
-
-        if active_mode and not stop_requested() and cap_proc.poll() is None:
+        play_cmd = None
+        if active_mode:
             play_cmd = [tinyplay_bin, stim_wav, "-D", str(card)]
             if play_dev is not None:
                 play_cmd.extend(["-d", str(play_dev)])
-            play_proc = subprocess.Popen(
-                play_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
-            )
 
-        if not stop_requested() and cap_proc.poll() is None:
-            deadline = time.monotonic() + window_s
-            while time.monotonic() < deadline:
-                if stop_requested():
-                    break
-                if cap_proc.poll() is not None:
-                    break
-                if play_proc is not None:
-                    play_poll = play_proc.poll()
-                    if play_poll is not None and play_poll != 0:
-                        break
-                time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
-
-        rc = _stop_child(cap_proc, prefer_sigint=True, sigint_timeout=3.0)
-        cap_proc = None
+        run_res = run_capture_and_playback_window(
+            cap_cmd=cap_cmd,
+            cap_wav=cap_wav,
+            window_s=window_s,
+            play_cmd=play_cmd,
+            require_playback=bool(active_mode),
+        )
+        rc = run_res["capture_returncode"]
         base["returncode"] = rc
-        base["clean_sigint_exit"] = (rc == 0)
-
-        play_ok = True
-        if play_proc is not None:
-            play_terminated_by_us = play_proc.poll() is None
-            play_rc = _stop_child(play_proc, prefer_sigint=False)
-            play_proc = None
-            base["play_returncode"] = play_rc
-            play_ok = (play_rc == 0) or (
-                play_terminated_by_us and play_rc == -signal.SIGTERM
-            )
+        base["clean_sigint_exit"] = run_res["clean_sigint_exit"]
+        base["play_returncode"] = run_res["play_returncode"]
+        play_ok = run_res["play_ok"]
+        play_spawned = run_res["play_spawned"]
 
         release_alsa_lock(lock_fh)
         lock_fh = None
@@ -1444,7 +1614,12 @@ def run_capture_probe(
 
         if active_mode and not play_ok:
             base["status"] = STANDBY_UNSUPPORTED_RATE
-            base["detail"] = "tinyplay exited with code %s" % base["play_returncode"]
+            if play_spawned:
+                base["detail"] = "tinyplay exited with code %s" % base["play_returncode"]
+            else:
+                base["detail"] = (
+                    "tinyplay did not start because tinycap exited early (code %s)" % rc
+                )
             return base
 
         if rc != 0:
@@ -1452,20 +1627,20 @@ def run_capture_probe(
             base["detail"] = "tinycap exited with code %s" % rc
             return base
 
-        try:
-            pcm = read_wav_pcm16(cap_wav)
-        except Exception as exc:
+        pcm, wav_err = read_and_validate_wav_pcm16(
+            cap_wav, expected_rate=rate, expected_channels=channels
+        )
+        if pcm is not None:
+            captured_rate = int(pcm["sample_rate"])
+            captured_channels = int(pcm["channels"])
+            base["captured_sample_rate_hz"] = captured_rate
+            base["captured_channels"] = captured_channels
+            base["n_frames"] = pcm["n_frames"]
+            base["non_zero_frames"] = pcm["non_zero_frames"]
+            base["channel_rms"] = [round(r, 6) for r in pcm["channel_rms"]]
+        if wav_err is not None:
             base["status"] = STANDBY_UNSUPPORTED_RATE
-            base["detail"] = "invalid wav output: %s" % exc
-            return base
-
-        base["n_frames"] = pcm["n_frames"]
-        base["non_zero_frames"] = pcm["non_zero_frames"]
-        base["channel_rms"] = [round(r, 6) for r in pcm["channel_rms"]]
-
-        if pcm["n_frames"] <= 0 or pcm["non_zero_frames"] <= 0:
-            base["status"] = STANDBY_UNSUPPORTED_RATE
-            base["detail"] = "empty or all-zero PCM capture"
+            base["detail"] = wav_err
             return base
 
         if active_mode and stimulus_waveform == "fmcw":
@@ -1484,6 +1659,24 @@ def run_capture_probe(
                 isolate_steady_state=bool(active_mode),
             )
         base["spectrum"] = spec
+        if spec is None:
+            base["status"] = STANDBY_UNSUPPORTED_RATE
+            if active_mode and stimulus_waveform == "fmcw":
+                base["detail"] = (
+                    "unable to compute FMCW spectrum for %.1f-%.1f Hz at %d Hz (%d frames)"
+                    % (
+                        float(carrier_hz),
+                        float(chirp_end_hz),
+                        captured_rate,
+                        pcm["n_frames"],
+                    )
+                )
+            else:
+                base["detail"] = (
+                    "unable to compute spectrum for %.1f Hz at %d Hz (%d frames)"
+                    % (float(carrier_hz), captured_rate, pcm["n_frames"])
+                )
+            return base
         base["status"] = "OK"
         return base
     finally:
@@ -1499,6 +1692,33 @@ def run_capture_probe(
                     pass
 
 
+def _probe_capture_format_matches(probe):
+    """Return True if recorded WAV rate/channels match requested values (or were omitted)."""
+    if not isinstance(probe, dict):
+        return False
+    rate_val = probe.get("rate_hz")
+    captured_rate = probe.get("captured_sample_rate_hz")
+    if captured_rate is not None:
+        if rate_val is None:
+            return False
+        try:
+            if int(captured_rate) != int(rate_val):
+                return False
+        except (TypeError, ValueError):
+            return False
+    channels_val = probe.get("channels")
+    captured_channels = probe.get("captured_channels")
+    if captured_channels is not None:
+        if channels_val is None:
+            return False
+        try:
+            if int(captured_channels) != int(channels_val):
+                return False
+        except (TypeError, ValueError):
+            return False
+    return True
+
+
 def evaluate_graduation_gates(probes, active_probe=None, min_snr_db=10.0):
     """Evaluate graduation gates from real measured probe results."""
     all_runs = list(probes)
@@ -1507,60 +1727,92 @@ def evaluate_graduation_gates(probes, active_probe=None, min_snr_db=10.0):
 
     gate1_pass = any(
         p.get("status") == "OK"
-        and p.get("rate_hz") in (48000, 96000)
+        and _probe_capture_format_matches(p)
+        and (
+            int(p["captured_sample_rate_hz"])
+            if p.get("captured_sample_rate_hz") is not None
+            else p.get("rate_hz")
+        )
+        in (48000, 96000)
         and p.get("clean_sigint_exit") is True
         and (p.get("non_zero_frames") or 0) > 0
         for p in all_runs
     )
 
+    min_snr_val = _finite_float(min_snr_db)
     gate2_pass = False
-    for p in all_runs:
+    for p in all_runs if min_snr_val is not None else ():
         if p.get("status") != "OK":
             continue
+        if not _probe_capture_format_matches(p):
+            continue
         spec = p.get("spectrum")
-        if not spec:
+        if not isinstance(spec, dict) or not spec:
             continue
         analysis_mode = spec.get("analysis_mode")
         if analysis_mode == ANALYSIS_MODE_FMCW_DECHIRP:
-            sweeps = spec.get("sweeps_analyzed") or 0
-            beat_snr = spec.get("beat_snr_db")
-            motion_contrast = spec.get("motion_contrast_db")
+            chirp_synced = spec.get("chirp_synced")
+            if chirp_synced is not None and chirp_synced is not True:
+                continue
+            sync_peak_ratio = spec.get("sync_peak_ratio")
+            if sync_peak_ratio is not None:
+                sync_ratio_val = _finite_float(sync_peak_ratio)
+                if (
+                    sync_ratio_val is None
+                    or sync_ratio_val < FMCW_MIN_SYNC_PEAK_RATIO
+                ):
+                    continue
+            elif chirp_synced is not True:
+                continue
+            sweeps_val = _finite_float(spec.get("sweeps_analyzed"))
+            beat_snr_val = _finite_float(spec.get("beat_snr_db"))
+            motion_contrast_val = _finite_float(spec.get("motion_contrast_db"))
             if (
-                sweeps >= 2
-                and beat_snr is not None
-                and beat_snr >= min_snr_db
-                and motion_contrast is not None
-                and motion_contrast >= min_snr_db
+                sweeps_val is not None
+                and sweeps_val >= 2
+                and beat_snr_val is not None
+                and beat_snr_val >= min_snr_val
+                and motion_contrast_val is not None
+                and motion_contrast_val >= min_snr_val
             ):
                 gate2_pass = True
                 break
         else:
             if spec.get("doppler_resolved") is False:
                 continue
+            doppler_band = spec.get("doppler_band_hz")
+            if (
+                isinstance(doppler_band, (list, tuple))
+                and len(doppler_band) >= 1
+                and doppler_band[0] is not None
+            ):
+                doppler_min_val = _finite_float(doppler_band[0])
+                if doppler_min_val is None or doppler_min_val <= 0.0:
+                    continue
+            else:
+                doppler_min_val = 20.0
             bin_width_hz = spec.get("bin_width_hz")
             if bin_width_hz is not None:
-                doppler_band = spec.get("doppler_band_hz")
+                bin_width_val = _finite_float(bin_width_hz)
                 if (
-                    isinstance(doppler_band, (list, tuple))
-                    and len(doppler_band) >= 1
-                    and doppler_band[0] is not None
-                ):
-                    doppler_min_hz = float(doppler_band[0])
-                else:
-                    doppler_min_hz = 20.0
-                if float(bin_width_hz) <= 0.0 or (
-                    BLACKMAN_HARRIS_MAINLOBE_HALF_BINS * float(bin_width_hz)
-                    >= doppler_min_hz
+                    bin_width_val is None
+                    or bin_width_val <= 0.0
+                    or BLACKMAN_HARRIS_MAINLOBE_HALF_BINS * bin_width_val
+                    >= doppler_min_val
                 ):
                     continue
-            snr = spec.get("snr_db")
-            dop = spec.get("doppler") or {}
-            dom_snr = dop.get("dominant_snr_db")
+            snr_val = _finite_float(spec.get("snr_db"))
+            dop = spec.get("doppler")
+            dom_snr_val = (
+                _finite_float(dop.get("dominant_snr_db"))
+                if isinstance(dop, dict)
+                else None
+            )
             if (
-                snr is not None
-                and snr >= min_snr_db
-                and dom_snr is not None
-                and dom_snr >= min_snr_db
+                snr_val is not None
+                and snr_val >= min_snr_val
+                and dom_snr_val is not None
+                and dom_snr_val >= min_snr_val
             ):
                 gate2_pass = True
                 break
@@ -1571,7 +1823,12 @@ def evaluate_graduation_gates(probes, active_probe=None, min_snr_db=10.0):
             "status": "PASS" if gate1_pass else "FAIL",
         },
         "gate_2_signal_and_doppler": {
-            "requirement": "CW: >= 10 dB carrier SNR and >= 10 dB Doppler shift (+/- 20 to 200 Hz); FMCW: >= 10 dB dechirped beat SNR and >= 10 dB multi-sweep motion contrast.",
+            "requirement": (
+                "CW: >= 10 dB carrier SNR and >= 10 dB Doppler shift (+/- 20 to 200 Hz); "
+                "FMCW: chirp-synchronized (sync peak ratio >= %.1f), >= 10 dB dechirped beat SNR, "
+                "and >= 10 dB multi-sweep motion contrast."
+                % FMCW_MIN_SYNC_PEAK_RATIO
+            ),
             "status": "PASS" if gate2_pass else "FAIL",
         },
         "gate_3_ptt_soak": {
@@ -1610,7 +1867,9 @@ def run_probe_suite(
                 probes.append(
                     {
                         "rate_hz": int(rate),
+                        "captured_sample_rate_hz": None,
                         "channels": int(ch),
+                        "captured_channels": None,
                         "bits": DEFAULT_BITS,
                         "window_s": window_s,
                         "active_mode": False,
@@ -1643,7 +1902,13 @@ def run_probe_suite(
     active_result = None
     if active_mode:
         # Prefer highest passing rate, else first configured rate
-        passing_rates = [p["rate_hz"] for p in probes if p.get("status") == "OK"]
+        passing_rates = [
+            int(p["rate_hz"])
+            for p in probes
+            if p.get("status") == "OK"
+            and p.get("spectrum") is not None
+            and _probe_capture_format_matches(p)
+        ]
         active_rate = max(passing_rates) if passing_rates else int(rates[0])
         active_result = run_capture_probe(
             rate=active_rate,

@@ -478,6 +478,45 @@ def _upsert_op_roster(adir, entry):
         _write_op_roster(adir, roster)
 
 
+def _preserve_op_roster(adir, prev, next_portrait=None):
+    if not isinstance(prev, dict):
+        return
+    prev_portrait = prev.get("portrait")
+    if not isinstance(prev_portrait, str) or not prev_portrait:
+        return
+    if next_portrait and prev_portrait == next_portrait:
+        return
+    try:
+        validated_portrait = _validate_op_asset(prev_portrait, "image", adir)
+    except ValueError:
+        return
+    entry = dict(prev)
+    entry["portrait"] = validated_portrait
+    if "video" in entry and isinstance(entry.get("video"), str):
+        try:
+            entry["video"] = _validate_op_asset(entry["video"], "video", adir)
+        except ValueError:
+            entry["video"] = ""
+    with _OP_ROSTER_LOCK:
+        roster = _read_op_roster(adir)
+        if validated_portrait in roster:
+            return
+        rec = {}
+        name = entry.get("name")
+        if isinstance(name, str) and name.strip():
+            rec["name"] = name.strip()
+        if "video" in entry and isinstance(entry.get("video"), str):
+            rec["video"] = entry["video"]
+        src = entry.get("source")
+        if isinstance(src, str) and src in ALLOWED_OP_SOURCES:
+            rec["source"] = src
+        prompt = entry.get("prompt")
+        if isinstance(prompt, str) and prompt.strip():
+            rec["prompt"] = prompt.strip()
+        roster[validated_portrait] = rec
+        _write_op_roster(adir, roster)
+
+
 def _write_op_key(key_file, api_key):
     parent = os.path.dirname(key_file)
     if parent:
@@ -4840,10 +4879,10 @@ _INSIGHTS_AGG_SELECT = """
     SUM(CASE WHEN r.ts >= ? THEN 1 ELSE 0 END) AS m60,
     MIN(CASE WHEN r.ts >= ? THEN r.ts END) AS first60,
     MAX(CASE WHEN r.ts >= ? THEN r.ts END) AS last60,
-    SUM(CASE WHEN r.ts >= ? THEN (r.ts - ?) / 3600.0 ELSE 0.0 END) AS sx,
-    SUM(CASE WHEN r.ts >= ? THEN r.v ELSE 0.0 END) AS sy,
-    SUM(CASE WHEN r.ts >= ? THEN ((r.ts - ?) / 3600.0) * ((r.ts - ?) / 3600.0) ELSE 0.0 END) AS sxx,
-    SUM(CASE WHEN r.ts >= ? THEN ((r.ts - ?) / 3600.0) * r.v ELSE 0.0 END) AS sxy
+    COALESCE(SUM(CASE WHEN r.ts >= ? THEN (r.ts - ?) / 3600.0 ELSE 0.0 END), 0.0) AS sx,
+    COALESCE(SUM(CASE WHEN r.ts >= ? THEN r.v ELSE 0.0 END), 0.0) AS sy,
+    COALESCE(SUM(CASE WHEN r.ts >= ? THEN ((r.ts - ?) / 3600.0) * ((r.ts - ?) / 3600.0) ELSE 0.0 END), 0.0) AS sxx,
+    COALESCE(SUM(CASE WHEN r.ts >= ? THEN ((r.ts - ?) / 3600.0) * r.v ELSE 0.0 END), 0.0) AS sxy
 """
 
 _INSIGHTS_AGG_SQL = (
@@ -4855,6 +4894,8 @@ _INSIGHTS_AGG_SQL = (
     "SELECT" + _INSIGHTS_AGG_SELECT +
     "FROM active_keys ak\n"
     "CROSS JOIN rssi_hist r ON r.key = ak.key AND r.ts >= ?\n"
+    "    AND r.ts IS NOT NULL AND typeof(r.ts) IN ('integer', 'real')\n"
+    "    AND r.v IS NOT NULL AND typeof(r.v) IN ('integer', 'real')\n"
     "GROUP BY r.key, h\n"
 )
 
@@ -4862,6 +4903,8 @@ _INSIGHTS_AGG_LEGACY_SQL = (
     "SELECT" + _INSIGHTS_AGG_SELECT +
     "FROM rssi_hist r\n"
     "WHERE r.ts >= ?\n"
+    "    AND r.ts IS NOT NULL AND typeof(r.ts) IN ('integer', 'real')\n"
+    "    AND r.v IS NOT NULL AND typeof(r.v) IN ('integer', 'real')\n"
     "GROUP BY +r.key, h\n"
 )
 
@@ -4897,35 +4940,95 @@ def insights_bundle():
             key, h, cnt, min_ts, max_ts, last_pack, peak_pack,
             m60, first60, last60, sx, sy, sxx, sxy,
         ) in cur:
+            if (
+                key is None
+                or h is None
+                or cnt is None
+                or cnt <= 0
+                or min_ts is None
+                or max_ts is None
+                or not isinstance(last_pack, str)
+                or not isinstance(peak_pack, str)
+            ):
+                continue
+            try:
+                h_i = int(h)
+                min_ts_f = float(min_ts)
+                max_ts_f = float(max_ts)
+            except (TypeError, ValueError):
+                continue
+            if not (0 <= h_i <= 23 and math.isfinite(min_ts_f) and math.isfinite(max_ts_f)):
+                continue
+            row_m60 = 0
+            row_first60 = None
+            row_last60 = None
+            row_sx = 0.0
+            row_sy = 0.0
+            row_sxx = 0.0
+            row_sxy = 0.0
+            if (
+                m60
+                and first60 is not None
+                and last60 is not None
+                and sx is not None
+                and sy is not None
+                and sxx is not None
+                and sxy is not None
+            ):
+                try:
+                    f60 = float(first60)
+                    l60 = float(last60)
+                    fsx = float(sx)
+                    fsy = float(sy)
+                    fsxx = float(sxx)
+                    fsxy = float(sxy)
+                except (TypeError, ValueError):
+                    f60 = l60 = fsx = fsy = fsxx = fsxy = float("nan")
+                if (
+                    math.isfinite(f60)
+                    and math.isfinite(l60)
+                    and math.isfinite(fsx)
+                    and math.isfinite(fsy)
+                    and math.isfinite(fsxx)
+                    and math.isfinite(fsxy)
+                ):
+                    row_m60 = int(m60)
+                    row_first60 = f60
+                    row_last60 = l60
+                    row_sx = fsx
+                    row_sy = fsy
+                    row_sxx = fsxx
+                    row_sxy = fsxy
             st = agg.get(key)
             if st is None:
                 hours = [0] * 24
-                hours[h] = cnt
+                hours[h_i] = cnt
                 agg[key] = [
-                    cnt, min_ts, max_ts, last_pack, peak_pack,
-                    hours, m60, first60, last60, sx, sy, sxx, sxy,
+                    cnt, min_ts_f, max_ts_f, last_pack, peak_pack,
+                    hours, row_m60, row_first60, row_last60,
+                    row_sx, row_sy, row_sxx, row_sxy,
                 ]
             else:
                 st[0] += cnt
-                if min_ts < st[1]:
-                    st[1] = min_ts
-                if max_ts > st[2]:
-                    st[2] = max_ts
+                if min_ts_f < st[1]:
+                    st[1] = min_ts_f
+                if max_ts_f > st[2]:
+                    st[2] = max_ts_f
                 if last_pack > st[3]:
                     st[3] = last_pack
                 if peak_pack < st[4]:
                     st[4] = peak_pack
-                st[5][h] += cnt
-                if m60:
-                    st[6] += m60
-                    if st[7] is None or first60 < st[7]:
-                        st[7] = first60
-                    if st[8] is None or last60 > st[8]:
-                        st[8] = last60
-                    st[9] += sx
-                    st[10] += sy
-                    st[11] += sxx
-                    st[12] += sxy
+                st[5][h_i] += cnt
+                if row_m60:
+                    st[6] += row_m60
+                    if st[7] is None or row_first60 < st[7]:
+                        st[7] = row_first60
+                    if st[8] is None or row_last60 > st[8]:
+                        st[8] = row_last60
+                    st[9] += row_sx
+                    st[10] += row_sy
+                    st[11] += row_sxx
+                    st[12] += row_sxy
         names = {}
         try:
             for b, nm, m in c.execute("SELECT bssid,ssid,mhz FROM wifi"):
@@ -4950,21 +5053,40 @@ def insights_bundle():
             ) = st
             if n < INSIGHTS_MIN_SAMPLES:
                 continue
-            last_rssi = float(last_pack.rsplit("|", 1)[1])
-            peak_parts = peak_pack.split("|")
-            close_v = float(peak_parts[2])
-            close_ts = float(peak_parts[3])
+            if not isinstance(last_pack, str) or not isinstance(peak_pack, str):
+                continue
+            try:
+                last_parts = last_pack.rsplit("|", 1)
+                peak_parts = peak_pack.split("|")
+                if len(last_parts) != 2 or len(peak_parts) < 4:
+                    continue
+                last_rssi = float(last_parts[1])
+                close_v = float(peak_parts[2])
+                close_ts = float(peak_parts[3])
+            except (TypeError, ValueError):
+                continue
+            if not (
+                math.isfinite(last_rssi)
+                and math.isfinite(close_v)
+                and math.isfinite(close_ts)
+            ):
+                continue
             slope = 0.0
-            denom = m60 * sxx - sx * sx
             if (
                 m60 >= INSIGHTS_MIN_SAMPLES
                 and first60 is not None
+                and last60 is not None
+                and sx is not None
+                and sy is not None
+                and sxx is not None
+                and sxy is not None
                 and (last60 - first60) >= INSIGHTS_MIN_SPAN_S
-                and denom != 0
             ):
-                raw_slope = (m60 * sxy - sx * sy) / denom
-                if abs(round(raw_slope, 2)) <= INSIGHTS_MAX_SLOPE:
-                    slope = raw_slope
+                denom = m60 * sxx - sx * sx
+                if denom != 0 and math.isfinite(denom):
+                    raw_slope = (m60 * sxy - sx * sy) / denom
+                    if math.isfinite(raw_slope) and abs(round(raw_slope, 2)) <= INSIGHTS_MAX_SLOPE:
+                        slope = raw_slope
             note = notes.get(key, "")
             out["contacts"][key] = {
                 "n": n, "last_ago": int(now - last),
@@ -5258,7 +5380,14 @@ def field_bundle():
                 if wk and wk not in seen_watch:
                     seen_watch.add(wk)
                     watch.append(wk)
-    except sqlite3.DatabaseError:
+    except sqlite3.DatabaseError as exc:
+        if getattr(_FIELD_SNAPSHOT_CTX, "raise_db_errors", False):
+            is_missing_schema = (
+                isinstance(exc, sqlite3.OperationalError)
+                and "no such table" in str(exc).lower()
+            )
+            if os.path.exists(RFDB) and not is_missing_schema:
+                raise
         return {"t0": t0, "t1": now, "mins": mins, "keys": [], "evts": [], "watch": []}
     keys_out = []
     for k, d in rows.items():
@@ -5315,9 +5444,13 @@ def field_bundle():
 
 
 FIELD_CACHE_TTL = 15.0
+FIELD_WINDOW_MAX_AGE = 60.0
+_FIELD_SNAPSHOT_CTX = threading.local()
 _FIELD_CACHE_LOCK = threading.Lock()
 _FIELD_CACHE = {
     "built_at": 0.0,
+    "window_built_at": 0.0,
+    "origin_mono": 0.0,
     "key": None,
     "payload_bytes": None,
     "etag": None,
@@ -5349,6 +5482,8 @@ def _field_only_self_wal_touch(fp_before, fp_after):
 def invalidate_field_cache():
     with _FIELD_CACHE_LOCK:
         _FIELD_CACHE["built_at"] = 0.0
+        _FIELD_CACHE["window_built_at"] = 0.0
+        _FIELD_CACHE["origin_mono"] = 0.0
         _FIELD_CACHE["key"] = None
         _FIELD_CACHE["payload_bytes"] = None
         _FIELD_CACHE["etag"] = None
@@ -5365,7 +5500,12 @@ def _serialize_field_bundle(bundle):
 
 
 def _build_field_snapshot():
-    return _serialize_field_bundle(field_bundle())
+    prev = getattr(_FIELD_SNAPSHOT_CTX, "raise_db_errors", False)
+    _FIELD_SNAPSHOT_CTX.raise_db_errors = True
+    try:
+        return _serialize_field_bundle(field_bundle())
+    finally:
+        _FIELD_SNAPSHOT_CTX.raise_db_errors = prev
 
 
 def _build_field_snapshot_with_fp(cache_key):
@@ -5390,7 +5530,10 @@ def _refresh_field_snapshot_bg(cache_key, gen, token):
         if _FIELD_CACHE["refreshing"].get(cache_key) is token:
             del _FIELD_CACHE["refreshing"][cache_key]
         if _FIELD_CACHE["generation"] == gen and RFDB == cache_key:
-            _FIELD_CACHE["built_at"] = time.monotonic()
+            now_mono = time.monotonic()
+            _FIELD_CACHE["built_at"] = now_mono
+            _FIELD_CACHE["origin_mono"] = now_mono
+            _FIELD_CACHE["window_built_at"] = time.time()
             _FIELD_CACHE["key"] = cache_key
             _FIELD_CACHE["payload_bytes"] = payload_bytes
             _FIELD_CACHE["etag"] = etag
@@ -5404,6 +5547,8 @@ def get_field_snapshot():
     stale_snapshot = None
     need_stat_check = False
     cached_fp = None
+    cached_window_built_at = 0.0
+    cached_origin_mono = 0.0
     cached_gen = None
     refresh_args = None
 
@@ -5418,6 +5563,8 @@ def get_field_snapshot():
                 _FIELD_CACHE["refreshing"][cache_key] = token
                 need_stat_check = True
                 cached_fp = _FIELD_CACHE["fingerprint"]
+                cached_window_built_at = _FIELD_CACHE["window_built_at"]
+                cached_origin_mono = _FIELD_CACHE["origin_mono"]
                 cached_gen = _FIELD_CACHE["generation"]
                 refresh_args = (cache_key, cached_gen, token)
         else:
@@ -5437,7 +5584,11 @@ def get_field_snapshot():
             spawn_refresh = False
             try:
                 current_fp = _field_source_fingerprint(cache_key)
-                if cached_fp is not None and current_fp == cached_fp:
+                window_expired = (
+                    abs(time.time() - cached_window_built_at) >= FIELD_WINDOW_MAX_AGE
+                    or (time.monotonic() - cached_origin_mono) >= FIELD_WINDOW_MAX_AGE
+                )
+                if not window_expired and cached_fp is not None and current_fp == cached_fp:
                     with _FIELD_CACHE_LOCK:
                         if _FIELD_CACHE["refreshing"].get(cache_key) is refresh_args[2]:
                             del _FIELD_CACHE["refreshing"][cache_key]
@@ -5481,7 +5632,10 @@ def get_field_snapshot():
         flight["result"] = result
         with _FIELD_CACHE_LOCK:
             if _FIELD_CACHE["generation"] == flight["generation"] and RFDB == cache_key:
-                _FIELD_CACHE["built_at"] = time.monotonic()
+                now_mono = time.monotonic()
+                _FIELD_CACHE["built_at"] = now_mono
+                _FIELD_CACHE["origin_mono"] = now_mono
+                _FIELD_CACHE["window_built_at"] = time.time()
                 _FIELD_CACHE["key"] = cache_key
                 _FIELD_CACHE["payload_bytes"] = payload_bytes
                 _FIELD_CACHE["etag"] = etag
@@ -5992,8 +6146,9 @@ class H(BaseHTTPRequestHandler):
         for fn in sorted(os.listdir(adir)):
             if fn.lower().endswith(ALLOWED_OP_IMAGE_EXTS) and os.path.isfile(os.path.join(adir, fn)):
                 portrait = '/assets/' + fn
-                name = os.path.splitext(fn)[0].upper()
-                video = '/assets/operator_splash.mp4' if (has_splash and fn in ('operator_hud.webp', 'operator_hud.png')) else ''
+                is_default_hud = fn in ('operator_hud.webp', 'operator_hud.png')
+                name = 'RECON01' if is_default_hud else os.path.splitext(fn)[0].upper()
+                video = '/assets/operator_splash.mp4' if (has_splash and is_default_hud) else ''
                 source = 'grok' if fn.lower().startswith('grok_') else 'local'
                 prompt = None
                 meta = roster.get(portrait)
@@ -6135,6 +6290,7 @@ class H(BaseHTTPRequestHandler):
                 return {'ok': False, 'err': 'unsupported or invalid image data'}
             adir = os.path.join(DECK_DIR, 'assets')
             os.makedirs(adir, exist_ok=True)
+            prev = dict(self._op_active())
             ts = int(time.time())
             op_id = f'grok_{ts}_{secrets.token_hex(4)}'
             fn = f'{op_id}{img_ext}'
@@ -6143,6 +6299,7 @@ class H(BaseHTTPRequestHandler):
             op_name = raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else f'GROK-{str(ts)[-4:]}'
             active = {'id': op_id, 'name': op_name.upper(), 'video': '', 'portrait': '/assets/' + fn, 'source': 'grok', 'prompt': prompt}
             _write_op_active(adir, active)
+            _preserve_op_roster(adir, prev, next_portrait=active['portrait'])
             _upsert_op_roster(adir, active)
             if should_save_key:
                 try:
@@ -6372,10 +6529,14 @@ class H(BaseHTTPRequestHandler):
             try:
                 payload_bytes, etag = get_field_snapshot()
                 inm = self.headers.get("If-None-Match")
+                hdrs = {"ETag": etag, "Cache-Control": "no-cache"}
                 if _etag_matches(inm, etag):
-                    self._send(304, b"", "application/json", extra_headers={"ETag": etag})
+                    self._send(304, b"", "application/json", extra_headers=hdrs)
                     return
-                self._send(200, payload_bytes, "application/json", extra_headers={"ETag": etag})
+                self._send(200, payload_bytes, "application/json", extra_headers=hdrs)
+            except sqlite3.DatabaseError as exc:
+                LOGGER.warning("Database error on %s: %s", path_only, exc)
+                self._send_json_error(503, "field database temporarily unavailable")
             except Exception:
                 LOGGER.exception("API error on %s", path_only)
                 self._send_json_error(500, "internal server error")
@@ -6571,6 +6732,7 @@ class H(BaseHTTPRequestHandler):
                 adir = os.path.join(DECK_DIR, 'assets')
                 os.makedirs(adir, exist_ok=True)
                 cur = self._op_active()
+                prev = dict(cur)
                 prev_portrait = cur.get('portrait', '')
                 if 'portrait' in p:
                     cur['portrait'] = _validate_op_asset(p['portrait'], 'image', adir)
@@ -6591,6 +6753,8 @@ class H(BaseHTTPRequestHandler):
                     raise ValueError('invalid source')
                 cur['source'] = src
                 _write_op_active(adir, cur)
+                if cur['portrait'] != prev_portrait:
+                    _preserve_op_roster(adir, prev, next_portrait=cur['portrait'])
                 _upsert_op_roster(adir, cur)
                 self._send(200, json.dumps({'ok': True, 'active': cur}))
             except Exception as e:

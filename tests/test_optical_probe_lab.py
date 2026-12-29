@@ -701,6 +701,7 @@ class TestStageBBackendsAndCorrelator(unittest.TestCase):
                 classes_dir,
                 str(helper_dir / "src" / "main" / "java" / "com" / "local" / "camera2bridge" / "LumaDownsampler.java"),
                 str(helper_dir / "src" / "main" / "java" / "com" / "local" / "camera2bridge" / "OpticalFrameWriter.java"),
+                str(helper_dir / "src" / "main" / "java" / "com" / "local" / "camera2bridge" / "ReconnectBackoff.java"),
                 str(helper_dir / "test" / "OpticalBridgeContractTest.java"),
             ],
             capture_output=True,
@@ -774,6 +775,95 @@ class TestStageBBackendsAndCorrelator(unittest.TestCase):
         self.assertEqual(s_standby.status, STATUS_STANDBY)
         self.assertEqual(s_standby.reason, "STANDBY_CAMERA_BUSY")
         self.assertIsNone(s_standby.mean_luma)
+
+    def test_camera2_bridge_standby_heartbeat_persists_past_stale_and_recovers_to_live(
+        self,
+    ) -> None:
+        backend = backends.Camera2BridgeBackend(
+            bridge_dir=self.bridge_dir, stale_sec=30.0
+        )
+        frame_path = os.path.join(self.bridge_dir, "optical_frame.json")
+        t0 = 1_766_199_000.0
+
+        def _write_standby(ts: float, reason: str, camera_id: str | None) -> None:
+            doc: dict = {
+                "ts": ts,
+                "status": "STANDBY",
+                "reason": reason,
+            }
+            if camera_id is not None:
+                doc["camera_id"] = camera_id
+            with open(frame_path, "w", encoding="utf-8") as fh:
+                json.dump(doc, fh)
+
+        def _write_live(ts: float, luma: list[int], camera_id: str = "0") -> None:
+            doc = {
+                "ts": ts,
+                "status": "LIVE",
+                "camera_id": camera_id,
+                "width": 16,
+                "height": 12,
+                "pixel_format": "CAMERA2_LUMA",
+                "luma_grid": luma,
+            }
+            with open(frame_path, "w", encoding="utf-8") as fh:
+                json.dump(doc, fh)
+
+        # 1. Capped-backoff heartbeat schedule (0s, +5s, +15s, +30s, +45s) keeps
+        #    STANDBY_PERMISSION_DENIED fresh well past the 30s staleness window.
+        heartbeat_offsets = (0.0, 5.0, 15.0, 30.0, 45.0)
+        for offset in heartbeat_offsets:
+            ts_hb = t0 + offset
+            _write_standby(ts_hb, "STANDBY_PERMISSION_DENIED", "0")
+            # Sample right before the next 15s heartbeat (e.g. +14.9s) and right after
+            sample_immediate = backend.read_sample(now=ts_hb + 0.1)
+            self.assertEqual(sample_immediate.status, STATUS_STANDBY)
+            self.assertEqual(sample_immediate.reason, "STANDBY_PERMISSION_DENIED")
+            self.assertIsNone(sample_immediate.mean_luma)
+
+            sample_mid = backend.read_sample(now=ts_hb + 14.9)
+            self.assertEqual(sample_mid.status, STATUS_STANDBY)
+            self.assertEqual(sample_mid.reason, "STANDBY_PERMISSION_DENIED")
+            self.assertIsNone(sample_mid.mean_luma)
+
+        # 2. Runtime pm grant transitions cleanly from STANDBY_PERMISSION_DENIED to LIVE.
+        t_live_1 = t0 + 50.0
+        _write_live(t_live_1, [120] * 192)
+        s_live_1 = backend.read_sample(now=t_live_1 + 0.1)
+        self.assertEqual(s_live_1.status, STATUS_LIVE)
+        self.assertEqual(s_live_1.reason, "OK")
+        self.assertAlmostEqual(s_live_1.mean_luma, 120.0, places=3)
+        self.assertIsNone(s_live_1.motion_energy)
+
+        t_live_2 = t0 + 51.0
+        _write_live(t_live_2, [120] * 96 + [20] * 96)
+        s_live_2 = backend.read_sample(now=t_live_2 + 0.1)
+        self.assertEqual(s_live_2.status, STATUS_LIVE)
+        self.assertAlmostEqual(s_live_2.mean_luma, 70.0, places=3)
+        self.assertAlmostEqual(s_live_2.motion_energy, 50.0, places=3)
+
+        # 3. Refreshed STANDBY_NO_CAMERA frames also persist past 30s without decaying
+        #    into STANDBY_BRIDGE_STALE.
+        t_nocam = t0 + 100.0
+        for offset in heartbeat_offsets:
+            ts_hb = t_nocam + offset
+            _write_standby(ts_hb, "STANDBY_NO_CAMERA", None)
+            sample = backend.read_sample(now=ts_hb + 14.5)
+            self.assertEqual(sample.status, STATUS_STANDBY)
+            self.assertEqual(sample.reason, "STANDBY_NO_CAMERA")
+            self.assertIsNone(sample.mean_luma)
+
+        # 4. If the helper stops or freezes (no more refreshes), Camera2BridgeBackend
+        #    still fails over to STANDBY_BRIDGE_STALE after 30 seconds.
+        last_standby_ts = t_nocam + heartbeat_offsets[-1]
+        s_still_fresh = backend.read_sample(now=last_standby_ts + 29.9)
+        self.assertEqual(s_still_fresh.status, STATUS_STANDBY)
+        self.assertEqual(s_still_fresh.reason, "STANDBY_NO_CAMERA")
+
+        s_stale = backend.read_sample(now=last_standby_ts + 30.1)
+        self.assertEqual(s_stale.status, STATUS_STANDBY)
+        self.assertEqual(s_stale.reason, REASON_BRIDGE_STALE)
+        self.assertIsNone(s_stale.mean_luma)
 
     def test_v4l2_backend_missing_node_returns_clean_standby(self) -> None:
         v = backends.V4L2Backend(
@@ -1117,6 +1207,208 @@ class TestStageBBackendsAndCorrelator(unittest.TestCase):
         self.assertEqual(s_recovered.backend, "v4l2")
         auto.close()
 
+    def test_auto_backend_unlatches_on_all_non_stale_standby_reasons_after_cooldown(self) -> None:
+        empty_dev = os.path.join(self.tmpdir, "empty_dev_non_stale")
+        os.makedirs(empty_dev, exist_ok=True)
+        frame_path = os.path.join(self.bridge_dir, "optical_frame.json")
+        t0 = 1_766_198_400.0
+
+        cases = [
+            (
+                "STANDBY_CAMERA_BUSY",
+                lambda ts: json.dumps(
+                    {"ts": ts, "status": "STANDBY", "reason": "STANDBY_CAMERA_BUSY"}
+                ),
+            ),
+            (
+                "STANDBY_CAMERA_ERROR",
+                lambda ts: json.dumps(
+                    {"ts": ts, "status": "STANDBY", "reason": "STANDBY_CAMERA_ERROR"}
+                ),
+            ),
+            (
+                "STANDBY_PERMISSION_DENIED",
+                lambda ts: json.dumps(
+                    {"ts": ts, "status": "STANDBY", "reason": "STANDBY_PERMISSION_DENIED"}
+                ),
+            ),
+            (
+                f"{REASON_BRIDGE_INVALID}:unexpected_status",
+                lambda ts: json.dumps(
+                    {"ts": ts, "status": "BOGUS_STATUS", "mean_luma": 100.0}
+                ),
+            ),
+            (
+                REASON_BRIDGE_INVALID,
+                lambda _ts: "{corrupt-json",
+            ),
+        ]
+
+        for expected_bridge_reason, make_payload in cases:
+            with self.subTest(bridge_reason=expected_bridge_reason):
+                auto = backends.AutoOpticalBackend(
+                    dev_root=empty_dev,
+                    bridge_dir=self.bridge_dir,
+                    stale_sec=30.0,
+                    v4l2_retry_cooldown_s=30.0,
+                )
+                v4l2_calls = [0]
+                v4l2_live = [False]
+
+                def fake_v4l2_read(now=None, _calls=v4l2_calls, _live=v4l2_live):
+                    _calls[0] += 1
+                    ts = t0 if now is None else float(now)
+                    if _live[0]:
+                        return backends.OpticalSample(
+                            ts=ts,
+                            status=STATUS_LIVE,
+                            reason="OK",
+                            backend="v4l2",
+                            source="/dev/video1",
+                            mean_luma=128.0,
+                        )
+                    return backends.OpticalSample(
+                        ts=ts,
+                        status=STATUS_STANDBY,
+                        reason=REASON_NO_CAMERA_NODES,
+                        backend="v4l2",
+                        source=None,
+                    )
+
+                auto.v4l2.read_sample = fake_v4l2_read  # type: ignore[method-assign]
+
+                # Latch onto bridge while V4L2 is unavailable
+                with open(frame_path, "w", encoding="utf-8") as fh:
+                    json.dump({"ts": t0, "mean_luma": 110.0}, fh)
+                s_live = auto.read_sample(now=t0)
+                self.assertEqual(s_live.status, STATUS_LIVE)
+                self.assertEqual(s_live.backend, "camera2_bridge")
+                self.assertTrue(auto._latched_to_bridge)
+                self.assertEqual(v4l2_calls[0], 1)
+
+                # While cooldown has not expired, do not probe V4L2 even if V4L2 is now live
+                v4l2_live[0] = True
+                t_in_cd = t0 + 10.0
+                with open(frame_path, "w", encoding="utf-8") as fh:
+                    fh.write(make_payload(t_in_cd))
+                s_in_cd = auto.read_sample(now=t_in_cd)
+                self.assertEqual(v4l2_calls[0], 1)
+                self.assertEqual(s_in_cd.status, STATUS_STANDBY)
+                self.assertEqual(
+                    s_in_cd.reason,
+                    f"{REASON_NO_BACKEND}:v4l2={REASON_NO_CAMERA_NODES},bridge={expected_bridge_reason}",
+                )
+
+                # Once cooldown expires, fresh non-stale standby/invalid payload unlatches and recovers V4L2
+                t_after_cd = t0 + 35.0
+                with open(frame_path, "w", encoding="utf-8") as fh:
+                    fh.write(make_payload(t_after_cd))
+                s_recovered = auto.read_sample(now=t_after_cd)
+                self.assertEqual(v4l2_calls[0], 2)
+                self.assertFalse(auto._latched_to_bridge)
+                self.assertIsNone(auto._v4l2_failed_at)
+                self.assertEqual(s_recovered.status, STATUS_LIVE)
+                self.assertEqual(s_recovered.backend, "v4l2")
+                self.assertEqual(s_recovered.source, "/dev/video1")
+                auto.close()
+
+    def test_auto_backend_unlatch_v4l2_failure_caps_reprobe_and_relatches_on_bridge_live(self) -> None:
+        empty_dev = os.path.join(self.tmpdir, "empty_dev_relatch")
+        os.makedirs(empty_dev, exist_ok=True)
+        frame_path = os.path.join(self.bridge_dir, "optical_frame.json")
+        t0 = 1_766_198_400.0
+
+        auto = backends.AutoOpticalBackend(
+            dev_root=empty_dev,
+            bridge_dir=self.bridge_dir,
+            stale_sec=30.0,
+            v4l2_retry_cooldown_s=30.0,
+        )
+        v4l2_calls = [0]
+
+        def fake_v4l2_standby(now=None):
+            v4l2_calls[0] += 1
+            return backends.OpticalSample(
+                ts=t0 if now is None else float(now),
+                status=STATUS_STANDBY,
+                reason=REASON_NO_CAMERA_NODES,
+                backend="v4l2",
+                source=None,
+            )
+
+        auto.v4l2.read_sample = fake_v4l2_standby  # type: ignore[method-assign]
+
+        # Initial poll latches onto camera2_bridge
+        with open(frame_path, "w", encoding="utf-8") as fh:
+            json.dump({"ts": t0, "mean_luma": 100.0}, fh)
+        s0 = auto.read_sample(now=t0)
+        self.assertEqual(s0.status, STATUS_LIVE)
+        self.assertEqual(s0.backend, "camera2_bridge")
+        self.assertTrue(auto._latched_to_bridge)
+        self.assertEqual(v4l2_calls[0], 1)
+
+        # After cooldown expires, bridge enters STANDBY_CAMERA_BUSY while V4L2 also fails
+        t_unlatch = t0 + 35.0
+        with open(frame_path, "w", encoding="utf-8") as fh:
+            json.dump(
+                {"ts": t_unlatch, "status": "STANDBY", "reason": "STANDBY_CAMERA_BUSY"},
+                fh,
+            )
+        s_unlatch = auto.read_sample(now=t_unlatch)
+        self.assertEqual(v4l2_calls[0], 2)
+        self.assertFalse(auto._latched_to_bridge)
+        self.assertEqual(auto._v4l2_failed_at, t_unlatch)
+        self.assertEqual(s_unlatch.status, STATUS_STANDBY)
+        self.assertEqual(
+            s_unlatch.reason,
+            f"{REASON_NO_BACKEND}:v4l2={REASON_NO_CAMERA_NODES},bridge=STANDBY_CAMERA_BUSY",
+        )
+
+        # Repeated 1 Hz polls while both remain unavailable stay capped at 0 extra V4L2 probes within cooldown
+        for offset in range(1, 11):
+            ts = t_unlatch + float(offset)
+            with open(frame_path, "w", encoding="utf-8") as fh:
+                json.dump(
+                    {"ts": ts, "status": "STANDBY", "reason": "STANDBY_CAMERA_BUSY"},
+                    fh,
+                )
+            s_wait = auto.read_sample(now=ts)
+            self.assertEqual(s_wait.status, STATUS_STANDBY)
+            self.assertIn(REASON_NO_BACKEND, s_wait.reason)
+            self.assertIn("STANDBY_CAMERA_BUSY", s_wait.reason)
+        self.assertEqual(v4l2_calls[0], 2)
+
+        # Next cooldown expiry probes V4L2 exactly once more
+        t_next_cd = t_unlatch + 31.0
+        with open(frame_path, "w", encoding="utf-8") as fh:
+            json.dump(
+                {"ts": t_next_cd, "status": "STANDBY", "reason": "STANDBY_CAMERA_BUSY"},
+                fh,
+            )
+        s_reprobe = auto.read_sample(now=t_next_cd)
+        self.assertEqual(v4l2_calls[0], 3)
+        self.assertEqual(s_reprobe.status, STATUS_STANDBY)
+
+        # Bridge returns LIVE -> re-latches automatically with 0 extra V4L2 probes
+        t_relatch = t_next_cd + 5.0
+        with open(frame_path, "w", encoding="utf-8") as fh:
+            json.dump({"ts": t_relatch, "mean_luma": 135.0}, fh)
+        s_relatch = auto.read_sample(now=t_relatch)
+        self.assertEqual(v4l2_calls[0], 3)
+        self.assertEqual(s_relatch.status, STATUS_LIVE)
+        self.assertEqual(s_relatch.backend, "camera2_bridge")
+        self.assertTrue(auto._latched_to_bridge)
+
+        # Remains latched across subsequent LIVE polls even after cooldown expires
+        t_after_relatch_cd = t_relatch + 40.0
+        with open(frame_path, "w", encoding="utf-8") as fh:
+            json.dump({"ts": t_after_relatch_cd, "mean_luma": 140.0}, fh)
+        s_post = auto.read_sample(now=t_after_relatch_cd)
+        self.assertEqual(v4l2_calls[0], 3)
+        self.assertEqual(s_post.status, STATUS_LIVE)
+        self.assertEqual(s_post.backend, "camera2_bridge")
+        auto.close()
+
     def test_camera2_bridge_rejects_non_finite_and_sanitizes_out_of_range_scalars(self) -> None:
         backend = backends.Camera2BridgeBackend(
             bridge_dir=self.bridge_dir, stale_sec=30.0
@@ -1210,6 +1502,333 @@ class TestStageBBackendsAndCorrelator(unittest.TestCase):
         self.assertEqual(s_ok.max_pixel_delta, 255.0)
         self.assertEqual(s_ok.changed_fraction, 1.0)
         self.assertTrue(math.isfinite(s_ok.motion_energy))
+
+    def test_camera2_bridge_rejects_symlinks_fifos_non_dir_and_preserves_fallback(self) -> None:
+        now = 1_766_198_400.0
+
+        # 1. Missing bridge_dir -> STANDBY_BRIDGE_MISSING
+        missing_dir = os.path.join(self.tmpdir, "does_not_exist")
+        b_missing = backends.Camera2BridgeBackend(bridge_dir=missing_dir, stale_sec=30.0)
+        s_missing = b_missing.read_sample(now=now)
+        self.assertEqual(s_missing.status, STATUS_STANDBY)
+        self.assertEqual(s_missing.reason, REASON_BRIDGE_MISSING)
+
+        # 2. Non-directory bridge_dir (regular file) -> STANDBY_BRIDGE_INVALID
+        file_as_dir = os.path.join(self.tmpdir, "not_a_dir")
+        with open(file_as_dir, "w", encoding="utf-8") as fh:
+            fh.write("{}")
+        b_file_dir = backends.Camera2BridgeBackend(bridge_dir=file_as_dir, stale_sec=30.0)
+        s_file_dir = b_file_dir.read_sample(now=now)
+        self.assertEqual(s_file_dir.status, STATUS_STANDBY)
+        self.assertTrue(s_file_dir.reason.startswith(REASON_BRIDGE_INVALID))
+
+        # 3. Symlinked bridge_dir pointing to a valid directory -> STANDBY_BRIDGE_INVALID
+        real_dir = os.path.join(self.tmpdir, "real_bridge_dir")
+        os.makedirs(real_dir, exist_ok=True)
+        with open(os.path.join(real_dir, "optical_frame.json"), "w", encoding="utf-8") as fh:
+            json.dump({"ts": now, "luma_grid": [100] * 16, "width": 4, "height": 4}, fh)
+        link_dir = os.path.join(self.tmpdir, "symlink_bridge_dir")
+        os.symlink(real_dir, link_dir)
+        b_link_dir = backends.Camera2BridgeBackend(bridge_dir=link_dir, stale_sec=30.0)
+        s_link_dir = b_link_dir.read_sample(now=now + 0.1)
+        self.assertEqual(s_link_dir.status, STATUS_STANDBY)
+        self.assertTrue(s_link_dir.reason.startswith(REASON_BRIDGE_INVALID))
+        self.assertIsNone(s_link_dir.mean_luma)
+
+        # 4. Fallback to frame_summary.json works when optical_frame.json is absent
+        backend = backends.Camera2BridgeBackend(bridge_dir=self.bridge_dir, stale_sec=30.0)
+        primary_path = os.path.join(self.bridge_dir, "optical_frame.json")
+        fallback_path = os.path.join(self.bridge_dir, "frame_summary.json")
+        with open(fallback_path, "w", encoding="utf-8") as fh:
+            json.dump({"ts": now, "mean_luma": 88.5}, fh)
+        s_fallback = backend.read_sample(now=now + 0.1)
+        self.assertEqual(s_fallback.status, STATUS_LIVE)
+        self.assertEqual(s_fallback.source, fallback_path)
+        self.assertAlmostEqual(s_fallback.mean_luma, 88.5, places=3)
+
+        # Helper to seed motion history on optical_frame.json
+        def _seed_live(ts_val: float, luma_val: int) -> None:
+            if os.path.lexists(primary_path):
+                os.unlink(primary_path)
+            with open(primary_path, "w", encoding="utf-8") as fh:
+                json.dump(
+                    {
+                        "ts": ts_val,
+                        "camera_id": "0",
+                        "width": 4,
+                        "height": 4,
+                        "luma_grid": [luma_val] * 16,
+                    },
+                    fh,
+                )
+            seeded = backend.read_sample(now=ts_val + 0.1)
+            self.assertEqual(seeded.status, STATUS_LIVE)
+
+        # 5. Symlinked optical_frame.json fails closed immediately (no fallback to frame_summary.json)
+        #    and resets motion history
+        _seed_live(now + 1.0, 100)
+        external_file = os.path.join(self.tmpdir, "external_secret.json")
+        with open(external_file, "w", encoding="utf-8") as fh:
+            json.dump({"ts": now + 2.0, "luma_grid": [180] * 16, "width": 4, "height": 4}, fh)
+        os.unlink(primary_path)
+        os.symlink(external_file, primary_path)
+        s_sym = backend.read_sample(now=now + 2.1)
+        self.assertEqual(s_sym.status, STATUS_STANDBY)
+        self.assertTrue(s_sym.reason.startswith(REASON_BRIDGE_INVALID))
+        self.assertEqual(s_sym.source, primary_path)
+        self.assertIsNone(s_sym.mean_luma)
+
+        # Next valid frame must have motion_energy=None (motion history reset)
+        os.unlink(primary_path)
+        with open(primary_path, "w", encoding="utf-8") as fh:
+            json.dump(
+                {
+                    "ts": now + 3.0,
+                    "camera_id": "0",
+                    "width": 4,
+                    "height": 4,
+                    "luma_grid": [200] * 16,
+                },
+                fh,
+            )
+        s_after_sym = backend.read_sample(now=now + 3.1)
+        self.assertEqual(s_after_sym.status, STATUS_LIVE)
+        self.assertIsNone(s_after_sym.motion_energy)
+
+        # 6. FIFO at optical_frame.json fails closed without blocking (no fallback)
+        #    and resets motion history
+        _seed_live(now + 4.0, 110)
+        os.unlink(primary_path)
+        os.mkfifo(primary_path)
+        t_start = time.monotonic()
+        s_fifo = backend.read_sample(now=now + 5.0)
+        elapsed = time.monotonic() - t_start
+        self.assertLess(elapsed, 2.0, "FIFO bridge read blocked unexpectedly")
+        self.assertEqual(s_fifo.status, STATUS_STANDBY)
+        self.assertTrue(s_fifo.reason.startswith(REASON_BRIDGE_INVALID))
+        self.assertEqual(s_fifo.source, primary_path)
+        self.assertIsNone(s_fifo.mean_luma)
+
+        os.unlink(primary_path)
+        with open(primary_path, "w", encoding="utf-8") as fh:
+            json.dump(
+                {
+                    "ts": now + 6.0,
+                    "camera_id": "0",
+                    "width": 4,
+                    "height": 4,
+                    "luma_grid": [210] * 16,
+                },
+                fh,
+            )
+        s_after_fifo = backend.read_sample(now=now + 6.1)
+        self.assertEqual(s_after_fifo.status, STATUS_LIVE)
+        self.assertIsNone(s_after_fifo.motion_energy)
+
+        # 7. Empty file -> STANDBY_BRIDGE_INVALID and resets motion history
+        _seed_live(now + 7.0, 120)
+        with open(primary_path, "w", encoding="utf-8") as fh:
+            fh.write("")
+        s_empty = backend.read_sample(now=now + 8.0)
+        self.assertEqual(s_empty.status, STATUS_STANDBY)
+        self.assertTrue(s_empty.reason.startswith(REASON_BRIDGE_INVALID))
+        self.assertIsNone(s_empty.mean_luma)
+
+        with open(primary_path, "w", encoding="utf-8") as fh:
+            json.dump(
+                {
+                    "ts": now + 9.0,
+                    "camera_id": "0",
+                    "width": 4,
+                    "height": 4,
+                    "luma_grid": [220] * 16,
+                },
+                fh,
+            )
+        s_after_empty = backend.read_sample(now=now + 9.1)
+        self.assertEqual(s_after_empty.status, STATUS_LIVE)
+        self.assertIsNone(s_after_empty.motion_energy)
+
+    def test_camera2_bridge_caps_post_open_file_growth(self) -> None:
+        backend = backends.Camera2BridgeBackend(
+            bridge_dir=self.bridge_dir, stale_sec=30.0, max_file_bytes=1024
+        )
+        frame_path = os.path.join(self.bridge_dir, "optical_frame.json")
+        now = 1_766_198_400.0
+
+        # Seed motion history with a valid frame
+        with open(frame_path, "w", encoding="utf-8") as fh:
+            json.dump(
+                {
+                    "ts": now,
+                    "camera_id": "0",
+                    "width": 4,
+                    "height": 4,
+                    "luma_grid": [100] * 16,
+                },
+                fh,
+            )
+        s_seed = backend.read_sample(now=now + 0.1)
+        self.assertEqual(s_seed.status, STATUS_LIVE)
+
+        # Write a valid JSON payload larger than max_file_bytes (1024),
+        # and simulate post-fstat growth by having os.fstat report st_size=128.
+        oversized_doc = {
+            "ts": now + 1.0,
+            "camera_id": "0",
+            "width": 4,
+            "height": 4,
+            "luma_grid": [180] * 16,
+            "padding": "x" * 4000,
+        }
+        with open(frame_path, "w", encoding="utf-8") as fh:
+            json.dump(oversized_doc, fh)
+
+        real_fstat = os.fstat
+
+        def _fake_small_fstat(fd: int) -> os.stat_result:
+            st = real_fstat(fd)
+            return os.stat_result(
+                (
+                    st.st_mode,
+                    st.st_ino,
+                    st.st_dev,
+                    st.st_nlink,
+                    st.st_uid,
+                    st.st_gid,
+                    128,
+                    st.st_atime,
+                    st.st_mtime,
+                    st.st_ctime,
+                )
+            )
+
+        with mock.patch("deck.lab.optical_probe.backends.os.fstat", side_effect=_fake_small_fstat):
+            s_grown = backend.read_sample(now=now + 1.1)
+
+        self.assertEqual(s_grown.status, STATUS_STANDBY)
+        self.assertEqual(s_grown.reason, f"{REASON_BRIDGE_INVALID}:size_1025")
+        self.assertIsNone(s_grown.mean_luma)
+
+        # Motion history must be reset after post-open oversize failure
+        with open(frame_path, "w", encoding="utf-8") as fh:
+            json.dump(
+                {
+                    "ts": now + 2.0,
+                    "camera_id": "0",
+                    "width": 4,
+                    "height": 4,
+                    "luma_grid": [220] * 16,
+                },
+                fh,
+            )
+        s_after = backend.read_sample(now=now + 2.1)
+        self.assertEqual(s_after.status, STATUS_LIVE)
+        self.assertIsNone(s_after.motion_energy)
+
+    def test_camera2_bridge_validates_explicit_frame_dimensions(self) -> None:
+        backend = backends.Camera2BridgeBackend(
+            bridge_dir=self.bridge_dir, stale_sec=30.0
+        )
+        frame_path = os.path.join(self.bridge_dir, "optical_frame.json")
+        base_ts = 1_766_198_600.0
+
+        # Omitted and None width/height remain allowed on both luma_grid and scalar payloads
+        allowed_cases = [
+            {"ts": base_ts, "luma_grid": [100] * 16},
+            {"ts": base_ts + 1.0, "luma_grid": [110] * 16, "width": None, "height": None},
+            {"ts": base_ts + 2.0, "mean_luma": 120.0},
+            {"ts": base_ts + 3.0, "mean_luma": 125.0, "width": None, "height": None},
+        ]
+        for idx, doc in enumerate(allowed_cases):
+            with open(frame_path, "w", encoding="utf-8") as fh:
+                json.dump(doc, fh)
+            sample = backend.read_sample(now=doc["ts"] + 0.1)
+            self.assertEqual(sample.status, STATUS_LIVE, f"case {idx}: {doc}")
+            self.assertIsNone(sample.frame_width)
+            self.assertIsNone(sample.frame_height)
+
+        # Boolean, zero, negative, float, and string dimensions must fail closed
+        # on both luma_grid and scalar summary payloads and reset motion history.
+        invalid_dim_pairs = [
+            (True, 4),
+            (False, 4),
+            (4, True),
+            (4, False),
+            (0, 4),
+            (4, 0),
+            (-10, 4),
+            (4, -1),
+            (4.0, 4),
+            (4, "4"),
+        ]
+        step = 0
+        for payload_kind in ("luma_grid", "scalar"):
+            for bad_w, bad_h in invalid_dim_pairs:
+                step += 1
+                t_seed = base_ts + 10.0 + step * 3.0
+                with open(frame_path, "w", encoding="utf-8") as fh:
+                    json.dump(
+                        {
+                            "ts": t_seed,
+                            "camera_id": "0",
+                            "width": 4,
+                            "height": 4,
+                            "luma_grid": [100] * 16,
+                        },
+                        fh,
+                    )
+                s_seed = backend.read_sample(now=t_seed + 0.1)
+                self.assertEqual(s_seed.status, STATUS_LIVE)
+
+                t_bad = t_seed + 1.0
+                bad_doc: dict = {
+                    "ts": t_bad,
+                    "camera_id": "0",
+                    "width": bad_w,
+                    "height": bad_h,
+                }
+                if payload_kind == "luma_grid":
+                    bad_doc["luma_grid"] = [160] * 16
+                else:
+                    bad_doc["mean_luma"] = 160.0
+
+                with open(frame_path, "w", encoding="utf-8") as fh:
+                    json.dump(bad_doc, fh)
+                s_bad = backend.read_sample(now=t_bad + 0.1)
+                self.assertEqual(
+                    s_bad.status,
+                    STATUS_STANDBY,
+                    f"expected STANDBY for {payload_kind} width={bad_w!r} height={bad_h!r}",
+                )
+                self.assertEqual(
+                    s_bad.reason,
+                    f"{REASON_BRIDGE_INVALID}:invalid_dimensions",
+                    f"unexpected reason for {payload_kind} width={bad_w!r} height={bad_h!r}",
+                )
+                self.assertIsNone(s_bad.mean_luma)
+                self.assertIsNone(s_bad.frame_width)
+                self.assertIsNone(s_bad.frame_height)
+
+                # Motion history must have been reset
+                t_after = t_seed + 2.0
+                with open(frame_path, "w", encoding="utf-8") as fh:
+                    json.dump(
+                        {
+                            "ts": t_after,
+                            "camera_id": "0",
+                            "width": 4,
+                            "height": 4,
+                            "luma_grid": [220] * 16,
+                        },
+                        fh,
+                    )
+                s_after = backend.read_sample(now=t_after + 0.1)
+                self.assertEqual(s_after.status, STATUS_LIVE)
+                self.assertIsNone(
+                    s_after.motion_energy,
+                    f"motion history not reset for {payload_kind} width={bad_w!r} height={bad_h!r}",
+                )
 
     def test_camera2_bridge_marks_duplicate_frames_path1_and_path2_and_preserves_auto_latch(self) -> None:
         frame_path = os.path.join(self.bridge_dir, "optical_frame.json")
@@ -2375,6 +2994,370 @@ class TestStageBWitnessGuardsAndVerification(unittest.TestCase):
         self.assertEqual(corr_ok["rules_matched"], ["EVIL_TWIN"])
         self.assertAlmostEqual(corr_ok["best_abs_delta_s"], 2.25, places=3)
         json.dumps(corr_ok, allow_nan=False)
+
+    def test_correlator_validates_window_sec_and_epoch_ts(self) -> None:
+        for bad_window in (
+            True,
+            False,
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            "15.0",
+            None,
+        ):
+            with self.assertRaises(ValueError, msg=f"window_sec={bad_window!r}"):
+                correlator.OpticalWitnessCorrelator(window_sec=bad_window)  # type: ignore[arg-type]
+
+        # Small finite window_sec values preserve 1.0 lower clamping
+        small_corr = correlator.OpticalWitnessCorrelator(window_sec=0.25)
+        self.assertEqual(small_corr.window_sec, 1.0)
+        neg_corr = correlator.OpticalWitnessCorrelator(window_sec=-5.0)
+        self.assertEqual(neg_corr.window_sec, 1.0)
+
+        t0 = 1_766_198_400.0
+        corr = correlator.OpticalWitnessCorrelator(window_sec=15.0)
+        corr.add_sample(
+            {
+                "ts": t0 + 1.0,
+                "status": STATUS_LIVE,
+                "backend": "camera2_bridge",
+                "mean_luma": 100.0,
+                "motion_energy": 4.0,
+            }
+        )
+
+        writer = runtime.RotatingJsonlWriter(
+            str(self.runtime_dir / "correlator_epoch_validation.jsonl"),
+            max_total_bytes=64 * 1024,
+        )
+
+        # Invalid _epoch_ts falls back to valid ts
+        for bad_epoch in (
+            True,
+            False,
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            -10.0,
+            "invalid",
+        ):
+            rec = corr.correlate_alert(
+                {
+                    "rule": "EVIL_TWIN",
+                    "ts": t0,
+                    "_epoch_ts": bad_epoch,
+                },
+                now=t0 + 2.0,
+            )
+            self.assertEqual(rec["alert"]["ts_epoch"], round(t0, 3))
+            self.assertTrue(rec["optical_window"]["correlated"])
+            self.assertEqual(rec["optical_window"]["sample_count"], 1)
+            json.dumps(rec, allow_nan=False)
+            writer.append(rec)
+
+        # Invalid _epoch_ts AND missing/invalid ts yields clean uncorrelated record
+        for bad_epoch in (True, float("nan"), float("inf"), -1.0):
+            rec = corr.correlate_alert(
+                {
+                    "rule": "NEW_BSSID",
+                    "ts": "not-a-timestamp",
+                    "_epoch_ts": bad_epoch,
+                },
+                now=t0 + 2.0,
+            )
+            self.assertIsNone(rec["alert"]["ts_epoch"])
+            self.assertFalse(rec["optical_window"]["correlated"])
+            self.assertEqual(
+                rec["optical_window"]["optical_status"],
+                "STANDBY_NO_SAMPLES_IN_WINDOW",
+            )
+            self.assertEqual(rec["optical_window"]["sample_count"], 0)
+            json.dumps(rec, allow_nan=False)
+            writer.append(rec)
+
+    def test_correlator_enforces_physical_metric_bounds_and_strict_jsonl(self) -> None:
+        t0 = 1_766_198_400.0
+        writer = runtime.RotatingJsonlWriter(
+            str(self.runtime_dir / "correlator_bounds_validation.jsonl"),
+            max_total_bytes=64 * 1024,
+        )
+
+        # 1. Mixed valid + corrupt samples: sample_count and nearest_sample
+        #    must ignore samples with invalid mean_luma even if closer in time.
+        corr = correlator.OpticalWitnessCorrelator(window_sec=15.0)
+        corrupt_samples = [
+            {"ts": t0 + 0.1, "status": STATUS_LIVE, "backend": "b", "mean_luma": True, "motion_energy": 50.0},
+            {"ts": t0 + 0.2, "status": STATUS_LIVE, "backend": "b", "mean_luma": float("nan"), "motion_energy": 50.0},
+            {"ts": t0 + 0.3, "status": STATUS_LIVE, "backend": "b", "mean_luma": float("inf"), "motion_energy": 50.0},
+            {"ts": t0 + 0.4, "status": STATUS_LIVE, "backend": "b", "mean_luma": -0.5, "motion_energy": 50.0},
+            {"ts": t0 + 0.5, "status": STATUS_LIVE, "backend": "b", "mean_luma": 255.5, "motion_energy": 50.0},
+        ]
+        for sample in corrupt_samples:
+            corr.add_sample(sample)
+        # Valid luma with corrupt motion_energy (included for luma, excluded for motion)
+        corr.add_sample(
+            {
+                "ts": t0 + 2.0,
+                "status": STATUS_LIVE,
+                "backend": "camera2_bridge",
+                "mean_luma": 0.0,
+                "motion_energy": -5.0,
+            }
+        )
+        # Valid luma with bool/NaN motion_energy
+        corr.add_sample(
+            {
+                "ts": t0 + 3.0,
+                "status": STATUS_LIVE,
+                "backend": "camera2_bridge",
+                "mean_luma": 255.0,
+                "motion_energy": True,
+            }
+        )
+        # Valid luma and valid non-negative motion_energy
+        corr.add_sample(
+            {
+                "ts": t0 + 4.0,
+                "status": STATUS_LIVE,
+                "backend": "camera2_bridge",
+                "mean_luma": 105.0,
+                "motion_energy": 12.5,
+            }
+        )
+
+        rec = corr.correlate_alert({"rule": "EVIL_TWIN", "ts": t0}, now=t0 + 5.0)
+        win = rec["optical_window"]
+        self.assertTrue(win["correlated"])
+        self.assertEqual(win["sample_count"], 3)
+        self.assertEqual(win["nearest_sample_ts"], t0 + 2.0)
+        self.assertAlmostEqual(win["nearest_sample_delta_s"], 2.0, places=3)
+        self.assertAlmostEqual(win["min_luma"], 0.0, places=4)
+        self.assertAlmostEqual(win["max_luma"], 255.0, places=4)
+        self.assertAlmostEqual(win["mean_luma"], 120.0, places=4)
+        self.assertAlmostEqual(win["mean_motion_energy"], 12.5, places=4)
+        self.assertAlmostEqual(win["peak_motion_energy"], 12.5, places=4)
+        json.dumps(rec, allow_nan=False)
+        writer.append(rec)
+
+        # 2. All-corrupt samples in window return clean STANDBY_NO_SAMPLES_IN_WINDOW
+        corrupt_only = correlator.OpticalWitnessCorrelator(window_sec=15.0)
+        for sample in corrupt_samples:
+            corrupt_only.add_sample(sample)
+        rec_empty = corrupt_only.correlate_alert(
+            {"rule": "WATCHLIST_SEEN", "ts": t0}, now=t0 + 5.0
+        )
+        win_empty = rec_empty["optical_window"]
+        self.assertFalse(win_empty["correlated"])
+        self.assertEqual(win_empty["optical_status"], "STANDBY_NO_SAMPLES_IN_WINDOW")
+        self.assertEqual(win_empty["sample_count"], 0)
+        self.assertIsNone(win_empty["nearest_sample_ts"])
+        self.assertIsNone(win_empty["mean_luma"])
+        self.assertIsNone(win_empty["peak_motion_energy"])
+        json.dumps(rec_empty, allow_nan=False)
+        writer.append(rec_empty)
+
+    def test_verify_deduplicate_drops_invalid_timestamps(self) -> None:
+        t0 = 1_766_198_400.0
+        samples = [
+            {"status": STATUS_LIVE, "backend": "b", "mean_luma": 10.0, "motion_energy": 1.0},
+            {"ts": None, "status": STATUS_LIVE, "backend": "b", "mean_luma": 200.0, "motion_energy": 40.0},
+            {"ts": "1766198400.0", "status": STATUS_LIVE, "backend": "b", "mean_luma": 200.0, "motion_energy": 40.0},
+            {"ts": True, "status": STATUS_LIVE, "backend": "b", "mean_luma": 200.0, "motion_energy": 40.0},
+            {"ts": False, "status": STATUS_LIVE, "backend": "b", "mean_luma": 200.0, "motion_energy": 40.0},
+            {"ts": -1.0, "status": STATUS_LIVE, "backend": "b", "mean_luma": 200.0, "motion_energy": 40.0},
+            {"ts": float("nan"), "status": STATUS_LIVE, "backend": "b", "mean_luma": 200.0, "motion_energy": 40.0},
+            {"ts": float("inf"), "status": STATUS_LIVE, "backend": "b", "mean_luma": 200.0, "motion_energy": 40.0},
+            {"ts": float("-inf"), "status": STATUS_LIVE, "backend": "b", "mean_luma": 200.0, "motion_energy": 40.0},
+        ]
+        self.assertEqual(verify.deduplicate_live_samples(samples), [])
+
+        luma_res = verify.verify_luminance_delta(samples)
+        self.assertFalse(luma_res["passed"])
+        self.assertEqual(luma_res["reason"], "insufficient_live_luma_samples")
+        self.assertEqual(luma_res["sample_count"], 0)
+        json.dumps(luma_res, allow_nan=False)
+
+        motion_res = verify.verify_motion_energy_spike(samples)
+        self.assertFalse(motion_res["passed"])
+        self.assertEqual(motion_res["reason"], "insufficient_motion_samples")
+        self.assertEqual(motion_res["sample_count"], 0)
+        json.dumps(motion_res, allow_nan=False)
+
+        # Valid non-negative finite timestamps (including 0.0) are preserved and deduplicated
+        valid_ts = samples + [
+            {"ts": 0.0, "status": STATUS_LIVE, "backend": "b", "mean_luma": 10.0, "motion_energy": 1.0},
+            {"ts": 0.0, "status": STATUS_LIVE, "backend": "b", "mean_luma": 99.0, "motion_energy": 99.0},
+            {"ts": t0, "status": STATUS_LIVE, "backend": "b", "mean_luma": 100.0, "motion_energy": 20.0},
+        ]
+        deduped = verify.deduplicate_live_samples(valid_ts)
+        self.assertEqual(len(deduped), 2)
+        self.assertEqual([r["ts"] for r in deduped], [0.0, t0])
+
+    def test_verify_enforces_physical_bounds_and_degenerate_thresholds(self) -> None:
+        t0 = 1_766_198_400.0
+        writer = runtime.RotatingJsonlWriter(
+            str(self.runtime_dir / "verifier_reports.jsonl"),
+            max_total_bytes=64 * 1024,
+        )
+
+        # 1. Physical bounds on mean_luma [0, 255] and motion_energy >= 0
+        out_of_range_samples = [
+            {"ts": t0, "status": STATUS_LIVE, "backend": "b", "mean_luma": 100.0, "motion_energy": 2.0},
+            {"ts": t0 + 1.0, "status": STATUS_LIVE, "backend": "b", "mean_luma": 105.0, "motion_energy": 2.5},
+            {"ts": t0 + 2.0, "status": STATUS_LIVE, "backend": "b", "mean_luma": -10.0, "motion_energy": -50.0},
+            {"ts": t0 + 3.0, "status": STATUS_LIVE, "backend": "b", "mean_luma": 300.0, "motion_energy": -0.1},
+        ]
+        luma_bounds = verify.verify_luminance_delta(out_of_range_samples)
+        self.assertFalse(luma_bounds["passed"])
+        self.assertEqual(luma_bounds["reason"], "luminance_delta_below_threshold")
+        self.assertEqual(luma_bounds["sample_count"], 2)
+        self.assertAlmostEqual(luma_bounds["delta_luma"], 5.0, places=4)
+        json.dumps(luma_bounds, allow_nan=False)
+        writer.append(luma_bounds)
+
+        motion_bounds = verify.verify_motion_energy_spike(out_of_range_samples)
+        self.assertFalse(motion_bounds["passed"])
+        self.assertEqual(motion_bounds["reason"], "motion_spike_below_threshold")
+        self.assertEqual(motion_bounds["sample_count"], 2)
+        self.assertAlmostEqual(motion_bounds["static_floor"], 2.0, places=4)
+        self.assertAlmostEqual(motion_bounds["peak_motion_energy"], 2.5, places=4)
+        json.dumps(motion_bounds, allow_nan=False)
+        writer.append(motion_bounds)
+
+        # 2. Alert correlation bounds: out-of-range mean_luma & negative/corrupt peak_motion_energy
+        bad_witness_records = [
+            {
+                "record_type": "rf_optical_witness",
+                "alert": {"rule": "EVIL_TWIN"},
+                "optical_window": {
+                    "correlated": True,
+                    "optical_status": STATUS_LIVE,
+                    "mean_luma": -1.0,
+                    "nearest_sample_delta_s": 0.5,
+                    "peak_motion_energy": 5.0,
+                },
+            },
+            {
+                "record_type": "rf_optical_witness",
+                "alert": {"rule": "EVIL_TWIN"},
+                "optical_window": {
+                    "correlated": True,
+                    "optical_status": STATUS_LIVE,
+                    "mean_luma": 256.0,
+                    "nearest_sample_delta_s": 0.5,
+                    "peak_motion_energy": 5.0,
+                },
+            },
+            {
+                "record_type": "rf_optical_witness",
+                "alert": {"rule": "NEW_BSSID"},
+                "optical_window": {
+                    "correlated": True,
+                    "optical_status": STATUS_LIVE,
+                    "mean_luma": 120.0,
+                    "nearest_sample_delta_s": 0.5,
+                    "peak_motion_energy": -0.5,
+                },
+            },
+            {
+                "record_type": "rf_optical_witness",
+                "alert": {"rule": "NEW_BSSID"},
+                "optical_window": {
+                    "correlated": True,
+                    "optical_status": STATUS_LIVE,
+                    "mean_luma": 120.0,
+                    "nearest_sample_delta_s": 0.5,
+                    "peak_motion_energy": float("nan"),
+                },
+            },
+            {
+                "record_type": "rf_optical_witness",
+                "alert": {"rule": "NEW_BSSID"},
+                "optical_window": {
+                    "correlated": True,
+                    "optical_status": STATUS_LIVE,
+                    "mean_luma": 120.0,
+                    "nearest_sample_delta_s": 0.5,
+                    "peak_motion_energy": True,
+                },
+            },
+        ]
+        corr_bounds = verify.verify_alert_correlation(bad_witness_records)
+        self.assertFalse(corr_bounds["passed"])
+        self.assertEqual(corr_bounds["reason"], "no_aligned_rf_optical_witness")
+        self.assertEqual(corr_bounds["aligned_count"], 0)
+        self.assertEqual(corr_bounds["unaligned_count"], len(bad_witness_records))
+        json.dumps(corr_bounds, allow_nan=False)
+        writer.append(corr_bounds)
+
+        # 3. Degenerate thresholds must fail closed with JSON-safe None fields
+        valid_samples = [
+            {"ts": t0, "status": STATUS_LIVE, "backend": "b", "mean_luma": 10.0, "motion_energy": 1.0},
+            {"ts": t0 + 1.0, "status": STATUS_LIVE, "backend": "b", "mean_luma": 120.0, "motion_energy": 45.0},
+        ]
+        valid_witness = [
+            {
+                "record_type": "rf_optical_witness",
+                "alert": {"rule": "EVIL_TWIN"},
+                "optical_window": {
+                    "correlated": True,
+                    "optical_status": STATUS_LIVE,
+                    "mean_luma": 120.0,
+                    "nearest_sample_delta_s": 1.0,
+                    "peak_motion_energy": None,
+                },
+            }
+        ]
+        bad_thresholds = (
+            0.0,
+            -1.0,
+            True,
+            False,
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+        )
+        for bad_t in bad_thresholds:
+            luma_t = verify.verify_luminance_delta(valid_samples, min_delta=bad_t)  # type: ignore[arg-type]
+            self.assertFalse(luma_t["passed"], f"min_delta={bad_t!r}")
+            self.assertEqual(luma_t["reason"], "invalid_min_delta_threshold")
+            self.assertIsNone(luma_t["required_min_delta"])
+            json.dumps(luma_t, allow_nan=False)
+            writer.append(luma_t)
+
+            motion_d = verify.verify_motion_energy_spike(
+                valid_samples, min_delta=bad_t, min_snr=2.5  # type: ignore[arg-type]
+            )
+            self.assertFalse(motion_d["passed"], f"motion min_delta={bad_t!r}")
+            self.assertEqual(motion_d["reason"], "invalid_min_delta_threshold")
+            self.assertIsNone(motion_d["required_min_delta"])
+            self.assertEqual(motion_d["required_min_snr"], 2.5)
+            json.dumps(motion_d, allow_nan=False)
+            writer.append(motion_d)
+
+            motion_s = verify.verify_motion_energy_spike(
+                valid_samples, min_delta=5.0, min_snr=bad_t  # type: ignore[arg-type]
+            )
+            self.assertFalse(motion_s["passed"], f"motion min_snr={bad_t!r}")
+            self.assertEqual(motion_s["reason"], "invalid_min_snr_threshold")
+            self.assertEqual(motion_s["required_min_delta"], 5.0)
+            self.assertIsNone(motion_s["required_min_snr"])
+            json.dumps(motion_s, allow_nan=False)
+            writer.append(motion_s)
+
+            corr_t = verify.verify_alert_correlation(
+                valid_witness, max_align_sec=bad_t  # type: ignore[arg-type]
+            )
+            self.assertFalse(corr_t["passed"], f"max_align_sec={bad_t!r}")
+            self.assertEqual(corr_t["reason"], "invalid_max_align_sec_threshold")
+            self.assertIsNone(corr_t["max_align_sec"])
+            json.dumps(corr_t, allow_nan=False)
+            writer.append(corr_t)
+
+        # Valid witness with peak_motion_energy=None still passes
+        corr_none_motion = verify.verify_alert_correlation(valid_witness)
+        self.assertTrue(corr_none_motion["passed"])
+        json.dumps(corr_none_motion, allow_nan=False)
 
 
 class TestOpticalProbeIsolationAndDirectExecution(unittest.TestCase):
