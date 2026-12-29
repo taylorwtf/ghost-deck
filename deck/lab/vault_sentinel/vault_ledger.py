@@ -23,7 +23,7 @@ import sqlite3
 import stat
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 from . import (
     DEFAULT_HWRNG_PATH,
@@ -121,12 +121,11 @@ def _is_usb_ring_dir(d: Union[str, Path]) -> bool:
     )
 
 
-def hash_confined_ring_file(
+def _locate_confined_ring_file(
     name: Any,
     ring_dirs: Sequence[Union[str, Path]],
-    max_bytes: int = VAULT_MAX_FILE_BYTES,
 ) -> Dict[str, Any]:
-    """Safely locate and stream-hash a ring file confined strictly inside ``ring_dirs``."""
+    """Locate a ring file confined strictly inside ``ring_dirs`` without reading it."""
     if not _is_valid_vault_name(name):
         return {"ok": False, "err": "invalid_name", "name": name}
 
@@ -167,6 +166,26 @@ def hash_confined_ring_file(
     if not fp:
         return {"ok": False, "err": "missing", "name": name}
 
+    return {
+        "ok": True,
+        "name": name,
+        "resolved_path": fp,
+        "ring_dir": matched_dir,
+    }
+
+
+def hash_confined_ring_file(
+    name: Any,
+    ring_dirs: Sequence[Union[str, Path]],
+    max_bytes: int = VAULT_MAX_FILE_BYTES,
+) -> Dict[str, Any]:
+    """Safely locate and stream-hash a ring file confined strictly inside ``ring_dirs``."""
+    located = _locate_confined_ring_file(name, ring_dirs=ring_dirs)
+    if not located["ok"]:
+        return located
+    fp = str(located["resolved_path"])
+    matched_dir = located["ring_dir"]
+
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     try:
         fd = os.open(fp, flags)
@@ -203,6 +222,7 @@ def hash_confined_ring_file(
         "size": total,
         "sha256": sha256.hexdigest(),
         "ring_dir": matched_dir,
+        "resolved_path": fp,
     }
 
 
@@ -823,6 +843,7 @@ def _verify_loaded_ledger_epochs(
     expected_prev = LEDGER_GENESIS_HASH
     prev_epoch_path: Optional[Path] = None
     prev_epoch_last_seq = 0
+    seen_file_names: Set[str] = set()
 
     for epoch_idx, (epoch_path, epoch_rows) in enumerate(loaded_epochs):
         if not epoch_rows:
@@ -975,6 +996,18 @@ def _verify_loaded_ledger_epochs(
                     file_name=epoch_path.name,
                     line=line_no,
                 )
+
+            if not is_checkpoint:
+                row_fname = row["file_name"]
+                if isinstance(row_fname, str):
+                    if row_fname in seen_file_names:
+                        raise LedgerCorruptionError(
+                            f"duplicate file_name={row_fname} in {epoch_path.name} line {line_no}",
+                            err="duplicate_file_name",
+                            file_name=epoch_path.name,
+                            line=line_no,
+                        )
+                    seen_file_names.add(row_fname)
 
             expected_seq += 1
             expected_prev = row_chain_hash
@@ -1353,6 +1386,12 @@ def seal_ring_manifest(
                     "synthetic_records": 0,
                 }
 
+        already_sealed_paths: Set[str] = set()
+        for existing_name in already_sealed:
+            loc = _locate_confined_ring_file(existing_name, ring_dirs=ring_dirs)
+            if loc["ok"]:
+                already_sealed_paths.add(str(loc["resolved_path"]))
+
         sealed_new = 0
         skipped: List[Dict[str, Any]] = []
 
@@ -1369,6 +1408,13 @@ def seal_ring_manifest(
             if not hashed["ok"]:
                 skipped.append(
                     {"file_name": fname, "reason": hashed.get("err", "hash_error")}
+                )
+                continue
+
+            resolved_path = hashed.get("resolved_path")
+            if isinstance(resolved_path, str) and resolved_path in already_sealed_paths:
+                skipped.append(
+                    {"file_name": fname, "reason": "duplicate_resolved_path"}
                 )
                 continue
 
@@ -1541,6 +1587,8 @@ def seal_ring_manifest(
 
             append_jsonl_durable(ledger_path, full_entry)
             already_sealed.add(fname)
+            if isinstance(resolved_path, str):
+                already_sealed_paths.add(resolved_path)
             last_seq = seq
             prev_chain_hash = chain_hash
             sealed_new += 1

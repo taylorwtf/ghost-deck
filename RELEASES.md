@@ -1,3 +1,44 @@
+## 2026.12.29.2 (2026-12-29 10:05 MST)
+- #1202 Merge branch 'main' into stitch/harden-camera2-helper-luma-json-ipc-jm1-28922ff5-8f28-463d
+- #1229 Centralize strict numeric and boolean gate validators in deck/lab/gates.py 
+- #1228 Validate ultrasonic modem DSP parameters and harden sweep report reads 
+- #1226 fix(rtl_sdr): fail closed on missing or unreadable /dev/bus/usb 
+- #1225 Fix radiotap namespace word index tracking across extended present words 
+- #1224 Add shared numeric validation module for sensor_probe 
+- #1223 Add non-fatal RotatingJsonlWriter.try_append for RFMap daemons 
+- #1221 rfmap: fail closed on untagged room profiles when expected geometry is provided 
+- #1219 Harden vault sentinel and chronometer file I/O helpers 
+- #1218 vault_sentinel: reject duplicate segment filenames and path aliases 
+- #1217 fix(wifi_phy_probe): validate HT secondary offset and merge wider VHT widths 
+- #1212 Allow atomic report temp os.open in modem_ctrl_probe Stage 1 test 
+- #1210 Merge remote-tracking branch 'origin/main' into stitch/fix-overflow-unpin-wrap-waterfall-f
+
+## 2026.12.29.2 (2026-12-29 09:28 MST)
+- #1229 Centralize strict numeric and boolean gate validators in deck/lab/gates.py 
+- #1228 Validate ultrasonic modem DSP parameters and harden sweep report reads 
+- #1226 fix(rtl_sdr): fail closed on missing or unreadable /dev/bus/usb 
+- #1225 Fix radiotap namespace word index tracking across extended present words 
+- #1224 Add shared numeric validation module for sensor_probe 
+- #1223 Add non-fatal RotatingJsonlWriter.try_append for RFMap daemons 
+- #1221 rfmap: fail closed on untagged room profiles when expected geometry is provided 
+- #1219 Harden vault sentinel and chronometer file I/O helpers 
+- #1218 vault_sentinel: reject duplicate segment filenames and path aliases 
+- #1217 fix(wifi_phy_probe): validate HT secondary offset and merge wider VHT widths 
+- #1212 Allow atomic report temp os.open in modem_ctrl_probe Stage 1 test 
+- #1210 Merge remote-tracking branch 'origin/main' into stitch/fix-overflow-unpin-wrap-waterfall-f
+
+## 2026.12.29.2 (2026-12-29 07:58 MST)
+- #1212 Allow atomic report temp os.open in modem_ctrl_probe Stage 1 test 
+- #1210 Merge remote-tracking branch 'origin/main' into stitch/fix-overflow-unpin-wrap-waterfall-f
+
+## 2026.12.29.2 (2026-12-29 07:22 MST)
+- #1212 Allow atomic report temp os.open in modem_ctrl_probe Stage 1 test 
+- #1210 Merge remote-tracking branch 'origin/main' into stitch/fix-overflow-unpin-wrap-waterfall-f
+
+## 2026.12.29.2 (2026-12-29 06:11 MST)
+- #1212 Allow atomic report temp os.open in modem_ctrl_probe Stage 1 test 
+- #1210 Merge remote-tracking branch 'origin/main' into stitch/fix-overflow-unpin-wrap-waterfall-f
+
 ## 2026.12.29.2 (2026-12-29 05:35 MST)
 - #1214 Centralize symlink-safe JSONL appends in deck/lab/runtime.py 
 - #1213 Harden sensor bridge service export, snapshot permissions, and docs 
