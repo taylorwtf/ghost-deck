@@ -64,6 +64,14 @@ def _parse_finite_float(value: Any) -> Optional[float]:
     return parsed
 
 
+def _parse_positive_finite_float(value: Any) -> Optional[float]:
+    """Return ``float(value)`` for strictly positive finite non-boolean numbers."""
+    parsed = _parse_finite_float(value)
+    if parsed is None or parsed <= 0.0:
+        return None
+    return parsed
+
+
 def load_jsonl_stream(base_path: str) -> List[Dict[str, Any]]:
     """Load records from an active JSONL file and any rotated ``.N`` backups."""
     records: List[Dict[str, Any]] = []
@@ -109,11 +117,12 @@ def deduplicate_live_samples(
         if rec.get("is_duplicate") is True:
             continue
         parsed_ts = _parse_finite_float(rec.get("ts"))
-        if parsed_ts is not None:
-            key = (rec.get("backend"), parsed_ts)
-            if key in seen_keys:
-                continue
-            seen_keys.add(key)
+        if parsed_ts is None or parsed_ts < 0.0:
+            continue
+        key = (rec.get("backend"), parsed_ts)
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
         unique.append(rec)
     return unique
 
@@ -124,11 +133,22 @@ def verify_luminance_delta(
     min_delta: float = DEFAULT_MIN_LUMA_DELTA,
 ) -> Dict[str, Any]:
     """Check lens-covered (dark) vs. lit-room luminance separation."""
+    parsed_min_delta = _parse_positive_finite_float(min_delta)
+    if parsed_min_delta is None:
+        return {
+            "passed": False,
+            "reason": "invalid_min_delta_threshold",
+            "sample_count": 0,
+            "min_luma": None,
+            "max_luma": None,
+            "delta_luma": None,
+            "required_min_delta": None,
+        }
     live_samples = deduplicate_live_samples(samples)
     lumas: List[float] = []
     for rec in live_samples:
         luma_val = _parse_finite_float(rec.get("mean_luma"))
-        if luma_val is not None:
+        if luma_val is not None and 0.0 <= luma_val <= 255.0:
             lumas.append(luma_val)
     if len(lumas) < 2:
         return {
@@ -138,12 +158,12 @@ def verify_luminance_delta(
             "min_luma": None,
             "max_luma": None,
             "delta_luma": None,
-            "required_min_delta": min_delta,
+            "required_min_delta": parsed_min_delta,
         }
     min_l = min(lumas)
     max_l = max(lumas)
     delta = max_l - min_l
-    passed = delta >= float(min_delta)
+    passed = delta >= parsed_min_delta
     return {
         "passed": passed,
         "reason": "ok" if passed else "luminance_delta_below_threshold",
@@ -151,7 +171,7 @@ def verify_luminance_delta(
         "min_luma": round(min_l, 4),
         "max_luma": round(max_l, 4),
         "delta_luma": round(delta, 4),
-        "required_min_delta": float(min_delta),
+        "required_min_delta": parsed_min_delta,
     }
 
 
@@ -162,11 +182,29 @@ def verify_motion_energy_spike(
     min_snr: float = DEFAULT_MIN_MOTION_SNR,
 ) -> Dict[str, Any]:
     """Check hand-wave motion energy spike above the static noise floor."""
+    parsed_min_delta = _parse_positive_finite_float(min_delta)
+    parsed_min_snr = _parse_positive_finite_float(min_snr)
+    if parsed_min_delta is None or parsed_min_snr is None:
+        return {
+            "passed": False,
+            "reason": (
+                "invalid_min_delta_threshold"
+                if parsed_min_delta is None
+                else "invalid_min_snr_threshold"
+            ),
+            "sample_count": 0,
+            "static_floor": None,
+            "peak_motion_energy": None,
+            "spike_delta": None,
+            "snr": None,
+            "required_min_delta": parsed_min_delta,
+            "required_min_snr": parsed_min_snr,
+        }
     live_samples = deduplicate_live_samples(samples)
     motions: List[float] = []
     for rec in live_samples:
         motion_val = _parse_finite_float(rec.get("motion_energy"))
-        if motion_val is not None:
+        if motion_val is not None and motion_val >= 0.0:
             motions.append(motion_val)
     if len(motions) < 2:
         return {
@@ -186,7 +224,7 @@ def verify_motion_energy_spike(
     peak = sorted_m[-1]
     spike_delta = peak - floor
     snr = peak / max(floor, 0.1)
-    passed = spike_delta >= float(min_delta) and snr >= float(min_snr)
+    passed = spike_delta >= parsed_min_delta and snr >= parsed_min_snr
     return {
         "passed": passed,
         "reason": "ok" if passed else "motion_spike_below_threshold",
@@ -195,8 +233,8 @@ def verify_motion_energy_spike(
         "peak_motion_energy": round(peak, 4),
         "spike_delta": round(spike_delta, 4),
         "snr": round(snr, 3),
-        "required_min_delta": float(min_delta),
-        "required_min_snr": float(min_snr),
+        "required_min_delta": parsed_min_delta,
+        "required_min_snr": parsed_min_snr,
     }
 
 
@@ -206,6 +244,17 @@ def verify_alert_correlation(
     max_align_sec: float = DEFAULT_MAX_ALIGN_SEC,
 ) -> Dict[str, Any]:
     """Check that at least one target RF alert aligns to a live optical window."""
+    parsed_max_align = _parse_positive_finite_float(max_align_sec)
+    if parsed_max_align is None:
+        return {
+            "passed": False,
+            "reason": "invalid_max_align_sec_threshold",
+            "aligned_count": 0,
+            "unaligned_count": 0,
+            "rules_matched": [],
+            "best_abs_delta_s": None,
+            "max_align_sec": None,
+        }
     target_set = set(TARGET_ALERT_RULES)
     aligned: List[Dict[str, Any]] = []
     unaligned_count = 0
@@ -224,21 +273,28 @@ def verify_alert_correlation(
             continue
         luma_val = _parse_finite_float(window.get("mean_luma"))
         delta_val = _parse_finite_float(window.get("nearest_sample_delta_s"))
+        raw_peak_motion = window.get("peak_motion_energy")
+        if raw_peak_motion is None:
+            peak_motion_val: Optional[float] = None
+            peak_motion_ok = True
+        else:
+            peak_motion_val = _parse_finite_float(raw_peak_motion)
+            peak_motion_ok = peak_motion_val is not None and peak_motion_val >= 0.0
         if (
             window.get("correlated") is True
             and window.get("optical_status") == STATUS_LIVE
             and luma_val is not None
+            and 0.0 <= luma_val <= 255.0
             and delta_val is not None
-            and abs(delta_val) <= float(max_align_sec)
+            and abs(delta_val) <= parsed_max_align
+            and peak_motion_ok
         ):
             aligned.append(
                 {
                     "rule": rule,
                     "nearest_sample_delta_s": delta_val,
                     "mean_luma": luma_val,
-                    "peak_motion_energy": _parse_finite_float(
-                        window.get("peak_motion_energy")
-                    ),
+                    "peak_motion_energy": peak_motion_val,
                 }
             )
         else:
@@ -257,7 +313,7 @@ def verify_alert_correlation(
         "unaligned_count": unaligned_count,
         "rules_matched": sorted({item["rule"] for item in aligned}),
         "best_abs_delta_s": round(best_delta, 3) if best_delta is not None else None,
-        "max_align_sec": float(max_align_sec),
+        "max_align_sec": parsed_max_align,
     }
 
 
@@ -409,7 +465,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         max_total_bytes=args.max_bytes,
     )
     if args.json:
-        print(json.dumps(report, indent=2, sort_keys=True))
+        print(json.dumps(report, indent=2, sort_keys=True, allow_nan=False))
     else:
         print(f"=== Optical Probe Real-Signal Verification: {report['status']} ===")
         for name, detail in report["checks"].items():
