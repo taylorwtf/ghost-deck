@@ -19,7 +19,6 @@ Guardrails:
 
 from __future__ import annotations
 
-import json
 import os
 from pathlib import Path
 from typing import Any, Mapping, Optional, Tuple
@@ -29,6 +28,7 @@ from deck.lab.runtime import (
     STANDBY_LOCK_CONTENDED,
     lab_runtime_dir,
     lab_runtime_path,
+    write_json_atomic,
 )
 
 MODULE_NAME = "optical_probe"
@@ -115,18 +115,8 @@ def get_bridge_dir(env: Optional[Mapping[str, str]] = None) -> str:
 
 
 def atomic_write_json(path: Any, payload: Any) -> None:
-    """Atomically write JSON via a sibling temporary file and ``os.replace``."""
-    target = os.fspath(path)
-    parent = os.path.dirname(os.path.abspath(target))
-    if parent:
-        os.makedirs(parent, exist_ok=True)
-    tmp = f"{target}.tmp.{os.getpid()}"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(payload, fh, indent=2, sort_keys=True)
-        fh.write("\n")
-        fh.flush()
-        os.fsync(fh.fileno())
-    os.replace(tmp, target)
+    """Atomically write JSON via ``deck.lab.runtime.write_json_atomic``."""
+    write_json_atomic(path, payload, indent=2, sort_keys=True)
 
 
 __all__ = [
