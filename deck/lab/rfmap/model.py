@@ -444,6 +444,8 @@ def is_room_calibrated(
             for r, e in zip(room_anchor, exp_anchor)
         ):
             return False
+    elif exp_anchor is not None:
+        return False
 
     exp_ceiling: Optional[float] = None
     if expected_ceiling_z_m is not None:
@@ -458,6 +460,8 @@ def is_room_calibrated(
             room_ceiling, exp_ceiling, rel_tol=0.0, abs_tol=GEOMETRY_TOL_M
         ):
             return False
+    elif exp_ceiling is not None:
+        return False
 
     raw_count = room_profile.get("sample_count")
     if isinstance(raw_count, bool) or not isinstance(raw_count, (int, float)):

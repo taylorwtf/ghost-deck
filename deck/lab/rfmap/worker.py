@@ -63,6 +63,9 @@ from deck.lab.rfmap.model import (
     parse_finite_timestamp,
 )
 from deck.lab.runtime import (
+    EVENT_LOG_DEGRADED,
+    EVENT_LOG_OK,
+    JsonlAppendResult,
     LabInstanceLock,
     RotatingJsonlWriter,
     is_opt_in_enabled,
@@ -223,6 +226,30 @@ class RfmapInferenceWorker:
         )
         self._last_active_room: Optional[str] = None
         self._last_overall_state: Optional[str] = None
+        self._event_log_status: str = EVENT_LOG_OK
+        self._event_log_error: Optional[str] = None
+        self._event_log_errno: Optional[int] = None
+        self._event_log_dropped: int = 0
+
+    def _record_event_log_result(self, append_res: JsonlAppendResult) -> None:
+        if append_res.ok:
+            self._event_log_status = EVENT_LOG_OK
+            self._event_log_error = None
+            self._event_log_errno = None
+        else:
+            self._event_log_status = EVENT_LOG_DEGRADED
+            self._event_log_error = append_res.reason
+            self._event_log_errno = append_res.errno
+            self._event_log_dropped += 1
+
+    def _event_log_health(self) -> Dict[str, Any]:
+        return {
+            "status": self._event_log_status,
+            "reason": self._event_log_error or EVENT_LOG_OK,
+            "errno": self._event_log_errno,
+            "dropped_count": self._event_log_dropped,
+            "path": self._events_writer.path,
+        }
 
     def _build_scorer(self) -> RoomOccupancyScorer:
         cal = RoomCalibrationStore(self.calibration_path).load()
@@ -296,14 +323,12 @@ class RfmapInferenceWorker:
                     sample_ts=sample_ts,
                     now=ts_now,
                 )
-            write_json_atomic(self.state_path, result, mode=0o640)
-
             state_changed = (
                 result["overall_state"] != self._last_overall_state
                 or result["active_room"] != self._last_active_room
             )
             if state_changed:
-                self._events_writer.append(
+                append_res = self._events_writer.try_append(
                     {
                         "ts": result["ts"],
                         "ts_utc": result["ts_utc"],
@@ -313,8 +338,12 @@ class RfmapInferenceWorker:
                         "perturbation_energy": result["perturbation_energy"],
                     }
                 )
+                self._record_event_log_result(append_res)
                 self._last_overall_state = result["overall_state"]
                 self._last_active_room = result["active_room"]
+
+            result["event_log"] = self._event_log_health()
+            write_json_atomic(self.state_path, result, mode=0o640)
             return result
         finally:
             if lock is not None:

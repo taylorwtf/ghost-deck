@@ -35,6 +35,14 @@ from deck.lab.sensor_probe import (
 )
 from deck.lab.sensor_probe.io_utils import is_lock_held
 
+try:
+    from deck.lab.validation import parse_finite_float
+except ImportError:  # pragma: no cover - direct script execution inside chroot
+    _lab_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if _lab_dir not in sys.path:
+        sys.path.append(_lab_dir)
+    from validation import parse_finite_float  # type: ignore
+
 TARGET_GRAVITY_MPS2 = 9.81
 GRAVITY_TOLERANCE_MPS2 = 0.5
 DEFAULT_MAX_GRAVITY_GAP_S = 2.0
@@ -46,19 +54,6 @@ def angular_distance_deg(a: float, b: float) -> float:
     """Return shortest unsigned angular distance in [0, 180]."""
     diff = abs((a - b + 180.0) % 360.0 - 180.0)
     return diff
-
-
-def _parse_finite_float(value: Any) -> Optional[float]:
-    """Parse value as a finite float, rejecting None, bool, non-numeric, NaN, and Infinity."""
-    if value is None or isinstance(value, bool):
-        return None
-    try:
-        parsed = float(value)
-    except (TypeError, ValueError):
-        return None
-    if not math.isfinite(parsed):
-        return None
-    return parsed
 
 
 def load_jsonl(path: Union[str, os.PathLike[str]]) -> List[Dict[str, Any]]:
@@ -270,7 +265,7 @@ def verify_heading_sweep(
         raw_heading = rec.get("heading_deg")
         if raw_heading is None:
             continue
-        parsed = _parse_finite_float(raw_heading)
+        parsed = parse_finite_float(raw_heading, allow_str=True)
         if parsed is None:
             invalid_sample_count += 1
         else:
@@ -369,7 +364,7 @@ def verify_barometer(
         if raw_pressure is not None:
             if isinstance(baro_status, str) and baro_status.startswith("STANDBY"):
                 standby_pressure_violations += 1
-            parsed = _parse_finite_float(raw_pressure)
+            parsed = parse_finite_float(raw_pressure, allow_str=True)
             if parsed is None:
                 invalid_sample_count += 1
             else:

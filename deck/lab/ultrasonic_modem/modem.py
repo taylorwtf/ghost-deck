@@ -16,9 +16,11 @@ Features:
 from __future__ import annotations
 
 import argparse
+import errno
 import json
 import math
 import os
+import stat
 import struct
 import subprocess
 import sys
@@ -102,6 +104,9 @@ DEFAULT_SAMPLE_RATE = 48000
 DEFAULT_BFSK_CARRIERS: Tuple[float, ...] = (19000.0, 20000.0)
 DEFAULT_4FSK_CARRIERS: Tuple[float, ...] = (19000.0, 19500.0, 20000.0, 20500.0)
 DEFAULT_AMPLITUDE = 0.5
+MIN_SAMPLES_PER_SYMBOL = 2
+MAX_CFO_HZ_LIMIT = 1000.0
+MAX_SWEEP_REPORT_BYTES = 512 * 1024  # 512 KiB safety ceiling for sweep report JSON
 
 BARKER_13: Tuple[int, ...] = (1, 1, 1, 1, 1, -1, -1, 1, 1, -1, 1, -1, 1)
 
@@ -338,6 +343,119 @@ def _reject_json_constant(token: str) -> Any:
     raise ValueError(f"Invalid JSON constant: {token!r}")
 
 
+def _validate_samples_per_symbol(samples_per_symbol: Any) -> int:
+    """Validate an explicit ``samples_per_symbol`` integer (>= 2, non-boolean)."""
+    if isinstance(samples_per_symbol, bool) or not isinstance(samples_per_symbol, int):
+        raise ValueError(
+            f"samples_per_symbol must be an integer >= {MIN_SAMPLES_PER_SYMBOL}, "
+            f"got {samples_per_symbol!r}"
+        )
+    if samples_per_symbol < MIN_SAMPLES_PER_SYMBOL:
+        raise ValueError(
+            f"samples_per_symbol must be >= {MIN_SAMPLES_PER_SYMBOL}, "
+            f"got {samples_per_symbol!r}"
+        )
+    return samples_per_symbol
+
+
+def _validate_finite_float(value: Any, *, name: str) -> float:
+    """Validate a finite, non-boolean numeric value and return it as a float."""
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be a finite number, got {value!r}")
+    try:
+        val = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be a finite number, got {value!r}") from exc
+    if not math.isfinite(val):
+        raise ValueError(f"{name} must be a finite number, got {value!r}")
+    return val
+
+
+def _validate_non_negative_finite(
+    value: Any,
+    *,
+    name: str,
+    max_value: Optional[float] = None,
+) -> float:
+    """Validate a finite, non-boolean, non-negative numeric value with optional upper bound."""
+    val = _validate_finite_float(value, name=name)
+    if val < 0.0:
+        raise ValueError(f"{name} must be >= 0.0, got {value!r}")
+    if max_value is not None and val > max_value:
+        raise ValueError(f"{name} must be <= {max_value}, got {value!r}")
+    return val
+
+
+def _read_bounded_regular_file(
+    path: str,
+    *,
+    max_bytes: int = MAX_SWEEP_REPORT_BYTES,
+) -> Tuple[Optional[bytes], Optional[str]]:
+    """Safely open and read ``path`` using parent lstat + O_NOFOLLOW + fstat + byte cap."""
+    parent_dir = os.path.dirname(path) or "."
+    try:
+        dir_st = os.lstat(parent_dir)
+    except OSError as exc:
+        return (
+            None,
+            f"Stage 1 sweep report parent directory is unreadable "
+            f"({type(exc).__name__}: {exc}).",
+        )
+
+    if stat.S_ISLNK(dir_st.st_mode):
+        return None, f"Stage 1 sweep report parent directory is a symlink: {parent_dir}."
+    if not stat.S_ISDIR(dir_st.st_mode):
+        return None, f"Stage 1 sweep report parent is not a directory: {parent_dir}."
+
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+    fd: Optional[int] = None
+    try:
+        fd = os.open(path, flags)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None, f"Stage 1 sweep report is not a regular file: {path}."
+        if st.st_size > max_bytes:
+            return (
+                None,
+                f"Stage 1 sweep report exceeds maximum size "
+                f"({st.st_size} > {max_bytes} bytes): {path}.",
+            )
+
+        chunks: List[bytes] = []
+        total = 0
+        limit = max_bytes + 1
+        while total < limit:
+            chunk = os.read(fd, min(8192, limit - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+
+        if total > max_bytes:
+            return (
+                None,
+                f"Stage 1 sweep report exceeds maximum size (> {max_bytes} bytes): {path}.",
+            )
+        return b"".join(chunks), None
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            return None, f"Stage 1 sweep report is a symlink: {path}."
+        if exc.errno == errno.EISDIR:
+            return None, f"Stage 1 sweep report is not a regular file: {path}."
+        if exc.errno == errno.ENOTDIR:
+            return None, f"Stage 1 sweep report parent is not a directory: {path}."
+        return (
+            None,
+            f"Stage 1 sweep report is unreadable ({type(exc).__name__}: {exc}).",
+        )
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
 def validate_carriers(
     carriers_hz: Sequence[float],
     *,
@@ -436,15 +554,13 @@ def load_profile_from_sweep_report(
             "detail": None,
         }
 
-    if not os.path.isfile(path):
-        return _unusable(
-            f"Stage 1 sweep report is not a regular file: {path}."
-        )
+    raw_bytes, read_err = _read_bounded_regular_file(path)
+    if read_err is not None or raw_bytes is None:
+        return _unusable(read_err or f"Stage 1 sweep report is unreadable: {path}.")
 
     try:
-        with open(path, "r", encoding="utf-8") as fh:
-            data = json.load(fh, parse_constant=_reject_json_constant)
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+        data = json.loads(raw_bytes.decode("utf-8"), parse_constant=_reject_json_constant)
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
         return _unusable(
             f"Stage 1 sweep report is unreadable or corrupt ({type(exc).__name__}: {exc})."
         )
@@ -786,8 +902,8 @@ def estimate_packet_duration_s(
     tail_silence_s: float = 0.02,
 ) -> float:
     """Estimate modulated burst duration in seconds without synthesizing PCM samples."""
-    if payload_len < 0:
-        raise ValueError(f"Invalid payload length: {payload_len}")
+    if isinstance(payload_len, bool) or not isinstance(payload_len, int) or payload_len < 0:
+        raise ValueError(f"Invalid payload length: {payload_len!r}")
     if modulation not in _MOD_TO_ID:
         raise ValueError(f"Unsupported modulation: {modulation!r}")
     if fec not in _FEC_TO_ID:
@@ -801,17 +917,25 @@ def estimate_packet_duration_s(
     carriers = validate_carriers(raw_carriers, modulation=modulation, sample_rate=sample_rate)
     bps = 1 if modulation == MOD_BFSK else 2
     n_sym = (
-        int(samples_per_symbol)
+        _validate_samples_per_symbol(samples_per_symbol)
         if samples_per_symbol is not None
         else default_samples_per_symbol(carriers, sample_rate)
     )
+    lead_s = _validate_non_negative_finite(lead_silence_s, name="lead_silence_s")
+    tail_s = _validate_non_negative_finite(tail_silence_s, name="tail_silence_s")
+    lead_samples_f = float(sample_rate) * lead_s
+    tail_samples_f = float(sample_rate) * tail_s
+    if not math.isfinite(lead_samples_f):
+        raise ValueError(f"lead_silence_s overflows sample count: {lead_silence_s!r}")
+    if not math.isfinite(tail_samples_f):
+        raise ValueError(f"tail_silence_s overflows sample count: {tail_silence_s!r}")
     bits_per_byte = 14 if fec == FEC_HAMMING74 else 24
     # Header (HEADER_BYTES) + payload + CRC-16 (2 bytes)
     total_coded_bits = (HEADER_BYTES + int(payload_len) + 2) * bits_per_byte
     data_symbols = (total_coded_bits + bps - 1) // bps
     total_symbols = len(BARKER_13) + data_symbols
-    lead_n = max(0, int(round(sample_rate * max(0.0, lead_silence_s))))
-    tail_n = max(0, int(round(sample_rate * max(0.0, tail_silence_s))))
+    lead_n = max(0, int(round(lead_samples_f)))
+    tail_n = max(0, int(round(tail_samples_f)))
     total_samples = lead_n + total_symbols * n_sym + tail_n
     return total_samples / float(sample_rate)
 
@@ -840,11 +964,13 @@ def max_payload_bytes_for_window(
     )
     carriers = validate_carriers(raw_carriers, modulation=modulation, sample_rate=sample_rate)
     n_sym = (
-        int(samples_per_symbol)
+        _validate_samples_per_symbol(samples_per_symbol)
         if samples_per_symbol is not None
         else default_samples_per_symbol(carriers, sample_rate)
     )
-    budget_s = float(window_s)
+    budget_s = _validate_finite_float(window_s, name="window_s")
+    lead_s = _validate_non_negative_finite(lead_silence_s, name="lead_silence_s")
+    tail_s = _validate_non_negative_finite(tail_silence_s, name="tail_silence_s")
     if (
         estimate_packet_duration_s(
             0,
@@ -853,8 +979,8 @@ def max_payload_bytes_for_window(
             carriers_hz=carriers,
             sample_rate=sample_rate,
             samples_per_symbol=n_sym,
-            lead_silence_s=lead_silence_s,
-            tail_silence_s=tail_silence_s,
+            lead_silence_s=lead_s,
+            tail_silence_s=tail_s,
         )
         > budget_s
     ):
@@ -870,8 +996,8 @@ def max_payload_bytes_for_window(
             carriers_hz=carriers,
             sample_rate=sample_rate,
             samples_per_symbol=n_sym,
-            lead_silence_s=lead_silence_s,
-            tail_silence_s=tail_silence_s,
+            lead_silence_s=lead_s,
+            tail_silence_s=tail_s,
         )
         if dur <= budget_s:
             lo = mid
@@ -901,11 +1027,20 @@ def modulate_packet(
     carriers = validate_carriers(raw_carriers, modulation=modulation, sample_rate=sample_rate)
     bps = 1 if modulation == MOD_BFSK else 2
     n_sym = (
-        int(samples_per_symbol)
+        _validate_samples_per_symbol(samples_per_symbol)
         if samples_per_symbol is not None
         else default_samples_per_symbol(carriers, sample_rate)
     )
-    amp = max(0.05, min(0.95, float(amplitude)))
+    amp_val = _validate_finite_float(amplitude, name="amplitude")
+    amp = max(0.05, min(0.95, amp_val))
+    lead_s = _validate_non_negative_finite(lead_silence_s, name="lead_silence_s")
+    tail_s = _validate_non_negative_finite(tail_silence_s, name="tail_silence_s")
+    lead_samples_f = float(sample_rate) * lead_s
+    tail_samples_f = float(sample_rate) * tail_s
+    if not math.isfinite(lead_samples_f):
+        raise ValueError(f"lead_silence_s overflows sample count: {lead_silence_s!r}")
+    if not math.isfinite(tail_samples_f):
+        raise ValueError(f"tail_silence_s overflows sample count: {tail_silence_s!r}")
 
     coded_bits, _raw_frame = build_frame_bits(payload, modulation=modulation, fec=fec)
     data_symbols = _bits_to_symbols(coded_bits, bps)
@@ -916,15 +1051,15 @@ def modulate_packet(
     all_freqs = preamble_freqs + data_freqs
 
     # Raised-cosine edge taper (10% on each side) to prevent click/splatter
-    ramp = max(2, n_sym // 10)
+    ramp = min(n_sym // 2, max(2, n_sym // 10))
     env = [1.0] * n_sym
     for i in range(ramp):
         w = 0.5 * (1.0 - math.cos(math.pi * (i + 1) / float(ramp + 1)))
         env[i] = w
         env[n_sym - 1 - i] = w
 
-    lead_n = max(0, int(round(sample_rate * max(0.0, lead_silence_s))))
-    tail_n = max(0, int(round(sample_rate * max(0.0, tail_silence_s))))
+    lead_n = max(0, int(round(lead_samples_f)))
+    tail_n = max(0, int(round(tail_samples_f)))
 
     samples: List[float] = [0.0] * lead_n
     phase = 0.0
@@ -1038,12 +1173,16 @@ def _estimate_cfo_hz(
     max_cfo_hz: float = 120.0,
 ) -> float:
     """Estimate carrier frequency offset (Hz) by maximizing matched preamble tone energy."""
+    n_sym = _validate_samples_per_symbol(n_sym)
+    cfo_limit = _validate_non_negative_finite(
+        max_cfo_hz, name="max_cfo_hz", max_value=MAX_CFO_HZ_LIMIT
+    )
     best_df = 0.0
     best_energy = -1.0
     # Coarse grid: 15 Hz steps
     step_coarse = 15.0
-    df = -max_cfo_hz
-    while df <= max_cfo_hz + 1e-6:
+    df = -cfo_limit
+    while df <= cfo_limit + 1e-6:
         _corr, energy = _barker_score_at(
             samples, pos, n_sym, f_lo + df, f_hi + df, sample_rate, window
         )
@@ -1178,9 +1317,12 @@ def demodulate_samples(
     carriers = validate_carriers(raw_carriers, modulation=modulation, sample_rate=sample_rate)
     bps = 1 if modulation == MOD_BFSK else 2
     n_sym = (
-        int(samples_per_symbol)
+        _validate_samples_per_symbol(samples_per_symbol)
         if samples_per_symbol is not None
         else default_samples_per_symbol(carriers, sample_rate)
+    )
+    cfo_limit = _validate_non_negative_finite(
+        max_cfo_hz, name="max_cfo_hz", max_value=MAX_CFO_HZ_LIMIT
     )
     window = _hann_window(n_sym)
     fs = float(sample_rate)
@@ -1263,7 +1405,7 @@ def demodulate_samples(
 
     for pos, pre_corr in candidates:
         cfo_hz = _estimate_cfo_hz(
-            samples, pos, n_sym, carriers[0], carriers[-1], fs, window, max_cfo_hz=max_cfo_hz
+            samples, pos, n_sym, carriers[0], carriers[-1], fs, window, max_cfo_hz=cfo_limit
         )
         shifted = [f + cfo_hz for f in carriers]
         data_start = pos + len(BARKER_13) * n_sym
@@ -1343,6 +1485,8 @@ def demodulate_wav(
     samples_per_symbol: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Read a 16-bit PCM WAV file and demodulate an ultrasonic FSK packet."""
+    if samples_per_symbol is not None:
+        _validate_samples_per_symbol(samples_per_symbol)
     pcm = acoustic_probe.read_wav_pcm16(wav_path)
     captured_rate = int(pcm["sample_rate"])
     captured_channels = int(pcm["channels"])
@@ -1380,7 +1524,8 @@ def demodulate_wav(
 
 
 def _bound_window(window_s: float) -> float:
-    return max(MIN_WINDOW_S, min(MAX_WINDOW_S, float(window_s)))
+    val = _validate_finite_float(window_s, name="window_s")
+    return max(MIN_WINDOW_S, min(MAX_WINDOW_S, val))
 
 
 def transmit_packet(
