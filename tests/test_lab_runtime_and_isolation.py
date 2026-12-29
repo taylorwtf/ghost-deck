@@ -145,9 +145,7 @@ class TestRuntimeHelper(unittest.TestCase):
         self.assertEqual(res_active.error_code, "UNSAFE_SYMLINK")
         self.assertIn("UNSAFE_SYMLINK", res_active.error or "")
 
-        with self.assertRaises(OSError) as ctx_total:
-            writer_active.total_bytes()
-        self.assertEqual(ctx_total.exception.errno, errno.ELOOP)
+        self.assertEqual(writer_active.total_bytes(), 0)
 
         with open(target_active, "r", encoding="utf-8") as fh:
             self.assertEqual(fh.read(), "DO_NOT_MODIFY\n")
@@ -201,16 +199,117 @@ class TestRuntimeHelper(unittest.TestCase):
         self.assertIsNone(ok_res.error_code)
         self.assertIsNone(ok_res.error)
 
-        # Unwritable path (existing directory) returns WRITE_ERROR:<EISDIR> without raising
+        # Unwritable path (existing directory) returns WRITE_ERROR:<EINVAL> without raising
         dir_path = os.path.join(self.tmpdir, "as_dir.jsonl")
         os.mkdir(dir_path)
         dir_writer = runtime.RotatingJsonlWriter(dir_path, max_file_bytes=256, backup_count=1)
         err_res = dir_writer.try_append({"k": "v"})
         self.assertFalse(err_res.written)
         self.assertEqual(err_res.bytes_written, 0)
-        self.assertEqual(err_res.error_code, f"WRITE_ERROR:{errno.EISDIR}")
-        self.assertIn(f"WRITE_ERROR:{errno.EISDIR}", err_res.error or "")
+        self.assertEqual(err_res.error_code, f"WRITE_ERROR:{errno.EINVAL}")
+        self.assertIn(f"WRITE_ERROR:{errno.EINVAL}", err_res.error or "")
         self.assertTrue(os.path.isdir(dir_path))
+
+    def test_append_regular_bytes_and_rotating_writer_reject_symlinks_and_non_regular(
+        self,
+    ) -> None:
+        # Regular append with optional fsync works as expected
+        regular = os.path.join(self.tmpdir, "nested", "regular.jsonl")
+        with mock.patch.object(runtime.os, "fsync", wraps=os.fsync) as mock_fsync:
+            n1 = runtime.append_regular_bytes(regular, b'{"a":1}\n', fsync=False)
+            self.assertEqual(n1, 8)
+            self.assertEqual(mock_fsync.call_count, 0)
+            n2 = runtime.append_regular_bytes(regular, b'{"a":2}\n', fsync=True)
+            self.assertEqual(n2, 8)
+            self.assertEqual(mock_fsync.call_count, 1)
+        self.assertEqual(
+            Path(regular).read_bytes(),
+            b'{"a":1}\n{"a":2}\n',
+        )
+
+        # Symlink target is rejected with ELOOP and target remains unmodified
+        victim = Path(self.tmpdir) / "victim.txt"
+        victim.write_text("KEEP\n", encoding="utf-8")
+        sym_path = Path(self.tmpdir) / "stream_link.jsonl"
+        os.symlink(victim, sym_path)
+
+        with self.assertRaises(OSError) as ctx_helper:
+            runtime.append_regular_bytes(sym_path, b"injected\n")
+        self.assertEqual(ctx_helper.exception.errno, errno.ELOOP)
+        self.assertEqual(victim.read_text(encoding="utf-8"), "KEEP\n")
+
+        writer = runtime.RotatingJsonlWriter(
+            sym_path, max_file_bytes=256, backup_count=2
+        )
+        with self.assertRaises(OSError) as ctx_writer:
+            writer.append({"seq": 1, "msg": "must_not_follow"})
+        self.assertEqual(ctx_writer.exception.errno, errno.ELOOP)
+        self.assertEqual(victim.read_text(encoding="utf-8"), "KEEP\n")
+        self.assertEqual(writer.total_bytes(), 0)
+        self.assertFalse(os.path.lexists(f"{sym_path}.1"))
+
+        # Dangling symlink is also rejected with ELOOP without creating target
+        dangling_target = Path(self.tmpdir) / "does_not_exist.txt"
+        dangling_link = Path(self.tmpdir) / "dangling.jsonl"
+        os.symlink(dangling_target, dangling_link)
+        with self.assertRaises(OSError) as ctx_dangling:
+            runtime.RotatingJsonlWriter(dangling_link, max_file_bytes=256).append(
+                {"seq": 1}
+            )
+        self.assertEqual(ctx_dangling.exception.errno, errno.ELOOP)
+        self.assertFalse(dangling_target.exists())
+
+        # Directory target is rejected with EINVAL
+        dir_target = Path(self.tmpdir) / "as_dir.jsonl"
+        dir_target.mkdir()
+        with self.assertRaises(OSError) as ctx_dir_helper:
+            runtime.append_regular_bytes(dir_target, b"x\n")
+        self.assertEqual(ctx_dir_helper.exception.errno, errno.EINVAL)
+        with self.assertRaises(OSError) as ctx_dir_writer:
+            runtime.RotatingJsonlWriter(dir_target, max_file_bytes=256).append(
+                {"seq": 1}
+            )
+        self.assertEqual(ctx_dir_writer.exception.errno, errno.EINVAL)
+
+        # FIFO (named pipe) target is rejected with EINVAL without blocking
+        fifo_target = Path(self.tmpdir) / "as_fifo.jsonl"
+        os.mkfifo(fifo_target)
+        with self.assertRaises(OSError) as ctx_fifo_helper:
+            runtime.append_regular_bytes(fifo_target, b"x\n")
+        self.assertEqual(ctx_fifo_helper.exception.errno, errno.EINVAL)
+        with self.assertRaises(OSError) as ctx_fifo_writer:
+            runtime.RotatingJsonlWriter(fifo_target, max_file_bytes=256).append(
+                {"seq": 1}
+            )
+        self.assertEqual(ctx_fifo_writer.exception.errno, errno.EINVAL)
+
+        # Raw FD is closed cleanly when post-open fstat sees a non-regular file
+        closed_fds: list[int] = []
+        fake_st = os.stat_result((stat.S_IFIFO | 0o600, 0, 0, 1, 0, 0, 0, 0, 0, 0))
+        real_close = os.close
+
+        def _track_close(fd: int) -> None:
+            closed_fds.append(fd)
+            real_close(fd)
+
+        r_fd, w_fd = os.pipe()
+        try:
+            with (
+                mock.patch.object(runtime.os, "open", return_value=w_fd),
+                mock.patch.object(runtime.os, "fstat", return_value=fake_st),
+                mock.patch.object(runtime.os, "close", side_effect=_track_close),
+            ):
+                with self.assertRaises(OSError) as ctx_fstat:
+                    runtime.append_regular_bytes(
+                        os.path.join(self.tmpdir, "race_target.jsonl"),
+                        b"x\n",
+                    )
+                self.assertEqual(ctx_fstat.exception.errno, errno.EINVAL)
+                self.assertIn(w_fd, closed_fds)
+        finally:
+            os.close(r_fd)
+            if w_fd not in closed_fds:
+                os.close(w_fd)
 
     def test_sqlite_pruner_clock_guard_batches_and_size_cap(self) -> None:
         db_path = os.path.join(self.tmpdir, "test.db")

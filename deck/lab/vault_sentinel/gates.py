@@ -52,7 +52,10 @@ from deck.lab.vault_sentinel import (
     RSS_BUDGET_MB,
 )
 from deck.lab.vault_sentinel.io_utils import load_json_opt
-from deck.lab.vault_sentinel.verify import verify_ledger_and_files
+from deck.lab.vault_sentinel.verify import (
+    _load_trusted_eviction_key,
+    verify_ledger_and_files,
+)
 
 
 def evaluate_gate_1(
@@ -60,7 +63,6 @@ def evaluate_gate_1(
     usb_eviction_key_path: Optional[Union[str, Path]] = DEFAULT_USB_EVICTION_KEY_PATH,
 ) -> Dict[str, Any]:
     """Gate 1: Preflight verified interfaces + >=5 sealed segments + tamper checks."""
-    _ = usb_eviction_key_path
     probe_path = out_dir / DEFAULT_PROBE_REPORT_PATH.name
     tamper_path = out_dir / DEFAULT_TAMPER_REPORT_PATH.name
     probe = load_json_opt(probe_path)
@@ -110,6 +112,34 @@ def evaluate_gate_1(
         failures.append("1-byte ledger row tamper not detected")
     if not tamper.get("eviction_tamper_detected"):
         failures.append("forged USB eviction tamper not detected")
+
+    _secret, eviction_key_err = _load_trusted_eviction_key(usb_eviction_key_path)
+    if eviction_key_err or not _secret:
+        failures.append(
+            f"eviction key untrusted: {eviction_key_err or 'untrusted eviction key'}"
+        )
+
+    if "eviction_key_trusted" in tamper and tamper.get("eviction_key_trusted") is not True:
+        key_detail = tamper.get("eviction_key_error") or "untrusted eviction key"
+        failures.append(f"tamper report recorded untrusted eviction key: {key_detail}")
+
+    eviction_tamper_errors = tamper.get("eviction_tamper_errors")
+    if not isinstance(eviction_tamper_errors, list):
+        failures.append(
+            "tamper check missing eviction_tamper_errors (expected eviction_sig_invalid)"
+        )
+    else:
+        eviction_err_codes = {
+            e.get("err") for e in eviction_tamper_errors if isinstance(e, dict)
+        }
+        if "eviction_key_untrusted" in eviction_err_codes:
+            failures.append(
+                "tamper check eviction_tamper_errors contains eviction_key_untrusted"
+            )
+        if "eviction_sig_invalid" not in eviction_err_codes:
+            failures.append(
+                "tamper check eviction_tamper_errors missing eviction_sig_invalid"
+            )
 
     if failures:
         return {
@@ -318,7 +348,7 @@ def _add_vault_cli_args(parser: argparse.ArgumentParser) -> None:
         "--usb-eviction-key",
         type=Path,
         default=Path(DEFAULT_USB_EVICTION_KEY_PATH),
-        help="Path to root-only (0600/0400) key file for Gate 3 USB eviction HMAC verification.",
+        help="Path to root-only (0600/0400) key file for Gate 1 & Gate 3 USB eviction HMAC verification.",
     )
     parser.add_argument(
         "--chain-only",
