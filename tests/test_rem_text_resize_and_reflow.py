@@ -1024,6 +1024,7 @@ class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
                                 tab: check('#tabs .tab'),
                                 scopeHead: check('#scopeHead'),
                                 scopeMeta: check('#scopeMeta'),
+                                scopeKey: check('#scopeHead .sc-key'),
                                 panHd: check('.pan-hd'),
                                 foot: check('#foot'),
                                 opDock: {
@@ -1066,6 +1067,8 @@ class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
                     self.assertLessEqual(m["scopeHead"]["right"], m["main"]["right"] + 1.0, f"#scopeHead extended past #main at {vw}x{vh} @ 200%: {m['scopeHead']}")
                     self.assertLessEqual(m["scopeMeta"]["scrollW"], m["scopeMeta"]["clientW"] + 1.0, f"#scopeMeta horizontal overflow at {vw}x{vh} @ 200%: {m['scopeMeta']}")
                     self.assertLessEqual(m["scopeMeta"]["right"], m["scopeHead"]["right"] + 1.0, f"#scopeMeta extended past #scopeHead at {vw}x{vh} @ 200%: {m['scopeMeta']}")
+                    self.assertLessEqual(m["scopeKey"]["scrollW"], m["scopeKey"]["clientW"] + 1.0, f".sc-key horizontal overflow at {vw}x{vh} @ 200%: {m['scopeKey']}")
+                    self.assertLessEqual(m["scopeKey"]["right"], m["scopeHead"]["right"] + 1.0, f".sc-key extended past #scopeHead at {vw}x{vh} @ 200%: {m['scopeKey']}")
                     self.assertLessEqual(m["foot"]["scrollH"], m["foot"]["clientH"] + 2, f"#foot clipped: {m['foot']}")
 
                     op = m["opDock"]
@@ -1098,6 +1101,60 @@ class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
                     )
                     self.assertLessEqual(op["canvasOverflowRightPx"], 1.0, f"#opCanvas overflowed #opStage right at {vw}x{vh} @ 200%: {op}")
                     self.assertLessEqual(op["canvasOverflowBottomPx"], 1.0, f"#opCanvas overflowed #opStage bottom at {vw}x{vh} @ 200%: {op}")
+                finally:
+                    ctx.close()
+
+        for vw, vh in ((320, 568), (360, 640)):
+            with self.subTest(app="deck-narrow-scope-key", viewport=f"{vw}x{vh}"):
+                ctx, page = self._open_deck(vw, vh)
+                try:
+                    page.evaluate("() => { document.documentElement.style.fontSize = '32px'; }")
+                    page.wait_for_timeout(120)
+                    m = page.evaluate(
+                        """() => {
+                            const rect = (el) => {
+                                const r = el.getBoundingClientRect();
+                                return {
+                                    top: r.top,
+                                    bottom: r.bottom,
+                                    left: r.left,
+                                    right: r.right,
+                                    w: r.width,
+                                    h: r.height,
+                                    scrollW: el.scrollWidth,
+                                    clientW: el.clientWidth,
+                                    scrollH: el.scrollHeight,
+                                    clientH: el.clientHeight,
+                                };
+                            };
+                            const hud = document.getElementById('v-hud');
+                            const head = document.getElementById('scopeHead');
+                            const key = head.querySelector('.sc-key');
+                            const items = Array.prototype.slice.call(key.querySelectorAll('.sc-key-item')).map(rect);
+                            const headCs = getComputedStyle(head);
+                            const headInnerRight = head.getBoundingClientRect().right - parseFloat(headCs.borderRightWidth);
+                            return {
+                                hud: rect(hud),
+                                head: rect(head),
+                                headInnerRight,
+                                key: rect(key),
+                                keyFlexWrap: getComputedStyle(key).flexWrap,
+                                items,
+                            };
+                        }"""
+                    )
+                    self.assertEqual(m["keyFlexWrap"], "wrap", f".sc-key should wrap at {vw}x{vh} @ 200%: {m}")
+                    self.assertEqual(len(m["items"]), 2, f"Expected 2 .sc-key-item entries at {vw}x{vh} @ 200%: {m}")
+                    self.assertLessEqual(m["hud"]["scrollW"], m["hud"]["clientW"] + 1.0, f"#v-hud horizontal overflow at {vw}x{vh} @ 200%: {m['hud']}")
+                    self.assertLessEqual(m["head"]["scrollW"], m["head"]["clientW"] + 1.0, f"#scopeHead horizontal overflow at {vw}x{vh} @ 200%: {m['head']}")
+                    self.assertLessEqual(m["head"]["scrollH"], m["head"]["clientH"] + 2.0, f"#scopeHead clipped at {vw}x{vh} @ 200%: {m['head']}")
+                    self.assertLessEqual(m["key"]["scrollW"], m["key"]["clientW"] + 1.0, f".sc-key horizontal overflow at {vw}x{vh} @ 200%: {m['key']}")
+                    self.assertLessEqual(m["key"]["right"], m["headInnerRight"] + 1.0, f".sc-key extended past #scopeHead at {vw}x{vh} @ 200%: {m}")
+                    first_item, second_item = m["items"]
+                    self.assertLessEqual(first_item["right"], m["headInnerRight"] + 1.0, f"First .sc-key-item extended past #scopeHead at {vw}x{vh} @ 200%: {m}")
+                    self.assertLessEqual(second_item["right"], m["headInnerRight"] + 1.0, f"Second .sc-key-item extended past #scopeHead at {vw}x{vh} @ 200%: {m}")
+                    self.assertGreaterEqual(second_item["top"], first_item["bottom"] - 1.0, f"Second .sc-key-item did not wrap to next line at {vw}x{vh} @ 200%: {m}")
+                    self.assertAlmostEqual(second_item["left"], first_item["left"], delta=1.0, msg=f"Wrapped .sc-key-item not flush left at {vw}x{vh} @ 200%: {m}")
                 finally:
                     ctx.close()
 
