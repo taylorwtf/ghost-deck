@@ -573,7 +573,7 @@ def run_probe(
     new_dmesg_warning_count = 0
     new_dmesg_warnings_capped: List[str] = []
 
-    if unreadable_usb_without_sysfs:
+    if unreadable_usb_without_sysfs or dev_perm_status != "PASS":
         overall_status = "FAIL"
         overall_reason = dev_perm_reason
         vbus_status = "UNVERIFIED"
@@ -591,17 +591,6 @@ def run_probe(
         rtl_test_result = {
             "status": STATE_STANDBY,
             "reason": "skipped: no RTL2832U dongle attached",
-            "duration_requested_sec": duration_sec,
-            "elapsed_sec": 0.0,
-            "metrics": {},
-        }
-    elif dev_perm_status != "PASS":
-        overall_status = "FAIL"
-        overall_reason = dev_perm_reason
-        vbus_status = "UNVERIFIED"
-        rtl_test_result = {
-            "status": "FAIL",
-            "reason": "skipped: /dev/bus/usb node permissions denied",
             "duration_requested_sec": duration_sec,
             "elapsed_sec": 0.0,
             "metrics": {},
