@@ -85,9 +85,12 @@ def _read_float(path: str) -> Optional[float]:
     if raw is None or not raw:
         return None
     try:
-        return float(raw.split()[0])
+        val = float(raw.split()[0])
     except (ValueError, IndexError):
         return None
+    if not math.isfinite(val):
+        return None
+    return val
 
 
 def classify_sensor_name(name: str) -> Optional[str]:
@@ -356,7 +359,7 @@ def scan_iio_devices(sys_root: str = "/sys") -> List[IioSensorNode]:
                 if len(raw_paths) == 3:
                     matched_any_channel = True
                     raw_scale = _read_float(os.path.join(dev_dir, f"{prefix}_scale"))
-                    if raw_scale is not None and raw_scale > 0.0:
+                    if raw_scale is not None and raw_scale > 0.0 and math.isfinite(raw_scale * si_mult):
                         scale = raw_scale * si_mult
                         scale_source = f"iio_{prefix}_scale"
                     else:
@@ -392,7 +395,7 @@ def scan_iio_devices(sys_root: str = "/sys") -> List[IioSensorNode]:
                         offset = 0.0
                     else:
                         raw_scale = _read_float(os.path.join(dev_dir, f"{prefix}_scale"))
-                        if raw_scale is not None and raw_scale > 0.0:
+                        if raw_scale is not None and raw_scale > 0.0 and math.isfinite(raw_scale * si_mult):
                             scale = raw_scale * si_mult
                             scale_source = f"iio_{prefix}_scale"
                         else:
@@ -1326,11 +1329,16 @@ def read_iio_sample(desc: SensorDescriptor) -> Optional[Dict[str, Any]]:
             if val is None:
                 raise OSError(f"Failed reading IIO axis {axis}: {node.raw_paths[axis]}")
             raw_vals[axis] = val
+        x = (raw_vals["x"] + desc.offset) * desc.scale
+        y = (raw_vals["y"] + desc.offset) * desc.scale
+        z = (raw_vals["z"] + desc.offset) * desc.scale
+        if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(z)):
+            raise OSError(f"Non-finite IIO scaled sample for {desc.sensor_type}")
         return {
             "ts": ts,
-            "x": (raw_vals["x"] + desc.offset) * desc.scale,
-            "y": (raw_vals["y"] + desc.offset) * desc.scale,
-            "z": (raw_vals["z"] + desc.offset) * desc.scale,
+            "x": x,
+            "y": y,
+            "z": z,
             "raw_x": raw_vals["x"],
             "raw_y": raw_vals["y"],
             "raw_z": raw_vals["z"],
@@ -1343,10 +1351,13 @@ def read_iio_sample(desc: SensorDescriptor) -> Optional[Dict[str, Any]]:
         if val is None:
             raise OSError(f"Failed reading IIO input: {node.input_path}")
         # in_pressure_input is in kPa -> convert via desc.scale (default 10.0 -> hPa)
+        scaled = val * desc.scale
+        if not math.isfinite(scaled):
+            raise OSError(f"Non-finite IIO scaled input: {node.input_path}")
         return {
             "ts": ts,
             "raw": val,
-            "value": val * desc.scale,
+            "value": scaled,
             "unit": desc.unit,
         }
     raw_path = node.raw_paths.get("value")
@@ -1354,10 +1365,13 @@ def read_iio_sample(desc: SensorDescriptor) -> Optional[Dict[str, Any]]:
         raw_val = _read_float(raw_path)
         if raw_val is None:
             raise OSError(f"Failed reading IIO raw: {raw_path}")
+        scaled = (raw_val + desc.offset) * desc.scale
+        if not math.isfinite(scaled):
+            raise OSError(f"Non-finite IIO scaled raw: {raw_path}")
         return {
             "ts": ts,
             "raw": raw_val,
-            "value": (raw_val + desc.offset) * desc.scale,
+            "value": scaled,
             "unit": desc.unit,
         }
     return None

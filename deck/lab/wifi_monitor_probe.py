@@ -165,6 +165,11 @@ UNVERIFIED_ON_DEVICE_ASSUMPTIONS: Tuple[str, ...] = (
 # Radiotap Flags (bit 1) masks: https://www.radiotap.org/fields/Flags.html
 RADIOTAP_FLAG_BADFCS = 0x40  # IEEE80211_RADIOTAP_F_BADFCS (failed FCS checksum)
 
+# Radiotap it_present control bits (bits 29..31)
+_RADIOTAP_PRESENT_RADIOTAP_NS = 1 << 29
+_RADIOTAP_PRESENT_VENDOR_NS = 1 << 30
+_RADIOTAP_PRESENT_EXT = 1 << 31
+
 # Physical Wi-Fi RSSI / noise bounds in dBm (reject 0, -128, +127 driver sentinels)
 MIN_VALID_RSSI_DBM = -120
 MAX_VALID_RSSI_DBM = -1
@@ -353,12 +358,19 @@ def parse_radiotap_header(packet: bytes) -> Optional[RadiotapHeader]:
     present_words = [first_present]
     offset = 8
     cur_present = first_present
-    while cur_present & 0x80000000:
+    while cur_present & _RADIOTAP_PRESENT_EXT:
         if offset + 4 > it_len:
             return None
         (cur_present,) = struct.unpack_from("<I", packet, offset)
         present_words.append(cur_present)
         offset += 4
+
+    for present_word in present_words:
+        if (
+            (present_word & _RADIOTAP_PRESENT_RADIOTAP_NS)
+            and (present_word & _RADIOTAP_PRESENT_VENDOR_NS)
+        ):
+            return None
 
     tsft_us: Optional[int] = None
     flags: Optional[int] = None
@@ -372,73 +384,106 @@ def parse_radiotap_header(packet: bytes) -> Optional[RadiotapHeader]:
     mcs: Optional[Dict[str, Any]] = None
     vht: Optional[Dict[str, Any]] = None
 
-    # Parse standard radiotap namespace fields from the primary present word (bits 0..28).
-    primary_mask = present_words[0]
-    for bit in range(29):
-        if not (primary_mask & (1 << bit)):
-            continue
-        spec = _RADIOTAP_FIELD_SPECS.get(bit)
-        if spec is None:
-            # Unknown field layout: stop parsing subsequent fields safely,
-            # preserving parsed fields and header_len for 802.11 MAC parsing.
+    # Walk every it_present word, tracking Radiotap vs. Vendor Namespace state.
+    in_vendor_ns = False
+    stop_parsing = False
+    for present_word in present_words:
+        if not in_vendor_ns:
+            for bit in range(29):
+                if not (present_word & (1 << bit)):
+                    continue
+                spec = _RADIOTAP_FIELD_SPECS.get(bit)
+                if spec is None:
+                    # Unknown field layout: stop parsing subsequent fields and words safely,
+                    # preserving parsed fields and header_len for 802.11 MAC parsing.
+                    stop_parsing = True
+                    break
+                align, size = spec
+                offset = _align_offset(offset, align)
+                if offset + size > it_len:
+                    return None
+
+                if bit == 0:
+                    (raw_tsft,) = struct.unpack_from("<Q", packet, offset)
+                    if tsft_us is None:
+                        tsft_us = raw_tsft
+                elif bit == 1:
+                    (raw_flags,) = struct.unpack_from("<B", packet, offset)
+                    flags = raw_flags if flags is None else (flags | raw_flags)
+                elif bit == 2:
+                    (raw_rate,) = struct.unpack_from("<B", packet, offset)
+                    if rate_mbps is None:
+                        rate_mbps = raw_rate * 0.5
+                elif bit == 3:
+                    raw_freq, raw_ch_flags = struct.unpack_from("<HH", packet, offset)
+                    if freq_mhz is None:
+                        freq_mhz = raw_freq
+                        channel_flags = raw_ch_flags
+                elif bit == 5:
+                    (raw_signal,) = struct.unpack_from("<b", packet, offset)
+                    if signal_dbm is None and _is_valid_rssi_dbm(raw_signal):
+                        signal_dbm = raw_signal
+                elif bit == 6:
+                    (raw_noise,) = struct.unpack_from("<b", packet, offset)
+                    if noise_dbm is None and _is_valid_noise_dbm(raw_noise):
+                        noise_dbm = raw_noise
+                elif bit == 11:
+                    (raw_antenna,) = struct.unpack_from("<B", packet, offset)
+                    if antenna is None:
+                        antenna = raw_antenna
+                elif bit == 14:
+                    (raw_rx_flags,) = struct.unpack_from("<H", packet, offset)
+                    if rx_flags is None:
+                        rx_flags = raw_rx_flags
+                elif bit == 19:
+                    if mcs is None:
+                        known, mcs_flags, mcs_idx = struct.unpack_from("<BBB", packet, offset)
+                        mcs_info: Dict[str, Any] = {"known": known}
+                        if known & 0x02:
+                            mcs_info["index"] = mcs_idx
+                        if known & 0x01:
+                            mcs_info["bandwidth"] = _MCS_BW_MAP.get(mcs_flags & 0x03)
+                        if known & 0x04:
+                            mcs_info["short_gi"] = bool(mcs_flags & 0x04)
+                        mcs = mcs_info
+                elif bit == 21:
+                    if vht is None:
+                        vht_known, vht_flags, vht_bw = struct.unpack_from("<HBB", packet, offset)
+                        mcs_nss_bytes = packet[offset + 4 : offset + 8]
+                        vht_info: Dict[str, Any] = {"known": vht_known}
+                        if vht_known & 0x0040:
+                            vht_info["bandwidth"] = _VHT_BW_MAP.get(vht_bw, str(vht_bw))
+                        if vht_known & 0x0004:
+                            vht_info["short_gi"] = bool(vht_flags & 0x04)
+                        user0 = mcs_nss_bytes[0]
+                        nss = user0 & 0x0F
+                        vht_mcs = (user0 >> 4) & 0x0F
+                        if nss > 0:
+                            vht_info["nss"] = nss
+                            vht_info["mcs"] = vht_mcs
+                        vht = vht_info
+
+                offset += size
+
+        if stop_parsing:
             break
-        align, size = spec
-        offset = _align_offset(offset, align)
-        if offset + size > it_len:
-            return None
 
-        if bit == 0:
-            (tsft_us,) = struct.unpack_from("<Q", packet, offset)
-        elif bit == 1:
-            (flags,) = struct.unpack_from("<B", packet, offset)
-        elif bit == 2:
-            (raw_rate,) = struct.unpack_from("<B", packet, offset)
-            rate_mbps = raw_rate * 0.5
-        elif bit == 3:
-            freq_mhz, channel_flags = struct.unpack_from("<HH", packet, offset)
-        elif bit == 5:
-            (raw_signal,) = struct.unpack_from("<b", packet, offset)
-            if _is_valid_rssi_dbm(raw_signal):
-                signal_dbm = raw_signal
-        elif bit == 6:
-            (raw_noise,) = struct.unpack_from("<b", packet, offset)
-            if _is_valid_noise_dbm(raw_noise):
-                noise_dbm = raw_noise
-        elif bit == 11:
-            (antenna,) = struct.unpack_from("<B", packet, offset)
-        elif bit == 14:
-            (rx_flags,) = struct.unpack_from("<H", packet, offset)
-        elif bit == 19:
-            known, mcs_flags, mcs_idx = struct.unpack_from("<BBB", packet, offset)
-            mcs_info: Dict[str, Any] = {"known": known}
-            if known & 0x02:
-                mcs_info["index"] = mcs_idx
-            if known & 0x01:
-                mcs_info["bandwidth"] = _MCS_BW_MAP.get(mcs_flags & 0x03)
-            if known & 0x04:
-                mcs_info["short_gi"] = bool(mcs_flags & 0x04)
-            mcs = mcs_info
-        elif bit == 21:
-            vht_known, vht_flags, vht_bw = struct.unpack_from("<HBB", packet, offset)
-            mcs_nss_bytes = packet[offset + 4 : offset + 8]
-            vht_info: Dict[str, Any] = {"known": vht_known}
-            if vht_known & 0x0040:
-                vht_info["bandwidth"] = _VHT_BW_MAP.get(vht_bw, str(vht_bw))
-            if vht_known & 0x0004:
-                vht_info["short_gi"] = bool(vht_flags & 0x04)
-            user0 = mcs_nss_bytes[0]
-            nss = user0 & 0x0F
-            vht_mcs = (user0 >> 4) & 0x0F
-            if nss > 0:
-                vht_info["nss"] = nss
-                vht_info["mcs"] = vht_mcs
-            vht = vht_info
-
-        offset += size
+        if present_word & _RADIOTAP_PRESENT_VENDOR_NS:
+            offset = _align_offset(offset, 2)
+            if offset + 6 > it_len:
+                return None
+            (skip_length,) = struct.unpack_from("<H", packet, offset + 4)
+            offset += 6
+            if offset + skip_length > it_len:
+                return None
+            offset += skip_length
+            in_vendor_ns = True
+        elif present_word & _RADIOTAP_PRESENT_RADIOTAP_NS:
+            in_vendor_ns = False
 
     return RadiotapHeader(
         header_len=it_len,
-        present_mask=primary_mask,
+        present_mask=present_words[0],
         tsft_us=tsft_us,
         flags=flags,
         rate_mbps=rate_mbps,
@@ -953,11 +998,12 @@ class ConModeController:
                 "con_mode_path": self.con_mode_path,
             }
 
-        stale_active = bool(state and state.get("active"))
         stuck_monitor = cur_val == CON_MODE_MONITOR
 
-        if not stale_active and not stuck_monitor:
-            if state is not None:
+        if not stuck_monitor:
+            if state is not None or (
+                not os.path.islink(self.state_path) and os.path.exists(self.state_path)
+            ):
                 self._clear_state_file()
             return {
                 "status": STATUS_LIVE,
@@ -1376,9 +1422,8 @@ def run_capture(
         sta_settle_poll_s=sta_settle_poll_s,
     )
     try:
-        # Always run crash-recovery check while holding the exclusive lock.
-        watchdog_res = controller.watchdog_restore()
         if watchdog_only:
+            watchdog_res = controller.watchdog_restore()
             summary = {
                 "kind": "watchdog",
                 "ts": time.time(),
@@ -1397,7 +1442,7 @@ def run_capture(
                 "status": STATUS_STANDBY,
                 "reason": REASON_OPT_IN_REQUIRED,
                 "detail": "Pass --allow-monitor-mode to enable bounded con_mode=4 capture",
-                "watchdog": watchdog_res,
+                "watchdog": None,
                 "frames_parsed": 0,
                 "frames_malformed": 0,
                 "records_written": 0,
@@ -1423,7 +1468,7 @@ def run_capture(
                 "detail": refusal_reason,
                 "con_mode_path": con_mode_path,
                 "transport": transport,
-                "watchdog": watchdog_res,
+                "watchdog": None,
                 "frames_parsed": 0,
                 "frames_malformed": 0,
                 "records_written": 0,
@@ -1432,6 +1477,8 @@ def run_capture(
                 writer.append(summary)
             return summary
 
+        # Run crash-recovery check only after opt-in and transport guards pass.
+        watchdog_res = controller.watchdog_restore()
         if watchdog_res.get("status") != STATUS_LIVE:
             summary = {
                 "kind": "summary",
