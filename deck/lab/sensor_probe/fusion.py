@@ -20,7 +20,25 @@ from __future__ import annotations
 
 import dataclasses
 import math
+import os
+import sys
 from typing import Optional, Tuple
+
+try:
+    from deck.lab.validation import (
+        require_bounded_float,
+        require_finite_float,
+        require_positive_float,
+    )
+except ImportError:  # pragma: no cover - direct script execution inside chroot
+    _lab_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if _lab_dir not in sys.path:
+        sys.path.append(_lab_dir)
+    from validation import (  # type: ignore
+        require_bounded_float,
+        require_finite_float,
+        require_positive_float,
+    )
 
 from . import (
     COORDINATE_FRAME_ANDROID_SENSOR_MANAGER,
@@ -198,10 +216,14 @@ class Complementary9DOFFilter:
         max_dt: float = 0.5,
         declination_deg: float = 0.0,
     ) -> None:
-        self.alpha = max(0.0, min(1.0, float(alpha)))
-        self.mag_alpha = max(0.0, min(1.0, float(mag_alpha)))
-        self.max_dt = float(max_dt)
-        self.declination_deg = float(declination_deg)
+        self.alpha = require_bounded_float(
+            alpha, "alpha", min_value=0.0, max_value=1.0, clamp=True
+        )
+        self.mag_alpha = require_bounded_float(
+            mag_alpha, "mag_alpha", min_value=0.0, max_value=1.0, clamp=True
+        )
+        self.max_dt = require_positive_float(max_dt, "max_dt")
+        self.declination_deg = require_finite_float(declination_deg, "declination_deg")
 
         self._roll_rad: Optional[float] = None
         self._pitch_rad: Optional[float] = None
