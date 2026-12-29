@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import io
 import json
 import math
@@ -16,6 +17,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -4474,6 +4476,480 @@ class TestOrderingBaselineValidationAndStrictJson(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     writer.append({"weighted_score": bad_float})
                 self.assertFalse(os.path.exists(jsonl_path))
+
+    def test_daemon_step_and_run_survive_event_log_symlink_and_enospc_and_recover(
+        self,
+    ) -> None:
+        clock = [1_750_000_900.0]
+
+        def _now() -> float:
+            clock[0] += 1.0
+            return clock[0]
+
+        victim = Path(self.tmpdir) / "room_map_victim.txt"
+        victim.write_text("UNTOUCHED\n", encoding="utf-8")
+        events_path = Path(self.tmpdir) / "room_map_events.jsonl"
+        os.symlink(victim, events_path)
+
+        state_path = os.path.join(self.tmpdir, "room_map_state.json")
+        missing = os.path.join(self.tmpdir, "missing")
+        daemon = rrm.RfRoomMapDaemon(
+            motion_events_path=missing,
+            motion_state_path=missing,
+            phy_db_path=missing,
+            phy_jsonl_path=missing,
+            lte_dir=missing,
+            lte_state_path=missing,
+            rtl_dir=missing,
+            sensor_state_path=missing,
+            sensor_jsonl_path=missing,
+            baseline_path=os.path.join(self.tmpdir, "room_baseline.json"),
+            state_path=state_path,
+            events_writer=runtime.RotatingJsonlWriter(events_path, max_total_bytes=65536),
+            wall_time_fn=_now,
+            sleep_fn=lambda _s: None,
+        )
+
+        with mock.patch.object(
+            rrm, "write_json_atomic", wraps=runtime.write_json_atomic
+        ) as mock_write:
+            # 1. Symlinked event log: run() completes all 3 scheduled cycles and updates state once per cycle
+            cycles = daemon.run(interval_s=0.1, max_cycles=3)
+            self.assertEqual(cycles, 3)
+            self.assertEqual(mock_write.call_count, 3)
+            self.assertEqual(victim.read_text(encoding="utf-8"), "UNTOUCHED\n")
+
+            persisted = runtime.load_json_opt(state_path)
+            assert persisted is not None
+            self.assertEqual(persisted["event_log"]["status"], runtime.EVENT_LOG_DEGRADED)
+            self.assertEqual(
+                persisted["event_log"]["reason"], runtime.EVENT_LOG_UNSAFE_SYMLINK
+            )
+            self.assertEqual(persisted["event_log"]["errno"], errno.ELOOP)
+            self.assertEqual(persisted["event_log"]["dropped_count"], 3)
+
+            # 2. Clear symlink fault -> next step() recovers to OK and retains dropped_count=3
+            events_path.unlink()
+            snap_rec = daemon.step()
+            self.assertEqual(mock_write.call_count, 4)
+            self.assertEqual(snap_rec["event_log"]["status"], runtime.EVENT_LOG_OK)
+            self.assertEqual(snap_rec["event_log"]["reason"], runtime.EVENT_LOG_OK)
+            self.assertIsNone(snap_rec["event_log"]["errno"])
+            self.assertEqual(snap_rec["event_log"]["dropped_count"], 3)
+            persisted_rec = runtime.load_json_opt(state_path)
+            assert persisted_rec is not None
+            self.assertEqual(persisted_rec["event_log"], snap_rec["event_log"])
+            self.assertEqual(len(events_path.read_text(encoding="utf-8").splitlines()), 1)
+
+            # 3. Simulated ENOSPC: run() completes all 2 scheduled cycles non-fatally
+            with mock.patch.object(
+                daemon.events_writer,
+                "append",
+                side_effect=OSError(errno.ENOSPC, "No space left on device"),
+            ):
+                cycles_enospc = daemon.run(interval_s=0.1, max_cycles=2)
+            self.assertEqual(cycles_enospc, 2)
+            self.assertEqual(mock_write.call_count, 6)
+            persisted_enospc = runtime.load_json_opt(state_path)
+            assert persisted_enospc is not None
+            self.assertEqual(
+                persisted_enospc["event_log"]["status"], runtime.EVENT_LOG_DEGRADED
+            )
+            self.assertEqual(
+                persisted_enospc["event_log"]["reason"],
+                f"{runtime.EVENT_LOG_IO_ERROR_PREFIX}{errno.ENOSPC}",
+            )
+            self.assertEqual(persisted_enospc["event_log"]["errno"], errno.ENOSPC)
+            self.assertEqual(persisted_enospc["event_log"]["dropped_count"], 5)
+
+            # 4. ENOSPC clears -> step() recovers to OK while retaining cumulative dropped_count=5
+            snap_final = daemon.step()
+            self.assertEqual(mock_write.call_count, 7)
+            self.assertEqual(snap_final["event_log"]["status"], runtime.EVENT_LOG_OK)
+            self.assertEqual(snap_final["event_log"]["reason"], runtime.EVENT_LOG_OK)
+            self.assertIsNone(snap_final["event_log"]["errno"])
+            self.assertEqual(snap_final["event_log"]["dropped_count"], 5)
+            self.assertEqual(len(events_path.read_text(encoding="utf-8").splitlines()), 2)
+
+
+class TestSensorOrientationUpstreamStatusGating(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.mkdtemp(prefix="rf_room_map_sensor_gate_")
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def test_sensor_state_top_level_status_state_and_daemon_status_gating(self) -> None:
+        now = 1_750_030_000.0
+        state_file = os.path.join(self.tmpdir, "sensor_state.json")
+        valid_orient = {
+            "pitch_deg": 1.2,
+            "roll_deg": -0.5,
+            "heading_deg": 90.0,
+            "gravity_mps2": 9.81,
+        }
+
+        cases = [
+            (
+                {"ts": now - 1.0, "status": "STANDBY", "orientation": valid_orient},
+                "SENSOR_PROBE_STANDBY",
+            ),
+            (
+                {
+                    "ts": now - 1.0,
+                    "status": "STANDBY",
+                    "reason": "IMU_BRIDGE_OFFLINE",
+                    "orientation": valid_orient,
+                },
+                "IMU_BRIDGE_OFFLINE",
+            ),
+            (
+                {"ts": now - 1.0, "state": "STOPPED", "orientation": valid_orient},
+                "STOPPED",
+            ),
+            (
+                {
+                    "ts": now - 1.0,
+                    "daemon_status": "STOPPED",
+                    "orientation": valid_orient,
+                    "sensors": {"accel": {"status": "LIVE"}, "mag": {"status": "LIVE"}},
+                },
+                "STOPPED",
+            ),
+        ]
+        for payload, expected_reason in cases:
+            runtime.write_json_atomic(state_file, payload)
+            imu = rrm.read_sensor_orientation_adapter(
+                state_file=state_file,
+                jsonl_file=None,
+                baseline_orientation={"pitch_deg": 1.0, "roll_deg": -0.4, "heading_deg": 90.0},
+                now=now,
+            )
+            self.assertEqual(imu["status"], "STANDBY", payload)
+            self.assertEqual(imu["reason"], expected_reason, payload)
+            self.assertIsNone(imu["stationary"], payload)
+            self.assertIsNone(imu["tilt_delta_deg"], payload)
+            self.assertIsNone(imu["orientation"], payload)
+            self.assertEqual(imu["confidence_boost"], 0.0, payload)
+
+        # Live/running health fields are accepted
+        runtime.write_json_atomic(
+            state_file,
+            {
+                "ts": now - 1.0,
+                "status": "LIVE",
+                "state": "RUNNING",
+                "daemon_status": "RUNNING",
+                "orientation": valid_orient,
+                "sensors": {"accel": {"status": "LIVE"}, "mag": {"status": "LIVE"}},
+            },
+        )
+        imu_live = rrm.read_sensor_orientation_adapter(
+            state_file=state_file,
+            jsonl_file=None,
+            baseline_orientation={"pitch_deg": 1.0, "roll_deg": -0.4, "heading_deg": 90.5},
+            now=now,
+        )
+        self.assertEqual(imu_live["status"], "LIVE")
+        self.assertTrue(imu_live["stationary"])
+        self.assertEqual(imu_live["confidence_boost"], 0.08)
+
+    def test_sensor_state_accel_standby_and_mag_standby_gating(self) -> None:
+        now = 1_750_030_100.0
+        state_file = os.path.join(self.tmpdir, "sensor_state.json")
+        valid_orient = {
+            "pitch_deg": 2.0,
+            "roll_deg": -1.0,
+            "heading_deg": 270.0,
+            "gravity_mps2": 9.81,
+        }
+
+        for accel_status in ("STANDBY_BRIDGE_STALE", "STANDBY_READ_ERROR", "STANDBY_NO_DATA"):
+            runtime.write_json_atomic(
+                state_file,
+                {
+                    "ts": now - 1.0,
+                    "daemon_status": "RUNNING",
+                    "orientation": valid_orient,
+                    "sensors": {
+                        "accel": {"status": accel_status},
+                        "mag": {"status": "LIVE"},
+                    },
+                },
+            )
+            imu = rrm.read_sensor_orientation_adapter(
+                state_file=state_file,
+                jsonl_file=None,
+                baseline_orientation={"pitch_deg": 2.0, "roll_deg": -1.0, "heading_deg": 90.0},
+                now=now,
+            )
+            self.assertEqual(imu["status"], "STANDBY", accel_status)
+            self.assertEqual(imu["reason"], accel_status, accel_status)
+            self.assertIsNone(imu["stationary"], accel_status)
+            self.assertIsNone(imu["tilt_delta_deg"], accel_status)
+            self.assertIsNone(imu["orientation"], accel_status)
+            self.assertEqual(imu["confidence_boost"], 0.0, accel_status)
+
+        # Accel LIVE + Mag STANDBY -> heading_deg is ignored so stale 270 vs 90 deg does not trigger yaw drift
+        runtime.write_json_atomic(
+            state_file,
+            {
+                "ts": now - 1.0,
+                "daemon_status": "RUNNING",
+                "orientation": valid_orient,
+                "sensors": {
+                    "accel": {"status": "LIVE"},
+                    "mag": {"status": "STANDBY_NO_HARDWARE"},
+                },
+            },
+        )
+        imu_no_mag = rrm.read_sensor_orientation_adapter(
+            state_file=state_file,
+            jsonl_file=None,
+            baseline_orientation={"pitch_deg": 2.0, "roll_deg": -1.0, "heading_deg": 90.0},
+            now=now,
+        )
+        self.assertEqual(imu_no_mag["status"], "LIVE")
+        self.assertTrue(imu_no_mag["stationary"])
+        self.assertEqual(imu_no_mag["reason"], "STATIONARY_CONFIRMED")
+        self.assertEqual(imu_no_mag["tilt_delta_deg"], 0.0)
+        self.assertIsNone(imu_no_mag["orientation"]["heading_deg"])
+        self.assertEqual(imu_no_mag["confidence_boost"], 0.08)
+
+    def test_sensor_state_non_live_suppresses_jsonl_fallback(self) -> None:
+        now = 1_750_030_200.0
+        state_file = os.path.join(self.tmpdir, "sensor_state.json")
+        jsonl_file = os.path.join(self.tmpdir, "sensor_fusion.jsonl")
+
+        # Older LIVE ticks inside max_age_s exist in sensor_fusion.jsonl
+        with open(jsonl_file, "w", encoding="utf-8") as fh:
+            for dt in (10.0, 6.0, 3.0):
+                fh.write(
+                    json.dumps(
+                        {
+                            "ts": now - dt,
+                            "type": "fusion_tick",
+                            "pitch_deg": 1.0,
+                            "roll_deg": 0.0,
+                            "heading_deg": 90.0,
+                            "gravity_mps2": 9.81,
+                            "status": {"accel": "LIVE", "gyro": "LIVE", "mag": "LIVE"},
+                        }
+                    )
+                    + "\n"
+                )
+
+        for payload, expected_reason in (
+            (
+                {
+                    "ts": now - 1.0,
+                    "daemon_status": "STOPPED",
+                    "orientation": {"pitch_deg": 45.0, "roll_deg": 0.0, "heading_deg": 90.0},
+                    "sensors": {"accel": {"status": "LIVE"}},
+                },
+                "STOPPED",
+            ),
+            (
+                {
+                    "ts": now - 1.0,
+                    "daemon_status": "RUNNING",
+                    "orientation": {"pitch_deg": 1.0, "roll_deg": 0.0, "heading_deg": 90.0},
+                    "sensors": {"accel": {"status": "STANDBY_BRIDGE_STALE"}},
+                },
+                "STANDBY_BRIDGE_STALE",
+            ),
+        ):
+            runtime.write_json_atomic(state_file, payload)
+            imu = rrm.read_sensor_orientation_adapter(
+                state_file=state_file,
+                jsonl_file=jsonl_file,
+                baseline_orientation={"pitch_deg": 1.0, "roll_deg": 0.0, "heading_deg": 90.0},
+                now=now,
+                max_age_s=30.0,
+            )
+            self.assertEqual(imu["status"], "STANDBY", expected_reason)
+            self.assertEqual(imu["reason"], expected_reason, expected_reason)
+            self.assertIsNone(imu["stationary"], expected_reason)
+            self.assertIsNone(imu["tilt_delta_deg"], expected_reason)
+            self.assertIsNone(imu["orientation"], expected_reason)
+            self.assertEqual(imu["confidence_boost"], 0.0, expected_reason)
+
+    def test_sensor_fusion_jsonl_filtering_and_mag_heading_gating(self) -> None:
+        now = 1_750_030_300.0
+        jsonl_file = os.path.join(self.tmpdir, "degraded_sensor_fusion.jsonl")
+
+        # Only degraded/non-live or non-fusion_tick records -> STANDBY
+        with open(jsonl_file, "w", encoding="utf-8") as fh:
+            fh.write(
+                json.dumps(
+                    {
+                        "ts": now - 8.0,
+                        "type": "daemon_shutdown",
+                        "pitch_deg": 1.0,
+                        "roll_deg": 0.0,
+                        "heading_deg": 90.0,
+                        "status": {"accel": "LIVE", "mag": "LIVE"},
+                    }
+                )
+                + "\n"
+            )
+            fh.write(
+                json.dumps(
+                    {
+                        "ts": now - 6.0,
+                        "type": "fusion_tick",
+                        "status": "STANDBY",
+                        "pitch_deg": 1.0,
+                        "roll_deg": 0.0,
+                    }
+                )
+                + "\n"
+            )
+            fh.write(
+                json.dumps(
+                    {
+                        "ts": now - 4.0,
+                        "type": "fusion_tick",
+                        "state": "STOPPED",
+                        "pitch_deg": 1.0,
+                        "roll_deg": 0.0,
+                    }
+                )
+                + "\n"
+            )
+            fh.write(
+                json.dumps(
+                    {
+                        "ts": now - 2.0,
+                        "type": "fusion_tick",
+                        "pitch_deg": 1.0,
+                        "roll_deg": 0.0,
+                        "heading_deg": 90.0,
+                        "status": {"accel": "STANDBY_BRIDGE_STALE", "mag": "LIVE"},
+                    }
+                )
+                + "\n"
+            )
+
+        imu_degraded = rrm.read_sensor_orientation_adapter(
+            state_file=None,
+            jsonl_file=jsonl_file,
+            now=now,
+            max_age_s=30.0,
+        )
+        self.assertEqual(imu_degraded["status"], "STANDBY")
+        self.assertEqual(imu_degraded["confidence_boost"], 0.0)
+        self.assertIsNone(imu_degraded["orientation"])
+
+        # Add LIVE accel ticks with degraded mag -> LIVE stationary, heading_deg ignored
+        with open(jsonl_file, "a", encoding="utf-8") as fh:
+            fh.write(
+                json.dumps(
+                    {
+                        "ts": now - 3.0,
+                        "type": "fusion_tick",
+                        "pitch_deg": 1.0,
+                        "roll_deg": 0.0,
+                        "heading_deg": 10.0,
+                        "gravity_mps2": 9.81,
+                        "status": {"accel": "LIVE", "mag": "STANDBY_NO_DATA"},
+                    }
+                )
+                + "\n"
+            )
+            fh.write(
+                json.dumps(
+                    {
+                        "ts": now - 1.0,
+                        "type": "fusion_tick",
+                        "pitch_deg": 1.1,
+                        "roll_deg": 0.0,
+                        "heading_deg": 190.0,
+                        "gravity_mps2": 9.81,
+                        "status": {"accel": "LIVE", "mag": "STANDBY_BRIDGE_STALE"},
+                    }
+                )
+                + "\n"
+            )
+
+        imu_live_no_mag = rrm.read_sensor_orientation_adapter(
+            state_file=None,
+            jsonl_file=jsonl_file,
+            baseline_orientation={"pitch_deg": 1.0, "roll_deg": 0.0, "heading_deg": 90.0},
+            now=now,
+            max_age_s=30.0,
+        )
+        self.assertEqual(imu_live_no_mag["status"], "LIVE")
+        self.assertTrue(imu_live_no_mag["stationary"])
+        self.assertEqual(imu_live_no_mag["reason"], "STATIONARY_CONFIRMED")
+        self.assertIsNone(imu_live_no_mag["orientation"]["heading_deg"])
+        self.assertLessEqual(imu_live_no_mag["tilt_delta_deg"], 0.2)
+
+    def test_occupancy_inference_and_calibration_under_stopped_or_standby_sensor_probe(self) -> None:
+        now = 1_750_030_400.0
+        state_file = os.path.join(self.tmpdir, "sensor_state.json")
+        obs = [
+            _make_obs(
+                now - 6.0 + i * 2.0,
+                [
+                    {"bssid": "ap:01", "freq_mhz": 5180, "rssi_dbm": -50.0 - i * 2.5, "short_var": 5.0, "z_score": -3.0},
+                    {"bssid": "ap:02", "freq_mhz": 5240, "rssi_dbm": -52.0 - i * 2.5, "short_var": 5.0, "z_score": -3.0},
+                ],
+            )
+            for i in range(4)
+        ]
+        snap_wifi_only = rrm.infer_room_occupancy(obs, now=now)
+        self.assertEqual(snap_wifi_only["status"], "LIVE")
+
+        # 1. Standby IMU with stationary cached angles must NOT add +0.08 boost
+        runtime.write_json_atomic(
+            state_file,
+            {
+                "ts": now - 1.0,
+                "daemon_status": "RUNNING",
+                "orientation": {"pitch_deg": 1.0, "roll_deg": 0.0, "heading_deg": 90.0, "gravity_mps2": 9.81},
+                "sensors": {"accel": {"status": "STANDBY_BRIDGE_STALE"}},
+            },
+        )
+        imu_standby = rrm.read_sensor_orientation_adapter(
+            state_file=state_file,
+            jsonl_file=None,
+            baseline_orientation={"pitch_deg": 1.0, "roll_deg": 0.0, "heading_deg": 90.0},
+            now=now,
+        )
+        self.assertEqual(imu_standby["status"], "STANDBY")
+        self.assertEqual(imu_standby["confidence_boost"], 0.0)
+        snap_standby = rrm.infer_room_occupancy(obs, sensor_adapter=imu_standby, now=now)
+        self.assertEqual(snap_standby["status"], "LIVE")
+        self.assertEqual(snap_standby["confidence"], snap_wifi_only["confidence"])
+
+        # 2. Stopped IMU with shifted cached angles must NOT trigger DEVICE_ORIENTATION_SHIFTED
+        runtime.write_json_atomic(
+            state_file,
+            {
+                "ts": now - 1.0,
+                "daemon_status": "STOPPED",
+                "orientation": {"pitch_deg": 45.0, "roll_deg": 0.0, "heading_deg": 90.0, "gravity_mps2": 9.81},
+                "sensors": {"accel": {"status": "LIVE"}},
+            },
+        )
+        imu_stopped = rrm.read_sensor_orientation_adapter(
+            state_file=state_file,
+            jsonl_file=None,
+            baseline_orientation={"pitch_deg": 1.0, "roll_deg": 0.0, "heading_deg": 90.0},
+            now=now,
+        )
+        self.assertEqual(imu_stopped["status"], "STANDBY")
+        self.assertEqual(imu_stopped["reason"], "STOPPED")
+        snap_stopped = rrm.infer_room_occupancy(obs, sensor_adapter=imu_stopped, now=now)
+        self.assertEqual(snap_stopped["status"], "LIVE")
+        self.assertNotEqual(snap_stopped["reason"], "DEVICE_ORIENTATION_SHIFTED")
+        self.assertEqual(snap_stopped["confidence"], snap_wifi_only["confidence"])
+
+        # 3. Calibration with standby IMU omits non-live reference_orientation
+        cal = rrm.calibrate_room_baseline(obs, sensor_adapter=imu_standby, min_samples=3, now=now)
+        self.assertEqual(cal["status"], "CALIBRATED")
+        self.assertIsNone(cal["reference_orientation"])
 
 
 if __name__ == "__main__":
