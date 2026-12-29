@@ -173,6 +173,7 @@ def inspect_dev_bus_usb(
     try:
         bus_dirs = sorted(p for p in root.iterdir() if p.is_dir() and p.name.isdigit())
     except OSError as exc:
+        result["accessible"] = False
         result["errors"].append(f"failed to list {root}: {exc}")
         return result
 
