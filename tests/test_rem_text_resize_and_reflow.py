@@ -419,6 +419,100 @@ class TestRemTypographyStaticAudit(unittest.TestCase):
         self.assertIn('class="oc-n"', render_roster_src)
         self.assertNotIn('class="op-cn"', render_roster_src)
 
+    def test_forensics_export_header_wrapping_rules(self):
+        css = self._read_index_style()
+
+        base_h2 = re.search(r"(?:^|\n)\.h2\{([^}]*)\}", css)
+        self.assertIsNotNone(base_h2, "Expected base .h2 CSS rule in deck/index.html")
+        self.assertIn("display:flex", base_h2.group(1))
+
+        export_h2 = re.search(r"(?:^|\n)#exportsList \.card \.h2\{([^}]*)\}", css)
+        self.assertIsNotNone(export_h2, "Expected #exportsList .card .h2 CSS rule in deck/index.html")
+        body = export_h2.group(1)
+        for prop in (
+            "display:block",
+            "min-width:0",
+            "max-width:100%",
+            "white-space:normal",
+            "line-height:1.35",
+            "overflow-wrap:break-word",
+            "word-wrap:break-word",
+            "word-break:break-word",
+        ):
+            self.assertIn(prop, body, f"Missing {prop} in #exportsList .card .h2: {body}")
+
+        # Chrome 56-safe properties only: no overflow-wrap:anywhere, gap, grid, inset, aspect-ratio, or min/max/clamp()
+        self.assertNotIn("overflow-wrap:anywhere", body, f"Found overflow-wrap:anywhere in #exportsList .card .h2: {body}")
+        self.assertIsNone(re.search(r"(?:^|;)\s*(?:row-|column-)?gap\s*:", body), f"Found CSS gap in #exportsList .card .h2: {body}")
+        self.assertIsNone(re.search(r"display\s*:\s*(?:inline-)?grid\b", body), f"Found CSS grid in #exportsList .card .h2: {body}")
+        self.assertIsNone(re.search(r"(?:^|;)\s*inset\s*:", body), f"Found CSS inset in #exportsList .card .h2: {body}")
+        self.assertIsNone(re.search(r"(?:^|;)\s*aspect-ratio\s*:", body), f"Found aspect-ratio in #exportsList .card .h2: {body}")
+        self.assertIsNone(re.search(r"\b(?:min|max|clamp)\s*\(", body), f"Found min/max/clamp() in #exportsList .card .h2: {body}")
+
+    def test_amap_sheet_slider_flex_wrapping_rules(self):
+        css = self._read_amap_style()
+
+        bar_rule = re.search(r"\.amap \.bar\{([^}]*)\}", css, re.DOTALL)
+        cap_rule = re.search(r"\.amap \.bar \.cap\{([^}]*)\}", css, re.DOTALL)
+        pct_rule = re.search(r"\.amap \.bar \.pct\{([^}]*)\}", css, re.DOTALL)
+        self.assertIsNotNone(bar_rule, "Expected .amap .bar CSS rule in deck/amap_es56.js")
+        self.assertIsNotNone(cap_rule, "Expected .amap .bar .cap CSS rule in deck/amap_es56.js")
+        self.assertIsNotNone(pct_rule, "Expected .amap .bar .pct CSS rule in deck/amap_es56.js")
+
+        bar_body = bar_rule.group(1)
+        cap_body = cap_rule.group(1)
+        pct_body = pct_rule.group(1)
+
+        for prop in (
+            "position:relative",
+            "display:flex",
+            "flex-wrap:wrap",
+            "align-items:center",
+            "justify-content:space-between",
+            "box-sizing:border-box",
+            "padding:8px 14px",
+            "min-height:62px",
+            "height:auto",
+            "overflow:hidden",
+            "touch-action:none",
+        ):
+            self.assertIn(prop, bar_body, f"Missing {prop} in .amap .bar: {bar_body}")
+
+        for prop in (
+            "position:relative",
+            "flex:0 1 auto",
+            "min-width:0",
+            "max-width:100%",
+            "margin:2px 8px 2px 0",
+            "white-space:normal",
+            "word-wrap:break-word",
+            "overflow-wrap:break-word",
+            "z-index:2",
+            "pointer-events:none",
+            "background:#05070B",
+        ):
+            self.assertIn(prop, cap_body, f"Missing {prop} in .amap .bar .cap: {cap_body}")
+        self.assertNotIn("position:absolute", cap_body)
+
+        for prop in (
+            "position:relative",
+            "flex:0 0 auto",
+            "margin:2px 0 2px auto",
+            "white-space:nowrap",
+            "z-index:2",
+            "pointer-events:none",
+            "background:#05070B",
+        ):
+            self.assertIn(prop, pct_body, f"Missing {prop} in .amap .bar .pct: {pct_body}")
+        self.assertNotIn("position:absolute", pct_body)
+
+        # Chrome 56-safe properties only: no gap, grid, inset, or min/max/clamp()
+        for name, body in ((".amap .bar", bar_body), (".amap .bar .cap", cap_body), (".amap .bar .pct", pct_body)):
+            self.assertIsNone(re.search(r"(?<![a-zA-Z-])gap\s*:", body), f"Found CSS gap in {name}: {body}")
+            self.assertIsNone(re.search(r"display\s*:\s*(?:inline-)?grid\b", body), f"Found CSS grid in {name}: {body}")
+            self.assertIsNone(re.search(r"\binset\s*:", body), f"Found CSS inset in {name}: {body}")
+            self.assertIsNone(re.search(r"\b(?:min|max|clamp)\s*\(", body), f"Found min/max/clamp() in {name}: {body}")
+
 
 @unittest.skipUnless(sync_playwright is not None, "playwright is not installed")
 class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
@@ -1033,6 +1127,7 @@ class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
                                 tab: check('#tabs .tab'),
                                 scopeHead: check('#scopeHead'),
                                 scopeMeta: check('#scopeMeta'),
+                                scopeKey: check('#scopeHead .sc-key'),
                                 panHd: check('.pan-hd'),
                                 foot: check('#foot'),
                                 opDock: {
@@ -1075,6 +1170,8 @@ class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
                     self.assertLessEqual(m["scopeHead"]["right"], m["main"]["right"] + 1.0, f"#scopeHead extended past #main at {vw}x{vh} @ 200%: {m['scopeHead']}")
                     self.assertLessEqual(m["scopeMeta"]["scrollW"], m["scopeMeta"]["clientW"] + 1.0, f"#scopeMeta horizontal overflow at {vw}x{vh} @ 200%: {m['scopeMeta']}")
                     self.assertLessEqual(m["scopeMeta"]["right"], m["scopeHead"]["right"] + 1.0, f"#scopeMeta extended past #scopeHead at {vw}x{vh} @ 200%: {m['scopeMeta']}")
+                    self.assertLessEqual(m["scopeKey"]["scrollW"], m["scopeKey"]["clientW"] + 1.0, f".sc-key horizontal overflow at {vw}x{vh} @ 200%: {m['scopeKey']}")
+                    self.assertLessEqual(m["scopeKey"]["right"], m["scopeHead"]["right"] + 1.0, f".sc-key extended past #scopeHead at {vw}x{vh} @ 200%: {m['scopeKey']}")
                     self.assertLessEqual(m["foot"]["scrollH"], m["foot"]["clientH"] + 2, f"#foot clipped: {m['foot']}")
 
                     op = m["opDock"]
@@ -1107,6 +1204,60 @@ class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
                     )
                     self.assertLessEqual(op["canvasOverflowRightPx"], 1.0, f"#opCanvas overflowed #opStage right at {vw}x{vh} @ 200%: {op}")
                     self.assertLessEqual(op["canvasOverflowBottomPx"], 1.0, f"#opCanvas overflowed #opStage bottom at {vw}x{vh} @ 200%: {op}")
+                finally:
+                    ctx.close()
+
+        for vw, vh in ((320, 568), (360, 640)):
+            with self.subTest(app="deck-narrow-scope-key", viewport=f"{vw}x{vh}"):
+                ctx, page = self._open_deck(vw, vh)
+                try:
+                    page.evaluate("() => { document.documentElement.style.fontSize = '32px'; }")
+                    page.wait_for_timeout(120)
+                    m = page.evaluate(
+                        """() => {
+                            const rect = (el) => {
+                                const r = el.getBoundingClientRect();
+                                return {
+                                    top: r.top,
+                                    bottom: r.bottom,
+                                    left: r.left,
+                                    right: r.right,
+                                    w: r.width,
+                                    h: r.height,
+                                    scrollW: el.scrollWidth,
+                                    clientW: el.clientWidth,
+                                    scrollH: el.scrollHeight,
+                                    clientH: el.clientHeight,
+                                };
+                            };
+                            const hud = document.getElementById('v-hud');
+                            const head = document.getElementById('scopeHead');
+                            const key = head.querySelector('.sc-key');
+                            const items = Array.prototype.slice.call(key.querySelectorAll('.sc-key-item')).map(rect);
+                            const headCs = getComputedStyle(head);
+                            const headInnerRight = head.getBoundingClientRect().right - parseFloat(headCs.borderRightWidth);
+                            return {
+                                hud: rect(hud),
+                                head: rect(head),
+                                headInnerRight,
+                                key: rect(key),
+                                keyFlexWrap: getComputedStyle(key).flexWrap,
+                                items,
+                            };
+                        }"""
+                    )
+                    self.assertEqual(m["keyFlexWrap"], "wrap", f".sc-key should wrap at {vw}x{vh} @ 200%: {m}")
+                    self.assertEqual(len(m["items"]), 2, f"Expected 2 .sc-key-item entries at {vw}x{vh} @ 200%: {m}")
+                    self.assertLessEqual(m["hud"]["scrollW"], m["hud"]["clientW"] + 1.0, f"#v-hud horizontal overflow at {vw}x{vh} @ 200%: {m['hud']}")
+                    self.assertLessEqual(m["head"]["scrollW"], m["head"]["clientW"] + 1.0, f"#scopeHead horizontal overflow at {vw}x{vh} @ 200%: {m['head']}")
+                    self.assertLessEqual(m["head"]["scrollH"], m["head"]["clientH"] + 2.0, f"#scopeHead clipped at {vw}x{vh} @ 200%: {m['head']}")
+                    self.assertLessEqual(m["key"]["scrollW"], m["key"]["clientW"] + 1.0, f".sc-key horizontal overflow at {vw}x{vh} @ 200%: {m['key']}")
+                    self.assertLessEqual(m["key"]["right"], m["headInnerRight"] + 1.0, f".sc-key extended past #scopeHead at {vw}x{vh} @ 200%: {m}")
+                    first_item, second_item = m["items"]
+                    self.assertLessEqual(first_item["right"], m["headInnerRight"] + 1.0, f"First .sc-key-item extended past #scopeHead at {vw}x{vh} @ 200%: {m}")
+                    self.assertLessEqual(second_item["right"], m["headInnerRight"] + 1.0, f"Second .sc-key-item extended past #scopeHead at {vw}x{vh} @ 200%: {m}")
+                    self.assertGreaterEqual(second_item["top"], first_item["bottom"] - 1.0, f"Second .sc-key-item did not wrap to next line at {vw}x{vh} @ 200%: {m}")
+                    self.assertAlmostEqual(second_item["left"], first_item["left"], delta=1.0, msg=f"Wrapped .sc-key-item not flush left at {vw}x{vh} @ 200%: {m}")
                 finally:
                     ctx.close()
 
@@ -2651,6 +2802,303 @@ class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
                     self.assertEqual(dyn["shortText"], "0/1")
                     self.assertIsNone(dyn["shortTL"], f"Expected Closet short .roomstat to clear textLength: {dyn}")
                     self.assertIsNone(dyn["shortLA"], f"Expected Closet short .roomstat to clear lengthAdjust: {dyn}")
+            finally:
+                ctx.close()
+
+    def test_forensics_export_headers_wrap_without_horizontal_overflow(self):
+        exports_payload = {
+            "exports": [
+                {
+                    "dir": "2026-12-28_00-00-00_utc_nightly_rf_bundle",
+                    "tables": {
+                        "cells": [142, 4096],
+                        "phy": [980, 16384],
+                        "mib": [54, 2048],
+                        "paging": [12, 512],
+                        "events": [310, 8192],
+                        "wifi": [425, 12288],
+                        "gnss": [0, 0],
+                    },
+                },
+                {
+                    "dir": "20261228_000000",
+                    "tables": {
+                        "cells": [142, 4096],
+                        "phy": [980, 16384],
+                        "wifi": [425, 12288],
+                    },
+                },
+            ],
+            "returned": 2,
+            "total": 2,
+        }
+
+        for vw, vh in ((320, 568), (360, 640)):
+            ctx, page = self._open_deck(vw, vh)
+            try:
+                page.route(
+                    "**/api/exports*",
+                    lambda route: route.fulfill(
+                        status=200,
+                        content_type="application/json",
+                        body=json.dumps(exports_payload),
+                    ),
+                )
+                page.evaluate(
+                    """() => {
+                        var tab = document.querySelector('#tabs .tab[data-v="fx"]');
+                        if (tab) tab.click();
+                    }"""
+                )
+                page.wait_for_function(
+                    "() => document.querySelectorAll('#exportsList .card').length === 2",
+                    timeout=5000,
+                )
+
+                for root_px in ("16px", "32px"):
+                    with self.subTest(viewport=f"{vw}x{vh}", root_font_size=root_px):
+                        page.evaluate("(sz) => { document.documentElement.style.fontSize = sz; }", root_px)
+                        page.wait_for_timeout(80)
+
+                        m = page.evaluate(
+                            """() => {
+                                var vfx = document.getElementById('v-fx');
+                                var list = document.getElementById('exportsList');
+                                var outerH2 = list && list.parentElement ? list.parentElement.querySelector(':scope > .h2') : null;
+                                var cards = Array.from(list.querySelectorAll('.card')).map(function(card) {
+                                    var h2 = card.querySelector('.h2');
+                                    var cr = card.getBoundingClientRect();
+                                    var hr = h2.getBoundingClientRect();
+                                    var hcs = getComputedStyle(h2);
+                                    var btns = Array.from(card.querySelectorAll('.btn.sm')).map(function(btn) {
+                                        var br = btn.getBoundingClientRect();
+                                        return {
+                                            text: btn.textContent.trim(),
+                                            left: br.left,
+                                            right: br.right,
+                                            clientW: btn.clientWidth,
+                                            scrollW: btn.scrollWidth
+                                        };
+                                    });
+                                    return {
+                                        slug: h2.textContent.trim(),
+                                        cardLeft: cr.left,
+                                        cardRight: cr.right,
+                                        cardClientW: card.clientWidth,
+                                        cardScrollW: card.scrollWidth,
+                                        h2Left: hr.left,
+                                        h2Right: hr.right,
+                                        h2Height: hr.height,
+                                        h2ClientW: h2.clientWidth,
+                                        h2ScrollW: h2.scrollWidth,
+                                        h2Display: hcs.display,
+                                        h2LineHeight: parseFloat(hcs.lineHeight),
+                                        btns: btns
+                                    };
+                                });
+                                return {
+                                    vw: window.innerWidth,
+                                    docScrollW: document.documentElement.scrollWidth,
+                                    vfxClientW: vfx.clientWidth,
+                                    vfxScrollW: vfx.scrollWidth,
+                                    listClientW: list.clientWidth,
+                                    listScrollW: list.scrollWidth,
+                                    outerH2Display: outerH2 ? getComputedStyle(outerH2).display : '',
+                                    cards: cards
+                                };
+                            }"""
+                        )
+
+                        self.assertLessEqual(
+                            m["docScrollW"],
+                            vw + 0.5,
+                            f"Document overflowed at {vw}x{vh} @ {root_px}: {m}",
+                        )
+                        self.assertLessEqual(
+                            m["vfxScrollW"],
+                            m["vfxClientW"],
+                            f"#v-fx overflowed horizontally at {vw}x{vh} @ {root_px}: {m}",
+                        )
+                        self.assertLessEqual(
+                            m["listScrollW"],
+                            m["listClientW"],
+                            f"#exportsList overflowed horizontally at {vw}x{vh} @ {root_px}: {m}",
+                        )
+                        self.assertEqual(
+                            m["outerH2Display"],
+                            "flex",
+                            f"Outer EXPORT BUNDLES .h2 should remain display:flex at {vw}x{vh} @ {root_px}: {m}",
+                        )
+                        self.assertEqual(len(m["cards"]), 2)
+
+                        for card in m["cards"]:
+                            self.assertEqual(
+                                card["h2Display"],
+                                "block",
+                                f"Export card .h2 should use display:block for {card['slug']}: {card}",
+                            )
+                            self.assertLessEqual(
+                                card["h2ScrollW"],
+                                card["h2ClientW"],
+                                f".h2 overflowed horizontally for {card['slug']} at {vw}x{vh} @ {root_px}: {card}",
+                            )
+                            self.assertLessEqual(
+                                card["cardScrollW"],
+                                card["cardClientW"],
+                                f".card overflowed horizontally for {card['slug']} at {vw}x{vh} @ {root_px}: {card}",
+                            )
+                            self.assertLessEqual(
+                                card["h2Right"],
+                                card["cardRight"] + 0.5,
+                                f".h2 right edge exceeded .card for {card['slug']} at {vw}x{vh} @ {root_px}: {card}",
+                            )
+                            for btn in card["btns"]:
+                                self.assertLessEqual(
+                                    btn["right"],
+                                    card["cardRight"] + 0.5,
+                                    f"CSV button overflowed .card for {card['slug']} at {vw}x{vh} @ {root_px}: {btn}",
+                                )
+
+                        long_card, short_card = m["cards"]
+                        self.assertEqual(long_card["slug"], "2026-12-28_00-00-00_utc_nightly_rf_bundle")
+                        self.assertEqual(short_card["slug"], "20261228_000000")
+                        if root_px == "32px":
+                            self.assertGreater(
+                                long_card["h2Height"],
+                                long_card["h2LineHeight"] * 1.5,
+                                f"Expected long export slug to wrap onto multiple lines at {vw}x{vh} @ 32px: {long_card}",
+                            )
+                            self.assertLess(
+                                short_card["h2Height"],
+                                short_card["h2LineHeight"] * 1.5,
+                                f"Expected short timestamp slug to remain on one line at {vw}x{vh} @ 32px: {short_card}",
+                            )
+            finally:
+                ctx.close()
+
+    def test_amap_sheet_sliders_zero_overlap_and_clipping_at_100_and_200pct(self):
+        viewports = ((320, 568), (360, 640), (600, 960), (960, 600))
+        tol = 1.0
+        for vw, vh in viewports:
+            ctx, page = self._open_map(vw, vh)
+            try:
+                page.evaluate(
+                    """() => {
+                        var st = document.createElement('style');
+                        st.textContent = '.amap, .amap * { transition: none !important; }';
+                        document.head.appendChild(st);
+                        var core = window.amap.core;
+                        var ent = core.states['light.living_room_lr1'];
+                        if (ent && ent.attributes) {
+                            ent.attributes.brightness = 255;
+                            ent.attributes.supported_color_modes = ['color_temp', 'hs'];
+                            ent.attributes.color_temp_kelvin = 6500;
+                            ent.attributes.hs_color = [240, 100];
+                        }
+                    }"""
+                )
+                for root_px in ("16px", "32px"):
+                    with self.subTest(viewport=f"{vw}x{vh}", root_font_size=root_px):
+                        page.evaluate("(sz) => { document.documentElement.style.fontSize = sz; }", root_px)
+                        page.wait_for_timeout(60)
+
+                        # 1. Light sheet: #barB, #barK, #barH, #barS
+                        page.evaluate("() => window.amap.core.openLightSheet('light.living_room_lr1')")
+                        for sel in ("#barB", "#barK", "#barH", "#barS"):
+                            page.wait_for_selector(f"#sheet.show {sel}", timeout=5000)
+
+                        light_metrics = page.evaluate(
+                            """() => ['#barB', '#barK', '#barH', '#barS'].map(sel => {
+                                var bar = document.querySelector(sel);
+                                var cap = bar.querySelector('.cap');
+                                var pct = bar.querySelector('.pct');
+                                var br = bar.getBoundingClientRect();
+                                var cr = cap.getBoundingClientRect();
+                                var pr = pct.getBoundingClientRect();
+                                var overlapW = Math.max(0, Math.min(cr.right, pr.right) - Math.max(cr.left, pr.left));
+                                var overlapH = Math.max(0, Math.min(cr.bottom, pr.bottom) - Math.max(cr.top, pr.top));
+                                return {
+                                    sel: sel,
+                                    barW: br.width,
+                                    barH: br.height,
+                                    overlapW: overlapW,
+                                    overlapH: overlapH,
+                                    capInside: cr.left >= br.left - 1 && cr.right <= br.right + 1 && cr.top >= br.top - 1 && cr.bottom <= br.bottom + 1,
+                                    pctInside: pr.left >= br.left - 1 && pr.right <= br.right + 1 && pr.top >= br.top - 1 && pr.bottom <= br.bottom + 1,
+                                    capScrollOk: cap.scrollWidth <= cap.clientWidth + 1,
+                                    pctScrollOk: pct.scrollWidth <= pct.clientWidth + 1,
+                                    capPos: getComputedStyle(cap).position,
+                                    pctPos: getComputedStyle(pct).position,
+                                    capZ: parseInt(getComputedStyle(cap).zIndex || '0', 10),
+                                    pctZ: parseInt(getComputedStyle(pct).zIndex || '0', 10)
+                                };
+                            })"""
+                        )
+                        for m in light_metrics:
+                            self.assertTrue(
+                                m["overlapW"] <= 0.5 or m["overlapH"] <= 0.5,
+                                f"Label overlap on {m['sel']} at {vw}x{vh} @ {root_px}: {m}",
+                            )
+                            self.assertTrue(m["capInside"], f".cap clipped on {m['sel']} at {vw}x{vh} @ {root_px}: {m}")
+                            self.assertTrue(m["pctInside"], f".pct clipped on {m['sel']} at {vw}x{vh} @ {root_px}: {m}")
+                            self.assertTrue(m["capScrollOk"], f".cap text overflow on {m['sel']} at {vw}x{vh} @ {root_px}: {m}")
+                            self.assertTrue(m["pctScrollOk"], f".pct text overflow on {m['sel']} at {vw}x{vh} @ {root_px}: {m}")
+                            self.assertEqual(m["capPos"], "relative")
+                            self.assertEqual(m["pctPos"], "relative")
+                            self.assertEqual(m["capZ"], 2)
+                            self.assertEqual(m["pctZ"], 2)
+                            self.assertGreaterEqual(m["barH"], 44.0)
+
+                        # Verify Close button remains reachable via vertical scroll inside #sheet
+                        close_ok = page.evaluate(
+                            """() => {
+                                var sheet = document.getElementById('sheet');
+                                var btn = sheet.querySelector('button[data-act="close"]');
+                                btn.scrollIntoView({ block: 'nearest' });
+                                var sr = sheet.getBoundingClientRect();
+                                var br = btn.getBoundingClientRect();
+                                return br.top >= sr.top - 1 && br.bottom <= sr.bottom + 1;
+                            }"""
+                        )
+                        self.assertTrue(close_ok, f"Close button unreachable at {vw}x{vh} @ {root_px}")
+
+                        # 2. Room sheet: #barR
+                        page.evaluate("() => window.amap.core.openRoomSheet(window.amap.core.L.rooms[0].id)")
+                        page.wait_for_selector("#sheet.show #barR", timeout=5000)
+
+                        rm = page.evaluate(
+                            """() => {
+                                var bar = document.querySelector('#barR');
+                                var cap = bar.querySelector('.cap');
+                                var pct = bar.querySelector('.pct');
+                                var br = bar.getBoundingClientRect();
+                                var cr = cap.getBoundingClientRect();
+                                var pr = pct.getBoundingClientRect();
+                                var overlapW = Math.max(0, Math.min(cr.right, pr.right) - Math.max(cr.left, pr.left));
+                                var overlapH = Math.max(0, Math.min(cr.bottom, pr.bottom) - Math.max(cr.top, pr.top));
+                                return {
+                                    barW: br.width,
+                                    barH: br.height,
+                                    overlapW: overlapW,
+                                    overlapH: overlapH,
+                                    capInside: cr.left >= br.left - 1 && cr.right <= br.right + 1 && cr.top >= br.top - 1 && cr.bottom <= br.bottom + 1,
+                                    pctInside: pr.left >= br.left - 1 && pr.right <= br.right + 1 && pr.top >= br.top - 1 && pr.bottom <= br.bottom + 1,
+                                    capScrollOk: cap.scrollWidth <= cap.clientWidth + 1,
+                                    pctScrollOk: pct.scrollWidth <= pct.clientWidth + 1,
+                                    sheetRight: document.getElementById('sheet').getBoundingClientRect().right,
+                                    vw: window.innerWidth
+                                };
+                            }"""
+                        )
+                        self.assertTrue(
+                            rm["overlapW"] <= 0.5 or rm["overlapH"] <= 0.5,
+                            f"Label overlap on #barR at {vw}x{vh} @ {root_px}: {rm}",
+                        )
+                        self.assertTrue(rm["capInside"], f".cap clipped on #barR at {vw}x{vh} @ {root_px}: {rm}")
+                        self.assertTrue(rm["pctInside"], f".pct clipped on #barR at {vw}x{vh} @ {root_px}: {rm}")
+                        self.assertTrue(rm["capScrollOk"], f".cap text overflow on #barR at {vw}x{vh} @ {root_px}: {rm}")
+                        self.assertTrue(rm["pctScrollOk"], f".pct text overflow on #barR at {vw}x{vh} @ {root_px}: {rm}")
+                        self.assertLessEqual(rm["sheetRight"], rm["vw"] + tol)
             finally:
                 ctx.close()
 
