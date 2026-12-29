@@ -2,6 +2,7 @@
 """Unit and integration tests for the isolated lab 9-DOF + barometer probe."""
 from __future__ import annotations
 
+import argparse
 import contextlib
 import errno
 import io
@@ -43,6 +44,7 @@ from deck.lab.sensor_probe import (  # noqa: E402
 from deck.lab.sensor_probe.discovery import (  # noqa: E402
     SensorActivator,
     SensorBridgeBackend,
+    _read_float,
     classify_sensor_name,
     probe_hardware,
     read_iio_sample,
@@ -70,6 +72,7 @@ from deck.lab.sensor_probe.fusion import (  # noqa: E402
 )
 from deck.lab.sensor_probe.fusion_daemon import (  # noqa: E402
     LabFusionDaemon,
+    _parse_scale_overrides,
     build_arg_parser,
     main as fusion_daemon_main,
 )
@@ -85,7 +88,24 @@ from deck.lab.sensor_probe.io_utils import (  # noqa: E402
     atomic_write_json,
     is_lock_held,
 )
-from deck.lab.sensor_probe.probe import format_inventory_table, run_probe  # noqa: E402
+from deck.lab.sensor_probe.probe import (  # noqa: E402
+    build_arg_parser as build_probe_arg_parser,
+    format_inventory_table,
+    main as probe_main,
+    run_probe,
+)
+from deck.lab.validation import (  # noqa: E402
+    argparse_bounded_float,
+    argparse_finite_float,
+    argparse_non_negative_float,
+    argparse_positive_float,
+    parse_finite_float,
+    require_bounded_float,
+    require_finite_float,
+    require_int,
+    require_non_negative_float,
+    require_positive_float,
+)
 from deck.lab.sensor_probe.verify import (  # noqa: E402
     build_arg_parser as build_verify_arg_parser,
     load_jsonl,
@@ -2167,6 +2187,8 @@ class TestAndroidSensorBridge(unittest.TestCase):
             manifest = fh.read()
         self.assertIn('package="com.local.sensorbridge"', manifest)
         self.assertIn('android:name=".SensorBridgeService"', manifest)
+        self.assertIn('android:exported="false"', manifest)
+        self.assertNotIn('android:exported="true"', manifest)
         self.assertIn('android:label="@string/app_name"', manifest)
         self.assertNotIn("android.permission.INTERNET", manifest)
 
@@ -2204,7 +2226,7 @@ class TestAndroidSensorBridge(unittest.TestCase):
         self.assertEqual(sh_check.returncode, 0, sh_check.stderr)
 
         # Verify Java hardening requirements:
-        # 1) setReadable(true, false) before renameTo
+        # 1) unique temporary file + owner-only 0600 permissions before renameTo, startup temp cleanup
         # 2) no 20 Hz fsync (getFD().sync())
         # 3) rate-limited Log.w on IOException
         # 4) monotonic event.timestamp anchored via SystemClock.elapsedRealtimeNanos()
@@ -2214,11 +2236,16 @@ class TestAndroidSensorBridge(unittest.TestCase):
             java_src = fh.read()
         with open(anchor_java_path, "r", encoding="utf-8") as fh:
             anchor_java_src = fh.read()
-        self.assertIn("tmpFile.setReadable(true, false)", java_src)
+        self.assertNotIn("setReadable(true, false)", java_src)
+        self.assertNotIn("String TEMP_FILENAME", java_src)
+        self.assertNotIn("new File(dir, TEMP_FILENAME)", java_src)
+        self.assertIn("File.createTempFile(", java_src)
+        self.assertIn("Os.chmod(tmpFile.getPath(), 0600)", java_src)
         self.assertLess(
-            java_src.index("tmpFile.setReadable(true, false)"),
+            java_src.index("Os.chmod(tmpFile.getPath(), 0600)"),
             java_src.index("tmpFile.renameTo(targetFile)"),
         )
+        self.assertIn("cleanupStaleTempFiles()", java_src)
         self.assertNotIn("getFD().sync()", java_src)
         self.assertIn("android.util.Log", java_src)
         self.assertIn("Log.w(", java_src)
@@ -2697,7 +2724,7 @@ public final class EventTimeAnchorHarness {
         proc, calls = run_ctl(fresh_pkg, dst_dir, uid_entries=[(fresh_pkg, 10123, 10123)])
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertTrue(os.path.isdir(fresh_files))
-        self.assertEqual(os.stat(fresh_files).st_mode & 0o777, 0o755)
+        self.assertEqual(os.stat(fresh_files).st_mode & 0o777, 0o700)
         self.assertEqual(
             calls,
             [
@@ -2706,18 +2733,18 @@ public final class EventTimeAnchorHarness {
             ],
         )
 
-        # 5) Existing root-owned files/ -> repaired via chown -h before chmod 755 and bind-mount
+        # 5) Existing root-owned 0755 files/ -> repaired via chown -h before chmod 700 and bind-mount
         repair_pkg = os.path.join(self.tmpdir, "repair_pkg")
         repair_files = os.path.join(repair_pkg, "files")
         os.makedirs(repair_files, exist_ok=True)
-        os.chmod(repair_files, 0o700)
+        os.chmod(repair_files, 0o755)
         proc, calls = run_ctl(
             repair_pkg,
             dst_dir,
             uid_entries=[(repair_pkg, 10200, 10200), (repair_files, 0, 0)],
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertEqual(os.stat(repair_files).st_mode & 0o777, 0o755)
+        self.assertEqual(os.stat(repair_files).st_mode & 0o777, 0o700)
         self.assertEqual(
             calls,
             [
@@ -3329,6 +3356,646 @@ public final class EventTimeAnchorHarness {
         for stype in ("accel", "gyro", "mag", "baro"):
             self.assertEqual(snap_all_bad.sensors[stype].status, STATUS_STANDBY_BRIDGE_INVALID)
             self.assertIsNone(snap_all_bad.sensors[stype].values)
+
+
+class TestIioFloatValidationAndDaemonTeardown(unittest.TestCase):
+    """Regression tests for non-finite IIO floats, --scale validation, and daemon teardown."""
+
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.mkdtemp(prefix="test_sensor_probe_iio_nan_")
+        self.sys_root = os.path.join(self.tmpdir, "sys")
+        self.proc_root = os.path.join(self.tmpdir, "proc")
+        self.dev_root = os.path.join(self.tmpdir, "dev")
+        self.bridge_dir = os.path.join(self.tmpdir, "bridge")
+        os.makedirs(os.path.join(self.sys_root, "class", "sensors"), exist_ok=True)
+        os.makedirs(self.proc_root, exist_ok=True)
+        os.makedirs(self.dev_root, exist_ok=True)
+        _write_file(
+            os.path.join(self.proc_root, "mounts"),
+            f"proc /proc proc rw 0 0\nsysfs {self.sys_root} sysfs rw 0 0\n",
+        )
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def test_read_float_and_iio_discovery_reject_non_finite(self) -> None:
+        val_path = os.path.join(self.tmpdir, "val")
+        for bad in ("nan\n", "NaN\n", "inf\n", "-inf\n", "+Infinity\n", "not-a-float\n", ""):
+            _write_file(val_path, bad)
+            self.assertIsNone(_read_float(val_path), f"expected None for {bad!r}")
+
+        _write_file(val_path, "3.25 extra\n")
+        self.assertAlmostEqual(_read_float(val_path), 3.25)
+
+        # Non-finite scale and offset in sysfs IIO discovery fall back safely
+        accel_dir = os.path.join(self.sys_root, "bus", "iio", "devices", "iio:device0")
+        _write_file(os.path.join(accel_dir, "name"), "bmi160_accel\n")
+        _write_file(os.path.join(accel_dir, "in_accel_x_raw"), "0\n")
+        _write_file(os.path.join(accel_dir, "in_accel_y_raw"), "0\n")
+        _write_file(os.path.join(accel_dir, "in_accel_z_raw"), "9.81\n")
+        _write_file(os.path.join(accel_dir, "in_accel_scale"), "inf\n")
+        _write_file(os.path.join(accel_dir, "in_accel_offset"), "nan\n")
+
+        baro_dir = os.path.join(self.sys_root, "bus", "iio", "devices", "iio:device1")
+        _write_file(os.path.join(baro_dir, "name"), "bmp280\n")
+        _write_file(os.path.join(baro_dir, "in_pressure_raw"), "101.3\n")
+        _write_file(os.path.join(baro_dir, "in_pressure_scale"), "nan\n")
+        _write_file(os.path.join(baro_dir, "in_pressure_offset"), "-inf\n")
+
+        inv = probe_hardware(
+            sys_root=self.sys_root,
+            proc_root=self.proc_root,
+            dev_root=self.dev_root,
+            bridge_dir=self.bridge_dir,
+        )
+        self.assertEqual(inv.sensors["accel"].scale, 1.0)
+        self.assertEqual(inv.sensors["accel"].scale_source, "iio_default")
+        self.assertEqual(inv.sensors["accel"].offset, 0.0)
+        self.assertEqual(inv.sensors["baro"].scale, 10.0)
+        self.assertEqual(inv.sensors["baro"].scale_source, "iio_default")
+        self.assertEqual(inv.sensors["baro"].offset, 0.0)
+
+    def test_read_iio_sample_rejects_non_finite_and_overflow(self) -> None:
+        accel_dir = os.path.join(self.sys_root, "bus", "iio", "devices", "iio:device0")
+        _write_file(os.path.join(accel_dir, "name"), "bmi160_accel\n")
+        _write_file(os.path.join(accel_dir, "in_accel_x_raw"), "1.0\n")
+        _write_file(os.path.join(accel_dir, "in_accel_y_raw"), "2.0\n")
+        _write_file(os.path.join(accel_dir, "in_accel_z_raw"), "3.0\n")
+        _write_file(os.path.join(accel_dir, "in_accel_scale"), "10.0\n")
+
+        baro_in_dir = os.path.join(self.sys_root, "bus", "iio", "devices", "iio:device1")
+        _write_file(os.path.join(baro_in_dir, "name"), "bmp280\n")
+        _write_file(os.path.join(baro_in_dir, "in_pressure_input"), "101.3\n")
+
+        inv = probe_hardware(
+            sys_root=self.sys_root,
+            proc_root=self.proc_root,
+            dev_root=self.dev_root,
+            bridge_dir=self.bridge_dir,
+        )
+        accel_desc = inv.sensors["accel"]
+        baro_desc = inv.sensors["baro"]
+
+        for bad in ("nan\n", "inf\n", "-inf\n"):
+            _write_file(os.path.join(accel_dir, "in_accel_z_raw"), bad)
+            with self.assertRaises(OSError):
+                read_iio_sample(accel_desc)
+
+            _write_file(os.path.join(baro_in_dir, "in_pressure_input"), bad)
+            with self.assertRaises(OSError):
+                read_iio_sample(baro_desc)
+
+        # Overflow during scaling (finite raw * finite scale -> inf) must raise OSError
+        _write_file(os.path.join(accel_dir, "in_accel_z_raw"), "1e308\n")
+        with self.assertRaises(OSError):
+            read_iio_sample(accel_desc)
+
+        _write_file(os.path.join(baro_in_dir, "in_pressure_input"), "1e308\n")
+        with self.assertRaises(OSError):
+            read_iio_sample(baro_desc)
+
+        # Scalar raw_path overflow check
+        os.unlink(os.path.join(baro_in_dir, "in_pressure_input"))
+        _write_file(os.path.join(baro_in_dir, "in_pressure_raw"), "1e308\n")
+        _write_file(os.path.join(baro_in_dir, "in_pressure_scale"), "1.0\n")
+        inv_raw = probe_hardware(
+            sys_root=self.sys_root,
+            proc_root=self.proc_root,
+            dev_root=self.dev_root,
+            bridge_dir=self.bridge_dir,
+        )
+        with self.assertRaises(OSError):
+            read_iio_sample(inv_raw.sensors["baro"])
+
+    def test_scale_overrides_reject_non_finite(self) -> None:
+        for bad in ("accel=nan", "accel=inf", "accel=-inf", "gyro=NaN", "baro=abc"):
+            with self.assertRaises(argparse.ArgumentTypeError):
+                _parse_scale_overrides([bad])
+
+        parsed = _parse_scale_overrides(["accel=0.00980665", "baro=10.0"])
+        self.assertAlmostEqual(parsed["accel"], 0.00980665)
+        self.assertAlmostEqual(parsed["baro"], 10.0)
+
+        for bad_val in (float("nan"), float("inf"), float("-inf"), True, "nan", "abc"):
+            with self.assertRaises(ValueError):
+                LabFusionDaemon(
+                    sys_root=self.sys_root,
+                    proc_root=self.proc_root,
+                    dev_root=self.dev_root,
+                    bridge_dir=self.bridge_dir,
+                    state_file=os.path.join(self.tmpdir, "state.json"),
+                    jsonl_file=os.path.join(self.tmpdir, "fusion.jsonl"),
+                    lock_file=os.path.join(self.tmpdir, "probe.lock"),
+                    scale_overrides={"accel": bad_val},  # type: ignore[dict-item]
+                )
+
+    def test_daemon_run_handles_iio_nan_gracefully_and_keeps_sibling_live(self) -> None:
+        accel_dir = os.path.join(self.sys_root, "bus", "iio", "devices", "iio:device0")
+        _write_file(os.path.join(accel_dir, "name"), "bmi160_accel\n")
+        _write_file(os.path.join(accel_dir, "in_accel_x_raw"), "0\n")
+        _write_file(os.path.join(accel_dir, "in_accel_y_raw"), "0\n")
+        _write_file(os.path.join(accel_dir, "in_accel_z_raw"), "nan\n")
+        _write_file(os.path.join(accel_dir, "in_accel_scale"), "0.00980665\n")
+
+        baro_dir = os.path.join(self.sys_root, "bus", "iio", "devices", "iio:device1")
+        _write_file(os.path.join(baro_dir, "name"), "bmp280\n")
+        _write_file(os.path.join(baro_dir, "in_pressure_input"), "101.325\n")
+
+        state_file = os.path.join(self.tmpdir, "sensor_state.json")
+        jsonl_file = os.path.join(self.tmpdir, "sensor_fusion.jsonl")
+        lock_file = os.path.join(self.tmpdir, "sensor_probe.lock")
+
+        daemon = LabFusionDaemon(
+            sys_root=self.sys_root,
+            proc_root=self.proc_root,
+            dev_root=self.dev_root,
+            bridge_dir=self.bridge_dir,
+            state_file=state_file,
+            jsonl_file=jsonl_file,
+            lock_file=lock_file,
+            poll_interval_s=0.01,
+            emit_interval_s=0.02,
+            rescan_interval_s=0.5,
+            backend_mode="sysfs",
+        )
+        rc = daemon.run(duration_s=0.08, install_signals=False)
+        self.assertEqual(rc, 0)
+        self.assertFalse(is_lock_held(lock_file))
+
+        with open(state_file, "r", encoding="utf-8") as handle:
+            state = json.load(handle)
+        self.assertEqual(state["daemon_status"], STATUS_STOPPED)
+        self.assertEqual(state["sensors"]["accel"]["status"], STATUS_STANDBY_READ_ERROR)
+        self.assertEqual(state["sensors"]["baro"]["status"], STATUS_LIVE)
+        self.assertAlmostEqual(
+            state["sensors"]["baro"]["last_sample"]["pressure_hpa"], 1013.25, places=2
+        )
+
+        records = load_jsonl(jsonl_file)
+        record_types = [r.get("type") for r in records]
+        self.assertIn("init", record_types)
+        self.assertIn("shutdown", record_types)
+
+    def test_daemon_teardown_releases_lock_and_logs_shutdown_on_state_value_error(
+        self,
+    ) -> None:
+        state_file = os.path.join(self.tmpdir, "sensor_state.json")
+        jsonl_file = os.path.join(self.tmpdir, "sensor_fusion.jsonl")
+        lock_file = os.path.join(self.tmpdir, "sensor_probe.lock")
+
+        daemon = LabFusionDaemon(
+            sys_root=self.sys_root,
+            proc_root=self.proc_root,
+            dev_root=self.dev_root,
+            bridge_dir=self.bridge_dir,
+            state_file=state_file,
+            jsonl_file=jsonl_file,
+            lock_file=lock_file,
+            poll_interval_s=0.01,
+            emit_interval_s=0.02,
+            rescan_interval_s=0.5,
+            backend_mode="sysfs",
+        )
+
+        real_atomic_write = atomic_write_json
+
+        def failing_on_stopped(path: str, payload: dict) -> None:
+            if payload.get("daemon_status") == STATUS_STOPPED:
+                raise ValueError("Out of range float values are not JSON compliant")
+            real_atomic_write(path, payload)
+
+        orig_sigint = signal.getsignal(signal.SIGINT)
+        orig_sigterm = signal.getsignal(signal.SIGTERM)
+        with mock.patch(
+            "deck.lab.sensor_probe.fusion_daemon.atomic_write_json",
+            side_effect=failing_on_stopped,
+        ):
+            rc = daemon.run(duration_s=0.05, install_signals=True)
+
+        self.assertEqual(rc, 0)
+        self.assertFalse(is_lock_held(lock_file))
+        self.assertIs(signal.getsignal(signal.SIGINT), orig_sigint)
+        self.assertIs(signal.getsignal(signal.SIGTERM), orig_sigterm)
+
+        records = load_jsonl(jsonl_file)
+        self.assertIn("shutdown", [r.get("type") for r in records])
+
+
+class TestSharedNumericValidation(unittest.TestCase):
+    """Unit tests for deck/lab/validation.py stdlib-only helpers."""
+
+    def test_parse_finite_float_strict_and_allow_str(self) -> None:
+        self.assertEqual(parse_finite_float(0), 0.0)
+        self.assertAlmostEqual(parse_finite_float(-3.25), -3.25)
+        for bad in (None, True, False, float("nan"), float("inf"), float("-inf"), "1.5", "nan", object()):
+            self.assertIsNone(parse_finite_float(bad), f"expected None for {bad!r}")
+
+        self.assertAlmostEqual(parse_finite_float("1.5", allow_str=True), 1.5)
+        for bad in (None, True, False, float("nan"), float("inf"), float("-inf"), "nan", "inf", "abc"):
+            self.assertIsNone(
+                parse_finite_float(bad, allow_str=True),
+                f"expected None (allow_str=True) for {bad!r}",
+            )
+
+    def test_require_float_helpers(self) -> None:
+        self.assertAlmostEqual(require_finite_float(-12.5, "decl"), -12.5)
+        self.assertAlmostEqual(require_finite_float("2.5", "decl"), 2.5)
+        for bad in (float("nan"), float("inf"), float("-inf"), True, False, None, "nan", "inf", "abc"):
+            with self.assertRaises(ValueError):
+                require_finite_float(bad, "param")
+
+        self.assertAlmostEqual(require_positive_float(0.01, "dt"), 0.01)
+        for bad in (0.0, -0.0, -1.0, float("nan"), float("inf"), float("-inf"), True, False):
+            with self.assertRaises(ValueError):
+                require_positive_float(bad, "dt")
+
+        self.assertEqual(require_non_negative_float(0.0, "skew"), 0.0)
+        self.assertAlmostEqual(require_non_negative_float(1.25, "skew"), 1.25)
+        for bad in (-0.01, float("nan"), float("inf"), float("-inf"), True, False):
+            with self.assertRaises(ValueError):
+                require_non_negative_float(bad, "skew")
+
+    def test_require_bounded_float_and_require_int(self) -> None:
+        self.assertEqual(
+            require_bounded_float(-5.0, "alpha", min_value=0.0, max_value=1.0, clamp=True),
+            0.0,
+        )
+        self.assertEqual(
+            require_bounded_float(5.0, "alpha", min_value=0.0, max_value=1.0, clamp=True),
+            1.0,
+        )
+        with self.assertRaises(ValueError):
+            require_bounded_float(1.5, "alpha", min_value=0.0, max_value=1.0, clamp=False)
+        for bad in (float("nan"), float("inf"), float("-inf"), True, False):
+            with self.assertRaises(ValueError):
+                require_bounded_float(bad, "alpha", min_value=0.0, max_value=1.0, clamp=True)
+
+        self.assertEqual(require_int(100, "max_bytes", min_value=256, max_value=1024, clamp=True), 256)
+        self.assertEqual(require_int(4096, "max_bytes", min_value=256, max_value=1024, clamp=True), 1024)
+        self.assertEqual(require_int("512", "max_bytes", min_value=256, max_value=1024), 512)
+        for bad in (True, False, 1.5, float("nan"), float("inf"), float("-inf"), None, "abc"):
+            with self.assertRaises(ValueError):
+                require_int(bad, "max_bytes", min_value=256, max_value=1024, clamp=True)
+
+    def test_argparse_converters(self) -> None:
+        self.assertAlmostEqual(argparse_finite_float("-10.5"), -10.5)
+        self.assertAlmostEqual(argparse_positive_float("0.5"), 0.5)
+        self.assertEqual(argparse_non_negative_float("0"), 0.0)
+        bounded = argparse_bounded_float(min_value=0.0, max_value=1.0, name="alpha")
+        self.assertAlmostEqual(bounded("0.75"), 0.75)
+
+        for bad in ("nan", "NaN", "inf", "-inf", "+Infinity", "abc"):
+            with self.assertRaises(argparse.ArgumentTypeError):
+                argparse_finite_float(bad)
+            with self.assertRaises(argparse.ArgumentTypeError):
+                argparse_positive_float(bad)
+            with self.assertRaises(argparse.ArgumentTypeError):
+                argparse_non_negative_float(bad)
+            with self.assertRaises(argparse.ArgumentTypeError):
+                bounded(bad)
+
+        for non_pos in ("0", "-0.1"):
+            with self.assertRaises(argparse.ArgumentTypeError):
+                argparse_positive_float(non_pos)
+        with self.assertRaises(argparse.ArgumentTypeError):
+            argparse_non_negative_float("-0.01")
+        with self.assertRaises(argparse.ArgumentTypeError):
+            bounded("1.5")
+
+
+class TestSensorProbeNumericBoundaryValidation(unittest.TestCase):
+    """Regression tests for non-finite, bool, and shutdown-fallback boundaries."""
+
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.mkdtemp(prefix="ghost_deck_sensor_boundary_")
+        self.sys_root = os.path.join(self.tmpdir, "sys")
+        self.proc_root = os.path.join(self.tmpdir, "proc")
+        self.dev_root = os.path.join(self.tmpdir, "dev")
+        self.bridge_dir = os.path.join(self.tmpdir, "bridge")
+        os.makedirs(os.path.join(self.sys_root, "class", "sensors"), exist_ok=True)
+        os.makedirs(self.proc_root, exist_ok=True)
+        os.makedirs(self.dev_root, exist_ok=True)
+        os.makedirs(self.bridge_dir, exist_ok=True)
+        _write_file(
+            os.path.join(self.proc_root, "mounts"),
+            f"proc /proc proc rw 0 0\nsysfs {self.sys_root} sysfs rw 0 0\n",
+        )
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def _valid_bridge_payload(self, ts: float) -> dict:
+        return {
+            "ts": ts,
+            "status": STATUS_LIVE,
+            "source": "android_sensor_manager",
+            "coordinate_frame": COORDINATE_FRAME_BODY_FLU,
+            "accel": {"x": 0.0, "y": 0.0, "z": 9.81, "ts": ts, "unit": "m/s^2"},
+            "gyro": {"x": 0.0, "y": 0.0, "z": 0.0, "ts": ts, "unit": "rad/s"},
+            "mag": {"x": 25.0, "y": 0.0, "z": -40.0, "ts": ts, "unit": "uT"},
+            "baro": {"pressure_hpa": 1013.25, "ts": ts, "unit": "hPa"},
+        }
+
+    def test_complementary_filter_rejects_non_finite_bool_and_non_positive_max_dt(self) -> None:
+        bad_values = (float("nan"), float("inf"), float("-inf"), True, False)
+        for bad in bad_values:
+            with self.assertRaises(ValueError):
+                Complementary9DOFFilter(alpha=bad)  # type: ignore[arg-type]
+            with self.assertRaises(ValueError):
+                Complementary9DOFFilter(mag_alpha=bad)  # type: ignore[arg-type]
+            with self.assertRaises(ValueError):
+                Complementary9DOFFilter(max_dt=bad)  # type: ignore[arg-type]
+            with self.assertRaises(ValueError):
+                Complementary9DOFFilter(declination_deg=bad)  # type: ignore[arg-type]
+
+        for non_pos in (0.0, -0.0, -0.5):
+            with self.assertRaises(ValueError):
+                Complementary9DOFFilter(max_dt=non_pos)
+
+        # Valid finite out-of-range weights preserve [0.0, 1.0] clamping
+        flt = Complementary9DOFFilter(alpha=2.5, mag_alpha=-0.25, max_dt=0.5, declination_deg=-12.5)
+        self.assertEqual(flt.alpha, 1.0)
+        self.assertEqual(flt.mag_alpha, 0.0)
+        self.assertEqual(flt.max_dt, 0.5)
+        self.assertAlmostEqual(flt.declination_deg, -12.5)
+
+        # Gyro stall gating still rejects large dt jumps and heading stays finite
+        flt.update_accel(0.0, 0.0, 9.81)
+        flt.update_mag(25.0, 0.0, -40.0)
+        flt.update_gyro(0.0, 0.0, 0.0, 100.0)
+        flt.update_gyro(1.0, 0.0, 0.0, 110.0)  # dt = 10.0 > max_dt (0.5) -> gated
+        snap = flt.snapshot()
+        self.assertAlmostEqual(snap.roll_deg, 0.0, places=3)
+        self.assertIsNotNone(snap.heading_deg)
+        self.assertTrue(math.isfinite(snap.heading_deg))
+
+    def test_sensor_bridge_backend_rejects_non_finite_and_bool_and_fails_closed(self) -> None:
+        bad_values = (float("nan"), float("inf"), float("-inf"), True, False)
+        for bad in bad_values:
+            with self.assertRaises(ValueError):
+                SensorBridgeBackend(bridge_dir=self.bridge_dir, stale_sec=bad)  # type: ignore[arg-type]
+            with self.assertRaises(ValueError):
+                SensorBridgeBackend(bridge_dir=self.bridge_dir, future_skew_sec=bad)  # type: ignore[arg-type]
+            with self.assertRaises(ValueError):
+                SensorBridgeBackend(bridge_dir=self.bridge_dir, max_file_bytes=bad)  # type: ignore[arg-type]
+
+        with self.assertRaises(ValueError):
+            SensorBridgeBackend(bridge_dir=self.bridge_dir, max_file_bytes=1024.5)  # type: ignore[arg-type]
+
+        # Valid finite clamping floors preserved
+        clamped = SensorBridgeBackend(
+            bridge_dir=self.bridge_dir,
+            stale_sec=0.01,
+            future_skew_sec=-5.0,
+            max_file_bytes=64,
+        )
+        self.assertEqual(clamped.stale_sec, 0.1)
+        self.assertEqual(clamped.future_skew_sec, 0.0)
+        self.assertEqual(clamped.max_file_bytes, 256)
+
+        # Write a 10,000 s stale snapshot and verify read_snapshot rejects non-finite/bool now
+        now = 1700010000.0
+        bridge_path = os.path.join(self.bridge_dir, "sensor_bridge.json")
+        atomic_write_json(bridge_path, self._valid_bridge_payload(now - 10000.0))
+
+        backend = SensorBridgeBackend(bridge_dir=self.bridge_dir, stale_sec=5.0)
+        for bad_now in bad_values:
+            with self.assertRaises(ValueError):
+                backend.read_snapshot(now=bad_now)  # type: ignore[arg-type]
+
+        snap = backend.read_snapshot(now=now)
+        self.assertEqual(snap.status, STATUS_STANDBY_BRIDGE_STALE)
+        for stype in ("accel", "gyro", "mag", "baro"):
+            self.assertEqual(snap.sensors[stype].status, STATUS_STANDBY_BRIDGE_STALE)
+
+    def test_daemon_init_and_run_reject_invalid_params_before_lock(self) -> None:
+        state_file = os.path.join(self.tmpdir, "sensor_state.json")
+        jsonl_file = os.path.join(self.tmpdir, "sensor_fusion.jsonl")
+        lock_file = os.path.join(self.tmpdir, "sensor_probe.lock")
+        base_kwargs = {
+            "sys_root": self.sys_root,
+            "proc_root": self.proc_root,
+            "dev_root": self.dev_root,
+            "bridge_dir": self.bridge_dir,
+            "state_file": state_file,
+            "jsonl_file": jsonl_file,
+            "lock_file": lock_file,
+            "backend_mode": "sysfs",
+        }
+
+        bad_values = (float("nan"), float("inf"), float("-inf"), True, False)
+        for param in (
+            "bridge_stale_sec",
+            "poll_interval_s",
+            "emit_interval_s",
+            "rescan_interval_s",
+            "alpha",
+            "mag_alpha",
+            "declination_deg",
+        ):
+            for bad in bad_values:
+                kwargs = dict(base_kwargs)
+                kwargs[param] = bad
+                with self.assertRaises(ValueError, msg=f"{param}={bad!r} should raise ValueError"):
+                    LabFusionDaemon(**kwargs)
+
+        # Valid finite floors preserved
+        daemon = LabFusionDaemon(
+            **base_kwargs,
+            bridge_stale_sec=0.01,
+            poll_interval_s=0.0001,
+            emit_interval_s=0.001,
+            rescan_interval_s=0.05,
+            alpha=2.0,
+            mag_alpha=-1.0,
+            declination_deg=-7.5,
+        )
+        self.assertEqual(daemon.bridge_stale_sec, 0.1)
+        self.assertEqual(daemon.poll_interval_s, 0.005)
+        self.assertEqual(daemon.emit_interval_s, 0.02)
+        self.assertEqual(daemon.rescan_interval_s, 0.5)
+        self.assertEqual(daemon.fusion.alpha, 1.0)
+        self.assertEqual(daemon.fusion.mag_alpha, 0.0)
+        self.assertAlmostEqual(daemon.fusion.declination_deg, -7.5)
+
+        # Invalid duration_s raises ValueError BEFORE acquiring SingleInstanceLock
+        with mock.patch.object(SingleInstanceLock, "acquire") as mock_acquire:
+            for bad_dur in (float("nan"), float("inf"), float("-inf"), True, False, 0.0, -1.0):
+                with self.assertRaises(ValueError):
+                    daemon.run(duration_s=bad_dur, install_signals=False)  # type: ignore[arg-type]
+            mock_acquire.assert_not_called()
+
+    def test_daemon_shutdown_fallback_writes_stopped_when_snapshot_fails(self) -> None:
+        state_file = os.path.join(self.tmpdir, "sensor_state.json")
+        jsonl_file = os.path.join(self.tmpdir, "sensor_fusion.jsonl")
+        lock_file = os.path.join(self.tmpdir, "sensor_probe.lock")
+
+        daemon = LabFusionDaemon(
+            sys_root=self.sys_root,
+            proc_root=self.proc_root,
+            dev_root=self.dev_root,
+            bridge_dir=self.bridge_dir,
+            state_file=state_file,
+            jsonl_file=jsonl_file,
+            lock_file=lock_file,
+            poll_interval_s=0.01,
+            emit_interval_s=0.02,
+            rescan_interval_s=0.5,
+            backend_mode="sysfs",
+        )
+
+        # Case 1: build_state_snapshot(STATUS_STOPPED) raises ValueError
+        real_build = daemon.build_state_snapshot
+
+        def fail_on_stopped(status: str = "RUNNING") -> dict:
+            if status == STATUS_STOPPED:
+                raise ValueError("simulated snapshot failure")
+            return real_build(status)
+
+        with mock.patch.object(daemon, "build_state_snapshot", side_effect=fail_on_stopped):
+            rc = daemon.run(duration_s=0.05, install_signals=False)
+
+        self.assertEqual(rc, 0)
+        self.assertFalse(is_lock_held(lock_file))
+        with open(state_file, "r", encoding="utf-8") as handle:
+            state = json.load(handle)
+        self.assertEqual(state["daemon_status"], STATUS_STOPPED)
+        self.assertIsInstance(state["disabled_on_exit"], list)
+        self.assertIn("simulated snapshot failure", state.get("shutdown_error", ""))
+
+        # Case 2: build_state_snapshot(STATUS_STOPPED) returns a non-JSON-compliant NaN
+        def nan_on_stopped(status: str = "RUNNING") -> dict:
+            snap = real_build(status)
+            if status == STATUS_STOPPED:
+                snap["orientation"]["heading_deg"] = float("nan")
+            return snap
+
+        with mock.patch.object(daemon, "build_state_snapshot", side_effect=nan_on_stopped):
+            rc2 = daemon.run(duration_s=0.05, install_signals=False)
+
+        self.assertEqual(rc2, 0)
+        self.assertFalse(is_lock_held(lock_file))
+        with open(state_file, "r", encoding="utf-8") as handle:
+            state2 = json.load(handle)
+        self.assertEqual(state2["daemon_status"], STATUS_STOPPED)
+        self.assertIsInstance(state2["disabled_on_exit"], list)
+        self.assertIn("ValueError", state2.get("shutdown_error", ""))
+
+    def test_cli_parsers_reject_non_finite_and_invalid_domain_with_exit_2(self) -> None:
+        daemon_flags = (
+            "--bridge-stale-sec",
+            "--poll-interval",
+            "--emit-interval",
+            "--rescan-interval",
+            "--duration",
+            "--alpha",
+            "--mag-alpha",
+            "--declination-deg",
+        )
+        for flag in daemon_flags:
+            for bad in ("nan", "inf", "-inf"):
+                buf = io.StringIO()
+                with contextlib.redirect_stderr(buf):
+                    with mock.patch(
+                        "deck.lab.sensor_probe.fusion_daemon.LabFusionDaemon"
+                    ) as mock_daemon:
+                        with self.assertRaises(SystemExit) as cm:
+                            fusion_daemon_main([flag, bad])
+                        self.assertEqual(cm.exception.code, 2, f"{flag}={bad}")
+                        mock_daemon.assert_not_called()
+
+        for non_pos in ("0", "-1"):
+            buf = io.StringIO()
+            with contextlib.redirect_stderr(buf):
+                with self.assertRaises(SystemExit) as cm:
+                    fusion_daemon_main(["--duration", non_pos])
+                self.assertEqual(cm.exception.code, 2)
+
+        buf = io.StringIO()
+        with contextlib.redirect_stderr(buf):
+            with self.assertRaises(SystemExit) as cm:
+                fusion_daemon_main(["--scale", "accel=nan"])
+            self.assertEqual(cm.exception.code, 2)
+
+        # probe.py CLI and run_probe API
+        for bad in ("nan", "inf", "-inf"):
+            buf = io.StringIO()
+            with contextlib.redirect_stderr(buf):
+                with mock.patch("deck.lab.sensor_probe.probe.run_probe") as mock_run:
+                    with self.assertRaises(SystemExit) as cm:
+                        probe_main(["--bridge-stale-sec", bad])
+                    self.assertEqual(cm.exception.code, 2)
+                    mock_run.assert_not_called()
+
+        for bad_val in (float("nan"), float("inf"), float("-inf"), True, False):
+            with self.assertRaises(ValueError):
+                run_probe(
+                    sys_root=self.sys_root,
+                    proc_root=self.proc_root,
+                    dev_root=self.dev_root,
+                    bridge_dir=self.bridge_dir,
+                    bridge_stale_sec=bad_val,  # type: ignore[arg-type]
+                    backend_mode="sysfs",
+                )
+            with self.assertRaises(ValueError):
+                probe_hardware(
+                    sys_root=self.sys_root,
+                    proc_root=self.proc_root,
+                    dev_root=self.dev_root,
+                    bridge_dir=self.bridge_dir,
+                    bridge_stale_sec=bad_val,  # type: ignore[arg-type]
+                    backend_mode="sysfs",
+                )
+
+        # Verify parser accepts valid finite negative declination
+        parsed = build_arg_parser().parse_args(["--declination-deg", "-11.25", "--duration", "2.5"])
+        self.assertAlmostEqual(parsed.declination_deg, -11.25)
+        self.assertAlmostEqual(parsed.duration, 2.5)
+        probe_parsed = build_probe_arg_parser().parse_args(["--bridge-stale-sec", "3.5"])
+        self.assertAlmostEqual(probe_parsed.bridge_stale_sec, 3.5)
+
+    def test_direct_chroot_style_script_execution_with_validation_imports(self) -> None:
+        env = os.environ.copy()
+        env.pop("PYTHONPATH", None)
+
+        probe_script = os.path.join(REPO_ROOT, "deck", "lab", "sensor_probe", "probe.py")
+        daemon_script = os.path.join(REPO_ROOT, "deck", "lab", "sensor_probe", "fusion_daemon.py")
+        verify_script = os.path.join(REPO_ROOT, "deck", "lab", "sensor_probe", "verify.py")
+
+        res_probe = subprocess.run(
+            [sys.executable, probe_script, "--bridge-stale-sec", "nan"],
+            cwd=self.tmpdir,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        self.assertEqual(res_probe.returncode, 2, res_probe.stderr)
+        self.assertIn("--bridge-stale-sec", res_probe.stderr)
+
+        res_daemon = subprocess.run(
+            [sys.executable, daemon_script, "--poll-interval", "inf"],
+            cwd=self.tmpdir,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        self.assertEqual(res_daemon.returncode, 2, res_daemon.stderr)
+        self.assertIn("--poll-interval", res_daemon.stderr)
+
+        res_verify = subprocess.run(
+            [sys.executable, verify_script, "--help"],
+            cwd=self.tmpdir,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        self.assertEqual(res_verify.returncode, 0, res_verify.stderr)
 
 
 if __name__ == "__main__":

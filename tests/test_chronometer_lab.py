@@ -49,6 +49,7 @@ from deck.lab.chronometer.discipline import ClockDiscipliner
 from deck.lab.chronometer.io_utils import (
     acquire_exclusive_lock,
     append_jsonl_bounded,
+    copy_truncate_rotate,
     parse_utc_iso,
     release_exclusive_lock,
     utc_iso,
@@ -901,6 +902,105 @@ class TestChronometerLab(unittest.TestCase):
             lines = jsonl.read_text(encoding="utf-8").splitlines()
             self.assertEqual(len(lines), 1)
             self.assertEqual(json.loads(lines[0])["seq"], 3)
+
+    def test_append_jsonl_bounded_rejects_symlinks_and_non_regular_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            victim = root / "victim.log"
+            victim.write_text("ORIGINAL\n", encoding="utf-8")
+            sym = root / "chronometer_lab.jsonl"
+            os.symlink(victim, sym)
+
+            # copy_truncate_rotate refuses symlink and preserves boolean False return
+            self.assertFalse(copy_truncate_rotate(sym, max_bytes=1, max_backups=2))
+            self.assertEqual(victim.read_text(encoding="utf-8"), "ORIGINAL\n")
+
+            # Repeated append_jsonl_bounded calls fail closed with ELOOP and 0 bytes appended
+            for seq in range(5):
+                with self.assertRaises(OSError) as ctx:
+                    append_jsonl_bounded(
+                        sym,
+                        {"seq": seq, "pad": "x" * 60},
+                        max_bytes=80,
+                        max_backups=2,
+                    )
+                self.assertEqual(ctx.exception.errno, errno.ELOOP)
+            self.assertEqual(victim.read_text(encoding="utf-8"), "ORIGINAL\n")
+            self.assertFalse(Path(f"{sym}.1").exists())
+
+            # Non-regular targets (directory and FIFO) fail closed with EINVAL
+            dir_target = root / "as_dir.jsonl"
+            dir_target.mkdir()
+            self.assertFalse(copy_truncate_rotate(dir_target, max_bytes=1, max_backups=2))
+            with self.assertRaises(OSError) as ctx_dir:
+                append_jsonl_bounded(dir_target, {"seq": 1}, max_bytes=80, max_backups=2)
+            self.assertEqual(ctx_dir.exception.errno, errno.EINVAL)
+
+            fifo_target = root / "as_fifo.jsonl"
+            os.mkfifo(fifo_target)
+            self.assertFalse(copy_truncate_rotate(fifo_target, max_bytes=1, max_backups=2))
+            with self.assertRaises(OSError) as ctx_fifo:
+                append_jsonl_bounded(fifo_target, {"seq": 1}, max_bytes=80, max_backups=2)
+            self.assertEqual(ctx_fifo.exception.errno, errno.EINVAL)
+
+    def test_copy_truncate_rotate_rejects_concurrent_fifo_backup_without_blocking(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            log = root / "chronometer_lab.jsonl"
+            payload = '{"seq":1,"pad":"' + ("x" * 200) + '"}\n'
+            log.write_text(payload, encoding="utf-8")
+            backup1 = Path(f"{log}.1")
+            backup1.write_text("stale\n", encoding="utf-8")
+
+            real_unlink = os.unlink
+
+            def _inject_fifo_no_reader(p: os.PathLike[str] | str) -> None:
+                real_unlink(p)
+                if os.fspath(p) == str(backup1):
+                    os.mkfifo(backup1)
+
+            # 1. No reader on FIFO -> O_NONBLOCK raises ENXIO, normalized to EINVAL without hang
+            t0 = time.monotonic()
+            with mock.patch(
+                "deck.lab.chronometer.io_utils.os.unlink",
+                side_effect=_inject_fifo_no_reader,
+            ):
+                with self.assertRaises(OSError) as ctx_no_reader:
+                    copy_truncate_rotate(log, max_bytes=50, max_backups=1)
+            self.assertEqual(ctx_no_reader.exception.errno, errno.EINVAL)
+            self.assertLess(time.monotonic() - t0, 1.0)
+            self.assertEqual(log.read_text(encoding="utf-8"), payload)
+
+            # 2. Reader holding FIFO open -> fstat S_ISREG check rejects with EINVAL without hang
+            reader_fds: list[int] = []
+
+            def _inject_fifo_with_reader(p: os.PathLike[str] | str) -> None:
+                real_unlink(p)
+                if os.fspath(p) == str(backup1):
+                    os.mkfifo(backup1)
+                    reader_fds.append(
+                        os.open(str(backup1), os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+                    )
+
+            try:
+                t1 = time.monotonic()
+                with mock.patch(
+                    "deck.lab.chronometer.io_utils.os.unlink",
+                    side_effect=_inject_fifo_with_reader,
+                ):
+                    with self.assertRaises(OSError) as ctx_with_reader:
+                        copy_truncate_rotate(log, max_bytes=50, max_backups=1)
+                self.assertEqual(ctx_with_reader.exception.errno, errno.EINVAL)
+                self.assertLess(time.monotonic() - t1, 1.0)
+                self.assertEqual(log.read_text(encoding="utf-8"), payload)
+            finally:
+                for rfd in reader_fds:
+                    try:
+                        os.close(rfd)
+                    except OSError:
+                        pass
 
     def test_cli_end_to_end_once(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

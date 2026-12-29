@@ -149,6 +149,13 @@ class _RtlTestMetricsAccumulator:
         if _RE_FATAL_USB.search(line) and len(self.fatal_errors) < _MAX_FATAL_ERRORS:
             self.fatal_errors.append(line)
 
+    def has_observed_bulk_transfer(self) -> bool:
+        return (
+            (self.real_sample_rate_last_hz is not None and self.real_sample_rate_last_hz > 0)
+            or self.ppm_samples_count > 0
+            or self.cumulative_ppm is not None
+        )
+
     def finalize(
         self,
         requested_sample_rate: int = 2048000,
@@ -161,7 +168,7 @@ class _RtlTestMetricsAccumulator:
             max(1, int(effective_rate * max(elapsed_sec, 0.0))) if elapsed_sec > 0 else 0
         )
         sample_loss_pct: Optional[float] = None
-        if expected_samples > 0:
+        if self.has_observed_bulk_transfer() and expected_samples > 0:
             sample_loss_pct = round((total_lost_samples / expected_samples) * 100.0, 6)
 
         ppm_offset = self.cumulative_ppm
@@ -288,9 +295,14 @@ def _terminate_process_cleanly(
     line_buf: bytearray,
     stdout_fd: Optional[int],
     grace_sec: float = 5.0,
-) -> int:
+) -> Tuple[int, Optional[str]]:
     """Send SIGINT (so rtl_test prints summary and closes libusb), escalate if needed,
-    continuously draining stdout_fd throughout teardown."""
+    continuously draining stdout_fd throughout teardown.
+
+    Returns (returncode, teardown_escalation), where teardown_escalation is None on
+    clean exit/SIGINT shutdown, or "SIGTERM" / "SIGKILL" if forced teardown was needed.
+    """
+    teardown_escalation: Optional[str] = None
     rc = proc.poll()
     if rc is None:
         try:
@@ -300,6 +312,7 @@ def _terminate_process_cleanly(
         rc, stdout_fd = _wait_while_draining(proc, stdout_fd, line_buf, on_line, grace_sec)
 
     if rc is None:
+        teardown_escalation = "SIGTERM"
         try:
             proc.terminate()
         except OSError:
@@ -307,6 +320,7 @@ def _terminate_process_cleanly(
         rc, stdout_fd = _wait_while_draining(proc, stdout_fd, line_buf, on_line, 3.0)
 
     if rc is None:
+        teardown_escalation = "SIGKILL"
         try:
             proc.kill()
         except OSError:
@@ -327,7 +341,7 @@ def _terminate_process_cleanly(
 
     if rc is None:
         rc = proc.poll()
-    return rc if rc is not None else -9
+    return (rc if rc is not None else -9), teardown_escalation
 
 
 def run_rtl_test_probe(
@@ -415,7 +429,7 @@ def run_rtl_test_probe(
             if stdout_fd is None:
                 time.sleep(min(0.05, max(0.01, deadline - time.monotonic())))
 
-        returncode = _terminate_process_cleanly(
+        returncode, teardown_escalation = _terminate_process_cleanly(
             proc,
             on_line=acc.feed_line,
             line_buf=line_buf,
@@ -436,8 +450,26 @@ def run_rtl_test_probe(
         reasons.append(f"fatal USB/libusb errors: {metrics['fatal_usb_errors'][0]}")
     if early_exit:
         reasons.append(f"rtl_test exited early with code {returncode} after {elapsed}s")
+    if teardown_escalation is not None:
+        reasons.append(
+            f"rtl_test did not exit cleanly on SIGINT "
+            f"(escalated to {teardown_escalation}, code {returncode})"
+        )
+    elif not early_exit and returncode not in (0, -int(signal.SIGINT)):
+        reasons.append(f"rtl_test exited with unexpected code {returncode}")
     if not metrics["tuner"]:
         reasons.append("tuner not detected in rtl_test output")
+    if metrics["sampling_rate_hz"] is None:
+        reasons.append("sampling rate not confirmed in rtl_test output")
+    elif metrics["sampling_rate_hz"] != sample_rate:
+        reasons.append(
+            f"sampling rate mismatch: observed {metrics['sampling_rate_hz']} S/s "
+            f"(requested {sample_rate} S/s)"
+        )
+    if not acc.has_observed_bulk_transfer():
+        reasons.append("no bulk-transfer telemetry observed in rtl_test output")
+    elif metrics["sample_loss_pct"] is None:
+        reasons.append("sample_loss_pct could not be computed")
     if metrics["total_lost_bytes"] > max_lost_bytes or (
         metrics["total_lost_samples"] > 0
         and (metrics["sample_loss_pct"] is None or metrics["sample_loss_pct"] > max_loss_pct)
@@ -455,6 +487,7 @@ def run_rtl_test_probe(
         "cmd": cmd,
         "returncode": returncode,
         "early_exit": early_exit,
+        "teardown_escalated": teardown_escalation is not None,
         "duration_requested_sec": duration_sec,
         "elapsed_sec": elapsed,
         "metrics": metrics,
@@ -540,7 +573,7 @@ def run_probe(
     new_dmesg_warning_count = 0
     new_dmesg_warnings_capped: List[str] = []
 
-    if unreadable_usb_without_sysfs:
+    if unreadable_usb_without_sysfs or dev_perm_status != "PASS":
         overall_status = "FAIL"
         overall_reason = dev_perm_reason
         vbus_status = "UNVERIFIED"
@@ -558,17 +591,6 @@ def run_probe(
         rtl_test_result = {
             "status": STATE_STANDBY,
             "reason": "skipped: no RTL2832U dongle attached",
-            "duration_requested_sec": duration_sec,
-            "elapsed_sec": 0.0,
-            "metrics": {},
-        }
-    elif dev_perm_status != "PASS":
-        overall_status = "FAIL"
-        overall_reason = dev_perm_reason
-        vbus_status = "UNVERIFIED"
-        rtl_test_result = {
-            "status": "FAIL",
-            "reason": "skipped: /dev/bus/usb node permissions denied",
             "duration_requested_sec": duration_sec,
             "elapsed_sec": 0.0,
             "metrics": {},

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import io
 import json
 import os
@@ -60,6 +61,8 @@ from deck.lab.rfmap.model import (
     RoomOccupancyScorer,
     SCHEMA_VERSION,
     ScorerConfig,
+    _room_log_likelihood,
+    _weighted_cosine_similarity,
     build_quiet_baseline,
     build_room_profile,
     compute_bssid_perturbation,
@@ -68,6 +71,10 @@ from deck.lab.rfmap.model import (
     parse_finite_timestamp,
 )
 from deck.lab.runtime import (
+    EVENT_LOG_DEGRADED,
+    EVENT_LOG_IO_ERROR_PREFIX,
+    EVENT_LOG_OK,
+    EVENT_LOG_UNSAFE_SYMLINK,
     LabInstanceLock,
     LockResult,
     STANDBY_LOCK_IO_ERROR_PREFIX,
@@ -135,7 +142,13 @@ def _build_synthetic_8room_fixture(
                 else:
                     obs[b] = -58.0 + ((s % 3) - 1) * 0.25
             room_frames.append({"bssids": obs})
-        rooms_cal[room.room_id] = build_room_profile(room.room_id, room_frames, quiet)
+        rooms_cal[room.room_id] = build_room_profile(
+            room.room_id,
+            room_frames,
+            quiet,
+            tablet_anchor=base_fp.tablet_anchor.to_dict(),
+            ceiling_z_m=base_fp.ceiling_z_m,
+        )
 
     fp = FloorplanConfig.default(
         ceiling_z_m=2.7,
@@ -452,6 +465,249 @@ class TestRoomOccupancyModel(unittest.TestCase):
                 bssids[1]: {"rssi_dbm": -58.0, "variance_dbm2": 1.5},
             },
         )
+
+    def test_partial_bssid_overlap_does_not_invert_room_attribution(self) -> None:
+        now = 1_750_000_000.0
+        fp = FloorplanConfig.default(ceiling_z_m=2.7, tablet_anchor=(8.5, 5.5, 0.9))
+
+        # Case A: 1-BSSID quiet overlap (bedroom overlaps only on quiet AP2 while AP1 is perturbed)
+        ap1, ap2, ap3 = (
+            "aa:bb:cc:dd:ee:01",
+            "aa:bb:cc:dd:ee:02",
+            "aa:bb:cc:dd:ee:03",
+        )
+        quiet_a = build_quiet_baseline(
+            [
+                {"bssids": {b: -58.0 + ((s % 3) - 1) * 0.2 for b in (ap1, ap2, ap3)}}
+                for s in range(8)
+            ]
+        )
+        living_prof_a = build_room_profile(
+            "living_room",
+            [
+                {
+                    "bssids": {
+                        ap1: -66.0 + ((s % 2) * 2 - 1) * 1.5,
+                        ap2: -58.0 + ((s % 3) - 1) * 0.2,
+                    }
+                }
+                for s in range(8)
+            ],
+            quiet_a,
+            tablet_anchor=fp.tablet_anchor.to_dict(),
+            ceiling_z_m=fp.ceiling_z_m,
+        )
+        bedroom_prof_a = build_room_profile(
+            "bedroom",
+            [
+                {
+                    "bssids": {
+                        ap2: -58.0 + ((s % 3) - 1) * 0.2,
+                        ap3: -66.0 + ((s % 2) * 2 - 1) * 1.5,
+                    }
+                }
+                for s in range(8)
+            ],
+            quiet_a,
+            tablet_anchor=fp.tablet_anchor.to_dict(),
+            ceiling_z_m=fp.ceiling_z_m,
+        )
+        kitchen_prof_a = build_room_profile(
+            "kitchen",
+            [
+                {"bssids": {ap3: -65.0 + ((s % 2) * 2 - 1) * 1.0}}
+                for s in range(8)
+            ],
+            quiet_a,
+            tablet_anchor=fp.tablet_anchor.to_dict(),
+            ceiling_z_m=fp.ceiling_z_m,
+        )
+        cal_a = {
+            "schema_version": SCHEMA_VERSION,
+            "floorplan": fp.to_dict(),
+            "quiet_baseline": quiet_a,
+            "rooms": {
+                "living_room": living_prof_a,
+                "bedroom": bedroom_prof_a,
+                "kitchen": kitchen_prof_a,
+            },
+        }
+        scorer_a = RoomOccupancyScorer(floorplan=fp, calibration=cal_a)
+        res_a = scorer_a.score(
+            {
+                ap1: {"rssi_dbm": -65.5, "variance_dbm2": 3.0},
+                ap2: {"rssi_dbm": -58.0, "variance_dbm2": 0.04},
+            },
+            sample_ts=now,
+            now=now,
+        )
+        self.assertEqual(res_a["overall_state"], STATE_OCCUPIED)
+        self.assertEqual(res_a["active_room"], "living_room")
+        by_id_a = {r["room_id"]: r for r in res_a["rooms"]}
+        self.assertEqual(by_id_a["living_room"]["state"], STATE_OCCUPIED)
+        self.assertGreater(by_id_a["living_room"]["probability"], 0.8)
+        self.assertGreater(by_id_a["living_room"]["cosine_similarity"], 0.9)
+        self.assertEqual(by_id_a["living_room"]["matched_bssids"], 2)
+        self.assertEqual(by_id_a["bedroom"]["state"], STATE_QUIET)
+        self.assertLess(by_id_a["bedroom"]["probability"], 0.1)
+        self.assertLess(by_id_a["bedroom"]["cosine_similarity"], 0.2)
+        self.assertEqual(by_id_a["bedroom"]["matched_bssids"], 1)
+        # Room with zero live BSSID overlap stays STANDBY (NO_OVERLAPPING_BSSIDS)
+        self.assertEqual(by_id_a["kitchen"]["state"], STATE_STANDBY)
+        self.assertEqual(by_id_a["kitchen"]["reason"], REASON_NO_OVERLAPPING_BSSIDS)
+        self.assertEqual(by_id_a["kitchen"]["matched_bssids"], 0)
+        self.assertIsNone(by_id_a["kitchen"]["probability"])
+
+        # Case B: 2-BSSID quiet overlap (bedroom overlaps on quiet AP2+AP3 while AP1 is perturbed)
+        ap4 = "aa:bb:cc:dd:ee:04"
+        quiet_b = build_quiet_baseline(
+            [
+                {"bssids": {b: -58.0 + ((s % 3) - 1) * 0.2 for b in (ap1, ap2, ap3, ap4)}}
+                for s in range(8)
+            ]
+        )
+        living_prof_b = build_room_profile(
+            "living_room",
+            [
+                {
+                    "bssids": {
+                        ap1: -66.0 + ((s % 2) * 2 - 1) * 1.5,
+                        ap2: -58.0 + ((s % 3) - 1) * 0.2,
+                        ap3: -58.0 + ((s % 3) - 1) * 0.2,
+                    }
+                }
+                for s in range(8)
+            ],
+            quiet_b,
+            tablet_anchor=fp.tablet_anchor.to_dict(),
+            ceiling_z_m=fp.ceiling_z_m,
+        )
+        bedroom_prof_b = build_room_profile(
+            "bedroom",
+            [
+                {
+                    "bssids": {
+                        ap2: -58.0 + ((s % 3) - 1) * 0.2,
+                        ap3: -58.0 + ((s % 3) - 1) * 0.2,
+                        ap4: -66.0 + ((s % 2) * 2 - 1) * 1.5,
+                    }
+                }
+                for s in range(8)
+            ],
+            quiet_b,
+            tablet_anchor=fp.tablet_anchor.to_dict(),
+            ceiling_z_m=fp.ceiling_z_m,
+        )
+        cal_b = {
+            "schema_version": SCHEMA_VERSION,
+            "floorplan": fp.to_dict(),
+            "quiet_baseline": quiet_b,
+            "rooms": {
+                "living_room": living_prof_b,
+                "bedroom": bedroom_prof_b,
+            },
+        }
+        scorer_b = RoomOccupancyScorer(floorplan=fp, calibration=cal_b)
+        res_b = scorer_b.score(
+            {
+                ap1: {"rssi_dbm": -65.5, "variance_dbm2": 3.0},
+                ap2: {"rssi_dbm": -58.0, "variance_dbm2": 0.04},
+                ap3: {"rssi_dbm": -58.0, "variance_dbm2": 0.04},
+            },
+            sample_ts=now,
+            now=now,
+        )
+        self.assertEqual(res_b["overall_state"], STATE_OCCUPIED)
+        self.assertEqual(res_b["active_room"], "living_room")
+        by_id_b = {r["room_id"]: r for r in res_b["rooms"]}
+        self.assertEqual(by_id_b["living_room"]["state"], STATE_OCCUPIED)
+        self.assertGreater(by_id_b["living_room"]["probability"], 0.8)
+        self.assertEqual(by_id_b["living_room"]["matched_bssids"], 3)
+        self.assertEqual(by_id_b["bedroom"]["state"], STATE_QUIET)
+        self.assertLess(by_id_b["bedroom"]["probability"], 0.1)
+        self.assertLess(by_id_b["bedroom"]["cosine_similarity"], 0.2)
+        self.assertEqual(by_id_b["bedroom"]["matched_bssids"], 2)
+
+    def test_true_1_bssid_scan_uses_1d_cosine_magnitude_guard(self) -> None:
+        ap1 = "aa:bb:cc:dd:ee:01"
+        ap2 = "aa:bb:cc:dd:ee:02"
+
+        # Direct 1D cosine guard checks
+        self.assertAlmostEqual(
+            _weighted_cosine_similarity({ap1: 8.0}, {ap1: 8.0}, [ap1], {ap1: 1.0}),
+            1.0,
+            places=6,
+        )
+        self.assertAlmostEqual(
+            _weighted_cosine_similarity({ap1: 8.0}, {ap1: 0.2}, [ap1], {ap1: 1.0}),
+            0.025,
+            places=6,
+        )
+        self.assertEqual(
+            _weighted_cosine_similarity({ap1: 8.0}, {ap1: 0.0}, [ap1], {ap1: 1.0}),
+            0.0,
+        )
+        self.assertEqual(
+            _weighted_cosine_similarity({ap1: 1e-9}, {ap1: 1e-9}, [ap1], {ap1: 1.0}),
+            0.0,
+        )
+        self.assertEqual(
+            _weighted_cosine_similarity({ap1: 8.0}, {ap1: 8.0}, [], {ap1: 1.0}),
+            0.0,
+        )
+
+        # Direct _room_log_likelihood check: uncalibrated live BSSID incurs penalty
+        ll_uncal = _room_log_likelihood(
+            {ap1: 4.0, ap2: 0.1},
+            {ap2: 0.1},
+            [ap1, ap2],
+            {ap2: 1.0},
+            sigma=0.5,
+        )
+        self.assertAlmostEqual(ll_uncal, -0.5 * (4.0 * 4.0) / (0.5 * 0.5), places=6)
+
+        # End-to-end true 1-BSSID live scan
+        now = 1_750_000_000.0
+        fp = FloorplanConfig.default(ceiling_z_m=2.7, tablet_anchor=(8.5, 5.5, 0.9))
+        quiet = build_quiet_baseline(
+            [{"bssids": {ap1: -58.0 + ((s % 3) - 1) * 0.2}} for s in range(8)]
+        )
+        living_prof = build_room_profile(
+            "living_room",
+            [{"bssids": {ap1: -66.0 + ((s % 2) * 2 - 1) * 1.5}} for s in range(8)],
+            quiet,
+            tablet_anchor=fp.tablet_anchor.to_dict(),
+            ceiling_z_m=fp.ceiling_z_m,
+        )
+        bedroom_prof = build_room_profile(
+            "bedroom",
+            [{"bssids": {ap1: -58.1 + ((s % 3) - 1) * 0.2}} for s in range(8)],
+            quiet,
+            tablet_anchor=fp.tablet_anchor.to_dict(),
+            ceiling_z_m=fp.ceiling_z_m,
+        )
+        cal = {
+            "schema_version": SCHEMA_VERSION,
+            "floorplan": fp.to_dict(),
+            "quiet_baseline": quiet,
+            "rooms": {
+                "living_room": living_prof,
+                "bedroom": bedroom_prof,
+            },
+        }
+        scorer = RoomOccupancyScorer(floorplan=fp, calibration=cal)
+        res = scorer.score(
+            {ap1: {"rssi_dbm": -65.5, "variance_dbm2": 3.0}},
+            sample_ts=now,
+            now=now,
+        )
+        self.assertEqual(res["overall_state"], STATE_OCCUPIED)
+        self.assertEqual(res["active_room"], "living_room")
+        by_id = {r["room_id"]: r for r in res["rooms"]}
+        self.assertEqual(by_id["living_room"]["state"], STATE_OCCUPIED)
+        self.assertGreater(by_id["living_room"]["cosine_similarity"], 0.8)
+        self.assertEqual(by_id["bedroom"]["state"], STATE_QUIET)
+        self.assertLess(by_id["bedroom"]["cosine_similarity"], 0.2)
 
 
 class TestCalibrateWorkerAndGates(unittest.TestCase):
@@ -813,10 +1069,13 @@ class TestCalibrateWorkerAndGates(unittest.TestCase):
                 "sample_count": 5,
             }
         }
+        fp = FloorplanConfig.default()
         valid_prof = {
             "room_id": "kitchen",
             "calibrated": True,
             "sample_count": DEFAULT_MIN_CALIBRATION_SAMPLES,
+            "tablet_anchor": fp.tablet_anchor.to_dict(),
+            "ceiling_z_m": fp.ceiling_z_m,
             "bssid_profiles": {
                 "aa:bb:cc:dd:ee:01": {"perturbation_score": 3.0, "sample_count": 3}
             },
@@ -844,7 +1103,6 @@ class TestCalibrateWorkerAndGates(unittest.TestCase):
         # Verify scorer and Gate 2 agree when one room is valid and another is orphaned / low-sample
         out_dir = self.tmpdir / "g2_eligibility_parity"
         out_dir.mkdir()
-        fp = FloorplanConfig.default()
         cal = {
             "schema_version": SCHEMA_VERSION,
             "floorplan": fp.to_dict(),
@@ -1406,6 +1664,500 @@ class TestCalibrateWorkerAndGates(unittest.TestCase):
         self.assertAlmostEqual(
             lr["bssid_profiles"][b1]["delta_rssi_dbm"], 5.0, places=4
         )
+
+    def test_quiet_recalibration_invalidates_rooms_on_tablet_anchor_or_ceiling_change(
+        self,
+    ) -> None:
+        out_dir = self.tmpdir / "cal_geometry_invalidation"
+        out_dir.mkdir()
+        cal_path = out_dir / "room_calibration.json"
+        b1 = "aa:bb:cc:dd:ee:01"
+        b2 = "aa:bb:cc:dd:ee:02"
+        now = 1_750_000_000.0
+
+        # 1. Initial quiet baseline + two calibrated rooms at (8.5, 5.5, 0.9), ceiling 2.6m
+        res_q1 = rfmap_calibrate.run_calibration(
+            mode="quiet",
+            calibration_path=cal_path,
+            frames=[{"bssids": {b1: -50.0, b2: -65.0}} for _ in range(5)],
+            tablet_anchor=(8.5, 5.5, 0.9),
+            ceiling_z_m=2.6,
+        )
+        self.assertEqual(res_q1["status"], "OK")
+
+        for rid, rssi_b1, rssi_b2 in (
+            ("living_room", -56.0, -65.0),
+            ("bedroom", -50.0, -71.0),
+        ):
+            res_r = rfmap_calibrate.run_calibration(
+                mode="room",
+                room_id=rid,
+                calibration_path=cal_path,
+                frames=[{"bssids": {b1: rssi_b1, b2: rssi_b2}} for _ in range(5)],
+            )
+            self.assertEqual(res_r["status"], "OK")
+
+        cal_init = RoomCalibrationStore(cal_path).load()
+        assert cal_init is not None
+        for rid in ("living_room", "bedroom"):
+            self.assertEqual(
+                cal_init["rooms"][rid]["tablet_anchor"],
+                {"x": 8.5, "y": 5.5, "z": 0.9},
+            )
+            self.assertAlmostEqual(cal_init["rooms"][rid]["ceiling_z_m"], 2.6, places=4)
+
+        # Insert an already-uncalibrated room entry to confirm it is not double-reported
+        cal_init["rooms"]["kitchen"] = {
+            "room_id": "kitchen",
+            "calibrated": False,
+            "sample_count": 0,
+            "bssid_profiles": {},
+        }
+        RoomCalibrationStore(cal_path).save(cal_init)
+
+        # 2. Quiet recalibration with unchanged geometry (within 1e-4 m tolerance) still recomputes
+        res_q_same = rfmap_calibrate.run_calibration(
+            mode="quiet",
+            calibration_path=cal_path,
+            frames=[{"bssids": {b1: -50.5, b2: -65.0}} for _ in range(5)],
+            tablet_anchor=(8.50005, 5.5, 0.9),
+            ceiling_z_m=2.60005,
+        )
+        self.assertEqual(res_q_same["status"], "OK")
+        self.assertEqual(res_q_same["recomputed_rooms"], ["bedroom", "living_room"])
+        self.assertEqual(res_q_same["invalidated_rooms"], [])
+
+        # 3. Relocate tablet_anchor to (3.5, 5.0, 0.9) during quiet recalibration
+        res_q_moved = rfmap_calibrate.run_calibration(
+            mode="quiet",
+            calibration_path=cal_path,
+            frames=[{"bssids": {b1: -70.0, b2: -43.0}} for _ in range(5)],
+            tablet_anchor=(3.5, 5.0, 0.9),
+        )
+        self.assertEqual(res_q_moved["status"], "OK")
+        self.assertEqual(res_q_moved["recomputed_rooms"], [])
+        self.assertEqual(res_q_moved["invalidated_rooms"], ["bedroom", "living_room"])
+
+        cal_moved = RoomCalibrationStore(cal_path).load()
+        assert cal_moved is not None
+        self.assertEqual(
+            cal_moved["floorplan"]["tablet_anchor"],
+            {"x": 3.5, "y": 5.0, "z": 0.9},
+        )
+        for rid in ("bedroom", "living_room", "kitchen"):
+            self.assertFalse(cal_moved["rooms"][rid]["calibrated"])
+            self.assertEqual(cal_moved["rooms"][rid]["bssid_profiles"], {})
+            self.assertEqual(cal_moved["rooms"][rid]["sample_count"], 0)
+
+        worker = rfmap_worker.RfmapInferenceWorker(out_dir=out_dir)
+        state_moved = worker.run_once(
+            {
+                b1: {"rssi_dbm": -70.0, "variance_dbm2": 0.04},
+                b2: {"rssi_dbm": -49.0, "variance_dbm2": 2.0},
+            },
+            sample_ts=now,
+            now=now,
+        )
+        self.assertEqual(state_moved["overall_state"], STATE_STANDBY)
+        self.assertEqual(state_moved["reason"], REASON_UNCALIBRATED)
+        self.assertIsNone(state_moved["active_room"])
+
+        g2_moved = rfmap_gates.evaluate_gate_2(out_dir, now=now)
+        self.assertEqual(g2_moved["status"], "FAIL")
+        self.assertEqual(g2_moved["calibrated_rooms"], 0)
+        self.assertIn("zero calibrated rooms", g2_moved["reason"])
+
+        # 4. Re-walk bedroom at new anchor -> scorer detects occupancy and Gate 2 passes
+        res_rewalk = rfmap_calibrate.run_calibration(
+            mode="room",
+            room_id="bedroom",
+            calibration_path=cal_path,
+            frames=[{"bssids": {b1: -70.0, b2: -49.0}} for _ in range(5)],
+        )
+        self.assertEqual(res_rewalk["status"], "OK")
+        state_rewalk = worker.run_once(
+            {
+                b1: {"rssi_dbm": -70.0, "variance_dbm2": 0.04},
+                b2: {"rssi_dbm": -49.0, "variance_dbm2": 0.04},
+            },
+            sample_ts=now,
+            now=now,
+        )
+        self.assertEqual(state_rewalk["overall_state"], STATE_OCCUPIED)
+        self.assertEqual(state_rewalk["active_room"], "bedroom")
+        g2_rewalk = rfmap_gates.evaluate_gate_2(out_dir, now=now)
+        self.assertEqual(g2_rewalk["status"], "PASS", g2_rewalk)
+        self.assertEqual(g2_rewalk["calibrated_rooms"], 1)
+
+        # 5. Change ceiling_z_m during quiet recalibration -> invalidates bedroom
+        res_q_ceiling = rfmap_calibrate.run_calibration(
+            mode="quiet",
+            calibration_path=cal_path,
+            frames=[{"bssids": {b1: -70.0, b2: -43.0}} for _ in range(5)],
+            ceiling_z_m=3.0,
+        )
+        self.assertEqual(res_q_ceiling["status"], "OK")
+        self.assertEqual(res_q_ceiling["recomputed_rooms"], [])
+        self.assertEqual(res_q_ceiling["invalidated_rooms"], ["bedroom"])
+
+        cal_ceiling = RoomCalibrationStore(cal_path).load()
+        assert cal_ceiling is not None
+        self.assertFalse(cal_ceiling["rooms"]["bedroom"]["calibrated"])
+        self.assertEqual(cal_ceiling["rooms"]["bedroom"]["bssid_profiles"], {})
+        self.assertEqual(cal_ceiling["rooms"]["bedroom"]["sample_count"], 0)
+
+        state_ceiling = worker.run_once(
+            {
+                b1: {"rssi_dbm": -70.0, "variance_dbm2": 0.04},
+                b2: {"rssi_dbm": -49.0, "variance_dbm2": 0.04},
+            },
+            sample_ts=now,
+            now=now,
+        )
+        self.assertEqual(state_ceiling["overall_state"], STATE_STANDBY)
+        self.assertEqual(state_ceiling["reason"], REASON_UNCALIBRATED)
+        g2_ceiling = rfmap_gates.evaluate_gate_2(out_dir, now=now)
+        self.assertEqual(g2_ceiling["status"], "FAIL")
+        self.assertEqual(g2_ceiling["calibrated_rooms"], 0)
+
+    def test_room_calibration_rejects_geometry_change_without_overwriting_disk(
+        self,
+    ) -> None:
+        out_dir = self.tmpdir / "cal_room_geometry_guard"
+        out_dir.mkdir()
+        cal_path = out_dir / "room_calibration.json"
+        b1 = "aa:bb:cc:dd:ee:01"
+        b2 = "aa:bb:cc:dd:ee:02"
+
+        self.assertEqual(
+            rfmap_calibrate.run_calibration(
+                mode="quiet",
+                calibration_path=cal_path,
+                frames=[{"bssids": {b1: -58.0, b2: -60.0}} for _ in range(5)],
+                tablet_anchor=(8.5, 5.5, 0.9),
+                ceiling_z_m=2.6,
+            )["status"],
+            "OK",
+        )
+        self.assertEqual(
+            rfmap_calibrate.run_calibration(
+                mode="room",
+                room_id="living_room",
+                calibration_path=cal_path,
+                frames=[{"bssids": {b1: -66.0, b2: -60.0}} for _ in range(5)],
+            )["status"],
+            "OK",
+        )
+        before_bytes = cal_path.read_bytes()
+
+        res_anchor = rfmap_calibrate.run_calibration(
+            mode="room",
+            room_id="bedroom",
+            calibration_path=cal_path,
+            frames=[{"bssids": {b1: -58.0, b2: -68.0}} for _ in range(5)],
+            tablet_anchor=(3.5, 5.0, 0.9),
+        )
+        self.assertEqual(res_anchor["status"], STATE_STANDBY)
+        self.assertEqual(res_anchor["reason"], "GEOMETRY_CHANGED_RECALIBRATE_QUIET")
+        self.assertEqual(cal_path.read_bytes(), before_bytes)
+
+        res_ceiling = rfmap_calibrate.run_calibration(
+            mode="room",
+            room_id="bedroom",
+            calibration_path=cal_path,
+            frames=[{"bssids": {b1: -58.0, b2: -68.0}} for _ in range(5)],
+            ceiling_z_m=3.1,
+        )
+        self.assertEqual(res_ceiling["status"], STATE_STANDBY)
+        self.assertEqual(res_ceiling["reason"], "GEOMETRY_CHANGED_RECALIBRATE_QUIET")
+        self.assertEqual(cal_path.read_bytes(), before_bytes)
+
+    def test_geometry_provenance_enforced_on_disk_edits_malformed_and_legacy(
+        self,
+    ) -> None:
+        out_dir = self.tmpdir / "cal_geometry_provenance"
+        out_dir.mkdir()
+        cal_path = out_dir / "room_calibration.json"
+        b1 = "aa:bb:cc:dd:ee:01"
+        b2 = "aa:bb:cc:dd:ee:02"
+        now = 1_750_000_000.0
+
+        res_q = rfmap_calibrate.run_calibration(
+            mode="quiet",
+            calibration_path=cal_path,
+            frames=[{"bssids": {b1: -60.0, b2: -60.0}} for _ in range(5)],
+            tablet_anchor=(8.5, 5.5, 0.9),
+            ceiling_z_m=2.6,
+        )
+        self.assertEqual(res_q["status"], "OK")
+        active_epoch = res_q["quiet_baseline_epoch"]
+
+        for rid, b1_val, b2_val in (
+            ("living_room", -52.0, -60.0),
+            ("bedroom", -60.0, -52.0),
+        ):
+            self.assertEqual(
+                rfmap_calibrate.run_calibration(
+                    mode="room",
+                    room_id=rid,
+                    calibration_path=cal_path,
+                    frames=[{"bssids": {b1: b1_val, b2: b2_val}} for _ in range(5)],
+                )["status"],
+                "OK",
+            )
+
+        cal = RoomCalibrationStore(cal_path).load()
+        assert cal is not None
+        quiet = cal["quiet_baseline"]
+        lr_prof = cal["rooms"]["living_room"]
+        anchor = {"x": 8.5, "y": 5.5, "z": 0.9}
+
+        # 1. Direct helper checks: match, tolerance, mismatch, malformed, legacy
+        self.assertTrue(
+            is_room_calibrated(
+                lr_prof,
+                quiet,
+                quiet_baseline_epoch=active_epoch,
+                expected_tablet_anchor=anchor,
+                expected_ceiling_z_m=2.6,
+            )
+        )
+        self.assertTrue(
+            is_room_calibrated(
+                lr_prof,
+                quiet,
+                quiet_baseline_epoch=active_epoch,
+                expected_tablet_anchor={"x": 8.50005, "y": 5.5, "z": 0.9},
+                expected_ceiling_z_m=2.60005,
+            )
+        )
+        self.assertFalse(
+            is_room_calibrated(
+                lr_prof,
+                quiet,
+                quiet_baseline_epoch=active_epoch,
+                expected_tablet_anchor={"x": 8.501, "y": 5.5, "z": 0.9},
+                expected_ceiling_z_m=2.6,
+            )
+        )
+        self.assertFalse(
+            is_room_calibrated(
+                lr_prof,
+                quiet,
+                quiet_baseline_epoch=active_epoch,
+                expected_tablet_anchor=anchor,
+                expected_ceiling_z_m=2.601,
+            )
+        )
+
+        # Malformed room-level geometry values (booleans, non-finite, missing axes, non-positive)
+        for bad_anchor in (
+            None,
+            True,
+            {"x": True, "y": 5.5, "z": 0.9},
+            {"x": float("nan"), "y": 5.5, "z": 0.9},
+            {"x": float("inf"), "y": 5.5, "z": 0.9},
+            {"x": 8.5, "y": 5.5},
+        ):
+            self.assertFalse(
+                is_room_calibrated(dict(lr_prof, tablet_anchor=bad_anchor), quiet),
+                f"expected False for bad room tablet_anchor={bad_anchor!r}",
+            )
+        for bad_ceiling in (None, True, False, float("nan"), float("inf"), 0.0, -2.6, "2.6"):
+            self.assertFalse(
+                is_room_calibrated(dict(lr_prof, ceiling_z_m=bad_ceiling), quiet),
+                f"expected False for bad room ceiling_z_m={bad_ceiling!r}",
+            )
+
+        # Legacy profile without room-level geometry fails closed when expected geometry is provided
+        legacy_prof = {
+            k: v
+            for k, v in lr_prof.items()
+            if k not in ("tablet_anchor", "ceiling_z_m")
+        }
+        missing_anchor_prof = {k: v for k, v in lr_prof.items() if k != "tablet_anchor"}
+        missing_ceiling_prof = {k: v for k, v in lr_prof.items() if k != "ceiling_z_m"}
+        self.assertFalse(
+            is_room_calibrated(
+                legacy_prof,
+                quiet,
+                quiet_baseline_epoch=active_epoch,
+                expected_tablet_anchor=anchor,
+                expected_ceiling_z_m=2.6,
+            )
+        )
+        self.assertFalse(
+            is_room_calibrated(
+                legacy_prof,
+                quiet,
+                quiet_baseline_epoch=active_epoch,
+                expected_tablet_anchor=anchor,
+                expected_ceiling_z_m=None,
+            )
+        )
+        self.assertFalse(
+            is_room_calibrated(
+                legacy_prof,
+                quiet,
+                quiet_baseline_epoch=active_epoch,
+                expected_tablet_anchor=None,
+                expected_ceiling_z_m=2.6,
+            )
+        )
+        self.assertFalse(
+            is_room_calibrated(
+                missing_anchor_prof,
+                quiet,
+                quiet_baseline_epoch=active_epoch,
+                expected_tablet_anchor=anchor,
+                expected_ceiling_z_m=2.6,
+            )
+        )
+        self.assertFalse(
+            is_room_calibrated(
+                missing_ceiling_prof,
+                quiet,
+                quiet_baseline_epoch=active_epoch,
+                expected_tablet_anchor=anchor,
+                expected_ceiling_z_m=2.6,
+            )
+        )
+        # Standalone check without expected geometry remains compatible
+        self.assertTrue(is_room_calibrated(legacy_prof, quiet))
+
+        # Untagged legacy profiles on disk -> scorer STANDBY/UNCALIBRATED, Gate 2 FAIL,
+        # and quiet recalibration invalidates them without stamping a new baseline_epoch
+        # or inventing geometry.
+        untagged_cal = json.loads(json.dumps(cal))
+        for rid in ("living_room", "bedroom"):
+            untagged_cal["rooms"][rid].pop("tablet_anchor", None)
+            untagged_cal["rooms"][rid].pop("ceiling_z_m", None)
+        RoomCalibrationStore(cal_path).save(untagged_cal)
+
+        untagged_scorer = RoomOccupancyScorer(calibration=untagged_cal)
+        untagged_score = untagged_scorer.score(
+            {
+                b1: {"rssi_dbm": -52.0, "variance_dbm2": 0.0},
+                b2: {"rssi_dbm": -60.0, "variance_dbm2": 0.0},
+            },
+            sample_ts=now,
+            now=now,
+        )
+        self.assertEqual(untagged_score["overall_state"], STATE_STANDBY)
+        self.assertEqual(untagged_score["reason"], REASON_UNCALIBRATED)
+
+        worker = rfmap_worker.RfmapInferenceWorker(out_dir=out_dir)
+        state_untagged = worker.run_once(
+            {
+                b1: {"rssi_dbm": -52.0, "variance_dbm2": 0.0},
+                b2: {"rssi_dbm": -60.0, "variance_dbm2": 0.0},
+            },
+            sample_ts=now,
+            now=now,
+        )
+        self.assertEqual(state_untagged["overall_state"], STATE_STANDBY)
+        self.assertEqual(state_untagged["reason"], REASON_UNCALIBRATED)
+        g2_untagged = rfmap_gates.evaluate_gate_2(out_dir, now=now)
+        self.assertEqual(g2_untagged["status"], "FAIL")
+        self.assertEqual(g2_untagged["calibrated_rooms"], 0)
+
+        res_q_untagged = rfmap_calibrate.run_calibration(
+            mode="quiet",
+            calibration_path=cal_path,
+            frames=[{"bssids": {b1: -60.0, b2: -60.0}} for _ in range(5)],
+        )
+        self.assertEqual(res_q_untagged["status"], "OK")
+        self.assertEqual(res_q_untagged["recomputed_rooms"], [])
+        self.assertEqual(res_q_untagged["invalidated_rooms"], ["bedroom", "living_room"])
+        new_epoch = res_q_untagged["quiet_baseline_epoch"]
+        self.assertNotEqual(new_epoch, active_epoch)
+        reloaded_untagged = RoomCalibrationStore(cal_path).load()
+        assert reloaded_untagged is not None
+        for rid in ("living_room", "bedroom"):
+            prof = reloaded_untagged["rooms"][rid]
+            self.assertFalse(prof["calibrated"])
+            self.assertEqual(prof["baseline_epoch"], active_epoch)
+            self.assertNotIn("tablet_anchor", prof)
+            self.assertNotIn("ceiling_z_m", prof)
+
+        # 2. On-disk edit to floorplan.tablet_anchor -> scorer STANDBY & Gate 2 FAIL
+        edited_anchor_cal = json.loads(json.dumps(cal))
+        edited_anchor_cal["floorplan"]["tablet_anchor"] = {"x": 3.5, "y": 5.0, "z": 0.9}
+        RoomCalibrationStore(cal_path).save(edited_anchor_cal)
+
+        worker = rfmap_worker.RfmapInferenceWorker(out_dir=out_dir)
+        state_anchor = worker.run_once(
+            {
+                b1: {"rssi_dbm": -52.0, "variance_dbm2": 0.0},
+                b2: {"rssi_dbm": -60.0, "variance_dbm2": 0.0},
+            },
+            sample_ts=now,
+            now=now,
+        )
+        self.assertEqual(state_anchor["overall_state"], STATE_STANDBY)
+        self.assertEqual(state_anchor["reason"], REASON_UNCALIBRATED)
+        g2_anchor = rfmap_gates.evaluate_gate_2(out_dir, now=now)
+        self.assertEqual(g2_anchor["status"], "FAIL")
+        self.assertEqual(g2_anchor["calibrated_rooms"], 0)
+
+        # 3. On-disk edit to floorplan.meta.ceiling_z_m -> scorer STANDBY & Gate 2 FAIL
+        edited_ceiling_cal = json.loads(json.dumps(cal))
+        edited_ceiling_cal["floorplan"]["meta"]["ceiling_z_m"] = 3.2
+        RoomCalibrationStore(cal_path).save(edited_ceiling_cal)
+
+        state_ceiling = worker.run_once(
+            {
+                b1: {"rssi_dbm": -52.0, "variance_dbm2": 0.0},
+                b2: {"rssi_dbm": -60.0, "variance_dbm2": 0.0},
+            },
+            sample_ts=now,
+            now=now,
+        )
+        self.assertEqual(state_ceiling["overall_state"], STATE_STANDBY)
+        self.assertEqual(state_ceiling["reason"], REASON_UNCALIBRATED)
+        g2_ceiling = rfmap_gates.evaluate_gate_2(out_dir, now=now)
+        self.assertEqual(g2_ceiling["status"], "FAIL")
+        self.assertEqual(g2_ceiling["calibrated_rooms"], 0)
+
+        # 4. Malformed room-level boolean/non-finite geometry -> scorer STANDBY & Gate 2 FAIL
+        malformed_cal = json.loads(json.dumps(cal))
+        malformed_cal["rooms"]["living_room"]["tablet_anchor"] = {
+            "x": True,
+            "y": 5.5,
+            "z": 0.9,
+        }
+        malformed_cal["rooms"]["bedroom"]["ceiling_z_m"] = False
+        RoomCalibrationStore(cal_path).save(malformed_cal)
+
+        state_malformed = worker.run_once(
+            {
+                b1: {"rssi_dbm": -52.0, "variance_dbm2": 0.0},
+                b2: {"rssi_dbm": -60.0, "variance_dbm2": 0.0},
+            },
+            sample_ts=now,
+            now=now,
+        )
+        self.assertEqual(state_malformed["overall_state"], STATE_STANDBY)
+        self.assertEqual(state_malformed["reason"], REASON_UNCALIBRATED)
+        g2_malformed = rfmap_gates.evaluate_gate_2(out_dir, now=now)
+        self.assertEqual(g2_malformed["status"], "FAIL")
+        self.assertEqual(g2_malformed["calibrated_rooms"], 0)
+
+        # Direct in-memory NaN room geometry -> RoomOccupancyScorer falls back to STANDBY
+        nan_cal = json.loads(json.dumps(cal))
+        nan_cal["rooms"]["living_room"]["tablet_anchor"]["x"] = float("nan")
+        nan_cal["rooms"]["bedroom"]["ceiling_z_m"] = float("inf")
+        nan_scorer = RoomOccupancyScorer(calibration=nan_cal)
+        nan_state = nan_scorer.score(
+            {
+                b1: {"rssi_dbm": -52.0, "variance_dbm2": 0.0},
+                b2: {"rssi_dbm": -60.0, "variance_dbm2": 0.0},
+            },
+            sample_ts=now,
+            now=now,
+        )
+        self.assertEqual(nan_state["overall_state"], STATE_STANDBY)
+        self.assertEqual(nan_state["reason"], REASON_UNCALIBRATED)
 
     def test_gate_3_enforces_elapsed_duration_positive_rss_and_zero_restarts(self) -> None:
         def _eval_soak(name: str, payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -4578,6 +5330,128 @@ class TestCalibrationLockSerialization(unittest.TestCase):
             str(payload_io["reason"]).startswith(STANDBY_LOCK_IO_ERROR_PREFIX),
             f"expected {STANDBY_LOCK_IO_ERROR_PREFIX}*, got {payload_io['reason']!r}",
         )
+
+    def test_worker_run_once_survives_event_log_symlink_and_enospc_and_recovers(
+        self,
+    ) -> None:
+        now = 1_750_000_000.0
+        fp, cal, bssids = _build_synthetic_8room_fixture(with_ap_anchors=False)
+        out_dir = self.tmpdir / "worker_event_log_faults"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        RoomCalibrationStore(out_dir / "room_calibration.json").save(cal)
+
+        quiet_live = {
+            b: {"rssi_dbm": -58.0, "variance_dbm2": 0.04} for b in bssids
+        }
+
+        def _occupied_live(room_id: str) -> Dict[str, Dict[str, float]]:
+            room_idx = [r.room_id for r in fp.rooms].index(room_id)
+            return {
+                b: (
+                    {"rssi_dbm": -66.0, "variance_dbm2": 4.0}
+                    if b_idx == room_idx
+                    else (
+                        {"rssi_dbm": -59.5, "variance_dbm2": 0.16}
+                        if b_idx == (room_idx + 1) % 8
+                        else {"rssi_dbm": -58.0, "variance_dbm2": 0.06}
+                    )
+                )
+                for b_idx, b in enumerate(bssids)
+            }
+
+        victim = self.tmpdir / "events_victim.txt"
+        victim.write_text("DO_NOT_MODIFY\n", encoding="utf-8")
+        events_path = out_dir / "occupancy_events.jsonl"
+        os.symlink(victim, events_path)
+
+        worker = rfmap_worker.RfmapInferenceWorker(
+            out_dir=out_dir,
+            floorplan=fp,
+        )
+
+        with mock.patch.object(
+            rfmap_worker, "write_json_atomic", wraps=write_json_atomic
+        ) as mock_write:
+            # Cycle 1: symlinked event log fails non-fatally; state transitions still advance
+            res1 = worker.run_once(quiet_live, sample_ts=now, now=now)
+            self.assertEqual(mock_write.call_count, 1)
+            self.assertEqual(res1["overall_state"], STATE_QUIET)
+            self.assertEqual(worker._last_overall_state, STATE_QUIET)
+            self.assertIsNone(worker._last_active_room)
+            self.assertEqual(res1["event_log"]["status"], EVENT_LOG_DEGRADED)
+            self.assertEqual(res1["event_log"]["reason"], EVENT_LOG_UNSAFE_SYMLINK)
+            self.assertEqual(res1["event_log"]["errno"], errno.ELOOP)
+            self.assertEqual(res1["event_log"]["dropped_count"], 1)
+            self.assertEqual(victim.read_text(encoding="utf-8"), "DO_NOT_MODIFY\n")
+
+            persisted1 = load_json_opt(worker.state_path)
+            assert persisted1 is not None
+            self.assertEqual(persisted1["event_log"], res1["event_log"])
+
+            # Cycle 2: same state (no transition) does not increment dropped_count
+            res2 = worker.run_once(quiet_live, sample_ts=now + 1.0, now=now + 1.0)
+            self.assertEqual(mock_write.call_count, 2)
+            self.assertEqual(res2["event_log"]["status"], EVENT_LOG_DEGRADED)
+            self.assertEqual(res2["event_log"]["reason"], EVENT_LOG_UNSAFE_SYMLINK)
+            self.assertEqual(res2["event_log"]["dropped_count"], 1)
+
+            # Clear symlink fault -> next transition recovers and retains cumulative dropped_count
+            events_path.unlink()
+            res3 = worker.run_once(
+                _occupied_live("kitchen"), sample_ts=now + 2.0, now=now + 2.0
+            )
+            self.assertEqual(mock_write.call_count, 3)
+            self.assertEqual(res3["overall_state"], STATE_OCCUPIED)
+            self.assertEqual(res3["active_room"], "kitchen")
+            self.assertEqual(worker._last_overall_state, STATE_OCCUPIED)
+            self.assertEqual(worker._last_active_room, "kitchen")
+            self.assertEqual(res3["event_log"]["status"], EVENT_LOG_OK)
+            self.assertEqual(res3["event_log"]["reason"], EVENT_LOG_OK)
+            self.assertIsNone(res3["event_log"]["errno"])
+            self.assertEqual(res3["event_log"]["dropped_count"], 1)
+
+            persisted3 = load_json_opt(worker.state_path)
+            assert persisted3 is not None
+            self.assertEqual(persisted3["event_log"], res3["event_log"])
+            lines_after_3 = events_path.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(lines_after_3), 1)
+            self.assertEqual(json.loads(lines_after_3[0])["active_room"], "kitchen")
+
+            # Cycle 4: simulated ENOSPC fails non-fatally and advances state
+            with mock.patch.object(
+                worker._events_writer,
+                "append",
+                side_effect=OSError(errno.ENOSPC, "No space left on device"),
+            ):
+                res4 = worker.run_once(
+                    quiet_live, sample_ts=now + 3.0, now=now + 3.0
+                )
+            self.assertEqual(mock_write.call_count, 4)
+            self.assertEqual(res4["overall_state"], STATE_QUIET)
+            self.assertEqual(worker._last_overall_state, STATE_QUIET)
+            self.assertIsNone(worker._last_active_room)
+            self.assertEqual(res4["event_log"]["status"], EVENT_LOG_DEGRADED)
+            self.assertEqual(
+                res4["event_log"]["reason"],
+                f"{EVENT_LOG_IO_ERROR_PREFIX}{errno.ENOSPC}",
+            )
+            self.assertEqual(res4["event_log"]["errno"], errno.ENOSPC)
+            self.assertEqual(res4["event_log"]["dropped_count"], 2)
+
+            # Cycle 5: ENOSPC clears -> recovers to OK while retaining dropped_count=2
+            res5 = worker.run_once(
+                _occupied_live("living_room"), sample_ts=now + 4.0, now=now + 4.0
+            )
+            self.assertEqual(mock_write.call_count, 5)
+            self.assertEqual(res5["overall_state"], STATE_OCCUPIED)
+            self.assertEqual(res5["active_room"], "living_room")
+            self.assertEqual(res5["event_log"]["status"], EVENT_LOG_OK)
+            self.assertEqual(res5["event_log"]["reason"], EVENT_LOG_OK)
+            self.assertIsNone(res5["event_log"]["errno"])
+            self.assertEqual(res5["event_log"]["dropped_count"], 2)
+            lines_after_5 = events_path.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(lines_after_5), 2)
+            self.assertEqual(json.loads(lines_after_5[1])["active_room"], "living_room")
 
 
 if __name__ == "__main__":
