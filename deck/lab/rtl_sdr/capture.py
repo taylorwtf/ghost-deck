@@ -439,7 +439,11 @@ class RtlCaptureRunner:
         if not devices:
             dev_usb = (env_checks or {}).get("dev_bus_usb") or {}
             sysfs_usb = (env_checks or {}).get("sysfs_usb") or {}
-            if not sysfs_usb.get("visible") and dev_usb.get("inaccessible_nodes", 0) > 0:
+            if dev_usb.get("exists") is False or dev_usb.get("is_dir") is False:
+                return False, "USB_FS_MISSING:/dev/bus/usb", [], None
+            if dev_usb.get("accessible") is False or (
+                not sysfs_usb.get("visible") and dev_usb.get("inaccessible_nodes", 0) > 0
+            ):
                 return False, "USB_PERMISSION_DENIED:/dev/bus/usb", [], None
             return False, "NO_DONGLE_ATTACHED", [], None
 
