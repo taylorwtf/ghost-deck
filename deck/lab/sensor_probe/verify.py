@@ -36,12 +36,26 @@ from deck.lab.sensor_probe import (
 from deck.lab.sensor_probe.io_utils import is_lock_held
 
 try:
-    from deck.lab.validation import parse_finite_float
+    from deck.lab.validation import (
+        argparse_non_negative_float,
+        argparse_positive_float,
+        parse_finite_float,
+        require_int,
+        require_non_negative_float,
+        require_positive_float,
+    )
 except ImportError:  # pragma: no cover - direct script execution inside chroot
     _lab_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     if _lab_dir not in sys.path:
         sys.path.append(_lab_dir)
-    from validation import parse_finite_float  # type: ignore
+    from validation import (  # type: ignore
+        argparse_non_negative_float,
+        argparse_positive_float,
+        parse_finite_float,
+        require_int,
+        require_non_negative_float,
+        require_positive_float,
+    )
 
 TARGET_GRAVITY_MPS2 = 9.81
 GRAVITY_TOLERANCE_MPS2 = 0.5
@@ -113,8 +127,13 @@ def verify_gravity(
     min_samples: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Verify consecutive stationary gravity readings stay within 9.81 +/- 0.5 m/s^2."""
+    min_duration_s = require_non_negative_float(min_duration_s, "min_duration_s")
+    target_g = require_positive_float(target_g, "target_g")
+    tolerance = require_non_negative_float(tolerance, "tolerance")
+    max_gap_s = require_non_negative_float(max_gap_s, "max_gap_s")
+
     if min_samples is not None:
-        required_min_samples = max(1, int(min_samples))
+        required_min_samples = require_int(min_samples, "min_samples", min_value=1)
     elif min_duration_s > 0:
         if math.isfinite(max_gap_s) and max_gap_s > 0:
             required_min_samples = max(2, math.ceil(min_duration_s / max_gap_s) + 1)
@@ -149,14 +168,13 @@ def verify_gravity(
                 g = None
         elif raw_g is None and isinstance(rec.get("accel"), dict):
             a = rec["accel"]
-            try:
-                ax = float(a["x"])
-                ay = float(a["y"])
-                az = float(a["z"])
-                if math.isfinite(ax) and math.isfinite(ay) and math.isfinite(az):
-                    g = math.sqrt(ax ** 2 + ay ** 2 + az ** 2)
-            except (KeyError, TypeError, ValueError):
-                g = None
+            ax = parse_finite_float(a.get("x"), allow_str=True)
+            ay = parse_finite_float(a.get("y"), allow_str=True)
+            az = parse_finite_float(a.get("z"), allow_str=True)
+            if ax is not None and ay is not None and az is not None:
+                cand = math.hypot(ax, ay, az)
+                if math.isfinite(cand):
+                    g = cand
 
         if g is not None:
             gravity_sample_count += 1
@@ -257,6 +275,10 @@ def verify_heading_sweep(
     max_step_deg: float = 45.0,
 ) -> Dict[str, Any]:
     """Verify 360-degree heading sweep covers all cardinal bearings smoothly."""
+    cardinal_tolerance_deg = require_non_negative_float(
+        cardinal_tolerance_deg, "cardinal_tolerance_deg"
+    )
+    max_step_deg = require_positive_float(max_step_deg, "max_step_deg")
     headings: List[float] = []
     invalid_sample_count = 0
     for rec in ticks:
@@ -345,6 +367,7 @@ def verify_barometer(
     min_delta_hpa: float = 0.05,
 ) -> Dict[str, Any]:
     """Verify barometer either logs a real elevation delta or reports STANDBY cleanly."""
+    min_delta_hpa = require_positive_float(min_delta_hpa, "min_delta_hpa")
     pressures: List[float] = []
     baro_statuses: set[str] = set()
     standby_pressure_violations = 0
@@ -365,7 +388,7 @@ def verify_barometer(
             if isinstance(baro_status, str) and baro_status.startswith("STANDBY"):
                 standby_pressure_violations += 1
             parsed = parse_finite_float(raw_pressure, allow_str=True)
-            if parsed is None:
+            if parsed is None or parsed <= 0.0:
                 invalid_sample_count += 1
             else:
                 pressures.append(parsed)
@@ -508,7 +531,7 @@ def verify_shutdown_cleanup(
             is_zero = (
                 current_val == "0"
                 if path_exists
-                else bool(item.get("disabled"))
+                else (item.get("disabled") is True)
             )
             if not is_zero:
                 all_disabled = False
@@ -646,6 +669,14 @@ def verify_run(
     }
 
 
+def _argparse_positive_int(raw: str) -> int:
+    """argparse ``type=`` converter accepting only integers >= 1."""
+    try:
+        return require_int(raw, "value", min_value=1)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Verify Ghost Deck lab 9-DOF + barometer fusion logs."
@@ -653,14 +684,26 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--jsonl-file", default=DEFAULT_JSONL_FILE)
     parser.add_argument("--state-file", default=DEFAULT_STATE_FILE)
     parser.add_argument("--lock-file", default=DEFAULT_LOCK_FILE)
-    parser.add_argument("--min-gravity-duration", type=float, default=30.0)
+    parser.add_argument(
+        "--min-gravity-duration",
+        type=argparse_non_negative_float,
+        default=30.0,
+    )
     parser.add_argument(
         "--max-gravity-gap",
-        type=float,
+        type=argparse_non_negative_float,
         default=DEFAULT_MAX_GRAVITY_GAP_S,
     )
-    parser.add_argument("--min-gravity-samples", type=int, default=None)
-    parser.add_argument("--min-baro-delta", type=float, default=0.05)
+    parser.add_argument(
+        "--min-gravity-samples",
+        type=_argparse_positive_int,
+        default=None,
+    )
+    parser.add_argument(
+        "--min-baro-delta",
+        type=argparse_positive_float,
+        default=0.05,
+    )
     parser.add_argument("--skip-shutdown-check", action="store_true")
     parser.add_argument("--json", action="store_true")
     return parser
@@ -679,7 +722,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         min_gravity_samples=args.min_gravity_samples,
     )
     if args.json:
-        print(json.dumps(report, indent=2, sort_keys=True))
+        print(json.dumps(report, indent=2, sort_keys=True, allow_nan=False))
     else:
         status = "PASS" if report["passed"] else "FAIL"
         print(f"=== Lab 9-DOF & Barometer Verification: {status} ===")
