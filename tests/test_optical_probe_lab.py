@@ -19,6 +19,7 @@ import tempfile
 import threading
 import time
 import unittest
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from unittest import mock
 
@@ -775,6 +776,59 @@ class TestStageBBackendsAndCorrelator(unittest.TestCase):
         self.assertEqual(s_standby.status, STATUS_STANDBY)
         self.assertEqual(s_standby.reason, "STANDBY_CAMERA_BUSY")
         self.assertIsNone(s_standby.mean_luma)
+
+    def test_android_helper_service_ipc_hardening_contract(self) -> None:
+        helper_dir = REPO_ROOT / "deck" / "lab" / "optical_probe" / "android_helper"
+        manifest_path = helper_dir / "AndroidManifest.xml"
+        service_path = (
+            helper_dir
+            / "src"
+            / "main"
+            / "java"
+            / "com"
+            / "local"
+            / "camera2bridge"
+            / "Camera2BridgeService.java"
+        )
+        readme_path = REPO_ROOT / "deck" / "lab" / "optical_probe" / "README.md"
+
+        android_ns = "{http://schemas.android.com/apk/res/android}"
+        tree = ET.parse(manifest_path)
+        root = tree.getroot()
+        services = root.findall(".//service")
+        self.assertTrue(services, "Expected at least one <service> in AndroidManifest.xml")
+
+        bridge_service = None
+        for svc in services:
+            name = svc.attrib.get(f"{android_ns}name")
+            exported = (svc.attrib.get(f"{android_ns}exported") or "").strip().lower()
+            permission = (svc.attrib.get(f"{android_ns}permission") or "").strip()
+            if name == ".Camera2BridgeService":
+                bridge_service = svc
+            if exported == "true":
+                self.assertTrue(
+                    bool(permission),
+                    f"Exported service {name!r} in AndroidManifest.xml must declare android:permission",
+                )
+
+        self.assertIsNotNone(bridge_service, "Camera2BridgeService missing from AndroidManifest.xml")
+        self.assertEqual(
+            (bridge_service.attrib.get(f"{android_ns}exported") or "").strip().lower(),
+            "false",
+            "Camera2BridgeService must set android:exported=\"false\"",
+        )
+
+        service_src = service_path.read_text(encoding="utf-8")
+        self.assertNotIn("EXTRA_OUTPUT_DIR", service_src)
+        self.assertNotIn('"output_dir"', service_src)
+        self.assertIn("return START_REDELIVER_INTENT;", service_src)
+        self.assertNotIn("return START_STICKY;", service_src)
+
+        readme_src = readme_path.read_text(encoding="utf-8")
+        self.assertIn("adb shell su -c 'am start-foreground-service", readme_src)
+        self.assertIn("adb shell su -c 'am startservice", readme_src)
+        self.assertNotIn("adb shell am start-foreground-service", readme_src)
+        self.assertNotIn("adb shell am startservice", readme_src)
 
     def test_camera2_bridge_standby_heartbeat_persists_past_stale_and_recovers_to_live(
         self,
