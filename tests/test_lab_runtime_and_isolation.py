@@ -224,6 +224,114 @@ class TestRuntimeHelper(unittest.TestCase):
             if w_fd not in closed_fds:
                 os.close(w_fd)
 
+    def test_rotating_jsonl_writer_try_append_non_fatal_and_strict_append_contract(
+        self,
+    ) -> None:
+        # 1. Regular file -> ok=True with bytes_written and structured to_dict()
+        regular = Path(self.tmpdir) / "try_regular.jsonl"
+        reg_writer = runtime.RotatingJsonlWriter(
+            regular, max_file_bytes=512, backup_count=2
+        )
+        ok_res = reg_writer.try_append({"seq": 1, "event": "ok"})
+        self.assertIsInstance(ok_res, runtime.JsonlAppendResult)
+        self.assertTrue(ok_res.ok)
+        self.assertGreater(ok_res.bytes_written, 0)
+        self.assertEqual(ok_res.reason, runtime.EVENT_LOG_OK)
+        self.assertIsNone(ok_res.errno)
+        self.assertEqual(ok_res.path, str(regular))
+        self.assertEqual(
+            ok_res.to_dict(),
+            {
+                "ok": True,
+                "bytes_written": ok_res.bytes_written,
+                "reason": runtime.EVENT_LOG_OK,
+                "errno": None,
+                "path": str(regular),
+            },
+        )
+        self.assertEqual(
+            json.loads(regular.read_text(encoding="utf-8").strip()),
+            {"seq": 1, "event": "ok"},
+        )
+
+        # 2. Symlink target -> ok=False with ELOOP, victim untouched, strict append raises
+        victim = Path(self.tmpdir) / "try_victim.txt"
+        victim.write_text("KEEP\n", encoding="utf-8")
+        sym_path = Path(self.tmpdir) / "try_sym.jsonl"
+        os.symlink(victim, sym_path)
+        sym_writer = runtime.RotatingJsonlWriter(
+            sym_path, max_file_bytes=512, backup_count=2
+        )
+        sym_res = sym_writer.try_append({"seq": 2})
+        self.assertFalse(sym_res.ok)
+        self.assertEqual(sym_res.bytes_written, 0)
+        self.assertEqual(sym_res.reason, runtime.EVENT_LOG_UNSAFE_SYMLINK)
+        self.assertEqual(sym_res.errno, errno.ELOOP)
+        self.assertEqual(sym_res.path, str(sym_path))
+        self.assertEqual(victim.read_text(encoding="utf-8"), "KEEP\n")
+        self.assertFalse(os.path.lexists(f"{sym_path}.1"))
+        with self.assertRaises(OSError) as ctx_sym:
+            sym_writer.append({"seq": 2})
+        self.assertEqual(ctx_sym.exception.errno, errno.ELOOP)
+
+        # 3. Dangling symlink -> ok=False with ELOOP, target not created
+        dangling_target = Path(self.tmpdir) / "try_dangling_target.txt"
+        dangling_link = Path(self.tmpdir) / "try_dangling.jsonl"
+        os.symlink(dangling_target, dangling_link)
+        dangling_writer = runtime.RotatingJsonlWriter(dangling_link, max_file_bytes=512)
+        dangling_res = dangling_writer.try_append({"seq": 3})
+        self.assertFalse(dangling_res.ok)
+        self.assertEqual(dangling_res.reason, runtime.EVENT_LOG_UNSAFE_SYMLINK)
+        self.assertEqual(dangling_res.errno, errno.ELOOP)
+        self.assertFalse(dangling_target.exists())
+        with self.assertRaises(OSError) as ctx_dangling:
+            dangling_writer.append({"seq": 3})
+        self.assertEqual(ctx_dangling.exception.errno, errno.ELOOP)
+
+        # 4. Directory target -> ok=False with EINVAL, strict append raises
+        dir_target = Path(self.tmpdir) / "try_dir.jsonl"
+        dir_target.mkdir()
+        dir_writer = runtime.RotatingJsonlWriter(dir_target, max_file_bytes=512)
+        dir_res = dir_writer.try_append({"seq": 4})
+        self.assertFalse(dir_res.ok)
+        self.assertEqual(dir_res.bytes_written, 0)
+        self.assertEqual(dir_res.reason, runtime.EVENT_LOG_NON_REGULAR)
+        self.assertEqual(dir_res.errno, errno.EINVAL)
+        with self.assertRaises(OSError) as ctx_dir:
+            dir_writer.append({"seq": 4})
+        self.assertEqual(ctx_dir.exception.errno, errno.EINVAL)
+
+        # 5. FIFO target -> ok=False with EINVAL without blocking, strict append raises
+        fifo_target = Path(self.tmpdir) / "try_fifo.jsonl"
+        os.mkfifo(fifo_target)
+        fifo_writer = runtime.RotatingJsonlWriter(fifo_target, max_file_bytes=512)
+        fifo_res = fifo_writer.try_append({"seq": 5})
+        self.assertFalse(fifo_res.ok)
+        self.assertEqual(fifo_res.bytes_written, 0)
+        self.assertEqual(fifo_res.reason, runtime.EVENT_LOG_NON_REGULAR)
+        self.assertEqual(fifo_res.errno, errno.EINVAL)
+        with self.assertRaises(OSError) as ctx_fifo:
+            fifo_writer.append({"seq": 5})
+        self.assertEqual(ctx_fifo.exception.errno, errno.EINVAL)
+
+        # 6. Simulated ENOSPC -> ok=False with numeric errno reason, strict append raises
+        enospc_err = OSError(errno.ENOSPC, "No space left on device")
+        with mock.patch.object(
+            runtime, "append_regular_bytes", side_effect=enospc_err
+        ):
+            enospc_res = reg_writer.try_append({"seq": 6})
+            self.assertFalse(enospc_res.ok)
+            self.assertEqual(enospc_res.bytes_written, 0)
+            self.assertEqual(
+                enospc_res.reason,
+                f"{runtime.EVENT_LOG_IO_ERROR_PREFIX}{errno.ENOSPC}",
+            )
+            self.assertEqual(enospc_res.errno, errno.ENOSPC)
+            self.assertEqual(enospc_res.path, str(regular))
+            with self.assertRaises(OSError) as ctx_enospc:
+                reg_writer.append({"seq": 6})
+            self.assertEqual(ctx_enospc.exception.errno, errno.ENOSPC)
+
     def test_sqlite_pruner_clock_guard_batches_and_size_cap(self) -> None:
         db_path = os.path.join(self.tmpdir, "test.db")
         conn = sqlite3.connect(db_path)
@@ -1499,6 +1607,96 @@ class TestExpandedRuntimeAndGates(unittest.TestCase):
         )
         self.assertEqual(strict_pass["status"], "PASS")
         self.assertEqual(strict_pass["production_restarts"], 0)
+
+    def test_shared_strict_numeric_and_boolean_validators(self) -> None:
+        for exported in (
+            "as_finite_number",
+            "as_strict_int",
+            "as_non_negative_int",
+            "as_positive_int",
+            "is_strict_true",
+            "is_strict_false",
+        ):
+            self.assertIn(exported, lab_gates.__all__)
+
+        # as_finite_number
+        self.assertEqual(lab_gates.as_finite_number(0), 0.0)
+        self.assertEqual(lab_gates.as_finite_number(-12.5), -12.5)
+        self.assertEqual(lab_gates.as_finite_number(48000), 48000.0)
+        for bad in (
+            True,
+            False,
+            None,
+            "12.5",
+            "false",
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            10**400,
+            [],
+            {},
+        ):
+            self.assertIsNone(
+                lab_gates.as_finite_number(bad),
+                f"as_finite_number should reject {bad!r}",
+            )
+
+        # as_strict_int
+        self.assertEqual(lab_gates.as_strict_int(0), 0)
+        self.assertEqual(lab_gates.as_strict_int(-15), -15)
+        self.assertEqual(lab_gates.as_strict_int(48000), 48000)
+        self.assertEqual(lab_gates.as_strict_int(48000.0), 48000)
+        self.assertEqual(lab_gates.as_strict_int(-15.0), -15)
+        for bad in (
+            True,
+            False,
+            None,
+            "48000",
+            "0",
+            48000.5,
+            -0.5,
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            [],
+        ):
+            self.assertIsNone(
+                lab_gates.as_strict_int(bad),
+                f"as_strict_int should reject {bad!r}",
+            )
+
+        # as_non_negative_int
+        self.assertEqual(lab_gates.as_non_negative_int(0), 0)
+        self.assertEqual(lab_gates.as_non_negative_int(0.0), 0)
+        self.assertEqual(lab_gates.as_non_negative_int(48000.0), 48000)
+        for bad in (-1, -1.0, True, False, 1.5, float("inf"), float("nan"), "0", None):
+            self.assertIsNone(
+                lab_gates.as_non_negative_int(bad),
+                f"as_non_negative_int should reject {bad!r}",
+            )
+
+        # as_positive_int
+        self.assertEqual(lab_gates.as_positive_int(1), 1)
+        self.assertEqual(lab_gates.as_positive_int(48000.0), 48000)
+        for bad in (0, 0.0, -1, -15, True, False, 1.5, float("inf"), float("nan"), "1", None):
+            self.assertIsNone(
+                lab_gates.as_positive_int(bad),
+                f"as_positive_int should reject {bad!r}",
+            )
+
+        # Strict boolean identity helpers
+        self.assertTrue(lab_gates.is_strict_true(True))
+        for non_true in (False, 1, 0, "true", "false", [True], None):
+            self.assertFalse(
+                lab_gates.is_strict_true(non_true),
+                f"is_strict_true should reject {non_true!r}",
+            )
+        self.assertTrue(lab_gates.is_strict_false(False))
+        for non_false in (True, 0, "", None, []):
+            self.assertFalse(
+                lab_gates.is_strict_false(non_false),
+                f"is_strict_false should reject {non_false!r}",
+            )
 
 
 class TestLabStructuralDriftGuard(unittest.TestCase):
