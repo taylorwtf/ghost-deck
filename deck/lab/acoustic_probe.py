@@ -520,6 +520,10 @@ def compute_psd(
 
     Returns (freqs_hz, power_bins, fft_size, frames_averaged).
     """
+    max_frames_int = as_positive_int(max_frames)
+    if max_frames_int is None:
+        return [], [], 0, 0
+
     n_samples = len(samples)
     if n_samples < 64:
         return [], [], 0, 0
@@ -540,10 +544,13 @@ def compute_psd(
     starts = list(range(0, n_samples - n_fft + 1, hop))
     if not starts:
         starts = [0]
-    if len(starts) > max_frames:
-        # Spread frames evenly across the capture window
-        step = (len(starts) - 1) / float(max_frames - 1)
-        starts = [starts[int(round(i * step))] for i in range(max_frames)]
+    if len(starts) > max_frames_int:
+        if max_frames_int == 1:
+            starts = [starts[0]]
+        else:
+            # Spread frames evenly across the capture window
+            step = (len(starts) - 1) / float(max_frames_int - 1)
+            starts = [starts[int(round(i * step))] for i in range(max_frames_int)]
 
     half_bins = n_fft // 2 + 1
     psd = [0.0] * half_bins
@@ -1131,24 +1138,61 @@ def analyze_fmcw(
     coherent mean stationary clutter profile across sweeps to measure beat SNR and
     inter-sweep motion contrast.
     """
-    nyquist = sample_rate / 2.0
-    f0 = float(freq_start_hz)
-    f1 = float(freq_end_hz)
-    bw = f1 - f0
-    if f0 <= 0.0 or bw <= 0.0 or f1 >= nyquist or sweep_s <= 0.0:
+    fs = _finite_float(sample_rate)
+    f0 = _finite_float(freq_start_hz)
+    f1 = _finite_float(freq_end_hz)
+    sweep_dur = _finite_float(sweep_s)
+    beat_lo = _finite_float(beat_min_hz)
+    beat_hi = _finite_float(beat_max_hz)
+    noise_lo = _finite_float(noise_lo_hz)
+    noise_hi = _finite_float(noise_hi_hz)
+    max_sweeps_limit = as_positive_int(max_sweeps)
+    if (
+        fs is None
+        or f0 is None
+        or f1 is None
+        or sweep_dur is None
+        or beat_lo is None
+        or beat_hi is None
+        or noise_lo is None
+        or noise_hi is None
+        or max_sweeps_limit is None
+        or fs <= 0.0
+    ):
         return None
 
-    sweep_frames = max(1, int(round(sample_rate * float(sweep_s))))
+    nyquist = fs / 2.0
+    bw = f1 - f0
+    if (
+        not math.isfinite(nyquist)
+        or not math.isfinite(bw)
+        or f0 <= 0.0
+        or bw <= 0.0
+        or f1 >= nyquist
+        or sweep_dur <= 0.0
+        or beat_lo < 0.0
+        or beat_hi <= beat_lo
+        or noise_lo < 0.0
+        or noise_hi <= noise_lo
+    ):
+        return None
+
+    sweep_frames_f = fs * sweep_dur
+    if not math.isfinite(sweep_frames_f):
+        return None
+    sweep_frames = max(1, int(round(sweep_frames_f)))
     if len(samples) < sweep_frames or sweep_frames < 64:
         return None
 
-    t_sweep = sweep_frames / float(sample_rate)
+    t_sweep = sweep_frames / fs
     k_slope = bw / t_sweep
+    if not math.isfinite(t_sweep) or not math.isfinite(k_slope) or k_slope <= 0.0:
+        return None
 
     # Analytic reference chirp exp(+j * phase(t)) places delayed echoes at +f_beat = +K*tau
     ref_exp = []
     for i in range(sweep_frames):
-        t = i / float(sample_rate)
+        t = i / fs
         phase = 2.0 * math.pi * (f0 * t + 0.5 * k_slope * t * t)
         ref_exp.append(complex(math.cos(phase), math.sin(phase)))
 
@@ -1160,21 +1204,20 @@ def analyze_fmcw(
         sync_offset = 0
         sync_peak_ratio = 0.0
         available_sweeps = len(samples) // sweep_frames
-    max_sweeps_limit = max(1, int(max_sweeps))
 
     win = _blackman_harris_window(sweep_frames)
     win_norm = sum(w * w for w in win)
     n_fft = _next_power_of_two(sweep_frames)
-    df = float(sample_rate) / float(n_fft)
+    df = fs / float(n_fft)
 
-    upper_freq = min(nyquist - df, max(noise_hi_hz, beat_max_hz) + 200.0)
+    upper_freq = min(nyquist - df, max(noise_hi, beat_hi) + 200.0)
     max_bin = min(n_fft // 2, int(math.ceil(upper_freq / df)) + 1)
     if max_bin < 8:
         return None
 
     freqs = [k * df for k in range(max_bin)]
-    beat_bins = [k for k, f in enumerate(freqs) if 0.0 <= f <= beat_max_hz]
-    noise_bins = [k for k, f in enumerate(freqs) if noise_lo_hz <= f <= noise_hi_hz]
+    beat_bins = [k for k, f in enumerate(freqs) if 0.0 <= f <= beat_hi]
+    noise_bins = [k for k, f in enumerate(freqs) if noise_lo <= f <= noise_hi]
     if not beat_bins or not noise_bins:
         return None
 
@@ -1182,7 +1225,7 @@ def analyze_fmcw(
     edge_len = max(1, sweep_frames // 8)
     block_len = min(
         edge_len,
-        max(1, int(round(float(sample_rate) / (2.0 * max(float(beat_max_hz), 250.0))))),
+        max(1, int(round(fs / (2.0 * max(beat_hi, 250.0))))),
     )
     block_win = _hann_window(block_len)
     block_win_sum = sum(block_win)
@@ -1239,7 +1282,7 @@ def analyze_fmcw(
             dechirped, sweep_frames - edge_len, sweep_frames, block_win, inv_block_win_sum_sq
         )
         lead_coh_pow = _coherent_segment_power(
-            dechirped, 0, edge_len, edge_win, edge_win_norm, beat_hz_m, sample_rate
+            dechirped, 0, edge_len, edge_win, edge_win_norm, beat_hz_m, fs
         )
         trail_coh_pow = _coherent_segment_power(
             dechirped,
@@ -1248,7 +1291,7 @@ def analyze_fmcw(
             edge_win,
             edge_win_norm,
             beat_hz_m,
-            sample_rate,
+            fs,
         )
         sweep_lead_coh_pow.append(lead_coh_pow)
         sweep_trail_coh_pow.append(trail_coh_pow)
@@ -1391,7 +1434,7 @@ def analyze_fmcw(
                 mot_psd[k] += (d.real * d.real + d.imag * d.imag) / win_norm * inv_var
 
         mot_bins = [
-            k for k, f in enumerate(freqs) if beat_min_hz <= f <= beat_max_hz
+            k for k, f in enumerate(freqs) if beat_lo <= f <= beat_hi
         ]
         if mot_bins:
             sidelobe_floor = norm_beat_pk_pow * (
@@ -1422,10 +1465,10 @@ def analyze_fmcw(
         "sweep_frames": sweep_frames,
         "sweeps_analyzed": n_sweeps,
         "sync_offset_samples": sync_offset,
-        "sync_offset_s": round(sync_offset / float(sample_rate), 6),
+        "sync_offset_s": round(sync_offset / fs, 6),
         "sync_peak_ratio": round(sync_peak_ratio, 2),
         "chirp_synced": chirp_synced,
-        "beat_band_hz": [beat_min_hz, beat_max_hz],
+        "beat_band_hz": [beat_lo, beat_hi],
         "beat_peak_hz": round(beat_pk_hz, 2),
         "beat_range_m": round(beat_range_m, 3),
         "beat_peak_power": beat_pk_pow,
@@ -1757,7 +1800,7 @@ def evaluate_graduation_gates(probes, active_probe=None, min_snr_db=10.0):
             continue
         if not _probe_capture_format_matches(p):
             continue
-        if "non_zero_frames" in p and as_positive_int(p.get("non_zero_frames")) is None:
+        if as_positive_int(p.get("non_zero_frames")) is None:
             continue
         spec = p.get("spectrum")
         if not isinstance(spec, dict) or not spec:
@@ -1777,7 +1820,7 @@ def evaluate_graduation_gates(probes, active_probe=None, min_snr_db=10.0):
                     continue
             elif not is_strict_true(chirp_synced):
                 continue
-            sweeps_val = _finite_float(spec.get("sweeps_analyzed"))
+            sweeps_val = as_positive_int(spec.get("sweeps_analyzed"))
             beat_snr_val = _finite_float(spec.get("beat_snr_db"))
             motion_contrast_val = _finite_float(spec.get("motion_contrast_db"))
             if (
@@ -1794,14 +1837,21 @@ def evaluate_graduation_gates(probes, active_probe=None, min_snr_db=10.0):
             doppler_resolved = spec.get("doppler_resolved")
             if doppler_resolved is not None and not is_strict_true(doppler_resolved):
                 continue
-            doppler_band = spec.get("doppler_band_hz")
-            if (
-                isinstance(doppler_band, (list, tuple))
-                and len(doppler_band) >= 1
-                and doppler_band[0] is not None
-            ):
+            if "doppler_band_hz" in spec:
+                doppler_band = spec["doppler_band_hz"]
+                if (
+                    not isinstance(doppler_band, (list, tuple))
+                    or len(doppler_band) != 2
+                ):
+                    continue
                 doppler_min_val = _finite_float(doppler_band[0])
-                if doppler_min_val is None or doppler_min_val <= 0.0:
+                doppler_max_val = _finite_float(doppler_band[1])
+                if (
+                    doppler_min_val is None
+                    or doppler_max_val is None
+                    or doppler_min_val <= 0.0
+                    or doppler_max_val <= doppler_min_val
+                ):
                     continue
             else:
                 doppler_min_val = 20.0

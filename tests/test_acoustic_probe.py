@@ -4195,5 +4195,259 @@ class TestNoiseFloorGuardsAndFailClosedGates(unittest.TestCase):
             self.assertEqual(spy_hf.call_count, 1)
 
 
+class TestAcousticProbePsdFmcwAndGate2Hardening(unittest.TestCase):
+    def test_compute_psd_handles_single_frame_and_invalid_max_frames(self):
+        fs = 48000
+        # 4096 samples with target_fft_size=512 yields multiple overlapping frames (starts > 1)
+        samples = [
+            0.5 * math.sin(2.0 * math.pi * 19000.0 * i / fs) for i in range(4096)
+        ]
+
+        # max_frames == 1 with multiple candidate frames must not divide by zero
+        freqs, psd, n_fft, n_avg = acoustic_probe.compute_psd(
+            samples, fs, max_frames=1, target_fft_size=512
+        )
+        self.assertEqual(n_fft, 512)
+        self.assertEqual(n_avg, 1)
+        self.assertEqual(len(freqs), n_fft // 2 + 1)
+        self.assertEqual(len(psd), n_fft // 2 + 1)
+        self.assertTrue(all(math.isfinite(p) for p in psd))
+
+        # Integer-valued float max_frames=2.0 remains accepted via as_positive_int
+        freqs2, psd2, n_fft2, n_avg2 = acoustic_probe.compute_psd(
+            samples, fs, max_frames=2.0, target_fft_size=512
+        )
+        self.assertEqual(n_fft2, 512)
+        self.assertEqual(n_avg2, 2)
+        self.assertEqual(len(freqs2), n_fft2 // 2 + 1)
+        self.assertEqual(len(psd2), n_fft2 // 2 + 1)
+
+        # Invalid max_frames values must return empty tuple without ZeroDivisionError
+        for bad_max_frames in (
+            0,
+            -1,
+            -10,
+            True,
+            False,
+            1.5,
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            None,
+            "4",
+        ):
+            self.assertEqual(
+                acoustic_probe.compute_psd(
+                    samples, fs, max_frames=bad_max_frames, target_fft_size=512
+                ),
+                ([], [], 0, 0),
+                "compute_psd must return empty result for max_frames=%r"
+                % (bad_max_frames,),
+            )
+
+    def test_analyze_fmcw_rejects_non_finite_overflow_and_invalid_parameters(self):
+        fs = 48000
+        samples = [
+            0.25 * math.sin(2.0 * math.pi * 19000.0 * i / fs) for i in range(4800)
+        ]
+
+        bad_kwargs_list = [
+            # NaN parameters
+            {"sample_rate": float("nan")},
+            {"freq_start_hz": float("nan")},
+            {"freq_end_hz": float("nan")},
+            {"sweep_s": float("nan")},
+            {"beat_min_hz": float("nan")},
+            {"beat_max_hz": float("nan")},
+            {"noise_lo_hz": float("nan")},
+            {"noise_hi_hz": float("nan")},
+            {"max_sweeps": float("nan")},
+            # Inf / -Inf parameters
+            {"sample_rate": float("inf")},
+            {"sample_rate": float("-inf")},
+            {"freq_start_hz": float("inf")},
+            {"freq_end_hz": float("inf")},
+            {"sweep_s": float("inf")},
+            {"beat_min_hz": float("inf")},
+            {"beat_max_hz": float("inf")},
+            {"noise_lo_hz": float("inf")},
+            {"noise_hi_hz": float("inf")},
+            {"max_sweeps": float("inf")},
+            # Non-finite product sample_rate * sweep_s == inf
+            {
+                "sample_rate": 1e308,
+                "freq_start_hz": 1e307,
+                "freq_end_hz": 2e307,
+                "sweep_s": 10.0,
+            },
+            # Booleans and invalid max_sweeps
+            {"sample_rate": True},
+            {"sweep_s": True},
+            {"max_sweeps": True},
+            {"max_sweeps": False},
+            {"max_sweeps": 0},
+            {"max_sweeps": -2},
+            {"max_sweeps": 2.5},
+            # Out-of-order frequency/beat/noise bounds
+            {"freq_start_hz": 20500.0, "freq_end_hz": 18500.0},
+            {"beat_min_hz": 1000.0, "beat_max_hz": 15.0},
+            {"beat_min_hz": -1.0, "beat_max_hz": 1000.0},
+            {"noise_lo_hz": 3000.0, "noise_hi_hz": 1200.0},
+            {"noise_lo_hz": -10.0, "noise_hi_hz": 3000.0},
+        ]
+
+        for kwargs in bad_kwargs_list:
+            call_kwargs = {"sample_rate": fs}
+            call_kwargs.update(kwargs)
+            res = acoustic_probe.analyze_fmcw(samples, **call_kwargs)
+            self.assertIsNone(
+                res,
+                "analyze_fmcw must return None for kwargs=%r" % (kwargs,),
+            )
+
+    def test_evaluate_graduation_gates_gate2_hardening_and_legacy_compat(self):
+        def _cw_probe(spectrum=None, include_non_zero_frames=True):
+            probe = {
+                "status": "OK",
+                "rate_hz": 48000,
+                "captured_sample_rate_hz": 48000,
+                "channels": 1,
+                "captured_channels": 1,
+                "clean_sigint_exit": True,
+                "spectrum": (
+                    spectrum
+                    if spectrum is not None
+                    else {
+                        "analysis_mode": acoustic_probe.ANALYSIS_MODE_CW_DOPPLER,
+                        "bin_width_hz": 2.93,
+                        "doppler_band_hz": [20.0, 200.0],
+                        "doppler_resolved": True,
+                        "snr_db": 30.0,
+                        "doppler": {"dominant_snr_db": 22.0},
+                    }
+                ),
+            }
+            if include_non_zero_frames:
+                probe["non_zero_frames"] = 48000
+            return probe
+
+        def _fmcw_probe(sweeps_analyzed=4, include_non_zero_frames=True):
+            probe = {
+                "status": "OK",
+                "rate_hz": 48000,
+                "captured_sample_rate_hz": 48000,
+                "channels": 1,
+                "captured_channels": 1,
+                "clean_sigint_exit": True,
+                "spectrum": {
+                    "analysis_mode": acoustic_probe.ANALYSIS_MODE_FMCW_DECHIRP,
+                    "chirp_synced": True,
+                    "sync_peak_ratio": 10.0,
+                    "sweeps_analyzed": sweeps_analyzed,
+                    "beat_snr_db": 25.0,
+                    "motion_contrast_db": 20.0,
+                },
+            }
+            if include_non_zero_frames:
+                probe["non_zero_frames"] = 48000
+            return probe
+
+        # Omitted non_zero_frames must fail closed in Gate 2 for both CW and FMCW
+        cw_missing_nz = acoustic_probe.evaluate_graduation_gates(
+            [_cw_probe(include_non_zero_frames=False)]
+        )
+        self.assertEqual(cw_missing_nz["gate_1_high_rate_capture"]["status"], "FAIL")
+        self.assertEqual(cw_missing_nz["gate_2_signal_and_doppler"]["status"], "FAIL")
+
+        fmcw_missing_nz = acoustic_probe.evaluate_graduation_gates(
+            [_fmcw_probe(include_non_zero_frames=False)]
+        )
+        self.assertEqual(fmcw_missing_nz["gate_1_high_rate_capture"]["status"], "FAIL")
+        self.assertEqual(fmcw_missing_nz["gate_2_signal_and_doppler"]["status"], "FAIL")
+
+        # FMCW sweeps_analyzed: integer >= 2 and integer-valued float 2.0 pass
+        for valid_sweeps in (2, 2.0, 4):
+            gates = acoustic_probe.evaluate_graduation_gates(
+                [_fmcw_probe(sweeps_analyzed=valid_sweeps)]
+            )
+            self.assertEqual(
+                gates["gate_2_signal_and_doppler"]["status"],
+                "PASS",
+                "Gate 2 must PASS for sweeps_analyzed=%r" % (valid_sweeps,),
+            )
+
+        # FMCW sweeps_analyzed: fractional, bool, non-finite, < 2 fail closed
+        for bad_sweeps in (2.5, 3.1, True, False, 1, 0, -2, float("inf"), float("nan"), None):
+            gates = acoustic_probe.evaluate_graduation_gates(
+                [_fmcw_probe(sweeps_analyzed=bad_sweeps)]
+            )
+            self.assertEqual(
+                gates["gate_2_signal_and_doppler"]["status"],
+                "FAIL",
+                "Gate 2 must FAIL for sweeps_analyzed=%r" % (bad_sweeps,),
+            )
+
+        # CW malformed doppler_band_hz when present must fail closed
+        for bad_band in (
+            None,
+            [],
+            [20.0],
+            [20.0, 200.0, 300.0],
+            "20-200",
+            {"lo": 20.0, "hi": 200.0},
+            [200.0, 20.0],
+            [20.0, 20.0],
+            [0.0, 200.0],
+            [-10.0, 200.0],
+            [float("nan"), 200.0],
+            [20.0, float("nan")],
+            [float("inf"), 200.0],
+            [20.0, float("inf")],
+            [True, 200.0],
+            [20.0, True],
+        ):
+            spec = {
+                "analysis_mode": acoustic_probe.ANALYSIS_MODE_CW_DOPPLER,
+                "bin_width_hz": 2.93,
+                "doppler_band_hz": bad_band,
+                "doppler_resolved": True,
+                "snr_db": 30.0,
+                "doppler": {"dominant_snr_db": 22.0},
+            }
+            gates = acoustic_probe.evaluate_graduation_gates([_cw_probe(spectrum=spec)])
+            self.assertEqual(
+                gates["gate_2_signal_and_doppler"]["status"],
+                "FAIL",
+                "Gate 2 must FAIL for doppler_band_hz=%r" % (bad_band,),
+            )
+
+        # Tuple doppler_band_hz with valid positive ordered bounds passes
+        tuple_spec = {
+            "analysis_mode": acoustic_probe.ANALYSIS_MODE_CW_DOPPLER,
+            "bin_width_hz": 2.93,
+            "doppler_band_hz": (20.0, 200.0),
+            "doppler_resolved": True,
+            "snr_db": 30.0,
+            "doppler": {"dominant_snr_db": 22.0},
+        }
+        self.assertEqual(
+            acoustic_probe.evaluate_graduation_gates([_cw_probe(spectrum=tuple_spec)])[
+                "gate_2_signal_and_doppler"
+            ]["status"],
+            "PASS",
+        )
+
+        # Legacy minimal CW dict omitting doppler_band_hz remains compatible
+        legacy_spec = {
+            "analysis_mode": acoustic_probe.ANALYSIS_MODE_CW_DOPPLER,
+            "snr_db": 25.0,
+            "doppler": {"dominant_snr_db": 20.0},
+        }
+        legacy_gates = acoustic_probe.evaluate_graduation_gates(
+            [_cw_probe(spectrum=legacy_spec)]
+        )
+        self.assertEqual(legacy_gates["gate_2_signal_and_doppler"]["status"], "PASS")
+
+
 if __name__ == "__main__":
     unittest.main()
