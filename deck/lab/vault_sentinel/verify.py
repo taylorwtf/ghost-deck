@@ -23,7 +23,7 @@ import stat
 import sys
 import tempfile
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Set, Union
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 if __package__ in (None, ""):
     sys.path.insert(
@@ -367,7 +367,7 @@ def verify_ledger_and_files(
             "synthetic_records": 0,
         }
 
-    if not l_path.is_file():
+    if not l_path.exists():
         errors.append({"line": 0, "err": "ledger_missing", "detail": str(l_path)})
         return {
             "ts": utc_iso(),
@@ -441,6 +441,7 @@ def verify_ledger_and_files(
     prev_epoch_last_seq = 0
     seen_file_names: Set[str] = set()
     seen_resolved_paths: Set[str] = set()
+    seen_file_ids: Set[Tuple[int, int]] = set()
 
     for epoch_idx, epoch_path in enumerate(epoch_paths):
         epoch_row_idx = 0
@@ -736,6 +737,7 @@ def verify_ledger_and_files(
                             row_ok = False
                     else:
                         resolved_path = hashed.get("resolved_path")
+                        dup_resolved_path = False
                         if isinstance(resolved_path, str):
                             if resolved_path in seen_resolved_paths:
                                 errors.append(
@@ -748,8 +750,26 @@ def verify_ledger_and_files(
                                     }
                                 )
                                 row_ok = False
+                                dup_resolved_path = True
                             else:
                                 seen_resolved_paths.add(resolved_path)
+                        file_id = hashed.get("file_id")
+                        if isinstance(file_id, tuple) and len(file_id) == 2:
+                            if file_id in seen_file_ids:
+                                if not dup_resolved_path:
+                                    errors.append(
+                                        {
+                                            "file": epoch_path.name,
+                                            "line": line_no,
+                                            "err": "duplicate_inode",
+                                            "file_name": row.get("file_name"),
+                                            "resolved_path": resolved_path,
+                                            "file_id": list(file_id),
+                                        }
+                                    )
+                                    row_ok = False
+                            else:
+                                seen_file_ids.add(file_id)
                         row_size = row["size"]
                         if (
                             isinstance(row_size, bool)
