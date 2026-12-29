@@ -4377,6 +4377,144 @@ class TestStateFileRestoreAndRefusalGuards(unittest.TestCase):
                 self.assertEqual(summary["reason"], expected_reason)
                 self.assertEqual(summary["detail"], enter_detail)
 
+    def test_run_capture_refusals_do_not_invoke_watchdog_or_mutate_sysfs_with_stale_state(self) -> None:
+        cases = [
+            (
+                "opt_in_refused",
+                False,
+                {},
+                wmp.REASON_OPT_IN_REQUIRED,
+            ),
+            (
+                "wifi_ssh_refused",
+                True,
+                {"SSH_CONNECTION": "192.168.1.50 51234 192.168.1.2 22"},
+                wmp.REASON_WIFI_TRANSPORT_REFUSED,
+            ),
+        ]
+        for case_name, allow_flag, run_env, expected_reason in cases:
+            with self.subTest(case=case_name):
+                with open(self.con_mode, "w", encoding="utf-8") as fh:
+                    fh.write("0\n")
+                runtime.write_json_atomic(
+                    self.state_file,
+                    {
+                        "active": True,
+                        "pid": 999999,
+                        "con_mode_path": self.con_mode,
+                        "original_con_mode": 1,
+                        "target_con_mode": 4,
+                        "ts": time.time() - 60.0,
+                    },
+                )
+                writes: list[int] = []
+                ip_calls: list[list[str]] = []
+                real_write = wmp._write_con_mode_value
+
+                def _track_write(path: str, value: int) -> str | None:
+                    writes.append(value)
+                    return real_write(path, value)
+
+                def _track_runner(cmd, timeout_s=5.0):
+                    argv = list(cmd)
+                    if argv[:3] == ["ip", "link", "set"]:
+                        ip_calls.append(argv)
+                    return self._ok_runner(cmd, timeout_s=timeout_s)
+
+                with mock.patch.object(wmp, "_write_con_mode_value", side_effect=_track_write):
+                    summary = wmp.run_capture(
+                        allow_monitor_mode=allow_flag,
+                        duration_s=0.05,
+                        con_mode_path=self.con_mode,
+                        lockfile=self.lockfile,
+                        state_file=self.state_file,
+                        jsonl_path=self.jsonl_file,
+                        packet_source=_FakePacketSource([]),
+                        poll_timeout_s=0.01,
+                        env=run_env,
+                        usb_state_path=self.usb_state,
+                        usb_functions_path=self.usb_functions,
+                        command_runner=_track_runner,
+                        sys_net_dir=self.sys_net_dir,
+                    )
+
+                self.assertEqual(summary["status"], wmp.STATUS_STANDBY)
+                self.assertEqual(summary["reason"], expected_reason)
+                self.assertIsNone(summary["watchdog"])
+                self.assertEqual(self._read_con_mode(), "0")
+                self.assertTrue(os.path.exists(self.state_file))
+                self.assertEqual(writes, [])
+                self.assertEqual(ip_calls, [])
+
+    def test_watchdog_restore_and_watchdog_only_clean_stale_state_without_mutating_non_monitor_con_mode(
+        self,
+    ) -> None:
+        for mode in ("controller", "watchdog_only"):
+            with self.subTest(mode=mode):
+                with open(self.con_mode, "w", encoding="utf-8") as fh:
+                    fh.write("0\n")
+                runtime.write_json_atomic(
+                    self.state_file,
+                    {
+                        "active": True,
+                        "pid": 999999,
+                        "con_mode_path": self.con_mode,
+                        "original_con_mode": 1,
+                        "target_con_mode": 4,
+                        "ts": time.time() - 60.0,
+                    },
+                )
+                writes: list[int] = []
+                ip_calls: list[list[str]] = []
+                real_write = wmp._write_con_mode_value
+
+                def _track_write(path: str, value: int) -> str | None:
+                    writes.append(value)
+                    return real_write(path, value)
+
+                def _track_runner(cmd, timeout_s=5.0):
+                    argv = list(cmd)
+                    if argv[:3] == ["ip", "link", "set"]:
+                        ip_calls.append(argv)
+                    return self._ok_runner(cmd, timeout_s=timeout_s)
+
+                with mock.patch.object(wmp, "_write_con_mode_value", side_effect=_track_write):
+                    if mode == "controller":
+                        ctrl = wmp.ConModeController(
+                            con_mode_path=self.con_mode,
+                            state_path=self.state_file,
+                            env={},
+                            usb_state_path=self.usb_state,
+                            usb_functions_path=self.usb_functions,
+                            command_runner=_track_runner,
+                            sys_net_dir=self.sys_net_dir,
+                        )
+                        res = ctrl.watchdog_restore()
+                    else:
+                        res = wmp.run_capture(
+                            watchdog_only=True,
+                            con_mode_path=self.con_mode,
+                            lockfile=self.lockfile,
+                            state_file=self.state_file,
+                            jsonl_path=self.jsonl_file,
+                            env={},
+                            usb_state_path=self.usb_state,
+                            usb_functions_path=self.usb_functions,
+                            command_runner=_track_runner,
+                            sys_net_dir=self.sys_net_dir,
+                        )
+                        self.assertEqual(res["kind"], "watchdog")
+
+                self.assertEqual(res["status"], wmp.STATUS_LIVE)
+                self.assertEqual(res["reason"], wmp.REASON_WATCHDOG_CLEAN)
+                self.assertFalse(res["restored"])
+                self.assertFalse(res["recovery_attempted"])
+                self.assertEqual(res["current_con_mode"], 0)
+                self.assertEqual(self._read_con_mode(), "0")
+                self.assertFalse(os.path.exists(self.state_file))
+                self.assertEqual(writes, [])
+                self.assertEqual(ip_calls, [])
+
 
 if __name__ == "__main__":
     unittest.main()
