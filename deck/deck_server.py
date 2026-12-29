@@ -5430,11 +5430,22 @@ def field_bundle():
     try:
         conn = s2_db()
         with contextlib.closing(conn) as c:
-            for b, mhz, ssid in c.execute("select bssid,mhz,ssid from wifi"):
-                if b and mhz:
-                    b_norm = str(b).strip().lower()
-                    mhz_map["w:" + b_norm] = float(mhz)
-                    labels["w:" + b_norm] = ssid or b_norm
+            for b, mhz, ssid in c.execute(
+                "SELECT bssid, mhz, ssid FROM wifi ORDER BY COALESCE(last, 0) DESC, bssid DESC"
+            ):
+                if not b:
+                    continue
+                b_norm = str(b).strip().lower()
+                if not b_norm:
+                    continue
+                wkey = "w:" + b_norm
+                if mhz and wkey not in mhz_map:
+                    mhz_map[wkey] = float(mhz)
+                if ssid and wkey not in labels:
+                    labels[wkey] = ssid
+            for wkey in mhz_map:
+                if wkey.startswith("w:") and wkey not in labels:
+                    labels[wkey] = wkey[2:]
             for k, mi, v in c.execute(
                 "SELECT key, CAST((ts - ?) / 60 AS INTEGER) AS mi, MAX(v) "
                 "FROM rssi_hist "
