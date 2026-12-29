@@ -460,6 +460,26 @@ def evaluate_gate_2(
         failures.append("quiet_baseline is empty or missing")
 
     quiet_baseline_epoch = cal.get("quiet_baseline_epoch")
+    expected_tablet_anchor: Optional[Any] = None
+    expected_ceiling_z_m: Optional[Any] = None
+    if "floorplan" in cal:
+        raw_fp = cal.get("floorplan")
+        if isinstance(raw_fp, dict):
+            if "tablet_anchor" in raw_fp:
+                raw_anchor = raw_fp["tablet_anchor"]
+                expected_tablet_anchor = {} if raw_anchor is None else raw_anchor
+            raw_meta = raw_fp.get("meta")
+            if isinstance(raw_meta, dict) and "ceiling_z_m" in raw_meta:
+                raw_z = raw_meta["ceiling_z_m"]
+                expected_ceiling_z_m = float("nan") if raw_z is None else raw_z
+            elif "ceiling_z_m" in raw_fp:
+                raw_z = raw_fp["ceiling_z_m"]
+                expected_ceiling_z_m = float("nan") if raw_z is None else raw_z
+            elif "meta" in raw_fp and not isinstance(raw_meta, dict):
+                expected_ceiling_z_m = float("nan")
+        else:
+            expected_tablet_anchor = {}
+
     rooms_cal = cal.get("rooms")
     calibrated_ids: List[str] = []
     if isinstance(rooms_cal, dict) and isinstance(quiet, dict):
@@ -469,6 +489,8 @@ def evaluate_gate_2(
                 entry,
                 quiet,
                 quiet_baseline_epoch=quiet_baseline_epoch,
+                expected_tablet_anchor=expected_tablet_anchor,
+                expected_ceiling_z_m=expected_ceiling_z_m,
             ):
                 calibrated_ids.append(rid)
 
