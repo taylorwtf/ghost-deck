@@ -2801,6 +2801,199 @@ class TestFailClosedAudioProbeAndGateValidation(unittest.TestCase):
                 f"Expected FAIL for duplex_matrix={matrix!r}",
             )
 
+    def test_stage1_gates_and_assumptions_reject_booleans_nonfinite_and_truthy_strings(
+        self,
+    ) -> None:
+        valid_seq = {
+            "status": "OK",
+            "rate_hz": 48000,
+            "captured_sample_rate_hz": 48000,
+            "channels": 1,
+            "captured_channels": 1,
+            "clean_sigint_exit": True,
+            "non_zero_frames": 16384,
+        }
+        valid_conc = {
+            "status": "OK",
+            "rate_hz": 48000,
+            "captured_sample_rate_hz": 48000,
+            "channels": 1,
+            "captured_channels": 1,
+            "play_returncode": 0,
+            "clean_sigint_exit": True,
+            "non_zero_frames": 16384,
+            "metrics": {"snr_db": 24.0, "sample_rate_hz": 48000},
+        }
+        valid_bin = {
+            "status": "OK",
+            "rate_hz": 48000,
+            "captured_sample_rate_hz": 48000,
+            "channels": 1,
+            "captured_channels": 1,
+            "tone_hz": 19500.0,
+            "metrics": {"snr_db": 25.0, "sample_rate_hz": 48000},
+        }
+
+        # Non-True passband.usable values (including truthy strings and ints) must FAIL
+        for bad_usable in ("false", "true", 1, 0, False, None, [True]):
+            gates = hf_sweep.evaluate_stage1_graduation_gates(
+                {"usable": bad_usable},
+                {"sequential_half_duplex": valid_seq, "concurrent_duplex": valid_conc},
+            )
+            self.assertEqual(
+                gates["stage_1_passband_above_18khz"]["status"],
+                "FAIL",
+                f"Expected FAIL for passband.usable={bad_usable!r}",
+            )
+            self.assertFalse(gates["ready_for_production_graduation"])
+
+            assumptions = hf_sweep._evaluate_hardware_assumptions(
+                bin_results=[valid_bin],
+                duplex_matrix={"sequential_half_duplex": valid_seq, "concurrent_duplex": valid_conc},
+                passband={"usable": bad_usable},
+            )
+            self.assertNotEqual(
+                assumptions["microphone_rolloff_above_18khz"],
+                "VERIFIED_USABLE_PASSBAND",
+                f"Rolloff must not verify for usable={bad_usable!r}",
+            )
+            self.assertNotEqual(
+                assumptions["speaker_rolloff_above_18khz"],
+                "VERIFIED_USABLE_PASSBAND",
+                f"Rolloff must not verify for usable={bad_usable!r}",
+            )
+
+        # Boolean / non-finite concurrent probe fields must fail _is_verified_concurrent_ok,
+        # _evaluate_hardware_assumptions, and Stage 1 duplex gate without raising OverflowError
+        bad_conc_overrides = (
+            {"play_returncode": False},
+            {"play_returncode": True},
+            {"play_returncode": float("inf")},
+            {"captured_channels": True},
+            {"channels": True},
+            {"captured_sample_rate_hz": float("inf")},
+            {"captured_sample_rate_hz": float("-inf")},
+            {"captured_sample_rate_hz": float("nan")},
+            {"rate_hz": float("inf")},
+            {"rate_hz": float("nan")},
+            {"metrics": {"snr_db": True, "sample_rate_hz": 48000}},
+            {"metrics": {"snr_db": False, "sample_rate_hz": 48000}},
+            {"metrics": {"snr_db": 24.0, "sample_rate_hz": float("inf")}},
+            {"metrics": {"snr_db": 24.0, "sample_rate_hz": True}},
+        )
+        for overrides in bad_conc_overrides:
+            bad_conc = dict(valid_conc, **overrides)
+            self.assertFalse(
+                hf_sweep._is_verified_concurrent_ok(bad_conc),
+                f"_is_verified_concurrent_ok must reject {overrides!r}",
+            )
+            gates = hf_sweep.evaluate_stage1_graduation_gates(
+                {"usable": True},
+                {"sequential_half_duplex": valid_seq, "concurrent_duplex": bad_conc},
+            )
+            self.assertEqual(
+                gates["stage_1_duplex_characterization"]["status"],
+                "FAIL",
+                f"Stage 1 duplex gate must FAIL for concurrent {overrides!r}",
+            )
+            assumptions = hf_sweep._evaluate_hardware_assumptions(
+                bin_results=[],
+                duplex_matrix={"sequential_half_duplex": valid_seq, "concurrent_duplex": bad_conc},
+                passband={"usable": False},
+            )
+            self.assertNotEqual(
+                assumptions["concurrent_tinyplay_capture_duplex"],
+                "VERIFIED_CONCURRENT_OK",
+                f"Duplex assumption must not verify for {overrides!r}",
+            )
+
+        # non_zero_frames=True or float("inf") must FAIL for both sequential and concurrent probes
+        for bad_frames in (True, False, float("inf"), float("-inf"), float("nan"), 1.5, "100"):
+            gates_seq = hf_sweep.evaluate_stage1_graduation_gates(
+                {"usable": True},
+                {
+                    "sequential_half_duplex": dict(valid_seq, non_zero_frames=bad_frames),
+                    "concurrent_duplex": valid_conc,
+                },
+            )
+            self.assertEqual(
+                gates_seq["stage_1_duplex_characterization"]["status"],
+                "FAIL",
+                f"Stage 1 duplex gate must FAIL for seq non_zero_frames={bad_frames!r}",
+            )
+            gates_conc = hf_sweep.evaluate_stage1_graduation_gates(
+                {"usable": True},
+                {
+                    "sequential_half_duplex": valid_seq,
+                    "concurrent_duplex": dict(valid_conc, non_zero_frames=bad_frames),
+                },
+            )
+            self.assertEqual(
+                gates_conc["stage_1_duplex_characterization"]["status"],
+                "FAIL",
+                f"Stage 1 duplex gate must FAIL for conc non_zero_frames={bad_frames!r}",
+            )
+
+        # _probe_format_matches must return False without raising OverflowError on inf/nan/bool
+        for bad_probe in (
+            dict(valid_seq, captured_sample_rate_hz=float("inf")),
+            dict(valid_seq, captured_sample_rate_hz=float("-inf")),
+            dict(valid_seq, captured_sample_rate_hz=float("nan")),
+            dict(valid_seq, rate_hz=float("inf")),
+            dict(valid_seq, rate_hz=float("nan")),
+            dict(valid_seq, captured_channels=True),
+            dict(valid_seq, rate_hz=48000.5, captured_sample_rate_hz=48000.5),
+        ):
+            self.assertFalse(
+                hf_sweep._probe_format_matches(bad_probe, require_explicit=True),
+                f"_probe_format_matches must return False for {bad_probe!r}",
+            )
+
+        # _evaluate_hardware_assumptions must handle non-finite tone_hz / rate_hz safely
+        malformed_rate_bins = [
+            dict(valid_bin, rate_hz=float("inf"), captured_sample_rate_hz=None),
+            dict(valid_bin, rate_hz=float("nan"), captured_sample_rate_hz=None),
+            dict(valid_bin, rate_hz=True, captured_sample_rate_hz=None),
+            dict(valid_bin, rate_hz=48000, captured_sample_rate_hz=float("inf")),
+        ]
+        bad_rate_assumptions = hf_sweep._evaluate_hardware_assumptions(
+            bin_results=malformed_rate_bins,
+            duplex_matrix={},
+            passband={"usable": True},
+        )
+        self.assertEqual(
+            bad_rate_assumptions["codec_48khz_96khz_support"],
+            "UNVERIFIED_ON_DEVICE",
+        )
+        self.assertEqual(
+            bad_rate_assumptions["microphone_rolloff_above_18khz"],
+            "UNVERIFIED_ON_DEVICE",
+        )
+        self.assertEqual(
+            bad_rate_assumptions["speaker_rolloff_above_18khz"],
+            "UNVERIFIED_ON_DEVICE",
+        )
+
+        malformed_tone_bins = [
+            dict(valid_bin, tone_hz=float("inf")),
+            dict(valid_bin, tone_hz=float("nan")),
+            dict(valid_bin, tone_hz=True),
+            dict(valid_bin, tone_hz="20000"),
+        ]
+        bad_tone_assumptions = hf_sweep._evaluate_hardware_assumptions(
+            bin_results=malformed_tone_bins,
+            duplex_matrix={},
+            passband={"usable": True},
+        )
+        self.assertEqual(
+            bad_tone_assumptions["microphone_rolloff_above_18khz"],
+            "UNVERIFIED_ON_DEVICE",
+        )
+        self.assertEqual(
+            bad_tone_assumptions["speaker_rolloff_above_18khz"],
+            "UNVERIFIED_ON_DEVICE",
+        )
+
     def test_select_passband_carriers_rejects_nonfinite_snr_rate_and_channel_mismatch(self) -> None:
         bad_bins = [
             {
@@ -3377,6 +3570,431 @@ class TestFailClosedSweepReportLoader(unittest.TestCase):
 
                     mock_alsa.assert_not_called()
                     self.assertFalse(os.path.exists(self.sentinel))
+
+    def test_validate_carriers_rejects_non_finite_and_boolean_values(self) -> None:
+        bfsk_bad = [
+            ("nan_first", (float("nan"), 20000.0)),
+            ("nan_second", (19000.0, float("nan"))),
+            ("both_nan", (float("nan"), float("nan"))),
+            ("pos_inf", (19000.0, float("inf"))),
+            ("neg_inf", (float("-inf"), 20000.0)),
+            ("str_nan", ("nan", 20000.0)),
+            ("str_inf", ("inf", 20000.0)),
+            ("bool_true", (True, 20000.0)),
+            ("bool_false", (19000.0, False)),
+        ]
+        for label, carriers in bfsk_bad:
+            with self.subTest(modulation=modem.MOD_BFSK, case=label):
+                with self.assertRaises(ValueError):
+                    modem.validate_carriers(carriers, modulation=modem.MOD_BFSK, sample_rate=48000)
+
+        fsk4_bad = [
+            ("nan_in_4fsk", (18500.0, float("nan"), 19500.0, 20500.0)),
+            ("inf_in_4fsk", (18500.0, 19500.0, float("inf"), 20500.0)),
+            ("neg_inf_in_4fsk", (float("-inf"), 18500.0, 19500.0, 20500.0)),
+            ("bool_in_4fsk", (18500.0, True, 19500.0, 20500.0)),
+        ]
+        for label, carriers in fsk4_bad:
+            with self.subTest(modulation=modem.MOD_4FSK, case=label):
+                with self.assertRaises(ValueError):
+                    modem.validate_carriers(carriers, modulation=modem.MOD_4FSK, sample_rate=48000)
+
+        # Valid finite ints and floats continue to pass and sort cleanly
+        self.assertEqual(
+            modem.validate_carriers((20000, 19000.5), modulation=modem.MOD_BFSK, sample_rate=48000),
+            (19000.5, 20000.0),
+        )
+
+    def test_sweep_report_with_non_standard_json_constants_and_bool_carriers_fails_closed(
+        self,
+    ) -> None:
+        from unittest import mock
+
+        fixtures = [
+            (
+                "json_nan_carrier",
+                self._write_text(
+                    "nan_carrier.json",
+                    '{"status": "OK", "passband": {"usable": true, '
+                    '"recommended_sample_rate_hz": 48000, '
+                    '"recommended_bfsk_hz": [NaN, 20000.0]}}',
+                ),
+            ),
+            (
+                "json_pos_inf_carrier",
+                self._write_text(
+                    "pos_inf_carrier.json",
+                    '{"status": "OK", "passband": {"usable": true, '
+                    '"recommended_sample_rate_hz": 48000, '
+                    '"recommended_bfsk_hz": [19000.0, Infinity]}}',
+                ),
+            ),
+            (
+                "json_neg_inf_carrier",
+                self._write_text(
+                    "neg_inf_carrier.json",
+                    '{"status": "OK", "passband": {"usable": true, '
+                    '"recommended_sample_rate_hz": 48000, '
+                    '"recommended_bfsk_hz": [-Infinity, 20000.0]}}',
+                ),
+            ),
+            (
+                "json_nan_metadata",
+                self._write_text(
+                    "nan_metadata.json",
+                    '{"status": "OK", "passband": {"usable": true, '
+                    '"recommended_sample_rate_hz": 48000, '
+                    '"recommended_bfsk_hz": [19000.0, 20000.0], '
+                    '"peak_snr_db": NaN}}',
+                ),
+            ),
+            (
+                "json_bool_carrier",
+                self._write_json(
+                    "bool_carrier.json",
+                    {
+                        "status": "OK",
+                        "passband": {
+                            "usable": True,
+                            "recommended_sample_rate_hz": 48000,
+                            "recommended_bfsk_hz": [True, 20000.0],
+                        },
+                    },
+                ),
+            ),
+        ]
+
+        for label, fixture_path in fixtures:
+            with self.subTest(fixture=label):
+                for req in (None, 48000):
+                    prof = modem.load_profile_from_sweep_report(
+                        fixture_path, modulation=modem.MOD_BFSK, sample_rate=req
+                    )
+                    self.assertFalse(prof["usable"])
+                    self.assertEqual(prof["carriers_hz"], ())
+                    self.assertEqual(prof["report_path"], fixture_path)
+                    self.assertTrue(prof["detail"])
+
+                # Backward-compatible helper falls back to default carriers
+                self.assertEqual(
+                    modem.load_carriers_from_sweep_report(
+                        fixture_path, modulation=modem.MOD_BFSK
+                    ),
+                    modem.DEFAULT_BFSK_CARRIERS,
+                )
+
+                with mock.patch.object(
+                    modem.acoustic_probe,
+                    "acquire_alsa_lock_nb",
+                    side_effect=AssertionError("ALSA_LOCK must not be acquired on unusable report"),
+                ) as mock_alsa:
+                    tx_res = modem.transmit_packet(
+                        b"NON-FINITE-TX",
+                        modulation=modem.MOD_BFSK,
+                        fec=modem.FEC_HAMMING74,
+                        sweep_report_path=fixture_path,
+                        sample_rate=None,
+                        window_s=2.0,
+                        tinyplay_bin=self.sentinel_bin,
+                        alsa_lock=self.alsa_lock,
+                        lock_file=self.inst_lock,
+                        jsonl_path=self.jsonl_path,
+                        env={ENV_OPT_IN: "1"},
+                    )
+                    self.assertEqual(tx_res["status"], STANDBY_HF_UNUSABLE)
+                    self.assertTrue(tx_res["standby"])
+                    self.assertEqual(tx_res["reason"], STANDBY_HF_UNUSABLE)
+                    self.assertEqual(tx_res["sweep_report_path"], fixture_path)
+                    self.assertTrue(tx_res["detail"])
+
+                    rx_res = modem.receive_packet(
+                        modulation=modem.MOD_BFSK,
+                        fec=modem.FEC_HAMMING74,
+                        sweep_report_path=fixture_path,
+                        sample_rate=None,
+                        window_s=1.0,
+                        tinycap_bin=self.sentinel_bin,
+                        alsa_lock=self.alsa_lock,
+                        lock_file=self.inst_lock,
+                        jsonl_path=self.jsonl_path,
+                        env={ENV_OPT_IN: "1"},
+                    )
+                    self.assertEqual(rx_res["status"], STANDBY_HF_UNUSABLE)
+                    self.assertTrue(rx_res["standby"])
+                    self.assertEqual(rx_res["reason"], STANDBY_HF_UNUSABLE)
+                    self.assertEqual(rx_res["sweep_report_path"], fixture_path)
+                    self.assertTrue(rx_res["detail"])
+
+                    mock_alsa.assert_not_called()
+                    self.assertFalse(os.path.exists(self.sentinel))
+
+    def test_write_pcm16_wav_rejects_non_finite_and_boolean_samples_without_creating_file(
+        self,
+    ) -> None:
+        bad_batches = [
+            ("nan", [0.0, float("nan"), 0.5]),
+            ("pos_inf", [0.0, float("inf")]),
+            ("neg_inf", [float("-inf"), 0.0]),
+            ("bool_true", [0.0, True, -0.5]),
+            ("bool_false", [False, 0.25]),
+        ]
+        for label, samples in bad_batches:
+            with self.subTest(case=label):
+                wav_path = os.path.join(self.tmpdir, f"bad_{label}.wav")
+                with self.assertRaises(ValueError):
+                    modem.write_pcm16_wav(wav_path, samples, 48000)
+                self.assertFalse(
+                    os.path.exists(wav_path),
+                    f"write_pcm16_wav must not create {wav_path} on invalid samples",
+                )
+
+        # Valid finite float and int samples still write cleanly
+        import struct
+        import wave
+
+        good_wav = os.path.join(self.tmpdir, "good.wav")
+        modem.write_pcm16_wav(good_wav, [-1.5, -1.0, 0, 0.5, 1.0, 2.0], 48000)
+        self.assertTrue(os.path.isfile(good_wav))
+        with wave.open(good_wav, "rb") as wf:
+            self.assertEqual(wf.getnchannels(), 1)
+            self.assertEqual(wf.getsampwidth(), 2)
+            self.assertEqual(wf.getframerate(), 48000)
+            raw = wf.readframes(wf.getnframes())
+        decoded = struct.unpack("<%dh" % (len(raw) // 2), raw)
+        self.assertEqual(decoded, (-32767, -32767, 0, 16384, 32767, 32767))
+
+    def test_valid_symlink_oversized_fifo_and_toctou_sweep_reports_fail_closed(self) -> None:
+        from unittest import mock
+
+        valid_payload = {
+            "status": "OK",
+            "passband": {
+                "usable": True,
+                "recommended_sample_rate_hz": 48000,
+                "recommended_bfsk_hz": [19000.0, 20000.0],
+            },
+        }
+        valid_report = self._write_json("valid_report.json", valid_payload)
+
+        # Sanity: valid regular report loads cleanly
+        ok_prof = modem.load_profile_from_sweep_report(
+            valid_report, modulation=modem.MOD_BFSK, sample_rate=None
+        )
+        self.assertTrue(ok_prof["usable"])
+        self.assertEqual(ok_prof["source"], "sweep_report")
+        self.assertEqual(ok_prof["carriers_hz"], (19000.0, 20000.0))
+
+        # Missing report path still returns default profile
+        missing_path = os.path.join(self.tmpdir, "does_not_exist.json")
+        missing_prof = modem.load_profile_from_sweep_report(
+            missing_path, modulation=modem.MOD_BFSK, sample_rate=None
+        )
+        self.assertTrue(missing_prof["usable"])
+        self.assertEqual(missing_prof["source"], "default")
+
+        # Valid symlink pointing to valid JSON report must fail closed via O_NOFOLLOW/ELOOP
+        valid_symlink = os.path.join(self.tmpdir, "valid_symlink.json")
+        os.symlink(valid_report, valid_symlink)
+
+        # Symlinked parent directory containing a valid regular file must fail closed via lstat
+        real_subdir = os.path.join(self.tmpdir, "real_subdir")
+        os.mkdir(real_subdir)
+        nested_valid = os.path.join(real_subdir, "report.json")
+        with open(nested_valid, "w", encoding="utf-8") as fh:
+            json.dump(valid_payload, fh)
+        symlink_dir = os.path.join(self.tmpdir, "symlink_dir")
+        os.symlink(real_subdir, symlink_dir)
+        via_symlink_dir = os.path.join(symlink_dir, "report.json")
+
+        # Oversized regular JSON report (> MAX_SWEEP_REPORT_BYTES) must fail closed
+        oversized_path = os.path.join(self.tmpdir, "oversized_report.json")
+        pad = "A" * (modem.MAX_SWEEP_REPORT_BYTES + 1024)
+        with open(oversized_path, "w", encoding="utf-8") as fh:
+            json.dump({**valid_payload, "padding": pad}, fh)
+        self.assertGreater(os.path.getsize(oversized_path), modem.MAX_SWEEP_REPORT_BYTES)
+
+        # FIFO (non-regular file) must fail closed without blocking
+        fifo_path = os.path.join(self.tmpdir, "report.fifo")
+        os.mkfifo(fifo_path)
+
+        fixtures = [
+            ("valid_symlink", valid_symlink),
+            ("symlink_parent_dir", via_symlink_dir),
+            ("oversized_report", oversized_path),
+            ("fifo_non_regular", fifo_path),
+        ]
+
+        for label, fixture_path in fixtures:
+            with self.subTest(fixture=label):
+                for req in (None, 48000):
+                    prof = modem.load_profile_from_sweep_report(
+                        fixture_path, modulation=modem.MOD_BFSK, sample_rate=req
+                    )
+                    self.assertFalse(prof["usable"])
+                    self.assertEqual(prof["carriers_hz"], ())
+                    self.assertEqual(prof["report_path"], fixture_path)
+                    self.assertTrue(prof["detail"])
+
+                with mock.patch.object(
+                    modem.acoustic_probe,
+                    "acquire_alsa_lock_nb",
+                    side_effect=AssertionError("ALSA_LOCK must not be acquired on unusable report"),
+                ) as mock_alsa:
+                    tx_res = modem.transmit_packet(
+                        b"HARDENED-TX",
+                        modulation=modem.MOD_BFSK,
+                        fec=modem.FEC_HAMMING74,
+                        sweep_report_path=fixture_path,
+                        sample_rate=None,
+                        window_s=2.0,
+                        tinyplay_bin=self.sentinel_bin,
+                        alsa_lock=self.alsa_lock,
+                        lock_file=self.inst_lock,
+                        jsonl_path=self.jsonl_path,
+                        env={ENV_OPT_IN: "1"},
+                    )
+                    self.assertEqual(tx_res["status"], STANDBY_HF_UNUSABLE)
+                    self.assertTrue(tx_res["standby"])
+                    self.assertEqual(tx_res["reason"], STANDBY_HF_UNUSABLE)
+                    self.assertEqual(tx_res["sweep_report_path"], fixture_path)
+
+                    rx_res = modem.receive_packet(
+                        modulation=modem.MOD_BFSK,
+                        fec=modem.FEC_HAMMING74,
+                        sweep_report_path=fixture_path,
+                        sample_rate=None,
+                        window_s=1.0,
+                        tinycap_bin=self.sentinel_bin,
+                        alsa_lock=self.alsa_lock,
+                        lock_file=self.inst_lock,
+                        jsonl_path=self.jsonl_path,
+                        env={ENV_OPT_IN: "1"},
+                    )
+                    self.assertEqual(rx_res["status"], STANDBY_HF_UNUSABLE)
+                    self.assertTrue(rx_res["standby"])
+                    self.assertEqual(rx_res["reason"], STANDBY_HF_UNUSABLE)
+                    self.assertEqual(rx_res["sweep_report_path"], fixture_path)
+
+                    mock_alsa.assert_not_called()
+                    self.assertFalse(os.path.exists(self.sentinel))
+
+        # TOCTOU growth: file reports small size via fstat but streams > MAX_SWEEP_REPORT_BYTES
+        real_fstat = os.fstat
+
+        def _fake_small_fstat(fd: int) -> object:
+            st = real_fstat(fd)
+            return os.stat_result(
+                (st.st_mode, st.st_ino, st.st_dev, st.st_nlink, st.st_uid, st.st_gid, 64, st.st_atime, st.st_mtime, st.st_ctime)
+            )
+
+        with mock.patch("deck.lab.ultrasonic_modem.modem.os.fstat", side_effect=_fake_small_fstat):
+            toctou_prof = modem.load_profile_from_sweep_report(
+                oversized_path, modulation=modem.MOD_BFSK, sample_rate=None
+            )
+            self.assertFalse(toctou_prof["usable"])
+            self.assertEqual(toctou_prof["carriers_hz"], ())
+            self.assertIn("exceeds maximum size", toctou_prof["detail"])
+
+
+class TestDspParameterValidation(unittest.TestCase):
+    def test_samples_per_symbol_rejects_invalid_values(self) -> None:
+        bad_values = [0, 1, -4, True, False, 2.5, "96"]
+        mod_ok = modem.modulate_packet(b"OK")
+        valid_samples = mod_ok["samples"]
+
+        for bad in bad_values:
+            with self.subTest(samples_per_symbol=bad):
+                with self.assertRaises(ValueError):
+                    modem.estimate_packet_duration_s(4, samples_per_symbol=bad)  # type: ignore[arg-type]
+                with self.assertRaises(ValueError):
+                    modem.max_payload_bytes_for_window(samples_per_symbol=bad)  # type: ignore[arg-type]
+                with self.assertRaises(ValueError):
+                    modem.modulate_packet(b"TEST", samples_per_symbol=bad)  # type: ignore[arg-type]
+                with self.assertRaises(ValueError):
+                    modem.demodulate_samples(valid_samples, samples_per_symbol=bad)  # type: ignore[arg-type]
+                with self.assertRaises(ValueError):
+                    modem._estimate_cfo_hz(
+                        valid_samples, 0, bad, 19000.0, 20000.0, 48000.0, [1.0, 1.0]  # type: ignore[arg-type]
+                    )
+
+        # Boundary: samples_per_symbol=2 succeeds without IndexError
+        dur = modem.estimate_packet_duration_s(4, samples_per_symbol=2)
+        self.assertGreater(dur, 0.0)
+        mod_min = modem.modulate_packet(b"AB", samples_per_symbol=2)
+        self.assertEqual(mod_min["samples_per_symbol"], 2)
+        self.assertGreater(len(mod_min["samples"]), 0)
+
+    def test_silence_durations_reject_non_finite_negative_and_boolean(self) -> None:
+        bad_values = [-0.01, -1.0, float("nan"), float("inf"), float("-inf"), True, False, 1e308]
+        for bad in bad_values:
+            with self.subTest(lead_silence_s=bad):
+                with self.assertRaises(ValueError):
+                    modem.estimate_packet_duration_s(4, lead_silence_s=bad)  # type: ignore[arg-type]
+                with self.assertRaises(ValueError):
+                    modem.max_payload_bytes_for_window(lead_silence_s=bad)  # type: ignore[arg-type]
+                with self.assertRaises(ValueError):
+                    modem.modulate_packet(b"TEST", lead_silence_s=bad)  # type: ignore[arg-type]
+
+            with self.subTest(tail_silence_s=bad):
+                with self.assertRaises(ValueError):
+                    modem.estimate_packet_duration_s(4, tail_silence_s=bad)  # type: ignore[arg-type]
+                with self.assertRaises(ValueError):
+                    modem.max_payload_bytes_for_window(tail_silence_s=bad)  # type: ignore[arg-type]
+                with self.assertRaises(ValueError):
+                    modem.modulate_packet(b"TEST", tail_silence_s=bad)  # type: ignore[arg-type]
+
+        # Boundary: zero silence succeeds
+        mod_zero = modem.modulate_packet(b"OK", lead_silence_s=0.0, tail_silence_s=0.0)
+        self.assertGreater(len(mod_zero["samples"]), 0)
+
+    def test_max_cfo_hz_rejects_non_finite_negative_boolean_and_excessive(self) -> None:
+        mod_ok = modem.modulate_packet(b"CFO-TEST")
+        samples = mod_ok["samples"]
+        n_sym = mod_ok["samples_per_symbol"]
+        window = modem._hann_window(n_sym)
+
+        bad_values = [
+            -1.0,
+            -0.001,
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            True,
+            False,
+            modem.MAX_CFO_HZ_LIMIT + 1.0,
+            1e9,
+        ]
+        for bad in bad_values:
+            with self.subTest(max_cfo_hz=bad):
+                with self.assertRaises(ValueError):
+                    modem.demodulate_samples(samples, max_cfo_hz=bad)  # type: ignore[arg-type]
+                with self.assertRaises(ValueError):
+                    modem.demodulate_samples([], max_cfo_hz=bad)  # type: ignore[arg-type]
+                with self.assertRaises(ValueError):
+                    modem._estimate_cfo_hz(
+                        samples, 0, n_sym, 19000.0, 20000.0, 48000.0, window, max_cfo_hz=bad  # type: ignore[arg-type]
+                    )
+
+        # Boundary: 0.0 Hz and default 120.0 Hz succeed
+        res_zero = modem.demodulate_samples(samples, max_cfo_hz=0.0)
+        self.assertTrue(res_zero["decoded"])
+        self.assertEqual(res_zero["payload"], b"CFO-TEST")
+
+    def test_window_s_and_amplitude_reject_non_finite_and_boolean(self) -> None:
+        bad_values = [float("nan"), float("inf"), float("-inf"), True, False]
+        for bad in bad_values:
+            with self.subTest(value=bad):
+                with self.assertRaises(ValueError):
+                    modem._bound_window(bad)  # type: ignore[arg-type]
+                with self.assertRaises(ValueError):
+                    modem.max_payload_bytes_for_window(window_s=bad)  # type: ignore[arg-type]
+                with self.assertRaises(ValueError):
+                    modem.modulate_packet(b"AMP", amplitude=bad)  # type: ignore[arg-type]
+
+        # Finite clamping behavior is preserved
+        self.assertEqual(modem._bound_window(0.1), modem.MIN_WINDOW_S)
+        self.assertEqual(modem._bound_window(10.0), modem.MAX_WINDOW_S)
+        self.assertEqual(modem._bound_window(1.5), 1.5)
 
 
 if __name__ == "__main__":
