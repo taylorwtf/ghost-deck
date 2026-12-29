@@ -30,7 +30,6 @@ public final class Camera2BridgeService extends Service {
 
     public static final String EXTRA_CAMERA_ID = "camera_id";
     public static final String EXTRA_INTERVAL_MS = "interval_ms";
-    public static final String EXTRA_OUTPUT_DIR = "output_dir";
 
     private Camera2LumaProducer producer;
 
@@ -54,19 +53,12 @@ public final class Camera2BridgeService extends Service {
         long intervalMs = (intent != null)
                 ? intent.getLongExtra(EXTRA_INTERVAL_MS, Camera2LumaProducer.DEFAULT_INTERVAL_MS)
                 : Camera2LumaProducer.DEFAULT_INTERVAL_MS;
-        String outputDirExtra = (intent != null) ? intent.getStringExtra(EXTRA_OUTPUT_DIR) : null;
-
-        File outputDir;
-        if (outputDirExtra != null && !outputDirExtra.trim().isEmpty()) {
-            outputDir = new File(outputDirExtra.trim());
-        } else {
-            outputDir = getFilesDir();
-            // Ensure bind-mount consumers in the chroot can traverse and read optical_frame.json.
-            //noinspection ResultOfMethodCallIgnored
-            outputDir.setReadable(true, false);
-            //noinspection ResultOfMethodCallIgnored
-            outputDir.setExecutable(true, false);
-        }
+        File outputDir = getFilesDir();
+        // Ensure bind-mount consumers in the chroot can traverse and read optical_frame.json.
+        //noinspection ResultOfMethodCallIgnored
+        outputDir.setReadable(true, false);
+        //noinspection ResultOfMethodCallIgnored
+        outputDir.setExecutable(true, false);
 
         stopProducer();
         OpticalFrameWriter writer = new OpticalFrameWriter(outputDir);
@@ -74,7 +66,7 @@ public final class Camera2BridgeService extends Service {
         producer.start();
         Log.i(TAG, "Camera2 bridge started; writing to " + writer.getTargetFile());
 
-        return START_STICKY;
+        return START_REDELIVER_INTENT;
     }
 
     @Override

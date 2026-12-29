@@ -4007,6 +4007,100 @@ class TestNoiseFloorGuardsAndFailClosedGates(unittest.TestCase):
                 "FMCW Gate 2 must FAIL for min_snr_db=%r" % (bad,),
             )
 
+    def test_evaluate_graduation_gates_rejects_booleans_and_nonfinite_capture_fields(
+        self,
+    ):
+        def _valid_probe(**overrides):
+            probe = {
+                "status": "OK",
+                "rate_hz": 48000,
+                "captured_sample_rate_hz": 48000,
+                "channels": 1,
+                "captured_channels": 1,
+                "clean_sigint_exit": True,
+                "non_zero_frames": 48000,
+                "spectrum": {
+                    "analysis_mode": acoustic_probe.ANALYSIS_MODE_CW_DOPPLER,
+                    "bin_width_hz": 2.93,
+                    "doppler_band_hz": [20.0, 200.0],
+                    "doppler_resolved": True,
+                    "snr_db": 30.0,
+                    "doppler": {"dominant_snr_db": 22.0},
+                },
+            }
+            probe.update(overrides)
+            return probe
+
+        # Baseline valid probe passes both Gate 1 and Gate 2
+        baseline = acoustic_probe.evaluate_graduation_gates([_valid_probe()])
+        self.assertEqual(baseline["gate_1_high_rate_capture"]["status"], "PASS")
+        self.assertEqual(baseline["gate_2_signal_and_doppler"]["status"], "PASS")
+        self.assertFalse(baseline["ready_for_production_graduation"])
+
+        # Integer-valued float sample rate remains backward-compatible
+        float_rate = acoustic_probe.evaluate_graduation_gates(
+            [_valid_probe(rate_hz=48000.0, captured_sample_rate_hz=48000.0)]
+        )
+        self.assertEqual(float_rate["gate_1_high_rate_capture"]["status"], "PASS")
+        self.assertEqual(float_rate["gate_2_signal_and_doppler"]["status"], "PASS")
+
+        # Malformed capture format and frame counts must FAIL both Gate 1 and Gate 2
+        # without raising OverflowError
+        bad_cases = (
+            {"captured_channels": True},
+            {"channels": True},
+            {"non_zero_frames": True},
+            {"non_zero_frames": False},
+            {"non_zero_frames": float("inf")},
+            {"non_zero_frames": float("-inf")},
+            {"non_zero_frames": float("nan")},
+            {"non_zero_frames": 1.5},
+            {"captured_sample_rate_hz": float("inf")},
+            {"captured_sample_rate_hz": float("-inf")},
+            {"captured_sample_rate_hz": float("nan")},
+            {"rate_hz": float("inf")},
+            {"rate_hz": float("nan")},
+            {"rate_hz": float("inf"), "captured_sample_rate_hz": None},
+            {"rate_hz": 48000.5, "captured_sample_rate_hz": 48000.5},
+        )
+        for overrides in bad_cases:
+            probe = _valid_probe(**overrides)
+            gates = acoustic_probe.evaluate_graduation_gates([probe])
+            self.assertEqual(
+                gates["gate_1_high_rate_capture"]["status"],
+                "FAIL",
+                "Gate 1 must FAIL for %r" % (overrides,),
+            )
+            self.assertEqual(
+                gates["gate_2_signal_and_doppler"]["status"],
+                "FAIL",
+                "Gate 2 must FAIL for %r" % (overrides,),
+            )
+            self.assertFalse(gates["ready_for_production_graduation"])
+
+        # Direct _probe_capture_format_matches checks for inf/nan/bool without OverflowError
+        for overrides in (
+            {"captured_sample_rate_hz": float("inf")},
+            {"captured_sample_rate_hz": float("nan")},
+            {"rate_hz": float("inf")},
+            {"rate_hz": float("nan")},
+            {"captured_channels": True},
+            {"channels": True},
+        ):
+            self.assertFalse(
+                acoustic_probe._probe_capture_format_matches(_valid_probe(**overrides)),
+                "_probe_capture_format_matches must return False for %r"
+                % (overrides,),
+            )
+
+        # _finite_float aligns with shared deck.lab.gates.as_finite_number
+        self.assertEqual(acoustic_probe._finite_float(12.5), 12.5)
+        for bad in (True, False, None, "12.5", float("inf"), float("nan"), 10**400):
+            self.assertIsNone(
+                acoustic_probe._finite_float(bad),
+                "_finite_float must reject %r" % (bad,),
+            )
+
     def test_analyze_fmcw_1_5_sweep_fallback_clears_sync_state(self):
         from unittest import mock
 
