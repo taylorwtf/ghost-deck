@@ -1248,6 +1248,139 @@ class TestExpandedRuntimeAndGates(unittest.TestCase):
                     leftovers = [p.name for p in case_dir.iterdir() if p.name.startswith(".tmp_lab_")]
                     self.assertEqual(leftovers, [])
 
+    def test_atomic_write_refuses_symlinks_and_broken_symlinks(self) -> None:
+        case_dir = Path(self.tmpdir) / "symlink_refusal"
+        case_dir.mkdir()
+        victim = case_dir / "victim.txt"
+        victim.write_text("do-not-touch\n", encoding="utf-8")
+
+        valid_link = case_dir / "valid_link.json"
+        os.symlink(victim, valid_link)
+        broken_target = case_dir / "missing_target.json"
+        broken_link = case_dir / "broken_link.json"
+        os.symlink(broken_target, broken_link)
+
+        for label, writer, payload in (
+            ("atomic_write_text", runtime.atomic_write_text, "overwrite\n"),
+            ("write_json_atomic", runtime.write_json_atomic, {"pwned": True}),
+        ):
+            for link_path in (valid_link, broken_link):
+                with self.subTest(writer=label, link=link_path.name):
+                    with self.assertRaises(OSError) as ctx:
+                        writer(link_path, payload)
+                    self.assertEqual(ctx.exception.errno, errno.ELOOP)
+                    self.assertEqual(victim.read_text(encoding="utf-8"), "do-not-touch\n")
+                    self.assertTrue(os.path.islink(link_path))
+                    self.assertFalse(broken_target.exists())
+                    leftovers = [
+                        p.name for p in case_dir.iterdir() if p.name.startswith(".tmp_lab_")
+                    ]
+                    self.assertEqual(leftovers, [])
+
+        # TOCTOU swap: target becomes a symlink between initial check and os.replace
+        swap_target = case_dir / "toctou_target.txt"
+        real_fsync = os.fsync
+
+        def _swap_during_fsync(fd: int) -> None:
+            real_fsync(fd)
+            if not os.path.islink(swap_target):
+                os.symlink(victim, swap_target)
+
+        with mock.patch.object(runtime.os, "fsync", side_effect=_swap_during_fsync):
+            with self.assertRaises(OSError) as ctx:
+                runtime.atomic_write_text(swap_target, "race-write\n")
+        self.assertEqual(ctx.exception.errno, errno.ELOOP)
+        self.assertEqual(victim.read_text(encoding="utf-8"), "do-not-touch\n")
+        leftovers = [p.name for p in case_dir.iterdir() if p.name.startswith(".tmp_lab_")]
+        self.assertEqual(leftovers, [])
+
+    def test_atomic_write_uses_exclusive_0o600_temp_files_and_retries_collision(self) -> None:
+        case_dir = Path(self.tmpdir) / "exclusive_0o600"
+        case_dir.mkdir()
+        target_txt = case_dir / "secret.txt"
+        target_json = case_dir / "secret.json"
+
+        observed_flags: list[int] = []
+        observed_tmp_modes: list[int] = []
+        real_open = os.open
+        real_replace = os.replace
+
+        def _spy_open(path: str, flags: int, mode: int = 0o777, *args, **kwargs) -> int:
+            observed_flags.append(flags)
+            return real_open(path, flags, mode, *args, **kwargs)
+
+        def _spy_replace(src: str, dst: str) -> None:
+            observed_tmp_modes.append(stat.S_IMODE(os.lstat(src).st_mode))
+            real_replace(src, dst)
+
+        with (
+            mock.patch.object(runtime.os, "open", side_effect=_spy_open),
+            mock.patch.object(runtime.os, "replace", side_effect=_spy_replace),
+        ):
+            runtime.atomic_write_text(target_txt, "hello\n")
+            runtime.write_json_atomic(target_json, {"k": "v"})
+
+        expected_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        self.assertEqual(len(observed_flags), 2)
+        for fl in observed_flags:
+            self.assertEqual(fl & expected_flags, expected_flags)
+        self.assertEqual(observed_tmp_modes, [0o600, 0o600])
+        self.assertEqual(stat.S_IMODE(os.stat(target_txt).st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(os.stat(target_json).st_mode), 0o600)
+
+        # Retry on FileExistsError without modifying or unlinking the colliding file
+        collision_dir = Path(self.tmpdir) / "collision_retry"
+        collision_dir.mkdir()
+        colliding_tmp = collision_dir / f".tmp_lab_{os.getpid()}_aaaaaaaa.tmp"
+        colliding_tmp.write_text("preexisting\n", encoding="utf-8")
+        collision_target = collision_dir / "out.txt"
+
+        fake_uuids = [
+            mock.Mock(hex="aaaaaaaa000000000000000000000000"),
+            mock.Mock(hex="bbbbbbbb000000000000000000000000"),
+        ]
+        with mock.patch.object(runtime.uuid, "uuid4", side_effect=fake_uuids):
+            runtime.atomic_write_text(collision_target, "fresh\n")
+
+        self.assertEqual(collision_target.read_text(encoding="utf-8"), "fresh\n")
+        self.assertEqual(colliding_tmp.read_text(encoding="utf-8"), "preexisting\n")
+
+    def test_atomic_write_closes_fd_and_unlinks_tmp_on_fdopen_failure(self) -> None:
+        case_dir = Path(self.tmpdir) / "fdopen_failure"
+        case_dir.mkdir()
+        target = case_dir / "out.txt"
+        opened_fds: list[int] = []
+        closed_fds: list[int] = []
+        real_open = os.open
+        real_close = os.close
+
+        def _spy_open(path: str, flags: int, mode: int = 0o777, *args, **kwargs) -> int:
+            fd = real_open(path, flags, mode, *args, **kwargs)
+            opened_fds.append(fd)
+            return fd
+
+        def _spy_close(fd: int) -> None:
+            closed_fds.append(fd)
+            real_close(fd)
+
+        with (
+            mock.patch.object(runtime.os, "open", side_effect=_spy_open),
+            mock.patch.object(
+                runtime.os,
+                "fdopen",
+                side_effect=OSError(errno.EMFILE, "Too many open files"),
+            ),
+            mock.patch.object(runtime.os, "close", side_effect=_spy_close),
+        ):
+            with self.assertRaises(OSError) as ctx:
+                runtime.atomic_write_text(target, "data\n")
+
+        self.assertEqual(ctx.exception.errno, errno.EMFILE)
+        self.assertEqual(len(opened_fds), 1)
+        self.assertEqual(closed_fds, opened_fds)
+        self.assertFalse(target.exists())
+        self.assertEqual(list(case_dir.iterdir()), [])
+
     def test_shared_gates_engine(self) -> None:
         out_dir = Path(self.tmpdir) / "gates_out"
         out_dir.mkdir()
