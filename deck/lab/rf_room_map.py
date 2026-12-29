@@ -1176,6 +1176,41 @@ def _max_angular_drift_deg(values: Sequence[float]) -> float:
     return max_diff
 
 
+def _sensor_orientation_standby(reason: str) -> Dict[str, Any]:
+    """Build a canonical STANDBY payload for ``read_sensor_orientation_adapter``."""
+    return {
+        "adapter": "sensor_probe",
+        "status": "STANDBY",
+        "reason": reason,
+        "stationary": None,
+        "tilt_delta_deg": None,
+        "orientation": None,
+        "confidence_boost": 0.0,
+    }
+
+
+def _sensor_state_standby_reason(
+    state_obj: Mapping[str, Any],
+    status_token: str,
+    *,
+    prefer_token: bool = False,
+) -> str:
+    """Resolve an upstream standby reason from ``sensor_state.json``."""
+    raw_reason = state_obj.get("reason")
+    explicit_reason = str(raw_reason).strip() if raw_reason is not None else ""
+    if prefer_token:
+        if status_token and status_token != "STANDBY":
+            return status_token
+        if explicit_reason:
+            return explicit_reason
+        return "SENSOR_PROBE_STANDBY"
+    if explicit_reason:
+        return explicit_reason
+    if status_token and status_token != "STANDBY":
+        return status_token
+    return "SENSOR_PROBE_STANDBY"
+
+
 def read_sensor_orientation_adapter(
     state_file: Optional[str] = DEFAULT_SENSOR_STATE_FILE,
     jsonl_file: Optional[str] = DEFAULT_SENSOR_JSONL_FILE,
@@ -1207,11 +1242,56 @@ def read_sensor_orientation_adapter(
     state_obj = load_json_opt(state_file) if state_file else None
     if state_obj is not None:
         ts_val = parse_ts_epoch(state_obj, keys=("ts", "ts_epoch"))
+        state_is_fresh_or_untimestamped = ts_val is None or ts_val >= cutoff
+        mag_heading_allowed = True
+
+        if state_is_fresh_or_untimestamped:
+            raw_status = state_obj.get("status")
+            if raw_status is not None:
+                norm_status = str(raw_status).strip().upper()
+                if norm_status not in ("LIVE", "RUNNING"):
+                    return _sensor_orientation_standby(
+                        _sensor_state_standby_reason(state_obj, norm_status)
+                    )
+
+            raw_state = state_obj.get("state")
+            if raw_state is not None:
+                norm_state = str(raw_state).strip().upper()
+                if norm_state not in ("LIVE", "RUNNING"):
+                    return _sensor_orientation_standby(
+                        _sensor_state_standby_reason(state_obj, norm_state)
+                    )
+
+            raw_daemon = state_obj.get("daemon_status")
+            if raw_daemon is not None:
+                norm_daemon = str(raw_daemon).strip().upper()
+                if norm_daemon != "RUNNING":
+                    return _sensor_orientation_standby(
+                        _sensor_state_standby_reason(state_obj, norm_daemon)
+                    )
+
+            sensors = state_obj.get("sensors")
+            if isinstance(sensors, Mapping):
+                accel_obj = sensors.get("accel")
+                if isinstance(accel_obj, Mapping) and accel_obj.get("status") is not None:
+                    accel_status = str(accel_obj.get("status")).strip().upper()
+                    if accel_status != "LIVE":
+                        return _sensor_orientation_standby(
+                            _sensor_state_standby_reason(
+                                state_obj, accel_status, prefer_token=True
+                            )
+                        )
+                mag_obj = sensors.get("mag")
+                if isinstance(mag_obj, Mapping) and mag_obj.get("status") is not None:
+                    mag_status = str(mag_obj.get("status")).strip().upper()
+                    if mag_status != "LIVE":
+                        mag_heading_allowed = False
+
         orient = state_obj.get("orientation")
         if ts_val is not None and ts_val >= cutoff and isinstance(orient, Mapping):
             pitch = _coerce_float(orient.get("pitch_deg"))
             roll = _coerce_float(orient.get("roll_deg"))
-            heading = _coerce_float(orient.get("heading_deg"))
+            heading = _coerce_float(orient.get("heading_deg")) if mag_heading_allowed else None
             gravity = _coerce_float(orient.get("gravity_mps2"))
             sample_ts = ts_val
             if pitch is not None:
@@ -1229,9 +1309,33 @@ def read_sensor_orientation_adapter(
             ts_val = parse_ts_epoch(rec, keys=("ts", "ts_epoch"))
             if ts_val is None or ts_val < cutoff:
                 continue
+
+            rec_type = rec.get("type")
+            if rec_type is not None and str(rec_type).strip().lower() != "fusion_tick":
+                continue
+
+            rec_state = rec.get("state")
+            if rec_state is not None and str(rec_state).strip().upper() != "LIVE":
+                continue
+
+            rec_mag_heading_allowed = True
+            rec_status = rec.get("status")
+            if isinstance(rec_status, Mapping):
+                if "accel" in rec_status:
+                    accel_st = str(rec_status.get("accel") or "").strip().upper()
+                    if accel_st != "LIVE":
+                        continue
+                if "mag" in rec_status:
+                    mag_st = str(rec_status.get("mag") or "").strip().upper()
+                    if mag_st != "LIVE":
+                        rec_mag_heading_allowed = False
+            elif rec_status is not None:
+                if str(rec_status).strip().upper() != "LIVE":
+                    continue
+
             p_val = _coerce_float(rec.get("pitch_deg"))
             r_val = _coerce_float(rec.get("roll_deg"))
-            h_val = _coerce_float(rec.get("heading_deg"))
+            h_val = _coerce_float(rec.get("heading_deg")) if rec_mag_heading_allowed else None
             g_val = _coerce_float(rec.get("gravity_mps2"))
             if p_val is not None:
                 recent_pitches.append(p_val)
@@ -1244,7 +1348,9 @@ def read_sensor_orientation_adapter(
                     pitch = p_val
                 if r_val is not None:
                     roll = r_val
-                if h_val is not None:
+                if not rec_mag_heading_allowed:
+                    heading = None
+                elif h_val is not None:
                     heading = h_val
                 if g_val is not None:
                     gravity = g_val
@@ -1254,15 +1360,7 @@ def read_sensor_orientation_adapter(
         reason = "SENSOR_PROBE_ABSENT"
         if (state_file and os.path.isfile(state_file)) or has_jsonl:
             reason = "SENSOR_PROBE_STANDBY_OR_STALE"
-        return {
-            "adapter": "sensor_probe",
-            "status": "STANDBY",
-            "reason": reason,
-            "stationary": None,
-            "tilt_delta_deg": None,
-            "orientation": None,
-            "confidence_boost": 0.0,
-        }
+        return _sensor_orientation_standby(reason)
 
     deltas: List[float] = []
     if len(recent_pitches) >= 2:

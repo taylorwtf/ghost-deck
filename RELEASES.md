@@ -1,3 +1,43 @@
+## 2026.12.29.2 (2026-12-29 11:39 MST)
+- #1239 Use flex truncation in HUD Contacts identity cell 
+- #1238 Anchor lamp sheet to viewport on tablet and short-height screens 
+- #1237 Scale AMap edit sidebar with rem width and wrap lamp labels 
+- #1236 Harden runtime lock and reader helpers with non-blocking fd checks 
+- #1235 Enforce upstream status gating in read_sensor_orientation_adapter 
+- #1234 Remove mobile max-height cap on contacts card (#conWrap) 
+- #1233 rfmap: unify calibration floorplan resolution across Gate 2 and scorer 
+- #1232 Deduplicate ambient BSSIDs in unassociated scan updates 
+- #1231 Adopt try_append and event_log health in Wi-Fi daemons 
+- #1227 Merge branch 'main' into stitch/fix-wifi-probe-runtime-root-paths-jm0-9e6c05b2-4770-4c16-a
+- #1202 Merge branch 'main' into stitch/harden-camera2-helper-luma-json-ipc-jm1-28922ff5-8f28-463d
+- #1229 Centralize strict numeric and boolean gate validators in deck/lab/gates.py 
+- #1228 Validate ultrasonic modem DSP parameters and harden sweep report reads 
+- #1226 fix(rtl_sdr): fail closed on missing or unreadable /dev/bus/usb 
+- #1225 Fix radiotap namespace word index tracking across extended present words 
+- #1224 Add shared numeric validation module for sensor_probe 
+- #1223 Add non-fatal RotatingJsonlWriter.try_append for RFMap daemons 
+- #1221 rfmap: fail closed on untagged room profiles when expected geometry is provided 
+- #1219 Harden vault sentinel and chronometer file I/O helpers 
+- #1218 vault_sentinel: reject duplicate segment filenames and path aliases 
+- #1217 fix(wifi_phy_probe): validate HT secondary offset and merge wider VHT widths 
+- #1212 Allow atomic report temp os.open in modem_ctrl_probe Stage 1 test 
+- #1210 Merge remote-tracking branch 'origin/main' into stitch/fix-overflow-unpin-wrap-waterfall-f
+
+## 2026.12.29.2 (2026-12-29 10:05 MST)
+- #1202 Merge branch 'main' into stitch/harden-camera2-helper-luma-json-ipc-jm1-28922ff5-8f28-463d
+- #1229 Centralize strict numeric and boolean gate validators in deck/lab/gates.py 
+- #1228 Validate ultrasonic modem DSP parameters and harden sweep report reads 
+- #1226 fix(rtl_sdr): fail closed on missing or unreadable /dev/bus/usb 
+- #1225 Fix radiotap namespace word index tracking across extended present words 
+- #1224 Add shared numeric validation module for sensor_probe 
+- #1223 Add non-fatal RotatingJsonlWriter.try_append for RFMap daemons 
+- #1221 rfmap: fail closed on untagged room profiles when expected geometry is provided 
+- #1219 Harden vault sentinel and chronometer file I/O helpers 
+- #1218 vault_sentinel: reject duplicate segment filenames and path aliases 
+- #1217 fix(wifi_phy_probe): validate HT secondary offset and merge wider VHT widths 
+- #1212 Allow atomic report temp os.open in modem_ctrl_probe Stage 1 test 
+- #1210 Merge remote-tracking branch 'origin/main' into stitch/fix-overflow-unpin-wrap-waterfall-f
+
 ## 2026.12.29.2 (2026-12-29 09:28 MST)
 - #1229 Centralize strict numeric and boolean gate validators in deck/lab/gates.py 
 - #1228 Validate ultrasonic modem DSP parameters and harden sweep report reads 
