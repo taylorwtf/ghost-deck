@@ -41,6 +41,12 @@ STANDBY_LOCK_CONTENDED = "STANDBY_LOCK_CONTENDED"
 STANDBY_LOCK_UNSAFE_SYMLINK = "STANDBY_LOCK_UNSAFE_SYMLINK"
 STANDBY_LOCK_IO_ERROR_PREFIX = "STANDBY_LOCK_IO_ERROR:"
 
+EVENT_LOG_OK = "OK"
+EVENT_LOG_DEGRADED = "DEGRADED"
+EVENT_LOG_UNSAFE_SYMLINK = "EVENT_LOG_UNSAFE_SYMLINK"
+EVENT_LOG_NON_REGULAR = "EVENT_LOG_NON_REGULAR"
+EVENT_LOG_IO_ERROR_PREFIX = "EVENT_LOG_IO_ERROR:"
+
 DEFAULT_MAX_JSONL_BYTES = 10 * 1024 * 1024  # 10 MiB total cap per JSONL stream
 DEFAULT_JSONL_BACKUPS = 2
 
@@ -132,6 +138,48 @@ class LockResult:
             "lock_path": self.lock_path,
             "owner_pid": self.owner_pid,
         }
+
+
+@dataclasses.dataclass(frozen=True)
+class JsonlAppendResult:
+    """Structured outcome of a non-fatal JSONL append attempt."""
+
+    ok: bool
+    bytes_written: int
+    reason: str
+    errno: Optional[int]
+    path: str
+
+    @property
+    def written(self) -> bool:
+        return self.ok
+
+    @property
+    def error_code(self) -> Optional[str]:
+        if self.ok:
+            return None
+        if self.errno == errno.ELOOP:
+            return "UNSAFE_SYMLINK"
+        return f"WRITE_ERROR:{self.errno}"
+
+    @property
+    def error(self) -> Optional[str]:
+        code = self.error_code
+        if code is None:
+            return None
+        return f"{code}:{self.path}"
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "ok": self.ok,
+            "bytes_written": self.bytes_written,
+            "reason": self.reason,
+            "errno": self.errno,
+            "path": self.path,
+        }
+
+
+JsonlWriteResult = JsonlAppendResult
 
 
 def lock_io_error_from_result(res: LockResult) -> Optional[OSError]:
@@ -406,8 +454,13 @@ def atomic_write_text(
     dir_mode: Optional[int] = None,
     prefix: str = ".tmp_lab_",
 ) -> None:
-    """Atomically write UTF-8 text via sibling temp file + ``os.fsync`` + ``os.replace``."""
+    """Atomically write UTF-8 text via exclusive ``0o600`` temp file + ``os.fsync`` + ``os.replace``.
+
+    Refuses symlink targets (including broken symlinks) with ``OSError(errno.ELOOP)``.
+    """
     abs_path = os.path.abspath(os.fspath(path))
+    if os.path.islink(abs_path):
+        raise OSError(errno.ELOOP, "Refusing atomic write to symlink", abs_path)
     parent = os.path.dirname(abs_path)
     if parent:
         os.makedirs(parent, exist_ok=True)
@@ -416,22 +469,48 @@ def atomic_write_text(
                 os.chmod(parent, dir_mode)
             except OSError:
                 pass
-    tmp_path = os.path.join(
-        parent, f"{prefix}{os.getpid()}_{uuid.uuid4().hex[:8]}.tmp"
-    )
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd: Optional[int] = None
+    tmp_path: Optional[str] = None
     try:
-        with open(tmp_path, "w", encoding="utf-8") as handle:
+        for _ in range(32):
+            candidate = os.path.join(
+                parent, f"{prefix}{os.getpid()}_{uuid.uuid4().hex[:8]}.tmp"
+            )
+            try:
+                fd = os.open(candidate, flags, 0o600)
+            except FileExistsError:
+                continue
+            tmp_path = candidate
+            break
+        if fd is None or tmp_path is None:
+            raise FileExistsError(
+                errno.EEXIST,
+                "Failed to allocate unique temporary file",
+                parent,
+            )
+        handle = os.fdopen(fd, "w", encoding="utf-8")
+        fd = None
+        with handle:
             handle.write(content)
             handle.flush()
             os.fsync(handle.fileno())
         if mode is not None:
             os.chmod(tmp_path, mode)
+        if os.path.islink(abs_path):
+            raise OSError(errno.ELOOP, "Refusing atomic write to symlink", abs_path)
         os.replace(tmp_path, abs_path)
     except BaseException:
-        try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
         raise
 
 
@@ -557,24 +636,6 @@ def measure_pipeline_rss_mb(
         per_proc[label] = round(kb / 1024.0, 2)
 
     return round(total_kb / 1024.0, 2), per_proc
-
-
-@dataclasses.dataclass(frozen=True)
-class JsonlWriteResult:
-    """Structured outcome of a non-throwing ``RotatingJsonlWriter.try_append`` call."""
-
-    written: bool
-    bytes_written: int = 0
-    error_code: Optional[str] = None
-    error: Optional[str] = None
-
-    def to_dict(self) -> Dict[str, Any]:
-        return {
-            "written": self.written,
-            "bytes_written": self.bytes_written,
-            "error_code": self.error_code,
-            "error": self.error,
-        }
 
 
 def append_regular_bytes(
@@ -799,33 +860,37 @@ class RotatingJsonlWriter:
 
         return len(line)
 
-    write = append
+    def try_append(self, record: Any) -> JsonlAppendResult:
+        """Append one compact JSON record, catching ``OSError`` into a structured result.
 
-    def try_append(self, record: Any) -> JsonlWriteResult:
-        """Attempt to append one JSONL record without raising ``OSError``."""
+        Delegates to :meth:`append` so symlink, non-regular file, rotation, and
+        total-byte cap checks remain identical without raising ``OSError``.
+        """
         try:
             written = self.append(record)
         except OSError as exc:
-            target = exc.filename or self.path
             if exc.errno == errno.ELOOP:
-                return JsonlWriteResult(
-                    written=False,
-                    bytes_written=0,
-                    error_code="UNSAFE_SYMLINK",
-                    error=f"UNSAFE_SYMLINK:{target}",
-                )
-            return JsonlWriteResult(
-                written=False,
+                reason = EVENT_LOG_UNSAFE_SYMLINK
+            elif exc.errno == errno.EINVAL:
+                reason = EVENT_LOG_NON_REGULAR
+            else:
+                reason = f"{EVENT_LOG_IO_ERROR_PREFIX}{exc.errno}"
+            return JsonlAppendResult(
+                ok=False,
                 bytes_written=0,
-                error_code=f"WRITE_ERROR:{exc.errno}",
-                error=f"WRITE_ERROR:{exc.errno}:{target}",
+                reason=reason,
+                errno=exc.errno,
+                path=self.path,
             )
-        return JsonlWriteResult(
-            written=True,
+        return JsonlAppendResult(
+            ok=True,
             bytes_written=written,
-            error_code=None,
-            error=None,
+            reason=EVENT_LOG_OK,
+            errno=None,
+            path=self.path,
         )
+
+    write = append
 
     def total_bytes(self) -> int:
         """Return aggregate bytes on disk across active file and rotated backups."""
@@ -1171,6 +1236,12 @@ __all__ = [
     "DEFAULT_SQLITE_PRUNE_BATCH",
     "DEFAULT_SQLITE_RETENTION_S",
     "ENV_RUNTIME_ROOT",
+    "EVENT_LOG_DEGRADED",
+    "EVENT_LOG_IO_ERROR_PREFIX",
+    "EVENT_LOG_NON_REGULAR",
+    "EVENT_LOG_OK",
+    "EVENT_LOG_UNSAFE_SYMLINK",
+    "JsonlAppendResult",
     "JsonlWriteResult",
     "LabInstanceLock",
     "LockContentionError",

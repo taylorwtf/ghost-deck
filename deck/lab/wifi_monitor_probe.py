@@ -384,15 +384,18 @@ def parse_radiotap_header(packet: bytes) -> Optional[RadiotapHeader]:
     mcs: Optional[Dict[str, Any]] = None
     vht: Optional[Dict[str, Any]] = None
 
-    # Walk every it_present word, tracking Radiotap vs. Vendor Namespace state.
+    # Walk every it_present word, tracking Radiotap vs. Vendor Namespace state
+    # and the current Radiotap namespace word index (32 bits per word).
     in_vendor_ns = False
+    ns_word_index = 0
     stop_parsing = False
     for present_word in present_words:
         if not in_vendor_ns:
             for bit in range(29):
                 if not (present_word & (1 << bit)):
                     continue
-                spec = _RADIOTAP_FIELD_SPECS.get(bit)
+                field_bit = (ns_word_index * 32) + bit
+                spec = _RADIOTAP_FIELD_SPECS.get(field_bit)
                 if spec is None:
                     # Unknown field layout: stop parsing subsequent fields and words safely,
                     # preserving parsed fields and header_len for 802.11 MAC parsing.
@@ -403,39 +406,39 @@ def parse_radiotap_header(packet: bytes) -> Optional[RadiotapHeader]:
                 if offset + size > it_len:
                     return None
 
-                if bit == 0:
+                if field_bit == 0:
                     (raw_tsft,) = struct.unpack_from("<Q", packet, offset)
                     if tsft_us is None:
                         tsft_us = raw_tsft
-                elif bit == 1:
+                elif field_bit == 1:
                     (raw_flags,) = struct.unpack_from("<B", packet, offset)
                     flags = raw_flags if flags is None else (flags | raw_flags)
-                elif bit == 2:
+                elif field_bit == 2:
                     (raw_rate,) = struct.unpack_from("<B", packet, offset)
                     if rate_mbps is None:
                         rate_mbps = raw_rate * 0.5
-                elif bit == 3:
+                elif field_bit == 3:
                     raw_freq, raw_ch_flags = struct.unpack_from("<HH", packet, offset)
                     if freq_mhz is None:
                         freq_mhz = raw_freq
                         channel_flags = raw_ch_flags
-                elif bit == 5:
+                elif field_bit == 5:
                     (raw_signal,) = struct.unpack_from("<b", packet, offset)
                     if signal_dbm is None and _is_valid_rssi_dbm(raw_signal):
                         signal_dbm = raw_signal
-                elif bit == 6:
+                elif field_bit == 6:
                     (raw_noise,) = struct.unpack_from("<b", packet, offset)
                     if noise_dbm is None and _is_valid_noise_dbm(raw_noise):
                         noise_dbm = raw_noise
-                elif bit == 11:
+                elif field_bit == 11:
                     (raw_antenna,) = struct.unpack_from("<B", packet, offset)
                     if antenna is None:
                         antenna = raw_antenna
-                elif bit == 14:
+                elif field_bit == 14:
                     (raw_rx_flags,) = struct.unpack_from("<H", packet, offset)
                     if rx_flags is None:
                         rx_flags = raw_rx_flags
-                elif bit == 19:
+                elif field_bit == 19:
                     if mcs is None:
                         known, mcs_flags, mcs_idx = struct.unpack_from("<BBB", packet, offset)
                         mcs_info: Dict[str, Any] = {"known": known}
@@ -446,7 +449,7 @@ def parse_radiotap_header(packet: bytes) -> Optional[RadiotapHeader]:
                         if known & 0x04:
                             mcs_info["short_gi"] = bool(mcs_flags & 0x04)
                         mcs = mcs_info
-                elif bit == 21:
+                elif field_bit == 21:
                     if vht is None:
                         vht_known, vht_flags, vht_bw = struct.unpack_from("<HBB", packet, offset)
                         mcs_nss_bytes = packet[offset + 4 : offset + 8]
@@ -478,8 +481,12 @@ def parse_radiotap_header(packet: bytes) -> Optional[RadiotapHeader]:
                 return None
             offset += skip_length
             in_vendor_ns = True
+            ns_word_index = 0
         elif present_word & _RADIOTAP_PRESENT_RADIOTAP_NS:
             in_vendor_ns = False
+            ns_word_index = 0
+        elif not in_vendor_ns:
+            ns_word_index += 1
 
     return RadiotapHeader(
         header_len=it_len,

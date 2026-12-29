@@ -317,8 +317,9 @@ class TestRadiotapAndDot11Parser(unittest.TestCase):
         self.assertEqual(frame.bssid, "12:34:56:78:9a:bc")
 
     def test_extended_present_words_parse_signal_and_noise_from_word1(self) -> None:
-        # word0 carries Channel; word1 carries dBm signal (-52), dBm noise (-95), antenna (1)
-        word0 = (1 << 31) | (1 << 3)
+        # word0 carries Channel and bit 29 (Radiotap NS reset);
+        # word1 carries dBm signal (-52), dBm noise (-95), antenna (1)
+        word0 = (1 << 31) | (1 << 29) | (1 << 3)
         word1 = (1 << 5) | (1 << 6) | (1 << 11)
         fields = struct.pack("<HHbbB", 5180, 0x0140, -52, -95, 1)
         rt = _build_radiotap(present_words=[word0, word1], fields=fields)
@@ -364,8 +365,9 @@ class TestRadiotapAndDot11Parser(unittest.TestCase):
             + _mac_bytes("aa:bb:cc:dd:ee:22")
         )
 
-        # Both words have valid signal/noise/antenna and flags: keep first scalar, bitwise-OR flags.
-        word0 = (1 << 31) | (1 << 1) | (1 << 5) | (1 << 6) | (1 << 11)
+        # Both words have valid signal/noise/antenna and flags (bit 29 resets to standard NS):
+        # keep first scalar, bitwise-OR flags.
+        word0 = (1 << 31) | (1 << 29) | (1 << 1) | (1 << 5) | (1 << 6) | (1 << 11)
         word1 = (1 << 1) | (1 << 5) | (1 << 6) | (1 << 11)
         fields = struct.pack("<BbbBBbbB", 0x10, -48, -91, 0, 0x02, -62, -96, 1)
         pkt = _build_radiotap(present_words=[word0, word1], fields=fields) + dot11
@@ -399,6 +401,145 @@ class TestRadiotapAndDot11Parser(unittest.TestCase):
         self.assertEqual(hdr.noise_dbm, -94)
         self.assertEqual(hdr.antenna, 0)
         self.assertIsNone(wmp.parse_radiotap_frame(pkt_sentinel, ts=20.0))
+
+    def test_extended_present_bit_33_does_not_alias_badfcs_flags(self) -> None:
+        # word0 sets bit 31 (ext) WITHOUT bit 29 (Radiotap NS), plus Channel (bit 3) and signal (bit 5).
+        # word1 sets bit 1 -> extended field bit 33 (not standard bit 1 Flags).
+        # Payload byte 0x40 (RADIOTAP_FLAG_BADFCS) must NOT be interpreted as Flags or drop the frame.
+        word0 = (1 << 31) | (1 << 3) | (1 << 5)
+        word1 = 1 << 1
+        fields = struct.pack("<HHbB", 5180, 0x0140, -54, wmp.RADIOTAP_FLAG_BADFCS)
+        rt = _build_radiotap(present_words=[word0, word1], fields=fields)
+        fc = (0 << 2) | (8 << 4)
+        dot11 = (
+            struct.pack("<HH", fc, 0)
+            + _mac_bytes("ff:ff:ff:ff:ff:ff")
+            + _mac_bytes("aa:bb:cc:dd:ee:55")
+            + _mac_bytes("aa:bb:cc:dd:ee:55")
+        )
+        pkt = rt + dot11
+
+        hdr = wmp.parse_radiotap_header(pkt)
+        self.assertIsNotNone(hdr)
+        assert hdr is not None
+        self.assertEqual(hdr.header_len, len(rt))
+        self.assertEqual(hdr.freq_mhz, 5180)
+        self.assertEqual(hdr.signal_dbm, -54)
+        self.assertIsNone(hdr.flags)
+
+        frame = wmp.parse_radiotap_frame(pkt, ts=50.0)
+        self.assertIsNotNone(frame)
+        assert frame is not None
+        self.assertIsNone(frame.flags)
+        self.assertEqual(frame.freq_mhz, 5180)
+        self.assertEqual(frame.signal_dbm, -54)
+        self.assertEqual(frame.bssid, "aa:bb:cc:dd:ee:55")
+
+    def test_extended_present_bit_37_does_not_fabricate_signal_dbm(self) -> None:
+        # word0 sets bit 31 (ext) WITHOUT bit 29 (Radiotap NS), plus Channel (bit 3) only.
+        # word1 sets bit 5 -> extended field bit 37 (not standard bit 5 dBm Antenna Signal).
+        # Payload byte -42 must NOT fabricate signal_dbm or enter RssiBinAggregator.
+        word0 = (1 << 31) | (1 << 3)
+        word1 = 1 << 5
+        fields = struct.pack("<HHb", 2437, 0x00A0, -42)
+        rt = _build_radiotap(present_words=[word0, word1], fields=fields)
+        fc = (0 << 2) | (8 << 4)
+        dot11 = (
+            struct.pack("<HH", fc, 0)
+            + _mac_bytes("ff:ff:ff:ff:ff:ff")
+            + _mac_bytes("aa:bb:cc:dd:ee:66")
+            + _mac_bytes("aa:bb:cc:dd:ee:66")
+        )
+        pkt = rt + dot11
+
+        hdr = wmp.parse_radiotap_header(pkt)
+        self.assertIsNotNone(hdr)
+        assert hdr is not None
+        self.assertEqual(hdr.header_len, len(rt))
+        self.assertEqual(hdr.freq_mhz, 2437)
+        self.assertIsNone(hdr.signal_dbm)
+
+        frame = wmp.parse_radiotap_frame(pkt, ts=60.0)
+        self.assertIsNotNone(frame)
+        assert frame is not None
+        self.assertIsNone(frame.signal_dbm)
+        self.assertEqual(frame.bssid, "aa:bb:cc:dd:ee:66")
+
+        agg = wmp.RssiBinAggregator(bin_ms=100)
+        self.assertIsNone(agg.add_frame(frame))
+        flushed = agg.flush()
+        assert flushed is not None
+        self.assertEqual(flushed["bssids"]["aa:bb:cc:dd:ee:66"]["count"], 1)
+        self.assertIsNone(flushed["bssids"]["aa:bb:cc:dd:ee:66"]["rssi_mean_dbm"])
+
+    def test_extended_present_bit_32_does_not_overrun_as_tsft(self) -> None:
+        # word0 sets bit 31 (ext) WITHOUT bit 29 (Radiotap NS), plus Channel (bit 3) and signal (bit 5).
+        # word1 sets bit 0 -> extended field bit 32 (not standard bit 0 8-byte TSFT).
+        # Only 2 bytes follow word0 fields; aliasing onto TSFT would fail with an 8-byte overrun (None).
+        word0 = (1 << 31) | (1 << 3) | (1 << 5)
+        word1 = 1 << 0
+        fields = struct.pack("<HHbH", 5200, 0x0140, -61, 0x1234)
+        rt = _build_radiotap(present_words=[word0, word1], fields=fields)
+        fc = (0 << 2) | (8 << 4)
+        dot11 = (
+            struct.pack("<HH", fc, 0)
+            + _mac_bytes("ff:ff:ff:ff:ff:ff")
+            + _mac_bytes("aa:bb:cc:dd:ee:77")
+            + _mac_bytes("aa:bb:cc:dd:ee:77")
+        )
+        pkt = rt + dot11
+
+        hdr = wmp.parse_radiotap_header(pkt)
+        self.assertIsNotNone(hdr)
+        assert hdr is not None
+        self.assertEqual(hdr.header_len, len(rt))
+        self.assertIsNone(hdr.tsft_us)
+        self.assertEqual(hdr.freq_mhz, 5200)
+        self.assertEqual(hdr.signal_dbm, -61)
+
+        frame = wmp.parse_radiotap_frame(pkt, ts=70.0)
+        self.assertIsNotNone(frame)
+        assert frame is not None
+        self.assertIsNone(frame.tsft_us)
+        self.assertEqual(frame.freq_mhz, 5200)
+        self.assertEqual(frame.signal_dbm, -61)
+        self.assertEqual(frame.bssid, "aa:bb:cc:dd:ee:77")
+
+    def test_empty_extended_continuation_word_then_radiotap_ns_reset(self) -> None:
+        # word0: Channel (bit 3) + ext (bit 31), no bit 29 -> ns_word_index advances to 1.
+        # word1: empty continuation word (bits 0..28 all 0) + bit 29 (Radiotap NS reset) + bit 31 (ext).
+        #   Must NOT trigger stop_parsing; bit 29 resets ns_word_index back to 0 for word2.
+        # word2: standard dBm signal (bit 5 = -49) + dBm noise (bit 6 = -92).
+        word0 = (1 << 31) | (1 << 3)
+        word1 = (1 << 31) | (1 << 29)
+        word2 = (1 << 5) | (1 << 6)
+        fields = struct.pack("<HHbb", 5240, 0x0140, -49, -92)
+        rt = _build_radiotap(present_words=[word0, word1, word2], fields=fields)
+        fc = (0 << 2) | (8 << 4)
+        dot11 = (
+            struct.pack("<HH", fc, 0)
+            + _mac_bytes("ff:ff:ff:ff:ff:ff")
+            + _mac_bytes("aa:bb:cc:dd:ee:88")
+            + _mac_bytes("aa:bb:cc:dd:ee:88")
+        )
+        pkt = rt + dot11
+
+        hdr = wmp.parse_radiotap_header(pkt)
+        self.assertIsNotNone(hdr)
+        assert hdr is not None
+        self.assertEqual(hdr.header_len, len(rt))
+        self.assertEqual(hdr.freq_mhz, 5240)
+        self.assertEqual(hdr.signal_dbm, -49)
+        self.assertEqual(hdr.noise_dbm, -92)
+
+        frame = wmp.parse_radiotap_frame(pkt, ts=80.0)
+        self.assertIsNotNone(frame)
+        assert frame is not None
+        self.assertEqual(frame.freq_mhz, 5240)
+        self.assertEqual(frame.signal_dbm, -49)
+        self.assertEqual(frame.noise_dbm, -92)
+        self.assertEqual(frame.snr_db, 43)
+        self.assertEqual(frame.bssid, "aa:bb:cc:dd:ee:88")
 
     def test_vendor_to_radiotap_namespace_transition_and_badfcs_rejection(self) -> None:
         fc = (0 << 2) | (8 << 4)
