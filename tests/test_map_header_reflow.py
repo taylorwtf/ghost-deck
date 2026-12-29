@@ -146,13 +146,14 @@ class TestMapHeaderReflowStaticGuards(unittest.TestCase):
         block_1100 = m1100.group(1)
         block_720 = m720.group(1)
 
-        # Live mode stays hidden up to 1100px; edit mode restores 280px docked sidebar
+        # Live mode stays hidden up to 1100px; edit mode restores 17.5rem (280px @ 100%) docked sidebar capped at 42%
         self.assertRegex(block_1100, r"\.amap aside\{[^}]*display:none")
         edit_aside_1100 = re.search(r"\.amap\.edit aside\{[^}]*\}", block_1100)
         self.assertIsNotNone(edit_aside_1100, "Expected .amap.edit aside rule in @media (max-width:1100px)")
         self.assertIn("display:flex", edit_aside_1100.group(0))
-        self.assertIn("width:280px", edit_aside_1100.group(0))
-        self.assertIn("flex:0 0 280px", edit_aside_1100.group(0))
+        self.assertIn("width:17.5rem", edit_aside_1100.group(0))
+        self.assertIn("flex:0 0 17.5rem", edit_aside_1100.group(0))
+        self.assertIn("max-width:42%", edit_aside_1100.group(0))
 
         # Stacked layout at <=720px
         edit_main_720 = re.search(r"\.amap\.edit main\{[^}]*\}", block_720)
@@ -162,6 +163,7 @@ class TestMapHeaderReflowStaticGuards(unittest.TestCase):
         self.assertIn("flex-direction:column", edit_main_720.group(0))
         self.assertIn("display:flex", edit_aside_720.group(0))
         self.assertIn("width:100%", edit_aside_720.group(0))
+        self.assertIn("max-width:100%", edit_aside_720.group(0))
         self.assertIn("border-top:", edit_aside_720.group(0))
 
         # Chrome 56: no inset or flex gap in new/updated media-query or tray-tools rules
@@ -187,14 +189,24 @@ class TestMapHeaderReflowStaticGuards(unittest.TestCase):
         self.assertIn("min-height:44px", item_input.group(0))
         self.assertIn("min-width:0", item_input.group(0))
 
-        # #aside overflow clipping, #tray 120px floor, and #hint bounded scroll + keyboard focusability
+        # #aside rem scaling, overflow clipping, #tray 120px floor, and #hint bounded scroll + keyboard focusability
         aside_rule = re.search(r"\.amap aside\{[^}]*\}", css, re.DOTALL)
         tray_rule = re.search(r"\.amap #tray\{[^}]*\}", css, re.DOTALL)
         hint_rule = re.search(r"\.amap #hint\{[^}]*\}", css, re.DOTALL)
+        edit_nm_rule = re.search(r"\.amap\.edit \.item \.nm\{[^}]*\}", css, re.DOTALL)
         self.assertIsNotNone(aside_rule, "Expected .amap aside rule")
         self.assertIsNotNone(tray_rule, "Expected .amap #tray rule")
         self.assertIsNotNone(hint_rule, "Expected .amap #hint rule")
+        self.assertIsNotNone(edit_nm_rule, "Expected .amap.edit .item .nm rule")
+        self.assertIn("width:20rem", aside_rule.group(0))
+        self.assertIn("flex:0 0 20rem", aside_rule.group(0))
+        self.assertIn("max-width:40%", aside_rule.group(0))
         self.assertIn("overflow:hidden", aside_rule.group(0))
+        self.assertIn("white-space:normal", edit_nm_rule.group(0))
+        self.assertIn("word-wrap:break-word", edit_nm_rule.group(0))
+        self.assertIn("overflow-wrap:break-word", edit_nm_rule.group(0))
+        self.assertIn("text-overflow:clip", edit_nm_rule.group(0))
+        self.assertIn("line-height:1.25", edit_nm_rule.group(0))
         self.assertIn("min-height:120px", tray_rule.group(0))
         self.assertIn("flex:0 1 auto", hint_rule.group(0))
         self.assertIn("min-height:0", hint_rule.group(0))
@@ -209,9 +221,19 @@ class TestMapHeaderReflowStaticGuards(unittest.TestCase):
         self.assertIn(".amap #hint:focus", map_html)
         self.assertIn("#tray:focus,.amap #hint:focus{outline-offset:-2px}", map_html)
 
-        for snippet in (aside_rule.group(0), tray_rule.group(0), hint_rule.group(0)):
+        for snippet in (
+            aside_rule.group(0),
+            edit_aside_1100.group(0),
+            edit_aside_720.group(0),
+            edit_nm_rule.group(0),
+            tray_rule.group(0),
+            hint_rule.group(0),
+        ):
             self.assertIsNone(re.search(r"\binset\s*:", snippet), f"Chrome 56 guard: found inset in {snippet}")
             self.assertIsNone(re.search(r"(?<![a-zA-Z-])gap\s*:", snippet), f"Chrome 56 guard: found gap in {snippet}")
+            self.assertIsNone(re.search(r"display\s*:\s*(?:inline-)?grid", snippet), f"Chrome 56 guard: found grid in {snippet}")
+            self.assertIsNone(re.search(r"\b(?:min|max|clamp)\(", snippet), f"Chrome 56 guard: found min/max/clamp in {snippet}")
+            self.assertNotIn(":focus-visible", snippet, f"Chrome 56 guard: found :focus-visible in {snippet}")
 
     def test_chrome56_sheet_slider_chips_and_mobile_bounds_static_guards(self):
         js, css = self._read_amap_style()
@@ -929,6 +951,168 @@ class TestMapHeaderReflowBrowser(unittest.TestCase):
                         m["asideClientW"] + tol,
                         f"#aside overflowed horizontally at 200% on {width}x{height}: {m}",
                     )
+                    self.assertEqual(console_errors, [])
+                    self.assertEqual(page_errors, [])
+                finally:
+                    context.close()
+
+    def test_edit_sidebar_rem_scaling_and_lamp_label_wrapping(self):
+        tol = 1.0
+        cases = (
+            (960, 600, "16px", 280.0),
+            (960, 600, "32px", 960.0 * 0.42),
+            (1280, 800, "16px", 320.0),
+            (1280, 800, "32px", 1280.0 * 0.40),
+        )
+        for width, height, root_px, expected_aside_w in cases:
+            with self.subTest(viewport=f"{width}x{height}", root_font=root_px):
+                context, page, console_errors, page_errors = self._open_map(width, height)
+                try:
+                    page.evaluate("(sz) => { document.documentElement.style.fontSize = sz; }", root_px)
+                    page.wait_for_timeout(60)
+
+                    # Live Mode on desktop preserves single-line nowrap lamp labels
+                    if width > 1100 and root_px == "16px":
+                        live_nm_ws = page.evaluate(
+                            """() => {
+                                const nm = document.querySelector('#tray .item .nm');
+                                return nm ? getComputedStyle(nm).whiteSpace : null;
+                            }"""
+                        )
+                        self.assertEqual(live_nm_ws, "nowrap")
+
+                    page.click("#bEdit")
+                    page.wait_for_selector(".amap.edit #addRoom", state="visible")
+                    page.wait_for_timeout(60)
+
+                    m = page.evaluate(
+                        """() => {
+                            const amap = document.querySelector('.amap');
+                            const aside = document.getElementById('aside');
+                            const tray = document.getElementById('tray');
+                            const asideRect = aside.getBoundingClientRect();
+
+                            const roomInputs = Array.from(tray.querySelectorAll('.item input')).map((inp) => {
+                                const r = inp.getBoundingClientRect();
+                                return {
+                                    value: inp.value,
+                                    clientW: inp.clientWidth,
+                                    scrollW: inp.scrollWidth,
+                                    width: r.width,
+                                    height: r.height,
+                                    right: r.right,
+                                };
+                            });
+
+                            const lampLabels = Array.from(tray.querySelectorAll('.item .nm')).map((nm) => {
+                                const r = nm.getBoundingClientRect();
+                                const cs = getComputedStyle(nm);
+                                return {
+                                    text: nm.textContent,
+                                    clientW: nm.clientWidth,
+                                    scrollW: nm.scrollWidth,
+                                    clientH: nm.clientHeight,
+                                    scrollH: nm.scrollHeight,
+                                    whiteSpace: cs.whiteSpace,
+                                    textOverflow: cs.textOverflow,
+                                    right: r.right,
+                                };
+                            });
+
+                            const grips = Array.from(tray.querySelectorAll('.item .drag-grip')).map((el) => {
+                                const r = el.getBoundingClientRect();
+                                return {
+                                    label: el.getAttribute('aria-label') || '',
+                                    width: r.width,
+                                    height: r.height,
+                                    right: r.right,
+                                };
+                            });
+
+                            const iconBtns = Array.from(tray.querySelectorAll('.item button.icon')).map((el) => {
+                                const r = el.getBoundingClientRect();
+                                return {
+                                    title: el.title || '',
+                                    width: r.width,
+                                    height: r.height,
+                                    right: r.right,
+                                };
+                            });
+
+                            return {
+                                docScrollW: document.documentElement.scrollWidth,
+                                amapScrollW: amap.scrollWidth,
+                                asideScrollW: aside.scrollWidth,
+                                asideClientW: aside.clientWidth,
+                                asideWidth: asideRect.width,
+                                asideRight: asideRect.right,
+                                roomInputs,
+                                lampLabels,
+                                grips,
+                                iconBtns,
+                            };
+                        }"""
+                    )
+
+                    self.assertAlmostEqual(
+                        m["asideWidth"],
+                        expected_aside_w,
+                        delta=2.0,
+                        msg=f"Unexpected aside width at {width}x{height} {root_px}: {m['asideWidth']}",
+                    )
+                    self.assertLessEqual(m["docScrollW"], width + tol, f"Document horizontal overflow: {m}")
+                    self.assertLessEqual(m["amapScrollW"], width + tol, f".amap horizontal overflow: {m}")
+                    self.assertLessEqual(m["asideScrollW"], m["asideClientW"] + tol, f"#aside horizontal overflow: {m}")
+
+                    self.assertGreaterEqual(len(m["roomInputs"]), 8)
+                    for inp in m["roomInputs"]:
+                        self.assertLessEqual(
+                            inp["scrollW"],
+                            inp["clientW"] + tol,
+                            f"Room input clipped at {width}x{height} {root_px}: {inp}",
+                        )
+                        self.assertGreaterEqual(
+                            inp["height"],
+                            44.0 - tol,
+                            f"Room input shorter than 44px at {width}x{height} {root_px}: {inp}",
+                        )
+                        self.assertLessEqual(
+                            inp["right"],
+                            width + tol,
+                            f"Room input clipped right at {width}x{height} {root_px}: {inp}",
+                        )
+
+                    self.assertGreaterEqual(len(m["lampLabels"]), 17)
+                    for lbl in m["lampLabels"]:
+                        self.assertEqual(lbl["whiteSpace"], "normal", f"Lamp label not wrapping: {lbl}")
+                        self.assertEqual(lbl["textOverflow"], "clip", f"Lamp label text-overflow not clip: {lbl}")
+                        self.assertLessEqual(
+                            lbl["scrollW"],
+                            lbl["clientW"] + tol,
+                            f"Lamp label horizontally clipped at {width}x{height} {root_px}: {lbl}",
+                        )
+                        self.assertLessEqual(
+                            lbl["scrollH"],
+                            lbl["clientH"] + tol,
+                            f"Lamp label vertically clipped at {width}x{height} {root_px}: {lbl}",
+                        )
+                        self.assertLessEqual(
+                            lbl["right"],
+                            width + tol,
+                            f"Lamp label clipped right at {width}x{height} {root_px}: {lbl}",
+                        )
+
+                    self.assertEqual(len(m["grips"]), len(m["lampLabels"]))
+                    for grip in m["grips"]:
+                        self.assertGreaterEqual(grip["width"], 44.0 - tol, f"Drag grip < 44px wide: {grip}")
+                        self.assertGreaterEqual(grip["height"], 44.0 - tol, f"Drag grip < 44px tall: {grip}")
+
+                    self.assertGreaterEqual(len(m["iconBtns"]), len(m["roomInputs"]) + len(m["lampLabels"]))
+                    for btn in m["iconBtns"]:
+                        self.assertGreaterEqual(btn["width"], 44.0 - tol, f"Icon button < 44px wide: {btn}")
+                        self.assertGreaterEqual(btn["height"], 44.0 - tol, f"Icon button < 44px tall: {btn}")
+                        self.assertLessEqual(btn["right"], width + tol, f"Icon button clipped right: {btn}")
+
                     self.assertEqual(console_errors, [])
                     self.assertEqual(page_errors, [])
                 finally:
