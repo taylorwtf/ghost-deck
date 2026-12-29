@@ -137,7 +137,13 @@ def _build_synthetic_8room_fixture(
                 else:
                     obs[b] = -58.0 + ((s % 3) - 1) * 0.25
             room_frames.append({"bssids": obs})
-        rooms_cal[room.room_id] = build_room_profile(room.room_id, room_frames, quiet)
+        rooms_cal[room.room_id] = build_room_profile(
+            room.room_id,
+            room_frames,
+            quiet,
+            tablet_anchor=base_fp.tablet_anchor.to_dict(),
+            ceiling_z_m=base_fp.ceiling_z_m,
+        )
 
     fp = FloorplanConfig.default(
         ceiling_z_m=2.7,
@@ -483,6 +489,8 @@ class TestRoomOccupancyModel(unittest.TestCase):
                 for s in range(8)
             ],
             quiet_a,
+            tablet_anchor=fp.tablet_anchor.to_dict(),
+            ceiling_z_m=fp.ceiling_z_m,
         )
         bedroom_prof_a = build_room_profile(
             "bedroom",
@@ -496,6 +504,8 @@ class TestRoomOccupancyModel(unittest.TestCase):
                 for s in range(8)
             ],
             quiet_a,
+            tablet_anchor=fp.tablet_anchor.to_dict(),
+            ceiling_z_m=fp.ceiling_z_m,
         )
         kitchen_prof_a = build_room_profile(
             "kitchen",
@@ -504,6 +514,8 @@ class TestRoomOccupancyModel(unittest.TestCase):
                 for s in range(8)
             ],
             quiet_a,
+            tablet_anchor=fp.tablet_anchor.to_dict(),
+            ceiling_z_m=fp.ceiling_z_m,
         )
         cal_a = {
             "schema_version": SCHEMA_VERSION,
@@ -562,6 +574,8 @@ class TestRoomOccupancyModel(unittest.TestCase):
                 for s in range(8)
             ],
             quiet_b,
+            tablet_anchor=fp.tablet_anchor.to_dict(),
+            ceiling_z_m=fp.ceiling_z_m,
         )
         bedroom_prof_b = build_room_profile(
             "bedroom",
@@ -576,6 +590,8 @@ class TestRoomOccupancyModel(unittest.TestCase):
                 for s in range(8)
             ],
             quiet_b,
+            tablet_anchor=fp.tablet_anchor.to_dict(),
+            ceiling_z_m=fp.ceiling_z_m,
         )
         cal_b = {
             "schema_version": SCHEMA_VERSION,
@@ -655,11 +671,15 @@ class TestRoomOccupancyModel(unittest.TestCase):
             "living_room",
             [{"bssids": {ap1: -66.0 + ((s % 2) * 2 - 1) * 1.5}} for s in range(8)],
             quiet,
+            tablet_anchor=fp.tablet_anchor.to_dict(),
+            ceiling_z_m=fp.ceiling_z_m,
         )
         bedroom_prof = build_room_profile(
             "bedroom",
             [{"bssids": {ap1: -58.1 + ((s % 3) - 1) * 0.2}} for s in range(8)],
             quiet,
+            tablet_anchor=fp.tablet_anchor.to_dict(),
+            ceiling_z_m=fp.ceiling_z_m,
         )
         cal = {
             "schema_version": SCHEMA_VERSION,
@@ -1044,10 +1064,13 @@ class TestCalibrateWorkerAndGates(unittest.TestCase):
                 "sample_count": 5,
             }
         }
+        fp = FloorplanConfig.default()
         valid_prof = {
             "room_id": "kitchen",
             "calibrated": True,
             "sample_count": DEFAULT_MIN_CALIBRATION_SAMPLES,
+            "tablet_anchor": fp.tablet_anchor.to_dict(),
+            "ceiling_z_m": fp.ceiling_z_m,
             "bssid_profiles": {
                 "aa:bb:cc:dd:ee:01": {"perturbation_score": 3.0, "sample_count": 3}
             },
@@ -1075,7 +1098,6 @@ class TestCalibrateWorkerAndGates(unittest.TestCase):
         # Verify scorer and Gate 2 agree when one room is valid and another is orphaned / low-sample
         out_dir = self.tmpdir / "g2_eligibility_parity"
         out_dir.mkdir()
-        fp = FloorplanConfig.default()
         cal = {
             "schema_version": SCHEMA_VERSION,
             "floorplan": fp.to_dict(),
@@ -1942,13 +1964,15 @@ class TestCalibrateWorkerAndGates(unittest.TestCase):
                 f"expected False for bad room ceiling_z_m={bad_ceiling!r}",
             )
 
-        # Legacy profile without room-level geometry remains accepted
+        # Legacy profile without room-level geometry fails closed when expected geometry is provided
         legacy_prof = {
             k: v
             for k, v in lr_prof.items()
             if k not in ("tablet_anchor", "ceiling_z_m")
         }
-        self.assertTrue(
+        missing_anchor_prof = {k: v for k, v in lr_prof.items() if k != "tablet_anchor"}
+        missing_ceiling_prof = {k: v for k, v in lr_prof.items() if k != "ceiling_z_m"}
+        self.assertFalse(
             is_room_calibrated(
                 legacy_prof,
                 quiet,
@@ -1957,7 +1981,99 @@ class TestCalibrateWorkerAndGates(unittest.TestCase):
                 expected_ceiling_z_m=2.6,
             )
         )
+        self.assertFalse(
+            is_room_calibrated(
+                legacy_prof,
+                quiet,
+                quiet_baseline_epoch=active_epoch,
+                expected_tablet_anchor=anchor,
+                expected_ceiling_z_m=None,
+            )
+        )
+        self.assertFalse(
+            is_room_calibrated(
+                legacy_prof,
+                quiet,
+                quiet_baseline_epoch=active_epoch,
+                expected_tablet_anchor=None,
+                expected_ceiling_z_m=2.6,
+            )
+        )
+        self.assertFalse(
+            is_room_calibrated(
+                missing_anchor_prof,
+                quiet,
+                quiet_baseline_epoch=active_epoch,
+                expected_tablet_anchor=anchor,
+                expected_ceiling_z_m=2.6,
+            )
+        )
+        self.assertFalse(
+            is_room_calibrated(
+                missing_ceiling_prof,
+                quiet,
+                quiet_baseline_epoch=active_epoch,
+                expected_tablet_anchor=anchor,
+                expected_ceiling_z_m=2.6,
+            )
+        )
+        # Standalone check without expected geometry remains compatible
         self.assertTrue(is_room_calibrated(legacy_prof, quiet))
+
+        # Untagged legacy profiles on disk -> scorer STANDBY/UNCALIBRATED, Gate 2 FAIL,
+        # and quiet recalibration invalidates them without stamping a new baseline_epoch
+        # or inventing geometry.
+        untagged_cal = json.loads(json.dumps(cal))
+        for rid in ("living_room", "bedroom"):
+            untagged_cal["rooms"][rid].pop("tablet_anchor", None)
+            untagged_cal["rooms"][rid].pop("ceiling_z_m", None)
+        RoomCalibrationStore(cal_path).save(untagged_cal)
+
+        untagged_scorer = RoomOccupancyScorer(calibration=untagged_cal)
+        untagged_score = untagged_scorer.score(
+            {
+                b1: {"rssi_dbm": -52.0, "variance_dbm2": 0.0},
+                b2: {"rssi_dbm": -60.0, "variance_dbm2": 0.0},
+            },
+            sample_ts=now,
+            now=now,
+        )
+        self.assertEqual(untagged_score["overall_state"], STATE_STANDBY)
+        self.assertEqual(untagged_score["reason"], REASON_UNCALIBRATED)
+
+        worker = rfmap_worker.RfmapInferenceWorker(out_dir=out_dir)
+        state_untagged = worker.run_once(
+            {
+                b1: {"rssi_dbm": -52.0, "variance_dbm2": 0.0},
+                b2: {"rssi_dbm": -60.0, "variance_dbm2": 0.0},
+            },
+            sample_ts=now,
+            now=now,
+        )
+        self.assertEqual(state_untagged["overall_state"], STATE_STANDBY)
+        self.assertEqual(state_untagged["reason"], REASON_UNCALIBRATED)
+        g2_untagged = rfmap_gates.evaluate_gate_2(out_dir, now=now)
+        self.assertEqual(g2_untagged["status"], "FAIL")
+        self.assertEqual(g2_untagged["calibrated_rooms"], 0)
+
+        res_q_untagged = rfmap_calibrate.run_calibration(
+            mode="quiet",
+            calibration_path=cal_path,
+            frames=[{"bssids": {b1: -60.0, b2: -60.0}} for _ in range(5)],
+        )
+        self.assertEqual(res_q_untagged["status"], "OK")
+        self.assertEqual(res_q_untagged["recomputed_rooms"], [])
+        self.assertEqual(res_q_untagged["invalidated_rooms"], ["bedroom", "living_room"])
+        new_epoch = res_q_untagged["quiet_baseline_epoch"]
+        self.assertNotEqual(new_epoch, active_epoch)
+        reloaded_untagged = RoomCalibrationStore(cal_path).load()
+        assert reloaded_untagged is not None
+        for rid in ("living_room", "bedroom"):
+            prof = reloaded_untagged["rooms"][rid]
+            self.assertFalse(prof["calibrated"])
+            self.assertEqual(prof["baseline_epoch"], active_epoch)
+            self.assertNotIn("tablet_anchor", prof)
+            self.assertNotIn("ceiling_z_m", prof)
 
         # 2. On-disk edit to floorplan.tablet_anchor -> scorer STANDBY & Gate 2 FAIL
         edited_anchor_cal = json.loads(json.dumps(cal))
