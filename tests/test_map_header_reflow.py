@@ -251,16 +251,44 @@ class TestMapHeaderReflowStaticGuards(unittest.TestCase):
             self.assertIsNone(re.search(r"\binset\s*:", rule), f"Found inset in {name}: {rule}")
             self.assertIsNone(re.search(r"\b(?:min|max|clamp)\s*\(", rule), f"Found min/max/clamp in {name}: {rule}")
 
-        # Slider stacking and opaque label pills
+        # Slider stacking, flex wrapping, and opaque label pills
+        for prop in (
+            "position:relative",
+            "display:flex",
+            "flex-wrap:wrap",
+            "align-items:center",
+            "justify-content:space-between",
+            "box-sizing:border-box",
+            "padding:8px 14px",
+            "min-height:62px",
+            "height:auto",
+            "overflow:hidden",
+            "touch-action:none",
+        ):
+            self.assertIn(prop, rules["bar"], f"Missing {prop} in .amap .bar: {rules['bar']}")
         self.assertIn("z-index:0", rules["bar_fill"])
         self.assertIn("z-index:0", rules["bar_bg"])
         self.assertIn("z-index:1", rules["bar_thumb"])
         for pill in (rules["bar_cap"], rules["bar_pct"]):
+            self.assertIn("position:relative", pill)
+            self.assertNotIn("position:absolute", pill)
             self.assertIn("z-index:2", pill)
             self.assertIn("pointer-events:none", pill)
             self.assertIn("background:#05070B", pill)
             self.assertIn("border-radius:3px", pill)
             self.assertIn("padding:2px 6px", pill)
+        for prop in (
+            "flex:0 1 auto",
+            "min-width:0",
+            "max-width:100%",
+            "margin:2px 8px 2px 0",
+            "white-space:normal",
+            "word-wrap:break-word",
+            "overflow-wrap:break-word",
+        ):
+            self.assertIn(prop, rules["bar_cap"], f"Missing {prop} in .amap .bar .cap: {rules['bar_cap']}")
+        for prop in ("flex:0 0 auto", "margin:2px 0 2px auto", "white-space:nowrap"):
+            self.assertIn(prop, rules["bar_pct"], f"Missing {prop} in .amap .bar .pct: {rules['bar_pct']}")
 
         # Swatch and animation chip wrapping rules
         for prop in ("flex:1 0 auto", "width:auto", "min-width:3.5rem", "max-width:100%", "padding:5px 8px 6px"):
