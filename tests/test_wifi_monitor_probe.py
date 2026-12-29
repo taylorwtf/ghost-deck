@@ -4743,5 +4743,308 @@ class TestStateFileRestoreAndRefusalGuards(unittest.TestCase):
                 self.assertEqual(ip_calls, [])
 
 
+class TestRuntimeRootPathResolution(unittest.TestCase):
+    """Verify dynamic DECK_LAB_RUNTIME_ROOT resolution in run_capture() and main()."""
+
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.mkdtemp(prefix="wifi_mon_runtime_root_")
+        self.runtime_root = os.path.join(self.tmpdir, "runtime_root")
+        self.explicit_dir = os.path.join(self.tmpdir, "explicit")
+        os.makedirs(self.explicit_dir, exist_ok=True)
+        self.con_mode = os.path.join(self.tmpdir, "con_mode")
+        with open(self.con_mode, "w", encoding="utf-8") as fh:
+            fh.write("0\n")
+        self.usb_state = os.path.join(self.tmpdir, "usb_state")
+        self.usb_functions = os.path.join(self.tmpdir, "usb_functions")
+        with open(self.usb_state, "w", encoding="utf-8") as fh:
+            fh.write("CONFIGURED\n")
+        with open(self.usb_functions, "w", encoding="utf-8") as fh:
+            fh.write("adb\n")
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def test_run_capture_resolves_default_paths_from_runtime_root(self) -> None:
+        env = {runtime.ENV_RUNTIME_ROOT: self.runtime_root}
+        expected_lock = str(prima_con_mode.default_con_mode_lockfile(env=env))
+        expected_state = str(
+            runtime.lab_runtime_path(wmp.MODULE_NAME, "con_mode_state.json", env=env)
+        )
+        expected_jsonl = str(
+            runtime.lab_runtime_path(wmp.MODULE_NAME, "radiotap_capture.jsonl", env=env)
+        )
+
+        captured_state_paths: list[str] = []
+        real_controller = wmp.ConModeController
+
+        class _SpyController(real_controller):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                captured_state_paths.append(self.state_path)
+
+        with mock.patch.object(wmp, "ConModeController", _SpyController):
+            summary = wmp.run_capture(allow_monitor_mode=False, env=env)
+
+        self.assertEqual(summary["status"], wmp.STATUS_STANDBY)
+        self.assertEqual(summary["reason"], wmp.REASON_OPT_IN_REQUIRED)
+        self.assertTrue(os.path.exists(expected_lock))
+        self.assertEqual(captured_state_paths, [expected_state])
+        self.assertTrue(os.path.exists(expected_jsonl))
+        with open(expected_jsonl, "r", encoding="utf-8") as fh:
+            lines = [json.loads(line) for line in fh if line.strip()]
+        self.assertEqual(len(lines), 1)
+        self.assertEqual(lines[0]["reason"], wmp.REASON_OPT_IN_REQUIRED)
+
+    def test_run_capture_watchdog_uses_runtime_root_state_and_disables_jsonl(self) -> None:
+        env = {runtime.ENV_RUNTIME_ROOT: self.runtime_root}
+        expected_state = str(
+            runtime.lab_runtime_path(wmp.MODULE_NAME, "con_mode_state.json", env=env)
+        )
+        expected_jsonl = str(
+            runtime.lab_runtime_path(wmp.MODULE_NAME, "radiotap_capture.jsonl", env=env)
+        )
+
+        for disabled_jsonl in (None, ""):
+            with self.subTest(jsonl_path=disabled_jsonl):
+                runtime.write_json_atomic(
+                    expected_state,
+                    {
+                        "active": True,
+                        "pid": 999999,
+                        "con_mode_path": self.con_mode,
+                        "original_con_mode": 0,
+                        "target_con_mode": 4,
+                        "ts": time.time() - 60.0,
+                    },
+                )
+                self.assertTrue(os.path.exists(expected_state))
+
+                summary = wmp.run_capture(
+                    watchdog_only=True,
+                    con_mode_path=self.con_mode,
+                    jsonl_path=disabled_jsonl,
+                    env=env,
+                    usb_state_path=self.usb_state,
+                    usb_functions_path=self.usb_functions,
+                )
+
+                self.assertEqual(summary["kind"], "watchdog")
+                self.assertEqual(summary["status"], wmp.STATUS_LIVE)
+                self.assertEqual(summary["reason"], wmp.REASON_WATCHDOG_CLEAN)
+                self.assertFalse(os.path.exists(expected_state))
+                self.assertFalse(os.path.exists(expected_jsonl))
+
+    def test_run_capture_preserves_explicit_path_overrides_with_runtime_root(self) -> None:
+        env = {runtime.ENV_RUNTIME_ROOT: self.runtime_root}
+        explicit_lock = os.path.join(self.explicit_dir, "custom.lock")
+        explicit_state = os.path.join(self.explicit_dir, "custom_state.json")
+        explicit_jsonl = os.path.join(self.explicit_dir, "custom.jsonl")
+
+        captured_state_paths: list[str] = []
+        real_controller = wmp.ConModeController
+
+        class _SpyController(real_controller):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                captured_state_paths.append(self.state_path)
+
+        with mock.patch.object(wmp, "ConModeController", _SpyController):
+            summary = wmp.run_capture(
+                allow_monitor_mode=False,
+                lockfile=explicit_lock,
+                state_file=explicit_state,
+                jsonl_path=explicit_jsonl,
+                env=env,
+            )
+
+        self.assertEqual(summary["status"], wmp.STATUS_STANDBY)
+        self.assertTrue(os.path.exists(explicit_lock))
+        self.assertTrue(os.path.exists(explicit_jsonl))
+        self.assertEqual(captured_state_paths, [explicit_state])
+        self.assertFalse(os.path.exists(self.runtime_root))
+
+    def test_run_capture_unset_or_whitespace_runtime_root_falls_back_to_defaults(self) -> None:
+        expected_lock = "/data/local/lab/prima_con_mode.lock"
+        expected_state = "/data/local/lab/wifi_monitor_probe/con_mode_state.json"
+        expected_jsonl = "/data/local/lab/wifi_monitor_probe/radiotap_capture.jsonl"
+
+        for env_case in ({}, {runtime.ENV_RUNTIME_ROOT: "   \t  "}):
+            with self.subTest(env=env_case):
+                seen_lock: list[str] = []
+                seen_jsonl: list[str] = []
+                seen_state: list[str] = []
+
+                class _FakeLock:
+                    def __init__(self, path: str) -> None:
+                        seen_lock.append(path)
+
+                    def try_acquire(self) -> runtime.LockResult:
+                        return runtime.LockResult(
+                            acquired=True,
+                            status=wmp.STATUS_LIVE,
+                            reason="LOCK_ACQUIRED",
+                            lock_path=seen_lock[-1],
+                            owner_pid=os.getpid(),
+                        )
+
+                    def release(self) -> None:
+                        pass
+
+                class _FakeWriter:
+                    def __init__(self, path: str, **_kwargs) -> None:
+                        seen_jsonl.append(path)
+
+                    def append(self, _record) -> None:
+                        pass
+
+                class _FakeController:
+                    def __init__(self, *args, state_path: str, **kwargs) -> None:
+                        seen_state.append(state_path)
+
+                with (
+                    mock.patch.object(wmp, "LabInstanceLock", _FakeLock),
+                    mock.patch.object(wmp, "RotatingJsonlWriter", _FakeWriter),
+                    mock.patch.object(wmp, "ConModeController", _FakeController),
+                ):
+                    summary = wmp.run_capture(allow_monitor_mode=False, env=env_case)
+
+                self.assertEqual(summary["status"], wmp.STATUS_STANDBY)
+                self.assertEqual(seen_lock, [expected_lock])
+                self.assertEqual(seen_state, [expected_state])
+                self.assertEqual(seen_jsonl, [expected_jsonl])
+
+    def test_build_arg_parser_defers_runtime_path_defaults_to_none(self) -> None:
+        args = wmp.build_arg_parser().parse_args([])
+        self.assertIsNone(args.jsonl)
+        self.assertIsNone(args.lockfile)
+        self.assertIsNone(args.state_file)
+
+    def test_main_resolves_omitted_flags_from_os_environ_runtime_root(self) -> None:
+        env = {runtime.ENV_RUNTIME_ROOT: self.runtime_root}
+        expected_lock = str(prima_con_mode.default_con_mode_lockfile(env=env))
+        expected_state = str(
+            runtime.lab_runtime_path(wmp.MODULE_NAME, "con_mode_state.json", env=env)
+        )
+        expected_jsonl = str(
+            runtime.lab_runtime_path(wmp.MODULE_NAME, "radiotap_capture.jsonl", env=env)
+        )
+
+        # 1. Default opt-in-standby run writes JSONL and lockfile under runtime_root
+        stdout_buf = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, env, clear=False),
+            mock.patch("sys.stdout", stdout_buf),
+        ):
+            rc = wmp.main(["--json"])
+
+        self.assertEqual(rc, 0)
+        out = json.loads(stdout_buf.getvalue())
+        self.assertEqual(out["status"], wmp.STATUS_STANDBY)
+        self.assertEqual(out["reason"], wmp.REASON_OPT_IN_REQUIRED)
+        self.assertTrue(os.path.exists(expected_lock))
+        self.assertTrue(os.path.exists(expected_jsonl))
+
+        # 2. Watchdog run reads/clears state file under runtime_root and appends JSONL
+        runtime.write_json_atomic(
+            expected_state,
+            {
+                "active": True,
+                "pid": 999999,
+                "con_mode_path": self.con_mode,
+                "original_con_mode": 0,
+                "target_con_mode": 4,
+                "ts": time.time() - 60.0,
+            },
+        )
+        stdout_wd = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, env, clear=False),
+            mock.patch("sys.stdout", stdout_wd),
+        ):
+            rc_wd = wmp.main(
+                [
+                    "--watchdog-restore",
+                    "--con-mode-path",
+                    self.con_mode,
+                    "--usb-state-path",
+                    self.usb_state,
+                    "--usb-functions-path",
+                    self.usb_functions,
+                    "--json",
+                ]
+            )
+
+        self.assertEqual(rc_wd, 0)
+        wd_out = json.loads(stdout_wd.getvalue())
+        self.assertEqual(wd_out["kind"], "watchdog")
+        self.assertEqual(wd_out["status"], wmp.STATUS_LIVE)
+        self.assertEqual(wd_out["reason"], wmp.REASON_WATCHDOG_CLEAN)
+        self.assertFalse(os.path.exists(expected_state))
+        with open(expected_jsonl, "r", encoding="utf-8") as fh:
+            records = [json.loads(line) for line in fh if line.strip()]
+        self.assertEqual(len(records), 2)
+        self.assertEqual(records[-1]["kind"], "watchdog")
+
+    def test_main_explicit_empty_jsonl_and_explicit_overrides(self) -> None:
+        env = {runtime.ENV_RUNTIME_ROOT: self.runtime_root}
+        default_jsonl = str(
+            runtime.lab_runtime_path(wmp.MODULE_NAME, "radiotap_capture.jsonl", env=env)
+        )
+
+        # Explicit --jsonl "" disables JSONL writing even when DECK_LAB_RUNTIME_ROOT is set
+        stdout_empty = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, env, clear=False),
+            mock.patch("sys.stdout", stdout_empty),
+        ):
+            rc_empty = wmp.main(["--jsonl", "", "--json"])
+        self.assertEqual(rc_empty, 0)
+        self.assertFalse(os.path.exists(default_jsonl))
+
+        # Explicit CLI path overrides take precedence over DECK_LAB_RUNTIME_ROOT
+        explicit_lock = os.path.join(self.explicit_dir, "cli.lock")
+        explicit_state = os.path.join(self.explicit_dir, "cli_state.json")
+        explicit_jsonl = os.path.join(self.explicit_dir, "cli.jsonl")
+        runtime.write_json_atomic(
+            explicit_state,
+            {
+                "active": True,
+                "pid": 999999,
+                "con_mode_path": self.con_mode,
+                "original_con_mode": 0,
+                "target_con_mode": 4,
+                "ts": time.time() - 60.0,
+            },
+        )
+        stdout_override = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, env, clear=False),
+            mock.patch("sys.stdout", stdout_override),
+        ):
+            rc_override = wmp.main(
+                [
+                    "--watchdog-restore",
+                    "--con-mode-path",
+                    self.con_mode,
+                    "--usb-state-path",
+                    self.usb_state,
+                    "--usb-functions-path",
+                    self.usb_functions,
+                    "--lockfile",
+                    explicit_lock,
+                    "--state-file",
+                    explicit_state,
+                    "--jsonl",
+                    explicit_jsonl,
+                    "--json",
+                ]
+            )
+        self.assertEqual(rc_override, 0)
+        self.assertTrue(os.path.exists(explicit_lock))
+        self.assertTrue(os.path.exists(explicit_jsonl))
+        self.assertFalse(os.path.exists(explicit_state))
+        self.assertFalse(os.path.exists(default_jsonl))
+
+
 if __name__ == "__main__":
     unittest.main()

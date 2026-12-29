@@ -1342,7 +1342,7 @@ def run_capture(
     iface: str = DEFAULT_IFACE,
     con_mode_path: str = DEFAULT_CON_MODE_PATH,
     lockfile: Optional[str] = DEFAULT_LOCKFILE,
-    state_file: str = DEFAULT_STATE_FILE,
+    state_file: Optional[str] = DEFAULT_STATE_FILE,
     jsonl_path: Optional[str] = DEFAULT_JSONL_FILE,
     jsonl_max_bytes: int = DEFAULT_JSONL_MAX_BYTES,
     jsonl_backups: int = DEFAULT_JSONL_BACKUPS_COUNT,
@@ -1374,21 +1374,34 @@ def run_capture(
             raise ValueError("bin_ms must be > 0")
 
     source_env = os.environ if env is None else env
-    if lockfile is None or (
-        os.fspath(lockfile) == DEFAULT_LOCKFILE
-        and source_env.get(ENV_RUNTIME_ROOT, "").strip()
-    ):
+    if lockfile is None or os.fspath(lockfile) == DEFAULT_LOCKFILE:
         resolved_lockfile = str(default_con_mode_lockfile(env=source_env))
     else:
         resolved_lockfile = os.fspath(lockfile)
 
+    if state_file is None or os.fspath(state_file) == DEFAULT_STATE_FILE:
+        resolved_state_file = str(
+            lab_runtime_path(MODULE_NAME, "con_mode_state.json", env=source_env)
+        )
+    else:
+        resolved_state_file = os.fspath(state_file)
+
+    if not jsonl_path:
+        resolved_jsonl_path: Optional[str] = None
+    elif os.fspath(jsonl_path) == DEFAULT_JSONL_FILE:
+        resolved_jsonl_path = str(
+            lab_runtime_path(MODULE_NAME, "radiotap_capture.jsonl", env=source_env)
+        )
+    else:
+        resolved_jsonl_path = os.fspath(jsonl_path)
+
     writer = (
         RotatingJsonlWriter(
-            jsonl_path,
+            resolved_jsonl_path,
             max_total_bytes=jsonl_max_bytes,
             backup_count=jsonl_backups,
         )
-        if jsonl_path
+        if resolved_jsonl_path
         else None
     )
 
@@ -1411,7 +1424,7 @@ def run_capture(
 
     controller = ConModeController(
         con_mode_path=con_mode_path,
-        state_path=state_file,
+        state_path=resolved_state_file,
         iface=iface,
         command_runner=command_runner,
         env=source_env,
@@ -1738,7 +1751,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--jsonl",
-        default=DEFAULT_JSONL_FILE,
+        default=None,
         help="rotating JSONL output path under /data/local/lab/wifi_monitor_probe/",
     )
     parser.add_argument(
@@ -1755,12 +1768,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--lockfile",
-        default=DEFAULT_LOCKFILE,
+        default=None,
         help="non-blocking flock single-instance lockfile path",
     )
     parser.add_argument(
         "--state-file",
-        default=DEFAULT_STATE_FILE,
+        default=None,
         help="crash-recovery con_mode breadcrumb state file path",
     )
     parser.add_argument(
@@ -1780,23 +1793,25 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
+    run_kwargs: Dict[str, Any] = {
+        "allow_monitor_mode": args.allow_monitor_mode,
+        "duration_s": args.duration_s,
+        "mode": args.mode,
+        "bin_ms": args.bin_ms,
+        "iface": args.iface,
+        "con_mode_path": args.con_mode_path,
+        "usb_state_path": args.usb_state_path,
+        "usb_functions_path": args.usb_functions_path,
+        "lockfile": args.lockfile,
+        "state_file": args.state_file,
+        "jsonl_max_bytes": args.jsonl_max_bytes,
+        "jsonl_backups": args.jsonl_backups,
+        "watchdog_only": args.watchdog_restore,
+    }
+    if args.jsonl is not None:
+        run_kwargs["jsonl_path"] = args.jsonl
     try:
-        summary = run_capture(
-            allow_monitor_mode=args.allow_monitor_mode,
-            duration_s=args.duration_s,
-            mode=args.mode,
-            bin_ms=args.bin_ms,
-            iface=args.iface,
-            con_mode_path=args.con_mode_path,
-            usb_state_path=args.usb_state_path,
-            usb_functions_path=args.usb_functions_path,
-            lockfile=args.lockfile,
-            state_file=args.state_file,
-            jsonl_path=args.jsonl,
-            jsonl_max_bytes=args.jsonl_max_bytes,
-            jsonl_backups=args.jsonl_backups,
-            watchdog_only=args.watchdog_restore,
-        )
+        summary = run_capture(**run_kwargs)
     except ValueError as exc:
         print(f"[wifi_monitor_probe] error={exc}", file=sys.stderr)
         return 2
