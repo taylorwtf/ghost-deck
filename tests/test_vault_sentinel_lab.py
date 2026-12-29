@@ -2210,6 +2210,273 @@ class TestSignedVaultLedgerAndVerification(unittest.TestCase):
             [{"file_name": "usb__" + usb_only_name, "reason": "duplicate_resolved_path"}],
         )
 
+    def test_hardlinked_ring_segments_rejected_by_sealer_verifier_and_gate_3(
+        self,
+    ) -> None:
+        from deck.lab.vault_sentinel import LEDGER_GENESIS_HASH
+
+        hl_ring = self.root / "hl_ring"
+        hl_ring.mkdir()
+        payload = b"SINGLE-PHYSICAL-SEGMENT-PAYLOAD-FOR-HARDLINKS"
+        payload_sha = hashlib.sha256(payload).hexdigest()
+
+        base_name = "hardlink_00.dlf"
+        base_path = hl_ring / base_name
+        base_path.write_bytes(payload)
+        names = [base_name]
+        for idx in range(1, 5):
+            link_name = f"hardlink_{idx:02d}.dlf"
+            os.link(base_path, hl_ring / link_name)
+            names.append(link_name)
+
+        # hash_confined_ring_file exposes distinct resolved_path but identical file_id
+        h0 = hash_confined_ring_file(names[0], ring_dirs=(hl_ring,))
+        h1 = hash_confined_ring_file(names[1], ring_dirs=(hl_ring,))
+        self.assertTrue(h0["ok"])
+        self.assertTrue(h1["ok"])
+        self.assertNotEqual(h0["resolved_path"], h1["resolved_path"])
+        self.assertEqual(h0["file_id"], h1["file_id"])
+
+        # 1. seal_ring_manifest seals only 1 physical file and skips 4 hardlinks with duplicate_inode
+        hl_db = self.root / "hl_rf.db"
+        conn = sqlite3.connect(str(hl_db))
+        try:
+            conn.execute(
+                "CREATE TABLE ring_manifest(path TEXT PRIMARY KEY, size INTEGER, sha TEXT, ts REAL)"
+            )
+            for idx, fname in enumerate(names):
+                conn.execute(
+                    "INSERT INTO ring_manifest VALUES(?,?,?,?)",
+                    (fname, len(payload), payload_sha[:32], 1700000200.0 + idx),
+                )
+            conn.commit()
+        finally:
+            conn.close()
+
+        seal_out = self.root / "hl_seal_out"
+        seal_res = seal_ring_manifest(
+            out_dir=seal_out,
+            rfdb_path=hl_db,
+            ring_dirs=(hl_ring,),
+            hwrng_path=self.hwrng,
+        )
+        self.assertEqual(seal_res["state"], STATE_LIVE_VAULT_SEALED, seal_res)
+        self.assertEqual(seal_res["sealed_new"], 1)
+        self.assertEqual(seal_res["total_sealed"], 1)
+        self.assertEqual(
+            seal_res["skipped"],
+            [{"file_name": n, "reason": "duplicate_inode"} for n in names[1:]],
+        )
+
+        # Cross-run re-seal continues skipping hardlinks with duplicate_inode
+        seal_res2 = seal_ring_manifest(
+            out_dir=seal_out,
+            rfdb_path=hl_db,
+            ring_dirs=(hl_ring,),
+            hwrng_path=self.hwrng,
+        )
+        self.assertEqual(seal_res2["state"], STATE_LIVE_VAULT_SEALED, seal_res2)
+        self.assertEqual(seal_res2["sealed_new"], 0)
+        self.assertEqual(seal_res2["total_sealed"], 1)
+        self.assertEqual(
+            seal_res2["skipped"],
+            [{"file_name": n, "reason": "duplicate_inode"} for n in names[1:]],
+        )
+
+        g3_sealed = evaluate_gate_3(
+            seal_out,
+            ring_dirs=(hl_ring,),
+            usb_eviction_key_path=self.usb_eviction_key_path,
+        )
+        self.assertEqual(g3_sealed["status"], "FAIL", g3_sealed)
+        self.assertEqual(g3_sealed["verified_count"], 1)
+
+        # 2. Forged ledger with 5 signed hardlink rows fails offline verify and Gate 3
+        forged_out = self.root / "hl_forged_out"
+        forged_out.mkdir()
+        key_path = forged_out / "vault_key.json"
+        ledger_path = forged_out / "vault_ledger.jsonl"
+        key_bytes, key_meta = anchor_or_load_signing_key(
+            key_path=key_path,
+            hwrng_path=self.hwrng,
+            allow_create=True,
+        )
+        key_id = str(key_meta["key_id"])
+
+        prev_hash = LEDGER_GENESIS_HASH
+        for idx, fname in enumerate(names, start=1):
+            row = self._build_signed_segment_row(
+                seq=idx,
+                file_name=fname,
+                size=len(payload),
+                sha256_hex=payload_sha,
+                prev_chain_hash=prev_hash,
+                key_bytes=key_bytes,
+                key_id=key_id,
+                nonce_seed=0x4000 + idx,
+            )
+            append_jsonl_durable(ledger_path, row)
+            prev_hash = str(row["chain_hash"])
+
+        ver = verify_ledger_and_files(
+            ledger_path=ledger_path,
+            key_path=key_path,
+            ring_dirs=(hl_ring,),
+            check_files=True,
+        )
+        self.assertFalse(ver["passed"], ver)
+        self.assertEqual(ver["verified_count"], 1)
+        self.assertEqual(ver["live_verified_count"], 1)
+        self.assertEqual(
+            [e["err"] for e in ver["errors"]],
+            ["duplicate_inode"] * 4,
+        )
+        self.assertEqual([e["line"] for e in ver["errors"]], [2, 3, 4, 5])
+
+        g3_forged = evaluate_gate_3(
+            forged_out,
+            ring_dirs=(hl_ring,),
+            usb_eviction_key_path=self.usb_eviction_key_path,
+        )
+        self.assertEqual(g3_forged["status"], "FAIL", g3_forged)
+        self.assertEqual(g3_forged["verified_count"], 1)
+
+        # Metadata-only verification (check_files=False) does not inspect file_id
+        ver_meta = verify_ledger_and_files(
+            ledger_path=ledger_path,
+            key_path=key_path,
+            ring_dirs=(hl_ring,),
+            check_files=False,
+        )
+        self.assertTrue(ver_meta["passed"], ver_meta)
+        self.assertEqual(ver_meta["verified_count"], 5)
+
+    def test_hash_confined_ring_file_rejects_fifo_nonblocking(self) -> None:
+        fifo_name = "blocking_pipe.dlf"
+        fifo_path = self.ring_dir / fifo_name
+        os.mkfifo(fifo_path)
+
+        # Direct call rejects FIFO via lstat without blocking
+        res = hash_confined_ring_file(fifo_name, ring_dirs=(self.ring_dir,))
+        self.assertFalse(res["ok"], res)
+        self.assertEqual(res["err"], "invalid_path")
+
+        # Simulated TOCTOU where _locate_confined_ring_file returns the FIFO path:
+        # os.open uses O_NONBLOCK so it does not hang waiting for a writer
+        fake_located = {
+            "ok": True,
+            "name": fifo_name,
+            "resolved_path": str(fifo_path),
+            "ring_dir": str(self.ring_dir.resolve()),
+            "file_id": (0, 0),
+        }
+        with mock.patch(
+            "deck.lab.vault_sentinel.vault_ledger._locate_confined_ring_file",
+            return_value=fake_located,
+        ):
+            res_toctou = hash_confined_ring_file(fifo_name, ring_dirs=(self.ring_dir,))
+        self.assertFalse(res_toctou["ok"], res_toctou)
+        self.assertEqual(res_toctou["err"], "invalid_path")
+
+        # EISDIR and ENXIO from os.open map to invalid_path
+        for err_no in (errno.EISDIR, errno.ENXIO):
+            with mock.patch(
+                "deck.lab.vault_sentinel.vault_ledger.os.open",
+                side_effect=OSError(err_no, "non-regular"),
+            ):
+                res_err = hash_confined_ring_file(
+                    self.segments[0][0],
+                    ring_dirs=(self.ring_dir,),
+                )
+            self.assertFalse(res_err["ok"], res_err)
+            self.assertEqual(res_err["err"], "invalid_path")
+
+    def test_discover_and_verify_reject_non_regular_archived_and_active_epochs(
+        self,
+    ) -> None:
+        res = seal_ring_manifest(
+            out_dir=self.out_dir,
+            rfdb_path=self.rfdb,
+            ring_dirs=(self.ring_dir,),
+            hwrng_path=self.hwrng,
+            max_epoch_bytes=600,
+        )
+        self.assertEqual(res["state"], STATE_LIVE_VAULT_SEALED, res)
+        ledger_path = self.out_dir / "vault_ledger.jsonl"
+        key_path = self.out_dir / "vault_key.json"
+
+        # 1. Non-regular FIFO archived epoch entry is surfaced and rejected
+        fifo_epoch = self.out_dir / "vault_ledger.000098.jsonl"
+        os.mkfifo(fifo_epoch)
+        epochs_found, symlinks_found = discover_ledger_epochs_strict(ledger_path)
+        self.assertIn(fifo_epoch, epochs_found)
+        self.assertNotIn(fifo_epoch, symlinks_found)
+
+        ver_fifo = verify_ledger_and_files(
+            ledger_path=ledger_path,
+            key_path=key_path,
+            ring_dirs=(self.ring_dir,),
+        )
+        self.assertFalse(ver_fifo["passed"], ver_fifo)
+        self.assertIn("invalid_ledger_file", [e["err"] for e in ver_fifo["errors"]])
+
+        seal_fifo = seal_ring_manifest(
+            out_dir=self.out_dir,
+            rfdb_path=self.rfdb,
+            ring_dirs=(self.ring_dir,),
+            hwrng_path=self.hwrng,
+        )
+        self.assertEqual(seal_fifo["state"], STATE_DEGRADED_LEDGER_CORRUPT, seal_fifo)
+        self.assertEqual(seal_fifo["error"]["err"], "invalid_ledger_file")
+        fifo_epoch.unlink()
+
+        # 2. Directory archived epoch entry is surfaced and rejected
+        dir_epoch = self.out_dir / "vault_ledger.000099.jsonl"
+        dir_epoch.mkdir()
+        epochs_found, symlinks_found = discover_ledger_epochs_strict(ledger_path)
+        self.assertIn(dir_epoch, epochs_found)
+        self.assertNotIn(dir_epoch, symlinks_found)
+
+        ver_dir = verify_ledger_and_files(
+            ledger_path=ledger_path,
+            key_path=key_path,
+            ring_dirs=(self.ring_dir,),
+        )
+        self.assertFalse(ver_dir["passed"], ver_dir)
+        self.assertIn("invalid_ledger_file", [e["err"] for e in ver_dir["errors"]])
+        dir_epoch.rmdir()
+
+        # 3. Non-regular active ledger path (FIFO and directory) is surfaced and rejected
+        active_backup = self.root / "active_ledger_backup.jsonl"
+        active_backup.write_bytes(ledger_path.read_bytes())
+        ledger_path.unlink()
+        os.mkfifo(ledger_path)
+
+        epochs_found, symlinks_found = discover_ledger_epochs_strict(ledger_path)
+        self.assertIn(ledger_path, epochs_found)
+        self.assertNotIn(ledger_path, symlinks_found)
+        ver_active_fifo = verify_ledger_and_files(
+            ledger_path=ledger_path,
+            key_path=key_path,
+            ring_dirs=(self.ring_dir,),
+        )
+        self.assertFalse(ver_active_fifo["passed"], ver_active_fifo)
+        self.assertIn("invalid_ledger_file", [e["err"] for e in ver_active_fifo["errors"]])
+
+        ledger_path.unlink()
+        ledger_path.mkdir()
+        epochs_found, symlinks_found = discover_ledger_epochs_strict(ledger_path)
+        self.assertIn(ledger_path, epochs_found)
+        ver_active_dir = verify_ledger_and_files(
+            ledger_path=ledger_path,
+            key_path=key_path,
+            ring_dirs=(self.ring_dir,),
+        )
+        self.assertFalse(ver_active_dir["passed"], ver_active_dir)
+        self.assertIn("invalid_ledger_file", [e["err"] for e in ver_active_dir["errors"]])
+        ledger_path.rmdir()
+        ledger_path.write_bytes(active_backup.read_bytes())
+
 
 class TestTracepointSentinelAndRotation(unittest.TestCase):
     def setUp(self) -> None:
