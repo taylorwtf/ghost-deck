@@ -696,12 +696,15 @@ class TestFleetHttpEndpointsAndFiltering(unittest.TestCase):
         self.assertEqual(nodes["scout"]["counts"]["gnss"], 1)
         self.assertEqual(nodes["scout"]["meta"], {"hw": "pi-zero-2w"})
 
-        # Stage 2 cache was invalidated and now includes scout in fleet + both wifi rows
+        # Stage 2 cache was invalidated and now includes scout in fleet + deduplicated wifi row
         status, s2_after_raw = self._req("GET", "/api/stage2")
         self.assertEqual(status, 200)
         s2_after = json.loads(s2_after_raw)
         self.assertIn("scout", s2_after["fleet"])
-        self.assertEqual(len(s2_after["wifi"]), 2)
+        self.assertEqual(len(s2_after["wifi"]), 1)
+        self.assertEqual(s2_after["wifi"][0]["bssid"], "aa:bb:cc:dd:ee:01")
+        self.assertEqual(s2_after["wifi"][0]["node_id"], "scout")
+        self.assertEqual(s2_after["wifi"][0]["node_count"], 2)
 
         # Node-scoped /api/stage2?node_id=scout
         status, s2_scout_raw = self._req("GET", "/api/stage2?node_id=scout")
@@ -710,18 +713,23 @@ class TestFleetHttpEndpointsAndFiltering(unittest.TestCase):
         self.assertEqual(s2_scout["node_id"], "scout")
         self.assertEqual(len(s2_scout["wifi"]), 1)
         self.assertEqual(s2_scout["wifi"][0]["node_id"], "scout")
+        self.assertEqual(s2_scout["wifi"][0]["node_count"], 1)
         self.assertEqual(s2_scout["gnss_n"], 1)
 
-        # /api/wifi (combined vs filtered)
+        # /api/wifi (combined deduplicated vs node-filtered)
         status, wifi_all = self._req("GET", "/api/wifi")
         self.assertEqual(status, 200)
-        self.assertEqual(len(json.loads(wifi_all)), 2)
+        wifi_all_rows = json.loads(wifi_all)
+        self.assertEqual(len(wifi_all_rows), 1)
+        self.assertEqual(wifi_all_rows[0]["node_id"], "scout")
+        self.assertEqual(wifi_all_rows[0]["node_count"], 2)
 
         status, wifi_scout = self._req("GET", "/api/wifi?node_id=scout")
         self.assertEqual(status, 200)
         wifi_scout_rows = json.loads(wifi_scout)
         self.assertEqual(len(wifi_scout_rows), 1)
         self.assertEqual(wifi_scout_rows[0]["node_id"], "scout")
+        self.assertEqual(wifi_scout_rows[0]["node_count"], 1)
         self.assertEqual(wifi_scout_rows[0]["ssid"], "ScoutAP")
 
         # /api/hist?node_id=scout
@@ -1416,6 +1424,127 @@ class TestFleetHttpEndpointsAndFiltering(unittest.TestCase):
         self.assertEqual(row["vendor"], "EqualVendor")
         self.assertAlmostEqual(row["first"], t_old, places=3)
         self.assertAlmostEqual(row["last"], t_new, places=3)
+
+    def test_wifi_rows_and_atlas_api_deduplicate_overlapping_fleet_and_filter_node_id(self):
+        # Populate 24 overlapping BSSIDs across 3 nodes (tb-x704v, scout-a, scout-b)
+        # plus mixed-case BSSIDs and node-scoped rssi_hist / events.
+        conn = sqlite3.connect(self.db_path)
+        try:
+            conn.execute("DELETE FROM wifi")
+            conn.execute("DELETE FROM rssi_hist")
+            conn.execute("DELETE FROM events")
+            nodes = ("tb-x704v", "scout-a", "scout-b")
+            for idx in range(24):
+                bssid_lower = f"aa:bb:cc:dd:ee:{idx:02x}"
+                bssid_upper = bssid_lower.upper()
+                for n_i, nid in enumerate(nodes):
+                    # Use uppercase on oldest node for even indices to exercise mixed-case dedupe.
+                    bssid = bssid_upper if (idx % 2 == 0 and n_i == 0) else bssid_lower
+                    last_ts = self.now - idx * 5 - (2 - n_i)
+                    first_ts = last_ts - 300
+                    conn.execute(
+                        "INSERT INTO wifi (bssid, ssid, chan, mhz, rssi, cipher, vendor, first, last, node_id) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (bssid, f"FleetAP-{idx:02d}-{nid}", 6, 2437, -65 + n_i * 4, "WPA2", "V", first_ts, last_ts, nid),
+                    )
+                    conn.execute(
+                        "INSERT INTO rssi_hist (key, ts, v, node_id) VALUES (?, ?, ?, ?)",
+                        ("w:" + bssid_lower, last_ts, float(-65 + n_i * 4), nid),
+                    )
+                    conn.execute(
+                        "INSERT INTO events (ts, src, kind, data, node_id) VALUES (?, ?, ?, ?, ?)",
+                        (last_ts, "wifi", "NEW_BSSID", f"{bssid} FleetAP-{idx:02d}", nid),
+                    )
+            # Also add an extra rssi_hist sample on scout-b for AP 00 to verify node-scoped hist_n.
+            conn.execute(
+                "INSERT INTO rssi_hist (key, ts, v, node_id) VALUES (?, ?, ?, ?)",
+                ("w:aa:bb:cc:dd:ee:00", self.now - 1, -55.0, "scout-b"),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        deck_server.invalidate_s2_cache()
+
+        # Combined /api/stage2, /api/wifi, and /api/atlas return all 24 unique BSSIDs with 0 duplicates.
+        for ep in ("/api/stage2", "/api/wifi", "/api/atlas"):
+            status, raw = self._req("GET", ep)
+            self.assertEqual(status, 200, raw)
+            doc = json.loads(raw)
+            rows = doc["wifi"] if ep == "/api/stage2" else doc
+            self.assertEqual(len(rows), 24, f"{ep} returned {len(rows)} rows")
+            bssids = [r["bssid"].lower() for r in rows]
+            self.assertEqual(len(set(bssids)), 24, f"{ep} returned duplicate BSSIDs")
+            for idx, row in enumerate(rows):
+                self.assertEqual(row["bssid"], f"aa:bb:cc:dd:ee:{idx:02x}")
+                self.assertEqual(row["node_id"], "scout-b")
+                self.assertEqual(row["node_count"], 3)
+
+        # /api/atlas?node_id=scout-a filters cards and scopes hist_n/sight_n to scout-a.
+        status, raw = self._req("GET", "/api/atlas?node_id=scout-a")
+        self.assertEqual(status, 200, raw)
+        atlas_a = json.loads(raw)
+        self.assertEqual(len(atlas_a), 24)
+        self.assertEqual(atlas_a[0]["node_id"], "scout-a")
+        self.assertEqual(atlas_a[0]["node_count"], 1)
+        self.assertEqual(atlas_a[0]["hist_n"], 1)
+        self.assertEqual(atlas_a[0]["sight_n"], 1)
+
+        # /api/atlas?node_id=scout-b shows scout-b's 2 rssi_hist samples for AP 00.
+        status, raw = self._req("GET", "/api/atlas?node_id=scout-b")
+        self.assertEqual(status, 200, raw)
+        atlas_b = json.loads(raw)
+        self.assertEqual(atlas_b[0]["node_id"], "scout-b")
+        self.assertEqual(atlas_b[0]["node_count"], 1)
+        self.assertEqual(atlas_b[0]["hist_n"], 2)
+        self.assertEqual(atlas_b[0]["sight_n"], 1)
+
+        # Invalid ?node_id= on /api/atlas returns HTTP 400 invalid_node_id.
+        status, raw = self._req("GET", "/api/atlas?node_id=bad!id")
+        self.assertEqual(status, 400)
+        self.assertEqual(json.loads(raw), {"ok": False, "err": "invalid_node_id"})
+
+        # Verify single-node wifi_rows query plan preserves idx_wifi_node_last.
+        conn = sqlite3.connect(self.db_path)
+        try:
+            plan = " ".join(
+                str(r[-1])
+                for r in conn.execute(
+                    "EXPLAIN QUERY PLAN " + deck_server._WIFI_ROWS_FLEET_NODE_SQL,
+                    ("scout-a", 24),
+                ).fetchall()
+            )
+            self.assertIn("idx_wifi_node_last", plan)
+        finally:
+            conn.close()
+
+    def test_wifi_rows_legacy_schema_deduplicates_case_variants(self):
+        legacy_path = os.path.join(self.tmpdir, "legacy_wifi.db")
+        conn = sqlite3.connect(legacy_path)
+        try:
+            conn.execute(
+                "CREATE TABLE wifi ("
+                "bssid TEXT PRIMARY KEY, ssid TEXT, chan INTEGER, mhz INTEGER, "
+                "rssi INTEGER, cipher TEXT, vendor TEXT, first REAL, last REAL)"
+            )
+            conn.executemany(
+                "INSERT INTO wifi (bssid, ssid, chan, mhz, rssi, cipher, vendor, first, last) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    ("AA:BB:CC:DD:EE:00", "OldCase", 1, 2412, -72, "WPA2", "V", self.now - 300, self.now - 20),
+                    ("aa:bb:cc:dd:ee:00", "NewCase", 6, 2437, -50, "WPA3", "V", self.now - 200, self.now - 5),
+                ],
+            )
+            conn.commit()
+            local_nid = deck_server.get_local_node_id()
+            rows = deck_server.wifi_rows(24, conn=conn)
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["bssid"], "aa:bb:cc:dd:ee:00")
+            self.assertEqual(rows[0]["ssid"], "NewCase")
+            self.assertEqual(rows[0]["node_id"], local_nid)
+            self.assertEqual(rows[0]["node_count"], 1)
+            self.assertEqual(deck_server.wifi_rows(24, conn=conn, node_id="other-node"), [])
+        finally:
+            conn.close()
 
 
 if __name__ == "__main__":
