@@ -64,6 +64,7 @@ from deck.lab.rfmap.model import (
     build_quiet_baseline,
     build_room_profile,
     is_room_calibrated,
+    resolve_calibration_floorplan,
 )
 from deck.lab.runtime import load_json_opt
 
@@ -332,7 +333,13 @@ def _run_offline_self_check(repo_root: Path = REPO_ROOT) -> Dict[str, Any]:
                 else:
                     obs[b] = -60.0 + ((s % 3) - 1) * 0.2
             room_frames.append({"bssids": obs})
-        rooms_cal[room.room_id] = build_room_profile(room.room_id, room_frames, quiet)
+        rooms_cal[room.room_id] = build_room_profile(
+            room.room_id,
+            room_frames,
+            quiet,
+            tablet_anchor=fp.tablet_anchor.to_dict(),
+            ceiling_z_m=fp.ceiling_z_m,
+        )
 
     fp_with_aps = FloorplanConfig.default(ap_anchors=ap_anchors)
     cal = {
@@ -460,29 +467,15 @@ def evaluate_gate_2(
         failures.append("quiet_baseline is empty or missing")
 
     quiet_baseline_epoch = cal.get("quiet_baseline_epoch")
-    expected_tablet_anchor: Optional[Any] = None
-    expected_ceiling_z_m: Optional[Any] = None
-    if "floorplan" in cal:
-        raw_fp = cal.get("floorplan")
-        if isinstance(raw_fp, dict):
-            if "tablet_anchor" in raw_fp:
-                raw_anchor = raw_fp["tablet_anchor"]
-                expected_tablet_anchor = {} if raw_anchor is None else raw_anchor
-            raw_meta = raw_fp.get("meta")
-            if isinstance(raw_meta, dict) and "ceiling_z_m" in raw_meta:
-                raw_z = raw_meta["ceiling_z_m"]
-                expected_ceiling_z_m = float("nan") if raw_z is None else raw_z
-            elif "ceiling_z_m" in raw_fp:
-                raw_z = raw_fp["ceiling_z_m"]
-                expected_ceiling_z_m = float("nan") if raw_z is None else raw_z
-            elif "meta" in raw_fp and not isinstance(raw_meta, dict):
-                expected_ceiling_z_m = float("nan")
-        else:
-            expected_tablet_anchor = {}
+    resolved_fp, floorplan_valid = resolve_calibration_floorplan(cal)
+    if not floorplan_valid:
+        failures.append("invalid floorplan in room_calibration.json")
 
     rooms_cal = cal.get("rooms")
     calibrated_ids: List[str] = []
-    if isinstance(rooms_cal, dict) and isinstance(quiet, dict):
+    if floorplan_valid and isinstance(rooms_cal, dict) and isinstance(quiet, dict):
+        expected_tablet_anchor = resolved_fp.tablet_anchor.to_dict()
+        expected_ceiling_z_m = resolved_fp.ceiling_z_m
         for rid in ROOM_IDS:
             entry = rooms_cal.get(rid)
             if is_room_calibrated(

@@ -417,7 +417,7 @@ const STYLE = `
 .amap .vtx.shared:hover,.amap .vtx-group:hover .vtx.shared{fill:#9BE0FF}
 .amap .guide{stroke:${P.ui};stroke-width:1;stroke-dasharray:4 4;opacity:.85;pointer-events:none}
 .amap .coord{fill:${P.ui};font-size:0.6875rem;pointer-events:none}
-.amap aside{width:320px;flex:0 0 320px;background:${P.panel};border-left:1px solid ${P.line};
+.amap aside{width:20rem;flex:0 0 20rem;max-width:40%;background:${P.panel};border-left:1px solid ${P.line};
  display:flex;flex-direction:column;min-height:0;overflow:hidden}
 .amap aside h2{font-size:0.625rem;letter-spacing:.16em;text-transform:uppercase;color:${P.faint};
  margin:0;padding:14px 14px 6px}
@@ -435,6 +435,7 @@ const STYLE = `
 .amap .sw{width:9px;height:9px;border-radius:50%;flex:0 0 auto;background:${P.off}}
 .amap .sw.on{background:${P.lamp};box-shadow:0 0 9px ${P.lamp}}
 .amap .item .nm{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:${P.txt}}
+.amap.edit .item .nm{white-space:normal;word-wrap:break-word;overflow-wrap:break-word;text-overflow:clip;line-height:1.25}
 .amap .item .sub{color:${P.faint};font-variant-numeric:tabular-nums}
 .amap .item input{flex:1;min-width:0;min-height:44px;padding:4px 8px;background:${P.bg};color:${P.txt};border:1px solid #627394;border-color:var(--ui-border-default,#627394);border-radius:3px;font:inherit}
 .amap .item input:hover{border-color:#8aa0c8;border-color:var(--ui-border-hover,#8aa0c8)}
@@ -508,7 +509,10 @@ const STYLE = `
 .amap button.solid:focus{box-shadow:0 0 0 2px #05070B}
 @media (max-width:1100px){
  .amap aside{display:none}
- .amap.edit aside{display:flex;width:280px;flex:0 0 280px}
+ .amap.edit aside{display:flex;width:17.5rem;flex:0 0 17.5rem;max-width:42%}
+}
+@media (max-width:1100px), (max-height:700px){
+ .amap #sheet{position:fixed;left:0;right:0;bottom:0;max-height:calc(100vh - 16px);z-index:15;touch-action:pan-y}
 }
 @media (max-width:720px){
  .amap{overflow-y:auto;overflow-x:hidden;touch-action:pan-y}
@@ -526,10 +530,9 @@ const STYLE = `
  .amap button.scene,.amap .hermes{font-size:0.71875rem;letter-spacing:.1em}
  .amap main{flex:1 0 auto;min-height:260px}
  .amap #stage{min-height:260px}
- .amap #sheet{position:fixed;left:0;right:0;bottom:0;max-height:calc(100vh - 16px);z-index:15;touch-action:pan-y}
  .amap.edit main{flex-direction:column}
  .amap.edit #stage{flex:1 0 260px;min-height:260px}
- .amap.edit aside{display:flex;width:100%;flex:0 1 auto;max-height:55vh;border-left:0;border-top:1px solid ${P.line};min-height:0}
+ .amap.edit aside{display:flex;width:100%;max-width:100%;flex:0 1 auto;max-height:55vh;border-left:0;border-top:1px solid ${P.line};min-height:0}
  .amap #toast{position:fixed;top:auto;bottom:16px;max-width:calc(100% - 24px);max-height:calc(100vh - 32px);transform:translateX(-50%) translateY(6px)}
 }
 `;

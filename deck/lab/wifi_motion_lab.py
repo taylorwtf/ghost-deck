@@ -44,6 +44,9 @@ from typing import Any, Callable, Deque, Dict, List, Optional, Sequence, Tuple
 
 try:
     from deck.lab.runtime import (
+        EVENT_LOG_DEGRADED,
+        EVENT_LOG_OK,
+        JsonlAppendResult,
         LabInstanceLock,
         RotatingJsonlWriter,
         STANDBY_LOCK_CONTENDED,
@@ -70,6 +73,9 @@ except ImportError:  # pragma: no cover - direct script execution inside chroot
     if _lab_dir not in sys.path:
         sys.path.insert(0, _lab_dir)
     from runtime import (  # type: ignore
+        EVENT_LOG_DEGRADED,
+        EVENT_LOG_OK,
+        JsonlAppendResult,
         LabInstanceLock,
         RotatingJsonlWriter,
         STANDBY_LOCK_CONTENDED,
@@ -809,25 +815,34 @@ class MotionDetector:
             self._sensing_mode = "unassociated_scan"
 
         raw_bssids = reading.get("ambient_bssids") or []
-        valid_entries: List[Dict[str, Any]] = []
+        valid_by_bssid: Dict[str, Dict[str, Any]] = {}
         for entry in raw_bssids:
             if not isinstance(entry, dict):
                 continue
             bssid = entry.get("bssid")
             rssi_val = entry.get("rssi_dbm")
-            if isinstance(bssid, str) and bssid and is_valid_rssi(rssi_val):
-                freq_mhz = _coerce_freq_mhz(
-                    entry.get("freq_mhz")
-                    if "freq_mhz" in entry
-                    else (entry.get("frequency_mhz") if "frequency_mhz" in entry else entry.get("freq"))
-                )
-                valid_entries.append(
-                    {
-                        "bssid": bssid.lower(),
-                        "freq_mhz": freq_mhz,
-                        "rssi_dbm": float(rssi_val),
-                    }
-                )
+            if not isinstance(bssid, str):
+                continue
+            norm_bssid = bssid.strip().lower()
+            if not norm_bssid or not is_valid_rssi(rssi_val):
+                continue
+            rssi = float(rssi_val)
+            freq_mhz = _coerce_freq_mhz(
+                entry.get("freq_mhz")
+                if "freq_mhz" in entry
+                else (entry.get("frequency_mhz") if "frequency_mhz" in entry else entry.get("freq"))
+            )
+            prev = valid_by_bssid.get(norm_bssid)
+            if prev is None or rssi > prev["rssi_dbm"]:
+                valid_by_bssid[norm_bssid] = {
+                    "bssid": norm_bssid,
+                    "freq_mhz": freq_mhz,
+                    "rssi_dbm": rssi,
+                }
+            elif rssi == prev["rssi_dbm"] and prev["freq_mhz"] is None and freq_mhz is not None:
+                prev["freq_mhz"] = freq_mhz
+
+        valid_entries: List[Dict[str, Any]] = list(valid_by_bssid.values())
 
         ambient_count = len(valid_entries)
         if ambient_count < MIN_AMBIENT_BSSIDS:
@@ -1784,6 +1799,30 @@ class WifiMotionLabDaemon:
         self._last_recent_sensing_mode: Optional[str] = None
         self._last_recent_roam_guard_active: Optional[bool] = None
         self._last_recent_bssid: Optional[str] = None
+        self._event_log_status: str = EVENT_LOG_OK
+        self._event_log_error: Optional[str] = None
+        self._event_log_errno: Optional[int] = None
+        self._event_log_dropped: int = 0
+
+    def _record_event_log_result(self, append_res: JsonlAppendResult) -> None:
+        if append_res.ok:
+            self._event_log_status = EVENT_LOG_OK
+            self._event_log_error = None
+            self._event_log_errno = None
+        else:
+            self._event_log_status = EVENT_LOG_DEGRADED
+            self._event_log_error = append_res.reason
+            self._event_log_errno = append_res.errno
+            self._event_log_dropped += 1
+
+    def _event_log_health(self) -> Dict[str, Any]:
+        return {
+            "status": self._event_log_status,
+            "reason": self._event_log_error or EVENT_LOG_OK,
+            "errno": self._event_log_errno,
+            "dropped_count": self._event_log_dropped,
+            "path": self.events_writer.path,
+        }
 
     def request_stop(self) -> None:
         self._stop = True
@@ -1918,21 +1957,10 @@ class WifiMotionLabDaemon:
             if extra in res:
                 state_doc[extra] = res[extra]
 
-        self._last_state_doc = state_doc
-        should_write_state = (
-            self._last_state_write_mono is None
-            or res["state_changed"]
-            or (mono_now - self._last_state_write_mono) >= self.state_heartbeat_s
-        )
-        if should_write_state:
-            atomic_write_json(self.state_path, state_doc)
-            self._last_state_write_mono = mono_now
-            self._state_dirty = False
-        else:
-            self._state_dirty = True
-
+        prev_event_log_status = self._event_log_status
+        prev_event_log_error = self._event_log_error
         if res["state_changed"]:
-            self.events_writer.append(
+            append_res = self.events_writer.try_append(
                 {
                     "event": "state_transition",
                     "ts": ts_iso,
@@ -1953,8 +1981,9 @@ class WifiMotionLabDaemon:
                     "bssid_vectors": res.get("bssid_vectors", []),
                 }
             )
+            self._record_event_log_result(append_res)
         elif self.log_samples:
-            self.events_writer.append(
+            append_res = self.events_writer.try_append(
                 {
                     "event": "sample",
                     "ts": ts_iso,
@@ -1974,6 +2003,27 @@ class WifiMotionLabDaemon:
                     "bssid_vectors": res.get("bssid_vectors", []),
                 }
             )
+            self._record_event_log_result(append_res)
+
+        event_log_changed = (
+            self._event_log_status != prev_event_log_status
+            or self._event_log_error != prev_event_log_error
+        )
+        state_doc["event_log"] = self._event_log_health()
+
+        self._last_state_doc = state_doc
+        should_write_state = (
+            self._last_state_write_mono is None
+            or res["state_changed"]
+            or event_log_changed
+            or (mono_now - self._last_state_write_mono) >= self.state_heartbeat_s
+        )
+        if should_write_state:
+            atomic_write_json(self.state_path, state_doc)
+            self._last_state_write_mono = mono_now
+            self._state_dirty = False
+        else:
+            self._state_dirty = True
 
         return state_doc
 
