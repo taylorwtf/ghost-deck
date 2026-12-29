@@ -113,18 +113,78 @@ def _ring_files(out_dir=None):
     return [x for x in os.listdir(target_dir) if not x.endswith(".part")]
 
 
-def _load_evicted(state_path=None):
+def verify_eviction_signature(state, token=None):
+    """Fail-closed verification of prior eviction HMAC-SHA256 state.
+
+    Returns ``(valid, evicted_list_or_raw, reason)``:
+    - An absent or empty ``evicted`` list is treated as a valid empty baseline.
+    - Any non-empty ``evicted`` list must be a list of strings accompanied by
+      ``eviction_sig_version == EVICTION_SIG_VERSION`` and a valid constant-time
+      HMAC-SHA256 hex digest computed with ``token``.
+    """
+    if state is None:
+        return True, [], None
+    if not isinstance(state, dict):
+        return False, None, "invalid_state_object"
+
+    evicted_raw = state.get("evicted")
+    if evicted_raw is None or (isinstance(evicted_raw, list) and len(evicted_raw) == 0):
+        return True, [], None
+    if not isinstance(evicted_raw, list) or not all(
+        isinstance(x, str) for x in evicted_raw
+    ):
+        return False, evicted_raw, "invalid_evicted_list"
+
+    sig_ver = state.get("eviction_sig_version")
+    if isinstance(sig_ver, bool) or sig_ver != EVICTION_SIG_VERSION:
+        return False, evicted_raw, "invalid_eviction_sig_version"
+
+    sig_val = state.get("eviction_sig")
+    if not isinstance(sig_val, str) or not sig_val.isascii() or len(sig_val) != 64:
+        return False, evicted_raw, "missing_or_malformed_eviction_sig"
+
+    if not isinstance(token, str) or not token:
+        return False, evicted_raw, "missing_token"
+
+    expected = compute_eviction_signature(
+        token, evicted_raw, version=EVICTION_SIG_VERSION
+    )
+    if not hmac.compare_digest(
+        expected.encode("ascii"), sig_val.lower().encode("ascii")
+    ):
+        return False, evicted_raw, "eviction_sig_mismatch"
+
+    return True, list(evicted_raw), None
+
+
+def _load_evicted(state_path=None, token=None):
     target_state = _state_path() if state_path is None else state_path
     if not target_state:
         return []
     try:
         with open(target_state, "r", encoding="utf-8") as fh:
             data = json.load(fh)
-        if isinstance(data, dict) and isinstance(data.get("evicted"), list):
-            return [x for x in data["evicted"] if isinstance(x, str)][-MAX_EVICTED:]
-    except Exception:
-        pass
-    return []
+    except FileNotFoundError:
+        return []
+    except Exception as exc:
+        LOGGER.warning(
+            "Failed to read prior eviction state from %s (%s); excluding untrusted entries",
+            target_state,
+            exc,
+        )
+        return []
+
+    tok = token if token is not None else load_token()
+    valid, verified_evicted, reason = verify_eviction_signature(data, tok)
+    if not valid:
+        LOGGER.warning(
+            "Prior eviction state in %s failed signature verification (%s); "
+            "excluding untrusted entries from evicted_set",
+            target_state,
+            reason,
+        )
+        return []
+    return verified_evicted[-MAX_EVICTED:]
 
 
 def _compute_hmac(token, direction, path, nonce):
@@ -154,9 +214,26 @@ def compute_eviction_signature(token, evicted, version=EVICTION_SIG_VERSION):
     return hmac.new(subkey, canonical, hashlib.sha256).hexdigest()
 
 
+def _preserve_eviction_signature(state, evicted, prev):
+    """Copy prior signature fields verbatim only when the evicted list is unchanged."""
+    if not isinstance(prev, dict):
+        return
+    if "evicted" not in prev or prev.get("evicted") != evicted:
+        return
+    if "eviction_sig_version" in prev:
+        state["eviction_sig_version"] = prev["eviction_sig_version"]
+    if "eviction_sig" in prev:
+        state["eviction_sig"] = prev["eviction_sig"]
+
+
 def _attach_eviction_signature(state, evicted, token=None, prev=None):
     """Attach HMAC-SHA256 signature fields to state dict without ever fabricating a key."""
     tok = token if token is not None else load_token()
+    if prev is not None:
+        valid, _verified, _reason = verify_eviction_signature(prev, tok)
+        if not valid:
+            _preserve_eviction_signature(state, evicted, prev)
+            return
     if isinstance(tok, str) and tok:
         state["eviction_sig_version"] = EVICTION_SIG_VERSION
         state["eviction_sig"] = compute_eviction_signature(
@@ -165,21 +242,7 @@ def _attach_eviction_signature(state, evicted, token=None, prev=None):
         return
     # ZERO-MOCK: when no signing key is available, preserve an existing signature
     # only if the evicted list is unchanged; never synthesize a fallback key.
-    if isinstance(prev, dict):
-        prev_evicted = (
-            prev.get("evicted") if isinstance(prev.get("evicted"), list) else None
-        )
-        prev_sig = prev.get("eviction_sig")
-        prev_ver = prev.get("eviction_sig_version")
-        if (
-            prev_evicted == evicted
-            and isinstance(prev_sig, str)
-            and prev_sig
-            and isinstance(prev_ver, int)
-            and not isinstance(prev_ver, bool)
-        ):
-            state["eviction_sig_version"] = prev_ver
-            state["eviction_sig"] = prev_sig
+    _preserve_eviction_signature(state, evicted, prev)
 
 
 def _validate_token_parent_dir(path, require_root_owner):
@@ -708,17 +771,24 @@ def _record_evicted(names, evicted, evicted_set):
 _last_sync_status = None
 
 
+def _preserved_prev_evicted(prev_dict):
+    prev_evicted_raw = prev_dict.get("evicted")
+    if prev_evicted_raw is None:
+        return []
+    if isinstance(prev_evicted_raw, list):
+        return list(prev_evicted_raw)
+    return prev_evicted_raw
+
+
 def _update_state_auth_unconfigured(state_path=None, out_dir=None, token=None):
     target_state = _state_path() if state_path is None else state_path
     if not target_state:
         return
+    tok = token if token is not None else load_token()
 
     def _mark_unconfigured(prev):
-        prev = prev if isinstance(prev, dict) else {}
-        evicted = (
-            prev.get("evicted") if isinstance(prev.get("evicted"), list) else []
-        )
-        evicted = [x for x in evicted if isinstance(x, str)][-MAX_EVICTED:]
+        prev_dict = prev if isinstance(prev, dict) else {}
+        evicted = _preserved_prev_evicted(prev_dict)
         state = {
             "ts": time.strftime("%FT%T%z"),
             "status": "auth_unconfigured",
@@ -726,7 +796,17 @@ def _update_state_auth_unconfigured(state_path=None, out_dir=None, token=None):
             "files": len(_ring_files(out_dir=out_dir)),
             "evicted": evicted,
         }
-        _attach_eviction_signature(state, evicted, token=token, prev=prev)
+        _preserve_eviction_signature(state, evicted, prev_dict)
+        valid, _verified, reason = verify_eviction_signature(prev, tok)
+        if not valid and reason != "missing_token":
+            LOGGER.warning(
+                "Prior eviction state in %s failed verification during auth_unconfigured (%s); "
+                "preserving unauthenticated state without signing",
+                target_state,
+                reason,
+            )
+            state["eviction_sig_tampered"] = True
+            state["eviction_sig_error"] = reason
         return state
 
     try:
@@ -741,13 +821,11 @@ def _update_state_channel_down(state_path=None, out_dir=None, token=None):
     target_state = _state_path() if state_path is None else state_path
     if not target_state:
         return
+    tok = token if token is not None else load_token()
 
     def _mark_down(prev):
-        prev = prev if isinstance(prev, dict) else {}
-        evicted = (
-            prev.get("evicted") if isinstance(prev.get("evicted"), list) else []
-        )
-        evicted = [x for x in evicted if isinstance(x, str)][-MAX_EVICTED:]
+        prev_dict = prev if isinstance(prev, dict) else {}
+        evicted = _preserved_prev_evicted(prev_dict)
         state = {
             "ts": time.strftime("%FT%T%z"),
             "status": "channel_down",
@@ -755,7 +833,17 @@ def _update_state_channel_down(state_path=None, out_dir=None, token=None):
             "files": len(_ring_files(out_dir=out_dir)),
             "evicted": evicted,
         }
-        _attach_eviction_signature(state, evicted, token=token, prev=prev)
+        _preserve_eviction_signature(state, evicted, prev_dict)
+        valid, _verified, reason = verify_eviction_signature(prev, tok)
+        if not valid:
+            LOGGER.warning(
+                "Prior eviction state in %s failed verification during channel_down (%s); "
+                "preserving unauthenticated state without signing",
+                target_state,
+                reason,
+            )
+            state["eviction_sig_tampered"] = True
+            state["eviction_sig_error"] = reason
         return state
 
     try:
@@ -774,20 +862,60 @@ def _format_last_error(fname, exc):
 
 def _update_state_ok(
     pulled,
-    evicted,
+    evicted=None,
     state_path=None,
     out_dir=None,
     errors=0,
     last_error=None,
     token=None,
+    newly_evicted=None,
 ):
     target_state = _state_path() if state_path is None else state_path
     if not target_state:
-        return
-    bounded_evicted = evicted[-MAX_EVICTED:]
+        return None
+    added_evicted = evicted if newly_evicted is None else newly_evicted
+    if added_evicted is None:
+        added_evicted = []
+    added_evicted = [x for x in added_evicted if isinstance(x, str)]
+    tok = token if token is not None else load_token()
     status = "degraded" if errors > 0 else "ok"
 
     def _mark_ok(prev):
+        prev_dict = prev if isinstance(prev, dict) else {}
+        valid, verified_prior, reason = verify_eviction_signature(prev, tok)
+        if not valid:
+            LOGGER.warning(
+                "Prior eviction state in %s failed verification (%s); "
+                "refusing to sign and preserving unauthenticated state",
+                target_state,
+                reason,
+            )
+            preserved_evicted = _preserved_prev_evicted(prev_dict)
+            tamper_error = _format_last_error(
+                "usb_pull_state.json", f"eviction signature invalid ({reason})"
+            )
+            state = {
+                "ts": time.strftime("%FT%T%z"),
+                "status": "degraded",
+                "pulled": pulled,
+                "files": len(_ring_files(out_dir=out_dir)),
+                "evicted": preserved_evicted,
+                "errors": max(errors, 1),
+                "last_error": (
+                    last_error[:MAX_ERROR_LEN]
+                    if (errors > 0 and last_error)
+                    else tamper_error
+                ),
+                "eviction_sig_tampered": True,
+                "eviction_sig_error": reason,
+            }
+            _preserve_eviction_signature(state, preserved_evicted, prev_dict)
+            return state
+
+        merged = list(verified_prior)
+        merged_set = set(merged)
+        _record_evicted(added_evicted, merged, merged_set)
+        bounded_evicted = merged[-MAX_EVICTED:]
         state = {
             "ts": time.strftime("%FT%T%z"),
             "status": status,
@@ -798,13 +926,14 @@ def _update_state_ok(
         }
         if errors > 0 and last_error:
             state["last_error"] = last_error[:MAX_ERROR_LEN]
-        _attach_eviction_signature(state, bounded_evicted, token=token, prev=prev)
+        _attach_eviction_signature(state, bounded_evicted, token=tok, prev=prev_dict)
         return state
 
     try:
-        atomic_update_json(target_state, _mark_ok, default=dict)
+        return atomic_update_json(target_state, _mark_ok, default=dict)
     except OSError as exc:
         LOGGER.warning("Failed to write %s state to %s: %s", status, target_state, exc)
+        return None
 
 
 def sync(base=None, out_dir=None, state_file=None, cap=None, token=None):
@@ -837,8 +966,9 @@ def sync(base=None, out_dir=None, state_file=None, cap=None, token=None):
         _last_sync_status = "channel_down"
         return "channel_down"
 
-    evicted = _load_evicted(state_path=target_state)
-    evicted_set = set(evicted)
+    evicted_set = set(_load_evicted(state_path=target_state, token=tok))
+    sync_evicted = []
+    sync_evicted_set = set()
     effective_max = min(MAX_FILE_BYTES, target_cap)
     got = 0
     attempts = 0
@@ -883,7 +1013,8 @@ def sync(base=None, out_dir=None, state_file=None, cap=None, token=None):
             if _resolve_within_dir(target_out, fname) is None:
                 raise ValueError(f"Destination escaped OUT directory: {fname}")
             os.replace(tmp, dst)
-            _record_evicted(newly_evicted, evicted, evicted_set)
+            _record_evicted(newly_evicted, sync_evicted, sync_evicted_set)
+            evicted_set.update(newly_evicted)
             got += 1
         except Exception as exc:
             errors += 1
@@ -896,17 +1027,21 @@ def sync(base=None, out_dir=None, state_file=None, cap=None, token=None):
 
     newly_evicted = []
     enforce_cap(target_out, target_cap, reserve=0, evicted_out=newly_evicted)
-    _record_evicted(newly_evicted, evicted, evicted_set)
-    _update_state_ok(
+    _record_evicted(newly_evicted, sync_evicted, sync_evicted_set)
+    evicted_set.update(newly_evicted)
+    written_state = _update_state_ok(
         got,
-        evicted,
+        newly_evicted=sync_evicted,
         state_path=target_state,
         out_dir=target_out,
         errors=errors,
         last_error=last_error,
         token=tok,
     )
-    _last_sync_status = "degraded" if errors > 0 else "ok"
+    if isinstance(written_state, dict) and isinstance(written_state.get("status"), str):
+        _last_sync_status = written_state["status"]
+    else:
+        _last_sync_status = "degraded" if errors > 0 else "ok"
     return got
 
 
