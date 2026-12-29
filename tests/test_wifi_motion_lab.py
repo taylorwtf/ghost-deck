@@ -1101,6 +1101,162 @@ class TestMotionDetectorLogic(unittest.TestCase):
         self.assertEqual(res_stale["reconnect_count"], 0)
         self.assertEqual(det._ambient_windows, {})
 
+    def test_unassociated_scan_deduplicates_single_bssid_and_prevents_frame1_warmup(self):
+        cfg = wml.DetectorConfig(
+            window_s=30.0,
+            short_window_s=10.0,
+            ambient_short_window_s=20.0,
+            ambient_warmup_samples=3,
+            ambient_top_k=5,
+            variance_threshold=1.5,
+            z_threshold=2.5,
+        )
+        det = wml.MotionDetector(cfg)
+
+        # Mixed-case and whitespace-padded duplicates for 1 physical AP plus whitespace-only BSSIDs
+        res = det.update(
+            10.0,
+            {
+                "source": "scan_results",
+                "sensing_mode": "unassociated_scan",
+                "scan_fresh": True,
+                "ambient_bssids": [
+                    {"bssid": "AA:BB:CC:DD:EE:01", "rssi_dbm": -50.0, "freq_mhz": 5180},
+                    {"bssid": " aa:bb:cc:dd:ee:01 ", "rssi_dbm": -75.0, "freq_mhz": 5180},
+                    {"bssid": "\tAa:Bb:Cc:Dd:Ee:01\n", "rssi_dbm": -62.0, "freq_mhz": 5180},
+                    {"bssid": "   ", "rssi_dbm": -55.0, "freq_mhz": 2437},
+                    {"bssid": "", "rssi_dbm": -58.0, "freq_mhz": 2412},
+                ],
+            },
+        )
+        self.assertEqual(res["state"], "STANDBY")
+        self.assertEqual(res["link_status"], "STANDBY")
+        self.assertEqual(res["reason"], "INSUFFICIENT_AMBIENT_BSS")
+        self.assertEqual(res["ambient_bssid_count"], 1)
+        self.assertFalse(res["warmup_complete"])
+        self.assertEqual(res["bssid_vectors"], [])
+        self.assertEqual(res["window_samples"], 0)
+        self.assertEqual(det._ambient_windows, {})
+
+        # Establish a live baseline with 2 distinct APs, then verify scan_fresh=False with only
+        # duplicate rows for 1 AP still resets to STANDBY / INSUFFICIENT_AMBIENT_BSS
+        fresh_two_aps = {
+            "source": "scan_results",
+            "sensing_mode": "unassociated_scan",
+            "scan_fresh": True,
+            "ambient_bssids": [
+                {"bssid": "aa:bb:cc:dd:ee:01", "rssi_dbm": -55.0, "freq_mhz": 5180},
+                {"bssid": "aa:bb:cc:dd:ee:02", "rssi_dbm": -62.0, "freq_mhz": 2437},
+            ],
+        }
+        for i in range(3):
+            res_live = det.update(20.0 + i * 5.0, fresh_two_aps)
+        self.assertEqual(res_live["state"], "STILL")
+        self.assertEqual(res_live["link_status"], "LIVE")
+        self.assertTrue(res_live["warmup_complete"])
+
+        res_stale_dup = det.update(
+            32.0,
+            {
+                "source": "scan_results",
+                "sensing_mode": "unassociated_scan",
+                "scan_fresh": False,
+                "ambient_bssids": [
+                    {"bssid": "AA:BB:CC:DD:EE:01", "rssi_dbm": -55.0},
+                    {"bssid": " aa:bb:cc:dd:ee:01 ", "rssi_dbm": -56.0},
+                ],
+            },
+        )
+        self.assertEqual(res_stale_dup["state"], "STANDBY")
+        self.assertEqual(res_stale_dup["link_status"], "STANDBY")
+        self.assertEqual(res_stale_dup["reason"], "INSUFFICIENT_AMBIENT_BSS")
+        self.assertEqual(res_stale_dup["ambient_bssid_count"], 1)
+        self.assertFalse(res_stale_dup["warmup_complete"])
+        self.assertEqual(det._ambient_windows, {})
+
+    def test_unassociated_scan_deduplicates_keeps_strongest_rssi_freq_and_top_k(self):
+        cfg = wml.DetectorConfig(
+            window_s=30.0,
+            short_window_s=10.0,
+            ambient_short_window_s=20.0,
+            ambient_warmup_samples=3,
+            ambient_top_k=4,
+            variance_threshold=1.5,
+            z_threshold=2.5,
+        )
+        det = wml.MotionDetector(cfg)
+
+        # 5 duplicate rows for AP1 (including stronger RSSI and equal-RSSI freq recovery)
+        # plus 3 distinct APs -> must not evict AP2/AP3/AP4 from top_k=4 or latch warmup on frame 1
+        res = det.update(
+            100.0,
+            {
+                "source": "scan_results",
+                "sensing_mode": "unassociated_scan",
+                "scan_fresh": True,
+                "ambient_bssids": [
+                    {"bssid": "AA:BB:CC:DD:EE:01", "rssi_dbm": -58.0, "freq_mhz": None},
+                    {"bssid": " aa:bb:cc:dd:ee:01 ", "rssi_dbm": -52.0, "freq_mhz": None},
+                    {"bssid": "Aa:Bb:Cc:Dd:Ee:01", "rssi_dbm": -52.0, "freq_mhz": 5180},
+                    {"bssid": "aa:bb:cc:dd:ee:01", "rssi_dbm": -52.0, "freq_mhz": None},
+                    {"bssid": "AA:bb:CC:dd:EE:01", "rssi_dbm": -70.0, "freq_mhz": 2412},
+                    {"bssid": " aa:bb:cc:dd:ee:02 ", "rssi_dbm": -60.0, "freq": 2437},
+                    {"bssid": "AA:BB:CC:DD:EE:02", "rssi_dbm": -60.0},
+                    {"bssid": "aa:bb:cc:dd:ee:03", "rssi_dbm": -65.0, "frequency_mhz": 5200},
+                    {"bssid": "aa:bb:cc:dd:ee:04", "rssi_dbm": -72.0, "freq_mhz": 2462},
+                ],
+            },
+        )
+        self.assertEqual(res["link_status"], "LIVE")
+        self.assertEqual(res["state"], "STANDBY")
+        self.assertEqual(res["reason"], "WARMUP")
+        self.assertFalse(res["warmup_complete"])
+        self.assertEqual(res["ambient_bssid_count"], 4)
+        self.assertEqual(res["window_samples"], 4)
+
+        vectors = res["bssid_vectors"]
+        self.assertEqual(
+            [v["bssid"] for v in vectors],
+            [
+                "aa:bb:cc:dd:ee:01",
+                "aa:bb:cc:dd:ee:02",
+                "aa:bb:cc:dd:ee:03",
+                "aa:bb:cc:dd:ee:04",
+            ],
+        )
+        by_bssid = {v["bssid"]: v for v in vectors}
+        self.assertEqual(by_bssid["aa:bb:cc:dd:ee:01"]["rssi_dbm"], -52.0)
+        self.assertEqual(by_bssid["aa:bb:cc:dd:ee:01"]["freq_mhz"], 5180)
+        self.assertEqual(by_bssid["aa:bb:cc:dd:ee:02"]["rssi_dbm"], -60.0)
+        self.assertEqual(by_bssid["aa:bb:cc:dd:ee:02"]["freq_mhz"], 2437)
+        self.assertEqual(by_bssid["aa:bb:cc:dd:ee:03"]["freq_mhz"], 5200)
+        self.assertEqual(by_bssid["aa:bb:cc:dd:ee:04"]["freq_mhz"], 2462)
+        for bssid in by_bssid:
+            self.assertEqual(len(det._ambient_windows[bssid]), 1)
+
+        # Repeated frames with mixed-case duplicates of steady APs warm up cleanly to STILL (no false MOTION)
+        for idx in (1, 2):
+            res = det.update(
+                100.0 + idx * 5.0,
+                {
+                    "source": "scan_results",
+                    "sensing_mode": "unassociated_scan",
+                    "scan_fresh": True,
+                    "ambient_bssids": [
+                        {"bssid": "AA:BB:CC:DD:EE:01", "rssi_dbm": -70.0, "freq_mhz": 5180},
+                        {"bssid": "aa:bb:cc:dd:ee:01", "rssi_dbm": -52.0, "freq_mhz": 5180},
+                        {"bssid": "aa:bb:cc:dd:ee:02", "rssi_dbm": -60.0, "freq_mhz": 2437},
+                        {"bssid": "aa:bb:cc:dd:ee:03", "rssi_dbm": -65.0, "freq_mhz": 5200},
+                        {"bssid": "aa:bb:cc:dd:ee:04", "rssi_dbm": -72.0, "freq_mhz": 2462},
+                    ],
+                },
+            )
+        self.assertEqual(res["state"], "STILL")
+        self.assertEqual(res["reason"], "OK")
+        self.assertTrue(res["warmup_complete"])
+        for bssid in by_bssid:
+            self.assertEqual(len(det._ambient_windows[bssid]), 3)
+
 
 class TestSocketFallbackRotationAndCli(unittest.TestCase):
     def test_live_unix_socket_and_fallback_and_disconnect_within_2s(self):
