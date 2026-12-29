@@ -236,15 +236,16 @@ class TestContactApiHistoryOrder(unittest.TestCase):
 
     def test_contact_api_lte_bounded_cells_scan_and_rssi_hist_first_ts(self):
         now = int(time.time())
-        base_ts = float(now - 6000)
+        old_ts = float(now - 90000)
+        recent_base = float(now - 3000)
         conn = sqlite3.connect(self.db_path)
         conn.execute("CREATE INDEX IF NOT EXISTS idx_cells_ts ON cells(ts)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_rssi_hist_key_ts ON rssi_hist(key, ts)")
-        # Row 0 (older than the newest 500 cells rows): contains PCI 301 (only here) and PCI 302
+        # Row 0 (older than the 24-hour cells window): contains PCI 301 (only here) and PCI 302
         conn.execute(
             "INSERT INTO cells (ts, sim, data) VALUES (?, ?, ?)",
             (
-                base_ts,
+                old_ts,
                 "READY",
                 json.dumps([
                     {"pci": 301, "earfcn": 675, "rsrp": -105, "cell_id": 10001},
@@ -252,13 +253,13 @@ class TestContactApiHistoryOrder(unittest.TestCase):
                 ]),
             ),
         )
-        # Insert 505 newer rows: 504 filler rows + 1 recent row for PCI 302
+        # Insert 505 newer rows within the 24-hour window: 504 filler rows + 1 recent row for PCI 302
         filler_rows = [
-            (base_ts + (i + 1) * 5.0, "READY", json.dumps([{"pci": 99, "earfcn": 66786, "rsrp": -90}]))
+            (recent_base + (i + 1) * 5.0, "READY", json.dumps([{"pci": 99, "earfcn": 66786, "rsrp": -90}]))
             for i in range(504)
         ]
         conn.executemany("INSERT INTO cells (ts, sim, data) VALUES (?, ?, ?)", filler_rows)
-        newest_ts = base_ts + 505 * 5.0
+        newest_ts = recent_base + 505 * 5.0
         conn.execute(
             "INSERT INTO cells (ts, sim, data) VALUES (?, ?, ?)",
             (
@@ -267,19 +268,19 @@ class TestContactApiHistoryOrder(unittest.TestCase):
                 json.dumps([{"pci": 302, "earfcn": 66786, "rsrp": -88, "cell_id": 20002}]),
             ),
         )
-        # Both PCIs have older rssi_hist entries at base_ts - 500
-        hist_first = base_ts - 500.0
+        # Both PCIs have older rssi_hist entries at old_ts - 500
+        hist_first = old_ts - 500.0
         conn.execute("INSERT INTO rssi_hist (key, ts, v) VALUES (?, ?, ?)", ("c:301", hist_first, -105.0))
         conn.execute("INSERT INTO rssi_hist (key, ts, v) VALUES (?, ?, ?)", ("c:302", hist_first, -104.0))
         conn.execute("INSERT INTO rssi_hist (key, ts, v) VALUES (?, ?, ?)", ("c:302", newest_ts, -88.0))
         conn.commit()
         conn.close()
 
-        # PCI 301 is outside the 500-row cells window and absent from sib1; rssi_hist alone must NOT create facts
+        # PCI 301 is outside the 24-hour cells window and absent from sib1; rssi_hist alone must NOT create facts
         res_301 = self._get_json("/api/contact?key=c:301")
         self.assertIsNone(res_301["facts"])
 
-        # PCI 302 is within the 500-row cells window and preserves older first timestamp from rssi_hist
+        # PCI 302 is within the 24-hour cells window and preserves older first timestamp from rssi_hist
         res_302 = self._get_json("/api/contact?key=c:302")
         facts = res_302["facts"]
         self.assertIsNotNone(facts)
@@ -311,7 +312,7 @@ class TestContactApiHistoryOrder(unittest.TestCase):
                 ]),
             ),
         )
-        # Stale sib1 row at ts=now-1000: must NOT overwrite cell_id/tac/mcc/earfcn, but SHOULD fill missing mnc
+        # Stale same-band sib1 row at ts=now-1000: must NOT overwrite cell_id/tac/mcc, but SHOULD fill missing mnc
         conn.execute(
             "INSERT INTO sib1 (ts, pci, data) VALUES (?, ?, ?)",
             (
@@ -319,7 +320,7 @@ class TestContactApiHistoryOrder(unittest.TestCase):
                 150,
                 json.dumps(
                     {
-                        "earfcn": 675,
+                        "earfcn": 66786,
                         "cell_id": 111001,
                         "tac": 1001,
                         "mcc": "311",
@@ -383,10 +384,10 @@ class TestContactApiHistoryOrder(unittest.TestCase):
             "INSERT INTO cells (ts, sim, data) VALUES (?, ?, ?)",
             (float(now - 60), "READY", json.dumps([{"pci": 320, "earfcn": " 675 ", "rsrp": -95}])),
         )
-        # PCI 321: string earfcn in sib1.earfcn column (newer than cells earfcn)
+        # PCI 321: string earfcn in sib1.earfcn column (fills earfcn when cells omits it)
         conn.execute(
             "INSERT INTO cells (ts, sim, data) VALUES (?, ?, ?)",
-            (float(now - 200), "READY", json.dumps([{"pci": 321, "earfcn": "675", "rsrp": -98}])),
+            (float(now - 200), "READY", json.dumps([{"pci": 321, "rsrp": -98}])),
         )
         conn.execute(
             "INSERT INTO sib1 (ts, pci, earfcn, data) VALUES (?, ?, ?, ?)",

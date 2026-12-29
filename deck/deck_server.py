@@ -1875,12 +1875,15 @@ def _parse_lte_dbm(raw):
         return raw
     return None
 
-_LTE_CONTACT_CELLS_SCAN_LIMIT = 500
+_LTE_CONTACT_CELLS_WINDOW_S = 86400
+_LTE_CONTACT_CELLS_SCAN_LIMIT = 50000
 
 def _valid_finite_ts(ts):
     return isinstance(ts, (int, float)) and not isinstance(ts, bool) and math.isfinite(ts)
 
-def _lookup_lte_contact_facts(conn, pci):
+def _lookup_lte_contact_facts(conn, pci, earfcn=None):
+    req_earfcn = _parse_lte_earfcn(earfcn) if earfcn is not None else None
+    target_earfcn = req_earfcn
     found = False
     first_ts = None
     last_ts = None
@@ -1904,60 +1907,102 @@ def _lookup_lte_contact_facts(conn, pci):
                 last_ts = ts
 
     try:
-        for ts, data in conn.execute(
-            "SELECT ts, data FROM cells ORDER BY ts DESC LIMIT ?",
-            (_LTE_CONTACT_CELLS_SCAN_LIMIT,),
-        ):
-            row_ts = ts if _valid_finite_ts(ts) else None
-            for cell in reversed(_parse_cells_payload(data)):
-                if _parse_lte_pci(cell.get("pci")) != pci:
-                    continue
-                found = True
-                if row_ts is not None:
-                    _note_ts(row_ts)
-                if fields["earfcn"] is None:
+        max_ts_row = conn.execute("SELECT MAX(ts) FROM cells").fetchone()
+        max_ts = max_ts_row[0] if max_ts_row else None
+        if _valid_finite_ts(max_ts):
+            min_ts = max_ts - _LTE_CONTACT_CELLS_WINDOW_S
+            if req_earfcn is not None:
+                cells_sql = (
+                    "SELECT ts, data FROM cells "
+                    "WHERE ts >= ? AND data LIKE ? AND data LIKE ? "
+                    "ORDER BY ts DESC LIMIT ?"
+                )
+                cells_params = (
+                    min_ts,
+                    f"%{pci}%",
+                    f"%{req_earfcn}%",
+                    _LTE_CONTACT_CELLS_SCAN_LIMIT,
+                )
+            else:
+                cells_sql = (
+                    "SELECT ts, data FROM cells "
+                    "WHERE ts >= ? AND data LIKE ? "
+                    "ORDER BY ts DESC LIMIT ?"
+                )
+                cells_params = (
+                    min_ts,
+                    f"%{pci}%",
+                    _LTE_CONTACT_CELLS_SCAN_LIMIT,
+                )
+            for ts, data in conn.execute(cells_sql, cells_params):
+                row_ts = ts if _valid_finite_ts(ts) else None
+                for cell in reversed(_parse_cells_payload(data)):
+                    if _parse_lte_pci(cell.get("pci")) != pci:
+                        continue
                     ce = _parse_lte_earfcn(cell.get("earfcn"))
-                    if ce is not None:
+                    if target_earfcn is not None:
+                        if ce != target_earfcn:
+                            continue
+                    elif ce is not None:
+                        target_earfcn = ce
+                    found = True
+                    if row_ts is not None:
+                        _note_ts(row_ts)
+                    if fields["earfcn"] is None and ce is not None:
                         fields["earfcn"] = ce
                         if row_ts is not None:
                             field_ts["earfcn"] = row_ts
-                if rsrp is None:
-                    c_rsrp = _parse_lte_dbm(cell.get("rsrp"))
-                    if c_rsrp is not None:
-                        rsrp = c_rsrp
-                if rssi is None:
-                    c_rssi = _parse_lte_dbm(cell.get("rssi"))
-                    if c_rssi is not None:
-                        rssi = c_rssi
-                if fields["cell_id"] is None:
-                    c_cid = cell.get("cell_id") if cell.get("cell_id") is not None else cell.get("ci")
-                    if c_cid is not None:
-                        fields["cell_id"] = c_cid
-                        if row_ts is not None:
-                            field_ts["cell_id"] = row_ts
-                for fk in ("tac", "mcc", "mnc"):
-                    if fields[fk] is None and cell.get(fk) is not None:
-                        fields[fk] = cell.get(fk)
-                        if row_ts is not None:
-                            field_ts[fk] = row_ts
+                    if rsrp is None:
+                        c_rsrp = _parse_lte_dbm(cell.get("rsrp"))
+                        if c_rsrp is not None:
+                            rsrp = c_rsrp
+                    if rssi is None:
+                        c_rssi = _parse_lte_dbm(cell.get("rssi"))
+                        if c_rssi is not None:
+                            rssi = c_rssi
+                    if fields["cell_id"] is None:
+                        c_cid = cell.get("cell_id") if cell.get("cell_id") is not None else cell.get("ci")
+                        if c_cid is not None:
+                            fields["cell_id"] = c_cid
+                            if row_ts is not None:
+                                field_ts["cell_id"] = row_ts
+                    for fk in ("tac", "mcc", "mnc"):
+                        if fields[fk] is None and cell.get(fk) is not None:
+                            fields[fk] = cell.get(fk)
+                            if row_ts is not None:
+                                field_ts[fk] = row_ts
     except sqlite3.OperationalError:
         pass
 
     try:
-        bounds = conn.execute(
-            "SELECT MIN(ts), MAX(ts) FROM sib1 WHERE pci=?",
-            (pci,),
-        ).fetchone()
-        if bounds:
-            _note_ts(bounds[0])
-            _note_ts(bounds[1])
         has_sib1_earfcn = table_has_column(conn, "sib1", "earfcn")
-        sib_sql = (
-            "SELECT ts, earfcn, data FROM sib1 WHERE pci=? ORDER BY ts DESC LIMIT 20"
-            if has_sib1_earfcn
-            else "SELECT ts, NULL, data FROM sib1 WHERE pci=? ORDER BY ts DESC LIMIT 20"
-        )
+        if has_sib1_earfcn:
+            if target_earfcn is not None:
+                sib_sql = (
+                    "SELECT ts, earfcn, data FROM sib1 "
+                    "WHERE pci=? AND (earfcn IS NULL OR TRIM(CAST(earfcn AS TEXT)) = '' "
+                    "OR earfcn = ? OR TRIM(CAST(earfcn AS TEXT)) = ?) "
+                    "ORDER BY ts DESC LIMIT 20"
+                )
+                sib_params = (pci, target_earfcn, str(target_earfcn))
+            else:
+                sib_sql = "SELECT ts, earfcn, data FROM sib1 WHERE pci=? ORDER BY ts DESC LIMIT 20"
+                sib_params = (pci,)
+        else:
+            if target_earfcn is not None:
+                sib_sql = (
+                    "SELECT ts, NULL, data FROM sib1 "
+                    "WHERE pci=? AND (data IS NULL OR data NOT LIKE '%\"earfcn\"%' "
+                    "OR data LIKE '%\"earfcn\":null%' OR data LIKE '%\"earfcn\": null%' "
+                    "OR data LIKE ?) "
+                    "ORDER BY ts DESC LIMIT 20"
+                )
+                sib_params = (pci, f"%{target_earfcn}%")
+            else:
+                sib_sql = "SELECT ts, NULL, data FROM sib1 WHERE pci=? ORDER BY ts DESC LIMIT 20"
+                sib_params = (pci,)
         sib_seen = set()
+        sib_matched = False
 
         def _apply_sib_field(fk, val, sib_ts):
             if val is None or fk in sib_seen:
@@ -1970,11 +2015,7 @@ def _lookup_lte_contact_facts(conn, pci):
                 if sib_ts is not None:
                     field_ts[fk] = sib_ts
 
-        for ts, sib_earfcn, data in conn.execute(sib_sql, (pci,)):
-            found = True
-            row_ts = ts if _valid_finite_ts(ts) else None
-            if row_ts is not None:
-                _note_ts(row_ts)
+        for ts, sib_earfcn, data in conn.execute(sib_sql, sib_params):
             se = _parse_lte_earfcn(sib_earfcn)
             try:
                 j = json.loads(data) if isinstance(data, (str, bytes, bytearray)) else None
@@ -1982,27 +2023,66 @@ def _lookup_lte_contact_facts(conn, pci):
                 j = None
             if se is None and isinstance(j, dict):
                 se = _parse_lte_earfcn(j.get("earfcn"))
+            if target_earfcn is not None:
+                if se is not None and se != target_earfcn:
+                    continue
+            elif se is not None:
+                target_earfcn = se
+            found = True
+            sib_matched = True
+            row_ts = ts if _valid_finite_ts(ts) else None
+            if row_ts is not None:
+                _note_ts(row_ts)
             _apply_sib_field("earfcn", se, row_ts)
             if not isinstance(j, dict):
                 continue
             for fk in ("cell_id", "tac", "mcc", "mnc"):
                 _apply_sib_field(fk, j.get(fk), row_ts)
+
+        if sib_matched:
+            if target_earfcn is not None:
+                if has_sib1_earfcn:
+                    bounds_sql = (
+                        "SELECT MIN(ts), MAX(ts) FROM sib1 "
+                        "WHERE pci=? AND (earfcn = ? OR TRIM(CAST(earfcn AS TEXT)) = ? "
+                        "OR ((earfcn IS NULL OR TRIM(CAST(earfcn AS TEXT)) = '') "
+                        "AND (data IS NULL OR data NOT LIKE '%\"earfcn\"%' "
+                        "OR data LIKE '%\"earfcn\":null%' OR data LIKE '%\"earfcn\": null%' "
+                        "OR data LIKE ?)))"
+                    )
+                    bounds_params = (pci, target_earfcn, str(target_earfcn), f"%{target_earfcn}%")
+                else:
+                    bounds_sql = (
+                        "SELECT MIN(ts), MAX(ts) FROM sib1 "
+                        "WHERE pci=? AND (data IS NULL OR data NOT LIKE '%\"earfcn\"%' "
+                        "OR data LIKE '%\"earfcn\":null%' OR data LIKE '%\"earfcn\": null%' "
+                        "OR data LIKE ?)"
+                    )
+                    bounds_params = (pci, f"%{target_earfcn}%")
+            else:
+                bounds_sql = "SELECT MIN(ts), MAX(ts) FROM sib1 WHERE pci=?"
+                bounds_params = (pci,)
+            bounds = conn.execute(bounds_sql, bounds_params).fetchone()
+            if bounds:
+                _note_ts(bounds[0])
+                _note_ts(bounds[1])
     except sqlite3.OperationalError:
         pass
 
     if not found:
         return None
 
-    try:
-        hist_bounds = conn.execute(
-            "SELECT MIN(ts), MAX(ts) FROM rssi_hist WHERE key=?",
-            (f"c:{pci}",),
-        ).fetchone()
-        if hist_bounds:
-            _note_ts(hist_bounds[0])
-            _note_ts(hist_bounds[1])
-    except sqlite3.OperationalError:
-        pass
+    if req_earfcn is None:
+        try:
+            hist_bounds = conn.execute(
+                "SELECT MIN(ts), MAX(ts) FROM rssi_hist WHERE key=?",
+                (f"c:{pci}",),
+            ).fetchone()
+            if hist_bounds:
+                _note_ts(hist_bounds[0])
+                _note_ts(hist_bounds[1])
+        except sqlite3.OperationalError:
+            pass
 
     earfcn = fields["earfcn"]
     return {
@@ -2777,6 +2857,23 @@ def _lte_pci_from_canonical_key(key):
     if isinstance(key, str) and key.startswith("c:"):
         return _parse_lte_pci(key[2:])
     return None
+
+
+def _parse_lte_contact_key(key):
+    if not isinstance(key, str):
+        return (None, None)
+    k = key.strip()
+    if k.startswith("L:"):
+        parts = k.split(":")
+        if len(parts) == 3 and parts[2].strip():
+            pci = _parse_lte_pci(parts[1].strip())
+            if pci is not None:
+                return (pci, _parse_lte_earfcn(parts[2].strip()))
+    elif k.startswith("c:"):
+        pci = _parse_lte_pci(k[2:].strip())
+        if pci is not None:
+            return (pci, None)
+    return (None, None)
 
 
 def _norm_contact_key(key):
@@ -6785,7 +6882,9 @@ class H(BaseHTTPRequestHandler):
         if not raw_key:
             self._send_json_error(400, "key", key="err"); return
         key = _norm_contact_key(raw_key)
-        lte_pci = _lte_pci_from_canonical_key(key)
+        lte_pci, lte_earfcn = _parse_lte_contact_key(raw_key)
+        if lte_pci is None:
+            lte_pci = _lte_pci_from_canonical_key(key)
         out = {"key": key, "hist": [], "facts": None, "note": "", "watch": False}
         with contextlib.closing(s2_db()) as c:
             if key.startswith("w:"):
@@ -6796,7 +6895,7 @@ class H(BaseHTTPRequestHandler):
                 if r:
                     out["facts"] = dict(zip(("bssid", "ssid", "chan", "mhz", "rssi", "cipher", "vendor", "first", "last"), r))
             elif lte_pci is not None:
-                out["facts"] = _lookup_lte_contact_facts(c, lte_pci)
+                out["facts"] = _lookup_lte_contact_facts(c, lte_pci, earfcn=lte_earfcn)
             for ts, v in c.execute("SELECT ts,v FROM rssi_hist WHERE key=? ORDER BY ts DESC LIMIT 720", (key,)):
                 out["hist"].append([round(ts), v])
             out["hist"].reverse()
