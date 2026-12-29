@@ -4739,6 +4739,12 @@ function hudScopeLoop(){if(VIEW!=="hud"||document.hidden){HUD_LAST_TS=0;HUD_RIDG
  };
  sc.onclick=function(ev){
   if(hudScopePillHit(ev)){
+   var hadHover=(HUD_HOVER!==null);
+   var pillPinned=(typeof HUD_PINNED_LOCK!=="undefined"&&HUD_PINNED_LOCK)?HUD_PINNED_LOCK:null;
+   if(typeof hudScopeLoop==="function"&&(hadHover||HUD_HOVER!==hudScopeLoop._lastHover||pillPinned!==hudScopeLoop._lastPinnedLock)){
+    if(hadHover){HUD_HOVER=null;syncHoverRows(hudActiveFocus());}
+    hudScopeLoop();
+   }
    var nk=nextOverflowWatchedKey();
    setPinnedLock(nk);
    return;

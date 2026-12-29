@@ -2456,6 +2456,95 @@ class TestHudScopeHoverAndKeyboardBrowser(unittest.TestCase):
         finally:
             ctx.close()
 
+    def test_overflow_pill_click_refreshes_stale_cycle_after_hover_and_escape(self):
+        ctx, page, errors = self._open_hud_page(viewport={"width": 1280, "height": 800})
+        try:
+            res = page.evaluate(
+                """() => {
+                    var nowSec = Date.now() / 1000;
+                    window.VIEW = "hud";
+                    window.TM.on = false;
+                    window.TM.play = false;
+                    window.IS_CACHED = false;
+                    window.lastMsg = Date.now();
+                    var wifi = [
+                        { bssid: "aa:bb:cc:dd:00:01", ssid: "LOCK_01", mhz: 2412, chan: 1, rssi: -25, first: nowSec - 60, last: nowSec },
+                        { bssid: "aa:bb:cc:dd:00:02", ssid: "LOCK_02", mhz: 2437, chan: 6, rssi: -31, first: nowSec - 60, last: nowSec },
+                        { bssid: "aa:bb:cc:dd:00:03", ssid: "LOCK_03", mhz: 2462, chan: 11, rssi: -37, first: nowSec - 60, last: nowSec },
+                        { bssid: "aa:bb:cc:dd:00:04", ssid: "LOCK_04", mhz: 5180, chan: 36, rssi: -43, first: nowSec - 60, last: nowSec },
+                        { bssid: "aa:bb:cc:dd:00:05", ssid: "LOCK_05", mhz: 5240, chan: 48, rssi: -49, first: nowSec - 60, last: nowSec },
+                        { bssid: "aa:bb:cc:dd:00:06", ssid: "LOCK_06", mhz: 5500, chan: 100, rssi: -55, first: nowSec - 60, last: nowSec },
+                        { bssid: "aa:bb:cc:dd:00:07", ssid: "LOCK_07", mhz: 5745, chan: 149, rssi: -61, first: nowSec - 60, last: nowSec },
+                        { bssid: "aa:bb:cc:dd:00:08", ssid: "LOCK_08", mhz: 5785, chan: 157, rssi: -67, first: nowSec - 60, last: nowSec }
+                    ];
+                    var watch = {};
+                    for (var i = 0; i < wifi.length; i++) watch["w:" + wifi[i].bssid] = 1;
+                    window.WATCH = watch;
+                    window.HUD_HOVER = null;
+                    window.HUD_PINNED_LOCK = null;
+                    window.HUD_OVERFLOW_CURSOR = -1;
+                    window.HISTS = {};
+                    window.M = {
+                        ts: nowSec,
+                        state: { lte_cells: [] },
+                        watchdog: { alerts: [] },
+                        wifi: wifi,
+                        cells: []
+                    };
+                    window.render();
+                    window.hudScopeLoop();
+
+                    var sc = document.getElementById("hudScopeC");
+                    function clickPillNow() {
+                        var r = sc.getBoundingClientRect();
+                        var p = window.HUD_OVERFLOW_PILL;
+                        var cx = r.left + ((p.x + p.w * 0.5) * (r.width / window.HUD_SCOPE_PLOT.W));
+                        var cy = r.top + ((p.y + p.h * 0.5) * (r.height / window.HUD_SCOPE_PLOT.H));
+                        sc.dispatchEvent(new MouseEvent("click", { clientX: cx, clientY: cy, bubbles: true }));
+                        window.hudScopeLoop();
+                        return {
+                            pinned: window.HUD_PINNED_LOCK,
+                            hover: window.HUD_HOVER,
+                            cycleKeys: window.HUD_OVERFLOW_PILL ? window.HUD_OVERFLOW_PILL.cycleKeys.slice() : null
+                        };
+                    }
+
+                    // Hover LOCK_08 and paint so LOCK_06 is displaced into HUD_OVERFLOW_PILL.cycleKeys
+                    window.HUD_HOVER = "w:aa:bb:cc:dd:00:08";
+                    window.hudScopeLoop();
+                    var hoverCycle = window.HUD_OVERFLOW_PILL ? window.HUD_OVERFLOW_PILL.cycleKeys.slice() : null;
+
+                    // Clicking the pill clears hover and refreshes cycleKeys before picking LOCK_07
+                    var afterHoverClick = clickPillNow();
+
+                    // Simulate Escape clearing pin without an intervening rAF, then immediate pill click
+                    window.HUD_PINNED_LOCK = null;
+                    window.HUD_OVERFLOW_CURSOR = -1;
+                    var afterEscapeImmediateClick = clickPillNow();
+
+                    return {
+                        hoverCycle: hoverCycle,
+                        afterHoverClick: afterHoverClick,
+                        afterEscapeImmediateClick: afterEscapeImmediateClick
+                    };
+                }"""
+            )
+            self.assertEqual(errors, [], f"Unexpected browser errors: {errors}")
+            self.assertIn("w:aa:bb:cc:dd:00:06", res["hoverCycle"])
+            self.assertEqual(res["afterHoverClick"]["pinned"], "w:aa:bb:cc:dd:00:07")
+            self.assertIsNone(res["afterHoverClick"]["hover"])
+            self.assertEqual(
+                res["afterHoverClick"]["cycleKeys"],
+                ["w:aa:bb:cc:dd:00:07", "w:aa:bb:cc:dd:00:08"],
+            )
+            self.assertEqual(res["afterEscapeImmediateClick"]["pinned"], "w:aa:bb:cc:dd:00:07")
+            self.assertEqual(
+                res["afterEscapeImmediateClick"]["cycleKeys"],
+                ["w:aa:bb:cc:dd:00:07", "w:aa:bb:cc:dd:00:08"],
+            )
+        finally:
+            ctx.close()
+
 
 if __name__ == "__main__":
     unittest.main()
