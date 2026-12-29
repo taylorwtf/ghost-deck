@@ -5517,17 +5517,26 @@ def _build_field_snapshot_with_fp(cache_key):
     return payload_bytes, etag, fp_before
 
 
-def _refresh_field_snapshot_bg(cache_key, gen, token):
+def _execute_field_refresh(cache_key, gen, refresh_flight):
     try:
         payload_bytes, etag, fingerprint = _build_field_snapshot_with_fp(cache_key)
     except Exception:
-        LOGGER.exception("Background field_bundle refresh failed")
+        LOGGER.exception("Field snapshot refresh failed")
         with _FIELD_CACHE_LOCK:
-            if _FIELD_CACHE["refreshing"].get(cache_key) is token:
+            if _FIELD_CACHE["refreshing"].get(cache_key) is refresh_flight:
                 del _FIELD_CACHE["refreshing"][cache_key]
-        return
+        refresh_flight["event"].set()
+        return None
+    except BaseException:
+        with _FIELD_CACHE_LOCK:
+            if _FIELD_CACHE["refreshing"].get(cache_key) is refresh_flight:
+                del _FIELD_CACHE["refreshing"][cache_key]
+        refresh_flight["event"].set()
+        raise
+    result = (payload_bytes, etag)
+    refresh_flight["result"] = result
     with _FIELD_CACHE_LOCK:
-        if _FIELD_CACHE["refreshing"].get(cache_key) is token:
+        if _FIELD_CACHE["refreshing"].get(cache_key) is refresh_flight:
             del _FIELD_CACHE["refreshing"][cache_key]
         if _FIELD_CACHE["generation"] == gen and RFDB == cache_key:
             now_mono = time.monotonic()
@@ -5538,19 +5547,26 @@ def _refresh_field_snapshot_bg(cache_key, gen, token):
             _FIELD_CACHE["payload_bytes"] = payload_bytes
             _FIELD_CACHE["etag"] = etag
             _FIELD_CACHE["fingerprint"] = fingerprint
+    refresh_flight["event"].set()
+    return result
 
 
-def get_field_snapshot():
+def _refresh_field_snapshot_bg(cache_key, gen, refresh_flight):
+    _execute_field_refresh(cache_key, gen, refresh_flight)
+
+
+def get_field_snapshot(if_none_match=None):
     cache_key = RFDB
     flight = None
     is_leader = False
     stale_snapshot = None
-    need_stat_check = False
+    sync_revalidate = False
+    is_refresh_leader = False
+    refresh_flight = None
     cached_fp = None
     cached_window_built_at = 0.0
     cached_origin_mono = 0.0
     cached_gen = None
-    refresh_args = None
 
     with _FIELD_CACHE_LOCK:
         now_mono = time.monotonic()
@@ -5558,15 +5574,19 @@ def get_field_snapshot():
             stale_snapshot = (_FIELD_CACHE["payload_bytes"], _FIELD_CACHE["etag"])
             if (now_mono - _FIELD_CACHE["built_at"]) < FIELD_CACHE_TTL:
                 return stale_snapshot
-            if cache_key not in _FIELD_CACHE["refreshing"]:
-                token = object()
-                _FIELD_CACHE["refreshing"][cache_key] = token
-                need_stat_check = True
+            sync_revalidate = _etag_matches(if_none_match, stale_snapshot[1])
+            refresh_flight = _FIELD_CACHE["refreshing"].get(cache_key)
+            if refresh_flight is None:
+                refresh_flight = {
+                    "event": threading.Event(),
+                    "result": None,
+                }
+                _FIELD_CACHE["refreshing"][cache_key] = refresh_flight
+                is_refresh_leader = True
                 cached_fp = _FIELD_CACHE["fingerprint"]
                 cached_window_built_at = _FIELD_CACHE["window_built_at"]
                 cached_origin_mono = _FIELD_CACHE["origin_mono"]
                 cached_gen = _FIELD_CACHE["generation"]
-                refresh_args = (cache_key, cached_gen, token)
         else:
             flight = _FIELD_CACHE["inflight"].get(cache_key)
             if flight is None:
@@ -5580,45 +5600,62 @@ def get_field_snapshot():
                 is_leader = True
 
     if stale_snapshot is not None:
-        if need_stat_check:
-            spawn_refresh = False
+        if not is_refresh_leader:
+            if sync_revalidate and refresh_flight is not None:
+                refresh_flight["event"].wait()
+                if refresh_flight["result"] is not None:
+                    return refresh_flight["result"]
+            return stale_snapshot
+
+        handed_to_bg = False
+        try:
+            current_fp = _field_source_fingerprint(cache_key)
+            window_expired = (
+                abs(time.time() - cached_window_built_at) >= FIELD_WINDOW_MAX_AGE
+                or (time.monotonic() - cached_origin_mono) >= FIELD_WINDOW_MAX_AGE
+            )
+            if not window_expired and cached_fp is not None and current_fp == cached_fp:
+                with _FIELD_CACHE_LOCK:
+                    if _FIELD_CACHE["refreshing"].get(cache_key) is refresh_flight:
+                        del _FIELD_CACHE["refreshing"][cache_key]
+                    if (
+                        _FIELD_CACHE["generation"] == cached_gen
+                        and _FIELD_CACHE["key"] == cache_key
+                        and _FIELD_CACHE["fingerprint"] == current_fp
+                    ):
+                        _FIELD_CACHE["built_at"] = time.monotonic()
+                refresh_flight["result"] = stale_snapshot
+                refresh_flight["event"].set()
+                return stale_snapshot
+
+            if sync_revalidate:
+                refreshed = _execute_field_refresh(cache_key, cached_gen, refresh_flight)
+                if refreshed is not None:
+                    return refreshed
+                return stale_snapshot
+
             try:
-                current_fp = _field_source_fingerprint(cache_key)
-                window_expired = (
-                    abs(time.time() - cached_window_built_at) >= FIELD_WINDOW_MAX_AGE
-                    or (time.monotonic() - cached_origin_mono) >= FIELD_WINDOW_MAX_AGE
+                t = threading.Thread(
+                    target=_refresh_field_snapshot_bg,
+                    args=(cache_key, cached_gen, refresh_flight),
+                    daemon=True,
+                    name="field-snapshot-refresh",
                 )
-                if not window_expired and cached_fp is not None and current_fp == cached_fp:
-                    with _FIELD_CACHE_LOCK:
-                        if _FIELD_CACHE["refreshing"].get(cache_key) is refresh_args[2]:
-                            del _FIELD_CACHE["refreshing"][cache_key]
-                        if (
-                            _FIELD_CACHE["generation"] == cached_gen
-                            and _FIELD_CACHE["key"] == cache_key
-                            and _FIELD_CACHE["fingerprint"] == current_fp
-                        ):
-                            _FIELD_CACHE["built_at"] = time.monotonic()
-                    return stale_snapshot
-                spawn_refresh = True
+                t.start()
+                handed_to_bg = True
             except Exception:
                 with _FIELD_CACHE_LOCK:
-                    if _FIELD_CACHE["refreshing"].get(cache_key) is refresh_args[2]:
+                    if _FIELD_CACHE["refreshing"].get(cache_key) is refresh_flight:
                         del _FIELD_CACHE["refreshing"][cache_key]
-                raise
-            if spawn_refresh:
-                try:
-                    t = threading.Thread(
-                        target=_refresh_field_snapshot_bg,
-                        args=refresh_args,
-                        daemon=True,
-                        name="field-snapshot-refresh",
-                    )
-                    t.start()
-                except Exception:
-                    with _FIELD_CACHE_LOCK:
-                        if _FIELD_CACHE["refreshing"].get(cache_key) is refresh_args[2]:
-                            del _FIELD_CACHE["refreshing"][cache_key]
-        return stale_snapshot
+                refresh_flight["event"].set()
+            return stale_snapshot
+        except BaseException:
+            if not handed_to_bg:
+                with _FIELD_CACHE_LOCK:
+                    if _FIELD_CACHE["refreshing"].get(cache_key) is refresh_flight:
+                        del _FIELD_CACHE["refreshing"][cache_key]
+                refresh_flight["event"].set()
+            raise
 
     if not is_leader:
         flight["event"].wait()
@@ -6527,8 +6564,8 @@ class H(BaseHTTPRequestHandler):
                 self._send_json_error(500, "internal server error")
         elif path_only == "/api/field":
             try:
-                payload_bytes, etag = get_field_snapshot()
                 inm = self.headers.get("If-None-Match")
+                payload_bytes, etag = get_field_snapshot(if_none_match=inm)
                 hdrs = {"ETag": etag, "Cache-Control": "no-cache"}
                 if _etag_matches(inm, etag):
                     self._send(304, b"", "application/json", extra_headers=hdrs)
