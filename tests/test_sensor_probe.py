@@ -1688,6 +1688,234 @@ class TestVerificationScript(unittest.TestCase):
         self.assertIn("state_error", report_dir["shutdown_cleanup"])
         json.dumps(report_dir, allow_nan=False)
 
+    def test_verify_gravity_overflow_safe_hypot_and_rejects_boolean_accel(self) -> None:
+        # 1. Large finite accel vector (1e200) must not raise OverflowError; fails cleanly.
+        huge_ticks = [
+            {
+                "ts": 100.0,
+                "type": "fusion_tick",
+                "gravity_mps2": None,
+                "accel": {"x": 1e200, "y": 1e200, "z": 1e200},
+            }
+        ]
+        res_huge = verify_gravity(huge_ticks, min_duration_s=0.0, max_gap_s=0.0)
+        self.assertFalse(res_huge["passed"])
+        self.assertEqual(res_huge["reason"], "insufficient_consecutive_gravity_window")
+        self.assertEqual(res_huge["sample_count"], 1)
+        self.assertEqual(res_huge["out_of_bounds_count"], 1)
+        json.dumps(res_huge, allow_nan=False)
+
+        # 2. Vector whose hypot overflows to +inf is rejected as non-finite without crashing.
+        overflow_hypot_ticks = [
+            {
+                "ts": 100.0,
+                "type": "fusion_tick",
+                "gravity_mps2": None,
+                "accel": {"x": 1.5e308, "y": 1.5e308, "z": 1.5e308},
+            }
+        ]
+        res_overflow = verify_gravity(
+            overflow_hypot_ticks, min_duration_s=0.0, max_gap_s=0.0
+        )
+        self.assertFalse(res_overflow["passed"])
+        self.assertEqual(res_overflow["reason"], "no_gravity_samples")
+        self.assertEqual(res_overflow["sample_count"], 0)
+        json.dumps(res_overflow, allow_nan=False)
+
+        # 3. Boolean x, y, or z accel axes are rejected.
+        for bad_accel in (
+            {"x": True, "y": 0.0, "z": 9.81},
+            {"x": 0.0, "y": False, "z": 9.81},
+            {"x": 0.0, "y": 9.81, "z": True},
+        ):
+            bool_ticks = [
+                {
+                    "ts": 100.0,
+                    "type": "fusion_tick",
+                    "gravity_mps2": None,
+                    "accel": bad_accel,
+                }
+            ]
+            res_bool = verify_gravity(bool_ticks, min_duration_s=0.0, max_gap_s=0.0)
+            self.assertFalse(res_bool["passed"], msg=f"bad_accel={bad_accel!r}")
+            self.assertEqual(
+                res_bool["reason"], "no_gravity_samples", msg=f"bad_accel={bad_accel!r}"
+            )
+            self.assertEqual(res_bool["sample_count"], 0, msg=f"bad_accel={bad_accel!r}")
+
+        # 4. Valid numeric string accel axes still pass.
+        str_ticks = [
+            {
+                "ts": 100.0,
+                "type": "fusion_tick",
+                "gravity_mps2": None,
+                "accel": {"x": "0.0", "y": "0.0", "z": "9.81"},
+            }
+        ]
+        res_str = verify_gravity(str_ticks, min_duration_s=0.0, max_gap_s=0.0)
+        self.assertTrue(res_str["passed"])
+        self.assertEqual(res_str["reason"], "ok")
+        self.assertEqual(res_str["sample_count"], 1)
+
+    def test_verify_barometer_rejects_non_positive_pressures_and_invalid_thresholds(
+        self,
+    ) -> None:
+        for bad_pressure in (-500.0, 0.0, -0.0, "-500.0", "0.0"):
+            bad_ticks = [
+                {"pressure_hpa": 1013.25, "status": {"baro": STATUS_LIVE}},
+                {"pressure_hpa": bad_pressure, "status": {"baro": STATUS_LIVE}},
+            ]
+            res = verify_barometer(bad_ticks)
+            self.assertFalse(res["passed"], msg=f"bad_pressure={bad_pressure!r}")
+            self.assertEqual(
+                res["reason"],
+                "invalid_pressure_sample",
+                msg=f"bad_pressure={bad_pressure!r}",
+            )
+            self.assertEqual(
+                res["invalid_sample_count"], 1, msg=f"bad_pressure={bad_pressure!r}"
+            )
+            json.dumps(res, allow_nan=False)
+
+        valid_ticks = [
+            {"pressure_hpa": 1013.25, "status": {"baro": STATUS_LIVE}},
+            {"pressure_hpa": 1013.05, "status": {"baro": STATUS_LIVE}},
+        ]
+        for bad_threshold in (
+            0.0,
+            -0.05,
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            True,
+            False,
+        ):
+            with self.assertRaises(
+                ValueError, msg=f"min_delta_hpa={bad_threshold!r}"
+            ):
+                verify_barometer(valid_ticks, min_delta_hpa=bad_threshold)  # type: ignore[arg-type]
+
+    def test_verify_shutdown_cleanup_rejects_non_boolean_disabled_flags(self) -> None:
+        absent_path = os.path.join(self.tmpdir, "absent_enable_node")
+        lock_path = os.path.join(self.tmpdir, "shutdown_flag.lock")
+        for bad_flag in ("false", "true", 1, 0, None, False):
+            res = verify_shutdown_cleanup(
+                state={
+                    "daemon_status": STATUS_STOPPED,
+                    "disabled_on_exit": [
+                        {"enable_path": absent_path, "disabled": bad_flag}
+                    ],
+                },
+                lock_file=lock_path,
+            )
+            self.assertFalse(res["passed"], msg=f"bad_flag={bad_flag!r}")
+            self.assertEqual(
+                res["reason"],
+                "enable_nodes_still_active",
+                msg=f"bad_flag={bad_flag!r}",
+            )
+            self.assertFalse(
+                res["enable_checks"][0]["disabled"], msg=f"bad_flag={bad_flag!r}"
+            )
+
+    def test_verify_api_threshold_validation(self) -> None:
+        ticks = self._build_valid_ticks(with_baro=False)
+
+        for bad_non_neg in (-0.1, float("nan"), float("inf"), float("-inf"), True, False):
+            with self.assertRaises(ValueError):
+                verify_gravity(ticks, min_duration_s=bad_non_neg)  # type: ignore[arg-type]
+            with self.assertRaises(ValueError):
+                verify_gravity(ticks, max_gap_s=bad_non_neg)  # type: ignore[arg-type]
+            with self.assertRaises(ValueError):
+                verify_gravity(ticks, tolerance=bad_non_neg)  # type: ignore[arg-type]
+            with self.assertRaises(ValueError):
+                verify_heading_sweep(ticks, cardinal_tolerance_deg=bad_non_neg)  # type: ignore[arg-type]
+
+        for bad_pos in (0.0, -1.0, float("nan"), float("inf"), float("-inf"), True, False):
+            with self.assertRaises(ValueError):
+                verify_gravity(ticks, target_g=bad_pos)  # type: ignore[arg-type]
+            with self.assertRaises(ValueError):
+                verify_heading_sweep(ticks, max_step_deg=bad_pos)  # type: ignore[arg-type]
+
+        for bad_samples in (0, -1, True, False, 1.5, float("nan")):
+            with self.assertRaises(ValueError):
+                verify_gravity(ticks, min_samples=bad_samples)  # type: ignore[arg-type]
+
+    def test_verify_cli_arg_validation_and_strict_json_output(self) -> None:
+        parser = build_verify_arg_parser()
+        invalid_argvs = [
+            ["--min-gravity-duration", "-1"],
+            ["--min-gravity-duration", "nan"],
+            ["--min-gravity-duration", "inf"],
+            ["--min-gravity-duration", "-inf"],
+            ["--max-gravity-gap", "-0.5"],
+            ["--max-gravity-gap", "nan"],
+            ["--max-gravity-gap", "inf"],
+            ["--min-baro-delta", "0"],
+            ["--min-baro-delta", "-0.05"],
+            ["--min-baro-delta", "nan"],
+            ["--min-baro-delta", "inf"],
+            ["--min-gravity-samples", "0"],
+            ["--min-gravity-samples", "-3"],
+            ["--min-gravity-samples", "1.5"],
+            ["--min-gravity-samples", "nan"],
+        ]
+        for argv in invalid_argvs:
+            with contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit, msg=f"argv={argv!r}") as ctx:
+                    parser.parse_args(argv)
+            self.assertEqual(ctx.exception.code, 2, msg=f"argv={argv!r}")
+
+        parsed = parser.parse_args(
+            [
+                "--min-gravity-duration",
+                "0",
+                "--max-gravity-gap",
+                "0",
+                "--min-gravity-samples",
+                "1",
+                "--min-baro-delta",
+                "0.01",
+            ]
+        )
+        self.assertEqual(parsed.min_gravity_duration, 0.0)
+        self.assertEqual(parsed.max_gravity_gap, 0.0)
+        self.assertEqual(parsed.min_gravity_samples, 1)
+        self.assertAlmostEqual(parsed.min_baro_delta, 0.01)
+
+        # main(--json) emits strict RFC 8259 JSON without NaN/Infinity.
+        jsonl_path = os.path.join(self.tmpdir, "strict_json.jsonl")
+        with open(jsonl_path, "w", encoding="utf-8") as handle:
+            for rec in self._build_valid_ticks(with_baro=True):
+                handle.write(json.dumps(rec) + "\n")
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = verify_main(
+                [
+                    "--jsonl-file",
+                    jsonl_path,
+                    "--skip-shutdown-check",
+                    "--json",
+                ]
+            )
+        self.assertEqual(rc, 0)
+
+        def _reject_nonfinite(constant: str) -> None:
+            raise ValueError(f"Non-standard JSON constant: {constant}")
+
+        loaded = json.loads(out.getvalue(), parse_constant=_reject_nonfinite)
+        self.assertTrue(loaded["passed"])
+
+        # Verify allow_nan=False is enforced in main() if a NaN ever appeared in report.
+        with mock.patch(
+            "deck.lab.sensor_probe.verify.verify_run",
+            return_value={"passed": False, "bad": float("nan")},
+        ):
+            with contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(ValueError):
+                    verify_main(["--jsonl-file", jsonl_path, "--json"])
+
 
 class TestAndroidSensorBridge(unittest.TestCase):
     def setUp(self) -> None:
@@ -3996,6 +4224,32 @@ class TestSensorProbeNumericBoundaryValidation(unittest.TestCase):
             check=False,
         )
         self.assertEqual(res_verify.returncode, 0, res_verify.stderr)
+
+        res_verify_bad = subprocess.run(
+            [sys.executable, verify_script, "--min-baro-delta", "nan"],
+            cwd=self.tmpdir,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        self.assertEqual(res_verify_bad.returncode, 2, res_verify_bad.stderr)
+        self.assertIn("--min-baro-delta", res_verify_bad.stderr)
+
+        res_verify_bad_samples = subprocess.run(
+            [sys.executable, verify_script, "--min-gravity-samples", "0"],
+            cwd=self.tmpdir,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        self.assertEqual(
+            res_verify_bad_samples.returncode, 2, res_verify_bad_samples.stderr
+        )
+        self.assertIn("--min-gravity-samples", res_verify_bad_samples.stderr)
 
 
 if __name__ == "__main__":
