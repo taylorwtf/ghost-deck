@@ -1,5 +1,6 @@
 """Unit and integration tests for deck/lab/wifi_motion_lab.py."""
 
+import errno
 import json
 import os
 import shutil
@@ -10,6 +11,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if REPO_ROOT not in sys.path:
@@ -3369,6 +3371,139 @@ class TestSocketFallbackRotationAndCli(unittest.TestCase):
         self.assertEqual(data, b"OK\n")
         self.assertFalse(truncated)
         self.assertEqual(sock.recv_sizes, [1024])
+
+    def test_daemon_step_and_run_survive_event_log_symlink_and_enospc_and_recover(self):
+        td = tempfile.mkdtemp(prefix="mlab_event_log_")
+        self.addCleanup(shutil.rmtree, td, True)
+        sock_path = os.path.join(td, "wlan0")
+        state_path = os.path.join(td, "wifi_motion_state.json")
+        events_path = os.path.join(td, "wifi_motion_events.jsonl")
+        victim_path = os.path.join(td, "victim.txt")
+        with open(victim_path, "w", encoding="utf-8") as fh:
+            fh.write("UNTOUCHED\n")
+        os.symlink(victim_path, events_path)
+
+        def responder(cmd: str):
+            if cmd == "SIGNAL_POLL":
+                return "RSSI=-54\nLINKSPEED=72\nNOISE=-92\nFREQUENCY=2437\n"
+            if cmd == "STATUS":
+                return "bssid=aa:bb:cc:dd:ee:01\nwpa_state=COMPLETED\n"
+            return "FAIL\n"
+
+        srv = FakeWpaServer(sock_path, responder)
+        srv.start()
+        self.addCleanup(srv.close)
+
+        clock = {"mono": 100.0, "wall": 1_750_000_000.0}
+
+        def mono_fn() -> float:
+            clock["mono"] += 0.5
+            return clock["mono"]
+
+        def wall_fn() -> float:
+            clock["wall"] += 0.5
+            return clock["wall"]
+
+        client = wml.WpaSignalClient(sock_path=sock_path, timeout_s=0.2, client_dir=td)
+        sampler = wml.RssiSampler(wpa_client=client, proc_wireless_path=os.path.join(td, "no_proc"))
+        self.addCleanup(sampler.close)
+        detector = wml.MotionDetector(wml.DetectorConfig(warmup_samples=2))
+        writer = wml.RotatingJsonlWriter(events_path, max_total_bytes=8192, backup_count=1)
+        daemon = wml.WifiMotionLabDaemon(
+            sampler=sampler,
+            detector=detector,
+            state_path=state_path,
+            events_writer=writer,
+            poll_hz=2.0,
+            log_samples=True,
+            state_heartbeat_s=60.0,
+            monotonic_fn=mono_fn,
+            wall_time_fn=wall_fn,
+            sleep_fn=lambda _s: None,
+        )
+
+        real_atomic_write = wml.atomic_write_json
+        with mock.patch.object(wml, "atomic_write_json", wraps=real_atomic_write) as mock_write:
+            # 1. Symlink fault across sample + state_transition + sample records
+            daemon.run(max_samples=3)
+            self.assertEqual(daemon.samples_total, 3)
+            with open(victim_path, "r", encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), "UNTOUCHED\n")
+            with open(state_path, "r", encoding="utf-8") as fh:
+                persisted = json.load(fh)
+            self.assertEqual(persisted["event_log"]["status"], wml.EVENT_LOG_DEGRADED)
+            self.assertEqual(persisted["event_log"]["reason"], "EVENT_LOG_UNSAFE_SYMLINK")
+            self.assertEqual(persisted["event_log"]["errno"], errno.ELOOP)
+            self.assertEqual(persisted["event_log"]["dropped_count"], 3)
+            self.assertEqual(persisted["event_log"]["path"], events_path)
+
+            # 2. Remove symlink -> next step() recovers to OK and forces state write within heartbeat
+            os.unlink(events_path)
+            writes_before_recover = mock_write.call_count
+            doc_rec = daemon.step()
+            self.assertEqual(mock_write.call_count, writes_before_recover + 1)
+            self.assertEqual(doc_rec["event_log"]["status"], wml.EVENT_LOG_OK)
+            self.assertEqual(doc_rec["event_log"]["reason"], wml.EVENT_LOG_OK)
+            self.assertIsNone(doc_rec["event_log"]["errno"])
+            self.assertEqual(doc_rec["event_log"]["dropped_count"], 3)
+            with open(state_path, "r", encoding="utf-8") as fh:
+                persisted_rec = json.load(fh)
+            self.assertEqual(persisted_rec["event_log"], doc_rec["event_log"])
+            with open(events_path, "r", encoding="utf-8") as fh:
+                self.assertEqual(len(fh.readlines()), 1)
+
+            # 3. Simulated ENOSPC -> forces state write on OK->DEGRADED and survives run()
+            writes_before_enospc = mock_write.call_count
+            with mock.patch.object(
+                daemon.events_writer,
+                "append",
+                side_effect=OSError(errno.ENOSPC, "No space left on device"),
+            ):
+                doc_enospc = daemon.step()
+                self.assertEqual(mock_write.call_count, writes_before_enospc + 1)
+                self.assertEqual(doc_enospc["event_log"]["status"], wml.EVENT_LOG_DEGRADED)
+                self.assertEqual(
+                    doc_enospc["event_log"]["reason"],
+                    f"EVENT_LOG_IO_ERROR:{errno.ENOSPC}",
+                )
+                self.assertEqual(doc_enospc["event_log"]["errno"], errno.ENOSPC)
+                self.assertEqual(doc_enospc["event_log"]["dropped_count"], 4)
+
+                daemon.run(max_samples=7)
+            with open(state_path, "r", encoding="utf-8") as fh:
+                persisted_enospc = json.load(fh)
+            self.assertEqual(persisted_enospc["event_log"]["status"], wml.EVENT_LOG_DEGRADED)
+            self.assertEqual(
+                persisted_enospc["event_log"]["reason"],
+                f"EVENT_LOG_IO_ERROR:{errno.ENOSPC}",
+            )
+            self.assertEqual(persisted_enospc["event_log"]["errno"], errno.ENOSPC)
+            self.assertEqual(persisted_enospc["event_log"]["dropped_count"], 6)
+
+            # 4. Reason change while DEGRADED (ENOSPC -> ELOOP) forces state write within heartbeat
+            os.unlink(events_path)
+            os.symlink(victim_path, events_path)
+            writes_before_reason_change = mock_write.call_count
+            doc_eloop = daemon.step()
+            self.assertEqual(mock_write.call_count, writes_before_reason_change + 1)
+            self.assertEqual(doc_eloop["event_log"]["status"], wml.EVENT_LOG_DEGRADED)
+            self.assertEqual(doc_eloop["event_log"]["reason"], "EVENT_LOG_UNSAFE_SYMLINK")
+            self.assertEqual(doc_eloop["event_log"]["errno"], errno.ELOOP)
+            self.assertEqual(doc_eloop["event_log"]["dropped_count"], 7)
+
+            # 5. Fault clears -> recovers to OK while preserving cumulative dropped_count=7
+            os.unlink(events_path)
+            writes_before_final = mock_write.call_count
+            doc_final = daemon.step()
+            self.assertEqual(mock_write.call_count, writes_before_final + 1)
+            self.assertEqual(doc_final["event_log"]["status"], wml.EVENT_LOG_OK)
+            self.assertEqual(doc_final["event_log"]["reason"], wml.EVENT_LOG_OK)
+            self.assertIsNone(doc_final["event_log"]["errno"])
+            self.assertEqual(doc_final["event_log"]["dropped_count"], 7)
+            with open(events_path, "r", encoding="utf-8") as fh:
+                self.assertEqual(len(fh.readlines()), 1)
+            with open(victim_path, "r", encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), "UNTOUCHED\n")
 
 
 if __name__ == "__main__":
