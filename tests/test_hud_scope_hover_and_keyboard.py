@@ -1748,6 +1748,7 @@ class TestHudScopeHoverAndKeyboardBrowser(unittest.TestCase):
                     window.HUD_HOVER = null;
                     window.HUD_PINNED_LOCK = null;
                     window.HUD_OVERFLOW_CURSOR = -1;
+                    window.HUD_LAST_TS = 0;
                     window.HISTS = {};
                     window.M = {
                         ts: nowSec,
@@ -2014,6 +2015,7 @@ class TestHudScopeHoverAndKeyboardBrowser(unittest.TestCase):
                     window.HUD_HOVER = null;
                     window.HUD_PINNED_LOCK = null;
                     window.HUD_OVERFLOW_CURSOR = -1;
+                    window.HUD_LAST_TS = 0;
                     window.HISTS = {};
                     window.M = {
                         ts: nowSec,
