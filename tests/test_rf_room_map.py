@@ -1877,7 +1877,10 @@ class TestOptionalAdaptersAndZeroMockIsolation(unittest.TestCase):
         conn.executemany("INSERT INTO bss_phy VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)", recent_rows)
         conn.commit()
 
-        plan_rows = conn.execute("EXPLAIN QUERY PLAN " + rrm._PHY_DB_RECENT_QUERY, (now - 60.0,)).fetchall()
+        plan_rows = conn.execute(
+            "EXPLAIN QUERY PLAN " + rrm._PHY_DB_RECENT_QUERY,
+            (now - 60.0, now + rrm.DEFAULT_MAX_FUTURE_SKEW_S),
+        ).fetchall()
         plan_text = " ".join(str(row[-1]) for row in plan_rows)
         conn.close()
 
@@ -4474,6 +4477,477 @@ class TestOrderingBaselineValidationAndStrictJson(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     writer.append({"weighted_score": bad_float})
                 self.assertFalse(os.path.exists(jsonl_path))
+
+
+class TestTimestampFinitenessAndFutureSkew(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.mkdtemp(prefix="rf_room_map_ts_bounds_")
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def test_parse_ts_epoch_rejects_non_finite_numeric_string_and_overflow_inputs(self) -> None:
+        invalid_values = [
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            "nan",
+            "inf",
+            "-inf",
+            "+inf",
+            "NaN",
+            "Infinity",
+            "-Infinity",
+            "1e9999",
+            "-1e9999",
+            10**400,
+            True,
+            False,
+            "",
+            "   ",
+            "not-a-timestamp",
+        ]
+        for raw in invalid_values:
+            with self.subTest(raw=raw):
+                self.assertIsNone(rrm.parse_ts_epoch({"ts": raw}))
+                self.assertIsNone(rrm.parse_ts_epoch({"ts_epoch": raw}))
+
+        # Falls back to next valid key when earlier key is non-finite
+        self.assertAlmostEqual(
+            rrm.parse_ts_epoch({"ts_epoch": "nan", "ts": 1_750_000_123.5}),
+            1_750_000_123.5,
+        )
+        self.assertAlmostEqual(
+            rrm.parse_ts_epoch({"ts_epoch": "Infinity", "ts": "2025-06-15T12:00:00Z"}),
+            1_749_988_800.0,
+        )
+        self.assertAlmostEqual(
+            rrm.parse_ts_epoch({"ts": "1750000123.25"}),
+            1_750_000_123.25,
+        )
+
+    def test_read_jsonl_window_skips_future_records_without_hit_older_and_reads_backup(self) -> None:
+        now = 1_750_030_000.0
+        cutoff = now - 30.0
+        max_ts = now + rrm.DEFAULT_MAX_FUTURE_SKEW_S
+
+        jsonl_path = os.path.join(self.tmpdir, "window.jsonl")
+        backup_path = f"{jsonl_path}.1"
+
+        # Backup contains a valid live record and an older stale record
+        with open(backup_path, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({"ts": now - 45.0, "seq": "stale"}) + "\n")
+            fh.write(json.dumps({"ts": now - 10.0, "seq": "backup_live"}) + "\n")
+
+        # Active file has valid live record followed by future-skewed and non-finite rows
+        with open(jsonl_path, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({"ts": now - 2.0, "seq": "active_live"}) + "\n")
+            fh.write(json.dumps({"ts": "nan", "seq": "nan_row"}) + "\n")
+            fh.write(json.dumps({"ts": "Infinity", "seq": "inf_row"}) + "\n")
+            fh.write(json.dumps({"ts": now + 3600.0, "seq": "future_row"}) + "\n")
+
+        stats: dict = {}
+        rows = rrm._read_jsonl_window(
+            jsonl_path,
+            cutoff=cutoff,
+            max_ts=max_ts,
+            ts_keys=("ts",),
+            stats=stats,
+        )
+        self.assertEqual([r["seq"] for r in rows], ["backup_live", "active_live"])
+        self.assertTrue(stats["hit_older"])
+
+        # Active file with ONLY future records must not set hit_older so backup is still read
+        only_future_path = os.path.join(self.tmpdir, "future_only.jsonl")
+        with open(f"{only_future_path}.1", "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({"ts": now - 5.0, "seq": "from_backup"}) + "\n")
+        with open(only_future_path, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({"ts": now + 120.0, "seq": "too_future"}) + "\n")
+
+        stats2: dict = {}
+        rows2 = rrm._read_jsonl_window(
+            only_future_path,
+            cutoff=cutoff,
+            max_ts=max_ts,
+            ts_keys=("ts",),
+            stats=stats2,
+        )
+        self.assertEqual([r["seq"] for r in rows2], ["from_backup"])
+        self.assertFalse(stats2["hit_older"])
+
+    def test_read_wifi_motion_observations_excludes_non_finite_and_future_records(self) -> None:
+        now = 1_750_030_100.0
+        events_path = os.path.join(self.tmpdir, "motion_events.jsonl")
+        state_path = os.path.join(self.tmpdir, "motion_state.json")
+
+        # Only non-finite and future-skewed rows -> fail closed (empty)
+        with open(events_path, "w", encoding="utf-8") as fh:
+            fh.write(
+                json.dumps(
+                    {
+                        "ts_epoch": "nan",
+                        "state": "MOTION",
+                        "bssid_vectors": [{"bssid": "aa:00:00:00:00:01", "freq_mhz": 5180, "rssi_dbm": -55.0}],
+                    }
+                )
+                + "\n"
+            )
+            fh.write(
+                json.dumps(
+                    {
+                        "ts_epoch": now + 600.0,
+                        "state": "MOTION",
+                        "bssid_vectors": [{"bssid": "aa:00:00:00:00:01", "freq_mhz": 5180, "rssi_dbm": -55.0}],
+                    }
+                )
+                + "\n"
+            )
+        runtime.write_json_atomic(
+            state_path,
+            {
+                "ts_epoch": now + 300.0,
+                "state": "MOTION",
+                "bssid_vectors": [{"bssid": "aa:00:00:00:00:01", "freq_mhz": 5180, "rssi_dbm": -55.0}],
+                "recent_observations": [
+                    {
+                        "ts_epoch": "inf",
+                        "state": "MOTION",
+                        "bssid_vectors": [{"bssid": "aa:00:00:00:00:01", "freq_mhz": 5180, "rssi_dbm": -55.0}],
+                    }
+                ],
+            },
+        )
+        obs_bad, reason_bad = rrm.read_wifi_motion_observations(
+            events_path=events_path,
+            state_path=state_path,
+            window_s=30.0,
+            now=now,
+        )
+        self.assertEqual(obs_bad, [])
+        self.assertNotEqual(reason_bad, "OK")
+
+        # Mixed valid live record + future-skewed record retains live record
+        with open(events_path, "w", encoding="utf-8") as fh:
+            fh.write(
+                json.dumps(
+                    {
+                        "ts_epoch": now - 2.0,
+                        "state": "MOTION",
+                        "bssid_vectors": [{"bssid": "aa:00:00:00:00:01", "freq_mhz": 5180, "rssi_dbm": -55.0}],
+                    }
+                )
+                + "\n"
+            )
+            fh.write(
+                json.dumps(
+                    {
+                        "ts_epoch": now + 20.0,
+                        "state": "MOTION",
+                        "bssid_vectors": [{"bssid": "aa:00:00:00:00:99", "freq_mhz": 5180, "rssi_dbm": -40.0}],
+                    }
+                )
+                + "\n"
+            )
+        obs_mixed, reason_mixed = rrm.read_wifi_motion_observations(
+            events_path=events_path,
+            state_path=None,
+            window_s=30.0,
+            now=now,
+            max_future_skew_s=5.0,
+        )
+        self.assertEqual(reason_mixed, "OK")
+        self.assertEqual(len(obs_mixed), 1)
+        self.assertEqual(obs_mixed[0]["bssid_vectors"][0]["bssid"], "aa:00:00:00:00:01")
+
+        # Custom max_future_skew_s allows slight clock jitter within configured bound
+        obs_relaxed, reason_relaxed = rrm.read_wifi_motion_observations(
+            events_path=events_path,
+            state_path=None,
+            window_s=30.0,
+            now=now,
+            max_future_skew_s=25.0,
+        )
+        self.assertEqual(reason_relaxed, "OK")
+        self.assertEqual(len(obs_relaxed), 2)
+
+    def test_read_wifi_phy_metadata_excludes_future_and_non_finite_without_shadowing(self) -> None:
+        now = 1_750_030_200.0
+        phy_db = os.path.join(self.tmpdir, "phy_future.db")
+        conn = wpp.init_lab_db(phy_db)
+        # Valid live row + future-skewed row for the SAME BSSID
+        conn.execute(
+            "INSERT INTO bss_phy VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (now - 5.0, "aa:00:00:00:00:01", "LiveSSID", 5180, -52, -92, 40, 1, 100, "80 MHz", None, 1, 0, "[]"),
+        )
+        conn.execute(
+            "INSERT INTO bss_phy VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (now + 3600.0, "aa:00:00:00:00:01", "FutureShadowSSID", 2437, -80, -92, 12, 1, 100, "20 MHz", None, 0, 0, "[]"),
+        )
+        # Future-only BSSID and non-finite string ts row
+        conn.execute(
+            "INSERT INTO bss_phy VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (now + 3600.0, "aa:00:00:00:00:02", "FutureOnlySSID", 5240, -60, -92, 32, 1, 100, "40 MHz", None, 0, 0, "[]"),
+        )
+        conn.execute(
+            "INSERT INTO bss_phy VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            ("inf", "aa:00:00:00:00:03", "InfSSID", 5240, -60, -92, 32, 1, 100, "40 MHz", None, 0, 0, "[]"),
+        )
+        conn.commit()
+        conn.close()
+
+        phy_jsonl = os.path.join(self.tmpdir, "phy_future.jsonl")
+        with open(phy_jsonl, "w", encoding="utf-8") as fh:
+            fh.write(
+                json.dumps(
+                    {
+                        "ts": "NaN",
+                        "bss": [{"bssid": "aa:00:00:00:00:04", "ssid": "NanJsonl", "freq": 5180, "width": "80 MHz"}],
+                    }
+                )
+                + "\n"
+            )
+            fh.write(
+                json.dumps(
+                    {
+                        "ts": now + 120.0,
+                        "bss": [{"bssid": "aa:00:00:00:00:01", "ssid": "FutureJsonl", "freq": 2437, "width": "20 MHz"}],
+                    }
+                )
+                + "\n"
+            )
+
+        meta, status = rrm.read_wifi_phy_metadata(
+            db_path=phy_db,
+            jsonl_path=phy_jsonl,
+            now=now,
+            max_age_s=60.0,
+        )
+        self.assertEqual(status, "LIVE")
+        self.assertEqual(set(meta.keys()), {"aa:00:00:00:00:01"})
+        self.assertEqual(meta["aa:00:00:00:00:01"]["ssid"], "LiveSSID")
+        self.assertEqual(meta["aa:00:00:00:00:01"]["channel_width"], "80 MHz")
+        self.assertAlmostEqual(meta["aa:00:00:00:00:01"]["ts"], now - 5.0)
+
+        # DB with only future rows fails closed to STANDBY_PHY_EMPTY
+        future_only_db = os.path.join(self.tmpdir, "phy_future_only.db")
+        conn2 = wpp.init_lab_db(future_only_db)
+        conn2.execute(
+            "INSERT INTO bss_phy VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (now + 100.0, "aa:00:00:00:00:09", "FutureOnly", 5180, -52, -92, 40, 1, 100, "80 MHz", None, 1, 0, "[]"),
+        )
+        conn2.commit()
+        conn2.close()
+        empty_meta, empty_status = rrm.read_wifi_phy_metadata(
+            db_path=future_only_db,
+            jsonl_path=None,
+            now=now,
+        )
+        self.assertEqual((empty_meta, empty_status), ({}, "STANDBY_PHY_EMPTY"))
+
+    def test_lte_and_rtl_adapters_fail_closed_on_non_finite_and_future_timestamps(self) -> None:
+        now = 1_750_030_300.0
+
+        # LTE adapter: future/non-finite JSONL rows -> STANDBY with confidence_boost=0.0
+        lte_dir = os.path.join(self.tmpdir, "lte_phy")
+        os.makedirs(lte_dir, exist_ok=True)
+        lte_log = os.path.join(lte_dir, "phy_20250615.jsonl")
+        with open(lte_log, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({"type": "phy_0xb112", "rx_ts": "nan", "rssi_ant0_dbm": -70.0}) + "\n")
+            fh.write(json.dumps({"type": "phy_0xb112", "rx_ts": "Infinity", "rssi_ant0_dbm": -90.0}) + "\n")
+            fh.write(json.dumps({"type": "phy_0xb112", "rx_ts": now + 3600.0, "rssi_ant0_dbm": -65.0}) + "\n")
+            fh.write(json.dumps({"type": "phy_0xb112", "rx_ts": now + 3605.0, "rssi_ant0_dbm": -95.0}) + "\n")
+
+        lte_res = rrm.read_lte_phy_adapter(lte_dir=lte_dir, state_file=None, now=now)
+        self.assertEqual(lte_res["status"], "STANDBY")
+        self.assertEqual(lte_res["confidence_boost"], 0.0)
+
+        # LTE state file with future or non-finite ts fails closed even if JSONL has valid rows
+        with open(lte_log, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({"type": "phy_0xb112", "rx_ts": now - 4.0, "rssi_ant0_dbm": -70.0}) + "\n")
+            fh.write(json.dumps({"type": "phy_0xb112", "rx_ts": now - 2.0, "rssi_ant0_dbm": -82.0}) + "\n")
+        lte_state = os.path.join(self.tmpdir, "lte_state.json")
+        for bad_ts in (now + 3600.0, "nan", "inf"):
+            runtime.write_json_atomic(lte_state, {"status": "LIVE", "ts": bad_ts})
+            lte_state_res = rrm.read_lte_phy_adapter(lte_dir=lte_dir, state_file=lte_state, now=now)
+            self.assertEqual(lte_state_res["status"], "STANDBY")
+            self.assertEqual(lte_state_res["reason"], "LTE_PHY_TAP_STATE_STALE")
+            self.assertEqual(lte_state_res["confidence_boost"], 0.0)
+
+        # RTL-SDR adapter: future/non-finite capture rows -> STANDBY with confidence_boost=0.0
+        rtl_dir = os.path.join(self.tmpdir, "rtl_sdr")
+        os.makedirs(rtl_dir, exist_ok=True)
+        rtl_log = os.path.join(rtl_dir, "capture_ism433_20250615T120000Z.jsonl")
+        with open(rtl_log, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({"ts_epoch": "nan", "model": "Acurite", "id": 1, "rssi": -10.0}) + "\n")
+            fh.write(json.dumps({"ts_epoch": "inf", "model": "Acurite", "id": 1, "rssi": -30.0}) + "\n")
+            fh.write(json.dumps({"ts_epoch": now + 3600.0, "model": "Acurite", "id": 1, "rssi": -10.0}) + "\n")
+            fh.write(json.dumps({"ts_epoch": now + 3605.0, "model": "Acurite", "id": 1, "rssi": -30.0}) + "\n")
+
+        rtl_res = rrm.read_rtl_sdr_adapter(rtl_dir=rtl_dir, now=now)
+        self.assertEqual(rtl_res["status"], "STANDBY")
+        self.assertEqual(rtl_res["confidence_boost"], 0.0)
+
+        # RTL-SDR status.json with future or non-finite ts fails closed even if capture has valid rows
+        with open(rtl_log, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({"ts_epoch": now - 4.0, "model": "Acurite", "id": 1, "rssi": -10.0}) + "\n")
+            fh.write(json.dumps({"ts_epoch": now - 2.0, "model": "Acurite", "id": 1, "rssi": -25.0}) + "\n")
+        rtl_status_path = os.path.join(rtl_dir, "status.json")
+        for bad_ts in (now + 3600.0, "NaN", "-inf"):
+            runtime.write_json_atomic(rtl_status_path, {"state": "CAPTURING", "mode": "ism433", "ts": bad_ts})
+            rtl_state_res = rrm.read_rtl_sdr_adapter(rtl_dir=rtl_dir, now=now)
+            self.assertEqual(rtl_state_res["status"], "STANDBY")
+            self.assertEqual(rtl_state_res["reason"], "RTL_SDR_STATUS_STALE")
+            self.assertEqual(rtl_state_res["confidence_boost"], 0.0)
+
+    def test_sensor_orientation_adapter_ignores_future_and_non_finite_without_pinning(self) -> None:
+        now = 1_750_030_400.0
+        sensor_state = os.path.join(self.tmpdir, "sensor_state.json")
+        sensor_jsonl = os.path.join(self.tmpdir, "sensor_fusion.jsonl")
+
+        # Poisoned future state_json (pitch=0) must NOT pin orientation against live tilted JSONL (pitch=25)
+        runtime.write_json_atomic(
+            sensor_state,
+            {
+                "ts": now + 3600.0,
+                "orientation": {"pitch_deg": 0.0, "roll_deg": 0.0, "heading_deg": 90.0, "gravity_mps2": 9.81},
+            },
+        )
+        with open(sensor_jsonl, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({"ts": "inf", "pitch_deg": 0.0, "roll_deg": 0.0, "heading_deg": 90.0}) + "\n")
+            fh.write(json.dumps({"ts": now + 600.0, "pitch_deg": 0.0, "roll_deg": 0.0, "heading_deg": 90.0}) + "\n")
+            fh.write(json.dumps({"ts": now - 2.0, "pitch_deg": 25.0, "roll_deg": 1.0, "heading_deg": 90.0}) + "\n")
+
+        res = rrm.read_sensor_orientation_adapter(
+            state_file=sensor_state,
+            jsonl_file=sensor_jsonl,
+            baseline_orientation={"pitch_deg": 0.0, "roll_deg": 0.0, "heading_deg": 90.0},
+            now=now,
+        )
+        self.assertEqual(res["status"], "LIVE")
+        self.assertFalse(res["stationary"])
+        self.assertEqual(res["reason"], "DEVICE_ORIENTATION_SHIFTED")
+        self.assertAlmostEqual(res["orientation"]["pitch_deg"], 25.0)
+        self.assertGreaterEqual(res["tilt_delta_deg"], 25.0)
+
+        # Only future/non-finite rows -> STANDBY with confidence_boost=0.0
+        with open(sensor_jsonl, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({"ts": "nan", "pitch_deg": 0.0, "roll_deg": 0.0}) + "\n")
+            fh.write(json.dumps({"ts": now + 600.0, "pitch_deg": 0.0, "roll_deg": 0.0}) + "\n")
+        standby = rrm.read_sensor_orientation_adapter(
+            state_file=sensor_state,
+            jsonl_file=sensor_jsonl,
+            now=now,
+        )
+        self.assertEqual(standby["status"], "STANDBY")
+        self.assertEqual(standby["confidence_boost"], 0.0)
+
+    def test_compute_perturbation_vectors_and_infer_prevent_bssid_eviction_from_future_frames(self) -> None:
+        now = 1_750_030_500.0
+        observations = [
+            _make_obs(
+                now - 2.0,
+                [
+                    {"bssid": "aa:00:00:00:00:01", "freq_mhz": 5180, "rssi_dbm": -62.0, "short_var": 4.0, "z_score": 3.5},
+                    {"bssid": "aa:00:00:00:00:02", "freq_mhz": 2437, "rssi_dbm": -58.0, "short_var": 0.1, "z_score": 0.1},
+                ],
+            ),
+            # Poisoned non-finite frame
+            {
+                "ts": "nan",
+                "state": "MOTION",
+                "bssid_vectors": [
+                    {"bssid": "aa:00:00:00:00:98", "freq_mhz": 5180, "rssi_dbm": -45.0, "short_var": 8.0, "z_score": 5.0},
+                ],
+            },
+            # Future-skewed frame that previously advanced latest_live_ts and evicted real live BSSIDs
+            _make_obs(
+                now + 3600.0,
+                [
+                    {"bssid": "aa:00:00:00:00:99", "freq_mhz": 5180, "rssi_dbm": -45.0, "short_var": 8.0, "z_score": 5.0},
+                ],
+            ),
+        ]
+
+        vecs = rrm.compute_perturbation_vectors(observations, now=now)
+        bssids = {v["bssid"] for v in vecs}
+        self.assertEqual(bssids, {"aa:00:00:00:00:01", "aa:00:00:00:00:02"})
+
+        # End-to-end infer_room_occupancy passes now=ts_now so real BSSIDs are retained
+        snap = rrm.infer_room_occupancy(observations, now=now)
+        self.assertEqual(snap["status"], "LIVE")
+        self.assertEqual({v["bssid"] for v in snap["perturbation_vectors"]}, {"aa:00:00:00:00:01", "aa:00:00:00:00:02"})
+
+        # Only future/non-finite frames -> STANDBY
+        poisoned_only = observations[1:]
+        snap_standby = rrm.infer_room_occupancy(poisoned_only, now=now)
+        self.assertEqual(snap_standby["status"], "STANDBY")
+        self.assertEqual(snap_standby["occupancy_zone"], rrm.ZONE_STANDBY)
+        self.assertEqual(snap_standby["bssid_count"], 0)
+
+    def test_daemon_and_cli_max_future_skew_s_propagation(self) -> None:
+        parser = rrm.build_arg_parser()
+        default_args = parser.parse_args([])
+        self.assertAlmostEqual(default_args.max_future_skew_s, rrm.DEFAULT_MAX_FUTURE_SKEW_S)
+        custom_args = parser.parse_args(["--max-future-skew-s", "12.5"])
+        self.assertAlmostEqual(custom_args.max_future_skew_s, 12.5)
+
+        now = 1_750_030_600.0
+        motion_events = os.path.join(self.tmpdir, "motion_events.jsonl")
+        with open(motion_events, "w", encoding="utf-8") as fh:
+            # 10s in the future: rejected by default (5.0s), accepted with max_future_skew_s=15.0
+            fh.write(
+                json.dumps(
+                    {
+                        "ts_epoch": now + 10.0,
+                        "state": "MOTION",
+                        "bssid_vectors": [
+                            {"bssid": "aa:00:00:00:00:01", "freq_mhz": 5180, "rssi_dbm": -62.0, "short_var": 4.0, "z_score": 3.5},
+                        ],
+                    }
+                )
+                + "\n"
+            )
+
+        daemon_strict = rrm.RfRoomMapDaemon(
+            motion_events_path=motion_events,
+            motion_state_path=os.path.join(self.tmpdir, "no_state.json"),
+            phy_db_path=os.path.join(self.tmpdir, "no_phy.db"),
+            phy_jsonl_path=os.path.join(self.tmpdir, "no_phy.jsonl"),
+            lte_dir=os.path.join(self.tmpdir, "no_lte"),
+            lte_state_path=os.path.join(self.tmpdir, "no_lte.json"),
+            rtl_dir=os.path.join(self.tmpdir, "no_rtl"),
+            sensor_state_path=os.path.join(self.tmpdir, "no_sensor.json"),
+            sensor_jsonl_path=os.path.join(self.tmpdir, "no_sensor.jsonl"),
+            baseline_path=os.path.join(self.tmpdir, "baseline.json"),
+            state_path=os.path.join(self.tmpdir, "state_strict.json"),
+            events_writer=runtime.RotatingJsonlWriter(os.path.join(self.tmpdir, "events_strict.jsonl")),
+            wall_time_fn=lambda: now,
+            sleep_fn=lambda _s: None,
+        )
+        snap_strict = daemon_strict.step()
+        self.assertEqual(snap_strict["status"], "STANDBY")
+        self.assertEqual(snap_strict["bssid_count"], 0)
+
+        daemon_relaxed = rrm.RfRoomMapDaemon(
+            motion_events_path=motion_events,
+            motion_state_path=os.path.join(self.tmpdir, "no_state.json"),
+            phy_db_path=os.path.join(self.tmpdir, "no_phy.db"),
+            phy_jsonl_path=os.path.join(self.tmpdir, "no_phy.jsonl"),
+            lte_dir=os.path.join(self.tmpdir, "no_lte"),
+            lte_state_path=os.path.join(self.tmpdir, "no_lte.json"),
+            rtl_dir=os.path.join(self.tmpdir, "no_rtl"),
+            sensor_state_path=os.path.join(self.tmpdir, "no_sensor.json"),
+            sensor_jsonl_path=os.path.join(self.tmpdir, "no_sensor.jsonl"),
+            baseline_path=os.path.join(self.tmpdir, "baseline.json"),
+            state_path=os.path.join(self.tmpdir, "state_relaxed.json"),
+            events_writer=runtime.RotatingJsonlWriter(os.path.join(self.tmpdir, "events_relaxed.jsonl")),
+            max_future_skew_s=15.0,
+            wall_time_fn=lambda: now,
+            sleep_fn=lambda _s: None,
+        )
+        snap_relaxed = daemon_relaxed.step()
+        self.assertEqual(snap_relaxed["status"], "LIVE")
+        self.assertEqual(snap_relaxed["bssid_count"], 1)
 
 
 if __name__ == "__main__":

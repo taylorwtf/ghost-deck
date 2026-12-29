@@ -111,6 +111,7 @@ DEFAULT_CALIBRATION_MIN_SAMPLES = 3
 DEFAULT_INTERVAL_S = 2.0
 DEFAULT_BSSID_MAX_AGE_S = 6.0
 DEFAULT_MAX_AGE_S = 60.0
+DEFAULT_MAX_FUTURE_SKEW_S = 5.0
 DEFAULT_MIN_VAR_FLOOR = 0.25
 DEFAULT_MIN_STD_FLOOR = 0.5
 DEFAULT_LINK_THRESHOLD = 1.5
@@ -196,7 +197,7 @@ def parse_ts_epoch(
     record: Mapping[str, Any],
     keys: Sequence[str] = ("ts_epoch", "rx_ts", "ts"),
 ) -> Optional[float]:
-    """Extract a POSIX epoch timestamp from numeric or ISO-8601 fields."""
+    """Extract a finite POSIX epoch timestamp from numeric or ISO-8601 fields."""
     for key in keys:
         if key not in record:
             continue
@@ -204,7 +205,10 @@ def parse_ts_epoch(
         if raw is None or isinstance(raw, bool):
             continue
         if isinstance(raw, (int, float)):
-            val = float(raw)
+            try:
+                val = float(raw)
+            except OverflowError:
+                continue
             if math.isfinite(val):
                 return val
             continue
@@ -213,18 +217,46 @@ def parse_ts_epoch(
             if not text:
                 continue
             try:
-                return float(text)
-            except ValueError:
-                pass
+                val = float(text)
+            except (ValueError, OverflowError):
+                val = None
+            if val is not None:
+                if math.isfinite(val):
+                    return val
+                continue
             iso = text[:-1] + "+00:00" if text.endswith("Z") else text
             try:
                 dt = datetime.datetime.fromisoformat(iso)
                 if dt.tzinfo is None:
                     dt = dt.replace(tzinfo=datetime.timezone.utc)
-                return dt.timestamp()
-            except ValueError:
+                val = dt.timestamp()
+                if math.isfinite(val):
+                    return val
+            except (ValueError, OverflowError, OSError):
                 continue
     return None
+
+
+def _max_valid_ts(
+    ref_now: float,
+    max_future_skew_s: float = DEFAULT_MAX_FUTURE_SKEW_S,
+) -> float:
+    """Compute the inclusive upper timestamp bound ``ref_now + max(0, max_future_skew_s)``."""
+    skew = _coerce_float(max_future_skew_s)
+    if skew is None:
+        skew = DEFAULT_MAX_FUTURE_SKEW_S
+    return float(ref_now) + max(0.0, skew)
+
+
+def _is_timestamp_in_window(
+    ts: Optional[float],
+    cutoff: float,
+    max_ts: float,
+) -> bool:
+    """Return True iff ``ts`` is finite and within ``[cutoff, max_ts]``."""
+    if ts is None or not math.isfinite(ts):
+        return False
+    return cutoff <= ts <= max_ts
 
 
 DEFAULT_JSONL_WINDOW_CHUNK_BYTES = 8192
@@ -236,6 +268,7 @@ def _read_single_jsonl_window_rev(
     path: str,
     cutoff: float,
     *,
+    max_ts: Optional[float] = None,
     ts_keys: Sequence[str],
     chunk_size: int,
     max_bytes: int,
@@ -244,8 +277,9 @@ def _read_single_jsonl_window_rev(
 ) -> Tuple[bool, int, int]:
     """Scan one JSONL file backward from EOF until timestamps fall below ``cutoff``.
 
-    Appends matching records in reverse chronological order to ``out_rev`` and
-    returns ``(hit_older, bytes_read, records_added)``.
+    Skips records with timestamps above ``max_ts`` (when provided) without setting
+    ``hit_older``. Appends matching records in reverse chronological order to
+    ``out_rev`` and returns ``(hit_older, bytes_read, records_added)``.
     """
     if max_bytes <= 0 or max_records <= 0 or not path or not os.path.isfile(path):
         return False, 0, 0
@@ -293,6 +327,8 @@ def _read_single_jsonl_window_rev(
                     if ts_val < cutoff:
                         hit_older = True
                         break
+                    if max_ts is not None and ts_val > max_ts:
+                        continue
                     out_rev.append(obj)
                     records_added += 1
                     if records_added >= max_records:
@@ -309,6 +345,7 @@ def _read_jsonl_window(
     path: str,
     cutoff: float,
     *,
+    max_ts: Optional[float] = None,
     ts_keys: Sequence[str] = ("ts", "ts_epoch"),
     chunk_size: int = DEFAULT_JSONL_WINDOW_CHUNK_BYTES,
     max_bytes: int = DEFAULT_JSONL_WINDOW_MAX_BYTES,
@@ -316,7 +353,7 @@ def _read_jsonl_window(
     include_rotated_backup: bool = True,
     stats: Optional[Dict[str, Any]] = None,
 ) -> List[Dict[str, Any]]:
-    """Read all JSONL records with timestamp ``>= cutoff`` by scanning backward from EOF.
+    """Read all JSONL records with timestamp ``>= cutoff`` (and ``<= max_ts``) from EOF.
 
     If ``RotatingJsonlWriter`` rotated ``path`` mid-window and the active file
     does not yet contain a timestamp below ``cutoff``, also inspects ``path.1``
@@ -337,6 +374,7 @@ def _read_jsonl_window(
         hit_older, bytes_read, records_added = _read_single_jsonl_window_rev(
             path,
             cutoff,
+            max_ts=max_ts,
             ts_keys=ts_keys,
             chunk_size=chunk_size,
             max_bytes=max_bytes,
@@ -355,6 +393,7 @@ def _read_jsonl_window(
             b_hit_older, b_bytes_read, b_records_added = _read_single_jsonl_window_rev(
                 backup_path,
                 cutoff,
+                max_ts=max_ts,
                 ts_keys=ts_keys,
                 chunk_size=chunk_size,
                 max_bytes=max_bytes - bytes_read,
@@ -498,6 +537,7 @@ def read_wifi_motion_observations(
     window_s: float = DEFAULT_WINDOW_S,
     now: Optional[float] = None,
     max_records: int = DEFAULT_JSONL_WINDOW_MAX_RECORDS,
+    max_future_skew_s: float = DEFAULT_MAX_FUTURE_SKEW_S,
 ) -> Tuple[List[Dict[str, Any]], str]:
     """Read recent multi-BSSID observations from wifi_motion_lab JSONL/JSON files.
 
@@ -514,6 +554,7 @@ def read_wifi_motion_observations(
 
     ref_now = time.time() if now is None else float(now)
     cutoff = ref_now - max(1.0, float(window_s))
+    max_ts = _max_valid_ts(ref_now, max_future_skew_s)
 
     event_records: List[Dict[str, Any]] = []
     events_hit_older = False
@@ -523,6 +564,7 @@ def read_wifi_motion_observations(
             _read_jsonl_window(
                 events_path,
                 cutoff=cutoff,
+                max_ts=max_ts,
                 ts_keys=("ts_epoch", "ts"),
                 max_records=max_records,
                 stats=window_stats,
@@ -558,7 +600,8 @@ def read_wifi_motion_observations(
     latest_non_live_rec: Optional[Mapping[str, Any]] = None
     for rec in ordered_raw:
         ts = parse_ts_epoch(rec, keys=("ts_epoch", "ts"))
-        if ts is not None and ts >= cutoff:
+        if _is_timestamp_in_window(ts, cutoff, max_ts):
+            assert ts is not None
             has_fresh_raw_record = True
             is_live_rec = is_live_wifi_motion_observation(rec)
             if (
@@ -575,7 +618,7 @@ def read_wifi_motion_observations(
                 latest_non_live_ts = ts
                 latest_non_live_rec = rec
         vecs = _extract_vectors_from_motion_record(rec)
-        if ts is None or not vecs:
+        if ts is None or ts > max_ts or not vecs:
             continue
         ts_key = round(ts, 3)
         existing = parsed_by_ts.get(ts_key)
@@ -602,7 +645,7 @@ def read_wifi_motion_observations(
         return [], "NO_LIVE_WIFI_VECTORS"
 
     parsed.sort(key=lambda item: item["ts"])
-    recent = [obs for obs in parsed if obs["ts"] >= cutoff]
+    recent = [obs for obs in parsed if _is_timestamp_in_window(obs["ts"], cutoff, max_ts)]
     if not recent:
         if newest_fresh_record is not None and not is_live_wifi_motion_observation(newest_fresh_record[1]):
             return [], _wifi_motion_standby_reason(newest_fresh_record[1])
@@ -633,7 +676,7 @@ _PHY_DB_RECENT_QUERY = (
     "SELECT MAX(ts) AS ts, bssid, ssid, freq, rssi, noise, snr, width, "
     "ftm_responder, ftm_initiator "
     "FROM bss_phy "
-    "WHERE ts >= ? "
+    "WHERE ts >= ? AND ts <= ? "
     "GROUP BY bssid"
 )
 
@@ -644,6 +687,7 @@ def read_wifi_phy_metadata(
     *,
     now: Optional[float] = None,
     max_age_s: float = DEFAULT_MAX_AGE_S,
+    max_future_skew_s: float = DEFAULT_MAX_FUTURE_SKEW_S,
 ) -> Tuple[Dict[str, Dict[str, Any]], str]:
     """Read latest per-BSSID PHY metadata from wifi_phy_probe SQLite/JSONL (read-only).
 
@@ -653,20 +697,22 @@ def read_wifi_phy_metadata(
     sources_read = 0
     ref_now = time.time() if now is None else float(now)
     cutoff = ref_now - max(1.0, float(max_age_s))
+    max_ts = _max_valid_ts(ref_now, max_future_skew_s)
 
     if db_path and os.path.isfile(db_path):
         conn: Optional[sqlite3.Connection] = None
         try:
             conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2.0)
             sources_read += 1
-            cur = conn.execute(_PHY_DB_RECENT_QUERY, (cutoff,))
+            cur = conn.execute(_PHY_DB_RECENT_QUERY, (cutoff, max_ts))
             for row in cur:
                 ts_val, bssid, ssid, freq, rssi, noise, snr, width, ftm_r, ftm_i = row
                 if not isinstance(bssid, str) or not bssid.strip():
                     continue
                 ts_float = _coerce_float(ts_val)
-                if ts_float is None or ts_float < cutoff:
+                if not _is_timestamp_in_window(ts_float, cutoff, max_ts):
                     continue
+                assert ts_float is not None
                 key = bssid.strip().lower()
                 prev = meta.get(key)
                 if prev is not None and ts_float < float(prev["ts"]):
@@ -702,6 +748,7 @@ def read_wifi_phy_metadata(
         cycles = _read_jsonl_window(
             jsonl_path,
             cutoff=cutoff,
+            max_ts=max_ts,
             ts_keys=("ts", "ts_epoch"),
             stats=phy_stats,
         )
@@ -709,8 +756,9 @@ def read_wifi_phy_metadata(
             sources_read += 1
         for cycle in cycles:
             ts_val = parse_ts_epoch(cycle, keys=("ts", "ts_epoch"))
-            if ts_val is None or ts_val < cutoff:
+            if not _is_timestamp_in_window(ts_val, cutoff, max_ts):
                 continue
+            assert ts_val is not None
             bss_list = cycle.get("bss")
             if not isinstance(bss_list, list):
                 continue
@@ -762,6 +810,7 @@ def read_lte_phy_adapter(
     now: Optional[float] = None,
     max_age_s: float = DEFAULT_MAX_AGE_S,
     var_threshold: float = DEFAULT_LTE_VAR_THRESHOLD,
+    max_future_skew_s: float = DEFAULT_MAX_FUTURE_SKEW_S,
 ) -> Dict[str, Any]:
     """Read-only adapter for ``deck/lab/lte_phy_tap.py`` 0xB112 RSSI logs.
 
@@ -769,6 +818,7 @@ def read_lte_phy_adapter(
     """
     ref_now = time.time() if now is None else float(now)
     cutoff = ref_now - max(1.0, float(max_age_s))
+    max_ts = _max_valid_ts(ref_now, max_future_skew_s)
 
     state_obj = load_json_opt(state_file) if state_file else None
     if state_obj is not None:
@@ -789,7 +839,10 @@ def read_lte_phy_adapter(
                 "confidence_boost": 0.0,
             }
         state_ts = parse_ts_epoch(state_obj, keys=("ts", "ts_epoch"))
-        if state_ts is not None and state_ts < cutoff:
+        has_state_ts = any(k in state_obj and state_obj.get(k) is not None for k in ("ts", "ts_epoch"))
+        if (has_state_ts and state_ts is None) or (
+            state_ts is not None and not _is_timestamp_in_window(state_ts, cutoff, max_ts)
+        ):
             return {
                 "adapter": "lte_phy_tap",
                 "status": "STANDBY",
@@ -839,12 +892,13 @@ def read_lte_phy_adapter(
         for rec in _read_jsonl_window(
             path,
             cutoff=cutoff,
+            max_ts=max_ts,
             ts_keys=("rx_ts", "ts_epoch", "ts"),
         ):
             if rec.get("type") != "phy_0xb112" and rec.get("log_code") != "0xB112":
                 continue
             ts = parse_ts_epoch(rec, keys=("rx_ts", "ts_epoch", "ts"))
-            if ts is None or ts < cutoff:
+            if not _is_timestamp_in_window(ts, cutoff, max_ts):
                 continue
             rssi = _coerce_float(rec.get("rssi_ant0_dbm"))
             if rssi is not None and -140.0 <= rssi <= -20.0:
@@ -951,6 +1005,7 @@ def read_rtl_sdr_adapter(
     now: Optional[float] = None,
     max_age_s: float = DEFAULT_MAX_AGE_S,
     var_threshold: float = DEFAULT_RTL_VAR_THRESHOLD,
+    max_future_skew_s: float = DEFAULT_MAX_FUTURE_SKEW_S,
 ) -> Dict[str, Any]:
     """Read-only adapter for ``deck/lab/rtl_sdr`` capture JSONL logs.
 
@@ -961,6 +1016,7 @@ def read_rtl_sdr_adapter(
     """
     ref_now = time.time() if now is None else float(now)
     cutoff = ref_now - max(1.0, float(max_age_s))
+    max_ts = _max_valid_ts(ref_now, max_future_skew_s)
 
     if not rtl_dir or not os.path.isdir(rtl_dir):
         return {
@@ -995,7 +1051,10 @@ def read_rtl_sdr_adapter(
                 "eligible_transmitter_count": 0,
             }
         status_ts = parse_ts_epoch(status_obj, keys=("ts", "ts_epoch"))
-        if status_ts is not None and status_ts < cutoff:
+        has_status_ts = any(k in status_obj and status_obj.get(k) is not None for k in ("ts", "ts_epoch"))
+        if (has_status_ts and status_ts is None) or (
+            status_ts is not None and not _is_timestamp_in_window(status_ts, cutoff, max_ts)
+        ):
             return {
                 "adapter": "rtl_sdr",
                 "status": "STANDBY",
@@ -1072,10 +1131,11 @@ def read_rtl_sdr_adapter(
         for rec in _read_jsonl_window(
             path,
             cutoff=cutoff,
+            max_ts=max_ts,
             ts_keys=("ts_epoch", "ts"),
         ):
             ts = parse_ts_epoch(rec, keys=("ts_epoch", "ts"))
-            if ts is None or ts < cutoff:
+            if not _is_timestamp_in_window(ts, cutoff, max_ts):
                 continue
             frame_count += 1
             tx_key = _rtl_transmitter_key(rec)
@@ -1178,6 +1238,7 @@ def read_sensor_orientation_adapter(
     now: Optional[float] = None,
     max_age_s: float = DEFAULT_MAX_AGE_S,
     max_tilt_delta_deg: float = DEFAULT_MAX_TILT_DELTA_DEG,
+    max_future_skew_s: float = DEFAULT_MAX_FUTURE_SKEW_S,
 ) -> Dict[str, Any]:
     """Read-only adapter for ``deck/lab/sensor_probe`` stationary orientation.
 
@@ -1187,6 +1248,7 @@ def read_sensor_orientation_adapter(
     """
     ref_now = time.time() if now is None else float(now)
     cutoff = ref_now - max(1.0, float(max_age_s))
+    max_ts = _max_valid_ts(ref_now, max_future_skew_s)
 
     pitch: Optional[float] = None
     roll: Optional[float] = None
@@ -1202,7 +1264,7 @@ def read_sensor_orientation_adapter(
     if state_obj is not None:
         ts_val = parse_ts_epoch(state_obj, keys=("ts", "ts_epoch"))
         orient = state_obj.get("orientation")
-        if ts_val is not None and ts_val >= cutoff and isinstance(orient, Mapping):
+        if _is_timestamp_in_window(ts_val, cutoff, max_ts) and isinstance(orient, Mapping):
             pitch = _coerce_float(orient.get("pitch_deg"))
             roll = _coerce_float(orient.get("roll_deg"))
             heading = _coerce_float(orient.get("heading_deg"))
@@ -1219,10 +1281,16 @@ def read_sensor_orientation_adapter(
         jsonl_file and (os.path.isfile(jsonl_file) or os.path.isfile(f"{jsonl_file}.1"))
     )
     if has_jsonl and jsonl_file:
-        for rec in _read_jsonl_window(jsonl_file, cutoff=cutoff, ts_keys=("ts", "ts_epoch")):
+        for rec in _read_jsonl_window(
+            jsonl_file,
+            cutoff=cutoff,
+            max_ts=max_ts,
+            ts_keys=("ts", "ts_epoch"),
+        ):
             ts_val = parse_ts_epoch(rec, keys=("ts", "ts_epoch"))
-            if ts_val is None or ts_val < cutoff:
+            if not _is_timestamp_in_window(ts_val, cutoff, max_ts):
                 continue
+            assert ts_val is not None
             p_val = _coerce_float(rec.get("pitch_deg"))
             r_val = _coerce_float(rec.get("roll_deg"))
             h_val = _coerce_float(rec.get("heading_deg"))
@@ -1479,10 +1547,15 @@ def compute_perturbation_vectors(
     min_std_floor: float = DEFAULT_MIN_STD_FLOOR,
     link_threshold: float = DEFAULT_LINK_THRESHOLD,
     max_bssid_age_s: float = DEFAULT_BSSID_MAX_AGE_S,
+    now: Optional[float] = None,
+    max_future_skew_s: float = DEFAULT_MAX_FUTURE_SKEW_S,
 ) -> List[Dict[str, Any]]:
     """Compute normalized band- and width-weighted perturbation vectors per BSSID."""
     if not observations:
         return []
+
+    ref_now = time.time() if now is None else float(now)
+    max_ts = _max_valid_ts(ref_now, max_future_skew_s)
 
     base_links = baseline.get("links", {}) if isinstance(baseline, Mapping) else {}
     phy = phy_metadata or {}
@@ -1500,6 +1573,11 @@ def compute_perturbation_vectors(
         if not isinstance(vecs, list):
             continue
         obs_ts = parse_ts_epoch(obs)
+        has_ts_field = any(k in obs and obs.get(k) is not None for k in ("ts_epoch", "rx_ts", "ts"))
+        if has_ts_field and obs_ts is None:
+            continue
+        if obs_ts is not None and obs_ts > max_ts:
+            continue
         obs_had_valid = False
         for item in vecs:
             if not isinstance(item, Mapping):
@@ -1904,6 +1982,7 @@ def infer_room_occupancy(
     min_corr_overlap: int = DEFAULT_MIN_CORR_OVERLAP,
     max_bssid_age_s: float = DEFAULT_BSSID_MAX_AGE_S,
     now: Optional[float] = None,
+    max_future_skew_s: float = DEFAULT_MAX_FUTURE_SKEW_S,
 ) -> Dict[str, Any]:
     """Run full multi-BSSID perturbation, correlation, zone clustering, and radio fusion."""
     ts_now = time.time() if now is None else float(now)
@@ -1985,6 +2064,8 @@ def infer_room_occupancy(
         min_std_floor=min_std_floor,
         link_threshold=link_threshold,
         max_bssid_age_s=max_bssid_age_s,
+        now=ts_now,
+        max_future_skew_s=max_future_skew_s,
     )
     if not pert_vecs:
         return {
@@ -2108,6 +2189,7 @@ class RfRoomMapDaemon:
         events_writer: Optional[RotatingJsonlWriter] = None,
         window_s: float = DEFAULT_WINDOW_S,
         max_age_s: float = DEFAULT_MAX_AGE_S,
+        max_future_skew_s: float = DEFAULT_MAX_FUTURE_SKEW_S,
         link_threshold: float = DEFAULT_LINK_THRESHOLD,
         corr_threshold: float = DEFAULT_CORR_THRESHOLD,
         wall_time_fn: Callable[[], float] = time.time,
@@ -2131,6 +2213,8 @@ class RfRoomMapDaemon:
         )
         self.window_s = float(window_s)
         self.max_age_s = float(max_age_s)
+        skew = _coerce_float(max_future_skew_s)
+        self.max_future_skew_s = max(0.0, skew if skew is not None else DEFAULT_MAX_FUTURE_SKEW_S)
         self.link_threshold = float(link_threshold)
         self.corr_threshold = float(corr_threshold)
         self._wall_time = wall_time_fn
@@ -2154,18 +2238,21 @@ class RfRoomMapDaemon:
             state_path=self.motion_state_path,
             window_s=calibration_window_s,
             now=now,
+            max_future_skew_s=self.max_future_skew_s,
         )
         phy_meta, _phy_status = read_wifi_phy_metadata(
             db_path=self.phy_db_path,
             jsonl_path=self.phy_jsonl_path,
             now=now,
             max_age_s=self.max_age_s,
+            max_future_skew_s=self.max_future_skew_s,
         )
         sensor_ad = read_sensor_orientation_adapter(
             state_file=self.sensor_state_path,
             jsonl_file=self.sensor_jsonl_path,
             now=now,
             max_age_s=float(calibration_window_s),
+            max_future_skew_s=self.max_future_skew_s,
         )
         baseline = calibrate_room_baseline(
             observations,
@@ -2189,23 +2276,27 @@ class RfRoomMapDaemon:
             state_path=self.motion_state_path,
             window_s=self.window_s,
             now=now,
+            max_future_skew_s=self.max_future_skew_s,
         )
         phy_meta, phy_status = read_wifi_phy_metadata(
             db_path=self.phy_db_path,
             jsonl_path=self.phy_jsonl_path,
             now=now,
             max_age_s=self.max_age_s,
+            max_future_skew_s=self.max_future_skew_s,
         )
         lte_ad = read_lte_phy_adapter(
             lte_dir=self.lte_dir,
             state_file=self.lte_state_path,
             now=now,
             max_age_s=self.max_age_s,
+            max_future_skew_s=self.max_future_skew_s,
         )
         rtl_ad = read_rtl_sdr_adapter(
             rtl_dir=self.rtl_dir,
             now=now,
             max_age_s=self.max_age_s,
+            max_future_skew_s=self.max_future_skew_s,
         )
         base_orient = baseline.get("reference_orientation") if isinstance(baseline, Mapping) else None
         sensor_ad = read_sensor_orientation_adapter(
@@ -2214,6 +2305,7 @@ class RfRoomMapDaemon:
             baseline_orientation=base_orient,
             now=now,
             max_age_s=self.window_s,
+            max_future_skew_s=self.max_future_skew_s,
         )
 
         snapshot = infer_room_occupancy(
@@ -2226,6 +2318,7 @@ class RfRoomMapDaemon:
             link_threshold=self.link_threshold,
             corr_threshold=self.corr_threshold,
             now=now,
+            max_future_skew_s=self.max_future_skew_s,
         )
         if snapshot["status"] == "STANDBY" and motion_reason != "OK":
             snapshot["reason"] = motion_reason
@@ -2336,6 +2429,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--lockfile", default=DEFAULT_LOCKFILE, help="Non-blocking flock single-instance lockfile")
     p.add_argument("--window-s", type=float, default=DEFAULT_WINDOW_S, help="Observation sliding window seconds")
     p.add_argument("--max-age-s", type=float, default=DEFAULT_MAX_AGE_S, help="Max age for optional adapter logs")
+    p.add_argument(
+        "--max-future-skew-s",
+        type=float,
+        default=DEFAULT_MAX_FUTURE_SKEW_S,
+        help="Max allowed future timestamp skew seconds",
+    )
     p.add_argument("--link-threshold", type=float, default=DEFAULT_LINK_THRESHOLD, help="Weighted per-link perturbation threshold")
     p.add_argument("--corr-threshold", type=float, default=DEFAULT_CORR_THRESHOLD, help="Pairwise correlation clustering threshold")
     p.add_argument("--max-events-bytes", type=int, default=DEFAULT_MAX_EVENTS_BYTES, help="Rotating JSONL byte cap")
@@ -2396,6 +2495,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         events_writer=writer,
         window_s=args.window_s,
         max_age_s=args.max_age_s,
+        max_future_skew_s=args.max_future_skew_s,
         link_threshold=args.link_threshold,
         corr_threshold=args.corr_threshold,
     )
