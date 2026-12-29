@@ -36,6 +36,7 @@ from . import (
 )
 from .discipline import DEFAULT_SLEW_RATE_PPM
 from .io_utils import errno_name
+from .sources import monotonic_raw_now
 
 NTP_PACKET_LEN = 48
 NTP_PACKET_FMT = "!BBBbII4sIIIIIIII"
@@ -498,7 +499,7 @@ class LanNtpServer:
         bind_addr: str = DEFAULT_NTP_BIND,
         port: int = DEFAULT_NTP_PORT,
         clock_fn: Callable[[], float] = time.time,
-        monotonic_fn: Callable[[], float] = time.monotonic,
+        monotonic_fn: Callable[[], float] = monotonic_raw_now,
         max_gnss_age_s: float = DEFAULT_MAX_GNSS_AGE_S,
         max_decode_state_age_s: float = DEFAULT_MAX_DECODE_STATE_AGE_S,
     ) -> None:
