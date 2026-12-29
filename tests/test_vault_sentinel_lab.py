@@ -46,8 +46,10 @@ from deck.lab.vault_sentinel.io_utils import (
     append_bounded_jsonl,
     append_jsonl_durable,
     enforce_out_cap,
+    open_regular_readonly,
     release_exclusive_lock,
     write_json_atomic,
+    write_jsonl_durable_new,
 )
 from deck.lab.vault_sentinel.probe import run_capability_preflight, run_probe
 from deck.lab.vault_sentinel.sentinel import (
@@ -2128,6 +2130,159 @@ class TestTracepointSentinelAndRotation(unittest.TestCase):
             json.loads(durable_file.read_text(encoding="utf-8").strip()),
             {"seq": 1},
         )
+
+    def test_open_regular_readonly_and_write_jsonl_durable_new_reject_fifos_and_special_files(
+        self,
+    ) -> None:
+        self.out_dir.mkdir(parents=True, exist_ok=True)
+        victim = self.out_dir / "victim.txt"
+        victim.write_text("KEEP-ME\n", encoding="utf-8")
+
+        # Missing file preserves FileNotFoundError for open_regular_readonly
+        with self.assertRaises(FileNotFoundError):
+            open_regular_readonly(self.out_dir / "does_not_exist.jsonl")
+
+        # Symlink rejected with ELOOP
+        sym = self.out_dir / "link.jsonl"
+        os.symlink(victim, sym)
+        with self.assertRaises(OSError) as ctx_ro_sym:
+            open_regular_readonly(sym)
+        self.assertEqual(ctx_ro_sym.exception.errno, errno.ELOOP)
+        with self.assertRaises(OSError) as ctx_wr_sym:
+            write_jsonl_durable_new(sym, {"seq": 1})
+        self.assertEqual(ctx_wr_sym.exception.errno, errno.ELOOP)
+        self.assertEqual(victim.read_text(encoding="utf-8"), "KEEP-ME\n")
+
+        # Directory rejected with EINVAL
+        dir_target = self.out_dir / "dir_target.jsonl"
+        dir_target.mkdir()
+        with self.assertRaises(OSError) as ctx_ro_dir:
+            open_regular_readonly(dir_target)
+        self.assertEqual(ctx_ro_dir.exception.errno, errno.EINVAL)
+        with self.assertRaises(OSError) as ctx_wr_dir:
+            write_jsonl_durable_new(dir_target, {"seq": 1})
+        self.assertEqual(ctx_wr_dir.exception.errno, errno.EINVAL)
+
+        # FIFO rejected with EINVAL immediately without blocking
+        fifo = self.out_dir / "vault_ledger.rollover.staging.jsonl"
+        os.mkfifo(fifo)
+        t0 = time.monotonic()
+        with self.assertRaises(OSError) as ctx_ro_fifo:
+            open_regular_readonly(fifo)
+        self.assertEqual(ctx_ro_fifo.exception.errno, errno.EINVAL)
+        with self.assertRaises(OSError) as ctx_wr_fifo:
+            write_jsonl_durable_new(fifo, {"seq": 1})
+        self.assertEqual(ctx_wr_fifo.exception.errno, errno.EINVAL)
+        self.assertLess(time.monotonic() - t0, 1.0)
+
+        # TOCTOU race: regular file swapped to FIFO between lstat and open
+        race_ro = self.out_dir / "race_ro.jsonl"
+        race_ro.write_text('{"ok":true}\n', encoding="utf-8")
+        real_lstat = os.lstat
+        ro_swapped = {"done": False}
+
+        def _swap_ro_to_fifo(p: os.PathLike[str] | str) -> os.stat_result:
+            st = real_lstat(p)
+            if os.fspath(p) == str(race_ro) and not ro_swapped["done"]:
+                ro_swapped["done"] = True
+                os.unlink(race_ro)
+                os.mkfifo(race_ro)
+            return st
+
+        t1 = time.monotonic()
+        with mock.patch("deck.lab.vault_sentinel.io_utils.os.lstat", side_effect=_swap_ro_to_fifo):
+            with self.assertRaises(OSError) as ctx_race_ro:
+                open_regular_readonly(race_ro)
+        self.assertEqual(ctx_race_ro.exception.errno, errno.EINVAL)
+        self.assertLess(time.monotonic() - t1, 1.0)
+
+        race_wr = self.out_dir / "race_wr.jsonl"
+        race_wr.write_text('{"old":true}\n', encoding="utf-8")
+        wr_swapped = {"done": False}
+
+        def _swap_wr_to_fifo(p: os.PathLike[str] | str) -> os.stat_result:
+            st = real_lstat(p)
+            if os.fspath(p) == str(race_wr) and not wr_swapped["done"]:
+                wr_swapped["done"] = True
+                os.unlink(race_wr)
+                os.mkfifo(race_wr)
+            return st
+
+        t2 = time.monotonic()
+        with mock.patch("deck.lab.vault_sentinel.io_utils.os.lstat", side_effect=_swap_wr_to_fifo):
+            with self.assertRaises(OSError) as ctx_race_wr:
+                write_jsonl_durable_new(race_wr, {"new": True})
+        self.assertEqual(ctx_race_wr.exception.errno, errno.EINVAL)
+        self.assertLess(time.monotonic() - t2, 1.0)
+
+        # Regular file creation, replacement, fsync, and readonly open still work
+        reg = self.out_dir / "nested" / "regular.jsonl"
+        with mock.patch("deck.lab.vault_sentinel.io_utils.os.fsync", wraps=os.fsync) as mock_fsync:
+            written = write_jsonl_durable_new(reg, {"seq": 42, "msg": "ok"})
+        self.assertGreater(written, 0)
+        self.assertEqual(mock_fsync.call_count, 1)
+        with open_regular_readonly(reg) as fh:
+            self.assertEqual(json.loads(fh.read().strip()), {"seq": 42, "msg": "ok"})
+
+    def test_enforce_out_cap_resists_symlink_and_fifo_swap_on_keep_file(
+        self,
+    ) -> None:
+        self.out_dir.mkdir(parents=True, exist_ok=True)
+        external_victim = self.root / "external_victim.txt"
+        external_payload = b"V" * 420
+        external_victim.write_bytes(external_payload)
+
+        # 1. Symlink swap on keep_file between lstat scan and truncation must not truncate victim
+        keep_path = self.out_dir / "anomalies.jsonl"
+        keep_path.write_bytes(b"A" * 500)
+        real_lstat = os.lstat
+        swapped = {"done": False}
+
+        def _swap_keep_to_symlink(p: os.PathLike[str] | str) -> os.stat_result:
+            st = real_lstat(p)
+            if os.fspath(p) == str(keep_path) and not swapped["done"]:
+                swapped["done"] = True
+                os.unlink(keep_path)
+                os.symlink(external_victim, keep_path)
+            return st
+
+        with mock.patch("deck.lab.vault_sentinel.io_utils.os.lstat", side_effect=_swap_keep_to_symlink):
+            removed_sym = enforce_out_cap(
+                self.out_dir, max_bytes=100, keep_file=keep_path.name
+            )
+        self.assertEqual(removed_sym, [])
+        self.assertEqual(external_victim.read_bytes(), external_payload)
+        keep_path.unlink()
+
+        # 2. FIFO swap on keep_file between lstat scan and truncation must fail fast without hanging
+        keep_path.write_bytes(b"B" * 500)
+        fifo_swapped = {"done": False}
+
+        def _swap_keep_to_fifo(p: os.PathLike[str] | str) -> os.stat_result:
+            st = real_lstat(p)
+            if os.fspath(p) == str(keep_path) and not fifo_swapped["done"]:
+                fifo_swapped["done"] = True
+                os.unlink(keep_path)
+                os.mkfifo(keep_path)
+            return st
+
+        t0 = time.monotonic()
+        with mock.patch("deck.lab.vault_sentinel.io_utils.os.lstat", side_effect=_swap_keep_to_fifo):
+            removed_fifo = enforce_out_cap(
+                self.out_dir, max_bytes=100, keep_file=keep_path.name
+            )
+        self.assertLess(time.monotonic() - t0, 1.0)
+        self.assertEqual(removed_fifo, [])
+        keep_path.unlink()
+
+        # 3. Normal regular keep_file is still truncated via descriptor when over cap
+        keep_path.write_bytes(b"C" * 500)
+        removed_ok = enforce_out_cap(
+            self.out_dir, max_bytes=100, keep_file=keep_path.name
+        )
+        self.assertEqual(removed_ok, ["anomalies.jsonl:truncated"])
+        self.assertEqual(keep_path.stat().st_size, 0)
+        self.assertEqual(external_victim.read_bytes(), external_payload)
 
     def test_enforce_out_cap_protects_active_and_archived_ledger_epochs(
         self,
