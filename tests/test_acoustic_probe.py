@@ -3751,6 +3751,74 @@ class TestAcousticProbeWavValidationAndNullSpectrum(unittest.TestCase):
         self.assertIsNone(res["probes"][0]["captured_sample_rate_hz"])
         self.assertIsNone(res["probes"][0]["captured_channels"])
 
+    def test_active_mode_fast_exiting_tinycap_returns_standby_not_ok(self):
+        play_sentinel = os.path.join(self.tmpdir, "tinyplay_ran.sentinel")
+        pregen_wav = _make_synthetic_wav(
+            os.path.join(self.tmpdir, "pregen_fast.wav"),
+            sample_rate=48000,
+            duration_s=0.1,
+            channels=1,
+            tones=((19000.0, 0.4),),
+        )
+        fast_cap = _write_executable(
+            os.path.join(self.tmpdir, "stub_cap_fast_exit_0.py"),
+            "#!/usr/bin/env python3\n"
+            "import os, sys\n"
+            f"os.replace({pregen_wav!r}, sys.argv[1])\n"
+            "os._exit(0)\n",
+        )
+        tracking_play = _write_executable(
+            os.path.join(self.tmpdir, "stub_play_tracking.py"),
+            "#!/usr/bin/env python3\n"
+            "import sys\n"
+            f"with open({play_sentinel!r}, 'w') as fh:\n"
+            "    fh.write('ran')\n"
+            "sys.exit(0)\n",
+        )
+
+        from unittest import mock
+
+        orig_wait = acoustic_probe._wait_capture_ready
+
+        def _wait_after_fast_exit(proc, cap_wav, *args, **kwargs):
+            proc.wait(timeout=5.0)
+            return orig_wait(proc, cap_wav, *args, **kwargs)
+
+        with mock.patch.object(
+            acoustic_probe, "_wait_capture_ready", side_effect=_wait_after_fast_exit
+        ):
+            probe = acoustic_probe.run_capture_probe(
+                rate=48000,
+                channels=1,
+                window_s=0.2,
+                carrier_hz=19000.0,
+                active_mode=True,
+                tinycap_bin=fast_cap,
+                tinyplay_bin=tracking_play,
+                alsa_lock=self.lock_path,
+            )
+        self.assertEqual(probe["status"], acoustic_probe.STANDBY_UNSUPPORTED_RATE)
+        self.assertIsNone(probe["play_returncode"])
+        self.assertIsNone(probe["spectrum"])
+        self.assertFalse(os.path.exists(play_sentinel))
+        self.assertIn("tinyplay did not start", probe.get("detail", ""))
+
+    def test_mono_request_with_stereo_wav_returns_standby_unsupported_rate(self):
+        stub_cap = self._write_stub_tinycap("stub_cap_stereo.py", force_channels=2)
+        probe = acoustic_probe.run_capture_probe(
+            rate=48000,
+            channels=1,
+            window_s=0.1,
+            carrier_hz=19000.0,
+            tinycap_bin=stub_cap,
+            alsa_lock=self.lock_path,
+        )
+        self.assertEqual(probe["status"], acoustic_probe.STANDBY_UNSUPPORTED_RATE)
+        self.assertEqual(probe["channels"], 1)
+        self.assertEqual(probe["captured_channels"], 2)
+        self.assertIsNone(probe["spectrum"])
+        self.assertIn("channel mismatch", probe.get("detail", ""))
+
 
 class TestNoiseFloorGuardsAndFailClosedGates(unittest.TestCase):
     def test_analyze_spectrum_rejects_64_sample_96khz_gaussian_noise(self):
