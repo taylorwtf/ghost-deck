@@ -1,3 +1,7 @@
+## 2026.12.29.2 (2026-12-29 07:58 MST)
+- #1212 Allow atomic report temp os.open in modem_ctrl_probe Stage 1 test 
+- #1210 Merge remote-tracking branch 'origin/main' into stitch/fix-overflow-unpin-wrap-waterfall-f
+
 ## 2026.12.29.2 (2026-12-29 07:22 MST)
 - #1212 Allow atomic report temp os.open in modem_ctrl_probe Stage 1 test 
 - #1210 Merge remote-tracking branch 'origin/main' into stitch/fix-overflow-unpin-wrap-waterfall-f
