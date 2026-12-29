@@ -332,7 +332,13 @@ def _run_offline_self_check(repo_root: Path = REPO_ROOT) -> Dict[str, Any]:
                 else:
                     obs[b] = -60.0 + ((s % 3) - 1) * 0.2
             room_frames.append({"bssids": obs})
-        rooms_cal[room.room_id] = build_room_profile(room.room_id, room_frames, quiet)
+        rooms_cal[room.room_id] = build_room_profile(
+            room.room_id,
+            room_frames,
+            quiet,
+            tablet_anchor=fp.tablet_anchor.to_dict(),
+            ceiling_z_m=fp.ceiling_z_m,
+        )
 
     fp_with_aps = FloorplanConfig.default(ap_anchors=ap_anchors)
     cal = {

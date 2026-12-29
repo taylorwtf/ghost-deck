@@ -23,6 +23,12 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 try:
     from deck.lab import acoustic_probe
+    from deck.lab.gates import (
+        as_finite_number,
+        as_positive_int,
+        as_strict_int,
+        is_strict_true,
+    )
     from deck.lab.runtime import (
         LabInstanceLock,
         RotatingJsonlWriter,
@@ -61,6 +67,12 @@ except ImportError:  # pragma: no cover - direct script execution inside chroot
         if _p not in sys.path:
             sys.path.append(_p)
     from deck.lab import acoustic_probe  # type: ignore
+    from deck.lab.gates import (  # type: ignore
+        as_finite_number,
+        as_positive_int,
+        as_strict_int,
+        is_strict_true,
+    )
     from deck.lab.runtime import (  # type: ignore
         LabInstanceLock,
         RotatingJsonlWriter,
@@ -780,28 +792,39 @@ def _probe_format_matches(
     require_explicit: bool = False,
 ) -> bool:
     """Return True if captured WAV rate and channels match requested values."""
+    if not isinstance(probe, Mapping):
+        return False
     rate_val = probe.get("rate_hz", fallback_rate)
     captured_rate = probe.get("captured_sample_rate_hz")
     if require_explicit and (rate_val is None or captured_rate is None):
         return False
+    parsed_rate = as_positive_int(rate_val) if rate_val is not None else None
+    if rate_val is not None and parsed_rate is None:
+        return False
     if captured_rate is not None:
-        if rate_val is None:
-            return False
-        try:
-            if int(captured_rate) != int(rate_val):
-                return False
-        except (TypeError, ValueError):
+        parsed_captured_rate = as_positive_int(captured_rate)
+        if (
+            parsed_rate is None
+            or parsed_captured_rate is None
+            or parsed_captured_rate != parsed_rate
+        ):
             return False
 
+    has_channels_key = "channels" in probe and probe["channels"] is not None
     expected_channels = probe.get("channels", 1)
+    parsed_expected_channels = as_positive_int(expected_channels)
+    if has_channels_key and parsed_expected_channels is None:
+        return False
     captured_channels = probe.get("captured_channels")
     if require_explicit and captured_channels is None:
         return False
     if captured_channels is not None:
-        try:
-            if int(captured_channels) != int(expected_channels):
-                return False
-        except (TypeError, ValueError):
+        parsed_captured_channels = as_positive_int(captured_channels)
+        if (
+            parsed_expected_channels is None
+            or parsed_captured_channels is None
+            or parsed_captured_channels != parsed_expected_channels
+        ):
             return False
     return True
 
@@ -811,21 +834,18 @@ def _has_valid_concurrent_metrics(probe: Mapping[str, Any]) -> bool:
     metrics = probe.get("metrics")
     if not isinstance(metrics, Mapping):
         return False
-    snr = metrics.get("snr_db")
-    if snr is None:
-        return False
-    try:
-        if not math.isfinite(float(snr)):
-            return False
-    except (TypeError, ValueError):
+    if as_finite_number(metrics.get("snr_db")) is None:
         return False
     rate_val = probe.get("rate_hz")
     metrics_rate = metrics.get("sample_rate_hz")
     if rate_val is not None and metrics_rate is not None:
-        try:
-            if int(metrics_rate) != int(rate_val):
-                return False
-        except (TypeError, ValueError):
+        parsed_rate = as_positive_int(rate_val)
+        parsed_metrics_rate = as_positive_int(metrics_rate)
+        if (
+            parsed_rate is None
+            or parsed_metrics_rate is None
+            or parsed_metrics_rate != parsed_rate
+        ):
             return False
     return True
 
@@ -836,7 +856,8 @@ def _is_verified_concurrent_ok(probe: Any) -> bool:
         return False
     if probe.get("status") != "OK":
         return False
-    if probe.get("play_returncode") not in (0, -signal.SIGTERM):
+    play_rc = as_strict_int(probe.get("play_returncode"))
+    if play_rc not in (0, -signal.SIGTERM):
         return False
     if not _probe_format_matches(probe, require_explicit=True):
         return False
@@ -855,12 +876,12 @@ def _evaluate_hardware_assumptions(
 
     def _collect_ok_probe_rate(probe: Any, fallback_rate: Any = None) -> None:
         if isinstance(probe, Mapping) and probe.get("status") == "OK":
-            rate_val = probe.get("rate_hz", fallback_rate)
-            if rate_val is None:
+            parsed_rate = as_positive_int(probe.get("rate_hz", fallback_rate))
+            if parsed_rate is None:
                 return
             if not _probe_format_matches(probe, fallback_rate=fallback_rate):
                 return
-            ok_rate_set.add(int(rate_val))
+            ok_rate_set.add(parsed_rate)
 
     for r in bin_results:
         _collect_ok_probe_rate(r)
@@ -888,28 +909,32 @@ def _evaluate_hardware_assumptions(
             else f"VERIFIED_PARTIAL_{'_'.join(str(r) for r in ok_rates)}"
         )
 
-    above_18k = [
-        r
-        for r in bin_results
-        if r.get("status") == "OK"
-        and _probe_format_matches(r)
-        and float(r.get("tone_hz", 0.0)) > 18000.0
-    ]
+    above_18k = []
+    for r in bin_results:
+        if not isinstance(r, Mapping) or r.get("status") != "OK":
+            continue
+        if not _probe_format_matches(r):
+            continue
+        tone_hz = as_finite_number(r.get("tone_hz"))
+        if tone_hz is not None and tone_hz > 18000.0:
+            above_18k.append(r)
     if above_18k:
-        if passband.get("usable"):
+        if isinstance(passband, Mapping) and is_strict_true(passband.get("usable")):
             assumptions["microphone_rolloff_above_18khz"] = "VERIFIED_USABLE_PASSBAND"
             assumptions["speaker_rolloff_above_18khz"] = "VERIFIED_USABLE_PASSBAND"
         else:
             assumptions["microphone_rolloff_above_18khz"] = "MEASURED_INSUFFICIENT_SNR"
             assumptions["speaker_rolloff_above_18khz"] = "MEASURED_INSUFFICIENT_SNR"
 
-    seq = duplex_matrix.get("sequential_half_duplex") or {}
-    conc = duplex_matrix.get("concurrent_duplex") or {}
+    seq = duplex_matrix.get("sequential_half_duplex")
+    conc = duplex_matrix.get("concurrent_duplex")
     if _is_verified_concurrent_ok(conc):
         assumptions["concurrent_tinyplay_capture_duplex"] = "VERIFIED_CONCURRENT_OK"
     elif (
-        seq.get("status") == "OK"
+        isinstance(seq, Mapping)
+        and seq.get("status") == "OK"
         and _probe_format_matches(seq)
+        and isinstance(conc, Mapping)
         and conc.get("status") == STANDBY_UNSUPPORTED_RATE
     ):
         assumptions["concurrent_tinyplay_capture_duplex"] = "FAILED_USE_HALF_DUPLEX"
@@ -929,22 +954,25 @@ def evaluate_stage1_graduation_gates(
         isinstance(seq, Mapping)
         and seq.get("status") == "OK"
         and _probe_format_matches(seq, require_explicit=True)
-        and seq.get("clean_sigint_exit") is True
-        and (seq.get("non_zero_frames") or 0) > 0
+        and is_strict_true(seq.get("clean_sigint_exit"))
+        and as_positive_int(seq.get("non_zero_frames")) is not None
     )
     conc_measured = isinstance(conc, Mapping) and (
         conc.get("status") == STANDBY_UNSUPPORTED_RATE
         or (
             _is_verified_concurrent_ok(conc)
-            and conc.get("clean_sigint_exit") is True
-            and (conc.get("non_zero_frames") or 0) > 0
+            and is_strict_true(conc.get("clean_sigint_exit"))
+            and as_positive_int(conc.get("non_zero_frames")) is not None
         )
+    )
+    passband_usable = isinstance(passband, Mapping) and is_strict_true(
+        passband.get("usable")
     )
 
     return {
         "stage_1_passband_above_18khz": {
             "requirement": "At least two 500 Hz-spaced carriers in 18.5-21.5 kHz exceed 10 dB SNR on TB-X704V.",
-            "status": "PASS" if passband.get("usable") else "FAIL",
+            "status": "PASS" if passband_usable else "FAIL",
         },
         "stage_1_duplex_characterization": {
             "requirement": "Sequential half-duplex and concurrent tinyplay/tinycap behavior measured on TB-X704V.",

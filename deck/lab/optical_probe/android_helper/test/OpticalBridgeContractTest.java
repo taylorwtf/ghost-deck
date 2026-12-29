@@ -1,6 +1,7 @@
 package com.local.camera2bridge;
 
 import java.io.File;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 
@@ -130,6 +131,111 @@ public final class OpticalBridgeContractTest {
 
         // 4. Capped exponential backoff progression (5000 -> 10000 -> 15000 ms), cap < 30s, reset
         runBackoffSelfTests();
+
+        // 5. Hardened LumaDownsampler stride, capacity, and ByteBuffer.position() checks
+        runDownsamplerHardeningTests();
+
+        // 6. Hardened OpticalFrameWriter non-finite timestamp rejection
+        runTimestampHardeningTests();
+    }
+
+    private static void runDownsamplerHardeningTests() {
+        // 5a. Undersized rowStride with pixelStride > 1 must be rejected even when rowStride >= srcWidth
+        final int w = 16;
+        final int h = 12;
+        final int pixelStride = 2;
+        final int minRowBytes = (w - 1) * pixelStride + 1; // 31
+        byte[] largeBuf = new byte[1024];
+
+        assertThrowsIllegalArg(
+                () -> LumaDownsampler.downsampleYPlane(largeBuf, w, h, w, pixelStride),
+                "rowStride == srcWidth with pixelStride=2");
+        assertThrowsIllegalArg(
+                () -> LumaDownsampler.downsampleYPlane(largeBuf, w, h, minRowBytes - 1, pixelStride),
+                "rowStride == minRowBytes - 1 with pixelStride=2");
+
+        // 5b. Valid last row omitting trailing rowStride padding must be accepted
+        final int paddedRowStride = 40;
+        final int exactRequired = (h - 1) * paddedRowStride + minRowBytes; // 471
+        byte[] exactBuf = new byte[exactRequired];
+        for (int y = 0; y < h; y++) {
+            int val = (y < h / 2) ? 35 : 195;
+            for (int x = 0; x < w; x++) {
+                exactBuf[y * paddedRowStride + x * pixelStride] = (byte) val;
+            }
+        }
+        int[] exactGrid = LumaDownsampler.downsampleYPlane(exactBuf, w, h, paddedRowStride, pixelStride);
+        assertEq(35, exactGrid[0], "exact last-row top-left");
+        assertEq(195, exactGrid[LumaDownsampler.GRID_SIZE - 1], "exact last-row bottom-right");
+
+        // 5c. Truncated buffers must be rejected
+        byte[] truncatedP1 = new byte[w * h - 1];
+        assertThrowsIllegalArg(
+                () -> LumaDownsampler.downsampleYPlane(truncatedP1, w, h, w, 1),
+                "truncated pixelStride=1 buffer");
+        byte[] truncatedP2 = new byte[exactRequired - 1];
+        assertThrowsIllegalArg(
+                () -> LumaDownsampler.downsampleYPlane(truncatedP2, w, h, paddedRowStride, pixelStride),
+                "truncated pixelStride=2 buffer");
+
+        // 5d. Non-zero ByteBuffer.position() is honored without mutating position/limit
+        final int prefix = 64;
+        final int suffix = 16;
+        byte[] raw = new byte[prefix + exactRequired + suffix];
+        for (int i = 0; i < prefix; i++) {
+            raw[i] = (byte) 250; // sentinel before position()
+        }
+        System.arraycopy(exactBuf, 0, raw, prefix, exactRequired);
+        for (int i = prefix + exactRequired; i < raw.length; i++) {
+            raw[i] = (byte) 251; // sentinel after limit()
+        }
+        ByteBuffer offsetBuf = ByteBuffer.wrap(raw);
+        offsetBuf.position(prefix);
+        offsetBuf.limit(prefix + exactRequired);
+
+        int[] offsetGrid = LumaDownsampler.downsampleYPlane(offsetBuf, w, h, paddedRowStride, pixelStride);
+        assertEq(35, offsetGrid[0], "offset buffer top-left");
+        assertEq(195, offsetGrid[LumaDownsampler.GRID_SIZE - 1], "offset buffer bottom-right");
+        assertEq(prefix, offsetBuf.position(), "ByteBuffer.position() must remain unchanged");
+        assertEq(prefix + exactRequired, offsetBuf.limit(), "ByteBuffer.limit() must remain unchanged");
+
+        // 5e. Non-zero position() reducing remaining() below requiredBytes must be rejected
+        ByteBuffer shortRemaining = ByteBuffer.wrap(raw);
+        shortRemaining.position(prefix + 1);
+        shortRemaining.limit(prefix + exactRequired);
+        assertThrowsIllegalArg(
+                () -> LumaDownsampler.downsampleYPlane(shortRemaining, w, h, paddedRowStride, pixelStride),
+                "non-zero position reducing remaining() below requiredBytes");
+    }
+
+    private static void runTimestampHardeningTests() {
+        int[] validGrid = new int[LumaDownsampler.GRID_SIZE];
+        double[] nonFiniteValues = new double[]{
+                Double.NaN,
+                Double.POSITIVE_INFINITY,
+                Double.NEGATIVE_INFINITY
+        };
+        for (double badTs : nonFiniteValues) {
+            assertThrowsIllegalArg(
+                    () -> OpticalFrameWriter.formatLiveJson(
+                            badTs, "0", LumaDownsampler.GRID_WIDTH, LumaDownsampler.GRID_HEIGHT, validGrid),
+                    "formatLiveJson non-finite ts=" + badTs);
+            assertThrowsIllegalArg(
+                    () -> OpticalFrameWriter.formatStandbyJson(badTs, "STANDBY_CAMERA_BUSY", "0"),
+                    "formatStandbyJson non-finite ts=" + badTs);
+        }
+    }
+
+    private static void assertThrowsIllegalArg(Runnable action, String label) {
+        boolean threw = false;
+        try {
+            action.run();
+        } catch (IllegalArgumentException expected) {
+            threw = true;
+        }
+        if (!threw) {
+            throw new AssertionError("Expected IllegalArgumentException for: " + label);
+        }
     }
 
     private static void runBackoffSelfTests() {
