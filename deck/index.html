@@ -4326,9 +4326,38 @@ function hudScopeLoop(){if(VIEW!=="hud"||document.hidden){HUD_LAST_TS=0;HUD_RIDG
  // Overflow pill in upper-right plot margin when watched targets exceed placed callout boxes
  var pillTxt="",pillW=0,pillH=24,pillY=1,pillX=pR;
  if(overflowWatchedCount>0){
-  var cycleKeys=canonicalWatchedKeys.slice(Math.min(canonicalWatchedKeys.length,boxedWatchedCount));
+  var overflowMap={};
+  for(i=0;i<overflowWatchedKeys.length;i++)overflowMap[overflowWatchedKeys[i]]=1;
+  var unboxedCanon=[];
+  for(i=0;i<canonicalWatchedKeys.length;i++){
+   if(overflowMap[canonicalWatchedKeys[i]]===1)unboxedCanon.push(canonicalWatchedKeys[i]);
+  }
   var pinCycleIdx=-1;
   var curPin=(typeof HUD_PINNED_LOCK!=="undefined"&&HUD_PINNED_LOCK)?HUD_PINNED_LOCK:null;
+  var curPinInCanon=false;
+  if(curPin){
+   for(i=0;i<canonicalWatchedKeys.length;i++){if(canonicalWatchedKeys[i]===curPin){curPinInCanon=true;break;}}
+  }
+  var cycleKeys;
+  if(curPinInCanon&&overflowMap[curPin]!==1){
+   var dropKey=null;
+   var prevCycle=(typeof HUD_OVERFLOW_PILL!=="undefined"&&HUD_OVERFLOW_PILL&&HUD_OVERFLOW_PILL.cycleKeys)?HUD_OVERFLOW_PILL.cycleKeys:null;
+   if(prevCycle&&prevCycle.length){
+    var prevMap={};
+    for(i=0;i<prevCycle.length;i++)prevMap[prevCycle[i]]=1;
+    for(i=0;i<unboxedCanon.length;i++){
+     if(prevMap[unboxedCanon[i]]!==1){dropKey=unboxedCanon[i];break;}
+    }
+   }
+   if(dropKey===null&&unboxedCanon.length>0)dropKey=unboxedCanon[0];
+   cycleKeys=[];
+   for(i=0;i<canonicalWatchedKeys.length;i++){
+    var cwk=canonicalWatchedKeys[i];
+    if(cwk===curPin||(overflowMap[cwk]===1&&cwk!==dropKey))cycleKeys.push(cwk);
+   }
+  }else{
+   cycleKeys=unboxedCanon;
+  }
   if(curPin){
    for(i=0;i<cycleKeys.length;i++){if(cycleKeys[i]===curPin){pinCycleIdx=i;break;}}
   }
@@ -4428,7 +4457,7 @@ function hudScopeLoop(){if(VIEW!=="hud"||document.hidden){HUD_LAST_TS=0;HUD_RIDG
   }
  }
  x.fillStyle="#1a2234";x.fillRect(0,SH,W,2);x.drawImage(HUD_WF,0,0,HUD_WF.width,HUD_WF.height,0,SH+2,W,WH);
- for(i=0;i<peaks.length;i++){var p5=peaks[i];if(!p5.hovered)continue;
+ for(i=0;i<peaks.length;i++){var p5=peaks[i];if(!p5.focused)continue;
   var b5=wfBandBounds(p5.bn);
   var hRawL=Math.round(p5.x-watchW*0.5),hClL=Math.max(b5[0],hRawL),hClR=Math.min(b5[1],hRawL+watchW);
   if(hClR<=hClL)continue;
@@ -4546,6 +4575,7 @@ function hudScopeLoop(){if(VIEW!=="hud"||document.hidden){HUD_LAST_TS=0;HUD_RIDG
  sc.onmousemove=function(ev){
   if(hudScopePillHit(ev)){
    if(sc.style)sc.style.cursor="pointer";
+   setScopeHover(null);
    return;
   }
   var hit=hudScopeHit(ev);
