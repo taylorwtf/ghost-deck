@@ -316,6 +316,233 @@ class TestRadiotapAndDot11Parser(unittest.TestCase):
         )
         self.assertEqual(frame.bssid, "12:34:56:78:9a:bc")
 
+    def test_extended_present_words_parse_signal_and_noise_from_word1(self) -> None:
+        # word0 carries Channel; word1 carries dBm signal (-52), dBm noise (-95), antenna (1)
+        word0 = (1 << 31) | (1 << 3)
+        word1 = (1 << 5) | (1 << 6) | (1 << 11)
+        fields = struct.pack("<HHbbB", 5180, 0x0140, -52, -95, 1)
+        rt = _build_radiotap(present_words=[word0, word1], fields=fields)
+        fc = (0 << 2) | (8 << 4)
+        dot11 = (
+            struct.pack("<HH", fc, 0)
+            + _mac_bytes("ff:ff:ff:ff:ff:ff")
+            + _mac_bytes("10:20:30:40:50:60")
+            + _mac_bytes("aa:bb:cc:dd:ee:11")
+        )
+        pkt = rt + dot11
+
+        hdr = wmp.parse_radiotap_header(pkt)
+        self.assertIsNotNone(hdr)
+        assert hdr is not None
+        self.assertEqual(hdr.present_mask, word0)
+        self.assertEqual(hdr.freq_mhz, 5180)
+        self.assertEqual(hdr.signal_dbm, -52)
+        self.assertEqual(hdr.noise_dbm, -95)
+        self.assertEqual(hdr.antenna, 1)
+
+        frame = wmp.parse_radiotap_frame(pkt, ts=10.0)
+        self.assertIsNotNone(frame)
+        assert frame is not None
+        self.assertEqual(frame.signal_dbm, -52)
+        self.assertEqual(frame.noise_dbm, -95)
+        self.assertEqual(frame.snr_db, 43)
+        self.assertEqual(frame.bssid, "aa:bb:cc:dd:ee:11")
+
+        agg = wmp.RssiBinAggregator(bin_ms=100)
+        self.assertIsNone(agg.add_frame(frame))
+        flushed = agg.flush()
+        assert flushed is not None
+        self.assertEqual(flushed["bssids"]["aa:bb:cc:dd:ee:11"]["rssi_mean_dbm"], -52.0)
+        self.assertEqual(flushed["bssids"]["aa:bb:cc:dd:ee:11"]["noise_mean_dbm"], -95.0)
+
+    def test_extended_present_repeated_antenna_fields_preserve_first_valid_and_or_flags(self) -> None:
+        fc = (0 << 2) | (8 << 4)
+        dot11 = (
+            struct.pack("<HH", fc, 0)
+            + _mac_bytes("ff:ff:ff:ff:ff:ff")
+            + _mac_bytes("aa:bb:cc:dd:ee:22")
+            + _mac_bytes("aa:bb:cc:dd:ee:22")
+        )
+
+        # Both words have valid signal/noise/antenna and flags: keep first scalar, bitwise-OR flags.
+        word0 = (1 << 31) | (1 << 1) | (1 << 5) | (1 << 6) | (1 << 11)
+        word1 = (1 << 1) | (1 << 5) | (1 << 6) | (1 << 11)
+        fields = struct.pack("<BbbBBbbB", 0x10, -48, -91, 0, 0x02, -62, -96, 1)
+        pkt = _build_radiotap(present_words=[word0, word1], fields=fields) + dot11
+        frame = wmp.parse_radiotap_frame(pkt, ts=20.0)
+        self.assertIsNotNone(frame)
+        assert frame is not None
+        self.assertEqual(frame.flags, 0x12)
+        self.assertEqual(frame.signal_dbm, -48)
+        self.assertEqual(frame.noise_dbm, -91)
+        self.assertEqual(frame.antenna, 0)
+
+        # Sentinel signal (0) in word0 falls back to first valid signal (-53) in word1,
+        # and BADFCS in word0 is never cleared by flags=0x00 in word1.
+        fields_sentinel = struct.pack(
+            "<BbbBBbbB",
+            wmp.RADIOTAP_FLAG_BADFCS,
+            0,
+            -128,
+            0,
+            0x00,
+            -53,
+            -94,
+            1,
+        )
+        pkt_sentinel = _build_radiotap(present_words=[word0, word1], fields=fields_sentinel) + dot11
+        hdr = wmp.parse_radiotap_header(pkt_sentinel)
+        self.assertIsNotNone(hdr)
+        assert hdr is not None
+        self.assertEqual(hdr.flags, wmp.RADIOTAP_FLAG_BADFCS)
+        self.assertEqual(hdr.signal_dbm, -53)
+        self.assertEqual(hdr.noise_dbm, -94)
+        self.assertEqual(hdr.antenna, 0)
+        self.assertIsNone(wmp.parse_radiotap_frame(pkt_sentinel, ts=20.0))
+
+    def test_vendor_to_radiotap_namespace_transition_and_badfcs_rejection(self) -> None:
+        fc = (0 << 2) | (8 << 4)
+        dot11 = (
+            struct.pack("<HH", fc, 0)
+            + _mac_bytes("ff:ff:ff:ff:ff:ff")
+            + _mac_bytes("aa:bb:cc:dd:ee:33")
+            + _mac_bytes("aa:bb:cc:dd:ee:33")
+        )
+        # 3 present words -> header + present_words = 16 bytes.
+        # word0: bit 5 (dBm signal = -51 at offset 16 -> offset 17) + bit 30 (Vendor NS) + bit 31
+        #   Vendor header aligns to 2 bytes (1 pad byte at offset 17 -> offset 18),
+        #   6-byte vendor header (OUI 00:11:22, subns 1, skip_length 3), 3-byte vendor payload.
+        # word1 (Vendor NS): vendor bits 5 and 18 (must be ignored, not parsed or stop-triggered)
+        #   + bit 29 (Radiotap NS) + bit 31
+        # word2 (Radiotap NS): bit 1 (Flags) + bit 6 (dBm noise = -94)
+        word0 = (1 << 31) | (1 << 30) | (1 << 5)
+        word1 = (1 << 31) | (1 << 29) | (1 << 5) | (1 << 18)
+        word2 = (1 << 1) | (1 << 6)
+
+        def _make_pkt(post_vendor_flags: int) -> bytes:
+            fields = bytearray()
+            fields.extend(struct.pack("<b", -51))          # offset 16: dBm signal
+            fields.append(0x00)                            # offset 17: pad to 2-byte align
+            fields.extend(struct.pack("<BBBBH", 0x00, 0x11, 0x22, 1, 3))  # vendor hdr (6B)
+            fields.extend(b"\xde\xad\xbe")                 # vendor payload (3B)
+            fields.extend(struct.pack("<Bb", post_vendor_flags, -94))     # word2 flags + noise
+            return _build_radiotap(present_words=[word0, word1, word2], fields=bytes(fields)) + dot11
+
+        bad_pkt = _make_pkt(wmp.RADIOTAP_FLAG_BADFCS)
+        hdr = wmp.parse_radiotap_header(bad_pkt)
+        self.assertIsNotNone(hdr)
+        assert hdr is not None
+        self.assertEqual(hdr.signal_dbm, -51)
+        self.assertEqual(hdr.noise_dbm, -94)
+        self.assertEqual(hdr.flags, wmp.RADIOTAP_FLAG_BADFCS)
+        self.assertIsNone(wmp.parse_radiotap_frame(bad_pkt, ts=30.0))
+
+        good_pkt = _make_pkt(0x10)
+        frame = wmp.parse_radiotap_frame(good_pkt, ts=30.0)
+        self.assertIsNotNone(frame)
+        assert frame is not None
+        self.assertEqual(frame.signal_dbm, -51)
+        self.assertEqual(frame.noise_dbm, -94)
+        self.assertEqual(frame.snr_db, 43)
+        self.assertEqual(frame.flags, 0x10)
+
+    def test_chained_vendor_namespaces_skip_both_blocks_and_parse_following_radiotap(self) -> None:
+        # 4 present words -> 20 bytes before fields.
+        # word0: Channel (4B -> offset 24) + Vendor NS 1 (6B + 1B payload -> offset 31)
+        # word1 (Vendor NS 1): vendor bit 0 ignored + Vendor NS 2 (1B pad -> offset 32, 6B + 2B -> offset 40)
+        # word2 (Vendor NS 2): vendor bit 1 ignored + Radiotap NS
+        # word3 (Radiotap NS): dBm signal (-57) + dBm noise (-93)
+        word0 = (1 << 31) | (1 << 30) | (1 << 3)
+        word1 = (1 << 31) | (1 << 30) | (1 << 0)
+        word2 = (1 << 31) | (1 << 29) | (1 << 1)
+        word3 = (1 << 5) | (1 << 6)
+        fields = bytearray()
+        fields.extend(struct.pack("<HH", 2462, 0x00A0))
+        fields.extend(struct.pack("<BBBBH", 0x00, 0x03, 0x7F, 0, 1))
+        fields.extend(b"\xaa")
+        fields.append(0x00)  # pad to 2-byte align for second vendor header
+        fields.extend(struct.pack("<BBBBH", 0x00, 0x10, 0x18, 2, 2))
+        fields.extend(b"\xbb\xcc")
+        fields.extend(struct.pack("<bb", -57, -93))
+        rt = _build_radiotap(present_words=[word0, word1, word2, word3], fields=bytes(fields))
+        fc = (0 << 2) | (8 << 4)
+        dot11 = (
+            struct.pack("<HH", fc, 0)
+            + _mac_bytes("ff:ff:ff:ff:ff:ff")
+            + _mac_bytes("aa:bb:cc:dd:ee:44")
+            + _mac_bytes("aa:bb:cc:dd:ee:44")
+        )
+        frame = wmp.parse_radiotap_frame(rt + dot11, ts=40.0)
+        self.assertIsNotNone(frame)
+        assert frame is not None
+        self.assertEqual(frame.freq_mhz, 2462)
+        self.assertEqual(frame.signal_dbm, -57)
+        self.assertEqual(frame.noise_dbm, -93)
+        self.assertEqual(frame.snr_db, 36)
+
+    def test_vendor_namespace_truncated_and_overflow_return_none(self) -> None:
+        # Truncated vendor header: only 5 bytes available after alignment
+        rt_trunc_hdr = _build_radiotap(
+            present_words=[1 << 30],
+            fields=b"\x00\x11\x22\x01\x02",
+        )
+        self.assertIsNone(wmp.parse_radiotap_header(rt_trunc_hdr))
+
+        # Vendor skip_length exceeds it_len (claims 10 bytes, only 2 present)
+        rt_oob_skip = _build_radiotap(
+            present_words=[1 << 30],
+            fields=struct.pack("<BBBBH", 0x00, 0x11, 0x22, 1, 10) + b"\x00\x00",
+        )
+        self.assertIsNone(wmp.parse_radiotap_header(rt_oob_skip))
+
+        # Chained vendor namespaces where the second vendor block overflows it_len
+        rt_chained_oob = _build_radiotap(
+            present_words=[(1 << 31) | (1 << 30), 1 << 30],
+            fields=(
+                struct.pack("<BBBBH", 0x00, 0x11, 0x22, 1, 2)
+                + b"\x01\x02"
+                + struct.pack("<BBBBH", 0x00, 0x33, 0x44, 2, 8)
+                + b"\x03\x04"
+            ),
+        )
+        self.assertIsNone(wmp.parse_radiotap_header(rt_chained_oob))
+
+    def test_invalid_dual_namespace_present_word_returns_none(self) -> None:
+        # Both bit 29 (Radiotap NS) and bit 30 (Vendor NS) set in word0
+        rt_word0 = _build_radiotap(
+            present_words=[(1 << 29) | (1 << 30)],
+            fields=b"\x00" * 8,
+        )
+        self.assertIsNone(wmp.parse_radiotap_header(rt_word0))
+
+        # Valid word0 followed by dual-namespace word1
+        rt_word1 = _build_radiotap(
+            present_words=[(1 << 31) | (1 << 5), (1 << 29) | (1 << 30)],
+            fields=struct.pack("<b", -55) + b"\x00" * 9,
+        )
+        self.assertIsNone(wmp.parse_radiotap_header(rt_word1))
+
+    def test_unknown_standard_bit_in_word0_stops_subsequent_words_safely(self) -> None:
+        word0 = (1 << 31) | (1 << 5) | (1 << 18)
+        word1 = 1 << 6
+        rt = _build_radiotap(
+            present_words=[word0, word1],
+            fields=struct.pack("<b", -55) + b"\x00" * 7,
+        )
+        fc = (0 << 2) | (8 << 4)
+        dot11 = (
+            struct.pack("<HH", fc, 0)
+            + _mac_bytes("ff:ff:ff:ff:ff:ff")
+            + _mac_bytes("aa:bb:cc:11:22:44")
+            + _mac_bytes("aa:bb:cc:11:22:44")
+        )
+        frame = wmp.parse_radiotap_frame(rt + dot11, ts=5.0)
+        self.assertIsNotNone(frame)
+        assert frame is not None
+        self.assertEqual(frame.signal_dbm, -55)
+        self.assertIsNone(frame.noise_dbm)
+        self.assertEqual(frame.bssid, "aa:bb:cc:11:22:44")
+
     def test_unknown_radiotap_bit_stops_safely_and_keeps_dot11(self) -> None:
         # Bit 5 (dBm signal) + unknown bit 18 -> preserves signal_dbm and still parses dot11
         present = (1 << 5) | (1 << 18)
@@ -4478,6 +4705,144 @@ class TestStateFileRestoreAndRefusalGuards(unittest.TestCase):
                 self.assertEqual(summary["status"], wmp.STATUS_STANDBY)
                 self.assertEqual(summary["reason"], expected_reason)
                 self.assertEqual(summary["detail"], enter_detail)
+
+    def test_run_capture_refusals_do_not_invoke_watchdog_or_mutate_sysfs_with_stale_state(self) -> None:
+        cases = [
+            (
+                "opt_in_refused",
+                False,
+                {},
+                wmp.REASON_OPT_IN_REQUIRED,
+            ),
+            (
+                "wifi_ssh_refused",
+                True,
+                {"SSH_CONNECTION": "192.168.1.50 51234 192.168.1.2 22"},
+                wmp.REASON_WIFI_TRANSPORT_REFUSED,
+            ),
+        ]
+        for case_name, allow_flag, run_env, expected_reason in cases:
+            with self.subTest(case=case_name):
+                with open(self.con_mode, "w", encoding="utf-8") as fh:
+                    fh.write("0\n")
+                runtime.write_json_atomic(
+                    self.state_file,
+                    {
+                        "active": True,
+                        "pid": 999999,
+                        "con_mode_path": self.con_mode,
+                        "original_con_mode": 1,
+                        "target_con_mode": 4,
+                        "ts": time.time() - 60.0,
+                    },
+                )
+                writes: list[int] = []
+                ip_calls: list[list[str]] = []
+                real_write = wmp._write_con_mode_value
+
+                def _track_write(path: str, value: int) -> str | None:
+                    writes.append(value)
+                    return real_write(path, value)
+
+                def _track_runner(cmd, timeout_s=5.0):
+                    argv = list(cmd)
+                    if argv[:3] == ["ip", "link", "set"]:
+                        ip_calls.append(argv)
+                    return self._ok_runner(cmd, timeout_s=timeout_s)
+
+                with mock.patch.object(wmp, "_write_con_mode_value", side_effect=_track_write):
+                    summary = wmp.run_capture(
+                        allow_monitor_mode=allow_flag,
+                        duration_s=0.05,
+                        con_mode_path=self.con_mode,
+                        lockfile=self.lockfile,
+                        state_file=self.state_file,
+                        jsonl_path=self.jsonl_file,
+                        packet_source=_FakePacketSource([]),
+                        poll_timeout_s=0.01,
+                        env=run_env,
+                        usb_state_path=self.usb_state,
+                        usb_functions_path=self.usb_functions,
+                        command_runner=_track_runner,
+                        sys_net_dir=self.sys_net_dir,
+                    )
+
+                self.assertEqual(summary["status"], wmp.STATUS_STANDBY)
+                self.assertEqual(summary["reason"], expected_reason)
+                self.assertIsNone(summary["watchdog"])
+                self.assertEqual(self._read_con_mode(), "0")
+                self.assertTrue(os.path.exists(self.state_file))
+                self.assertEqual(writes, [])
+                self.assertEqual(ip_calls, [])
+
+    def test_watchdog_restore_and_watchdog_only_clean_stale_state_without_mutating_non_monitor_con_mode(
+        self,
+    ) -> None:
+        for mode in ("controller", "watchdog_only"):
+            with self.subTest(mode=mode):
+                with open(self.con_mode, "w", encoding="utf-8") as fh:
+                    fh.write("0\n")
+                runtime.write_json_atomic(
+                    self.state_file,
+                    {
+                        "active": True,
+                        "pid": 999999,
+                        "con_mode_path": self.con_mode,
+                        "original_con_mode": 1,
+                        "target_con_mode": 4,
+                        "ts": time.time() - 60.0,
+                    },
+                )
+                writes: list[int] = []
+                ip_calls: list[list[str]] = []
+                real_write = wmp._write_con_mode_value
+
+                def _track_write(path: str, value: int) -> str | None:
+                    writes.append(value)
+                    return real_write(path, value)
+
+                def _track_runner(cmd, timeout_s=5.0):
+                    argv = list(cmd)
+                    if argv[:3] == ["ip", "link", "set"]:
+                        ip_calls.append(argv)
+                    return self._ok_runner(cmd, timeout_s=timeout_s)
+
+                with mock.patch.object(wmp, "_write_con_mode_value", side_effect=_track_write):
+                    if mode == "controller":
+                        ctrl = wmp.ConModeController(
+                            con_mode_path=self.con_mode,
+                            state_path=self.state_file,
+                            env={},
+                            usb_state_path=self.usb_state,
+                            usb_functions_path=self.usb_functions,
+                            command_runner=_track_runner,
+                            sys_net_dir=self.sys_net_dir,
+                        )
+                        res = ctrl.watchdog_restore()
+                    else:
+                        res = wmp.run_capture(
+                            watchdog_only=True,
+                            con_mode_path=self.con_mode,
+                            lockfile=self.lockfile,
+                            state_file=self.state_file,
+                            jsonl_path=self.jsonl_file,
+                            env={},
+                            usb_state_path=self.usb_state,
+                            usb_functions_path=self.usb_functions,
+                            command_runner=_track_runner,
+                            sys_net_dir=self.sys_net_dir,
+                        )
+                        self.assertEqual(res["kind"], "watchdog")
+
+                self.assertEqual(res["status"], wmp.STATUS_LIVE)
+                self.assertEqual(res["reason"], wmp.REASON_WATCHDOG_CLEAN)
+                self.assertFalse(res["restored"])
+                self.assertFalse(res["recovery_attempted"])
+                self.assertEqual(res["current_con_mode"], 0)
+                self.assertEqual(self._read_con_mode(), "0")
+                self.assertFalse(os.path.exists(self.state_file))
+                self.assertEqual(writes, [])
+                self.assertEqual(ip_calls, [])
 
 
 if __name__ == "__main__":
