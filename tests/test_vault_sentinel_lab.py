@@ -46,8 +46,10 @@ from deck.lab.vault_sentinel.io_utils import (
     append_bounded_jsonl,
     append_jsonl_durable,
     enforce_out_cap,
+    open_regular_readonly,
     release_exclusive_lock,
     write_json_atomic,
+    write_jsonl_durable_new,
 )
 from deck.lab.vault_sentinel.probe import run_capability_preflight, run_probe
 from deck.lab.vault_sentinel.sentinel import (
@@ -1797,6 +1799,417 @@ class TestSignedVaultLedgerAndVerification(unittest.TestCase):
                 self.assertTrue(ver["passed"], ver)
                 self.assertEqual(ver["verified_checkpoints"], 1)
 
+    def _build_signed_segment_row(
+        self,
+        *,
+        seq: int,
+        file_name: str,
+        size: int,
+        sha256_hex: str,
+        prev_chain_hash: str,
+        key_bytes: bytes,
+        key_id: str,
+        nonce_seed: int,
+    ) -> dict[str, object]:
+        entry_core: dict[str, object] = {
+            "seq": seq,
+            "file_name": file_name,
+            "size": size,
+            "sha256": sha256_hex,
+            "prev_chain_hash": prev_chain_hash,
+            "ts": f"2026-01-01T00:00:{seq:02d}Z",
+            "hwrng_nonce": f"{nonce_seed:032x}",
+            "key_id": key_id,
+            "algorithm": "HMAC-SHA256",
+        }
+        chain_hash = compute_chain_hash(entry_core)
+        sig = compute_entry_signature(key_bytes, entry_core, chain_hash)
+        row = dict(entry_core)
+        row["chain_hash"] = chain_hash
+        row["signature"] = sig
+        return row
+
+    def test_duplicate_file_name_single_epoch_rejected_by_verify_gates_and_seal(
+        self,
+    ) -> None:
+        from deck.lab.vault_sentinel import LEDGER_GENESIS_HASH
+
+        dup_out = self.root / "dup_single_out"
+        dup_out.mkdir()
+        key_path = dup_out / "vault_key.json"
+        ledger_path = dup_out / "vault_ledger.jsonl"
+
+        key_bytes, key_meta = anchor_or_load_signing_key(
+            key_path=key_path,
+            hwrng_path=self.hwrng,
+            allow_create=True,
+        )
+        key_id = str(key_meta["key_id"])
+
+        fname, fpath, digest = self.segments[0]
+        fsize = fpath.stat().st_size
+
+        prev = LEDGER_GENESIS_HASH
+        for seq in range(1, 6):
+            row = self._build_signed_segment_row(
+                seq=seq,
+                file_name=fname,
+                size=fsize,
+                sha256_hex=digest,
+                prev_chain_hash=prev,
+                key_bytes=key_bytes,
+                key_id=key_id,
+                nonce_seed=0x1000 + seq,
+            )
+            append_jsonl_durable(ledger_path, row)
+            prev = str(row["chain_hash"])
+
+        ver = verify_ledger_and_files(
+            ledger_path=ledger_path,
+            key_path=key_path,
+            ring_dirs=(self.ring_dir,),
+            check_files=True,
+        )
+        self.assertFalse(ver["passed"], ver)
+        self.assertEqual(ver["verified_count"], 1)
+        dup_name_errs = [e for e in ver["errors"] if e["err"] == "duplicate_file_name"]
+        self.assertEqual(len(dup_name_errs), 4)
+        self.assertEqual([e["line"] for e in dup_name_errs], [2, 3, 4, 5])
+
+        ver_no_files = verify_ledger_and_files(
+            ledger_path=ledger_path,
+            key_path=key_path,
+            ring_dirs=(self.ring_dir,),
+            check_files=False,
+        )
+        self.assertFalse(ver_no_files["passed"], ver_no_files)
+        self.assertEqual(ver_no_files["verified_count"], 1)
+        self.assertEqual(
+            [e["err"] for e in ver_no_files["errors"]],
+            ["duplicate_file_name"] * 4,
+        )
+
+        tamper = run_tamper_detection_check(
+            ledger_path=ledger_path,
+            key_path=key_path,
+            ring_dirs=(self.ring_dir,),
+            out_dir=dup_out,
+            usb_eviction_key_path=self.usb_eviction_key_path,
+        )
+        self.assertFalse(tamper["passed"], tamper)
+        self.assertEqual(tamper["reason"], "baseline_verification_failed")
+
+        write_json_atomic(
+            dup_out / "latest_probe.json",
+            {
+                "preflight": {
+                    "hwrng": {"live_read_ok": True},
+                    "debugfs": {"state": "DEBUGFS_READY"},
+                    "ring_manifest": {"accessible": True},
+                }
+            },
+        )
+        g1 = evaluate_gate_1(
+            dup_out,
+            usb_eviction_key_path=self.usb_eviction_key_path,
+        )
+        self.assertEqual(g1["status"], "FAIL", g1)
+
+        g3 = evaluate_gate_3(
+            dup_out,
+            ring_dirs=(self.ring_dir,),
+            usb_eviction_key_path=self.usb_eviction_key_path,
+        )
+        self.assertEqual(g3["status"], "FAIL", g3)
+        self.assertEqual(g3["verified_count"], 1)
+
+        seal_res = seal_ring_manifest(
+            out_dir=dup_out,
+            rfdb_path=self.rfdb,
+            ring_dirs=(self.ring_dir,),
+            hwrng_path=self.hwrng,
+        )
+        self.assertEqual(seal_res["state"], STATE_DEGRADED_LEDGER_CORRUPT, seal_res)
+        self.assertEqual(seal_res["error"]["err"], "duplicate_file_name")
+
+    def test_duplicate_file_name_across_epochs_rejected(self) -> None:
+        from deck.lab.vault_sentinel import LEDGER_GENESIS_HASH
+
+        dup_out = self.root / "dup_multi_epoch_out"
+        dup_out.mkdir()
+        key_path = dup_out / "vault_key.json"
+        epoch1_path = dup_out / "vault_ledger.000001.jsonl"
+        ledger_path = dup_out / "vault_ledger.jsonl"
+
+        key_bytes, key_meta = anchor_or_load_signing_key(
+            key_path=key_path,
+            hwrng_path=self.hwrng,
+            allow_create=True,
+        )
+        key_id = str(key_meta["key_id"])
+
+        fname1, fpath1, digest1 = self.segments[0]
+        fname2, fpath2, digest2 = self.segments[1]
+
+        row1 = self._build_signed_segment_row(
+            seq=1,
+            file_name=fname1,
+            size=fpath1.stat().st_size,
+            sha256_hex=digest1,
+            prev_chain_hash=LEDGER_GENESIS_HASH,
+            key_bytes=key_bytes,
+            key_id=key_id,
+            nonce_seed=0x2001,
+        )
+        append_jsonl_durable(epoch1_path, row1)
+
+        row2 = self._build_signed_segment_row(
+            seq=2,
+            file_name=fname2,
+            size=fpath2.stat().st_size,
+            sha256_hex=digest2,
+            prev_chain_hash=str(row1["chain_hash"]),
+            key_bytes=key_bytes,
+            key_id=key_id,
+            nonce_seed=0x2002,
+        )
+        append_jsonl_durable(epoch1_path, row2)
+
+        ckpt_core: dict[str, object] = {
+            "row_type": CHECKPOINT_ROW_TYPE,
+            "seq": 3,
+            "prev_epoch_file": epoch1_path.name,
+            "prev_epoch_seq": 2,
+            "prev_chain_hash": str(row2["chain_hash"]),
+            "ts": "2026-01-01T00:00:03Z",
+            "hwrng_nonce": f"{0x2003:032x}",
+            "key_id": key_id,
+            "algorithm": "HMAC-SHA256",
+        }
+        ckpt_chain = compute_chain_hash(ckpt_core)
+        ckpt_sig = compute_entry_signature(key_bytes, ckpt_core, ckpt_chain)
+        ckpt_row = dict(ckpt_core)
+        ckpt_row["chain_hash"] = ckpt_chain
+        ckpt_row["signature"] = ckpt_sig
+        append_jsonl_durable(ledger_path, ckpt_row)
+
+        # Duplicate fname1 in second epoch
+        row4 = self._build_signed_segment_row(
+            seq=4,
+            file_name=fname1,
+            size=fpath1.stat().st_size,
+            sha256_hex=digest1,
+            prev_chain_hash=ckpt_chain,
+            key_bytes=key_bytes,
+            key_id=key_id,
+            nonce_seed=0x2004,
+        )
+        append_jsonl_durable(ledger_path, row4)
+
+        ver = verify_ledger_and_files(
+            ledger_path=ledger_path,
+            key_path=key_path,
+            ring_dirs=(self.ring_dir,),
+            check_files=True,
+        )
+        self.assertFalse(ver["passed"], ver)
+        self.assertEqual(ver["verified_count"], 2)
+        self.assertEqual(ver["verified_checkpoints"], 1)
+        self.assertTrue(
+            any(
+                e["err"] == "duplicate_file_name"
+                and e["file"] == ledger_path.name
+                and e["line"] == 2
+                for e in ver["errors"]
+            ),
+            ver["errors"],
+        )
+
+        ver_no_files = verify_ledger_and_files(
+            ledger_path=ledger_path,
+            key_path=key_path,
+            ring_dirs=(self.ring_dir,),
+            check_files=False,
+        )
+        self.assertFalse(ver_no_files["passed"], ver_no_files)
+        self.assertEqual(
+            [e["err"] for e in ver_no_files["errors"]],
+            ["duplicate_file_name"],
+        )
+
+        seal_res = seal_ring_manifest(
+            out_dir=dup_out,
+            rfdb_path=self.rfdb,
+            ring_dirs=(self.ring_dir,),
+            hwrng_path=self.hwrng,
+        )
+        self.assertEqual(seal_res["state"], STATE_DEGRADED_LEDGER_CORRUPT, seal_res)
+        self.assertEqual(seal_res["error"]["err"], "duplicate_file_name")
+
+    def test_usb_path_alias_rejected_while_distinct_colliding_files_pass(self) -> None:
+        from deck.lab.vault_sentinel import LEDGER_GENESIS_HASH
+
+        usb_ring = self.root / "usb_ring"
+        usb_ring.mkdir()
+
+        usb_only_name = "usb_alias_target.dlf"
+        usb_only_payload = b"SINGLE-PHYSICAL-USB-RING-SEGMENT-PAYLOAD"
+        (usb_ring / usb_only_name).write_bytes(usb_only_payload)
+        usb_only_sha = hashlib.sha256(usb_only_payload).hexdigest()
+
+        shared_name = "colliding_dual.dlf"
+        local_payload = b"LOCAL-RING-DISTINCT-PAYLOAD"
+        usb_payload = b"USB-RING-DISTINCT-PAYLOAD!!"
+        (self.ring_dir / shared_name).write_bytes(local_payload)
+        (usb_ring / shared_name).write_bytes(usb_payload)
+        local_sha = hashlib.sha256(local_payload).hexdigest()
+        usb_sha = hashlib.sha256(usb_payload).hexdigest()
+
+        # hash_confined_ring_file returns identical resolved_path for bare & usb__ alias,
+        # and distinct resolved_path for colliding local vs USB files.
+        h_bare = hash_confined_ring_file(usb_only_name, ring_dirs=(self.ring_dir, usb_ring))
+        h_pref = hash_confined_ring_file("usb__" + usb_only_name, ring_dirs=(self.ring_dir, usb_ring))
+        self.assertTrue(h_bare["ok"])
+        self.assertTrue(h_pref["ok"])
+        self.assertEqual(h_bare["resolved_path"], h_pref["resolved_path"])
+
+        h_local = hash_confined_ring_file(shared_name, ring_dirs=(self.ring_dir, usb_ring))
+        h_usb = hash_confined_ring_file("usb__" + shared_name, ring_dirs=(self.ring_dir, usb_ring))
+        self.assertTrue(h_local["ok"])
+        self.assertTrue(h_usb["ok"])
+        self.assertNotEqual(h_local["resolved_path"], h_usb["resolved_path"])
+
+        # 1. Forged ledger with bare + usb__ rows pointing to the same usb_ring file must fail
+        alias_out = self.root / "alias_verify_out"
+        alias_out.mkdir()
+        key_path = alias_out / "vault_key.json"
+        ledger_path = alias_out / "vault_ledger.jsonl"
+        key_bytes, key_meta = anchor_or_load_signing_key(
+            key_path=key_path,
+            hwrng_path=self.hwrng,
+            allow_create=True,
+        )
+        key_id = str(key_meta["key_id"])
+
+        row1 = self._build_signed_segment_row(
+            seq=1,
+            file_name=usb_only_name,
+            size=len(usb_only_payload),
+            sha256_hex=usb_only_sha,
+            prev_chain_hash=LEDGER_GENESIS_HASH,
+            key_bytes=key_bytes,
+            key_id=key_id,
+            nonce_seed=0x3001,
+        )
+        row2 = self._build_signed_segment_row(
+            seq=2,
+            file_name="usb__" + usb_only_name,
+            size=len(usb_only_payload),
+            sha256_hex=usb_only_sha,
+            prev_chain_hash=str(row1["chain_hash"]),
+            key_bytes=key_bytes,
+            key_id=key_id,
+            nonce_seed=0x3002,
+        )
+        append_jsonl_durable(ledger_path, row1)
+        append_jsonl_durable(ledger_path, row2)
+
+        ver = verify_ledger_and_files(
+            ledger_path=ledger_path,
+            key_path=key_path,
+            ring_dirs=(self.ring_dir, usb_ring),
+            check_files=True,
+        )
+        self.assertFalse(ver["passed"], ver)
+        self.assertEqual(ver["verified_count"], 1)
+        self.assertEqual(
+            [e["err"] for e in ver["errors"]],
+            ["duplicate_resolved_path"],
+        )
+        self.assertEqual(ver["errors"][0]["line"], 2)
+
+        tamper = run_tamper_detection_check(
+            ledger_path=ledger_path,
+            key_path=key_path,
+            ring_dirs=(self.ring_dir, usb_ring),
+            out_dir=alias_out,
+            usb_eviction_key_path=self.usb_eviction_key_path,
+        )
+        self.assertFalse(tamper["passed"], tamper)
+
+        g3 = evaluate_gate_3(
+            alias_out,
+            ring_dirs=(self.ring_dir, usb_ring),
+            usb_eviction_key_path=self.usb_eviction_key_path,
+        )
+        self.assertEqual(g3["status"], "FAIL", g3)
+
+        # 2. seal_ring_manifest skips aliased physical file in the same run,
+        # while sealing distinct colliding local and USB files cleanly.
+        alias_db = self.root / "alias_rf.db"
+        conn = sqlite3.connect(str(alias_db))
+        try:
+            conn.execute(
+                "CREATE TABLE ring_manifest(path TEXT PRIMARY KEY, size INTEGER, sha TEXT, ts REAL)"
+            )
+            conn.execute(
+                "INSERT INTO ring_manifest VALUES(?,?,?,?)",
+                (usb_only_name, len(usb_only_payload), usb_only_sha[:32], 1700000101.0),
+            )
+            conn.execute(
+                "INSERT INTO ring_manifest VALUES(?,?,?,?)",
+                ("usb__" + usb_only_name, len(usb_only_payload), usb_only_sha[:32], 1700000102.0),
+            )
+            conn.execute(
+                "INSERT INTO ring_manifest VALUES(?,?,?,?)",
+                (shared_name, len(local_payload), local_sha[:32], 1700000103.0),
+            )
+            conn.execute(
+                "INSERT INTO ring_manifest VALUES(?,?,?,?)",
+                ("usb__" + shared_name, len(usb_payload), usb_sha[:32], 1700000104.0),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        seal_out = self.root / "alias_seal_out"
+        seal_res = seal_ring_manifest(
+            out_dir=seal_out,
+            rfdb_path=alias_db,
+            ring_dirs=(self.ring_dir, usb_ring),
+            hwrng_path=self.hwrng,
+        )
+        self.assertEqual(seal_res["state"], STATE_LIVE_VAULT_SEALED, seal_res)
+        self.assertEqual(seal_res["sealed_new"], 3)
+        self.assertEqual(
+            seal_res["skipped"],
+            [{"file_name": "usb__" + usb_only_name, "reason": "duplicate_resolved_path"}],
+        )
+
+        ver_sealed = verify_ledger_and_files(
+            ledger_path=seal_out / "vault_ledger.jsonl",
+            key_path=seal_out / "vault_key.json",
+            ring_dirs=(self.ring_dir, usb_ring),
+        )
+        self.assertTrue(ver_sealed["passed"], ver_sealed)
+        self.assertEqual(ver_sealed["verified_count"], 3)
+        self.assertEqual(ver_sealed["errors"], [])
+
+        # 3. Cross-run alias: re-running seal_ring_manifest still skips the usb__ alias
+        seal_res2 = seal_ring_manifest(
+            out_dir=seal_out,
+            rfdb_path=alias_db,
+            ring_dirs=(self.ring_dir, usb_ring),
+            hwrng_path=self.hwrng,
+        )
+        self.assertEqual(seal_res2["state"], STATE_LIVE_VAULT_SEALED, seal_res2)
+        self.assertEqual(seal_res2["sealed_new"], 0)
+        self.assertEqual(seal_res2["total_sealed"], 3)
+        self.assertEqual(
+            seal_res2["skipped"],
+            [{"file_name": "usb__" + usb_only_name, "reason": "duplicate_resolved_path"}],
+        )
+
 
 class TestTracepointSentinelAndRotation(unittest.TestCase):
     def setUp(self) -> None:
@@ -2128,6 +2541,159 @@ class TestTracepointSentinelAndRotation(unittest.TestCase):
             json.loads(durable_file.read_text(encoding="utf-8").strip()),
             {"seq": 1},
         )
+
+    def test_open_regular_readonly_and_write_jsonl_durable_new_reject_fifos_and_special_files(
+        self,
+    ) -> None:
+        self.out_dir.mkdir(parents=True, exist_ok=True)
+        victim = self.out_dir / "victim.txt"
+        victim.write_text("KEEP-ME\n", encoding="utf-8")
+
+        # Missing file preserves FileNotFoundError for open_regular_readonly
+        with self.assertRaises(FileNotFoundError):
+            open_regular_readonly(self.out_dir / "does_not_exist.jsonl")
+
+        # Symlink rejected with ELOOP
+        sym = self.out_dir / "link.jsonl"
+        os.symlink(victim, sym)
+        with self.assertRaises(OSError) as ctx_ro_sym:
+            open_regular_readonly(sym)
+        self.assertEqual(ctx_ro_sym.exception.errno, errno.ELOOP)
+        with self.assertRaises(OSError) as ctx_wr_sym:
+            write_jsonl_durable_new(sym, {"seq": 1})
+        self.assertEqual(ctx_wr_sym.exception.errno, errno.ELOOP)
+        self.assertEqual(victim.read_text(encoding="utf-8"), "KEEP-ME\n")
+
+        # Directory rejected with EINVAL
+        dir_target = self.out_dir / "dir_target.jsonl"
+        dir_target.mkdir()
+        with self.assertRaises(OSError) as ctx_ro_dir:
+            open_regular_readonly(dir_target)
+        self.assertEqual(ctx_ro_dir.exception.errno, errno.EINVAL)
+        with self.assertRaises(OSError) as ctx_wr_dir:
+            write_jsonl_durable_new(dir_target, {"seq": 1})
+        self.assertEqual(ctx_wr_dir.exception.errno, errno.EINVAL)
+
+        # FIFO rejected with EINVAL immediately without blocking
+        fifo = self.out_dir / "vault_ledger.rollover.staging.jsonl"
+        os.mkfifo(fifo)
+        t0 = time.monotonic()
+        with self.assertRaises(OSError) as ctx_ro_fifo:
+            open_regular_readonly(fifo)
+        self.assertEqual(ctx_ro_fifo.exception.errno, errno.EINVAL)
+        with self.assertRaises(OSError) as ctx_wr_fifo:
+            write_jsonl_durable_new(fifo, {"seq": 1})
+        self.assertEqual(ctx_wr_fifo.exception.errno, errno.EINVAL)
+        self.assertLess(time.monotonic() - t0, 1.0)
+
+        # TOCTOU race: regular file swapped to FIFO between lstat and open
+        race_ro = self.out_dir / "race_ro.jsonl"
+        race_ro.write_text('{"ok":true}\n', encoding="utf-8")
+        real_lstat = os.lstat
+        ro_swapped = {"done": False}
+
+        def _swap_ro_to_fifo(p: os.PathLike[str] | str) -> os.stat_result:
+            st = real_lstat(p)
+            if os.fspath(p) == str(race_ro) and not ro_swapped["done"]:
+                ro_swapped["done"] = True
+                os.unlink(race_ro)
+                os.mkfifo(race_ro)
+            return st
+
+        t1 = time.monotonic()
+        with mock.patch("deck.lab.vault_sentinel.io_utils.os.lstat", side_effect=_swap_ro_to_fifo):
+            with self.assertRaises(OSError) as ctx_race_ro:
+                open_regular_readonly(race_ro)
+        self.assertEqual(ctx_race_ro.exception.errno, errno.EINVAL)
+        self.assertLess(time.monotonic() - t1, 1.0)
+
+        race_wr = self.out_dir / "race_wr.jsonl"
+        race_wr.write_text('{"old":true}\n', encoding="utf-8")
+        wr_swapped = {"done": False}
+
+        def _swap_wr_to_fifo(p: os.PathLike[str] | str) -> os.stat_result:
+            st = real_lstat(p)
+            if os.fspath(p) == str(race_wr) and not wr_swapped["done"]:
+                wr_swapped["done"] = True
+                os.unlink(race_wr)
+                os.mkfifo(race_wr)
+            return st
+
+        t2 = time.monotonic()
+        with mock.patch("deck.lab.vault_sentinel.io_utils.os.lstat", side_effect=_swap_wr_to_fifo):
+            with self.assertRaises(OSError) as ctx_race_wr:
+                write_jsonl_durable_new(race_wr, {"new": True})
+        self.assertEqual(ctx_race_wr.exception.errno, errno.EINVAL)
+        self.assertLess(time.monotonic() - t2, 1.0)
+
+        # Regular file creation, replacement, fsync, and readonly open still work
+        reg = self.out_dir / "nested" / "regular.jsonl"
+        with mock.patch("deck.lab.vault_sentinel.io_utils.os.fsync", wraps=os.fsync) as mock_fsync:
+            written = write_jsonl_durable_new(reg, {"seq": 42, "msg": "ok"})
+        self.assertGreater(written, 0)
+        self.assertEqual(mock_fsync.call_count, 1)
+        with open_regular_readonly(reg) as fh:
+            self.assertEqual(json.loads(fh.read().strip()), {"seq": 42, "msg": "ok"})
+
+    def test_enforce_out_cap_resists_symlink_and_fifo_swap_on_keep_file(
+        self,
+    ) -> None:
+        self.out_dir.mkdir(parents=True, exist_ok=True)
+        external_victim = self.root / "external_victim.txt"
+        external_payload = b"V" * 420
+        external_victim.write_bytes(external_payload)
+
+        # 1. Symlink swap on keep_file between lstat scan and truncation must not truncate victim
+        keep_path = self.out_dir / "anomalies.jsonl"
+        keep_path.write_bytes(b"A" * 500)
+        real_lstat = os.lstat
+        swapped = {"done": False}
+
+        def _swap_keep_to_symlink(p: os.PathLike[str] | str) -> os.stat_result:
+            st = real_lstat(p)
+            if os.fspath(p) == str(keep_path) and not swapped["done"]:
+                swapped["done"] = True
+                os.unlink(keep_path)
+                os.symlink(external_victim, keep_path)
+            return st
+
+        with mock.patch("deck.lab.vault_sentinel.io_utils.os.lstat", side_effect=_swap_keep_to_symlink):
+            removed_sym = enforce_out_cap(
+                self.out_dir, max_bytes=100, keep_file=keep_path.name
+            )
+        self.assertEqual(removed_sym, [])
+        self.assertEqual(external_victim.read_bytes(), external_payload)
+        keep_path.unlink()
+
+        # 2. FIFO swap on keep_file between lstat scan and truncation must fail fast without hanging
+        keep_path.write_bytes(b"B" * 500)
+        fifo_swapped = {"done": False}
+
+        def _swap_keep_to_fifo(p: os.PathLike[str] | str) -> os.stat_result:
+            st = real_lstat(p)
+            if os.fspath(p) == str(keep_path) and not fifo_swapped["done"]:
+                fifo_swapped["done"] = True
+                os.unlink(keep_path)
+                os.mkfifo(keep_path)
+            return st
+
+        t0 = time.monotonic()
+        with mock.patch("deck.lab.vault_sentinel.io_utils.os.lstat", side_effect=_swap_keep_to_fifo):
+            removed_fifo = enforce_out_cap(
+                self.out_dir, max_bytes=100, keep_file=keep_path.name
+            )
+        self.assertLess(time.monotonic() - t0, 1.0)
+        self.assertEqual(removed_fifo, [])
+        keep_path.unlink()
+
+        # 3. Normal regular keep_file is still truncated via descriptor when over cap
+        keep_path.write_bytes(b"C" * 500)
+        removed_ok = enforce_out_cap(
+            self.out_dir, max_bytes=100, keep_file=keep_path.name
+        )
+        self.assertEqual(removed_ok, ["anomalies.jsonl:truncated"])
+        self.assertEqual(keep_path.stat().st_size, 0)
+        self.assertEqual(external_victim.read_bytes(), external_payload)
 
     def test_enforce_out_cap_protects_active_and_archived_ledger_epochs(
         self,

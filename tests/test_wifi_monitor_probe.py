@@ -316,8 +316,9 @@ class TestRadiotapAndDot11Parser(unittest.TestCase):
         self.assertEqual(frame.bssid, "12:34:56:78:9a:bc")
 
     def test_extended_present_words_parse_signal_and_noise_from_word1(self) -> None:
-        # word0 carries Channel; word1 carries dBm signal (-52), dBm noise (-95), antenna (1)
-        word0 = (1 << 31) | (1 << 3)
+        # word0 carries Channel and bit 29 (Radiotap NS reset);
+        # word1 carries dBm signal (-52), dBm noise (-95), antenna (1)
+        word0 = (1 << 31) | (1 << 29) | (1 << 3)
         word1 = (1 << 5) | (1 << 6) | (1 << 11)
         fields = struct.pack("<HHbbB", 5180, 0x0140, -52, -95, 1)
         rt = _build_radiotap(present_words=[word0, word1], fields=fields)
@@ -363,8 +364,9 @@ class TestRadiotapAndDot11Parser(unittest.TestCase):
             + _mac_bytes("aa:bb:cc:dd:ee:22")
         )
 
-        # Both words have valid signal/noise/antenna and flags: keep first scalar, bitwise-OR flags.
-        word0 = (1 << 31) | (1 << 1) | (1 << 5) | (1 << 6) | (1 << 11)
+        # Both words have valid signal/noise/antenna and flags (bit 29 resets to standard NS):
+        # keep first scalar, bitwise-OR flags.
+        word0 = (1 << 31) | (1 << 29) | (1 << 1) | (1 << 5) | (1 << 6) | (1 << 11)
         word1 = (1 << 1) | (1 << 5) | (1 << 6) | (1 << 11)
         fields = struct.pack("<BbbBBbbB", 0x10, -48, -91, 0, 0x02, -62, -96, 1)
         pkt = _build_radiotap(present_words=[word0, word1], fields=fields) + dot11
@@ -398,6 +400,145 @@ class TestRadiotapAndDot11Parser(unittest.TestCase):
         self.assertEqual(hdr.noise_dbm, -94)
         self.assertEqual(hdr.antenna, 0)
         self.assertIsNone(wmp.parse_radiotap_frame(pkt_sentinel, ts=20.0))
+
+    def test_extended_present_bit_33_does_not_alias_badfcs_flags(self) -> None:
+        # word0 sets bit 31 (ext) WITHOUT bit 29 (Radiotap NS), plus Channel (bit 3) and signal (bit 5).
+        # word1 sets bit 1 -> extended field bit 33 (not standard bit 1 Flags).
+        # Payload byte 0x40 (RADIOTAP_FLAG_BADFCS) must NOT be interpreted as Flags or drop the frame.
+        word0 = (1 << 31) | (1 << 3) | (1 << 5)
+        word1 = 1 << 1
+        fields = struct.pack("<HHbB", 5180, 0x0140, -54, wmp.RADIOTAP_FLAG_BADFCS)
+        rt = _build_radiotap(present_words=[word0, word1], fields=fields)
+        fc = (0 << 2) | (8 << 4)
+        dot11 = (
+            struct.pack("<HH", fc, 0)
+            + _mac_bytes("ff:ff:ff:ff:ff:ff")
+            + _mac_bytes("aa:bb:cc:dd:ee:55")
+            + _mac_bytes("aa:bb:cc:dd:ee:55")
+        )
+        pkt = rt + dot11
+
+        hdr = wmp.parse_radiotap_header(pkt)
+        self.assertIsNotNone(hdr)
+        assert hdr is not None
+        self.assertEqual(hdr.header_len, len(rt))
+        self.assertEqual(hdr.freq_mhz, 5180)
+        self.assertEqual(hdr.signal_dbm, -54)
+        self.assertIsNone(hdr.flags)
+
+        frame = wmp.parse_radiotap_frame(pkt, ts=50.0)
+        self.assertIsNotNone(frame)
+        assert frame is not None
+        self.assertIsNone(frame.flags)
+        self.assertEqual(frame.freq_mhz, 5180)
+        self.assertEqual(frame.signal_dbm, -54)
+        self.assertEqual(frame.bssid, "aa:bb:cc:dd:ee:55")
+
+    def test_extended_present_bit_37_does_not_fabricate_signal_dbm(self) -> None:
+        # word0 sets bit 31 (ext) WITHOUT bit 29 (Radiotap NS), plus Channel (bit 3) only.
+        # word1 sets bit 5 -> extended field bit 37 (not standard bit 5 dBm Antenna Signal).
+        # Payload byte -42 must NOT fabricate signal_dbm or enter RssiBinAggregator.
+        word0 = (1 << 31) | (1 << 3)
+        word1 = 1 << 5
+        fields = struct.pack("<HHb", 2437, 0x00A0, -42)
+        rt = _build_radiotap(present_words=[word0, word1], fields=fields)
+        fc = (0 << 2) | (8 << 4)
+        dot11 = (
+            struct.pack("<HH", fc, 0)
+            + _mac_bytes("ff:ff:ff:ff:ff:ff")
+            + _mac_bytes("aa:bb:cc:dd:ee:66")
+            + _mac_bytes("aa:bb:cc:dd:ee:66")
+        )
+        pkt = rt + dot11
+
+        hdr = wmp.parse_radiotap_header(pkt)
+        self.assertIsNotNone(hdr)
+        assert hdr is not None
+        self.assertEqual(hdr.header_len, len(rt))
+        self.assertEqual(hdr.freq_mhz, 2437)
+        self.assertIsNone(hdr.signal_dbm)
+
+        frame = wmp.parse_radiotap_frame(pkt, ts=60.0)
+        self.assertIsNotNone(frame)
+        assert frame is not None
+        self.assertIsNone(frame.signal_dbm)
+        self.assertEqual(frame.bssid, "aa:bb:cc:dd:ee:66")
+
+        agg = wmp.RssiBinAggregator(bin_ms=100)
+        self.assertIsNone(agg.add_frame(frame))
+        flushed = agg.flush()
+        assert flushed is not None
+        self.assertEqual(flushed["bssids"]["aa:bb:cc:dd:ee:66"]["count"], 1)
+        self.assertIsNone(flushed["bssids"]["aa:bb:cc:dd:ee:66"]["rssi_mean_dbm"])
+
+    def test_extended_present_bit_32_does_not_overrun_as_tsft(self) -> None:
+        # word0 sets bit 31 (ext) WITHOUT bit 29 (Radiotap NS), plus Channel (bit 3) and signal (bit 5).
+        # word1 sets bit 0 -> extended field bit 32 (not standard bit 0 8-byte TSFT).
+        # Only 2 bytes follow word0 fields; aliasing onto TSFT would fail with an 8-byte overrun (None).
+        word0 = (1 << 31) | (1 << 3) | (1 << 5)
+        word1 = 1 << 0
+        fields = struct.pack("<HHbH", 5200, 0x0140, -61, 0x1234)
+        rt = _build_radiotap(present_words=[word0, word1], fields=fields)
+        fc = (0 << 2) | (8 << 4)
+        dot11 = (
+            struct.pack("<HH", fc, 0)
+            + _mac_bytes("ff:ff:ff:ff:ff:ff")
+            + _mac_bytes("aa:bb:cc:dd:ee:77")
+            + _mac_bytes("aa:bb:cc:dd:ee:77")
+        )
+        pkt = rt + dot11
+
+        hdr = wmp.parse_radiotap_header(pkt)
+        self.assertIsNotNone(hdr)
+        assert hdr is not None
+        self.assertEqual(hdr.header_len, len(rt))
+        self.assertIsNone(hdr.tsft_us)
+        self.assertEqual(hdr.freq_mhz, 5200)
+        self.assertEqual(hdr.signal_dbm, -61)
+
+        frame = wmp.parse_radiotap_frame(pkt, ts=70.0)
+        self.assertIsNotNone(frame)
+        assert frame is not None
+        self.assertIsNone(frame.tsft_us)
+        self.assertEqual(frame.freq_mhz, 5200)
+        self.assertEqual(frame.signal_dbm, -61)
+        self.assertEqual(frame.bssid, "aa:bb:cc:dd:ee:77")
+
+    def test_empty_extended_continuation_word_then_radiotap_ns_reset(self) -> None:
+        # word0: Channel (bit 3) + ext (bit 31), no bit 29 -> ns_word_index advances to 1.
+        # word1: empty continuation word (bits 0..28 all 0) + bit 29 (Radiotap NS reset) + bit 31 (ext).
+        #   Must NOT trigger stop_parsing; bit 29 resets ns_word_index back to 0 for word2.
+        # word2: standard dBm signal (bit 5 = -49) + dBm noise (bit 6 = -92).
+        word0 = (1 << 31) | (1 << 3)
+        word1 = (1 << 31) | (1 << 29)
+        word2 = (1 << 5) | (1 << 6)
+        fields = struct.pack("<HHbb", 5240, 0x0140, -49, -92)
+        rt = _build_radiotap(present_words=[word0, word1, word2], fields=fields)
+        fc = (0 << 2) | (8 << 4)
+        dot11 = (
+            struct.pack("<HH", fc, 0)
+            + _mac_bytes("ff:ff:ff:ff:ff:ff")
+            + _mac_bytes("aa:bb:cc:dd:ee:88")
+            + _mac_bytes("aa:bb:cc:dd:ee:88")
+        )
+        pkt = rt + dot11
+
+        hdr = wmp.parse_radiotap_header(pkt)
+        self.assertIsNotNone(hdr)
+        assert hdr is not None
+        self.assertEqual(hdr.header_len, len(rt))
+        self.assertEqual(hdr.freq_mhz, 5240)
+        self.assertEqual(hdr.signal_dbm, -49)
+        self.assertEqual(hdr.noise_dbm, -92)
+
+        frame = wmp.parse_radiotap_frame(pkt, ts=80.0)
+        self.assertIsNotNone(frame)
+        assert frame is not None
+        self.assertEqual(frame.freq_mhz, 5240)
+        self.assertEqual(frame.signal_dbm, -49)
+        self.assertEqual(frame.noise_dbm, -92)
+        self.assertEqual(frame.snr_db, 43)
+        self.assertEqual(frame.bssid, "aa:bb:cc:dd:ee:88")
 
     def test_vendor_to_radiotap_namespace_transition_and_badfcs_rejection(self) -> None:
         fc = (0 << 2) | (8 << 4)
@@ -4741,6 +4882,309 @@ class TestStateFileRestoreAndRefusalGuards(unittest.TestCase):
                 self.assertFalse(os.path.exists(self.state_file))
                 self.assertEqual(writes, [])
                 self.assertEqual(ip_calls, [])
+
+
+class TestRuntimeRootPathResolution(unittest.TestCase):
+    """Verify dynamic DECK_LAB_RUNTIME_ROOT resolution in run_capture() and main()."""
+
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.mkdtemp(prefix="wifi_mon_runtime_root_")
+        self.runtime_root = os.path.join(self.tmpdir, "runtime_root")
+        self.explicit_dir = os.path.join(self.tmpdir, "explicit")
+        os.makedirs(self.explicit_dir, exist_ok=True)
+        self.con_mode = os.path.join(self.tmpdir, "con_mode")
+        with open(self.con_mode, "w", encoding="utf-8") as fh:
+            fh.write("0\n")
+        self.usb_state = os.path.join(self.tmpdir, "usb_state")
+        self.usb_functions = os.path.join(self.tmpdir, "usb_functions")
+        with open(self.usb_state, "w", encoding="utf-8") as fh:
+            fh.write("CONFIGURED\n")
+        with open(self.usb_functions, "w", encoding="utf-8") as fh:
+            fh.write("adb\n")
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def test_run_capture_resolves_default_paths_from_runtime_root(self) -> None:
+        env = {runtime.ENV_RUNTIME_ROOT: self.runtime_root}
+        expected_lock = str(prima_con_mode.default_con_mode_lockfile(env=env))
+        expected_state = str(
+            runtime.lab_runtime_path(wmp.MODULE_NAME, "con_mode_state.json", env=env)
+        )
+        expected_jsonl = str(
+            runtime.lab_runtime_path(wmp.MODULE_NAME, "radiotap_capture.jsonl", env=env)
+        )
+
+        captured_state_paths: list[str] = []
+        real_controller = wmp.ConModeController
+
+        class _SpyController(real_controller):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                captured_state_paths.append(self.state_path)
+
+        with mock.patch.object(wmp, "ConModeController", _SpyController):
+            summary = wmp.run_capture(allow_monitor_mode=False, env=env)
+
+        self.assertEqual(summary["status"], wmp.STATUS_STANDBY)
+        self.assertEqual(summary["reason"], wmp.REASON_OPT_IN_REQUIRED)
+        self.assertTrue(os.path.exists(expected_lock))
+        self.assertEqual(captured_state_paths, [expected_state])
+        self.assertTrue(os.path.exists(expected_jsonl))
+        with open(expected_jsonl, "r", encoding="utf-8") as fh:
+            lines = [json.loads(line) for line in fh if line.strip()]
+        self.assertEqual(len(lines), 1)
+        self.assertEqual(lines[0]["reason"], wmp.REASON_OPT_IN_REQUIRED)
+
+    def test_run_capture_watchdog_uses_runtime_root_state_and_disables_jsonl(self) -> None:
+        env = {runtime.ENV_RUNTIME_ROOT: self.runtime_root}
+        expected_state = str(
+            runtime.lab_runtime_path(wmp.MODULE_NAME, "con_mode_state.json", env=env)
+        )
+        expected_jsonl = str(
+            runtime.lab_runtime_path(wmp.MODULE_NAME, "radiotap_capture.jsonl", env=env)
+        )
+
+        for disabled_jsonl in (None, ""):
+            with self.subTest(jsonl_path=disabled_jsonl):
+                runtime.write_json_atomic(
+                    expected_state,
+                    {
+                        "active": True,
+                        "pid": 999999,
+                        "con_mode_path": self.con_mode,
+                        "original_con_mode": 0,
+                        "target_con_mode": 4,
+                        "ts": time.time() - 60.0,
+                    },
+                )
+                self.assertTrue(os.path.exists(expected_state))
+
+                summary = wmp.run_capture(
+                    watchdog_only=True,
+                    con_mode_path=self.con_mode,
+                    jsonl_path=disabled_jsonl,
+                    env=env,
+                    usb_state_path=self.usb_state,
+                    usb_functions_path=self.usb_functions,
+                )
+
+                self.assertEqual(summary["kind"], "watchdog")
+                self.assertEqual(summary["status"], wmp.STATUS_LIVE)
+                self.assertEqual(summary["reason"], wmp.REASON_WATCHDOG_CLEAN)
+                self.assertFalse(os.path.exists(expected_state))
+                self.assertFalse(os.path.exists(expected_jsonl))
+
+    def test_run_capture_preserves_explicit_path_overrides_with_runtime_root(self) -> None:
+        env = {runtime.ENV_RUNTIME_ROOT: self.runtime_root}
+        explicit_lock = os.path.join(self.explicit_dir, "custom.lock")
+        explicit_state = os.path.join(self.explicit_dir, "custom_state.json")
+        explicit_jsonl = os.path.join(self.explicit_dir, "custom.jsonl")
+
+        captured_state_paths: list[str] = []
+        real_controller = wmp.ConModeController
+
+        class _SpyController(real_controller):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                captured_state_paths.append(self.state_path)
+
+        with mock.patch.object(wmp, "ConModeController", _SpyController):
+            summary = wmp.run_capture(
+                allow_monitor_mode=False,
+                lockfile=explicit_lock,
+                state_file=explicit_state,
+                jsonl_path=explicit_jsonl,
+                env=env,
+            )
+
+        self.assertEqual(summary["status"], wmp.STATUS_STANDBY)
+        self.assertTrue(os.path.exists(explicit_lock))
+        self.assertTrue(os.path.exists(explicit_jsonl))
+        self.assertEqual(captured_state_paths, [explicit_state])
+        self.assertFalse(os.path.exists(self.runtime_root))
+
+    def test_run_capture_unset_or_whitespace_runtime_root_falls_back_to_defaults(self) -> None:
+        expected_lock = "/data/local/lab/prima_con_mode.lock"
+        expected_state = "/data/local/lab/wifi_monitor_probe/con_mode_state.json"
+        expected_jsonl = "/data/local/lab/wifi_monitor_probe/radiotap_capture.jsonl"
+
+        for env_case in ({}, {runtime.ENV_RUNTIME_ROOT: "   \t  "}):
+            with self.subTest(env=env_case):
+                seen_lock: list[str] = []
+                seen_jsonl: list[str] = []
+                seen_state: list[str] = []
+
+                class _FakeLock:
+                    def __init__(self, path: str) -> None:
+                        seen_lock.append(path)
+
+                    def try_acquire(self) -> runtime.LockResult:
+                        return runtime.LockResult(
+                            acquired=True,
+                            status=wmp.STATUS_LIVE,
+                            reason="LOCK_ACQUIRED",
+                            lock_path=seen_lock[-1],
+                            owner_pid=os.getpid(),
+                        )
+
+                    def release(self) -> None:
+                        pass
+
+                class _FakeWriter:
+                    def __init__(self, path: str, **_kwargs) -> None:
+                        seen_jsonl.append(path)
+
+                    def append(self, _record) -> None:
+                        pass
+
+                class _FakeController:
+                    def __init__(self, *args, state_path: str, **kwargs) -> None:
+                        seen_state.append(state_path)
+
+                with (
+                    mock.patch.object(wmp, "LabInstanceLock", _FakeLock),
+                    mock.patch.object(wmp, "RotatingJsonlWriter", _FakeWriter),
+                    mock.patch.object(wmp, "ConModeController", _FakeController),
+                ):
+                    summary = wmp.run_capture(allow_monitor_mode=False, env=env_case)
+
+                self.assertEqual(summary["status"], wmp.STATUS_STANDBY)
+                self.assertEqual(seen_lock, [expected_lock])
+                self.assertEqual(seen_state, [expected_state])
+                self.assertEqual(seen_jsonl, [expected_jsonl])
+
+    def test_build_arg_parser_defers_runtime_path_defaults_to_none(self) -> None:
+        args = wmp.build_arg_parser().parse_args([])
+        self.assertIsNone(args.jsonl)
+        self.assertIsNone(args.lockfile)
+        self.assertIsNone(args.state_file)
+
+    def test_main_resolves_omitted_flags_from_os_environ_runtime_root(self) -> None:
+        env = {runtime.ENV_RUNTIME_ROOT: self.runtime_root}
+        expected_lock = str(prima_con_mode.default_con_mode_lockfile(env=env))
+        expected_state = str(
+            runtime.lab_runtime_path(wmp.MODULE_NAME, "con_mode_state.json", env=env)
+        )
+        expected_jsonl = str(
+            runtime.lab_runtime_path(wmp.MODULE_NAME, "radiotap_capture.jsonl", env=env)
+        )
+
+        # 1. Default opt-in-standby run writes JSONL and lockfile under runtime_root
+        stdout_buf = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, env, clear=False),
+            mock.patch("sys.stdout", stdout_buf),
+        ):
+            rc = wmp.main(["--json"])
+
+        self.assertEqual(rc, 0)
+        out = json.loads(stdout_buf.getvalue())
+        self.assertEqual(out["status"], wmp.STATUS_STANDBY)
+        self.assertEqual(out["reason"], wmp.REASON_OPT_IN_REQUIRED)
+        self.assertTrue(os.path.exists(expected_lock))
+        self.assertTrue(os.path.exists(expected_jsonl))
+
+        # 2. Watchdog run reads/clears state file under runtime_root and appends JSONL
+        runtime.write_json_atomic(
+            expected_state,
+            {
+                "active": True,
+                "pid": 999999,
+                "con_mode_path": self.con_mode,
+                "original_con_mode": 0,
+                "target_con_mode": 4,
+                "ts": time.time() - 60.0,
+            },
+        )
+        stdout_wd = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, env, clear=False),
+            mock.patch("sys.stdout", stdout_wd),
+        ):
+            rc_wd = wmp.main(
+                [
+                    "--watchdog-restore",
+                    "--con-mode-path",
+                    self.con_mode,
+                    "--usb-state-path",
+                    self.usb_state,
+                    "--usb-functions-path",
+                    self.usb_functions,
+                    "--json",
+                ]
+            )
+
+        self.assertEqual(rc_wd, 0)
+        wd_out = json.loads(stdout_wd.getvalue())
+        self.assertEqual(wd_out["kind"], "watchdog")
+        self.assertEqual(wd_out["status"], wmp.STATUS_LIVE)
+        self.assertEqual(wd_out["reason"], wmp.REASON_WATCHDOG_CLEAN)
+        self.assertFalse(os.path.exists(expected_state))
+        with open(expected_jsonl, "r", encoding="utf-8") as fh:
+            records = [json.loads(line) for line in fh if line.strip()]
+        self.assertEqual(len(records), 2)
+        self.assertEqual(records[-1]["kind"], "watchdog")
+
+    def test_main_explicit_empty_jsonl_and_explicit_overrides(self) -> None:
+        env = {runtime.ENV_RUNTIME_ROOT: self.runtime_root}
+        default_jsonl = str(
+            runtime.lab_runtime_path(wmp.MODULE_NAME, "radiotap_capture.jsonl", env=env)
+        )
+
+        # Explicit --jsonl "" disables JSONL writing even when DECK_LAB_RUNTIME_ROOT is set
+        stdout_empty = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, env, clear=False),
+            mock.patch("sys.stdout", stdout_empty),
+        ):
+            rc_empty = wmp.main(["--jsonl", "", "--json"])
+        self.assertEqual(rc_empty, 0)
+        self.assertFalse(os.path.exists(default_jsonl))
+
+        # Explicit CLI path overrides take precedence over DECK_LAB_RUNTIME_ROOT
+        explicit_lock = os.path.join(self.explicit_dir, "cli.lock")
+        explicit_state = os.path.join(self.explicit_dir, "cli_state.json")
+        explicit_jsonl = os.path.join(self.explicit_dir, "cli.jsonl")
+        runtime.write_json_atomic(
+            explicit_state,
+            {
+                "active": True,
+                "pid": 999999,
+                "con_mode_path": self.con_mode,
+                "original_con_mode": 0,
+                "target_con_mode": 4,
+                "ts": time.time() - 60.0,
+            },
+        )
+        stdout_override = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, env, clear=False),
+            mock.patch("sys.stdout", stdout_override),
+        ):
+            rc_override = wmp.main(
+                [
+                    "--watchdog-restore",
+                    "--con-mode-path",
+                    self.con_mode,
+                    "--usb-state-path",
+                    self.usb_state,
+                    "--usb-functions-path",
+                    self.usb_functions,
+                    "--lockfile",
+                    explicit_lock,
+                    "--state-file",
+                    explicit_state,
+                    "--jsonl",
+                    explicit_jsonl,
+                    "--json",
+                ]
+            )
+        self.assertEqual(rc_override, 0)
+        self.assertTrue(os.path.exists(explicit_lock))
+        self.assertTrue(os.path.exists(explicit_jsonl))
+        self.assertFalse(os.path.exists(explicit_state))
+        self.assertFalse(os.path.exists(default_jsonl))
 
 
 class TestEarlyReturnJsonlWriteErrors(unittest.TestCase):

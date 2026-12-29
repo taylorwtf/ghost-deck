@@ -44,11 +44,19 @@ public final class LumaDownsampler {
         if (pixelStride < 1) {
             throw new IllegalArgumentException("pixelStride must be >= 1");
         }
-        if (rowStride < srcWidth) {
-            throw new IllegalArgumentException("rowStride must be >= srcWidth");
+        final long minRowBytes = ((long) (srcWidth - 1)) * pixelStride + 1L;
+        if (rowStride < minRowBytes) {
+            throw new IllegalArgumentException(
+                    "rowStride (" + rowStride + ") must be >= minRowBytes (" + minRowBytes + ")");
+        }
+        final long requiredBytes = ((long) (srcHeight - 1)) * rowStride + minRowBytes;
+        if (yBuffer.remaining() < requiredBytes) {
+            throw new IllegalArgumentException(
+                    "yBuffer remaining (" + yBuffer.remaining()
+                            + ") must be >= requiredBytes (" + requiredBytes + ")");
         }
 
-        final int limit = yBuffer.limit();
+        final int basePos = yBuffer.position();
         final int[] grid = new int[GRID_SIZE];
 
         for (int gy = 0; gy < GRID_HEIGHT; gy++) {
@@ -65,13 +73,11 @@ public final class LumaDownsampler {
                 int count = 0;
 
                 for (int y = yStart; y < yEnd && y < srcHeight; y += yStep) {
-                    final int rowOffset = y * rowStride;
+                    final int rowOffset = basePos + (y * rowStride);
                     for (int x = xStart; x < xEnd && x < srcWidth; x += xStep) {
                         final int idx = rowOffset + (x * pixelStride);
-                        if (idx >= 0 && idx < limit) {
-                            sum += (yBuffer.get(idx) & 0xFF);
-                            count++;
-                        }
+                        sum += (yBuffer.get(idx) & 0xFF);
+                        count++;
                     }
                 }
 
