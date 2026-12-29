@@ -659,8 +659,9 @@ class TestHiddenWsPauseE2E(unittest.TestCase):
 
         try:
             page.goto(f"http://127.0.0.1:{port}/index.html", wait_until="domcontentloaded")
-            page.evaluate("var b=document.getElementById('bootz'); if(b) b.style.display='none';")
+            page.evaluate("var e=document.getElementById('enterB'); if(e&&e.onclick) e.onclick(); var b=document.getElementById('bootz'); if(b) b.style.display='none';")
             page.wait_for_function("() => window._wsConstructs.length >= 1")
+            stage2_hits.clear()
 
             res = page.evaluate(
                 """
@@ -793,7 +794,7 @@ class TestHiddenWsPauseE2E(unittest.TestCase):
 
         try:
             page.goto(f"http://127.0.0.1:{port}/index.html", wait_until="domcontentloaded")
-            page.evaluate("var b=document.getElementById('bootz'); if(b) b.style.display='none';")
+            page.evaluate("var e=document.getElementById('enterB'); if(e&&e.onclick) e.onclick(); var b=document.getElementById('bootz'); if(b) b.style.display='none';")
             page.wait_for_function("() => window._wsConstructs.length >= 1")
 
             # Initial WS open + message -> ribbon shows WS LIVE
