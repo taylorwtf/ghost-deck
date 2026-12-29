@@ -2170,6 +2170,8 @@ class TestAndroidSensorBridge(unittest.TestCase):
             manifest = fh.read()
         self.assertIn('package="com.local.sensorbridge"', manifest)
         self.assertIn('android:name=".SensorBridgeService"', manifest)
+        self.assertIn('android:exported="false"', manifest)
+        self.assertNotIn('android:exported="true"', manifest)
         self.assertIn('android:label="@string/app_name"', manifest)
         self.assertNotIn("android.permission.INTERNET", manifest)
 
@@ -2207,7 +2209,7 @@ class TestAndroidSensorBridge(unittest.TestCase):
         self.assertEqual(sh_check.returncode, 0, sh_check.stderr)
 
         # Verify Java hardening requirements:
-        # 1) setReadable(true, false) before renameTo
+        # 1) unique temporary file + owner-only 0600 permissions before renameTo, startup temp cleanup
         # 2) no 20 Hz fsync (getFD().sync())
         # 3) rate-limited Log.w on IOException
         # 4) monotonic event.timestamp anchored via SystemClock.elapsedRealtimeNanos()
@@ -2217,11 +2219,16 @@ class TestAndroidSensorBridge(unittest.TestCase):
             java_src = fh.read()
         with open(anchor_java_path, "r", encoding="utf-8") as fh:
             anchor_java_src = fh.read()
-        self.assertIn("tmpFile.setReadable(true, false)", java_src)
+        self.assertNotIn("setReadable(true, false)", java_src)
+        self.assertNotIn("String TEMP_FILENAME", java_src)
+        self.assertNotIn("new File(dir, TEMP_FILENAME)", java_src)
+        self.assertIn("File.createTempFile(", java_src)
+        self.assertIn("Os.chmod(tmpFile.getPath(), 0600)", java_src)
         self.assertLess(
-            java_src.index("tmpFile.setReadable(true, false)"),
+            java_src.index("Os.chmod(tmpFile.getPath(), 0600)"),
             java_src.index("tmpFile.renameTo(targetFile)"),
         )
+        self.assertIn("cleanupStaleTempFiles()", java_src)
         self.assertNotIn("getFD().sync()", java_src)
         self.assertIn("android.util.Log", java_src)
         self.assertIn("Log.w(", java_src)
@@ -2700,7 +2707,7 @@ public final class EventTimeAnchorHarness {
         proc, calls = run_ctl(fresh_pkg, dst_dir, uid_entries=[(fresh_pkg, 10123, 10123)])
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertTrue(os.path.isdir(fresh_files))
-        self.assertEqual(os.stat(fresh_files).st_mode & 0o777, 0o755)
+        self.assertEqual(os.stat(fresh_files).st_mode & 0o777, 0o700)
         self.assertEqual(
             calls,
             [
@@ -2709,18 +2716,18 @@ public final class EventTimeAnchorHarness {
             ],
         )
 
-        # 5) Existing root-owned files/ -> repaired via chown -h before chmod 755 and bind-mount
+        # 5) Existing root-owned 0755 files/ -> repaired via chown -h before chmod 700 and bind-mount
         repair_pkg = os.path.join(self.tmpdir, "repair_pkg")
         repair_files = os.path.join(repair_pkg, "files")
         os.makedirs(repair_files, exist_ok=True)
-        os.chmod(repair_files, 0o700)
+        os.chmod(repair_files, 0o755)
         proc, calls = run_ctl(
             repair_pkg,
             dst_dir,
             uid_entries=[(repair_pkg, 10200, 10200), (repair_files, 0, 0)],
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertEqual(os.stat(repair_files).st_mode & 0o777, 0o755)
+        self.assertEqual(os.stat(repair_files).st_mode & 0o777, 0o700)
         self.assertEqual(
             calls,
             [

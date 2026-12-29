@@ -334,6 +334,10 @@ def measure_ber(expected: bytes, received: bytes) -> Dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"Invalid JSON constant: {token!r}")
+
+
 def validate_carriers(
     carriers_hz: Sequence[float],
     *,
@@ -344,7 +348,15 @@ def validate_carriers(
     expected_n = 2 if modulation == MOD_BFSK else 4 if modulation == MOD_4FSK else 0
     if expected_n == 0:
         raise ValueError(f"Unsupported modulation: {modulation!r}")
-    sorted_c = tuple(sorted(float(f) for f in carriers_hz))
+    parsed: List[float] = []
+    for f in carriers_hz:
+        if isinstance(f, bool):
+            raise ValueError(f"Carrier frequency must be a finite number, got {f!r}")
+        val = float(f)
+        if not math.isfinite(val):
+            raise ValueError(f"Carrier frequency must be a finite number, got {f!r}")
+        parsed.append(val)
+    sorted_c = tuple(sorted(parsed))
     if len(sorted_c) != expected_n:
         raise ValueError(
             f"{modulation} requires {expected_n} carriers, got {len(sorted_c)}"
@@ -431,7 +443,7 @@ def load_profile_from_sweep_report(
 
     try:
         with open(path, "r", encoding="utf-8") as fh:
-            data = json.load(fh)
+            data = json.load(fh, parse_constant=_reject_json_constant)
     except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
         return _unusable(
             f"Stage 1 sweep report is unreadable or corrupt ({type(exc).__name__}: {exc})."
@@ -942,10 +954,14 @@ def modulate_packet(
 
 def write_pcm16_wav(wav_path: str, samples: Sequence[float], sample_rate: int) -> str:
     """Write normalized float samples [-1.0, 1.0] to a mono 16-bit PCM WAV file."""
-    ints = [
-        int(round(max(-1.0, min(1.0, s)) * 32767.0))
-        for s in samples
-    ]
+    ints: List[int] = []
+    for idx, s in enumerate(samples):
+        if isinstance(s, bool):
+            raise ValueError(f"PCM16 sample at index {idx} must be a finite number, got {s!r}")
+        val = float(s)
+        if not math.isfinite(val):
+            raise ValueError(f"PCM16 sample at index {idx} must be a finite number, got {s!r}")
+        ints.append(int(round(max(-1.0, min(1.0, val)) * 32767.0)))
     with wave.open(wav_path, "wb") as wf:
         wf.setnchannels(1)
         wf.setsampwidth(2)

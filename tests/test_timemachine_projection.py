@@ -1278,6 +1278,215 @@ function renderActiveView() {{ if (VIEW === "hud" && DIRTY.hud) {{ DIRTY.hud = f
         self.assertEqual(res["liveAlrRules"], ["FRESH_PAST", "FUTURE_LEAK", "OLD_PAST"])
         self.assertEqual(res["liveOcc"], {"b24": "11", "bSub5": "3", "b5": "7", "pres": "42"})
 
+    def test_tm_phy_at_staleness_cutoff_and_hud_outage(self):
+        html = _read_index_html()
+        phy_src = _extract_js_block(html, "var TM_PHY_MAX_AGE_S=", "var _renderCons=null")
+        # Chrome 56 ES5 syntax compliance (matching test_hud_sparkline_scaling_and_tm.py)
+        forbidden = [
+            (r"\bconst\b", "const"),
+            (r"\blet\b", "let"),
+            (r"=>", "arrow function"),
+            (r"`", "template literal"),
+            (r"\?\.", "optional chaining"),
+            (r"\?\?", "nullish coalescing"),
+            (r"\bNumber\.isFinite\b", "Number.isFinite"),
+            (r"\.startsWith\b", "String.prototype.startsWith"),
+            (r"\.\.\.", "spread/rest operator"),
+        ]
+        for pat, label in forbidden:
+            self.assertIsNone(
+                re.search(pat, phy_src),
+                f"ES5 violation ({label}) found in tmPhyAt",
+            )
+        acorn_bin = shutil.which("acorn")
+        if acorn_bin:
+            proc = subprocess.run(
+                [acorn_bin, "--ecma5", "--silent"],
+                input=phy_src,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(
+                proc.returncode,
+                0,
+                f"acorn --ecma5 failed on tmPhyAt: {proc.stderr}",
+            )
+
+        ago_block = _extract_js_block(html, "function fmtDur(", "var TSChart=(function(){")
+        norm_block = _extract_js_block(html, "function bandOf(", "var TM_HISTS=null;")
+        tm_block = _extract_js_block(html, "var TM_HISTS=null;", "var _HUD_SVG_NS=")
+        is_valid_sig_block = _extract_js_block(html, "function isValidSig(", "function createCbRow(")
+        hud_block = _extract_js_block(html, "function updateCbRow(", "function shortSt(")
+        occ_block = _extract_js_block(html, "var _hudOccSlots=null;", "var cbEl=$(\"cb\");")
+        script = f"""
+var FIXED_NOW_MS = 1766000000000;
+Date.now = function() {{ return FIXED_NOW_MS; }};
+var NOW = FIXED_NOW_MS;
+var t0 = 0, VIEW = "hud", IS_CACHED = false, CACHE_TS = 0, lastMsg = FIXED_NOW_MS;
+var HISTS = {{}}, HISTS_REV = 0, HIST = null, hist = [], seen = {{}}, INS = null, WATCH = {{}};
+var OCC = {{}}, PRES = 0, HUD_HOVER = null;
+var window = {{ ACKS: {{}} }};
+function makeNode(tag) {{
+  var n = {{
+    tagName: tag, nodeType: 1, className: "", style: {{}}, attrs: {{}}, children: [], parentNode: null,
+    nodeValue: "", textContent: "",
+    classList: {{
+      add: function() {{}},
+      remove: function() {{}},
+      contains: function() {{ return false; }}
+    }},
+    setAttribute: function(k, v) {{ n.attrs[k] = String(v); }},
+    removeAttribute: function(k) {{ delete n.attrs[k]; }},
+    appendChild: function(ch) {{ ch.parentNode = n; n.children.push(ch); return ch; }},
+    removeChild: function(ch) {{ var i = n.children.indexOf(ch); if (i >= 0) n.children.splice(i, 1); ch.parentNode = null; return ch; }},
+    insertBefore: function(ch) {{ return n.appendChild(ch); }}
+  }};
+  Object.defineProperty(n, "firstChild", {{ get: function() {{ return n.children[0] || null; }} }});
+  Object.defineProperty(n, "nextSibling", {{ get: function() {{ return null; }} }});
+  return n;
+}}
+var document = {{
+  hidden: false,
+  createElement: function(t) {{ return makeNode(t); }},
+  createTextNode: function(txt) {{ var t = makeNode("#text"); t.nodeType = 3; t.nodeValue = String(txt); return t; }}
+}};
+var domNodes = {{}};
+function $(id) {{
+  if (!domNodes[id]) {{ domNodes[id] = makeNode("div"); domNodes[id].id = id; }}
+  return domNodes[id];
+}}
+var _cbPool = {{}}, _cbQuiet = null, _cbInit = false;
+var _alrPool = {{}}, _alrQuiet = null, _alrInit = false;
+function createCbRow() {{ return {{ el: makeNode("div") }}; }}
+function midMac(s) {{ return String(s || ""); }}
+function updateSparkNode() {{}}
+function trendBadge() {{ return null; }}
+function shortSt(x) {{ return String(x || "-"); }}
+function updateHudRibbon() {{}}
+function alertSound() {{}}
+function renderFoot() {{}}
+function spark() {{}}
+function timeline() {{}}
+function updateHudScope() {{}}
+var lastPTiles = null;
+function updateHudPTiles(pv) {{ lastPTiles = pv; }}
+function fetch() {{ return Promise.resolve({{ ok: true, json: function() {{ return Promise.resolve({{}}); }} }}); }}
+function renderActiveView() {{ if (VIEW === "hud" && DIRTY.hud) {{ DIRTY.hud = false; renderHud(); }} }}
+{ago_block}
+{norm_block}
+{tm_block}
+{is_valid_sig_block}
+{hud_block}
+{occ_block}
+(function() {{
+  var baseTs = 1765900000;
+  M = {{
+    state: {{ lte: "LIVE", wifi: "SCANNING", lte_diag_bytes: 10240, lte_cells: [] }},
+    wifi: [],
+    watchdog: {{ alerts: [] }},
+    phy: {{ last_rssi: -62, vals: [-62] }},
+    ring: [1]
+  }};
+  HIST = {{
+    phy: [
+      [baseTs, -78],
+      [baseTs + 100000, -55]
+    ]
+  }};
+  TM.on = true;
+  TM.deep = true;
+
+  var ages = [0, 217, 434, 1800, 1801, 64800];
+  var phyAtByAge = {{}};
+  var hudTileByAge = {{}};
+  for (var i = 0; i < ages.length; i++) {{
+    var age = ages[i];
+    TM.t = baseTs + age;
+    phyAtByAge[String(age)] = tmPhyAt(TM.t);
+    renderHud();
+    hudTileByAge[String(age)] = lastPTiles[0][1];
+  }}
+
+  // Custom maxAgeSec and invalid maxAgeSec fallback
+  var customFresh = tmPhyAt(baseTs + 300, 300);
+  var customStale = tmPhyAt(baseTs + 301, 300);
+  var customZeroExact = tmPhyAt(baseTs, 0);
+  var customZeroMiss = tmPhyAt(baseTs + 1, 0);
+  var invalidMaxAgeFallback = tmPhyAt(baseTs + 1800, NaN);
+  var negMaxAgeFallback = tmPhyAt(baseTs + 1801, -5);
+
+  // Non-finite / missing t
+  var nonFiniteResults = [
+    tmPhyAt(NaN),
+    tmPhyAt(Infinity),
+    tmPhyAt(-Infinity),
+    tmPhyAt(null),
+    tmPhyAt(undefined),
+    tmPhyAt("1765900000")
+  ];
+
+  // Missing HIST / empty HIST.phy / null-value sample
+  HIST = {{ phy: [[baseTs, null], [baseTs + 10, NaN]] }};
+  var invalidSamplesResult = tmPhyAt(baseTs + 20);
+  HIST = {{ phy: [] }};
+  var emptyPhyResult = tmPhyAt(baseTs + 20);
+  HIST = null;
+  var nullHistResult = tmPhyAt(baseTs + 20);
+
+  // Live mode remains unchanged
+  TM.on = false;
+  TM.t = 0;
+  renderHud();
+  var livePhyTile = lastPTiles[0][1];
+
+  console.log(JSON.stringify({{
+    maxAgeConst: TM_PHY_MAX_AGE_S,
+    phyAtByAge: phyAtByAge,
+    hudTileByAge: hudTileByAge,
+    customFresh: customFresh,
+    customStale: customStale,
+    customZeroExact: customZeroExact,
+    customZeroMiss: customZeroMiss,
+    invalidMaxAgeFallback: invalidMaxAgeFallback,
+    negMaxAgeFallback: negMaxAgeFallback,
+    nonFiniteResults: nonFiniteResults,
+    invalidSamplesResult: invalidSamplesResult,
+    emptyPhyResult: emptyPhyResult,
+    nullHistResult: nullHistResult,
+    livePhyTile: livePhyTile
+  }}));
+}})();
+"""
+        res = _run_node(script)
+        self.assertEqual(res["maxAgeConst"], 1800)
+        self.assertEqual(res["phyAtByAge"], {
+            "0": -78,
+            "217": -78,
+            "434": -78,
+            "1800": -78,
+            "1801": None,
+            "64800": None,
+        })
+        self.assertEqual(res["hudTileByAge"], {
+            "0": -78,
+            "217": -78,
+            "434": -78,
+            "1800": -78,
+            "1801": "-",
+            "64800": "-",
+        })
+        self.assertEqual(res["customFresh"], -78)
+        self.assertIsNone(res["customStale"])
+        self.assertEqual(res["customZeroExact"], -78)
+        self.assertIsNone(res["customZeroMiss"])
+        self.assertEqual(res["invalidMaxAgeFallback"], -78)
+        self.assertIsNone(res["negMaxAgeFallback"])
+        self.assertEqual(res["nonFiniteResults"], [None, None, None, None, None, None])
+        self.assertIsNone(res["invalidSamplesResult"])
+        self.assertIsNone(res["emptyPhyResult"])
+        self.assertIsNone(res["nullHistResult"])
+        self.assertEqual(res["livePhyTile"], -62)
+
     def test_spark_replay_slicing_axis_anchor_and_nodata(self):
         script = _build_harness_prefix() + """
 (function() {
