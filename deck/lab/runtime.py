@@ -405,8 +405,13 @@ def atomic_write_text(
     dir_mode: Optional[int] = None,
     prefix: str = ".tmp_lab_",
 ) -> None:
-    """Atomically write UTF-8 text via sibling temp file + ``os.fsync`` + ``os.replace``."""
+    """Atomically write UTF-8 text via exclusive ``0o600`` temp file + ``os.fsync`` + ``os.replace``.
+
+    Refuses symlink targets (including broken symlinks) with ``OSError(errno.ELOOP)``.
+    """
     abs_path = os.path.abspath(os.fspath(path))
+    if os.path.islink(abs_path):
+        raise OSError(errno.ELOOP, "Refusing atomic write to symlink", abs_path)
     parent = os.path.dirname(abs_path)
     if parent:
         os.makedirs(parent, exist_ok=True)
@@ -415,22 +420,48 @@ def atomic_write_text(
                 os.chmod(parent, dir_mode)
             except OSError:
                 pass
-    tmp_path = os.path.join(
-        parent, f"{prefix}{os.getpid()}_{uuid.uuid4().hex[:8]}.tmp"
-    )
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd: Optional[int] = None
+    tmp_path: Optional[str] = None
     try:
-        with open(tmp_path, "w", encoding="utf-8") as handle:
+        for _ in range(32):
+            candidate = os.path.join(
+                parent, f"{prefix}{os.getpid()}_{uuid.uuid4().hex[:8]}.tmp"
+            )
+            try:
+                fd = os.open(candidate, flags, 0o600)
+            except FileExistsError:
+                continue
+            tmp_path = candidate
+            break
+        if fd is None or tmp_path is None:
+            raise FileExistsError(
+                errno.EEXIST,
+                "Failed to allocate unique temporary file",
+                parent,
+            )
+        handle = os.fdopen(fd, "w", encoding="utf-8")
+        fd = None
+        with handle:
             handle.write(content)
             handle.flush()
             os.fsync(handle.fileno())
         if mode is not None:
             os.chmod(tmp_path, mode)
+        if os.path.islink(abs_path):
+            raise OSError(errno.ELOOP, "Refusing atomic write to symlink", abs_path)
         os.replace(tmp_path, abs_path)
     except BaseException:
-        try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
         raise
 
 
