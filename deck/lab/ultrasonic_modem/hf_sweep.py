@@ -235,6 +235,8 @@ def analyze_tone_response(
 
 def _extract_bin_rate_hz(entry: Mapping[str, Any]) -> Optional[int]:
     """Return integer sample rate for a sweep bin, falling back to metrics.sample_rate_hz."""
+    if not isinstance(entry, Mapping):
+        return None
     rate = entry.get("rate_hz")
     if rate is None:
         metrics = entry.get("metrics")
@@ -242,10 +244,7 @@ def _extract_bin_rate_hz(entry: Mapping[str, Any]) -> Optional[int]:
             rate = metrics.get("sample_rate_hz")
     if rate is None:
         return None
-    try:
-        return int(rate)
-    except (TypeError, ValueError):
-        return None
+    return as_positive_int(rate)
 
 
 def _select_carriers_for_rate_group(
@@ -259,46 +258,55 @@ def _select_carriers_for_rate_group(
     """Select BFSK/4-FSK carriers strictly within a single sample-rate bin group."""
     candidates: List[Tuple[float, float]] = []
     for entry in entries:
+        if not isinstance(entry, Mapping):
+            continue
         if entry.get("status") != "OK":
             continue
         metrics = entry.get("metrics") or {}
         if not isinstance(metrics, Mapping):
             continue
-        rate_hz = _extract_bin_rate_hz(entry)
+        raw_rate = entry.get("rate_hz")
+        parsed_entry_rate = as_positive_int(raw_rate) if raw_rate is not None else None
+        if raw_rate is not None and parsed_entry_rate is None:
+            continue
+        metrics_rate = metrics.get("sample_rate_hz")
+        parsed_metrics_rate = (
+            as_positive_int(metrics_rate) if metrics_rate is not None else None
+        )
+        if metrics_rate is not None and parsed_metrics_rate is None:
+            continue
+        if parsed_entry_rate is not None and parsed_metrics_rate is not None:
+            if parsed_metrics_rate != parsed_entry_rate:
+                continue
+        rate_hz = (
+            parsed_entry_rate if parsed_entry_rate is not None else parsed_metrics_rate
+        )
         captured_rate = entry.get("captured_sample_rate_hz")
         if captured_rate is not None:
-            if rate_hz is None:
+            parsed_captured_rate = as_positive_int(captured_rate)
+            if (
+                rate_hz is None
+                or parsed_captured_rate is None
+                or parsed_captured_rate != rate_hz
+            ):
                 continue
-            try:
-                if int(captured_rate) != int(rate_hz):
-                    continue
-            except (TypeError, ValueError):
-                continue
-        metrics_rate = metrics.get("sample_rate_hz")
-        if metrics_rate is not None and entry.get("rate_hz") is not None:
-            try:
-                if int(metrics_rate) != int(entry["rate_hz"]):
-                    continue
-            except (TypeError, ValueError):
-                continue
+        has_channels_key = "channels" in entry and entry["channels"] is not None
+        requested_channels = entry.get("channels", 1)
+        parsed_requested_channels = as_positive_int(requested_channels)
+        if has_channels_key and parsed_requested_channels is None:
+            continue
         captured_channels = entry.get("captured_channels")
         if captured_channels is not None:
-            requested_channels = entry.get("channels", 1)
-            try:
-                if int(captured_channels) != int(requested_channels):
-                    continue
-            except (TypeError, ValueError):
+            parsed_captured_channels = as_positive_int(captured_channels)
+            if (
+                parsed_requested_channels is None
+                or parsed_captured_channels is None
+                or parsed_captured_channels != parsed_requested_channels
+            ):
                 continue
-        snr = metrics.get("snr_db")
-        freq = entry.get("tone_hz")
-        if freq is None or snr is None:
-            continue
-        try:
-            f_val = float(freq)
-            snr_val = float(snr)
-        except (TypeError, ValueError):
-            continue
-        if not math.isfinite(f_val) or not math.isfinite(snr_val):
+        f_val = as_finite_number(entry.get("tone_hz"))
+        snr_val = as_finite_number(metrics.get("snr_db"))
+        if f_val is None or snr_val is None:
             continue
         if min_hz <= f_val <= max_hz and snr_val >= min_snr_db:
             candidates.append((f_val, snr_val))
@@ -363,6 +371,8 @@ def select_passband_carriers(
     """
     grouped_bins: Dict[Optional[int], List[Dict[str, Any]]] = {}
     for entry in bin_results:
+        if not isinstance(entry, Mapping):
+            continue
         rate_key = _extract_bin_rate_hz(entry)
         grouped_bins.setdefault(rate_key, []).append(entry)
 
@@ -427,7 +437,10 @@ def select_passband_carriers(
 
 
 def _bound_window(window_s: float) -> float:
-    return max(MIN_WINDOW_S, min(MAX_WINDOW_S, float(window_s)))
+    val = as_finite_number(window_s)
+    if val is None:
+        raise ValueError(f"window_s must be a finite number, got {window_s!r}")
+    return max(MIN_WINDOW_S, min(MAX_WINDOW_S, val))
 
 
 def run_sequential_half_duplex_probe(
@@ -1345,18 +1358,48 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     acoustic_probe.reset_stop_flag()
     args = parse_args(argv)
 
-    rates = tuple(int(x.strip()) for x in args.rates.split(",") if x.strip())
-    step = max(100.0, float(args.step_hz))
+    window_s = _bound_window(args.window)
+    raw_rate_tokens = [x.strip() for x in args.rates.split(",") if x.strip()]
+    if not raw_rate_tokens:
+        raise ValueError("--rates must specify at least one positive integer sample rate")
+    parsed_rates: List[int] = []
+    for token in raw_rate_tokens:
+        try:
+            rate_int = int(token)
+        except ValueError as exc:
+            raise ValueError(f"--rates contains invalid sample rate: {token!r}") from exc
+        rate_val = as_positive_int(rate_int)
+        if rate_val is None:
+            raise ValueError(f"--rates values must be positive integers, got {token!r}")
+        parsed_rates.append(rate_val)
+    rates = tuple(parsed_rates)
+
+    start_hz = as_finite_number(args.start_hz)
+    if start_hz is None or start_hz <= 0.0:
+        raise ValueError(f"--start-hz must be a finite positive number, got {args.start_hz!r}")
+    end_hz = as_finite_number(args.end_hz)
+    if end_hz is None or end_hz <= 0.0:
+        raise ValueError(f"--end-hz must be a finite positive number, got {args.end_hz!r}")
+    if start_hz > end_hz:
+        raise ValueError(f"--start-hz ({start_hz}) must be <= --end-hz ({end_hz})")
+    step_hz = as_finite_number(args.step_hz)
+    if step_hz is None or step_hz <= 0.0:
+        raise ValueError(f"--step-hz must be a finite positive number, got {args.step_hz!r}")
+
+    step = max(100.0, step_hz)
     freqs: List[float] = []
-    cur = float(args.start_hz)
-    while cur <= float(args.end_hz) + 1e-6:
+    cur = start_hz
+    while cur <= end_hz + 1e-6:
         freqs.append(cur)
-        cur += step
+        next_cur = cur + step
+        if next_cur <= cur:
+            break
+        cur = next_cur
 
     result = run_hf_sweep(
         rates=rates,
         freqs_hz=freqs,
-        window_s=args.window,
+        window_s=window_s,
         tinycap_bin=args.tinycap,
         tinyplay_bin=args.tinyplay,
         alsa_lock=args.alsa_lock,

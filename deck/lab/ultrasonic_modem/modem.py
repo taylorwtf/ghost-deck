@@ -31,6 +31,10 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 try:
     from deck.lab import acoustic_probe
+    from deck.lab.gates import (
+        as_positive_int,
+        is_strict_true,
+    )
     from deck.lab.runtime import (
         LabInstanceLock,
         RotatingJsonlWriter,
@@ -68,6 +72,10 @@ except ImportError:  # pragma: no cover - direct script execution inside chroot
         if _p not in sys.path:
             sys.path.append(_p)
     from deck.lab import acoustic_probe  # type: ignore
+    from deck.lab.gates import (  # type: ignore
+        as_positive_int,
+        is_strict_true,
+    )
     from deck.lab.runtime import (  # type: ignore
         LabInstanceLock,
         RotatingJsonlWriter,
@@ -523,7 +531,7 @@ def load_profile_from_sweep_report(
     """
     defaults = DEFAULT_BFSK_CARRIERS if modulation == MOD_BFSK else DEFAULT_4FSK_CARRIERS
     path = report_path or DEFAULT_SWEEP_REPORT_PATH
-    req_rate: Optional[int] = int(sample_rate) if sample_rate is not None else None
+    req_rate: Optional[int] = as_positive_int(sample_rate) if sample_rate is not None else None
     fallback_rate = req_rate if req_rate is not None else DEFAULT_SAMPLE_RATE
 
     def _unusable(
@@ -542,6 +550,13 @@ def load_profile_from_sweep_report(
             "usable_rates_hz": list(usable_rates_hz),
             "detail": detail,
         }
+
+    if sample_rate is not None and req_rate is None:
+        return _unusable(
+            f"Requested sample rate must be a positive integer, got {sample_rate!r}.",
+            source="invalid_sample_rate",
+            rate_hz=None,
+        )
 
     if not path or not os.path.lexists(path):
         return {
@@ -589,17 +604,25 @@ def load_profile_from_sweep_report(
     else:
         per_rate = {}
 
+    def _parse_positive_rate_key(value: Any) -> Optional[int]:
+        parsed = as_positive_int(value)
+        if parsed is not None:
+            return parsed
+        if isinstance(value, str):
+            text = value.strip()
+            if text and text.isascii() and text.isdigit():
+                val = int(text)
+                return val if val > 0 else None
+        return None
+
     usable_rate_set = set()
     for rate_str, entry in per_rate.items():
-        if isinstance(entry, Mapping) and entry.get("usable"):
-            r_val = entry.get("rate_hz", rate_str)
-            if isinstance(r_val, bool):
-                continue
-            try:
-                r_int = int(r_val)
-            except (TypeError, ValueError):
-                continue
-            if r_int > 0:
+        if isinstance(entry, Mapping) and is_strict_true(entry.get("usable")):
+            if "rate_hz" in entry:
+                r_int = as_positive_int(entry["rate_hz"])
+            else:
+                r_int = _parse_positive_rate_key(rate_str)
+            if r_int is not None:
                 usable_rate_set.add(r_int)
 
     rec_rate_raw = passband.get("recommended_sample_rate_hz")
@@ -617,14 +640,14 @@ def load_profile_from_sweep_report(
                 usable_rates_hz=usable_rates,
             )
         rec_rate = rec_rate_raw
-    if passband.get("usable") and rec_rate is not None:
+    if is_strict_true(passband.get("usable")) and rec_rate is not None:
         usable_rate_set.add(rec_rate)
     usable_rates = sorted(usable_rate_set)
 
     key = "recommended_bfsk_hz" if modulation == MOD_BFSK else "recommended_4fsk_hz"
 
     if req_rate is None:
-        if not passband.get("usable"):
+        if not is_strict_true(passband.get("usable")):
             return _unusable(
                 f"Stage 1 sweep report marks HF passband unusable "
                 f"({_format_usable_rates_hint(usable_rates)}).",
@@ -638,7 +661,9 @@ def load_profile_from_sweep_report(
             resolved_rate = DEFAULT_SAMPLE_RATE
             if per_rate:
                 default_entry = per_rate.get(str(DEFAULT_SAMPLE_RATE))
-                if not isinstance(default_entry, Mapping) or not default_entry.get("usable"):
+                if not isinstance(default_entry, Mapping) or not is_strict_true(
+                    default_entry.get("usable")
+                ):
                     return _unusable(
                         f"Stage 1 sweep report omits recommended_sample_rate_hz and default rate "
                         f"{DEFAULT_SAMPLE_RATE} Hz is not usable in per_rate "
@@ -681,7 +706,7 @@ def load_profile_from_sweep_report(
                 rate_hz=req_rate,
                 usable_rates_hz=usable_rates,
             )
-        if not rate_entry.get("usable"):
+        if not is_strict_true(rate_entry.get("usable")):
             return _unusable(
                 f"Requested sample rate {req_rate} Hz is marked unusable in sweep report "
                 f"({_format_usable_rates_hint(usable_rates)}).",
@@ -713,7 +738,7 @@ def load_profile_from_sweep_report(
         }
 
     if per_rate or rec_rate is not None:
-        if passband.get("usable") and rec_rate == req_rate:
+        if is_strict_true(passband.get("usable")) and rec_rate == req_rate:
             rec_carriers = passband.get(key) or []
             try:
                 validated = validate_carriers(
@@ -745,7 +770,7 @@ def load_profile_from_sweep_report(
         )
 
     # Legacy sweep report without per_rate or recommended_sample_rate_hz metadata
-    if not passband.get("usable"):
+    if not is_strict_true(passband.get("usable")):
         return _unusable(
             "Stage 1 sweep report marks HF passband unusable.",
             source="sweep_report",
@@ -805,40 +830,66 @@ def _resolve_stage2_profile(
     Returns ``(resolved_rate, validated_carriers, error_extra)``. When ``error_extra`` is
     non-None, the caller must emit ``STANDBY_HF_UNUSABLE`` before spawning audio tools.
     """
+    parsed_rate = as_positive_int(sample_rate) if sample_rate is not None else None
+    if sample_rate is not None and parsed_rate is None:
+        return (
+            None,
+            None,
+            {
+                "detail": f"Requested sample rate must be a positive integer, got {sample_rate!r}.",
+                "requested_sample_rate_hz": None,
+                "usable_sample_rates_hz": [],
+                "sweep_report_path": sweep_report_path or DEFAULT_SWEEP_REPORT_PATH,
+            },
+        )
+
     if carriers_hz is not None:
-        if sample_rate is not None:
-            resolved_rate = int(sample_rate)
+        if parsed_rate is not None:
+            resolved_rate = parsed_rate
         else:
             profile = load_profile_from_sweep_report(
                 sweep_report_path, modulation=modulation, sample_rate=None
             )
-            resolved_rate = (
-                int(profile["sample_rate_hz"])
-                if profile.get("usable") and profile.get("sample_rate_hz") is not None
-                else DEFAULT_SAMPLE_RATE
+            profile_rate = (
+                as_positive_int(profile.get("sample_rate_hz"))
+                if is_strict_true(profile.get("usable"))
+                else None
             )
+            resolved_rate = profile_rate if profile_rate is not None else DEFAULT_SAMPLE_RATE
         validated = validate_carriers(
             carriers_hz, modulation=modulation, sample_rate=resolved_rate
         )
         return resolved_rate, validated, None
 
     profile = load_profile_from_sweep_report(
-        sweep_report_path, modulation=modulation, sample_rate=sample_rate
+        sweep_report_path, modulation=modulation, sample_rate=parsed_rate
     )
-    if not profile.get("usable"):
+    if not is_strict_true(profile.get("usable")):
         return (
             None,
             None,
             {
                 "detail": profile.get("detail") or "HF passband unusable in Stage 1 sweep report.",
-                "requested_sample_rate_hz": (
-                    int(sample_rate) if sample_rate is not None else None
-                ),
+                "requested_sample_rate_hz": parsed_rate,
                 "usable_sample_rates_hz": list(profile.get("usable_rates_hz") or []),
                 "sweep_report_path": profile.get("report_path"),
             },
         )
-    resolved_rate = int(profile["sample_rate_hz"])
+    resolved_rate = as_positive_int(profile.get("sample_rate_hz"))
+    if resolved_rate is None:
+        return (
+            None,
+            None,
+            {
+                "detail": (
+                    f"Stage 1 sweep report resolved invalid sample_rate_hz: "
+                    f"{profile.get('sample_rate_hz')!r}."
+                ),
+                "requested_sample_rate_hz": parsed_rate,
+                "usable_sample_rates_hz": list(profile.get("usable_rates_hz") or []),
+                "sweep_report_path": profile.get("report_path"),
+            },
+        )
     validated = validate_carriers(
         profile["carriers_hz"], modulation=modulation, sample_rate=resolved_rate
     )

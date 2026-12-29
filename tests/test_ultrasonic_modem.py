@@ -3997,5 +3997,434 @@ class TestDspParameterValidation(unittest.TestCase):
         self.assertEqual(modem._bound_window(1.5), 1.5)
 
 
+class TestSharedGatesValidationAdoption(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.mkdtemp(prefix="ghost_ultrasonic_gates_test_")
+        self.alsa_lock = os.path.join(self.tmpdir, "alsa_pcm0c8.lock")
+        self.inst_lock = os.path.join(self.tmpdir, "ultrasonic_modem.lock")
+        self.jsonl_path = os.path.join(self.tmpdir, "ultrasonic_modem.jsonl")
+        self.sentinel = os.path.join(self.tmpdir, "spawned.sentinel")
+        self.sentinel_bin = _write_executable(
+            os.path.join(self.tmpdir, "sentinel_audio.py"),
+            "#!/usr/bin/env python3\n"
+            f"with open({self.sentinel!r}, 'w') as fh:\n"
+            "    fh.write('spawned')\n",
+        )
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def _write_report(self, name: str, payload: dict) -> str:
+        path = os.path.join(self.tmpdir, name)
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh)
+        return path
+
+    def test_load_profile_rejects_non_boolean_usable_flags(self) -> None:
+        non_bool_usable_values = ["false", "true", "0", 1, 0, [1], {"ok": True}, None]
+
+        for idx, bad_usable in enumerate(non_bool_usable_values):
+            with self.subTest(case="passband_usable", usable=bad_usable):
+                rpt = self._write_report(
+                    f"pb_usable_{idx}.json",
+                    {
+                        "passband": {
+                            "usable": bad_usable,
+                            "recommended_sample_rate_hz": 48000,
+                            "recommended_bfsk_hz": [19000.0, 20000.0],
+                            "per_rate": {
+                                "48000": {
+                                    "rate_hz": 48000,
+                                    "usable": bad_usable,
+                                    "recommended_bfsk_hz": [19000.0, 20000.0],
+                                }
+                            },
+                        }
+                    },
+                )
+                prof_auto = modem.load_profile_from_sweep_report(
+                    rpt, modulation=modem.MOD_BFSK, sample_rate=None
+                )
+                self.assertFalse(prof_auto["usable"])
+                self.assertEqual(prof_auto["carriers_hz"], ())
+                self.assertEqual(prof_auto["usable_rates_hz"], [])
+
+                prof_48k = modem.load_profile_from_sweep_report(
+                    rpt, modulation=modem.MOD_BFSK, sample_rate=48000
+                )
+                self.assertFalse(prof_48k["usable"])
+                self.assertEqual(prof_48k["carriers_hz"], ())
+                self.assertEqual(prof_48k["usable_rates_hz"], [])
+
+            with self.subTest(case="legacy_passband_usable", usable=bad_usable):
+                rpt_legacy = self._write_report(
+                    f"legacy_usable_{idx}.json",
+                    {
+                        "passband": {
+                            "usable": bad_usable,
+                            "recommended_bfsk_hz": [19000.0, 20000.0],
+                        }
+                    },
+                )
+                prof_legacy = modem.load_profile_from_sweep_report(
+                    rpt_legacy, modulation=modem.MOD_BFSK, sample_rate=48000
+                )
+                self.assertFalse(prof_legacy["usable"])
+                self.assertEqual(prof_legacy["carriers_hz"], ())
+
+        # Missing recommended_sample_rate_hz with non-boolean per_rate["48000"].usable
+        rpt_no_rec = self._write_report(
+            "no_rec_bad_default.json",
+            {
+                "passband": {
+                    "usable": True,
+                    "recommended_bfsk_hz": [19000.0, 20000.0],
+                    "per_rate": {
+                        "48000": {
+                            "rate_hz": 48000,
+                            "usable": "false",
+                            "recommended_bfsk_hz": [19000.0, 20000.0],
+                        }
+                    },
+                }
+            },
+        )
+        prof_no_rec = modem.load_profile_from_sweep_report(
+            rpt_no_rec, modulation=modem.MOD_BFSK, sample_rate=None
+        )
+        self.assertFalse(prof_no_rec["usable"])
+        self.assertEqual(prof_no_rec["carriers_hz"], ())
+
+        # Explicit sample_rate matching rec_rate when passband.usable is string "false"
+        rpt_rec_only = self._write_report(
+            "rec_only_str_false.json",
+            {
+                "passband": {
+                    "usable": "false",
+                    "recommended_sample_rate_hz": 48000,
+                    "recommended_bfsk_hz": [19000.0, 20000.0],
+                }
+            },
+        )
+        prof_rec_only = modem.load_profile_from_sweep_report(
+            rpt_rec_only, modulation=modem.MOD_BFSK, sample_rate=48000
+        )
+        self.assertFalse(prof_rec_only["usable"])
+        self.assertEqual(prof_rec_only["carriers_hz"], ())
+
+    def test_load_profile_and_stage2_resolve_reject_invalid_sample_rate(self) -> None:
+        from unittest import mock
+
+        missing_path = os.path.join(self.tmpdir, "does_not_exist.json")
+        valid_path = self._write_report(
+            "valid_sweep.json",
+            {
+                "passband": {
+                    "usable": True,
+                    "recommended_sample_rate_hz": 48000,
+                    "recommended_bfsk_hz": [19000.0, 20000.0],
+                    "per_rate": {
+                        "48000": {
+                            "rate_hz": 48000,
+                            "usable": True,
+                            "recommended_bfsk_hz": [19000.0, 20000.0],
+                        }
+                    },
+                }
+            },
+        )
+
+        bad_rates = [True, False, 0, -48000, 48000.5, float("nan"), float("inf"), "48000"]
+        for bad_rate in bad_rates:
+            with self.subTest(sample_rate=bad_rate):
+                # Rejects even when no report exists on disk
+                prof_missing = modem.load_profile_from_sweep_report(
+                    missing_path, modulation=modem.MOD_BFSK, sample_rate=bad_rate  # type: ignore[arg-type]
+                )
+                self.assertFalse(prof_missing["usable"])
+                self.assertIsNone(prof_missing["sample_rate_hz"])
+                self.assertEqual(prof_missing["carriers_hz"], ())
+                self.assertTrue(prof_missing["detail"])
+
+                # Rejects when a valid report exists on disk
+                prof_valid = modem.load_profile_from_sweep_report(
+                    valid_path, modulation=modem.MOD_BFSK, sample_rate=bad_rate  # type: ignore[arg-type]
+                )
+                self.assertFalse(prof_valid["usable"])
+                self.assertIsNone(prof_valid["sample_rate_hz"])
+                self.assertEqual(prof_valid["carriers_hz"], ())
+
+                # _resolve_stage2_profile fails closed both with and without explicit carriers
+                r1, c1, err1 = modem._resolve_stage2_profile(
+                    modulation=modem.MOD_BFSK,
+                    carriers_hz=None,
+                    sweep_report_path=missing_path,
+                    sample_rate=bad_rate,  # type: ignore[arg-type]
+                )
+                self.assertIsNone(r1)
+                self.assertIsNone(c1)
+                self.assertIsNotNone(err1)
+                self.assertIsNone(err1["requested_sample_rate_hz"])
+
+                r2, c2, err2 = modem._resolve_stage2_profile(
+                    modulation=modem.MOD_BFSK,
+                    carriers_hz=(19000.0, 20000.0),
+                    sweep_report_path=valid_path,
+                    sample_rate=bad_rate,  # type: ignore[arg-type]
+                )
+                self.assertIsNone(r2)
+                self.assertIsNone(c2)
+                self.assertIsNotNone(err2)
+                self.assertIsNone(err2["requested_sample_rate_hz"])
+
+        # End-to-end TX/RX emit STANDBY_HF_UNUSABLE without spawning audio tools or acquiring ALSA lock
+        with mock.patch.object(
+            modem.acoustic_probe,
+            "acquire_alsa_lock_nb",
+            side_effect=AssertionError("ALSA_LOCK must not be acquired on invalid sample_rate"),
+        ) as mock_alsa:
+            tx_res = modem.transmit_packet(
+                b"BAD-RATE",
+                sweep_report_path=missing_path,
+                sample_rate=True,  # type: ignore[arg-type]
+                tinyplay_bin=self.sentinel_bin,
+                alsa_lock=self.alsa_lock,
+                lock_file=self.inst_lock,
+                jsonl_path=self.jsonl_path,
+                env={ENV_OPT_IN: "1"},
+            )
+            self.assertEqual(tx_res["status"], STANDBY_HF_UNUSABLE)
+            self.assertTrue(tx_res["standby"])
+
+            rx_res = modem.receive_packet(
+                sweep_report_path=missing_path,
+                sample_rate=-48000,
+                tinycap_bin=self.sentinel_bin,
+                alsa_lock=self.alsa_lock,
+                lock_file=self.inst_lock,
+                jsonl_path=self.jsonl_path,
+                env={ENV_OPT_IN: "1"},
+            )
+            self.assertEqual(rx_res["status"], STANDBY_HF_UNUSABLE)
+            self.assertTrue(rx_res["standby"])
+
+            mock_alsa.assert_not_called()
+            self.assertFalse(os.path.exists(self.sentinel))
+
+    def test_per_rate_entry_rate_validation_excludes_booleans_and_fractionals_preserves_string_keys(
+        self,
+    ) -> None:
+        rpt = self._write_report(
+            "per_rate_types.json",
+            {
+                "passband": {
+                    "usable": True,
+                    "per_rate": {
+                        "bool_entry": {"usable": True, "rate_hz": True},
+                        "frac_entry": {"usable": True, "rate_hz": 48000.5},
+                        "neg_entry": {"usable": True, "rate_hz": -48000},
+                        "str_rate_entry": {"usable": True, "rate_hz": "48000"},
+                        "96000": {
+                            "usable": True,
+                            "recommended_bfsk_hz": [19000.0, 20000.0],
+                        },
+                    },
+                }
+            },
+        )
+        prof = modem.load_profile_from_sweep_report(
+            rpt, modulation=modem.MOD_BFSK, sample_rate=48000
+        )
+        self.assertFalse(prof["usable"])
+        self.assertEqual(prof["usable_rates_hz"], [96000])
+
+    def test_hf_sweep_carrier_selection_mapping_guards_and_strict_numeric_validation(
+        self,
+    ) -> None:
+        # _extract_bin_rate_hz handles non-mappings and invalid rates safely
+        for bad_entry in (
+            "not-a-dict",
+            None,
+            123,
+            [],
+            {"rate_hz": True},
+            {"rate_hz": False},
+            {"rate_hz": 48000.5},
+            {"rate_hz": 0},
+            {"rate_hz": -48000},
+            {"rate_hz": "48000"},
+            {"metrics": {"sample_rate_hz": True}},
+            {"metrics": {"sample_rate_hz": 48000.5}},
+        ):
+            self.assertIsNone(hf_sweep._extract_bin_rate_hz(bad_entry))  # type: ignore[arg-type]
+
+        self.assertEqual(hf_sweep._extract_bin_rate_hz({"rate_hz": 48000}), 48000)
+        self.assertEqual(
+            hf_sweep._extract_bin_rate_hz({"metrics": {"sample_rate_hz": 96000}}), 96000
+        )
+
+        # Malformed entries must be safely skipped and never accepted or leak into legacy group
+        malformed_bins = [
+            "not-a-dict",
+            None,
+            42,
+            # Boolean rate_hz
+            {"status": "OK", "rate_hz": True, "tone_hz": 19000.0, "metrics": {"snr_db": 30.0}},
+            {"status": "OK", "rate_hz": True, "tone_hz": 20000.0, "metrics": {"snr_db": 30.0}},
+            # Fractional rate_hz
+            {"status": "OK", "rate_hz": 48000.5, "tone_hz": 19000.0, "metrics": {"snr_db": 30.0}},
+            {"status": "OK", "rate_hz": 48000.5, "tone_hz": 20000.0, "metrics": {"snr_db": 30.0}},
+            # Boolean captured_sample_rate_hz
+            {
+                "status": "OK",
+                "rate_hz": 48000,
+                "captured_sample_rate_hz": True,
+                "tone_hz": 19000.0,
+                "metrics": {"snr_db": 30.0},
+            },
+            # Fractional captured_sample_rate_hz
+            {
+                "status": "OK",
+                "rate_hz": 48000,
+                "captured_sample_rate_hz": 48000.5,
+                "tone_hz": 20000.0,
+                "metrics": {"snr_db": 30.0},
+            },
+            # Boolean captured_channels / channels
+            {
+                "status": "OK",
+                "rate_hz": 48000,
+                "channels": 1,
+                "captured_channels": True,
+                "tone_hz": 19000.0,
+                "metrics": {"snr_db": 30.0},
+            },
+            {
+                "status": "OK",
+                "rate_hz": 48000,
+                "channels": True,
+                "captured_channels": 1,
+                "tone_hz": 20000.0,
+                "metrics": {"snr_db": 30.0},
+            },
+            {
+                "status": "OK",
+                "rate_hz": 48000,
+                "channels": 1.5,
+                "tone_hz": 19500.0,
+                "metrics": {"snr_db": 30.0},
+            },
+            # Boolean/string tone_hz and snr_db
+            {
+                "status": "OK",
+                "rate_hz": 48000,
+                "tone_hz": 19000.0,
+                "metrics": {"snr_db": True},
+            },
+            {
+                "status": "OK",
+                "rate_hz": 48000,
+                "tone_hz": "20000.0",
+                "metrics": {"snr_db": 30.0},
+            },
+        ]
+
+        res_malformed = hf_sweep.select_passband_carriers(malformed_bins)  # type: ignore[arg-type]
+        self.assertFalse(res_malformed["usable"])
+        self.assertEqual(res_malformed["recommended_bfsk_hz"], [])
+        self.assertEqual(res_malformed["usable_bins"], [])
+
+        group_res, _ = hf_sweep._select_carriers_for_rate_group(
+            malformed_bins,  # type: ignore[arg-type]
+            min_hz=hf_sweep.MODEM_PASSBAND_MIN_HZ,
+            max_hz=hf_sweep.MODEM_PASSBAND_MAX_HZ,
+            min_snr_db=hf_sweep.MIN_USABLE_SNR_DB,
+            min_spacing_hz=hf_sweep.MIN_CARRIER_SPACING_HZ,
+        )
+        self.assertFalse(group_res["usable"])
+        self.assertEqual(group_res["recommended_bfsk_hz"], [])
+
+        # Legacy unlabeled bins (omitting rate_hz and metrics.sample_rate_hz) still work
+        legacy_bins = [
+            "not-a-dict",
+            {"status": "OK", "tone_hz": 19000.0, "metrics": {"snr_db": 24.0}},
+            {"status": "OK", "tone_hz": 20000.0, "metrics": {"snr_db": 26.0}},
+        ]
+        res_legacy = hf_sweep.select_passband_carriers(legacy_bins)  # type: ignore[arg-type]
+        self.assertTrue(res_legacy["usable"])
+        self.assertIsNone(res_legacy["recommended_sample_rate_hz"])
+        self.assertEqual(res_legacy["recommended_bfsk_hz"], [19000.0, 20000.0])
+
+    def test_hf_sweep_bound_window_rejects_non_finite_and_boolean(self) -> None:
+        bad_values = [float("nan"), float("inf"), float("-inf"), True, False, "1.5"]
+        for bad in bad_values:
+            with self.subTest(window_s=bad):
+                with self.assertRaises(ValueError):
+                    hf_sweep._bound_window(bad)  # type: ignore[arg-type]
+
+        self.assertEqual(hf_sweep._bound_window(0.1), hf_sweep.MIN_WINDOW_S)
+        self.assertEqual(hf_sweep._bound_window(10.0), hf_sweep.MAX_WINDOW_S)
+        self.assertEqual(hf_sweep._bound_window(1.5), 1.5)
+
+    def test_hf_sweep_main_rejects_invalid_bounds_step_rates_and_window(self) -> None:
+        from unittest import mock
+
+        bad_argvs = [
+            ["--start-hz=-inf"],
+            ["--end-hz=inf"],
+            ["--start-hz=nan"],
+            ["--end-hz=nan"],
+            ["--step-hz=nan"],
+            ["--step-hz=inf"],
+            ["--step-hz=0"],
+            ["--step-hz=-500"],
+            ["--start-hz=0"],
+            ["--start-hz=-100"],
+            ["--start-hz=22000", "--end-hz=16000"],
+            ["--rates=0"],
+            ["--rates=-48000"],
+            ["--rates="],
+            ["--rates=48000,abc"],
+            ["--window=nan"],
+            ["--window=inf"],
+            ["--window=-inf"],
+        ]
+
+        with (
+            mock.patch.object(
+                hf_sweep,
+                "run_hf_sweep",
+                side_effect=AssertionError("run_hf_sweep must not be called on invalid CLI args"),
+            ) as mock_run,
+            mock.patch.object(hf_sweep.acoustic_probe, "install_signal_handlers"),
+        ):
+            for argv in bad_argvs:
+                with self.subTest(argv=argv):
+                    with self.assertRaises(ValueError):
+                        hf_sweep.main(argv)
+            mock_run.assert_not_called()
+
+        # Verify subprocess execution fails cleanly without hanging when PYTHONPATH is unset
+        env = dict(os.environ)
+        env.pop("PYTHONPATH", None)
+        env.pop(ENV_OPT_IN, None)
+        for cli_flag in ("--start-hz=-inf", "--end-hz=inf", "--step-hz=0", "--rates=0"):
+            with self.subTest(subprocess_flag=cli_flag):
+                proc = subprocess.run(
+                    [
+                        sys.executable,
+                        str(REPO_ROOT / "deck" / "lab" / "ultrasonic_modem" / "hf_sweep.py"),
+                        cli_flag,
+                    ],
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    timeout=10,
+                    check=False,
+                )
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn("ValueError", proc.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()
