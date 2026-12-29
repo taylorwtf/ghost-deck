@@ -648,6 +648,24 @@ class TestOpRigBrowser(unittest.TestCase):
                     }
                     return origRAF(cb);
                 };
+                // Suppress background startup/refresh fetches (e.g. setTimeout(fetchACKS, 1500))
+                // so they cannot asynchronously invoke render() -> _opSchedule() mid-assertion.
+                var origFetch = window.fetch ? window.fetch.bind(window) : null;
+                if (origFetch) {
+                    window.fetch = function(url) {
+                        var s = String(url || "");
+                        if (
+                            s.indexOf("/api/acks") >= 0 ||
+                            s.indexOf("/api/hist") >= 0 ||
+                            s.indexOf("/api/insights") >= 0 ||
+                            s.indexOf("/api/meta") >= 0 ||
+                            s.indexOf("/api/hists") >= 0
+                        ) {
+                            return Promise.reject(new Error("background fetch disabled in test"));
+                        }
+                        return origFetch.apply(window, arguments);
+                    };
+                }
                 // Stub WebSocket so tests can deterministically inject heartbeat/close events.
                 window.__mockWsInstances = [];
                 window.WebSocket = function(url) {
@@ -908,7 +926,9 @@ class TestOpRigBrowser(unittest.TestCase):
                 "() => document.getElementById('opState').textContent === 'PAUSED'",
                 timeout=3000,
             )
-            page.wait_for_timeout(80)
+            # #opState transitions to PAUSED once alertPulse <= 0.15, but drawOpRig
+            # keeps looping until alertPulse decays to 0 (up to 0.15/0.9 ~= 167ms).
+            page.wait_for_timeout(300)
             page.evaluate("() => window.__resetOpRigCounters()")
             page.wait_for_timeout(250)
             self.assertEqual(
