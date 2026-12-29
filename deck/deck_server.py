@@ -1685,33 +1685,123 @@ def heat(hours=6, bucket=300, node_id=None):
 
 _ATLAS_IN_CHUNK = 500
 
-def atlas(n=24):
+_ATLAS_FLEET_SQL = """
+WITH ranked AS (
+    SELECT
+        bssid, ssid, chan, mhz, rssi, first, last, node_id,
+        LOWER(bssid) AS bssid_lc,
+        ROW_NUMBER() OVER (
+            PARTITION BY LOWER(bssid)
+            ORDER BY COALESCE(last, 0) DESC, bssid DESC
+        ) AS rn
+    FROM wifi
+),
+counts AS (
+    SELECT LOWER(bssid) AS bssid_lc, COUNT(DISTINCT node_id) AS node_count
+    FROM wifi
+    GROUP BY LOWER(bssid)
+)
+SELECT
+    r.bssid, r.ssid, r.chan, r.mhz, r.rssi, r.first, r.last, r.node_id,
+    c.node_count
+FROM ranked r
+JOIN counts c ON c.bssid_lc = r.bssid_lc
+WHERE r.rn = 1
+ORDER BY r.last DESC, r.bssid DESC
+LIMIT ?
+"""
+
+_ATLAS_FLEET_NODE_SQL = """
+SELECT bssid, ssid, chan, mhz, rssi, first, last, node_id, 1 AS node_count
+FROM (
+    SELECT
+        bssid, ssid, chan, mhz, rssi, first, last, node_id,
+        ROW_NUMBER() OVER (
+            PARTITION BY LOWER(bssid)
+            ORDER BY COALESCE(last, 0) DESC, bssid DESC
+        ) AS rn
+    FROM wifi
+    WHERE node_id = ?
+)
+WHERE rn = 1
+ORDER BY last DESC, bssid DESC
+LIMIT ?
+"""
+
+_ATLAS_LEGACY_SQL = """
+SELECT bssid, ssid, chan, mhz, rssi, first, last
+FROM (
+    SELECT
+        bssid, ssid, chan, mhz, rssi, first, last,
+        ROW_NUMBER() OVER (
+            PARTITION BY LOWER(bssid)
+            ORDER BY COALESCE(last, 0) DESC, bssid DESC
+        ) AS rn
+    FROM wifi
+)
+WHERE rn = 1
+ORDER BY last DESC, bssid DESC
+LIMIT ?
+"""
+
+
+def atlas(n=24, node_id=None):
     out = []
     try:
         if not n or n <= 0:
             return out
         with contextlib.closing(s2_db()) as c:
-            rows = c.execute("select bssid,ssid,chan,mhz,rssi,first,last from wifi "
-                             "order by last desc limit ?", (n,)).fetchall()
+            has_wifi_node = table_has_column(c, "wifi", "node_id")
+            if has_wifi_node:
+                if node_id is not None:
+                    rows = c.execute(_ATLAS_FLEET_NODE_SQL, (node_id, n)).fetchall()
+                else:
+                    rows = c.execute(_ATLAS_FLEET_SQL, (n,)).fetchall()
+            else:
+                local_nid = get_local_node_id()
+                if node_id is not None and node_id != local_nid:
+                    return out
+                raw_rows = c.execute(_ATLAS_LEGACY_SQL, (n,)).fetchall()
+                rows = [tuple(r) + (local_nid, 1) for r in raw_rows]
             if not rows:
                 return out
             keys = list(dict.fromkeys("w:" + r[0] for r in rows))
             selected = set(r[0].lower() for r in rows)
             labels = {}
             hist = {}
+            scope_hist_node = (
+                node_id is not None and table_has_column(c, "rssi_hist", "node_id")
+            )
             chunk_size = max(1, int(_ATLAS_IN_CHUNK))
             for i in range(0, len(keys), chunk_size):
                 chunk = keys[i:i + chunk_size]
                 ph = ",".join("?" * len(chunk))
                 for k, t in c.execute(f"select key,txt from notes where key in ({ph})", chunk):
                     labels[k] = t
-                for k, cnt in c.execute(
-                    f"select key,count(*) from rssi_hist where key in ({ph}) group by key",
-                    chunk,
-                ):
+                if scope_hist_node:
+                    hist_cur = c.execute(
+                        f"select key,count(*) from rssi_hist where node_id=? and key in ({ph}) group by key",
+                        [node_id] + chunk,
+                    )
+                else:
+                    hist_cur = c.execute(
+                        f"select key,count(*) from rssi_hist where key in ({ph}) group by key",
+                        chunk,
+                    )
+                for k, cnt in hist_cur:
                     hist[k] = cnt
             sight = {}
-            for (mac,) in c.execute("select data from events where kind='NEW_BSSID'"):
+            scope_events_node = (
+                node_id is not None and table_has_column(c, "events", "node_id")
+            )
+            if scope_events_node:
+                ev_cur = c.execute(
+                    "select data from events where kind='NEW_BSSID' and node_id=?",
+                    (node_id,),
+                )
+            else:
+                ev_cur = c.execute("select data from events where kind='NEW_BSSID'")
+            for (mac,) in ev_cur:
                 if not mac:
                     continue
                 parts = str(mac).split()
@@ -1727,7 +1817,8 @@ def atlas(n=24):
                 out.append({"bssid": b, "oui": b[:8].upper(), "ssid": r[1], "chan": r[2],
                             "mhz": r[3], "rssi": r[4], "first": first, "last": last,
                             "dwell_s": dwell_s, "hist_n": hist.get("w:" + b, 0),
-                            "sight_n": sight.get(b.lower(), 0), "label": labels.get("w:" + b, "")})
+                            "sight_n": sight.get(b.lower(), 0), "label": labels.get("w:" + b, ""),
+                            "node_id": r[7], "node_count": int(r[8])})
     except Exception:
         pass
     return out
@@ -3531,6 +3622,80 @@ def _get_hist_rows(conn, db_path=None, ttl=None):
         _HIST_ROWS_CACHE[cache_key] = (time.monotonic(), count)
     return count
 
+_WIFI_ROWS_COLS = (
+    "bssid",
+    "ssid",
+    "chan",
+    "mhz",
+    "rssi",
+    "cipher",
+    "vendor",
+    "first",
+    "last",
+    "node_id",
+    "node_count",
+)
+
+_WIFI_ROWS_FLEET_SQL = """
+WITH ranked AS (
+    SELECT
+        bssid, ssid, chan, mhz, rssi, cipher, vendor, first, last, node_id,
+        LOWER(bssid) AS bssid_lc,
+        ROW_NUMBER() OVER (
+            PARTITION BY LOWER(bssid)
+            ORDER BY COALESCE(last, 0) DESC, bssid DESC
+        ) AS rn
+    FROM wifi
+),
+counts AS (
+    SELECT LOWER(bssid) AS bssid_lc, COUNT(DISTINCT node_id) AS node_count
+    FROM wifi
+    GROUP BY LOWER(bssid)
+)
+SELECT
+    r.bssid, r.ssid, r.chan, r.mhz, r.rssi, r.cipher, r.vendor, r.first, r.last, r.node_id,
+    c.node_count
+FROM ranked r
+JOIN counts c ON c.bssid_lc = r.bssid_lc
+WHERE r.rn = 1
+ORDER BY r.last DESC, r.bssid DESC
+LIMIT ?
+"""
+
+_WIFI_ROWS_FLEET_NODE_SQL = """
+SELECT bssid, ssid, chan, mhz, rssi, cipher, vendor, first, last, node_id, 1 AS node_count
+FROM (
+    SELECT
+        bssid, ssid, chan, mhz, rssi, cipher, vendor, first, last, node_id,
+        ROW_NUMBER() OVER (
+            PARTITION BY LOWER(bssid)
+            ORDER BY COALESCE(last, 0) DESC, bssid DESC
+        ) AS rn
+    FROM wifi
+    WHERE node_id = ?
+)
+WHERE rn = 1
+ORDER BY last DESC, bssid DESC
+LIMIT ?
+"""
+
+_WIFI_ROWS_LEGACY_SQL = """
+SELECT bssid, ssid, chan, mhz, rssi, cipher, vendor, first, last
+FROM (
+    SELECT
+        bssid, ssid, chan, mhz, rssi, cipher, vendor, first, last,
+        ROW_NUMBER() OVER (
+            PARTITION BY LOWER(bssid)
+            ORDER BY COALESCE(last, 0) DESC, bssid DESC
+        ) AS rn
+    FROM wifi
+)
+WHERE rn = 1
+ORDER BY last DESC, bssid DESC
+LIMIT ?
+"""
+
+
 def wifi_rows(n=24, conn=None, node_id=None):
     own = conn is None
     c = conn
@@ -3540,36 +3705,16 @@ def wifi_rows(n=24, conn=None, node_id=None):
         has_node = table_has_column(c, "wifi", "node_id")
         if has_node:
             if node_id is not None:
-                cur = c.execute(
-                    "select bssid,ssid,chan,mhz,rssi,cipher,vendor,first,last,node_id "
-                    "from wifi where node_id=? order by last desc limit ?",
-                    (node_id, n),
-                )
+                cur = c.execute(_WIFI_ROWS_FLEET_NODE_SQL, (node_id, n))
             else:
-                cur = c.execute(
-                    "select bssid,ssid,chan,mhz,rssi,cipher,vendor,first,last,node_id "
-                    "from wifi order by last desc limit ?",
-                    (n,),
-                )
-            return [
-                dict(zip(("bssid","ssid","chan","mhz","rssi","cipher","vendor","first","last","node_id"), r))
-                for r in cur
-            ]
+                cur = c.execute(_WIFI_ROWS_FLEET_SQL, (n,))
+            return [dict(zip(_WIFI_ROWS_COLS, r)) for r in cur]
         local_nid = get_local_node_id()
         if node_id is not None and node_id != local_nid:
             return []
         return [
-            dict(
-                zip(
-                    ("bssid","ssid","chan","mhz","rssi","cipher","vendor","first","last","node_id"),
-                    tuple(r) + (local_nid,),
-                )
-            )
-            for r in c.execute(
-                "select bssid,ssid,chan,mhz,rssi,cipher,vendor,first,last "
-                "from wifi order by last desc limit ?",
-                (n,),
-            )
+            dict(zip(_WIFI_ROWS_COLS, tuple(r) + (local_nid, 1)))
+            for r in c.execute(_WIFI_ROWS_LEGACY_SQL, (n,))
         ]
     except Exception:
         return []
@@ -6403,7 +6548,11 @@ class H(BaseHTTPRequestHandler):
                 return
             self._send(200, json.dumps(heat(node_id=node_id)))
         elif path_only == "/api/atlas":
-            self._send(200, json.dumps(atlas()))
+            node_id, ok_nid = _parse_node_id_query(self.path)
+            if not ok_nid:
+                self._send(400, json.dumps({"ok": False, "err": "invalid_node_id"}))
+                return
+            self._send(200, json.dumps(atlas(node_id=node_id)))
         elif path_only == "/api/lte_truth":
             self._send(200, json.dumps(lte_truth()))
         elif path_only == "/api/acks":
