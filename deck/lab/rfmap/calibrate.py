@@ -50,6 +50,7 @@ from deck.lab.rfmap.live_wpa import (
 )
 from deck.lab.rfmap.model import (
     DEFAULT_MIN_CALIBRATION_SAMPLES,
+    GEOMETRY_TOL_M,
     RoomCalibrationStore,
     build_quiet_baseline,
     build_room_profile,
@@ -167,6 +168,39 @@ def _lock_standby_result(
     return result
 
 
+def _floorplan_geometry_changed(
+    prior_fp: FloorplanConfig,
+    new_fp: FloorplanConfig,
+) -> bool:
+    """Return True if tablet_anchor or ceiling_z_m changed beyond GEOMETRY_TOL_M."""
+    return not (
+        math.isclose(
+            prior_fp.tablet_anchor.x,
+            new_fp.tablet_anchor.x,
+            rel_tol=0.0,
+            abs_tol=GEOMETRY_TOL_M,
+        )
+        and math.isclose(
+            prior_fp.tablet_anchor.y,
+            new_fp.tablet_anchor.y,
+            rel_tol=0.0,
+            abs_tol=GEOMETRY_TOL_M,
+        )
+        and math.isclose(
+            prior_fp.tablet_anchor.z,
+            new_fp.tablet_anchor.z,
+            rel_tol=0.0,
+            abs_tol=GEOMETRY_TOL_M,
+        )
+        and math.isclose(
+            prior_fp.ceiling_z_m,
+            new_fp.ceiling_z_m,
+            rel_tol=0.0,
+            abs_tol=GEOMETRY_TOL_M,
+        )
+    )
+
+
 def run_calibration(
     *,
     mode: str,
@@ -211,29 +245,53 @@ def run_calibration(
         existing = store.load()
 
         if existing is not None and isinstance(existing.get("floorplan"), Mapping):
-            fp = FloorplanConfig.from_dict(existing["floorplan"])
+            prior_fp = FloorplanConfig.from_dict(existing["floorplan"])
         else:
-            fp = FloorplanConfig.default()
+            prior_fp = FloorplanConfig.default()
 
         # Apply explicit geometry overrides if supplied
-        eff_z = float(ceiling_z_m) if ceiling_z_m is not None else fp.ceiling_z_m
+        eff_z = float(ceiling_z_m) if ceiling_z_m is not None else prior_fp.ceiling_z_m
         eff_tablet = (
             tablet_anchor
             if tablet_anchor is not None
-            else (fp.tablet_anchor.x, fp.tablet_anchor.y, fp.tablet_anchor.z)
+            else (
+                prior_fp.tablet_anchor.x,
+                prior_fp.tablet_anchor.y,
+                prior_fp.tablet_anchor.z,
+            )
         )
-        merged_aps = dict(fp.ap_anchors)
+        merged_aps = dict(prior_fp.ap_anchors)
         for ap in ap_anchors or ():
             merged_aps[ap.bssid] = ap
 
         fp = FloorplanConfig.default(
             ceiling_z_m=eff_z,
-            units_per_meter=fp.units_per_meter,
+            units_per_meter=prior_fp.units_per_meter,
             tablet_anchor=eff_tablet,
             ap_anchors=merged_aps,
         )
+        geometry_changed = existing is not None and _floorplan_geometry_changed(
+            prior_fp, fp
+        )
 
         data = existing if existing is not None else store.load_or_init(floorplan=fp)
+        if mode == "room":
+            quiet = data.get("quiet_baseline")
+            if not isinstance(quiet, Mapping) or not quiet:
+                return {
+                    "status": STATE_STANDBY,
+                    "reason": "QUIET_BASELINE_MISSING",
+                    "room_id": room_id,
+                    "calibration_path": str(calibration_path),
+                }
+            if geometry_changed:
+                return {
+                    "status": STATE_STANDBY,
+                    "reason": "GEOMETRY_CHANGED_RECALIBRATE_QUIET",
+                    "room_id": room_id,
+                    "calibration_path": str(calibration_path),
+                }
+
         data["floorplan"] = fp.to_dict()
 
         if mode == "quiet":
@@ -250,12 +308,20 @@ def run_calibration(
             data["quiet_baseline_epoch"] = new_epoch
             recomputed_rooms: List[str] = []
             invalidated_rooms: List[str] = []
+            expected_anchor_dict = fp.tablet_anchor.to_dict()
             rooms_dict = data.get("rooms")
             if isinstance(rooms_dict, dict):
                 for rid, profile in rooms_dict.items():
                     if not isinstance(profile, dict):
                         continue
                     was_calibrated = profile.get("calibrated") is True
+                    if geometry_changed:
+                        profile["bssid_profiles"] = {}
+                        profile["sample_count"] = 0
+                        profile["calibrated"] = False
+                        if was_calibrated:
+                            invalidated_rooms.append(rid)
+                        continue
                     bssid_profs = profile.get("bssid_profiles")
                     if isinstance(bssid_profs, dict):
                         recomputed_profs: Dict[str, Dict[str, Any]] = {}
@@ -287,7 +353,11 @@ def run_calibration(
                         recomputed_profs
                         and was_calibrated
                         and is_room_calibrated(
-                            profile, baseline, min_samples=min_samples
+                            profile,
+                            baseline,
+                            min_samples=min_samples,
+                            expected_tablet_anchor=expected_anchor_dict,
+                            expected_ceiling_z_m=fp.ceiling_z_m,
                         )
                     ):
                         profile["baseline_epoch"] = new_epoch
@@ -311,14 +381,6 @@ def run_calibration(
                 "updated_utc": data["updated_utc"],
             }
 
-        quiet = data.get("quiet_baseline")
-        if not isinstance(quiet, Mapping) or not quiet:
-            return {
-                "status": "STANDBY",
-                "reason": "QUIET_BASELINE_MISSING",
-                "room_id": room_id,
-                "calibration_path": str(calibration_path),
-            }
         raw_epoch = data.get("quiet_baseline_epoch")
         baseline_epoch = (
             raw_epoch
@@ -332,6 +394,8 @@ def run_calibration(
             min_samples=min_samples,
             recorded_utc=utc_iso(),
             baseline_epoch=baseline_epoch,
+            tablet_anchor=fp.tablet_anchor.to_dict(),
+            ceiling_z_m=fp.ceiling_z_m,
         )
         if not profile["calibrated"]:
             return {
