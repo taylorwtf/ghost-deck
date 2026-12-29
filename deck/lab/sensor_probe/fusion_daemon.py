@@ -14,7 +14,6 @@
 from __future__ import annotations
 
 import argparse
-import math
 import os
 import signal
 import sys
@@ -76,6 +75,26 @@ from deck.lab.sensor_probe.io_utils import (
     append_jsonl,
     atomic_write_json,
 )
+
+try:
+    from deck.lab.validation import (
+        argparse_finite_float,
+        argparse_positive_float,
+        require_bounded_float,
+        require_finite_float,
+        require_positive_float,
+    )
+except ImportError:  # pragma: no cover - direct script execution inside chroot
+    _lab_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if _lab_dir not in sys.path:
+        sys.path.append(_lab_dir)
+    from validation import (  # type: ignore
+        argparse_finite_float,
+        argparse_positive_float,
+        require_bounded_float,
+        require_finite_float,
+        require_positive_float,
+    )
 
 
 class SensorHandle:
@@ -169,8 +188,35 @@ class LabFusionDaemon:
         self.proc_root = proc_root
         self.dev_root = dev_root
         self.bridge_dir = bridge_dir if bridge_dir is not None else get_bridge_dir()
-        self.bridge_stale_sec = max(0.1, float(bridge_stale_sec))
+        self.bridge_stale_sec = require_bounded_float(
+            bridge_stale_sec, "bridge_stale_sec", min_value=0.1, clamp=True
+        )
         self.backend_mode = mode
+        self.poll_interval_s = require_bounded_float(
+            poll_interval_s, "poll_interval_s", min_value=0.005, clamp=True
+        )
+        self.emit_interval_s = require_bounded_float(
+            emit_interval_s, "emit_interval_s", min_value=0.02, clamp=True
+        )
+        self.rescan_interval_s = require_bounded_float(
+            rescan_interval_s, "rescan_interval_s", min_value=0.5, clamp=True
+        )
+        validated_alpha = require_bounded_float(
+            alpha, "alpha", min_value=0.0, max_value=1.0, clamp=True
+        )
+        validated_mag_alpha = require_bounded_float(
+            mag_alpha, "mag_alpha", min_value=0.0, max_value=1.0, clamp=True
+        )
+        validated_declination_deg = require_finite_float(
+            declination_deg, "declination_deg"
+        )
+        validated_scales: Dict[str, float] = {}
+        for key, val in (scale_overrides or {}).items():
+            validated_scales[key] = require_finite_float(
+                val, f"scale override for '{key}'"
+            )
+        self.scale_overrides = validated_scales
+
         self.bridge_backend = SensorBridgeBackend(
             bridge_dir=self.bridge_dir,
             stale_sec=self.bridge_stale_sec,
@@ -184,29 +230,12 @@ class LabFusionDaemon:
             max_total_bytes=jsonl_max_bytes,
             backup_count=jsonl_backups,
         )
-        self.poll_interval_s = max(0.005, float(poll_interval_s))
-        self.emit_interval_s = max(0.02, float(emit_interval_s))
-        self.rescan_interval_s = max(0.5, float(rescan_interval_s))
-        validated_scales: Dict[str, float] = {}
-        for key, val in (scale_overrides or {}).items():
-            if isinstance(val, bool):
-                raise ValueError(f"Invalid scale override for '{key}': {val!r}")
-            try:
-                fval = float(val)
-            except (TypeError, ValueError) as exc:
-                raise ValueError(
-                    f"Invalid scale override for '{key}': {val!r}"
-                ) from exc
-            if not math.isfinite(fval):
-                raise ValueError(f"Non-finite scale override for '{key}': {val!r}")
-            validated_scales[key] = fval
-        self.scale_overrides = validated_scales
 
         self.activator = SensorActivator()
         self.fusion = Complementary9DOFFilter(
-            alpha=alpha,
-            mag_alpha=mag_alpha,
-            declination_deg=declination_deg,
+            alpha=validated_alpha,
+            mag_alpha=validated_mag_alpha,
+            declination_deg=validated_declination_deg,
         )
         self.handles: Dict[str, SensorHandle] = {}
         self.inventory: Optional[HardwareInventory] = None
@@ -590,6 +619,9 @@ class LabFusionDaemon:
         duration_s: Optional[float] = None,
         install_signals: bool = True,
     ) -> int:
+        if duration_s is not None:
+            duration_s = require_positive_float(duration_s, "duration_s")
+
         lock = SingleInstanceLock(self.lock_file)
         try:
             lock.acquire()
@@ -667,7 +699,20 @@ class LabFusionDaemon:
                     final_state = self.build_state_snapshot(STATUS_STOPPED)
                     final_state["disabled_on_exit"] = disabled
                     atomic_write_json(self.state_file, final_state)
-                except (OSError, ValueError, TypeError):
+                except (ValueError, TypeError) as exc:
+                    fallback_state = {
+                        "ts": time.time(),
+                        "pid": os.getpid(),
+                        "daemon_status": STATUS_STOPPED,
+                        "backend_mode": self.backend_mode,
+                        "disabled_on_exit": disabled,
+                        "shutdown_error": f"{type(exc).__name__}: {exc}",
+                    }
+                    try:
+                        atomic_write_json(self.state_file, fallback_state)
+                    except (OSError, ValueError, TypeError):
+                        pass
+                except OSError:
                     pass
                 try:
                     append_jsonl(
@@ -708,15 +753,9 @@ def _parse_scale_overrides(items: Optional[List[str]]) -> Dict[str, float]:
                 f"Unknown sensor '{key}', expected one of {SENSOR_TYPES}"
             )
         try:
-            parsed = float(val)
+            parsed = require_finite_float(val, f"--scale value for '{key}'")
         except ValueError as exc:
-            raise argparse.ArgumentTypeError(
-                f"Invalid --scale float for '{key}': '{val}'"
-            ) from exc
-        if not math.isfinite(parsed):
-            raise argparse.ArgumentTypeError(
-                f"Non-finite --scale value for '{key}': '{val}'"
-            )
+            raise argparse.ArgumentTypeError(str(exc)) from exc
         out[key] = parsed
     return out
 
@@ -729,7 +768,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--proc-root", default="/proc")
     parser.add_argument("--dev-root", default="/dev")
     parser.add_argument("--bridge-dir", default=get_bridge_dir())
-    parser.add_argument("--bridge-stale-sec", type=float, default=DEFAULT_BRIDGE_STALE_SEC)
+    parser.add_argument(
+        "--bridge-stale-sec",
+        type=argparse_finite_float,
+        default=DEFAULT_BRIDGE_STALE_SEC,
+    )
     parser.add_argument(
         "--backend",
         choices=("auto", "sysfs", "bridge"),
@@ -750,13 +793,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--jsonl-max-bytes", type=int, default=DEFAULT_JSONL_MAX_BYTES)
     parser.add_argument("--jsonl-backups", type=int, default=DEFAULT_JSONL_BACKUPS)
     parser.add_argument("--lock-file", default=DEFAULT_LOCK_FILE)
-    parser.add_argument("--poll-interval", type=float, default=0.05)
-    parser.add_argument("--emit-interval", type=float, default=0.2)
-    parser.add_argument("--rescan-interval", type=float, default=5.0)
-    parser.add_argument("--duration", type=float, default=None)
-    parser.add_argument("--alpha", type=float, default=0.96)
-    parser.add_argument("--mag-alpha", type=float, default=0.92)
-    parser.add_argument("--declination-deg", type=float, default=0.0)
+    parser.add_argument("--poll-interval", type=argparse_finite_float, default=0.05)
+    parser.add_argument("--emit-interval", type=argparse_finite_float, default=0.2)
+    parser.add_argument("--rescan-interval", type=argparse_finite_float, default=5.0)
+    parser.add_argument("--duration", type=argparse_positive_float, default=None)
+    parser.add_argument("--alpha", type=argparse_finite_float, default=0.96)
+    parser.add_argument("--mag-alpha", type=argparse_finite_float, default=0.92)
+    parser.add_argument("--declination-deg", type=argparse_finite_float, default=0.0)
     parser.add_argument(
         "--scale",
         action="append",
@@ -769,14 +812,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def main(argv: Optional[List[str]] = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
-    overrides = _parse_scale_overrides(args.scale)
     try:
+        overrides = _parse_scale_overrides(args.scale)
         mount_orientation = (
             normalize_mount_orientation(args.mount_orientation)
             if args.mount_orientation is not None
             else get_mount_orientation()
         )
-    except ValueError as exc:
+    except (argparse.ArgumentTypeError, ValueError) as exc:
         parser.error(str(exc))
     daemon = LabFusionDaemon(
         sys_root=args.sys_root,
