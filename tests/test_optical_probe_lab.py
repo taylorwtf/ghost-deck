@@ -3402,5 +3402,76 @@ class TestOpticalProbeIsolationAndDirectExecution(unittest.TestCase):
             )
 
 
+class TestOpticalProbeAtomicWriteJson(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmpdir = Path(tempfile.mkdtemp(prefix="optical_probe_atomic_"))
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def test_atomic_write_json_writes_sorted_indented_json_and_leaves_no_tmp(self) -> None:
+        target = self.tmpdir / "capability_report.json"
+        optical_probe.atomic_write_json(target, {"z": 1, "a": {"b": 2}})
+        raw = target.read_text(encoding="utf-8")
+        self.assertTrue(raw.endswith("\n"))
+        self.assertEqual(raw, json.dumps({"z": 1, "a": {"b": 2}}, indent=2, sort_keys=True) + "\n")
+        self.assertEqual([p.name for p in self.tmpdir.iterdir()], ["capability_report.json"])
+
+    def test_atomic_write_json_refuses_symlink_targets(self) -> None:
+        victim = self.tmpdir / "victim.json"
+        victim.write_text('{"safe": true}\n', encoding="utf-8")
+
+        valid_link = self.tmpdir / "optical_state.json"
+        os.symlink(victim, valid_link)
+        broken_target = self.tmpdir / "nonexistent.json"
+        broken_link = self.tmpdir / "broken_state.json"
+        os.symlink(broken_target, broken_link)
+
+        before_entries = set(os.listdir(self.tmpdir))
+        for link_path in (valid_link, broken_link):
+            with self.subTest(link=link_path.name):
+                with self.assertRaises(OSError) as ctx:
+                    optical_probe.atomic_write_json(link_path, {"overwritten": True})
+                self.assertEqual(ctx.exception.errno, errno.ELOOP)
+                self.assertEqual(victim.read_text(encoding="utf-8"), '{"safe": true}\n')
+                self.assertTrue(os.path.islink(link_path))
+                self.assertFalse(broken_target.exists())
+                self.assertEqual(set(os.listdir(self.tmpdir)), before_entries)
+
+    def test_atomic_write_json_ignores_precreated_pid_tmp_symlink(self) -> None:
+        victim = self.tmpdir / "victim.txt"
+        victim.write_text("untouched\n", encoding="utf-8")
+        target = self.tmpdir / "optical_state.json"
+        predictable_tmp = Path(f"{target}.tmp.{os.getpid()}")
+        os.symlink(victim, predictable_tmp)
+
+        optical_probe.atomic_write_json(target, {"status": STATUS_STANDBY, "cycles": 1})
+
+        self.assertEqual(victim.read_text(encoding="utf-8"), "untouched\n")
+        self.assertTrue(os.path.islink(predictable_tmp))
+        self.assertEqual(
+            json.loads(target.read_text(encoding="utf-8")),
+            {"status": STATUS_STANDBY, "cycles": 1},
+        )
+        leftovers = [p.name for p in self.tmpdir.iterdir() if p.name.startswith(".tmp_lab_")]
+        self.assertEqual(leftovers, [])
+
+    def test_atomic_write_json_rejects_nan_and_unserializable_without_temp_files(self) -> None:
+        target = self.tmpdir / "bad_state.json"
+        before_entries = set(os.listdir(self.tmpdir))
+
+        for bad_val in (float("nan"), float("inf"), float("-inf")):
+            with self.subTest(bad_val=bad_val):
+                with self.assertRaises(ValueError):
+                    optical_probe.atomic_write_json(target, {"metric": bad_val})
+                self.assertFalse(target.exists())
+                self.assertEqual(set(os.listdir(self.tmpdir)), before_entries)
+
+        with self.assertRaises(TypeError):
+            optical_probe.atomic_write_json(target, {"bad": object()})
+        self.assertFalse(target.exists())
+        self.assertEqual(set(os.listdir(self.tmpdir)), before_entries)
+
+
 if __name__ == "__main__":
     unittest.main()
