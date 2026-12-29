@@ -809,25 +809,34 @@ class MotionDetector:
             self._sensing_mode = "unassociated_scan"
 
         raw_bssids = reading.get("ambient_bssids") or []
-        valid_entries: List[Dict[str, Any]] = []
+        valid_by_bssid: Dict[str, Dict[str, Any]] = {}
         for entry in raw_bssids:
             if not isinstance(entry, dict):
                 continue
             bssid = entry.get("bssid")
             rssi_val = entry.get("rssi_dbm")
-            if isinstance(bssid, str) and bssid and is_valid_rssi(rssi_val):
-                freq_mhz = _coerce_freq_mhz(
-                    entry.get("freq_mhz")
-                    if "freq_mhz" in entry
-                    else (entry.get("frequency_mhz") if "frequency_mhz" in entry else entry.get("freq"))
-                )
-                valid_entries.append(
-                    {
-                        "bssid": bssid.lower(),
-                        "freq_mhz": freq_mhz,
-                        "rssi_dbm": float(rssi_val),
-                    }
-                )
+            if not isinstance(bssid, str):
+                continue
+            norm_bssid = bssid.strip().lower()
+            if not norm_bssid or not is_valid_rssi(rssi_val):
+                continue
+            rssi = float(rssi_val)
+            freq_mhz = _coerce_freq_mhz(
+                entry.get("freq_mhz")
+                if "freq_mhz" in entry
+                else (entry.get("frequency_mhz") if "frequency_mhz" in entry else entry.get("freq"))
+            )
+            prev = valid_by_bssid.get(norm_bssid)
+            if prev is None or rssi > prev["rssi_dbm"]:
+                valid_by_bssid[norm_bssid] = {
+                    "bssid": norm_bssid,
+                    "freq_mhz": freq_mhz,
+                    "rssi_dbm": rssi,
+                }
+            elif rssi == prev["rssi_dbm"] and prev["freq_mhz"] is None and freq_mhz is not None:
+                prev["freq_mhz"] = freq_mhz
+
+        valid_entries: List[Dict[str, Any]] = list(valid_by_bssid.values())
 
         ambient_count = len(valid_entries)
         if ambient_count < MIN_AMBIENT_BSSIDS:
