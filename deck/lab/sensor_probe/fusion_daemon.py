@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import argparse
+import math
 import os
 import signal
 import sys
@@ -186,7 +187,20 @@ class LabFusionDaemon:
         self.poll_interval_s = max(0.005, float(poll_interval_s))
         self.emit_interval_s = max(0.02, float(emit_interval_s))
         self.rescan_interval_s = max(0.5, float(rescan_interval_s))
-        self.scale_overrides = scale_overrides or {}
+        validated_scales: Dict[str, float] = {}
+        for key, val in (scale_overrides or {}).items():
+            if isinstance(val, bool):
+                raise ValueError(f"Invalid scale override for '{key}': {val!r}")
+            try:
+                fval = float(val)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    f"Invalid scale override for '{key}': {val!r}"
+                ) from exc
+            if not math.isfinite(fval):
+                raise ValueError(f"Non-finite scale override for '{key}': {val!r}")
+            validated_scales[key] = fval
+        self.scale_overrides = validated_scales
 
         self.activator = SensorActivator()
         self.fusion = Complementary9DOFFilter(
@@ -646,30 +660,37 @@ class LabFusionDaemon:
 
                 time.sleep(self.poll_interval_s)
         finally:
-            self._close_all_handles()
-            disabled = self.activator.disable_all()
             try:
-                final_state = self.build_state_snapshot(STATUS_STOPPED)
-                final_state["disabled_on_exit"] = disabled
-                atomic_write_json(self.state_file, final_state)
-                append_jsonl(
-                    self.jsonl_file,
-                    {
-                        "ts": time.time(),
-                        "type": "shutdown",
-                        "pid": os.getpid(),
-                        "disabled_on_exit": disabled,
-                    },
-                    writer=self.jsonl_writer,
-                )
-            except OSError:
-                pass
-            if install_signals:
-                if old_sigint is not None:
-                    signal.signal(signal.SIGINT, old_sigint)
-                if old_sigterm is not None:
-                    signal.signal(signal.SIGTERM, old_sigterm)
-            lock.release()
+                self._close_all_handles()
+                disabled = self.activator.disable_all()
+                try:
+                    final_state = self.build_state_snapshot(STATUS_STOPPED)
+                    final_state["disabled_on_exit"] = disabled
+                    atomic_write_json(self.state_file, final_state)
+                except (OSError, ValueError, TypeError):
+                    pass
+                try:
+                    append_jsonl(
+                        self.jsonl_file,
+                        {
+                            "ts": time.time(),
+                            "type": "shutdown",
+                            "pid": os.getpid(),
+                            "disabled_on_exit": disabled,
+                        },
+                        writer=self.jsonl_writer,
+                    )
+                except (OSError, ValueError, TypeError):
+                    pass
+            finally:
+                try:
+                    if install_signals:
+                        if old_sigint is not None:
+                            signal.signal(signal.SIGINT, old_sigint)
+                        if old_sigterm is not None:
+                            signal.signal(signal.SIGTERM, old_sigterm)
+                finally:
+                    lock.release()
         return 0
 
 
@@ -686,7 +707,17 @@ def _parse_scale_overrides(items: Optional[List[str]]) -> Dict[str, float]:
             raise argparse.ArgumentTypeError(
                 f"Unknown sensor '{key}', expected one of {SENSOR_TYPES}"
             )
-        out[key] = float(val)
+        try:
+            parsed = float(val)
+        except ValueError as exc:
+            raise argparse.ArgumentTypeError(
+                f"Invalid --scale float for '{key}': '{val}'"
+            ) from exc
+        if not math.isfinite(parsed):
+            raise argparse.ArgumentTypeError(
+                f"Non-finite --scale value for '{key}': '{val}'"
+            )
+        out[key] = parsed
     return out
 
 
