@@ -1821,6 +1821,144 @@ sys.exit(0)
         # Edge case: calling request_stop after run() closes the wakeup pipe must not raise.
         runner.request_stop()
 
+    def test_parse_ism433_rejects_non_finite_constants(self) -> None:
+        assert parse_ism433_line('{"model":"Acurite","temperature_C":NaN}') is None
+        assert parse_ism433_line('{"model":"Acurite","rssi":Infinity}') is None
+        assert parse_ism433_line('{"model":"Acurite","snr":-Infinity}') is None
+        # Nested non-finite values inside arrays and objects must also be rejected
+        assert parse_ism433_line('{"model":"Acurite","meta":{"vals":[1.0, NaN]}}') is None
+        assert parse_ism433_line('{"model":"Acurite","meta":{"max":Infinity,"min":-Infinity}}') is None
+        # Valid finite floats and literal string "NaN" remain accepted
+        valid = parse_ism433_line('{"model":"NaN","id":9,"temperature_C":21.5,"rssi":-10.2}')
+        assert valid is not None
+        assert valid["model"] == "NaN"
+        assert valid["frame"]["temperature_C"] == 21.5
+
+    def test_capture_survives_non_finite_ism433_frame_and_transitions_to_standby(
+        self, tmp_path: Path
+    ) -> None:
+        usbfs = _create_fake_usbfs_rtl(tmp_path, bus=1, dev=2, mode=0o600)
+        stub = _write_exec_script(
+            tmp_path / "nan_rtl_433.py",
+            """
+import sys
+print('{"time":"2026-12-29 12:00:00","model":"Acurite-Tower","id":1,"temperature_C":20.5,"rssi":-9.0}', flush=True)
+print('{"time":"2026-12-29 12:00:01","model":"Acurite-Tower","id":2,"temperature_C":NaN,"rssi":-9.5}', flush=True)
+print('{"time":"2026-12-29 12:00:02","model":"Acurite-Tower","id":3,"rssi":Infinity}', flush=True)
+print('{"time":"2026-12-29 12:00:03","model":"Acurite-Tower","id":4,"nested":[1,-Infinity]}', flush=True)
+print('{"time":"2026-12-29 12:00:04","model":"Acurite-Tower","id":5,"temperature_C":21.0,"rssi":-8.5}', flush=True)
+sys.exit(0)
+""",
+        )
+        out_dir = tmp_path / "out"
+        runner = RtlCaptureRunner(
+            mode="ism433",
+            out_dir=out_dir,
+            binary=str(stub),
+            dev_bus_usb_root=str(usbfs),
+            sys_usb_root=str(tmp_path / "no_sys"),
+            use_libusb=False,
+        )
+        res = runner.run(once=True)
+        assert res["state"] == STATE_STANDBY
+        assert res["frames_captured"] == 2
+        status = json.loads((out_dir / "status.json").read_text(encoding="utf-8"))
+        assert status["state"] == STATE_STANDBY
+        assert status["frames_captured"] == 2
+
+        capture_files = list(out_dir.glob("capture_ism433_*.jsonl"))
+        assert len(capture_files) == 1
+        written = [json.loads(line) for line in capture_files[0].read_text(encoding="utf-8").splitlines()]
+        assert [rec["id"] for rec in written] == [1, 5]
+
+    def test_capture_skips_unserializable_record_from_parse_line(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        usbfs = _create_fake_usbfs_rtl(tmp_path, bus=1, dev=2, mode=0o600)
+        stub = _write_exec_script(
+            tmp_path / "three_lines_rtl_433.py",
+            """
+import sys
+print("bad_nan", flush=True)
+print("bad_type", flush=True)
+print("good", flush=True)
+sys.exit(0)
+""",
+        )
+        out_dir = tmp_path / "out"
+        runner = RtlCaptureRunner(
+            mode="ism433",
+            out_dir=out_dir,
+            binary=str(stub),
+            dev_bus_usb_root=str(usbfs),
+            sys_usb_root=str(tmp_path / "no_sys"),
+            use_libusb=False,
+        )
+
+        def _fake_parse_line(line: str):
+            text = line.strip()
+            if text == "bad_nan":
+                return {"mode": "ism433", "id": 1, "temperature_C": float("nan")}
+            if text == "bad_type":
+                return {"mode": "ism433", "id": 2, "raw": object()}
+            if text == "good":
+                return {"mode": "ism433", "id": 3, "temperature_C": 22.0}
+            return None
+
+        monkeypatch.setattr(runner, "_parse_line", _fake_parse_line)
+        res = runner.run(once=True)
+        assert res["state"] == STATE_STANDBY
+        assert res["frames_captured"] == 1
+        status = json.loads((out_dir / "status.json").read_text(encoding="utf-8"))
+        assert status["state"] == STATE_STANDBY
+        assert status["frames_captured"] == 1
+
+        capture_files = list(out_dir.glob("capture_ism433_*.jsonl"))
+        assert len(capture_files) == 1
+        written = [json.loads(line) for line in capture_files[0].read_text(encoding="utf-8").splitlines()]
+        assert [rec["id"] for rec in written] == [3]
+
+    def test_prior_capture_pruning_ignores_symlinks_with_lstat(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        out_dir = tmp_path / "out"
+        out_dir.mkdir()
+        external_target = tmp_path / "large_external.jsonl"
+        external_target.write_bytes(b"x" * 4096)
+
+        # Valid 100-byte prior local capture file well within the 1024-byte cap
+        local_prior = out_dir / "capture_ism433_20261229T000001Z.jsonl"
+        local_prior.write_bytes(b"a" * 100)
+
+        # Symlink matching capture_ism433_*.jsonl pointing to a 4096-byte external file
+        symlink_prior = out_dir / "capture_ism433_20261229T000002Z.jsonl"
+        os.symlink(external_target, symlink_prior)
+
+        active_output = out_dir / "capture_ism433_20261229T000003Z.jsonl"
+        runner = RtlCaptureRunner(
+            mode="ism433",
+            out_dir=out_dir,
+            max_output_bytes=1024,
+            use_libusb=False,
+        )
+
+        listed = runner._list_prior_capture_files(active_output)
+        assert listed == [local_prior]
+
+        has_prior = runner._prune_prior_capture_files(active_output, active_bytes=200)
+        assert has_prior is True
+        assert local_prior.is_file()
+        assert symlink_prior.is_symlink()
+        assert external_target.is_file()
+
+        # Edge case: if a path is replaced with a symlink after listing, pruning skips it safely
+        monkeypatch.setattr(runner, "_list_prior_capture_files", lambda _active: [symlink_prior, local_prior])
+        has_prior_raced = runner._prune_prior_capture_files(active_output, active_bytes=200)
+        assert has_prior_raced is True
+        assert local_prior.is_file()
+        assert symlink_prior.is_symlink()
+        assert external_target.is_file()
+
 
 class TestSoakAndGates:
     def test_gates_block_production_until_all_three_pass(self, tmp_path: Path) -> None:

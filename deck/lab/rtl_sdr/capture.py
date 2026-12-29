@@ -105,14 +105,18 @@ def compute_backoff_delay(
     return float(min(cap_sec, max(0.0, delay)))
 
 
+def _reject_non_finite_json_constant(token: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant not allowed: {token}")
+
+
 def parse_ism433_line(line: str, ts_utc: Optional[str] = None) -> Optional[Dict[str, Any]]:
     """Parse one authentic JSON line emitted by rtl_433 -F json."""
     text = line.strip()
     if not text.startswith("{"):
         return None
     try:
-        obj = json.loads(text)
-    except json.JSONDecodeError:
+        obj = json.loads(text, parse_constant=_reject_non_finite_json_constant)
+    except (json.JSONDecodeError, ValueError):
         return None
     if not isinstance(obj, dict):
         return None
@@ -476,7 +480,7 @@ class RtlCaptureRunner:
             if path.name == active_name or path.name.startswith(active_backup_prefix):
                 continue
             try:
-                st = path.stat()
+                st = os.lstat(path)
             except OSError:
                 continue
             if not stat.S_ISREG(st.st_mode):
@@ -498,9 +502,12 @@ class RtlCaptureRunner:
         total_bytes = max(0, int(active_bytes))
         for path in prior_files:
             try:
-                size = path.stat().st_size
+                st = os.lstat(path)
             except OSError:
                 continue
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            size = st.st_size
             sized_prior.append((path, size))
             total_bytes += size
 
@@ -508,6 +515,16 @@ class RtlCaptureRunner:
         for path, size in sized_prior:
             if total_bytes <= self.max_output_bytes:
                 break
+            try:
+                st = os.lstat(path)
+            except OSError:
+                total_bytes -= size
+                remaining -= 1
+                continue
+            if not stat.S_ISREG(st.st_mode):
+                total_bytes -= size
+                remaining -= 1
+                continue
             try:
                 path.unlink()
             except OSError:
@@ -572,7 +589,10 @@ class RtlCaptureRunner:
             nonlocal has_prior_files
             rec = self._parse_line(line)
             if rec is not None:
-                output_writer.append(rec)
+                try:
+                    output_writer.append(rec)
+                except (ValueError, TypeError):
+                    return
                 self.frames_captured += 1
                 if has_prior_files:
                     has_prior_files = self._prune_prior_capture_files(
