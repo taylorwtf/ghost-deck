@@ -659,8 +659,14 @@ class TestHiddenWsPauseE2E(unittest.TestCase):
 
         try:
             page.goto(f"http://127.0.0.1:{port}/index.html", wait_until="domcontentloaded")
-            page.evaluate("var b=document.getElementById('bootz'); if(b) b.style.display='none';")
+            page.evaluate(
+                "if(window.bootFeed) window.bootFeed({state:{lte:'DIAG_LIVE_VIA_USB'},wifi:[]});"
+                "var b=document.getElementById('bootz'); if(b) b.style.display='none';"
+            )
             page.wait_for_function("() => window._wsConstructs.length >= 1")
+            # Ignore any one-shot boot-overlay /api/stage2 fetch that may have fired
+            # before bootFeed() marked bootLoaded=true on slower CI runners.
+            stage2_before = len(stage2_hits)
 
             res = page.evaluate(
                 """
@@ -709,7 +715,7 @@ class TestHiddenWsPauseE2E(unittest.TestCase):
             self.assertEqual(res["afterDrop2"], {"wcl": 1, "pollOn": 0})
             self.assertEqual(res["afterHb3"], {"wcl": 0, "pollOn": 0})
             self.assertEqual(res["afterDrop3"], {"wcl": 1, "pollOn": 0})
-            self.assertEqual(len(stage2_hits), 0)
+            self.assertEqual(len(stage2_hits), stage2_before)
             self.assertEqual(page_errors, [])
         finally:
             context.close()
