@@ -19,8 +19,27 @@ import math
 import os
 import re
 import stat
+import sys
 import time
 from typing import Any, Dict, List, Optional, Tuple
+
+try:
+    from deck.lab.validation import (
+        parse_finite_float as _parse_finite_float,
+        require_bounded_float,
+        require_finite_float,
+        require_int,
+    )
+except ImportError:  # pragma: no cover - direct script execution inside chroot
+    _lab_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if _lab_dir not in sys.path:
+        sys.path.append(_lab_dir)
+    from validation import (  # type: ignore
+        parse_finite_float as _parse_finite_float,
+        require_bounded_float,
+        require_finite_float,
+        require_int,
+    )
 
 from . import (
     DEFAULT_BRIDGE_COORDINATE_FRAME,
@@ -499,15 +518,6 @@ class BridgeSnapshot:
         }
 
 
-def _parse_finite_float(value: Any) -> Optional[float]:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return None
-    fval = float(value)
-    if not math.isfinite(fval):
-        return None
-    return fval
-
-
 class SensorBridgeBackend:
     """Read-only chroot reader for Android SensorManager bind-mount snapshots.
 
@@ -528,9 +538,19 @@ class SensorBridgeBackend:
     ) -> None:
         self.bridge_dir = bridge_dir if bridge_dir is not None else get_bridge_dir()
         self.filename = filename
-        self.stale_sec = max(0.1, float(stale_sec))
-        self.future_skew_sec = max(0.0, float(future_skew_sec))
-        self.max_file_bytes = max(256, min(MAX_BRIDGE_FILE_BYTES, int(max_file_bytes)))
+        self.stale_sec = require_bounded_float(
+            stale_sec, "stale_sec", min_value=0.1, clamp=True
+        )
+        self.future_skew_sec = require_bounded_float(
+            future_skew_sec, "future_skew_sec", min_value=0.0, clamp=True
+        )
+        self.max_file_bytes = require_int(
+            max_file_bytes,
+            "max_file_bytes",
+            min_value=256,
+            max_value=MAX_BRIDGE_FILE_BYTES,
+            clamp=True,
+        )
 
     @property
     def bridge_path(self) -> str:
@@ -703,7 +723,15 @@ class SensorBridgeBackend:
         future_tol = (
             min(self.future_skew_sec, effective_stale_sec)
             if effective_future_skew_sec is None
-            else min(max(0.0, float(effective_future_skew_sec)), effective_stale_sec)
+            else min(
+                require_bounded_float(
+                    effective_future_skew_sec,
+                    "effective_future_skew_sec",
+                    min_value=0.0,
+                    clamp=True,
+                ),
+                effective_stale_sec,
+            )
         )
         sensor_age = ts_now - sensor_ts
         sensor_stale_by_age = (
@@ -863,7 +891,11 @@ class SensorBridgeBackend:
 
     def read_snapshot(self, now: Optional[float] = None) -> BridgeSnapshot:
         """Read and validate the current atomic bridge snapshot."""
-        ts_now = time.time() if now is None else float(now)
+        ts_now = (
+            time.time()
+            if now is None
+            else require_finite_float(now, "now")
+        )
         raw_bytes, err_status, err_msg = self._read_bounded_regular_file()
         if raw_bytes is None:
             return self._empty_snapshot(
@@ -1154,6 +1186,13 @@ def probe_hardware(
     if mode not in ("auto", "sysfs", "bridge"):
         raise ValueError(f"Unsupported backend_mode: {backend_mode!r}")
 
+    validated_bridge_stale_sec = require_bounded_float(
+        bridge_stale_sec, "bridge_stale_sec", min_value=0.1, clamp=True
+    )
+    validated_now = (
+        require_finite_float(now, "now") if now is not None else None
+    )
+
     overrides = scale_overrides or {}
     mounts_path = os.path.join(proc_root, "mounts")
     input_devices_path = os.path.join(proc_root, "bus", "input", "devices")
@@ -1169,8 +1208,8 @@ def probe_hardware(
     if mode in ("auto", "bridge"):
         bridge_snap = SensorBridgeBackend(
             bridge_dir=bridge_dir,
-            stale_sec=bridge_stale_sec,
-        ).read_snapshot(now=now)
+            stale_sec=validated_bridge_stale_sec,
+        ).read_snapshot(now=validated_now)
 
     evdev_by_type: Dict[str, InputDeviceEntry] = {}
     for entry in input_devices:
@@ -1304,7 +1343,7 @@ def probe_hardware(
         )
 
     return HardwareInventory(
-        ts=time.time() if now is None else float(now),
+        ts=time.time() if validated_now is None else validated_now,
         sysfs=sysfs_status,
         sensors=sensors,
         input_devices=input_devices,
