@@ -50,6 +50,38 @@ DEFAULT_OCCUPIED_PROB_THRESHOLD = 0.45
 DEFAULT_COSINE_WEIGHT = 0.40
 DEFAULT_BAYES_WEIGHT = 0.60
 DEFAULT_FRESNEL_ALPHA = 0.50
+GEOMETRY_TOL_M = 1e-4
+
+
+def _parse_finite_geometry_float(value: Any) -> Optional[float]:
+    """Return a finite float for a geometry coordinate/height, rejecting bools."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    v = float(value)
+    return v if math.isfinite(v) else None
+
+
+def _parse_tablet_anchor(anchor: Any) -> Optional[Tuple[float, float, float]]:
+    """Parse ``{'x': ..., 'y': ..., 'z': ...}`` into finite ``(x, y, z)`` or None."""
+    if not isinstance(anchor, Mapping):
+        return None
+    coords: List[float] = []
+    for axis in ("x", "y", "z"):
+        if axis not in anchor:
+            return None
+        val = _parse_finite_geometry_float(anchor[axis])
+        if val is None:
+            return None
+        coords.append(val)
+    return (coords[0], coords[1], coords[2])
+
+
+def _parse_ceiling_z_m(value: Any) -> Optional[float]:
+    """Parse a finite positive ceiling height in meters, or None if malformed."""
+    v = _parse_finite_geometry_float(value)
+    if v is None or v <= 0.0:
+        return None
+    return v
 
 
 def is_valid_rssi(value: Any) -> bool:
@@ -281,8 +313,35 @@ def build_room_profile(
     min_samples: int = DEFAULT_MIN_CALIBRATION_SAMPLES,
     recorded_utc: Optional[str] = None,
     baseline_epoch: Optional[str] = None,
+    tablet_anchor: Optional[Mapping[str, Any]] = None,
+    ceiling_z_m: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Build a calibrated per-BSSID multipath perturbation profile for ``room_id``."""
+    parsed_anchor: Optional[Dict[str, float]] = None
+    if tablet_anchor is not None:
+        raw_anchor = (
+            tablet_anchor.to_dict()
+            if hasattr(tablet_anchor, "to_dict") and callable(tablet_anchor.to_dict)
+            else tablet_anchor
+        )
+        coords = _parse_tablet_anchor(raw_anchor)
+        if coords is None:
+            raise ValueError(
+                f"tablet_anchor must be a mapping with finite x, y, z, got {tablet_anchor!r}"
+            )
+        parsed_anchor = {
+            "x": round(coords[0], 4),
+            "y": round(coords[1], 4),
+            "z": round(coords[2], 4),
+        }
+    parsed_ceiling: Optional[float] = None
+    if ceiling_z_m is not None:
+        parsed_ceiling = _parse_ceiling_z_m(ceiling_z_m)
+        if parsed_ceiling is None:
+            raise ValueError(
+                f"ceiling_z_m must be a finite positive number, got {ceiling_z_m!r}"
+            )
+
     series = extract_bssid_series(frames)
     bssid_profiles: Dict[str, Dict[str, Any]] = {}
     max_samples = 0
@@ -321,7 +380,7 @@ def build_room_profile(
             max_samples = len(vals)
 
     calibrated = len(bssid_profiles) > 0 and max_samples >= min_samples
-    return {
+    profile: Dict[str, Any] = {
         "room_id": room_id,
         "calibrated": calibrated,
         "sample_count": max_samples,
@@ -329,6 +388,11 @@ def build_room_profile(
         "baseline_epoch": baseline_epoch,
         "bssid_profiles": bssid_profiles,
     }
+    if parsed_anchor is not None:
+        profile["tablet_anchor"] = parsed_anchor
+    if parsed_ceiling is not None:
+        profile["ceiling_z_m"] = parsed_ceiling
+    return profile
 
 
 def is_room_calibrated(
@@ -337,6 +401,8 @@ def is_room_calibrated(
     *,
     min_samples: int = DEFAULT_MIN_CALIBRATION_SAMPLES,
     quiet_baseline_epoch: Optional[str] = None,
+    expected_tablet_anchor: Optional[Mapping[str, Any]] = None,
+    expected_ceiling_z_m: Optional[float] = None,
 ) -> bool:
     """Return True if a room profile is actively calibrated and overlaps quiet_baseline."""
     if not isinstance(room_profile, Mapping) or room_profile.get("calibrated") is not True:
@@ -347,6 +413,36 @@ def is_room_calibrated(
         room_epoch = room_profile.get("baseline_epoch")
         if not isinstance(room_epoch, str) or room_epoch != quiet_baseline_epoch:
             return False
+
+    exp_anchor: Optional[Tuple[float, float, float]] = None
+    if expected_tablet_anchor is not None:
+        exp_anchor = _parse_tablet_anchor(expected_tablet_anchor)
+        if exp_anchor is None:
+            return False
+    if "tablet_anchor" in room_profile:
+        room_anchor = _parse_tablet_anchor(room_profile["tablet_anchor"])
+        if room_anchor is None:
+            return False
+        if exp_anchor is not None and not all(
+            math.isclose(r, e, rel_tol=0.0, abs_tol=GEOMETRY_TOL_M)
+            for r, e in zip(room_anchor, exp_anchor)
+        ):
+            return False
+
+    exp_ceiling: Optional[float] = None
+    if expected_ceiling_z_m is not None:
+        exp_ceiling = _parse_ceiling_z_m(expected_ceiling_z_m)
+        if exp_ceiling is None:
+            return False
+    if "ceiling_z_m" in room_profile:
+        room_ceiling = _parse_ceiling_z_m(room_profile["ceiling_z_m"])
+        if room_ceiling is None:
+            return False
+        if exp_ceiling is not None and not math.isclose(
+            room_ceiling, exp_ceiling, rel_tol=0.0, abs_tol=GEOMETRY_TOL_M
+        ):
+            return False
+
     raw_count = room_profile.get("sample_count")
     if isinstance(raw_count, bool) or not isinstance(raw_count, (int, float)):
         return False
@@ -435,15 +531,22 @@ class ScorerConfig:
 def _weighted_cosine_similarity(
     live_vec: Mapping[str, float],
     room_vec: Mapping[str, float],
+    bssids: Sequence[str],
     weights: Mapping[str, float],
 ) -> float:
+    if len(bssids) == 1:
+        bssid = bssids[0]
+        lv = float(live_vec.get(bssid, 0.0))
+        rv = float(room_vec.get(bssid, 0.0))
+        if lv <= 1e-6 or rv <= 1e-6:
+            return 0.0
+        return max(0.0, min(1.0, min(lv, rv) / max(lv, rv)))
     dot = 0.0
     norm_a = 0.0
     norm_b = 0.0
-    for bssid, lv in live_vec.items():
-        if bssid not in room_vec:
-            continue
-        rv = room_vec[bssid]
+    for bssid in bssids:
+        lv = float(live_vec.get(bssid, 0.0))
+        rv = float(room_vec.get(bssid, 0.0))
         w = max(1e-6, float(weights.get(bssid, 1.0)))
         dot += w * lv * rv
         norm_a += w * lv * lv
@@ -456,15 +559,15 @@ def _weighted_cosine_similarity(
 def _room_log_likelihood(
     live_vec: Mapping[str, float],
     room_vec: Mapping[str, float],
+    bssids: Sequence[str],
     weights: Mapping[str, float],
     sigma: float,
 ) -> float:
     inv_2var = 0.5 / max(1e-6, sigma * sigma)
     total = 0.0
-    for bssid, lv in live_vec.items():
-        if bssid not in room_vec:
-            continue
-        rv = room_vec[bssid]
+    for bssid in bssids:
+        lv = float(live_vec.get(bssid, 0.0))
+        rv = float(room_vec.get(bssid, 0.0))
         w = max(1e-6, float(weights.get(bssid, 1.0)))
         diff = lv - rv
         total -= w * (diff * diff) * inv_2var
@@ -696,6 +799,8 @@ class RoomOccupancyScorer:
         room_total_profile_bssids: Dict[str, int] = {}
 
         quiet_baseline_epoch = self.calibration.get("quiet_baseline_epoch")
+        expected_tablet_anchor = self.floorplan.tablet_anchor.to_dict()
+        expected_ceiling_z_m = self.floorplan.ceiling_z_m
 
         for room in self.floorplan.rooms:
             rid = room.room_id
@@ -705,6 +810,8 @@ class RoomOccupancyScorer:
                 quiet_baseline,
                 min_samples=self.cfg.min_calibration_samples,
                 quiet_baseline_epoch=quiet_baseline_epoch,
+                expected_tablet_anchor=expected_tablet_anchor,
+                expected_ceiling_z_m=expected_ceiling_z_m,
             ):
                 standby_reasons[rid] = REASON_UNCALIBRATED
                 continue
@@ -777,22 +884,24 @@ class RoomOccupancyScorer:
         all_candidate_bssids = sorted(
             {b for vec in room_vectors.values() for b in vec}
         )
+        num_candidate_bssids = max(1, len(all_candidate_bssids))
         log_likelihoods: Dict[str, float] = {}
         cosine_scores: Dict[str, float] = {}
 
         for rid, r_vec in room_vectors.items():
             w_map = room_weights[rid]
             cosine_scores[rid] = _weighted_cosine_similarity(
-                live_perturbations, r_vec, w_map
+                live_perturbations, r_vec, all_candidate_bssids, w_map
             )
             ll = _room_log_likelihood(
                 live_perturbations,
                 r_vec,
+                all_candidate_bssids,
                 w_map,
                 sigma=self.cfg.min_perturbation_std,
             )
-            # Normalize by matched BSSID count so rooms with different BSSID counts compare fairly
-            log_likelihoods[rid] = ll / max(1, len(r_vec))
+            # Normalize by shared candidate BSSID count so rooms and quiet compare fairly
+            log_likelihoods[rid] = ll / num_candidate_bssids
 
         # Quiet hypothesis log-likelihood on shared BSSIDs
         quiet_weights = {b: 1.0 for b in all_candidate_bssids}
@@ -801,7 +910,7 @@ class RoomOccupancyScorer:
             all_candidate_bssids,
             quiet_weights,
             sigma=self.cfg.min_perturbation_std,
-        ) / max(1, len(all_candidate_bssids))
+        ) / num_candidate_bssids
         log_likelihoods["__quiet__"] = quiet_ll
 
         posteriors = _softmax(log_likelihoods)
