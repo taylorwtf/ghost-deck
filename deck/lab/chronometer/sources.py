@@ -106,15 +106,21 @@ def ingest_nmea_rmc(
     local_ts: Optional[float] = None,
 ) -> Optional[TimeSample]:
     """Parse a checksum-verified NMEA ``$xxRMC`` sentence into a ``TimeSample``."""
+    raw_now = time.time() if local_ts is None else local_ts
+    if not _is_finite_number(raw_now):
+        return None
+    now = float(raw_now)
     parsed = parse_rmc(sentence)
     if parsed is None:
         return None
     if not parsed.get("fix_valid") or parsed.get("status") != "A":
         return None
     ref_epoch = parse_utc_iso(parsed.get("utc_time"))
-    if ref_epoch is None:
+    if ref_epoch is None or not _is_finite_number(ref_epoch):
         return None
-    now = time.time() if local_ts is None else float(local_ts)
+    offset_s = ref_epoch - now
+    if not math.isfinite(offset_s):
+        return None
     return TimeSample(
         source="gnss_nmea",
         state=STATE_LIVE_GNSS,
@@ -122,7 +128,7 @@ def ingest_nmea_rmc(
         ref_id="GNSS",
         ref_epoch=ref_epoch,
         local_ts=now,
-        offset_s=ref_epoch - now,
+        offset_s=offset_s,
         utc_time=parsed["utc_time"],
         age_s=0.0,
         metadata={
@@ -137,15 +143,21 @@ def ingest_ubx_nav_pvt(
     local_ts: Optional[float] = None,
 ) -> Optional[TimeSample]:
     """Parse a checksum-verified UBX ``NAV-PVT`` frame into a ``TimeSample``."""
+    raw_now = time.time() if local_ts is None else local_ts
+    if not _is_finite_number(raw_now):
+        return None
+    now = float(raw_now)
     parsed = parse_ubx_nav_pvt(frame)
     if parsed is None:
         return None
     if not parsed.get("fix_valid"):
         return None
     ref_epoch = parse_utc_iso(parsed.get("utc_time"))
-    if ref_epoch is None:
+    if ref_epoch is None or not _is_finite_number(ref_epoch):
         return None
-    now = time.time() if local_ts is None else float(local_ts)
+    offset_s = ref_epoch - now
+    if not math.isfinite(offset_s):
+        return None
     return TimeSample(
         source="gnss_ubx",
         state=STATE_LIVE_GNSS,
@@ -153,7 +165,7 @@ def ingest_ubx_nav_pvt(
         ref_id="GNSS",
         ref_epoch=ref_epoch,
         local_ts=now,
-        offset_s=ref_epoch - now,
+        offset_s=offset_s,
         utc_time=parsed["utc_time"],
         age_s=0.0,
         metadata={
@@ -169,30 +181,37 @@ def ingest_gnss_stream_bytes(
     local_ts: Optional[float] = None,
 ) -> Optional[TimeSample]:
     """Extract the newest valid UTC ``TimeSample`` from a mixed NMEA/UBX byte buffer."""
-    now = time.time() if local_ts is None else float(local_ts)
+    raw_now = time.time() if local_ts is None else local_ts
+    if not _is_finite_number(raw_now):
+        if len(buf) > MAX_GNSS_STREAM_BUF_BYTES:
+            del buf[: len(buf) - MAX_GNSS_STREAM_BUF_BYTES]
+        return None
+    now = float(raw_now)
     latest: Optional[TimeSample] = None
 
     for kind, payload in demux_gnss_stream(buf):
         if kind == "ubx_nav_pvt":
             if payload.get("fix_valid"):
                 ref_epoch = parse_utc_iso(payload.get("utc_time"))
-                if ref_epoch is not None:
-                    latest = TimeSample(
-                        source="gnss_ubx",
-                        state=STATE_LIVE_GNSS,
-                        stratum=1,
-                        ref_id="GNSS",
-                        ref_epoch=ref_epoch,
-                        local_ts=now,
-                        offset_s=ref_epoch - now,
-                        utc_time=payload["utc_time"],
-                        age_s=0.0,
-                        metadata={
-                            "protocol": "UBX_NAV_PVT",
-                            "fix_type": payload.get("fix_type"),
-                            "sats": payload.get("sats"),
-                        },
-                    )
+                if ref_epoch is not None and _is_finite_number(ref_epoch):
+                    offset_s = ref_epoch - now
+                    if math.isfinite(offset_s):
+                        latest = TimeSample(
+                            source="gnss_ubx",
+                            state=STATE_LIVE_GNSS,
+                            stratum=1,
+                            ref_id="GNSS",
+                            ref_epoch=ref_epoch,
+                            local_ts=now,
+                            offset_s=offset_s,
+                            utc_time=payload["utc_time"],
+                            age_s=0.0,
+                            metadata={
+                                "protocol": "UBX_NAV_PVT",
+                                "fix_type": payload.get("fix_type"),
+                                "sats": payload.get("sats"),
+                            },
+                        )
         elif kind == "nmea_line":
             sample = ingest_nmea_rmc(payload, local_ts=now)
             if sample is not None:

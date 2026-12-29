@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import ctypes
 import errno
+import math
 from typing import Any, Callable, Dict, Optional, Tuple
 
 from . import STATE_LIVE_GNSS
@@ -33,6 +34,12 @@ DEFAULT_MAX_SLEW_S = 0.5  # 500 ms max per-pass kernel ADJ_OFFSET_SINGLESHOT sle
 DEFAULT_SLEW_RATE_PPM = 500.0  # Linux ADJ_OFFSET_SINGLESHOT slews at 500 ppm (500 us/s)
 
 
+def _is_finite_number(val: Any) -> bool:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return False
+    return math.isfinite(float(val))
+
+
 class ClockDiscipliner:
     """Opt-in smooth clock discipliner with automatic EPERM read-only fallback."""
 
@@ -45,6 +52,10 @@ class ClockDiscipliner:
         max_slew_s: float = DEFAULT_MAX_SLEW_S,
         monotonic_fn: Callable[[], float] = monotonic_raw_now,
     ) -> None:
+        if not _is_finite_number(deadband_s) or float(deadband_s) < 0.0:
+            raise ValueError("deadband_s must be a finite non-negative number")
+        if not _is_finite_number(max_slew_s) or float(max_slew_s) <= 0.0:
+            raise ValueError("max_slew_s must be a finite positive number")
         self.apply_enabled = bool(apply_enabled)
         self.capabilities = capabilities
         self.deadband_s = float(deadband_s)
@@ -221,6 +232,16 @@ class ClockDiscipliner:
 
         if self.eperm_latched:
             self.last_action = "readonly_eperm_latched"
+            self._refresh_active_slew_progress(commit_if_drained=True)
+            self._reset_sample_slew_telemetry()
+            return self.status()
+
+        if not (
+            _is_finite_number(sample.offset_s)
+            and _is_finite_number(sample.local_ts)
+            and _is_finite_number(sample.ref_epoch)
+        ):
+            self.last_action = "invalid_offset_noop"
             self._refresh_active_slew_progress(commit_if_drained=True)
             self._reset_sample_slew_telemetry()
             return self.status()

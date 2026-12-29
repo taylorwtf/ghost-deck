@@ -783,6 +783,175 @@ class TestChronometerLab(unittest.TestCase):
         self.assertEqual(st2["last_action"], "readonly_eperm_latched")
         self.assertEqual(len(libc_eperm.calls), 1)  # Never retried!
 
+    def test_clock_discipline_init_rejects_invalid_bounds(self) -> None:
+        caps_ok = {
+            "can_discipline": True,
+            "clock_adjtime": {"supported": True},
+            "adjtimex": {"supported": True},
+        }
+        # Zero deadband and positive finite max_slew_s are valid
+        d_zero = ClockDiscipliner(
+            apply_enabled=True, capabilities=caps_ok, deadband_s=0.0, max_slew_s=0.25
+        )
+        self.assertEqual(d_zero.deadband_s, 0.0)
+        self.assertEqual(d_zero.max_slew_s, 0.25)
+
+        for bad_deadband in (
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            -0.001,
+            True,
+            False,
+            "0.001",
+            None,
+        ):
+            with self.assertRaises(ValueError):
+                ClockDiscipliner(
+                    apply_enabled=True,
+                    capabilities=caps_ok,
+                    deadband_s=bad_deadband,  # type: ignore[arg-type]
+                )
+
+        for bad_max_slew in (
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            0.0,
+            -0.5,
+            True,
+            False,
+            "0.5",
+            None,
+        ):
+            with self.assertRaises(ValueError):
+                ClockDiscipliner(
+                    apply_enabled=True,
+                    capabilities=caps_ok,
+                    max_slew_s=bad_max_slew,  # type: ignore[arg-type]
+                )
+
+    def test_clock_discipline_rejects_non_finite_and_bool_samples_both_syscalls(self) -> None:
+        syscall_caps = [
+            (
+                "clock_adjtime",
+                {
+                    "can_discipline": True,
+                    "clock_adjtime": {"supported": True},
+                    "adjtimex": {"supported": False},
+                },
+            ),
+            (
+                "adjtimex",
+                {
+                    "can_discipline": True,
+                    "clock_adjtime": {"supported": False},
+                    "adjtimex": {"supported": True},
+                },
+            ),
+        ]
+        bad_values: list[Any] = [
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            True,
+            False,
+            "1.0",
+            None,
+        ]
+        for label, caps in syscall_caps:
+            with self.subTest(syscall=label):
+                libc = _FakeLibc(rc=0)
+                d = ClockDiscipliner(apply_enabled=True, capabilities=caps, libc=libc)
+                for field_name in ("offset_s", "local_ts", "ref_epoch"):
+                    for bad in bad_values:
+                        kwargs: dict[str, Any] = {
+                            "source": "gnss_nmea",
+                            "state": STATE_LIVE_GNSS,
+                            "stratum": 1,
+                            "ref_id": "GNSS",
+                            "ref_epoch": 1766061297.2,
+                            "local_ts": 1766061296.0,
+                            "offset_s": 1.2,
+                            "utc_time": "2026-12-18T12:34:57Z",
+                        }
+                        kwargs[field_name] = bad
+                        st = d.apply(TimeSample(**kwargs))
+                        self.assertEqual(st["last_action"], "invalid_offset_noop")
+                        self.assertEqual(st["applied_count"], 0)
+                        self.assertEqual(st["last_slew_us"], 0)
+                        self.assertEqual(st["sample_slew_us"], 0)
+                        self.assertEqual(len(libc.calls), 0)
+
+                # Verify invalid sample does not overwrite _last_sample_key or disturb an active slew
+                valid_sample = TimeSample(
+                    source="gnss_nmea",
+                    state=STATE_LIVE_GNSS,
+                    stratum=1,
+                    ref_id="GNSS",
+                    ref_epoch=1766061297.2,
+                    local_ts=1766061296.0,
+                    offset_s=1.2,
+                    utc_time="2026-12-18T12:34:57Z",
+                )
+                st_valid = d.apply(valid_sample)
+                self.assertEqual(st_valid["last_action"], f"slew_{label}")
+                self.assertEqual(st_valid["applied_count"], 1)
+                self.assertEqual(st_valid["remaining_slew_us"], 500_000)
+                key_before = d._last_sample_key
+
+                # Advance simulated kernel slew partially (100_000 us absorbed, 400_000 us remaining)
+                libc.advance_slew(200.0)
+                nan_sample = TimeSample(
+                    source="gnss_nmea",
+                    state=STATE_LIVE_GNSS,
+                    stratum=1,
+                    ref_id="GNSS",
+                    ref_epoch=1766061298.2,
+                    local_ts=1766061297.0,
+                    offset_s=float("nan"),
+                    utc_time="2026-12-18T12:34:58Z",
+                )
+                st_nan = d.apply(nan_sample)
+                self.assertEqual(st_nan["last_action"], "invalid_offset_noop")
+                self.assertEqual(st_nan["applied_count"], 1)
+                self.assertEqual(st_nan["last_slew_us"], 0)
+                self.assertEqual(st_nan["sample_slew_us"], 0)
+                self.assertEqual(st_nan["remaining_slew_us"], 400_000)
+                self.assertEqual(st_nan["cumulative_absorbed_slew_us"], 100_000)
+                self.assertEqual(d._last_sample_key, key_before)
+                slew_calls = [c for c in libc.calls if c[1] == ADJ_OFFSET_SINGLESHOT]
+                self.assertEqual(len(slew_calls), 1)
+
+                # Re-applying the original valid sample is still recognized as duplicate
+                st_dup = d.apply(valid_sample)
+                self.assertEqual(st_dup["last_action"], "duplicate_sample_noop")
+                self.assertEqual(st_dup["applied_count"], 1)
+
+    def test_gnss_ingestion_rejects_non_finite_local_ts_and_caps_stream_buf(self) -> None:
+        rmc = make_nmea("GPRMC,123456.00,A,3746.494,N,12225.164,W,0.0,0.0,181226,,,A")
+        pvt = make_ubx_nav_pvt(year=2026, month=12, day=18, hour=12, minute=34, sec=56)
+
+        bad_ts_values: list[Any] = [
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            True,
+            False,
+            "1766061296.0",
+        ]
+        for bad_ts in bad_ts_values:
+            with self.subTest(bad_ts=bad_ts):
+                self.assertIsNone(ingest_nmea_rmc(rmc, local_ts=bad_ts))
+                self.assertIsNone(ingest_ubx_nav_pvt(pvt, local_ts=bad_ts))
+
+                buf = bytearray((rmc + "\r\n").encode("ascii") + pvt)
+                self.assertIsNone(ingest_gnss_stream_bytes(buf, local_ts=bad_ts))
+
+                oversized = bytearray(b"X" * (MAX_GNSS_STREAM_BUF_BYTES + 256))
+                self.assertIsNone(ingest_gnss_stream_bytes(oversized, local_ts=bad_ts))
+                self.assertEqual(len(oversized), MAX_GNSS_STREAM_BUF_BYTES)
+
     def test_ntp_rfc5905_codec_and_bind_guard(self) -> None:
         now = 1766061296.125
         sec, frac = unix_to_ntp_ts(now)
