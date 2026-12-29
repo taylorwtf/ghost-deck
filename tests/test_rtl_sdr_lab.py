@@ -906,6 +906,181 @@ print("real sample rate: 2048000 current PPM: 1 cumulative PPM: 1", flush=True)
         assert res["status"] == "FAIL"
         assert "exited early with code 0" in res["reason"]
 
+    def test_parse_rtl_test_stalled_output_leaves_sample_loss_pct_none(self) -> None:
+        stalled = (
+            "Found 1 device(s):\n"
+            "Using device 0: Generic RTL2832U OEM\n"
+            "Found Rafael Micro R820T tuner\n"
+            "Sampling at 2048000 S/s.\n"
+        )
+        m = parse_rtl_test_output(stalled, requested_sample_rate=2048000, elapsed_sec=60.0)
+        assert m["tuner"] == "Rafael Micro R820T"
+        assert m["sampling_rate_hz"] == 2048000
+        assert m["real_sample_rate_last_hz"] is None
+        assert m["ppm_samples_count"] == 0
+        assert m["ppm_offset"] is None
+        assert m["sample_loss_pct"] is None
+
+        zero_rate = stalled + "real sample rate: 0\n"
+        m_zero = parse_rtl_test_output(zero_rate, requested_sample_rate=2048000, elapsed_sec=60.0)
+        assert m_zero["real_sample_rate_last_hz"] == 0
+        assert m_zero["sample_loss_pct"] is None
+
+    def test_probe_stalled_sigint_ignoring_stub_fails_and_blocks_gate1(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        usbfs = _create_fake_usbfs_rtl(tmp_path, bus=1, dev=2, mode=0o600)
+        sysfs = _create_fake_sysfs_rtl(tmp_path, bus=1, dev=2)
+        stalled_stub = _write_exec_script(
+            tmp_path / "stalled_rtl_test.py",
+            """
+import signal, time
+signal.signal(signal.SIGINT, signal.SIG_IGN)
+print("Found 1 device(s):", flush=True)
+print("Using device 0: Generic RTL2832U OEM", flush=True)
+print("Found Rafael Micro R820T tuner", flush=True)
+print("Sampling at 2048000 S/s.", flush=True)
+while True:
+    time.sleep(0.1)
+""",
+        )
+        monkeypatch.setattr(
+            usb_env_mod.subprocess,
+            "run",
+            lambda *_a, **_kw: subprocess.CompletedProcess(args=["dmesg"], returncode=0, stdout="", stderr=""),
+        )
+        out_dir = tmp_path / "out_stalled"
+        report = run_probe(
+            power_mode="powered-y-cable",
+            duration_sec=0.5,
+            out_dir=out_dir,
+            dev_bus_usb_root=str(usbfs),
+            sys_usb_root=str(sysfs),
+            power_supply_root=str(tmp_path / "no_ps"),
+            rtl_test_bin=str(stalled_stub),
+            use_libusb=False,
+            check_dmesg=True,
+        )
+        rtl = report["checks"]["rtl_test"]
+        assert rtl["status"] == "FAIL"
+        assert rtl["early_exit"] is False
+        assert rtl["teardown_escalated"] is True
+        assert rtl["returncode"] == -int(signal.SIGTERM)
+        assert rtl["metrics"]["sample_loss_pct"] is None
+        assert "SIGTERM" in rtl["reason"]
+        assert "no bulk-transfer telemetry observed" in rtl["reason"]
+        assert report["overall_status"] == "FAIL"
+
+        g1 = evaluate_gate_1(out_dir)
+        assert g1["status"] == "FAIL"
+        assert "rtl_test status=FAIL" in g1["reason"]
+        assert "sample_loss_pct is invalid (None)" in g1["reason"]
+
+    def test_probe_sample_rate_mismatch_and_missing_rate_fail(self, tmp_path: Path) -> None:
+        mismatch_stub = _write_exec_script(
+            tmp_path / "mismatch_rate_rtl_test.py",
+            """
+import signal, time
+running = True
+def stop(*_):
+    global running
+    running = False
+signal.signal(signal.SIGINT, stop)
+print("Found 1 device(s):", flush=True)
+print("Using device 0: Generic RTL2832U OEM", flush=True)
+print("Found Rafael Micro R820T tuner", flush=True)
+print("Sampling at 1024000 S/s.", flush=True)
+while running:
+    time.sleep(0.02)
+print("real sample rate: 1024000 current PPM: 1 cumulative PPM: 1", flush=True)
+""",
+        )
+        res_mismatch = run_rtl_test_probe(
+            duration_sec=0.5,
+            sample_rate=2048000,
+            rtl_test_bin=str(mismatch_stub),
+        )
+        assert res_mismatch["status"] == "FAIL"
+        assert "sampling rate mismatch: observed 1024000 S/s (requested 2048000 S/s)" in res_mismatch["reason"]
+
+        no_rate_stub = _write_exec_script(
+            tmp_path / "no_rate_rtl_test.py",
+            """
+import signal, time
+running = True
+def stop(*_):
+    global running
+    running = False
+signal.signal(signal.SIGINT, stop)
+print("Found 1 device(s):", flush=True)
+print("Using device 0: Generic RTL2832U OEM", flush=True)
+print("Found Rafael Micro R820T tuner", flush=True)
+while running:
+    time.sleep(0.02)
+print("real sample rate: 2048000 current PPM: 1 cumulative PPM: 1", flush=True)
+""",
+        )
+        res_no_rate = run_rtl_test_probe(
+            duration_sec=0.5,
+            sample_rate=2048000,
+            rtl_test_bin=str(no_rate_stub),
+        )
+        assert res_no_rate["status"] == "FAIL"
+        assert "sampling rate not confirmed" in res_no_rate["reason"]
+
+    def test_probe_unexpected_returncode_fails_and_sigint_exit_passes(self, tmp_path: Path) -> None:
+        sigint_default_stub = _write_exec_script(
+            tmp_path / "sigint_default_rtl_test.py",
+            """
+import signal, time
+signal.signal(signal.SIGINT, signal.SIG_DFL)
+print("Found 1 device(s):", flush=True)
+print("Using device 0: Generic RTL2832U OEM", flush=True)
+print("Found Rafael Micro R820T tuner", flush=True)
+print("Sampling at 2048000 S/s.", flush=True)
+print("real sample rate: 2048004 current PPM: 2 cumulative PPM: 2", flush=True)
+while True:
+    time.sleep(0.05)
+""",
+        )
+        res_sigint = run_rtl_test_probe(
+            duration_sec=0.5,
+            sample_rate=2048000,
+            rtl_test_bin=str(sigint_default_stub),
+        )
+        assert res_sigint["status"] == "PASS"
+        assert res_sigint["teardown_escalated"] is False
+        assert res_sigint["returncode"] == -int(signal.SIGINT)
+
+        bad_rc_stub = _write_exec_script(
+            tmp_path / "bad_rc_rtl_test.py",
+            """
+import signal, sys, time
+running = True
+def stop(*_):
+    global running
+    running = False
+signal.signal(signal.SIGINT, stop)
+print("Found 1 device(s):", flush=True)
+print("Using device 0: Generic RTL2832U OEM", flush=True)
+print("Found Rafael Micro R820T tuner", flush=True)
+print("Sampling at 2048000 S/s.", flush=True)
+while running:
+    time.sleep(0.02)
+print("real sample rate: 2048000 current PPM: 1 cumulative PPM: 1", flush=True)
+sys.exit(1)
+""",
+        )
+        res_bad_rc = run_rtl_test_probe(
+            duration_sec=0.5,
+            sample_rate=2048000,
+            rtl_test_bin=str(bad_rc_stub),
+        )
+        assert res_bad_rc["status"] == "FAIL"
+        assert res_bad_rc["teardown_escalated"] is False
+        assert res_bad_rc["returncode"] == 1
+        assert "unexpected code 1" in res_bad_rc["reason"]
+
 
 class TestCapture:
     def test_parsers_and_offline_commands(self) -> None:
