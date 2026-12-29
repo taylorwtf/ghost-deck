@@ -659,8 +659,15 @@ class TestHiddenWsPauseE2E(unittest.TestCase):
 
         try:
             page.goto(f"http://127.0.0.1:{port}/index.html", wait_until="domcontentloaded")
-            page.evaluate("var b=document.getElementById('bootz'); if(b) b.style.display='none';")
+            # Exit the boot splash cleanly (sets exiting=true so boot stage2Timer
+            # cannot race and fire /api/stage2 during the WS disconnect assertions).
+            page.evaluate(
+                "var eb=document.getElementById('enterB'); if(eb && eb.onclick) eb.onclick();"
+                "var b=document.getElementById('bootz'); if(b) b.style.display='none';"
+            )
             page.wait_for_function("() => window._wsConstructs.length >= 1")
+            page.wait_for_timeout(50)
+            stage2_hits.clear()
 
             res = page.evaluate(
                 """
