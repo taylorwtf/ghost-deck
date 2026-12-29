@@ -172,8 +172,14 @@ def copy_truncate_rotate(
                 | os.O_CREAT
                 | os.O_TRUNC
                 | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_NONBLOCK", 0)
             )
-            dst_fd = os.open(first, dst_flags, 0o644)
+            try:
+                dst_fd = os.open(first, dst_flags, 0o644)
+            except OSError as exc:
+                if exc.errno in (errno.EISDIR, errno.ENXIO):
+                    raise OSError(errno.EINVAL, "not a regular file", first) from exc
+                raise
             dst_owned = True
             try:
                 dst_st = os.fstat(dst_fd)
