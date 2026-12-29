@@ -834,6 +834,148 @@ class TestAuditProbeAndIsolation(unittest.TestCase):
             )
             self.assertEqual(proc.returncode, 0, f"{script}: {proc.stderr}")
 
+    def test_report_write_error_on_readonly_dir_and_file_parent_emits_stdout_json(self) -> None:
+        cfg_gz, modules, version, pstore = self._create_passing_proc_tree()
+
+        # Case 1: PermissionError during tempfile.mkstemp (works even under UID 0)
+        ro_dir = self.tmpdir / "ro_audit_dir"
+        ro_dir.mkdir()
+        ro_report = ro_dir / "latest_audit.json"
+        with mock.patch.object(
+            audit_probe.tempfile,
+            "mkstemp",
+            side_effect=PermissionError(errno.EACCES, "Permission denied", str(ro_dir)),
+        ):
+            buf = io.StringIO()
+            with mock.patch.dict(os.environ, self.env_on, clear=False):
+                with contextlib.redirect_stdout(buf):
+                    rc = audit_probe.main(
+                        [
+                            "--config-gz",
+                            str(cfg_gz),
+                            "--modules",
+                            str(modules),
+                            "--version",
+                            str(version),
+                            "--pstore-dir",
+                            str(pstore),
+                            "--report-path",
+                            str(ro_report),
+                            "--compact",
+                        ]
+                    )
+        self.assertEqual(rc, 0, buf.getvalue())
+        payload = json.loads(buf.getvalue())
+        self.assertEqual(payload["status"], "PASS")
+        self.assertEqual(
+            payload.get("report_write_error"),
+            f"WRITE_ERROR:{errno.EACCES}:{ro_report}",
+        )
+
+        # Case 2: Actual 0o555 read-only directory when running as non-root
+        if hasattr(os, "geteuid") and os.geteuid() != 0:
+            real_ro_dir = self.tmpdir / "real_ro_audit_dir"
+            real_ro_dir.mkdir()
+            os.chmod(real_ro_dir, 0o555)
+            try:
+                real_ro_report = real_ro_dir / "latest_audit.json"
+                buf_ro = io.StringIO()
+                with mock.patch.dict(os.environ, self.env_on, clear=False):
+                    with contextlib.redirect_stdout(buf_ro):
+                        rc_ro = audit_probe.main(
+                            [
+                                "--config-gz",
+                                str(cfg_gz),
+                                "--modules",
+                                str(modules),
+                                "--version",
+                                str(version),
+                                "--pstore-dir",
+                                str(pstore),
+                                "--report-path",
+                                str(real_ro_report),
+                                "--compact",
+                            ]
+                        )
+            finally:
+                os.chmod(real_ro_dir, 0o700)
+            self.assertEqual(rc_ro, 0, buf_ro.getvalue())
+            payload_ro = json.loads(buf_ro.getvalue())
+            self.assertEqual(payload_ro["status"], "PASS")
+            self.assertEqual(
+                payload_ro.get("report_write_error"),
+                f"WRITE_ERROR:{errno.EACCES}:{real_ro_report}",
+            )
+
+        # Case 3: Regular file blocking report parent directory creation
+        blocking_file = self.tmpdir / "blocking_parent_file"
+        blocking_file.write_text("not a dir\n", encoding="utf-8")
+        blocked_report = blocking_file / "latest_audit.json"
+        buf_blocked = io.StringIO()
+        with mock.patch.dict(os.environ, self.env_on, clear=False):
+            with contextlib.redirect_stdout(buf_blocked):
+                rc_blocked = audit_probe.main(
+                    [
+                        "--config-gz",
+                        str(cfg_gz),
+                        "--modules",
+                        str(modules),
+                        "--version",
+                        str(version),
+                        "--pstore-dir",
+                        str(pstore),
+                        "--report-path",
+                        str(blocked_report),
+                        "--compact",
+                    ]
+                )
+        self.assertEqual(rc_blocked, 0, buf_blocked.getvalue())
+        payload_blocked = json.loads(buf_blocked.getvalue())
+        self.assertEqual(payload_blocked["status"], "PASS")
+        self.assertTrue(
+            str(payload_blocked.get("report_write_error", "")).startswith("WRITE_ERROR:"),
+            payload_blocked,
+        )
+        self.assertTrue(
+            str(payload_blocked.get("report_write_error", "")).endswith(f":{blocked_report}"),
+            payload_blocked,
+        )
+
+    def test_atomic_write_json_closes_fd_and_unlinks_tmp_on_fdopen_failure(self) -> None:
+        out_dir = self.tmpdir / "fdopen_fail_audit"
+        out_dir.mkdir()
+        target = out_dir / "latest_audit.json"
+        created_tmp: list[str] = []
+        closed_fds: list[int] = []
+        real_mkstemp = tempfile.mkstemp
+        real_close = os.close
+
+        def spy_mkstemp(*args: object, **kwargs: object) -> tuple[int, str]:
+            fd, path = real_mkstemp(*args, **kwargs)
+            created_tmp.append(path)
+            return fd, path
+
+        def spy_close(fd: int) -> None:
+            closed_fds.append(fd)
+            real_close(fd)
+
+        with (
+            mock.patch.object(audit_probe.tempfile, "mkstemp", side_effect=spy_mkstemp),
+            mock.patch.object(
+                audit_probe.os,
+                "fdopen",
+                side_effect=OSError(errno.EMFILE, "Too many open files"),
+            ),
+            mock.patch.object(audit_probe.os, "close", side_effect=spy_close),
+        ):
+            err = audit_probe._atomic_write_json(target, {"ok": True})
+
+        self.assertEqual(err, f"WRITE_ERROR:{errno.EMFILE}:{target}")
+        self.assertEqual(len(created_tmp), 1)
+        self.assertEqual(len(closed_fds), 1)
+        self.assertFalse(Path(created_tmp[0]).exists())
+
+
 
 class TestPrimaMonitorProbe(unittest.TestCase):
     def setUp(self) -> None:
@@ -1201,12 +1343,15 @@ class TestPrimaMonitorProbe(unittest.TestCase):
         self.assertEqual(report_port["preflight"]["transport"].get("adb_tcp_port"), 5555)
         self.assertEqual(self.con_mode.read_text(encoding="utf-8").strip(), "0")
 
-        # Case 3: service.adb.tcp.port of -1 or 0 is treated as disabled (USB ADB passes)
+        # Case 3: service.adb.tcp.port / service.adb.tls.port of -1 or 0 is treated as disabled (USB ADB passes)
         for disabled_val in ("-1\n", "0\n", ""):
             def tcp_port_disabled_runner(
                 cmd: list[str], timeout_s: float, val: str = disabled_val
             ) -> prima_monitor_probe.CommandResult:
-                if cmd == ["getprop", "service.adb.tcp.port"]:
+                if cmd in (
+                    ["getprop", "service.adb.tcp.port"],
+                    ["getprop", "service.adb.tls.port"],
+                ):
                     return prima_monitor_probe.CommandResult(returncode=0, stdout=val)
                 return prima_monitor_probe.CommandResult(returncode=1)
 
@@ -1218,6 +1363,33 @@ class TestPrimaMonitorProbe(unittest.TestCase):
             )
             self.assertTrue(transport["safe"], f"Expected safe=True for port={disabled_val!r}")
             self.assertTrue(transport["usb_adb_verified"])
+
+        # Case 4: Android 11 TLS getprop service.adb.tls.port reports an active positive port
+        def tls_port_enabled_runner(
+            cmd: list[str], timeout_s: float
+        ) -> prima_monitor_probe.CommandResult:
+            if list(cmd) == ["getprop", "service.adb.tls.port"]:
+                return prima_monitor_probe.CommandResult(returncode=0, stdout="39421\n")
+            return prima_monitor_probe.CommandResult(returncode=1)
+
+        report_tls_port = prima_monitor_probe.run_probe(
+            env=self.env_on,
+            execute=True,
+            con_mode_path=self.con_mode,
+            usb_state_path=self.usb_state,
+            usb_functions_path=self.usb_functions,
+            command_runner=tls_port_enabled_runner,
+        )
+        self.assertEqual(report_tls_port["status"], "FAIL")
+        self.assertEqual(report_tls_port["reason"], kernel_tier1.REASON_WIFI_TRANSPORT_REFUSED)
+        self.assertFalse(report_tls_port["preflight"]["transport"]["safe"])
+        self.assertTrue(report_tls_port["preflight"]["transport"].get("tcp_adb_detected"))
+        self.assertEqual(
+            report_tls_port["preflight"]["transport"].get("tcp_adb_source"),
+            "service.adb.tls.port",
+        )
+        self.assertEqual(report_tls_port["preflight"]["transport"].get("adb_tcp_port"), 39421)
+        self.assertEqual(self.con_mode.read_text(encoding="utf-8").strip(), "0")
 
     def test_af_packet_rejects_non_radiotap_and_missing_interface_type(self) -> None:
         sys_net = self.tmpdir / "sys_net"
@@ -1463,6 +1635,29 @@ class TestPrimaMonitorProbe(unittest.TestCase):
         self.assertEqual(report_persist["preflight"]["transport"]["adb_tcp_port"], 5555)
         self.assertEqual(self.con_mode.read_text(encoding="utf-8").strip(), "0")
 
+        # getprop persist.adb.tls_server.enable=1 must refuse execute
+        def persist_tls_runner(cmd: list[str], timeout_s: float) -> prima_monitor_probe.CommandResult:
+            if list(cmd) == ["getprop", "persist.adb.tls_server.enable"]:
+                return prima_monitor_probe.CommandResult(returncode=0, stdout="1\n")
+            return prima_monitor_probe.CommandResult(returncode=1)
+
+        report_persist_tls = prima_monitor_probe.run_probe(
+            env=self.env_on,
+            execute=True,
+            con_mode_path=self.con_mode,
+            usb_state_path=self.usb_state,
+            usb_functions_path=self.usb_functions,
+            command_runner=persist_tls_runner,
+        )
+        self.assertEqual(report_persist_tls["status"], "FAIL")
+        self.assertEqual(report_persist_tls["reason"], kernel_tier1.REASON_WIFI_TRANSPORT_REFUSED)
+        self.assertEqual(
+            report_persist_tls["preflight"]["transport"]["tcp_adb_source"],
+            "persist.adb.tls_server.enable",
+        )
+        self.assertTrue(report_persist_tls["preflight"]["transport"]["adb_tls_enabled"])
+        self.assertEqual(self.con_mode.read_text(encoding="utf-8").strip(), "0")
+
     def test_second_sigterm_during_cleanup_still_restores_con_mode_and_handlers(self) -> None:
         orig_sigint = signal.getsignal(signal.SIGINT)
         orig_sigterm = signal.getsignal(signal.SIGTERM)
@@ -1584,8 +1779,8 @@ class TestPrimaMonitorProbe(unittest.TestCase):
             def setblocking(self, flag: bool) -> None:
                 self.blocking = flag
 
-            def recv(self, bufsize: int) -> bytes:
-                return valid_rt
+            def recvfrom(self, bufsize: int) -> tuple[bytes, tuple[str, int, int, int, bytes]]:
+                return valid_rt, ("wlan0", 0x0003, 0, 803, b"")
 
             def close(self) -> None:
                 self.closed = True
@@ -1733,12 +1928,12 @@ class TestPrimaMonitorProbe(unittest.TestCase):
             def setblocking(self, flag: bool) -> None:
                 self.blocking = flag
 
-            def recv(self, bufsize: int) -> bytes:
+            def recvfrom(self, bufsize: int) -> tuple[bytes, tuple[str, int, int, int, bytes]]:
                 outcome = self._outcomes.pop(0)
                 if isinstance(outcome, BaseException):
                     raise outcome
                 assert isinstance(outcome, bytes)
-                return outcome
+                return outcome, ("wlan0", 0x0003, 0, 803, b"")
 
             def close(self) -> None:
                 self.closed = True
@@ -1823,6 +2018,111 @@ class TestPrimaMonitorProbe(unittest.TestCase):
                     settle_poll_s=0.01,
                 )
         self.assertTrue(signal_sock.closed)
+
+    def test_af_packet_capture_filters_non_radiotap_sll_hatype_and_malformed_addrs(self) -> None:
+        sys_net = self.tmpdir / "sys_net_sll_hatype"
+        (sys_net / "wlan0").mkdir(parents=True)
+        (sys_net / "wlan0" / "type").write_text("803\n", encoding="utf-8")
+
+        # Ethernet II frames with 00:00:xx:00 dst MACs that pass _is_plausible_radiotap_frame
+        # VRRP/IANA (00:00:5e:00:01:01 -> it_len=94, 114 bytes total -> 20 trailing bytes >= 10)
+        vrrp_eth = (
+            bytes.fromhex("00005e000101" + "001122334455" + "0800") + b"\x00" * 100
+        )
+        # Cisco (00:00:0c:00:01:02 -> it_len=12, 60 bytes total -> 48 trailing bytes >= 10)
+        cisco_eth = (
+            bytes.fromhex("00000c000102" + "001122334455" + "0800") + b"\x00" * 46
+        )
+        valid_rt = struct.pack("<BBHI", 0, 0, 8, 0) + b"\xd4\x00\x00\x00" + b"\xaa" * 6
+
+        self.assertTrue(prima_monitor_probe._is_plausible_radiotap_frame(vrrp_eth))
+        self.assertTrue(prima_monitor_probe._is_plausible_radiotap_frame(cisco_eth))
+        self.assertTrue(prima_monitor_probe._is_plausible_radiotap_frame(valid_rt))
+
+        class QueueSocket:
+            def __init__(self, items: list[tuple[bytes, object]]) -> None:
+                self._items = list(items)
+                self.closed = False
+
+            def bind(self, addr: object) -> None:
+                self.addr = addr
+
+            def setblocking(self, flag: bool) -> None:
+                self.blocking = flag
+
+            def recvfrom(self, bufsize: int) -> tuple[bytes, object]:
+                return self._items.pop(0)
+
+            def close(self) -> None:
+                self.closed = True
+
+        # 1. Only ARPHRD_ETHER (1) frames, empty payloads, and malformed addrs -> 0 observed
+        bad_only_items: list[tuple[bytes, object]] = [
+            (vrrp_eth, ("wlan0", 0x0003, 0, prima_monitor_probe.ARPHRD_ETHER, b"")),
+            (cisco_eth, ("wlan0", 0x0003, 0, prima_monitor_probe.ARPHRD_ETHER, b"")),
+            (b"", ("wlan0", 0x0003, 0, prima_monitor_probe.ARPHRD_IEEE80211_RADIOTAP, b"")),
+            (valid_rt, None),
+            (valid_rt, "wlan0"),
+            (valid_rt, ("wlan0", 0x0003, 0)),
+        ]
+        bad_sock = QueueSocket(bad_only_items)
+
+        def select_until_empty(
+            rlist: object, wlist: object, xlist: object, timeout: float
+        ) -> tuple[list[object], list[object], list[object]]:
+            if bad_sock._items:
+                return ([bad_sock], [], [])
+            time.sleep(min(timeout, 0.01))
+            return ([], [], [])
+
+        with (
+            mock.patch.object(prima_monitor_probe.socket, "socket", return_value=bad_sock),
+            mock.patch.object(
+                prima_monitor_probe.select, "select", side_effect=select_until_empty
+            ),
+        ):
+            frames, cap_err = prima_monitor_probe._capture_with_af_packet(
+                "wlan0",
+                0.05,
+                2,
+                sys_net_root=sys_net,
+                settle_timeout_s=0.1,
+                settle_poll_s=0.01,
+            )
+        self.assertIsNone(cap_err)
+        self.assertEqual(frames, 0)
+        self.assertEqual(bad_sock._items, [])
+        self.assertTrue(bad_sock.closed)
+
+        # 2. Rejected Ethernet/malformed/empty frames do not abort capture before valid radiotap frame
+        mixed_items: list[tuple[bytes, object]] = [
+            (vrrp_eth, ("wlan0", 0x0003, 0, prima_monitor_probe.ARPHRD_ETHER, b"")),
+            (cisco_eth, ("wlan0", 0x0003, 0, prima_monitor_probe.ARPHRD_ETHER, b"")),
+            (b"", ("wlan0", 0x0003, 0, prima_monitor_probe.ARPHRD_IEEE80211_RADIOTAP, b"")),
+            (valid_rt, ("wlan0", 0x0003, 0)),
+            (valid_rt, ("wlan0", 0x0003, 0, prima_monitor_probe.ARPHRD_IEEE80211_RADIOTAP, b"")),
+        ]
+        mixed_sock = QueueSocket(mixed_items)
+        with (
+            mock.patch.object(prima_monitor_probe.socket, "socket", return_value=mixed_sock),
+            mock.patch.object(
+                prima_monitor_probe.select,
+                "select",
+                return_value=([mixed_sock], [], []),
+            ),
+        ):
+            frames, cap_err = prima_monitor_probe._capture_with_af_packet(
+                "wlan0",
+                0.5,
+                1,
+                sys_net_root=sys_net,
+                settle_timeout_s=0.1,
+                settle_poll_s=0.01,
+            )
+        self.assertIsNone(cap_err)
+        self.assertEqual(frames, 1)
+        self.assertEqual(mixed_sock._items, [])
+        self.assertTrue(mixed_sock.closed)
 
     def test_bring_interface_up_retry_and_immediate_failure_modes(self) -> None:
         # Invalid interface fails immediately without invoking runner or sleeping
@@ -3031,6 +3331,141 @@ class TestPrimaMonitorProbe(unittest.TestCase):
         self.assertTrue(report["wifi_recovered"])
         self.assertEqual(report["con_mode_after"], 0)
         self.assertEqual(ip_calls, [(["ip", "link", "set", "wlan0", "up"], "0")])
+
+    def test_report_write_error_on_readonly_dir_and_file_parent_emits_stdout_json(self) -> None:
+        # Case 1: PermissionError during tempfile.mkstemp (works even under UID 0)
+        ro_dir = self.tmpdir / "ro_prima_dir"
+        ro_dir.mkdir()
+        ro_report = ro_dir / "latest_prima_monitor_probe.json"
+        with mock.patch.object(
+            prima_monitor_probe.tempfile,
+            "mkstemp",
+            side_effect=PermissionError(errno.EACCES, "Permission denied", str(ro_dir)),
+        ):
+            buf = io.StringIO()
+            with mock.patch.dict(os.environ, self.env_on, clear=False):
+                with contextlib.redirect_stdout(buf):
+                    rc = prima_monitor_probe.main(
+                        [
+                            "--con-mode-path",
+                            str(self.con_mode),
+                            "--usb-state-path",
+                            str(self.usb_state),
+                            "--usb-functions-path",
+                            str(self.usb_functions),
+                            "--report-path",
+                            str(ro_report),
+                            "--compact",
+                        ]
+                    )
+        self.assertEqual(rc, 0, buf.getvalue())
+        payload = json.loads(buf.getvalue())
+        self.assertEqual(payload["status"], "STANDBY")
+        self.assertEqual(payload["reason"], kernel_tier1.REASON_DRY_RUN)
+        self.assertEqual(
+            payload.get("report_write_error"),
+            f"WRITE_ERROR:{errno.EACCES}:{ro_report}",
+        )
+
+        # Case 2: Actual 0o555 read-only directory when running as non-root
+        if hasattr(os, "geteuid") and os.geteuid() != 0:
+            real_ro_dir = self.tmpdir / "real_ro_prima_dir"
+            real_ro_dir.mkdir()
+            os.chmod(real_ro_dir, 0o555)
+            try:
+                real_ro_report = real_ro_dir / "latest_prima_monitor_probe.json"
+                buf_ro = io.StringIO()
+                with mock.patch.dict(os.environ, self.env_on, clear=False):
+                    with contextlib.redirect_stdout(buf_ro):
+                        rc_ro = prima_monitor_probe.main(
+                            [
+                                "--con-mode-path",
+                                str(self.con_mode),
+                                "--usb-state-path",
+                                str(self.usb_state),
+                                "--usb-functions-path",
+                                str(self.usb_functions),
+                                "--report-path",
+                                str(real_ro_report),
+                                "--compact",
+                            ]
+                        )
+            finally:
+                os.chmod(real_ro_dir, 0o700)
+            self.assertEqual(rc_ro, 0, buf_ro.getvalue())
+            payload_ro = json.loads(buf_ro.getvalue())
+            self.assertEqual(payload_ro["status"], "STANDBY")
+            self.assertEqual(
+                payload_ro.get("report_write_error"),
+                f"WRITE_ERROR:{errno.EACCES}:{real_ro_report}",
+            )
+
+        # Case 3: Regular file blocking report parent directory creation
+        blocking_file = self.tmpdir / "blocking_prima_parent_file"
+        blocking_file.write_text("not a dir\n", encoding="utf-8")
+        blocked_report = blocking_file / "latest_prima_monitor_probe.json"
+        buf_blocked = io.StringIO()
+        with mock.patch.dict(os.environ, self.env_on, clear=False):
+            with contextlib.redirect_stdout(buf_blocked):
+                rc_blocked = prima_monitor_probe.main(
+                    [
+                        "--con-mode-path",
+                        str(self.con_mode),
+                        "--usb-state-path",
+                        str(self.usb_state),
+                        "--usb-functions-path",
+                        str(self.usb_functions),
+                        "--report-path",
+                        str(blocked_report),
+                        "--compact",
+                    ]
+                )
+        self.assertEqual(rc_blocked, 0, buf_blocked.getvalue())
+        payload_blocked = json.loads(buf_blocked.getvalue())
+        self.assertEqual(payload_blocked["status"], "STANDBY")
+        self.assertTrue(
+            str(payload_blocked.get("report_write_error", "")).startswith("WRITE_ERROR:"),
+            payload_blocked,
+        )
+        self.assertTrue(
+            str(payload_blocked.get("report_write_error", "")).endswith(f":{blocked_report}"),
+            payload_blocked,
+        )
+
+    def test_atomic_write_json_closes_fd_and_unlinks_tmp_on_fdopen_failure(self) -> None:
+        out_dir = self.tmpdir / "fdopen_fail_prima"
+        out_dir.mkdir()
+        target = out_dir / "latest_prima_monitor_probe.json"
+        created_tmp: list[str] = []
+        closed_fds: list[int] = []
+        real_mkstemp = tempfile.mkstemp
+        real_close = os.close
+
+        def spy_mkstemp(*args: object, **kwargs: object) -> tuple[int, str]:
+            fd, path = real_mkstemp(*args, **kwargs)
+            created_tmp.append(path)
+            return fd, path
+
+        def spy_close(fd: int) -> None:
+            closed_fds.append(fd)
+            real_close(fd)
+
+        with (
+            mock.patch.object(prima_monitor_probe.tempfile, "mkstemp", side_effect=spy_mkstemp),
+            mock.patch.object(
+                prima_monitor_probe.os,
+                "fdopen",
+                side_effect=OSError(errno.EMFILE, "Too many open files"),
+            ),
+            mock.patch.object(prima_monitor_probe.os, "close", side_effect=spy_close),
+        ):
+            err = prima_monitor_probe._atomic_write_json(target, {"ok": True})
+
+        self.assertEqual(err, f"WRITE_ERROR:{errno.EMFILE}:{target}")
+        self.assertEqual(len(created_tmp), 1)
+        self.assertEqual(len(closed_fds), 1)
+        self.assertFalse(Path(created_tmp[0]).exists())
+
 
 
 if __name__ == "__main__":

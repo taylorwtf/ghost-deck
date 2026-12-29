@@ -49,7 +49,13 @@ REASON_USB_ADB_UNVERIFIED = "REFUSED_USB_ADB_UNVERIFIED"
 REASON_UNSAFE_SYMLINK = "STANDBY_UNSAFE_SYMLINK"
 
 _SSH_ENV_VARS: Tuple[str, ...] = ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY")
-_TCP_SERIAL_RE = re.compile(r"^[0-9a-fA-F.:]+:\d+$")
+_MDNS_ADB_SERVICE_RE = re.compile(
+    r"(?:^|\.)_adb(?:-tls-(?:connect|pairing))?\._tcp(?:\.local)?\.?$",
+    re.IGNORECASE,
+)
+_BRACKETED_IPV6_PORT_RE = re.compile(r"^\[[0-9a-fA-F:.]+(?:%[^\]\s]+)?\]:\d+$")
+_BARE_TCP_SERIAL_RE = re.compile(r"^[0-9a-fA-F.:]+:\d+$")
+_HOST_PORT_SERIAL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*:\d+$")
 
 PathLike = Union[str, os.PathLike[str]]
 
@@ -185,6 +191,41 @@ def write_con_mode(con_mode_path: PathLike, mode: int) -> Optional[str]:
     return write_text_no_symlink(con_mode_path, f"{int(mode)}\n")
 
 
+def is_wireless_adb_serial(serial: str) -> bool:
+    """Return True if ``serial`` represents a wireless/network ADB transport target.
+
+    Matches Android 11+ Wireless Debugging mDNS TLS serials (``_adb-tls-connect._tcp``,
+    ``_adb-tls-pairing._tcp``, ``_adb._tcp`` with optional ``.local``/trailing dot, or
+    ``adb-`` prefix), ``hostname:port`` targets, bare IPv4/IPv6 ``host:port`` targets,
+    and bracketed IPv6 ``[...]:port`` targets (including optional ``%zone`` IDs).
+    """
+    cand = (serial or "").strip()
+    if not cand:
+        return False
+    lower = cand.lower()
+    if lower.startswith("adb-") or _MDNS_ADB_SERVICE_RE.search(lower):
+        return True
+    if _BRACKETED_IPV6_PORT_RE.match(cand):
+        return True
+    if _BARE_TCP_SERIAL_RE.match(cand) or _HOST_PORT_SERIAL_RE.match(cand):
+        return True
+    return False
+
+
+def parse_adb_online_devices(stdout: str) -> List[str]:
+    """Return list of all online (state == ``device``) ADB serials from ``adb devices -l`` output."""
+    online_serials: List[str] = []
+    for raw_line in stdout.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("List of devices"):
+            continue
+        parts = line.split()
+        if len(parts) < 2 or parts[1] != "device":
+            continue
+        online_serials.append(parts[0])
+    return online_serials
+
+
 def parse_adb_usb_devices(stdout: str) -> List[str]:
     """Return list of USB-connected ADB device serials from ``adb devices -l`` output."""
     usb_serials: List[str] = []
@@ -196,8 +237,8 @@ def parse_adb_usb_devices(stdout: str) -> List[str]:
         if len(parts) < 2 or parts[1] != "device":
             continue
         serial = parts[0]
-        if _TCP_SERIAL_RE.match(serial):
-            # Wireless ADB over TCP/IP drops when wlan0 enters monitor mode.
+        if is_wireless_adb_serial(serial):
+            # Wireless ADB over TCP/IP or mDNS TLS drops when wlan0 enters monitor mode.
             continue
         if any(tok.startswith("usb:") for tok in parts[2:]):
             usb_serials.append(serial)
@@ -208,16 +249,20 @@ def detect_wireless_tcp_adb(
     env: Mapping[str, str],
     command_runner: CommandRunner = default_command_runner,
 ) -> Optional[Dict[str, Any]]:
-    """Detect wireless TCP ADB via ``ANDROID_SERIAL``, ``service.adb.tcp.port``, or ``persist.adb.tcp.port``."""
+    """Detect wireless TCP/TLS/mDNS ADB via ``ANDROID_SERIAL`` or Android ADB system properties.
+
+    Inspects ``ANDROID_SERIAL``, ``service.adb.tcp.port``, ``persist.adb.tcp.port``,
+    Android 11+ TLS ``service.adb.tls.port``, and ``persist.adb.tls_server.enable``.
+    """
     android_serial = env.get("ANDROID_SERIAL", "").strip()
-    if android_serial and _TCP_SERIAL_RE.match(android_serial):
+    if android_serial and is_wireless_adb_serial(android_serial):
         return {
             "tcp_adb_detected": True,
             "tcp_adb_source": "android_serial",
             "android_serial": android_serial,
         }
 
-    for prop in ("service.adb.tcp.port", "persist.adb.tcp.port"):
+    for prop in ("service.adb.tcp.port", "persist.adb.tcp.port", "service.adb.tls.port"):
         tcp_port_res = command_runner(["getprop", prop], 3.0)
         if tcp_port_res.returncode == 0 and not tcp_port_res.timed_out:
             raw_port = tcp_port_res.stdout.strip()
@@ -232,6 +277,15 @@ def detect_wireless_tcp_adb(
                         "tcp_adb_source": prop,
                         "adb_tcp_port": port_val,
                     }
+
+    tls_enable_res = command_runner(["getprop", "persist.adb.tls_server.enable"], 3.0)
+    if tls_enable_res.returncode == 0 and not tls_enable_res.timed_out:
+        if tls_enable_res.stdout.strip().lower() in {"1", "true"}:
+            return {
+                "tcp_adb_detected": True,
+                "tcp_adb_source": "persist.adb.tls_server.enable",
+                "adb_tls_enabled": True,
+            }
     return None
 
 
@@ -242,7 +296,7 @@ def check_transport_safety(
     usb_functions_path: PathLike = Path(DEFAULT_USB_FUNCTIONS_PATH),
     command_runner: CommandRunner = default_command_runner,
 ) -> Dict[str, Any]:
-    """Verify session is NOT over Wi-Fi SSH or wireless TCP ADB and USB ADB is active."""
+    """Verify session is NOT over Wi-Fi SSH or wireless TCP/TLS ADB and USB ADB is active."""
     ssh_vars_present = [var for var in _SSH_ENV_VARS if env.get(var, "").strip()]
     if ssh_vars_present:
         return {
@@ -341,10 +395,24 @@ def check_transport_safety(
         }
 
     # Method 2: Host-side or local `adb devices -l` with explicit usb: transport
+    android_serial = env.get("ANDROID_SERIAL", "").strip()
     adb_res = command_runner(["adb", "devices", "-l"], 5.0)
     if adb_res.returncode == 0 and not adb_res.timed_out:
+        online_serials = parse_adb_online_devices(adb_res.stdout)
         usb_serials = parse_adb_usb_devices(adb_res.stdout)
-        if usb_serials:
+        if android_serial:
+            if android_serial in usb_serials:
+                return {
+                    "safe": True,
+                    "ssh_detected": False,
+                    "ssh_env_vars": [],
+                    "usb_adb_verified": True,
+                    "verification_method": "adb_devices_usb",
+                    "usb_adb_devices": usb_serials,
+                    "android_serial": android_serial,
+                    "reason": "OK",
+                }
+        elif len(online_serials) == 1 and online_serials[0] in usb_serials:
             return {
                 "safe": True,
                 "ssh_detected": False,
@@ -354,6 +422,17 @@ def check_transport_safety(
                 "usb_adb_devices": usb_serials,
                 "reason": "OK",
             }
+        return {
+            "safe": False,
+            "ssh_detected": False,
+            "ssh_env_vars": [],
+            "usb_adb_verified": False,
+            "verification_method": None,
+            "usb_adb_devices": usb_serials,
+            "adb_online_devices": online_serials,
+            **({"android_serial": android_serial} if android_serial else {}),
+            "reason": REASON_USB_ADB_UNVERIFIED,
+        }
 
     return {
         "safe": False,
@@ -425,6 +504,8 @@ __all__ = [
     "default_command_runner",
     "default_con_mode_lockfile",
     "detect_wireless_tcp_adb",
+    "is_wireless_adb_serial",
+    "parse_adb_online_devices",
     "parse_adb_usb_devices",
     "read_con_mode",
     "read_text_no_symlink",

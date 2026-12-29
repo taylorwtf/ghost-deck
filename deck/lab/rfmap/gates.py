@@ -21,6 +21,7 @@ import json
 import math
 import re
 import sys
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -421,8 +422,22 @@ def evaluate_gate_1(
     }
 
 
-def evaluate_gate_2(out_dir: Path) -> Dict[str, Any]:
+def evaluate_gate_2(
+    out_dir: Path,
+    *,
+    now: Optional[float] = None,
+    max_state_age_s: float = DEFAULT_MAX_STALE_SEC,
+) -> Dict[str, Any]:
     """Gate 2: Real on-device calibration profile & live occupancy state verification."""
+    if now is not None and (not _is_finite_number(now) or float(now) <= 0.0):
+        raise ValueError(f"now must be a finite positive number, got {now!r}")
+    if not _is_finite_number(max_state_age_s) or float(max_state_age_s) <= 0.0:
+        raise ValueError(
+            f"max_state_age_s must be a finite positive number, got {max_state_age_s!r}"
+        )
+    eval_now = time.time() if now is None else float(now)
+    max_age_s = float(max_state_age_s)
+
     cal_path = out_dir / "room_calibration.json"
     state_path = out_dir / "occupancy_state.json"
 
@@ -445,6 +460,26 @@ def evaluate_gate_2(out_dir: Path) -> Dict[str, Any]:
         failures.append("quiet_baseline is empty or missing")
 
     quiet_baseline_epoch = cal.get("quiet_baseline_epoch")
+    expected_tablet_anchor: Optional[Any] = None
+    expected_ceiling_z_m: Optional[Any] = None
+    if "floorplan" in cal:
+        raw_fp = cal.get("floorplan")
+        if isinstance(raw_fp, dict):
+            if "tablet_anchor" in raw_fp:
+                raw_anchor = raw_fp["tablet_anchor"]
+                expected_tablet_anchor = {} if raw_anchor is None else raw_anchor
+            raw_meta = raw_fp.get("meta")
+            if isinstance(raw_meta, dict) and "ceiling_z_m" in raw_meta:
+                raw_z = raw_meta["ceiling_z_m"]
+                expected_ceiling_z_m = float("nan") if raw_z is None else raw_z
+            elif "ceiling_z_m" in raw_fp:
+                raw_z = raw_fp["ceiling_z_m"]
+                expected_ceiling_z_m = float("nan") if raw_z is None else raw_z
+            elif "meta" in raw_fp and not isinstance(raw_meta, dict):
+                expected_ceiling_z_m = float("nan")
+        else:
+            expected_tablet_anchor = {}
+
     rooms_cal = cal.get("rooms")
     calibrated_ids: List[str] = []
     if isinstance(rooms_cal, dict) and isinstance(quiet, dict):
@@ -454,6 +489,8 @@ def evaluate_gate_2(out_dir: Path) -> Dict[str, Any]:
                 entry,
                 quiet,
                 quiet_baseline_epoch=quiet_baseline_epoch,
+                expected_tablet_anchor=expected_tablet_anchor,
+                expected_ceiling_z_m=expected_ceiling_z_m,
             ):
                 calibrated_ids.append(rid)
 
@@ -507,20 +544,45 @@ def evaluate_gate_2(out_dir: Path) -> Dict[str, Any]:
         failures.append(
             f"occupancy_state ts={state_ts} must be a finite positive number"
         )
+    if valid_state_ts:
+        state_wall_delta = eval_now - float(state_ts)
+        if state_wall_delta > max_age_s:
+            failures.append(
+                f"occupancy_state ts is stale "
+                f"(wall-clock age {state_wall_delta:.3f}s > {max_age_s}s)"
+            )
+        elif state_wall_delta < -max_age_s:
+            failures.append(
+                f"occupancy_state ts is in the future "
+                f"(wall-clock skew {-state_wall_delta:.3f}s > {max_age_s}s)"
+            )
+    if valid_sample_ts:
+        sample_wall_delta = eval_now - float(sample_ts)
+        if sample_wall_delta > max_age_s:
+            failures.append(
+                f"occupancy_state sample_ts is stale "
+                f"(wall-clock age {sample_wall_delta:.3f}s > {max_age_s}s)"
+            )
+        elif sample_wall_delta < -max_age_s:
+            failures.append(
+                f"occupancy_state sample_ts is in the future "
+                f"(wall-clock skew {-sample_wall_delta:.3f}s > {max_age_s}s)"
+            )
     if valid_sample_ts and valid_state_ts:
         age_sec = float(state_ts) - float(sample_ts)
         if age_sec < 0.0:
             failures.append(
                 f"occupancy_state sample_ts is in the future (ts - sample_ts = {age_sec:.3f}s)"
             )
-        elif age_sec > DEFAULT_MAX_STALE_SEC:
+        elif age_sec > max_age_s:
             failures.append(
                 f"occupancy_state sample_ts is stale "
-                f"(age {age_sec:.3f}s > {DEFAULT_MAX_STALE_SEC}s)"
+                f"(age {age_sec:.3f}s > {max_age_s}s)"
             )
 
     calibrated_set = set(calibrated_ids)
     expected_room_set = set(ROOM_IDS)
+    active_room = state.get("active_room")
     state_rooms = state.get("rooms")
     if not isinstance(state_rooms, list):
         failures.append(f"occupancy_state.json must report all {len(ROOM_IDS)} rooms")
@@ -528,6 +590,8 @@ def evaluate_gate_2(out_dir: Path) -> Dict[str, Any]:
         seen_ids: List[str] = []
         seen_set = set()
         scored_calibrated_ids = set()
+        calibrated_room_states: Dict[str, Any] = {}
+        occupied_room_ids: List[str] = []
         duplicate_ids: List[str] = []
         unknown_ids: List[str] = []
         for r in state_rooms:
@@ -545,16 +609,25 @@ def evaluate_gate_2(out_dir: Path) -> Dict[str, Any]:
 
             r_state = r.get("state")
             r_prob = r.get("probability")
+            if r_state == STATE_OCCUPIED:
+                occupied_room_ids.append(str(rid))
+            if rid in calibrated_set and rid not in calibrated_room_states:
+                calibrated_room_states[rid] = r_state
             if r_state not in VALID_ROOM_STATES:
                 failures.append(f"room {rid} has invalid state={r_state}")
             elif rid in calibrated_set:
                 if r_state in (STATE_OCCUPIED, STATE_QUIET):
-                    if _is_finite_number(r_prob):
-                        scored_calibrated_ids.add(rid)
-                    else:
+                    if not _is_finite_number(r_prob):
                         failures.append(
                             f"calibrated room {rid} has non-numeric probability={r_prob}"
                         )
+                    elif not (0.0 <= float(r_prob) <= 1.0):
+                        failures.append(
+                            f"calibrated room {rid} has out-of-range probability={r_prob} "
+                            f"(must be within [0.0, 1.0])"
+                        )
+                    else:
+                        scored_calibrated_ids.add(rid)
                 elif r_state == STATE_STANDBY:
                     r_reason = r.get("reason")
                     r_matched = r.get("matched_bssids")
@@ -584,6 +657,35 @@ def evaluate_gate_2(out_dir: Path) -> Dict[str, Any]:
                     failures.append(
                         f"ZERO-MOCK violation: uncalibrated room {rid} reported non-null probability={r_prob}"
                     )
+
+        if overall_state == STATE_OCCUPIED:
+            if not isinstance(active_room, str):
+                failures.append(
+                    f"occupancy_state overall_state={STATE_OCCUPIED} requires active_room "
+                    f"to be a calibrated {STATE_OCCUPIED} room string, got {active_room!r}"
+                )
+            elif active_room not in calibrated_set:
+                failures.append(
+                    f"occupancy_state overall_state={STATE_OCCUPIED} active_room={active_room!r} "
+                    f"is not a calibrated room"
+                )
+            elif calibrated_room_states.get(active_room) != STATE_OCCUPIED:
+                failures.append(
+                    f"occupancy_state overall_state={STATE_OCCUPIED} active_room={active_room!r} "
+                    f"has room state={calibrated_room_states.get(active_room)} "
+                    f"(must be {STATE_OCCUPIED})"
+                )
+        elif overall_state == STATE_QUIET:
+            if active_room is not None:
+                failures.append(
+                    f"occupancy_state overall_state={STATE_QUIET} requires active_room=None, "
+                    f"got {active_room!r}"
+                )
+            if occupied_room_ids:
+                failures.append(
+                    f"occupancy_state overall_state={STATE_QUIET} contradicts "
+                    f"{STATE_OCCUPIED} room(s): {occupied_room_ids}"
+                )
 
         if calibrated_set and not scored_calibrated_ids:
             failures.append(
@@ -647,10 +749,12 @@ def evaluate_all_gates(
     out_dir: Path = DEFAULT_OUT_DIR,
     *,
     repo_root: Path = REPO_ROOT,
+    now: Optional[float] = None,
+    max_state_age_s: float = DEFAULT_MAX_STALE_SEC,
 ) -> Dict[str, Any]:
     """Evaluate Gates 1-3 and assemble Gate 4 production promotion readiness."""
     g1 = evaluate_gate_1(out_dir, repo_root=repo_root)
-    g2 = evaluate_gate_2(out_dir)
+    g2 = evaluate_gate_2(out_dir, now=now, max_state_age_s=max_state_age_s)
     g3 = evaluate_gate_3(out_dir)
     return assemble_gate_report(
         out_dir,

@@ -13,6 +13,6 @@
 
         <service
             android:name=".SensorBridgeService"
-            android:exported="true" />
+            android:exported="false" />
     </application>
 </manifest>

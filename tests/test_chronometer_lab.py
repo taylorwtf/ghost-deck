@@ -49,6 +49,7 @@ from deck.lab.chronometer.discipline import ClockDiscipliner
 from deck.lab.chronometer.io_utils import (
     acquire_exclusive_lock,
     append_jsonl_bounded,
+    copy_truncate_rotate,
     parse_utc_iso,
     release_exclusive_lock,
     utc_iso,
@@ -84,6 +85,7 @@ from deck.lab.chronometer.sources import (
     ingest_gnss_stream_bytes,
     ingest_nmea_rmc,
     ingest_ubx_nav_pvt,
+    monotonic_raw_now,
     read_gnss_jsonl_tail,
     read_gnss_status_file,
     read_modem_qc_offset,
@@ -901,6 +903,46 @@ class TestChronometerLab(unittest.TestCase):
             self.assertEqual(len(lines), 1)
             self.assertEqual(json.loads(lines[0])["seq"], 3)
 
+    def test_append_jsonl_bounded_rejects_symlinks_and_non_regular_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            victim = root / "victim.log"
+            victim.write_text("ORIGINAL\n", encoding="utf-8")
+            sym = root / "chronometer_lab.jsonl"
+            os.symlink(victim, sym)
+
+            # copy_truncate_rotate refuses symlink and preserves boolean False return
+            self.assertFalse(copy_truncate_rotate(sym, max_bytes=1, max_backups=2))
+            self.assertEqual(victim.read_text(encoding="utf-8"), "ORIGINAL\n")
+
+            # Repeated append_jsonl_bounded calls fail closed with ELOOP and 0 bytes appended
+            for seq in range(5):
+                with self.assertRaises(OSError) as ctx:
+                    append_jsonl_bounded(
+                        sym,
+                        {"seq": seq, "pad": "x" * 60},
+                        max_bytes=80,
+                        max_backups=2,
+                    )
+                self.assertEqual(ctx.exception.errno, errno.ELOOP)
+            self.assertEqual(victim.read_text(encoding="utf-8"), "ORIGINAL\n")
+            self.assertFalse(Path(f"{sym}.1").exists())
+
+            # Non-regular targets (directory and FIFO) fail closed with EINVAL
+            dir_target = root / "as_dir.jsonl"
+            dir_target.mkdir()
+            self.assertFalse(copy_truncate_rotate(dir_target, max_bytes=1, max_backups=2))
+            with self.assertRaises(OSError) as ctx_dir:
+                append_jsonl_bounded(dir_target, {"seq": 1}, max_bytes=80, max_backups=2)
+            self.assertEqual(ctx_dir.exception.errno, errno.EINVAL)
+
+            fifo_target = root / "as_fifo.jsonl"
+            os.mkfifo(fifo_target)
+            self.assertFalse(copy_truncate_rotate(fifo_target, max_bytes=1, max_backups=2))
+            with self.assertRaises(OSError) as ctx_fifo:
+                append_jsonl_bounded(fifo_target, {"seq": 1}, max_bytes=80, max_backups=2)
+            self.assertEqual(ctx_fifo.exception.errno, errno.EINVAL)
+
     def test_cli_end_to_end_once(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             out_dir = Path(tmp) / "out"
@@ -1039,15 +1081,20 @@ class TestChronometerLab(unittest.TestCase):
                 "qc_timescale": "utc",
             },
         )
-        calls_before_modem = len(libc_ok.calls)
+        slew_calls_before_modem = len(
+            [c for c in libc_ok.calls if c[1] == ADJ_OFFSET_SINGLESHOT]
+        )
         st5 = d.apply(modem_1)
         self.assertEqual(st5["last_action"], "readonly_untrusted_source")
         self.assertEqual(st5["applied_count"], 2)
         self.assertEqual(st5["last_slew_us"], 0)
         self.assertEqual(st5["sample_slew_us"], 0)
         self.assertEqual(st5["absorbed_slew_us"], 0)
-        self.assertEqual(st5["remaining_slew_us"], 0)
-        self.assertEqual(len(libc_ok.calls), calls_before_modem)
+        self.assertEqual(st5["remaining_slew_us"], -200_000)
+        self.assertEqual(
+            len([c for c in libc_ok.calls if c[1] == ADJ_OFFSET_SINGLESHOT]),
+            slew_calls_before_modem,
+        )
 
         st6 = d.apply(modem_2)
         self.assertEqual(st6["last_action"], "readonly_untrusted_source")
@@ -1055,8 +1102,11 @@ class TestChronometerLab(unittest.TestCase):
         self.assertEqual(st6["last_slew_us"], 0)
         self.assertEqual(st6["sample_slew_us"], 0)
         self.assertEqual(st6["absorbed_slew_us"], 0)
-        self.assertEqual(st6["remaining_slew_us"], 0)
-        self.assertEqual(len(libc_ok.calls), calls_before_modem)
+        self.assertEqual(st6["remaining_slew_us"], -200_000)
+        self.assertEqual(
+            len([c for c in libc_ok.calls if c[1] == ADJ_OFFSET_SINGLESHOT]),
+            slew_calls_before_modem,
+        )
 
     def test_gnss_fix_loss_does_not_revive_older_jsonl_rows(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -2653,6 +2703,757 @@ class TestChronometerLab(unittest.TestCase):
                     sock.close()
             finally:
                 server.stop()
+
+    def test_cumulative_slew_across_sample_and_non_live_transitions(self) -> None:
+        """Cumulative slew tracking prevents false STANDBY across sample and non-live transitions."""
+        caps_ok = {
+            "can_discipline": True,
+            "clock_adjtime": {"supported": True},
+            "adjtimex": {"supported": True},
+        }
+        req = build_client_query(tx_unix=1766091000.0)
+
+        # 1. Scenario A: +0.40s and -0.40s GNSS slew absorbs 0.30s before a fresh GNSS sample (age_s=0.5)
+        for sign in (1.0, -1.0):
+            clock_now = [1766091000.0]
+            true_utc = [1766091000.0 + (sign * 0.40)]
+            mono_now = [1000.0]
+            libc_ok = _FakeLibc(rc=0)
+            discipliner = ClockDiscipliner(
+                apply_enabled=True,
+                capabilities=caps_ok,
+                libc=libc_ok,
+                monotonic_fn=lambda: mono_now[0],
+            )
+            server = LanNtpServer(
+                bind_addr="127.0.0.1",
+                port=0,
+                clock_fn=lambda: clock_now[0],
+                monotonic_fn=lambda: mono_now[0],
+                max_gnss_age_s=1500.0,
+            )
+
+            s1 = TimeSample(
+                source="gnss_status",
+                state=STATE_LIVE_GNSS,
+                stratum=1,
+                ref_id="GNSS",
+                ref_epoch=true_utc[0],
+                local_ts=clock_now[0],
+                offset_s=sign * 0.40,
+                age_s=0.0,
+                utc_time=utc_iso(true_utc[0]),
+            )
+            disc1 = discipliner.apply(s1)
+            self.assertEqual(disc1["cumulative_absorbed_slew_us"], 0)
+            self.assertEqual(disc1["remaining_slew_us"], int(sign * 400_000))
+            server.update_reference(
+                {
+                    "state": STATE_LIVE_GNSS,
+                    "stratum": 1,
+                    "ref_id": "GNSS",
+                    "offset_s": s1.offset_s,
+                    "sample": s1,
+                },
+                discipline_status=disc1,
+            )
+
+            # Advance 600s -> 0.30s (> MAX_CLOCK_STEP_S=0.25s) absorbed by kernel
+            mono_now[0] += 600.0
+            true_utc[0] += 600.0
+            absorbed_us = libc_ok.advance_slew(600.0)
+            self.assertEqual(absorbed_us, int(sign * 300_000))
+            clock_now[0] += 600.0 + (absorbed_us / 1_000_000.0)
+
+            s2 = TimeSample(
+                source="gnss_status",
+                state=STATE_LIVE_GNSS,
+                stratum=1,
+                ref_id="GNSS",
+                ref_epoch=true_utc[0] - 0.5,
+                local_ts=clock_now[0] - 0.5,
+                offset_s=sign * 0.10,
+                age_s=0.5,
+                utc_time=utc_iso(true_utc[0] - 0.5),
+            )
+            disc2 = discipliner.apply(s2)
+            self.assertEqual(disc2["cumulative_absorbed_slew_us"], int(sign * 300_000))
+            self.assertEqual(disc2["remaining_slew_us"], int(sign * 100_000))
+            server.update_reference(
+                {
+                    "state": STATE_LIVE_GNSS,
+                    "stratum": 1,
+                    "ref_id": "GNSS",
+                    "offset_s": s2.offset_s,
+                    "sample": s2,
+                },
+                discipline_status=disc2,
+            )
+            self.assertIsNone(server._step_mono)
+            self.assertEqual(server._ref_state.state, STATE_LIVE_GNSS)
+            self.assertEqual(server._ref_state.stratum, 1)
+            self.assertEqual(server._ref_state.ref_id, "GNSS")
+            built = build_ntp_reply(
+                req,
+                server._ref_state,
+                recv_unix=clock_now[0],
+                tx_unix=clock_now[0] + 0.001,
+                recv_mono=mono_now[0],
+            )
+            assert built is not None
+            rep_bytes, is_standby = built
+            self.assertFalse(is_standby)
+            dec = decode_ntp_packet(rep_bytes)
+            assert dec is not None
+            self.assertEqual(dec["li"], NTP_LI_NONE)
+            self.assertEqual(dec["stratum"], 1)
+            self.assertEqual(dec["ref_id"], b"GNSS")
+            self.assertAlmostEqual(dec["tx_unix"], true_utc[0] + 0.001, places=4)
+
+        # 2. +0.50s and -0.50s GNSS slew transitioning to STANDBY or LIVE_MODEM_QC after 0.30s absorbed
+        for sign in (1.0, -1.0):
+            for transition_mode in ("standby", "modem_qc"):
+                clock_now = [1766092000.0]
+                true_utc = [1766092000.0 + (sign * 0.50)]
+                mono_now = [2000.0]
+                libc_ok = _FakeLibc(rc=0)
+                discipliner = ClockDiscipliner(
+                    apply_enabled=True,
+                    capabilities=caps_ok,
+                    libc=libc_ok,
+                    monotonic_fn=lambda: mono_now[0],
+                )
+                server = LanNtpServer(
+                    bind_addr="127.0.0.1",
+                    port=0,
+                    clock_fn=lambda: clock_now[0],
+                    monotonic_fn=lambda: mono_now[0],
+                    max_gnss_age_s=1500.0,
+                )
+
+                s1 = TimeSample(
+                    source="gnss_status",
+                    state=STATE_LIVE_GNSS,
+                    stratum=1,
+                    ref_id="GNSS",
+                    ref_epoch=true_utc[0],
+                    local_ts=clock_now[0],
+                    offset_s=sign * 0.50,
+                    age_s=0.0,
+                    utc_time=utc_iso(true_utc[0]),
+                )
+                disc1 = discipliner.apply(s1)
+                server.update_reference(
+                    {
+                        "state": STATE_LIVE_GNSS,
+                        "stratum": 1,
+                        "ref_id": "GNSS",
+                        "offset_s": s1.offset_s,
+                        "sample": s1,
+                    },
+                    discipline_status=disc1,
+                )
+
+                # Advance 600s -> 0.30s absorbed, 0.20s remaining
+                mono_now[0] += 600.0
+                true_utc[0] += 600.0
+                absorbed_us = libc_ok.advance_slew(600.0)
+                clock_now[0] += 600.0 + (absorbed_us / 1_000_000.0)
+
+                if transition_mode == "standby":
+                    disc_mid = discipliner.apply(None)
+                    self.assertEqual(disc_mid["last_action"], "standby_noop")
+                    self.assertEqual(
+                        disc_mid["cumulative_absorbed_slew_us"], int(sign * 300_000)
+                    )
+                    self.assertEqual(
+                        disc_mid["remaining_slew_us"], int(sign * 200_000)
+                    )
+                    server.update_reference(
+                        {
+                            "state": STATE_STANDBY,
+                            "stratum": NTP_STRATUM_UNSYNC,
+                            "ref_id": "INIT",
+                            "offset_s": None,
+                            "sample": None,
+                        },
+                        discipline_status=disc_mid,
+                    )
+                else:
+                    modem_sample = TimeSample(
+                        source="modem_qc",
+                        state=STATE_LIVE_MODEM_QC,
+                        stratum=MODEM_QC_STRATUM,
+                        ref_id="LTE",
+                        ref_epoch=true_utc[0],
+                        local_ts=clock_now[0],
+                        offset_s=sign * 0.20,
+                        age_s=1.0,
+                        utc_time=utc_iso(true_utc[0]),
+                        metadata={"qc_offset_ts": clock_now[0] - 1.0},
+                    )
+                    disc_mid = discipliner.apply(modem_sample)
+                    self.assertEqual(
+                        disc_mid["last_action"], "readonly_untrusted_source"
+                    )
+                    self.assertEqual(
+                        disc_mid["cumulative_absorbed_slew_us"], int(sign * 300_000)
+                    )
+                    self.assertEqual(
+                        disc_mid["remaining_slew_us"], int(sign * 200_000)
+                    )
+                    server.update_reference(
+                        {
+                            "state": STATE_LIVE_MODEM_QC,
+                            "stratum": MODEM_QC_STRATUM,
+                            "ref_id": "LTE",
+                            "offset_s": modem_sample.offset_s,
+                            "sample": modem_sample,
+                        },
+                        discipline_status=disc_mid,
+                    )
+
+                self.assertIsNone(server._step_mono)
+                self.assertEqual(len(server._tainted_sample_keys), 0)
+
+                # Remaining 0.20s drains over 400s, then fresh GNSS recovery sample arrives
+                mono_now[0] += 400.0
+                true_utc[0] += 400.0
+                absorbed_us2 = libc_ok.advance_slew(400.0)
+                clock_now[0] += 400.0 + (absorbed_us2 / 1_000_000.0)
+
+                s_rec = TimeSample(
+                    source="gnss_status",
+                    state=STATE_LIVE_GNSS,
+                    stratum=1,
+                    ref_id="GNSS",
+                    ref_epoch=true_utc[0] - 0.5,
+                    local_ts=clock_now[0] - 0.5,
+                    offset_s=0.0,
+                    age_s=0.5,
+                    utc_time=utc_iso(true_utc[0] - 0.5),
+                )
+                disc_rec = discipliner.apply(s_rec)
+                self.assertEqual(disc_rec["last_action"], "within_deadband")
+                self.assertEqual(
+                    disc_rec["cumulative_absorbed_slew_us"], int(sign * 500_000)
+                )
+                self.assertEqual(disc_rec["remaining_slew_us"], 0)
+                server.update_reference(
+                    {
+                        "state": STATE_LIVE_GNSS,
+                        "stratum": 1,
+                        "ref_id": "GNSS",
+                        "offset_s": 0.0,
+                        "sample": s_rec,
+                    },
+                    discipline_status=disc_rec,
+                )
+                self.assertIsNone(server._step_mono)
+                self.assertEqual(server._ref_state.state, STATE_LIVE_GNSS)
+                self.assertEqual(server._ref_state.stratum, 1)
+                self.assertEqual(server._ref_state.ref_id, "GNSS")
+
+    def test_inter_poll_directional_slew_bounds_and_external_step_guards(self) -> None:
+        """build_ntp_reply and update_reference allow directional active slew and reject external steps."""
+        caps_ok = {
+            "can_discipline": True,
+            "clock_adjtime": {"supported": True},
+            "adjtimex": {"supported": True},
+        }
+        req = build_client_query(tx_unix=1766093000.0)
+
+        # 1. Scenario B: 520s after update_reference with +0.26s or -0.26s active slew stays LIVE_GNSS
+        for sign in (1.0, -1.0):
+            clock_now = [1766093000.0]
+            true_utc = [1766093000.0 + (sign * 0.26)]
+            mono_now = [3000.0]
+            libc_ok = _FakeLibc(rc=0)
+            discipliner = ClockDiscipliner(
+                apply_enabled=True,
+                capabilities=caps_ok,
+                libc=libc_ok,
+                monotonic_fn=lambda: mono_now[0],
+            )
+            server = LanNtpServer(
+                bind_addr="127.0.0.1",
+                port=0,
+                clock_fn=lambda: clock_now[0],
+                monotonic_fn=lambda: mono_now[0],
+                max_gnss_age_s=1000.0,
+            )
+            sample = TimeSample(
+                source="gnss_status",
+                state=STATE_LIVE_GNSS,
+                stratum=1,
+                ref_id="GNSS",
+                ref_epoch=true_utc[0],
+                local_ts=clock_now[0],
+                offset_s=sign * 0.26,
+                age_s=0.0,
+                utc_time=utc_iso(true_utc[0]),
+            )
+            disc = discipliner.apply(sample)
+            server.update_reference(
+                {
+                    "state": STATE_LIVE_GNSS,
+                    "stratum": 1,
+                    "ref_id": "GNSS",
+                    "offset_s": sample.offset_s,
+                    "sample": sample,
+                },
+                discipline_status=disc,
+            )
+            # Advance 520s without calling update_reference(); kernel absorbs full +-0.26s
+            mono_now[0] += 520.0
+            absorbed_us = libc_ok.advance_slew(520.0)
+            self.assertEqual(absorbed_us, int(sign * 260_000))
+            clock_now[0] += 520.0 + (absorbed_us / 1_000_000.0)
+
+            built = build_ntp_reply(
+                req,
+                server._ref_state,
+                recv_unix=clock_now[0],
+                tx_unix=clock_now[0] + 0.001,
+                recv_mono=mono_now[0],
+            )
+            assert built is not None
+            rep_bytes, is_standby = built
+            self.assertFalse(is_standby)
+            dec = decode_ntp_packet(rep_bytes)
+            assert dec is not None
+            self.assertEqual(dec["li"], NTP_LI_NONE)
+            self.assertEqual(dec["stratum"], 1)
+            self.assertEqual(dec["ref_id"], b"GNSS")
+
+        # 2. External +0.30s step with no active slew demotes both build_ntp_reply and update_reference
+        clock_now = [1766094000.0]
+        mono_now = [4000.0]
+        server = LanNtpServer(
+            bind_addr="127.0.0.1",
+            port=0,
+            clock_fn=lambda: clock_now[0],
+            monotonic_fn=lambda: mono_now[0],
+            max_gnss_age_s=1000.0,
+        )
+        sample0 = TimeSample(
+            source="gnss_status",
+            state=STATE_LIVE_GNSS,
+            stratum=1,
+            ref_id="GNSS",
+            ref_epoch=clock_now[0],
+            local_ts=clock_now[0],
+            offset_s=0.0,
+            age_s=0.0,
+            utc_time=utc_iso(clock_now[0]),
+        )
+        fusion0 = {
+            "state": STATE_LIVE_GNSS,
+            "stratum": 1,
+            "ref_id": "GNSS",
+            "offset_s": 0.0,
+            "sample": sample0,
+        }
+        server.update_reference(fusion0)
+        clock_now[0] += 10.30
+        mono_now[0] += 10.0
+        built_step = build_ntp_reply(
+            req,
+            server._ref_state,
+            recv_unix=clock_now[0],
+            tx_unix=clock_now[0] + 0.001,
+            recv_mono=mono_now[0],
+        )
+        assert built_step is not None
+        rep_bytes, is_standby = built_step
+        self.assertTrue(is_standby)
+        dec = decode_ntp_packet(rep_bytes)
+        assert dec is not None
+        self.assertEqual(dec["li"], NTP_LI_UNSYNC)
+        self.assertEqual(dec["stratum"], NTP_STRATUM_UNSYNC)
+        self.assertEqual(dec["ref_id"], b"INIT")
+
+        server.update_reference(fusion0)
+        self.assertIsNotNone(server._step_mono)
+        self.assertEqual(server._ref_state.state, STATE_STANDBY)
+        self.assertEqual(server._ref_state.stratum, NTP_STRATUM_UNSYNC)
+        self.assertEqual(server._ref_state.ref_id, "INIT")
+
+        # 3. Opposite-sign external step (-0.30s during +0.50s slew, and +0.30s during -0.50s slew)
+        for slew_sign in (1.0, -1.0):
+            clock_now = [1766095000.0]
+            mono_now = [5000.0]
+            libc_ok = _FakeLibc(rc=0)
+            discipliner = ClockDiscipliner(
+                apply_enabled=True,
+                capabilities=caps_ok,
+                libc=libc_ok,
+                monotonic_fn=lambda: mono_now[0],
+            )
+            server = LanNtpServer(
+                bind_addr="127.0.0.1",
+                port=0,
+                clock_fn=lambda: clock_now[0],
+                monotonic_fn=lambda: mono_now[0],
+                max_gnss_age_s=1000.0,
+            )
+            s_active = TimeSample(
+                source="gnss_status",
+                state=STATE_LIVE_GNSS,
+                stratum=1,
+                ref_id="GNSS",
+                ref_epoch=clock_now[0] + (slew_sign * 0.50),
+                local_ts=clock_now[0],
+                offset_s=slew_sign * 0.50,
+                age_s=0.0,
+                utc_time=utc_iso(clock_now[0] + (slew_sign * 0.50)),
+            )
+            disc_active = discipliner.apply(s_active)
+            fusion_active = {
+                "state": STATE_LIVE_GNSS,
+                "stratum": 1,
+                "ref_id": "GNSS",
+                "offset_s": s_active.offset_s,
+                "sample": s_active,
+            }
+            server.update_reference(fusion_active, discipline_status=disc_active)
+
+            # Advance 10s (0.005s slew) AND inject opposite-sign 0.30s external clock step
+            mono_now[0] += 10.0
+            absorbed_us = libc_ok.advance_slew(10.0)
+            clock_now[0] += 10.0 + (absorbed_us / 1_000_000.0) - (slew_sign * 0.30)
+
+            # build_ntp_reply must demote to STANDBY
+            built_opp = build_ntp_reply(
+                req,
+                server._ref_state,
+                recv_unix=clock_now[0],
+                tx_unix=clock_now[0] + 0.001,
+                recv_mono=mono_now[0],
+            )
+            assert built_opp is not None
+            rep_opp, is_standby_opp = built_opp
+            self.assertTrue(is_standby_opp)
+            dec_opp = decode_ntp_packet(rep_opp)
+            assert dec_opp is not None
+            self.assertEqual(dec_opp["li"], NTP_LI_UNSYNC)
+            self.assertEqual(dec_opp["stratum"], NTP_STRATUM_UNSYNC)
+            self.assertEqual(dec_opp["ref_id"], b"INIT")
+
+            # update_reference must also detect the step and demote to STANDBY
+            disc_after = discipliner.apply(s_active)
+            server.update_reference(fusion_active, discipline_status=disc_after)
+            self.assertIsNotNone(server._step_mono)
+            self.assertEqual(server._ref_state.state, STATE_STANDBY)
+            self.assertEqual(server._ref_state.stratum, NTP_STRATUM_UNSYNC)
+            self.assertEqual(server._ref_state.ref_id, "INIT")
+
+        # 4. Same-sign external +0.30s step too fast for 500 ppm (only 10s elapsed -> 0.005s max)
+        ref_fast = NtpReferenceState(
+            state=STATE_LIVE_GNSS,
+            stratum=1,
+            ref_id="GNSS",
+            offset_s=0.50,
+            ref_epoch=1766096000.50,
+            updated_unix=1766096000.0,
+            updated_mono=6000.0,
+            max_age_s=1000.0,
+            remaining_slew_s=0.50,
+            slew_snapshot_mono=6000.0,
+        )
+        built_too_fast = build_ntp_reply(
+            req,
+            ref_fast,
+            recv_unix=1766096010.30,
+            tx_unix=1766096010.301,
+            recv_mono=6010.0,
+        )
+        assert built_too_fast is not None
+        self.assertTrue(built_too_fast[1])
+
+    def test_legacy_caller_without_cumulative_slew_and_monotonic_fallback(self) -> None:
+        """Legacy callers omitting cumulative_absorbed_slew_us fall back safely to directional bounds."""
+        clock_now = [1766097000.0]
+        mono_now = [7000.0]
+        server = LanNtpServer(
+            bind_addr="127.0.0.1",
+            port=0,
+            clock_fn=lambda: clock_now[0],
+            monotonic_fn=lambda: mono_now[0],
+            max_gnss_age_s=1500.0,
+        )
+        s1 = TimeSample(
+            source="gnss_status",
+            state=STATE_LIVE_GNSS,
+            stratum=1,
+            ref_id="GNSS",
+            ref_epoch=clock_now[0] + 0.40,
+            local_ts=clock_now[0],
+            offset_s=0.40,
+            age_s=0.0,
+            utc_time=utc_iso(clock_now[0] + 0.40),
+        )
+        # Legacy discipline_status without cumulative_absorbed_slew_us
+        server.update_reference(
+            {
+                "state": STATE_LIVE_GNSS,
+                "stratum": 1,
+                "ref_id": "GNSS",
+                "offset_s": 0.40,
+                "sample": s1,
+            },
+            discipline_status={
+                "mode": "slew",
+                "absorbed_slew_us": 0,
+                "remaining_slew_us": 400_000,
+            },
+        )
+
+        # 600s later, +0.30s absorbed, new sample arrives without cumulative_absorbed_slew_us
+        mono_now[0] += 600.0
+        clock_now[0] += 600.30
+        s2 = TimeSample(
+            source="gnss_status",
+            state=STATE_LIVE_GNSS,
+            stratum=1,
+            ref_id="GNSS",
+            ref_epoch=clock_now[0] + 0.10,
+            local_ts=clock_now[0] - 0.5,
+            offset_s=0.10,
+            age_s=0.5,
+            utc_time=utc_iso(clock_now[0] + 0.10),
+        )
+        server.update_reference(
+            {
+                "state": STATE_LIVE_GNSS,
+                "stratum": 1,
+                "ref_id": "GNSS",
+                "offset_s": 0.10,
+                "sample": s2,
+            },
+            discipline_status={
+                "mode": "slew",
+                "absorbed_slew_us": 0,
+                "remaining_slew_us": 100_000,
+            },
+        )
+        self.assertIsNone(server._step_mono)
+        self.assertEqual(server._ref_state.state, STATE_LIVE_GNSS)
+
+        # Opposite-sign -0.30s external step during remaining +0.10s slew MUST still demote
+        mono_now[0] += 100.0
+        clock_now[0] += 99.70
+        server.update_reference(
+            {
+                "state": STATE_LIVE_GNSS,
+                "stratum": 1,
+                "ref_id": "GNSS",
+                "offset_s": 0.10,
+                "sample": s2,
+            },
+            discipline_status={
+                "mode": "slew",
+                "absorbed_slew_us": 0,
+                "remaining_slew_us": 100_000,
+            },
+        )
+        self.assertIsNotNone(server._step_mono)
+        self.assertEqual(server._ref_state.state, STATE_STANDBY)
+
+        # Monotonic 500 ppm fallback in ClockDiscipliner when ADJ_OFFSET_SS_READ returns EINVAL
+        mono_fb = [8000.0]
+        libc_fb = _FakeLibc(rc=0, ss_read_rc=-1, ss_read_err=errno.EINVAL)
+        disc_fb = ClockDiscipliner(
+            apply_enabled=True,
+            capabilities={
+                "can_discipline": True,
+                "clock_adjtime": {"supported": True},
+                "adjtimex": {"supported": True},
+            },
+            libc=libc_fb,
+            monotonic_fn=lambda: mono_fb[0],
+        )
+        st_a = disc_fb.apply(s1)
+        self.assertEqual(st_a["cumulative_absorbed_slew_us"], 0)
+        mono_fb[0] += 600.0
+        st_b = disc_fb.apply(None)
+        self.assertEqual(st_b["last_action"], "standby_noop")
+        self.assertEqual(st_b["cumulative_absorbed_slew_us"], 300_000)
+        self.assertEqual(st_b["remaining_slew_us"], 100_000)
+        mono_fb[0] += 200.0
+        st_c = disc_fb.apply(s2)
+        self.assertEqual(st_c["cumulative_absorbed_slew_us"], 400_000)
+        self.assertEqual(st_c["remaining_slew_us"], 100_000)
+        self.assertFalse(disc_fb.eperm_latched)
+
+    def test_default_monotonic_raw_clock_and_fallbacks(self) -> None:
+        """LanNtpServer and ClockDiscipliner default to monotonic_raw_now with safe fallbacks."""
+        self.assertIs(_monotonic_now, monotonic_raw_now)
+
+        discipliner = ClockDiscipliner(apply_enabled=False, capabilities={})
+        server = LanNtpServer(bind_addr="127.0.0.1", port=0)
+        self.assertIs(discipliner._monotonic_fn, monotonic_raw_now)
+        self.assertIs(server.monotonic_fn, monotonic_raw_now)
+
+        raw_clock_id = getattr(time, "CLOCK_MONOTONIC_RAW", 4)
+        with mock.patch.object(time, "CLOCK_MONOTONIC_RAW", raw_clock_id, create=True):
+            with mock.patch.object(
+                time, "clock_gettime", return_value=4321.5, create=True
+            ) as mock_gettime:
+                with mock.patch.object(time, "monotonic", return_value=9999.0):
+                    self.assertAlmostEqual(monotonic_raw_now(), 4321.5, places=6)
+                    mock_gettime.assert_called_once_with(raw_clock_id)
+
+        # Fallback when CLOCK_MONOTONIC_RAW is unavailable
+        with mock.patch.object(time, "CLOCK_MONOTONIC_RAW", None, create=True):
+            with mock.patch.object(time, "monotonic", return_value=5432.125):
+                self.assertAlmostEqual(monotonic_raw_now(), 5432.125, places=6)
+
+        # Fallback when clock_gettime raises OSError
+        with mock.patch.object(time, "CLOCK_MONOTONIC_RAW", raw_clock_id, create=True):
+            with mock.patch.object(
+                time,
+                "clock_gettime",
+                side_effect=OSError(errno.EINVAL, "CLOCK_MONOTONIC_RAW unsupported"),
+                create=True,
+            ):
+                with mock.patch.object(time, "monotonic", return_value=6543.25):
+                    self.assertAlmostEqual(monotonic_raw_now(), 6543.25, places=6)
+
+    def test_default_monotonic_raw_prevents_false_standby_during_slew(self) -> None:
+        """Default CLOCK_MONOTONIC_RAW keeps LIVE_GNSS across +0.40s slews (60s polls and 540s gap)."""
+        caps_ok = {
+            "can_discipline": True,
+            "clock_adjtime": {"supported": True},
+            "adjtimex": {"supported": True},
+        }
+        raw_clock_id = getattr(time, "CLOCK_MONOTONIC_RAW", 4)
+        req = build_client_query(tx_unix=1766091000.0)
+
+        def _run_slew_scenario(poll_dts: list[float]) -> None:
+            wall_now = [1766091000.0]
+            true_utc = [1766091000.40]
+            raw_mono = [1000.0]
+            slewed_mono = [1000.0]
+            libc_ok = _FakeLibc(rc=0)
+
+            def _fake_clock_gettime(clk_id: int) -> float:
+                if clk_id == raw_clock_id:
+                    return raw_mono[0]
+                return slewed_mono[0]
+
+            with (
+                mock.patch.object(time, "CLOCK_MONOTONIC_RAW", raw_clock_id, create=True),
+                mock.patch.object(
+                    time, "clock_gettime", side_effect=_fake_clock_gettime, create=True
+                ),
+                mock.patch.object(
+                    time, "monotonic", side_effect=lambda: slewed_mono[0]
+                ),
+            ):
+                # Instantiate with default monotonic_fn (monotonic_raw_now)
+                discipliner = ClockDiscipliner(
+                    apply_enabled=True,
+                    capabilities=caps_ok,
+                    libc=libc_ok,
+                )
+                server = LanNtpServer(
+                    bind_addr="127.0.0.1",
+                    port=0,
+                    clock_fn=lambda: wall_now[0],
+                    max_gnss_age_s=1500.0,
+                )
+
+                sample = TimeSample(
+                    source="gnss_status",
+                    state=STATE_LIVE_GNSS,
+                    stratum=1,
+                    ref_id="GNSS",
+                    ref_epoch=true_utc[0],
+                    local_ts=wall_now[0],
+                    offset_s=0.40,
+                    age_s=0.0,
+                    utc_time=utc_iso(true_utc[0]),
+                )
+                disc = discipliner.apply(sample)
+                self.assertEqual(disc["remaining_slew_us"], 400_000)
+                server.update_reference(
+                    {
+                        "state": STATE_LIVE_GNSS,
+                        "stratum": 1,
+                        "ref_id": "GNSS",
+                        "offset_s": sample.offset_s,
+                        "sample": sample,
+                    },
+                    discipline_status=disc,
+                )
+
+                for dt in poll_dts:
+                    raw_mono[0] += dt
+                    true_utc[0] += dt
+                    absorbed_us = libc_ok.advance_slew(dt)
+                    absorbed_s = absorbed_us / 1_000_000.0
+                    # On Linux, both CLOCK_REALTIME and CLOCK_MONOTONIC slew together,
+                    # whereas CLOCK_MONOTONIC_RAW advances unadjusted by dt only.
+                    wall_now[0] += dt + absorbed_s
+                    slewed_mono[0] += dt + absorbed_s
+
+                    disc = discipliner.apply(sample)
+                    server.update_reference(
+                        {
+                            "state": STATE_LIVE_GNSS,
+                            "stratum": 1,
+                            "ref_id": "GNSS",
+                            "offset_s": sample.offset_s,
+                            "sample": sample,
+                        },
+                        discipline_status=disc,
+                    )
+                    self.assertIsNone(server._step_mono)
+                    self.assertEqual(server._ref_state.state, STATE_LIVE_GNSS)
+                    self.assertEqual(server._ref_state.stratum, 1)
+                    self.assertEqual(server._ref_state.ref_id, "GNSS")
+
+                    built = build_ntp_reply(
+                        req,
+                        server._ref_state,
+                        recv_unix=wall_now[0],
+                        tx_unix=wall_now[0] + 0.001,
+                        recv_mono=monotonic_raw_now(),
+                    )
+                    assert built is not None
+                    pkt, is_standby = built
+                    self.assertFalse(is_standby)
+                    rep = decode_ntp_packet(pkt)
+                    assert rep is not None
+                    self.assertEqual(rep["li"], NTP_LI_NONE)
+                    self.assertEqual(rep["stratum"], 1)
+                    self.assertEqual(rep["ref_id_ascii"], "GNSS")
+
+                # A genuine external wall-clock step (> MAX_CLOCK_STEP_S) must still demote
+                raw_mono[0] += 10.0
+                slewed_mono[0] += 10.0
+                wall_now[0] += 10.0 + 0.40
+                disc = discipliner.apply(sample)
+                server.update_reference(
+                    {
+                        "state": STATE_LIVE_GNSS,
+                        "stratum": 1,
+                        "ref_id": "GNSS",
+                        "offset_s": sample.offset_s,
+                        "sample": sample,
+                    },
+                    discipline_status=disc,
+                )
+                self.assertIsNotNone(server._step_mono)
+                self.assertEqual(server._ref_state.state, STATE_STANDBY)
+                self.assertEqual(server._ref_state.stratum, NTP_STRATUM_UNSYNC)
+
+        # 1. Periodic 60s polls across 840s (crosses 270ms at 540s and completes +0.40s at 800s)
+        _run_slew_scenario([60.0] * 14)
+
+        # 2. Single 540s gap absorbing +0.270s (> MAX_CLOCK_STEP_S=0.25s) in one jump, then finishing slew
+        _run_slew_scenario([540.0, 260.0])
 
 
 if __name__ == "__main__":

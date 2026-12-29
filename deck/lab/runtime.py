@@ -453,6 +453,7 @@ def write_json_atomic(
             indent=indent,
             sort_keys=sort_keys,
             separators=separators,
+            allow_nan=False,
         )
         + "\n"
     )
@@ -558,6 +559,85 @@ def measure_pipeline_rss_mb(
     return round(total_kb / 1024.0, 2), per_proc
 
 
+def append_regular_bytes(
+    path: Union[str, os.PathLike[str]],
+    data: Union[bytes, bytearray, memoryview],
+    *,
+    mode: int = 0o644,
+    fsync: bool = False,
+    create_parent: bool = True,
+) -> int:
+    """Safely append raw bytes to a regular file, refusing symlinks and special files.
+
+    Raises ``OSError(errno.ELOOP, ...)`` when ``path`` is a symlink and
+    ``OSError(errno.EINVAL, ...)`` when ``path`` (or the opened descriptor) is
+    not a regular file. Always closes raw file descriptors cleanly on error.
+    """
+    path_str = os.fspath(path)
+    if os.path.islink(path_str):
+        raise OSError(errno.ELOOP, "refusing symlink target", path_str)
+
+    try:
+        pre_st = os.lstat(path_str)
+    except FileNotFoundError:
+        pre_st = None
+
+    if pre_st is not None:
+        if stat.S_ISLNK(pre_st.st_mode):
+            raise OSError(errno.ELOOP, "refusing symlink target", path_str)
+        if not stat.S_ISREG(pre_st.st_mode):
+            raise OSError(errno.EINVAL, "not a regular file", path_str)
+
+    if create_parent:
+        parent = os.path.dirname(os.path.abspath(path_str))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+
+    payload = bytes(data)
+    flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_APPEND
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
+    try:
+        fd = os.open(path_str, flags, mode)
+    except OSError as exc:
+        if exc.errno in (errno.EISDIR, errno.ENXIO):
+            raise OSError(errno.EINVAL, "not a regular file", path_str) from exc
+        raise
+
+    fd_owned = True
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, "not a regular file", path_str)
+        fh = os.fdopen(fd, "ab")
+        fd_owned = False
+        with fh:
+            fh.write(payload)
+            fh.flush()
+            if fsync:
+                os.fsync(fh.fileno())
+    except BaseException:
+        if fd_owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        raise
+    return len(payload)
+
+
+def _is_regular_file_nofollow(path: str) -> bool:
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISREG(st.st_mode)
+
+
 class RotatingJsonlWriter:
     """Size-bounded rotating JSONL writer keeping total bytes strictly capped.
 
@@ -603,19 +683,20 @@ class RotatingJsonlWriter:
 
     def _rotate(self) -> None:
         if self.backup_count == 0:
-            try:
-                os.unlink(self.path)
-            except OSError:
-                pass
+            if _is_regular_file_nofollow(self.path):
+                try:
+                    os.unlink(self.path)
+                except OSError:
+                    pass
             return
 
         for idx in range(self.backup_count, 1, -1):
             src = f"{self.path}.{idx - 1}"
             dst = f"{self.path}.{idx}"
-            if os.path.exists(src):
+            if _is_regular_file_nofollow(src):
                 os.replace(src, dst)
 
-        if os.path.exists(self.path):
+        if _is_regular_file_nofollow(self.path):
             os.replace(self.path, f"{self.path}.1")
 
     def _enforce_total_cap(self) -> None:
@@ -623,7 +704,7 @@ class RotatingJsonlWriter:
             if self.total_bytes() <= self.max_total_bytes:
                 return
             candidate = f"{self.path}.{idx}"
-            if os.path.exists(candidate):
+            if _is_regular_file_nofollow(candidate):
                 try:
                     os.unlink(candidate)
                 except OSError:
@@ -632,44 +713,38 @@ class RotatingJsonlWriter:
     def append(self, record: Any) -> int:
         """Append one compact JSON record, rotating before exceeding the cap."""
         abs_path = os.path.abspath(self.path)
+        if os.path.islink(abs_path):
+            raise OSError(errno.ELOOP, "refusing symlink target", self.path)
+
+        try:
+            st = os.lstat(abs_path)
+        except FileNotFoundError:
+            current_size = 0
+        else:
+            if stat.S_ISLNK(st.st_mode):
+                raise OSError(errno.ELOOP, "refusing symlink target", self.path)
+            if not stat.S_ISREG(st.st_mode):
+                raise OSError(errno.EINVAL, "not a regular file", self.path)
+            current_size = st.st_size
+
         parent = os.path.dirname(abs_path)
         if parent:
             os.makedirs(parent, exist_ok=True)
 
-        if os.path.islink(self.path):
-            raise OSError(errno.ELOOP, "refusing symlink target", self.path)
-
         line = (
-            json.dumps(record, separators=(",", ":"), sort_keys=True) + "\n"
+            json.dumps(
+                record,
+                separators=(",", ":"),
+                sort_keys=True,
+                allow_nan=False,
+            )
+            + "\n"
         ).encode("utf-8")
-
-        try:
-            current_size = os.path.getsize(self.path)
-        except OSError:
-            current_size = 0
 
         if current_size > 0 and current_size + len(line) > self.segment_cap:
             self._rotate()
 
-        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
-        fd = os.open(self.path, flags, 0o644)
-        fd_owned = True
-        try:
-            st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode):
-                raise OSError(errno.EINVAL, "not a regular file", self.path)
-            fh = os.fdopen(fd, "ab")
-            fd_owned = False
-            with fh:
-                fh.write(line)
-                fh.flush()
-        except Exception:
-            if fd_owned:
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
-            raise
+        append_regular_bytes(abs_path, line, create_parent=False)
 
         if self.total_bytes() > self.max_total_bytes:
             self._enforce_total_cap()
@@ -686,9 +761,11 @@ class RotatingJsonlWriter:
         ]
         for p in paths:
             try:
-                total += os.path.getsize(p)
+                st = os.lstat(p)
             except OSError:
-                pass
+                continue
+            if stat.S_ISREG(st.st_mode):
+                total += st.st_size
         return total
 
 
@@ -1034,6 +1111,7 @@ __all__ = [
     "UNVERIFIED_ON_DEVICE_ASSUMPTIONS",
     "acquire_exclusive_lock",
     "append_jsonl",
+    "append_regular_bytes",
     "atomic_write_text",
     "get_runtime_root",
     "is_lock_held",

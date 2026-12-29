@@ -906,6 +906,181 @@ print("real sample rate: 2048000 current PPM: 1 cumulative PPM: 1", flush=True)
         assert res["status"] == "FAIL"
         assert "exited early with code 0" in res["reason"]
 
+    def test_parse_rtl_test_stalled_output_leaves_sample_loss_pct_none(self) -> None:
+        stalled = (
+            "Found 1 device(s):\n"
+            "Using device 0: Generic RTL2832U OEM\n"
+            "Found Rafael Micro R820T tuner\n"
+            "Sampling at 2048000 S/s.\n"
+        )
+        m = parse_rtl_test_output(stalled, requested_sample_rate=2048000, elapsed_sec=60.0)
+        assert m["tuner"] == "Rafael Micro R820T"
+        assert m["sampling_rate_hz"] == 2048000
+        assert m["real_sample_rate_last_hz"] is None
+        assert m["ppm_samples_count"] == 0
+        assert m["ppm_offset"] is None
+        assert m["sample_loss_pct"] is None
+
+        zero_rate = stalled + "real sample rate: 0\n"
+        m_zero = parse_rtl_test_output(zero_rate, requested_sample_rate=2048000, elapsed_sec=60.0)
+        assert m_zero["real_sample_rate_last_hz"] == 0
+        assert m_zero["sample_loss_pct"] is None
+
+    def test_probe_stalled_sigint_ignoring_stub_fails_and_blocks_gate1(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        usbfs = _create_fake_usbfs_rtl(tmp_path, bus=1, dev=2, mode=0o600)
+        sysfs = _create_fake_sysfs_rtl(tmp_path, bus=1, dev=2)
+        stalled_stub = _write_exec_script(
+            tmp_path / "stalled_rtl_test.py",
+            """
+import signal, time
+signal.signal(signal.SIGINT, signal.SIG_IGN)
+print("Found 1 device(s):", flush=True)
+print("Using device 0: Generic RTL2832U OEM", flush=True)
+print("Found Rafael Micro R820T tuner", flush=True)
+print("Sampling at 2048000 S/s.", flush=True)
+while True:
+    time.sleep(0.1)
+""",
+        )
+        monkeypatch.setattr(
+            usb_env_mod.subprocess,
+            "run",
+            lambda *_a, **_kw: subprocess.CompletedProcess(args=["dmesg"], returncode=0, stdout="", stderr=""),
+        )
+        out_dir = tmp_path / "out_stalled"
+        report = run_probe(
+            power_mode="powered-y-cable",
+            duration_sec=0.5,
+            out_dir=out_dir,
+            dev_bus_usb_root=str(usbfs),
+            sys_usb_root=str(sysfs),
+            power_supply_root=str(tmp_path / "no_ps"),
+            rtl_test_bin=str(stalled_stub),
+            use_libusb=False,
+            check_dmesg=True,
+        )
+        rtl = report["checks"]["rtl_test"]
+        assert rtl["status"] == "FAIL"
+        assert rtl["early_exit"] is False
+        assert rtl["teardown_escalated"] is True
+        assert rtl["returncode"] == -int(signal.SIGTERM)
+        assert rtl["metrics"]["sample_loss_pct"] is None
+        assert "SIGTERM" in rtl["reason"]
+        assert "no bulk-transfer telemetry observed" in rtl["reason"]
+        assert report["overall_status"] == "FAIL"
+
+        g1 = evaluate_gate_1(out_dir)
+        assert g1["status"] == "FAIL"
+        assert "rtl_test status=FAIL" in g1["reason"]
+        assert "sample_loss_pct is invalid (None)" in g1["reason"]
+
+    def test_probe_sample_rate_mismatch_and_missing_rate_fail(self, tmp_path: Path) -> None:
+        mismatch_stub = _write_exec_script(
+            tmp_path / "mismatch_rate_rtl_test.py",
+            """
+import signal, time
+running = True
+def stop(*_):
+    global running
+    running = False
+signal.signal(signal.SIGINT, stop)
+print("Found 1 device(s):", flush=True)
+print("Using device 0: Generic RTL2832U OEM", flush=True)
+print("Found Rafael Micro R820T tuner", flush=True)
+print("Sampling at 1024000 S/s.", flush=True)
+while running:
+    time.sleep(0.02)
+print("real sample rate: 1024000 current PPM: 1 cumulative PPM: 1", flush=True)
+""",
+        )
+        res_mismatch = run_rtl_test_probe(
+            duration_sec=0.5,
+            sample_rate=2048000,
+            rtl_test_bin=str(mismatch_stub),
+        )
+        assert res_mismatch["status"] == "FAIL"
+        assert "sampling rate mismatch: observed 1024000 S/s (requested 2048000 S/s)" in res_mismatch["reason"]
+
+        no_rate_stub = _write_exec_script(
+            tmp_path / "no_rate_rtl_test.py",
+            """
+import signal, time
+running = True
+def stop(*_):
+    global running
+    running = False
+signal.signal(signal.SIGINT, stop)
+print("Found 1 device(s):", flush=True)
+print("Using device 0: Generic RTL2832U OEM", flush=True)
+print("Found Rafael Micro R820T tuner", flush=True)
+while running:
+    time.sleep(0.02)
+print("real sample rate: 2048000 current PPM: 1 cumulative PPM: 1", flush=True)
+""",
+        )
+        res_no_rate = run_rtl_test_probe(
+            duration_sec=0.5,
+            sample_rate=2048000,
+            rtl_test_bin=str(no_rate_stub),
+        )
+        assert res_no_rate["status"] == "FAIL"
+        assert "sampling rate not confirmed" in res_no_rate["reason"]
+
+    def test_probe_unexpected_returncode_fails_and_sigint_exit_passes(self, tmp_path: Path) -> None:
+        sigint_default_stub = _write_exec_script(
+            tmp_path / "sigint_default_rtl_test.py",
+            """
+import signal, time
+signal.signal(signal.SIGINT, signal.SIG_DFL)
+print("Found 1 device(s):", flush=True)
+print("Using device 0: Generic RTL2832U OEM", flush=True)
+print("Found Rafael Micro R820T tuner", flush=True)
+print("Sampling at 2048000 S/s.", flush=True)
+print("real sample rate: 2048004 current PPM: 2 cumulative PPM: 2", flush=True)
+while True:
+    time.sleep(0.05)
+""",
+        )
+        res_sigint = run_rtl_test_probe(
+            duration_sec=0.5,
+            sample_rate=2048000,
+            rtl_test_bin=str(sigint_default_stub),
+        )
+        assert res_sigint["status"] == "PASS"
+        assert res_sigint["teardown_escalated"] is False
+        assert res_sigint["returncode"] == -int(signal.SIGINT)
+
+        bad_rc_stub = _write_exec_script(
+            tmp_path / "bad_rc_rtl_test.py",
+            """
+import signal, sys, time
+running = True
+def stop(*_):
+    global running
+    running = False
+signal.signal(signal.SIGINT, stop)
+print("Found 1 device(s):", flush=True)
+print("Using device 0: Generic RTL2832U OEM", flush=True)
+print("Found Rafael Micro R820T tuner", flush=True)
+print("Sampling at 2048000 S/s.", flush=True)
+while running:
+    time.sleep(0.02)
+print("real sample rate: 2048000 current PPM: 1 cumulative PPM: 1", flush=True)
+sys.exit(1)
+""",
+        )
+        res_bad_rc = run_rtl_test_probe(
+            duration_sec=0.5,
+            sample_rate=2048000,
+            rtl_test_bin=str(bad_rc_stub),
+        )
+        assert res_bad_rc["status"] == "FAIL"
+        assert res_bad_rc["teardown_escalated"] is False
+        assert res_bad_rc["returncode"] == 1
+        assert "unexpected code 1" in res_bad_rc["reason"]
+
 
 class TestCapture:
     def test_parsers_and_offline_commands(self) -> None:
@@ -2678,3 +2853,162 @@ class TestSoakPidTransitionAndDaemonPresenceRegression(unittest.TestCase):
             self.assertEqual(report_missing["dead_processes"], [])
             self.assertEqual(report_missing["absent_processes"], ["lte_watch.py"])
             self.assertEqual(evaluate_gate_3(out_missing)["status"], "FAIL")
+
+    def test_late_starting_daemon_fails_soak_and_gate3(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out_late_start"
+            seq = iter([
+                self._make_sample({"deck_server.py": [], "rf_collector.py": [101], "lte_watch.py": [102]}, 0),
+                self._make_sample({"deck_server.py": [], "rf_collector.py": [101], "lte_watch.py": [102]}, 1),
+                self._make_sample({"deck_server.py": [300], "rf_collector.py": [101], "lte_watch.py": [102]}, 2),
+            ])
+            report = run_soak(
+                samples_count=3,
+                interval_sec=600.0,
+                out_dir=out_dir,
+                sample_fn=lambda: next(seq),
+                oom_fn=lambda: {"accessible": True, "oom_events": []},
+                sleep_fn=lambda _s: None,
+            )
+            self.assertEqual(report["status"], "FAIL")
+            self.assertEqual(report["late_started_processes"], ["deck_server.py"])
+            self.assertEqual(report["dead_processes"], [])
+            self.assertEqual(report["absent_processes"], [])
+            self.assertIn("deck_server.py", report["reason"])
+
+            persisted = json.loads((out_dir / "latest_soak.json").read_text(encoding="utf-8"))
+            self.assertEqual(persisted["late_started_processes"], ["deck_server.py"])
+            self.assertEqual(persisted["absent_processes"], [])
+
+            g3 = evaluate_gate_3(out_dir)
+            self.assertEqual(g3["status"], "FAIL")
+
+    def test_transient_forked_child_passes_and_simultaneous_parent_replacement_counts_one_restart(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_child = Path(tmp) / "out_transient_child"
+            seq_child = iter([
+                self._make_sample({"deck_server.py": [10], "rf_collector.py": [20], "lte_watch.py": [30]}, 0),
+                self._make_sample({"deck_server.py": [10], "rf_collector.py": [20, 21], "lte_watch.py": [30]}, 1),
+                self._make_sample({"deck_server.py": [10], "rf_collector.py": [20], "lte_watch.py": [30]}, 2),
+            ])
+            report_child = run_soak(
+                samples_count=3,
+                interval_sec=600.0,
+                out_dir=out_child,
+                sample_fn=lambda: next(seq_child),
+                oom_fn=lambda: {"accessible": True, "oom_events": []},
+                sleep_fn=lambda _s: None,
+            )
+            self.assertEqual(report_child["status"], "PASS")
+            self.assertEqual(
+                report_child["production_restarts"],
+                {"deck_server.py": 0, "rf_collector.py": 0, "lte_watch.py": 0},
+            )
+            self.assertEqual(report_child["restarted_processes"], [])
+            self.assertEqual(report_child["dead_processes"], [])
+            self.assertEqual(report_child["absent_processes"], [])
+            self.assertEqual(report_child["late_started_processes"], [])
+            self.assertEqual(evaluate_gate_3(out_child)["status"], "PASS")
+
+            out_both = Path(tmp) / "out_child_and_parent_replace"
+            seq_both = iter([
+                self._make_sample({"deck_server.py": [10], "rf_collector.py": [20], "lte_watch.py": [30]}, 0),
+                self._make_sample({"deck_server.py": [10], "rf_collector.py": [20, 21], "lte_watch.py": [30]}, 1),
+                self._make_sample({"deck_server.py": [10], "rf_collector.py": [25], "lte_watch.py": [30]}, 2),
+            ])
+            report_both = run_soak(
+                samples_count=3,
+                interval_sec=600.0,
+                out_dir=out_both,
+                sample_fn=lambda: next(seq_both),
+                oom_fn=lambda: {"accessible": True, "oom_events": []},
+                sleep_fn=lambda _s: None,
+            )
+            self.assertEqual(report_both["status"], "FAIL")
+            self.assertEqual(
+                report_both["production_restarts"],
+                {"deck_server.py": 0, "rf_collector.py": 1, "lte_watch.py": 0},
+            )
+            self.assertEqual(report_both["restarted_processes"], ["rf_collector.py"])
+            self.assertEqual(report_both["dead_processes"], [])
+            self.assertEqual(evaluate_gate_3(out_both)["status"], "FAIL")
+
+    def test_sample_pipeline_rss_matches_183_char_wrapper_cmdline_and_partial_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_proc = Path(tmp) / "proc"
+            fake_proc.mkdir()
+            (fake_proc / "meminfo").write_text("MemAvailable: 2048000 kB\n", encoding="utf-8")
+
+            # Construct an exact 183-character wrapper command line where deck_server.py starts after index 120.
+            wrapper_args = [
+                "/usr/bin/env",
+                "PYTHONPATH=/data/local/ubuntu/opt/ghost-deck:/data/local/ubuntu/usr/local/lib/python3/dist-packages",
+                "/usr/bin/python3",
+                "-u",
+                "/data/local/ghost-deck/deck/deck_server.py",
+            ]
+            wrapper_cmdline = " ".join(wrapper_args)
+            wrapper_cmdline = wrapper_cmdline.replace(
+                "/data/local/ghost-deck/",
+                "/data/local/ghost-deck/" + "x" * (183 - len(wrapper_cmdline)),
+            )
+            self.assertEqual(len(wrapper_cmdline), 183)
+            self.assertNotIn("deck_server.py", wrapper_cmdline[:120])
+
+            proc_specs = [
+                (4010, wrapper_cmdline.replace(" ", "\0") + "\0", 40960),
+                (4011, "python3\0/opt/ghost-deck/deck/rf_collector.py\0", 20480),
+                (4012, "python3\0/opt/ghost-deck/deck/lte_watch.py\0", 10240),
+                (4013, "python3\0/opt/ghost-deck/deck/lab/rtl_sdr/capture.py\0", 15360),
+            ]
+            for pid, raw_cl, rss_kb in proc_specs:
+                pdir = fake_proc / str(pid)
+                pdir.mkdir()
+                (pdir / "cmdline").write_text(raw_cl, encoding="utf-8")
+                (pdir / "status").write_text(f"Name:\tpython3\nVmRSS:\t{rss_kb} kB\n", encoding="utf-8")
+
+            sample = usb_env_mod.sample_pipeline_rss(proc_root=fake_proc)
+            self.assertEqual(
+                sample["tracked_pids"],
+                {
+                    "deck_server.py": [4010],
+                    "rf_collector.py": [4011],
+                    "lte_watch.py": [4012],
+                },
+            )
+            proc_by_pid = {entry["pid"]: entry for entry in sample["processes"]}
+            self.assertEqual(len(proc_by_pid[4010]["cmdline"]), 120)
+            self.assertNotIn("deck_server.py", proc_by_pid[4010]["cmdline"])
+
+            extracted = soak_mod._extract_sample_tracked_pids(
+                sample,
+                ("deck_server.py", "rf_collector.py", "lte_watch.py"),
+            )
+            self.assertEqual(
+                extracted,
+                {
+                    "deck_server.py": {4010},
+                    "rf_collector.py": {4011},
+                    "lte_watch.py": {4012},
+                },
+            )
+
+            partial_sample = {
+                "tracked_pids": {"deck_server.py": [4010], "rf_collector.py": []},
+                "processes": [
+                    {"pid": 4011, "cmdline": "python3 /opt/ghost-deck/deck/rf_collector.py"},
+                    {"pid": 4012, "cmdline": "python3 /opt/ghost-deck/deck/lte_watch.py"},
+                ],
+            }
+            extracted_partial = soak_mod._extract_sample_tracked_pids(
+                partial_sample,
+                ("deck_server.py", "rf_collector.py", "lte_watch.py"),
+            )
+            self.assertEqual(
+                extracted_partial,
+                {
+                    "deck_server.py": {4010},
+                    "rf_collector.py": set(),
+                    "lte_watch.py": {4012},
+                },
+            )

@@ -124,7 +124,8 @@ class TestHudScopeHoverAndKeyboardStatic(unittest.TestCase):
         self.assertNotIn("#hudScopeC:focus-visible", self.html)
 
     def test_waterfall_hover_overlay_includes_watched_peaks(self):
-        self.assertIn("if(!p5.hovered)continue;", self.hud_body)
+        self.assertIn("if(!p5.focused)continue;", self.hud_body)
+        self.assertNotIn("if(!p5.hovered)continue;", self.hud_body)
         self.assertNotIn("if(!p5.hovered||p5.watched)continue;", self.hud_body)
 
 
@@ -653,7 +654,7 @@ class TestHudScopeHoverAndKeyboardBrowser(unittest.TestCase):
                                         if (fs === "#0b1120" && y === 10 && h === 15 && w === 84) {
                                             freqChips.push({ x: x, y: y, w: w, h: h });
                                         }
-                                        if (fs === "#e21b79" && y === 9 && h === 15) {
+                                        if (fs === "#e21b79" && y === 1 && h === 24) {
                                             lockPills.push({ x: x, y: y, w: w, h: h });
                                         }
                                         return origFillRect.apply(this, arguments);
@@ -718,7 +719,7 @@ class TestHudScopeHoverAndKeyboardBrowser(unittest.TestCase):
                             f"Expected >= 2 stacked [LOCK] lanes ({label}/{sub_key}), got {distinct_rows}",
                         )
                         cyan = cyans[0]
-                        # Cyan top edge must stay strictly below freq chip (y=10..25) and +N LOCK pill (y=9..24)
+                        # Cyan top edge must stay strictly below freq chip (y=10..25) and +N LOCK pill (y=1..25)
                         self.assertGreaterEqual(
                             cyan["t"],
                             26,
@@ -1056,12 +1057,15 @@ class TestHudScopeHoverAndKeyboardBrowser(unittest.TestCase):
                         { bssid: "aa:bb:cc:99:00:01", ssid: "LOCK_01", mhz: 2412, chan: 1, rssi: -25, first: nowSec - 60, last: nowSec },
                         { bssid: "aa:bb:cc:99:00:02", ssid: "LOCK_02", mhz: 2437, chan: 6, rssi: -35, first: nowSec - 60, last: nowSec },
                         { bssid: "aa:bb:cc:99:00:03", ssid: "LOCK_03", mhz: 2462, chan: 11, rssi: -45, first: nowSec - 60, last: nowSec },
-                        { bssid: "aa:bb:cc:99:00:04", ssid: "LOCK_04", mhz: 5180, chan: 36, rssi: -55, first: nowSec - 60, last: nowSec }
+                        { bssid: "aa:bb:cc:99:00:04", ssid: "LOCK_04", mhz: 5180, chan: 36, rssi: -55, first: nowSec - 60, last: nowSec },
+                        { bssid: "aa:bb:cc:99:00:05", ssid: "LOCK_05", mhz: 5745, chan: 149, rssi: -65, first: nowSec - 60, last: nowSec }
                     ];
                     var watch = {};
                     for (var i = 0; i < wifi.length; i++) watch["w:" + wifi[i].bssid] = 1;
                     window.WATCH = watch;
                     window.HUD_HOVER = null;
+                    window.HUD_PINNED_LOCK = null;
+                    window.HUD_OVERFLOW_CURSOR = -1;
                     window.HISTS = {};
                     window.M = {
                         ts: nowSec,
@@ -1078,77 +1082,234 @@ class TestHudScopeHoverAndKeyboardBrowser(unittest.TestCase):
                     var p = window.HUD_OVERFLOW_PILL;
                     var logW = window.HUD_SCOPE_PLOT.W;
                     var logH = window.HUD_SCOPE_PLOT.H;
-                    var cssX = r.left + ((p.x + p.w * 0.5) * (r.width / logW));
-                    var cssY = r.top + ((p.y + p.h * 0.5) * (r.height / logH));
+                    var scaleX = r.width / logW;
+                    var scaleY = r.height / logH;
+                    var cssX = r.left + ((p.x + p.w * 0.5) * scaleX);
+                    var cssY = r.top + ((p.y + p.h * 0.5) * scaleY);
+                    var aboveY = r.top + (p.y * scaleY) - 1;
+                    var belowY = r.top + ((p.y + p.h) * scaleY) + 2;
 
-                    // Pointer move over pill should set pointer cursor without clobbering hover
+                    // Pointer move over pill should set pointer cursor without clobbering hover/pin
                     sc.dispatchEvent(new MouseEvent("mousemove", { clientX: cssX, clientY: cssY, bubbles: true }));
                     var pillCursor = sc.style.cursor;
                     var hoverAfterMove = window.HUD_HOVER;
 
+                    // Expanded hit area: 3 CSS px left and 1 CSS px above visual pill still hit pill
+                    sc.dispatchEvent(new MouseEvent("mousemove", { clientX: r.left + (p.x * scaleX) - 3, clientY: aboveY, bubbles: true }));
+                    var expandedCursor = sc.style.cursor;
+
+                    // 5px below visual pill over empty canvas is outside pill hit area
+                    var belowPillCssY = r.top + ((p.y + p.h + 5) * scaleY);
+                    var emptyCanvasCssX = r.left + (18 * scaleX);
+
                     return {
-                        pill: { x: p.x, y: p.y, w: p.w, h: p.h, keys: p.keys.slice() },
+                        pill: { x: p.x, y: p.y, w: p.w, h: p.h, keys: p.keys.slice(), cycleKeys: p.cycleKeys.slice(), label: p.label },
                         cssX: cssX,
                         cssY: cssY,
+                        aboveY: aboveY,
+                        belowY: belowY,
+                        belowPillCssY: belowPillCssY,
+                        emptyCanvasCssX: emptyCanvasCssX,
                         pillCursor: pillCursor,
+                        expandedCursor: expandedCursor,
                         hoverAfterMove: hoverAfterMove
                     };
                 }"""
             )
-            self.assertEqual(setup["pill"]["y"], 9)
-            self.assertEqual(setup["pill"]["h"], 15)
+            self.assertEqual(setup["pill"]["y"], 1)
+            self.assertEqual(setup["pill"]["h"], 24)
             self.assertGreater(setup["pill"]["w"], 0)
-            self.assertGreaterEqual(len(setup["pill"]["keys"]), 2)
-            first_overflow = setup["pill"]["keys"][0]
-            self.assertIn(
-                first_overflow,
-                ("w:aa:bb:cc:99:00:02", "w:aa:bb:cc:99:00:03", "w:aa:bb:cc:99:00:04"),
+            self.assertEqual(setup["pill"]["label"], "+3 LOCK")
+            self.assertEqual(
+                setup["pill"]["cycleKeys"],
+                ["w:aa:bb:cc:99:00:03", "w:aa:bb:cc:99:00:04", "w:aa:bb:cc:99:00:05"],
             )
             self.assertEqual(setup["pillCursor"], "pointer")
+            self.assertEqual(setup["expandedCursor"], "pointer")
             self.assertIsNone(setup["hoverAfterMove"])
 
-            # First click on +N LOCK promotes first unboxed watched target
-            click1 = page.evaluate(
+            def click_pill_and_read():
+                return page.evaluate(
+                    """() => {
+                        var sc = document.getElementById("hudScopeC");
+                        var r = sc.getBoundingClientRect();
+                        var p = window.HUD_OVERFLOW_PILL;
+                        var logW = window.HUD_SCOPE_PLOT.W;
+                        var logH = window.HUD_SCOPE_PLOT.H;
+                        var cx = r.left + ((p.x + p.w * 0.5) * (r.width / logW));
+                        var cy = r.top + ((p.y + p.h * 0.5) * (r.height / logH));
+                        sc.dispatchEvent(new MouseEvent("click", { clientX: cx, clientY: cy, bubbles: true }));
+                        window.hudScopeLoop();
+                        var hi = [];
+                        var rows = document.querySelectorAll("#cb .row.hi");
+                        for (var i = 0; i < rows.length; i++) hi.push(rows[i].getAttribute("data-k"));
+                        return {
+                            pinned: window.HUD_PINNED_LOCK,
+                            hover: window.HUD_HOVER,
+                            hi: hi,
+                            nextKeys: window.HUD_OVERFLOW_PILL ? window.HUD_OVERFLOW_PILL.keys.slice() : null,
+                            pillLabel: window.HUD_OVERFLOW_PILL ? window.HUD_OVERFLOW_PILL.label : null,
+                            drawerDisplay: window.getComputedStyle(document.getElementById("drawer")).display
+                        };
+                    }"""
+                )
+
+            # Click 1 pins LOCK_03 (+3 LOCK · 1/3)
+            click1 = click_pill_and_read()
+            self.assertEqual(click1["pinned"], "w:aa:bb:cc:99:00:03")
+            self.assertIsNone(click1["hover"])
+            self.assertEqual(click1["hi"], ["w:aa:bb:cc:99:00:03"])
+            self.assertEqual(click1["pillLabel"], "+3 LOCK \u00b7 1/3")
+            self.assertEqual(click1["drawerDisplay"], "none")
+            self.assertIsNotNone(click1["nextKeys"])
+            self.assertNotIn("w:aa:bb:cc:99:00:03", click1["nextKeys"])
+
+            # Moving pointer 5px below the pill and dispatching mouseleave must preserve pinned lock & #cb .row.hi
+            after_move = page.evaluate(
                 """(pt) => {
                     var sc = document.getElementById("hudScopeC");
-                    sc.dispatchEvent(new MouseEvent("click", { clientX: pt.x, clientY: pt.y, bubbles: true }));
+                    var cb = document.getElementById("cb");
+                    sc.dispatchEvent(new MouseEvent("mousemove", { clientX: pt.emptyX, clientY: pt.belowY, bubbles: true }));
+                    var cursorBelow = sc.style.cursor;
+                    sc.dispatchEvent(new MouseEvent("mouseleave", { bubbles: true }));
+                    cb.dispatchEvent(new MouseEvent("mouseleave", { bubbles: true }));
                     window.hudScopeLoop();
                     var hi = [];
                     var rows = document.querySelectorAll("#cb .row.hi");
                     for (var i = 0; i < rows.length; i++) hi.push(rows[i].getAttribute("data-k"));
                     return {
+                        pinned: window.HUD_PINNED_LOCK,
                         hover: window.HUD_HOVER,
                         hi: hi,
-                        nextKeys: window.HUD_OVERFLOW_PILL ? window.HUD_OVERFLOW_PILL.keys.slice() : null,
-                        drawerDisplay: window.getComputedStyle(document.getElementById("drawer")).display
+                        cursorBelow: cursorBelow,
+                        pillLabel: window.HUD_OVERFLOW_PILL ? window.HUD_OVERFLOW_PILL.label : null
                     };
                 }""",
-                {"x": setup["cssX"], "y": setup["cssY"]},
+                {"emptyX": setup["emptyCanvasCssX"], "belowY": setup["belowPillCssY"]},
             )
-            self.assertEqual(click1["hover"], first_overflow)
-            self.assertEqual(click1["hi"], [first_overflow])
-            self.assertEqual(click1["drawerDisplay"], "none")
-            self.assertIsNotNone(click1["nextKeys"])
-            self.assertNotIn(first_overflow, click1["nextKeys"])
+            self.assertEqual(after_move["pinned"], "w:aa:bb:cc:99:00:03")
+            self.assertIsNone(after_move["hover"])
+            self.assertEqual(after_move["hi"], ["w:aa:bb:cc:99:00:03"])
+            self.assertEqual(after_move["cursorBelow"], "")
+            self.assertEqual(after_move["pillLabel"], "+3 LOCK \u00b7 1/3")
 
-            # Second click promotes a different previously unboxed watched target
-            click2 = page.evaluate(
+            # Click 2 -> LOCK_04 (+3 LOCK · 2/3)
+            click2 = click_pill_and_read()
+            self.assertEqual(click2["pinned"], "w:aa:bb:cc:99:00:04")
+            self.assertEqual(click2["hi"], ["w:aa:bb:cc:99:00:04"])
+            self.assertEqual(click2["pillLabel"], "+3 LOCK \u00b7 2/3")
+            self.assertEqual(click2["drawerDisplay"], "none")
+            self.assertIsNotNone(click2["nextKeys"])
+
+            # Near-miss tap 1 CSS px above visual pill -> LOCK_05 (+3 LOCK · 3/3) without opening #drawer
+            click_above = page.evaluate(
                 """(pt) => {
                     var sc = document.getElementById("hudScopeC");
-                    sc.dispatchEvent(new MouseEvent("click", { clientX: pt.x, clientY: pt.y, bubbles: true }));
+                    var r = sc.getBoundingClientRect();
+                    var p = window.HUD_OVERFLOW_PILL;
+                    var cx = r.left + ((p.x + p.w * 0.5) * (r.width / window.HUD_SCOPE_PLOT.W));
+                    sc.dispatchEvent(new MouseEvent("click", { clientX: cx, clientY: pt.y, bubbles: true }));
                     window.hudScopeLoop();
+                    var hi = [];
+                    var rows = document.querySelectorAll("#cb .row.hi");
+                    for (var i = 0; i < rows.length; i++) hi.push(rows[i].getAttribute("data-k"));
                     return {
+                        pinned: window.HUD_PINNED_LOCK,
                         hover: window.HUD_HOVER,
+                        hi: hi,
+                        pillLabel: window.HUD_OVERFLOW_PILL ? window.HUD_OVERFLOW_PILL.label : null,
                         drawerDisplay: window.getComputedStyle(document.getElementById("drawer")).display
                     };
                 }""",
-                {"x": setup["cssX"], "y": setup["cssY"]},
+                {"y": setup["aboveY"]},
             )
-            self.assertEqual(click2["hover"], click1["nextKeys"][0])
-            self.assertNotEqual(click2["hover"], click1["hover"])
-            self.assertEqual(click2["drawerDisplay"], "none")
+            self.assertEqual(click_above["pinned"], "w:aa:bb:cc:99:00:05")
+            self.assertEqual(click_above["hi"], ["w:aa:bb:cc:99:00:05"])
+            self.assertEqual(click_above["pillLabel"], "+3 LOCK \u00b7 3/3")
+            self.assertEqual(click_above["drawerDisplay"], "none")
 
-            # Dropping watched count to <= maxLbl clears HUD_OVERFLOW_PILL to null
+            # Near-miss tap 2 CSS px below visual pill -> wraps cleanly to LOCK_03 (+3 LOCK · 1/3)
+            click_below = page.evaluate(
+                """(pt) => {
+                    var sc = document.getElementById("hudScopeC");
+                    var r = sc.getBoundingClientRect();
+                    var p = window.HUD_OVERFLOW_PILL;
+                    var cx = r.left + ((p.x + p.w * 0.5) * (r.width / window.HUD_SCOPE_PLOT.W));
+                    sc.dispatchEvent(new MouseEvent("click", { clientX: cx, clientY: pt.y, bubbles: true }));
+                    window.hudScopeLoop();
+                    var hi = [];
+                    var rows = document.querySelectorAll("#cb .row.hi");
+                    for (var i = 0; i < rows.length; i++) hi.push(rows[i].getAttribute("data-k"));
+                    return {
+                        pinned: window.HUD_PINNED_LOCK,
+                        hover: window.HUD_HOVER,
+                        hi: hi,
+                        pillLabel: window.HUD_OVERFLOW_PILL ? window.HUD_OVERFLOW_PILL.label : null,
+                        drawerDisplay: window.getComputedStyle(document.getElementById("drawer")).display
+                    };
+                }""",
+                {"y": setup["belowY"]},
+            )
+            self.assertEqual(click_below["pinned"], "w:aa:bb:cc:99:00:03")
+            self.assertEqual(click_below["hi"], ["w:aa:bb:cc:99:00:03"])
+            self.assertEqual(click_below["pillLabel"], "+3 LOCK \u00b7 1/3")
+            self.assertEqual(click_below["drawerDisplay"], "none")
+
+            # Clicking empty canvas clears HUD_PINNED_LOCK and #cb .row.hi
+            after_empty_click = page.evaluate(
+                """(pt) => {
+                    var sc = document.getElementById("hudScopeC");
+                    sc.dispatchEvent(new MouseEvent("click", { clientX: pt.emptyX, clientY: pt.belowY, bubbles: true }));
+                    window.hudScopeLoop();
+                    return {
+                        pinned: window.HUD_PINNED_LOCK,
+                        hover: window.HUD_HOVER,
+                        hiCount: document.querySelectorAll("#cb .row.hi").length,
+                        pillLabel: window.HUD_OVERFLOW_PILL ? window.HUD_OVERFLOW_PILL.label : null
+                    };
+                }""",
+                {"emptyX": setup["emptyCanvasCssX"], "belowY": setup["belowPillCssY"]},
+            )
+            self.assertIsNone(after_empty_click["pinned"])
+            self.assertIsNone(after_empty_click["hover"])
+            self.assertEqual(after_empty_click["hiCount"], 0)
+            self.assertEqual(after_empty_click["pillLabel"], "+3 LOCK")
+
+            # Sleep mode (SCENE="sleep") multi-click cycling visits every overflow target
+            sleep_cycle = page.evaluate(
+                """() => {
+                    window.SCENE = "sleep";
+                    window.HUD_HOVER = null;
+                    window.HUD_PINNED_LOCK = null;
+                    window.HUD_OVERFLOW_CURSOR = -1;
+                    window.hudScopeLoop();
+                    var sc = document.getElementById("hudScopeC");
+                    var visited = [];
+                    for (var step = 0; step < 4; step++) {
+                        var r = sc.getBoundingClientRect();
+                        var p = window.HUD_OVERFLOW_PILL;
+                        var cx = r.left + ((p.x + p.w * 0.5) * (r.width / window.HUD_SCOPE_PLOT.W));
+                        var cy = r.top + ((p.y + p.h * 0.5) * (r.height / window.HUD_SCOPE_PLOT.H));
+                        sc.dispatchEvent(new MouseEvent("click", { clientX: cx, clientY: cy, bubbles: true }));
+                        window.hudScopeLoop();
+                        visited.push(window.HUD_PINNED_LOCK);
+                    }
+                    window.SCENE = "live";
+                    return visited;
+                }"""
+            )
+            self.assertEqual(
+                sleep_cycle,
+                [
+                    "w:aa:bb:cc:99:00:03",
+                    "w:aa:bb:cc:99:00:04",
+                    "w:aa:bb:cc:99:00:05",
+                    "w:aa:bb:cc:99:00:03",
+                ],
+            )
+
+            # Re-pin LOCK_03 then drop watched count to <= maxLbl: clears pill and prunes dropped pinned contact
+            click_pill_and_read()
             cleared = page.evaluate(
                 """() => {
                     var nowSec = Date.now() / 1000;
@@ -1166,15 +1327,714 @@ class TestHudScopeHoverAndKeyboardBrowser(unittest.TestCase):
                     window.hudScopeLoop();
                     return {
                         pill: window.HUD_OVERFLOW_PILL,
-                        hover: window.HUD_HOVER
+                        pinned: window.HUD_PINNED_LOCK,
+                        hover: window.HUD_HOVER,
+                        hiCount: document.querySelectorAll("#cb .row.hi").length
                     };
                 }"""
             )
             self.assertIsNone(cleared["pill"])
-            # Previously hovered LOCK_03/LOCK_04 vanished or LOCK_02 stayed; if it vanished it was pruned
-            if click2["hover"] not in ("w:aa:bb:cc:99:00:01", "w:aa:bb:cc:99:00:02"):
-                self.assertIsNone(cleared["hover"])
+            self.assertIsNone(cleared["pinned"])
+            self.assertIsNone(cleared["hover"])
+            self.assertEqual(cleared["hiCount"], 0)
             self.assertEqual(errors, [], f"Unexpected browser errors: {errors}")
+        finally:
+            ctx.close()
+
+    def test_overflow_lock_pill_desktop_1280x800_and_tablet_760x800_and_lifecycle(self):
+        for width in (1280, 760):
+            ctx, page, errors = self._open_hud_page(viewport={"width": width, "height": 800})
+            try:
+                setup = page.evaluate(
+                    """() => {
+                        var nowSec = Date.now() / 1000;
+                        window.VIEW = "hud";
+                        window.TM.on = false;
+                        window.TM.play = false;
+                        window.IS_CACHED = false;
+                        window.lastMsg = Date.now();
+                        var wifi = [
+                            { bssid: "aa:bb:cc:99:00:01", ssid: "LOCK_01", mhz: 2412, chan: 1, rssi: -25, first: nowSec - 60, last: nowSec },
+                            { bssid: "aa:bb:cc:99:00:02", ssid: "LOCK_02", mhz: 2437, chan: 6, rssi: -31, first: nowSec - 60, last: nowSec },
+                            { bssid: "aa:bb:cc:99:00:03", ssid: "LOCK_03", mhz: 2462, chan: 11, rssi: -37, first: nowSec - 60, last: nowSec },
+                            { bssid: "aa:bb:cc:99:00:04", ssid: "LOCK_04", mhz: 5180, chan: 36, rssi: -43, first: nowSec - 60, last: nowSec },
+                            { bssid: "aa:bb:cc:99:00:05", ssid: "LOCK_05", mhz: 5240, chan: 48, rssi: -49, first: nowSec - 60, last: nowSec },
+                            { bssid: "aa:bb:cc:99:00:06", ssid: "LOCK_06", mhz: 5500, chan: 100, rssi: -55, first: nowSec - 60, last: nowSec },
+                            { bssid: "aa:bb:cc:99:00:07", ssid: "LOCK_07", mhz: 5745, chan: 149, rssi: -61, first: nowSec - 60, last: nowSec },
+                            { bssid: "aa:bb:cc:99:00:08", ssid: "LOCK_08", mhz: 5785, chan: 157, rssi: -67, first: nowSec - 60, last: nowSec }
+                        ];
+                        var watch = {};
+                        for (var i = 0; i < wifi.length; i++) watch["w:" + wifi[i].bssid] = 1;
+                        window.WATCH = watch;
+                        window.HUD_HOVER = null;
+                        window.HUD_PINNED_LOCK = null;
+                        window.HUD_OVERFLOW_CURSOR = -1;
+                        window.HISTS = {};
+                        window.M = {
+                            ts: nowSec,
+                            state: { lte_cells: [] },
+                            watchdog: { alerts: [] },
+                            wifi: wifi,
+                            cells: []
+                        };
+                        window.render();
+                        window.hudScopeLoop();
+                        var p = window.HUD_OVERFLOW_PILL;
+                        return {
+                            cycleKeys: p ? p.cycleKeys.slice() : null,
+                            label: p ? p.label : null,
+                            pillX: p ? p.x : null
+                        };
+                    }"""
+                )
+                expected_cycle = (
+                    ["w:aa:bb:cc:99:00:07", "w:aa:bb:cc:99:00:08"]
+                    if width == 1280
+                    else [
+                        "w:aa:bb:cc:99:00:05",
+                        "w:aa:bb:cc:99:00:06",
+                        "w:aa:bb:cc:99:00:07",
+                        "w:aa:bb:cc:99:00:08",
+                    ]
+                )
+                expected_n = len(expected_cycle)
+                self.assertEqual(
+                    setup["cycleKeys"],
+                    expected_cycle,
+                    f"Unexpected cycleKeys at width={width}",
+                )
+                self.assertEqual(setup["label"], f"+{expected_n} LOCK")
+
+                def click_pill():
+                    return page.evaluate(
+                        """() => {
+                            var sc = document.getElementById("hudScopeC");
+                            var r = sc.getBoundingClientRect();
+                            var p = window.HUD_OVERFLOW_PILL;
+                            var logW = window.HUD_SCOPE_PLOT.W;
+                            var logH = window.HUD_SCOPE_PLOT.H;
+                            var cx = r.left + ((p.x + p.w * 0.5) * (r.width / logW));
+                            var cy = r.top + ((p.y + p.h * 0.5) * (r.height / logH));
+                            sc.dispatchEvent(new MouseEvent("click", { clientX: cx, clientY: cy, bubbles: true }));
+                            window.hudScopeLoop();
+                            var hi = [];
+                            var rows = document.querySelectorAll("#cb .row.hi");
+                            for (var i = 0; i < rows.length; i++) hi.push(rows[i].getAttribute("data-k"));
+                            return {
+                                pinned: window.HUD_PINNED_LOCK,
+                                hover: window.HUD_HOVER,
+                                hi: hi,
+                                label: window.HUD_OVERFLOW_PILL ? window.HUD_OVERFLOW_PILL.label : null,
+                                pillX: window.HUD_OVERFLOW_PILL ? window.HUD_OVERFLOW_PILL.x : null
+                            };
+                        }"""
+                    )
+
+                for idx, target_key in enumerate(expected_cycle):
+                    ck = click_pill()
+                    self.assertEqual(ck["pinned"], target_key)
+                    self.assertEqual(ck["hi"], [target_key])
+                    self.assertEqual(ck["label"], f"+{expected_n} LOCK \u00b7 {idx + 1}/{expected_n}")
+
+                wrap_ck = click_pill()
+                self.assertEqual(wrap_ck["pinned"], expected_cycle[0])
+                self.assertEqual(wrap_ck["label"], f"+{expected_n} LOCK \u00b7 1/{expected_n}")
+
+                if width == 1280:
+                    # 5px below pill mousemove + mouseleave keeps LOCK_07 pinned
+                    persisted = page.evaluate(
+                        """() => {
+                            var sc = document.getElementById("hudScopeC");
+                            var r = sc.getBoundingClientRect();
+                            var p = window.HUD_OVERFLOW_PILL;
+                            var logW = window.HUD_SCOPE_PLOT.W;
+                            var logH = window.HUD_SCOPE_PLOT.H;
+                            var mx = r.left + (18 * (r.width / logW));
+                            var my = r.top + ((p.y + p.h + 5) * (r.height / logH));
+                            sc.dispatchEvent(new MouseEvent("mousemove", { clientX: mx, clientY: my, bubbles: true }));
+                            sc.dispatchEvent(new MouseEvent("mouseleave", { bubbles: true }));
+                            window.hudScopeLoop();
+                            var hi = [];
+                            var rows = document.querySelectorAll("#cb .row.hi");
+                            for (var i = 0; i < rows.length; i++) hi.push(rows[i].getAttribute("data-k"));
+                            return { pinned: window.HUD_PINNED_LOCK, hover: window.HUD_HOVER, hi: hi };
+                        }"""
+                    )
+                    self.assertEqual(persisted["pinned"], "w:aa:bb:cc:99:00:07")
+                    self.assertIsNone(persisted["hover"])
+                    self.assertEqual(persisted["hi"], ["w:aa:bb:cc:99:00:07"])
+
+                    # Enter on #hudScopeC opens drawer for pinned target and clears pinned + hover cleanly
+                    page.evaluate('() => { document.getElementById("hudScopeC").focus(); }')
+                    page.keyboard.press("Enter")
+                    page.wait_for_timeout(120)
+                    after_enter = page.evaluate(
+                        """() => ({
+                            drawerDisplay: window.getComputedStyle(document.getElementById("drawer")).display,
+                            drawk: window.DRAWK,
+                            pinned: window.HUD_PINNED_LOCK,
+                            hover: window.HUD_HOVER,
+                            hiCount: document.querySelectorAll("#cb .row.hi").length
+                        })"""
+                    )
+                    self.assertEqual(after_enter["drawerDisplay"], "block")
+                    self.assertEqual(after_enter["drawk"], "w:aa:bb:cc:99:00:07")
+                    self.assertIsNone(after_enter["pinned"])
+                    self.assertIsNone(after_enter["hover"])
+                    self.assertEqual(after_enter["hiCount"], 0)
+                    page.keyboard.press("Escape")
+                    page.wait_for_timeout(60)
+
+                    # Re-pin LOCK_07, ArrowRight steps from LOCK_07 to LOCK_08 (next in X order) and clears pin
+                    click_pill()
+                    page.evaluate('() => { document.getElementById("hudScopeC").focus(); }')
+                    page.keyboard.press("ArrowRight")
+                    after_arrow = page.evaluate(
+                        """() => ({
+                            pinned: window.HUD_PINNED_LOCK,
+                            hover: window.HUD_HOVER
+                        })"""
+                    )
+                    self.assertIsNone(after_arrow["pinned"])
+                    self.assertEqual(after_arrow["hover"], "w:aa:bb:cc:99:00:08")
+
+                    # Re-pin LOCK_07 then Escape clears pin and #cb .row.hi
+                    click_pill()
+                    page.keyboard.press("Escape")
+                    after_esc = page.evaluate(
+                        """() => ({
+                            pinned: window.HUD_PINNED_LOCK,
+                            hover: window.HUD_HOVER,
+                            hiCount: document.querySelectorAll("#cb .row.hi").length
+                        })"""
+                    )
+                    self.assertIsNone(after_esc["pinned"])
+                    self.assertIsNone(after_esc["hover"])
+                    self.assertEqual(after_esc["hiCount"], 0)
+
+                    # Re-pin LOCK_07 then unwatch it: pruneHudHover clears pin
+                    click_pill()
+                    after_unwatch = page.evaluate(
+                        """() => {
+                            delete window.WATCH["w:aa:bb:cc:99:00:07"];
+                            window.updateHudScope(window.HUD_CONS);
+                            window.hudScopeLoop();
+                            return {
+                                pinned: window.HUD_PINNED_LOCK,
+                                hiCount: document.querySelectorAll("#cb .row.hi").length
+                            };
+                        }"""
+                    )
+                    self.assertIsNone(after_unwatch["pinned"])
+                    self.assertEqual(after_unwatch["hiCount"], 0)
+
+                    # Re-watch, re-pin, then switch view away from HUD: clears pin and pill
+                    after_tab = page.evaluate(
+                        """() => {
+                            window.WATCH["w:aa:bb:cc:99:00:07"] = 1;
+                            window.hudScopeLoop();
+                            var sc = document.getElementById("hudScopeC");
+                            var r = sc.getBoundingClientRect();
+                            var p = window.HUD_OVERFLOW_PILL;
+                            var cx = r.left + ((p.x + p.w * 0.5) * (r.width / window.HUD_SCOPE_PLOT.W));
+                            var cy = r.top + ((p.y + p.h * 0.5) * (r.height / window.HUD_SCOPE_PLOT.H));
+                            sc.dispatchEvent(new MouseEvent("click", { clientX: cx, clientY: cy, bubbles: true }));
+                            window.hudScopeLoop();
+                            var beforePin = window.HUD_PINNED_LOCK;
+                            window.setView("wifi");
+                            return {
+                                beforePin: beforePin,
+                                afterPin: window.HUD_PINNED_LOCK,
+                                afterHover: window.HUD_HOVER,
+                                afterPill: window.HUD_OVERFLOW_PILL,
+                                hiCount: document.querySelectorAll("#cb .row.hi").length
+                            };
+                        }"""
+                    )
+                    self.assertEqual(after_tab["beforePin"], "w:aa:bb:cc:99:00:07")
+                    self.assertIsNone(after_tab["afterPin"])
+                    self.assertIsNone(after_tab["afterHover"])
+                    self.assertIsNone(after_tab["afterPill"])
+                    self.assertEqual(after_tab["hiCount"], 0)
+
+                self.assertEqual(errors, [], f"Unexpected browser errors at width={width}: {errors}")
+            finally:
+                ctx.close()
+
+    def test_overflow_pill_callout_overlap_reaches_unboxed_stronger_watched_contact(self):
+        ctx, page, errors = self._open_hud_page(viewport={"width": 412, "height": 800})
+        try:
+            res = page.evaluate(
+                """() => {
+                    var nowSec = Date.now() / 1000;
+                    window.VIEW = "hud";
+                    window.TM.on = false;
+                    window.TM.play = false;
+                    window.IS_CACHED = false;
+                    window.lastMsg = Date.now();
+                    // Dense markers across lower lanes on a 360x220 plot block w2 (long tag) beside w1,
+                    // while weaker w3 (short tag) at 5745 MHz IS boxed and w4 hits maxLbl=2.
+                    var wifi = [
+                        { bssid: "aa:bb:cc:aa:00:01", ssid: "LONG_WATCH_ONE", mhz: 2412, chan: 1, rssi: -18, first: nowSec - 60, last: nowSec },
+                        { bssid: "aa:bb:cc:aa:00:02", ssid: "LONG_WATCH_TWO", mhz: 2437, chan: 6, rssi: -22, first: nowSec - 60, last: nowSec },
+                        { bssid: "aa:bb:cc:aa:00:03", ssid: "W3", mhz: 5745, chan: 149, rssi: -38, first: nowSec - 60, last: nowSec },
+                        { bssid: "aa:bb:cc:aa:00:04", ssid: "LONG_WATCH_FOUR", mhz: 5500, chan: 100, rssi: -45, first: nowSec - 60, last: nowSec },
+                        { bssid: "aa:bb:cc:dd:00:11", ssid: "M1", mhz: 2412, chan: 1, rssi: -45, first: nowSec - 60, last: nowSec },
+                        { bssid: "aa:bb:cc:dd:00:12", ssid: "M2", mhz: 2427, chan: 4, rssi: -45, first: nowSec - 60, last: nowSec },
+                        { bssid: "aa:bb:cc:dd:00:13", ssid: "M3", mhz: 2447, chan: 8, rssi: -45, first: nowSec - 60, last: nowSec },
+                        { bssid: "aa:bb:cc:dd:00:14", ssid: "M4", mhz: 2462, chan: 11, rssi: -45, first: nowSec - 60, last: nowSec },
+                        { bssid: "aa:bb:cc:dd:00:15", ssid: "M5", mhz: 5180, chan: 36, rssi: -45, first: nowSec - 60, last: nowSec },
+                        { bssid: "aa:bb:cc:dd:00:16", ssid: "M6", mhz: 5260, chan: 52, rssi: -45, first: nowSec - 60, last: nowSec },
+                        { bssid: "aa:bb:cc:dd:00:17", ssid: "M7", mhz: 5500, chan: 100, rssi: -45, first: nowSec - 60, last: nowSec },
+                        { bssid: "aa:bb:cc:dd:00:18", ssid: "M8", mhz: 5660, chan: 132, rssi: -45, first: nowSec - 60, last: nowSec },
+                        { bssid: "aa:bb:cc:dd:00:19", ssid: "M9", mhz: 2412, chan: 1, rssi: -68, first: nowSec - 60, last: nowSec },
+                        { bssid: "aa:bb:cc:dd:00:20", ssid: "M10", mhz: 2437, chan: 6, rssi: -68, first: nowSec - 60, last: nowSec },
+                        { bssid: "aa:bb:cc:dd:00:21", ssid: "M11", mhz: 5180, chan: 36, rssi: -68, first: nowSec - 60, last: nowSec },
+                        { bssid: "aa:bb:cc:dd:00:22", ssid: "M12", mhz: 5500, chan: 100, rssi: -68, first: nowSec - 60, last: nowSec }
+                    ];
+                    window.WATCH = {
+                        "w:aa:bb:cc:aa:00:01": 1,
+                        "w:aa:bb:cc:aa:00:02": 1,
+                        "w:aa:bb:cc:aa:00:03": 1,
+                        "w:aa:bb:cc:aa:00:04": 1
+                    };
+                    window.HUD_HOVER = null;
+                    window.HUD_PINNED_LOCK = null;
+                    window.HUD_OVERFLOW_CURSOR = -1;
+                    window.HISTS = {};
+                    window.M = {
+                        ts: nowSec,
+                        state: { lte_cells: [] },
+                        watchdog: { alerts: [] },
+                        wifi: wifi,
+                        cells: []
+                    };
+                    window.render();
+                    var sc = document.getElementById("hudScopeC");
+                    sc.style.width = "360px";
+                    sc.style.height = "220px";
+                    sc._logW = 360;
+                    sc._logH = 220;
+                    window.updateHudScopePlot(360, 220);
+                    window.hudScopeLoop();
+
+                    var initial = window.HUD_OVERFLOW_PILL ? {
+                        keys: window.HUD_OVERFLOW_PILL.keys.slice(),
+                        cycleKeys: window.HUD_OVERFLOW_PILL.cycleKeys.slice(),
+                        label: window.HUD_OVERFLOW_PILL.label
+                    } : null;
+
+                    function clickPill() {
+                        var r = sc.getBoundingClientRect();
+                        var p = window.HUD_OVERFLOW_PILL;
+                        var cx = r.left + ((p.x + p.w * 0.5) * (r.width / window.HUD_SCOPE_PLOT.W));
+                        var cy = r.top + ((p.y + p.h * 0.5) * (r.height / window.HUD_SCOPE_PLOT.H));
+                        sc.dispatchEvent(new MouseEvent("click", { clientX: cx, clientY: cy, bubbles: true }));
+                        window.hudScopeLoop();
+                        return {
+                            pinned: window.HUD_PINNED_LOCK,
+                            keys: window.HUD_OVERFLOW_PILL ? window.HUD_OVERFLOW_PILL.keys.slice() : null,
+                            cycleKeys: window.HUD_OVERFLOW_PILL ? window.HUD_OVERFLOW_PILL.cycleKeys.slice() : null,
+                            label: window.HUD_OVERFLOW_PILL ? window.HUD_OVERFLOW_PILL.label : null
+                        };
+                    }
+
+                    var c1 = clickPill();
+                    var c2 = clickPill();
+                    var c3 = clickPill();
+
+                    // Live telemetry addition while pinned (c3 pinned OVLP_W2)
+                    window.WATCH["w:aa:bb:cc:aa:00:05"] = 1;
+                    window.M.wifi.push({ bssid: "aa:bb:cc:aa:00:05", ssid: "OVLP_W5", mhz: 5240, chan: 48, rssi: -62, first: nowSec - 60, last: nowSec });
+                    window.render();
+                    sc.style.width = "360px";
+                    sc.style.height = "220px";
+                    sc._logW = 360;
+                    sc._logH = 220;
+                    window.updateHudScopePlot(360, 220);
+                    window.hudScopeLoop();
+                    var afterAdd = {
+                        pinned: window.HUD_PINNED_LOCK,
+                        cycleKeys: window.HUD_OVERFLOW_PILL ? window.HUD_OVERFLOW_PILL.cycleKeys.slice() : null,
+                        label: window.HUD_OVERFLOW_PILL ? window.HUD_OVERFLOW_PILL.label : null
+                    };
+
+                    // Live telemetry removal of OVLP_W4 while pinned
+                    window.M.wifi = window.M.wifi.filter(function(a) { return a.bssid !== "aa:bb:cc:aa:00:04"; });
+                    window.render();
+                    sc.style.width = "360px";
+                    sc.style.height = "220px";
+                    sc._logW = 360;
+                    sc._logH = 220;
+                    window.updateHudScopePlot(360, 220);
+                    window.hudScopeLoop();
+                    var afterRemove = {
+                        pinned: window.HUD_PINNED_LOCK,
+                        cycleKeys: window.HUD_OVERFLOW_PILL ? window.HUD_OVERFLOW_PILL.cycleKeys.slice() : null,
+                        label: window.HUD_OVERFLOW_PILL ? window.HUD_OVERFLOW_PILL.label : null
+                    };
+
+                    return {
+                        initial: initial,
+                        c1: c1,
+                        c2: c2,
+                        c3: c3,
+                        afterAdd: afterAdd,
+                        afterRemove: afterRemove
+                    };
+                }"""
+            )
+            self.assertEqual(errors, [], f"Unexpected browser errors: {errors}")
+            self.assertIsNotNone(res["initial"])
+            # w2 (unboxed due to overlap with w1) and w4 (unboxed due to maxLbl) must be the overflow cycle targets;
+            # w3 (already boxed) must NOT be in cycleKeys.
+            self.assertEqual(res["initial"]["keys"], ["w:aa:bb:cc:aa:00:02", "w:aa:bb:cc:aa:00:04"])
+            self.assertEqual(res["initial"]["cycleKeys"], ["w:aa:bb:cc:aa:00:02", "w:aa:bb:cc:aa:00:04"])
+            self.assertEqual(res["initial"]["label"], "+2 LOCK")
+
+            self.assertEqual(res["c1"]["pinned"], "w:aa:bb:cc:aa:00:02")
+            self.assertEqual(res["c1"]["cycleKeys"], ["w:aa:bb:cc:aa:00:02", "w:aa:bb:cc:aa:00:04"])
+            self.assertEqual(res["c1"]["label"], "+2 LOCK \u00b7 1/2")
+
+            self.assertEqual(res["c2"]["pinned"], "w:aa:bb:cc:aa:00:04")
+            self.assertEqual(res["c2"]["cycleKeys"], ["w:aa:bb:cc:aa:00:02", "w:aa:bb:cc:aa:00:04"])
+            self.assertEqual(res["c2"]["label"], "+2 LOCK \u00b7 2/2")
+
+            self.assertEqual(res["c3"]["pinned"], "w:aa:bb:cc:aa:00:02")
+            self.assertEqual(res["c3"]["label"], "+2 LOCK \u00b7 1/2")
+
+            # Live telemetry addition includes w5; live removal drops w4 while keeping w2 pinned
+            self.assertEqual(res["afterAdd"]["pinned"], "w:aa:bb:cc:aa:00:02")
+            self.assertEqual(
+                res["afterAdd"]["cycleKeys"],
+                ["w:aa:bb:cc:aa:00:02", "w:aa:bb:cc:aa:00:04", "w:aa:bb:cc:aa:00:05"],
+            )
+            self.assertEqual(res["afterAdd"]["label"], "+3 LOCK \u00b7 1/3")
+
+            self.assertEqual(res["afterRemove"]["pinned"], "w:aa:bb:cc:aa:00:02")
+            self.assertEqual(
+                res["afterRemove"]["cycleKeys"],
+                ["w:aa:bb:cc:aa:00:02", "w:aa:bb:cc:aa:00:05"],
+            )
+            self.assertEqual(res["afterRemove"]["label"], "+2 LOCK \u00b7 1/2")
+        finally:
+            ctx.close()
+
+    def test_overflow_pill_hover_clears_stale_unwatched_hover_before_click(self):
+        ctx, page, errors = self._open_hud_page(viewport={"width": 412, "height": 800})
+        try:
+            res = page.evaluate(
+                """() => {
+                    var nowSec = Date.now() / 1000;
+                    window.VIEW = "hud";
+                    window.TM.on = false;
+                    window.TM.play = false;
+                    window.IS_CACHED = false;
+                    window.lastMsg = Date.now();
+                    var wifi = [
+                        { bssid: "aa:bb:cc:bb:00:01", ssid: "HOV_W1", mhz: 2412, chan: 1, rssi: -25, first: nowSec - 60, last: nowSec },
+                        { bssid: "aa:bb:cc:bb:00:02", ssid: "HOV_W2", mhz: 2437, chan: 6, rssi: -35, first: nowSec - 60, last: nowSec },
+                        { bssid: "aa:bb:cc:bb:00:03", ssid: "HOV_W3", mhz: 5180, chan: 36, rssi: -45, first: nowSec - 60, last: nowSec },
+                        { bssid: "aa:bb:cc:bb:00:04", ssid: "HOV_W4", mhz: 5745, chan: 149, rssi: -55, first: nowSec - 60, last: nowSec },
+                        { bssid: "aa:bb:cc:bb:00:99", ssid: "UNWATCHED_U1", mhz: 2462, chan: 11, rssi: -60, first: nowSec - 60, last: nowSec }
+                    ];
+                    window.WATCH = {
+                        "w:aa:bb:cc:bb:00:01": 1,
+                        "w:aa:bb:cc:bb:00:02": 1,
+                        "w:aa:bb:cc:bb:00:03": 1,
+                        "w:aa:bb:cc:bb:00:04": 1
+                    };
+                    window.HUD_HOVER = null;
+                    window.HUD_PINNED_LOCK = null;
+                    window.HUD_OVERFLOW_CURSOR = -1;
+                    window.HISTS = {};
+                    window.M = {
+                        ts: nowSec,
+                        state: { lte_cells: [] },
+                        watchdog: { alerts: [] },
+                        wifi: wifi,
+                        cells: []
+                    };
+                    window.render();
+                    window.hudScopeLoop();
+
+                    var sc = document.getElementById("hudScopeC");
+                    var r = sc.getBoundingClientRect();
+                    var scaleX = r.width / window.HUD_SCOPE_PLOT.W;
+                    var scaleY = r.height / window.HUD_SCOPE_PLOT.H;
+
+                    // 1. Move pointer over unwatched peak U1 -> sets HUD_HOVER and steals a callout slot
+                    var uPeak = null;
+                    for (var i = 0; i < window.HUD_PEAKS.length; i++) {
+                        if (window.HUD_PEAKS[i].c.skey === "w:aa:bb:cc:bb:00:99") { uPeak = window.HUD_PEAKS[i]; break; }
+                    }
+                    sc.dispatchEvent(new MouseEvent("mousemove", {
+                        clientX: r.left + uPeak.x * scaleX,
+                        clientY: r.top + (window.HUD_SCOPE_PLOT.SH * 0.5) * scaleY,
+                        bubbles: true
+                    }));
+                    window.hudScopeLoop();
+                    var whileHoveredU1 = {
+                        hover: window.HUD_HOVER,
+                        pillLabel: window.HUD_OVERFLOW_PILL ? window.HUD_OVERFLOW_PILL.label : null,
+                        cycleKeys: window.HUD_OVERFLOW_PILL ? window.HUD_OVERFLOW_PILL.cycleKeys.slice() : null
+                    };
+
+                    // 2. Move pointer directly onto +N LOCK pill -> must clear HUD_HOVER immediately
+                    var p = window.HUD_OVERFLOW_PILL;
+                    var pillCssX = r.left + ((p.x + p.w * 0.5) * scaleX);
+                    var pillCssY = r.top + ((p.y + p.h * 0.5) * scaleY);
+                    sc.dispatchEvent(new MouseEvent("mousemove", { clientX: pillCssX, clientY: pillCssY, bubbles: true }));
+                    window.hudScopeLoop();
+                    var afterPillHover = {
+                        hover: window.HUD_HOVER,
+                        cursor: sc.style.cursor,
+                        hiCount: document.querySelectorAll("#cb .row.hi").length,
+                        pillLabel: window.HUD_OVERFLOW_PILL ? window.HUD_OVERFLOW_PILL.label : null,
+                        cycleKeys: window.HUD_OVERFLOW_PILL ? window.HUD_OVERFLOW_PILL.cycleKeys.slice() : null
+                    };
+
+                    // 3. Click 1 and Click 2 on pill -> must pin W3 (1/2) then W4 (2/2) without skipping W3
+                    function clickPill() {
+                        var p2 = window.HUD_OVERFLOW_PILL;
+                        var cx = r.left + ((p2.x + p2.w * 0.5) * scaleX);
+                        var cy = r.top + ((p2.y + p2.h * 0.5) * scaleY);
+                        sc.dispatchEvent(new MouseEvent("click", { clientX: cx, clientY: cy, bubbles: true }));
+                        window.hudScopeLoop();
+                        return {
+                            pinned: window.HUD_PINNED_LOCK,
+                            hover: window.HUD_HOVER,
+                            pillLabel: window.HUD_OVERFLOW_PILL ? window.HUD_OVERFLOW_PILL.label : null
+                        };
+                    }
+                    var click1 = clickPill();
+                    var click2 = clickPill();
+
+                    // 4. Re-hovering the pill while W4 is pinned must NOT disturb HUD_PINNED_LOCK
+                    var p3 = window.HUD_OVERFLOW_PILL;
+                    sc.dispatchEvent(new MouseEvent("mousemove", {
+                        clientX: r.left + ((p3.x + p3.w * 0.5) * scaleX),
+                        clientY: r.top + ((p3.y + p3.h * 0.5) * scaleY),
+                        bubbles: true
+                    }));
+                    window.hudScopeLoop();
+                    var hoverPillWhilePinned = {
+                        pinned: window.HUD_PINNED_LOCK,
+                        hover: window.HUD_HOVER,
+                        pillLabel: window.HUD_OVERFLOW_PILL ? window.HUD_OVERFLOW_PILL.label : null
+                    };
+
+                    return {
+                        whileHoveredU1: whileHoveredU1,
+                        afterPillHover: afterPillHover,
+                        click1: click1,
+                        click2: click2,
+                        hoverPillWhilePinned: hoverPillWhilePinned
+                    };
+                }"""
+            )
+            self.assertEqual(errors, [], f"Unexpected browser errors: {errors}")
+            self.assertEqual(res["whileHoveredU1"]["hover"], "w:aa:bb:cc:bb:00:99")
+            self.assertEqual(res["whileHoveredU1"]["pillLabel"], "+3 LOCK")
+
+            self.assertIsNone(res["afterPillHover"]["hover"])
+            self.assertEqual(res["afterPillHover"]["cursor"], "pointer")
+            self.assertEqual(res["afterPillHover"]["hiCount"], 0)
+            self.assertEqual(res["afterPillHover"]["pillLabel"], "+2 LOCK")
+            self.assertEqual(
+                res["afterPillHover"]["cycleKeys"],
+                ["w:aa:bb:cc:bb:00:03", "w:aa:bb:cc:bb:00:04"],
+            )
+
+            self.assertEqual(res["click1"]["pinned"], "w:aa:bb:cc:bb:00:03")
+            self.assertEqual(res["click1"]["pillLabel"], "+2 LOCK \u00b7 1/2")
+            self.assertEqual(res["click2"]["pinned"], "w:aa:bb:cc:bb:00:04")
+            self.assertEqual(res["click2"]["pillLabel"], "+2 LOCK \u00b7 2/2")
+
+            self.assertEqual(res["hoverPillWhilePinned"]["pinned"], "w:aa:bb:cc:bb:00:04")
+            self.assertIsNone(res["hoverPillWhilePinned"]["hover"])
+            self.assertEqual(res["hoverPillWhilePinned"]["pillLabel"], "+2 LOCK \u00b7 2/2")
+        finally:
+            ctx.close()
+
+    def test_pinned_lock_renders_waterfall_highlight_band_and_dashed_cursor(self):
+        ctx, page, errors = self._open_hud_page(viewport={"width": 412, "height": 800})
+        try:
+            res = page.evaluate(
+                """() => {
+                    var origDateNow = Date.now;
+                    var simNow = 1766000000000;
+                    Date.now = function() { return simNow; };
+                    var sc = document.getElementById("hudScopeC");
+                    var sctx = sc.getContext("2d");
+                    var orig = {
+                        fillRect: sctx.fillRect,
+                        stroke: sctx.stroke,
+                        beginPath: sctx.beginPath,
+                        moveTo: sctx.moveTo,
+                        lineTo: sctx.lineTo,
+                        setLineDash: sctx.setLineDash
+                    };
+
+                    try {
+                        window.VIEW = "hud";
+                        window.TM.on = false;
+                        window.TM.play = false;
+                        window.IS_CACHED = false;
+                        window.lastMsg = simNow;
+                        var wifi = [
+                            { bssid: "aa:bb:cc:cc:00:01", ssid: "PIN_W1", mhz: 2412, chan: 1, rssi: -25, first: simNow / 1000 - 60, last: simNow / 1000 },
+                            { bssid: "aa:bb:cc:cc:00:02", ssid: "PIN_W2", mhz: 2462, chan: 11, rssi: -35, first: simNow / 1000 - 60, last: simNow / 1000 },
+                            { bssid: "aa:bb:cc:cc:00:03", ssid: "PIN_W3", mhz: 5180, chan: 36, rssi: -45, first: simNow / 1000 - 60, last: simNow / 1000 }
+                        ];
+                        window.WATCH = {
+                            "w:aa:bb:cc:cc:00:01": 1,
+                            "w:aa:bb:cc:cc:00:02": 1,
+                            "w:aa:bb:cc:cc:00:03": 1
+                        };
+                        window.HUD_HOVER = null;
+                        window.HUD_PINNED_LOCK = null;
+                        window.HUD_OVERFLOW_CURSOR = -1;
+                        window.HISTS = {};
+                        window.M = {
+                            ts: simNow / 1000,
+                            state: { lte_cells: [] },
+                            watchdog: { alerts: [] },
+                            wifi: wifi,
+                            cells: []
+                        };
+                        window.render();
+                        window.hudScopeLoop();
+
+                        // Paint persistent watched rails into HUD_WF
+                        var wfLogH = window.HUD_WF._logH || window.HUD_WF.height;
+                        var wfStepMs = Math.ceil(10000 / wfLogH);
+                        window.HUD_WF_TS = simNow;
+                        for (var k = 0; k < 4; k++) {
+                            simNow += wfStepMs;
+                            window.lastMsg = simNow;
+                            window.hudScopeLoop();
+                        }
+
+                        var targetPeak = null;
+                        for (var i = 0; i < window.HUD_PEAKS.length; i++) {
+                            if (window.HUD_PEAKS[i].c.skey === "w:aa:bb:cc:cc:00:03") {
+                                targetPeak = window.HUD_PEAKS[i];
+                                break;
+                            }
+                        }
+
+                        function tracePinnedState(pinKey) {
+                            var wfBands = [];
+                            var wfCrosshairs = [];
+                            var curPath = [];
+                            var curDash = [];
+
+                            window.HUD_HOVER = null;
+                            window.HUD_PINNED_LOCK = pinKey;
+
+                            sctx.fillRect = function(x, y, w, h) {
+                                var fs = String(this.fillStyle).toLowerCase().replace(/\\s+/g, "");
+                                if (fs === "rgba(45,204,211,0.18)" && y >= window.HUD_SCOPE_PLOT.SH) {
+                                    wfBands.push({ x: x, y: y, w: w, h: h });
+                                }
+                                return orig.fillRect.apply(this, arguments);
+                            };
+                            sctx.beginPath = function() {
+                                curPath = [];
+                                return orig.beginPath.apply(this, arguments);
+                            };
+                            sctx.moveTo = function(x, y) {
+                                curPath.push([x, y]);
+                                return orig.moveTo.apply(this, arguments);
+                            };
+                            sctx.lineTo = function(x, y) {
+                                curPath.push([x, y]);
+                                return orig.lineTo.apply(this, arguments);
+                            };
+                            sctx.setLineDash = function(d) {
+                                curDash = Array.prototype.slice.call(d || []);
+                                return orig.setLineDash.apply(this, arguments);
+                            };
+                            sctx.stroke = function() {
+                                var st = String(this.strokeStyle).toLowerCase();
+                                if (
+                                    st === "#2dccd3" &&
+                                    curPath.length === 2 &&
+                                    curPath[0][1] >= window.HUD_SCOPE_PLOT.SH &&
+                                    curPath[1][1] >= window.HUD_SCOPE_PLOT.H - 1
+                                ) {
+                                    wfCrosshairs.push({
+                                        x: curPath[0][0],
+                                        y0: curPath[0][1],
+                                        y1: curPath[1][1],
+                                        dash: curDash.slice()
+                                    });
+                                }
+                                return orig.stroke.apply(this, arguments);
+                            };
+
+                            try {
+                                window.hudScopeLoop();
+                            } finally {
+                                sctx.fillRect = orig.fillRect;
+                                sctx.stroke = orig.stroke;
+                                sctx.beginPath = orig.beginPath;
+                                sctx.moveTo = orig.moveTo;
+                                sctx.lineTo = orig.lineTo;
+                                sctx.setLineDash = orig.setLineDash;
+                            }
+
+                            var sdpr = (typeof sc._dpr === "number" && sc._dpr > 0) ? sc._dpr : 1;
+                            var probeX = Math.round(targetPeak.x * sdpr);
+                            var probeY = Math.round((window.HUD_SCOPE_PLOT.SH + 2 + Math.floor(wfLogH / 2)) * sdpr);
+                            var wfPx = sctx.getImageData(probeX, probeY, 1, 1).data;
+
+                            var wfDpr = (typeof window.HUD_WF._dpr === "number" && window.HUD_WF._dpr > 0) ? window.HUD_WF._dpr : 1;
+                            var wctx = window.HUD_WF.getContext("2d");
+                            var bufCenterPx = wctx.getImageData(Math.round(targetPeak.x * wfDpr), 0, 1, 1).data;
+
+                            return {
+                                wfBands: wfBands,
+                                wfCrosshairs: wfCrosshairs,
+                                mainWfPx: [wfPx[0], wfPx[1], wfPx[2]],
+                                bufCenterPx: [bufCenterPx[0], bufCenterPx[1], bufCenterPx[2]]
+                            };
+                        }
+
+                        var unpinned = tracePinnedState(null);
+                        var pinned = tracePinnedState("w:aa:bb:cc:cc:00:03");
+                        var cleared = tracePinnedState(null);
+
+                        return {
+                            unpinned: unpinned,
+                            pinned: pinned,
+                            cleared: cleared
+                        };
+                    } finally {
+                        Date.now = origDateNow;
+                    }
+                }"""
+            )
+            self.assertEqual(errors, [], f"Unexpected browser errors: {errors}")
+
+            self.assertEqual(len(res["unpinned"]["wfBands"]), 0)
+            self.assertEqual(len(res["unpinned"]["wfCrosshairs"]), 0)
+            self.assertEqual(res["unpinned"]["mainWfPx"], [0, 0, 0])
+
+            # Pinned lock with HUD_HOVER===null paints cyan highlight band and dashed cursor on waterfall
+            self.assertEqual(len(res["pinned"]["wfBands"]), 1)
+            self.assertEqual(len(res["pinned"]["wfCrosshairs"]), 1)
+            self.assertEqual(res["pinned"]["wfCrosshairs"][0]["dash"], [5, 3])
+            self.assertGreater(res["pinned"]["mainWfPx"][1], 30)
+            self.assertGreater(res["pinned"]["mainWfPx"][2], 30)
+            # Persistent HUD_WF buffer center gap remains pure black
+            self.assertEqual(res["pinned"]["bufCenterPx"], [0, 0, 0])
+
+            # Unpinning restores clean waterfall state
+            self.assertEqual(len(res["cleared"]["wfBands"]), 0)
+            self.assertEqual(len(res["cleared"]["wfCrosshairs"]), 0)
+            self.assertEqual(res["cleared"]["mainWfPx"], [0, 0, 0])
         finally:
             ctx.close()
 

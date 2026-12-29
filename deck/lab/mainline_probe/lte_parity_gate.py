@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import glob
 import json
+import math
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
@@ -84,7 +85,21 @@ def _has_real_value(mapping: Mapping[str, Any], key: str) -> bool:
         return False
     if isinstance(val, bool):
         return val
+    if isinstance(val, float) and not math.isfinite(val):
+        return False
+    if isinstance(val, (Mapping, list, tuple, set)) and len(val) == 0:
+        return False
     return True
+
+
+def _diag_value_satisfied(val: Any) -> bool:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, int):
+        return val > 0
+    if isinstance(val, float):
+        return math.isfinite(val) and val > 0
+    return False
 
 
 def evaluate_lte_parity(
@@ -156,21 +171,16 @@ def evaluate_lte_parity(
     diag_present_codes: List[str] = []
     missing_diag_codes: List[str] = []
 
-    for code in REQUIRED_DIAG_LOG_CODES:
-        satisfied = False
-        if isinstance(raw_diag, Mapping):
-            val = raw_diag.get(code)
-            if val is None:
-                val = raw_diag.get(code.lower())
-            if isinstance(val, bool):
-                satisfied = val
-            elif isinstance(val, (int, float)):
-                satisfied = val > 0
-        elif isinstance(raw_diag, (list, tuple, set)):
-            normalized = {str(x).upper() for x in raw_diag}
-            satisfied = code.upper() in normalized
+    satisfied_diag_keys: set[str] = set()
+    if isinstance(raw_diag, Mapping):
+        for k, val in raw_diag.items():
+            if _diag_value_satisfied(val):
+                satisfied_diag_keys.add(str(k).strip().upper())
+    elif isinstance(raw_diag, (list, tuple, set)):
+        satisfied_diag_keys = {str(x).strip().upper() for x in raw_diag}
 
-        if satisfied:
+    for code in REQUIRED_DIAG_LOG_CODES:
+        if code.upper() in satisfied_diag_keys:
             diag_present_codes.append(code)
         else:
             missing_diag_codes.append(code)

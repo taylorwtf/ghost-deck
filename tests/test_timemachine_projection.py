@@ -1277,6 +1277,215 @@ function renderActiveView() {{ if (VIEW === "hud" && DIRTY.hud) {{ DIRTY.hud = f
         self.assertEqual(res["liveAlrRules"], ["FRESH_PAST", "FUTURE_LEAK", "OLD_PAST"])
         self.assertEqual(res["liveOcc"], {"b24": "11", "bSub5": "3", "b5": "7", "pres": "42"})
 
+    def test_tm_phy_at_staleness_cutoff_and_hud_outage(self):
+        html = _read_index_html()
+        phy_src = _extract_js_block(html, "var TM_PHY_MAX_AGE_S=", "var _renderCons=null")
+        # Chrome 56 ES5 syntax compliance (matching test_hud_sparkline_scaling_and_tm.py)
+        forbidden = [
+            (r"\bconst\b", "const"),
+            (r"\blet\b", "let"),
+            (r"=>", "arrow function"),
+            (r"`", "template literal"),
+            (r"\?\.", "optional chaining"),
+            (r"\?\?", "nullish coalescing"),
+            (r"\bNumber\.isFinite\b", "Number.isFinite"),
+            (r"\.startsWith\b", "String.prototype.startsWith"),
+            (r"\.\.\.", "spread/rest operator"),
+        ]
+        for pat, label in forbidden:
+            self.assertIsNone(
+                re.search(pat, phy_src),
+                f"ES5 violation ({label}) found in tmPhyAt",
+            )
+        acorn_bin = shutil.which("acorn")
+        if acorn_bin:
+            proc = subprocess.run(
+                [acorn_bin, "--ecma5", "--silent"],
+                input=phy_src,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(
+                proc.returncode,
+                0,
+                f"acorn --ecma5 failed on tmPhyAt: {proc.stderr}",
+            )
+
+        ago_block = _extract_js_block(html, "function fmtDur(", "var TSChart=(function(){")
+        norm_block = _extract_js_block(html, "function bandOf(", "var TM_HISTS=null;")
+        tm_block = _extract_js_block(html, "var TM_HISTS=null;", "var _HUD_SVG_NS=")
+        is_valid_sig_block = _extract_js_block(html, "function isValidSig(", "function createCbRow(")
+        hud_block = _extract_js_block(html, "function updateCbRow(", "function shortSt(")
+        occ_block = _extract_js_block(html, "var _hudOccSlots=null;", "var cbEl=$(\"cb\");")
+        script = f"""
+var FIXED_NOW_MS = 1766000000000;
+Date.now = function() {{ return FIXED_NOW_MS; }};
+var NOW = FIXED_NOW_MS;
+var t0 = 0, VIEW = "hud", IS_CACHED = false, CACHE_TS = 0, lastMsg = FIXED_NOW_MS;
+var HISTS = {{}}, HISTS_REV = 0, HIST = null, hist = [], seen = {{}}, INS = null, WATCH = {{}};
+var OCC = {{}}, PRES = 0, HUD_HOVER = null;
+var window = {{ ACKS: {{}} }};
+function makeNode(tag) {{
+  var n = {{
+    tagName: tag, nodeType: 1, className: "", style: {{}}, attrs: {{}}, children: [], parentNode: null,
+    nodeValue: "", textContent: "",
+    classList: {{
+      add: function() {{}},
+      remove: function() {{}},
+      contains: function() {{ return false; }}
+    }},
+    setAttribute: function(k, v) {{ n.attrs[k] = String(v); }},
+    removeAttribute: function(k) {{ delete n.attrs[k]; }},
+    appendChild: function(ch) {{ ch.parentNode = n; n.children.push(ch); return ch; }},
+    removeChild: function(ch) {{ var i = n.children.indexOf(ch); if (i >= 0) n.children.splice(i, 1); ch.parentNode = null; return ch; }},
+    insertBefore: function(ch) {{ return n.appendChild(ch); }}
+  }};
+  Object.defineProperty(n, "firstChild", {{ get: function() {{ return n.children[0] || null; }} }});
+  Object.defineProperty(n, "nextSibling", {{ get: function() {{ return null; }} }});
+  return n;
+}}
+var document = {{
+  hidden: false,
+  createElement: function(t) {{ return makeNode(t); }},
+  createTextNode: function(txt) {{ var t = makeNode("#text"); t.nodeType = 3; t.nodeValue = String(txt); return t; }}
+}};
+var domNodes = {{}};
+function $(id) {{
+  if (!domNodes[id]) {{ domNodes[id] = makeNode("div"); domNodes[id].id = id; }}
+  return domNodes[id];
+}}
+var _cbPool = {{}}, _cbQuiet = null, _cbInit = false;
+var _alrPool = {{}}, _alrQuiet = null, _alrInit = false;
+function createCbRow() {{ return {{ el: makeNode("div") }}; }}
+function midMac(s) {{ return String(s || ""); }}
+function updateSparkNode() {{}}
+function trendBadge() {{ return null; }}
+function shortSt(x) {{ return String(x || "-"); }}
+function updateHudRibbon() {{}}
+function alertSound() {{}}
+function renderFoot() {{}}
+function spark() {{}}
+function timeline() {{}}
+function updateHudScope() {{}}
+var lastPTiles = null;
+function updateHudPTiles(pv) {{ lastPTiles = pv; }}
+function fetch() {{ return Promise.resolve({{ ok: true, json: function() {{ return Promise.resolve({{}}); }} }}); }}
+function renderActiveView() {{ if (VIEW === "hud" && DIRTY.hud) {{ DIRTY.hud = false; renderHud(); }} }}
+{ago_block}
+{norm_block}
+{tm_block}
+{is_valid_sig_block}
+{hud_block}
+{occ_block}
+(function() {{
+  var baseTs = 1765900000;
+  M = {{
+    state: {{ lte: "LIVE", wifi: "SCANNING", lte_diag_bytes: 10240, lte_cells: [] }},
+    wifi: [],
+    watchdog: {{ alerts: [] }},
+    phy: {{ last_rssi: -62, vals: [-62] }},
+    ring: [1]
+  }};
+  HIST = {{
+    phy: [
+      [baseTs, -78],
+      [baseTs + 100000, -55]
+    ]
+  }};
+  TM.on = true;
+  TM.deep = true;
+
+  var ages = [0, 217, 434, 1800, 1801, 64800];
+  var phyAtByAge = {{}};
+  var hudTileByAge = {{}};
+  for (var i = 0; i < ages.length; i++) {{
+    var age = ages[i];
+    TM.t = baseTs + age;
+    phyAtByAge[String(age)] = tmPhyAt(TM.t);
+    renderHud();
+    hudTileByAge[String(age)] = lastPTiles[0][1];
+  }}
+
+  // Custom maxAgeSec and invalid maxAgeSec fallback
+  var customFresh = tmPhyAt(baseTs + 300, 300);
+  var customStale = tmPhyAt(baseTs + 301, 300);
+  var customZeroExact = tmPhyAt(baseTs, 0);
+  var customZeroMiss = tmPhyAt(baseTs + 1, 0);
+  var invalidMaxAgeFallback = tmPhyAt(baseTs + 1800, NaN);
+  var negMaxAgeFallback = tmPhyAt(baseTs + 1801, -5);
+
+  // Non-finite / missing t
+  var nonFiniteResults = [
+    tmPhyAt(NaN),
+    tmPhyAt(Infinity),
+    tmPhyAt(-Infinity),
+    tmPhyAt(null),
+    tmPhyAt(undefined),
+    tmPhyAt("1765900000")
+  ];
+
+  // Missing HIST / empty HIST.phy / null-value sample
+  HIST = {{ phy: [[baseTs, null], [baseTs + 10, NaN]] }};
+  var invalidSamplesResult = tmPhyAt(baseTs + 20);
+  HIST = {{ phy: [] }};
+  var emptyPhyResult = tmPhyAt(baseTs + 20);
+  HIST = null;
+  var nullHistResult = tmPhyAt(baseTs + 20);
+
+  // Live mode remains unchanged
+  TM.on = false;
+  TM.t = 0;
+  renderHud();
+  var livePhyTile = lastPTiles[0][1];
+
+  console.log(JSON.stringify({{
+    maxAgeConst: TM_PHY_MAX_AGE_S,
+    phyAtByAge: phyAtByAge,
+    hudTileByAge: hudTileByAge,
+    customFresh: customFresh,
+    customStale: customStale,
+    customZeroExact: customZeroExact,
+    customZeroMiss: customZeroMiss,
+    invalidMaxAgeFallback: invalidMaxAgeFallback,
+    negMaxAgeFallback: negMaxAgeFallback,
+    nonFiniteResults: nonFiniteResults,
+    invalidSamplesResult: invalidSamplesResult,
+    emptyPhyResult: emptyPhyResult,
+    nullHistResult: nullHistResult,
+    livePhyTile: livePhyTile
+  }}));
+}})();
+"""
+        res = _run_node(script)
+        self.assertEqual(res["maxAgeConst"], 1800)
+        self.assertEqual(res["phyAtByAge"], {
+            "0": -78,
+            "217": -78,
+            "434": -78,
+            "1800": -78,
+            "1801": None,
+            "64800": None,
+        })
+        self.assertEqual(res["hudTileByAge"], {
+            "0": -78,
+            "217": -78,
+            "434": -78,
+            "1800": -78,
+            "1801": "-",
+            "64800": "-",
+        })
+        self.assertEqual(res["customFresh"], -78)
+        self.assertIsNone(res["customStale"])
+        self.assertEqual(res["customZeroExact"], -78)
+        self.assertIsNone(res["customZeroMiss"])
+        self.assertEqual(res["invalidMaxAgeFallback"], -78)
+        self.assertIsNone(res["negMaxAgeFallback"])
+        self.assertEqual(res["nonFiniteResults"], [None, None, None, None, None, None])
+        self.assertIsNone(res["invalidSamplesResult"])
+        self.assertIsNone(res["emptyPhyResult"])
+        self.assertIsNone(res["nullHistResult"])
+        self.assertEqual(res["livePhyTile"], -62)
+
     def test_spark_replay_slicing_axis_anchor_and_nodata(self):
         script = _build_harness_prefix() + """
 (function() {
@@ -1559,6 +1768,194 @@ function renderActiveView() {{ if (VIEW === "hud" && DIRTY.hud) {{ DIRTY.hud = f
         self.assertEqual(res["linkDownPriority"]["light"], "alert")
         self.assertTrue(res["cachedPriority"]["sub"].startswith("CACHED "))
         self.assertEqual(res["cachedPriority"]["light"], "")
+
+    def test_sync_live_link_chrome_staleness_boundary_and_heartbeat_recovery(self):
+        html = _read_index_html()
+        ago_block = _extract_js_block(html, "function fmtDur(", "var TSChart=(function(){")
+        norm_block = _extract_js_block(html, "function bandOf(", "var TM_HISTS=null;")
+        tm_block = _extract_js_block(html, "var TM_HISTS=null;", "var DIRTY={hud:true")
+        render_block = _extract_js_block(html, "function renderHud(){", "function shortSt(")
+        rtone_block = _extract_js_block(html, "var RTONE={", "function sfx(kind){")
+        alert_sound_block = _extract_js_block(html, "function alertSound(alerts){", "function openDrawer(")
+        script = f"""
+var FIXED_NOW_MS = 1766000000000;
+Date.now = function() {{ return FIXED_NOW_MS; }};
+var NOW = FIXED_NOW_MS;
+var t0 = 0;
+var VIEW = "hud";
+var DIRTY = {{ hud: true, wifi: true, lte: true, alr: true, fx: true }};
+var IS_CACHED = false, CACHE_TS = 0, lastMsg = FIXED_NOW_MS, ws = {{ readyState: 1 }};
+var HISTS = {{}}, HISTS_REV = 0, HIST = null, hist = [], seen = {{}}, OCC = {{}}, PRES = 0, INS = null, WATCH = {{}};
+var ALKNOWN = {{}}, SND = true;
+var document = {{ hidden: false }};
+var lastRibbon = null, ribbonCalls = 0, chirpCalls = 0, renderHudCalls = 0;
+var window = {{ _opPulse: function() {{}} }};
+var domNodes = {{}};
+var allowNullChrome = false;
+function $(id) {{
+  if (allowNullChrome && (id === "light" || id === "sub")) return null;
+  if (!domNodes[id]) {{
+    domNodes[id] = {{ id: id, style: {{}}, textContent: "", value: 0, className: "", setAttribute: function() {{}} }};
+  }}
+  return domNodes[id];
+}}
+function fetch() {{ return Promise.resolve({{ ok: true, json: function() {{ return Promise.resolve({{}}); }} }}); }}
+function shortSt(x) {{ return String(x || "-"); }}
+function updateHudRibbon(items) {{ ribbonCalls++; lastRibbon = items; }}
+function renderFoot() {{}}
+function reconcileCb() {{}}
+function occStrip() {{}}
+function reconcileAlrBox() {{}}
+function updateHudPTiles() {{}}
+function spark() {{}}
+function timeline() {{}}
+function updateHudScope() {{}}
+function chirp() {{ chirpCalls++; }}
+function sfx() {{}}
+function renderActiveView() {{ if (VIEW === "hud" && DIRTY.hud) {{ DIRTY.hud = false; renderHudCalls++; renderHud(); }} }}
+{ago_block}
+{norm_block}
+{tm_block}
+{render_block}
+{rtone_block}
+{alert_sound_block}
+(function() {{
+  var nowS = FIXED_NOW_MS / 1000;
+  function linkTile() {{
+    if (!lastRibbon) return null;
+    for (var i = 0; i < lastRibbon.length; i++) {{
+      if (lastRibbon[i][0] === "LINK") return lastRibbon[i];
+    }}
+    return null;
+  }}
+
+  M = {{
+    state: {{ lte: "LIVE", wifi: "SCANNING", wifi_networks: 1, lte_diag_bytes: 2048, lte_cells: [] }},
+    wifi: [{{ bssid: "aa:bb:cc:00:00:01", ssid: "LAB_AP", mhz: 2437, chan: 6, rssi: -52, first: nowS - 60, last: nowS - 2 }}],
+    watchdog: {{ alerts: [] }},
+    phy: {{ last_rssi: -68, vals: [-68] }},
+    ring: [],
+    ha_ts: nowS - 5
+  }};
+
+  // 1. Unified 20s staleness boundary: staleSec === 20 is LIVE across #sub, #light, and ribbon LINK tile
+  lastMsg = FIXED_NOW_MS - 20000;
+  render();
+  var at20s = {{ sub: $("sub").textContent, light: $("light").className, link: linkTile() }};
+
+  // 2. staleSec === 25 is DOWN across #sub, #light, and ribbon LINK tile
+  lastMsg = FIXED_NOW_MS - 25000;
+  render();
+  var at25s = {{ sub: $("sub").textContent, light: $("light").className, link: linkTile() }};
+
+  // 3. Heartbeat recovery via syncLiveLinkChrome() clears LINK DOWN without hist/DIRTY/renderHud side effects
+  DIRTY.hud = DIRTY.wifi = DIRTY.lte = DIRTY.alr = DIRTY.fx = false;
+  var histBefore = hist.length;
+  var renderHudBefore = renderHudCalls;
+  var chirpBefore = chirpCalls;
+  lastMsg = FIXED_NOW_MS;
+  syncLiveLinkChrome();
+  var afterRecoverContacts = {{
+    sub: $("sub").textContent,
+    light: $("light").className,
+    link: linkTile(),
+    histDelta: hist.length - histBefore,
+    dirtyAny: !!(DIRTY.hud || DIRTY.wifi || DIRTY.lte || DIRTY.alr || DIRTY.fx),
+    renderHudDelta: renderHudCalls - renderHudBefore,
+    chirpDelta: chirpCalls - chirpBefore
+  }};
+
+  // 4. Recovery with active live alert sets ALERT ACTIVE + alert light + WS LIVE
+  M.watchdog.alerts = [{{ ts: new Date((nowS - 10) * 1000).toISOString(), rule: "EVIL_TWIN", sev: "HIGH" }}];
+  syncLiveLinkChrome();
+  var afterRecoverAlert = {{ sub: $("sub").textContent, light: $("light").className, link: linkTile() }};
+
+  // 5. Recovery with no alerts and no contacts sets MONITORING + clear light + WS LIVE
+  M.watchdog.alerts = [];
+  M.wifi = [];
+  syncLiveLinkChrome();
+  var afterRecoverQuiet = {{ sub: $("sub").textContent, light: $("light").className, link: linkTile() }};
+
+  // 6. IS_CACHED keeps CACHED ... SYNC and WS DOWN even if lastMsg is recent
+  IS_CACHED = true;
+  CACHE_TS = FIXED_NOW_MS - 12000;
+  lastMsg = FIXED_NOW_MS;
+  syncLiveLinkChrome();
+  var whileCached = {{
+    sub: $("sub").textContent,
+    light: $("light").className,
+    link: linkTile(),
+    isCached: IS_CACHED
+  }};
+  IS_CACHED = false;
+
+  // 7. Guards: document.hidden, !M, and null #light/#sub do not throw or mutate
+  var ribbonBeforeGuards = ribbonCalls;
+  document.hidden = true;
+  syncLiveLinkChrome();
+  var afterHidden = ribbonCalls - ribbonBeforeGuards;
+  document.hidden = false;
+
+  var savedM = M;
+  M = null;
+  syncLiveLinkChrome();
+  var afterNullM = ribbonCalls - ribbonBeforeGuards;
+  M = savedM;
+
+  allowNullChrome = true;
+  syncLiveLinkChrome();
+  var afterNullDom = ribbonCalls - ribbonBeforeGuards;
+  allowNullChrome = false;
+
+  console.log(JSON.stringify({{
+    at20s: at20s,
+    at25s: at25s,
+    afterRecoverContacts: afterRecoverContacts,
+    afterRecoverAlert: afterRecoverAlert,
+    afterRecoverQuiet: afterRecoverQuiet,
+    whileCached: whileCached,
+    afterHidden: afterHidden,
+    afterNullM: afterNullM,
+    afterNullDom: afterNullDom
+  }}));
+}})();
+"""
+        res = _run_node(script)
+
+        self.assertTrue(res["at20s"]["sub"].startswith("CONTACTS LIVE"))
+        self.assertEqual(res["at20s"]["light"], "")
+        self.assertEqual(res["at20s"]["link"][1], "WS LIVE")
+
+        self.assertTrue(res["at25s"]["sub"].startswith("LINK DOWN"))
+        self.assertEqual(res["at25s"]["light"], "alert")
+        self.assertEqual(res["at25s"]["link"][1], "WS DOWN")
+
+        rec = res["afterRecoverContacts"]
+        self.assertTrue(rec["sub"].startswith("CONTACTS LIVE"))
+        self.assertEqual(rec["light"], "")
+        self.assertEqual(rec["link"][1], "WS LIVE")
+        self.assertEqual(rec["histDelta"], 0)
+        self.assertFalse(rec["dirtyAny"])
+        self.assertEqual(rec["renderHudDelta"], 0)
+        self.assertEqual(rec["chirpDelta"], 0)
+
+        self.assertTrue(res["afterRecoverAlert"]["sub"].startswith("ALERT ACTIVE"))
+        self.assertEqual(res["afterRecoverAlert"]["light"], "alert")
+        self.assertEqual(res["afterRecoverAlert"]["link"][1], "WS LIVE")
+
+        self.assertTrue(res["afterRecoverQuiet"]["sub"].startswith("MONITORING"))
+        self.assertEqual(res["afterRecoverQuiet"]["light"], "")
+        self.assertEqual(res["afterRecoverQuiet"]["link"][1], "WS LIVE")
+
+        self.assertTrue(res["whileCached"]["sub"].startswith("CACHED "))
+        self.assertIn("SYNC", res["whileCached"]["sub"])
+        self.assertEqual(res["whileCached"]["light"], "")
+        self.assertEqual(res["whileCached"]["link"][1], "WS DOWN")
+        self.assertTrue(res["whileCached"]["isCached"])
+
+        self.assertEqual(res["afterHidden"], 0)
+        self.assertEqual(res["afterNullM"], 0)
+        self.assertEqual(res["afterNullDom"], 1)
 
     def test_render_wifi_replay_projection_and_live_mode(self):
         html = _read_index_html()

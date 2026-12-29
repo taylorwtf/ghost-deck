@@ -44,6 +44,7 @@ from deck.lab.vault_sentinel.gates import (
 from deck.lab.vault_sentinel.io_utils import (
     acquire_exclusive_lock,
     append_bounded_jsonl,
+    append_jsonl_durable,
     enforce_out_cap,
     release_exclusive_lock,
     write_json_atomic,
@@ -265,6 +266,12 @@ class TestSignedVaultLedgerAndVerification(unittest.TestCase):
         self.rfdb = self.root / "rf.db"
         self.hwrng = _create_fake_hwrng(self.root / "hwrng")
         self.segments = _create_rfdb_with_segments(self.rfdb, self.ring_dir, count=5)
+        self.usb_eviction_key_path = self.root / "usb_pull_token"
+        self.usb_eviction_key_path.write_text(
+            "test-vault-ledger-eviction-secret-0123456789abcdef\n",
+            encoding="utf-8",
+        )
+        os.chmod(self.usb_eviction_key_path, 0o600)
 
     def tearDown(self) -> None:
         self.tmp.cleanup()
@@ -364,10 +371,18 @@ class TestSignedVaultLedgerAndVerification(unittest.TestCase):
             key_path=self.out_dir / "vault_key.json",
             ring_dirs=(self.ring_dir,),
             out_dir=self.out_dir,
+            usb_eviction_key_path=self.usb_eviction_key_path,
         )
         self.assertTrue(report["passed"], report)
         self.assertTrue(report["file_tamper_detected"])
         self.assertTrue(report["ledger_tamper_detected"])
+        self.assertTrue(report["eviction_tamper_detected"])
+        self.assertTrue(report["eviction_key_trusted"])
+        self.assertIsNone(report["eviction_key_error"])
+        self.assertIn(
+            "eviction_sig_invalid",
+            [e["err"] for e in report["eviction_tamper_errors"]],
+        )
         # Confirm original archive is still intact
         ver = verify_ledger_and_files(
             ledger_path=self.out_dir / "vault_ledger.jsonl",
@@ -677,10 +692,13 @@ class TestSignedVaultLedgerAndVerification(unittest.TestCase):
             key_path=self.out_dir / "vault_key.json",
             ring_dirs=(self.ring_dir,),
             out_dir=self.out_dir,
+            usb_eviction_key_path=self.usb_eviction_key_path,
         )
         self.assertTrue(tamper["passed"], tamper)
         self.assertTrue(tamper["file_tamper_detected"])
         self.assertTrue(tamper["ledger_tamper_detected"])
+        self.assertTrue(tamper["eviction_tamper_detected"])
+        self.assertTrue(tamper["eviction_key_trusted"])
 
         # Removing an intermediate archived epoch must break verification
         epochs[1].unlink()
@@ -729,10 +747,13 @@ class TestSignedVaultLedgerAndVerification(unittest.TestCase):
             key_path=usb_out / "vault_key.json",
             ring_dirs=(self.ring_dir, usb_ring),
             out_dir=usb_out,
+            usb_eviction_key_path=self.usb_eviction_key_path,
         )
         self.assertTrue(report["passed"], report)
         self.assertTrue(report["file_tamper_detected"], report)
         self.assertTrue(report["ledger_tamper_detected"], report)
+        self.assertTrue(report["eviction_tamper_detected"], report)
+        self.assertTrue(report["eviction_key_trusted"], report)
         file_errs = [e["err"] for e in report["file_tamper_errors"]]
         self.assertIn("file_sha_mismatch", file_errs)
 
@@ -1462,9 +1483,76 @@ class TestSignedVaultLedgerAndVerification(unittest.TestCase):
         self.assertEqual(res["state"], STATE_PREFLIGHT_DEGRADED)
         self.assertEqual(res["sealed_new"], 0)
         self.assertEqual(res["total_sealed"], 0)
+        self.assertIsNone(res["key_id"])
         self.assertEqual(len(res["skipped"]), 2)
         self.assertEqual(res["synthetic_records"], 0)
+        self.assertFalse((skipped_out / "vault_key.json").exists())
         self.assertFalse((skipped_out / "vault_ledger.jsonl").exists())
+
+    def test_seal_all_skipped_segments_with_corrupt_or_symlink_key_fails_closed(
+        self,
+    ) -> None:
+        skipped_db = self.root / "skipped_corrupt_key_rf.db"
+        skipped_ring = self.root / "skipped_corrupt_key_ring"
+        skipped_ring.mkdir()
+        conn = sqlite3.connect(str(skipped_db))
+        try:
+            conn.execute(
+                "CREATE TABLE ring_manifest"
+                "(path TEXT PRIMARY KEY, size INTEGER, sha TEXT, ts REAL)"
+            )
+            conn.execute(
+                "INSERT INTO ring_manifest VALUES(?,?,?,?)",
+                ("missing_seg.dlf", 128, "a" * 64, 1760000001.0),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        corrupt_out = self.root / "skipped_corrupt_key_out"
+        corrupt_out.mkdir()
+        (corrupt_out / "vault_key.json").write_text("{corrupt", encoding="utf-8")
+        res_corrupt = seal_ring_manifest(
+            out_dir=corrupt_out,
+            rfdb_path=skipped_db,
+            ring_dirs=(skipped_ring,),
+            hwrng_path=self.hwrng,
+        )
+        self.assertEqual(res_corrupt["state"], STATE_DEGRADED_LEDGER_CORRUPT)
+        self.assertEqual(res_corrupt["error"]["err"], "invalid_key_file")
+        self.assertEqual(res_corrupt["sealed_new"], 0)
+        self.assertEqual(res_corrupt["total_sealed"], 0)
+        self.assertIsNone(res_corrupt["key_id"])
+
+        symlink_out = self.root / "skipped_symlink_key_out"
+        symlink_out.mkdir()
+        os.symlink(self.root / "dangling_target.json", symlink_out / "vault_key.json")
+        res_sym = seal_ring_manifest(
+            out_dir=symlink_out,
+            rfdb_path=skipped_db,
+            ring_dirs=(skipped_ring,),
+            hwrng_path=self.hwrng,
+        )
+        self.assertEqual(res_sym["state"], STATE_DEGRADED_LEDGER_CORRUPT)
+        self.assertEqual(res_sym["error"]["err"], "symlink_rejected")
+        self.assertEqual(res_sym["sealed_new"], 0)
+        self.assertEqual(res_sym["total_sealed"], 0)
+        self.assertIsNone(res_sym["key_id"])
+
+    def test_seal_fresh_vault_hwrng_failure_does_not_leave_orphaned_key(self) -> None:
+        fresh_out = self.root / "fresh_hwrng_fail_out"
+        res = seal_ring_manifest(
+            out_dir=fresh_out,
+            rfdb_path=self.rfdb,
+            ring_dirs=(self.ring_dir,),
+            hwrng_path=self.root / "nonexistent_hwrng",
+        )
+        self.assertEqual(res["state"], STATE_STANDBY_NO_HWRNG)
+        self.assertEqual(res["sealed_new"], 0)
+        self.assertEqual(res["total_sealed"], 0)
+        self.assertIsNone(res["key_id"])
+        self.assertFalse((fresh_out / "vault_key.json").exists())
+        self.assertFalse((fresh_out / "vault_ledger.jsonl").exists())
 
     def test_seal_corrupt_ledger_with_missing_rfdb_still_returns_corrupt(self) -> None:
         corrupt_out = self.root / "corrupt_missing_rfdb_out"
@@ -1983,6 +2071,63 @@ class TestTracepointSentinelAndRotation(unittest.TestCase):
             if p.is_file() and p.name != "vault_ledger.jsonl"
         )
         self.assertLessEqual(rot_total, 1200)
+
+    def test_append_bounded_and_durable_jsonl_reject_symlinks_and_non_regular_files(
+        self,
+    ) -> None:
+        self.out_dir.mkdir(parents=True, exist_ok=True)
+        victim = self.out_dir / "victim_target.txt"
+        victim.write_text("KEEP\n", encoding="utf-8")
+
+        sym_bounded = self.out_dir / "anomalies.jsonl"
+        os.symlink(victim, sym_bounded)
+        with self.assertRaises(OSError) as ctx_sym:
+            append_bounded_jsonl(
+                sym_bounded,
+                {"event": "must_not_follow"},
+                max_file_bytes=400,
+                max_dir_bytes=1200,
+            )
+        self.assertEqual(ctx_sym.exception.errno, errno.ELOOP)
+        self.assertEqual(victim.read_text(encoding="utf-8"), "KEEP\n")
+
+        sym_durable = self.out_dir / "vault_ledger_link.jsonl"
+        os.symlink(victim, sym_durable)
+        with self.assertRaises(OSError) as ctx_dur_sym:
+            append_jsonl_durable(sym_durable, {"seq": 1})
+        self.assertEqual(ctx_dur_sym.exception.errno, errno.ELOOP)
+        self.assertEqual(victim.read_text(encoding="utf-8"), "KEEP\n")
+
+        # Directory target fails closed with EINVAL
+        dir_target = self.out_dir / "dir_events.jsonl"
+        dir_target.mkdir()
+        with self.assertRaises(OSError) as ctx_dir:
+            append_bounded_jsonl(dir_target, {"event": "dir"})
+        self.assertEqual(ctx_dir.exception.errno, errno.EINVAL)
+        with self.assertRaises(OSError) as ctx_dur_dir:
+            append_jsonl_durable(dir_target, {"seq": 1})
+        self.assertEqual(ctx_dur_dir.exception.errno, errno.EINVAL)
+
+        # FIFO target fails closed with EINVAL without blocking
+        fifo_target = self.out_dir / "fifo_events.jsonl"
+        os.mkfifo(fifo_target)
+        with self.assertRaises(OSError) as ctx_fifo:
+            append_bounded_jsonl(fifo_target, {"event": "fifo"})
+        self.assertEqual(ctx_fifo.exception.errno, errno.EINVAL)
+        with self.assertRaises(OSError) as ctx_dur_fifo:
+            append_jsonl_durable(fifo_target, {"seq": 1})
+        self.assertEqual(ctx_dur_fifo.exception.errno, errno.EINVAL)
+
+        # Regular append_jsonl_durable still fsyncs per row
+        durable_file = self.out_dir / "durable_ok.jsonl"
+        with mock.patch("deck.lab.runtime.os.fsync", wraps=os.fsync) as mock_fsync:
+            written = append_jsonl_durable(durable_file, {"seq": 1})
+        self.assertGreater(written, 0)
+        self.assertEqual(mock_fsync.call_count, 1)
+        self.assertEqual(
+            json.loads(durable_file.read_text(encoding="utf-8").strip()),
+            {"seq": 1},
+        )
 
     def test_enforce_out_cap_protects_active_and_archived_ledger_epochs(
         self,
@@ -3116,6 +3261,12 @@ class TestGraduationGates(unittest.TestCase):
         self.rfdb = self.root / "rf.db"
         self.hwrng = _create_fake_hwrng(self.root / "hwrng")
         _create_rfdb_with_segments(self.rfdb, self.ring_dir, count=5)
+        self.usb_eviction_key_path = self.root / "usb_pull_token"
+        self.usb_eviction_key_path.write_text(
+            "test-graduation-gates-eviction-secret-0123456789abcdef\n",
+            encoding="utf-8",
+        )
+        os.chmod(self.usb_eviction_key_path, 0o600)
 
     def tearDown(self) -> None:
         self.tmp.cleanup()
@@ -3142,6 +3293,7 @@ class TestGraduationGates(unittest.TestCase):
             key_path=self.out_dir / "vault_key.json",
             ring_dirs=(self.ring_dir,),
             out_dir=self.out_dir,
+            usb_eviction_key_path=self.usb_eviction_key_path,
         )
         write_json_atomic(
             self.out_dir / "latest_probe.json",
@@ -3169,7 +3321,11 @@ class TestGraduationGates(unittest.TestCase):
             },
         )
 
-        res = evaluate_all_gates(out_dir=self.out_dir, ring_dirs=(self.ring_dir,))
+        res = evaluate_all_gates(
+            out_dir=self.out_dir,
+            ring_dirs=(self.ring_dir,),
+            usb_eviction_key_path=self.usb_eviction_key_path,
+        )
         self.assertTrue(res["graduation_ready"], res)
         self.assertEqual(res["gates"][3]["status"], "READY")
 
@@ -3189,7 +3345,11 @@ class TestGraduationGates(unittest.TestCase):
                 "new_oom_events": [],
             },
         )
-        res_fail = evaluate_all_gates(out_dir=self.out_dir, ring_dirs=(self.ring_dir,))
+        res_fail = evaluate_all_gates(
+            out_dir=self.out_dir,
+            ring_dirs=(self.ring_dir,),
+            usb_eviction_key_path=self.usb_eviction_key_path,
+        )
         self.assertFalse(res_fail["graduation_ready"])
         self.assertEqual(res_fail["gates"][1]["status"], "FAIL")
         self.assertEqual(res_fail["gates"][3]["status"], "BLOCKED")
@@ -3279,6 +3439,23 @@ class TestUsbEvictionAndSingleFileTamperCheck(unittest.TestCase):
         self.rfdb = self.root / "rf.db"
         self.hwrng = _create_fake_hwrng(self.root / "hwrng", size=16384)
         self.usb_state_path = self.root / "usb_pull_state.json"
+        self.usb_eviction_secret = "test-usb-eviction-root-secret-0123456789abcdef"
+        self.usb_eviction_key_path = self.root / "usb_pull_token"
+        self.usb_eviction_key_path.write_text(
+            self.usb_eviction_secret + "\n", encoding="utf-8"
+        )
+        os.chmod(self.usb_eviction_key_path, 0o600)
+
+    def _write_signed_usb_state(self, evicted: list[str]) -> None:
+        from deck import usb_pull
+
+        usb_pull._update_state_ok(
+            pulled=0,
+            evicted=evicted,
+            state_path=str(self.usb_state_path),
+            out_dir=str(self.usb_ring),
+            token=self.usb_eviction_secret,
+        )
 
     def tearDown(self) -> None:
         self.tmp.cleanup()
@@ -3347,8 +3524,7 @@ class TestUsbEvictionAndSingleFileTamperCheck(unittest.TestCase):
         self.assertTrue(fits)
         self.assertEqual(kept_bytes, 3 * 1024)
         self.assertEqual(len(evicted), 3)
-        state_payload = {"status": "ok", "evicted": evicted}
-        self.usb_state_path.write_text(json.dumps(state_payload), encoding="utf-8")
+        self._write_signed_usb_state(evicted)
         state_before = self.usb_state_path.read_text(encoding="utf-8")
 
         ver = verify_ledger_and_files(
@@ -3357,6 +3533,7 @@ class TestUsbEvictionAndSingleFileTamperCheck(unittest.TestCase):
             ring_dirs=(self.ring_dir, self.usb_ring),
             check_files=True,
             usb_state_path=self.usb_state_path,
+            usb_eviction_key_path=self.usb_eviction_key_path,
         )
         self.assertTrue(ver["passed"], ver)
         self.assertEqual(ver["errors"], [])
@@ -3372,6 +3549,7 @@ class TestUsbEvictionAndSingleFileTamperCheck(unittest.TestCase):
             ring_dirs=(self.ring_dir, self.usb_ring),
             check_files=True,
             usb_state_path=self.usb_state_path,
+            usb_eviction_key_path=self.usb_eviction_key_path,
         )
         self.assertEqual(g3["status"], "PASS", g3)
         self.assertEqual(g3["verified_count"], 6)
@@ -3386,10 +3564,7 @@ class TestUsbEvictionAndSingleFileTamperCheck(unittest.TestCase):
         # Evict segment 1 legitimately, delete segment 2 without recording eviction
         created[0][1].unlink()
         created[1][1].unlink()
-        self.usb_state_path.write_text(
-            json.dumps({"status": "ok", "evicted": [created[0][0]]}),
-            encoding="utf-8",
-        )
+        self._write_signed_usb_state([created[0][0]])
 
         ver = verify_ledger_and_files(
             ledger_path=ledger_path,
@@ -3397,6 +3572,7 @@ class TestUsbEvictionAndSingleFileTamperCheck(unittest.TestCase):
             ring_dirs=(self.ring_dir, self.usb_ring),
             check_files=True,
             usb_state_path=self.usb_state_path,
+            usb_eviction_key_path=self.usb_eviction_key_path,
         )
         self.assertFalse(ver["passed"])
         missing_errs = [e for e in ver["errors"] if e["err"] == "file_missing"]
@@ -3410,6 +3586,7 @@ class TestUsbEvictionAndSingleFileTamperCheck(unittest.TestCase):
             ring_dirs=(self.ring_dir, self.usb_ring),
             check_files=True,
             usb_state_path=self.usb_state_path,
+            usb_eviction_key_path=self.usb_eviction_key_path,
         )
         self.assertEqual(g3["status"], "FAIL")
 
@@ -3420,6 +3597,7 @@ class TestUsbEvictionAndSingleFileTamperCheck(unittest.TestCase):
             ring_dirs=(self.ring_dir, self.usb_ring),
             check_files=True,
             usb_state_path=self.root / "nonexistent_usb_state.json",
+            usb_eviction_key_path=self.usb_eviction_key_path,
         )
         self.assertFalse(ver_no_state["passed"])
         missing_no_state = [
@@ -3437,6 +3615,7 @@ class TestUsbEvictionAndSingleFileTamperCheck(unittest.TestCase):
             ring_dirs=(self.ring_dir, self.usb_ring),
             check_files=True,
             usb_state_path=bad_state,
+            usb_eviction_key_path=self.usb_eviction_key_path,
         )
         self.assertFalse(ver_bad["passed"])
         self.assertEqual(ver_bad["evicted_count"], 0)
@@ -3447,10 +3626,7 @@ class TestUsbEvictionAndSingleFileTamperCheck(unittest.TestCase):
         for raw_name, fpath in created:
             fpath.unlink()
             evicted_names.append(raw_name)
-        self.usb_state_path.write_text(
-            json.dumps({"status": "ok", "evicted": evicted_names}),
-            encoding="utf-8",
-        )
+        self._write_signed_usb_state(evicted_names)
 
         ver = verify_ledger_and_files(
             ledger_path=self.out_dir / "vault_ledger.jsonl",
@@ -3458,6 +3634,7 @@ class TestUsbEvictionAndSingleFileTamperCheck(unittest.TestCase):
             ring_dirs=(self.ring_dir, self.usb_ring),
             check_files=True,
             usb_state_path=self.usb_state_path,
+            usb_eviction_key_path=self.usb_eviction_key_path,
         )
         self.assertFalse(ver["passed"])
         self.assertEqual(ver["evicted_count"], 5)
@@ -3468,10 +3645,7 @@ class TestUsbEvictionAndSingleFileTamperCheck(unittest.TestCase):
     def test_tampering_evicted_ledger_row_still_fails_crypto_checks(self) -> None:
         created = self._seed_usb_segments(count=5, payload_size=512)
         created[0][1].unlink()
-        self.usb_state_path.write_text(
-            json.dumps({"status": "ok", "evicted": [created[0][0]]}),
-            encoding="utf-8",
-        )
+        self._write_signed_usb_state([created[0][0]])
 
         ledger_path = self.out_dir / "vault_ledger.jsonl"
         lines = ledger_path.read_text(encoding="utf-8").splitlines()
@@ -3487,6 +3661,7 @@ class TestUsbEvictionAndSingleFileTamperCheck(unittest.TestCase):
             ring_dirs=(self.ring_dir, self.usb_ring),
             check_files=True,
             usb_state_path=self.usb_state_path,
+            usb_eviction_key_path=self.usb_eviction_key_path,
         )
         self.assertFalse(ver["passed"])
         errs = [e["err"] for e in ver["errors"]]
@@ -3502,10 +3677,7 @@ class TestUsbEvictionAndSingleFileTamperCheck(unittest.TestCase):
         evicted_names = [created[0][0], created[1][0]]
         created[0][1].unlink()
         created[1][1].unlink()
-        self.usb_state_path.write_text(
-            json.dumps({"status": "ok", "evicted": evicted_names}),
-            encoding="utf-8",
-        )
+        self._write_signed_usb_state(evicted_names)
 
         copied_ring_files: list[Path] = []
         real_copy2 = shutil.copy2
@@ -3523,6 +3695,7 @@ class TestUsbEvictionAndSingleFileTamperCheck(unittest.TestCase):
                 ring_dirs=(self.ring_dir, self.usb_ring),
                 out_dir=self.out_dir,
                 usb_state_path=self.usb_state_path,
+                usb_eviction_key_path=self.usb_eviction_key_path,
             )
 
         # Exactly ONE live ring segment must be copied to /tmp
@@ -3532,6 +3705,7 @@ class TestUsbEvictionAndSingleFileTamperCheck(unittest.TestCase):
         self.assertTrue(report["passed"], report)
         self.assertTrue(report["file_tamper_detected"], report)
         self.assertTrue(report["ledger_tamper_detected"], report)
+        self.assertTrue(report["eviction_tamper_detected"], report)
         self.assertEqual(report["verified_segments"], 6)
         self.assertEqual(report["live_verified_segments"], 4)
         self.assertEqual(report["evicted_segments"], 2)
@@ -3549,17 +3723,16 @@ class TestUsbEvictionAndSingleFileTamperCheck(unittest.TestCase):
                 }
             },
         )
-        g1 = evaluate_gate_1(self.out_dir)
+        g1 = evaluate_gate_1(
+            self.out_dir, usb_eviction_key_path=self.usb_eviction_key_path
+        )
         self.assertEqual(g1["status"], "PASS", g1)
         self.assertEqual(g1["verified_segments"], 6)
 
     def test_cli_usb_state_flag_for_verify_and_gates(self) -> None:
         created = self._seed_usb_segments(count=5, payload_size=512)
         created[0][1].unlink()
-        self.usb_state_path.write_text(
-            json.dumps({"status": "ok", "evicted": [created[0][0]]}),
-            encoding="utf-8",
-        )
+        self._write_signed_usb_state([created[0][0]])
         write_json_atomic(
             self.out_dir / "latest_probe.json",
             {
@@ -3598,6 +3771,8 @@ class TestUsbEvictionAndSingleFileTamperCheck(unittest.TestCase):
                 str(self.usb_ring),
                 "--usb-state",
                 str(self.usb_state_path),
+                "--usb-eviction-key",
+                str(self.usb_eviction_key_path),
                 "--tamper-check",
                 "--json",
             ],
@@ -3611,6 +3786,7 @@ class TestUsbEvictionAndSingleFileTamperCheck(unittest.TestCase):
         self.assertEqual(v_out["evicted_count"], 1)
         self.assertEqual(v_out["live_verified_count"], 4)
         self.assertTrue(v_out["tamper_check"]["passed"])
+        self.assertTrue(v_out["tamper_check"]["eviction_tamper_detected"])
 
         proc_gates = subprocess.run(
             [
@@ -3624,6 +3800,8 @@ class TestUsbEvictionAndSingleFileTamperCheck(unittest.TestCase):
                 str(self.usb_ring),
                 "--usb-state",
                 str(self.usb_state_path),
+                "--usb-eviction-key",
+                str(self.usb_eviction_key_path),
                 "--json",
             ],
             capture_output=True,
@@ -3635,6 +3813,560 @@ class TestUsbEvictionAndSingleFileTamperCheck(unittest.TestCase):
         self.assertTrue(g_out["graduation_ready"], g_out)
         self.assertEqual(g_out["gates"][0]["status"], "PASS")
         self.assertEqual(g_out["gates"][2]["status"], "PASS")
+
+    def test_forged_and_unsigned_eviction_fail_verify_tamper_and_gate3(self) -> None:
+        created = self._seed_usb_segments(count=5, payload_size=512)
+        ledger_path = self.out_dir / "vault_ledger.jsonl"
+        key_path = self.out_dir / "vault_key.json"
+
+        # Legitimately evict segment 0 and sign
+        created[0][1].unlink()
+        self._write_signed_usb_state([created[0][0]])
+
+        # Attacker deletes segments 1..3 and appends them to usb_pull_state.json without valid HMAC
+        for idx in (1, 2, 3):
+            created[idx][1].unlink()
+        tampered = json.loads(self.usb_state_path.read_text(encoding="utf-8"))
+        tampered["evicted"] = [created[i][0] for i in range(4)]
+        self.usb_state_path.write_text(json.dumps(tampered), encoding="utf-8")
+
+        ver = verify_ledger_and_files(
+            ledger_path=ledger_path,
+            key_path=key_path,
+            ring_dirs=(self.ring_dir, self.usb_ring),
+            check_files=True,
+            usb_state_path=self.usb_state_path,
+            usb_eviction_key_path=self.usb_eviction_key_path,
+        )
+        self.assertFalse(ver["passed"])
+        self.assertEqual(ver["evicted_count"], 0)
+        err_codes = [e["err"] for e in ver["errors"]]
+        self.assertIn("eviction_sig_invalid", err_codes)
+        self.assertEqual(err_codes.count("file_missing"), 4)
+
+        tamper = run_tamper_detection_check(
+            ledger_path=ledger_path,
+            key_path=key_path,
+            ring_dirs=(self.ring_dir, self.usb_ring),
+            out_dir=self.out_dir,
+            usb_state_path=self.usb_state_path,
+            usb_eviction_key_path=self.usb_eviction_key_path,
+        )
+        self.assertFalse(tamper["passed"])
+        self.assertEqual(tamper["reason"], "baseline_verification_failed")
+
+        g3 = evaluate_gate_3(
+            self.out_dir,
+            ring_dirs=(self.ring_dir, self.usb_ring),
+            check_files=True,
+            usb_state_path=self.usb_state_path,
+            usb_eviction_key_path=self.usb_eviction_key_path,
+        )
+        self.assertEqual(g3["status"], "FAIL")
+
+        # Unsigned legacy usb_pull_state.json with non-empty evicted also fails closed
+        self.usb_state_path.write_text(
+            json.dumps({"status": "ok", "evicted": [created[i][0] for i in range(4)]}),
+            encoding="utf-8",
+        )
+        ver_legacy = verify_ledger_and_files(
+            ledger_path=ledger_path,
+            key_path=key_path,
+            ring_dirs=(self.ring_dir, self.usb_ring),
+            check_files=True,
+            usb_state_path=self.usb_state_path,
+            usb_eviction_key_path=self.usb_eviction_key_path,
+        )
+        self.assertFalse(ver_legacy["passed"])
+        self.assertEqual(ver_legacy["evicted_count"], 0)
+        legacy_codes = [e["err"] for e in ver_legacy["errors"]]
+        self.assertIn("eviction_sig_invalid", legacy_codes)
+        self.assertEqual(legacy_codes.count("file_missing"), 4)
+
+    def test_untrusted_eviction_key_and_symlink_state_fail_closed(self) -> None:
+        created = self._seed_usb_segments(count=5, payload_size=512)
+        ledger_path = self.out_dir / "vault_ledger.jsonl"
+        key_path = self.out_dir / "vault_key.json"
+        created[0][1].unlink()
+        self._write_signed_usb_state([created[0][0]])
+
+        # 1. Read-only owner mode 0400 passes
+        os.chmod(self.usb_eviction_key_path, 0o400)
+        ver_0400 = verify_ledger_and_files(
+            ledger_path=ledger_path,
+            key_path=key_path,
+            ring_dirs=(self.ring_dir, self.usb_ring),
+            check_files=True,
+            usb_state_path=self.usb_state_path,
+            usb_eviction_key_path=self.usb_eviction_key_path,
+        )
+        self.assertTrue(ver_0400["passed"], ver_0400)
+        self.assertEqual(ver_0400["evicted_count"], 1)
+
+        # 2. Group-readable key file (0640) fails closed with eviction_key_untrusted
+        os.chmod(self.usb_eviction_key_path, 0o640)
+        ver_group = verify_ledger_and_files(
+            ledger_path=ledger_path,
+            key_path=key_path,
+            ring_dirs=(self.ring_dir, self.usb_ring),
+            check_files=True,
+            usb_state_path=self.usb_state_path,
+            usb_eviction_key_path=self.usb_eviction_key_path,
+        )
+        self.assertFalse(ver_group["passed"])
+        self.assertEqual(ver_group["evicted_count"], 0)
+        self.assertIn("eviction_key_untrusted", [e["err"] for e in ver_group["errors"]])
+        os.chmod(self.usb_eviction_key_path, 0o600)
+
+        # 3. Symlinked key file fails closed with eviction_key_untrusted
+        sym_key = self.root / "sym_eviction_key"
+        os.symlink(self.usb_eviction_key_path, sym_key)
+        ver_sym_key = verify_ledger_and_files(
+            ledger_path=ledger_path,
+            key_path=key_path,
+            ring_dirs=(self.ring_dir, self.usb_ring),
+            check_files=True,
+            usb_state_path=self.usb_state_path,
+            usb_eviction_key_path=sym_key,
+        )
+        self.assertFalse(ver_sym_key["passed"])
+        self.assertEqual(ver_sym_key["evicted_count"], 0)
+        self.assertIn("eviction_key_untrusted", [e["err"] for e in ver_sym_key["errors"]])
+
+        # 4. Missing key file fails closed with eviction_key_untrusted
+        ver_missing_key = verify_ledger_and_files(
+            ledger_path=ledger_path,
+            key_path=key_path,
+            ring_dirs=(self.ring_dir, self.usb_ring),
+            check_files=True,
+            usb_state_path=self.usb_state_path,
+            usb_eviction_key_path=self.root / "nonexistent_key",
+        )
+        self.assertFalse(ver_missing_key["passed"])
+        self.assertEqual(ver_missing_key["evicted_count"], 0)
+        self.assertIn(
+            "eviction_key_untrusted", [e["err"] for e in ver_missing_key["errors"]]
+        )
+
+        # 5. Symlinked usb_pull_state.json fails closed
+        sym_state = self.root / "sym_usb_state.json"
+        os.symlink(self.usb_state_path, sym_state)
+        ver_sym_state = verify_ledger_and_files(
+            ledger_path=ledger_path,
+            key_path=key_path,
+            ring_dirs=(self.ring_dir, self.usb_ring),
+            check_files=True,
+            usb_state_path=sym_state,
+            usb_eviction_key_path=self.usb_eviction_key_path,
+        )
+        self.assertFalse(ver_sym_state["passed"])
+        self.assertEqual(ver_sym_state["evicted_count"], 0)
+        self.assertIn(
+            "eviction_sig_invalid", [e["err"] for e in ver_sym_state["errors"]]
+        )
+
+    def test_gate1_fails_when_eviction_tamper_not_detected(self) -> None:
+        write_json_atomic(
+            self.out_dir / "latest_probe.json",
+            {
+                "preflight": {
+                    "hwrng": {"live_read_ok": True},
+                    "debugfs": {"state": "DEBUGFS_READY"},
+                    "ring_manifest": {"accessible": True},
+                }
+            },
+        )
+        write_json_atomic(
+            self.out_dir / "latest_tamper_check.json",
+            {
+                "passed": True,
+                "verified_segments": 5,
+                "live_verified_segments": 5,
+                "file_tamper_detected": True,
+                "ledger_tamper_detected": True,
+                "eviction_tamper_detected": False,
+            },
+        )
+        g1 = evaluate_gate_1(self.out_dir)
+        self.assertEqual(g1["status"], "FAIL")
+        self.assertIn("forged USB eviction tamper not detected", g1["reason"])
+
+    def test_usb_pull_daemon_ticks_do_not_launder_forged_or_stripped_evictions_for_gate3(
+        self,
+    ) -> None:
+        from deck import usb_pull
+
+        created = self._seed_usb_segments(count=5, payload_size=512)
+        ledger_path = self.out_dir / "vault_ledger.jsonl"
+        key_path = self.out_dir / "vault_key.json"
+
+        # Attacker deletes a sealed USB capture and writes forged eviction state
+        victim_name, victim_path = created[0]
+        victim_path.unlink()
+
+        for label, tampered_payload in (
+            (
+                "forged_sig",
+                {
+                    "ts": "2026-01-01T00:00:00+0000",
+                    "status": "ok",
+                    "pulled": 0,
+                    "files": 4,
+                    "evicted": [victim_name],
+                    "eviction_sig_version": usb_pull.EVICTION_SIG_VERSION,
+                    "eviction_sig": "0" * 64,
+                },
+            ),
+            (
+                "stripped_sig",
+                {
+                    "ts": "2026-01-01T00:00:00+0000",
+                    "status": "ok",
+                    "pulled": 0,
+                    "files": 4,
+                    "evicted": [victim_name],
+                },
+            ),
+        ):
+            with self.subTest(case=label):
+                self.usb_state_path.write_text(
+                    json.dumps(tampered_payload), encoding="utf-8"
+                )
+
+                # Baseline before daemon ticks fails closed
+                ver_before = verify_ledger_and_files(
+                    ledger_path=ledger_path,
+                    key_path=key_path,
+                    ring_dirs=(self.ring_dir, self.usb_ring),
+                    check_files=True,
+                    usb_state_path=self.usb_state_path,
+                    usb_eviction_key_path=self.usb_eviction_key_path,
+                )
+                self.assertFalse(ver_before["passed"], ver_before)
+                self.assertIn(
+                    "eviction_sig_invalid",
+                    [e["err"] for e in ver_before["errors"]],
+                )
+
+                # Simulate repeated daemon ticks across channel_down, auth_unconfigured, and ok paths
+                with self.assertLogs("usb_pull", level="WARNING"):
+                    usb_pull._update_state_channel_down(
+                        state_path=str(self.usb_state_path),
+                        out_dir=str(self.usb_ring),
+                        token=self.usb_eviction_secret,
+                    )
+                    usb_pull._update_state_auth_unconfigured(
+                        state_path=str(self.usb_state_path),
+                        out_dir=str(self.usb_ring),
+                        token=self.usb_eviction_secret,
+                    )
+                    usb_pull._update_state_ok(
+                        pulled=0,
+                        newly_evicted=[],
+                        state_path=str(self.usb_state_path),
+                        out_dir=str(self.usb_ring),
+                        token=self.usb_eviction_secret,
+                    )
+
+                # Verification and Gate 3 must remain FAIL with eviction_sig_invalid + file_missing
+                ver_after = verify_ledger_and_files(
+                    ledger_path=ledger_path,
+                    key_path=key_path,
+                    ring_dirs=(self.ring_dir, self.usb_ring),
+                    check_files=True,
+                    usb_state_path=self.usb_state_path,
+                    usb_eviction_key_path=self.usb_eviction_key_path,
+                )
+                self.assertFalse(ver_after["passed"], ver_after)
+                err_codes = [e["err"] for e in ver_after["errors"]]
+                self.assertIn("eviction_sig_invalid", err_codes, ver_after)
+                self.assertIn("file_missing", err_codes, ver_after)
+
+                g3 = evaluate_gate_3(
+                    self.out_dir,
+                    ring_dirs=(self.ring_dir, self.usb_ring),
+                    check_files=True,
+                    usb_state_path=self.usb_state_path,
+                    usb_eviction_key_path=self.usb_eviction_key_path,
+                )
+                self.assertEqual(g3["status"], "FAIL", g3)
+
+    def test_legitimate_enforce_cap_eviction_survives_ticks_and_passes_gate3(self) -> None:
+        from deck import usb_pull
+
+        created = self._seed_usb_segments(count=5, payload_size=512)
+        ledger_path = self.out_dir / "vault_ledger.jsonl"
+        key_path = self.out_dir / "vault_key.json"
+
+        evicted_names: list[str] = []
+        _kept, ok = usb_pull.enforce_cap(
+            str(self.usb_ring),
+            cap=4 * 512,
+            reserve=0,
+            evicted_out=evicted_names,
+        )
+        self.assertTrue(ok)
+        self.assertEqual(evicted_names, [created[0][0]])
+
+        usb_pull._update_state_ok(
+            pulled=1,
+            newly_evicted=evicted_names,
+            state_path=str(self.usb_state_path),
+            out_dir=str(self.usb_ring),
+            token=self.usb_eviction_secret,
+        )
+        # Subsequent channel_down and clean ok ticks preserve valid signature
+        usb_pull._update_state_channel_down(
+            state_path=str(self.usb_state_path),
+            out_dir=str(self.usb_ring),
+            token=self.usb_eviction_secret,
+        )
+        usb_pull._update_state_ok(
+            pulled=0,
+            newly_evicted=[],
+            state_path=str(self.usb_state_path),
+            out_dir=str(self.usb_ring),
+            token=self.usb_eviction_secret,
+        )
+
+        ver = verify_ledger_and_files(
+            ledger_path=ledger_path,
+            key_path=key_path,
+            ring_dirs=(self.ring_dir, self.usb_ring),
+            check_files=True,
+            usb_state_path=self.usb_state_path,
+            usb_eviction_key_path=self.usb_eviction_key_path,
+        )
+        self.assertTrue(ver["passed"], ver)
+        self.assertEqual(ver["evicted_count"], 1)
+
+        g3 = evaluate_gate_3(
+            self.out_dir,
+            ring_dirs=(self.ring_dir, self.usb_ring),
+            check_files=True,
+            usb_state_path=self.usb_state_path,
+            usb_eviction_key_path=self.usb_eviction_key_path,
+        )
+        self.assertEqual(g3["status"], "PASS", g3)
+
+    def test_tamper_check_and_gates_fail_closed_for_missing_0640_and_symlink_eviction_keys(
+        self,
+    ) -> None:
+        self._seed_usb_segments(count=5, payload_size=512)
+        ledger_path = self.out_dir / "vault_ledger.jsonl"
+        key_path = self.out_dir / "vault_key.json"
+        # Empty evicted list in usb_pull_state.json (no evicted entries)
+        write_json_atomic(self.usb_state_path, {"status": "ok", "evicted": []})
+        write_json_atomic(
+            self.out_dir / "latest_probe.json",
+            {
+                "preflight": {
+                    "hwrng": {"live_read_ok": True},
+                    "debugfs": {"state": "DEBUGFS_READY"},
+                    "ring_manifest": {"accessible": True},
+                }
+            },
+        )
+        write_json_atomic(
+            self.out_dir / "latest_soak.json",
+            {
+                "status": "PASS",
+                "elapsed_sec": 1205.0,
+                "lab_cpu_pct": 0.4,
+                "peak_total_rss_mb": 180.0,
+                "polls": 1200,
+                "trace_pipe_errors": 0,
+                "oom_observable": True,
+                "teardown": {"failed_paths": []},
+                "enabled_after_teardown": 0,
+                "new_oom_events": [],
+            },
+        )
+
+        # Valid 0600 and 0400 keys pass tamper check with eviction_sig_invalid and never leak secret
+        for mode in (0o600, 0o400):
+            with self.subTest(valid_mode=oct(mode)):
+                os.chmod(self.usb_eviction_key_path, mode)
+                report = run_tamper_detection_check(
+                    ledger_path=ledger_path,
+                    key_path=key_path,
+                    ring_dirs=(self.ring_dir, self.usb_ring),
+                    out_dir=self.out_dir,
+                    usb_state_path=self.usb_state_path,
+                    usb_eviction_key_path=self.usb_eviction_key_path,
+                )
+                self.assertTrue(report["passed"], report)
+                self.assertTrue(report["eviction_tamper_detected"], report)
+                self.assertTrue(report["eviction_key_trusted"], report)
+                self.assertIsNone(report["eviction_key_error"])
+                err_codes = [e["err"] for e in report["eviction_tamper_errors"]]
+                self.assertIn("eviction_sig_invalid", err_codes)
+                self.assertNotIn("eviction_key_untrusted", err_codes)
+                tamper_text = (self.out_dir / "latest_tamper_check.json").read_text(
+                    encoding="utf-8"
+                )
+                self.assertNotIn(self.usb_eviction_secret, tamper_text)
+                g1 = evaluate_gate_1(
+                    self.out_dir, usb_eviction_key_path=self.usb_eviction_key_path
+                )
+                self.assertEqual(g1["status"], "PASS", g1)
+                self.assertNotIn(self.usb_eviction_secret, json.dumps(g1))
+        os.chmod(self.usb_eviction_key_path, 0o600)
+
+        # Prepare untrusted key variants: missing, 0640, and symlinked
+        missing_key = self.root / "nonexistent_eviction_key"
+        mode_0640_key = self.root / "group_readable_eviction_key"
+        mode_0640_key.write_text(self.usb_eviction_secret + "\n", encoding="utf-8")
+        os.chmod(mode_0640_key, 0o640)
+        symlink_key = self.root / "symlink_eviction_key"
+        os.symlink(self.usb_eviction_key_path, symlink_key)
+
+        bad_key_cases = [
+            ("missing", missing_key, "missing eviction key"),
+            ("mode_0640", mode_0640_key, "untrusted eviction key permissions"),
+            ("symlink", symlink_key, "refusing symlink eviction key"),
+        ]
+        for label, bad_key, expected_reason_substr in bad_key_cases:
+            with self.subTest(bad_key=label):
+                # 1. Even with a previously valid latest_tamper_check.json, Gate 1 and
+                #    evaluate_all_gates MUST fail closed on an untrusted key path.
+                valid_tamper = run_tamper_detection_check(
+                    ledger_path=ledger_path,
+                    key_path=key_path,
+                    ring_dirs=(self.ring_dir, self.usb_ring),
+                    out_dir=self.out_dir,
+                    usb_state_path=self.usb_state_path,
+                    usb_eviction_key_path=self.usb_eviction_key_path,
+                )
+                self.assertTrue(valid_tamper["passed"], valid_tamper)
+
+                g1_bad = evaluate_gate_1(self.out_dir, usb_eviction_key_path=bad_key)
+                self.assertEqual(g1_bad["status"], "FAIL", g1_bad)
+                self.assertIn(expected_reason_substr, g1_bad["reason"])
+                self.assertNotIn(self.usb_eviction_secret, json.dumps(g1_bad))
+
+                all_gates_bad = evaluate_all_gates(
+                    out_dir=self.out_dir,
+                    ring_dirs=(self.ring_dir, self.usb_ring),
+                    usb_state_path=self.usb_state_path,
+                    usb_eviction_key_path=bad_key,
+                )
+                self.assertFalse(all_gates_bad["graduation_ready"], all_gates_bad)
+                self.assertEqual(all_gates_bad["gates"][0]["status"], "FAIL")
+                self.assertIn(expected_reason_substr, all_gates_bad["gates"][0]["reason"])
+                self.assertEqual(all_gates_bad["gates"][3]["status"], "BLOCKED")
+
+                # 2. run_tamper_detection_check itself MUST fail closed with
+                #    passed=False, eviction_tamper_detected=False, and eviction_key_untrusted.
+                bad_report = run_tamper_detection_check(
+                    ledger_path=ledger_path,
+                    key_path=key_path,
+                    ring_dirs=(self.ring_dir, self.usb_ring),
+                    out_dir=self.out_dir,
+                    usb_state_path=self.usb_state_path,
+                    usb_eviction_key_path=bad_key,
+                )
+                self.assertFalse(bad_report["passed"], bad_report)
+                self.assertFalse(bad_report["eviction_tamper_detected"], bad_report)
+                self.assertFalse(bad_report["eviction_key_trusted"], bad_report)
+                self.assertIsInstance(bad_report["eviction_key_error"], str)
+                self.assertIn(expected_reason_substr, bad_report["eviction_key_error"])
+                self.assertIn(expected_reason_substr, bad_report["reason"])
+                bad_err_codes = [e["err"] for e in bad_report["eviction_tamper_errors"]]
+                self.assertIn("eviction_key_untrusted", bad_err_codes)
+                self.assertNotIn("eviction_sig_invalid", bad_err_codes)
+                self.assertNotIn(self.usb_eviction_secret, json.dumps(bad_report))
+
+                # 3. evaluate_all_gates with this bad tamper report and bad key also fails
+                all_gates_after = evaluate_all_gates(
+                    out_dir=self.out_dir,
+                    ring_dirs=(self.ring_dir, self.usb_ring),
+                    usb_state_path=self.usb_state_path,
+                    usb_eviction_key_path=bad_key,
+                )
+                self.assertFalse(all_gates_after["graduation_ready"], all_gates_after)
+                self.assertEqual(all_gates_after["gates"][0]["status"], "FAIL")
+
+    def test_gate1_fails_against_stale_tamper_report_lacking_verified_hmac_failure(
+        self,
+    ) -> None:
+        write_json_atomic(
+            self.out_dir / "latest_probe.json",
+            {
+                "preflight": {
+                    "hwrng": {"live_read_ok": True},
+                    "debugfs": {"state": "DEBUGFS_READY"},
+                    "ring_manifest": {"accessible": True},
+                }
+            },
+        )
+        base_stale_tamper = {
+            "passed": True,
+            "verified_segments": 5,
+            "live_verified_segments": 5,
+            "file_tamper_detected": True,
+            "ledger_tamper_detected": True,
+            "eviction_tamper_detected": True,
+        }
+        stale_cases = [
+            (
+                "contains_eviction_key_untrusted",
+                {
+                    **base_stale_tamper,
+                    "eviction_tamper_errors": [
+                        {
+                            "file": "usb_pull_state.json",
+                            "line": 0,
+                            "err": "eviction_key_untrusted",
+                            "detail": "missing eviction key",
+                        }
+                    ],
+                },
+                "eviction_key_untrusted",
+            ),
+            (
+                "missing_eviction_sig_invalid",
+                {
+                    **base_stale_tamper,
+                    "eviction_tamper_errors": [],
+                },
+                "missing eviction_sig_invalid",
+            ),
+            (
+                "missing_eviction_tamper_errors_field",
+                dict(base_stale_tamper),
+                "missing eviction_tamper_errors",
+            ),
+            (
+                "both_untrusted_and_sig_invalid",
+                {
+                    **base_stale_tamper,
+                    "eviction_tamper_errors": [
+                        {"err": "eviction_sig_invalid"},
+                        {"err": "eviction_key_untrusted"},
+                    ],
+                },
+                "eviction_key_untrusted",
+            ),
+            (
+                "eviction_key_trusted_false",
+                {
+                    **base_stale_tamper,
+                    "eviction_key_trusted": False,
+                    "eviction_key_error": "untrusted eviction key permissions",
+                    "eviction_tamper_errors": [{"err": "eviction_sig_invalid"}],
+                },
+                "tamper report recorded untrusted eviction key",
+            ),
+        ]
+        for label, payload, expected_substr in stale_cases:
+            with self.subTest(stale_case=label):
+                write_json_atomic(self.out_dir / "latest_tamper_check.json", payload)
+                g1 = evaluate_gate_1(
+                    self.out_dir, usb_eviction_key_path=self.usb_eviction_key_path
+                )
+                self.assertEqual(g1["status"], "FAIL", g1)
+                self.assertIn(expected_substr, g1["reason"], g1)
 
 
 if __name__ == "__main__":

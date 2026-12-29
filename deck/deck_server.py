@@ -478,6 +478,45 @@ def _upsert_op_roster(adir, entry):
         _write_op_roster(adir, roster)
 
 
+def _preserve_op_roster(adir, prev, next_portrait=None):
+    if not isinstance(prev, dict):
+        return
+    prev_portrait = prev.get("portrait")
+    if not isinstance(prev_portrait, str) or not prev_portrait:
+        return
+    if next_portrait and prev_portrait == next_portrait:
+        return
+    try:
+        validated_portrait = _validate_op_asset(prev_portrait, "image", adir)
+    except ValueError:
+        return
+    entry = dict(prev)
+    entry["portrait"] = validated_portrait
+    if "video" in entry and isinstance(entry.get("video"), str):
+        try:
+            entry["video"] = _validate_op_asset(entry["video"], "video", adir)
+        except ValueError:
+            entry["video"] = ""
+    with _OP_ROSTER_LOCK:
+        roster = _read_op_roster(adir)
+        if validated_portrait in roster:
+            return
+        rec = {}
+        name = entry.get("name")
+        if isinstance(name, str) and name.strip():
+            rec["name"] = name.strip()
+        if "video" in entry and isinstance(entry.get("video"), str):
+            rec["video"] = entry["video"]
+        src = entry.get("source")
+        if isinstance(src, str) and src in ALLOWED_OP_SOURCES:
+            rec["source"] = src
+        prompt = entry.get("prompt")
+        if isinstance(prompt, str) and prompt.strip():
+            rec["prompt"] = prompt.strip()
+        roster[validated_portrait] = rec
+        _write_op_roster(adir, roster)
+
+
 def _write_op_key(key_file, api_key):
     parent = os.path.dirname(key_file)
     if parent:
@@ -1505,56 +1544,264 @@ def estate():
         d["mac"] = None
     return d
 
-def heat(hours=6, bucket=300):
+_HEAT_FLEET_SQL = """
+WITH hist AS (
+    SELECT DISTINCT
+        r.node_id AS node_id,
+        MIN(? - 1, MAX(0, CAST((r.ts - ?) / ? AS INTEGER))) AS bkt,
+        LOWER(substr(r.key, 3)) AS bssid_lc
+    FROM rssi_hist r
+    WHERE r.ts > ? AND r.key LIKE 'w:%'
+),
+wifi_dedup AS (
+    SELECT node_id, bssid_lc, chan
+    FROM (
+        SELECT
+            node_id,
+            LOWER(bssid) AS bssid_lc,
+            chan,
+            ROW_NUMBER() OVER (
+                PARTITION BY node_id, LOWER(bssid)
+                ORDER BY COALESCE(last, 0) DESC, bssid DESC
+            ) AS rn
+        FROM wifi
+        WHERE chan IS NOT NULL
+    )
+    WHERE rn = 1
+)
+SELECT w.chan, h.bkt, COUNT(DISTINCT h.bssid_lc)
+FROM hist h
+JOIN wifi_dedup w
+  ON w.node_id = h.node_id AND w.bssid_lc = h.bssid_lc
+GROUP BY w.chan, h.bkt
+ORDER BY w.chan, h.bkt
+"""
+
+_HEAT_FLEET_NODE_SQL = """
+WITH hist AS (
+    SELECT DISTINCT
+        r.node_id AS node_id,
+        MIN(? - 1, MAX(0, CAST((r.ts - ?) / ? AS INTEGER))) AS bkt,
+        LOWER(substr(r.key, 3)) AS bssid_lc
+    FROM rssi_hist r
+    WHERE r.ts > ? AND r.key LIKE 'w:%' AND r.node_id = ?
+),
+wifi_dedup AS (
+    SELECT node_id, bssid_lc, chan
+    FROM (
+        SELECT
+            node_id,
+            LOWER(bssid) AS bssid_lc,
+            chan,
+            ROW_NUMBER() OVER (
+                PARTITION BY node_id, LOWER(bssid)
+                ORDER BY COALESCE(last, 0) DESC, bssid DESC
+            ) AS rn
+        FROM wifi
+        WHERE chan IS NOT NULL AND node_id = ?
+    )
+    WHERE rn = 1
+)
+SELECT w.chan, h.bkt, COUNT(DISTINCT h.bssid_lc)
+FROM hist h
+JOIN wifi_dedup w
+  ON w.node_id = h.node_id AND w.bssid_lc = h.bssid_lc
+GROUP BY w.chan, h.bkt
+ORDER BY w.chan, h.bkt
+"""
+
+_HEAT_LEGACY_SQL = """
+WITH hist AS (
+    SELECT DISTINCT
+        MIN(? - 1, MAX(0, CAST((r.ts - ?) / ? AS INTEGER))) AS bkt,
+        LOWER(substr(r.key, 3)) AS bssid_lc
+    FROM rssi_hist r
+    WHERE r.ts > ? AND r.key LIKE 'w:%'
+),
+wifi_dedup AS (
+    SELECT bssid_lc, chan
+    FROM (
+        SELECT
+            LOWER(bssid) AS bssid_lc,
+            chan,
+            ROW_NUMBER() OVER (
+                PARTITION BY LOWER(bssid)
+                ORDER BY COALESCE(last, 0) DESC, bssid DESC
+            ) AS rn
+        FROM wifi
+        WHERE chan IS NOT NULL
+    )
+    WHERE rn = 1
+)
+SELECT w.chan, h.bkt, COUNT(DISTINCT h.bssid_lc)
+FROM hist h
+JOIN wifi_dedup w
+  ON w.bssid_lc = h.bssid_lc
+GROUP BY w.chan, h.bkt
+ORDER BY w.chan, h.bkt
+"""
+
+
+def _heat_query_spec(t0, bucket, nb, *, has_node, node_id=None):
+    """Return (sql, params) for SQLite pre-bucketed /api/heat aggregation."""
+    t0_f = float(t0)
+    bucket_f = float(bucket)
+    if has_node:
+        if node_id is not None:
+            return _HEAT_FLEET_NODE_SQL, (nb, t0_f, bucket_f, t0_f, node_id, node_id)
+        return _HEAT_FLEET_SQL, (nb, t0_f, bucket_f, t0_f)
+    return _HEAT_LEGACY_SQL, (nb, t0_f, bucket_f, t0_f)
+
+
+def heat(hours=6, bucket=300, node_id=None):
     now = time.time()
     t0 = now - hours * 3600
+    nb = max(1, int(hours * 3600 / bucket))
     rows = []
     try:
         with contextlib.closing(s2_db()) as c:
-            rows = c.execute("select r.ts, w.chan, r.key from rssi_hist r "
-                             "join wifi w on w.bssid = substr(r.key,3) COLLATE NOCASE "
-                             "where r.ts > ? and r.key like 'w:%'", (t0,)).fetchall()
+            has_node = (
+                table_has_column(c, "rssi_hist", "node_id")
+                and table_has_column(c, "wifi", "node_id")
+            )
+            if not has_node and node_id is not None and node_id != get_local_node_id():
+                return {"ts": now, "t0": t0, "bucket": bucket, "chans": [], "grid": {}}
+            sql, params = _heat_query_spec(t0, bucket, nb, has_node=has_node, node_id=node_id)
+            rows = c.execute(sql, params).fetchall()
     except Exception:
         rows = []
-    chans = sorted(set(r[1] for r in rows if r[1] is not None))
-    nb = max(1, int(hours * 3600 / bucket))
-    seen = {}
-    for ts, chan, key in rows:
-        if chan is None: continue
-        b = min(nb - 1, max(0, int((ts - t0) / bucket)))
-        seen.setdefault((chan, b), set()).add(key.lower())
-    grid = dict((chan, [len(seen.get((chan, b), ())) for b in range(nb)]) for chan in chans)
+    grid = {}
+    for chan, bkt, cnt in rows:
+        if chan is None:
+            continue
+        row = grid.get(chan)
+        if row is None:
+            row = [0] * nb
+            grid[chan] = row
+        if 0 <= bkt < nb:
+            row[bkt] = cnt
+    chans = sorted(grid.keys())
     return {"ts": now, "t0": t0, "bucket": bucket, "chans": chans, "grid": grid}
 
 _ATLAS_IN_CHUNK = 500
 
-def atlas(n=24):
+_ATLAS_FLEET_SQL = """
+WITH ranked AS (
+    SELECT
+        bssid, ssid, chan, mhz, rssi, first, last, node_id,
+        LOWER(bssid) AS bssid_lc,
+        ROW_NUMBER() OVER (
+            PARTITION BY LOWER(bssid)
+            ORDER BY COALESCE(last, 0) DESC, bssid DESC
+        ) AS rn
+    FROM wifi
+),
+counts AS (
+    SELECT LOWER(bssid) AS bssid_lc, COUNT(DISTINCT node_id) AS node_count
+    FROM wifi
+    GROUP BY LOWER(bssid)
+)
+SELECT
+    r.bssid, r.ssid, r.chan, r.mhz, r.rssi, r.first, r.last, r.node_id,
+    c.node_count
+FROM ranked r
+JOIN counts c ON c.bssid_lc = r.bssid_lc
+WHERE r.rn = 1
+ORDER BY r.last DESC, r.bssid DESC
+LIMIT ?
+"""
+
+_ATLAS_FLEET_NODE_SQL = """
+SELECT bssid, ssid, chan, mhz, rssi, first, last, node_id, 1 AS node_count
+FROM (
+    SELECT
+        bssid, ssid, chan, mhz, rssi, first, last, node_id,
+        ROW_NUMBER() OVER (
+            PARTITION BY LOWER(bssid)
+            ORDER BY COALESCE(last, 0) DESC, bssid DESC
+        ) AS rn
+    FROM wifi
+    WHERE node_id = ?
+)
+WHERE rn = 1
+ORDER BY last DESC, bssid DESC
+LIMIT ?
+"""
+
+_ATLAS_LEGACY_SQL = """
+SELECT bssid, ssid, chan, mhz, rssi, first, last
+FROM (
+    SELECT
+        bssid, ssid, chan, mhz, rssi, first, last,
+        ROW_NUMBER() OVER (
+            PARTITION BY LOWER(bssid)
+            ORDER BY COALESCE(last, 0) DESC, bssid DESC
+        ) AS rn
+    FROM wifi
+)
+WHERE rn = 1
+ORDER BY last DESC, bssid DESC
+LIMIT ?
+"""
+
+
+def atlas(n=24, node_id=None):
     out = []
     try:
         if not n or n <= 0:
             return out
         with contextlib.closing(s2_db()) as c:
-            rows = c.execute("select bssid,ssid,chan,mhz,rssi,first,last from wifi "
-                             "order by last desc limit ?", (n,)).fetchall()
+            has_wifi_node = table_has_column(c, "wifi", "node_id")
+            if has_wifi_node:
+                if node_id is not None:
+                    rows = c.execute(_ATLAS_FLEET_NODE_SQL, (node_id, n)).fetchall()
+                else:
+                    rows = c.execute(_ATLAS_FLEET_SQL, (n,)).fetchall()
+            else:
+                local_nid = get_local_node_id()
+                if node_id is not None and node_id != local_nid:
+                    return out
+                raw_rows = c.execute(_ATLAS_LEGACY_SQL, (n,)).fetchall()
+                rows = [tuple(r) + (local_nid, 1) for r in raw_rows]
             if not rows:
                 return out
             keys = list(dict.fromkeys("w:" + r[0] for r in rows))
             selected = set(r[0].lower() for r in rows)
             labels = {}
             hist = {}
+            scope_hist_node = (
+                node_id is not None and table_has_column(c, "rssi_hist", "node_id")
+            )
             chunk_size = max(1, int(_ATLAS_IN_CHUNK))
             for i in range(0, len(keys), chunk_size):
                 chunk = keys[i:i + chunk_size]
                 ph = ",".join("?" * len(chunk))
                 for k, t in c.execute(f"select key,txt from notes where key in ({ph})", chunk):
                     labels[k] = t
-                for k, cnt in c.execute(
-                    f"select key,count(*) from rssi_hist where key in ({ph}) group by key",
-                    chunk,
-                ):
+                if scope_hist_node:
+                    hist_cur = c.execute(
+                        f"select key,count(*) from rssi_hist where node_id=? and key in ({ph}) group by key",
+                        [node_id] + chunk,
+                    )
+                else:
+                    hist_cur = c.execute(
+                        f"select key,count(*) from rssi_hist where key in ({ph}) group by key",
+                        chunk,
+                    )
+                for k, cnt in hist_cur:
                     hist[k] = cnt
             sight = {}
-            for (mac,) in c.execute("select data from events where kind='NEW_BSSID'"):
+            scope_events_node = (
+                node_id is not None and table_has_column(c, "events", "node_id")
+            )
+            if scope_events_node:
+                ev_cur = c.execute(
+                    "select data from events where kind='NEW_BSSID' and node_id=?",
+                    (node_id,),
+                )
+            else:
+                ev_cur = c.execute("select data from events where kind='NEW_BSSID'")
+            for (mac,) in ev_cur:
                 if not mac:
                     continue
                 parts = str(mac).split()
@@ -1570,7 +1817,8 @@ def atlas(n=24):
                 out.append({"bssid": b, "oui": b[:8].upper(), "ssid": r[1], "chan": r[2],
                             "mhz": r[3], "rssi": r[4], "first": first, "last": last,
                             "dwell_s": dwell_s, "hist_n": hist.get("w:" + b, 0),
-                            "sight_n": sight.get(b.lower(), 0), "label": labels.get("w:" + b, "")})
+                            "sight_n": sight.get(b.lower(), 0), "label": labels.get("w:" + b, ""),
+                            "node_id": r[7], "node_count": int(r[8])})
     except Exception:
         pass
     return out
@@ -3291,6 +3539,163 @@ def query_hists(conn, mins=40, now=None, node_id=None):
             pts.append([round(ts), v])
     return out
 
+
+HIST_ROWS_CACHE_TTL = 300.0
+_HIST_ROWS_CACHE_LOCK = threading.Lock()
+_HIST_ROWS_CACHE = {}
+
+
+def _local_day_windows_7d(now=None):
+    """Return local calendar-day (lo, hi, strict_lo) bounds from now-7d through today."""
+    now_ts = time.time() if now is None else float(now)
+    cutoff = now_ts - 7 * 86400
+    start_lt = time.localtime(cutoff)
+    y, m, d = start_lt.tm_year, start_lt.tm_mon, start_lt.tm_mday
+    windows = []
+    day_idx = 0
+    cur_lo = cutoff
+    strict_lo = True
+    while True:
+        day_idx += 1
+        next_mid = time.mktime((y, m, d + day_idx, 0, 0, 0, 0, 0, -1))
+        windows.append((cur_lo, next_mid, strict_lo))
+        if next_mid > now_ts:
+            break
+        cur_lo = next_mid
+        strict_lo = False
+    return windows
+
+
+def _count_active_days_7d(conn, key, now=None):
+    """Count distinct local calendar days with rssi_hist rows over the last 7 days via indexed EXISTS probes."""
+    active = 0
+    for lo, hi, strict_lo in _local_day_windows_7d(now=now):
+        if strict_lo:
+            hit = conn.execute(
+                "SELECT EXISTS (SELECT 1 FROM rssi_hist WHERE key=? AND ts>? AND ts<?)",
+                (key, lo, hi),
+            ).fetchone()[0]
+        else:
+            hit = conn.execute(
+                "SELECT EXISTS (SELECT 1 FROM rssi_hist WHERE key=? AND ts>=? AND ts<?)",
+                (key, lo, hi),
+            ).fetchone()[0]
+        if hit:
+            active += 1
+    return active
+
+
+def _query_presence_1h(conn, since_ts):
+    """Count distinct keys seen since since_ts using rssi_hist_keys, with legacy fallback to rssi_hist."""
+    try:
+        pres = conn.execute(
+            "SELECT COUNT(DISTINCT key) FROM rssi_hist_keys WHERE last_ts > ?",
+            (since_ts,),
+        ).fetchone()[0]
+        if pres > 0:
+            return pres
+        if conn.execute("SELECT 1 FROM rssi_hist_keys LIMIT 1").fetchone() is not None:
+            return 0
+    except sqlite3.OperationalError as exc:
+        msg = str(exc).lower()
+        if not ("no such table" in msg and "rssi_hist_keys" in msg):
+            raise
+    return conn.execute(
+        "SELECT COUNT(DISTINCT key) FROM rssi_hist WHERE ts > ?",
+        (since_ts,),
+    ).fetchone()[0]
+
+
+def _get_hist_rows(conn, db_path=None, ttl=None):
+    """Return cached rssi_hist row count keyed by RFDB path."""
+    cache_key = RFDB if db_path is None else db_path
+    cache_ttl = HIST_ROWS_CACHE_TTL if ttl is None else float(ttl)
+    now = time.monotonic()
+    with _HIST_ROWS_CACHE_LOCK:
+        entry = _HIST_ROWS_CACHE.get(cache_key)
+        if entry is not None and (now - entry[0]) < cache_ttl:
+            return entry[1]
+    count = conn.execute("SELECT COUNT(*) FROM rssi_hist").fetchone()[0]
+    with _HIST_ROWS_CACHE_LOCK:
+        if len(_HIST_ROWS_CACHE) >= 32 and cache_key not in _HIST_ROWS_CACHE:
+            _HIST_ROWS_CACHE.clear()
+        _HIST_ROWS_CACHE[cache_key] = (time.monotonic(), count)
+    return count
+
+_WIFI_ROWS_COLS = (
+    "bssid",
+    "ssid",
+    "chan",
+    "mhz",
+    "rssi",
+    "cipher",
+    "vendor",
+    "first",
+    "last",
+    "node_id",
+    "node_count",
+)
+
+_WIFI_ROWS_FLEET_SQL = """
+WITH ranked AS (
+    SELECT
+        bssid, ssid, chan, mhz, rssi, cipher, vendor, first, last, node_id,
+        LOWER(bssid) AS bssid_lc,
+        ROW_NUMBER() OVER (
+            PARTITION BY LOWER(bssid)
+            ORDER BY COALESCE(last, 0) DESC, bssid DESC
+        ) AS rn
+    FROM wifi
+),
+counts AS (
+    SELECT LOWER(bssid) AS bssid_lc, COUNT(DISTINCT node_id) AS node_count
+    FROM wifi
+    GROUP BY LOWER(bssid)
+)
+SELECT
+    r.bssid, r.ssid, r.chan, r.mhz, r.rssi, r.cipher, r.vendor, r.first, r.last, r.node_id,
+    c.node_count
+FROM ranked r
+JOIN counts c ON c.bssid_lc = r.bssid_lc
+WHERE r.rn = 1
+ORDER BY r.last DESC, r.bssid DESC
+LIMIT ?
+"""
+
+_WIFI_ROWS_FLEET_NODE_SQL = """
+SELECT bssid, ssid, chan, mhz, rssi, cipher, vendor, first, last, node_id, 1 AS node_count
+FROM (
+    SELECT
+        bssid, ssid, chan, mhz, rssi, cipher, vendor, first, last, node_id,
+        ROW_NUMBER() OVER (
+            PARTITION BY LOWER(bssid)
+            ORDER BY COALESCE(last, 0) DESC, bssid DESC
+        ) AS rn
+    FROM wifi
+    WHERE node_id = ?
+)
+WHERE rn = 1
+ORDER BY last DESC, bssid DESC
+LIMIT ?
+"""
+
+_WIFI_ROWS_LEGACY_SQL = """
+SELECT bssid, ssid, chan, mhz, rssi, cipher, vendor, first, last
+FROM (
+    SELECT
+        bssid, ssid, chan, mhz, rssi, cipher, vendor, first, last,
+        ROW_NUMBER() OVER (
+            PARTITION BY LOWER(bssid)
+            ORDER BY COALESCE(last, 0) DESC, bssid DESC
+        ) AS rn
+    FROM wifi
+)
+WHERE rn = 1
+ORDER BY last DESC, bssid DESC
+LIMIT ?
+"""
+
+
 def wifi_rows(n=24, conn=None, node_id=None):
     own = conn is None
     c = conn
@@ -3300,36 +3705,16 @@ def wifi_rows(n=24, conn=None, node_id=None):
         has_node = table_has_column(c, "wifi", "node_id")
         if has_node:
             if node_id is not None:
-                cur = c.execute(
-                    "select bssid,ssid,chan,mhz,rssi,cipher,vendor,first,last,node_id "
-                    "from wifi where node_id=? order by last desc limit ?",
-                    (node_id, n),
-                )
+                cur = c.execute(_WIFI_ROWS_FLEET_NODE_SQL, (node_id, n))
             else:
-                cur = c.execute(
-                    "select bssid,ssid,chan,mhz,rssi,cipher,vendor,first,last,node_id "
-                    "from wifi order by last desc limit ?",
-                    (n,),
-                )
-            return [
-                dict(zip(("bssid","ssid","chan","mhz","rssi","cipher","vendor","first","last","node_id"), r))
-                for r in cur
-            ]
+                cur = c.execute(_WIFI_ROWS_FLEET_SQL, (n,))
+            return [dict(zip(_WIFI_ROWS_COLS, r)) for r in cur]
         local_nid = get_local_node_id()
         if node_id is not None and node_id != local_nid:
             return []
         return [
-            dict(
-                zip(
-                    ("bssid","ssid","chan","mhz","rssi","cipher","vendor","first","last","node_id"),
-                    tuple(r) + (local_nid,),
-                )
-            )
-            for r in c.execute(
-                "select bssid,ssid,chan,mhz,rssi,cipher,vendor,first,last "
-                "from wifi order by last desc limit ?",
-                (n,),
-            )
+            dict(zip(_WIFI_ROWS_COLS, tuple(r) + (local_nid, 1)))
+            for r in c.execute(_WIFI_ROWS_LEGACY_SQL, (n,))
         ]
     except Exception:
         return []
@@ -4639,10 +5024,10 @@ _INSIGHTS_AGG_SELECT = """
     SUM(CASE WHEN r.ts >= ? THEN 1 ELSE 0 END) AS m60,
     MIN(CASE WHEN r.ts >= ? THEN r.ts END) AS first60,
     MAX(CASE WHEN r.ts >= ? THEN r.ts END) AS last60,
-    SUM(CASE WHEN r.ts >= ? THEN (r.ts - ?) / 3600.0 ELSE 0.0 END) AS sx,
-    SUM(CASE WHEN r.ts >= ? THEN r.v ELSE 0.0 END) AS sy,
-    SUM(CASE WHEN r.ts >= ? THEN ((r.ts - ?) / 3600.0) * ((r.ts - ?) / 3600.0) ELSE 0.0 END) AS sxx,
-    SUM(CASE WHEN r.ts >= ? THEN ((r.ts - ?) / 3600.0) * r.v ELSE 0.0 END) AS sxy
+    COALESCE(SUM(CASE WHEN r.ts >= ? THEN (r.ts - ?) / 3600.0 ELSE 0.0 END), 0.0) AS sx,
+    COALESCE(SUM(CASE WHEN r.ts >= ? THEN r.v ELSE 0.0 END), 0.0) AS sy,
+    COALESCE(SUM(CASE WHEN r.ts >= ? THEN ((r.ts - ?) / 3600.0) * ((r.ts - ?) / 3600.0) ELSE 0.0 END), 0.0) AS sxx,
+    COALESCE(SUM(CASE WHEN r.ts >= ? THEN ((r.ts - ?) / 3600.0) * r.v ELSE 0.0 END), 0.0) AS sxy
 """
 
 _INSIGHTS_AGG_SQL = (
@@ -4654,6 +5039,8 @@ _INSIGHTS_AGG_SQL = (
     "SELECT" + _INSIGHTS_AGG_SELECT +
     "FROM active_keys ak\n"
     "CROSS JOIN rssi_hist r ON r.key = ak.key AND r.ts >= ?\n"
+    "    AND r.ts IS NOT NULL AND typeof(r.ts) IN ('integer', 'real')\n"
+    "    AND r.v IS NOT NULL AND typeof(r.v) IN ('integer', 'real')\n"
     "GROUP BY r.key, h\n"
 )
 
@@ -4661,6 +5048,8 @@ _INSIGHTS_AGG_LEGACY_SQL = (
     "SELECT" + _INSIGHTS_AGG_SELECT +
     "FROM rssi_hist r\n"
     "WHERE r.ts >= ?\n"
+    "    AND r.ts IS NOT NULL AND typeof(r.ts) IN ('integer', 'real')\n"
+    "    AND r.v IS NOT NULL AND typeof(r.v) IN ('integer', 'real')\n"
     "GROUP BY +r.key, h\n"
 )
 
@@ -4696,35 +5085,95 @@ def insights_bundle():
             key, h, cnt, min_ts, max_ts, last_pack, peak_pack,
             m60, first60, last60, sx, sy, sxx, sxy,
         ) in cur:
+            if (
+                key is None
+                or h is None
+                or cnt is None
+                or cnt <= 0
+                or min_ts is None
+                or max_ts is None
+                or not isinstance(last_pack, str)
+                or not isinstance(peak_pack, str)
+            ):
+                continue
+            try:
+                h_i = int(h)
+                min_ts_f = float(min_ts)
+                max_ts_f = float(max_ts)
+            except (TypeError, ValueError):
+                continue
+            if not (0 <= h_i <= 23 and math.isfinite(min_ts_f) and math.isfinite(max_ts_f)):
+                continue
+            row_m60 = 0
+            row_first60 = None
+            row_last60 = None
+            row_sx = 0.0
+            row_sy = 0.0
+            row_sxx = 0.0
+            row_sxy = 0.0
+            if (
+                m60
+                and first60 is not None
+                and last60 is not None
+                and sx is not None
+                and sy is not None
+                and sxx is not None
+                and sxy is not None
+            ):
+                try:
+                    f60 = float(first60)
+                    l60 = float(last60)
+                    fsx = float(sx)
+                    fsy = float(sy)
+                    fsxx = float(sxx)
+                    fsxy = float(sxy)
+                except (TypeError, ValueError):
+                    f60 = l60 = fsx = fsy = fsxx = fsxy = float("nan")
+                if (
+                    math.isfinite(f60)
+                    and math.isfinite(l60)
+                    and math.isfinite(fsx)
+                    and math.isfinite(fsy)
+                    and math.isfinite(fsxx)
+                    and math.isfinite(fsxy)
+                ):
+                    row_m60 = int(m60)
+                    row_first60 = f60
+                    row_last60 = l60
+                    row_sx = fsx
+                    row_sy = fsy
+                    row_sxx = fsxx
+                    row_sxy = fsxy
             st = agg.get(key)
             if st is None:
                 hours = [0] * 24
-                hours[h] = cnt
+                hours[h_i] = cnt
                 agg[key] = [
-                    cnt, min_ts, max_ts, last_pack, peak_pack,
-                    hours, m60, first60, last60, sx, sy, sxx, sxy,
+                    cnt, min_ts_f, max_ts_f, last_pack, peak_pack,
+                    hours, row_m60, row_first60, row_last60,
+                    row_sx, row_sy, row_sxx, row_sxy,
                 ]
             else:
                 st[0] += cnt
-                if min_ts < st[1]:
-                    st[1] = min_ts
-                if max_ts > st[2]:
-                    st[2] = max_ts
+                if min_ts_f < st[1]:
+                    st[1] = min_ts_f
+                if max_ts_f > st[2]:
+                    st[2] = max_ts_f
                 if last_pack > st[3]:
                     st[3] = last_pack
                 if peak_pack < st[4]:
                     st[4] = peak_pack
-                st[5][h] += cnt
-                if m60:
-                    st[6] += m60
-                    if st[7] is None or first60 < st[7]:
-                        st[7] = first60
-                    if st[8] is None or last60 > st[8]:
-                        st[8] = last60
-                    st[9] += sx
-                    st[10] += sy
-                    st[11] += sxx
-                    st[12] += sxy
+                st[5][h_i] += cnt
+                if row_m60:
+                    st[6] += row_m60
+                    if st[7] is None or row_first60 < st[7]:
+                        st[7] = row_first60
+                    if st[8] is None or row_last60 > st[8]:
+                        st[8] = row_last60
+                    st[9] += row_sx
+                    st[10] += row_sy
+                    st[11] += row_sxx
+                    st[12] += row_sxy
         names = {}
         try:
             for b, nm, m in c.execute("SELECT bssid,ssid,mhz FROM wifi"):
@@ -4749,21 +5198,40 @@ def insights_bundle():
             ) = st
             if n < INSIGHTS_MIN_SAMPLES:
                 continue
-            last_rssi = float(last_pack.rsplit("|", 1)[1])
-            peak_parts = peak_pack.split("|")
-            close_v = float(peak_parts[2])
-            close_ts = float(peak_parts[3])
+            if not isinstance(last_pack, str) or not isinstance(peak_pack, str):
+                continue
+            try:
+                last_parts = last_pack.rsplit("|", 1)
+                peak_parts = peak_pack.split("|")
+                if len(last_parts) != 2 or len(peak_parts) < 4:
+                    continue
+                last_rssi = float(last_parts[1])
+                close_v = float(peak_parts[2])
+                close_ts = float(peak_parts[3])
+            except (TypeError, ValueError):
+                continue
+            if not (
+                math.isfinite(last_rssi)
+                and math.isfinite(close_v)
+                and math.isfinite(close_ts)
+            ):
+                continue
             slope = 0.0
-            denom = m60 * sxx - sx * sx
             if (
                 m60 >= INSIGHTS_MIN_SAMPLES
                 and first60 is not None
+                and last60 is not None
+                and sx is not None
+                and sy is not None
+                and sxx is not None
+                and sxy is not None
                 and (last60 - first60) >= INSIGHTS_MIN_SPAN_S
-                and denom != 0
             ):
-                raw_slope = (m60 * sxy - sx * sy) / denom
-                if abs(round(raw_slope, 2)) <= INSIGHTS_MAX_SLOPE:
-                    slope = raw_slope
+                denom = m60 * sxx - sx * sx
+                if denom != 0 and math.isfinite(denom):
+                    raw_slope = (m60 * sxy - sx * sy) / denom
+                    if math.isfinite(raw_slope) and abs(round(raw_slope, 2)) <= INSIGHTS_MAX_SLOPE:
+                        slope = raw_slope
             note = notes.get(key, "")
             out["contacts"][key] = {
                 "n": n, "last_ago": int(now - last),
@@ -5057,7 +5525,14 @@ def field_bundle():
                 if wk and wk not in seen_watch:
                     seen_watch.add(wk)
                     watch.append(wk)
-    except sqlite3.DatabaseError:
+    except sqlite3.DatabaseError as exc:
+        if getattr(_FIELD_SNAPSHOT_CTX, "raise_db_errors", False):
+            is_missing_schema = (
+                isinstance(exc, sqlite3.OperationalError)
+                and "no such table" in str(exc).lower()
+            )
+            if os.path.exists(RFDB) and not is_missing_schema:
+                raise
         return {"t0": t0, "t1": now, "mins": mins, "keys": [], "evts": [], "watch": []}
     keys_out = []
     for k, d in rows.items():
@@ -5114,9 +5589,13 @@ def field_bundle():
 
 
 FIELD_CACHE_TTL = 15.0
+FIELD_WINDOW_MAX_AGE = 60.0
+_FIELD_SNAPSHOT_CTX = threading.local()
 _FIELD_CACHE_LOCK = threading.Lock()
 _FIELD_CACHE = {
     "built_at": 0.0,
+    "window_built_at": 0.0,
+    "origin_mono": 0.0,
     "key": None,
     "payload_bytes": None,
     "etag": None,
@@ -5148,6 +5627,8 @@ def _field_only_self_wal_touch(fp_before, fp_after):
 def invalidate_field_cache():
     with _FIELD_CACHE_LOCK:
         _FIELD_CACHE["built_at"] = 0.0
+        _FIELD_CACHE["window_built_at"] = 0.0
+        _FIELD_CACHE["origin_mono"] = 0.0
         _FIELD_CACHE["key"] = None
         _FIELD_CACHE["payload_bytes"] = None
         _FIELD_CACHE["etag"] = None
@@ -5164,7 +5645,12 @@ def _serialize_field_bundle(bundle):
 
 
 def _build_field_snapshot():
-    return _serialize_field_bundle(field_bundle())
+    prev = getattr(_FIELD_SNAPSHOT_CTX, "raise_db_errors", False)
+    _FIELD_SNAPSHOT_CTX.raise_db_errors = True
+    try:
+        return _serialize_field_bundle(field_bundle())
+    finally:
+        _FIELD_SNAPSHOT_CTX.raise_db_errors = prev
 
 
 def _build_field_snapshot_with_fp(cache_key):
@@ -5176,35 +5662,56 @@ def _build_field_snapshot_with_fp(cache_key):
     return payload_bytes, etag, fp_before
 
 
-def _refresh_field_snapshot_bg(cache_key, gen, token):
+def _execute_field_refresh(cache_key, gen, refresh_flight):
     try:
         payload_bytes, etag, fingerprint = _build_field_snapshot_with_fp(cache_key)
     except Exception:
-        LOGGER.exception("Background field_bundle refresh failed")
+        LOGGER.exception("Field snapshot refresh failed")
         with _FIELD_CACHE_LOCK:
-            if _FIELD_CACHE["refreshing"].get(cache_key) is token:
+            if _FIELD_CACHE["refreshing"].get(cache_key) is refresh_flight:
                 del _FIELD_CACHE["refreshing"][cache_key]
-        return
+        refresh_flight["event"].set()
+        return None
+    except BaseException:
+        with _FIELD_CACHE_LOCK:
+            if _FIELD_CACHE["refreshing"].get(cache_key) is refresh_flight:
+                del _FIELD_CACHE["refreshing"][cache_key]
+        refresh_flight["event"].set()
+        raise
+    result = (payload_bytes, etag)
+    refresh_flight["result"] = result
     with _FIELD_CACHE_LOCK:
-        if _FIELD_CACHE["refreshing"].get(cache_key) is token:
+        if _FIELD_CACHE["refreshing"].get(cache_key) is refresh_flight:
             del _FIELD_CACHE["refreshing"][cache_key]
         if _FIELD_CACHE["generation"] == gen and RFDB == cache_key:
-            _FIELD_CACHE["built_at"] = time.monotonic()
+            now_mono = time.monotonic()
+            _FIELD_CACHE["built_at"] = now_mono
+            _FIELD_CACHE["origin_mono"] = now_mono
+            _FIELD_CACHE["window_built_at"] = time.time()
             _FIELD_CACHE["key"] = cache_key
             _FIELD_CACHE["payload_bytes"] = payload_bytes
             _FIELD_CACHE["etag"] = etag
             _FIELD_CACHE["fingerprint"] = fingerprint
+    refresh_flight["event"].set()
+    return result
 
 
-def get_field_snapshot():
+def _refresh_field_snapshot_bg(cache_key, gen, refresh_flight):
+    _execute_field_refresh(cache_key, gen, refresh_flight)
+
+
+def get_field_snapshot(if_none_match=None):
     cache_key = RFDB
     flight = None
     is_leader = False
     stale_snapshot = None
-    need_stat_check = False
+    sync_revalidate = False
+    is_refresh_leader = False
+    refresh_flight = None
     cached_fp = None
+    cached_window_built_at = 0.0
+    cached_origin_mono = 0.0
     cached_gen = None
-    refresh_args = None
 
     with _FIELD_CACHE_LOCK:
         now_mono = time.monotonic()
@@ -5212,13 +5719,19 @@ def get_field_snapshot():
             stale_snapshot = (_FIELD_CACHE["payload_bytes"], _FIELD_CACHE["etag"])
             if (now_mono - _FIELD_CACHE["built_at"]) < FIELD_CACHE_TTL:
                 return stale_snapshot
-            if cache_key not in _FIELD_CACHE["refreshing"]:
-                token = object()
-                _FIELD_CACHE["refreshing"][cache_key] = token
-                need_stat_check = True
+            sync_revalidate = _etag_matches(if_none_match, stale_snapshot[1])
+            refresh_flight = _FIELD_CACHE["refreshing"].get(cache_key)
+            if refresh_flight is None:
+                refresh_flight = {
+                    "event": threading.Event(),
+                    "result": None,
+                }
+                _FIELD_CACHE["refreshing"][cache_key] = refresh_flight
+                is_refresh_leader = True
                 cached_fp = _FIELD_CACHE["fingerprint"]
+                cached_window_built_at = _FIELD_CACHE["window_built_at"]
+                cached_origin_mono = _FIELD_CACHE["origin_mono"]
                 cached_gen = _FIELD_CACHE["generation"]
-                refresh_args = (cache_key, cached_gen, token)
         else:
             flight = _FIELD_CACHE["inflight"].get(cache_key)
             if flight is None:
@@ -5232,41 +5745,62 @@ def get_field_snapshot():
                 is_leader = True
 
     if stale_snapshot is not None:
-        if need_stat_check:
-            spawn_refresh = False
+        if not is_refresh_leader:
+            if sync_revalidate and refresh_flight is not None:
+                refresh_flight["event"].wait()
+                if refresh_flight["result"] is not None:
+                    return refresh_flight["result"]
+            return stale_snapshot
+
+        handed_to_bg = False
+        try:
+            current_fp = _field_source_fingerprint(cache_key)
+            window_expired = (
+                abs(time.time() - cached_window_built_at) >= FIELD_WINDOW_MAX_AGE
+                or (time.monotonic() - cached_origin_mono) >= FIELD_WINDOW_MAX_AGE
+            )
+            if not window_expired and cached_fp is not None and current_fp == cached_fp:
+                with _FIELD_CACHE_LOCK:
+                    if _FIELD_CACHE["refreshing"].get(cache_key) is refresh_flight:
+                        del _FIELD_CACHE["refreshing"][cache_key]
+                    if (
+                        _FIELD_CACHE["generation"] == cached_gen
+                        and _FIELD_CACHE["key"] == cache_key
+                        and _FIELD_CACHE["fingerprint"] == current_fp
+                    ):
+                        _FIELD_CACHE["built_at"] = time.monotonic()
+                refresh_flight["result"] = stale_snapshot
+                refresh_flight["event"].set()
+                return stale_snapshot
+
+            if sync_revalidate:
+                refreshed = _execute_field_refresh(cache_key, cached_gen, refresh_flight)
+                if refreshed is not None:
+                    return refreshed
+                return stale_snapshot
+
             try:
-                current_fp = _field_source_fingerprint(cache_key)
-                if cached_fp is not None and current_fp == cached_fp:
-                    with _FIELD_CACHE_LOCK:
-                        if _FIELD_CACHE["refreshing"].get(cache_key) is refresh_args[2]:
-                            del _FIELD_CACHE["refreshing"][cache_key]
-                        if (
-                            _FIELD_CACHE["generation"] == cached_gen
-                            and _FIELD_CACHE["key"] == cache_key
-                            and _FIELD_CACHE["fingerprint"] == current_fp
-                        ):
-                            _FIELD_CACHE["built_at"] = time.monotonic()
-                    return stale_snapshot
-                spawn_refresh = True
+                t = threading.Thread(
+                    target=_refresh_field_snapshot_bg,
+                    args=(cache_key, cached_gen, refresh_flight),
+                    daemon=True,
+                    name="field-snapshot-refresh",
+                )
+                t.start()
+                handed_to_bg = True
             except Exception:
                 with _FIELD_CACHE_LOCK:
-                    if _FIELD_CACHE["refreshing"].get(cache_key) is refresh_args[2]:
+                    if _FIELD_CACHE["refreshing"].get(cache_key) is refresh_flight:
                         del _FIELD_CACHE["refreshing"][cache_key]
-                raise
-            if spawn_refresh:
-                try:
-                    t = threading.Thread(
-                        target=_refresh_field_snapshot_bg,
-                        args=refresh_args,
-                        daemon=True,
-                        name="field-snapshot-refresh",
-                    )
-                    t.start()
-                except Exception:
-                    with _FIELD_CACHE_LOCK:
-                        if _FIELD_CACHE["refreshing"].get(cache_key) is refresh_args[2]:
-                            del _FIELD_CACHE["refreshing"][cache_key]
-        return stale_snapshot
+                refresh_flight["event"].set()
+            return stale_snapshot
+        except BaseException:
+            if not handed_to_bg:
+                with _FIELD_CACHE_LOCK:
+                    if _FIELD_CACHE["refreshing"].get(cache_key) is refresh_flight:
+                        del _FIELD_CACHE["refreshing"][cache_key]
+                refresh_flight["event"].set()
+            raise
 
     if not is_leader:
         flight["event"].wait()
@@ -5280,7 +5814,10 @@ def get_field_snapshot():
         flight["result"] = result
         with _FIELD_CACHE_LOCK:
             if _FIELD_CACHE["generation"] == flight["generation"] and RFDB == cache_key:
-                _FIELD_CACHE["built_at"] = time.monotonic()
+                now_mono = time.monotonic()
+                _FIELD_CACHE["built_at"] = now_mono
+                _FIELD_CACHE["origin_mono"] = now_mono
+                _FIELD_CACHE["window_built_at"] = time.time()
                 _FIELD_CACHE["key"] = cache_key
                 _FIELD_CACHE["payload_bytes"] = payload_bytes
                 _FIELD_CACHE["etag"] = etag
@@ -5791,8 +6328,9 @@ class H(BaseHTTPRequestHandler):
         for fn in sorted(os.listdir(adir)):
             if fn.lower().endswith(ALLOWED_OP_IMAGE_EXTS) and os.path.isfile(os.path.join(adir, fn)):
                 portrait = '/assets/' + fn
-                name = os.path.splitext(fn)[0].upper()
-                video = '/assets/operator_splash.mp4' if (has_splash and fn in ('operator_hud.webp', 'operator_hud.png')) else ''
+                is_default_hud = fn in ('operator_hud.webp', 'operator_hud.png')
+                name = 'RECON01' if is_default_hud else os.path.splitext(fn)[0].upper()
+                video = '/assets/operator_splash.mp4' if (has_splash and is_default_hud) else ''
                 source = 'grok' if fn.lower().startswith('grok_') else 'local'
                 prompt = None
                 meta = roster.get(portrait)
@@ -5934,6 +6472,7 @@ class H(BaseHTTPRequestHandler):
                 return {'ok': False, 'err': 'unsupported or invalid image data'}
             adir = os.path.join(DECK_DIR, 'assets')
             os.makedirs(adir, exist_ok=True)
+            prev = dict(self._op_active())
             ts = int(time.time())
             op_id = f'grok_{ts}_{secrets.token_hex(4)}'
             fn = f'{op_id}{img_ext}'
@@ -5942,6 +6481,7 @@ class H(BaseHTTPRequestHandler):
             op_name = raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else f'GROK-{str(ts)[-4:]}'
             active = {'id': op_id, 'name': op_name.upper(), 'video': '', 'portrait': '/assets/' + fn, 'source': 'grok', 'prompt': prompt}
             _write_op_active(adir, active)
+            _preserve_op_roster(adir, prev, next_portrait=active['portrait'])
             _upsert_op_roster(adir, active)
             if should_save_key:
                 try:
@@ -6039,9 +6579,17 @@ class H(BaseHTTPRequestHandler):
         elif path_only == "/api/estate":
             self._send(200, json.dumps(estate()))
         elif path_only == "/api/heat":
-            self._send(200, json.dumps(heat()))
+            node_id, ok_nid = _parse_node_id_query(self.path)
+            if not ok_nid:
+                self._send(400, json.dumps({"ok": False, "err": "invalid_node_id"}))
+                return
+            self._send(200, json.dumps(heat(node_id=node_id)))
         elif path_only == "/api/atlas":
-            self._send(200, json.dumps(atlas()))
+            node_id, ok_nid = _parse_node_id_query(self.path)
+            if not ok_nid:
+                self._send(400, json.dumps({"ok": False, "err": "invalid_node_id"}))
+                return
+            self._send(200, json.dumps(atlas(node_id=node_id)))
         elif path_only == "/api/lte_truth":
             self._send(200, json.dumps(lte_truth()))
         elif path_only == "/api/acks":
@@ -6165,12 +6713,16 @@ class H(BaseHTTPRequestHandler):
                 self._send_json_error(500, "internal server error")
         elif path_only == "/api/field":
             try:
-                payload_bytes, etag = get_field_snapshot()
                 inm = self.headers.get("If-None-Match")
+                payload_bytes, etag = get_field_snapshot(if_none_match=inm)
+                hdrs = {"ETag": etag, "Cache-Control": "no-cache"}
                 if _etag_matches(inm, etag):
-                    self._send(304, b"", "application/json", extra_headers={"ETag": etag})
+                    self._send(304, b"", "application/json", extra_headers=hdrs)
                     return
-                self._send(200, payload_bytes, "application/json", extra_headers={"ETag": etag})
+                self._send(200, payload_bytes, "application/json", extra_headers=hdrs)
+            except sqlite3.DatabaseError as exc:
+                LOGGER.warning("Database error on %s: %s", path_only, exc)
+                self._send_json_error(503, "field database temporarily unavailable")
             except Exception:
                 LOGGER.exception("API error on %s", path_only)
                 self._send_json_error(500, "internal server error")
@@ -6237,7 +6789,10 @@ class H(BaseHTTPRequestHandler):
         out = {"key": key, "hist": [], "facts": None, "note": "", "watch": False}
         with contextlib.closing(s2_db()) as c:
             if key.startswith("w:"):
-                r = c.execute("SELECT bssid,ssid,chan,mhz,rssi,cipher,vendor,first,last FROM wifi WHERE bssid=?", (key[2:],)).fetchone()
+                r = c.execute(
+                    "SELECT bssid,ssid,chan,mhz,rssi,cipher,vendor,first,last FROM wifi WHERE bssid=? ORDER BY last DESC LIMIT 1",
+                    (key[2:],),
+                ).fetchone()
                 if r:
                     out["facts"] = dict(zip(("bssid", "ssid", "chan", "mhz", "rssi", "cipher", "vendor", "first", "last"), r))
             elif lte_pci is not None:
@@ -6263,10 +6818,7 @@ class H(BaseHTTPRequestHandler):
                 w = c.execute("SELECT ts FROM watch WHERE key=?", (key,)).fetchone()
             if n: out["note"] = n[0]
             if w: out["watch"] = True
-            days = set()
-            for ts, v in c.execute("SELECT ts,v FROM rssi_hist WHERE key=? AND ts>?", (key, time.time() - 7 * 86400)):
-                days.add(time.strftime("%Y%m%d", time.localtime(ts)))
-            out["active_days_7d"] = len(days)
+            out["active_days_7d"] = _count_active_days_7d(c, key)
         self._send(200, json.dumps(out))
 
     def hists_api(self, mins=40):
@@ -6294,10 +6846,15 @@ class H(BaseHTTPRequestHandler):
                     seen_watch.add(wk)
                     watch.append(wk)
             occ = {}
-            for b, nn in c.execute('SELECT CASE WHEN mhz>4900 THEN "5G" WHEN mhz>2480 THEN "SUB5" ELSE "2.4G" END,COUNT(*) FROM wifi GROUP BY 1'):
+            for b, nn in c.execute(
+                "SELECT CASE WHEN CAST(mhz AS INTEGER) > 4900 THEN '5G' "
+                "WHEN CAST(mhz AS INTEGER) > 2480 THEN 'SUB5' ELSE '2.4G' END, "
+                "COUNT(DISTINCT LOWER(bssid)) FROM wifi "
+                "WHERE mhz IS NOT NULL AND CAST(mhz AS INTEGER) > 0 GROUP BY 1"
+            ):
                 occ[b] = nn
-            pres = c.execute("SELECT COUNT(DISTINCT key) FROM rssi_hist WHERE ts>?", (time.time() - 3600,)).fetchone()[0]
-            hist_n = c.execute("SELECT COUNT(*) FROM rssi_hist").fetchone()[0]
+            pres = _query_presence_1h(c, time.time() - 3600)
+            hist_n = _get_hist_rows(c, db_path=RFDB)
         self._send(200, json.dumps({"watch": watch, "occ": occ, "presence_1h": pres, "hist_rows": hist_n}))
 
     def do_POST(self):
@@ -6361,6 +6918,7 @@ class H(BaseHTTPRequestHandler):
                 adir = os.path.join(DECK_DIR, 'assets')
                 os.makedirs(adir, exist_ok=True)
                 cur = self._op_active()
+                prev = dict(cur)
                 prev_portrait = cur.get('portrait', '')
                 if 'portrait' in p:
                     cur['portrait'] = _validate_op_asset(p['portrait'], 'image', adir)
@@ -6381,6 +6939,8 @@ class H(BaseHTTPRequestHandler):
                     raise ValueError('invalid source')
                 cur['source'] = src
                 _write_op_active(adir, cur)
+                if cur['portrait'] != prev_portrait:
+                    _preserve_op_roster(adir, prev, next_portrait=cur['portrait'])
                 _upsert_op_roster(adir, cur)
                 self._send(200, json.dumps({'ok': True, 'active': cur}))
             except Exception as e:
