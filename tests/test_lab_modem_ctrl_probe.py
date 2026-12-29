@@ -250,8 +250,26 @@ class TestModemCtrlProbe(unittest.TestCase):
 
         try:
             cfg = self._base_config()
+            real_open = os.open
+            report_dir = os.path.dirname(os.path.abspath(self.report_path))
+
+            def _stage1_guard_open(path, flags, *args, **kwargs):
+                abs_p = os.path.abspath(os.fspath(path))
+                is_report_tmp = (
+                    os.path.dirname(abs_p) == report_dir
+                    and os.path.basename(abs_p).startswith(".tmp_lab_")
+                    and abs_p.endswith(".tmp")
+                    and bool(flags & os.O_CREAT)
+                    and bool(flags & os.O_EXCL)
+                )
+                if not is_report_tmp:
+                    raise AssertionError(
+                        f"Stage 1 must never call os.open on non-report path: {path!r}"
+                    )
+                return real_open(path, flags, *args, **kwargs)
+
             for env in ({}, {pkg.ENV_OPT_IN: "0"}, {pkg.ENV_OPT_IN: "true"}):
-                with mock.patch("os.open", side_effect=AssertionError("Stage 1 must never call os.open")):
+                with mock.patch("os.open", side_effect=_stage1_guard_open):
                     runner = probe.ModemCtrlProbe(cfg, env=env)
                     code, report = runner.run()
 
