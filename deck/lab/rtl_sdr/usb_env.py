@@ -181,45 +181,56 @@ def inspect_dev_bus_usb(
         bus_num = int(bus_dir.name)
         try:
             dev_entries = sorted(p for p in bus_dir.iterdir() if p.name.isdigit())
+        except FileNotFoundError:
+            continue
         except OSError as exc:
+            result["accessible"] = False
             result["errors"].append(f"failed to list {bus_dir}: {exc}")
             continue
         for dev_path in dev_entries:
             dev_num = int(dev_path.name)
-            result["total_nodes"] += 1
             meta = inspect_devnode(dev_path)
-            if meta["readable"] and meta["writable"]:
-                result["rw_nodes"] += 1
-            elif meta["readable"]:
-                result["ro_nodes"] += 1
-            else:
+            if not meta["readable"]:
+                result["total_nodes"] += 1
                 result["inaccessible_nodes"] += 1
+                continue
 
-            if meta["readable"]:
-                try:
-                    with open(dev_path, "rb") as fh:
-                        raw = fh.read(USB_DESC_SIZE)
-                    desc = parse_usb_device_descriptor(raw)
-                    if desc:
-                        result["all_devices_count"] += 1
-                        if is_rtl_vid_pid(desc["vid"], desc["pid"], include_extended=include_extended):
-                            dev_info = UsbDeviceInfo(
-                                vid=desc["vid"],
-                                pid=desc["pid"],
-                                bus=bus_num,
-                                dev=dev_num,
-                                devnode=str(dev_path),
-                                devnode_readable=meta["readable"],
-                                devnode_writable=meta["writable"],
-                                devnode_mode=meta["mode"],
-                                devnode_uid=meta["uid"],
-                                devnode_gid=meta["gid"],
-                                source="dev_bus_usb",
-                                is_primary_rtl=(desc["vid"], desc["pid"]) in PRIMARY_RTL_VID_PIDS,
-                            )
-                            result["rtl_devices"].append(dev_info.to_dict())
-                except OSError as exc:
-                    result["errors"].append(f"read {dev_path}: {exc}")
+            try:
+                with open(dev_path, "rb") as fh:
+                    raw = fh.read(USB_DESC_SIZE)
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                result["total_nodes"] += 1
+                result["inaccessible_nodes"] += 1
+                result["errors"].append(f"read {dev_path}: {exc}")
+                continue
+
+            result["total_nodes"] += 1
+            if meta["writable"]:
+                result["rw_nodes"] += 1
+            else:
+                result["ro_nodes"] += 1
+
+            desc = parse_usb_device_descriptor(raw)
+            if desc:
+                result["all_devices_count"] += 1
+                if is_rtl_vid_pid(desc["vid"], desc["pid"], include_extended=include_extended):
+                    dev_info = UsbDeviceInfo(
+                        vid=desc["vid"],
+                        pid=desc["pid"],
+                        bus=bus_num,
+                        dev=dev_num,
+                        devnode=str(dev_path),
+                        devnode_readable=meta["readable"],
+                        devnode_writable=meta["writable"],
+                        devnode_mode=meta["mode"],
+                        devnode_uid=meta["uid"],
+                        devnode_gid=meta["gid"],
+                        source="dev_bus_usb",
+                        is_primary_rtl=(desc["vid"], desc["pid"]) in PRIMARY_RTL_VID_PIDS,
+                    )
+                    result["rtl_devices"].append(dev_info.to_dict())
 
     return result
 
