@@ -6,7 +6,7 @@ import calendar
 import errno
 import json
 import os
-import shutil
+import stat
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -22,6 +22,7 @@ from . import (
 try:
     from deck.lab.runtime import (
         acquire_exclusive_lock,
+        append_regular_bytes as _runtime_append_regular_bytes,
         is_opt_in_enabled as _runtime_is_opt_in_enabled,
         measure_self_rss_mb,
         release_exclusive_lock,
@@ -34,6 +35,7 @@ except ImportError:  # pragma: no cover - direct script execution inside chroot
         sys.path.append(_lab_dir)
     from runtime import (  # type: ignore
         acquire_exclusive_lock,
+        append_regular_bytes as _runtime_append_regular_bytes,
         is_opt_in_enabled as _runtime_is_opt_in_enabled,
         measure_self_rss_mb,
         release_exclusive_lock,
@@ -111,47 +113,101 @@ def copy_truncate_rotate(
     Preserves the file inode so active tail readers do not break, while bounding
     total on-disk telemetry size.
     """
-    path_str = str(path)
+    path_str = os.fspath(path)
     if max_bytes <= 0:
+        return False
+    if os.path.islink(path_str):
         return False
     try:
         st = os.lstat(path_str)
     except OSError:
         return False
-    if os.path.islink(path_str) or st.st_size < max_bytes:
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode) or st.st_size < max_bytes:
         return False
 
-    if max_backups > 0:
-        oldest = f"{path_str}.{max_backups}"
-        if os.path.lexists(oldest):
+    open_flags = (
+        os.O_RDWR
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
+    try:
+        fd = os.open(path_str, open_flags)
+    except OSError:
+        return False
+
+    try:
+        fd_st = os.fstat(fd)
+        if not stat.S_ISREG(fd_st.st_mode) or fd_st.st_size < max_bytes:
+            return False
+
+        if max_backups > 0:
+            oldest = f"{path_str}.{max_backups}"
+            if os.path.lexists(oldest):
+                try:
+                    os.unlink(oldest)
+                except OSError:
+                    pass
+            for idx in range(max_backups - 1, 0, -1):
+                src = f"{path_str}.{idx}"
+                dst = f"{path_str}.{idx + 1}"
+                try:
+                    src_st = os.lstat(src)
+                except OSError:
+                    continue
+                if stat.S_ISREG(src_st.st_mode):
+                    if os.path.lexists(dst):
+                        try:
+                            os.unlink(dst)
+                        except OSError:
+                            pass
+                    os.replace(src, dst)
+            first = f"{path_str}.1"
+            if os.path.lexists(first):
+                try:
+                    os.unlink(first)
+                except OSError:
+                    pass
+            dst_flags = (
+                os.O_WRONLY
+                | os.O_CREAT
+                | os.O_TRUNC
+                | getattr(os, "O_NOFOLLOW", 0)
+            )
+            dst_fd = os.open(first, dst_flags, 0o644)
+            dst_owned = True
             try:
-                os.unlink(oldest)
-            except OSError:
-                pass
-        for idx in range(max_backups - 1, 0, -1):
-            src = f"{path_str}.{idx}"
-            dst = f"{path_str}.{idx + 1}"
-            if os.path.isfile(src) and not os.path.islink(src):
-                if os.path.lexists(dst):
+                dst_st = os.fstat(dst_fd)
+                if not stat.S_ISREG(dst_st.st_mode):
+                    raise OSError(errno.EINVAL, "not a regular file", first)
+                os.lseek(fd, 0, os.SEEK_SET)
+                dst_fh = os.fdopen(dst_fd, "wb")
+                dst_owned = False
+                with dst_fh:
+                    while True:
+                        chunk = os.read(fd, 65536)
+                        if not chunk:
+                            break
+                        dst_fh.write(chunk)
+                    dst_fh.flush()
+            except BaseException:
+                if dst_owned:
                     try:
-                        os.unlink(dst)
+                        os.close(dst_fd)
                     except OSError:
                         pass
-                os.replace(src, dst)
-        first = f"{path_str}.1"
-        if os.path.lexists(first):
+                raise
             try:
-                os.unlink(first)
+                os.chmod(first, 0o644)
             except OSError:
                 pass
-        shutil.copyfile(path_str, first)
+
+        os.ftruncate(fd, 0)
+        return True
+    finally:
         try:
-            os.chmod(first, 0o644)
+            os.close(fd)
         except OSError:
             pass
-
-    os.truncate(path_str, 0)
-    return True
 
 
 def append_jsonl_bounded(
@@ -165,12 +221,23 @@ def append_jsonl_bounded(
     Returns True if a copy-truncate rotation occurred before appending.
     """
     target = Path(path)
+    target_str = os.fspath(target)
+    if os.path.islink(target_str):
+        raise OSError(errno.ELOOP, "refusing symlink target", target_str)
+    try:
+        st = os.lstat(target_str)
+    except FileNotFoundError:
+        pass
+    else:
+        if stat.S_ISLNK(st.st_mode):
+            raise OSError(errno.ELOOP, "refusing symlink target", target_str)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, "not a regular file", target_str)
+
     target.parent.mkdir(parents=True, exist_ok=True)
     rotated = copy_truncate_rotate(target, max_bytes=max_bytes, max_backups=max_backups)
-    line = json.dumps(record, sort_keys=True) + "\n"
-    with open(target, "a", encoding="utf-8") as fh:
-        fh.write(line)
-        fh.flush()
+    line = (json.dumps(record, sort_keys=True) + "\n").encode("utf-8")
+    _runtime_append_regular_bytes(target_str, line, create_parent=False)
     return rotated
 
 
