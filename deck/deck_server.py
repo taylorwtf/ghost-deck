@@ -5176,8 +5176,20 @@ def insights_bundle():
                     st[12] += row_sxy
         names = {}
         try:
-            for b, nm, m in c.execute("SELECT bssid,ssid,mhz FROM wifi"):
-                names["w:" + b] = nm or "<hidden>"
+            for b, nm in c.execute(
+                "SELECT bssid, ssid FROM ("
+                "SELECT bssid, ssid, "
+                "ROW_NUMBER() OVER ("
+                "PARTITION BY LOWER(bssid) "
+                "ORDER BY COALESCE(last, 0) DESC, bssid DESC"
+                ") AS rn "
+                "FROM wifi"
+                ") WHERE rn = 1"
+            ):
+                if b:
+                    label = nm or "<hidden>"
+                    names["w:" + b] = label
+                    names.setdefault("w:" + b.lower(), label)
         except Exception:
             pass
         notes = {}
@@ -6847,10 +6859,18 @@ class H(BaseHTTPRequestHandler):
                     watch.append(wk)
             occ = {}
             for b, nn in c.execute(
+                "WITH ranked AS ("
+                "SELECT bssid, mhz, "
+                "ROW_NUMBER() OVER ("
+                "PARTITION BY LOWER(bssid) "
+                "ORDER BY COALESCE(last, 0) DESC, bssid DESC"
+                ") AS rn "
+                "FROM wifi"
+                ") "
                 "SELECT CASE WHEN CAST(mhz AS INTEGER) > 4900 THEN '5G' "
                 "WHEN CAST(mhz AS INTEGER) > 2480 THEN 'SUB5' ELSE '2.4G' END, "
-                "COUNT(DISTINCT LOWER(bssid)) FROM wifi "
-                "WHERE mhz IS NOT NULL AND CAST(mhz AS INTEGER) > 0 GROUP BY 1"
+                "COUNT(DISTINCT LOWER(bssid)) FROM ranked "
+                "WHERE rn = 1 AND mhz IS NOT NULL AND CAST(mhz AS INTEGER) > 0 GROUP BY 1"
             ):
                 occ[b] = nn
             pres = _query_presence_1h(c, time.time() - 3600)

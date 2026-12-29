@@ -1546,6 +1546,41 @@ class TestFleetHttpEndpointsAndFiltering(unittest.TestCase):
         finally:
             conn.close()
 
+    def test_meta_api_deduplicates_fleet_wifi_band_occupancy_by_latest_timestamp(self):
+        conn = sqlite3.connect(self.db_path)
+        try:
+            conn.execute("DELETE FROM wifi")
+            conn.executemany(
+                "INSERT INTO wifi (bssid, ssid, chan, mhz, rssi, cipher, vendor, first, last, node_id) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    # 1) Single physical BSSID seen on 2.4G (older, node-z) and 5G (newer, node-a):
+                    #    must count ONCE under 5G only.
+                    ("aa:bb:cc:dd:ee:01", "DualBandAP", 36, 5180, -52, "WPA2", "V", self.now - 200, self.now - 10, "node-a"),
+                    ("aa:bb:cc:dd:ee:01", "", 6, 2437, -70, "WPA2", "V", self.now - 800, self.now - 400, "node-z"),
+                    # 2) Mixed-case BSSID seen on SUB5 (newer) and 2.4G (older): must count ONCE under SUB5.
+                    ("AA:BB:CC:DD:EE:02", "Sub5AP", 1, 3550, -55, "WPA2", "V", self.now - 150, self.now - 5, "node-a"),
+                    ("aa:bb:cc:dd:ee:02", "Sub5AP", 11, 2462, -68, "WPA2", "V", self.now - 500, self.now - 250, "node-z"),
+                    # 3) Winning row has NULL mhz; older row has valid 2.4G mhz -> excluded from occ.
+                    ("aa:bb:cc:dd:ee:03", "NullMhzLatest", 0, None, -60, "WPA2", "V", self.now - 100, self.now - 5, "node-a"),
+                    ("aa:bb:cc:dd:ee:03", "NullMhzLatest", 6, 2437, -65, "WPA2", "V", self.now - 500, self.now - 300, "node-z"),
+                    # 4) Winning row has mhz = 0; older row has valid 5G mhz -> excluded from occ.
+                    ("aa:bb:cc:dd:ee:04", "ZeroMhzLatest", 0, 0, -61, "WPA2", "V", self.now - 100, self.now - 5, "node-a"),
+                    ("aa:bb:cc:dd:ee:04", "ZeroMhzLatest", 44, 5220, -66, "WPA2", "V", self.now - 500, self.now - 300, "node-z"),
+                    # 5) Positive last beats NULL last -> counts ONCE under 2.4G.
+                    ("aa:bb:cc:dd:ee:05", "NullLastLoser", 1, 2412, -58, "WPA2", "V", self.now - 200, self.now - 20, "node-a"),
+                    ("aa:bb:cc:dd:ee:05", "NullLastLoser", 149, 5745, -72, "WPA2", "V", self.now - 600, None, "node-z"),
+                ],
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        status, raw = self._req("GET", "/api/meta")
+        self.assertEqual(status, 200, raw)
+        meta = json.loads(raw)
+        self.assertEqual(meta["occ"], {"5G": 1, "SUB5": 1, "2.4G": 1})
+
 
 if __name__ == "__main__":
     unittest.main()

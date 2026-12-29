@@ -456,6 +456,88 @@ class TestInsightsSqliteAggregation(unittest.TestCase):
         self.assertNotIn("w:bb:00:00:00:00:03", actual["contacts"])
         self.assertNotIn("w:bb:00:00:00:00:04", actual["contacts"])
 
+    def test_multi_node_wifi_labels_pick_latest_observation(self):
+        cur_h = 473100
+        fixed_now = cur_h * 3600 + 1800.0
+        conn = sqlite3.connect(self.db_path)
+        try:
+            conn.executescript(
+                """
+                CREATE TABLE notes (key TEXT PRIMARY KEY, txt TEXT);
+                CREATE TABLE wifi (
+                    bssid TEXT, ssid TEXT, chan INT, mhz INT,
+                    rssi INT, cipher TEXT, vendor TEXT, first REAL, last REAL,
+                    node_id TEXT NOT NULL DEFAULT 'tb-x704v',
+                    PRIMARY KEY(node_id, bssid)
+                );
+                CREATE TABLE rssi_hist (
+                    key TEXT, ts REAL, v REAL, node_id TEXT NOT NULL DEFAULT 'tb-x704v'
+                );
+                CREATE INDEX idx_rssi_hist_ts ON rssi_hist(ts);
+                CREATE INDEX idx_rssi_hist_key_ts ON rssi_hist(key, ts);
+                CREATE INDEX idx_rssi_hist_node_ts ON rssi_hist(node_id, ts);
+                """
+            )
+            rfdb_fleet.ensure_rssi_hist_keys(conn)
+
+            # 1) Newer non-empty SSID on 'node-a' vs older empty SSID on 'node-z'
+            #    (node-z sorts after node-a in PK index scan order).
+            b1 = "aa:bb:cc:dd:ee:11"
+            conn.executemany(
+                "INSERT INTO wifi VALUES (?,?,?,?,?,?,?,?,?,?)",
+                [
+                    (b1, "FreshFleetSSID", 36, 5180, -52, "WPA2", "V", fixed_now - 300, fixed_now - 10, "node-a"),
+                    (b1, "", 6, 2437, -70, "WPA2", "V", fixed_now - 900, fixed_now - 500, "node-z"),
+                ],
+            )
+
+            # 2) Newer empty SSID on 'node-a' beats older non-empty SSID on 'node-z' -> '<hidden>'
+            b2 = "aa:bb:cc:dd:ee:22"
+            conn.executemany(
+                "INSERT INTO wifi VALUES (?,?,?,?,?,?,?,?,?,?)",
+                [
+                    (b2, "", 36, 5180, -58, "WPA2", "V", fixed_now - 300, fixed_now - 5, "node-a"),
+                    (b2, "StaleSSID", 6, 2437, -65, "WPA2", "V", fixed_now - 900, fixed_now - 400, "node-z"),
+                ],
+            )
+
+            # 3) Positive timestamp beats NULL last (COALESCE(last, 0))
+            b3 = "aa:bb:cc:dd:ee:33"
+            conn.executemany(
+                "INSERT INTO wifi VALUES (?,?,?,?,?,?,?,?,?,?)",
+                [
+                    (b3, "ValidTsSSID", 6, 2437, -60, "WPA2", "V", fixed_now - 200, fixed_now - 20, "node-a"),
+                    (b3, "", 6, 2437, -75, "WPA2", "V", fixed_now - 900, None, "node-z"),
+                ],
+            )
+
+            # 4) Mixed-case BSSID across nodes: newer uppercase row wins for lowercase rssi_hist key
+            b4_lower = "aa:bb:cc:dd:ee:44"
+            conn.executemany(
+                "INSERT INTO wifi VALUES (?,?,?,?,?,?,?,?,?,?)",
+                [
+                    (b4_lower.upper(), "UpperCaseWinner", 149, 5745, -48, "WPA3", "V", fixed_now - 100, fixed_now - 5, "node-a"),
+                    (b4_lower, "LowerCaseStale", 1, 2412, -72, "WPA2", "V", fixed_now - 600, fixed_now - 300, "node-z"),
+                ],
+            )
+
+            hist_rows = []
+            for b in (b1, b2, b3, b4_lower):
+                for i in range(6):
+                    hist_rows.append(("w:" + b, fixed_now - 300.0 + i * 30.0, -62.0, "node-a"))
+            conn.executemany("INSERT INTO rssi_hist(key, ts, v, node_id) VALUES (?,?,?,?)", hist_rows)
+            conn.commit()
+        finally:
+            conn.close()
+
+        with mock.patch.object(deck_server.time, "time", return_value=fixed_now):
+            actual = deck_server.insights_bundle()
+
+        self.assertEqual(actual["contacts"]["w:" + b1]["label"], "FreshFleetSSID")
+        self.assertEqual(actual["contacts"]["w:" + b2]["label"], "<hidden>")
+        self.assertEqual(actual["contacts"]["w:" + b3]["label"], "ValidTsSSID")
+        self.assertEqual(actual["contacts"]["w:" + b4_lower]["label"], "UpperCaseWinner")
+
 
 if __name__ == "__main__":
     unittest.main()
