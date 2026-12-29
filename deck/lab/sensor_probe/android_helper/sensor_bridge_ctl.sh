@@ -89,7 +89,7 @@ cmd_mount() {
   if [ ! -e "$BRIDGE_SRC" ]; then
     mkdir "$BRIDGE_SRC"
     chown -h "$_pkg_uid:$_pkg_gid" "$BRIDGE_SRC"
-    chmod 755 "$BRIDGE_SRC"
+    chmod 700 "$BRIDGE_SRC"
   elif [ -d "$BRIDGE_SRC" ]; then
     _src_uid=$(get_uid "$BRIDGE_SRC") || _src_uid=""
     _src_gid=$(get_gid "$BRIDGE_SRC") || _src_gid=""
@@ -100,7 +100,7 @@ cmd_mount() {
     if [ "$_src_uid" != "$_pkg_uid" ] || [ "$_src_gid" != "$_pkg_gid" ]; then
       chown -h "$_pkg_uid:$_pkg_gid" "$BRIDGE_SRC"
     fi
-    chmod 755 "$BRIDGE_SRC"
+    chmod 700 "$BRIDGE_SRC"
   else
     echo "ERROR: bridge source $BRIDGE_SRC is not a directory" >&2
     return 1

@@ -23,7 +23,7 @@ import stat
 import sys
 import tempfile
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Union
+from typing import Any, Dict, List, Optional, Sequence, Set, Union
 
 if __package__ in (None, ""):
     sys.path.insert(
@@ -439,6 +439,8 @@ def verify_ledger_and_files(
     total_rows = 0
     prev_epoch_path: Optional[Path] = None
     prev_epoch_last_seq = 0
+    seen_file_names: Set[str] = set()
+    seen_resolved_paths: Set[str] = set()
 
     for epoch_idx, epoch_path in enumerate(epoch_paths):
         epoch_row_idx = 0
@@ -690,6 +692,22 @@ def verify_ledger_and_files(
                     row_ok = False
 
                 row_evicted = False
+                if not is_checkpoint:
+                    row_fname = row.get("file_name")
+                    if isinstance(row_fname, str):
+                        if row_fname in seen_file_names:
+                            errors.append(
+                                {
+                                    "file": epoch_path.name,
+                                    "line": line_no,
+                                    "err": "duplicate_file_name",
+                                    "file_name": row_fname,
+                                }
+                            )
+                            row_ok = False
+                        else:
+                            seen_file_names.add(row_fname)
+
                 if check_files and not is_checkpoint:
                     hashed = hash_confined_ring_file(
                         row["file_name"],
@@ -717,6 +735,21 @@ def verify_ledger_and_files(
                             )
                             row_ok = False
                     else:
+                        resolved_path = hashed.get("resolved_path")
+                        if isinstance(resolved_path, str):
+                            if resolved_path in seen_resolved_paths:
+                                errors.append(
+                                    {
+                                        "file": epoch_path.name,
+                                        "line": line_no,
+                                        "err": "duplicate_resolved_path",
+                                        "file_name": row.get("file_name"),
+                                        "resolved_path": resolved_path,
+                                    }
+                                )
+                                row_ok = False
+                            else:
+                                seen_resolved_paths.add(resolved_path)
                         row_size = row["size"]
                         if (
                             isinstance(row_size, bool)
@@ -820,6 +853,7 @@ def run_tamper_detection_check(
         usb_eviction_key_path=usb_eviction_key_path,
     )
     if not baseline["passed"]:
+        _, baseline_key_err = _load_trusted_eviction_key(usb_eviction_key_path)
         report = {
             "ts": utc_iso(),
             "passed": False,
@@ -828,6 +862,8 @@ def run_tamper_detection_check(
             "file_tamper_detected": False,
             "ledger_tamper_detected": False,
             "eviction_tamper_detected": False,
+            "eviction_key_trusted": baseline_key_err is None,
+            "eviction_key_error": baseline_key_err,
         }
         if out_dir is not None:
             write_json_atomic(Path(out_dir) / DEFAULT_TAMPER_REPORT_PATH.name, report)
@@ -969,9 +1005,25 @@ def run_tamper_detection_check(
             usb_eviction_key_path=usb_eviction_key_path,
         )
         eviction_tamper_errors = res_evict["errors"]
-        eviction_tamper_detected = (not res_evict["passed"]) and any(
-            e.get("err") in ("eviction_sig_invalid", "eviction_key_untrusted")
+        eviction_err_codes = {
+            e.get("err") for e in eviction_tamper_errors if isinstance(e, dict)
+        }
+        eviction_key_untrusted_details = [
+            str(e.get("detail") or "untrusted eviction key")
             for e in eviction_tamper_errors
+            if isinstance(e, dict) and e.get("err") == "eviction_key_untrusted"
+        ]
+        eviction_key_untrusted = bool(eviction_key_untrusted_details)
+        eviction_key_trusted = (not eviction_key_untrusted) and (
+            "eviction_sig_invalid" in eviction_err_codes
+        )
+        eviction_key_error: Optional[str] = (
+            eviction_key_untrusted_details[0] if eviction_key_untrusted else None
+        )
+        eviction_tamper_detected = (
+            (not res_evict["passed"])
+            and ("eviction_sig_invalid" in eviction_err_codes)
+            and (not eviction_key_untrusted)
         )
 
         # Test 3: 1-byte tamper on ledger row copy (no ring files copied to /tmp)
@@ -1000,14 +1052,16 @@ def run_tamper_detection_check(
     passed = bool(
         file_tamper_detected and ledger_tamper_detected and eviction_tamper_detected
     )
+    if passed:
+        reason = "1-byte file, ledger, and forged-eviction tamper all detected"
+    elif eviction_key_untrusted and eviction_key_error:
+        reason = f"eviction key untrusted: {eviction_key_error}"
+    else:
+        reason = "tamper detection check failed"
     report = {
         "ts": utc_iso(),
         "passed": passed,
-        "reason": (
-            "1-byte file, ledger, and forged-eviction tamper all detected"
-            if passed
-            else "tamper detection check failed"
-        ),
+        "reason": reason,
         "verified_segments": baseline["verified_count"],
         "live_verified_segments": baseline["live_verified_count"],
         "evicted_segments": baseline["evicted_count"],
@@ -1017,6 +1071,8 @@ def run_tamper_detection_check(
         "ledger_tamper_errors": ledger_tamper_errors,
         "eviction_tamper_detected": eviction_tamper_detected,
         "eviction_tamper_errors": eviction_tamper_errors,
+        "eviction_key_trusted": eviction_key_trusted,
+        "eviction_key_error": eviction_key_error,
     }
     if out_dir is not None:
         write_json_atomic(Path(out_dir) / DEFAULT_TAMPER_REPORT_PATH.name, report)
