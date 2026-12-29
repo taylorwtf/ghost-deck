@@ -15,6 +15,8 @@ import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.IBinder;
 import android.os.SystemClock;
+import android.system.ErrnoException;
+import android.system.Os;
 import android.util.Log;
 
 import org.json.JSONException;
@@ -42,7 +44,9 @@ public final class SensorBridgeService extends Service implements SensorEventLis
     private static final int NOTIFICATION_ID = 7041;
 
     private static final String SNAPSHOT_FILENAME = "sensor_bridge.json";
-    private static final String TEMP_FILENAME = "sensor_bridge.json.tmp";
+    private static final String TEMP_PREFIX = "sensor_bridge_";
+    private static final String TEMP_SUFFIX = ".tmp";
+    private static final String LEGACY_TEMP_FILENAME = "sensor_bridge.json.tmp";
     private static final int MAX_SNAPSHOT_BYTES = 64 * 1024;
     private static final long WRITE_INTERVAL_MS = 50L; // 20 Hz bounded snapshot cadence
     private static final long LOG_WARN_INTERVAL_MS = 10_000L;
@@ -114,6 +118,7 @@ public final class SensorBridgeService extends Service implements SensorEventLis
             ensureTimeAnchorLocked(SystemClock.elapsedRealtimeNanos());
         }
         registerSensors();
+        cleanupStaleTempFiles();
         running = true;
         workerHandler.post(writerTask);
     }
@@ -323,6 +328,31 @@ public final class SensorBridgeService extends Service implements SensorEventLis
         return obj;
     }
 
+    private void cleanupStaleTempFiles() {
+        File dir = getFilesDir();
+        if (dir == null) {
+            return;
+        }
+        File[] entries = dir.listFiles();
+        if (entries == null) {
+            return;
+        }
+        for (File entry : entries) {
+            if (entry == null || entry.isDirectory()) {
+                continue;
+            }
+            String name = entry.getName();
+            boolean isStaleTemp = (name.startsWith(TEMP_PREFIX) && name.endsWith(TEMP_SUFFIX))
+                    || LEGACY_TEMP_FILENAME.equals(name);
+            if (isStaleTemp && !entry.delete() && entry.exists()) {
+                logWriteWarningRateLimited(
+                        "Failed to remove stale temporary file " + entry,
+                        null
+                );
+            }
+        }
+    }
+
     private void writeAtomicSnapshot() {
         byte[] payload;
         try {
@@ -356,26 +386,30 @@ public final class SensorBridgeService extends Service implements SensorEventLis
         if (dir == null) {
             return;
         }
-        File tmpFile = new File(dir, TEMP_FILENAME);
         File targetFile = new File(dir, SNAPSHOT_FILENAME);
+        File tmpFile = null;
         FileOutputStream fos = null;
+        boolean renamed = false;
         try {
+            tmpFile = File.createTempFile(TEMP_PREFIX, TEMP_SUFFIX, dir);
+            // Owner-only 0600 permissions; chroot SensorBridgeBackend reads as root.
+            Os.chmod(tmpFile.getPath(), 0600);
             fos = new FileOutputStream(tmpFile, false);
             fos.write(payload);
             fos.flush();
             fos.close();
             fos = null;
-            // Ensure chroot readers can read across UID boundaries via bind mount.
-            tmpFile.setReadable(true, false);
+            // Intentionally omit fsync at 20 Hz to protect TB-X704V eMMC wear;
+            // SensorBridgeBackend fails closed (STANDBY_BRIDGE_INVALID) on truncated files.
             if (!tmpFile.renameTo(targetFile)) {
-                tmpFile.delete();
                 logWriteWarningRateLimited(
                         "Failed to atomically rename " + tmpFile + " -> " + targetFile,
                         null
                 );
+            } else {
+                renamed = true;
             }
-        } catch (IOException exc) {
-            tmpFile.delete();
+        } catch (IOException | ErrnoException exc) {
             logWriteWarningRateLimited(
                     "Failed writing sensor bridge snapshot to " + targetFile,
                     exc
@@ -387,6 +421,12 @@ public final class SensorBridgeService extends Service implements SensorEventLis
                 } catch (IOException ignored) {
                     // Best-effort close
                 }
+            }
+            if (!renamed && tmpFile != null && !tmpFile.delete() && tmpFile.exists()) {
+                logWriteWarningRateLimited(
+                        "Failed to delete temporary sensor bridge snapshot " + tmpFile,
+                        null
+                );
             }
         }
     }
