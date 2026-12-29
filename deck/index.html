@@ -135,10 +135,12 @@ body{font-family:-apple-system,'Helvetica Neue',Helvetica,Arial,sans-serif;color
 .sc-title{font-size:0.625rem;font-weight:800;letter-spacing:2px;color:#ffffff;margin-right:14px;min-width:0;max-width:100%;overflow-wrap:break-word;word-wrap:break-word}
 .sc-meta{font-size:0.625rem;letter-spacing:1.1px;color:#a8b4ca;margin-right:14px;min-width:0;max-width:100%;overflow-wrap:break-word;word-wrap:break-word}
 .sc-meta b{color:#2dccd3;font-weight:700}
-.sc-key{display:inline-flex;align-items:center;font-size:0.5625rem;font-weight:700;letter-spacing:1.1px;color:#a8b4ca;padding-left:14px;border-left:1px solid #1e273a;white-space:nowrap}
+.sc-key{display:inline-flex;flex-wrap:wrap;align-items:center;min-width:0;max-width:100%;font-size:0.5625rem;font-weight:700;letter-spacing:1.1px;color:#a8b4ca;padding-left:14px;border-left:1px solid #1e273a;white-space:normal}
+.sc-key-item{display:inline-flex;align-items:center;min-width:0;max-width:100%;overflow-wrap:break-word;word-wrap:break-word;margin-right:14px}
+.sc-key-item:last-child{margin-right:0}
 .sc-key i{display:inline-block;width:7px;height:7px;margin-right:4px;flex:0 0 auto}
 .sc-key .sk-c{background:#2dccd3;border:1px solid #ffffff;border-radius:1px}
-.sc-key .sk-h{background:#e21b79;border:1px solid #ffffff;margin-left:14px;margin-right:5px;transform:rotate(45deg)}
+.sc-key .sk-h{background:#e21b79;border:1px solid #ffffff;margin-right:5px;transform:rotate(45deg)}
 .sc-key .sk-ln{display:inline-block;width:14px;height:0;margin-right:6px;flex:0 0 auto}
 .sc-key .sk-ln-c{border-top:2px solid #2dccd3}
 .sc-key .sk-ln-h{border-top:2px dashed #e21b79}
@@ -777,7 +779,7 @@ input:focus,textarea:focus,select:focus,.ui-ctrl:focus,.tb:focus,.btn:focus,.tmb
      <div id="scopeHead">
       <span class="sc-title">LIVE RF SPECTRUM &amp; EMITTER SCOPE</span>
       <span class="sc-meta" id="scopeMeta">700 MHz &ndash; 5.88 GHz &middot; REAL-TIME CARRIER LOCK</span>
-      <span class="sc-key"><i class="sk-c" aria-hidden="true"></i><em class="sk-ln sk-ln-c" aria-hidden="true"></em>LIVE<i class="sk-h" aria-hidden="true"></i><em class="sk-ln sk-ln-h" aria-hidden="true"></em>[LOCK] WATCH / LOCK</span>
+      <span class="sc-key"><span class="sc-key-item"><i class="sk-c" aria-hidden="true"></i><em class="sk-ln sk-ln-c" aria-hidden="true"></em>LIVE</span><span class="sc-key-item"><i class="sk-h" aria-hidden="true"></i><em class="sk-ln sk-ln-h" aria-hidden="true"></em>[LOCK] WATCH / LOCK</span></span>
       <div id="occ"></div>
      </div>
      <canvas id="hudScopeC" width="1818" height="404" tabindex="0" role="application" aria-label="Live RF spectrum and emitter scope. Use Left and Right arrow keys to select peaks, Enter to inspect dossier, Escape to clear selection."></canvas>
