@@ -12,7 +12,7 @@ Isolated R&D lab under `deck/lab/sensor_probe/` for verifying 9-DOF inertial ori
 
 On TB-X704V (`MSM8953`, kernel `3.18.140`), kernel IIO is disabled (`CONFIG_IIO=n`) and inertial sensors run through SLPI/QMI userspace services, while `/sys` is unmounted inside the default chroot. To expose live accelerometer, gyroscope, magnetometer, and optional barometer samples without modifying the kernel or production daemons (`boot/99-deck.sh`, `deck_watchdog.sh`, `:8400`, `/dev/diag`), `deck/lab/sensor_probe/android_helper/` provides an isolated Android `SensorManager` helper (`com.local.sensorbridge`) mirroring the `com.local.wifiscan` bind-mount pattern:
 
-- Android helper writes bounded JSON (`<= 64 KiB`) atomically (`tmp` + `fsync` + `renameTo`) to `/data/data/com.local.sensorbridge/files/sensor_bridge.json`.
+- Android helper writes bounded JSON (`<= 64 KiB`) atomically via unique `0600` temporary files (`tmp` + `renameTo`, intentionally omitting `fsync` at 20 Hz to protect TB-X704V eMMC wear) to `/data/data/com.local.sensorbridge/files/sensor_bridge.json`; on sudden power loss, `SensorBridgeBackend` detects any empty or truncated snapshot and fails closed with `STANDBY_BRIDGE_INVALID`.
 - `android_helper/sensor_bridge_ctl.sh` bind-mounts that directory into the chroot at `/data/adb/edge-core/sensor_bridge/` (overridable via `--bridge-dir` or `DECK_LAB_SENSOR_BRIDGE_DIR`).
 - `SensorBridgeBackend` reads `sensor_bridge.json` with `lstat` directory checks, `O_NOFOLLOW | O_NONBLOCK`, `fstat` regular-file verification, strict 64 KiB size caps, SI unit validation, and staleness detection (`STANDBY_BRIDGE_MISSING`, `STANDBY_BRIDGE_STALE`, `STANDBY_BRIDGE_INVALID`).
 
