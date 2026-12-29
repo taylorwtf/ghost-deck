@@ -419,6 +419,54 @@ class TestRemTypographyStaticAudit(unittest.TestCase):
         self.assertIn('class="oc-n"', render_roster_src)
         self.assertNotIn('class="op-cn"', render_roster_src)
 
+    def test_hud_estate_bar_pill_wrapping_rules(self):
+        css = self._read_index_style()
+
+        ebc_rule = re.search(r"(?:^|\n)\.eb-c\{([^}]*)\}", css)
+        self.assertIsNotNone(ebc_rule, "Expected .eb-c CSS rule in deck/index.html")
+        ebc_body = ebc_rule.group(1)
+        for prop in (
+            "display:inline-flex",
+            "flex-wrap:wrap",
+            "min-width:0",
+            "max-width:100%",
+            "white-space:normal",
+            "word-wrap:break-word",
+            "overflow-wrap:break-word",
+            "word-break:break-word",
+        ):
+            self.assertIn(prop, ebc_body, f"Missing {prop} in .eb-c: {ebc_body}")
+        self.assertNotIn("white-space:nowrap", ebc_body, f"Found white-space:nowrap in .eb-c: {ebc_body}")
+
+        ebtag_rule = re.search(r"(?:^|\n)\.eb-tag\{([^}]*)\}", css)
+        self.assertIsNotNone(ebtag_rule, "Expected .eb-tag CSS rule in deck/index.html")
+        ebtag_body = ebtag_rule.group(1)
+        self.assertIn("flex:0 0 auto", ebtag_body, f"Missing flex:0 0 auto in .eb-tag: {ebtag_body}")
+        self.assertIn("white-space:nowrap", ebtag_body, f"Missing white-space:nowrap in .eb-tag: {ebtag_body}")
+
+        tablet_media = re.search(r"@media \(max-width:1279px\)\{(.*?)\n\}", css, re.DOTALL)
+        self.assertIsNotNone(tablet_media, "Expected @media (max-width:1279px) block")
+        tablet_css = tablet_media.group(1)
+        mobile_eb = re.search(r"\.eb-t,\.eb-c\{([^}]*)\}", tablet_css)
+        self.assertIsNotNone(mobile_eb, "Expected mobile .eb-t,.eb-c rule under @media (max-width:1279px)")
+        self.assertIn("margin:2px 10px 2px 0", mobile_eb.group(1))
+        mobile_last = re.search(r"\.eb-c:last-child\{([^}]*)\}", tablet_css)
+        self.assertIsNotNone(mobile_last, "Expected mobile .eb-c:last-child rule under @media (max-width:1279px)")
+        self.assertIn("margin-right:0", mobile_last.group(1))
+
+        # Chrome 56-safe properties only: no gap, grid, inset, overflow-wrap:anywhere, or min/max/clamp()
+        for name, body in (
+            (".eb-c", ebc_body),
+            (".eb-tag", ebtag_body),
+            ("@media .eb-t,.eb-c", mobile_eb.group(1)),
+            ("@media .eb-c:last-child", mobile_last.group(1)),
+        ):
+            self.assertIsNone(re.search(r"(?:^|;)\s*(?:row-|column-)?gap\s*:", body), f"Found CSS gap in {name}: {body}")
+            self.assertIsNone(re.search(r"display\s*:\s*(?:inline-)?grid\b", body), f"Found CSS grid in {name}: {body}")
+            self.assertIsNone(re.search(r"(?:^|;)\s*inset\s*:", body), f"Found CSS inset in {name}: {body}")
+            self.assertNotIn("overflow-wrap:anywhere", body, f"Found overflow-wrap:anywhere in {name}: {body}")
+            self.assertIsNone(re.search(r"\b(?:min|max|clamp)\s*\(", body), f"Found min/max/clamp() in {name}: {body}")
+
 
 @unittest.skipUnless(sync_playwright is not None, "playwright is not installed")
 class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
@@ -2517,6 +2565,135 @@ class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
                     self.assertEqual(dyn["shortText"], "0/1")
                     self.assertIsNone(dyn["shortTL"], f"Expected Closet short .roomstat to clear textLength: {dyn}")
                     self.assertIsNone(dyn["shortLA"], f"Expected Closet short .roomstat to clear lengthAdjust: {dyn}")
+            finally:
+                ctx.close()
+
+    def test_hud_estate_bar_pills_wrap_without_overflow(self):
+        viewports = (
+            (320, 568),
+            (360, 640),
+            (600, 960),
+            (960, 600),
+        )
+        scenarios = (
+            ("healthy", "MAC BRAIN OK \u00b7 SYNC 12m", "ok"),
+            ("warn", "MAC BRAIN OK \u00b7 SYNC 45m", "warn"),
+            ("unbroken_warn", "MAC_BRAIN_OK_SYNC_UNBROKEN_TELEMETRY_STATUS_45M", "warn"),
+        )
+        for vw, vh in viewports:
+            ctx, page = self._open_deck(vw, vh)
+            try:
+                page.evaluate(
+                    """() => {
+                        if (typeof pauseLiveLink === 'function') pauseLiveLink();
+                        var tab = document.querySelector('#tabs .tab[data-v="hud"]');
+                        if (tab) tab.click();
+                        A11Y.setEstate(document.getElementById('ebBatt'), 'BATT 84%', 'ok');
+                        A11Y.setEstate(document.getElementById('ebUsb'), 'USB ON', 'ok');
+                        A11Y.setEstate(document.getElementById('ebDaemon'), 'DAEM 5/5', 'ok');
+                        A11Y.setEstate(document.getElementById('ebDb'), 'RFDB 128MB', 'neutral');
+                        A11Y.setEstate(document.getElementById('ebAlr'), 'ALERTS 0', 'ok');
+                        A11Y.setEstate(document.getElementById('ebUp'), 'UPTIME 4h1m', 'neutral');
+                    }"""
+                )
+                for root_px in ("16px", "32px"):
+                    page.evaluate("(sz) => { document.documentElement.style.fontSize = sz; }", root_px)
+                    for label, mac_text, mac_state in scenarios:
+                        with self.subTest(viewport=f"{vw}x{vh}", root_font_size=root_px, scenario=label):
+                            page.evaluate(
+                                """(cfg) => {
+                                    A11Y.setEstate(document.getElementById('ebMac'), cfg.text, cfg.state);
+                                }""",
+                                {"text": mac_text, "state": mac_state},
+                            )
+                            page.wait_for_timeout(40)
+                            m = page.evaluate(
+                                """() => {
+                                    var bar = document.getElementById('estateBar');
+                                    var hud = document.getElementById('v-hud');
+                                    var barR = bar.getBoundingClientRect();
+                                    var pills = Array.from(bar.querySelectorAll('.eb-c')).map(function(el) {
+                                        var r = el.getBoundingClientRect();
+                                        var tag = el.querySelector('.eb-tag');
+                                        var tagInfo = null;
+                                        if (tag) {
+                                            var tr = tag.getBoundingClientRect();
+                                            var tcs = getComputedStyle(tag);
+                                            var lineH = parseFloat(tcs.lineHeight) || parseFloat(tcs.fontSize) * 1.4;
+                                            tagInfo = {
+                                                text: tag.textContent,
+                                                left: tr.left,
+                                                right: tr.right,
+                                                height: tr.height,
+                                                lineH: lineH,
+                                                scrollW: tag.scrollWidth,
+                                                clientW: tag.clientWidth
+                                            };
+                                        }
+                                        return {
+                                            id: el.id,
+                                            className: el.className,
+                                            left: r.left,
+                                            right: r.right,
+                                            width: r.width,
+                                            height: r.height,
+                                            scrollW: el.scrollWidth,
+                                            clientW: el.clientWidth,
+                                            tag: tagInfo
+                                        };
+                                    });
+                                    return {
+                                        vw: window.innerWidth,
+                                        docScrollW: document.documentElement.scrollWidth,
+                                        hudScrollW: hud.scrollWidth,
+                                        hudClientW: hud.clientWidth,
+                                        barScrollW: bar.scrollWidth,
+                                        barClientW: bar.clientWidth,
+                                        barRect: { left: barR.left, right: barR.right, width: barR.width },
+                                        pills: pills
+                                    };
+                                }"""
+                            )
+
+                            self.assertLessEqual(
+                                m["barScrollW"],
+                                m["barClientW"],
+                                f"#estateBar overflowed at {vw}x{vh} @ {root_px} ({label}): {m}",
+                            )
+                            self.assertLessEqual(
+                                m["docScrollW"],
+                                vw + 0.5,
+                                f"Document overflowed at {vw}x{vh} @ {root_px} ({label}): {m}",
+                            )
+                            self.assertEqual(len(m["pills"]), 7)
+                            for pill in m["pills"]:
+                                self.assertGreaterEqual(
+                                    pill["left"],
+                                    m["barRect"]["left"] - 1.0,
+                                    f"Pill {pill['id']} left outside #estateBar at {vw}x{vh} @ {root_px} ({label}): {pill} vs {m['barRect']}",
+                                )
+                                self.assertLessEqual(
+                                    pill["right"],
+                                    m["barRect"]["right"] + 1.0,
+                                    f"Pill {pill['id']} overflowed right of #estateBar at {vw}x{vh} @ {root_px} ({label}): {pill} vs {m['barRect']}",
+                                )
+                                self.assertLessEqual(
+                                    pill["scrollW"],
+                                    pill["clientW"] + 1.0,
+                                    f"Pill {pill['id']} internal horizontal overflow at {vw}x{vh} @ {root_px} ({label}): {pill}",
+                                )
+                                if pill["tag"] is not None:
+                                    tag = pill["tag"]
+                                    self.assertLessEqual(
+                                        tag["right"],
+                                        pill["right"] + 1.0,
+                                        f".eb-tag overflowed pill at {vw}x{vh} @ {root_px} ({label}): {tag} vs {pill}",
+                                    )
+                                    self.assertLessEqual(
+                                        tag["height"],
+                                        tag["lineH"] * 1.6 + 4.0,
+                                        f".eb-tag wrapped onto multiple lines at {vw}x{vh} @ {root_px} ({label}): {tag}",
+                                    )
             finally:
                 ctx.close()
 

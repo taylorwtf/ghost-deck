@@ -36,10 +36,10 @@ body{font-family:-apple-system,'Helvetica Neue',Helvetica,Arial,sans-serif;color
 #stage{position:relative;width:100%;min-height:100vh;background:#000000;display:flex;flex-direction:column}
 #estateBar{display:flex;flex-wrap:wrap;align-items:center;flex:0 0 auto;min-height:30px;height:auto;background:#05080f;border-bottom:1px solid #1a202e;padding:2px 14px}
 .eb-t{font-size:0.625rem;font-weight:900;letter-spacing:1.2px;color:#2dccd3;color:var(--accent-cold);margin-right:14px;font-family:'JetBrains Mono','SF Mono',Menlo,Consolas,monospace;flex:0 0 auto}
-.eb-c{display:inline-flex;align-items:center;font-size:0.625rem;font-weight:700;letter-spacing:.6px;color:#98a2b6;margin-right:16px;padding:1px 4px;border-left:2px solid transparent;border-bottom:1px solid transparent;white-space:nowrap;font-family:'JetBrains Mono','SF Mono',Menlo,Consolas,monospace;font-variant-numeric:tabular-nums}
+.eb-c{display:inline-flex;flex-wrap:wrap;align-items:center;min-width:0;max-width:100%;font-size:0.625rem;font-weight:700;letter-spacing:.6px;color:#98a2b6;margin-right:16px;padding:1px 4px;border-left:2px solid transparent;border-bottom:1px solid transparent;white-space:normal;word-wrap:break-word;overflow-wrap:break-word;word-break:break-word;font-family:'JetBrains Mono','SF Mono',Menlo,Consolas,monospace;font-variant-numeric:tabular-nums}
 .eb-c.ok{color:#e8ecf4}
 .eb-c.warn{color:#ff4d9e;color:var(--accent-hot);border-left:2px dashed #e21b79;border-bottom:1px dashed #e21b79;background:#160812;padding:1px 6px}
-.eb-tag{display:inline-block;padding:0 4px;margin-right:5px;border:1px solid #f57eb6;border-radius:1px;background:#e21b79;color:#ffffff;font-size:0.5rem;font-weight:900;letter-spacing:.8px;line-height:1.4}
+.eb-tag{display:inline-block;flex:0 0 auto;white-space:nowrap;padding:0 4px;margin-right:5px;border:1px solid #f57eb6;border-radius:1px;background:#e21b79;color:#ffffff;font-size:0.5rem;font-weight:900;letter-spacing:.8px;line-height:1.4}
 #heatBay{margin:0 0 14px 0}
 #heatC{display:block;background:#05080f;border:1px solid #1a202e}
 #fpGrid{display:flex;flex-wrap:wrap}
@@ -581,7 +581,8 @@ body.sleep #light.alert,body.sleep #bootOpImg,body.sleep #bootz .bootbar i.scan{
  #fieldWrap{flex:0 0 auto;min-height:0;display:block;overflow:visible}
  #field{width:100%;max-height:none;height:auto}
  #estateBar{flex:0 0 auto;height:auto;flex-wrap:wrap;padding:6px 10px}
- .eb-t,.eb-c{margin:2px 12px 2px 0}
+ .eb-t,.eb-c{margin:2px 10px 2px 0}
+ .eb-c:last-child{margin-right:0}
  .hudsplit{flex-direction:column;flex:0 0 auto;height:auto;min-height:0}
  .hudL{flex:0 0 auto;width:100%;margin-right:0;margin-bottom:12px}
  #opDock{flex:0 0 auto;width:100%;margin-right:0;margin-bottom:12px}
