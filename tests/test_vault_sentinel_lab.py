@@ -3992,6 +3992,171 @@ class TestGraduationGates(unittest.TestCase):
                 errs = [e["err"] for e in g3["errors"]]
                 self.assertIn(expected_err, errs, g3)
 
+    def test_gate_1_fails_closed_on_malformed_preflight_and_tamper_fields(self) -> None:
+        base_probe = {
+            "preflight": {
+                "hwrng": {"live_read_ok": True},
+                "debugfs": {"state": "DEBUGFS_READY"},
+                "ring_manifest": {"accessible": True},
+            }
+        }
+        base_tamper = {
+            "passed": True,
+            "reason": "1-byte file, ledger, and forged-eviction tamper all detected",
+            "verified_segments": 5,
+            "live_verified_segments": 5,
+            "file_tamper_detected": True,
+            "ledger_tamper_detected": True,
+            "eviction_tamper_detected": True,
+            "eviction_key_trusted": True,
+            "eviction_key_error": None,
+            "eviction_tamper_errors": [{"err": "eviction_sig_invalid"}],
+        }
+
+        write_json_atomic(self.out_dir / "latest_probe.json", base_probe)
+        write_json_atomic(self.out_dir / "latest_tamper_check.json", base_tamper)
+        g1_ok = evaluate_gate_1(
+            self.out_dir, usb_eviction_key_path=self.usb_eviction_key_path
+        )
+        self.assertEqual(g1_ok["status"], "PASS", g1_ok)
+
+        # Opt-in disabled (preflight is None) must preserve PENDING
+        write_json_atomic(self.out_dir / "latest_probe.json", {"preflight": None})
+        g1_pending = evaluate_gate_1(
+            self.out_dir, usb_eviction_key_path=self.usb_eviction_key_path
+        )
+        self.assertEqual(g1_pending["status"], "PENDING", g1_pending)
+
+        preflight_cases = [
+            ("preflight_string", {"preflight": "bad"}, "preflight section invalid"),
+            ("preflight_list", {"preflight": []}, "preflight section invalid"),
+            ("preflight_empty_str", {"preflight": ""}, "preflight section invalid"),
+            ("preflight_false", {"preflight": False}, "preflight section invalid"),
+            ("preflight_empty_dict", {"preflight": {}}, "preflight hwrng section invalid"),
+            (
+                "hwrng_null",
+                {"preflight": {**base_probe["preflight"], "hwrng": None}},
+                "preflight hwrng section invalid",
+            ),
+            (
+                "debugfs_list",
+                {"preflight": {**base_probe["preflight"], "debugfs": []}},
+                "preflight debugfs section invalid",
+            ),
+            (
+                "ring_manifest_str",
+                {"preflight": {**base_probe["preflight"], "ring_manifest": "ok"}},
+                "preflight ring_manifest section invalid",
+            ),
+            (
+                "live_read_ok_str_false",
+                {"preflight": {**base_probe["preflight"], "hwrng": {"live_read_ok": "false"}}},
+                "live_read_ok='false'",
+            ),
+            (
+                "accessible_str_false",
+                {"preflight": {**base_probe["preflight"], "ring_manifest": {"accessible": "false"}}},
+                "accessible='false'",
+            ),
+        ]
+        for label, probe_payload, expected_substr in preflight_cases:
+            with self.subTest(preflight_case=label):
+                write_json_atomic(self.out_dir / "latest_probe.json", probe_payload)
+                write_json_atomic(self.out_dir / "latest_tamper_check.json", base_tamper)
+                g1 = evaluate_gate_1(
+                    self.out_dir, usb_eviction_key_path=self.usb_eviction_key_path
+                )
+                self.assertEqual(g1["status"], "FAIL", g1)
+                self.assertIn(expected_substr, g1["reason"], g1)
+
+        write_json_atomic(self.out_dir / "latest_probe.json", base_probe)
+        tamper_cases = [
+            ("verified_segments_str", {**base_tamper, "verified_segments": "not-an-int"}, "verified_segments missing or invalid"),
+            ("verified_segments_numeric_str", {**base_tamper, "verified_segments": "5"}, "verified_segments missing or invalid"),
+            ("verified_segments_bool", {**base_tamper, "verified_segments": True}, "verified_segments missing or invalid"),
+            ("verified_segments_float", {**base_tamper, "verified_segments": 5.5}, "verified_segments missing or invalid"),
+            ("verified_segments_negative", {**base_tamper, "verified_segments": -1}, "verified_segments missing or invalid"),
+            ("verified_segments_omitted", {k: v for k, v in base_tamper.items() if k != "verified_segments"}, "verified_segments missing or invalid"),
+            ("live_verified_segments_omitted", {k: v for k, v in base_tamper.items() if k != "live_verified_segments"}, "live_verified_segments missing or invalid"),
+            ("live_verified_segments_zero", {**base_tamper, "live_verified_segments": 0}, "live_verified_segments missing or invalid"),
+            ("live_verified_segments_str", {**base_tamper, "live_verified_segments": "5"}, "live_verified_segments missing or invalid"),
+            ("live_verified_segments_bool", {**base_tamper, "live_verified_segments": True}, "live_verified_segments missing or invalid"),
+            ("passed_str_false", {**base_tamper, "passed": "false"}, "tamper check failed"),
+            ("file_tamper_str_false", {**base_tamper, "file_tamper_detected": "false"}, "1-byte ring file tamper not detected"),
+            ("ledger_tamper_str_false", {**base_tamper, "ledger_tamper_detected": "false"}, "1-byte ledger row tamper not detected"),
+            ("eviction_tamper_str_false", {**base_tamper, "eviction_tamper_detected": "false"}, "forged USB eviction tamper not detected"),
+            ("eviction_key_trusted_omitted", {k: v for k, v in base_tamper.items() if k != "eviction_key_trusted"}, "tamper report recorded untrusted eviction key"),
+            ("eviction_key_trusted_str_false", {**base_tamper, "eviction_key_trusted": "false"}, "tamper report recorded untrusted eviction key"),
+            ("eviction_key_trusted_int_one", {**base_tamper, "eviction_key_trusted": 1}, "tamper report recorded untrusted eviction key"),
+        ]
+        for label, tamper_payload, expected_substr in tamper_cases:
+            with self.subTest(tamper_case=label):
+                write_json_atomic(self.out_dir / "latest_tamper_check.json", tamper_payload)
+                g1 = evaluate_gate_1(
+                    self.out_dir, usb_eviction_key_path=self.usb_eviction_key_path
+                )
+                self.assertEqual(g1["status"], "FAIL", g1)
+                self.assertIn(expected_substr, g1["reason"], g1)
+
+    def test_gate_3_fails_closed_on_non_regular_ledger_or_key_paths(self) -> None:
+        seed_dir = self.root / "seed_out"
+        seal_ring_manifest(
+            out_dir=seed_dir,
+            rfdb_path=self.rfdb,
+            ring_dirs=(self.ring_dir,),
+            hwrng_path=self.hwrng,
+        )
+        valid_ledger_bytes = (seed_dir / "vault_ledger.jsonl").read_bytes()
+        valid_key_bytes = (seed_dir / "vault_key.json").read_bytes()
+
+        # Missing one artifact while the other is a regular file stays PENDING
+        only_key_dir = self.root / "only_key"
+        only_key_dir.mkdir()
+        (only_key_dir / "vault_key.json").write_bytes(valid_key_bytes)
+        self.assertEqual(
+            evaluate_gate_3(only_key_dir, ring_dirs=(self.ring_dir,))["status"],
+            "PENDING",
+        )
+
+        only_ledger_dir = self.root / "only_ledger"
+        only_ledger_dir.mkdir()
+        (only_ledger_dir / "vault_ledger.jsonl").write_bytes(valid_ledger_bytes)
+        self.assertEqual(
+            evaluate_gate_3(only_ledger_dir, ring_dirs=(self.ring_dir,))["status"],
+            "PENDING",
+        )
+
+        def _make_non_regular(path: Path, kind: str) -> None:
+            if kind == "fifo":
+                os.mkfifo(path)
+            elif kind == "dir":
+                path.mkdir()
+            elif kind == "symlink":
+                os.symlink(seed_dir / path.name, path)
+            else:
+                raise AssertionError(f"unexpected kind: {kind}")
+
+        for target in ("ledger", "key"):
+            for kind in ("fifo", "dir", "symlink"):
+                for peer_present in (True, False):
+                    label = f"{target}_{kind}_peer_{'present' if peer_present else 'missing'}"
+                    with self.subTest(case=label):
+                        case_dir = self.root / f"g3_{label}"
+                        case_dir.mkdir()
+                        ledger_path = case_dir / "vault_ledger.jsonl"
+                        key_path = case_dir / "vault_key.json"
+                        if target == "ledger":
+                            _make_non_regular(ledger_path, kind)
+                            if peer_present:
+                                key_path.write_bytes(valid_key_bytes)
+                        else:
+                            _make_non_regular(key_path, kind)
+                            if peer_present:
+                                ledger_path.write_bytes(valid_ledger_bytes)
+
+                        g3 = evaluate_gate_3(case_dir, ring_dirs=(self.ring_dir,))
+                        self.assertEqual(g3["status"], "FAIL", g3)
+
 
 class TestUsbEvictionAndSingleFileTamperCheck(unittest.TestCase):
     def setUp(self) -> None:
