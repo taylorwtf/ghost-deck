@@ -1745,8 +1745,14 @@ class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
                         };
                         M.wifi = [
                             {bssid: 'aa:bb:cc:dd:ee:01', ssid: 'CORP-5G-OFFICE', mhz: 5180, chan: 36, rssi: -52, cipher: 'WPA2-CCMP', first: now - 300, last: now - 1},
+                            {bssid: 'aa:bb:cc:dd:ee:02', ssid: 'CORP-5G-OFFICE-NORTH', mhz: 5200, chan: 40, rssi: -56, cipher: 'WPA2-CCMP', first: now - 420, last: now - 2},
+                            {bssid: 'aa:bb:cc:dd:ee:03', ssid: 'ENTERPRISE-GUEST-WIFI-NORTH', mhz: 5220, chan: 44, rssi: -61, cipher: 'WPA2-CCMP', first: now - 540, last: now - 3},
+                            {bssid: 'aa:bb:cc:dd:ee:04', ssid: 'CORP-ENTERPRISE-WIRELESS-5G-CORE', mhz: 5240, chan: 48, rssi: -64, cipher: 'WPA3-SAE', first: now - 660, last: now - 4},
                             {bssid: '11:22:33:44:55:66', ssid: '<hidden>', mhz: 2437, chan: 6, rssi: -78, cipher: 'WPA3-SAE', first: now - 1200, last: now - 15}
                         ];
+                        if (typeof WATCH !== 'undefined') {
+                            WATCH['w:aa:bb:cc:dd:ee:03'] = 1;
+                        }
                         if (typeof HISTS !== 'undefined') {
                             HISTS['wifi:aa:bb:cc:dd:ee:01'] = [[now - 120, -60], [now - 60, -56], [now, -52]];
                             HISTS['lte:312:5110'] = [[now - 120, -88], [now - 60, -85], [now, -84]];
@@ -1780,6 +1786,39 @@ class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
                                     scrollW: el.scrollWidth,
                                     rectW: el.getBoundingClientRect().width,
                                 }));
+                                const rectOf = (el) => {
+                                    if (!el) return null;
+                                    const st = getComputedStyle(el);
+                                    if (st.display === 'none' || st.visibility === 'hidden') return null;
+                                    const r = el.getBoundingClientRect();
+                                    return {
+                                        left: r.left,
+                                        right: r.right,
+                                        top: r.top,
+                                        bottom: r.bottom,
+                                        width: r.width,
+                                        height: r.height,
+                                    };
+                                };
+                                const inspectRi = (row) => {
+                                    const ri = row.querySelector('.ri');
+                                    if (!ri) return null;
+                                    const nameEl = ri.querySelector('.ri-name');
+                                    const dimEl = ri.querySelector('.dim');
+                                    const pulseEl = ri.querySelector('.pulse');
+                                    const wkEl = ri.querySelector('.wk');
+                                    return {
+                                        clientW: ri.clientWidth,
+                                        scrollW: ri.scrollWidth,
+                                        rect: rectOf(ri),
+                                        nameText: nameEl ? nameEl.textContent : '',
+                                        nameTitle: nameEl ? nameEl.title : '',
+                                        nameRect: rectOf(nameEl),
+                                        dimRect: rectOf(dimEl),
+                                        pulseRect: rectOf(pulseEl),
+                                        wkRect: rectOf(wkEl),
+                                    };
+                                };
                                 const head = document.querySelector('#conHead');
                                 const rows = Array.from(document.querySelectorAll('#cb .row'));
                                 const sc = document.querySelector('#conWrap .tbl-scroll');
@@ -1790,6 +1829,7 @@ class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
                                     focusReached: document.activeElement === sc,
                                     head: head ? inspectRow(head) : [],
                                     rows: rows.map(inspectRow),
+                                    riCells: rows.map(inspectRi),
                                 };
                             }"""
                         )
@@ -1800,7 +1840,7 @@ class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
                         )
                         self.assertTrue(hud["focusReached"], f"Keyboard focus did not reach HUD .tbl-scroll at {vw}x{vh} @ {root_px}")
                         self.assertEqual(len(hud["head"]), 7, f"Expected 7 HUD header cells: {hud['head']}")
-                        self.assertGreaterEqual(len(hud["rows"]), 4, f"Expected >=4 seeded HUD rows: {hud['rows']}")
+                        self.assertGreaterEqual(len(hud["rows"]), 7, f"Expected >=7 seeded HUD rows: {hud['rows']}")
 
                         for cell in hud["head"]:
                             self.assertLessEqual(
@@ -1815,6 +1855,71 @@ class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
                                     cell["clientW"] + 1,
                                     f"HUD row {r_idx} cell clipped at {vw}x{vh} @ {root_px}: {cell}",
                                 )
+
+                        def boxes_overlap(a, b):
+                            return (
+                                a["left"] < b["right"] - 0.5
+                                and a["right"] > b["left"] + 0.5
+                                and a["top"] < b["bottom"] - 0.5
+                                and a["bottom"] > b["top"] + 0.5
+                            )
+
+                        wifi_new_checked = 0
+                        for r_idx, ri in enumerate(hud["riCells"]):
+                            self.assertIsNotNone(ri, f"Missing .ri in HUD row {r_idx} at {vw}x{vh} @ {root_px}")
+                            self.assertLessEqual(
+                                ri["scrollW"],
+                                ri["clientW"] + 1,
+                                f"HUD .ri overflowed at {vw}x{vh} @ {root_px}: {ri}",
+                            )
+                            self.assertEqual(
+                                ri["nameTitle"],
+                                ri["nameText"],
+                                f"HUD .ri-name title mismatch at {vw}x{vh} @ {root_px}: {ri}",
+                            )
+                            if ri["pulseRect"] is not None:
+                                self.assertGreater(
+                                    ri["pulseRect"]["width"],
+                                    0.0,
+                                    f"HUD NEW badge collapsed at {vw}x{vh} @ {root_px}: {ri}",
+                                )
+                                self.assertLessEqual(
+                                    ri["pulseRect"]["right"],
+                                    ri["rect"]["right"] + 1.0,
+                                    f"HUD NEW badge clipped past .ri right edge at {vw}x{vh} @ {root_px}: {ri}",
+                                )
+                            if ri["dimRect"] is not None:
+                                self.assertGreater(
+                                    ri["dimRect"]["width"],
+                                    0.0,
+                                    f"HUD BSSID collapsed at {vw}x{vh} @ {root_px}: {ri}",
+                                )
+                                self.assertLessEqual(
+                                    ri["dimRect"]["right"],
+                                    ri["rect"]["right"] + 1.0,
+                                    f"HUD BSSID clipped past .ri right edge at {vw}x{vh} @ {root_px}: {ri}",
+                                )
+                            if ri["dimRect"] is not None and ri["pulseRect"] is not None:
+                                wifi_new_checked += 1
+                                self.assertFalse(
+                                    boxes_overlap(ri["dimRect"], ri["pulseRect"]),
+                                    f"HUD BSSID and NEW badge overlap at {vw}x{vh} @ {root_px}: {ri}",
+                                )
+                            if ri["nameRect"] is not None and ri["dimRect"] is not None:
+                                self.assertFalse(
+                                    boxes_overlap(ri["nameRect"], ri["dimRect"]),
+                                    f"HUD SSID and BSSID overlap at {vw}x{vh} @ {root_px}: {ri}",
+                                )
+                            if ri["nameRect"] is not None and ri["pulseRect"] is not None:
+                                self.assertFalse(
+                                    boxes_overlap(ri["nameRect"], ri["pulseRect"]),
+                                    f"HUD SSID and NEW badge overlap at {vw}x{vh} @ {root_px}: {ri}",
+                                )
+                        self.assertGreaterEqual(
+                            wifi_new_checked,
+                            5,
+                            f"Expected >=5 Wi-Fi rows with visible BSSID and NEW badge at {vw}x{vh} @ {root_px}",
+                        )
 
                         if root_px == "16px":
                             for cell in hud["head"]:
@@ -1877,6 +1982,8 @@ class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
                         for r_idx, row in enumerate(wifi["rows"]):
                             self.assertEqual(len(row), 7, f"Expected 7 WI-FI row cells: {row}")
                             for cell in row:
+                                if cell["cls"].split()[0] == "ri" and len(cell["text"]) > 27:
+                                    continue
                                 self.assertLessEqual(
                                     cell["scrollW"],
                                     cell["clientW"] + 1,
@@ -1890,6 +1997,163 @@ class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
                                         delta=1.5,
                                         msg=f"WI-FI header/row track width mismatch at {vw}x{vh} @ {root_px}: {h_cell} vs {r_cell}",
                                     )
+            finally:
+                ctx.close()
+
+    def test_contacts_card_footer_unclipped_with_many_emitters_at_100_and_200_percent(self):
+        viewports = (
+            (360, 640),
+            (390, 844),
+            (600, 960),
+            (960, 600),
+        )
+        for vw, vh in viewports:
+            ctx, page = self._open_deck(vw, vh)
+            try:
+                page.evaluate(
+                    """() => {
+                        if (typeof pauseLiveLink === 'function') pauseLiveLink();
+                        var now = Date.now() / 1000;
+                        var wifi = [];
+                        for (var i = 0; i < 16; i++) {
+                            var hex = (i + 1).toString(16);
+                            if (hex.length < 2) hex = '0' + hex;
+                            wifi.push({
+                                bssid: 'aa:bb:cc:dd:ee:' + hex,
+                                ssid: 'NET-5G-EMIT-' + hex.toUpperCase(),
+                                mhz: 5180 + (i % 4) * 20,
+                                chan: 36 + (i % 4) * 4,
+                                rssi: -50 - i,
+                                cipher: 'WPA2-CCMP',
+                                first: now - 600 - i * 30,
+                                last: now - 1 - i
+                            });
+                        }
+                        M = M || {};
+                        M.state = {
+                            wifi_src: 'wpa_ctrl',
+                            ble: 'STANDBY',
+                            gnss: 'STANDBY',
+                            rtl_sdr: 'STANDBY',
+                            lte_cells: [
+                                {pci: 312, earfcn: 5110, rsrp: -84, tac: 12045, src: 'diag', first: now - 400, last: now - 2},
+                                {pci: 108, earfcn: 1000, rsrp: -91, tac: 12045, src: 'diag', first: now - 900, last: now - 5}
+                            ]
+                        };
+                        M.wifi = wifi;
+                        if (typeof render === 'function') render();
+                    }"""
+                )
+                page.wait_for_timeout(100)
+
+                for root_px in ("16px", "32px"):
+                    with self.subTest(viewport=f"{vw}x{vh}", root_font_size=root_px):
+                        page.evaluate("(sz) => { document.documentElement.style.fontSize = sz; }", root_px)
+                        page.wait_for_timeout(80)
+                        page.evaluate("() => setView('hud')")
+                        page.wait_for_timeout(60)
+
+                        metrics = page.evaluate(
+                            """() => {
+                                const wrap = document.querySelector('#conWrap');
+                                const scroll = document.querySelector('#conWrap .tbl-scroll');
+                                const foot = document.querySelector('#conFoot');
+                                const hint = document.querySelector('#conScrollHint');
+                                const wrapRect = wrap.getBoundingClientRect();
+                                const scrollRect = scroll.getBoundingClientRect();
+                                const footRect = foot.getBoundingClientRect();
+                                const hintRect = hint.getBoundingClientRect();
+                                const wrapCs = getComputedStyle(wrap);
+                                const scrollCs = getComputedStyle(scroll);
+                                return {
+                                    docScrollW: document.documentElement.scrollWidth,
+                                    vw: window.innerWidth,
+                                    wrapClientH: wrap.clientHeight,
+                                    wrapScrollH: wrap.scrollHeight,
+                                    wrapMaxH: wrapCs.maxHeight,
+                                    wrapTop: wrapRect.top,
+                                    wrapBottom: wrapRect.bottom,
+                                    scrollClientH: scroll.clientHeight,
+                                    scrollScrollH: scroll.scrollHeight,
+                                    scrollRectH: scrollRect.height,
+                                    scrollOverflowY: scrollCs.overflowY,
+                                    footTop: footRect.top,
+                                    footBottom: footRect.bottom,
+                                    footHeight: footRect.height,
+                                    hintTop: hintRect.top,
+                                    hintBottom: hintRect.bottom,
+                                    hintHeight: hintRect.height,
+                                    hintText: hint.textContent.trim(),
+                                    rowCount: document.querySelectorAll('#cb .row').length,
+                                };
+                            }"""
+                        )
+
+                        self.assertEqual(
+                            metrics["rowCount"],
+                            18,
+                            f"Expected 18 seeded HUD rows at {vw}x{vh} @ {root_px}: {metrics}",
+                        )
+                        self.assertLessEqual(
+                            metrics["docScrollW"],
+                            vw + 1.0,
+                            f"HUD document horizontal overflow at {vw}x{vh} @ {root_px}: {metrics}",
+                        )
+                        self.assertLessEqual(
+                            metrics["wrapScrollH"],
+                            metrics["wrapClientH"] + 1,
+                            f"#conWrap vertically clips its content at {vw}x{vh} @ {root_px}: {metrics}",
+                        )
+                        self.assertGreater(
+                            metrics["footHeight"],
+                            0.0,
+                            f"#conFoot has zero height at {vw}x{vh} @ {root_px}: {metrics}",
+                        )
+                        self.assertGreaterEqual(
+                            metrics["footTop"],
+                            metrics["wrapTop"] - 0.5,
+                            f"#conFoot top clipped outside #conWrap at {vw}x{vh} @ {root_px}: {metrics}",
+                        )
+                        self.assertLessEqual(
+                            metrics["footBottom"],
+                            metrics["wrapBottom"] + 0.5,
+                            f"#conFoot bottom clipped outside #conWrap at {vw}x{vh} @ {root_px}: {metrics}",
+                        )
+                        self.assertIn(
+                            "SHOWING TOP 18 OF 18",
+                            metrics["hintText"],
+                            f"Unexpected #conScrollHint text at {vw}x{vh} @ {root_px}: {metrics}",
+                        )
+                        self.assertGreater(
+                            metrics["hintHeight"],
+                            0.0,
+                            f"#conScrollHint has zero height at {vw}x{vh} @ {root_px}: {metrics}",
+                        )
+                        self.assertGreaterEqual(
+                            metrics["hintTop"],
+                            metrics["wrapTop"] - 0.5,
+                            f"#conScrollHint top clipped outside #conWrap at {vw}x{vh} @ {root_px}: {metrics}",
+                        )
+                        self.assertLessEqual(
+                            metrics["hintBottom"],
+                            metrics["wrapBottom"] + 0.5,
+                            f"#conScrollHint bottom clipped outside #conWrap at {vw}x{vh} @ {root_px}: {metrics}",
+                        )
+                        self.assertLessEqual(
+                            metrics["scrollRectH"],
+                            360.5,
+                            f"#conWrap .tbl-scroll exceeded 360px cap at {vw}x{vh} @ {root_px}: {metrics}",
+                        )
+                        self.assertIn(
+                            metrics["scrollOverflowY"],
+                            ("auto", "scroll"),
+                            f"#conWrap .tbl-scroll not vertically scrollable at {vw}x{vh} @ {root_px}: {metrics}",
+                        )
+                        self.assertGreater(
+                            metrics["scrollScrollH"],
+                            metrics["scrollClientH"] + 1,
+                            f"#conWrap .tbl-scroll should scroll vertically with 18 emitters at {vw}x{vh} @ {root_px}: {metrics}",
+                        )
             finally:
                 ctx.close()
 

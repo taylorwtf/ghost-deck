@@ -23,7 +23,7 @@ import stat
 import sys
 import tempfile
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Union
+from typing import Any, Dict, List, Optional, Sequence, Set, Union
 
 if __package__ in (None, ""):
     sys.path.insert(
@@ -439,6 +439,8 @@ def verify_ledger_and_files(
     total_rows = 0
     prev_epoch_path: Optional[Path] = None
     prev_epoch_last_seq = 0
+    seen_file_names: Set[str] = set()
+    seen_resolved_paths: Set[str] = set()
 
     for epoch_idx, epoch_path in enumerate(epoch_paths):
         epoch_row_idx = 0
@@ -690,6 +692,22 @@ def verify_ledger_and_files(
                     row_ok = False
 
                 row_evicted = False
+                if not is_checkpoint:
+                    row_fname = row.get("file_name")
+                    if isinstance(row_fname, str):
+                        if row_fname in seen_file_names:
+                            errors.append(
+                                {
+                                    "file": epoch_path.name,
+                                    "line": line_no,
+                                    "err": "duplicate_file_name",
+                                    "file_name": row_fname,
+                                }
+                            )
+                            row_ok = False
+                        else:
+                            seen_file_names.add(row_fname)
+
                 if check_files and not is_checkpoint:
                     hashed = hash_confined_ring_file(
                         row["file_name"],
@@ -717,6 +735,21 @@ def verify_ledger_and_files(
                             )
                             row_ok = False
                     else:
+                        resolved_path = hashed.get("resolved_path")
+                        if isinstance(resolved_path, str):
+                            if resolved_path in seen_resolved_paths:
+                                errors.append(
+                                    {
+                                        "file": epoch_path.name,
+                                        "line": line_no,
+                                        "err": "duplicate_resolved_path",
+                                        "file_name": row.get("file_name"),
+                                        "resolved_path": resolved_path,
+                                    }
+                                )
+                                row_ok = False
+                            else:
+                                seen_resolved_paths.add(resolved_path)
                         row_size = row["size"]
                         if (
                             isinstance(row_size, bool)
