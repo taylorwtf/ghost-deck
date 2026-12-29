@@ -44,6 +44,7 @@ from deck.lab.vault_sentinel.gates import (
 from deck.lab.vault_sentinel.io_utils import (
     acquire_exclusive_lock,
     append_bounded_jsonl,
+    append_jsonl_durable,
     enforce_out_cap,
     release_exclusive_lock,
     write_json_atomic,
@@ -2070,6 +2071,63 @@ class TestTracepointSentinelAndRotation(unittest.TestCase):
             if p.is_file() and p.name != "vault_ledger.jsonl"
         )
         self.assertLessEqual(rot_total, 1200)
+
+    def test_append_bounded_and_durable_jsonl_reject_symlinks_and_non_regular_files(
+        self,
+    ) -> None:
+        self.out_dir.mkdir(parents=True, exist_ok=True)
+        victim = self.out_dir / "victim_target.txt"
+        victim.write_text("KEEP\n", encoding="utf-8")
+
+        sym_bounded = self.out_dir / "anomalies.jsonl"
+        os.symlink(victim, sym_bounded)
+        with self.assertRaises(OSError) as ctx_sym:
+            append_bounded_jsonl(
+                sym_bounded,
+                {"event": "must_not_follow"},
+                max_file_bytes=400,
+                max_dir_bytes=1200,
+            )
+        self.assertEqual(ctx_sym.exception.errno, errno.ELOOP)
+        self.assertEqual(victim.read_text(encoding="utf-8"), "KEEP\n")
+
+        sym_durable = self.out_dir / "vault_ledger_link.jsonl"
+        os.symlink(victim, sym_durable)
+        with self.assertRaises(OSError) as ctx_dur_sym:
+            append_jsonl_durable(sym_durable, {"seq": 1})
+        self.assertEqual(ctx_dur_sym.exception.errno, errno.ELOOP)
+        self.assertEqual(victim.read_text(encoding="utf-8"), "KEEP\n")
+
+        # Directory target fails closed with EINVAL
+        dir_target = self.out_dir / "dir_events.jsonl"
+        dir_target.mkdir()
+        with self.assertRaises(OSError) as ctx_dir:
+            append_bounded_jsonl(dir_target, {"event": "dir"})
+        self.assertEqual(ctx_dir.exception.errno, errno.EINVAL)
+        with self.assertRaises(OSError) as ctx_dur_dir:
+            append_jsonl_durable(dir_target, {"seq": 1})
+        self.assertEqual(ctx_dur_dir.exception.errno, errno.EINVAL)
+
+        # FIFO target fails closed with EINVAL without blocking
+        fifo_target = self.out_dir / "fifo_events.jsonl"
+        os.mkfifo(fifo_target)
+        with self.assertRaises(OSError) as ctx_fifo:
+            append_bounded_jsonl(fifo_target, {"event": "fifo"})
+        self.assertEqual(ctx_fifo.exception.errno, errno.EINVAL)
+        with self.assertRaises(OSError) as ctx_dur_fifo:
+            append_jsonl_durable(fifo_target, {"seq": 1})
+        self.assertEqual(ctx_dur_fifo.exception.errno, errno.EINVAL)
+
+        # Regular append_jsonl_durable still fsyncs per row
+        durable_file = self.out_dir / "durable_ok.jsonl"
+        with mock.patch("deck.lab.runtime.os.fsync", wraps=os.fsync) as mock_fsync:
+            written = append_jsonl_durable(durable_file, {"seq": 1})
+        self.assertGreater(written, 0)
+        self.assertEqual(mock_fsync.call_count, 1)
+        self.assertEqual(
+            json.loads(durable_file.read_text(encoding="utf-8").strip()),
+            {"seq": 1},
+        )
 
     def test_enforce_out_cap_protects_active_and_archived_ledger_epochs(
         self,
