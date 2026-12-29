@@ -593,7 +593,7 @@ class TestMobileChromeAndContrastBrowser(unittest.TestCase):
                     )
                     self.assertGreaterEqual(layout["sheetTop"], -tol)
                     self.assertLess(layout["sheetZ"], layout["toastZ"], "#sheet must stack below #toast")
-                    if width <= 720:
+                    if width <= 1100 or height <= 700:
                         self.assertEqual(layout["sheetPos"], "fixed")
                         # Verify Close button and bottom animation chip are reachable via vertical scroll inside #sheet
                         reach = page.evaluate(
