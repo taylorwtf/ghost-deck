@@ -31,6 +31,8 @@ try:
         DEFAULT_MAX_JSONL_BYTES,
         DEFAULT_SQLITE_MAX_BYTES,
         DEFAULT_SQLITE_RETENTION_S,
+        EVENT_LOG_DEGRADED,
+        EVENT_LOG_OK,
         LabInstanceLock,
         RotatingJsonlWriter,
         STANDBY_LOCK_CONTENDED,
@@ -51,6 +53,8 @@ except ImportError:  # pragma: no cover - direct script execution inside chroot
         DEFAULT_MAX_JSONL_BYTES,
         DEFAULT_SQLITE_MAX_BYTES,
         DEFAULT_SQLITE_RETENTION_S,
+        EVENT_LOG_DEGRADED,
+        EVENT_LOG_OK,
         LabInstanceLock,
         RotatingJsonlWriter,
         STANDBY_LOCK_CONTENDED,
@@ -594,6 +598,24 @@ def _transport_error_reason(err):
     return err
 
 
+def _event_log_health_from_result(append_res):
+    if append_res.ok:
+        return {
+            "status": EVENT_LOG_OK,
+            "reason": EVENT_LOG_OK,
+            "errno": None,
+            "dropped_count": 0,
+            "path": append_res.path,
+        }
+    return {
+        "status": EVENT_LOG_DEGRADED,
+        "reason": append_res.reason,
+        "errno": append_res.errno,
+        "dropped_count": 1,
+        "path": append_res.path,
+    }
+
+
 def probe_once(
     sock_path=None,
     db_conn=None,
@@ -740,14 +762,16 @@ def probe_once(
                 )
             db_conn.commit()
 
-        if jsonl_writer is not None:
-            jsonl_writer.append(cycle)
-        elif jsonl_path:
-            RotatingJsonlWriter(
+        writer = jsonl_writer
+        if writer is None and jsonl_path:
+            writer = RotatingJsonlWriter(
                 jsonl_path,
                 max_total_bytes=jsonl_max_bytes,
                 backup_count=jsonl_backups,
-            ).append(cycle)
+            )
+        if writer is not None:
+            append_res = writer.try_append(cycle)
+            cycle["event_log"] = _event_log_health_from_result(append_res)
 
     return cycle
 
@@ -835,6 +859,7 @@ def main(argv=None):
     conn = init_lab_db(args.db)
     start = time.monotonic()
     last_prune = 0.0
+    event_log_dropped = 0
     try:
         while not stop_flag:
             cycle = probe_once(
@@ -858,10 +883,26 @@ def main(argv=None):
                     db_path=args.db,
                 )
                 last_prune = now_mono
+            event_log = cycle.get("event_log")
+            event_log_suffix = ""
+            if isinstance(event_log, dict):
+                event_log_dropped += int(event_log.get("dropped_count", 0))
+                event_log["dropped_count"] = event_log_dropped
+                if event_log.get("status") == EVENT_LOG_DEGRADED:
+                    event_log_suffix = (
+                        f" event_log={event_log['status']}"
+                        f" event_log_reason={event_log['reason']}"
+                        f" event_log_dropped={event_log_dropped}"
+                    )
+                elif event_log_dropped > 0:
+                    event_log_suffix = (
+                        f" event_log={event_log['status']}"
+                        f" event_log_dropped={event_log_dropped}"
+                    )
             print(
                 f"[wifi_phy_probe] status={cycle['status']} bss={cycle['bss_count']} "
                 f"rssi={cycle['signal_poll']['rssi']} noise={cycle['signal_poll']['noise']} "
-                f"latency_ms={cycle['latency_ms']:.2f}",
+                f"latency_ms={cycle['latency_ms']:.2f}{event_log_suffix}",
                 flush=True,
             )
             if args.once or stop_flag:
