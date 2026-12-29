@@ -3378,6 +3378,198 @@ class TestFailClosedSweepReportLoader(unittest.TestCase):
                     mock_alsa.assert_not_called()
                     self.assertFalse(os.path.exists(self.sentinel))
 
+    def test_validate_carriers_rejects_non_finite_and_boolean_values(self) -> None:
+        bfsk_bad = [
+            ("nan_first", (float("nan"), 20000.0)),
+            ("nan_second", (19000.0, float("nan"))),
+            ("both_nan", (float("nan"), float("nan"))),
+            ("pos_inf", (19000.0, float("inf"))),
+            ("neg_inf", (float("-inf"), 20000.0)),
+            ("str_nan", ("nan", 20000.0)),
+            ("str_inf", ("inf", 20000.0)),
+            ("bool_true", (True, 20000.0)),
+            ("bool_false", (19000.0, False)),
+        ]
+        for label, carriers in bfsk_bad:
+            with self.subTest(modulation=modem.MOD_BFSK, case=label):
+                with self.assertRaises(ValueError):
+                    modem.validate_carriers(carriers, modulation=modem.MOD_BFSK, sample_rate=48000)
+
+        fsk4_bad = [
+            ("nan_in_4fsk", (18500.0, float("nan"), 19500.0, 20500.0)),
+            ("inf_in_4fsk", (18500.0, 19500.0, float("inf"), 20500.0)),
+            ("neg_inf_in_4fsk", (float("-inf"), 18500.0, 19500.0, 20500.0)),
+            ("bool_in_4fsk", (18500.0, True, 19500.0, 20500.0)),
+        ]
+        for label, carriers in fsk4_bad:
+            with self.subTest(modulation=modem.MOD_4FSK, case=label):
+                with self.assertRaises(ValueError):
+                    modem.validate_carriers(carriers, modulation=modem.MOD_4FSK, sample_rate=48000)
+
+        # Valid finite ints and floats continue to pass and sort cleanly
+        self.assertEqual(
+            modem.validate_carriers((20000, 19000.5), modulation=modem.MOD_BFSK, sample_rate=48000),
+            (19000.5, 20000.0),
+        )
+
+    def test_sweep_report_with_non_standard_json_constants_and_bool_carriers_fails_closed(
+        self,
+    ) -> None:
+        from unittest import mock
+
+        fixtures = [
+            (
+                "json_nan_carrier",
+                self._write_text(
+                    "nan_carrier.json",
+                    '{"status": "OK", "passband": {"usable": true, '
+                    '"recommended_sample_rate_hz": 48000, '
+                    '"recommended_bfsk_hz": [NaN, 20000.0]}}',
+                ),
+            ),
+            (
+                "json_pos_inf_carrier",
+                self._write_text(
+                    "pos_inf_carrier.json",
+                    '{"status": "OK", "passband": {"usable": true, '
+                    '"recommended_sample_rate_hz": 48000, '
+                    '"recommended_bfsk_hz": [19000.0, Infinity]}}',
+                ),
+            ),
+            (
+                "json_neg_inf_carrier",
+                self._write_text(
+                    "neg_inf_carrier.json",
+                    '{"status": "OK", "passband": {"usable": true, '
+                    '"recommended_sample_rate_hz": 48000, '
+                    '"recommended_bfsk_hz": [-Infinity, 20000.0]}}',
+                ),
+            ),
+            (
+                "json_nan_metadata",
+                self._write_text(
+                    "nan_metadata.json",
+                    '{"status": "OK", "passband": {"usable": true, '
+                    '"recommended_sample_rate_hz": 48000, '
+                    '"recommended_bfsk_hz": [19000.0, 20000.0], '
+                    '"peak_snr_db": NaN}}',
+                ),
+            ),
+            (
+                "json_bool_carrier",
+                self._write_json(
+                    "bool_carrier.json",
+                    {
+                        "status": "OK",
+                        "passband": {
+                            "usable": True,
+                            "recommended_sample_rate_hz": 48000,
+                            "recommended_bfsk_hz": [True, 20000.0],
+                        },
+                    },
+                ),
+            ),
+        ]
+
+        for label, fixture_path in fixtures:
+            with self.subTest(fixture=label):
+                for req in (None, 48000):
+                    prof = modem.load_profile_from_sweep_report(
+                        fixture_path, modulation=modem.MOD_BFSK, sample_rate=req
+                    )
+                    self.assertFalse(prof["usable"])
+                    self.assertEqual(prof["carriers_hz"], ())
+                    self.assertEqual(prof["report_path"], fixture_path)
+                    self.assertTrue(prof["detail"])
+
+                # Backward-compatible helper falls back to default carriers
+                self.assertEqual(
+                    modem.load_carriers_from_sweep_report(
+                        fixture_path, modulation=modem.MOD_BFSK
+                    ),
+                    modem.DEFAULT_BFSK_CARRIERS,
+                )
+
+                with mock.patch.object(
+                    modem.acoustic_probe,
+                    "acquire_alsa_lock_nb",
+                    side_effect=AssertionError("ALSA_LOCK must not be acquired on unusable report"),
+                ) as mock_alsa:
+                    tx_res = modem.transmit_packet(
+                        b"NON-FINITE-TX",
+                        modulation=modem.MOD_BFSK,
+                        fec=modem.FEC_HAMMING74,
+                        sweep_report_path=fixture_path,
+                        sample_rate=None,
+                        window_s=2.0,
+                        tinyplay_bin=self.sentinel_bin,
+                        alsa_lock=self.alsa_lock,
+                        lock_file=self.inst_lock,
+                        jsonl_path=self.jsonl_path,
+                        env={ENV_OPT_IN: "1"},
+                    )
+                    self.assertEqual(tx_res["status"], STANDBY_HF_UNUSABLE)
+                    self.assertTrue(tx_res["standby"])
+                    self.assertEqual(tx_res["reason"], STANDBY_HF_UNUSABLE)
+                    self.assertEqual(tx_res["sweep_report_path"], fixture_path)
+                    self.assertTrue(tx_res["detail"])
+
+                    rx_res = modem.receive_packet(
+                        modulation=modem.MOD_BFSK,
+                        fec=modem.FEC_HAMMING74,
+                        sweep_report_path=fixture_path,
+                        sample_rate=None,
+                        window_s=1.0,
+                        tinycap_bin=self.sentinel_bin,
+                        alsa_lock=self.alsa_lock,
+                        lock_file=self.inst_lock,
+                        jsonl_path=self.jsonl_path,
+                        env={ENV_OPT_IN: "1"},
+                    )
+                    self.assertEqual(rx_res["status"], STANDBY_HF_UNUSABLE)
+                    self.assertTrue(rx_res["standby"])
+                    self.assertEqual(rx_res["reason"], STANDBY_HF_UNUSABLE)
+                    self.assertEqual(rx_res["sweep_report_path"], fixture_path)
+                    self.assertTrue(rx_res["detail"])
+
+                    mock_alsa.assert_not_called()
+                    self.assertFalse(os.path.exists(self.sentinel))
+
+    def test_write_pcm16_wav_rejects_non_finite_and_boolean_samples_without_creating_file(
+        self,
+    ) -> None:
+        bad_batches = [
+            ("nan", [0.0, float("nan"), 0.5]),
+            ("pos_inf", [0.0, float("inf")]),
+            ("neg_inf", [float("-inf"), 0.0]),
+            ("bool_true", [0.0, True, -0.5]),
+            ("bool_false", [False, 0.25]),
+        ]
+        for label, samples in bad_batches:
+            with self.subTest(case=label):
+                wav_path = os.path.join(self.tmpdir, f"bad_{label}.wav")
+                with self.assertRaises(ValueError):
+                    modem.write_pcm16_wav(wav_path, samples, 48000)
+                self.assertFalse(
+                    os.path.exists(wav_path),
+                    f"write_pcm16_wav must not create {wav_path} on invalid samples",
+                )
+
+        # Valid finite float and int samples still write cleanly
+        import struct
+        import wave
+
+        good_wav = os.path.join(self.tmpdir, "good.wav")
+        modem.write_pcm16_wav(good_wav, [-1.5, -1.0, 0, 0.5, 1.0, 2.0], 48000)
+        self.assertTrue(os.path.isfile(good_wav))
+        with wave.open(good_wav, "rb") as wf:
+            self.assertEqual(wf.getnchannels(), 1)
+            self.assertEqual(wf.getsampwidth(), 2)
+            self.assertEqual(wf.getframerate(), 48000)
+            raw = wf.readframes(wf.getnframes())
+        decoded = struct.unpack("<%dh" % (len(raw) // 2), raw)
+        self.assertEqual(decoded, (-32767, -32767, 0, 16384, 32767, 32767))
+
 
 if __name__ == "__main__":
     unittest.main()
