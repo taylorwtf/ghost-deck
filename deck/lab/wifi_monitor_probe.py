@@ -384,15 +384,18 @@ def parse_radiotap_header(packet: bytes) -> Optional[RadiotapHeader]:
     mcs: Optional[Dict[str, Any]] = None
     vht: Optional[Dict[str, Any]] = None
 
-    # Walk every it_present word, tracking Radiotap vs. Vendor Namespace state.
+    # Walk every it_present word, tracking Radiotap vs. Vendor Namespace state
+    # and the current Radiotap namespace word index (32 bits per word).
     in_vendor_ns = False
+    ns_word_index = 0
     stop_parsing = False
     for present_word in present_words:
         if not in_vendor_ns:
             for bit in range(29):
                 if not (present_word & (1 << bit)):
                     continue
-                spec = _RADIOTAP_FIELD_SPECS.get(bit)
+                field_bit = (ns_word_index * 32) + bit
+                spec = _RADIOTAP_FIELD_SPECS.get(field_bit)
                 if spec is None:
                     # Unknown field layout: stop parsing subsequent fields and words safely,
                     # preserving parsed fields and header_len for 802.11 MAC parsing.
@@ -403,39 +406,39 @@ def parse_radiotap_header(packet: bytes) -> Optional[RadiotapHeader]:
                 if offset + size > it_len:
                     return None
 
-                if bit == 0:
+                if field_bit == 0:
                     (raw_tsft,) = struct.unpack_from("<Q", packet, offset)
                     if tsft_us is None:
                         tsft_us = raw_tsft
-                elif bit == 1:
+                elif field_bit == 1:
                     (raw_flags,) = struct.unpack_from("<B", packet, offset)
                     flags = raw_flags if flags is None else (flags | raw_flags)
-                elif bit == 2:
+                elif field_bit == 2:
                     (raw_rate,) = struct.unpack_from("<B", packet, offset)
                     if rate_mbps is None:
                         rate_mbps = raw_rate * 0.5
-                elif bit == 3:
+                elif field_bit == 3:
                     raw_freq, raw_ch_flags = struct.unpack_from("<HH", packet, offset)
                     if freq_mhz is None:
                         freq_mhz = raw_freq
                         channel_flags = raw_ch_flags
-                elif bit == 5:
+                elif field_bit == 5:
                     (raw_signal,) = struct.unpack_from("<b", packet, offset)
                     if signal_dbm is None and _is_valid_rssi_dbm(raw_signal):
                         signal_dbm = raw_signal
-                elif bit == 6:
+                elif field_bit == 6:
                     (raw_noise,) = struct.unpack_from("<b", packet, offset)
                     if noise_dbm is None and _is_valid_noise_dbm(raw_noise):
                         noise_dbm = raw_noise
-                elif bit == 11:
+                elif field_bit == 11:
                     (raw_antenna,) = struct.unpack_from("<B", packet, offset)
                     if antenna is None:
                         antenna = raw_antenna
-                elif bit == 14:
+                elif field_bit == 14:
                     (raw_rx_flags,) = struct.unpack_from("<H", packet, offset)
                     if rx_flags is None:
                         rx_flags = raw_rx_flags
-                elif bit == 19:
+                elif field_bit == 19:
                     if mcs is None:
                         known, mcs_flags, mcs_idx = struct.unpack_from("<BBB", packet, offset)
                         mcs_info: Dict[str, Any] = {"known": known}
@@ -446,7 +449,7 @@ def parse_radiotap_header(packet: bytes) -> Optional[RadiotapHeader]:
                         if known & 0x04:
                             mcs_info["short_gi"] = bool(mcs_flags & 0x04)
                         mcs = mcs_info
-                elif bit == 21:
+                elif field_bit == 21:
                     if vht is None:
                         vht_known, vht_flags, vht_bw = struct.unpack_from("<HBB", packet, offset)
                         mcs_nss_bytes = packet[offset + 4 : offset + 8]
@@ -478,8 +481,12 @@ def parse_radiotap_header(packet: bytes) -> Optional[RadiotapHeader]:
                 return None
             offset += skip_length
             in_vendor_ns = True
+            ns_word_index = 0
         elif present_word & _RADIOTAP_PRESENT_RADIOTAP_NS:
             in_vendor_ns = False
+            ns_word_index = 0
+        elif not in_vendor_ns:
+            ns_word_index += 1
 
     return RadiotapHeader(
         header_len=it_len,
@@ -1333,6 +1340,18 @@ class RawPacketSource:
             self._sock = None
 
 
+def _append_summary_nonfatal(
+    writer: Optional[RotatingJsonlWriter],
+    summary: Dict[str, Any],
+) -> None:
+    if writer is None:
+        return
+    try:
+        writer.append(summary)
+    except OSError as exc:
+        summary["jsonl_write_error"] = f"{type(exc).__name__}:{exc.errno}"
+
+
 def run_capture(
     *,
     allow_monitor_mode: bool = False,
@@ -1342,7 +1361,7 @@ def run_capture(
     iface: str = DEFAULT_IFACE,
     con_mode_path: str = DEFAULT_CON_MODE_PATH,
     lockfile: Optional[str] = DEFAULT_LOCKFILE,
-    state_file: str = DEFAULT_STATE_FILE,
+    state_file: Optional[str] = DEFAULT_STATE_FILE,
     jsonl_path: Optional[str] = DEFAULT_JSONL_FILE,
     jsonl_max_bytes: int = DEFAULT_JSONL_MAX_BYTES,
     jsonl_backups: int = DEFAULT_JSONL_BACKUPS_COUNT,
@@ -1374,21 +1393,34 @@ def run_capture(
             raise ValueError("bin_ms must be > 0")
 
     source_env = os.environ if env is None else env
-    if lockfile is None or (
-        os.fspath(lockfile) == DEFAULT_LOCKFILE
-        and source_env.get(ENV_RUNTIME_ROOT, "").strip()
-    ):
+    if lockfile is None or os.fspath(lockfile) == DEFAULT_LOCKFILE:
         resolved_lockfile = str(default_con_mode_lockfile(env=source_env))
     else:
         resolved_lockfile = os.fspath(lockfile)
 
+    if state_file is None or os.fspath(state_file) == DEFAULT_STATE_FILE:
+        resolved_state_file = str(
+            lab_runtime_path(MODULE_NAME, "con_mode_state.json", env=source_env)
+        )
+    else:
+        resolved_state_file = os.fspath(state_file)
+
+    if not jsonl_path:
+        resolved_jsonl_path: Optional[str] = None
+    elif os.fspath(jsonl_path) == DEFAULT_JSONL_FILE:
+        resolved_jsonl_path = str(
+            lab_runtime_path(MODULE_NAME, "radiotap_capture.jsonl", env=source_env)
+        )
+    else:
+        resolved_jsonl_path = os.fspath(jsonl_path)
+
     writer = (
         RotatingJsonlWriter(
-            jsonl_path,
+            resolved_jsonl_path,
             max_total_bytes=jsonl_max_bytes,
             backup_count=jsonl_backups,
         )
-        if jsonl_path
+        if resolved_jsonl_path
         else None
     )
 
@@ -1411,7 +1443,7 @@ def run_capture(
 
     controller = ConModeController(
         con_mode_path=con_mode_path,
-        state_path=state_file,
+        state_path=resolved_state_file,
         iface=iface,
         command_runner=command_runner,
         env=source_env,
@@ -1430,8 +1462,7 @@ def run_capture(
                 "utc": utc_iso(),
                 **watchdog_res,
             }
-            if writer is not None:
-                writer.append(summary)
+            _append_summary_nonfatal(writer, summary)
             return summary
 
         if not allow_monitor_mode:
@@ -1447,8 +1478,7 @@ def run_capture(
                 "frames_malformed": 0,
                 "records_written": 0,
             }
-            if writer is not None:
-                writer.append(summary)
+            _append_summary_nonfatal(writer, summary)
             return summary
 
         transport = check_transport_safety(
@@ -1473,8 +1503,7 @@ def run_capture(
                 "frames_malformed": 0,
                 "records_written": 0,
             }
-            if writer is not None:
-                writer.append(summary)
+            _append_summary_nonfatal(writer, summary)
             return summary
 
         # Run crash-recovery check only after opt-in and transport guards pass.
@@ -1494,8 +1523,7 @@ def run_capture(
                 "frames_malformed": 0,
                 "records_written": 0,
             }
-            if writer is not None:
-                writer.append(summary)
+            _append_summary_nonfatal(writer, summary)
             return summary
 
         available, _, avail_detail = controller.check_available()
@@ -1518,8 +1546,7 @@ def run_capture(
                 "frames_malformed": 0,
                 "records_written": 0,
             }
-            if writer is not None:
-                writer.append(summary)
+            _append_summary_nonfatal(writer, summary)
             return summary
 
         stop_flag = False
@@ -1738,7 +1765,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--jsonl",
-        default=DEFAULT_JSONL_FILE,
+        default=None,
         help="rotating JSONL output path under /data/local/lab/wifi_monitor_probe/",
     )
     parser.add_argument(
@@ -1755,12 +1782,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--lockfile",
-        default=DEFAULT_LOCKFILE,
+        default=None,
         help="non-blocking flock single-instance lockfile path",
     )
     parser.add_argument(
         "--state-file",
-        default=DEFAULT_STATE_FILE,
+        default=None,
         help="crash-recovery con_mode breadcrumb state file path",
     )
     parser.add_argument(
@@ -1780,23 +1807,25 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
+    run_kwargs: Dict[str, Any] = {
+        "allow_monitor_mode": args.allow_monitor_mode,
+        "duration_s": args.duration_s,
+        "mode": args.mode,
+        "bin_ms": args.bin_ms,
+        "iface": args.iface,
+        "con_mode_path": args.con_mode_path,
+        "usb_state_path": args.usb_state_path,
+        "usb_functions_path": args.usb_functions_path,
+        "lockfile": args.lockfile,
+        "state_file": args.state_file,
+        "jsonl_max_bytes": args.jsonl_max_bytes,
+        "jsonl_backups": args.jsonl_backups,
+        "watchdog_only": args.watchdog_restore,
+    }
+    if args.jsonl is not None:
+        run_kwargs["jsonl_path"] = args.jsonl
     try:
-        summary = run_capture(
-            allow_monitor_mode=args.allow_monitor_mode,
-            duration_s=args.duration_s,
-            mode=args.mode,
-            bin_ms=args.bin_ms,
-            iface=args.iface,
-            con_mode_path=args.con_mode_path,
-            usb_state_path=args.usb_state_path,
-            usb_functions_path=args.usb_functions_path,
-            lockfile=args.lockfile,
-            state_file=args.state_file,
-            jsonl_path=args.jsonl,
-            jsonl_max_bytes=args.jsonl_max_bytes,
-            jsonl_backups=args.jsonl_backups,
-            watchdog_only=args.watchdog_restore,
-        )
+        summary = run_capture(**run_kwargs)
     except ValueError as exc:
         print(f"[wifi_monitor_probe] error={exc}", file=sys.stderr)
         return 2

@@ -31,6 +31,8 @@ try:
         DEFAULT_MAX_JSONL_BYTES,
         DEFAULT_SQLITE_MAX_BYTES,
         DEFAULT_SQLITE_RETENTION_S,
+        EVENT_LOG_DEGRADED,
+        EVENT_LOG_OK,
         LabInstanceLock,
         RotatingJsonlWriter,
         STANDBY_LOCK_CONTENDED,
@@ -51,6 +53,8 @@ except ImportError:  # pragma: no cover - direct script execution inside chroot
         DEFAULT_MAX_JSONL_BYTES,
         DEFAULT_SQLITE_MAX_BYTES,
         DEFAULT_SQLITE_RETENTION_S,
+        EVENT_LOG_DEGRADED,
+        EVENT_LOG_OK,
         LabInstanceLock,
         RotatingJsonlWriter,
         STANDBY_LOCK_CONTENDED,
@@ -323,6 +327,26 @@ def parse_kv_lines(raw):
     return kv
 
 
+_WIDTH_RANK = {
+    "20 MHz": 1,
+    "40 MHz": 2,
+    "80 MHz": 3,
+    "160 MHz": 4,
+    "80+80 MHz": 4,
+}
+
+
+def _merge_ie_widths(ie_width, beacon_width):
+    """Select the wider channel width from ie and beacon_ie, preferring ie on ties."""
+    if ie_width is None:
+        return beacon_width
+    if beacon_width is None:
+        return ie_width
+    if _WIDTH_RANK.get(beacon_width, 0) > _WIDTH_RANK.get(ie_width, 0):
+        return beacon_width
+    return ie_width
+
+
 def parse_ies(ie_hex):
     """Decode real IEEE 802.11 Information Elements from a hex TLV string.
 
@@ -356,8 +380,11 @@ def parse_ies(ie_hex):
         val = buf[val_start:val_end]
 
         if tag == 61 and len(val) >= 2:  # HT Operation (0x3d)
+            # IEEE 802.11-2020 Table 9-168:
+            # Byte 1 bits 0-1 (0x03): Secondary Channel Offset (0=SCN, 1=SCA, 2=reserved, 3=SCB)
             # Byte 1 bit 2 (0x04): STA Channel Width (0 = 20 MHz, 1 = any/40 MHz)
-            ht_width = "40 MHz" if (val[1] & 0x04) else "20 MHz"
+            sec_offset = val[1] & 0x03
+            ht_width = "40 MHz" if ((val[1] & 0x04) and sec_offset in (1, 3)) else "20 MHz"
         elif tag == 192 and len(val) >= 3:  # VHT Operation (0xc0)
             cw = val[0]
             ccfs0 = val[1]
@@ -420,7 +447,7 @@ def parse_bss(raw, fallback_bssid=None):
     beacon_ie_hex = kv.get("beacon_ie") or None
     ie_info = parse_ies(ie_hex)
     beacon_info = parse_ies(beacon_ie_hex)
-    ie_width = ie_info["width"] if ie_info["width"] is not None else beacon_info["width"]
+    ie_width = _merge_ie_widths(ie_info["width"], beacon_info["width"])
     ftm_responder = (
         ie_info["ftm_responder"]
         if ie_info["ftm_responder"] is not None
@@ -571,6 +598,24 @@ def _transport_error_reason(err):
     return err
 
 
+def _event_log_health_from_result(append_res):
+    if append_res.ok:
+        return {
+            "status": EVENT_LOG_OK,
+            "reason": EVENT_LOG_OK,
+            "errno": None,
+            "dropped_count": 0,
+            "path": append_res.path,
+        }
+    return {
+        "status": EVENT_LOG_DEGRADED,
+        "reason": append_res.reason,
+        "errno": append_res.errno,
+        "dropped_count": 1,
+        "path": append_res.path,
+    }
+
+
 def probe_once(
     sock_path=None,
     db_conn=None,
@@ -717,14 +762,16 @@ def probe_once(
                 )
             db_conn.commit()
 
-        if jsonl_writer is not None:
-            jsonl_writer.append(cycle)
-        elif jsonl_path:
-            RotatingJsonlWriter(
+        writer = jsonl_writer
+        if writer is None and jsonl_path:
+            writer = RotatingJsonlWriter(
                 jsonl_path,
                 max_total_bytes=jsonl_max_bytes,
                 backup_count=jsonl_backups,
-            ).append(cycle)
+            )
+        if writer is not None:
+            append_res = writer.try_append(cycle)
+            cycle["event_log"] = _event_log_health_from_result(append_res)
 
     return cycle
 
@@ -812,6 +859,7 @@ def main(argv=None):
     conn = init_lab_db(args.db)
     start = time.monotonic()
     last_prune = 0.0
+    event_log_dropped = 0
     try:
         while not stop_flag:
             cycle = probe_once(
@@ -835,10 +883,26 @@ def main(argv=None):
                     db_path=args.db,
                 )
                 last_prune = now_mono
+            event_log = cycle.get("event_log")
+            event_log_suffix = ""
+            if isinstance(event_log, dict):
+                event_log_dropped += int(event_log.get("dropped_count", 0))
+                event_log["dropped_count"] = event_log_dropped
+                if event_log.get("status") == EVENT_LOG_DEGRADED:
+                    event_log_suffix = (
+                        f" event_log={event_log['status']}"
+                        f" event_log_reason={event_log['reason']}"
+                        f" event_log_dropped={event_log_dropped}"
+                    )
+                elif event_log_dropped > 0:
+                    event_log_suffix = (
+                        f" event_log={event_log['status']}"
+                        f" event_log_dropped={event_log_dropped}"
+                    )
             print(
                 f"[wifi_phy_probe] status={cycle['status']} bss={cycle['bss_count']} "
                 f"rssi={cycle['signal_poll']['rssi']} noise={cycle['signal_poll']['noise']} "
-                f"latency_ms={cycle['latency_ms']:.2f}",
+                f"latency_ms={cycle['latency_ms']:.2f}{event_log_suffix}",
                 flush=True,
             )
             if args.once or stop_flag:
