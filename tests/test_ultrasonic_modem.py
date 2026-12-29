@@ -2801,6 +2801,199 @@ class TestFailClosedAudioProbeAndGateValidation(unittest.TestCase):
                 f"Expected FAIL for duplex_matrix={matrix!r}",
             )
 
+    def test_stage1_gates_and_assumptions_reject_booleans_nonfinite_and_truthy_strings(
+        self,
+    ) -> None:
+        valid_seq = {
+            "status": "OK",
+            "rate_hz": 48000,
+            "captured_sample_rate_hz": 48000,
+            "channels": 1,
+            "captured_channels": 1,
+            "clean_sigint_exit": True,
+            "non_zero_frames": 16384,
+        }
+        valid_conc = {
+            "status": "OK",
+            "rate_hz": 48000,
+            "captured_sample_rate_hz": 48000,
+            "channels": 1,
+            "captured_channels": 1,
+            "play_returncode": 0,
+            "clean_sigint_exit": True,
+            "non_zero_frames": 16384,
+            "metrics": {"snr_db": 24.0, "sample_rate_hz": 48000},
+        }
+        valid_bin = {
+            "status": "OK",
+            "rate_hz": 48000,
+            "captured_sample_rate_hz": 48000,
+            "channels": 1,
+            "captured_channels": 1,
+            "tone_hz": 19500.0,
+            "metrics": {"snr_db": 25.0, "sample_rate_hz": 48000},
+        }
+
+        # Non-True passband.usable values (including truthy strings and ints) must FAIL
+        for bad_usable in ("false", "true", 1, 0, False, None, [True]):
+            gates = hf_sweep.evaluate_stage1_graduation_gates(
+                {"usable": bad_usable},
+                {"sequential_half_duplex": valid_seq, "concurrent_duplex": valid_conc},
+            )
+            self.assertEqual(
+                gates["stage_1_passband_above_18khz"]["status"],
+                "FAIL",
+                f"Expected FAIL for passband.usable={bad_usable!r}",
+            )
+            self.assertFalse(gates["ready_for_production_graduation"])
+
+            assumptions = hf_sweep._evaluate_hardware_assumptions(
+                bin_results=[valid_bin],
+                duplex_matrix={"sequential_half_duplex": valid_seq, "concurrent_duplex": valid_conc},
+                passband={"usable": bad_usable},
+            )
+            self.assertNotEqual(
+                assumptions["microphone_rolloff_above_18khz"],
+                "VERIFIED_USABLE_PASSBAND",
+                f"Rolloff must not verify for usable={bad_usable!r}",
+            )
+            self.assertNotEqual(
+                assumptions["speaker_rolloff_above_18khz"],
+                "VERIFIED_USABLE_PASSBAND",
+                f"Rolloff must not verify for usable={bad_usable!r}",
+            )
+
+        # Boolean / non-finite concurrent probe fields must fail _is_verified_concurrent_ok,
+        # _evaluate_hardware_assumptions, and Stage 1 duplex gate without raising OverflowError
+        bad_conc_overrides = (
+            {"play_returncode": False},
+            {"play_returncode": True},
+            {"play_returncode": float("inf")},
+            {"captured_channels": True},
+            {"channels": True},
+            {"captured_sample_rate_hz": float("inf")},
+            {"captured_sample_rate_hz": float("-inf")},
+            {"captured_sample_rate_hz": float("nan")},
+            {"rate_hz": float("inf")},
+            {"rate_hz": float("nan")},
+            {"metrics": {"snr_db": True, "sample_rate_hz": 48000}},
+            {"metrics": {"snr_db": False, "sample_rate_hz": 48000}},
+            {"metrics": {"snr_db": 24.0, "sample_rate_hz": float("inf")}},
+            {"metrics": {"snr_db": 24.0, "sample_rate_hz": True}},
+        )
+        for overrides in bad_conc_overrides:
+            bad_conc = dict(valid_conc, **overrides)
+            self.assertFalse(
+                hf_sweep._is_verified_concurrent_ok(bad_conc),
+                f"_is_verified_concurrent_ok must reject {overrides!r}",
+            )
+            gates = hf_sweep.evaluate_stage1_graduation_gates(
+                {"usable": True},
+                {"sequential_half_duplex": valid_seq, "concurrent_duplex": bad_conc},
+            )
+            self.assertEqual(
+                gates["stage_1_duplex_characterization"]["status"],
+                "FAIL",
+                f"Stage 1 duplex gate must FAIL for concurrent {overrides!r}",
+            )
+            assumptions = hf_sweep._evaluate_hardware_assumptions(
+                bin_results=[],
+                duplex_matrix={"sequential_half_duplex": valid_seq, "concurrent_duplex": bad_conc},
+                passband={"usable": False},
+            )
+            self.assertNotEqual(
+                assumptions["concurrent_tinyplay_capture_duplex"],
+                "VERIFIED_CONCURRENT_OK",
+                f"Duplex assumption must not verify for {overrides!r}",
+            )
+
+        # non_zero_frames=True or float("inf") must FAIL for both sequential and concurrent probes
+        for bad_frames in (True, False, float("inf"), float("-inf"), float("nan"), 1.5, "100"):
+            gates_seq = hf_sweep.evaluate_stage1_graduation_gates(
+                {"usable": True},
+                {
+                    "sequential_half_duplex": dict(valid_seq, non_zero_frames=bad_frames),
+                    "concurrent_duplex": valid_conc,
+                },
+            )
+            self.assertEqual(
+                gates_seq["stage_1_duplex_characterization"]["status"],
+                "FAIL",
+                f"Stage 1 duplex gate must FAIL for seq non_zero_frames={bad_frames!r}",
+            )
+            gates_conc = hf_sweep.evaluate_stage1_graduation_gates(
+                {"usable": True},
+                {
+                    "sequential_half_duplex": valid_seq,
+                    "concurrent_duplex": dict(valid_conc, non_zero_frames=bad_frames),
+                },
+            )
+            self.assertEqual(
+                gates_conc["stage_1_duplex_characterization"]["status"],
+                "FAIL",
+                f"Stage 1 duplex gate must FAIL for conc non_zero_frames={bad_frames!r}",
+            )
+
+        # _probe_format_matches must return False without raising OverflowError on inf/nan/bool
+        for bad_probe in (
+            dict(valid_seq, captured_sample_rate_hz=float("inf")),
+            dict(valid_seq, captured_sample_rate_hz=float("-inf")),
+            dict(valid_seq, captured_sample_rate_hz=float("nan")),
+            dict(valid_seq, rate_hz=float("inf")),
+            dict(valid_seq, rate_hz=float("nan")),
+            dict(valid_seq, captured_channels=True),
+            dict(valid_seq, rate_hz=48000.5, captured_sample_rate_hz=48000.5),
+        ):
+            self.assertFalse(
+                hf_sweep._probe_format_matches(bad_probe, require_explicit=True),
+                f"_probe_format_matches must return False for {bad_probe!r}",
+            )
+
+        # _evaluate_hardware_assumptions must handle non-finite tone_hz / rate_hz safely
+        malformed_rate_bins = [
+            dict(valid_bin, rate_hz=float("inf"), captured_sample_rate_hz=None),
+            dict(valid_bin, rate_hz=float("nan"), captured_sample_rate_hz=None),
+            dict(valid_bin, rate_hz=True, captured_sample_rate_hz=None),
+            dict(valid_bin, rate_hz=48000, captured_sample_rate_hz=float("inf")),
+        ]
+        bad_rate_assumptions = hf_sweep._evaluate_hardware_assumptions(
+            bin_results=malformed_rate_bins,
+            duplex_matrix={},
+            passband={"usable": True},
+        )
+        self.assertEqual(
+            bad_rate_assumptions["codec_48khz_96khz_support"],
+            "UNVERIFIED_ON_DEVICE",
+        )
+        self.assertEqual(
+            bad_rate_assumptions["microphone_rolloff_above_18khz"],
+            "UNVERIFIED_ON_DEVICE",
+        )
+        self.assertEqual(
+            bad_rate_assumptions["speaker_rolloff_above_18khz"],
+            "UNVERIFIED_ON_DEVICE",
+        )
+
+        malformed_tone_bins = [
+            dict(valid_bin, tone_hz=float("inf")),
+            dict(valid_bin, tone_hz=float("nan")),
+            dict(valid_bin, tone_hz=True),
+            dict(valid_bin, tone_hz="20000"),
+        ]
+        bad_tone_assumptions = hf_sweep._evaluate_hardware_assumptions(
+            bin_results=malformed_tone_bins,
+            duplex_matrix={},
+            passband={"usable": True},
+        )
+        self.assertEqual(
+            bad_tone_assumptions["microphone_rolloff_above_18khz"],
+            "UNVERIFIED_ON_DEVICE",
+        )
+        self.assertEqual(
+            bad_tone_assumptions["speaker_rolloff_above_18khz"],
+            "UNVERIFIED_ON_DEVICE",
+        )
+
     def test_select_passband_carriers_rejects_nonfinite_snr_rate_and_channel_mismatch(self) -> None:
         bad_bins = [
             {

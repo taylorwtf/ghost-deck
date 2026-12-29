@@ -1608,6 +1608,96 @@ class TestExpandedRuntimeAndGates(unittest.TestCase):
         self.assertEqual(strict_pass["status"], "PASS")
         self.assertEqual(strict_pass["production_restarts"], 0)
 
+    def test_shared_strict_numeric_and_boolean_validators(self) -> None:
+        for exported in (
+            "as_finite_number",
+            "as_strict_int",
+            "as_non_negative_int",
+            "as_positive_int",
+            "is_strict_true",
+            "is_strict_false",
+        ):
+            self.assertIn(exported, lab_gates.__all__)
+
+        # as_finite_number
+        self.assertEqual(lab_gates.as_finite_number(0), 0.0)
+        self.assertEqual(lab_gates.as_finite_number(-12.5), -12.5)
+        self.assertEqual(lab_gates.as_finite_number(48000), 48000.0)
+        for bad in (
+            True,
+            False,
+            None,
+            "12.5",
+            "false",
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            10**400,
+            [],
+            {},
+        ):
+            self.assertIsNone(
+                lab_gates.as_finite_number(bad),
+                f"as_finite_number should reject {bad!r}",
+            )
+
+        # as_strict_int
+        self.assertEqual(lab_gates.as_strict_int(0), 0)
+        self.assertEqual(lab_gates.as_strict_int(-15), -15)
+        self.assertEqual(lab_gates.as_strict_int(48000), 48000)
+        self.assertEqual(lab_gates.as_strict_int(48000.0), 48000)
+        self.assertEqual(lab_gates.as_strict_int(-15.0), -15)
+        for bad in (
+            True,
+            False,
+            None,
+            "48000",
+            "0",
+            48000.5,
+            -0.5,
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            [],
+        ):
+            self.assertIsNone(
+                lab_gates.as_strict_int(bad),
+                f"as_strict_int should reject {bad!r}",
+            )
+
+        # as_non_negative_int
+        self.assertEqual(lab_gates.as_non_negative_int(0), 0)
+        self.assertEqual(lab_gates.as_non_negative_int(0.0), 0)
+        self.assertEqual(lab_gates.as_non_negative_int(48000.0), 48000)
+        for bad in (-1, -1.0, True, False, 1.5, float("inf"), float("nan"), "0", None):
+            self.assertIsNone(
+                lab_gates.as_non_negative_int(bad),
+                f"as_non_negative_int should reject {bad!r}",
+            )
+
+        # as_positive_int
+        self.assertEqual(lab_gates.as_positive_int(1), 1)
+        self.assertEqual(lab_gates.as_positive_int(48000.0), 48000)
+        for bad in (0, 0.0, -1, -15, True, False, 1.5, float("inf"), float("nan"), "1", None):
+            self.assertIsNone(
+                lab_gates.as_positive_int(bad),
+                f"as_positive_int should reject {bad!r}",
+            )
+
+        # Strict boolean identity helpers
+        self.assertTrue(lab_gates.is_strict_true(True))
+        for non_true in (False, 1, 0, "true", "false", [True], None):
+            self.assertFalse(
+                lab_gates.is_strict_true(non_true),
+                f"is_strict_true should reject {non_true!r}",
+            )
+        self.assertTrue(lab_gates.is_strict_false(False))
+        for non_false in (True, 0, "", None, []):
+            self.assertFalse(
+                lab_gates.is_strict_false(non_false),
+                f"is_strict_false should reject {non_false!r}",
+            )
+
 
 class TestLabStructuralDriftGuard(unittest.TestCase):
     def test_no_raw_flock_or_unbounded_jsonl_appenders_outside_runtime(self) -> None:
