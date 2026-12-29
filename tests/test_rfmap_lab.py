@@ -60,6 +60,8 @@ from deck.lab.rfmap.model import (
     RoomOccupancyScorer,
     SCHEMA_VERSION,
     ScorerConfig,
+    _room_log_likelihood,
+    _weighted_cosine_similarity,
     build_quiet_baseline,
     build_room_profile,
     compute_bssid_perturbation,
@@ -452,6 +454,235 @@ class TestRoomOccupancyModel(unittest.TestCase):
                 bssids[1]: {"rssi_dbm": -58.0, "variance_dbm2": 1.5},
             },
         )
+
+    def test_partial_bssid_overlap_does_not_invert_room_attribution(self) -> None:
+        now = 1_750_000_000.0
+        fp = FloorplanConfig.default(ceiling_z_m=2.7, tablet_anchor=(8.5, 5.5, 0.9))
+
+        # Case A: 1-BSSID quiet overlap (bedroom overlaps only on quiet AP2 while AP1 is perturbed)
+        ap1, ap2, ap3 = (
+            "aa:bb:cc:dd:ee:01",
+            "aa:bb:cc:dd:ee:02",
+            "aa:bb:cc:dd:ee:03",
+        )
+        quiet_a = build_quiet_baseline(
+            [
+                {"bssids": {b: -58.0 + ((s % 3) - 1) * 0.2 for b in (ap1, ap2, ap3)}}
+                for s in range(8)
+            ]
+        )
+        living_prof_a = build_room_profile(
+            "living_room",
+            [
+                {
+                    "bssids": {
+                        ap1: -66.0 + ((s % 2) * 2 - 1) * 1.5,
+                        ap2: -58.0 + ((s % 3) - 1) * 0.2,
+                    }
+                }
+                for s in range(8)
+            ],
+            quiet_a,
+        )
+        bedroom_prof_a = build_room_profile(
+            "bedroom",
+            [
+                {
+                    "bssids": {
+                        ap2: -58.0 + ((s % 3) - 1) * 0.2,
+                        ap3: -66.0 + ((s % 2) * 2 - 1) * 1.5,
+                    }
+                }
+                for s in range(8)
+            ],
+            quiet_a,
+        )
+        kitchen_prof_a = build_room_profile(
+            "kitchen",
+            [
+                {"bssids": {ap3: -65.0 + ((s % 2) * 2 - 1) * 1.0}}
+                for s in range(8)
+            ],
+            quiet_a,
+        )
+        cal_a = {
+            "schema_version": SCHEMA_VERSION,
+            "floorplan": fp.to_dict(),
+            "quiet_baseline": quiet_a,
+            "rooms": {
+                "living_room": living_prof_a,
+                "bedroom": bedroom_prof_a,
+                "kitchen": kitchen_prof_a,
+            },
+        }
+        scorer_a = RoomOccupancyScorer(floorplan=fp, calibration=cal_a)
+        res_a = scorer_a.score(
+            {
+                ap1: {"rssi_dbm": -65.5, "variance_dbm2": 3.0},
+                ap2: {"rssi_dbm": -58.0, "variance_dbm2": 0.04},
+            },
+            sample_ts=now,
+            now=now,
+        )
+        self.assertEqual(res_a["overall_state"], STATE_OCCUPIED)
+        self.assertEqual(res_a["active_room"], "living_room")
+        by_id_a = {r["room_id"]: r for r in res_a["rooms"]}
+        self.assertEqual(by_id_a["living_room"]["state"], STATE_OCCUPIED)
+        self.assertGreater(by_id_a["living_room"]["probability"], 0.8)
+        self.assertGreater(by_id_a["living_room"]["cosine_similarity"], 0.9)
+        self.assertEqual(by_id_a["living_room"]["matched_bssids"], 2)
+        self.assertEqual(by_id_a["bedroom"]["state"], STATE_QUIET)
+        self.assertLess(by_id_a["bedroom"]["probability"], 0.1)
+        self.assertLess(by_id_a["bedroom"]["cosine_similarity"], 0.2)
+        self.assertEqual(by_id_a["bedroom"]["matched_bssids"], 1)
+        # Room with zero live BSSID overlap stays STANDBY (NO_OVERLAPPING_BSSIDS)
+        self.assertEqual(by_id_a["kitchen"]["state"], STATE_STANDBY)
+        self.assertEqual(by_id_a["kitchen"]["reason"], REASON_NO_OVERLAPPING_BSSIDS)
+        self.assertEqual(by_id_a["kitchen"]["matched_bssids"], 0)
+        self.assertIsNone(by_id_a["kitchen"]["probability"])
+
+        # Case B: 2-BSSID quiet overlap (bedroom overlaps on quiet AP2+AP3 while AP1 is perturbed)
+        ap4 = "aa:bb:cc:dd:ee:04"
+        quiet_b = build_quiet_baseline(
+            [
+                {"bssids": {b: -58.0 + ((s % 3) - 1) * 0.2 for b in (ap1, ap2, ap3, ap4)}}
+                for s in range(8)
+            ]
+        )
+        living_prof_b = build_room_profile(
+            "living_room",
+            [
+                {
+                    "bssids": {
+                        ap1: -66.0 + ((s % 2) * 2 - 1) * 1.5,
+                        ap2: -58.0 + ((s % 3) - 1) * 0.2,
+                        ap3: -58.0 + ((s % 3) - 1) * 0.2,
+                    }
+                }
+                for s in range(8)
+            ],
+            quiet_b,
+        )
+        bedroom_prof_b = build_room_profile(
+            "bedroom",
+            [
+                {
+                    "bssids": {
+                        ap2: -58.0 + ((s % 3) - 1) * 0.2,
+                        ap3: -58.0 + ((s % 3) - 1) * 0.2,
+                        ap4: -66.0 + ((s % 2) * 2 - 1) * 1.5,
+                    }
+                }
+                for s in range(8)
+            ],
+            quiet_b,
+        )
+        cal_b = {
+            "schema_version": SCHEMA_VERSION,
+            "floorplan": fp.to_dict(),
+            "quiet_baseline": quiet_b,
+            "rooms": {
+                "living_room": living_prof_b,
+                "bedroom": bedroom_prof_b,
+            },
+        }
+        scorer_b = RoomOccupancyScorer(floorplan=fp, calibration=cal_b)
+        res_b = scorer_b.score(
+            {
+                ap1: {"rssi_dbm": -65.5, "variance_dbm2": 3.0},
+                ap2: {"rssi_dbm": -58.0, "variance_dbm2": 0.04},
+                ap3: {"rssi_dbm": -58.0, "variance_dbm2": 0.04},
+            },
+            sample_ts=now,
+            now=now,
+        )
+        self.assertEqual(res_b["overall_state"], STATE_OCCUPIED)
+        self.assertEqual(res_b["active_room"], "living_room")
+        by_id_b = {r["room_id"]: r for r in res_b["rooms"]}
+        self.assertEqual(by_id_b["living_room"]["state"], STATE_OCCUPIED)
+        self.assertGreater(by_id_b["living_room"]["probability"], 0.8)
+        self.assertEqual(by_id_b["living_room"]["matched_bssids"], 3)
+        self.assertEqual(by_id_b["bedroom"]["state"], STATE_QUIET)
+        self.assertLess(by_id_b["bedroom"]["probability"], 0.1)
+        self.assertLess(by_id_b["bedroom"]["cosine_similarity"], 0.2)
+        self.assertEqual(by_id_b["bedroom"]["matched_bssids"], 2)
+
+    def test_true_1_bssid_scan_uses_1d_cosine_magnitude_guard(self) -> None:
+        ap1 = "aa:bb:cc:dd:ee:01"
+        ap2 = "aa:bb:cc:dd:ee:02"
+
+        # Direct 1D cosine guard checks
+        self.assertAlmostEqual(
+            _weighted_cosine_similarity({ap1: 8.0}, {ap1: 8.0}, [ap1], {ap1: 1.0}),
+            1.0,
+            places=6,
+        )
+        self.assertAlmostEqual(
+            _weighted_cosine_similarity({ap1: 8.0}, {ap1: 0.2}, [ap1], {ap1: 1.0}),
+            0.025,
+            places=6,
+        )
+        self.assertEqual(
+            _weighted_cosine_similarity({ap1: 8.0}, {ap1: 0.0}, [ap1], {ap1: 1.0}),
+            0.0,
+        )
+        self.assertEqual(
+            _weighted_cosine_similarity({ap1: 1e-9}, {ap1: 1e-9}, [ap1], {ap1: 1.0}),
+            0.0,
+        )
+        self.assertEqual(
+            _weighted_cosine_similarity({ap1: 8.0}, {ap1: 8.0}, [], {ap1: 1.0}),
+            0.0,
+        )
+
+        # Direct _room_log_likelihood check: uncalibrated live BSSID incurs penalty
+        ll_uncal = _room_log_likelihood(
+            {ap1: 4.0, ap2: 0.1},
+            {ap2: 0.1},
+            [ap1, ap2],
+            {ap2: 1.0},
+            sigma=0.5,
+        )
+        self.assertAlmostEqual(ll_uncal, -0.5 * (4.0 * 4.0) / (0.5 * 0.5), places=6)
+
+        # End-to-end true 1-BSSID live scan
+        now = 1_750_000_000.0
+        fp = FloorplanConfig.default(ceiling_z_m=2.7, tablet_anchor=(8.5, 5.5, 0.9))
+        quiet = build_quiet_baseline(
+            [{"bssids": {ap1: -58.0 + ((s % 3) - 1) * 0.2}} for s in range(8)]
+        )
+        living_prof = build_room_profile(
+            "living_room",
+            [{"bssids": {ap1: -66.0 + ((s % 2) * 2 - 1) * 1.5}} for s in range(8)],
+            quiet,
+        )
+        bedroom_prof = build_room_profile(
+            "bedroom",
+            [{"bssids": {ap1: -58.1 + ((s % 3) - 1) * 0.2}} for s in range(8)],
+            quiet,
+        )
+        cal = {
+            "schema_version": SCHEMA_VERSION,
+            "floorplan": fp.to_dict(),
+            "quiet_baseline": quiet,
+            "rooms": {
+                "living_room": living_prof,
+                "bedroom": bedroom_prof,
+            },
+        }
+        scorer = RoomOccupancyScorer(floorplan=fp, calibration=cal)
+        res = scorer.score(
+            {ap1: {"rssi_dbm": -65.5, "variance_dbm2": 3.0}},
+            sample_ts=now,
+            now=now,
+        )
+        self.assertEqual(res["overall_state"], STATE_OCCUPIED)
+        self.assertEqual(res["active_room"], "living_room")
+        by_id = {r["room_id"]: r for r in res["rooms"]}
+        self.assertEqual(by_id["living_room"]["state"], STATE_OCCUPIED)
+        self.assertGreater(by_id["living_room"]["cosine_similarity"], 0.8)
+        self.assertEqual(by_id["bedroom"]["state"], STATE_QUIET)
+        self.assertLess(by_id["bedroom"]["cosine_similarity"], 0.2)
 
 
 class TestCalibrateWorkerAndGates(unittest.TestCase):
