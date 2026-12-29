@@ -33,6 +33,19 @@ DEFAULT_SEEN_ALERTS_MAX = 1024
 _COMPACT_TZ_RE = re.compile(r"(?<=\d)([+-]\d{2})(\d{2})$")
 
 
+def _parse_finite_float(value: Any) -> Optional[float]:
+    """Return ``float(value)`` for finite non-boolean numbers, else ``None``."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        parsed = float(value)
+    except (OverflowError, ValueError):
+        return None
+    if not math.isfinite(parsed):
+        return None
+    return parsed
+
+
 def parse_alert_timestamp(raw_ts: Any) -> Optional[float]:
     """Parse ``rf_watchdog.py`` ISO-8601 timestamp or numeric Unix epoch."""
     if isinstance(raw_ts, bool) or raw_ts is None:
@@ -194,7 +207,12 @@ class OpticalWitnessCorrelator:
         window_sec: float = DEFAULT_CORRELATION_WINDOW_SEC,
         max_samples: int = DEFAULT_SAMPLE_BUFFER_MAX,
     ) -> None:
-        self.window_sec = max(1.0, float(window_sec))
+        parsed_window = _parse_finite_float(window_sec)
+        if parsed_window is None:
+            raise ValueError(
+                f"window_sec must be a finite number, got {window_sec!r}"
+            )
+        self.window_sec = max(1.0, parsed_window)
         self._samples: Deque[Dict[str, Any]] = collections.deque(
             maxlen=max(16, int(max_samples))
         )
@@ -205,13 +223,9 @@ class OpticalWitnessCorrelator:
         if sample.get("status") == STATUS_LIVE:
             if sample.get("is_duplicate") is True:
                 return
-            raw_ts = sample.get("ts")
-            if (
-                not isinstance(raw_ts, bool)
-                and isinstance(raw_ts, (int, float))
-                and math.isfinite(float(raw_ts))
-            ):
-                live_key = (sample.get("backend"), float(raw_ts))
+            parsed_ts = _parse_finite_float(sample.get("ts"))
+            if parsed_ts is not None:
+                live_key = (sample.get("backend"), parsed_ts)
                 if live_key == self._last_live_key:
                     return
                 self._last_live_key = live_key
@@ -228,8 +242,8 @@ class OpticalWitnessCorrelator:
     ) -> Dict[str, Any]:
         """Link an RF alert to matching live optical samples within ``window_sec``."""
         ts_now = time.time() if now is None else float(now)
-        alert_ts = alert.get("_epoch_ts")
-        if alert_ts is None:
+        alert_ts = _parse_finite_float(alert.get("_epoch_ts"))
+        if alert_ts is None or alert_ts < 0.0:
             alert_ts = parse_alert_timestamp(alert.get("ts"))
 
         matched_live: List[Tuple[float, Dict[str, Any]]] = []
@@ -240,43 +254,40 @@ class OpticalWitnessCorrelator:
                     continue
                 if s.get("is_duplicate") is True:
                     continue
-                s_ts = s.get("ts")
-                if (
-                    isinstance(s_ts, bool)
-                    or not isinstance(s_ts, (int, float))
-                    or not math.isfinite(float(s_ts))
-                ):
+                s_ts_f = _parse_finite_float(s.get("ts"))
+                if s_ts_f is None or s_ts_f < 0.0:
                     continue
-                s_ts_f = float(s_ts)
                 key = (s.get("backend"), s_ts_f)
                 if key in seen_live_keys:
                     continue
-                delta = s_ts_f - float(alert_ts)
+                delta = s_ts_f - alert_ts
                 if abs(delta) <= self.window_sec:
                     seen_live_keys.add(key)
                     matched_live.append((delta, s))
 
-        lumas: List[float] = [
-            float(s["mean_luma"])
-            for _, s in matched_live
-            if isinstance(s.get("mean_luma"), (int, float))
-        ]
-        motions: List[float] = [
-            float(s["motion_energy"])
-            for _, s in matched_live
-            if isinstance(s.get("motion_energy"), (int, float))
-        ]
+        valid_live: List[Tuple[float, Dict[str, Any]]] = []
+        lumas: List[float] = []
+        motions: List[float] = []
+        for delta, s in matched_live:
+            luma_val = _parse_finite_float(s.get("mean_luma"))
+            if luma_val is None or not (0.0 <= luma_val <= 255.0):
+                continue
+            valid_live.append((delta, s))
+            lumas.append(luma_val)
+            motion_val = _parse_finite_float(s.get("motion_energy"))
+            if motion_val is not None and motion_val >= 0.0:
+                motions.append(motion_val)
 
-        if matched_live and lumas:
+        if valid_live:
             nearest_delta, nearest_sample = min(
-                matched_live, key=lambda pair: abs(pair[0])
+                valid_live, key=lambda pair: abs(pair[0])
             )
             optical_window: Dict[str, Any] = {
                 "correlated": True,
                 "optical_status": STATUS_LIVE,
                 "backend": nearest_sample.get("backend"),
                 "window_sec": self.window_sec,
-                "sample_count": len(matched_live),
+                "sample_count": len(valid_live),
                 "nearest_sample_ts": nearest_sample.get("ts"),
                 "nearest_sample_delta_s": round(nearest_delta, 3),
                 "mean_luma": round(sum(lumas) / len(lumas), 4),
