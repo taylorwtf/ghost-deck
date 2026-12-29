@@ -1759,6 +1759,163 @@ class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
             finally:
                 ctx.close()
 
+    def test_contacts_card_footer_unclipped_with_many_emitters_at_100_and_200_percent(self):
+        viewports = (
+            (360, 640),
+            (390, 844),
+            (600, 960),
+            (960, 600),
+        )
+        for vw, vh in viewports:
+            ctx, page = self._open_deck(vw, vh)
+            try:
+                page.evaluate(
+                    """() => {
+                        if (typeof pauseLiveLink === 'function') pauseLiveLink();
+                        var now = Date.now() / 1000;
+                        var wifi = [];
+                        for (var i = 0; i < 16; i++) {
+                            var hex = (i + 1).toString(16);
+                            if (hex.length < 2) hex = '0' + hex;
+                            wifi.push({
+                                bssid: 'aa:bb:cc:dd:ee:' + hex,
+                                ssid: 'NET-5G-EMIT-' + hex.toUpperCase(),
+                                mhz: 5180 + (i % 4) * 20,
+                                chan: 36 + (i % 4) * 4,
+                                rssi: -50 - i,
+                                cipher: 'WPA2-CCMP',
+                                first: now - 600 - i * 30,
+                                last: now - 1 - i
+                            });
+                        }
+                        M = M || {};
+                        M.state = {
+                            wifi_src: 'wpa_ctrl',
+                            ble: 'STANDBY',
+                            gnss: 'STANDBY',
+                            rtl_sdr: 'STANDBY',
+                            lte_cells: [
+                                {pci: 312, earfcn: 5110, rsrp: -84, tac: 12045, src: 'diag', first: now - 400, last: now - 2},
+                                {pci: 108, earfcn: 1000, rsrp: -91, tac: 12045, src: 'diag', first: now - 900, last: now - 5}
+                            ]
+                        };
+                        M.wifi = wifi;
+                        if (typeof render === 'function') render();
+                    }"""
+                )
+                page.wait_for_timeout(100)
+
+                for root_px in ("16px", "32px"):
+                    with self.subTest(viewport=f"{vw}x{vh}", root_font_size=root_px):
+                        page.evaluate("(sz) => { document.documentElement.style.fontSize = sz; }", root_px)
+                        page.wait_for_timeout(80)
+                        page.evaluate("() => setView('hud')")
+                        page.wait_for_timeout(60)
+
+                        metrics = page.evaluate(
+                            """() => {
+                                const wrap = document.querySelector('#conWrap');
+                                const scroll = document.querySelector('#conWrap .tbl-scroll');
+                                const foot = document.querySelector('#conFoot');
+                                const hint = document.querySelector('#conScrollHint');
+                                const wrapRect = wrap.getBoundingClientRect();
+                                const scrollRect = scroll.getBoundingClientRect();
+                                const footRect = foot.getBoundingClientRect();
+                                const hintRect = hint.getBoundingClientRect();
+                                const wrapCs = getComputedStyle(wrap);
+                                const scrollCs = getComputedStyle(scroll);
+                                return {
+                                    docScrollW: document.documentElement.scrollWidth,
+                                    vw: window.innerWidth,
+                                    wrapClientH: wrap.clientHeight,
+                                    wrapScrollH: wrap.scrollHeight,
+                                    wrapMaxH: wrapCs.maxHeight,
+                                    wrapTop: wrapRect.top,
+                                    wrapBottom: wrapRect.bottom,
+                                    scrollClientH: scroll.clientHeight,
+                                    scrollScrollH: scroll.scrollHeight,
+                                    scrollRectH: scrollRect.height,
+                                    scrollOverflowY: scrollCs.overflowY,
+                                    footTop: footRect.top,
+                                    footBottom: footRect.bottom,
+                                    footHeight: footRect.height,
+                                    hintTop: hintRect.top,
+                                    hintBottom: hintRect.bottom,
+                                    hintHeight: hintRect.height,
+                                    hintText: hint.textContent.trim(),
+                                    rowCount: document.querySelectorAll('#cb .row').length,
+                                };
+                            }"""
+                        )
+
+                        self.assertEqual(
+                            metrics["rowCount"],
+                            18,
+                            f"Expected 18 seeded HUD rows at {vw}x{vh} @ {root_px}: {metrics}",
+                        )
+                        self.assertLessEqual(
+                            metrics["docScrollW"],
+                            vw + 1.0,
+                            f"HUD document horizontal overflow at {vw}x{vh} @ {root_px}: {metrics}",
+                        )
+                        self.assertLessEqual(
+                            metrics["wrapScrollH"],
+                            metrics["wrapClientH"] + 1,
+                            f"#conWrap vertically clips its content at {vw}x{vh} @ {root_px}: {metrics}",
+                        )
+                        self.assertGreater(
+                            metrics["footHeight"],
+                            0.0,
+                            f"#conFoot has zero height at {vw}x{vh} @ {root_px}: {metrics}",
+                        )
+                        self.assertGreaterEqual(
+                            metrics["footTop"],
+                            metrics["wrapTop"] - 0.5,
+                            f"#conFoot top clipped outside #conWrap at {vw}x{vh} @ {root_px}: {metrics}",
+                        )
+                        self.assertLessEqual(
+                            metrics["footBottom"],
+                            metrics["wrapBottom"] + 0.5,
+                            f"#conFoot bottom clipped outside #conWrap at {vw}x{vh} @ {root_px}: {metrics}",
+                        )
+                        self.assertIn(
+                            "SHOWING TOP 18 OF 18",
+                            metrics["hintText"],
+                            f"Unexpected #conScrollHint text at {vw}x{vh} @ {root_px}: {metrics}",
+                        )
+                        self.assertGreater(
+                            metrics["hintHeight"],
+                            0.0,
+                            f"#conScrollHint has zero height at {vw}x{vh} @ {root_px}: {metrics}",
+                        )
+                        self.assertGreaterEqual(
+                            metrics["hintTop"],
+                            metrics["wrapTop"] - 0.5,
+                            f"#conScrollHint top clipped outside #conWrap at {vw}x{vh} @ {root_px}: {metrics}",
+                        )
+                        self.assertLessEqual(
+                            metrics["hintBottom"],
+                            metrics["wrapBottom"] + 0.5,
+                            f"#conScrollHint bottom clipped outside #conWrap at {vw}x{vh} @ {root_px}: {metrics}",
+                        )
+                        self.assertLessEqual(
+                            metrics["scrollRectH"],
+                            360.5,
+                            f"#conWrap .tbl-scroll exceeded 360px cap at {vw}x{vh} @ {root_px}: {metrics}",
+                        )
+                        self.assertIn(
+                            metrics["scrollOverflowY"],
+                            ("auto", "scroll"),
+                            f"#conWrap .tbl-scroll not vertically scrollable at {vw}x{vh} @ {root_px}: {metrics}",
+                        )
+                        self.assertGreater(
+                            metrics["scrollScrollH"],
+                            metrics["scrollClientH"] + 1,
+                            f"#conWrap .tbl-scroll should scroll vertically with 18 emitters at {vw}x{vh} @ {root_px}: {metrics}",
+                        )
+            finally:
+                ctx.close()
+
     def test_contact_drawer_header_and_kv_reflow_at_100_and_200_percent(self):
         cases = (
             ("ssid_30", "wifi:aa:bb:cc:dd:ee:30", "CORPNETWORKSUPERLONGUNSPACED30", False),
