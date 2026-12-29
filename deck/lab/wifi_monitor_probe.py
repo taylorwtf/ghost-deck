@@ -953,11 +953,12 @@ class ConModeController:
                 "con_mode_path": self.con_mode_path,
             }
 
-        stale_active = bool(state and state.get("active"))
         stuck_monitor = cur_val == CON_MODE_MONITOR
 
-        if not stale_active and not stuck_monitor:
-            if state is not None:
+        if not stuck_monitor:
+            if state is not None or (
+                not os.path.islink(self.state_path) and os.path.exists(self.state_path)
+            ):
                 self._clear_state_file()
             return {
                 "status": STATUS_LIVE,
@@ -1376,9 +1377,8 @@ def run_capture(
         sta_settle_poll_s=sta_settle_poll_s,
     )
     try:
-        # Always run crash-recovery check while holding the exclusive lock.
-        watchdog_res = controller.watchdog_restore()
         if watchdog_only:
+            watchdog_res = controller.watchdog_restore()
             summary = {
                 "kind": "watchdog",
                 "ts": time.time(),
@@ -1397,7 +1397,7 @@ def run_capture(
                 "status": STATUS_STANDBY,
                 "reason": REASON_OPT_IN_REQUIRED,
                 "detail": "Pass --allow-monitor-mode to enable bounded con_mode=4 capture",
-                "watchdog": watchdog_res,
+                "watchdog": None,
                 "frames_parsed": 0,
                 "frames_malformed": 0,
                 "records_written": 0,
@@ -1423,7 +1423,7 @@ def run_capture(
                 "detail": refusal_reason,
                 "con_mode_path": con_mode_path,
                 "transport": transport,
-                "watchdog": watchdog_res,
+                "watchdog": None,
                 "frames_parsed": 0,
                 "frames_malformed": 0,
                 "records_written": 0,
@@ -1432,6 +1432,8 @@ def run_capture(
                 writer.append(summary)
             return summary
 
+        # Run crash-recovery check only after opt-in and transport guards pass.
+        watchdog_res = controller.watchdog_restore()
         if watchdog_res.get("status") != STATUS_LIVE:
             summary = {
                 "kind": "summary",
