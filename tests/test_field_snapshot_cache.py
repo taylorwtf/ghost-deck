@@ -46,6 +46,30 @@ def _init_field_wal_db(db_path):
     return conn
 
 
+def _init_fleet_field_wal_db(db_path):
+    conn = sqlite3.connect(db_path)
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS wifi "
+        "(bssid TEXT, ssid TEXT, chan INT, mhz INT, rssi INT, "
+        "cipher TEXT, vendor TEXT, first REAL, last REAL, "
+        "node_id TEXT NOT NULL DEFAULT 'local', "
+        "PRIMARY KEY(node_id, bssid))"
+    )
+    conn.execute("CREATE TABLE IF NOT EXISTS rssi_hist (ts REAL, key TEXT, v INT)")
+    conn.execute("CREATE TABLE IF NOT EXISTS cells (ts REAL, sim TEXT, data TEXT)")
+    conn.execute("CREATE TABLE IF NOT EXISTS events (ts REAL, src TEXT, kind TEXT, data TEXT)")
+    conn.execute("CREATE TABLE IF NOT EXISTS watch (key TEXT PRIMARY KEY, ts REAL)")
+    conn.execute("CREATE TABLE IF NOT EXISTS notes (key TEXT PRIMARY KEY, txt TEXT)")
+    conn.execute("CREATE TABLE IF NOT EXISTS gnss (ts REAL, lat REAL, lon REAL, alt REAL, sats INT, cn0 REAL)")
+    conn.execute("CREATE TABLE IF NOT EXISTS sib1 (ts REAL, pci INT, data TEXT)")
+    conn.execute("CREATE TABLE IF NOT EXISTS phy (ts REAL, rssi INT)")
+    conn.execute("CREATE TABLE IF NOT EXISTS mib (ts REAL, json TEXT)")
+    conn.execute("CREATE TABLE IF NOT EXISTS paging (ts REAL, data TEXT)")
+    conn.commit()
+    return conn
+
+
 class TestFieldSqlAggregation(unittest.TestCase):
     """Verify 1-minute SQLite aggregation parity and error/edge-case handling in field_bundle()."""
 
@@ -161,6 +185,144 @@ class TestFieldSqlAggregation(unittest.TestCase):
         self.assertEqual(bundle["evts"], [])
         self.assertEqual(bundle["watch"], [])
         self.assertAlmostEqual(bundle["t1"] - bundle["t0"], 1440 * 60, delta=1.0)
+
+    def test_fleet_wifi_metadata_prefers_newest_timestamp_and_resolves_events(self):
+        conn = _init_fleet_field_wal_db(self.db_path)
+        now = time.time()
+        bssid = "aa:bb:cc:dd:ee:11"
+        # Fresh node-a row vs stale node-z row (inserted after node-a so PK/rowid order puts node-z last)
+        conn.execute(
+            "INSERT INTO wifi VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (bssid, "Corp5G", 36, 5180, -52, "WPA2", "Vendor", now - 3600, now - 10, "node-a"),
+        )
+        conn.execute(
+            "INSERT INTO wifi VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (bssid, "", 1, 2412, -70, "WPA2", "Vendor", now - 7200, now - 1800, "node-z"),
+        )
+        # Also add a node with NULL last timestamp to verify COALESCE(last, 0) sorts it after dated rows
+        conn.execute(
+            "INSERT INTO wifi VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (bssid, "NullLastAP", 11, 2462, -80, "WPA2", "Vendor", now - 7200, None, "node-null"),
+        )
+        base = now - 600
+        for idx in range(3):
+            conn.execute("INSERT INTO rssi_hist VALUES (?,?,?)", (base + idx * 60 + 5, "w:" + bssid, -55 + idx))
+        conn.execute(
+            "INSERT INTO events VALUES (?,?,?,?)",
+            (now - 120, "watchdog", "NEW_BSSID", f"{bssid.upper()} Corp5G"),
+        )
+        conn.commit()
+        conn.close()
+
+        bundle = deck_server.field_bundle()
+        by_key = {item["k"]: item for item in bundle["keys"]}
+        self.assertIn("w:" + bssid, by_key)
+        self.assertEqual(by_key["w:" + bssid]["mhz"], 5180.0)
+        self.assertEqual(by_key["w:" + bssid]["label"], "Corp5G")
+
+        wifi_evts = [ev for ev in bundle["evts"] if ev.get("k") == "w:" + bssid]
+        self.assertEqual(len(wifi_evts), 1)
+        self.assertEqual(wifi_evts[0]["mhz"], 5180.0)
+        self.assertEqual(wifi_evts[0]["layer"], "wifi")
+
+    def test_fleet_wifi_metadata_empty_newest_ssid_and_bssid_fallback(self):
+        conn = _init_fleet_field_wal_db(self.db_path)
+        now = time.time()
+        bssid_fallback = "aa:bb:cc:dd:ee:22"
+        bssid_hidden = "aa:bb:cc:dd:ee:23"
+        # Newest row has empty SSID and 5180 MHz; older row has non-empty SSID and 2412 MHz
+        conn.execute(
+            "INSERT INTO wifi VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (bssid_fallback, "", 36, 5180, -54, "WPA2", "Vendor", now - 3600, now - 5, "node-a"),
+        )
+        conn.execute(
+            "INSERT INTO wifi VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (bssid_fallback, "LegacyCorp", 1, 2412, -68, "WPA2", "Vendor", now - 7200, now - 900, "node-b"),
+        )
+        # All rows have empty/NULL SSID -> label falls back to normalized BSSID (without "w:" prefix)
+        conn.execute(
+            "INSERT INTO wifi VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (bssid_hidden.upper(), "", 6, 2437, -60, "WPA2", "Vendor", now - 3600, now - 5, "node-a"),
+        )
+        conn.execute(
+            "INSERT INTO wifi VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (bssid_hidden, None, 1, 2412, -65, "WPA2", "Vendor", now - 7200, now - 600, "node-b"),
+        )
+        base = now - 600
+        for idx in range(3):
+            conn.execute("INSERT INTO rssi_hist VALUES (?,?,?)", (base + idx * 60 + 5, "w:" + bssid_fallback, -58))
+            conn.execute("INSERT INTO rssi_hist VALUES (?,?,?)", (base + idx * 60 + 5, "w:" + bssid_hidden, -62))
+        conn.commit()
+        conn.close()
+
+        bundle = deck_server.field_bundle()
+        by_key = {item["k"]: item for item in bundle["keys"]}
+        self.assertEqual(by_key["w:" + bssid_fallback]["mhz"], 5180.0)
+        self.assertEqual(by_key["w:" + bssid_fallback]["label"], "LegacyCorp")
+        self.assertEqual(by_key["w:" + bssid_hidden]["mhz"], 2437.0)
+        self.assertEqual(by_key["w:" + bssid_hidden]["label"], bssid_hidden)
+
+    def test_fleet_wifi_metadata_missing_newest_mhz_fallback_and_unmapped_exclusion(self):
+        conn = _init_fleet_field_wal_db(self.db_path)
+        now = time.time()
+        bssid_null_mhz = "aa:bb:cc:dd:ee:33"
+        bssid_zero_mhz = "aa:bb:cc:dd:ee:34"
+        bssid_no_mhz = "aa:bb:cc:dd:ee:35"
+        # Newest row has NULL mhz + fresh SSID; older row has valid 5220 MHz + older SSID
+        conn.execute(
+            "INSERT INTO wifi VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (bssid_null_mhz, "FreshSSID", 44, None, -50, "WPA2", "Vendor", now - 3600, now - 5, "node-a"),
+        )
+        conn.execute(
+            "INSERT INTO wifi VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (bssid_null_mhz, "StaleSSID", 44, 5220, -65, "WPA2", "Vendor", now - 7200, now - 900, "node-b"),
+        )
+        # Newest row has 0 mhz; older row has valid 5745 MHz
+        conn.execute(
+            "INSERT INTO wifi VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (bssid_zero_mhz, "ZeroMhzNew", 149, 0, -52, "WPA2", "Vendor", now - 3600, now - 5, "node-a"),
+        )
+        conn.execute(
+            "INSERT INTO wifi VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (bssid_zero_mhz, "ZeroMhzOld", 149, 5745, -66, "WPA2", "Vendor", now - 7200, now - 900, "node-b"),
+        )
+        # BSSID with no valid mhz on any row must be ignored in keys and events
+        conn.execute(
+            "INSERT INTO wifi VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (bssid_no_mhz, "NoFreqAP", 0, None, -60, "WPA2", "Vendor", now - 3600, now - 5, "node-a"),
+        )
+        conn.execute(
+            "INSERT INTO wifi VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (bssid_no_mhz, "NoFreqAP", 0, 0, -62, "WPA2", "Vendor", now - 7200, now - 900, "node-b"),
+        )
+        base = now - 600
+        for idx in range(3):
+            conn.execute("INSERT INTO rssi_hist VALUES (?,?,?)", (base + idx * 60 + 5, "w:" + bssid_null_mhz, -56))
+            conn.execute("INSERT INTO rssi_hist VALUES (?,?,?)", (base + idx * 60 + 5, "w:" + bssid_zero_mhz, -57))
+            conn.execute("INSERT INTO rssi_hist VALUES (?,?,?)", (base + idx * 60 + 5, "w:" + bssid_no_mhz, -58))
+        conn.execute(
+            "INSERT INTO events VALUES (?,?,?,?)",
+            (now - 100, "watchdog", "WATCHLIST_SEEN", bssid_null_mhz),
+        )
+        conn.execute(
+            "INSERT INTO events VALUES (?,?,?,?)",
+            (now - 90, "watchdog", "NEW_BSSID", bssid_no_mhz),
+        )
+        conn.commit()
+        conn.close()
+
+        bundle = deck_server.field_bundle()
+        by_key = {item["k"]: item for item in bundle["keys"]}
+        self.assertEqual(by_key["w:" + bssid_null_mhz]["mhz"], 5220.0)
+        self.assertEqual(by_key["w:" + bssid_null_mhz]["label"], "FreshSSID")
+        self.assertEqual(by_key["w:" + bssid_zero_mhz]["mhz"], 5745.0)
+        self.assertEqual(by_key["w:" + bssid_zero_mhz]["label"], "ZeroMhzNew")
+        self.assertNotIn("w:" + bssid_no_mhz, by_key)
+
+        evts_by_key = {ev.get("k"): ev for ev in bundle["evts"]}
+        self.assertIn("w:" + bssid_null_mhz, evts_by_key)
+        self.assertEqual(evts_by_key["w:" + bssid_null_mhz]["mhz"], 5220.0)
+        self.assertNotIn("w:" + bssid_no_mhz, evts_by_key)
 
 
 class TestFieldSnapshotCacheAndHttp(unittest.TestCase):
