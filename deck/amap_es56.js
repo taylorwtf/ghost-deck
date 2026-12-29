@@ -429,6 +429,9 @@ const STYLE = `
 .amap .item>*+*:not(.lvl){margin-left:10px}
 .amap .item:hover{background:${P.panel2}}
 .amap .item .lvl{position:absolute;left:0;bottom:0;height:3px;opacity:.85;transition:width .25s}
+.amap .item .drag-grip{display:inline-flex;align-items:center;justify-content:center;flex:0 0 auto;width:44px;height:44px;min-width:44px;min-height:44px;border:1px solid ${P.line2};border-radius:4px;background:${P.bg};color:${P.dim};font-size:1rem;line-height:1;letter-spacing:-2px;cursor:grab;touch-action:none;user-select:none;-webkit-user-select:none;transition:border-color .15s,color .15s}
+.amap .item .drag-grip:hover{color:${P.txt};border-color:#8aa0c8;border-color:var(--ui-border-hover,#8aa0c8)}
+.amap .item .drag-grip:active{cursor:grabbing}
 .amap .sw{width:9px;height:9px;border-radius:50%;flex:0 0 auto;background:${P.off}}
 .amap .sw.on{background:${P.lamp};box-shadow:0 0 9px ${P.lamp}}
 .amap .item .nm{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:${P.txt}}
@@ -447,13 +450,13 @@ const STYLE = `
 .amap #sheet .hd>*{margin:0 12px 4px 0}
 .amap #sheet .hd b{font-size:0.9375rem;letter-spacing:.14em;text-transform:uppercase;font-weight:600}
 .amap #sheet .hd span{color:${P.dim};font-size:0.6875rem;letter-spacing:.08em;text-transform:uppercase}
-.amap .bar{position:relative;min-height:62px;height:auto;background:${P.panel2};border:1px solid #627394;border-color:var(--ui-border-default,#627394);border-radius:4px;
+.amap .bar{position:relative;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;box-sizing:border-box;padding:8px 14px;min-height:62px;height:auto;background:${P.panel2};border:1px solid #627394;border-color:var(--ui-border-default,#627394);border-radius:4px;
  overflow:hidden;cursor:pointer;touch-action:none}
 .amap .bar:hover{border-color:#8aa0c8;border-color:var(--ui-border-hover,#8aa0c8)}
 .amap .bar .fill{position:absolute;left:0;top:0;bottom:0;z-index:0;background:linear-gradient(90deg,#4A3A1B,${P.lamp});opacity:.85}
-.amap .bar .pct{position:absolute;right:14px;top:50%;transform:translateY(-50%);z-index:2;pointer-events:none;background:#05070B;border-radius:3px;padding:2px 6px;font-size:1.25rem;line-height:1.2;font-weight:600;
+.amap .bar .pct{position:relative;flex:0 0 auto;margin:2px 0 2px auto;white-space:nowrap;z-index:2;pointer-events:none;background:#05070B;border-radius:3px;padding:2px 6px;font-size:1.25rem;line-height:1.2;font-weight:600;
  font-variant-numeric:tabular-nums;color:${P.txt}}
-.amap .bar .cap{position:absolute;left:14px;top:10px;z-index:2;pointer-events:none;background:#05070B;border-radius:3px;padding:2px 6px;font-size:0.59375rem;line-height:1.2;letter-spacing:.16em;text-transform:uppercase;color:${P.txt}}
+.amap .bar .cap{position:relative;flex:0 1 auto;min-width:0;max-width:100%;margin:2px 8px 2px 0;white-space:normal;word-wrap:break-word;overflow-wrap:break-word;z-index:2;pointer-events:none;background:#05070B;border-radius:3px;padding:2px 6px;font-size:0.59375rem;line-height:1.2;letter-spacing:.16em;text-transform:uppercase;color:${P.txt}}
 .amap .row{display:flex;margin:12px -8px -8px 0;flex-wrap:wrap}
 .amap .row>*{margin:0 8px 8px 0}
 .amap .row button{flex:1 1 0;justify-content:center}
@@ -4222,7 +4225,7 @@ class MapCore {
     });
     const order = Object.keys(groups).sort((a, b) => a === "Unplaced" ? -1 : b === "Unplaced" ? 1 : a.localeCompare(b));
     const h0 = document.createElement("h2");
-    h0.textContent = "Lamps \xB7 drag onto the map to move";
+    h0.textContent = "Lamps \xB7 drag grip onto the map to move";
     tray.appendChild(h0);
     order.forEach((k) => {
       const h = document.createElement("h2");
@@ -4233,11 +4236,17 @@ class MapCore {
         const d = document.createElement("div");
         d.className = "item";
         d.dataset.light = l.e;
+        const lampName = this.nameFor(l.e);
+        const grip = document.createElement("span");
+        grip.className = "drag-grip";
+        grip.textContent = "\u22EE\u22EE";
+        grip.title = "Drag " + lampName + " onto the map";
+        grip.setAttribute("aria-label", "Drag " + lampName + " onto the map");
         const sw = document.createElement("span");
         sw.className = "sw" + (this.isLit(l.e) ? " on" : "");
         const nm = document.createElement("span");
         nm.className = "nm";
-        nm.textContent = this.nameFor(l.e);
+        nm.textContent = lampName;
         const rm = document.createElement("button");
         rm.className = "icon";
         rm.setAttribute("data-rm", l.e == null ? "" : String(l.e));
@@ -4252,6 +4261,7 @@ class MapCore {
           this.save();
           this.paint();
         };
+        d.appendChild(grip);
         d.appendChild(sw);
         d.appendChild(nm);
         d.appendChild(rm);
@@ -4331,6 +4341,8 @@ class RestBridge {
     this._globalGen = 0;
     this._polling = false;
     this._pollTimer = null;
+    this._pollWatchdog = null;
+    this._pollReqGen = 0;
     this._visBound = false;
     this._layoutPulled = false;
     this._pullingLayout = false;
@@ -4363,6 +4375,9 @@ class RestBridge {
       this._onVis = () => {
         if (typeof document !== "undefined" && document.hidden) {
           this.clearPollTimer();
+          this.clearPollWatchdog();
+          this._pollReqGen = (this._pollReqGen || 0) + 1;
+          this._polling = false;
           this.closeWS(new Error("document hidden"));
         } else {
           if (this.connected && !this.isProxyBase() && this.token && !this._wsAuthFailed) {
@@ -4380,6 +4395,12 @@ class RestBridge {
     if (this._pollTimer) {
       clearTimeout(this._pollTimer);
       this._pollTimer = null;
+    }
+  }
+  clearPollWatchdog() {
+    if (this._pollWatchdog) {
+      clearTimeout(this._pollWatchdog);
+      this._pollWatchdog = null;
     }
   }
   clearWsTimer() {
@@ -4450,6 +4471,9 @@ class RestBridge {
   destroy() {
     this._destroyed = true;
     this.clearPollTimer();
+    this.clearPollWatchdog();
+    this._pollReqGen = (this._pollReqGen || 0) + 1;
+    this._polling = false;
     this.cancelPendingSave();
     if (this._visBound && this._onVis && typeof document !== "undefined" && document.removeEventListener) {
       document.removeEventListener("visibilitychange", this._onVis);
@@ -4625,9 +4649,10 @@ class RestBridge {
     }
     return map;
   }
-  fetchStates(useEtag) {
+  fetchStates(useEtag, reqGen) {
     var self = this;
     var genAtStart = this._stateGen || 0;
+    var checkReqGen = typeof reqGen === "number";
     var headers = { "Content-Type": "application/json" };
     if (this.token && !this.isProxyBase()) {
       headers.Authorization = "Bearer " + this.token;
@@ -4637,6 +4662,9 @@ class RestBridge {
     }
     var path = this.statesPath();
     return fetch(this.base + path, { headers: headers }).then(function(r) {
+      if (self._destroyed || (checkReqGen && self._pollReqGen !== reqGen)) {
+        return null;
+      }
       var et = null;
       if (r.headers && typeof r.headers.get === "function") {
         et = r.headers.get("ETag") || r.headers.get("etag");
@@ -4655,6 +4683,9 @@ class RestBridge {
         });
       }
       return r.json().then(function(data) {
+        if (self._destroyed || (checkReqGen && self._pollReqGen !== reqGen)) {
+          return null;
+        }
         if ((self._stateGen || 0) === genAtStart) {
           if (et) self._etag = et;
         } else {
@@ -4665,7 +4696,10 @@ class RestBridge {
     });
   }
   async connect() {
+    if (this._destroyed) return;
+    var self = this;
     this.clearPollTimer();
+    this.clearPollWatchdog();
     this.closeWS(new Error("reconnecting"));
     this.wsRetry = 0;
     this._wsAuthFailed = false;
@@ -4674,11 +4708,29 @@ class RestBridge {
     this._entityGen = {};
     this._globalGen = 0;
     this._polling = true;
+    this._pollReqGen = (this._pollReqGen || 0) + 1;
+    var reqGen = this._pollReqGen;
+    this._pollWatchdog = setTimeout(function() {
+      if (self._destroyed || self._pollReqGen !== reqGen) return;
+      self._pollWatchdog = null;
+      self._pollReqGen = (self._pollReqGen || 0) + 1;
+      self._polling = false;
+      if (!self.isProxyBase() && !self.autoTried) {
+        self.autoTried = true;
+        self.autoAuth();
+        return;
+      }
+      self._onPollFailure(new Error("states request timeout"));
+    }, 10000);
     try {
-      const st = await this.fetchStates(false);
+      const st = await this.fetchStates(false, reqGen);
+      if (this._destroyed || this._pollReqGen !== reqGen) return;
+      this.clearPollWatchdog();
       this._polling = false;
       this._onStatesSuccess(st, true);
     } catch (e) {
+      if (this._destroyed || this._pollReqGen !== reqGen) return;
+      this.clearPollWatchdog();
       this._polling = false;
       if (!this.isProxyBase() && !this.autoTried) {
         this.autoTried = true;
@@ -4799,10 +4851,22 @@ class RestBridge {
     if (this._polling) return Promise.resolve();
     var self = this;
     this.clearPollTimer();
+    this.clearPollWatchdog();
     this._polling = true;
+    this._pollReqGen = (this._pollReqGen || 0) + 1;
+    var reqGen = this._pollReqGen;
     var wasConnected = this.connected;
     var pollGen = this._stateGen || 0;
-    return this.fetchStates(wasConnected).then(function(st) {
+    this._pollWatchdog = setTimeout(function() {
+      if (self._destroyed || self._pollReqGen !== reqGen) return;
+      self._pollWatchdog = null;
+      self._pollReqGen = (self._pollReqGen || 0) + 1;
+      self._polling = false;
+      self._onPollFailure(new Error("states request timeout"));
+    }, 10000);
+    return this.fetchStates(wasConnected, reqGen).then(function(st) {
+      if (self._destroyed || self._pollReqGen !== reqGen) return;
+      self.clearPollWatchdog();
       self._polling = false;
       if ((self._stateGen || 0) !== pollGen) {
         self._etag = null;
@@ -4816,6 +4880,8 @@ class RestBridge {
       self._entityGen = {};
       self._onStatesSuccess(st, !wasConnected);
     }, function(e) {
+      if (self._destroyed || self._pollReqGen !== reqGen) return;
+      self.clearPollWatchdog();
       self._polling = false;
       self._onPollFailure(e);
     });
