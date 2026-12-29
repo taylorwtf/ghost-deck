@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import select
@@ -30,6 +31,7 @@ from deck.lab.rtl_sdr import (
     STATE_STANDBY,
 )
 from deck.lab.rtl_sdr import capture as capture_mod
+from deck.lab.rtl_sdr import gates as gates_mod
 from deck.lab.rtl_sdr import probe as probe_mod
 from deck.lab.rtl_sdr import soak as soak_mod
 from deck.lab.rtl_sdr import usb_env as usb_env_mod
@@ -2629,6 +2631,175 @@ class TestSoakAndGates:
         g2 = evaluate_gate_2(out_dir)
         assert g2["status"] == "FAIL"
         assert g2["valid_frames"] == 0
+
+    def test_gate2_rejects_symlinked_capture_files_and_rotated_backups(
+        self, tmp_path: Path
+    ) -> None:
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        out_dir = tmp_path / "out"
+        out_dir.mkdir()
+
+        ext_ism = outside / "external_ism.jsonl"
+        ext_ism.write_text(
+            json.dumps({
+                "mode": "ism433",
+                "source": "rtl_433",
+                "frame": {"model": "Acurite-Tower", "id": 4321},
+            })
+            + "\n",
+            encoding="utf-8",
+        )
+        ext_adsb = outside / "external_adsb.jsonl.1"
+        ext_adsb.write_text(
+            json.dumps({
+                "mode": "adsb1090",
+                "source": "dump1090",
+                "raw_hex": "8D4840D6202CC371C32CE0576098",
+            })
+            + "\n",
+            encoding="utf-8",
+        )
+
+        os.symlink(ext_ism, out_dir / "capture_ism433_20261217T000000Z.jsonl")
+        os.symlink(ext_adsb, out_dir / "capture_adsb1090_20261217T000000Z.jsonl.1")
+
+        # Directory containing only symlinked captures must stay PENDING with 0 valid frames.
+        g2_only_links = evaluate_gate_2(out_dir)
+        assert g2_only_links["status"] == "PENDING"
+        assert g2_only_links["valid_frames"] == 0
+        assert "files_checked" not in g2_only_links
+
+        # Adding a regular file counts only the regular file and excludes symlinks from files_checked.
+        regular_file = out_dir / "capture_ism433_20261217T000100Z.jsonl"
+        regular_file.write_text(
+            json.dumps({
+                "mode": "ism433",
+                "source": "rtl_433",
+                "frame": {"model": "Oregon-THGR122N", "id": 77},
+            })
+            + "\n",
+            encoding="utf-8",
+        )
+        g2_mixed = evaluate_gate_2(out_dir)
+        assert g2_mixed["status"] == "PASS"
+        assert g2_mixed["valid_frames"] == 1
+        assert g2_mixed["ism433_frames"] == 1
+        assert g2_mixed["adsb1090_frames"] == 0
+        assert g2_mixed["files_checked"] == [regular_file.name]
+
+    def test_gate2_skips_fifo_and_handles_open_fstat_toctou_errors(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        out_dir = tmp_path / "out"
+        out_dir.mkdir()
+
+        fifo_path = out_dir / "capture_ism433_fifo.jsonl"
+        os.mkfifo(fifo_path)
+
+        t0 = time.monotonic()
+        g2_fifo = evaluate_gate_2(out_dir)
+        assert time.monotonic() - t0 < 1.0
+        assert g2_fifo["status"] == "PENDING"
+        assert g2_fifo["valid_frames"] == 0
+
+        # Simulate TOCTOU ELOOP and ENOENT on os.open after lstat discovery succeeds.
+        reg = out_dir / "capture_adsb1090_toctou.jsonl"
+        reg.write_text(
+            json.dumps({
+                "mode": "adsb1090",
+                "source": "dump1090",
+                "raw_hex": "8D4840D6202CC371C32CE0576098",
+            })
+            + "\n",
+            encoding="utf-8",
+        )
+        for err_code in (errno.ELOOP, errno.ENOENT):
+            with unittest.mock.patch.object(
+                gates_mod.os,
+                "open",
+                side_effect=OSError(err_code, os.strerror(err_code)),
+            ):
+                g2_err = evaluate_gate_2(out_dir)
+                assert g2_err["status"] == "PENDING"
+                assert g2_err["valid_frames"] == 0
+
+        # Simulate non-regular fstat after os.open: descriptor must be closed and entry skipped.
+        closed_fds: list[int] = []
+        real_close = os.close
+
+        def _tracking_close(fd: int) -> None:
+            closed_fds.append(fd)
+            real_close(fd)
+
+        fake_fifo_stat = unittest.mock.Mock(st_mode=stat.S_IFIFO | 0o600)
+        monkeypatch.setattr(gates_mod.os, "fstat", lambda _fd: fake_fifo_stat)
+        monkeypatch.setattr(gates_mod.os, "close", _tracking_close)
+        g2_non_reg = evaluate_gate_2(out_dir)
+        assert g2_non_reg["status"] == "PENDING"
+        assert g2_non_reg["valid_frames"] == 0
+        assert len(closed_fds) == 1
+
+    def test_gate2_enforces_per_file_and_per_line_byte_caps(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        out_dir = tmp_path / "out"
+        out_dir.mkdir()
+
+        valid_ism = (
+            json.dumps({
+                "mode": "ism433",
+                "source": "rtl_433",
+                "frame": {"model": "Acurite-Tower", "id": 1},
+            })
+            + "\n"
+        )
+        valid_adsb = (
+            json.dumps({
+                "mode": "adsb1090",
+                "source": "dump1090",
+                "raw_hex": "8D4840D6202CC371C32CE0576098",
+            })
+            + "\n"
+        )
+
+        # 1. Per-line byte cap: oversized line (with newline) is discarded; next valid line is parsed.
+        oversized_line = (
+            json.dumps({
+                "mode": "ism433",
+                "source": "rtl_433",
+                "frame": {"model": "Oversized", "pad": "X" * 600},
+            })
+            + "\n"
+        )
+        capture_line_cap = out_dir / "capture_ism433_linecap.jsonl"
+        capture_line_cap.write_text(oversized_line + valid_adsb, encoding="utf-8")
+
+        monkeypatch.setattr(gates_mod, "MAX_CAPTURE_LINE_BYTES", 256)
+        monkeypatch.setattr(gates_mod, "MAX_CAPTURE_FILE_BYTES", 4096)
+
+        g2_line = evaluate_gate_2(out_dir)
+        assert g2_line["status"] == "PASS"
+        assert g2_line["valid_frames"] == 1
+        assert g2_line["ism433_frames"] == 0
+        assert g2_line["adsb1090_frames"] == 1
+
+        # 2. Single oversized line without newline is discarded without passing.
+        capture_line_cap.write_text("{" + ("A" * 1024), encoding="utf-8")
+        g2_no_nl = evaluate_gate_2(out_dir)
+        assert g2_no_nl["status"] == "FAIL"
+        assert g2_no_nl["valid_frames"] == 0
+
+        # 3. Per-file byte cap: frame past MAX_CAPTURE_FILE_BYTES is not read.
+        padding_lines = ("{}\n" * 100)  # 300 bytes
+        capture_line_cap.write_text(valid_ism + padding_lines + valid_adsb, encoding="utf-8")
+        monkeypatch.setattr(gates_mod, "MAX_CAPTURE_FILE_BYTES", len(valid_ism.encode("utf-8")) + 128)
+
+        g2_file_cap = evaluate_gate_2(out_dir)
+        assert g2_file_cap["status"] == "PASS"
+        assert g2_file_cap["valid_frames"] == 1
+        assert g2_file_cap["ism433_frames"] == 1
+        assert g2_file_cap["adsb1090_frames"] == 0
 
 
 class TestIsolationAndDirectCli:
