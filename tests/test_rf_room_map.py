@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import io
 import json
 import math
@@ -16,6 +17,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -4474,6 +4476,100 @@ class TestOrderingBaselineValidationAndStrictJson(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     writer.append({"weighted_score": bad_float})
                 self.assertFalse(os.path.exists(jsonl_path))
+
+    def test_daemon_step_and_run_survive_event_log_symlink_and_enospc_and_recover(
+        self,
+    ) -> None:
+        clock = [1_750_000_900.0]
+
+        def _now() -> float:
+            clock[0] += 1.0
+            return clock[0]
+
+        victim = Path(self.tmpdir) / "room_map_victim.txt"
+        victim.write_text("UNTOUCHED\n", encoding="utf-8")
+        events_path = Path(self.tmpdir) / "room_map_events.jsonl"
+        os.symlink(victim, events_path)
+
+        state_path = os.path.join(self.tmpdir, "room_map_state.json")
+        missing = os.path.join(self.tmpdir, "missing")
+        daemon = rrm.RfRoomMapDaemon(
+            motion_events_path=missing,
+            motion_state_path=missing,
+            phy_db_path=missing,
+            phy_jsonl_path=missing,
+            lte_dir=missing,
+            lte_state_path=missing,
+            rtl_dir=missing,
+            sensor_state_path=missing,
+            sensor_jsonl_path=missing,
+            baseline_path=os.path.join(self.tmpdir, "room_baseline.json"),
+            state_path=state_path,
+            events_writer=runtime.RotatingJsonlWriter(events_path, max_total_bytes=65536),
+            wall_time_fn=_now,
+            sleep_fn=lambda _s: None,
+        )
+
+        with mock.patch.object(
+            rrm, "write_json_atomic", wraps=runtime.write_json_atomic
+        ) as mock_write:
+            # 1. Symlinked event log: run() completes all 3 scheduled cycles and updates state once per cycle
+            cycles = daemon.run(interval_s=0.1, max_cycles=3)
+            self.assertEqual(cycles, 3)
+            self.assertEqual(mock_write.call_count, 3)
+            self.assertEqual(victim.read_text(encoding="utf-8"), "UNTOUCHED\n")
+
+            persisted = runtime.load_json_opt(state_path)
+            assert persisted is not None
+            self.assertEqual(persisted["event_log"]["status"], runtime.EVENT_LOG_DEGRADED)
+            self.assertEqual(
+                persisted["event_log"]["reason"], runtime.EVENT_LOG_UNSAFE_SYMLINK
+            )
+            self.assertEqual(persisted["event_log"]["errno"], errno.ELOOP)
+            self.assertEqual(persisted["event_log"]["dropped_count"], 3)
+
+            # 2. Clear symlink fault -> next step() recovers to OK and retains dropped_count=3
+            events_path.unlink()
+            snap_rec = daemon.step()
+            self.assertEqual(mock_write.call_count, 4)
+            self.assertEqual(snap_rec["event_log"]["status"], runtime.EVENT_LOG_OK)
+            self.assertEqual(snap_rec["event_log"]["reason"], runtime.EVENT_LOG_OK)
+            self.assertIsNone(snap_rec["event_log"]["errno"])
+            self.assertEqual(snap_rec["event_log"]["dropped_count"], 3)
+            persisted_rec = runtime.load_json_opt(state_path)
+            assert persisted_rec is not None
+            self.assertEqual(persisted_rec["event_log"], snap_rec["event_log"])
+            self.assertEqual(len(events_path.read_text(encoding="utf-8").splitlines()), 1)
+
+            # 3. Simulated ENOSPC: run() completes all 2 scheduled cycles non-fatally
+            with mock.patch.object(
+                daemon.events_writer,
+                "append",
+                side_effect=OSError(errno.ENOSPC, "No space left on device"),
+            ):
+                cycles_enospc = daemon.run(interval_s=0.1, max_cycles=2)
+            self.assertEqual(cycles_enospc, 2)
+            self.assertEqual(mock_write.call_count, 6)
+            persisted_enospc = runtime.load_json_opt(state_path)
+            assert persisted_enospc is not None
+            self.assertEqual(
+                persisted_enospc["event_log"]["status"], runtime.EVENT_LOG_DEGRADED
+            )
+            self.assertEqual(
+                persisted_enospc["event_log"]["reason"],
+                f"{runtime.EVENT_LOG_IO_ERROR_PREFIX}{errno.ENOSPC}",
+            )
+            self.assertEqual(persisted_enospc["event_log"]["errno"], errno.ENOSPC)
+            self.assertEqual(persisted_enospc["event_log"]["dropped_count"], 5)
+
+            # 4. ENOSPC clears -> step() recovers to OK while retaining cumulative dropped_count=5
+            snap_final = daemon.step()
+            self.assertEqual(mock_write.call_count, 7)
+            self.assertEqual(snap_final["event_log"]["status"], runtime.EVENT_LOG_OK)
+            self.assertEqual(snap_final["event_log"]["reason"], runtime.EVENT_LOG_OK)
+            self.assertIsNone(snap_final["event_log"]["errno"])
+            self.assertEqual(snap_final["event_log"]["dropped_count"], 5)
+            self.assertEqual(len(events_path.read_text(encoding="utf-8").splitlines()), 2)
 
 
 if __name__ == "__main__":

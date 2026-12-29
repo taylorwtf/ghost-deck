@@ -41,6 +41,12 @@ STANDBY_LOCK_CONTENDED = "STANDBY_LOCK_CONTENDED"
 STANDBY_LOCK_UNSAFE_SYMLINK = "STANDBY_LOCK_UNSAFE_SYMLINK"
 STANDBY_LOCK_IO_ERROR_PREFIX = "STANDBY_LOCK_IO_ERROR:"
 
+EVENT_LOG_OK = "OK"
+EVENT_LOG_DEGRADED = "DEGRADED"
+EVENT_LOG_UNSAFE_SYMLINK = "EVENT_LOG_UNSAFE_SYMLINK"
+EVENT_LOG_NON_REGULAR = "EVENT_LOG_NON_REGULAR"
+EVENT_LOG_IO_ERROR_PREFIX = "EVENT_LOG_IO_ERROR:"
+
 DEFAULT_MAX_JSONL_BYTES = 10 * 1024 * 1024  # 10 MiB total cap per JSONL stream
 DEFAULT_JSONL_BACKUPS = 2
 
@@ -131,6 +137,26 @@ class LockResult:
             "reason": self.reason,
             "lock_path": self.lock_path,
             "owner_pid": self.owner_pid,
+        }
+
+
+@dataclasses.dataclass(frozen=True)
+class JsonlAppendResult:
+    """Structured outcome of a non-fatal JSONL append attempt."""
+
+    ok: bool
+    bytes_written: int
+    reason: str
+    errno: Optional[int]
+    path: str
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "ok": self.ok,
+            "bytes_written": self.bytes_written,
+            "reason": self.reason,
+            "errno": self.errno,
+            "path": self.path,
         }
 
 
@@ -782,6 +808,36 @@ class RotatingJsonlWriter:
 
         return len(line)
 
+    def try_append(self, record: Any) -> JsonlAppendResult:
+        """Append one compact JSON record, catching ``OSError`` into a structured result.
+
+        Delegates to :meth:`append` so symlink, non-regular file, rotation, and
+        total-byte cap checks remain identical without raising ``OSError``.
+        """
+        try:
+            written = self.append(record)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                reason = EVENT_LOG_UNSAFE_SYMLINK
+            elif exc.errno == errno.EINVAL:
+                reason = EVENT_LOG_NON_REGULAR
+            else:
+                reason = f"{EVENT_LOG_IO_ERROR_PREFIX}{exc.errno}"
+            return JsonlAppendResult(
+                ok=False,
+                bytes_written=0,
+                reason=reason,
+                errno=exc.errno,
+                path=self.path,
+            )
+        return JsonlAppendResult(
+            ok=True,
+            bytes_written=written,
+            reason=EVENT_LOG_OK,
+            errno=None,
+            path=self.path,
+        )
+
     write = append
 
     def total_bytes(self) -> int:
@@ -1131,6 +1187,12 @@ __all__ = [
     "DEFAULT_SQLITE_PRUNE_BATCH",
     "DEFAULT_SQLITE_RETENTION_S",
     "ENV_RUNTIME_ROOT",
+    "EVENT_LOG_DEGRADED",
+    "EVENT_LOG_IO_ERROR_PREFIX",
+    "EVENT_LOG_NON_REGULAR",
+    "EVENT_LOG_OK",
+    "EVENT_LOG_UNSAFE_SYMLINK",
+    "JsonlAppendResult",
     "LabInstanceLock",
     "LockContentionError",
     "LockResult",

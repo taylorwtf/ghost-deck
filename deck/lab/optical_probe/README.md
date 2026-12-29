@@ -102,17 +102,17 @@ adb shell su -c '
 
 ```sh
 # Start 1 Hz capture (optional extras: --es camera_id 0 --el interval_ms 1000)
-adb shell am start-foreground-service \
+adb shell su -c 'am start-foreground-service \
   -n com.local.camera2bridge/.Camera2BridgeService \
-  -a com.local.camera2bridge.START
+  -a com.local.camera2bridge.START'
 
 # Verify optical_frame.json is updating inside the chroot
 adb shell su -c 'cat /data/local/linux/data/adb/edge-core/camera2_bridge/optical_frame.json'
 
 # Stop cleanly and release the Camera2 session
-adb shell am startservice \
+adb shell su -c 'am startservice \
   -n com.local.camera2bridge/.Camera2BridgeService \
-  -a com.local.camera2bridge.STOP
+  -a com.local.camera2bridge.STOP'
 
 # Unmount manual bind-mount when finished with lab testing
 adb shell su -c 'umount /data/local/linux/data/adb/edge-core/camera2_bridge'
