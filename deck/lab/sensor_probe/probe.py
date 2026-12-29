@@ -39,6 +39,22 @@ from deck.lab.terminal_layout import (
     wrap_text,
 )
 
+try:
+    from deck.lab.validation import (
+        argparse_finite_float,
+        require_bounded_float,
+        require_finite_float,
+    )
+except ImportError:  # pragma: no cover - direct script execution inside chroot
+    _lab_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if _lab_dir not in sys.path:
+        sys.path.append(_lab_dir)
+    from validation import (  # type: ignore
+        argparse_finite_float,
+        require_bounded_float,
+        require_finite_float,
+    )
+
 
 def format_inventory_table(report: Dict[str, Any], width: Optional[int] = None) -> str:
     w = resolve_terminal_width(width)
@@ -165,14 +181,18 @@ def run_probe(
     backend_mode: str = "auto",
     now: Optional[float] = None,
 ) -> Dict[str, Any]:
+    validated_bridge_stale_sec = require_bounded_float(
+        bridge_stale_sec, "bridge_stale_sec", min_value=0.1, clamp=True
+    )
+    validated_now = require_finite_float(now, "now") if now is not None else None
     inventory = probe_hardware(
         sys_root=sys_root,
         proc_root=proc_root,
         dev_root=dev_root,
         bridge_dir=bridge_dir,
-        bridge_stale_sec=bridge_stale_sec,
+        bridge_stale_sec=validated_bridge_stale_sec,
         backend_mode=backend_mode,
-        now=now,
+        now=validated_now,
     )
     report = inventory.to_dict()
 
@@ -224,7 +244,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--bridge-stale-sec",
-        type=float,
+        type=argparse_finite_float,
         default=DEFAULT_BRIDGE_STALE_SEC,
         help="Maximum bridge snapshot age in seconds before reporting STANDBY_BRIDGE_STALE.",
     )

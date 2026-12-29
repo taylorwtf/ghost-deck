@@ -1,5 +1,6 @@
 """Unit and integration tests for deck/lab/wifi_motion_lab.py."""
 
+import errno
 import json
 import os
 import shutil
@@ -10,6 +11,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if REPO_ROOT not in sys.path:
@@ -1098,6 +1100,162 @@ class TestMotionDetectorLogic(unittest.TestCase):
         self.assertIsNone(res_stale["rssi_dbm"])
         self.assertEqual(res_stale["reconnect_count"], 0)
         self.assertEqual(det._ambient_windows, {})
+
+    def test_unassociated_scan_deduplicates_single_bssid_and_prevents_frame1_warmup(self):
+        cfg = wml.DetectorConfig(
+            window_s=30.0,
+            short_window_s=10.0,
+            ambient_short_window_s=20.0,
+            ambient_warmup_samples=3,
+            ambient_top_k=5,
+            variance_threshold=1.5,
+            z_threshold=2.5,
+        )
+        det = wml.MotionDetector(cfg)
+
+        # Mixed-case and whitespace-padded duplicates for 1 physical AP plus whitespace-only BSSIDs
+        res = det.update(
+            10.0,
+            {
+                "source": "scan_results",
+                "sensing_mode": "unassociated_scan",
+                "scan_fresh": True,
+                "ambient_bssids": [
+                    {"bssid": "AA:BB:CC:DD:EE:01", "rssi_dbm": -50.0, "freq_mhz": 5180},
+                    {"bssid": " aa:bb:cc:dd:ee:01 ", "rssi_dbm": -75.0, "freq_mhz": 5180},
+                    {"bssid": "\tAa:Bb:Cc:Dd:Ee:01\n", "rssi_dbm": -62.0, "freq_mhz": 5180},
+                    {"bssid": "   ", "rssi_dbm": -55.0, "freq_mhz": 2437},
+                    {"bssid": "", "rssi_dbm": -58.0, "freq_mhz": 2412},
+                ],
+            },
+        )
+        self.assertEqual(res["state"], "STANDBY")
+        self.assertEqual(res["link_status"], "STANDBY")
+        self.assertEqual(res["reason"], "INSUFFICIENT_AMBIENT_BSS")
+        self.assertEqual(res["ambient_bssid_count"], 1)
+        self.assertFalse(res["warmup_complete"])
+        self.assertEqual(res["bssid_vectors"], [])
+        self.assertEqual(res["window_samples"], 0)
+        self.assertEqual(det._ambient_windows, {})
+
+        # Establish a live baseline with 2 distinct APs, then verify scan_fresh=False with only
+        # duplicate rows for 1 AP still resets to STANDBY / INSUFFICIENT_AMBIENT_BSS
+        fresh_two_aps = {
+            "source": "scan_results",
+            "sensing_mode": "unassociated_scan",
+            "scan_fresh": True,
+            "ambient_bssids": [
+                {"bssid": "aa:bb:cc:dd:ee:01", "rssi_dbm": -55.0, "freq_mhz": 5180},
+                {"bssid": "aa:bb:cc:dd:ee:02", "rssi_dbm": -62.0, "freq_mhz": 2437},
+            ],
+        }
+        for i in range(3):
+            res_live = det.update(20.0 + i * 5.0, fresh_two_aps)
+        self.assertEqual(res_live["state"], "STILL")
+        self.assertEqual(res_live["link_status"], "LIVE")
+        self.assertTrue(res_live["warmup_complete"])
+
+        res_stale_dup = det.update(
+            32.0,
+            {
+                "source": "scan_results",
+                "sensing_mode": "unassociated_scan",
+                "scan_fresh": False,
+                "ambient_bssids": [
+                    {"bssid": "AA:BB:CC:DD:EE:01", "rssi_dbm": -55.0},
+                    {"bssid": " aa:bb:cc:dd:ee:01 ", "rssi_dbm": -56.0},
+                ],
+            },
+        )
+        self.assertEqual(res_stale_dup["state"], "STANDBY")
+        self.assertEqual(res_stale_dup["link_status"], "STANDBY")
+        self.assertEqual(res_stale_dup["reason"], "INSUFFICIENT_AMBIENT_BSS")
+        self.assertEqual(res_stale_dup["ambient_bssid_count"], 1)
+        self.assertFalse(res_stale_dup["warmup_complete"])
+        self.assertEqual(det._ambient_windows, {})
+
+    def test_unassociated_scan_deduplicates_keeps_strongest_rssi_freq_and_top_k(self):
+        cfg = wml.DetectorConfig(
+            window_s=30.0,
+            short_window_s=10.0,
+            ambient_short_window_s=20.0,
+            ambient_warmup_samples=3,
+            ambient_top_k=4,
+            variance_threshold=1.5,
+            z_threshold=2.5,
+        )
+        det = wml.MotionDetector(cfg)
+
+        # 5 duplicate rows for AP1 (including stronger RSSI and equal-RSSI freq recovery)
+        # plus 3 distinct APs -> must not evict AP2/AP3/AP4 from top_k=4 or latch warmup on frame 1
+        res = det.update(
+            100.0,
+            {
+                "source": "scan_results",
+                "sensing_mode": "unassociated_scan",
+                "scan_fresh": True,
+                "ambient_bssids": [
+                    {"bssid": "AA:BB:CC:DD:EE:01", "rssi_dbm": -58.0, "freq_mhz": None},
+                    {"bssid": " aa:bb:cc:dd:ee:01 ", "rssi_dbm": -52.0, "freq_mhz": None},
+                    {"bssid": "Aa:Bb:Cc:Dd:Ee:01", "rssi_dbm": -52.0, "freq_mhz": 5180},
+                    {"bssid": "aa:bb:cc:dd:ee:01", "rssi_dbm": -52.0, "freq_mhz": None},
+                    {"bssid": "AA:bb:CC:dd:EE:01", "rssi_dbm": -70.0, "freq_mhz": 2412},
+                    {"bssid": " aa:bb:cc:dd:ee:02 ", "rssi_dbm": -60.0, "freq": 2437},
+                    {"bssid": "AA:BB:CC:DD:EE:02", "rssi_dbm": -60.0},
+                    {"bssid": "aa:bb:cc:dd:ee:03", "rssi_dbm": -65.0, "frequency_mhz": 5200},
+                    {"bssid": "aa:bb:cc:dd:ee:04", "rssi_dbm": -72.0, "freq_mhz": 2462},
+                ],
+            },
+        )
+        self.assertEqual(res["link_status"], "LIVE")
+        self.assertEqual(res["state"], "STANDBY")
+        self.assertEqual(res["reason"], "WARMUP")
+        self.assertFalse(res["warmup_complete"])
+        self.assertEqual(res["ambient_bssid_count"], 4)
+        self.assertEqual(res["window_samples"], 4)
+
+        vectors = res["bssid_vectors"]
+        self.assertEqual(
+            [v["bssid"] for v in vectors],
+            [
+                "aa:bb:cc:dd:ee:01",
+                "aa:bb:cc:dd:ee:02",
+                "aa:bb:cc:dd:ee:03",
+                "aa:bb:cc:dd:ee:04",
+            ],
+        )
+        by_bssid = {v["bssid"]: v for v in vectors}
+        self.assertEqual(by_bssid["aa:bb:cc:dd:ee:01"]["rssi_dbm"], -52.0)
+        self.assertEqual(by_bssid["aa:bb:cc:dd:ee:01"]["freq_mhz"], 5180)
+        self.assertEqual(by_bssid["aa:bb:cc:dd:ee:02"]["rssi_dbm"], -60.0)
+        self.assertEqual(by_bssid["aa:bb:cc:dd:ee:02"]["freq_mhz"], 2437)
+        self.assertEqual(by_bssid["aa:bb:cc:dd:ee:03"]["freq_mhz"], 5200)
+        self.assertEqual(by_bssid["aa:bb:cc:dd:ee:04"]["freq_mhz"], 2462)
+        for bssid in by_bssid:
+            self.assertEqual(len(det._ambient_windows[bssid]), 1)
+
+        # Repeated frames with mixed-case duplicates of steady APs warm up cleanly to STILL (no false MOTION)
+        for idx in (1, 2):
+            res = det.update(
+                100.0 + idx * 5.0,
+                {
+                    "source": "scan_results",
+                    "sensing_mode": "unassociated_scan",
+                    "scan_fresh": True,
+                    "ambient_bssids": [
+                        {"bssid": "AA:BB:CC:DD:EE:01", "rssi_dbm": -70.0, "freq_mhz": 5180},
+                        {"bssid": "aa:bb:cc:dd:ee:01", "rssi_dbm": -52.0, "freq_mhz": 5180},
+                        {"bssid": "aa:bb:cc:dd:ee:02", "rssi_dbm": -60.0, "freq_mhz": 2437},
+                        {"bssid": "aa:bb:cc:dd:ee:03", "rssi_dbm": -65.0, "freq_mhz": 5200},
+                        {"bssid": "aa:bb:cc:dd:ee:04", "rssi_dbm": -72.0, "freq_mhz": 2462},
+                    ],
+                },
+            )
+        self.assertEqual(res["state"], "STILL")
+        self.assertEqual(res["reason"], "OK")
+        self.assertTrue(res["warmup_complete"])
+        for bssid in by_bssid:
+            self.assertEqual(len(det._ambient_windows[bssid]), 3)
 
 
 class TestSocketFallbackRotationAndCli(unittest.TestCase):
@@ -3369,6 +3527,139 @@ class TestSocketFallbackRotationAndCli(unittest.TestCase):
         self.assertEqual(data, b"OK\n")
         self.assertFalse(truncated)
         self.assertEqual(sock.recv_sizes, [1024])
+
+    def test_daemon_step_and_run_survive_event_log_symlink_and_enospc_and_recover(self):
+        td = tempfile.mkdtemp(prefix="mlab_event_log_")
+        self.addCleanup(shutil.rmtree, td, True)
+        sock_path = os.path.join(td, "wlan0")
+        state_path = os.path.join(td, "wifi_motion_state.json")
+        events_path = os.path.join(td, "wifi_motion_events.jsonl")
+        victim_path = os.path.join(td, "victim.txt")
+        with open(victim_path, "w", encoding="utf-8") as fh:
+            fh.write("UNTOUCHED\n")
+        os.symlink(victim_path, events_path)
+
+        def responder(cmd: str):
+            if cmd == "SIGNAL_POLL":
+                return "RSSI=-54\nLINKSPEED=72\nNOISE=-92\nFREQUENCY=2437\n"
+            if cmd == "STATUS":
+                return "bssid=aa:bb:cc:dd:ee:01\nwpa_state=COMPLETED\n"
+            return "FAIL\n"
+
+        srv = FakeWpaServer(sock_path, responder)
+        srv.start()
+        self.addCleanup(srv.close)
+
+        clock = {"mono": 100.0, "wall": 1_750_000_000.0}
+
+        def mono_fn() -> float:
+            clock["mono"] += 0.5
+            return clock["mono"]
+
+        def wall_fn() -> float:
+            clock["wall"] += 0.5
+            return clock["wall"]
+
+        client = wml.WpaSignalClient(sock_path=sock_path, timeout_s=0.2, client_dir=td)
+        sampler = wml.RssiSampler(wpa_client=client, proc_wireless_path=os.path.join(td, "no_proc"))
+        self.addCleanup(sampler.close)
+        detector = wml.MotionDetector(wml.DetectorConfig(warmup_samples=2))
+        writer = wml.RotatingJsonlWriter(events_path, max_total_bytes=8192, backup_count=1)
+        daemon = wml.WifiMotionLabDaemon(
+            sampler=sampler,
+            detector=detector,
+            state_path=state_path,
+            events_writer=writer,
+            poll_hz=2.0,
+            log_samples=True,
+            state_heartbeat_s=60.0,
+            monotonic_fn=mono_fn,
+            wall_time_fn=wall_fn,
+            sleep_fn=lambda _s: None,
+        )
+
+        real_atomic_write = wml.atomic_write_json
+        with mock.patch.object(wml, "atomic_write_json", wraps=real_atomic_write) as mock_write:
+            # 1. Symlink fault across sample + state_transition + sample records
+            daemon.run(max_samples=3)
+            self.assertEqual(daemon.samples_total, 3)
+            with open(victim_path, "r", encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), "UNTOUCHED\n")
+            with open(state_path, "r", encoding="utf-8") as fh:
+                persisted = json.load(fh)
+            self.assertEqual(persisted["event_log"]["status"], wml.EVENT_LOG_DEGRADED)
+            self.assertEqual(persisted["event_log"]["reason"], "EVENT_LOG_UNSAFE_SYMLINK")
+            self.assertEqual(persisted["event_log"]["errno"], errno.ELOOP)
+            self.assertEqual(persisted["event_log"]["dropped_count"], 3)
+            self.assertEqual(persisted["event_log"]["path"], events_path)
+
+            # 2. Remove symlink -> next step() recovers to OK and forces state write within heartbeat
+            os.unlink(events_path)
+            writes_before_recover = mock_write.call_count
+            doc_rec = daemon.step()
+            self.assertEqual(mock_write.call_count, writes_before_recover + 1)
+            self.assertEqual(doc_rec["event_log"]["status"], wml.EVENT_LOG_OK)
+            self.assertEqual(doc_rec["event_log"]["reason"], wml.EVENT_LOG_OK)
+            self.assertIsNone(doc_rec["event_log"]["errno"])
+            self.assertEqual(doc_rec["event_log"]["dropped_count"], 3)
+            with open(state_path, "r", encoding="utf-8") as fh:
+                persisted_rec = json.load(fh)
+            self.assertEqual(persisted_rec["event_log"], doc_rec["event_log"])
+            with open(events_path, "r", encoding="utf-8") as fh:
+                self.assertEqual(len(fh.readlines()), 1)
+
+            # 3. Simulated ENOSPC -> forces state write on OK->DEGRADED and survives run()
+            writes_before_enospc = mock_write.call_count
+            with mock.patch.object(
+                daemon.events_writer,
+                "append",
+                side_effect=OSError(errno.ENOSPC, "No space left on device"),
+            ):
+                doc_enospc = daemon.step()
+                self.assertEqual(mock_write.call_count, writes_before_enospc + 1)
+                self.assertEqual(doc_enospc["event_log"]["status"], wml.EVENT_LOG_DEGRADED)
+                self.assertEqual(
+                    doc_enospc["event_log"]["reason"],
+                    f"EVENT_LOG_IO_ERROR:{errno.ENOSPC}",
+                )
+                self.assertEqual(doc_enospc["event_log"]["errno"], errno.ENOSPC)
+                self.assertEqual(doc_enospc["event_log"]["dropped_count"], 4)
+
+                daemon.run(max_samples=7)
+            with open(state_path, "r", encoding="utf-8") as fh:
+                persisted_enospc = json.load(fh)
+            self.assertEqual(persisted_enospc["event_log"]["status"], wml.EVENT_LOG_DEGRADED)
+            self.assertEqual(
+                persisted_enospc["event_log"]["reason"],
+                f"EVENT_LOG_IO_ERROR:{errno.ENOSPC}",
+            )
+            self.assertEqual(persisted_enospc["event_log"]["errno"], errno.ENOSPC)
+            self.assertEqual(persisted_enospc["event_log"]["dropped_count"], 6)
+
+            # 4. Reason change while DEGRADED (ENOSPC -> ELOOP) forces state write within heartbeat
+            os.unlink(events_path)
+            os.symlink(victim_path, events_path)
+            writes_before_reason_change = mock_write.call_count
+            doc_eloop = daemon.step()
+            self.assertEqual(mock_write.call_count, writes_before_reason_change + 1)
+            self.assertEqual(doc_eloop["event_log"]["status"], wml.EVENT_LOG_DEGRADED)
+            self.assertEqual(doc_eloop["event_log"]["reason"], "EVENT_LOG_UNSAFE_SYMLINK")
+            self.assertEqual(doc_eloop["event_log"]["errno"], errno.ELOOP)
+            self.assertEqual(doc_eloop["event_log"]["dropped_count"], 7)
+
+            # 5. Fault clears -> recovers to OK while preserving cumulative dropped_count=7
+            os.unlink(events_path)
+            writes_before_final = mock_write.call_count
+            doc_final = daemon.step()
+            self.assertEqual(mock_write.call_count, writes_before_final + 1)
+            self.assertEqual(doc_final["event_log"]["status"], wml.EVENT_LOG_OK)
+            self.assertEqual(doc_final["event_log"]["reason"], wml.EVENT_LOG_OK)
+            self.assertIsNone(doc_final["event_log"]["errno"])
+            self.assertEqual(doc_final["event_log"]["dropped_count"], 7)
+            with open(events_path, "r", encoding="utf-8") as fh:
+                self.assertEqual(len(fh.readlines()), 1)
+            with open(victim_path, "r", encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), "UNTOUCHED\n")
 
 
 if __name__ == "__main__":

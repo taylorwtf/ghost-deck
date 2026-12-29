@@ -162,6 +162,9 @@ public final class OpticalFrameWriter {
     }
 
     private static String formatTimestamp(double tsSeconds) {
+        if (!Double.isFinite(tsSeconds)) {
+            throw new IllegalArgumentException("tsSeconds must be finite: " + tsSeconds);
+        }
         return String.format(Locale.US, "%.3f", tsSeconds);
     }
 
