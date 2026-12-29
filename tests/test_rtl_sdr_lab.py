@@ -3263,3 +3263,200 @@ class TestDevBusUsbFailClosed(unittest.TestCase):
             self.assertEqual(devices_inj, [])
             self.assertIsNone(binary_inj)
 
+    def test_chmod_000_bus_subdir_fails_closed_and_continues_scanning_other_buses(self) -> None:
+        if os.geteuid() == 0:
+            self.skipTest("root can read chmod 000 directories")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            usbfs = root / "dev_bus_usb"
+            bus1 = usbfs / "001"
+            bus1.mkdir(parents=True)
+            (bus1 / "001").write_bytes(_make_usb_descriptor(0x1D6B, 0x0002))
+            os.chmod(bus1, 0o000)
+            try:
+                res = inspect_dev_bus_usb(str(usbfs))
+                self.assertTrue(res["exists"])
+                self.assertTrue(res["is_dir"])
+                self.assertFalse(res["accessible"])
+                self.assertEqual(res["total_nodes"], 0)
+                self.assertEqual(res["rw_nodes"], 0)
+                self.assertEqual(res["ro_nodes"], 0)
+                self.assertEqual(res["inaccessible_nodes"], 0)
+                self.assertTrue(any("failed to list" in err for err in res["errors"]))
+
+                out_dir = root / "out"
+                report = run_probe(
+                    power_mode="direct-otg",
+                    duration_sec=0.5,
+                    out_dir=out_dir,
+                    dev_bus_usb_root=str(usbfs),
+                    sys_usb_root=str(root / "no_sys"),
+                    power_supply_root=str(root / "no_ps"),
+                    use_libusb=False,
+                    check_dmesg=False,
+                )
+                self.assertEqual(report["overall_status"], "FAIL")
+                self.assertEqual(report["overall_reason"], "/dev/bus/usb directory not accessible")
+                self.assertEqual(report["checks"]["dev_bus_usb_permissions"]["status"], "FAIL")
+                self.assertEqual(report["checks"]["otg_vbus"]["status"], "UNVERIFIED")
+                self.assertEqual(report["checks"]["rtl_test"]["status"], "FAIL")
+
+                g1 = evaluate_gate_1(out_dir)
+                self.assertEqual(g1["status"], "FAIL")
+
+                runner = RtlCaptureRunner(
+                    mode="ism433",
+                    out_dir=root / "cap",
+                    dev_bus_usb_root=str(usbfs),
+                    sys_usb_root=str(root / "no_sys"),
+                    use_libusb=False,
+                )
+                ok, reason, devices, binary = runner._preflight()
+                self.assertFalse(ok)
+                self.assertEqual(reason, "USB_PERMISSION_DENIED:/dev/bus/usb")
+                self.assertEqual(devices, [])
+                self.assertIsNone(binary)
+
+                # Adding a readable RTL2832U dongle on bus 002 must still be detected
+                # even though bus 001 failed listing.
+                bus2 = usbfs / "002"
+                bus2.mkdir()
+                rtl_node = bus2 / "003"
+                rtl_node.write_bytes(_make_usb_descriptor(0x0BDA, 0x2838))
+                os.chmod(rtl_node, 0o600)
+                res_multi = inspect_dev_bus_usb(str(usbfs))
+                self.assertFalse(res_multi["accessible"])
+                self.assertEqual(len(res_multi["rtl_devices"]), 1)
+                self.assertEqual(res_multi["rtl_devices"][0]["bus"], 2)
+                self.assertEqual(res_multi["rtl_devices"][0]["dev"], 3)
+                self.assertEqual(res_multi["rw_nodes"], 1)
+            finally:
+                os.chmod(bus1, 0o700)
+
+    def test_open_permission_error_after_os_access_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            usbfs = root / "dev_bus_usb"
+            bus1 = usbfs / "001"
+            bus1.mkdir(parents=True)
+            node = bus1 / "002"
+            node.write_bytes(_make_usb_descriptor(0x0BDA, 0x2838))
+            os.chmod(node, 0o600)
+
+            real_open = open
+
+            def _deny_node_open(file, *args, **kwargs):
+                if isinstance(file, (str, os.PathLike)) and Path(file) == node:
+                    raise PermissionError(13, "Permission denied", str(file))
+                return real_open(file, *args, **kwargs)
+
+            with unittest.mock.patch("builtins.open", side_effect=_deny_node_open):
+                res = inspect_dev_bus_usb(str(usbfs))
+                self.assertTrue(res["accessible"])
+                self.assertEqual(res["total_nodes"], 1)
+                self.assertEqual(res["rw_nodes"], 0)
+                self.assertEqual(res["ro_nodes"], 0)
+                self.assertEqual(res["inaccessible_nodes"], 1)
+                self.assertEqual(res["rtl_devices"], [])
+                self.assertTrue(any(f"read {node}:" in err for err in res["errors"]))
+
+                out_dir = root / "out"
+                report = run_probe(
+                    power_mode="direct-otg",
+                    duration_sec=0.5,
+                    out_dir=out_dir,
+                    dev_bus_usb_root=str(usbfs),
+                    sys_usb_root=str(root / "no_sys"),
+                    power_supply_root=str(root / "no_ps"),
+                    use_libusb=False,
+                    check_dmesg=False,
+                )
+                self.assertEqual(report["overall_status"], "FAIL")
+                self.assertEqual(report["checks"]["dev_bus_usb_permissions"]["status"], "FAIL")
+                self.assertIn("1 unreadable /dev/bus/usb node(s)", report["overall_reason"])
+                self.assertEqual(report["checks"]["otg_vbus"]["status"], "UNVERIFIED")
+                self.assertEqual(report["checks"]["rtl_test"]["status"], "FAIL")
+
+                g1 = evaluate_gate_1(out_dir)
+                self.assertEqual(g1["status"], "FAIL")
+
+                runner = RtlCaptureRunner(
+                    mode="ism433",
+                    out_dir=root / "cap",
+                    dev_bus_usb_root=str(usbfs),
+                    sys_usb_root=str(root / "no_sys"),
+                    use_libusb=False,
+                )
+                ok, reason, devices, binary = runner._preflight()
+                self.assertFalse(ok)
+                self.assertEqual(reason, "USB_PERMISSION_DENIED:/dev/bus/usb")
+                self.assertEqual(devices, [])
+                self.assertIsNone(binary)
+
+    def test_hot_unplug_file_not_found_does_not_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            usbfs = root / "dev_bus_usb"
+            bus1 = usbfs / "001"
+            bus2 = usbfs / "002"
+            bus1.mkdir(parents=True)
+            bus2.mkdir(parents=True)
+            vanished_node = bus2 / "003"
+            vanished_node.write_bytes(_make_usb_descriptor(0x1D6B, 0x0002))
+            os.chmod(vanished_node, 0o600)
+
+            real_iterdir = Path.iterdir
+            real_open = open
+
+            def _hot_unplug_iterdir(path_self: Path):
+                if path_self == bus1:
+                    raise FileNotFoundError(2, "No such file or directory", str(path_self))
+                return real_iterdir(path_self)
+
+            def _hot_unplug_open(file, *args, **kwargs):
+                if isinstance(file, (str, os.PathLike)) and Path(file) == vanished_node:
+                    raise FileNotFoundError(2, "No such file or directory", str(file))
+                return real_open(file, *args, **kwargs)
+
+            with (
+                unittest.mock.patch.object(Path, "iterdir", autospec=True, side_effect=_hot_unplug_iterdir),
+                unittest.mock.patch("builtins.open", side_effect=_hot_unplug_open),
+            ):
+                res = inspect_dev_bus_usb(str(usbfs))
+                self.assertTrue(res["accessible"])
+                self.assertEqual(res["total_nodes"], 0)
+                self.assertEqual(res["rw_nodes"], 0)
+                self.assertEqual(res["ro_nodes"], 0)
+                self.assertEqual(res["inaccessible_nodes"], 0)
+                self.assertEqual(res["errors"], [])
+
+                out_dir = root / "out"
+                report = run_probe(
+                    power_mode="direct-otg",
+                    duration_sec=0.5,
+                    out_dir=out_dir,
+                    dev_bus_usb_root=str(usbfs),
+                    sys_usb_root=str(root / "no_sys"),
+                    power_supply_root=str(root / "no_ps"),
+                    use_libusb=False,
+                    check_dmesg=False,
+                )
+                self.assertEqual(report["overall_status"], STATE_STANDBY)
+                self.assertEqual(report["checks"]["dev_bus_usb_permissions"]["status"], "PASS")
+
+                g1 = evaluate_gate_1(out_dir)
+                self.assertEqual(g1["status"], "PENDING")
+
+                runner = RtlCaptureRunner(
+                    mode="ism433",
+                    out_dir=root / "cap",
+                    dev_bus_usb_root=str(usbfs),
+                    sys_usb_root=str(root / "no_sys"),
+                    use_libusb=False,
+                )
+                ok, reason, devices, binary = runner._preflight()
+                self.assertFalse(ok)
+                self.assertEqual(reason, "NO_DONGLE_ATTACHED")
+                self.assertEqual(devices, [])
+                self.assertIsNone(binary)
+
