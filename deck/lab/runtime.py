@@ -39,6 +39,7 @@ ENV_RUNTIME_ROOT = "DECK_LAB_RUNTIME_ROOT"
 
 STANDBY_LOCK_CONTENDED = "STANDBY_LOCK_CONTENDED"
 STANDBY_LOCK_UNSAFE_SYMLINK = "STANDBY_LOCK_UNSAFE_SYMLINK"
+STANDBY_LOCK_INVALID_FILE = "STANDBY_LOCK_INVALID_FILE"
 STANDBY_LOCK_IO_ERROR_PREFIX = "STANDBY_LOCK_IO_ERROR:"
 
 EVENT_LOG_OK = "OK"
@@ -49,6 +50,8 @@ EVENT_LOG_IO_ERROR_PREFIX = "EVENT_LOG_IO_ERROR:"
 
 DEFAULT_MAX_JSONL_BYTES = 10 * 1024 * 1024  # 10 MiB total cap per JSONL stream
 DEFAULT_JSONL_BACKUPS = 2
+DEFAULT_MAX_JSON_READ_BYTES = 2 * 1024 * 1024  # 2 MiB ceiling for shared JSON reads
+DEFAULT_MAX_JSONL_READ_BYTES = DEFAULT_MAX_JSONL_BYTES  # 10 MiB ceiling for shared JSONL reads
 
 DEFAULT_SQLITE_RETENTION_S = 7 * 86400  # 7 days
 DEFAULT_SQLITE_MAX_BYTES = 50 * 1024 * 1024  # 50 MiB ceiling (well below 250 MB LTE cap)
@@ -256,18 +259,42 @@ class LabInstanceLock:
                     owner_pid=None,
                 )
 
-        if os.path.islink(abs_path):
+        try:
+            pre_st = os.lstat(abs_path)
+        except FileNotFoundError:
+            pre_st = None
+        except OSError as exc:
             return LockResult(
                 acquired=False,
                 status="STANDBY",
-                reason=STANDBY_LOCK_UNSAFE_SYMLINK,
+                reason=f"{STANDBY_LOCK_IO_ERROR_PREFIX}{exc.errno}",
                 lock_path=self.lock_path,
                 owner_pid=None,
             )
 
+        if pre_st is not None:
+            if stat.S_ISLNK(pre_st.st_mode):
+                return LockResult(
+                    acquired=False,
+                    status="STANDBY",
+                    reason=STANDBY_LOCK_UNSAFE_SYMLINK,
+                    lock_path=self.lock_path,
+                    owner_pid=None,
+                )
+            if not stat.S_ISREG(pre_st.st_mode):
+                return LockResult(
+                    acquired=False,
+                    status="STANDBY",
+                    reason=STANDBY_LOCK_INVALID_FILE,
+                    lock_path=self.lock_path,
+                    owner_pid=None,
+                )
+
         flags = os.O_CREAT | os.O_RDWR
         if hasattr(os, "O_NOFOLLOW"):
             flags |= os.O_NOFOLLOW
+        if hasattr(os, "O_NONBLOCK"):
+            flags |= os.O_NONBLOCK
 
         try:
             fd = os.open(abs_path, flags, 0o600)
@@ -280,10 +307,46 @@ class LabInstanceLock:
                     lock_path=self.lock_path,
                     owner_pid=None,
                 )
+            if exc.errno in (errno.EISDIR, errno.ENXIO):
+                return LockResult(
+                    acquired=False,
+                    status="STANDBY",
+                    reason=STANDBY_LOCK_INVALID_FILE,
+                    lock_path=self.lock_path,
+                    owner_pid=None,
+                )
             return LockResult(
                 acquired=False,
                 status="STANDBY",
                 reason=f"{STANDBY_LOCK_IO_ERROR_PREFIX}{exc.errno}",
+                lock_path=self.lock_path,
+                owner_pid=None,
+            )
+
+        try:
+            st = os.fstat(fd)
+        except OSError as exc:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            return LockResult(
+                acquired=False,
+                status="STANDBY",
+                reason=f"{STANDBY_LOCK_IO_ERROR_PREFIX}{exc.errno}",
+                lock_path=self.lock_path,
+                owner_pid=None,
+            )
+
+        if not stat.S_ISREG(st.st_mode):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            return LockResult(
+                acquired=False,
+                status="STANDBY",
+                reason=STANDBY_LOCK_INVALID_FILE,
                 lock_path=self.lock_path,
                 owner_pid=None,
             )
@@ -318,8 +381,22 @@ class LabInstanceLock:
             os.lseek(fd, 0, os.SEEK_SET)
             os.write(fd, f"{pid}\n".encode("ascii"))
             os.fsync(fd)
-        except OSError:
-            pass
+        except OSError as exc:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            return LockResult(
+                acquired=False,
+                status="STANDBY",
+                reason=f"{STANDBY_LOCK_IO_ERROR_PREFIX}{exc.errno}",
+                lock_path=self.lock_path,
+                owner_pid=None,
+            )
 
         self._fd = fd
         return LockResult(
@@ -399,23 +476,38 @@ def release_exclusive_lock(fd: Optional[int]) -> None:
 def is_lock_held(lock_path: Union[str, os.PathLike[str]]) -> bool:
     """Return True if another process currently holds an ``flock`` on ``lock_path``."""
     path = os.fspath(lock_path)
-    if not os.path.exists(path) or os.path.islink(path):
+    try:
+        pre_st = os.lstat(path)
+    except OSError:
+        return False
+    if stat.S_ISLNK(pre_st.st_mode) or not stat.S_ISREG(pre_st.st_mode):
         return False
     flags = os.O_RDONLY
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
+    if hasattr(os, "O_NONBLOCK"):
+        flags |= os.O_NONBLOCK
     try:
         fd = os.open(path, flags)
     except OSError:
         return False
     try:
         try:
+            st = os.fstat(fd)
+        except OSError:
+            return False
+        if not stat.S_ISREG(st.st_mode):
+            return False
+        try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError as exc:
             if exc.errno in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
                 return True
             return False
-        fcntl.flock(fd, fcntl.LOCK_UN)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
         return False
     finally:
         try:
@@ -517,15 +609,77 @@ def write_json_atomic(
     atomic_write_text(path, text, mode=mode, dir_mode=dir_mode, prefix=prefix)
 
 
-def load_json_opt(path: Union[str, os.PathLike[str]]) -> Optional[Dict[str, Any]]:
-    """Load a JSON object file if present and valid, else return None."""
-    target = Path(path)
-    if not target.is_file():
+def _read_regular_file_bytes(
+    path: Union[str, os.PathLike[str]],
+    *,
+    max_bytes: int,
+) -> Optional[bytes]:
+    """Read a regular file without following leaf symlinks or blocking on special files.
+
+    Enforces ``max_bytes`` via both ``os.fstat(fd).st_size`` and bounded ``os.read``
+    loops, returning ``None`` on refusal or I/O error and always closing ``fd``.
+    """
+    if max_bytes < 0:
+        return None
+    path_str = os.fspath(path)
+    try:
+        pre_st = os.lstat(path_str)
+    except OSError:
+        return None
+    if stat.S_ISLNK(pre_st.st_mode) or not stat.S_ISREG(pre_st.st_mode):
+        return None
+
+    flags = os.O_RDONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    if hasattr(os, "O_NONBLOCK"):
+        flags |= os.O_NONBLOCK
+
+    try:
+        fd = os.open(path_str, flags)
+    except OSError:
+        return None
+
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        if st.st_size > max_bytes:
+            return None
+        chunks: List[bytes] = []
+        total = 0
+        while True:
+            remaining = max_bytes - total
+            chunk = os.read(fd, min(65536, remaining + 1))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                return None
+            chunks.append(chunk)
+        return b"".join(chunks)
+    except OSError:
+        return None
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def load_json_opt(
+    path: Union[str, os.PathLike[str]],
+    *,
+    max_bytes: int = DEFAULT_MAX_JSON_READ_BYTES,
+) -> Optional[Dict[str, Any]]:
+    """Load a JSON object file if present, regular, bounded, and valid, else return None."""
+    raw = _read_regular_file_bytes(path, max_bytes=max_bytes)
+    if raw is None:
         return None
     try:
-        data = json.loads(target.read_text(encoding="utf-8", errors="replace"))
+        data = json.loads(raw.decode("utf-8", errors="replace"))
         return data if isinstance(data, dict) else None
-    except (OSError, ValueError):
+    except ValueError:
         return None
 
 
@@ -533,25 +687,26 @@ def load_jsonl(
     path: Union[str, os.PathLike[str]],
     *,
     skip_invalid: bool = False,
+    max_bytes: int = DEFAULT_MAX_JSONL_READ_BYTES,
 ) -> List[Dict[str, Any]]:
-    """Read a JSONL file into a list of dicts, skipping blank lines."""
-    target = Path(path)
-    if not target.is_file():
+    """Read a regular, size-bounded JSONL file into a list of dicts, skipping blank lines."""
+    raw = _read_regular_file_bytes(path, max_bytes=max_bytes)
+    if raw is None:
         return []
     out: List[Dict[str, Any]] = []
-    with open(target, "r", encoding="utf-8", errors="replace") as fh:
-        for line in fh:
-            text = line.strip()
-            if not text:
+    decoded = raw.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+    for line in decoded.split("\n"):
+        text = line.strip()
+        if not text:
+            continue
+        try:
+            obj = json.loads(text)
+        except json.JSONDecodeError:
+            if skip_invalid:
                 continue
-            try:
-                obj = json.loads(text)
-            except json.JSONDecodeError:
-                if skip_invalid:
-                    continue
-                raise
-            if isinstance(obj, dict):
-                out.append(obj)
+            raise
+        if isinstance(obj, dict):
+            out.append(obj)
     return out
 
 
@@ -1181,6 +1336,8 @@ def prune_sqlite_tables(
 __all__ = [
     "DEFAULT_JSONL_BACKUPS",
     "DEFAULT_MAX_JSONL_BYTES",
+    "DEFAULT_MAX_JSONL_READ_BYTES",
+    "DEFAULT_MAX_JSON_READ_BYTES",
     "DEFAULT_RUNTIME_ROOT",
     "DEFAULT_SQLITE_MAX_BATCHES",
     "DEFAULT_SQLITE_MAX_BYTES",
@@ -1199,6 +1356,7 @@ __all__ = [
     "MIN_SYNCED_EPOCH_S",
     "RotatingJsonlWriter",
     "STANDBY_LOCK_CONTENDED",
+    "STANDBY_LOCK_INVALID_FILE",
     "STANDBY_LOCK_IO_ERROR_PREFIX",
     "STANDBY_LOCK_UNSAFE_SYMLINK",
     "UNVERIFIED_ON_DEVICE_ASSUMPTIONS",
