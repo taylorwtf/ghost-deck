@@ -1,3 +1,13 @@
+## 2026.12.29.2 (2026-12-29 05:35 MST)
+- #1214 Centralize symlink-safe JSONL appends in deck/lab/runtime.py 
+- #1213 Harden sensor bridge service export, snapshot permissions, and docs 
+- #1211 Fix HUD overflow pill cycling, hover clear on pill entry, and pinned waterfall highlight 
+- #1209 Enforce HMAC-only tamper check and Gate 1 eviction key trust 
+- #1208 ultrasonic_modem: reject non-finite and boolean carriers and PCM16 samples 
+- #1207 Refresh /api/field synchronously when If-None-Match matches a stale snapshot 
+- #1206 Deduplicate fleet Wi-Fi queries with node provenance and atlas node_id filter 
+- #1205 Add 1800s staleness cutoff to tmPhyAt in Time Machine HUD 
+
 ## 2026.12.29.1 (2026-12-29 00:20 MST)
 - #1201 Merge remote-tracking branch 'origin/main' into stitch/amap-slider-labels-flex-wrap-jm1-d2
 - #1204 Merge branch 'main' into stitch/wrap-hud-scope-legend-items-jm0-6840b3da-a876-47ec-8464-ed
