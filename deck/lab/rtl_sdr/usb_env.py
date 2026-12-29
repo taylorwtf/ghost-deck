@@ -18,7 +18,7 @@ import subprocess
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
 try:
     from . import (
@@ -27,16 +27,26 @@ try:
         PRIMARY_RTL_VID_PIDS,
         PRODUCTION_PROC_PATTERNS,
     )
+    from ..gates import DEFAULT_PRODUCTION_RESTART_PROCESSES
 except ImportError:  # pragma: no cover - direct script execution inside chroot
     import sys
 
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    _pkg_dir = Path(__file__).resolve().parent
+    _lab_dir = _pkg_dir.parent
+    _repo_root = _lab_dir.parent.parent
+    if str(_repo_root) not in sys.path:
+        sys.path.append(str(_repo_root))
+    if str(_lab_dir) not in sys.path:
+        sys.path.append(str(_lab_dir))
+    if str(_pkg_dir) not in sys.path:
+        sys.path.insert(0, str(_pkg_dir))
     from __init__ import (  # type: ignore
         EXTENDED_RTL_VID_PIDS,
         LAB_PROC_PATTERNS,
         PRIMARY_RTL_VID_PIDS,
         PRODUCTION_PROC_PATTERNS,
     )
+    from deck.lab.gates import DEFAULT_PRODUCTION_RESTART_PROCESSES  # type: ignore
 
 
 USB_DESC_STRUCT_FMT = "<BBHBBBBHHHBBBB"
@@ -163,6 +173,7 @@ def inspect_dev_bus_usb(
     try:
         bus_dirs = sorted(p for p in root.iterdir() if p.is_dir() and p.name.isdigit())
     except OSError as exc:
+        result["accessible"] = False
         result["errors"].append(f"failed to list {root}: {exc}")
         return result
 
@@ -597,8 +608,9 @@ def inspect_otg_vbus_power(
 
 
 def sample_pipeline_rss(
-    proc_root: str = "/proc",
+    proc_root: Union[str, Path] = "/proc",
     extra_pids: Optional[Iterable[int]] = None,
+    tracked_processes: Sequence[str] = DEFAULT_PRODUCTION_RESTART_PROCESSES,
 ) -> Dict[str, Any]:
     """Measure RSS (VmRSS) of production deck daemons and lab RTL-SDR processes."""
     proc_path = Path(proc_root)
@@ -606,6 +618,7 @@ def sample_pipeline_rss(
     prod_kb = 0
     lab_kb = 0
     processes: List[Dict[str, Any]] = []
+    tracked_pids: Dict[str, List[int]] = {proc: [] for proc in tracked_processes}
 
     for cmdline_file in glob.glob(str(proc_path / "[0-9]*" / "cmdline")):
         pid_str = Path(cmdline_file).parent.name
@@ -616,10 +629,13 @@ def sample_pipeline_rss(
             cl = Path(cmdline_file).read_text(encoding="utf-8", errors="replace").replace("\0", " ").strip()
         except OSError:
             continue
-        is_prod = any(pat in cl for pat in PRODUCTION_PROC_PATTERNS)
+        matched_tracked = [proc for proc in tracked_processes if cl and proc in cl]
+        is_prod = bool(matched_tracked) or any(pat in cl for pat in PRODUCTION_PROC_PATTERNS)
         is_lab = (pid in extra_pid_set) or any(pat in cl for pat in LAB_PROC_PATTERNS)
         if not (is_prod or is_lab):
             continue
+        for proc in matched_tracked:
+            tracked_pids[proc].append(pid)
         try:
             status_txt = (proc_path / pid_str / "status").read_text(encoding="utf-8", errors="replace")
             rss_kb = 0
@@ -642,6 +658,9 @@ def sample_pipeline_rss(
             "cmdline": cl[:120],
         })
 
+    for proc in tracked_pids:
+        tracked_pids[proc] = sorted(set(tracked_pids[proc]))
+
     mem_avail_mb: Optional[float] = None
     try:
         meminfo = (proc_path / "meminfo").read_text(encoding="utf-8", errors="replace")
@@ -661,4 +680,5 @@ def sample_pipeline_rss(
         "mem_available_mb": mem_avail_mb,
         "process_count": len(processes),
         "processes": processes,
+        "tracked_pids": tracked_pids,
     }

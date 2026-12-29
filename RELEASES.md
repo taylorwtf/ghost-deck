@@ -1,3 +1,309 @@
+## 2026.12.29.2 (2026-12-29 07:58 MST)
+- #1212 Allow atomic report temp os.open in modem_ctrl_probe Stage 1 test 
+- #1210 Merge remote-tracking branch 'origin/main' into stitch/fix-overflow-unpin-wrap-waterfall-f
+
+## 2026.12.29.2 (2026-12-29 07:22 MST)
+- #1212 Allow atomic report temp os.open in modem_ctrl_probe Stage 1 test 
+- #1210 Merge remote-tracking branch 'origin/main' into stitch/fix-overflow-unpin-wrap-waterfall-f
+
+## 2026.12.29.2 (2026-12-29 06:11 MST)
+- #1212 Allow atomic report temp os.open in modem_ctrl_probe Stage 1 test 
+- #1210 Merge remote-tracking branch 'origin/main' into stitch/fix-overflow-unpin-wrap-waterfall-f
+
+## 2026.12.29.2 (2026-12-29 05:35 MST)
+- #1214 Centralize symlink-safe JSONL appends in deck/lab/runtime.py 
+- #1213 Harden sensor bridge service export, snapshot permissions, and docs 
+- #1211 Fix HUD overflow pill cycling, hover clear on pill entry, and pinned waterfall highlight 
+- #1209 Enforce HMAC-only tamper check and Gate 1 eviction key trust 
+- #1208 ultrasonic_modem: reject non-finite and boolean carriers and PCM16 samples 
+- #1207 Refresh /api/field synchronously when If-None-Match matches a stale snapshot 
+- #1206 Deduplicate fleet Wi-Fi queries with node provenance and atlas node_id filter 
+- #1205 Add 1800s staleness cutoff to tmPhyAt in Time Machine HUD 
+
+## 2026.12.29.1 (2026-12-29 00:20 MST)
+- #1201 Merge remote-tracking branch 'origin/main' into stitch/amap-slider-labels-flex-wrap-jm1-d2
+- #1204 Merge branch 'main' into stitch/wrap-hud-scope-legend-items-jm0-6840b3da-a876-47ec-8464-ed
+- #1203 rfmap: invalidate room profiles on floorplan geometry change 
+- #1200 Wrap fingerprint SSIDs and scale card widths with rem 
+- #1199 Validate IIO floats and harden LabFusionDaemon teardown 
+- #1198 Walk extended present words and namespace switches in parse_radiotap_header 
+- #1196 Wrap Forensics export bundle headers within mobile cards 
+- #1195 Gate watchdog_restore behind safety guards and active monitor mode 
+- #1193 rfmap: score rooms over shared candidate BSSIDs with 1D cosine guard 
+- #1192 Require observed bulk transfer and clean teardown in RTL-SDR probe 
+- #1191 Merge remote-tracking branch 'origin/main' into stitch/fail-closed-audio-probe-gate-valida
+- #1190 Share noise-floor guards and enforce fail-closed acoustic gates 
+- #1189 Verify prior eviction HMAC before signing usb_pull_state.json 
+- #1188 Fail closed in Stage 2 ultrasonic sweep report profile loader 
+- #1187 Serialize RF calibration updates with LabInstanceLock 
+- #1186 Detect MSG_TRUNC and fail closed in WpaSignalClient 
+- #1185 Validate optical probe correlator and verifier inputs 
+- #1184 Detect Android 11 TLS wireless ADB properties in prima_con_mode.py 
+- #1183 fix(prima_monitor_probe): verify per-frame sll_hatype via recvfrom 
+- #1182 Harden Camera2BridgeBackend file reads and validate frame dimensions 
+- #1181 chronometer: default monotonic clock to CLOCK_MONOTONIC_RAW 
+- #1151 Merge branch 'main' into stitch/fix-insights-null-non-numeric-rssi-jm0-fa12bf33-6d9d-4a6b-
+
+## 2026.12.28.5 (2026-12-28 23:40 MST)
+- #1201 Merge remote-tracking branch 'origin/main' into stitch/amap-slider-labels-flex-wrap-jm1-d2
+- #1204 Merge branch 'main' into stitch/wrap-hud-scope-legend-items-jm0-6840b3da-a876-47ec-8464-ed
+- #1203 rfmap: invalidate room profiles on floorplan geometry change 
+- #1200 Wrap fingerprint SSIDs and scale card widths with rem 
+- #1199 Validate IIO floats and harden LabFusionDaemon teardown 
+- #1198 Walk extended present words and namespace switches in parse_radiotap_header 
+- #1196 Wrap Forensics export bundle headers within mobile cards 
+- #1195 Gate watchdog_restore behind safety guards and active monitor mode 
+- #1193 rfmap: score rooms over shared candidate BSSIDs with 1D cosine guard 
+- #1192 Require observed bulk transfer and clean teardown in RTL-SDR probe 
+- #1191 Merge remote-tracking branch 'origin/main' into stitch/fail-closed-audio-probe-gate-valida
+- #1190 Share noise-floor guards and enforce fail-closed acoustic gates 
+- #1189 Verify prior eviction HMAC before signing usb_pull_state.json 
+- #1188 Fail closed in Stage 2 ultrasonic sweep report profile loader 
+- #1187 Serialize RF calibration updates with LabInstanceLock 
+- #1186 Detect MSG_TRUNC and fail closed in WpaSignalClient 
+- #1185 Validate optical probe correlator and verifier inputs 
+- #1184 Detect Android 11 TLS wireless ADB properties in prima_con_mode.py 
+- #1183 fix(prima_monitor_probe): verify per-frame sll_hatype via recvfrom 
+- #1182 Harden Camera2BridgeBackend file reads and validate frame dimensions 
+- #1181 chronometer: default monotonic clock to CLOCK_MONOTONIC_RAW 
+- #1151 Merge branch 'main' into stitch/fix-insights-null-non-numeric-rssi-jm0-fa12bf33-6d9d-4a6b-
+
+## 2026.12.28.5 (2026-12-28 23:05 MST)
+- #1201 Merge remote-tracking branch 'origin/main' into stitch/amap-slider-labels-flex-wrap-jm1-d2
+- #1204 Merge branch 'main' into stitch/wrap-hud-scope-legend-items-jm0-6840b3da-a876-47ec-8464-ed
+- #1203 rfmap: invalidate room profiles on floorplan geometry change 
+- #1200 Wrap fingerprint SSIDs and scale card widths with rem 
+- #1199 Validate IIO floats and harden LabFusionDaemon teardown 
+- #1198 Walk extended present words and namespace switches in parse_radiotap_header 
+- #1196 Wrap Forensics export bundle headers within mobile cards 
+- #1195 Gate watchdog_restore behind safety guards and active monitor mode 
+- #1193 rfmap: score rooms over shared candidate BSSIDs with 1D cosine guard 
+- #1192 Require observed bulk transfer and clean teardown in RTL-SDR probe 
+- #1191 Merge remote-tracking branch 'origin/main' into stitch/fail-closed-audio-probe-gate-valida
+- #1190 Share noise-floor guards and enforce fail-closed acoustic gates 
+- #1189 Verify prior eviction HMAC before signing usb_pull_state.json 
+- #1188 Fail closed in Stage 2 ultrasonic sweep report profile loader 
+- #1187 Serialize RF calibration updates with LabInstanceLock 
+- #1186 Detect MSG_TRUNC and fail closed in WpaSignalClient 
+- #1185 Validate optical probe correlator and verifier inputs 
+- #1184 Detect Android 11 TLS wireless ADB properties in prima_con_mode.py 
+- #1183 fix(prima_monitor_probe): verify per-frame sll_hatype via recvfrom 
+- #1182 Harden Camera2BridgeBackend file reads and validate frame dimensions 
+- #1181 chronometer: default monotonic clock to CLOCK_MONOTONIC_RAW 
+- #1151 Merge branch 'main' into stitch/fix-insights-null-non-numeric-rssi-jm0-fa12bf33-6d9d-4a6b-
+
+## 2026.12.28.5 (2026-12-28 22:25 MST)
+- #1200 Wrap fingerprint SSIDs and scale card widths with rem 
+- #1199 Validate IIO floats and harden LabFusionDaemon teardown 
+- #1198 Walk extended present words and namespace switches in parse_radiotap_header 
+- #1196 Wrap Forensics export bundle headers within mobile cards 
+- #1195 Gate watchdog_restore behind safety guards and active monitor mode 
+- #1193 rfmap: score rooms over shared candidate BSSIDs with 1D cosine guard 
+- #1192 Require observed bulk transfer and clean teardown in RTL-SDR probe 
+- #1191 Merge remote-tracking branch 'origin/main' into stitch/fail-closed-audio-probe-gate-valida
+- #1190 Share noise-floor guards and enforce fail-closed acoustic gates 
+- #1189 Verify prior eviction HMAC before signing usb_pull_state.json 
+- #1188 Fail closed in Stage 2 ultrasonic sweep report profile loader 
+- #1187 Serialize RF calibration updates with LabInstanceLock 
+- #1186 Detect MSG_TRUNC and fail closed in WpaSignalClient 
+- #1185 Validate optical probe correlator and verifier inputs 
+- #1184 Detect Android 11 TLS wireless ADB properties in prima_con_mode.py 
+- #1183 fix(prima_monitor_probe): verify per-frame sll_hatype via recvfrom 
+- #1182 Harden Camera2BridgeBackend file reads and validate frame dimensions 
+- #1181 chronometer: default monotonic clock to CLOCK_MONOTONIC_RAW 
+- #1151 Merge branch 'main' into stitch/fix-insights-null-non-numeric-rssi-jm0-fa12bf33-6d9d-4a6b-
+
+## 2026.12.28.5 (2026-12-28 21:50 MST)
+- #1200 Wrap fingerprint SSIDs and scale card widths with rem 
+- #1199 Validate IIO floats and harden LabFusionDaemon teardown 
+- #1198 Walk extended present words and namespace switches in parse_radiotap_header 
+- #1196 Wrap Forensics export bundle headers within mobile cards 
+- #1195 Gate watchdog_restore behind safety guards and active monitor mode 
+- #1193 rfmap: score rooms over shared candidate BSSIDs with 1D cosine guard 
+- #1192 Require observed bulk transfer and clean teardown in RTL-SDR probe 
+- #1191 Merge remote-tracking branch 'origin/main' into stitch/fail-closed-audio-probe-gate-valida
+- #1190 Share noise-floor guards and enforce fail-closed acoustic gates 
+- #1189 Verify prior eviction HMAC before signing usb_pull_state.json 
+- #1188 Fail closed in Stage 2 ultrasonic sweep report profile loader 
+- #1187 Serialize RF calibration updates with LabInstanceLock 
+- #1186 Detect MSG_TRUNC and fail closed in WpaSignalClient 
+- #1185 Validate optical probe correlator and verifier inputs 
+- #1184 Detect Android 11 TLS wireless ADB properties in prima_con_mode.py 
+- #1183 fix(prima_monitor_probe): verify per-frame sll_hatype via recvfrom 
+- #1182 Harden Camera2BridgeBackend file reads and validate frame dimensions 
+- #1181 chronometer: default monotonic clock to CLOCK_MONOTONIC_RAW 
+- #1151 Merge branch 'main' into stitch/fix-insights-null-non-numeric-rssi-jm0-fa12bf33-6d9d-4a6b-
+
+## 2026.12.28.5 (2026-12-28 20:02 MST)
+- #1191 Merge remote-tracking branch 'origin/main' into stitch/fail-closed-audio-probe-gate-valida
+- #1190 Share noise-floor guards and enforce fail-closed acoustic gates 
+- #1189 Verify prior eviction HMAC before signing usb_pull_state.json 
+- #1188 Fail closed in Stage 2 ultrasonic sweep report profile loader 
+- #1187 Serialize RF calibration updates with LabInstanceLock 
+- #1186 Detect MSG_TRUNC and fail closed in WpaSignalClient 
+- #1185 Validate optical probe correlator and verifier inputs 
+- #1184 Detect Android 11 TLS wireless ADB properties in prima_con_mode.py 
+- #1183 fix(prima_monitor_probe): verify per-frame sll_hatype via recvfrom 
+- #1182 Harden Camera2BridgeBackend file reads and validate frame dimensions 
+- #1181 chronometer: default monotonic clock to CLOCK_MONOTONIC_RAW 
+- #1151 Merge branch 'main' into stitch/fix-insights-null-non-numeric-rssi-jm0-fa12bf33-6d9d-4a6b-
+
+## 2026.12.28.5 (2026-12-28 19:27 MST)
+- #1191 Merge remote-tracking branch 'origin/main' into stitch/fail-closed-audio-probe-gate-valida
+- #1190 Share noise-floor guards and enforce fail-closed acoustic gates 
+- #1189 Verify prior eviction HMAC before signing usb_pull_state.json 
+- #1188 Fail closed in Stage 2 ultrasonic sweep report profile loader 
+- #1187 Serialize RF calibration updates with LabInstanceLock 
+- #1186 Detect MSG_TRUNC and fail closed in WpaSignalClient 
+- #1185 Validate optical probe correlator and verifier inputs 
+- #1184 Detect Android 11 TLS wireless ADB properties in prima_con_mode.py 
+- #1183 fix(prima_monitor_probe): verify per-frame sll_hatype via recvfrom 
+- #1182 Harden Camera2BridgeBackend file reads and validate frame dimensions 
+- #1181 chronometer: default monotonic clock to CLOCK_MONOTONIC_RAW 
+- #1151 Merge branch 'main' into stitch/fix-insights-null-non-numeric-rssi-jm0-fa12bf33-6d9d-4a6b-
+
+## 2026.12.28.5 (2026-12-28 18:51 MST)
+- #1191 Merge remote-tracking branch 'origin/main' into stitch/fail-closed-audio-probe-gate-valida
+- #1190 Share noise-floor guards and enforce fail-closed acoustic gates 
+- #1189 Verify prior eviction HMAC before signing usb_pull_state.json 
+- #1188 Fail closed in Stage 2 ultrasonic sweep report profile loader 
+- #1187 Serialize RF calibration updates with LabInstanceLock 
+- #1186 Detect MSG_TRUNC and fail closed in WpaSignalClient 
+- #1185 Validate optical probe correlator and verifier inputs 
+- #1184 Detect Android 11 TLS wireless ADB properties in prima_con_mode.py 
+- #1183 fix(prima_monitor_probe): verify per-frame sll_hatype via recvfrom 
+- #1182 Harden Camera2BridgeBackend file reads and validate frame dimensions 
+- #1181 chronometer: default monotonic clock to CLOCK_MONOTONIC_RAW 
+- #1151 Merge branch 'main' into stitch/fix-insights-null-non-numeric-rssi-jm0-fa12bf33-6d9d-4a6b-
+
+## 2026.12.28.5 (2026-12-28 17:40 MST)
+- #1191 Merge remote-tracking branch 'origin/main' into stitch/fail-closed-audio-probe-gate-valida
+- #1190 Share noise-floor guards and enforce fail-closed acoustic gates 
+- #1189 Verify prior eviction HMAC before signing usb_pull_state.json 
+- #1188 Fail closed in Stage 2 ultrasonic sweep report profile loader 
+- #1187 Serialize RF calibration updates with LabInstanceLock 
+- #1186 Detect MSG_TRUNC and fail closed in WpaSignalClient 
+- #1185 Validate optical probe correlator and verifier inputs 
+- #1184 Detect Android 11 TLS wireless ADB properties in prima_con_mode.py 
+- #1183 fix(prima_monitor_probe): verify per-frame sll_hatype via recvfrom 
+- #1182 Harden Camera2BridgeBackend file reads and validate frame dimensions 
+- #1181 chronometer: default monotonic clock to CLOCK_MONOTONIC_RAW 
+- #1151 Merge branch 'main' into stitch/fix-insights-null-non-numeric-rssi-jm0-fa12bf33-6d9d-4a6b-
+
+## 2026.12.28.5 (2026-12-28 17:05 MST)
+- #1191 Merge remote-tracking branch 'origin/main' into stitch/fail-closed-audio-probe-gate-valida
+- #1190 Share noise-floor guards and enforce fail-closed acoustic gates 
+- #1189 Verify prior eviction HMAC before signing usb_pull_state.json 
+- #1188 Fail closed in Stage 2 ultrasonic sweep report profile loader 
+- #1187 Serialize RF calibration updates with LabInstanceLock 
+- #1186 Detect MSG_TRUNC and fail closed in WpaSignalClient 
+- #1185 Validate optical probe correlator and verifier inputs 
+- #1184 Detect Android 11 TLS wireless ADB properties in prima_con_mode.py 
+- #1183 fix(prima_monitor_probe): verify per-frame sll_hatype via recvfrom 
+- #1182 Harden Camera2BridgeBackend file reads and validate frame dimensions 
+- #1181 chronometer: default monotonic clock to CLOCK_MONOTONIC_RAW 
+- #1151 Merge branch 'main' into stitch/fix-insights-null-non-numeric-rssi-jm0-fa12bf33-6d9d-4a6b-
+
+## 2026.12.28.5 (2026-12-28 16:30 MST)
+- #1190 Share noise-floor guards and enforce fail-closed acoustic gates 
+- #1189 Verify prior eviction HMAC before signing usb_pull_state.json 
+- #1188 Fail closed in Stage 2 ultrasonic sweep report profile loader 
+- #1187 Serialize RF calibration updates with LabInstanceLock 
+- #1186 Detect MSG_TRUNC and fail closed in WpaSignalClient 
+- #1185 Validate optical probe correlator and verifier inputs 
+- #1184 Detect Android 11 TLS wireless ADB properties in prima_con_mode.py 
+- #1183 fix(prima_monitor_probe): verify per-frame sll_hatype via recvfrom 
+- #1182 Harden Camera2BridgeBackend file reads and validate frame dimensions 
+- #1181 chronometer: default monotonic clock to CLOCK_MONOTONIC_RAW 
+- #1151 Merge branch 'main' into stitch/fix-insights-null-non-numeric-rssi-jm0-fa12bf33-6d9d-4a6b-
+
+## 2026.12.28.5 (2026-12-28 15:55 MST)
+- #1190 Share noise-floor guards and enforce fail-closed acoustic gates 
+- #1189 Verify prior eviction HMAC before signing usb_pull_state.json 
+- #1188 Fail closed in Stage 2 ultrasonic sweep report profile loader 
+- #1187 Serialize RF calibration updates with LabInstanceLock 
+- #1186 Detect MSG_TRUNC and fail closed in WpaSignalClient 
+- #1185 Validate optical probe correlator and verifier inputs 
+- #1184 Detect Android 11 TLS wireless ADB properties in prima_con_mode.py 
+- #1183 fix(prima_monitor_probe): verify per-frame sll_hatype via recvfrom 
+- #1182 Harden Camera2BridgeBackend file reads and validate frame dimensions 
+- #1181 chronometer: default monotonic clock to CLOCK_MONOTONIC_RAW 
+- #1151 Merge branch 'main' into stitch/fix-insights-null-non-numeric-rssi-jm0-fa12bf33-6d9d-4a6b-
+
+## 2026.12.28.5 (2026-12-28 15:02 MST)
+- #1151 Merge branch 'main' into stitch/fix-insights-null-non-numeric-rssi-jm0-fa12bf33-6d9d-4a6b-
+
+## 2026.12.28.5 (2026-12-28 12:38 MST)
+- #1151 Merge branch 'main' into stitch/fix-insights-null-non-numeric-rssi-jm0-fa12bf33-6d9d-4a6b-
+
+## 2026.12.28.5 (2026-12-28 11:59 MST)
+- (no PR merges in this window)
+
+## 2026.12.28.5 (2026-12-28 11:22 MST)
+- (no PR merges in this window)
+
+## 2026.12.28.5 (2026-12-28 10:45 MST)
+- (no PR merges in this window)
+
+## 2026.12.28.5 (2026-12-28 10:08 MST)
+- (no PR merges in this window)
+
+## 2026.12.28.5 (2026-12-28 09:32 MST)
+- #1169 Merge remote-tracking branch 'origin/main' into stitch/fix-hud-overflow-rotation-pinned-lo
+
+## 2026.12.28.4 (2026-12-28 09:06 MST)
+- #1146 Merge branch 'main' into stitch/defer-signing-key-creation-jm0-d936e4c1-4dfb-47f6-9fe6-663
+- #1180 Update amap rem font-size audit count for .drag-grip 
+- #1179 Merge remote-tracking branch 'origin/main' into stitch/fix-boot-teardown-resource-leaks-jm
+- #1178 Merge branch 'main' into stitch/es5-map-loader-timeout-backoff-retry-jm0-d9f55508-4173-463
+- #1177 Merge branch 'main' into stitch/fix-hud-overflow-pill-cycling-jm1-3a1998bd-76dc-47e3-9518-
+- #1176 Merge branch 'main' into stitch/add-rest-bridge-poll-watchdog-jm1-c94ce1d7-3d8b-4acc-a008-
+- #1175 Merge branch 'main' into stitch/fix-deck-fetch-same-origin-credentials-jm1-f33e5995-9d69-4
+
+## 2026.12.28.3 (2026-12-28 08:34 MST)
+- #1174 Merge branch 'main' into stitch/fix-fmcw-chirp-sync-gate2-jm1-2c547ea4-8521-4689-a438-941d
+- #1173 Merge branch 'main' into stitch/fix-passband-per-rate-auto-load-jm0-6e0e0afe-64ea-4db4-a1a
+- #1172 Merge branch 'main' into stitch/fix-tone-analysis-fft-noise-guards-jm0-d6ac2b59-dd28-4fa7-
+- #1171 Merge branch 'main' into stitch/preserve-recon01-operator-name-jm0-5f93bbc5-227c-4858-936f
+- #1170 Merge branch 'main' into stitch/fix-unlatch-camera2-bridge-on-standby-jm0-ef1c3028-366c-43
+- #1168 Authenticate USB eviction records with domain-separated HMAC-SHA256 
+- #1167 Fail closed on WAV mismatch and null spectrum in acoustic probe 
+- #1165 Fix async background fetch race in live-link browser test 
+- #1164 Harden wireless ADB serial detection and USB target matching 
+- #1163 Merge branch 'main' into stitch/track-cumulative-kernel-slew-jm1-e19810b0-a027-4462-98ed-e
+- #1162 Merge remote-tracking branch 'origin/main' into stitch/scale-amap-room-label-baselines-wid
+- #1161 Merge remote-tracking branch 'origin/main' into stitch/fix-close-raw-socket-and-non-finite
+- #1159 Fix RF room map ordering, baseline_var validation, and strict JSON 
+- #1158 Add capped-backoff reconnect and standby heartbeat in Camera2LumaProducer 
+- #1157 Harden state-file, restore, and refusal guards in wifi_monitor_probe 
+- #1156 fix(kernel_tier1): separate signal traps from exit cleanup in swap_boot_kernel.sh 
+- #1155 fix(kernel_tier1): reject directory targets and normalize trailing-slash symlinks 
+- #1154 Prevent field cache error poisoning, window freeze, and ETag blocking 
+- #1153 Gate boot splash hydration on live telemetry 
+- #1152 Merge remote-tracking branch 'origin/main' into stitch/harden-gate-2-freshness-bounds-cons
+- #1150 Fix RTL-SDR soak PID tracking and full cmdline matching 
+- #1149 Enforce full section, provenance, and command validation in panel manifest 
+- #1148 kernel_tier1: wrap makedirs and mkstemp in _atomic_write_json try block 
+
+## 2026.12.28.2 (2026-12-28 07:16 MST)
+- #1145 Harden QMI, diag, and panel manifest validators 
+- #1144 Fail closed on corrupt manifests and fastboot device errors 
+- #1143 Fix contact drawer note input reflow and button spacing on mobile 
+- #1141 Merge branch 'main' into stitch/abort-capture-on-watchdog-failure-jm1-3cbd8a67-c76b-4cf2-9
+- #1140 Verify wpa_state via STATUS before /proc/net/wireless fallback 
+- #1139 Merge branch 'main' into stitch/expand-hud-overflow-pill-hit-target-jm1-739e25fc-6af4-4c7d
+- #1138 Merge branch 'main' into stitch/wrap-presence-contact-chips-jm0-6f4057bf-f3bf-40da-bc73-b3
+- #1137 Merge branch 'main' into stitch/fix-operator-roster-card-overflow-jm0-e7285447-4599-408d-a
+- #1136 Validate duration_s and bin_ms upfront and guard packet source teardown 
+
+## 2026.12.28.1 (2026-12-28 06:44 MST)
+- #1135 Enforce reset boundaries for vector-less standby records in rf_room_map 
+- #1132 Restrict RTL-SDR adapter to active mode captures 
+- #1131 Validate finite RF sample timestamps in parser and scorer 
+- #1129 Use indexed queries in contact and meta APIs 
+- #1128 Reset WebSocket drop counter and add bounded poll-to-WebSocket recovery 
+- #1127 Pre-bucket /api/heat in SQLite with node-scoped join and ?node_id= filter 
+
 ## 2026.12.27.2 (2026-12-27 11:13 MST)
 - #1046 fix(chronometer): preserve monotonic anchor and reject stepped repolls in LanNtpServer 
 

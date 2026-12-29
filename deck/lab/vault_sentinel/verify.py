@@ -14,12 +14,16 @@ from __future__ import annotations
 
 import argparse
 import errno
+import hashlib
+import hmac
 import json
+import os
 import shutil
+import stat
 import sys
 import tempfile
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Union
+from typing import Any, Dict, List, Optional, Sequence, Set, Union
 
 if __package__ in (None, ""):
     sys.path.insert(
@@ -33,6 +37,7 @@ from deck.lab.vault_sentinel import (
     DEFAULT_OUT_DIR,
     DEFAULT_RING_DIR,
     DEFAULT_TAMPER_REPORT_PATH,
+    DEFAULT_USB_EVICTION_KEY_PATH,
     DEFAULT_USB_RING_DIR,
     DEFAULT_USB_STATE_PATH,
     HWRNG_KEY_BYTES,
@@ -105,33 +110,196 @@ def _load_key(key_path: Path) -> tuple[Optional[bytes], Optional[str], Optional[
     return key_bytes, expected_id, None
 
 
+EVICTION_SIG_VERSION = 1
+_EVICTION_KEY_DOMAIN = b"ghost-deck:usb-eviction-key:v1"
+_EVICTION_MSG_DOMAIN = "ghost-deck:usb-eviction-state"
+_MAX_EVICTION_KEY_BYTES = 4096
+
+
+def _compute_usb_eviction_signature(
+    secret: str,
+    evicted: Sequence[str],
+    version: int = EVICTION_SIG_VERSION,
+) -> str:
+    """Compute domain-separated HMAC-SHA256 over canonical USB eviction list."""
+    subkey = hmac.new(
+        secret.encode("utf-8"), _EVICTION_KEY_DOMAIN, hashlib.sha256
+    ).digest()
+    canonical = json.dumps(
+        {
+            "domain": _EVICTION_MSG_DOMAIN,
+            "evicted": list(evicted),
+            "version": int(version),
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+    ).encode("utf-8")
+    return hmac.new(subkey, canonical, hashlib.sha256).hexdigest()
+
+
+def _load_trusted_eviction_key(
+    key_path: Optional[Union[str, Path]],
+) -> tuple[Optional[str], Optional[str]]:
+    """Load root-only (0600/0400) USB eviction HMAC key with O_NOFOLLOW and ownership checks."""
+    if not key_path:
+        return None, "missing eviction key path"
+    target = Path(key_path)
+    if target.is_symlink():
+        return None, f"refusing symlink eviction key at {target}"
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    if hasattr(os, "O_NONBLOCK"):
+        flags |= os.O_NONBLOCK
+    if hasattr(os, "O_CLOEXEC"):
+        flags |= os.O_CLOEXEC
+    try:
+        fd = os.open(str(target), flags)
+    except FileNotFoundError:
+        return None, f"missing eviction key at {target}"
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            return None, f"refusing symlink eviction key at {target}"
+        return None, f"unreadable eviction key at {target}: {exc}"
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None, f"refusing non-regular eviction key at {target}"
+        expected_uid = 0 if os.geteuid() == 0 else os.geteuid()
+        if st.st_uid != expected_uid:
+            return (
+                None,
+                f"untrusted eviction key owner at {target}: expected uid {expected_uid}, got {st.st_uid}",
+            )
+        mode = stat.S_IMODE(st.st_mode)
+        if mode not in (0o600, 0o400):
+            return (
+                None,
+                f"untrusted eviction key permissions at {target}: mode {oct(mode)} (require 0o600 or 0o400)",
+            )
+        if st.st_size > _MAX_EVICTION_KEY_BYTES:
+            return None, f"oversized eviction key at {target}"
+        chunks: List[bytes] = []
+        total = 0
+        limit = _MAX_EVICTION_KEY_BYTES + 1
+        while total < limit:
+            chunk = os.read(fd, min(4096, limit - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if total > _MAX_EVICTION_KEY_BYTES:
+            return None, f"oversized eviction key stream at {target}"
+        try:
+            secret = b"".join(chunks).decode("utf-8").strip()
+        except UnicodeDecodeError:
+            return None, f"non-UTF-8 eviction key at {target}"
+        if not secret:
+            return None, f"empty eviction key at {target}"
+        return secret, None
+    finally:
+        os.close(fd)
+
+
 def _load_evicted_usb_files(
     usb_state_path: Optional[Union[str, Path]],
-) -> frozenset[str]:
-    """Read evicted USB ring bare filenames from ``usb_pull_state.json`` (read-only, fail-closed)."""
+    usb_eviction_key_path: Optional[Union[str, Path]] = DEFAULT_USB_EVICTION_KEY_PATH,
+) -> tuple[frozenset[str], Optional[Dict[str, Any]]]:
+    """Read and HMAC-verify evicted USB ring bare filenames from ``usb_pull_state.json`` (fail-closed)."""
     if not usb_state_path:
-        return frozenset()
+        return frozenset(), None
     target = Path(usb_state_path)
     if target.is_symlink():
-        return frozenset()
+        return frozenset(), {
+            "file": target.name,
+            "line": 0,
+            "err": "eviction_sig_invalid",
+            "detail": f"refusing symlink usb_pull_state at {target}",
+        }
     try:
         fh = open_regular_readonly(target)
-    except OSError:
-        return frozenset()
+    except FileNotFoundError:
+        return frozenset(), None
+    except OSError as exc:
+        detail = (
+            f"refusing symlink usb_pull_state at {target}"
+            if exc.errno == errno.ELOOP
+            else f"invalid usb_pull_state file at {target}: {exc}"
+        )
+        return frozenset(), {
+            "file": target.name,
+            "line": 0,
+            "err": "eviction_sig_invalid",
+            "detail": detail,
+        }
     try:
         with fh:
             meta = json.load(fh)
     except (OSError, ValueError):
-        return frozenset()
-    if not isinstance(meta, dict) or not meta:
-        return frozenset()
+        return frozenset(), {
+            "file": target.name,
+            "line": 0,
+            "err": "eviction_sig_invalid",
+            "detail": f"malformed usb_pull_state JSON at {target}",
+        }
+    if not isinstance(meta, dict):
+        return frozenset(), {
+            "file": target.name,
+            "line": 0,
+            "err": "eviction_sig_invalid",
+            "detail": f"invalid usb_pull_state JSON object at {target}",
+        }
     evicted_raw = meta.get("evicted")
-    if not isinstance(evicted_raw, list):
-        return frozenset()
-    return frozenset(
-        name
-        for name in evicted_raw
-        if isinstance(name, str) and _is_valid_vault_name(name)
+    if evicted_raw is None or (isinstance(evicted_raw, list) and len(evicted_raw) == 0):
+        return frozenset(), None
+    if not isinstance(evicted_raw, list) or not all(
+        isinstance(name, str) for name in evicted_raw
+    ):
+        return frozenset(), {
+            "file": target.name,
+            "line": 0,
+            "err": "eviction_sig_invalid",
+            "detail": "invalid evicted list in usb_pull_state.json",
+        }
+
+    secret, key_err = _load_trusted_eviction_key(usb_eviction_key_path)
+    if key_err or not secret:
+        return frozenset(), {
+            "file": target.name,
+            "line": 0,
+            "err": "eviction_key_untrusted",
+            "detail": key_err or "untrusted eviction key",
+        }
+
+    sig_ver = meta.get("eviction_sig_version")
+    sig_val = meta.get("eviction_sig")
+    if isinstance(sig_ver, bool) or sig_ver != EVICTION_SIG_VERSION:
+        return frozenset(), {
+            "file": target.name,
+            "line": 0,
+            "err": "eviction_sig_invalid",
+            "detail": f"missing or unsupported eviction_sig_version: {sig_ver!r}",
+        }
+    if not isinstance(sig_val, str) or not sig_val.isascii() or len(sig_val) != 64:
+        return frozenset(), {
+            "file": target.name,
+            "line": 0,
+            "err": "eviction_sig_invalid",
+            "detail": "missing or malformed eviction_sig",
+        }
+    expected_sig = _compute_usb_eviction_signature(
+        secret, evicted_raw, version=EVICTION_SIG_VERSION
+    )
+    if not _safe_compare_ascii_digest(expected_sig, sig_val.lower()):
+        return frozenset(), {
+            "file": target.name,
+            "line": 0,
+            "err": "eviction_sig_invalid",
+            "detail": "eviction HMAC-SHA256 signature mismatch",
+        }
+
+    return (
+        frozenset(name for name in evicted_raw if _is_valid_vault_name(name)),
+        None,
     )
 
 
@@ -142,6 +310,7 @@ def verify_ledger_and_files(
     max_file_bytes: int = VAULT_MAX_FILE_BYTES,
     check_files: bool = True,
     usb_state_path: Optional[Union[str, Path]] = DEFAULT_USB_STATE_PATH,
+    usb_eviction_key_path: Optional[Union[str, Path]] = DEFAULT_USB_EVICTION_KEY_PATH,
 ) -> Dict[str, Any]:
     """Verify hash-chain continuity, HMAC-SHA256 signatures, and ring file digests."""
     l_path = Path(ledger_path)
@@ -252,9 +421,15 @@ def verify_ledger_and_files(
             "synthetic_records": 0,
         }
 
-    evicted_usb_files = (
-        _load_evicted_usb_files(usb_state_path) if check_files else frozenset()
-    )
+    if check_files:
+        evicted_usb_files, eviction_err = _load_evicted_usb_files(
+            usb_state_path,
+            usb_eviction_key_path=usb_eviction_key_path,
+        )
+        if eviction_err is not None:
+            errors.append(eviction_err)
+    else:
+        evicted_usb_files = frozenset()
     expected_seq = 1
     expected_prev = LEDGER_GENESIS_HASH
     verified_count = 0
@@ -264,6 +439,8 @@ def verify_ledger_and_files(
     total_rows = 0
     prev_epoch_path: Optional[Path] = None
     prev_epoch_last_seq = 0
+    seen_file_names: Set[str] = set()
+    seen_resolved_paths: Set[str] = set()
 
     for epoch_idx, epoch_path in enumerate(epoch_paths):
         epoch_row_idx = 0
@@ -515,6 +692,22 @@ def verify_ledger_and_files(
                     row_ok = False
 
                 row_evicted = False
+                if not is_checkpoint:
+                    row_fname = row.get("file_name")
+                    if isinstance(row_fname, str):
+                        if row_fname in seen_file_names:
+                            errors.append(
+                                {
+                                    "file": epoch_path.name,
+                                    "line": line_no,
+                                    "err": "duplicate_file_name",
+                                    "file_name": row_fname,
+                                }
+                            )
+                            row_ok = False
+                        else:
+                            seen_file_names.add(row_fname)
+
                 if check_files and not is_checkpoint:
                     hashed = hash_confined_ring_file(
                         row["file_name"],
@@ -542,6 +735,21 @@ def verify_ledger_and_files(
                             )
                             row_ok = False
                     else:
+                        resolved_path = hashed.get("resolved_path")
+                        if isinstance(resolved_path, str):
+                            if resolved_path in seen_resolved_paths:
+                                errors.append(
+                                    {
+                                        "file": epoch_path.name,
+                                        "line": line_no,
+                                        "err": "duplicate_resolved_path",
+                                        "file_name": row.get("file_name"),
+                                        "resolved_path": resolved_path,
+                                    }
+                                )
+                                row_ok = False
+                            else:
+                                seen_resolved_paths.add(resolved_path)
                         row_size = row["size"]
                         if (
                             isinstance(row_size, bool)
@@ -633,16 +841,19 @@ def run_tamper_detection_check(
     ring_dirs: Sequence[Union[str, Path]] = (DEFAULT_RING_DIR, DEFAULT_USB_RING_DIR),
     out_dir: Optional[Union[str, Path]] = None,
     usb_state_path: Optional[Union[str, Path]] = DEFAULT_USB_STATE_PATH,
+    usb_eviction_key_path: Optional[Union[str, Path]] = DEFAULT_USB_EVICTION_KEY_PATH,
 ) -> Dict[str, Any]:
-    """Non-destructively verify 1-byte tamper detection on copies of a ring file and ledger row."""
+    """Non-destructively verify 1-byte file, ledger, and forged-eviction tamper detection."""
     baseline = verify_ledger_and_files(
         ledger_path=ledger_path,
         key_path=key_path,
         ring_dirs=ring_dirs,
         check_files=True,
         usb_state_path=usb_state_path,
+        usb_eviction_key_path=usb_eviction_key_path,
     )
     if not baseline["passed"]:
+        _, baseline_key_err = _load_trusted_eviction_key(usb_eviction_key_path)
         report = {
             "ts": utc_iso(),
             "passed": False,
@@ -650,6 +861,9 @@ def run_tamper_detection_check(
             "baseline": baseline,
             "file_tamper_detected": False,
             "ledger_tamper_detected": False,
+            "eviction_tamper_detected": False,
+            "eviction_key_trusted": baseline_key_err is None,
+            "eviction_key_error": baseline_key_err,
         }
         if out_dir is not None:
             write_json_atomic(Path(out_dir) / DEFAULT_TAMPER_REPORT_PATH.name, report)
@@ -735,6 +949,7 @@ def run_tamper_detection_check(
                     ring_dirs=(overlay_dir, *ring_dirs),
                     check_files=True,
                     usb_state_path=usb_state_path,
+                    usb_eviction_key_path=usb_eviction_key_path,
                 )
                 file_tamper_detected = not res["passed"]
                 file_tamper_errors = res["errors"]
@@ -744,7 +959,74 @@ def run_tamper_detection_check(
                 except OSError:
                     pass
 
-        # Test 2: 1-byte tamper on ledger row copy (no ring files copied to /tmp)
+        # Test 2: Forged USB eviction check on a temporary copy of usb_pull_state.json
+        forged_state: Dict[str, Any] = {"status": "ok", "evicted": []}
+        if usb_state_path:
+            try:
+                with open_regular_readonly(usb_state_path) as state_fh:
+                    loaded_state = json.load(state_fh)
+                if isinstance(loaded_state, dict):
+                    forged_state = dict(loaded_state)
+            except (OSError, ValueError):
+                pass
+        forged_evicted = [
+            x for x in (forged_state.get("evicted") or []) if isinstance(x, str)
+        ] if isinstance(forged_state.get("evicted"), list) else []
+        forged_target = "forged_eviction_probe.dlf"
+        for row in rows:
+            if row.get("row_type") == CHECKPOINT_ROW_TYPE:
+                continue
+            fname = row.get("file_name")
+            if isinstance(fname, str) and fname.startswith("usb__"):
+                bare = fname[5:]
+                if _is_valid_vault_name(bare) and bare not in forged_evicted:
+                    forged_target = bare
+                    break
+        forged_evicted.append(forged_target)
+        forged_state["evicted"] = forged_evicted
+        forged_state["eviction_sig_version"] = EVICTION_SIG_VERSION
+        existing_sig = forged_state.get("eviction_sig")
+        if isinstance(existing_sig, str) and len(existing_sig) == 64:
+            forged_state["eviction_sig"] = (
+                ("0" if existing_sig[0] != "0" else "1") + existing_sig[1:]
+            )
+        else:
+            forged_state["eviction_sig"] = "0" * 64
+        tmp_forged_usb_state = tmp_path / "usb_pull_state.json"
+        tmp_forged_usb_state.write_text(
+            json.dumps(forged_state, sort_keys=True), encoding="utf-8"
+        )
+        res_evict = verify_ledger_and_files(
+            ledger_path=tmp_ledger,
+            key_path=tmp_key,
+            ring_dirs=ring_dirs,
+            check_files=True,
+            usb_state_path=tmp_forged_usb_state,
+            usb_eviction_key_path=usb_eviction_key_path,
+        )
+        eviction_tamper_errors = res_evict["errors"]
+        eviction_err_codes = {
+            e.get("err") for e in eviction_tamper_errors if isinstance(e, dict)
+        }
+        eviction_key_untrusted_details = [
+            str(e.get("detail") or "untrusted eviction key")
+            for e in eviction_tamper_errors
+            if isinstance(e, dict) and e.get("err") == "eviction_key_untrusted"
+        ]
+        eviction_key_untrusted = bool(eviction_key_untrusted_details)
+        eviction_key_trusted = (not eviction_key_untrusted) and (
+            "eviction_sig_invalid" in eviction_err_codes
+        )
+        eviction_key_error: Optional[str] = (
+            eviction_key_untrusted_details[0] if eviction_key_untrusted else None
+        )
+        eviction_tamper_detected = (
+            (not res_evict["passed"])
+            and ("eviction_sig_invalid" in eviction_err_codes)
+            and (not eviction_key_untrusted)
+        )
+
+        # Test 3: 1-byte tamper on ledger row copy (no ring files copied to /tmp)
         ledger_raw = bytearray(tmp_ledger.read_bytes())
         # Flip a byte inside the first row's sha256 value (or near start of line)
         idx = ledger_raw.find(b'"sha256":"')
@@ -762,19 +1044,24 @@ def run_tamper_detection_check(
             ring_dirs=ring_dirs,
             check_files=True,
             usb_state_path=usb_state_path,
+            usb_eviction_key_path=usb_eviction_key_path,
         )
         ledger_tamper_detected = not res_ledger["passed"]
         ledger_tamper_errors = res_ledger["errors"]
 
-    passed = bool(file_tamper_detected and ledger_tamper_detected)
+    passed = bool(
+        file_tamper_detected and ledger_tamper_detected and eviction_tamper_detected
+    )
+    if passed:
+        reason = "1-byte file, ledger, and forged-eviction tamper all detected"
+    elif eviction_key_untrusted and eviction_key_error:
+        reason = f"eviction key untrusted: {eviction_key_error}"
+    else:
+        reason = "tamper detection check failed"
     report = {
         "ts": utc_iso(),
         "passed": passed,
-        "reason": (
-            "1-byte file and ledger tamper both detected"
-            if passed
-            else "tamper detection check failed"
-        ),
+        "reason": reason,
         "verified_segments": baseline["verified_count"],
         "live_verified_segments": baseline["live_verified_count"],
         "evicted_segments": baseline["evicted_count"],
@@ -782,6 +1069,10 @@ def run_tamper_detection_check(
         "file_tamper_errors": file_tamper_errors,
         "ledger_tamper_detected": ledger_tamper_detected,
         "ledger_tamper_errors": ledger_tamper_errors,
+        "eviction_tamper_detected": eviction_tamper_detected,
+        "eviction_tamper_errors": eviction_tamper_errors,
+        "eviction_key_trusted": eviction_key_trusted,
+        "eviction_key_error": eviction_key_error,
     }
     if out_dir is not None:
         write_json_atomic(Path(out_dir) / DEFAULT_TAMPER_REPORT_PATH.name, report)
@@ -824,6 +1115,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         help="Path to read-only usb_pull_state.json for USB ring eviction cross-reference.",
     )
     parser.add_argument(
+        "--usb-eviction-key",
+        type=Path,
+        default=Path(DEFAULT_USB_EVICTION_KEY_PATH),
+        help="Path to root-only (0600/0400) key file for USB eviction HMAC-SHA256 verification.",
+    )
+    parser.add_argument(
         "--chain-only",
         action="store_true",
         help="Verify hash-chain and HMAC signatures without checking ring files on disk.",
@@ -850,6 +1147,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         ring_dirs=ring_dirs,
         check_files=not args.chain_only,
         usb_state_path=args.usb_state,
+        usb_eviction_key_path=args.usb_eviction_key,
     )
     if args.tamper_check:
         tamper = run_tamper_detection_check(
@@ -858,6 +1156,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             ring_dirs=ring_dirs,
             out_dir=args.out_dir,
             usb_state_path=args.usb_state,
+            usb_eviction_key_path=args.usb_eviction_key,
         )
         result["tamper_check"] = tamper
         ok = bool(result["passed"] and tamper["passed"])

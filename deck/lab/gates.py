@@ -48,24 +48,57 @@ _RESTART_TELEMETRY_KEYS: Tuple[str, ...] = (
 )
 
 
-def _as_finite_number(value: Any) -> Optional[float]:
-    """Return finite float if value is a JSON numeric value (excluding bool)."""
+def as_finite_number(value: Any) -> Optional[float]:
+    """Return finite float if value is a real numeric value (excluding bool), else None."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    fval = float(value)
+    try:
+        fval = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
     return fval if math.isfinite(fval) else None
 
 
-def _as_non_negative_int(value: Any) -> Optional[int]:
-    """Return non-negative int if value is an integer-valued finite number (excluding bool)."""
+def as_strict_int(value: Any) -> Optional[int]:
+    """Return int if value is an integer-valued finite number (excluding bool), else None."""
     if isinstance(value, bool):
         return None
     if isinstance(value, int):
-        return value if value >= 0 else None
+        return value
     if isinstance(value, float):
-        if math.isfinite(value) and value >= 0.0 and value.is_integer():
+        if not math.isfinite(value) or not value.is_integer():
+            return None
+        try:
             return int(value)
+        except (TypeError, ValueError, OverflowError):
+            return None
     return None
+
+
+def as_non_negative_int(value: Any) -> Optional[int]:
+    """Return non-negative int if value is an integer-valued finite number (excluding bool)."""
+    ival = as_strict_int(value)
+    return ival if ival is not None and ival >= 0 else None
+
+
+def as_positive_int(value: Any) -> Optional[int]:
+    """Return positive int (> 0) if value is an integer-valued finite number (excluding bool)."""
+    ival = as_strict_int(value)
+    return ival if ival is not None and ival > 0 else None
+
+
+def is_strict_true(value: Any) -> bool:
+    """Return True only if value is strictly the boolean True."""
+    return value is True
+
+
+def is_strict_false(value: Any) -> bool:
+    """Return True only if value is strictly the boolean False."""
+    return value is False
+
+
+_as_finite_number = as_finite_number
+_as_non_negative_int = as_non_negative_int
 
 
 def _extract_production_restarts(
@@ -91,7 +124,7 @@ def _extract_production_restarts(
             continue
         found_any = True
 
-        int_val = _as_non_negative_int(raw)
+        int_val = as_non_negative_int(raw)
         if int_val is not None:
             counts.append(int_val)
             continue
@@ -104,7 +137,7 @@ def _extract_production_restarts(
             total = 0
             dict_valid = True
             for proc_name, proc_val in raw.items():
-                proc_count = _as_non_negative_int(proc_val)
+                proc_count = as_non_negative_int(proc_val)
                 if proc_count is None:
                     errors.append(
                         f"invalid restart count for {proc_name!r} in {key}: {proc_val!r}"
@@ -176,9 +209,9 @@ def evaluate_soak_gate(
 
     has_elapsed = "elapsed_sec" in soak
     has_nominal = "duration_nominal_sec" in soak
-    parsed_elapsed = _as_finite_number(soak.get("elapsed_sec")) if has_elapsed else None
+    parsed_elapsed = as_finite_number(soak.get("elapsed_sec")) if has_elapsed else None
     parsed_nominal = (
-        _as_finite_number(soak.get("duration_nominal_sec")) if has_nominal else None
+        as_finite_number(soak.get("duration_nominal_sec")) if has_nominal else None
     )
 
     duration: float = 0.0
@@ -232,7 +265,7 @@ def evaluate_soak_gate(
     cpu_pct: Optional[float] = None
     if max_cpu_pct is not None:
         raw_cpu = soak.get("lab_cpu_pct")
-        parsed_cpu = _as_finite_number(raw_cpu)
+        parsed_cpu = as_finite_number(raw_cpu)
         if parsed_cpu is None:
             cpu_pct = 0.0
             failures.append(
@@ -248,7 +281,7 @@ def evaluate_soak_gate(
                 )
 
     raw_rss = soak.get("peak_total_rss_mb")
-    parsed_rss = _as_finite_number(raw_rss)
+    parsed_rss = as_finite_number(raw_rss)
     if parsed_rss is None:
         peak_rss = 0.0
         failures.append(
@@ -270,7 +303,7 @@ def evaluate_soak_gate(
 
     if "peak_lab_rss_mb" in soak:
         raw_lab_rss = soak["peak_lab_rss_mb"]
-        parsed_lab_rss = _as_finite_number(raw_lab_rss)
+        parsed_lab_rss = as_finite_number(raw_lab_rss)
         if parsed_lab_rss is None:
             failures.append(
                 f"peak_lab_rss_mb is missing or non-numeric ({raw_lab_rss!r})"
@@ -300,7 +333,7 @@ def evaluate_soak_gate(
     remaining_tp: Optional[int] = None
     if require_zero_tracepoints:
         raw_tp = soak.get("enabled_after_teardown")
-        parsed_tp = _as_non_negative_int(raw_tp)
+        parsed_tp = as_non_negative_int(raw_tp)
         if parsed_tp is None:
             remaining_tp = 0
             failures.append(
@@ -325,7 +358,7 @@ def evaluate_soak_gate(
             elif len(raw_oom) > 0:
                 failures.append(f"{len(raw_oom)} OOM event(s) detected")
         else:
-            oom_count = _as_non_negative_int(raw_oom)
+            oom_count = as_non_negative_int(raw_oom)
             if oom_count is None:
                 failures.append(
                     f"new_oom_events is invalid ({raw_oom!r}); expected list of strings or non-negative integer"
@@ -376,8 +409,8 @@ def evaluate_soak_gate(
     extended = max_cpu_pct is not None or require_zero_tracepoints
     metrics: Dict[str, Any]
     if extended:
-        fallback_cpu = _as_finite_number(soak.get("lab_cpu_pct"))
-        fallback_tp = _as_non_negative_int(soak.get("enabled_after_teardown"))
+        fallback_cpu = as_finite_number(soak.get("lab_cpu_pct"))
+        fallback_tp = as_non_negative_int(soak.get("enabled_after_teardown"))
         metrics = {
             "elapsed_sec": duration,
             "lab_cpu_pct": (
@@ -500,7 +533,13 @@ def run_gates_cli(
 __all__ = [
     "DEFAULT_MIN_SOAK_DURATION_SEC",
     "DEFAULT_RSS_BUDGET_MB",
+    "as_finite_number",
+    "as_non_negative_int",
+    "as_positive_int",
+    "as_strict_int",
     "assemble_gate_report",
     "evaluate_soak_gate",
+    "is_strict_false",
+    "is_strict_true",
     "run_gates_cli",
 ]

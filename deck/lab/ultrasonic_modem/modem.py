@@ -16,9 +16,11 @@ Features:
 from __future__ import annotations
 
 import argparse
+import errno
 import json
 import math
 import os
+import stat
 import struct
 import subprocess
 import sys
@@ -48,6 +50,7 @@ try:
         MODULE_NAME,
         STANDBY,
         STANDBY_ALSA_BUSY,
+        STANDBY_HF_UNUSABLE,
         STANDBY_NO_BINARY,
         STANDBY_OPT_IN_REQUIRED,
         STANDBY_UNSUPPORTED_RATE,
@@ -84,6 +87,7 @@ except ImportError:  # pragma: no cover - direct script execution inside chroot
         MODULE_NAME,
         STANDBY,
         STANDBY_ALSA_BUSY,
+        STANDBY_HF_UNUSABLE,
         STANDBY_NO_BINARY,
         STANDBY_OPT_IN_REQUIRED,
         STANDBY_UNSUPPORTED_RATE,
@@ -100,6 +104,9 @@ DEFAULT_SAMPLE_RATE = 48000
 DEFAULT_BFSK_CARRIERS: Tuple[float, ...] = (19000.0, 20000.0)
 DEFAULT_4FSK_CARRIERS: Tuple[float, ...] = (19000.0, 19500.0, 20000.0, 20500.0)
 DEFAULT_AMPLITUDE = 0.5
+MIN_SAMPLES_PER_SYMBOL = 2
+MAX_CFO_HZ_LIMIT = 1000.0
+MAX_SWEEP_REPORT_BYTES = 512 * 1024  # 512 KiB safety ceiling for sweep report JSON
 
 BARKER_13: Tuple[int, ...] = (1, 1, 1, 1, 1, -1, -1, 1, 1, -1, 1, -1, 1)
 
@@ -332,6 +339,123 @@ def measure_ber(expected: bytes, received: bytes) -> Dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"Invalid JSON constant: {token!r}")
+
+
+def _validate_samples_per_symbol(samples_per_symbol: Any) -> int:
+    """Validate an explicit ``samples_per_symbol`` integer (>= 2, non-boolean)."""
+    if isinstance(samples_per_symbol, bool) or not isinstance(samples_per_symbol, int):
+        raise ValueError(
+            f"samples_per_symbol must be an integer >= {MIN_SAMPLES_PER_SYMBOL}, "
+            f"got {samples_per_symbol!r}"
+        )
+    if samples_per_symbol < MIN_SAMPLES_PER_SYMBOL:
+        raise ValueError(
+            f"samples_per_symbol must be >= {MIN_SAMPLES_PER_SYMBOL}, "
+            f"got {samples_per_symbol!r}"
+        )
+    return samples_per_symbol
+
+
+def _validate_finite_float(value: Any, *, name: str) -> float:
+    """Validate a finite, non-boolean numeric value and return it as a float."""
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be a finite number, got {value!r}")
+    try:
+        val = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be a finite number, got {value!r}") from exc
+    if not math.isfinite(val):
+        raise ValueError(f"{name} must be a finite number, got {value!r}")
+    return val
+
+
+def _validate_non_negative_finite(
+    value: Any,
+    *,
+    name: str,
+    max_value: Optional[float] = None,
+) -> float:
+    """Validate a finite, non-boolean, non-negative numeric value with optional upper bound."""
+    val = _validate_finite_float(value, name=name)
+    if val < 0.0:
+        raise ValueError(f"{name} must be >= 0.0, got {value!r}")
+    if max_value is not None and val > max_value:
+        raise ValueError(f"{name} must be <= {max_value}, got {value!r}")
+    return val
+
+
+def _read_bounded_regular_file(
+    path: str,
+    *,
+    max_bytes: int = MAX_SWEEP_REPORT_BYTES,
+) -> Tuple[Optional[bytes], Optional[str]]:
+    """Safely open and read ``path`` using parent lstat + O_NOFOLLOW + fstat + byte cap."""
+    parent_dir = os.path.dirname(path) or "."
+    try:
+        dir_st = os.lstat(parent_dir)
+    except OSError as exc:
+        return (
+            None,
+            f"Stage 1 sweep report parent directory is unreadable "
+            f"({type(exc).__name__}: {exc}).",
+        )
+
+    if stat.S_ISLNK(dir_st.st_mode):
+        return None, f"Stage 1 sweep report parent directory is a symlink: {parent_dir}."
+    if not stat.S_ISDIR(dir_st.st_mode):
+        return None, f"Stage 1 sweep report parent is not a directory: {parent_dir}."
+
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+    fd: Optional[int] = None
+    try:
+        fd = os.open(path, flags)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None, f"Stage 1 sweep report is not a regular file: {path}."
+        if st.st_size > max_bytes:
+            return (
+                None,
+                f"Stage 1 sweep report exceeds maximum size "
+                f"({st.st_size} > {max_bytes} bytes): {path}.",
+            )
+
+        chunks: List[bytes] = []
+        total = 0
+        limit = max_bytes + 1
+        while total < limit:
+            chunk = os.read(fd, min(8192, limit - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+
+        if total > max_bytes:
+            return (
+                None,
+                f"Stage 1 sweep report exceeds maximum size (> {max_bytes} bytes): {path}.",
+            )
+        return b"".join(chunks), None
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            return None, f"Stage 1 sweep report is a symlink: {path}."
+        if exc.errno == errno.EISDIR:
+            return None, f"Stage 1 sweep report is not a regular file: {path}."
+        if exc.errno == errno.ENOTDIR:
+            return None, f"Stage 1 sweep report parent is not a directory: {path}."
+        return (
+            None,
+            f"Stage 1 sweep report is unreadable ({type(exc).__name__}: {exc}).",
+        )
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
 def validate_carriers(
     carriers_hz: Sequence[float],
     *,
@@ -342,7 +466,15 @@ def validate_carriers(
     expected_n = 2 if modulation == MOD_BFSK else 4 if modulation == MOD_4FSK else 0
     if expected_n == 0:
         raise ValueError(f"Unsupported modulation: {modulation!r}")
-    sorted_c = tuple(sorted(float(f) for f in carriers_hz))
+    parsed: List[float] = []
+    for f in carriers_hz:
+        if isinstance(f, bool):
+            raise ValueError(f"Carrier frequency must be a finite number, got {f!r}")
+        val = float(f)
+        if not math.isfinite(val):
+            raise ValueError(f"Carrier frequency must be a finite number, got {f!r}")
+        parsed.append(val)
+    sorted_c = tuple(sorted(parsed))
     if len(sorted_c) != expected_n:
         raise ValueError(
             f"{modulation} requires {expected_n} carriers, got {len(sorted_c)}"
@@ -361,27 +493,356 @@ def validate_carriers(
     return sorted_c
 
 
+def _format_usable_rates_hint(usable_rates: Sequence[int]) -> str:
+    if usable_rates:
+        return f"usable rate(s): {', '.join(f'{int(r)} Hz' for r in usable_rates)}"
+    return "no usable rates in sweep report"
+
+
+def load_profile_from_sweep_report(
+    report_path: Optional[str] = None,
+    *,
+    modulation: str = MOD_BFSK,
+    sample_rate: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Load validated (carriers_hz, sample_rate_hz) from a Stage 1 sweep report.
+
+    - When no report path exists on disk, returns default carriers with ``sample_rate``
+      or ``DEFAULT_SAMPLE_RATE`` (48000 Hz).
+    - When a report path exists on disk (``os.path.lexists``), fails closed
+      (``usable=False``) on non-regular files, read/decode/JSON errors, non-object JSON,
+      non-mapping ``passband``/``per_rate`` fields, or invalid
+      ``recommended_sample_rate_hz`` values.
+    - When a valid report exists and ``sample_rate`` is ``None``, adopts
+      ``passband["recommended_sample_rate_hz"]`` (or ``DEFAULT_SAMPLE_RATE`` for legacy
+      reports without ``per_rate`` metadata, or when ``per_rate`` marks
+      ``DEFAULT_SAMPLE_RATE`` usable) and validates the recommended carriers.
+    - When a valid report exists and ``sample_rate`` is explicitly provided, loads
+      carriers from ``passband["per_rate"][str(sample_rate)]`` and marks ``usable=False``
+      if that rate is unusable in the report.
+    """
+    defaults = DEFAULT_BFSK_CARRIERS if modulation == MOD_BFSK else DEFAULT_4FSK_CARRIERS
+    path = report_path or DEFAULT_SWEEP_REPORT_PATH
+    req_rate: Optional[int] = int(sample_rate) if sample_rate is not None else None
+    fallback_rate = req_rate if req_rate is not None else DEFAULT_SAMPLE_RATE
+
+    def _unusable(
+        detail: str,
+        *,
+        source: str = "sweep_report",
+        rate_hz: Optional[int] = req_rate,
+        usable_rates_hz: Sequence[int] = (),
+    ) -> Dict[str, Any]:
+        return {
+            "usable": False,
+            "source": source,
+            "report_path": path,
+            "sample_rate_hz": rate_hz,
+            "carriers_hz": (),
+            "usable_rates_hz": list(usable_rates_hz),
+            "detail": detail,
+        }
+
+    if not path or not os.path.lexists(path):
+        return {
+            "usable": True,
+            "source": "default",
+            "report_path": path,
+            "sample_rate_hz": fallback_rate,
+            "carriers_hz": defaults,
+            "usable_rates_hz": [],
+            "detail": None,
+        }
+
+    raw_bytes, read_err = _read_bounded_regular_file(path)
+    if read_err is not None or raw_bytes is None:
+        return _unusable(read_err or f"Stage 1 sweep report is unreadable: {path}.")
+
+    try:
+        data = json.loads(raw_bytes.decode("utf-8"), parse_constant=_reject_json_constant)
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+        return _unusable(
+            f"Stage 1 sweep report is unreadable or corrupt ({type(exc).__name__}: {exc})."
+        )
+
+    if not isinstance(data, Mapping):
+        return _unusable(
+            f"Stage 1 sweep report top-level JSON must be an object, got {type(data).__name__}."
+        )
+
+    if "passband" in data:
+        passband = data["passband"]
+        if not isinstance(passband, Mapping):
+            return _unusable(
+                f"Stage 1 sweep report 'passband' field must be an object, got {type(passband).__name__}."
+            )
+    else:
+        passband = {}
+
+    if "per_rate" in passband:
+        raw_per_rate = passband["per_rate"]
+        if not isinstance(raw_per_rate, Mapping):
+            return _unusable(
+                f"Stage 1 sweep report 'passband.per_rate' field must be an object, got {type(raw_per_rate).__name__}."
+            )
+        per_rate: Mapping[str, Any] = raw_per_rate
+    else:
+        per_rate = {}
+
+    usable_rate_set = set()
+    for rate_str, entry in per_rate.items():
+        if isinstance(entry, Mapping) and entry.get("usable"):
+            r_val = entry.get("rate_hz", rate_str)
+            if isinstance(r_val, bool):
+                continue
+            try:
+                r_int = int(r_val)
+            except (TypeError, ValueError):
+                continue
+            if r_int > 0:
+                usable_rate_set.add(r_int)
+
+    rec_rate_raw = passband.get("recommended_sample_rate_hz")
+    rec_rate: Optional[int] = None
+    if rec_rate_raw is not None:
+        if (
+            isinstance(rec_rate_raw, bool)
+            or not isinstance(rec_rate_raw, int)
+            or rec_rate_raw <= 0
+        ):
+            usable_rates = sorted(usable_rate_set)
+            return _unusable(
+                f"Stage 1 sweep report has invalid recommended_sample_rate_hz "
+                f"({rec_rate_raw!r}; {_format_usable_rates_hint(usable_rates)}).",
+                usable_rates_hz=usable_rates,
+            )
+        rec_rate = rec_rate_raw
+    if passband.get("usable") and rec_rate is not None:
+        usable_rate_set.add(rec_rate)
+    usable_rates = sorted(usable_rate_set)
+
+    key = "recommended_bfsk_hz" if modulation == MOD_BFSK else "recommended_4fsk_hz"
+
+    if req_rate is None:
+        if not passband.get("usable"):
+            return _unusable(
+                f"Stage 1 sweep report marks HF passband unusable "
+                f"({_format_usable_rates_hint(usable_rates)}).",
+                rate_hz=None,
+                usable_rates_hz=usable_rates,
+            )
+        if rec_rate is not None:
+            resolved_rate = rec_rate
+            rec_carriers = passband.get(key) or []
+        else:
+            resolved_rate = DEFAULT_SAMPLE_RATE
+            if per_rate:
+                default_entry = per_rate.get(str(DEFAULT_SAMPLE_RATE))
+                if not isinstance(default_entry, Mapping) or not default_entry.get("usable"):
+                    return _unusable(
+                        f"Stage 1 sweep report omits recommended_sample_rate_hz and default rate "
+                        f"{DEFAULT_SAMPLE_RATE} Hz is not usable in per_rate "
+                        f"({_format_usable_rates_hint(usable_rates)}).",
+                        rate_hz=None,
+                        usable_rates_hz=usable_rates,
+                    )
+                rec_carriers = default_entry.get(key) or passband.get(key) or []
+            else:
+                rec_carriers = passband.get(key) or []
+        try:
+            validated = validate_carriers(
+                rec_carriers, modulation=modulation, sample_rate=resolved_rate
+            )
+        except (TypeError, ValueError) as exc:
+            return _unusable(
+                f"Stage 1 sweep report has no usable {modulation} carriers at "
+                f"{resolved_rate} Hz ({exc}).",
+                rate_hz=resolved_rate,
+                usable_rates_hz=usable_rates,
+            )
+        return {
+            "usable": True,
+            "source": "sweep_report",
+            "report_path": path,
+            "sample_rate_hz": resolved_rate,
+            "carriers_hz": validated,
+            "usable_rates_hz": usable_rates,
+            "detail": None,
+        }
+
+    rate_key = str(req_rate)
+    if rate_key in per_rate:
+        rate_entry = per_rate[rate_key]
+        if not isinstance(rate_entry, Mapping):
+            return _unusable(
+                f"Stage 1 sweep report 'passband.per_rate[{rate_key!r}]' must be an object, "
+                f"got {type(rate_entry).__name__} ({_format_usable_rates_hint(usable_rates)}).",
+                source="sweep_report_per_rate",
+                rate_hz=req_rate,
+                usable_rates_hz=usable_rates,
+            )
+        if not rate_entry.get("usable"):
+            return _unusable(
+                f"Requested sample rate {req_rate} Hz is marked unusable in sweep report "
+                f"({_format_usable_rates_hint(usable_rates)}).",
+                source="sweep_report_per_rate",
+                rate_hz=req_rate,
+                usable_rates_hz=usable_rates,
+            )
+        rec_carriers = rate_entry.get(key) or []
+        try:
+            validated = validate_carriers(
+                rec_carriers, modulation=modulation, sample_rate=req_rate
+            )
+        except (TypeError, ValueError) as exc:
+            return _unusable(
+                f"Stage 1 sweep report has no usable {modulation} carriers at "
+                f"{req_rate} Hz ({exc}).",
+                source="sweep_report_per_rate",
+                rate_hz=req_rate,
+                usable_rates_hz=usable_rates,
+            )
+        return {
+            "usable": True,
+            "source": "sweep_report_per_rate",
+            "report_path": path,
+            "sample_rate_hz": req_rate,
+            "carriers_hz": validated,
+            "usable_rates_hz": usable_rates,
+            "detail": None,
+        }
+
+    if per_rate or rec_rate is not None:
+        if passband.get("usable") and rec_rate == req_rate:
+            rec_carriers = passband.get(key) or []
+            try:
+                validated = validate_carriers(
+                    rec_carriers, modulation=modulation, sample_rate=req_rate
+                )
+            except (TypeError, ValueError) as exc:
+                return _unusable(
+                    f"Stage 1 sweep report has no usable {modulation} carriers at "
+                    f"{req_rate} Hz ({exc}).",
+                    source="sweep_report",
+                    rate_hz=req_rate,
+                    usable_rates_hz=usable_rates,
+                )
+            return {
+                "usable": True,
+                "source": "sweep_report",
+                "report_path": path,
+                "sample_rate_hz": req_rate,
+                "carriers_hz": validated,
+                "usable_rates_hz": usable_rates,
+                "detail": None,
+            }
+        return _unusable(
+            f"Requested sample rate {req_rate} Hz is not usable in sweep report "
+            f"({_format_usable_rates_hint(usable_rates)}).",
+            source="sweep_report_per_rate",
+            rate_hz=req_rate,
+            usable_rates_hz=usable_rates,
+        )
+
+    # Legacy sweep report without per_rate or recommended_sample_rate_hz metadata
+    if not passband.get("usable"):
+        return _unusable(
+            "Stage 1 sweep report marks HF passband unusable.",
+            source="sweep_report",
+            rate_hz=req_rate,
+            usable_rates_hz=usable_rates,
+        )
+    rec_carriers = passband.get(key) or []
+    try:
+        validated = validate_carriers(
+            rec_carriers, modulation=modulation, sample_rate=req_rate
+        )
+    except (TypeError, ValueError) as exc:
+        return _unusable(
+            f"Stage 1 sweep report has no usable {modulation} carriers at "
+            f"{req_rate} Hz ({exc}).",
+            source="sweep_report",
+            rate_hz=req_rate,
+            usable_rates_hz=usable_rates,
+        )
+    return {
+        "usable": True,
+        "source": "sweep_report",
+        "report_path": path,
+        "sample_rate_hz": req_rate,
+        "carriers_hz": validated,
+        "usable_rates_hz": usable_rates,
+        "detail": None,
+    }
+
+
 def load_carriers_from_sweep_report(
     report_path: Optional[str] = None,
     *,
     modulation: str = MOD_BFSK,
+    sample_rate: Optional[int] = None,
 ) -> Tuple[float, ...]:
     """Load highest-SNR passband carriers from a Stage 1 sweep JSON report if usable."""
     defaults = DEFAULT_BFSK_CARRIERS if modulation == MOD_BFSK else DEFAULT_4FSK_CARRIERS
-    path = report_path or DEFAULT_SWEEP_REPORT_PATH
-    if not path or not os.path.isfile(path):
+    profile = load_profile_from_sweep_report(
+        report_path, modulation=modulation, sample_rate=sample_rate
+    )
+    if not profile.get("usable"):
         return defaults
-    try:
-        with open(path, "r", encoding="utf-8") as fh:
-            data = json.load(fh)
-        passband = data.get("passband") or {}
-        if not passband.get("usable"):
-            return defaults
-        key = "recommended_bfsk_hz" if modulation == MOD_BFSK else "recommended_4fsk_hz"
-        rec = passband.get(key) or []
-        return validate_carriers(rec, modulation=modulation)
-    except Exception:
-        return defaults
+    carriers = profile.get("carriers_hz")
+    return tuple(carriers) if carriers else defaults
+
+
+def _resolve_stage2_profile(
+    *,
+    modulation: str,
+    carriers_hz: Optional[Sequence[float]],
+    sweep_report_path: Optional[str],
+    sample_rate: Optional[int],
+) -> Tuple[Optional[int], Optional[Tuple[float, ...]], Optional[Dict[str, Any]]]:
+    """Resolve coupled (sample_rate, validated_carriers) for Stage 2 TX/RX.
+
+    Returns ``(resolved_rate, validated_carriers, error_extra)``. When ``error_extra`` is
+    non-None, the caller must emit ``STANDBY_HF_UNUSABLE`` before spawning audio tools.
+    """
+    if carriers_hz is not None:
+        if sample_rate is not None:
+            resolved_rate = int(sample_rate)
+        else:
+            profile = load_profile_from_sweep_report(
+                sweep_report_path, modulation=modulation, sample_rate=None
+            )
+            resolved_rate = (
+                int(profile["sample_rate_hz"])
+                if profile.get("usable") and profile.get("sample_rate_hz") is not None
+                else DEFAULT_SAMPLE_RATE
+            )
+        validated = validate_carriers(
+            carriers_hz, modulation=modulation, sample_rate=resolved_rate
+        )
+        return resolved_rate, validated, None
+
+    profile = load_profile_from_sweep_report(
+        sweep_report_path, modulation=modulation, sample_rate=sample_rate
+    )
+    if not profile.get("usable"):
+        return (
+            None,
+            None,
+            {
+                "detail": profile.get("detail") or "HF passband unusable in Stage 1 sweep report.",
+                "requested_sample_rate_hz": (
+                    int(sample_rate) if sample_rate is not None else None
+                ),
+                "usable_sample_rates_hz": list(profile.get("usable_rates_hz") or []),
+                "sweep_report_path": profile.get("report_path"),
+            },
+        )
+    resolved_rate = int(profile["sample_rate_hz"])
+    validated = validate_carriers(
+        profile["carriers_hz"], modulation=modulation, sample_rate=resolved_rate
+    )
+    return resolved_rate, validated, None
 
 
 def default_samples_per_symbol(
@@ -441,8 +902,8 @@ def estimate_packet_duration_s(
     tail_silence_s: float = 0.02,
 ) -> float:
     """Estimate modulated burst duration in seconds without synthesizing PCM samples."""
-    if payload_len < 0:
-        raise ValueError(f"Invalid payload length: {payload_len}")
+    if isinstance(payload_len, bool) or not isinstance(payload_len, int) or payload_len < 0:
+        raise ValueError(f"Invalid payload length: {payload_len!r}")
     if modulation not in _MOD_TO_ID:
         raise ValueError(f"Unsupported modulation: {modulation!r}")
     if fec not in _FEC_TO_ID:
@@ -456,17 +917,25 @@ def estimate_packet_duration_s(
     carriers = validate_carriers(raw_carriers, modulation=modulation, sample_rate=sample_rate)
     bps = 1 if modulation == MOD_BFSK else 2
     n_sym = (
-        int(samples_per_symbol)
+        _validate_samples_per_symbol(samples_per_symbol)
         if samples_per_symbol is not None
         else default_samples_per_symbol(carriers, sample_rate)
     )
+    lead_s = _validate_non_negative_finite(lead_silence_s, name="lead_silence_s")
+    tail_s = _validate_non_negative_finite(tail_silence_s, name="tail_silence_s")
+    lead_samples_f = float(sample_rate) * lead_s
+    tail_samples_f = float(sample_rate) * tail_s
+    if not math.isfinite(lead_samples_f):
+        raise ValueError(f"lead_silence_s overflows sample count: {lead_silence_s!r}")
+    if not math.isfinite(tail_samples_f):
+        raise ValueError(f"tail_silence_s overflows sample count: {tail_silence_s!r}")
     bits_per_byte = 14 if fec == FEC_HAMMING74 else 24
     # Header (HEADER_BYTES) + payload + CRC-16 (2 bytes)
     total_coded_bits = (HEADER_BYTES + int(payload_len) + 2) * bits_per_byte
     data_symbols = (total_coded_bits + bps - 1) // bps
     total_symbols = len(BARKER_13) + data_symbols
-    lead_n = max(0, int(round(sample_rate * max(0.0, lead_silence_s))))
-    tail_n = max(0, int(round(sample_rate * max(0.0, tail_silence_s))))
+    lead_n = max(0, int(round(lead_samples_f)))
+    tail_n = max(0, int(round(tail_samples_f)))
     total_samples = lead_n + total_symbols * n_sym + tail_n
     return total_samples / float(sample_rate)
 
@@ -495,11 +964,13 @@ def max_payload_bytes_for_window(
     )
     carriers = validate_carriers(raw_carriers, modulation=modulation, sample_rate=sample_rate)
     n_sym = (
-        int(samples_per_symbol)
+        _validate_samples_per_symbol(samples_per_symbol)
         if samples_per_symbol is not None
         else default_samples_per_symbol(carriers, sample_rate)
     )
-    budget_s = float(window_s)
+    budget_s = _validate_finite_float(window_s, name="window_s")
+    lead_s = _validate_non_negative_finite(lead_silence_s, name="lead_silence_s")
+    tail_s = _validate_non_negative_finite(tail_silence_s, name="tail_silence_s")
     if (
         estimate_packet_duration_s(
             0,
@@ -508,8 +979,8 @@ def max_payload_bytes_for_window(
             carriers_hz=carriers,
             sample_rate=sample_rate,
             samples_per_symbol=n_sym,
-            lead_silence_s=lead_silence_s,
-            tail_silence_s=tail_silence_s,
+            lead_silence_s=lead_s,
+            tail_silence_s=tail_s,
         )
         > budget_s
     ):
@@ -525,8 +996,8 @@ def max_payload_bytes_for_window(
             carriers_hz=carriers,
             sample_rate=sample_rate,
             samples_per_symbol=n_sym,
-            lead_silence_s=lead_silence_s,
-            tail_silence_s=tail_silence_s,
+            lead_silence_s=lead_s,
+            tail_silence_s=tail_s,
         )
         if dur <= budget_s:
             lo = mid
@@ -556,11 +1027,20 @@ def modulate_packet(
     carriers = validate_carriers(raw_carriers, modulation=modulation, sample_rate=sample_rate)
     bps = 1 if modulation == MOD_BFSK else 2
     n_sym = (
-        int(samples_per_symbol)
+        _validate_samples_per_symbol(samples_per_symbol)
         if samples_per_symbol is not None
         else default_samples_per_symbol(carriers, sample_rate)
     )
-    amp = max(0.05, min(0.95, float(amplitude)))
+    amp_val = _validate_finite_float(amplitude, name="amplitude")
+    amp = max(0.05, min(0.95, amp_val))
+    lead_s = _validate_non_negative_finite(lead_silence_s, name="lead_silence_s")
+    tail_s = _validate_non_negative_finite(tail_silence_s, name="tail_silence_s")
+    lead_samples_f = float(sample_rate) * lead_s
+    tail_samples_f = float(sample_rate) * tail_s
+    if not math.isfinite(lead_samples_f):
+        raise ValueError(f"lead_silence_s overflows sample count: {lead_silence_s!r}")
+    if not math.isfinite(tail_samples_f):
+        raise ValueError(f"tail_silence_s overflows sample count: {tail_silence_s!r}")
 
     coded_bits, _raw_frame = build_frame_bits(payload, modulation=modulation, fec=fec)
     data_symbols = _bits_to_symbols(coded_bits, bps)
@@ -571,15 +1051,15 @@ def modulate_packet(
     all_freqs = preamble_freqs + data_freqs
 
     # Raised-cosine edge taper (10% on each side) to prevent click/splatter
-    ramp = max(2, n_sym // 10)
+    ramp = min(n_sym // 2, max(2, n_sym // 10))
     env = [1.0] * n_sym
     for i in range(ramp):
         w = 0.5 * (1.0 - math.cos(math.pi * (i + 1) / float(ramp + 1)))
         env[i] = w
         env[n_sym - 1 - i] = w
 
-    lead_n = max(0, int(round(sample_rate * max(0.0, lead_silence_s))))
-    tail_n = max(0, int(round(sample_rate * max(0.0, tail_silence_s))))
+    lead_n = max(0, int(round(lead_samples_f)))
+    tail_n = max(0, int(round(tail_samples_f)))
 
     samples: List[float] = [0.0] * lead_n
     phase = 0.0
@@ -609,10 +1089,14 @@ def modulate_packet(
 
 def write_pcm16_wav(wav_path: str, samples: Sequence[float], sample_rate: int) -> str:
     """Write normalized float samples [-1.0, 1.0] to a mono 16-bit PCM WAV file."""
-    ints = [
-        int(round(max(-1.0, min(1.0, s)) * 32767.0))
-        for s in samples
-    ]
+    ints: List[int] = []
+    for idx, s in enumerate(samples):
+        if isinstance(s, bool):
+            raise ValueError(f"PCM16 sample at index {idx} must be a finite number, got {s!r}")
+        val = float(s)
+        if not math.isfinite(val):
+            raise ValueError(f"PCM16 sample at index {idx} must be a finite number, got {s!r}")
+        ints.append(int(round(max(-1.0, min(1.0, val)) * 32767.0)))
     with wave.open(wav_path, "wb") as wf:
         wf.setnchannels(1)
         wf.setsampwidth(2)
@@ -689,12 +1173,16 @@ def _estimate_cfo_hz(
     max_cfo_hz: float = 120.0,
 ) -> float:
     """Estimate carrier frequency offset (Hz) by maximizing matched preamble tone energy."""
+    n_sym = _validate_samples_per_symbol(n_sym)
+    cfo_limit = _validate_non_negative_finite(
+        max_cfo_hz, name="max_cfo_hz", max_value=MAX_CFO_HZ_LIMIT
+    )
     best_df = 0.0
     best_energy = -1.0
     # Coarse grid: 15 Hz steps
     step_coarse = 15.0
-    df = -max_cfo_hz
-    while df <= max_cfo_hz + 1e-6:
+    df = -cfo_limit
+    while df <= cfo_limit + 1e-6:
         _corr, energy = _barker_score_at(
             samples, pos, n_sym, f_lo + df, f_hi + df, sample_rate, window
         )
@@ -829,9 +1317,12 @@ def demodulate_samples(
     carriers = validate_carriers(raw_carriers, modulation=modulation, sample_rate=sample_rate)
     bps = 1 if modulation == MOD_BFSK else 2
     n_sym = (
-        int(samples_per_symbol)
+        _validate_samples_per_symbol(samples_per_symbol)
         if samples_per_symbol is not None
         else default_samples_per_symbol(carriers, sample_rate)
+    )
+    cfo_limit = _validate_non_negative_finite(
+        max_cfo_hz, name="max_cfo_hz", max_value=MAX_CFO_HZ_LIMIT
     )
     window = _hann_window(n_sym)
     fs = float(sample_rate)
@@ -914,7 +1405,7 @@ def demodulate_samples(
 
     for pos, pre_corr in candidates:
         cfo_hz = _estimate_cfo_hz(
-            samples, pos, n_sym, carriers[0], carriers[-1], fs, window, max_cfo_hz=max_cfo_hz
+            samples, pos, n_sym, carriers[0], carriers[-1], fs, window, max_cfo_hz=cfo_limit
         )
         shifted = [f + cfo_hz for f in carriers]
         data_start = pos + len(BARKER_13) * n_sym
@@ -994,8 +1485,11 @@ def demodulate_wav(
     samples_per_symbol: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Read a 16-bit PCM WAV file and demodulate an ultrasonic FSK packet."""
+    if samples_per_symbol is not None:
+        _validate_samples_per_symbol(samples_per_symbol)
     pcm = acoustic_probe.read_wav_pcm16(wav_path)
     captured_rate = int(pcm["sample_rate"])
+    captured_channels = int(pcm["channels"])
     if pcm["n_frames"] <= 0 or pcm["non_zero_frames"] <= 0:
         return {
             "decoded": False,
@@ -1009,6 +1503,7 @@ def demodulate_wav(
             "modulation": modulation,
             "fec": fec,
             "sample_rate_hz": captured_rate,
+            "captured_channels": captured_channels,
         }
     result = demodulate_samples(
         pcm["channel_samples"][0],
@@ -1019,6 +1514,7 @@ def demodulate_wav(
         samples_per_symbol=samples_per_symbol,
     )
     result["sample_rate_hz"] = captured_rate
+    result["captured_channels"] = captured_channels
     return result
 
 
@@ -1028,7 +1524,8 @@ def demodulate_wav(
 
 
 def _bound_window(window_s: float) -> float:
-    return max(MIN_WINDOW_S, min(MAX_WINDOW_S, float(window_s)))
+    val = _validate_finite_float(window_s, name="window_s")
+    return max(MIN_WINDOW_S, min(MAX_WINDOW_S, val))
 
 
 def transmit_packet(
@@ -1038,7 +1535,7 @@ def transmit_packet(
     fec: str = FEC_HAMMING74,
     carriers_hz: Optional[Sequence[float]] = None,
     sweep_report_path: Optional[str] = None,
-    sample_rate: int = DEFAULT_SAMPLE_RATE,
+    sample_rate: Optional[int] = None,
     window_s: float = MAX_WINDOW_S,
     amplitude: float = DEFAULT_AMPLITUDE,
     tinyplay_bin: str = TINYPLAY,
@@ -1096,19 +1593,30 @@ def transmit_packet(
             )
 
         win = _bound_window(window_s)
-        selected_carriers = (
-            carriers_hz
-            if carriers_hz is not None
-            else load_carriers_from_sweep_report(sweep_report_path, modulation=modulation)
+        resolved_rate, validated_carriers, profile_err = _resolve_stage2_profile(
+            modulation=modulation,
+            carriers_hz=carriers_hz,
+            sweep_report_path=sweep_report_path,
+            sample_rate=sample_rate,
         )
-        validated_carriers = validate_carriers(
-            selected_carriers, modulation=modulation, sample_rate=sample_rate
-        )
+        if profile_err is not None or resolved_rate is None or validated_carriers is None:
+            err_info = profile_err or {}
+            return standby_report(
+                stage="stage2_modem_tx",
+                status=STANDBY_HF_UNUSABLE,
+                reason=STANDBY_HF_UNUSABLE,
+                detail=str(err_info.get("detail") or "HF passband unusable in Stage 1 sweep report."),
+                extra={
+                    "requested_sample_rate_hz": err_info.get("requested_sample_rate_hz"),
+                    "usable_sample_rates_hz": err_info.get("usable_sample_rates_hz", []),
+                    "sweep_report_path": err_info.get("sweep_report_path"),
+                },
+            )
         max_payload = max_payload_bytes_for_window(
             modulation=modulation,
             fec=fec,
             carriers_hz=validated_carriers,
-            sample_rate=sample_rate,
+            sample_rate=resolved_rate,
             window_s=win,
         )
         est_duration_s = estimate_packet_duration_s(
@@ -1116,7 +1624,7 @@ def transmit_packet(
             modulation=modulation,
             fec=fec,
             carriers_hz=validated_carriers,
-            sample_rate=sample_rate,
+            sample_rate=resolved_rate,
         )
         if est_duration_s > win or len(payload) > max_payload:
             return {
@@ -1138,7 +1646,7 @@ def transmit_packet(
                 "modulation": modulation,
                 "fec": fec,
                 "carriers_hz": list(validated_carriers),
-                "sample_rate_hz": int(sample_rate),
+                "sample_rate_hz": int(resolved_rate),
                 "duration_s": round(est_duration_s, 4),
                 "max_window_s": win,
                 "unverified_hardware_assumptions": dict(UNVERIFIED_HARDWARE_ASSUMPTIONS),
@@ -1149,7 +1657,7 @@ def transmit_packet(
             modulation=modulation,
             fec=fec,
             carriers_hz=validated_carriers,
-            sample_rate=sample_rate,
+            sample_rate=resolved_rate,
             amplitude=amplitude,
         )
 
@@ -1252,7 +1760,7 @@ def receive_packet(
     fec: str = FEC_HAMMING74,
     carriers_hz: Optional[Sequence[float]] = None,
     sweep_report_path: Optional[str] = None,
-    sample_rate: int = DEFAULT_SAMPLE_RATE,
+    sample_rate: Optional[int] = None,
     window_s: float = DEFAULT_WINDOW_S,
     tinycap_bin: str = TINYCAP,
     alsa_lock: str = ALSA_LOCK,
@@ -1309,19 +1817,30 @@ def receive_packet(
             )
 
         win = _bound_window(window_s)
-        selected_carriers = (
-            carriers_hz
-            if carriers_hz is not None
-            else load_carriers_from_sweep_report(sweep_report_path, modulation=modulation)
+        resolved_rate, validated_carriers, profile_err = _resolve_stage2_profile(
+            modulation=modulation,
+            carriers_hz=carriers_hz,
+            sweep_report_path=sweep_report_path,
+            sample_rate=sample_rate,
         )
-        validated_carriers = validate_carriers(
-            selected_carriers, modulation=modulation, sample_rate=sample_rate
-        )
+        if profile_err is not None or resolved_rate is None or validated_carriers is None:
+            err_info = profile_err or {}
+            return standby_report(
+                stage="stage2_modem_rx",
+                status=STANDBY_HF_UNUSABLE,
+                reason=STANDBY_HF_UNUSABLE,
+                detail=str(err_info.get("detail") or "HF passband unusable in Stage 1 sweep report."),
+                extra={
+                    "requested_sample_rate_hz": err_info.get("requested_sample_rate_hz"),
+                    "usable_sample_rates_hz": err_info.get("usable_sample_rates_hz", []),
+                    "sweep_report_path": err_info.get("sweep_report_path"),
+                },
+            )
         max_payload = max_payload_bytes_for_window(
             modulation=modulation,
             fec=fec,
             carriers_hz=validated_carriers,
-            sample_rate=sample_rate,
+            sample_rate=resolved_rate,
             window_s=win,
         )
 
@@ -1357,7 +1876,7 @@ def receive_packet(
             "-b",
             str(acoustic_probe.DEFAULT_BITS),
             "-r",
-            str(sample_rate),
+            str(resolved_rate),
         ]
         cap_proc = subprocess.Popen(
             cap_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
@@ -1395,6 +1914,27 @@ def receive_packet(
                 detail=f"tinycap exited with code {rc}",
             )
 
+        pcm, wav_err = acoustic_probe.read_and_validate_wav_pcm16(
+            cap_wav, expected_rate=resolved_rate, expected_channels=1
+        )
+        if wav_err is not None:
+            return standby_report(
+                stage="stage2_modem_rx",
+                status=STANDBY_UNSUPPORTED_RATE,
+                reason=STANDBY_UNSUPPORTED_RATE,
+                detail=wav_err,
+                extra={
+                    "sample_rate_hz": int(resolved_rate),
+                    "captured_sample_rate_hz": (
+                        int(pcm["sample_rate"]) if pcm is not None else None
+                    ),
+                    "channels": 1,
+                    "captured_channels": (
+                        int(pcm["channels"]) if pcm is not None else None
+                    ),
+                },
+            )
+
         try:
             demod = demodulate_wav(
                 cap_wav,
@@ -1411,19 +1951,38 @@ def receive_packet(
             )
 
         captured_rate = demod.get("sample_rate_hz")
-        if captured_rate is None or int(captured_rate) != int(sample_rate):
+        if captured_rate is None or int(captured_rate) != int(resolved_rate):
             return standby_report(
                 stage="stage2_modem_rx",
                 status=STANDBY_UNSUPPORTED_RATE,
                 reason=STANDBY_UNSUPPORTED_RATE,
                 detail=(
-                    f"captured WAV sample rate mismatch: requested {int(sample_rate)} Hz, "
+                    f"captured WAV sample rate mismatch: requested {int(resolved_rate)} Hz, "
                     f"got {captured_rate} Hz"
                 ),
                 extra={
-                    "sample_rate_hz": int(sample_rate),
+                    "sample_rate_hz": int(resolved_rate),
                     "captured_sample_rate_hz": (
                         int(captured_rate) if captured_rate is not None else None
+                    ),
+                },
+            )
+
+        captured_channels = demod.get("captured_channels")
+        if captured_channels is None or int(captured_channels) != 1:
+            return standby_report(
+                stage="stage2_modem_rx",
+                status=STANDBY_UNSUPPORTED_RATE,
+                reason=STANDBY_UNSUPPORTED_RATE,
+                detail=(
+                    f"captured WAV channel mismatch: requested 1, got {captured_channels}"
+                ),
+                extra={
+                    "sample_rate_hz": int(resolved_rate),
+                    "captured_sample_rate_hz": int(captured_rate),
+                    "channels": 1,
+                    "captured_channels": (
+                        int(captured_channels) if captured_channels is not None else None
                     ),
                 },
             )
@@ -1447,7 +2006,10 @@ def receive_packet(
             "modulation": modulation,
             "fec": fec,
             "carriers_hz": list(validated_carriers),
-            "sample_rate_hz": int(sample_rate),
+            "sample_rate_hz": int(resolved_rate),
+            "captured_sample_rate_hz": int(captured_rate),
+            "channels": 1,
+            "captured_channels": int(captured_channels),
             "window_s": win,
             "max_payload_bytes": max_payload,
             "unverified_hardware_assumptions": dict(UNVERIFIED_HARDWARE_ASSUMPTIONS),
@@ -1494,7 +2056,15 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         p.add_argument("--modulation", choices=(MOD_BFSK, MOD_4FSK), default=MOD_BFSK)
         p.add_argument("--fec", choices=(FEC_HAMMING74, FEC_REP3), default=FEC_HAMMING74)
         p.add_argument("--carriers", default=None, help="Comma-separated carriers in Hz (18500-21500)")
-        p.add_argument("--rate", type=int, default=DEFAULT_SAMPLE_RATE)
+        p.add_argument(
+            "--rate",
+            type=int,
+            default=None,
+            help=(
+                f"Audio sample rate in Hz (default: auto-load recommended_sample_rate_hz "
+                f"from sweep report, or {DEFAULT_SAMPLE_RATE} Hz when unavailable)"
+            ),
+        )
         p.add_argument("--sweep-report", default=DEFAULT_SWEEP_REPORT_PATH)
         p.add_argument(
             "--card",
@@ -1590,12 +2160,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         )
     else:
         payload = args.text.encode("utf-8")
+        loopback_rate = args.rate if args.rate is not None else DEFAULT_SAMPLE_RATE
         mod = modulate_packet(
             payload,
             modulation=args.modulation,
             fec=args.fec,
             carriers_hz=carriers,
-            sample_rate=args.rate,
+            sample_rate=loopback_rate,
         )
         demod = demodulate_samples(
             mod["samples"],

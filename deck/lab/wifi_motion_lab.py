@@ -349,6 +349,15 @@ def read_proc_wireless(
     return None, "WIFI_DISCONNECTED"
 
 
+def _recv_dgram(sock: Any, bufsize: int) -> Tuple[bytes, bool]:
+    """Receive a single datagram and detect kernel-level MSG_TRUNC truncation."""
+    msg_trunc_flag = getattr(socket, "MSG_TRUNC", 0)
+    if msg_trunc_flag and hasattr(sock, "recvmsg"):
+        data, _ancdata, flags, _addr = sock.recvmsg(bufsize)
+        return data, bool(flags & msg_trunc_flag)
+    return sock.recv(bufsize), False
+
+
 class WpaSignalClient:
     """Persistent Unix datagram client for wpa_supplicant SIGNAL_POLL, STATUS, and SCAN_RESULTS."""
 
@@ -370,6 +379,8 @@ class WpaSignalClient:
         self._sock: Optional[socket.socket] = None
         self._client_path: Optional[str] = None
         self._seq = 0
+        self._last_poll_status_checked: bool = False
+        self._last_poll_wpa_state: Optional[str] = None
 
     def _resolve_active_sock(self) -> Optional[str]:
         resolved = resolve_wpa_socket(
@@ -447,7 +458,9 @@ class WpaSignalClient:
                     self._connect(target_sock)
                 assert self._sock is not None
                 self._sock.sendall(cmd)
-                data = self._sock.recv(bufsize)
+                data, truncated = _recv_dgram(self._sock, bufsize)
+                if truncated:
+                    return None, "WPA_CTRL_TRUNCATED"
                 if not data:
                     self.close()
                     last_err = "WPA_EMPTY_REPLY"
@@ -475,28 +488,50 @@ class WpaSignalClient:
 
     def query_signal_poll(self) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
         """Query wpa_supplicant SIGNAL_POLL and enrich with STATUS bssid/wpa_state."""
+        self._last_poll_status_checked = False
+        self._last_poll_wpa_state = None
         raw, err = self._send_command(b"SIGNAL_POLL", bufsize=4096)
         if err is not None or raw is None:
             return None, err
 
         reading, parse_err = parse_signal_poll(raw)
         if reading is None:
+            if parse_err in ("WPA_SIGNAL_POLL_FAIL", "WPA_RSSI_MISSING"):
+                status, status_err = self.query_status()
+                self._last_poll_status_checked = True
+                if status_err is not None:
+                    return None, status_err
+                raw_wpa_state = (status or {}).get("wpa_state")
+                wpa_state = (
+                    raw_wpa_state.strip().upper()
+                    if isinstance(raw_wpa_state, str)
+                    else ""
+                )
+                self._last_poll_wpa_state = wpa_state or None
+                if not wpa_state:
+                    return None, "WPA_STATUS_UNVERIFIED"
+                if wpa_state != "COMPLETED":
+                    return None, "WIFI_DISCONNECTED"
             return None, parse_err
 
-        status, _status_err = self.query_status()
-        if status:
-            raw_wpa_state = status.get("wpa_state")
-            wpa_state = (
-                raw_wpa_state.strip().upper()
-                if isinstance(raw_wpa_state, str)
-                else ""
-            )
-            if wpa_state and wpa_state != "COMPLETED":
-                return None, "WIFI_DISCONNECTED"
-            if "bssid" in status:
-                reading["bssid"] = status["bssid"]
-            if wpa_state:
-                reading["wpa_state"] = wpa_state
+        status, status_err = self.query_status()
+        self._last_poll_status_checked = True
+        if status_err is not None:
+            return None, status_err
+        raw_wpa_state = (status or {}).get("wpa_state")
+        wpa_state = (
+            raw_wpa_state.strip().upper()
+            if isinstance(raw_wpa_state, str)
+            else ""
+        )
+        self._last_poll_wpa_state = wpa_state or None
+        if not wpa_state:
+            return None, "WPA_STATUS_UNVERIFIED"
+        if wpa_state != "COMPLETED":
+            return None, "WIFI_DISCONNECTED"
+        if status and "bssid" in status:
+            reading["bssid"] = status["bssid"]
+        reading["wpa_state"] = wpa_state
         return reading, None
 
     def trigger_scan(self) -> Tuple[bool, Optional[str]]:
@@ -565,7 +600,7 @@ class RssiSampler:
 
         # Trigger active SCAN at most once per scan_interval_s to avoid starving rf_collector.py
         _ok, scan_err = self.wpa_client.trigger_scan()
-        if scan_err in ("WPA_SOCKET_MOUNT_MISSING", "WPA_CTRL_UNRESPONSIVE"):
+        if scan_err in ("WPA_SOCKET_MOUNT_MISSING", "WPA_CTRL_UNRESPONSIVE", "WPA_CTRL_TRUNCATED"):
             self._last_ambient_rows = None
             return None, scan_err
 
@@ -585,6 +620,7 @@ class RssiSampler:
 
     def sample(self) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
         wpa_reason: Optional[str] = None
+        status_wpa_state: str = ""
         if self.wpa_client is not None:
             reading, wpa_reason = self.wpa_client.query_signal_poll()
             if reading is not None:
@@ -594,18 +630,58 @@ class RssiSampler:
                     if isinstance(raw_wpa_state, str)
                     else ""
                 )
-                if wpa_state and wpa_state != "COMPLETED":
+                if not wpa_state:
+                    self._last_ambient_rows = None
+                    return None, "WPA_STATUS_UNVERIFIED"
+                if wpa_state != "COMPLETED":
                     reading = None
                     wpa_reason = "WIFI_DISCONNECTED"
                 else:
-                    if wpa_state:
-                        reading["wpa_state"] = wpa_state
+                    reading["wpa_state"] = wpa_state
                     self._last_ambient_rows = None
                     reading["sensing_mode"] = "associated"
                     has_bssid = bool(reading.get("bssid"))
                     reading["roam_guard_active"] = has_bssid
                     reading["degraded_reason"] = None if has_bssid else "WPA_STATUS_BSSID_MISSING"
                     return reading, None
+
+            if wpa_reason in ("WPA_CTRL_TRUNCATED", "WPA_STATUS_UNVERIFIED"):
+                self._last_ambient_rows = None
+                return None, wpa_reason
+
+            if (
+                isinstance(self.wpa_client, WpaSignalClient)
+                and self.wpa_client._last_poll_status_checked
+                and wpa_reason not in ("WPA_SIGNAL_POLL_FAIL", "WPA_RSSI_MISSING", "WIFI_DISCONNECTED")
+            ):
+                self._last_ambient_rows = None
+                return None, wpa_reason or "WPA_STATUS_UNVERIFIED"
+
+            if wpa_reason in ("WPA_SIGNAL_POLL_FAIL", "WPA_RSSI_MISSING"):
+                if (
+                    isinstance(self.wpa_client, WpaSignalClient)
+                    and self.wpa_client._last_poll_status_checked
+                ):
+                    status_wpa_state = self.wpa_client._last_poll_wpa_state or ""
+                    if status_wpa_state != "COMPLETED":
+                        self._last_ambient_rows = None
+                        return None, "WPA_STATUS_UNVERIFIED"
+                else:
+                    status, status_err = self.wpa_client.query_status()
+                    if status_err is not None:
+                        self._last_ambient_rows = None
+                        return None, status_err
+                    raw_wpa_state = (status or {}).get("wpa_state")
+                    status_wpa_state = (
+                        raw_wpa_state.strip().upper()
+                        if isinstance(raw_wpa_state, str)
+                        else ""
+                    )
+                    if not status_wpa_state:
+                        self._last_ambient_rows = None
+                        return None, "WPA_STATUS_UNVERIFIED"
+                    if status_wpa_state != "COMPLETED":
+                        wpa_reason = "WIFI_DISCONNECTED"
 
         if wpa_reason == "WIFI_DISCONNECTED":
             if self.unassociated_scan_mode:
@@ -635,13 +711,9 @@ class RssiSampler:
             self.unassociated_scan_mode
             and self.wpa_client is not None
             and wpa_reason in ("WPA_SIGNAL_POLL_FAIL", "WPA_RSSI_MISSING")
+            and status_wpa_state != "COMPLETED"
         ):
-            status, status_err = self.wpa_client.query_status()
-            if status_err is not None:
-                self._last_ambient_rows = None
-                return None, status_err
-            if (status or {}).get("wpa_state") != "COMPLETED":
-                return self._sample_unassociated_scan()
+            return self._sample_unassociated_scan()
 
         self._last_ambient_rows = None
         if wpa_reason and proc_reason:

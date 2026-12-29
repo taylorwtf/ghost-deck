@@ -14,6 +14,7 @@ import tempfile
 import threading
 import time
 import unittest
+import unittest.mock
 from pathlib import Path
 
 import pytest
@@ -905,6 +906,181 @@ print("real sample rate: 2048000 current PPM: 1 cumulative PPM: 1", flush=True)
         assert res["returncode"] == 0
         assert res["status"] == "FAIL"
         assert "exited early with code 0" in res["reason"]
+
+    def test_parse_rtl_test_stalled_output_leaves_sample_loss_pct_none(self) -> None:
+        stalled = (
+            "Found 1 device(s):\n"
+            "Using device 0: Generic RTL2832U OEM\n"
+            "Found Rafael Micro R820T tuner\n"
+            "Sampling at 2048000 S/s.\n"
+        )
+        m = parse_rtl_test_output(stalled, requested_sample_rate=2048000, elapsed_sec=60.0)
+        assert m["tuner"] == "Rafael Micro R820T"
+        assert m["sampling_rate_hz"] == 2048000
+        assert m["real_sample_rate_last_hz"] is None
+        assert m["ppm_samples_count"] == 0
+        assert m["ppm_offset"] is None
+        assert m["sample_loss_pct"] is None
+
+        zero_rate = stalled + "real sample rate: 0\n"
+        m_zero = parse_rtl_test_output(zero_rate, requested_sample_rate=2048000, elapsed_sec=60.0)
+        assert m_zero["real_sample_rate_last_hz"] == 0
+        assert m_zero["sample_loss_pct"] is None
+
+    def test_probe_stalled_sigint_ignoring_stub_fails_and_blocks_gate1(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        usbfs = _create_fake_usbfs_rtl(tmp_path, bus=1, dev=2, mode=0o600)
+        sysfs = _create_fake_sysfs_rtl(tmp_path, bus=1, dev=2)
+        stalled_stub = _write_exec_script(
+            tmp_path / "stalled_rtl_test.py",
+            """
+import signal, time
+signal.signal(signal.SIGINT, signal.SIG_IGN)
+print("Found 1 device(s):", flush=True)
+print("Using device 0: Generic RTL2832U OEM", flush=True)
+print("Found Rafael Micro R820T tuner", flush=True)
+print("Sampling at 2048000 S/s.", flush=True)
+while True:
+    time.sleep(0.1)
+""",
+        )
+        monkeypatch.setattr(
+            usb_env_mod.subprocess,
+            "run",
+            lambda *_a, **_kw: subprocess.CompletedProcess(args=["dmesg"], returncode=0, stdout="", stderr=""),
+        )
+        out_dir = tmp_path / "out_stalled"
+        report = run_probe(
+            power_mode="powered-y-cable",
+            duration_sec=0.5,
+            out_dir=out_dir,
+            dev_bus_usb_root=str(usbfs),
+            sys_usb_root=str(sysfs),
+            power_supply_root=str(tmp_path / "no_ps"),
+            rtl_test_bin=str(stalled_stub),
+            use_libusb=False,
+            check_dmesg=True,
+        )
+        rtl = report["checks"]["rtl_test"]
+        assert rtl["status"] == "FAIL"
+        assert rtl["early_exit"] is False
+        assert rtl["teardown_escalated"] is True
+        assert rtl["returncode"] == -int(signal.SIGTERM)
+        assert rtl["metrics"]["sample_loss_pct"] is None
+        assert "SIGTERM" in rtl["reason"]
+        assert "no bulk-transfer telemetry observed" in rtl["reason"]
+        assert report["overall_status"] == "FAIL"
+
+        g1 = evaluate_gate_1(out_dir)
+        assert g1["status"] == "FAIL"
+        assert "rtl_test status=FAIL" in g1["reason"]
+        assert "sample_loss_pct is invalid (None)" in g1["reason"]
+
+    def test_probe_sample_rate_mismatch_and_missing_rate_fail(self, tmp_path: Path) -> None:
+        mismatch_stub = _write_exec_script(
+            tmp_path / "mismatch_rate_rtl_test.py",
+            """
+import signal, time
+running = True
+def stop(*_):
+    global running
+    running = False
+signal.signal(signal.SIGINT, stop)
+print("Found 1 device(s):", flush=True)
+print("Using device 0: Generic RTL2832U OEM", flush=True)
+print("Found Rafael Micro R820T tuner", flush=True)
+print("Sampling at 1024000 S/s.", flush=True)
+while running:
+    time.sleep(0.02)
+print("real sample rate: 1024000 current PPM: 1 cumulative PPM: 1", flush=True)
+""",
+        )
+        res_mismatch = run_rtl_test_probe(
+            duration_sec=0.5,
+            sample_rate=2048000,
+            rtl_test_bin=str(mismatch_stub),
+        )
+        assert res_mismatch["status"] == "FAIL"
+        assert "sampling rate mismatch: observed 1024000 S/s (requested 2048000 S/s)" in res_mismatch["reason"]
+
+        no_rate_stub = _write_exec_script(
+            tmp_path / "no_rate_rtl_test.py",
+            """
+import signal, time
+running = True
+def stop(*_):
+    global running
+    running = False
+signal.signal(signal.SIGINT, stop)
+print("Found 1 device(s):", flush=True)
+print("Using device 0: Generic RTL2832U OEM", flush=True)
+print("Found Rafael Micro R820T tuner", flush=True)
+while running:
+    time.sleep(0.02)
+print("real sample rate: 2048000 current PPM: 1 cumulative PPM: 1", flush=True)
+""",
+        )
+        res_no_rate = run_rtl_test_probe(
+            duration_sec=0.5,
+            sample_rate=2048000,
+            rtl_test_bin=str(no_rate_stub),
+        )
+        assert res_no_rate["status"] == "FAIL"
+        assert "sampling rate not confirmed" in res_no_rate["reason"]
+
+    def test_probe_unexpected_returncode_fails_and_sigint_exit_passes(self, tmp_path: Path) -> None:
+        sigint_default_stub = _write_exec_script(
+            tmp_path / "sigint_default_rtl_test.py",
+            """
+import signal, time
+signal.signal(signal.SIGINT, signal.SIG_DFL)
+print("Found 1 device(s):", flush=True)
+print("Using device 0: Generic RTL2832U OEM", flush=True)
+print("Found Rafael Micro R820T tuner", flush=True)
+print("Sampling at 2048000 S/s.", flush=True)
+print("real sample rate: 2048004 current PPM: 2 cumulative PPM: 2", flush=True)
+while True:
+    time.sleep(0.05)
+""",
+        )
+        res_sigint = run_rtl_test_probe(
+            duration_sec=0.5,
+            sample_rate=2048000,
+            rtl_test_bin=str(sigint_default_stub),
+        )
+        assert res_sigint["status"] == "PASS"
+        assert res_sigint["teardown_escalated"] is False
+        assert res_sigint["returncode"] == -int(signal.SIGINT)
+
+        bad_rc_stub = _write_exec_script(
+            tmp_path / "bad_rc_rtl_test.py",
+            """
+import signal, sys, time
+running = True
+def stop(*_):
+    global running
+    running = False
+signal.signal(signal.SIGINT, stop)
+print("Found 1 device(s):", flush=True)
+print("Using device 0: Generic RTL2832U OEM", flush=True)
+print("Found Rafael Micro R820T tuner", flush=True)
+print("Sampling at 2048000 S/s.", flush=True)
+while running:
+    time.sleep(0.02)
+print("real sample rate: 2048000 current PPM: 1 cumulative PPM: 1", flush=True)
+sys.exit(1)
+""",
+        )
+        res_bad_rc = run_rtl_test_probe(
+            duration_sec=0.5,
+            sample_rate=2048000,
+            rtl_test_bin=str(bad_rc_stub),
+        )
+        assert res_bad_rc["status"] == "FAIL"
+        assert res_bad_rc["teardown_escalated"] is False
+        assert res_bad_rc["returncode"] == 1
+        assert "unexpected code 1" in res_bad_rc["reason"]
 
 
 class TestCapture:
@@ -2624,10 +2800,11 @@ class TestIsolationAndDirectCli:
 
     def test_direct_script_execution_chroot_style(self, tmp_path: Path) -> None:
         out_dir = tmp_path / "cli_out"
-        for script_args in (
-            [str(LAB_DIR / "probe.py"), "--out-dir", str(out_dir)],
-            [str(LAB_DIR / "capture.py"), "--mode", "ism433", "--once", "--out-dir", str(out_dir)],
-            [str(LAB_DIR / "capture.py"), "--mode", "adsb1090", "--once", "--out-dir", str(out_dir)],
+        probe_expected_rc = 0 if inspect_dev_bus_usb("/dev/bus/usb")["accessible"] else 1
+        for script_args, expected_rc in (
+            ([str(LAB_DIR / "probe.py"), "--out-dir", str(out_dir)], probe_expected_rc),
+            ([str(LAB_DIR / "capture.py"), "--mode", "ism433", "--once", "--out-dir", str(out_dir)], 0),
+            ([str(LAB_DIR / "capture.py"), "--mode", "adsb1090", "--once", "--out-dir", str(out_dir)], 0),
         ):
             proc = subprocess.run(
                 [sys.executable, *script_args],
@@ -2636,7 +2813,12 @@ class TestIsolationAndDirectCli:
                 timeout=15,
                 check=False,
             )
-            assert proc.returncode == 0, f"{script_args} failed: {proc.stderr}"
+            assert proc.returncode == expected_rc, (
+                f"{script_args} returned {proc.returncode} (expected {expected_rc}): "
+                f"stdout={proc.stdout!r} stderr={proc.stderr!r}"
+            )
+            if script_args[0].endswith("probe.py") and expected_rc == 1:
+                assert "overall=FAIL" in proc.stdout
 
         # gates.py returns exit code 1 while graduation gates are not yet passed
         proc_gates = subprocess.run(
@@ -2837,3 +3019,406 @@ class TestSoakPidTransitionAndDaemonPresenceRegression(unittest.TestCase):
             self.assertEqual(report_missing["dead_processes"], [])
             self.assertEqual(report_missing["absent_processes"], ["lte_watch.py"])
             self.assertEqual(evaluate_gate_3(out_missing)["status"], "FAIL")
+
+    def test_late_starting_daemon_fails_soak_and_gate3(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out_late_start"
+            seq = iter([
+                self._make_sample({"deck_server.py": [], "rf_collector.py": [101], "lte_watch.py": [102]}, 0),
+                self._make_sample({"deck_server.py": [], "rf_collector.py": [101], "lte_watch.py": [102]}, 1),
+                self._make_sample({"deck_server.py": [300], "rf_collector.py": [101], "lte_watch.py": [102]}, 2),
+            ])
+            report = run_soak(
+                samples_count=3,
+                interval_sec=600.0,
+                out_dir=out_dir,
+                sample_fn=lambda: next(seq),
+                oom_fn=lambda: {"accessible": True, "oom_events": []},
+                sleep_fn=lambda _s: None,
+            )
+            self.assertEqual(report["status"], "FAIL")
+            self.assertEqual(report["late_started_processes"], ["deck_server.py"])
+            self.assertEqual(report["dead_processes"], [])
+            self.assertEqual(report["absent_processes"], [])
+            self.assertIn("deck_server.py", report["reason"])
+
+            persisted = json.loads((out_dir / "latest_soak.json").read_text(encoding="utf-8"))
+            self.assertEqual(persisted["late_started_processes"], ["deck_server.py"])
+            self.assertEqual(persisted["absent_processes"], [])
+
+            g3 = evaluate_gate_3(out_dir)
+            self.assertEqual(g3["status"], "FAIL")
+
+    def test_transient_forked_child_passes_and_simultaneous_parent_replacement_counts_one_restart(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_child = Path(tmp) / "out_transient_child"
+            seq_child = iter([
+                self._make_sample({"deck_server.py": [10], "rf_collector.py": [20], "lte_watch.py": [30]}, 0),
+                self._make_sample({"deck_server.py": [10], "rf_collector.py": [20, 21], "lte_watch.py": [30]}, 1),
+                self._make_sample({"deck_server.py": [10], "rf_collector.py": [20], "lte_watch.py": [30]}, 2),
+            ])
+            report_child = run_soak(
+                samples_count=3,
+                interval_sec=600.0,
+                out_dir=out_child,
+                sample_fn=lambda: next(seq_child),
+                oom_fn=lambda: {"accessible": True, "oom_events": []},
+                sleep_fn=lambda _s: None,
+            )
+            self.assertEqual(report_child["status"], "PASS")
+            self.assertEqual(
+                report_child["production_restarts"],
+                {"deck_server.py": 0, "rf_collector.py": 0, "lte_watch.py": 0},
+            )
+            self.assertEqual(report_child["restarted_processes"], [])
+            self.assertEqual(report_child["dead_processes"], [])
+            self.assertEqual(report_child["absent_processes"], [])
+            self.assertEqual(report_child["late_started_processes"], [])
+            self.assertEqual(evaluate_gate_3(out_child)["status"], "PASS")
+
+            out_both = Path(tmp) / "out_child_and_parent_replace"
+            seq_both = iter([
+                self._make_sample({"deck_server.py": [10], "rf_collector.py": [20], "lte_watch.py": [30]}, 0),
+                self._make_sample({"deck_server.py": [10], "rf_collector.py": [20, 21], "lte_watch.py": [30]}, 1),
+                self._make_sample({"deck_server.py": [10], "rf_collector.py": [25], "lte_watch.py": [30]}, 2),
+            ])
+            report_both = run_soak(
+                samples_count=3,
+                interval_sec=600.0,
+                out_dir=out_both,
+                sample_fn=lambda: next(seq_both),
+                oom_fn=lambda: {"accessible": True, "oom_events": []},
+                sleep_fn=lambda _s: None,
+            )
+            self.assertEqual(report_both["status"], "FAIL")
+            self.assertEqual(
+                report_both["production_restarts"],
+                {"deck_server.py": 0, "rf_collector.py": 1, "lte_watch.py": 0},
+            )
+            self.assertEqual(report_both["restarted_processes"], ["rf_collector.py"])
+            self.assertEqual(report_both["dead_processes"], [])
+            self.assertEqual(evaluate_gate_3(out_both)["status"], "FAIL")
+
+    def test_sample_pipeline_rss_matches_183_char_wrapper_cmdline_and_partial_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_proc = Path(tmp) / "proc"
+            fake_proc.mkdir()
+            (fake_proc / "meminfo").write_text("MemAvailable: 2048000 kB\n", encoding="utf-8")
+
+            # Construct an exact 183-character wrapper command line where deck_server.py starts after index 120.
+            wrapper_args = [
+                "/usr/bin/env",
+                "PYTHONPATH=/data/local/ubuntu/opt/ghost-deck:/data/local/ubuntu/usr/local/lib/python3/dist-packages",
+                "/usr/bin/python3",
+                "-u",
+                "/data/local/ghost-deck/deck/deck_server.py",
+            ]
+            wrapper_cmdline = " ".join(wrapper_args)
+            wrapper_cmdline = wrapper_cmdline.replace(
+                "/data/local/ghost-deck/",
+                "/data/local/ghost-deck/" + "x" * (183 - len(wrapper_cmdline)),
+            )
+            self.assertEqual(len(wrapper_cmdline), 183)
+            self.assertNotIn("deck_server.py", wrapper_cmdline[:120])
+
+            proc_specs = [
+                (4010, wrapper_cmdline.replace(" ", "\0") + "\0", 40960),
+                (4011, "python3\0/opt/ghost-deck/deck/rf_collector.py\0", 20480),
+                (4012, "python3\0/opt/ghost-deck/deck/lte_watch.py\0", 10240),
+                (4013, "python3\0/opt/ghost-deck/deck/lab/rtl_sdr/capture.py\0", 15360),
+            ]
+            for pid, raw_cl, rss_kb in proc_specs:
+                pdir = fake_proc / str(pid)
+                pdir.mkdir()
+                (pdir / "cmdline").write_text(raw_cl, encoding="utf-8")
+                (pdir / "status").write_text(f"Name:\tpython3\nVmRSS:\t{rss_kb} kB\n", encoding="utf-8")
+
+            sample = usb_env_mod.sample_pipeline_rss(proc_root=fake_proc)
+            self.assertEqual(
+                sample["tracked_pids"],
+                {
+                    "deck_server.py": [4010],
+                    "rf_collector.py": [4011],
+                    "lte_watch.py": [4012],
+                },
+            )
+            proc_by_pid = {entry["pid"]: entry for entry in sample["processes"]}
+            self.assertEqual(len(proc_by_pid[4010]["cmdline"]), 120)
+            self.assertNotIn("deck_server.py", proc_by_pid[4010]["cmdline"])
+
+            extracted = soak_mod._extract_sample_tracked_pids(
+                sample,
+                ("deck_server.py", "rf_collector.py", "lte_watch.py"),
+            )
+            self.assertEqual(
+                extracted,
+                {
+                    "deck_server.py": {4010},
+                    "rf_collector.py": {4011},
+                    "lte_watch.py": {4012},
+                },
+            )
+
+            partial_sample = {
+                "tracked_pids": {"deck_server.py": [4010], "rf_collector.py": []},
+                "processes": [
+                    {"pid": 4011, "cmdline": "python3 /opt/ghost-deck/deck/rf_collector.py"},
+                    {"pid": 4012, "cmdline": "python3 /opt/ghost-deck/deck/lte_watch.py"},
+                ],
+            }
+            extracted_partial = soak_mod._extract_sample_tracked_pids(
+                partial_sample,
+                ("deck_server.py", "rf_collector.py", "lte_watch.py"),
+            )
+            self.assertEqual(
+                extracted_partial,
+                {
+                    "deck_server.py": {4010},
+                    "rf_collector.py": set(),
+                    "lte_watch.py": {4012},
+                },
+            )
+
+
+class TestDevBusUsbFailClosed(unittest.TestCase):
+    """Fail-closed regressions for missing, non-directory, or unreadable /dev/bus/usb."""
+
+    def test_inspect_dev_bus_usb_marks_inaccessible_on_iterdir_oserror(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            usbfs = Path(td) / "dev_bus_usb"
+            usbfs.mkdir()
+            with unittest.mock.patch.object(
+                Path, "iterdir", side_effect=PermissionError("permission denied")
+            ):
+                res = inspect_dev_bus_usb(str(usbfs))
+            self.assertTrue(res["exists"])
+            self.assertTrue(res["is_dir"])
+            self.assertFalse(res["accessible"])
+            self.assertTrue(any("failed to list" in err for err in res["errors"]))
+
+    def test_missing_dev_bus_usb_fails_closed_across_probe_main_gate1_and_capture(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            missing_usbfs = root / "missing_dev_bus_usb"
+            no_sys = root / "no_sys"
+            no_ps = root / "no_ps"
+
+            # Also test with visible /sys/bus/usb/devices containing a non-RTL hub:
+            # missing /dev/bus/usb must still fail closed.
+            sys_other = root / "sys_other"
+            hub = sys_other / "1-0"
+            hub.mkdir(parents=True)
+            (hub / "idVendor").write_text("1d6b\n", encoding="utf-8")
+            (hub / "idProduct").write_text("0002\n", encoding="utf-8")
+
+            for label, sys_root in (("no_sys", no_sys), ("with_sys", sys_other)):
+                out_dir = root / f"out_{label}"
+                report = run_probe(
+                    power_mode="direct-otg",
+                    duration_sec=0.5,
+                    out_dir=out_dir,
+                    dev_bus_usb_root=str(missing_usbfs),
+                    sys_usb_root=str(sys_root),
+                    power_supply_root=str(no_ps),
+                    use_libusb=False,
+                    check_dmesg=False,
+                )
+                self.assertEqual(report["overall_status"], "FAIL", label)
+                self.assertEqual(report["overall_reason"], "/dev/bus/usb missing in chroot", label)
+                self.assertEqual(report["checks"]["dev_bus_usb_permissions"]["status"], "FAIL", label)
+                self.assertEqual(report["checks"]["otg_vbus"]["status"], "UNVERIFIED", label)
+                self.assertEqual(report["checks"]["rtl_test"]["status"], "FAIL", label)
+
+                with unittest.mock.patch.object(probe_mod, "run_probe", return_value=report):
+                    rc = probe_mod.main(["--out-dir", str(out_dir)])
+                self.assertEqual(rc, 1, label)
+
+                g1 = evaluate_gate_1(out_dir)
+                self.assertEqual(g1["status"], "FAIL", label)
+
+                runner = RtlCaptureRunner(
+                    mode="ism433",
+                    out_dir=root / f"cap_{label}",
+                    dev_bus_usb_root=str(missing_usbfs),
+                    sys_usb_root=str(sys_root),
+                    use_libusb=False,
+                )
+                ok, reason, devices, binary = runner._preflight()
+                self.assertFalse(ok, label)
+                self.assertEqual(reason, "USB_FS_MISSING:/dev/bus/usb", label)
+                self.assertEqual(devices, [], label)
+                self.assertIsNone(binary, label)
+
+                res = runner.run(once=True)
+                self.assertEqual(res["state"], STATE_STANDBY, label)
+                self.assertEqual(res["reason"], "USB_FS_MISSING:/dev/bus/usb", label)
+
+    def test_non_directory_dev_bus_usb_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            not_a_dir = root / "dev_bus_usb_file"
+            not_a_dir.write_text("not a dir\n", encoding="utf-8")
+            out_dir = root / "out"
+
+            report = run_probe(
+                power_mode="direct-otg",
+                duration_sec=0.5,
+                out_dir=out_dir,
+                dev_bus_usb_root=str(not_a_dir),
+                sys_usb_root=str(root / "no_sys"),
+                power_supply_root=str(root / "no_ps"),
+                use_libusb=False,
+                check_dmesg=False,
+            )
+            self.assertEqual(report["overall_status"], "FAIL")
+            self.assertEqual(report["checks"]["dev_bus_usb_permissions"]["status"], "FAIL")
+            self.assertEqual(report["checks"]["otg_vbus"]["status"], "UNVERIFIED")
+            self.assertEqual(report["checks"]["rtl_test"]["status"], "FAIL")
+
+            g1 = evaluate_gate_1(out_dir)
+            self.assertEqual(g1["status"], "FAIL")
+
+            runner = RtlCaptureRunner(
+                mode="ism433",
+                out_dir=root / "cap",
+                dev_bus_usb_root=str(not_a_dir),
+                sys_usb_root=str(root / "no_sys"),
+                use_libusb=False,
+            )
+            ok, reason, devices, binary = runner._preflight()
+            self.assertFalse(ok)
+            self.assertEqual(reason, "USB_FS_MISSING:/dev/bus/usb")
+            self.assertEqual(devices, [])
+            self.assertIsNone(binary)
+
+    def test_chmod_000_dev_bus_usb_fails_closed_across_probe_main_gate1_and_capture(self) -> None:
+        if os.geteuid() == 0:
+            self.skipTest("root can read chmod 000 directories")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            unreadable_usbfs = root / "dev_bus_usb"
+            unreadable_usbfs.mkdir()
+            os.chmod(unreadable_usbfs, 0o000)
+            try:
+                out_dir = root / "out"
+                report = run_probe(
+                    power_mode="direct-otg",
+                    duration_sec=0.5,
+                    out_dir=out_dir,
+                    dev_bus_usb_root=str(unreadable_usbfs),
+                    sys_usb_root=str(root / "no_sys"),
+                    power_supply_root=str(root / "no_ps"),
+                    use_libusb=False,
+                    check_dmesg=False,
+                )
+                self.assertEqual(report["overall_status"], "FAIL")
+                self.assertEqual(report["overall_reason"], "/dev/bus/usb directory not accessible")
+                self.assertEqual(report["checks"]["dev_bus_usb_permissions"]["status"], "FAIL")
+                self.assertEqual(report["checks"]["otg_vbus"]["status"], "UNVERIFIED")
+                self.assertEqual(report["checks"]["rtl_test"]["status"], "FAIL")
+
+                with unittest.mock.patch.object(probe_mod, "run_probe", return_value=report):
+                    rc = probe_mod.main(["--out-dir", str(out_dir)])
+                self.assertEqual(rc, 1)
+
+                g1 = evaluate_gate_1(out_dir)
+                self.assertEqual(g1["status"], "FAIL")
+
+                runner = RtlCaptureRunner(
+                    mode="ism433",
+                    out_dir=root / "cap",
+                    dev_bus_usb_root=str(unreadable_usbfs),
+                    sys_usb_root=str(root / "no_sys"),
+                    use_libusb=False,
+                )
+                ok, reason, devices, binary = runner._preflight()
+                self.assertFalse(ok)
+                self.assertEqual(reason, "USB_PERMISSION_DENIED:/dev/bus/usb")
+                self.assertEqual(devices, [])
+                self.assertIsNone(binary)
+            finally:
+                os.chmod(unreadable_usbfs, 0o700)
+
+    def test_gate1_standby_checks_dev_bus_usb_permissions_and_preserves_minimal_fixture(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td)
+
+            # STANDBY report with failed dev_bus_usb_permissions must fail closed
+            (out_dir / "latest_probe.json").write_text(
+                json.dumps(
+                    {
+                        "overall_status": "STANDBY",
+                        "checks": {
+                            "dev_bus_usb_permissions": {
+                                "status": "FAIL",
+                                "reason": "/dev/bus/usb missing in chroot",
+                            },
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            g1_fail = evaluate_gate_1(out_dir)
+            self.assertEqual(g1_fail["status"], "FAIL")
+            self.assertIn("/dev/bus/usb permissions: FAIL", g1_fail["reason"])
+
+            # Minimal STANDBY fixture omitting checks must remain PENDING
+            (out_dir / "latest_probe.json").write_text(
+                json.dumps({"overall_status": "STANDBY"}),
+                encoding="utf-8",
+            )
+            g1_minimal = evaluate_gate_1(out_dir)
+            self.assertEqual(g1_minimal["status"], "PENDING")
+
+    def test_accessible_empty_dev_bus_usb_preserves_standby_pending_and_no_dongle(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            empty_usbfs = root / "empty_usbfs"
+            empty_usbfs.mkdir()
+            out_dir = root / "out"
+
+            report = run_probe(
+                power_mode="direct-otg",
+                duration_sec=0.5,
+                out_dir=out_dir,
+                dev_bus_usb_root=str(empty_usbfs),
+                sys_usb_root=str(root / "no_sys"),
+                power_supply_root=str(root / "no_ps"),
+                use_libusb=False,
+                check_dmesg=False,
+            )
+            self.assertEqual(report["overall_status"], STATE_STANDBY)
+            self.assertEqual(report["checks"]["dev_bus_usb_permissions"]["status"], "PASS")
+
+            with unittest.mock.patch.object(probe_mod, "run_probe", return_value=report):
+                rc = probe_mod.main(["--out-dir", str(out_dir)])
+            self.assertEqual(rc, 0)
+
+            g1 = evaluate_gate_1(out_dir)
+            self.assertEqual(g1["status"], "PENDING")
+
+            runner = RtlCaptureRunner(
+                mode="ism433",
+                out_dir=root / "cap",
+                dev_bus_usb_root=str(empty_usbfs),
+                sys_usb_root=str(root / "no_sys"),
+                use_libusb=False,
+            )
+            ok, reason, devices, binary = runner._preflight()
+            self.assertFalse(ok)
+            self.assertEqual(reason, "NO_DONGLE_ATTACHED")
+            self.assertEqual(devices, [])
+            self.assertIsNone(binary)
+
+            # Injected discover_fn returning empty env_checks must also remain NO_DONGLE_ATTACHED
+            injected_runner = RtlCaptureRunner(
+                mode="ism433",
+                out_dir=root / "cap_injected",
+                discover_fn=lambda: ([], {}),
+            )
+            ok_inj, reason_inj, devices_inj, binary_inj = injected_runner._preflight()
+            self.assertFalse(ok_inj)
+            self.assertEqual(reason_inj, "NO_DONGLE_ATTACHED")
+            self.assertEqual(devices_inj, [])
+            self.assertIsNone(binary_inj)
+

@@ -130,12 +130,14 @@ class _FakePacketSource:
         *,
         on_open: callable | None = None,
         on_recv: callable | None = None,
+        on_close: callable | None = None,
         raise_on_open: Exception | None = None,
     ) -> None:
         self._packets = list(packets)
         self._idx = 0
         self._on_open = on_open
         self._on_recv = on_recv
+        self._on_close = on_close
         self._raise_on_open = raise_on_open
         self.opened = False
         self.closed = False
@@ -159,6 +161,8 @@ class _FakePacketSource:
 
     def close(self) -> None:
         self.closed = True
+        if self._on_close is not None:
+            self._on_close()
 
 
 class TestRadiotapAndDot11Parser(unittest.TestCase):
@@ -310,6 +314,374 @@ class TestRadiotapAndDot11Parser(unittest.TestCase):
             {"known": 0x0044, "bandwidth": "80", "short_gi": True, "nss": 2, "mcs": 9},
         )
         self.assertEqual(frame.bssid, "12:34:56:78:9a:bc")
+
+    def test_extended_present_words_parse_signal_and_noise_from_word1(self) -> None:
+        # word0 carries Channel and bit 29 (Radiotap NS reset);
+        # word1 carries dBm signal (-52), dBm noise (-95), antenna (1)
+        word0 = (1 << 31) | (1 << 29) | (1 << 3)
+        word1 = (1 << 5) | (1 << 6) | (1 << 11)
+        fields = struct.pack("<HHbbB", 5180, 0x0140, -52, -95, 1)
+        rt = _build_radiotap(present_words=[word0, word1], fields=fields)
+        fc = (0 << 2) | (8 << 4)
+        dot11 = (
+            struct.pack("<HH", fc, 0)
+            + _mac_bytes("ff:ff:ff:ff:ff:ff")
+            + _mac_bytes("10:20:30:40:50:60")
+            + _mac_bytes("aa:bb:cc:dd:ee:11")
+        )
+        pkt = rt + dot11
+
+        hdr = wmp.parse_radiotap_header(pkt)
+        self.assertIsNotNone(hdr)
+        assert hdr is not None
+        self.assertEqual(hdr.present_mask, word0)
+        self.assertEqual(hdr.freq_mhz, 5180)
+        self.assertEqual(hdr.signal_dbm, -52)
+        self.assertEqual(hdr.noise_dbm, -95)
+        self.assertEqual(hdr.antenna, 1)
+
+        frame = wmp.parse_radiotap_frame(pkt, ts=10.0)
+        self.assertIsNotNone(frame)
+        assert frame is not None
+        self.assertEqual(frame.signal_dbm, -52)
+        self.assertEqual(frame.noise_dbm, -95)
+        self.assertEqual(frame.snr_db, 43)
+        self.assertEqual(frame.bssid, "aa:bb:cc:dd:ee:11")
+
+        agg = wmp.RssiBinAggregator(bin_ms=100)
+        self.assertIsNone(agg.add_frame(frame))
+        flushed = agg.flush()
+        assert flushed is not None
+        self.assertEqual(flushed["bssids"]["aa:bb:cc:dd:ee:11"]["rssi_mean_dbm"], -52.0)
+        self.assertEqual(flushed["bssids"]["aa:bb:cc:dd:ee:11"]["noise_mean_dbm"], -95.0)
+
+    def test_extended_present_repeated_antenna_fields_preserve_first_valid_and_or_flags(self) -> None:
+        fc = (0 << 2) | (8 << 4)
+        dot11 = (
+            struct.pack("<HH", fc, 0)
+            + _mac_bytes("ff:ff:ff:ff:ff:ff")
+            + _mac_bytes("aa:bb:cc:dd:ee:22")
+            + _mac_bytes("aa:bb:cc:dd:ee:22")
+        )
+
+        # Both words have valid signal/noise/antenna and flags (bit 29 resets to standard NS):
+        # keep first scalar, bitwise-OR flags.
+        word0 = (1 << 31) | (1 << 29) | (1 << 1) | (1 << 5) | (1 << 6) | (1 << 11)
+        word1 = (1 << 1) | (1 << 5) | (1 << 6) | (1 << 11)
+        fields = struct.pack("<BbbBBbbB", 0x10, -48, -91, 0, 0x02, -62, -96, 1)
+        pkt = _build_radiotap(present_words=[word0, word1], fields=fields) + dot11
+        frame = wmp.parse_radiotap_frame(pkt, ts=20.0)
+        self.assertIsNotNone(frame)
+        assert frame is not None
+        self.assertEqual(frame.flags, 0x12)
+        self.assertEqual(frame.signal_dbm, -48)
+        self.assertEqual(frame.noise_dbm, -91)
+        self.assertEqual(frame.antenna, 0)
+
+        # Sentinel signal (0) in word0 falls back to first valid signal (-53) in word1,
+        # and BADFCS in word0 is never cleared by flags=0x00 in word1.
+        fields_sentinel = struct.pack(
+            "<BbbBBbbB",
+            wmp.RADIOTAP_FLAG_BADFCS,
+            0,
+            -128,
+            0,
+            0x00,
+            -53,
+            -94,
+            1,
+        )
+        pkt_sentinel = _build_radiotap(present_words=[word0, word1], fields=fields_sentinel) + dot11
+        hdr = wmp.parse_radiotap_header(pkt_sentinel)
+        self.assertIsNotNone(hdr)
+        assert hdr is not None
+        self.assertEqual(hdr.flags, wmp.RADIOTAP_FLAG_BADFCS)
+        self.assertEqual(hdr.signal_dbm, -53)
+        self.assertEqual(hdr.noise_dbm, -94)
+        self.assertEqual(hdr.antenna, 0)
+        self.assertIsNone(wmp.parse_radiotap_frame(pkt_sentinel, ts=20.0))
+
+    def test_extended_present_bit_33_does_not_alias_badfcs_flags(self) -> None:
+        # word0 sets bit 31 (ext) WITHOUT bit 29 (Radiotap NS), plus Channel (bit 3) and signal (bit 5).
+        # word1 sets bit 1 -> extended field bit 33 (not standard bit 1 Flags).
+        # Payload byte 0x40 (RADIOTAP_FLAG_BADFCS) must NOT be interpreted as Flags or drop the frame.
+        word0 = (1 << 31) | (1 << 3) | (1 << 5)
+        word1 = 1 << 1
+        fields = struct.pack("<HHbB", 5180, 0x0140, -54, wmp.RADIOTAP_FLAG_BADFCS)
+        rt = _build_radiotap(present_words=[word0, word1], fields=fields)
+        fc = (0 << 2) | (8 << 4)
+        dot11 = (
+            struct.pack("<HH", fc, 0)
+            + _mac_bytes("ff:ff:ff:ff:ff:ff")
+            + _mac_bytes("aa:bb:cc:dd:ee:55")
+            + _mac_bytes("aa:bb:cc:dd:ee:55")
+        )
+        pkt = rt + dot11
+
+        hdr = wmp.parse_radiotap_header(pkt)
+        self.assertIsNotNone(hdr)
+        assert hdr is not None
+        self.assertEqual(hdr.header_len, len(rt))
+        self.assertEqual(hdr.freq_mhz, 5180)
+        self.assertEqual(hdr.signal_dbm, -54)
+        self.assertIsNone(hdr.flags)
+
+        frame = wmp.parse_radiotap_frame(pkt, ts=50.0)
+        self.assertIsNotNone(frame)
+        assert frame is not None
+        self.assertIsNone(frame.flags)
+        self.assertEqual(frame.freq_mhz, 5180)
+        self.assertEqual(frame.signal_dbm, -54)
+        self.assertEqual(frame.bssid, "aa:bb:cc:dd:ee:55")
+
+    def test_extended_present_bit_37_does_not_fabricate_signal_dbm(self) -> None:
+        # word0 sets bit 31 (ext) WITHOUT bit 29 (Radiotap NS), plus Channel (bit 3) only.
+        # word1 sets bit 5 -> extended field bit 37 (not standard bit 5 dBm Antenna Signal).
+        # Payload byte -42 must NOT fabricate signal_dbm or enter RssiBinAggregator.
+        word0 = (1 << 31) | (1 << 3)
+        word1 = 1 << 5
+        fields = struct.pack("<HHb", 2437, 0x00A0, -42)
+        rt = _build_radiotap(present_words=[word0, word1], fields=fields)
+        fc = (0 << 2) | (8 << 4)
+        dot11 = (
+            struct.pack("<HH", fc, 0)
+            + _mac_bytes("ff:ff:ff:ff:ff:ff")
+            + _mac_bytes("aa:bb:cc:dd:ee:66")
+            + _mac_bytes("aa:bb:cc:dd:ee:66")
+        )
+        pkt = rt + dot11
+
+        hdr = wmp.parse_radiotap_header(pkt)
+        self.assertIsNotNone(hdr)
+        assert hdr is not None
+        self.assertEqual(hdr.header_len, len(rt))
+        self.assertEqual(hdr.freq_mhz, 2437)
+        self.assertIsNone(hdr.signal_dbm)
+
+        frame = wmp.parse_radiotap_frame(pkt, ts=60.0)
+        self.assertIsNotNone(frame)
+        assert frame is not None
+        self.assertIsNone(frame.signal_dbm)
+        self.assertEqual(frame.bssid, "aa:bb:cc:dd:ee:66")
+
+        agg = wmp.RssiBinAggregator(bin_ms=100)
+        self.assertIsNone(agg.add_frame(frame))
+        flushed = agg.flush()
+        assert flushed is not None
+        self.assertEqual(flushed["bssids"]["aa:bb:cc:dd:ee:66"]["count"], 1)
+        self.assertIsNone(flushed["bssids"]["aa:bb:cc:dd:ee:66"]["rssi_mean_dbm"])
+
+    def test_extended_present_bit_32_does_not_overrun_as_tsft(self) -> None:
+        # word0 sets bit 31 (ext) WITHOUT bit 29 (Radiotap NS), plus Channel (bit 3) and signal (bit 5).
+        # word1 sets bit 0 -> extended field bit 32 (not standard bit 0 8-byte TSFT).
+        # Only 2 bytes follow word0 fields; aliasing onto TSFT would fail with an 8-byte overrun (None).
+        word0 = (1 << 31) | (1 << 3) | (1 << 5)
+        word1 = 1 << 0
+        fields = struct.pack("<HHbH", 5200, 0x0140, -61, 0x1234)
+        rt = _build_radiotap(present_words=[word0, word1], fields=fields)
+        fc = (0 << 2) | (8 << 4)
+        dot11 = (
+            struct.pack("<HH", fc, 0)
+            + _mac_bytes("ff:ff:ff:ff:ff:ff")
+            + _mac_bytes("aa:bb:cc:dd:ee:77")
+            + _mac_bytes("aa:bb:cc:dd:ee:77")
+        )
+        pkt = rt + dot11
+
+        hdr = wmp.parse_radiotap_header(pkt)
+        self.assertIsNotNone(hdr)
+        assert hdr is not None
+        self.assertEqual(hdr.header_len, len(rt))
+        self.assertIsNone(hdr.tsft_us)
+        self.assertEqual(hdr.freq_mhz, 5200)
+        self.assertEqual(hdr.signal_dbm, -61)
+
+        frame = wmp.parse_radiotap_frame(pkt, ts=70.0)
+        self.assertIsNotNone(frame)
+        assert frame is not None
+        self.assertIsNone(frame.tsft_us)
+        self.assertEqual(frame.freq_mhz, 5200)
+        self.assertEqual(frame.signal_dbm, -61)
+        self.assertEqual(frame.bssid, "aa:bb:cc:dd:ee:77")
+
+    def test_empty_extended_continuation_word_then_radiotap_ns_reset(self) -> None:
+        # word0: Channel (bit 3) + ext (bit 31), no bit 29 -> ns_word_index advances to 1.
+        # word1: empty continuation word (bits 0..28 all 0) + bit 29 (Radiotap NS reset) + bit 31 (ext).
+        #   Must NOT trigger stop_parsing; bit 29 resets ns_word_index back to 0 for word2.
+        # word2: standard dBm signal (bit 5 = -49) + dBm noise (bit 6 = -92).
+        word0 = (1 << 31) | (1 << 3)
+        word1 = (1 << 31) | (1 << 29)
+        word2 = (1 << 5) | (1 << 6)
+        fields = struct.pack("<HHbb", 5240, 0x0140, -49, -92)
+        rt = _build_radiotap(present_words=[word0, word1, word2], fields=fields)
+        fc = (0 << 2) | (8 << 4)
+        dot11 = (
+            struct.pack("<HH", fc, 0)
+            + _mac_bytes("ff:ff:ff:ff:ff:ff")
+            + _mac_bytes("aa:bb:cc:dd:ee:88")
+            + _mac_bytes("aa:bb:cc:dd:ee:88")
+        )
+        pkt = rt + dot11
+
+        hdr = wmp.parse_radiotap_header(pkt)
+        self.assertIsNotNone(hdr)
+        assert hdr is not None
+        self.assertEqual(hdr.header_len, len(rt))
+        self.assertEqual(hdr.freq_mhz, 5240)
+        self.assertEqual(hdr.signal_dbm, -49)
+        self.assertEqual(hdr.noise_dbm, -92)
+
+        frame = wmp.parse_radiotap_frame(pkt, ts=80.0)
+        self.assertIsNotNone(frame)
+        assert frame is not None
+        self.assertEqual(frame.freq_mhz, 5240)
+        self.assertEqual(frame.signal_dbm, -49)
+        self.assertEqual(frame.noise_dbm, -92)
+        self.assertEqual(frame.snr_db, 43)
+        self.assertEqual(frame.bssid, "aa:bb:cc:dd:ee:88")
+
+    def test_vendor_to_radiotap_namespace_transition_and_badfcs_rejection(self) -> None:
+        fc = (0 << 2) | (8 << 4)
+        dot11 = (
+            struct.pack("<HH", fc, 0)
+            + _mac_bytes("ff:ff:ff:ff:ff:ff")
+            + _mac_bytes("aa:bb:cc:dd:ee:33")
+            + _mac_bytes("aa:bb:cc:dd:ee:33")
+        )
+        # 3 present words -> header + present_words = 16 bytes.
+        # word0: bit 5 (dBm signal = -51 at offset 16 -> offset 17) + bit 30 (Vendor NS) + bit 31
+        #   Vendor header aligns to 2 bytes (1 pad byte at offset 17 -> offset 18),
+        #   6-byte vendor header (OUI 00:11:22, subns 1, skip_length 3), 3-byte vendor payload.
+        # word1 (Vendor NS): vendor bits 5 and 18 (must be ignored, not parsed or stop-triggered)
+        #   + bit 29 (Radiotap NS) + bit 31
+        # word2 (Radiotap NS): bit 1 (Flags) + bit 6 (dBm noise = -94)
+        word0 = (1 << 31) | (1 << 30) | (1 << 5)
+        word1 = (1 << 31) | (1 << 29) | (1 << 5) | (1 << 18)
+        word2 = (1 << 1) | (1 << 6)
+
+        def _make_pkt(post_vendor_flags: int) -> bytes:
+            fields = bytearray()
+            fields.extend(struct.pack("<b", -51))          # offset 16: dBm signal
+            fields.append(0x00)                            # offset 17: pad to 2-byte align
+            fields.extend(struct.pack("<BBBBH", 0x00, 0x11, 0x22, 1, 3))  # vendor hdr (6B)
+            fields.extend(b"\xde\xad\xbe")                 # vendor payload (3B)
+            fields.extend(struct.pack("<Bb", post_vendor_flags, -94))     # word2 flags + noise
+            return _build_radiotap(present_words=[word0, word1, word2], fields=bytes(fields)) + dot11
+
+        bad_pkt = _make_pkt(wmp.RADIOTAP_FLAG_BADFCS)
+        hdr = wmp.parse_radiotap_header(bad_pkt)
+        self.assertIsNotNone(hdr)
+        assert hdr is not None
+        self.assertEqual(hdr.signal_dbm, -51)
+        self.assertEqual(hdr.noise_dbm, -94)
+        self.assertEqual(hdr.flags, wmp.RADIOTAP_FLAG_BADFCS)
+        self.assertIsNone(wmp.parse_radiotap_frame(bad_pkt, ts=30.0))
+
+        good_pkt = _make_pkt(0x10)
+        frame = wmp.parse_radiotap_frame(good_pkt, ts=30.0)
+        self.assertIsNotNone(frame)
+        assert frame is not None
+        self.assertEqual(frame.signal_dbm, -51)
+        self.assertEqual(frame.noise_dbm, -94)
+        self.assertEqual(frame.snr_db, 43)
+        self.assertEqual(frame.flags, 0x10)
+
+    def test_chained_vendor_namespaces_skip_both_blocks_and_parse_following_radiotap(self) -> None:
+        # 4 present words -> 20 bytes before fields.
+        # word0: Channel (4B -> offset 24) + Vendor NS 1 (6B + 1B payload -> offset 31)
+        # word1 (Vendor NS 1): vendor bit 0 ignored + Vendor NS 2 (1B pad -> offset 32, 6B + 2B -> offset 40)
+        # word2 (Vendor NS 2): vendor bit 1 ignored + Radiotap NS
+        # word3 (Radiotap NS): dBm signal (-57) + dBm noise (-93)
+        word0 = (1 << 31) | (1 << 30) | (1 << 3)
+        word1 = (1 << 31) | (1 << 30) | (1 << 0)
+        word2 = (1 << 31) | (1 << 29) | (1 << 1)
+        word3 = (1 << 5) | (1 << 6)
+        fields = bytearray()
+        fields.extend(struct.pack("<HH", 2462, 0x00A0))
+        fields.extend(struct.pack("<BBBBH", 0x00, 0x03, 0x7F, 0, 1))
+        fields.extend(b"\xaa")
+        fields.append(0x00)  # pad to 2-byte align for second vendor header
+        fields.extend(struct.pack("<BBBBH", 0x00, 0x10, 0x18, 2, 2))
+        fields.extend(b"\xbb\xcc")
+        fields.extend(struct.pack("<bb", -57, -93))
+        rt = _build_radiotap(present_words=[word0, word1, word2, word3], fields=bytes(fields))
+        fc = (0 << 2) | (8 << 4)
+        dot11 = (
+            struct.pack("<HH", fc, 0)
+            + _mac_bytes("ff:ff:ff:ff:ff:ff")
+            + _mac_bytes("aa:bb:cc:dd:ee:44")
+            + _mac_bytes("aa:bb:cc:dd:ee:44")
+        )
+        frame = wmp.parse_radiotap_frame(rt + dot11, ts=40.0)
+        self.assertIsNotNone(frame)
+        assert frame is not None
+        self.assertEqual(frame.freq_mhz, 2462)
+        self.assertEqual(frame.signal_dbm, -57)
+        self.assertEqual(frame.noise_dbm, -93)
+        self.assertEqual(frame.snr_db, 36)
+
+    def test_vendor_namespace_truncated_and_overflow_return_none(self) -> None:
+        # Truncated vendor header: only 5 bytes available after alignment
+        rt_trunc_hdr = _build_radiotap(
+            present_words=[1 << 30],
+            fields=b"\x00\x11\x22\x01\x02",
+        )
+        self.assertIsNone(wmp.parse_radiotap_header(rt_trunc_hdr))
+
+        # Vendor skip_length exceeds it_len (claims 10 bytes, only 2 present)
+        rt_oob_skip = _build_radiotap(
+            present_words=[1 << 30],
+            fields=struct.pack("<BBBBH", 0x00, 0x11, 0x22, 1, 10) + b"\x00\x00",
+        )
+        self.assertIsNone(wmp.parse_radiotap_header(rt_oob_skip))
+
+        # Chained vendor namespaces where the second vendor block overflows it_len
+        rt_chained_oob = _build_radiotap(
+            present_words=[(1 << 31) | (1 << 30), 1 << 30],
+            fields=(
+                struct.pack("<BBBBH", 0x00, 0x11, 0x22, 1, 2)
+                + b"\x01\x02"
+                + struct.pack("<BBBBH", 0x00, 0x33, 0x44, 2, 8)
+                + b"\x03\x04"
+            ),
+        )
+        self.assertIsNone(wmp.parse_radiotap_header(rt_chained_oob))
+
+    def test_invalid_dual_namespace_present_word_returns_none(self) -> None:
+        # Both bit 29 (Radiotap NS) and bit 30 (Vendor NS) set in word0
+        rt_word0 = _build_radiotap(
+            present_words=[(1 << 29) | (1 << 30)],
+            fields=b"\x00" * 8,
+        )
+        self.assertIsNone(wmp.parse_radiotap_header(rt_word0))
+
+        # Valid word0 followed by dual-namespace word1
+        rt_word1 = _build_radiotap(
+            present_words=[(1 << 31) | (1 << 5), (1 << 29) | (1 << 30)],
+            fields=struct.pack("<b", -55) + b"\x00" * 9,
+        )
+        self.assertIsNone(wmp.parse_radiotap_header(rt_word1))
+
+    def test_unknown_standard_bit_in_word0_stops_subsequent_words_safely(self) -> None:
+        word0 = (1 << 31) | (1 << 5) | (1 << 18)
+        word1 = 1 << 6
+        rt = _build_radiotap(
+            present_words=[word0, word1],
+            fields=struct.pack("<b", -55) + b"\x00" * 7,
+        )
+        fc = (0 << 2) | (8 << 4)
+        dot11 = (
+            struct.pack("<HH", fc, 0)
+            + _mac_bytes("ff:ff:ff:ff:ff:ff")
+            + _mac_bytes("aa:bb:cc:11:22:44")
+            + _mac_bytes("aa:bb:cc:11:22:44")
+        )
+        frame = wmp.parse_radiotap_frame(rt + dot11, ts=5.0)
+        self.assertIsNotNone(frame)
+        assert frame is not None
+        self.assertEqual(frame.signal_dbm, -55)
+        self.assertIsNone(frame.noise_dbm)
+        self.assertEqual(frame.bssid, "aa:bb:cc:11:22:44")
 
     def test_unknown_radiotap_bit_stops_safely_and_keeps_dot11(self) -> None:
         # Bit 5 (dBm signal) + unknown bit 18 -> preserves signal_dbm and still parses dot11
@@ -1061,10 +1433,425 @@ class TestConModeLifecycleAndStandby(unittest.TestCase):
         )
 
     def test_invalid_duration_rejected(self) -> None:
-        with self.assertRaises(ValueError):
-            wmp.run_capture(allow_monitor_mode=True, duration_s=0.0)
-        with self.assertRaises(ValueError):
-            wmp.run_capture(allow_monitor_mode=True, duration_s=wmp.MAX_DURATION_S + 1.0)
+        self._write_sysfs("0\n")
+        for bad_duration in (
+            0.0,
+            -1.0,
+            wmp.MAX_DURATION_S + 1.0,
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+        ):
+            with self.subTest(duration_s=bad_duration):
+                source = _FakePacketSource([])
+                with self.assertRaises(ValueError):
+                    wmp.run_capture(
+                        allow_monitor_mode=True,
+                        duration_s=bad_duration,
+                        con_mode_path=self.con_mode,
+                        lockfile=self.lockfile,
+                        state_file=self.state_file,
+                        jsonl_path=self.jsonl_file,
+                        packet_source=source,
+                        **self._safe_kwargs(),
+                    )
+                self.assertEqual(self._read_sysfs(), "0")
+                self.assertFalse(os.path.exists(self.lockfile))
+                self.assertFalse(source.opened)
+                self.assertFalse(source.closed)
+
+        for cli_val in ("nan", "inf", "-inf"):
+            with self.subTest(cli_duration_s=cli_val):
+                stderr_buf = io.StringIO()
+                with mock.patch("sys.stderr", stderr_buf):
+                    rc = wmp.main(
+                        [
+                            "--allow-monitor-mode",
+                            f"--duration-s={cli_val}",
+                            "--con-mode-path",
+                            self.con_mode,
+                            "--usb-state-path",
+                            self.usb_state,
+                            "--usb-functions-path",
+                            self.usb_functions,
+                            "--lockfile",
+                            self.lockfile,
+                            "--state-file",
+                            self.state_file,
+                            "--jsonl",
+                            self.jsonl_file,
+                        ]
+                    )
+                self.assertEqual(rc, 2)
+                self.assertIn("duration_s", stderr_buf.getvalue())
+                self.assertEqual(self._read_sysfs(), "0")
+
+    def test_invalid_bin_ms_rejected_upfront_in_binned_mode(self) -> None:
+        self._write_sysfs("0\n")
+        for bad_bin_ms in (0, -10):
+            source = _FakePacketSource([])
+            with self.assertRaisesRegex(ValueError, "bin_ms must be > 0"):
+                wmp.run_capture(
+                    allow_monitor_mode=True,
+                    duration_s=0.1,
+                    mode="binned",
+                    bin_ms=bad_bin_ms,
+                    con_mode_path=self.con_mode,
+                    lockfile=self.lockfile,
+                    state_file=self.state_file,
+                    jsonl_path=self.jsonl_file,
+                    packet_source=source,
+                    **self._safe_kwargs(),
+                )
+            self.assertEqual(self._read_sysfs(), "0")
+            self.assertFalse(os.path.exists(self.lockfile))
+            self.assertFalse(source.opened)
+            self.assertFalse(source.closed)
+
+    def test_watchdog_only_bypasses_duration_and_bin_ms_validation(self) -> None:
+        self._write_sysfs("0\n")
+        res = wmp.run_capture(
+            watchdog_only=True,
+            duration_s=float("nan"),
+            mode="binned",
+            bin_ms=0,
+            con_mode_path=self.con_mode,
+            lockfile=self.lockfile,
+            state_file=self.state_file,
+            jsonl_path=self.jsonl_file,
+            **self._safe_kwargs(),
+        )
+        self.assertEqual(res["kind"], "watchdog")
+        self.assertEqual(res["status"], wmp.STATUS_LIVE)
+
+    def test_frames_mode_allows_non_positive_bin_ms(self) -> None:
+        self._write_sysfs("0\n")
+        pkt = _build_beacon_frame(bssid="aa:bb:cc:dd:ee:01", signal_dbm=-55)
+        source = _FakePacketSource([(1750000000.01, pkt)])
+        res = wmp.run_capture(
+            allow_monitor_mode=True,
+            duration_s=0.05,
+            mode="frames",
+            bin_ms=0,
+            con_mode_path=self.con_mode,
+            lockfile=self.lockfile,
+            state_file=self.state_file,
+            jsonl_path=self.jsonl_file,
+            packet_source=source,
+            poll_timeout_s=0.01,
+            **self._safe_kwargs(),
+        )
+        self.assertEqual(res["status"], wmp.STATUS_LIVE)
+        self.assertEqual(res["frames_parsed"], 1)
+        self.assertIsNone(res["bin_ms"])
+        self.assertTrue(source.opened)
+        self.assertTrue(source.closed)
+
+    def test_cli_main_returns_exit_code_2_on_invalid_duration_or_bin_ms(self) -> None:
+        cases = [
+            ["--allow-monitor-mode", "--duration-s", "nan"],
+            ["--allow-monitor-mode", "--duration-s", "inf"],
+            ["--allow-monitor-mode", "--duration-s=-inf"],
+            ["--allow-monitor-mode", "--mode", "binned", "--bin-ms", "0"],
+            ["--allow-monitor-mode", "--mode", "binned", "--bin-ms=-5"],
+        ]
+        for argv in cases:
+            stderr_buf = io.StringIO()
+            with mock.patch.object(sys, "stderr", stderr_buf):
+                rc = wmp.main(
+                    argv
+                    + [
+                        "--con-mode-path",
+                        self.con_mode,
+                        "--lockfile",
+                        self.lockfile,
+                        "--state-file",
+                        self.state_file,
+                        "--jsonl",
+                        self.jsonl_file,
+                    ]
+                )
+            self.assertEqual(rc, 2, f"Expected exit code 2 for {argv}, got {rc}")
+            self.assertIn("error=", stderr_buf.getvalue())
+
+    def test_source_closed_and_con_mode_restored_when_post_open_setup_raises(self) -> None:
+        self._write_sysfs("0\n")
+        source = _FakePacketSource([])
+        with (
+            mock.patch.object(
+                wmp,
+                "RssiBinAggregator",
+                side_effect=RuntimeError("post-open setup failure"),
+            ),
+            self.assertRaisesRegex(RuntimeError, "post-open setup failure"),
+        ):
+            wmp.run_capture(
+                allow_monitor_mode=True,
+                duration_s=0.1,
+                mode="binned",
+                bin_ms=100,
+                con_mode_path=self.con_mode,
+                lockfile=self.lockfile,
+                state_file=self.state_file,
+                jsonl_path=self.jsonl_file,
+                packet_source=source,
+                **self._safe_kwargs(),
+            )
+        self.assertTrue(source.opened)
+        self.assertTrue(source.closed)
+        self.assertEqual(self._read_sysfs(), "0")
+        self.assertFalse(os.path.exists(self.state_file))
+
+    def test_source_closed_before_restore_on_final_bin_write_oserror(self) -> None:
+        self._write_sysfs("0\n")
+        events: list[str] = []
+        pkt = _build_beacon_frame(bssid="aa:bb:cc:dd:ee:01", signal_dbm=-52, noise_dbm=-90)
+        source = _FakePacketSource(
+            [(1750000000.01, pkt)],
+            on_close=lambda: events.append("source_close"),
+        )
+        orig_restore = wmp.ConModeController.restore
+
+        def _tracked_restore(ctrl_self):
+            events.append("restore")
+            self.assertTrue(source.closed)
+            return orig_restore(ctrl_self)
+
+        with (
+            mock.patch.object(
+                wmp.RotatingJsonlWriter,
+                "append",
+                side_effect=OSError(errno.ENOSPC, "No space left on device"),
+            ),
+            mock.patch.object(wmp.ConModeController, "restore", autospec=True, side_effect=_tracked_restore),
+        ):
+            res = wmp.run_capture(
+                allow_monitor_mode=True,
+                duration_s=0.05,
+                mode="binned",
+                bin_ms=100,
+                con_mode_path=self.con_mode,
+                lockfile=self.lockfile,
+                state_file=self.state_file,
+                jsonl_path=self.jsonl_file,
+                packet_source=source,
+                poll_timeout_s=0.01,
+                **self._safe_kwargs(),
+            )
+
+        self.assertEqual(events, ["source_close", "restore"])
+        self.assertEqual(res["status"], wmp.STATUS_STANDBY)
+        self.assertEqual(res["reason"], wmp.REASON_STORAGE_WRITE_FAILED)
+        self.assertEqual(res["detail"], f"OSError:{errno.ENOSPC}")
+        self.assertEqual(res["frames_parsed"], 1)
+        self.assertEqual(res["records_written"], 0)
+        self.assertTrue(res["restore"]["restored"])
+        self.assertEqual(self._read_sysfs(), "0")
+
+    def test_in_loop_writer_oserror_reports_storage_error_in_frames_and_binned_modes(self) -> None:
+        pkt1 = _build_beacon_frame(bssid="aa:bb:cc:dd:ee:01", signal_dbm=-50, noise_dbm=-90)
+        pkt2 = _build_beacon_frame(bssid="aa:bb:cc:dd:ee:02", signal_dbm=-60, noise_dbm=-90)
+
+        for mode, packets in (
+            ("frames", [(1750000000.01, pkt1)]),
+            ("binned", [(1750000000.01, pkt1), (1750000000.25, pkt2)]),
+        ):
+            with self.subTest(mode=mode):
+                self._write_sysfs("0\n")
+                events: list[str] = []
+                source = _FakePacketSource(
+                    packets,
+                    on_close=lambda: events.append("source_close"),
+                )
+                orig_restore = wmp.ConModeController.restore
+
+                def _tracked_restore(ctrl_self):
+                    events.append("restore")
+                    self.assertTrue(source.closed)
+                    return orig_restore(ctrl_self)
+
+                with (
+                    mock.patch.object(
+                        wmp.RotatingJsonlWriter,
+                        "append",
+                        side_effect=OSError(errno.ENOSPC, "No space left on device"),
+                    ),
+                    mock.patch.object(
+                        wmp.ConModeController,
+                        "restore",
+                        autospec=True,
+                        side_effect=_tracked_restore,
+                    ),
+                ):
+                    res = wmp.run_capture(
+                        allow_monitor_mode=True,
+                        duration_s=0.1,
+                        mode=mode,
+                        bin_ms=100,
+                        con_mode_path=self.con_mode,
+                        lockfile=self.lockfile,
+                        state_file=self.state_file,
+                        jsonl_path=self.jsonl_file,
+                        packet_source=source,
+                        poll_timeout_s=0.01,
+                        **self._safe_kwargs(),
+                    )
+
+                self.assertEqual(events, ["source_close", "restore"])
+                self.assertEqual(res["status"], wmp.STATUS_STANDBY)
+                self.assertEqual(res["reason"], wmp.REASON_STORAGE_WRITE_FAILED)
+                self.assertNotEqual(res["reason"], wmp.REASON_RAW_SOCKET_UNAVAILABLE)
+                self.assertEqual(res["detail"], f"OSError:{errno.ENOSPC}")
+                self.assertTrue(res["restore"]["restored"])
+                self.assertEqual(self._read_sysfs(), "0")
+
+    def test_summary_writer_oserror_records_storage_error_and_returns_summary(self) -> None:
+        self._write_sysfs("0\n")
+        pkt = _build_beacon_frame(bssid="aa:bb:cc:dd:ee:01", signal_dbm=-55, noise_dbm=-90)
+        source = _FakePacketSource([(1750000000.01, pkt)])
+        orig_append = wmp.RotatingJsonlWriter.append
+
+        def _fail_only_summary(writer_self, record):
+            if record.get("kind") == "summary":
+                raise OSError(errno.ENOSPC, "No space left on device")
+            return orig_append(writer_self, record)
+
+        with mock.patch.object(
+            wmp.RotatingJsonlWriter,
+            "append",
+            autospec=True,
+            side_effect=_fail_only_summary,
+        ):
+            res = wmp.run_capture(
+                allow_monitor_mode=True,
+                duration_s=0.05,
+                mode="frames",
+                con_mode_path=self.con_mode,
+                lockfile=self.lockfile,
+                state_file=self.state_file,
+                jsonl_path=self.jsonl_file,
+                packet_source=source,
+                poll_timeout_s=0.01,
+                **self._safe_kwargs(),
+            )
+
+        self.assertEqual(res["status"], wmp.STATUS_STANDBY)
+        self.assertEqual(res["reason"], wmp.REASON_STORAGE_WRITE_FAILED)
+        self.assertEqual(res["detail"], f"OSError:{errno.ENOSPC}")
+        self.assertEqual(res["frames_parsed"], 1)
+        self.assertEqual(res["records_written"], 1)
+        self.assertTrue(res["restore"]["restored"])
+        self.assertEqual(self._read_sysfs(), "0")
+
+    def test_socket_oserror_preserved_when_flush_and_summary_writes_also_fail(self) -> None:
+        self._write_sysfs("0\n")
+        events: list[str] = []
+        pkt = _build_beacon_frame(bssid="aa:bb:cc:dd:ee:01", signal_dbm=-52, noise_dbm=-90)
+
+        def _on_recv(idx: int) -> None:
+            if idx >= 1:
+                raise OSError(errno.ENETDOWN, "Network is down")
+
+        source = _FakePacketSource(
+            [(1750000000.01, pkt)],
+            on_recv=_on_recv,
+            on_close=lambda: events.append("source_close"),
+        )
+        orig_restore = wmp.ConModeController.restore
+
+        def _tracked_restore(ctrl_self):
+            events.append("restore")
+            self.assertTrue(source.closed)
+            return orig_restore(ctrl_self)
+
+        with (
+            mock.patch.object(
+                wmp.RotatingJsonlWriter,
+                "append",
+                side_effect=OSError(errno.ENOSPC, "No space left on device"),
+            ),
+            mock.patch.object(
+                wmp.ConModeController,
+                "restore",
+                autospec=True,
+                side_effect=_tracked_restore,
+            ),
+        ):
+            res = wmp.run_capture(
+                allow_monitor_mode=True,
+                duration_s=0.2,
+                mode="binned",
+                bin_ms=100,
+                con_mode_path=self.con_mode,
+                lockfile=self.lockfile,
+                state_file=self.state_file,
+                jsonl_path=self.jsonl_file,
+                packet_source=source,
+                poll_timeout_s=0.01,
+                **self._safe_kwargs(),
+            )
+
+        self.assertEqual(events, ["source_close", "restore"])
+        self.assertEqual(res["status"], wmp.STATUS_STANDBY)
+        self.assertEqual(res["reason"], wmp.REASON_RAW_SOCKET_UNAVAILABLE)
+        self.assertEqual(res["detail"], f"OSError:{errno.ENETDOWN}")
+        self.assertTrue(res["restore"]["restored"])
+        self.assertEqual(self._read_sysfs(), "0")
+
+    def test_restore_failure_after_storage_write_error_keeps_standby_and_exits_1(self) -> None:
+        self._write_sysfs("0\n")
+        pkt = _build_beacon_frame(bssid="aa:bb:cc:dd:ee:01", signal_dbm=-52, noise_dbm=-90)
+        source = _FakePacketSource([(1750000000.01, pkt)])
+        stdout_buf = io.StringIO()
+
+        with (
+            mock.patch.object(wmp, "RawPacketSource", return_value=source),
+            mock.patch.object(
+                wmp,
+                "check_transport_safety",
+                return_value={"safe": True, "reason": "OK"},
+            ),
+            mock.patch.object(
+                wmp.RotatingJsonlWriter,
+                "append",
+                side_effect=OSError(errno.ENOSPC, "No space left on device"),
+            ),
+            mock.patch.object(
+                wmp.ConModeController,
+                "restore",
+                return_value={"restored": False, "target": 0, "error": "con_mode_restore_failed"},
+            ),
+            mock.patch("sys.stdout", stdout_buf),
+        ):
+            rc = wmp.main(
+                [
+                    "--allow-monitor-mode",
+                    "--duration-s",
+                    "0.05",
+                    "--mode",
+                    "frames",
+                    "--con-mode-path",
+                    self.con_mode,
+                    "--usb-state-path",
+                    self.usb_state,
+                    "--usb-functions-path",
+                    self.usb_functions,
+                    "--lockfile",
+                    self.lockfile,
+                    "--state-file",
+                    self.state_file,
+                    "--jsonl",
+                    self.jsonl_file,
+                    "--json",
+                ]
+            )
+
+        self.assertEqual(rc, 1)
+        summary = json.loads(stdout_buf.getvalue().strip())
+        self.assertEqual(summary["status"], wmp.STATUS_STANDBY)
+        self.assertEqual(summary["reason"], wmp.REASON_STORAGE_WRITE_FAILED)
+        self.assertEqual(summary["restore"]["error"], "con_mode_restore_failed")
+        self.assertTrue(source.closed)
 
 
 class TestRawPacketSourceAndHardening(unittest.TestCase):
@@ -2732,6 +3519,12 @@ class TestStaSettleAndLinkUpRetries(unittest.TestCase):
             sta_settle_poll_s=sta_settle_poll_s,
         )
 
+    @staticmethod
+    def _ok_runner(cmd, timeout_s: float = 5.0) -> wmp.CommandResult:
+        if list(cmd)[:3] == ["ip", "link", "set"]:
+            return wmp.CommandResult(returncode=0)
+        return wmp.CommandResult(returncode=1, stderr="unavailable")
+
     def test_restore_polls_803_to_missing_to_ether_then_brings_iface_up(self) -> None:
         self._set_iface_type("wlan0", "803\n")
         events: list[str] = []
@@ -2943,8 +3736,23 @@ class TestStaSettleAndLinkUpRetries(unittest.TestCase):
             return wmp.CommandResult(returncode=1)
 
         ctrl = self._make_controller(command_runner=_ok_runner, sta_settle_timeout_s=5.0)
+        avail, val, avail_detail = ctrl.check_available()
+        self.assertFalse(avail)
+        self.assertEqual(val, 0)
+        self.assertEqual(avail_detail, "unsafe_symlink")
+        entered, detail = ctrl.enter_monitor_mode()
+        self.assertFalse(entered)
+        self.assertEqual(detail, "unsafe_symlink")
+
+        # Enter monitor mode with a regular type file, then swap in a symlink to verify
+        # restore() and watchdog_restore() fail closed immediately without sleeping.
+        type_path = os.path.join(iface_dir, "type")
+        os.unlink(type_path)
+        self._set_iface_type("wlan0", "1\n")
         entered, detail = ctrl.enter_monitor_mode()
         self.assertTrue(entered, detail)
+        os.unlink(type_path)
+        os.symlink(real_type, type_path)
 
         with mock.patch.object(wmp.time, "sleep") as sleep_mock:
             res = ctrl.restore()
@@ -3230,6 +4038,850 @@ class TestStaSettleAndLinkUpRetries(unittest.TestCase):
         self.assertEqual(res["error"], "iface_up_failed:rc=1")
         self.assertEqual(ip_calls["n"], 1)
         self.assertTrue(os.path.exists(self.state_file))
+
+    def test_run_capture_and_main_abort_on_failed_watchdog_recovery_symlink_type(self) -> None:
+        with open(self.con_mode, "w", encoding="utf-8") as fh:
+            fh.write("4\n")
+        real_type = os.path.join(self.tmpdir, "real_type")
+        with open(real_type, "w", encoding="utf-8") as fh:
+            fh.write("1\n")
+        iface_dir = os.path.join(self.sys_net_dir, "wlan0")
+        os.makedirs(iface_dir, exist_ok=True)
+        type_path = os.path.join(iface_dir, "type")
+        if os.path.lexists(type_path):
+            os.unlink(type_path)
+        os.symlink(real_type, type_path)
+
+        writes: list[int] = []
+        real_write = wmp._write_con_mode_value
+
+        def _track_write(path: str, value: int) -> str | None:
+            writes.append(value)
+            return real_write(path, value)
+
+        source = _FakePacketSource([(1750000000.01, _build_beacon_frame())])
+        with mock.patch.object(wmp, "_write_con_mode_value", side_effect=_track_write):
+            res = wmp.run_capture(
+                allow_monitor_mode=True,
+                duration_s=0.1,
+                con_mode_path=self.con_mode,
+                lockfile=self.lockfile,
+                state_file=self.state_file,
+                jsonl_path=self.jsonl_file,
+                packet_source=source,
+                env={},
+                usb_state_path=self.usb_state,
+                usb_functions_path=self.usb_functions,
+                command_runner=self._ok_runner,
+                sys_net_dir=self.sys_net_dir,
+                sta_settle_timeout_s=0.05,
+                sta_settle_poll_s=0.005,
+            )
+
+        self.assertEqual(res["status"], wmp.STATUS_STANDBY)
+        self.assertEqual(res["reason"], prima_con_mode.REASON_UNSAFE_SYMLINK)
+        self.assertEqual(res["detail"], "unsafe_symlink")
+        self.assertTrue(res["watchdog"]["recovery_attempted"])
+        self.assertEqual(res["watchdog"]["status"], wmp.STATUS_STANDBY)
+        self.assertIn("transport", res)
+        self.assertEqual(writes, [wmp.CON_MODE_STA])
+        self.assertFalse(source.opened)
+        persisted = [r for r in runtime.load_jsonl(self.jsonl_file) if r.get("kind") == "summary"]
+        self.assertEqual(len(persisted), 1)
+        self.assertEqual(persisted[0]["reason"], prima_con_mode.REASON_UNSAFE_SYMLINK)
+
+        # Verify main() returns exit code 1 on failed pre-capture watchdog recovery
+        with open(self.con_mode, "w", encoding="utf-8") as fh:
+            fh.write("4\n")
+        real_run_capture = wmp.run_capture
+        main_source = _FakePacketSource([(1750000000.01, _build_beacon_frame())])
+        main_writes: list[int] = []
+
+        def _track_main_write(path: str, value: int) -> str | None:
+            main_writes.append(value)
+            return real_write(path, value)
+
+        def _wrapped_run_capture(**kwargs):
+            kwargs["sys_net_dir"] = self.sys_net_dir
+            kwargs["sta_settle_timeout_s"] = 0.05
+            kwargs["sta_settle_poll_s"] = 0.005
+            kwargs["command_runner"] = self._ok_runner
+            kwargs["packet_source"] = main_source
+            kwargs["env"] = {}
+            return real_run_capture(**kwargs)
+
+        stdout_buf = io.StringIO()
+        with (
+            mock.patch.object(wmp, "_write_con_mode_value", side_effect=_track_main_write),
+            mock.patch.object(wmp, "run_capture", side_effect=_wrapped_run_capture),
+            mock.patch("sys.stdout", stdout_buf),
+        ):
+            rc = wmp.main(
+                [
+                    "--allow-monitor-mode",
+                    "--duration-s",
+                    "0.1",
+                    "--con-mode-path",
+                    self.con_mode,
+                    "--usb-state-path",
+                    self.usb_state,
+                    "--usb-functions-path",
+                    self.usb_functions,
+                    "--lockfile",
+                    self.lockfile,
+                    "--state-file",
+                    self.state_file,
+                    "--jsonl",
+                    os.path.join(self.tmpdir, "main_symlink_wd.jsonl"),
+                    "--json",
+                ]
+            )
+        self.assertEqual(rc, 1)
+        self.assertEqual(main_writes, [wmp.CON_MODE_STA])
+        self.assertFalse(main_source.opened)
+        emitted = json.loads(stdout_buf.getvalue())
+        self.assertEqual(emitted["status"], wmp.STATUS_STANDBY)
+        self.assertEqual(emitted["reason"], prima_con_mode.REASON_UNSAFE_SYMLINK)
+        self.assertTrue(emitted["watchdog"]["recovery_attempted"])
+
+    def test_run_capture_and_main_abort_on_failed_watchdog_recovery_settle_timeout(self) -> None:
+        with open(self.con_mode, "w", encoding="utf-8") as fh:
+            fh.write("4\n")
+        self._set_iface_type("wlan0", "803\n")
+
+        writes: list[int] = []
+        real_write = wmp._write_con_mode_value
+
+        def _track_write(path: str, value: int) -> str | None:
+            writes.append(value)
+            return real_write(path, value)
+
+        source = _FakePacketSource([(1750000000.01, _build_beacon_frame())])
+        with mock.patch.object(wmp, "_write_con_mode_value", side_effect=_track_write):
+            res = wmp.run_capture(
+                allow_monitor_mode=True,
+                duration_s=0.1,
+                con_mode_path=self.con_mode,
+                lockfile=self.lockfile,
+                state_file=self.state_file,
+                jsonl_path=self.jsonl_file,
+                packet_source=source,
+                env={},
+                usb_state_path=self.usb_state,
+                usb_functions_path=self.usb_functions,
+                command_runner=self._ok_runner,
+                sys_net_dir=self.sys_net_dir,
+                sta_settle_timeout_s=0.02,
+                sta_settle_poll_s=0.005,
+            )
+
+        self.assertEqual(res["status"], wmp.STATUS_STANDBY)
+        self.assertEqual(res["reason"], wmp.REASON_CON_MODE_UNAVAILABLE)
+        self.assertIn("sta_settle_timeout", res["detail"])
+        self.assertTrue(res["watchdog"]["recovery_attempted"])
+        self.assertEqual(writes, [wmp.CON_MODE_STA])
+        self.assertFalse(source.opened)
+        persisted = [r for r in runtime.load_jsonl(self.jsonl_file) if r.get("kind") == "summary"]
+        self.assertEqual(len(persisted), 1)
+        self.assertIn("sta_settle_timeout", persisted[0]["detail"])
+
+        # Verify main() exits 1 on settle timeout during pre-capture watchdog recovery
+        with open(self.con_mode, "w", encoding="utf-8") as fh:
+            fh.write("4\n")
+        real_run_capture = wmp.run_capture
+        main_source = _FakePacketSource([(1750000000.01, _build_beacon_frame())])
+        main_writes: list[int] = []
+
+        def _track_main_write(path: str, value: int) -> str | None:
+            main_writes.append(value)
+            return real_write(path, value)
+
+        def _wrapped_run_capture(**kwargs):
+            kwargs["sys_net_dir"] = self.sys_net_dir
+            kwargs["sta_settle_timeout_s"] = 0.02
+            kwargs["sta_settle_poll_s"] = 0.005
+            kwargs["command_runner"] = self._ok_runner
+            kwargs["packet_source"] = main_source
+            kwargs["env"] = {}
+            return real_run_capture(**kwargs)
+
+        stdout_buf = io.StringIO()
+        with (
+            mock.patch.object(wmp, "_write_con_mode_value", side_effect=_track_main_write),
+            mock.patch.object(wmp, "run_capture", side_effect=_wrapped_run_capture),
+            mock.patch("sys.stdout", stdout_buf),
+        ):
+            rc = wmp.main(
+                [
+                    "--allow-monitor-mode",
+                    "--duration-s",
+                    "0.1",
+                    "--con-mode-path",
+                    self.con_mode,
+                    "--usb-state-path",
+                    self.usb_state,
+                    "--usb-functions-path",
+                    self.usb_functions,
+                    "--lockfile",
+                    self.lockfile,
+                    "--state-file",
+                    self.state_file,
+                    "--jsonl",
+                    os.path.join(self.tmpdir, "main_settle_wd.jsonl"),
+                    "--json",
+                ]
+            )
+        self.assertEqual(rc, 1)
+        self.assertEqual(main_writes, [wmp.CON_MODE_STA])
+        self.assertFalse(main_source.opened)
+        emitted = json.loads(stdout_buf.getvalue())
+        self.assertEqual(emitted["status"], wmp.STATUS_STANDBY)
+        self.assertIn("sta_settle_timeout", emitted["detail"])
+        self.assertTrue(emitted["watchdog"]["recovery_attempted"])
+
+    def test_run_capture_and_main_abort_on_watchdog_write_failure(self) -> None:
+        with open(self.con_mode, "w", encoding="utf-8") as fh:
+            fh.write("4\n")
+        self._set_iface_type("wlan0", "1\n")
+
+        writes: list[int] = []
+
+        def _fail_write(path: str, value: int) -> str:
+            writes.append(value)
+            return "permission_denied"
+
+        source = _FakePacketSource([(1750000000.01, _build_beacon_frame())])
+        with mock.patch.object(wmp, "_write_con_mode_value", side_effect=_fail_write):
+            res = wmp.run_capture(
+                allow_monitor_mode=True,
+                duration_s=0.1,
+                con_mode_path=self.con_mode,
+                lockfile=self.lockfile,
+                state_file=self.state_file,
+                jsonl_path=self.jsonl_file,
+                packet_source=source,
+                env={},
+                usb_state_path=self.usb_state,
+                usb_functions_path=self.usb_functions,
+                command_runner=self._ok_runner,
+                sys_net_dir=self.sys_net_dir,
+                sta_settle_timeout_s=0.05,
+                sta_settle_poll_s=0.005,
+            )
+
+        self.assertEqual(res["status"], wmp.STATUS_STANDBY)
+        self.assertEqual(res["reason"], wmp.REASON_CON_MODE_UNAVAILABLE)
+        self.assertEqual(res["detail"], "permission_denied")
+        self.assertTrue(res["watchdog"]["recovery_attempted"])
+        self.assertEqual(writes, [wmp.CON_MODE_STA])
+        self.assertFalse(source.opened)
+
+        # Verify main() returns exit code 1 on watchdog write failure
+        main_source = _FakePacketSource([(1750000000.01, _build_beacon_frame())])
+        main_writes: list[int] = []
+
+        def _fail_main_write(path: str, value: int) -> str:
+            main_writes.append(value)
+            return "permission_denied"
+
+        stdout_buf = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, {}, clear=True),
+            mock.patch.object(wmp, "default_command_runner", self._ok_runner),
+            mock.patch.object(wmp, "RawPacketSource", return_value=main_source),
+            mock.patch.object(wmp, "_write_con_mode_value", side_effect=_fail_main_write),
+            mock.patch("sys.stdout", stdout_buf),
+        ):
+            rc = wmp.main(
+                [
+                    "--allow-monitor-mode",
+                    "--duration-s",
+                    "0.1",
+                    "--con-mode-path",
+                    self.con_mode,
+                    "--usb-state-path",
+                    self.usb_state,
+                    "--usb-functions-path",
+                    self.usb_functions,
+                    "--lockfile",
+                    self.lockfile,
+                    "--state-file",
+                    self.state_file,
+                    "--jsonl",
+                    os.path.join(self.tmpdir, "main_write_fail_wd.jsonl"),
+                    "--json",
+                ]
+            )
+        self.assertEqual(rc, 1)
+        self.assertEqual(main_writes, [wmp.CON_MODE_STA])
+        self.assertFalse(main_source.opened)
+        emitted = json.loads(stdout_buf.getvalue())
+        self.assertEqual(emitted["status"], wmp.STATUS_STANDBY)
+        self.assertEqual(emitted["detail"], "permission_denied")
+        self.assertTrue(emitted["watchdog"]["recovery_attempted"])
+
+    def test_clean_run_refuses_symlinked_iface_type_and_eloop_without_entering_monitor_mode(self) -> None:
+        with open(self.con_mode, "w", encoding="utf-8") as fh:
+            fh.write("0\n")
+        real_type = os.path.join(self.tmpdir, "real_type")
+        with open(real_type, "w", encoding="utf-8") as fh:
+            fh.write("1\n")
+        iface_dir = os.path.join(self.sys_net_dir, "wlan0")
+        os.makedirs(iface_dir, exist_ok=True)
+        type_path = os.path.join(iface_dir, "type")
+        if os.path.lexists(type_path):
+            os.unlink(type_path)
+        os.symlink(real_type, type_path)
+
+        writes: list[int] = []
+        real_write = wmp._write_con_mode_value
+
+        def _track_write(path: str, value: int) -> str | None:
+            writes.append(value)
+            return real_write(path, value)
+
+        source = _FakePacketSource([(1750000000.01, _build_beacon_frame())])
+        with mock.patch.object(wmp, "_write_con_mode_value", side_effect=_track_write):
+            res = wmp.run_capture(
+                allow_monitor_mode=True,
+                duration_s=0.1,
+                con_mode_path=self.con_mode,
+                lockfile=self.lockfile,
+                state_file=self.state_file,
+                jsonl_path=self.jsonl_file,
+                packet_source=source,
+                env={},
+                usb_state_path=self.usb_state,
+                usb_functions_path=self.usb_functions,
+                command_runner=self._ok_runner,
+                sys_net_dir=self.sys_net_dir,
+                sta_settle_timeout_s=0.05,
+                sta_settle_poll_s=0.005,
+            )
+
+        self.assertEqual(res["status"], wmp.STATUS_STANDBY)
+        self.assertEqual(res["reason"], prima_con_mode.REASON_UNSAFE_SYMLINK)
+        self.assertEqual(res["detail"], "unsafe_symlink")
+        self.assertEqual(res["watchdog"]["status"], wmp.STATUS_LIVE)
+        self.assertFalse(res["watchdog"]["recovery_attempted"])
+        self.assertEqual(writes, [])
+        self.assertFalse(source.opened)
+
+        # ELOOP from read_text_no_symlink in check_available() also fails closed
+        ctrl = self._make_controller(command_runner=self._ok_runner)
+        with mock.patch.object(
+            wmp,
+            "read_text_no_symlink",
+            return_value=(None, f"OPEN_ERROR:{errno.ELOOP}:/sys/class/net/wlan0/type"),
+        ):
+            avail, val, detail = ctrl.check_available()
+        self.assertFalse(avail)
+        self.assertEqual(val, 0)
+        self.assertEqual(detail, "unsafe_symlink")
+
+    def test_main_missing_con_mode_returns_zero_standby(self) -> None:
+        missing = os.path.join(self.tmpdir, "missing_con_mode")
+        stdout_buf = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, {}, clear=True),
+            mock.patch.object(wmp, "default_command_runner", self._ok_runner),
+            mock.patch("sys.stdout", stdout_buf),
+        ):
+            rc = wmp.main(
+                [
+                    "--allow-monitor-mode",
+                    "--duration-s",
+                    "0.1",
+                    "--con-mode-path",
+                    missing,
+                    "--usb-state-path",
+                    self.usb_state,
+                    "--usb-functions-path",
+                    self.usb_functions,
+                    "--lockfile",
+                    self.lockfile,
+                    "--state-file",
+                    self.state_file,
+                    "--jsonl",
+                    os.path.join(self.tmpdir, "main_missing.jsonl"),
+                    "--json",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        emitted = json.loads(stdout_buf.getvalue())
+        self.assertEqual(emitted["status"], wmp.STATUS_STANDBY)
+        self.assertEqual(emitted["reason"], wmp.REASON_CON_MODE_UNAVAILABLE)
+        self.assertEqual(emitted["detail"], "missing")
+        self.assertFalse(emitted["watchdog"]["recovery_attempted"])
+
+
+class TestStateFileRestoreAndRefusalGuards(unittest.TestCase):
+    """Regression tests for state-file symlink/write guards, restore validation, and refusal mapping."""
+
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.mkdtemp(prefix="wmp_state_guards_")
+        self.con_mode = os.path.join(self.tmpdir, "con_mode")
+        with open(self.con_mode, "w", encoding="utf-8") as fh:
+            fh.write("0\n")
+        self.lockfile = os.path.join(self.tmpdir, "prima_con_mode.lock")
+        self.state_file = os.path.join(self.tmpdir, "con_mode_state.json")
+        self.jsonl_file = os.path.join(self.tmpdir, "capture.jsonl")
+        self.usb_state = os.path.join(self.tmpdir, "usb_state")
+        self.usb_functions = os.path.join(self.tmpdir, "usb_functions")
+        with open(self.usb_state, "w", encoding="utf-8") as fh:
+            fh.write("CONFIGURED\n")
+        with open(self.usb_functions, "w", encoding="utf-8") as fh:
+            fh.write("adb\n")
+        self.sys_net_dir = os.path.join(self.tmpdir, "sys_class_net")
+        os.makedirs(os.path.join(self.sys_net_dir, "wlan0"), exist_ok=True)
+        with open(os.path.join(self.sys_net_dir, "wlan0", "type"), "w", encoding="utf-8") as fh:
+            fh.write("1\n")
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def _read_con_mode(self) -> str:
+        with open(self.con_mode, "r", encoding="utf-8") as fh:
+            return fh.read().strip()
+
+    def _ok_runner(self, cmd: list[str], timeout_s: float = 5.0) -> wmp.CommandResult:
+        if list(cmd)[:3] == ["ip", "link", "set"]:
+            return wmp.CommandResult(returncode=0)
+        return wmp.CommandResult(returncode=1)
+
+    def test_failed_state_write_leaves_con_mode_untouched_and_skips_spurious_restore(self) -> None:
+        with open(self.con_mode, "w", encoding="utf-8") as fh:
+            fh.write("2\n")
+        blocked_parent = os.path.join(self.tmpdir, "blocked_parent_file")
+        with open(blocked_parent, "w", encoding="utf-8") as fh:
+            fh.write("not a directory\n")
+        blocked_state = os.path.join(blocked_parent, "con_mode_state.json")
+
+        ip_calls = {"n": 0}
+
+        def _counting_runner(cmd, timeout_s: float = 5.0) -> wmp.CommandResult:
+            if list(cmd)[:3] == ["ip", "link", "set"]:
+                ip_calls["n"] += 1
+                return wmp.CommandResult(returncode=0)
+            return wmp.CommandResult(returncode=1)
+
+        ctrl = wmp.ConModeController(
+            con_mode_path=self.con_mode,
+            state_path=blocked_state,
+            env={},
+            usb_state_path=self.usb_state,
+            usb_functions_path=self.usb_functions,
+            command_runner=_counting_runner,
+            sys_net_dir=self.sys_net_dir,
+        )
+        entered, detail = ctrl.enter_monitor_mode()
+        self.assertFalse(entered)
+        self.assertTrue(detail.startswith("state_write_failed:"), detail)
+        self.assertIsNone(ctrl.original_mode)
+        self.assertFalse(ctrl.in_monitor_mode)
+        self.assertEqual(self._read_con_mode(), "2")
+        self.assertEqual(ip_calls["n"], 0)
+
+        summary = wmp.run_capture(
+            allow_monitor_mode=True,
+            duration_s=0.05,
+            con_mode_path=self.con_mode,
+            lockfile=self.lockfile,
+            state_file=blocked_state,
+            jsonl_path=self.jsonl_file,
+            packet_source=_FakePacketSource([]),
+            poll_timeout_s=0.01,
+            env={},
+            usb_state_path=self.usb_state,
+            usb_functions_path=self.usb_functions,
+            command_runner=_counting_runner,
+            sys_net_dir=self.sys_net_dir,
+        )
+        self.assertEqual(summary["status"], wmp.STATUS_STANDBY)
+        self.assertEqual(summary["reason"], wmp.REASON_CON_MODE_UNAVAILABLE)
+        self.assertTrue(summary["detail"].startswith("state_write_failed:"), summary["detail"])
+        self.assertEqual(
+            summary["restore"],
+            {"restored": False, "target": None, "error": None},
+        )
+        self.assertEqual(self._read_con_mode(), "2")
+        self.assertEqual(ip_calls["n"], 0)
+
+    def test_symlinked_state_file_fails_closed_without_unlinking_or_writing_con_mode(self) -> None:
+        target_json = os.path.join(self.tmpdir, "real_state.json")
+        runtime.write_json_atomic(
+            target_json,
+            {"active": True, "pid": 99999, "original_con_mode": 1, "target_con_mode": 4},
+        )
+        os.symlink(target_json, self.state_file)
+
+        # 1. watchdog_restore with con_mode=4 must fail closed and leave symlink & con_mode intact
+        with open(self.con_mode, "w", encoding="utf-8") as fh:
+            fh.write("4\n")
+        ctrl = wmp.ConModeController(
+            con_mode_path=self.con_mode,
+            state_path=self.state_file,
+            env={},
+            usb_state_path=self.usb_state,
+            usb_functions_path=self.usb_functions,
+            command_runner=self._ok_runner,
+            sys_net_dir=self.sys_net_dir,
+        )
+        wd_res = ctrl.watchdog_restore()
+        self.assertEqual(wd_res["status"], wmp.STATUS_STANDBY)
+        self.assertEqual(wd_res["reason"], wmp.REASON_UNSAFE_SYMLINK)
+        self.assertEqual(wd_res["detail"], "unsafe_symlink")
+        self.assertFalse(wd_res["restored"])
+        self.assertTrue(os.path.islink(self.state_file))
+        self.assertEqual(self._read_con_mode(), "4")
+
+        # 2. enter_monitor_mode with con_mode=4 and con_mode=0 must reject symlinked state_path
+        for initial_mode in ("4", "0"):
+            with self.subTest(initial_mode=initial_mode):
+                with open(self.con_mode, "w", encoding="utf-8") as fh:
+                    fh.write(f"{initial_mode}\n")
+                entered, detail = ctrl.enter_monitor_mode()
+                self.assertFalse(entered)
+                self.assertEqual(detail, "unsafe_symlink")
+                self.assertIsNone(ctrl.original_mode)
+                self.assertTrue(os.path.islink(self.state_file))
+                self.assertEqual(self._read_con_mode(), initial_mode)
+
+        # 3. run_capture returns STATUS_STANDBY + REASON_UNSAFE_SYMLINK without unlinking or writing
+        with open(self.con_mode, "w", encoding="utf-8") as fh:
+            fh.write("0\n")
+        summary = wmp.run_capture(
+            allow_monitor_mode=True,
+            duration_s=0.05,
+            con_mode_path=self.con_mode,
+            lockfile=self.lockfile,
+            state_file=self.state_file,
+            jsonl_path=self.jsonl_file,
+            packet_source=_FakePacketSource([]),
+            poll_timeout_s=0.01,
+            env={},
+            usb_state_path=self.usb_state,
+            usb_functions_path=self.usb_functions,
+            command_runner=self._ok_runner,
+            sys_net_dir=self.sys_net_dir,
+        )
+        self.assertEqual(summary["status"], wmp.STATUS_STANDBY)
+        self.assertEqual(summary["reason"], wmp.REASON_UNSAFE_SYMLINK)
+        self.assertEqual(summary["detail"], "unsafe_symlink")
+        self.assertTrue(os.path.islink(self.state_file))
+        self.assertEqual(self._read_con_mode(), "0")
+
+    def test_missing_and_malformed_state_file_still_recovers_stuck_monitor_mode(self) -> None:
+        for case_name, content in (
+            ("missing", None),
+            ("malformed_json", "{not-valid-json"),
+            ("non_dict_json", "[1, 2, 3]\n"),
+        ):
+            with self.subTest(case=case_name):
+                with open(self.con_mode, "w", encoding="utf-8") as fh:
+                    fh.write("4\n")
+                if content is None:
+                    if os.path.exists(self.state_file):
+                        os.unlink(self.state_file)
+                else:
+                    with open(self.state_file, "w", encoding="utf-8") as fh:
+                        fh.write(content)
+                ctrl = wmp.ConModeController(
+                    con_mode_path=self.con_mode,
+                    state_path=self.state_file,
+                    env={},
+                    usb_state_path=self.usb_state,
+                    usb_functions_path=self.usb_functions,
+                    command_runner=self._ok_runner,
+                    sys_net_dir=self.sys_net_dir,
+                )
+                res = ctrl.watchdog_restore()
+                self.assertEqual(res["status"], wmp.STATUS_LIVE)
+                self.assertEqual(res["reason"], wmp.REASON_WATCHDOG_RESTORED)
+                self.assertTrue(res["restored"])
+                self.assertEqual(res["restored_con_mode"], wmp.CON_MODE_STA)
+                self.assertEqual(self._read_con_mode(), "0")
+
+    def test_invalid_original_con_mode_values_fall_back_to_sta_and_valid_preserved(self) -> None:
+        invalid_candidates = [True, False, -7, wmp.CON_MODE_MONITOR, 99, "2"]
+        for bad_val in invalid_candidates:
+            with self.subTest(path="watchdog_restore", bad_val=bad_val):
+                with open(self.con_mode, "w", encoding="utf-8") as fh:
+                    fh.write("4\n")
+                runtime.write_json_atomic(
+                    self.state_file,
+                    {"active": True, "pid": 12345, "original_con_mode": bad_val},
+                )
+                ctrl = wmp.ConModeController(
+                    con_mode_path=self.con_mode,
+                    state_path=self.state_file,
+                    env={},
+                    usb_state_path=self.usb_state,
+                    usb_functions_path=self.usb_functions,
+                    command_runner=self._ok_runner,
+                    sys_net_dir=self.sys_net_dir,
+                )
+                res = ctrl.watchdog_restore()
+                self.assertTrue(res["restored"])
+                self.assertEqual(res["restored_con_mode"], wmp.CON_MODE_STA)
+                self.assertEqual(self._read_con_mode(), "0")
+
+            with self.subTest(path="enter_monitor_mode", bad_val=bad_val):
+                with open(self.con_mode, "w", encoding="utf-8") as fh:
+                    fh.write("4\n")
+                runtime.write_json_atomic(
+                    self.state_file,
+                    {"active": True, "pid": 12345, "original_con_mode": bad_val},
+                )
+                ctrl = wmp.ConModeController(
+                    con_mode_path=self.con_mode,
+                    state_path=self.state_file,
+                    env={},
+                    usb_state_path=self.usb_state,
+                    usb_functions_path=self.usb_functions,
+                    command_runner=self._ok_runner,
+                    sys_net_dir=self.sys_net_dir,
+                )
+                entered, detail = ctrl.enter_monitor_mode()
+                self.assertTrue(entered, detail)
+                self.assertEqual(ctrl.original_mode, wmp.CON_MODE_STA)
+                restored = ctrl.restore()
+                self.assertTrue(restored["restored"])
+                self.assertEqual(restored["target"], wmp.CON_MODE_STA)
+                self.assertEqual(self._read_con_mode(), "0")
+
+        # Valid non-STA mode (2) must remain preserved in both paths
+        with open(self.con_mode, "w", encoding="utf-8") as fh:
+            fh.write("4\n")
+        runtime.write_json_atomic(
+            self.state_file,
+            {"active": True, "pid": 12345, "original_con_mode": 2},
+        )
+        ctrl_valid = wmp.ConModeController(
+            con_mode_path=self.con_mode,
+            state_path=self.state_file,
+            env={},
+            usb_state_path=self.usb_state,
+            usb_functions_path=self.usb_functions,
+            command_runner=self._ok_runner,
+            sys_net_dir=self.sys_net_dir,
+        )
+        entered_v, detail_v = ctrl_valid.enter_monitor_mode()
+        self.assertTrue(entered_v, detail_v)
+        self.assertEqual(ctrl_valid.original_mode, 2)
+        restored_v = ctrl_valid.restore()
+        self.assertTrue(restored_v["restored"])
+        self.assertEqual(restored_v["target"], 2)
+        self.assertEqual(self._read_con_mode(), "2")
+
+    def test_run_capture_forwards_sys_net_dir_to_raw_packet_source(self) -> None:
+        captured_kwargs: dict[str, object] = {}
+        custom_sys_net = Path(self.sys_net_dir)
+
+        # Verify RawPacketSource accepts PathLike directly
+        direct_src = wmp.RawPacketSource(iface="wlan0", sys_net_dir=custom_sys_net)
+        self.assertEqual(direct_src.sys_net_dir, os.fspath(custom_sys_net))
+
+        class _SpyPacketSource(_FakePacketSource):
+            def __init__(self, *, iface: str = wmp.DEFAULT_IFACE, sys_net_dir=wmp.DEFAULT_SYS_NET_DIR) -> None:
+                super().__init__([])
+                captured_kwargs["iface"] = iface
+                captured_kwargs["sys_net_dir"] = sys_net_dir
+
+        with mock.patch.object(wmp, "RawPacketSource", side_effect=_SpyPacketSource):
+            summary = wmp.run_capture(
+                allow_monitor_mode=True,
+                duration_s=0.05,
+                iface="wlan0",
+                con_mode_path=self.con_mode,
+                lockfile=self.lockfile,
+                state_file=self.state_file,
+                jsonl_path=self.jsonl_file,
+                packet_source=None,
+                poll_timeout_s=0.01,
+                env={},
+                usb_state_path=self.usb_state,
+                usb_functions_path=self.usb_functions,
+                command_runner=self._ok_runner,
+                sys_net_dir=custom_sys_net,
+            )
+
+        self.assertEqual(captured_kwargs.get("iface"), "wlan0")
+        self.assertEqual(captured_kwargs.get("sys_net_dir"), custom_sys_net)
+        self.assertEqual(summary["status"], wmp.STATUS_STANDBY)
+        self.assertEqual(summary["reason"], wmp.REASON_NO_FRAMES_CAPTURED)
+
+    def test_run_capture_preserves_specific_enter_monitor_mode_refusal_reasons(self) -> None:
+        cases = [
+            ("unsafe_symlink", wmp.REASON_UNSAFE_SYMLINK),
+            ("readback_failed:unsafe_symlink", wmp.REASON_UNSAFE_SYMLINK),
+            (wmp.REASON_WIFI_TRANSPORT_REFUSED, wmp.REASON_WIFI_TRANSPORT_REFUSED),
+            (wmp.REASON_USB_ADB_UNVERIFIED, wmp.REASON_USB_ADB_UNVERIFIED),
+            ("permission_denied", wmp.REASON_CON_MODE_UNAVAILABLE),
+        ]
+        for enter_detail, expected_reason in cases:
+            with self.subTest(enter_detail=enter_detail):
+                with mock.patch.object(
+                    wmp.ConModeController,
+                    "enter_monitor_mode",
+                    return_value=(False, enter_detail),
+                ):
+                    summary = wmp.run_capture(
+                        allow_monitor_mode=True,
+                        duration_s=0.05,
+                        con_mode_path=self.con_mode,
+                        lockfile=self.lockfile,
+                        state_file=self.state_file,
+                        jsonl_path=self.jsonl_file,
+                        packet_source=_FakePacketSource([]),
+                        poll_timeout_s=0.01,
+                        env={},
+                        usb_state_path=self.usb_state,
+                        usb_functions_path=self.usb_functions,
+                        command_runner=self._ok_runner,
+                        sys_net_dir=self.sys_net_dir,
+                    )
+                self.assertEqual(summary["status"], wmp.STATUS_STANDBY)
+                self.assertEqual(summary["reason"], expected_reason)
+                self.assertEqual(summary["detail"], enter_detail)
+
+    def test_run_capture_refusals_do_not_invoke_watchdog_or_mutate_sysfs_with_stale_state(self) -> None:
+        cases = [
+            (
+                "opt_in_refused",
+                False,
+                {},
+                wmp.REASON_OPT_IN_REQUIRED,
+            ),
+            (
+                "wifi_ssh_refused",
+                True,
+                {"SSH_CONNECTION": "192.168.1.50 51234 192.168.1.2 22"},
+                wmp.REASON_WIFI_TRANSPORT_REFUSED,
+            ),
+        ]
+        for case_name, allow_flag, run_env, expected_reason in cases:
+            with self.subTest(case=case_name):
+                with open(self.con_mode, "w", encoding="utf-8") as fh:
+                    fh.write("0\n")
+                runtime.write_json_atomic(
+                    self.state_file,
+                    {
+                        "active": True,
+                        "pid": 999999,
+                        "con_mode_path": self.con_mode,
+                        "original_con_mode": 1,
+                        "target_con_mode": 4,
+                        "ts": time.time() - 60.0,
+                    },
+                )
+                writes: list[int] = []
+                ip_calls: list[list[str]] = []
+                real_write = wmp._write_con_mode_value
+
+                def _track_write(path: str, value: int) -> str | None:
+                    writes.append(value)
+                    return real_write(path, value)
+
+                def _track_runner(cmd, timeout_s=5.0):
+                    argv = list(cmd)
+                    if argv[:3] == ["ip", "link", "set"]:
+                        ip_calls.append(argv)
+                    return self._ok_runner(cmd, timeout_s=timeout_s)
+
+                with mock.patch.object(wmp, "_write_con_mode_value", side_effect=_track_write):
+                    summary = wmp.run_capture(
+                        allow_monitor_mode=allow_flag,
+                        duration_s=0.05,
+                        con_mode_path=self.con_mode,
+                        lockfile=self.lockfile,
+                        state_file=self.state_file,
+                        jsonl_path=self.jsonl_file,
+                        packet_source=_FakePacketSource([]),
+                        poll_timeout_s=0.01,
+                        env=run_env,
+                        usb_state_path=self.usb_state,
+                        usb_functions_path=self.usb_functions,
+                        command_runner=_track_runner,
+                        sys_net_dir=self.sys_net_dir,
+                    )
+
+                self.assertEqual(summary["status"], wmp.STATUS_STANDBY)
+                self.assertEqual(summary["reason"], expected_reason)
+                self.assertIsNone(summary["watchdog"])
+                self.assertEqual(self._read_con_mode(), "0")
+                self.assertTrue(os.path.exists(self.state_file))
+                self.assertEqual(writes, [])
+                self.assertEqual(ip_calls, [])
+
+    def test_watchdog_restore_and_watchdog_only_clean_stale_state_without_mutating_non_monitor_con_mode(
+        self,
+    ) -> None:
+        for mode in ("controller", "watchdog_only"):
+            with self.subTest(mode=mode):
+                with open(self.con_mode, "w", encoding="utf-8") as fh:
+                    fh.write("0\n")
+                runtime.write_json_atomic(
+                    self.state_file,
+                    {
+                        "active": True,
+                        "pid": 999999,
+                        "con_mode_path": self.con_mode,
+                        "original_con_mode": 1,
+                        "target_con_mode": 4,
+                        "ts": time.time() - 60.0,
+                    },
+                )
+                writes: list[int] = []
+                ip_calls: list[list[str]] = []
+                real_write = wmp._write_con_mode_value
+
+                def _track_write(path: str, value: int) -> str | None:
+                    writes.append(value)
+                    return real_write(path, value)
+
+                def _track_runner(cmd, timeout_s=5.0):
+                    argv = list(cmd)
+                    if argv[:3] == ["ip", "link", "set"]:
+                        ip_calls.append(argv)
+                    return self._ok_runner(cmd, timeout_s=timeout_s)
+
+                with mock.patch.object(wmp, "_write_con_mode_value", side_effect=_track_write):
+                    if mode == "controller":
+                        ctrl = wmp.ConModeController(
+                            con_mode_path=self.con_mode,
+                            state_path=self.state_file,
+                            env={},
+                            usb_state_path=self.usb_state,
+                            usb_functions_path=self.usb_functions,
+                            command_runner=_track_runner,
+                            sys_net_dir=self.sys_net_dir,
+                        )
+                        res = ctrl.watchdog_restore()
+                    else:
+                        res = wmp.run_capture(
+                            watchdog_only=True,
+                            con_mode_path=self.con_mode,
+                            lockfile=self.lockfile,
+                            state_file=self.state_file,
+                            jsonl_path=self.jsonl_file,
+                            env={},
+                            usb_state_path=self.usb_state,
+                            usb_functions_path=self.usb_functions,
+                            command_runner=_track_runner,
+                            sys_net_dir=self.sys_net_dir,
+                        )
+                        self.assertEqual(res["kind"], "watchdog")
+
+                self.assertEqual(res["status"], wmp.STATUS_LIVE)
+                self.assertEqual(res["reason"], wmp.REASON_WATCHDOG_CLEAN)
+                self.assertFalse(res["restored"])
+                self.assertFalse(res["recovery_attempted"])
+                self.assertEqual(res["current_con_mode"], 0)
+                self.assertEqual(self._read_con_mode(), "0")
+                self.assertFalse(os.path.exists(self.state_file))
+                self.assertEqual(writes, [])
+                self.assertEqual(ip_calls, [])
 
 
 if __name__ == "__main__":
