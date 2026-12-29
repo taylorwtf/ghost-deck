@@ -3898,6 +3898,164 @@ class TestUsbEvictionAndSingleFileTamperCheck(unittest.TestCase):
         self.assertEqual(g1["status"], "FAIL")
         self.assertIn("forged USB eviction tamper not detected", g1["reason"])
 
+    def test_usb_pull_daemon_ticks_do_not_launder_forged_or_stripped_evictions_for_gate3(
+        self,
+    ) -> None:
+        from deck import usb_pull
+
+        created = self._seed_usb_segments(count=5, payload_size=512)
+        ledger_path = self.out_dir / "vault_ledger.jsonl"
+        key_path = self.out_dir / "vault_key.json"
+
+        # Attacker deletes a sealed USB capture and writes forged eviction state
+        victim_name, victim_path = created[0]
+        victim_path.unlink()
+
+        for label, tampered_payload in (
+            (
+                "forged_sig",
+                {
+                    "ts": "2026-01-01T00:00:00+0000",
+                    "status": "ok",
+                    "pulled": 0,
+                    "files": 4,
+                    "evicted": [victim_name],
+                    "eviction_sig_version": usb_pull.EVICTION_SIG_VERSION,
+                    "eviction_sig": "0" * 64,
+                },
+            ),
+            (
+                "stripped_sig",
+                {
+                    "ts": "2026-01-01T00:00:00+0000",
+                    "status": "ok",
+                    "pulled": 0,
+                    "files": 4,
+                    "evicted": [victim_name],
+                },
+            ),
+        ):
+            with self.subTest(case=label):
+                self.usb_state_path.write_text(
+                    json.dumps(tampered_payload), encoding="utf-8"
+                )
+
+                # Baseline before daemon ticks fails closed
+                ver_before = verify_ledger_and_files(
+                    ledger_path=ledger_path,
+                    key_path=key_path,
+                    ring_dirs=(self.ring_dir, self.usb_ring),
+                    check_files=True,
+                    usb_state_path=self.usb_state_path,
+                    usb_eviction_key_path=self.usb_eviction_key_path,
+                )
+                self.assertFalse(ver_before["passed"], ver_before)
+                self.assertIn(
+                    "eviction_sig_invalid",
+                    [e["err"] for e in ver_before["errors"]],
+                )
+
+                # Simulate repeated daemon ticks across channel_down, auth_unconfigured, and ok paths
+                with self.assertLogs("usb_pull", level="WARNING"):
+                    usb_pull._update_state_channel_down(
+                        state_path=str(self.usb_state_path),
+                        out_dir=str(self.usb_ring),
+                        token=self.usb_eviction_secret,
+                    )
+                    usb_pull._update_state_auth_unconfigured(
+                        state_path=str(self.usb_state_path),
+                        out_dir=str(self.usb_ring),
+                        token=self.usb_eviction_secret,
+                    )
+                    usb_pull._update_state_ok(
+                        pulled=0,
+                        newly_evicted=[],
+                        state_path=str(self.usb_state_path),
+                        out_dir=str(self.usb_ring),
+                        token=self.usb_eviction_secret,
+                    )
+
+                # Verification and Gate 3 must remain FAIL with eviction_sig_invalid + file_missing
+                ver_after = verify_ledger_and_files(
+                    ledger_path=ledger_path,
+                    key_path=key_path,
+                    ring_dirs=(self.ring_dir, self.usb_ring),
+                    check_files=True,
+                    usb_state_path=self.usb_state_path,
+                    usb_eviction_key_path=self.usb_eviction_key_path,
+                )
+                self.assertFalse(ver_after["passed"], ver_after)
+                err_codes = [e["err"] for e in ver_after["errors"]]
+                self.assertIn("eviction_sig_invalid", err_codes, ver_after)
+                self.assertIn("file_missing", err_codes, ver_after)
+
+                g3 = evaluate_gate_3(
+                    self.out_dir,
+                    ring_dirs=(self.ring_dir, self.usb_ring),
+                    check_files=True,
+                    usb_state_path=self.usb_state_path,
+                    usb_eviction_key_path=self.usb_eviction_key_path,
+                )
+                self.assertEqual(g3["status"], "FAIL", g3)
+
+    def test_legitimate_enforce_cap_eviction_survives_ticks_and_passes_gate3(self) -> None:
+        from deck import usb_pull
+
+        created = self._seed_usb_segments(count=5, payload_size=512)
+        ledger_path = self.out_dir / "vault_ledger.jsonl"
+        key_path = self.out_dir / "vault_key.json"
+
+        evicted_names: list[str] = []
+        _kept, ok = usb_pull.enforce_cap(
+            str(self.usb_ring),
+            cap=4 * 512,
+            reserve=0,
+            evicted_out=evicted_names,
+        )
+        self.assertTrue(ok)
+        self.assertEqual(evicted_names, [created[0][0]])
+
+        usb_pull._update_state_ok(
+            pulled=1,
+            newly_evicted=evicted_names,
+            state_path=str(self.usb_state_path),
+            out_dir=str(self.usb_ring),
+            token=self.usb_eviction_secret,
+        )
+        # Subsequent channel_down and clean ok ticks preserve valid signature
+        usb_pull._update_state_channel_down(
+            state_path=str(self.usb_state_path),
+            out_dir=str(self.usb_ring),
+            token=self.usb_eviction_secret,
+        )
+        usb_pull._update_state_ok(
+            pulled=0,
+            newly_evicted=[],
+            state_path=str(self.usb_state_path),
+            out_dir=str(self.usb_ring),
+            token=self.usb_eviction_secret,
+        )
+
+        ver = verify_ledger_and_files(
+            ledger_path=ledger_path,
+            key_path=key_path,
+            ring_dirs=(self.ring_dir, self.usb_ring),
+            check_files=True,
+            usb_state_path=self.usb_state_path,
+            usb_eviction_key_path=self.usb_eviction_key_path,
+        )
+        self.assertTrue(ver["passed"], ver)
+        self.assertEqual(ver["evicted_count"], 1)
+
+        g3 = evaluate_gate_3(
+            self.out_dir,
+            ring_dirs=(self.ring_dir, self.usb_ring),
+            check_files=True,
+            usb_state_path=self.usb_state_path,
+            usb_eviction_key_path=self.usb_eviction_key_path,
+        )
+        self.assertEqual(g3["status"], "PASS", g3)
+
 
 if __name__ == "__main__":
     unittest.main()
