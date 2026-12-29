@@ -94,8 +94,8 @@ class TestWifiPhyProbeParsers(unittest.TestCase):
         self.assertIsNone(failed["rssi"])
 
     def test_parse_ies_width_and_ftm_bits(self):
-        # HT Operation (tag 61): 22 bytes, byte[1] = 0x04 -> 40 MHz
-        ht_40 = _make_tlv(61, bytes([36, 0x04]) + bytes(20))
+        # HT Operation (tag 61): 22 bytes, byte[1] = 0x05 (STA width=1, SCA) -> 40 MHz
+        ht_40 = _make_tlv(61, bytes([36, 0x05]) + bytes(20))
         # VHT Operation (tag 192): byte[0] = 1 -> 80 MHz
         vht_80 = _make_tlv(192, bytes([1, 42, 0, 0, 0]))
         # Extended Capabilities (tag 127): 9 bytes, byte[8] = 0x40 (FTM responder only)
@@ -117,8 +117,28 @@ class TestWifiPhyProbeParsers(unittest.TestCase):
         bad = wifi_phy_probe.parse_ies("zzzz-not-hex")
         self.assertEqual(bad, {"width": None, "ftm_responder": None, "ftm_initiator": None})
 
+    def test_parse_ies_ht_secondary_channel_offset(self):
+        # IEEE 802.11-2020 Table 9-168: 40 MHz requires STA Channel Width (bit 2)
+        # AND a valid Secondary Channel Offset (1=SCA or 3=SCB).
+        cases = [
+            (0x00, "20 MHz"),  # STA width=0, SCN
+            (0x01, "20 MHz"),  # STA width=0, SCA
+            (0x03, "20 MHz"),  # STA width=0, SCB
+            (0x04, "20 MHz"),  # STA width=1, SCN (no secondary channel)
+            (0x05, "40 MHz"),  # STA width=1, SCA (secondary above)
+            (0x06, "20 MHz"),  # STA width=1, reserved offset
+            (0x07, "40 MHz"),  # STA width=1, SCB (secondary below)
+        ]
+        for op_info_byte1, expected_width in cases:
+            with self.subTest(op_info_byte1=hex(op_info_byte1)):
+                ht_ie = _make_tlv(61, bytes([36, op_info_byte1]) + bytes(20))
+                self.assertEqual(
+                    wifi_phy_probe.parse_ies(ht_ie.hex())["width"],
+                    expected_width,
+                )
+
     def test_parse_ies_vht_channel_widths(self):
-        ht_40 = _make_tlv(61, bytes([36, 0x04]) + bytes(20))
+        ht_40 = _make_tlv(61, bytes([36, 0x05]) + bytes(20))
         ht_20 = _make_tlv(61, bytes([36, 0x00]) + bytes(20))
 
         # IEEE 802.11-2016/2020 Table 9-274 (cw == 1)
@@ -242,7 +262,10 @@ class TestWifiPhyProbeParsers(unittest.TestCase):
 
     def test_parse_bss_beacon_ie_fallback_and_tlv_merge(self):
         vht_80 = _make_tlv(192, bytes([1, 42, 0, 0, 0]))
-        ht_40 = _make_tlv(61, bytes([36, 0x04]) + bytes(20))
+        vht_160 = _make_tlv(192, bytes([1, 42, 50, 0, 0]))
+        vht_80p80 = _make_tlv(192, bytes([1, 42, 155, 0, 0]))
+        ht_20 = _make_tlv(61, bytes([36, 0x00]) + bytes(20))
+        ht_40 = _make_tlv(61, bytes([36, 0x05]) + bytes(20))
         ext_cap_both = _make_tlv(127, bytes(8) + bytes([0xC0]))
         ext_cap_false = _make_tlv(127, bytes(8) + bytes([0x00]))
 
@@ -261,7 +284,8 @@ class TestWifiPhyProbeParsers(unittest.TestCase):
         self.assertIs(passive["ftm_initiator"], True)
         self.assertEqual(passive["ie"], beacon_hex)
 
-        # Merge ie= and beacon_ie=: ie wins where present, beacon_ie fills gaps
+        # Merge ie= and beacon_ie=: wider VHT width in beacon_ie beats HT-only ie,
+        # while ie= remains the raw IE blob and beacon_ie fills missing FTM bits.
         ie_hex = ht_40.hex()
         merged_raw = (
             "bssid=aa:bb:cc:dd:ee:02\n"
@@ -271,10 +295,49 @@ class TestWifiPhyProbeParsers(unittest.TestCase):
             f"beacon_ie={beacon_hex}\n"
         )
         merged = wifi_phy_probe.parse_bss(merged_raw)
-        self.assertEqual(merged["width"], "40 MHz")
+        self.assertEqual(merged["width"], "80 MHz")
         self.assertIs(merged["ftm_responder"], True)
         self.assertIs(merged["ftm_initiator"], True)
         self.assertEqual(merged["ie"], ie_hex)
+
+        # VHT 160 MHz in beacon_ie beats HT 20 MHz in ie
+        merged_160 = wifi_phy_probe.parse_bss(
+            "bssid=aa:bb:cc:dd:ee:06\n"
+            "freq=5180\n"
+            "level=-56\n"
+            f"ie={ht_20.hex()}\n"
+            f"beacon_ie={vht_160.hex()}\n"
+        )
+        self.assertEqual(merged_160["width"], "160 MHz")
+
+        # Wider VHT width in ie beats narrower HT width in beacon_ie
+        ie_wider = wifi_phy_probe.parse_bss(
+            "bssid=aa:bb:cc:dd:ee:07\n"
+            "freq=5180\n"
+            "level=-57\n"
+            f"ie={vht_80.hex()}\n"
+            f"beacon_ie={ht_40.hex()}\n"
+        )
+        self.assertEqual(ie_wider["width"], "80 MHz")
+
+        # Equal-rank widths (160 MHz vs 80+80 MHz) break ties in favor of ie
+        tie_160_ie = wifi_phy_probe.parse_bss(
+            "bssid=aa:bb:cc:dd:ee:08\n"
+            "freq=5180\n"
+            "level=-57\n"
+            f"ie={vht_160.hex()}\n"
+            f"beacon_ie={vht_80p80.hex()}\n"
+        )
+        self.assertEqual(tie_160_ie["width"], "160 MHz")
+
+        tie_80p80_ie = wifi_phy_probe.parse_bss(
+            "bssid=aa:bb:cc:dd:ee:09\n"
+            "freq=5180\n"
+            "level=-57\n"
+            f"ie={vht_80p80.hex()}\n"
+            f"beacon_ie={vht_160.hex()}\n"
+        )
+        self.assertEqual(tie_80p80_ie["width"], "80+80 MHz")
 
         # Preserve False booleans decoded from ie= instead of overwriting from beacon_ie=
         false_ie_hex = ext_cap_false.hex()
