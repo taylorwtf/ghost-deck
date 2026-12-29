@@ -1688,7 +1688,7 @@ _ATLAS_IN_CHUNK = 500
 _ATLAS_FLEET_SQL = """
 WITH ranked AS (
     SELECT
-        bssid, ssid, chan, mhz, rssi, first, last, node_id,
+        bssid, ssid, chan, mhz, rssi, node_id,
         LOWER(bssid) AS bssid_lc,
         ROW_NUMBER() OVER (
             PARTITION BY LOWER(bssid)
@@ -1697,25 +1697,37 @@ WITH ranked AS (
     FROM wifi
 ),
 counts AS (
-    SELECT LOWER(bssid) AS bssid_lc, COUNT(DISTINCT node_id) AS node_count
+    SELECT
+        LOWER(bssid) AS bssid_lc,
+        COUNT(DISTINCT node_id) AS node_count,
+        COALESCE(MIN(CASE WHEN first > 0 THEN first END), MIN(first)) AS min_first,
+        MAX(last) AS max_last
     FROM wifi
     GROUP BY LOWER(bssid)
 )
 SELECT
-    r.bssid, r.ssid, r.chan, r.mhz, r.rssi, r.first, r.last, r.node_id,
+    r.bssid, r.ssid, r.chan, r.mhz, r.rssi, c.min_first AS first, c.max_last AS last, r.node_id,
     c.node_count
 FROM ranked r
 JOIN counts c ON c.bssid_lc = r.bssid_lc
 WHERE r.rn = 1
-ORDER BY r.last DESC, r.bssid DESC
+ORDER BY c.max_last DESC, r.bssid DESC
 LIMIT ?
 """
 
 _ATLAS_FLEET_NODE_SQL = """
-SELECT bssid, ssid, chan, mhz, rssi, first, last, node_id, 1 AS node_count
+SELECT
+    bssid, ssid, chan, mhz, rssi,
+    COALESCE(min_pos_first, min_first) AS first,
+    max_last AS last,
+    node_id,
+    1 AS node_count
 FROM (
     SELECT
-        bssid, ssid, chan, mhz, rssi, first, last, node_id,
+        bssid, ssid, chan, mhz, rssi, node_id,
+        MIN(CASE WHEN first > 0 THEN first END) OVER (PARTITION BY LOWER(bssid)) AS min_pos_first,
+        MIN(first) OVER (PARTITION BY LOWER(bssid)) AS min_first,
+        MAX(last) OVER (PARTITION BY LOWER(bssid)) AS max_last,
         ROW_NUMBER() OVER (
             PARTITION BY LOWER(bssid)
             ORDER BY COALESCE(last, 0) DESC, bssid DESC
@@ -1729,10 +1741,16 @@ LIMIT ?
 """
 
 _ATLAS_LEGACY_SQL = """
-SELECT bssid, ssid, chan, mhz, rssi, first, last
+SELECT
+    bssid, ssid, chan, mhz, rssi,
+    COALESCE(min_pos_first, min_first) AS first,
+    max_last AS last
 FROM (
     SELECT
-        bssid, ssid, chan, mhz, rssi, first, last,
+        bssid, ssid, chan, mhz, rssi,
+        MIN(CASE WHEN first > 0 THEN first END) OVER (PARTITION BY LOWER(bssid)) AS min_pos_first,
+        MIN(first) OVER (PARTITION BY LOWER(bssid)) AS min_first,
+        MAX(last) OVER (PARTITION BY LOWER(bssid)) AS max_last,
         ROW_NUMBER() OVER (
             PARTITION BY LOWER(bssid)
             ORDER BY COALESCE(last, 0) DESC, bssid DESC
@@ -1813,7 +1831,7 @@ def atlas(n=24, node_id=None):
             for r in rows:
                 b = r[0]
                 first, last = r[5], r[6]
-                dwell_s = int(last - first) if (first is not None and last is not None) else 0
+                dwell_s = max(0, int(last - first)) if (first is not None and last is not None) else 0
                 out.append({"bssid": b, "oui": b[:8].upper(), "ssid": r[1], "chan": r[2],
                             "mhz": r[3], "rssi": r[4], "first": first, "last": last,
                             "dwell_s": dwell_s, "hist_n": hist.get("w:" + b, 0),
@@ -3639,7 +3657,7 @@ _WIFI_ROWS_COLS = (
 _WIFI_ROWS_FLEET_SQL = """
 WITH ranked AS (
     SELECT
-        bssid, ssid, chan, mhz, rssi, cipher, vendor, first, last, node_id,
+        bssid, ssid, chan, mhz, rssi, cipher, vendor, node_id,
         LOWER(bssid) AS bssid_lc,
         ROW_NUMBER() OVER (
             PARTITION BY LOWER(bssid)
@@ -3648,25 +3666,38 @@ WITH ranked AS (
     FROM wifi
 ),
 counts AS (
-    SELECT LOWER(bssid) AS bssid_lc, COUNT(DISTINCT node_id) AS node_count
+    SELECT
+        LOWER(bssid) AS bssid_lc,
+        COUNT(DISTINCT node_id) AS node_count,
+        COALESCE(MIN(CASE WHEN first > 0 THEN first END), MIN(first)) AS min_first,
+        MAX(last) AS max_last
     FROM wifi
     GROUP BY LOWER(bssid)
 )
 SELECT
-    r.bssid, r.ssid, r.chan, r.mhz, r.rssi, r.cipher, r.vendor, r.first, r.last, r.node_id,
+    r.bssid, r.ssid, r.chan, r.mhz, r.rssi, r.cipher, r.vendor,
+    c.min_first AS first, c.max_last AS last, r.node_id,
     c.node_count
 FROM ranked r
 JOIN counts c ON c.bssid_lc = r.bssid_lc
 WHERE r.rn = 1
-ORDER BY r.last DESC, r.bssid DESC
+ORDER BY c.max_last DESC, r.bssid DESC
 LIMIT ?
 """
 
 _WIFI_ROWS_FLEET_NODE_SQL = """
-SELECT bssid, ssid, chan, mhz, rssi, cipher, vendor, first, last, node_id, 1 AS node_count
+SELECT
+    bssid, ssid, chan, mhz, rssi, cipher, vendor,
+    COALESCE(min_pos_first, min_first) AS first,
+    max_last AS last,
+    node_id,
+    1 AS node_count
 FROM (
     SELECT
-        bssid, ssid, chan, mhz, rssi, cipher, vendor, first, last, node_id,
+        bssid, ssid, chan, mhz, rssi, cipher, vendor, node_id,
+        MIN(CASE WHEN first > 0 THEN first END) OVER (PARTITION BY LOWER(bssid)) AS min_pos_first,
+        MIN(first) OVER (PARTITION BY LOWER(bssid)) AS min_first,
+        MAX(last) OVER (PARTITION BY LOWER(bssid)) AS max_last,
         ROW_NUMBER() OVER (
             PARTITION BY LOWER(bssid)
             ORDER BY COALESCE(last, 0) DESC, bssid DESC
@@ -3680,10 +3711,16 @@ LIMIT ?
 """
 
 _WIFI_ROWS_LEGACY_SQL = """
-SELECT bssid, ssid, chan, mhz, rssi, cipher, vendor, first, last
+SELECT
+    bssid, ssid, chan, mhz, rssi, cipher, vendor,
+    COALESCE(min_pos_first, min_first) AS first,
+    max_last AS last
 FROM (
     SELECT
-        bssid, ssid, chan, mhz, rssi, cipher, vendor, first, last,
+        bssid, ssid, chan, mhz, rssi, cipher, vendor,
+        MIN(CASE WHEN first > 0 THEN first END) OVER (PARTITION BY LOWER(bssid)) AS min_pos_first,
+        MIN(first) OVER (PARTITION BY LOWER(bssid)) AS min_first,
+        MAX(last) OVER (PARTITION BY LOWER(bssid)) AS max_last,
         ROW_NUMBER() OVER (
             PARTITION BY LOWER(bssid)
             ORDER BY COALESCE(last, 0) DESC, bssid DESC
@@ -6790,8 +6827,26 @@ class H(BaseHTTPRequestHandler):
         with contextlib.closing(s2_db()) as c:
             if key.startswith("w:"):
                 r = c.execute(
-                    "SELECT bssid,ssid,chan,mhz,rssi,cipher,vendor,first,last FROM wifi WHERE bssid=? ORDER BY last DESC LIMIT 1",
-                    (key[2:],),
+                    """
+                    SELECT
+                        bssid, ssid, chan, mhz, rssi, cipher, vendor,
+                        COALESCE(min_pos_first, min_first) AS first,
+                        max_last AS last
+                    FROM (
+                        SELECT
+                            bssid, ssid, chan, mhz, rssi, cipher, vendor,
+                            MIN(CASE WHEN first > 0 THEN first END) OVER () AS min_pos_first,
+                            MIN(first) OVER () AS min_first,
+                            MAX(last) OVER () AS max_last,
+                            ROW_NUMBER() OVER (
+                                ORDER BY COALESCE(last, 0) DESC, bssid DESC
+                            ) AS rn
+                        FROM wifi
+                        WHERE LOWER(bssid) = ?
+                    )
+                    WHERE rn = 1
+                    """,
+                    (key[2:].lower(),),
                 ).fetchone()
                 if r:
                     out["facts"] = dict(zip(("bssid", "ssid", "chan", "mhz", "rssi", "cipher", "vendor", "first", "last"), r))
