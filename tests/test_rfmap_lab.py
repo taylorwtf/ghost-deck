@@ -7,6 +7,7 @@ import contextlib
 import errno
 import io
 import json
+import math
 import os
 import re
 import shutil
@@ -5920,6 +5921,435 @@ class TestCalibrationLockSerialization(unittest.TestCase):
             lines_after_5 = events_path.read_text(encoding="utf-8").splitlines()
             self.assertEqual(len(lines_after_5), 2)
             self.assertEqual(json.loads(lines_after_5[1])["active_room"], "living_room")
+
+
+class TestRfmapNumericAndCliBoundaryValidation(unittest.TestCase):
+    """Regression tests for NaN/Inf/bool/out-of-domain rejection across rfmap boundaries."""
+
+    def setUp(self) -> None:
+        self.tmpdir = Path(tempfile.mkdtemp(prefix="rfmap_val_test_"))
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def test_scorer_config_rejects_invalid_numeric_inputs(self) -> None:
+        # Default config is valid
+        cfg = ScorerConfig()
+        self.assertGreater(cfg.max_stale_sec, 0.0)
+
+        # Positive float fields must reject NaN, +/-Inf, 0, negative, and booleans
+        for field_name in ("max_stale_sec", "min_std_dbm", "min_perturbation_std"):
+            for bad in (
+                float("nan"),
+                float("inf"),
+                float("-inf"),
+                0.0,
+                -1.0,
+                True,
+                False,
+            ):
+                with self.subTest(field=field_name, value=bad):
+                    with self.assertRaises(ValueError):
+                        ScorerConfig(**{field_name: bad})
+
+        # Non-negative float fields accept 0.0 and reject NaN, +/-Inf, negative, booleans
+        for field_name in (
+            "quiet_energy_threshold",
+            "cosine_weight",
+            "bayes_weight",
+            "fresnel_alpha",
+        ):
+            ok_cfg = ScorerConfig(**{field_name: 0.0})
+            self.assertEqual(getattr(ok_cfg, field_name), 0.0)
+            for bad in (
+                float("nan"),
+                float("inf"),
+                float("-inf"),
+                -0.01,
+                True,
+                False,
+            ):
+                with self.subTest(field=field_name, value=bad):
+                    with self.assertRaises(ValueError):
+                        ScorerConfig(**{field_name: bad})
+
+        # Bounded [0.0, 1.0] field accepts endpoints and rejects out-of-bounds/non-finite/bool
+        self.assertEqual(ScorerConfig(occupied_prob_threshold=0.0).occupied_prob_threshold, 0.0)
+        self.assertEqual(ScorerConfig(occupied_prob_threshold=1.0).occupied_prob_threshold, 1.0)
+        for bad in (
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            -0.01,
+            1.01,
+            True,
+            False,
+        ):
+            with self.subTest(field="occupied_prob_threshold", value=bad):
+                with self.assertRaises(ValueError):
+                    ScorerConfig(occupied_prob_threshold=bad)
+
+        # Positive integer fields (>= 1) reject 0, negative, floats, NaN, and booleans
+        for field_name in ("min_calibration_samples", "target_calibration_samples"):
+            self.assertEqual(getattr(ScorerConfig(**{field_name: 1}), field_name), 1)
+            for bad in (0, -1, 1.5, float("nan"), float("inf"), True, False):
+                with self.subTest(field=field_name, value=bad):
+                    with self.assertRaises(ValueError):
+                        ScorerConfig(**{field_name: bad})
+
+    def test_scorer_staleness_guard_fails_closed_on_non_finite_now_and_mutated_config(
+        self,
+    ) -> None:
+        fp, cal, bssids = _build_synthetic_8room_fixture()
+        scorer = RoomOccupancyScorer(floorplan=fp, calibration=cal)
+        now = 1_750_000_000.0
+        # Live observation matching room 0 ("closet")
+        live_closet = {
+            b: {"rssi_dbm": -58.0 - (7.0 if idx == 0 else 0.0), "variance_dbm2": 3.5 if idx == 0 else 0.1}
+            for idx, b in enumerate(bssids)
+        }
+        baseline_res = scorer.score(live_closet, sample_ts=now, now=now)
+        self.assertEqual(baseline_res["overall_state"], STATE_OCCUPIED)
+
+        # Mutated non-finite / non-positive / boolean max_stale_sec fails closed to STANDBY
+        for bad_stale in (
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            0.0,
+            -5.0,
+            True,
+            False,
+        ):
+            with self.subTest(mutated_max_stale_sec=bad_stale):
+                scorer.cfg.max_stale_sec = bad_stale  # type: ignore[assignment]
+                res = scorer.score(live_closet, sample_ts=1000.0, now=now)
+                self.assertEqual(res["overall_state"], STATE_STANDBY)
+                self.assertEqual(res["reason"], REASON_STALE_RF_INPUT)
+                self.assertIsNone(res["active_room"])
+                self.assertTrue(
+                    all(
+                        r["state"] == STATE_STANDBY and r["reason"] == REASON_STALE_RF_INPUT
+                        for r in res["rooms"]
+                    )
+                )
+
+        # Non-finite / non-positive / boolean `now` fails closed to STANDBY with valid finite ts
+        scorer.cfg.max_stale_sec = 30.0
+        for bad_now in (
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            0.0,
+            -10.0,
+            True,
+            False,
+        ):
+            with self.subTest(now=bad_now):
+                res = scorer.score(live_closet, sample_ts=now, now=bad_now)  # type: ignore[arg-type]
+                self.assertEqual(res["overall_state"], STATE_STANDBY)
+                self.assertEqual(res["reason"], REASON_STALE_RF_INPUT)
+                self.assertIsNone(res["active_room"])
+                self.assertTrue(math.isfinite(res["ts"]))
+                self.assertIsInstance(res["ts_utc"], str)
+
+    def test_live_wpa_sampler_rejects_invalid_numeric_inputs(self) -> None:
+        stub = _StubWpaSignalClient(scan_results=[])
+
+        # window_max_age_s must be positive finite float
+        for bad in (float("nan"), float("inf"), float("-inf"), 0.0, -5.0, True, False):
+            with self.subTest(param="window_max_age_s", value=bad):
+                with self.assertRaises(ValueError):
+                    rfmap_live_wpa.LiveWpaSampler(window_max_age_s=bad, client=stub)
+
+        # min_scan_interval_s and scan_settle_s must be non-negative finite floats
+        for param in ("min_scan_interval_s", "scan_settle_s"):
+            with rfmap_live_wpa.LiveWpaSampler(**{param: 0.0, "client": stub}) as ok_sampler:
+                self.assertEqual(getattr(ok_sampler, param), 0.0)
+            for bad in (float("nan"), float("inf"), float("-inf"), -0.1, True, False):
+                with self.subTest(param=param, value=bad):
+                    with self.assertRaises(ValueError):
+                        rfmap_live_wpa.LiveWpaSampler(**{param: bad, "client": stub})
+
+        # window_max_samples and max_tracked_bssids must be integers >= 1
+        for param in ("window_max_samples", "max_tracked_bssids"):
+            for bad in (0, -1, 2.5, float("nan"), float("inf"), True, False):
+                with self.subTest(param=param, value=bad):
+                    with self.assertRaises(ValueError):
+                        rfmap_live_wpa.LiveWpaSampler(**{param: bad, "client": stub})
+
+        # sample_burst rejects invalid samples and interval_s
+        with rfmap_live_wpa.LiveWpaSampler(client=stub, sleep_fn=lambda _s: None) as sampler:
+            for bad_samples in (0, -1, 1.5, float("nan"), True, False):
+                with self.subTest(burst_samples=bad_samples):
+                    with self.assertRaises(ValueError):
+                        sampler.sample_burst(samples=bad_samples, interval_s=0.0)  # type: ignore[arg-type]
+            for bad_interval in (float("nan"), float("inf"), float("-inf"), -0.1, True, False):
+                with self.subTest(burst_interval=bad_interval):
+                    with self.assertRaises(ValueError):
+                        sampler.sample_burst(samples=1, interval_s=bad_interval)  # type: ignore[arg-type]
+
+    def test_worker_cli_rejects_malformed_numeric_flags_without_writing_state(self) -> None:
+        fp, cal, bssids = _build_synthetic_8room_fixture()
+        out_dir = self.tmpdir / "worker_out"
+        RoomCalibrationStore(out_dir / "room_calibration.json").save(cal)
+        stale_snap = self.tmpdir / "stale_snapshot.json"
+        write_json_atomic(
+            stale_snap,
+            {
+                "ts": 1000.0,
+                "bssids": {
+                    b: {"rssi_dbm": -58.0 - (7.0 if idx == 0 else 0.0), "variance_dbm2": 3.5}
+                    for idx, b in enumerate(bssids)
+                },
+            },
+        )
+        state_path = out_dir / "occupancy_state.json"
+
+        bad_flag_cases = [
+            ("--max-stale-sec", "nan"),
+            ("--max-stale-sec", "inf"),
+            ("--max-stale-sec", "-inf"),
+            ("--max-stale-sec", "0"),
+            ("--max-stale-sec", "-5"),
+            ("--interval-s", "nan"),
+            ("--interval-s", "inf"),
+            ("--interval-s", "0"),
+            ("--interval-s", "-1"),
+            ("--window-age-s", "nan"),
+            ("--window-age-s", "inf"),
+            ("--window-age-s", "0"),
+            ("--window-age-s", "-1"),
+            ("--once-interval-s", "nan"),
+            ("--once-interval-s", "inf"),
+            ("--once-interval-s", "-0.5"),
+            ("--min-scan-interval-s", "nan"),
+            ("--min-scan-interval-s", "inf"),
+            ("--min-scan-interval-s", "-0.5"),
+            ("--scan-settle-s", "nan"),
+            ("--scan-settle-s", "inf"),
+            ("--scan-settle-s", "-0.5"),
+            ("--once-samples", "0"),
+            ("--once-samples", "-1"),
+            ("--once-samples", "1.5"),
+            ("--window-samples", "0"),
+            ("--window-samples", "-1"),
+            ("--window-samples", "nan"),
+        ]
+        for flag, val in bad_flag_cases:
+            with self.subTest(flag=flag, val=val):
+                err_buf = io.StringIO()
+                with contextlib.redirect_stderr(err_buf):
+                    with self.assertRaises(SystemExit) as ctx:
+                        rfmap_worker.main(
+                            [
+                                "--out-dir",
+                                str(out_dir),
+                                "--input-file",
+                                str(stale_snap),
+                                flag,
+                                val,
+                            ]
+                        )
+                self.assertEqual(ctx.exception.code, 2)
+                self.assertFalse(state_path.exists())
+
+        # Direct subprocess execution verifies chroot script fallback and exit code
+        for bad_val in ("nan", "inf"):
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "deck" / "lab" / "rfmap" / "worker.py"),
+                    "--out-dir",
+                    str(out_dir),
+                    "--input-file",
+                    str(stale_snap),
+                    "--max-stale-sec",
+                    bad_val,
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertFalse(state_path.exists())
+
+    def test_calibrate_cli_and_runtime_reject_malformed_numeric_inputs(self) -> None:
+        out_dir = self.tmpdir / "cal_out"
+        bad_cli_cases = [
+            ("--interval-s", "nan"),
+            ("--interval-s", "inf"),
+            ("--interval-s", "-inf"),
+            ("--interval-s", "-0.1"),
+            ("--min-scan-interval-s", "nan"),
+            ("--min-scan-interval-s", "inf"),
+            ("--min-scan-interval-s", "-0.1"),
+            ("--scan-settle-s", "nan"),
+            ("--scan-settle-s", "inf"),
+            ("--scan-settle-s", "-0.1"),
+            ("--ceiling-z", "nan"),
+            ("--ceiling-z", "inf"),
+            ("--ceiling-z", "0"),
+            ("--ceiling-z", "-2.5"),
+            ("--samples", "0"),
+            ("--samples", "-1"),
+            ("--samples", "2.5"),
+            ("--min-samples", "0"),
+            ("--min-samples", "-1"),
+            ("--min-samples", "2"),
+            ("--min-samples", "3.5"),
+        ]
+        for flag, val in bad_cli_cases:
+            with self.subTest(flag=flag, val=val):
+                err_buf = io.StringIO()
+                with contextlib.redirect_stderr(err_buf):
+                    with self.assertRaises(SystemExit) as ctx:
+                        rfmap_calibrate.main(
+                            [
+                                "--mode",
+                                "quiet",
+                                "--out-dir",
+                                str(out_dir),
+                                flag,
+                                val,
+                            ]
+                        )
+                self.assertEqual(ctx.exception.code, 2)
+                self.assertFalse((out_dir / "room_calibration.json").exists())
+
+        # Direct subprocess check matching acceptance criteria
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(REPO_ROOT / "deck" / "lab" / "rfmap" / "calibrate.py"),
+                "--mode",
+                "quiet",
+                "--out-dir",
+                str(out_dir),
+                "--interval-s",
+                "nan",
+                "--min-scan-interval-s",
+                "nan",
+                "--scan-settle-s",
+                "nan",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertFalse((out_dir / "room_calibration.json").exists())
+
+        # Direct Python caller validation for collect_live_wpa_frames
+        stub = _StubWpaSignalClient(scan_results=[])
+        for bad_samples in (0, -1, 1.5, float("nan"), True, False):
+            with self.subTest(collect_samples=bad_samples):
+                with self.assertRaises(ValueError):
+                    rfmap_calibrate.collect_live_wpa_frames(
+                        samples=bad_samples,  # type: ignore[arg-type]
+                        interval_s=0.0,
+                        wpa_client=stub,
+                    )
+        for param in ("interval_s", "min_scan_interval_s", "scan_settle_s"):
+            for bad in (float("nan"), float("inf"), float("-inf"), -0.1, True, False):
+                kwargs: Dict[str, Any] = {
+                    "samples": 1,
+                    "interval_s": 0.0,
+                    "wpa_client": stub,
+                }
+                kwargs[param] = bad
+                with self.subTest(collect_param=param, value=bad):
+                    with self.assertRaises(ValueError):
+                        rfmap_calibrate.collect_live_wpa_frames(**kwargs)
+
+        # Direct Python caller validation for run_calibration
+        cal_path = out_dir / "room_calibration.json"
+        for bad_min in (0, 2, 3.5, float("nan"), True, False):
+            with self.subTest(min_samples=bad_min):
+                with self.assertRaises(ValueError):
+                    rfmap_calibrate.run_calibration(
+                        mode="quiet",
+                        calibration_path=cal_path,
+                        frames=[],
+                        min_samples=bad_min,  # type: ignore[arg-type]
+                    )
+        for bad_z in (float("nan"), float("inf"), float("-inf"), 0.0, -1.0, True, False):
+            with self.subTest(ceiling_z_m=bad_z):
+                with self.assertRaises(ValueError):
+                    rfmap_calibrate.run_calibration(
+                        mode="quiet",
+                        calibration_path=cal_path,
+                        frames=[],
+                        ceiling_z_m=bad_z,  # type: ignore[arg-type]
+                    )
+
+    def test_soak_cli_and_run_soak_reject_malformed_numeric_inputs(self) -> None:
+        out_dir = self.tmpdir / "soak_out"
+        bad_cli_cases = [
+            ("--interval", "nan"),
+            ("--interval", "inf"),
+            ("--interval", "-inf"),
+            ("--interval", "0"),
+            ("--interval", "-1"),
+            ("--rss-budget-mb", "nan"),
+            ("--rss-budget-mb", "inf"),
+            ("--rss-budget-mb", "-inf"),
+            ("--rss-budget-mb", "0"),
+            ("--rss-budget-mb", "-10"),
+            ("--samples", "0"),
+            ("--samples", "-1"),
+            ("--samples", "1.5"),
+            ("--samples", "nan"),
+        ]
+        for flag, val in bad_cli_cases:
+            with self.subTest(flag=flag, val=val):
+                err_buf = io.StringIO()
+                with contextlib.redirect_stderr(err_buf):
+                    with self.assertRaises(SystemExit) as ctx:
+                        rfmap_soak.main(["--out-dir", str(out_dir), flag, val])
+                self.assertEqual(ctx.exception.code, 2)
+                self.assertFalse(out_dir.exists())
+
+        # Direct subprocess checks matching acceptance criteria
+        for flag, val in (("--interval", "nan"), ("--rss-budget-mb", "inf")):
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "deck" / "lab" / "rfmap" / "soak.py"),
+                    "--out-dir",
+                    str(out_dir),
+                    flag,
+                    val,
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertFalse(out_dir.exists())
+
+        # Direct Python caller validation for run_soak
+        for bad_samples in (0, -1, 1.5, float("nan"), True, False):
+            with self.subTest(soak_samples=bad_samples):
+                with self.assertRaises(ValueError):
+                    rfmap_soak.run_soak(
+                        samples_count=bad_samples,  # type: ignore[arg-type]
+                        interval_sec=1.0,
+                        out_dir=out_dir,
+                    )
+        for param in ("interval_sec", "rss_budget_mb"):
+            for bad in (float("nan"), float("inf"), float("-inf"), 0.0, -5.0, True, False):
+                kwargs: Dict[str, Any] = {
+                    "samples_count": 1,
+                    "interval_sec": 1.0,
+                    "out_dir": out_dir,
+                    "rss_budget_mb": 350.0,
+                }
+                kwargs[param] = bad
+                with self.subTest(soak_param=param, value=bad):
+                    with self.assertRaises(ValueError):
+                        rfmap_soak.run_soak(**kwargs)
+        self.assertFalse(out_dir.exists())
 
 
 if __name__ == "__main__":
