@@ -1683,6 +1683,73 @@ def heat(hours=6, bucket=300, node_id=None):
     chans = sorted(grid.keys())
     return {"ts": now, "t0": t0, "bucket": bucket, "chans": chans, "grid": grid}
 
+
+_PRESENCE_HEAT_SQL = """
+SELECT
+    strftime('%Y-%m-%d', ts, 'unixepoch', 'localtime') AS day_str,
+    CAST(strftime('%H', ts, 'unixepoch', 'localtime') AS INTEGER) AS hr,
+    COUNT(*) AS cnt
+FROM rssi_hist
+WHERE ts >= ? AND ts <= ?
+GROUP BY day_str, hr
+"""
+
+_PRESENCE_HEAT_NODE_SQL = """
+SELECT
+    strftime('%Y-%m-%d', ts, 'unixepoch', 'localtime') AS day_str,
+    CAST(strftime('%H', ts, 'unixepoch', 'localtime') AS INTEGER) AS hr,
+    COUNT(*) AS cnt
+FROM rssi_hist
+WHERE ts >= ? AND ts <= ? AND +node_id = ?
+GROUP BY day_str, hr
+"""
+
+
+def _presence_heat_query_spec(t0, now_ts, *, has_node=False, node_id=None):
+    """Return (sql, params) for a single indexed 7-day x 24-hour presence query."""
+    t0_f = float(t0)
+    now_f = float(now_ts)
+    if has_node and node_id is not None:
+        return _PRESENCE_HEAT_NODE_SQL, (t0_f, now_f, node_id)
+    return _PRESENCE_HEAT_SQL, (t0_f, now_f)
+
+
+def presence_heat(now=None, node_id=None):
+    """Aggregate rssi_hist detections into a 7-day x 24-hour local-time matrix."""
+    now_ts = time.time() if now is None else float(now)
+    now_lt = time.localtime(now_ts)
+    y, m, d = now_lt.tm_year, now_lt.tm_mon, now_lt.tm_mday
+    day_map = {}
+    for dd in range(7):
+        mid_ts = time.mktime((y, m, d - dd, 12, 0, 0, 0, 0, -1))
+        day_map[time.strftime("%Y-%m-%d", time.localtime(mid_ts))] = dd
+    t0 = time.mktime((y, m, d - 6, 0, 0, 0, 0, 0, -1))
+    days = [[0] * 24 for _ in range(7)]
+    rows = []
+    with contextlib.closing(s2_db()) as c:
+        effective_node = node_id
+        has_node = False
+        if node_id is not None:
+            has_node = table_has_column(c, "rssi_hist", "node_id")
+            if not has_node:
+                if node_id != get_local_node_id():
+                    return {"ts": round(now_ts), "t0": round(t0), "days": days, "peak": 0, "total": 0}
+                effective_node = None
+        sql, params = _presence_heat_query_spec(t0, now_ts, has_node=has_node, node_id=effective_node)
+        rows = c.execute(sql, params).fetchall()
+    peak = 0
+    total = 0
+    for day_str, hr, cnt in rows:
+        dd = day_map.get(day_str)
+        if dd is None or hr is None or not (0 <= hr < 24):
+            continue
+        val = int(cnt)
+        days[dd][hr] = val
+        total += val
+        if val > peak:
+            peak = val
+    return {"ts": round(now_ts), "t0": round(t0), "days": days, "peak": peak, "total": total}
+
 _ATLAS_IN_CHUNK = 500
 
 _ATLAS_FLEET_SQL = """
@@ -6999,6 +7066,16 @@ class H(BaseHTTPRequestHandler):
                 self._send(400, json.dumps({"ok": False, "err": "invalid_node_id"}))
                 return
             self._send(200, json.dumps(heat(node_id=node_id)))
+        elif path_only == "/api/presence_heat":
+            node_id, ok_nid = _parse_node_id_query(self.path)
+            if not ok_nid:
+                self._send(400, json.dumps({"ok": False, "err": "invalid_node_id"}))
+                return
+            try:
+                self._send(200, json.dumps(presence_heat(node_id=node_id), separators=(",", ":")))
+            except Exception:
+                LOGGER.exception("API error on %s", path_only)
+                self._send_json_error(500, "internal server error")
         elif path_only == "/api/atlas":
             node_id, ok_nid = _parse_node_id_query(self.path)
             if not ok_nid:
