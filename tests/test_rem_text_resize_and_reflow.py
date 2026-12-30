@@ -1591,6 +1591,106 @@ class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
             finally:
                 ctx.close()
 
+    def test_mobile_statpill_sub_wraps_without_clipping_or_overflow(self):
+        status_texts = (
+            ("monitoring", "MONITORING · TB-X704V · STANDBY"),
+            ("alert_active", "ALERT ACTIVE · TB-X704V · STANDBY"),
+            ("cached_sync", "CACHED 12m AGO · SYNC · TB-X704V · STANDBY"),
+            ("contacts_live", "CONTACTS LIVE · TB-X704V · LIVE"),
+        )
+        viewports = (
+            (320, 568),
+            (360, 640),
+            (600, 960),
+        )
+        for vw, vh in viewports:
+            ctx, page = self._open_deck(vw, vh)
+            try:
+                page.evaluate("() => { if (typeof pauseLiveLink === 'function') pauseLiveLink(); }")
+                for root_px in ("16px", "32px"):
+                    page.evaluate("(sz) => { document.documentElement.style.fontSize = sz; }", root_px)
+                    for state_name, sub_text in status_texts:
+                        with self.subTest(viewport=f"{vw}x{vh}", root_font_size=root_px, state=state_name):
+                            m = page.evaluate(
+                                """(text) => {
+                                    const sub = document.getElementById('sub');
+                                    const statpill = document.getElementById('statpill');
+                                    const light = document.getElementById('light');
+                                    const word = document.getElementById('word');
+                                    const clockbox = document.getElementById('clockbox');
+                                    const ribbon = document.getElementById('ribbon');
+                                    const tbtns = document.getElementById('tbtns');
+                                    sub.textContent = text;
+                                    void sub.offsetHeight;
+                                    const rectOf = (el) => {
+                                        const r = el.getBoundingClientRect();
+                                        return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height };
+                                    };
+                                    const subCS = getComputedStyle(sub);
+                                    const statpillCS = getComputedStyle(statpill);
+                                    const clockCS = getComputedStyle(clockbox);
+                                    return {
+                                        vw: window.innerWidth,
+                                        docScrollW: document.documentElement.scrollWidth,
+                                        subScrollW: sub.scrollWidth,
+                                        subClientW: sub.clientWidth,
+                                        subWhiteSpace: subCS.whiteSpace,
+                                        subOverflow: subCS.overflow,
+                                        subRect: rectOf(sub),
+                                        statpillRect: rectOf(statpill),
+                                        statpillOrder: statpillCS.order,
+                                        clockOrder: clockCS.order,
+                                        lightRect: rectOf(light),
+                                        wordRect: rectOf(word),
+                                        clockRect: rectOf(clockbox),
+                                        ribbonRect: rectOf(ribbon),
+                                        tbtnsRect: rectOf(tbtns),
+                                    };
+                                }""",
+                                sub_text,
+                            )
+                            self.assertEqual(m["clockOrder"], "2")
+                            self.assertEqual(m["statpillOrder"], "3")
+                            self.assertEqual(m["subWhiteSpace"], "normal")
+                            self.assertEqual(m["subOverflow"], "visible")
+                            self.assertGreater(
+                                m["subClientW"],
+                                0,
+                                f"#sub collapsed to 0px width at {vw}x{vh} {root_px} {state_name}: {m}",
+                            )
+                            self.assertLessEqual(
+                                m["subScrollW"],
+                                m["subClientW"] + 1.0,
+                                f"#sub clipped horizontally at {vw}x{vh} {root_px} {state_name}: {m}",
+                            )
+                            self.assertLessEqual(
+                                m["docScrollW"],
+                                vw + 1.0,
+                                f"Document overflowed horizontally at {vw}x{vh} {root_px} {state_name}: {m}",
+                            )
+                            self.assertGreaterEqual(
+                                m["lightRect"]["width"],
+                                5.5,
+                                f"#light status LED shrank when #sub wrapped at {vw}x{vh} {root_px} {state_name}: {m}",
+                            )
+                            self.assertGreaterEqual(
+                                m["statpillRect"]["top"],
+                                m["wordRect"]["bottom"] - 0.5,
+                                f"#statpill should sit below #word at {vw}x{vh} {root_px} {state_name}: {m}",
+                            )
+                            self.assertGreaterEqual(
+                                m["statpillRect"]["top"],
+                                m["clockRect"]["bottom"] - 0.5,
+                                f"#statpill should sit below #clockbox at {vw}x{vh} {root_px} {state_name}: {m}",
+                            )
+                            self.assertLessEqual(
+                                m["statpillRect"]["bottom"],
+                                m["ribbonRect"]["top"] + 0.5,
+                                f"#statpill should sit above #ribbon at {vw}x{vh} {root_px} {state_name}: {m}",
+                            )
+            finally:
+                ctx.close()
+
     def test_contact_tables_zero_clipping_at_100_and_200_percent(self):
         viewports = (
             (960, 600),
