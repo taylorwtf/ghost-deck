@@ -3935,6 +3935,149 @@ class TestSocketFallbackRotationAndCli(unittest.TestCase):
             with open(victim_path, "r", encoding="utf-8") as fh:
                 self.assertEqual(fh.read(), "UNTOUCHED\n")
 
+    def test_summary_readers_refuse_fifo_without_blocking(self):
+        td = tempfile.mkdtemp(prefix="mlab_fifo_guard_")
+        self.addCleanup(shutil.rmtree, td, True)
+        state_fifo = os.path.join(td, "state.fifo")
+        events_fifo = os.path.join(td, "events.fifo")
+        os.mkfifo(state_fifo)
+        os.mkfifo(events_fifo)
+
+        t0 = time.monotonic()
+        state = wml.read_motion_state(state_fifo)
+        events = wml.read_motion_events(events_fifo, limit=10)
+        elapsed = time.monotonic() - t0
+
+        self.assertLess(elapsed, 0.5)
+        self.assertEqual(state["state"], "STANDBY")
+        self.assertEqual(state["link_status"], "STANDBY")
+        self.assertTrue(state["reason"].startswith("STATE_READ_ERROR:"))
+        self.assertEqual(events, [])
+
+    def test_summary_readers_reject_leaf_symlinks(self):
+        td = tempfile.mkdtemp(prefix="mlab_symlink_guard_")
+        self.addCleanup(shutil.rmtree, td, True)
+        secret_state = os.path.join(td, "secret_state.json")
+        secret_events = os.path.join(td, "secret_events.jsonl")
+        with open(secret_state, "w", encoding="utf-8") as fh:
+            json.dump({"state": "OCCUPIED", "link_status": "LIVE", "bssid": "aa:bb:cc:dd:ee:ff"}, fh)
+        with open(secret_events, "w", encoding="utf-8") as fh:
+            fh.write('{"event": "state_transition", "to": "OCCUPIED"}\n')
+
+        state_link = os.path.join(td, "state_link.json")
+        events_link = os.path.join(td, "events_link.jsonl")
+        broken_link = os.path.join(td, "broken_state_link.json")
+        os.symlink(secret_state, state_link)
+        os.symlink(secret_events, events_link)
+        os.symlink(os.path.join(td, "does_not_exist.json"), broken_link)
+
+        state = wml.read_motion_state(state_link)
+        self.assertEqual(state["state"], "STANDBY")
+        self.assertTrue(state["reason"].startswith("STATE_READ_ERROR:"))
+        self.assertIsNone(state["bssid"])
+
+        broken_state = wml.read_motion_state(broken_link)
+        self.assertEqual(broken_state["state"], "STANDBY")
+        self.assertTrue(broken_state["reason"].startswith("STATE_READ_ERROR:"))
+
+        events = wml.read_motion_events(events_link, limit=10)
+        self.assertEqual(events, [])
+
+    def test_summary_readers_reject_oversized_state_and_events(self):
+        td = tempfile.mkdtemp(prefix="mlab_oversized_guard_")
+        self.addCleanup(shutil.rmtree, td, True)
+
+        big_state = os.path.join(td, "big_state.json")
+        pad = "a" * (wml.DEFAULT_MAX_JSON_READ_BYTES + 64)
+        with open(big_state, "w", encoding="utf-8") as fh:
+            json.dump({"state": "OCCUPIED", "link_status": "LIVE", "pad": pad}, fh)
+        self.assertGreater(os.path.getsize(big_state), wml.DEFAULT_MAX_JSON_READ_BYTES)
+
+        state = wml.read_motion_state(big_state)
+        self.assertEqual(state["state"], "STANDBY")
+        self.assertEqual(state["link_status"], "STANDBY")
+        self.assertTrue(state["reason"].startswith("STATE_READ_ERROR:"))
+
+        big_events = os.path.join(td, "big_events.jsonl")
+        with open(big_events, "wb") as fh:
+            fh.write(b'{"event": "state_transition", "to": "OCCUPIED"}\n')
+            fh.truncate(wml.DEFAULT_MAX_JSONL_READ_BYTES + 1)
+        self.assertGreater(os.path.getsize(big_events), wml.DEFAULT_MAX_JSONL_READ_BYTES)
+
+        events = wml.read_motion_events(big_events, limit=10)
+        self.assertEqual(events, [])
+
+    def test_read_motion_events_and_summary_json_enforce_strict_rfc8259_json(self):
+        import contextlib
+        import io
+
+        td = tempfile.mkdtemp(prefix="mlab_strict_json_")
+        self.addCleanup(shutil.rmtree, td, True)
+        state_path = os.path.join(td, "state.json")
+        events_path = os.path.join(td, "events.jsonl")
+
+        with open(state_path, "w", encoding="utf-8") as fh:
+            json.dump(
+                {
+                    "state": "OCCUPIED",
+                    "link_status": "LIVE",
+                    "reason": "RSSI_VARIANCE",
+                    "source": "wpa_supplicant",
+                    "ts_epoch": time.time(),
+                },
+                fh,
+            )
+
+        raw_lines = (
+            b'{"event": "state_transition", "to": "OCCUPIED", "z_score": NaN}\r\n'
+            b'{"event": "state_transition", "to": "STILL", "z_score": Infinity}\r'
+            b'{"event": "state_transition", "to": "STANDBY", "z_score": -Infinity}\n'
+            b'{"event": "state_transition", "to": "OCCUPIED", "z_score": 3.1, "note": "bad-\xff-utf8"}\r\n'
+            b'{"event": "sample", "z_score": 1.2}\n'
+        )
+        with open(events_path, "wb") as fh:
+            fh.write(raw_lines)
+
+        events = wml.read_motion_events(events_path, limit=10, transitions_only=True)
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["z_score"], 3.1)
+        self.assertIn("\ufffd", events[0]["note"])
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = wml.main(
+                [
+                    "--summary",
+                    "--json",
+                    "--state-file",
+                    state_path,
+                    "--events-file",
+                    events_path,
+                ]
+            )
+        self.assertEqual(rc, 0)
+        parsed = json.loads(out.getvalue(), parse_constant=wml._reject_json_constant)
+        self.assertEqual(parsed["state"], "OCCUPIED")
+        self.assertEqual(len(parsed["recent_transitions"]), 1)
+        self.assertEqual(parsed["recent_transitions"][0]["z_score"], 3.1)
+
+        with mock.patch.object(
+            wml,
+            "build_summary",
+            return_value={"state": "OCCUPIED", "z_score": float("nan")},
+        ):
+            with self.assertRaises(ValueError):
+                wml.main(
+                    [
+                        "--summary",
+                        "--json",
+                        "--state-file",
+                        state_path,
+                        "--events-file",
+                        events_path,
+                    ]
+                )
+
 
 if __name__ == "__main__":
     unittest.main()
