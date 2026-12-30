@@ -2777,6 +2777,97 @@ class TestLiveWpaSamplerAndWorkerLifecycle(unittest.TestCase):
             self.assertEqual(len(sampler._windows["aa:bb:cc:dd:ee:01"]), 1)
             self.assertEqual(obs_aged["aa:bb:cc:dd:ee:01"]["variance_dbm2"], 0.0)
 
+    def test_default_max_tracked_bssids_is_256(self) -> None:
+        self.assertEqual(rfmap_live_wpa.DEFAULT_MAX_TRACKED_BSSIDS, 256)
+        stub = _StubWpaSignalClient()
+        with rfmap_live_wpa.LiveWpaSampler(client=stub) as sampler:
+            self.assertEqual(sampler.max_tracked_bssids, 256)
+
+    def test_dense_scans_preserve_strong_home_ap_variance(self) -> None:
+        home_bssid = "00:00:00:00:00:01"
+        for total_aps in (75, 130):
+            with self.subTest(total_aps=total_aps):
+                mono = [100.0]
+                wall = [1_750_000_000.0]
+                scan_results = []
+                for scan_idx in range(10):
+                    home_rssi = -45.0 if scan_idx % 2 == 0 else -55.0
+                    # Place strong home AP first so insertion-order eviction would drop it
+                    rows = [{"bssid": home_bssid, "rssi_dbm": home_rssi}]
+                    for i in range(1, total_aps):
+                        bssid = f"aa:bb:cc:dd:{(i >> 8) & 0xFF:02x}:{i & 0xFF:02x}"
+                        neighbor_rssi = -70.0 - float(i % 25)
+                        rows.append({"bssid": bssid, "rssi_dbm": neighbor_rssi})
+                    scan_results.append((rows, None))
+
+                stub = _StubWpaSignalClient(scan_results=scan_results)
+                with rfmap_live_wpa.LiveWpaSampler(
+                    client=stub,
+                    min_scan_interval_s=0.0,
+                    scan_settle_s=0.0,
+                    max_tracked_bssids=64,
+                    monotonic_fn=lambda: mono[0],
+                    time_fn=lambda: wall[0],
+                ) as sampler:
+                    variances = []
+                    for scan_idx in range(10):
+                        obs, _ = sampler()
+                        assert obs is not None
+                        self.assertLessEqual(len(sampler._windows), 64)
+                        self.assertIn(home_bssid, sampler._windows)
+                        variances.append(obs[home_bssid]["variance_dbm2"])
+                        mono[0] += 2.0
+                        wall[0] += 2.0
+
+                    # Scan 0 has 1 sample (ZERO-MOCK: variance 0.0); scans 1..9 must stay non-zero
+                    self.assertEqual(variances[0], 0.0)
+                    for scan_idx in range(1, 10):
+                        self.assertGreater(variances[scan_idx], 0.0)
+                    self.assertAlmostEqual(variances[-1], 25.0, places=4)
+
+    def test_prune_windows_tie_breakers_sample_count_and_bssid(self) -> None:
+        mono = [10.0]
+        wall = [1_750_000_000.0]
+        # Scan 1: establish ee:02; Scan 2: ee:02 (2 samples) vs ee:01 & ee:03 (1 sample) at same RSSI.
+        # Cap=2 must keep ee:02 (higher sample count) and ee:03 (higher BSSID string than ee:01),
+        # even when row order is reversed on Scan 3.
+        stub = _StubWpaSignalClient(
+            scan_results=[
+                ([{"bssid": "aa:bb:cc:dd:ee:02", "rssi_dbm": -65.0}], None),
+                ([
+                    {"bssid": "aa:bb:cc:dd:ee:03", "rssi_dbm": -65.0},
+                    {"bssid": "aa:bb:cc:dd:ee:02", "rssi_dbm": -65.0},
+                    {"bssid": "aa:bb:cc:dd:ee:01", "rssi_dbm": -65.0},
+                ], None),
+                ([
+                    {"bssid": "aa:bb:cc:dd:ee:01", "rssi_dbm": -65.0},
+                    {"bssid": "aa:bb:cc:dd:ee:02", "rssi_dbm": -65.0},
+                    {"bssid": "aa:bb:cc:dd:ee:03", "rssi_dbm": -65.0},
+                ], None),
+            ]
+        )
+        with rfmap_live_wpa.LiveWpaSampler(
+            client=stub,
+            min_scan_interval_s=0.0,
+            scan_settle_s=0.0,
+            max_tracked_bssids=2,
+            monotonic_fn=lambda: mono[0],
+            time_fn=lambda: wall[0],
+        ) as sampler:
+            sampler()
+            mono[0] += 1.0
+            sampler()
+            self.assertEqual(
+                set(sampler._windows.keys()),
+                {"aa:bb:cc:dd:ee:02", "aa:bb:cc:dd:ee:03"},
+            )
+            mono[0] += 1.0
+            sampler()
+            self.assertEqual(
+                set(sampler._windows.keys()),
+                {"aa:bb:cc:dd:ee:02", "aa:bb:cc:dd:ee:03"},
+            )
+
     def test_calibrate_live_wpa_frames_triggers_scan_and_closes_socket(self) -> None:
         stub = _StubWpaSignalClient(
             scan_results=[
