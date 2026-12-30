@@ -422,7 +422,8 @@ const STYLE = `
 .amap aside h2{font-size:0.625rem;letter-spacing:.16em;text-transform:uppercase;color:${P.faint};
  margin:0;padding:14px 14px 6px}
 .amap #tray{overflow-y:auto;flex:1 9999 auto;min-height:120px;touch-action:pan-y}
-.amap .tray-tools{display:flex;flex-wrap:wrap;align-items:center;padding:10px 14px;border-bottom:1px solid #0E141D}
+.amap.edit #tray{min-height:270px}
+.amap .tray-tools{display:flex;flex-wrap:wrap;align-items:center;padding:6px 14px;border-bottom:1px solid #0E141D}
 .amap .tray-tools>button{margin:3px 6px 3px 0}
 .amap .item{position:relative;display:flex;align-items:center;padding:8px 14px;min-height:52px;height:auto;cursor:pointer;
  border-bottom:1px solid #0E141D;transition:background .12s}
@@ -434,9 +435,8 @@ const STYLE = `
 .amap .item .drag-grip:active{cursor:grabbing}
 .amap .sw{width:9px;height:9px;border-radius:50%;flex:0 0 auto;background:${P.off}}
 .amap .sw.on{background:${P.lamp};box-shadow:0 0 9px ${P.lamp}}
-.amap .item .nm{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:${P.txt}}
-.amap.edit .item .nm{white-space:normal;word-wrap:break-word;overflow-wrap:break-word;text-overflow:clip;line-height:1.25}
-.amap .item .sub{color:${P.faint};font-variant-numeric:tabular-nums}
+.amap .item .nm{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:clip;white-space:normal;word-wrap:break-word;overflow-wrap:break-word;line-height:1.25;color:${P.txt}}
+.amap .item .sub{flex:0 0 auto;white-space:nowrap;color:${P.faint};font-variant-numeric:tabular-nums}
 .amap .item input{flex:1;min-width:0;min-height:44px;padding:4px 8px;background:${P.bg};color:${P.txt};border:1px solid #627394;border-color:var(--ui-border-default,#627394);border-radius:3px;font:inherit}
 .amap .item input:hover{border-color:#8aa0c8;border-color:var(--ui-border-hover,#8aa0c8)}
 .amap #hint{padding:10px 14px;color:${P.faint};font-size:0.65625rem;letter-spacing:.04em;border-top:1px solid ${P.line};
@@ -532,7 +532,7 @@ const STYLE = `
  .amap #stage{min-height:260px}
  .amap.edit main{flex-direction:column}
  .amap.edit #stage{flex:1 0 260px;min-height:260px}
- .amap.edit aside{display:flex;width:100%;max-width:100%;flex:0 1 auto;max-height:55vh;border-left:0;border-top:1px solid ${P.line};min-height:0}
+ .amap.edit aside{display:flex;width:100%;max-width:100%;flex:0 1 auto;max-height:80vh;border-left:0;border-top:1px solid ${P.line};min-height:0}
  .amap #toast{position:fixed;top:auto;bottom:16px;max-width:calc(100% - 24px);max-height:calc(100vh - 32px);transform:translateX(-50%) translateY(6px)}
 }
 `;
@@ -2785,6 +2785,7 @@ class MapCore {
           var nm = document.createElement("span");
           nm.className = "nm";
           nm.textContent = nmText;
+          nm.title = nmText;
           var sub = document.createElement("span");
           sub.className = "sub";
           if (subColor) sub.style.color = subColor;
@@ -2835,6 +2836,7 @@ class MapCore {
           }
           if (item.nmText !== nmText) {
             item.nm.textContent = nmText;
+            item.nm.title = nmText;
             item.nmText = nmText;
           }
           if (item.subColor !== subColor) {

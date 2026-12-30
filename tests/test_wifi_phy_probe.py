@@ -94,7 +94,81 @@ class TestWifiPhyProbeParsers(unittest.TestCase):
 
         failed = wifi_phy_probe.parse_signal_poll("FAIL\n")
         self.assertEqual(failed["status"], "STANDBY")
+        self.assertEqual(failed["reason"], "NO_SIGNAL_POLL")
         self.assertIsNone(failed["rssi"])
+
+    def test_parse_signal_poll_filters_sentinels_and_validates_bounds(self):
+        # 1. Connected link with prima NOISE=9999 sentinel stays LIVE; noise becomes None
+        #    and summarize_unverified_fields keeps noise in STANDBY.
+        connected_bad_noise = wifi_phy_probe.parse_signal_poll(
+            "RSSI=-54\nLINKSPEED=433\nNOISE=9999\nFREQUENCY=5180\n"
+        )
+        self.assertEqual(connected_bad_noise["status"], "LIVE")
+        self.assertEqual(connected_bad_noise["reason"], "OK")
+        self.assertEqual(connected_bad_noise["rssi"], -54)
+        self.assertIsNone(connected_bad_noise["noise"])
+        self.assertEqual(connected_bad_noise["freq"], 5180)
+        self.assertEqual(connected_bad_noise["linkspeed"], 433)
+        self.assertEqual(connected_bad_noise["raw"]["NOISE"], "9999")
+        field_status = wifi_phy_probe.summarize_unverified_fields(connected_bad_noise, [])
+        self.assertTrue(field_status["noise"].startswith("STANDBY:"))
+
+        # 2. Disconnected prima radio sentinel reply -> STANDBY / WIFI_DISCONNECTED, all 4 fields None
+        disconnected = wifi_phy_probe.parse_signal_poll(
+            "RSSI=-9999\nLINKSPEED=0\nNOISE=9999\nFREQUENCY=0\n"
+        )
+        self.assertEqual(disconnected["status"], "STANDBY")
+        self.assertEqual(disconnected["reason"], "WIFI_DISCONNECTED")
+        self.assertIsNone(disconnected["rssi"])
+        self.assertIsNone(disconnected["noise"])
+        self.assertIsNone(disconnected["freq"])
+        self.assertIsNone(disconnected["linkspeed"])
+        self.assertEqual(
+            disconnected["raw"],
+            {"RSSI": "-9999", "LINKSPEED": "0", "NOISE": "9999", "FREQUENCY": "0"},
+        )
+        disconnected_fields = wifi_phy_probe.summarize_unverified_fields(disconnected, [])
+        self.assertTrue(disconnected_fields["noise"].startswith("STANDBY:"))
+
+        # 3. Zero sentinels and non-positive link fields
+        zeros = wifi_phy_probe.parse_signal_poll(
+            "RSSI=0\nNOISE=0\nFREQUENCY=0\nLINKSPEED=-1\n"
+        )
+        self.assertEqual(zeros["status"], "STANDBY")
+        self.assertEqual(zeros["reason"], "WIFI_DISCONNECTED")
+        self.assertIsNone(zeros["rssi"])
+        self.assertIsNone(zeros["noise"])
+        self.assertIsNone(zeros["freq"])
+        self.assertIsNone(zeros["linkspeed"])
+
+        # 4. Exact dBm boundaries [-120, -1] accepted; out-of-range rejected
+        low_bound = wifi_phy_probe.parse_signal_poll(
+            "RSSI=-120\nNOISE=-1\nFREQUENCY=2412\nLINKSPEED=1\n"
+        )
+        self.assertEqual(low_bound["status"], "LIVE")
+        self.assertEqual(low_bound["reason"], "OK")
+        self.assertEqual(low_bound["rssi"], -120)
+        self.assertEqual(low_bound["noise"], -1)
+        self.assertEqual(low_bound["freq"], 2412)
+        self.assertEqual(low_bound["linkspeed"], 1)
+
+        high_bound = wifi_phy_probe.parse_signal_poll(
+            "RSSI=-1\nNOISE=-120\nFREQUENCY=5180\nLINKSPEED=866\n"
+        )
+        self.assertEqual(high_bound["status"], "LIVE")
+        self.assertEqual(high_bound["reason"], "OK")
+        self.assertEqual(high_bound["rssi"], -1)
+        self.assertEqual(high_bound["noise"], -120)
+
+        out_of_bounds = wifi_phy_probe.parse_signal_poll(
+            "RSSI=-121\nNOISE=1\nFREQUENCY=-2412\nLINKSPEED=0\n"
+        )
+        self.assertEqual(out_of_bounds["status"], "STANDBY")
+        self.assertEqual(out_of_bounds["reason"], "WIFI_DISCONNECTED")
+        self.assertIsNone(out_of_bounds["rssi"])
+        self.assertIsNone(out_of_bounds["noise"])
+        self.assertIsNone(out_of_bounds["freq"])
+        self.assertIsNone(out_of_bounds["linkspeed"])
 
     def test_parse_ies_width_and_ftm_bits(self):
         # HT Operation (tag 61): 22 bytes, byte[1] = 0x05 (STA width=1, SCA) -> 40 MHz
@@ -469,6 +543,112 @@ class TestWifiPhyProbeRuntime(unittest.TestCase):
                 bss_row,
                 ("aa:bb:cc:dd:ee:ff", "MyLabAP", 5180, -54, -92, None, 2, 987654321, "80 MHz", 1, 0),
             )
+        finally:
+            conn.close()
+            server.stop()
+
+    def test_disconnected_signal_poll_sentinels_degrade_to_standby_and_store_nulls(self):
+        sock_path = os.path.join(self.tmpdir, "disconnected_wlan0")
+        db_path = os.path.join(self.tmpdir, "disconnected.db")
+        jsonl_path = os.path.join(self.tmpdir, "disconnected.jsonl")
+        responses = {
+            "SIGNAL_POLL": "RSSI=-9999\nLINKSPEED=0\nNOISE=9999\nFREQUENCY=0\n",
+            "SCAN_RESULTS": "bssid / frequency / signal level / flags / ssid\n",
+        }
+        server = _FakeWpaServer(sock_path, responses)
+        server.start()
+        conn = wifi_phy_probe.init_lab_db(db_path)
+        try:
+            # 1. Disconnected sentinels + empty scan -> STANDBY / WIFI_DISCONNECTED, NULLs in SQLite
+            cycle = wifi_phy_probe.probe_once(
+                sock_path=sock_path,
+                db_conn=conn,
+                jsonl_path=jsonl_path,
+                timeout=1.0,
+            )
+            self.assertEqual(cycle["status"], "STANDBY")
+            self.assertEqual(cycle["reason"], "WIFI_DISCONNECTED")
+            self.assertEqual(cycle["bss_count"], 0)
+            self.assertEqual(cycle["signal_poll"]["status"], "STANDBY")
+            self.assertEqual(cycle["signal_poll"]["reason"], "WIFI_DISCONNECTED")
+            self.assertIsNone(cycle["signal_poll"]["rssi"])
+            self.assertIsNone(cycle["signal_poll"]["noise"])
+            self.assertIsNone(cycle["signal_poll"]["freq"])
+            self.assertIsNone(cycle["signal_poll"]["linkspeed"])
+            self.assertTrue(cycle["unverified_prima_fields"]["noise"].startswith("STANDBY:"))
+
+            cycle_row = conn.execute("SELECT status, bss_count FROM probe_cycles").fetchone()
+            self.assertEqual(cycle_row, ("STANDBY", 0))
+            sig_row = conn.execute(
+                "SELECT status, rssi, noise, freq, linkspeed, raw_json FROM signal_poll"
+            ).fetchone()
+            self.assertEqual(sig_row[:5], ("STANDBY", None, None, None, None))
+            self.assertEqual(
+                json.loads(sig_row[5]),
+                {"RSSI": "-9999", "LINKSPEED": "0", "NOISE": "9999", "FREQUENCY": "0"},
+            )
+            with open(jsonl_path, encoding="utf-8") as fh:
+                doc = json.loads(fh.readline())
+            self.assertEqual(doc["status"], "STANDBY")
+            self.assertEqual(doc["reason"], "WIFI_DISCONNECTED")
+            self.assertIsNone(doc["signal_poll"]["rssi"])
+            self.assertIsNone(doc["signal_poll"]["noise"])
+
+            # 2. Disconnected sentinels + valid BSS -> cycle stays LIVE, signal_poll stores STANDBY + NULLs
+            bssid = "aa:bb:cc:dd:ee:99"
+            responses["SCAN_RESULTS"] = (
+                "bssid / frequency / signal level / flags / ssid\n"
+                f"{bssid}\t5180\t-57\t[WPA2-PSK-CCMP][ESS]\tScanOnlyAP\n"
+            )
+            responses[f"BSS {bssid}"] = f"bssid={bssid}\nfreq=5180\nlevel=-57\nssid=ScanOnlyAP\n"
+            cycle_bss = wifi_phy_probe.probe_once(
+                sock_path=sock_path,
+                db_conn=conn,
+                timeout=1.0,
+            )
+            self.assertEqual(cycle_bss["status"], "LIVE")
+            self.assertEqual(cycle_bss["reason"], "OK")
+            self.assertEqual(cycle_bss["bss_count"], 1)
+            self.assertEqual(cycle_bss["signal_poll"]["status"], "STANDBY")
+            self.assertEqual(cycle_bss["signal_poll"]["reason"], "WIFI_DISCONNECTED")
+            self.assertIsNone(cycle_bss["signal_poll"]["rssi"])
+            self.assertIsNone(cycle_bss["signal_poll"]["noise"])
+            self.assertTrue(cycle_bss["unverified_prima_fields"]["noise"].startswith("STANDBY:"))
+            latest_sig = conn.execute(
+                "SELECT status, rssi, noise, freq, linkspeed FROM signal_poll ORDER BY rowid DESC LIMIT 1"
+            ).fetchone()
+            self.assertEqual(latest_sig, ("STANDBY", None, None, None, None))
+
+            # 3. Connected SIGNAL_POLL with sentinel NOISE=9999 -> LIVE, noise NULL & STANDBY
+            responses["SIGNAL_POLL"] = "RSSI=-53\nNOISE=9999\nFREQUENCY=5180\nLINKSPEED=433\n"
+            responses["SCAN_RESULTS"] = "bssid / frequency / signal level / flags / ssid\n"
+            cycle_live_bad_noise = wifi_phy_probe.probe_once(
+                sock_path=sock_path,
+                db_conn=conn,
+                timeout=1.0,
+            )
+            self.assertEqual(cycle_live_bad_noise["status"], "LIVE")
+            self.assertEqual(cycle_live_bad_noise["reason"], "OK")
+            self.assertEqual(cycle_live_bad_noise["signal_poll"]["rssi"], -53)
+            self.assertIsNone(cycle_live_bad_noise["signal_poll"]["noise"])
+            self.assertTrue(
+                cycle_live_bad_noise["unverified_prima_fields"]["noise"].startswith("STANDBY:")
+            )
+            latest_sig = conn.execute(
+                "SELECT status, rssi, noise, freq, linkspeed FROM signal_poll ORDER BY rowid DESC LIMIT 1"
+            ).fetchone()
+            self.assertEqual(latest_sig, ("LIVE", -53, None, 5180, 433))
+
+            # 4. Empty/FAIL SIGNAL_POLL + empty SCAN_RESULTS falls back to NO_LIVE_WIFI
+            responses["SIGNAL_POLL"] = "FAIL\n"
+            responses["SCAN_RESULTS"] = "bssid / frequency / signal level / flags / ssid\n"
+            cycle_empty = wifi_phy_probe.probe_once(
+                sock_path=sock_path,
+                db_conn=conn,
+                timeout=1.0,
+            )
+            self.assertEqual(cycle_empty["status"], "STANDBY")
+            self.assertEqual(cycle_empty["reason"], "NO_LIVE_WIFI")
         finally:
             conn.close()
             server.stop()
