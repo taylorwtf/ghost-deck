@@ -2146,36 +2146,106 @@ def lte_truth(hours=24):
             t0 = now - win_s
             out["window_start"] = t0
             out["window_end"] = now
-            rows = c.execute("select ts,sim,data from cells where ts>? order by ts", (t0,)).fetchall()
             per = {}
             sim = None
             sim_ts = None
-            for ts, s_, data in rows:
-                ts_f = float(ts)
-                if s_:
-                    sim = s_
-                    sim_ts = ts_f
-                b = int((ts_f - t0) // bucket_s)
-                if b < 0:
-                    b = 0
-                elif b >= bucket_count:
-                    b = bucket_count - 1
-                for r in _parse_cells_payload(data):
-                    pci = r.get("pci")
-                    earfcn = r.get("earfcn")
-                    k = (pci, earfcn)
-                    e = per.get(k)
-                    if e is None:
-                        e = {"pci": pci, "earfcn": earfcn, "hits": [], "buckets": set()}
-                        per[k] = e
-                    e["hits"].append(ts_f)
-                    e["buckets"].add(b)
+            if win_s <= _CELLS_CACHE_WINDOW_S:
+                with _CELLS_CACHE_LOCK:
+                    _sync_cells_cache_locked(c, now, req_t0=t0)
+                    min_mb = int(t0 // 60)
+                    for mb, bucket in _CELLS_CACHE["minutes"].items():
+                        if mb < min_mb:
+                            continue
+                        b_sim_ts = bucket[1]
+                        if b_sim_ts is not None and b_sim_ts > t0:
+                            if sim_ts is None or b_sim_ts >= sim_ts:
+                                sim = bucket[0]
+                                sim_ts = b_sim_ts
+                        for node_cells in bucket[2].values():
+                            for k, agg in node_cells.items():
+                                agg_last = agg[2]
+                                if agg_last <= t0:
+                                    continue
+                                agg_first = agg[1]
+                                eff_first = agg_first if agg_first > t0 else agg_last
+                                e = per.get(k)
+                                if e is None:
+                                    e = {
+                                        "pci": k[0],
+                                        "earfcn": k[1],
+                                        "n": agg[0],
+                                        "first": eff_first,
+                                        "last": agg_last,
+                                        "buckets": set(),
+                                    }
+                                    per[k] = e
+                                else:
+                                    e["n"] += agg[0]
+                                    if eff_first < e["first"]:
+                                        e["first"] = eff_first
+                                    if agg_last > e["last"]:
+                                        e["last"] = agg_last
+                                b1 = int((eff_first - t0) // bucket_s)
+                                if b1 < 0:
+                                    b1 = 0
+                                elif b1 >= bucket_count:
+                                    b1 = bucket_count - 1
+                                e["buckets"].add(b1)
+                                b2 = int((agg_last - t0) // bucket_s)
+                                if b2 < 0:
+                                    b2 = 0
+                                elif b2 >= bucket_count:
+                                    b2 = bucket_count - 1
+                                if b2 != b1:
+                                    e["buckets"].add(b2)
+            else:
+                cur = c.execute("select ts,sim,data from cells where ts>? order by ts", (t0,))
+                while True:
+                    batch = cur.fetchmany(_CELLS_CACHE_BATCH_SIZE)
+                    if not batch:
+                        break
+                    for ts, s_, data in batch:
+                        if not _valid_finite_ts(ts):
+                            continue
+                        ts_f = float(ts)
+                        if s_:
+                            sim = s_
+                            sim_ts = ts_f
+                        b = int((ts_f - t0) // bucket_s)
+                        if b < 0:
+                            b = 0
+                        elif b >= bucket_count:
+                            b = bucket_count - 1
+                        for r in _parse_cells_payload(data):
+                            pci = r.get("pci")
+                            earfcn = r.get("earfcn")
+                            if isinstance(pci, (dict, list)) or isinstance(earfcn, (dict, list)):
+                                continue
+                            k = (pci, earfcn)
+                            e = per.get(k)
+                            if e is None:
+                                e = {
+                                    "pci": pci,
+                                    "earfcn": earfcn,
+                                    "n": 1,
+                                    "first": ts_f,
+                                    "last": ts_f,
+                                    "buckets": {b},
+                                }
+                                per[k] = e
+                            else:
+                                e["n"] += 1
+                                if ts_f < e["first"]:
+                                    e["first"] = ts_f
+                                if ts_f > e["last"]:
+                                    e["last"] = ts_f
+                                e["buckets"].add(b)
             cells = []
             ordered = sorted(
                 per.items(),
                 key=lambda kv: (
-                    -len(kv[1]["hits"]),
-                    -kv[1]["hits"][-1],
+                    -kv[1]["n"],
+                    -kv[1]["last"],
                     kv[1]["pci"] is None,
                     str(kv[1]["pci"]),
                     kv[1]["earfcn"] is None,
@@ -2187,9 +2257,9 @@ def lte_truth(hours=24):
                 cells.append({
                     "pci": e["pci"],
                     "earfcn": e["earfcn"],
-                    "n": len(e["hits"]),
-                    "first": e["hits"][0],
-                    "last": e["hits"][-1],
+                    "n": e["n"],
+                    "first": e["first"],
+                    "last": e["last"],
                     "bucket_runs": runs,
                     "active_buckets": len(e["buckets"]),
                 })
@@ -2935,7 +3005,7 @@ def do_action(p, auth_token=None):
                 )
             c.execute("INSERT OR REPLACE INTO watch VALUES(?,?)", (wkey, time.time()))
             c.commit()
-        invalidate_field_cache()
+        invalidate_field_cache(clear_cells=False)
         evt("CTRL", "watch " + wkey); return {"ok": True}
     if p.get("action") == "watch_del" and p.get("key"):
         raw_key = str(p["key"])
@@ -2957,7 +3027,7 @@ def do_action(p, auth_token=None):
             else:
                 c.execute("DELETE FROM watch WHERE key=? OR key=?", (wkey, raw_key))
             c.commit()
-        invalidate_field_cache()
+        invalidate_field_cache(clear_cells=False)
         evt("CTRL", "unwatch " + wkey); return {"ok": True}
     if p.get("action") == "note_set" and p.get("key") is not None:
         raw_key = str(p["key"])
@@ -3990,27 +4060,33 @@ def hist_bundle(node_id=None):
     try:
         with contextlib.closing(s2_db()) as c:
             local_nid = get_local_node_id()
-            out["phy"] = _query_hist_phy(c, nowS - 86400, node_id=node_id, local_nid=local_nid)
+            t0 = nowS - 86400
+            out["phy"] = _query_hist_phy(c, t0, node_id=node_id, local_nid=local_nid)
             seen_hours = collections.defaultdict(set)
-            if node_id is not None and table_has_column(c, "cells", "node_id"):
-                cell_cur = c.execute(
-                    "select ts,sim,data from cells where node_id=? and ts>?",
-                    (node_id, nowS - 86400),
-                )
-            elif node_id is not None and node_id != local_nid:
-                cell_cur = ()
-            else:
-                cell_cur = c.execute(
-                    "select ts,sim,data from cells where ts>?",
-                    (nowS - 86400,),
-                )
-            for (ts, sim, data) in cell_cur:
-                lst = _parse_cells_payload(data)
-                if not lst:
-                    continue
-                hb = int(ts // 3600) * 3600
-                for r in lst:
-                    seen_hours[hb].add((r.get("pci"), r.get("earfcn")))
+            with _CELLS_CACHE_LOCK:
+                _sync_cells_cache_locked(c, nowS, req_t0=t0)
+                has_node_id = _CELLS_CACHE["has_node_id"]
+                if node_id is not None and not has_node_id and node_id != local_nid:
+                    pass
+                else:
+                    min_mb = int(t0 // 60)
+                    filter_node = node_id is not None and has_node_id
+                    for mb, bucket in _CELLS_CACHE["minutes"].items():
+                        if mb < min_mb:
+                            continue
+                        hb = (mb // 60) * 3600
+                        if filter_node:
+                            node_cells = bucket[2].get(node_id)
+                            if not node_cells:
+                                continue
+                            for k, agg in node_cells.items():
+                                if agg[2] > t0:
+                                    seen_hours[hb].add(k)
+                        else:
+                            for node_cells in bucket[2].values():
+                                for k, agg in node_cells.items():
+                                    if agg[2] > t0:
+                                        seen_hours[hb].add(k)
             out["cellcounts"] = [[h, len(v)] for h, v in sorted(seen_hours.items())]
     except Exception:
         pass
@@ -4599,7 +4675,7 @@ def fleet_ingest(payload, now=None, authenticated_node_id=None):
         c.close()
 
     invalidate_s2_cache()
-    invalidate_field_cache()
+    invalidate_field_cache(clear_cells=False)
     counts = {tbl: len(rows) for tbl, rows in validated.items()}
     return {
         "ok": True,
@@ -5147,6 +5223,269 @@ def _rfdb_identity():
         return None
 
 
+_CELLS_CACHE_LOCK = threading.Lock()
+_CELLS_CACHE_WINDOW_S = 86400
+_CELLS_CACHE_EVICT_MARGIN_S = 120
+_CELLS_CACHE_BATCH_SIZE = 1000
+_CELLS_CACHE = {
+    "initialized": False,
+    "db_id": None,
+    "has_node_id": False,
+    "last_rowid": 0,
+    "last_row_sig": None,
+    "floor_ts": 0.0,
+    "minutes": {},
+    "key_pool": {},
+}
+
+
+def _reset_cells_cache_locked():
+    _CELLS_CACHE["initialized"] = False
+    _CELLS_CACHE["db_id"] = None
+    _CELLS_CACHE["has_node_id"] = False
+    _CELLS_CACHE["last_rowid"] = 0
+    _CELLS_CACHE["last_row_sig"] = None
+    _CELLS_CACHE["floor_ts"] = 0.0
+    _CELLS_CACHE["minutes"].clear()
+    _CELLS_CACHE["key_pool"].clear()
+
+
+def invalidate_cells_cache():
+    with _CELLS_CACHE_LOCK:
+        _reset_cells_cache_locked()
+
+
+def _fold_mib_fp(mib_seq, ts_f, fp):
+    if mib_seq is None:
+        return [[ts_f, ts_f, fp]]
+    last_run = mib_seq[-1]
+    if ts_f >= last_run[1]:
+        if last_run[2] == fp:
+            last_run[1] = ts_f
+        else:
+            mib_seq.append([ts_f, ts_f, fp])
+        return mib_seq
+    first_run = mib_seq[0]
+    if ts_f <= first_run[0]:
+        if first_run[2] == fp:
+            first_run[0] = ts_f
+        else:
+            mib_seq.insert(0, [ts_f, ts_f, fp])
+        return mib_seq
+    for idx, run in enumerate(mib_seq):
+        if run[0] <= ts_f <= run[1]:
+            if run[2] == fp:
+                return mib_seq
+            mib_seq[idx:idx + 1] = [
+                [run[0], ts_f, run[2]],
+                [ts_f, ts_f, fp],
+                [ts_f, run[1], run[2]],
+            ]
+            return mib_seq
+        if idx + 1 < len(mib_seq) and run[1] < ts_f < mib_seq[idx + 1][0]:
+            if run[2] == fp:
+                run[1] = ts_f
+            elif mib_seq[idx + 1][2] == fp:
+                mib_seq[idx + 1][0] = ts_f
+            else:
+                mib_seq.insert(idx + 1, [ts_f, ts_f, fp])
+            return mib_seq
+    return mib_seq
+
+
+def _fold_cells_row(minutes, key_pool, ts_f, sim_val, data, node_key):
+    mb = int(ts_f // 60)
+    bucket = minutes.get(mb)
+    if bucket is None:
+        bucket = [None, None, {}]
+        minutes[mb] = bucket
+    if sim_val:
+        cur_sim_ts = bucket[1]
+        if cur_sim_ts is None or ts_f >= cur_sim_ts:
+            bucket[0] = sys.intern(sim_val) if isinstance(sim_val, str) else sim_val
+            bucket[1] = ts_f
+    cells_list = _parse_cells_payload(data)
+    if not cells_list:
+        return
+    nodes_map = bucket[2]
+    if isinstance(node_key, str):
+        node_key = sys.intern(node_key)
+    node_cells = nodes_map.get(node_key)
+    if node_cells is None:
+        node_cells = {}
+        nodes_map[node_key] = node_cells
+    for cell in cells_list:
+        pci = cell.get("pci")
+        earfcn = cell.get("earfcn")
+        if isinstance(pci, (dict, list)) or isinstance(earfcn, (dict, list)):
+            continue
+        raw_k = (pci, earfcn)
+        k = key_pool.get(raw_k)
+        if k is None:
+            k = raw_k
+            if len(key_pool) < 8192:
+                key_pool[k] = k
+        sig = _parse_lte_dbm(cell.get("rsrp"))
+        if sig is None:
+            sig = _parse_lte_dbm(cell.get("rssi"))
+        fp = mib_fp(cell.get("mib"))
+        if fp:
+            fp = sys.intern(fp)
+        agg = node_cells.get(k)
+        if agg is None:
+            node_cells[k] = [
+                1,
+                ts_f,
+                ts_f,
+                sig,
+                sig is None,
+                fp if fp else None,
+            ]
+        else:
+            if fp:
+                cur_mib = agg[5]
+                if cur_mib is None:
+                    agg[5] = fp
+                elif isinstance(cur_mib, str):
+                    if cur_mib != fp:
+                        agg[5] = _fold_mib_fp([[agg[1], agg[2], cur_mib]], ts_f, fp)
+                else:
+                    agg[5] = _fold_mib_fp(cur_mib, ts_f, fp)
+            agg[0] += 1
+            if ts_f < agg[1]:
+                agg[1] = ts_f
+            if ts_f > agg[2]:
+                agg[2] = ts_f
+            if sig is not None:
+                if agg[3] is None or sig > agg[3]:
+                    agg[3] = sig
+            else:
+                agg[4] = True
+
+
+def _evict_cells_cache_locked(now):
+    retain_cutoff = now - (_CELLS_CACHE_WINDOW_S + _CELLS_CACHE_EVICT_MARGIN_S)
+    min_keep_mb = int(retain_cutoff // 60)
+    minutes = _CELLS_CACHE["minutes"]
+    stale = [mb for mb in minutes if mb < min_keep_mb]
+    for mb in stale:
+        del minutes[mb]
+    if retain_cutoff > _CELLS_CACHE["floor_ts"]:
+        _CELLS_CACHE["floor_ts"] = retain_cutoff
+
+
+def _sync_cells_cache_locked(conn, now, req_t0=None):
+    try:
+        db_id = _rfdb_identity()
+        has_node_id = table_has_column(conn, "cells", "node_id")
+        tail_row = conn.execute(
+            "SELECT rowid, ts, sim, data FROM cells ORDER BY rowid DESC LIMIT 1"
+        ).fetchone()
+        if tail_row is not None and tail_row[0] is not None:
+            db_max_rowid = int(tail_row[0])
+            tail_sig = (tail_row[1], tail_row[2], tail_row[3])
+        else:
+            db_max_rowid = 0
+            tail_sig = None
+
+        retain_cutoff = now - (_CELLS_CACHE_WINDOW_S + _CELLS_CACHE_EVICT_MARGIN_S)
+        need_rebuild = (
+            not _CELLS_CACHE["initialized"]
+            or db_id is None
+            or _CELLS_CACHE["db_id"] != db_id
+            or _CELLS_CACHE["has_node_id"] != has_node_id
+            or db_max_rowid < _CELLS_CACHE["last_rowid"]
+            or (req_t0 is not None and req_t0 < _CELLS_CACHE["floor_ts"])
+        )
+        if not need_rebuild and _CELLS_CACHE["last_rowid"] > 0:
+            if db_max_rowid == _CELLS_CACHE["last_rowid"]:
+                if tail_sig != _CELLS_CACHE["last_row_sig"]:
+                    need_rebuild = True
+            else:
+                anchor = conn.execute(
+                    "SELECT ts, sim, data FROM cells WHERE rowid = ?",
+                    (_CELLS_CACHE["last_rowid"],),
+                ).fetchone()
+                if anchor is None or (anchor[0], anchor[1], anchor[2]) != _CELLS_CACHE["last_row_sig"]:
+                    need_rebuild = True
+
+        minutes = _CELLS_CACHE["minutes"]
+        key_pool = _CELLS_CACHE["key_pool"]
+        if need_rebuild:
+            _reset_cells_cache_locked()
+            minutes = _CELLS_CACHE["minutes"]
+            key_pool = _CELLS_CACHE["key_pool"]
+            if db_max_rowid > 0:
+                if has_node_id:
+                    cur = conn.execute(
+                        "SELECT rowid, ts, sim, data, node_id FROM cells WHERE ts >= ? AND rowid <= ?",
+                        (retain_cutoff, db_max_rowid),
+                    )
+                else:
+                    cur = conn.execute(
+                        "SELECT rowid, ts, sim, data FROM cells WHERE ts >= ? AND rowid <= ?",
+                        (retain_cutoff, db_max_rowid),
+                    )
+                while True:
+                    batch = cur.fetchmany(_CELLS_CACHE_BATCH_SIZE)
+                    if not batch:
+                        break
+                    if has_node_id:
+                        for _rid, ts, sim_val, data, nid in batch:
+                            if not _valid_finite_ts(ts):
+                                continue
+                            _fold_cells_row(minutes, key_pool, float(ts), sim_val, data, nid)
+                    else:
+                        for _rid, ts, sim_val, data in batch:
+                            if not _valid_finite_ts(ts):
+                                continue
+                            _fold_cells_row(minutes, key_pool, float(ts), sim_val, data, None)
+            _CELLS_CACHE["initialized"] = True
+            _CELLS_CACHE["db_id"] = db_id
+            _CELLS_CACHE["has_node_id"] = has_node_id
+            _CELLS_CACHE["last_rowid"] = db_max_rowid
+            _CELLS_CACHE["last_row_sig"] = tail_sig
+            _CELLS_CACHE["floor_ts"] = retain_cutoff
+        elif db_max_rowid > _CELLS_CACHE["last_rowid"]:
+            if has_node_id:
+                cur = conn.execute(
+                    "SELECT rowid, ts, sim, data, node_id FROM cells WHERE rowid > ? AND rowid <= ?",
+                    (_CELLS_CACHE["last_rowid"], db_max_rowid),
+                )
+            else:
+                cur = conn.execute(
+                    "SELECT rowid, ts, sim, data FROM cells WHERE rowid > ? AND rowid <= ?",
+                    (_CELLS_CACHE["last_rowid"], db_max_rowid),
+                )
+            while True:
+                batch = cur.fetchmany(_CELLS_CACHE_BATCH_SIZE)
+                if not batch:
+                    break
+                if has_node_id:
+                    for _rid, ts, sim_val, data, nid in batch:
+                        if not _valid_finite_ts(ts):
+                            continue
+                        ts_f = float(ts)
+                        if ts_f < retain_cutoff:
+                            continue
+                        _fold_cells_row(minutes, key_pool, ts_f, sim_val, data, nid)
+                else:
+                    for _rid, ts, sim_val, data in batch:
+                        if not _valid_finite_ts(ts):
+                            continue
+                        ts_f = float(ts)
+                        if ts_f < retain_cutoff:
+                            continue
+                        _fold_cells_row(minutes, key_pool, ts_f, sim_val, data, None)
+            _CELLS_CACHE["last_rowid"] = db_max_rowid
+            _CELLS_CACHE["last_row_sig"] = tail_sig
+
+        _evict_cells_cache_locked(now)
+    except sqlite3.DatabaseError:
+        _reset_cells_cache_locked()
+        raise
+
+
 _INSIGHTS_AGG_SELECT = """
     r.key,
     MIN(23, MAX(0, CAST(r.ts / 3600 AS INTEGER) - ?)) AS h,
@@ -5607,48 +5946,92 @@ def field_bundle():
                     cur = d.get(mi_i)
                     if cur is None or val > cur:
                         d[mi_i] = val
-            for ts, data in c.execute("select ts,data from cells where ts>=? order by ts", (t0,)):
-                for cell in _parse_cells_payload(data):
-                    pci = cell.get("pci")
-                    e = cell.get("earfcn")
-                    if pci is None or e is None:
+            with _CELLS_CACHE_LOCK:
+                _sync_cells_cache_locked(c, now, req_t0=t0)
+                min_mb = int(t0 // 60)
+                minutes_map = _CELLS_CACHE["minutes"]
+                cell_meta = {}
+                for mb in sorted(minutes_map):
+                    if mb < min_mb:
                         continue
-                    mhz = earfcn_mhz(e)
-                    if mhz is None:
-                        continue
-                    k = "L:%s:%s" % (pci, e)
-                    pci_val = _parse_lte_pci(pci)
-                    ck = f"c:{pci_val}" if pci_val is not None else None
-                    if ck is not None:
-                        ck_map[k] = ck
-                    mhz_map[k] = mhz
-                    pci_mhz.setdefault(str(pci), set()).add(mhz)
-                    pci_keys.setdefault(str(pci), set()).add(k)
-                    all_lte_mhz.add(mhz)
-                    all_lte_keys.add(k)
-                    labels.setdefault(k, "PCI " + str(pci))
-                    mi = int((ts - t0) // 60)
-                    if 0 <= mi < mins:
-                        sig = _parse_lte_dbm(cell.get("rsrp"))
-                        if sig is None:
-                            sig = _parse_lte_dbm(cell.get("rssi"))
-                        if sig is None and ck is not None:
-                            hist_d = rows.get(ck)
-                            if hist_d is not None and mi in hist_d:
-                                sig = _parse_lte_dbm(hist_d[mi])
-                        d = rows.setdefault(k, {})
-                        if sig is not None:
-                            cur = d.get(mi)
-                            if cur is None or sig > cur:
-                                d[mi] = sig
-                        else:
-                            d.setdefault(mi, None)
-                    fp = mib_fp(cell.get("mib"))
-                    if fp:
-                        if k in prev_fp and prev_fp[k] != fp:
-                            evts.append({"t": ts, "mhz": mhz, "rule": "CELL_RECONFIG", "layer": "lte",
-                                         "k": k, "detail": "PCI %s EARFCN %s MIB change" % (pci, e)})
-                        prev_fp[k] = fp
+                    bucket = minutes_map[mb]
+                    minute_mib = {}
+                    for node_cells in bucket[2].values():
+                        for cell_key, agg in node_cells.items():
+                            if agg[2] < t0:
+                                continue
+                            meta = cell_meta.get(cell_key)
+                            if meta is None:
+                                pci, e = cell_key
+                                if pci is None or e is None:
+                                    cell_meta[cell_key] = False
+                                    continue
+                                mhz = earfcn_mhz(e)
+                                if mhz is None:
+                                    cell_meta[cell_key] = False
+                                    continue
+                                k = "L:%s:%s" % (pci, e)
+                                pci_val = _parse_lte_pci(pci)
+                                ck = f"c:{pci_val}" if pci_val is not None else None
+                                if ck is not None:
+                                    ck_map[k] = ck
+                                mhz_map[k] = mhz
+                                pci_str = str(pci)
+                                pci_mhz.setdefault(pci_str, set()).add(mhz)
+                                pci_keys.setdefault(pci_str, set()).add(k)
+                                all_lte_mhz.add(mhz)
+                                all_lte_keys.add(k)
+                                labels.setdefault(k, "PCI " + pci_str)
+                                d = rows.setdefault(k, {})
+                                hist_d = rows.get(ck) if ck is not None else None
+                                meta = (k, mhz, pci, e, d, hist_d)
+                                cell_meta[cell_key] = meta
+                            elif meta is False:
+                                continue
+                            k, mhz, pci, e, d, hist_d = meta
+
+                            eff_first = agg[1] if agg[1] >= t0 else agg[2]
+                            mi1 = int((eff_first - t0) // 60)
+                            mi2 = int((agg[2] - t0) // 60)
+                            max_sig = agg[3]
+                            has_nosig = agg[4]
+                            for mi in (mi1,) if mi1 == mi2 else (mi1, mi2):
+                                if 0 <= mi < mins:
+                                    sig = max_sig
+                                    if has_nosig and hist_d is not None and mi in hist_d:
+                                        hsig = _parse_lte_dbm(hist_d[mi])
+                                        if hsig is not None and (sig is None or hsig > sig):
+                                            sig = hsig
+                                    if sig is not None:
+                                        cur = d.get(mi)
+                                        if cur is None or sig > cur:
+                                            d[mi] = sig
+                                    else:
+                                        d.setdefault(mi, None)
+                            mib_val = agg[5]
+                            if mib_val is not None:
+                                mib_entry = minute_mib.get(k)
+                                if isinstance(mib_val, str):
+                                    if mib_entry is None:
+                                        minute_mib[k] = (pci, e, mhz, [(agg[1], agg[2], mib_val)])
+                                    else:
+                                        mib_entry[3].append((agg[1], agg[2], mib_val))
+                                else:
+                                    if mib_entry is None:
+                                        minute_mib[k] = (pci, e, mhz, list(mib_val))
+                                    else:
+                                        mib_entry[3].extend(mib_val)
+                    for k, (pci, e, mhz, runs) in minute_mib.items():
+                        if len(runs) > 1:
+                            runs.sort(key=lambda r: r[0])
+                        for run_first_ts, run_last_ts, fp in runs:
+                            if run_last_ts < t0:
+                                continue
+                            evt_ts = run_first_ts if run_first_ts >= t0 else run_last_ts
+                            if k in prev_fp and prev_fp[k] != fp:
+                                evts.append({"t": evt_ts, "mhz": mhz, "rule": "CELL_RECONFIG", "layer": "lte",
+                                             "k": k, "detail": "PCI %s EARFCN %s MIB change" % (pci, e)})
+                            prev_fp[k] = fp
             for ts, kind, data in c.execute(
                     "select ts,kind,data from events where ts>=? and ("
                     "kind in ('NEW_BSSID','NEW_CELL','CELL_RECONFIG','WATCHLIST_SEEN','EVIL_TWIN') "
@@ -5769,7 +6152,7 @@ def _field_only_self_wal_touch(fp_before, fp_after):
     return True
 
 
-def invalidate_field_cache():
+def invalidate_field_cache(clear_cells=True):
     with _FIELD_CACHE_LOCK:
         _FIELD_CACHE["built_at"] = 0.0
         _FIELD_CACHE["window_built_at"] = 0.0
@@ -5781,6 +6164,8 @@ def invalidate_field_cache():
         _FIELD_CACHE["generation"] += 1
         _FIELD_CACHE["inflight"].clear()
         _FIELD_CACHE["refreshing"].clear()
+    if clear_cells:
+        invalidate_cells_cache()
 
 
 def _serialize_field_bundle(bundle):
