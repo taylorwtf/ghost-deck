@@ -383,6 +383,393 @@ class TestFxWaterfallAndHeatUI(unittest.TestCase):
         self.assertEqual(res_pop["openedDrawers"], ["w:aa:bb:cc:dd:ee:04"])
         self.assertIn("HOVER ROW", res_pop["leaveReadout"])
 
+    def test_wf_hover_sweep_isolates_heat_sync_and_legends_with_offscreen_cache(self):
+        script = _build_interactive_replay_prefix() + """
+        // Enable drawImage on #wf canvas context and track base-canvas renders + drawHeat/syncCanvasSize/legend writes
+        var drawImageCalls = 0;
+        var baseCanvasOps = [];
+        var origCreateEl = document.createElement;
+        document.createElement = function(tag) {
+          var ops = [];
+          baseCanvasOps.push(ops);
+          return { width: 8, height: 8, getContext: function(){ return makeCtx(ops); } };
+        };
+        var wfNode = $("wf");
+        var wfCtx = wfNode.getContext("2d");
+        wfCtx.drawImage = function(img, x, y) {
+          drawImageCalls++;
+          opsByCanvas.wf.push({ op: "drawImage", hasImg: !!img, x: x, y: y });
+        };
+
+        var syncCalls = 0;
+        function syncCanvasSize(cv) { syncCalls++; }
+        var heatCalls = 0;
+        var origDrawFxHeat = drawFxHeat;
+        drawFxHeat = function() { heatCalls++; return origDrawFxHeat.apply(this, arguments); };
+
+        var legendWrites = { wfLegend: 0, heatLegend: 0 };
+        ["wfLegend", "heatLegend"].forEach(function(id) {
+          var node = $(id);
+          var val = node.innerHTML || "";
+          Object.defineProperty(node, "innerHTML", {
+            get: function() { return val; },
+            set: function(v) { legendWrites[id]++; val = v; }
+          });
+        });
+
+        M.wifi = [
+          { bssid: "aa:bb:cc:dd:ee:01", ssid: "CorpWiFi", mhz: 2412, rssi: -48, last: NOW_S - 10 },
+          { bssid: "aa:bb:cc:dd:ee:02", ssid: "Lab5G", mhz: 5180, rssi: -55, last: NOW_S - 60 }
+        ];
+        HISTS = {
+          "w:aa:bb:cc:dd:ee:01": [[NOW_S - 60, -50], [NOW_S - 300, -62]],
+          "w:aa:bb:cc:dd:ee:02": [[NOW_S - 120, -58], [NOW_S - 600, -70]]
+        };
+
+        drawFx2();
+        var afterInit = {
+          heatCalls: heatCalls,
+          syncCalls: syncCalls,
+          wfLegendWrites: legendWrites.wfLegend,
+          heatLegendWrites: legendWrites.heatLegend,
+          drawImageCalls: drawImageCalls,
+          heatOpsLen: opsByCanvas.heat.length,
+          baseOpsLen: baseCanvasOps.length ? baseCanvasOps[baseCanvasOps.length - 1].length : 0
+        };
+
+        // Sweep all 60 minute bins across row 0, then leave
+        var plotX = _WF_META.plotX, plotW = _WF_META.plotW;
+        for (var b = 0; b < 60; b++) {
+          var cx = plotX + Math.round((b + 0.5) * (plotW / 60));
+          wfNode.dispatch("mousemove", { clientX: cx, clientY: 18 + 9 });
+        }
+        wfNode.dispatch("mouseleave", {});
+
+        var afterSweep = {
+          heatCalls: heatCalls - afterInit.heatCalls,
+          syncCalls: syncCalls - afterInit.syncCalls,
+          wfLegendWrites: legendWrites.wfLegend - afterInit.wfLegendWrites,
+          heatLegendWrites: legendWrites.heatLegend - afterInit.heatLegendWrites,
+          drawImageCalls: drawImageCalls - afterInit.drawImageCalls,
+          heatOpsDelta: opsByCanvas.heat.length - afterInit.heatOpsLen,
+          baseOpsDelta: (baseCanvasOps.length ? baseCanvasOps[baseCanvasOps.length - 1].length : 0) - afterInit.baseOpsLen,
+          leaveReadout: $("wfReadout").textContent
+        };
+
+        // Second drawFx2 with identical legend keys should still skip innerHTML rewrites
+        drawFx2();
+        var afterSecondDraw = {
+          wfLegendWrites: legendWrites.wfLegend - afterInit.wfLegendWrites,
+          heatLegendWrites: legendWrites.heatLegend - afterInit.heatLegendWrites
+        };
+
+        console.log(JSON.stringify({
+          afterInit: afterInit,
+          afterSweep: afterSweep,
+          afterSecondDraw: afterSecondDraw
+        }));
+        """
+        res = _run_node(script)
+        self.assertEqual(res["afterInit"]["heatCalls"], 1)
+        self.assertEqual(res["afterInit"]["wfLegendWrites"], 1)
+        self.assertEqual(res["afterInit"]["heatLegendWrites"], 1)
+        self.assertGreater(res["afterInit"]["baseOpsLen"], 0)
+        self.assertEqual(res["afterInit"]["drawImageCalls"], 1)
+
+        # 60-bin hover sweep + mouseleave: 0 heat calls, 0 syncCanvasSize, 0 legend rewrites, 0 base rebuilds
+        self.assertEqual(res["afterSweep"]["heatCalls"], 0)
+        self.assertEqual(res["afterSweep"]["syncCalls"], 0)
+        self.assertEqual(res["afterSweep"]["wfLegendWrites"], 0)
+        self.assertEqual(res["afterSweep"]["heatLegendWrites"], 0)
+        self.assertEqual(res["afterSweep"]["heatOpsDelta"], 0)
+        self.assertEqual(res["afterSweep"]["baseOpsDelta"], 0)
+        self.assertEqual(res["afterSweep"]["drawImageCalls"], 61)
+        self.assertIn("HOVER ROW", res["afterSweep"]["leaveReadout"])
+
+        # Re-calling drawFx2 with same legend key does not rewrite legend innerHTML
+        self.assertEqual(res["afterSecondDraw"]["wfLegendWrites"], 0)
+        self.assertEqual(res["afterSecondDraw"]["heatLegendWrites"], 0)
+
+    def test_wf_touch_swipe_exclusion_scrub_and_tap(self):
+        html = _read_index_html()
+        swipe_helper_block = _extract_js_block(html, "function isEditableTarget(el){", "function loadKeysEnabled(){")
+        doc_swipe_block = _extract_js_block(html, "var swX=null,swY=null;", "// ===== Stage3 pro layer =====")
+        script = _build_interactive_replay_prefix() + "\n" + swipe_helper_block + """
+        var docListeners = {};
+        document.addEventListener = function(ev, fn) {
+          if (!docListeners[ev]) docListeners[ev] = [];
+          docListeners[ev].push(fn);
+        };
+        function dispatchDoc(ev, payload) {
+          var ls = docListeners[ev] || [];
+          for (var i = 0; i < ls.length; i++) ls[i](payload || {});
+        }
+        var VIEW = "fx";
+        function getViewOrder() { return ["hud", "wifi", "lte", "alr", "fx", "field", "pres", "graph", "act"]; }
+        function setView(v) { VIEW = v; }
+        """ + doc_swipe_block + """
+        M.wifi = [
+          { bssid: "aa:bb:cc:dd:ee:01", ssid: "CorpWiFi", mhz: 2412, rssi: -48, last: NOW_S - 10 },
+          { bssid: "aa:bb:cc:dd:ee:04", ssid: "Lab5G", mhz: 5180, rssi: -52, last: NOW_S - 60 }
+        ];
+        HISTS = {
+          "w:aa:bb:cc:dd:ee:01": [[NOW_S - 15 * 60, -61], [NOW_S - 5 * 60, -50]],
+          "w:aa:bb:cc:dd:ee:04": [[NOW_S - 12 * 60, -52]]
+        };
+        drawFx2();
+        var wf = $("wf");
+        wf.nodeType = 1;
+        wf.tagName = "CANVAS";
+        var excluded = isSwipeExcludedTarget(wf);
+
+        // 140px horizontal touch drag on #wf: scrubs readout, keeps VIEW === "fx", does not open drawer
+        var prevented = 0;
+        var startX = 1400, y0 = 18 + 9;
+        var tsEv = { target: wf, touches: [{ clientX: startX, clientY: y0 }] };
+        wf.dispatch("touchstart", tsEv);
+        dispatchDoc("touchstart", tsEv);
+        var tmEv = {
+          target: wf,
+          touches: [{ clientX: startX - 140, clientY: y0 }],
+          preventDefault: function(){ prevented++; }
+        };
+        wf.dispatch("touchmove", tmEv);
+        var dragReadout = $("wfReadout").textContent;
+        var teEv = {
+          target: wf,
+          changedTouches: [{ clientX: startX - 140, clientY: y0 }],
+          preventDefault: function(){ prevented++; }
+        };
+        wf.dispatch("touchend", teEv);
+        dispatchDoc("touchend", teEv);
+        var viewAfterDrag = VIEW;
+        var drawersAfterDrag = openedDrawers.slice();
+
+        // Short tap on row 1 (5180 Lab5G) -> opens drawer once (even with trailing synthetic click)
+        var tapY = 18 + 18 + 9;
+        var tapStart = { target: wf, touches: [{ clientX: 500, clientY: tapY }] };
+        wf.dispatch("touchstart", tapStart);
+        dispatchDoc("touchstart", tapStart);
+        var tapEnd = {
+          target: wf,
+          changedTouches: [{ clientX: 502, clientY: tapY + 1 }],
+          preventDefault: function(){ prevented++; }
+        };
+        wf.dispatch("touchend", tapEnd);
+        dispatchDoc("touchend", tapEnd);
+        wf.dispatch("click", { clientX: 502, clientY: tapY + 1 });
+        var drawersAfterTap = openedDrawers.slice();
+        var viewAfterTap = VIEW;
+
+        // touchcancel clears active cursor
+        wf.dispatch("touchcancel", {});
+        var readoutAfterCancel = $("wfReadout").textContent;
+
+        console.log(JSON.stringify({
+          excluded: excluded,
+          prevented: prevented,
+          dragReadout: dragReadout,
+          viewAfterDrag: viewAfterDrag,
+          drawersAfterDrag: drawersAfterDrag,
+          drawersAfterTap: drawersAfterTap,
+          viewAfterTap: viewAfterTap,
+          readoutAfterCancel: readoutAfterCancel
+        }));
+        """
+        res = _run_node(script)
+        self.assertTrue(res["excluded"])
+        self.assertGreater(res["prevented"], 0)
+        self.assertIn("2412 MHz", res["dragReadout"])
+        self.assertIn("CorpWiFi", res["dragReadout"])
+        self.assertEqual(res["viewAfterDrag"], "fx")
+        self.assertEqual(res["drawersAfterDrag"], [])
+        self.assertEqual(res["drawersAfterTap"], ["w:aa:bb:cc:dd:ee:04"])
+        self.assertEqual(res["viewAfterTap"], "fx")
+        self.assertIn("HOVER ROW", res["readoutAfterCancel"])
+
+    def test_wf_keyboard_navigation_and_aria_attributes(self):
+        html = _read_index_html()
+        m = re.search(r'<canvas\s+id="wf"[^>]*>', html)
+        self.assertIsNotNone(m, "Missing <canvas id=\"wf\"> tag")
+        tag = m.group(0)
+        self.assertIn('tabindex="0"', tag)
+        self.assertIn('role="application"', tag)
+        self.assertIn('aria-label="', tag)
+
+        script = _build_interactive_replay_prefix() + """
+        var heatCalls = 0;
+        var origDrawFxHeat = drawFxHeat;
+        drawFxHeat = function() { heatCalls++; return origDrawFxHeat.apply(this, arguments); };
+
+        M.wifi = [
+          { bssid: "aa:bb:cc:dd:ee:01", ssid: "CorpWiFi", mhz: 2412, rssi: -48, last: NOW_S - 10 },
+          { bssid: "aa:bb:cc:dd:ee:02", ssid: "Lab5G", mhz: 5180, rssi: -52, last: NOW_S - 60 }
+        ];
+        HISTS = {
+          "w:aa:bb:cc:dd:ee:01": [[NOW_S - 10, -48], [NOW_S - 65, -55]],
+          "w:aa:bb:cc:dd:ee:02": [[NOW_S - 10, -52], [NOW_S - 65, -60]]
+        };
+        drawFx2();
+        var initHeat = heatCalls;
+        var wf = $("wf");
+        function sendKey(k) {
+          var p = false, s = false;
+          wf.dispatch("keydown", {
+            key: k,
+            preventDefault: function(){ p = true; },
+            stopPropagation: function(){ s = true; }
+          });
+          return { p: p, s: s, readout: $("wfReadout").textContent, hover: _WF_HOVER };
+        }
+        var kDown1 = sendKey("ArrowDown");
+        var kDown2 = sendKey("ArrowDown");
+        var kLeft = sendKey("ArrowLeft");
+        var kRight = sendKey("ArrowRight");
+        var kUp = sendKey("ArrowUp");
+        var kEnter = sendKey("Enter");
+        var kDown3 = sendKey("ArrowDown");
+        var kSpace = sendKey(" ");
+        var kEsc = sendKey("Escape");
+
+        console.log(JSON.stringify({
+          heatDelta: heatCalls - initHeat,
+          kDown1: kDown1,
+          kDown2: kDown2,
+          kLeft: kLeft,
+          kRight: kRight,
+          kUp: kUp,
+          kEnter: kEnter,
+          kSpace: kSpace,
+          kEsc: kEsc,
+          openedDrawers: openedDrawers
+        }));
+        """
+        res = _run_node(script)
+        self.assertEqual(res["heatDelta"], 0)
+        self.assertEqual(res["kDown1"]["hover"], {"idx": 0, "mn": 0})
+        self.assertIn("CorpWiFi", res["kDown1"]["readout"])
+        self.assertEqual(res["kDown2"]["hover"], {"idx": 1, "mn": 0})
+        self.assertIn("Lab5G", res["kDown2"]["readout"])
+        self.assertEqual(res["kLeft"]["hover"], {"idx": 1, "mn": 1})
+        self.assertIn("-1m", res["kLeft"]["readout"])
+        self.assertEqual(res["kRight"]["hover"], {"idx": 1, "mn": 0})
+        self.assertIn("NOW", res["kRight"]["readout"])
+        self.assertEqual(res["kUp"]["hover"], {"idx": 0, "mn": 0})
+        self.assertEqual(res["openedDrawers"], ["w:aa:bb:cc:dd:ee:01", "w:aa:bb:cc:dd:ee:02"])
+        self.assertIsNone(res["kEsc"]["hover"])
+        self.assertIn("HOVER ROW", res["kEsc"]["readout"])
+
+    def test_wf_time_machine_filters_live_only_emitters(self):
+        html = _read_index_html()
+        ref_time_block = _extract_js_block(html, "function refTimeS(){", "function agoAt(")
+        script = _build_interactive_replay_prefix() + "\n" + ref_time_block + """
+        NOW = Date.UTC(2026, 5, 15, 15, 30, 0);
+        var nowS = NOW / 1000;
+        var replayT = nowS - 7200; // 2 hours earlier
+        var TM = { on: true, t: replayT };
+        var TM_HISTS = {};
+        M.wifi = [];
+        // 45 live-only emitters (only seen near nowS, outside replay window)
+        for (var i = 0; i < 45; i++) {
+          var b = "aa:00:00:00:00:" + (i < 16 ? "0" : "") + i.toString(16);
+          M.wifi.push({ bssid: b, ssid: "LiveAP_" + i, mhz: 2412 + (i % 11) * 5, rssi: -60, last: nowS - 15 });
+          HISTS["w:" + b] = [[nowS - 60, -60]];
+        }
+        // 5 historical emitters active inside [replayT - 3600, replayT]
+        for (var j = 0; j < 5; j++) {
+          var hb = "bb:00:00:00:00:0" + j;
+          M.wifi.push({ bssid: hb, ssid: "ReplayAP_" + j, mhz: 5180 + j * 20, rssi: -55, last: nowS - 10 });
+          TM_HISTS["w:" + hb] = [[replayT - (j + 1) * 120, -55 - j * 3]];
+        }
+        drawFx2();
+        console.log(JSON.stringify({
+          rowCount: _WF_META.rows.length,
+          totalRows: _WF_META.totalRows,
+          hiddenRows: _WF_META.hiddenRows,
+          rh: _WF_META.rh,
+          wf: opsByCanvas.wf
+        }));
+        """
+        res = _run_node(script, env={"TZ": "UTC"})
+        self.assertEqual(res["rowCount"], 5)
+        self.assertEqual(res["totalRows"], 5)
+        self.assertEqual(res["hiddenRows"], 0)
+        self.assertGreaterEqual(res["rh"], 10)
+        gutter_labels = [
+            op["txt"] for op in res["wf"]
+            if op["op"] == "fillText" and op["y"] > 18 and op["x"] < 192
+        ]
+        self.assertEqual(len(gutter_labels), 5)
+        for j in range(5):
+            self.assertIn(f"ReplayAP_{j}", gutter_labels[j])
+        self.assertFalse(any("LiveAP_" in lbl for lbl in gutter_labels))
+
+    def test_wf_dense_80_emitters_preserves_labels_and_overflow_across_viewports(self):
+        cases = [
+            ("desktop", (1660, 300), 10, 192, "MORE EMITTERS (5 GHZ)"),
+            ("tablet", (1200, 217), 10, 192, "+62 MORE EMITTERS (5 GHZ)"),
+            ("mobile", (360, 180), 9, 116, "MORE (2.4/5 GHZ)"),
+        ]
+        for name, dim, min_rh, lab_w, expected_notice in cases:
+            with self.subTest(viewport=name, dim=dim):
+                script = _build_interactive_replay_prefix(wf_dim=dim, heat_dim=(dim[0], 160)) + """
+                M.wifi = [];
+                for (var i = 0; i < 80; i++) {
+                  var is5 = (i >= 18);
+                  var mhz = is5 ? (5180 + (i - 18) * 5) : (2412 + (i % 11) * 5);
+                  var hex = (i < 16 ? "0" : "") + i.toString(16);
+                  M.wifi.push({
+                    bssid: "cc:dd:ee:ff:00:" + hex,
+                    ssid: (is5 ? "AP5G_" : "AP24_") + i,
+                    mhz: mhz,
+                    rssi: -50 - (i % 35),
+                    last: NOW_S - 30
+                  });
+                }
+                drawFx2();
+                console.log(JSON.stringify({
+                  rh: _WF_META.rh,
+                  visCount: _WF_META.rows.length,
+                  totalRows: _WF_META.totalRows,
+                  hiddenRows: _WF_META.hiddenRows,
+                  plotBottom: _WF_META.plotBottom,
+                  footerH: _WF_META.footerH,
+                  overflowText: _WF_META.overflowText,
+                  readout: $("wfReadout").textContent,
+                  wf: opsByCanvas.wf
+                }));
+                """
+                res = _run_node(script)
+                self.assertEqual(res["totalRows"], 80)
+                self.assertGreaterEqual(res["rh"], min_rh)
+                self.assertGreater(res["hiddenRows"], 0)
+                self.assertEqual(res["visCount"] + res["hiddenRows"], 80)
+                self.assertGreater(res["footerH"], 0)
+
+                # Every visible row renders a gutter label inside [topPad, plotBottom)
+                gutter_labels = [
+                    op["txt"] for op in res["wf"]
+                    if op["op"] == "fillText"
+                    and op["y"] > 18
+                    and op["y"] < res["plotBottom"]
+                    and op["x"] < lab_w
+                ]
+                self.assertEqual(len(gutter_labels), res["visCount"])
+
+                # Overflow footer text rendered in canvas footer band and count reflected in #wfReadout
+                footer_texts = [
+                    op["txt"] for op in res["wf"]
+                    if op["op"] == "fillText" and op["y"] >= res["plotBottom"]
+                ]
+                self.assertEqual(len(footer_texts), 1)
+                self.assertIn(f"+{res['hiddenRows']} ", footer_texts[0])
+                self.assertIn(expected_notice, footer_texts[0])
+                self.assertIn(f"+{res['hiddenRows']} MORE", res["readout"])
+                if name == "tablet":
+                    self.assertEqual(res["visCount"], 18)
+                    self.assertEqual(res["hiddenRows"], 62)
+                    self.assertIn("SHOWING 18 OF 80", footer_texts[0])
+
     def test_index_html_passes_strict_es5_acorn(self):
         acorn_bin = shutil.which("acorn") or "/opt/npm-tools/node_modules/.bin/acorn"
         if not os.path.exists(acorn_bin):
