@@ -65,6 +65,7 @@ try:
         LabInstanceLock,
         RotatingJsonlWriter,
         lab_runtime_path,
+        read_bounded_regular_file,
     )
 except ImportError:  # pragma: no cover - direct execution fallback
     _repo_root = str(Path(__file__).resolve().parents[3])
@@ -100,37 +101,27 @@ except ImportError:  # pragma: no cover - direct execution fallback
         LabInstanceLock,
         RotatingJsonlWriter,
         lab_runtime_path,
+        read_bounded_regular_file,
     )
 
 _PROC_VERSION_RE = re.compile(r"^Linux\s+version\s+(\S+)")
 _PSTORE_PREFIXES = ("console-ramoops", "dmesg-ramoops")
+MAX_PROC_TEXT_BYTES = 1 * 1024 * 1024
 
 
 def _utc_now_iso() -> str:
     return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _read_text_no_symlink(path: Path) -> Tuple[Optional[str], Optional[str]]:
-    p_str = os.fspath(path)
-    if os.path.islink(p_str):
-        return None, f"UNSAFE_SYMLINK:{p_str}"
-    if not os.path.exists(p_str):
-        return None, f"MISSING_FILE:{p_str}"
-
-    flags = os.O_RDONLY
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
-
-    try:
-        fd = os.open(p_str, flags)
-    except OSError as exc:
-        return None, f"OPEN_ERROR:{exc.errno}:{p_str}"
-
-    try:
-        with os.fdopen(fd, "rb") as fh:
-            return fh.read().decode("utf-8", errors="replace"), None
-    except OSError as exc:
-        return None, f"READ_ERROR:{exc.errno}:{p_str}"
+def _read_text_no_symlink(
+    path: Path,
+    *,
+    max_bytes: int = MAX_PROC_TEXT_BYTES,
+) -> Tuple[Optional[str], Optional[str]]:
+    raw, err = read_bounded_regular_file(path, max_bytes=max_bytes)
+    if err is not None or raw is None:
+        return None, err or f"READ_ERROR:{os.fspath(path)}"
+    return raw.decode("utf-8", errors="replace"), None
 
 
 def load_build_manifest_vermagic(

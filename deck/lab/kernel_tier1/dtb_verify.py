@@ -42,6 +42,7 @@ try:
         STATE_PASS,
         STATE_STANDBY,
     )
+    from deck.lab.runtime import read_bounded_regular_file
 except ImportError:  # pragma: no cover - direct execution fallback
     _repo_root = str(Path(__file__).resolve().parents[3])
     if _repo_root not in sys.path:
@@ -55,11 +56,14 @@ except ImportError:  # pragma: no cover - direct execution fallback
         STATE_PASS,
         STATE_STANDBY,
     )
+    from deck.lab.runtime import read_bounded_regular_file
 
 FDT_HEADER_FMT = ">10I"
 FDT_HEADER_SIZE = struct.calcsize(FDT_HEADER_FMT)  # 40 bytes
 FDT_MAGIC_BYTES = struct.pack(">I", FDT_MAGIC)
 GZIP_MAGIC_BYTES = b"\x1f\x8b"
+MAX_STANDALONE_DTB_BYTES = 4 * 1024 * 1024
+MAX_IMAGE_OR_BOOT_IMG_BYTES = 64 * 1024 * 1024
 
 
 @dataclasses.dataclass(frozen=True)
@@ -118,27 +122,12 @@ def parse_fdt_header(buf: bytes, offset: int = 0) -> Tuple[Optional[FdtHeader], 
     return hdr, None
 
 
-def _read_regular_file_bytes(path: Path) -> Tuple[Optional[bytes], Optional[str]]:
-    p_str = os.fspath(path)
-    if os.path.islink(p_str):
-        return None, f"UNSAFE_SYMLINK:{p_str}"
-    if not os.path.exists(p_str):
-        return None, f"MISSING_FILE:{p_str}"
-
-    flags = os.O_RDONLY
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
-
-    try:
-        fd = os.open(p_str, flags)
-    except OSError as exc:
-        return None, f"OPEN_ERROR:{exc.errno}:{p_str}"
-
-    try:
-        with os.fdopen(fd, "rb") as fh:
-            return fh.read(), None
-    except OSError as exc:
-        return None, f"READ_ERROR:{exc.errno}:{p_str}"
+def _read_regular_file_bytes(
+    path: Path,
+    *,
+    max_bytes: int = MAX_STANDALONE_DTB_BYTES,
+) -> Tuple[Optional[bytes], Optional[str]]:
+    return read_bounded_regular_file(path, max_bytes=max_bytes)
 
 
 def _sha256_bytes(data: bytes) -> str:
@@ -151,7 +140,7 @@ def verify_standalone_dtb(
     expected_totalsize: int = EXPECTED_DTB_TOTALSIZE,
 ) -> Dict[str, Any]:
     """Verify a standalone ``tbx704-msm8953-qrd.dtb`` file."""
-    data, err = _read_regular_file_bytes(dtb_path)
+    data, err = _read_regular_file_bytes(dtb_path, max_bytes=MAX_STANDALONE_DTB_BYTES)
     if err is not None:
         is_missing = err.startswith("MISSING_FILE:")
         return {
@@ -240,7 +229,7 @@ def verify_image_gz_dtb(
     expected_totalsize: int = EXPECTED_DTB_TOTALSIZE,
 ) -> Dict[str, Any]:
     """Verify ``Image.gz-dtb`` gzip prefix, trailing FDT totalsize, and optional DTB byte match."""
-    data, err = _read_regular_file_bytes(image_path)
+    data, err = _read_regular_file_bytes(image_path, max_bytes=MAX_IMAGE_OR_BOOT_IMG_BYTES)
     if err is not None:
         is_missing = err.startswith("MISSING_FILE:")
         return {
@@ -283,7 +272,9 @@ def verify_image_gz_dtb(
             embedded_dtb_sha256 = _sha256_bytes(embedded_dtb)
 
             if standalone_dtb_path is not None:
-                dtb_bytes, dtb_err = _read_regular_file_bytes(standalone_dtb_path)
+                dtb_bytes, dtb_err = _read_regular_file_bytes(
+                    standalone_dtb_path, max_bytes=MAX_STANDALONE_DTB_BYTES
+                )
                 if dtb_err is not None or dtb_bytes is None:
                     errors.append(f"STANDALONE_DTB_ERROR:{dtb_err}")
                     byte_match_standalone = False
@@ -319,7 +310,7 @@ def verify_stock_boot_img_fdt(
     expected_totalsize: int = EXPECTED_DTB_TOTALSIZE,
 ) -> Dict[str, Any]:
     """Verify the FDT embedded at ``expected_offset`` in a stock TB-X704V ``boot.img``."""
-    data, err = _read_regular_file_bytes(boot_img_path)
+    data, err = _read_regular_file_bytes(boot_img_path, max_bytes=MAX_IMAGE_OR_BOOT_IMG_BYTES)
     if err is not None:
         is_missing = err.startswith("MISSING_FILE:")
         return {
