@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import dataclasses
 import math
+import sys
 import time
 import uuid
 from pathlib import Path
@@ -37,6 +38,24 @@ from deck.lab.rfmap import (
 )
 from deck.lab.rfmap.floorplan import APAnchor, FloorplanConfig
 from deck.lab.runtime import load_json_opt, utc_iso, write_json_atomic
+
+try:
+    from deck.lab.validation import (
+        require_bounded_float,
+        require_int,
+        require_non_negative_float,
+        require_positive_float,
+    )
+except ImportError:  # pragma: no cover - direct script execution inside chroot
+    _lab_dir = Path(__file__).resolve().parent.parent
+    if str(_lab_dir) not in sys.path:
+        sys.path.append(str(_lab_dir))
+    from validation import (  # type: ignore
+        require_bounded_float,
+        require_int,
+        require_non_negative_float,
+        require_positive_float,
+    )
 
 SCHEMA_VERSION = 1
 MIN_VALID_RSSI_DBM = -120.0
@@ -570,6 +589,43 @@ class ScorerConfig:
     fresnel_alpha: float = DEFAULT_FRESNEL_ALPHA
     target_calibration_samples: int = 10
 
+    def __post_init__(self) -> None:
+        self.max_stale_sec = require_positive_float(
+            self.max_stale_sec, "max_stale_sec"
+        )
+        self.min_calibration_samples = require_int(
+            self.min_calibration_samples,
+            "min_calibration_samples",
+            min_value=1,
+        )
+        self.min_std_dbm = require_positive_float(self.min_std_dbm, "min_std_dbm")
+        self.min_perturbation_std = require_positive_float(
+            self.min_perturbation_std, "min_perturbation_std"
+        )
+        self.quiet_energy_threshold = require_non_negative_float(
+            self.quiet_energy_threshold, "quiet_energy_threshold"
+        )
+        self.occupied_prob_threshold = require_bounded_float(
+            self.occupied_prob_threshold,
+            "occupied_prob_threshold",
+            min_value=0.0,
+            max_value=1.0,
+        )
+        self.cosine_weight = require_non_negative_float(
+            self.cosine_weight, "cosine_weight"
+        )
+        self.bayes_weight = require_non_negative_float(
+            self.bayes_weight, "bayes_weight"
+        )
+        self.fresnel_alpha = require_non_negative_float(
+            self.fresnel_alpha, "fresnel_alpha"
+        )
+        self.target_calibration_samples = require_int(
+            self.target_calibration_samples,
+            "target_calibration_samples",
+            min_value=1,
+        )
+
 
 def _weighted_cosine_similarity(
     live_vec: Mapping[str, float],
@@ -730,7 +786,9 @@ class RoomOccupancyScorer:
         ``live_observations`` maps ``bssid -> {"rssi_dbm": float, "variance_dbm2": float}``
         (either field may be provided; variance defaults to 0.0 if omitted).
         """
-        ts_now = time.time() if now is None else float(now)
+        raw_now = time.time() if now is None else now
+        safe_now = parse_finite_timestamp(raw_now)
+        ts_now = safe_now if safe_now is not None else time.time()
         safe_sample_ts = parse_finite_timestamp(sample_ts)
 
         # 1. Strict ZERO-MOCK: missing or stale RF inputs -> all rooms STANDBY
@@ -749,8 +807,20 @@ class RoomOccupancyScorer:
                 perturbation_energy=None,
             )
 
-        age_sec = ts_now - safe_sample_ts
-        if age_sec > self.cfg.max_stale_sec or age_sec < -self.cfg.max_stale_sec:
+        max_stale_sec = parse_finite_timestamp(self.cfg.max_stale_sec)
+        age_sec = (
+            safe_now - safe_sample_ts
+            if safe_now is not None
+            else float("nan")
+        )
+        if (
+            safe_now is None
+            or safe_now <= 0.0
+            or max_stale_sec is None
+            or max_stale_sec <= 0.0
+            or not math.isfinite(age_sec)
+            or not (-max_stale_sec <= age_sec <= max_stale_sec)
+        ):
             rooms_out = [
                 self._standby_room_entry(r.room_id, REASON_STALE_RF_INPUT)
                 for r in self.floorplan.rooms
