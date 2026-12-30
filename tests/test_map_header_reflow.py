@@ -164,6 +164,7 @@ class TestMapHeaderReflowStaticGuards(unittest.TestCase):
         self.assertIn("display:flex", edit_aside_720.group(0))
         self.assertIn("width:100%", edit_aside_720.group(0))
         self.assertIn("max-width:100%", edit_aside_720.group(0))
+        self.assertIn("max-height:80vh", edit_aside_720.group(0))
         self.assertIn("border-top:", edit_aside_720.group(0))
 
         # Chrome 56: no inset or flex gap in new/updated media-query or tray-tools rules
@@ -171,6 +172,7 @@ class TestMapHeaderReflowStaticGuards(unittest.TestCase):
         tray_tools_btn = re.search(r"\.amap \.tray-tools>button\{[^}]*\}", css)
         self.assertIsNotNone(tray_tools, "Expected .amap .tray-tools CSS rule")
         self.assertIsNotNone(tray_tools_btn, "Expected .amap .tray-tools>button CSS rule")
+        self.assertIn("padding:6px 14px", tray_tools.group(0))
         self.assertIn("margin:3px 6px 3px 0", tray_tools_btn.group(0))
 
         for snippet in (block_1100, block_720, tray_tools.group(0), tray_tools_btn.group(0)):
@@ -189,13 +191,15 @@ class TestMapHeaderReflowStaticGuards(unittest.TestCase):
         self.assertIn("min-height:44px", item_input.group(0))
         self.assertIn("min-width:0", item_input.group(0))
 
-        # #aside rem scaling, overflow clipping, #tray 120px floor, and #hint bounded scroll + keyboard focusability
+        # #aside rem scaling, overflow clipping, #tray 120px base / 270px edit floor, and #hint bounded scroll + keyboard focusability
         aside_rule = re.search(r"\.amap aside\{[^}]*\}", css, re.DOTALL)
         tray_rule = re.search(r"\.amap #tray\{[^}]*\}", css, re.DOTALL)
+        edit_tray_rule = re.search(r"\.amap\.edit #tray\{[^}]*\}", css, re.DOTALL)
         hint_rule = re.search(r"\.amap #hint\{[^}]*\}", css, re.DOTALL)
         edit_nm_rule = re.search(r"\.amap\.edit \.item \.nm\{[^}]*\}", css, re.DOTALL)
         self.assertIsNotNone(aside_rule, "Expected .amap aside rule")
         self.assertIsNotNone(tray_rule, "Expected .amap #tray rule")
+        self.assertIsNotNone(edit_tray_rule, "Expected .amap.edit #tray rule")
         self.assertIsNotNone(hint_rule, "Expected .amap #hint rule")
         self.assertIsNotNone(edit_nm_rule, "Expected .amap.edit .item .nm rule")
         self.assertIn("width:20rem", aside_rule.group(0))
@@ -208,6 +212,7 @@ class TestMapHeaderReflowStaticGuards(unittest.TestCase):
         self.assertIn("text-overflow:clip", edit_nm_rule.group(0))
         self.assertIn("line-height:1.25", edit_nm_rule.group(0))
         self.assertIn("min-height:120px", tray_rule.group(0))
+        self.assertIn("min-height:270px", edit_tray_rule.group(0))
         self.assertIn("flex:0 1 auto", hint_rule.group(0))
         self.assertIn("min-height:0", hint_rule.group(0))
         self.assertIn("max-height:120px", hint_rule.group(0))
@@ -227,6 +232,7 @@ class TestMapHeaderReflowStaticGuards(unittest.TestCase):
             edit_aside_720.group(0),
             edit_nm_rule.group(0),
             tray_rule.group(0),
+            edit_tray_rule.group(0),
             hint_rule.group(0),
         ):
             self.assertIsNone(re.search(r"\binset\s*:", snippet), f"Chrome 56 guard: found inset in {snippet}")
@@ -890,9 +896,12 @@ class TestMapHeaderReflowBrowser(unittest.TestCase):
                             const amap = document.querySelector('.amap');
                             const aside = document.getElementById('aside');
                             const tray = document.getElementById('tray');
+                            const tools = tray.querySelector('.tray-tools');
                             const hint = document.getElementById('hint');
                             const trayRect = tray.getBoundingClientRect();
+                            const toolsRect = tools ? tools.getBoundingClientRect() : null;
                             const hintRect = hint.getBoundingClientRect();
+                            const roomListVisibleH = toolsRect ? (trayRect.bottom - toolsRect.bottom) : 0;
                             const controls = Array.from(tray.querySelectorAll('button, input'));
                             let visibleInTray = 0;
                             for (const el of controls) {
@@ -916,6 +925,8 @@ class TestMapHeaderReflowBrowser(unittest.TestCase):
                                 trayClientH: tray.clientHeight,
                                 trayScrollH: tray.scrollHeight,
                                 trayOverflowY: getComputedStyle(tray).overflowY,
+                                toolsH: toolsRect ? toolsRect.height : 0,
+                                roomListVisibleH,
                                 hintH: hintRect.height,
                                 hintClientH: hint.clientHeight,
                                 hintScrollH: hint.scrollHeight,
@@ -933,6 +944,16 @@ class TestMapHeaderReflowBrowser(unittest.TestCase):
                         m["trayH"],
                         120.0 - tol,
                         f"#tray collapsed below 120px at 200% on {width}x{height}: {m}",
+                    )
+                    self.assertGreaterEqual(
+                        m["trayH"],
+                        270.0 - tol,
+                        f"#tray collapsed below 270px edit floor at 200% on {width}x{height}: {m}",
+                    )
+                    self.assertGreaterEqual(
+                        m["roomListVisibleH"],
+                        140.0 - tol,
+                        f"Visible room list height below .tray-tools < 140px at 200% on {width}x{height}: {m}",
                     )
                     self.assertEqual(m["trayOverflowY"], "auto")
                     self.assertGreater(
