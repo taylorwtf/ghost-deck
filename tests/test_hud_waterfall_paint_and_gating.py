@@ -670,6 +670,8 @@ class TestHudWaterfallBrowser(unittest.TestCase):
                         var peaksOrderA = window.HUD_PEAKS.map(function(p) { return p.sig; });
 
                         // Scenario B: 7 watched emitters + 1 weaker hovered unwatched emitter
+                        // Watched locks keep all 6 callout slots ahead of unwatched hover, while
+                        // hovering a watched emitter prioritizes it into slot 1 ahead of other watched locks.
                         window.WATCH = {
                             "l:w1": 1, "l:w2": 1, "w:w3": 1, "w:w4": 1, "w:w5": 1, "w:w6": 1, "w:w7": 1
                         };
@@ -685,6 +687,8 @@ class TestHudWaterfallBrowser(unittest.TestCase):
                             { skey: "w:hov:win", id: "HOVER_WIN", type: "WIFI BSS", mhz: 5300, sig: -85 }
                         ];
                         var scenB = captureCallouts();
+                        window.HUD_HOVER = "w:w7";
+                        var scenBWatchedHover = captureCallouts();
 
                         // Scenario C: weaker hot targets with <hidden> and empty SSID amid 7 strong non-hot emitters
                         window.WATCH = { "w:hid:1": 1 };
@@ -715,6 +719,7 @@ class TestHudWaterfallBrowser(unittest.TestCase):
                             scenA: scenA,
                             peaksOrderA: peaksOrderA,
                             scenB: scenB,
+                            scenBWatchedHover: scenBWatchedHover,
                             scenC: scenC,
                             scenD: scenD
                         };
@@ -747,19 +752,26 @@ class TestHudWaterfallBrowser(unittest.TestCase):
                 "HUD_PEAKS must remain strictly sorted by descending sig",
             )
 
-            # Scenario B assertions: HUD_HOVER takes slot 1, 5 strongest watched take slots 2..6
+            # Scenario B assertions:
+            # 1) Unwatched hover must NOT evict watched callouts: 6 strongest watched keep slots 1..6.
             tags_b = res["scenB"]["tags"]
             self.assertEqual(len(tags_b), 6, f"Expected 6 callouts, got {tags_b}")
-            self.assertIn("[LOCK] HOVER_WIN", tags_b)
-            for idx in range(1, 6):
+            self.assertNotIn("[LOCK] HOVER_WIN", tags_b)
+            for idx in range(1, 7):
                 self.assertIn(f"[LOCK] W_{idx}", tags_b)
-            self.assertNotIn("[LOCK] W_6", tags_b)
             self.assertNotIn("[LOCK] W_7", tags_b)
+
+            # 2) Hovered watched target takes slot 1, 5 strongest remaining watched take slots 2..6.
+            tags_bw = res["scenBWatchedHover"]["tags"]
+            self.assertEqual(len(tags_bw), 6, f"Expected 6 callouts, got {tags_bw}")
             self.assertEqual(
-                tags_b[0],
-                "[LOCK] HOVER_WIN",
-                f"Hovered target should take first hot slot in priority order, got {tags_b}",
+                tags_bw[0],
+                "[LOCK] W_7",
+                f"Hovered watched target should take first hot slot in priority order, got {tags_bw}",
             )
+            for idx in range(1, 6):
+                self.assertIn(f"[LOCK] W_{idx}", tags_bw)
+            self.assertNotIn("[LOCK] W_6", tags_bw)
 
             # Scenario C assertions: hidden/empty SSID hot targets are not skipped
             tags_c = res["scenC"]["tags"]

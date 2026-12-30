@@ -416,15 +416,26 @@ class TestSpectrumProjectionStaticAndNode(unittest.TestCase):
             for i in range(10)
         ]
         watched = [f"wifi:0{i}" for i in range(6)]
-        res = self._run_hud_scope_node(emitters, watch_keys=watched, hover_key="wifi:08")
-        lock_labels = [t["text"] for t in res["lockTexts"]]
-        self.assertEqual(len(lock_labels), 6)
-        self.assertEqual(lock_labels[0], "[LOCK] AP-08")
+        # Unwatched hover must not evict any of the 6 watched callouts
+        res_unwatched = self._run_hud_scope_node(emitters, watch_keys=watched, hover_key="wifi:08")
+        lock_labels_unwatched = [t["text"] for t in res_unwatched["lockTexts"]]
+        self.assertEqual(len(lock_labels_unwatched), 6)
+        self.assertNotIn("[LOCK] AP-08", lock_labels_unwatched)
+        for idx in range(6):
+            self.assertIn(f"[LOCK] AP-0{idx}", lock_labels_unwatched)
+        sigs_u = [p["sig"] for p in res_unwatched["peakOrder"]]
+        self.assertEqual(sigs_u, sorted(sigs_u, reverse=True))
+
+        # Hovered watched peak takes slot 0 ahead of other watched peaks
+        res_watched = self._run_hud_scope_node(emitters, watch_keys=watched + ["wifi:08"], hover_key="wifi:08")
+        lock_labels_watched = [t["text"] for t in res_watched["lockTexts"]]
+        self.assertEqual(len(lock_labels_watched), 6)
+        self.assertEqual(lock_labels_watched[0], "[LOCK] AP-08")
         for idx in range(5):
-            self.assertIn(f"[LOCK] AP-0{idx}", lock_labels)
-        self.assertNotIn("[LOCK] AP-05", lock_labels)
-        sigs = [p["sig"] for p in res["peakOrder"]]
-        self.assertEqual(sigs, sorted(sigs, reverse=True))
+            self.assertIn(f"[LOCK] AP-0{idx}", lock_labels_watched)
+        self.assertNotIn("[LOCK] AP-05", lock_labels_watched)
+        sigs_w = [p["sig"] for p in res_watched["peakOrder"]]
+        self.assertEqual(sigs_w, sorted(sigs_w, reverse=True))
 
     def test_hud_hot_callouts_use_altflip_and_lane_stepping_without_overlap(self):
         # Two adjacent hot peaks where altFlip clears -> separates horizontally at ty=34
