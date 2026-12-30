@@ -2887,6 +2887,7 @@ function renderAlerts(){var w=M.watchdog||{},i;
  $("alertRows").innerHTML=ah;}
 function renderFx(){var s=(M&&M.state)||{},i,el=$("exportsList");
  $("fxLegend").innerHTML='ring files SHA256-manifested in rf.db; nightly 00:00 CSV bundle with per-table hashes under /data/adb/edge-core/export/';
+ if(typeof drawFx2==="function")drawFx2();
  if(!FXLOADED){
   if(FXEXPORTS_ERR){if(el)el.innerHTML='<div class="quiet">'+esc(FXEXPORTS_ERR)+'</div>';return;}
   if(!FXEXPORTS_INFLIGHT)loadExports();
@@ -3045,7 +3046,7 @@ function setView(v){VIEW=v;var i,tabs=document.querySelectorAll(".tab"),tabsBar=
  renderActiveView();
  if(v!=="hud"){HUD_WF_TS=0;HUD_WF_DIRTY=false;if(typeof HUD_OVERFLOW_PILL!=="undefined")HUD_OVERFLOW_PILL=null;var _hadHudHover=(typeof clearHudHover==="function")?clearHudHover(true):(!!HUD_HOVER&&(HUD_HOVER=null,true));if(_hadHudHover&&typeof window!=="undefined"&&typeof window._opSchedule==="function")window._opSchedule();}
  if(v==="hud"){if(typeof scheduleHudScope==="function")scheduleHudScope();else if(!HUD_RAF&&!document.hidden)HUD_RAF=requestAnimationFrame(hudScopeLoop);if(typeof window!=="undefined"&&typeof window._opSchedule==="function")window._opSchedule();}
- if(v==="fx"){if(_isStale("exports",60000))loadExports();drawFx2();drawVault();}
+ if(v==="fx"){if(_isStale("exports",60000))loadExports();if(!M&&typeof drawFx2==="function")drawFx2();drawVault();}
  if(v==="act"){drawACTLog();}
  if(v!=="field"&&typeof stopFieldLoop==="function")stopFieldLoop();
  if(v==="field"){loadField();}
@@ -5012,9 +5013,14 @@ function eyeTick(){if(!EYE||DRAWK||DRAW_PENDING)return;var cons=normContacts(),b
 setInterval(function(){if(!document.hidden)eyeTick();},20000);
 function drawFx2(){
  A11Y.renderWfLegend();
- if(!M){A11Y.renderHeatLegend(1);return;}
- var rows=(M.wifi||[]).slice();rows.sort(function(a,b){return a.mhz-b.mhz});
- var c=$("wf");if(!c)return;
+ var tmOn=!!(typeof TM==="object"&&TM&&TM.on&&typeof TM.t==="number"&&isFinite(TM.t));
+ var refS=(typeof refTimeS==="function")?refTimeS():(tmOn?TM.t:(NOW/1000));
+ if(typeof refS!=="number"||!isFinite(refS))refS=NOW/1000;
+ var refDt=new Date(refS*1000);
+ var hsrc=(tmOn&&typeof TM_HISTS==="object"&&TM_HISTS)?TM_HISTS:((typeof HISTS==="object"&&HISTS)?HISTS:{});
+ var rows=(M&&Array.isArray(M.wifi))?M.wifi.slice():[];
+ rows.sort(function(a,b){return ((a&&a.mhz)||0)-((b&&b.mhz)||0);});
+ var c=$("wf");if(!c){A11Y.renderHeatLegend(1);return;}
  if(typeof syncCanvasSize==="function")syncCanvasSize(c);
  var sz=(typeof canvasLogicalSize==="function")?canvasLogicalSize(c,1660,300):{W:c.width||1660,H:c.height||300,dpr:1};
  var x=c.getContext("2d"),W=sz.W,H=sz.H;
@@ -5022,11 +5028,14 @@ function drawFx2(){
  x.fillStyle="#000000";x.fillRect(0,0,W,H);
  var topPad=18,availH=H-topPad;
  var rh=rows.length?Math.max(4,Math.min(12,Math.floor(availH/rows.length))):10;
- for(var i=0;i<rows.length&&(topPad+i*rh)<H;i++){var r=rows[i];var pts=HISTS["w:"+r.bssid]||[];
-  var buck={},k;for(k=0;k<pts.length;k++){var age=(NOW/1000-pts[k][0])/60;
-   if(age>=0&&age<60&&typeof pts[k][1]==="number"&&isFinite(pts[k][1]))buck[Math.floor(age)]=pts[k][1];}
-  if(typeof r.last==="number"&&isFinite(r.last)&&typeof r.rssi==="number"&&isFinite(r.rssi)){
-   var lastAge=(NOW/1000-r.last)/60;
+ for(var i=0;i<rows.length&&(topPad+i*rh)<H;i++){var r=rows[i];if(!r)continue;
+  var pts=(r.bssid&&hsrc["w:"+r.bssid])?hsrc["w:"+r.bssid]:[];
+  var buck={},k;for(k=0;k<pts.length;k++){var ptW=pts[k];
+   if(!ptW||typeof ptW[0]!=="number"||!isFinite(ptW[0])||ptW[0]>refS)continue;
+   var age=(refS-ptW[0])/60;
+   if(age>=0&&age<60&&typeof ptW[1]==="number"&&isFinite(ptW[1]))buck[Math.floor(age)]=ptW[1];}
+  if(typeof r.last==="number"&&isFinite(r.last)&&r.last<=refS&&typeof r.rssi==="number"&&isFinite(r.rssi)){
+   var lastAge=(refS-r.last)/60;
    if(lastAge>=0&&lastAge<60)buck[Math.floor(lastAge)]=r.rssi;
   }
   var rowY=topPad+i*rh,maxH=Math.max(2,rh-1),step=W/60,bw=Math.max(1,Math.ceil(step)-1);
@@ -5043,17 +5052,25 @@ function drawFx2(){
  x.fillStyle="#05080f";x.fillRect(0,0,W,topPad-1);
  x.strokeStyle="#1a2234";x.beginPath();x.moveTo(0,topPad-0.5);x.lineTo(W,topPad-0.5);x.stroke();
  x.fillStyle="#98a2b6";x.font="700 10px 'JetBrains Mono',monospace";
- x.fillText("-60 MIN",6,12);x.fillText("-30 MIN",Math.round(W*0.5)-22,12);x.fillText("NOW",W-34,12);
- var c2=$("heat");if(!c2)return;
+ x.fillText("-60 MIN",6,12);x.fillText("-30 MIN",Math.round(W*0.5)-22,12);
+ if(tmOn){
+  var rhh=refDt.getHours(),rmm=refDt.getMinutes();
+  var wfRightLbl="REPLAY "+(rhh<10?"0":"")+rhh+":"+(rmm<10?"0":"")+rmm;
+  x.textAlign="right";x.fillText(wfRightLbl,W-6,12);x.textAlign="left";
+ }else{
+  x.fillText("NOW",W-34,12);
+ }
+ var c2=$("heat");if(!c2){A11Y.renderHeatLegend(1);return;}
  if(typeof syncCanvasSize==="function")syncCanvasSize(c2);
  var sz2=(typeof canvasLogicalSize==="function")?canvasLogicalSize(c2,1660,160):{W:c2.width||1660,H:c2.height||160,dpr:1};
  var x2=c2.getContext("2d"),W2=sz2.W,H2=sz2.H;
  if(x2.setTransform)x2.setTransform(sz2.dpr,0,0,sz2.dpr,0,0);
  x2.fillStyle="#000000";x2.fillRect(0,0,W2,H2);
- var nowS=NOW/1000,nowDt=new Date(NOW),todayUtc=Date.UTC(nowDt.getFullYear(),nowDt.getMonth(),nowDt.getDate());
- var days={},m3=1,k2;for(k2 in HISTS){if(!Object.prototype.hasOwnProperty.call(HISTS,k2))continue;var hp=HISTS[k2];if(!hp)continue;
+ var todayUtc=Date.UTC(refDt.getFullYear(),refDt.getMonth(),refDt.getDate());
+ var heatSrc=M?hsrc:{};
+ var days={},m3=1,k2;for(k2 in heatSrc){if(!Object.prototype.hasOwnProperty.call(heatSrc,k2))continue;var hp=heatSrc[k2];if(!hp)continue;
   for(var q=0;q<hp.length;q++){var pt=hp[q];if(!pt)continue;var ts=pt[0];
-   if(typeof ts!=="number"||!isFinite(ts)||ts>nowS)continue;
+   if(typeof ts!=="number"||!isFinite(ts)||ts>refS)continue;
    var dt=new Date(ts*1000);
    var dayUtc=Date.UTC(dt.getFullYear(),dt.getMonth(),dt.getDate());
    var dd=Math.round((todayUtc-dayUtc)/86400000);if(dd>6||dd<0)continue;
@@ -5074,7 +5091,7 @@ function drawFx2(){
   var ry=topPad+dd2*chh;
   x2.fillStyle="#05080f";x2.fillRect(0,ry,labW-2,chh);
   x2.fillStyle="#98a2b6";x2.textAlign="left";
-  x2.fillText(dd2===0?"TODAY":("-"+dd2+"D"),4,ry+chh*0.5);
+  x2.fillText(dd2===0?(tmOn?"REPLAY":"TODAY"):("-"+dd2+"D"),4,ry+chh*0.5);
   for(var hr=0;hr<24;hr++){
    var cx=labW+hr*cw,cnt=days[dd2+"_"+hr]||0;
    var rw=Math.max(1,cw-pad*2),rh2=Math.max(1,chh-pad*2);
