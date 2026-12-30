@@ -1,3 +1,35 @@
+## 2026.12.30.1 (2026-12-30 10:55 MST)
+- #1308 Validate duration_s and max_frames before toggling prima con_mode 
+- #1307 Validate detector, sampler, daemon, and CLI numeric parameters in wifi_motion_lab 
+- #1306 Guard wifi_motion_lab summary readers and enforce strict JSON 
+- #1305 Harden Wi-Fi lab launcher trust checks and mksh mode parsing 
+- #1304 Harden wifi_phy_probe liveness, scan parsing, and CLI bounds 
+- #1303 Gate stale magnetometer headings during standby in rf_room_map 
+- #1301 Anchor boot canvas callouts inside header reserve 
+- #1300 Skip unchanged portrait reload and show muted SLEEP status in Operator Rig 
+- #1297 Guard auth input and boot keydown handlers against unintended splash teardown 
+- #1296 Merge remote-tracking branch 'origin/main' into stitch/snapshot-etag-cache-es5-304-polling
+- #1295 fix(hud): clear pinned lock when overflow ends and gate focus on plottability 
+- #1294 Normalize rssi_hist keys in fleet_ingest and lowercase atlas lookups 
+- #1292 Guard frontend localStorage calls with ES5 helpers 
+- #1291 Merge remote-tracking branch 'origin/main' into stitch/amap-lamp-label-collision-avoidance
+- #1290 Wrap Presence contact labels and add ledger tooltips and drawer access 
+- #1289 Seed initial lamp state and enforce reduced-motion guards 
+- #1288 Fix test_contact_drawer_state EYE harness extraction and recency fixture 
+- #1286 Add Chrome 56 ES5 ETag and HTTP 304 caching to loadField() 
+- #1285 Wire drawFx2 into renderFx with Time Machine clock support 
+- #1284 Fix map auth overlay reflow and button text scaling 
+- #1283 Fix portrait #field aspect ratio shrinkage on rotation 
+- #1282 Filter and redraw contact drawer chart during Time Machine replay 
+- #1281 Harden file readers in sensor probe verifier 
+- #1278 Preserve full LTE streak key on Spectrum Field click 
+- #1271 fix(ui): inherit integer line-height on mobile #sub to avoid fractional hudScopeC offset 
+- #1280 Rebalance edit tray flex budget and mobile sidebar height 
+- #1276 Wrap live tray lamp names and sync native title tooltips 
+- #1275 fix(wifi_phy_probe): validate SIGNAL_POLL dBm and link fields 
+- #1274 Add early exit and ascending probe to LTE cells scan 
+- #1272 Add Chrome 56-safe word wrapping to .kv .k keys 
+
 ## 2026.12.30.1 (2026-12-30 09:40 MST)
 - #1288 Fix test_contact_drawer_state EYE harness extraction and recency fixture 
 - #1286 Add Chrome 56 ES5 ETag and HTTP 304 caching to loadField() 
