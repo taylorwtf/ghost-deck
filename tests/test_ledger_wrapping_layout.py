@@ -68,6 +68,20 @@ class TestLedgerSharedClassesStatic(unittest.TestCase):
                 f"{name}() must not use inline fixed-px widths",
             )
 
+    def test_mobile_actlog_wrapping_css_and_title_attribute(self):
+        mobile_m = re.search(r"@media\s*\(max-width:767px\)\{([\s\S]*?)\n\}", self.css)
+        self.assertIsNotNone(mobile_m, "Missing @media (max-width:767px) block in deck/index.html")
+        mobile_css = mobile_m.group(1)
+        self.assertRegex(mobile_css, r"\.ledger-head\{[^}]*flex-wrap:wrap")
+        self.assertRegex(mobile_css, r"\.ledger-head \.ledger-action\{[^}]*white-space:normal")
+        self.assertRegex(mobile_css, r"\.ledger-head \.ledger-action\{[^}]*overflow:visible")
+        self.assertRegex(mobile_css, r"\.ledger-head \.ledger-action\{[^}]*text-overflow:clip")
+        self.assertRegex(mobile_css, r"\.ledger-head \.ledger-action\{[^}]*overflow-wrap:break-word")
+        self.assertRegex(mobile_css, r"\.ledger-head \.ledger-action\{[^}]*word-break:break-word")
+        draw_m = re.search(r"function drawACTLog\(\)\{[\s\S]*?\n\}", self.html)
+        self.assertIsNotNone(draw_m)
+        self.assertIn('class="ledger-main ledger-action" title="', draw_m.group(0))
+
 
 @unittest.skipIf(sync_playwright is None, "playwright is not installed")
 class TestLedgerWrappingLayoutBrowser(unittest.TestCase):
@@ -377,6 +391,143 @@ class TestLedgerWrappingLayoutBrowser(unittest.TestCase):
             m = self._measure_ledger(page, "vaultRows", ".ledger-main, .ledger-cell, .ledger-act")
             self.assertLessEqual(m["scrollWidth"], m["clientWidth"], f"#vaultRows overflowed after VERIFY: {m}")
             self.assertEqual(m["overlaps"], [], f"#vaultRows cells overlapped after VERIFY: {m}")
+        finally:
+            ctx.close()
+
+    def test_actlog_narrow_viewport_wraps_all_builtin_and_custom_actions(self):
+        builtin_actions = [
+            "baseline",
+            "decode",
+            "selfpull",
+            "export",
+            "reload_kiosk",
+            "brightness",
+            "governor",
+            "guard_toggle",
+            "webhook",
+        ]
+        now_s = 1798146374
+
+        # Batch 1: all 9 built-in ACTS keys in OK and FAIL states (18 rows) + 1 long custom key (19 rows max rendered)
+        batch_builtin = []
+        offset = 600
+        for act in builtin_actions:
+            batch_builtin.append({
+                "ts": now_s - offset,
+                "action": act,
+                "result": {"ok": True, "action": act},
+            })
+            offset -= 20
+            batch_builtin.append({
+                "ts": now_s - offset,
+                "action": act,
+                "result": {"ok": False, "err": f"{act}_failed"},
+            })
+            offset -= 20
+        batch_builtin.append({
+            "ts": now_s - 15,
+            "action": "rf_watchdog_baseline_refresh_extended_diag",
+            "result": {"ok": False, "err": "timeout_waiting_for_wlan1mon_baseline_cal"},
+        })
+
+        # Batch 2: additional long custom keys and edge-case action values
+        batch_custom = [
+            {
+                "ts": now_s - 90,
+                "action": "wifi_channel_hop_reset",
+                "result": {"ok": True, "restarted": ["wifi_sniffer", "ble_scanner"]},
+            },
+            {
+                "ts": now_s - 60,
+                "action": "rf_watchdog_baseline_refresh_extended_diag",
+                "result": {"ok": False, "err": "timeout_waiting_for_wlan1mon_baseline_cal"},
+            },
+            {
+                "ts": now_s - 30,
+                "action": "custom_super_long_identifier_without_spaces_0123456789abcdef",
+                "result": {"ok": True, "code": 0},
+            },
+            {
+                "ts": now_s - 10,
+                "action": "",
+                "result": {"ok": True},
+            },
+        ]
+
+        ctx, page = self._open_seeded_deck(320, 568)
+        try:
+            active_rows = {"rows": batch_builtin}
+            page.unroute("**/api/actlog")
+            page.route(
+                "**/api/actlog",
+                lambda route: route.fulfill(
+                    status=200,
+                    content_type="application/json",
+                    body=json.dumps(active_rows["rows"]),
+                ),
+            )
+
+            for batch_name, rows in (("builtin_ok_fail_and_long", batch_builtin), ("custom_and_edge", batch_custom)):
+                active_rows["rows"] = rows
+                for root_px in TEXT_SCALES:
+                    with self.subTest(batch=batch_name, viewport="320x568", scale=root_px):
+                        page.evaluate("(sz) => { document.documentElement.style.fontSize = sz; }", root_px)
+                        page.wait_for_timeout(80)
+                        self._switch_and_draw(page, "act")
+
+                        m = self._measure_ledger(page, "actLog", ".ledger-age, .ledger-action, .ledger-status, .ledger-json")
+                        self.assertEqual(m["rowCount"], len(rows), f"Expected {len(rows)} rendered rows: {m}")
+                        self.assertLessEqual(
+                            m["scrollWidth"],
+                            m["clientWidth"],
+                            f"#actLog overflowed horizontally at 320x568 @ {root_px}: {m}",
+                        )
+                        self.assertLessEqual(
+                            m["docScrollW"],
+                            320 + 0.5,
+                            f"Document overflowed horizontally at 320x568 @ {root_px}: {m}",
+                        )
+                        self.assertEqual(
+                            m["overlaps"],
+                            [],
+                            f"Cells overlapped in #actLog at 320x568 @ {root_px}: {m}",
+                        )
+
+                        action_metrics = page.evaluate(
+                            """() => {
+                                var c = document.getElementById('actLog');
+                                var cr = c.getBoundingClientRect();
+                                var els = Array.prototype.slice.call(c.querySelectorAll('.ledger-head .ledger-action'));
+                                return els.map(function(el) {
+                                    var r = el.getBoundingClientRect();
+                                    return {
+                                        text: el.textContent,
+                                        title: el.getAttribute('title'),
+                                        hasTitleAttr: el.hasAttribute('title'),
+                                        scrollWidth: el.scrollWidth,
+                                        clientWidth: el.clientWidth,
+                                        right: r.right,
+                                        containerRight: cr.right
+                                    };
+                                });
+                            }"""
+                        )
+                        self.assertEqual(len(action_metrics), len(rows))
+                        expected_newest_first = [r["action"] for r in reversed(rows)]
+                        self.assertEqual([am["text"] for am in action_metrics], expected_newest_first)
+                        for am in action_metrics:
+                            self.assertTrue(am["hasTitleAttr"], f"Missing title attribute on .ledger-action: {am}")
+                            self.assertEqual(am["title"], am["text"], f"title attribute mismatch: {am}")
+                            self.assertLessEqual(
+                                am["scrollWidth"],
+                                am["clientWidth"],
+                                f"Action truncated at 320x568 @ {root_px}: {am}",
+                            )
+                            self.assertLessEqual(
+                                am["right"],
+                                am["containerRight"] + 0.5,
+                                f"Action exceeded #actLog right edge at 320x568 @ {root_px}: {am}",
+                            )
         finally:
             ctx.close()
 

@@ -676,8 +676,10 @@ body.sleep #light.alert,body.sleep #bootOpImg,body.sleep #bootz .bootbar i.scan{
  .ledger-meta,.ledger-vault .ledger-meta,.ledger-pres .ledger-meta{flex:1 1 100%}
  .ledger-size,.ledger-sha,.ledger-n,.ledger-dwell,.ledger-last,.ledger-tag{flex:0 1 auto}
  .ledger-act{min-width:0}
- .ledger-head{flex:1 1 100%;margin:0 0 0.375rem 0}
- .ledger-head .ledger-action{flex:1 1 0;margin:0 0.5rem 0 0}
+ .ledger-head{flex:1 1 100%;flex-wrap:wrap;align-items:center;margin:0 0 0.375rem 0}
+ .ledger-head .ledger-age{margin:0 0.5rem 0.125rem 0}
+ .ledger-head .ledger-action{flex:1 1 auto;min-width:0;max-width:100%;margin:0 0.5rem 0.125rem 0;white-space:normal;overflow:visible;text-overflow:clip;overflow-wrap:break-word;word-wrap:break-word;word-break:break-word}
+ .ledger-head .ledger-status{margin:0 0 0.125rem 0}
  .ledger-json{flex:1 1 100%;background:#05080f;border:1px solid #171d2b;border-radius:2px;padding:4px 8px}
  .fp-card{flex:1 1 100%;width:100%;max-width:100%;margin:0 0 8px 0}
  .actcell{display:block;flex:0 0 100%;width:100%;max-width:100%;margin:0 0 12px 0}
@@ -3749,10 +3751,11 @@ function drawACTLog(){
   var h="",i,d;
   for(i=rows.length-1;i>=0&&i>rows.length-20;i--){d=rows[i];
    var ok=d.result&&d.result.ok;
+   var act=esc(String(d.action));
    h+='<div class="ledger-row ledger-actlog">'+
     '<div class="ledger-meta ledger-head">'+
      '<span class="ledger-cell ledger-age">'+ago(d.ts)+'</span>'+
-     '<span class="ledger-main ledger-action">'+esc(String(d.action))+'</span>'+
+     '<span class="ledger-main ledger-action" title="'+act+'">'+act+'</span>'+
      '<span class="ledger-cell ledger-status '+(ok?'ledger-ok':'ledger-fail')+'">'+(ok?"OK":"FAIL")+'</span>'+
     '</div>'+
     '<div class="ledger-json">'+esc(JSON.stringify(d.result||{}).slice(0,60))+'</div></div>';}
