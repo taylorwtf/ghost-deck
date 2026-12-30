@@ -904,6 +904,7 @@ input:focus,textarea:focus,select:focus,.ui-ctrl:focus,.tb:focus,.btn:focus,.tmb
     <div class="card" style="margin-bottom:14px">
      <div class="h2">BAND WATERFALL <span class="r">one row per BSS sorted by freq &middot; RSSI tier by height, pattern &amp; color &middot; last 60 min</span></div>
      <div class="fx-key" id="wfLegend"></div>
+     <div class="legend" id="wfReadout" aria-live="polite" style="min-height:16px;margin:2px 0 6px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis"></div>
      <canvas id="wf" width="1660" height="300"></canvas>
     </div>
     <div class="card" style="margin-bottom:14px">
@@ -3022,6 +3023,7 @@ function refreshStaleEndpoints(v){
   if(_isStale("hist",60000))fetchHist();
  }else if(v==="fx"){
   if(HISTS_MINS<1440||_isStale("fm",30000))fm(v);
+  else if(!PRES_HEAT||_isStale("presHeat",30000))fetchPresenceHeat();
  }else if(v==="field"){
   if(_isStale("fpProv",60000))drawFPProv();
   if(!F||Date.now()-FNEXT>=60000)loadField();
@@ -3216,7 +3218,7 @@ document.addEventListener("touchend",function(e){
  setView(order[(ix+(dx<0?1:order.length-1))%order.length]);
 },{passive:true});
 // ===== Stage3 pro layer =====
-var WATCH={},OCC={},PRES=0,HISTS={},HISTS_REV=0,HISTS_MINS=0,HISTS_REQ_ID=0,SND=true,EYE=false,NIGHT=false,DRAWK=null,DRAW_EVT=null,ALKNOWN={},DW=null,DRAW_REQ_ID=0,DRAW_PENDING=false,DW_NOTE_DIRTY=false,DRAW_RETURN_FOCUS=null;
+var WATCH={},OCC={},PRES=0,HISTS={},HISTS_REV=0,HISTS_MINS=0,HISTS_REQ_ID=0,PRES_HEAT=null,PRES_HEAT_REQ_ID=0,SND=true,EYE=false,NIGHT=false,DRAWK=null,DRAW_EVT=null,ALKNOWN={},DW=null,DRAW_REQ_ID=0,DRAW_PENDING=false,DW_NOTE_DIRTY=false,DRAW_RETURN_FOCUS=null;
 var INS=null;
 function fetchINS(){_LAST_FETCH.ins=Date.now();fetch("/api/insights").then(function(r){if(!r.ok)throw new Error(r.status);return r.json();}).then(function(d){
  if(d&&d.contacts){INS=d;try{localStorage.setItem("deck_swr_ins_v1",JSON.stringify(d));}catch(e){}narr();if(VIEW==="pres"){loadPres();drawPresLedger();}if(M)render();}}).catch(function(){});}
@@ -3254,6 +3256,16 @@ function fXlbl(k){return k;}
 function trMark(k){if(!INS||!INS.contacts||!INS.contacts[k])return "";
  var tb=trendBadge(INS.contacts[k].slope);
  return tb?tb.html:'';}
+function fetchPresenceHeat(){
+ _LAST_FETCH.presHeat=Date.now();
+ PRES_HEAT_REQ_ID=(typeof PRES_HEAT_REQ_ID==="number"?PRES_HEAT_REQ_ID:0)+1;
+ var reqId=PRES_HEAT_REQ_ID;
+ fetch("/api/presence_heat").then(function(r){if(!r.ok)throw new Error(r.status);return r.json();}).then(function(d){
+  if(reqId!==PRES_HEAT_REQ_ID)return;
+  if(!d||typeof d!=="object"||!Array.isArray(d.days)||d.days.length!==7)return;
+  PRES_HEAT=d;
+  if(VIEW==="fx")drawFx2();
+ }).catch(function(){});}
 function fm(){_LAST_FETCH.fm=Date.now();
  var v=(arguments.length&&arguments[0])?arguments[0]:VIEW;
  var deep=(v==="fx"||v==="graph"),reqMins=deep?1440:40,hUrl=deep?"/api/hists?mins=1440":"/api/hists";
@@ -3271,7 +3283,8 @@ function fm(){_LAST_FETCH.fm=Date.now();
   HISTS=h;HISTS_MINS=reqMins;HISTS_REV++;
   if(VIEW==="fx")drawFx2();
   if(VIEW==="graph"){if(typeof loadGraph==="function")loadGraph();drawSigLab(false);}
-  if(M)render();}).catch(function(){});}
+  if(M)render();}).catch(function(){});
+ if(v==="fx")fetchPresenceHeat();}
 setTimeout(function(){if(!document.hidden&&(VIEW==="hud"||VIEW==="pres"))fetchINS();},2200);
 function fetchEST(){_LAST_FETCH.est=Date.now();fetch("/api/estate").then(function(r){if(!r.ok)throw new Error(r.status);return r.json();}).then(function(d){
  if(!d||d.ok===false||d.err)return;
@@ -5012,62 +5025,133 @@ function eyeTick(){if(!EYE||DRAWK||DRAW_PENDING)return;var cons=normContacts(),b
 setInterval(function(){if(!document.hidden)eyeTick();},20000);
 function drawFx2(){
  A11Y.renderWfLegend();
- if(!M){A11Y.renderHeatLegend(1);return;}
- var rows=(M.wifi||[]).slice();rows.sort(function(a,b){return a.mhz-b.mhz});
+ var ph=(typeof PRES_HEAT==="object"&&PRES_HEAT&&Array.isArray(PRES_HEAT.days)&&PRES_HEAT.days.length===7)?PRES_HEAT:null;
+ if(!M&&!ph){A11Y.renderHeatLegend(1);return;}
+ var rows=(M&&Array.isArray(M.wifi))?M.wifi.slice():[];rows.sort(function(a,b){return (a.mhz||0)-(b.mhz||0);});
  var c=$("wf");if(!c)return;
  if(typeof syncCanvasSize==="function")syncCanvasSize(c);
  var sz=(typeof canvasLogicalSize==="function")?canvasLogicalSize(c,1660,300):{W:c.width||1660,H:c.height||300,dpr:1};
  var x=c.getContext("2d"),W=sz.W,H=sz.H;
  if(x.setTransform)x.setTransform(sz.dpr,0,0,sz.dpr,0,0);
  x.fillStyle="#000000";x.fillRect(0,0,W,H);
- var topPad=18,availH=H-topPad;
- var rh=rows.length?Math.max(4,Math.min(12,Math.floor(availH/rows.length))):10;
- for(var i=0;i<rows.length&&(topPad+i*rh)<H;i++){var r=rows[i];var pts=HISTS["w:"+r.bssid]||[];
-  var buck={},k;for(k=0;k<pts.length;k++){var age=(NOW/1000-pts[k][0])/60;
-   if(age>=0&&age<60&&typeof pts[k][1]==="number"&&isFinite(pts[k][1]))buck[Math.floor(age)]=pts[k][1];}
-  if(typeof r.last==="number"&&isFinite(r.last)&&typeof r.rssi==="number"&&isFinite(r.rssi)){
-   var lastAge=(NOW/1000-r.last)/60;
-   if(lastAge>=0&&lastAge<60)buck[Math.floor(lastAge)]=r.rssi;
+ var topPad=18,availH=Math.max(1,H-topPad);
+ var wfLabW=(W<480)?116:((W<720)?152:192);
+ var plotX=wfLabW,plotW=Math.max(1,W-wfLabW);
+ var rh=rows.length?Math.max(4,Math.min(18,Math.floor(availH/rows.length))):14;
+ _WF_META={W:W,H:H,topPad:topPad,labW:wfLabW,plotX:plotX,plotW:plotW,rh:rh,rows:[]};
+ x.fillStyle="#05080f";x.fillRect(0,topPad,wfLabW-1,availH);
+ x.strokeStyle="#1a2234";x.lineWidth=1;x.beginPath();x.moveTo(wfLabW-0.5,0);x.lineTo(wfLabW-0.5,H);x.stroke();
+ if(!rows.length){
+  _WF_HOVER=null;
+  var wfMidX=Math.round(plotX+plotW*0.5),wfMidY=topPad+Math.round(availH*0.5);
+  x.fillStyle="#98a2b6";x.font=(W<480)?"700 10px 'JetBrains Mono',monospace":"700 11px 'JetBrains Mono',monospace";
+  x.textAlign="center";x.textBaseline="middle";
+  x.fillText("STANDBY \u2014 NO WI-FI EMITTERS",wfMidX,wfMidY-7);
+  x.fillStyle="#5e6a82";x.font="700 9px 'JetBrains Mono',monospace";
+  x.fillText("WAITING FOR LIVE WI-FI DETECTIONS",wfMidX,wfMidY+9);
+  x.textAlign="left";x.textBaseline="alphabetic";
+ }else{
+  var lblFont=(rh<11)?"700 8px 'JetBrains Mono',monospace":((W<480)?"700 9px 'JetBrains Mono',monospace":"700 10px 'JetBrains Mono',monospace");
+  var charW=(rh<11)?5.2:((W<480)?5.8:6.4);
+  var maxChars=Math.max(8,Math.floor((wfLabW-10)/charW));
+  var step=plotW/60,bw=Math.max(1,Math.ceil(step)-1);
+  for(var i=0;i<rows.length&&(topPad+i*rh)<H;i++){
+   var r=rows[i];var pts=HISTS["w:"+r.bssid]||[];
+   var buck={},k;
+   for(k=0;k<pts.length;k++){var age=(NOW/1000-pts[k][0])/60;
+    if(age>=0&&age<60&&typeof pts[k][1]==="number"&&isFinite(pts[k][1]))buck[Math.floor(age)]=pts[k][1];}
+   if(typeof r.last==="number"&&isFinite(r.last)&&typeof r.rssi==="number"&&isFinite(r.rssi)){
+    var lastAge=(NOW/1000-r.last)/60;
+    if(lastAge>=0&&lastAge<60)buck[Math.floor(lastAge)]=r.rssi;
+   }
+   var rowY=topPad+i*rh,maxH=Math.max(2,rh-1);
+   var mhzTxt=(typeof r.mhz==="number"&&isFinite(r.mhz)&&r.mhz>0)?String(Math.round(r.mhz)):"----";
+   var rawSsid=(typeof r.ssid==="string")?r.ssid.trim():"";
+   var idTxt=rawSsid?rawSsid:_wfMidMac(r.bssid);
+   var fullLbl=mhzTxt+" "+idTxt;
+   if(fullLbl.length>maxChars)fullLbl=fullLbl.slice(0,maxChars-1)+"\u2026";
+   _WF_META.rows.push({bssid:r.bssid||"",ssid:rawSsid,mhz:r.mhz,rssi:r.rssi,last:r.last,buck:buck,label:fullLbl,y0:rowY,y1:rowY+rh});
+   var isHov=!!(_WF_HOVER&&_WF_HOVER.idx===i);
+   if(isHov){x.fillStyle="rgba(45,204,211,0.16)";x.fillRect(0,rowY,W,rh);}
+   if(i>0){x.strokeStyle="#0d1320";x.lineWidth=1;x.beginPath();x.moveTo(0,rowY+0.5);x.lineTo(W,rowY+0.5);x.stroke();}
+   if(rh>=7){
+    x.fillStyle=isHov?"#ffffff":"#c4cde0";x.font=lblFont;x.textAlign="left";x.textBaseline="middle";
+    x.fillText(fullLbl,5,rowY+rh*0.5);
+   }
+   for(var mn2=0;mn2<60;mn2++){var v=buck[mn2];if(typeof v!=="number"||!isFinite(v))continue;
+    var tier=A11Y.rssiTier(v);
+    if(!tier)continue;
+    var bh=Math.max(1,Math.round(maxH*tier.height));
+    var bx=Math.max(plotX,Math.round(W-bw-mn2*step));
+    var by=rowY+(maxH-bh);
+    x.fillStyle=A11Y.getWfPattern(x,tier);
+    x.fillRect(bx,by,bw,bh);
+    if(tier.idx===3){x.fillStyle="#ffffff";x.fillRect(bx,by,bw,1);}
+   }
+   if(isHov){
+    x.strokeStyle="rgba(45,204,211,0.65)";x.lineWidth=1;
+    x.strokeRect(0.5,rowY+0.5,Math.max(1,W-1),Math.max(1,rh-1));
+    if(_WF_HOVER.mn>=0&&_WF_HOVER.mn<60){
+     var hx=Math.max(plotX,Math.min(W-1,Math.round(W-(_WF_HOVER.mn+0.5)*step)))+0.5;
+     x.strokeStyle="rgba(255,255,255,0.45)";x.beginPath();x.moveTo(hx,topPad);x.lineTo(hx,H);x.stroke();
+    }
+   }
   }
-  var rowY=topPad+i*rh,maxH=Math.max(2,rh-1),step=W/60,bw=Math.max(1,Math.ceil(step)-1);
-  for(var mn2=0;mn2<60;mn2++){var v=buck[mn2];if(typeof v!=="number"||!isFinite(v))continue;
-   var tier=A11Y.rssiTier(v);
-   if(!tier)continue;
-   var bh=Math.max(1,Math.round(maxH*tier.height));
-   var bx=Math.round(W-bw-mn2*step);
-   var by=rowY+(maxH-bh);
-   x.fillStyle=A11Y.getWfPattern(x,tier);
-   x.fillRect(bx,by,bw,bh);
-   if(tier.idx===3){x.fillStyle="#ffffff";x.fillRect(bx,by,bw,1);}
-  }}
+  if(_WF_HOVER&&_WF_HOVER.idx>=_WF_META.rows.length)_WF_HOVER=null;
+ }
  x.fillStyle="#05080f";x.fillRect(0,0,W,topPad-1);
- x.strokeStyle="#1a2234";x.beginPath();x.moveTo(0,topPad-0.5);x.lineTo(W,topPad-0.5);x.stroke();
- x.fillStyle="#98a2b6";x.font="700 10px 'JetBrains Mono',monospace";
- x.fillText("-60 MIN",6,12);x.fillText("-30 MIN",Math.round(W*0.5)-22,12);x.fillText("NOW",W-34,12);
+ x.strokeStyle="#1a2234";x.lineWidth=1;x.beginPath();x.moveTo(0,topPad-0.5);x.lineTo(W,topPad-0.5);x.stroke();
+ x.beginPath();x.moveTo(wfLabW-0.5,0);x.lineTo(wfLabW-0.5,topPad-1);x.stroke();
+ x.fillStyle="#98a2b6";x.font="700 10px 'JetBrains Mono',monospace";x.textBaseline="middle";
+ x.textAlign="left";x.fillText("FREQ / BSS",5,topPad*0.5);
+ x.fillText("-60 MIN",plotX+4,topPad*0.5);
+ x.textAlign="center";x.fillText("-30 MIN",plotX+Math.round(plotW*0.5),topPad*0.5);
+ x.textAlign="right";x.fillText("NOW",W-4,topPad*0.5);
+ x.textAlign="left";x.textBaseline="alphabetic";
+ _wfUpdateReadout();
+ _wfBind(c);
  var c2=$("heat");if(!c2)return;
  if(typeof syncCanvasSize==="function")syncCanvasSize(c2);
  var sz2=(typeof canvasLogicalSize==="function")?canvasLogicalSize(c2,1660,160):{W:c2.width||1660,H:c2.height||160,dpr:1};
  var x2=c2.getContext("2d"),W2=sz2.W,H2=sz2.H;
  if(x2.setTransform)x2.setTransform(sz2.dpr,0,0,sz2.dpr,0,0);
  x2.fillStyle="#000000";x2.fillRect(0,0,W2,H2);
- var nowS=NOW/1000,nowDt=new Date(NOW),todayUtc=Date.UTC(nowDt.getFullYear(),nowDt.getMonth(),nowDt.getDate());
- var days={},m3=1,k2;for(k2 in HISTS){if(!Object.prototype.hasOwnProperty.call(HISTS,k2))continue;var hp=HISTS[k2];if(!hp)continue;
-  for(var q=0;q<hp.length;q++){var pt=hp[q];if(!pt)continue;var ts=pt[0];
-   if(typeof ts!=="number"||!isFinite(ts)||ts>nowS)continue;
-   var dt=new Date(ts*1000);
-   var dayUtc=Date.UTC(dt.getFullYear(),dt.getMonth(),dt.getDate());
-   var dd=Math.round((todayUtc-dayUtc)/86400000);if(dd>6||dd<0)continue;
-   var bk=dd+"_"+dt.getHours();days[bk]=(days[bk]||0)+1;if(days[bk]>m3)m3=days[bk];}}
+ var days={},m3=1,totalCnt=0;
+ if(ph){
+  for(var pd=0;pd<7;pd++){
+   var prow=ph.days[pd];
+   if(!Array.isArray(prow))continue;
+   for(var phr=0;phr<24;phr++){
+    var pcnt=Number(prow[phr]);
+    if(!isFinite(pcnt)||pcnt<=0)continue;
+    pcnt=Math.round(pcnt);
+    days[pd+"_"+phr]=pcnt;
+    totalCnt+=pcnt;
+    if(pcnt>m3)m3=pcnt;
+   }
+  }
+ }else{
+  var nowS=NOW/1000,nowDt=new Date(NOW),todayUtc=Date.UTC(nowDt.getFullYear(),nowDt.getMonth(),nowDt.getDate());
+  var k2;for(k2 in HISTS){if(!Object.prototype.hasOwnProperty.call(HISTS,k2))continue;var hp=HISTS[k2];if(!hp)continue;
+   for(var q=0;q<hp.length;q++){var pt=hp[q];if(!pt)continue;var ts=pt[0];
+    if(typeof ts!=="number"||!isFinite(ts)||ts>nowS)continue;
+    var dt=new Date(ts*1000);
+    var dayUtc=Date.UTC(dt.getFullYear(),dt.getMonth(),dt.getDate());
+    var dd=Math.round((todayUtc-dayUtc)/86400000);if(dd>6||dd<0)continue;
+    var bk=dd+"_"+dt.getHours();days[bk]=(days[bk]||0)+1;totalCnt++;if(days[bk]>m3)m3=days[bk];}}
+ }
  A11Y.renderHeatLegend(m3);
  var labW=(W2<420)?44:58,cw=(W2-labW)/24,chh=(H2-topPad)/7,pad=(cw<16)?1:2;
+ var hStride=(cw<18)?3:((cw<26)?2:1);
  x2.fillStyle="#05080f";x2.fillRect(0,0,W2,topPad-1);
  x2.strokeStyle="#1a2234";x2.lineWidth=1;x2.beginPath();x2.moveTo(0,topPad-0.5);x2.lineTo(W2,topPad-0.5);x2.stroke();
  x2.font=(cw<16)?"700 9px 'JetBrains Mono',monospace":"700 10px 'JetBrains Mono',monospace";
  x2.textBaseline="middle";
  x2.fillStyle="#98a2b6";x2.textAlign="left";
- x2.fillText("DAY / HR",6,topPad*0.5);
+ x2.fillText((W2<420)?"DAY":"DAY / HR",6,topPad*0.5);
  x2.textAlign="center";
  for(var hdr=0;hdr<24;hdr++){
+  if(hdr%hStride!==0)continue;
   x2.fillText((hdr<10?"0":"")+hdr,labW+hdr*cw+cw*0.5,topPad*0.5);
  }
  for(var dd2=0;dd2<7;dd2++){
@@ -5096,7 +5180,87 @@ function drawFx2(){
    }
   }
  }
+ if(totalCnt===0){
+  var gx=labW+(W2-labW)*0.5,gy=topPad+(H2-topPad)*0.5;
+  var boxW=Math.min(Math.max(120,W2-labW-12),250),boxH=24;
+  var bx0=Math.round(gx-boxW*0.5),by0=Math.round(gy-boxH*0.5);
+  x2.fillStyle="rgba(5,8,15,0.88)";x2.fillRect(bx0,by0,Math.round(boxW),boxH);
+  x2.strokeStyle="#1a2234";x2.lineWidth=1;x2.strokeRect(bx0+0.5,by0+0.5,Math.round(boxW)-1,boxH-1);
+  x2.fillStyle="#98a2b6";x2.font=(W2<420)?"700 9px 'JetBrains Mono',monospace":"700 10px 'JetBrains Mono',monospace";
+  x2.textAlign="center";x2.textBaseline="middle";
+  x2.fillText("STANDBY \u2014 NO 7-DAY DETECTIONS",gx,gy);
+ }
  x2.textAlign="left";x2.textBaseline="alphabetic";}
+var _WF_META=null,_WF_HOVER=null;
+function _wfMidMac(s){
+ if(typeof midMac==="function")return midMac(s);
+ s=String(s||"");
+ if(s.length===17&&s.charAt(2)===":"&&s.charAt(14)===":")return s.slice(0,6)+"\u2026"+s.slice(12);
+ return s;
+}
+function _wfHitTest(c,ev){
+ if(!_WF_META||!_WF_META.rows.length||!c||typeof c.getBoundingClientRect!=="function")return null;
+ var r=c.getBoundingClientRect();
+ if(!r||!r.width||!r.height)return null;
+ var px=(ev.clientX-r.left)*(_WF_META.W/r.width);
+ var py=(ev.clientY-r.top)*(_WF_META.H/r.height);
+ if(py<_WF_META.topPad||py>=_WF_META.H)return null;
+ var idx=Math.floor((py-_WF_META.topPad)/_WF_META.rh);
+ if(idx<0||idx>=_WF_META.rows.length)return null;
+ var mn=-1;
+ if(px>=_WF_META.plotX&&px<=_WF_META.W&&_WF_META.plotW>0){
+  mn=Math.max(0,Math.min(59,Math.floor((_WF_META.W-px)/(_WF_META.plotW/60))));
+ }
+ return {idx:idx,mn:mn,row:_WF_META.rows[idx]};
+}
+function _wfUpdateReadout(){
+ var el=$("wfReadout");
+ if(!el)return;
+ if(!_WF_META||!_WF_META.rows.length){
+  el.textContent="STANDBY \u2014 NO ACTIVE WI-FI EMITTERS";
+  return;
+ }
+ if(!_WF_HOVER||_WF_HOVER.idx<0||_WF_HOVER.idx>=_WF_META.rows.length){
+  el.textContent="HOVER ROW FOR READOUT \u00b7 CLICK FOR CONTACT";
+  return;
+ }
+ var row=_WF_META.rows[_WF_HOVER.idx];
+ var mhzStr=(typeof row.mhz==="number"&&isFinite(row.mhz)&&row.mhz>0)?(Math.round(row.mhz)+" MHz"):"-- MHz";
+ var ident=row.ssid?(row.ssid+" ("+row.bssid+")"):(row.bssid||"--");
+ var mn=_WF_HOVER.mn;
+ var mnStr=(mn===0)?"NOW":((mn>0)?("-"+mn+"m"):"LATEST");
+ var rssiVal=(mn>=0&&row.buck&&typeof row.buck[mn]==="number"&&isFinite(row.buck[mn]))?row.buck[mn]:((mn<0&&typeof row.rssi==="number"&&isFinite(row.rssi))?row.rssi:null);
+ var rssiStr=(rssiVal!==null)?(Math.round(rssiVal)+" dBm"):"NO SIGNAL";
+ el.textContent=mhzStr+" \u00b7 "+ident+" \u00b7 "+mnStr+" \u00b7 "+rssiStr+" \u00b7 CLICK FOR CONTACT";
+}
+function _wfBind(c){
+ if(!c||c._wfBound||typeof c.addEventListener!=="function")return;
+ c._wfBound=true;
+ c.addEventListener("mousemove",function(ev){
+  var hit=_wfHitTest(c,ev);
+  var prevIdx=_WF_HOVER?_WF_HOVER.idx:-1,prevMn=_WF_HOVER?_WF_HOVER.mn:-2;
+  if(hit){
+   _WF_HOVER={idx:hit.idx,mn:hit.mn};
+   if(c.style)c.style.cursor="pointer";
+  }else{
+   _WF_HOVER=null;
+   if(c.style)c.style.cursor="default";
+  }
+  var nextIdx=_WF_HOVER?_WF_HOVER.idx:-1,nextMn=_WF_HOVER?_WF_HOVER.mn:-2;
+  if(nextIdx!==prevIdx||nextMn!==prevMn)drawFx2();
+ });
+ c.addEventListener("mouseleave",function(){
+  if(c.style)c.style.cursor="default";
+  if(_WF_HOVER){_WF_HOVER=null;drawFx2();}
+ });
+ c.addEventListener("click",function(ev){
+  var hit=_wfHitTest(c,ev);
+  if(hit&&hit.row&&hit.row.bssid){
+   if(typeof sfx==="function")sfx("detent");
+   if(typeof openDrawer==="function")openDrawer("w:"+hit.row.bssid);
+  }
+ });
+}
 var _hudOccSlots=null;
 function occStrip(cons){var el=$("occ");if(!el)return;
  var tmOn=!!(typeof TM==="object"&&TM&&TM.on);

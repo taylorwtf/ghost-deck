@@ -96,10 +96,12 @@ def _build_replay_prefix():
 
 
 def _wf_bar_ops(ops):
-    """Return waterfall bar fillRect ops (excluding full-canvas background and top axis header)."""
+    """Return waterfall bar fillRect ops (excluding full-canvas background, top axis header, and left label gutter)."""
     return [
         op for op in ops
-        if op["op"] == "fillRect" and not (op["x"] == 0 and op["y"] == 0 and op["w"] == 1660)
+        if op["op"] == "fillRect"
+        and not (op["x"] == 0 and op["y"] == 0 and op["w"] == 1660)
+        and not (op["x"] == 0 and op["y"] == 18 and op["fillStyle"] == "#05080f")
     ]
 
 
@@ -200,8 +202,10 @@ class TestBandWaterfallRendering(unittest.TestCase):
         res = _run_node(script)
         bars = _wf_bar_ops(res["wf"])
         W = 1660
-        step = W / 60.0
-        bw = max(1, int(-(-step // 1)) - 1)  # Math.ceil(step) - 1 = 27
+        wf_lab_w = 192
+        plot_w = W - wf_lab_w
+        step = plot_w / 60.0
+        bw = max(1, int(-(-step // 1)) - 1)  # Math.ceil(step) - 1 = 24
         expected_x_mn0 = round(W - bw - 0 * step)
         expected_x_mn12 = round(W - bw - 12 * step)
 
@@ -240,7 +244,9 @@ class TestBandWaterfallRendering(unittest.TestCase):
 
         # Only the single valid HISTS point at 4 minutes ago (-75 dBm -> T2 #28605e) should draw
         W = 1660
-        step = W / 60.0
+        wf_lab_w = 192
+        plot_w = W - wf_lab_w
+        step = plot_w / 60.0
         bw = max(1, int(-(-step // 1)) - 1)
         expected_x_mn4 = round(W - bw - 4 * step)
 
@@ -453,7 +459,10 @@ class TestBandWaterfallRendering(unittest.TestCase):
             op for op in res["heat"]
             if op["op"] == "fillText" and op["y"] > 18 and op["textAlign"] == "center"
         ]
-        self.assertEqual(cell_texts, [], f"Expected zero populated cells for invalid/future/old samples, got: {cell_texts}")
+        numeric_cells = [t for t in cell_texts if "STANDBY" not in t["txt"]]
+        standby_texts = [t for t in cell_texts if "STANDBY" in t["txt"]]
+        self.assertEqual(numeric_cells, [], f"Expected zero populated cells for invalid/future/old samples, got: {numeric_cells}")
+        self.assertEqual(len(standby_texts), 1, f"Expected STANDBY notice when all 168 cells are zero, got: {cell_texts}")
 
 
 if __name__ == "__main__":
