@@ -5187,7 +5187,7 @@ if(document.fonts&&document.fonts.ready){
 var F=null,FIMG=null,FIMG_CTX=null,FIMG_DATA=null,FIMG_U32=null,FIMG_W=0,FIMG_H=0,FL={wifi:1,lte:1,evt:1,watch:1},FRAF=0,FNEXT=0,FRESIZE_T=0,FRETRY_T=0,FLOAD_INFLIGHT=false,FRETRY_N=0;
 var F_DIRTY=true,F_LAST_TS=0,F_EVT_PTS=[],F_PULSE_EVTS=[],F_WATCH_PTS=[],F_LAST_TM_ON=false,F_LAST_TM_T=0,F_LAST_TM_PLAY=false,F_LAST_EVT=-1,F_LAST_WATCH=-1;
 var FCOL_R=null,FCOL_G=null,FCOL_B=null,FCOL_IA=null,FX_CUT=null,FX_S=null,FSTR_X=null,FSTR_C=null,FSTR_BG=null,FH_GRID=null,FG_COLS=null,FG_S0=null,FG_S1=null;
-var F0=600,F1=6000,FW=1864,FH=1010;
+var F0=600,F1=6000,FW_DEF=1864,FH_DEF=1010,FW=FW_DEF,FH=FH_DEF;
 var FSEG=[[600,2380,0,0.24],[2380,2485,0.24,0.53],[2485,5150,0.53,0.66],[5150,5900,0.66,1.0]];
 var FL_LE=(function(){var b=new ArrayBuffer(4);new Uint32Array(b)[0]=0x0a0b0c0d;return new Uint8Array(b)[0]===0x0d;})();
 function fPack(r,g,b,a){return FL_LE?(((a&255)<<24)|((b&255)<<16)|((g&255)<<8)|(r&255))>>>0:(((r&255)<<24)|((g&255)<<16)|((b&255)<<8)|(a&255))>>>0;}
@@ -5213,14 +5213,21 @@ function lastMi(row){for(var mi=row.length-1;mi>=0;mi--)if(row.charCodeAt(mi)!==
 function syncFieldSize(){
  var c=$("field"),wrap=$("fieldWrap");
  if(!c||!wrap)return false;
- var w=Math.floor(wrap.clientWidth),h=Math.floor(wrap.clientHeight);
- if(w<1||h<1)return false;
+ var w=Math.floor(wrap.clientWidth);
+ if(w<1)return false;
+ var mq=(typeof window!=="undefined"&&typeof window.matchMedia==="function")?window.matchMedia("(max-width:1279px)"):null;
+ var compact=mq?!!mq.matches:(typeof window!=="undefined"&&typeof window.innerWidth==="number"?window.innerWidth<=1279:false);
+ var h=compact?Math.max(1,Math.round(w*(FH_DEF/FW_DEF))):Math.floor(wrap.clientHeight);
+ if(h<1)return false;
  var changed=(w!==FW||h!==FH||c.width!==w||c.height!==h);
  if(changed){FW=w;FH=h;c.width=w;c.height=h;F_DIRTY=true;
   if(F){buildField();if(FIMG){var ctx=c.getContext("2d");if(ctx){ctx.drawImage(FIMG,0,0);}startFieldLoop();}}}
  return changed;}
 function onFieldResize(){if(FRESIZE_T)clearTimeout(FRESIZE_T);FRESIZE_T=setTimeout(function(){FRESIZE_T=0;syncFieldSize();},150);}
-addEventListener("resize",onFieldResize);
+if(typeof addEventListener==="function"){
+ addEventListener("resize",onFieldResize);
+ addEventListener("orientationchange",onFieldResize);
+}
 function normFieldKey(k){
  if(typeof k!=="string")return "";
  k=k.trim();
