@@ -41,6 +41,9 @@ DEFAULT_WIFI_INTERFACE = "wlan0"
 
 CON_MODE_STA = 0
 CON_MODE_MONITOR = 4
+# Valid Qualcomm prima/qcacld VOS con_mode integer bounds (0=STA .. 8=OCB).
+MIN_VALID_CON_MODE = 0
+MAX_VALID_CON_MODE = 8
 
 CON_MODE_LOCK_FILENAME = "prima_con_mode.lock"
 
@@ -189,6 +192,24 @@ def read_con_mode(con_mode_path: PathLike) -> Tuple[Optional[int], Optional[str]
 def write_con_mode(con_mode_path: PathLike, mode: int) -> Optional[str]:
     """Write integer ``con_mode`` to sysfs without following symlinks."""
     return write_text_no_symlink(con_mode_path, f"{int(mode)}\n")
+
+
+def validate_restore_con_mode(candidate: Any) -> int:
+    """Validate a candidate restore ``con_mode`` value, falling back to ``CON_MODE_STA``.
+
+    Rejects Python ``bool``, non-integers, negative values, ``CON_MODE_MONITOR``
+    (``4``), and out-of-range integers while preserving valid non-monitor modes
+    such as ``0`` and ``2``.
+    """
+    if isinstance(candidate, bool) or not isinstance(candidate, int):
+        return CON_MODE_STA
+    if (
+        candidate < MIN_VALID_CON_MODE
+        or candidate > MAX_VALID_CON_MODE
+        or candidate == CON_MODE_MONITOR
+    ):
+        return CON_MODE_STA
+    return candidate
 
 
 def is_wireless_adb_serial(serial: str) -> bool:
@@ -496,6 +517,8 @@ __all__ = [
     "DEFAULT_USB_STATE_PATH",
     "DEFAULT_WIFI_INTERFACE",
     "ENV_RUNTIME_ROOT",
+    "MAX_VALID_CON_MODE",
+    "MIN_VALID_CON_MODE",
     "REASON_UNSAFE_SYMLINK",
     "REASON_USB_ADB_UNVERIFIED",
     "REASON_WIFI_TRANSPORT_REFUSED",
@@ -509,6 +532,7 @@ __all__ = [
     "parse_adb_usb_devices",
     "read_con_mode",
     "read_text_no_symlink",
+    "validate_restore_con_mode",
     "write_con_mode",
     "write_text_no_symlink",
 ]

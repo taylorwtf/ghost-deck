@@ -53,6 +53,8 @@ try:
         DEFAULT_USB_STATE_PATH,
         DEFAULT_WIFI_INTERFACE,
         ENV_RUNTIME_ROOT,
+        MAX_VALID_CON_MODE,
+        MIN_VALID_CON_MODE,
         REASON_UNSAFE_SYMLINK,
         REASON_USB_ADB_UNVERIFIED,
         REASON_WIFI_TRANSPORT_REFUSED,
@@ -62,6 +64,7 @@ try:
         default_con_mode_lockfile,
         read_con_mode,
         read_text_no_symlink,
+        validate_restore_con_mode as _validate_restore_con_mode,
         write_con_mode,
     )
     from deck.lab.runtime import (
@@ -89,6 +92,8 @@ except ImportError:  # pragma: no cover - direct script execution inside chroot
         DEFAULT_USB_STATE_PATH,
         DEFAULT_WIFI_INTERFACE,
         ENV_RUNTIME_ROOT,
+        MAX_VALID_CON_MODE,
+        MIN_VALID_CON_MODE,
         REASON_UNSAFE_SYMLINK,
         REASON_USB_ADB_UNVERIFIED,
         REASON_WIFI_TRANSPORT_REFUSED,
@@ -98,6 +103,7 @@ except ImportError:  # pragma: no cover - direct script execution inside chroot
         default_con_mode_lockfile,
         read_con_mode,
         read_text_no_symlink,
+        validate_restore_con_mode as _validate_restore_con_mode,
         write_con_mode,
     )
     from runtime import (  # type: ignore
@@ -132,10 +138,6 @@ DEFAULT_MONITOR_SETTLE_POLL_S = 0.05
 DEFAULT_STA_SETTLE_TIMEOUT_S = 2.0
 DEFAULT_STA_SETTLE_POLL_S = 0.05
 DEFAULT_SYS_NET_DIR = "/sys/class/net"
-
-# Valid Qualcomm prima/qcacld VOS con_mode integer bounds (0=STA .. 8=OCB).
-MIN_VALID_CON_MODE = 0
-MAX_VALID_CON_MODE = 8
 
 DEFAULT_LOCKFILE = DEFAULT_CON_MODE_LOCKFILE
 DEFAULT_STATE_FILE = str(lab_runtime_path(MODULE_NAME, "con_mode_state.json"))
@@ -788,24 +790,6 @@ def _read_state_json_no_symlink(
     except ValueError:
         return None, None
     return (data, None) if isinstance(data, dict) else (None, None)
-
-
-def _validate_restore_con_mode(candidate: Any) -> int:
-    """Validate a candidate restore ``con_mode`` value, falling back to ``CON_MODE_STA``.
-
-    Rejects Python ``bool``, non-integers, negative values, ``CON_MODE_MONITOR``
-    (``4``), and out-of-range integers while preserving valid non-monitor modes
-    such as ``0`` and ``2``.
-    """
-    if isinstance(candidate, bool) or not isinstance(candidate, int):
-        return CON_MODE_STA
-    if (
-        candidate < MIN_VALID_CON_MODE
-        or candidate > MAX_VALID_CON_MODE
-        or candidate == CON_MODE_MONITOR
-    ):
-        return CON_MODE_STA
-    return candidate
 
 
 def _map_enter_monitor_refusal_reason(detail: str) -> str:

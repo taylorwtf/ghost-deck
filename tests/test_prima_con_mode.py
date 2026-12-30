@@ -477,5 +477,26 @@ class TestCallersRefuseWirelessAndAmbiguousTransport(unittest.TestCase):
         self.assertEqual(self.con_mode.read_text(encoding="utf-8").strip(), "0")
 
 
+class TestValidateRestoreConMode(unittest.TestCase):
+    def test_preserves_valid_non_monitor_modes_and_rejects_invalid_values(self) -> None:
+        self.assertIs(wmp._validate_restore_con_mode, prima_con_mode.validate_restore_con_mode)
+        self.assertEqual(prima_con_mode.MIN_VALID_CON_MODE, 0)
+        self.assertEqual(prima_con_mode.MAX_VALID_CON_MODE, 8)
+
+        for valid_mode in (0, 1, 2, 3, 5, 6, 7, 8):
+            with self.subTest(valid_mode=valid_mode):
+                self.assertEqual(
+                    prima_con_mode.validate_restore_con_mode(valid_mode),
+                    valid_mode,
+                )
+
+        for invalid_mode in (4, True, False, -1, 9, 99, None, "2", 2.0):
+            with self.subTest(invalid_mode=invalid_mode):
+                self.assertEqual(
+                    prima_con_mode.validate_restore_con_mode(invalid_mode),
+                    prima_con_mode.CON_MODE_STA,
+                )
+
+
 if __name__ == "__main__":
     unittest.main()

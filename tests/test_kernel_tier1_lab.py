@@ -3414,6 +3414,295 @@ class TestPrimaMonitorProbe(unittest.TestCase):
         self.assertEqual(len(closed_fds), 1)
         self.assertFalse(Path(created_tmp[0]).exists())
 
+    def test_readonly_con_mode_entry_failure_skips_restore_and_clears_breadcrumb(self) -> None:
+        commands_seen: list[list[str]] = []
+        state_file = self.runtime_root / "kernel_tier1" / "con_mode_state.json"
+
+        def fake_runner(cmd: list[str], timeout_s: float) -> prima_monitor_probe.CommandResult:
+            commands_seen.append(list(cmd))
+            return prima_monitor_probe.CommandResult(returncode=0)
+
+        # Case 1: Actual 0o444 read-only con_mode file (when running as non-root)
+        if hasattr(os, "geteuid") and os.geteuid() != 0:
+            ro_con_mode = self.tmpdir / "ro_con_mode"
+            ro_con_mode.write_text("0\n", encoding="utf-8")
+            os.chmod(ro_con_mode, 0o444)
+            try:
+                with (
+                    mock.patch.object(
+                        prima_monitor_probe.atexit,
+                        "register",
+                        wraps=prima_monitor_probe.atexit.register,
+                    ) as mock_reg,
+                    mock.patch.object(
+                        prima_monitor_probe.atexit,
+                        "unregister",
+                        wraps=prima_monitor_probe.atexit.unregister,
+                    ) as mock_unreg,
+                ):
+                    report = prima_monitor_probe.run_probe(
+                        env=self.env_on,
+                        execute=True,
+                        duration_s=1.0,
+                        con_mode_path=ro_con_mode,
+                        usb_state_path=self.usb_state,
+                        usb_functions_path=self.usb_functions,
+                        command_runner=fake_runner,
+                    )
+            finally:
+                os.chmod(ro_con_mode, 0o644)
+
+            self.assertEqual(report["status"], "FAIL")
+            self.assertTrue(
+                report["reason"].startswith("CON_MODE_SET_WRITE_ERROR:"),
+                report["reason"],
+            )
+            self.assertFalse(
+                any("RESTORE_CON_MODE_WRITE_ERROR" in f for f in report["failures"]),
+                report["failures"],
+            )
+            self.assertEqual(report["con_mode_before"], 0)
+            self.assertIsNone(report["con_mode_during"])
+            self.assertEqual(report["con_mode_after"], 0)
+            self.assertIsNone(report["wifi_recovered"])
+            self.assertEqual(
+                [cmd for cmd in commands_seen if cmd[:3] == ["ip", "link", "set"]],
+                [],
+            )
+            self.assertFalse(state_file.exists())
+            self.assertEqual(mock_reg.call_count, 1)
+            self.assertEqual(mock_unreg.call_count, 1)
+
+        # Case 2: Deterministic write failure (works under any UID, including root) with con_mode=2
+        self.con_mode.write_text("2\n", encoding="utf-8")
+        commands_seen.clear()
+        with mock.patch.object(
+            prima_monitor_probe,
+            "write_con_mode",
+            return_value=f"OPEN_ERROR:{errno.EACCES}:{self.con_mode}",
+        ) as mock_write:
+            report_eacces = prima_monitor_probe.run_probe(
+                env=self.env_on,
+                execute=True,
+                duration_s=1.0,
+                con_mode_path=self.con_mode,
+                usb_state_path=self.usb_state,
+                usb_functions_path=self.usb_functions,
+                command_runner=fake_runner,
+            )
+
+        self.assertEqual(mock_write.call_count, 1)
+        self.assertEqual(report_eacces["status"], "FAIL")
+        self.assertEqual(
+            report_eacces["reason"],
+            f"CON_MODE_SET_WRITE_ERROR:OPEN_ERROR:{errno.EACCES}:{self.con_mode}",
+        )
+        self.assertFalse(
+            any("RESTORE_" in f for f in report_eacces["failures"]),
+            report_eacces["failures"],
+        )
+        self.assertEqual(report_eacces["con_mode_before"], 2)
+        self.assertIsNone(report_eacces["con_mode_during"])
+        self.assertEqual(report_eacces["con_mode_after"], 2)
+        self.assertIsNone(report_eacces["wifi_recovered"])
+        self.assertEqual(
+            [cmd for cmd in commands_seen if cmd[:3] == ["ip", "link", "set"]],
+            [],
+        )
+        self.assertEqual(self.con_mode.read_text(encoding="utf-8").strip(), "2")
+        self.assertFalse(state_file.exists())
+
+    def test_writable_non_sta_con_mode_2_restores_2_and_clears_breadcrumb(self) -> None:
+        self.con_mode.write_text("2\n", encoding="utf-8")
+        sys_net = self.tmpdir / "sys_net_non_sta"
+        (sys_net / "wlan0").mkdir(parents=True)
+        # Keep type at 803 on restore: non-STA restore must NOT require ARPHRD_ETHER settle.
+        (sys_net / "wlan0" / "type").write_text("803\n", encoding="utf-8")
+        state_file = self.runtime_root / "kernel_tier1" / "con_mode_state.json"
+
+        observed_breadcrumb: list[dict[str, object]] = []
+        observed_mode_in_capture: list[str] = []
+
+        def fake_runner(cmd: list[str], timeout_s: float) -> prima_monitor_probe.CommandResult:
+            if cmd[:3] == ["ip", "link", "set"]:
+                return prima_monitor_probe.CommandResult(returncode=0)
+            if cmd[0] == "/usr/sbin/tcpdump":
+                observed_mode_in_capture.append(self.con_mode.read_text(encoding="utf-8").strip())
+                self.assertTrue(state_file.is_file())
+                observed_breadcrumb.append(json.loads(state_file.read_text(encoding="utf-8")))
+                return prima_monitor_probe.CommandResult(
+                    returncode=0,
+                    stdout="12:00:00.000001 Beacon (TestAP)\n",
+                    stderr="4 packets captured\n",
+                    timed_out=True,
+                )
+            return prima_monitor_probe.CommandResult(returncode=1)
+
+        report = prima_monitor_probe.run_probe(
+            env=self.env_on,
+            execute=True,
+            duration_s=1.0,
+            con_mode_path=self.con_mode,
+            usb_state_path=self.usb_state,
+            usb_functions_path=self.usb_functions,
+            sys_net_root=sys_net,
+            settle_timeout_s=0.05,
+            settle_poll_s=0.005,
+            command_runner=fake_runner,
+            which_fn=lambda name: "/usr/sbin/tcpdump" if name == "tcpdump" else None,
+        )
+
+        self.assertEqual(report["status"], "PASS", report)
+        self.assertEqual(report["con_mode_before"], 2)
+        self.assertEqual(report["con_mode_during"], 4)
+        self.assertEqual(report["con_mode_after"], 2)
+        self.assertEqual(report["radiotap_frames_observed"], 4)
+        self.assertTrue(report["wifi_recovered"])
+        self.assertEqual(observed_mode_in_capture, ["4"])
+        self.assertEqual(len(observed_breadcrumb), 1)
+        self.assertEqual(observed_breadcrumb[0]["original_con_mode"], 2)
+        self.assertEqual(observed_breadcrumb[0]["target_con_mode"], 4)
+        self.assertTrue(observed_breadcrumb[0]["active"])
+        self.assertEqual(self.con_mode.read_text(encoding="utf-8").strip(), "2")
+        self.assertFalse(state_file.exists())
+
+    def test_preexisting_monitor_con_mode_4_uses_breadcrumb_or_falls_back_to_sta(self) -> None:
+        state_file = self.runtime_root / "kernel_tier1" / "con_mode_state.json"
+
+        def ok_runner(cmd: list[str], timeout_s: float) -> prima_monitor_probe.CommandResult:
+            return prima_monitor_probe.CommandResult(returncode=0)
+
+        def ok_capture(iface: str, duration_s: float, max_frames: int) -> tuple[int | None, str | None]:
+            return 3, None
+
+        # Case 1: Pre-existing con_mode=4 with no breadcrumb -> fall back to STA (0)
+        self.con_mode.write_text("4\n", encoding="utf-8")
+        report_no_bc = prima_monitor_probe.run_probe(
+            env=self.env_on,
+            execute=True,
+            duration_s=1.0,
+            con_mode_path=self.con_mode,
+            usb_state_path=self.usb_state,
+            usb_functions_path=self.usb_functions,
+            command_runner=ok_runner,
+            capture_fn=ok_capture,
+        )
+        self.assertEqual(report_no_bc["status"], "PASS", report_no_bc)
+        self.assertEqual(report_no_bc["con_mode_before"], 4)
+        self.assertEqual(report_no_bc["con_mode_after"], 0)
+        self.assertTrue(report_no_bc["wifi_recovered"])
+        self.assertEqual(self.con_mode.read_text(encoding="utf-8").strip(), "0")
+        self.assertFalse(state_file.exists())
+
+        # Case 2: Pre-existing con_mode=4 with valid breadcrumb original_con_mode=2 -> restore 2
+        self.con_mode.write_text("4\n", encoding="utf-8")
+        state_file.parent.mkdir(parents=True, exist_ok=True)
+        state_file.write_text(json.dumps({"original_con_mode": 2}) + "\n", encoding="utf-8")
+        report_bc_2 = prima_monitor_probe.run_probe(
+            env=self.env_on,
+            execute=True,
+            duration_s=1.0,
+            con_mode_path=self.con_mode,
+            usb_state_path=self.usb_state,
+            usb_functions_path=self.usb_functions,
+            command_runner=ok_runner,
+            capture_fn=ok_capture,
+        )
+        self.assertEqual(report_bc_2["status"], "PASS", report_bc_2)
+        self.assertEqual(report_bc_2["con_mode_before"], 4)
+        self.assertEqual(report_bc_2["con_mode_after"], 2)
+        self.assertTrue(report_bc_2["wifi_recovered"])
+        self.assertEqual(self.con_mode.read_text(encoding="utf-8").strip(), "2")
+        self.assertFalse(state_file.exists())
+
+        # Case 3: Pre-existing con_mode=4 with invalid breadcrumb values -> fall back to STA (0)
+        for bad_val in (4, True, 99, -1, "2"):
+            with self.subTest(bad_val=bad_val):
+                self.con_mode.write_text("4\n", encoding="utf-8")
+                state_file.write_text(
+                    json.dumps({"original_con_mode": bad_val}) + "\n",
+                    encoding="utf-8",
+                )
+                report_bad = prima_monitor_probe.run_probe(
+                    env=self.env_on,
+                    execute=True,
+                    duration_s=1.0,
+                    con_mode_path=self.con_mode,
+                    usb_state_path=self.usb_state,
+                    usb_functions_path=self.usb_functions,
+                    command_runner=ok_runner,
+                    capture_fn=ok_capture,
+                )
+                self.assertEqual(report_bad["status"], "PASS", report_bad)
+                self.assertEqual(report_bad["con_mode_after"], 0)
+                self.assertTrue(report_bad["wifi_recovered"])
+                self.assertEqual(self.con_mode.read_text(encoding="utf-8").strip(), "0")
+                self.assertFalse(state_file.exists())
+
+    def test_symlink_breadcrumb_fails_closed_before_mutating_con_mode(self) -> None:
+        self.con_mode.write_text("2\n", encoding="utf-8")
+        real_target = self.tmpdir / "victim_state.json"
+        real_target.write_text("{}", encoding="utf-8")
+        sym_state = self.tmpdir / "sym_con_mode_state.json"
+        os.symlink(real_target, sym_state)
+
+        commands_seen: list[list[str]] = []
+
+        def fake_runner(cmd: list[str], timeout_s: float) -> prima_monitor_probe.CommandResult:
+            commands_seen.append(list(cmd))
+            return prima_monitor_probe.CommandResult(returncode=0)
+
+        report = prima_monitor_probe.run_probe(
+            env=self.env_on,
+            execute=True,
+            duration_s=1.0,
+            con_mode_path=self.con_mode,
+            usb_state_path=self.usb_state,
+            usb_functions_path=self.usb_functions,
+            state_path=sym_state,
+            command_runner=fake_runner,
+        )
+        self.assertEqual(report["status"], "STANDBY")
+        self.assertEqual(report["reason"], kernel_tier1.REASON_UNSAFE_SYMLINK)
+        self.assertEqual(self.con_mode.read_text(encoding="utf-8").strip(), "2")
+        self.assertEqual(commands_seen, [])
+
+    def test_breadcrumb_retained_when_restore_fails(self) -> None:
+        self.con_mode.write_text("2\n", encoding="utf-8")
+        state_file = self.runtime_root / "kernel_tier1" / "con_mode_state.json"
+
+        def fail_restore_up_runner(
+            cmd: list[str], timeout_s: float
+        ) -> prima_monitor_probe.CommandResult:
+            if cmd[:3] == ["ip", "link", "set"]:
+                cur_mode = self.con_mode.read_text(encoding="utf-8").strip()
+                if cur_mode == "4":
+                    return prima_monitor_probe.CommandResult(returncode=0)
+                return prima_monitor_probe.CommandResult(returncode=1, stderr="restore up failed")
+            return prima_monitor_probe.CommandResult(returncode=0)
+
+        def ok_capture(iface: str, duration_s: float, max_frames: int) -> tuple[int | None, str | None]:
+            return 2, None
+
+        report = prima_monitor_probe.run_probe(
+            env=self.env_on,
+            execute=True,
+            duration_s=1.0,
+            con_mode_path=self.con_mode,
+            usb_state_path=self.usb_state,
+            usb_functions_path=self.usb_functions,
+            settle_timeout_s=0.02,
+            settle_poll_s=0.005,
+            command_runner=fail_restore_up_runner,
+            capture_fn=ok_capture,
+        )
+        self.assertEqual(report["status"], "FAIL")
+        self.assertFalse(report["wifi_recovered"])
+        self.assertEqual(report["con_mode_after"], 2)
+        self.assertTrue(state_file.is_file())
+        saved = json.loads(state_file.read_text(encoding="utf-8"))
+        self.assertEqual(saved["original_con_mode"], 2)
+
 
 
 if __name__ == "__main__":

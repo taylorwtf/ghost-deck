@@ -27,6 +27,7 @@ Guardrails:
 from __future__ import annotations
 
 import argparse
+import atexit
 import datetime
 import errno
 import json
@@ -76,6 +77,7 @@ try:
         parse_adb_usb_devices as _parse_adb_usb_devices,
         read_con_mode,
         read_text_no_symlink as _read_text_no_symlink,
+        validate_restore_con_mode,
         write_con_mode,
         write_text_no_symlink as _write_text_no_symlink,
     )
@@ -119,6 +121,7 @@ except ImportError:  # pragma: no cover - direct execution fallback
         parse_adb_usb_devices as _parse_adb_usb_devices,
         read_con_mode,
         read_text_no_symlink as _read_text_no_symlink,
+        validate_restore_con_mode,
         write_con_mode,
         write_text_no_symlink as _write_text_no_symlink,
     )
@@ -199,6 +202,42 @@ def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> Optional[str]:
                 pass
         return f"WRITE_ERROR:{exc.errno}:{p_str}"
     return None
+
+
+def _read_state_json_no_symlink(
+    path: Path,
+) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """Read JSON crash-recovery breadcrumb without following symlinks.
+
+    Fails closed with ``(None, "UNSAFE_SYMLINK:...")`` if ``path`` is a symlink
+    or triggers ``ELOOP``. Treats missing or malformed non-symlink files as
+    absent state ``(None, None)``.
+    """
+    raw_text, read_err = _read_text_no_symlink(path)
+    if read_err is not None:
+        if read_err.startswith("UNSAFE_SYMLINK:") or read_err.startswith(
+            f"OPEN_ERROR:{errno.ELOOP}:"
+        ) or read_err.startswith(f"READ_ERROR:{errno.ELOOP}:"):
+            return None, f"UNSAFE_SYMLINK:{os.fspath(path)}"
+        return None, None
+    if raw_text is None:
+        return None, None
+    try:
+        data = json.loads(raw_text)
+    except ValueError:
+        return None, None
+    return (data, None) if isinstance(data, dict) else (None, None)
+
+
+def _clear_state_file(path: Path) -> None:
+    """Remove non-symlink crash-recovery breadcrumb file if present."""
+    p_str = os.fspath(path)
+    if os.path.islink(p_str):
+        return
+    try:
+        os.unlink(p_str)
+    except OSError:
+        pass
 
 
 def detect_capture_tools(
@@ -521,6 +560,7 @@ def run_probe(
     lock_path: Optional[Path] = None,
     report_path: Optional[Path] = None,
     history_path: Optional[Path] = None,
+    state_path: Optional[Path] = None,
     max_history_bytes: int = 2 * 1024 * 1024,
 ) -> Dict[str, Any]:
     """Run the opt-in ADB-safe prima ``con_mode=4`` monitor-mode probe."""
@@ -554,6 +594,11 @@ def run_probe(
         if history_path is not None
         else lab_runtime_path(LAB_MODULE_NAME, f"{PROBE_NAME}_history.jsonl", env=source_env)
     )
+    resolved_state = (
+        state_path
+        if state_path is not None
+        else lab_runtime_path(LAB_MODULE_NAME, "con_mode_state.json", env=source_env)
+    )
 
     lock = LabInstanceLock(resolved_lock)
     lock_res = lock.try_acquire()
@@ -571,7 +616,13 @@ def run_probe(
 
     try:
         # Fail closed on symlinks for any inspected or written path
-        for candidate in (con_mode_path, usb_state_path, usb_functions_path, resolved_report):
+        for candidate in (
+            con_mode_path,
+            usb_state_path,
+            usb_functions_path,
+            resolved_report,
+            resolved_state,
+        ):
             if os.path.islink(os.fspath(candidate)):
                 return _base_report(
                     timestamp=timestamp,
@@ -684,12 +735,100 @@ def run_probe(
                 )
             )
 
-        # Execute mode: toggle con_mode=4, capture, and ALWAYS restore con_mode=0
+        # Execute mode: resolve restore target, persist crash-recovery state,
+        # toggle con_mode=4, capture, and restore prior con_mode only if entered.
+        if con_mode_before == MONITOR_CON_MODE:
+            prior_state, state_read_err = _read_state_json_no_symlink(resolved_state)
+            if state_read_err is not None:
+                return _persist(
+                    _base_report(
+                        timestamp=timestamp,
+                        status=STATE_STANDBY,
+                        reason=REASON_UNSAFE_SYMLINK,
+                        execute=True,
+                        interface=interface,
+                        duration_s=bounded_duration,
+                        con_mode_path=con_mode_path,
+                        con_mode_before=con_mode_before,
+                        con_mode_during=None,
+                        con_mode_after=con_mode_before,
+                        radiotap_frames_observed=None,
+                        wifi_recovered=None,
+                        preflight=preflight,
+                        failures=[state_read_err],
+                        lock=lock_res.to_dict(),
+                    )
+                )
+            restore_target = validate_restore_con_mode(
+                prior_state.get("original_con_mode") if prior_state else None
+            )
+        else:
+            restore_target = validate_restore_con_mode(con_mode_before)
+
+        state_write_err = _atomic_write_json(
+            resolved_state,
+            {
+                "active": True,
+                "pid": os.getpid(),
+                "con_mode_path": os.fspath(con_mode_path),
+                "original_con_mode": restore_target,
+                "target_con_mode": MONITOR_CON_MODE,
+                "ts": time.time(),
+                "utc": timestamp,
+            },
+        )
+        if state_write_err is not None:
+            is_symlink_err = state_write_err.startswith(
+                "UNSAFE_SYMLINK:"
+            ) or state_write_err.startswith(f"WRITE_ERROR:{errno.ELOOP}:")
+            if is_symlink_err:
+                return _persist(
+                    _base_report(
+                        timestamp=timestamp,
+                        status=STATE_STANDBY,
+                        reason=REASON_UNSAFE_SYMLINK,
+                        execute=True,
+                        interface=interface,
+                        duration_s=bounded_duration,
+                        con_mode_path=con_mode_path,
+                        con_mode_before=con_mode_before,
+                        con_mode_during=None,
+                        con_mode_after=con_mode_before,
+                        radiotap_frames_observed=None,
+                        wifi_recovered=None,
+                        preflight=preflight,
+                        failures=[state_write_err],
+                        lock=lock_res.to_dict(),
+                    )
+                )
+            fail_reason = f"STATE_WRITE_ERROR:{state_write_err}"
+            return _persist(
+                _base_report(
+                    timestamp=timestamp,
+                    status=STATE_FAIL,
+                    reason=fail_reason,
+                    execute=True,
+                    interface=interface,
+                    duration_s=bounded_duration,
+                    con_mode_path=con_mode_path,
+                    con_mode_before=con_mode_before,
+                    con_mode_during=None,
+                    con_mode_after=con_mode_before,
+                    radiotap_frames_observed=None,
+                    wifi_recovered=None,
+                    preflight=preflight,
+                    failures=[fail_reason],
+                    lock=lock_res.to_dict(),
+                )
+            )
+
         failures: List[str] = []
         con_mode_during: Optional[int] = None
         con_mode_after: Optional[int] = None
         radiotap_frames_observed: Optional[int] = None
-        wifi_recovered: bool = False
+        wifi_recovered: Optional[bool] = None
+        monitor_entered: bool = False
+        needs_restore: bool = False
 
         in_main_thread = threading.current_thread() is threading.main_thread()
         prev_sigint = None
@@ -706,11 +845,48 @@ def run_probe(
 
         iface_type_path = Path(sys_net_root) / interface / "type"
 
+        def _atexit_restore() -> None:  # pragma: no cover - interpreter shutdown safety net
+            if not needs_restore:
+                return
+            try:
+                err = write_con_mode(con_mode_path, restore_target)
+                if err is None:
+                    settle_err_exit: Optional[str] = None
+                    if capture_fn is None and restore_target == STA_CON_MODE:
+                        settle_err_exit = _wait_for_iface_type(
+                            iface_type_path,
+                            ARPHRD_ETHER,
+                            settle_timeout_s=settle_timeout_s,
+                            settle_poll_s=settle_poll_s,
+                            error_prefix="RESTORE",
+                            allow_unobserved_missing=True,
+                        )
+                    if settle_err_exit is None:
+                        up_ok_exit, _ = bring_interface_up(
+                            interface,
+                            command_runner=command_runner,
+                            retry_timeout_s=settle_timeout_s,
+                            retry_poll_s=settle_poll_s,
+                        )
+                        after_val_exit, after_err_exit = read_con_mode(con_mode_path)
+                        if (
+                            after_err_exit is None
+                            and after_val_exit == restore_target
+                            and up_ok_exit
+                        ):
+                            _clear_state_file(resolved_state)
+            except Exception:
+                pass
+
+        atexit.register(_atexit_restore)
+
         try:
             write_err = write_con_mode(con_mode_path, MONITOR_CON_MODE)
             if write_err is not None:
                 failures.append(f"CON_MODE_SET_WRITE_ERROR:{write_err}")
             else:
+                monitor_entered = True
+                needs_restore = True
                 con_mode_during, during_err = read_con_mode(con_mode_path)
                 if during_err is not None:
                     failures.append(f"CON_MODE_READBACK_ERROR:{during_err}")
@@ -767,54 +943,64 @@ def run_probe(
                                 failures.append("NO_RADIOTAP_FRAMES_OBSERVED")
         except _ProbeInterrupted as exc:
             failures.append(f"SIGNAL_INTERRUPTED:{exc.signum}")
-        except Exception as exc:  # noqa: BLE001 - must always restore con_mode=0
+        except Exception as exc:  # noqa: BLE001 - must always restore prior con_mode if entered
             failures.append(f"CAPTURE_EXCEPTION:{type(exc).__name__}:{exc}")
         finally:
-            if in_main_thread:
-                signal.signal(signal.SIGINT, signal.SIG_IGN)
-                signal.signal(signal.SIGTERM, signal.SIG_IGN)
             try:
-                restore_write_err = write_con_mode(con_mode_path, STA_CON_MODE)
-                if restore_write_err is not None:
-                    failures.append(f"RESTORE_CON_MODE_WRITE_ERROR:{restore_write_err}")
-
-                restore_settle_err: Optional[str] = None
-                if capture_fn is None:
-                    restore_settle_err = _wait_for_iface_type(
-                        iface_type_path,
-                        ARPHRD_ETHER,
-                        settle_timeout_s=settle_timeout_s,
-                        settle_poll_s=settle_poll_s,
-                        error_prefix="RESTORE",
-                        allow_unobserved_missing=True,
-                    )
-                    if restore_settle_err is not None:
-                        failures.append(restore_settle_err)
-
-                if restore_settle_err is None:
-                    restore_up_ok, restore_up_err = bring_interface_up(
-                        interface,
-                        command_runner=command_runner,
-                        retry_timeout_s=settle_timeout_s,
-                        retry_poll_s=settle_poll_s,
-                    )
-                    if not restore_up_ok:
-                        failures.append(f"RESTORE_IFACE_UP_FAILED:{restore_up_err}")
+                if not monitor_entered:
+                    _clear_state_file(resolved_state)
+                    atexit.unregister(_atexit_restore)
+                    con_mode_after = con_mode_before
+                    wifi_recovered = None
                 else:
-                    restore_up_ok = False
+                    if in_main_thread:
+                        signal.signal(signal.SIGINT, signal.SIG_IGN)
+                        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+                    restore_write_err = write_con_mode(con_mode_path, restore_target)
+                    if restore_write_err is not None:
+                        failures.append(f"RESTORE_CON_MODE_WRITE_ERROR:{restore_write_err}")
 
-                con_mode_after, after_err = read_con_mode(con_mode_path)
-                if after_err is not None:
-                    failures.append(f"RESTORE_CON_MODE_READBACK_ERROR:{after_err}")
-                elif con_mode_after != STA_CON_MODE:
-                    failures.append(f"RESTORE_CON_MODE_MISMATCH:got={con_mode_after}")
+                    restore_settle_err: Optional[str] = None
+                    if capture_fn is None and restore_target == STA_CON_MODE:
+                        restore_settle_err = _wait_for_iface_type(
+                            iface_type_path,
+                            ARPHRD_ETHER,
+                            settle_timeout_s=settle_timeout_s,
+                            settle_poll_s=settle_poll_s,
+                            error_prefix="RESTORE",
+                            allow_unobserved_missing=True,
+                        )
+                        if restore_settle_err is not None:
+                            failures.append(restore_settle_err)
 
-                wifi_recovered = (
-                    restore_write_err is None
-                    and restore_settle_err is None
-                    and con_mode_after == STA_CON_MODE
-                    and restore_up_ok
-                )
+                    if restore_settle_err is None:
+                        restore_up_ok, restore_up_err = bring_interface_up(
+                            interface,
+                            command_runner=command_runner,
+                            retry_timeout_s=settle_timeout_s,
+                            retry_poll_s=settle_poll_s,
+                        )
+                        if not restore_up_ok:
+                            failures.append(f"RESTORE_IFACE_UP_FAILED:{restore_up_err}")
+                    else:
+                        restore_up_ok = False
+
+                    con_mode_after, after_err = read_con_mode(con_mode_path)
+                    if after_err is not None:
+                        failures.append(f"RESTORE_CON_MODE_READBACK_ERROR:{after_err}")
+                    elif con_mode_after != restore_target:
+                        failures.append(f"RESTORE_CON_MODE_MISMATCH:got={con_mode_after}")
+
+                    wifi_recovered = (
+                        restore_write_err is None
+                        and restore_settle_err is None
+                        and con_mode_after == restore_target
+                        and restore_up_ok
+                    )
+                    if wifi_recovered:
+                        needs_restore = False
+                        _clear_state_file(resolved_state)
+                        atexit.unregister(_atexit_restore)
             finally:
                 if in_main_thread:
                     if prev_sigint is not None:
