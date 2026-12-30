@@ -3135,7 +3135,7 @@ function resumeLiveLink(){
  window.pollOn=0;_pollTicks=0;_pollSig=null;
  if(!ws||(ws.readyState!==0&&ws.readyState!==1))connect();
 }
-function fetchHist(){_LAST_FETCH.hist=Date.now();fetch("/api/hist").then(function(r){if(!r.ok)throw new Error(r.status);return r.json();}).then(function(h){HIST=h;if(M)render();}).catch(function(){});}
+function fetchHist(){_LAST_FETCH.hist=Date.now();var u="/api/hist";_etagFetch(u,!!(HIST&&typeof HIST==="object")).then(function(r){var et=_etagRead(r);if(r.status===304){_etagStore(u,et);return null;}if(!r.ok)throw new Error(r.status);return r.json().then(function(h){return {h:h,et:et};});}).then(function(res){if(!res)return;_etagStore(u,res.et);HIST=res.h;if(M)render();}).catch(function(){});}
 setTimeout(function(){if(!document.hidden&&(VIEW==="hud"||VIEW==="lte")&&_isStale("hist",60000))fetchHist();},1600);
 setInterval(function(){if(!document.hidden&&(VIEW==="hud"||VIEW==="lte"))fetchHist();},60000);
 var tabsEl=document.querySelectorAll(".tab");
@@ -3225,9 +3225,13 @@ document.addEventListener("touchend",function(e){
 },{passive:true});
 // ===== Stage3 pro layer =====
 var WATCH={},OCC={},PRES=0,HISTS={},HISTS_REV=0,HISTS_MINS=0,HISTS_REQ_ID=0,SND=true,EYE=false,EYE_PAUSED=false,NIGHT=false,DRAWK=null,DRAW_EVT=null,DRAW_OPENED_BY_EYE=false,ALKNOWN={},DW=null,DRAW_REQ_ID=0,DRAW_PENDING=false,DW_NOTE_DIRTY=false,DRAW_RETURN_FOCUS=null,EYE_WINDOW_S=300,EYE_COOLDOWN_MS=300000,EYE_COOLDOWN={};
+var _API_ETAGS={},_API_ETAG_N=0;
+function _etagRead(r){return (r&&r.headers&&typeof r.headers.get==="function")?(r.headers.get("ETag")||r.headers.get("etag")||""):"";}
+function _etagStore(u,et){if(!et)return;if(!_API_ETAGS)_API_ETAGS={};if(!Object.prototype.hasOwnProperty.call(_API_ETAGS,u)){if(_API_ETAG_N>=128){_API_ETAGS={};_API_ETAG_N=0;}_API_ETAG_N++;}_API_ETAGS[u]=et;}
+function _etagFetch(u,allowCond){var et=(allowCond&&_API_ETAGS&&Object.prototype.hasOwnProperty.call(_API_ETAGS,u))?_API_ETAGS[u]:"";return et?fetch(u,{headers:{"If-None-Match":et}}):fetch(u);}
 var INS=null;
-function fetchINS(){_LAST_FETCH.ins=Date.now();fetch("/api/insights").then(function(r){if(!r.ok)throw new Error(r.status);return r.json();}).then(function(d){
- if(d&&d.contacts){INS=d;try{localStorage.setItem("deck_swr_ins_v1",JSON.stringify(d));}catch(e){}narr();if(VIEW==="pres"){loadPres();drawPresLedger();}if(M)render();}}).catch(function(){});}
+function fetchINS(){_LAST_FETCH.ins=Date.now();var u="/api/insights";_etagFetch(u,!!(INS&&INS.contacts)).then(function(r){var et=_etagRead(r);if(r.status===304){_etagStore(u,et);return null;}if(!r.ok)throw new Error(r.status);return r.json().then(function(d){return {d:d,et:et};});}).then(function(res){
+ if(!res)return;var d=res.d;if(d&&d.contacts){_etagStore(u,res.et);INS=d;try{localStorage.setItem("deck_swr_ins_v1",JSON.stringify(d));}catch(e){}narr();if(VIEW==="pres"){loadPres();drawPresLedger();}if(M)render();}}).catch(function(){});}
 var TREND_SLOPE_MIN=0.4,TREND_SLOPE_MAX=20;
 function trendBadge(slope){
  if(typeof slope!=="number"||!isFinite(slope))return null;
@@ -3264,18 +3268,27 @@ function trMark(k){if(!INS||!INS.contacts||!INS.contacts[k])return "";
  return tb?tb.html:'';}
 function fm(){_LAST_FETCH.fm=Date.now();
  var v=(arguments.length&&arguments[0])?arguments[0]:VIEW;
- var deep=(v==="fx"||v==="graph"),reqMins=deep?1440:40,hUrl=deep?"/api/hists?mins=1440":"/api/hists";
+ var deep=(v==="fx"||v==="graph"),reqMins=deep?1440:40,hUrl=deep?"/api/hists?mins=1440":"/api/hists",mUrl="/api/meta";
+ var _ef=typeof _etagFetch==="function"?_etagFetch:function(u){return fetch(u);};
+ var _er=typeof _etagRead==="function"?_etagRead:function(){return "";};
+ var _es=typeof _etagStore==="function"?_etagStore:function(){};
  HISTS_REQ_ID=(typeof HISTS_REQ_ID==="number"?HISTS_REQ_ID:0)+1;
  var reqId=HISTS_REQ_ID;
- fetch("/api/meta").then(function(r){if(!r.ok)throw new Error(r.status);return r.json();}).then(function(d){
+ _ef(mUrl,true).then(function(r){var et=_er(r);if(r.status===304){_es(mUrl,et);return null;}if(!r.ok)throw new Error(r.status);return r.json().then(function(d){return {d:d,et:et};});}).then(function(res){
+  if(!res)return;
+  var d=res.d;
   if(!d||typeof d!=="object"||Array.isArray(d))return;
+  _es(mUrl,res.et);
   WATCH={};var wl=Array.isArray(d.watch)?d.watch:[];for(var i=0;i<wl.length;i++)WATCH[wl[i]]=1;
   OCC=(d.occ&&typeof d.occ==="object"&&!Array.isArray(d.occ))?d.occ:{};PRES=d.presence_1h||0;
   if(DRAWK&&!DRAW_PENDING&&$("drawer")&&$("drawer").style.display==="block")openDrawer(DRAWK,{refresh:true});
   if(M)render();}).catch(function(){});
- fetch(hUrl).then(function(r){if(!r.ok)throw new Error(r.status);return r.json();}).then(function(h){
-  if(reqId!==HISTS_REQ_ID)return;
+ var _hEt=(typeof HISTS_MINS==="number"&&HISTS_MINS===reqMins&&typeof _API_ETAGS==="object"&&_API_ETAGS&&Object.prototype.hasOwnProperty.call(_API_ETAGS,hUrl))?_API_ETAGS[hUrl]:"";
+ (_hEt?fetch(hUrl,{headers:{"If-None-Match":_hEt}}):fetch(hUrl)).then(function(r){var et=_er(r);if(r.status===304){_es(hUrl,et);return null;}if(!r.ok)throw new Error(r.status);return r.json().then(function(h){return {h:h,et:et};});}).then(function(res){
+  if(reqId!==HISTS_REQ_ID||!res)return;
+  var h=res.h;
   if(!h||typeof h!=="object"||Array.isArray(h)||h.err||h.error)return;
+  _es(hUrl,res.et);
   HISTS=h;HISTS_MINS=reqMins;HISTS_REV++;
   if(VIEW==="fx")drawFx2();
   if(VIEW==="graph"){if(typeof loadGraph==="function")loadGraph();drawSigLab(false);}
@@ -4776,16 +4789,27 @@ function openDrawer(skey,opts){if(!skey)return;
   if(!isRefresh){DRAW_PENDING=false;DRAW_OPENED_BY_EYE=false;}
   if(!isRefresh&&typeof toast==="function")toast("CONTACT LOAD FAILED ("+reason+")");
  }
- fetch("/api/contact?key="+encodeURIComponent(skey)).then(function(r){
+ var cUrl="/api/contact?key="+encodeURIComponent(skey);
+ var canCond=!!(isRefresh&&DRAWK===skey&&DW&&DW.key);
+ _etagFetch(cUrl,canCond).then(function(r){
+  var et=_etagRead(r);
+  if(r.status===304){
+   _etagStore(cUrl,et);
+   return {notModified:true};
+  }
   return r.json().then(function(d){
-   return {ok:!!r.ok,status:r.status,data:d,jsonErr:false};
+   return {ok:!!r.ok,status:r.status,data:d,et:et,jsonErr:false};
   },function(){
-   return {ok:!!r.ok,status:r.status,data:null,jsonErr:true};
+   return {ok:!!r.ok,status:r.status,data:null,et:et,jsonErr:true};
   });
  },function(){
   return {netErr:true};
  }).then(function(res){
   if(reqId!==DRAW_REQ_ID)return;
+  if(res.notModified){
+   if(!isRefresh)DRAW_PENDING=false;
+   return;
+  }
   if(res.netErr){
    failDrawer("network error");
    return;
@@ -4804,6 +4828,7 @@ function openDrawer(skey,opts){if(!skey)return;
   if(!isRefresh)DRAW_PENDING=false;
   if(isEyeOpen&&(!EYE||EYE_PAUSED||(typeof isUiInterruptBlocked==="function"&&isUiInterruptBlocked()))){DRAW_OPENED_BY_EYE=false;return;}
   if(isRefresh&&($("drawer").style.display!=="block"||DRAWK!==skey))return;
+  _etagStore(cUrl,res.et);
   committed=true;
   var activeEvt=isRefresh?((opts&&opts.evt)?opts.evt:(DRAWK===skey?DRAW_EVT:null)):((opts&&opts.evt)?opts.evt:null);
   DRAWK=skey;
@@ -5757,7 +5782,7 @@ function loadField(){syncFieldSize();if(F&&Date.now()-FNEXT<60000){startFieldLoo
   FLOAD_INFLIGHT=false;
   if(res.notModified){
    if(F){
-    if(res.etag)FETAG=res.etag;
+    if(res.etag){FETAG=res.etag;if(typeof _etagStore==="function")_etagStore("/api/field",res.etag);}
     FRETRY_N=0;
     if(FRETRY_T){clearTimeout(FRETRY_T);FRETRY_T=0;}
     FNEXT=Date.now();
@@ -5783,6 +5808,7 @@ function loadField(){syncFieldSize();if(F&&Date.now()-FNEXT<60000){startFieldLoo
   if(FRETRY_T){clearTimeout(FRETRY_T);FRETRY_T=0;}
   FNEXT=Date.now();
   FETAG=res.etag||null;
+  if(typeof _etagStore==="function")_etagStore("/api/field",res.etag);
   F=d;if(!syncFieldSize())buildField();
   if($("fstat"))$("fstat").textContent="FIELD: "+F.keys.length+" EMITTERS - "+(F.evts?F.evts.length:0)+" EVENTS - 24H DEEP";
   startFieldLoop();
