@@ -24,6 +24,9 @@
   #tray:focus,.amap #hint:focus{outline-offset:-2px}
   .amap input:focus,.amap select:focus,.amap textarea:focus,.amap .item input:focus,.amap dialog input:focus,.amap dialog select:focus,.amap dialog textarea:focus,#deckAuthInput:focus{border-color:#2dccd3;border-color:var(--ui-border-active,#2dccd3)}
   .amap button.solid:focus,#deckAuthBtn:focus{box-shadow:0 0 0 2px #05070B}
+  @media (prefers-reduced-motion: reduce){
+    html,body,#amap-root,#amap-root *,#amap-root *::before,#amap-root *::after,#deckAuthOverlay,#deckAuthOverlay *,.amap,.amap *,.amap *::before,.amap *::after{animation:none !important;transition:none !important}
+  }
 </style>
 </head>
 <body>

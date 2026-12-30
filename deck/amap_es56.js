@@ -535,6 +535,9 @@ const STYLE = `
  .amap.edit aside{display:flex;width:100%;max-width:100%;flex:0 1 auto;max-height:80vh;border-left:0;border-top:1px solid ${P.line};min-height:0}
  .amap #toast{position:fixed;top:auto;bottom:16px;max-width:calc(100% - 24px);max-height:calc(100vh - 32px);transform:translateX(-50%) translateY(6px)}
 }
+@media (prefers-reduced-motion: reduce){
+ .amap,.amap *,.amap *::before,.amap *::after{animation:none !important;transition:none !important}
+}
 `;
 const SKELETON = `
 <header>
@@ -2282,6 +2285,15 @@ class MapCore {
       if (n) g.appendChild(n);
     });
   }
+  _prefersReducedMotion() {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return false;
+    try {
+      var mq = window.matchMedia("(prefers-reduced-motion: reduce)");
+      return !!(mq && mq.matches);
+    } catch (e) {
+      return false;
+    }
+  }
   paintLamps() {
     const gh = this.gHalo, gl = this.gLamps, defs = this.gDefs;
     if (!this._onPrev) this._onPrev = {};
@@ -2407,40 +2419,49 @@ class MapCore {
         setAttr(entry.haloOuter, "display", "none");
         setAttr(entry.haloInner, "display", "none");
       }
-      if (!!this._onPrev[l.e] !== !!on && !ur) {
-        this._onPrev[l.e] = on;
-        const pc = this.el0("circle", {
-          cx: l.x,
-          cy: l.y,
-          r: 12,
-          class: "pulse",
-          fill: "none",
-          stroke: on ? col : P.off,
-          "stroke-width": 3,
-          "stroke-opacity": 0
-        });
-        const ar = this.el0("animate", { attributeName: "r", from: 12, to: 44, dur: "0.55s", begin: "indefinite", fill: "freeze" });
-        const ao = this.el0("animate", {
-          attributeName: "stroke-opacity",
-          from: on ? "0.7" : "0.5",
-          to: "0",
-          dur: "0.55s",
-          begin: "indefinite",
-          fill: "freeze"
-        });
-        pc.appendChild(ar);
-        pc.appendChild(ao);
-        gh.appendChild(pc);
-        try {
-          ar.beginElement();
-          ao.beginElement();
-        } catch (e) {
+      if (this.statesLoaded) {
+        var hasPrev = Object.prototype.hasOwnProperty.call(this._onPrev, l.e);
+        if (!hasPrev) {
+          this._onPrev[l.e] = ur ? false : !!on;
+        } else if (!!this._onPrev[l.e] !== !!on && !ur) {
+          this._onPrev[l.e] = !!on;
+          if (!this._prefersReducedMotion()) {
+            var pc = this.el0("circle", {
+              cx: l.x,
+              cy: l.y,
+              r: 12,
+              class: "pulse",
+              fill: "none",
+              stroke: on ? col : P.off,
+              "stroke-width": 3,
+              "stroke-opacity": 0
+            });
+            var ar = this.el0("animate", { attributeName: "r", from: 12, to: 44, dur: "0.55s", begin: "indefinite", fill: "freeze" });
+            var ao = this.el0("animate", {
+              attributeName: "stroke-opacity",
+              from: on ? "0.7" : "0.5",
+              to: "0",
+              dur: "0.55s",
+              begin: "indefinite",
+              fill: "freeze"
+            });
+            pc.appendChild(ar);
+            pc.appendChild(ao);
+            gh.appendChild(pc);
+            try {
+              ar.beginElement();
+              ao.beginElement();
+            } catch (e) {
+            }
+            setTimeout((function (node) {
+              return function () {
+                if (node.parentNode) node.parentNode.removeChild(node);
+              };
+            })(pc), 600);
+          }
+        } else if (ur) {
+          this._onPrev[l.e] = false;
         }
-        setTimeout(() => {
-          if (pc.parentNode) pc.parentNode.removeChild(pc);
-        }, 600);
-      } else if (ur) {
-        this._onPrev[l.e] = false;
       }
       const cls = "lamp" + (on && !ur ? " lit" : "") + (c && !ur ? " colour" : "") + (ur ? " unreach" : "") + (this.sheetE === l.e ? " sel" : "") + (entry.g.classList.contains("press") ? " press" : "");
       setAttr(entry.g, "class", cls);
