@@ -2,12 +2,18 @@
 
 from __future__ import annotations
 
+import errno
+import os
+import stat
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from typing import Sequence
+from unittest import mock
 
 from deck.lab import kernel_tier1, prima_con_mode
+from deck.lab import runtime as lab_runtime
 from deck.lab import wifi_monitor_probe as wmp
 from deck.lab.kernel_tier1 import prima_monitor_probe
 
@@ -475,6 +481,193 @@ class TestCallersRefuseWirelessAndAmbiguousTransport(unittest.TestCase):
         self.assertEqual(rep_multi["reason"], prima_con_mode.REASON_USB_ADB_UNVERIFIED)
         self.assertFalse(rep_multi["preflight"]["transport"]["safe"])
         self.assertEqual(self.con_mode.read_text(encoding="utf-8").strip(), "0")
+
+
+class TestRegularFileAndNonBlockingIo(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmpdir = Path(self._tmp.name)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_regular_file_missing_and_symlink_behavior_unchanged(self) -> None:
+        reg_file = self.tmpdir / "con_mode"
+        reg_file.write_text("0\n", encoding="utf-8")
+
+        text, err = prima_con_mode.read_text_no_symlink(reg_file)
+        self.assertIsNone(err)
+        self.assertEqual(text, "0\n")
+
+        write_err = prima_con_mode.write_text_no_symlink(reg_file, "4\n")
+        self.assertIsNone(write_err)
+        self.assertEqual(reg_file.read_text(encoding="utf-8"), "4\n")
+
+        missing = self.tmpdir / "does_not_exist"
+        text, err = prima_con_mode.read_text_no_symlink(missing)
+        self.assertIsNone(text)
+        self.assertEqual(err, f"MISSING_FILE:{missing}")
+        self.assertEqual(
+            prima_con_mode.write_text_no_symlink(missing, "0\n"),
+            f"MISSING_FILE:{missing}",
+        )
+
+        symlink = self.tmpdir / "con_mode_link"
+        os.symlink(reg_file, symlink)
+        text, err = prima_con_mode.read_text_no_symlink(symlink)
+        self.assertIsNone(text)
+        self.assertEqual(err, f"UNSAFE_SYMLINK:{symlink}")
+        self.assertEqual(
+            prima_con_mode.write_text_no_symlink(symlink, "0\n"),
+            f"UNSAFE_SYMLINK:{symlink}",
+        )
+
+        broken_link = self.tmpdir / "broken_link"
+        os.symlink(missing, broken_link)
+        text, err = prima_con_mode.read_text_no_symlink(broken_link)
+        self.assertIsNone(text)
+        self.assertEqual(err, f"UNSAFE_SYMLINK:{broken_link}")
+        self.assertEqual(
+            prima_con_mode.write_text_no_symlink(broken_link, "0\n"),
+            f"UNSAFE_SYMLINK:{broken_link}",
+        )
+
+    def test_rejects_fifo_without_blocking(self) -> None:
+        if not hasattr(os, "mkfifo"):
+            self.skipTest("os.mkfifo not available on this platform")
+        fifo_path = self.tmpdir / "con_mode_fifo"
+        os.mkfifo(fifo_path)
+
+        t0 = time.monotonic()
+        text, read_err = prima_con_mode.read_text_no_symlink(fifo_path)
+        read_elapsed = time.monotonic() - t0
+        self.assertIsNone(text)
+        self.assertEqual(read_err, f"NOT_REGULAR_FILE:{fifo_path}")
+        self.assertLess(read_elapsed, 1.0)
+
+        t1 = time.monotonic()
+        write_err = prima_con_mode.write_text_no_symlink(fifo_path, "0\n")
+        write_elapsed = time.monotonic() - t1
+        self.assertEqual(write_err, f"NOT_REGULAR_FILE:{fifo_path}")
+        self.assertLess(write_elapsed, 1.0)
+
+    def test_rejects_directory_target(self) -> None:
+        dir_path = self.tmpdir / "subdir"
+        dir_path.mkdir()
+
+        text, read_err = prima_con_mode.read_text_no_symlink(dir_path)
+        self.assertIsNone(text)
+        self.assertEqual(read_err, f"NOT_REGULAR_FILE:{dir_path}")
+
+        write_err = prima_con_mode.write_text_no_symlink(dir_path, "0\n")
+        self.assertEqual(write_err, f"NOT_REGULAR_FILE:{dir_path}")
+
+    def test_post_open_fstat_and_nonblock_guard_toctou_fifo_swap_and_close_fd(self) -> None:
+        if not hasattr(os, "mkfifo"):
+            self.skipTest("os.mkfifo not available on this platform")
+        fifo_path = self.tmpdir / "swapped_fifo"
+        os.mkfifo(fifo_path)
+
+        fake_reg_stat = os.stat_result((stat.S_IFREG | 0o600, 0, 0, 1, 0, 0, 0, 0, 0, 0))
+        opened_fds: list[int] = []
+        closed_fds: list[int] = []
+        real_open = os.open
+        real_close = os.close
+
+        def tracking_open(path: str, flags: int, *args, **kwargs) -> int:
+            fd = real_open(path, flags, *args, **kwargs)
+            opened_fds.append(fd)
+            return fd
+
+        def tracking_close(fd: int) -> None:
+            closed_fds.append(fd)
+            real_close(fd)
+
+        # Simulate path swapped from regular file to FIFO between lstat() and open().
+        with (
+            mock.patch.object(os, "lstat", return_value=fake_reg_stat),
+            mock.patch.object(os, "open", side_effect=tracking_open),
+            mock.patch.object(os, "close", side_effect=tracking_close),
+        ):
+            t0 = time.monotonic()
+            text, read_err = prima_con_mode.read_text_no_symlink(fifo_path)
+            self.assertLess(time.monotonic() - t0, 1.0)
+            self.assertIsNone(text)
+            self.assertEqual(read_err, f"NOT_REGULAR_FILE:{fifo_path}")
+            self.assertEqual(len(opened_fds), 1)
+            self.assertEqual(closed_fds, opened_fds)
+
+            # O_WRONLY | O_NONBLOCK on a FIFO with no reader raises ENXIO -> NOT_REGULAR_FILE.
+            t1 = time.monotonic()
+            write_err = prima_con_mode.write_text_no_symlink(fifo_path, "0\n")
+            self.assertLess(time.monotonic() - t1, 1.0)
+            self.assertEqual(write_err, f"NOT_REGULAR_FILE:{fifo_path}")
+
+    def test_post_open_toctou_directory_and_enxio_mapping(self) -> None:
+        dir_path = self.tmpdir / "swapped_dir"
+        dir_path.mkdir()
+        fake_reg_stat = os.stat_result((stat.S_IFREG | 0o600, 0, 0, 1, 0, 0, 0, 0, 0, 0))
+
+        with mock.patch.object(os, "lstat", return_value=fake_reg_stat):
+            text, read_err = prima_con_mode.read_text_no_symlink(dir_path)
+            self.assertIsNone(text)
+            self.assertEqual(read_err, f"NOT_REGULAR_FILE:{dir_path}")
+
+            write_err = prima_con_mode.write_text_no_symlink(dir_path, "0\n")
+            self.assertEqual(write_err, f"NOT_REGULAR_FILE:{dir_path}")
+
+        with (
+            mock.patch.object(os, "lstat", return_value=fake_reg_stat),
+            mock.patch.object(os, "open", side_effect=OSError(errno.ENXIO, "no reader")),
+        ):
+            text, read_err = prima_con_mode.read_text_no_symlink(dir_path)
+            self.assertIsNone(text)
+            self.assertEqual(read_err, f"NOT_REGULAR_FILE:{dir_path}")
+
+    def test_translate_sysfs_error_maps_not_regular_file(self) -> None:
+        self.assertEqual(
+            wmp._translate_sysfs_error("NOT_REGULAR_FILE:/tmp/fifo"),
+            "not_regular_file",
+        )
+
+    def test_watchdog_restore_recovers_stuck_con_mode_when_state_file_is_fifo(self) -> None:
+        if not hasattr(os, "mkfifo"):
+            self.skipTest("os.mkfifo not available on this platform")
+        con_mode_file = self.tmpdir / "con_mode"
+        con_mode_file.write_text("4\n", encoding="utf-8")
+        state_fifo = self.tmpdir / "con_mode_state.json"
+        os.mkfifo(state_fifo)
+        lockfile = self.tmpdir / "prima_con_mode.lock"
+
+        def ok_ip_runner(cmd: Sequence[str], timeout_s: float = 5.0) -> prima_con_mode.CommandResult:
+            return prima_con_mode.CommandResult(returncode=0)
+
+        ctrl = wmp.ConModeController(
+            con_mode_path=str(con_mode_file),
+            state_path=str(state_fifo),
+            iface="wlan0",
+            command_runner=ok_ip_runner,
+            sys_net_dir=self.tmpdir / "missing_sys_net",
+            sta_settle_timeout_s=0.0,
+            sta_settle_poll_s=0.01,
+        )
+
+        lock = lab_runtime.LabInstanceLock(lockfile)
+        lock_res = lock.try_acquire()
+        self.assertTrue(lock_res.acquired)
+        try:
+            t0 = time.monotonic()
+            res = ctrl.watchdog_restore()
+            elapsed = time.monotonic() - t0
+        finally:
+            lock.release()
+
+        self.assertLess(elapsed, 1.0)
+        self.assertEqual(res["status"], wmp.STATUS_LIVE)
+        self.assertEqual(res["reason"], wmp.REASON_WATCHDOG_RESTORED)
+        self.assertTrue(res["restored"])
+        self.assertEqual(con_mode_file.read_text(encoding="utf-8").strip(), "0")
+        self.assertFalse(state_fifo.exists())
 
 
 if __name__ == "__main__":
