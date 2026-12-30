@@ -1254,7 +1254,7 @@ function clearFieldError(inputEl,errEl){
  }
 })();
 
-var M=null,ws=null,lastMsg=0,t0=null,hist=[],seen={},HIST=null,VIEW="hud",IS_CACHED=false,CACHE_TS=0,_lastSave=0,_savePend=false,_wsPaused=false,_wsRetryT=0,_pollT=0,_pollTicks=0,_pollSig=null;
+var M=null,ws=null,lastMsg=0,t0=null,hist=[],seen={},HIST=null,VIEW="hud",IS_CACHED=false,CACHE_TS=0,_lastSave=0,_savePend=false,_wsPaused=false,_wsRetryT=0,_wsConnectT=0,_pollT=0,_pollTicks=0,_pollSig=null;
 function _writeCache(now){
  try{localStorage.setItem("deck_swr_v1",JSON.stringify({ts:now,M:M,OCC:OCC||{},PRES:PRES||0,WATCH:WATCH||{}}));}catch(e){}}
 function saveCache(force){if(!M||IS_CACHED)return;var now=Date.now();
@@ -3056,13 +3056,21 @@ function connect(){
  if(_wsPaused||document.hidden)return;
  if(_wsRetryT){clearTimeout(_wsRetryT);_wsRetryT=0;}
  if(ws&&(ws.readyState===0||ws.readyState===1))return;
+ _clearWsConnectTimer();
  var _dt=window.deckToken?window.deckToken():"";
  var _wsProto=(location.protocol==="https:")?"wss://":"ws://";
  var sock;
  try{sock=new WebSocket(_wsProto+(location.host||"127.0.0.1:8400")+"/ws"+(_dt?"?token="+encodeURIComponent(_dt):""));}catch(e){if(!_wsPaused&&!document.hidden){_pollTicks=0;_pollSig=null;poll();}return;}
  ws=sock;
- sock.onopen=function(){if(sock!==ws)return;var wasPoll=!!window.pollOn;window.WCL=0;if(_pollT){clearTimeout(_pollT);_pollT=0;}window.pollOn=0;_pollTicks=0;_pollSig=null;if(wasPoll&&M)render();};
- sock.onmessage=function(ev){if(sock!==ws)return;var wasPoll=!!window.pollOn;window.WCL=0;if(_pollT){clearTimeout(_pollT);_pollT=0;}window.pollOn=0;_pollTicks=0;_pollSig=null;var prevLastMsg=lastMsg,nowMs=Date.now();lastMsg=nowMs;try{var d=JSON.parse(ev.data);
+ _wsConnectT=setTimeout(function(){
+  _wsConnectT=0;
+  if(sock!==ws||_wsPaused||document.hidden||sock.readyState!==0)return;
+  ws=null;
+  try{sock.close();}catch(e){}
+  _handleWsDisconnect();
+ },5000);
+ sock.onopen=function(){if(sock!==ws)return;_clearWsConnectTimer();var wasPoll=!!window.pollOn;window.WCL=0;if(_pollT){clearTimeout(_pollT);_pollT=0;}window.pollOn=0;_pollTicks=0;_pollSig=null;if(wasPoll&&M)render();};
+ sock.onmessage=function(ev){if(sock!==ws)return;_clearWsConnectTimer();var wasPoll=!!window.pollOn;window.WCL=0;if(_pollT){clearTimeout(_pollT);_pollT=0;}window.pollOn=0;_pollTicks=0;_pollSig=null;var prevLastMsg=lastMsg,nowMs=Date.now();lastMsg=nowMs;try{var d=JSON.parse(ev.data);
    if(d&&d.hb){
     var wasStale=!!((typeof _sleepWasStale!=="undefined"&&_sleepWasStale)||!prevLastMsg||(nowMs-prevLastMsg)>20000);
     if(!IS_CACHED){
@@ -3079,11 +3087,18 @@ function connect(){
    IS_CACHED=false;M=d;
    if(!M.wifi)fetch("/api/wifi").then(function(r){return r.json()}).then(function(wf){if(!M||_wsPaused||document.hidden)return;M.wifi=wf;saveCache();render();});
    saveCache();render();}catch(e){}};
- sock.onclose=function(){if(sock!==ws)return;ws=null;if(_wsPaused||document.hidden)return;
-  if(window.pollOn===1){window.WCL=0;_pollTicks=0;_pollSig=null;poll();return;}
-  lastMsg=0;_sleepWasStale=true;if(typeof syncLiveLinkChrome==="function")syncLiveLinkChrome();if(typeof scheduleHudScope==="function")scheduleHudScope();if(typeof window!=="undefined"&&typeof window._opSchedule==="function")window._opSchedule();
-  window.WCL=(window.WCL||0)+1;
-  if(window.WCL>=2){window.WCL=0;_pollTicks=0;_pollSig=null;poll();return;}_wsRetryT=setTimeout(connect,2000);};}
+ sock.onclose=function(){if(sock!==ws)return;_clearWsConnectTimer();ws=null;_handleWsDisconnect();};}
+function _clearWsConnectTimer(){
+ if(_wsConnectT){clearTimeout(_wsConnectT);_wsConnectT=0;}
+}
+function _handleWsDisconnect(){
+ if(_wsPaused||document.hidden)return;
+ if(window.pollOn===1){window.WCL=0;_pollTicks=0;_pollSig=null;poll();return;}
+ lastMsg=0;_sleepWasStale=true;if(typeof syncLiveLinkChrome==="function")syncLiveLinkChrome();if(typeof scheduleHudScope==="function")scheduleHudScope();if(typeof window!=="undefined"&&typeof window._opSchedule==="function")window._opSchedule();
+ window.WCL=(window.WCL||0)+1;
+ if(window.WCL>=2){window.WCL=0;_pollTicks=0;_pollSig=null;poll();return;}
+ _wsRetryT=setTimeout(connect,2000);
+}
 function _pollPayloadSig(d,raw){
  if(!d||typeof d!=="object")return raw||"";
  var copy={},keys=Object.keys(d).sort(),i,k;
@@ -3112,6 +3127,7 @@ function poll(){if(_wsPaused||document.hidden){window.pollOn=0;return;}if(_pollT
 function pauseLiveLink(){
  _wsPaused=true;
  if(_wsRetryT){clearTimeout(_wsRetryT);_wsRetryT=0;}
+ _clearWsConnectTimer();
  if(_pollT){clearTimeout(_pollT);_pollT=0;}
  window.pollOn=0;_pollTicks=0;_pollSig=null;
  if(ws){
@@ -3125,7 +3141,7 @@ function resumeLiveLink(){
  if(_wsRetryT){clearTimeout(_wsRetryT);_wsRetryT=0;}
  if(_pollT){clearTimeout(_pollT);_pollT=0;}
  window.pollOn=0;_pollTicks=0;_pollSig=null;
- if(!ws||(ws.readyState!==0&&ws.readyState!==1))connect();
+ if(!ws||(ws.readyState!==0&&ws.readyState!==1)){_clearWsConnectTimer();connect();}
 }
 function fetchHist(){_LAST_FETCH.hist=Date.now();fetch("/api/hist").then(function(r){if(!r.ok)throw new Error(r.status);return r.json();}).then(function(h){HIST=h;if(M)render();}).catch(function(){});}
 setTimeout(function(){if(!document.hidden&&(VIEW==="hud"||VIEW==="lte")&&_isStale("hist",60000))fetchHist();},1600);
