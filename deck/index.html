@@ -4363,7 +4363,6 @@ function hudScopeLoop(){if(VIEW!=="hud"||document.hidden){HUD_LAST_TS=0;HUD_RIDG
  var watchedTotal=canonicalWatchedPeaks.length,boxedWatchedCount=0;
  for(i=0;i<calloutOrder.length;i++){
   var mp=calloutOrder[i];
-  if((mp.c.id==="<hidden>"||!mp.c.id)&&!mp.hot)continue;
   var mey=Math.max(minMarkerY,mp.y),mPad=mp.hot?6:3;
   markerBoxes.push([mp.x-mPad,mp.x+mPad,mey-mPad,mey+mPad]);
   markerSeen[i]=1;
@@ -4536,10 +4535,10 @@ function hudScopeLoop(){if(VIEW!=="hud"||document.hidden){HUD_LAST_TS=0;HUD_RIDG
   }
  }
  if(x.setLineDash)x.setLineDash(A11Y.DASH_SOLID);
- // Pass 2: peak markers (standard peak squares for all active non-hot peaks before hot diamonds; draw diamonds for all watched peaks)
+ // Pass 2: peak markers (standard peak squares for all active non-hot peaks before hot diamonds and focus rings)
  for(i=0;i<calloutOrder.length;i++){
   var npm=calloutOrder[i];
-  if(npm.hot||(npm.c.id==="<hidden>"||!npm.c.id))continue;
+  if(npm.hot)continue;
   var nmey=Math.max(minMarkerY,npm.y);
   x.fillStyle="#ffffff";x.fillRect(npm.x-2,nmey-2,4,4);
  }
@@ -4558,12 +4557,16 @@ function hudScopeLoop(){if(VIEW!=="hud"||document.hidden){HUD_LAST_TS=0;HUD_RIDG
  for(i=0;i<calloutOrder.length;i++){
   if(placedOrderIdx[i])continue;
   var upm=calloutOrder[i];
-  if(!upm.watched)continue;
-  if(upm.c&&upm.c.skey)overflowWatchedKeys.push(upm.c.skey);
+  if(!upm.hot)continue;
+  if(upm.watched&&upm.c&&upm.c.skey)overflowWatchedKeys.push(upm.c.skey);
   var umey=Math.max(minMarkerY,upm.y);
   x.beginPath();x.moveTo(upm.x,umey-5);x.lineTo(upm.x+5,umey);x.lineTo(upm.x,umey+5);x.lineTo(upm.x-5,umey);x.closePath();
   x.fillStyle="#e21b79";x.fill();
   x.strokeStyle="#ffffff";x.lineWidth=1.2;x.stroke();
+  if(upm.focused&&x.arc){
+   x.beginPath();x.arc(upm.x,umey,9,0,Math.PI*2);
+   x.strokeStyle="#2dccd3";x.lineWidth=upm.pinned?2:1.5;x.stroke();
+  }
  }
  // Pass 3: callout boxes and text labels (non-hot before hot)
  x.font="700 10px 'JetBrains Mono',monospace";
