@@ -304,6 +304,18 @@ class TestRemTypographyStaticAudit(unittest.TestCase):
         for prop in ("flex:0 0 auto", "flex-shrink:0", "white-space:nowrap", "margin-left:auto"):
             self.assertIn(prop, x_body, f"Missing {prop} in .x: {x_body}")
 
+        kv_k_rule = re.search(r"(?:^|\n)\.kv \.k\{([^}]*)\}", css)
+        self.assertIsNotNone(kv_k_rule, "Expected .kv .k CSS rule in deck/index.html")
+        kv_k_body = kv_k_rule.group(1)
+        for prop in (
+            "min-width:0",
+            "max-width:100%",
+            "overflow-wrap:break-word",
+            "word-wrap:break-word",
+            "word-break:break-word",
+        ):
+            self.assertIn(prop, kv_k_body, f"Missing {prop} in .kv .k: {kv_k_body}")
+
         kv_v_rule = re.search(r"(?:^|\n)\.kv \.v\{([^}]*)\}", css)
         self.assertIsNotNone(kv_v_rule, "Expected .kv .v CSS rule in deck/index.html")
         kv_v_body = kv_v_rule.group(1)
@@ -316,17 +328,19 @@ class TestRemTypographyStaticAudit(unittest.TestCase):
         ):
             self.assertIn(prop, kv_v_body, f"Missing {prop} in .kv .v: {kv_v_body}")
 
-        # Chrome 56-safe properties only: no gap, grid, overflow-wrap:anywhere, inset, or min/max/clamp()
+        # Chrome 56-safe properties only: no gap, grid, overflow-wrap:anywhere, inset, aspect-ratio, or min/max/clamp()
         for name, body in (
             (".ovh", ovh_body),
             (".ovh > :first-child", ovh_first_body),
             (".x", x_body),
+            (".kv .k", kv_k_body),
             (".kv .v", kv_v_body),
         ):
             self.assertIsNone(re.search(r"(?:^|;)\s*(?:row-|column-)?gap\s*:", body), f"Found CSS gap in {name}: {body}")
             self.assertIsNone(re.search(r"display\s*:\s*(?:inline-)?grid\b", body), f"Found CSS grid in {name}: {body}")
             self.assertNotIn("overflow-wrap:anywhere", body, f"Found overflow-wrap:anywhere in {name}: {body}")
             self.assertIsNone(re.search(r"(?:^|;)\s*inset\s*:", body), f"Found CSS inset in {name}: {body}")
+            self.assertIsNone(re.search(r"(?:^|;)\s*aspect-ratio\s*:", body), f"Found aspect-ratio in {name}: {body}")
             self.assertIsNone(re.search(r"\b(?:min|max|clamp)\s*\(", body), f"Found min/max/clamp() in {name}: {body}")
 
     def test_command_palette_row_wrapping_rules(self):
@@ -1574,6 +1588,106 @@ class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
                                     60.0,
                                     f"Expected compact single-row masthead at 1920x1080 @ 100% ({state_name}): {t_box}",
                                 )
+            finally:
+                ctx.close()
+
+    def test_mobile_statpill_sub_wraps_without_clipping_or_overflow(self):
+        status_texts = (
+            ("monitoring", "MONITORING · TB-X704V · STANDBY"),
+            ("alert_active", "ALERT ACTIVE · TB-X704V · STANDBY"),
+            ("cached_sync", "CACHED 12m AGO · SYNC · TB-X704V · STANDBY"),
+            ("contacts_live", "CONTACTS LIVE · TB-X704V · LIVE"),
+        )
+        viewports = (
+            (320, 568),
+            (360, 640),
+            (600, 960),
+        )
+        for vw, vh in viewports:
+            ctx, page = self._open_deck(vw, vh)
+            try:
+                page.evaluate("() => { if (typeof pauseLiveLink === 'function') pauseLiveLink(); }")
+                for root_px in ("16px", "32px"):
+                    page.evaluate("(sz) => { document.documentElement.style.fontSize = sz; }", root_px)
+                    for state_name, sub_text in status_texts:
+                        with self.subTest(viewport=f"{vw}x{vh}", root_font_size=root_px, state=state_name):
+                            m = page.evaluate(
+                                """(text) => {
+                                    const sub = document.getElementById('sub');
+                                    const statpill = document.getElementById('statpill');
+                                    const light = document.getElementById('light');
+                                    const word = document.getElementById('word');
+                                    const clockbox = document.getElementById('clockbox');
+                                    const ribbon = document.getElementById('ribbon');
+                                    const tbtns = document.getElementById('tbtns');
+                                    sub.textContent = text;
+                                    void sub.offsetHeight;
+                                    const rectOf = (el) => {
+                                        const r = el.getBoundingClientRect();
+                                        return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height };
+                                    };
+                                    const subCS = getComputedStyle(sub);
+                                    const statpillCS = getComputedStyle(statpill);
+                                    const clockCS = getComputedStyle(clockbox);
+                                    return {
+                                        vw: window.innerWidth,
+                                        docScrollW: document.documentElement.scrollWidth,
+                                        subScrollW: sub.scrollWidth,
+                                        subClientW: sub.clientWidth,
+                                        subWhiteSpace: subCS.whiteSpace,
+                                        subOverflow: subCS.overflow,
+                                        subRect: rectOf(sub),
+                                        statpillRect: rectOf(statpill),
+                                        statpillOrder: statpillCS.order,
+                                        clockOrder: clockCS.order,
+                                        lightRect: rectOf(light),
+                                        wordRect: rectOf(word),
+                                        clockRect: rectOf(clockbox),
+                                        ribbonRect: rectOf(ribbon),
+                                        tbtnsRect: rectOf(tbtns),
+                                    };
+                                }""",
+                                sub_text,
+                            )
+                            self.assertEqual(m["clockOrder"], "2")
+                            self.assertEqual(m["statpillOrder"], "3")
+                            self.assertEqual(m["subWhiteSpace"], "normal")
+                            self.assertEqual(m["subOverflow"], "visible")
+                            self.assertGreater(
+                                m["subClientW"],
+                                0,
+                                f"#sub collapsed to 0px width at {vw}x{vh} {root_px} {state_name}: {m}",
+                            )
+                            self.assertLessEqual(
+                                m["subScrollW"],
+                                m["subClientW"] + 1.0,
+                                f"#sub clipped horizontally at {vw}x{vh} {root_px} {state_name}: {m}",
+                            )
+                            self.assertLessEqual(
+                                m["docScrollW"],
+                                vw + 1.0,
+                                f"Document overflowed horizontally at {vw}x{vh} {root_px} {state_name}: {m}",
+                            )
+                            self.assertGreaterEqual(
+                                m["lightRect"]["width"],
+                                5.5,
+                                f"#light status LED shrank when #sub wrapped at {vw}x{vh} {root_px} {state_name}: {m}",
+                            )
+                            self.assertGreaterEqual(
+                                m["statpillRect"]["top"],
+                                m["wordRect"]["bottom"] - 0.5,
+                                f"#statpill should sit below #word at {vw}x{vh} {root_px} {state_name}: {m}",
+                            )
+                            self.assertGreaterEqual(
+                                m["statpillRect"]["top"],
+                                m["clockRect"]["bottom"] - 0.5,
+                                f"#statpill should sit below #clockbox at {vw}x{vh} {root_px} {state_name}: {m}",
+                            )
+                            self.assertLessEqual(
+                                m["statpillRect"]["bottom"],
+                                m["ribbonRect"]["top"] + 0.5,
+                                f"#statpill should sit above #ribbon at {vw}x{vh} {root_px} {state_name}: {m}",
+                            )
             finally:
                 ctx.close()
 
@@ -3229,6 +3343,116 @@ class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
                         self.assertTrue(rm["capScrollOk"], f".cap text overflow on #barR at {vw}x{vh} @ {root_px}: {rm}")
                         self.assertTrue(rm["pctScrollOk"], f".pct text overflow on #barR at {vw}x{vh} @ {root_px}: {rm}")
                         self.assertLessEqual(rm["sheetRight"], rm["vw"] + tol)
+            finally:
+                ctx.close()
+
+    def test_lte_ring_list_kv_keys_wrap_without_overflow(self):
+        ring_entries = [
+            {"name": "cap_20261230_040000.pcap.dlf", "size": 5242880},
+            {"name": "usb__cap_20261230_040000.pcap.dlf", "size": 10485760},
+        ]
+        viewports = ((320, 568), (360, 640))
+        for vw, vh in viewports:
+            ctx, page = self._open_deck(vw, vh)
+            try:
+                page.evaluate(
+                    """(entries) => {
+                        if (typeof pauseLiveLink === 'function') pauseLiveLink();
+                        if (typeof setView === 'function') {
+                            setView('lte');
+                        } else {
+                            var tab = document.querySelector('#tabs .tab[data-v="lte"]');
+                            if (tab) tab.click();
+                        }
+                        if (typeof M === 'object' && M) {
+                            M.ring = entries;
+                        }
+                        if (typeof renderLte === 'function') renderLte();
+                    }""",
+                    ring_entries,
+                )
+                page.wait_for_function(
+                    "() => document.querySelectorAll('#ringList .k').length === 2",
+                    timeout=5000,
+                )
+
+                for root_px in ("16px", "32px"):
+                    with self.subTest(viewport=f"{vw}x{vh}", root_font_size=root_px):
+                        page.evaluate("(sz) => { document.documentElement.style.fontSize = sz; }", root_px)
+                        page.wait_for_timeout(80)
+
+                        m = page.evaluate(
+                            """() => {
+                                var vlte = document.getElementById('v-lte');
+                                var ringList = document.getElementById('ringList');
+                                var rlRect = ringList.getBoundingClientRect();
+                                var keys = Array.from(ringList.querySelectorAll('.k')).map(function(el) {
+                                    var r = el.getBoundingClientRect();
+                                    return {
+                                        text: el.textContent.trim(),
+                                        clientW: el.clientWidth,
+                                        scrollW: el.scrollWidth,
+                                        left: r.left,
+                                        right: r.right,
+                                        height: r.height
+                                    };
+                                });
+                                var decKeys = Array.from(document.querySelectorAll('#decStats .k')).map(function(el) {
+                                    var r = el.getBoundingClientRect();
+                                    var cs = getComputedStyle(el);
+                                    return {
+                                        text: el.textContent.trim(),
+                                        clientW: el.clientWidth,
+                                        scrollW: el.scrollWidth,
+                                        height: r.height,
+                                        lineHeight: parseFloat(cs.lineHeight) || (parseFloat(cs.fontSize) * 1.2)
+                                    };
+                                });
+                                return {
+                                    vw: window.innerWidth,
+                                    docScrollW: document.documentElement.scrollWidth,
+                                    vlteClientW: vlte.clientWidth,
+                                    vlteScrollW: vlte.scrollWidth,
+                                    ringClientW: ringList.clientWidth,
+                                    ringScrollW: ringList.scrollWidth,
+                                    ringRight: rlRect.right,
+                                    keys: keys,
+                                    decKeys: decKeys
+                                };
+                            }"""
+                        )
+
+                        self.assertLessEqual(
+                            m["docScrollW"],
+                            vw + 0.5,
+                            f"Document overflowed horizontally at {vw}x{vh} @ {root_px}: {m}",
+                        )
+                        self.assertLessEqual(
+                            m["ringScrollW"],
+                            m["ringClientW"],
+                            f"#ringList overflowed horizontally at {vw}x{vh} @ {root_px}: {m}",
+                        )
+                        self.assertEqual(len(m["keys"]), 2)
+                        for k in m["keys"]:
+                            self.assertLessEqual(
+                                k["scrollW"],
+                                k["clientW"],
+                                f"#ringList .kv .k overflowed horizontally for {k['text']} at {vw}x{vh} @ {root_px}: {k}",
+                            )
+                            self.assertLessEqual(
+                                k["right"],
+                                m["ringRight"] + 0.5,
+                                f"#ringList .kv .k exceeded container right edge for {k['text']} at {vw}x{vh} @ {root_px}: {k}",
+                            )
+                        # Verify short .kv .k labels in #decStats remain single-line and non-overflowing
+                        sim_keys = [k for k in m["decKeys"] if k["text"] == "SIM"]
+                        self.assertEqual(len(sim_keys), 1, f"Expected SIM key in #decStats: {m['decKeys']}")
+                        self.assertLessEqual(sim_keys[0]["scrollW"], sim_keys[0]["clientW"])
+                        self.assertLess(
+                            sim_keys[0]["height"],
+                            sim_keys[0]["lineHeight"] * 1.5,
+                            f"Short label 'SIM' wrapped unexpectedly at {vw}x{vh} @ {root_px}: {sim_keys[0]}",
+                        )
             finally:
                 ctx.close()
 

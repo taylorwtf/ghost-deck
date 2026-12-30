@@ -361,6 +361,138 @@ class TestLteContactUnification(unittest.TestCase):
             finally:
                 browser.close()
 
+    @unittest.skipUnless(HAS_PLAYWRIGHT, "playwright not installed")
+    def test_playwright_field_multiband_streak_click_preserves_earfcn_facts(self):
+        now = int(time.time())
+        conn = sqlite3.connect(self.db_path)
+        conn.execute("ALTER TABLE sib1 ADD COLUMN earfcn INT")
+        # Older Band 7 carrier (EARFCN 2850, 2630.0 MHz) for PCI 101
+        for idx in range(4):
+            ts = float(now - (18 - idx) * 60)
+            conn.execute(
+                "INSERT INTO cells (ts, sim, data) VALUES (?, ?, ?)",
+                (ts, "READY", json.dumps([{"pci": 101, "earfcn": 2850, "rsrp": -98 + idx}])),
+            )
+            conn.execute("INSERT INTO rssi_hist (key, ts, v) VALUES (?, ?, ?)", ("c:101", ts, float(-98 + idx)))
+        conn.execute(
+            "INSERT INTO sib1 (ts, pci, earfcn, data) VALUES (?, ?, ?, ?)",
+            (
+                float(now - 15 * 60),
+                101,
+                2850,
+                json.dumps({"cell_id": 7001, "tac": 701, "mcc": "310", "mnc": "410"}),
+            ),
+        )
+        # Newer Band 3 carrier (EARFCN 1300, 1815.0 MHz) for the same PCI 101
+        for idx in range(4):
+            ts = float(now - (5 - idx) * 60)
+            conn.execute(
+                "INSERT INTO cells (ts, sim, data) VALUES (?, ?, ?)",
+                (ts, "READY", json.dumps([{"pci": 101, "earfcn": 1300, "rsrp": -86 + idx}])),
+            )
+            conn.execute("INSERT INTO rssi_hist (key, ts, v) VALUES (?, ?, ?)", ("c:101", ts, float(-86 + idx)))
+        conn.execute(
+            "INSERT INTO sib1 (ts, pci, earfcn, data) VALUES (?, ?, ?, ?)",
+            (
+                float(now - 2 * 60),
+                101,
+                1300,
+                json.dumps({"cell_id": 3001, "tac": 301, "mcc": "310", "mnc": "260"}),
+            ),
+        )
+        conn.commit()
+        conn.close()
+
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(headless=True, args=["--no-sandbox"])
+            context = browser.new_context(viewport={"width": 1280, "height": 800})
+            page = context.new_page()
+            try:
+                page.goto(f"{self.base_url}/?token={self.token}", wait_until="domcontentloaded")
+                page.evaluate("var b=document.getElementById('bootz'); if(b) b.style.display='none';")
+                page.evaluate("setView('field');")
+                page.wait_for_function("() => window.F && F.keys && F.keys.length === 2", timeout=10000)
+
+                tracks = page.evaluate("() => F.keys.map(function(x){return {k:x.k, ck:x.ck, mhz:x.mhz};})")
+                self.assertEqual({t["k"] for t in tracks}, {"L:101:2850", "L:101:1300"})
+                self.assertEqual({t["ck"] for t in tracks}, {"c:101"})
+
+                # Click the older Band 7 (2630.0 MHz, EARFCN 2850) LTE streak on the waterfall canvas
+                click_pt = page.evaluate(
+                    """() => {
+                        var c = document.getElementById('field');
+                        var r = c.getBoundingClientRect();
+                        var ke = F.keys.filter(function(x){return x.k === 'L:101:2850';})[0];
+                        var mi = lastMi(ke.row);
+                        return {
+                            x: r.left + fX(ke.mhz) * (r.width / FW),
+                            y: r.top + fY(mi) * (r.height / FH)
+                        };
+                    }"""
+                )
+                page.mouse.click(click_pt["x"], click_pt["y"])
+                page.wait_for_function(
+                    "() => document.getElementById('drawer').style.display === 'block' && DW && DW.key === 'c:101'",
+                    timeout=10000,
+                )
+
+                drawer_state = page.evaluate(
+                    """() => ({
+                        drawk: DRAWK,
+                        key: DW.key,
+                        facts: DW.facts,
+                        body: document.getElementById('dwB').textContent,
+                        watchBtn: document.getElementById('dwS').textContent
+                    })"""
+                )
+                self.assertEqual(drawer_state["drawk"], "L:101:2850")
+                self.assertEqual(drawer_state["key"], "c:101")
+                self.assertEqual(drawer_state["facts"]["earfcn"], 2850)
+                self.assertAlmostEqual(drawer_state["facts"]["mhz"], 2630.0, places=1)
+                self.assertEqual(drawer_state["facts"]["cell_id"], 7001)
+                self.assertIn("EARFCN 2850", drawer_state["body"])
+                self.assertIn("2630 MHz", drawer_state["body"])
+                self.assertIn("7001", drawer_state["body"])
+                self.assertIn("310/410", drawer_state["body"])
+                self.assertNotIn("EARFCN 1300", drawer_state["body"])
+                self.assertNotIn("3001", drawer_state["body"])
+
+                # Triggering WATCH targets canonical c:101, highlights both bands, and refresh preserves Band 7 facts
+                page.eval_on_selector("#dwS", "el => el.click()")
+                page.wait_for_function(
+                    "() => document.getElementById('dwS').textContent === 'UNWATCH' && F_WATCH_PTS.length === 2",
+                    timeout=10000,
+                )
+                page.wait_for_timeout(300)
+
+                refreshed_state = page.evaluate(
+                    """() => ({
+                        drawk: DRAWK,
+                        key: DW.key,
+                        earfcn: DW.facts && DW.facts.earfcn,
+                        cell_id: DW.facts && DW.facts.cell_id,
+                        body: document.getElementById('dwB').textContent
+                    })"""
+                )
+                self.assertEqual(refreshed_state["drawk"], "L:101:2850")
+                self.assertEqual(refreshed_state["key"], "c:101")
+                self.assertEqual(refreshed_state["earfcn"], 2850)
+                self.assertEqual(refreshed_state["cell_id"], 7001)
+                self.assertIn("EARFCN 2850", refreshed_state["body"])
+
+                # Saving a note still persists under canonical c:101
+                page.fill("#dwN", "Band 7 tapped on multiband PCI 101")
+                page.eval_on_selector("#dwNB", "el => el.click()")
+                page.wait_for_timeout(300)
+
+                with sqlite3.connect(self.db_path) as check:
+                    watch_rows = [r[0] for r in check.execute("SELECT key FROM watch ORDER BY key")]
+                    note_rows = check.execute("SELECT key, txt FROM notes ORDER BY key").fetchall()
+                self.assertEqual(watch_rows, ["c:101"])
+                self.assertEqual(note_rows, [("c:101", "Band 7 tapped on multiband PCI 101")])
+            finally:
+                browser.close()
+
 
 if __name__ == "__main__":
     unittest.main()

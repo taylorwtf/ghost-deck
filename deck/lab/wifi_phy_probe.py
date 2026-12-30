@@ -413,11 +413,12 @@ def parse_ies(ie_hex):
 
 
 def parse_signal_poll(raw):
-    """Parse wpa_supplicant SIGNAL_POLL output. Missing fields remain None."""
+    """Parse wpa_supplicant SIGNAL_POLL output. Missing or sentinel fields remain None."""
     kv = parse_kv_lines(raw)
     if not kv:
         return {
             "status": "STANDBY",
+            "reason": "NO_SIGNAL_POLL",
             "rssi": None,
             "noise": None,
             "snr": None,
@@ -426,13 +427,23 @@ def parse_signal_poll(raw):
             "width": None,
             "raw": {},
         }
+    raw_rssi = _safe_int(kv.get("RSSI"))
+    rssi = raw_rssi if is_valid_dbm(raw_rssi) else None
+    raw_noise = _safe_int(kv.get("NOISE"))
+    noise = raw_noise if is_valid_dbm(raw_noise) else None
+    raw_freq = _safe_int(kv.get("FREQUENCY"))
+    freq = raw_freq if (raw_freq is not None and raw_freq > 0) else None
+    raw_linkspeed = _safe_int(kv.get("LINKSPEED"))
+    linkspeed = raw_linkspeed if (raw_linkspeed is not None and raw_linkspeed > 0) else None
+    is_live = rssi is not None
     return {
-        "status": "LIVE",
-        "rssi": _safe_int(kv.get("RSSI")),
-        "noise": _safe_int(kv.get("NOISE")),
+        "status": "LIVE" if is_live else "STANDBY",
+        "reason": "OK" if is_live else "WIFI_DISCONNECTED",
+        "rssi": rssi,
+        "noise": noise,
         "snr": _safe_int(kv.get("SNR")),
-        "freq": _safe_int(kv.get("FREQUENCY")),
-        "linkspeed": _safe_int(kv.get("LINKSPEED")),
+        "freq": freq,
+        "linkspeed": linkspeed,
         "width": kv.get("WIDTH") or None,
         "raw": kv,
     }
@@ -694,7 +705,8 @@ def probe_once(
             reason = "OK"
         else:
             status = "STANDBY"
-            reason = "NO_LIVE_WIFI"
+            sig_reason = signal_data.get("reason")
+            reason = sig_reason if (signal_data.get("raw") and sig_reason) else "NO_LIVE_WIFI"
 
     latency_ms = round((time.monotonic() - t0) * 1000.0, 2)
     field_status = summarize_unverified_fields(signal_data, bss_records)
