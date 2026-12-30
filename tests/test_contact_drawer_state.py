@@ -46,12 +46,14 @@ def _extract_drawer_sources():
     globals_line = _extract_block(html, "var WATCH={},", "\nvar INS=")
     fm_src = _extract_block(html, "function fm(){", "\nsetTimeout(function(){if(!document.hidden")
     drawer_src = _extract_block(html, "function openDrawer(", "\nvar PCMD=")
+    eye_guards_src = _extract_block(html, "function isBootSplashActive(){", '\n$("eyeBtn").onclick=')
     eye_src = _extract_block(html, "function eyeTick(){", "\nsetInterval(function(){if(!document.hidden)eyeTick();}")
     return {
         "field_err": field_err_src,
         "globals": globals_line,
         "fm": fm_src,
         "drawer": drawer_src,
+        "eye_guards": eye_guards_src,
         "eye": eye_src,
     }
 
@@ -65,6 +67,7 @@ def _run_node_harness(scenario_js):
             "var INS=null,M=null,VIEW='hud',_LAST_FETCH={};",
             sources["fm"],
             sources["drawer"],
+            sources["eye_guards"],
             sources["eye"],
         ]
     )
@@ -637,7 +640,8 @@ results.networkErr = {
 // 6. eyeTick must still work after failed lookup from closed drawer
 EYE = true;
 mockContacts = [{ skey: "w:ee:99" }];
-HISTS = { "w:ee:99": [[1, -80], [2, -70], [3, -65], [4, -55]] };
+const nowS = Math.floor(Date.now() / 1000);
+HISTS = { "w:ee:99": [[nowS - 90, -80], [nowS - 60, -70], [nowS - 30, -65], [nowS - 5, -55]] };
 fetchLog.length = 0;
 eyeTick();
 results.eyeTriggeredUrl = fetchLog.length ? fetchLog[0].url : null;
@@ -1157,6 +1161,249 @@ console.log(JSON.stringify({
         self.assertIsNone(res["afterClose"]["DRAWK"])
         self.assertIsNone(res["afterClose"]["DRAW_EVT"])
         self.assertEqual(res["afterClose"]["display"], "none")
+
+    def test_drawdw_replay_filters_future_samples_anchors_ticks_and_readout(self):
+        html = _read_index_html()
+        time_helpers = _extract_block(html, "function fmtDur(", "function fit(){}")
+        draw_dw_src = _extract_block(html, "function drawDW(){", "\nfunction closeDrawer(){")
+        combined = "\n".join([time_helpers, draw_dw_src])
+
+        for label, src in [("time_helpers", time_helpers), ("drawDW", draw_dw_src)]:
+            self.assertNotIn("=>", src, f"{label} must not use arrow functions")
+            self.assertNotRegex(src, r"\b(let|const)\b", f"{label} must not use let/const")
+            self.assertNotIn("`", src, f"{label} must not use template literals")
+
+        scenario = r"""
+const src = %s;
+const NOW = 1766000000 * 1000;
+const nowS = NOW / 1000;
+var TM = { on: false, t: 0 };
+var DW = null;
+
+function makeRecorderCtx() {
+  const texts = [];
+  const moves = [];
+  const lines = [];
+  let strokes = 0;
+  return {
+    texts: texts,
+    moves: moves,
+    lines: lines,
+    get strokes() { return strokes; },
+    fillStyle: "",
+    strokeStyle: "",
+    lineWidth: 1,
+    font: "",
+    fillRect: function() {},
+    strokeRect: function() {},
+    beginPath: function() {},
+    moveTo: function(x, y) { moves.push([x, y]); },
+    lineTo: function(x, y) { lines.push([x, y]); },
+    stroke: function() { strokes++; },
+    fillText: function(txt, x, y) { texts.push({ txt: String(txt), x: x, y: y }); },
+    measureText: function(txt) { return { width: String(txt).length * 6 }; }
+  };
+}
+
+let activeCtx = makeRecorderCtx();
+const dwC = {
+  width: 860,
+  height: 160,
+  getContext: function() { return activeCtx; }
+};
+function $(id) { return id === "dwC" ? dwC : null; }
+
+eval(src);
+
+// 4 samples: two at/before -110m (including exact boundary ts === TM.t), two future samples
+const hist = [
+  [nowS - 7200, -82],
+  [nowS - 6600, -70],
+  [nowS - 1800, -52],
+  [nowS, -40]
+];
+const origSnapshot = JSON.stringify(hist);
+DW = { key: "w:aa:01", hist: hist };
+
+// 1. Live mode: plots all 4 points, draws NOW tick, and live 0s ago readout
+TM = { on: false, t: 0 };
+activeCtx = makeRecorderCtx();
+drawDW();
+const liveTexts = activeCtx.texts.map(function(t) { return t.txt; });
+const livePoints = activeCtx.moves.length + activeCtx.lines.length;
+
+// 2. Replay at -110m (nowS - 6600): drops 2 future points, keeps boundary point, draws REPLAY tick and replay readout
+TM = { on: true, t: nowS - 6600 };
+activeCtx = makeRecorderCtx();
+drawDW();
+const replayTexts = activeCtx.texts.map(function(t) { return t.txt; });
+const replayPoints = activeCtx.moves.length + activeCtx.lines.length;
+
+// 3. Replay at -115m (nowS - 6900): only 1 sample <= TM.t -> replay empty state, no stroke
+TM = { on: true, t: nowS - 6900 };
+activeCtx = makeRecorderCtx();
+drawDW();
+const emptyReplayTexts = activeCtx.texts.map(function(t) { return t.txt; });
+const emptyReplayStrokes = activeCtx.strokes;
+
+// 4. Live mode with < 2 samples -> keeps live empty state message
+TM = { on: false, t: 0 };
+DW = { key: "w:aa:01", hist: [[nowS - 10, -60]] };
+activeCtx = makeRecorderCtx();
+drawDW();
+const emptyLiveTexts = activeCtx.texts.map(function(t) { return t.txt; });
+
+// 5. Fallback renderer without TSChart and without agoAt globals
+const fallbackOnly = (function() {
+  var TSChart = undefined;
+  var agoAt = undefined;
+  var NOW = 1766000000 * 1000;
+  var TM = { on: true, t: nowS - 6600 };
+  var DW = { key: "w:aa:01", hist: hist };
+  var fbCtx = makeRecorderCtx();
+  function $(id) {
+    return id === "dwC" ? { width: 860, height: 160, getContext: function() { return fbCtx; } } : null;
+  }
+  function ago() { return "0s"; }
+  eval(%s);
+  drawDW();
+  return {
+    texts: fbCtx.texts.map(function(t) { return t.txt; }),
+    points: fbCtx.moves.length + fbCtx.lines.length
+  };
+})();
+
+console.log(JSON.stringify({
+  mutated: JSON.stringify(hist) !== origSnapshot,
+  liveTexts: liveTexts,
+  livePoints: livePoints,
+  replayTexts: replayTexts,
+  replayPoints: replayPoints,
+  emptyReplayTexts: emptyReplayTexts,
+  emptyReplayStrokes: emptyReplayStrokes,
+  emptyLiveTexts: emptyLiveTexts,
+  fallback: fallbackOnly
+}));
+""" % (json.dumps(combined), json.dumps(draw_dw_src))
+
+        proc = subprocess.run(["node", "-e", scenario], capture_output=True, text=True, check=False)
+        if proc.returncode != 0:
+            raise AssertionError(f"Node replay harness failed:\nSTDERR:\n{proc.stderr}\nSTDOUT:\n{proc.stdout}")
+        res = json.loads(proc.stdout)
+
+        self.assertFalse(res["mutated"], "drawDW must not mutate DW.hist during replay filtering")
+
+        self.assertEqual(res["livePoints"], 4)
+        self.assertIn("NOW", res["liveTexts"])
+        self.assertTrue(any("-40 dBm 0s ago" in t for t in res["liveTexts"]), res["liveTexts"])
+
+        self.assertEqual(res["replayPoints"], 2)
+        self.assertIn("REPLAY", res["replayTexts"])
+        self.assertNotIn("NOW", res["replayTexts"])
+        self.assertFalse(any("0s ago" in t for t in res["replayTexts"]), res["replayTexts"])
+        self.assertFalse(any("-40 dBm" in t for t in res["replayTexts"]), res["replayTexts"])
+        self.assertTrue(any("-70 dBm" in t and "(REPLAY)" in t for t in res["replayTexts"]), res["replayTexts"])
+
+        self.assertEqual(res["emptyReplayStrokes"], 0)
+        self.assertIn("NO REPLAY HISTORY AT THIS TIME", res["emptyReplayTexts"])
+        self.assertNotIn("NO HISTORY YET - COLLECTING", res["emptyReplayTexts"])
+
+        self.assertIn("NO HISTORY YET - COLLECTING", res["emptyLiveTexts"])
+
+        self.assertEqual(res["fallback"]["points"], 2)
+        self.assertIn("REPLAY", res["fallback"]["texts"])
+        self.assertNotIn("NOW", res["fallback"]["texts"])
+        self.assertFalse(any("0s ago" in t for t in res["fallback"]["texts"]), res["fallback"]["texts"])
+        self.assertTrue(any("-70 dBm" in t and "(REPLAY)" in t for t in res["fallback"]["texts"]), res["fallback"]["texts"])
+
+    def test_tm_controls_redraw_open_drawer_and_skip_when_closed(self):
+        html = _read_index_html()
+        tm_block = _extract_block(html, "var TM_HISTS=null;", "var _renderCons=null")
+        self.assertNotIn("=>", tm_block, "tm_block must not use arrow functions")
+        self.assertNotRegex(tm_block, r"\b(let|const)\b", "tm_block must not use let/const")
+        self.assertNotIn("`", tm_block, "tm_block must not use template literals")
+
+        scenario = r"""
+const tmSrc = %s;
+var NOW_MS = 1766000000 * 1000;
+Date.now = function() { return NOW_MS; };
+var M = { state: {} };
+var VIEW = "hud";
+var HISTS = {};
+var HISTS_REV = 0;
+var DW = null;
+var renderCount = 0;
+var drawDWCalls = [];
+
+function render() { renderCount++; }
+function drawDW() { drawDWCalls.push({ on: TM.on, t: TM.t }); }
+function fetch() { return new Promise(function() {}); }
+
+const dom = {};
+function $(id) {
+  if (!dom[id]) {
+    dom[id] = {
+      id: id,
+      style: { display: "none" },
+      textContent: "",
+      value: 0,
+      setAttribute: function() {},
+      focus: function() {}
+    };
+  }
+  return dom[id];
+}
+
+eval(tmSrc);
+
+// 1. Drawer closed (DW = null, display = "none") -> no drawDW calls
+tmSet(110);
+tmLive();
+tmSet(60);
+tmClose(false);
+const closedCalls = drawDWCalls.length;
+
+// 2. DW loaded but #drawer hidden -> no drawDW calls
+DW = { key: "w:aa:01", hist: [] };
+$("drawer").style.display = "none";
+tmSet(110);
+tmLive();
+const hiddenCalls = drawDWCalls.length;
+
+// 3. Open drawer (DW loaded and display === "block") -> tmSet, tmLive, tmClose all redraw
+$("drawer").style.display = "block";
+drawDWCalls.length = 0;
+tmSet(110);
+const afterTmSet = drawDWCalls.slice();
+tmLive();
+const afterTmLive = drawDWCalls.slice();
+tmSet(45);
+tmClose(false);
+const afterTmClose = drawDWCalls.slice();
+
+console.log(JSON.stringify({
+  closedCalls: closedCalls,
+  hiddenCalls: hiddenCalls,
+  afterTmSet: afterTmSet,
+  afterTmLive: afterTmLive,
+  afterTmClose: afterTmClose
+}));
+""" % json.dumps(tm_block)
+
+        proc = subprocess.run(["node", "-e", scenario], capture_output=True, text=True, check=False)
+        if proc.returncode != 0:
+            raise AssertionError(f"Node TM redraw harness failed:\nSTDERR:\n{proc.stderr}\nSTDOUT:\n{proc.stdout}")
+        res = json.loads(proc.stdout)
+
+        self.assertEqual(res["closedCalls"], 0)
+        self.assertEqual(res["hiddenCalls"], 0)
+        self.assertEqual(len(res["afterTmSet"]), 1)
+        self.assertTrue(res["afterTmSet"][0]["on"])
+        self.assertEqual(len(res["afterTmLive"]), 2)
+        self.assertFalse(res["afterTmLive"][1]["on"])
+        self.assertEqual(len(res["afterTmClose"]), 4)
+        self.assertTrue(res["afterTmClose"][2]["on"])
+        self.assertFalse(res["afterTmClose"][3]["on"])
 
 
 @unittest.skipIf(sync_playwright is None, "playwright is not installed")

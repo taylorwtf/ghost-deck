@@ -37,6 +37,7 @@ class TestHudScopeHoverAndKeyboardStatic(unittest.TestCase):
         cls.update_hud_body = _extract_function_body(cls.html, "function updateHudScope(cons)")
         cls.set_view_body = _extract_function_body(cls.html, "function setView(v)")
         cls.draw_op_body = _extract_function_body(cls.html, "function drawOpRig(now)")
+        cls.plottable_body = _extract_function_body(cls.html, "function hudIsPlottableContact(c)")
         cls.has_contact_body = _extract_function_body(cls.html, "function hudHasContact(k)")
         cls.clear_hover_body = _extract_function_body(cls.html, "function clearHudHover(resetPill)")
         cls.prune_hover_body = _extract_function_body(cls.html, "function pruneHudHover()")
@@ -61,6 +62,7 @@ class TestHudScopeHoverAndKeyboardStatic(unittest.TestCase):
             ("hudScopeLoop", self.hud_body),
             ("updateHudScope", self.update_hud_body),
             ("setView", self.set_view_body),
+            ("hudIsPlottableContact", self.plottable_body),
             ("hudHasContact", self.has_contact_body),
             ("clearHudHover", self.clear_hover_body),
             ("pruneHudHover", self.prune_hover_body),
@@ -73,7 +75,9 @@ class TestHudScopeHoverAndKeyboardStatic(unittest.TestCase):
                 )
 
         combined_src = (
-            "function hudHasContact(k)"
+            "function hudIsPlottableContact(c)"
+            + self.plottable_body
+            + "\nfunction hudHasContact(k)"
             + self.has_contact_body
             + "\nfunction clearHudHover(resetPill)"
             + self.clear_hover_body
@@ -127,6 +131,12 @@ class TestHudScopeHoverAndKeyboardStatic(unittest.TestCase):
         self.assertIn("if(!p5.focused)continue;", self.hud_body)
         self.assertNotIn("if(!p5.hovered)continue;", self.hud_body)
         self.assertNotIn("if(!p5.hovered||p5.watched)continue;", self.hud_body)
+
+    def test_plottability_predicate_shared_between_hud_has_contact_and_scope_loop(self):
+        self.assertIn("hudIsPlottableContact(", self.has_contact_body)
+        self.assertIn("hudIsPlottableContact", self.hud_body)
+        self.assertIn("isValidSig", self.plottable_body)
+        self.assertIn('c.type==="LTE CELL"', self.plottable_body)
 
 
 @unittest.skipIf(sync_playwright is None, "playwright is not installed")
@@ -2453,6 +2463,552 @@ class TestHudScopeHoverAndKeyboardBrowser(unittest.TestCase):
             self.assertEqual(len(res["cleared"]["wfBands"]), 0)
             self.assertEqual(len(res["cleared"]["wfCrosshairs"]), 0)
             self.assertEqual(res["cleared"]["mainWfPx"], [0, 0, 0])
+        finally:
+            ctx.close()
+
+    def test_pinned_lock_clears_when_resize_ends_overflow_and_preserves_active_hover(self):
+        ctx, page, errors = self._open_hud_page(viewport={"width": 390, "height": 844})
+        try:
+            pinned = page.evaluate(
+                """() => {
+                    var nowSec = Date.now() / 1000;
+                    window.VIEW = "hud";
+                    window.TM.on = false;
+                    window.TM.play = false;
+                    window.IS_CACHED = false;
+                    window.lastMsg = Date.now();
+                    var wifi = [
+                        { bssid: "aa:bb:cc:d1:00:01", ssid: "RSZ_W1", mhz: 2412, chan: 1, rssi: -25, first: nowSec - 60, last: nowSec },
+                        { bssid: "aa:bb:cc:d1:00:02", ssid: "RSZ_W2", mhz: 2462, chan: 11, rssi: -32, first: nowSec - 60, last: nowSec },
+                        { bssid: "aa:bb:cc:d1:00:03", ssid: "RSZ_W3", mhz: 5180, chan: 36, rssi: -40, first: nowSec - 60, last: nowSec },
+                        { bssid: "aa:bb:cc:d1:00:04", ssid: "RSZ_W4", mhz: 5745, chan: 149, rssi: -48, first: nowSec - 60, last: nowSec }
+                    ];
+                    var watch = {};
+                    for (var i = 0; i < wifi.length; i++) watch["w:" + wifi[i].bssid] = 1;
+                    window.WATCH = watch;
+                    window.HUD_HOVER = null;
+                    window.HUD_PINNED_LOCK = null;
+                    window.HUD_OVERFLOW_CURSOR = -1;
+                    window.HISTS = {};
+                    window.M = {
+                        ts: nowSec,
+                        state: { lte_cells: [] },
+                        watchdog: { alerts: [] },
+                        wifi: wifi,
+                        cells: []
+                    };
+                    window.render();
+                    window.hudScopeLoop();
+
+                    var sc = document.getElementById("hudScopeC");
+                    var r = sc.getBoundingClientRect();
+                    var p = window.HUD_OVERFLOW_PILL;
+                    var cx = r.left + ((p.x + p.w * 0.5) * (r.width / window.HUD_SCOPE_PLOT.W));
+                    var cy = r.top + ((p.y + p.h * 0.5) * (r.height / window.HUD_SCOPE_PLOT.H));
+                    sc.dispatchEvent(new MouseEvent("click", { clientX: cx, clientY: cy, bubbles: true }));
+                    window.hudScopeLoop();
+                    var hi = [];
+                    var rows = document.querySelectorAll("#cb .row.hi");
+                    for (var j = 0; j < rows.length; j++) hi.push(rows[j].getAttribute("data-k"));
+                    return {
+                        pinned: window.HUD_PINNED_LOCK,
+                        cursor: window.HUD_OVERFLOW_CURSOR,
+                        pillLabel: window.HUD_OVERFLOW_PILL ? window.HUD_OVERFLOW_PILL.label : null,
+                        hi: hi
+                    };
+                }"""
+            )
+            page.wait_for_timeout(300)
+            rig_before = page.evaluate(
+                """() => ({
+                    opFocus: document.getElementById("opFocus").textContent,
+                    opState: document.getElementById("opState").textContent
+                })"""
+            )
+            self.assertEqual(pinned["pinned"], "w:aa:bb:cc:d1:00:03")
+            self.assertEqual(pinned["cursor"], 0)
+            self.assertEqual(pinned["pillLabel"], "+2 LOCK \u00b7 1/2")
+            self.assertEqual(pinned["hi"], ["w:aa:bb:cc:d1:00:03"])
+            self.assertEqual(rig_before["opFocus"], "RSZ_W3")
+            self.assertEqual(rig_before["opState"], "TARGET LOCK")
+
+            # Resize from 390x844 to 960x600 (even in sleep mode, single frame must clear pin + reticle + crosshair)
+            page.set_viewport_size({"width": 960, "height": 600})
+            page.wait_for_timeout(250)
+            after_resize = page.evaluate(
+                """() => {
+                    if (typeof window.syncViewCanvases === "function") window.syncViewCanvases("hud", false);
+                    var sc = document.getElementById("hudScopeC");
+                    var sctx = sc.getContext("2d");
+                    var orig = {
+                        arc: sctx.arc,
+                        strokeRect: sctx.strokeRect,
+                        stroke: sctx.stroke,
+                        beginPath: sctx.beginPath,
+                        moveTo: sctx.moveTo,
+                        lineTo: sctx.lineTo
+                    };
+                    var rings = 0, cyanBorders = 0, wfCrosshairs = 0, curPath = [];
+                    sctx.beginPath = function() { curPath = []; return orig.beginPath.apply(this, arguments); };
+                    sctx.moveTo = function(x, y) { curPath.push([x, y]); return orig.moveTo.apply(this, arguments); };
+                    sctx.lineTo = function(x, y) { curPath.push([x, y]); return orig.lineTo.apply(this, arguments); };
+                    sctx.arc = function(x, y, r) { curPath.push(["arc", x, y, r]); return orig.arc.apply(this, arguments); };
+                    sctx.strokeRect = function(x, y, w, h) {
+                        if (String(this.strokeStyle).toLowerCase() === "#2dccd3" && h === 34) cyanBorders++;
+                        return orig.strokeRect.apply(this, arguments);
+                    };
+                    sctx.stroke = function() {
+                        var st = String(this.strokeStyle).toLowerCase();
+                        if (curPath.length === 1 && curPath[0][0] === "arc" && st === "#2dccd3") rings++;
+                        if (st === "#2dccd3" && curPath.length === 2 && curPath[0][1] >= window.HUD_SCOPE_PLOT.SH && curPath[1][1] >= window.HUD_SCOPE_PLOT.H - 1) wfCrosshairs++;
+                        return orig.stroke.apply(this, arguments);
+                    };
+                    var prevScene = window.SCENE;
+                    window.SCENE = "sleep";
+                    window.HUD_SLEEP_DIRTY = true;
+                    // Re-seed pin right before single sleep frame at wide viewport to prove one-frame clear
+                    window.HUD_PINNED_LOCK = "w:aa:bb:cc:d1:00:03";
+                    window.HUD_OVERFLOW_CURSOR = 0;
+                    window.lastMsg = Date.now();
+                    try {
+                        window.hudScopeLoop();
+                    } finally {
+                        sctx.arc = orig.arc;
+                        sctx.strokeRect = orig.strokeRect;
+                        sctx.stroke = orig.stroke;
+                        sctx.beginPath = orig.beginPath;
+                        sctx.moveTo = orig.moveTo;
+                        sctx.lineTo = orig.lineTo;
+                        window.SCENE = prevScene;
+                    }
+                    var hi = [];
+                    var rows = document.querySelectorAll("#cb .row.hi");
+                    for (var j = 0; j < rows.length; j++) hi.push(rows[j].getAttribute("data-k"));
+                    return {
+                        plotW: window.HUD_SCOPE_PLOT.W,
+                        pinned: window.HUD_PINNED_LOCK,
+                        cursor: window.HUD_OVERFLOW_CURSOR,
+                        pill: window.HUD_OVERFLOW_PILL,
+                        hi: hi,
+                        rings: rings,
+                        cyanBorders: cyanBorders,
+                        wfCrosshairs: wfCrosshairs
+                    };
+                }"""
+            )
+            page.wait_for_timeout(300)
+            rig_after = page.evaluate(
+                """() => ({
+                    opFocus: document.getElementById("opFocus").textContent,
+                    opState: document.getElementById("opState").textContent
+                })"""
+            )
+            self.assertGreaterEqual(after_resize["plotW"], 760)
+            self.assertIsNone(after_resize["pinned"])
+            self.assertEqual(after_resize["cursor"], -1)
+            self.assertIsNone(after_resize["pill"])
+            self.assertEqual(after_resize["hi"], [])
+            self.assertEqual(after_resize["rings"], 0)
+            self.assertEqual(after_resize["cyanBorders"], 0)
+            self.assertEqual(after_resize["wfCrosshairs"], 0)
+            self.assertEqual(rig_after["opFocus"], "WIDEBAND SCAN")
+            self.assertEqual(rig_after["opState"], "TRACKING 4")
+
+            # Edge case: when HUD_HOVER is active while HUD_PINNED_LOCK clears, #cb .row.hi stays synced to HUD_HOVER
+            hover_preserved = page.evaluate(
+                """() => {
+                    window.HUD_PINNED_LOCK = "w:aa:bb:cc:d1:00:03";
+                    window.HUD_OVERFLOW_CURSOR = 0;
+                    window.HUD_HOVER = "w:aa:bb:cc:d1:00:01";
+                    window.hudScopeLoop();
+                    var hi = [];
+                    var rows = document.querySelectorAll("#cb .row.hi");
+                    for (var j = 0; j < rows.length; j++) hi.push(rows[j].getAttribute("data-k"));
+                    return {
+                        pinned: window.HUD_PINNED_LOCK,
+                        hover: window.HUD_HOVER,
+                        hi: hi
+                    };
+                }"""
+            )
+            self.assertIsNone(hover_preserved["pinned"])
+            self.assertEqual(hover_preserved["hover"], "w:aa:bb:cc:d1:00:01")
+            self.assertEqual(hover_preserved["hi"], ["w:aa:bb:cc:d1:00:01"])
+            self.assertEqual(errors, [], f"Unexpected browser errors: {errors}")
+        finally:
+            ctx.close()
+
+    def test_pinned_lock_clears_on_target_dropout_and_reoverflows_cleanly(self):
+        ctx, page, errors = self._open_hud_page(viewport={"width": 1280, "height": 800})
+        try:
+            step1 = page.evaluate(
+                """() => {
+                    var nowSec = Date.now() / 1000;
+                    window.VIEW = "hud";
+                    window.TM.on = false;
+                    window.TM.play = false;
+                    window.IS_CACHED = false;
+                    window.lastMsg = Date.now();
+                    var freqs = [2412, 2437, 2462, 5180, 5260, 5500, 5745, 5825];
+                    var chans = [1, 6, 11, 36, 52, 100, 149, 165];
+                    window._dropWifi = [];
+                    var watch = {};
+                    for (var i = 0; i < 8; i++) {
+                        var bssid = "aa:bb:cc:d2:00:0" + (i + 1);
+                        window._dropWifi.push({
+                            bssid: bssid,
+                            ssid: "DRP_W" + (i + 1),
+                            mhz: freqs[i],
+                            chan: chans[i],
+                            rssi: -20 - i * 4,
+                            first: nowSec - 60,
+                            last: nowSec
+                        });
+                        watch["w:" + bssid] = 1;
+                    }
+                    window.WATCH = watch;
+                    window.HUD_HOVER = null;
+                    window.HUD_PINNED_LOCK = null;
+                    window.HUD_OVERFLOW_CURSOR = -1;
+                    window.HISTS = {};
+                    window.M = {
+                        ts: nowSec,
+                        state: { lte_cells: [] },
+                        watchdog: { alerts: [] },
+                        wifi: window._dropWifi.slice(),
+                        cells: []
+                    };
+                    window.render();
+                    window.hudScopeLoop();
+
+                    var sc = document.getElementById("hudScopeC");
+                    var r = sc.getBoundingClientRect();
+                    var p = window.HUD_OVERFLOW_PILL;
+                    var cx = r.left + ((p.x + p.w * 0.5) * (r.width / window.HUD_SCOPE_PLOT.W));
+                    var cy = r.top + ((p.y + p.h * 0.5) * (r.height / window.HUD_SCOPE_PLOT.H));
+                    sc.dispatchEvent(new MouseEvent("click", { clientX: cx, clientY: cy, bubbles: true }));
+                    window.hudScopeLoop();
+                    var hi = [];
+                    var rows = document.querySelectorAll("#cb .row.hi");
+                    for (var j = 0; j < rows.length; j++) hi.push(rows[j].getAttribute("data-k"));
+                    return {
+                        pinned: window.HUD_PINNED_LOCK,
+                        pillLabel: window.HUD_OVERFLOW_PILL ? window.HUD_OVERFLOW_PILL.label : null,
+                        hi: hi
+                    };
+                }"""
+            )
+            page.wait_for_timeout(300)
+            self.assertEqual(step1["pinned"], "w:aa:bb:cc:d2:00:07")
+            self.assertEqual(step1["pillLabel"], "+2 LOCK \u00b7 1/2")
+            self.assertEqual(step1["hi"], ["w:aa:bb:cc:d2:00:07"])
+
+            # Drop from 8 to 6 watched targets while keeping the pinned target (DRP_W7) present
+            step2 = page.evaluate(
+                """() => {
+                    var nowSec = Date.now() / 1000;
+                    window.lastMsg = Date.now();
+                    var six = [
+                        window._dropWifi[0],
+                        window._dropWifi[1],
+                        window._dropWifi[2],
+                        window._dropWifi[3],
+                        window._dropWifi[4],
+                        window._dropWifi[6]
+                    ];
+                    window.M = {
+                        ts: nowSec,
+                        state: { lte_cells: [] },
+                        watchdog: { alerts: [] },
+                        wifi: six,
+                        cells: []
+                    };
+                    window.render();
+                    window.hudScopeLoop();
+                    var hi = [];
+                    var rows = document.querySelectorAll("#cb .row.hi");
+                    for (var j = 0; j < rows.length; j++) hi.push(rows[j].getAttribute("data-k"));
+                    return {
+                        pinned: window.HUD_PINNED_LOCK,
+                        cursor: window.HUD_OVERFLOW_CURSOR,
+                        pill: window.HUD_OVERFLOW_PILL,
+                        hi: hi
+                    };
+                }"""
+            )
+            page.wait_for_timeout(300)
+            rig_after_drop = page.evaluate(
+                """() => ({
+                    opFocus: document.getElementById("opFocus").textContent,
+                    opState: document.getElementById("opState").textContent
+                })"""
+            )
+            self.assertIsNone(step2["pinned"])
+            self.assertEqual(step2["cursor"], -1)
+            self.assertIsNone(step2["pill"])
+            self.assertEqual(step2["hi"], [])
+            self.assertEqual(rig_after_drop["opFocus"], "WIDEBAND SCAN")
+            self.assertEqual(rig_after_drop["opState"], "TRACKING 6")
+
+            # Re-overflow from 6 to 7 watched targets: pill must appear clean with no stale pin
+            step3 = page.evaluate(
+                """() => {
+                    var nowSec = Date.now() / 1000;
+                    window.lastMsg = Date.now();
+                    var seven = [
+                        window._dropWifi[0],
+                        window._dropWifi[1],
+                        window._dropWifi[2],
+                        window._dropWifi[3],
+                        window._dropWifi[4],
+                        window._dropWifi[6],
+                        window._dropWifi[7]
+                    ];
+                    window.M = {
+                        ts: nowSec,
+                        state: { lte_cells: [] },
+                        watchdog: { alerts: [] },
+                        wifi: seven,
+                        cells: []
+                    };
+                    window.render();
+                    window.hudScopeLoop();
+                    var beforeClick = {
+                        pinned: window.HUD_PINNED_LOCK,
+                        cursor: window.HUD_OVERFLOW_CURSOR,
+                        pillLabel: window.HUD_OVERFLOW_PILL ? window.HUD_OVERFLOW_PILL.label : null
+                    };
+                    var sc = document.getElementById("hudScopeC");
+                    var r = sc.getBoundingClientRect();
+                    var p = window.HUD_OVERFLOW_PILL;
+                    var cx = r.left + ((p.x + p.w * 0.5) * (r.width / window.HUD_SCOPE_PLOT.W));
+                    var cy = r.top + ((p.y + p.h * 0.5) * (r.height / window.HUD_SCOPE_PLOT.H));
+                    sc.dispatchEvent(new MouseEvent("click", { clientX: cx, clientY: cy, bubbles: true }));
+                    window.hudScopeLoop();
+                    return {
+                        beforeClick: beforeClick,
+                        afterClickPinned: window.HUD_PINNED_LOCK,
+                        afterClickPillLabel: window.HUD_OVERFLOW_PILL ? window.HUD_OVERFLOW_PILL.label : null
+                    };
+                }"""
+            )
+            self.assertIsNone(step3["beforeClick"]["pinned"])
+            self.assertEqual(step3["beforeClick"]["cursor"], -1)
+            self.assertEqual(step3["beforeClick"]["pillLabel"], "+1 LOCK")
+            self.assertEqual(step3["afterClickPinned"], "w:aa:bb:cc:d2:00:08")
+            self.assertEqual(step3["afterClickPillLabel"], "+1 LOCK \u00b7 1/1")
+            self.assertEqual(errors, [], f"Unexpected browser errors: {errors}")
+        finally:
+            ctx.close()
+
+    def test_unplotted_wifi_null_rssi_and_lte_null_earfcn_pruned_and_guarded(self):
+        ctx, page, errors = self._open_hud_page(viewport={"width": 1280, "height": 800})
+        try:
+            contact_requests = []
+            page.on(
+                "request",
+                lambda req: contact_requests.append(req.url)
+                if "/api/contact" in req.url
+                else None,
+            )
+
+            # 1. Seed plotted Wi-Fi, plotted LTE cell, and anchor Wi-Fi; hover Wi-Fi then transition rssi -> null
+            page.evaluate(
+                """() => {
+                    var nowSec = Date.now() / 1000;
+                    window.VIEW = "hud";
+                    window.TM.on = false;
+                    window.TM.play = false;
+                    window.IS_CACHED = false;
+                    window.lastMsg = Date.now();
+                    window.WATCH = {
+                        "w:aa:bb:cc:d3:00:01": 1,
+                        "c:301": 1
+                    };
+                    window.HUD_HOVER = null;
+                    window.HUD_PINNED_LOCK = null;
+                    window.HISTS = {};
+                    window.M = {
+                        ts: nowSec,
+                        state: {
+                            lte_cells: [
+                                { pci: 301, earfcn: 5230, rsrp: -82, t: nowSec, src: "diag" }
+                            ]
+                        },
+                        watchdog: { alerts: [] },
+                        wifi: [
+                            { bssid: "aa:bb:cc:d3:00:01", ssid: "NULL_RSSI_AP", mhz: 2437, chan: 6, rssi: -42, first: nowSec - 60, last: nowSec },
+                            { bssid: "aa:bb:cc:d3:00:02", ssid: "ANCHOR_AP", mhz: 5180, chan: 36, rssi: -55, first: nowSec - 60, last: nowSec }
+                        ],
+                        cells: []
+                    };
+                    window.render();
+                    window.hudScopeLoop();
+                    var row = document.querySelector('#cb .row[data-k="w:aa:bb:cc:d3:00:01"]');
+                    row.dispatchEvent(new MouseEvent("mouseover", { bubbles: true }));
+                    window.hudScopeLoop();
+                }"""
+            )
+            page.wait_for_timeout(300)
+            before_null = page.evaluate(
+                """() => ({
+                    hover: window.HUD_HOVER,
+                    hasWifi: window.hudHasContact("w:aa:bb:cc:d3:00:01"),
+                    hasLte: window.hudHasContact("c:301"),
+                    opFocus: document.getElementById("opFocus").textContent,
+                    opState: document.getElementById("opState").textContent
+                })"""
+            )
+            self.assertEqual(before_null["hover"], "w:aa:bb:cc:d3:00:01")
+            self.assertTrue(before_null["hasWifi"])
+            self.assertTrue(before_null["hasLte"])
+            self.assertEqual(before_null["opFocus"], "NULL_RSSI_AP")
+            self.assertEqual(before_null["opState"], "TARGET LOCK")
+
+            # Transition Wi-Fi rssi -> null and LTE earfcn -> null while pinning LTE
+            after_null = page.evaluate(
+                """() => {
+                    var nowSec = Date.now() / 1000;
+                    window.lastMsg = Date.now();
+                    window.HUD_PINNED_LOCK = "c:301";
+                    window.M = {
+                        ts: nowSec,
+                        state: {
+                            lte_cells: [
+                                { pci: 301, earfcn: null, rsrp: -82, t: nowSec, src: "diag" }
+                            ]
+                        },
+                        watchdog: { alerts: [] },
+                        wifi: [
+                            { bssid: "aa:bb:cc:d3:00:01", ssid: "NULL_RSSI_AP", mhz: 2437, chan: 6, rssi: null, first: nowSec - 60, last: nowSec },
+                            { bssid: "aa:bb:cc:d3:00:02", ssid: "ANCHOR_AP", mhz: 5180, chan: 36, rssi: -55, first: nowSec - 60, last: nowSec }
+                        ],
+                        cells: []
+                    };
+                    window.render();
+                    window.hudScopeLoop();
+                    var hi = [];
+                    var rows = document.querySelectorAll("#cb .row.hi");
+                    for (var i = 0; i < rows.length; i++) hi.push(rows[i].getAttribute("data-k"));
+                    return {
+                        hover: window.HUD_HOVER,
+                        pinned: window.HUD_PINNED_LOCK,
+                        hasWifi: window.hudHasContact("w:aa:bb:cc:d3:00:01"),
+                        hasLte: window.hudHasContact("c:301"),
+                        hasAnchor: window.hudHasContact("w:aa:bb:cc:d3:00:02"),
+                        peakKeys: window.HUD_PEAKS.map(function(p) { return p.c.skey; }),
+                        hi: hi
+                    };
+                }"""
+            )
+            page.wait_for_timeout(300)
+            rig_after_null = page.evaluate(
+                """() => ({
+                    opFocus: document.getElementById("opFocus").textContent,
+                    opState: document.getElementById("opState").textContent
+                })"""
+            )
+            self.assertIsNone(after_null["hover"])
+            self.assertIsNone(after_null["pinned"])
+            self.assertFalse(after_null["hasWifi"])
+            self.assertFalse(after_null["hasLte"])
+            self.assertTrue(after_null["hasAnchor"])
+            self.assertEqual(after_null["peakKeys"], ["w:aa:bb:cc:d3:00:02"])
+            self.assertEqual(after_null["hi"], [])
+            self.assertEqual(rig_after_null["opFocus"], "WIDEBAND SCAN")
+            self.assertNotEqual(rig_after_null["opState"], "TARGET LOCK")
+
+            # 2. Hovering an unplotted row in #cb must clear active HUD_HOVER instead of focusing it
+            cb_guard = page.evaluate(
+                """() => {
+                    var anchorRow = document.querySelector('#cb .row[data-k="w:aa:bb:cc:d3:00:02"]');
+                    var wifiNullRow = document.querySelector('#cb .row[data-k="w:aa:bb:cc:d3:00:01"]');
+                    var lteNullRow = document.querySelector('#cb .row[data-k="c:301"]');
+
+                    anchorRow.dispatchEvent(new MouseEvent("mouseover", { bubbles: true }));
+                    var afterAnchor = window.HUD_HOVER;
+
+                    wifiNullRow.dispatchEvent(new MouseEvent("mouseover", { bubbles: true }));
+                    var afterWifiNull = {
+                        hover: window.HUD_HOVER,
+                        hiCount: document.querySelectorAll("#cb .row.hi").length
+                    };
+
+                    anchorRow.dispatchEvent(new MouseEvent("mouseover", { bubbles: true }));
+                    lteNullRow.dispatchEvent(new MouseEvent("mouseover", { bubbles: true }));
+                    var afterLteNull = {
+                        hover: window.HUD_HOVER,
+                        hiCount: document.querySelectorAll("#cb .row.hi").length
+                    };
+                    return {
+                        afterAnchor: afterAnchor,
+                        afterWifiNull: afterWifiNull,
+                        afterLteNull: afterLteNull
+                    };
+                }"""
+            )
+            self.assertEqual(cb_guard["afterAnchor"], "w:aa:bb:cc:d3:00:02")
+            self.assertIsNone(cb_guard["afterWifiNull"]["hover"])
+            self.assertEqual(cb_guard["afterWifiNull"]["hiCount"], 0)
+            self.assertIsNone(cb_guard["afterLteNull"]["hover"])
+            self.assertEqual(cb_guard["afterLteNull"]["hiCount"], 0)
+
+            # 3. Pressing Enter with forcibly set unplotted HUD_HOVER or HUD_PINNED_LOCK must not openDrawer
+            #    and must prune focus + immediately schedule Operator Rig reset
+            for label, field_name, target_key in (
+                ("wifi_null_rssi", "HUD_HOVER", "w:aa:bb:cc:d3:00:01"),
+                ("lte_null_earfcn", "HUD_PINNED_LOCK", "c:301"),
+            ):
+                with self.subTest(unplotted_enter=label):
+                    page.evaluate(
+                        """(args) => {
+                            window._testOpenDrawerCalls = [];
+                            window._origOpenDrawer = window.openDrawer;
+                            window.openDrawer = function(k) {
+                                window._testOpenDrawerCalls.push(k);
+                                return window._origOpenDrawer.apply(this, arguments);
+                            };
+                            window._testOpSchedCalls = 0;
+                            window._origOpSched = window._opSchedule;
+                            window._opSchedule = function() {
+                                window._testOpSchedCalls++;
+                                return window._origOpSched.apply(this, arguments);
+                            };
+                            window.HUD_HOVER = null;
+                            window.HUD_PINNED_LOCK = null;
+                            window[args.field] = args.key;
+                            window.lastMsg = Date.now();
+                            document.getElementById("hudScopeC").focus();
+                        }""",
+                        {"field": field_name, "key": target_key},
+                    )
+                    page.keyboard.press("Enter")
+                    page.wait_for_timeout(300)
+                    res_enter = page.evaluate(
+                        """() => {
+                            window.openDrawer = window._origOpenDrawer;
+                            window._opSchedule = window._origOpSched;
+                            return {
+                                hover: window.HUD_HOVER,
+                                pinned: window.HUD_PINNED_LOCK,
+                                openCalls: window._testOpenDrawerCalls,
+                                opSchedCalls: window._testOpSchedCalls,
+                                drawerDisplay: window.getComputedStyle(document.getElementById("drawer")).display,
+                                opFocus: document.getElementById("opFocus").textContent,
+                                opState: document.getElementById("opState").textContent
+                            };
+                        }"""
+                    )
+                    self.assertIsNone(res_enter["hover"])
+                    self.assertIsNone(res_enter["pinned"])
+                    self.assertEqual(res_enter["openCalls"], [])
+                    self.assertGreaterEqual(res_enter["opSchedCalls"], 1)
+                    self.assertEqual(res_enter["drawerDisplay"], "none")
+                    self.assertEqual(res_enter["opFocus"], "WIDEBAND SCAN")
+                    self.assertNotEqual(res_enter["opState"], "TARGET LOCK")
+
+            self.assertEqual(contact_requests, [])
+            self.assertEqual(errors, [], f"Unexpected browser errors: {errors}")
         finally:
             ctx.close()
 

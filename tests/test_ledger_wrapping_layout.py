@@ -309,6 +309,37 @@ class TestLedgerWrappingLayoutBrowser(unittest.TestCase):
                                     f"Expected wrapped multi-line rows on 360x640 @ 100% in #{container_id}: {m}",
                                 )
 
+                            if container_id == "presLedger":
+                                pres_metrics = page.evaluate(
+                                    """() => {
+                                        var rows = Array.prototype.slice.call(document.querySelectorAll('#presLedger .ledger-pres'));
+                                        return rows.map(function(row) {
+                                            var main = row.querySelector('.ledger-main');
+                                            return {
+                                                key: row.getAttribute('data-k') || '',
+                                                role: row.getAttribute('role') || '',
+                                                tabindex: row.getAttribute('tabindex') || '',
+                                                text: main ? main.textContent.trim() : '',
+                                                title: main ? (main.getAttribute('title') || '') : '',
+                                                clientWidth: main ? main.clientWidth : 0,
+                                                scrollWidth: main ? main.scrollWidth : 0
+                                            };
+                                        });
+                                    }"""
+                                )
+                                self.assertEqual(len(pres_metrics), 3)
+                                for pm in pres_metrics:
+                                    self.assertTrue(pm["key"], f"Missing data-k on .ledger-pres at {width}x{height} @ {root_px}: {pm}")
+                                    self.assertEqual(pm["role"], "button")
+                                    self.assertEqual(pm["tabindex"], "0")
+                                    self.assertTrue(pm["title"], f"Missing title on .ledger-main at {width}x{height} @ {root_px}: {pm}")
+                                    self.assertEqual(pm["title"], pm["text"])
+                                    self.assertLessEqual(
+                                        pm["scrollWidth"],
+                                        pm["clientWidth"] + 0.5,
+                                        f".ledger-pres .ledger-main clipped at {width}x{height} @ {root_px}: {pm}",
+                                    )
+
                             if container_id == "vaultRows":
                                 verify_metrics = page.evaluate(
                                     """() => {
@@ -499,6 +530,112 @@ class TestLedgerWrappingLayoutBrowser(unittest.TestCase):
                             )
         finally:
             ctx.close()
+
+    def test_pres_ledger_tooltips_fallback_and_drawer_access(self):
+        from urllib.parse import parse_qs, urlparse
+
+        for width, height in ((360, 640), (1280, 800)):
+            ctx, page = self._open_seeded_deck(width, height)
+            try:
+                def _handle_contact(route):
+                    qs = parse_qs(urlparse(route.request.url).query)
+                    k = (qs.get("key") or [""])[0]
+                    route.fulfill(
+                        status=200,
+                        content_type="application/json",
+                        body=json.dumps({
+                            "key": k,
+                            "facts": {"ssid": k, "rssi": -54},
+                            "note": "",
+                            "watched": False,
+                            "hist": [],
+                        }),
+                    )
+
+                page.route("**/api/contact*", _handle_contact)
+                page.evaluate(
+                    """() => {
+                        window.INS = {
+                            contacts: {
+                                'w:aa:bb:cc:dd:ee:01': { n: 248, dwell_h: 12.5, last_ago: 18, label: 'CORP_GUEST_WIFI_NORTH_TOWER_5GHZ', labeled: true },
+                                'w:aa:bb:cc:dd:ee:02': { n: 104, dwell_h: 4.2, last_ago: 640, label: 'XFINITY_MESH_SECTOR_7_5G', labeled: false },
+                                'w:de:ad:be:ef:00:99': { n: 55, dwell_h: 1.5, last_ago: 90, label: '', labeled: false },
+                                'b:ca:fe:ba:be:11:22': { n: 37, dwell_h: 0.8, last_ago: 2100, labeled: true }
+                            }
+                        };
+                    }"""
+                )
+                for root_px in TEXT_SCALES:
+                    with self.subTest(viewport=f"{width}x{height}", scale=root_px):
+                        page.evaluate("(sz) => { document.documentElement.style.fontSize = sz; }", root_px)
+                        page.wait_for_timeout(80)
+                        self._switch_and_draw(page, "pres")
+
+                        rows_info = page.evaluate(
+                            """() => {
+                                var rows = Array.prototype.slice.call(document.querySelectorAll('#presLedger .ledger-pres'));
+                                return rows.map(function(row) {
+                                    var main = row.querySelector('.ledger-main');
+                                    return {
+                                        key: row.getAttribute('data-k') || '',
+                                        text: main ? main.textContent.trim() : '',
+                                        title: main ? (main.getAttribute('title') || '') : '',
+                                        clientWidth: main ? main.clientWidth : 0,
+                                        scrollWidth: main ? main.scrollWidth : 0
+                                    };
+                                });
+                            }"""
+                        )
+                        self.assertEqual(len(rows_info), 4)
+                        expected = [
+                            ("w:aa:bb:cc:dd:ee:01", "CORP_GUEST_WIFI_NORTH_TOWER_5GHZ"),
+                            ("w:aa:bb:cc:dd:ee:02", "XFINITY_MESH_SECTOR_7_5G"),
+                            ("w:de:ad:be:ef:00:99", "de:ad:be:ef:00"),
+                            ("b:ca:fe:ba:be:11:22", "ca:fe:ba:be:11"),
+                        ]
+                        for info, (exp_k, exp_lbl) in zip(rows_info, expected):
+                            self.assertEqual(info["key"], exp_k)
+                            self.assertEqual(info["text"], exp_lbl)
+                            self.assertEqual(info["title"], exp_lbl)
+                            self.assertLessEqual(
+                                info["scrollWidth"],
+                                info["clientWidth"] + 0.5,
+                                f"Clipped .ledger-main at {width}x{height} @ {root_px}: {info}",
+                            )
+
+                # Reset to 100% scale to verify click, Enter, and Space drawer activation
+                page.evaluate("() => { document.documentElement.style.fontSize = '16px'; }")
+                page.wait_for_timeout(60)
+                self._switch_and_draw(page, "pres")
+
+                # 1. Click opens drawer
+                page.locator("#presLedger .ledger-pres").nth(0).click()
+                page.wait_for_function("() => document.getElementById('drawer').style.display === 'block'", timeout=5000)
+                self.assertEqual(page.evaluate("() => window.DRAWK"), "w:aa:bb:cc:dd:ee:01")
+                page.evaluate("() => { if (typeof closeDrawer === 'function') closeDrawer(); else document.getElementById('drawer').style.display = 'none'; }")
+                page.wait_for_timeout(40)
+
+                # 2. Enter opens drawer
+                row1 = page.locator("#presLedger .ledger-pres").nth(1)
+                row1.focus()
+                page.keyboard.press("Enter")
+                page.wait_for_function("() => document.getElementById('drawer').style.display === 'block'", timeout=5000)
+                self.assertEqual(page.evaluate("() => window.DRAWK"), "w:aa:bb:cc:dd:ee:02")
+                page.evaluate("() => { if (typeof closeDrawer === 'function') closeDrawer(); else document.getElementById('drawer').style.display = 'none'; }")
+                page.wait_for_timeout(40)
+
+                # 3. Space opens drawer without scrolling #presLedger
+                row2 = page.locator("#presLedger .ledger-pres").nth(2)
+                row2.focus()
+                scroll_before = page.evaluate("() => document.getElementById('presLedger').scrollTop")
+                page.keyboard.press("Space")
+                page.wait_for_function("() => document.getElementById('drawer').style.display === 'block'", timeout=5000)
+                self.assertEqual(page.evaluate("() => window.DRAWK"), "w:de:ad:be:ef:00:99")
+                scroll_after = page.evaluate("() => document.getElementById('presLedger').scrollTop")
+                self.assertEqual(scroll_after, scroll_before)
+                page.evaluate("() => { if (typeof closeDrawer === 'function') closeDrawer(); else document.getElementById('drawer').style.display = 'none'; }")
+            finally:
+                ctx.close()
 
 
 if __name__ == "__main__":
