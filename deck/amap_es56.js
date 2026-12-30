@@ -444,13 +444,15 @@ const STYLE = `
 .amap #sheet{position:absolute;left:0;right:0;bottom:0;background:rgba(10,14,21,.98);
  border-top:1px solid ${P.line2};transform:translateY(100%);visibility:hidden;pointer-events:none;
  transition:transform .2s cubic-bezier(.2,.7,.2,1),visibility 0s linear .2s;
- padding:18px 20px 22px;z-index:9;max-height:96%;overflow-y:auto}
+ box-sizing:border-box;padding:18px 20px 22px;z-index:9;max-height:96%;overflow-y:auto}
 .amap #sheet.show{transform:translateY(0);visibility:visible;pointer-events:auto;
  transition:transform .2s cubic-bezier(.2,.7,.2,1),visibility 0s linear 0s}
-.amap #sheet .hd{display:flex;align-items:baseline;margin:0 -12px 12px 0;flex-wrap:wrap}
+.amap #sheet .hd{display:flex;align-items:baseline;margin:0 0 12px 0;flex-wrap:wrap;min-width:0;max-width:100%}
 .amap #sheet .hd>*{margin:0 12px 4px 0}
+.amap #sheet .hd>*,.amap #sheet .hd b,.amap #sheet .hd span{min-width:0;max-width:100%;box-sizing:border-box;overflow-wrap:break-word;word-wrap:break-word;word-break:break-word}
 .amap #sheet .hd b{font-size:0.9375rem;letter-spacing:.14em;text-transform:uppercase;font-weight:600}
 .amap #sheet .hd span{color:${P.dim};font-size:0.6875rem;letter-spacing:.08em;text-transform:uppercase}
+.amap #sheet .sheet-lamps{color:${P.faint};font-size:0.65625rem;margin-top:14px;letter-spacing:.06em;max-width:100%;box-sizing:border-box;overflow-wrap:break-word;word-wrap:break-word;word-break:break-word;line-height:1.4}
 .amap .bar{position:relative;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;box-sizing:border-box;padding:8px 14px;min-height:62px;height:auto;background:${P.panel2};border:1px solid #627394;border-color:var(--ui-border-default,#627394);border-radius:4px;
  overflow:hidden;cursor:pointer;touch-action:none}
 .amap .bar:hover{border-color:#8aa0c8;border-color:var(--ui-border-hover,#8aa0c8)}
@@ -3646,7 +3648,7 @@ class MapCore {
         <button data-act="on">All on</button><button data-act="off">All off</button>
         <button data-act="25">25%</button><button data-act="50">50%</button><button data-act="100">100%</button>
         <button data-act="close">Close</button></div>
-      <div style="color:${P.faint};font-size:0.65625rem;margin-top:14px;letter-spacing:.06em">
+      <div class="sheet-lamps">
         ${ls.map((l) => escHtml(this.nameFor(l.e))).join(" \xB7 ") || "no lamps placed here yet"}</div>`;
     s.setAttribute("aria-hidden", "false");
     s.classList.add("show");
