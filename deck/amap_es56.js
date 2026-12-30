@@ -422,7 +422,8 @@ const STYLE = `
 .amap aside h2{font-size:0.625rem;letter-spacing:.16em;text-transform:uppercase;color:${P.faint};
  margin:0;padding:14px 14px 6px}
 .amap #tray{overflow-y:auto;flex:1 9999 auto;min-height:120px;touch-action:pan-y}
-.amap .tray-tools{display:flex;flex-wrap:wrap;align-items:center;padding:10px 14px;border-bottom:1px solid #0E141D}
+.amap.edit #tray{min-height:270px}
+.amap .tray-tools{display:flex;flex-wrap:wrap;align-items:center;padding:6px 14px;border-bottom:1px solid #0E141D}
 .amap .tray-tools>button{margin:3px 6px 3px 0}
 .amap .item{position:relative;display:flex;align-items:center;padding:8px 14px;min-height:52px;height:auto;cursor:pointer;
  border-bottom:1px solid #0E141D;transition:background .12s}
@@ -531,7 +532,7 @@ const STYLE = `
  .amap #stage{min-height:260px}
  .amap.edit main{flex-direction:column}
  .amap.edit #stage{flex:1 0 260px;min-height:260px}
- .amap.edit aside{display:flex;width:100%;max-width:100%;flex:0 1 auto;max-height:55vh;border-left:0;border-top:1px solid ${P.line};min-height:0}
+ .amap.edit aside{display:flex;width:100%;max-width:100%;flex:0 1 auto;max-height:80vh;border-left:0;border-top:1px solid ${P.line};min-height:0}
  .amap #toast{position:fixed;top:auto;bottom:16px;max-width:calc(100% - 24px);max-height:calc(100vh - 32px);transform:translateX(-50%) translateY(6px)}
 }
 `;
