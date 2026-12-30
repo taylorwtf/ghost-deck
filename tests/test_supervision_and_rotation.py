@@ -6,6 +6,7 @@ import os
 import shutil
 import sys
 import tempfile
+import threading
 import unittest
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -107,6 +108,26 @@ class TestSupervisionAndRotation(unittest.TestCase):
         rows = self._assert_valid_jsonl(log_path)
         self._assert_valid_jsonl(log_path + ".1")
         self.assertEqual(rows[-1]["seq"], 24)
+
+    def test_rotating_jsonl_writer_file_lock_serializes_concurrent_writers(self):
+        log_path = os.path.join(self.tmpdir, "locked.jsonl")
+
+        def write_rows(start):
+            writer = RotatingJsonlWriter(
+                log_path, max_bytes=1024 * 1024, backup_count=0,
+                keep_open=False, file_lock=True, lock_timeout=2,
+            )
+            for seq in range(start, start + 10):
+                writer.write_record({"seq": seq})
+
+        threads = [threading.Thread(target=write_rows, args=(start,)) for start in (0, 10)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        rows = self._assert_valid_jsonl(log_path)
+        self.assertEqual(len(rows), 20)
+        self.assertEqual({row["seq"] for row in rows}, set(range(20)))
 
 
 if __name__ == "__main__":

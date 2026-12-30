@@ -136,7 +136,9 @@ class TestHudScopeHoverAndKeyboardStatic(unittest.TestCase):
         self.assertIn("hudIsPlottableContact(", self.has_contact_body)
         self.assertIn("hudIsPlottableContact", self.hud_body)
         self.assertIn("isValidSig", self.plottable_body)
-        self.assertIn('c.type==="LTE CELL"', self.plottable_body)
+        self.assertIn("isFinite(c.mhz)", self.plottable_body)
+        self.assertIn("c.mhz<=0", self.plottable_body)
+        self.assertNotIn('c.type==="LTE CELL"', self.plottable_body)
 
 
 @unittest.skipIf(sync_playwright is None, "playwright is not installed")
