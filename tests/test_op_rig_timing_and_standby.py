@@ -912,7 +912,9 @@ class TestOpRigBrowser(unittest.TestCase):
                 "() => document.getElementById('opState').textContent === 'PAUSED'",
                 timeout=3000,
             )
-            page.wait_for_timeout(80)
+            # #opState switches to PAUSED once alertPulse <= 0.15, which still needs
+            # up to 0.15 / 0.9 ~= 167ms (+ frame jitter) to finish decaying to 0.
+            page.wait_for_timeout(250)
             page.evaluate("() => window.__resetOpRigCounters()")
             page.wait_for_timeout(250)
             self.assertEqual(

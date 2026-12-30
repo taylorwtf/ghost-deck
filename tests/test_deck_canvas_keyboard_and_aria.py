@@ -1,0 +1,686 @@
+"""Regression tests for deck canvas keyboard cursor navigation and ARIA metadata."""
+
+import functools
+import json
+import os
+import re
+import shutil
+import subprocess
+import threading
+import unittest
+from http.server import ThreadingHTTPServer
+
+try:
+    from playwright.sync_api import sync_playwright
+except ImportError:  # pragma: no cover
+    sync_playwright = None
+
+from tests.test_hud_scope_callout_stacking import _extract_function_body, _run_node
+from tests.test_responsive_boot_and_field import (
+    DECK_DIR,
+    INDEX_HTML,
+    _QuietHandler,
+    _install_api_stubs,
+)
+
+
+def _read_index_html():
+    with open(INDEX_HTML, "r", encoding="utf-8") as fh:
+        return fh.read()
+
+
+class TestDeckCanvasKeyboardAndAriaStatic(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.html = _read_index_html()
+        cls.funcs = {}
+        for sig in (
+            "function setCanvasFallback(el,txt)",
+            "function announceCanvasStatus(msg)",
+            "function deckIsOverlayOpen()",
+            "function fieldIsWatched(ke)",
+            "function fieldVisibleEmitters()",
+            "function fieldEvtId(ep,idx)",
+            "function fieldVisibleEvents()",
+            "function fieldActiveTarget()",
+            "function fieldLoop(ts)",
+            "function graphOrderedNodes()",
+            "function drawGraph()",
+        ):
+            cls.funcs[sig] = _extract_function_body(cls.html, sig)
+
+        f_start = cls.html.index('(function(){\n var fc=$("field");')
+        f_end = cls.html.index("/* WTF OS 1.0 Next-Gen", f_start)
+        cls.field_kb_block = cls.html[f_start:f_end]
+
+        g_start = cls.html.index('(function(){\n var gc=$("graphC");')
+        g_end = cls.html.index("// ================= W5 SCENES", g_start)
+        cls.graph_kb_block = cls.html[g_start:g_end]
+
+    def test_strict_chrome56_es5_compliance(self):
+        forbidden = [
+            (r"\blet\s+", "ES6 let"),
+            (r"\bconst\s+", "ES6 const"),
+            (r"=>", "ES6 arrow function"),
+            (r"`", "ES6 template literal"),
+            (r"\bclass\s+", "ES6 class"),
+            (r"\basync\s+", "ES2017 async"),
+            (r"\bawait\s+", "ES2017 await"),
+            (r"\?\.", "ES2020 optional chaining"),
+            (r"\?\?", "ES2020 nullish coalescing"),
+            (r"\.\.\.", "ES6 spread/rest"),
+        ]
+        sources = list(self.funcs.items()) + [
+            ("#field keyboard block", self.field_kb_block),
+            ("#graphC keyboard block", self.graph_kb_block),
+        ]
+        for name, src in sources:
+            for pat, desc in forbidden:
+                self.assertIsNone(
+                    re.search(pat, src),
+                    f"Found non-ES5 syntax ({desc}) in {name}",
+                )
+
+        combined_src = (
+            "\n".join(sig + body for sig, body in self.funcs.items())
+            + "\n"
+            + self.field_kb_block
+            + "\n"
+            + self.graph_kb_block
+        )
+        res = _run_node(
+            "new Function("
+            + json.dumps(combined_src)
+            + "); console.log(JSON.stringify({ok: true}));"
+        )
+        self.assertTrue(res["ok"])
+
+        acorn_bin = shutil.which("acorn") or "/opt/npm-tools/node_modules/.bin/acorn"
+        if os.path.exists(acorn_bin):
+            proc = subprocess.run(
+                [acorn_bin, "--ecma5", "--silent"],
+                input=combined_src,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(
+                proc.returncode,
+                0,
+                f"acorn --ecma5 failed:\n{proc.stderr}",
+            )
+
+    def test_focus_css_chrome56_rules(self):
+        self.assertIn("#field:focus", self.html)
+        self.assertIn("#graphC:focus", self.html)
+        self.assertNotIn("#field:focus-visible", self.html)
+        self.assertNotIn("#graphC:focus-visible", self.html)
+
+    def test_all_14_canvases_have_valid_aria_metadata(self):
+        canvases = re.findall(
+            r"<canvas\b([^>]*)>(.*?)</canvas>", self.html, flags=re.DOTALL
+        )
+        self.assertEqual(len(canvases), 14, f"Expected 14 canvases, found {len(canvases)}")
+
+        decorative_ids = {"bootCanvas", "opCanvas"}
+        interactive_ids = {"hudScopeC", "field", "graphC", "wf", "heat"}
+        telemetry_ids = {"tlc", "spk", "heatC", "phyBig", "lteC", "sigC", "dwC"}
+
+        seen_ids = set()
+        for attrs, inner in canvases:
+            m_id = re.search(r'\bid="([^"]+)"', attrs)
+            self.assertIsNotNone(m_id, f"Canvas missing id: {attrs}")
+            cid = m_id.group(1)
+            seen_ids.add(cid)
+
+            if cid in decorative_ids:
+                self.assertIn('aria-hidden="true"', attrs, f"{cid} must be aria-hidden")
+            elif cid in interactive_ids:
+                self.assertIn('tabindex="0"', attrs, f"{cid} missing tabindex=0")
+                self.assertIn('role="application"', attrs, f"{cid} missing role=application")
+                m_lbl = re.search(r'\baria-label="([^"]+)"', attrs)
+                self.assertIsNotNone(m_lbl, f"{cid} missing aria-label")
+                self.assertTrue(m_lbl.group(1).strip(), f"{cid} has empty aria-label")
+                self.assertTrue(inner.strip(), f"{cid} missing fallback text")
+            elif cid in telemetry_ids:
+                self.assertIn('role="img"', attrs, f"{cid} missing role=img")
+                m_lbl = re.search(r'\baria-label="([^"]+)"', attrs)
+                self.assertIsNotNone(m_lbl, f"{cid} missing aria-label")
+                self.assertTrue(m_lbl.group(1).strip(), f"{cid} has empty aria-label")
+                self.assertTrue(inner.strip(), f"{cid} missing fallback text")
+            else:
+                self.fail(f"Unexpected canvas id: {cid}")
+
+        self.assertEqual(seen_ids, decorative_ids | interactive_ids | telemetry_ids)
+        self.assertRegex(
+            self.html,
+            r'<div\s+id="canvasLive"[^>]*aria-live="polite"[^>]*>',
+        )
+
+
+@unittest.skipIf(sync_playwright is None, "playwright is not installed")
+class TestDeckCanvasKeyboardAndAriaBrowser(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        handler = functools.partial(_QuietHandler, directory=DECK_DIR)
+        cls.httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        cls.port = cls.httpd.server_address[1]
+        cls.base_url = f"http://127.0.0.1:{cls.port}/index.html"
+        cls.thread = threading.Thread(target=cls.httpd.serve_forever, daemon=True)
+        cls.thread.start()
+
+        cls.pw = sync_playwright().start()
+        cls.browser = cls.pw.chromium.launch(
+            args=["--no-sandbox", "--disable-dev-shm-usage"]
+        )
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.browser.close()
+        cls.pw.stop()
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+
+    def _open_page(self, viewport=None):
+        ctx = self.browser.new_context(
+            viewport=viewport or {"width": 1280, "height": 800}
+        )
+        page = ctx.new_page()
+        errors = []
+        page.on("pageerror", lambda err: errors.append(str(err)))
+        page.on(
+            "console",
+            lambda msg: errors.append(msg.text)
+            if msg.type == "error" and "/ws" not in msg.text
+            else None,
+        )
+        _install_api_stubs(page)
+        page.goto(f"{self.base_url}?boot=0", wait_until="domcontentloaded")
+        page.wait_for_timeout(350)
+        return ctx, page, errors
+
+    def _tab_until_focused(self, page, target_id, max_tabs=80):
+        for _ in range(max_tabs):
+            page.keyboard.press("Tab")
+            active = page.evaluate(
+                "() => document.activeElement ? document.activeElement.id : null"
+            )
+            if active == target_id:
+                return True
+        return False
+
+    def test_tab_traversal_and_focus_outline_for_field_and_graph(self):
+        ctx, page, errors = self._open_page()
+        try:
+            page.evaluate('() => { window.setView("field"); document.body.focus(); }')
+            page.wait_for_timeout(150)
+            self.assertTrue(
+                self._tab_until_focused(page, "field"),
+                "Tab traversal did not reach #field on #v-field",
+            )
+            field_style = page.evaluate(
+                """() => {
+                    var el = document.getElementById("field");
+                    var cs = window.getComputedStyle(el);
+                    return {
+                        outlineStyle: cs.outlineStyle,
+                        outlineWidth: cs.outlineWidth,
+                        outlineColor: cs.outlineColor,
+                        outlineOffset: cs.outlineOffset
+                    };
+                }"""
+            )
+            self.assertEqual(field_style["outlineStyle"], "solid")
+            self.assertEqual(field_style["outlineWidth"], "2px")
+            self.assertEqual(field_style["outlineColor"], "rgb(45, 204, 211)")
+            self.assertEqual(field_style["outlineOffset"], "-2px")
+
+            page.evaluate('() => { window.setView("graph"); document.body.focus(); }')
+            page.wait_for_timeout(150)
+            self.assertTrue(
+                self._tab_until_focused(page, "graphC"),
+                "Tab traversal did not reach #graphC on #v-graph",
+            )
+            graph_style = page.evaluate(
+                """() => {
+                    var el = document.getElementById("graphC");
+                    var cs = window.getComputedStyle(el);
+                    return {
+                        outlineStyle: cs.outlineStyle,
+                        outlineWidth: cs.outlineWidth,
+                        outlineColor: cs.outlineColor,
+                        outlineOffset: cs.outlineOffset
+                    };
+                }"""
+            )
+            self.assertEqual(graph_style["outlineStyle"], "solid")
+            self.assertEqual(graph_style["outlineWidth"], "2px")
+            self.assertEqual(graph_style["outlineColor"], "rgb(45, 204, 211)")
+            self.assertEqual(graph_style["outlineOffset"], "-2px")
+            self.assertEqual(errors, [], f"Unexpected browser errors: {errors}")
+        finally:
+            ctx.close()
+
+    def test_field_keyboard_emitter_and_event_navigation(self):
+        ctx, page, errors = self._open_page()
+        try:
+            setup = page.evaluate(
+                """() => {
+                    var nowSec = Math.floor(Date.now() / 1000);
+                    window.FNEXT = Date.now();
+                    window.FL = { wifi: 1, lte: 1, evt: 1, watch: 1 };
+                    window.TM.on = false;
+                    window.TM.play = false;
+                    window.WATCH = { "w:aa:00:00:00:00:02": 1 };
+                    var rowFull = new Array(121).join("M");
+                    var rowEarlyOnly = new Array(61).join("M") + new Array(61).join(" ");
+                    var rowLateOnly = new Array(101).join(" ") + new Array(21).join("M");
+                    window.F = {
+                        mins: 120,
+                        t1: nowSec,
+                        watch: ["w:aa:00:00:00:00:02"],
+                        keys: [
+                            { k: "w:aa:00:00:00:00:03", ck: "w:aa:00:00:00:00:03", label: "HIGH-5G", mhz: 5745, kind: "wifi", row: rowLateOnly },
+                            { k: "L:210:1950", ck: "c:210", label: "LTE-CELL-210", mhz: 880, kind: "lte", row: rowEarlyOnly },
+                            { k: "w:aa:00:00:00:00:02", ck: "w:aa:00:00:00:00:02", label: "CORP-EDGE-24", mhz: 2437, kind: "wifi", row: rowFull }
+                        ],
+                        evts: [
+                            { t: nowSec - 180, mhz: 2437, rule: "EVIL_TWIN", k: "w:aa:00:00:00:00:02", detail: "BSSID spoof", layer: "wifi" },
+                            { t: nowSec - 600, mhz: 880, rule: "CELL_RECONFIG", k: "", detail: "TAC shift", layer: "lte" }
+                        ]
+                    };
+                    window.setView("field");
+                    window.syncFieldSize();
+                    window.buildField();
+                    window.fieldLoop();
+                    var fimgBefore = Array.prototype.slice.call(
+                        window.FIMG.getContext("2d").getImageData(0, 0, 16, 16).data
+                    );
+                    document.getElementById("field").focus();
+                    return {
+                        origOrder: window.F.keys.map(function(x) { return x.k; }),
+                        fimgBefore: fimgBefore,
+                        fallback: document.getElementById("field").textContent
+                    };
+                }"""
+            )
+            self.assertIn("3 visible emitters", setup["fallback"])
+            self.assertIn("2 events", setup["fallback"])
+
+            # ArrowRight cycles visible emitters in ascending mhz order: 880 -> 2437 -> 5745 -> 880
+            expected_order = [
+                ("L:210:1950", "LTE-CELL-210", "880 MHz"),
+                ("w:aa:00:00:00:00:02", "CORP-EDGE-24", "2437 MHz"),
+                ("w:aa:00:00:00:00:03", "HIGH-5G", "5745 MHz"),
+                ("L:210:1950", "LTE-CELL-210", "880 MHz"),
+            ]
+            for exp_k, exp_lbl, exp_mhz in expected_order:
+                page.keyboard.press("ArrowRight")
+                st = page.evaluate(
+                    """() => ({
+                        sel: window.F_KB_SEL,
+                        live: document.getElementById("canvasLive").textContent,
+                        keysOrder: window.F.keys.map(function(x) { return x.k; })
+                    })"""
+                )
+                self.assertEqual(st["sel"]["mode"], "emitter")
+                self.assertEqual(st["sel"]["id"], exp_k)
+                self.assertIn(exp_lbl, st["live"])
+                self.assertIn(exp_mhz, st["live"])
+                self.assertEqual(st["keysOrder"], setup["origOrder"])
+
+            # ArrowLeft wraps backward to 5745, then steps to 2437 (watched)
+            page.keyboard.press("ArrowLeft")
+            self.assertEqual(page.evaluate("() => window.F_KB_SEL.id"), "w:aa:00:00:00:00:03")
+            page.keyboard.press("ArrowLeft")
+            st_watched = page.evaluate(
+                """() => {
+                    var fimgAfter = Array.prototype.slice.call(
+                        window.FIMG.getContext("2d").getImageData(0, 0, 16, 16).data
+                    );
+                    return {
+                        id: window.F_KB_SEL.id,
+                        live: document.getElementById("canvasLive").textContent,
+                        fimgAfter: fimgAfter
+                    };
+                }"""
+            )
+            self.assertEqual(st_watched["id"], "w:aa:00:00:00:00:02")
+            self.assertIn("watched", st_watched["live"])
+            self.assertEqual(st_watched["fimgAfter"], setup["fimgBefore"])
+
+            # Enter opens #drawer for CORP-EDGE-24 and Escape closes #drawer + restores focus to #field
+            page.keyboard.press("Enter")
+            page.wait_for_timeout(150)
+            dw = page.evaluate(
+                """() => ({
+                    display: window.getComputedStyle(document.getElementById("drawer")).display,
+                    drawk: window.DRAWK,
+                    activeId: document.activeElement ? document.activeElement.id : null
+                })"""
+            )
+            self.assertNotEqual(dw["display"], "none")
+            self.assertEqual(dw["drawk"], "w:aa:00:00:00:00:02")
+            self.assertEqual(dw["activeId"], "drawer")
+
+            page.keyboard.press("Escape")
+            after_esc = page.evaluate(
+                """() => ({
+                    drawerDisplay: window.getComputedStyle(document.getElementById("drawer")).display,
+                    activeId: document.activeElement ? document.activeElement.id : null
+                })"""
+            )
+            self.assertEqual(after_esc["drawerDisplay"], "none")
+            self.assertEqual(after_esc["activeId"], "field")
+
+            # Honor FL.wifi, FL.lte, and TM.on filters
+            filtered = page.evaluate(
+                """() => {
+                    window.FL.wifi = 0;
+                    var lteOnly = window.fieldVisibleEmitters().map(function(e) { return e.k; });
+                    window.FL.wifi = 1;
+                    window.FL.lte = 0;
+                    var wifiOnly = window.fieldVisibleEmitters().map(function(e) { return e.k; });
+                    window.FL.lte = 1;
+                    // TM cutoff at 70 minutes ago -> only rowFull and rowEarlyOnly have samples <= tmMaxMi (50)
+                    window.TM.on = true;
+                    window.TM.t = window.F.t1 - 70 * 60;
+                    var tmFiltered = window.fieldVisibleEmitters().map(function(e) { return e.k; });
+                    window.TM.on = false;
+                    return { lteOnly: lteOnly, wifiOnly: wifiOnly, tmFiltered: tmFiltered };
+                }"""
+            )
+            self.assertEqual(filtered["lteOnly"], ["L:210:1950"])
+            self.assertEqual(filtered["wifiOnly"], ["w:aa:00:00:00:00:02", "w:aa:00:00:00:00:03"])
+            self.assertEqual(filtered["tmFiltered"], ["L:210:1950", "w:aa:00:00:00:00:02"])
+
+            # ArrowDown / ArrowUp steps visible F_EVT_PTS when FL.evt is enabled
+            page.keyboard.press("ArrowDown")
+            ev1 = page.evaluate(
+                """() => ({
+                    sel: window.F_KB_SEL,
+                    live: document.getElementById("canvasLive").textContent
+                })"""
+            )
+            self.assertEqual(ev1["sel"]["mode"], "event")
+            self.assertIn("EVIL_TWIN", ev1["live"])
+
+            # Second event has empty k -> Enter shows event toast without opening drawer
+            page.keyboard.press("ArrowDown")
+            ev2 = page.evaluate(
+                """() => ({
+                    sel: window.F_KB_SEL,
+                    live: document.getElementById("canvasLive").textContent
+                })"""
+            )
+            self.assertEqual(ev2["sel"]["mode"], "event")
+            self.assertIn("CELL_RECONFIG", ev2["live"])
+
+            page.keyboard.press("Enter")
+            toast_txt = page.evaluate('() => document.getElementById("toast").textContent')
+            self.assertIn("CELL_RECONFIG", toast_txt)
+            self.assertEqual(
+                page.evaluate('() => window.getComputedStyle(document.getElementById("drawer")).display'),
+                "none",
+            )
+
+            # ArrowUp returns to EVIL_TWIN (with k) -> Enter opens #drawer
+            page.keyboard.press("ArrowUp")
+            page.keyboard.press("Enter")
+            page.wait_for_timeout(150)
+            self.assertEqual(page.evaluate("() => window.DRAWK"), "w:aa:00:00:00:00:02")
+            page.keyboard.press("Escape")
+
+            # Escape with no overlay open clears selection and stops propagation
+            page.evaluate(
+                """() => {
+                    window._testDocEsc = 0;
+                    window._testDocEscFn = function(ev) { if (ev.key === "Escape") window._testDocEsc++; };
+                    document.addEventListener("keydown", window._testDocEscFn);
+                    document.getElementById("field").focus();
+                }"""
+            )
+            page.keyboard.press("ArrowRight")
+            self.assertIsNotNone(page.evaluate("() => window.F_KB_SEL"))
+            page.keyboard.press("Escape")
+            esc_res = page.evaluate(
+                """() => {
+                    document.removeEventListener("keydown", window._testDocEscFn);
+                    return { sel: window.F_KB_SEL, docEsc: window._testDocEsc };
+                }"""
+            )
+            self.assertIsNone(esc_res["sel"])
+            self.assertEqual(esc_res["docEsc"], 0)
+
+            # Blur clears selection
+            page.keyboard.press("ArrowRight")
+            self.assertIsNotNone(page.evaluate("() => window.F_KB_SEL"))
+            page.evaluate('() => document.getElementById("field").blur()')
+            self.assertIsNone(page.evaluate("() => window.F_KB_SEL"))
+
+            self.assertEqual(errors, [], f"Unexpected browser errors: {errors}")
+        finally:
+            ctx.close()
+
+    def test_graph_keyboard_navigation_focus_ring_and_drawer_restore(self):
+        ctx, page, errors = self._open_page()
+        try:
+            setup = page.evaluate(
+                """() => {
+                    var nowSec = Math.floor(Date.now() / 1000);
+                    window.HISTS_MINS = 1440;
+                    if (window._LAST_FETCH) window._LAST_FETCH.fm = Date.now();
+                    window.WATCH = { "w:bb:00:00:00:00:02": 1 };
+                    window.INS = {
+                        contacts: {
+                            "w:bb:00:00:00:00:01": { label: "ALPHA-AP" },
+                            "w:bb:00:00:00:00:02": { label: "BRAVO-WATCH" },
+                            "w:bb:00:00:00:00:03": { label: "CHARLIE-AP" }
+                        }
+                    };
+                    var pts = [];
+                    for (var i = 0; i < 8; i++) pts.push([nowSec - i * 300, -55]);
+                    window.HISTS = {
+                        "w:bb:00:00:00:00:01": pts,
+                        "w:bb:00:00:00:00:02": pts,
+                        "w:bb:00:00:00:00:03": pts
+                    };
+                    window.setView("graph");
+                    window.loadGraph();
+                    var origOrder = window.GN.nodes.map(function(n) { return n.k; });
+                    var xOrder = window.graphOrderedNodes().map(function(n) { return n.k; });
+                    document.getElementById("graphC").focus();
+                    return {
+                        origOrder: origOrder,
+                        xOrder: xOrder,
+                        fallback: document.getElementById("graphC").textContent
+                    };
+                }"""
+            )
+            self.assertEqual(len(setup["xOrder"]), 3)
+            self.assertIn("3 contact nodes", setup["fallback"])
+
+            # ArrowRight steps GN.nodes in ascending x order without mutating GN.nodes
+            for exp_k in setup["xOrder"] + [setup["xOrder"][0]]:
+                page.keyboard.press("ArrowRight")
+                st = page.evaluate(
+                    """() => ({
+                        kbKey: window.GRAPH_KB_KEY,
+                        live: document.getElementById("canvasLive").textContent,
+                        gnOrder: window.GN.nodes.map(function(n) { return n.k; })
+                    })"""
+                )
+                self.assertEqual(st["kbKey"], exp_k)
+                self.assertIn("Relationship Graph node:", st["live"])
+                self.assertEqual(st["gnOrder"], setup["origOrder"])
+
+            # Verify cyan focus ring is drawn in drawGraph when GRAPH_KB_KEY is active
+            ring_count = page.evaluate(
+                """() => {
+                    var gc = document.getElementById("graphC");
+                    var gctx = gc.getContext("2d");
+                    var origArc = gctx.arc, origStroke = gctx.stroke, origBegin = gctx.beginPath;
+                    var path = [], cyanRings = 0;
+                    gctx.beginPath = function() { path = []; return origBegin.apply(this, arguments); };
+                    gctx.arc = function(x, y, r) { path.push(["arc", r]); return origArc.apply(this, arguments); };
+                    gctx.stroke = function() {
+                        if (path.length === 1 && path[0][0] === "arc" && String(this.strokeStyle).toLowerCase() === "#2dccd3" && this.lineWidth >= 2) {
+                            cyanRings++;
+                        }
+                        return origStroke.apply(this, arguments);
+                    };
+                    try { window.drawGraph(); } finally {
+                        gctx.arc = origArc; gctx.stroke = origStroke; gctx.beginPath = origBegin;
+                    }
+                    return cyanRings;
+                }"""
+            )
+            self.assertEqual(ring_count, 1)
+
+            # ArrowLeft wraps backward to last node
+            page.keyboard.press("ArrowLeft")
+            self.assertEqual(page.evaluate("() => window.GRAPH_KB_KEY"), setup["xOrder"][-1])
+
+            # Enter opens #drawer for active node; Escape closes #drawer and restores focus to #graphC
+            page.keyboard.press("Enter")
+            page.wait_for_timeout(150)
+            dw = page.evaluate(
+                """() => ({
+                    display: window.getComputedStyle(document.getElementById("drawer")).display,
+                    drawk: window.DRAWK,
+                    activeId: document.activeElement ? document.activeElement.id : null
+                })"""
+            )
+            self.assertNotEqual(dw["display"], "none")
+            self.assertEqual(dw["drawk"], setup["xOrder"][-1])
+            self.assertEqual(dw["activeId"], "drawer")
+
+            page.keyboard.press("Escape")
+            after_esc = page.evaluate(
+                """() => ({
+                    drawerDisplay: window.getComputedStyle(document.getElementById("drawer")).display,
+                    activeId: document.activeElement ? document.activeElement.id : null
+                })"""
+            )
+            self.assertEqual(after_esc["drawerDisplay"], "none")
+            self.assertEqual(after_esc["activeId"], "graphC")
+
+            # Escape with no overlay clears selection and stops propagation
+            page.evaluate(
+                """() => {
+                    window._testGraphEsc = 0;
+                    window._testGraphEscFn = function(ev) { if (ev.key === "Escape") window._testGraphEsc++; };
+                    document.addEventListener("keydown", window._testGraphEscFn);
+                    document.getElementById("graphC").focus();
+                }"""
+            )
+            page.keyboard.press("ArrowRight")
+            self.assertIsNotNone(page.evaluate("() => window.GRAPH_KB_KEY"))
+            page.keyboard.press("Escape")
+            esc_res = page.evaluate(
+                """() => {
+                    document.removeEventListener("keydown", window._testGraphEscFn);
+                    return { kbKey: window.GRAPH_KB_KEY, docEsc: window._testGraphEsc };
+                }"""
+            )
+            self.assertIsNone(esc_res["kbKey"])
+            self.assertEqual(esc_res["docEsc"], 0)
+
+            # Blur clears selection
+            page.keyboard.press("ArrowRight")
+            self.assertIsNotNone(page.evaluate("() => window.GRAPH_KB_KEY"))
+            page.evaluate('() => document.getElementById("graphC").blur()')
+            self.assertIsNone(page.evaluate("() => window.GRAPH_KB_KEY"))
+
+            self.assertEqual(errors, [], f"Unexpected browser errors: {errors}")
+        finally:
+            ctx.close()
+
+    def test_telemetry_canvases_live_measured_and_standby_fallback_text(self):
+        ctx, page, errors = self._open_page()
+        try:
+            res = page.evaluate(
+                """() => {
+                    var nowSec = Math.floor(Date.now() / 1000);
+                    // Idle / standby checks
+                    window.M = { ts: nowSec, state: {}, watchdog: { alerts: [] }, wifi: [], cells: [], phy: { vals: [] } };
+                    window.HISTS = {};
+                    window.HIST = { phy: [] };
+                    window.DW = { key: "w:empty", facts: { ssid: "IDLE" }, hist: [] };
+                    window.render();
+                    window.spark();
+                    window.timeline([], []);
+                    window.renderLte();
+                    window.paintHeat({ chans: [], grid: {}, ts: nowSec, t0: nowSec - 21600, bucket: 300 });
+                    window.paintLTETruth({ cells: [], sim: "ABSENT" });
+                    window.drawFx2();
+                    window.drawSigLab(true);
+                    window.drawDW();
+                    var standby = {
+                        hudScopeC: document.getElementById("hudScopeC").textContent,
+                        tlc: document.getElementById("tlc").textContent,
+                        spk: document.getElementById("spk").textContent,
+                        heatC: document.getElementById("heatC").textContent,
+                        phyBig: document.getElementById("phyBig").textContent,
+                        lteC: document.getElementById("lteC").textContent,
+                        wf: document.getElementById("wf").textContent,
+                        heat: document.getElementById("heat").textContent,
+                        sigC: document.getElementById("sigC").textContent,
+                        dwC: document.getElementById("dwC").textContent
+                    };
+
+                    // Live measured payload checks
+                    window.M = {
+                        ts: nowSec,
+                        state: {},
+                        watchdog: { alerts: [{ ts: new Date(nowSec * 1000).toISOString(), rule: "NEW_BSSID", sev: "INFO" }] },
+                        wifi: [{ bssid: "aa:bb:cc:dd:ee:11", ssid: "LIVE-AP", mhz: 2437, chan: 6, rssi: -48, first: nowSec - 60, last: nowSec }],
+                        cells: [],
+                        phy: { vals: [-72, -70, -68] }
+                    };
+                    window.HISTS = { "w:aa:bb:cc:dd:ee:11": [[nowSec - 120, -52], [nowSec - 60, -48], [nowSec, -46]] };
+                    window.DW = { key: "w:aa:bb:cc:dd:ee:11", facts: { ssid: "LIVE-AP" }, hist: [[nowSec - 120, -52], [nowSec, -46]] };
+                    window.render();
+                    window.spark();
+                    window.timeline(window.normContacts(), window.M.watchdog.alerts);
+                    window.renderLte();
+                    window.paintHeat({ chans: [1, 6], grid: { "1": [2, 3], "6": [5, 1] }, ts: nowSec, t0: nowSec - 21600, bucket: 300 });
+                    window.paintLTETruth({ cells: [{ pci: 120, earfcn: 1950, first: nowSec - 300, last: nowSec }], sim: "ABSENT", hours: 24, bucket_count: 144 });
+                    window.drawFx2();
+                    window.drawSigLab(true);
+                    window.drawDW();
+                    var live = {
+                        hudScopeC: document.getElementById("hudScopeC").textContent,
+                        tlc: document.getElementById("tlc").textContent,
+                        spk: document.getElementById("spk").textContent,
+                        heatC: document.getElementById("heatC").textContent,
+                        phyBig: document.getElementById("phyBig").textContent,
+                        lteC: document.getElementById("lteC").textContent,
+                        wf: document.getElementById("wf").textContent,
+                        heat: document.getElementById("heat").textContent,
+                        sigC: document.getElementById("sigC").textContent,
+                        dwC: document.getElementById("dwC").textContent
+                    };
+                    return { standby: standby, live: live };
+                }"""
+            )
+            for cid, txt in res["standby"].items():
+                self.assertIn("STANDBY", txt, f"{cid} should contain STANDBY when idle, got {txt!r}")
+
+            self.assertIn("1 active carriers", res["live"]["hudScopeC"])
+            self.assertIn("1 alerts", res["live"]["tlc"])
+            self.assertIn("-68 dBm", res["live"]["spk"])
+            self.assertIn("2 CH", res["live"]["heatC"])
+            self.assertIn("-72 to -68 dBm", res["live"]["phyBig"])
+            self.assertIn("1 CARRIER", res["live"]["lteC"])
+            self.assertIn("1 Wi-Fi BSS rows", res["live"]["wf"])
+            self.assertIn("3 detections", res["live"]["heat"])
+            self.assertIn("3 samples", res["live"]["sigC"])
+            self.assertIn("LIVE-AP", res["live"]["dwC"])
+            self.assertEqual(errors, [], f"Unexpected browser errors: {errors}")
+        finally:
+            ctx.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

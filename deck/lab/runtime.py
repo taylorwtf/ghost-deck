@@ -731,6 +731,87 @@ def read_regular_file_bytes(
             pass
 
 
+def read_bounded_regular_file(
+    path: Union[str, os.PathLike[str]],
+    *,
+    max_bytes: int,
+) -> Tuple[Optional[bytes], Optional[str]]:
+    """Read a regular file without following symlinks or blocking on special files.
+
+    Checks ``os.lstat`` before opening, opens with ``O_RDONLY | O_NOFOLLOW | O_NONBLOCK``,
+    verifies ``stat.S_ISREG`` on ``os.fstat(fd)``, and enforces ``max_bytes`` via both an
+    early ``st_size`` check and a bounded ``os.read`` loop (so procfs files with
+    ``st_size == 0`` are still size-capped).
+
+    Returns ``(data, error_token)`` where ``error_token`` uses structured prefixes:
+    ``MISSING_FILE:``, ``UNSAFE_SYMLINK:``, ``NOT_REGULAR_FILE:``,
+    ``OPEN_ERROR:<errno>:``, ``READ_ERROR:<errno>:``, or ``FILE_TOO_LARGE:``.
+    """
+    if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes < 0:
+        raise ValueError(f"max_bytes must be a non-negative integer, got {max_bytes!r}")
+
+    p_str = os.fspath(path)
+    try:
+        pre_st = os.lstat(p_str)
+    except FileNotFoundError:
+        return None, f"MISSING_FILE:{p_str}"
+    except OSError as exc:
+        if exc.errno == errno.ENOENT:
+            return None, f"MISSING_FILE:{p_str}"
+        return None, f"OPEN_ERROR:{exc.errno}:{p_str}"
+
+    if stat.S_ISLNK(pre_st.st_mode):
+        return None, f"UNSAFE_SYMLINK:{p_str}"
+    if not stat.S_ISREG(pre_st.st_mode):
+        return None, f"NOT_REGULAR_FILE:{p_str}"
+
+    flags = os.O_RDONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    if hasattr(os, "O_NONBLOCK"):
+        flags |= os.O_NONBLOCK
+
+    try:
+        fd = os.open(p_str, flags)
+    except OSError as exc:
+        if exc.errno == errno.ENOENT:
+            return None, f"MISSING_FILE:{p_str}"
+        if exc.errno == errno.ELOOP:
+            return None, f"UNSAFE_SYMLINK:{p_str}"
+        if exc.errno in (errno.EISDIR, errno.ENXIO):
+            return None, f"NOT_REGULAR_FILE:{p_str}"
+        return None, f"OPEN_ERROR:{exc.errno}:{p_str}"
+
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None, f"NOT_REGULAR_FILE:{p_str}"
+        if st.st_size > max_bytes:
+            return None, f"FILE_TOO_LARGE:{st.st_size}>{max_bytes}:{p_str}"
+        chunks: List[bytes] = []
+        total = 0
+        while True:
+            remaining = max_bytes - total
+            try:
+                chunk = os.read(fd, min(65536, remaining + 1))
+            except InterruptedError:
+                continue
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                return None, f"FILE_TOO_LARGE:>{max_bytes}:{p_str}"
+            chunks.append(chunk)
+        return b"".join(chunks), None
+    except OSError as exc:
+        return None, f"READ_ERROR:{exc.errno}:{p_str}"
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
 @dataclasses.dataclass(frozen=True)
 class JsonLoadResult:
     """Structured outcome of ``load_json_with_status``."""
@@ -1780,6 +1861,7 @@ __all__ = [
     "measure_self_rss_mb",
     "open_regular_file_stream",
     "prune_sqlite_tables",
+    "read_bounded_regular_file",
     "read_regular_file_bytes",
     "read_regular_file_bytes_with_status",
     "read_regular_file_text_with_status",

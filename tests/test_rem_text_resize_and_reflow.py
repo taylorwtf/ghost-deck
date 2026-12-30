@@ -463,6 +463,62 @@ class TestRemTypographyStaticAudit(unittest.TestCase):
         self.assertIsNone(re.search(r"(?:^|;)\s*aspect-ratio\s*:", body), f"Found aspect-ratio in #exportsList .card .h2: {body}")
         self.assertIsNone(re.search(r"\b(?:min|max|clamp)\s*\(", body), f"Found min/max/clamp() in #exportsList .card .h2: {body}")
 
+    def test_section_heading_metadata_wrapping_rules(self):
+        css = self._read_index_style()
+
+        base_h2 = re.search(r"(?:^|\n)\.h2\{([^}]*)\}", css)
+        self.assertIsNotNone(base_h2, "Expected base .h2 CSS rule in deck/index.html")
+        base_h2_body = base_h2.group(1)
+        for prop in (
+            "display:flex",
+            "flex-wrap:wrap",
+            "align-items:center",
+            "min-width:0",
+            "max-width:100%",
+        ):
+            self.assertIn(prop, base_h2_body, f"Missing {prop} in base .h2: {base_h2_body}")
+
+        base_h2_r = re.search(r"(?:^|\n)\.h2 \.r\{([^}]*)\}", css)
+        self.assertIsNotNone(base_h2_r, "Expected base .h2 .r CSS rule in deck/index.html")
+        base_h2_r_body = base_h2_r.group(1)
+        for prop in (
+            "flex:0 1 auto",
+            "min-width:0",
+            "max-width:calc(100% - 10px)",
+            "white-space:normal",
+            "overflow-wrap:break-word",
+            "word-wrap:break-word",
+            "word-break:break-word",
+        ):
+            self.assertIn(prop, base_h2_r_body, f"Missing {prop} in base .h2 .r: {base_h2_r_body}")
+
+        mobile_block_match = re.search(r"@media\s*\(max-width:\s*767px\)\s*\{(.*?)\n\}", css, re.DOTALL)
+        self.assertIsNotNone(mobile_block_match, "Expected @media (max-width:767px) block in deck/index.html")
+        mobile_css = mobile_block_match.group(1)
+        mobile_h2_r = re.search(r"\.h2 \.r\{([^}]*)\}", mobile_css)
+        self.assertIsNotNone(mobile_h2_r, "Expected .h2 .r inside @media (max-width:767px)")
+        mobile_h2_r_body = mobile_h2_r.group(1)
+        for prop in (
+            "margin-left:0",
+            "margin-top:2px",
+            "width:100%",
+            "max-width:100%",
+        ):
+            self.assertIn(prop, mobile_h2_r_body, f"Missing {prop} in mobile .h2 .r: {mobile_h2_r_body}")
+
+        # Chrome 56-safe properties only across all three rules
+        for name, body in (
+            (".h2", base_h2_body),
+            (".h2 .r", base_h2_r_body),
+            ("@media (max-width:767px) .h2 .r", mobile_h2_r_body),
+        ):
+            self.assertNotIn("overflow-wrap:anywhere", body, f"Found overflow-wrap:anywhere in {name}: {body}")
+            self.assertIsNone(re.search(r"(?:^|;)\s*(?:row-|column-)?gap\s*:", body), f"Found CSS gap in {name}: {body}")
+            self.assertIsNone(re.search(r"display\s*:\s*(?:inline-)?grid\b", body), f"Found CSS grid in {name}: {body}")
+            self.assertIsNone(re.search(r"(?:^|;)\s*inset\s*:", body), f"Found CSS inset in {name}: {body}")
+            self.assertIsNone(re.search(r"(?:^|;)\s*aspect-ratio\s*:", body), f"Found aspect-ratio in {name}: {body}")
+            self.assertIsNone(re.search(r"\b(?:min|max|clamp)\s*\(", body), f"Found min/max/clamp() in {name}: {body}")
+
     def test_amap_sheet_slider_flex_wrapping_rules(self):
         css = self._read_amap_style()
 
@@ -3950,6 +4006,157 @@ class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
                     self.assertAlmostEqual(inp_32, inp_16 * 2.0, delta=0.2, msg=f"#deckAuthInput 2x scaling failed at {vw}x{vh}")
                 finally:
                     ctx.close()
+
+    def test_signal_lab_heading_metadata_wraps_without_overflow(self):
+        ssid_32 = "CORP_GUEST_WIFI_NORTH_BUILDING01"
+        ble_54 = "BLE_PERIPHERAL_TRACKER_BEACON_NORTH_WING_FLOOR04_UNIT9"
+        self.assertEqual(len(ssid_32), 32)
+        self.assertEqual(len(ble_54), 54)
+
+        cases = (
+            ("ssid_32", "w:aa:bb:cc:dd:ee:32", ssid_32),
+            ("ble_54", "b:11:22:33:44:55:54", ble_54),
+            ("no_series", "w:aa:bb:cc:dd:ee:01", "w:aa:bb:cc:dd:ee:01 · no series"),
+            ("empty", "", "pick a contact · full RSSI history"),
+        )
+        viewports = (
+            (320, 568),
+            (360, 640),
+            (960, 600),
+        )
+        tol = 0.5
+
+        for vw, vh in viewports:
+            ctx, page = self._open_deck(vw, vh)
+            try:
+                page.evaluate(
+                    """(cfg) => {
+                        if (typeof pauseLiveLink === 'function') pauseLiveLink();
+                        var now = Math.floor(Date.now() / 1000);
+                        var mkSeries = function(vals) {
+                            return vals.map(function(v, idx) {
+                                return [now - (vals.length - 1 - idx) * 60, v];
+                            });
+                        };
+                        window.HISTS = {
+                            'w:aa:bb:cc:dd:ee:32': mkSeries([-68, -66, -67, -63, -61, -64, -60, -58, -62, -65, -63, -70]),
+                            'b:11:22:33:44:55:54': mkSeries([-82, -79, -76, -74, -71, -68, -64, -67, -70, -72, -75, -78]),
+                            'w:aa:bb:cc:dd:ee:01': [[now - 60, -71]]
+                        };
+                        window.INS = window.INS || {};
+                        window.INS.contacts = window.INS.contacts || {};
+                        window.INS.contacts['w:aa:bb:cc:dd:ee:32'] = { label: cfg.ssid32 };
+                        window.INS.contacts['b:11:22:33:44:55:54'] = { label: cfg.ble54 };
+                        if (typeof setView === 'function') setView('graph');
+                        if (typeof drawSigLab === 'function') drawSigLab(true);
+                    }""",
+                    {"ssid32": ssid_32, "ble54": ble_54},
+                )
+                page.wait_for_timeout(80)
+
+                for root_px in ("16px", "32px"):
+                    page.evaluate("(sz) => { document.documentElement.style.fontSize = sz; }", root_px)
+                    page.wait_for_timeout(60)
+
+                    for case_name, key_val, expected_sub in cases:
+                        with self.subTest(viewport=f"{vw}x{vh}", root_font_size=root_px, case=case_name):
+                            m = page.evaluate(
+                                """(keyVal) => {
+                                    var sel = document.getElementById('sigSel');
+                                    sel.value = keyVal;
+                                    if (typeof drawSigLab === 'function') drawSigLab(false);
+                                    var vGraph = document.getElementById('v-graph');
+                                    var sigMeta = document.getElementById('sigMeta');
+                                    var h2 = sigMeta.parentElement;
+                                    void h2.offsetHeight;
+                                    var vr = vGraph.getBoundingClientRect();
+                                    var hr = h2.getBoundingClientRect();
+                                    var mr = sigMeta.getBoundingClientRect();
+                                    var mcs = getComputedStyle(sigMeta);
+                                    var hcs = getComputedStyle(h2);
+                                    return {
+                                        vw: window.innerWidth,
+                                        docScrollW: document.documentElement.scrollWidth,
+                                        vGraphClientW: vGraph.clientWidth,
+                                        vGraphScrollW: vGraph.scrollWidth,
+                                        vGraphRight: vr.right,
+                                        h2ClientW: h2.clientWidth,
+                                        h2ScrollW: h2.scrollWidth,
+                                        h2Top: hr.top,
+                                        h2Right: hr.right,
+                                        h2Height: hr.height,
+                                        h2FlexWrap: hcs.flexWrap,
+                                        metaText: sigMeta.textContent,
+                                        metaClientW: sigMeta.clientWidth,
+                                        metaScrollW: sigMeta.scrollWidth,
+                                        metaLeft: mr.left,
+                                        metaTop: mr.top,
+                                        metaRight: mr.right,
+                                        metaHeight: mr.height,
+                                        metaMarginLeft: parseFloat(mcs.marginLeft),
+                                        metaWhiteSpace: mcs.whiteSpace
+                                    };
+                                }""",
+                                key_val,
+                            )
+
+                            self.assertIn(expected_sub, m["metaText"], f"Unexpected #sigMeta text: {m}")
+                            self.assertEqual(m["h2FlexWrap"], "wrap", f".h2 should flex-wrap: {m}")
+                            self.assertEqual(m["metaWhiteSpace"], "normal", f"#sigMeta should allow normal wrapping: {m}")
+                            self.assertGreater(m["metaHeight"], 0, f"#sigMeta collapsed vertically: {m}")
+
+                            self.assertLessEqual(
+                                m["docScrollW"],
+                                vw + tol,
+                                f"Document overflowed at {vw}x{vh} @ {root_px} ({case_name}): {m}",
+                            )
+                            self.assertLessEqual(
+                                m["vGraphScrollW"],
+                                m["vGraphClientW"] + tol,
+                                f"#v-graph overflowed at {vw}x{vh} @ {root_px} ({case_name}): {m}",
+                            )
+                            self.assertLessEqual(
+                                m["h2ScrollW"],
+                                m["h2ClientW"] + tol,
+                                f".h2 overflowed at {vw}x{vh} @ {root_px} ({case_name}): {m}",
+                            )
+                            self.assertLessEqual(
+                                m["h2Right"],
+                                m["vGraphRight"] + tol,
+                                f".h2 exceeded #v-graph right edge at {vw}x{vh} @ {root_px} ({case_name}): {m}",
+                            )
+                            self.assertLessEqual(
+                                m["metaScrollW"],
+                                m["metaClientW"] + tol,
+                                f"#sigMeta overflowed internally at {vw}x{vh} @ {root_px} ({case_name}): {m}",
+                            )
+                            self.assertLessEqual(
+                                m["metaRight"],
+                                m["h2Right"] + tol,
+                                f"#sigMeta exceeded .h2 right edge at {vw}x{vh} @ {root_px} ({case_name}): {m}",
+                            )
+                            self.assertLessEqual(
+                                m["metaRight"],
+                                vw + tol,
+                                f"#sigMeta exceeded viewport right edge at {vw}x{vh} @ {root_px} ({case_name}): {m}",
+                            )
+
+                            if vw <= 767:
+                                self.assertAlmostEqual(
+                                    m["metaMarginLeft"],
+                                    0.0,
+                                    delta=0.5,
+                                    msg=f"Mobile #sigMeta should have margin-left:0 at {vw}x{vh}: {m}",
+                                )
+                            elif root_px == "16px" and case_name == "empty":
+                                # Short status string on tablet/desktop at 100% stays on a single row
+                                self.assertLess(
+                                    m["h2Height"],
+                                    28.0,
+                                    f"Short .h2 .r should stay single-row at {vw}x{vh} @ 16px: {m}",
+                                )
+            finally:
+                ctx.close()
 
 
 if __name__ == "__main__":

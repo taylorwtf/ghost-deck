@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import gzip
+import io
 import json
 import os
 import re
@@ -36,6 +37,7 @@ try:
         REQUIRED_TIER1_FLAGS,
         TIER1_FEATURE_GROUPS,
     )
+    from deck.lab.runtime import read_bounded_regular_file
 except ImportError:  # pragma: no cover - direct execution fallback
     _repo_root = str(Path(__file__).resolve().parents[3])
     if _repo_root not in sys.path:
@@ -48,6 +50,10 @@ except ImportError:  # pragma: no cover - direct execution fallback
         REQUIRED_TIER1_FLAGS,
         TIER1_FEATURE_GROUPS,
     )
+    from deck.lab.runtime import read_bounded_regular_file
+
+MAX_KCONFIG_RAW_BYTES = 4 * 1024 * 1024
+MAX_KCONFIG_DECOMPRESSED_BYTES = 8 * 1024 * 1024
 
 _ASSIGN_RE = re.compile(r"^(CONFIG_[A-Za-z0-9_]+)=(.+)$")
 _NOT_SET_RE = re.compile(r"^#\s*(CONFIG_[A-Za-z0-9_]+)\s+is\s+not\s+set\s*$")
@@ -94,36 +100,50 @@ def parse_kconfig_text(text: str) -> Tuple[Dict[str, str], List[str]]:
     return parsed, malformed
 
 
-def read_kconfig_file(path: Path) -> Tuple[str, Optional[str]]:
+def read_kconfig_file(
+    path: Path,
+    *,
+    max_raw_bytes: int = MAX_KCONFIG_RAW_BYTES,
+    max_decompressed_bytes: int = MAX_KCONFIG_DECOMPRESSED_BYTES,
+) -> Tuple[str, Optional[str]]:
     """Safely read a plain-text Kconfig fragment or gzipped ``/proc/config.gz``.
 
-    Refuses symlinks via ``os.path.islink`` and ``O_NOFOLLOW``.
+    Refuses symlinks and non-regular files via ``read_bounded_regular_file`` and
+    enforces bounded raw and decompressed byte ceilings.
     Returns ``(text, error_reason)``.
     """
+    if (
+        isinstance(max_decompressed_bytes, bool)
+        or not isinstance(max_decompressed_bytes, int)
+        or max_decompressed_bytes < 0
+    ):
+        raise ValueError(
+            f"max_decompressed_bytes must be a non-negative integer, got {max_decompressed_bytes!r}"
+        )
+
     p_str = os.fspath(path)
-    if os.path.islink(p_str):
-        return "", f"UNSAFE_SYMLINK:{p_str}"
-    if not os.path.exists(p_str):
-        return "", f"MISSING_FILE:{p_str}"
-
-    flags = os.O_RDONLY
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
-
-    try:
-        fd = os.open(p_str, flags)
-    except OSError as exc:
-        return "", f"OPEN_ERROR:{exc.errno}:{p_str}"
-
-    try:
-        with os.fdopen(fd, "rb") as fh:
-            raw = fh.read()
-    except OSError as exc:
-        return "", f"READ_ERROR:{exc.errno}:{p_str}"
+    raw, err = read_bounded_regular_file(path, max_bytes=max_raw_bytes)
+    if err is not None or raw is None:
+        return "", err or f"READ_ERROR:{p_str}"
 
     if raw[:2] == b"\x1f\x8b":
         try:
-            text = gzip.decompress(raw).decode("utf-8", errors="replace")
+            chunks: List[bytes] = []
+            total = 0
+            with gzip.GzipFile(fileobj=io.BytesIO(raw), mode="rb") as gz:
+                while True:
+                    remaining = max_decompressed_bytes - total
+                    chunk = gz.read(min(65536, remaining + 1))
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > max_decompressed_bytes:
+                        return (
+                            "",
+                            f"GZIP_ERROR:decompressed size exceeds {max_decompressed_bytes} bytes:{p_str}",
+                        )
+                    chunks.append(chunk)
+            text = b"".join(chunks).decode("utf-8", errors="replace")
         except (OSError, EOFError, zlib.error) as exc:
             return "", f"GZIP_ERROR:{exc}:{p_str}"
     else:

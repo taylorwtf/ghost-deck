@@ -164,12 +164,21 @@ class TestAmapKeyboardFocusStaticGuards(unittest.TestCase):
 
         # Verify shared ES5 focus helpers use var/function only (no let/const/arrow/template literals)
         m = re.search(r"_isFocusableControl\(el\)\s*\{.*?\n  _recordSheetOpener\(", js, re.DOTALL)
-        self.assertIsNotNone(m, "Expected _isFocusableControl/_focusEl/_focusFirstInSheet block")
+        self.assertIsNotNone(m, "Expected _isFocusableControl/_focusEl/_getSheetFocusables/_focusFirstInSheet/_trapSheetTab block")
         helper_block = m.group(0)
+        self.assertIn("_getSheetFocusables(s)", helper_block)
+        self.assertIn("_trapSheetTab(ev, s)", helper_block)
         self.assertNotRegex(helper_block, r"\b(let|const|async|await)\b")
         self.assertNotIn("=>", helper_block)
         self.assertNotIn("`", helper_block)
         self.assertNotIn("?.", helper_block)
+
+        # Verify #sheet dialog ARIA markup and dynamic aria-labelledby wiring
+        self.assertIn('<div id="sheet" role="dialog" aria-modal="true" aria-hidden="true" tabindex="-1"></div>', js)
+        self.assertIn('<b id="sheetTitle">', js)
+        self.assertIn('s.setAttribute("aria-labelledby", "sheetTitle");', js)
+        self.assertNotIn('setAttribute("inert"', js)
+        self.assertNotIn(".inert =", js)
 
 
 @unittest.skipUnless(sync_playwright is not None, "playwright is not installed in this python environment")
@@ -598,6 +607,281 @@ class TestAmapKeyboardFocusManagerBrowser(unittest.TestCase):
             self.assertEqual(console_errors, [])
         finally:
             context.close()
+
+    def test_sheet_dialog_aria_and_tab_trap_across_viewports(self):
+        for width, height in ((1280, 800), (960, 600)):
+            with self.subTest(viewport=f"{width}x{height}"):
+                self.mock_ha_store.reset()
+                context, page, console_errors, page_errors = self._open_map(width, height)
+                try:
+                    # Initial closed #sheet dialog ARIA attributes
+                    init_aria = page.evaluate(
+                        """() => {
+                            const s = document.getElementById('sheet');
+                            return {
+                                role: s.getAttribute('role'),
+                                modal: s.getAttribute('aria-modal'),
+                                hidden: s.getAttribute('aria-hidden'),
+                                tabindex: s.getAttribute('tabindex'),
+                            };
+                        }"""
+                    )
+                    self.assertEqual(init_aria["role"], "dialog")
+                    self.assertEqual(init_aria["modal"], "true")
+                    self.assertEqual(init_aria["hidden"], "true")
+                    self.assertEqual(init_aria["tabindex"], "-1")
+
+                    # 1) Light sheet: dialog ARIA, dynamic title, forward/backward Tab wrap, stray recapture, Escape restore
+                    opener_sel = (
+                        '#tray .item[data-light="light.living_room_lr1"]'
+                        if width > 1100
+                        else '#svg g.lamp[data-light="light.living_room_lr1"]'
+                    )
+                    page.evaluate(f"() => document.querySelector({json.dumps(opener_sel)}).focus()")
+                    page.keyboard.press("Enter")
+                    page.wait_for_selector("#sheet.show #barB")
+
+                    light_aria = page.evaluate(
+                        """() => {
+                            const s = document.getElementById('sheet');
+                            const title = document.getElementById('sheetTitle');
+                            return {
+                                role: s.getAttribute('role'),
+                                modal: s.getAttribute('aria-modal'),
+                                hidden: s.getAttribute('aria-hidden'),
+                                labelledby: s.getAttribute('aria-labelledby'),
+                                tabindex: s.getAttribute('tabindex'),
+                                titleText: title ? title.textContent : null,
+                                titleInSheet: !!(title && s.contains(title)),
+                            };
+                        }"""
+                    )
+                    self.assertEqual(light_aria["role"], "dialog")
+                    self.assertEqual(light_aria["modal"], "true")
+                    self.assertEqual(light_aria["hidden"], "false")
+                    self.assertEqual(light_aria["labelledby"], "sheetTitle")
+                    self.assertEqual(light_aria["tabindex"], "-1")
+                    self.assertEqual(light_aria["titleText"], "Living 1")
+                    self.assertTrue(light_aria["titleInSheet"])
+
+                    # Collect expected focusable count inside light sheet and walk forward + wrap
+                    focusable_count = page.evaluate(
+                        "() => window.amap.core._getSheetFocusables(document.getElementById('sheet')).length"
+                    )
+                    self.assertGreater(focusable_count, 5)
+                    self.assertEqual(page.evaluate("() => document.activeElement && document.activeElement.id"), "barB")
+
+                    for step in range(focusable_count):
+                        page.keyboard.press("Tab")
+                        in_sheet = page.evaluate("() => document.getElementById('sheet').contains(document.activeElement)")
+                        self.assertTrue(in_sheet, f"Forward Tab escaped #sheet on step {step} at {width}x{height}")
+
+                    # After exactly focusable_count forward Tabs from index 0, focus wraps back to #barB
+                    self.assertEqual(page.evaluate("() => document.activeElement && document.activeElement.id"), "barB")
+
+                    # Backward Shift+Tab from first control wraps to last focusable control in #sheet
+                    page.keyboard.press("Shift+Tab")
+                    wrapped_back = page.evaluate(
+                        """() => {
+                            const s = document.getElementById('sheet');
+                            const list = window.amap.core._getSheetFocusables(s);
+                            return {
+                                inSheet: s.contains(document.activeElement),
+                                isLast: document.activeElement === list[list.length - 1],
+                            };
+                        }"""
+                    )
+                    self.assertTrue(wrapped_back["inSheet"])
+                    self.assertTrue(wrapped_back["isLast"])
+
+                    # Stray-focus recapture: focus #bHome outside #sheet -> Tab pulls to first, Shift+Tab pulls to last
+                    page.evaluate("() => document.getElementById('bHome').focus()")
+                    self.assertEqual(page.evaluate("() => document.activeElement && document.activeElement.id"), "bHome")
+                    page.keyboard.press("Tab")
+                    self.assertEqual(page.evaluate("() => document.activeElement && document.activeElement.id"), "barB")
+
+                    page.evaluate("() => { if (document.activeElement && document.activeElement.blur) document.activeElement.blur(); }")
+                    page.keyboard.press("Shift+Tab")
+                    recaptured_last = page.evaluate(
+                        """() => {
+                            const s = document.getElementById('sheet');
+                            const list = window.amap.core._getSheetFocusables(s);
+                            return document.activeElement === list[list.length - 1];
+                        }"""
+                    )
+                    self.assertTrue(recaptured_last)
+
+                    # Escape restores _sheetOpener even when focus was moved outside #sheet (e.g. pointer click)
+                    page.evaluate("() => document.getElementById('bHome').focus()")
+                    page.keyboard.press("Escape")
+                    after_esc = page.evaluate(
+                        """(sel) => ({
+                            shown: document.getElementById('sheet').classList.contains('show'),
+                            matchesOpener: document.activeElement === document.querySelector(sel),
+                            activeLight: document.activeElement && document.activeElement.getAttribute('data-light'),
+                        })""",
+                        opener_sel,
+                    )
+                    self.assertFalse(after_esc["shown"])
+                    self.assertTrue(after_esc["matchesOpener"])
+                    self.assertEqual(after_esc["activeLight"], "light.living_room_lr1")
+
+                    # 2) Room sheet: dialog ARIA, dynamic title, forward/backward Tab wrap, Escape restore from stray focus
+                    page.evaluate("() => document.querySelector('#svg polygon.room[data-room=\"kitchen\"]').focus()")
+                    page.keyboard.press("Enter")
+                    page.wait_for_selector("#sheet.show #barR")
+
+                    room_aria = page.evaluate(
+                        """() => {
+                            const s = document.getElementById('sheet');
+                            const title = document.getElementById('sheetTitle');
+                            return {
+                                role: s.getAttribute('role'),
+                                modal: s.getAttribute('aria-modal'),
+                                hidden: s.getAttribute('aria-hidden'),
+                                labelledby: s.getAttribute('aria-labelledby'),
+                                titleText: title ? title.textContent : null,
+                                activeId: document.activeElement && document.activeElement.id,
+                            };
+                        }"""
+                    )
+                    self.assertEqual(room_aria["role"], "dialog")
+                    self.assertEqual(room_aria["modal"], "true")
+                    self.assertEqual(room_aria["hidden"], "false")
+                    self.assertEqual(room_aria["labelledby"], "sheetTitle")
+                    self.assertEqual(room_aria["titleText"], "Kitchen")
+                    self.assertEqual(room_aria["activeId"], "barR")
+
+                    # Shift+Tab from #barR wraps to Close button; Tab from Close wraps back to #barR
+                    page.keyboard.press("Shift+Tab")
+                    self.assertEqual(
+                        page.evaluate("() => document.activeElement && document.activeElement.dataset && document.activeElement.dataset.act"),
+                        "close",
+                    )
+                    page.keyboard.press("Tab")
+                    self.assertEqual(page.evaluate("() => document.activeElement && document.activeElement.id"), "barR")
+
+                    # Empty-sheet fallback: if #sheet has no focusable controls, Tab focuses #sheet itself (tabindex="-1")
+                    page.evaluate(
+                        """() => {
+                            const s = document.getElementById('sheet');
+                            s.innerHTML = '<div class="hd"><b id="sheetTitle">Empty</b></div>';
+                            if (document.activeElement && document.activeElement.blur) document.activeElement.blur();
+                        }"""
+                    )
+                    page.keyboard.press("Tab")
+                    self.assertEqual(page.evaluate("() => document.activeElement && document.activeElement.id"), "sheet")
+
+                    # Escape from stray focus outside room sheet restores SVG polygon.room opener
+                    page.evaluate("() => document.getElementById('bHome').focus()")
+                    page.keyboard.press("Escape")
+                    restored_room = page.evaluate(
+                        """() => ({
+                            shown: document.getElementById('sheet').classList.contains('show'),
+                            tag: document.activeElement && document.activeElement.tagName.toLowerCase(),
+                            room: document.activeElement && document.activeElement.getAttribute('data-room'),
+                        })"""
+                    )
+                    self.assertFalse(restored_room["shown"])
+                    self.assertEqual(restored_room["tag"], "polygon")
+                    self.assertEqual(restored_room["room"], "kitchen")
+
+                    self.assertEqual(page_errors, [])
+                    self.assertEqual(console_errors, [])
+                finally:
+                    context.close()
+
+    def test_unreachable_lamp_tab_trap_filters_disabled_controls_across_viewports(self):
+        for width, height in ((1280, 800), (960, 600)):
+            with self.subTest(viewport=f"{width}x{height}"):
+                self.mock_ha_store.reset()
+                context, page, console_errors, page_errors = self._open_map(width, height)
+                try:
+                    # Start an animation so Stop chip is visible, then mark lamp unavailable
+                    opener_sel = (
+                        '#tray .item[data-light="light.living_room_lr1"]'
+                        if width > 1100
+                        else '#svg g.lamp[data-light="light.living_room_lr1"]'
+                    )
+                    page.evaluate("() => window.amap.core.startAnim('light.living_room_lr1', 'ember')")
+                    self.mock_ha_store.set_entity_state("light.living_room_lr1", "unavailable")
+                    page.evaluate(
+                        """(sel) => {
+                            window.amap.core.states['light.living_room_lr1'].state = 'unavailable';
+                            window.amap.core.paintDynamic();
+                            document.querySelector(sel).focus();
+                        }""",
+                        opener_sel,
+                    )
+                    page.keyboard.press("Enter")
+                    page.wait_for_selector("#sheet.show button[data-act='close']")
+
+                    # Only Close and Stop should be in _getSheetFocusables
+                    focusable_summary = page.evaluate(
+                        """() => {
+                            const list = window.amap.core._getSheetFocusables(document.getElementById('sheet'));
+                            return list.map(el => el.dataset.act || el.dataset.anim || el.id || el.tagName);
+                        }"""
+                    )
+                    self.assertEqual(focusable_summary, ["close", "stop"])
+                    self.assertEqual(
+                        page.evaluate("() => document.activeElement && document.activeElement.dataset && document.activeElement.dataset.act"),
+                        "close",
+                    )
+
+                    # Tab cycles Close -> Stop -> Close; Shift+Tab cycles Close -> Stop
+                    page.keyboard.press("Tab")
+                    self.assertEqual(
+                        page.evaluate("() => document.activeElement && document.activeElement.dataset && document.activeElement.dataset.anim"),
+                        "stop",
+                    )
+                    page.keyboard.press("Tab")
+                    self.assertEqual(
+                        page.evaluate("() => document.activeElement && document.activeElement.dataset && document.activeElement.dataset.act"),
+                        "close",
+                    )
+                    page.keyboard.press("Shift+Tab")
+                    self.assertEqual(
+                        page.evaluate("() => document.activeElement && document.activeElement.dataset && document.activeElement.dataset.anim"),
+                        "stop",
+                    )
+
+                    # Stop animation -> Stop hides -> focus moves to Close -> Tab & Shift+Tab stay on Close
+                    page.keyboard.press("Enter")
+                    page.wait_for_function("() => document.querySelector('#sheet .achip.stop').classList.contains('hide')")
+                    self.assertEqual(
+                        page.evaluate("() => document.activeElement && document.activeElement.dataset && document.activeElement.dataset.act"),
+                        "close",
+                    )
+                    page.keyboard.press("Tab")
+                    self.assertEqual(
+                        page.evaluate("() => document.activeElement && document.activeElement.dataset && document.activeElement.dataset.act"),
+                        "close",
+                    )
+                    page.keyboard.press("Shift+Tab")
+                    self.assertEqual(
+                        page.evaluate("() => document.activeElement && document.activeElement.dataset && document.activeElement.dataset.act"),
+                        "close",
+                    )
+
+                    # Escape closes sheet and restores opener focus
+                    page.keyboard.press("Escape")
+                    restored = page.evaluate(
+                        """(sel) => ({
+                            shown: document.getElementById('sheet').classList.contains('show'),
+                            matchesOpener: document.activeElement === document.querySelector(sel),
+                            activeLight: document.activeElement && document.activeElement.getAttribute('data-light'),
+                        })""",
+                        opener_sel,
+                    )
+                    self.assertFalse(restored["shown"])
+                    self.assertTrue(restored["matchesOpener"])
+                    self.assertEqual(restored["activeLight"], "light.living_room_lr1")
+
+                    self.assertEqual(page_errors, [])
+                    self.assertEqual(console_errors, [])
+                finally:
+                    context.close()
 
 
 if __name__ == "__main__":
