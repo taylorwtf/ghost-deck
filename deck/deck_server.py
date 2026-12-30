@@ -1962,6 +1962,8 @@ def _parse_lte_dbm(raw):
 
 _LTE_CONTACT_CELLS_WINDOW_S = 86400
 _LTE_CONTACT_CELLS_SCAN_LIMIT = 50000
+_LTE_CONTACT_CELLS_BACKFILL_MATCH_LIMIT = 20
+_LTE_CONTACT_CELLS_BACKFILL_ROW_LIMIT = 200
 
 def _valid_finite_ts(ts):
     return isinstance(ts, (int, float)) and not isinstance(ts, bool) and math.isfinite(ts)
@@ -2019,43 +2021,145 @@ def _lookup_lte_contact_facts(conn, pci, earfcn=None):
                     f"%{pci}%",
                     _LTE_CONTACT_CELLS_SCAN_LIMIT,
                 )
-            for ts, data in conn.execute(cells_sql, cells_params):
-                row_ts = ts if _valid_finite_ts(ts) else None
-                for cell in reversed(_parse_cells_payload(data)):
-                    if _parse_lte_pci(cell.get("pci")) != pci:
-                        continue
-                    ce = _parse_lte_earfcn(cell.get("earfcn"))
-                    if target_earfcn is not None:
-                        if ce != target_earfcn:
+            desc_early_exit = False
+            matched_rows = 0
+            rows_since_first_match = 0
+            desc_cur = conn.execute(cells_sql, cells_params)
+            try:
+                for ts, data in desc_cur:
+                    if found:
+                        rows_since_first_match += 1
+                    row_ts = ts if _valid_finite_ts(ts) else None
+                    row_matched = False
+                    for cell in reversed(_parse_cells_payload(data)):
+                        if _parse_lte_pci(cell.get("pci")) != pci:
                             continue
-                    elif ce is not None:
-                        target_earfcn = ce
-                    found = True
-                    if row_ts is not None:
-                        _note_ts(row_ts)
-                    if fields["earfcn"] is None and ce is not None:
-                        fields["earfcn"] = ce
+                        ce = _parse_lte_earfcn(cell.get("earfcn"))
+                        if target_earfcn is not None:
+                            if ce != target_earfcn:
+                                continue
+                        elif ce is not None:
+                            target_earfcn = ce
+                        found = True
+                        row_matched = True
                         if row_ts is not None:
-                            field_ts["earfcn"] = row_ts
-                    if rsrp is None:
-                        c_rsrp = _parse_lte_dbm(cell.get("rsrp"))
-                        if c_rsrp is not None:
-                            rsrp = c_rsrp
-                    if rssi is None:
-                        c_rssi = _parse_lte_dbm(cell.get("rssi"))
-                        if c_rssi is not None:
-                            rssi = c_rssi
-                    if fields["cell_id"] is None:
-                        c_cid = cell.get("cell_id") if cell.get("cell_id") is not None else cell.get("ci")
-                        if c_cid is not None:
-                            fields["cell_id"] = c_cid
+                            _note_ts(row_ts)
+                        if fields["earfcn"] is None and ce is not None:
+                            fields["earfcn"] = ce
                             if row_ts is not None:
-                                field_ts["cell_id"] = row_ts
-                    for fk in ("tac", "mcc", "mnc"):
-                        if fields[fk] is None and cell.get(fk) is not None:
-                            fields[fk] = cell.get(fk)
-                            if row_ts is not None:
-                                field_ts[fk] = row_ts
+                                field_ts["earfcn"] = row_ts
+                        if rsrp is None:
+                            c_rsrp = _parse_lte_dbm(cell.get("rsrp"))
+                            if c_rsrp is not None:
+                                rsrp = c_rsrp
+                        if rssi is None:
+                            c_rssi = _parse_lte_dbm(cell.get("rssi"))
+                            if c_rssi is not None:
+                                rssi = c_rssi
+                        if fields["cell_id"] is None:
+                            c_cid = cell.get("cell_id") if cell.get("cell_id") is not None else cell.get("ci")
+                            if c_cid is not None:
+                                fields["cell_id"] = c_cid
+                                if row_ts is not None:
+                                    field_ts["cell_id"] = row_ts
+                        for fk in ("tac", "mcc", "mnc"):
+                            if fields[fk] is None and cell.get(fk) is not None:
+                                fields[fk] = cell.get(fk)
+                                if row_ts is not None:
+                                    field_ts[fk] = row_ts
+                    if row_matched:
+                        matched_rows += 1
+                    if found:
+                        all_populated = (
+                            fields["earfcn"] is not None
+                            and rsrp is not None
+                            and rssi is not None
+                            and fields["cell_id"] is not None
+                            and fields["tac"] is not None
+                            and fields["mcc"] is not None
+                            and fields["mnc"] is not None
+                        )
+                        if (
+                            all_populated
+                            or matched_rows >= _LTE_CONTACT_CELLS_BACKFILL_MATCH_LIMIT
+                            or rows_since_first_match >= _LTE_CONTACT_CELLS_BACKFILL_ROW_LIMIT
+                        ):
+                            desc_early_exit = True
+                            break
+            finally:
+                desc_cur.close()
+
+            if found and desc_early_exit and (first_ts is None or first_ts > min_ts):
+                if first_ts is not None:
+                    if target_earfcn is not None:
+                        asc_sql = (
+                            "SELECT ts, data FROM cells "
+                            "WHERE ts >= ? AND ts < ? AND data LIKE ? AND data LIKE ? "
+                            "ORDER BY ts ASC LIMIT ?"
+                        )
+                        asc_params = (
+                            min_ts,
+                            first_ts,
+                            f"%{pci}%",
+                            f"%{target_earfcn}%",
+                            _LTE_CONTACT_CELLS_SCAN_LIMIT,
+                        )
+                    else:
+                        asc_sql = (
+                            "SELECT ts, data FROM cells "
+                            "WHERE ts >= ? AND ts < ? AND data LIKE ? "
+                            "ORDER BY ts ASC LIMIT ?"
+                        )
+                        asc_params = (
+                            min_ts,
+                            first_ts,
+                            f"%{pci}%",
+                            _LTE_CONTACT_CELLS_SCAN_LIMIT,
+                        )
+                else:
+                    if target_earfcn is not None:
+                        asc_sql = (
+                            "SELECT ts, data FROM cells "
+                            "WHERE ts >= ? AND data LIKE ? AND data LIKE ? "
+                            "ORDER BY ts ASC LIMIT ?"
+                        )
+                        asc_params = (
+                            min_ts,
+                            f"%{pci}%",
+                            f"%{target_earfcn}%",
+                            _LTE_CONTACT_CELLS_SCAN_LIMIT,
+                        )
+                    else:
+                        asc_sql = (
+                            "SELECT ts, data FROM cells "
+                            "WHERE ts >= ? AND data LIKE ? "
+                            "ORDER BY ts ASC LIMIT ?"
+                        )
+                        asc_params = (
+                            min_ts,
+                            f"%{pci}%",
+                            _LTE_CONTACT_CELLS_SCAN_LIMIT,
+                        )
+                asc_cur = conn.execute(asc_sql, asc_params)
+                try:
+                    for ts, data in asc_cur:
+                        row_ts = ts if _valid_finite_ts(ts) else None
+                        if row_ts is None:
+                            continue
+                        matched_asc = False
+                        for cell in _parse_cells_payload(data):
+                            if _parse_lte_pci(cell.get("pci")) != pci:
+                                continue
+                            if target_earfcn is not None:
+                                if _parse_lte_earfcn(cell.get("earfcn")) != target_earfcn:
+                                    continue
+                            matched_asc = True
+                            break
+                        if matched_asc:
+                            _note_ts(row_ts)
+                            break
+                finally:
+                    asc_cur.close()
     except sqlite3.OperationalError:
         pass
 

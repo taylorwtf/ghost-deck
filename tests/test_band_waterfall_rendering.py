@@ -110,6 +110,7 @@ class TestBandWaterfallRendering(unittest.TestCase):
         html = _read_index_html()
         blocks = [
             _extract_js_block(html, "var A11Y=(function(){", "function midMac("),
+            _extract_js_block(html, "function renderFx(){", "var FXLOADED=false"),
             _extract_js_block(html, "function drawFx2(){", "var _hudOccSlots=null;"),
         ]
         for blk in blocks:
@@ -463,6 +464,262 @@ class TestBandWaterfallRendering(unittest.TestCase):
         standby_texts = [t for t in cell_texts if "STANDBY" in t["txt"]]
         self.assertEqual(numeric_cells, [], f"Expected zero populated cells for invalid/future/old samples, got: {numeric_cells}")
         self.assertEqual(len(standby_texts), 1, f"Expected STANDBY notice when all 168 cells are zero, got: {cell_texts}")
+
+    def test_cold_entry_empty_state_and_live_mutation_via_render_fx(self):
+        html = _read_index_html()
+        render_fx_block = _extract_js_block(html, "function renderFx(){", "var FXLOADED=false")
+        script = _build_replay_prefix() + "\n" + render_fx_block + """
+        var FXLOADED = false;
+        var FXEXPORTS_ERR = "";
+        var FXEXPORTS_INFLIGHT = false;
+        var loadExportsCalls = 0;
+        function loadExports() { loadExportsCalls++; FXEXPORTS_INFLIGHT = true; }
+
+        // 1. Cold entry before M arrives: empty measured state, no crash, legends + headers drawn
+        M = null;
+        HISTS = { "w:aa:bb:cc:dd:ee:01": [[NOW_S - 60, -52]] };
+        opsByCanvas.wf.length = 0;
+        opsByCanvas.heat.length = 0;
+        drawFx2();
+        var coldWf = opsByCanvas.wf.slice();
+        var coldHeat = opsByCanvas.heat.slice();
+
+        // 2. First telemetry M arrives -> renderFx() paints both canvases even while !FXLOADED
+        M = {
+          state: {},
+          wifi: [{ bssid: "aa:bb:cc:dd:ee:01", mhz: 2412, rssi: -48, last: NOW_S - 10 }]
+        };
+        opsByCanvas.wf.length = 0;
+        opsByCanvas.heat.length = 0;
+        renderFx();
+        var liveWf = opsByCanvas.wf.slice();
+        var liveHeat = opsByCanvas.heat.slice();
+
+        // 3. Clearing M.wifi and HISTS while on FX tab -> renderFx() repaints empty state even when exports errored
+        FXEXPORTS_ERR = "EXPORTS TEMPORARILY UNAVAILABLE";
+        M.wifi = [];
+        HISTS = {};
+        opsByCanvas.wf.length = 0;
+        opsByCanvas.heat.length = 0;
+        renderFx();
+        var clearedWf = opsByCanvas.wf.slice();
+        var clearedHeat = opsByCanvas.heat.slice();
+
+        console.log(JSON.stringify({
+          loadExportsCalls: loadExportsCalls,
+          wfLegendLen: $("wfLegend").innerHTML.length,
+          heatLegendLen: $("heatLegend").innerHTML.length,
+          coldWf: coldWf,
+          coldHeat: coldHeat,
+          liveWf: liveWf,
+          liveHeat: liveHeat,
+          clearedWf: clearedWf,
+          clearedHeat: clearedHeat
+        }));
+        """
+        res = _run_node(script, env={"TZ": "UTC"})
+        self.assertEqual(res["loadExportsCalls"], 1)
+        self.assertGreater(res["wfLegendLen"], 0)
+        self.assertGreater(res["heatLegendLen"], 0)
+
+        # Cold entry: 0 bars, 0 populated numeric cells (STANDBY notice shown), axis headers still rendered
+        self.assertEqual(_wf_bar_ops(res["coldWf"]), [])
+        cold_cells = [
+            op for op in res["coldHeat"]
+            if op["op"] == "fillText" and op["y"] > 18 and op["textAlign"] == "center" and "STANDBY" not in op["txt"]
+        ]
+        self.assertEqual(cold_cells, [])
+        self.assertTrue(any(op["op"] == "fillText" and "STANDBY" in op["txt"] for op in res["coldHeat"]))
+        self.assertTrue(any(op["op"] == "fillText" and op["txt"] == "NOW" for op in res["coldWf"]))
+        self.assertTrue(any(op["op"] == "fillText" and op["txt"] == "TODAY" for op in res["coldHeat"]))
+
+        # After M arrives: non-empty bars and populated heatmap cell
+        self.assertGreater(len(_wf_bar_ops(res["liveWf"])), 0)
+        live_cells = [
+            op for op in res["liveHeat"]
+            if op["op"] == "fillText" and op["y"] > 18 and op["textAlign"] == "center"
+        ]
+        self.assertEqual(len(live_cells), 1)
+        self.assertEqual(live_cells[0]["txt"], "1")
+
+        # After clearing M.wifi and HISTS: back to empty measured state (STANDBY notice shown)
+        self.assertEqual(_wf_bar_ops(res["clearedWf"]), [])
+        cleared_cells = [
+            op for op in res["clearedHeat"]
+            if op["op"] == "fillText" and op["y"] > 18 and op["textAlign"] == "center" and "STANDBY" not in op["txt"]
+        ]
+        self.assertEqual(cleared_cells, [])
+        self.assertTrue(any(op["op"] == "fillText" and "STANDBY" in op["txt"] for op in res["clearedHeat"]))
+
+    def test_set_view_fx_avoids_duplicate_draw_when_m_is_ready(self):
+        html = _read_index_html()
+        render_active_block = _extract_js_block(html, "function renderActiveView(){", "function renderHud(){")
+        render_fx_block = _extract_js_block(html, "function renderFx(){", "var FXLOADED=false")
+        set_view_block = _extract_js_block(html, "function setView(v){", "function connect(){")
+        script = "\n".join([
+            "var VIEW = 'hud';",
+            "var M = { state: {}, wifi: [] };",
+            "var DIRTY = { hud: false, wifi: true, lte: true, alr: true, fx: true };",
+            "var FXLOADED = true, FXEXPORTS = [], FXEXPORTS_TOTAL = 0, FXEXPORTS_RETURNED = 0, FXEXPORTS_ERR = '', FXEXPORTS_INFLIGHT = false;",
+            "var HUD_WF_TS = 0, HUD_WF_DIRTY = false, HUD_HOVER = null;",
+            "var drawCalls = 0;",
+            "function drawFx2() { drawCalls++; }",
+            "function drawVault() {}",
+            "function loadExports() {}",
+            "function _isStale() { return false; }",
+            "function refreshStaleEndpoints() {}",
+            "function esc(s) { return String(s == null ? '' : s); }",
+            "var els = { fxLegend: { innerHTML: '' }, exportsList: { innerHTML: '' }, tabs: { scrollWidth: 0, clientWidth: 0, scrollLeft: 0 } };",
+            "function $(id) { return els[id] || null; }",
+            "var document = { hidden: false, querySelectorAll: function() { return []; } };",
+            render_active_block,
+            render_fx_block,
+            set_view_block,
+            "setView('fx');",
+            "var drawsWithM = drawCalls;",
+            "drawCalls = 0;",
+            "M = null;",
+            "DIRTY.fx = true;",
+            "setView('fx');",
+            "var drawsWithoutM = drawCalls;",
+            "console.log(JSON.stringify({ drawsWithM: drawsWithM, drawsWithoutM: drawsWithoutM }));",
+        ])
+        res = _run_node(script)
+        self.assertEqual(res["drawsWithM"], 1, f"Expected single drawFx2 via renderActiveView->renderFx, got {res}")
+        self.assertEqual(res["drawsWithoutM"], 1, f"Expected single drawFx2 on cold entry when M is null, got {res}")
+
+    def test_time_machine_replay_and_live_restore(self):
+        html = _read_index_html()
+        ref_time_block = _extract_js_block(html, "function refTimeS(){", "function agoAt(")
+        script = _build_replay_prefix() + "\n" + ref_time_block + """
+        // Anchor NOW to 2026-06-15 15:30:00 UTC; replay cursor 3 hours earlier (12:30:00 UTC)
+        NOW = Date.UTC(2026, 5, 15, 15, 30, 0);
+        var nowS = NOW / 1000;
+        var replayT = nowS - 10800; // 12:30:00 UTC
+
+        M = {
+          wifi: [
+            { bssid: "aa:bb:cc:dd:ee:01", mhz: 2412, rssi: -45, last: nowS - 15 }
+          ]
+        };
+        // Live HISTS has a recent sample at 15:25 UTC
+        HISTS = {
+          "w:aa:bb:cc:dd:ee:01": [
+            [nowS - 300, -45]
+          ]
+        };
+        // TM_HISTS has a historical sample 5m before replayT (12:25 UTC) AND a newer sample after replayT (15:20 UTC)
+        var TM_HISTS = {
+          "w:aa:bb:cc:dd:ee:01": [
+            [replayT - 300, -75],
+            [nowS - 600, -42]
+          ]
+        };
+        var TM = { on: true, t: replayT };
+
+        // 1. Replay mode using TM_HISTS
+        opsByCanvas.wf.length = 0;
+        opsByCanvas.heat.length = 0;
+        drawFx2();
+        var replayWf = opsByCanvas.wf.slice();
+        var replayHeat = opsByCanvas.heat.slice();
+
+        // 2. Replay mode falling back to HISTS when TM_HISTS is null
+        TM_HISTS = null;
+        HISTS = {
+          "w:aa:bb:cc:dd:ee:01": [
+            [replayT - 600, -62],
+            [nowS - 300, -45]
+          ]
+        };
+        opsByCanvas.wf.length = 0;
+        opsByCanvas.heat.length = 0;
+        drawFx2();
+        var fallbackWf = opsByCanvas.wf.slice();
+        var fallbackHeat = opsByCanvas.heat.slice();
+
+        // 3. Return to live mode
+        TM.on = false;
+        TM.t = 0;
+        opsByCanvas.wf.length = 0;
+        opsByCanvas.heat.length = 0;
+        drawFx2();
+        var liveWf = opsByCanvas.wf.slice();
+        var liveHeat = opsByCanvas.heat.slice();
+
+        console.log(JSON.stringify({
+          replayWf: replayWf,
+          replayHeat: replayHeat,
+          fallbackWf: fallbackWf,
+          fallbackHeat: fallbackHeat,
+          liveWf: liveWf,
+          liveHeat: liveHeat
+        }));
+        """
+        res = _run_node(script, env={"TZ": "UTC"})
+
+        W = 1660
+        wf_lab_w = 192
+        plot_w = W - wf_lab_w
+        step = plot_w / 60.0
+        bw = max(1, int(-(-step // 1)) - 1)
+        lab_w = 58
+        cw = (1660 - lab_w) / 24.0
+        chh = (160 - 18) / 7.0
+
+        # 1. Replay mode with TM_HISTS:
+        # Only the replayT - 300 (-75 dBm -> T2 #28605e, mn=5) bar should appear;
+        # live r.last (nowS - 15) and post-replay sample (nowS - 600) must be suppressed.
+        replay_bars = _wf_bar_ops(res["replayWf"])
+        self.assertEqual(len(replay_bars), 1, f"Expected 1 replay bar, got: {replay_bars}")
+        self.assertEqual(replay_bars[0]["x"], round(W - bw - 5 * step))
+        self.assertEqual(replay_bars[0]["fillStyle"], "#28605e")
+
+        wf_replay_texts = [op["txt"] for op in res["replayWf"] if op["op"] == "fillText"]
+        self.assertIn("REPLAY 12:30", wf_replay_texts)
+        self.assertNotIn("NOW", wf_replay_texts)
+
+        heat_replay_texts = [op["txt"] for op in res["replayHeat"] if op["op"] == "fillText"]
+        self.assertIn("REPLAY", heat_replay_texts)
+        self.assertNotIn("TODAY", heat_replay_texts)
+
+        # Heatmap should only count the 12:25 sample (row 0, hour 12), excluding 15:20
+        replay_cells = [
+            op for op in res["replayHeat"]
+            if op["op"] == "fillText" and op["y"] > 18 and op["textAlign"] == "center"
+        ]
+        self.assertEqual(len(replay_cells), 1, f"Expected 1 replay heat cell, got: {replay_cells}")
+        self.assertEqual(replay_cells[0]["txt"], "1")
+        self.assertAlmostEqual(replay_cells[0]["x"], lab_w + 12 * cw + cw * 0.5, places=3)
+        self.assertAlmostEqual(replay_cells[0]["y"], 18 + 0 * chh + chh * 0.5 + 0.5, places=3)
+
+        # 2. Replay fallback to HISTS when TM_HISTS is null:
+        # replayT - 600 (-62 dBm -> T3 #0a8a8e, mn=10) should draw; nowS - 300 suppressed.
+        fallback_bars = _wf_bar_ops(res["fallbackWf"])
+        self.assertEqual(len(fallback_bars), 1, f"Expected 1 fallback bar, got: {fallback_bars}")
+        self.assertEqual(fallback_bars[0]["x"], round(W - bw - 10 * step))
+        self.assertEqual(fallback_bars[0]["fillStyle"], "#0a8a8e")
+
+        # 3. Live mode restored:
+        # Labels return to NOW / TODAY, and live r.last (mn=0) + HISTS (mn=5) draw; replayT-600 is 190m old (out of 60m window)
+        live_wf_texts = [op["txt"] for op in res["liveWf"] if op["op"] == "fillText"]
+        self.assertIn("NOW", live_wf_texts)
+        self.assertFalse(any(t.startswith("REPLAY") for t in live_wf_texts))
+
+        live_heat_texts = [op["txt"] for op in res["liveHeat"] if op["op"] == "fillText"]
+        self.assertIn("TODAY", live_heat_texts)
+        self.assertNotIn("REPLAY", live_heat_texts)
+
+        live_bars = _wf_bar_ops(res["liveWf"])
+        xs = sorted({b["x"] for b in live_bars})
+        self.assertEqual(xs, sorted([round(W - bw - 0 * step), round(W - bw - 5 * step)]))
+
+        # Live heatmap counts both 12:20 and 15:25 samples on TODAY
+        live_cells = [
+            op for op in res["liveHeat"]
+            if op["op"] == "fillText" and op["y"] > 18 and op["textAlign"] == "center"
+        ]
+        self.assertEqual(len(live_cells), 2, f"Expected 2 live heat cells, got: {live_cells}")
 
 
 if __name__ == "__main__":
