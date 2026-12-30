@@ -2080,6 +2080,113 @@ class TestExpandedRuntimeAndGates(unittest.TestCase):
             with self.assertRaises(ValueError):
                 runtime.read_regular_file_bytes(bin_path, max_bytes=len(payload) - 1)
 
+    def test_read_bounded_regular_file_guards_procfs_and_size_caps(self) -> None:
+        case_dir = Path(self.tmpdir) / "bounded_regular_file"
+        case_dir.mkdir()
+
+        reg_path = case_dir / "sample.bin"
+        payload = b"TBX704V_BOUNDED_PAYLOAD_0123456789"
+        reg_path.write_bytes(payload)
+
+        data, err = runtime.read_bounded_regular_file(reg_path, max_bytes=len(payload))
+        self.assertIsNone(err)
+        self.assertEqual(data, payload)
+
+        empty_path = case_dir / "empty.bin"
+        empty_path.write_bytes(b"")
+        data_empty, err_empty = runtime.read_bounded_regular_file(empty_path, max_bytes=0)
+        self.assertIsNone(err_empty)
+        self.assertEqual(data_empty, b"")
+
+        for bad_cap in (-1, True, False, 1.5, "10"):
+            with self.assertRaises(ValueError):
+                runtime.read_bounded_regular_file(reg_path, max_bytes=bad_cap)  # type: ignore[arg-type]
+
+        # Missing file
+        missing_path = case_dir / "missing.bin"
+        data_m, err_m = runtime.read_bounded_regular_file(missing_path, max_bytes=1024)
+        self.assertIsNone(data_m)
+        self.assertEqual(err_m, f"MISSING_FILE:{missing_path}")
+
+        # Symlink
+        sym_path = case_dir / "sym.bin"
+        os.symlink(reg_path, sym_path)
+        data_s, err_s = runtime.read_bounded_regular_file(sym_path, max_bytes=1024)
+        self.assertIsNone(data_s)
+        self.assertEqual(err_s, f"UNSAFE_SYMLINK:{sym_path}")
+
+        # Directory, FIFO, and device node rejected immediately without blocking
+        sub_dir = case_dir / "subdir"
+        sub_dir.mkdir()
+        data_d, err_d = runtime.read_bounded_regular_file(sub_dir, max_bytes=1024)
+        self.assertIsNone(data_d)
+        self.assertEqual(err_d, f"NOT_REGULAR_FILE:{sub_dir}")
+
+        fifo_path = case_dir / "pipe.fifo"
+        os.mkfifo(fifo_path)
+        t0 = time.monotonic()
+        data_f, err_f = runtime.read_bounded_regular_file(fifo_path, max_bytes=1024)
+        elapsed = time.monotonic() - t0
+        self.assertIsNone(data_f)
+        self.assertEqual(err_f, f"NOT_REGULAR_FILE:{fifo_path}")
+        self.assertLess(elapsed, 0.05)
+
+        if os.path.exists("/dev/null"):
+            data_dev, err_dev = runtime.read_bounded_regular_file("/dev/null", max_bytes=1024)
+            self.assertIsNone(data_dev)
+            self.assertEqual(err_dev, "NOT_REGULAR_FILE:/dev/null")
+
+        # Disk file exceeding max_bytes caught by early fstat check
+        data_big, err_big = runtime.read_bounded_regular_file(reg_path, max_bytes=len(payload) - 1)
+        self.assertIsNone(data_big)
+        self.assertTrue(str(err_big).startswith("FILE_TOO_LARGE:"), err_big)
+
+        # Simulated procfs file (st_size == 0, S_ISREG == True): succeeds under cap, fails over cap
+        real_fstat = os.fstat
+
+        def _fake_procfs_fstat(fd: int) -> object:
+            st = real_fstat(fd)
+            return os.stat_result(
+                (st.st_mode, st.st_ino, st.st_dev, st.st_nlink, st.st_uid, st.st_gid, 0, st.st_atime, st.st_mtime, st.st_ctime)
+            )
+
+        with mock.patch.object(runtime.os, "fstat", side_effect=_fake_procfs_fstat):
+            data_p_ok, err_p_ok = runtime.read_bounded_regular_file(reg_path, max_bytes=len(payload))
+            self.assertIsNone(err_p_ok)
+            self.assertEqual(data_p_ok, payload)
+
+            data_p_big, err_p_big = runtime.read_bounded_regular_file(
+                reg_path, max_bytes=len(payload) - 1
+            )
+            self.assertIsNone(data_p_big)
+            self.assertTrue(str(err_p_big).startswith("FILE_TOO_LARGE:"), err_p_big)
+
+        # TOCTOU open errors & read errors preserve structured tokens
+        with mock.patch.object(
+            runtime.os, "open", side_effect=OSError(errno.ELOOP, "Too many symbolic links")
+        ):
+            _, err_eloop = runtime.read_bounded_regular_file(reg_path, max_bytes=1024)
+            self.assertEqual(err_eloop, f"UNSAFE_SYMLINK:{reg_path}")
+
+        with mock.patch.object(
+            runtime.os, "open", side_effect=PermissionError(errno.EACCES, "Permission denied")
+        ):
+            _, err_eacces = runtime.read_bounded_regular_file(reg_path, max_bytes=1024)
+            self.assertEqual(err_eacces, f"OPEN_ERROR:{errno.EACCES}:{reg_path}")
+
+        with mock.patch.object(runtime.os, "read", side_effect=OSError(errno.EIO, "I/O error")):
+            _, err_eio = runtime.read_bounded_regular_file(reg_path, max_bytes=1024)
+            self.assertEqual(err_eio, f"READ_ERROR:{errno.EIO}:{reg_path}")
+
+        # Real /proc/version (if present) reads cleanly despite st_size == 0
+        if os.path.exists("/proc/version"):
+            proc_ver_bytes, proc_ver_err = runtime.read_bounded_regular_file(
+                "/proc/version", max_bytes=64 * 1024
+            )
+            self.assertIsNone(proc_ver_err)
+            self.assertIsNotNone(proc_ver_bytes)
+            self.assertTrue(len(proc_ver_bytes or b"") > 0)
+
     def test_shared_gates_engine(self) -> None:
         out_dir = Path(self.tmpdir) / "gates_out"
         out_dir.mkdir()
