@@ -29,10 +29,27 @@ import os
 import re
 import sqlite3
 import stat
+import sys
 import time
 import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
+
+try:
+    from deck.lab.validation import (
+        require_finite_float,
+        require_int,
+        require_non_negative_float,
+    )
+except ImportError:  # pragma: no cover - direct script execution inside chroot
+    _lab_dir = os.path.dirname(os.path.abspath(__file__))
+    if _lab_dir not in sys.path:
+        sys.path.insert(0, _lab_dir)
+    from validation import (  # type: ignore
+        require_finite_float,
+        require_int,
+        require_non_negative_float,
+    )
 
 DEFAULT_RUNTIME_ROOT = "/data/local/lab"
 ENV_RUNTIME_ROOT = "DECK_LAB_RUNTIME_ROOT"
@@ -1050,22 +1067,28 @@ def _resolve_db_path(
     return None
 
 
+def _regular_file_bytes(path: Union[str, os.PathLike[str]]) -> int:
+    """Return file size in bytes iff ``path`` is a regular file (never following symlinks)."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return 0
+    return st.st_size if stat.S_ISREG(st.st_mode) else 0
+
+
 def sqlite_db_bytes(db_path: Union[str, os.PathLike[str]]) -> int:
     """Return total bytes occupied by a SQLite DB plus its ``-wal`` and ``-shm`` files."""
     base = os.fspath(db_path)
-    total = 0
-    for suffix in ("", "-wal", "-shm"):
-        try:
-            total += os.path.getsize(base + suffix)
-        except OSError:
-            pass
-    return total
+    return sum(_regular_file_bytes(base + suffix) for suffix in ("", "-wal", "-shm"))
 
 
 def _sqlite_live_bytes(
     conn: sqlite3.Connection, db_path: Union[str, os.PathLike[str]]
 ) -> int:
     """Estimate post-VACUUM SQLite DB bytes from live (non-freelist) pages plus ``-shm``."""
+    base = os.fspath(db_path)
+    if _regular_file_bytes(base) == 0:
+        return _regular_file_bytes(base + "-shm")
     try:
         page_count_row = conn.execute("PRAGMA page_count").fetchone()
         freelist_row = conn.execute("PRAGMA freelist_count").fetchone()
@@ -1076,10 +1099,7 @@ def _sqlite_live_bytes(
         return sqlite_db_bytes(db_path)
     live_pages = max(0, int(page_count_row[0]) - int(freelist_row[0]))
     live_bytes = live_pages * int(page_size_row[0])
-    try:
-        live_bytes += os.path.getsize(os.fspath(db_path) + "-shm")
-    except OSError:
-        pass
+    live_bytes += _regular_file_bytes(base + "-shm")
     return live_bytes
 
 
@@ -1162,41 +1182,64 @@ def prune_sqlite_tables(
        prefer ``PRAGMA incremental_vacuum``, and fall back to ``VACUUM`` only if
        disk usage still exceeds the ceiling.
     """
-    ts_now = time.time() if now is None else float(now)
-    default_retention = max(0.0, float(retention_s))
-    batch_lim = max(1, int(batch_size))
-    rounds_lim = max(1, int(max_batches))
+    ts_now = time.time() if now is None else require_finite_float(now, "now")
+    default_retention = require_non_negative_float(retention_s, "retention_s")
+    validated_min_epoch = require_non_negative_float(
+        min_valid_epoch, "min_valid_epoch"
+    )
+    batch_lim = require_int(batch_size, "batch_size", min_value=1)
+    rounds_lim = require_int(max_batches, "max_batches", min_value=1)
+    validated_max_db_bytes = (
+        None
+        if max_db_bytes is None
+        else require_int(max_db_bytes, "max_db_bytes", min_value=0)
+    )
 
-    resolved_path = _resolve_db_path(conn, db_path)
+    validated_table_retention: Dict[str, float] = {}
+    if table_retention_s is not None:
+        for tbl_key, win_val in table_retention_s.items():
+            validated_table_retention[tbl_key] = require_non_negative_float(
+                win_val, f"table_retention_s[{tbl_key!r}]"
+            )
+
+    validated_table_tiers: Dict[str, int] = {}
+    if table_tiers is not None:
+        for tbl_key, tier_val in table_tiers.items():
+            validated_table_tiers[tbl_key] = require_int(
+                tier_val, f"table_tiers[{tbl_key!r}]", min_value=0
+            )
+
+    validated_table_min_recency: Dict[str, float] = {}
+    if table_min_recency_s is not None:
+        for tbl_key, floor_val in table_min_recency_s.items():
+            validated_table_min_recency[tbl_key] = require_non_negative_float(
+                floor_val, f"table_min_recency_s[{tbl_key!r}]"
+            )
 
     normalized: list[Tuple[str, str, float]] = []
     for entry in tables:
         if isinstance(entry, tuple):
             if len(entry) == 3:
                 tbl, col, win_raw = entry
-                win = max(0.0, float(win_raw))
+                win = require_non_negative_float(
+                    win_raw, f"tables[{tbl!r}] retention_s"
+                )
             elif len(entry) == 2:
                 tbl, col = entry
-                win = (
-                    max(0.0, float(table_retention_s[tbl]))
-                    if table_retention_s is not None and tbl in table_retention_s
-                    else default_retention
-                )
+                win = validated_table_retention.get(tbl, default_retention)
             else:
                 raise ValueError(f"Invalid table spec tuple length: {entry!r}")
         else:
             tbl, col = entry, "ts"
-            win = (
-                max(0.0, float(table_retention_s[tbl]))
-                if table_retention_s is not None and tbl in table_retention_s
-                else default_retention
-            )
+            win = validated_table_retention.get(tbl, default_retention)
         normalized.append(
             (_validate_identifier(tbl, "table"), _validate_identifier(col, "column"), win)
         )
 
+    resolved_path = _resolve_db_path(conn, db_path)
+
     max_retention = max((win for _, _, win in normalized), default=default_retention)
-    effective_min_epoch = max(default_retention, max_retention, float(min_valid_epoch))
+    effective_min_epoch = max(default_retention, max_retention, validated_min_epoch)
     if ts_now < effective_min_epoch:
         return {
             "skipped": True,
@@ -1244,8 +1287,13 @@ def prune_sqlite_tables(
             pass
 
     size_pruned = 0
-    if max_db_bytes is not None and max_db_bytes > 0 and resolved_path and active:
-        ceiling = int(max_db_bytes)
+    if (
+        validated_max_db_bytes is not None
+        and validated_max_db_bytes > 0
+        and resolved_path
+        and active
+    ):
+        ceiling = validated_max_db_bytes
         if sqlite_db_bytes(resolved_path) > ceiling:
             try:
                 conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
@@ -1255,7 +1303,7 @@ def prune_sqlite_tables(
             tier_groups: Dict[int, List[Tuple[str, str, float]]] = {}
             for item in active:
                 tbl = item[0]
-                tier = int(table_tiers.get(tbl, 0)) if table_tiers is not None else 0
+                tier = validated_table_tiers.get(tbl, 0)
                 tier_groups.setdefault(tier, []).append(item)
 
             rounds_used = 0
@@ -1270,11 +1318,7 @@ def prune_sqlite_tables(
                         if _sqlite_live_bytes(conn, resolved_path) <= ceiling:
                             ceiling_reached = True
                             break
-                        min_rec = (
-                            max(0.0, float(table_min_recency_s[tbl]))
-                            if table_min_recency_s is not None and tbl in table_min_recency_s
-                            else 0.0
-                        )
+                        min_rec = validated_table_min_recency.get(tbl, 0.0)
                         if min_rec > 0.0:
                             cur = conn.execute(
                                 f"DELETE FROM {tbl} WHERE rowid IN ("
