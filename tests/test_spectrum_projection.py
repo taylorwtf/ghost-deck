@@ -44,6 +44,10 @@ class TestSpectrumProjectionStaticAndNode(unittest.TestCase):
         cls.boot_tick_body = _extract_function_body(cls.html, "function tick()")
         cls.draw_boot_band_label_src = _extract_function_full(cls.html, "function drawBootBandLabel(")
         cls.load_boot_body = _extract_function_body(cls.html, "function loadBootData(d)")
+        cls.load_boot_src = _extract_function_full(cls.html, "function loadBootData(d)")
+        cls.norm_contacts_src = _extract_function_full(cls.html, "function normContacts()")
+        cls.hud_plottable_src = _extract_function_full(cls.html, "function hudIsPlottableContact(c)")
+        cls.occ_strip_src = _extract_function_full(cls.html, "function occStrip(cons)")
 
     def _run_node(self, script_tail):
         node_bin = shutil.which("node")
@@ -75,6 +79,9 @@ class TestSpectrumProjectionStaticAndNode(unittest.TestCase):
             ("hudScopeLoop", self.hud_loop_body),
             ("tick", self.boot_tick_body),
             ("loadBootData", self.load_boot_body),
+            ("normContacts", self.norm_contacts_src),
+            ("hudIsPlottableContact", self.hud_plottable_src),
+            ("occStrip", self.occ_strip_src),
         ]
         forbidden = [
             (r"\bconst\b", "const"),
@@ -95,7 +102,8 @@ class TestSpectrumProjectionStaticAndNode(unittest.TestCase):
         self.assertIn("SPEC_PROJ.binToMhz(sBin)", self.hud_loop_body)
         self.assertIn("SPEC_PROJ.bandForBin(bn)", self.hud_loop_body)
         self.assertIn("SPEC_PROJ.calloutTag(", self.hud_loop_body)
-        self.assertIn("hudMapBin(c0.mhz||2437,c0.type)", self.hud_loop_body)
+        self.assertIn("hudMapBin(c0.mhz,c0.type)", self.hud_loop_body)
+        self.assertNotIn("||2437", self.hud_loop_body)
         self.assertIn("SPEC_PROJ.BANDS[0].label", self.hud_loop_body)
 
         self.assertIn("SPEC_PROJ.binToMhz(sBin)", self.boot_tick_body)
@@ -103,9 +111,161 @@ class TestSpectrumProjectionStaticAndNode(unittest.TestCase):
         self.assertIn("SPEC_PROJ.calloutTag(", self.boot_tick_body)
         self.assertIn("SPEC_PROJ.BANDS[0].label", self.boot_tick_body)
         self.assertIn("SPEC_PROJ.BANDS[0].compactLabel", self.boot_tick_body)
-        self.assertIn('mapBin(wf[i].mhz||2437,"wifi")', self.load_boot_body)
+        self.assertIn('mapBin(wmhz,"wifi")', self.load_boot_body)
+        self.assertNotIn("||2437", self.load_boot_body)
+        self.assertNotIn("||2437", self.norm_contacts_src)
+        self.assertNotIn("2437", self.occ_strip_src)
         self.assertIn('mapBin(lmhz,"lte")', self.load_boot_body)
         self.assertNotIn("700-2600", self.html)
+
+    def test_zero_mock_wifi_frequency_gating_and_2485mhz_alignment(self):
+        # 1) normContacts() preserves contacts with mhz: null and clean freq labels
+        norm_script = (
+            self.norm_contacts_src
+            + "\n"
+            + """
+            var NOW = 1770000000000;
+            var M = {
+                state: { lte_cells: [] },
+                wifi: [
+                    { bssid: "aa:00:00:00:00:01", ssid: "NULL-AP", rssi: -50, mhz: null, chan: null, first: 1, last: 2 },
+                    { bssid: "aa:00:00:00:00:02", ssid: "ZERO-AP", rssi: -52, mhz: 0, chan: 0, first: 1, last: 2 },
+                    { bssid: "aa:00:00:00:00:03", ssid: "NEG-AP", rssi: -54, mhz: -2412, chan: null, first: 1, last: 2 },
+                    { bssid: "aa:00:00:00:00:04", ssid: "UNDEF-AP", rssi: -56, chan: 6, first: 1, last: 2 },
+                    { bssid: "aa:00:00:00:00:05", ssid: "CH14-AP", rssi: -48, mhz: 2484, chan: 14, first: 1, last: 2 },
+                    { bssid: "aa:00:00:00:00:06", ssid: "FIVE-AP", rssi: -49, mhz: 5180, chan: 36, first: 1, last: 2 }
+                ]
+            };
+            console.log(JSON.stringify(normContacts()));
+            """
+        )
+        cons = self._run_node(norm_script)
+        by_id = {c["id"]: c for c in cons}
+        for name in ("NULL-AP", "ZERO-AP", "NEG-AP", "UNDEF-AP"):
+            self.assertIn(name, by_id, f"{name} must stay visible in contacts table")
+            self.assertIsNone(by_id[name]["mhz"], f"{name} must preserve mhz: null")
+            freq_lbl = by_id[name]["freq"]
+            self.assertNotIn("null", freq_lbl.lower())
+            self.assertNotIn("undefined", freq_lbl.lower())
+            self.assertNotIn("MHz", freq_lbl)
+        self.assertEqual(by_id["NULL-AP"]["freq"], "-")
+        self.assertEqual(by_id["ZERO-AP"]["freq"], "-")
+        self.assertEqual(by_id["NEG-AP"]["freq"], "-")
+        self.assertEqual(by_id["UNDEF-AP"]["freq"], "- ch6")
+        self.assertEqual(by_id["CH14-AP"]["mhz"], 2484)
+        self.assertEqual(by_id["CH14-AP"]["freq"], "2484 MHz ch14")
+        self.assertEqual(by_id["FIVE-AP"]["mhz"], 5180)
+        self.assertEqual(by_id["FIVE-AP"]["freq"], "5.18 GHz ch36")
+
+        # 2) hudIsPlottableContact() rejects null/0/negative/undefined mhz for all types
+        plottable_script = (
+            self.hud_plottable_src
+            + "\n"
+            + """
+            console.log(JSON.stringify({
+                wifiNull: hudIsPlottableContact({ type: "WIFI BSS", sig: -50, mhz: null }),
+                wifiZero: hudIsPlottableContact({ type: "WIFI BSS", sig: -50, mhz: 0 }),
+                wifiNeg: hudIsPlottableContact({ type: "WIFI BSS", sig: -50, mhz: -2437 }),
+                wifiUndef: hudIsPlottableContact({ type: "WIFI BSS", sig: -50 }),
+                wifiCh14: hudIsPlottableContact({ type: "WIFI BSS", sig: -50, mhz: 2484 }),
+                lteZero: hudIsPlottableContact({ type: "LTE CELL", sig: -70, mhz: 0 }),
+                lteNeg: hudIsPlottableContact({ type: "LTE CELL", sig: -70, mhz: -1960 }),
+                lteOk: hudIsPlottableContact({ type: "LTE CELL", sig: -70, mhz: 1960 })
+            }));
+            """
+        )
+        pl = self._run_node(plottable_script)
+        self.assertFalse(pl["wifiNull"])
+        self.assertFalse(pl["wifiZero"])
+        self.assertFalse(pl["wifiNeg"])
+        self.assertFalse(pl["wifiUndef"])
+        self.assertTrue(pl["wifiCh14"])
+        self.assertFalse(pl["lteZero"])
+        self.assertFalse(pl["lteNeg"])
+        self.assertTrue(pl["lteOk"])
+
+        # 3) hudScopeLoop() omits unmapped Wi-Fi (no bin-48 / 2437 MHz peak)
+        unmapped_emitters = [
+            {"skey": "w:null", "id": "NULL-AP", "type": "WIFI BSS", "mhz": None, "sig": -40},
+            {"skey": "w:zero", "id": "ZERO-AP", "type": "WIFI BSS", "mhz": 0, "sig": -40},
+            {"skey": "w:neg", "id": "NEG-AP", "type": "WIFI BSS", "mhz": -2437, "sig": -40},
+            {"skey": "w:undef", "id": "UNDEF-AP", "type": "WIFI BSS", "sig": -40},
+        ]
+        res_hud = self._run_hud_scope_node(unmapped_emitters)
+        self.assertEqual(res_hud["peakOrder"], [])
+        self.assertLessEqual(res_hud["hudCur"][48], 3.31)
+        self.assertLessEqual(res_hud["hudPk"][48], 3.31)
+
+        # 4) loadBootData() excludes unmapped Wi-Fi and maps 2484 MHz to bin 68
+        boot_script = (
+            self.load_boot_src
+            + "\n"
+            + """
+            function isValidSig(s) { return typeof s === "number" && isFinite(s) && s !== 0 && s > -200; }
+            function bandOf() { return "?"; }
+            function bandFreq() { return null; }
+            var EMIT = [], bootLoaded = true;
+            loadBootData({
+                state: { lte_cells: [] },
+                wifi: [
+                    { bssid: "aa:01", ssid: "NULL-AP", rssi: -45, mhz: null },
+                    { bssid: "aa:02", ssid: "ZERO-AP", rssi: -45, mhz: 0 },
+                    { bssid: "aa:03", ssid: "NEG-AP", rssi: -45, mhz: -2412 },
+                    { bssid: "aa:04", ssid: "UNDEF-AP", rssi: -45 },
+                    { bssid: "aa:05", ssid: "CH14-AP", rssi: -45, mhz: 2484 }
+                ]
+            });
+            console.log(JSON.stringify(EMIT));
+            """
+        )
+        boot_emit = self._run_node(boot_script)
+        self.assertEqual(len(boot_emit), 1)
+        self.assertEqual(boot_emit[0]["lbl"], "CH14-AP")
+        self.assertEqual(boot_emit[0]["bin"], 68)
+
+        # 5) occStrip() in Time Machine replay skips unmapped Wi-Fi and aligns 2485 MHz cutoff
+        occ_script = (
+            self.occ_strip_src
+            + "\n"
+            + """
+            var TM = { on: true };
+            var OCC = { "2.4G": 99, "SUB5": 99, "5G": 99 };
+            var _hudOccSlots = null;
+            var _renderCons = [];
+            function makeNode(tag) {
+                var n = { tagName: tag, className: "", style: {}, children: [], parentNode: null, nodeValue: "" };
+                n.appendChild = function(ch) { ch.parentNode = n; n.children.push(ch); return ch; };
+                n.removeChild = function(ch) { var idx = n.children.indexOf(ch); if (idx >= 0) { n.children.splice(idx, 1); ch.parentNode = null; } return ch; };
+                Object.defineProperty(n, "firstChild", { get: function() { return n.children[0] || null; } });
+                return n;
+            }
+            var occEl = makeNode("div");
+            function $(id) { return id === "occ" ? occEl : null; }
+            var document = {
+                createElement: function(t) { return makeNode(t); },
+                createTextNode: function(s) { var t = makeNode("#text"); t.nodeValue = String(s); return t; }
+            };
+            occStrip([
+                { type: "WIFI BSS", mhz: null, sig: -55 },
+                { type: "WIFI BSS", mhz: 0, sig: -55 },
+                { type: "WIFI BSS", mhz: -2412, sig: -55 },
+                { type: "WIFI BSS", sig: -55 },
+                { type: "WIFI BSS", mhz: 2484, sig: -55 },
+                { type: "WIFI BSS", mhz: 2485, sig: -55 },
+                { type: "WIFI BSS", mhz: 2486, sig: -55 },
+                { type: "WIFI BSS", mhz: 4900, sig: -55 },
+                { type: "WIFI BSS", mhz: 5180, sig: -55 },
+                { type: "LTE CELL", mhz: 1960, sig: -70 }
+            ]);
+            console.log(JSON.stringify({
+                b24: _hudOccSlots.bars[0].val,
+                bSub5: _hudOccSlots.bars[1].val,
+                b5: _hudOccSlots.bars[2].val
+            }));
+            """
+        )
+        occ_res = self._run_node(occ_script)
+        self.assertEqual(occ_res, {"b24": "2", "bSub5": "2", "b5": "1"})
 
     def test_band_table_metadata_and_axis_labels(self):
         res = self._run_node("console.log(JSON.stringify({bins: SPEC_PROJ.BINS, bands: SPEC_PROJ.BANDS}));")
