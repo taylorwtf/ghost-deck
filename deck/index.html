@@ -5216,7 +5216,7 @@ if(document.fonts&&document.fonts.ready){
 }
 /* WS drives live state; avoid redundant /api/stage2 HTTP polling */
 /* ===== SPECTRUM FIELD ===== */
-var F=null,FIMG=null,FIMG_CTX=null,FIMG_DATA=null,FIMG_U32=null,FIMG_W=0,FIMG_H=0,FL={wifi:1,lte:1,evt:1,watch:1},FRAF=0,FNEXT=0,FRESIZE_T=0,FRETRY_T=0,FLOAD_INFLIGHT=false,FRETRY_N=0;
+var F=null,FETAG=null,FIMG=null,FIMG_CTX=null,FIMG_DATA=null,FIMG_U32=null,FIMG_W=0,FIMG_H=0,FL={wifi:1,lte:1,evt:1,watch:1},FRAF=0,FNEXT=0,FRESIZE_T=0,FRETRY_T=0,FLOAD_INFLIGHT=false,FRETRY_N=0;
 var F_DIRTY=true,F_LAST_TS=0,F_EVT_PTS=[],F_PULSE_EVTS=[],F_WATCH_PTS=[],F_LAST_TM_ON=false,F_LAST_TM_T=0,F_LAST_TM_PLAY=false,F_LAST_EVT=-1,F_LAST_WATCH=-1;
 var FCOL_R=null,FCOL_G=null,FCOL_B=null,FCOL_IA=null,FX_CUT=null,FX_S=null,FSTR_X=null,FSTR_C=null,FSTR_BG=null,FH_GRID=null,FG_COLS=null,FG_S0=null,FG_S1=null;
 var F0=600,F1=6000,FW_DEF=1864,FH_DEF=1010,FW=FW_DEF,FH=FH_DEF;
@@ -5601,10 +5601,29 @@ function loadField(){syncFieldSize();if(F&&Date.now()-FNEXT<60000){startFieldLoo
  if(FLOAD_INFLIGHT)return;
  if(FRETRY_T){clearTimeout(FRETRY_T);FRETRY_T=0;}
  FLOAD_INFLIGHT=true;
- fetch("/api/field").then(function(r){
-  return r.json().then(function(d){return {ok:r.ok,status:r.status,data:d};},function(){return {ok:r.ok,status:r.status,data:null};});
+ var opts=(FETAG&&F)?{headers:{"If-None-Match":FETAG}}:undefined;
+ fetch("/api/field",opts).then(function(r){
+  var et=(r.headers&&typeof r.headers.get==="function")?(r.headers.get("ETag")||r.headers.get("etag")||null):null;
+  if(r.status===304){return {ok:false,status:304,notModified:true,etag:et,data:null};}
+  return r.json().then(function(d){return {ok:r.ok,status:r.status,notModified:false,etag:et,data:d};},function(){return {ok:r.ok,status:r.status,notModified:false,etag:et,data:null};});
  }).then(function(res){
   FLOAD_INFLIGHT=false;
+  if(res.notModified){
+   if(F){
+    if(res.etag)FETAG=res.etag;
+    FRETRY_N=0;
+    if(FRETRY_T){clearTimeout(FRETRY_T);FRETRY_T=0;}
+    FNEXT=Date.now();
+    if($("fstat"))$("fstat").textContent="FIELD: "+F.keys.length+" EMITTERS - "+(F.evts?F.evts.length:0)+" EVENTS - 24H DEEP";
+    startFieldLoop();
+    return;
+   }
+   FETAG=null;
+   FNEXT=0;
+   if($("fstat"))$("fstat").textContent="FIELD ERR: HTTP 304";
+   scheduleFieldRetry();
+   return;
+  }
   var d=res.data;
   if(!res.ok||!d||!Array.isArray(d.keys)){
    FNEXT=0;
@@ -5616,6 +5635,7 @@ function loadField(){syncFieldSize();if(F&&Date.now()-FNEXT<60000){startFieldLoo
   FRETRY_N=0;
   if(FRETRY_T){clearTimeout(FRETRY_T);FRETRY_T=0;}
   FNEXT=Date.now();
+  FETAG=res.etag||null;
   F=d;if(!syncFieldSize())buildField();
   if($("fstat"))$("fstat").textContent="FIELD: "+F.keys.length+" EMITTERS - "+(F.evts?F.evts.length:0)+" EVENTS - 24H DEEP";
   startFieldLoop();
