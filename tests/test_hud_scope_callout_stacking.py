@@ -403,6 +403,7 @@ class TestHudScopeCalloutStackingBrowser(unittest.TestCase):
                     window.hudScopeLoop();
 
                     var hp = window.HUD_SCOPE_PLOT;
+                    var ovBtn = document.getElementById("hudOverflowBtn");
                     return {
                         stems: stems,
                         diamonds: diamonds,
@@ -412,6 +413,12 @@ class TestHudScopeCalloutStackingBrowser(unittest.TestCase):
                         freqChips: freqChips,
                         texts: texts,
                         dashAfterLastStem: dashAfterLastStem,
+                        overflowBtn: ovBtn ? {
+                            hidden: !!ovBtn.hidden,
+                            text: ovBtn.textContent,
+                            ariaPressed: ovBtn.getAttribute("aria-pressed"),
+                            ariaLabel: ovBtn.getAttribute("aria-label")
+                        } : null,
                         plot: {
                             W: hp.W,
                             H: hp.H,
@@ -809,42 +816,25 @@ class TestHudScopeCalloutStackingBrowser(unittest.TestCase):
                                     f"Leader stem {idx} pierces its peak diamond at {width}x{height}",
                                 )
 
-                        # Overflow pill must show exact +[N] LOCK and avoid boxes, diamonds, and freq chip
+                        # Overflow control must render in #scopeHead button (zero canvas pills) and never stall freq chip
                         expected_overflow = 7 - len(boxes)
                         self.assertGreater(expected_overflow, 0)
-                        self.assertEqual(len(pills), 1, f"Expected 1 overflow pill at {width}x{height}")
-                        pill = pills[0]
-                        pill_rect = (pill["x"], pill["y"], pill["x"] + pill["w"], pill["y"] + pill["h"])
+                        self.assertEqual(len(pills), 0, f"Expected zero canvas overflow pills at {width}x{height}")
                         expected_label = f"+{expected_overflow} LOCK"
-                        pill_texts = [t for t in texts if t["text"] == expected_label]
+                        ov_btn = trace["overflowBtn"]
+                        self.assertIsNotNone(ov_btn, "Expected #hudOverflowBtn element in #scopeHead")
+                        self.assertFalse(ov_btn["hidden"], f"Expected #hudOverflowBtn visible at {width}x{height}")
                         self.assertEqual(
-                            len(pill_texts),
-                            1,
-                            f"Expected overflow pill text '{expected_label}' at {width}x{height}",
+                            ov_btn["text"],
+                            expected_label,
+                            f"Expected #hudOverflowBtn text '{expected_label}' at {width}x{height}",
                         )
-                        self.assertIsNotNone(pill_texts[0]["maxWidth"])
-                        self.assertGreater(pill_texts[0]["maxWidth"], 0)
-                        self.assertLessEqual(pill_texts[0]["maxWidth"], pill["w"] - 12 + 0.01)
-
-                        for b in boxes:
-                            b_rect = (b["x"] - 1.5, b["y"] - 1.5, b["x"] + b["w"] + 1.5, b["y"] + b["h"] + 1.5)
-                            self.assertFalse(
-                                _rects_overlap(pill_rect, b_rect),
-                                f"Overflow pill overlaps callout box at {width}x{height}",
-                            )
-                        for d in diamonds:
-                            d_rect = (d["cx"] - 5.0, d["cy"] - 5.0, d["cx"] + 5.0, d["cy"] + 5.0)
-                            self.assertFalse(
-                                _rects_overlap(pill_rect, d_rect),
-                                f"Overflow pill overlaps peak diamond at {width}x{height}",
-                            )
+                        self.assertEqual(ov_btn["ariaPressed"], "false")
+                        self.assertTrue(ov_btn["ariaLabel"])
                         self.assertEqual(len(freq_chips), 1)
                         chip = freq_chips[0]
-                        chip_rect = (chip["x"], chip["y"], chip["x"] + chip["w"], chip["y"] + chip["h"])
-                        self.assertFalse(
-                            _rects_overlap(pill_rect, chip_rect),
-                            f"Overflow pill overlaps frequency cursor chip at {width}x{height} (sim_now={sim_now})",
-                        )
+                        self.assertGreaterEqual(chip["x"], trace["plot"]["pL"] + 4)
+                        self.assertLessEqual(chip["x"], max(trace["plot"]["pL"] + 4, trace["plot"]["pR"] - 88))
 
                         # All callout fillText calls must pass positive maxWidth == btw - 14
                         lock_texts = [t for t in texts if t["text"].startswith("[LOCK] ")]
@@ -961,9 +951,11 @@ class TestHudScopeCalloutStackingBrowser(unittest.TestCase):
             self.assertEqual(len(stems), len(boxes))
 
             overflow = 7 - len(boxes)
-            self.assertLessEqual(overflow, 5, "Overflow pill must report +5 LOCK or fewer")
-            pill_texts = [t for t in trace["texts"] if t["text"] == f"+{overflow} LOCK"]
-            self.assertEqual(len(pill_texts), 1)
+            self.assertLessEqual(overflow, 5, "Overflow button must report +5 LOCK or fewer")
+            self.assertEqual(len(trace["pills"]), 0)
+            self.assertIsNotNone(trace["overflowBtn"])
+            self.assertFalse(trace["overflowBtn"]["hidden"])
+            self.assertEqual(trace["overflowBtn"]["text"], f"+{overflow} LOCK")
 
             for i in range(len(boxes)):
                 bi = (boxes[i]["x"] - 1.5, boxes[i]["y"] - 1.5, boxes[i]["x"] + boxes[i]["w"] + 1.5, boxes[i]["y"] + boxes[i]["h"] + 1.5)
@@ -1034,6 +1026,123 @@ class TestHudScopeCalloutStackingBrowser(unittest.TestCase):
                     if _rects_overlap(b_rect, sq_rect):
                         peak_tip_overlaps += 1
             self.assertEqual(peak_tip_overlaps, 0, "Zero callout boxes may overlap watched diamonds or unwatched peak tips")
+        finally:
+            ctx.close()
+
+    def test_sweep_chip_stays_aligned_at_su_096_with_overflow_active(self):
+        ctx, page, errors = self._open_hud_page(viewport={"width": 1280, "height": 800})
+        try:
+            res = page.evaluate(
+                """() => {
+                    var origPerfNow = performance.now;
+                    // su = ((monoMs * 0.001) * 0.07) % 1 == 0.96 -> monoMs = (0.96 / 0.07) * 1000
+                    var targetMonoMs = (0.96 / 0.07) * 1000;
+                    var nowSec = Date.now() / 1000;
+                    window.VIEW = "hud";
+                    window.SCENE = "live";
+                    window.TM.on = false;
+                    window.TM.play = false;
+                    window.IS_CACHED = false;
+                    window.lastMsg = Date.now();
+                    var wifi = [];
+                    var watch = {};
+                    var freqs = [2412, 2422, 2437, 2447, 2462, 5180, 5260, 5500, 5745];
+                    for (var i = 0; i < freqs.length; i++) {
+                        var bssid = "aa:bb:cc:ee:00:0" + (i + 1);
+                        wifi.push({
+                            bssid: bssid,
+                            ssid: "SWP_W" + (i + 1),
+                            mhz: freqs[i],
+                            chan: 6,
+                            rssi: -20 - i * 4,
+                            first: nowSec - 60,
+                            last: nowSec
+                        });
+                        watch["w:" + bssid] = 1;
+                    }
+                    window.WATCH = watch;
+                    window.HUD_HOVER = null;
+                    window.HUD_PINNED_LOCK = null;
+                    window.HUD_OVERFLOW_CURSOR = -1;
+                    window.HISTS = {};
+                    window.M = {
+                        ts: nowSec,
+                        state: { lte_cells: [] },
+                        watchdog: { alerts: [] },
+                        wifi: wifi,
+                        cells: []
+                    };
+                    window.render();
+
+                    var sc = document.getElementById("hudScopeC");
+                    var sctx = sc.getContext("2d");
+                    var origFillRect = sctx.fillRect;
+                    var origBeginPath = sctx.beginPath;
+                    var origMoveTo = sctx.moveTo;
+                    var origLineTo = sctx.lineTo;
+                    var origStroke = sctx.stroke;
+                    var freqChips = [];
+                    var sweepLines = [];
+                    var canvasPills = [];
+                    var curPath = [];
+
+                    performance.now = function() { return targetMonoMs; };
+                    sctx.fillRect = function(x, y, w, h) {
+                        var fs = String(this.fillStyle).toLowerCase();
+                        if (fs === "#0b1120" && w === 84 && h === 15) {
+                            freqChips.push({ x: x, y: y, w: w, h: h });
+                        } else if (fs === "#e21b79" && h === 24) {
+                            canvasPills.push({ x: x, y: y, w: w, h: h });
+                        }
+                        return origFillRect.apply(this, arguments);
+                    };
+                    sctx.beginPath = function() { curPath = []; return origBeginPath.apply(this, arguments); };
+                    sctx.moveTo = function(x, y) { curPath.push([x, y]); return origMoveTo.apply(this, arguments); };
+                    sctx.lineTo = function(x, y) { curPath.push([x, y]); return origLineTo.apply(this, arguments); };
+                    sctx.stroke = function() {
+                        var st = String(this.strokeStyle).toLowerCase().replace(/\\s+/g, "");
+                        if (st === "rgba(45,204,211,0.34)" && curPath.length === 2 && curPath[0][1] === 25) {
+                            sweepLines.push({ x: curPath[0][0] - 0.5 });
+                        }
+                        return origStroke.apply(this, arguments);
+                    };
+                    try {
+                        window.hudScopeLoop();
+                    } finally {
+                        performance.now = origPerfNow;
+                        sctx.fillRect = origFillRect;
+                        sctx.beginPath = origBeginPath;
+                        sctx.moveTo = origMoveTo;
+                        sctx.lineTo = origLineTo;
+                        sctx.stroke = origStroke;
+                    }
+                    var hp = window.HUD_SCOPE_PLOT;
+                    var btn = document.getElementById("hudOverflowBtn");
+                    return {
+                        pL: hp.pL,
+                        pR: hp.pR,
+                        freqChips: freqChips,
+                        sweepLines: sweepLines,
+                        canvasPills: canvasPills,
+                        btnHidden: btn ? !!btn.hidden : true,
+                        btnText: btn ? btn.textContent : ""
+                    };
+                }"""
+            )
+            self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
+            self.assertFalse(res["btnHidden"])
+            self.assertEqual(res["btnText"], "+3 LOCK")
+            self.assertEqual(res["canvasPills"], [])
+            self.assertEqual(len(res["freqChips"]), 1)
+            self.assertEqual(len(res["sweepLines"]), 1)
+
+            chip = res["freqChips"][0]
+            sx = res["sweepLines"][0]["x"]
+            expected_mx = max(res["pL"] + 4, min(res["pR"] - 88, sx - 42))
+            self.assertAlmostEqual(chip["x"], expected_mx, places=2)
+            # Confirm sweep line falls inside the 84px chip bounds (zero 40.82px right-edge detachment)
+            self.assertGreaterEqual(sx, chip["x"])
+            self.assertLessEqual(sx, chip["x"] + chip["w"])
         finally:
             ctx.close()
 

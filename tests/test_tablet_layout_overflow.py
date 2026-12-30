@@ -760,6 +760,7 @@ class TestTabletLayoutOverflow(unittest.TestCase):
                             var childOverflows = [];
                             var children = head.children;
                             for (var c = 0; c < children.length; c++) {
+                                if (children[c].hidden || window.getComputedStyle(children[c]).display === 'none') continue;
                                 var cr = children[c].getBoundingClientRect();
                                 if (
                                     cr.left < headRect.left - 0.5 ||
