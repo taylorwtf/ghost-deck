@@ -4267,6 +4267,24 @@ def _parse_node_id_query(raw_path):
     return nid, True
 
 
+def _parse_now_query(raw_path):
+    """Parse optional ?now= epoch timestamp query param. Returns (now_or_None, is_valid)."""
+    q = parse_qs(urlparse(raw_path).query, keep_blank_values=True)
+    vals = q.get("now")
+    if not vals:
+        return None, True
+    raw = vals[0].strip()
+    if raw == "":
+        return None, False
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return None, False
+    if not math.isfinite(val) or val < 86400.0 * 7.0 or val > 4102444800.0:
+        return None, False
+    return val, True
+
+
 def _valid_ingest_ts(val, now):
     if isinstance(val, bool) or not isinstance(val, (int, float)):
         return None
@@ -6166,6 +6184,7 @@ GRAPH_SNAPSHOT_CACHE_LIMITS = {
     "hist": 16,
     "insights": 4,
     "meta": 4,
+    "presence_heat": 16,
 }
 
 
@@ -7071,8 +7090,17 @@ class H(BaseHTTPRequestHandler):
             if not ok_nid:
                 self._send(400, json.dumps({"ok": False, "err": "invalid_node_id"}))
                 return
+            now_ts, ok_now = _parse_now_query(self.path)
+            if not ok_now:
+                self._send(400, json.dumps({"ok": False, "err": "invalid_now"}))
+                return
             try:
-                self._send(200, json.dumps(presence_heat(node_id=node_id), separators=(",", ":")))
+                payload_bytes, etag = get_graph_snapshot(
+                    "presence_heat",
+                    (RFDB, node_id, now_ts),
+                    lambda: presence_heat(now=now_ts, node_id=node_id),
+                )
+                self._send_cached_json(payload_bytes, etag)
             except Exception:
                 LOGGER.exception("API error on %s", path_only)
                 self._send_json_error(500, "internal server error")

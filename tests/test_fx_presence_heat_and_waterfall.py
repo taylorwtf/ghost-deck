@@ -161,16 +161,23 @@ class TestPresenceHeatApi(unittest.TestCase):
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     def _get(self, path):
+        status, _headers, body = self._get_with_headers(path)
+        return status, body
+
+    def _get_with_headers(self, path, extra_headers=None):
+        hdrs = {"Authorization": f"Bearer {self.token}"}
+        if extra_headers:
+            hdrs.update(extra_headers)
         req = urllib.request.Request(
             self.base_url + path,
-            headers={"Authorization": f"Bearer {self.token}"},
+            headers=hdrs,
             method="GET",
         )
         try:
             with urllib.request.urlopen(req, timeout=15) as resp:
-                return resp.status, resp.read()
+                return resp.status, resp.headers, resp.read()
         except urllib.error.HTTPError as exc:
-            return exc.code, exc.read()
+            return exc.code, exc.headers, exc.read()
 
     def test_168_hourly_rows_populate_all_7_local_days_under_2kb_single_indexed_query(self):
         now = time.time()
@@ -269,6 +276,86 @@ class TestPresenceHeatApi(unittest.TestCase):
         st_bad, raw_bad = self._get("/api/presence_heat?node_id=../etc")
         self.assertEqual(st_bad, 400)
         self.assertEqual(json.loads(raw_bad.decode("utf-8"))["err"], "invalid_node_id")
+
+    def test_replay_now_query_param_anchors_window_and_rejects_invalid(self):
+        # Anchor replay at a fixed local noon 2 days ago
+        base_lt = time.localtime(time.time() - 2 * 86400)
+        anchor_ts = time.mktime((base_lt.tm_year, base_lt.tm_mon, base_lt.tm_mday, 12, 0, 0, 0, 0, -1))
+        day6_ts = time.mktime((base_lt.tm_year, base_lt.tm_mon, base_lt.tm_mday - 6, 9, 15, 0, 0, 0, -1))
+        conn = sqlite3.connect(self.db_path)
+        try:
+            conn.executemany(
+                "INSERT INTO rssi_hist(key,ts,v) VALUES (?,?,?)",
+                [
+                    ("w:aa:00:00:00:00:01", anchor_ts - 1800, -60.0),  # 11:30 on anchor day (day 0, hr 11)
+                    ("w:aa:00:00:00:00:02", day6_ts, -64.0),           # 09:15 six days before anchor (day 6, hr 9)
+                    ("w:aa:00:00:00:00:03", anchor_ts + 3600, -58.0),  # after anchor -> must be excluded
+                ],
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        st, hdrs, raw = self._get_with_headers(f"/api/presence_heat?now={int(anchor_ts)}")
+        self.assertEqual(st, 200)
+        self.assertTrue(hdrs.get("ETag"))
+        self.assertEqual(hdrs.get("Cache-Control"), "no-cache")
+        data = json.loads(raw.decode("utf-8"))
+        self.assertEqual(data["ts"], round(anchor_ts))
+        self.assertEqual(data["total"], 2)
+        self.assertEqual(data["days"][0][11], 1)
+        self.assertEqual(data["days"][6][9], 1)
+
+        for bad_now in ("abc", "nan", "inf", "-inf", "-10", "0", "100", ""):
+            st_bad, raw_bad = self._get(f"/api/presence_heat?now={bad_now}")
+            self.assertEqual(st_bad, 400, f"Expected 400 for now={bad_now!r}, got {st_bad}")
+            self.assertEqual(json.loads(raw_bad.decode("utf-8"))["err"], "invalid_now")
+
+    def test_etag_and_304_not_modified_without_requery(self):
+        now = time.time()
+        conn = sqlite3.connect(self.db_path)
+        try:
+            conn.execute("INSERT INTO rssi_hist(key,ts,v) VALUES (?,?,?)", ("w:11:22:33:44:55:66", now - 120, -61.0))
+            conn.commit()
+        finally:
+            conn.close()
+
+        traced = []
+
+        def tracked_s2_db():
+            c = self._orig_s2_db()
+            c.set_trace_callback(traced.append)
+            return c
+
+        deck_server.s2_db = tracked_s2_db
+
+        st1, hdrs1, raw1 = self._get_with_headers("/api/presence_heat")
+        self.assertEqual(st1, 200)
+        etag1 = hdrs1.get("ETag")
+        self.assertTrue(etag1, "Expected ETag header on /api/presence_heat")
+        self.assertEqual(hdrs1.get("Cache-Control"), "no-cache")
+        self.assertEqual(len(traced), 1)
+        self.assertEqual(json.loads(raw1.decode("utf-8"))["total"], 1)
+
+        st2, hdrs2, raw2 = self._get_with_headers("/api/presence_heat", {"If-None-Match": etag1})
+        self.assertEqual(st2, 304)
+        self.assertEqual(raw2, b"")
+        self.assertEqual(hdrs2.get("ETag"), etag1)
+        self.assertEqual(hdrs2.get("Cache-Control"), "no-cache")
+        self.assertEqual(len(traced), 1, "Expected 304 cache hit without re-querying SQLite")
+
+        # Replay ?now= endpoint also returns ETag and 304 on matching If-None-Match
+        replay_path = f"/api/presence_heat?now={int(now - 60)}"
+        st3, hdrs3, raw3 = self._get_with_headers(replay_path)
+        self.assertEqual(st3, 200)
+        etag3 = hdrs3.get("ETag")
+        self.assertTrue(etag3)
+        self.assertEqual(len(traced), 2)
+
+        st4, hdrs4, raw4 = self._get_with_headers(replay_path, {"If-None-Match": etag3})
+        self.assertEqual(st4, 304)
+        self.assertEqual(raw4, b"")
+        self.assertEqual(len(traced), 2)
 
 
 class TestFxWaterfallAndHeatUI(unittest.TestCase):
@@ -401,6 +488,271 @@ class TestFxWaterfallAndHeatUI(unittest.TestCase):
                 timeout=20,
             )
             self.assertEqual(proc.returncode, 0, f"Inline script #{idx} failed acorn --ecma5:\n{proc.stderr}")
+
+    def test_heat_24h_fallback_renders_only_backed_rows_and_standby_modes(self):
+        # 1) tmOn=true, PRES_HEAT_TM=null, same-day timestamps -> 1 row (REPLAY), zero -1D..-6D
+        script_same_day = _build_interactive_replay_prefix() + """
+        var baseDt = new Date(2025, 11, 17, 15, 0, 0);
+        var tmS = baseDt.getTime() / 1000;
+        var TM = { on: true, t: tmS };
+        var PRES_HEAT_TM = null;
+        var TM_HISTS = { "w:aa": [[tmS - 3600, -55], [tmS - 1800, -60]] };
+        drawFx2();
+        console.log(JSON.stringify({
+          heat: opsByCanvas.heat,
+          legend: $("heatLegend").innerHTML,
+          readout: $("heatReadout").textContent
+        }));
+        """
+        res_same = _run_node(script_same_day)
+        row_labels_same = [
+            op["txt"] for op in res_same["heat"]
+            if op["op"] == "fillText" and op["y"] > 18 and op["textAlign"] == "left"
+        ]
+        self.assertEqual(row_labels_same, ["REPLAY"])
+        self.assertIn("24H FALLBACK", res_same["legend"])
+        for forbidden in ("-1D", "-2D", "-3D", "-4D", "-5D", "-6D"):
+            self.assertNotIn(forbidden, row_labels_same)
+
+        # 2) tmOn=true, PRES_HEAT_TM=null, timestamps spanning midnight -> 2 rows (REPLAY, -1D), zero -2D..-6D
+        script_cross_midnight = _build_interactive_replay_prefix() + """
+        var baseDt = new Date(2025, 11, 17, 2, 0, 0);
+        var tmS = baseDt.getTime() / 1000;
+        var TM = { on: true, t: tmS };
+        var PRES_HEAT_TM = null;
+        var TM_HISTS = { "w:aa": [[tmS - 1800, -55], [tmS - 4 * 3600, -62]] };
+        drawFx2();
+        console.log(JSON.stringify({
+          heat: opsByCanvas.heat,
+          legend: $("heatLegend").innerHTML
+        }));
+        """
+        res_mid = _run_node(script_cross_midnight)
+        row_labels_mid = [
+            op["txt"] for op in res_mid["heat"]
+            if op["op"] == "fillText" and op["y"] > 18 and op["textAlign"] == "left"
+        ]
+        self.assertEqual(row_labels_mid, ["REPLAY", "-1D"])
+        self.assertIn("24H FALLBACK", res_mid["legend"])
+        for forbidden in ("-2D", "-3D", "-4D", "-5D", "-6D"):
+            self.assertNotIn(forbidden, row_labels_mid)
+
+        # 3) tmOn=true, empty TM_HISTS, PRES_HEAT_TM=null -> STANDBY — NO 24H DETECTIONS
+        script_empty_24h = _build_interactive_replay_prefix() + """
+        var TM = { on: true, t: NOW_S - 3600 };
+        var PRES_HEAT_TM = null;
+        var TM_HISTS = {};
+        drawFx2();
+        console.log(JSON.stringify({
+          heat: opsByCanvas.heat,
+          legend: $("heatLegend").innerHTML
+        }));
+        """
+        res_empty_24h = _run_node(script_empty_24h)
+        standby_24h = [op["txt"] for op in res_empty_24h["heat"] if op["op"] == "fillText" and "STANDBY" in op["txt"]]
+        self.assertEqual(len(standby_24h), 1)
+        self.assertIn("NO 24H DETECTIONS", standby_24h[0])
+        self.assertIn("24H FALLBACK", res_empty_24h["legend"])
+
+        # 4) tmOn=true, PRES_HEAT_TM populated -> all 7 rows (REPLAY, -1D..-6D) and 7-DAY REPLAY badge
+        script_replay_7d = _build_interactive_replay_prefix() + """
+        var TM = { on: true, t: NOW_S - 3600 };
+        var days = [];
+        for (var d = 0; d < 7; d++) {
+          var row = [];
+          for (var h = 0; h < 24; h++) row.push(h === 14 ? (100 + d) : 0);
+          days.push(row);
+        }
+        var PRES_HEAT_TM = { ts: NOW_S - 3600, t0: NOW_S - 3600 - 6 * 86400, days: days, peak: 106, total: 721 };
+        drawFx2();
+        console.log(JSON.stringify({
+          heat: opsByCanvas.heat,
+          legend: $("heatLegend").innerHTML
+        }));
+        """
+        res_r7 = _run_node(script_replay_7d)
+        row_labels_r7 = [
+            op["txt"] for op in res_r7["heat"]
+            if op["op"] == "fillText" and op["y"] > 18 and op["textAlign"] == "left"
+        ]
+        self.assertEqual(row_labels_r7, ["REPLAY", "-1D", "-2D", "-3D", "-4D", "-5D", "-6D"])
+        self.assertIn("7-DAY REPLAY", res_r7["legend"])
+
+        # 5) tmOn=false, PRES_HEAT all zeros -> STANDBY — NO 7-DAY DETECTIONS
+        script_empty_7d = _build_interactive_replay_prefix() + """
+        var days = [];
+        for (var d = 0; d < 7; d++) {
+          var row = [];
+          for (var h = 0; h < 24; h++) row.push(0);
+          days.push(row);
+        }
+        PRES_HEAT = { ts: NOW_S, t0: NOW_S - 6 * 86400, days: days, peak: 0, total: 0 };
+        drawFx2();
+        console.log(JSON.stringify({
+          heat: opsByCanvas.heat,
+          legend: $("heatLegend").innerHTML
+        }));
+        """
+        res_empty_7d = _run_node(script_empty_7d)
+        standby_7d = [op["txt"] for op in res_empty_7d["heat"] if op["op"] == "fillText" and "STANDBY" in op["txt"]]
+        self.assertEqual(len(standby_7d), 1)
+        self.assertIn("NO 7-DAY DETECTIONS", standby_7d[0])
+        self.assertIn("7-DAY", res_empty_7d["legend"])
+
+    def test_heat_cell_inspector_hover_tap_and_keyboard_at_narrow_widths(self):
+        html = _read_index_html()
+        self.assertIn('id="heatReadout" aria-live="polite"', html)
+        self.assertIn('id="heat" width="1660" height="160" tabindex="0"', html)
+
+        for width in (340, 280):
+            script = _build_interactive_replay_prefix(wf_dim=(width, 220), heat_dim=(width, 160)) + """
+            var days = [];
+            for (var d = 0; d < 7; d++) {
+              var row = [];
+              for (var h = 0; h < 24; h++) row.push(0);
+              days.push(row);
+            }
+            days[0][14] = 315;
+            days[1][15] = 261;
+            PRES_HEAT = { ts: NOW_S, t0: NOW_S - 6 * 86400, days: days, peak: 315, total: 576 };
+            drawFx2();
+            var initialOps = opsByCanvas.heat.slice();
+            var heat = $("heat");
+            var labW = 44;
+            var cw = (""" + str(width) + """ - labW) / 24;
+            var chh = (160 - 18) / 7;
+            var x14 = labW + 14.5 * cw;
+            var y0 = 18 + 0.5 * chh;
+            heat.dispatch("mousemove", { clientX: x14, clientY: y0 });
+            var hoverReadout = $("heatReadout").textContent;
+            var hoverHighlight = opsByCanvas.heat.filter(function(o){ return o.op === "strokeRect" && o.strokeStyle === "#ffffff"; }).length;
+            heat.dispatch("mouseleave", {});
+            var leaveReadout = $("heatReadout").textContent;
+            heat.dispatch("touchstart", { touches: [{ clientX: x14, clientY: y0 }] });
+            var tapReadout = $("heatReadout").textContent;
+            heat.dispatch("mouseleave", {});
+            var tapAfterLeave = $("heatReadout").textContent;
+            heat.dispatch("keydown", { key: "ArrowRight", keyCode: 39, preventDefault: function(){} });
+            heat.dispatch("keydown", { key: "ArrowDown", keyCode: 40, preventDefault: function(){} });
+            var keyReadout = $("heatReadout").textContent;
+            heat.dispatch("keydown", { key: "Escape", keyCode: 27, preventDefault: function(){} });
+            var escReadout = $("heatReadout").textContent;
+            console.log(JSON.stringify({
+              initialOps: initialOps,
+              hoverReadout: hoverReadout,
+              hoverHighlight: hoverHighlight,
+              leaveReadout: leaveReadout,
+              tapReadout: tapReadout,
+              tapAfterLeave: tapAfterLeave,
+              keyReadout: keyReadout,
+              escReadout: escReadout
+            }));
+            """
+            res = _run_node(script)
+            cell_texts = [
+                op["txt"] for op in res["initialOps"]
+                if op["op"] == "fillText" and op["y"] > 18 and op["textAlign"] == "center"
+            ]
+            if width == 340:
+                self.assertIn("+", cell_texts)
+            else:
+                self.assertEqual(cell_texts, [])
+            self.assertIn("TODAY", res["hoverReadout"])
+            self.assertIn("14:00-14:59", res["hoverReadout"])
+            self.assertIn("315 detections", res["hoverReadout"])
+            self.assertGreater(res["hoverHighlight"], 0)
+            self.assertIn("INSPECT CELL", res["leaveReadout"])
+            self.assertIn("315 detections", res["tapReadout"])
+            self.assertIn("315 detections", res["tapAfterLeave"])
+            self.assertIn("-1D", res["keyReadout"])
+            self.assertIn("15:00-15:59", res["keyReadout"])
+            self.assertIn("261 detections", res["keyReadout"])
+            self.assertIn("INSPECT CELL", res["escReadout"])
+
+    def test_fetch_presence_heat_etag_304_replay_and_stale_indicator(self):
+        html = _read_index_html()
+        etag_block = _extract_js_block(html, "var _API_ETAGS={}", "var INS=null;")
+        fetch_block = _extract_js_block(html, "function fetchPresenceHeat(nowTs){", "function fm(){")
+        script = _build_interactive_replay_prefix() + "\n" + etag_block + "\n" + fetch_block + """
+        var VIEW = "fx";
+        var _LAST_FETCH = {};
+        var TM = { on: false, t: 0 };
+        var PRES_HEAT_REQ_ID = 0;
+        var PRES_HEAT_TM = null, PRES_HEAT_TM_NOW = null, PRES_HEAT_TM_PENDING = false, PRES_HEAT_TM_ERR = false;
+        var PRES_HEAT_OK_AT = 0, PRES_HEAT_ERR = false, PRES_HEAT_PENDING = false;
+        var calls = [];
+        var step = 0;
+        var sampleDays = [];
+        for (var d = 0; d < 7; d++) {
+          var row = [];
+          for (var h = 0; h < 24; h++) row.push(h === 10 ? (d + 1) : 0);
+          sampleDays.push(row);
+        }
+        function makeHeaders(et) {
+          return { get: function(k){ return (k.toLowerCase() === "etag") ? et : ""; } };
+        }
+        function fetch(url, opts) {
+          calls.push({ url: url, inm: (opts && opts.headers && opts.headers["If-None-Match"]) || "" });
+          step++;
+          if (step === 1) {
+            return Promise.resolve({
+              status: 200, ok: true, headers: makeHeaders('"etag-live-1"'),
+              json: function(){ return Promise.resolve({ ts: NOW_S, t0: NOW_S - 6*86400, days: sampleDays, peak: 7, total: 28 }); }
+            });
+          }
+          if (step === 2) {
+            return Promise.resolve({
+              status: 304, ok: false, headers: makeHeaders('"etag-live-1"'),
+              json: function(){ return Promise.reject(new Error("no body on 304")); }
+            });
+          }
+          if (step === 3) {
+            return Promise.reject(new Error("network timeout"));
+          }
+          return Promise.resolve({
+            status: 200, ok: true, headers: makeHeaders('"etag-replay-1"'),
+            json: function(){ return Promise.resolve({ ts: 1765990000, t0: 1765990000 - 6*86400, days: sampleDays, peak: 7, total: 28 }); }
+          });
+        }
+        fetchPresenceHeat().then(function(){
+          var leg1 = $("heatLegend").innerHTML;
+          return fetchPresenceHeat().then(function(){
+            var leg2 = $("heatLegend").innerHTML;
+            return fetchPresenceHeat().then(function(){
+              var leg3 = $("heatLegend").innerHTML;
+              TM = { on: true, t: 1765990000 };
+              return fetchPresenceHeat(1765990000).then(function(){
+                var leg4 = $("heatLegend").innerHTML;
+                console.log(JSON.stringify({
+                  calls: calls,
+                  leg1: leg1,
+                  leg2: leg2,
+                  leg3: leg3,
+                  leg4: leg4,
+                  hasLive: !!PRES_HEAT,
+                  hasReplay: !!PRES_HEAT_TM,
+                  okAt: PRES_HEAT_OK_AT
+                }));
+              });
+            });
+          });
+        });
+        """
+        res = _run_node(script)
+        self.assertEqual(res["calls"][0]["url"], "/api/presence_heat")
+        self.assertEqual(res["calls"][0]["inm"], "")
+        self.assertEqual(res["calls"][1]["url"], "/api/presence_heat")
+        self.assertEqual(res["calls"][1]["inm"], '"etag-live-1"')
+        self.assertEqual(res["calls"][2]["inm"], '"etag-live-1"')
+        self.assertEqual(res["calls"][3]["url"], "/api/presence_heat?now=1765990000")
+        self.assertNotIn("STALE", res["leg1"])
+        self.assertNotIn("STALE", res["leg2"])
+        self.assertIn("STALE", res["leg3"])
+        self.assertIn("LAST OK", res["leg3"])
+        self.assertIn("7-DAY REPLAY", res["leg4"])
+        self.assertTrue(res["hasLive"])
+        self.assertTrue(res["hasReplay"])
+        self.assertGreater(res["okAt"], 0)
 
 
 if __name__ == "__main__":
