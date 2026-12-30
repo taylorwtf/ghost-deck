@@ -4206,6 +4206,192 @@ class TestRfmapSoakRunnerAndHardenedGates(unittest.TestCase):
         self.assertEqual(g3["production_restarts"], 2)
         self.assertIn("production restarts 2 > allowed 0", g3["reason"])
 
+    def test_run_soak_detects_overlapping_restart_and_fails_gate_3(self) -> None:
+        out_dir = self.tmpdir / "soak_overlap_restart"
+        now_mono = [1000.0]
+        step = [0]
+
+        def _fake_sleep(sec: float) -> None:
+            now_mono[0] += sec
+
+        def _fake_sample() -> Dict[str, Any]:
+            idx = step[0]
+            step[0] += 1
+            if idx == 0:
+                deck_pids = [100]
+            elif idx == 1:
+                deck_pids = [100, 101]
+            else:
+                deck_pids = [101]
+            return {
+                "ts": f"2026-01-01T00:{idx:02d}:00Z",
+                "production_rss_mb": 160.0,
+                "lab_rss_mb": 20.0,
+                "total_rss_mb": 180.0,
+                "mem_available_mb": 800.0,
+                "process_count": 4,
+                "tracked_pids": {
+                    "deck_server.py": deck_pids,
+                    "rf_collector.py": [102],
+                    "lte_watch.py": [103],
+                },
+            }
+
+        report = rfmap_soak.run_soak(
+            samples_count=21,
+            interval_sec=60.0,
+            out_dir=out_dir,
+            sample_fn=_fake_sample,
+            oom_fn=lambda: {"accessible": True, "oom_events": []},
+            sleep_fn=_fake_sleep,
+            monotonic_fn=lambda: now_mono[0],
+        )
+
+        self.assertEqual(report["status"], "FAIL")
+        self.assertEqual(
+            report["production_restarts"],
+            {"deck_server.py": 1, "rf_collector.py": 0, "lte_watch.py": 0},
+        )
+        self.assertEqual(report["restarted_processes"], ["deck_server.py"])
+
+        g3 = rfmap_gates.evaluate_gate_3(out_dir)
+        self.assertEqual(g3["status"], "FAIL")
+        self.assertEqual(g3["production_restarts"], 1)
+        self.assertIn("production restarts 1 > allowed 0", g3["reason"])
+
+    def test_run_soak_detects_multi_sample_overlap_and_split_worker_respawn(self) -> None:
+        out_dir = self.tmpdir / "soak_multi_overlap"
+        now_mono = [2000.0]
+        seq = iter(
+            [
+                {"deck_server.py": [100], "rf_collector.py": [200, 201], "lte_watch.py": []},
+                {"deck_server.py": [100, 101], "rf_collector.py": [200], "lte_watch.py": []},
+                {"deck_server.py": [100, 101], "rf_collector.py": [200], "lte_watch.py": []},
+                {"deck_server.py": [100, 101], "rf_collector.py": [200, 202], "lte_watch.py": []},
+                {"deck_server.py": [101], "rf_collector.py": [200, 202], "lte_watch.py": []},
+            ]
+        )
+
+        def _fake_sleep(sec: float) -> None:
+            now_mono[0] += sec
+
+        def _fake_sample() -> Dict[str, Any]:
+            return {
+                "ts": "2026-01-01T00:00:00Z",
+                "production_rss_mb": 160.0,
+                "lab_rss_mb": 20.0,
+                "total_rss_mb": 180.0,
+                "mem_available_mb": 800.0,
+                "process_count": 3,
+                "tracked_pids": next(seq),
+            }
+
+        report = rfmap_soak.run_soak(
+            samples_count=5,
+            interval_sec=300.0,
+            out_dir=out_dir,
+            sample_fn=_fake_sample,
+            oom_fn=lambda: {"accessible": True, "oom_events": []},
+            sleep_fn=_fake_sleep,
+            monotonic_fn=lambda: now_mono[0],
+        )
+
+        self.assertEqual(report["status"], "FAIL")
+        self.assertEqual(
+            report["production_restarts"],
+            {"deck_server.py": 1, "rf_collector.py": 1, "lte_watch.py": 0},
+        )
+        self.assertEqual(
+            report["restarted_processes"], ["deck_server.py", "rf_collector.py"]
+        )
+
+        g3 = rfmap_gates.evaluate_gate_3(out_dir)
+        self.assertEqual(g3["status"], "FAIL")
+        self.assertEqual(g3["production_restarts"], 2)
+
+    def test_run_soak_ignores_transient_child_and_counts_parent_replacement(self) -> None:
+        out_child = self.tmpdir / "soak_transient_child"
+        now_mono = [3000.0]
+        seq_child = iter(
+            [
+                {"deck_server.py": [100], "rf_collector.py": [102], "lte_watch.py": [103]},
+                {"deck_server.py": [100, 101], "rf_collector.py": [102], "lte_watch.py": [103]},
+                {"deck_server.py": [100], "rf_collector.py": [102], "lte_watch.py": [103]},
+            ]
+        )
+
+        def _fake_sleep(sec: float) -> None:
+            now_mono[0] += sec
+
+        report_child = rfmap_soak.run_soak(
+            samples_count=3,
+            interval_sec=600.0,
+            out_dir=out_child,
+            sample_fn=lambda: {
+                "ts": "2026-01-01T00:00:00Z",
+                "production_rss_mb": 160.0,
+                "lab_rss_mb": 20.0,
+                "total_rss_mb": 180.0,
+                "mem_available_mb": 800.0,
+                "process_count": 4,
+                "tracked_pids": next(seq_child),
+            },
+            oom_fn=lambda: {"accessible": True, "oom_events": []},
+            sleep_fn=_fake_sleep,
+            monotonic_fn=lambda: now_mono[0],
+        )
+
+        self.assertEqual(report_child["status"], "PASS")
+        self.assertEqual(
+            report_child["production_restarts"],
+            {"deck_server.py": 0, "rf_collector.py": 0, "lte_watch.py": 0},
+        )
+        self.assertEqual(report_child["restarted_processes"], [])
+        g3_child = rfmap_gates.evaluate_gate_3(out_child)
+        self.assertEqual(g3_child["status"], "PASS", g3_child)
+        self.assertEqual(g3_child["production_restarts"], 0)
+
+        out_both = self.tmpdir / "soak_child_and_parent_replace"
+        now_mono_both = [4000.0]
+        seq_both = iter(
+            [
+                {"deck_server.py": [100], "rf_collector.py": [102], "lte_watch.py": [103]},
+                {"deck_server.py": [100, 101], "rf_collector.py": [102], "lte_watch.py": [103]},
+                {"deck_server.py": [200], "rf_collector.py": [102], "lte_watch.py": [103]},
+            ]
+        )
+
+        def _fake_sleep_both(sec: float) -> None:
+            now_mono_both[0] += sec
+
+        report_both = rfmap_soak.run_soak(
+            samples_count=3,
+            interval_sec=600.0,
+            out_dir=out_both,
+            sample_fn=lambda: {
+                "ts": "2026-01-01T00:00:00Z",
+                "production_rss_mb": 160.0,
+                "lab_rss_mb": 20.0,
+                "total_rss_mb": 180.0,
+                "mem_available_mb": 800.0,
+                "process_count": 4,
+                "tracked_pids": next(seq_both),
+            },
+            oom_fn=lambda: {"accessible": True, "oom_events": []},
+            sleep_fn=_fake_sleep_both,
+            monotonic_fn=lambda: now_mono_both[0],
+        )
+
+        self.assertEqual(report_both["status"], "FAIL")
+        self.assertEqual(
+            report_both["production_restarts"],
+            {"deck_server.py": 1, "rf_collector.py": 0, "lte_watch.py": 0},
+        )
+        self.assertEqual(report_both["restarted_processes"], ["deck_server.py"])
+        g3_both = rfmap_gates.evaluate_gate_3(out_both)
+        self.assertEqual(g3_both["status"], "FAIL")
+        self.assertEqual(g3_both["production_restarts"], 1)
+
     def test_run_soak_detects_new_oom_events_and_cli_help(self) -> None:
         out_dir = self.tmpdir / "soak_oom"
         now_mono = [0.0]
