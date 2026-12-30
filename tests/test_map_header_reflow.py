@@ -164,6 +164,7 @@ class TestMapHeaderReflowStaticGuards(unittest.TestCase):
         self.assertIn("display:flex", edit_aside_720.group(0))
         self.assertIn("width:100%", edit_aside_720.group(0))
         self.assertIn("max-width:100%", edit_aside_720.group(0))
+        self.assertIn("max-height:80vh", edit_aside_720.group(0))
         self.assertIn("border-top:", edit_aside_720.group(0))
 
         # Chrome 56: no inset or flex gap in new/updated media-query or tray-tools rules
@@ -171,6 +172,7 @@ class TestMapHeaderReflowStaticGuards(unittest.TestCase):
         tray_tools_btn = re.search(r"\.amap \.tray-tools>button\{[^}]*\}", css)
         self.assertIsNotNone(tray_tools, "Expected .amap .tray-tools CSS rule")
         self.assertIsNotNone(tray_tools_btn, "Expected .amap .tray-tools>button CSS rule")
+        self.assertIn("padding:6px 14px", tray_tools.group(0))
         self.assertIn("margin:3px 6px 3px 0", tray_tools_btn.group(0))
 
         for snippet in (block_1100, block_720, tray_tools.group(0), tray_tools_btn.group(0)):
@@ -189,25 +191,37 @@ class TestMapHeaderReflowStaticGuards(unittest.TestCase):
         self.assertIn("min-height:44px", item_input.group(0))
         self.assertIn("min-width:0", item_input.group(0))
 
-        # #aside rem scaling, overflow clipping, #tray 120px floor, and #hint bounded scroll + keyboard focusability
+        # #aside rem scaling, overflow clipping, #tray 120px base / 270px edit floor, and #hint bounded scroll + keyboard focusability
         aside_rule = re.search(r"\.amap aside\{[^}]*\}", css, re.DOTALL)
         tray_rule = re.search(r"\.amap #tray\{[^}]*\}", css, re.DOTALL)
+        edit_tray_rule = re.search(r"\.amap\.edit #tray\{[^}]*\}", css, re.DOTALL)
         hint_rule = re.search(r"\.amap #hint\{[^}]*\}", css, re.DOTALL)
-        edit_nm_rule = re.search(r"\.amap\.edit \.item \.nm\{[^}]*\}", css, re.DOTALL)
+        item_nm_rule = re.search(r"\.amap \.item \.nm\{[^}]*\}", css, re.DOTALL)
+        item_sub_rule = re.search(r"\.amap \.item \.sub\{[^}]*\}", css, re.DOTALL)
         self.assertIsNotNone(aside_rule, "Expected .amap aside rule")
         self.assertIsNotNone(tray_rule, "Expected .amap #tray rule")
+        self.assertIsNotNone(edit_tray_rule, "Expected .amap.edit #tray rule")
         self.assertIsNotNone(hint_rule, "Expected .amap #hint rule")
-        self.assertIsNotNone(edit_nm_rule, "Expected .amap.edit .item .nm rule")
+        self.assertIsNotNone(item_nm_rule, "Expected .amap .item .nm rule")
+        self.assertIsNotNone(item_sub_rule, "Expected .amap .item .sub rule")
+        self.assertIsNone(
+            re.search(r"\.amap\.edit \.item \.nm\{[^}]*\}", css, re.DOTALL),
+            "Duplicate .amap.edit .item .nm rule should be removed now that .amap .item .nm wraps in both modes",
+        )
         self.assertIn("width:20rem", aside_rule.group(0))
         self.assertIn("flex:0 0 20rem", aside_rule.group(0))
         self.assertIn("max-width:40%", aside_rule.group(0))
         self.assertIn("overflow:hidden", aside_rule.group(0))
-        self.assertIn("white-space:normal", edit_nm_rule.group(0))
-        self.assertIn("word-wrap:break-word", edit_nm_rule.group(0))
-        self.assertIn("overflow-wrap:break-word", edit_nm_rule.group(0))
-        self.assertIn("text-overflow:clip", edit_nm_rule.group(0))
-        self.assertIn("line-height:1.25", edit_nm_rule.group(0))
+        self.assertIn("min-width:0", item_nm_rule.group(0))
+        self.assertIn("white-space:normal", item_nm_rule.group(0))
+        self.assertIn("word-wrap:break-word", item_nm_rule.group(0))
+        self.assertIn("overflow-wrap:break-word", item_nm_rule.group(0))
+        self.assertIn("text-overflow:clip", item_nm_rule.group(0))
+        self.assertIn("line-height:1.25", item_nm_rule.group(0))
+        self.assertIn("flex:0 0 auto", item_sub_rule.group(0))
+        self.assertIn("white-space:nowrap", item_sub_rule.group(0))
         self.assertIn("min-height:120px", tray_rule.group(0))
+        self.assertIn("min-height:270px", edit_tray_rule.group(0))
         self.assertIn("flex:0 1 auto", hint_rule.group(0))
         self.assertIn("min-height:0", hint_rule.group(0))
         self.assertIn("max-height:120px", hint_rule.group(0))
@@ -225,8 +239,10 @@ class TestMapHeaderReflowStaticGuards(unittest.TestCase):
             aside_rule.group(0),
             edit_aside_1100.group(0),
             edit_aside_720.group(0),
-            edit_nm_rule.group(0),
+            item_nm_rule.group(0),
+            item_sub_rule.group(0),
             tray_rule.group(0),
+            edit_tray_rule.group(0),
             hint_rule.group(0),
         ):
             self.assertIsNone(re.search(r"\binset\s*:", snippet), f"Chrome 56 guard: found inset in {snippet}")
@@ -890,9 +906,12 @@ class TestMapHeaderReflowBrowser(unittest.TestCase):
                             const amap = document.querySelector('.amap');
                             const aside = document.getElementById('aside');
                             const tray = document.getElementById('tray');
+                            const tools = tray.querySelector('.tray-tools');
                             const hint = document.getElementById('hint');
                             const trayRect = tray.getBoundingClientRect();
+                            const toolsRect = tools ? tools.getBoundingClientRect() : null;
                             const hintRect = hint.getBoundingClientRect();
+                            const roomListVisibleH = toolsRect ? (trayRect.bottom - toolsRect.bottom) : 0;
                             const controls = Array.from(tray.querySelectorAll('button, input'));
                             let visibleInTray = 0;
                             for (const el of controls) {
@@ -916,6 +935,8 @@ class TestMapHeaderReflowBrowser(unittest.TestCase):
                                 trayClientH: tray.clientHeight,
                                 trayScrollH: tray.scrollHeight,
                                 trayOverflowY: getComputedStyle(tray).overflowY,
+                                toolsH: toolsRect ? toolsRect.height : 0,
+                                roomListVisibleH,
                                 hintH: hintRect.height,
                                 hintClientH: hint.clientHeight,
                                 hintScrollH: hint.scrollHeight,
@@ -933,6 +954,16 @@ class TestMapHeaderReflowBrowser(unittest.TestCase):
                         m["trayH"],
                         120.0 - tol,
                         f"#tray collapsed below 120px at 200% on {width}x{height}: {m}",
+                    )
+                    self.assertGreaterEqual(
+                        m["trayH"],
+                        270.0 - tol,
+                        f"#tray collapsed below 270px edit floor at 200% on {width}x{height}: {m}",
+                    )
+                    self.assertGreaterEqual(
+                        m["roomListVisibleH"],
+                        140.0 - tol,
+                        f"Visible room list height below .tray-tools < 140px at 200% on {width}x{height}: {m}",
                     )
                     self.assertEqual(m["trayOverflowY"], "auto")
                     self.assertGreater(
@@ -989,15 +1020,139 @@ class TestMapHeaderReflowBrowser(unittest.TestCase):
                     page.evaluate("(sz) => { document.documentElement.style.fontSize = sz; }", root_px)
                     page.wait_for_timeout(60)
 
-                    # Live Mode on desktop preserves single-line nowrap lamp labels
-                    if width > 1100 and root_px == "16px":
-                        live_nm_ws = page.evaluate(
+                    # Live Mode on desktop wraps long descriptive lamp names with synchronized native tooltips
+                    if width > 1100:
+                        live_m = page.evaluate(
                             """() => {
-                                const nm = document.querySelector('#tray .item .nm');
-                                return nm ? getComputedStyle(nm).whiteSpace : null;
+                                const core = window.amap && window.amap.core;
+                                if (!core) return null;
+                                const longNames = {
+                                    "light.living_room_lr1": "Living Room North Window Floor Lamp Left",
+                                    "light.kitchen_ki1": "Kitchen Countertop Undercabinet Accent Strip East",
+                                };
+                                const firstUnbroken = core.L && core.L.lights && core.L.lights[2]
+                                    ? core.L.lights[2].e
+                                    : null;
+                                const states = Object.assign({}, core.states || {});
+                                states["light.living_room_lr1"] = Object.assign({}, states["light.living_room_lr1"] || {}, {
+                                    entity_id: "light.living_room_lr1",
+                                    state: "on",
+                                    attributes: Object.assign(
+                                        {},
+                                        (states["light.living_room_lr1"] && states["light.living_room_lr1"].attributes) || {},
+                                        { friendly_name: longNames["light.living_room_lr1"], brightness: 180 }
+                                    ),
+                                });
+                                states["light.kitchen_ki1"] = Object.assign({}, states["light.kitchen_ki1"] || {}, {
+                                    entity_id: "light.kitchen_ki1",
+                                    state: "unavailable",
+                                    attributes: Object.assign(
+                                        {},
+                                        (states["light.kitchen_ki1"] && states["light.kitchen_ki1"].attributes) || {},
+                                        { friendly_name: longNames["light.kitchen_ki1"] }
+                                    ),
+                                });
+                                if (firstUnbroken && !longNames[firstUnbroken]) {
+                                    states[firstUnbroken] = {
+                                        entity_id: firstUnbroken,
+                                        state: "off",
+                                        attributes: {
+                                            friendly_name: "unbroken_very_long_descriptive_ceiling_fixture_identifier_01",
+                                        },
+                                    };
+                                }
+                                core.states = states;
+                                core.paintTray();
+
+                                const aside = document.getElementById('aside');
+                                const tray = document.getElementById('tray');
+                                const asideRect = aside.getBoundingClientRect();
+                                const items = Array.from(tray.querySelectorAll('.item')).map((row) => {
+                                    const nm = row.querySelector('.nm');
+                                    const sub = row.querySelector('.sub');
+                                    const nmRect = nm.getBoundingClientRect();
+                                    const subRect = sub.getBoundingClientRect();
+                                    const nmCs = getComputedStyle(nm);
+                                    const subCs = getComputedStyle(sub);
+                                    return {
+                                        entity: row.dataset.light || '',
+                                        text: nm.textContent,
+                                        title: nm.title,
+                                        whiteSpace: nmCs.whiteSpace,
+                                        textOverflow: nmCs.textOverflow,
+                                        clientW: nm.clientWidth,
+                                        scrollW: nm.scrollWidth,
+                                        clientH: nm.clientHeight,
+                                        scrollH: nm.scrollHeight,
+                                        nmRight: nmRect.right,
+                                        subText: sub.textContent,
+                                        subWhiteSpace: subCs.whiteSpace,
+                                        subLeft: subRect.left,
+                                        subRight: subRect.right,
+                                    };
+                                });
+
+                                // Verify cached-item update branch refreshes nm.title when friendly_name changes
+                                const updatedName = "Living Room North Window Floor Lamp Updated Suffix";
+                                core.states["light.living_room_lr1"] = Object.assign({}, core.states["light.living_room_lr1"], {
+                                    attributes: Object.assign({}, core.states["light.living_room_lr1"].attributes, {
+                                        friendly_name: updatedName,
+                                    }),
+                                });
+                                core.paintTray();
+                                const updatedNm = tray.querySelector('.item[data-light="light.living_room_lr1"] .nm');
+                                const updatedCheck = updatedNm
+                                    ? { text: updatedNm.textContent, title: updatedNm.title, expected: updatedName }
+                                    : null;
+
+                                return {
+                                    asideScrollW: aside.scrollWidth,
+                                    asideClientW: aside.clientWidth,
+                                    asideRight: asideRect.right,
+                                    items,
+                                    updatedCheck,
+                                };
                             }"""
                         )
-                        self.assertEqual(live_nm_ws, "nowrap")
+                        self.assertIsNotNone(live_m, f"Expected live tray metrics at {width}x{height} {root_px}")
+                        self.assertLessEqual(
+                            live_m["asideScrollW"],
+                            live_m["asideClientW"] + tol,
+                            f"Live #aside horizontal overflow at {width}x{height} {root_px}: {live_m}",
+                        )
+                        self.assertGreaterEqual(len(live_m["items"]), 2)
+                        seen_entities = {it["entity"]: it for it in live_m["items"]}
+                        self.assertIn("light.living_room_lr1", seen_entities)
+                        self.assertIn("light.kitchen_ki1", seen_entities)
+                        self.assertEqual(seen_entities["light.kitchen_ki1"]["subText"], "no link")
+                        for it in live_m["items"]:
+                            self.assertEqual(it["whiteSpace"], "normal", f"Live lamp label not wrapping: {it}")
+                            self.assertEqual(it["textOverflow"], "clip", f"Live lamp label text-overflow not clip: {it}")
+                            self.assertEqual(it["title"], it["text"], f"Live lamp tooltip not synced: {it}")
+                            self.assertLessEqual(
+                                it["scrollW"],
+                                it["clientW"] + tol,
+                                f"Live lamp label horizontally clipped at {width}x{height} {root_px}: {it}",
+                            )
+                            self.assertLessEqual(
+                                it["scrollH"],
+                                it["clientH"] + tol,
+                                f"Live lamp label vertically clipped at {width}x{height} {root_px}: {it}",
+                            )
+                            self.assertEqual(it["subWhiteSpace"], "nowrap", f"Live .sub status wrapped: {it}")
+                            self.assertLessEqual(
+                                it["nmRight"],
+                                it["subLeft"] + tol,
+                                f"Live .nm overlapped .sub at {width}x{height} {root_px}: {it}",
+                            )
+                            self.assertLessEqual(
+                                it["subRight"],
+                                live_m["asideRight"] + tol,
+                                f"Live .sub clipped right at {width}x{height} {root_px}: {it}",
+                            )
+                        self.assertIsNotNone(live_m["updatedCheck"])
+                        self.assertEqual(live_m["updatedCheck"]["text"], live_m["updatedCheck"]["expected"])
+                        self.assertEqual(live_m["updatedCheck"]["title"], live_m["updatedCheck"]["expected"])
 
                     page.click("#bEdit")
                     page.wait_for_selector(".amap.edit #addRoom", state="visible")
