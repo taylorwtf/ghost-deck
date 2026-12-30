@@ -64,10 +64,12 @@ verify_trusted_dir() {
     TRUST_ERR="failed to stat mode for directory $_dir"
     return 1
   }
-  if [ $(( (0$_mode) & 0022 )) -ne 0 ]; then
-    TRUST_ERR="directory $_dir has unsafe mode $_mode (group/world-writable)"
-    return 1
-  fi
+  case "$_mode" in
+    *[2367]?|*[2367])
+      TRUST_ERR="directory $_dir has unsafe mode $_mode (group/world-writable)"
+      return 1
+      ;;
+  esac
 
   return 0
 }
@@ -110,10 +112,12 @@ verify_trusted_script() {
     TRUST_ERR="failed to stat mode for script $_script"
     return 1
   }
-  if [ $(( (0$_mode) & 0022 )) -ne 0 ]; then
-    TRUST_ERR="script $_script has unsafe mode $_mode (group/world-writable)"
-    return 1
-  fi
+  case "$_mode" in
+    *[2367]?|*[2367])
+      TRUST_ERR="script $_script has unsafe mode $_mode (group/world-writable)"
+      return 1
+      ;;
+  esac
 
   return 0
 }
@@ -131,6 +135,11 @@ check_wifi_motion_lab_target() {
 
   _lab_dir=$(dirname "$_lab_script")
   _deck_dir=$(dirname "$_lab_dir")
+  _repo_root=$(dirname "$_deck_dir")
+  if ! verify_trusted_dir "$_repo_root" "$_target_uid"; then
+    TRUST_ERR="repo root $TRUST_ERR"
+    return 1
+  fi
   if ! verify_trusted_dir "$_deck_dir" "$_target_uid"; then
     TRUST_ERR="deck $TRUST_ERR"
     return 1
@@ -142,6 +151,7 @@ check_wifi_motion_lab_target() {
 
   for _lab_mod in \
     "$_lab_dir/runtime.py" \
+    "$_lab_dir/validation.py" \
     "$_lab_dir/terminal_layout.py" \
     "$_lab_dir/wifi_sockets.py" \
     "$_deck_dir/terminal_layout.py"

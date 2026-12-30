@@ -24,6 +24,9 @@
   #tray:focus,.amap #hint:focus{outline-offset:-2px}
   .amap input:focus,.amap select:focus,.amap textarea:focus,.amap .item input:focus,.amap dialog input:focus,.amap dialog select:focus,.amap dialog textarea:focus,#deckAuthInput:focus{border-color:#2dccd3;border-color:var(--ui-border-active,#2dccd3)}
   .amap button.solid:focus,#deckAuthBtn:focus{box-shadow:0 0 0 2px #05070B}
+  @media (prefers-reduced-motion: reduce){
+    html,body,#amap-root,#amap-root *,#amap-root *::before,#amap-root *::after,#deckAuthOverlay,#deckAuthOverlay *,.amap,.amap *,.amap *::before,.amap *::after{animation:none !important;transition:none !important}
+  }
 </style>
 </head>
 <body>
@@ -283,8 +286,9 @@ if (typeof Blob !== "undefined" && !Blob.prototype.text) {
     };
   }
 
+  window.__AMAP_DEFAULT_ORIGIN = location.origin + "/ham";
   try { localStorage.removeItem("amap_token"); } catch (e) {}
-  localStorage.setItem("amap_origin", location.origin + "/ham");
+  try { localStorage.setItem("amap_origin", window.__AMAP_DEFAULT_ORIGIN); } catch (e) {}
   var MAP_LOAD_TIMEOUT_MS = 10000;
   var MAP_RETRY_BASE_MS = 2000;
   var MAP_RETRY_MAX_MS = 30000;

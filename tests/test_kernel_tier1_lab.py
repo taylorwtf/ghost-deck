@@ -3414,6 +3414,165 @@ class TestPrimaMonitorProbe(unittest.TestCase):
         self.assertEqual(len(closed_fds), 1)
         self.assertFalse(Path(created_tmp[0]).exists())
 
+    def test_clamp_duration_rejects_invalid_and_clamps_positive_finite(self) -> None:
+        for bad_duration in (
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            0,
+            0.0,
+            -0.0,
+            -1.0,
+            True,
+            False,
+        ):
+            with self.subTest(duration_s=bad_duration):
+                with self.assertRaises(ValueError):
+                    prima_monitor_probe._clamp_duration(bad_duration)
+
+        self.assertEqual(
+            prima_monitor_probe._clamp_duration(0.05),
+            prima_monitor_probe.MIN_DURATION_S,
+        )
+        self.assertEqual(prima_monitor_probe._clamp_duration(5.0), 5.0)
+        self.assertEqual(
+            prima_monitor_probe._clamp_duration(120.0),
+            prima_monitor_probe.MAX_DURATION_S,
+        )
+
+    def test_run_probe_rejects_invalid_duration_and_max_frames_before_mutating_con_mode(
+        self,
+    ) -> None:
+        lock_file = self.tmpdir / "validation_lock.lock"
+
+        invalid_durations: tuple[object, ...] = (
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            0,
+            0.0,
+            -2.5,
+            True,
+            False,
+        )
+        for bad_duration in invalid_durations:
+            with self.subTest(kind="duration_s", value=bad_duration):
+                with mock.patch.object(
+                    prima_monitor_probe, "write_con_mode"
+                ) as mock_write:
+                    with self.assertRaises(ValueError):
+                        prima_monitor_probe.run_probe(
+                            env=self.env_on,
+                            execute=True,
+                            duration_s=bad_duration,  # type: ignore[arg-type]
+                            con_mode_path=self.con_mode,
+                            usb_state_path=self.usb_state,
+                            usb_functions_path=self.usb_functions,
+                            lock_path=lock_file,
+                        )
+                mock_write.assert_not_called()
+                self.assertEqual(self.con_mode.read_text(encoding="utf-8").strip(), "0")
+                self.assertFalse(lock_file.exists())
+
+        invalid_max_frames: tuple[object, ...] = (
+            0,
+            -1,
+            -5,
+            True,
+            False,
+            1.5,
+            float("nan"),
+            float("inf"),
+        )
+        for bad_max_frames in invalid_max_frames:
+            with self.subTest(kind="max_frames", value=bad_max_frames):
+                with mock.patch.object(
+                    prima_monitor_probe, "write_con_mode"
+                ) as mock_write:
+                    with self.assertRaises(ValueError):
+                        prima_monitor_probe.run_probe(
+                            env=self.env_on,
+                            execute=True,
+                            duration_s=1.0,
+                            max_frames=bad_max_frames,  # type: ignore[arg-type]
+                            con_mode_path=self.con_mode,
+                            usb_state_path=self.usb_state,
+                            usb_functions_path=self.usb_functions,
+                            lock_path=lock_file,
+                        )
+                mock_write.assert_not_called()
+                self.assertEqual(self.con_mode.read_text(encoding="utf-8").strip(), "0")
+                self.assertFalse(lock_file.exists())
+
+    def test_build_arg_parser_rejects_invalid_duration_and_max_frames(self) -> None:
+        parser = prima_monitor_probe.build_arg_parser()
+
+        for bad_argv in (
+            ["--duration-s", "nan"],
+            ["--duration-s", "inf"],
+            ["--duration-s", "-inf"],
+            ["--duration-s", "0"],
+            ["--duration-s", "-1"],
+            ["--max-frames", "0"],
+            ["--max-frames", "-5"],
+            ["--max-frames", "1.5"],
+            ["--max-frames", "nan"],
+            ["--max-frames", "true"],
+        ):
+            with self.subTest(argv=bad_argv):
+                with contextlib.redirect_stderr(io.StringIO()):
+                    with self.assertRaises(SystemExit) as ctx:
+                        parser.parse_args(bad_argv)
+                self.assertNotEqual(ctx.exception.code, 0)
+
+        parsed = parser.parse_args(["--duration-s", "120.0", "--max-frames", "1"])
+        self.assertEqual(parsed.duration_s, 120.0)
+        self.assertEqual(parsed.max_frames, 1)
+
+        parsed_small = parser.parse_args(["--duration-s", "0.05", "--max-frames", "64"])
+        self.assertEqual(parsed_small.duration_s, 0.05)
+        self.assertEqual(parsed_small.max_frames, 64)
+
+    def test_capture_helpers_reject_non_positive_or_boolean_max_frames(self) -> None:
+        sys_net = self.tmpdir / "sys_net_invalid_max_frames"
+        (sys_net / "wlan0").mkdir(parents=True)
+        (sys_net / "wlan0" / "type").write_text("803\n", encoding="utf-8")
+
+        runner_called = False
+
+        def unexpected_runner(
+            cmd: list[str], timeout_s: float
+        ) -> prima_monitor_probe.CommandResult:
+            nonlocal runner_called
+            runner_called = True
+            return prima_monitor_probe.CommandResult(returncode=0)
+
+        for bad_max_frames in (0, -3, True, False, 1.5):
+            with self.subTest(helper="tcpdump", max_frames=bad_max_frames):
+                with self.assertRaises(ValueError):
+                    prima_monitor_probe._capture_with_tcpdump(
+                        "wlan0",
+                        1.0,
+                        bad_max_frames,  # type: ignore[arg-type]
+                        tcpdump_path="/usr/sbin/tcpdump",
+                        command_runner=unexpected_runner,
+                        sys_net_root=sys_net,
+                    )
+                self.assertFalse(runner_called)
+
+            with self.subTest(helper="af_packet", max_frames=bad_max_frames):
+                with mock.patch.object(
+                    prima_monitor_probe.socket, "socket"
+                ) as mock_socket:
+                    with self.assertRaises(ValueError):
+                        prima_monitor_probe._capture_with_af_packet(
+                            "wlan0",
+                            1.0,
+                            bad_max_frames,  # type: ignore[arg-type]
+                            sys_net_root=sys_net,
+                        )
+                mock_socket.assert_not_called()
+
 
 
 if __name__ == "__main__":
