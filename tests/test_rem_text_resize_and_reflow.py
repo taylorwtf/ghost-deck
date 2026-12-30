@@ -954,7 +954,7 @@ class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
                     INS = {
                         contacts: {
                             "w:aa:bb:cc:dd:ee:01": {
-                                label: "HIGH-VOLUME-AP",
+                                label: "CORP_GUEST_WIFI_NORTH_TOWER_5GHZ",
                                 last_ago: 5,
                                 dwell_h: 12.0,
                                 slope: 0.1,
@@ -962,7 +962,7 @@ class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
                                 hours: [0, 1, 5, 9, 10, 42, 99, 100, 250, 0, 0, 3, 18, 75, 120, 0, 2, 7, 14, 55, 88, 101, 0, 6]
                             },
                             "b:11:22:33:44:55:66": {
-                                label: "SPARSE-BEACON",
+                                label: "XFINITY_MESH_SECTOR_7_5G",
                                 last_ago: 45,
                                 dwell_h: 4.5,
                                 slope: -0.2,
@@ -987,8 +987,24 @@ class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
                             var rows = Array.from(document.querySelectorAll('#presGrid .prow'));
                             var rowStats = [];
                             var clipped = [];
+                            var plClipped = [];
+                            var plTitles = [];
                             var labelsSeen = [];
                             for (var i = 0; i < rows.length; i++) {
+                                var pl = rows[i].querySelector('.pl');
+                                if (pl) {
+                                    var plText = (pl.textContent || '').trim();
+                                    var plTitle = pl.getAttribute('title') || '';
+                                    plTitles.push({ text: plText, title: plTitle });
+                                    if (pl.scrollWidth > pl.clientWidth + 0.5) {
+                                        plClipped.push({
+                                            row: i,
+                                            text: plText,
+                                            clientW: pl.clientWidth,
+                                            scrollW: pl.scrollWidth,
+                                        });
+                                    }
+                                }
                                 var cells = Array.from(rows[i].querySelectorAll('.ph i'));
                                 var widths = cells.map(c => c.getBoundingClientRect().width);
                                 rowStats.push({
@@ -1039,6 +1055,8 @@ class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
                                 docScrollW: docScrollW,
                                 rowStats: rowStats,
                                 clipped: clipped,
+                                plClipped: plClipped,
+                                plTitles: plTitles,
                                 labelsSeen: labelsSeen,
                             };
                         }"""
@@ -1048,6 +1066,15 @@ class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
                     self.assertIn("42", m["labelsSeen"])
                     self.assertIn("99+", m["labelsSeen"])
                     self.assertEqual(m["clipped"], [], f"Clipped .ph-n labels at {root_px}: {m['clipped']}")
+                    self.assertEqual(m["plClipped"], [], f"Clipped .prow .pl labels at {root_px}: {m['plClipped']}")
+                    self.assertEqual(len(m["plTitles"]), 2)
+                    for item in m["plTitles"]:
+                        self.assertTrue(item["title"], f"Empty .pl title at {root_px}: {item}")
+                        self.assertEqual(item["title"], item["text"], f"Mismatched .pl title at {root_px}: {item}")
+                    self.assertEqual(
+                        [item["title"] for item in m["plTitles"]],
+                        ["CORP_GUEST_WIFI_NORTH_TOWER_5GHZ", "XFINITY_MESH_SECTOR_7_5G"],
+                    )
                     self.assertEqual(len(m["rowStats"]), 2)
                     for idx, rs in enumerate(m["rowStats"]):
                         self.assertEqual(rs["count"], 24, f"Row {idx} expected 24 cells at {root_px}")

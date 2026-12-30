@@ -284,6 +284,9 @@ canvas{display:block;max-width:100%;height:auto}
 .ledger-row:last-child{border-bottom:none}
 .ledger-main{flex:1 1 14rem;min-width:0;max-width:100%;margin:0 0.75rem 0.125rem 0;color:#e8ecf4;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .ledger-vault .ledger-main{color:#c8d3e6;font-family:'JetBrains Mono','SF Mono',Menlo,Consolas,monospace;font-size:0.75rem}
+.ledger-pres{cursor:pointer}
+.ledger-pres:hover{background:rgba(45,204,211,0.06)}
+.ledger-pres .ledger-main{white-space:normal;overflow:visible;text-overflow:clip;overflow-wrap:break-word;word-wrap:break-word;word-break:break-word}
 .ledger-meta{display:flex;flex-wrap:wrap;align-items:center;flex:0 1 auto;min-width:0;max-width:100%}
 .ledger-vault .ledger-meta{flex:0 1 21.5rem}
 .ledger-pres .ledger-meta{flex:0 1 23.5rem}
@@ -402,7 +405,7 @@ body.night #stage > *,body.night #deckAuthOverlay{filter:sepia(0.85) hue-rotate(
 #presGrid{max-height:740px;overflow-y:auto;overflow-x:auto;margin-top:8px;background:#050810;border:1px solid #1a202e;border-radius:2px;padding:4px 12px}
 .prow{display:flex;align-items:center;min-width:70rem;box-sizing:border-box;padding:6px 0;border-bottom:1px solid #101522;font-size:0.75rem}
 .prow:last-child{border-bottom:none}
-.prow .pl{flex:0 1 260px;min-width:180px;color:#e8ecf4;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;margin-right:8px}
+.prow .pl{flex:0 1 16.5rem;min-width:11.25rem;color:#e8ecf4;overflow:visible;white-space:normal;text-overflow:clip;overflow-wrap:break-word;word-wrap:break-word;word-break:break-word;margin-right:8px}
 .prow .ph{display:flex;align-items:center;flex:1 0 43.5rem}
 .prow .ph i{position:relative;display:inline-flex;align-items:center;justify-content:center;flex:0 0 auto;width:1.625rem;min-width:1.625rem;min-height:1.125rem;height:auto;margin-right:0.1875rem;background:#080c17;border-radius:1px;font-style:normal;overflow:hidden;box-sizing:border-box}
 .prow .ph i.ph-empty{border:1px dashed #26314a;background:#080c17}
@@ -669,6 +672,7 @@ body.sleep #light.alert,body.sleep #bootOpImg,body.sleep #bootz .bootbar i.scan{
  .ledger-row{padding:8px 0}
  .ledger-main{flex:1 1 100%;margin:0 0 0.25rem 0}
  .ledger-vault .ledger-main{white-space:normal;overflow-wrap:break-word;word-wrap:break-word;word-break:break-word}
+ .ledger-pres .ledger-main{white-space:normal;overflow:visible;text-overflow:clip;overflow-wrap:break-word;word-wrap:break-word;word-break:break-word}
  .ledger-meta,.ledger-vault .ledger-meta,.ledger-pres .ledger-meta{flex:1 1 100%}
  .ledger-size,.ledger-sha,.ledger-n,.ledger-dwell,.ledger-last,.ledger-tag{flex:0 1 auto}
  .ledger-act{min-width:0}
@@ -738,7 +742,7 @@ body.sleep #light.alert,body.sleep #bootOpImg,body.sleep #bootz .bootbar i.scan{
 }
 
 /* ==== WCAG 2.2 G195 KEYBOARD FOCUS INDICATORS (CHROME 56 SAFE) ==== */
-button:focus,input:focus,textarea:focus,select:focus,.ui-ctrl:focus,.tb:focus,.btn:focus,.tmbtn:focus,.op-mini:focus,.op-card:focus,.op-chip:focus,#presNow .chip:focus,.tab:focus,#bootz #enterB:focus,.scroll-region:focus,.view:focus,.tbl-scroll:focus,.ovl:focus,#hudScopeC:focus{outline:2px solid var(--ui-border-active);outline-offset:1px}
+button:focus,input:focus,textarea:focus,select:focus,.ui-ctrl:focus,.tb:focus,.btn:focus,.tmbtn:focus,.op-mini:focus,.op-card:focus,.op-chip:focus,#presNow .chip:focus,.ledger-pres:focus,.tab:focus,#bootz #enterB:focus,.scroll-region:focus,.view:focus,.tbl-scroll:focus,.ovl:focus,#hudScopeC:focus{outline:2px solid var(--ui-border-active);outline-offset:1px}
 .scroll-region:focus,.view:focus,.tbl-scroll:focus,.ovl:focus,#hudScopeC:focus{outline-offset:-2px}
 button:focus{outline-offset:2px}
 input:focus,textarea:focus,select:focus,.ui-ctrl:focus,.tb:focus,.btn:focus,.tmbtn:focus,.op-mini:focus,.op-card:focus,.op-chip:focus,#presNow .chip:focus{border-color:var(--ui-border-active)}
@@ -3620,9 +3624,9 @@ function drawPresLedger(){
   rows.push([k,c]);}
  rows.sort(function(a,b){return (b[1].n||0)-(a[1].n||0);});
  var h='<div class="ledger-summary">TRACKED <b>'+tracked+'</b> · LABELED <b>'+labeled+'</b> · HERE NOW <b>'+here+'</b> · SILENT 15-90m <b>'+silent+'</b></div>';
- for(var i=0;i<rows.length&&i<14;i++){var k2=rows[i][0],c2=rows[i][1];
-  h+='<div class="ledger-row ledger-pres">'+
-   '<span class="ledger-main">'+esc(c2.label||k2.slice(2,16))+'</span>'+
+ for(var i=0;i<rows.length&&i<14;i++){var k2=rows[i][0],c2=rows[i][1],lbl2=c2.label||k2.slice(2,16);
+  h+='<div class="ledger-row ledger-pres" data-k="'+esc(k2)+'" tabindex="0" role="button">'+
+   '<span class="ledger-main" title="'+esc(lbl2)+'">'+esc(lbl2)+'</span>'+
    '<div class="ledger-meta">'+
     '<span class="ledger-cell ledger-n">n '+c2.n+'</span>'+
     '<span class="ledger-cell ledger-dwell">dwell '+c2.dwell_h+'h</span>'+
@@ -3630,6 +3634,17 @@ function drawPresLedger(){
     '<span class="ledger-cell ledger-tag'+(Boolean(c2.labeled)?' ledger-ok':'')+'">'+(Boolean(c2.labeled)?"LABELED":"--")+'</span>'+
    '</div></div>';}
  el.innerHTML=h;
+ el.onclick=function(ev){var t=ev.target;
+  while(t&&t!==el&&(!t.getAttribute||!t.getAttribute("data-k")))t=t.parentNode;
+  if(t&&t!==el&&t.getAttribute&&t.getAttribute("data-k"))openDrawer(t.getAttribute("data-k"));};
+ el.onkeydown=function(ev){var key=ev.key||"",kc=ev.keyCode||0;
+  if(key!=="Enter"&&key!==" "&&key!=="Spacebar"&&kc!==13&&kc!==32)return;
+  var t=ev.target;
+  while(t&&t!==el&&(!t.getAttribute||!t.getAttribute("data-k")))t=t.parentNode;
+  if(t&&t!==el&&t.getAttribute&&t.getAttribute("data-k")){
+   if(ev.preventDefault)ev.preventDefault();
+   openDrawer(t.getAttribute("data-k"));
+  }};
  var m=$("presLedgerMeta");if(m)m.textContent=tracked+" tracked · "+labeled+" labeled";
 }
 function drawSigLab(refill){
@@ -6240,8 +6255,8 @@ function loadPres(){if(!INS){fetchINS();}
     var disp=n>99?"99+":String(n);
     cells+='<i class="ph-hit'+hiCls+'" title="'+esc(tip)+'" aria-label="'+esc(tip)+'" style="background:rgba(45,204,211,'+alpha.toFixed(2)+')"><b class="ph-bar" style="height:'+barPct+'%"></b><span class="ph-n">'+disp+'</span></i>';
    }}
-  var tr=trMark(k2);
-  rh+='<div class="prow" data-k="'+k2+'"><div class="pl">'+esc(d2.label)+'</div>'+
+  var tr=trMark(k2),lbl2=d2.label||k2.slice(2,16);
+  rh+='<div class="prow" data-k="'+esc(k2)+'"><div class="pl" title="'+esc(lbl2)+'">'+esc(lbl2)+'</div>'+
    '<div class="ph">'+cells+'</div><div class="pt">'+(d2.last_ago<90?"HERE":d2.last_ago+"s")+' '+tr+'</div>'+
    '<div class="pw">'+d2.dwell_h+'h · '+d2.slope+' dB/h</div></div>';}
  $("presGrid").innerHTML=rh;
