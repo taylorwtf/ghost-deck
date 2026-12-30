@@ -47,6 +47,7 @@ try:
         lab_runtime_dir,
         lab_runtime_path,
         load_json_opt,
+        open_regular_file_ro,
         utc_iso,
         write_json_atomic,
     )
@@ -66,6 +67,7 @@ except ImportError:  # pragma: no cover - direct script execution inside chroot
         lab_runtime_dir,
         lab_runtime_path,
         load_json_opt,
+        open_regular_file_ro,
         utc_iso,
         write_json_atomic,
     )
@@ -273,7 +275,11 @@ def _read_single_jsonl_window_rev(
     Appends matching records in reverse chronological order to ``out_rev`` and
     returns ``(hit_older, bytes_read, records_added)``.
     """
-    if max_bytes <= 0 or max_records <= 0 or not path or not os.path.isfile(path):
+    if max_bytes <= 0 or max_records <= 0 or not path:
+        return False, 0, 0
+
+    fh = open_regular_file_ro(path)
+    if fh is None:
         return False, 0, 0
 
     bytes_read = 0
@@ -283,7 +289,7 @@ def _read_single_jsonl_window_rev(
     step = max(256, int(chunk_size))
 
     try:
-        with open(path, "rb") as fh:
+        with fh:
             fh.seek(0, os.SEEK_END)
             pos = fh.tell()
             while pos > 0 and bytes_read < max_bytes and records_added < max_records:
@@ -356,19 +362,15 @@ def _read_jsonl_window(
         return []
 
     collected_rev: List[Dict[str, Any]] = []
-    hit_older = False
-    bytes_read = 0
-    records_added = 0
-    if os.path.isfile(path):
-        hit_older, bytes_read, records_added = _read_single_jsonl_window_rev(
-            path,
-            cutoff,
-            ts_keys=ts_keys,
-            chunk_size=chunk_size,
-            max_bytes=max_bytes,
-            max_records=max_records,
-            out_rev=collected_rev,
-        )
+    hit_older, bytes_read, records_added = _read_single_jsonl_window_rev(
+        path,
+        cutoff,
+        ts_keys=ts_keys,
+        chunk_size=chunk_size,
+        max_bytes=max_bytes,
+        max_records=max_records,
+        out_rev=collected_rev,
+    )
 
     if (
         include_rotated_backup
@@ -377,19 +379,18 @@ def _read_jsonl_window(
         and records_added < max_records
     ):
         backup_path = f"{path}.1"
-        if os.path.isfile(backup_path):
-            b_hit_older, b_bytes_read, b_records_added = _read_single_jsonl_window_rev(
-                backup_path,
-                cutoff,
-                ts_keys=ts_keys,
-                chunk_size=chunk_size,
-                max_bytes=max_bytes - bytes_read,
-                max_records=max_records - records_added,
-                out_rev=collected_rev,
-            )
-            hit_older = hit_older or b_hit_older
-            bytes_read += b_bytes_read
-            records_added += b_records_added
+        b_hit_older, b_bytes_read, b_records_added = _read_single_jsonl_window_rev(
+            backup_path,
+            cutoff,
+            ts_keys=ts_keys,
+            chunk_size=chunk_size,
+            max_bytes=max_bytes - bytes_read,
+            max_records=max_records - records_added,
+            out_rev=collected_rev,
+        )
+        hit_older = hit_older or b_hit_older
+        bytes_read += b_bytes_read
+        records_added += b_records_added
 
     if stats is not None:
         stats["hit_older"] = hit_older

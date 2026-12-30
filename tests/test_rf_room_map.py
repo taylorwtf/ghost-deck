@@ -5274,6 +5274,123 @@ class TestRfRoomMapNumericValidation(unittest.TestCase):
         self.assertEqual(bad_proc.returncode, 2, bad_proc.stderr)
         self.assertIn("non-finite", bad_proc.stderr.lower())
 
+    def test_jsonl_window_rejects_symlinks_and_fifos_on_active_and_rotated_without_fd_leak(
+        self,
+    ) -> None:
+        tmpdir = Path(tempfile.mkdtemp(prefix="rrm_guarded_jsonl_"))
+        try:
+            real_active = tmpdir / "real_active.jsonl"
+            real_active.write_text(
+                json.dumps({"ts": 100.0, "src": "active"}) + "\n",
+                encoding="utf-8",
+            )
+            real_backup = tmpdir / "real_backup.jsonl"
+            real_backup.write_text(
+                json.dumps({"ts": 90.0, "src": "backup"}) + "\n",
+                encoding="utf-8",
+            )
+
+            # 1. Symlink and FIFO on active path rejected immediately by _read_single_jsonl_window_rev
+            sym_active = tmpdir / "sym.jsonl"
+            os.symlink(real_active, sym_active)
+            fifo_active = tmpdir / "fifo.jsonl"
+            os.mkfifo(fifo_active)
+
+            out_rev: list[dict] = []
+            t0 = time.monotonic()
+            self.assertEqual(
+                rrm._read_single_jsonl_window_rev(
+                    str(sym_active),
+                    50.0,
+                    ts_keys=("ts",),
+                    chunk_size=1024,
+                    max_bytes=4096,
+                    max_records=100,
+                    out_rev=out_rev,
+                ),
+                (False, 0, 0),
+            )
+            self.assertEqual(
+                rrm._read_single_jsonl_window_rev(
+                    str(fifo_active),
+                    50.0,
+                    ts_keys=("ts",),
+                    chunk_size=1024,
+                    max_bytes=4096,
+                    max_records=100,
+                    out_rev=out_rev,
+                ),
+                (False, 0, 0),
+            )
+            self.assertLess(time.monotonic() - t0, 0.1)
+            self.assertEqual(out_rev, [])
+
+            # 2. _read_jsonl_window skips symlink/FIFO on .1 rotated backup while keeping active records
+            log_sym_rot = tmpdir / "stream_sym_rot.jsonl"
+            log_sym_rot.write_text(
+                json.dumps({"ts": 100.0, "src": "active"}) + "\n",
+                encoding="utf-8",
+            )
+            os.symlink(real_backup, tmpdir / "stream_sym_rot.jsonl.1")
+            stats_sym_rot: dict = {}
+            recs_sym_rot = rrm._read_jsonl_window(
+                str(log_sym_rot), 50.0, stats=stats_sym_rot
+            )
+            self.assertEqual(recs_sym_rot, [{"ts": 100.0, "src": "active"}])
+            self.assertEqual(stats_sym_rot["records_added"], 1)
+            self.assertFalse(stats_sym_rot["hit_older"])
+
+            log_fifo_rot = tmpdir / "stream_fifo_rot.jsonl"
+            log_fifo_rot.write_text(
+                json.dumps({"ts": 105.0, "src": "active2"}) + "\n",
+                encoding="utf-8",
+            )
+            os.mkfifo(tmpdir / "stream_fifo_rot.jsonl.1")
+            stats_fifo_rot: dict = {}
+            t1 = time.monotonic()
+            recs_fifo_rot = rrm._read_jsonl_window(
+                str(log_fifo_rot), 50.0, stats=stats_fifo_rot
+            )
+            self.assertLess(time.monotonic() - t1, 0.1)
+            self.assertEqual(recs_fifo_rot, [{"ts": 105.0, "src": "active2"}])
+            self.assertEqual(stats_fifo_rot["records_added"], 1)
+
+            # 3. Active symlink/FIFO with symlink/FIFO .1 returns [] cleanly without blocking
+            stats_both_bad: dict = {}
+            os.mkfifo(tmpdir / "fifo.jsonl.1")
+            t2 = time.monotonic()
+            recs_both_bad = rrm._read_jsonl_window(
+                str(fifo_active), 50.0, stats=stats_both_bad
+            )
+            self.assertLess(time.monotonic() - t2, 0.1)
+            self.assertEqual(recs_both_bad, [])
+            self.assertEqual(
+                stats_both_bad,
+                {"hit_older": False, "bytes_read": 0, "records_added": 0},
+            )
+
+            # 4. No FD leak when open_regular_file_ro rejects via fstat failure
+            real_close = os.close
+            closed_fds: list[int] = []
+
+            def _spy_close(fd: int) -> None:
+                closed_fds.append(fd)
+                real_close(fd)
+
+            with (
+                mock.patch.object(
+                    runtime.os, "fstat", side_effect=OSError(errno.EIO, "fstat fail")
+                ),
+                mock.patch.object(runtime.os, "close", side_effect=_spy_close),
+            ):
+                recs_fail = rrm._read_jsonl_window(
+                    str(real_active), 50.0, include_rotated_backup=False
+                )
+            self.assertEqual(recs_fail, [])
+            self.assertEqual(len(closed_fds), 1)
+        finally:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()

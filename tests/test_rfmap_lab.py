@@ -55,6 +55,7 @@ from deck.lab.rfmap.floorplan import (
     ROOM_IDS,
     fresnel_radius_m,
     fresnel_room_intersection_score,
+    load_floorplan,
     point_in_polygon_2d,
 )
 from deck.lab.rfmap.model import (
@@ -74,6 +75,8 @@ from deck.lab.rfmap.model import (
     resolve_calibration_floorplan,
 )
 from deck.lab.runtime import (
+    DEFAULT_MAX_JSONL_READ_BYTES,
+    DEFAULT_MAX_JSON_READ_BYTES,
     EVENT_LOG_DEGRADED,
     EVENT_LOG_IO_ERROR_PREFIX,
     EVENT_LOG_OK,
@@ -5920,6 +5923,200 @@ class TestCalibrationLockSerialization(unittest.TestCase):
             lines_after_5 = events_path.read_text(encoding="utf-8").splitlines()
             self.assertEqual(len(lines_after_5), 2)
             self.assertEqual(json.loads(lines_after_5[1])["active_room"], "living_room")
+
+
+class TestRfmapGuardedFileReaders(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmpdir = Path(tempfile.mkdtemp(prefix="rfmap_guarded_readers_"))
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def test_load_frames_from_file_guards_and_formats(self) -> None:
+        # 1. Valid JSON array, object, wrapper dict, .jsonl, and non-.jsonl fallback
+        arr_path = self.tmpdir / "frames.json"
+        arr_path.write_text(
+            json.dumps([{"ts": 1.0, "bssids": {}}, "ignored", {"ts": 2.0}]),
+            encoding="utf-8",
+        )
+        self.assertEqual(
+            rfmap_calibrate.load_frames_from_file(arr_path),
+            [{"ts": 1.0, "bssids": {}}, {"ts": 2.0}],
+        )
+
+        obj_path = self.tmpdir / "single.json"
+        obj_path.write_text(json.dumps({"ts": 3.0, "bssids": {}}), encoding="utf-8")
+        self.assertEqual(
+            rfmap_calibrate.load_frames_from_file(obj_path),
+            [{"ts": 3.0, "bssids": {}}],
+        )
+
+        wrap_path = self.tmpdir / "wrapped.json"
+        wrap_path.write_text(
+            json.dumps({"frames": [{"ts": 4.0}, 123, {"ts": 5.0}]}),
+            encoding="utf-8",
+        )
+        self.assertEqual(
+            rfmap_calibrate.load_frames_from_file(wrap_path),
+            [{"ts": 4.0}, {"ts": 5.0}],
+        )
+
+        jsonl_path = self.tmpdir / "capture.jsonl"
+        jsonl_path.write_text(
+            '{"ts": 6.0}\nnot-json\n[1,2]\n{"ts": 7.0}\n',
+            encoding="utf-8",
+        )
+        self.assertEqual(
+            rfmap_calibrate.load_frames_from_file(jsonl_path),
+            [{"ts": 6.0}, {"ts": 7.0}],
+        )
+
+        # Non-.jsonl line-delimited fallback must NOT read the file twice
+        fallback_path = self.tmpdir / "capture.log"
+        fallback_path.write_text(
+            '{"ts": 8.0}\r\nbad-line\r\n{"ts": 9.0}\r\n',
+            encoding="utf-8",
+        )
+        with (
+            mock.patch.object(
+                rfmap_calibrate,
+                "read_regular_file_text",
+                wraps=rfmap_calibrate.read_regular_file_text,
+            ) as spy_read,
+            mock.patch.object(
+                rfmap_calibrate,
+                "load_jsonl",
+                side_effect=AssertionError("fallback must parse bounded text without re-reading"),
+            ),
+        ):
+            self.assertEqual(
+                rfmap_calibrate.load_frames_from_file(fallback_path),
+                [{"ts": 8.0}, {"ts": 9.0}],
+            )
+            self.assertEqual(spy_read.call_count, 1)
+
+        # 2. Symlinks, FIFOs, directories, and missing files return [] without blocking
+        sym_json = self.tmpdir / "sym.json"
+        os.symlink(arr_path, sym_json)
+        sym_jsonl = self.tmpdir / "sym.jsonl"
+        os.symlink(jsonl_path, sym_jsonl)
+        fifo_path = self.tmpdir / "capture.fifo"
+        os.mkfifo(fifo_path)
+        fifo_jsonl = self.tmpdir / "capture_fifo.jsonl"
+        os.mkfifo(fifo_jsonl)
+        dir_path = self.tmpdir / "capture_dir"
+        dir_path.mkdir()
+        missing_path = self.tmpdir / "missing.json"
+
+        t0 = time.monotonic()
+        for bad in (sym_json, sym_jsonl, fifo_path, fifo_jsonl, dir_path, missing_path):
+            self.assertEqual(rfmap_calibrate.load_frames_from_file(bad), [])
+        self.assertLess(time.monotonic() - t0, 0.1)
+
+        # 3. Enforces DEFAULT_MAX_JSONL_READ_BYTES (10 MiB) ceiling
+        oversized = self.tmpdir / "oversized.json"
+        oversized.write_text('{"ts": 10.0, "pad": "' + ("x" * 2048) + '"}', encoding="utf-8")
+        with mock.patch.object(rfmap_calibrate, "DEFAULT_MAX_JSONL_READ_BYTES", 512):
+            self.assertEqual(rfmap_calibrate.load_frames_from_file(oversized), [])
+        self.assertEqual(DEFAULT_MAX_JSONL_READ_BYTES, 10 * 1024 * 1024)
+
+    def test_calibrate_cli_fifo_exits_cleanly_without_hanging_or_stale_lock(self) -> None:
+        fifo_path = self.tmpdir / "cli_input.fifo"
+        os.mkfifo(fifo_path)
+        out_dir = self.tmpdir / "cal_out"
+        script_path = REPO_ROOT / "deck" / "lab" / "rfmap" / "calibrate.py"
+        clean_env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+
+        t0 = time.monotonic()
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(script_path),
+                "--mode",
+                "quiet",
+                "--input-file",
+                str(fifo_path),
+                "--out-dir",
+                str(out_dir),
+                "--json",
+            ],
+            env=clean_env,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        elapsed = time.monotonic() - t0
+        self.assertLess(elapsed, 3.0)
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        payload = json.loads(proc.stdout)
+        self.assertEqual(payload["status"], STATE_STANDBY)
+
+        # Lockfile must be released cleanly so a fresh acquire succeeds immediately
+        lock_path = RoomCalibrationStore(out_dir / "room_calibration.json").lock_path
+        probe = LabInstanceLock(lock_path)
+        res = probe.try_acquire()
+        try:
+            self.assertTrue(res.acquired, f"Stale lock remained held: {res}")
+        finally:
+            probe.release()
+
+    def test_load_floorplan_guards_and_validation(self) -> None:
+        default_fp = FloorplanConfig.default()
+        custom_dict = default_fp.to_dict()
+        custom_dict["meta"]["name"] = "custom_guarded_plan"
+        valid_path = self.tmpdir / "floorplan.json"
+        valid_path.write_text(json.dumps(custom_dict), encoding="utf-8")
+
+        loaded = load_floorplan(valid_path)
+        self.assertEqual(loaded.name, "custom_guarded_plan")
+
+        # Symlink, FIFO, directory, and missing path fall back to FloorplanConfig.default()
+        sym_fp = self.tmpdir / "sym_floorplan.json"
+        os.symlink(valid_path, sym_fp)
+        fifo_fp = self.tmpdir / "floorplan.fifo"
+        os.mkfifo(fifo_fp)
+        dir_fp = self.tmpdir / "floorplan_dir"
+        dir_fp.mkdir()
+        missing_fp = self.tmpdir / "missing_floorplan.json"
+
+        t0 = time.monotonic()
+        for bad in (sym_fp, fifo_fp, dir_fp, missing_fp):
+            self.assertEqual(load_floorplan(bad), default_fp)
+        self.assertLess(time.monotonic() - t0, 0.1)
+
+        # Oversized file (> DEFAULT_MAX_JSON_READ_BYTES = 2 MiB) falls back to default
+        self.assertEqual(DEFAULT_MAX_JSON_READ_BYTES, 2 * 1024 * 1024)
+        from deck.lab.rfmap import floorplan as rfmap_floorplan
+
+        with mock.patch.object(rfmap_floorplan, "DEFAULT_MAX_JSON_READ_BYTES", 64):
+            self.assertEqual(load_floorplan(valid_path), default_fp)
+
+        # Non-dict JSON in a valid regular file still raises ValueError
+        non_dict_path = self.tmpdir / "non_dict.json"
+        non_dict_path.write_text("[1, 2, 3]\n", encoding="utf-8")
+        with self.assertRaises(ValueError):
+            load_floorplan(non_dict_path)
+
+        # Direct-script chroot import fallback works without PYTHONPATH
+        clean_env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                (
+                    f"import sys; sys.path.insert(0, {str(REPO_ROOT / 'deck' / 'lab' / 'rfmap')!r}); "
+                    f"import floorplan; fp = floorplan.load_floorplan({str(valid_path)!r}); "
+                    "assert fp.name == 'custom_guarded_plan'"
+                ),
+            ],
+            env=clean_env,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
 
 
 if __name__ == "__main__":

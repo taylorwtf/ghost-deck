@@ -58,7 +58,13 @@ from deck.lab.rfmap.model import (
     new_baseline_epoch,
     recompute_bssid_profile,
 )
-from deck.lab.runtime import LabInstanceLock, load_jsonl, utc_iso
+from deck.lab.runtime import (
+    DEFAULT_MAX_JSONL_READ_BYTES,
+    LabInstanceLock,
+    load_jsonl,
+    read_regular_file_text,
+    utc_iso,
+)
 
 
 def parse_xyz(raw: str) -> Tuple[float, float, float]:
@@ -90,15 +96,33 @@ def parse_ap_anchor_spec(spec: str) -> APAnchor:
 
 def load_frames_from_file(path: Path) -> List[Dict[str, Any]]:
     """Load calibration frames from a JSON array/object or JSONL capture file."""
-    text = path.read_text(encoding="utf-8", errors="replace").strip()
+    target = Path(path)
+    if target.suffix.lower() == ".jsonl":
+        return load_jsonl(target, skip_invalid=True)
+    raw_text = read_regular_file_text(
+        target, max_bytes=DEFAULT_MAX_JSONL_READ_BYTES
+    )
+    if raw_text is None:
+        return []
+    text = raw_text.strip()
     if not text:
         return []
-    if path.suffix.lower() == ".jsonl":
-        return load_jsonl(path, skip_invalid=True)
     try:
         parsed = json.loads(text)
     except json.JSONDecodeError:
-        return load_jsonl(path, skip_invalid=True)
+        frames: List[Dict[str, Any]] = []
+        normalized = raw_text.replace("\r\n", "\n").replace("\r", "\n")
+        for line in normalized.split("\n"):
+            entry = line.strip()
+            if not entry:
+                continue
+            try:
+                obj = json.loads(entry)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(obj, dict):
+                frames.append(obj)
+        return frames
     if isinstance(parsed, list):
         return [item for item in parsed if isinstance(item, dict)]
     if isinstance(parsed, dict):

@@ -33,7 +33,7 @@ import sys
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import Any, BinaryIO, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 try:
     from deck.lab.validation import (
@@ -626,6 +626,59 @@ def write_json_atomic(
     atomic_write_text(path, text, mode=mode, dir_mode=dir_mode, prefix=prefix)
 
 
+def open_regular_file_ro(
+    path: Union[str, os.PathLike[str]],
+    *,
+    max_bytes: Optional[int] = None,
+) -> Optional[BinaryIO]:
+    """Open a regular file read-only without following leaf symlinks or blocking.
+
+    Verifies ``os.lstat``, opens with ``O_RDONLY | O_NOFOLLOW | O_NONBLOCK``,
+    confirms ``stat.S_ISREG`` via ``os.fstat``, and optionally enforces
+    ``st_size <= max_bytes``. Returns a binary file handle or ``None`` on
+    refusal/error, always closing the underlying descriptor on failure.
+    """
+    if max_bytes is not None and max_bytes < 0:
+        return None
+    path_str = os.fspath(path)
+    try:
+        pre_st = os.lstat(path_str)
+    except OSError:
+        return None
+    if stat.S_ISLNK(pre_st.st_mode) or not stat.S_ISREG(pre_st.st_mode):
+        return None
+
+    flags = os.O_RDONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    if hasattr(os, "O_NONBLOCK"):
+        flags |= os.O_NONBLOCK
+
+    try:
+        fd = os.open(path_str, flags)
+    except OSError:
+        return None
+
+    owned = True
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        if max_bytes is not None and st.st_size > max_bytes:
+            return None
+        fh = os.fdopen(fd, "rb")
+        owned = False
+        return fh
+    except OSError:
+        return None
+    finally:
+        if owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
 def _read_regular_file_bytes(
     path: Union[str, os.PathLike[str]],
     *,
@@ -682,6 +735,19 @@ def _read_regular_file_bytes(
             os.close(fd)
         except OSError:
             pass
+
+
+def read_regular_file_text(
+    path: Union[str, os.PathLike[str]],
+    *,
+    max_bytes: int = DEFAULT_MAX_JSON_READ_BYTES,
+    errors: str = "replace",
+) -> Optional[str]:
+    """Read a regular, size-bounded UTF-8 text file without following symlinks."""
+    raw = _read_regular_file_bytes(path, max_bytes=max_bytes)
+    if raw is None:
+        return None
+    return raw.decode("utf-8", errors=errors)
 
 
 def load_json_opt(
@@ -1418,7 +1484,9 @@ __all__ = [
     "lock_io_error_from_result",
     "measure_pipeline_rss_mb",
     "measure_self_rss_mb",
+    "open_regular_file_ro",
     "prune_sqlite_tables",
+    "read_regular_file_text",
     "release_exclusive_lock",
     "sqlite_db_bytes",
     "utc_iso",

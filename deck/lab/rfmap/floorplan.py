@@ -17,8 +17,23 @@ from __future__ import annotations
 import dataclasses
 import json
 import math
+import sys
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
+
+try:
+    from deck.lab.runtime import (
+        DEFAULT_MAX_JSON_READ_BYTES,
+        read_regular_file_text,
+    )
+except ImportError:  # pragma: no cover - direct script execution inside chroot
+    _lab_dir = Path(__file__).resolve().parent.parent
+    if str(_lab_dir) not in sys.path:
+        sys.path.append(str(_lab_dir))
+    from runtime import (  # type: ignore
+        DEFAULT_MAX_JSON_READ_BYTES,
+        read_regular_file_text,
+    )
 
 SPEED_OF_LIGHT_MPS = 299_792_458.0
 DEFAULT_UNITS_PER_METER = 100.0
@@ -659,13 +674,14 @@ class FloorplanConfig:
 
 
 def load_floorplan(path: Optional[Union[str, Path]] = None) -> FloorplanConfig:
-    """Load a floorplan JSON config if ``path`` exists, else return default."""
+    """Load a floorplan JSON config if ``path`` is a valid bounded regular file, else return default."""
     if path is None:
         return FloorplanConfig.default()
     target = Path(path)
-    if not target.is_file():
+    text = read_regular_file_text(target, max_bytes=DEFAULT_MAX_JSON_READ_BYTES)
+    if text is None:
         return FloorplanConfig.default()
-    raw = json.loads(target.read_text(encoding="utf-8"))
+    raw = json.loads(text)
     if not isinstance(raw, dict):
         raise ValueError(f"Floorplan config must be a JSON object: {target}")
     return FloorplanConfig.from_dict(raw)

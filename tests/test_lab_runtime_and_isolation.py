@@ -363,6 +363,115 @@ class TestRuntimeHelper(unittest.TestCase):
         self.assertEqual(runtime.load_json_opt(sym_dir / "state.json"), {"ok": 1})
         self.assertEqual(runtime.load_jsonl(sym_dir / "events.jsonl"), [{"ev": 1}])
 
+    def test_open_regular_file_ro_and_read_regular_file_text_guards(self) -> None:
+        self.assertIn("open_regular_file_ro", runtime.__all__)
+        self.assertIn("read_regular_file_text", runtime.__all__)
+
+        # 1. Valid regular file, missing file, symlinks (valid & broken)
+        real_file = Path(self.tmpdir) / "sample.txt"
+        real_file.write_bytes(b"hello\nworld\n")
+        sym_file = Path(self.tmpdir) / "sym.txt"
+        os.symlink(real_file, sym_file)
+        broken_file = Path(self.tmpdir) / "broken.txt"
+        os.symlink(Path(self.tmpdir) / "missing.txt", broken_file)
+        missing_file = Path(self.tmpdir) / "does_not_exist.txt"
+
+        fh = runtime.open_regular_file_ro(real_file)
+        self.assertIsNotNone(fh)
+        assert fh is not None
+        with fh:
+            self.assertEqual(fh.read(), b"hello\nworld\n")
+        self.assertEqual(runtime.read_regular_file_text(real_file), "hello\nworld\n")
+
+        for bad_path in (sym_file, broken_file, missing_file):
+            self.assertIsNone(runtime.open_regular_file_ro(bad_path))
+            self.assertIsNone(runtime.read_regular_file_text(bad_path))
+
+        # 2. FIFO and directory rejected immediately without blocking
+        fifo_path = Path(self.tmpdir) / "guard.fifo"
+        os.mkfifo(fifo_path)
+        t0 = time.monotonic()
+        self.assertIsNone(runtime.open_regular_file_ro(fifo_path))
+        self.assertIsNone(runtime.read_regular_file_text(fifo_path))
+        self.assertLess(time.monotonic() - t0, 0.1)
+
+        dir_path = Path(self.tmpdir) / "guard_dir"
+        dir_path.mkdir()
+        self.assertIsNone(runtime.open_regular_file_ro(dir_path))
+        self.assertIsNone(runtime.read_regular_file_text(dir_path))
+
+        # 3. max_bytes boundary enforcement & negative max_bytes
+        payload = b"0123456789"
+        bounded = Path(self.tmpdir) / "bounded.txt"
+        bounded.write_bytes(payload)
+        fh_exact = runtime.open_regular_file_ro(bounded, max_bytes=len(payload))
+        self.assertIsNotNone(fh_exact)
+        assert fh_exact is not None
+        with fh_exact:
+            self.assertEqual(fh_exact.read(), payload)
+        self.assertIsNone(
+            runtime.open_regular_file_ro(bounded, max_bytes=len(payload) - 1)
+        )
+        self.assertIsNone(runtime.open_regular_file_ro(bounded, max_bytes=-1))
+        self.assertEqual(
+            runtime.read_regular_file_text(bounded, max_bytes=len(payload)),
+            "0123456789",
+        )
+        self.assertIsNone(
+            runtime.read_regular_file_text(bounded, max_bytes=len(payload) - 1)
+        )
+        self.assertIsNone(runtime.read_regular_file_text(bounded, max_bytes=-1))
+
+        # 4. UTF-8 error handling parameter
+        bad_utf8 = Path(self.tmpdir) / "bad_utf8.txt"
+        bad_utf8.write_bytes(b"ok-\xff-end")
+        self.assertEqual(
+            runtime.read_regular_file_text(bad_utf8, errors="replace"),
+            "ok-\ufffd-end",
+        )
+        with self.assertRaises(UnicodeDecodeError):
+            runtime.read_regular_file_text(bad_utf8, errors="strict")
+
+        # 5. Symlinked parent directory remains compatible for regular leaf files
+        real_dir = Path(self.tmpdir) / "real_open_dir"
+        real_dir.mkdir()
+        (real_dir / "leaf.txt").write_text("leaf-ok", encoding="utf-8")
+        sym_dir = Path(self.tmpdir) / "sym_open_dir"
+        os.symlink(real_dir, sym_dir)
+        fh_parent = runtime.open_regular_file_ro(sym_dir / "leaf.txt")
+        self.assertIsNotNone(fh_parent)
+        assert fh_parent is not None
+        with fh_parent:
+            self.assertEqual(fh_parent.read(), b"leaf-ok")
+        self.assertEqual(
+            runtime.read_regular_file_text(sym_dir / "leaf.txt"), "leaf-ok"
+        )
+
+        # 6. No FD leak on fstat OSError, non-regular fstat, oversized st_size, or fdopen OSError
+        real_close = os.close
+        closed_fds: list[int] = []
+
+        def _spy_close(fd: int) -> None:
+            closed_fds.append(fd)
+            real_close(fd)
+
+        fifo_st = os.stat_result((stat.S_IFIFO | 0o600, 0, 0, 1, 0, 0, 0, 0, 0, 0))
+        with mock.patch.object(runtime.os, "close", side_effect=_spy_close):
+            with mock.patch.object(
+                runtime.os, "fstat", side_effect=OSError(errno.EIO, "fstat fail")
+            ):
+                self.assertIsNone(runtime.open_regular_file_ro(bounded))
+            with mock.patch.object(runtime.os, "fstat", return_value=fifo_st):
+                self.assertIsNone(runtime.open_regular_file_ro(bounded))
+            self.assertIsNone(
+                runtime.open_regular_file_ro(bounded, max_bytes=len(payload) - 1)
+            )
+            with mock.patch.object(
+                runtime.os, "fdopen", side_effect=OSError(errno.EMFILE, "fdopen fail")
+            ):
+                self.assertIsNone(runtime.open_regular_file_ro(bounded))
+        self.assertEqual(len(closed_fds), 4)
+
     def test_rotating_jsonl_writer_enforces_byte_cap(self) -> None:
         jsonl_path = os.path.join(self.tmpdir, "logs", "stream.jsonl")
         writer = runtime.RotatingJsonlWriter(
