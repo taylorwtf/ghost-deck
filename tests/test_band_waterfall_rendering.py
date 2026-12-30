@@ -260,6 +260,13 @@ class TestBandWaterfallRendering(unittest.TestCase):
     def test_heat_hour_headers_and_row_offsets(self):
         script = _build_replay_prefix() + """
         HISTS = {};
+        var PRES_HEAT = {
+          ts: NOW_S,
+          t0: NOW_S - 6 * 86400,
+          days: [0, 1, 2, 3, 4, 5, 6].map(function(){ var r = []; for (var h = 0; h < 24; h++) r.push(0); return r; }),
+          peak: 0,
+          total: 0
+        };
         drawFx2();
         console.log(JSON.stringify({ heat: opsByCanvas.heat }));
         """
