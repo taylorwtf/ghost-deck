@@ -222,7 +222,10 @@ def run_soak(
     peak_lab_mb = 0.0
     min_avail_mb: Optional[float] = None
 
-    last_seen_pids: Dict[str, Set[int]] = {proc: set() for proc in tracked_processes}
+    prev_pids: Dict[str, Set[int]] = {proc: set() for proc in tracked_processes}
+    ever_seen: Dict[str, bool] = {proc: False for proc in tracked_processes}
+    pending_disappearances: Dict[str, int] = {proc: 0 for proc in tracked_processes}
+    pending_spawn_pids: Dict[str, Set[int]] = {proc: set() for proc in tracked_processes}
     production_restarts: Dict[str, int] = {proc: 0 for proc in tracked_processes}
 
     count = max(1, int(samples_count))
@@ -231,12 +234,45 @@ def run_soak(
         cur_tracked = _extract_sample_tracked_pids(s, tracked_processes)
         for proc in tracked_processes:
             current_pids = cur_tracked[proc]
-            if not current_pids:
+            if not ever_seen[proc]:
+                if current_pids:
+                    ever_seen[proc] = True
+                prev_pids[proc] = set(current_pids)
                 continue
-            prev_pids = last_seen_pids[proc]
-            if prev_pids and (current_pids - prev_pids) and (prev_pids - current_pids):
-                production_restarts[proc] += 1
-            last_seen_pids[proc] = set(current_pids)
+
+            added = current_pids - prev_pids[proc]
+            removed = prev_pids[proc] - current_pids
+            prev_pids[proc] = set(current_pids)
+
+            transient_exits = removed & pending_spawn_pids[proc]
+            if transient_exits:
+                pending_spawn_pids[proc] -= transient_exits
+                removed = removed - transient_exits
+
+            direct = min(len(added), len(removed))
+            if direct:
+                production_restarts[proc] += direct
+            unmatched_added = sorted(added)[direct:]
+            rem_removed = len(removed) - direct
+
+            if unmatched_added:
+                closed = min(len(unmatched_added), pending_disappearances[proc])
+                if closed:
+                    production_restarts[proc] += closed
+                    pending_disappearances[proc] -= closed
+                    unmatched_added = unmatched_added[closed:]
+                if unmatched_added:
+                    pending_spawn_pids[proc].update(unmatched_added)
+
+            if rem_removed:
+                closed = min(rem_removed, len(pending_spawn_pids[proc]))
+                if closed:
+                    production_restarts[proc] += closed
+                    for pid in sorted(pending_spawn_pids[proc])[:closed]:
+                        pending_spawn_pids[proc].remove(pid)
+                    rem_removed -= closed
+                if rem_removed:
+                    pending_disappearances[proc] += rem_removed
 
         total_rss = float(s["total_rss_mb"])
         lab_rss = float(s["lab_rss_mb"])
