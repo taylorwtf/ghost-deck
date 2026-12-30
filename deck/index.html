@@ -3347,9 +3347,9 @@ function trapModalTab(ev){
 }
 document.addEventListener("keydown",function(ev){
  var map={"[":function(){tmSet(Math.min(1440,(TM.on?tmMinAgo():0)+5));},"]":function(){tmSet(Math.max(0,(TM.on?tmMinAgo():0)-5));},"l":tmLive};
- if(ev.key==="Escape"){if(typeof closeReport==="function")closeReport();closeDrawer();if(typeof closePal==="function")closePal();if(typeof closeOpDrawer==="function")closeOpDrawer();if(typeof tmIsOpen==="function"&&tmIsOpen()&&typeof tmClose==="function")tmClose(true);if(typeof HUD_PINNED_LOCK!=="undefined"&&HUD_PINNED_LOCK!==null){HUD_PINNED_LOCK=null;if(typeof HUD_OVERFLOW_CURSOR!=="undefined")HUD_OVERFLOW_CURSOR=-1;if(typeof clearHudHover==="function")clearHudHover(false);if(typeof scheduleHudScope==="function")scheduleHudScope();if(typeof window!=="undefined"&&typeof window._opSchedule==="function")window._opSchedule();}return;}
- if(ev.key==="Tab"||ev.keyCode===9){if(trapModalTab(ev))return;}
- if(isAnyModalOverlayOpen()||isEditableTarget(document.activeElement)||isEditableTarget(ev.target))return;
+ if(ev.key==="Escape"){if(typeof closeReport==="function")closeReport();else{var repd=$("rep");if(repd)repd.style.display="none";}closeDrawer();if(typeof closePal==="function")closePal();else{var pald=$("pal");if(pald)pald.style.display="none";}if(typeof closeOpDrawer==="function")closeOpDrawer();else{var opd=$("opDrawer");if(opd)opd.style.display="none";}if(typeof tmIsOpen==="function"&&tmIsOpen()&&typeof tmClose==="function")tmClose(true);if(typeof HUD_PINNED_LOCK!=="undefined"&&HUD_PINNED_LOCK!==null){HUD_PINNED_LOCK=null;if(typeof HUD_OVERFLOW_CURSOR!=="undefined")HUD_OVERFLOW_CURSOR=-1;if(typeof clearHudHover==="function")clearHudHover(false);if(typeof scheduleHudScope==="function")scheduleHudScope();if(typeof window!=="undefined"&&typeof window._opSchedule==="function")window._opSchedule();}return;}
+ if(ev.key==="Tab"||ev.keyCode===9){if(typeof trapModalTab==="function"&&trapModalTab(ev))return;}
+ if((typeof isAnyModalOverlayOpen==="function"?isAnyModalOverlayOpen():$("pal").style.display==="block")||isEditableTarget(document.activeElement)||isEditableTarget(ev.target))return;
  if(ev.ctrlKey||ev.metaKey)return;
  if(!KEYS_ENABLED&&!ev.altKey)return;
  if(ev.key==="/"){ev.preventDefault();if(typeof openPal==="function")openPal();else{$("pal").style.display="block";$("palI").value="";palList("");$("palI").focus();}return;}
