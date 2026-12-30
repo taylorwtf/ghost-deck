@@ -1559,14 +1559,57 @@ def save_room_baseline(
     write_json_atomic(path, dict(baseline))
 
 
+def _normalize_room_baseline(
+    baseline: Optional[Mapping[str, Any]],
+) -> Optional[Dict[str, Any]]:
+    """Validate and normalize a calibrated room baseline.
+
+    Requires ``status == "CALIBRATED"`` and at least one valid mapping entry in
+    ``links``. Normalizes every valid BSSID key (and each link record's
+    ``bssid`` field) to stripped lowercase, resolves duplicate normalized keys
+    deterministically, and updates ``bssid_count``.
+    """
+    if not isinstance(baseline, Mapping):
+        return None
+    if baseline.get("status") != "CALIBRATED":
+        return None
+    raw_links = baseline.get("links")
+    if not isinstance(raw_links, Mapping) or not raw_links:
+        return None
+
+    chosen: Dict[str, Tuple[Tuple[int, int, int, str], Dict[str, Any]]] = {}
+    for raw_key, raw_rec in raw_links.items():
+        if not isinstance(raw_key, str) or not isinstance(raw_rec, Mapping):
+            continue
+        norm_key = raw_key.strip().lower()
+        if not norm_key:
+            continue
+        rec = dict(raw_rec)
+        rec["bssid"] = norm_key
+        prio = (
+            1 if _coerce_float(rec.get("mean_rssi_dbm")) is not None else 0,
+            1 if raw_key == norm_key else 0,
+            1 if raw_key.strip() == norm_key else 0,
+            raw_key,
+        )
+        prev = chosen.get(norm_key)
+        if prev is None or prio > prev[0]:
+            chosen[norm_key] = (prio, rec)
+
+    if not chosen:
+        return None
+
+    norm_links = {key: chosen[key][1] for key in sorted(chosen.keys())}
+    normalized = dict(baseline)
+    normalized["links"] = norm_links
+    normalized["bssid_count"] = len(norm_links)
+    return normalized
+
+
 def load_room_baseline(path: str = DEFAULT_BASELINE_FILE) -> Optional[Dict[str, Any]]:
     """Load an existing calibrated room baseline if present and valid."""
     obj = load_json_opt(path)
-    if obj is None:
-        return None
-    if obj.get("status") != "CALIBRATED" or not isinstance(obj.get("links"), dict):
-        return None
-    return obj
+    return _normalize_room_baseline(obj)
 
 
 # ---------------------------------------------------------------------------
@@ -2011,6 +2054,8 @@ def infer_room_occupancy(
 ) -> Dict[str, Any]:
     """Run full multi-BSSID perturbation, correlation, zone clustering, and radio fusion."""
     ts_now = time.time() if now is None else float(now)
+    normalized_baseline = _normalize_room_baseline(baseline)
+    is_calibrated = normalized_baseline is not None
 
     adapters: Dict[str, Dict[str, Any]] = {
         "lte_phy_tap": dict(lte_adapter)
@@ -2046,7 +2091,7 @@ def infer_room_occupancy(
             "ts_epoch": round(ts_now, 3),
             "status": "STANDBY",
             "reason": "NO_WIFI_OBSERVATIONS",
-            "calibrated": bool(baseline and baseline.get("status") == "CALIBRATED"),
+            "calibrated": is_calibrated,
             "occupancy_zone": ZONE_STANDBY,
             "confidence": None,
             "wifi_confidence": None,
@@ -2067,7 +2112,7 @@ def infer_room_occupancy(
             "ts_epoch": round(ts_now, 3),
             "status": "STANDBY",
             "reason": _wifi_motion_standby_reason(observations[-1]),
-            "calibrated": bool(baseline and baseline.get("status") == "CALIBRATED"),
+            "calibrated": is_calibrated,
             "occupancy_zone": ZONE_STANDBY,
             "confidence": None,
             "wifi_confidence": None,
@@ -2083,7 +2128,7 @@ def infer_room_occupancy(
 
     pert_vecs = compute_perturbation_vectors(
         live_observations,
-        baseline=baseline,
+        baseline=normalized_baseline,
         phy_metadata=phy_metadata,
         min_var_floor=min_var_floor,
         min_std_floor=min_std_floor,
@@ -2096,7 +2141,7 @@ def infer_room_occupancy(
             "ts_epoch": round(ts_now, 3),
             "status": "STANDBY",
             "reason": "NO_VALID_BSSID_VECTORS",
-            "calibrated": bool(baseline and baseline.get("status") == "CALIBRATED"),
+            "calibrated": is_calibrated,
             "occupancy_zone": ZONE_STANDBY,
             "confidence": None,
             "wifi_confidence": None,
@@ -2113,7 +2158,7 @@ def infer_room_occupancy(
     tracked_bssids = [v["bssid"] for v in pert_vecs]
     corr_matrix = compute_link_correlation_matrix(
         live_observations,
-        baseline=baseline,
+        baseline=normalized_baseline,
         bssids=tracked_bssids,
         min_overlap=min_corr_overlap,
     )
@@ -2127,7 +2172,7 @@ def infer_room_occupancy(
     clustered = cluster_perturbed_links(
         pert_vecs,
         corr_matrix,
-        baseline=baseline,
+        baseline=normalized_baseline,
         corr_threshold=corr_threshold,
         heading_deg=heading_deg,
     )
@@ -2144,7 +2189,7 @@ def infer_room_occupancy(
             "ts_epoch": round(ts_now, 3),
             "status": "STANDBY",
             "reason": "DEVICE_ORIENTATION_SHIFTED",
-            "calibrated": bool(baseline and baseline.get("status") == "CALIBRATED"),
+            "calibrated": is_calibrated,
             "occupancy_zone": ZONE_STANDBY,
             "confidence": None,
             "wifi_confidence": None,
@@ -2172,7 +2217,7 @@ def infer_room_occupancy(
         "ts_epoch": round(ts_now, 3),
         "status": "LIVE",
         "reason": "OK",
-        "calibrated": bool(baseline and baseline.get("status") == "CALIBRATED"),
+        "calibrated": is_calibrated,
         "occupancy_zone": zone,
         "confidence": fused_conf,
         "wifi_confidence": round(wifi_conf, 4),
@@ -2277,7 +2322,7 @@ class RfRoomMapDaemon:
     ) -> Dict[str, Any]:
         """Execute stationary empty-room calibration and persist room_baseline.json."""
         now = self._wall_time()
-        observations, _reason = read_wifi_motion_observations(
+        observations, motion_reason = read_wifi_motion_observations(
             events_path=self.motion_events_path,
             state_path=self.motion_state_path,
             window_s=calibration_window_s,
@@ -2304,6 +2349,12 @@ class RfRoomMapDaemon:
             bssid_sector_map=bssid_sector_map,
             now=now,
         )
+        if (
+            baseline.get("status") == "STANDBY"
+            and baseline.get("reason") == "INSUFFICIENT_CALIBRATION_SAMPLES"
+            and motion_reason != "OK"
+        ):
+            baseline["reason"] = motion_reason
         if baseline.get("status") == "CALIBRATED" or load_room_baseline(self.baseline_path) is None:
             save_room_baseline(baseline, self.baseline_path)
         return baseline
@@ -2410,7 +2461,7 @@ def build_summary(
 ) -> Dict[str, Any]:
     """Read-only summary of latest room occupancy state and baseline."""
     state = load_json_opt(state_path)
-    baseline = load_json_opt(baseline_path)
+    baseline = load_room_baseline(baseline_path)
     if state is None:
         return {
             "status": "STANDBY",
@@ -2419,7 +2470,7 @@ def build_summary(
             "confidence": None,
             "active_sectors": [],
             "bssid_count": 0,
-            "calibrated": bool(baseline and baseline.get("status") == "CALIBRATED"),
+            "calibrated": baseline is not None,
             "baseline_bssid_count": int(baseline.get("bssid_count", 0)) if baseline else 0,
             "state_path": state_path,
         }

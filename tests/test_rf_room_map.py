@@ -1600,7 +1600,7 @@ class TestOptionalAdaptersAndZeroMockIsolation(unittest.TestCase):
         )
         failed = daemon.run_calibration(calibration_window_s=30.0, min_samples=3)
         self.assertEqual(failed["status"], "STANDBY")
-        self.assertEqual(failed["reason"], "INSUFFICIENT_CALIBRATION_SAMPLES")
+        self.assertEqual(failed["reason"], "WIFI_MOTION_INPUT_ABSENT")
 
         # Existing valid calibrated baseline must remain intact on disk
         loaded = rrm.load_room_baseline(baseline_file)
@@ -4950,6 +4950,209 @@ class TestSensorOrientationUpstreamStatusGating(unittest.TestCase):
         cal = rrm.calibrate_room_baseline(obs, sensor_adapter=imu_standby, min_samples=3, now=now)
         self.assertEqual(cal["status"], "CALIBRATED")
         self.assertIsNone(cal["reference_orientation"])
+
+    def test_run_calibration_propagates_ap_roam_warmup_and_preserves_valid_baseline(self) -> None:
+        now = 1_750_009_100.0
+        baseline_file = os.path.join(self.tmpdir, "roam_baseline.json")
+        motion_events = os.path.join(self.tmpdir, "roam_motion_events.jsonl")
+        motion_state = os.path.join(self.tmpdir, "roam_motion_state.json")
+
+        # Seed a valid baseline on disk first
+        cal_obs = [
+            _make_obs(
+                now - 120.0 + i * 2.0,
+                [
+                    {"bssid": "aa:00:00:00:00:01", "freq_mhz": 5180, "rssi_dbm": -50.0},
+                    {"bssid": "aa:00:00:00:00:02", "freq_mhz": 5240, "rssi_dbm": -54.0},
+                ],
+            )
+            for i in range(4)
+        ]
+        valid_baseline = rrm.calibrate_room_baseline(cal_obs, now=now - 100.0)
+        self.assertEqual(valid_baseline["status"], "CALIBRATED")
+        rrm.save_room_baseline(valid_baseline, baseline_file)
+
+        # Upstream wifi_motion_lab is in AP_ROAM_WARMUP
+        runtime.write_json_atomic(
+            motion_state,
+            {
+                "ts_epoch": now - 1.0,
+                "state": "STANDBY",
+                "reason": "AP_ROAM_WARMUP",
+                "warmup_complete": False,
+                "bssid_vectors": [
+                    {"bssid": "aa:00:00:00:00:01", "freq_mhz": 5180, "rssi_dbm": -50.0},
+                ],
+            },
+        )
+
+        daemon = rrm.RfRoomMapDaemon(
+            motion_events_path=motion_events,
+            motion_state_path=motion_state,
+            phy_db_path=os.path.join(self.tmpdir, "no_phy.db"),
+            phy_jsonl_path=os.path.join(self.tmpdir, "no_phy.jsonl"),
+            lte_dir=os.path.join(self.tmpdir, "no_lte"),
+            lte_state_path=os.path.join(self.tmpdir, "no_lte.json"),
+            rtl_dir=os.path.join(self.tmpdir, "no_rtl"),
+            sensor_state_path=os.path.join(self.tmpdir, "no_sensor.json"),
+            sensor_jsonl_path=os.path.join(self.tmpdir, "no_sensor.jsonl"),
+            baseline_path=baseline_file,
+            state_path=os.path.join(self.tmpdir, "roam_room_state.json"),
+            events_writer=runtime.RotatingJsonlWriter(
+                os.path.join(self.tmpdir, "roam_room_events.jsonl"), max_total_bytes=65536
+            ),
+            wall_time_fn=lambda: now,
+            sleep_fn=lambda _s: None,
+        )
+        recal = daemon.run_calibration(calibration_window_s=30.0, min_samples=3)
+        self.assertEqual(recal["status"], "STANDBY")
+        self.assertEqual(recal["reason"], "WIFI_MOTION_AP_ROAM_WARMUP")
+
+        # Existing valid calibrated baseline on disk remains intact
+        loaded = rrm.load_room_baseline(baseline_file)
+        self.assertIsNotNone(loaded)
+        assert loaded is not None
+        self.assertEqual(loaded["bssid_count"], 2)
+        self.assertEqual(loaded["calibrated_at_epoch"], valid_baseline["calibrated_at_epoch"])
+
+    def test_empty_and_invalid_baselines_rejected_across_load_infer_and_summary(self) -> None:
+        now = 1_750_009_200.0
+        invalid_payloads = [
+            {"status": "CALIBRATED", "bssid_count": 0, "links": {}},
+            {"status": "CALIBRATED", "bssid_count": 1, "links": {"   ": {"mean_rssi_dbm": -50.0}}},
+            {"status": "CALIBRATED", "bssid_count": 1, "links": {"AA:00:00:00:00:01": "not-a-dict"}},
+            {"status": "CALIBRATED", "bssid_count": 1, "links": {"": None, "  ": []}},
+        ]
+        obs = [
+            _make_obs(
+                now - 4.0 + i * 2.0,
+                [{"bssid": "aa:00:00:00:00:01", "freq_mhz": 5180, "rssi_dbm": -50.0}],
+            )
+            for i in range(3)
+        ]
+
+        for idx, payload in enumerate(invalid_payloads):
+            with self.subTest(case=idx, payload=payload):
+                base_path = os.path.join(self.tmpdir, f"invalid_base_{idx}.json")
+                missing_state = os.path.join(self.tmpdir, f"missing_state_{idx}.json")
+                runtime.write_json_atomic(base_path, payload)
+
+                self.assertIsNone(rrm.load_room_baseline(base_path))
+
+                snap = rrm.infer_room_occupancy(obs, baseline=payload, now=now)
+                self.assertEqual(snap["status"], "LIVE")
+                self.assertFalse(snap["calibrated"])
+
+                summary = rrm.build_summary(state_path=missing_state, baseline_path=base_path)
+                self.assertFalse(summary["calibrated"])
+                self.assertEqual(summary["baseline_bssid_count"], 0)
+
+    def test_uppercase_baseline_bssid_normalization_in_load_and_live_inference(self) -> None:
+        now = 1_750_009_300.0
+        base_path = os.path.join(self.tmpdir, "upper_baseline.json")
+        upper_baseline = {
+            "schema_version": 1,
+            "status": "CALIBRATED",
+            "reason": "OK",
+            "bssid_count": 99,  # intentionally stale to verify recomputation
+            "links": {
+                " AA:00:00:00:00:01 ": {
+                    "bssid": "AA:00:00:00:00:01",
+                    "mean_rssi_dbm": -50.0,
+                    "baseline_var": 0.25,
+                    "freq_mhz": 5180,
+                    "band": "5 GHz",
+                    "channel_width": "80 MHz",
+                    "slot_angle_deg": 0.0,
+                    "sector": "NORTH",
+                },
+                "   ": {"mean_rssi_dbm": -60.0},
+                "BB:00:00:00:00:02": "corrupt-entry",
+            },
+        }
+        runtime.write_json_atomic(base_path, upper_baseline)
+
+        loaded = rrm.load_room_baseline(base_path)
+        self.assertIsNotNone(loaded)
+        assert loaded is not None
+        self.assertEqual(loaded["bssid_count"], 1)
+        self.assertEqual(list(loaded["links"].keys()), ["aa:00:00:00:00:01"])
+        self.assertEqual(loaded["links"]["aa:00:00:00:00:01"]["bssid"], "aa:00:00:00:00:01")
+
+        # 20.0 dB shift on lowercase live observation must match uppercase baseline passed directly
+        shifted_obs = [
+            _make_obs(
+                now - 4.0 + i * 2.0,
+                [{"bssid": "aa:00:00:00:00:01", "freq_mhz": 5180, "rssi_dbm": -70.0}],
+            )
+            for i in range(3)
+        ]
+        snap = rrm.infer_room_occupancy(shifted_obs, baseline=upper_baseline, now=now)
+        self.assertEqual(snap["status"], "LIVE")
+        self.assertTrue(snap["calibrated"])
+        self.assertNotEqual(snap["occupancy_zone"], rrm.ZONE_EMPTY)
+        self.assertEqual(len(snap["perturbation_vectors"]), 1)
+        vec = snap["perturbation_vectors"][0]
+        self.assertTrue(vec["calibrated"])
+        self.assertAlmostEqual(vec["delta_rssi_dbm"], -20.0, places=2)
+        self.assertIn("NORTH", snap["active_sectors"])
+
+        # build_summary reports accurate normalized bssid_count
+        summary = rrm.build_summary(
+            state_path=os.path.join(self.tmpdir, "no_state.json"),
+            baseline_path=base_path,
+        )
+        self.assertTrue(summary["calibrated"])
+        self.assertEqual(summary["baseline_bssid_count"], 1)
+
+    def test_duplicate_case_baseline_keys_merge_deterministically(self) -> None:
+        # 1. Valid numeric mean_rssi_dbm wins over missing/non-numeric regardless of insertion order
+        b1 = {
+            "status": "CALIBRATED",
+            "links": {
+                "aa:00:00:00:00:01": {"mean_rssi_dbm": None, "sector": "BAD"},
+                "AA:00:00:00:00:01": {"mean_rssi_dbm": -52.5, "sector": "GOOD"},
+            },
+        }
+        b2 = {
+            "status": "CALIBRATED",
+            "links": {
+                "AA:00:00:00:00:01": {"mean_rssi_dbm": -52.5, "sector": "GOOD"},
+                "aa:00:00:00:00:01": {"mean_rssi_dbm": None, "sector": "BAD"},
+            },
+        }
+        for payload in (b1, b2):
+            norm = rrm._normalize_room_baseline(payload)
+            self.assertIsNotNone(norm)
+            assert norm is not None
+            self.assertEqual(norm["bssid_count"], 1)
+            rec = norm["links"]["aa:00:00:00:00:01"]
+            self.assertEqual(rec["bssid"], "aa:00:00:00:00:01")
+            self.assertEqual(rec["mean_rssi_dbm"], -52.5)
+            self.assertEqual(rec["sector"], "GOOD")
+
+        # 2. When both have valid numeric mean_rssi_dbm, already-lowercased key wins regardless of order
+        c1 = {
+            "status": "CALIBRATED",
+            "links": {
+                "AA:00:00:00:00:01": {"mean_rssi_dbm": -50.0, "sector": "UPPER"},
+                "aa:00:00:00:00:01": {"mean_rssi_dbm": -55.0, "sector": "LOWER"},
+            },
+        }
+        c2 = {
+            "status": "CALIBRATED",
+            "links": {
+                "aa:00:00:00:00:01": {"mean_rssi_dbm": -55.0, "sector": "LOWER"},
+                "AA:00:00:00:00:01": {"mean_rssi_dbm": -50.0, "sector": "UPPER"},
+            },
+        }
+        for payload in (c1, c2):
+            norm = rrm._normalize_room_baseline(payload)
+            self.assertIsNotNone(norm)
+            assert norm is not None
+            rec = norm["links"]["aa:00:00:00:00:01"]
+            self.assertEqual(rec["mean_rssi_dbm"], -55.0)
+            self.assertEqual(rec["sector"], "LOWER")
 
 
 if __name__ == "__main__":
