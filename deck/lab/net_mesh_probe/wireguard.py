@@ -14,6 +14,7 @@ Constraints:
 
 from __future__ import annotations
 
+import errno
 import os
 import shutil
 import socket
@@ -35,26 +36,31 @@ from . import (
     STANDBY_NETNS_UNAVAILABLE,
     STANDBY_PERMISSION_DENIED,
     STANDBY_WG_SETUP_FAILED,
+    atomic_write_text,
 )
 from .capabilities import CommandRunner, default_run_command
 
+_MAX_PRIVATE_KEY_FILE_BYTES = 4096
+
 
 def _write_secret_file(path: str, secret: str) -> None:
-    """Write a private key with strict 0600 permissions (refusing symlinks)."""
-    parent = os.path.dirname(os.path.abspath(path))
-    if parent:
-        os.makedirs(parent, mode=0o700, exist_ok=True)
-    if os.path.islink(path):
-        os.unlink(path)
-    flags = os.O_CREAT | os.O_WRONLY | os.O_TRUNC
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
-    fd = os.open(path, flags, 0o600)
+    """Write a private key with strict 0600 permissions (refusing symlinks and non-regular files)."""
+    abs_path = os.path.abspath(path)
     try:
-        os.fchmod(fd, 0o600)
-        os.write(fd, (secret.strip() + "\n").encode("ascii"))
-    finally:
-        os.close(fd)
+        st = os.lstat(abs_path)
+    except FileNotFoundError:
+        st = None
+    if st is not None:
+        if stat.S_ISLNK(st.st_mode):
+            raise OSError(errno.ELOOP, "Refusing secret write to symlink", abs_path)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(
+                errno.EINVAL,
+                "Refusing secret write to non-regular file",
+                abs_path,
+            )
+    payload = (secret.strip() + "\n").encode("ascii").decode("ascii")
+    atomic_write_text(abs_path, payload, mode=0o600, dir_mode=0o700)
 
 
 def _norm_optional_str(value: Optional[str]) -> Optional[str]:
@@ -159,6 +165,8 @@ def _load_local_private_key_file(
     flags = os.O_RDONLY
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
+    if hasattr(os, "O_NONBLOCK"):
+        flags |= os.O_NONBLOCK
     try:
         fd = os.open(key_path, flags)
     except OSError as exc:
@@ -169,9 +177,26 @@ def _load_local_private_key_file(
         fmode = stat.S_IMODE(fst.st_mode)
         if not stat.S_ISREG(fst.st_mode) or (fmode & 0o077 != 0):
             return None, f"local private key file failed security re-check: {key_path}"
-        with os.fdopen(fd, "r", encoding="utf-8") as fh:
-            fd = -1
-            priv = fh.read().strip()
+        if fst.st_size > _MAX_PRIVATE_KEY_FILE_BYTES:
+            return (
+                None,
+                f"local private key file exceeds {_MAX_PRIVATE_KEY_FILE_BYTES} bytes: {key_path}",
+            )
+        chunks: List[bytes] = []
+        total = 0
+        while True:
+            remaining = _MAX_PRIVATE_KEY_FILE_BYTES - total
+            chunk = os.read(fd, min(4096, remaining + 1))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > _MAX_PRIVATE_KEY_FILE_BYTES:
+                return (
+                    None,
+                    f"local private key file exceeds {_MAX_PRIVATE_KEY_FILE_BYTES} bytes: {key_path}",
+                )
+            chunks.append(chunk)
+        priv = b"".join(chunks).decode("utf-8").strip()
     except (OSError, UnicodeDecodeError) as exc:
         return None, f"failed to read local private key file: {exc}"
     finally:

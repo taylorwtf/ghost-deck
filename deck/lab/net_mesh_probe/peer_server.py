@@ -36,6 +36,9 @@ if __package__ in (None, ""):  # pragma: no cover - direct netns script executio
     _repo_root = os.path.dirname(os.path.dirname(_lab_dir))
     if _repo_root not in sys.path:
         sys.path.insert(0, _repo_root)
+    from deck.lab.net_mesh_probe import load_json_opt, write_json_atomic
+else:
+    from . import load_json_opt, write_json_atomic
 
 CONTROL_IP_TOS = 0x10  # IPTOS_LOWDELAY
 BULK_IP_TOS = 0x00
@@ -192,15 +195,7 @@ def build_peer_server_command(
 
 
 def _write_ready_file_atomic(path: str, payload: Dict[str, Any]) -> None:
-    abs_path = os.path.abspath(path)
-    parent = os.path.dirname(abs_path)
-    if parent:
-        os.makedirs(parent, mode=0o700, exist_ok=True)
-    tmp_path = f"{abs_path}.tmp.{os.getpid()}"
-    with open(tmp_path, "w", encoding="utf-8") as fh:
-        json.dump(payload, fh, sort_keys=True)
-        fh.flush()
-    os.replace(tmp_path, abs_path)
+    write_json_atomic(path, payload, mode=0o600, dir_mode=0o700)
 
 
 def start_peer_http_server(
@@ -262,14 +257,14 @@ def start_peer_http_server(
 
     deadline = time.monotonic() + max(0.2, float(startup_timeout_s))
     while time.monotonic() < deadline:
-        if os.path.exists(ready_file):
+        ready_data = load_json_opt(ready_file)
+        if ready_data is not None:
             try:
-                with open(ready_file, "r", encoding="utf-8") as fh:
-                    ready_data = json.load(fh)
-            except (OSError, ValueError):
+                ready_pid = int(ready_data.get("pid") or proc.pid)
+                ready_port = int(ready_data.get("port") or port)
+            except (TypeError, ValueError):
                 time.sleep(0.02)
                 continue
-            ready_pid = int(ready_data.get("pid") or proc.pid)
             _track_pid(ready_pid)
             if proc.stderr is not None:
                 try:
@@ -281,7 +276,7 @@ def start_peer_http_server(
                 "pid": ready_pid,
                 "spawned_pid": proc.pid,
                 "bind_host": str(ready_data.get("host") or bind_host),
-                "port": int(ready_data.get("port") or port),
+                "port": ready_port,
                 "peer_netns": peer_netns,
                 "ready_file": ready_file,
                 "cmd": cmd,

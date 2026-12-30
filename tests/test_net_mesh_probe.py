@@ -3091,5 +3091,323 @@ class TestNonInterferenceAndLocalHttpBenchmark(unittest.TestCase):
         self.assertIn("--wg-private-key-file", proc.stdout)
 
 
+class TestNetMeshProbeIOAndValidationHardening(unittest.TestCase):
+    """Regression tests for symlink-safe, non-blocking, bounded I/O and input validation."""
+
+    def test_runtime_io_helpers_reexported(self) -> None:
+        self.assertIs(net_mesh_probe.atomic_write_text, runtime.atomic_write_text)
+        self.assertIs(net_mesh_probe.write_json_atomic, runtime.write_json_atomic)
+        self.assertIs(net_mesh_probe.load_json_opt, runtime.load_json_opt)
+
+    def test_direct_chroot_cli_execution_teardown_and_peer_server(self) -> None:
+        env = dict(os.environ)
+        env.pop("PYTHONPATH", None)
+        for rel in (
+            "deck/lab/net_mesh_probe/teardown.py",
+            "deck/lab/net_mesh_probe/peer_server.py",
+        ):
+            script = REPO_ROOT / rel
+            proc = subprocess.run(
+                [sys.executable, str(script), "--help"],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                env=env,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, f"Direct CLI --help failed for {rel}: {proc.stderr}")
+
+    def test_probe_write_json_atomic_refuses_symlinks_and_nan(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            victim = os.path.join(tmp, "victim.txt")
+            with open(victim, "w", encoding="utf-8") as fh:
+                fh.write("KEEP_ME")
+            os.chmod(victim, 0o644)
+
+            # Predictable <path>.tmp.<pid> symlink must not clobber victim.
+            report_path = os.path.join(tmp, "report.json")
+            pred_tmp = f"{report_path}.tmp.{os.getpid()}"
+            os.symlink(victim, pred_tmp)
+            probe._write_json_atomic(report_path, {"ok": True})
+            with open(victim, "r", encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), "KEEP_ME")
+            self.assertEqual(stat.S_IMODE(os.stat(victim).st_mode), 0o644)
+            with open(report_path, "r", encoding="utf-8") as fh:
+                self.assertEqual(json.load(fh), {"ok": True})
+
+            # Target symlink must be refused with ELOOP.
+            link_target = os.path.join(tmp, "report_link.json")
+            os.symlink(victim, link_target)
+            with self.assertRaises(OSError) as ctx:
+                probe._write_json_atomic(link_target, {"ok": False})
+            self.assertEqual(ctx.exception.errno, errno.ELOOP)
+            with open(victim, "r", encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), "KEEP_ME")
+
+            # NaN must be rejected (allow_nan=False).
+            nan_path = os.path.join(tmp, "nan_report.json")
+            with self.assertRaises(ValueError):
+                probe._write_json_atomic(nan_path, {"bad": float("nan")})
+            self.assertFalse(os.path.exists(nan_path))
+
+    def test_peer_server_ready_file_symlink_refusal_and_fifo_non_blocking(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            victim = os.path.join(tmp, "victim.txt")
+            with open(victim, "w", encoding="utf-8") as fh:
+                fh.write("SAFE")
+            os.chmod(victim, 0o644)
+
+            # Predictable temp symlink must not clobber victim.
+            ready_path = os.path.join(tmp, "ready.json")
+            os.symlink(victim, f"{ready_path}.tmp.{os.getpid()}")
+            peer_server._write_ready_file_atomic(ready_path, {"pid": 123, "port": 8400})
+            with open(victim, "r", encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), "SAFE")
+            self.assertEqual(stat.S_IMODE(os.stat(ready_path).st_mode), 0o600)
+
+            # Target symlink must be refused with ELOOP.
+            ready_link = os.path.join(tmp, "ready_link.json")
+            os.symlink(victim, ready_link)
+            with self.assertRaises(OSError) as ctx:
+                peer_server._write_ready_file_atomic(ready_link, {"pid": 123})
+            self.assertEqual(ctx.exception.errno, errno.ELOOP)
+
+            # Polling a FIFO ready_file in start_peer_http_server must not hang.
+            fifo_dir = os.path.join(tmp, "fifo_run")
+            os.makedirs(fifo_dir, mode=0o700, exist_ok=True)
+            fixed_ts = 1700000000.0
+            tag = f"{os.getpid()}_{int(fixed_ts * 1000)}"
+            expected_ready = os.path.join(fifo_dir, f".peer_server_ready_{tag}.json")
+            os.mkfifo(expected_ready)
+
+            fake_proc = mock.MagicMock()
+            fake_proc.pid = 99999
+            fake_proc.stderr = None
+            fake_proc.poll.return_value = None
+            fake_proc.wait.return_value = 0
+
+            t0 = time.monotonic()
+            with (
+                mock.patch.object(peer_server.time, "time", return_value=fixed_ts),
+                mock.patch.object(peer_server.subprocess, "Popen", return_value=fake_proc),
+            ):
+                res = peer_server.start_peer_http_server(
+                    ip_path="ip",
+                    peer_netns="wg-lab-peer-test",
+                    bind_host="10.99.77.2",
+                    port=8400,
+                    runtime_dir=fifo_dir,
+                    startup_timeout_s=0.2,
+                )
+            elapsed = time.monotonic() - t0
+            self.assertFalse(res["ok"])
+            self.assertLess(elapsed, 2.0)
+
+    def test_teardown_watchdog_symlink_refusal_and_fifo_non_blocking(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            victim = os.path.join(tmp, "victim.txt")
+            with open(victim, "w", encoding="utf-8") as fh:
+                fh.write("INTACT")
+            os.chmod(victim, 0o644)
+
+            plan = teardown.TeardownPlan(
+                wg_interfaces=["wg-lab0"],
+                disarm_sentinel=os.path.join(tmp, "disarm_link"),
+                trigger_log_path=os.path.join(tmp, "trigger_link.json"),
+            )
+            os.symlink(victim, plan.disarm_sentinel)
+            os.symlink(victim, plan.trigger_log_path)
+
+            # DeadmanWatchdog._write_plan_atomic must ignore predictable .tmp.<pid> symlink
+            # and refuse target symlink without touching victim permissions.
+            wd = teardown.DeadmanWatchdog(plan, duration_s=5.0, runtime_dir=tmp)
+            wd._plan_path = os.path.join(tmp, "plan.json")
+            os.symlink(victim, f"{wd._plan_path}.tmp.{os.getpid()}")
+            wd._write_plan_atomic()
+            with open(victim, "r", encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), "INTACT")
+            self.assertEqual(stat.S_IMODE(os.stat(victim).st_mode), 0o644)
+            self.assertEqual(stat.S_IMODE(os.stat(wd._plan_path).st_mode), 0o600)
+
+            plan_link = os.path.join(tmp, "plan_link.json")
+            os.symlink(victim, plan_link)
+            wd._plan_path = plan_link
+            with self.assertRaises(OSError) as ctx:
+                wd._write_plan_atomic()
+            self.assertEqual(ctx.exception.errno, errno.ELOOP)
+            self.assertEqual(stat.S_IMODE(os.stat(victim).st_mode), 0o644)
+
+            # DeadmanWatchdog.disarm must not clobber victim via disarm_sentinel symlink.
+            wd._plan_path = None
+            wd.disarm()
+            with open(victim, "r", encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), "INTACT")
+            self.assertEqual(stat.S_IMODE(os.stat(victim).st_mode), 0o644)
+
+            # Initial FIFO plan_path returns structured error promptly without blocking.
+            fifo_plan = os.path.join(tmp, "plan.fifo")
+            os.mkfifo(fifo_plan)
+            t0 = time.monotonic()
+            err_res = teardown.run_deadman_watchdog_loop(
+                parent_pid=os.getpid(),
+                duration_s=1.0,
+                plan_path=fifo_plan,
+                poll_interval_s=0.02,
+                run_cmd=lambda _cmd, _t: (0, "", ""),
+            )
+            self.assertLess(time.monotonic() - t0, 1.0)
+            self.assertFalse(err_res["triggered"])
+            self.assertEqual(err_res["reason"], "invalid_plan_file")
+
+            # Pre-teardown refresh replacing plan_path with a FIFO keeps active plan,
+            # completes teardown, and refuses trigger_log_path symlink without clobbering victim.
+            real_plan_path = os.path.join(tmp, "active_plan.json")
+            trigger_link2 = os.path.join(tmp, "trigger_link2.json")
+            os.symlink(victim, trigger_link2)
+            active_plan = teardown.TeardownPlan(
+                wg_interfaces=["wg-lab0"],
+                trigger_log_path=trigger_link2,
+            )
+            runtime.write_json_atomic(real_plan_path, active_plan.to_dict(), mode=0o600, dir_mode=0o700)
+
+            orig_sleep = teardown.time.sleep
+            swapped = {"done": False}
+
+            def _swap_to_fifo(sec: float) -> None:
+                if not swapped["done"]:
+                    swapped["done"] = True
+                    os.unlink(real_plan_path)
+                    os.mkfifo(real_plan_path)
+                orig_sleep(sec)
+
+            commands: List[List[str]] = []
+
+            def _rec_cmd(cmd: Sequence[str], _timeout: float) -> Tuple[int, str, str]:
+                commands.append(list(cmd))
+                return 0, "", ""
+
+            t1 = time.monotonic()
+            with mock.patch.object(teardown.time, "sleep", side_effect=_swap_to_fifo):
+                trig_res = teardown.run_deadman_watchdog_loop(
+                    parent_pid=os.getpid(),
+                    duration_s=0.06,
+                    plan_path=real_plan_path,
+                    poll_interval_s=0.02,
+                    run_cmd=_rec_cmd,
+                )
+            self.assertLess(time.monotonic() - t1, 2.0)
+            self.assertTrue(trig_res["triggered"])
+            self.assertEqual(trig_res["reason"], "deadman_timeout")
+            self.assertTrue(any("wg-lab0" in cmd for cmd in commands))
+            with open(victim, "r", encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), "INTACT")
+
+    def test_wireguard_secret_write_and_private_key_load_hardening(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            victim = os.path.join(tmp, "victim.key")
+            with open(victim, "w", encoding="utf-8") as fh:
+                fh.write("DO_NOT_TOUCH")
+            os.chmod(victim, 0o644)
+
+            # _write_secret_file refuses symlink target with ELOOP.
+            link_key = os.path.join(tmp, "link.key")
+            os.symlink(victim, link_key)
+            with self.assertRaises(OSError) as ctx:
+                wireguard._write_secret_file(link_key, "SECRET_KEY")
+            self.assertEqual(ctx.exception.errno, errno.ELOOP)
+            with open(victim, "r", encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), "DO_NOT_TOUCH")
+
+            # _write_secret_file refuses FIFO target with EINVAL without blocking.
+            fifo_key = os.path.join(tmp, "fifo.key")
+            os.mkfifo(fifo_key)
+            t0 = time.monotonic()
+            with self.assertRaises(OSError) as ctx2:
+                wireguard._write_secret_file(fifo_key, "SECRET_KEY")
+            self.assertLess(time.monotonic() - t0, 1.0)
+            self.assertEqual(ctx2.exception.errno, errno.EINVAL)
+
+            # _load_local_private_key_file rejects FIFO without blocking.
+            t1 = time.monotonic()
+            pub, err = wireguard._load_local_private_key_file(
+                fifo_key,
+                "wg",
+                pubkey_runner=lambda _wg, _priv: (0, "PUBKEY", ""),
+            )
+            self.assertLess(time.monotonic() - t1, 1.0)
+            self.assertIsNone(pub)
+            self.assertIsNotNone(err)
+
+            # _load_local_private_key_file rejects oversized (> 4 KiB) regular 0600 file.
+            big_key = os.path.join(tmp, "oversized.key")
+            with open(big_key, "w", encoding="utf-8") as fh:
+                fh.write("A" * 5000)
+            os.chmod(big_key, 0o600)
+            pub_big, err_big = wireguard._load_local_private_key_file(
+                big_key,
+                "wg",
+                pubkey_runner=lambda _wg, _priv: (0, "PUBKEY", ""),
+            )
+            self.assertIsNone(pub_big)
+            self.assertIn("4096", err_big or "")
+
+            # Verify os.open receives O_NONBLOCK when loading a valid 0600 key file.
+            good_key = os.path.join(tmp, "good.key")
+            wireguard._write_secret_file(good_key, "VALID_PRIV_KEY")
+            self.assertEqual(stat.S_IMODE(os.stat(good_key).st_mode), 0o600)
+            seen_flags: List[int] = []
+            real_open = os.open
+
+            def _spy_open(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+                seen_flags.append(flags)
+                return real_open(path, flags, *args, **kwargs)
+
+            with mock.patch.object(wireguard.os, "open", side_effect=_spy_open):
+                pub_ok, err_ok = wireguard._load_local_private_key_file(
+                    good_key,
+                    "wg",
+                    pubkey_runner=lambda _wg, priv: (0, f"PUB:{priv}", ""),
+                )
+            self.assertIsNone(err_ok)
+            self.assertEqual(pub_ok, "PUB:VALID_PRIV_KEY")
+            if hasattr(os, "O_NONBLOCK"):
+                self.assertTrue(any(f & os.O_NONBLOCK for f in seen_flags))
+
+    def test_validate_duration_rejects_nan_inf_and_bool(self) -> None:
+        for bad in (float("nan"), float("inf"), float("-inf"), True, False):
+            ok, reason = probe.validate_duration(bad)  # type: ignore[arg-type]
+            self.assertFalse(ok, f"Expected duration {bad!r} to be rejected")
+            self.assertTrue(
+                reason.startswith(f"{net_mesh_probe.STANDBY_INVALID_DURATION}:"),
+                f"Unexpected reason for {bad!r}: {reason}",
+            )
+
+    def test_run_htb_stage2_invalid_control_url_port_returns_standby(self) -> None:
+        def _fake_cmd(cmd: Sequence[str], _timeout: float) -> Tuple[int, str, str]:
+            if len(cmd) >= 3 and cmd[1] == "route" and cmd[2] == "get":
+                return 0, "10.99.77.2 dev wg-lab0 src 10.99.77.1\n", ""
+            if len(cmd) >= 3 and cmd[1] == "qdisc" and cmd[2] == "show":
+                return 0, "qdisc noqueue 0: root refcnt 2\n", ""
+            return 0, "", ""
+
+        for bad_url in (
+            "http://10.99.77.2:99999/api/meta",
+            "http://10.99.77.2:abc/api/meta",
+        ):
+            res = htb_qos.run_htb_stage2(
+                target_iface="wg-lab0",
+                control_url=bad_url,
+                bulk_url=None,
+                samples=1,
+                which_fn=lambda name: f"/sbin/{name}",
+                run_cmd=_fake_cmd,
+                phase_runner=lambda **_kw: {"control": {"ok_count": 0}, "bulk": None},
+            )
+            self.assertEqual(res["status"], "STANDBY")
+            self.assertEqual(res["reason"], net_mesh_probe.STANDBY_HTB_SETUP_FAILED)
+            self.assertFalse(res["qdisc_attached"])
+            self.assertIn("control_url", res.get("detail", ""))
+
+
 if __name__ == "__main__":
     unittest.main()

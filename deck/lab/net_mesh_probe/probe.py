@@ -33,6 +33,7 @@ import argparse
 import dataclasses
 import inspect
 import json
+import math
 import os
 import shutil
 import sys
@@ -78,6 +79,7 @@ if __package__ in (None, ""):  # pragma: no cover - direct chroot script executi
         UNVERIFIED_HARDWARE_ASSUMPTIONS,
         lab_runtime_dir,
         lab_runtime_path,
+        write_json_atomic,
     )
     from deck.lab.net_mesh_probe.capabilities import (
         CommandRunner,
@@ -139,6 +141,7 @@ else:
         UNVERIFIED_HARDWARE_ASSUMPTIONS,
         lab_runtime_dir,
         lab_runtime_path,
+        write_json_atomic,
     )
     from .capabilities import (
         CommandRunner,
@@ -177,10 +180,14 @@ def is_env_opt_in_enabled(env: Optional[Mapping[str, str]] = None) -> bool:
 
 def validate_duration(duration_s: float) -> Tuple[bool, str]:
     """Validate deadman duration is strictly within 1..300 seconds."""
+    if isinstance(duration_s, bool):
+        return False, f"{STANDBY_INVALID_DURATION}:non_numeric"
     try:
         val = float(duration_s)
     except (TypeError, ValueError):
         return False, f"{STANDBY_INVALID_DURATION}:non_numeric"
+    if not math.isfinite(val):
+        return False, f"{STANDBY_INVALID_DURATION}:non_finite"
     if val < MIN_DURATION_S or val > MAX_DURATION_S:
         return (
             False,
@@ -290,15 +297,7 @@ def _runner_accepts_kwarg(fn: Callable[..., Any], kwarg: str) -> bool:
 
 
 def _write_json_atomic(path: str, payload: Dict[str, Any]) -> None:
-    abs_path = os.path.abspath(path)
-    parent = os.path.dirname(abs_path)
-    if parent:
-        os.makedirs(parent, exist_ok=True)
-    tmp_path = f"{abs_path}.tmp.{os.getpid()}"
-    with open(tmp_path, "w", encoding="utf-8") as fh:
-        json.dump(payload, fh, indent=2, sort_keys=True)
-        fh.write("\n")
-    os.replace(tmp_path, abs_path)
+    write_json_atomic(path, payload)
 
 
 def _append_jsonl_safe(

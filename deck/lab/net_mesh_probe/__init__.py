@@ -35,8 +35,11 @@ try:
         LabInstanceLock,
         RotatingJsonlWriter,
         STANDBY_LOCK_CONTENDED,
+        atomic_write_text,
         lab_runtime_dir,
         lab_runtime_path,
+        load_json_opt,
+        write_json_atomic,
     )
 except ImportError:  # pragma: no cover - direct script execution inside chroot
     _lab_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -47,8 +50,11 @@ except ImportError:  # pragma: no cover - direct script execution inside chroot
         LabInstanceLock,
         RotatingJsonlWriter,
         STANDBY_LOCK_CONTENDED,
+        atomic_write_text,
         lab_runtime_dir,
         lab_runtime_path,
+        load_json_opt,
+        write_json_atomic,
     )
 
 MODULE_NAME = "net_mesh_probe"
@@ -215,6 +221,9 @@ __all__ = [
     "STANDBY_WG_NETLINK_UNAVAILABLE",
     "STANDBY_WG_SETUP_FAILED",
     "UNVERIFIED_HARDWARE_ASSUMPTIONS",
+    "atomic_write_text",
     "lab_runtime_dir",
     "lab_runtime_path",
+    "load_json_opt",
+    "write_json_atomic",
 ]

@@ -30,6 +30,17 @@ if __package__ in (None, ""):  # pragma: no cover - direct watchdog invocation
     _pkg_parent = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
     if _pkg_parent not in sys.path:
         sys.path.insert(0, _pkg_parent)
+    from deck.lab.net_mesh_probe import (
+        atomic_write_text,
+        load_json_opt,
+        write_json_atomic,
+    )
+else:
+    from . import (
+        atomic_write_text,
+        load_json_opt,
+        write_json_atomic,
+    )
 
 CommandRunner = Callable[[Sequence[str], float], Tuple[int, str, str]]
 
@@ -326,8 +337,22 @@ def run_deadman_watchdog_loop(
     run_cmd: CommandRunner = _default_run,
 ) -> Dict[str, Any]:
     """Watchdog loop: triggers teardown if parent dies or deadline expires before disarm."""
-    with open(plan_path, "r", encoding="utf-8") as fh:
-        plan = TeardownPlan.from_dict(json.load(fh))
+    plan_data = load_json_opt(plan_path)
+    if plan_data is None:
+        return {
+            "triggered": False,
+            "reason": "invalid_plan_file",
+            "plan_path": plan_path,
+        }
+    try:
+        plan = TeardownPlan.from_dict(plan_data)
+    except (ValueError, TypeError) as exc:
+        return {
+            "triggered": False,
+            "reason": "invalid_plan_file",
+            "plan_path": plan_path,
+            "error": str(exc),
+        }
 
     deadline = time.monotonic() + max(0.05, float(duration_s))
     trigger_reason: Optional[str] = None
@@ -345,11 +370,12 @@ def run_deadman_watchdog_loop(
         time.sleep(min(poll_interval_s, max(0.01, remaining)))
 
     # Re-read plan_path to pick up any atomic sync_plan() updates made after arm().
-    try:
-        with open(plan_path, "r", encoding="utf-8") as fh:
-            plan = TeardownPlan.from_dict(json.load(fh))
-    except (OSError, ValueError, TypeError):
-        pass
+    refreshed = load_json_opt(plan_path)
+    if refreshed is not None:
+        try:
+            plan = TeardownPlan.from_dict(refreshed)
+        except (ValueError, TypeError):
+            pass
 
     result = execute_teardown(plan, run_cmd=run_cmd)
     payload = {
@@ -361,10 +387,13 @@ def run_deadman_watchdog_loop(
     }
     if plan.trigger_log_path:
         try:
-            os.makedirs(os.path.dirname(os.path.abspath(plan.trigger_log_path)), exist_ok=True)
-            with open(plan.trigger_log_path, "w", encoding="utf-8") as out_fh:
-                json.dump(payload, out_fh, indent=2, sort_keys=True)
-        except OSError:
+            write_json_atomic(
+                plan.trigger_log_path,
+                payload,
+                mode=0o600,
+                dir_mode=0o700,
+            )
+        except (OSError, ValueError):
             pass
     return payload
 
@@ -395,31 +424,12 @@ class DeadmanWatchdog:
         """Write ``self.plan.to_dict()`` to a 0600 temp file and atomically replace ``self._plan_path``."""
         if not self._plan_path:
             return None
-        parent = os.path.dirname(os.path.abspath(self._plan_path))
-        if parent:
-            os.makedirs(parent, mode=0o700, exist_ok=True)
-        tmp_path = f"{self._plan_path}.tmp.{os.getpid()}"
-        fd = os.open(tmp_path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
-        fd_owned = True
-        try:
-            os.fchmod(fd, 0o600)
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                fd_owned = False
-                json.dump(self.plan.to_dict(), fh, sort_keys=True)
-                fh.flush()
-            os.replace(tmp_path, self._plan_path)
-        except BaseException:
-            if fd_owned:
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
-            try:
-                if os.path.lexists(tmp_path):
-                    os.unlink(tmp_path)
-            except OSError:
-                pass
-            raise
+        write_json_atomic(
+            self._plan_path,
+            self.plan.to_dict(),
+            mode=0o600,
+            dir_mode=0o700,
+        )
         return self._plan_path
 
     def sync_plan(self) -> Optional[str]:
@@ -467,12 +477,12 @@ class DeadmanWatchdog:
         """Write disarm sentinel and cleanly reap the watchdog subprocess."""
         if self.plan.disarm_sentinel:
             try:
-                os.makedirs(
-                    os.path.dirname(os.path.abspath(self.plan.disarm_sentinel)),
-                    exist_ok=True,
+                atomic_write_text(
+                    self.plan.disarm_sentinel,
+                    "disarmed\n",
+                    mode=0o600,
+                    dir_mode=0o700,
                 )
-                with open(self.plan.disarm_sentinel, "w", encoding="utf-8") as fh:
-                    fh.write("disarmed\n")
             except OSError:
                 pass
 

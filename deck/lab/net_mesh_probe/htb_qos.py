@@ -854,8 +854,26 @@ def run_htb_stage2(
     )
 
     # 3. Attach temporary HTB hierarchy on target_iface (and peer_iface if provided).
-    parsed_ctrl = urllib.parse.urlsplit(control_url)
-    control_port = parsed_ctrl.port or EXPECTED_DECK_PORT
+    try:
+        parsed_ctrl = urllib.parse.urlsplit(control_url)
+        control_port = parsed_ctrl.port or EXPECTED_DECK_PORT
+    except ValueError as exc:
+        err = str(exc).strip() or type(exc).__name__
+        return {
+            "status": "STANDBY",
+            "reason": STANDBY_HTB_SETUP_FAILED,
+            "detail": f"invalid control_url port: {err}",
+            "interface": target_iface,
+            "qdisc_attached": False,
+            "pre_qdisc": pre_qdisc,
+            "route_validation": route_validation,
+            "unshaped": unshaped,
+            "shaped": None,
+            "tc_class_stats": [],
+            "class_counter_verification": None,
+            "peer_tc_class_stats": [],
+            "peer_class_counter_verification": None,
+        }
     htb_cmds = build_htb_setup_commands(
         target_iface,
         tc_path=tc_path,
