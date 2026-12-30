@@ -59,6 +59,7 @@ from deck.lab.rfmap.floorplan import (
 )
 from deck.lab.rfmap.model import (
     DEFAULT_MIN_CALIBRATION_SAMPLES,
+    GEOMETRY_TOL_M,
     RoomCalibrationStore,
     RoomOccupancyScorer,
     SCHEMA_VERSION,
@@ -72,6 +73,7 @@ from deck.lab.rfmap.model import (
     is_valid_variance,
     parse_finite_timestamp,
     resolve_calibration_floorplan,
+    validate_occupancy_state,
 )
 from deck.lab.runtime import (
     EVENT_LOG_DEGRADED,
@@ -5920,6 +5922,343 @@ class TestCalibrationLockSerialization(unittest.TestCase):
             lines_after_5 = events_path.read_text(encoding="utf-8").splitlines()
             self.assertEqual(len(lines_after_5), 2)
             self.assertEqual(json.loads(lines_after_5[1])["active_room"], "living_room")
+
+    def test_validate_occupancy_state_geometry_energy_and_room_evidence(self) -> None:
+        fp, cal, bssids = _build_synthetic_8room_fixture(with_ap_anchors=True)
+        now = 1_750_000_000.0
+        scorer = RoomOccupancyScorer(floorplan=fp, calibration=cal)
+        live_quiet = scorer.score(
+            {b: {"rssi_dbm": -58.0, "variance_dbm2": 0.04} for b in bssids},
+            sample_ts=now - 1.0,
+            now=now,
+        )
+        occ_obs = {
+            b: (
+                {"rssi_dbm": -66.0, "variance_dbm2": 4.0}
+                if idx == 0
+                else {"rssi_dbm": -58.0, "variance_dbm2": 0.04}
+            )
+            for idx, b in enumerate(bssids)
+        }
+        live_occupied = scorer.score(occ_obs, sample_ts=now - 1.0, now=now)
+        self.assertEqual(live_quiet["overall_state"], STATE_QUIET)
+        self.assertEqual(live_occupied["overall_state"], STATE_OCCUPIED)
+
+        # 1. Valid scorer outputs pass (with and without calibrated_room_ids)
+        self.assertEqual(
+            validate_occupancy_state(
+                live_quiet, floorplan=fp, calibrated_room_ids=ROOM_IDS
+            ),
+            [],
+        )
+        self.assertEqual(
+            validate_occupancy_state(
+                live_occupied, floorplan=fp, calibrated_room_ids=ROOM_IDS
+            ),
+            [],
+        )
+        self.assertEqual(
+            validate_occupancy_state(live_occupied, floorplan=fp),
+            [],
+        )
+        standby_state = scorer.score(None, sample_ts=None, now=now)
+        self.assertEqual(
+            validate_occupancy_state(
+                standby_state,
+                floorplan=fp,
+                calibrated_room_ids=ROOM_IDS,
+                require_active=False,
+            ),
+            [],
+        )
+
+        # 2. Within-tolerance geometry (<= GEOMETRY_TOL_M) passes; outside tolerance fails
+        within_tol = dict(
+            live_occupied,
+            ceiling_z_m=fp.ceiling_z_m + GEOMETRY_TOL_M * 0.5,
+            tablet_anchor={
+                "x": fp.tablet_anchor.x + GEOMETRY_TOL_M * 0.5,
+                "y": fp.tablet_anchor.y - GEOMETRY_TOL_M * 0.5,
+                "z": fp.tablet_anchor.z,
+            },
+        )
+        self.assertEqual(
+            validate_occupancy_state(
+                within_tol, floorplan=fp, calibrated_room_ids=ROOM_IDS
+            ),
+            [],
+        )
+
+        bad_anchor = dict(
+            live_occupied,
+            tablet_anchor={
+                "x": fp.tablet_anchor.x + 0.05,
+                "y": fp.tablet_anchor.y,
+                "z": fp.tablet_anchor.z,
+            },
+        )
+        errs_anchor = validate_occupancy_state(
+            bad_anchor, floorplan=fp, calibrated_room_ids=ROOM_IDS
+        )
+        self.assertTrue(any("tablet_anchor" in e for e in errs_anchor), errs_anchor)
+
+        bad_ceiling = dict(live_occupied, ceiling_z_m=fp.ceiling_z_m + 0.01)
+        errs_ceiling = validate_occupancy_state(
+            bad_ceiling, floorplan=fp, calibrated_room_ids=ROOM_IDS
+        )
+        self.assertTrue(any("ceiling_z_m" in e for e in errs_ceiling), errs_ceiling)
+
+        for bad_rev in (fp.plan_rev + 1, str(fp.plan_rev), float(fp.plan_rev), True, None):
+            errs_rev = validate_occupancy_state(
+                dict(live_occupied, floorplan_rev=bad_rev),
+                floorplan=fp,
+                calibrated_room_ids=ROOM_IDS,
+            )
+            self.assertTrue(
+                any("floorplan_rev" in e for e in errs_rev), (bad_rev, errs_rev)
+            )
+
+        # 3. Invalid perturbation_energy rejected on OCCUPIED and QUIET; 0.0 accepted
+        self.assertEqual(
+            validate_occupancy_state(
+                dict(live_quiet, perturbation_energy=0.0),
+                floorplan=fp,
+                calibrated_room_ids=ROOM_IDS,
+            ),
+            [],
+        )
+        for base_state in (live_occupied, live_quiet):
+            for bad_energy in (
+                None,
+                -0.01,
+                float("nan"),
+                float("inf"),
+                True,
+                False,
+                "0.5",
+            ):
+                errs_energy = validate_occupancy_state(
+                    dict(base_state, perturbation_energy=bad_energy),
+                    floorplan=fp,
+                    calibrated_room_ids=ROOM_IDS,
+                )
+                self.assertTrue(
+                    any("perturbation_energy" in e for e in errs_energy),
+                    (base_state["overall_state"], bad_energy, errs_energy),
+                )
+
+        # 4. Zero-evidence OCCUPIED and QUIET rooms rejected
+        for base_state in (live_occupied, live_quiet):
+            target_idx = 0
+            for bad_matched in (0, -1, True, 1.0, None):
+                rooms = [dict(r) for r in base_state["rooms"]]
+                rooms[target_idx]["matched_bssids"] = bad_matched
+                errs = validate_occupancy_state(
+                    dict(base_state, rooms=rooms),
+                    floorplan=fp,
+                    calibrated_room_ids=ROOM_IDS,
+                )
+                self.assertTrue(
+                    any("matched_bssids" in e for e in errs),
+                    (base_state["overall_state"], bad_matched, errs),
+                )
+
+            for bad_vc in (None, -0.01, 1.01, float("nan"), float("inf"), True, "0.5"):
+                rooms = [dict(r) for r in base_state["rooms"]]
+                rooms[target_idx]["volume_confidence"] = bad_vc
+                errs = validate_occupancy_state(
+                    dict(base_state, rooms=rooms),
+                    floorplan=fp,
+                    calibrated_room_ids=ROOM_IDS,
+                )
+                self.assertTrue(
+                    any("volume_confidence" in e for e in errs),
+                    (base_state["overall_state"], bad_vc, errs),
+                )
+
+            for bad_reason in (REASON_UNCALIBRATED, REASON_NO_OVERLAPPING_BSSIDS, None, ""):
+                rooms = [dict(r) for r in base_state["rooms"]]
+                rooms[target_idx]["reason"] = bad_reason
+                errs = validate_occupancy_state(
+                    dict(base_state, rooms=rooms),
+                    floorplan=fp,
+                    calibrated_room_ids=ROOM_IDS,
+                )
+                self.assertTrue(
+                    any("reason" in e for e in errs),
+                    (base_state["overall_state"], bad_reason, errs),
+                )
+
+            # Boundary volume_confidence 0.0 and 1.0 accepted
+            for ok_vc in (0.0, 1.0):
+                rooms = [dict(r) for r in base_state["rooms"]]
+                rooms[target_idx]["volume_confidence"] = ok_vc
+                self.assertEqual(
+                    validate_occupancy_state(
+                        dict(base_state, rooms=rooms),
+                        floorplan=fp,
+                        calibrated_room_ids=ROOM_IDS,
+                    ),
+                    [],
+                )
+
+        # 5. STANDBY rooms (calibrated and uncalibrated) require volume_confidence=None and matched_bssids=0
+        partial_cal = dict(cal)
+        partial_cal["rooms"] = {"living_room": cal["rooms"]["living_room"]}
+        partial_scorer = RoomOccupancyScorer(floorplan=fp, calibration=partial_cal)
+        partial_live = partial_scorer.score(
+            {b: {"rssi_dbm": -58.0, "variance_dbm2": 0.04} for b in bssids},
+            sample_ts=now - 1.0,
+            now=now,
+        )
+        self.assertEqual(
+            validate_occupancy_state(
+                partial_live, floorplan=fp, calibrated_room_ids=["living_room"]
+            ),
+            [],
+        )
+
+        # Uncalibrated STANDBY room with non-null volume_confidence -> FAIL
+        uncal_vc_rooms = [dict(r) for r in partial_live["rooms"]]
+        for r in uncal_vc_rooms:
+            if r["room_id"] == "closet":
+                r["volume_confidence"] = 0.5
+        errs_uncal_vc = validate_occupancy_state(
+            dict(partial_live, rooms=uncal_vc_rooms),
+            floorplan=fp,
+            calibrated_room_ids=["living_room"],
+        )
+        self.assertTrue(
+            any("volume_confidence" in e and "ZERO-MOCK" in e for e in errs_uncal_vc),
+            errs_uncal_vc,
+        )
+
+        # Uncalibrated STANDBY room with matched_bssids=1 -> FAIL
+        uncal_mb_rooms = [dict(r) for r in partial_live["rooms"]]
+        for r in uncal_mb_rooms:
+            if r["room_id"] == "closet":
+                r["matched_bssids"] = 1
+        errs_uncal_mb = validate_occupancy_state(
+            dict(partial_live, rooms=uncal_mb_rooms),
+            floorplan=fp,
+            calibrated_room_ids=["living_room"],
+        )
+        self.assertTrue(
+            any("matched_bssids" in e and "ZERO-MOCK" in e for e in errs_uncal_mb),
+            errs_uncal_mb,
+        )
+
+        # Uncalibrated STANDBY room with reason != UNCALIBRATED -> FAIL
+        uncal_rsn_rooms = [dict(r) for r in partial_live["rooms"]]
+        for r in uncal_rsn_rooms:
+            if r["room_id"] == "closet":
+                r["reason"] = REASON_OK
+        errs_uncal_rsn = validate_occupancy_state(
+            dict(partial_live, rooms=uncal_rsn_rooms),
+            floorplan=fp,
+            calibrated_room_ids=["living_room"],
+        )
+        self.assertTrue(
+            any("reason" in e and "ZERO-MOCK" in e for e in errs_uncal_rsn),
+            errs_uncal_rsn,
+        )
+
+        # Calibrated STANDBY room with non-null volume_confidence -> FAIL
+        cal_standby_vc_rooms = [dict(r) for r in live_quiet["rooms"]]
+        cal_standby_vc_rooms[1]["state"] = STATE_STANDBY
+        cal_standby_vc_rooms[1]["reason"] = REASON_NO_OVERLAPPING_BSSIDS
+        cal_standby_vc_rooms[1]["probability"] = None
+        cal_standby_vc_rooms[1]["matched_bssids"] = 0
+        cal_standby_vc_rooms[1]["volume_confidence"] = 0.25
+        errs_cal_vc = validate_occupancy_state(
+            dict(live_quiet, rooms=cal_standby_vc_rooms),
+            floorplan=fp,
+            calibrated_room_ids=ROOM_IDS,
+        )
+        self.assertTrue(
+            any("volume_confidence" in e for e in errs_cal_vc),
+            errs_cal_vc,
+        )
+
+    def test_gate_2_rejects_mismatched_geometry_and_zero_evidence_repro_cases(
+        self,
+    ) -> None:
+        fp, cal, bssids = _build_synthetic_8room_fixture(with_ap_anchors=True)
+        now = 1_750_000_000.0
+        scorer = RoomOccupancyScorer(floorplan=fp, calibration=cal)
+        occ_obs = {
+            b: (
+                {"rssi_dbm": -66.0, "variance_dbm2": 4.0}
+                if idx == 0
+                else {"rssi_dbm": -58.0, "variance_dbm2": 0.04}
+            )
+            for idx, b in enumerate(bssids)
+        }
+        live_occupied = scorer.score(occ_obs, sample_ts=now - 1.0, now=now)
+        self.assertEqual(live_occupied["overall_state"], STATE_OCCUPIED)
+
+        def _eval_case(name: str, state_obj: Dict[str, Any]) -> Dict[str, Any]:
+            d = self.tmpdir / f"g2_repro_{name}"
+            d.mkdir()
+            write_json_atomic(d / "room_calibration.json", cal)
+            write_json_atomic(d / "occupancy_state.json", state_obj)
+            return rfmap_gates.evaluate_gate_2(d, now=now)
+
+        # Baseline valid state -> PASS
+        res_ok = _eval_case("valid_baseline", live_occupied)
+        self.assertEqual(res_ok["status"], "PASS", res_ok)
+
+        # Repro Case 1: Mismatched geometry (tablet_anchor, ceiling_z_m, floorplan_rev) -> FAIL
+        stale_geom_state = dict(
+            live_occupied,
+            tablet_anchor={"x": 9.9, "y": 8.8, "z": 1.5},
+            ceiling_z_m=fp.ceiling_z_m + 0.5,
+            floorplan_rev=fp.plan_rev + 1,
+        )
+        res_geom = _eval_case("mismatched_geometry", stale_geom_state)
+        self.assertEqual(res_geom["status"], "FAIL", res_geom)
+        self.assertIn("tablet_anchor", res_geom["reason"])
+        self.assertIn("ceiling_z_m", res_geom["reason"])
+        self.assertIn("floorplan_rev", res_geom["reason"])
+
+        # Repro Case 2: Zero-evidence OCCUPIED state -> FAIL
+        zero_ev_rooms = [dict(r) for r in live_occupied["rooms"]]
+        for r in zero_ev_rooms:
+            if r["room_id"] == live_occupied["active_room"]:
+                r["matched_bssids"] = 0
+                r["volume_confidence"] = None
+                r["reason"] = REASON_UNCALIBRATED
+        zero_ev_state = dict(
+            live_occupied,
+            perturbation_energy=None,
+            rooms=zero_ev_rooms,
+        )
+        res_zero_ev = _eval_case("zero_evidence_occupied", zero_ev_state)
+        self.assertEqual(res_zero_ev["status"], "FAIL", res_zero_ev)
+        self.assertIn("perturbation_energy", res_zero_ev["reason"])
+        self.assertIn("matched_bssids", res_zero_ev["reason"])
+        self.assertIn("volume_confidence", res_zero_ev["reason"])
+        self.assertIn("reason", res_zero_ev["reason"])
+
+        # Repro Case 3: Both mismatched geometry and zero-evidence OCCUPIED combined -> FAIL
+        combined_state = dict(
+            zero_ev_state,
+            tablet_anchor={"x": 9.9, "y": 8.8, "z": 1.5},
+            ceiling_z_m=fp.ceiling_z_m + 0.5,
+            floorplan_rev=fp.plan_rev + 1,
+        )
+        res_combined = _eval_case("combined_geometry_and_zero_evidence", combined_state)
+        self.assertEqual(res_combined["status"], "FAIL", res_combined)
+        for expected_field in (
+            "tablet_anchor",
+            "ceiling_z_m",
+            "floorplan_rev",
+            "perturbation_energy",
+            "matched_bssids",
+            "volume_confidence",
+            "reason",
+        ):
+            self.assertIn(expected_field, res_combined["reason"])
 
 
 if __name__ == "__main__":
