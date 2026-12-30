@@ -16,7 +16,9 @@ Enforces:
 from __future__ import annotations
 
 import argparse
+from collections import deque
 import json
+import math
 import os
 import re
 import select
@@ -93,6 +95,21 @@ _DISCONNECT_PATTERNS = re.compile(
 )
 
 
+MAX_BACKOFF_HISTORY = 256
+
+
+def _validate_non_negative_finite(name: str, value: float) -> float:
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be a finite non-negative number, got bool")
+    try:
+        num = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"{name} must be a finite non-negative number, got {value!r}") from exc
+    if not math.isfinite(num) or num < 0.0:
+        raise ValueError(f"{name} must be a finite non-negative number, got {value!r}")
+    return num
+
+
 def compute_backoff_delay(
     attempt: int,
     base_sec: float = 2.0,
@@ -100,9 +117,54 @@ def compute_backoff_delay(
     cap_sec: float = 60.0,
 ) -> float:
     """Compute capped exponential backoff delay (attempt >= 1)."""
-    exp = max(0, int(attempt) - 1)
-    delay = base_sec * (factor ** exp)
-    return float(min(cap_sec, max(0.0, delay)))
+    if isinstance(attempt, bool):
+        raise ValueError("attempt must be a finite number, got bool")
+    if isinstance(attempt, int):
+        attempt_int = attempt
+    else:
+        try:
+            attempt_num = float(attempt)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(f"attempt must be a finite number, got {attempt!r}") from exc
+        if not math.isfinite(attempt_num):
+            raise ValueError(f"attempt must be finite, got {attempt!r}")
+        attempt_int = int(attempt_num)
+
+    base = _validate_non_negative_finite("base_sec", base_sec)
+    fac = _validate_non_negative_finite("factor", factor)
+    cap = _validate_non_negative_finite("cap_sec", cap_sec)
+
+    if base == 0.0 or cap == 0.0:
+        return 0.0
+    if base >= cap:
+        return float(cap)
+
+    exp = max(0, attempt_int - 1)
+    if exp == 0:
+        return float(base)
+
+    if fac == 0.0:
+        return 0.0
+    if fac == 1.0:
+        return float(base)
+    if fac < 1.0:
+        try:
+            delay = base * (fac ** exp)
+        except OverflowError:
+            return 0.0
+        return float(min(cap, max(0.0, delay)))
+
+    try:
+        ratio = cap / base
+        max_log = math.log(ratio) if math.isfinite(ratio) else (math.log(cap) - math.log(base))
+        if exp * math.log(fac) >= max_log:
+            return float(cap)
+        delay = base * (fac ** exp)
+    except OverflowError:
+        return float(cap)
+    if not math.isfinite(delay):
+        return float(cap)
+    return float(min(cap, max(0.0, delay)))
 
 
 def parse_ism433_line(line: str, ts_utc: Optional[str] = None) -> Optional[Dict[str, Any]]:
@@ -300,8 +362,8 @@ class RtlCaptureRunner:
         self.gain = gain
         self.explicit_binary = binary
         self.poll_interval_sec = poll_interval_sec
-        self.backoff_base_sec = backoff_base_sec
-        self.backoff_cap_sec = backoff_cap_sec
+        self.backoff_base_sec = _validate_non_negative_finite("backoff_base_sec", backoff_base_sec)
+        self.backoff_cap_sec = _validate_non_negative_finite("backoff_cap_sec", backoff_cap_sec)
         self.stability_reset_sec = stability_reset_sec
         self.rss_ceiling_mb = rss_ceiling_mb
         self.rss_check_interval_sec = rss_check_interval_sec
@@ -319,7 +381,7 @@ class RtlCaptureRunner:
         self.frames_captured = 0
         self.disconnect_count = 0
         self.consecutive_failures = 0
-        self.backoff_history: List[float] = []
+        self.backoff_history: deque[float] = deque(maxlen=MAX_BACKOFF_HISTORY)
         self.active_output_file: Optional[Path] = None
         self.last_rss_mb: Optional[float] = None
         self.active_proc: Optional[subprocess.Popen[Any]] = None
@@ -863,7 +925,7 @@ class RtlCaptureRunner:
             "mode": self.mode,
             "frames_captured": self.frames_captured,
             "disconnect_count": self.disconnect_count,
-            "backoff_history": self.backoff_history,
+            "backoff_history": list(self.backoff_history),
             "output_file": str(self.active_output_file) if self.active_output_file else None,
             "status_file": str(self.status_file),
         }

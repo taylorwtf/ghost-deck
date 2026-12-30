@@ -34,6 +34,7 @@ from deck.lab.rtl_sdr import probe as probe_mod
 from deck.lab.rtl_sdr import soak as soak_mod
 from deck.lab.rtl_sdr import usb_env as usb_env_mod
 from deck.lab.rtl_sdr.capture import (
+    MAX_BACKOFF_HISTORY,
     RtlCaptureRunner,
     build_capture_command,
     compute_backoff_delay,
@@ -1110,6 +1111,78 @@ class TestCapture:
     def test_backoff_capped_exponential(self) -> None:
         seq = [compute_backoff_delay(i, base_sec=2.0, cap_sec=10.0) for i in range(1, 6)]
         assert seq == [2.0, 4.0, 8.0, 10.0, 10.0]
+
+    def test_backoff_overflow_safe_and_edge_cases(self) -> None:
+        assert compute_backoff_delay(1024, base_sec=2.0, factor=2.0, cap_sec=60.0) == 60.0
+        assert compute_backoff_delay(1025, base_sec=2.0, factor=2.0, cap_sec=60.0) == 60.0
+        assert compute_backoff_delay(10**9, base_sec=2.0, factor=2.0, cap_sec=60.0) == 60.0
+        assert compute_backoff_delay(1025, base_sec=0.0, factor=2.0, cap_sec=60.0) == 0.0
+        assert compute_backoff_delay(5, base_sec=2.0, factor=2.0, cap_sec=0.0) == 0.0
+        assert compute_backoff_delay(1, base_sec=120.0, factor=2.0, cap_sec=60.0) == 60.0
+        assert compute_backoff_delay(5, base_sec=120.0, factor=2.0, cap_sec=60.0) == 60.0
+        # attempt <= 1 returns min(cap_sec, base_sec) without negative exponents
+        assert compute_backoff_delay(0, base_sec=2.0, factor=2.0, cap_sec=10.0) == 2.0
+        assert compute_backoff_delay(-5, base_sec=2.0, factor=2.0, cap_sec=10.0) == 2.0
+        assert compute_backoff_delay(0, base_sec=25.0, factor=2.0, cap_sec=10.0) == 10.0
+        # 0.0 <= factor <= 1.0 handled without log(0) or negative ratios
+        assert compute_backoff_delay(1, base_sec=2.0, factor=0.0, cap_sec=10.0) == 2.0
+        assert compute_backoff_delay(5, base_sec=2.0, factor=0.0, cap_sec=10.0) == 0.0
+        assert compute_backoff_delay(1025, base_sec=2.0, factor=0.0, cap_sec=10.0) == 0.0
+        assert compute_backoff_delay(5, base_sec=2.0, factor=1.0, cap_sec=10.0) == 2.0
+        assert compute_backoff_delay(1025, base_sec=2.0, factor=1.0, cap_sec=10.0) == 2.0
+        assert compute_backoff_delay(5, base_sec=2.0, factor=0.5, cap_sec=10.0) == 0.125
+        assert 0.0 <= compute_backoff_delay(1025, base_sec=2.0, factor=0.5, cap_sec=10.0) <= 2.0
+        assert compute_backoff_delay(10**9, base_sec=2.0, factor=0.5, cap_sec=10.0) == 0.0
+
+    def test_backoff_rejects_invalid_arguments(self) -> None:
+        for bad_attempt in (True, False, float("nan"), float("inf"), float("-inf")):
+            with pytest.raises(ValueError):
+                compute_backoff_delay(bad_attempt)  # type: ignore[arg-type]
+
+        for bad_val in (True, False, float("nan"), float("inf"), float("-inf"), -1.0, -5.0):
+            with pytest.raises(ValueError):
+                compute_backoff_delay(1, base_sec=bad_val)  # type: ignore[arg-type]
+            with pytest.raises(ValueError):
+                compute_backoff_delay(1, factor=bad_val)  # type: ignore[arg-type]
+            with pytest.raises(ValueError):
+                compute_backoff_delay(1, cap_sec=bad_val)  # type: ignore[arg-type]
+
+    def test_runner_init_rejects_invalid_backoff_params(self, tmp_path: Path) -> None:
+        for bad_val in (True, False, float("nan"), float("inf"), float("-inf"), -0.5):
+            with pytest.raises(ValueError):
+                RtlCaptureRunner(out_dir=tmp_path / "out", backoff_base_sec=bad_val)  # type: ignore[arg-type]
+            with pytest.raises(ValueError):
+                RtlCaptureRunner(out_dir=tmp_path / "out", backoff_cap_sec=bad_val)  # type: ignore[arg-type]
+
+    def test_capture_1030_failure_streak_no_overflow_and_bounded_history(self, tmp_path: Path) -> None:
+        out_dir = tmp_path / "out"
+        sleeps: list[float] = []
+        fake_devices = [{"devnode": "/dev/bus/usb/001/002", "devnode_readable": True, "devnode_writable": True}]
+        runner = RtlCaptureRunner(
+            mode="ism433",
+            out_dir=out_dir,
+            binary=sys.executable,
+            backoff_base_sec=2.0,
+            backoff_cap_sec=60.0,
+            discover_fn=lambda: (fake_devices, {}),
+            sleep_fn=lambda s: sleeps.append(s),
+        )
+        with unittest.mock.patch.object(
+            runner, "_run_capture_session", return_value=("USB_DISCONNECT", "simulated disconnect")
+        ):
+            res = runner.run(max_cycles=1030)
+
+        assert res["state"] == STATE_STANDBY
+        assert runner.consecutive_failures == 1030
+        assert res["disconnect_count"] == 1030
+        assert isinstance(res["backoff_history"], list)
+        assert len(res["backoff_history"]) == MAX_BACKOFF_HISTORY
+        assert len(runner.backoff_history) == MAX_BACKOFF_HISTORY
+        assert all(d == 60.0 for d in res["backoff_history"])
+        assert len(sleeps) == 1029
+        # Verify summary remains JSON-serializable with plain list backoff_history
+        encoded = json.dumps(res)
+        assert json.loads(encoded)["backoff_history"] == res["backoff_history"]
 
     def test_capture_no_dongle_reports_standby_zero_frames(self, tmp_path: Path) -> None:
         empty_usbfs = tmp_path / "empty_usbfs"
@@ -3263,3 +3336,46 @@ class TestDevBusUsbFailClosed(unittest.TestCase):
             self.assertEqual(devices_inj, [])
             self.assertIsNone(binary_inj)
 
+
+class TestBackoffHardening(unittest.TestCase):
+    def test_backoff_overflow_and_validation(self) -> None:
+        self.assertEqual(compute_backoff_delay(1024), 60.0)
+        self.assertEqual(compute_backoff_delay(1025), 60.0)
+        self.assertEqual(compute_backoff_delay(10**9), 60.0)
+        self.assertEqual(compute_backoff_delay(1025, base_sec=0.0), 0.0)
+        for bad in (True, False, float("nan"), float("inf"), float("-inf")):
+            with self.assertRaises(ValueError):
+                compute_backoff_delay(bad)  # type: ignore[arg-type]
+        for bad in (True, False, float("nan"), float("inf"), float("-inf"), -1.0):
+            with self.assertRaises(ValueError):
+                compute_backoff_delay(1, base_sec=bad)  # type: ignore[arg-type]
+            with self.assertRaises(ValueError):
+                compute_backoff_delay(1, factor=bad)  # type: ignore[arg-type]
+            with self.assertRaises(ValueError):
+                compute_backoff_delay(1, cap_sec=bad)  # type: ignore[arg-type]
+
+    def test_runner_1030_failures_bounded_history(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td) / "out"
+            sleeps: list[float] = []
+            fake_devices = [{"devnode": "/dev/bus/usb/001/002", "devnode_readable": True, "devnode_writable": True}]
+            runner = RtlCaptureRunner(
+                mode="ism433",
+                out_dir=out_dir,
+                binary=sys.executable,
+                backoff_base_sec=2.0,
+                backoff_cap_sec=60.0,
+                discover_fn=lambda: (fake_devices, {}),
+                sleep_fn=lambda s: sleeps.append(s),
+            )
+            with unittest.mock.patch.object(
+                runner, "_run_capture_session", return_value=("USB_DISCONNECT", "simulated disconnect")
+            ):
+                res = runner.run(max_cycles=1030)
+            self.assertEqual(runner.consecutive_failures, 1030)
+            self.assertEqual(res["disconnect_count"], 1030)
+            self.assertIsInstance(res["backoff_history"], list)
+            self.assertEqual(len(res["backoff_history"]), MAX_BACKOFF_HISTORY)
+            self.assertTrue(all(d == 60.0 for d in res["backoff_history"]))
+            self.assertEqual(len(sleeps), 1029)
+            self.assertEqual(json.loads(json.dumps(res))["backoff_history"], res["backoff_history"])
