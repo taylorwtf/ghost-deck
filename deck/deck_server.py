@@ -2,7 +2,7 @@
 # deck_server.py - native-chroot telemetry server for TB-X704V deck
 # Serves /index.html on :8400 and /api/telemetry + /api/action. All values real sysfs/procfs.
 import base64, contextlib, errno, glob, hashlib, hmac, html, ipaddress, json, logging, math, os, re, secrets, select, shutil, signal, socket, sqlite3, stat, subprocess, sys, tempfile, threading, time
-from collections import deque
+from collections import OrderedDict, deque
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import urllib.error
@@ -2936,6 +2936,7 @@ def do_action(p, auth_token=None):
             c.execute("INSERT OR REPLACE INTO watch VALUES(?,?)", (wkey, time.time()))
             c.commit()
         invalidate_field_cache()
+        invalidate_graph_snapshot_cache()
         evt("CTRL", "watch " + wkey); return {"ok": True}
     if p.get("action") == "watch_del" and p.get("key"):
         raw_key = str(p["key"])
@@ -2958,6 +2959,7 @@ def do_action(p, auth_token=None):
                 c.execute("DELETE FROM watch WHERE key=? OR key=?", (wkey, raw_key))
             c.commit()
         invalidate_field_cache()
+        invalidate_graph_snapshot_cache()
         evt("CTRL", "unwatch " + wkey); return {"ok": True}
     if p.get("action") == "note_set" and p.get("key") is not None:
         raw_key = str(p["key"])
@@ -2981,6 +2983,7 @@ def do_action(p, auth_token=None):
             else:
                 c.execute("DELETE FROM notes WHERE key=? OR key=?", (nkey, raw_key))
             c.commit()
+        invalidate_graph_snapshot_cache(("contact", "insights"))
         return {"ok": True}
     a = p.get("action")
     if a == "governor":
@@ -4600,6 +4603,7 @@ def fleet_ingest(payload, now=None, authenticated_node_id=None):
 
     invalidate_s2_cache()
     invalidate_field_cache()
+    invalidate_graph_snapshot_cache()
     counts = {tbl: len(rows) for tbl, rows in validated.items()}
     return {
         "ok": True,
@@ -5979,6 +5983,157 @@ def get_field_snapshot(if_none_match=None):
     finally:
         flight["event"].set()
 
+
+GRAPH_SNAPSHOT_MAX_AGE = FIELD_WINDOW_MAX_AGE
+GRAPH_SNAPSHOT_CACHE_LIMITS = {
+    "contact": 64,
+    "hists": 16,
+    "hist": 16,
+    "insights": 4,
+    "meta": 4,
+}
+
+
+def _serialize_json_snapshot(payload_obj):
+    payload_bytes = json.dumps(payload_obj, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    etag = f'"{hashlib.sha256(payload_bytes).hexdigest()}"'
+    return payload_bytes, etag
+
+
+def _graph_db_fingerprint(rfdb):
+    fp = _field_source_fingerprint(rfdb)
+    db_sig, wal_sig = fp[0], fp[1]
+    if wal_sig is not None and wal_sig[1] == 0:
+        wal_sig = None
+    return (db_sig, wal_sig)
+
+
+class _GraphSnapshotCache:
+    """Thread-safe bounded LRU snapshot cache keyed by endpoint and normalized query parameters."""
+
+    def __init__(self, limits=None, max_age=GRAPH_SNAPSHOT_MAX_AGE):
+        self._limits = dict(limits or GRAPH_SNAPSHOT_CACHE_LIMITS)
+        self._max_age = float(max_age)
+        self._lock = threading.Lock()
+        self._entries = {ep: OrderedDict() for ep in self._limits}
+        self._inflight = {ep: {} for ep in self._limits}
+        self._generations = {ep: 0 for ep in self._limits}
+
+    def _ensure_endpoint_locked(self, endpoint):
+        if endpoint not in self._entries:
+            self._entries[endpoint] = OrderedDict()
+            self._inflight[endpoint] = {}
+            self._generations[endpoint] = 0
+            self._limits.setdefault(endpoint, 16)
+
+    def invalidate(self, endpoints=None):
+        with self._lock:
+            targets = list(self._entries.keys()) if endpoints is None else list(endpoints)
+            for ep in targets:
+                self._ensure_endpoint_locked(ep)
+                self._entries[ep].clear()
+                self._generations[ep] += 1
+                self._inflight[ep].clear()
+
+    def stats(self, endpoint=None):
+        with self._lock:
+            if endpoint is not None:
+                return len(self._entries.get(endpoint, ()))
+            return {ep: len(od) for ep, od in self._entries.items()}
+
+    def get_or_build(self, endpoint, key, builder, rfdb=None, max_age=None):
+        db_path = RFDB if rfdb is None else rfdb
+        window_max = self._max_age if max_age is None else float(max_age)
+        current_fp = _graph_db_fingerprint(db_path)
+        now_wall = time.time()
+        now_mono = time.monotonic()
+
+        flight = None
+        is_leader = False
+        with self._lock:
+            self._ensure_endpoint_locked(endpoint)
+            ep_entries = self._entries[endpoint]
+            entry = ep_entries.get(key)
+            if entry is not None:
+                window_expired = (
+                    abs(now_wall - entry["window_built_at"]) >= window_max
+                    or (now_mono - entry["origin_mono"]) >= window_max
+                )
+                if not window_expired and entry["fingerprint"] == current_fp:
+                    ep_entries.move_to_end(key)
+                    return entry["payload_bytes"], entry["etag"]
+                del ep_entries[key]
+
+            ep_inflight = self._inflight[endpoint]
+            flight = ep_inflight.get(key)
+            if flight is None:
+                flight = {
+                    "event": threading.Event(),
+                    "generation": self._generations[endpoint],
+                    "result": None,
+                    "error": None,
+                }
+                ep_inflight[key] = flight
+                is_leader = True
+
+        if not is_leader:
+            flight["event"].wait()
+            if flight["error"] is not None:
+                raise flight["error"]
+            return flight["result"]
+
+        try:
+            fp_before_raw = _field_source_fingerprint(db_path)
+            payload_bytes, etag = _serialize_json_snapshot(builder())
+            fp_after_raw = _field_source_fingerprint(db_path)
+            if _field_only_self_wal_touch(fp_before_raw, fp_after_raw):
+                stored_fp = _graph_db_fingerprint(db_path)
+            else:
+                db_sig, wal_sig = fp_before_raw[0], fp_before_raw[1]
+                if wal_sig is not None and wal_sig[1] == 0:
+                    wal_sig = None
+                stored_fp = (db_sig, wal_sig)
+            result = (payload_bytes, etag)
+            flight["result"] = result
+            with self._lock:
+                self._ensure_endpoint_locked(endpoint)
+                if self._generations[endpoint] == flight["generation"] and (rfdb is not None or RFDB == db_path):
+                    ep_entries = self._entries[endpoint]
+                    ep_entries[key] = {
+                        "payload_bytes": payload_bytes,
+                        "etag": etag,
+                        "fingerprint": stored_fp,
+                        "origin_mono": time.monotonic(),
+                        "window_built_at": time.time(),
+                    }
+                    ep_entries.move_to_end(key)
+                    limit = self._limits.get(endpoint, 16)
+                    while len(ep_entries) > limit:
+                        ep_entries.popitem(last=False)
+                if self._inflight[endpoint].get(key) is flight:
+                    del self._inflight[endpoint][key]
+            return result
+        except BaseException as exc:
+            flight["error"] = exc
+            with self._lock:
+                if self._inflight.get(endpoint, {}).get(key) is flight:
+                    del self._inflight[endpoint][key]
+            raise
+        finally:
+            flight["event"].set()
+
+
+_GRAPH_SNAPSHOT_CACHE = _GraphSnapshotCache()
+
+
+def invalidate_graph_snapshot_cache(endpoints=None):
+    _GRAPH_SNAPSHOT_CACHE.invalidate(endpoints=endpoints)
+
+
+def get_graph_snapshot(endpoint, key, builder, rfdb=None, max_age=None):
+    return _GRAPH_SNAPSHOT_CACHE.get_or_build(endpoint, key, builder, rfdb=rfdb, max_age=max_age)
+
+
 class H(BaseHTTPRequestHandler):
     timeout = DEFAULT_REQUEST_TIMEOUT
 
@@ -6193,10 +6348,11 @@ class H(BaseHTTPRequestHandler):
                         projected = project_map_states(data)
                         payload, etag = serialize_map_states(projected)
                         inm = self.headers.get("If-None-Match")
+                        hdrs = {"ETag": etag, "Cache-Control": "no-cache"}
                         if _etag_matches(inm, etag):
-                            self._send(304, b"", ctype, extra_headers={"ETag": etag})
+                            self._send(304, b"", ctype, extra_headers=hdrs)
                             return
-                        self._send(200, payload, "application/json", extra_headers={"ETag": etag})
+                        self._send(200, payload, "application/json", extra_headers=hdrs)
                         return
                 self._send(r.status, raw, ctype)
         except urllib.error.HTTPError as e:
@@ -6347,6 +6503,12 @@ class H(BaseHTTPRequestHandler):
             return
         self.send_header("Content-Length", str(len(b)))
         self.end_headers(); self.wfile.write(b)
+    def _send_cached_json(self, payload_bytes, etag):
+        hdrs = {"ETag": etag, "Cache-Control": "no-cache"}
+        if _etag_matches(self.headers.get("If-None-Match"), etag):
+            self._send(304, b"", "application/json", extra_headers=hdrs)
+            return
+        self._send(200, payload_bytes, "application/json", extra_headers=hdrs)
     def _send_stream(self, code, chunks, ctype="application/octet-stream", extra_headers=None):
         self.close_connection = True
         self.send_response(code)
@@ -6873,7 +7035,8 @@ class H(BaseHTTPRequestHandler):
                 self._send_json_error(500, "internal server error")
         elif path_only == "/api/insights":
             try:
-                self._send(200, json.dumps(insights_bundle()))
+                payload_bytes, etag = get_graph_snapshot("insights", (RFDB,), insights_bundle)
+                self._send_cached_json(payload_bytes, etag)
             except Exception:
                 LOGGER.exception("API error on %s", path_only)
                 self._send_json_error(500, "internal server error")
@@ -6889,7 +7052,12 @@ class H(BaseHTTPRequestHandler):
                 self._send(400, json.dumps({"ok": False, "err": "invalid_node_id"}))
                 return
             try:
-                self._send(200, json.dumps(hist_bundle(node_id=node_id)))
+                payload_bytes, etag = get_graph_snapshot(
+                    "hist",
+                    (RFDB, node_id),
+                    lambda: hist_bundle(node_id=node_id),
+                )
+                self._send_cached_json(payload_bytes, etag)
             except Exception:
                 LOGGER.exception("API error on %s", path_only)
                 self._send_json_error(500, "internal server error")
@@ -6933,58 +7101,65 @@ class H(BaseHTTPRequestHandler):
         lte_pci, lte_earfcn = _parse_lte_contact_key(raw_key)
         if lte_pci is None:
             lte_pci = _lte_pci_from_canonical_key(key)
-        out = {"key": key, "hist": [], "facts": None, "note": "", "watch": False}
-        with contextlib.closing(s2_db()) as c:
-            if key.startswith("w:"):
-                r = c.execute(
-                    """
-                    SELECT
-                        bssid, ssid, chan, mhz, rssi, cipher, vendor,
-                        COALESCE(min_pos_first, min_first) AS first,
-                        max_last AS last
-                    FROM (
+        def _build_contact():
+            out = {"key": key, "hist": [], "facts": None, "note": "", "watch": False}
+            with contextlib.closing(s2_db()) as c:
+                if key.startswith("w:"):
+                    r = c.execute(
+                        """
                         SELECT
                             bssid, ssid, chan, mhz, rssi, cipher, vendor,
-                            MIN(CASE WHEN first > 0 THEN first END) OVER () AS min_pos_first,
-                            MIN(first) OVER () AS min_first,
-                            MAX(last) OVER () AS max_last,
-                            ROW_NUMBER() OVER (
-                                ORDER BY COALESCE(last, 0) DESC, bssid DESC
-                            ) AS rn
-                        FROM wifi
-                        WHERE LOWER(bssid) = ?
-                    )
-                    WHERE rn = 1
-                    """,
-                    (key[2:].lower(),),
-                ).fetchone()
-                if r:
-                    out["facts"] = dict(zip(("bssid", "ssid", "chan", "mhz", "rssi", "cipher", "vendor", "first", "last"), r))
-            elif lte_pci is not None:
-                out["facts"] = _lookup_lte_contact_facts(c, lte_pci, earfcn=lte_earfcn)
-            for ts, v in c.execute("SELECT ts,v FROM rssi_hist WHERE key=? ORDER BY ts DESC LIMIT 720", (key,)):
-                out["hist"].append([round(ts), v])
-            out["hist"].reverse()
-            if lte_pci is not None:
-                n = c.execute(
-                    "SELECT txt FROM notes "
-                    "WHERE key=? OR TRIM(key)=? OR (TRIM(key) GLOB ? AND TRIM(key) NOT GLOB ?) "
-                    "ORDER BY CASE WHEN key=? THEN 0 ELSE 1 END, rowid DESC LIMIT 1",
-                    (key, key, f"L:{lte_pci}:*", f"L:{lte_pci}:*:*", key),
-                ).fetchone()
-                w = c.execute(
-                    "SELECT ts FROM watch "
-                    "WHERE key=? OR TRIM(key)=? OR (TRIM(key) GLOB ? AND TRIM(key) NOT GLOB ?) "
-                    "LIMIT 1",
-                    (key, key, f"L:{lte_pci}:*", f"L:{lte_pci}:*:*"),
-                ).fetchone()
-            else:
-                n = c.execute("SELECT txt FROM notes WHERE key=?", (key,)).fetchone()
-                w = c.execute("SELECT ts FROM watch WHERE key=?", (key,)).fetchone()
-            if n: out["note"] = n[0]
-            if w: out["watch"] = True
-            out["active_days_7d"] = _count_active_days_7d(c, key)
-        self._send(200, json.dumps(out))
+                            COALESCE(min_pos_first, min_first) AS first,
+                            max_last AS last
+                        FROM (
+                            SELECT
+                                bssid, ssid, chan, mhz, rssi, cipher, vendor,
+                                MIN(CASE WHEN first > 0 THEN first END) OVER () AS min_pos_first,
+                                MIN(first) OVER () AS min_first,
+                                MAX(last) OVER () AS max_last,
+                                ROW_NUMBER() OVER (
+                                    ORDER BY COALESCE(last, 0) DESC, bssid DESC
+                                ) AS rn
+                            FROM wifi
+                            WHERE LOWER(bssid) = ?
+                        )
+                        WHERE rn = 1
+                        """,
+                        (key[2:].lower(),),
+                    ).fetchone()
+                    if r:
+                        out["facts"] = dict(zip(("bssid", "ssid", "chan", "mhz", "rssi", "cipher", "vendor", "first", "last"), r))
+                elif lte_pci is not None:
+                    out["facts"] = _lookup_lte_contact_facts(c, lte_pci, earfcn=lte_earfcn)
+                for ts, v in c.execute("SELECT ts,v FROM rssi_hist WHERE key=? ORDER BY ts DESC LIMIT 720", (key,)):
+                    out["hist"].append([round(ts), v])
+                out["hist"].reverse()
+                if lte_pci is not None:
+                    n = c.execute(
+                        "SELECT txt FROM notes "
+                        "WHERE key=? OR TRIM(key)=? OR (TRIM(key) GLOB ? AND TRIM(key) NOT GLOB ?) "
+                        "ORDER BY CASE WHEN key=? THEN 0 ELSE 1 END, rowid DESC LIMIT 1",
+                        (key, key, f"L:{lte_pci}:*", f"L:{lte_pci}:*:*", key),
+                    ).fetchone()
+                    w = c.execute(
+                        "SELECT ts FROM watch "
+                        "WHERE key=? OR TRIM(key)=? OR (TRIM(key) GLOB ? AND TRIM(key) NOT GLOB ?) "
+                        "LIMIT 1",
+                        (key, key, f"L:{lte_pci}:*", f"L:{lte_pci}:*:*"),
+                    ).fetchone()
+                else:
+                    n = c.execute("SELECT txt FROM notes WHERE key=?", (key,)).fetchone()
+                    w = c.execute("SELECT ts FROM watch WHERE key=?", (key,)).fetchone()
+                if n: out["note"] = n[0]
+                if w: out["watch"] = True
+                out["active_days_7d"] = _count_active_days_7d(c, key)
+            return out
+        payload_bytes, etag = get_graph_snapshot(
+            "contact",
+            (RFDB, key, lte_pci, lte_earfcn),
+            _build_contact,
+        )
+        self._send_cached_json(payload_bytes, etag)
 
     def hists_api(self, mins=40):
         import urllib.parse
@@ -6997,30 +7172,39 @@ class H(BaseHTTPRequestHandler):
             mins = max(40, min(1440, int((q.get("mins") or [40])[0])))
         except Exception:
             mins = 40
-        with contextlib.closing(s2_db()) as c:
-            out = query_hists(c, mins, node_id=node_id)
-        self._send(200, json.dumps(out, separators=(",", ":")))
+        def _build_hists():
+            with contextlib.closing(s2_db()) as c:
+                return query_hists(c, mins, node_id=node_id)
+        payload_bytes, etag = get_graph_snapshot(
+            "hists",
+            (RFDB, mins, node_id),
+            _build_hists,
+        )
+        self._send_cached_json(payload_bytes, etag)
 
     def meta_api(self):
-        with contextlib.closing(s2_db()) as c:
-            watch = []
-            seen_watch = set()
-            for r in c.execute("SELECT key FROM watch"):
-                wk = _norm_watch_key(r[0])
-                if wk and wk not in seen_watch:
-                    seen_watch.add(wk)
-                    watch.append(wk)
-            occ = {}
-            for b, nn in c.execute(
-                "SELECT CASE WHEN CAST(mhz AS INTEGER) > 4900 THEN '5G' "
-                "WHEN CAST(mhz AS INTEGER) > 2480 THEN 'SUB5' ELSE '2.4G' END, "
-                "COUNT(DISTINCT LOWER(bssid)) FROM wifi "
-                "WHERE mhz IS NOT NULL AND CAST(mhz AS INTEGER) > 0 GROUP BY 1"
-            ):
-                occ[b] = nn
-            pres = _query_presence_1h(c, time.time() - 3600)
-            hist_n = _get_hist_rows(c, db_path=RFDB)
-        self._send(200, json.dumps({"watch": watch, "occ": occ, "presence_1h": pres, "hist_rows": hist_n}))
+        def _build_meta():
+            with contextlib.closing(s2_db()) as c:
+                watch = []
+                seen_watch = set()
+                for r in c.execute("SELECT key FROM watch"):
+                    wk = _norm_watch_key(r[0])
+                    if wk and wk not in seen_watch:
+                        seen_watch.add(wk)
+                        watch.append(wk)
+                occ = {}
+                for b, nn in c.execute(
+                    "SELECT CASE WHEN CAST(mhz AS INTEGER) > 4900 THEN '5G' "
+                    "WHEN CAST(mhz AS INTEGER) > 2480 THEN 'SUB5' ELSE '2.4G' END, "
+                    "COUNT(DISTINCT LOWER(bssid)) FROM wifi "
+                    "WHERE mhz IS NOT NULL AND CAST(mhz AS INTEGER) > 0 GROUP BY 1"
+                ):
+                    occ[b] = nn
+                pres = _query_presence_1h(c, time.time() - 3600)
+                hist_n = _get_hist_rows(c, db_path=RFDB)
+            return {"watch": watch, "occ": occ, "presence_1h": pres, "hist_rows": hist_n}
+        payload_bytes, etag = get_graph_snapshot("meta", (RFDB,), _build_meta)
+        self._send_cached_json(payload_bytes, etag)
 
     def do_POST(self):
         if not self._check_origin_and_host():
