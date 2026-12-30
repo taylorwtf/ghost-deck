@@ -434,9 +434,8 @@ const STYLE = `
 .amap .item .drag-grip:active{cursor:grabbing}
 .amap .sw{width:9px;height:9px;border-radius:50%;flex:0 0 auto;background:${P.off}}
 .amap .sw.on{background:${P.lamp};box-shadow:0 0 9px ${P.lamp}}
-.amap .item .nm{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:${P.txt}}
-.amap.edit .item .nm{white-space:normal;word-wrap:break-word;overflow-wrap:break-word;text-overflow:clip;line-height:1.25}
-.amap .item .sub{color:${P.faint};font-variant-numeric:tabular-nums}
+.amap .item .nm{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:clip;white-space:normal;word-wrap:break-word;overflow-wrap:break-word;line-height:1.25;color:${P.txt}}
+.amap .item .sub{flex:0 0 auto;white-space:nowrap;color:${P.faint};font-variant-numeric:tabular-nums}
 .amap .item input{flex:1;min-width:0;min-height:44px;padding:4px 8px;background:${P.bg};color:${P.txt};border:1px solid #627394;border-color:var(--ui-border-default,#627394);border-radius:3px;font:inherit}
 .amap .item input:hover{border-color:#8aa0c8;border-color:var(--ui-border-hover,#8aa0c8)}
 .amap #hint{padding:10px 14px;color:${P.faint};font-size:0.65625rem;letter-spacing:.04em;border-top:1px solid ${P.line};
@@ -2569,6 +2568,7 @@ class MapCore {
           var nm = document.createElement("span");
           nm.className = "nm";
           nm.textContent = nmText;
+          nm.title = nmText;
           var sub = document.createElement("span");
           sub.className = "sub";
           if (subColor) sub.style.color = subColor;
@@ -2619,6 +2619,7 @@ class MapCore {
           }
           if (item.nmText !== nmText) {
             item.nm.textContent = nmText;
+            item.nm.title = nmText;
             item.nmText = nmText;
           }
           if (item.subColor !== subColor) {
