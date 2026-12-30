@@ -2472,6 +2472,178 @@ class TestCalibrateWorkerAndGates(unittest.TestCase):
             self.assertEqual(res_ok["status"], "PASS", f"{label}: {res_ok}")
             self.assertEqual(res_ok["production_restarts"], 0)
 
+    def test_run_calibration_recovers_corrupt_floorplan_in_quiet_and_fails_closed_in_room_mode(
+        self,
+    ) -> None:
+        out_dir = self.tmpdir / "cal_corrupt_floorplan"
+        out_dir.mkdir()
+        cal_path = out_dir / "room_calibration.json"
+        b1 = "aa:bb:cc:dd:ee:01"
+        b2 = "aa:bb:cc:dd:ee:02"
+        quiet_frames = [{"bssids": {b1: -58.0, b2: -60.0}} for _ in range(5)]
+        kitchen_frames = [{"bssids": {b1: -66.0, b2: -60.0}} for _ in range(5)]
+        bedroom_frames = [{"bssids": {b1: -58.0, b2: -68.0}} for _ in range(5)]
+
+        self.assertEqual(
+            rfmap_calibrate.run_calibration(
+                mode="quiet",
+                calibration_path=cal_path,
+                frames=quiet_frames,
+                ceiling_z_m=2.6,
+            )["status"],
+            "OK",
+        )
+        self.assertEqual(
+            rfmap_calibrate.run_calibration(
+                mode="room",
+                room_id="kitchen",
+                calibration_path=cal_path,
+                frames=kitchen_frames,
+            )["status"],
+            "OK",
+        )
+
+        # 1. Corrupt floorplan mapping (ceiling_z_m <= 0)
+        cal = RoomCalibrationStore(cal_path).load()
+        assert cal is not None
+        cal["floorplan"]["meta"]["ceiling_z_m"] = -1.0
+        write_json_atomic(cal_path, cal)
+        corrupt_bytes = cal_path.read_bytes()
+
+        # Room mode fails closed with GEOMETRY_CHANGED_RECALIBRATE_QUIET without mutating disk
+        res_room = rfmap_calibrate.run_calibration(
+            mode="room",
+            room_id="bedroom",
+            calibration_path=cal_path,
+            frames=bedroom_frames,
+        )
+        self.assertEqual(res_room["status"], STATE_STANDBY)
+        self.assertEqual(res_room["reason"], "GEOMETRY_CHANGED_RECALIBRATE_QUIET")
+        self.assertEqual(cal_path.read_bytes(), corrupt_bytes)
+
+        # Caller-supplied invalid override must still raise ValueError
+        with self.assertRaises(ValueError):
+            rfmap_calibrate.run_calibration(
+                mode="quiet",
+                calibration_path=cal_path,
+                frames=quiet_frames,
+                ceiling_z_m=-2.0,
+            )
+
+        # Quiet recalibration repairs the file in place and invalidates stale rooms
+        res_quiet = rfmap_calibrate.run_calibration(
+            mode="quiet",
+            calibration_path=cal_path,
+            frames=quiet_frames,
+            ceiling_z_m=2.7,
+        )
+        self.assertEqual(res_quiet["status"], "OK")
+        self.assertEqual(res_quiet["invalidated_rooms"], ["kitchen"])
+        self.assertEqual(res_quiet["recomputed_rooms"], [])
+        repaired = RoomCalibrationStore(cal_path).load()
+        assert repaired is not None
+        parsed_fp = FloorplanConfig.from_dict(repaired["floorplan"])
+        self.assertAlmostEqual(parsed_fp.ceiling_z_m, 2.7, places=6)
+        self.assertFalse(repaired["rooms"]["kitchen"]["calibrated"])
+
+        # 2. Non-mapping floorplan values (None, list) also fail closed in room mode and repair in quiet mode
+        for bad_fp in (None, ["not", "a", "floorplan"]):
+            self.assertEqual(
+                rfmap_calibrate.run_calibration(
+                    mode="room",
+                    room_id="kitchen",
+                    calibration_path=cal_path,
+                    frames=kitchen_frames,
+                )["status"],
+                "OK",
+            )
+            cal_non_map = RoomCalibrationStore(cal_path).load()
+            assert cal_non_map is not None
+            cal_non_map["floorplan"] = bad_fp
+            write_json_atomic(cal_path, cal_non_map)
+            before_bytes = cal_path.read_bytes()
+
+            res_room_bad = rfmap_calibrate.run_calibration(
+                mode="room",
+                room_id="bedroom",
+                calibration_path=cal_path,
+                frames=bedroom_frames,
+            )
+            self.assertEqual(res_room_bad["status"], STATE_STANDBY)
+            self.assertEqual(
+                res_room_bad["reason"], "GEOMETRY_CHANGED_RECALIBRATE_QUIET"
+            )
+            self.assertEqual(cal_path.read_bytes(), before_bytes)
+
+            res_quiet_bad = rfmap_calibrate.run_calibration(
+                mode="quiet",
+                calibration_path=cal_path,
+                frames=quiet_frames,
+            )
+            self.assertEqual(res_quiet_bad["status"], "OK")
+            self.assertEqual(res_quiet_bad["invalidated_rooms"], ["kitchen"])
+            repaired_non_map = RoomCalibrationStore(cal_path).load()
+            assert repaired_non_map is not None
+            self.assertIsInstance(repaired_non_map["floorplan"], dict)
+            FloorplanConfig.from_dict(repaired_non_map["floorplan"])
+
+    def test_run_calibration_normalizes_non_dict_rooms_in_room_and_quiet_modes(
+        self,
+    ) -> None:
+        out_dir = self.tmpdir / "cal_corrupt_rooms"
+        out_dir.mkdir()
+        cal_path = out_dir / "room_calibration.json"
+        b1 = "aa:bb:cc:dd:ee:01"
+        b2 = "aa:bb:cc:dd:ee:02"
+        quiet_frames = [{"bssids": {b1: -58.0, b2: -60.0}} for _ in range(5)]
+        kitchen_frames = [{"bssids": {b1: -66.0, b2: -60.0}} for _ in range(5)]
+
+        self.assertEqual(
+            rfmap_calibrate.run_calibration(
+                mode="quiet",
+                calibration_path=cal_path,
+                frames=quiet_frames,
+            )["status"],
+            "OK",
+        )
+
+        # Room mode recovers when stored rooms is null or a list
+        for bad_rooms in (None, ["not", "a", "dict"]):
+            cal = RoomCalibrationStore(cal_path).load()
+            assert cal is not None
+            cal["rooms"] = bad_rooms
+            write_json_atomic(cal_path, cal)
+
+            res_room = rfmap_calibrate.run_calibration(
+                mode="room",
+                room_id="kitchen",
+                calibration_path=cal_path,
+                frames=kitchen_frames,
+            )
+            self.assertEqual(res_room["status"], "OK")
+            saved = RoomCalibrationStore(cal_path).load()
+            assert saved is not None
+            self.assertIsInstance(saved["rooms"], dict)
+            self.assertIn("kitchen", saved["rooms"])
+            self.assertTrue(saved["rooms"]["kitchen"]["calibrated"])
+
+        # Quiet mode normalizes non-dict rooms to {} on disk
+        for bad_rooms in (None, ["corrupt"]):
+            cal = RoomCalibrationStore(cal_path).load()
+            assert cal is not None
+            cal["rooms"] = bad_rooms
+            write_json_atomic(cal_path, cal)
+
+            res_quiet = rfmap_calibrate.run_calibration(
+                mode="quiet",
+                calibration_path=cal_path,
+                frames=quiet_frames,
+            )
+            self.assertEqual(res_quiet["status"], "OK")
+            saved = RoomCalibrationStore(cal_path).load()
+            assert saved is not None
+            self.assertEqual(saved["rooms"], {})
+
 
 class _StubWpaSignalClient:
     """Deterministic injectable stub matching WpaSignalClient's public interface.

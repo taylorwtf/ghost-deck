@@ -57,6 +57,7 @@ from deck.lab.rfmap.model import (
     is_room_calibrated,
     new_baseline_epoch,
     recompute_bssid_profile,
+    resolve_calibration_floorplan,
 )
 from deck.lab.runtime import LabInstanceLock, load_jsonl, utc_iso
 
@@ -244,10 +245,7 @@ def run_calibration(
     try:
         existing = store.load()
 
-        if existing is not None and isinstance(existing.get("floorplan"), Mapping):
-            prior_fp = FloorplanConfig.from_dict(existing["floorplan"])
-        else:
-            prior_fp = FloorplanConfig.default()
+        prior_fp, prior_floorplan_valid = resolve_calibration_floorplan(existing)
 
         # Apply explicit geometry overrides if supplied
         eff_z = float(ceiling_z_m) if ceiling_z_m is not None else prior_fp.ceiling_z_m
@@ -270,8 +268,9 @@ def run_calibration(
             tablet_anchor=eff_tablet,
             ap_anchors=merged_aps,
         )
-        geometry_changed = existing is not None and _floorplan_geometry_changed(
-            prior_fp, fp
+        geometry_changed = existing is not None and (
+            not prior_floorplan_valid
+            or _floorplan_geometry_changed(prior_fp, fp)
         )
 
         data = existing if existing is not None else store.load_or_init(floorplan=fp)
@@ -367,6 +366,8 @@ def run_calibration(
                         profile["calibrated"] = False
                         if was_calibrated:
                             invalidated_rooms.append(rid)
+            else:
+                data["rooms"] = {}
             recomputed_rooms.sort()
             invalidated_rooms.sort()
             store.save(data)
@@ -405,7 +406,10 @@ def run_calibration(
                 "calibration_path": str(calibration_path),
                 "bssids_matched": len(profile["bssid_profiles"]),
             }
-        rooms_dict = data.setdefault("rooms", {})
+        rooms_dict = data.get("rooms")
+        if not isinstance(rooms_dict, dict):
+            rooms_dict = {}
+            data["rooms"] = rooms_dict
         rooms_dict[room_id] = profile
         store.save(data)
         return {
