@@ -6,7 +6,6 @@ import errno
 import hashlib
 import json
 import os
-import shutil
 import signal
 import sqlite3
 import subprocess
@@ -14,6 +13,7 @@ import sys
 import tempfile
 import threading
 import time
+import tracemalloc
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -45,6 +45,7 @@ from deck.lab.vault_sentinel.io_utils import (
     acquire_exclusive_lock,
     append_bounded_jsonl,
     append_jsonl_durable,
+    copy_regular_file_bounded,
     enforce_out_cap,
     open_regular_readonly,
     release_exclusive_lock,
@@ -3447,6 +3448,33 @@ class TestTracepointSentinelAndRotation(unittest.TestCase):
         self.assertEqual(g2["status"], "FAIL")
         self.assertIn("trace_pipe_errors=", g2["reason"])
 
+    def test_gate_2_distinguishes_missing_and_invalid_soak_report_files(self) -> None:
+        # Missing report -> PENDING
+        missing_dir = self.root / "g2_missing"
+        missing_dir.mkdir()
+        g2_missing = evaluate_gate_2(missing_dir)
+        self.assertEqual(g2_missing["status"], "PENDING")
+        self.assertIn("no soak report found", g2_missing["reason"])
+
+        # Corrupt JSON -> FAIL with file fault only (no fallback {} field errors)
+        corrupt_dir = self.root / "g2_corrupt"
+        corrupt_dir.mkdir()
+        (corrupt_dir / "latest_soak.json").write_text('{"status": "PASS"', encoding="utf-8")
+        g2_corrupt = evaluate_gate_2(corrupt_dir)
+        self.assertEqual(g2_corrupt["status"], "FAIL")
+        self.assertIn("invalid JSON", g2_corrupt["reason"])
+        self.assertNotIn("trace_pipe_errors", g2_corrupt["reason"])
+        self.assertNotIn("oom_observable", g2_corrupt["reason"])
+
+        # Empty JSON object {} -> FAIL with field validation errors
+        empty_dir = self.root / "g2_empty"
+        empty_dir.mkdir()
+        (empty_dir / "latest_soak.json").write_text("{}\n", encoding="utf-8")
+        g2_empty = evaluate_gate_2(empty_dir)
+        self.assertEqual(g2_empty["status"], "FAIL")
+        self.assertIn("soak status=None", g2_empty["reason"])
+        self.assertIn("trace_pipe_errors", g2_empty["reason"])
+
     def test_initial_trace_pipe_open_error_fails_fast_and_reports_standby(
         self,
     ) -> None:
@@ -3764,23 +3792,31 @@ class TestTracepointSentinelAndRotation(unittest.TestCase):
             poll_interval=0.05,
             oom_fn=lambda: {"accessible": True, "oom_events": []},
         )
-        real_write_text = Path.write_text
-        real_read_text = Path.read_text
+        from deck.lab.vault_sentinel import sentinel as sentinel_mod
 
-        def _fail_disable_write(self_path: Path, data: str, *args: object, **kwargs: object) -> int:
-            if self_path.name == "enable" and data.strip() == "0":
+        real_write_ascii = sentinel_mod._write_regular_ascii
+        real_read_opt = sentinel_mod._read_text_opt
+
+        def _fail_disable_write(target_path: Path, data: str) -> None:
+            if target_path.name == "enable" and data.strip() == "0":
                 raise OSError(errno.EIO, "teardown write failed")
-            return real_write_text(self_path, data, *args, **kwargs)  # type: ignore[arg-type]
+            real_write_ascii(target_path, data)
 
-        def _fail_readback(self_path: Path, *args: object, **kwargs: object) -> str:
-            if self_path.name == "enable" and sentinel._enabled_paths:
-                raise OSError(errno.EIO, "teardown readback failed")
-            return real_read_text(self_path, *args, **kwargs)  # type: ignore[arg-type]
+        def _fail_readback(target_path: Path) -> str | None:
+            if target_path.name == "enable" and sentinel._enabled_paths:
+                return None
+            return real_read_opt(target_path)
 
         # Case 1: Both teardown write and readback fail -> enabled_after_teardown > 0 & failed_paths non-empty
         with (
-            mock.patch.object(Path, "write_text", _fail_disable_write),
-            mock.patch.object(Path, "read_text", _fail_readback),
+            mock.patch(
+                "deck.lab.vault_sentinel.sentinel._write_regular_ascii",
+                side_effect=_fail_disable_write,
+            ),
+            mock.patch(
+                "deck.lab.vault_sentinel.sentinel._read_text_opt",
+                side_effect=_fail_readback,
+            ),
         ):
             report = sentinel.run(duration_seconds=0.08, install_signals=False)
 
@@ -3816,7 +3852,10 @@ class TestTracepointSentinelAndRotation(unittest.TestCase):
             oom_fn=lambda: {"accessible": True, "oom_events": []},
         )
         with (
-            mock.patch.object(Path, "write_text", _fail_disable_write),
+            mock.patch(
+                "deck.lab.vault_sentinel.sentinel._write_regular_ascii",
+                side_effect=_fail_disable_write,
+            ),
             mock.patch(
                 "deck.lab.vault_sentinel.sentinel._read_text_opt",
                 side_effect=lambda p: "0",
@@ -4083,6 +4122,220 @@ class TestTracepointSentinelAndRotation(unittest.TestCase):
         self.assertEqual(report["anomalies_detected"], 0)
         self.assertEqual(report["enabled_after_teardown"], 0)
         self.assertEqual(list(detector._history["sched_switch"]), [1.0, 1.0])
+
+    def test_fifo_at_trace_does_not_hang_and_probe_rejects(self) -> None:
+        trace_path = self.tracing / "trace"
+        trace_path.unlink()
+        os.mkfifo(trace_path)
+
+        probe = probe_debugfs_tracing(
+            tracing_dir=self.tracing,
+            proc_mounts_path=self.root / "no_mounts",
+        )
+        self.assertFalse(probe["trace_readable"])
+        self.assertEqual(probe["state"], STATE_STANDBY_NO_DEBUGFS)
+
+        sentinel = TracepointSentinel(
+            out_dir=self.out_dir,
+            tracing_dir=self.tracing,
+            sys_root=self.sys_root,
+            poll_interval=0.05,
+            truncate_trace_fallback=True,
+        )
+        t0 = time.monotonic()
+        self.assertEqual(sentinel._read_and_clear_trace(trace_path), "")
+        report = sentinel.run(duration_seconds=0.1, install_signals=False)
+        self.assertLess(time.monotonic() - t0, 1.0)
+        self.assertEqual(report["state"], STATE_STANDBY_NO_DEBUGFS)
+        self.assertEqual(report["reason"], "debugfs_tracing_unavailable")
+        self.assertEqual(report["polls"], 0)
+
+    def test_symlink_at_trace_with_truncate_fallback_no_leak_or_truncation(
+        self,
+    ) -> None:
+        victim = self.root / "victim_trace.txt"
+        victim_payload = (
+            "  secret-1 [000] d..1 1.001: sched_switch: prev=secret next=canary\n"
+        )
+        victim.write_text(victim_payload, encoding="ascii")
+
+        trace_path = self.tracing / "trace"
+        trace_path.unlink()
+        os.symlink(victim, trace_path)
+
+        probe = probe_debugfs_tracing(
+            tracing_dir=self.tracing,
+            proc_mounts_path=self.root / "no_mounts",
+        )
+        self.assertFalse(probe["trace_readable"])
+
+        sentinel = TracepointSentinel(
+            out_dir=self.out_dir,
+            tracing_dir=self.tracing,
+            sys_root=self.sys_root,
+            poll_interval=0.05,
+            truncate_trace_fallback=True,
+        )
+        self.assertEqual(sentinel._read_and_clear_trace(trace_path), "")
+        self.assertEqual(victim.read_text(encoding="ascii"), victim_payload)
+
+        report = sentinel.run(duration_seconds=0.1, install_signals=False)
+        self.assertEqual(report["state"], STATE_STANDBY_NO_DEBUGFS)
+        self.assertEqual(report["reason"], "debugfs_tracing_unavailable")
+        self.assertEqual(victim.read_text(encoding="ascii"), victim_payload)
+
+    def test_symlink_at_enable_no_external_overwrite_and_clean_teardown(
+        self,
+    ) -> None:
+        victim = self.root / "victim_enable.txt"
+        victim.write_text("0\n", encoding="ascii")
+
+        first_subsys = next(iter(CURATED_TRACEPOINTS))
+        first_ev = CURATED_TRACEPOINTS[first_subsys][0]
+        symlink_enable = self.tracing / "events" / first_subsys / first_ev / "enable"
+        symlink_enable.unlink()
+        os.symlink(victim, symlink_enable)
+
+        # Also place a FIFO at a second enable path to verify non-blocking rejection
+        second_ev = CURATED_TRACEPOINTS[first_subsys][1]
+        fifo_enable = self.tracing / "events" / first_subsys / second_ev / "enable"
+        fifo_enable.unlink()
+        os.mkfifo(fifo_enable)
+
+        total_curated = sum(len(evs) for evs in CURATED_TRACEPOINTS.values())
+        probe = probe_debugfs_tracing(
+            tracing_dir=self.tracing,
+            proc_mounts_path=self.root / "no_mounts",
+        )
+        self.assertEqual(probe["curated_controllable_count"], total_curated - 2)
+        subsys_entries = {e["event"]: e for e in probe["curated_available"][first_subsys]}
+        self.assertFalse(subsys_entries[first_ev]["exists"])
+        self.assertFalse(subsys_entries[first_ev]["writable"])
+        self.assertFalse(subsys_entries[second_ev]["exists"])
+        self.assertFalse(subsys_entries[second_ev]["writable"])
+
+        sentinel = TracepointSentinel(
+            out_dir=self.out_dir,
+            tracing_dir=self.tracing,
+            sys_root=self.sys_root,
+            poll_interval=0.05,
+            oom_fn=lambda: {"accessible": True, "oom_events": []},
+        )
+        t0 = time.monotonic()
+        report = sentinel.run(duration_seconds=0.08, install_signals=False)
+        self.assertLess(time.monotonic() - t0, 1.0)
+        self.assertEqual(report["state"], STATE_LIVE_SENTINEL)
+        self.assertEqual(victim.read_text(encoding="ascii"), "0\n")
+        self.assertNotIn(first_ev, report["monitored_events"])
+        self.assertNotIn(second_ev, report["monitored_events"])
+        self.assertEqual(report["teardown"]["disabled_count"], total_curated - 2)
+        self.assertEqual(report["teardown"]["failed_paths"], [])
+        self.assertEqual(report["enabled_after_teardown"], 0)
+
+        # Mid-run swap of an already-enabled tracepoint to a symlink must not
+        # overwrite the victim during disable_all_enabled() and must report failure.
+        victim_teardown = self.root / "victim_teardown.txt"
+        victim_teardown.write_text("KEEP-ME\n", encoding="ascii")
+        sentinel2 = TracepointSentinel(
+            out_dir=self.out_dir,
+            tracing_dir=self.tracing,
+            sys_root=self.sys_root,
+        )
+        enabled = sentinel2._enable_curated(self.tracing)
+        self.assertEqual(len(enabled), total_curated - 2)
+        swapped_enable = sentinel2._enabled_paths[0]
+        swapped_enable.unlink()
+        os.symlink(victim_teardown, swapped_enable)
+        teardown = sentinel2.disable_all_enabled()
+        self.assertEqual(victim_teardown.read_text(encoding="ascii"), "KEEP-ME\n")
+        self.assertIn(str(swapped_enable), teardown["failed_paths"])
+        self.assertIn(str(swapped_enable), teardown["remaining_enabled"])
+        self.assertEqual(teardown["enabled_after_teardown"], 1)
+
+    def test_symlink_at_trace_pipe_triggers_fatal_error_without_leak_or_fallback(
+        self,
+    ) -> None:
+        victim = self.root / "victim_pipe.txt"
+        victim_payload = (
+            "  secret-9 [000] d..1 9.001: sched_switch: prev=secret next=leak\n"
+        )
+        victim.write_text(victim_payload, encoding="ascii")
+
+        # Populate regular trace file to prove symlinked trace_pipe never falls back to trace
+        (self.tracing / "trace").write_text(
+            "  fallback-1 [000] d..1 1.001: sched_switch: prev=a next=b\n",
+            encoding="ascii",
+        )
+        pipe_path = self.tracing / "trace_pipe"
+        os.symlink(victim, pipe_path)
+
+        probe = probe_debugfs_tracing(
+            tracing_dir=self.tracing,
+            proc_mounts_path=self.root / "no_mounts",
+        )
+        self.assertFalse(probe["trace_pipe_readable"])
+        self.assertEqual(probe["state"], STATE_STANDBY_NO_DEBUGFS)
+        self.assertEqual(probe["reason"], "trace_pipe_unreadable")
+
+        # Direct _read_and_clear_trace must reject symlink with fatal ELOOP without fallback
+        sentinel = TracepointSentinel(
+            out_dir=self.out_dir,
+            tracing_dir=self.tracing,
+            sys_root=self.sys_root,
+        )
+        self.assertEqual(sentinel._read_and_clear_trace(self.tracing / "trace"), "")
+        self.assertEqual(sentinel._trace_pipe_errors, 1)
+        self.assertTrue(sentinel._stop_requested)
+
+        # Full run() with symlinked trace_pipe must fail fast with trace_pipe_errors,
+        # without reading victim or falling back to trace, and tear down cleanly.
+        sentinel_run = TracepointSentinel(
+            out_dir=self.out_dir,
+            tracing_dir=self.tracing,
+            sys_root=self.sys_root,
+            poll_interval=0.1,
+            oom_fn=lambda: {"accessible": True, "oom_events": []},
+        )
+        t0 = time.monotonic()
+        report = sentinel_run.run(duration_seconds=5.0, install_signals=False)
+        self.assertLess(time.monotonic() - t0, 1.0)
+        self.assertEqual(report["state"], STATE_STANDBY_NO_DEBUGFS)
+        self.assertEqual(report["status"], "FAIL")
+        self.assertEqual(report["reason"], "sentinel_trace_pipe_errors")
+        self.assertEqual(report["trace_pipe_errors"], 1)
+        self.assertEqual(report["polls"], 0)
+        self.assertEqual(report["total_events_observed"], 0)
+        self.assertEqual(report["enabled_after_teardown"], 0)
+
+        # Dangling symlink at trace_pipe must also fail closed without falling back to trace
+        pipe_path.unlink()
+        os.symlink(self.root / "nonexistent_victim.txt", pipe_path)
+        sentinel_dangling = TracepointSentinel(
+            out_dir=self.out_dir,
+            tracing_dir=self.tracing,
+            sys_root=self.sys_root,
+        )
+        self.assertEqual(
+            sentinel_dangling._read_and_clear_trace(self.tracing / "trace"), ""
+        )
+        self.assertEqual(sentinel_dangling._trace_pipe_errors, 1)
+        self.assertTrue(sentinel_dangling._stop_requested)
+
+    def test_check_debugfs_mounts_still_follows_proc_mounts_symlink(self) -> None:
+        from deck.lab.vault_sentinel.sentinel import check_debugfs_mounts
+
+        real_mounts = self.root / "self_mounts"
+        real_mounts.write_text(
+            "tracefs /sys/kernel/tracing tracefs rw,relatime 0 0\n",
+            encoding="ascii",
+        )
+        mounts_link = self.root / "proc_mounts_symlink"
+        os.symlink(real_mounts, mounts_link)
+
+        info = check_debugfs_mounts(proc_mounts_path=mounts_link)
+        self.assertTrue(info["proc_mounts_readable"])
+        self.assertTrue(info["tracefs_mounted"])
+        self.assertEqual(info["tracefs_mounts"], ["/sys/kernel/tracing"])
 
 
 class TestGraduationGates(unittest.TestCase):
@@ -4678,15 +4931,19 @@ class TestUsbEvictionAndSingleFileTamperCheck(unittest.TestCase):
         self._write_signed_usb_state(evicted_names)
 
         copied_ring_files: list[Path] = []
-        real_copy2 = shutil.copy2
+        real_copy = copy_regular_file_bounded
 
-        def _spy_copy2(src: str | Path, dst: str | Path, *args, **kwargs):
+        def _spy_copy(src: str | Path, dst: str | Path, *args, **kwargs):
+            copied = real_copy(src, dst, *args, **kwargs)
             src_path = Path(src)
             if src_path.parent in (self.ring_dir, self.usb_ring):
                 copied_ring_files.append(src_path)
-            return real_copy2(src, dst, *args, **kwargs)
+            return copied
 
-        with mock.patch("deck.lab.vault_sentinel.verify.shutil.copy2", side_effect=_spy_copy2):
+        with mock.patch(
+            "deck.lab.vault_sentinel.verify.copy_regular_file_bounded",
+            side_effect=_spy_copy,
+        ):
             report = run_tamper_detection_check(
                 ledger_path=self.out_dir / "vault_ledger.jsonl",
                 key_path=self.out_dir / "vault_key.json",
@@ -5365,6 +5622,200 @@ class TestUsbEvictionAndSingleFileTamperCheck(unittest.TestCase):
                 )
                 self.assertEqual(g1["status"], "FAIL", g1)
                 self.assertIn(expected_substr, g1["reason"], g1)
+
+    def test_copy_regular_file_bounded_symlink_fifo_and_max_bytes(self) -> None:
+        src = self.root / "payload.bin"
+        payload = bytes(range(256)) * 1024  # 256 KiB
+        src.write_bytes(payload)
+
+        # Binary mode on open_regular_readonly returns exact bytes
+        with open_regular_readonly(src, binary=True) as fh:
+            self.assertEqual(fh.read(), payload)
+
+        # Regular bounded copy succeeds and returns exact byte count
+        dst = self.root / "copied.bin"
+        copied = copy_regular_file_bounded(src, dst, max_bytes=len(payload), chunk_size=4096)
+        self.assertEqual(copied, len(payload))
+        self.assertEqual(dst.read_bytes(), payload)
+
+        # Symlink source is rejected with ELOOP and does not create dst
+        sym_src = self.root / "sym_src.bin"
+        sym_src.symlink_to(src)
+        sym_dst = self.root / "sym_dst.bin"
+        with self.assertRaises(OSError) as sym_ctx:
+            copy_regular_file_bounded(sym_src, sym_dst)
+        self.assertEqual(sym_ctx.exception.errno, errno.ELOOP)
+        self.assertFalse(sym_dst.exists())
+
+        # Symlink destination is rejected with ELOOP
+        other_target = self.root / "other_target.bin"
+        other_target.write_bytes(b"original")
+        sym_out = self.root / "sym_out.bin"
+        sym_out.symlink_to(other_target)
+        with self.assertRaises(OSError) as sym_out_ctx:
+            copy_regular_file_bounded(src, sym_out)
+        self.assertEqual(sym_out_ctx.exception.errno, errno.ELOOP)
+        self.assertEqual(other_target.read_bytes(), b"original")
+
+        # FIFO source is rejected with EINVAL without blocking
+        fifo_src = self.root / "fifo_src.bin"
+        os.mkfifo(fifo_src)
+        fifo_dst = self.root / "fifo_dst.bin"
+        t0 = time.monotonic()
+        with self.assertRaises(OSError) as fifo_ctx:
+            copy_regular_file_bounded(fifo_src, fifo_dst)
+        elapsed = time.monotonic() - t0
+        self.assertEqual(fifo_ctx.exception.errno, errno.EINVAL)
+        self.assertLess(elapsed, 2.0)
+        self.assertFalse(fifo_dst.exists())
+
+        # Oversized source rejected via fstat pre-check without leaving dst
+        over_dst = self.root / "over_dst.bin"
+        with self.assertRaises(ValueError):
+            copy_regular_file_bounded(src, over_dst, max_bytes=len(payload) - 1, chunk_size=4096)
+        self.assertFalse(over_dst.exists())
+
+        # File growing past max_bytes mid-stream unlinks partial dst and raises ValueError
+        grow_dst = self.root / "grow_dst.bin"
+        real_fstat = os.fstat
+
+        def _small_src_fstat(fd: int):
+            st = real_fstat(fd)
+            if st.st_size == len(payload):
+                return os.stat_result(
+                    (
+                        st.st_mode,
+                        st.st_ino,
+                        st.st_dev,
+                        st.st_nlink,
+                        st.st_uid,
+                        st.st_gid,
+                        4096,
+                        st.st_atime,
+                        st.st_mtime,
+                        st.st_ctime,
+                    )
+                )
+            return st
+
+        with mock.patch("deck.lab.vault_sentinel.io_utils.os.fstat", side_effect=_small_src_fstat):
+            with self.assertRaises(ValueError):
+                copy_regular_file_bounded(src, grow_dst, max_bytes=8192, chunk_size=4096)
+        self.assertFalse(grow_dst.exists())
+
+    def test_tamper_check_streaming_memory_bound_on_multimegabyte_segment(self) -> None:
+        seg_size = 8 * 1024 * 1024  # 8 MiB
+        self._seed_usb_segments(count=1, payload_size=seg_size)
+
+        tracemalloc.start()
+        try:
+            tracemalloc.reset_peak()
+            report = run_tamper_detection_check(
+                ledger_path=self.out_dir / "vault_ledger.jsonl",
+                key_path=self.out_dir / "vault_key.json",
+                ring_dirs=(self.ring_dir, self.usb_ring),
+                out_dir=self.out_dir,
+                usb_state_path=self.usb_state_path,
+                usb_eviction_key_path=self.usb_eviction_key_path,
+            )
+            _cur, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+
+        self.assertTrue(report["passed"], report)
+        self.assertTrue(report["file_tamper_detected"], report)
+        self.assertTrue(report["ledger_tamper_detected"], report)
+        self.assertTrue(report["eviction_tamper_detected"], report)
+        # Peak Python heap must stay far below the 8 MiB segment size
+        self.assertLess(
+            peak,
+            2 * 1024 * 1024,
+            f"tracemalloc peak {peak} bytes exceeded 2 MiB bound on {seg_size}-byte segment",
+        )
+
+    def test_tamper_check_skips_empty_symlink_and_fifo_candidates(self) -> None:
+        created = self._seed_usb_segments(count=4, payload_size=1024)
+        # Replace segment 0 with an empty file, seal a fresh ledger including it
+        empty_seg = self.usb_ring / "seg_0000_empty.dlf"
+        empty_seg.write_bytes(b"")
+        # Rebuild ledger with: [empty, seg1, seg2, seg3]
+        (self.out_dir / "vault_ledger.jsonl").unlink()
+        (self.out_dir / "vault_key.json").unlink()
+        rfdb = self.root / "rf_edge.db"
+        conn = sqlite3.connect(str(rfdb))
+        try:
+            conn.execute(
+                "CREATE TABLE ring_manifest(path TEXT PRIMARY KEY, size INTEGER, sha TEXT, ts REAL)"
+            )
+            ordered = [
+                ("seg_0000_empty.dlf", empty_seg),
+                (created[0][0], created[0][1]),
+                (created[1][0], created[1][1]),
+                (created[2][0], created[2][1]),
+            ]
+            for idx, (fname, fpath) in enumerate(ordered):
+                data = fpath.read_bytes()
+                sha = hashlib.sha256(data).hexdigest()
+                conn.execute(
+                    "INSERT INTO ring_manifest(path, size, sha, ts) VALUES (?, ?, ?, ?)",
+                    (f"usb__{fname}", len(data), sha, 1700000000.0 + idx),
+                )
+            conn.commit()
+        finally:
+            conn.close()
+
+        seal_ring_manifest(
+            out_dir=self.out_dir,
+            rfdb_path=rfdb,
+            ring_dirs=(self.ring_dir, self.usb_ring),
+            hwrng_path=self.hwrng,
+        )
+
+        # Simulate a post-baseline TOCTOU swap: created[0] becomes a symlink,
+        # created[1] becomes a FIFO, while created[2] remains a valid regular segment.
+        real_verify = verify_ledger_and_files
+        swapped = False
+        seg0_backup = created[0][1].read_bytes()
+        seg1_backup = created[1][1].read_bytes()
+        target_outside = self.root / "outside_target.dlf"
+        target_outside.write_bytes(seg0_backup)
+
+        def _verify_then_swap(*args, **kwargs):
+            nonlocal swapped
+            res = real_verify(*args, **kwargs)
+            if not swapped:
+                swapped = True
+                created[0][1].unlink()
+                created[0][1].symlink_to(target_outside)
+                created[1][1].unlink()
+                os.mkfifo(created[1][1])
+            return res
+
+        t0 = time.monotonic()
+        with mock.patch(
+            "deck.lab.vault_sentinel.verify.verify_ledger_and_files",
+            side_effect=_verify_then_swap,
+        ):
+            report = run_tamper_detection_check(
+                ledger_path=self.out_dir / "vault_ledger.jsonl",
+                key_path=self.out_dir / "vault_key.json",
+                ring_dirs=(self.ring_dir, self.usb_ring),
+                out_dir=self.out_dir,
+                usb_state_path=self.usb_state_path,
+                usb_eviction_key_path=self.usb_eviction_key_path,
+            )
+        elapsed = time.monotonic() - t0
+        self.assertLess(elapsed, 5.0)
+        # Tamper detection on created[2] still succeeded without blocking on FIFO or following symlink
+        self.assertTrue(report["file_tamper_detected"], report)
+        file_errs = [e for e in report["file_tamper_errors"] if e.get("err") == "file_sha_mismatch"]
+        self.assertEqual(len(file_errs), 1, report["file_tamper_errors"])
+        self.assertEqual(file_errs[0]["file_name"], f"usb__{created[2][0]}")
+        # Restore backup bytes so tearDown stays tidy
+        created[0][1].unlink()
+        created[0][1].write_bytes(seg0_backup)
+        created[1][1].unlink()
+        created[1][1].write_bytes(seg1_backup)
 
 
 if __name__ == "__main__":

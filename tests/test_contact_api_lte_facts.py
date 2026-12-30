@@ -341,6 +341,310 @@ class TestContactApiLteFacts(unittest.TestCase):
                 )
             )
             self.assertIn("idx_cells_ts", plan)
+
+            asc_plan = " ".join(
+                str(r[3])
+                for r in conn.execute(
+                    "EXPLAIN QUERY PLAN SELECT ts, data FROM cells "
+                    "WHERE ts >= ? AND ts < ? AND data LIKE ? AND data LIKE ? "
+                    "ORDER BY ts ASC LIMIT ?",
+                    (0.0, 1000.0, "%101%", "%2850%", deck_server._LTE_CONTACT_CELLS_SCAN_LIMIT),
+                )
+            )
+            self.assertIn("idx_cells_ts", asc_plan)
+            self.assertNotIn("TEMP B-TREE", asc_plan.upper())
+        finally:
+            conn.close()
+
+    def test_early_exit_on_large_24h_cells_table_limits_json_parsing_and_preserves_first_ts(self):
+        from unittest import mock
+
+        now = float(int(time.time()))
+        conn = sqlite3.connect(self.db_path)
+        try:
+            # Older than 24h window -> must be excluded
+            conn.execute(
+                "INSERT INTO cells (ts, sim, data) VALUES (?, ?, ?)",
+                (
+                    now - 90000.0,
+                    "READY",
+                    json.dumps([{
+                        "pci": 101, "earfcn": 2850, "rsrp": -110, "rssi": -85,
+                        "cell_id": 100001, "tac": 1001, "mcc": "310", "mnc": "410",
+                    }]),
+                ),
+            )
+            total_rows = 2000
+            t_first = now - 80000.0
+            step = 80000.0 / total_rows
+            rows = [
+                (
+                    t_first + i * step,
+                    "READY",
+                    json.dumps([{
+                        "pci": 101,
+                        "earfcn": 2850,
+                        "rsrp": -105 + (i % 20),
+                        "rssi": -78 + (i % 15),
+                        "cell_id": 200000 + i,
+                        "tac": 2000 + (i % 10),
+                        "mcc": "310",
+                        "mnc": "410",
+                    }]),
+                )
+                for i in range(total_rows)
+            ]
+            t_last = rows[-1][0]
+            conn.executemany("INSERT INTO cells (ts, sim, data) VALUES (?, ?, ?)", rows)
+            conn.commit()
+
+            orig_parse = deck_server._parse_cells_payload
+            parse_calls = 0
+
+            def counting_parse(data):
+                nonlocal parse_calls
+                parse_calls += 1
+                return orig_parse(data)
+
+            with mock.patch.object(deck_server, "_parse_cells_payload", side_effect=counting_parse):
+                facts = deck_server._lookup_lte_contact_facts(conn, 101, earfcn=2850)
+
+            self.assertIsNotNone(facts)
+            self.assertEqual(facts["pci"], 101)
+            self.assertEqual(facts["earfcn"], 2850)
+            self.assertEqual(facts["cell_id"], 200000 + total_rows - 1)
+            self.assertEqual(facts["tac"], 2000 + ((total_rows - 1) % 10))
+            self.assertEqual(facts["mcc"], "310")
+            self.assertEqual(facts["mnc"], "410")
+            self.assertEqual(facts["rsrp"], -105 + ((total_rows - 1) % 20))
+            self.assertEqual(facts["rssi"], -78 + ((total_rows - 1) % 15))
+            self.assertEqual(facts["first"], t_first)
+            self.assertEqual(facts["last"], t_last)
+            # 1 descending row (all 7 fields populated) + 1 ascending probe row
+            self.assertEqual(parse_calls, 2)
+        finally:
+            conn.close()
+
+    def test_sparse_rows_cap_backfill_and_preserve_sib1_overlay_and_first_ts(self):
+        from unittest import mock
+
+        now = float(int(time.time()))
+        conn = sqlite3.connect(self.db_path)
+        try:
+            total_rows = 500
+            t_first = now - 40000.0
+            rows = [
+                (
+                    t_first + i * 60.0,
+                    "READY",
+                    json.dumps([{"pci": 112, "earfcn": 1300, "rsrp": -99 + (i % 10), "rssi": -72}]),
+                )
+                for i in range(total_rows)
+            ]
+            t_last = rows[-1][0]
+            conn.executemany("INSERT INTO cells (ts, sim, data) VALUES (?, ?, ?)", rows)
+            conn.execute(
+                "INSERT INTO sib1 (ts, pci, earfcn, data) VALUES (?, ?, ?, ?)",
+                (
+                    t_last - 30.0,
+                    112,
+                    1300,
+                    json.dumps({"cell_id": 551122, "tac": 4412, "mcc": "310", "mnc": "260"}),
+                ),
+            )
+            conn.commit()
+
+            orig_parse = deck_server._parse_cells_payload
+            parse_calls = 0
+
+            def counting_parse(data):
+                nonlocal parse_calls
+                parse_calls += 1
+                return orig_parse(data)
+
+            with mock.patch.object(deck_server, "_parse_cells_payload", side_effect=counting_parse):
+                facts = deck_server._lookup_lte_contact_facts(conn, 112, earfcn=1300)
+
+            self.assertIsNotNone(facts)
+            self.assertEqual(facts["earfcn"], 1300)
+            self.assertEqual(facts["rsrp"], -99 + ((total_rows - 1) % 10))
+            self.assertEqual(facts["rssi"], -72)
+            self.assertEqual(facts["cell_id"], 551122)
+            self.assertEqual(facts["tac"], 4412)
+            self.assertEqual(facts["mcc"], "310")
+            self.assertEqual(facts["mnc"], "260")
+            self.assertEqual(facts["first"], t_first)
+            self.assertEqual(facts["last"], t_last)
+            self.assertLessEqual(parse_calls, deck_server._LTE_CONTACT_CELLS_BACKFILL_MATCH_LIMIT + 1)
+        finally:
+            conn.close()
+
+    def test_backfill_row_limit_caps_scan_after_first_match_on_false_positives(self):
+        from unittest import mock
+
+        now = float(int(time.time()))
+        conn = sqlite3.connect(self.db_path)
+        try:
+            t_first = now - 50000.0
+            t_last = now - 10.0
+            conn.execute(
+                "INSERT INTO cells (ts, sim, data) VALUES (?, ?, ?)",
+                (t_first, "READY", json.dumps([{"pci": 101, "earfcn": 2850, "rsrp": -104, "rssi": -76}])),
+            )
+            # 350 LIKE false positives matching '%101%' and '%2850%' between t_first and t_last
+            fp_rows = [
+                (
+                    t_first + 100.0 + i * 10.0,
+                    "READY",
+                    json.dumps([{"pci": 99, "earfcn": 2850, "cell_id": 101000 + i, "rsrp": -90}]),
+                )
+                for i in range(350)
+            ]
+            conn.executemany("INSERT INTO cells (ts, sim, data) VALUES (?, ?, ?)", fp_rows)
+            conn.execute(
+                "INSERT INTO cells (ts, sim, data) VALUES (?, ?, ?)",
+                (t_last, "READY", json.dumps([{"pci": 101, "earfcn": 2850, "rsrp": -88, "rssi": -62}])),
+            )
+            conn.commit()
+
+            orig_parse = deck_server._parse_cells_payload
+            parse_calls = 0
+
+            def counting_parse(data):
+                nonlocal parse_calls
+                parse_calls += 1
+                return orig_parse(data)
+
+            with mock.patch.object(deck_server, "_parse_cells_payload", side_effect=counting_parse):
+                facts = deck_server._lookup_lte_contact_facts(conn, 101, earfcn=2850)
+
+            self.assertIsNotNone(facts)
+            self.assertEqual(facts["rsrp"], -88)
+            self.assertEqual(facts["rssi"], -62)
+            self.assertEqual(facts["first"], t_first)
+            self.assertEqual(facts["last"], t_last)
+            # 1 first match + BACKFILL_ROW_LIMIT scanned false positives + 1 ascending probe match
+            self.assertLessEqual(parse_calls, deck_server._LTE_CONTACT_CELLS_BACKFILL_ROW_LIMIT + 2)
+        finally:
+            conn.close()
+
+    def test_ascending_probe_rejects_like_false_positives(self):
+        now = float(int(time.time()))
+        conn = sqlite3.connect(self.db_path)
+        try:
+            t_malformed = now - 60000.0
+            t_wrong_earfcn = now - 55000.0
+            t_wrong_pci = now - 50000.0
+            t_true_first = now - 45000.0
+            t_last = now - 10.0
+
+            conn.execute(
+                "INSERT INTO cells (ts, sim, data) VALUES (?, ?, ?)",
+                (t_malformed, "READY", "not-json 101 2850"),
+            )
+            conn.execute(
+                "INSERT INTO cells (ts, sim, data) VALUES (?, ?, ?)",
+                (
+                    t_wrong_earfcn,
+                    "READY",
+                    json.dumps([{"pci": 101, "earfcn": 1300, "cell_id": 285099, "rsrp": -95}]),
+                ),
+            )
+            conn.execute(
+                "INSERT INTO cells (ts, sim, data) VALUES (?, ?, ?)",
+                (
+                    t_wrong_pci,
+                    "READY",
+                    json.dumps([{"pci": 202, "earfcn": 2850, "rsrp": -101, "rssi": -75}]),
+                ),
+            )
+            conn.execute(
+                "INSERT INTO cells (ts, sim, data) VALUES (?, ?, ?)",
+                (t_true_first, "READY", json.dumps([{"pci": 101, "earfcn": 2850, "rsrp": -105, "rssi": -79}])),
+            )
+            # Newest row has all 7 fields populated -> triggers immediate early exit + ascending probe
+            conn.execute(
+                "INSERT INTO cells (ts, sim, data) VALUES (?, ?, ?)",
+                (
+                    t_last,
+                    "READY",
+                    json.dumps([{
+                        "pci": 101, "earfcn": 2850, "rsrp": -86, "rssi": -60,
+                        "cell_id": 310101, "tac": 3101, "mcc": "310", "mnc": "410",
+                    }]),
+                ),
+            )
+            conn.commit()
+
+            facts = deck_server._lookup_lte_contact_facts(conn, 101, earfcn=2850)
+            self.assertIsNotNone(facts)
+            self.assertEqual(facts["first"], t_true_first)
+            self.assertEqual(facts["last"], t_last)
+            self.assertEqual(facts["cell_id"], 310101)
+        finally:
+            conn.close()
+
+    def test_req_earfcn_none_band_locking_and_pci_only_ascending_probe(self):
+        now = float(int(time.time()))
+        conn = sqlite3.connect(self.db_path)
+        try:
+            # 1. Band locking when req_earfcn is None: older Band 7 must NOT pollute Band 3 first_ts
+            t_b7_old = now - 50000.0
+            t_b3_first = now - 30000.0
+            t_b3_last = now - 10.0
+            conn.execute(
+                "INSERT INTO cells (ts, sim, data) VALUES (?, ?, ?)",
+                (t_b7_old, "READY", json.dumps([{"pci": 150, "earfcn": 2850, "rsrp": -101, "rssi": -74}])),
+            )
+            conn.execute(
+                "INSERT INTO cells (ts, sim, data) VALUES (?, ?, ?)",
+                (t_b3_first, "READY", json.dumps([{"pci": 150, "earfcn": 1300, "rsrp": -95, "rssi": -68}])),
+            )
+            for i in range(40):
+                conn.execute(
+                    "INSERT INTO cells (ts, sim, data) VALUES (?, ?, ?)",
+                    (t_b3_first + 100.0 + i * 60.0, "READY", json.dumps([{"pci": 150, "earfcn": 2850, "rsrp": -99}])),
+                )
+            conn.execute(
+                "INSERT INTO cells (ts, sim, data) VALUES (?, ?, ?)",
+                (
+                    t_b3_last,
+                    "READY",
+                    json.dumps([{
+                        "pci": 150, "earfcn": 1300, "rsrp": -84, "rssi": -58,
+                        "cell_id": 150001, "tac": 1501, "mcc": "310", "mnc": "410",
+                    }]),
+                ),
+            )
+
+            # 2. PCI-only rows where target_earfcn remains None -> ascending probe omits EARFCN LIKE
+            t_pci_fp = now - 45000.0
+            t_pci_first = now - 40000.0
+            conn.execute(
+                "INSERT INTO cells (ts, sim, data) VALUES (?, ?, ?)",
+                (t_pci_fp, "READY", json.dumps([{"pci": 152, "cell_id": 15100, "rsrp": -96}])),
+            )
+            pci_rows = [
+                (t_pci_first + i * 100.0, "READY", json.dumps([{"pci": 151, "rsrp": -95, "rssi": -70}]))
+                for i in range(40)
+            ]
+            t_pci_last = pci_rows[-1][0]
+            conn.executemany("INSERT INTO cells (ts, sim, data) VALUES (?, ?, ?)", pci_rows)
+            conn.commit()
+
+            f150 = deck_server._lookup_lte_contact_facts(conn, 150, earfcn=None)
+            self.assertIsNotNone(f150)
+            self.assertEqual(f150["earfcn"], 1300)
+            self.assertEqual(f150["first"], t_b3_first)
+            self.assertEqual(f150["last"], t_b3_last)
+
+            f151 = deck_server._lookup_lte_contact_facts(conn, 151, earfcn=None)
+            self.assertIsNotNone(f151)
+            self.assertIsNone(f151["earfcn"])
+            self.assertEqual(f151["rsrp"], -95)
+            self.assertEqual(f151["rssi"], -70)
+            self.assertEqual(f151["first"], t_pci_first)
+            self.assertEqual(f151["last"], t_pci_last)
         finally:
             conn.close()
 

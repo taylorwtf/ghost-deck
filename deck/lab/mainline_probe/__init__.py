@@ -29,24 +29,46 @@ from pathlib import Path
 
 try:
     from deck.lab.runtime import (
+        DEFAULT_MAX_JSON_READ_BYTES,
+        FILE_READ_ERROR,
+        FILE_READ_MISSING,
+        FILE_READ_OK,
+        FILE_READ_UNSAFE_PATH,
+        FileReadBytesResult,
+        FileReadTextResult,
         LabInstanceLock,
         LockContentionError,
         RotatingJsonlWriter,
         STANDBY_LOCK_CONTENDED,
+        UnsafeFilePathError,
         lab_runtime_dir,
         lab_runtime_path,
+        open_regular_file_stream,
+        read_regular_file_bytes_with_status,
+        read_regular_file_text_with_status,
     )
 except ImportError:  # pragma: no cover - direct script execution inside chroot
     _lab_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     if _lab_dir not in sys.path:
         sys.path.append(_lab_dir)
     from runtime import (  # type: ignore
+        DEFAULT_MAX_JSON_READ_BYTES,
+        FILE_READ_ERROR,
+        FILE_READ_MISSING,
+        FILE_READ_OK,
+        FILE_READ_UNSAFE_PATH,
+        FileReadBytesResult,
+        FileReadTextResult,
         LabInstanceLock,
         LockContentionError,
         RotatingJsonlWriter,
         STANDBY_LOCK_CONTENDED,
+        UnsafeFilePathError,
         lab_runtime_dir,
         lab_runtime_path,
+        open_regular_file_stream,
+        read_regular_file_bytes_with_status,
+        read_regular_file_text_with_status,
     )
 
 MODULE_NAME = "mainline_probe"
@@ -90,6 +112,7 @@ VERDICT_FAIL_QMI_FIELDS_INCOMPLETE = "FAIL_QMI_FIELDS_INCOMPLETE"
 __all__ = [
     "DEFAULT_LOG_BACKUPS",
     "DEFAULT_LOG_MAX_BYTES",
+    "DEFAULT_MAX_JSON_READ_BYTES",
     "DTS_DRAFT_PATH",
     "ENV_OPT_IN",
     "FAIL_ARTIFACT_VALIDATION",
@@ -98,6 +121,12 @@ __all__ = [
     "FAIL_FORBIDDEN_COMMAND",
     "FAIL_QMI_OBSERVATION_INVALID",
     "FAIL_UNSAFE_IMAGE_PATH",
+    "FILE_READ_ERROR",
+    "FILE_READ_MISSING",
+    "FILE_READ_OK",
+    "FILE_READ_UNSAFE_PATH",
+    "FileReadBytesResult",
+    "FileReadTextResult",
     "LabInstanceLock",
     "LockContentionError",
     "MODULE_NAME",
@@ -114,6 +143,7 @@ __all__ = [
     "STATUS_FAIL",
     "STATUS_OK",
     "STATUS_STANDBY",
+    "UnsafeFilePathError",
     "VERDICT_FAIL_DIAG_GAP_BLOCKING",
     "VERDICT_FAIL_QMI_FIELDS_INCOMPLETE",
     "VERDICT_PASS_QMI_AND_DIAG_PARITY",
@@ -121,4 +151,7 @@ __all__ = [
     "VERDICT_STANDBY",
     "lab_runtime_dir",
     "lab_runtime_path",
+    "open_regular_file_stream",
+    "read_regular_file_bytes_with_status",
+    "read_regular_file_text_with_status",
 ]

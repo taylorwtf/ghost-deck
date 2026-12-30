@@ -39,6 +39,12 @@ try:
         lab_runtime_path,
         prune_sqlite_tables,
     )
+    from deck.lab.validation import (
+        argparse_non_negative_float,
+        argparse_positive_float,
+        require_int,
+        require_positive_float,
+    )
     from deck.lab.wifi_sockets import (
         DEFAULT_VENDOR_WPA_SOCK,
         DEFAULT_WPA_SOCK_CANDIDATES,
@@ -60,6 +66,12 @@ except ImportError:  # pragma: no cover - direct script execution inside chroot
         STANDBY_LOCK_CONTENDED,
         lab_runtime_path,
         prune_sqlite_tables,
+    )
+    from validation import (  # type: ignore
+        argparse_non_negative_float,
+        argparse_positive_float,
+        require_int,
+        require_positive_float,
     )
     from wifi_sockets import (  # type: ignore
         DEFAULT_VENDOR_WPA_SOCK,
@@ -141,7 +153,7 @@ class WpaCtrlSession:
         bufsize=DEFAULT_WPA_BUFSIZE,
     ):
         self.sock_path = sock_path
-        self.timeout = timeout
+        self.timeout = require_positive_float(timeout, "timeout")
         self.candidates = candidates
         self.bufsize = bufsize
         self.resolved_sock = None
@@ -178,7 +190,7 @@ class WpaCtrlSession:
             s.connect(resolved_sock)
             self._sock = s
             self._client_path = client_path
-        except OSError as exc:
+        except (OSError, OverflowError) as exc:
             try:
                 s.close()
             except OSError:
@@ -217,6 +229,11 @@ class WpaCtrlSession:
 
         Returns (status, payload) where status is 'OK' or 'STANDBY'.
         """
+        effective_timeout = (
+            self.timeout
+            if timeout is None
+            else require_positive_float(timeout, "timeout")
+        )
         if self._sock is None:
             if self._connect_err is not None:
                 return "STANDBY", self._connect_err
@@ -226,7 +243,6 @@ class WpaCtrlSession:
                     return "STANDBY", self._connect_err
                 return "STANDBY", "ERR socket_absent"
 
-        effective_timeout = self.timeout if timeout is None else timeout
         effective_bufsize = self.bufsize if bufsize is None else bufsize
         try:
             self._sock.settimeout(effective_timeout)
@@ -236,7 +252,7 @@ class WpaCtrlSession:
             self.close()
             self._connect_err = "ERR wpa_ctrl_timeout"
             return "STANDBY", self._connect_err
-        except OSError as exc:
+        except (OSError, OverflowError) as exc:
             err = "ERR " + str(exc)
             self.close()
             self._connect_err = err
@@ -282,6 +298,7 @@ def parse_scan_results(raw):
     if lines and lines[0].lower().startswith("bssid"):
         lines = lines[1:]
     rows = []
+    seen_bssids = set()
     for ln in lines:
         if not ln.strip():
             continue
@@ -293,8 +310,12 @@ def parse_scan_results(raw):
             continue
         freq = _safe_int(p[1])
         rssi = _safe_int(p[2])
-        if freq is None or rssi is None:
+        if freq is None or rssi is None or not is_valid_dbm(rssi):
             continue
+        bssid_key = bssid.lower()
+        if bssid_key in seen_bssids:
+            continue
+        seen_bssids.add(bssid_key)
         flags = p[3].strip() or None
         ssid = (p[4].strip() if len(p) >= 5 else "") or "<hidden>"
         rows.append(
@@ -413,11 +434,12 @@ def parse_ies(ie_hex):
 
 
 def parse_signal_poll(raw):
-    """Parse wpa_supplicant SIGNAL_POLL output. Missing fields remain None."""
+    """Parse wpa_supplicant SIGNAL_POLL output. Missing or sentinel fields remain None."""
     kv = parse_kv_lines(raw)
     if not kv:
         return {
             "status": "STANDBY",
+            "reason": "NO_SIGNAL_POLL",
             "rssi": None,
             "noise": None,
             "snr": None,
@@ -426,13 +448,23 @@ def parse_signal_poll(raw):
             "width": None,
             "raw": {},
         }
+    raw_rssi = _safe_int(kv.get("RSSI"))
+    rssi = raw_rssi if is_valid_dbm(raw_rssi) else None
+    raw_noise = _safe_int(kv.get("NOISE"))
+    noise = raw_noise if is_valid_dbm(raw_noise) else None
+    raw_freq = _safe_int(kv.get("FREQUENCY"))
+    freq = raw_freq if (raw_freq is not None and raw_freq > 0) else None
+    raw_linkspeed = _safe_int(kv.get("LINKSPEED"))
+    linkspeed = raw_linkspeed if (raw_linkspeed is not None and raw_linkspeed > 0) else None
+    is_live = rssi is not None
     return {
-        "status": "LIVE",
-        "rssi": _safe_int(kv.get("RSSI")),
-        "noise": _safe_int(kv.get("NOISE")),
+        "status": "LIVE" if is_live else "STANDBY",
+        "reason": "OK" if is_live else "WIFI_DISCONNECTED",
+        "rssi": rssi,
+        "noise": noise,
         "snr": _safe_int(kv.get("SNR")),
-        "freq": _safe_int(kv.get("FREQUENCY")),
-        "linkspeed": _safe_int(kv.get("LINKSPEED")),
+        "freq": freq,
+        "linkspeed": linkspeed,
         "width": kv.get("WIDTH") or None,
         "raw": kv,
     }
@@ -616,6 +648,22 @@ def _event_log_health_from_result(append_res):
     }
 
 
+def _has_live_bss_rf(bss_records):
+    """Return True when at least one BSS record has a valid RF reading (rssi or noise)."""
+    return any(
+        rec.get("rssi") is not None or rec.get("noise") is not None
+        for rec in bss_records
+    )
+
+
+def _argparse_non_negative_int(raw):
+    """argparse ``type=`` converter accepting only non-negative integers (>= 0)."""
+    try:
+        return require_int(raw, "value", min_value=0)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
 def probe_once(
     sock_path=None,
     db_conn=None,
@@ -629,6 +677,8 @@ def probe_once(
     stop_check=None,
 ):
     """Execute one bounded probe cycle and persist structured lab records."""
+    timeout = require_positive_float(timeout, "timeout")
+    max_bss = require_int(max_bss, "max_bss", min_value=0)
     t0 = time.monotonic()
     ts = time.time()
 
@@ -680,21 +730,23 @@ def probe_once(
                     if parsed is not None:
                         bss_records.append(parsed)
 
+        has_live_bss = _has_live_bss_rf(bss_records)
         if stopped:
             status = "STANDBY"
             reason = "STOPPED"
         elif transport_err is not None:
             reason = _transport_error_reason(transport_err)
-            status = "LIVE" if (signal_data["status"] == "LIVE" or bss_records) else "STANDBY"
+            status = "LIVE" if (signal_data["status"] == "LIVE" or has_live_bss) else "STANDBY"
         elif sig_status == "STANDBY" and scan_status == "STANDBY":
             status = "STANDBY"
             reason = sig_raw
-        elif signal_data["status"] == "LIVE" or bss_records:
+        elif signal_data["status"] == "LIVE" or has_live_bss:
             status = "LIVE"
             reason = "OK"
         else:
             status = "STANDBY"
-            reason = "NO_LIVE_WIFI"
+            sig_reason = signal_data.get("reason")
+            reason = sig_reason if (signal_data.get("raw") and sig_reason) else "NO_LIVE_WIFI"
 
     latency_ms = round((time.monotonic() - t0) * 1000.0, 2)
     field_status = summarize_unverified_fields(signal_data, bss_records)
@@ -802,7 +854,7 @@ def main(argv=None):
     )
     parser.add_argument(
         "--retention-s",
-        type=float,
+        type=argparse_non_negative_float,
         default=DEFAULT_RETENTION_S,
         help="SQLite row retention window in seconds",
     )
@@ -814,14 +866,34 @@ def main(argv=None):
     )
     parser.add_argument(
         "--prune-interval",
-        type=float,
+        type=argparse_positive_float,
         default=DEFAULT_PRUNE_INTERVAL_S,
         help="seconds between scheduled SQLite retention prunes",
     )
-    parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT, help="per-command socket timeout (s)")
-    parser.add_argument("--interval", type=float, default=DEFAULT_INTERVAL, help="seconds between cycles")
-    parser.add_argument("--duration", type=float, default=0.0, help="total run duration in seconds (0=forever)")
-    parser.add_argument("--max-bss", type=int, default=DEFAULT_MAX_BSS, help="max BSSIDs queried per cycle")
+    parser.add_argument(
+        "--timeout",
+        type=argparse_positive_float,
+        default=DEFAULT_TIMEOUT,
+        help="per-command socket timeout (s)",
+    )
+    parser.add_argument(
+        "--interval",
+        type=argparse_positive_float,
+        default=DEFAULT_INTERVAL,
+        help="seconds between cycles",
+    )
+    parser.add_argument(
+        "--duration",
+        type=argparse_non_negative_float,
+        default=0.0,
+        help="total run duration in seconds (0=forever)",
+    )
+    parser.add_argument(
+        "--max-bss",
+        type=_argparse_non_negative_int,
+        default=DEFAULT_MAX_BSS,
+        help="max BSSIDs queried per cycle",
+    )
     parser.add_argument("--once", action="store_true", help="run a single probe cycle and exit")
     args = parser.parse_args(argv)
 

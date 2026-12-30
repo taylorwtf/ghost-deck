@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import errno
+import io
 import json
 import os
 import select
@@ -1277,9 +1278,22 @@ time.sleep(5.0)
             f"open({str(spawn_marker)!r}, 'w').write('spawned')\n",
         )
         out_dir = tmp_path / "out"
+        with pytest.raises(ValueError, match="device_index"):
+            RtlCaptureRunner(
+                mode="ism433",
+                device_index=-1,
+                out_dir=out_dir,
+                binary=str(stub),
+                dev_bus_usb_root=str(usbfs),
+                sys_usb_root=str(tmp_path / "no_sys"),
+                use_libusb=False,
+                rss_fn=lambda _pids: {"total_rss_mb": 100.0},
+            )
+        assert not spawn_marker.exists()
+
         runner = RtlCaptureRunner(
             mode="ism433",
-            device_index=-1,
+            device_index=0,
             out_dir=out_dir,
             binary=str(stub),
             dev_bus_usb_root=str(usbfs),
@@ -1287,6 +1301,7 @@ time.sleep(5.0)
             use_libusb=False,
             rss_fn=lambda _pids: {"total_rss_mb": 100.0},
         )
+        runner.device_index = -1
         res = runner.run(once=True)
         assert res["state"] == STATE_STANDBY
         assert res["reason"] == "DEVICE_INDEX_-1_UNAVAILABLE"
@@ -3630,4 +3645,308 @@ class TestDevBusUsbFailClosed(unittest.TestCase):
                 self.assertEqual(reason, "NO_DONGLE_ATTACHED")
                 self.assertEqual(devices, [])
                 self.assertIsNone(binary)
+
+
+class TestRtlSdrNumericValidation(unittest.TestCase):
+    """Regression tests for shared deck.lab.validation adoption in RTL-SDR modules."""
+
+    def test_argparse_int_factory_bounds_and_rejections(self) -> None:
+        import argparse
+        from deck.lab.validation import argparse_int
+
+        non_neg = argparse_int(min_value=0, name="device_index")
+        pos = argparse_int(min_value=1, max_value=10, name="samples")
+
+        self.assertEqual(non_neg("0"), 0)
+        self.assertEqual(non_neg("3"), 3)
+        self.assertEqual(pos("1"), 1)
+        self.assertEqual(pos("10"), 10)
+
+        for bad in ("-1", "1.5", "nan", "inf", "-inf", "true", "abc", ""):
+            with self.assertRaises(argparse.ArgumentTypeError):
+                non_neg(bad)
+
+        for bad in ("0", "-5", "11", "2.5", "nan", "inf", "false"):
+            with self.assertRaises(argparse.ArgumentTypeError):
+                pos(bad)
+
+    def test_compute_backoff_delay_validation(self) -> None:
+        self.assertEqual(compute_backoff_delay(1, base_sec=0.0, factor=2.0, cap_sec=10.0), 0.0)
+        self.assertEqual(compute_backoff_delay(1, base_sec=2.0, factor=2.0, cap_sec=0.0), 0.0)
+        self.assertEqual(compute_backoff_delay(0, base_sec=2.0, factor=2.0, cap_sec=10.0), 2.0)
+        self.assertEqual(compute_backoff_delay(10000, base_sec=2.0, factor=2.0, cap_sec=60.0), 60.0)
+
+        for bad_attempt in (True, False, 1.5, float("nan"), float("inf"), "abc"):
+            with self.assertRaises(ValueError):
+                compute_backoff_delay(bad_attempt)  # type: ignore[arg-type]
+
+        for bad_non_neg in (-0.1, float("nan"), float("inf"), float("-inf"), True, False):
+            with self.assertRaises(ValueError):
+                compute_backoff_delay(1, base_sec=bad_non_neg)  # type: ignore[arg-type]
+            with self.assertRaises(ValueError):
+                compute_backoff_delay(1, cap_sec=bad_non_neg)  # type: ignore[arg-type]
+
+        for bad_pos in (0.0, -1.0, float("nan"), float("inf"), float("-inf"), True, False):
+            with self.assertRaises(ValueError):
+                compute_backoff_delay(1, factor=bad_pos)  # type: ignore[arg-type]
+
+    def test_capture_runner_init_and_run_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td) / "out"
+            lock_file = Path(td) / "cap.lock"
+
+            # Valid boundary defaults (including stability_reset_sec=0.0 and device_index=0)
+            runner = RtlCaptureRunner(
+                out_dir=out_dir,
+                lock_file=lock_file,
+                device_index=0,
+                freq_hz=433_920_000,
+                stability_reset_sec=0.0,
+            )
+            self.assertEqual(runner.device_index, 0)
+            self.assertEqual(runner.freq_hz, 433_920_000)
+            self.assertEqual(runner.stability_reset_sec, 0.0)
+
+            bad_positive_floats = (0.0, -0.5, float("nan"), float("inf"), float("-inf"), True, False)
+            for field in (
+                "rss_ceiling_mb",
+                "poll_interval_sec",
+                "backoff_base_sec",
+                "backoff_cap_sec",
+                "rss_check_interval_sec",
+            ):
+                for bad in bad_positive_floats:
+                    with self.assertRaises(ValueError, msg=f"{field}={bad!r}"):
+                        RtlCaptureRunner(out_dir=out_dir, **{field: bad})  # type: ignore[arg-type]
+
+            for bad in (-0.1, float("nan"), float("inf"), float("-inf"), True, False):
+                with self.assertRaises(ValueError, msg=f"stability_reset_sec={bad!r}"):
+                    RtlCaptureRunner(out_dir=out_dir, stability_reset_sec=bad)  # type: ignore[arg-type]
+
+            for bad in (-1, True, False, 1.5, float("nan")):
+                with self.assertRaises(ValueError, msg=f"device_index={bad!r}"):
+                    RtlCaptureRunner(out_dir=out_dir, device_index=bad)  # type: ignore[arg-type]
+
+            for field in ("max_output_bytes", "freq_hz"):
+                for bad in (0, -1, True, False, 1.5, float("nan")):
+                    with self.assertRaises(ValueError, msg=f"{field}={bad!r}"):
+                        RtlCaptureRunner(out_dir=out_dir, **{field: bad})  # type: ignore[arg-type]
+
+            # RtlCaptureRunner.run must validate before opening lockfile
+            for bad_cycles in (0, -1, True, False, 1.5, float("nan")):
+                with self.assertRaises(ValueError, msg=f"max_cycles={bad_cycles!r}"):
+                    runner.run(max_cycles=bad_cycles)  # type: ignore[arg-type]
+                self.assertFalse(lock_file.exists())
+
+            for bad_session in bad_positive_floats:
+                with self.assertRaises(ValueError, msg=f"max_session_sec={bad_session!r}"):
+                    runner.run(max_session_sec=bad_session)  # type: ignore[arg-type]
+                self.assertFalse(lock_file.exists())
+
+    def test_run_soak_validation_before_side_effects(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td) / "soak_out"
+            called = {"sample": 0, "oom": 0, "sleep": 0}
+
+            def _sample():
+                called["sample"] += 1
+                return {
+                    "ts": "2026-01-01T00:00:00Z",
+                    "production_rss_mb": 50.0,
+                    "lab_rss_mb": 10.0,
+                    "total_rss_mb": 60.0,
+                    "mem_available_mb": 500.0,
+                    "process_count": 2,
+                    "tracked_pids": {},
+                }
+
+            def _oom():
+                called["oom"] += 1
+                return {"accessible": True, "oom_events": [], "oom_count": 0}
+
+            def _sleep(_sec: float) -> None:
+                called["sleep"] += 1
+
+            for bad_samples in (0, -1, True, False, 1.5, float("nan")):
+                with self.assertRaises(ValueError, msg=f"samples_count={bad_samples!r}"):
+                    run_soak(
+                        samples_count=bad_samples,  # type: ignore[arg-type]
+                        interval_sec=0.0,
+                        out_dir=out_dir,
+                        sample_fn=_sample,
+                        oom_fn=_oom,
+                        sleep_fn=_sleep,
+                    )
+
+            for bad_interval in (-5.0, float("nan"), float("inf"), float("-inf"), True, False):
+                with self.assertRaises(ValueError, msg=f"interval_sec={bad_interval!r}"):
+                    run_soak(
+                        samples_count=2,
+                        interval_sec=bad_interval,  # type: ignore[arg-type]
+                        out_dir=out_dir,
+                        sample_fn=_sample,
+                        oom_fn=_oom,
+                        sleep_fn=_sleep,
+                    )
+
+            for bad_budget in (0.0, -10.0, float("nan"), float("inf"), float("-inf"), True, False):
+                with self.assertRaises(ValueError, msg=f"rss_budget_mb={bad_budget!r}"):
+                    run_soak(
+                        samples_count=1,
+                        interval_sec=0.0,
+                        out_dir=out_dir,
+                        rss_budget_mb=bad_budget,  # type: ignore[arg-type]
+                        sample_fn=_sample,
+                        oom_fn=_oom,
+                        sleep_fn=_sleep,
+                    )
+
+            self.assertEqual(called, {"sample": 0, "oom": 0, "sleep": 0})
+            self.assertFalse(out_dir.exists())
+
+            # Valid boundary: samples_count=1, interval_sec=0.0
+            rep = run_soak(
+                samples_count=1,
+                interval_sec=0.0,
+                out_dir=out_dir,
+                rss_budget_mb=350.0,
+                sample_fn=_sample,
+                oom_fn=_oom,
+                sleep_fn=_sleep,
+                tracked_processes=(),
+            )
+            self.assertEqual(rep["status"], "PASS")
+            self.assertEqual(called["sample"], 1)
+
+    def test_probe_validation_before_side_effects(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td) / "probe_out"
+            bad_duration = (0.0, -1.0, float("nan"), float("inf"), float("-inf"), True, False)
+            bad_loss_pct = (-0.01, 100.01, float("nan"), float("inf"), float("-inf"), True, False)
+            bad_sample_rate = (0, -1, True, False, 1.5, float("nan"))
+            bad_non_neg_int = (-1, True, False, 1.5, float("nan"))
+
+            with unittest.mock.patch.object(
+                probe_mod, "discover_rtl_devices", side_effect=AssertionError("must not run")
+            ):
+                for bad in bad_duration:
+                    with self.assertRaises(ValueError):
+                        run_rtl_test_probe(duration_sec=bad, rtl_test_bin="/nonexistent")  # type: ignore[arg-type]
+                    with self.assertRaises(ValueError):
+                        run_probe(duration_sec=bad, out_dir=out_dir)  # type: ignore[arg-type]
+
+                for bad in bad_loss_pct:
+                    with self.assertRaises(ValueError):
+                        run_rtl_test_probe(max_loss_pct=bad, rtl_test_bin="/nonexistent")  # type: ignore[arg-type]
+                    with self.assertRaises(ValueError):
+                        run_probe(max_loss_pct=bad, out_dir=out_dir)  # type: ignore[arg-type]
+
+                for bad in bad_sample_rate:
+                    with self.assertRaises(ValueError):
+                        run_rtl_test_probe(sample_rate=bad, rtl_test_bin="/nonexistent")  # type: ignore[arg-type]
+                    with self.assertRaises(ValueError):
+                        run_probe(sample_rate=bad, out_dir=out_dir)  # type: ignore[arg-type]
+
+                for bad in bad_non_neg_int:
+                    with self.assertRaises(ValueError):
+                        run_rtl_test_probe(device_index=bad, rtl_test_bin="/nonexistent")  # type: ignore[arg-type]
+                    with self.assertRaises(ValueError):
+                        run_probe(device_index=bad, out_dir=out_dir)  # type: ignore[arg-type]
+                    with self.assertRaises(ValueError):
+                        run_rtl_test_probe(max_lost_bytes=bad, rtl_test_bin="/nonexistent")  # type: ignore[arg-type]
+                    with self.assertRaises(ValueError):
+                        run_probe(max_lost_bytes=bad, out_dir=out_dir)  # type: ignore[arg-type]
+
+            self.assertFalse(out_dir.exists())
+
+            # Valid boundary values: max_lost_bytes=0, max_loss_pct=0.0 and 100.0, device_index=0
+            res0 = run_rtl_test_probe(
+                duration_sec=0.5,
+                sample_rate=2048000,
+                device_index=0,
+                rtl_test_bin=None,
+                max_loss_pct=0.0,
+                max_lost_bytes=0,
+            )
+            self.assertIn(res0["status"], ("PASS", "FAIL"))
+
+    def test_cli_parsers_reject_invalid_numeric_flags_with_exit_2(self) -> None:
+        cases = [
+            (capture_mod.build_arg_parser(), ["--rss-limit-mb", "nan"], "--rss-limit-mb"),
+            (capture_mod.build_arg_parser(), ["--rss-limit-mb", "inf"], "--rss-limit-mb"),
+            (capture_mod.build_arg_parser(), ["--rss-limit-mb", "0"], "--rss-limit-mb"),
+            (capture_mod.build_arg_parser(), ["--duration", "nan"], "--duration"),
+            (capture_mod.build_arg_parser(), ["--duration", "-1"], "--duration"),
+            (capture_mod.build_arg_parser(), ["--poll-interval", "0"], "--poll-interval"),
+            (capture_mod.build_arg_parser(), ["--backoff-base", "-2"], "--backoff-base"),
+            (capture_mod.build_arg_parser(), ["--backoff-cap", "inf"], "--backoff-cap"),
+            (capture_mod.build_arg_parser(), ["--freq", "0"], "--freq"),
+            (capture_mod.build_arg_parser(), ["--device-index", "-1"], "--device-index"),
+            (soak_mod.build_arg_parser(), ["--rss-budget-mb", "inf"], "--rss-budget-mb"),
+            (soak_mod.build_arg_parser(), ["--rss-budget-mb", "nan"], "--rss-budget-mb"),
+            (soak_mod.build_arg_parser(), ["--interval", "-5"], "--interval"),
+            (soak_mod.build_arg_parser(), ["--interval", "nan"], "--interval"),
+            (soak_mod.build_arg_parser(), ["--samples", "0"], "--samples"),
+            (soak_mod.build_arg_parser(), ["--samples", "-2"], "--samples"),
+            (probe_mod.build_arg_parser(), ["--duration", "nan"], "--duration"),
+            (probe_mod.build_arg_parser(), ["--duration", "0"], "--duration"),
+            (probe_mod.build_arg_parser(), ["--sample-rate", "0"], "--sample-rate"),
+            (probe_mod.build_arg_parser(), ["--device-index", "-1"], "--device-index"),
+        ]
+        for parser, argv, expected_flag in cases:
+            stderr_buf = io.StringIO()
+            with unittest.mock.patch("sys.stderr", stderr_buf):
+                with self.assertRaises(SystemExit) as ctx:
+                    parser.parse_args(argv)
+            self.assertEqual(ctx.exception.code, 2, f"argv={argv!r} stderr={stderr_buf.getvalue()!r}")
+            self.assertIn(expected_flag, stderr_buf.getvalue())
+
+        # Valid boundary CLI invocations still parse cleanly
+        soak_args = soak_mod.build_arg_parser().parse_args(["--samples", "1", "--interval", "0"])
+        self.assertEqual(soak_args.samples, 1)
+        self.assertEqual(soak_args.interval, 0.0)
+        probe_args = probe_mod.build_arg_parser().parse_args(["--device-index", "0", "--sample-rate", "2048000"])
+        self.assertEqual(probe_args.device_index, 0)
+        self.assertEqual(probe_args.sample_rate, 2048000)
+
+    def test_direct_chroot_script_execution_with_validation_imports(self) -> None:
+        env = os.environ.copy()
+        env.pop("PYTHONPATH", None)
+
+        with tempfile.TemporaryDirectory() as td:
+            scripts = [
+                (LAB_DIR / "capture.py", ["--rss-limit-mb", "nan"], "--rss-limit-mb"),
+                (LAB_DIR / "capture.py", ["--device-index", "-1"], "--device-index"),
+                (LAB_DIR / "soak.py", ["--rss-budget-mb", "inf"], "--rss-budget-mb"),
+                (LAB_DIR / "soak.py", ["--interval", "-5"], "--interval"),
+                (LAB_DIR / "soak.py", ["--samples", "0"], "--samples"),
+                (LAB_DIR / "probe.py", ["--duration", "nan"], "--duration"),
+                (LAB_DIR / "probe.py", ["--device-index", "-1"], "--device-index"),
+            ]
+
+            for script_path in (LAB_DIR / "capture.py", LAB_DIR / "soak.py", LAB_DIR / "probe.py"):
+                help_res = subprocess.run(
+                    [sys.executable, str(script_path), "--help"],
+                    cwd=td,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                    check=False,
+                )
+                self.assertEqual(help_res.returncode, 0, help_res.stderr)
+
+            for script_path, argv, expected_flag in scripts:
+                res = subprocess.run(
+                    [sys.executable, str(script_path), *argv],
+                    cwd=td,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                    check=False,
+                )
+                self.assertEqual(res.returncode, 2, f"{script_path.name} {argv}: {res.stderr}")
+                self.assertIn(expected_flag, res.stderr)
+
 

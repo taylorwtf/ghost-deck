@@ -2381,6 +2381,285 @@ class TestAmapRoomAllOnAndHeaderAllOff(unittest.TestCase):
         finally:
             context.close()
 
+    def test_non_dimmable_rendering_and_room_averages_gated_on_candim(self):
+        sw_hall = "switch.hall_plug"
+        onoff_hall = "light.hall_onoff"
+        sw_kit = "switch.kitchen_kettle"
+        dim_kit = "light.kitchen_ki1"
+        self.mock_ha_store.reset_states(
+            all_on=False,
+            extra_entities=[
+                {
+                    "entity_id": sw_hall,
+                    "state": "on",
+                    "attributes": {
+                        "friendly_name": "Hall Plug",
+                        "suggested_area": "hallway",
+                    },
+                },
+                {
+                    "entity_id": onoff_hall,
+                    "state": "on",
+                    "attributes": {
+                        "friendly_name": "Hall Onoff",
+                        "supported_color_modes": ["onoff"],
+                        "suggested_area": "hallway",
+                    },
+                },
+                {
+                    "entity_id": sw_kit,
+                    "state": "on",
+                    "attributes": {
+                        "friendly_name": "Kitchen Kettle",
+                        "suggested_area": "kitchen",
+                    },
+                },
+            ],
+        )
+        with self.mock_ha_store.lock:
+            ki1 = self.mock_ha_store.states[dim_kit]
+            ki1["state"] = "on"
+            ki1["attributes"] = {
+                "friendly_name": "Kitchen 1",
+                "supported_color_modes": ["brightness", "hs"],
+                "brightness": 255,
+                "hs_color": [210, 100],
+            }
+
+        context, page = self._open_map_page(wait_live=True)
+        try:
+            page.wait_for_function(
+                f"""() => {{
+                    const core = window.amap.core;
+                    return Boolean(core.states["{sw_hall}"])
+                        && Boolean(core.states["{onoff_hall}"])
+                        && Boolean(core.states["{sw_kit}"]);
+                }}"""
+            )
+
+            # Configure hallway as non-dimmable-only (switch + onoff light) and
+            # kitchen as a 2-device mixed room (100% dimmable light + ON switch).
+            initial = page.evaluate(
+                f"""() => {{
+                    const core = window.amap.core;
+                    const hallRoom = core.L.rooms.find((r) => r.id === "hallway");
+                    const kitRoom = core.L.rooms.find((r) => r.id === "kitchen");
+                    const hc = core.centroid(hallRoom.p);
+                    const kc = core.centroid(kitRoom.p);
+                    core.L.lights = core.L.lights.filter((l) => {{
+                        const rm = core.roomAt(l.x, l.y);
+                        if (!rm) return true;
+                        if (rm.id === "hallway") return l.e === "{sw_hall}" || l.e === "{onoff_hall}";
+                        if (rm.id === "kitchen") return l.e === "{dim_kit}" || l.e === "{sw_kit}";
+                        return true;
+                    }});
+                    const ensurePlaced = (eid, x, y) => {{
+                        let item = core.L.lights.find((l) => l.e === eid);
+                        if (!item) {{
+                            item = {{ e: eid, x: x, y: y }};
+                            core.L.lights.push(item);
+                        }} else {{
+                            item.x = x;
+                            item.y = y;
+                        }}
+                    }};
+                    ensurePlaced("{sw_hall}", hc.x - 15, hc.y);
+                    ensurePlaced("{onoff_hall}", hc.x + 15, hc.y);
+                    ensurePlaced("{dim_kit}", kc.x - 20, kc.y);
+                    ensurePlaced("{sw_kit}", kc.x + 20, kc.y);
+                    core.paint();
+
+                    const lampInfo = (eid) => {{
+                        const entry = core._lampEls[eid];
+                        const trayEl = document.querySelector('#tray .item[data-light="' + eid + '"]');
+                        const lvl = trayEl ? trayEl.querySelector(".lvl") : null;
+                        return {{
+                            brightness: core.brightness(eid),
+                            canDim: core.canDim(eid),
+                            visualBrightness: core.visualBrightness(eid),
+                            label: entry.lbl.textContent,
+                            haloOuterR: entry.haloOuter.getAttribute("r"),
+                            haloInnerR: entry.haloInner.getAttribute("r"),
+                            haloInnerOpacity: entry.haloInner.getAttribute("opacity"),
+                            arcDash: entry.arc.getAttribute("stroke-dasharray"),
+                            arcDisplay: entry.arc.getAttribute("display"),
+                            traySub: trayEl.querySelector(".sub").textContent,
+                            trayLvlWidth: lvl ? lvl.style.width : null,
+                        }};
+                    }};
+
+                    const hallEls = core._roomEls.hallway;
+                    const kitEls = core._roomEls.kitchen;
+
+                    // Compute expected equal-weight (1.0 vs 1.0) RGB midpoint for kitchen blend
+                    const hex1 = core.lampHex("{dim_kit}");
+                    const hex2 = core.roomBlend("hallway");
+                    const parseHex = (h) => [
+                        parseInt(h.slice(1, 3), 16),
+                        parseInt(h.slice(3, 5), 16),
+                        parseInt(h.slice(5, 7), 16),
+                    ];
+                    const toHex = (rgb) => "#" + rgb.map((v) => v.toString(16).padStart(2, "0")).join("");
+                    const c1 = parseHex(hex1);
+                    const c2 = parseHex(hex2);
+                    const expectedEqualBlend = toHex([
+                        Math.round((c1[0] + c2[0]) / 2),
+                        Math.round((c1[1] + c2[1]) / 2),
+                        Math.round((c1[2] + c2[2]) / 2),
+                    ]);
+
+                    return {{
+                        swHall: lampInfo("{sw_hall}"),
+                        onoffHall: lampInfo("{onoff_hall}"),
+                        swKit: lampInfo("{sw_kit}"),
+                        dimKit: lampInfo("{dim_kit}"),
+                        hallStat: hallEls.stat.textContent,
+                        hallGiOp: hallEls.gi.getAttribute("opacity"),
+                        hallGiDisplay: hallEls.gi.getAttribute("display"),
+                        kitStat: kitEls.stat.textContent,
+                        kitGiOp: kitEls.gi.getAttribute("opacity"),
+                        kitBlend: core.roomBlend("kitchen"),
+                        expectedEqualBlend: expectedEqualBlend,
+                    }};
+                }}"""
+            )
+
+            # 1. ON switch.* and ON "onoff" light.*: brightness() stays 0, visuals are full, labels are "on"
+            for key, expected_name in (("swHall", "Hall Plug"), ("onoffHall", "Hall Onoff"), ("swKit", "Kitchen Kettle")):
+                info = initial[key]
+                self.assertEqual(info["brightness"], 0, key)
+                self.assertFalse(info["canDim"], key)
+                self.assertEqual(info["visualBrightness"], 100, key)
+                self.assertEqual(info["label"], f"{expected_name} on", key)
+                self.assertEqual(info["haloOuterR"], "250.0", key)
+                self.assertEqual(info["haloInnerR"], "26.0", key)
+                self.assertEqual(info["haloInnerOpacity"], "0.320", key)
+                self.assertEqual(info["arcDash"], "119.4 119.4", key)
+                self.assertIsNone(info["arcDisplay"], key)
+                self.assertEqual(info["traySub"], "on", key)
+                self.assertEqual(info["trayLvlWidth"], "100%", key)
+
+            # Dimmable 100% light retains percentage label and bar
+            self.assertEqual(initial["dimKit"]["label"], "Kitchen 1 100%")
+            self.assertEqual(initial["dimKit"]["traySub"], "100%")
+            self.assertEqual(initial["dimKit"]["trayLvlWidth"], "100%")
+
+            # 2. Non-dimmable-only room floorplan badge & GI bounce
+            self.assertEqual(initial["hallStat"], "2/2 \u00b7 on")
+            self.assertEqual(initial["hallGiOp"], "0.150")
+            self.assertIsNone(initial["hallGiDisplay"])
+
+            # 3. Mixed room floorplan badge, GI bounce, and roomBlend equal weighting
+            self.assertEqual(initial["kitStat"], "2/2 \u00b7 100%")
+            self.assertEqual(initial["kitGiOp"], "0.150")
+            self.assertEqual(initial["kitBlend"].lower(), initial["expectedEqualBlend"].lower())
+
+            # 4. Non-dimmable-only room sheet: omits #barR and 25/50/100 buttons; syncSheet updates header cleanly
+            hall_sheet = page.evaluate(
+                f"""() => {{
+                    const core = window.amap.core;
+                    core.openRoomSheet("hallway");
+                    const s = document.querySelector("#sheet");
+                    const before = {{
+                        span: s.querySelector(".hd span").textContent,
+                        barR: s.querySelectorAll("#barR").length,
+                        p25: s.querySelectorAll('button[data-act="25"]').length,
+                        p50: s.querySelectorAll('button[data-act="50"]').length,
+                        p100: s.querySelectorAll('button[data-act="100"]').length,
+                        onBtn: s.querySelectorAll('button[data-act="on"]').length,
+                        offBtn: s.querySelectorAll('button[data-act="off"]').length,
+                        closeBtn: s.querySelectorAll('button[data-act="close"]').length,
+                    }};
+                    // Turn off switch.hall_plug while sheet stays open -> syncSheet updates header & tray
+                    const stOff = Object.assign({{}}, core.states);
+                    stOff["{sw_hall}"] = Object.assign({{}}, stOff["{sw_hall}"], {{ state: "off" }});
+                    core.setStates(stOff);
+                    const trayOffEl = document.querySelector('#tray .item[data-light="{sw_hall}"]');
+                    const afterOff = {{
+                        span: s.querySelector(".hd span").textContent,
+                        hallStat: core._roomEls.hallway.stat.textContent,
+                        traySub: trayOffEl.querySelector(".sub").textContent,
+                        trayLvlCount: trayOffEl.querySelectorAll(".lvl").length,
+                    }};
+                    // Turn switch.hall_plug back on -> cached tray item restores "on" and "100%"
+                    const stOn = Object.assign({{}}, core.states);
+                    stOn["{sw_hall}"] = Object.assign({{}}, stOn["{sw_hall}"], {{ state: "on" }});
+                    core.setStates(stOn);
+                    const afterOn = {{
+                        span: s.querySelector(".hd span").textContent,
+                        traySub: trayOffEl.querySelector(".sub").textContent,
+                        trayLvlWidth: trayOffEl.querySelector(".lvl") ? trayOffEl.querySelector(".lvl").style.width : null,
+                    }};
+                    return {{ before, afterOff, afterOn }};
+                }}"""
+            )
+            self.assertEqual(hall_sheet["before"]["span"], "2/2 on")
+            self.assertEqual(hall_sheet["before"]["barR"], 0)
+            self.assertEqual(hall_sheet["before"]["p25"], 0)
+            self.assertEqual(hall_sheet["before"]["p50"], 0)
+            self.assertEqual(hall_sheet["before"]["p100"], 0)
+            self.assertEqual(hall_sheet["before"]["onBtn"], 1)
+            self.assertEqual(hall_sheet["before"]["offBtn"], 1)
+            self.assertEqual(hall_sheet["before"]["closeBtn"], 1)
+            self.assertEqual(hall_sheet["afterOff"]["span"], "1/2 on")
+            self.assertEqual(hall_sheet["afterOff"]["hallStat"], "1/2 \u00b7 on")
+            self.assertEqual(hall_sheet["afterOff"]["traySub"], "off")
+            self.assertEqual(hall_sheet["afterOff"]["trayLvlCount"], 0)
+            self.assertEqual(hall_sheet["afterOn"]["span"], "2/2 on")
+            self.assertEqual(hall_sheet["afterOn"]["traySub"], "on")
+            self.assertEqual(hall_sheet["afterOn"]["trayLvlWidth"], "100%")
+
+            # 5. Mixed room sheet: shows 100% (not 50%) when dimmable 100% + switch ON;
+            #    when dimmable turns OFF while switch stays ON, shows 1/2 on, 1/2 · on, 0% fill, and em-dash.
+            kit_sheet = page.evaluate(
+                f"""() => {{
+                    const core = window.amap.core;
+                    core.openRoomSheet("kitchen");
+                    const s = document.querySelector("#sheet");
+                    const bothOn = {{
+                        span: s.querySelector(".hd span").textContent,
+                        barR: s.querySelectorAll("#barR").length,
+                        fillWidth: s.querySelector("#barR .fill").style.width,
+                        pct: s.querySelector("#pR").textContent,
+                        p25: s.querySelectorAll('button[data-act="25"]').length,
+                        p50: s.querySelectorAll('button[data-act="50"]').length,
+                        p100: s.querySelectorAll('button[data-act="100"]').length,
+                    }};
+                    const stDimOff = Object.assign({{}}, core.states);
+                    stDimOff["{dim_kit}"] = {{
+                        entity_id: "{dim_kit}",
+                        state: "off",
+                        attributes: {{
+                            friendly_name: "Kitchen 1",
+                            supported_color_modes: ["brightness", "hs"],
+                        }},
+                    }};
+                    core.setStates(stDimOff);
+                    const onlySwitchOn = {{
+                        span: s.querySelector(".hd span").textContent,
+                        fillWidth: s.querySelector("#barR .fill").style.width,
+                        pct: s.querySelector("#pR").textContent,
+                        kitStat: core._roomEls.kitchen.stat.textContent,
+                        kitGiOp: core._roomEls.kitchen.gi.getAttribute("opacity"),
+                    }};
+                    return {{ bothOn, onlySwitchOn }};
+                }}"""
+            )
+            self.assertEqual(kit_sheet["bothOn"]["span"], "2/2 on")
+            self.assertEqual(kit_sheet["bothOn"]["barR"], 1)
+            self.assertEqual(kit_sheet["bothOn"]["fillWidth"], "100%")
+            self.assertEqual(kit_sheet["bothOn"]["pct"], "100%")
+            self.assertEqual(kit_sheet["bothOn"]["p25"], 1)
+            self.assertEqual(kit_sheet["bothOn"]["p50"], 1)
+            self.assertEqual(kit_sheet["bothOn"]["p100"], 1)
+            self.assertEqual(kit_sheet["onlySwitchOn"]["span"], "1/2 on")
+            self.assertEqual(kit_sheet["onlySwitchOn"]["fillWidth"], "0%")
+            self.assertEqual(kit_sheet["onlySwitchOn"]["pct"], "\u2014")
+            self.assertEqual(kit_sheet["onlySwitchOn"]["kitStat"], "1/2 \u00b7 on")
+            self.assertEqual(kit_sheet["onlySwitchOn"]["kitGiOp"], "0.150")
+        finally:
+            context.close()
+
 
 if __name__ == "__main__":
     unittest.main()

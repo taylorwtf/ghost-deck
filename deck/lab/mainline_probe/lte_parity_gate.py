@@ -26,6 +26,9 @@ from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 from . import (
+    FILE_READ_MISSING,
+    FILE_READ_OK,
+    FILE_READ_UNSAFE_PATH,
     STANDBY_NO_LIVE_QMI_OBSERVATION,
     STATUS_FAIL,
     STATUS_OK,
@@ -35,6 +38,7 @@ from . import (
     VERDICT_PASS_QMI_AND_DIAG_PARITY,
     VERDICT_PASS_QMI_ONLY_WAIVED,
     VERDICT_STANDBY,
+    read_regular_file_text_with_status,
 )
 
 # Minimum cell identity, band, and signal strength fields required by Ghost Deck.
@@ -270,11 +274,14 @@ def evaluate_lte_parity(
 def load_qmi_observation_file(path: Union[str, Path]) -> Dict[str, Any]:
     """Load an operator-captured QMI/DIAG observation JSON file offline."""
     target = Path(path)
-    if target.is_symlink():
-        raise ValueError(f"Refusing symlinked observation file: {target}")
-    if not target.is_file():
+    read_res = read_regular_file_text_with_status(target)
+    if read_res.status == FILE_READ_MISSING:
         raise FileNotFoundError(f"Observation file not found: {target}")
-    data = json.loads(target.read_text(encoding="utf-8"))
+    if read_res.status == FILE_READ_UNSAFE_PATH:
+        raise ValueError(f"Unsafe observation file path: {read_res.reason}")
+    if read_res.status != FILE_READ_OK or read_res.text is None:
+        raise ValueError(f"Unable to read observation file {target}: {read_res.reason}")
+    data = json.loads(read_res.text)
     if not isinstance(data, dict):
         raise ValueError("Observation JSON root must be an object")
     return data

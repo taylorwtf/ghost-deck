@@ -1993,6 +1993,200 @@ class TestExpandedRuntimeAndGates(unittest.TestCase):
         self.assertFalse(target.exists())
         self.assertEqual(list(case_dir.iterdir()), [])
 
+    def test_atomic_write_bytes_and_read_regular_file_bytes_guards(self) -> None:
+        case_dir = Path(self.tmpdir) / "guarded_binary_io"
+        case_dir.mkdir()
+
+        # Round-trip valid binary payload
+        bin_path = case_dir / "payload.bin"
+        payload = b"\x00RIFF\x24\x00\x00\x00WAVEfmt \xff\xfe"
+        runtime.atomic_write_bytes(bin_path, payload)
+        self.assertEqual(
+            runtime.read_regular_file_bytes(bin_path, max_bytes=len(payload)),
+            payload,
+        )
+        self.assertEqual(stat.S_IMODE(os.stat(bin_path).st_mode), 0o600)
+
+        # atomic_write_bytes refuses valid and broken symlinks with ELOOP and leaves target intact
+        victim = case_dir / "victim.bin"
+        victim.write_bytes(b"KEEP-ME")
+        valid_link = case_dir / "valid_link.bin"
+        os.symlink(victim, valid_link)
+        broken_target = case_dir / "missing_target.bin"
+        broken_link = case_dir / "broken_link.bin"
+        os.symlink(broken_target, broken_link)
+
+        for link_path in (valid_link, broken_link):
+            with self.assertRaises(OSError) as ctx:
+                runtime.atomic_write_bytes(link_path, b"OVERWRITE")
+            self.assertEqual(ctx.exception.errno, errno.ELOOP)
+        self.assertEqual(victim.read_bytes(), b"KEEP-ME")
+        self.assertFalse(broken_target.exists())
+
+        # atomic_write_bytes cleans up temp files on failure
+        with mock.patch.object(runtime.os, "replace", side_effect=OSError(errno.EIO, "io fail")):
+            with self.assertRaises(OSError):
+                runtime.atomic_write_bytes(bin_path, b"NEW-DATA")
+        self.assertEqual(bin_path.read_bytes(), payload)
+        self.assertEqual([p.name for p in case_dir.iterdir() if p.name.startswith(".tmp_lab_")], [])
+
+        # read_regular_file_bytes rejects symlink leaf and symlink parent directory with ELOOP
+        with self.assertRaises(OSError) as ctx:
+            runtime.read_regular_file_bytes(valid_link, max_bytes=1024)
+        self.assertEqual(ctx.exception.errno, errno.ELOOP)
+
+        real_sub = case_dir / "real_sub"
+        real_sub.mkdir()
+        nested = real_sub / "ok.bin"
+        nested.write_bytes(b"1234")
+        sym_sub = case_dir / "sym_sub"
+        os.symlink(real_sub, sym_sub)
+        with self.assertRaises(OSError) as ctx:
+            runtime.read_regular_file_bytes(sym_sub / "ok.bin", max_bytes=1024)
+        self.assertEqual(ctx.exception.errno, errno.ELOOP)
+
+        # read_regular_file_bytes rejects directory, FIFO, and device node immediately without blocking
+        with self.assertRaises(OSError) as ctx:
+            runtime.read_regular_file_bytes(real_sub, max_bytes=1024)
+        self.assertEqual(ctx.exception.errno, errno.EISDIR)
+
+        fifo_path = case_dir / "pipe.fifo"
+        os.mkfifo(fifo_path)
+        with self.assertRaises(OSError) as ctx:
+            runtime.read_regular_file_bytes(fifo_path, max_bytes=1024)
+        self.assertEqual(ctx.exception.errno, errno.EINVAL)
+
+        if os.path.exists("/dev/null"):
+            with self.assertRaises(OSError) as ctx:
+                runtime.read_regular_file_bytes("/dev/null", max_bytes=1024)
+            self.assertEqual(ctx.exception.errno, errno.EINVAL)
+
+        # read_regular_file_bytes enforces max_bytes via both fstat and bounded read loop
+        with self.assertRaises(ValueError):
+            runtime.read_regular_file_bytes(bin_path, max_bytes=len(payload) - 1)
+        for bad_cap in (-1, True, False, 1.5, "10"):
+            with self.assertRaises(ValueError):
+                runtime.read_regular_file_bytes(bin_path, max_bytes=bad_cap)  # type: ignore[arg-type]
+
+        real_fstat = os.fstat
+
+        def _fake_small_fstat(fd: int) -> object:
+            st = real_fstat(fd)
+            return os.stat_result(
+                (st.st_mode, st.st_ino, st.st_dev, st.st_nlink, st.st_uid, st.st_gid, 1, st.st_atime, st.st_mtime, st.st_ctime)
+            )
+
+        with mock.patch.object(runtime.os, "fstat", side_effect=_fake_small_fstat):
+            with self.assertRaises(ValueError):
+                runtime.read_regular_file_bytes(bin_path, max_bytes=len(payload) - 1)
+
+    def test_read_bounded_regular_file_guards_procfs_and_size_caps(self) -> None:
+        case_dir = Path(self.tmpdir) / "bounded_regular_file"
+        case_dir.mkdir()
+
+        reg_path = case_dir / "sample.bin"
+        payload = b"TBX704V_BOUNDED_PAYLOAD_0123456789"
+        reg_path.write_bytes(payload)
+
+        data, err = runtime.read_bounded_regular_file(reg_path, max_bytes=len(payload))
+        self.assertIsNone(err)
+        self.assertEqual(data, payload)
+
+        empty_path = case_dir / "empty.bin"
+        empty_path.write_bytes(b"")
+        data_empty, err_empty = runtime.read_bounded_regular_file(empty_path, max_bytes=0)
+        self.assertIsNone(err_empty)
+        self.assertEqual(data_empty, b"")
+
+        for bad_cap in (-1, True, False, 1.5, "10"):
+            with self.assertRaises(ValueError):
+                runtime.read_bounded_regular_file(reg_path, max_bytes=bad_cap)  # type: ignore[arg-type]
+
+        # Missing file
+        missing_path = case_dir / "missing.bin"
+        data_m, err_m = runtime.read_bounded_regular_file(missing_path, max_bytes=1024)
+        self.assertIsNone(data_m)
+        self.assertEqual(err_m, f"MISSING_FILE:{missing_path}")
+
+        # Symlink
+        sym_path = case_dir / "sym.bin"
+        os.symlink(reg_path, sym_path)
+        data_s, err_s = runtime.read_bounded_regular_file(sym_path, max_bytes=1024)
+        self.assertIsNone(data_s)
+        self.assertEqual(err_s, f"UNSAFE_SYMLINK:{sym_path}")
+
+        # Directory, FIFO, and device node rejected immediately without blocking
+        sub_dir = case_dir / "subdir"
+        sub_dir.mkdir()
+        data_d, err_d = runtime.read_bounded_regular_file(sub_dir, max_bytes=1024)
+        self.assertIsNone(data_d)
+        self.assertEqual(err_d, f"NOT_REGULAR_FILE:{sub_dir}")
+
+        fifo_path = case_dir / "pipe.fifo"
+        os.mkfifo(fifo_path)
+        t0 = time.monotonic()
+        data_f, err_f = runtime.read_bounded_regular_file(fifo_path, max_bytes=1024)
+        elapsed = time.monotonic() - t0
+        self.assertIsNone(data_f)
+        self.assertEqual(err_f, f"NOT_REGULAR_FILE:{fifo_path}")
+        self.assertLess(elapsed, 0.05)
+
+        if os.path.exists("/dev/null"):
+            data_dev, err_dev = runtime.read_bounded_regular_file("/dev/null", max_bytes=1024)
+            self.assertIsNone(data_dev)
+            self.assertEqual(err_dev, "NOT_REGULAR_FILE:/dev/null")
+
+        # Disk file exceeding max_bytes caught by early fstat check
+        data_big, err_big = runtime.read_bounded_regular_file(reg_path, max_bytes=len(payload) - 1)
+        self.assertIsNone(data_big)
+        self.assertTrue(str(err_big).startswith("FILE_TOO_LARGE:"), err_big)
+
+        # Simulated procfs file (st_size == 0, S_ISREG == True): succeeds under cap, fails over cap
+        real_fstat = os.fstat
+
+        def _fake_procfs_fstat(fd: int) -> object:
+            st = real_fstat(fd)
+            return os.stat_result(
+                (st.st_mode, st.st_ino, st.st_dev, st.st_nlink, st.st_uid, st.st_gid, 0, st.st_atime, st.st_mtime, st.st_ctime)
+            )
+
+        with mock.patch.object(runtime.os, "fstat", side_effect=_fake_procfs_fstat):
+            data_p_ok, err_p_ok = runtime.read_bounded_regular_file(reg_path, max_bytes=len(payload))
+            self.assertIsNone(err_p_ok)
+            self.assertEqual(data_p_ok, payload)
+
+            data_p_big, err_p_big = runtime.read_bounded_regular_file(
+                reg_path, max_bytes=len(payload) - 1
+            )
+            self.assertIsNone(data_p_big)
+            self.assertTrue(str(err_p_big).startswith("FILE_TOO_LARGE:"), err_p_big)
+
+        # TOCTOU open errors & read errors preserve structured tokens
+        with mock.patch.object(
+            runtime.os, "open", side_effect=OSError(errno.ELOOP, "Too many symbolic links")
+        ):
+            _, err_eloop = runtime.read_bounded_regular_file(reg_path, max_bytes=1024)
+            self.assertEqual(err_eloop, f"UNSAFE_SYMLINK:{reg_path}")
+
+        with mock.patch.object(
+            runtime.os, "open", side_effect=PermissionError(errno.EACCES, "Permission denied")
+        ):
+            _, err_eacces = runtime.read_bounded_regular_file(reg_path, max_bytes=1024)
+            self.assertEqual(err_eacces, f"OPEN_ERROR:{errno.EACCES}:{reg_path}")
+
+        with mock.patch.object(runtime.os, "read", side_effect=OSError(errno.EIO, "I/O error")):
+            _, err_eio = runtime.read_bounded_regular_file(reg_path, max_bytes=1024)
+            self.assertEqual(err_eio, f"READ_ERROR:{errno.EIO}:{reg_path}")
+
+        # Real /proc/version (if present) reads cleanly despite st_size == 0
+        if os.path.exists("/proc/version"):
+            proc_ver_bytes, proc_ver_err = runtime.read_bounded_regular_file(
+                "/proc/version", max_bytes=64 * 1024
+            )
+            self.assertIsNone(proc_ver_err)
+            self.assertIsNotNone(proc_ver_bytes)
+            self.assertTrue(len(proc_ver_bytes or b"") > 0)
+
     def test_shared_gates_engine(self) -> None:
         out_dir = Path(self.tmpdir) / "gates_out"
         out_dir.mkdir()
@@ -2022,6 +2216,140 @@ class TestExpandedRuntimeAndGates(unittest.TestCase):
         )
         self.assertTrue(report["graduation_ready"])
         self.assertEqual(report["gates"][-1]["status"], "READY")
+
+    def test_load_json_with_status_and_soak_gate_distinguish_missing_and_invalid_reports(
+        self,
+    ) -> None:
+        self.assertIn("load_json_with_status", runtime.__all__)
+        self.assertIn("JsonLoadResult", runtime.__all__)
+        self.assertIn("JSON_LOAD_OK", runtime.__all__)
+        self.assertIn("JSON_LOAD_MISSING", runtime.__all__)
+        self.assertIn("JSON_LOAD_ERROR", runtime.__all__)
+
+        base = Path(self.tmpdir) / "soak_faults"
+        base.mkdir()
+
+        # 1. Missing report -> PENDING with existing reason format
+        missing_dir = base / "missing"
+        missing_dir.mkdir()
+        missing_path = missing_dir / "latest_soak.json"
+        missing_load = runtime.load_json_with_status(missing_path)
+        self.assertEqual(missing_load.status, runtime.JSON_LOAD_MISSING)
+        self.assertIsNone(missing_load.data)
+        pending = lab_gates.evaluate_soak_gate(
+            missing_dir, gate_number=3, gate_name="soak_missing"
+        )
+        self.assertEqual(pending["status"], "PENDING")
+        self.assertEqual(pending["reason"], f"no soak report found at {missing_path}")
+
+        # 2. Truncated / corrupt JSON -> FAIL
+        corrupt_dir = base / "corrupt"
+        corrupt_dir.mkdir()
+        (corrupt_dir / "latest_soak.json").write_text('{"status": "PASS"', encoding="utf-8")
+        corrupt_res = lab_gates.evaluate_soak_gate(
+            corrupt_dir, gate_number=3, gate_name="soak_corrupt"
+        )
+        self.assertEqual(corrupt_res["status"], "FAIL")
+        self.assertIn("invalid JSON", corrupt_res["reason"])
+
+        # 3. Empty JSON object {} -> valid dict, fails field validation (NOT PENDING)
+        empty_dir = base / "empty_obj"
+        empty_dir.mkdir()
+        (empty_dir / "latest_soak.json").write_text("{}\n", encoding="utf-8")
+        empty_load = runtime.load_json_with_status(empty_dir / "latest_soak.json")
+        self.assertEqual(empty_load.status, runtime.JSON_LOAD_OK)
+        self.assertEqual(empty_load.data, {})
+        empty_res = lab_gates.evaluate_soak_gate(
+            empty_dir, gate_number=3, gate_name="soak_empty"
+        )
+        self.assertEqual(empty_res["status"], "FAIL")
+        self.assertIn("soak status=None", empty_res["reason"])
+
+        # 4. Non-dict JSON (array) -> FAIL
+        array_dir = base / "array"
+        array_dir.mkdir()
+        (array_dir / "latest_soak.json").write_text("[1, 2, 3]\n", encoding="utf-8")
+        array_res = lab_gates.evaluate_soak_gate(
+            array_dir, gate_number=3, gate_name="soak_array"
+        )
+        self.assertEqual(array_res["status"], "FAIL")
+        self.assertIn("expected JSON object", array_res["reason"])
+
+        # 5. Leaf symlink (both valid target and broken symlink) -> FAIL
+        valid_target = base / "valid_target.json"
+        runtime.write_json_atomic(
+            valid_target,
+            {
+                "status": "PASS",
+                "duration_nominal_sec": 1200.0,
+                "peak_total_rss_mb": 150.0,
+                "new_oom_events": [],
+            },
+        )
+        sym_dir = base / "symlink_valid"
+        sym_dir.mkdir()
+        os.symlink(valid_target, sym_dir / "latest_soak.json")
+        sym_res = lab_gates.evaluate_soak_gate(
+            sym_dir, gate_number=3, gate_name="soak_symlink"
+        )
+        self.assertEqual(sym_res["status"], "FAIL")
+        self.assertIn("symlink", sym_res["reason"].lower())
+
+        broken_sym_dir = base / "symlink_broken"
+        broken_sym_dir.mkdir()
+        os.symlink(base / "does_not_exist.json", broken_sym_dir / "latest_soak.json")
+        broken_sym_res = lab_gates.evaluate_soak_gate(
+            broken_sym_dir, gate_number=3, gate_name="soak_broken_symlink"
+        )
+        self.assertEqual(broken_sym_res["status"], "FAIL")
+        self.assertIn("symlink", broken_sym_res["reason"].lower())
+
+        # 6. Directory path (non-regular file) -> FAIL
+        dir_case = base / "dir_case"
+        dir_case.mkdir()
+        (dir_case / "latest_soak.json").mkdir()
+        dir_res = lab_gates.evaluate_soak_gate(
+            dir_case, gate_number=3, gate_name="soak_dir"
+        )
+        self.assertEqual(dir_res["status"], "FAIL")
+        self.assertIn("not a regular file", dir_res["reason"])
+
+        # 7. Oversized file above DEFAULT_MAX_JSON_READ_BYTES -> FAIL
+        oversized_dir = base / "oversized"
+        oversized_dir.mkdir()
+        oversized_path = oversized_dir / "latest_soak.json"
+        padding = "a" * (runtime.DEFAULT_MAX_JSON_READ_BYTES + 16)
+        oversized_path.write_text(f'{{"pad": "{padding}"}}\n', encoding="utf-8")
+        oversized_res = lab_gates.evaluate_soak_gate(
+            oversized_dir, gate_number=3, gate_name="soak_oversized"
+        )
+        self.assertEqual(oversized_res["status"], "FAIL")
+        self.assertIn("byte limit", oversized_res["reason"])
+
+        # 8. ENOTDIR (non-directory parent) -> FAIL
+        not_a_dir = base / "not_a_dir"
+        not_a_dir.write_text("file\n", encoding="utf-8")
+        enotdir_res = lab_gates.evaluate_soak_gate(
+            not_a_dir, gate_number=3, gate_name="soak_enotdir"
+        )
+        self.assertEqual(enotdir_res["status"], "FAIL")
+        self.assertIn("cannot stat", enotdir_res["reason"])
+
+        # 9. EACCES permission error -> FAIL (skip if running as root)
+        if hasattr(os, "geteuid") and os.geteuid() != 0:
+            eacces_dir = base / "eacces"
+            eacces_dir.mkdir()
+            eacces_path = eacces_dir / "latest_soak.json"
+            eacces_path.write_text('{"status": "PASS"}\n', encoding="utf-8")
+            os.chmod(eacces_path, 0o000)
+            try:
+                eacces_res = lab_gates.evaluate_soak_gate(
+                    eacces_dir, gate_number=3, gate_name="soak_eacces"
+                )
+                self.assertEqual(eacces_res["status"], "FAIL")
+                self.assertIn("cannot open", eacces_res["reason"])
+            finally:
+                os.chmod(eacces_path, 0o600)
 
     def test_shared_soak_gate_opt_in_rss_and_restart_guardrails(self) -> None:
         out_dir = Path(self.tmpdir) / "soak_strict"
@@ -2201,6 +2529,162 @@ class TestExpandedRuntimeAndGates(unittest.TestCase):
                 lab_gates.is_strict_false(non_false),
                 f"is_strict_false should reject {non_false!r}",
             )
+
+    def test_shared_safe_file_readers_and_streaming_opener(self) -> None:
+        for sym in (
+            "FILE_READ_OK",
+            "FILE_READ_MISSING",
+            "FILE_READ_UNSAFE_PATH",
+            "FILE_READ_ERROR",
+            "FileReadBytesResult",
+            "FileReadTextResult",
+            "UnsafeFilePathError",
+            "read_regular_file_bytes_with_status",
+            "read_regular_file_text_with_status",
+            "open_regular_file_stream",
+        ):
+            self.assertIn(sym, runtime.__all__)
+
+        case_dir = Path(self.tmpdir) / "shared_safe_readers"
+        case_dir.mkdir()
+
+        reg_file = case_dir / "sample.txt"
+        reg_file.write_text("hello-tb-x704v\n", encoding="utf-8")
+
+        # OK bytes & text
+        b_res = runtime.read_regular_file_bytes_with_status(reg_file)
+        self.assertEqual(b_res.status, runtime.FILE_READ_OK)
+        self.assertEqual(b_res.data, b"hello-tb-x704v\n")
+        self.assertEqual(b_res.size_bytes, len(b"hello-tb-x704v\n"))
+        self.assertIsNone(b_res.reason)
+
+        t_res = runtime.read_regular_file_text_with_status(reg_file)
+        self.assertEqual(t_res.status, runtime.FILE_READ_OK)
+        self.assertEqual(t_res.text, "hello-tb-x704v\n")
+        self.assertEqual(t_res.size_bytes, len(b"hello-tb-x704v\n"))
+
+        # MISSING (ENOENT)
+        missing = case_dir / "does_not_exist.txt"
+        self.assertEqual(
+            runtime.read_regular_file_bytes_with_status(missing).status,
+            runtime.FILE_READ_MISSING,
+        )
+        self.assertEqual(
+            runtime.read_regular_file_text_with_status(missing).status,
+            runtime.FILE_READ_MISSING,
+        )
+        with self.assertRaises(FileNotFoundError):
+            with runtime.open_regular_file_stream(missing):
+                pass
+
+        # UNSAFE_PATH: symlink, broken symlink, FIFO, directory, /dev/null
+        sym_file = case_dir / "sym.txt"
+        os.symlink(reg_file, sym_file)
+        broken_sym = case_dir / "broken.txt"
+        os.symlink(case_dir / "absent_target.txt", broken_sym)
+        fifo_path = case_dir / "pipe.fifo"
+        os.mkfifo(fifo_path)
+        sub_dir = case_dir / "subdir"
+        sub_dir.mkdir()
+
+        unsafe_paths: list[Path] = [sym_file, broken_sym, fifo_path, sub_dir]
+        if os.path.exists("/dev/null"):
+            unsafe_paths.append(Path("/dev/null"))
+
+        for unsafe_path in unsafe_paths:
+            res_b = runtime.read_regular_file_bytes_with_status(unsafe_path)
+            self.assertEqual(
+                res_b.status,
+                runtime.FILE_READ_UNSAFE_PATH,
+                msg=f"Expected UNSAFE_PATH for {unsafe_path}, got {res_b}",
+            )
+            self.assertIsNone(res_b.data)
+            res_t = runtime.read_regular_file_text_with_status(unsafe_path)
+            self.assertEqual(res_t.status, runtime.FILE_READ_UNSAFE_PATH)
+            self.assertIsNone(res_t.text)
+            with self.assertRaises(runtime.UnsafeFilePathError):
+                with runtime.open_regular_file_stream(unsafe_path):
+                    pass
+
+        # ERROR: strict UTF-8 decoding failure
+        bad_utf8 = case_dir / "bad_utf8.txt"
+        bad_utf8.write_bytes(b"\xff\xfe\x00not-utf8")
+        bad_t = runtime.read_regular_file_text_with_status(bad_utf8)
+        self.assertEqual(bad_t.status, runtime.FILE_READ_ERROR)
+        self.assertIsNone(bad_t.text)
+        self.assertIn("utf-8", (bad_t.reason or "").lower())
+
+        # ERROR: oversized file via fstat and via post-fstat read loop (capped at max_bytes + 1)
+        big_file = case_dir / "big.bin"
+        big_file.write_bytes(b"A" * 100)
+        over_res = runtime.read_regular_file_bytes_with_status(big_file, max_bytes=32)
+        self.assertEqual(over_res.status, runtime.FILE_READ_ERROR)
+        self.assertIsNone(over_res.data)
+        self.assertIn("limit", (over_res.reason or "").lower())
+
+        with self.assertRaises(ValueError):
+            with runtime.open_regular_file_stream(big_file, max_bytes=32):
+                pass
+
+        real_fstat = os.fstat
+        real_read = os.read
+        bytes_read_counter = {"total": 0}
+
+        def _fake_small_fstat(fd: int) -> object:
+            st = real_fstat(fd)
+            return os.stat_result(
+                (st.st_mode, st.st_ino, st.st_dev, st.st_nlink, st.st_uid, st.st_gid, 1, st.st_atime, st.st_mtime, st.st_ctime)
+            )
+
+        def _counting_read(fd: int, n: int) -> bytes:
+            chunk = real_read(fd, n)
+            bytes_read_counter["total"] += len(chunk)
+            return chunk
+
+        with mock.patch.object(runtime.os, "fstat", side_effect=_fake_small_fstat), mock.patch.object(
+            runtime.os, "read", side_effect=_counting_read
+        ):
+            grown_res = runtime.read_regular_file_bytes_with_status(big_file, max_bytes=32)
+        self.assertEqual(grown_res.status, runtime.FILE_READ_ERROR)
+        self.assertLessEqual(bytes_read_counter["total"], 33)
+
+        # Invalid max_bytes values fail closed
+        for bad_cap in (-1, True, False, 1.5, "10"):
+            bad_res = runtime.read_regular_file_bytes_with_status(
+                reg_file, max_bytes=bad_cap  # type: ignore[arg-type]
+            )
+            self.assertEqual(bad_res.status, runtime.FILE_READ_ERROR)
+
+        # Streaming opener yields (stream, fstat) and closes fd on fstat/fdopen error
+        with runtime.open_regular_file_stream(reg_file, max_bytes=1024) as (fh, st):
+            self.assertEqual(st.st_size, len(b"hello-tb-x704v\n"))
+            self.assertEqual(fh.read(), b"hello-tb-x704v\n")
+        self.assertTrue(fh.closed)
+
+        opened_fds: list[int] = []
+        closed_fds: list[int] = []
+        real_open = os.open
+        real_close = os.close
+
+        def _track_open(path_arg, flags, *args, **kwargs):
+            fd = real_open(path_arg, flags, *args, **kwargs)
+            opened_fds.append(fd)
+            return fd
+
+        def _track_close(fd):
+            closed_fds.append(fd)
+            return real_close(fd)
+
+        with mock.patch.object(runtime.os, "open", side_effect=_track_open), mock.patch.object(
+            runtime.os, "close", side_effect=_track_close
+        ), mock.patch.object(
+            runtime.os, "fdopen", side_effect=OSError(errno.EMFILE, "fdopen fail")
+        ):
+            with self.assertRaises(OSError):
+                with runtime.open_regular_file_stream(reg_file):
+                    pass
+        self.assertEqual(len(opened_fds), 1)
+        self.assertEqual(closed_fds, opened_fds)
 
 
 class TestLabStructuralDriftGuard(unittest.TestCase):

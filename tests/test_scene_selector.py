@@ -397,6 +397,209 @@ console.log(JSON.stringify(snapshot()));
                 self.assertTrue(res_ns["SND"])
                 self.assertEqual(res_ns["sndClicks"], 0)
 
+    def test_blocked_localstorage_does_not_abort_boot_or_scene_switches(self):
+        scene_block = _extract_scene_block()
+        for err_name in ("SecurityError", "QuotaExceededError"):
+            with self.subTest(err_name=err_name):
+                script = f"""
+var _errName = {json.dumps(err_name)};
+var _getAttempts = 0;
+var _setAttempts = 0;
+var localStorage = {{
+  getItem: function() {{
+    _getAttempts++;
+    var err = new Error(_errName);
+    err.name = _errName;
+    throw err;
+  }},
+  setItem: function() {{
+    _setAttempts++;
+    var err = new Error(_errName);
+    err.name = _errName;
+    throw err;
+  }}
+}};
+
+var VIEW = "act";
+var SND = false;
+var viewCalls = [];
+var sndClicks = 0;
+var bootOrder = [];
+function setView(v) {{ VIEW = v; viewCalls.push(v); }}
+function openReport() {{}}
+function tmSet() {{}}
+function tmLive() {{}}
+function tickClock() {{ bootOrder.push("tickClock"); }}
+function loadCache() {{ bootOrder.push("loadCache"); return false; }}
+function connect() {{ bootOrder.push("connect"); }}
+
+var bodyClasses = {{}};
+var document = {{
+  body: {{
+    classList: {{
+      toggle: function(name, force) {{
+        if (force) bodyClasses[name] = true;
+        else delete bodyClasses[name];
+      }},
+      contains: function(name) {{ return !!bodyClasses[name]; }}
+    }}
+  }}
+}};
+
+function makeEl(id, attrs, parentNode) {{
+  return {{
+    id: id || "",
+    attrs: attrs || {{}},
+    parentNode: parentNode || null,
+    textContent: "",
+    getAttribute: function(k) {{
+      return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null;
+    }}
+  }};
+}}
+
+var sceneRow = makeEl("sceneRow", {{}}, null);
+var btnHunt = makeEl("", {{"data-s": "hunt"}}, sceneRow);
+var btnSleep = makeEl("", {{"data-s": "sleep"}}, sceneRow);
+var sceneLbl = makeEl("sceneLbl", {{}}, sceneRow);
+var sndBtn = {{
+  click: function() {{
+    sndClicks++;
+    SND = !SND;
+  }}
+}};
+var nightBtn = {{ click: function() {{}} }};
+var domNodes = {{
+  sceneRow: sceneRow,
+  sceneLbl: sceneLbl,
+  sndBtn: sndBtn,
+  nightBtn: nightBtn
+}};
+function $(id) {{ return domNodes[id] || null; }}
+
+{scene_block}
+
+// Simulate startup sequence after hydrateSavedScene()
+tickClock();
+loadCache();
+connect();
+
+var startup = {{
+  SCENE: SCENE,
+  label: sceneLbl.textContent,
+  sleepClass: document.body.classList.contains("sleep"),
+  bootOrder: bootOrder.slice(),
+  getAttempts: _getAttempts,
+  setAttempts: _setAttempts
+}};
+
+// Switching scenes must still update SCENE, DOM, VIEW, and sound even when setItem throws
+sceneRow.onclick({{ target: btnHunt }});
+var afterHunt = {{
+  SCENE: SCENE,
+  label: sceneLbl.textContent,
+  sleepClass: document.body.classList.contains("sleep"),
+  VIEW: VIEW,
+  SND: SND,
+  sndClicks: sndClicks,
+  setAttempts: _setAttempts
+}};
+
+sceneRow.onclick({{ target: btnSleep }});
+var afterSleep = {{
+  SCENE: SCENE,
+  label: sceneLbl.textContent,
+  sleepClass: document.body.classList.contains("sleep"),
+  VIEW: VIEW,
+  SND: SND,
+  sndClicks: sndClicks,
+  setAttempts: _setAttempts
+}};
+
+console.log(JSON.stringify({{ startup: startup, afterHunt: afterHunt, afterSleep: afterSleep }}));
+"""
+                res = _run_node(script)
+                self.assertEqual(res["startup"]["SCENE"], "patrol")
+                self.assertEqual(res["startup"]["label"], " // PATROL")
+                self.assertFalse(res["startup"]["sleepClass"])
+                self.assertEqual(
+                    res["startup"]["bootOrder"],
+                    ["tickClock", "loadCache", "connect"],
+                )
+                self.assertEqual(res["startup"]["getAttempts"], 1)
+                self.assertEqual(res["startup"]["setAttempts"], 0)
+
+                self.assertEqual(res["afterHunt"]["SCENE"], "hunt")
+                self.assertEqual(res["afterHunt"]["label"], " // HUNT")
+                self.assertFalse(res["afterHunt"]["sleepClass"])
+                self.assertEqual(res["afterHunt"]["VIEW"], "graph")
+                self.assertTrue(res["afterHunt"]["SND"])
+                self.assertEqual(res["afterHunt"]["sndClicks"], 1)
+                self.assertEqual(res["afterHunt"]["setAttempts"], 1)
+
+                self.assertEqual(res["afterSleep"]["SCENE"], "sleep")
+                self.assertEqual(res["afterSleep"]["label"], " // SLEEP")
+                self.assertTrue(res["afterSleep"]["sleepClass"])
+                self.assertEqual(res["afterSleep"]["VIEW"], "hud")
+                self.assertFalse(res["afterSleep"]["SND"])
+                self.assertEqual(res["afterSleep"]["sndClicks"], 2)
+                self.assertEqual(res["afterSleep"]["setAttempts"], 2)
+
+    def test_corrupted_scene_recovery_survives_throwing_setitem(self):
+        scene_block = _extract_scene_block()
+        script = f"""
+var _setAttempts = 0;
+var localStorage = {{
+  getItem: function() {{ return "corrupted_scene"; }},
+  setItem: function() {{
+    _setAttempts++;
+    var err = new Error("QuotaExceededError");
+    err.name = "QuotaExceededError";
+    throw err;
+  }}
+}};
+
+var VIEW = "act";
+var SND = false;
+function setView(v) {{ VIEW = v; }}
+function openReport() {{}}
+function tmSet() {{}}
+function tmLive() {{}}
+
+var bodyClasses = {{}};
+var document = {{
+  body: {{
+    classList: {{
+      toggle: function(name, force) {{
+        if (force) bodyClasses[name] = true;
+        else delete bodyClasses[name];
+      }},
+      contains: function(name) {{ return !!bodyClasses[name]; }}
+    }}
+  }}
+}};
+var sceneLbl = {{ textContent: "" }};
+var domNodes = {{
+  sceneRow: {{}},
+  sceneLbl: sceneLbl,
+  sndBtn: {{ click: function() {{}} }},
+  nightBtn: {{ click: function() {{}} }}
+}};
+function $(id) {{ return domNodes[id] || null; }}
+
+{scene_block}
+
+console.log(JSON.stringify({{
+  SCENE: SCENE,
+  label: sceneLbl.textContent,
+  setAttempts: _setAttempts
+}}));
+"""
+        res = _run_node(script)
+        self.assertEqual(res["SCENE"], "patrol")
+        self.assertEqual(res["label"], " // PATROL")
+        self.assertEqual(res["setAttempts"], 1)
+
 
 @unittest.skipIf(sync_playwright is None, "playwright is not installed")
 class TestSleepSceneQuietingBrowser(unittest.TestCase):
@@ -967,12 +1170,14 @@ class TestSleepSceneQuietingBrowser(unittest.TestCase):
                 """() => ({
                     hudFrames: HUD_FRM - window.__hudFrmStart,
                     opDraws: window.__drawCounts.op,
-                    opState: document.getElementById('opState').textContent
+                    opState: document.getElementById('opState').textContent,
+                    opStateColor: getComputedStyle(document.getElementById('opState')).color
                 })"""
             )
             self.assertEqual(while_fresh["hudFrames"], 0)
             self.assertEqual(while_fresh["opDraws"], 0)
-            self.assertEqual(while_fresh["opState"], "TRACKING 1")
+            self.assertEqual(while_fresh["opState"], "SLEEP")
+            self.assertEqual(while_fresh["opStateColor"], "rgb(139, 151, 173)")
 
             page.evaluate(
                 """() => {
@@ -1043,7 +1248,8 @@ class TestSleepSceneQuietingBrowser(unittest.TestCase):
                     wfDirty: HUD_WF_DIRTY,
                     sleepDirty: HUD_SLEEP_DIRTY,
                     hudTexts: window.__hudTexts.slice(),
-                    opState: document.getElementById('opState').textContent
+                    opState: document.getElementById('opState').textContent,
+                    opStateColor: getComputedStyle(document.getElementById('opState')).color
                 })"""
             )
             self.assertEqual(after_hb_recover["hudFrames"], 1)
@@ -1053,7 +1259,8 @@ class TestSleepSceneQuietingBrowser(unittest.TestCase):
             self.assertFalse(after_hb_recover["sleepDirty"])
             self.assertIn("10s", after_hb_recover["hudTexts"])
             self.assertNotIn("STALE", after_hb_recover["hudTexts"])
-            self.assertEqual(after_hb_recover["opState"], "TRACKING 1")
+            self.assertEqual(after_hb_recover["opState"], "SLEEP")
+            self.assertEqual(after_hb_recover["opStateColor"], "rgb(139, 151, 173)")
 
             # Subsequent healthy heartbeat while fresh schedules zero HUD redraws.
             page.evaluate(

@@ -18,7 +18,6 @@ import hashlib
 import hmac
 import json
 import os
-import shutil
 import stat
 import sys
 import tempfile
@@ -42,9 +41,11 @@ from deck.lab.vault_sentinel import (
     DEFAULT_USB_STATE_PATH,
     HWRNG_KEY_BYTES,
     LEDGER_GENESIS_HASH,
+    VAULT_HASH_CHUNK_SIZE,
     VAULT_MAX_FILE_BYTES,
 )
 from deck.lab.vault_sentinel.io_utils import (
+    copy_regular_file_bounded,
     open_regular_readonly,
     utc_iso,
     write_json_atomic,
@@ -896,8 +897,18 @@ def run_tamper_detection_check(
         tmp_key = tmp_path / "vault_key.json"
         epoch_paths = discover_ledger_epochs(src_ledger)
         for epoch_src in epoch_paths:
-            shutil.copy2(epoch_src, tmp_path / epoch_src.name)
-        shutil.copy2(key_path, tmp_key)
+            copy_regular_file_bounded(
+                epoch_src,
+                tmp_path / epoch_src.name,
+                max_bytes=VAULT_MAX_FILE_BYTES,
+                chunk_size=VAULT_HASH_CHUNK_SIZE,
+            )
+        copy_regular_file_bounded(
+            key_path,
+            tmp_key,
+            max_bytes=VAULT_MAX_FILE_BYTES,
+            chunk_size=VAULT_HASH_CHUNK_SIZE,
+        )
 
         rows: List[Dict[str, Any]] = []
         for epoch_src in epoch_paths:
@@ -923,35 +934,57 @@ def run_tamper_detection_check(
                     if not d or not _is_usb_ring_dir(d):
                         continue
                     src = Path(d) / target_name
-                    if (
-                        src.is_file()
-                        and not src.is_symlink()
-                        and src.stat().st_size > 0
-                    ):
-                        overlay_dir = tmp_path / "usb_ring"
-                        overlay_dir.mkdir(exist_ok=True)
-                        first_file_dst = overlay_dir / target_name
-                        shutil.copy2(src, first_file_dst)
-                        break
+                    candidate_overlay = tmp_path / "usb_ring"
+                    candidate_overlay.mkdir(exist_ok=True)
+                    candidate_dst = candidate_overlay / target_name
+                    try:
+                        copied_bytes = copy_regular_file_bounded(
+                            src,
+                            candidate_dst,
+                            max_bytes=VAULT_MAX_FILE_BYTES,
+                            chunk_size=VAULT_HASH_CHUNK_SIZE,
+                        )
+                    except (OSError, ValueError):
+                        continue
+                    if copied_bytes <= 0:
+                        try:
+                            candidate_dst.unlink()
+                        except OSError:
+                            pass
+                        continue
+                    overlay_dir = candidate_overlay
+                    first_file_dst = candidate_dst
+                    break
             else:
                 for d in ring_dirs:
                     if not d:
                         continue
                     src = Path(d) / fname
-                    if (
-                        src.is_file()
-                        and not src.is_symlink()
-                        and src.stat().st_size > 0
-                    ):
-                        overlay_dir = (
-                            tmp_path / "usb_ring"
-                            if _is_usb_ring_dir(d)
-                            else tmp_path / "ring"
+                    candidate_overlay = (
+                        tmp_path / "usb_ring"
+                        if _is_usb_ring_dir(d)
+                        else tmp_path / "ring"
+                    )
+                    candidate_overlay.mkdir(exist_ok=True)
+                    candidate_dst = candidate_overlay / fname
+                    try:
+                        copied_bytes = copy_regular_file_bounded(
+                            src,
+                            candidate_dst,
+                            max_bytes=VAULT_MAX_FILE_BYTES,
+                            chunk_size=VAULT_HASH_CHUNK_SIZE,
                         )
-                        overlay_dir.mkdir(exist_ok=True)
-                        first_file_dst = overlay_dir / fname
-                        shutil.copy2(src, first_file_dst)
-                        break
+                    except (OSError, ValueError):
+                        continue
+                    if copied_bytes <= 0:
+                        try:
+                            candidate_dst.unlink()
+                        except OSError:
+                            pass
+                        continue
+                    overlay_dir = candidate_overlay
+                    first_file_dst = candidate_dst
+                    break
             if first_file_dst is not None:
                 break
 
@@ -959,9 +992,12 @@ def run_tamper_detection_check(
         file_tamper_detected = False
         file_tamper_errors: List[Dict[str, Any]] = []
         if first_file_dst is not None and overlay_dir is not None:
-            raw = bytearray(first_file_dst.read_bytes())
-            raw[0] ^= 0x01
-            first_file_dst.write_bytes(bytes(raw))
+            with open(first_file_dst, "r+b") as fh:
+                b0 = fh.read(1)
+                if not b0:
+                    raise ValueError(f"copied ring segment is empty: {first_file_dst}")
+                fh.seek(0)
+                fh.write(bytes([b0[0] ^ 0x01]))
             try:
                 res = verify_ledger_and_files(
                     ledger_path=tmp_ledger,

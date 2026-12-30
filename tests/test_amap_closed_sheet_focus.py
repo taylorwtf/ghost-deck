@@ -150,7 +150,7 @@ class TestAmapClosedSheetStaticGuards(unittest.TestCase):
             show_rule.group(0),
         )
 
-        self.assertIn('<div id="sheet" aria-hidden="true"></div>', js)
+        self.assertIn('<div id="sheet" role="dialog" aria-modal="true" aria-hidden="true" tabindex="-1"></div>', js)
         self.assertNotIn(":focus-visible", css)
         # Ensure we do not rely on HTML inert attribute for Chrome 56 compatibility
         self.assertNotIn('setAttribute("inert"', js)

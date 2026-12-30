@@ -3997,5 +3997,129 @@ class TestDspParameterValidation(unittest.TestCase):
         self.assertEqual(modem._bound_window(1.5), 1.5)
 
 
+class TestGuardedWavIO(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.mkdtemp(prefix="test_modem_wav_io_")
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def test_write_pcm16_wav_refuses_symlinks_writes_atomically_and_cleans_up(self) -> None:
+        import errno
+        from unittest import mock
+
+        victim = os.path.join(self.tmpdir, "victim.dat")
+        with open(victim, "wb") as fh:
+            fh.write(b"DO-NOT-OVERWRITE")
+
+        valid_link = os.path.join(self.tmpdir, "tx_link.wav")
+        os.symlink(victim, valid_link)
+        broken_target = os.path.join(self.tmpdir, "missing_tx.wav")
+        broken_link = os.path.join(self.tmpdir, "broken_tx_link.wav")
+        os.symlink(broken_target, broken_link)
+
+        for link_path in (valid_link, broken_link):
+            with self.assertRaises(OSError) as ctx:
+                modem.write_pcm16_wav(link_path, [0.0, 0.25, -0.25], 48000)
+            self.assertEqual(ctx.exception.errno, errno.ELOOP)
+
+        with open(victim, "rb") as fh:
+            self.assertEqual(fh.read(), b"DO-NOT-OVERWRITE")
+        self.assertFalse(os.path.exists(broken_target))
+
+        # Atomic commit via os.replace and cleanup on failure
+        out_dir = os.path.join(self.tmpdir, "atomic_tx")
+        os.mkdir(out_dir)
+        out_wav = os.path.join(out_dir, "tx.wav")
+        real_replace = os.replace
+        replace_calls = []
+
+        def _spy_replace(src: str, dst: str) -> None:
+            replace_calls.append((src, dst))
+            real_replace(src, dst)
+
+        with mock.patch("os.replace", side_effect=_spy_replace):
+            modem.write_pcm16_wav(out_wav, [0.0, 0.5, -0.5], 48000)
+        self.assertEqual(len(replace_calls), 1)
+        self.assertEqual(replace_calls[0][1], os.path.abspath(out_wav))
+        self.assertEqual([n for n in os.listdir(out_dir) if n.startswith(".tmp_lab_")], [])
+
+        with mock.patch("os.replace", side_effect=OSError(errno.EIO, "replace failed")):
+            with self.assertRaises(OSError):
+                modem.write_pcm16_wav(os.path.join(out_dir, "fail.wav"), [0.1, 0.2], 48000)
+        self.assertFalse(os.path.exists(os.path.join(out_dir, "fail.wav")))
+        self.assertEqual([n for n in os.listdir(out_dir) if n.startswith(".tmp_lab_")], [])
+
+    def test_demodulate_wav_rejects_fifo_symlink_and_oversized_and_hf_sweep_surfaces_standby(
+        self,
+    ) -> None:
+        import errno
+        import time
+        from unittest import mock
+
+        valid_wav = os.path.join(self.tmpdir, "pkt.wav")
+        mod = modem.modulate_packet(b"GUARD-TEST", sample_rate=48000)
+        modem.write_pcm16_wav(valid_wav, mod["samples"], 48000)
+
+        # FIFO fails fast without blocking
+        fifo_path = os.path.join(self.tmpdir, "rx.fifo")
+        os.mkfifo(fifo_path)
+        t0 = time.monotonic()
+        with self.assertRaises(OSError):
+            modem.demodulate_wav(fifo_path)
+        self.assertLess(time.monotonic() - t0, 1.0)
+
+        # Symlink fails with ELOOP
+        sym_wav = os.path.join(self.tmpdir, "rx_link.wav")
+        os.symlink(valid_wav, sym_wav)
+        with self.assertRaises(OSError) as ctx:
+            modem.demodulate_wav(sym_wav)
+        self.assertEqual(ctx.exception.errno, errno.ELOOP)
+
+        # Oversized WAV fails via max_bytes and max_frames before struct.unpack
+        file_size = os.path.getsize(valid_wav)
+        with mock.patch.object(
+            modem.acoustic_probe.struct,
+            "unpack",
+            side_effect=AssertionError("struct.unpack must not run on oversized WAV"),
+        ):
+            with self.assertRaises(ValueError):
+                modem.demodulate_wav(valid_wav, max_bytes=file_size - 1)
+            with self.assertRaises(ValueError):
+                modem.demodulate_wav(valid_wav, max_frames=100)
+
+        # hf_sweep surfaces stimulus/read WAV failures as explicit STANDBY_UNSUPPORTED_RATE
+        stub_bin = _write_executable(
+            os.path.join(self.tmpdir, "stub_ok.py"),
+            "#!/usr/bin/env python3\nimport sys\nsys.exit(0)\n",
+        )
+        alsa_lock = os.path.join(self.tmpdir, "alsa.lock")
+        with mock.patch.object(
+            hf_sweep.acoustic_probe,
+            "generate_stimulus_wav",
+            side_effect=OSError(errno.ELOOP, "Refusing atomic write to symlink"),
+        ):
+            seq_res = hf_sweep.run_sequential_half_duplex_probe(
+                rate=48000,
+                tone_hz=19000.0,
+                window_s=1.0,
+                tinycap_bin=stub_bin,
+                tinyplay_bin=stub_bin,
+                alsa_lock=alsa_lock,
+            )
+            conc_res = hf_sweep.run_concurrent_duplex_probe(
+                rate=48000,
+                tone_hz=19000.0,
+                window_s=1.0,
+                tinycap_bin=stub_bin,
+                tinyplay_bin=stub_bin,
+                alsa_lock=alsa_lock,
+            )
+        for res in (seq_res, conc_res):
+            self.assertEqual(res["status"], STANDBY_UNSUPPORTED_RATE)
+            self.assertIsNone(res["metrics"])
+            self.assertIn("stimulus wav generation failed", res.get("detail", ""))
+
+
 if __name__ == "__main__":
     unittest.main()

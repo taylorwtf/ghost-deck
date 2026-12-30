@@ -13,7 +13,14 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
-from . import DTS_DRAFT_PATH, PANEL_MANIFEST_PATH
+from . import (
+    DTS_DRAFT_PATH,
+    FILE_READ_MISSING,
+    FILE_READ_OK,
+    FILE_READ_UNSAFE_PATH,
+    PANEL_MANIFEST_PATH,
+    read_regular_file_text_with_status,
+)
 
 REQUIRED_DTS_INCLUDES = (
     "msm8953.dtsi",
@@ -56,30 +63,29 @@ def validate_dts_draft(
     errors: List[str] = []
     warnings: List[str] = []
 
-    if path.is_symlink():
-        return {
-            "valid": False,
-            "path": str(path),
-            "errors": ["DTS path must not be a symlink"],
-            "warnings": [],
-        }
-    if not path.is_file():
+    read_res = read_regular_file_text_with_status(path)
+    if read_res.status == FILE_READ_MISSING:
         return {
             "valid": False,
             "path": str(path),
             "errors": [f"DTS draft file missing: {path}"],
             "warnings": [],
         }
-
-    try:
-        raw_text = path.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError) as exc:
+    if read_res.status == FILE_READ_UNSAFE_PATH:
         return {
             "valid": False,
             "path": str(path),
-            "errors": [f"Unable to read DTS draft: {exc}"],
+            "errors": [f"Unsafe DTS path: {read_res.reason}"],
             "warnings": [],
         }
+    if read_res.status != FILE_READ_OK or read_res.text is None:
+        return {
+            "valid": False,
+            "path": str(path),
+            "errors": [f"Unable to read DTS draft: {read_res.reason}"],
+            "warnings": [],
+        }
+    raw_text = read_res.text
     stripped = _strip_dts_comments(raw_text)
 
     if "/dts-v1/;" not in stripped:
@@ -148,35 +154,36 @@ def validate_panel_manifest(
     errors: List[str] = []
     warnings: List[str] = []
 
-    if path.is_symlink():
-        return {
-            "valid": False,
-            "path": str(path),
-            "errors": ["Panel manifest path must not be a symlink"],
-            "warnings": [],
-        }
-    if not path.is_file():
+    read_res = read_regular_file_text_with_status(path)
+    if read_res.status == FILE_READ_MISSING:
         return {
             "valid": False,
             "path": str(path),
             "errors": [f"Panel manifest file missing: {path}"],
             "warnings": [],
         }
+    if read_res.status == FILE_READ_UNSAFE_PATH:
+        return {
+            "valid": False,
+            "path": str(path),
+            "errors": [f"Unsafe panel manifest path: {read_res.reason}"],
+            "warnings": [],
+        }
+    if read_res.status != FILE_READ_OK or read_res.text is None:
+        return {
+            "valid": False,
+            "path": str(path),
+            "errors": [f"Unable to read panel manifest: {read_res.reason}"],
+            "warnings": [],
+        }
 
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(read_res.text)
     except json.JSONDecodeError as exc:
         return {
             "valid": False,
             "path": str(path),
             "errors": [f"Invalid JSON in panel manifest: {exc}"],
-            "warnings": [],
-        }
-    except (OSError, UnicodeDecodeError) as exc:
-        return {
-            "valid": False,
-            "path": str(path),
-            "errors": [f"Unable to read panel manifest: {exc}"],
             "warnings": [],
         }
 

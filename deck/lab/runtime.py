@@ -21,6 +21,7 @@ Guardrails:
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import errno
 import fcntl
@@ -33,7 +34,18 @@ import sys
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import (
+    Any,
+    BinaryIO,
+    Dict,
+    Iterator,
+    List,
+    Mapping,
+    Optional,
+    Sequence,
+    Tuple,
+    Union,
+)
 
 try:
     from deck.lab.validation import (
@@ -64,6 +76,15 @@ EVENT_LOG_DEGRADED = "DEGRADED"
 EVENT_LOG_UNSAFE_SYMLINK = "EVENT_LOG_UNSAFE_SYMLINK"
 EVENT_LOG_NON_REGULAR = "EVENT_LOG_NON_REGULAR"
 EVENT_LOG_IO_ERROR_PREFIX = "EVENT_LOG_IO_ERROR:"
+
+JSON_LOAD_OK = "OK"
+JSON_LOAD_MISSING = "MISSING"
+JSON_LOAD_ERROR = "ERROR"
+
+FILE_READ_OK = "OK"
+FILE_READ_MISSING = "MISSING"
+FILE_READ_UNSAFE_PATH = "UNSAFE_PATH"
+FILE_READ_ERROR = "ERROR"
 
 DEFAULT_MAX_JSONL_BYTES = 10 * 1024 * 1024  # 10 MiB total cap per JSONL stream
 DEFAULT_JSONL_BACKUPS = 2
@@ -533,15 +554,15 @@ def is_lock_held(lock_path: Union[str, os.PathLike[str]]) -> bool:
             pass
 
 
-def atomic_write_text(
+def atomic_write_bytes(
     path: Union[str, os.PathLike[str]],
-    content: str,
+    data: Union[bytes, bytearray, memoryview],
     *,
     mode: Optional[int] = None,
     dir_mode: Optional[int] = None,
     prefix: str = ".tmp_lab_",
 ) -> None:
-    """Atomically write UTF-8 text via exclusive ``0o600`` temp file + ``os.fsync`` + ``os.replace``.
+    """Atomically write bytes via exclusive ``0o600`` temp file + ``os.fsync`` + ``os.replace``.
 
     Refuses symlink targets (including broken symlinks) with ``OSError(errno.ELOOP)``.
     """
@@ -576,10 +597,10 @@ def atomic_write_text(
                 "Failed to allocate unique temporary file",
                 parent,
             )
-        handle = os.fdopen(fd, "w", encoding="utf-8")
+        handle = os.fdopen(fd, "wb")
         fd = None
         with handle:
-            handle.write(content)
+            handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
         if mode is not None:
@@ -599,6 +620,27 @@ def atomic_write_text(
             except OSError:
                 pass
         raise
+
+
+def atomic_write_text(
+    path: Union[str, os.PathLike[str]],
+    content: str,
+    *,
+    mode: Optional[int] = None,
+    dir_mode: Optional[int] = None,
+    prefix: str = ".tmp_lab_",
+) -> None:
+    """Atomically write UTF-8 text via exclusive ``0o600`` temp file + ``os.fsync`` + ``os.replace``.
+
+    Refuses symlink targets (including broken symlinks) with ``OSError(errno.ELOOP)``.
+    """
+    atomic_write_bytes(
+        path,
+        content.encode("utf-8"),
+        mode=mode,
+        dir_mode=dir_mode,
+        prefix=prefix,
+    )
 
 
 def write_json_atomic(
@@ -626,6 +668,404 @@ def write_json_atomic(
     atomic_write_text(path, text, mode=mode, dir_mode=dir_mode, prefix=prefix)
 
 
+def read_regular_file_bytes(
+    path: Union[str, os.PathLike[str]],
+    *,
+    max_bytes: int,
+) -> bytes:
+    """Read a regular file with parent lstat, ``O_NOFOLLOW | O_NONBLOCK``, ``S_ISREG``, and byte cap.
+
+    Raises ``OSError`` (including ``errno.ELOOP`` for symlinks, ``errno.EISDIR`` for directories,
+    ``errno.ENOTDIR`` for non-directory parents, and ``errno.EINVAL`` for FIFOs/device nodes)
+    or ``ValueError`` when ``max_bytes`` is invalid or exceeded.
+    """
+    if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes < 0:
+        raise ValueError(f"max_bytes must be a non-negative integer, got {max_bytes!r}")
+
+    path_str = os.fspath(path)
+    parent_dir = os.path.dirname(path_str) or "."
+    dir_st = os.lstat(parent_dir)
+    if stat.S_ISLNK(dir_st.st_mode):
+        raise OSError(errno.ELOOP, "Refusing read through symlink parent directory", parent_dir)
+    if not stat.S_ISDIR(dir_st.st_mode):
+        raise OSError(errno.ENOTDIR, "Parent path is not a directory", parent_dir)
+
+    pre_st = os.lstat(path_str)
+    if stat.S_ISLNK(pre_st.st_mode):
+        raise OSError(errno.ELOOP, "Refusing read of symlink", path_str)
+    if stat.S_ISDIR(pre_st.st_mode):
+        raise OSError(errno.EISDIR, "Refusing read of directory", path_str)
+    if not stat.S_ISREG(pre_st.st_mode):
+        raise OSError(errno.EINVAL, "Refusing read of non-regular file", path_str)
+
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(path_str, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            if stat.S_ISDIR(st.st_mode):
+                raise OSError(errno.EISDIR, "Refusing read of directory", path_str)
+            raise OSError(errno.EINVAL, "Refusing read of non-regular file", path_str)
+        if st.st_size > max_bytes:
+            raise ValueError(
+                f"file exceeds maximum allowed size ({st.st_size} > {max_bytes} bytes): {path_str}"
+            )
+        chunks: List[bytes] = []
+        total = 0
+        while True:
+            remaining = max_bytes - total
+            chunk = os.read(fd, min(65536, remaining + 1))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise ValueError(
+                    f"file exceeds maximum allowed size (> {max_bytes} bytes): {path_str}"
+                )
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def read_bounded_regular_file(
+    path: Union[str, os.PathLike[str]],
+    *,
+    max_bytes: int,
+) -> Tuple[Optional[bytes], Optional[str]]:
+    """Read a regular file without following symlinks or blocking on special files.
+
+    Checks ``os.lstat`` before opening, opens with ``O_RDONLY | O_NOFOLLOW | O_NONBLOCK``,
+    verifies ``stat.S_ISREG`` on ``os.fstat(fd)``, and enforces ``max_bytes`` via both an
+    early ``st_size`` check and a bounded ``os.read`` loop (so procfs files with
+    ``st_size == 0`` are still size-capped).
+
+    Returns ``(data, error_token)`` where ``error_token`` uses structured prefixes:
+    ``MISSING_FILE:``, ``UNSAFE_SYMLINK:``, ``NOT_REGULAR_FILE:``,
+    ``OPEN_ERROR:<errno>:``, ``READ_ERROR:<errno>:``, or ``FILE_TOO_LARGE:``.
+    """
+    if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes < 0:
+        raise ValueError(f"max_bytes must be a non-negative integer, got {max_bytes!r}")
+
+    p_str = os.fspath(path)
+    try:
+        pre_st = os.lstat(p_str)
+    except FileNotFoundError:
+        return None, f"MISSING_FILE:{p_str}"
+    except OSError as exc:
+        if exc.errno == errno.ENOENT:
+            return None, f"MISSING_FILE:{p_str}"
+        return None, f"OPEN_ERROR:{exc.errno}:{p_str}"
+
+    if stat.S_ISLNK(pre_st.st_mode):
+        return None, f"UNSAFE_SYMLINK:{p_str}"
+    if not stat.S_ISREG(pre_st.st_mode):
+        return None, f"NOT_REGULAR_FILE:{p_str}"
+
+    flags = os.O_RDONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    if hasattr(os, "O_NONBLOCK"):
+        flags |= os.O_NONBLOCK
+
+    try:
+        fd = os.open(p_str, flags)
+    except OSError as exc:
+        if exc.errno == errno.ENOENT:
+            return None, f"MISSING_FILE:{p_str}"
+        if exc.errno == errno.ELOOP:
+            return None, f"UNSAFE_SYMLINK:{p_str}"
+        if exc.errno in (errno.EISDIR, errno.ENXIO):
+            return None, f"NOT_REGULAR_FILE:{p_str}"
+        return None, f"OPEN_ERROR:{exc.errno}:{p_str}"
+
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None, f"NOT_REGULAR_FILE:{p_str}"
+        if st.st_size > max_bytes:
+            return None, f"FILE_TOO_LARGE:{st.st_size}>{max_bytes}:{p_str}"
+        chunks: List[bytes] = []
+        total = 0
+        while True:
+            remaining = max_bytes - total
+            try:
+                chunk = os.read(fd, min(65536, remaining + 1))
+            except InterruptedError:
+                continue
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                return None, f"FILE_TOO_LARGE:>{max_bytes}:{p_str}"
+            chunks.append(chunk)
+        return b"".join(chunks), None
+    except OSError as exc:
+        return None, f"READ_ERROR:{exc.errno}:{p_str}"
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+@dataclasses.dataclass(frozen=True)
+class JsonLoadResult:
+    """Structured outcome of ``load_json_with_status``."""
+
+    status: str
+    data: Optional[Dict[str, Any]] = None
+    reason: Optional[str] = None
+
+
+@dataclasses.dataclass(frozen=True)
+class FileReadBytesResult:
+    """Structured outcome of ``read_regular_file_bytes_with_status``."""
+
+    status: str
+    data: Optional[bytes] = None
+    reason: Optional[str] = None
+    size_bytes: Optional[int] = None
+
+
+@dataclasses.dataclass(frozen=True)
+class FileReadTextResult:
+    """Structured outcome of ``read_regular_file_text_with_status``."""
+
+    status: str
+    text: Optional[str] = None
+    reason: Optional[str] = None
+    size_bytes: Optional[int] = None
+
+
+class UnsafeFilePathError(ValueError):
+    """Raised when a path is a symlink, directory, FIFO, or non-regular file."""
+
+
+def _open_regular_file_fd(
+    path_str: str,
+    *,
+    max_bytes: Optional[int] = None,
+    phase_out: Optional[List[str]] = None,
+) -> Tuple[int, os.stat_result]:
+    """Open ``path_str`` with ``O_RDONLY | O_NOFOLLOW | O_NONBLOCK`` and verify ``S_ISREG``.
+
+    Returns ``(fd, os.fstat(fd))``. Always closes ``fd`` if validation fails.
+    Raises:
+    - ``FileNotFoundError`` for ``ENOENT``.
+    - ``UnsafeFilePathError`` for symlinks, directories, FIFOs, device nodes,
+      or other non-regular files.
+    - ``ValueError`` if ``max_bytes`` is invalid or ``st_size > max_bytes``.
+    - ``OSError`` for permission or other I/O errors.
+    """
+    if max_bytes is not None:
+        if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes < 0:
+            raise ValueError(f"invalid max_bytes ({max_bytes!r}) for {path_str}")
+
+    if phase_out is not None:
+        phase_out[:] = ["stat"]
+    pre_st = os.lstat(path_str)
+    if stat.S_ISLNK(pre_st.st_mode):
+        raise UnsafeFilePathError(f"refusing symlink at {path_str}")
+    if stat.S_ISDIR(pre_st.st_mode):
+        raise UnsafeFilePathError(f"path is a directory, not a regular file: {path_str}")
+    if not stat.S_ISREG(pre_st.st_mode):
+        raise UnsafeFilePathError(f"path is not a regular file: {path_str}")
+
+    flags = os.O_RDONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    if hasattr(os, "O_NONBLOCK"):
+        flags |= os.O_NONBLOCK
+
+    if phase_out is not None:
+        phase_out[:] = ["open"]
+    try:
+        fd = os.open(path_str, flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise UnsafeFilePathError(f"refusing symlink at {path_str}") from exc
+        if exc.errno == errno.EISDIR:
+            raise UnsafeFilePathError(
+                f"path is a directory, not a regular file: {path_str}"
+            ) from exc
+        if exc.errno == errno.ENXIO:
+            raise UnsafeFilePathError(f"path is not a regular file: {path_str}") from exc
+        raise
+
+    if phase_out is not None:
+        phase_out[:] = ["stat"]
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            if stat.S_ISDIR(st.st_mode):
+                raise UnsafeFilePathError(
+                    f"path is a directory, not a regular file: {path_str}"
+                )
+            raise UnsafeFilePathError(f"path is not a regular file: {path_str}")
+        if max_bytes is not None and st.st_size > max_bytes:
+            raise ValueError(
+                f"file exceeds {max_bytes} byte limit ({st.st_size} bytes): {path_str}"
+            )
+    except BaseException:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+
+    return fd, st
+
+
+@contextlib.contextmanager
+def open_regular_file_stream(
+    path: Union[str, os.PathLike[str]],
+    *,
+    max_bytes: Optional[int] = None,
+) -> Iterator[Tuple[BinaryIO, os.stat_result]]:
+    """Yield ``(binary_stream, os.fstat(fd))`` for a validated regular file.
+
+    Opens ``path`` with ``O_RDONLY | O_NOFOLLOW | O_NONBLOCK`` and verifies
+    ``stat.S_ISREG`` and optional ``max_bytes`` on the opened descriptor before
+    yielding the stream.
+    """
+    path_str = os.fspath(path)
+    fd, st = _open_regular_file_fd(path_str, max_bytes=max_bytes)
+    try:
+        stream = os.fdopen(fd, "rb")
+    except BaseException:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+    try:
+        yield stream, st
+    finally:
+        stream.close()
+
+
+def read_regular_file_bytes_with_status(
+    path: Union[str, os.PathLike[str]],
+    *,
+    max_bytes: int = DEFAULT_MAX_JSON_READ_BYTES,
+) -> FileReadBytesResult:
+    """Read a regular file without following leaf symlinks or blocking on special files.
+
+    Enforces ``max_bytes`` via both ``os.fstat(fd).st_size`` and bounded ``os.read``
+    loops (reading at most ``max_bytes + 1`` bytes), distinguishing four structured
+    outcomes: ``FILE_READ_OK``, ``FILE_READ_MISSING`` (``ENOENT``),
+    ``FILE_READ_UNSAFE_PATH`` (symlinks, FIFOs, directories, and device nodes),
+    and ``FILE_READ_ERROR`` (size cap exceeded, permission error, or I/O error).
+    """
+    path_str = os.fspath(path)
+    phase: List[str] = ["stat"]
+    try:
+        fd, _st = _open_regular_file_fd(
+            path_str, max_bytes=max_bytes, phase_out=phase
+        )
+    except FileNotFoundError:
+        return FileReadBytesResult(status=FILE_READ_MISSING, data=None, reason=None)
+    except UnsafeFilePathError as exc:
+        return FileReadBytesResult(
+            status=FILE_READ_UNSAFE_PATH, data=None, reason=str(exc)
+        )
+    except ValueError as exc:
+        return FileReadBytesResult(status=FILE_READ_ERROR, data=None, reason=str(exc))
+    except OSError as exc:
+        return FileReadBytesResult(
+            status=FILE_READ_ERROR,
+            data=None,
+            reason=f"cannot {phase[0]} {path_str}: {exc.strerror or exc}",
+        )
+
+    try:
+        chunks: List[bytes] = []
+        total = 0
+        while True:
+            remaining = max_bytes - total
+            chunk = os.read(fd, min(65536, remaining + 1))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                return FileReadBytesResult(
+                    status=FILE_READ_ERROR,
+                    data=None,
+                    reason=f"file exceeds {max_bytes} byte limit: {path_str}",
+                )
+            chunks.append(chunk)
+        raw = b"".join(chunks)
+        return FileReadBytesResult(
+            status=FILE_READ_OK,
+            data=raw,
+            reason=None,
+            size_bytes=len(raw),
+        )
+    except OSError as exc:
+        return FileReadBytesResult(
+            status=FILE_READ_ERROR,
+            data=None,
+            reason=f"cannot read {path_str}: {exc.strerror or exc}",
+        )
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def read_regular_file_text_with_status(
+    path: Union[str, os.PathLike[str]],
+    *,
+    max_bytes: int = DEFAULT_MAX_JSON_READ_BYTES,
+    encoding: str = "utf-8",
+    errors: str = "strict",
+) -> FileReadTextResult:
+    """Read and strictly decode a bounded regular text file with structured status."""
+    raw_res = read_regular_file_bytes_with_status(path, max_bytes=max_bytes)
+    if raw_res.status != FILE_READ_OK or raw_res.data is None:
+        return FileReadTextResult(
+            status=raw_res.status,
+            text=None,
+            reason=raw_res.reason,
+            size_bytes=raw_res.size_bytes,
+        )
+    path_str = os.fspath(path)
+    try:
+        text = raw_res.data.decode(encoding, errors=errors)
+    except UnicodeDecodeError as exc:
+        return FileReadTextResult(
+            status=FILE_READ_ERROR,
+            text=None,
+            reason=f"invalid {encoding} encoding in {path_str}: {exc}",
+            size_bytes=raw_res.size_bytes,
+        )
+    return FileReadTextResult(
+        status=FILE_READ_OK,
+        text=text,
+        reason=None,
+        size_bytes=raw_res.size_bytes,
+    )
+
+
+def _read_regular_file_bytes_with_status(
+    path: Union[str, os.PathLike[str]],
+    *,
+    max_bytes: int,
+) -> Tuple[Optional[bytes], str, Optional[str]]:
+    """Backward-compatible internal wrapper mapping file read status to ``JSON_LOAD_*``."""
+    res = read_regular_file_bytes_with_status(path, max_bytes=max_bytes)
+    if res.status == FILE_READ_OK:
+        return res.data, JSON_LOAD_OK, None
+    if res.status == FILE_READ_MISSING:
+        return None, JSON_LOAD_MISSING, None
+    return None, JSON_LOAD_ERROR, res.reason
+
+
 def _read_regular_file_bytes(
     path: Union[str, os.PathLike[str]],
     *,
@@ -636,52 +1076,41 @@ def _read_regular_file_bytes(
     Enforces ``max_bytes`` via both ``os.fstat(fd).st_size`` and bounded ``os.read``
     loops, returning ``None`` on refusal or I/O error and always closing ``fd``.
     """
-    if max_bytes < 0:
-        return None
+    raw, _status, _reason = _read_regular_file_bytes_with_status(
+        path, max_bytes=max_bytes
+    )
+    return raw
+
+
+def load_json_with_status(
+    path: Union[str, os.PathLike[str]],
+    *,
+    max_bytes: int = DEFAULT_MAX_JSON_READ_BYTES,
+) -> JsonLoadResult:
+    """Load a JSON object file, distinguishing missing files from invalid/unreadable ones."""
+    raw, status, reason = _read_regular_file_bytes_with_status(
+        path, max_bytes=max_bytes
+    )
+    if status != JSON_LOAD_OK or raw is None:
+        return JsonLoadResult(status=status, data=None, reason=reason)
     path_str = os.fspath(path)
     try:
-        pre_st = os.lstat(path_str)
-    except OSError:
-        return None
-    if stat.S_ISLNK(pre_st.st_mode) or not stat.S_ISREG(pre_st.st_mode):
-        return None
-
-    flags = os.O_RDONLY
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
-    if hasattr(os, "O_NONBLOCK"):
-        flags |= os.O_NONBLOCK
-
-    try:
-        fd = os.open(path_str, flags)
-    except OSError:
-        return None
-
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            return None
-        if st.st_size > max_bytes:
-            return None
-        chunks: List[bytes] = []
-        total = 0
-        while True:
-            remaining = max_bytes - total
-            chunk = os.read(fd, min(65536, remaining + 1))
-            if not chunk:
-                break
-            total += len(chunk)
-            if total > max_bytes:
-                return None
-            chunks.append(chunk)
-        return b"".join(chunks)
-    except OSError:
-        return None
-    finally:
-        try:
-            os.close(fd)
-        except OSError:
-            pass
+        data = json.loads(raw.decode("utf-8", errors="replace"))
+    except ValueError as exc:
+        return JsonLoadResult(
+            status=JSON_LOAD_ERROR,
+            data=None,
+            reason=f"invalid JSON at {path_str}: {exc}",
+        )
+    if not isinstance(data, dict):
+        return JsonLoadResult(
+            status=JSON_LOAD_ERROR,
+            data=None,
+            reason=(
+                f"expected JSON object at {path_str}, got {type(data).__name__}"
+            ),
+        )
+    return JsonLoadResult(status=JSON_LOAD_OK, data=data, reason=None)
 
 
 def load_json_opt(
@@ -1393,6 +1822,16 @@ __all__ = [
     "EVENT_LOG_NON_REGULAR",
     "EVENT_LOG_OK",
     "EVENT_LOG_UNSAFE_SYMLINK",
+    "FILE_READ_ERROR",
+    "FILE_READ_MISSING",
+    "FILE_READ_OK",
+    "FILE_READ_UNSAFE_PATH",
+    "FileReadBytesResult",
+    "FileReadTextResult",
+    "JSON_LOAD_ERROR",
+    "JSON_LOAD_MISSING",
+    "JSON_LOAD_OK",
+    "JsonLoadResult",
     "JsonlAppendResult",
     "LabInstanceLock",
     "LockContentionError",
@@ -1404,6 +1843,7 @@ __all__ = [
     "STANDBY_LOCK_IO_ERROR_PREFIX",
     "STANDBY_LOCK_UNSAFE_SYMLINK",
     "UNVERIFIED_ON_DEVICE_ASSUMPTIONS",
+    "UnsafeFilePathError",
     "acquire_exclusive_lock",
     "append_jsonl",
     "append_regular_bytes",
@@ -1414,11 +1854,17 @@ __all__ = [
     "lab_runtime_dir",
     "lab_runtime_path",
     "load_json_opt",
+    "load_json_with_status",
     "load_jsonl",
     "lock_io_error_from_result",
     "measure_pipeline_rss_mb",
     "measure_self_rss_mb",
+    "open_regular_file_stream",
     "prune_sqlite_tables",
+    "read_bounded_regular_file",
+    "read_regular_file_bytes",
+    "read_regular_file_bytes_with_status",
+    "read_regular_file_text_with_status",
     "release_exclusive_lock",
     "sqlite_db_bytes",
     "utc_iso",
