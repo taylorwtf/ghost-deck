@@ -592,7 +592,7 @@ const SKELETON = `
       <g id="gGuides"></g><g id="gEdit"></g>
     </svg>
     <div id="toast"></div>
-    <div id="sheet" aria-hidden="true"></div>
+    <div id="sheet" role="dialog" aria-modal="true" aria-hidden="true" tabindex="-1"></div>
   </div>
   <aside id="aside">
     <h2 id="trayTitle">Lights</h2>
@@ -3855,14 +3855,77 @@ class MapCore {
     }
     return typeof document === "undefined" || document.activeElement === el;
   }
-  _focusFirstInSheet(s) {
-    if (!s || !s.querySelectorAll) return false;
+  _getSheetFocusables(s) {
+    var out = [];
+    if (!s || !s.querySelectorAll) return out;
     var nodes = s.querySelectorAll(".bar, button, .swatch, .achip, input, select, textarea, [tabindex]");
+    var i;
+    for (i = 0; i < nodes.length; i++) {
+      var node = nodes[i];
+      if (!node) continue;
+      if (node.tagName === "INPUT" && String(node.type || "").toLowerCase() === "hidden") continue;
+      var ti = node.getAttribute ? node.getAttribute("tabindex") : null;
+      if (ti !== null && ti !== "" && parseInt(ti, 10) < 0) continue;
+      if (this._isFocusableControl(node)) out.push(node);
+    }
+    return out;
+  }
+  _focusFirstInSheet(s) {
+    var nodes = this._getSheetFocusables(s);
     var i;
     for (i = 0; i < nodes.length; i++) {
       if (this._focusEl(nodes[i])) return true;
     }
+    if (s && typeof s.focus === "function") {
+      try {
+        s.focus({ preventScroll: true });
+      } catch (err) {
+        try {
+          s.focus();
+        } catch (err2) {
+          return false;
+        }
+      }
+      return typeof document === "undefined" || document.activeElement === s;
+    }
     return false;
+  }
+  _trapSheetTab(ev, s) {
+    if (!s || !s.classList || !s.classList.contains("show")) return false;
+    if (ev && ev.preventDefault) ev.preventDefault();
+    var list = this._getSheetFocusables(s);
+    if (!list.length) {
+      if (typeof s.focus === "function") {
+        try {
+          s.focus({ preventScroll: true });
+        } catch (err) {
+          try {
+            s.focus();
+          } catch (err2) {}
+        }
+      }
+      return true;
+    }
+    var cur = typeof document !== "undefined" ? document.activeElement : null;
+    var idx = -1;
+    var i;
+    for (i = 0; i < list.length; i++) {
+      if (list[i] === cur) {
+        idx = i;
+        break;
+      }
+    }
+    var shift = !!(ev && ev.shiftKey);
+    var nextIdx;
+    if (idx === -1) {
+      nextIdx = shift ? (list.length - 1) : 0;
+    } else if (shift) {
+      nextIdx = idx <= 0 ? (list.length - 1) : (idx - 1);
+    } else {
+      nextIdx = idx >= list.length - 1 ? 0 : (idx + 1);
+    }
+    this._focusEl(list[nextIdx]);
+    return true;
   }
   _recordSheetOpener(s) {
     if (typeof document === "undefined") return;
@@ -3937,7 +4000,7 @@ class MapCore {
     var kPct = this.sheetK ? Math.max(0, Math.min(100, (this.sheetK - 2e3) / 4535 * 100)) : 60;
     var barBHtml = dim ? `<div class="bar" id="barB" tabindex="0"><div class="cap">Brightness</div><div class="fill" style="width:${lit ? b : 0}%"></div><div class="pct">${lit ? b + "%" : "\u2014"}</div></div>` : "";
     var pctBtnsHtml = dim ? `<button data-act="25">25%</button><button data-act="50">50%</button><button data-act="100">100%</button>` : "";
-    s.innerHTML = `<div class="hd"><b>${escHtml(this.nameFor(e))}</b><span>${escHtml(this.roomFor(e) ? this.roomFor(e).name : "unplaced")} \xB7 ${status}</span></div>
+    s.innerHTML = `<div class="hd"><b id="sheetTitle">${escHtml(this.nameFor(e))}</b><span>${escHtml(this.roomFor(e) ? this.roomFor(e).name : "unplaced")} \xB7 ${status}</span></div>
       ${barBHtml}
       ${this.canTemp(e) ? `<div class="bar" id="barK" style="min-height:2.875rem;margin-top:10px" tabindex="0"><div class="cap">Warm \u21C4 Cool</div><div class="fill" style="width:${kPct}%;background:linear-gradient(90deg,#FF9D4A,#E6F0FF)"></div><div class="pct" style="font-size:0.9375rem">${this.sheetK ? this.sheetK + "K" : "\u2014"}</div></div>` : ""}
       ${col ? `<div class="bar hue" id="barH" style="min-height:3.375rem;margin-top:10px" tabindex="0"><div class="bg"></div><div class="cap">Hue</div><div class="thumb" style="left:${(this.sheetH / 3.6).toFixed(2)}%"></div><div class="pct" style="font-size:0.9375rem">${Math.round(this.sheetH)}\xB0</div></div>
@@ -3948,6 +4011,7 @@ class MapCore {
         ${pctBtnsHtml}
         <button data-act="close">Close</button></div>
       ${this.animSectionHtml(e)}`;
+    s.setAttribute("aria-labelledby", "sheetTitle");
     s.setAttribute("aria-hidden", "false");
     s.classList.add("show");
     if (dim) {
@@ -4039,7 +4103,7 @@ class MapCore {
     const avg = lit.length ? Math.round(lit.reduce((a, l) => a + this.brightness(l.e), 0) / lit.length) : 0;
     const s = this.el("#sheet");
     this._recordSheetOpener(s);
-    s.innerHTML = `<div class="hd"><b>${escHtml(r.name)}</b><span>${lit.length}/${ls.length} on</span></div>
+    s.innerHTML = `<div class="hd"><b id="sheetTitle">${escHtml(r.name)}</b><span>${lit.length}/${ls.length} on</span></div>
       <div class="bar" id="barR" tabindex="0"><div class="cap">All lamps to level</div><div class="fill" style="width:${avg}%"></div><div class="pct" id="pR">${avg ? avg + "%" : "\u2014"}</div></div>
       <div class="row">
         <button data-act="on">All on</button><button data-act="off">All off</button>
@@ -4047,6 +4111,7 @@ class MapCore {
         <button data-act="close">Close</button></div>
       <div class="sheet-lamps">
         ${ls.map((l) => escHtml(this.nameFor(l.e))).join(" \xB7 ") || "no lamps placed here yet"}</div>`;
+    s.setAttribute("aria-labelledby", "sheetTitle");
     s.setAttribute("aria-hidden", "false");
     s.classList.add("show");
     this.bindBar(
@@ -4073,7 +4138,7 @@ class MapCore {
         b.removeAttribute("tabindex");
         b.onclick = function() {
           var a = b.dataset.act;
-          if (a === "close") return self.closeSheet();
+          if (a === "close") return self.closeSheet(true);
           var s = self.el("#sheet");
           if (!s || !s.classList.contains("show")) return;
           if (kind === "light") {
@@ -4202,10 +4267,13 @@ class MapCore {
     }
   }
   closeSheet() {
+    var forceRestore = arguments.length > 0 && !!arguments[0];
     var s = this.el ? this.el("#sheet") : null;
     var stage = this.el ? this.el("#stage") : null;
     var active = typeof document !== "undefined" ? document.activeElement : null;
+    var wasOpen = !!(s && s.classList && s.classList.contains("show"));
     var wasInsideSheet = !!(s && active && s.contains && s.contains(active));
+    var shouldRestoreFocus = wasInsideSheet || (!!forceRestore && wasOpen);
     if (s) {
       if (s.classList) s.classList.remove("show");
       if (s.setAttribute) s.setAttribute("aria-hidden", "true");
@@ -4225,8 +4293,8 @@ class MapCore {
     this.sheetRoom = null;
     this.sheetMode = null;
     this._draggingBar = null;
-    if (wasInsideSheet) {
-      if (active && typeof active.blur === "function") active.blur();
+    if (shouldRestoreFocus) {
+      if (wasInsideSheet && active && typeof active.blur === "function") active.blur();
       var target = this._sheetOpener;
       var canFocusTarget = false;
       if (target && target !== s && (!s || !s.contains || !s.contains(target)) && typeof target.focus === "function") {
@@ -4438,10 +4506,15 @@ class MapCore {
       const dlgSettings = this.el ? this.el("#dlgSettings") : null;
       const dlgImport = this.el ? this.el("#dlgImport") : null;
       if ((dlgSettings && dlgSettings.open) || (dlgImport && dlgImport.open)) return;
+      const key = ev && typeof ev.key === "string" ? ev.key : "";
+      var isTab = (key === "Tab" || (ev && ev.keyCode === 9)) && !ev.ctrlKey && !ev.metaKey && !ev.altKey;
+      var sheet = this.el ? this.el("#sheet") : null;
+      if (isTab && sheet && sheet.classList && sheet.classList.contains("show")) {
+        if (this._trapSheetTab(ev, sheet)) return;
+      }
       const target = ev && ev.target ? ev.target : null;
       const active = document.activeElement || null;
       if (isEditable(target) || isEditable(active)) return;
-      const key = ev && typeof ev.key === "string" ? ev.key : "";
       if (!key) return;
       if ((ev.metaKey || ev.ctrlKey) && key.toLowerCase() === "z") {
         if (this.EDIT && !this.kiosk) {
@@ -4452,7 +4525,7 @@ class MapCore {
       }
       if (key === "Escape") {
         if (this.EDIT) this.setEdit(false);
-        else this.closeSheet();
+        else this.closeSheet(true);
       }
       if ((key === "Delete" || key === "Backspace") && this.EDIT && this.selected) {
         this.pushUndo();
