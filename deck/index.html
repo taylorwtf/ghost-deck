@@ -24,6 +24,7 @@
 }
 
 *{box-sizing:border-box;margin:0;padding:0}
+button{background:transparent;border:0;color:inherit;font:inherit;letter-spacing:inherit;text-align:inherit;line-height:inherit;-webkit-appearance:none;appearance:none}
 html,body{width:100%;min-height:100%;background:#000000;overflow-x:hidden;overflow-y:auto}
 body{font-family:-apple-system,'Helvetica Neue',Helvetica,Arial,sans-serif;color:#e8ecf4;font-size:0.875rem;-webkit-font-smoothing:antialiased}
 .mono,#clock,#date,#sub,.rb-item,.nav-num,.row .rt,.row .rf,.row .rs,.row .rd,.row .ro,.row .rc,.alr .at,.alr .ar,.kv .v,#foot,#tmrail,.pstat .n,.pstat .l,.hud-k,.hud-v,.bc-corner,.bb-bay,.bmsg-bar{font-family:'JetBrains Mono','SF Mono',Menlo,Consolas,monospace;font-variant-numeric:tabular-nums}
@@ -365,7 +366,7 @@ a{color:#2dccd3;color:var(--accent-cold);text-decoration:none}
 .op-dot{flex:0 0 auto;width:6px;height:6px;margin-left:8px;border-radius:50%;background:#2dccd3}
 .op-sec-lbl{font-size:0.625rem;font-weight:800;letter-spacing:1.6px;color:#9aa6bd;margin-bottom:8px;font-family:'JetBrains Mono','SF Mono',Menlo,Consolas,monospace}
 #opRoster{display:flex;flex-wrap:wrap;min-width:0;max-width:100%}
-.op-card{display:flex;align-items:center;min-width:0;max-width:100%;box-sizing:border-box;padding:6px 10px;margin:0 8px 8px 0;background:#050810;border:1px solid var(--ui-border-default);border-radius:2px;cursor:pointer;transition:border-color .12s}
+.op-card{display:flex;align-items:center;min-width:0;max-width:100%;box-sizing:border-box;padding:6px 10px;margin:0 8px 8px 0;background:#050810;border:1px solid var(--ui-border-default);border-radius:2px;cursor:pointer;text-align:left;transition:border-color .12s}
 .op-card:hover{border-color:var(--ui-border-hover)}
 .op-card.on{border-color:var(--ui-border-active);background:#0d1a26}
 .op-card img{flex:0 0 auto;width:34px;height:34px;object-fit:cover;border-radius:2px;margin-right:9px;background:#000000;border:1px solid #1e273a}
@@ -379,7 +380,7 @@ a{color:#2dccd3;color:var(--accent-cold);text-decoration:none}
 .btn.op-go:disabled{opacity:.55;cursor:not-allowed;background:#e21b79;border-color:#f57eb6;color:#ffffff}
 #palI{width:100%;margin-bottom:10px}
 #palL{min-width:0;max-width:100%}
-.pr{padding:9px 12px;border-bottom:1px solid #131826;font-size:0.8125rem;line-height:1.4;cursor:pointer;white-space:normal;overflow-wrap:break-word;word-wrap:break-word;word-break:break-word;min-width:0;max-width:100%;box-sizing:border-box}
+.pr{display:block;width:100%;text-align:left;padding:9px 12px;border-bottom:1px solid #131826;font-size:0.8125rem;line-height:1.4;cursor:pointer;white-space:normal;overflow-wrap:break-word;word-wrap:break-word;word-break:break-word;min-width:0;max-width:100%;box-sizing:border-box}
 .pr b,.pr span{min-width:0;max-width:100%}
 .pr:hover{background:#121828}
 .actcell{display:inline-block;width:540px;vertical-align:top;margin:0 18px 14px 0}
@@ -738,9 +739,10 @@ body.sleep #light.alert,body.sleep #bootOpImg,body.sleep #bootz .bootbar i.scan{
 }
 
 /* ==== WCAG 2.2 G195 KEYBOARD FOCUS INDICATORS (CHROME 56 SAFE) ==== */
-button:focus,input:focus,textarea:focus,select:focus,.ui-ctrl:focus,.tb:focus,.btn:focus,.tmbtn:focus,.op-mini:focus,.op-card:focus,.op-chip:focus,#presNow .chip:focus,.tab:focus,#bootz #enterB:focus,.scroll-region:focus,.view:focus,.tbl-scroll:focus,.ovl:focus,#hudScopeC:focus{outline:2px solid var(--ui-border-active);outline-offset:1px}
-.scroll-region:focus,.view:focus,.tbl-scroll:focus,.ovl:focus,#hudScopeC:focus{outline-offset:-2px}
+button:focus,input:focus,textarea:focus,select:focus,.ui-ctrl:focus,.tb:focus,.btn:focus,.tmbtn:focus,.op-mini:focus,.op-card:focus,.op-chip:focus,#presNow .chip:focus,.tab:focus,#bootz #enterB:focus,.scroll-region:focus,.view:focus,.tbl-scroll:focus,.ovl:focus,#hudScopeC:focus,#cb .row:focus,#presGrid .prow:focus{outline:2px solid var(--ui-border-active);outline-offset:1px}
+.scroll-region:focus,.view:focus,.tbl-scroll:focus,.ovl:focus,#hudScopeC:focus,#cb .row:focus,#presGrid .prow:focus{outline-offset:-2px}
 button:focus{outline-offset:2px}
+.tab:focus,.pr:focus{outline-offset:-2px}
 input:focus,textarea:focus,select:focus,.ui-ctrl:focus,.tb:focus,.btn:focus,.tmbtn:focus,.op-mini:focus,.op-card:focus,.op-chip:focus,#presNow .chip:focus{border-color:var(--ui-border-active)}
 
 </style>
@@ -753,7 +755,7 @@ input:focus,textarea:focus,select:focus,.ui-ctrl:focus,.tb:focus,.btn:focus,.tmb
   <div id="word">TAYLOR<span class="wtf">.WTF</span><span class="hw-sep"></span></div>
   <div id="statpill"><div id="light"></div><div id="sub">RF SITUATIONAL DECK &middot; TB-X704V</div></div>
   <div id="ribbon"></div>
-  <div id="tbtns"><span class="tb" id="findBtn">FIND</span><span class="tb" id="opBtn">OP</span><span class="tb on" id="sndBtn">SND</span><span class="tb" id="eyeBtn">EYE</span><span class="tb" id="nightBtn">NIGHT</span><button type="button" class="tb on" id="keysBtn" aria-pressed="true">KEYS</button><button type="button" class="tb" id="tmBtn" aria-expanded="false" aria-controls="tmrail">TM</button></div>
+  <div id="tbtns"><button type="button" class="tb" id="findBtn" aria-expanded="false" aria-controls="pal">FIND</button><button type="button" class="tb" id="opBtn" aria-expanded="false" aria-controls="opDrawer">OP</button><button type="button" class="tb on" id="sndBtn" aria-pressed="true">SND</button><button type="button" class="tb" id="eyeBtn" aria-pressed="false">EYE</button><button type="button" class="tb" id="nightBtn" aria-pressed="false">NIGHT</button><button type="button" class="tb on" id="keysBtn" aria-pressed="true">KEYS</button><button type="button" class="tb" id="tmBtn" aria-expanded="false" aria-controls="tmrail">TM</button></div>
   <div id="clockbox"><div id="clock">--:--:--</div><div id="date">-</div></div>
  </div>
  <div id="tmrail" style="display:none">
@@ -766,19 +768,19 @@ input:focus,textarea:focus,select:focus,.ui-ctrl:focus,.tb:focus,.btn:focus,.tmb
   <button type="button" id="tmClose" class="tmbtn" aria-label="Close Time Machine">CLOSE</button>
  </div>
  <div id="workspace">
-  <div id="tabs">
-   <div class="tab on" data-v="hud"><span class="nav-num">01</span><span class="nav-lbl">HUD</span></div>
-   <div class="tab" data-v="wifi"><span class="nav-num">02</span><span class="nav-lbl">WI-FI</span></div>
-   <div class="tab" data-v="lte"><span class="nav-num">03</span><span class="nav-lbl">LTE</span></div>
-   <div class="tab" data-v="alr"><span class="nav-num">04</span><span class="nav-lbl">ALERTS</span></div>
-   <div class="tab" data-v="fx"><span class="nav-num">05</span><span class="nav-lbl">FX</span></div>
-   <div class="tab" data-v="field"><span class="nav-num">06</span><span class="nav-lbl">FIELD</span></div>
-   <div class="tab" data-v="pres"><span class="nav-num">07</span><span class="nav-lbl">PRES</span></div>
-   <div class="tab" data-v="graph"><span class="nav-num">08</span><span class="nav-lbl">GRAPH</span></div>
-   <div class="tab" data-v="act"><span class="nav-num">09</span><span class="nav-lbl">ACT</span></div>
+  <div id="tabs" role="tablist" aria-label="Deck views">
+   <button type="button" class="tab on" id="tab-hud" role="tab" aria-selected="true" aria-controls="v-hud" tabindex="0" data-v="hud"><span class="nav-num">01</span><span class="nav-lbl">HUD</span></button>
+   <button type="button" class="tab" id="tab-wifi" role="tab" aria-selected="false" aria-controls="v-wifi" tabindex="-1" data-v="wifi"><span class="nav-num">02</span><span class="nav-lbl">WI-FI</span></button>
+   <button type="button" class="tab" id="tab-lte" role="tab" aria-selected="false" aria-controls="v-lte" tabindex="-1" data-v="lte"><span class="nav-num">03</span><span class="nav-lbl">LTE</span></button>
+   <button type="button" class="tab" id="tab-alr" role="tab" aria-selected="false" aria-controls="v-alr" tabindex="-1" data-v="alr"><span class="nav-num">04</span><span class="nav-lbl">ALERTS</span></button>
+   <button type="button" class="tab" id="tab-fx" role="tab" aria-selected="false" aria-controls="v-fx" tabindex="-1" data-v="fx"><span class="nav-num">05</span><span class="nav-lbl">FX</span></button>
+   <button type="button" class="tab" id="tab-field" role="tab" aria-selected="false" aria-controls="v-field" tabindex="-1" data-v="field"><span class="nav-num">06</span><span class="nav-lbl">FIELD</span></button>
+   <button type="button" class="tab" id="tab-pres" role="tab" aria-selected="false" aria-controls="v-pres" tabindex="-1" data-v="pres"><span class="nav-num">07</span><span class="nav-lbl">PRES</span></button>
+   <button type="button" class="tab" id="tab-graph" role="tab" aria-selected="false" aria-controls="v-graph" tabindex="-1" data-v="graph"><span class="nav-num">08</span><span class="nav-lbl">GRAPH</span></button>
+   <button type="button" class="tab" id="tab-act" role="tab" aria-selected="false" aria-controls="v-act" tabindex="-1" data-v="act"><span class="nav-num">09</span><span class="nav-lbl">ACT</span></button>
   </div>
   <div id="main">
-   <div class="view on scroll-region" id="v-hud" tabindex="0" role="region" aria-label="HUD view">
+   <div class="view on scroll-region" id="v-hud" tabindex="0" role="tabpanel" aria-labelledby="tab-hud" aria-label="HUD view">
     <div id="scopeBay">
      <div id="scopeHead">
       <span class="sc-title">LIVE RF SPECTRUM &amp; EMITTER SCOPE</span>
@@ -818,7 +820,7 @@ input:focus,textarea:focus,select:focus,.ui-ctrl:focus,.tb:focus,.btn:focus,.tmb
       </div>
      </div>
      <div id="opDock">
-      <div class="pan-hd"><span id="opTitle">OP &middot; RECON01</span><span class="op-hd-btns"><span class="op-mini" id="opCycleBtn">SWAP</span><span class="op-mini hot" id="opGenBtn">GROK</span></span></div>
+      <div class="pan-hd"><span id="opTitle">OP &middot; RECON01</span><span class="op-hd-btns"><button type="button" class="op-mini" id="opCycleBtn">SWAP</button><button type="button" class="op-mini hot" id="opGenBtn" aria-expanded="false" aria-controls="opDrawer">GROK</button></span></div>
       <div id="opStage"><canvas id="opCanvas" width="276" height="316"></canvas></div>
       <div id="opBio" class="scroll-region" tabindex="0" role="region" aria-label="Operator telemetry">
        <div class="op-row"><span class="op-k">STATUS</span><span class="op-v live" id="opState">TRACKING</span></div>
@@ -837,12 +839,12 @@ input:focus,textarea:focus,select:focus,.ui-ctrl:focus,.tb:focus,.btn:focus,.tmb
       <div id="alrMod">
        <div class="pan-hd"><span>ANOMALY STREAM</span><span class="r">watchdog rules &middot; newest first</span></div>
        <div id="alrBox" class="scroll-region" tabindex="0" role="group" aria-label="Anomaly stream"></div>
-       <div id="alrFoot"><span>WATCHDOG TELEMETRY</span><span id="alrCount">0 EVENTS</span><span class="alr-act" id="alrExport">EXPORT LEDGER</span></div>
+       <div id="alrFoot"><span>WATCHDOG TELEMETRY</span><span id="alrCount">0 EVENTS</span><button type="button" class="alr-act" id="alrExport">EXPORT LEDGER</button></div>
       </div>
      </div>
     </div>
    </div>
-   <div class="view scroll-region" id="v-wifi" tabindex="0" role="region" aria-label="Wi-Fi view">
+   <div class="view scroll-region" id="v-wifi" tabindex="0" role="tabpanel" aria-labelledby="tab-wifi" aria-label="Wi-Fi view">
     <div id="heatBay">
      <div class="h2">AIRSPACE OCCUPANCY HEATMAP <span class="r" id="heatMeta">6H · 5-MIN BUCKETS</span></div>
      <canvas id="heatC" width="1818" height="240"></canvas>
@@ -865,7 +867,7 @@ input:focus,textarea:focus,select:focus,.ui-ctrl:focus,.tb:focus,.btn:focus,.tmb
      <div id="wifiRows"></div>
     </div></div>
    </div>
-   <div class="view scroll-region" id="v-lte" tabindex="0" role="region" aria-label="LTE view">
+   <div class="view scroll-region" id="v-lte" tabindex="0" role="tabpanel" aria-labelledby="tab-lte" aria-label="LTE view">
     <div class="grid2">
      <div class="card">
       <div class="h2">DECODED CELLS <span class="r">diag-sourced, persists across churn</span></div>
@@ -886,7 +888,7 @@ input:focus,textarea:focus,select:focus,.ui-ctrl:focus,.tb:focus,.btn:focus,.tmb
       <div id="lteTruthKv" class="kv" style="margin-top:10px"></div>
       </div>
    </div>
-   <div class="view scroll-region" id="v-alr" tabindex="0" role="region" aria-label="Alerts view">
+   <div class="view scroll-region" id="v-alr" tabindex="0" role="tabpanel" aria-labelledby="tab-alr" aria-label="Alerts view">
     <div class="grid2">
      <div class="card">
       <div class="h2">RULES ARMED <span class="r">watchdog engine</span></div>
@@ -900,7 +902,7 @@ input:focus,textarea:focus,select:focus,.ui-ctrl:focus,.tb:focus,.btn:focus,.tmb
      </div>
     </div>
    </div>
-   <div class="view scroll-region" id="v-fx" tabindex="0" role="region" aria-label="Forensics view">
+   <div class="view scroll-region" id="v-fx" tabindex="0" role="tabpanel" aria-labelledby="tab-fx" aria-label="Forensics view">
     <div class="card" style="margin-bottom:14px">
      <div class="h2">BAND WATERFALL <span class="r">one row per BSS sorted by freq &middot; RSSI tier by height, pattern &amp; color &middot; last 60 min</span></div>
      <div class="fx-key" id="wfLegend"></div>
@@ -914,7 +916,7 @@ input:focus,textarea:focus,select:focus,.ui-ctrl:focus,.tb:focus,.btn:focus,.tmb
     <div class="card" style="margin-bottom:14px">
      <div class="h2">CAPTURE EVIDENCE <span class="r">SHA256 manifest per completed ring file + nightly CSV export bundles</span></div>
      <div class="legend" style="margin-bottom:10px" id="fxLegend"></div>
-     <div class="btn" id="btnExport">EXPORT NOW (CSV + HASH MANIFEST)</div>
+     <button type="button" class="btn" id="btnExport">EXPORT NOW (CSV + HASH MANIFEST)</button>
     </div>
     <div class="card">
      <div class="h2">EXPORT BUNDLES <span class="r">click a table to download its CSV</span></div>
@@ -925,17 +927,17 @@ input:focus,textarea:focus,select:focus,.ui-ctrl:focus,.tb:focus,.btn:focus,.tmb
      <div id="vaultRows" class="kv scroll-region" tabindex="0" role="group" aria-label="Provenance vault" style="max-height:260px;overflow-y:auto"></div>
     </div>
    </div>
-   <div class="view" id="v-field">
+   <div class="view" id="v-field" role="tabpanel" aria-labelledby="tab-field" aria-label="Field view">
     <div id="fpBay2" class="h2" style="margin-bottom:8px">FIELD PROVENANCE <span class="r" id="fpProvMeta">gnss honesty + evidence counts</span></div>
     <div id="fpProv" class="kv" style="margin-bottom:10px"></div>
     <div id="fbar">
-     <span class="tb on" data-l="wifi">WI-FI</span><span class="tb on" data-l="lte">LTE</span><span class="tb on" data-l="evt">EVENTS</span><span class="tb on" data-l="watch">WATCH</span>
+     <button type="button" class="tb on" data-l="wifi" aria-pressed="true">WI-FI</button><button type="button" class="tb on" data-l="lte" aria-pressed="true">LTE</button><button type="button" class="tb on" data-l="evt" aria-pressed="true">EVENTS</button><button type="button" class="tb on" data-l="watch" aria-pressed="true">WATCH</button>
      <span class="legend" style="margin-left:16px">X = FREQUENCY (LOG) &middot; Y = TIME (NOW AT TOP, 24H DOWN) &middot; TAP A STREAK FOR CONTACT</span>
      <span id="fstat" class="legend" style="margin-left:auto">FIELD: LOADING</span>
     </div>
     <div id="fieldWrap"><canvas id="field" width="1864" height="1010"></canvas></div>
    </div>
-   <div class="view scroll-region" id="v-pres" tabindex="0" role="region" aria-label="Presence view">
+   <div class="view scroll-region" id="v-pres" tabindex="0" role="tabpanel" aria-labelledby="tab-pres" aria-label="Presence view">
     <div class="h2">PRESENCE <span class="r" id="presCount"></span></div>
     <div id="presNow"></div>
     <div class="fx-key" id="presLegend"></div>
@@ -943,7 +945,7 @@ input:focus,textarea:focus,select:focus,.ui-ctrl:focus,.tb:focus,.btn:focus,.tmb
     <div class="h2" style="margin-top:14px">PRESENCE LEDGER <span class="r" id="presLedgerMeta">who · when · how long · labeled</span></div>
     <div id="presLedger" class="kv scroll-region" tabindex="0" role="group" aria-label="Presence ledger" style="max-height:260px;overflow-y:auto"></div>
    </div>
-   <div class="view scroll-region" id="v-graph" tabindex="0" role="region" aria-label="Graph view">
+   <div class="view scroll-region" id="v-graph" tabindex="0" role="tabpanel" aria-labelledby="tab-graph" aria-label="Graph view">
     <div class="h2">RELATIONSHIP GRAPH <span class="r">co-presence network &middot; edge = same 5-min bucket &middot; click node for contact</span></div>
     <canvas id="graphC" width="1816" height="940"></canvas>
     <div class="h2" style="margin-top:14px">SIGNAL LAB <span class="r" id="sigMeta">pick a contact · full RSSI history</span></div>
@@ -951,9 +953,9 @@ input:focus,textarea:focus,select:focus,.ui-ctrl:focus,.tb:focus,.btn:focus,.tmb
     <select id="sigSel" class="ui-ctrl ui-select"></select>
     <canvas id="sigC" width="1816" height="260"></canvas>
    </div>
-   <div class="view scroll-region" id="v-act" tabindex="0" role="region" aria-label="Deck controls view">
+   <div class="view scroll-region" id="v-act" tabindex="0" role="tabpanel" aria-labelledby="tab-act" aria-label="Deck controls view">
     <div class="h2">DECK CONTROLS <span class="r">every action returns a result toast; nothing is synthetic</span></div>
-    <div id="sceneRow"><span class="dim" style="margin-right:10px;font-size:0.6875rem;letter-spacing:1.2px">SCENE</span><span class="btn sm" data-s="patrol">PATROL</span><span class="btn sm" data-s="hunt">HUNT</span><span class="btn sm" data-s="sleep">SLEEP</span><span class="dim" id="sceneLbl"></span></div>
+    <div id="sceneRow"><span class="dim" style="margin-right:10px;font-size:0.6875rem;letter-spacing:1.2px">SCENE</span><button type="button" class="btn sm" data-s="patrol" aria-pressed="true">PATROL</button><button type="button" class="btn sm" data-s="hunt" aria-pressed="false">HUNT</button><button type="button" class="btn sm" data-s="sleep" aria-pressed="false">SLEEP</button><span class="dim" id="sceneLbl"></span></div>
     <div id="actGrid"></div>
     <div class="h2" style="margin-top:16px">COMMAND RECEIPTS <span class="r" id="actLogMeta">every action logged with outcome</span></div>
     <div id="actLog" class="kv scroll-region" tabindex="0" role="group" aria-label="Command receipts" style="max-height:240px;overflow-y:auto"></div>
@@ -961,34 +963,34 @@ input:focus,textarea:focus,select:focus,.ui-ctrl:focus,.tb:focus,.btn:focus,.tmb
   </div>
  </div>
  <div id="rep" class="ovl narrow scroll-region" tabindex="0" role="region" aria-label="Shift report">
-  <div class="ovh"><span>SHIFT REPORT</span><span class="x" id="repX">CLOSE</span></div>
+  <div class="ovh"><span>SHIFT REPORT</span><button type="button" class="x" id="repX" aria-label="Close shift report">CLOSE</button></div>
   <pre id="repB" class="scroll-region" tabindex="0" role="group" aria-label="Shift report text" style="white-space:pre-wrap;font-size:0.75rem;line-height:1.6;color:#c8cdd8;margin:0"></pre>
-  <span class="btn sm" id="repCopy" style="margin-top:12px">COPY</span>
+  <button type="button" class="btn sm" id="repCopy" style="margin-top:12px">COPY</button>
  </div>
  <div id="toast" role="status" aria-live="polite" aria-atomic="true"></div>
  <div id="drawer" class="ovl scroll-region" tabindex="0" role="region" aria-label="Contact details">
-  <div class="ovh"><span id="dwT">CONTACT</span><span class="x" id="dwX">CLOSE</span></div>
+  <div class="ovh"><span id="dwT">CONTACT</span><button type="button" class="x" id="dwX" aria-label="Close contact details">CLOSE</button></div>
   <div id="dwB"></div>
   <canvas id="dwC" width="860" height="160"></canvas>
-  <div class="dwrow fld-row"><div class="fld"><label class="fld-lbl" for="dwN">Operator note</label><input id="dwN" maxlength="200" placeholder="OPERATOR NOTE"/></div><span class="btn sm" id="dwNB">SAVE NOTE</span><span class="btn sm" id="dwS">WATCH</span></div>
+  <div class="dwrow fld-row"><div class="fld"><label class="fld-lbl" for="dwN">Operator note</label><input id="dwN" maxlength="200" placeholder="OPERATOR NOTE"/></div><button type="button" class="btn sm" id="dwNB">SAVE NOTE</button><button type="button" class="btn sm" id="dwS" aria-pressed="false">WATCH</button></div>
   <div id="dwNErr" class="field-err" role="alert"></div>
  </div>
  <div id="pal" class="ovl narrow scroll-region" tabindex="0" role="region" aria-label="Contact search">
-  <div class="ovh"><span>CONTACT SEARCH</span><span class="x" id="palX">CLOSE</span></div>
+  <div class="ovh"><span>CONTACT SEARCH</span><button type="button" class="x" id="palX" aria-label="Close contact search">CLOSE</button></div>
   <label class="sr-only" for="palI">Filter contacts</label>
   <input id="palI" placeholder="TYPE TO FILTER CONTACTS"/>
   <div id="palL"></div>
  </div>
  <div id="opDrawer" class="ovl narrow scroll-region" tabindex="0" role="region" aria-label="Operator studio">
-  <div class="ovh"><span>OPERATOR STUDIO &middot; GROK PIPELINE</span><span class="x" id="opDrwX">CLOSE</span></div>
+  <div class="ovh"><span>OPERATOR STUDIO &middot; GROK PIPELINE</span><button type="button" class="x" id="opDrwX" aria-label="Close operator studio">CLOSE</button></div>
   <div class="op-sec-lbl">SAVED OPERATORS (HOT-SWAP)</div>
   <div id="opRoster"></div>
   <div class="op-sec-lbl" style="margin-top:14px">SYNTHESIZE NEW OPERATOR (XAI GROK)</div>
   <div id="opPresets">
-   <span class="op-chip" data-p="cybernetic netrunner woman with glowing cyan visor, dark indigo hair, tactical glossy black collar, holding holographic RF slate">NETRUNNER</span>
-   <span class="op-chip" data-p="tactical anime mecha pilot woman, silver-cyan hair, sleek black plugsuit with magenta telemetry lines, focused gaze">MECHA PILOT</span>
-   <span class="op-chip" data-p="neon cyberpunk ronin analyst woman, jet-black bob cut with teal highlights, armored high-collar jacket, glowing cyan eyes">NEON RONIN</span>
-   <span class="op-chip" data-p="orbital SIGINT specialist anime woman, white-violet hair, matte black headset with cyan indicator LED, calm expression">ORBITAL SIGINT</span>
+   <button type="button" class="op-chip" data-p="cybernetic netrunner woman with glowing cyan visor, dark indigo hair, tactical glossy black collar, holding holographic RF slate">NETRUNNER</button>
+   <button type="button" class="op-chip" data-p="tactical anime mecha pilot woman, silver-cyan hair, sleek black plugsuit with magenta telemetry lines, focused gaze">MECHA PILOT</button>
+   <button type="button" class="op-chip" data-p="neon cyberpunk ronin analyst woman, jet-black bob cut with teal highlights, armored high-collar jacket, glowing cyan eyes">NEON RONIN</button>
+   <button type="button" class="op-chip" data-p="orbital SIGINT specialist anime woman, white-violet hair, matte black headset with cyan indicator LED, calm expression">ORBITAL SIGINT</button>
   </div>
   <div class="fld" style="margin-top:8px">
    <label class="fld-lbl" for="opPrompt">Operator prompt</label>
@@ -1032,7 +1034,7 @@ input:focus,textarea:focus,select:focus,.ui-ctrl:focus,.tb:focus,.btn:focus,.tmb
     </div>
     <h1 class="brand-title" id="brandTitle"><span class="bglyph">T</span><span class="bglyph">A</span><span class="bglyph">Y</span><span class="bglyph">L</span><span class="bglyph">O</span><span class="bglyph">R</span><span class="bglyph wtf">.</span><span class="bglyph wtf">W</span><span class="bglyph wtf">T</span><span class="bglyph wtf">F</span></h1>
     <div class="brand-sub">PASSIVE RF INTERCEPT &middot; REAL-TIME SPECTRUM ANALYZER</div>
-    <div id="enterB">ENTER DECK</div>
+    <button type="button" id="enterB">ENTER DECK</button>
     <div class="enter-hint">PRESS <span class="kcap">RETURN</span> TO ENGAGE</div>
    </div>
 
@@ -1944,7 +1946,7 @@ function updateSparkNode(row,skey){
 }
 function isValidSig(sig){return typeof sig==="number"&&isFinite(sig)&&sig!==0&&sig>-200;}
 function createCbRow(){
- var el=document.createElement("div");el.className="row";
+ var el=document.createElement("div");el.className="row";el.setAttribute("tabindex","0");el.setAttribute("role","button");
  var rt=document.createElement("div");rt.className="rt";var rtTxt=document.createTextNode("");rt.appendChild(rtTxt);
  var ri=document.createElement("div");ri.className="ri";
  var wk=document.createElement("span");wk.className="wk";wk.appendChild(document.createTextNode("\u2605"));wk.style.display="none";
@@ -2091,8 +2093,8 @@ function createAlrRow(aid){
  var stEl=document.createElement("span");stEl.className="alr-state";stEl.style.display="none";var stNode=document.createTextNode("");stEl.appendChild(stNode);
  ar.appendChild(ruleTxt);ar.appendChild(stEl);
  var dim=document.createElement("div");dim.className="dim";var dimNode=document.createTextNode("");dim.appendChild(dimNode);
- var ackBtn=document.createElement("span");ackBtn.className="alr-act";ackBtn.setAttribute("data-id",aid);ackBtn.setAttribute("data-st","ACK");ackBtn.appendChild(document.createTextNode("ACK"));
- var disBtn=document.createElement("span");disBtn.className="alr-act";disBtn.setAttribute("data-id",aid);disBtn.setAttribute("data-st","DIS");disBtn.appendChild(document.createTextNode("DIS"));
+ var ackBtn=document.createElement("button");ackBtn.type="button";ackBtn.setAttribute("type","button");ackBtn.className="alr-act";ackBtn.setAttribute("data-id",aid);ackBtn.setAttribute("data-st","ACK");ackBtn.appendChild(document.createTextNode("ACK"));
+ var disBtn=document.createElement("button");disBtn.type="button";disBtn.setAttribute("type","button");disBtn.className="alr-act";disBtn.setAttribute("data-id",aid);disBtn.setAttribute("data-st","DIS");disBtn.appendChild(document.createTextNode("DIS"));
  el.appendChild(at);el.appendChild(ar);el.appendChild(dim);el.appendChild(ackBtn);el.appendChild(disBtn);
  return {
   el:el,atNode:atNode,ruleTxt:ruleTxt,stEl:stEl,stNode:stNode,dimNode:dimNode,ackBtn:ackBtn,disBtn:disBtn,
@@ -2992,7 +2994,7 @@ function toast(t){var el=$("toast");el.textContent=t;el.style.display="block";
 function renderActs(){if($("actGrid").childNodes.length)return;
  var h="";for(var i=0;i<ACTS.length;i++){
   var cls=(ACTS[i][0]==="baseline")?"btn warn":"btn";
-  h+='<div class="actcell"><span class="'+cls+'" data-a="'+ACTS[i][0]+'" data-label="'+ACTS[i][1]+'">'+ACTS[i][1]+'</span>'+
+  h+='<div class="actcell"><button type="button" class="'+cls+'" data-a="'+ACTS[i][0]+'" data-label="'+ACTS[i][1]+'">'+ACTS[i][1]+'</button>'+
    '<div class="legend">'+ACTS[i][2]+'</div></div>';}
  $("actGrid").innerHTML=h;
  var g=$("actGrid");
@@ -3033,7 +3035,7 @@ function refreshStaleEndpoints(v){
  }
 }
 function setView(v){VIEW=v;var i,tabs=document.querySelectorAll(".tab"),tabsBar=$("tabs"),activeTab=null;
- for(i=0;i<tabs.length;i++){var isOn=(tabs[i].getAttribute("data-v")===v);tabs[i].className="tab"+(isOn?" on":"");if(isOn)activeTab=tabs[i];}
+ for(i=0;i<tabs.length;i++){var isOn=(tabs[i].getAttribute("data-v")===v);tabs[i].className="tab"+(isOn?" on":"");if(typeof tabs[i].setAttribute==="function"){tabs[i].setAttribute("aria-selected",isOn?"true":"false");tabs[i].setAttribute("tabindex",isOn?"0":"-1");}if(isOn)activeTab=tabs[i];}
  if(tabsBar&&activeTab&&tabsBar.scrollWidth>tabsBar.clientWidth){
   var tl=activeTab.offsetLeft,tr=tl+activeTab.offsetWidth;
   if(tl<tabsBar.scrollLeft)tabsBar.scrollLeft=Math.max(0,tl-8);
@@ -3133,6 +3135,32 @@ setInterval(function(){if(!document.hidden&&(VIEW==="hud"||VIEW==="lte"))fetchHi
 var tabsEl=document.querySelectorAll(".tab");
 for(var ti=0;ti<tabsEl.length;ti++){
  (function(el){el.onclick=function(){setView(el.getAttribute("data-v"));};})(tabsEl[ti]);}
+var tabsBarEl=$("tabs");
+if(tabsBarEl&&typeof tabsBarEl.addEventListener==="function"){
+ tabsBarEl.addEventListener("keydown",function(ev){
+  var key=ev.key;
+  if(key!=="ArrowUp"&&key!=="ArrowDown"&&key!=="ArrowLeft"&&key!=="ArrowRight"&&key!=="Home"&&key!=="End")return;
+  var tabs=tabsBarEl.querySelectorAll(".tab");
+  if(!tabs||!tabs.length)return;
+  var idx=-1,i;
+  for(i=0;i<tabs.length;i++){
+   if(tabs[i]===ev.target||tabs[i]===document.activeElement||(typeof tabs[i].contains==="function"&&tabs[i].contains(ev.target))){idx=i;break;}
+  }
+  if(idx<0)return;
+  ev.preventDefault();
+  var next=idx;
+  if(key==="ArrowDown"||key==="ArrowRight")next=(idx+1)%tabs.length;
+  else if(key==="ArrowUp"||key==="ArrowLeft")next=(idx-1+tabs.length)%tabs.length;
+  else if(key==="Home")next=0;
+  else if(key==="End")next=tabs.length-1;
+  var nextTab=tabs[next];
+  if(nextTab){
+   var nextView=nextTab.getAttribute("data-v");
+   if(nextView)setView(nextView);
+   if(typeof nextTab.focus==="function")nextTab.focus();
+  }
+ });
+}
 function getViewOrder(){
  var tabs=document.querySelectorAll("#tabs .tab"),out=[],i,v;
  for(i=0;i<tabs.length;i++){
@@ -3181,11 +3209,11 @@ function saveKeysEnabled(on){
 var KEYS_ENABLED=loadKeysEnabled();
 document.addEventListener("keydown",function(ev){
  var map={"[":function(){tmSet(Math.min(1440,(TM.on?tmMinAgo():0)+5));},"]":function(){tmSet(Math.max(0,(TM.on?tmMinAgo():0)-5));},"l":tmLive};
- if(ev.key==="Escape"){closeDrawer();$("pal").style.display="none";var opd=$("opDrawer");if(opd)opd.style.display="none";if(typeof tmIsOpen==="function"&&tmIsOpen()&&typeof tmClose==="function")tmClose(true);if(typeof HUD_PINNED_LOCK!=="undefined"&&HUD_PINNED_LOCK!==null){HUD_PINNED_LOCK=null;if(typeof HUD_OVERFLOW_CURSOR!=="undefined")HUD_OVERFLOW_CURSOR=-1;if(typeof clearHudHover==="function")clearHudHover(false);if(typeof scheduleHudScope==="function")scheduleHudScope();if(typeof window!=="undefined"&&typeof window._opSchedule==="function")window._opSchedule();}return;}
+ if(ev.key==="Escape"){closeDrawer();if(typeof closePal==="function")closePal(true);else if($("pal"))$("pal").style.display="none";if(typeof window._closeOpDrawer==="function")window._closeOpDrawer(true);else{var opd=$("opDrawer");if(opd)opd.style.display="none";}if(typeof closeReport==="function")closeReport(true);else if($("rep"))$("rep").style.display="none";if(typeof tmIsOpen==="function"&&tmIsOpen()&&typeof tmClose==="function")tmClose(true);if(typeof HUD_PINNED_LOCK!=="undefined"&&HUD_PINNED_LOCK!==null){HUD_PINNED_LOCK=null;if(typeof HUD_OVERFLOW_CURSOR!=="undefined")HUD_OVERFLOW_CURSOR=-1;if(typeof clearHudHover==="function")clearHudHover(false);if(typeof scheduleHudScope==="function")scheduleHudScope();if(typeof window!=="undefined"&&typeof window._opSchedule==="function")window._opSchedule();}return;}
  if($("pal").style.display==="block"||isEditableTarget(document.activeElement)||isEditableTarget(ev.target))return;
  if(ev.ctrlKey||ev.metaKey)return;
  if(!KEYS_ENABLED&&!ev.altKey)return;
- if(ev.key==="/"){ev.preventDefault();$("pal").style.display="block";$("palI").value="";palList("");$("palI").focus();return;}
+ if(ev.key==="/"){ev.preventDefault();if(typeof openPal==="function")openPal(document.activeElement);else{$("pal").style.display="block";$("palI").value="";palList("");$("palI").focus();}return;}
  if(/^[1-9]$/.test(ev.key)){
   var order=getViewOrder(),idx=Number(ev.key)-1;
   if(idx>=0&&idx<order.length){
@@ -3556,7 +3584,7 @@ function drawVault(){
      '<span class="ledger-cell ledger-size">'+Math.round(d.size/1024)+'KB</span>'+
      '<span class="ledger-cell ledger-sha">'+d.sha.slice(0,12)+'…</span>'+
      '<span class="ledger-act">'+
-      '<span class="alr-act" data-vname="'+esc(d.name)+'" data-vsha="'+d.sha+'">VERIFY</span>'+
+      '<button type="button" class="alr-act" data-vname="'+esc(d.name)+'" data-vsha="'+d.sha+'">VERIFY</button>'+
       '<span class="alr-state" id="vv_'+i+'"'+stStyle+'>'+stTxt+'</span>'+
      '</span>'+
     '</div></div>';}
@@ -4789,7 +4817,7 @@ function openDrawer(skey,opts){if(!skey)return;
    clearFieldError(dwN,dwNErr);
    DW_NOTE_DIRTY=false;
   }
-  $("dwS").textContent=d.watch?"UNWATCH":"WATCH *";DW.watch=d.watch;
+  var dwsEl=$("dwS");if(dwsEl){dwsEl.textContent=d.watch?"UNWATCH":"WATCH *";if(typeof dwsEl.setAttribute==="function")dwsEl.setAttribute("aria-pressed",d.watch?"true":"false");}DW.watch=d.watch;
   var dwEl=$("drawer");
   dwEl.style.display="block";
   if(!isRefresh){
@@ -4922,7 +4950,7 @@ $("dwS").onclick=function(){if(!DW)return;
   if(res.ok&&res.data&&res.data.ok){
    if(DW&&DW.key===targetKey){
     DW.watch=nextWatch;
-    $("dwS").textContent=nextWatch?"UNWATCH":"WATCH *";
+    var dwsUp=$("dwS");if(dwsUp){dwsUp.textContent=nextWatch?"UNWATCH":"WATCH *";if(typeof dwsUp.setAttribute==="function")dwsUp.setAttribute("aria-pressed",nextWatch?"true":"false");}
     clearFieldError(inp,errEl);
    }
    if(typeof F==="object"&&F&&Array.isArray(F.watch)){
@@ -4976,22 +5004,42 @@ function palList(q){var cons=normContacts(),out=[],i;
  for(i=0;i<cons.length&&out.length<10;i++){var c=cons[i];
   var s=(c.id+" "+(c.id2||"")+" "+c.freq).toLowerCase();
   if(!q||s.indexOf(q)!==-1)
-   out.push('<div class="pr" data-k="'+(c.skey||"")+'"><b>'+esc(c.id)+'</b> <span class="dim">'+esc(c.id2||"")+'</span> <span class="dim">'+esc(c.freq)+'</span></div>');}
+   out.push('<button type="button" class="pr" data-k="'+(c.skey||"")+'"><b>'+esc(c.id)+'</b> <span class="dim">'+esc(c.id2||"")+'</span> <span class="dim">'+esc(c.freq)+'</span></button>');}
  var nc=out.length;
  for(i=0;i<PCMD.length;i++){if(!q||PCMD[i][0].toLowerCase().indexOf(q)!==-1)
-   out.push('<div class="pr" data-c="'+PCMD[i][1]+'"><b>'+PCMD[i][0]+'</b></div>');}
+   out.push('<button type="button" class="pr" data-c="'+PCMD[i][1]+'"><b>'+PCMD[i][0]+'</b></button>');}
  $("palL").innerHTML=out.join("")||"";}
+var PAL_RETURN_FOCUS=null;
+function openPal(trigger){
+ var palEl=$("pal"),fb=$("findBtn"),bodyEl=(typeof document!=="undefined")?document.body:null;
+ var cand=trigger||((typeof document!=="undefined")?document.activeElement:null)||fb;
+ if(cand&&cand!==bodyEl&&cand!==palEl&&(!palEl||typeof palEl.contains!=="function"||!palEl.contains(cand))){PAL_RETURN_FOCUS=cand;}
+ else if(fb){PAL_RETURN_FOCUS=fb;}
+ if(palEl)palEl.style.display="block";
+ if(fb&&typeof fb.setAttribute==="function")fb.setAttribute("aria-expanded","true");
+ if($("palI"))$("palI").value="";
+ palList("");
+ if($("palI")&&typeof $("palI").focus==="function"){try{$("palI").focus();}catch(e){}}
+}
+function closePal(restoreFocus){
+ var palEl=$("pal"),fb=$("findBtn"),wasOpen=!!(palEl&&palEl.style&&palEl.style.display==="block");
+ if(palEl)palEl.style.display="none";
+ if(fb&&typeof fb.setAttribute==="function")fb.setAttribute("aria-expanded","false");
+ var rf=PAL_RETURN_FOCUS||fb;PAL_RETURN_FOCUS=null;
+ if(wasOpen&&restoreFocus!==false&&rf&&typeof rf.focus==="function"){try{rf.focus();}catch(e){}}
+}
 $("palL").onclick=function(ev){var t=ev.target;
  while(t&&t!==$("palL")&&!t.getAttribute("data-k")&&!t.getAttribute("data-c"))t=t.parentNode;
- if(t&&t.getAttribute("data-k")){$("pal").style.display="none";openDrawer(t.getAttribute("data-k"));}
- else if(t&&t.getAttribute("data-c")){$("pal").style.display="none";runCmd(t.getAttribute("data-c"));}};
-$("findBtn").onclick=function(){$("pal").style.display="block";$("palI").value="";palList("");};
-$("palX").onclick=function(){$("pal").style.display="none";};
-$("palI").onkeyup=function(ev){palList(this.value);
- if(ev.key==="Enter"){var f=$("palL").querySelector(".pr");if(f)f.click();}};
-$("sndBtn").onclick=function(){SND=!SND;this.textContent=SND?"SND":"MUTE";this.className="tb"+(SND?" on":"");if(SND)sfx("detent");};
-$("eyeBtn").onclick=function(){EYE=!EYE;this.textContent=EYE?"EYE ON":"EYE";this.className="tb"+(EYE?" on":"");sfx("detent");};
-$("nightBtn").onclick=function(){NIGHT=!NIGHT;document.body.classList.toggle("night",NIGHT);this.className="tb"+(NIGHT?" on":"");sfx("detent");};
+ if(t&&t.getAttribute("data-k")){closePal(false);openDrawer(t.getAttribute("data-k"));}
+ else if(t&&t.getAttribute("data-c")){closePal(false);runCmd(t.getAttribute("data-c"));}};
+$("findBtn").onclick=function(){openPal(this);};
+$("palX").onclick=function(){closePal(true);};
+$("palI").oninput=function(){palList(this.value);};
+$("palI").onkeydown=function(ev){
+ if(ev.key==="Enter"){ev.preventDefault();palList(this.value);var f=$("palL").querySelector(".pr");if(f)f.click();}};
+$("sndBtn").onclick=function(){SND=!SND;this.textContent=SND?"SND":"MUTE";this.className="tb"+(SND?" on":"");if(typeof this.setAttribute==="function")this.setAttribute("aria-pressed",SND?"true":"false");if(SND)sfx("detent");};
+$("eyeBtn").onclick=function(){EYE=!EYE;this.textContent=EYE?"EYE ON":"EYE";this.className="tb"+(EYE?" on":"");if(typeof this.setAttribute==="function")this.setAttribute("aria-pressed",EYE?"true":"false");sfx("detent");};
+$("nightBtn").onclick=function(){NIGHT=!NIGHT;document.body.classList.toggle("night",NIGHT);this.className="tb"+(NIGHT?" on":"");if(typeof this.setAttribute==="function")this.setAttribute("aria-pressed",NIGHT?"true":"false");sfx("detent");};
 function syncKeysBtn(){
  var kb=$("keysBtn");if(!kb)return;
  kb.textContent=KEYS_ENABLED?"KEYS":"KEYS OFF";
@@ -5149,6 +5197,17 @@ var cbEl=$("cb");
 cbEl.onclick=function(ev){var t=ev.target;
  while(t&&t!==cbEl&&!t.getAttribute("data-k"))t=t.parentNode;
  if(t&&t.getAttribute("data-k"))openDrawer(t.getAttribute("data-k"));};
+if(typeof cbEl.addEventListener==="function"){
+ cbEl.addEventListener("keydown",function(ev){
+  if(ev.key!=="Enter"&&ev.key!==" "&&ev.key!=="Spacebar")return;
+  var t=ev.target;
+  while(t&&t!==cbEl&&!(t.getAttribute&&t.getAttribute("data-k")))t=t.parentNode;
+  if(t&&t!==cbEl&&t.getAttribute&&t.getAttribute("data-k")){
+   ev.preventDefault();
+   openDrawer(t.getAttribute("data-k"));
+  }
+ });
+}
 var _sleepWasStale=false;
 function tickClock(){var d=new Date(),c=$("clock"),dt=$("date");
  if(c)c.textContent=("0"+d.getHours()).slice(-2)+":"+("0"+d.getMinutes()).slice(-2)+":"+("0"+d.getSeconds()).slice(-2);
@@ -5585,6 +5644,7 @@ setInterval(function(){if(!document.hidden&&VIEW==="field")loadField();},60000);
 (function(){var bs=document.querySelectorAll("#fbar .tb");
  for(var i=0;i<bs.length;i++)(function(el){el.onclick=function(){var k=el.getAttribute("data-l");
   FL[k]=FL[k]?0:1;el.className="tb"+(FL[k]?" on":"");
+  if(typeof el.setAttribute==="function")el.setAttribute("aria-pressed",FL[k]?"true":"false");
   if(k==="wifi"||k==="lte")buildField();F_DIRTY=true;startFieldLoop();};})(bs[i]);})();
 $("field").onclick=function(ev){if(!F||!F.keys||!(F.mins>0)||!(FH>0))return;
  var r=this.getBoundingClientRect();
@@ -6053,7 +6113,7 @@ function loadPres(){if(!INS){fetchINS();}
   if(d.last_ago<=120)here.push([k,d]);}
  here.sort(function(a,b){return a[1].close-b[1].close;});
  var hh="";for(i=0;i<here.length&&i<20;i++){
-  hh+='<span class="chip hot" data-k="'+here[i][0]+'">'+esc(here[i][1].label)+' '+here[i][1].close+' dBm</span>';}
+  hh+='<button type="button" class="chip hot" data-k="'+here[i][0]+'">'+esc(here[i][1].label)+' '+here[i][1].close+' dBm</button>';}
  $("presNow").innerHTML=hh||'<div class="quiet">NOBODY IN RANGE RIGHT NOW</div>';
  keys.sort(function(a,b){return cs[a].last_ago-cs[b].last_ago;});
  A11Y.renderPresLegend();
@@ -6082,7 +6142,7 @@ function loadPres(){if(!INS){fetchINS();}
     cells+='<i class="ph-hit'+hiCls+'" title="'+esc(tip)+'" aria-label="'+esc(tip)+'" style="background:rgba(45,204,211,'+alpha.toFixed(2)+')"><b class="ph-bar" style="height:'+barPct+'%"></b><span class="ph-n">'+disp+'</span></i>';
    }}
   var tr=trMark(k2);
-  rh+='<div class="prow" data-k="'+k2+'"><div class="pl">'+esc(d2.label)+'</div>'+
+  rh+='<div class="prow" tabindex="0" role="button" data-k="'+k2+'"><div class="pl">'+esc(d2.label)+'</div>'+
    '<div class="ph">'+cells+'</div><div class="pt">'+(d2.last_ago<90?"HERE":d2.last_ago+"s")+' '+tr+'</div>'+
    '<div class="pw">'+d2.dwell_h+'h · '+d2.slope+' dB/h</div></div>';}
  $("presGrid").innerHTML=rh;
@@ -6090,6 +6150,15 @@ function loadPres(){if(!INS){fetchINS();}
  $("presGrid").onclick=function(ev){var t=ev.target;
   while(t&&t!==$("presGrid")&&!t.getAttribute("data-k"))t=t.parentNode;
   if(t&&t.getAttribute("data-k"))openDrawer(t.getAttribute("data-k"));};
+ $("presGrid").onkeydown=function(ev){
+  if(ev.key!=="Enter"&&ev.key!==" "&&ev.key!=="Spacebar")return;
+  var t=ev.target;
+  while(t&&t!==$("presGrid")&&!(t.getAttribute&&t.getAttribute("data-k")))t=t.parentNode;
+  if(t&&t!==$("presGrid")&&t.getAttribute&&t.getAttribute("data-k")){
+   ev.preventDefault();
+   openDrawer(t.getAttribute("data-k"));
+  }
+ };
  $("presNow").onclick=function(ev){var t=ev.target;
   while(t&&t!==$("presNow")&&!t.getAttribute("data-k"))t=t.parentNode;
   if(t&&t.getAttribute("data-k"))openDrawer(t.getAttribute("data-k"));};}
@@ -6380,6 +6449,12 @@ var _sceneHydrated;
 function isValidScene(sc){return sc==="patrol"||sc==="hunt"||sc==="sleep";}
 function syncSceneDom(sc){if(!isValidScene(sc))sc=SCENE;
  var lb=$("sceneLbl");if(lb)lb.textContent=" // "+sc.toUpperCase();
+ if(typeof document!=="undefined"&&document.querySelectorAll){
+  var sbs=document.querySelectorAll("#sceneRow [data-s]"),si;
+  for(si=0;si<sbs.length;si++){
+   if(typeof sbs[si].setAttribute==="function")sbs[si].setAttribute("aria-pressed",sbs[si].getAttribute("data-s")===sc?"true":"false");
+  }
+ }
  if(document.body&&document.body.classList)document.body.classList.toggle("sleep",sc==="sleep");}
 function hydrateSavedScene(){if(_sceneHydrated)return;
  _sceneHydrated=true;
@@ -6431,8 +6506,19 @@ function openReport(){var now=Date.now()/1000,cs=(INS&&INS.contacts)||{},i;
   for(var r4 in fe)L.push("  "+r4+": "+fe[r4]);}
  L.push("");
  L.push("WATCHED: "+(Object.keys(WATCH||{}).join(", ")||"none"));
- $("repB").textContent=L.join("\n");$("rep").style.display="block";}
-$("repX").onclick=function(){$("rep").style.display="none";};
+ var REP_RETURN_FOCUS=null;
+ function closeReport(restoreFocus){
+  var rp=$("rep"),wasOpen=!!(rp&&rp.style&&rp.style.display==="block");
+  if(rp)rp.style.display="none";
+  var rf=REP_RETURN_FOCUS;REP_RETURN_FOCUS=null;
+  if(wasOpen&&restoreFocus!==false&&rf&&typeof rf.focus==="function"){try{rf.focus();}catch(e){}}
+ }
+ $("repB").textContent=L.join("\n");
+ if(typeof document!=="undefined"&&document.activeElement&&document.activeElement!==document.body)REP_RETURN_FOCUS=document.activeElement;
+ $("rep").style.display="block";
+ if(typeof $("rep").focus==="function"){try{$("rep").focus();}catch(e){}}
+ window.closeReport=closeReport;}
+$("repX").onclick=function(){if(typeof window.closeReport==="function")window.closeReport(true);else $("rep").style.display="none";};
 $("repCopy").onclick=function(){var t=document.createRange();t.selectNodeContents($("repB"));
  var sel=window.getSelection();sel.removeAllRanges();sel.addRange(t);
  try{document.execCommand("copy");toast("report copied");}catch(e){toast("select + copy manually");}};
@@ -6515,9 +6601,9 @@ $("repCopy").onclick=function(){var t=document.createRange();t.selectNodeContent
   var h="";
   for(var i=0;i<items.length;i++){
    var it=items[i],on=(act.portrait&&it.portrait===act.portrait);
-   h+='<div class="op-card'+(on?' on':'')+'" data-idx="'+i+'">'
+   h+='<button type="button" class="op-card'+(on?' on':'')+'" data-idx="'+i+'" aria-pressed="'+(on?'true':'false')+'">'
     +'<img src="'+esc(it.portrait)+'" alt="'+esc(it.name)+'"/>'
-    +'<div class="oc-n">'+esc(it.name)+'</div></div>';
+    +'<span class="oc-n">'+esc(it.name)+'</span></button>';
   }
   box.innerHTML=h;
   var cards=box.querySelectorAll(".op-card");
@@ -6596,11 +6682,36 @@ $("repCopy").onclick=function(){var t=document.createRange();t.selectNodeContent
  var fb=$("findBtn");if(fb)fb.addEventListener("click",function(){sfx("detent");});
 
  // Operator Studio Drawer (ng14)
- function openOpDrawer(){sfx("detent");clearFieldError($("opPrompt"),$("opPromptErr"));var d=$("opDrawer");if(d)d.style.display="block";loadOperators();}
- function closeOpDrawer(){sfx("detent");clearFieldError($("opPrompt"),$("opPromptErr"));var d=$("opDrawer");if(d)d.style.display="none";}
- var ob=$("opBtn");if(ob)ob.onclick=openOpDrawer;
- var og=$("opGenBtn");if(og)og.onclick=openOpDrawer;
- var ox=$("opDrwX");if(ox)ox.onclick=closeOpDrawer;
+ var OP_RETURN_FOCUS=null;
+ function syncOpExpanded(expanded){
+  var v=expanded?"true":"false",obEl=$("opBtn"),ogEl=$("opGenBtn");
+  if(obEl&&typeof obEl.setAttribute==="function")obEl.setAttribute("aria-expanded",v);
+  if(ogEl&&typeof ogEl.setAttribute==="function")ogEl.setAttribute("aria-expanded",v);
+ }
+ function openOpDrawer(trigger){
+  sfx("detent");clearFieldError($("opPrompt"),$("opPromptErr"));
+  var d=$("opDrawer"),obEl=$("opBtn"),bodyEl=(typeof document!=="undefined")?document.body:null;
+  var cand=(trigger&&trigger.nodeType===1)?trigger:((typeof document!=="undefined")?document.activeElement:null)||obEl;
+  if(cand&&cand!==bodyEl&&cand!==d&&(!d||typeof d.contains!=="function"||!d.contains(cand))){OP_RETURN_FOCUS=cand;}
+  else if(obEl){OP_RETURN_FOCUS=obEl;}
+  if(d)d.style.display="block";
+  syncOpExpanded(true);
+  if(d&&typeof d.focus==="function"){try{d.focus();}catch(e){}}
+  loadOperators();
+ }
+ function closeOpDrawer(restoreFocus){
+  var d=$("opDrawer"),wasOpen=!!(d&&d.style&&d.style.display==="block");
+  if(wasOpen)sfx("detent");
+  clearFieldError($("opPrompt"),$("opPromptErr"));
+  if(d)d.style.display="none";
+  syncOpExpanded(false);
+  var rf=OP_RETURN_FOCUS||$("opBtn");OP_RETURN_FOCUS=null;
+  if(wasOpen&&restoreFocus!==false&&rf&&typeof rf.focus==="function"){try{rf.focus();}catch(e){}}
+ }
+ window._closeOpDrawer=closeOpDrawer;
+ var ob=$("opBtn");if(ob)ob.onclick=function(){openOpDrawer(this);};
+ var og=$("opGenBtn");if(og)og.onclick=function(){openOpDrawer(this);};
+ var ox=$("opDrwX");if(ox)ox.onclick=function(){closeOpDrawer(true);};
  var oc=$("opCycleBtn");
  if(oc)oc.onclick=function(){
   sfx("detent");
