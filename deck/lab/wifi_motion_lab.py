@@ -44,12 +44,15 @@ from typing import Any, Callable, Deque, Dict, List, Optional, Sequence, Tuple
 
 try:
     from deck.lab.runtime import (
+        DEFAULT_MAX_JSON_READ_BYTES,
+        DEFAULT_MAX_JSONL_READ_BYTES,
         EVENT_LOG_DEGRADED,
         EVENT_LOG_OK,
         JsonlAppendResult,
         LabInstanceLock,
         RotatingJsonlWriter,
         STANDBY_LOCK_CONTENDED,
+        _read_regular_file_bytes,
         lab_runtime_path,
         write_json_atomic as _runtime_write_json_atomic,
     )
@@ -73,12 +76,15 @@ except ImportError:  # pragma: no cover - direct script execution inside chroot
     if _lab_dir not in sys.path:
         sys.path.insert(0, _lab_dir)
     from runtime import (  # type: ignore
+        DEFAULT_MAX_JSON_READ_BYTES,
+        DEFAULT_MAX_JSONL_READ_BYTES,
         EVENT_LOG_DEGRADED,
         EVENT_LOG_OK,
         JsonlAppendResult,
         LabInstanceLock,
         RotatingJsonlWriter,
         STANDBY_LOCK_CONTENDED,
+        _read_regular_file_bytes,
         lab_runtime_path,
         write_json_atomic as _runtime_write_json_atomic,
     )
@@ -1514,28 +1520,32 @@ def read_motion_state(state_path: str = DEFAULT_STATE_FILE) -> Dict[str, Any]:
 
     Returns an explicit STANDBY record if the state file is missing or unreadable.
     """
-    if not os.path.exists(state_path):
-        return {
-            "state": "STANDBY",
-            "link_status": "STANDBY",
-            "reason": "STATE_FILE_MISSING",
-            "source": "none",
-            "sensing_mode": "standby",
-            "bssid": None,
-            "roam_count": 0,
-            "ambient_bssid_count": 0,
-            "rssi_dbm": None,
-            "ewma_dbm": None,
-            "variance": None,
-            "std_dbm": None,
-            "z_score": None,
-            "bssid_vectors": [],
-            "recent_observations": [],
-            "state_path": state_path,
-        }
     try:
-        with open(state_path, "r", encoding="utf-8") as fh:
-            data = json.load(fh, parse_constant=_reject_json_constant)
+        try:
+            os.lstat(state_path)
+        except FileNotFoundError:
+            return {
+                "state": "STANDBY",
+                "link_status": "STANDBY",
+                "reason": "STATE_FILE_MISSING",
+                "source": "none",
+                "sensing_mode": "standby",
+                "bssid": None,
+                "roam_count": 0,
+                "ambient_bssid_count": 0,
+                "rssi_dbm": None,
+                "ewma_dbm": None,
+                "variance": None,
+                "std_dbm": None,
+                "z_score": None,
+                "bssid_vectors": [],
+                "recent_observations": [],
+                "state_path": state_path,
+            }
+        raw = _read_regular_file_bytes(state_path, max_bytes=DEFAULT_MAX_JSON_READ_BYTES)
+        if raw is None:
+            raise OSError("refused non-regular, symlink, oversized, or unreadable state file")
+        data = json.loads(raw.decode("utf-8"), parse_constant=_reject_json_constant)
         if not isinstance(data, dict):
             raise ValueError("state file root is not a JSON object")
         return data
@@ -1566,26 +1576,26 @@ def read_motion_events(
     transitions_only: bool = False,
 ) -> List[Dict[str, Any]]:
     """Read-only tail loader for wifi_motion_events.jsonl."""
-    if limit <= 0 or not os.path.exists(events_path):
+    if limit <= 0:
+        return []
+    raw = _read_regular_file_bytes(events_path, max_bytes=DEFAULT_MAX_JSONL_READ_BYTES)
+    if raw is None:
         return []
     buf: Deque[Dict[str, Any]] = collections.deque(maxlen=limit)
-    try:
-        with open(events_path, "r", encoding="utf-8", errors="replace") as fh:
-            for line in fh:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    rec = json.loads(line)
-                except ValueError:
-                    continue
-                if not isinstance(rec, dict):
-                    continue
-                if transitions_only and rec.get("event") != "state_transition":
-                    continue
-                buf.append(rec)
-    except OSError:
-        return []
+    decoded = raw.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+    for line in decoded.split("\n"):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            rec = json.loads(line, parse_constant=_reject_json_constant)
+        except ValueError:
+            continue
+        if not isinstance(rec, dict):
+            continue
+        if transitions_only and rec.get("event") != "state_transition":
+            continue
+        buf.append(rec)
     return list(buf)
 
 
@@ -2186,7 +2196,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     recent_limit=args.recent,
                 )
                 if args.json:
-                    print(json.dumps(summary, indent=2, sort_keys=True), flush=True)
+                    print(json.dumps(summary, indent=2, sort_keys=True, allow_nan=False), flush=True)
                 else:
                     print(format_summary(summary), flush=True)
                 if not args.watch:
