@@ -74,6 +74,22 @@ from deck.lab.runtime import (
     write_json_atomic,
 )
 
+try:
+    from deck.lab.validation import (
+        argparse_non_negative_float,
+        argparse_positive_float,
+        require_int,
+    )
+except ImportError:  # pragma: no cover - direct script execution inside chroot
+    _lab_dir = Path(__file__).resolve().parent.parent
+    if str(_lab_dir) not in sys.path:
+        sys.path.append(str(_lab_dir))
+    from validation import (  # type: ignore
+        argparse_non_negative_float,
+        argparse_positive_float,
+        require_int,
+    )
+
 DEFAULT_EVENTS_MAX_BYTES = 2 * 1024 * 1024  # 2 MiB bounded cap
 DEFAULT_EVENTS_BACKUPS = 1
 
@@ -325,6 +341,18 @@ class RfmapInferenceWorker:
                 lock.release()
 
 
+def _argparse_bounded_int(*, min_value: int, name: str) -> Callable[[str], int]:
+    """Return an argparse ``type=`` converter enforcing integer >= ``min_value``."""
+
+    def _convert(raw: str) -> int:
+        try:
+            return require_int(raw, name, min_value=min_value, clamp=False)
+        except ValueError as exc:
+            raise argparse.ArgumentTypeError(str(exc)) from exc
+
+    return _convert
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         description="Stationary 3D room occupancy inference worker."
@@ -343,7 +371,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     parser.add_argument(
         "--max-stale-sec",
-        type=float,
+        type=argparse_positive_float,
         default=DEFAULT_MAX_STALE_SEC,
         help="Maximum allowed age (seconds) of RF observations before STANDBY.",
     )
@@ -354,43 +382,43 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     parser.add_argument(
         "--once-samples",
-        type=int,
+        type=_argparse_bounded_int(min_value=1, name="once-samples"),
         default=DEFAULT_ONCE_SAMPLES,
         help="Number of live scan samples to collect in a --once burst.",
     )
     parser.add_argument(
         "--once-interval-s",
-        type=float,
+        type=argparse_non_negative_float,
         default=DEFAULT_ONCE_INTERVAL_S,
         help="Delay in seconds between live scan samples in a --once burst.",
     )
     parser.add_argument(
         "--interval-s",
-        type=float,
+        type=argparse_positive_float,
         default=2.0,
         help="Polling interval in seconds for continuous mode.",
     )
     parser.add_argument(
         "--min-scan-interval-s",
-        type=float,
+        type=argparse_non_negative_float,
         default=DEFAULT_MIN_SCAN_INTERVAL_S,
         help="Minimum interval in seconds between active SCAN commands.",
     )
     parser.add_argument(
         "--scan-settle-s",
-        type=float,
+        type=argparse_non_negative_float,
         default=DEFAULT_SCAN_SETTLE_S,
         help="Delay in seconds to wait for an active SCAN to settle before reading SCAN_RESULTS.",
     )
     parser.add_argument(
         "--window-samples",
-        type=int,
+        type=_argparse_bounded_int(min_value=1, name="window-samples"),
         default=DEFAULT_WINDOW_MAX_SAMPLES,
         help="Maximum samples retained per BSSID in the live RSSI sliding window.",
     )
     parser.add_argument(
         "--window-age-s",
-        type=float,
+        type=argparse_positive_float,
         default=DEFAULT_WINDOW_MAX_AGE_S,
         help="Maximum age in seconds for samples retained in the live RSSI sliding window.",
     )

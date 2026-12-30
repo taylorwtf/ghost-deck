@@ -44,6 +44,22 @@ from deck.lab.rfmap import (
 )
 from deck.lab.runtime import utc_iso, write_json_atomic
 
+try:
+    from deck.lab.validation import (
+        argparse_positive_float,
+        require_int,
+        require_positive_float,
+    )
+except ImportError:  # pragma: no cover - direct script execution inside chroot
+    _lab_dir = Path(__file__).resolve().parent.parent
+    if str(_lab_dir) not in sys.path:
+        sys.path.append(str(_lab_dir))
+    from validation import (  # type: ignore
+        argparse_positive_float,
+        require_int,
+        require_positive_float,
+    )
+
 _OOM_RE = re.compile(r"(out of memory|oom-killer|killed process)", re.IGNORECASE)
 
 
@@ -210,6 +226,10 @@ def run_soak(
     tracked_processes: Sequence[str] = DEFAULT_PRODUCTION_RESTART_PROCESSES,
 ) -> Dict[str, Any]:
     """Run an RFMap RSS, OOM, and daemon-restart soak (default: 21 samples @ 60s = 20m)."""
+    count = require_int(samples_count, "samples_count", min_value=1)
+    interval_sec = require_positive_float(interval_sec, "interval_sec")
+    rss_budget_mb = require_positive_float(rss_budget_mb, "rss_budget_mb")
+
     ts_start = utc_iso()
     ts_slug = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
     t0 = monotonic_fn()
@@ -228,7 +248,6 @@ def run_soak(
     pending_spawn_pids: Dict[str, Set[int]] = {proc: set() for proc in tracked_processes}
     production_restarts: Dict[str, int] = {proc: 0 for proc in tracked_processes}
 
-    count = max(1, int(samples_count))
     for idx in range(count):
         s = sample_fn()
         cur_tracked = _extract_sample_tracked_pids(s, tracked_processes)
@@ -347,19 +366,31 @@ def run_soak(
     return report
 
 
+def _argparse_bounded_int(*, min_value: int, name: str) -> Callable[[str], int]:
+    """Return an argparse ``type=`` converter enforcing integer >= ``min_value``."""
+
+    def _convert(raw: str) -> int:
+        try:
+            return require_int(raw, name, min_value=min_value, clamp=False)
+        except ValueError as exc:
+            raise argparse.ArgumentTypeError(str(exc)) from exc
+
+    return _convert
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         description="20-minute RSS, OOM, and daemon-restart soak monitor for RFMap lab Gate 3."
     )
     p.add_argument(
         "--samples",
-        type=int,
+        type=_argparse_bounded_int(min_value=1, name="samples"),
         default=21,
         help="Number of RSS samples (default: 21 = 20 min @ 60s).",
     )
     p.add_argument(
         "--interval",
-        type=float,
+        type=argparse_positive_float,
         default=60.0,
         help="Seconds between samples (default: 60.0).",
     )
@@ -371,7 +402,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--rss-budget-mb",
-        type=float,
+        type=argparse_positive_float,
         default=RSS_BUDGET_MB,
         help="Combined production + lab RSS budget in MB (default: 350).",
     )
