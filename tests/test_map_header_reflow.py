@@ -222,6 +222,18 @@ class TestMapHeaderReflowStaticGuards(unittest.TestCase):
         self.assertIn("white-space:nowrap", item_sub_rule.group(0))
         self.assertIn("min-height:120px", tray_rule.group(0))
         self.assertIn("min-height:270px", edit_tray_rule.group(0))
+
+        # Short-viewport media query relaxes edit #tray floor to 120px and caps edit #hint at 72px
+        m480h = re.search(r"@media\s*\(max-height:480px\)\{(.*?)\n\}", css, re.DOTALL)
+        self.assertIsNotNone(m480h, "Expected @media (max-height:480px) block")
+        block_480h = m480h.group(1)
+        edit_tray_480h = re.search(r"\.amap\.edit #tray\{[^}]*\}", block_480h)
+        edit_hint_480h = re.search(r"\.amap\.edit #hint\{[^}]*\}", block_480h)
+        self.assertIsNotNone(edit_tray_480h, "Expected .amap.edit #tray rule in @media (max-height:480px)")
+        self.assertIsNotNone(edit_hint_480h, "Expected .amap.edit #hint rule in @media (max-height:480px)")
+        self.assertIn("min-height:120px", edit_tray_480h.group(0))
+        self.assertIn("max-height:72px", edit_hint_480h.group(0))
+
         self.assertIn("flex:0 1 auto", hint_rule.group(0))
         self.assertIn("min-height:0", hint_rule.group(0))
         self.assertIn("max-height:120px", hint_rule.group(0))
@@ -239,6 +251,7 @@ class TestMapHeaderReflowStaticGuards(unittest.TestCase):
             aside_rule.group(0),
             edit_aside_1100.group(0),
             edit_aside_720.group(0),
+            block_480h,
             item_nm_rule.group(0),
             item_sub_rule.group(0),
             tray_rule.group(0),
@@ -1004,6 +1017,166 @@ class TestMapHeaderReflowBrowser(unittest.TestCase):
                     self.assertEqual(page_errors, [])
                 finally:
                     context.close()
+
+    def test_edit_panel_short_viewports_no_clipping(self):
+        tol = 0.5
+        viewports = (
+            (568, 320),
+            (640, 360),
+            (720, 380),
+        )
+        scales = (
+            ("100%", "16px"),
+            ("200%", "32px"),
+        )
+        for width, height in viewports:
+            for scale_label, root_px in scales:
+                with self.subTest(viewport=f"{width}x{height}", scale=scale_label):
+                    context, page, console_errors, page_errors = self._open_map(width, height)
+                    try:
+                        page.click("#bEdit")
+                        page.wait_for_selector(".amap.edit #addRoom", state="visible")
+                        if root_px != "16px":
+                            page.evaluate("(sz) => { document.documentElement.style.fontSize = sz; }", root_px)
+                            page.wait_for_timeout(80)
+
+                        m = page.evaluate(
+                            """() => {
+                                const amap = document.querySelector('.amap');
+                                const aside = document.getElementById('aside');
+                                const tray = document.getElementById('tray');
+                                const hint = document.getElementById('hint');
+                                const asideRect = aside.getBoundingClientRect();
+                                const trayRect = tray.getBoundingClientRect();
+                                const hintRect = hint.getBoundingClientRect();
+                                const trayOverflowBottom = trayRect.bottom - asideRect.bottom;
+                                const hintOverflowBottom = hintRect.bottom - asideRect.bottom;
+
+                                tray.scrollTop = tray.scrollHeight;
+                                const lampItems = Array.from(tray.querySelectorAll('.item[data-light]'));
+                                const lastLamp = lampItems.length ? lampItems[lampItems.length - 1] : null;
+                                const lastLampRect = lastLamp ? lastLamp.getBoundingClientRect() : null;
+                                const trayRectAfterScroll = tray.getBoundingClientRect();
+                                const asideRectAfterScroll = aside.getBoundingClientRect();
+
+                                return {
+                                    docScrollW: document.documentElement.scrollWidth,
+                                    amapScrollW: amap.scrollWidth,
+                                    asideScrollW: aside.scrollWidth,
+                                    asideClientW: aside.clientWidth,
+                                    asideH: asideRect.height,
+                                    asideTop: asideRect.top,
+                                    asideBottom: asideRect.bottom,
+                                    trayTop: trayRect.top,
+                                    trayBottom: trayRect.bottom,
+                                    trayH: trayRect.height,
+                                    trayClientH: tray.clientHeight,
+                                    trayScrollH: tray.scrollHeight,
+                                    trayScrollTop: tray.scrollTop,
+                                    trayOverflowY: getComputedStyle(tray).overflowY,
+                                    trayOverflowBottom,
+                                    hintTop: hintRect.top,
+                                    hintBottom: hintRect.bottom,
+                                    hintH: hintRect.height,
+                                    hintClientH: hint.clientHeight,
+                                    hintScrollH: hint.scrollHeight,
+                                    hintOverflowY: getComputedStyle(hint).overflowY,
+                                    hintTabIndex: hint.getAttribute('tabindex'),
+                                    hintOverflowBottom,
+                                    lampCount: lampItems.length,
+                                    lastLampTop: lastLampRect ? lastLampRect.top : null,
+                                    lastLampBottom: lastLampRect ? lastLampRect.bottom : null,
+                                    lastLampH: lastLampRect ? lastLampRect.height : 0,
+                                    trayTopAfterScroll: trayRectAfterScroll.top,
+                                    trayBottomAfterScroll: trayRectAfterScroll.bottom,
+                                    asideBottomAfterScroll: asideRectAfterScroll.bottom,
+                                };
+                            }"""
+                        )
+
+                        self.assertGreaterEqual(
+                            m["trayH"],
+                            120.0 - tol,
+                            f"#tray collapsed below 120px at {scale_label} on {width}x{height}: {m}",
+                        )
+                        self.assertGreaterEqual(
+                            m["trayTop"],
+                            m["asideTop"] - tol,
+                            f"#tray clipped at top of #aside at {scale_label} on {width}x{height}: {m}",
+                        )
+                        self.assertLessEqual(
+                            m["trayOverflowBottom"],
+                            tol,
+                            f"#tray overflowed bottom of #aside at {scale_label} on {width}x{height}: {m}",
+                        )
+                        self.assertEqual(m["trayOverflowY"], "auto")
+                        self.assertGreater(
+                            m["trayScrollH"],
+                            m["trayClientH"],
+                            f"#tray should be scrollable at {scale_label} on {width}x{height}: {m}",
+                        )
+                        self.assertGreater(
+                            m["hintH"],
+                            0.0,
+                            f"#hint clipped to 0px at {scale_label} on {width}x{height}: {m}",
+                        )
+                        self.assertLessEqual(
+                            m["hintH"],
+                            72.0 + tol,
+                            f"#hint exceeded 72px short-viewport cap at {scale_label} on {width}x{height}: {m}",
+                        )
+                        self.assertLessEqual(
+                            m["hintOverflowBottom"],
+                            tol,
+                            f"#hint overflowed bottom of #aside at {scale_label} on {width}x{height}: {m}",
+                        )
+                        self.assertEqual(m["hintOverflowY"], "auto")
+                        self.assertEqual(m["hintTabIndex"], "0")
+                        self.assertGreater(
+                            m["lampCount"],
+                            0,
+                            f"Expected lamp items in edit #tray at {scale_label} on {width}x{height}: {m}",
+                        )
+                        self.assertGreater(
+                            m["trayScrollTop"],
+                            0.0,
+                            f"#tray did not scroll to bottom at {scale_label} on {width}x{height}: {m}",
+                        )
+                        self.assertGreater(m["lastLampH"], 0.0)
+                        self.assertGreaterEqual(
+                            m["lastLampTop"],
+                            m["trayTopAfterScroll"] - tol,
+                            f"Last lamp item clipped at top of #tray after scroll at {scale_label} on {width}x{height}: {m}",
+                        )
+                        self.assertLessEqual(
+                            m["lastLampBottom"],
+                            m["trayBottomAfterScroll"] + tol,
+                            f"Last lamp item clipped at bottom of #tray after scroll at {scale_label} on {width}x{height}: {m}",
+                        )
+                        self.assertLessEqual(
+                            m["lastLampBottom"],
+                            m["asideBottomAfterScroll"] + tol,
+                            f"Last lamp item clipped by #aside after scroll at {scale_label} on {width}x{height}: {m}",
+                        )
+                        self.assertLessEqual(
+                            m["docScrollW"],
+                            width + tol,
+                            f"Document overflowed horizontally at {scale_label} on {width}x{height}: {m}",
+                        )
+                        self.assertLessEqual(
+                            m["amapScrollW"],
+                            width + tol,
+                            f".amap overflowed horizontally at {scale_label} on {width}x{height}: {m}",
+                        )
+                        self.assertLessEqual(
+                            m["asideScrollW"],
+                            m["asideClientW"] + tol,
+                            f"#aside overflowed horizontally at {scale_label} on {width}x{height}: {m}",
+                        )
+                        self.assertEqual(console_errors, [])
+                        self.assertEqual(page_errors, [])
+                    finally:
+                        context.close()
 
     def test_edit_sidebar_rem_scaling_and_lamp_label_wrapping(self):
         tol = 1.0
