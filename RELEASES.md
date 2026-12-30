@@ -1,3 +1,6 @@
+## 2026.12.30.1 (2026-12-30 01:36 MST)
+- (no PR merges in this window)
+
 ## 2026.12.30.1 (2026-12-30 00:54 MST)
 - #1266 Harden SQLite pruner parameter validation and symlink guards 
 - #1263 Harden wifi_motion_lab_ctl.sh module trust checks and directory normalization 
