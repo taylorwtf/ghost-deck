@@ -987,6 +987,7 @@ class MapCore {
     this._onResize = function() {
       if (self._destroyed) return;
       self.layoutRoomLabels();
+      self.layoutLampLabels();
       if (self.EDIT) {
         self.syncEditVertexScale();
       }
@@ -999,6 +1000,7 @@ class MapCore {
           if (self._destroyed) return;
           if (self._lastRoomLabelScale !== self.rootTextScale()) {
             self.layoutRoomLabels();
+            self.layoutLampLabels();
           }
         });
         this._rootFontObserver.observe(document.documentElement, {
@@ -2480,6 +2482,220 @@ class MapCore {
         detach(stale.grad);
         delete this._lampEls[id];
         delete this._onPrev[id];
+      }
+    }
+    this.layoutLampLabels();
+  }
+  _lampLabelMaxWidth(light, lights, base) {
+    var padEdge = 4;
+    var minFloor = 48;
+    var vbW = base && isFinite(base.w) && base.w > 0 ? base.w : 1400;
+    var maxW = vbW - 2 * padEdge;
+    if (!light || !isFinite(light.x) || !isFinite(light.y)) {
+      return maxW < minFloor ? minFloor : maxW;
+    }
+    var minDx = Infinity;
+    var i, other, dx, dy;
+    if (lights && lights.length) {
+      for (i = 0; i < lights.length; i++) {
+        other = lights[i];
+        if (!other || other === light || other.e === light.e) continue;
+        if (!isFinite(other.x) || !isFinite(other.y)) continue;
+        dy = Math.abs(other.y - light.y);
+        if (dy > 110) continue;
+        dx = Math.abs(other.x - light.x);
+        if (dx > 1 && dx < minDx) {
+          minDx = dx;
+        }
+      }
+    }
+    if (isFinite(minDx)) {
+      var neighborCap = minDx - 12;
+      if (neighborCap < maxW) maxW = neighborCap;
+    }
+    if (!isFinite(maxW) || maxW < minFloor) return minFloor;
+    return maxW;
+  }
+  _fitLampLabelEl(el, maxW) {
+    if (!el) return;
+    if (el.getAttribute("textLength") !== null) el.removeAttribute("textLength");
+    if (el.getAttribute("lengthAdjust") !== null) el.removeAttribute("lengthAdjust");
+    if (!el.textContent || !isFinite(maxW) || maxW <= 0) return;
+    var width = 0;
+    if (typeof el.getComputedTextLength === "function") {
+      try {
+        var len = el.getComputedTextLength();
+        if (isFinite(len) && len > width) width = len;
+      } catch (e) {}
+    }
+    if (typeof el.getBBox === "function") {
+      try {
+        var box = el.getBBox();
+        if (box && isFinite(box.width) && box.width > width) width = box.width;
+      } catch (e) {}
+    }
+    if (width > maxW) {
+      el.setAttribute("textLength", String(Math.round(maxW * 100) / 100));
+      el.setAttribute("lengthAdjust", "spacingAndGlyphs");
+    }
+  }
+  _lampRectOverlapArea(a, b, pad) {
+    var p = isFinite(pad) && pad > 0 ? pad : 0;
+    var ix = Math.min(a.x + a.w, b.x + b.w + p) - Math.max(a.x, b.x - p);
+    if (ix <= 0) return 0;
+    var iy = Math.min(a.y + a.h, b.y + b.h + p) - Math.max(a.y, b.y - p);
+    if (iy <= 0) return 0;
+    return ix * iy;
+  }
+  layoutLampLabels() {
+    if (!this._lampEls || !this.L || !Array.isArray(this.L.lights)) return;
+    var scale = this.rootTextScale();
+    this._lastLampLabelScale = scale;
+    var base = this.BASE && isFinite(this.BASE.x) && isFinite(this.BASE.y) &&
+      isFinite(this.BASE.w) && isFinite(this.BASE.h)
+      ? this.BASE
+      : { x: -25, y: -25, w: 1400, h: 850 };
+    var padEdge = 4;
+    var minX = base.x + padEdge;
+    var maxX = base.x + base.w - padEdge;
+    var minY = base.y + padEdge;
+    var maxY = base.y + base.h - padEdge;
+    var pad = Math.max(5, 3 * scale);
+    var obstacles = [];
+    var i, r, rels, rb;
+    if (this._roomEls && Array.isArray(this.L.rooms)) {
+      for (i = 0; i < this.L.rooms.length; i++) {
+        r = this.L.rooms[i];
+        rels = r ? this._roomEls[r.id] : null;
+        if (!rels) continue;
+        if (rels.lab && rels.lab.textContent && typeof rels.lab.getBBox === "function") {
+          try {
+            rb = rels.lab.getBBox();
+            if (rb && isFinite(rb.x) && isFinite(rb.y) && isFinite(rb.width) &&
+                isFinite(rb.height) && rb.width > 0 && rb.height > 0) {
+              obstacles.push({ x: rb.x, y: rb.y, w: rb.width, h: rb.height });
+            }
+          } catch (e) {}
+        }
+        if (rels.stat && rels.stat.textContent && typeof rels.stat.getBBox === "function") {
+          try {
+            rb = rels.stat.getBBox();
+            if (rb && isFinite(rb.x) && isFinite(rb.y) && isFinite(rb.width) &&
+                isFinite(rb.height) && rb.width > 0 && rb.height > 0) {
+              obstacles.push({ x: rb.x, y: rb.y, w: rb.width, h: rb.height });
+            }
+          } catch (e) {}
+        }
+      }
+    }
+    var lights = this.L.lights;
+    var j, k, l, entry, lbl, maxW, belowY, aboveY, midY, cands, cand;
+    var cx, cy, anchor, box, rect, dxClamp, dyClamp, overlap, outPenalty, score;
+    var bestScore, bestPos, bestBox;
+    for (i = 0; i < lights.length; i++) {
+      l = lights[i];
+      if (!l || !l.e) continue;
+      entry = this._lampEls[l.e];
+      lbl = entry ? entry.lbl : null;
+      if (!lbl) continue;
+      if (lbl.getAttribute("textLength") !== null) lbl.removeAttribute("textLength");
+      if (lbl.getAttribute("lengthAdjust") !== null) lbl.removeAttribute("lengthAdjust");
+      if (typeof lbl.getBBox !== "function") {
+        lbl.setAttribute("x", String(l.x));
+        lbl.setAttribute("y", String(l.y + 36));
+        lbl.setAttribute("text-anchor", "middle");
+        continue;
+      }
+      maxW = this._lampLabelMaxWidth(l, lights, base);
+      lbl.setAttribute("x", String(l.x));
+      lbl.setAttribute("y", String(l.y + 36));
+      lbl.setAttribute("text-anchor", "middle");
+      this._fitLampLabelEl(lbl, maxW);
+      belowY = l.y + 22 + 14 * scale;
+      aboveY = l.y - 22 - 4 * scale;
+      midY = l.y + 4 * scale;
+      cands = [
+        { x: l.x, y: belowY, a: "middle" },
+        { x: l.x, y: aboveY, a: "middle" },
+        { x: l.x - 24, y: midY, a: "end" },
+        { x: l.x + 24, y: midY, a: "start" },
+        { x: l.x, y: belowY + 18 * scale, a: "middle" },
+        { x: l.x, y: aboveY - 18 * scale, a: "middle" },
+        { x: l.x - 24, y: aboveY, a: "end" },
+        { x: l.x + 24, y: aboveY, a: "start" },
+        { x: l.x - 24, y: belowY, a: "end" },
+        { x: l.x + 24, y: belowY, a: "start" },
+        { x: l.x, y: belowY + 36 * scale, a: "middle" },
+        { x: l.x, y: aboveY - 36 * scale, a: "middle" }
+      ];
+      bestScore = Infinity;
+      bestPos = null;
+      bestBox = null;
+      for (j = 0; j < cands.length; j++) {
+        cand = cands[j];
+        cx = cand.x;
+        cy = cand.y;
+        anchor = cand.a;
+        lbl.setAttribute("x", String(cx));
+        lbl.setAttribute("y", String(cy));
+        lbl.setAttribute("text-anchor", anchor);
+        box = null;
+        try {
+          box = lbl.getBBox();
+        } catch (e) {
+          box = null;
+        }
+        if (!box || !isFinite(box.x) || !isFinite(box.y) ||
+            !isFinite(box.width) || !isFinite(box.height) ||
+            box.width <= 0 || box.height <= 0) {
+          bestPos = { x: l.x, y: l.y + 36, a: "middle" };
+          bestBox = null;
+          break;
+        }
+        dxClamp = 0;
+        dyClamp = 0;
+        if (box.x < minX) dxClamp = minX - box.x;
+        else if (box.x + box.width > maxX) dxClamp = maxX - (box.x + box.width);
+        if (box.y < minY) dyClamp = minY - box.y;
+        else if (box.y + box.height > maxY) dyClamp = maxY - (box.y + box.height);
+        if (dxClamp !== 0 || dyClamp !== 0) {
+          cx = Math.round((cx + dxClamp) * 100) / 100;
+          cy = Math.round((cy + dyClamp) * 100) / 100;
+          lbl.setAttribute("x", String(cx));
+          lbl.setAttribute("y", String(cy));
+          try {
+            box = lbl.getBBox();
+          } catch (e) {}
+        }
+        rect = { x: box.x, y: box.y, w: box.width, h: box.height };
+        overlap = 0;
+        for (k = 0; k < obstacles.length; k++) {
+          overlap += this._lampRectOverlapArea(rect, obstacles[k], pad);
+        }
+        outPenalty = 0;
+        if (rect.x < minX) outPenalty += (minX - rect.x) * rect.h;
+        if (rect.x + rect.w > maxX) outPenalty += (rect.x + rect.w - maxX) * rect.h;
+        if (rect.y < minY) outPenalty += (minY - rect.y) * rect.w;
+        if (rect.y + rect.h > maxY) outPenalty += (rect.y + rect.h - maxY) * rect.w;
+        score = overlap + outPenalty * 10;
+        if (score < bestScore) {
+          bestScore = score;
+          bestPos = { x: cx, y: cy, a: anchor };
+          bestBox = rect;
+        }
+        if (score === 0) break;
+      }
+      if (bestPos) {
+        lbl.setAttribute("x", String(bestPos.x));
+        lbl.setAttribute("y", String(bestPos.y));
+        lbl.setAttribute("text-anchor", bestPos.a);
+      } else {
+        lbl.setAttribute("x", String(l.x));
+        lbl.setAttribute("y", String(l.y + 36));
+        lbl.setAttribute("text-anchor", "middle");
+      }
+      if (bestBox) {
+        obstacles.push(bestBox);
       }
     }
   }
