@@ -36,6 +36,12 @@ verify_trusted_dir() {
     TRUST_ERR="empty directory path"
     return 1
   fi
+  while [ "$_dir" != "/" ]; do
+    case "$_dir" in
+      */) _dir="${_dir%/}" ;;
+      *) break ;;
+    esac
+  done
   if [ -L "$_dir" ]; then
     TRUST_ERR="directory $_dir is a symlink"
     return 1
@@ -115,7 +121,7 @@ verify_trusted_script() {
 # Validate optional deck/lab/wifi_motion_lab.py target behind full trust checks.
 check_wifi_motion_lab_target() {
   _lab_script="$1"
-  _expected_uid="${2:-0}"
+  _target_uid="${2:-0}"
   TRUST_ERR=""
 
   if [ -z "$_lab_script" ]; then
@@ -125,12 +131,35 @@ check_wifi_motion_lab_target() {
 
   _lab_dir=$(dirname "$_lab_script")
   _deck_dir=$(dirname "$_lab_dir")
-  if ! verify_trusted_dir "$_deck_dir" "$_expected_uid"; then
+  if ! verify_trusted_dir "$_deck_dir" "$_target_uid"; then
     TRUST_ERR="deck $TRUST_ERR"
     return 1
   fi
 
-  verify_trusted_script "$_lab_script" "$_expected_uid"
+  if ! verify_trusted_script "$_lab_script" "$_target_uid"; then
+    return 1
+  fi
+
+  for _lab_mod in \
+    "$_lab_dir/runtime.py" \
+    "$_lab_dir/terminal_layout.py" \
+    "$_lab_dir/wifi_sockets.py" \
+    "$_deck_dir/terminal_layout.py"
+  do
+    if ! verify_trusted_script "$_lab_mod" "$_target_uid"; then
+      return 1
+    fi
+  done
+
+  for _init_mod in "$_lab_dir/__init__.py" "$_deck_dir/__init__.py"; do
+    if [ -e "$_init_mod" ] || [ -L "$_init_mod" ]; then
+      if ! verify_trusted_script "$_init_mod" "$_target_uid"; then
+        return 1
+      fi
+    fi
+  done
+
+  return 0
 }
 
 launch_wifi_motion_lab() {
@@ -153,7 +182,7 @@ launch_wifi_motion_lab() {
   if [ "${DECK_WIFI_MOTION_LAB_LOG_SAMPLES:-0}" != "1" ]; then
     set -- --transitions-only "$@"
   fi
-  exec /usr/bin/python3 -u "$_lab_script" "$@"
+  exec /usr/bin/python3 -I -u "$_lab_script" "$@"
 }
 
 if [ "${DECK_LAB_CTL_LIB_ONLY:-0}" != "1" ]; then
