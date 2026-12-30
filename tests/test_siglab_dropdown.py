@@ -437,5 +437,485 @@ console.log(JSON.stringify({
         )
 
 
+def _extract_tschart_and_reftime(html):
+    ref_m = re.search(r"function refTimeS\(\)\{[^\n]+\}", html)
+    ts_m = re.search(r"var TSChart=\(function\(\)\{[\s\S]*?\n\}\)\(\);", html)
+    if not ref_m:
+        raise AssertionError("Failed to extract function refTimeS() from deck/index.html")
+    if not ts_m:
+        raise AssertionError("Failed to extract var TSChart from deck/index.html")
+    return ref_m.group(0), ts_m.group(0)
+
+
+def _extract_tm_handlers(html):
+    tm_m = re.search(
+        r"var TM_HISTS=null;[\s\S]*?function tmClose\(restoreFocus\)\{[\s\S]*?\n\}",
+        html,
+    )
+    if not tm_m:
+        raise AssertionError("Failed to extract Time Machine handlers from deck/index.html")
+    return tm_m.group(0)
+
+
+DETAILED_CANVAS_JS = r"""
+function makeDetailedCanvas(w, h) {
+  var ops = [];
+  var ctx = {
+    fillStyle: "",
+    strokeStyle: "",
+    lineWidth: 1,
+    font: "",
+    textAlign: "left",
+    measureText: function(txt) { return { width: String(txt).length * 6 }; },
+    clearRect: function(x, y, cw, ch) { ops.push({ op: "clearRect", x: x, y: y, w: cw, h: ch }); },
+    fillRect: function(x, y, cw, ch) { ops.push({ op: "fillRect", x: x, y: y, w: cw, h: ch, fillStyle: ctx.fillStyle }); },
+    beginPath: function() { ops.push({ op: "beginPath" }); },
+    moveTo: function(x, y) { ops.push({ op: "moveTo", x: x, y: y }); },
+    lineTo: function(x, y) { ops.push({ op: "lineTo", x: x, y: y }); },
+    stroke: function() { ops.push({ op: "stroke", strokeStyle: ctx.strokeStyle }); },
+    fillText: function(txt, x, y) { ops.push({ op: "fillText", text: String(txt), x: x, y: y, align: ctx.textAlign }); }
+  };
+  return {
+    width: w || 800,
+    height: h || 260,
+    getContext: function() { return ctx; },
+    _ops: ops
+  };
+}
+"""
+
+
+class TestSigLabHardening(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.html = _read_index_html()
+        cls.esc_js, cls.siglab_js = _extract_siglab_and_esc(cls.html)
+        cls.reftime_js, cls.tschart_js = _extract_tschart_and_reftime(cls.html)
+        cls.tm_js = _extract_tm_handlers(cls.html)
+
+    def _run_node(self, script):
+        proc = subprocess.run(
+            ["node", "-e", script],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return json.loads(proc.stdout)
+
+    def test_null_and_nonfinite_rssi_filtered_without_zero_dbm_spike(self):
+        for use_tschart in (True, False):
+            with self.subTest(use_tschart=use_tschart):
+                prefix = (
+                    DOM_HARNESS_JS
+                    + "\n"
+                    + DETAILED_CANVAS_JS
+                    + "\n"
+                    + (self.reftime_js + "\n" + self.tschart_js + "\n" if use_tschart else "")
+                    + self.esc_js
+                    + "\n"
+                    + self.siglab_js
+                )
+                script = prefix + r"""
+var NOW = 1700001000 * 1000;
+var sel = makeSelect();
+var cv = makeDetailedCanvas(800, 260);
+var meta = { textContent: "" };
+var els = { sigSel: sel, sigC: cv, sigMeta: meta };
+function $(id) { return els[id] || null; }
+
+var window = {
+  HISTS: {
+    "w:aa:bb:cc:dd:ee:01": [
+      [1700000000, -72],
+      [1700000060, null],
+      [1700000120, -68],
+      [1700000180, NaN],
+      [1700000240, Infinity],
+      [1700000300, -64]
+    ],
+    "w:aa:bb:cc:dd:ee:02": [
+      [1700000000, null],
+      [1700000060, -70],
+      [1700000120, undefined]
+    ]
+  },
+  INS: { contacts: { "w:aa:bb:cc:dd:ee:01": { label: "NullTestAP" } } }
+};
+
+drawSigLab(true);
+var res1 = {
+  meta: meta.textContent,
+  texts: cv._ops.filter(function(o) { return o.op === "fillText"; }).map(function(o) { return o.text; }),
+  pathPts: cv._ops.filter(function(o) { return o.op === "moveTo" || o.op === "lineTo"; })
+};
+
+cv._ops.length = 0;
+sel.value = "w:aa:bb:cc:dd:ee:02";
+drawSigLab(false);
+var res2 = {
+  meta: meta.textContent,
+  strokes: cv._ops.filter(function(o) { return o.op === "stroke"; }).length
+};
+
+console.log(JSON.stringify({ res1: res1, res2: res2 }));
+"""
+                out = self._run_node(script)
+                r1 = out["res1"]
+                self.assertEqual(r1["meta"], "NullTestAP · 3 samples · -72..-64dBm")
+                self.assertNotIn("null", r1["meta"])
+                self.assertIn("max -64dBm", r1["texts"])
+                self.assertIn("min -72dBm", r1["texts"])
+                # Exactly 3 valid points plotted, all finite y values
+                self.assertEqual(len(r1["pathPts"]), 3)
+                for pt in r1["pathPts"]:
+                    self.assertTrue(isinstance(pt["x"], (int, float)))
+                    self.assertTrue(isinstance(pt["y"], (int, float)))
+
+                r2 = out["res2"]
+                self.assertEqual(r2["meta"], "w:aa:bb:cc:dd:ee:02 · no series")
+                self.assertEqual(r2["strokes"], 0)
+
+    def test_six_hour_outage_lifts_pen_and_short_window_stays_continuous(self):
+        for use_tschart in (True, False):
+            with self.subTest(use_tschart=use_tschart):
+                prefix = (
+                    DOM_HARNESS_JS
+                    + "\n"
+                    + DETAILED_CANVAS_JS
+                    + "\n"
+                    + (self.reftime_js + "\n" + self.tschart_js + "\n" if use_tschart else "")
+                    + self.esc_js
+                    + "\n"
+                    + self.siglab_js
+                )
+                script = prefix + r"""
+var NOW = 1700030000 * 1000;
+var sel = makeSelect();
+var cv = makeDetailedCanvas(800, 260);
+var meta = { textContent: "" };
+var els = { sigSel: sel, sigC: cv, sigMeta: meta };
+function $(id) { return els[id] || null; }
+
+var window = {
+  HISTS: {
+    "w:gap:outage": [
+      [1700000000, -70],
+      [1700000600, -68],
+      // 6-hour (21600s) outage > 1800s gapSec
+      [1700022200, -62],
+      [1700022800, -60]
+    ],
+    "w:short:win": [
+      [1700000000, -70],
+      [1700000900, -68],
+      [1700001800, -66]
+    ]
+  },
+  INS: { contacts: {} }
+};
+
+drawSigLab(true);
+var gapMoves = cv._ops.filter(function(o) { return o.op === "moveTo"; });
+var gapLines = cv._ops.filter(function(o) { return o.op === "lineTo"; });
+
+cv._ops.length = 0;
+sel.value = "w:short:win";
+drawSigLab(false);
+var shortMoves = cv._ops.filter(function(o) { return o.op === "moveTo"; });
+var shortLines = cv._ops.filter(function(o) { return o.op === "lineTo"; });
+
+console.log(JSON.stringify({
+  gapMoves: gapMoves.length,
+  gapLines: gapLines.length,
+  shortMoves: shortMoves.length,
+  shortLines: shortLines.length
+}));
+"""
+                out = self._run_node(script)
+                self.assertEqual(out["gapMoves"], 2)
+                self.assertEqual(out["gapLines"], 2)
+                self.assertEqual(out["shortMoves"], 1)
+                self.assertEqual(out["shortLines"], 2)
+
+    def test_unsorted_nan_timestamps_and_zero_span_handled_safely(self):
+        for use_tschart in (True, False):
+            with self.subTest(use_tschart=use_tschart):
+                prefix = (
+                    DOM_HARNESS_JS
+                    + "\n"
+                    + DETAILED_CANVAS_JS
+                    + "\n"
+                    + (self.reftime_js + "\n" + self.tschart_js + "\n" if use_tschart else "")
+                    + self.esc_js
+                    + "\n"
+                    + self.siglab_js
+                )
+                script = prefix + r"""
+var NOW = 1700001000 * 1000;
+var sel = makeSelect();
+var cv = makeDetailedCanvas(800, 260);
+var meta = { textContent: "" };
+var els = { sigSel: sel, sigC: cv, sigMeta: meta };
+function $(id) { return els[id] || null; }
+
+var window = {
+  HISTS: {
+    "w:unsorted": [
+      [1700000300, -60],
+      [NaN, -50],
+      [1700000000, -80],
+      [Infinity, -40],
+      [1700000150, -70]
+    ],
+    "w:allnan": [
+      [NaN, -60],
+      [NaN, -65]
+    ],
+    "w:zerospan": [
+      [1700000500, -70],
+      [1700000500, -65]
+    ]
+  },
+  INS: { contacts: {} }
+};
+
+drawSigLab(true);
+var unsortedPts = cv._ops.filter(function(o) { return o.op === "moveTo" || o.op === "lineTo"; });
+var unsortedMeta = meta.textContent;
+
+cv._ops.length = 0;
+sel.value = "w:allnan";
+drawSigLab(false);
+var allNanMeta = meta.textContent;
+
+cv._ops.length = 0;
+sel.value = "w:zerospan";
+drawSigLab(false);
+var zeroSpanMeta = meta.textContent;
+var zeroSpanOps = cv._ops.filter(function(o) { return o.op === "moveTo" || o.op === "lineTo" || o.op === "fillRect"; });
+
+console.log(JSON.stringify({
+  unsortedPts: unsortedPts,
+  unsortedMeta: unsortedMeta,
+  allNanMeta: allNanMeta,
+  zeroSpanMeta: zeroSpanMeta,
+  zeroSpanOps: zeroSpanOps
+}));
+"""
+                out = self._run_node(script)
+                self.assertEqual(out["unsortedMeta"], "w:unsorted · 3 samples · -80..-60dBm")
+                xs = [p["x"] for p in out["unsortedPts"]]
+                self.assertEqual(len(xs), 3)
+                self.assertTrue(xs[0] < xs[1] < xs[2])
+                for x in xs:
+                    self.assertGreaterEqual(x, 30)
+                    self.assertLessEqual(x, 770)
+
+                self.assertEqual(out["allNanMeta"], "w:allnan · no series")
+                self.assertEqual(out["zeroSpanMeta"], "w:zerospan · 2 samples · -70..-65dBm")
+                for op in out["zeroSpanOps"]:
+                    self.assertIsNotNone(op["x"])
+                    self.assertIsNotNone(op["y"])
+
+    def test_time_machine_hists_cutoff_and_nonfinite_guard(self):
+        script = (
+            DOM_HARNESS_JS
+            + "\n"
+            + DETAILED_CANVAS_JS
+            + "\n"
+            + self.reftime_js
+            + "\n"
+            + self.tschart_js
+            + "\n"
+            + self.esc_js
+            + "\n"
+            + self.siglab_js
+            + r"""
+var NOW = 1700010000 * 1000;
+var sel = makeSelect();
+var cv = makeDetailedCanvas(800, 260);
+var meta = { textContent: "" };
+var els = { sigSel: sel, sigC: cv, sigMeta: meta };
+function $(id) { return els[id] || null; }
+
+var HISTS = {
+  "w:ap:live": [
+    [1700009000, -50],
+    [1700009900, -48]
+  ]
+};
+var TM_HISTS = {
+  "w:ap:live": [
+    [1700000000, -82],
+    [1700000300, -78],
+    [1700000600, -74],
+    [1700005000, -40]
+  ]
+};
+var TM = { on: true, t: 1700000600 };
+var window = { INS: { contacts: { "w:ap:live": { label: "ReplayAP" } } } };
+
+// 1. Replay active -> reads TM_HISTS and excludes ts > TM.t (the -40 sample at 1700005000)
+drawSigLab(true);
+var replayMeta = meta.textContent;
+var replayTicks = cv._ops.filter(function(o) { return o.op === "fillText"; }).map(function(o) { return o.text; });
+
+// 2. Replay active with non-finite TM.t -> zero valid points (no live leak)
+TM.t = NaN;
+cv._ops.length = 0;
+drawSigLab(false);
+var badTmMeta = meta.textContent;
+var badTmStrokes = cv._ops.filter(function(o) { return o.op === "stroke"; }).length;
+
+// 3. Replay off -> falls back to live HISTS
+TM.on = false;
+TM.t = 0;
+cv._ops.length = 0;
+drawSigLab(false);
+var liveMeta = meta.textContent;
+
+console.log(JSON.stringify({
+  replayMeta: replayMeta,
+  replayTicks: replayTicks,
+  badTmMeta: badTmMeta,
+  badTmStrokes: badTmStrokes,
+  liveMeta: liveMeta
+}));
+"""
+        )
+        out = self._run_node(script)
+        self.assertEqual(out["replayMeta"], "ReplayAP · 3 samples · -82..-74dBm")
+        self.assertIn("NOW", out["replayTicks"])
+        self.assertEqual(out["badTmMeta"], "w:ap:live · no series")
+        self.assertEqual(out["badTmStrokes"], 0)
+        self.assertEqual(out["liveMeta"], "ReplayAP · 2 samples · -50..-48dBm")
+
+    def test_time_machine_handlers_redraw_siglab_on_graph_view_only(self):
+        script = (
+            r"""
+var els = {
+  tmrail: { style: { display: "none" } },
+  tmBtn: { className: "", setAttribute: function() {}, focus: function() {} },
+  tmpb: { textContent: "", setAttribute: function() {} },
+  tmv: { textContent: "" },
+  tmsl: { value: 0, setAttribute: function() {}, oninput: null },
+  tmlv: { onclick: null },
+  tmClose: { onclick: null }
+};
+function $(id) { return els[id] || null; }
+var VIEW = "graph";
+var M = {};
+var HISTS_REV = 0;
+var renderCalls = 0;
+var sigLabCalls = [];
+function render() { renderCalls++; }
+function drawSigLab(refill) { sigLabCalls.push({ view: VIEW, refill: refill, tmOn: TM.on, hasTmHists: !!TM_HISTS }); }
+var pendingFetch = [];
+function fetch(url) {
+  return {
+    then: function(onOk) {
+      var p = { onOk: onOk, next: null };
+      pendingFetch.push({ url: url, p: p });
+      return {
+        then: function(onJson) {
+          p.next = onJson;
+          return { catch: function() {} };
+        }
+      };
+    }
+  };
+}
+function resolveNextFetch(payload) {
+  var item = pendingFetch.shift();
+  var res = item.p.onOk({ ok: true, json: function() { return payload; } });
+  item.p.next(res);
+}
+"""
+            + "\n"
+            + self.tm_js
+            + r"""
+// 1. tmSet(30) on graph view -> sync redraw + async redraw after /api/hists?mins=1440 loads
+tmSet(30);
+var afterTmSetSync = sigLabCalls.slice();
+resolveNextFetch({ "w:1": [[1700000000, -70], [1700000060, -68]] });
+var afterTmSetAsync = sigLabCalls.slice();
+
+// 2. tmLive() on graph view -> redraws with TM.on=false
+sigLabCalls.length = 0;
+tmLive();
+var afterTmLive = sigLabCalls.slice();
+
+// 3. tmClose(false) when TM.on was false -> does NOT redraw
+sigLabCalls.length = 0;
+tmClose(false);
+var afterTmCloseWhenOff = sigLabCalls.slice();
+
+// 4. tmClose(false) when TM.on was true -> redraws
+tmSet(45);
+sigLabCalls.length = 0;
+tmClose(false);
+var afterTmCloseWhenOn = sigLabCalls.slice();
+
+// 5. Non-graph view -> tmSet / tmLive / tmClose do NOT call drawSigLab
+VIEW = "hud";
+sigLabCalls.length = 0;
+tmSet(20);
+resolveNextFetch({ "w:1": [[1700000000, -70], [1700000060, -68]] });
+tmLive();
+tmSet(15);
+tmClose(false);
+var onHudCalls = sigLabCalls.slice();
+
+console.log(JSON.stringify({
+  afterTmSetSync: afterTmSetSync,
+  afterTmSetAsync: afterTmSetAsync,
+  afterTmLive: afterTmLive,
+  afterTmCloseWhenOff: afterTmCloseWhenOff,
+  afterTmCloseWhenOn: afterTmCloseWhenOn,
+  onHudCalls: onHudCalls
+}));
+"""
+        )
+        out = self._run_node(script)
+        self.assertEqual(len(out["afterTmSetSync"]), 1)
+        self.assertEqual(out["afterTmSetSync"][0]["refill"], False)
+        self.assertEqual(out["afterTmSetSync"][0]["tmOn"], True)
+
+        self.assertEqual(len(out["afterTmSetAsync"]), 2)
+        self.assertEqual(out["afterTmSetAsync"][1]["refill"], False)
+        self.assertEqual(out["afterTmSetAsync"][1]["hasTmHists"], True)
+
+        self.assertEqual(len(out["afterTmLive"]), 1)
+        self.assertEqual(out["afterTmLive"][0]["refill"], False)
+        self.assertEqual(out["afterTmLive"][0]["tmOn"], False)
+
+        self.assertEqual(out["afterTmCloseWhenOff"], [])
+
+        self.assertEqual(len(out["afterTmCloseWhenOn"]), 1)
+        self.assertEqual(out["afterTmCloseWhenOn"][0]["refill"], False)
+        self.assertEqual(out["afterTmCloseWhenOn"][0]["tmOn"], False)
+
+        self.assertEqual(out["onHudCalls"], [])
+
+        # Confirm render() does not invoke drawSigLab
+        render_m = re.search(r"function render\(\)\{[\s\S]*?\n\}", self.html)
+        self.assertIsNotNone(render_m)
+        self.assertNotIn("drawSigLab", render_m.group(0))
+
+    def test_chrome56_es5_syntax_for_siglab_tschart_and_tm_handlers(self):
+        combined = "\n".join([self.reftime_js, self.tschart_js, self.tm_js, self.siglab_js])
+        self.assertNotRegex(combined, r"\b(const|let|class)\b")
+        self.assertNotIn("=>", combined)
+        self.assertNotIn("`", combined)
+        self.assertNotIn("innerHTML", self.siglab_js)
+        proc = subprocess.run(
+            ["node", "-e", "new Function(" + json.dumps(combined) + "); console.log('OK');"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertEqual(proc.stdout.strip(), "OK")
+
+
 if __name__ == "__main__":
     unittest.main()
