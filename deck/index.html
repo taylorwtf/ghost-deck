@@ -3486,7 +3486,7 @@ function paintLTETruth(d){
  var tmT=tmOn?TM.t:null;
  g.font="9px 'JetBrains Mono',Menlo,monospace";
  if(!cells.length){var m0=$("lteTruthMeta");if(m0)m0.textContent=tmOn?"REPLAY · NO CELL DATA 24H":"NO CELL DATA 24H";
-  var kv0=$("lteTruthKv");if(kv0)kv0.innerHTML="<div>SIM: <b>"+(tmOn?"live-only":esc(d.sim||"ABSENT"))+"</b></div>";return;}
+  var kv0=$("lteTruthKv");if(kv0){if(tmOn)kv0.innerHTML="<div>SIM: <b>live-only</b></div>";else kv0.innerHTML="<div>SIM: <b>"+esc(d.sim||"ABSENT")+"</b></div>";}return;}
  var labW=(W<420)?84:110,plotBottom=H-26,rowH=Math.max(8,Math.min(28,Math.floor((plotBottom-4)/cells.length))),barH=Math.max(2,rowH-4);
  var availW=Math.max(1,W-labW-10);
  var colW=(availW>=nb*2)?Math.floor(availW/nb):(availW/nb);
