@@ -304,6 +304,18 @@ class TestRemTypographyStaticAudit(unittest.TestCase):
         for prop in ("flex:0 0 auto", "flex-shrink:0", "white-space:nowrap", "margin-left:auto"):
             self.assertIn(prop, x_body, f"Missing {prop} in .x: {x_body}")
 
+        kv_k_rule = re.search(r"(?:^|\n)\.kv \.k\{([^}]*)\}", css)
+        self.assertIsNotNone(kv_k_rule, "Expected .kv .k CSS rule in deck/index.html")
+        kv_k_body = kv_k_rule.group(1)
+        for prop in (
+            "min-width:0",
+            "max-width:100%",
+            "overflow-wrap:break-word",
+            "word-wrap:break-word",
+            "word-break:break-word",
+        ):
+            self.assertIn(prop, kv_k_body, f"Missing {prop} in .kv .k: {kv_k_body}")
+
         kv_v_rule = re.search(r"(?:^|\n)\.kv \.v\{([^}]*)\}", css)
         self.assertIsNotNone(kv_v_rule, "Expected .kv .v CSS rule in deck/index.html")
         kv_v_body = kv_v_rule.group(1)
@@ -316,17 +328,19 @@ class TestRemTypographyStaticAudit(unittest.TestCase):
         ):
             self.assertIn(prop, kv_v_body, f"Missing {prop} in .kv .v: {kv_v_body}")
 
-        # Chrome 56-safe properties only: no gap, grid, overflow-wrap:anywhere, inset, or min/max/clamp()
+        # Chrome 56-safe properties only: no gap, grid, overflow-wrap:anywhere, inset, aspect-ratio, or min/max/clamp()
         for name, body in (
             (".ovh", ovh_body),
             (".ovh > :first-child", ovh_first_body),
             (".x", x_body),
+            (".kv .k", kv_k_body),
             (".kv .v", kv_v_body),
         ):
             self.assertIsNone(re.search(r"(?:^|;)\s*(?:row-|column-)?gap\s*:", body), f"Found CSS gap in {name}: {body}")
             self.assertIsNone(re.search(r"display\s*:\s*(?:inline-)?grid\b", body), f"Found CSS grid in {name}: {body}")
             self.assertNotIn("overflow-wrap:anywhere", body, f"Found overflow-wrap:anywhere in {name}: {body}")
             self.assertIsNone(re.search(r"(?:^|;)\s*inset\s*:", body), f"Found CSS inset in {name}: {body}")
+            self.assertIsNone(re.search(r"(?:^|;)\s*aspect-ratio\s*:", body), f"Found aspect-ratio in {name}: {body}")
             self.assertIsNone(re.search(r"\b(?:min|max|clamp)\s*\(", body), f"Found min/max/clamp() in {name}: {body}")
 
     def test_command_palette_row_wrapping_rules(self):
@@ -512,6 +526,140 @@ class TestRemTypographyStaticAudit(unittest.TestCase):
             self.assertIsNone(re.search(r"display\s*:\s*(?:inline-)?grid\b", body), f"Found CSS grid in {name}: {body}")
             self.assertIsNone(re.search(r"\binset\s*:", body), f"Found CSS inset in {name}: {body}")
             self.assertIsNone(re.search(r"\b(?:min|max|clamp)\s*\(", body), f"Found min/max/clamp() in {name}: {body}")
+
+    def test_amap_lamp_label_layout_es5_and_css_compliance(self):
+        src = self._read_deck_file("amap_es56.js")
+        css = self._read_amap_style()
+
+        lbl_rule = re.search(r"\.amap \.lbl\{([^}]*)\}", css, re.DOTALL)
+        self.assertIsNotNone(lbl_rule, "Expected .amap .lbl CSS rule in deck/amap_es56.js")
+        self.assertIn("font-size:0.6875rem", lbl_rule.group(1))
+        self.assertIn(".amap g.lamp:hover .lbl,.amap g.lamp.sel .lbl,.amap.edit .lbl{opacity:1}", css)
+
+        # Verify layoutLampLabels() is wired into paintLamps(), _onResize, and _rootFontObserver
+        self.assertIn("this.layoutLampLabels();", src)
+        resize_block = re.search(r"_bindResize\(\)\s*\{.*?\n  \}\n", src, re.DOTALL)
+        self.assertIsNotNone(resize_block, "Expected _bindResize() in deck/amap_es56.js")
+        self.assertGreaterEqual(
+            resize_block.group(0).count("self.layoutLampLabels();"),
+            2,
+            "Expected self.layoutLampLabels() in both _onResize and _rootFontObserver",
+        )
+
+        # Verify newly added lamp label layout helpers are strictly Chrome 56 ES5 compliant
+        layout_block = re.search(
+            r"  _lampLabelMaxWidth\(.*?\n  paintEntity\(e\) \{",
+            src,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(layout_block, "Expected _lampLabelMaxWidth..layoutLampLabels block in deck/amap_es56.js")
+        body = layout_block.group(0)
+        for forbidden, label in (
+            (r"\blet\s+", "let"),
+            (r"\bconst\s+", "const"),
+            (r"=>", "arrow function"),
+            (r"`", "template literal"),
+            (r"\?\.", "optional chaining"),
+            (r"\?\?", "nullish coalescing"),
+            (r"\.\.\.", "spread/rest"),
+            (r"Number\.isFinite", "Number.isFinite"),
+        ):
+            self.assertIsNone(
+                re.search(forbidden, body),
+                f"Found non-ES5 syntax ({label}) in lamp label layout helpers",
+            )
+
+    def test_auth_overlay_scroll_wrap_and_rem_scaling_rules(self):
+        css = self._read_index_style()
+        html = self._read_deck_file("index.html")
+
+        ui_auth_input = re.search(r"(?:^|\n)\.ui-auth-input\{([^}]*)\}", css)
+        self.assertIsNotNone(ui_auth_input, "Expected .ui-auth-input CSS rule in deck/index.html")
+        ui_auth_body = ui_auth_input.group(1)
+        for prop in ("font-size:0.8125rem", "box-sizing:border-box", "max-width:100%"):
+            self.assertIn(prop, ui_auth_body, f"Missing {prop} in .ui-auth-input: {ui_auth_body}")
+
+        field_err = re.search(r"(?:^|\n)\.field-err\{([^}]*)\}", css)
+        self.assertIsNotNone(field_err, "Expected .field-err CSS rule in deck/index.html")
+        field_err_body = field_err.group(1)
+        for prop in (
+            "max-width:100%",
+            "white-space:normal",
+            "overflow-wrap:break-word",
+            "word-wrap:break-word",
+            "word-break:break-word",
+        ):
+            self.assertIn(prop, field_err_body, f"Missing {prop} in .field-err: {field_err_body}")
+
+        prompt_match = re.search(r"window\.showDeckAuthPrompt=function\(reasonMsg\)\{.*?document\.body\.appendChild\(ov\);", html, re.DOTALL)
+        self.assertIsNotNone(prompt_match, "Expected window.showDeckAuthPrompt in deck/index.html")
+        prompt_src = prompt_match.group(0)
+
+        css_text_match = re.search(r'ov\.style\.cssText="([^"]+)"', prompt_src)
+        self.assertIsNotNone(css_text_match, "Expected ov.style.cssText in window.showDeckAuthPrompt")
+        ov_css = css_text_match.group(1)
+        for prop in (
+            "position:fixed",
+            "top:0",
+            "right:0",
+            "bottom:0",
+            "left:0",
+            "display:flex",
+            "align-items:flex-start",
+            "justify-content:center",
+            "overflow-x:hidden",
+            "overflow-y:auto",
+            "padding:16px",
+            "box-sizing:border-box",
+        ):
+            self.assertIn(prop, ov_css, f"Missing {prop} in #deckAuthOverlay cssText: {ov_css}")
+        self.assertNotIn("align-items:center", ov_css)
+
+        card_match = re.search(r'<div style="([^"]+)">\'\+\s*\n\s*\'<div style="([^"]+)">GHOST DECK // AUTH REQUIRED</div>', prompt_src)
+        self.assertIsNotNone(card_match, "Expected auth card and heading styles in window.showDeckAuthPrompt")
+        card_css, heading_css = card_match.group(1), card_match.group(2)
+        for prop in ("margin:auto", "flex:0 0 auto", "min-width:0", "max-width:100%", "box-sizing:border-box"):
+            self.assertIn(prop, card_css, f"Missing {prop} in auth card style: {card_css}")
+        for prop in ("max-width:100%", "white-space:normal", "overflow-wrap:break-word", "word-wrap:break-word", "word-break:break-word"):
+            self.assertIn(prop, heading_css, f"Missing {prop} in auth heading style: {heading_css}")
+
+        label_match = re.search(r'<label for="deckAuthInput" style="([^"]+)">', prompt_src)
+        self.assertIsNotNone(label_match, "Expected <label for=\"deckAuthInput\"> in window.showDeckAuthPrompt")
+        label_css = label_match.group(1)
+        for prop in ("max-width:100%", "white-space:normal", "overflow-wrap:break-word", "word-wrap:break-word", "word-break:break-word"):
+            self.assertIn(prop, label_css, f"Missing {prop} in auth label style: {label_css}")
+
+        btn_match = re.search(r'<button id="deckAuthBtn" style="([^"]+)">', prompt_src)
+        self.assertIsNotNone(btn_match, "Expected #deckAuthBtn in window.showDeckAuthPrompt")
+        btn_css = btn_match.group(1)
+        for prop in (
+            "font-size:0.8125rem",
+            "line-height:1.3",
+            "box-sizing:border-box",
+            "max-width:100%",
+            "white-space:normal",
+            "overflow-wrap:break-word",
+            "word-wrap:break-word",
+        ):
+            self.assertIn(prop, btn_css, f"Missing {prop} in #deckAuthBtn style: {btn_css}")
+
+        # Chrome 56-safe properties only: no gap, grid, inset, aspect-ratio, overflow-wrap:anywhere, min/max/clamp(), or :focus-visible
+        for name, body in (
+            (".ui-auth-input", ui_auth_body),
+            (".field-err", field_err_body),
+            ("#deckAuthOverlay", ov_css),
+            ("auth card", card_css),
+            ("auth heading", heading_css),
+            ("auth label", label_css),
+            ("#deckAuthBtn", btn_css),
+        ):
+            self.assertIsNone(re.search(r"(?:^|;)\s*(?:row-|column-)?gap\s*:", body), f"Found CSS gap in {name}: {body}")
+            self.assertIsNone(re.search(r"display\s*:\s*(?:inline-)?grid\b", body), f"Found CSS grid in {name}: {body}")
+            self.assertIsNone(re.search(r"(?:^|;)\s*inset\s*:", body), f"Found CSS inset in {name}: {body}")
+            self.assertIsNone(re.search(r"(?:^|;)\s*aspect-ratio\s*:", body), f"Found aspect-ratio in {name}: {body}")
+            self.assertNotIn("overflow-wrap:anywhere", body, f"Found overflow-wrap:anywhere in {name}: {body}")
+            self.assertIsNone(re.search(r"\b(?:min|max|clamp)\s*\(", body), f"Found min/max/clamp() in {name}: {body}")
+            self.assertNotIn(":focus-visible", body, f"Found :focus-visible in {name}: {body}")
 
 
 @unittest.skipUnless(sync_playwright is not None, "playwright is not installed")
@@ -940,7 +1088,7 @@ class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
                     INS = {
                         contacts: {
                             "w:aa:bb:cc:dd:ee:01": {
-                                label: "HIGH-VOLUME-AP",
+                                label: "CORP_GUEST_WIFI_NORTH_TOWER_5GHZ",
                                 last_ago: 5,
                                 dwell_h: 12.0,
                                 slope: 0.1,
@@ -948,7 +1096,7 @@ class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
                                 hours: [0, 1, 5, 9, 10, 42, 99, 100, 250, 0, 0, 3, 18, 75, 120, 0, 2, 7, 14, 55, 88, 101, 0, 6]
                             },
                             "b:11:22:33:44:55:66": {
-                                label: "SPARSE-BEACON",
+                                label: "XFINITY_MESH_SECTOR_7_5G",
                                 last_ago: 45,
                                 dwell_h: 4.5,
                                 slope: -0.2,
@@ -973,8 +1121,24 @@ class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
                             var rows = Array.from(document.querySelectorAll('#presGrid .prow'));
                             var rowStats = [];
                             var clipped = [];
+                            var plClipped = [];
+                            var plTitles = [];
                             var labelsSeen = [];
                             for (var i = 0; i < rows.length; i++) {
+                                var pl = rows[i].querySelector('.pl');
+                                if (pl) {
+                                    var plText = (pl.textContent || '').trim();
+                                    var plTitle = pl.getAttribute('title') || '';
+                                    plTitles.push({ text: plText, title: plTitle });
+                                    if (pl.scrollWidth > pl.clientWidth + 0.5) {
+                                        plClipped.push({
+                                            row: i,
+                                            text: plText,
+                                            clientW: pl.clientWidth,
+                                            scrollW: pl.scrollWidth,
+                                        });
+                                    }
+                                }
                                 var cells = Array.from(rows[i].querySelectorAll('.ph i'));
                                 var widths = cells.map(c => c.getBoundingClientRect().width);
                                 rowStats.push({
@@ -1025,6 +1189,8 @@ class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
                                 docScrollW: docScrollW,
                                 rowStats: rowStats,
                                 clipped: clipped,
+                                plClipped: plClipped,
+                                plTitles: plTitles,
                                 labelsSeen: labelsSeen,
                             };
                         }"""
@@ -1034,6 +1200,15 @@ class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
                     self.assertIn("42", m["labelsSeen"])
                     self.assertIn("99+", m["labelsSeen"])
                     self.assertEqual(m["clipped"], [], f"Clipped .ph-n labels at {root_px}: {m['clipped']}")
+                    self.assertEqual(m["plClipped"], [], f"Clipped .prow .pl labels at {root_px}: {m['plClipped']}")
+                    self.assertEqual(len(m["plTitles"]), 2)
+                    for item in m["plTitles"]:
+                        self.assertTrue(item["title"], f"Empty .pl title at {root_px}: {item}")
+                        self.assertEqual(item["title"], item["text"], f"Mismatched .pl title at {root_px}: {item}")
+                    self.assertEqual(
+                        [item["title"] for item in m["plTitles"]],
+                        ["CORP_GUEST_WIFI_NORTH_TOWER_5GHZ", "XFINITY_MESH_SECTOR_7_5G"],
+                    )
                     self.assertEqual(len(m["rowStats"]), 2)
                     for idx, rs in enumerate(m["rowStats"]):
                         self.assertEqual(rs["count"], 24, f"Row {idx} expected 24 cells at {root_px}")
@@ -1574,6 +1749,106 @@ class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
                                     60.0,
                                     f"Expected compact single-row masthead at 1920x1080 @ 100% ({state_name}): {t_box}",
                                 )
+            finally:
+                ctx.close()
+
+    def test_mobile_statpill_sub_wraps_without_clipping_or_overflow(self):
+        status_texts = (
+            ("monitoring", "MONITORING · TB-X704V · STANDBY"),
+            ("alert_active", "ALERT ACTIVE · TB-X704V · STANDBY"),
+            ("cached_sync", "CACHED 12m AGO · SYNC · TB-X704V · STANDBY"),
+            ("contacts_live", "CONTACTS LIVE · TB-X704V · LIVE"),
+        )
+        viewports = (
+            (320, 568),
+            (360, 640),
+            (600, 960),
+        )
+        for vw, vh in viewports:
+            ctx, page = self._open_deck(vw, vh)
+            try:
+                page.evaluate("() => { if (typeof pauseLiveLink === 'function') pauseLiveLink(); }")
+                for root_px in ("16px", "32px"):
+                    page.evaluate("(sz) => { document.documentElement.style.fontSize = sz; }", root_px)
+                    for state_name, sub_text in status_texts:
+                        with self.subTest(viewport=f"{vw}x{vh}", root_font_size=root_px, state=state_name):
+                            m = page.evaluate(
+                                """(text) => {
+                                    const sub = document.getElementById('sub');
+                                    const statpill = document.getElementById('statpill');
+                                    const light = document.getElementById('light');
+                                    const word = document.getElementById('word');
+                                    const clockbox = document.getElementById('clockbox');
+                                    const ribbon = document.getElementById('ribbon');
+                                    const tbtns = document.getElementById('tbtns');
+                                    sub.textContent = text;
+                                    void sub.offsetHeight;
+                                    const rectOf = (el) => {
+                                        const r = el.getBoundingClientRect();
+                                        return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height };
+                                    };
+                                    const subCS = getComputedStyle(sub);
+                                    const statpillCS = getComputedStyle(statpill);
+                                    const clockCS = getComputedStyle(clockbox);
+                                    return {
+                                        vw: window.innerWidth,
+                                        docScrollW: document.documentElement.scrollWidth,
+                                        subScrollW: sub.scrollWidth,
+                                        subClientW: sub.clientWidth,
+                                        subWhiteSpace: subCS.whiteSpace,
+                                        subOverflow: subCS.overflow,
+                                        subRect: rectOf(sub),
+                                        statpillRect: rectOf(statpill),
+                                        statpillOrder: statpillCS.order,
+                                        clockOrder: clockCS.order,
+                                        lightRect: rectOf(light),
+                                        wordRect: rectOf(word),
+                                        clockRect: rectOf(clockbox),
+                                        ribbonRect: rectOf(ribbon),
+                                        tbtnsRect: rectOf(tbtns),
+                                    };
+                                }""",
+                                sub_text,
+                            )
+                            self.assertEqual(m["clockOrder"], "2")
+                            self.assertEqual(m["statpillOrder"], "3")
+                            self.assertEqual(m["subWhiteSpace"], "normal")
+                            self.assertEqual(m["subOverflow"], "visible")
+                            self.assertGreater(
+                                m["subClientW"],
+                                0,
+                                f"#sub collapsed to 0px width at {vw}x{vh} {root_px} {state_name}: {m}",
+                            )
+                            self.assertLessEqual(
+                                m["subScrollW"],
+                                m["subClientW"] + 1.0,
+                                f"#sub clipped horizontally at {vw}x{vh} {root_px} {state_name}: {m}",
+                            )
+                            self.assertLessEqual(
+                                m["docScrollW"],
+                                vw + 1.0,
+                                f"Document overflowed horizontally at {vw}x{vh} {root_px} {state_name}: {m}",
+                            )
+                            self.assertGreaterEqual(
+                                m["lightRect"]["width"],
+                                5.5,
+                                f"#light status LED shrank when #sub wrapped at {vw}x{vh} {root_px} {state_name}: {m}",
+                            )
+                            self.assertGreaterEqual(
+                                m["statpillRect"]["top"],
+                                m["wordRect"]["bottom"] - 0.5,
+                                f"#statpill should sit below #word at {vw}x{vh} {root_px} {state_name}: {m}",
+                            )
+                            self.assertGreaterEqual(
+                                m["statpillRect"]["top"],
+                                m["clockRect"]["bottom"] - 0.5,
+                                f"#statpill should sit below #clockbox at {vw}x{vh} {root_px} {state_name}: {m}",
+                            )
+                            self.assertLessEqual(
+                                m["statpillRect"]["bottom"],
+                                m["ribbonRect"]["top"] + 0.5,
+                                f"#statpill should sit above #ribbon at {vw}x{vh} {root_px} {state_name}: {m}",
+                            )
             finally:
                 ctx.close()
 
@@ -3231,6 +3506,450 @@ class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
                         self.assertLessEqual(rm["sheetRight"], rm["vw"] + tol)
             finally:
                 ctx.close()
+
+    def test_lte_ring_list_kv_keys_wrap_without_overflow(self):
+        ring_entries = [
+            {"name": "cap_20261230_040000.pcap.dlf", "size": 5242880},
+            {"name": "usb__cap_20261230_040000.pcap.dlf", "size": 10485760},
+        ]
+        viewports = ((320, 568), (360, 640))
+        for vw, vh in viewports:
+            ctx, page = self._open_deck(vw, vh)
+            try:
+                page.evaluate(
+                    """(entries) => {
+                        if (typeof pauseLiveLink === 'function') pauseLiveLink();
+                        if (typeof setView === 'function') {
+                            setView('lte');
+                        } else {
+                            var tab = document.querySelector('#tabs .tab[data-v="lte"]');
+                            if (tab) tab.click();
+                        }
+                        if (typeof M === 'object' && M) {
+                            M.ring = entries;
+                        }
+                        if (typeof renderLte === 'function') renderLte();
+                    }""",
+                    ring_entries,
+                )
+                page.wait_for_function(
+                    "() => document.querySelectorAll('#ringList .k').length === 2",
+                    timeout=5000,
+                )
+
+                for root_px in ("16px", "32px"):
+                    with self.subTest(viewport=f"{vw}x{vh}", root_font_size=root_px):
+                        page.evaluate("(sz) => { document.documentElement.style.fontSize = sz; }", root_px)
+                        page.wait_for_timeout(80)
+
+                        m = page.evaluate(
+                            """() => {
+                                var vlte = document.getElementById('v-lte');
+                                var ringList = document.getElementById('ringList');
+                                var rlRect = ringList.getBoundingClientRect();
+                                var keys = Array.from(ringList.querySelectorAll('.k')).map(function(el) {
+                                    var r = el.getBoundingClientRect();
+                                    return {
+                                        text: el.textContent.trim(),
+                                        clientW: el.clientWidth,
+                                        scrollW: el.scrollWidth,
+                                        left: r.left,
+                                        right: r.right,
+                                        height: r.height
+                                    };
+                                });
+                                var decKeys = Array.from(document.querySelectorAll('#decStats .k')).map(function(el) {
+                                    var r = el.getBoundingClientRect();
+                                    var cs = getComputedStyle(el);
+                                    return {
+                                        text: el.textContent.trim(),
+                                        clientW: el.clientWidth,
+                                        scrollW: el.scrollWidth,
+                                        height: r.height,
+                                        lineHeight: parseFloat(cs.lineHeight) || (parseFloat(cs.fontSize) * 1.2)
+                                    };
+                                });
+                                return {
+                                    vw: window.innerWidth,
+                                    docScrollW: document.documentElement.scrollWidth,
+                                    vlteClientW: vlte.clientWidth,
+                                    vlteScrollW: vlte.scrollWidth,
+                                    ringClientW: ringList.clientWidth,
+                                    ringScrollW: ringList.scrollWidth,
+                                    ringRight: rlRect.right,
+                                    keys: keys,
+                                    decKeys: decKeys
+                                };
+                            }"""
+                        )
+
+                        self.assertLessEqual(
+                            m["docScrollW"],
+                            vw + 0.5,
+                            f"Document overflowed horizontally at {vw}x{vh} @ {root_px}: {m}",
+                        )
+                        self.assertLessEqual(
+                            m["ringScrollW"],
+                            m["ringClientW"],
+                            f"#ringList overflowed horizontally at {vw}x{vh} @ {root_px}: {m}",
+                        )
+                        self.assertEqual(len(m["keys"]), 2)
+                        for k in m["keys"]:
+                            self.assertLessEqual(
+                                k["scrollW"],
+                                k["clientW"],
+                                f"#ringList .kv .k overflowed horizontally for {k['text']} at {vw}x{vh} @ {root_px}: {k}",
+                            )
+                            self.assertLessEqual(
+                                k["right"],
+                                m["ringRight"] + 0.5,
+                                f"#ringList .kv .k exceeded container right edge for {k['text']} at {vw}x{vh} @ {root_px}: {k}",
+                            )
+                        # Verify short .kv .k labels in #decStats remain single-line and non-overflowing
+                        sim_keys = [k for k in m["decKeys"] if k["text"] == "SIM"]
+                        self.assertEqual(len(sim_keys), 1, f"Expected SIM key in #decStats: {m['decKeys']}")
+                        self.assertLessEqual(sim_keys[0]["scrollW"], sim_keys[0]["clientW"])
+                        self.assertLess(
+                            sim_keys[0]["height"],
+                            sim_keys[0]["lineHeight"] * 1.5,
+                            f"Short label 'SIM' wrapped unexpectedly at {vw}x{vh} @ {root_px}: {sim_keys[0]}",
+                        )
+            finally:
+                ctx.close()
+
+    def test_amap_edit_mode_lamp_labels_zero_overlap_at_100_and_200pct(self):
+        viewports = (
+            (320, 568),
+            (360, 640),
+            (600, 960),
+            (960, 600),
+            (1280, 800),
+        )
+        for vw, vh in viewports:
+            ctx, page = self._open_map(vw, vh)
+            try:
+                # Turn all 17 default lights on at 100% brightness and enter edit mode
+                page.evaluate(
+                    """() => {
+                        var st = document.createElement('style');
+                        st.textContent = '.amap, .amap * { transition: none !important; }';
+                        document.head.appendChild(st);
+                        var core = window.amap.core;
+                        core.L.lights.forEach(function(l) {
+                            core.states[l.e] = {
+                                entity_id: l.e,
+                                state: 'on',
+                                attributes: {
+                                    friendly_name: core.nameFor(l.e),
+                                    brightness: 255
+                                }
+                            };
+                        });
+                        core.setEdit(true);
+                    }"""
+                )
+                page.wait_for_selector(".amap.edit", timeout=5000)
+
+                for root_px, expected_font_px in (("16px", 11.0), ("32px", 22.0)):
+                    with self.subTest(viewport=f"{vw}x{vh}", root_font_size=root_px):
+                        page.evaluate("(sz) => { document.documentElement.style.fontSize = sz; }", root_px)
+                        page.wait_for_timeout(100)
+
+                        metrics = page.evaluate(
+                            """() => {
+                                var core = window.amap.core;
+                                var svg = document.getElementById('svg');
+                                var svgR = svg.getBoundingClientRect();
+                                var lamps = core.L.lights.map(function(l) {
+                                    var lbl = core._lampEls[l.e].lbl;
+                                    var b = lbl.getBBox();
+                                    var r = lbl.getBoundingClientRect();
+                                    var cs = getComputedStyle(lbl);
+                                    return {
+                                        e: l.e,
+                                        text: lbl.textContent,
+                                        opacity: parseFloat(cs.opacity),
+                                        fontSize: parseFloat(cs.fontSize),
+                                        textLength: lbl.getAttribute('textLength'),
+                                        lengthAdjust: lbl.getAttribute('lengthAdjust'),
+                                        anchor: lbl.getAttribute('text-anchor'),
+                                        box: { x: b.x, y: b.y, w: b.width, h: b.height },
+                                        rect: { left: r.left, right: r.right, top: r.top, bottom: r.bottom }
+                                    };
+                                });
+                                var rooms = [];
+                                core.L.rooms.forEach(function(rm) {
+                                    var els = core._roomEls[rm.id];
+                                    if (!els) return;
+                                    ['lab', 'stat'].forEach(function(k) {
+                                        var el = els[k];
+                                        if (!el || !el.textContent) return;
+                                        var b = el.getBBox();
+                                        var r = el.getBoundingClientRect();
+                                        rooms.push({
+                                            id: rm.id + '.' + k,
+                                            text: el.textContent,
+                                            box: { x: b.x, y: b.y, w: b.width, h: b.height },
+                                            rect: { left: r.left, right: r.right, top: r.top, bottom: r.bottom }
+                                        });
+                                    });
+                                });
+                                function boxOverlap(a, b) {
+                                    var ix = Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x);
+                                    var iy = Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y);
+                                    return ix > 0.01 && iy > 0.01 ? ix * iy : 0;
+                                }
+                                function rectOverlap(a, b) {
+                                    var ix = Math.min(a.right, b.right) - Math.max(a.left, b.left);
+                                    var iy = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
+                                    return ix > 0.25 && iy > 0.25 ? ix * iy : 0;
+                                }
+                                var lampSvgOverlaps = [];
+                                var lampScreenOverlaps = [];
+                                var roomSvgOverlaps = [];
+                                var roomScreenOverlaps = [];
+                                for (var i = 0; i < lamps.length; i++) {
+                                    for (var j = i + 1; j < lamps.length; j++) {
+                                        if (boxOverlap(lamps[i].box, lamps[j].box) > 0) {
+                                            lampSvgOverlaps.push([lamps[i].e, lamps[j].e]);
+                                        }
+                                        if (rectOverlap(lamps[i].rect, lamps[j].rect) > 0) {
+                                            lampScreenOverlaps.push([lamps[i].e, lamps[j].e]);
+                                        }
+                                    }
+                                    for (var k = 0; k < rooms.length; k++) {
+                                        if (boxOverlap(lamps[i].box, rooms[k].box) > 0) {
+                                            roomSvgOverlaps.push([lamps[i].e, rooms[k].id]);
+                                        }
+                                        if (rectOverlap(lamps[i].rect, rooms[k].rect) > 0) {
+                                            roomScreenOverlaps.push([lamps[i].e, rooms[k].id]);
+                                        }
+                                    }
+                                }
+                                return {
+                                    svgRect: { left: svgR.left, right: svgR.right, top: svgR.top, bottom: svgR.bottom },
+                                    lamps: lamps,
+                                    lampSvgOverlaps: lampSvgOverlaps,
+                                    lampScreenOverlaps: lampScreenOverlaps,
+                                    roomSvgOverlaps: roomSvgOverlaps,
+                                    roomScreenOverlaps: roomScreenOverlaps
+                                };
+                            }"""
+                        )
+
+                        self.assertEqual(len(metrics["lamps"]), 17)
+                        self.assertEqual(
+                            metrics["lampSvgOverlaps"],
+                            [],
+                            f"Lamp-vs-lamp SVG overlaps at {vw}x{vh} @ {root_px}: {metrics['lampSvgOverlaps']}",
+                        )
+                        self.assertEqual(
+                            metrics["lampScreenOverlaps"],
+                            [],
+                            f"Lamp-vs-lamp screen overlaps at {vw}x{vh} @ {root_px}: {metrics['lampScreenOverlaps']}",
+                        )
+                        self.assertEqual(
+                            metrics["roomSvgOverlaps"],
+                            [],
+                            f"Lamp-vs-room SVG overlaps at {vw}x{vh} @ {root_px}: {metrics['roomSvgOverlaps']}",
+                        )
+                        self.assertEqual(
+                            metrics["roomScreenOverlaps"],
+                            [],
+                            f"Lamp-vs-room screen overlaps at {vw}x{vh} @ {root_px}: {metrics['roomScreenOverlaps']}",
+                        )
+
+                        svg_rect = metrics["svgRect"]
+                        for lp in metrics["lamps"]:
+                            self.assertAlmostEqual(lp["opacity"], 1.0, delta=0.01, msg=f"Hidden label in edit mode: {lp}")
+                            self.assertAlmostEqual(
+                                lp["fontSize"],
+                                expected_font_px,
+                                delta=0.1,
+                                msg=f"Unexpected .lbl fontSize at {vw}x{vh} @ {root_px}: {lp}",
+                            )
+                            b = lp["box"]
+                            self.assertGreaterEqual(b["x"], -25.0 - 0.5, f"Lamp label left of viewBox: {lp}")
+                            self.assertLessEqual(b["x"] + b["w"], 1375.0 + 0.5, f"Lamp label right of viewBox: {lp}")
+                            self.assertGreaterEqual(b["y"], -25.0 - 0.5, f"Lamp label above viewBox: {lp}")
+                            self.assertLessEqual(b["y"] + b["h"], 825.0 + 0.5, f"Lamp label below viewBox: {lp}")
+
+                            r = lp["rect"]
+                            self.assertGreaterEqual(r["left"], svg_rect["left"] - 1.0, f"Lamp label clipped left of #svg: {lp}")
+                            self.assertLessEqual(r["right"], svg_rect["right"] + 1.0, f"Lamp label clipped right of #svg: {lp}")
+                            self.assertGreaterEqual(r["top"], svg_rect["top"] - 1.0, f"Lamp label clipped top of #svg: {lp}")
+                            self.assertLessEqual(r["bottom"], svg_rect["bottom"] + 1.0, f"Lamp label clipped bottom of #svg: {lp}")
+
+                if (vw, vh) == (1280, 800):
+                    # Verify stale textLength is cleared when a clamped label becomes short
+                    dyn = page.evaluate(
+                        """() => {
+                            var core = window.amap.core;
+                            document.documentElement.style.fontSize = '32px';
+                            core.layoutRoomLabels();
+                            core.layoutLampLabels();
+                            var ki1 = core._lampEls['light.kitchen_ki1'].lbl;
+                            var onTL = ki1.getAttribute('textLength');
+                            var onLA = ki1.getAttribute('lengthAdjust');
+                            // Reset to 16px and turn off so "Kitchen 1" fits naturally
+                            document.documentElement.style.fontSize = '16px';
+                            core.states['light.kitchen_ki1'].state = 'off';
+                            core.paintLamps();
+                            return {
+                                onTL: onTL,
+                                onLA: onLA,
+                                offText: ki1.textContent,
+                                offTL: ki1.getAttribute('textLength'),
+                                offLA: ki1.getAttribute('lengthAdjust')
+                            };
+                        }"""
+                    )
+                    self.assertIsNotNone(dyn["onTL"], f"Expected Kitchen 1 100% to clamp at 200%: {dyn}")
+                    self.assertEqual(dyn["onLA"], "spacingAndGlyphs")
+                    self.assertEqual(dyn["offText"], "Kitchen 1")
+                    self.assertIsNone(dyn["offTL"], f"Expected Kitchen 1 to clear textLength at 100%: {dyn}")
+                    self.assertIsNone(dyn["offLA"], f"Expected Kitchen 1 to clear lengthAdjust at 100%: {dyn}")
+            finally:
+                ctx.close()
+
+    def test_auth_overlay_reflow_scroll_and_2x_scaling(self):
+        viewports = (
+            (320, 568),
+            (360, 640),
+            (568, 320),
+            (640, 360),
+        )
+        tol = 1.0
+        for vw, vh in viewports:
+            for with_401 in (False, True):
+                ctx, page = self._open_deck(vw, vh)
+                try:
+                    if with_401:
+                        page.route(
+                            "**/api/version*",
+                            lambda route: route.fulfill(
+                                status=401,
+                                content_type="application/json",
+                                headers={"WWW-Authenticate": 'Bearer realm="ghost-deck"'},
+                                body='{"error":"unauthorized"}',
+                            ),
+                        )
+                    page.evaluate("() => { window.showDeckAuthPrompt(); }")
+                    page.wait_for_selector("#deckAuthOverlay #deckAuthBtn", timeout=5000)
+
+                    if with_401:
+                        page.fill("#deckAuthInput", "invalid-token-401")
+                        page.click("#deckAuthBtn")
+                        page.wait_for_function(
+                            "() => (document.getElementById('deckAuthErr').textContent || '').indexOf('HTTP 401') !== -1",
+                            timeout=5000,
+                        )
+
+                    font_sizes = {}
+                    for root_px in ("16px", "32px"):
+                        with self.subTest(viewport=f"{vw}x{vh}", with_401=with_401, root_font_size=root_px):
+                            page.evaluate("(sz) => { document.documentElement.style.fontSize = sz; }", root_px)
+                            page.wait_for_timeout(60)
+
+                            m = page.evaluate(
+                                """() => {
+                                    var ov = document.getElementById('deckAuthOverlay');
+                                    var card = ov.firstElementChild;
+                                    var heading = card.firstElementChild;
+                                    var label = card.querySelector('label[for="deckAuthInput"]');
+                                    var inp = document.getElementById('deckAuthInput');
+                                    var err = document.getElementById('deckAuthErr');
+                                    var btn = document.getElementById('deckAuthBtn');
+
+                                    ov.scrollTop = 0;
+                                    var ovr = ov.getBoundingClientRect();
+                                    var cardTopR = card.getBoundingClientRect();
+                                    var headTopR = heading.getBoundingClientRect();
+                                    var labelR = label.getBoundingClientRect();
+                                    var inpR = inp.getBoundingClientRect();
+                                    var errR = err.getBoundingClientRect();
+
+                                    var maxScroll = Math.max(0, ov.scrollHeight - ov.clientHeight);
+                                    ov.scrollTop = maxScroll;
+                                    var btnBotR = btn.getBoundingClientRect();
+                                    var cardBotR = card.getBoundingClientRect();
+
+                                    return {
+                                        vw: window.innerWidth,
+                                        vh: window.innerHeight,
+                                        docScrollW: document.documentElement.scrollWidth,
+                                        ovClientW: ov.clientWidth,
+                                        ovScrollW: ov.scrollWidth,
+                                        ovClientH: ov.clientHeight,
+                                        ovScrollH: ov.scrollHeight,
+                                        ovTop: ovr.top,
+                                        ovBottom: ovr.bottom,
+                                        ovLeft: ovr.left,
+                                        ovRight: ovr.right,
+                                        cardScrollW: card.scrollWidth,
+                                        cardClientW: card.clientWidth,
+                                        cardLeft: cardTopR.left,
+                                        cardRight: cardTopR.right,
+                                        cardTopAt0: cardTopR.top,
+                                        cardBottomAtMax: cardBotR.bottom,
+                                        headTopAt0: headTopR.top,
+                                        headScrollW: heading.scrollWidth,
+                                        headClientW: heading.clientWidth,
+                                        headRight: headTopR.right,
+                                        labelScrollW: label.scrollWidth,
+                                        labelClientW: label.clientWidth,
+                                        labelRight: labelR.right,
+                                        inpRight: inpR.right,
+                                        errScrollW: err.scrollWidth,
+                                        errClientW: err.clientWidth,
+                                        errRight: errR.right,
+                                        errText: err.textContent,
+                                        btnScrollW: btn.scrollWidth,
+                                        btnClientW: btn.clientWidth,
+                                        btnRight: btnBotR.right,
+                                        btnTopAtMax: btnBotR.top,
+                                        btnBottomAtMax: btnBotR.bottom,
+                                        btnFontSize: parseFloat(getComputedStyle(btn).fontSize),
+                                        inpFontSize: parseFloat(getComputedStyle(inp).fontSize)
+                                    };
+                                }"""
+                            )
+                            font_sizes[root_px] = (m["btnFontSize"], m["inpFontSize"])
+
+                            # Zero horizontal overflow across document, overlay, card, and controls
+                            self.assertLessEqual(m["docScrollW"], m["vw"] + tol, f"Document overflow: {m}")
+                            self.assertLessEqual(m["ovScrollW"], m["ovClientW"] + tol, f"Overlay horizontal overflow: {m}")
+                            self.assertLessEqual(m["cardScrollW"], m["cardClientW"] + tol, f"Card horizontal overflow: {m}")
+                            self.assertGreaterEqual(m["cardLeft"], m["ovLeft"] - tol, f"Card clipped left: {m}")
+                            self.assertLessEqual(m["cardRight"], m["ovRight"] + tol, f"Card clipped right: {m}")
+                            self.assertLessEqual(m["headScrollW"], m["headClientW"] + tol, f"Heading overflow: {m}")
+                            self.assertLessEqual(m["headRight"], m["cardRight"] + tol, f"Heading outside card: {m}")
+                            self.assertLessEqual(m["labelScrollW"], m["labelClientW"] + tol, f"Label overflow: {m}")
+                            self.assertLessEqual(m["labelRight"], m["cardRight"] + tol, f"Label outside card: {m}")
+                            self.assertLessEqual(m["inpRight"], m["cardRight"] + tol, f"Input outside card: {m}")
+                            self.assertLessEqual(m["errScrollW"], m["errClientW"] + tol, f"Error alert overflow: {m}")
+                            self.assertLessEqual(m["errRight"], m["cardRight"] + tol, f"Error alert outside card: {m}")
+                            self.assertLessEqual(m["btnScrollW"], m["btnClientW"] + tol, f"Button overflow: {m}")
+                            self.assertLessEqual(m["btnRight"], m["cardRight"] + tol, f"Button outside card: {m}")
+
+                            # Top and bottom controls reachable without top clipping
+                            self.assertGreaterEqual(m["cardTopAt0"], m["ovTop"] - tol, f"Card clipped at top (scrollTop=0): {m}")
+                            self.assertGreaterEqual(m["headTopAt0"], m["ovTop"] - tol, f"Heading clipped at top (scrollTop=0): {m}")
+                            self.assertGreaterEqual(m["btnTopAtMax"], m["ovTop"] - tol, f"Button above viewport at max scroll: {m}")
+                            self.assertLessEqual(m["btnBottomAtMax"], m["ovBottom"] + tol, f"Button clipped at bottom at max scroll: {m}")
+
+                            if with_401:
+                                self.assertIn("/root/deck/deck_token", m["errText"])
+
+                    # Verify 16px baseline (13px) and exact 2x scaling (26px) at 32px root
+                    btn_16, inp_16 = font_sizes["16px"]
+                    btn_32, inp_32 = font_sizes["32px"]
+                    self.assertAlmostEqual(btn_16, 13.0, delta=0.1, msg=f"#deckAuthBtn 16px baseline mismatch at {vw}x{vh}")
+                    self.assertAlmostEqual(inp_16, 13.0, delta=0.1, msg=f"#deckAuthInput 16px baseline mismatch at {vw}x{vh}")
+                    self.assertAlmostEqual(btn_32, btn_16 * 2.0, delta=0.2, msg=f"#deckAuthBtn 2x scaling failed at {vw}x{vh}")
+                    self.assertAlmostEqual(inp_32, inp_16 * 2.0, delta=0.2, msg=f"#deckAuthInput 2x scaling failed at {vw}x{vh}")
+                finally:
+                    ctx.close()
 
 
 if __name__ == "__main__":

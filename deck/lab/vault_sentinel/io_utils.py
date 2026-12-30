@@ -18,6 +18,8 @@ from . import (
     ENV_OPT_IN,
     LAB_PROC_PATTERNS,
     PRODUCTION_PROC_PATTERNS,
+    VAULT_HASH_CHUNK_SIZE,
+    VAULT_MAX_FILE_BYTES,
 )
 
 try:
@@ -102,8 +104,17 @@ def write_json_atomic(
     _runtime_write_json_atomic(path, payload, mode=mode)
 
 
-def open_regular_readonly(path: Union[str, Path]) -> IO[str]:
-    """Open ``path`` for UTF-8 reading with ``O_NOFOLLOW``, ``O_NONBLOCK``, and ``S_ISREG`` checks.
+def open_regular_readonly(
+    path: Union[str, Path],
+    binary: bool = False,
+    *,
+    errors: str = "strict",
+) -> IO[Any]:
+    """Open ``path`` for reading with ``O_NOFOLLOW``, ``O_NONBLOCK``, and ``S_ISREG`` checks.
+
+    When ``binary`` is False (default), returns a UTF-8 text stream (``"r"``)
+    using the given ``errors`` handler; when True, returns a binary stream
+    (``"rb"``).
 
     Raises ``OSError(errno.ELOOP, ...)`` for symlinks, ``FileNotFoundError`` if
     missing, and ``OSError(errno.EINVAL, ...)`` if the target or opened
@@ -132,13 +143,92 @@ def open_regular_readonly(path: Union[str, Path]) -> IO[str]:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise OSError(errno.EINVAL, "not a regular file", target_str)
-        return os.fdopen(fd, "r", encoding="utf-8")
+        if binary:
+            return os.fdopen(fd, "rb")
+        return os.fdopen(fd, "r", encoding="utf-8", errors=errors)
     except BaseException:
         try:
             os.close(fd)
         except OSError:
             pass
         raise
+
+
+def copy_regular_file_bounded(
+    src: Union[str, Path],
+    dst: Union[str, Path],
+    max_bytes: int = VAULT_MAX_FILE_BYTES,
+    chunk_size: int = VAULT_HASH_CHUNK_SIZE,
+) -> int:
+    """Stream-copy a regular file from ``src`` to ``dst`` with symlink/FIFO and byte-cap enforcement.
+
+    Opens ``src`` via ``open_regular_readonly(src, binary=True)``, verifies
+    ``fstat`` size against ``max_bytes``, and streams ``chunk_size`` chunks into
+    ``dst`` opened with ``O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_NONBLOCK``.
+    Unlinks ``dst`` and raises ``ValueError`` if bytes exceed ``max_bytes``.
+    Returns the total number of bytes copied.
+    """
+    if max_bytes < 0:
+        raise ValueError(f"max_bytes must be >= 0 (got {max_bytes})")
+    if chunk_size <= 0:
+        raise ValueError(f"chunk_size must be > 0 (got {chunk_size})")
+
+    dst_str = os.fspath(dst)
+    with open_regular_readonly(src, binary=True) as src_fh:
+        src_st = os.fstat(src_fh.fileno())
+        if src_st.st_size > max_bytes:
+            raise ValueError(
+                f"file exceeds max_bytes ({src_st.st_size} > {max_bytes}): {src}"
+            )
+
+        dst_flags = (
+            os.O_WRONLY
+            | os.O_CREAT
+            | os.O_TRUNC
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+        )
+        try:
+            dst_fd = os.open(dst_str, dst_flags, 0o644)
+        except OSError as exc:
+            if exc.errno in (errno.EISDIR, errno.ENXIO):
+                raise OSError(errno.EINVAL, "not a regular file", dst_str) from exc
+            raise
+
+        dst_fd_owned = True
+        created_regular = False
+        try:
+            dst_st = os.fstat(dst_fd)
+            if not stat.S_ISREG(dst_st.st_mode):
+                raise OSError(errno.EINVAL, "not a regular file", dst_str)
+            created_regular = True
+            dst_fh = os.fdopen(dst_fd, "wb")
+            dst_fd_owned = False
+            with dst_fh:
+                total = 0
+                while True:
+                    chunk = src_fh.read(chunk_size)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > max_bytes:
+                        raise ValueError(
+                            f"file exceeds max_bytes ({total} > {max_bytes}): {src}"
+                        )
+                    dst_fh.write(chunk)
+        except BaseException:
+            if dst_fd_owned:
+                try:
+                    os.close(dst_fd)
+                except OSError:
+                    pass
+            if created_regular:
+                try:
+                    os.unlink(dst_str)
+                except OSError:
+                    pass
+            raise
+    return total
 
 
 def write_jsonl_durable_new(
@@ -396,6 +486,7 @@ __all__ = [
     "append_jsonl",
     "append_jsonl_durable",
     "compute_cpu_overhead_pct",
+    "copy_regular_file_bounded",
     "enforce_out_cap",
     "is_lock_held",
     "is_opt_in_enabled",

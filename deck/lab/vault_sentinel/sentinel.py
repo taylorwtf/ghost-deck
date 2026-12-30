@@ -21,6 +21,7 @@ import os
 import re
 import select
 import signal
+import stat
 import subprocess
 import time
 from collections import deque
@@ -46,6 +47,7 @@ from .io_utils import (
     append_bounded_jsonl,
     compute_cpu_overhead_pct,
     measure_pipeline_rss_mb,
+    open_regular_readonly,
     process_cpu_seconds,
     utc_iso,
     write_json_atomic,
@@ -64,6 +66,7 @@ _FATAL_TRACE_PIPE_ERRNOS = frozenset(
         errno.EPERM,
         errno.ENODEV,
         errno.ENOENT,
+        errno.ELOOP,
     }
 )
 
@@ -103,11 +106,94 @@ def _read_vmstat_oom_kill(proc_root: Union[str, Path] = "/proc") -> Optional[int
     return None
 
 
-def _read_text_opt(path: Path) -> Optional[str]:
+def _lstat_opt(path: Path) -> Optional[os.stat_result]:
     try:
-        return path.read_text(encoding="utf-8", errors="replace").strip()
+        return os.lstat(os.fspath(path))
     except OSError:
         return None
+
+
+def _read_text_opt(path: Path) -> Optional[str]:
+    try:
+        with open_regular_readonly(path, errors="replace") as fh:
+            return fh.read().strip()
+    except OSError:
+        return None
+
+
+def _write_regular_ascii(path: Path, text: str) -> None:
+    """Write ASCII ``text`` to an existing regular file with symlink and FIFO guards."""
+    target_str = os.fspath(path)
+    pre_st = os.lstat(target_str)
+    if stat.S_ISLNK(pre_st.st_mode):
+        raise OSError(errno.ELOOP, "refusing symlink file", target_str)
+    if not stat.S_ISREG(pre_st.st_mode):
+        raise OSError(errno.EINVAL, "not a regular file", target_str)
+
+    flags = (
+        os.O_WRONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
+    try:
+        fd = os.open(target_str, flags)
+    except OSError as exc:
+        if exc.errno in (errno.EISDIR, errno.ENXIO):
+            raise OSError(errno.EINVAL, "not a regular file", target_str) from exc
+        raise
+
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, "not a regular file", target_str)
+        try:
+            os.ftruncate(fd, 0)
+        except OSError:
+            # Virtual filesystems (tracefs/debugfs/sysfs) may reject ftruncate.
+            pass
+        data = text.encode("ascii")
+        view = memoryview(data)
+        written = 0
+        while written < len(data):
+            n = os.write(fd, view[written:])
+            if n <= 0:
+                raise OSError(errno.EIO, "short write", target_str)
+            written += n
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def _open_trace_pipe(pipe_path: Path) -> int:
+    """Open ``trace_pipe`` non-blocking with ``O_NOFOLLOW`` and ``S_ISREG``/``S_ISFIFO`` checks."""
+    target_str = os.fspath(pipe_path)
+    pre_st = os.lstat(target_str)
+    if stat.S_ISLNK(pre_st.st_mode):
+        raise OSError(errno.ELOOP, "refusing symlink trace_pipe", target_str)
+    if not (stat.S_ISREG(pre_st.st_mode) or stat.S_ISFIFO(pre_st.st_mode)):
+        raise OSError(errno.EINVAL, "trace_pipe is not a regular file or FIFO", target_str)
+
+    flags = (
+        os.O_RDONLY
+        | os.O_NONBLOCK
+        | getattr(os, "O_NOFOLLOW", 0)
+    )
+    fd = os.open(target_str, flags)
+    try:
+        st = os.fstat(fd)
+        if not (stat.S_ISREG(st.st_mode) or stat.S_ISFIFO(st.st_mode)):
+            raise OSError(
+                errno.EINVAL, "trace_pipe is not a regular file or FIFO", target_str
+            )
+        return fd
+    except BaseException:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
 
 
 def check_debugfs_mounts(
@@ -198,7 +284,8 @@ def probe_debugfs_tracing(
         entries: List[Dict[str, Any]] = []
         for ev in ev_names:
             enable_path = events_dir / subsys / ev / "enable"
-            exists = enable_path.is_file()
+            enable_st = _lstat_opt(enable_path)
+            exists = bool(enable_st is not None and stat.S_ISREG(enable_st.st_mode))
             readable = bool(exists and os.access(str(enable_path), os.R_OK))
             writable = bool(exists and os.access(str(enable_path), os.W_OK))
             if readable and writable:
@@ -215,13 +302,22 @@ def probe_debugfs_tracing(
         curated_available[subsys] = entries
 
     trace_pipe_path = resolved / "trace_pipe"
+    trace_pipe_st = _lstat_opt(trace_pipe_path)
     trace_pipe_readable = bool(
-        trace_pipe_path.exists()
-        and not trace_pipe_path.is_dir()
+        trace_pipe_st is not None
+        and (
+            stat.S_ISREG(trace_pipe_st.st_mode)
+            or stat.S_ISFIFO(trace_pipe_st.st_mode)
+        )
         and os.access(str(trace_pipe_path), os.R_OK)
     )
     trace_path = resolved / "trace"
-    trace_readable = bool(trace_path.is_file() and os.access(str(trace_path), os.R_OK))
+    trace_st = _lstat_opt(trace_path)
+    trace_readable = bool(
+        trace_st is not None
+        and stat.S_ISREG(trace_st.st_mode)
+        and os.access(str(trace_path), os.R_OK)
+    )
 
     ready = controllable > 0 and trace_pipe_readable
     reason = (
@@ -441,14 +537,15 @@ class TracepointSentinel:
         for subsys, ev_names in self.curated.items():
             for ev in ev_names:
                 enable_path = events_dir / subsys / ev / "enable"
-                if not enable_path.is_file():
+                enable_st = _lstat_opt(enable_path)
+                if enable_st is None or not stat.S_ISREG(enable_st.st_mode):
                     continue
                 cur_val = _read_text_opt(enable_path)
                 if cur_val is None:
                     continue
                 if cur_val == "0":
                     try:
-                        enable_path.write_text("1\n", encoding="ascii")
+                        _write_regular_ascii(enable_path, "1\n")
                         self._enabled_paths.append(enable_path)
                         enabled_names.append(ev)
                     except OSError:
@@ -465,7 +562,7 @@ class TracepointSentinel:
         failed: List[str] = []
         for enable_path in list(self._enabled_paths):
             try:
-                enable_path.write_text("0\n", encoding="ascii")
+                _write_regular_ascii(enable_path, "0\n")
                 disabled += 1
             except OSError:
                 failed.append(str(enable_path))
@@ -550,10 +647,11 @@ class TracepointSentinel:
 
     def _read_and_clear_trace(self, trace_path: Path) -> str:
         """Consume up to ``max_trace_read_bytes`` from ``trace_pipe`` (or fixture ``trace``)."""
+        trace_path_st = _lstat_opt(trace_path)
         if trace_path.name == "trace_pipe":
             pipe_path = trace_path
             fallback_path = trace_path.parent / "trace"
-        elif trace_path.is_dir():
+        elif trace_path_st is not None and stat.S_ISDIR(trace_path_st.st_mode):
             pipe_path = trace_path / "trace_pipe"
             fallback_path = trace_path / "trace"
         else:
@@ -562,15 +660,17 @@ class TracepointSentinel:
 
         # Prefer non-blocking trace_pipe so the kernel atomically consumes events
         # without a read-then-truncate race window. Never silently fall back to
-        # the non-consuming trace buffer when trace_pipe exists and fails to open.
-        if pipe_path.exists() and not pipe_path.is_dir():
+        # the non-consuming trace buffer when trace_pipe exists (including symlinks)
+        # and fails to open.
+        pipe_st = _lstat_opt(pipe_path)
+        if pipe_st is not None and not stat.S_ISDIR(pipe_st.st_mode):
             if self._trace_pipe_fd is not None:
                 raw = self._read_nonblocking_fd(self._trace_pipe_fd)
                 return self._extract_complete_trace_lines(raw)
 
             fd: Optional[int] = None
             try:
-                fd = os.open(str(pipe_path), os.O_RDONLY | os.O_NONBLOCK)
+                fd = _open_trace_pipe(pipe_path)
             except OSError as exc:
                 self._trace_pipe_errors += 1
                 if exc.errno in _FATAL_TRACE_PIPE_ERRNOS:
@@ -593,28 +693,70 @@ class TracepointSentinel:
 
         # Fallback restricted to synthetic temp-dir fixtures without trace_pipe:
         # track a per-instance byte offset so non-truncated reads do not re-count.
+        fallback_str = os.fspath(fallback_path)
+        fallback_pre_st = _lstat_opt(fallback_path)
+        if fallback_pre_st is None or not stat.S_ISREG(fallback_pre_st.st_mode):
+            return ""
+
+        read_flags = (
+            os.O_RDONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+        )
         try:
-            file_size = fallback_path.stat().st_size
+            read_fd = os.open(fallback_str, read_flags)
         except OSError:
             return ""
 
-        offset = self._trace_fallback_offsets.get(fallback_path, 0)
-        if file_size < offset:
-            offset = 0
-
         try:
-            with open(fallback_path, "rb") as fh:
-                fh.seek(offset)
-                raw = fh.read(self.max_trace_read_bytes)
+            fd_st = os.fstat(read_fd)
+            if not stat.S_ISREG(fd_st.st_mode):
+                return ""
+            file_size = fd_st.st_size
+            offset = self._trace_fallback_offsets.get(fallback_path, 0)
+            if file_size < offset:
+                offset = 0
+            if offset > 0:
+                os.lseek(read_fd, offset, os.SEEK_SET)
+            chunks: List[bytes] = []
+            remaining = self.max_trace_read_bytes
+            while remaining > 0:
+                chunk = os.read(read_fd, min(65536, remaining))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                remaining -= len(chunk)
+            raw = b"".join(chunks)
         except OSError:
             return ""
-
-        if self.truncate_trace_fallback:
+        finally:
             try:
-                trunc_fd = os.open(str(fallback_path), os.O_WRONLY | os.O_TRUNC)
-                os.close(trunc_fd)
+                os.close(read_fd)
             except OSError:
                 pass
+
+        if self.truncate_trace_fallback:
+            trunc_flags = (
+                os.O_WRONLY
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_NONBLOCK", 0)
+            )
+            trunc_fd: Optional[int] = None
+            try:
+                trunc_pre_st = os.lstat(fallback_str)
+                if stat.S_ISREG(trunc_pre_st.st_mode):
+                    trunc_fd = os.open(fallback_str, trunc_flags)
+                    trunc_st = os.fstat(trunc_fd)
+                    if stat.S_ISREG(trunc_st.st_mode):
+                        os.ftruncate(trunc_fd, 0)
+            except OSError:
+                pass
+            finally:
+                if trunc_fd is not None:
+                    try:
+                        os.close(trunc_fd)
+                    except OSError:
+                        pass
             self._trace_fallback_offsets[fallback_path] = 0
         else:
             self._trace_fallback_offsets[fallback_path] = offset + len(raw)
@@ -632,14 +774,26 @@ class TracepointSentinel:
         soak_path = self.out_dir / DEFAULT_SOAK_REPORT_PATH.name
 
         resolved = resolve_tracing_dir(self.tracing_dir_override)
+        resolved_pipe_st = (
+            _lstat_opt(resolved / "trace_pipe") if resolved is not None else None
+        )
+        resolved_trace_st = (
+            _lstat_opt(resolved / "trace") if resolved is not None else None
+        )
         has_trace_source = bool(
             resolved is not None
             and (
                 (
-                    (resolved / "trace_pipe").exists()
-                    and not (resolved / "trace_pipe").is_dir()
+                    resolved_pipe_st is not None
+                    and (
+                        stat.S_ISREG(resolved_pipe_st.st_mode)
+                        or stat.S_ISFIFO(resolved_pipe_st.st_mode)
+                    )
                 )
-                or (resolved / "trace").is_file()
+                or (
+                    resolved_trace_st is not None
+                    and stat.S_ISREG(resolved_trace_st.st_mode)
+                )
             )
         )
         if resolved is None or not has_trace_source:
@@ -729,11 +883,10 @@ class TracepointSentinel:
             trace_path = resolved / "trace"
             pipe_path = resolved / "trace_pipe"
             self._keep_trace_pipe_open = True
-            if pipe_path.exists() and not pipe_path.is_dir():
+            startup_pipe_st = _lstat_opt(pipe_path)
+            if startup_pipe_st is not None and not stat.S_ISDIR(startup_pipe_st.st_mode):
                 try:
-                    self._trace_pipe_fd = os.open(
-                        str(pipe_path), os.O_RDONLY | os.O_NONBLOCK
-                    )
+                    self._trace_pipe_fd = _open_trace_pipe(pipe_path)
                 except OSError:
                     self._trace_pipe_errors += 1
                     self._trace_pipe_fd = None

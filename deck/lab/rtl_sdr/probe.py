@@ -44,6 +44,13 @@ try:
         sample_pipeline_rss,
     )
     from ..runtime import write_json_atomic as _runtime_write_json_atomic
+    from ..validation import (
+        argparse_int,
+        argparse_positive_float,
+        require_bounded_float,
+        require_int,
+        require_positive_float,
+    )
 except ImportError:  # pragma: no cover - direct script execution inside chroot
     _pkg_dir = Path(__file__).resolve().parent
     _lab_dir = _pkg_dir.parent
@@ -64,6 +71,13 @@ except ImportError:  # pragma: no cover - direct script execution inside chroot
         sample_pipeline_rss,
     )
     from runtime import write_json_atomic as _runtime_write_json_atomic  # type: ignore
+    from validation import (  # type: ignore
+        argparse_int,
+        argparse_positive_float,
+        require_bounded_float,
+        require_int,
+        require_positive_float,
+    )
 
 
 _RE_FOUND_DEVICES = re.compile(r"Found\s+(\d+)\s+device\(s\)", re.IGNORECASE)
@@ -353,6 +367,18 @@ def run_rtl_test_probe(
     max_lost_bytes: int = DEFAULT_MAX_LOST_BYTES,
 ) -> Dict[str, Any]:
     """Execute local rtl_test binary for duration_sec and evaluate bulk stability."""
+    duration_sec = require_positive_float(duration_sec, "duration_sec")
+    sample_rate = require_int(sample_rate, "sample_rate", min_value=1)
+    device_index = require_int(device_index, "device_index", min_value=0)
+    max_loss_pct = require_bounded_float(
+        max_loss_pct,
+        "max_loss_pct",
+        min_value=0.0,
+        max_value=100.0,
+        clamp=False,
+    )
+    max_lost_bytes = require_int(max_lost_bytes, "max_lost_bytes", min_value=0)
+
     binary = rtl_test_bin or shutil.which("rtl_test")
     if not binary:
         return {
@@ -517,6 +543,18 @@ def run_probe(
     max_lost_bytes: int = DEFAULT_MAX_LOST_BYTES,
 ) -> Dict[str, Any]:
     """Run full hardware feasibility probe and write structured JSON report."""
+    duration_sec = require_positive_float(duration_sec, "duration_sec")
+    sample_rate = require_int(sample_rate, "sample_rate", min_value=1)
+    device_index = require_int(device_index, "device_index", min_value=0)
+    max_loss_pct = require_bounded_float(
+        max_loss_pct,
+        "max_loss_pct",
+        min_value=0.0,
+        max_value=100.0,
+        clamp=False,
+    )
+    max_lost_bytes = require_int(max_lost_bytes, "max_lost_bytes", min_value=0)
+
     ts_utc = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     ts_slug = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
 
@@ -814,19 +852,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--duration",
-        type=float,
+        type=argparse_positive_float,
         default=60.0,
         help="Duration in seconds for sustained rtl_test run (default: 60s for Gate 1).",
     )
     p.add_argument(
         "--sample-rate",
-        type=int,
+        type=argparse_int(min_value=1, name="sample_rate"),
         default=2048000,
         help="rtl_test sample rate in S/s (default: 2048000).",
     )
     p.add_argument(
         "--device-index",
-        type=int,
+        type=argparse_int(min_value=0, name="device_index"),
         default=0,
         help="RTL-SDR device index for rtl_test (default: 0).",
     )

@@ -1,6 +1,7 @@
 """Regression tests for Operator Rig wall-clock dt timing and inactive state gating."""
 
 import functools
+import json
 import re
 import threading
 import unittest
@@ -50,6 +51,7 @@ class TestOpRigStatic(unittest.TestCase):
         self.assertIn("lastTs:0", self.op_iife)
         self.assertIn("animT:0", self.op_iife)
         self.assertIn("domAcc:0", self.op_iife)
+        self.assertIn('imgSrc:""', self.op_iife)
         self.assertIn("Math.min(0.25,Math.max(0,", self.draw_body)
         self.assertIn("0.9*dt", self.draw_body)
         self.assertIn("OP_STATE.domAcc>=0.25", self.draw_body)
@@ -58,6 +60,8 @@ class TestOpRigStatic(unittest.TestCase):
         self.assertIn('shouldLoop&&VIEW==="hud"&&!document.hidden&&!OP_RAF', self.draw_body)
         self.assertIn('"PAUSED"', self.draw_body)
         self.assertIn('"STALE"', self.draw_body)
+        self.assertIn('"SLEEP"', self.draw_body)
+        self.assertIn('"#8b97ad"', self.draw_body)
         self.assertIn("OP_STATE.lastTs=0", self.draw_body)
         self.assertNotIn("OP_STATE.frame/60", self.draw_body)
         self.assertNotIn("OP_STATE.frame%15", self.draw_body)
@@ -953,6 +957,324 @@ class TestOpRigBrowser(unittest.TestCase):
             self.assertEqual(hb_res["opState"], "TRACKING 1")
 
             self.assertEqual(errors, [], f"Unexpected browser errors: {errors}")
+        finally:
+            ctx.close()
+
+    def test_open_op_drawer_skips_unchanged_portrait_reload_and_retries_on_error(self):
+        ctx = self.browser.new_context(viewport={"width": 1280, "height": 800})
+        page = ctx.new_page()
+        errors = []
+        portrait_reqs = []
+        page.on("pageerror", lambda err: errors.append(str(err)))
+        page.on(
+            "console",
+            lambda msg: errors.append(msg.text)
+            if msg.type == "error" and "/ws" not in msg.text
+            else None,
+        )
+        page.on(
+            "request",
+            lambda req: portrait_reqs.append(req.url)
+            if "/assets/operator_hud.webp" in req.url or "/assets/operator_rig.webp" in req.url
+            else None,
+        )
+        page.add_init_script(
+            """
+            (function() {
+                window.__opCanvasTexts = [];
+                window.__opDrawImages = 0;
+                var origFillText = CanvasRenderingContext2D.prototype.fillText;
+                CanvasRenderingContext2D.prototype.fillText = function(txt) {
+                    if (this.canvas && this.canvas.id === "opCanvas") {
+                        window.__opCanvasTexts.push(String(txt));
+                    }
+                    return origFillText.apply(this, arguments);
+                };
+                var origDrawImage = CanvasRenderingContext2D.prototype.drawImage;
+                CanvasRenderingContext2D.prototype.drawImage = function() {
+                    if (this.canvas && this.canvas.id === "opCanvas") {
+                        window.__opDrawImages++;
+                    }
+                    return origDrawImage.apply(this, arguments);
+                };
+            })();
+            """
+        )
+        _install_api_stubs(page)
+
+        ops = [
+            {
+                "name": "RECON01",
+                "portrait": "/assets/operator_hud.webp",
+                "video": "/assets/operator_splash.mp4",
+                "source": "local",
+            },
+            {
+                "name": "VANGUARD",
+                "portrait": "/assets/operator_rig.webp",
+                "video": "",
+                "source": "local",
+            },
+        ]
+        state = {"active": ops[0]}
+
+        def handle_op_api(route):
+            url = route.request.url
+            if "/api/operator/list" in url:
+                route.fulfill(
+                    status=200,
+                    content_type="application/json",
+                    body=json.dumps(
+                        {"active": state["active"], "items": ops, "grok_ready": False}
+                    ),
+                )
+            elif "/api/operator/select" in url:
+                payload = json.loads(route.request.post_data or "{}")
+                for op in ops:
+                    if op["portrait"] == payload.get("portrait"):
+                        state["active"] = op
+                        break
+                route.fulfill(
+                    status=200,
+                    content_type="application/json",
+                    body=json.dumps({"ok": True, "active": state["active"]}),
+                )
+            else:
+                route.fallback()
+
+        page.route("**/api/operator/**", handle_op_api)
+        try:
+            page.goto(f"{self.base_url}?boot=0", wait_until="domcontentloaded")
+            page.wait_for_selector("#enterB", timeout=5000)
+            page.evaluate("() => { var b = document.getElementById('bootz'); if (b && b.parentNode) b.parentNode.removeChild(b); }")
+            page.wait_for_function("() => window.__opDrawImages > 0", timeout=5000)
+            page.wait_for_timeout(150)
+
+            # Confirm initial portrait load completed.
+            initial_cache_busted = [u for u in portrait_reqs if "operator_hud.webp" in u and "t=" in u]
+            self.assertEqual(
+                len(initial_cache_busted),
+                1,
+                f"Expected 1 initial cache-busted portrait fetch, got: {initial_cache_busted}",
+            )
+
+            # Reset counters, open Operator Studio (#opBtn), and confirm zero extra portrait
+            # requests and zero LOADING OPERATOR... frames when portrait URL is unchanged.
+            page.evaluate("() => { window.__opCanvasTexts = []; }")
+            before_open_reqs = len(portrait_reqs)
+            page.click("#opBtn")
+            page.wait_for_function(
+                "() => document.getElementById('opDrawer').style.display === 'block'",
+                timeout=3000,
+            )
+            page.wait_for_timeout(350)
+
+            canvas_texts = page.evaluate("() => window.__opCanvasTexts.slice()")
+            cache_busted_after = [
+                u for u in portrait_reqs[before_open_reqs:] if "t=" in u
+            ]
+            self.assertEqual(
+                cache_busted_after,
+                [],
+                f"Opening #opBtn triggered unexpected cache-busted portrait reload(s): {cache_busted_after}",
+            )
+            loading_frames = [t for t in canvas_texts if "LOADING OPERATOR" in t]
+            self.assertEqual(
+                loading_frames,
+                [],
+                f"Opening #opBtn painted LOADING OPERATOR... frames: {loading_frames}",
+            )
+
+            # Switching to a different operator in #opRoster must still load the new portrait.
+            before_switch_reqs = len(portrait_reqs)
+            page.click('#opRoster .op-card[data-idx="1"]')
+            page.wait_for_function(
+                "() => document.getElementById('opTitle').textContent === 'OP · VANGUARD'",
+                timeout=3000,
+            )
+            page.wait_for_timeout(250)
+            rig_reqs = [
+                u for u in portrait_reqs[before_switch_reqs:]
+                if "operator_rig.webp" in u and "t=" in u
+            ]
+            self.assertEqual(
+                len(rig_reqs),
+                1,
+                f"Expected 1 cache-busted fetch when switching operator, got: {rig_reqs}",
+            )
+            self.assertEqual(errors, [], f"Unexpected browser errors: {errors}")
+        finally:
+            ctx.close()
+
+    def test_open_op_drawer_retries_portrait_after_load_error(self):
+        ctx = self.browser.new_context(viewport={"width": 1280, "height": 800})
+        page = ctx.new_page()
+        errors = []
+        portrait_reqs = []
+        fail_portrait = {"fail": True}
+        page.on("pageerror", lambda err: errors.append(str(err)))
+        page.on(
+            "request",
+            lambda req: portrait_reqs.append(req.url)
+            if "/assets/operator_hud.webp" in req.url and "t=" in req.url
+            else None,
+        )
+        page.add_init_script(
+            """
+            (function() {
+                window.__opCanvasTexts = [];
+                window.__opDrawImages = 0;
+                var origFillText = CanvasRenderingContext2D.prototype.fillText;
+                CanvasRenderingContext2D.prototype.fillText = function(txt) {
+                    if (this.canvas && this.canvas.id === "opCanvas") {
+                        window.__opCanvasTexts.push(String(txt));
+                    }
+                    return origFillText.apply(this, arguments);
+                };
+                var origDrawImage = CanvasRenderingContext2D.prototype.drawImage;
+                CanvasRenderingContext2D.prototype.drawImage = function() {
+                    if (this.canvas && this.canvas.id === "opCanvas") {
+                        window.__opDrawImages++;
+                    }
+                    return origDrawImage.apply(this, arguments);
+                };
+            })();
+            """
+        )
+        _install_api_stubs(page)
+        op = {
+            "name": "RECON01",
+            "portrait": "/assets/operator_hud.webp",
+            "video": "/assets/operator_splash.mp4",
+            "source": "local",
+        }
+        page.route(
+            "**/api/operator/list**",
+            lambda route: route.fulfill(
+                status=200,
+                content_type="application/json",
+                body=json.dumps({"active": op, "items": [op], "grok_ready": False}),
+            ),
+        )
+
+        def handle_portrait(route):
+            if fail_portrait["fail"] and "t=" in route.request.url:
+                route.abort()
+            else:
+                route.continue_()
+
+        page.route("**/assets/operator_hud.webp**", handle_portrait)
+        try:
+            page.goto(f"{self.base_url}?boot=0", wait_until="domcontentloaded")
+            page.wait_for_selector("#enterB", timeout=5000)
+            page.evaluate("() => { var b = document.getElementById('bootz'); if (b && b.parentNode) b.parentNode.removeChild(b); }")
+            page.wait_for_function(
+                "() => window.__opCanvasTexts.some(function(t){ return t.indexOf('PORTRAIT UNAVAILABLE') >= 0; })",
+                timeout=5000,
+            )
+            self.assertEqual(len(portrait_reqs), 1)
+            self.assertEqual(page.evaluate("() => window.__opDrawImages"), 0)
+
+            # Recover portrait asset and reopen Operator Studio -> must retry and render portrait.
+            fail_portrait["fail"] = False
+            page.click("#opBtn")
+            page.wait_for_function("() => window.__opDrawImages > 0", timeout=5000)
+            self.assertEqual(
+                len(portrait_reqs),
+                2,
+                f"Expected retry portrait fetch after imgError, got: {portrait_reqs}",
+            )
+            self.assertEqual(errors, [], f"Unexpected browser errors: {errors}")
+        finally:
+            ctx.close()
+
+    def test_sleep_mode_shows_muted_sleep_status_in_op_state(self):
+        ctx, page, errors = self._open_controlled_hud_page()
+        try:
+            res = page.evaluate(
+                """() => {
+                    var origDateNow = Date.now;
+                    var simNow = 1766000000000;
+                    var rafTs = 1000;
+                    Date.now = function() { return simNow; };
+                    try {
+                        function stepFrames(n) {
+                            for (var k = 0; k < n; k++) {
+                                rafTs += 16.6667;
+                                simNow += 17;
+                                window.__opRigCb(rafTs);
+                            }
+                        }
+
+                        window.VIEW = "hud";
+                        window.TM.on = false;
+                        window.TM.play = false;
+                        window.IS_CACHED = false;
+                        window.lastMsg = simNow;
+                        window.HUD_HOVER = null;
+                        window.DRAWK = null;
+                        window.HUD_CONS = [
+                            { skey: "w:1", id: "AP1", type: "WIFI BSS", mhz: 2437, sig: -48 },
+                            { skey: "w:2", id: "AP2", type: "WIFI BSS", mhz: 5180, sig: -60 }
+                        ];
+
+                        // Active patrol mode -> TRACKING 2 in cyan (#2dccd3)
+                        window.SCENE = "patrol";
+                        stepFrames(20);
+                        var stEl = document.getElementById("opState");
+                        var patrol = {
+                            text: stEl.textContent,
+                            color: getComputedStyle(stEl).color
+                        };
+
+                        // Enter SLEEP mode with fresh telemetry -> SLEEP in muted #8b97ad
+                        window.SCENE = "sleep";
+                        stepFrames(5);
+                        var sleepFresh = {
+                            text: stEl.textContent,
+                            color: getComputedStyle(stEl).color
+                        };
+
+                        // SLEEP with zero contacts -> still SLEEP in muted #8b97ad
+                        window.HUD_CONS = [];
+                        stepFrames(5);
+                        var sleepEmpty = {
+                            text: stEl.textContent,
+                            color: getComputedStyle(stEl).color
+                        };
+
+                        // Return to patrol with contacts -> TRACKING 2 in cyan (#2dccd3)
+                        window.HUD_CONS = [
+                            { skey: "w:1", id: "AP1", type: "WIFI BSS", mhz: 2437, sig: -48 },
+                            { skey: "w:2", id: "AP2", type: "WIFI BSS", mhz: 5180, sig: -60 }
+                        ];
+                        window.SCENE = "patrol";
+                        stepFrames(20);
+                        var resumed = {
+                            text: stEl.textContent,
+                            color: getComputedStyle(stEl).color
+                        };
+
+                        return {
+                            patrol: patrol,
+                            sleepFresh: sleepFresh,
+                            sleepEmpty: sleepEmpty,
+                            resumed: resumed
+                        };
+                    } finally {
+                        Date.now = origDateNow;
+                    }
+                }"""
+            )
+            self.assertEqual(errors, [], f"Unexpected browser errors: {errors}")
+            self.assertEqual(res["patrol"]["text"], "TRACKING 2")
+            self.assertEqual(res["patrol"]["color"], "rgb(45, 204, 211)")
+            self.assertEqual(res["sleepFresh"]["text"], "SLEEP")
+            self.assertEqual(res["sleepFresh"]["color"], "rgb(139, 151, 173)")
+            self.assertEqual(res["sleepEmpty"]["text"], "SLEEP")
+            self.assertEqual(res["sleepEmpty"]["color"], "rgb(139, 151, 173)")
+            self.assertEqual(res["resumed"]["text"], "TRACKING 2")
+            self.assertEqual(res["resumed"]["color"], "rgb(45, 204, 211)")
         finally:
             ctx.close()
 

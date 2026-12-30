@@ -2247,6 +2247,654 @@ function makeHeaders(map) {
             finally:
                 browser.close()
 
+    def test_rest_bridge_ws_paint_entity_merges_lights_and_repaints_live_tray(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not available")
+
+        js_test = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+const src = fs.readFileSync(process.argv[1], "utf8");
+const end = src.indexOf("class HassBridge {");
+assert(end > 0, "Could not locate HassBridge class");
+const bundleCode = src.slice(0, end) + "\nmodule.exports = { MapCore, RestBridge };";
+
+function makeNode(tag) {
+  const node = {
+    tagName: String(tag || "div").toUpperCase(),
+    className: "",
+    textContent: "",
+    title: "",
+    style: {},
+    dataset: {},
+    children: [],
+    parentNode: null,
+    get firstChild() {
+      return this.children.length ? this.children[0] : null;
+    },
+    get nextSibling() {
+      if (!this.parentNode) return null;
+      const idx = this.parentNode.children.indexOf(this);
+      return idx >= 0 && idx + 1 < this.parentNode.children.length ? this.parentNode.children[idx + 1] : null;
+    },
+    appendChild(child) {
+      if (child.parentNode) child.parentNode.removeChild(child);
+      child.parentNode = this;
+      this.children.push(child);
+      return child;
+    },
+    insertBefore(child, ref) {
+      if (child.parentNode) child.parentNode.removeChild(child);
+      child.parentNode = this;
+      if (!ref) {
+        this.children.push(child);
+        return child;
+      }
+      const idx = this.children.indexOf(ref);
+      if (idx < 0) this.children.push(child);
+      else this.children.splice(idx, 0, child);
+      return child;
+    },
+    removeChild(child) {
+      const idx = this.children.indexOf(child);
+      if (idx >= 0) {
+        this.children.splice(idx, 1);
+        child.parentNode = null;
+      }
+      return child;
+    },
+  };
+  Object.defineProperty(node, "innerHTML", {
+    get() { return ""; },
+    set(v) {
+      if (v === "") {
+        for (let i = 0; i < this.children.length; i++) this.children[i].parentNode = null;
+        this.children = [];
+      }
+    },
+  });
+  return node;
+}
+
+const store = {
+  amap_origin: "http://127.0.0.1:8123",
+  hassTokens: JSON.stringify({ access_token: "direct-tok" }),
+};
+const localStorage = {
+  getItem: (k) => (Object.prototype.hasOwnProperty.call(store, k) ? store[k] : null),
+  setItem: (k, v) => { store[k] = String(v); },
+  removeItem: (k) => { delete store[k]; },
+};
+const doc = {
+  hidden: false,
+  addEventListener: () => {},
+  createElement: (tag) => makeNode(tag),
+  querySelector: () => null,
+};
+
+let lastWs = null;
+class FakeWebSocket {
+  constructor(url) {
+    this.url = url;
+    this.readyState = 1;
+    this.sent = [];
+    lastWs = this;
+  }
+  send(msg) {
+    this.sent.push(msg);
+  }
+}
+
+let fetchHandler = null;
+const fetch = (url, opts) => Promise.resolve(fetchHandler(url, opts));
+
+const sandbox = {
+  localStorage,
+  document: doc,
+  location: { origin: "http://127.0.0.1:8400", search: "?kiosk=1" },
+  URLSearchParams,
+  fetch,
+  WebSocket: FakeWebSocket,
+  setTimeout: () => 1,
+  clearTimeout: () => {},
+  Set,
+  Map,
+  Object,
+  Array,
+  Math,
+  Number,
+  String,
+  Boolean,
+  JSON,
+  RegExp,
+  Date,
+  isFinite,
+  module: { exports: null },
+};
+
+vm.runInNewContext(bundleCode, sandbox);
+const { MapCore, RestBridge } = sandbox.module.exports;
+
+const core = Object.create(MapCore.prototype);
+const trayEl = makeNode("div");
+const trayTitleEl = makeNode("div");
+const els = { "#tray": trayEl, "#trayTitle": trayTitleEl };
+core.el = (sel) => els[sel] || null;
+core.L = {
+  rooms: [{ id: "living_room", name: "Living", p: [[0, 0], [400, 0], [400, 300], [0, 300]] }],
+  lights: [{ e: "light.living_lr1", x: 100, y: 100 }],
+  hidden: ["light.secret_hidden"],
+};
+core.states = {};
+core.statesLoaded = false;
+core._prevSigs = null;
+core._animsPending = false;
+core.anims = new Map();
+core.EDIT = false;
+core._trayEls = null;
+core.setBridge = (b) => { core.ha = b; };
+core.setConn = () => {};
+core.setDay = () => {};
+core.paintLamps = () => {};
+core.paintRoomsDynamic = () => {};
+core.paintChips = () => {};
+core.syncSheet = () => {};
+core.toast = () => {};
+
+let mergeCalls = 0;
+const origMergeEntities = MapCore.prototype.mergeEntities;
+core.mergeEntities = function() {
+  mergeCalls += 1;
+  return origMergeEntities.call(this);
+};
+
+let buildTrayEditCalls = 0;
+core.buildTrayEdit = function() {
+  buildTrayEditCalls += 1;
+  trayEl.innerHTML = "";
+  const sentinel = makeNode("div");
+  sentinel.className = "rebuilt-edit-tray";
+  trayEl.appendChild(sentinel);
+};
+
+function makeHeaders(map) {
+  return { get: (k) => map[k] || map[k.toLowerCase()] || null };
+}
+
+function getTraySummary() {
+  const headers = [];
+  const items = {};
+  for (let i = 0; i < trayEl.children.length; i++) {
+    const ch = trayEl.children[i];
+    if (ch.tagName === "H2") {
+      headers.push(ch.textContent);
+    } else if (ch.className === "item") {
+      const sub = ch.children.find((c) => c.className === "sub");
+      const nm = ch.children.find((c) => c.className === "nm");
+      items[ch.dataset.light] = {
+        node: ch,
+        name: nm ? nm.textContent : "",
+        sub: sub ? sub.textContent : "",
+      };
+    }
+  }
+  return { headers, items };
+}
+
+(async () => {
+  const initialStates = [
+    {
+      entity_id: "light.living_lr1",
+      state: "off",
+      attributes: { friendly_name: "Living Lamp", supported_color_modes: ["brightness"] },
+    },
+  ];
+  fetchHandler = () => ({
+    ok: true,
+    status: 200,
+    headers: makeHeaders({ ETag: '"etag-1"' }),
+    json: async () => initialStates,
+  });
+
+  const bridge = new RestBridge(core);
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.ok(lastWs, "RestBridge must open WebSocket in direct mode");
+
+  let tray = getTraySummary();
+  assert.deepStrictEqual(tray.headers, ["Living \u00b7 0/1"]);
+  assert.strictEqual(tray.items["light.living_lr1"].sub, "off");
+  const origHeaderNode = trayEl.children[0];
+  const origLr1Node = tray.items["light.living_lr1"].node;
+
+  // 1. WebSocket state_changed for known light updates live #tray in place without calling mergeEntities
+  mergeCalls = 0;
+  lastWs.onmessage({
+    data: JSON.stringify({
+      type: "event",
+      event: {
+        data: {
+          new_state: {
+            entity_id: "light.living_lr1",
+            state: "on",
+            attributes: { friendly_name: "Living Lamp", brightness: 255, supported_color_modes: ["brightness"] },
+          },
+        },
+      },
+    }),
+  });
+  tray = getTraySummary();
+  assert.strictEqual(mergeCalls, 0, "Known light WS event must not call mergeEntities");
+  assert.deepStrictEqual(tray.headers, ["Living \u00b7 1/1"]);
+  assert.strictEqual(tray.items["light.living_lr1"].sub, "100%");
+  assert.strictEqual(trayEl.children[0], origHeaderNode, "Header DOM node should update in place");
+  assert.strictEqual(tray.items["light.living_lr1"].node, origLr1Node, "Item DOM node should update in place");
+
+  // 2. WebSocket state_changed for brand-new light.* and switch.* merges them and survives follow-up REST poll
+  const brandNewLight = {
+    entity_id: "light.brand_new_lamp",
+    state: "on",
+    attributes: {
+      friendly_name: "Brand New Lamp",
+      brightness: 128,
+      supported_color_modes: ["brightness"],
+      suggested_area: "living_room",
+    },
+  };
+  const brandNewSwitch = {
+    entity_id: "switch.desk_fan",
+    state: "on",
+    attributes: {
+      friendly_name: "Desk Fan",
+      area_id: "living_room",
+    },
+  };
+  lastWs.onmessage({
+    data: JSON.stringify({
+      type: "event",
+      event: { data: { new_state: brandNewLight } },
+    }),
+  });
+  assert.strictEqual(mergeCalls, 1, "Unknown light WS event must trigger mergeEntities");
+  assert.ok(core.L.lights.some((l) => l.e === "light.brand_new_lamp"), "New light must be merged into L.lights");
+  tray = getTraySummary();
+  assert.deepStrictEqual(tray.headers, ["Living \u00b7 2/2"]);
+  assert.strictEqual(tray.items["light.brand_new_lamp"].name, "Brand New Lamp");
+  assert.strictEqual(tray.items["light.brand_new_lamp"].sub, "50%");
+
+  lastWs.onmessage({
+    data: JSON.stringify({
+      type: "event",
+      event: { data: { new_state: brandNewSwitch } },
+    }),
+  });
+  assert.strictEqual(mergeCalls, 2, "Unknown switch WS event must trigger mergeEntities");
+  assert.ok(core.L.lights.some((l) => l.e === "switch.desk_fan"), "New switch must be merged into L.lights");
+  tray = getTraySummary();
+  assert.deepStrictEqual(tray.headers, ["Living \u00b7 3/3"]);
+  assert.ok(tray.items["switch.desk_fan"], "New switch must appear in #tray");
+
+  // Follow-up REST poll with identical states (matching _prevSigs) keeps merged entities in L.lights and #tray
+  const statesAfterWs = [
+    {
+      entity_id: "light.living_lr1",
+      state: "on",
+      attributes: { friendly_name: "Living Lamp", brightness: 255, supported_color_modes: ["brightness"] },
+    },
+    brandNewLight,
+    brandNewSwitch,
+  ];
+  fetchHandler = () => ({
+    ok: true,
+    status: 200,
+    headers: makeHeaders({ ETag: '"etag-2"' }),
+    json: async () => statesAfterWs,
+  });
+  await bridge.poll();
+  assert.ok(core.L.lights.some((l) => l.e === "light.brand_new_lamp"));
+  assert.ok(core.L.lights.some((l) => l.e === "switch.desk_fan"));
+  tray = getTraySummary();
+  assert.deepStrictEqual(tray.headers, ["Living \u00b7 3/3"]);
+  assert.ok(tray.items["light.brand_new_lamp"]);
+  assert.ok(tray.items["switch.desk_fan"]);
+
+  // 3. Hidden entity WS event must stay excluded from L.lights and #tray
+  mergeCalls = 0;
+  lastWs.onmessage({
+    data: JSON.stringify({
+      type: "event",
+      event: {
+        data: {
+          new_state: {
+            entity_id: "light.secret_hidden",
+            state: "on",
+            attributes: { friendly_name: "Hidden Lamp", suggested_area: "living_room" },
+          },
+        },
+      },
+    }),
+  });
+  assert.strictEqual(mergeCalls, 0, "Hidden entity WS event must not call mergeEntities");
+  assert.strictEqual(core.L.lights.some((l) => l.e === "light.secret_hidden"), false, "Hidden entity must not enter L.lights");
+  tray = getTraySummary();
+  assert.strictEqual(tray.items["light.secret_hidden"], undefined, "Hidden entity must not appear in #tray");
+
+  // 4. In EDIT mode, WS events must NOT repaint or rebuild #tray
+  core.EDIT = true;
+  core._trayEls = null;
+  trayEl.innerHTML = "";
+  const focusedInput = makeNode("input");
+  focusedInput.className = "room-name-input";
+  trayEl.appendChild(focusedInput);
+  buildTrayEditCalls = 0;
+
+  lastWs.onmessage({
+    data: JSON.stringify({
+      type: "event",
+      event: {
+        data: {
+          new_state: {
+            entity_id: "light.living_lr1",
+            state: "off",
+            attributes: { friendly_name: "Living Lamp", supported_color_modes: ["brightness"] },
+          },
+        },
+      },
+    }),
+  });
+  assert.strictEqual(core.states["light.living_lr1"].state, "off");
+  assert.strictEqual(buildTrayEditCalls, 0, "WS event in EDIT mode must not call buildTrayEdit");
+  assert.strictEqual(trayEl.children.length, 1);
+  assert.strictEqual(trayEl.children[0], focusedInput, "Edit tray input must remain untouched");
+
+  // Exiting EDIT mode repaints live tray with updated state
+  core.EDIT = false;
+  core.paintTray();
+  tray = getTraySummary();
+  assert.deepStrictEqual(tray.headers, ["Living \u00b7 2/3"]);
+  assert.strictEqual(tray.items["light.living_lr1"].sub, "off");
+
+  // 5. _svc paints tray exactly once in live mode and skips paintTray in EDIT mode
+  let paintTrayCalls = 0;
+  const origPaintTray = MapCore.prototype.paintTray;
+  core.paintTray = function() {
+    paintTrayCalls += 1;
+    return origPaintTray.call(this);
+  };
+  core.ha = {
+    connected: true,
+    callService: async () => {},
+    refresh: async (eid) => {
+      core.states[eid] = {
+        entity_id: eid,
+        state: "on",
+        attributes: { friendly_name: "Living Lamp", brightness: 204, supported_color_modes: ["brightness"] },
+      };
+    },
+  };
+  const okLive = await core._svc("turn_on", { entity_id: "light.living_lr1" });
+  assert.strictEqual(okLive, true);
+  assert.strictEqual(paintTrayCalls, 1, "_svc must paint live #tray exactly once");
+
+  core.EDIT = true;
+  paintTrayCalls = 0;
+  buildTrayEditCalls = 0;
+  const okEdit = await core._svc("turn_off", { entity_id: "light.living_lr1" });
+  assert.strictEqual(okEdit, true);
+  assert.strictEqual(paintTrayCalls, 0, "_svc in EDIT mode must not call paintTray");
+  assert.strictEqual(buildTrayEditCalls, 0, "_svc in EDIT mode must not call buildTrayEdit");
+})().catch((e) => {
+  console.error(e);
+  process.exit(1);
+});
+"""
+        proc = subprocess.run(
+            [node, "-e", js_test, os.path.join(DECK_DIR, "amap_es56.js")],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(proc.returncode, 0, f"WS paintEntity integration test failed:\n{proc.stdout}\n{proc.stderr}")
+
+    def test_cold_boot_lamp_seeding_and_reduced_motion_guards(self):
+        try:
+            from playwright.sync_api import sync_playwright
+        except ImportError:
+            self.skipTest("playwright not available")
+
+        amap_path = os.path.join(DECK_DIR, "amap_es56.js")
+        with open(amap_path, "r", encoding="utf-8") as f:
+            amap_src = f.read()
+
+        map_html_path = os.path.join(DECK_DIR, "map_es56.html")
+        with open(map_html_path, "r", encoding="utf-8") as f:
+            map_html = f.read()
+        self.assertIn("@media (prefers-reduced-motion: reduce)", map_html)
+
+        base_states = {x["entity_id"]: x for x in build_synthetic_ha_states(living_lr1_on=True, living_lr1_bri=204)}
+        base_states["light.bedroom_be1"] = {
+            "entity_id": "light.bedroom_be1",
+            "state": "unavailable",
+            "attributes": {"friendly_name": "Bed 1"},
+        }
+
+        with sync_playwright() as p:
+            browser = p.chromium.launch(args=["--no-sandbox", "--disable-dev-shm-usage"])
+            try:
+                # 1. Standard motion: zero pulses on cold boot & new lamp discovery, active pulses on genuine toggles
+                ctx_norm = browser.new_context(viewport={"width": 1280, "height": 800}, reduced_motion="no-preference")
+                page_norm = ctx_norm.new_page()
+                page_norm.route(
+                    "http://127.0.0.1/test-pulse-norm",
+                    lambda route: route.fulfill(
+                        status=200,
+                        content_type="text/html",
+                        body='<!doctype html><html><body><div id="test-root" style="position:fixed;top:0;right:0;bottom:0;left:0"></div></body></html>',
+                    ),
+                )
+                page_norm.goto("http://127.0.0.1/test-pulse-norm")
+                page_norm.add_script_tag(content=amap_src + "\nwindow.__MapCore = MapCore;")
+
+                norm = page_norm.evaluate(
+                    """(initialStates) => {
+                      let beginCalls = 0;
+                      if (typeof SVGAnimateElement !== "undefined" && SVGAnimateElement.prototype.beginElement) {
+                        const origBegin = SVGAnimateElement.prototype.beginElement;
+                        SVGAnimateElement.prototype.beginElement = function() {
+                          beginCalls++;
+                          return origBegin.apply(this, arguments);
+                        };
+                      }
+                      const root = document.getElementById("test-root");
+                      const core = new window.__MapCore(root, { kiosk: false });
+                      const preHydrationPrevKeys = Object.keys(core._onPrev || {}).length;
+                      const preHydrationPulses = core.gHalo.querySelectorAll("circle.pulse").length;
+
+                      const s1 = JSON.parse(JSON.stringify(initialStates));
+                      core.setStates(s1);
+                      const coldBootPulses = core.gHalo.querySelectorAll("circle.pulse").length;
+                      const coldBootBeginCalls = beginCalls;
+                      const seededLr1 = core._onPrev["light.living_room_lr1"];
+                      const seededLr2 = core._onPrev["light.living_room_lr2"];
+                      const seededBe1 = core._onPrev["light.bedroom_be1"];
+
+                      // Newly discovered lit lamp after hydration must seed without pulsing
+                      const s2 = JSON.parse(JSON.stringify(s1));
+                      s2["light.new_bonus_lamp"] = {
+                        entity_id: "light.new_bonus_lamp",
+                        state: "on",
+                        attributes: { friendly_name: "Bonus", brightness: 200 },
+                      };
+                      core.setStates(s2);
+                      const newLampPulses = core.gHalo.querySelectorAll("circle.pulse").length;
+                      const newLampBeginCalls = beginCalls;
+                      const seededBonus = core._onPrev["light.new_bonus_lamp"];
+
+                      // Genuine toggle: on -> off
+                      core.states["light.living_room_lr1"].state = "off";
+                      core.paintEntity("light.living_room_lr1");
+                      const afterOffPulses = core.gHalo.querySelectorAll("circle.pulse").length;
+                      const afterOffBeginCalls = beginCalls;
+
+                      // Genuine toggle: off -> on
+                      core.states["light.living_room_lr2"].state = "on";
+                      core.states["light.living_room_lr2"].attributes.brightness = 180;
+                      core.paintEntity("light.living_room_lr2");
+                      const afterOnPulses = core.gHalo.querySelectorAll("circle.pulse").length;
+                      const afterOnBeginCalls = beginCalls;
+
+                      // Unreachable lamp recovers in on state -> single pulse
+                      core.states["light.bedroom_be1"].state = "on";
+                      core.states["light.bedroom_be1"].attributes.brightness = 160;
+                      core.paintEntity("light.bedroom_be1");
+                      const afterRecoverPulses = core.gHalo.querySelectorAll("circle.pulse").length;
+                      const afterRecoverBeginCalls = beginCalls;
+
+                      return {
+                        preHydrationPrevKeys,
+                        preHydrationPulses,
+                        coldBootPulses,
+                        coldBootBeginCalls,
+                        seededLr1,
+                        seededLr2,
+                        seededBe1,
+                        newLampPulses,
+                        newLampBeginCalls,
+                        seededBonus,
+                        afterOffPulses,
+                        afterOffBeginCalls,
+                        afterOnPulses,
+                        afterOnBeginCalls,
+                        afterRecoverPulses,
+                        afterRecoverBeginCalls,
+                      };
+                    }""",
+                    base_states,
+                )
+                ctx_norm.close()
+
+                self.assertEqual(norm["preHydrationPrevKeys"], 0)
+                self.assertEqual(norm["preHydrationPulses"], 0)
+                self.assertEqual(norm["coldBootPulses"], 0)
+                self.assertEqual(norm["coldBootBeginCalls"], 0)
+                self.assertIs(norm["seededLr1"], True)
+                self.assertIs(norm["seededLr2"], False)
+                self.assertIs(norm["seededBe1"], False)
+                self.assertEqual(norm["newLampPulses"], 0)
+                self.assertEqual(norm["newLampBeginCalls"], 0)
+                self.assertIs(norm["seededBonus"], True)
+                self.assertEqual(norm["afterOffPulses"], 1)
+                self.assertEqual(norm["afterOffBeginCalls"], 2)
+                self.assertEqual(norm["afterOnPulses"], 2)
+                self.assertEqual(norm["afterOnBeginCalls"], 4)
+                self.assertEqual(norm["afterRecoverPulses"], 3)
+                self.assertEqual(norm["afterRecoverBeginCalls"], 6)
+
+                # 2. Reduced motion: zero pulses on boot & toggles, disabled CSS animations & transitions, static cues intact
+                ctx_red = browser.new_context(viewport={"width": 1280, "height": 800}, reduced_motion="reduce")
+                page_red = ctx_red.new_page()
+                page_red.route(
+                    "http://127.0.0.1/test-pulse-reduced",
+                    lambda route: route.fulfill(
+                        status=200,
+                        content_type="text/html",
+                        body='<!doctype html><html><body><div id="test-root" style="position:fixed;top:0;right:0;bottom:0;left:0"></div></body></html>',
+                    ),
+                )
+                page_red.goto("http://127.0.0.1/test-pulse-reduced")
+                page_red.add_script_tag(content=amap_src + "\nwindow.__MapCore = MapCore;")
+
+                red = page_red.evaluate(
+                    """(initialStates) => {
+                      let beginCalls = 0;
+                      if (typeof SVGAnimateElement !== "undefined" && SVGAnimateElement.prototype.beginElement) {
+                        const origBegin = SVGAnimateElement.prototype.beginElement;
+                        SVGAnimateElement.prototype.beginElement = function() {
+                          beginCalls++;
+                          return origBegin.apply(this, arguments);
+                        };
+                      }
+                      const root = document.getElementById("test-root");
+                      const core = new window.__MapCore(root, { kiosk: false });
+                      const s1 = JSON.parse(JSON.stringify(initialStates));
+                      core.setStates(s1);
+                      const coldBootPulses = core.gHalo.querySelectorAll("circle.pulse").length;
+
+                      // Runtime toggles under reduced motion: no pulses, state still updates
+                      core.states["light.living_room_lr1"].state = "off";
+                      core.paintEntity("light.living_room_lr1");
+                      core.states["light.living_room_lr2"].state = "on";
+                      core.states["light.living_room_lr2"].attributes.brightness = 200;
+                      core.paintEntity("light.living_room_lr2");
+                      const togglePulses = core.gHalo.querySelectorAll("circle.pulse").length;
+                      const lr1Lit = core.gLamps.querySelector('[data-light="light.living_room_lr1"]').classList.contains("lit");
+                      const lr2Lit = core.gLamps.querySelector('[data-light="light.living_room_lr2"]').classList.contains("lit");
+                      const prevLr1 = core._onPrev["light.living_room_lr1"];
+                      const prevLr2 = core._onPrev["light.living_room_lr2"];
+
+                      // Hermes listening dot: animation disabled, static gold cue intact
+                      const hermesBtn = root.querySelector(".amap .hermes");
+                      hermesBtn.classList.add("st-listening");
+                      const hdotStyle = getComputedStyle(hermesBtn.querySelector(".hdot"));
+
+                      // CSS transitions disabled across .amap descendants
+                      const asideDur = getComputedStyle(root.querySelector(".amap aside")).transitionDuration;
+                      const roomDur = getComputedStyle(root.querySelector(".amap .room")).transitionDuration;
+                      const furnDur = getComputedStyle(root.querySelector(".amap #gFurn")).transitionDuration;
+                      const sheetEl = root.querySelector(".amap #sheet");
+                      const sheetDur = getComputedStyle(sheetEl).transitionDuration;
+
+                      // Sheet toggles cleanly without transitionend dependency
+                      core.openLightSheet("light.living_room_lr2");
+                      const sheetShown = sheetEl.classList.contains("show") && getComputedStyle(sheetEl).visibility === "visible";
+                      core.closeSheet();
+                      const sheetHidden = !sheetEl.classList.contains("show") && getComputedStyle(sheetEl).visibility === "hidden";
+
+                      return {
+                        coldBootPulses,
+                        togglePulses,
+                        beginCalls,
+                        lr1Lit,
+                        lr2Lit,
+                        prevLr1,
+                        prevLr2,
+                        hdotAnimName: hdotStyle.animationName,
+                        hdotBg: hdotStyle.backgroundColor,
+                        hdotShadow: hdotStyle.boxShadow,
+                        asideDur,
+                        roomDur,
+                        furnDur,
+                        sheetDur,
+                        sheetShown,
+                        sheetHidden,
+                      };
+                    }""",
+                    base_states,
+                )
+                ctx_red.close()
+
+                self.assertEqual(red["coldBootPulses"], 0)
+                self.assertEqual(red["togglePulses"], 0)
+                self.assertEqual(red["beginCalls"], 0)
+                self.assertFalse(red["lr1Lit"])
+                self.assertTrue(red["lr2Lit"])
+                self.assertIs(red["prevLr1"], False)
+                self.assertIs(red["prevLr2"], True)
+                self.assertEqual(red["hdotAnimName"], "none")
+                self.assertEqual(red["hdotBg"], "rgb(255, 200, 94)")
+                self.assertNotEqual(red["hdotShadow"], "none")
+                self.assertEqual(red["asideDur"], "0s")
+                self.assertEqual(red["roomDur"], "0s")
+                self.assertEqual(red["furnDur"], "0s")
+                self.assertEqual(red["sheetDur"], "0s")
+                self.assertTrue(red["sheetShown"])
+                self.assertTrue(red["sheetHidden"])
+            finally:
+                browser.close()
+
 
 if __name__ == "__main__":
     unittest.main()

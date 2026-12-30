@@ -164,6 +164,7 @@ class TestMapHeaderReflowStaticGuards(unittest.TestCase):
         self.assertIn("display:flex", edit_aside_720.group(0))
         self.assertIn("width:100%", edit_aside_720.group(0))
         self.assertIn("max-width:100%", edit_aside_720.group(0))
+        self.assertIn("max-height:80vh", edit_aside_720.group(0))
         self.assertIn("border-top:", edit_aside_720.group(0))
 
         # Chrome 56: no inset or flex gap in new/updated media-query or tray-tools rules
@@ -171,6 +172,7 @@ class TestMapHeaderReflowStaticGuards(unittest.TestCase):
         tray_tools_btn = re.search(r"\.amap \.tray-tools>button\{[^}]*\}", css)
         self.assertIsNotNone(tray_tools, "Expected .amap .tray-tools CSS rule")
         self.assertIsNotNone(tray_tools_btn, "Expected .amap .tray-tools>button CSS rule")
+        self.assertIn("padding:6px 14px", tray_tools.group(0))
         self.assertIn("margin:3px 6px 3px 0", tray_tools_btn.group(0))
 
         for snippet in (block_1100, block_720, tray_tools.group(0), tray_tools_btn.group(0)):
@@ -189,25 +191,49 @@ class TestMapHeaderReflowStaticGuards(unittest.TestCase):
         self.assertIn("min-height:44px", item_input.group(0))
         self.assertIn("min-width:0", item_input.group(0))
 
-        # #aside rem scaling, overflow clipping, #tray 120px floor, and #hint bounded scroll + keyboard focusability
+        # #aside rem scaling, overflow clipping, #tray 120px base / 270px edit floor, and #hint bounded scroll + keyboard focusability
         aside_rule = re.search(r"\.amap aside\{[^}]*\}", css, re.DOTALL)
         tray_rule = re.search(r"\.amap #tray\{[^}]*\}", css, re.DOTALL)
+        edit_tray_rule = re.search(r"\.amap\.edit #tray\{[^}]*\}", css, re.DOTALL)
         hint_rule = re.search(r"\.amap #hint\{[^}]*\}", css, re.DOTALL)
-        edit_nm_rule = re.search(r"\.amap\.edit \.item \.nm\{[^}]*\}", css, re.DOTALL)
+        item_nm_rule = re.search(r"\.amap \.item \.nm\{[^}]*\}", css, re.DOTALL)
+        item_sub_rule = re.search(r"\.amap \.item \.sub\{[^}]*\}", css, re.DOTALL)
         self.assertIsNotNone(aside_rule, "Expected .amap aside rule")
         self.assertIsNotNone(tray_rule, "Expected .amap #tray rule")
+        self.assertIsNotNone(edit_tray_rule, "Expected .amap.edit #tray rule")
         self.assertIsNotNone(hint_rule, "Expected .amap #hint rule")
-        self.assertIsNotNone(edit_nm_rule, "Expected .amap.edit .item .nm rule")
+        self.assertIsNotNone(item_nm_rule, "Expected .amap .item .nm rule")
+        self.assertIsNotNone(item_sub_rule, "Expected .amap .item .sub rule")
+        self.assertIsNone(
+            re.search(r"\.amap\.edit \.item \.nm\{[^}]*\}", css, re.DOTALL),
+            "Duplicate .amap.edit .item .nm rule should be removed now that .amap .item .nm wraps in both modes",
+        )
         self.assertIn("width:20rem", aside_rule.group(0))
         self.assertIn("flex:0 0 20rem", aside_rule.group(0))
         self.assertIn("max-width:40%", aside_rule.group(0))
         self.assertIn("overflow:hidden", aside_rule.group(0))
-        self.assertIn("white-space:normal", edit_nm_rule.group(0))
-        self.assertIn("word-wrap:break-word", edit_nm_rule.group(0))
-        self.assertIn("overflow-wrap:break-word", edit_nm_rule.group(0))
-        self.assertIn("text-overflow:clip", edit_nm_rule.group(0))
-        self.assertIn("line-height:1.25", edit_nm_rule.group(0))
+        self.assertIn("min-width:0", item_nm_rule.group(0))
+        self.assertIn("white-space:normal", item_nm_rule.group(0))
+        self.assertIn("word-wrap:break-word", item_nm_rule.group(0))
+        self.assertIn("overflow-wrap:break-word", item_nm_rule.group(0))
+        self.assertIn("text-overflow:clip", item_nm_rule.group(0))
+        self.assertIn("line-height:1.25", item_nm_rule.group(0))
+        self.assertIn("flex:0 0 auto", item_sub_rule.group(0))
+        self.assertIn("white-space:nowrap", item_sub_rule.group(0))
         self.assertIn("min-height:120px", tray_rule.group(0))
+        self.assertIn("min-height:270px", edit_tray_rule.group(0))
+
+        # Short-viewport media query relaxes edit #tray floor to 120px and caps edit #hint at 72px
+        m480h = re.search(r"@media\s*\(max-height:480px\)\{(.*?)\n\}", css, re.DOTALL)
+        self.assertIsNotNone(m480h, "Expected @media (max-height:480px) block")
+        block_480h = m480h.group(1)
+        edit_tray_480h = re.search(r"\.amap\.edit #tray\{[^}]*\}", block_480h)
+        edit_hint_480h = re.search(r"\.amap\.edit #hint\{[^}]*\}", block_480h)
+        self.assertIsNotNone(edit_tray_480h, "Expected .amap.edit #tray rule in @media (max-height:480px)")
+        self.assertIsNotNone(edit_hint_480h, "Expected .amap.edit #hint rule in @media (max-height:480px)")
+        self.assertIn("min-height:120px", edit_tray_480h.group(0))
+        self.assertIn("max-height:72px", edit_hint_480h.group(0))
+
         self.assertIn("flex:0 1 auto", hint_rule.group(0))
         self.assertIn("min-height:0", hint_rule.group(0))
         self.assertIn("max-height:120px", hint_rule.group(0))
@@ -225,8 +251,11 @@ class TestMapHeaderReflowStaticGuards(unittest.TestCase):
             aside_rule.group(0),
             edit_aside_1100.group(0),
             edit_aside_720.group(0),
-            edit_nm_rule.group(0),
+            block_480h,
+            item_nm_rule.group(0),
+            item_sub_rule.group(0),
             tray_rule.group(0),
+            edit_tray_rule.group(0),
             hint_rule.group(0),
         ):
             self.assertIsNone(re.search(r"\binset\s*:", snippet), f"Chrome 56 guard: found inset in {snippet}")
@@ -401,6 +430,71 @@ class TestMapHeaderReflowStaticGuards(unittest.TestCase):
             self.assertIsNone(re.search(r"\b(?:min|max|clamp)\s*\(", snippet), f"Chrome 56 guard: found modern math fn in {snippet}")
             self.assertIsNone(re.search(r"\binset\s*:", snippet), f"Chrome 56 guard: found inset in {snippet}")
             self.assertIsNone(re.search(r"(?<![a-zA-Z-])gap\s*:", snippet), f"Chrome 56 guard: found gap in {snippet}")
+
+    def test_chrome56_auth_overlay_reflow_and_scaling_static_guards(self):
+        with open(os.path.join(DECK_DIR, "map_es56.html"), "r", encoding="utf-8") as f:
+            html = f.read()
+
+        fn_match = re.search(
+            r"function showDeckAuthPrompt\(\)\s*\{(.*?)document\.body\.appendChild\(ov\);",
+            html,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(fn_match, "Expected showDeckAuthPrompt() in deck/map_es56.html")
+        fn_body = fn_match.group(1)
+
+        ov_match = re.search(r'ov\.style\.cssText\s*=\s*"([^"]+)"', fn_body)
+        card_match = re.search(r'<div class="deck-auth-card" style="([^"]+)"', fn_body)
+        btn_match = re.search(r'<button id="deckAuthBtn"[^>]*style="([^"]+)"', fn_body)
+
+        self.assertIsNotNone(ov_match, "Expected ov.style.cssText in showDeckAuthPrompt()")
+        self.assertIsNotNone(card_match, "Expected .deck-auth-card inline style in showDeckAuthPrompt()")
+        self.assertIsNotNone(btn_match, "Expected #deckAuthBtn inline style in showDeckAuthPrompt()")
+
+        ov_style = ov_match.group(1)
+        card_style = card_match.group(1)
+        btn_style = btn_match.group(1)
+
+        # #deckAuthOverlay: safe vertical scrolling without top clipping
+        self.assertNotIn("align-items:center", ov_style)
+        for prop in (
+            "align-items:flex-start",
+            "overflow-y:auto",
+            "box-sizing:border-box",
+            "padding:16px",
+            "touch-action:pan-y",
+        ):
+            self.assertIn(prop, ov_style, f"Missing {prop} in #deckAuthOverlay style: {ov_style}")
+
+        # .deck-auth-card: bounded width and word wrapping for unbroken token paths/errors
+        self.assertNotIn("max-width:92vw", card_style)
+        for prop in (
+            "max-width:100%",
+            "flex-shrink:0",
+            "margin:auto 0",
+            "min-width:0",
+            "word-wrap:break-word",
+            "overflow-wrap:break-word",
+        ):
+            self.assertIn(prop, card_style, f"Missing {prop} in .deck-auth-card style: {card_style}")
+
+        # #deckAuthBtn: rem font-size matching #deckAuthInput and wrapping on narrow viewports
+        for prop in (
+            "font-size:0.8125rem",
+            "white-space:normal",
+            "word-wrap:break-word",
+            "overflow-wrap:break-word",
+        ):
+            self.assertIn(prop, btn_style, f"Missing {prop} in #deckAuthBtn style: {btn_style}")
+
+        # Chrome 56 compatibility guard across all showDeckAuthPrompt inline styles
+        for snippet in (ov_style, card_style, btn_style):
+            self.assertNotIn("overflow-wrap:anywhere", snippet, f"Chrome 56 guard: found anywhere in {snippet}")
+            self.assertIsNone(re.search(r"(?<![a-zA-Z-])gap\s*:", snippet), f"Chrome 56 guard: found gap in {snippet}")
+            self.assertIsNone(re.search(r"display\s*:\s*(?:inline-)?grid\b", snippet), f"Chrome 56 guard: found grid in {snippet}")
+            self.assertIsNone(re.search(r"\binset\s*:", snippet), f"Chrome 56 guard: found inset in {snippet}")
+            self.assertIsNone(re.search(r"\b(?:min|max|clamp)\s*\(", snippet), f"Chrome 56 guard: found modern math fn in {snippet}")
+            self.assertNotIn(":focus-visible", snippet, f"Chrome 56 guard: found :focus-visible in {snippet}")
 
 
 @unittest.skipUnless(sync_playwright is not None, "playwright is not installed in this python environment")
@@ -890,9 +984,12 @@ class TestMapHeaderReflowBrowser(unittest.TestCase):
                             const amap = document.querySelector('.amap');
                             const aside = document.getElementById('aside');
                             const tray = document.getElementById('tray');
+                            const tools = tray.querySelector('.tray-tools');
                             const hint = document.getElementById('hint');
                             const trayRect = tray.getBoundingClientRect();
+                            const toolsRect = tools ? tools.getBoundingClientRect() : null;
                             const hintRect = hint.getBoundingClientRect();
+                            const roomListVisibleH = toolsRect ? (trayRect.bottom - toolsRect.bottom) : 0;
                             const controls = Array.from(tray.querySelectorAll('button, input'));
                             let visibleInTray = 0;
                             for (const el of controls) {
@@ -916,6 +1013,8 @@ class TestMapHeaderReflowBrowser(unittest.TestCase):
                                 trayClientH: tray.clientHeight,
                                 trayScrollH: tray.scrollHeight,
                                 trayOverflowY: getComputedStyle(tray).overflowY,
+                                toolsH: toolsRect ? toolsRect.height : 0,
+                                roomListVisibleH,
                                 hintH: hintRect.height,
                                 hintClientH: hint.clientHeight,
                                 hintScrollH: hint.scrollHeight,
@@ -933,6 +1032,16 @@ class TestMapHeaderReflowBrowser(unittest.TestCase):
                         m["trayH"],
                         120.0 - tol,
                         f"#tray collapsed below 120px at 200% on {width}x{height}: {m}",
+                    )
+                    self.assertGreaterEqual(
+                        m["trayH"],
+                        270.0 - tol,
+                        f"#tray collapsed below 270px edit floor at 200% on {width}x{height}: {m}",
+                    )
+                    self.assertGreaterEqual(
+                        m["roomListVisibleH"],
+                        140.0 - tol,
+                        f"Visible room list height below .tray-tools < 140px at 200% on {width}x{height}: {m}",
                     )
                     self.assertEqual(m["trayOverflowY"], "auto")
                     self.assertGreater(
@@ -974,6 +1083,166 @@ class TestMapHeaderReflowBrowser(unittest.TestCase):
                 finally:
                     context.close()
 
+    def test_edit_panel_short_viewports_no_clipping(self):
+        tol = 0.5
+        viewports = (
+            (568, 320),
+            (640, 360),
+            (720, 380),
+        )
+        scales = (
+            ("100%", "16px"),
+            ("200%", "32px"),
+        )
+        for width, height in viewports:
+            for scale_label, root_px in scales:
+                with self.subTest(viewport=f"{width}x{height}", scale=scale_label):
+                    context, page, console_errors, page_errors = self._open_map(width, height)
+                    try:
+                        page.click("#bEdit")
+                        page.wait_for_selector(".amap.edit #addRoom", state="visible")
+                        if root_px != "16px":
+                            page.evaluate("(sz) => { document.documentElement.style.fontSize = sz; }", root_px)
+                            page.wait_for_timeout(80)
+
+                        m = page.evaluate(
+                            """() => {
+                                const amap = document.querySelector('.amap');
+                                const aside = document.getElementById('aside');
+                                const tray = document.getElementById('tray');
+                                const hint = document.getElementById('hint');
+                                const asideRect = aside.getBoundingClientRect();
+                                const trayRect = tray.getBoundingClientRect();
+                                const hintRect = hint.getBoundingClientRect();
+                                const trayOverflowBottom = trayRect.bottom - asideRect.bottom;
+                                const hintOverflowBottom = hintRect.bottom - asideRect.bottom;
+
+                                tray.scrollTop = tray.scrollHeight;
+                                const lampItems = Array.from(tray.querySelectorAll('.item[data-light]'));
+                                const lastLamp = lampItems.length ? lampItems[lampItems.length - 1] : null;
+                                const lastLampRect = lastLamp ? lastLamp.getBoundingClientRect() : null;
+                                const trayRectAfterScroll = tray.getBoundingClientRect();
+                                const asideRectAfterScroll = aside.getBoundingClientRect();
+
+                                return {
+                                    docScrollW: document.documentElement.scrollWidth,
+                                    amapScrollW: amap.scrollWidth,
+                                    asideScrollW: aside.scrollWidth,
+                                    asideClientW: aside.clientWidth,
+                                    asideH: asideRect.height,
+                                    asideTop: asideRect.top,
+                                    asideBottom: asideRect.bottom,
+                                    trayTop: trayRect.top,
+                                    trayBottom: trayRect.bottom,
+                                    trayH: trayRect.height,
+                                    trayClientH: tray.clientHeight,
+                                    trayScrollH: tray.scrollHeight,
+                                    trayScrollTop: tray.scrollTop,
+                                    trayOverflowY: getComputedStyle(tray).overflowY,
+                                    trayOverflowBottom,
+                                    hintTop: hintRect.top,
+                                    hintBottom: hintRect.bottom,
+                                    hintH: hintRect.height,
+                                    hintClientH: hint.clientHeight,
+                                    hintScrollH: hint.scrollHeight,
+                                    hintOverflowY: getComputedStyle(hint).overflowY,
+                                    hintTabIndex: hint.getAttribute('tabindex'),
+                                    hintOverflowBottom,
+                                    lampCount: lampItems.length,
+                                    lastLampTop: lastLampRect ? lastLampRect.top : null,
+                                    lastLampBottom: lastLampRect ? lastLampRect.bottom : null,
+                                    lastLampH: lastLampRect ? lastLampRect.height : 0,
+                                    trayTopAfterScroll: trayRectAfterScroll.top,
+                                    trayBottomAfterScroll: trayRectAfterScroll.bottom,
+                                    asideBottomAfterScroll: asideRectAfterScroll.bottom,
+                                };
+                            }"""
+                        )
+
+                        self.assertGreaterEqual(
+                            m["trayH"],
+                            120.0 - tol,
+                            f"#tray collapsed below 120px at {scale_label} on {width}x{height}: {m}",
+                        )
+                        self.assertGreaterEqual(
+                            m["trayTop"],
+                            m["asideTop"] - tol,
+                            f"#tray clipped at top of #aside at {scale_label} on {width}x{height}: {m}",
+                        )
+                        self.assertLessEqual(
+                            m["trayOverflowBottom"],
+                            tol,
+                            f"#tray overflowed bottom of #aside at {scale_label} on {width}x{height}: {m}",
+                        )
+                        self.assertEqual(m["trayOverflowY"], "auto")
+                        self.assertGreater(
+                            m["trayScrollH"],
+                            m["trayClientH"],
+                            f"#tray should be scrollable at {scale_label} on {width}x{height}: {m}",
+                        )
+                        self.assertGreater(
+                            m["hintH"],
+                            0.0,
+                            f"#hint clipped to 0px at {scale_label} on {width}x{height}: {m}",
+                        )
+                        self.assertLessEqual(
+                            m["hintH"],
+                            72.0 + tol,
+                            f"#hint exceeded 72px short-viewport cap at {scale_label} on {width}x{height}: {m}",
+                        )
+                        self.assertLessEqual(
+                            m["hintOverflowBottom"],
+                            tol,
+                            f"#hint overflowed bottom of #aside at {scale_label} on {width}x{height}: {m}",
+                        )
+                        self.assertEqual(m["hintOverflowY"], "auto")
+                        self.assertEqual(m["hintTabIndex"], "0")
+                        self.assertGreater(
+                            m["lampCount"],
+                            0,
+                            f"Expected lamp items in edit #tray at {scale_label} on {width}x{height}: {m}",
+                        )
+                        self.assertGreater(
+                            m["trayScrollTop"],
+                            0.0,
+                            f"#tray did not scroll to bottom at {scale_label} on {width}x{height}: {m}",
+                        )
+                        self.assertGreater(m["lastLampH"], 0.0)
+                        self.assertGreaterEqual(
+                            m["lastLampTop"],
+                            m["trayTopAfterScroll"] - tol,
+                            f"Last lamp item clipped at top of #tray after scroll at {scale_label} on {width}x{height}: {m}",
+                        )
+                        self.assertLessEqual(
+                            m["lastLampBottom"],
+                            m["trayBottomAfterScroll"] + tol,
+                            f"Last lamp item clipped at bottom of #tray after scroll at {scale_label} on {width}x{height}: {m}",
+                        )
+                        self.assertLessEqual(
+                            m["lastLampBottom"],
+                            m["asideBottomAfterScroll"] + tol,
+                            f"Last lamp item clipped by #aside after scroll at {scale_label} on {width}x{height}: {m}",
+                        )
+                        self.assertLessEqual(
+                            m["docScrollW"],
+                            width + tol,
+                            f"Document overflowed horizontally at {scale_label} on {width}x{height}: {m}",
+                        )
+                        self.assertLessEqual(
+                            m["amapScrollW"],
+                            width + tol,
+                            f".amap overflowed horizontally at {scale_label} on {width}x{height}: {m}",
+                        )
+                        self.assertLessEqual(
+                            m["asideScrollW"],
+                            m["asideClientW"] + tol,
+                            f"#aside overflowed horizontally at {scale_label} on {width}x{height}: {m}",
+                        )
+                        self.assertEqual(console_errors, [])
+                        self.assertEqual(page_errors, [])
+                    finally:
+                        context.close()
+
     def test_edit_sidebar_rem_scaling_and_lamp_label_wrapping(self):
         tol = 1.0
         cases = (
@@ -989,15 +1258,139 @@ class TestMapHeaderReflowBrowser(unittest.TestCase):
                     page.evaluate("(sz) => { document.documentElement.style.fontSize = sz; }", root_px)
                     page.wait_for_timeout(60)
 
-                    # Live Mode on desktop preserves single-line nowrap lamp labels
-                    if width > 1100 and root_px == "16px":
-                        live_nm_ws = page.evaluate(
+                    # Live Mode on desktop wraps long descriptive lamp names with synchronized native tooltips
+                    if width > 1100:
+                        live_m = page.evaluate(
                             """() => {
-                                const nm = document.querySelector('#tray .item .nm');
-                                return nm ? getComputedStyle(nm).whiteSpace : null;
+                                const core = window.amap && window.amap.core;
+                                if (!core) return null;
+                                const longNames = {
+                                    "light.living_room_lr1": "Living Room North Window Floor Lamp Left",
+                                    "light.kitchen_ki1": "Kitchen Countertop Undercabinet Accent Strip East",
+                                };
+                                const firstUnbroken = core.L && core.L.lights && core.L.lights[2]
+                                    ? core.L.lights[2].e
+                                    : null;
+                                const states = Object.assign({}, core.states || {});
+                                states["light.living_room_lr1"] = Object.assign({}, states["light.living_room_lr1"] || {}, {
+                                    entity_id: "light.living_room_lr1",
+                                    state: "on",
+                                    attributes: Object.assign(
+                                        {},
+                                        (states["light.living_room_lr1"] && states["light.living_room_lr1"].attributes) || {},
+                                        { friendly_name: longNames["light.living_room_lr1"], brightness: 180 }
+                                    ),
+                                });
+                                states["light.kitchen_ki1"] = Object.assign({}, states["light.kitchen_ki1"] || {}, {
+                                    entity_id: "light.kitchen_ki1",
+                                    state: "unavailable",
+                                    attributes: Object.assign(
+                                        {},
+                                        (states["light.kitchen_ki1"] && states["light.kitchen_ki1"].attributes) || {},
+                                        { friendly_name: longNames["light.kitchen_ki1"] }
+                                    ),
+                                });
+                                if (firstUnbroken && !longNames[firstUnbroken]) {
+                                    states[firstUnbroken] = {
+                                        entity_id: firstUnbroken,
+                                        state: "off",
+                                        attributes: {
+                                            friendly_name: "unbroken_very_long_descriptive_ceiling_fixture_identifier_01",
+                                        },
+                                    };
+                                }
+                                core.states = states;
+                                core.paintTray();
+
+                                const aside = document.getElementById('aside');
+                                const tray = document.getElementById('tray');
+                                const asideRect = aside.getBoundingClientRect();
+                                const items = Array.from(tray.querySelectorAll('.item')).map((row) => {
+                                    const nm = row.querySelector('.nm');
+                                    const sub = row.querySelector('.sub');
+                                    const nmRect = nm.getBoundingClientRect();
+                                    const subRect = sub.getBoundingClientRect();
+                                    const nmCs = getComputedStyle(nm);
+                                    const subCs = getComputedStyle(sub);
+                                    return {
+                                        entity: row.dataset.light || '',
+                                        text: nm.textContent,
+                                        title: nm.title,
+                                        whiteSpace: nmCs.whiteSpace,
+                                        textOverflow: nmCs.textOverflow,
+                                        clientW: nm.clientWidth,
+                                        scrollW: nm.scrollWidth,
+                                        clientH: nm.clientHeight,
+                                        scrollH: nm.scrollHeight,
+                                        nmRight: nmRect.right,
+                                        subText: sub.textContent,
+                                        subWhiteSpace: subCs.whiteSpace,
+                                        subLeft: subRect.left,
+                                        subRight: subRect.right,
+                                    };
+                                });
+
+                                // Verify cached-item update branch refreshes nm.title when friendly_name changes
+                                const updatedName = "Living Room North Window Floor Lamp Updated Suffix";
+                                core.states["light.living_room_lr1"] = Object.assign({}, core.states["light.living_room_lr1"], {
+                                    attributes: Object.assign({}, core.states["light.living_room_lr1"].attributes, {
+                                        friendly_name: updatedName,
+                                    }),
+                                });
+                                core.paintTray();
+                                const updatedNm = tray.querySelector('.item[data-light="light.living_room_lr1"] .nm');
+                                const updatedCheck = updatedNm
+                                    ? { text: updatedNm.textContent, title: updatedNm.title, expected: updatedName }
+                                    : null;
+
+                                return {
+                                    asideScrollW: aside.scrollWidth,
+                                    asideClientW: aside.clientWidth,
+                                    asideRight: asideRect.right,
+                                    items,
+                                    updatedCheck,
+                                };
                             }"""
                         )
-                        self.assertEqual(live_nm_ws, "nowrap")
+                        self.assertIsNotNone(live_m, f"Expected live tray metrics at {width}x{height} {root_px}")
+                        self.assertLessEqual(
+                            live_m["asideScrollW"],
+                            live_m["asideClientW"] + tol,
+                            f"Live #aside horizontal overflow at {width}x{height} {root_px}: {live_m}",
+                        )
+                        self.assertGreaterEqual(len(live_m["items"]), 2)
+                        seen_entities = {it["entity"]: it for it in live_m["items"]}
+                        self.assertIn("light.living_room_lr1", seen_entities)
+                        self.assertIn("light.kitchen_ki1", seen_entities)
+                        self.assertEqual(seen_entities["light.kitchen_ki1"]["subText"], "no link")
+                        for it in live_m["items"]:
+                            self.assertEqual(it["whiteSpace"], "normal", f"Live lamp label not wrapping: {it}")
+                            self.assertEqual(it["textOverflow"], "clip", f"Live lamp label text-overflow not clip: {it}")
+                            self.assertEqual(it["title"], it["text"], f"Live lamp tooltip not synced: {it}")
+                            self.assertLessEqual(
+                                it["scrollW"],
+                                it["clientW"] + tol,
+                                f"Live lamp label horizontally clipped at {width}x{height} {root_px}: {it}",
+                            )
+                            self.assertLessEqual(
+                                it["scrollH"],
+                                it["clientH"] + tol,
+                                f"Live lamp label vertically clipped at {width}x{height} {root_px}: {it}",
+                            )
+                            self.assertEqual(it["subWhiteSpace"], "nowrap", f"Live .sub status wrapped: {it}")
+                            self.assertLessEqual(
+                                it["nmRight"],
+                                it["subLeft"] + tol,
+                                f"Live .nm overlapped .sub at {width}x{height} {root_px}: {it}",
+                            )
+                            self.assertLessEqual(
+                                it["subRight"],
+                                live_m["asideRight"] + tol,
+                                f"Live .sub clipped right at {width}x{height} {root_px}: {it}",
+                            )
+                        self.assertIsNotNone(live_m["updatedCheck"])
+                        self.assertEqual(live_m["updatedCheck"]["text"], live_m["updatedCheck"]["expected"])
+                        self.assertEqual(live_m["updatedCheck"]["title"], live_m["updatedCheck"]["expected"])
 
                     page.click("#bEdit")
                     page.wait_for_selector(".amap.edit #addRoom", state="visible")
@@ -1341,6 +1734,176 @@ class TestMapHeaderReflowBrowser(unittest.TestCase):
                             self.assertEqual(m["position"], "absolute", f"Expected desktop absolute #sheet on {width}x{height} @ {scale_label}: {m}")
 
                 self.assertEqual(console_errors, [])
+                self.assertEqual(page_errors, [])
+            finally:
+                context.close()
+
+    def test_auth_overlay_reflow_and_scaling_at_200_percent(self):
+        tol = 1.0
+        viewports = (
+            (320, 568),
+            (360, 640),
+            (568, 320),
+        )
+        for width, height in viewports:
+            context = self.browser.new_context(viewport={"width": width, "height": height})
+            page = context.new_page()
+            page_errors = []
+            page.route("**/favicon.ico", lambda route: route.fulfill(status=204, body=""))
+            page.on("pageerror", lambda err: page_errors.append(str(err)))
+            try:
+                page.goto(f"{self.base_url}/map/", wait_until="domcontentloaded")
+                page.wait_for_function("() => typeof window.showDeckAuthPrompt === 'function'")
+                page.evaluate("() => window.showDeckAuthPrompt()")
+                page.wait_for_selector("#deckAuthOverlay #deckAuthBtn", timeout=5000)
+
+                # Mock 401 on token verification so #deckAuthErr renders the real HTTP 401 error text
+                page.route(
+                    "**/map/apartment-map.js",
+                    lambda route: route.fulfill(
+                        status=401,
+                        headers={"WWW-Authenticate": 'Bearer realm="ghost-deck"'},
+                        body="Unauthorized",
+                    ),
+                )
+                page.fill("#deckAuthInput", "invalid-token-for-reflow-check")
+                page.click("#deckAuthBtn")
+                page.wait_for_function(
+                    "() => { const e = document.getElementById('deckAuthErr'); return e && e.textContent.indexOf('401') !== -1; }",
+                    timeout=5000,
+                )
+
+                for scale_label, root_px, expected_font_px in (
+                    ("100%", "16px", 13.0),
+                    ("200%", "32px", 26.0),
+                ):
+                    with self.subTest(viewport=f"{width}x{height}", scale=scale_label):
+                        page.evaluate(
+                            """(sz) => {
+                                document.documentElement.style.fontSize = sz;
+                                const ov = document.getElementById('deckAuthOverlay');
+                                if (ov) ov.scrollTop = 0;
+                            }""",
+                            root_px,
+                        )
+                        page.wait_for_timeout(40)
+
+                        m = page.evaluate(
+                            """() => {
+                                const ov = document.getElementById('deckAuthOverlay');
+                                const card = ov.querySelector('.deck-auth-card');
+                                const inp = document.getElementById('deckAuthInput');
+                                const btn = document.getElementById('deckAuthBtn');
+                                const ovCs = getComputedStyle(ov);
+                                const cardCs = getComputedStyle(card);
+                                const inpCs = getComputedStyle(inp);
+                                const btnCs = getComputedStyle(btn);
+                                const cr = card.getBoundingClientRect();
+                                const br = btn.getBoundingClientRect();
+                                return {
+                                    vw: window.innerWidth,
+                                    vh: window.innerHeight,
+                                    docScrollW: document.documentElement.scrollWidth,
+                                    ovClientW: ov.clientWidth,
+                                    ovScrollW: ov.scrollWidth,
+                                    ovClientH: ov.clientHeight,
+                                    ovScrollH: ov.scrollHeight,
+                                    ovAlignItems: ovCs.alignItems,
+                                    ovInlineAlignItems: ov.style.alignItems,
+                                    ovOverflowY: ovCs.overflowY,
+                                    ovTouchAction: ovCs.touchAction,
+                                    cardClientW: card.clientWidth,
+                                    cardScrollW: card.scrollWidth,
+                                    cardOverflowWrap: cardCs.overflowWrap,
+                                    btnClientW: btn.clientWidth,
+                                    btnScrollW: btn.scrollWidth,
+                                    btnFontSize: parseFloat(btnCs.fontSize),
+                                    inpFontSize: parseFloat(inpCs.fontSize),
+                                    btnWhiteSpace: btnCs.whiteSpace,
+                                    cardRect: {
+                                        left: cr.left,
+                                        right: cr.right,
+                                        top: cr.top,
+                                        bottom: cr.bottom,
+                                        width: cr.width,
+                                        height: cr.height,
+                                    },
+                                    btnRect: {
+                                        left: br.left,
+                                        right: br.right,
+                                        top: br.top,
+                                        bottom: br.bottom,
+                                    },
+                                };
+                            }"""
+                        )
+
+                        # Computed styles
+                        self.assertEqual(m["ovInlineAlignItems"], "flex-start")
+                        self.assertIn(m["ovAlignItems"], ("flex-start", "flow-start"))
+                        self.assertEqual(m["ovOverflowY"], "auto")
+                        self.assertEqual(m["ovTouchAction"], "pan-y")
+                        self.assertEqual(m["cardOverflowWrap"], "break-word")
+                        self.assertEqual(m["btnWhiteSpace"], "normal")
+
+                        # Button font scales with root rem and matches #deckAuthInput
+                        self.assertAlmostEqual(
+                            m["btnFontSize"],
+                            expected_font_px,
+                            delta=0.5,
+                            msg=f"#deckAuthBtn font-size did not scale at {scale_label}: {m}",
+                        )
+                        self.assertAlmostEqual(
+                            m["btnFontSize"],
+                            m["inpFontSize"],
+                            delta=0.5,
+                            msg=f"#deckAuthBtn font-size mismatch with #deckAuthInput: {m}",
+                        )
+
+                        # Zero horizontal overflow anywhere
+                        self.assertLessEqual(m["docScrollW"], width + tol, f"Document overflowed horizontally: {m}")
+                        self.assertLessEqual(m["ovScrollW"], m["ovClientW"] + tol, f"#deckAuthOverlay overflowed horizontally: {m}")
+                        self.assertLessEqual(m["cardScrollW"], m["cardClientW"] + tol, f".deck-auth-card overflowed horizontally: {m}")
+                        self.assertLessEqual(m["btnScrollW"], m["btnClientW"] + tol, f"#deckAuthBtn overflowed horizontally: {m}")
+                        self.assertGreaterEqual(m["cardRect"]["left"], -tol, f".deck-auth-card clipped left: {m}")
+                        self.assertLessEqual(m["cardRect"]["right"], width + tol, f".deck-auth-card clipped right: {m}")
+
+                        # Top of card must never clip into negative coordinates
+                        self.assertGreaterEqual(
+                            m["cardRect"]["top"],
+                            16.0 - tol,
+                            f".deck-auth-card top clipped above 16px overlay padding: {m}",
+                        )
+
+                        # If card overflows vertically, scrolling #deckAuthOverlay must reach #deckAuthBtn cleanly
+                        if width == 568 and height == 320 and scale_label == "200%":
+                            self.assertGreater(
+                                m["ovScrollH"],
+                                m["ovClientH"],
+                                f"Expected vertical scrolling on 568x320 @ 200%: {m}",
+                            )
+                        if m["ovScrollH"] > m["ovClientH"] + tol:
+                            scrolled = page.evaluate(
+                                """() => {
+                                    const ov = document.getElementById('deckAuthOverlay');
+                                    ov.scrollTop = ov.scrollHeight;
+                                    const card = ov.querySelector('.deck-auth-card');
+                                    const btn = document.getElementById('deckAuthBtn');
+                                    const cr = card.getBoundingClientRect();
+                                    const br = btn.getBoundingClientRect();
+                                    return {
+                                        scrollTop: ov.scrollTop,
+                                        cardBottom: cr.bottom,
+                                        btnTop: br.top,
+                                        btnBottom: br.bottom,
+                                    };
+                                }"""
+                            )
+                            self.assertGreater(scrolled["scrollTop"], 0, f"#deckAuthOverlay failed to scroll: {scrolled}")
+                            self.assertGreaterEqual(scrolled["btnTop"], -tol, f"#deckAuthBtn clipped top after scroll: {scrolled}")
+                            self.assertLessEqual(scrolled["btnBottom"], height + tol, f"#deckAuthBtn clipped bottom after scroll: {scrolled}")
+                            self.assertLessEqual(scrolled["cardBottom"], height + tol, f".deck-auth-card clipped bottom after scroll: {scrolled}")
+
                 self.assertEqual(page_errors, [])
             finally:
                 context.close()
