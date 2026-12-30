@@ -5645,7 +5645,7 @@ var BOOT_RAF=0;
  var hasPath2D=(typeof Path2D==="function");
  var bootRX=(typeof Float32Array==="function")?new Float32Array(BINS):new Array(BINS);
  var bootRY=(typeof Float32Array==="function")?new Float32Array(BINS):new Array(BINS);
- var W=1920,H=1200,scaleX=1,scaleY=1,pL=64,pR=1856,pTop=496,pBot=1086,baseFar0=584,baseNear0=1054,peakH0=420;
+ var W=1920,H=1200,scaleX=1,scaleY=1,pL=64,pR=1856,pTop=496,pBot=1086,baseFar0=584,baseNear0=1054,peakH0=420,calloutY0=544,calloutH0=28;
  var hudL=140,hudR=1884,hudTop=129,hudBaseNear=433,hudBot=433,hudBaseFar=203,hudPeakH=236,hudPIn=84,resizeTimer=0,morphTimer=0,stage2Timer=0,armTimer=0,wvTimer=0,cascadeTimers=[],countUpRafs=[];
  for(var bi0=0;bi0<BINS;bi0++){binVal.push(0);binVel.push(0);binPeak.push(0);binArmed.push(0);}
  for(var hi=0;hi<HIST_SLICES;hi++){var r0=[];for(var bi2=0;bi2<BINS;bi2++)r0.push(0);HIST_R.push(r0);}
@@ -5700,7 +5700,12 @@ var BOOT_RAF=0;
   if(baseFar0>baseNear0-20)baseFar0=Math.max(pTop+16,baseNear0-20);
   var headerReserve=Math.min(138,Math.max(24,Math.round(pH*0.24)));
   peakH0=Math.max(30,Math.min(420,baseNear0-(pTop+headerReserve)));
-  window.__bootGeom={W:W,H:H,bw:bw,bh:bh,pL:pL,pR:pR,pTop:pTop,pBot:pBot,baseFar:baseFar0,baseNear:baseNear0,peakH:peakH0,hudL:hudL,hudR:hudR,hudTop:hudTop,hudBot:hudBot,hudBaseNear:hudBaseNear,hudBaseFar:hudBaseFar,hudPeakH:hudPeakH,hudPIn:hudPIn};
+  var dbm10Y=baseNear0-peakH0;
+  var calloutMinY=pTop+22,calloutAvail=(dbm10Y-4)-calloutMinY;
+  if(calloutAvail>=32){calloutH0=28;calloutY0=Math.min(pTop+48,dbm10Y-32);}
+  else if(calloutAvail>=22){calloutH0=18;calloutY0=dbm10Y-22;}
+  else{calloutH0=0;calloutY0=calloutMinY;}
+  window.__bootGeom={W:W,H:H,bw:bw,bh:bh,pL:pL,pR:pR,pTop:pTop,pBot:pBot,baseFar:baseFar0,baseNear:baseNear0,peakH:peakH0,headerReserve:headerReserve,calloutY:calloutY0,calloutH:calloutH0,hudL:hudL,hudR:hudR,hudTop:hudTop,hudBot:hudBot,hudBaseNear:hudBaseNear,hudBaseFar:hudBaseFar,hudPeakH:hudPeakH,hudPIn:hudPIn};
  }
  function onBootResize(){
   if(exiting)return;
@@ -5928,7 +5933,9 @@ var BOOT_RAF=0;
     if(!morphing)x.restore();
    }
    // Front-ridge real emitter callout stems (unified baseline, deduped labels, snapped to live peak)
-   if(EMIT.length&&!morphing){
+   var ch2=(typeof calloutH0==="number")?calloutH0:28;
+   var ty2=(typeof calloutY0==="number")?calloutY0:(pTop+48);
+   if(EMIT.length&&!morphing&&ch2>0){
     var placed=[],usedLbl={};
     for(var mi=0;mi<EMIT.length&&placed.length<5;mi++){
      var e2=EMIT[mi];
@@ -5944,14 +5951,20 @@ var BOOT_RAF=0;
      }
      if(ov)continue;placed.push({x1:bx1,x2:bx2,ex:ex});
      var lbl2=SPEC_PROJ.calloutTag(e2.lbl,!!usedLbl[e2.lbl],{bin:e2.bin});usedLbl[e2.lbl]=1;
-     var ty2=pTop+48;
-     x.strokeStyle="rgba(45,204,211,0.82)";x.lineWidth=1;x.beginPath();x.moveTo(ex+0.5,ey-4);x.lineTo(ex+0.5,ty2+14);x.lineTo(flip2?(tx2+tw2):tx2,ty2+14);x.stroke();
+     var stemY=ty2+Math.round(ch2/2),stemStartY=Math.max(ey-4,stemY);
+     x.strokeStyle="rgba(45,204,211,0.82)";x.lineWidth=1;x.beginPath();x.moveTo(ex+0.5,stemStartY);x.lineTo(ex+0.5,stemY);x.lineTo(flip2?(tx2+tw2):tx2,stemY);x.stroke();
      x.fillStyle="#ffffff";x.fillRect(ex-2,ey-2,4,4);
-     x.fillStyle="#0a101d";x.fillRect(tx2,ty2,tw2,28);
-     x.strokeStyle="#25324a";x.strokeRect(tx2+0.5,ty2+0.5,tw2-1,27);
-     x.font="700 10px 'JetBrains Mono',monospace";x.fillStyle="#f0f4fa";
-     x.fillText(lbl2,tx2+7,ty2+12);
-     x.fillStyle="#2dccd3";x.fillText(e2.sig+" dBm",tx2+7,ty2+24);
+     x.fillStyle="#0a101d";x.fillRect(tx2,ty2,tw2,ch2);
+     x.strokeStyle="#25324a";x.strokeRect(tx2+0.5,ty2+0.5,tw2-1,ch2-1);
+     x.font="700 10px 'JetBrains Mono',monospace";
+     if(ch2>=28){
+      x.fillStyle="#f0f4fa";x.fillText(lbl2,tx2+7,ty2+12);
+      x.fillStyle="#2dccd3";x.fillText(e2.sig+" dBm",tx2+7,ty2+24);
+     }else{
+      var sigTxt=e2.sig+" dBm",sigW=x.measureText(sigTxt).width,lblMaxW=Math.max(12,tw2-18-sigW);
+      x.fillStyle="#f0f4fa";x.fillText(lbl2,tx2+7,ty2+12,lblMaxW);
+      x.fillStyle="#2dccd3";x.fillText(sigTxt,tx2+tw2-7-sigW,ty2+12);
+     }
     }
    }
    // Horizon frequency axis labels + labeled acquisition/patrol sweep cursor
