@@ -1435,6 +1435,41 @@ class MapCore {
     const a = this.states[e] && this.states[e].attributes;
     return !!(a && a.brightness != null);
   }
+  visualBrightness(e) {
+    if (!this.isLit(e)) return 0;
+    return this.canDim(e) ? this.brightness(e) : 100;
+  }
+  roomBrightnessStats(lights) {
+    var litCount = 0;
+    var dimCount = 0;
+    var dimLitCount = 0;
+    var dimSum = 0;
+    var bounceSum = 0;
+    var i, l;
+    if (lights && lights.length) {
+      for (i = 0; i < lights.length; i++) {
+        l = lights[i];
+        if (!l) continue;
+        var dim = this.canDim(l.e);
+        if (dim) dimCount++;
+        if (this.isLit(l.e)) {
+          litCount++;
+          bounceSum += this.visualBrightness(l.e);
+          if (dim) {
+            dimLitCount++;
+            dimSum += this.brightness(l.e);
+          }
+        }
+      }
+    }
+    return {
+      litCount: litCount,
+      dimCount: dimCount,
+      dimLitCount: dimLitCount,
+      dimAvg: dimLitCount ? Math.round(dimSum / dimLitCount) : 0,
+      bounceAvg: litCount ? bounceSum / litCount / 100 : 0
+    };
+  }
   canTemp(e) {
     return this.modes(e).some((m) => m === "color_temp" || /(^|_)temp/.test(m));
   }
@@ -1934,12 +1969,15 @@ class MapCore {
   /* brightness-weighted RGB mean of what a room's lamps actually emit — drives the GI
      bounce fill and nothing else. Cheap: called once per room per paint. */
   roomBlend(rid) {
-    let w = 0, R = 0, G = 0, B = 0;
-    for (const l of this.roomLights(rid)) {
+    var w = 0, R = 0, G = 0, B = 0;
+    var ls = this.roomLights(rid);
+    var i;
+    for (i = 0; i < ls.length; i++) {
+      var l = ls[i];
       if (!this.isLit(l.e)) continue;
-      const b = Math.max(10, this.brightness(l.e)) / 100;
-      const hxv = this.lampHex(l.e) || P.lamp;
-      const rr = parseInt(hxv.slice(1, 3), 16), gg = parseInt(hxv.slice(3, 5), 16), bb = parseInt(hxv.slice(5, 7), 16);
+      var b = Math.max(10, this.visualBrightness(l.e)) / 100;
+      var hxv = this.lampHex(l.e) || P.lamp;
+      var rr = parseInt(hxv.slice(1, 3), 16), gg = parseInt(hxv.slice(3, 5), 16), bb = parseInt(hxv.slice(5, 7), 16);
       R += rr * b;
       G += gg * b;
       B += bb * b;
@@ -2267,40 +2305,53 @@ class MapCore {
   }
   paintRoomsDynamic() {
     if (!this._roomEls) this._roomEls = {};
-    for (let i = 0; i < this.L.rooms.length; i++) {
+    var i, j, r, els;
+    for (i = 0; i < this.L.rooms.length; i++) {
       if (!this._roomEls[this.L.rooms[i].id]) {
         this.paintRoomsStatic();
         break;
       }
     }
-    this.L.rooms.forEach((r) => {
-      const els = this._roomEls[r.id];
-      if (!els) return;
-      var tot = this.roomLights(r.id), lit = tot.filter(function(l) { return this.isLit(l.e); }, this);
-      const unreach = tot.filter((l) => this.unreachable(l.e));
-      const cls = "room" + (lit.length ? " lit" : "") + (this.EDIT && this.selected === r.id ? " sel" : "");
+    for (i = 0; i < this.L.rooms.length; i++) {
+      r = this.L.rooms[i];
+      els = this._roomEls[r.id];
+      if (!els) continue;
+      var tot = this.roomLights(r.id);
+      var stats = this.roomBrightnessStats(tot);
+      var unreachCount = 0;
+      for (j = 0; j < tot.length; j++) {
+        if (this.unreachable(tot[j].e)) unreachCount++;
+      }
+      var cls = "room" + (stats.litCount ? " lit" : "") + (this.EDIT && this.selected === r.id ? " sel" : "");
       if (els.poly.getAttribute("class") !== cls) els.poly.setAttribute("class", cls);
-      const gi = lit.length ? this.roomBlend(r.id) : null;
+      var gi = stats.litCount ? this.roomBlend(r.id) : null;
       if (gi) {
-        const avgB = lit.reduce((a, l) => a + this.brightness(l.e), 0) / lit.length / 100;
-        const op = (0.05 + 0.1 * avgB).toFixed(3);
+        var op = (0.05 + 0.1 * stats.bounceAvg).toFixed(3);
         if (els.gi.getAttribute("fill") !== gi) els.gi.setAttribute("fill", gi);
         if (els.gi.getAttribute("opacity") !== op) els.gi.setAttribute("opacity", op);
         if (els.gi.getAttribute("display") !== null) els.gi.removeAttribute("display");
       } else {
         if (els.gi.getAttribute("display") !== "none") els.gi.setAttribute("display", "none");
       }
-      const avg = lit.length ? Math.round(lit.reduce((a, l) => a + this.brightness(l.e), 0) / lit.length) : 0;
-      const labCls = "roomlab" + (lit.length ? " lit" : "");
+      var labCls = "roomlab" + (stats.litCount ? " lit" : "");
       if (els.lab.getAttribute("class") !== labCls) els.lab.setAttribute("class", labCls);
-      const statCls = "roomstat" + (lit.length ? " lit" : "");
+      var statCls = "roomstat" + (stats.litCount ? " lit" : "");
       if (els.stat.getAttribute("class") !== statCls) els.stat.setAttribute("class", statCls);
-      const statTxt = this.EDIT ? tot.length + " lamps" : lit.length ? lit.length + "/" + tot.length + " \xB7 " + avg + "%" : unreach.length && unreach.length === tot.length ? tot.length + " no link" : "0/" + tot.length;
+      var statTxt;
+      if (this.EDIT) {
+        statTxt = tot.length + " lamps";
+      } else if (stats.litCount) {
+        statTxt = stats.litCount + "/" + tot.length + " \xB7 " + (stats.dimLitCount ? stats.dimAvg + "%" : "on");
+      } else if (unreachCount && unreachCount === tot.length) {
+        statTxt = tot.length + " no link";
+      } else {
+        statTxt = "0/" + tot.length;
+      }
       if (els.stat.textContent !== statTxt) {
         els.stat.textContent = statTxt;
         this._layoutRoomLabelPair(els, this.rootTextScale());
       }
-    });
+    }
     if (this._lastRoomLabelScale !== this.rootTextScale()) {
       this.layoutRoomLabels();
     }
@@ -2357,8 +2408,10 @@ class MapCore {
     const seen = {};
     this.L.lights.forEach((l) => {
       seen[l.e] = true;
-      const on = this.isOn(l.e), b = this.brightness(l.e) / 100;
-      const ur = this.unreachable(l.e);
+      var on = this.isOn(l.e);
+      var ur = this.unreachable(l.e);
+      var dim = this.canDim(l.e);
+      var b = this.visualBrightness(l.e) / 100;
       const c = on ? this.lampHex(l.e) : null;
       const col = c || P.lamp;
       const room = this.roomAt(l.x, l.y);
@@ -2520,7 +2573,7 @@ class MapCore {
       setAttr(entry.lbl, "x", l.x);
       setAttr(entry.lbl, "y", l.y + 36);
       setAttr(entry.lbl, "class", "lbl" + (ur ? " off-marks" : ""));
-      const txt = this.nameFor(l.e) + (ur ? " \xB7 no link" : on ? " " + this.brightness(l.e) + "%" : "");
+      var txt = this.nameFor(l.e) + (ur ? " \xB7 no link" : on ? (dim ? " " + this.brightness(l.e) + "%" : " on") : "");
       if (entry.lbl.textContent !== txt) entry.lbl.textContent = txt;
     });
     const cachedKeys = Object.keys(this._lampEls);
@@ -2815,7 +2868,8 @@ class MapCore {
         var lid = l.e;
         var ur = this.unreachable(lid);
         var on = this.isOn(lid) && !ur;
-        var b = this.brightness(lid);
+        var dim = this.canDim(lid);
+        var b = on ? this.visualBrightness(lid) : 0;
         var c = on ? this.lampHex(lid) : null;
         var col = c || P.lamp;
         var swCls = on ? "sw on" : "sw";
@@ -2823,7 +2877,7 @@ class MapCore {
         var swShadow = on ? "0 0 9px " + col : "";
         var nmText = this.nameFor(lid);
         var subColor = ur ? P.lamp : "";
-        var subText = ur ? "no link" : on ? b + "%" : "off";
+        var subText = ur ? "no link" : on ? (dim ? this.brightness(lid) + "%" : "on") : "off";
         seenItems[lid] = true;
         var item = cache.items[lid];
         if (!item) {
@@ -3898,35 +3952,61 @@ class MapCore {
     this.paintLamps();
   }
   openRoomSheet(roomId) {
-    const r = this.L.rooms.find((x) => x.id === roomId);
+    var self = this;
+    var r = null;
+    var ri;
+    for (ri = 0; ri < this.L.rooms.length; ri++) {
+      if (this.L.rooms[ri] && this.L.rooms[ri].id === roomId) {
+        r = this.L.rooms[ri];
+        break;
+      }
+    }
     if (!r) return;
     this.sheetE = null;
     this.sheetMode = null;
     this._draggingBar = null;
     this.sheetRoom = roomId;
-    var ls = this.roomLights(roomId), lit = ls.filter(function(l) { return this.isLit(l.e); }, this);
-    const avg = lit.length ? Math.round(lit.reduce((a, l) => a + this.brightness(l.e), 0) / lit.length) : 0;
-    const s = this.el("#sheet");
+    var ls = this.roomLights(roomId);
+    var stats = this.roomBrightnessStats(ls);
+    var hasDim = !ls.length || stats.dimCount > 0;
+    var avg = stats.dimAvg;
+    var s = this.el("#sheet");
     this._recordSheetOpener(s);
-    s.innerHTML = `<div class="hd"><b>${escHtml(r.name)}</b><span>${lit.length}/${ls.length} on</span></div>
-      <div class="bar" id="barR"><div class="cap">All lamps to level</div><div class="fill" style="width:${avg}%"></div><div class="pct" id="pR">${avg ? avg + "%" : "\u2014"}</div></div>
-      <div class="row">
-        <button data-act="on">All on</button><button data-act="off">All off</button>
-        <button data-act="25">25%</button><button data-act="50">50%</button><button data-act="100">100%</button>
-        <button data-act="close">Close</button></div>
-      <div style="color:${P.faint};font-size:0.65625rem;margin-top:14px;letter-spacing:.06em">
-        ${ls.map((l) => escHtml(this.nameFor(l.e))).join(" \xB7 ") || "no lamps placed here yet"}</div>`;
+    var barRHtml = hasDim
+      ? '<div class="bar" id="barR"><div class="cap">All lamps to level</div><div class="fill" style="width:' + avg + '%"></div><div class="pct" id="pR">' + (avg ? avg + "%" : "\u2014") + "</div></div>"
+      : "";
+    var pctBtnsHtml = hasDim
+      ? '<button data-act="25">25%</button><button data-act="50">50%</button><button data-act="100">100%</button>'
+      : "";
+    var names = [];
+    var ni;
+    for (ni = 0; ni < ls.length; ni++) {
+      names.push(escHtml(this.nameFor(ls[ni].e)));
+    }
+    var footerTxt = names.length ? names.join(" \xB7 ") : "no lamps placed here yet";
+    s.innerHTML = '<div class="hd"><b>' + escHtml(r.name) + "</b><span>" + stats.litCount + "/" + ls.length + " on</span></div>" +
+      barRHtml +
+      '<div class="row">' +
+        '<button data-act="on">All on</button><button data-act="off">All off</button>' +
+        pctBtnsHtml +
+        '<button data-act="close">Close</button></div>' +
+      '<div style="color:' + P.faint + ';font-size:0.65625rem;margin-top:14px;letter-spacing:.06em">' +
+        footerTxt + "</div>";
     s.setAttribute("aria-hidden", "false");
     s.classList.add("show");
-    this.bindBar(
-      "#barR",
-      avg,
-      (v) => {
-        const p = this.el("#pR");
-        if (p) p.textContent = v + "%";
-      },
-      (v) => this.roomAction(roomId, v <= 0 ? "off" : "on", v)
-    );
+    if (hasDim) {
+      this.bindBar(
+        "#barR",
+        avg,
+        function(v) {
+          var p = self.el("#pR");
+          if (p) p.textContent = v + "%";
+        },
+        function(v) {
+          self.roomAction(roomId, v <= 0 ? "off" : "on", v);
+        }
+      );
+    }
     this.bindSheetButtons("room", roomId);
     this.paintLamps();
   }
@@ -4044,16 +4124,9 @@ class MapCore {
         return;
       }
       var ls = this.roomLights(this.sheetRoom);
-      var litCount = 0;
-      var sumB = 0;
-      var i;
-      for (i = 0; i < ls.length; i++) {
-        if (this.isLit(ls[i].e)) {
-          litCount++;
-          sumB += this.brightness(ls[i].e);
-        }
-      }
-      var avg = litCount ? Math.round(sumB / litCount) : 0;
+      var stats = this.roomBrightnessStats(ls);
+      var litCount = stats.litCount;
+      var avg = stats.dimAvg;
       var rHdB = s.querySelector(".hd b");
       if (rHdB) rHdB.textContent = r.name;
       var rHdSpan = s.querySelector(".hd span");
