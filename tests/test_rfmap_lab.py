@@ -4675,6 +4675,85 @@ class TestRfmapSoakRunnerAndHardenedGates(unittest.TestCase):
             )
             self.assertEqual(res_cpu["status"], "FAIL", f"cpu={label}: {res_cpu}")
 
+    def test_gate_3_distinguishes_missing_and_invalid_soak_report_files(self) -> None:
+        from deck.lab.runtime import DEFAULT_MAX_JSON_READ_BYTES
+
+        # 1. Missing soak report -> PENDING
+        missing_dir = self.tmpdir / "g3_missing"
+        missing_dir.mkdir()
+        g3_missing = rfmap_gates.evaluate_gate_3(missing_dir)
+        self.assertEqual(g3_missing["status"], "PENDING")
+        self.assertIn("no soak report found", g3_missing["reason"])
+
+        # 2. Truncated JSON -> FAIL
+        trunc_dir = self.tmpdir / "g3_truncated"
+        trunc_dir.mkdir()
+        (trunc_dir / "latest_soak.json").write_text('{"status": "PASS"', encoding="utf-8")
+        g3_trunc = rfmap_gates.evaluate_gate_3(trunc_dir)
+        self.assertEqual(g3_trunc["status"], "FAIL")
+        self.assertIn("invalid JSON", g3_trunc["reason"])
+
+        # 3. Empty JSON object {} -> FAIL
+        empty_dir = self.tmpdir / "g3_empty_obj"
+        empty_dir.mkdir()
+        (empty_dir / "latest_soak.json").write_text("{}\n", encoding="utf-8")
+        g3_empty = rfmap_gates.evaluate_gate_3(empty_dir)
+        self.assertEqual(g3_empty["status"], "FAIL")
+        self.assertIn("soak status=None", g3_empty["reason"])
+
+        # 4. JSON array -> FAIL
+        arr_dir = self.tmpdir / "g3_array"
+        arr_dir.mkdir()
+        (arr_dir / "latest_soak.json").write_text("[]\n", encoding="utf-8")
+        g3_arr = rfmap_gates.evaluate_gate_3(arr_dir)
+        self.assertEqual(g3_arr["status"], "FAIL")
+        self.assertIn("expected JSON object", g3_arr["reason"])
+
+        # 5. Leaf symlink -> FAIL
+        target = self.tmpdir / "g3_valid_target.json"
+        target.write_text(
+            json.dumps(
+                {
+                    "status": "PASS",
+                    "elapsed_sec": 1205.0,
+                    "peak_total_rss_mb": 180.0,
+                    "new_oom_events": [],
+                    "production_restarts": {
+                        "deck_server.py": 0,
+                        "rf_collector.py": 0,
+                        "lte_watch.py": 0,
+                    },
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        sym_dir = self.tmpdir / "g3_symlink"
+        sym_dir.mkdir()
+        os.symlink(target, sym_dir / "latest_soak.json")
+        g3_sym = rfmap_gates.evaluate_gate_3(sym_dir)
+        self.assertEqual(g3_sym["status"], "FAIL")
+        self.assertIn("symlink", g3_sym["reason"].lower())
+
+        # 6. Directory path -> FAIL
+        dir_case = self.tmpdir / "g3_dir"
+        dir_case.mkdir()
+        (dir_case / "latest_soak.json").mkdir()
+        g3_dir = rfmap_gates.evaluate_gate_3(dir_case)
+        self.assertEqual(g3_dir["status"], "FAIL")
+        self.assertIn("not a regular file", g3_dir["reason"])
+
+        # 7. Oversized file above DEFAULT_MAX_JSON_READ_BYTES -> FAIL
+        oversized_dir = self.tmpdir / "g3_oversized"
+        oversized_dir.mkdir()
+        padding = "x" * (DEFAULT_MAX_JSON_READ_BYTES + 16)
+        (oversized_dir / "latest_soak.json").write_text(
+            f'{{"pad": "{padding}"}}\n', encoding="utf-8"
+        )
+        g3_oversized = rfmap_gates.evaluate_gate_3(oversized_dir)
+        self.assertEqual(g3_oversized["status"], "FAIL")
+        self.assertIn("byte limit", g3_oversized["reason"])
+
 
 class TestCalibrationValidationAndFailClosedWorker(unittest.TestCase):
     def setUp(self) -> None:

@@ -3447,6 +3447,33 @@ class TestTracepointSentinelAndRotation(unittest.TestCase):
         self.assertEqual(g2["status"], "FAIL")
         self.assertIn("trace_pipe_errors=", g2["reason"])
 
+    def test_gate_2_distinguishes_missing_and_invalid_soak_report_files(self) -> None:
+        # Missing report -> PENDING
+        missing_dir = self.root / "g2_missing"
+        missing_dir.mkdir()
+        g2_missing = evaluate_gate_2(missing_dir)
+        self.assertEqual(g2_missing["status"], "PENDING")
+        self.assertIn("no soak report found", g2_missing["reason"])
+
+        # Corrupt JSON -> FAIL with file fault only (no fallback {} field errors)
+        corrupt_dir = self.root / "g2_corrupt"
+        corrupt_dir.mkdir()
+        (corrupt_dir / "latest_soak.json").write_text('{"status": "PASS"', encoding="utf-8")
+        g2_corrupt = evaluate_gate_2(corrupt_dir)
+        self.assertEqual(g2_corrupt["status"], "FAIL")
+        self.assertIn("invalid JSON", g2_corrupt["reason"])
+        self.assertNotIn("trace_pipe_errors", g2_corrupt["reason"])
+        self.assertNotIn("oom_observable", g2_corrupt["reason"])
+
+        # Empty JSON object {} -> FAIL with field validation errors
+        empty_dir = self.root / "g2_empty"
+        empty_dir.mkdir()
+        (empty_dir / "latest_soak.json").write_text("{}\n", encoding="utf-8")
+        g2_empty = evaluate_gate_2(empty_dir)
+        self.assertEqual(g2_empty["status"], "FAIL")
+        self.assertIn("soak status=None", g2_empty["reason"])
+        self.assertIn("trace_pipe_errors", g2_empty["reason"])
+
     def test_initial_trace_pipe_open_error_fails_fast_and_reports_standby(
         self,
     ) -> None:
