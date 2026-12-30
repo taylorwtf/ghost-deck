@@ -1266,6 +1266,146 @@ class TestWifiPhyProbeRuntime(unittest.TestCase):
         finally:
             server.stop()
 
+    def test_probe_once_and_main_survive_readonly_sqlite_and_continue_jsonl(self):
+        sock_path = os.path.join(self.tmpdir, "ro_db_wlan0")
+        db_path = os.path.join(self.tmpdir, "ro_db.db")
+        lock_path = os.path.join(self.tmpdir, "ro_db.lock")
+        jsonl_path = os.path.join(self.tmpdir, "ro_db.jsonl")
+
+        bssid = "02:00:00:00:07:01"
+        responses = {
+            "SIGNAL_POLL": "RSSI=-48\nFREQUENCY=5180\n",
+            "SCAN_RESULTS": (
+                "bssid / frequency / signal level / flags / ssid\n"
+                f"{bssid}\t5180\t-51\t[WPA2-PSK-CCMP][ESS]\tRoDbAP\n"
+            ),
+            f"BSS {bssid}": f"bssid={bssid}\nfreq=5180\nlevel=-51\nssid=RoDbAP\n",
+        }
+        server = _FakeWpaServer(sock_path, responses)
+        server.start()
+        try:
+            # 1. probe_once() with read-only SQLite DB (PRAGMA query_only=ON):
+            #    survives OperationalError, rolls back cleanly, reports DEGRADED,
+            #    and still executes writer.try_append()
+            conn = wifi_phy_probe.init_lab_db(db_path)
+            try:
+                conn.execute("PRAGMA query_only = ON")
+                writer = wifi_phy_probe.RotatingJsonlWriter(jsonl_path, max_total_bytes=65536)
+                cycle_ro = wifi_phy_probe.probe_once(
+                    sock_path=sock_path,
+                    db_conn=conn,
+                    jsonl_writer=writer,
+                    timeout=0.5,
+                    max_bss=2,
+                )
+                self.assertFalse(conn.in_transaction)
+                self.assertEqual(cycle_ro["db_write"]["status"], wifi_phy_probe.SQLITE_WRITE_DEGRADED)
+                self.assertEqual(cycle_ro["db_write"]["reason"], "SQLITE_WRITE_READONLY")
+                self.assertIsNotNone(cycle_ro["db_write"]["sqlite_error"])
+                self.assertEqual(cycle_ro["db_write"]["failed_count"], 1)
+                self.assertEqual(cycle_ro["db_write"]["path"], db_path)
+                self.assertEqual(cycle_ro["event_log"]["status"], wifi_phy_probe.EVENT_LOG_OK)
+                with open(jsonl_path, "r", encoding="utf-8") as fh:
+                    lines_after_ro = fh.readlines()
+                self.assertEqual(len(lines_after_ro), 1)
+                self.assertEqual(
+                    json.loads(lines_after_ro[0])["db_write"]["status"],
+                    wifi_phy_probe.SQLITE_WRITE_DEGRADED,
+                )
+
+                # 2. Clear read-only fault -> probe_once() recovers to OK and writes rows
+                conn.execute("PRAGMA query_only = OFF")
+                cycle_ok = wifi_phy_probe.probe_once(
+                    sock_path=sock_path,
+                    db_conn=conn,
+                    jsonl_writer=writer,
+                    timeout=0.5,
+                    max_bss=2,
+                )
+                self.assertEqual(cycle_ok["db_write"]["status"], wifi_phy_probe.SQLITE_WRITE_OK)
+                self.assertEqual(cycle_ok["db_write"]["reason"], wifi_phy_probe.SQLITE_WRITE_OK)
+                self.assertIsNone(cycle_ok["db_write"]["sqlite_error"])
+                self.assertEqual(cycle_ok["db_write"]["failed_count"], 0)
+                self.assertEqual(
+                    conn.execute("SELECT COUNT(*) FROM probe_cycles").fetchone()[0], 1
+                )
+            finally:
+                conn.close()
+
+            # 3. main() survives read-only SQLite across probe_once + prune_lab_db,
+            #    prints degraded suffix, still appends JSONL, and recovers on cycle 3
+            main_db = os.path.join(self.tmpdir, "main_ro.db")
+            main_jsonl = os.path.join(self.tmpdir, "main_ro.jsonl")
+            real_init_db = wifi_phy_probe.init_lab_db
+            real_probe_once = wifi_phy_probe.probe_once
+            db_holder = {}
+            cycle_count = 0
+
+            def _init_and_capture(path):
+                c = real_init_db(path)
+                c.execute("PRAGMA query_only = ON")
+                db_holder["conn"] = c
+                return c
+
+            def _stepping_probe_once(*args, **kwargs):
+                nonlocal cycle_count
+                cycle_count += 1
+                if cycle_count == 3:
+                    db_holder["conn"].execute("PRAGMA query_only = OFF")
+                return real_probe_once(*args, **kwargs)
+
+            def _sleep_and_stop(_s):
+                if cycle_count >= 3:
+                    os.kill(os.getpid(), signal.SIGTERM)
+
+            buf = io.StringIO()
+            with (
+                mock.patch.object(wifi_phy_probe, "init_lab_db", side_effect=_init_and_capture),
+                mock.patch.object(wifi_phy_probe, "probe_once", side_effect=_stepping_probe_once),
+                mock.patch.object(wifi_phy_probe.time, "sleep", side_effect=_sleep_and_stop),
+                contextlib.redirect_stdout(buf),
+            ):
+                rc = wifi_phy_probe.main(
+                    [
+                        "--sock",
+                        sock_path,
+                        "--db",
+                        main_db,
+                        "--lockfile",
+                        lock_path,
+                        "--jsonl",
+                        main_jsonl,
+                        "--interval",
+                        "0.5",
+                        "--timeout",
+                        "0.5",
+                        "--max-bss",
+                        "2",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            lines = [ln for ln in buf.getvalue().splitlines() if ln.startswith("[wifi_phy_probe]")]
+            self.assertEqual(len(lines), 3)
+            self.assertIn("db_write=DEGRADED", lines[0])
+            self.assertIn("db_write_reason=SQLITE_WRITE_READONLY", lines[0])
+            self.assertIn("db_write_failed=", lines[0])
+            self.assertIn("db_write=DEGRADED", lines[1])
+            self.assertIn("db_write_reason=SQLITE_WRITE_READONLY", lines[1])
+            self.assertIn("db_write=OK", lines[2])
+            self.assertIn("db_write_failed=", lines[2])
+
+            with open(main_jsonl, "r", encoding="utf-8") as fh:
+                self.assertEqual(len(fh.readlines()), 3)
+            verify_conn = wifi_phy_probe.init_lab_db(main_db)
+            try:
+                self.assertEqual(
+                    verify_conn.execute("SELECT COUNT(*) FROM probe_cycles").fetchone()[0], 1
+                )
+            finally:
+                verify_conn.close()
+        finally:
+            server.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

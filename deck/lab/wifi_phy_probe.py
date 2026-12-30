@@ -35,9 +35,12 @@ try:
         EVENT_LOG_OK,
         LabInstanceLock,
         RotatingJsonlWriter,
+        SQLITE_WRITE_DEGRADED,
+        SQLITE_WRITE_OK,
         STANDBY_LOCK_CONTENDED,
         lab_runtime_path,
         prune_sqlite_tables,
+        try_sqlite_write,
     )
     from deck.lab.wifi_sockets import (
         DEFAULT_VENDOR_WPA_SOCK,
@@ -57,9 +60,12 @@ except ImportError:  # pragma: no cover - direct script execution inside chroot
         EVENT_LOG_OK,
         LabInstanceLock,
         RotatingJsonlWriter,
+        SQLITE_WRITE_DEGRADED,
+        SQLITE_WRITE_OK,
         STANDBY_LOCK_CONTENDED,
         lab_runtime_path,
         prune_sqlite_tables,
+        try_sqlite_write,
     )
     from wifi_sockets import (  # type: ignore
         DEFAULT_VENDOR_WPA_SOCK,
@@ -616,6 +622,24 @@ def _event_log_health_from_result(append_res):
     }
 
 
+def _db_write_health_from_result(write_res):
+    if write_res.ok:
+        return {
+            "status": SQLITE_WRITE_OK,
+            "reason": SQLITE_WRITE_OK,
+            "sqlite_error": None,
+            "failed_count": 0,
+            "path": write_res.path,
+        }
+    return {
+        "status": SQLITE_WRITE_DEGRADED,
+        "reason": write_res.reason,
+        "sqlite_error": write_res.sqlite_error,
+        "failed_count": 1,
+        "path": write_res.path,
+    }
+
+
 def probe_once(
     sock_path=None,
     db_conn=None,
@@ -713,54 +737,57 @@ def probe_once(
 
     if not stopped:
         if db_conn is not None:
-            db_conn.execute(
-                "INSERT INTO probe_cycles VALUES(?,?,?,?,?,?)",
-                (
-                    ts,
-                    status,
-                    latency_ms,
-                    len(bss_records),
-                    json.dumps(signal_data),
-                    json.dumps(field_status),
-                ),
-            )
-            db_conn.execute(
-                "INSERT INTO signal_poll VALUES(?,?,?,?,?,?,?,?,?)",
-                (
-                    ts,
-                    signal_data["status"],
-                    signal_data["rssi"],
-                    signal_data["noise"],
-                    signal_data["snr"],
-                    signal_data["freq"],
-                    signal_data["linkspeed"],
-                    signal_data["width"],
-                    json.dumps(signal_data["raw"]),
-                ),
-            )
-            for rec in bss_records:
-                ftm_r = None if rec["ftm_responder"] is None else int(rec["ftm_responder"])
-                ftm_i = None if rec["ftm_initiator"] is None else int(rec["ftm_initiator"])
-                db_conn.execute(
-                    "INSERT INTO bss_phy VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            def _insert_cycle(conn):
+                conn.execute(
+                    "INSERT INTO probe_cycles VALUES(?,?,?,?,?,?)",
                     (
                         ts,
-                        rec["bssid"],
-                        rec["ssid"],
-                        rec["freq"],
-                        rec["rssi"],
-                        rec["noise"],
-                        rec["snr"],
-                        rec["age"],
-                        rec["tsf"],
-                        rec["width"],
-                        rec["ie"],
-                        ftm_r,
-                        ftm_i,
-                        json.dumps(rec["raw_keys"]),
+                        status,
+                        latency_ms,
+                        len(bss_records),
+                        json.dumps(signal_data),
+                        json.dumps(field_status),
                     ),
                 )
-            db_conn.commit()
+                conn.execute(
+                    "INSERT INTO signal_poll VALUES(?,?,?,?,?,?,?,?,?)",
+                    (
+                        ts,
+                        signal_data["status"],
+                        signal_data["rssi"],
+                        signal_data["noise"],
+                        signal_data["snr"],
+                        signal_data["freq"],
+                        signal_data["linkspeed"],
+                        signal_data["width"],
+                        json.dumps(signal_data["raw"]),
+                    ),
+                )
+                for rec in bss_records:
+                    ftm_r = None if rec["ftm_responder"] is None else int(rec["ftm_responder"])
+                    ftm_i = None if rec["ftm_initiator"] is None else int(rec["ftm_initiator"])
+                    conn.execute(
+                        "INSERT INTO bss_phy VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (
+                            ts,
+                            rec["bssid"],
+                            rec["ssid"],
+                            rec["freq"],
+                            rec["rssi"],
+                            rec["noise"],
+                            rec["snr"],
+                            rec["age"],
+                            rec["tsf"],
+                            rec["width"],
+                            rec["ie"],
+                            ftm_r,
+                            ftm_i,
+                            json.dumps(rec["raw_keys"]),
+                        ),
+                    )
+
+            db_res = try_sqlite_write(db_conn, _insert_cycle)
+            cycle["db_write"] = _db_write_health_from_result(db_res)
 
         writer = jsonl_writer
         if writer is None and jsonl_path:
@@ -860,6 +887,7 @@ def main(argv=None):
     start = time.monotonic()
     last_prune = 0.0
     event_log_dropped = 0
+    db_write_failed = 0
     try:
         while not stop_flag:
             cycle = probe_once(
@@ -873,16 +901,43 @@ def main(argv=None):
             )
             if stop_flag:
                 break
+            db_write = cycle.get("db_write")
+            if isinstance(db_write, dict):
+                db_write_failed += int(db_write.get("failed_count", 0))
             now_mono = time.monotonic()
             if last_prune == 0.0 or (now_mono - last_prune) >= args.prune_interval:
-                prune_lab_db(
+                prune_res = try_sqlite_write(
                     conn,
-                    now=cycle["ts"],
-                    retention_s=args.retention_s,
-                    max_db_bytes=args.max_db_bytes,
+                    lambda c: prune_lab_db(
+                        c,
+                        now=cycle["ts"],
+                        retention_s=args.retention_s,
+                        max_db_bytes=args.max_db_bytes,
+                        db_path=args.db,
+                    ),
                     db_path=args.db,
                 )
-                last_prune = now_mono
+                if prune_res.ok:
+                    last_prune = now_mono
+                else:
+                    db_write_failed += 1
+                    if not isinstance(db_write, dict) or db_write.get("status") == SQLITE_WRITE_OK:
+                        db_write = _db_write_health_from_result(prune_res)
+                        cycle["db_write"] = db_write
+            db_write_suffix = ""
+            if isinstance(db_write, dict):
+                db_write["failed_count"] = db_write_failed
+                if db_write.get("status") == SQLITE_WRITE_DEGRADED:
+                    db_write_suffix = (
+                        f" db_write={db_write['status']}"
+                        f" db_write_reason={db_write['reason']}"
+                        f" db_write_failed={db_write_failed}"
+                    )
+                elif db_write_failed > 0:
+                    db_write_suffix = (
+                        f" db_write={db_write['status']}"
+                        f" db_write_failed={db_write_failed}"
+                    )
             event_log = cycle.get("event_log")
             event_log_suffix = ""
             if isinstance(event_log, dict):
@@ -902,7 +957,7 @@ def main(argv=None):
             print(
                 f"[wifi_phy_probe] status={cycle['status']} bss={cycle['bss_count']} "
                 f"rssi={cycle['signal_poll']['rssi']} noise={cycle['signal_poll']['noise']} "
-                f"latency_ms={cycle['latency_ms']:.2f}{event_log_suffix}",
+                f"latency_ms={cycle['latency_ms']:.2f}{db_write_suffix}{event_log_suffix}",
                 flush=True,
             )
             if args.once or stop_flag:

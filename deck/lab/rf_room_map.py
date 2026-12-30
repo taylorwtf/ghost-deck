@@ -23,6 +23,7 @@ from __future__ import annotations
 import argparse
 import collections
 import datetime
+import errno
 import json
 import math
 import os
@@ -44,9 +45,16 @@ try:
         LabInstanceLock,
         RotatingJsonlWriter,
         STANDBY_LOCK_CONTENDED,
+        STATE_WRITE_DEGRADED,
+        STATE_WRITE_IO_ERROR_PREFIX,
+        STATE_WRITE_NON_REGULAR,
+        STATE_WRITE_OK,
+        STATE_WRITE_UNSAFE_SYMLINK,
+        StateWriteResult,
         lab_runtime_dir,
         lab_runtime_path,
         load_json_opt,
+        try_write_json_atomic,
         utc_iso,
         write_json_atomic,
     )
@@ -63,9 +71,16 @@ except ImportError:  # pragma: no cover - direct script execution inside chroot
         LabInstanceLock,
         RotatingJsonlWriter,
         STANDBY_LOCK_CONTENDED,
+        STATE_WRITE_DEGRADED,
+        STATE_WRITE_IO_ERROR_PREFIX,
+        STATE_WRITE_NON_REGULAR,
+        STATE_WRITE_OK,
+        STATE_WRITE_UNSAFE_SYMLINK,
+        StateWriteResult,
         lab_runtime_dir,
         lab_runtime_path,
         load_json_opt,
+        try_write_json_atomic,
         utc_iso,
         write_json_atomic,
     )
@@ -2244,6 +2259,11 @@ class RfRoomMapDaemon:
         self._event_log_error: Optional[str] = None
         self._event_log_errno: Optional[int] = None
         self._event_log_dropped: int = 0
+        self._state_write_status: str = STATE_WRITE_OK
+        self._state_write_error: Optional[str] = None
+        self._state_write_errno: Optional[int] = None
+        self._state_write_failed: int = 0
+        self._state_write_path: str = self.state_path
 
     def _record_event_log_result(self, append_res: JsonlAppendResult) -> None:
         if append_res.ok:
@@ -2263,6 +2283,27 @@ class RfRoomMapDaemon:
             "errno": self._event_log_errno,
             "dropped_count": self._event_log_dropped,
             "path": self.events_writer.path,
+        }
+
+    def _record_state_write_result(self, write_res: StateWriteResult) -> None:
+        self._state_write_path = write_res.path
+        if write_res.ok:
+            self._state_write_status = STATE_WRITE_OK
+            self._state_write_error = None
+            self._state_write_errno = None
+        else:
+            self._state_write_status = STATE_WRITE_DEGRADED
+            self._state_write_error = write_res.reason
+            self._state_write_errno = write_res.errno
+            self._state_write_failed += 1
+
+    def _state_write_health(self) -> Dict[str, Any]:
+        return {
+            "status": self._state_write_status,
+            "reason": self._state_write_error or STATE_WRITE_OK,
+            "errno": self._state_write_errno,
+            "failed_count": self._state_write_failed,
+            "path": self._state_write_path,
         }
 
     def request_stop(self) -> None:
@@ -2305,7 +2346,13 @@ class RfRoomMapDaemon:
             now=now,
         )
         if baseline.get("status") == "CALIBRATED" or load_room_baseline(self.baseline_path) is None:
-            save_room_baseline(baseline, self.baseline_path)
+            write_res = try_write_json_atomic(
+                self.baseline_path,
+                baseline,
+                writer_fn=lambda: save_room_baseline(baseline, self.baseline_path),
+            )
+            self._record_state_write_result(write_res)
+            baseline["state_write"] = self._state_write_health()
         return baseline
 
     def step(self) -> Dict[str, Any]:
@@ -2377,7 +2424,20 @@ class RfRoomMapDaemon:
         )
         self._record_event_log_result(append_res)
         snapshot["event_log"] = self._event_log_health()
-        write_json_atomic(self.state_path, snapshot)
+        snapshot["state_write"] = {
+            "status": STATE_WRITE_OK,
+            "reason": STATE_WRITE_OK,
+            "errno": None,
+            "failed_count": self._state_write_failed,
+            "path": self.state_path,
+        }
+        write_res = try_write_json_atomic(
+            self.state_path,
+            snapshot,
+            writer_fn=lambda: write_json_atomic(self.state_path, snapshot),
+        )
+        self._record_state_write_result(write_res)
+        snapshot["state_write"] = self._state_write_health()
         return snapshot
 
     def run(
@@ -2394,7 +2454,24 @@ class RfRoomMapDaemon:
                 break
             if duration_s is not None and (time.monotonic() - start) >= duration_s:
                 break
-            self.step()
+            try:
+                self.step()
+            except OSError as exc:
+                if exc.errno == errno.ELOOP:
+                    reason = STATE_WRITE_UNSAFE_SYMLINK
+                elif exc.errno == errno.EINVAL:
+                    reason = STATE_WRITE_NON_REGULAR
+                else:
+                    reason = f"{STATE_WRITE_IO_ERROR_PREFIX}{exc.errno}"
+                self._record_state_write_result(
+                    StateWriteResult(
+                        ok=False,
+                        bytes_written=0,
+                        reason=reason,
+                        errno=exc.errno,
+                        path=self.state_path,
+                    )
+                )
             cycles += 1
             if max_cycles is not None and cycles >= max_cycles:
                 break
@@ -2404,6 +2481,15 @@ class RfRoomMapDaemon:
         return cycles
 
 
+def _coerce_int(value: Any, default: int = 0) -> int:
+    if value is None or isinstance(value, bool):
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
 def build_summary(
     state_path: str = DEFAULT_STATE_FILE,
     baseline_path: str = DEFAULT_BASELINE_FILE,
@@ -2411,6 +2497,11 @@ def build_summary(
     """Read-only summary of latest room occupancy state and baseline."""
     state = load_json_opt(state_path)
     baseline = load_json_opt(baseline_path)
+    baseline_bssid_count = (
+        _coerce_int(baseline.get("bssid_count"), 0)
+        if isinstance(baseline, Mapping)
+        else 0
+    )
     if state is None:
         return {
             "status": "STANDBY",
@@ -2420,11 +2511,11 @@ def build_summary(
             "active_sectors": [],
             "bssid_count": 0,
             "calibrated": bool(baseline and baseline.get("status") == "CALIBRATED"),
-            "baseline_bssid_count": int(baseline.get("bssid_count", 0)) if baseline else 0,
+            "baseline_bssid_count": baseline_bssid_count,
             "state_path": state_path,
         }
     out = dict(state)
-    out["baseline_bssid_count"] = int(baseline.get("bssid_count", 0)) if baseline else 0
+    out["baseline_bssid_count"] = baseline_bssid_count
     return out
 
 

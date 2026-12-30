@@ -4951,6 +4951,124 @@ class TestSensorOrientationUpstreamStatusGating(unittest.TestCase):
         self.assertEqual(cal["status"], "CALIBRATED")
         self.assertIsNone(cal["reference_orientation"])
 
+    def test_daemon_step_calibration_and_run_survive_readonly_dir_and_recover(self):
+        ro_dir = Path(self.tmpdir) / "ro_room_map"
+        ro_dir.mkdir()
+        state_path = str(ro_dir / "room_map_state.json")
+        baseline_path = str(ro_dir / "room_baseline.json")
+        events_path = str(Path(self.tmpdir) / "room_map_events.jsonl")
+        missing = str(Path(self.tmpdir) / "absent")
+
+        now_box = {"t": 1_750_000_000.0}
+
+        def _now() -> float:
+            now_box["t"] += 1.0
+            return now_box["t"]
+
+        daemon = rrm.RfRoomMapDaemon(
+            motion_events_path=missing,
+            motion_state_path=missing,
+            phy_db_path=missing,
+            phy_jsonl_path=missing,
+            lte_dir=missing,
+            lte_state_path=missing,
+            rtl_dir=missing,
+            sensor_state_path=missing,
+            sensor_jsonl_path=missing,
+            baseline_path=baseline_path,
+            state_path=state_path,
+            events_writer=runtime.RotatingJsonlWriter(events_path, max_total_bytes=65536),
+            wall_time_fn=_now,
+            sleep_fn=lambda _s: None,
+        )
+
+        os.chmod(ro_dir, 0o555)
+        try:
+            # 1. run_calibration survives PermissionError (errno=13) on 0o555 dir
+            cal = daemon.run_calibration(calibration_window_s=30.0, min_samples=1)
+            self.assertEqual(cal["state_write"]["status"], runtime.STATE_WRITE_DEGRADED)
+            self.assertEqual(cal["state_write"]["errno"], errno.EACCES)
+            self.assertEqual(
+                cal["state_write"]["reason"],
+                f"{runtime.STATE_WRITE_IO_ERROR_PREFIX}{errno.EACCES}",
+            )
+            self.assertEqual(cal["state_write"]["failed_count"], 1)
+            self.assertEqual(cal["state_write"]["path"], baseline_path)
+
+            # 2. step() survives PermissionError on 0o555 dir
+            snap = daemon.step()
+            self.assertEqual(snap["state_write"]["status"], runtime.STATE_WRITE_DEGRADED)
+            self.assertEqual(snap["state_write"]["errno"], errno.EACCES)
+            self.assertEqual(snap["state_write"]["failed_count"], 2)
+            self.assertEqual(snap["state_write"]["path"], state_path)
+
+            # 3. run() survives PermissionError across multiple cycles
+            cycles = daemon.run(interval_s=0.1, max_cycles=2)
+            self.assertEqual(cycles, 2)
+            self.assertEqual(daemon._state_write_health()["status"], runtime.STATE_WRITE_DEGRADED)
+            self.assertEqual(daemon._state_write_health()["failed_count"], 4)
+        finally:
+            os.chmod(ro_dir, 0o755)
+
+        # 4. Permissions restored -> next step() recovers cleanly and writes state file
+        snap_rec = daemon.step()
+        self.assertEqual(snap_rec["state_write"]["status"], runtime.STATE_WRITE_OK)
+        self.assertEqual(snap_rec["state_write"]["reason"], runtime.STATE_WRITE_OK)
+        self.assertIsNone(snap_rec["state_write"]["errno"])
+        self.assertEqual(snap_rec["state_write"]["failed_count"], 4)
+        persisted = runtime.load_json_opt(state_path)
+        assert persisted is not None
+        self.assertEqual(persisted["state_write"]["status"], runtime.STATE_WRITE_OK)
+        self.assertEqual(persisted["state_write"]["failed_count"], 4)
+
+        # 5. Unexpected OSError inside step() is caught by run() so the loop stays alive
+        with mock.patch.object(
+            daemon, "step", side_effect=OSError(errno.EIO, "Simulated I/O fault")
+        ):
+            cycles_eio = daemon.run(interval_s=0.1, max_cycles=2)
+        self.assertEqual(cycles_eio, 2)
+        self.assertEqual(daemon._state_write_health()["status"], runtime.STATE_WRITE_DEGRADED)
+        self.assertEqual(daemon._state_write_health()["errno"], errno.EIO)
+        self.assertEqual(daemon._state_write_health()["failed_count"], 6)
+
+    def test_build_summary_handles_null_and_invalid_bssid_count(self):
+        state_path = os.path.join(self.tmpdir, "summary_state.json")
+        baseline_path = os.path.join(self.tmpdir, "summary_baseline.json")
+
+        # Baseline with bssid_count: null and missing state file
+        runtime.write_json_atomic(
+            baseline_path,
+            {"status": "CALIBRATED", "bssid_count": None, "links": {}},
+        )
+        summary_missing = rrm.build_summary(
+            state_path=state_path, baseline_path=baseline_path
+        )
+        self.assertEqual(summary_missing["status"], "STANDBY")
+        self.assertEqual(summary_missing["baseline_bssid_count"], 0)
+        self.assertTrue(summary_missing["calibrated"])
+
+        # Baseline with bssid_count: null and existing state file
+        runtime.write_json_atomic(
+            state_path,
+            {"status": "LIVE", "reason": "OK", "occupancy_zone": "EMPTY", "bssid_count": 3},
+        )
+        summary_present = rrm.build_summary(
+            state_path=state_path, baseline_path=baseline_path
+        )
+        self.assertEqual(summary_present["status"], "LIVE")
+        self.assertEqual(summary_present["baseline_bssid_count"], 0)
+
+        # Invalid / boolean bssid_count values also coerce safely to 0
+        for bad_val in ("not-a-number", True, []):
+            runtime.write_json_atomic(
+                baseline_path,
+                {"status": "CALIBRATED", "bssid_count": bad_val, "links": {}},
+            )
+            summary_bad = rrm.build_summary(
+                state_path=state_path, baseline_path=baseline_path
+            )
+            self.assertEqual(summary_bad["baseline_bssid_count"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -32,7 +32,7 @@ import stat
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 DEFAULT_RUNTIME_ROOT = "/data/local/lab"
 ENV_RUNTIME_ROOT = "DECK_LAB_RUNTIME_ROOT"
@@ -47,6 +47,20 @@ EVENT_LOG_DEGRADED = "DEGRADED"
 EVENT_LOG_UNSAFE_SYMLINK = "EVENT_LOG_UNSAFE_SYMLINK"
 EVENT_LOG_NON_REGULAR = "EVENT_LOG_NON_REGULAR"
 EVENT_LOG_IO_ERROR_PREFIX = "EVENT_LOG_IO_ERROR:"
+
+STATE_WRITE_OK = "OK"
+STATE_WRITE_DEGRADED = "DEGRADED"
+STATE_WRITE_UNSAFE_SYMLINK = "STATE_WRITE_UNSAFE_SYMLINK"
+STATE_WRITE_NON_REGULAR = "STATE_WRITE_NON_REGULAR"
+STATE_WRITE_IO_ERROR_PREFIX = "STATE_WRITE_IO_ERROR:"
+
+SQLITE_WRITE_OK = "OK"
+SQLITE_WRITE_DEGRADED = "DEGRADED"
+SQLITE_WRITE_READONLY = "SQLITE_WRITE_READONLY"
+SQLITE_WRITE_FULL = "SQLITE_WRITE_FULL"
+SQLITE_WRITE_BUSY = "SQLITE_WRITE_BUSY"
+SQLITE_WRITE_IO_ERROR = "SQLITE_WRITE_IO_ERROR"
+SQLITE_WRITE_ERROR_PREFIX = "SQLITE_WRITE_ERROR:"
 
 DEFAULT_MAX_JSONL_BYTES = 10 * 1024 * 1024  # 10 MiB total cap per JSONL stream
 DEFAULT_JSONL_BACKUPS = 2
@@ -159,6 +173,45 @@ class JsonlAppendResult:
             "bytes_written": self.bytes_written,
             "reason": self.reason,
             "errno": self.errno,
+            "path": self.path,
+        }
+
+
+@dataclasses.dataclass(frozen=True)
+class StateWriteResult:
+    """Structured outcome of a non-fatal atomic JSON state write attempt."""
+
+    ok: bool
+    bytes_written: int
+    reason: str
+    errno: Optional[int]
+    path: str
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "ok": self.ok,
+            "bytes_written": self.bytes_written,
+            "reason": self.reason,
+            "errno": self.errno,
+            "path": self.path,
+        }
+
+
+@dataclasses.dataclass(frozen=True)
+class SqliteWriteResult:
+    """Structured outcome of a non-fatal SQLite write transaction attempt."""
+
+    ok: bool
+    reason: str
+    sqlite_error: Optional[str]
+    path: Optional[str]
+    value: Any = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "ok": self.ok,
+            "reason": self.reason,
+            "sqlite_error": self.sqlite_error,
             "path": self.path,
         }
 
@@ -609,6 +662,66 @@ def write_json_atomic(
     atomic_write_text(path, text, mode=mode, dir_mode=dir_mode, prefix=prefix)
 
 
+def try_write_json_atomic(
+    path: Union[str, os.PathLike[str]],
+    payload: Any,
+    *,
+    indent: Optional[int] = 2,
+    sort_keys: bool = True,
+    separators: Optional[Tuple[str, str]] = None,
+    mode: Optional[int] = None,
+    dir_mode: Optional[int] = None,
+    prefix: str = ".tmp_lab_",
+    writer_fn: Optional[Callable[[], Any]] = None,
+) -> StateWriteResult:
+    """Atomically write JSON to ``path``, catching ``OSError`` into a structured result.
+
+    Delegates to :func:`write_json_atomic` (or ``writer_fn`` when supplied) so
+    symlink refusal, ``O_NOFOLLOW``, and atomic replacement semantics remain
+    identical without raising ``OSError``.
+    """
+    path_str = os.fspath(path)
+    try:
+        if writer_fn is not None:
+            writer_fn()
+        else:
+            write_json_atomic(
+                path,
+                payload,
+                indent=indent,
+                sort_keys=sort_keys,
+                separators=separators,
+                mode=mode,
+                dir_mode=dir_mode,
+                prefix=prefix,
+            )
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            reason = STATE_WRITE_UNSAFE_SYMLINK
+        elif exc.errno == errno.EINVAL:
+            reason = STATE_WRITE_NON_REGULAR
+        else:
+            reason = f"{STATE_WRITE_IO_ERROR_PREFIX}{exc.errno}"
+        return StateWriteResult(
+            ok=False,
+            bytes_written=0,
+            reason=reason,
+            errno=exc.errno,
+            path=path_str,
+        )
+    try:
+        bytes_written = os.lstat(path_str).st_size
+    except OSError:
+        bytes_written = 0
+    return StateWriteResult(
+        ok=True,
+        bytes_written=bytes_written,
+        reason=STATE_WRITE_OK,
+        errno=None,
+        path=path_str,
+    )
+
+
 def _read_regular_file_bytes(
     path: Union[str, os.PathLike[str]],
     *,
@@ -1050,6 +1163,57 @@ def _resolve_db_path(
     return None
 
 
+def _classify_sqlite_error(exc: sqlite3.Error) -> str:
+    msg = str(exc).lower()
+    if "readonly" in msg or "read-only" in msg:
+        return SQLITE_WRITE_READONLY
+    if "database or disk is full" in msg or "disk full" in msg or "full" in msg:
+        return SQLITE_WRITE_FULL
+    if "locked" in msg or "busy" in msg:
+        return SQLITE_WRITE_BUSY
+    if "disk i/o error" in msg or "ioerr" in msg:
+        return SQLITE_WRITE_IO_ERROR
+    return f"{SQLITE_WRITE_ERROR_PREFIX}{type(exc).__name__}"
+
+
+def try_sqlite_write(
+    conn: sqlite3.Connection,
+    write_fn: Callable[[sqlite3.Connection], Any],
+    *,
+    db_path: Optional[Union[str, os.PathLike[str]]] = None,
+    commit: bool = True,
+) -> SqliteWriteResult:
+    """Execute a SQLite write callback inside a transaction, catching ``sqlite3.Error``.
+
+    Rolls back cleanly on any ``sqlite3.Error`` and classifies operational errors
+    such as read-only or full databases into a structured :class:`SqliteWriteResult`.
+    """
+    resolved_path = _resolve_db_path(conn, db_path)
+    try:
+        value = write_fn(conn)
+        if commit:
+            conn.commit()
+    except sqlite3.Error as exc:
+        try:
+            conn.rollback()
+        except sqlite3.Error:
+            pass
+        return SqliteWriteResult(
+            ok=False,
+            reason=_classify_sqlite_error(exc),
+            sqlite_error=str(exc),
+            path=resolved_path,
+            value=None,
+        )
+    return SqliteWriteResult(
+        ok=True,
+        reason=SQLITE_WRITE_OK,
+        sqlite_error=None,
+        path=resolved_path,
+        value=value,
+    )
+
+
 def sqlite_db_bytes(db_path: Union[str, os.PathLike[str]]) -> int:
     """Return total bytes occupied by a SQLite DB plus its ``-wal`` and ``-shm`` files."""
     base = os.fspath(db_path)
@@ -1355,10 +1519,24 @@ __all__ = [
     "LockResult",
     "MIN_SYNCED_EPOCH_S",
     "RotatingJsonlWriter",
+    "SQLITE_WRITE_BUSY",
+    "SQLITE_WRITE_DEGRADED",
+    "SQLITE_WRITE_ERROR_PREFIX",
+    "SQLITE_WRITE_FULL",
+    "SQLITE_WRITE_IO_ERROR",
+    "SQLITE_WRITE_OK",
+    "SQLITE_WRITE_READONLY",
     "STANDBY_LOCK_CONTENDED",
     "STANDBY_LOCK_INVALID_FILE",
     "STANDBY_LOCK_IO_ERROR_PREFIX",
     "STANDBY_LOCK_UNSAFE_SYMLINK",
+    "STATE_WRITE_DEGRADED",
+    "STATE_WRITE_IO_ERROR_PREFIX",
+    "STATE_WRITE_NON_REGULAR",
+    "STATE_WRITE_OK",
+    "STATE_WRITE_UNSAFE_SYMLINK",
+    "SqliteWriteResult",
+    "StateWriteResult",
     "UNVERIFIED_ON_DEVICE_ASSUMPTIONS",
     "acquire_exclusive_lock",
     "append_jsonl",
@@ -1377,6 +1555,8 @@ __all__ = [
     "prune_sqlite_tables",
     "release_exclusive_lock",
     "sqlite_db_bytes",
+    "try_sqlite_write",
+    "try_write_json_atomic",
     "utc_iso",
     "write_json_atomic",
 ]

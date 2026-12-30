@@ -50,7 +50,11 @@ try:
         LabInstanceLock,
         RotatingJsonlWriter,
         STANDBY_LOCK_CONTENDED,
+        STATE_WRITE_DEGRADED,
+        STATE_WRITE_OK,
+        StateWriteResult,
         lab_runtime_path,
+        try_write_json_atomic,
         write_json_atomic as _runtime_write_json_atomic,
     )
     from deck.lab.terminal_layout import (
@@ -79,7 +83,11 @@ except ImportError:  # pragma: no cover - direct script execution inside chroot
         LabInstanceLock,
         RotatingJsonlWriter,
         STANDBY_LOCK_CONTENDED,
+        STATE_WRITE_DEGRADED,
+        STATE_WRITE_OK,
+        StateWriteResult,
         lab_runtime_path,
+        try_write_json_atomic,
         write_json_atomic as _runtime_write_json_atomic,
     )
     from terminal_layout import (  # type: ignore
@@ -1819,6 +1827,10 @@ class WifiMotionLabDaemon:
         self._event_log_error: Optional[str] = None
         self._event_log_errno: Optional[int] = None
         self._event_log_dropped: int = 0
+        self._state_write_status: str = STATE_WRITE_OK
+        self._state_write_error: Optional[str] = None
+        self._state_write_errno: Optional[int] = None
+        self._state_write_failed: int = 0
 
     def _record_event_log_result(self, append_res: JsonlAppendResult) -> None:
         if append_res.ok:
@@ -1839,6 +1851,48 @@ class WifiMotionLabDaemon:
             "dropped_count": self._event_log_dropped,
             "path": self.events_writer.path,
         }
+
+    def _record_state_write_result(self, write_res: StateWriteResult) -> None:
+        if write_res.ok:
+            self._state_write_status = STATE_WRITE_OK
+            self._state_write_error = None
+            self._state_write_errno = None
+        else:
+            self._state_write_status = STATE_WRITE_DEGRADED
+            self._state_write_error = write_res.reason
+            self._state_write_errno = write_res.errno
+            self._state_write_failed += 1
+
+    def _state_write_health(self) -> Dict[str, Any]:
+        return {
+            "status": self._state_write_status,
+            "reason": self._state_write_error or STATE_WRITE_OK,
+            "errno": self._state_write_errno,
+            "failed_count": self._state_write_failed,
+            "path": self.state_path,
+        }
+
+    def _persist_state_doc(self, state_doc: Dict[str, Any], mono_now: float) -> StateWriteResult:
+        state_doc["state_write"] = {
+            "status": STATE_WRITE_OK,
+            "reason": STATE_WRITE_OK,
+            "errno": None,
+            "failed_count": self._state_write_failed,
+            "path": self.state_path,
+        }
+        write_res = try_write_json_atomic(
+            self.state_path,
+            state_doc,
+            writer_fn=lambda: atomic_write_json(self.state_path, state_doc),
+        )
+        self._record_state_write_result(write_res)
+        state_doc["state_write"] = self._state_write_health()
+        if write_res.ok:
+            self._last_state_write_mono = mono_now
+            self._state_dirty = False
+        else:
+            self._state_dirty = True
+        return write_res
 
     def request_stop(self) -> None:
         self._stop = True
@@ -2026,18 +2080,18 @@ class WifiMotionLabDaemon:
             or self._event_log_error != prev_event_log_error
         )
         state_doc["event_log"] = self._event_log_health()
+        state_doc["state_write"] = self._state_write_health()
 
         self._last_state_doc = state_doc
         should_write_state = (
             self._last_state_write_mono is None
             or res["state_changed"]
             or event_log_changed
+            or self._state_write_status == STATE_WRITE_DEGRADED
             or (mono_now - self._last_state_write_mono) >= self.state_heartbeat_s
         )
         if should_write_state:
-            atomic_write_json(self.state_path, state_doc)
-            self._last_state_write_mono = mono_now
-            self._state_dirty = False
+            self._persist_state_doc(state_doc, mono_now)
         else:
             self._state_dirty = True
 
@@ -2074,9 +2128,7 @@ class WifiMotionLabDaemon:
         finally:
             try:
                 if self._state_dirty and self._last_state_doc is not None:
-                    atomic_write_json(self.state_path, self._last_state_doc)
-                    self._last_state_write_mono = self._monotonic()
-                    self._state_dirty = False
+                    self._persist_state_doc(self._last_state_doc, self._monotonic())
             finally:
                 self.sampler.close()
 

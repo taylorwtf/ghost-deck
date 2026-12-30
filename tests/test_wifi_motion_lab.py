@@ -3814,6 +3814,112 @@ class TestSocketFallbackRotationAndCli(unittest.TestCase):
             with open(victim_path, "r", encoding="utf-8") as fh:
                 self.assertEqual(fh.read(), "UNTOUCHED\n")
 
+    def test_daemon_step_and_run_survive_state_write_symlink_and_enospc_and_recover(self):
+        td = tempfile.mkdtemp(prefix="mlab_state_write_")
+        self.addCleanup(shutil.rmtree, td, True)
+        sock_path = os.path.join(td, "wlan0")
+        state_path = os.path.join(td, "wifi_motion_state.json")
+        events_path = os.path.join(td, "wifi_motion_events.jsonl")
+        victim_path = os.path.join(td, "state_victim.txt")
+        with open(victim_path, "w", encoding="utf-8") as fh:
+            fh.write("UNTOUCHED_STATE\n")
+        os.symlink(victim_path, state_path)
+
+        def responder(cmd: str):
+            if cmd == "SIGNAL_POLL":
+                return "RSSI=-54\nLINKSPEED=72\nNOISE=-92\nFREQUENCY=2437\n"
+            if cmd == "STATUS":
+                return "bssid=aa:bb:cc:dd:ee:01\nwpa_state=COMPLETED\n"
+            return "FAIL\n"
+
+        srv = FakeWpaServer(sock_path, responder)
+        srv.start()
+        self.addCleanup(srv.close)
+
+        clock = {"mono": 100.0, "wall": 1_750_000_000.0}
+
+        def mono_fn() -> float:
+            clock["mono"] += 0.5
+            return clock["mono"]
+
+        def wall_fn() -> float:
+            clock["wall"] += 0.5
+            return clock["wall"]
+
+        client = wml.WpaSignalClient(sock_path=sock_path, timeout_s=0.2, client_dir=td)
+        sampler = wml.RssiSampler(wpa_client=client, proc_wireless_path=os.path.join(td, "no_proc"))
+        self.addCleanup(sampler.close)
+        detector = wml.MotionDetector(wml.DetectorConfig(warmup_samples=2))
+        writer = wml.RotatingJsonlWriter(events_path, max_total_bytes=8192, backup_count=1)
+        daemon = wml.WifiMotionLabDaemon(
+            sampler=sampler,
+            detector=detector,
+            state_path=state_path,
+            events_writer=writer,
+            poll_hz=2.0,
+            log_samples=False,
+            state_heartbeat_s=60.0,
+            monotonic_fn=mono_fn,
+            wall_time_fn=wall_fn,
+            sleep_fn=lambda _s: None,
+        )
+
+        # 1. Symlinked state_path: step() and run() (including finally) survive ELOOP
+        daemon.run(max_samples=2)
+        self.assertEqual(daemon.samples_total, 2)
+        self.assertTrue(daemon._state_dirty)
+        self.assertEqual(daemon._last_state_doc["state_write"]["status"], wml.STATE_WRITE_DEGRADED)
+        self.assertEqual(daemon._last_state_doc["state_write"]["reason"], "STATE_WRITE_UNSAFE_SYMLINK")
+        self.assertEqual(daemon._last_state_doc["state_write"]["errno"], errno.ELOOP)
+        self.assertGreaterEqual(daemon._last_state_doc["state_write"]["failed_count"], 2)
+        self.assertEqual(daemon._last_state_doc["state_write"]["path"], state_path)
+        with open(victim_path, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), "UNTOUCHED_STATE\n")
+
+        # 2. Remove symlink -> next step() retries, recovers to OK, and writes state file
+        failed_after_symlink = daemon._last_state_doc["state_write"]["failed_count"]
+        os.unlink(state_path)
+        doc_rec = daemon.step()
+        self.assertFalse(daemon._state_dirty)
+        self.assertEqual(doc_rec["state_write"]["status"], wml.STATE_WRITE_OK)
+        self.assertEqual(doc_rec["state_write"]["reason"], wml.STATE_WRITE_OK)
+        self.assertIsNone(doc_rec["state_write"]["errno"])
+        self.assertEqual(doc_rec["state_write"]["failed_count"], failed_after_symlink)
+        with open(state_path, "r", encoding="utf-8") as fh:
+            persisted = json.load(fh)
+        self.assertEqual(persisted["state_write"]["status"], wml.STATE_WRITE_OK)
+        self.assertEqual(persisted["state_write"]["failed_count"], failed_after_symlink)
+
+        # 3. Simulated ENOSPC during step() and run() finally -> survives and stays dirty
+        enospc_err = OSError(errno.ENOSPC, "No space left on device")
+        with mock.patch.object(wml, "atomic_write_json", side_effect=enospc_err):
+            # Force heartbeat expiry so step() attempts state write
+            clock["mono"] += 120.0
+            doc_enospc = daemon.step()
+            self.assertTrue(daemon._state_dirty)
+            self.assertEqual(doc_enospc["state_write"]["status"], wml.STATE_WRITE_DEGRADED)
+            self.assertEqual(doc_enospc["state_write"]["reason"], f"STATE_WRITE_IO_ERROR:{errno.ENOSPC}")
+            self.assertEqual(doc_enospc["state_write"]["errno"], errno.ENOSPC)
+            self.assertEqual(doc_enospc["state_write"]["failed_count"], failed_after_symlink + 1)
+
+            # run() with max_samples already met still exercises finally flush under ENOSPC
+            daemon.run(max_samples=daemon.samples_total)
+            self.assertTrue(daemon._state_dirty)
+            self.assertEqual(daemon._last_state_doc["state_write"]["status"], wml.STATE_WRITE_DEGRADED)
+            self.assertEqual(daemon._last_state_doc["state_write"]["errno"], errno.ENOSPC)
+
+        # 4. ENOSPC clears -> next step() recovers to OK and persists to disk
+        failed_after_enospc = daemon._last_state_doc["state_write"]["failed_count"]
+        doc_final = daemon.step()
+        self.assertFalse(daemon._state_dirty)
+        self.assertEqual(doc_final["state_write"]["status"], wml.STATE_WRITE_OK)
+        self.assertIsNone(doc_final["state_write"]["errno"])
+        self.assertEqual(doc_final["state_write"]["failed_count"], failed_after_enospc)
+        with open(state_path, "r", encoding="utf-8") as fh:
+            persisted_final = json.load(fh)
+        self.assertEqual(persisted_final["state_write"]["status"], wml.STATE_WRITE_OK)
+        self.assertEqual(persisted_final["state_write"]["failed_count"], failed_after_enospc)
+
 
 if __name__ == "__main__":
     unittest.main()

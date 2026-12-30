@@ -588,6 +588,195 @@ class TestRuntimeHelper(unittest.TestCase):
                 reg_writer.append({"seq": 6})
             self.assertEqual(ctx_enospc.exception.errno, errno.ENOSPC)
 
+    def test_try_write_json_atomic_non_fatal_and_strict_write_contract(self) -> None:
+        # 1. Regular file -> ok=True with bytes_written and structured to_dict()
+        regular = Path(self.tmpdir) / "try_state.json"
+        ok_res = runtime.try_write_json_atomic(regular, {"status": "LIVE", "seq": 1})
+        self.assertIsInstance(ok_res, runtime.StateWriteResult)
+        self.assertTrue(ok_res.ok)
+        self.assertGreater(ok_res.bytes_written, 0)
+        self.assertEqual(ok_res.reason, runtime.STATE_WRITE_OK)
+        self.assertIsNone(ok_res.errno)
+        self.assertEqual(ok_res.path, str(regular))
+        self.assertEqual(
+            ok_res.to_dict(),
+            {
+                "ok": True,
+                "bytes_written": ok_res.bytes_written,
+                "reason": runtime.STATE_WRITE_OK,
+                "errno": None,
+                "path": str(regular),
+            },
+        )
+        self.assertEqual(
+            json.loads(regular.read_text(encoding="utf-8")),
+            {"status": "LIVE", "seq": 1},
+        )
+
+        # 2. Symlink target -> ok=False with ELOOP, victim untouched, strict write raises
+        victim = Path(self.tmpdir) / "state_victim.txt"
+        victim.write_text("KEEP_STATE\n", encoding="utf-8")
+        sym_path = Path(self.tmpdir) / "state_sym.json"
+        os.symlink(victim, sym_path)
+        sym_res = runtime.try_write_json_atomic(sym_path, {"seq": 2})
+        self.assertFalse(sym_res.ok)
+        self.assertEqual(sym_res.bytes_written, 0)
+        self.assertEqual(sym_res.reason, runtime.STATE_WRITE_UNSAFE_SYMLINK)
+        self.assertEqual(sym_res.errno, errno.ELOOP)
+        self.assertEqual(sym_res.path, str(sym_path))
+        self.assertEqual(victim.read_text(encoding="utf-8"), "KEEP_STATE\n")
+        with self.assertRaises(OSError) as ctx_sym:
+            runtime.write_json_atomic(sym_path, {"seq": 2})
+        self.assertEqual(ctx_sym.exception.errno, errno.ELOOP)
+
+        # 3. Dangling symlink -> ok=False with ELOOP, target not created
+        dangling_target = Path(self.tmpdir) / "state_dangling_target.json"
+        dangling_link = Path(self.tmpdir) / "state_dangling.json"
+        os.symlink(dangling_target, dangling_link)
+        dangling_res = runtime.try_write_json_atomic(dangling_link, {"seq": 3})
+        self.assertFalse(dangling_res.ok)
+        self.assertEqual(dangling_res.reason, runtime.STATE_WRITE_UNSAFE_SYMLINK)
+        self.assertEqual(dangling_res.errno, errno.ELOOP)
+        self.assertFalse(dangling_target.exists())
+
+        # 4. EINVAL -> classified as STATE_WRITE_NON_REGULAR
+        einval_err = OSError(errno.EINVAL, "Not a regular file")
+        with mock.patch.object(runtime, "write_json_atomic", side_effect=einval_err):
+            einval_res = runtime.try_write_json_atomic(regular, {"seq": 4})
+        self.assertFalse(einval_res.ok)
+        self.assertEqual(einval_res.bytes_written, 0)
+        self.assertEqual(einval_res.reason, runtime.STATE_WRITE_NON_REGULAR)
+        self.assertEqual(einval_res.errno, errno.EINVAL)
+
+        # 5. Simulated ENOSPC -> ok=False with numeric errno reason
+        enospc_err = OSError(errno.ENOSPC, "No space left on device")
+        with mock.patch.object(runtime, "write_json_atomic", side_effect=enospc_err):
+            enospc_res = runtime.try_write_json_atomic(regular, {"seq": 5})
+        self.assertFalse(enospc_res.ok)
+        self.assertEqual(enospc_res.bytes_written, 0)
+        self.assertEqual(
+            enospc_res.reason,
+            f"{runtime.STATE_WRITE_IO_ERROR_PREFIX}{errno.ENOSPC}",
+        )
+        self.assertEqual(enospc_res.errno, errno.ENOSPC)
+
+        # 6. Read-only 0o555 directory -> PermissionError (EACCES) caught cleanly
+        ro_dir = Path(self.tmpdir) / "ro_state_dir"
+        ro_dir.mkdir()
+        ro_target = ro_dir / "state.json"
+        os.chmod(ro_dir, 0o555)
+        try:
+            ro_res = runtime.try_write_json_atomic(ro_target, {"seq": 6})
+            self.assertFalse(ro_res.ok)
+            self.assertEqual(ro_res.bytes_written, 0)
+            self.assertEqual(ro_res.errno, errno.EACCES)
+            self.assertEqual(
+                ro_res.reason,
+                f"{runtime.STATE_WRITE_IO_ERROR_PREFIX}{errno.EACCES}",
+            )
+            self.assertEqual(ro_res.path, str(ro_target))
+        finally:
+            os.chmod(ro_dir, 0o755)
+
+        # Recovery once permissions restored
+        rec_res = runtime.try_write_json_atomic(ro_target, {"seq": 7})
+        self.assertTrue(rec_res.ok)
+        self.assertEqual(rec_res.reason, runtime.STATE_WRITE_OK)
+        self.assertEqual(json.loads(ro_target.read_text(encoding="utf-8")), {"seq": 7})
+
+    def test_try_sqlite_write_non_fatal_rollback_and_classification(self) -> None:
+        db_path = os.path.join(self.tmpdir, "try_sqlite.db")
+        conn = sqlite3.connect(db_path)
+        try:
+            conn.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, val TEXT)")
+            conn.commit()
+
+            # 1. Successful write commits and returns structured SqliteWriteResult
+            ok_res = runtime.try_sqlite_write(
+                conn,
+                lambda c: c.execute("INSERT INTO items VALUES(1, 'a')").rowcount,
+                db_path=db_path,
+            )
+            self.assertIsInstance(ok_res, runtime.SqliteWriteResult)
+            self.assertTrue(ok_res.ok)
+            self.assertEqual(ok_res.reason, runtime.SQLITE_WRITE_OK)
+            self.assertIsNone(ok_res.sqlite_error)
+            self.assertEqual(ok_res.path, db_path)
+            self.assertEqual(ok_res.value, 1)
+            self.assertEqual(
+                ok_res.to_dict(),
+                {
+                    "ok": True,
+                    "reason": runtime.SQLITE_WRITE_OK,
+                    "sqlite_error": None,
+                    "path": db_path,
+                },
+            )
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM items").fetchone()[0], 1)
+
+            # 2. Partial transaction error rolls back cleanly without leaving uncommitted rows
+            def _partial_fail(c: sqlite3.Connection) -> None:
+                c.execute("INSERT INTO items VALUES(2, 'b')")
+                raise sqlite3.OperationalError("database or disk is full")
+
+            full_res = runtime.try_sqlite_write(conn, _partial_fail, db_path=db_path)
+            self.assertFalse(full_res.ok)
+            self.assertEqual(full_res.reason, runtime.SQLITE_WRITE_FULL)
+            self.assertIn("full", full_res.sqlite_error or "")
+            self.assertFalse(conn.in_transaction)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM items").fetchone()[0], 1)
+
+            # 3. Read-only database via PRAGMA query_only=ON -> SQLITE_WRITE_READONLY
+            conn.execute("PRAGMA query_only = ON")
+            ro_res = runtime.try_sqlite_write(
+                conn,
+                lambda c: c.execute("INSERT INTO items VALUES(3, 'c')"),
+            )
+            self.assertFalse(ro_res.ok)
+            self.assertEqual(ro_res.reason, runtime.SQLITE_WRITE_READONLY)
+            self.assertIsNotNone(ro_res.sqlite_error)
+            self.assertEqual(ro_res.path, db_path)
+            self.assertFalse(conn.in_transaction)
+
+            # 4. Operational error classifications: busy/locked, disk I/O, generic IntegrityError
+            busy_res = runtime.try_sqlite_write(
+                conn,
+                lambda _c: (_ for _ in ()).throw(sqlite3.OperationalError("database is locked")),
+                db_path=db_path,
+            )
+            self.assertFalse(busy_res.ok)
+            self.assertEqual(busy_res.reason, runtime.SQLITE_WRITE_BUSY)
+
+            io_res = runtime.try_sqlite_write(
+                conn,
+                lambda _c: (_ for _ in ()).throw(sqlite3.OperationalError("disk I/O error")),
+                db_path=db_path,
+            )
+            self.assertFalse(io_res.ok)
+            self.assertEqual(io_res.reason, runtime.SQLITE_WRITE_IO_ERROR)
+
+            # 5. Recovery when writable again
+            conn.execute("PRAGMA query_only = OFF")
+            rec_res = runtime.try_sqlite_write(
+                conn,
+                lambda c: c.execute("INSERT INTO items VALUES(3, 'c')"),
+                db_path=db_path,
+            )
+            self.assertTrue(rec_res.ok)
+            self.assertEqual(rec_res.reason, runtime.SQLITE_WRITE_OK)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM items").fetchone()[0], 2)
+
+            # IntegrityError falls back to SQLITE_WRITE_ERROR:IntegrityError
+            dup_res = runtime.try_sqlite_write(
+                conn,
+                lambda c: c.execute("INSERT INTO items VALUES(1, 'dup')"),
+                db_path=db_path,
+            )
+            self.assertFalse(dup_res.ok)
+            self.assertEqual(dup_res.reason, f"{runtime.SQLITE_WRITE_ERROR_PREFIX}IntegrityError")
+        finally:
+            conn.close()
+
     def test_sqlite_pruner_clock_guard_batches_and_size_cap(self) -> None:
         db_path = os.path.join(self.tmpdir, "test.db")
         conn = sqlite3.connect(db_path)
