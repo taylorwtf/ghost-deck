@@ -96,10 +96,12 @@ def _build_replay_prefix():
 
 
 def _wf_bar_ops(ops):
-    """Return waterfall bar fillRect ops (excluding full-canvas background and top axis header)."""
+    """Return waterfall bar fillRect ops (excluding full-canvas background, top axis header, and left label gutter)."""
     return [
         op for op in ops
-        if op["op"] == "fillRect" and not (op["x"] == 0 and op["y"] == 0 and op["w"] == 1660)
+        if op["op"] == "fillRect"
+        and not (op["x"] == 0 and op["y"] == 0 and op["w"] == 1660)
+        and not (op["x"] == 0 and op["y"] == 18 and op["fillStyle"] == "#05080f")
     ]
 
 
@@ -201,8 +203,10 @@ class TestBandWaterfallRendering(unittest.TestCase):
         res = _run_node(script)
         bars = _wf_bar_ops(res["wf"])
         W = 1660
-        step = W / 60.0
-        bw = max(1, int(-(-step // 1)) - 1)  # Math.ceil(step) - 1 = 27
+        wf_lab_w = 192
+        plot_w = W - wf_lab_w
+        step = plot_w / 60.0
+        bw = max(1, int(-(-step // 1)) - 1)  # Math.ceil(step) - 1 = 24
         expected_x_mn0 = round(W - bw - 0 * step)
         expected_x_mn12 = round(W - bw - 12 * step)
 
@@ -241,7 +245,9 @@ class TestBandWaterfallRendering(unittest.TestCase):
 
         # Only the single valid HISTS point at 4 minutes ago (-75 dBm -> T2 #28605e) should draw
         W = 1660
-        step = W / 60.0
+        wf_lab_w = 192
+        plot_w = W - wf_lab_w
+        step = plot_w / 60.0
         bw = max(1, int(-(-step // 1)) - 1)
         expected_x_mn4 = round(W - bw - 4 * step)
 
@@ -454,7 +460,10 @@ class TestBandWaterfallRendering(unittest.TestCase):
             op for op in res["heat"]
             if op["op"] == "fillText" and op["y"] > 18 and op["textAlign"] == "center"
         ]
-        self.assertEqual(cell_texts, [], f"Expected zero populated cells for invalid/future/old samples, got: {cell_texts}")
+        numeric_cells = [t for t in cell_texts if "STANDBY" not in t["txt"]]
+        standby_texts = [t for t in cell_texts if "STANDBY" in t["txt"]]
+        self.assertEqual(numeric_cells, [], f"Expected zero populated cells for invalid/future/old samples, got: {numeric_cells}")
+        self.assertEqual(len(standby_texts), 1, f"Expected STANDBY notice when all 168 cells are zero, got: {cell_texts}")
 
     def test_cold_entry_empty_state_and_live_mutation_via_render_fx(self):
         html = _read_index_html()
@@ -513,13 +522,14 @@ class TestBandWaterfallRendering(unittest.TestCase):
         self.assertGreater(res["wfLegendLen"], 0)
         self.assertGreater(res["heatLegendLen"], 0)
 
-        # Cold entry: 0 bars, 0 populated cells, but axis headers still rendered
+        # Cold entry: 0 bars, 0 populated numeric cells (STANDBY notice shown), axis headers still rendered
         self.assertEqual(_wf_bar_ops(res["coldWf"]), [])
         cold_cells = [
             op for op in res["coldHeat"]
-            if op["op"] == "fillText" and op["y"] > 18 and op["textAlign"] == "center"
+            if op["op"] == "fillText" and op["y"] > 18 and op["textAlign"] == "center" and "STANDBY" not in op["txt"]
         ]
         self.assertEqual(cold_cells, [])
+        self.assertTrue(any(op["op"] == "fillText" and "STANDBY" in op["txt"] for op in res["coldHeat"]))
         self.assertTrue(any(op["op"] == "fillText" and op["txt"] == "NOW" for op in res["coldWf"]))
         self.assertTrue(any(op["op"] == "fillText" and op["txt"] == "TODAY" for op in res["coldHeat"]))
 
@@ -532,13 +542,14 @@ class TestBandWaterfallRendering(unittest.TestCase):
         self.assertEqual(len(live_cells), 1)
         self.assertEqual(live_cells[0]["txt"], "1")
 
-        # After clearing M.wifi and HISTS: back to empty measured state
+        # After clearing M.wifi and HISTS: back to empty measured state (STANDBY notice shown)
         self.assertEqual(_wf_bar_ops(res["clearedWf"]), [])
         cleared_cells = [
             op for op in res["clearedHeat"]
-            if op["op"] == "fillText" and op["y"] > 18 and op["textAlign"] == "center"
+            if op["op"] == "fillText" and op["y"] > 18 and op["textAlign"] == "center" and "STANDBY" not in op["txt"]
         ]
         self.assertEqual(cleared_cells, [])
+        self.assertTrue(any(op["op"] == "fillText" and "STANDBY" in op["txt"] for op in res["clearedHeat"]))
 
     def test_set_view_fx_avoids_duplicate_draw_when_m_is_ready(self):
         html = _read_index_html()
@@ -648,7 +659,9 @@ class TestBandWaterfallRendering(unittest.TestCase):
         res = _run_node(script, env={"TZ": "UTC"})
 
         W = 1660
-        step = W / 60.0
+        wf_lab_w = 192
+        plot_w = W - wf_lab_w
+        step = plot_w / 60.0
         bw = max(1, int(-(-step // 1)) - 1)
         lab_w = 58
         cw = (1660 - lab_w) / 24.0

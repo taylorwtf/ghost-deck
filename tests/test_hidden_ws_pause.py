@@ -1016,6 +1016,308 @@ class TestHiddenWsPauseE2E(unittest.TestCase):
             httpd.shutdown()
             httpd.server_close()
 
+    def test_ws_handshake_timeout_boot_resume_probe_and_pause(self):
+        httpd = _ReusableTCPServer(("127.0.0.1", 0), _QuietStaticHandler)
+        port = httpd.server_address[1]
+        t = threading.Thread(target=httpd.serve_forever, daemon=True)
+        t.start()
+
+        stage2_state = {"ts": 1700000100.0, "hits": 0}
+        context = self.browser.new_context(viewport={"width": 1280, "height": 800})
+        page = context.new_page()
+        page_errors = []
+        page.on("pageerror", lambda err: page_errors.append(str(err)))
+
+        page.add_init_script(
+            """
+            window._wsConstructs = [];
+            window._nextWsReadyState = 0;
+            window._capturedTimers = [];
+            var _nativeSetTimeout = window.setTimeout;
+            var _nativeClearTimeout = window.clearTimeout;
+            window.setTimeout = function(fn, ms) {
+                if (ms === 5000 || ms === 3000 || ms === 2000) {
+                    var id = _nativeSetTimeout(function() {}, 600000);
+                    window._capturedTimers.push({ id: id, fn: fn, ms: ms, cleared: false, fired: false });
+                    return id;
+                }
+                return _nativeSetTimeout.apply(window, arguments);
+            };
+            window.clearTimeout = function(id) {
+                for (var i = 0; i < window._capturedTimers.length; i++) {
+                    if (window._capturedTimers[i].id === id) {
+                        window._capturedTimers[i].cleared = true;
+                    }
+                }
+                return _nativeClearTimeout.apply(window, arguments);
+            };
+            window._fireLastTimer = function(ms) {
+                for (var i = window._capturedTimers.length - 1; i >= 0; i--) {
+                    var rec = window._capturedTimers[i];
+                    if (rec.ms === ms && !rec.cleared && !rec.fired) {
+                        rec.fired = true;
+                        rec.fn();
+                        return true;
+                    }
+                }
+                return false;
+            };
+            window.WebSocket = function(url) {
+                var inst = {
+                    url: url,
+                    readyState: window._nextWsReadyState,
+                    closed: 0,
+                    close: function() {
+                        this.closed++;
+                        this.readyState = 3;
+                        if (typeof this.onclose === "function") this.onclose();
+                    },
+                    send: function() {}
+                };
+                window._wsConstructs.push(inst);
+                return inst;
+            };
+            """
+        )
+
+        def handle_api(route):
+            if "/api/stage2" in route.request.url:
+                stage2_state["hits"] += 1
+                body = {
+                    "ts": stage2_state["ts"],
+                    "state": {
+                        "lte": "DIAG_LIVE_VIA_USB",
+                        "wifi": "SCANNING",
+                        "ble": "STANDBY",
+                        "gnss": "STANDBY",
+                        "rtl_sdr": "STANDBY",
+                        "wifi_networks": 1,
+                        "lte_diag_bytes": 204800,
+                        "lte_cells": [{"pci": 101, "earfcn": 2100, "rsrp": -76}],
+                    },
+                    "watchdog": {"alerts": []},
+                    "wifi": [{"bssid": "aa:bb:cc:dd:ee:01", "ssid": "TEST_AP", "rssi": -55, "chan": 6, "first": 100, "last": 200}],
+                    "ring": [],
+                    "fleet": {"local": {"diag_state": "DIAG_LIVE_VIA_USB", "diag_bytes": 204800}},
+                    "cells_n": 1,
+                    "gnss_n": 0,
+                }
+            else:
+                body = {}
+            route.fulfill(status=200, content_type="application/json", body=json.dumps(body))
+
+        page.route("**/api/**", handle_api)
+
+        try:
+            page.goto(f"http://127.0.0.1:{port}/index.html", wait_until="domcontentloaded")
+            page.evaluate("var b=document.getElementById('bootz'); if(b) b.style.display='none';")
+            page.wait_for_function("() => window._wsConstructs.length >= 1")
+
+            # 1. Stalled boot handshake: attempt 1 times out at 5000ms -> WCL=1 (no double-increment despite sync onclose)
+            boot1 = page.evaluate(
+                """
+                () => {
+                    var fired = window._fireLastTimer(5000);
+                    return {
+                        fired: fired,
+                        s0Closed: window._wsConstructs[0].closed,
+                        wsIsNull: ws === null,
+                        wcl: window.WCL || 0,
+                        pollOn: window.pollOn || 0,
+                        wsConnectT: _wsConnectT,
+                        wsRetryT: _wsRetryT,
+                    };
+                }
+                """
+            )
+            self.assertTrue(boot1["fired"])
+            self.assertEqual(boot1["s0Closed"], 1)
+            self.assertTrue(boot1["wsIsNull"])
+            self.assertEqual(boot1["wcl"], 1)
+            self.assertEqual(boot1["pollOn"], 0)
+            self.assertEqual(boot1["wsConnectT"], 0)
+            self.assertNotEqual(boot1["wsRetryT"], 0)
+
+            # Retry after 2000ms opens s1; stalling s1 for 5000ms transitions to HTTP poll
+            boot2 = page.evaluate(
+                """
+                () => {
+                    var retryFired = window._fireLastTimer(2000);
+                    var countAfterRetry = window._wsConstructs.length;
+                    var hasConnectT = _wsConnectT !== 0;
+                    var timeoutFired = window._fireLastTimer(5000);
+                    return {
+                        retryFired: retryFired,
+                        countAfterRetry: countAfterRetry,
+                        hasConnectT: hasConnectT,
+                        timeoutFired: timeoutFired,
+                        s1Closed: window._wsConstructs[countAfterRetry - 1].closed,
+                        wsIsNull: ws === null,
+                        wcl: window.WCL || 0,
+                        pollOn: window.pollOn || 0,
+                    };
+                }
+                """
+            )
+            self.assertTrue(boot2["retryFired"])
+            self.assertEqual(boot2["countAfterRetry"], 2)
+            self.assertTrue(boot2["hasConnectT"])
+            self.assertTrue(boot2["timeoutFired"])
+            self.assertEqual(boot2["s1Closed"], 1)
+            self.assertTrue(boot2["wsIsNull"])
+            self.assertEqual(boot2["wcl"], 0)
+            self.assertEqual(boot2["pollOn"], 1)
+
+            page.wait_for_function("() => _pollTicks === 1 && window.pollOn === 1 && !!M")
+            ribbon_after_boot = page.evaluate(
+                """
+                () => {
+                    var items = document.querySelectorAll("#ribbon .rb-item");
+                    return items.length ? items[items.length - 1].querySelector(".rb-v").textContent : "";
+                }
+                """
+            )
+            self.assertEqual(ribbon_after_boot, "HTTP POLL")
+            page.screenshot(path="/tmp/ghost_deck_ws_timeout_fallback.png")
+
+            # 2. Stalled 10th-tick /ws upgrade probe during active polling -> recovers directly to poll()
+            for expected_tick in range(2, 10):
+                stage2_state["ts"] += 3.0
+                self.assertTrue(page.evaluate("window._fireLastTimer(3000)"))
+                page.wait_for_function(f"() => _pollTicks === {expected_tick}")
+
+            stage2_state["ts"] += 3.0
+            self.assertTrue(page.evaluate("window._fireLastTimer(3000)"))
+            page.wait_for_function("() => _pollTicks === 0")
+
+            ws_before_probe = page.evaluate("window._wsConstructs.length")
+            hits_before_probe = stage2_state["hits"]
+            probe_res = page.evaluate(
+                """
+                () => {
+                    var upgradeFired = window._fireLastTimer(3000);
+                    var probeSock = window._wsConstructs[window._wsConstructs.length - 1];
+                    var connectTSet = _wsConnectT !== 0;
+                    var timeoutFired = window._fireLastTimer(5000);
+                    return {
+                        upgradeFired: upgradeFired,
+                        wsCount: window._wsConstructs.length,
+                        connectTSet: connectTSet,
+                        timeoutFired: timeoutFired,
+                        probeClosed: probeSock.closed,
+                        wsIsNull: ws === null,
+                        pollOn: window.pollOn,
+                        wsRetryT: _wsRetryT,
+                    };
+                }
+                """
+            )
+            self.assertTrue(probe_res["upgradeFired"])
+            self.assertEqual(probe_res["wsCount"], ws_before_probe + 1)
+            self.assertTrue(probe_res["connectTSet"])
+            self.assertTrue(probe_res["timeoutFired"])
+            self.assertEqual(probe_res["probeClosed"], 1)
+            self.assertTrue(probe_res["wsIsNull"])
+            self.assertEqual(probe_res["pollOn"], 1)
+            self.assertEqual(probe_res["wsRetryT"], 0)
+
+            page.wait_for_function("() => _pollTicks === 1 && window.pollOn === 1")
+            self.assertEqual(stage2_state["hits"], hits_before_probe + 1)
+            active_poll_timers = page.evaluate(
+                "window._capturedTimers.filter(function(t){ return t.ms === 3000 && !t.cleared && !t.fired && t.id === _pollT; }).length"
+            )
+            self.assertEqual(active_poll_timers, 1)
+
+            # 3. Clean pauseLiveLink() timer cancellation during pending handshake
+            pause_res = page.evaluate(
+                """
+                () => {
+                    pauseLiveLink();
+                    resumeLiveLink();
+                    var sPending = window._wsConstructs[window._wsConstructs.length - 1];
+                    var timerId = _wsConnectT;
+                    var timerRec = null;
+                    for (var i = window._capturedTimers.length - 1; i >= 0; i--) {
+                        if (window._capturedTimers[i].id === timerId) {
+                            timerRec = window._capturedTimers[i];
+                            break;
+                        }
+                    }
+                    pauseLiveLink();
+                    var countAfterPause = window._wsConstructs.length;
+                    // Invoking the cleared callback manually must remain a no-op
+                    if (timerRec) timerRec.fn();
+                    return {
+                        hadTimer: timerId !== 0,
+                        clearedFlag: timerRec ? timerRec.cleared : false,
+                        wsConnectTAfterPause: _wsConnectT,
+                        sPendingClosed: sPending.closed,
+                        wsIsNull: ws === null,
+                        wsCountUnchanged: window._wsConstructs.length === countAfterPause,
+                        pollOn: window.pollOn,
+                    };
+                }
+                """
+            )
+            self.assertTrue(pause_res["hadTimer"])
+            self.assertTrue(pause_res["clearedFlag"])
+            self.assertEqual(pause_res["wsConnectTAfterPause"], 0)
+            self.assertEqual(pause_res["sPendingClosed"], 1)
+            self.assertTrue(pause_res["wsIsNull"])
+            self.assertTrue(pause_res["wsCountUnchanged"])
+            self.assertEqual(pause_res["pollOn"], 0)
+
+            # 4. Stalled resumeLiveLink() handshake recovers to HTTP poll after two timeouts
+            hits_before_resume = stage2_state["hits"]
+            resume_res = page.evaluate(
+                """
+                () => {
+                    resumeLiveLink();
+                    var t1 = window._fireLastTimer(5000);
+                    var r1 = window._fireLastTimer(2000);
+                    var t2 = window._fireLastTimer(5000);
+                    return { t1: t1, r1: r1, t2: t2, pollOn: window.pollOn, wcl: window.WCL || 0 };
+                }
+                """
+            )
+            self.assertTrue(resume_res["t1"])
+            self.assertTrue(resume_res["r1"])
+            self.assertTrue(resume_res["t2"])
+            self.assertEqual(resume_res["pollOn"], 1)
+            self.assertEqual(resume_res["wcl"], 0)
+            page.wait_for_function("() => _pollTicks === 1 && window.pollOn === 1")
+            self.assertEqual(stage2_state["hits"], hits_before_resume + 1)
+
+            # 5. Guard for readyState === 1 stubs without onopen (never aborted by timeout)
+            open_stub_res = page.evaluate(
+                """
+                () => {
+                    pauseLiveLink();
+                    window._nextWsReadyState = 1;
+                    resumeLiveLink();
+                    var sOpen = window._wsConstructs[window._wsConstructs.length - 1];
+                    var fired = window._fireLastTimer(5000);
+                    return {
+                        fired: fired,
+                        closed: sOpen.closed,
+                        stillActive: ws === sOpen,
+                        wcl: window.WCL || 0,
+                        pollOn: window.pollOn || 0,
+                    };
+                }
+                """
+            )
+            self.assertTrue(open_stub_res["fired"])
+            self.assertEqual(open_stub_res["closed"], 0)
+            self.assertTrue(open_stub_res["stillActive"])
+            self.assertEqual(open_stub_res["wcl"], 0)
+            self.assertEqual(open_stub_res["pollOn"], 0)
+            self.assertEqual(page_errors, [])
+        finally:
+            context.close()
+            httpd.shutdown()
+            httpd.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

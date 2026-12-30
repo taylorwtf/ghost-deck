@@ -1993,6 +1993,93 @@ class TestExpandedRuntimeAndGates(unittest.TestCase):
         self.assertFalse(target.exists())
         self.assertEqual(list(case_dir.iterdir()), [])
 
+    def test_atomic_write_bytes_and_read_regular_file_bytes_guards(self) -> None:
+        case_dir = Path(self.tmpdir) / "guarded_binary_io"
+        case_dir.mkdir()
+
+        # Round-trip valid binary payload
+        bin_path = case_dir / "payload.bin"
+        payload = b"\x00RIFF\x24\x00\x00\x00WAVEfmt \xff\xfe"
+        runtime.atomic_write_bytes(bin_path, payload)
+        self.assertEqual(
+            runtime.read_regular_file_bytes(bin_path, max_bytes=len(payload)),
+            payload,
+        )
+        self.assertEqual(stat.S_IMODE(os.stat(bin_path).st_mode), 0o600)
+
+        # atomic_write_bytes refuses valid and broken symlinks with ELOOP and leaves target intact
+        victim = case_dir / "victim.bin"
+        victim.write_bytes(b"KEEP-ME")
+        valid_link = case_dir / "valid_link.bin"
+        os.symlink(victim, valid_link)
+        broken_target = case_dir / "missing_target.bin"
+        broken_link = case_dir / "broken_link.bin"
+        os.symlink(broken_target, broken_link)
+
+        for link_path in (valid_link, broken_link):
+            with self.assertRaises(OSError) as ctx:
+                runtime.atomic_write_bytes(link_path, b"OVERWRITE")
+            self.assertEqual(ctx.exception.errno, errno.ELOOP)
+        self.assertEqual(victim.read_bytes(), b"KEEP-ME")
+        self.assertFalse(broken_target.exists())
+
+        # atomic_write_bytes cleans up temp files on failure
+        with mock.patch.object(runtime.os, "replace", side_effect=OSError(errno.EIO, "io fail")):
+            with self.assertRaises(OSError):
+                runtime.atomic_write_bytes(bin_path, b"NEW-DATA")
+        self.assertEqual(bin_path.read_bytes(), payload)
+        self.assertEqual([p.name for p in case_dir.iterdir() if p.name.startswith(".tmp_lab_")], [])
+
+        # read_regular_file_bytes rejects symlink leaf and symlink parent directory with ELOOP
+        with self.assertRaises(OSError) as ctx:
+            runtime.read_regular_file_bytes(valid_link, max_bytes=1024)
+        self.assertEqual(ctx.exception.errno, errno.ELOOP)
+
+        real_sub = case_dir / "real_sub"
+        real_sub.mkdir()
+        nested = real_sub / "ok.bin"
+        nested.write_bytes(b"1234")
+        sym_sub = case_dir / "sym_sub"
+        os.symlink(real_sub, sym_sub)
+        with self.assertRaises(OSError) as ctx:
+            runtime.read_regular_file_bytes(sym_sub / "ok.bin", max_bytes=1024)
+        self.assertEqual(ctx.exception.errno, errno.ELOOP)
+
+        # read_regular_file_bytes rejects directory, FIFO, and device node immediately without blocking
+        with self.assertRaises(OSError) as ctx:
+            runtime.read_regular_file_bytes(real_sub, max_bytes=1024)
+        self.assertEqual(ctx.exception.errno, errno.EISDIR)
+
+        fifo_path = case_dir / "pipe.fifo"
+        os.mkfifo(fifo_path)
+        with self.assertRaises(OSError) as ctx:
+            runtime.read_regular_file_bytes(fifo_path, max_bytes=1024)
+        self.assertEqual(ctx.exception.errno, errno.EINVAL)
+
+        if os.path.exists("/dev/null"):
+            with self.assertRaises(OSError) as ctx:
+                runtime.read_regular_file_bytes("/dev/null", max_bytes=1024)
+            self.assertEqual(ctx.exception.errno, errno.EINVAL)
+
+        # read_regular_file_bytes enforces max_bytes via both fstat and bounded read loop
+        with self.assertRaises(ValueError):
+            runtime.read_regular_file_bytes(bin_path, max_bytes=len(payload) - 1)
+        for bad_cap in (-1, True, False, 1.5, "10"):
+            with self.assertRaises(ValueError):
+                runtime.read_regular_file_bytes(bin_path, max_bytes=bad_cap)  # type: ignore[arg-type]
+
+        real_fstat = os.fstat
+
+        def _fake_small_fstat(fd: int) -> object:
+            st = real_fstat(fd)
+            return os.stat_result(
+                (st.st_mode, st.st_ino, st.st_dev, st.st_nlink, st.st_uid, st.st_gid, 1, st.st_atime, st.st_mtime, st.st_ctime)
+            )
+
+        with mock.patch.object(runtime.os, "fstat", side_effect=_fake_small_fstat):
+            with self.assertRaises(ValueError):
+                runtime.read_regular_file_bytes(bin_path, max_bytes=len(payload) - 1)
+
     def test_shared_gates_engine(self) -> None:
         out_dir = Path(self.tmpdir) / "gates_out"
         out_dir.mkdir()
@@ -2022,6 +2109,140 @@ class TestExpandedRuntimeAndGates(unittest.TestCase):
         )
         self.assertTrue(report["graduation_ready"])
         self.assertEqual(report["gates"][-1]["status"], "READY")
+
+    def test_load_json_with_status_and_soak_gate_distinguish_missing_and_invalid_reports(
+        self,
+    ) -> None:
+        self.assertIn("load_json_with_status", runtime.__all__)
+        self.assertIn("JsonLoadResult", runtime.__all__)
+        self.assertIn("JSON_LOAD_OK", runtime.__all__)
+        self.assertIn("JSON_LOAD_MISSING", runtime.__all__)
+        self.assertIn("JSON_LOAD_ERROR", runtime.__all__)
+
+        base = Path(self.tmpdir) / "soak_faults"
+        base.mkdir()
+
+        # 1. Missing report -> PENDING with existing reason format
+        missing_dir = base / "missing"
+        missing_dir.mkdir()
+        missing_path = missing_dir / "latest_soak.json"
+        missing_load = runtime.load_json_with_status(missing_path)
+        self.assertEqual(missing_load.status, runtime.JSON_LOAD_MISSING)
+        self.assertIsNone(missing_load.data)
+        pending = lab_gates.evaluate_soak_gate(
+            missing_dir, gate_number=3, gate_name="soak_missing"
+        )
+        self.assertEqual(pending["status"], "PENDING")
+        self.assertEqual(pending["reason"], f"no soak report found at {missing_path}")
+
+        # 2. Truncated / corrupt JSON -> FAIL
+        corrupt_dir = base / "corrupt"
+        corrupt_dir.mkdir()
+        (corrupt_dir / "latest_soak.json").write_text('{"status": "PASS"', encoding="utf-8")
+        corrupt_res = lab_gates.evaluate_soak_gate(
+            corrupt_dir, gate_number=3, gate_name="soak_corrupt"
+        )
+        self.assertEqual(corrupt_res["status"], "FAIL")
+        self.assertIn("invalid JSON", corrupt_res["reason"])
+
+        # 3. Empty JSON object {} -> valid dict, fails field validation (NOT PENDING)
+        empty_dir = base / "empty_obj"
+        empty_dir.mkdir()
+        (empty_dir / "latest_soak.json").write_text("{}\n", encoding="utf-8")
+        empty_load = runtime.load_json_with_status(empty_dir / "latest_soak.json")
+        self.assertEqual(empty_load.status, runtime.JSON_LOAD_OK)
+        self.assertEqual(empty_load.data, {})
+        empty_res = lab_gates.evaluate_soak_gate(
+            empty_dir, gate_number=3, gate_name="soak_empty"
+        )
+        self.assertEqual(empty_res["status"], "FAIL")
+        self.assertIn("soak status=None", empty_res["reason"])
+
+        # 4. Non-dict JSON (array) -> FAIL
+        array_dir = base / "array"
+        array_dir.mkdir()
+        (array_dir / "latest_soak.json").write_text("[1, 2, 3]\n", encoding="utf-8")
+        array_res = lab_gates.evaluate_soak_gate(
+            array_dir, gate_number=3, gate_name="soak_array"
+        )
+        self.assertEqual(array_res["status"], "FAIL")
+        self.assertIn("expected JSON object", array_res["reason"])
+
+        # 5. Leaf symlink (both valid target and broken symlink) -> FAIL
+        valid_target = base / "valid_target.json"
+        runtime.write_json_atomic(
+            valid_target,
+            {
+                "status": "PASS",
+                "duration_nominal_sec": 1200.0,
+                "peak_total_rss_mb": 150.0,
+                "new_oom_events": [],
+            },
+        )
+        sym_dir = base / "symlink_valid"
+        sym_dir.mkdir()
+        os.symlink(valid_target, sym_dir / "latest_soak.json")
+        sym_res = lab_gates.evaluate_soak_gate(
+            sym_dir, gate_number=3, gate_name="soak_symlink"
+        )
+        self.assertEqual(sym_res["status"], "FAIL")
+        self.assertIn("symlink", sym_res["reason"].lower())
+
+        broken_sym_dir = base / "symlink_broken"
+        broken_sym_dir.mkdir()
+        os.symlink(base / "does_not_exist.json", broken_sym_dir / "latest_soak.json")
+        broken_sym_res = lab_gates.evaluate_soak_gate(
+            broken_sym_dir, gate_number=3, gate_name="soak_broken_symlink"
+        )
+        self.assertEqual(broken_sym_res["status"], "FAIL")
+        self.assertIn("symlink", broken_sym_res["reason"].lower())
+
+        # 6. Directory path (non-regular file) -> FAIL
+        dir_case = base / "dir_case"
+        dir_case.mkdir()
+        (dir_case / "latest_soak.json").mkdir()
+        dir_res = lab_gates.evaluate_soak_gate(
+            dir_case, gate_number=3, gate_name="soak_dir"
+        )
+        self.assertEqual(dir_res["status"], "FAIL")
+        self.assertIn("not a regular file", dir_res["reason"])
+
+        # 7. Oversized file above DEFAULT_MAX_JSON_READ_BYTES -> FAIL
+        oversized_dir = base / "oversized"
+        oversized_dir.mkdir()
+        oversized_path = oversized_dir / "latest_soak.json"
+        padding = "a" * (runtime.DEFAULT_MAX_JSON_READ_BYTES + 16)
+        oversized_path.write_text(f'{{"pad": "{padding}"}}\n', encoding="utf-8")
+        oversized_res = lab_gates.evaluate_soak_gate(
+            oversized_dir, gate_number=3, gate_name="soak_oversized"
+        )
+        self.assertEqual(oversized_res["status"], "FAIL")
+        self.assertIn("byte limit", oversized_res["reason"])
+
+        # 8. ENOTDIR (non-directory parent) -> FAIL
+        not_a_dir = base / "not_a_dir"
+        not_a_dir.write_text("file\n", encoding="utf-8")
+        enotdir_res = lab_gates.evaluate_soak_gate(
+            not_a_dir, gate_number=3, gate_name="soak_enotdir"
+        )
+        self.assertEqual(enotdir_res["status"], "FAIL")
+        self.assertIn("cannot stat", enotdir_res["reason"])
+
+        # 9. EACCES permission error -> FAIL (skip if running as root)
+        if hasattr(os, "geteuid") and os.geteuid() != 0:
+            eacces_dir = base / "eacces"
+            eacces_dir.mkdir()
+            eacces_path = eacces_dir / "latest_soak.json"
+            eacces_path.write_text('{"status": "PASS"}\n', encoding="utf-8")
+            os.chmod(eacces_path, 0o000)
+            try:
+                eacces_res = lab_gates.evaluate_soak_gate(
+                    eacces_dir, gate_number=3, gate_name="soak_eacces"
+                )
+                self.assertEqual(eacces_res["status"], "FAIL")
+                self.assertIn("cannot open", eacces_res["reason"])
+            finally:
+                os.chmod(eacces_path, 0o600)
 
     def test_shared_soak_gate_opt_in_rss_and_restart_guardrails(self) -> None:
         out_dir = Path(self.tmpdir) / "soak_strict"

@@ -40,7 +40,6 @@ from deck.lab.gates import (
 from deck.lab.rfmap import (
     DEFAULT_OUT_DIR,
     DEFAULT_SOAK_REPORT_PATH,
-    REASON_NO_OVERLAPPING_BSSIDS,
     REASON_OK,
     REASON_STALE_RF_INPUT,
     REASON_UNCALIBRATED,
@@ -48,7 +47,6 @@ from deck.lab.rfmap import (
     STATE_OCCUPIED,
     STATE_QUIET,
     STATE_STANDBY,
-    VALID_ROOM_STATES,
 )
 from deck.lab.rfmap.floorplan import (
     APAnchor,
@@ -65,6 +63,7 @@ from deck.lab.rfmap.model import (
     build_room_profile,
     is_room_calibrated,
     resolve_calibration_floorplan,
+    validate_occupancy_state,
 )
 from deck.lab.runtime import load_json_opt
 
@@ -508,22 +507,7 @@ def evaluate_gate_2(
             "calibrated_rooms": len(calibrated_ids),
         }
 
-    state_ver = state.get("schema_version")
-    if isinstance(state_ver, bool) or state_ver != SCHEMA_VERSION:
-        failures.append(f"unexpected occupancy_state schema_version={state_ver}")
-
     overall_state = state.get("overall_state")
-    if overall_state not in (STATE_OCCUPIED, STATE_QUIET):
-        failures.append(
-            f"occupancy_state overall_state={overall_state} "
-            f"(must be {STATE_OCCUPIED} or {STATE_QUIET})"
-        )
-
-    state_reason = state.get("reason")
-    if state_reason != REASON_OK:
-        failures.append(
-            f"occupancy_state reason={state_reason} (must be {REASON_OK})"
-        )
 
     sample_ts = state.get("sample_ts")
     state_ts = state.get("ts")
@@ -573,132 +557,14 @@ def evaluate_gate_2(
                 f"(age {age_sec:.3f}s > {max_age_s}s)"
             )
 
-    calibrated_set = set(calibrated_ids)
-    expected_room_set = set(ROOM_IDS)
-    active_room = state.get("active_room")
-    state_rooms = state.get("rooms")
-    if not isinstance(state_rooms, list):
-        failures.append(f"occupancy_state.json must report all {len(ROOM_IDS)} rooms")
-    else:
-        seen_ids: List[str] = []
-        seen_set = set()
-        scored_calibrated_ids = set()
-        calibrated_room_states: Dict[str, Any] = {}
-        occupied_room_ids: List[str] = []
-        duplicate_ids: List[str] = []
-        unknown_ids: List[str] = []
-        for r in state_rooms:
-            if not isinstance(r, dict):
-                failures.append("invalid room entry in occupancy_state.json")
-                continue
-            rid = r.get("room_id")
-            if rid not in expected_room_set:
-                unknown_ids.append(str(rid))
-            elif rid in seen_set:
-                duplicate_ids.append(str(rid))
-            else:
-                seen_ids.append(str(rid))
-                seen_set.add(str(rid))
-
-            r_state = r.get("state")
-            r_prob = r.get("probability")
-            if r_state == STATE_OCCUPIED:
-                occupied_room_ids.append(str(rid))
-            if rid in calibrated_set and rid not in calibrated_room_states:
-                calibrated_room_states[rid] = r_state
-            if r_state not in VALID_ROOM_STATES:
-                failures.append(f"room {rid} has invalid state={r_state}")
-            elif rid in calibrated_set:
-                if r_state in (STATE_OCCUPIED, STATE_QUIET):
-                    if not _is_finite_number(r_prob):
-                        failures.append(
-                            f"calibrated room {rid} has non-numeric probability={r_prob}"
-                        )
-                    elif not (0.0 <= float(r_prob) <= 1.0):
-                        failures.append(
-                            f"calibrated room {rid} has out-of-range probability={r_prob} "
-                            f"(must be within [0.0, 1.0])"
-                        )
-                    else:
-                        scored_calibrated_ids.add(rid)
-                elif r_state == STATE_STANDBY:
-                    r_reason = r.get("reason")
-                    r_matched = r.get("matched_bssids")
-                    if r_reason != REASON_NO_OVERLAPPING_BSSIDS:
-                        failures.append(
-                            f"calibrated room {rid} reported state={STATE_STANDBY} "
-                            f"with reason={r_reason} "
-                            f"(only {REASON_NO_OVERLAPPING_BSSIDS} is allowed)"
-                        )
-                    if r_prob is not None:
-                        failures.append(
-                            f"calibrated room {rid} in {STATE_STANDBY} "
-                            f"reported non-null probability={r_prob}"
-                        )
-                    if isinstance(r_matched, bool) or r_matched != 0:
-                        failures.append(
-                            f"calibrated room {rid} in {STATE_STANDBY} "
-                            f"reported matched_bssids={r_matched} (must be 0)"
-                        )
-            elif rid in expected_room_set:
-                # Enforce ZERO-MOCK: uncalibrated room must be STANDBY with null probability
-                if r_state != STATE_STANDBY:
-                    failures.append(
-                        f"ZERO-MOCK violation: uncalibrated room {rid} reported state={r_state}"
-                    )
-                if r_prob is not None:
-                    failures.append(
-                        f"ZERO-MOCK violation: uncalibrated room {rid} reported non-null probability={r_prob}"
-                    )
-
-        if overall_state == STATE_OCCUPIED:
-            if not isinstance(active_room, str):
-                failures.append(
-                    f"occupancy_state overall_state={STATE_OCCUPIED} requires active_room "
-                    f"to be a calibrated {STATE_OCCUPIED} room string, got {active_room!r}"
-                )
-            elif active_room not in calibrated_set:
-                failures.append(
-                    f"occupancy_state overall_state={STATE_OCCUPIED} active_room={active_room!r} "
-                    f"is not a calibrated room"
-                )
-            elif calibrated_room_states.get(active_room) != STATE_OCCUPIED:
-                failures.append(
-                    f"occupancy_state overall_state={STATE_OCCUPIED} active_room={active_room!r} "
-                    f"has room state={calibrated_room_states.get(active_room)} "
-                    f"(must be {STATE_OCCUPIED})"
-                )
-        elif overall_state == STATE_QUIET:
-            if active_room is not None:
-                failures.append(
-                    f"occupancy_state overall_state={STATE_QUIET} requires active_room=None, "
-                    f"got {active_room!r}"
-                )
-            if occupied_room_ids:
-                failures.append(
-                    f"occupancy_state overall_state={STATE_QUIET} contradicts "
-                    f"{STATE_OCCUPIED} room(s): {occupied_room_ids}"
-                )
-
-        if calibrated_set and not scored_calibrated_ids:
-            failures.append(
-                f"zero calibrated rooms scored ({STATE_OCCUPIED} or {STATE_QUIET}) "
-                f"in occupancy_state.json"
-            )
-
-        if duplicate_ids:
-            failures.append(
-                f"duplicate room_id(s) in occupancy_state.json: {duplicate_ids}"
-            )
-        if unknown_ids:
-            failures.append(
-                f"unknown room_id(s) in occupancy_state.json: {unknown_ids}"
-            )
-        missing_ids = [rid for rid in ROOM_IDS if rid not in seen_set]
-        if missing_ids:
-            failures.append(
-                f"missing room_id(s) in occupancy_state.json: {missing_ids}"
-            )
+    failures.extend(
+        validate_occupancy_state(
+            state,
+            floorplan=resolved_fp if floorplan_valid else None,
+            calibrated_room_ids=calibrated_ids,
+            require_active=True,
+        )
+    )
 
     if failures:
         return {
