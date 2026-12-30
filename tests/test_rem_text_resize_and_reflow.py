@@ -569,6 +569,98 @@ class TestRemTypographyStaticAudit(unittest.TestCase):
                 f"Found non-ES5 syntax ({label}) in lamp label layout helpers",
             )
 
+    def test_auth_overlay_scroll_wrap_and_rem_scaling_rules(self):
+        css = self._read_index_style()
+        html = self._read_deck_file("index.html")
+
+        ui_auth_input = re.search(r"(?:^|\n)\.ui-auth-input\{([^}]*)\}", css)
+        self.assertIsNotNone(ui_auth_input, "Expected .ui-auth-input CSS rule in deck/index.html")
+        ui_auth_body = ui_auth_input.group(1)
+        for prop in ("font-size:0.8125rem", "box-sizing:border-box", "max-width:100%"):
+            self.assertIn(prop, ui_auth_body, f"Missing {prop} in .ui-auth-input: {ui_auth_body}")
+
+        field_err = re.search(r"(?:^|\n)\.field-err\{([^}]*)\}", css)
+        self.assertIsNotNone(field_err, "Expected .field-err CSS rule in deck/index.html")
+        field_err_body = field_err.group(1)
+        for prop in (
+            "max-width:100%",
+            "white-space:normal",
+            "overflow-wrap:break-word",
+            "word-wrap:break-word",
+            "word-break:break-word",
+        ):
+            self.assertIn(prop, field_err_body, f"Missing {prop} in .field-err: {field_err_body}")
+
+        prompt_match = re.search(r"window\.showDeckAuthPrompt=function\(reasonMsg\)\{.*?document\.body\.appendChild\(ov\);", html, re.DOTALL)
+        self.assertIsNotNone(prompt_match, "Expected window.showDeckAuthPrompt in deck/index.html")
+        prompt_src = prompt_match.group(0)
+
+        css_text_match = re.search(r'ov\.style\.cssText="([^"]+)"', prompt_src)
+        self.assertIsNotNone(css_text_match, "Expected ov.style.cssText in window.showDeckAuthPrompt")
+        ov_css = css_text_match.group(1)
+        for prop in (
+            "position:fixed",
+            "top:0",
+            "right:0",
+            "bottom:0",
+            "left:0",
+            "display:flex",
+            "align-items:flex-start",
+            "justify-content:center",
+            "overflow-x:hidden",
+            "overflow-y:auto",
+            "padding:16px",
+            "box-sizing:border-box",
+        ):
+            self.assertIn(prop, ov_css, f"Missing {prop} in #deckAuthOverlay cssText: {ov_css}")
+        self.assertNotIn("align-items:center", ov_css)
+
+        card_match = re.search(r'<div style="([^"]+)">\'\+\s*\n\s*\'<div style="([^"]+)">GHOST DECK // AUTH REQUIRED</div>', prompt_src)
+        self.assertIsNotNone(card_match, "Expected auth card and heading styles in window.showDeckAuthPrompt")
+        card_css, heading_css = card_match.group(1), card_match.group(2)
+        for prop in ("margin:auto", "flex:0 0 auto", "min-width:0", "max-width:100%", "box-sizing:border-box"):
+            self.assertIn(prop, card_css, f"Missing {prop} in auth card style: {card_css}")
+        for prop in ("max-width:100%", "white-space:normal", "overflow-wrap:break-word", "word-wrap:break-word", "word-break:break-word"):
+            self.assertIn(prop, heading_css, f"Missing {prop} in auth heading style: {heading_css}")
+
+        label_match = re.search(r'<label for="deckAuthInput" style="([^"]+)">', prompt_src)
+        self.assertIsNotNone(label_match, "Expected <label for=\"deckAuthInput\"> in window.showDeckAuthPrompt")
+        label_css = label_match.group(1)
+        for prop in ("max-width:100%", "white-space:normal", "overflow-wrap:break-word", "word-wrap:break-word", "word-break:break-word"):
+            self.assertIn(prop, label_css, f"Missing {prop} in auth label style: {label_css}")
+
+        btn_match = re.search(r'<button id="deckAuthBtn" style="([^"]+)">', prompt_src)
+        self.assertIsNotNone(btn_match, "Expected #deckAuthBtn in window.showDeckAuthPrompt")
+        btn_css = btn_match.group(1)
+        for prop in (
+            "font-size:0.8125rem",
+            "line-height:1.3",
+            "box-sizing:border-box",
+            "max-width:100%",
+            "white-space:normal",
+            "overflow-wrap:break-word",
+            "word-wrap:break-word",
+        ):
+            self.assertIn(prop, btn_css, f"Missing {prop} in #deckAuthBtn style: {btn_css}")
+
+        # Chrome 56-safe properties only: no gap, grid, inset, aspect-ratio, overflow-wrap:anywhere, min/max/clamp(), or :focus-visible
+        for name, body in (
+            (".ui-auth-input", ui_auth_body),
+            (".field-err", field_err_body),
+            ("#deckAuthOverlay", ov_css),
+            ("auth card", card_css),
+            ("auth heading", heading_css),
+            ("auth label", label_css),
+            ("#deckAuthBtn", btn_css),
+        ):
+            self.assertIsNone(re.search(r"(?:^|;)\s*(?:row-|column-)?gap\s*:", body), f"Found CSS gap in {name}: {body}")
+            self.assertIsNone(re.search(r"display\s*:\s*(?:inline-)?grid\b", body), f"Found CSS grid in {name}: {body}")
+            self.assertIsNone(re.search(r"(?:^|;)\s*inset\s*:", body), f"Found CSS inset in {name}: {body}")
+            self.assertIsNone(re.search(r"(?:^|;)\s*aspect-ratio\s*:", body), f"Found aspect-ratio in {name}: {body}")
+            self.assertNotIn("overflow-wrap:anywhere", body, f"Found overflow-wrap:anywhere in {name}: {body}")
+            self.assertIsNone(re.search(r"\b(?:min|max|clamp)\s*\(", body), f"Found min/max/clamp() in {name}: {body}")
+            self.assertNotIn(":focus-visible", body, f"Found :focus-visible in {name}: {body}")
+
 
 @unittest.skipUnless(sync_playwright is not None, "playwright is not installed")
 class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
@@ -3719,6 +3811,145 @@ class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
                     self.assertIsNone(dyn["offLA"], f"Expected Kitchen 1 to clear lengthAdjust at 100%: {dyn}")
             finally:
                 ctx.close()
+
+    def test_auth_overlay_reflow_scroll_and_2x_scaling(self):
+        viewports = (
+            (320, 568),
+            (360, 640),
+            (568, 320),
+            (640, 360),
+        )
+        tol = 1.0
+        for vw, vh in viewports:
+            for with_401 in (False, True):
+                ctx, page = self._open_deck(vw, vh)
+                try:
+                    if with_401:
+                        page.route(
+                            "**/api/version*",
+                            lambda route: route.fulfill(
+                                status=401,
+                                content_type="application/json",
+                                headers={"WWW-Authenticate": 'Bearer realm="ghost-deck"'},
+                                body='{"error":"unauthorized"}',
+                            ),
+                        )
+                    page.evaluate("() => { window.showDeckAuthPrompt(); }")
+                    page.wait_for_selector("#deckAuthOverlay #deckAuthBtn", timeout=5000)
+
+                    if with_401:
+                        page.fill("#deckAuthInput", "invalid-token-401")
+                        page.click("#deckAuthBtn")
+                        page.wait_for_function(
+                            "() => (document.getElementById('deckAuthErr').textContent || '').indexOf('HTTP 401') !== -1",
+                            timeout=5000,
+                        )
+
+                    font_sizes = {}
+                    for root_px in ("16px", "32px"):
+                        with self.subTest(viewport=f"{vw}x{vh}", with_401=with_401, root_font_size=root_px):
+                            page.evaluate("(sz) => { document.documentElement.style.fontSize = sz; }", root_px)
+                            page.wait_for_timeout(60)
+
+                            m = page.evaluate(
+                                """() => {
+                                    var ov = document.getElementById('deckAuthOverlay');
+                                    var card = ov.firstElementChild;
+                                    var heading = card.firstElementChild;
+                                    var label = card.querySelector('label[for="deckAuthInput"]');
+                                    var inp = document.getElementById('deckAuthInput');
+                                    var err = document.getElementById('deckAuthErr');
+                                    var btn = document.getElementById('deckAuthBtn');
+
+                                    ov.scrollTop = 0;
+                                    var ovr = ov.getBoundingClientRect();
+                                    var cardTopR = card.getBoundingClientRect();
+                                    var headTopR = heading.getBoundingClientRect();
+                                    var labelR = label.getBoundingClientRect();
+                                    var inpR = inp.getBoundingClientRect();
+                                    var errR = err.getBoundingClientRect();
+
+                                    var maxScroll = Math.max(0, ov.scrollHeight - ov.clientHeight);
+                                    ov.scrollTop = maxScroll;
+                                    var btnBotR = btn.getBoundingClientRect();
+                                    var cardBotR = card.getBoundingClientRect();
+
+                                    return {
+                                        vw: window.innerWidth,
+                                        vh: window.innerHeight,
+                                        docScrollW: document.documentElement.scrollWidth,
+                                        ovClientW: ov.clientWidth,
+                                        ovScrollW: ov.scrollWidth,
+                                        ovClientH: ov.clientHeight,
+                                        ovScrollH: ov.scrollHeight,
+                                        ovTop: ovr.top,
+                                        ovBottom: ovr.bottom,
+                                        ovLeft: ovr.left,
+                                        ovRight: ovr.right,
+                                        cardScrollW: card.scrollWidth,
+                                        cardClientW: card.clientWidth,
+                                        cardLeft: cardTopR.left,
+                                        cardRight: cardTopR.right,
+                                        cardTopAt0: cardTopR.top,
+                                        cardBottomAtMax: cardBotR.bottom,
+                                        headTopAt0: headTopR.top,
+                                        headScrollW: heading.scrollWidth,
+                                        headClientW: heading.clientWidth,
+                                        headRight: headTopR.right,
+                                        labelScrollW: label.scrollWidth,
+                                        labelClientW: label.clientWidth,
+                                        labelRight: labelR.right,
+                                        inpRight: inpR.right,
+                                        errScrollW: err.scrollWidth,
+                                        errClientW: err.clientWidth,
+                                        errRight: errR.right,
+                                        errText: err.textContent,
+                                        btnScrollW: btn.scrollWidth,
+                                        btnClientW: btn.clientWidth,
+                                        btnRight: btnBotR.right,
+                                        btnTopAtMax: btnBotR.top,
+                                        btnBottomAtMax: btnBotR.bottom,
+                                        btnFontSize: parseFloat(getComputedStyle(btn).fontSize),
+                                        inpFontSize: parseFloat(getComputedStyle(inp).fontSize)
+                                    };
+                                }"""
+                            )
+                            font_sizes[root_px] = (m["btnFontSize"], m["inpFontSize"])
+
+                            # Zero horizontal overflow across document, overlay, card, and controls
+                            self.assertLessEqual(m["docScrollW"], m["vw"] + tol, f"Document overflow: {m}")
+                            self.assertLessEqual(m["ovScrollW"], m["ovClientW"] + tol, f"Overlay horizontal overflow: {m}")
+                            self.assertLessEqual(m["cardScrollW"], m["cardClientW"] + tol, f"Card horizontal overflow: {m}")
+                            self.assertGreaterEqual(m["cardLeft"], m["ovLeft"] - tol, f"Card clipped left: {m}")
+                            self.assertLessEqual(m["cardRight"], m["ovRight"] + tol, f"Card clipped right: {m}")
+                            self.assertLessEqual(m["headScrollW"], m["headClientW"] + tol, f"Heading overflow: {m}")
+                            self.assertLessEqual(m["headRight"], m["cardRight"] + tol, f"Heading outside card: {m}")
+                            self.assertLessEqual(m["labelScrollW"], m["labelClientW"] + tol, f"Label overflow: {m}")
+                            self.assertLessEqual(m["labelRight"], m["cardRight"] + tol, f"Label outside card: {m}")
+                            self.assertLessEqual(m["inpRight"], m["cardRight"] + tol, f"Input outside card: {m}")
+                            self.assertLessEqual(m["errScrollW"], m["errClientW"] + tol, f"Error alert overflow: {m}")
+                            self.assertLessEqual(m["errRight"], m["cardRight"] + tol, f"Error alert outside card: {m}")
+                            self.assertLessEqual(m["btnScrollW"], m["btnClientW"] + tol, f"Button overflow: {m}")
+                            self.assertLessEqual(m["btnRight"], m["cardRight"] + tol, f"Button outside card: {m}")
+
+                            # Top and bottom controls reachable without top clipping
+                            self.assertGreaterEqual(m["cardTopAt0"], m["ovTop"] - tol, f"Card clipped at top (scrollTop=0): {m}")
+                            self.assertGreaterEqual(m["headTopAt0"], m["ovTop"] - tol, f"Heading clipped at top (scrollTop=0): {m}")
+                            self.assertGreaterEqual(m["btnTopAtMax"], m["ovTop"] - tol, f"Button above viewport at max scroll: {m}")
+                            self.assertLessEqual(m["btnBottomAtMax"], m["ovBottom"] + tol, f"Button clipped at bottom at max scroll: {m}")
+
+                            if with_401:
+                                self.assertIn("/root/deck/deck_token", m["errText"])
+
+                    # Verify 16px baseline (13px) and exact 2x scaling (26px) at 32px root
+                    btn_16, inp_16 = font_sizes["16px"]
+                    btn_32, inp_32 = font_sizes["32px"]
+                    self.assertAlmostEqual(btn_16, 13.0, delta=0.1, msg=f"#deckAuthBtn 16px baseline mismatch at {vw}x{vh}")
+                    self.assertAlmostEqual(inp_16, 13.0, delta=0.1, msg=f"#deckAuthInput 16px baseline mismatch at {vw}x{vh}")
+                    self.assertAlmostEqual(btn_32, btn_16 * 2.0, delta=0.2, msg=f"#deckAuthBtn 2x scaling failed at {vw}x{vh}")
+                    self.assertAlmostEqual(inp_32, inp_16 * 2.0, delta=0.2, msg=f"#deckAuthInput 2x scaling failed at {vw}x{vh}")
+                finally:
+                    ctx.close()
 
 
 if __name__ == "__main__":

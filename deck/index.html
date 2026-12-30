@@ -339,11 +339,11 @@ a{color:#2dccd3;color:var(--accent-cold);text-decoration:none}
 .ui-ctrl:hover,#dwN:hover,#palI:hover,#opPrompt:hover,#opName:hover,#opKey:hover{border-color:var(--ui-border-hover)}
 #dwN,#palI,#opPrompt,#opName,#opKey{flex:1;background:#020409;color:#e8ecf4;font-family:'JetBrains Mono','SF Mono',Menlo,Consolas,monospace;font-size:0.75rem;padding:8px 10px}
 .ui-select{background:#080c17;color:#e8ecf4;font-size:0.6875rem;padding:4px;margin-bottom:8px}
-.ui-auth-input{width:100%;padding:10px;background:#05080f;color:#ffffff;font-family:inherit;font-size:0.8125rem;margin-bottom:12px}
+.ui-auth-input{width:100%;max-width:100%;box-sizing:border-box;padding:10px;background:#05080f;color:#ffffff;font-family:inherit;font-size:0.8125rem;margin-bottom:12px}
 .fld input,.fld textarea{flex:0 0 auto;width:100%}
 #opPrompt{width:100%;resize:none;line-height:1.45;margin-top:8px}
 .fld #opPrompt{margin-top:0}
-.field-err{color:#ff7aa8;font-family:'JetBrains Mono','SF Mono',Menlo,Consolas,monospace;font-size:0.6875rem;font-weight:700;letter-spacing:.4px;line-height:1.45;margin-top:6px}
+.field-err{color:#ff7aa8;font-family:'JetBrains Mono','SF Mono',Menlo,Consolas,monospace;font-size:0.6875rem;font-weight:700;letter-spacing:.4px;line-height:1.45;margin-top:6px;max-width:100%;white-space:normal;overflow-wrap:break-word;word-wrap:break-word;word-break:break-word}
 .field-err:empty{margin:0;padding:0;height:0;overflow:hidden}
 #deckAuthErr:not(:empty){margin:0 0 12px 0}
 [aria-invalid="true"]{border-color:#ff7aa8!important}
@@ -1128,13 +1128,13 @@ function clearFieldError(inputEl,errEl){
   _authPromptOpen=true;
   var ov=document.createElement("div");
   ov.id="deckAuthOverlay";
-  ov.style.cssText="position:fixed;top:0;right:0;bottom:0;left:0;z-index:99999;background:rgba(0,0,0,0.92);display:flex;align-items:center;justify-content:center;font-family:'JetBrains Mono',monospace;color:#e8ecf4";
-  ov.innerHTML='<div style="width:420px;max-width:92vw;background:#080c17;border:1px solid #22293b;padding:24px">'+
-   '<div style="color:#2dccd3;font-size:0.75rem;font-weight:700;letter-spacing:1.4px;margin-bottom:8px">GHOST DECK // AUTH REQUIRED</div>'+
-   '<label for="deckAuthInput" style="display:block;color:#98a2b6;font-size:0.75rem;margin-bottom:14px">Enter bearer token from /root/deck/deck_token</label>'+
+  ov.style.cssText="position:fixed;top:0;right:0;bottom:0;left:0;z-index:99999;background:rgba(0,0,0,0.92);display:flex;align-items:flex-start;justify-content:center;overflow-x:hidden;overflow-y:auto;padding:16px;box-sizing:border-box;font-family:'JetBrains Mono',monospace;color:#e8ecf4";
+  ov.innerHTML='<div style="width:420px;max-width:100%;margin:auto;flex:0 0 auto;min-width:0;box-sizing:border-box;background:#080c17;border:1px solid #22293b;padding:24px">'+
+   '<div style="color:#2dccd3;font-size:0.75rem;font-weight:700;letter-spacing:1.4px;line-height:1.35;margin-bottom:8px;max-width:100%;white-space:normal;overflow-wrap:break-word;word-wrap:break-word;word-break:break-word">GHOST DECK // AUTH REQUIRED</div>'+
+   '<label for="deckAuthInput" style="display:block;color:#98a2b6;font-size:0.75rem;line-height:1.4;margin-bottom:14px;max-width:100%;white-space:normal;overflow-wrap:break-word;word-wrap:break-word;word-break:break-word">Enter bearer token from /root/deck/deck_token</label>'+
    '<input id="deckAuthInput" class="ui-ctrl ui-auth-input" type="password" autocomplete="off" aria-required="true" placeholder="Bearer token">'+
    '<div id="deckAuthErr" class="field-err" role="alert"></div>'+
-   '<button id="deckAuthBtn" style="width:100%;padding:10px;background:#2dccd3;color:#000000;border:0;font-family:inherit;font-weight:700;letter-spacing:1px;cursor:pointer">AUTHENTICATE</button>'+
+   '<button id="deckAuthBtn" style="width:100%;max-width:100%;box-sizing:border-box;padding:10px;background:#2dccd3;color:#000000;border:0;font-family:inherit;font-size:0.8125rem;line-height:1.3;font-weight:700;letter-spacing:1px;white-space:normal;overflow-wrap:break-word;word-wrap:break-word;cursor:pointer">AUTHENTICATE</button>'+
    '</div>';
   document.body.appendChild(ov);
   var inp=document.getElementById("deckAuthInput");
