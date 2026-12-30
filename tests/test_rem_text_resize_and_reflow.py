@@ -527,6 +527,48 @@ class TestRemTypographyStaticAudit(unittest.TestCase):
             self.assertIsNone(re.search(r"\binset\s*:", body), f"Found CSS inset in {name}: {body}")
             self.assertIsNone(re.search(r"\b(?:min|max|clamp)\s*\(", body), f"Found min/max/clamp() in {name}: {body}")
 
+    def test_amap_lamp_label_layout_es5_and_css_compliance(self):
+        src = self._read_deck_file("amap_es56.js")
+        css = self._read_amap_style()
+
+        lbl_rule = re.search(r"\.amap \.lbl\{([^}]*)\}", css, re.DOTALL)
+        self.assertIsNotNone(lbl_rule, "Expected .amap .lbl CSS rule in deck/amap_es56.js")
+        self.assertIn("font-size:0.6875rem", lbl_rule.group(1))
+        self.assertIn(".amap g.lamp:hover .lbl,.amap g.lamp.sel .lbl,.amap.edit .lbl{opacity:1}", css)
+
+        # Verify layoutLampLabels() is wired into paintLamps(), _onResize, and _rootFontObserver
+        self.assertIn("this.layoutLampLabels();", src)
+        resize_block = re.search(r"_bindResize\(\)\s*\{.*?\n  \}\n", src, re.DOTALL)
+        self.assertIsNotNone(resize_block, "Expected _bindResize() in deck/amap_es56.js")
+        self.assertGreaterEqual(
+            resize_block.group(0).count("self.layoutLampLabels();"),
+            2,
+            "Expected self.layoutLampLabels() in both _onResize and _rootFontObserver",
+        )
+
+        # Verify newly added lamp label layout helpers are strictly Chrome 56 ES5 compliant
+        layout_block = re.search(
+            r"  _lampLabelMaxWidth\(.*?\n  paintEntity\(e\) \{",
+            src,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(layout_block, "Expected _lampLabelMaxWidth..layoutLampLabels block in deck/amap_es56.js")
+        body = layout_block.group(0)
+        for forbidden, label in (
+            (r"\blet\s+", "let"),
+            (r"\bconst\s+", "const"),
+            (r"=>", "arrow function"),
+            (r"`", "template literal"),
+            (r"\?\.", "optional chaining"),
+            (r"\?\?", "nullish coalescing"),
+            (r"\.\.\.", "spread/rest"),
+            (r"Number\.isFinite", "Number.isFinite"),
+        ):
+            self.assertIsNone(
+                re.search(forbidden, body),
+                f"Found non-ES5 syntax ({label}) in lamp label layout helpers",
+            )
+
 
 @unittest.skipUnless(sync_playwright is not None, "playwright is not installed")
 class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
@@ -3480,6 +3522,201 @@ class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
                             sim_keys[0]["lineHeight"] * 1.5,
                             f"Short label 'SIM' wrapped unexpectedly at {vw}x{vh} @ {root_px}: {sim_keys[0]}",
                         )
+            finally:
+                ctx.close()
+
+    def test_amap_edit_mode_lamp_labels_zero_overlap_at_100_and_200pct(self):
+        viewports = (
+            (320, 568),
+            (360, 640),
+            (600, 960),
+            (960, 600),
+            (1280, 800),
+        )
+        for vw, vh in viewports:
+            ctx, page = self._open_map(vw, vh)
+            try:
+                # Turn all 17 default lights on at 100% brightness and enter edit mode
+                page.evaluate(
+                    """() => {
+                        var st = document.createElement('style');
+                        st.textContent = '.amap, .amap * { transition: none !important; }';
+                        document.head.appendChild(st);
+                        var core = window.amap.core;
+                        core.L.lights.forEach(function(l) {
+                            core.states[l.e] = {
+                                entity_id: l.e,
+                                state: 'on',
+                                attributes: {
+                                    friendly_name: core.nameFor(l.e),
+                                    brightness: 255
+                                }
+                            };
+                        });
+                        core.setEdit(true);
+                    }"""
+                )
+                page.wait_for_selector(".amap.edit", timeout=5000)
+
+                for root_px, expected_font_px in (("16px", 11.0), ("32px", 22.0)):
+                    with self.subTest(viewport=f"{vw}x{vh}", root_font_size=root_px):
+                        page.evaluate("(sz) => { document.documentElement.style.fontSize = sz; }", root_px)
+                        page.wait_for_timeout(100)
+
+                        metrics = page.evaluate(
+                            """() => {
+                                var core = window.amap.core;
+                                var svg = document.getElementById('svg');
+                                var svgR = svg.getBoundingClientRect();
+                                var lamps = core.L.lights.map(function(l) {
+                                    var lbl = core._lampEls[l.e].lbl;
+                                    var b = lbl.getBBox();
+                                    var r = lbl.getBoundingClientRect();
+                                    var cs = getComputedStyle(lbl);
+                                    return {
+                                        e: l.e,
+                                        text: lbl.textContent,
+                                        opacity: parseFloat(cs.opacity),
+                                        fontSize: parseFloat(cs.fontSize),
+                                        textLength: lbl.getAttribute('textLength'),
+                                        lengthAdjust: lbl.getAttribute('lengthAdjust'),
+                                        anchor: lbl.getAttribute('text-anchor'),
+                                        box: { x: b.x, y: b.y, w: b.width, h: b.height },
+                                        rect: { left: r.left, right: r.right, top: r.top, bottom: r.bottom }
+                                    };
+                                });
+                                var rooms = [];
+                                core.L.rooms.forEach(function(rm) {
+                                    var els = core._roomEls[rm.id];
+                                    if (!els) return;
+                                    ['lab', 'stat'].forEach(function(k) {
+                                        var el = els[k];
+                                        if (!el || !el.textContent) return;
+                                        var b = el.getBBox();
+                                        var r = el.getBoundingClientRect();
+                                        rooms.push({
+                                            id: rm.id + '.' + k,
+                                            text: el.textContent,
+                                            box: { x: b.x, y: b.y, w: b.width, h: b.height },
+                                            rect: { left: r.left, right: r.right, top: r.top, bottom: r.bottom }
+                                        });
+                                    });
+                                });
+                                function boxOverlap(a, b) {
+                                    var ix = Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x);
+                                    var iy = Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y);
+                                    return ix > 0.01 && iy > 0.01 ? ix * iy : 0;
+                                }
+                                function rectOverlap(a, b) {
+                                    var ix = Math.min(a.right, b.right) - Math.max(a.left, b.left);
+                                    var iy = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
+                                    return ix > 0.25 && iy > 0.25 ? ix * iy : 0;
+                                }
+                                var lampSvgOverlaps = [];
+                                var lampScreenOverlaps = [];
+                                var roomSvgOverlaps = [];
+                                var roomScreenOverlaps = [];
+                                for (var i = 0; i < lamps.length; i++) {
+                                    for (var j = i + 1; j < lamps.length; j++) {
+                                        if (boxOverlap(lamps[i].box, lamps[j].box) > 0) {
+                                            lampSvgOverlaps.push([lamps[i].e, lamps[j].e]);
+                                        }
+                                        if (rectOverlap(lamps[i].rect, lamps[j].rect) > 0) {
+                                            lampScreenOverlaps.push([lamps[i].e, lamps[j].e]);
+                                        }
+                                    }
+                                    for (var k = 0; k < rooms.length; k++) {
+                                        if (boxOverlap(lamps[i].box, rooms[k].box) > 0) {
+                                            roomSvgOverlaps.push([lamps[i].e, rooms[k].id]);
+                                        }
+                                        if (rectOverlap(lamps[i].rect, rooms[k].rect) > 0) {
+                                            roomScreenOverlaps.push([lamps[i].e, rooms[k].id]);
+                                        }
+                                    }
+                                }
+                                return {
+                                    svgRect: { left: svgR.left, right: svgR.right, top: svgR.top, bottom: svgR.bottom },
+                                    lamps: lamps,
+                                    lampSvgOverlaps: lampSvgOverlaps,
+                                    lampScreenOverlaps: lampScreenOverlaps,
+                                    roomSvgOverlaps: roomSvgOverlaps,
+                                    roomScreenOverlaps: roomScreenOverlaps
+                                };
+                            }"""
+                        )
+
+                        self.assertEqual(len(metrics["lamps"]), 17)
+                        self.assertEqual(
+                            metrics["lampSvgOverlaps"],
+                            [],
+                            f"Lamp-vs-lamp SVG overlaps at {vw}x{vh} @ {root_px}: {metrics['lampSvgOverlaps']}",
+                        )
+                        self.assertEqual(
+                            metrics["lampScreenOverlaps"],
+                            [],
+                            f"Lamp-vs-lamp screen overlaps at {vw}x{vh} @ {root_px}: {metrics['lampScreenOverlaps']}",
+                        )
+                        self.assertEqual(
+                            metrics["roomSvgOverlaps"],
+                            [],
+                            f"Lamp-vs-room SVG overlaps at {vw}x{vh} @ {root_px}: {metrics['roomSvgOverlaps']}",
+                        )
+                        self.assertEqual(
+                            metrics["roomScreenOverlaps"],
+                            [],
+                            f"Lamp-vs-room screen overlaps at {vw}x{vh} @ {root_px}: {metrics['roomScreenOverlaps']}",
+                        )
+
+                        svg_rect = metrics["svgRect"]
+                        for lp in metrics["lamps"]:
+                            self.assertAlmostEqual(lp["opacity"], 1.0, delta=0.01, msg=f"Hidden label in edit mode: {lp}")
+                            self.assertAlmostEqual(
+                                lp["fontSize"],
+                                expected_font_px,
+                                delta=0.1,
+                                msg=f"Unexpected .lbl fontSize at {vw}x{vh} @ {root_px}: {lp}",
+                            )
+                            b = lp["box"]
+                            self.assertGreaterEqual(b["x"], -25.0 - 0.5, f"Lamp label left of viewBox: {lp}")
+                            self.assertLessEqual(b["x"] + b["w"], 1375.0 + 0.5, f"Lamp label right of viewBox: {lp}")
+                            self.assertGreaterEqual(b["y"], -25.0 - 0.5, f"Lamp label above viewBox: {lp}")
+                            self.assertLessEqual(b["y"] + b["h"], 825.0 + 0.5, f"Lamp label below viewBox: {lp}")
+
+                            r = lp["rect"]
+                            self.assertGreaterEqual(r["left"], svg_rect["left"] - 1.0, f"Lamp label clipped left of #svg: {lp}")
+                            self.assertLessEqual(r["right"], svg_rect["right"] + 1.0, f"Lamp label clipped right of #svg: {lp}")
+                            self.assertGreaterEqual(r["top"], svg_rect["top"] - 1.0, f"Lamp label clipped top of #svg: {lp}")
+                            self.assertLessEqual(r["bottom"], svg_rect["bottom"] + 1.0, f"Lamp label clipped bottom of #svg: {lp}")
+
+                if (vw, vh) == (1280, 800):
+                    # Verify stale textLength is cleared when a clamped label becomes short
+                    dyn = page.evaluate(
+                        """() => {
+                            var core = window.amap.core;
+                            document.documentElement.style.fontSize = '32px';
+                            core.layoutRoomLabels();
+                            core.layoutLampLabels();
+                            var ki1 = core._lampEls['light.kitchen_ki1'].lbl;
+                            var onTL = ki1.getAttribute('textLength');
+                            var onLA = ki1.getAttribute('lengthAdjust');
+                            // Reset to 16px and turn off so "Kitchen 1" fits naturally
+                            document.documentElement.style.fontSize = '16px';
+                            core.states['light.kitchen_ki1'].state = 'off';
+                            core.paintLamps();
+                            return {
+                                onTL: onTL,
+                                onLA: onLA,
+                                offText: ki1.textContent,
+                                offTL: ki1.getAttribute('textLength'),
+                                offLA: ki1.getAttribute('lengthAdjust')
+                            };
+                        }"""
+                    )
+                    self.assertIsNotNone(dyn["onTL"], f"Expected Kitchen 1 100% to clamp at 200%: {dyn}")
+                    self.assertEqual(dyn["onLA"], "spacingAndGlyphs")
+                    self.assertEqual(dyn["offText"], "Kitchen 1")
+                    self.assertIsNone(dyn["offTL"], f"Expected Kitchen 1 to clear textLength at 100%: {dyn}")
+                    self.assertIsNone(dyn["offLA"], f"Expected Kitchen 1 to clear lengthAdjust at 100%: {dyn}")
             finally:
                 ctx.close()
 
