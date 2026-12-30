@@ -7,6 +7,7 @@ import contextlib
 import errno
 import io
 import json
+import math
 import os
 import re
 import shutil
@@ -60,6 +61,7 @@ from deck.lab.rfmap.floorplan import (
 )
 from deck.lab.rfmap.model import (
     DEFAULT_MIN_CALIBRATION_SAMPLES,
+    GEOMETRY_TOL_M,
     RoomCalibrationStore,
     RoomOccupancyScorer,
     SCHEMA_VERSION,
@@ -73,6 +75,7 @@ from deck.lab.rfmap.model import (
     is_valid_variance,
     parse_finite_timestamp,
     resolve_calibration_floorplan,
+    validate_occupancy_state,
 )
 from deck.lab.runtime import (
     DEFAULT_MAX_JSONL_READ_BYTES,
@@ -1137,6 +1140,264 @@ class TestCalibrateWorkerAndGates(unittest.TestCase):
         g2 = rfmap_gates.evaluate_gate_2(out_dir, now=now)
         self.assertEqual(g2["status"], "PASS", g2)
         self.assertEqual(g2["calibrated_rooms"], 1)
+
+        # Omitted optional fields (variance_dbm2, std_dbm, perturbation_score) keep defaults
+        minimal_quiet = {"aa:bb:cc:dd:ee:01": {"mean_rssi_dbm": -60.0}}
+        minimal_prof = dict(
+            valid_prof,
+            bssid_profiles={"aa:bb:cc:dd:ee:01": {"sample_count": 3}},
+        )
+        self.assertTrue(is_room_calibrated(minimal_prof, minimal_quiet))
+
+        # Non-Mapping quiet_baseline entries must fail validation
+        for bad_q_entry in (None, [], "bad", 42):
+            self.assertFalse(
+                is_room_calibrated(valid_prof, {"aa:bb:cc:dd:ee:01": bad_q_entry})
+            )
+
+        # Invalid mean_rssi_dbm in quiet_baseline must fail validation
+        for bad_mean in (
+            None,
+            True,
+            False,
+            "-60.0",
+            0.0,
+            -125.0,
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+        ):
+            bad_q = {
+                "aa:bb:cc:dd:ee:01": {
+                    "mean_rssi_dbm": bad_mean,
+                    "variance_dbm2": 0.04,
+                    "std_dbm": 0.2,
+                }
+            }
+            self.assertFalse(is_room_calibrated(valid_prof, bad_q))
+        self.assertFalse(
+            is_room_calibrated(
+                valid_prof,
+                {"aa:bb:cc:dd:ee:01": {"variance_dbm2": 0.04, "std_dbm": 0.2}},
+            )
+        )
+
+        # Explicit invalid variance_dbm2 / std_dbm in quiet_baseline must fail validation
+        for bad_nonneg in (
+            None,
+            True,
+            False,
+            "0.2",
+            -0.01,
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+        ):
+            bad_var_q = {
+                "aa:bb:cc:dd:ee:01": {
+                    "mean_rssi_dbm": -60.0,
+                    "variance_dbm2": bad_nonneg,
+                    "std_dbm": 0.2,
+                }
+            }
+            self.assertFalse(is_room_calibrated(valid_prof, bad_var_q))
+            bad_std_q = {
+                "aa:bb:cc:dd:ee:01": {
+                    "mean_rssi_dbm": -60.0,
+                    "variance_dbm2": 0.04,
+                    "std_dbm": bad_nonneg,
+                }
+            }
+            self.assertFalse(is_room_calibrated(valid_prof, bad_std_q))
+
+        # Non-Mapping room bssid_profiles entries and invalid perturbation_score must fail
+        for bad_bssid_prof in (None, [], "bad", 1.0):
+            self.assertFalse(
+                is_room_calibrated(
+                    dict(valid_prof, bssid_profiles={"aa:bb:cc:dd:ee:01": bad_bssid_prof}),
+                    quiet,
+                )
+            )
+        for bad_pert in (
+            None,
+            True,
+            False,
+            "3.0",
+            -0.5,
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+        ):
+            bad_pert_prof = dict(
+                valid_prof,
+                bssid_profiles={
+                    "aa:bb:cc:dd:ee:01": {
+                        "perturbation_score": bad_pert,
+                        "sample_count": 3,
+                    }
+                },
+            )
+            self.assertFalse(is_room_calibrated(bad_pert_prof, quiet))
+
+        # In-memory scorer parity for NaN/Inf corrupt fields (cannot serialize via allow_nan=False)
+        nan_cal = {
+            "schema_version": SCHEMA_VERSION,
+            "floorplan": fp.to_dict(),
+            "quiet_baseline": {
+                "aa:bb:cc:dd:ee:01": {
+                    "mean_rssi_dbm": -60.0,
+                    "variance_dbm2": float("nan"),
+                    "std_dbm": 0.2,
+                },
+                "aa:bb:cc:dd:ee:02": {
+                    "mean_rssi_dbm": -58.0,
+                    "variance_dbm2": 0.04,
+                    "std_dbm": 0.2,
+                },
+            },
+            "rooms": {
+                "kitchen": valid_prof,
+                "bedroom": dict(
+                    valid_prof,
+                    room_id="bedroom",
+                    bssid_profiles={
+                        "aa:bb:cc:dd:ee:02": {
+                            "perturbation_score": float("inf"),
+                            "sample_count": 3,
+                        }
+                    },
+                ),
+            },
+        }
+        nan_scorer = RoomOccupancyScorer(floorplan=fp, calibration=nan_cal)
+        nan_state = nan_scorer.score(
+            {
+                "aa:bb:cc:dd:ee:01": {"rssi_dbm": -60.0, "variance_dbm2": 0.04},
+                "aa:bb:cc:dd:ee:02": {"rssi_dbm": -58.0, "variance_dbm2": 0.04},
+            },
+            sample_ts=now,
+            now=now,
+        )
+        self.assertEqual(nan_state["overall_state"], STATE_STANDBY)
+        self.assertEqual(nan_state["reason"], REASON_UNCALIBRATED)
+        nan_by_id = {r["room_id"]: r for r in nan_state["rooms"]}
+        self.assertEqual(nan_by_id["kitchen"]["reason"], REASON_UNCALIBRATED)
+        self.assertEqual(nan_by_id["bedroom"]["reason"], REASON_UNCALIBRATED)
+
+        # Gate 2 + scorer parity: three corrupted rooms fail calibration and report UNCALIBRATED,
+        # while a room with mixed valid + corrupt BSSIDs remains calibrated and skips only the corrupt entry.
+        mixed_quiet = {
+            "aa:bb:cc:dd:ee:01": {
+                "mean_rssi_dbm": -60.0,
+                "variance_dbm2": 0.04,
+                "std_dbm": 0.2,
+                "sample_count": 5,
+            },
+            "aa:bb:cc:dd:ee:02": "corrupt-not-a-mapping",
+            "aa:bb:cc:dd:ee:03": {
+                "mean_rssi_dbm": -55.0,
+                "variance_dbm2": -0.5,
+                "std_dbm": 0.2,
+            },
+            "aa:bb:cc:dd:ee:04": {
+                "mean_rssi_dbm": 0.0,
+                "variance_dbm2": 0.04,
+                "std_dbm": 0.2,
+            },
+        }
+        mixed_prof = dict(
+            valid_prof,
+            room_id="kitchen",
+            bssid_profiles={
+                "aa:bb:cc:dd:ee:01": {"perturbation_score": 3.0, "sample_count": 3},
+                "aa:bb:cc:dd:ee:02": {"perturbation_score": 2.0, "sample_count": 3},
+                "aa:bb:cc:dd:ee:03": {"perturbation_score": -1.0, "sample_count": 3},
+            },
+        )
+        self.assertTrue(is_room_calibrated(mixed_prof, mixed_quiet))
+
+        corrupt_dir = self.tmpdir / "g2_corrupt_bssid_parity"
+        corrupt_dir.mkdir()
+        corrupt_cal = {
+            "schema_version": SCHEMA_VERSION,
+            "floorplan": fp.to_dict(),
+            "quiet_baseline": mixed_quiet,
+            "rooms": {
+                "kitchen": mixed_prof,
+                "closet": dict(
+                    valid_prof,
+                    room_id="closet",
+                    bssid_profiles={
+                        "aa:bb:cc:dd:ee:02": {"perturbation_score": 2.0, "sample_count": 3}
+                    },
+                ),
+                "bathroom": dict(
+                    valid_prof,
+                    room_id="bathroom",
+                    bssid_profiles={
+                        "aa:bb:cc:dd:ee:03": {"perturbation_score": 2.0, "sample_count": 3}
+                    },
+                ),
+                "bedroom": dict(
+                    valid_prof,
+                    room_id="bedroom",
+                    bssid_profiles={
+                        "aa:bb:cc:dd:ee:01": {
+                            "perturbation_score": -2.0,
+                            "sample_count": 3,
+                        }
+                    },
+                ),
+            },
+        }
+        write_json_atomic(corrupt_dir / "room_calibration.json", corrupt_cal)
+        corrupt_worker = rfmap_worker.RfmapInferenceWorker(out_dir=corrupt_dir)
+        corrupt_state = corrupt_worker.run_once(
+            {
+                "aa:bb:cc:dd:ee:01": {"rssi_dbm": -60.0, "variance_dbm2": 0.04},
+                "aa:bb:cc:dd:ee:02": {"rssi_dbm": -58.0, "variance_dbm2": 0.04},
+                "aa:bb:cc:dd:ee:03": {"rssi_dbm": -55.0, "variance_dbm2": 0.04},
+            },
+            sample_ts=now,
+            now=now,
+        )
+        corrupt_by_id = {r["room_id"]: r for r in corrupt_state["rooms"]}
+        self.assertEqual(corrupt_by_id["kitchen"]["state"], STATE_QUIET)
+        self.assertEqual(corrupt_by_id["kitchen"]["matched_bssids"], 1)
+        for rid in ("closet", "bathroom", "bedroom"):
+            self.assertEqual(corrupt_by_id[rid]["state"], STATE_STANDBY)
+            self.assertEqual(corrupt_by_id[rid]["reason"], REASON_UNCALIBRATED)
+
+        g2_corrupt = rfmap_gates.evaluate_gate_2(corrupt_dir, now=now)
+        self.assertEqual(g2_corrupt["status"], "PASS", g2_corrupt)
+        self.assertEqual(g2_corrupt["calibrated_rooms"], 1)
+
+        # If only the three corrupted rooms exist, Gate 2 must FAIL with 0 calibrated rooms
+        all_corrupt_dir = self.tmpdir / "g2_all_corrupt_bssid_parity"
+        all_corrupt_dir.mkdir()
+        all_corrupt_cal = dict(
+            corrupt_cal,
+            rooms={
+                rid: corrupt_cal["rooms"][rid]
+                for rid in ("closet", "bathroom", "bedroom")
+            },
+        )
+        write_json_atomic(all_corrupt_dir / "room_calibration.json", all_corrupt_cal)
+        all_corrupt_worker = rfmap_worker.RfmapInferenceWorker(out_dir=all_corrupt_dir)
+        all_corrupt_state = all_corrupt_worker.run_once(
+            {
+                "aa:bb:cc:dd:ee:01": {"rssi_dbm": -60.0, "variance_dbm2": 0.04},
+                "aa:bb:cc:dd:ee:02": {"rssi_dbm": -58.0, "variance_dbm2": 0.04},
+                "aa:bb:cc:dd:ee:03": {"rssi_dbm": -55.0, "variance_dbm2": 0.04},
+            },
+            sample_ts=now,
+            now=now,
+        )
+        self.assertEqual(all_corrupt_state["overall_state"], STATE_STANDBY)
+        self.assertEqual(all_corrupt_state["reason"], REASON_UNCALIBRATED)
+        g2_all_corrupt = rfmap_gates.evaluate_gate_2(all_corrupt_dir, now=now)
+        self.assertEqual(g2_all_corrupt["status"], "FAIL", g2_all_corrupt)
+        self.assertEqual(g2_all_corrupt["calibrated_rooms"], 0)
 
     def test_gate_2_accepts_genuine_no_overlapping_bssids_standby_and_rejects_invalid_or_all_standby(
         self,
@@ -4678,6 +4939,85 @@ class TestRfmapSoakRunnerAndHardenedGates(unittest.TestCase):
             )
             self.assertEqual(res_cpu["status"], "FAIL", f"cpu={label}: {res_cpu}")
 
+    def test_gate_3_distinguishes_missing_and_invalid_soak_report_files(self) -> None:
+        from deck.lab.runtime import DEFAULT_MAX_JSON_READ_BYTES
+
+        # 1. Missing soak report -> PENDING
+        missing_dir = self.tmpdir / "g3_missing"
+        missing_dir.mkdir()
+        g3_missing = rfmap_gates.evaluate_gate_3(missing_dir)
+        self.assertEqual(g3_missing["status"], "PENDING")
+        self.assertIn("no soak report found", g3_missing["reason"])
+
+        # 2. Truncated JSON -> FAIL
+        trunc_dir = self.tmpdir / "g3_truncated"
+        trunc_dir.mkdir()
+        (trunc_dir / "latest_soak.json").write_text('{"status": "PASS"', encoding="utf-8")
+        g3_trunc = rfmap_gates.evaluate_gate_3(trunc_dir)
+        self.assertEqual(g3_trunc["status"], "FAIL")
+        self.assertIn("invalid JSON", g3_trunc["reason"])
+
+        # 3. Empty JSON object {} -> FAIL
+        empty_dir = self.tmpdir / "g3_empty_obj"
+        empty_dir.mkdir()
+        (empty_dir / "latest_soak.json").write_text("{}\n", encoding="utf-8")
+        g3_empty = rfmap_gates.evaluate_gate_3(empty_dir)
+        self.assertEqual(g3_empty["status"], "FAIL")
+        self.assertIn("soak status=None", g3_empty["reason"])
+
+        # 4. JSON array -> FAIL
+        arr_dir = self.tmpdir / "g3_array"
+        arr_dir.mkdir()
+        (arr_dir / "latest_soak.json").write_text("[]\n", encoding="utf-8")
+        g3_arr = rfmap_gates.evaluate_gate_3(arr_dir)
+        self.assertEqual(g3_arr["status"], "FAIL")
+        self.assertIn("expected JSON object", g3_arr["reason"])
+
+        # 5. Leaf symlink -> FAIL
+        target = self.tmpdir / "g3_valid_target.json"
+        target.write_text(
+            json.dumps(
+                {
+                    "status": "PASS",
+                    "elapsed_sec": 1205.0,
+                    "peak_total_rss_mb": 180.0,
+                    "new_oom_events": [],
+                    "production_restarts": {
+                        "deck_server.py": 0,
+                        "rf_collector.py": 0,
+                        "lte_watch.py": 0,
+                    },
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        sym_dir = self.tmpdir / "g3_symlink"
+        sym_dir.mkdir()
+        os.symlink(target, sym_dir / "latest_soak.json")
+        g3_sym = rfmap_gates.evaluate_gate_3(sym_dir)
+        self.assertEqual(g3_sym["status"], "FAIL")
+        self.assertIn("symlink", g3_sym["reason"].lower())
+
+        # 6. Directory path -> FAIL
+        dir_case = self.tmpdir / "g3_dir"
+        dir_case.mkdir()
+        (dir_case / "latest_soak.json").mkdir()
+        g3_dir = rfmap_gates.evaluate_gate_3(dir_case)
+        self.assertEqual(g3_dir["status"], "FAIL")
+        self.assertIn("not a regular file", g3_dir["reason"])
+
+        # 7. Oversized file above DEFAULT_MAX_JSON_READ_BYTES -> FAIL
+        oversized_dir = self.tmpdir / "g3_oversized"
+        oversized_dir.mkdir()
+        padding = "x" * (DEFAULT_MAX_JSON_READ_BYTES + 16)
+        (oversized_dir / "latest_soak.json").write_text(
+            f'{{"pad": "{padding}"}}\n', encoding="utf-8"
+        )
+        g3_oversized = rfmap_gates.evaluate_gate_3(oversized_dir)
+        self.assertEqual(g3_oversized["status"], "FAIL")
+        self.assertIn("byte limit", g3_oversized["reason"])
+
 
 class TestCalibrationValidationAndFailClosedWorker(unittest.TestCase):
     def setUp(self) -> None:
@@ -4856,7 +5196,7 @@ class TestCalibrationValidationAndFailClosedWorker(unittest.TestCase):
                 STATE_STANDBY,
                 f"perturbation_score={bad_pert!r} should degrade to STANDBY",
             )
-            self.assertEqual(p_res["reason"], REASON_NO_OVERLAPPING_BSSIDS)
+            self.assertEqual(p_res["reason"], REASON_UNCALIBRATED)
             self.assertIsNone(p_res["active_room"])
 
     def test_worker_survives_all_7_calibration_mutations_and_recovers(self) -> None:
@@ -4906,8 +5246,8 @@ class TestCalibrationValidationAndFailClosedWorker(unittest.TestCase):
             ("tablet_anchor_invalid", _mut_tablet_anchor_bad, REASON_UNCALIBRATED),
             ("rooms_non_list", _mut_rooms_bad, REASON_UNCALIBRATED),
             ("ap_anchor_missing_coords", _mut_ap_anchors_bad, REASON_UNCALIBRATED),
-            ("quiet_baseline_malformed", _mut_quiet_baseline_bad, REASON_NO_OVERLAPPING_BSSIDS),
-            ("bssid_profile_perturbation_str", _mut_bssid_profile_bad, REASON_NO_OVERLAPPING_BSSIDS),
+            ("quiet_baseline_malformed", _mut_quiet_baseline_bad, REASON_UNCALIBRATED),
+            ("bssid_profile_perturbation_str", _mut_bssid_profile_bad, REASON_UNCALIBRATED),
         ]
 
         out_dir = self.tmpdir / "worker_mutations"
@@ -5923,6 +6263,772 @@ class TestCalibrationLockSerialization(unittest.TestCase):
             lines_after_5 = events_path.read_text(encoding="utf-8").splitlines()
             self.assertEqual(len(lines_after_5), 2)
             self.assertEqual(json.loads(lines_after_5[1])["active_room"], "living_room")
+
+    def test_validate_occupancy_state_geometry_energy_and_room_evidence(self) -> None:
+        fp, cal, bssids = _build_synthetic_8room_fixture(with_ap_anchors=True)
+        now = 1_750_000_000.0
+        scorer = RoomOccupancyScorer(floorplan=fp, calibration=cal)
+        live_quiet = scorer.score(
+            {b: {"rssi_dbm": -58.0, "variance_dbm2": 0.04} for b in bssids},
+            sample_ts=now - 1.0,
+            now=now,
+        )
+        occ_obs = {
+            b: (
+                {"rssi_dbm": -66.0, "variance_dbm2": 4.0}
+                if idx == 0
+                else {"rssi_dbm": -58.0, "variance_dbm2": 0.04}
+            )
+            for idx, b in enumerate(bssids)
+        }
+        live_occupied = scorer.score(occ_obs, sample_ts=now - 1.0, now=now)
+        self.assertEqual(live_quiet["overall_state"], STATE_QUIET)
+        self.assertEqual(live_occupied["overall_state"], STATE_OCCUPIED)
+
+        # 1. Valid scorer outputs pass (with and without calibrated_room_ids)
+        self.assertEqual(
+            validate_occupancy_state(
+                live_quiet, floorplan=fp, calibrated_room_ids=ROOM_IDS
+            ),
+            [],
+        )
+        self.assertEqual(
+            validate_occupancy_state(
+                live_occupied, floorplan=fp, calibrated_room_ids=ROOM_IDS
+            ),
+            [],
+        )
+        self.assertEqual(
+            validate_occupancy_state(live_occupied, floorplan=fp),
+            [],
+        )
+        standby_state = scorer.score(None, sample_ts=None, now=now)
+        self.assertEqual(
+            validate_occupancy_state(
+                standby_state,
+                floorplan=fp,
+                calibrated_room_ids=ROOM_IDS,
+                require_active=False,
+            ),
+            [],
+        )
+
+        # 2. Within-tolerance geometry (<= GEOMETRY_TOL_M) passes; outside tolerance fails
+        within_tol = dict(
+            live_occupied,
+            ceiling_z_m=fp.ceiling_z_m + GEOMETRY_TOL_M * 0.5,
+            tablet_anchor={
+                "x": fp.tablet_anchor.x + GEOMETRY_TOL_M * 0.5,
+                "y": fp.tablet_anchor.y - GEOMETRY_TOL_M * 0.5,
+                "z": fp.tablet_anchor.z,
+            },
+        )
+        self.assertEqual(
+            validate_occupancy_state(
+                within_tol, floorplan=fp, calibrated_room_ids=ROOM_IDS
+            ),
+            [],
+        )
+
+        bad_anchor = dict(
+            live_occupied,
+            tablet_anchor={
+                "x": fp.tablet_anchor.x + 0.05,
+                "y": fp.tablet_anchor.y,
+                "z": fp.tablet_anchor.z,
+            },
+        )
+        errs_anchor = validate_occupancy_state(
+            bad_anchor, floorplan=fp, calibrated_room_ids=ROOM_IDS
+        )
+        self.assertTrue(any("tablet_anchor" in e for e in errs_anchor), errs_anchor)
+
+        bad_ceiling = dict(live_occupied, ceiling_z_m=fp.ceiling_z_m + 0.01)
+        errs_ceiling = validate_occupancy_state(
+            bad_ceiling, floorplan=fp, calibrated_room_ids=ROOM_IDS
+        )
+        self.assertTrue(any("ceiling_z_m" in e for e in errs_ceiling), errs_ceiling)
+
+        for bad_rev in (fp.plan_rev + 1, str(fp.plan_rev), float(fp.plan_rev), True, None):
+            errs_rev = validate_occupancy_state(
+                dict(live_occupied, floorplan_rev=bad_rev),
+                floorplan=fp,
+                calibrated_room_ids=ROOM_IDS,
+            )
+            self.assertTrue(
+                any("floorplan_rev" in e for e in errs_rev), (bad_rev, errs_rev)
+            )
+
+        # 3. Invalid perturbation_energy rejected on OCCUPIED and QUIET; 0.0 accepted
+        self.assertEqual(
+            validate_occupancy_state(
+                dict(live_quiet, perturbation_energy=0.0),
+                floorplan=fp,
+                calibrated_room_ids=ROOM_IDS,
+            ),
+            [],
+        )
+        for base_state in (live_occupied, live_quiet):
+            for bad_energy in (
+                None,
+                -0.01,
+                float("nan"),
+                float("inf"),
+                True,
+                False,
+                "0.5",
+            ):
+                errs_energy = validate_occupancy_state(
+                    dict(base_state, perturbation_energy=bad_energy),
+                    floorplan=fp,
+                    calibrated_room_ids=ROOM_IDS,
+                )
+                self.assertTrue(
+                    any("perturbation_energy" in e for e in errs_energy),
+                    (base_state["overall_state"], bad_energy, errs_energy),
+                )
+
+        # 4. Zero-evidence OCCUPIED and QUIET rooms rejected
+        for base_state in (live_occupied, live_quiet):
+            target_idx = 0
+            for bad_matched in (0, -1, True, 1.0, None):
+                rooms = [dict(r) for r in base_state["rooms"]]
+                rooms[target_idx]["matched_bssids"] = bad_matched
+                errs = validate_occupancy_state(
+                    dict(base_state, rooms=rooms),
+                    floorplan=fp,
+                    calibrated_room_ids=ROOM_IDS,
+                )
+                self.assertTrue(
+                    any("matched_bssids" in e for e in errs),
+                    (base_state["overall_state"], bad_matched, errs),
+                )
+
+            for bad_vc in (None, -0.01, 1.01, float("nan"), float("inf"), True, "0.5"):
+                rooms = [dict(r) for r in base_state["rooms"]]
+                rooms[target_idx]["volume_confidence"] = bad_vc
+                errs = validate_occupancy_state(
+                    dict(base_state, rooms=rooms),
+                    floorplan=fp,
+                    calibrated_room_ids=ROOM_IDS,
+                )
+                self.assertTrue(
+                    any("volume_confidence" in e for e in errs),
+                    (base_state["overall_state"], bad_vc, errs),
+                )
+
+            for bad_reason in (REASON_UNCALIBRATED, REASON_NO_OVERLAPPING_BSSIDS, None, ""):
+                rooms = [dict(r) for r in base_state["rooms"]]
+                rooms[target_idx]["reason"] = bad_reason
+                errs = validate_occupancy_state(
+                    dict(base_state, rooms=rooms),
+                    floorplan=fp,
+                    calibrated_room_ids=ROOM_IDS,
+                )
+                self.assertTrue(
+                    any("reason" in e for e in errs),
+                    (base_state["overall_state"], bad_reason, errs),
+                )
+
+            # Boundary volume_confidence 0.0 and 1.0 accepted
+            for ok_vc in (0.0, 1.0):
+                rooms = [dict(r) for r in base_state["rooms"]]
+                rooms[target_idx]["volume_confidence"] = ok_vc
+                self.assertEqual(
+                    validate_occupancy_state(
+                        dict(base_state, rooms=rooms),
+                        floorplan=fp,
+                        calibrated_room_ids=ROOM_IDS,
+                    ),
+                    [],
+                )
+
+        # 5. STANDBY rooms (calibrated and uncalibrated) require volume_confidence=None and matched_bssids=0
+        partial_cal = dict(cal)
+        partial_cal["rooms"] = {"living_room": cal["rooms"]["living_room"]}
+        partial_scorer = RoomOccupancyScorer(floorplan=fp, calibration=partial_cal)
+        partial_live = partial_scorer.score(
+            {b: {"rssi_dbm": -58.0, "variance_dbm2": 0.04} for b in bssids},
+            sample_ts=now - 1.0,
+            now=now,
+        )
+        self.assertEqual(
+            validate_occupancy_state(
+                partial_live, floorplan=fp, calibrated_room_ids=["living_room"]
+            ),
+            [],
+        )
+
+        # Uncalibrated STANDBY room with non-null volume_confidence -> FAIL
+        uncal_vc_rooms = [dict(r) for r in partial_live["rooms"]]
+        for r in uncal_vc_rooms:
+            if r["room_id"] == "closet":
+                r["volume_confidence"] = 0.5
+        errs_uncal_vc = validate_occupancy_state(
+            dict(partial_live, rooms=uncal_vc_rooms),
+            floorplan=fp,
+            calibrated_room_ids=["living_room"],
+        )
+        self.assertTrue(
+            any("volume_confidence" in e and "ZERO-MOCK" in e for e in errs_uncal_vc),
+            errs_uncal_vc,
+        )
+
+        # Uncalibrated STANDBY room with matched_bssids=1 -> FAIL
+        uncal_mb_rooms = [dict(r) for r in partial_live["rooms"]]
+        for r in uncal_mb_rooms:
+            if r["room_id"] == "closet":
+                r["matched_bssids"] = 1
+        errs_uncal_mb = validate_occupancy_state(
+            dict(partial_live, rooms=uncal_mb_rooms),
+            floorplan=fp,
+            calibrated_room_ids=["living_room"],
+        )
+        self.assertTrue(
+            any("matched_bssids" in e and "ZERO-MOCK" in e for e in errs_uncal_mb),
+            errs_uncal_mb,
+        )
+
+        # Uncalibrated STANDBY room with reason != UNCALIBRATED -> FAIL
+        uncal_rsn_rooms = [dict(r) for r in partial_live["rooms"]]
+        for r in uncal_rsn_rooms:
+            if r["room_id"] == "closet":
+                r["reason"] = REASON_OK
+        errs_uncal_rsn = validate_occupancy_state(
+            dict(partial_live, rooms=uncal_rsn_rooms),
+            floorplan=fp,
+            calibrated_room_ids=["living_room"],
+        )
+        self.assertTrue(
+            any("reason" in e and "ZERO-MOCK" in e for e in errs_uncal_rsn),
+            errs_uncal_rsn,
+        )
+
+        # Calibrated STANDBY room with non-null volume_confidence -> FAIL
+        cal_standby_vc_rooms = [dict(r) for r in live_quiet["rooms"]]
+        cal_standby_vc_rooms[1]["state"] = STATE_STANDBY
+        cal_standby_vc_rooms[1]["reason"] = REASON_NO_OVERLAPPING_BSSIDS
+        cal_standby_vc_rooms[1]["probability"] = None
+        cal_standby_vc_rooms[1]["matched_bssids"] = 0
+        cal_standby_vc_rooms[1]["volume_confidence"] = 0.25
+        errs_cal_vc = validate_occupancy_state(
+            dict(live_quiet, rooms=cal_standby_vc_rooms),
+            floorplan=fp,
+            calibrated_room_ids=ROOM_IDS,
+        )
+        self.assertTrue(
+            any("volume_confidence" in e for e in errs_cal_vc),
+            errs_cal_vc,
+        )
+
+    def test_gate_2_rejects_mismatched_geometry_and_zero_evidence_repro_cases(
+        self,
+    ) -> None:
+        fp, cal, bssids = _build_synthetic_8room_fixture(with_ap_anchors=True)
+        now = 1_750_000_000.0
+        scorer = RoomOccupancyScorer(floorplan=fp, calibration=cal)
+        occ_obs = {
+            b: (
+                {"rssi_dbm": -66.0, "variance_dbm2": 4.0}
+                if idx == 0
+                else {"rssi_dbm": -58.0, "variance_dbm2": 0.04}
+            )
+            for idx, b in enumerate(bssids)
+        }
+        live_occupied = scorer.score(occ_obs, sample_ts=now - 1.0, now=now)
+        self.assertEqual(live_occupied["overall_state"], STATE_OCCUPIED)
+
+        def _eval_case(name: str, state_obj: Dict[str, Any]) -> Dict[str, Any]:
+            d = self.tmpdir / f"g2_repro_{name}"
+            d.mkdir()
+            write_json_atomic(d / "room_calibration.json", cal)
+            write_json_atomic(d / "occupancy_state.json", state_obj)
+            return rfmap_gates.evaluate_gate_2(d, now=now)
+
+        # Baseline valid state -> PASS
+        res_ok = _eval_case("valid_baseline", live_occupied)
+        self.assertEqual(res_ok["status"], "PASS", res_ok)
+
+        # Repro Case 1: Mismatched geometry (tablet_anchor, ceiling_z_m, floorplan_rev) -> FAIL
+        stale_geom_state = dict(
+            live_occupied,
+            tablet_anchor={"x": 9.9, "y": 8.8, "z": 1.5},
+            ceiling_z_m=fp.ceiling_z_m + 0.5,
+            floorplan_rev=fp.plan_rev + 1,
+        )
+        res_geom = _eval_case("mismatched_geometry", stale_geom_state)
+        self.assertEqual(res_geom["status"], "FAIL", res_geom)
+        self.assertIn("tablet_anchor", res_geom["reason"])
+        self.assertIn("ceiling_z_m", res_geom["reason"])
+        self.assertIn("floorplan_rev", res_geom["reason"])
+
+        # Repro Case 2: Zero-evidence OCCUPIED state -> FAIL
+        zero_ev_rooms = [dict(r) for r in live_occupied["rooms"]]
+        for r in zero_ev_rooms:
+            if r["room_id"] == live_occupied["active_room"]:
+                r["matched_bssids"] = 0
+                r["volume_confidence"] = None
+                r["reason"] = REASON_UNCALIBRATED
+        zero_ev_state = dict(
+            live_occupied,
+            perturbation_energy=None,
+            rooms=zero_ev_rooms,
+        )
+        res_zero_ev = _eval_case("zero_evidence_occupied", zero_ev_state)
+        self.assertEqual(res_zero_ev["status"], "FAIL", res_zero_ev)
+        self.assertIn("perturbation_energy", res_zero_ev["reason"])
+        self.assertIn("matched_bssids", res_zero_ev["reason"])
+        self.assertIn("volume_confidence", res_zero_ev["reason"])
+        self.assertIn("reason", res_zero_ev["reason"])
+
+        # Repro Case 3: Both mismatched geometry and zero-evidence OCCUPIED combined -> FAIL
+        combined_state = dict(
+            zero_ev_state,
+            tablet_anchor={"x": 9.9, "y": 8.8, "z": 1.5},
+            ceiling_z_m=fp.ceiling_z_m + 0.5,
+            floorplan_rev=fp.plan_rev + 1,
+        )
+        res_combined = _eval_case("combined_geometry_and_zero_evidence", combined_state)
+        self.assertEqual(res_combined["status"], "FAIL", res_combined)
+        for expected_field in (
+            "tablet_anchor",
+            "ceiling_z_m",
+            "floorplan_rev",
+            "perturbation_energy",
+            "matched_bssids",
+            "volume_confidence",
+            "reason",
+        ):
+            self.assertIn(expected_field, res_combined["reason"])
+
+
+class TestRfmapNumericAndCliBoundaryValidation(unittest.TestCase):
+    """Regression tests for NaN/Inf/bool/out-of-domain rejection across rfmap boundaries."""
+
+    def setUp(self) -> None:
+        self.tmpdir = Path(tempfile.mkdtemp(prefix="rfmap_val_test_"))
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def test_scorer_config_rejects_invalid_numeric_inputs(self) -> None:
+        # Default config is valid
+        cfg = ScorerConfig()
+        self.assertGreater(cfg.max_stale_sec, 0.0)
+
+        # Positive float fields must reject NaN, +/-Inf, 0, negative, and booleans
+        for field_name in ("max_stale_sec", "min_std_dbm", "min_perturbation_std"):
+            for bad in (
+                float("nan"),
+                float("inf"),
+                float("-inf"),
+                0.0,
+                -1.0,
+                True,
+                False,
+            ):
+                with self.subTest(field=field_name, value=bad):
+                    with self.assertRaises(ValueError):
+                        ScorerConfig(**{field_name: bad})
+
+        # Non-negative float fields accept 0.0 and reject NaN, +/-Inf, negative, booleans
+        for field_name in (
+            "quiet_energy_threshold",
+            "cosine_weight",
+            "bayes_weight",
+            "fresnel_alpha",
+        ):
+            ok_cfg = ScorerConfig(**{field_name: 0.0})
+            self.assertEqual(getattr(ok_cfg, field_name), 0.0)
+            for bad in (
+                float("nan"),
+                float("inf"),
+                float("-inf"),
+                -0.01,
+                True,
+                False,
+            ):
+                with self.subTest(field=field_name, value=bad):
+                    with self.assertRaises(ValueError):
+                        ScorerConfig(**{field_name: bad})
+
+        # Bounded [0.0, 1.0] field accepts endpoints and rejects out-of-bounds/non-finite/bool
+        self.assertEqual(ScorerConfig(occupied_prob_threshold=0.0).occupied_prob_threshold, 0.0)
+        self.assertEqual(ScorerConfig(occupied_prob_threshold=1.0).occupied_prob_threshold, 1.0)
+        for bad in (
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            -0.01,
+            1.01,
+            True,
+            False,
+        ):
+            with self.subTest(field="occupied_prob_threshold", value=bad):
+                with self.assertRaises(ValueError):
+                    ScorerConfig(occupied_prob_threshold=bad)
+
+        # Positive integer fields (>= 1) reject 0, negative, floats, NaN, and booleans
+        for field_name in ("min_calibration_samples", "target_calibration_samples"):
+            self.assertEqual(getattr(ScorerConfig(**{field_name: 1}), field_name), 1)
+            for bad in (0, -1, 1.5, float("nan"), float("inf"), True, False):
+                with self.subTest(field=field_name, value=bad):
+                    with self.assertRaises(ValueError):
+                        ScorerConfig(**{field_name: bad})
+
+    def test_scorer_staleness_guard_fails_closed_on_non_finite_now_and_mutated_config(
+        self,
+    ) -> None:
+        fp, cal, bssids = _build_synthetic_8room_fixture()
+        scorer = RoomOccupancyScorer(floorplan=fp, calibration=cal)
+        now = 1_750_000_000.0
+        # Live observation matching room 0 ("closet")
+        live_closet = {
+            b: {"rssi_dbm": -58.0 - (7.0 if idx == 0 else 0.0), "variance_dbm2": 3.5 if idx == 0 else 0.1}
+            for idx, b in enumerate(bssids)
+        }
+        baseline_res = scorer.score(live_closet, sample_ts=now, now=now)
+        self.assertEqual(baseline_res["overall_state"], STATE_OCCUPIED)
+
+        # Mutated non-finite / non-positive / boolean max_stale_sec fails closed to STANDBY
+        for bad_stale in (
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            0.0,
+            -5.0,
+            True,
+            False,
+        ):
+            with self.subTest(mutated_max_stale_sec=bad_stale):
+                scorer.cfg.max_stale_sec = bad_stale  # type: ignore[assignment]
+                res = scorer.score(live_closet, sample_ts=1000.0, now=now)
+                self.assertEqual(res["overall_state"], STATE_STANDBY)
+                self.assertEqual(res["reason"], REASON_STALE_RF_INPUT)
+                self.assertIsNone(res["active_room"])
+                self.assertTrue(
+                    all(
+                        r["state"] == STATE_STANDBY and r["reason"] == REASON_STALE_RF_INPUT
+                        for r in res["rooms"]
+                    )
+                )
+
+        # Non-finite / non-positive / boolean `now` fails closed to STANDBY with valid finite ts
+        scorer.cfg.max_stale_sec = 30.0
+        for bad_now in (
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            0.0,
+            -10.0,
+            True,
+            False,
+        ):
+            with self.subTest(now=bad_now):
+                res = scorer.score(live_closet, sample_ts=now, now=bad_now)  # type: ignore[arg-type]
+                self.assertEqual(res["overall_state"], STATE_STANDBY)
+                self.assertEqual(res["reason"], REASON_STALE_RF_INPUT)
+                self.assertIsNone(res["active_room"])
+                self.assertTrue(math.isfinite(res["ts"]))
+                self.assertIsInstance(res["ts_utc"], str)
+
+    def test_live_wpa_sampler_rejects_invalid_numeric_inputs(self) -> None:
+        stub = _StubWpaSignalClient(scan_results=[])
+
+        # window_max_age_s must be positive finite float
+        for bad in (float("nan"), float("inf"), float("-inf"), 0.0, -5.0, True, False):
+            with self.subTest(param="window_max_age_s", value=bad):
+                with self.assertRaises(ValueError):
+                    rfmap_live_wpa.LiveWpaSampler(window_max_age_s=bad, client=stub)
+
+        # min_scan_interval_s and scan_settle_s must be non-negative finite floats
+        for param in ("min_scan_interval_s", "scan_settle_s"):
+            with rfmap_live_wpa.LiveWpaSampler(**{param: 0.0, "client": stub}) as ok_sampler:
+                self.assertEqual(getattr(ok_sampler, param), 0.0)
+            for bad in (float("nan"), float("inf"), float("-inf"), -0.1, True, False):
+                with self.subTest(param=param, value=bad):
+                    with self.assertRaises(ValueError):
+                        rfmap_live_wpa.LiveWpaSampler(**{param: bad, "client": stub})
+
+        # window_max_samples and max_tracked_bssids must be integers >= 1
+        for param in ("window_max_samples", "max_tracked_bssids"):
+            for bad in (0, -1, 2.5, float("nan"), float("inf"), True, False):
+                with self.subTest(param=param, value=bad):
+                    with self.assertRaises(ValueError):
+                        rfmap_live_wpa.LiveWpaSampler(**{param: bad, "client": stub})
+
+        # sample_burst rejects invalid samples and interval_s
+        with rfmap_live_wpa.LiveWpaSampler(client=stub, sleep_fn=lambda _s: None) as sampler:
+            for bad_samples in (0, -1, 1.5, float("nan"), True, False):
+                with self.subTest(burst_samples=bad_samples):
+                    with self.assertRaises(ValueError):
+                        sampler.sample_burst(samples=bad_samples, interval_s=0.0)  # type: ignore[arg-type]
+            for bad_interval in (float("nan"), float("inf"), float("-inf"), -0.1, True, False):
+                with self.subTest(burst_interval=bad_interval):
+                    with self.assertRaises(ValueError):
+                        sampler.sample_burst(samples=1, interval_s=bad_interval)  # type: ignore[arg-type]
+
+    def test_worker_cli_rejects_malformed_numeric_flags_without_writing_state(self) -> None:
+        fp, cal, bssids = _build_synthetic_8room_fixture()
+        out_dir = self.tmpdir / "worker_out"
+        RoomCalibrationStore(out_dir / "room_calibration.json").save(cal)
+        stale_snap = self.tmpdir / "stale_snapshot.json"
+        write_json_atomic(
+            stale_snap,
+            {
+                "ts": 1000.0,
+                "bssids": {
+                    b: {"rssi_dbm": -58.0 - (7.0 if idx == 0 else 0.0), "variance_dbm2": 3.5}
+                    for idx, b in enumerate(bssids)
+                },
+            },
+        )
+        state_path = out_dir / "occupancy_state.json"
+
+        bad_flag_cases = [
+            ("--max-stale-sec", "nan"),
+            ("--max-stale-sec", "inf"),
+            ("--max-stale-sec", "-inf"),
+            ("--max-stale-sec", "0"),
+            ("--max-stale-sec", "-5"),
+            ("--interval-s", "nan"),
+            ("--interval-s", "inf"),
+            ("--interval-s", "0"),
+            ("--interval-s", "-1"),
+            ("--window-age-s", "nan"),
+            ("--window-age-s", "inf"),
+            ("--window-age-s", "0"),
+            ("--window-age-s", "-1"),
+            ("--once-interval-s", "nan"),
+            ("--once-interval-s", "inf"),
+            ("--once-interval-s", "-0.5"),
+            ("--min-scan-interval-s", "nan"),
+            ("--min-scan-interval-s", "inf"),
+            ("--min-scan-interval-s", "-0.5"),
+            ("--scan-settle-s", "nan"),
+            ("--scan-settle-s", "inf"),
+            ("--scan-settle-s", "-0.5"),
+            ("--once-samples", "0"),
+            ("--once-samples", "-1"),
+            ("--once-samples", "1.5"),
+            ("--window-samples", "0"),
+            ("--window-samples", "-1"),
+            ("--window-samples", "nan"),
+        ]
+        for flag, val in bad_flag_cases:
+            with self.subTest(flag=flag, val=val):
+                err_buf = io.StringIO()
+                with contextlib.redirect_stderr(err_buf):
+                    with self.assertRaises(SystemExit) as ctx:
+                        rfmap_worker.main(
+                            [
+                                "--out-dir",
+                                str(out_dir),
+                                "--input-file",
+                                str(stale_snap),
+                                flag,
+                                val,
+                            ]
+                        )
+                self.assertEqual(ctx.exception.code, 2)
+                self.assertFalse(state_path.exists())
+
+        # Direct subprocess execution verifies chroot script fallback and exit code
+        for bad_val in ("nan", "inf"):
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "deck" / "lab" / "rfmap" / "worker.py"),
+                    "--out-dir",
+                    str(out_dir),
+                    "--input-file",
+                    str(stale_snap),
+                    "--max-stale-sec",
+                    bad_val,
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertFalse(state_path.exists())
+
+    def test_calibrate_cli_and_runtime_reject_malformed_numeric_inputs(self) -> None:
+        out_dir = self.tmpdir / "cal_out"
+        bad_cli_cases = [
+            ("--interval-s", "nan"),
+            ("--interval-s", "inf"),
+            ("--interval-s", "-inf"),
+            ("--interval-s", "-0.1"),
+            ("--min-scan-interval-s", "nan"),
+            ("--min-scan-interval-s", "inf"),
+            ("--min-scan-interval-s", "-0.1"),
+            ("--scan-settle-s", "nan"),
+            ("--scan-settle-s", "inf"),
+            ("--scan-settle-s", "-0.1"),
+            ("--ceiling-z", "nan"),
+            ("--ceiling-z", "inf"),
+            ("--ceiling-z", "0"),
+            ("--ceiling-z", "-2.5"),
+            ("--samples", "0"),
+            ("--samples", "-1"),
+            ("--samples", "2.5"),
+            ("--min-samples", "0"),
+            ("--min-samples", "-1"),
+            ("--min-samples", "2"),
+            ("--min-samples", "3.5"),
+        ]
+        for flag, val in bad_cli_cases:
+            with self.subTest(flag=flag, val=val):
+                err_buf = io.StringIO()
+                with contextlib.redirect_stderr(err_buf):
+                    with self.assertRaises(SystemExit) as ctx:
+                        rfmap_calibrate.main(
+                            [
+                                "--mode",
+                                "quiet",
+                                "--out-dir",
+                                str(out_dir),
+                                flag,
+                                val,
+                            ]
+                        )
+                self.assertEqual(ctx.exception.code, 2)
+                self.assertFalse((out_dir / "room_calibration.json").exists())
+
+        # Direct subprocess check matching acceptance criteria
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(REPO_ROOT / "deck" / "lab" / "rfmap" / "calibrate.py"),
+                "--mode",
+                "quiet",
+                "--out-dir",
+                str(out_dir),
+                "--interval-s",
+                "nan",
+                "--min-scan-interval-s",
+                "nan",
+                "--scan-settle-s",
+                "nan",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertFalse((out_dir / "room_calibration.json").exists())
+
+        # Direct Python caller validation for collect_live_wpa_frames
+        stub = _StubWpaSignalClient(scan_results=[])
+        for bad_samples in (0, -1, 1.5, float("nan"), True, False):
+            with self.subTest(collect_samples=bad_samples):
+                with self.assertRaises(ValueError):
+                    rfmap_calibrate.collect_live_wpa_frames(
+                        samples=bad_samples,  # type: ignore[arg-type]
+                        interval_s=0.0,
+                        wpa_client=stub,
+                    )
+        for param in ("interval_s", "min_scan_interval_s", "scan_settle_s"):
+            for bad in (float("nan"), float("inf"), float("-inf"), -0.1, True, False):
+                kwargs: Dict[str, Any] = {
+                    "samples": 1,
+                    "interval_s": 0.0,
+                    "wpa_client": stub,
+                }
+                kwargs[param] = bad
+                with self.subTest(collect_param=param, value=bad):
+                    with self.assertRaises(ValueError):
+                        rfmap_calibrate.collect_live_wpa_frames(**kwargs)
+
+        # Direct Python caller validation for run_calibration
+        cal_path = out_dir / "room_calibration.json"
+        for bad_min in (0, 2, 3.5, float("nan"), True, False):
+            with self.subTest(min_samples=bad_min):
+                with self.assertRaises(ValueError):
+                    rfmap_calibrate.run_calibration(
+                        mode="quiet",
+                        calibration_path=cal_path,
+                        frames=[],
+                        min_samples=bad_min,  # type: ignore[arg-type]
+                    )
+        for bad_z in (float("nan"), float("inf"), float("-inf"), 0.0, -1.0, True, False):
+            with self.subTest(ceiling_z_m=bad_z):
+                with self.assertRaises(ValueError):
+                    rfmap_calibrate.run_calibration(
+                        mode="quiet",
+                        calibration_path=cal_path,
+                        frames=[],
+                        ceiling_z_m=bad_z,  # type: ignore[arg-type]
+                    )
+
+    def test_soak_cli_and_run_soak_reject_malformed_numeric_inputs(self) -> None:
+        out_dir = self.tmpdir / "soak_out"
+        bad_cli_cases = [
+            ("--interval", "nan"),
+            ("--interval", "inf"),
+            ("--interval", "-inf"),
+            ("--interval", "0"),
+            ("--interval", "-1"),
+            ("--rss-budget-mb", "nan"),
+            ("--rss-budget-mb", "inf"),
+            ("--rss-budget-mb", "-inf"),
+            ("--rss-budget-mb", "0"),
+            ("--rss-budget-mb", "-10"),
+            ("--samples", "0"),
+            ("--samples", "-1"),
+            ("--samples", "1.5"),
+            ("--samples", "nan"),
+        ]
+        for flag, val in bad_cli_cases:
+            with self.subTest(flag=flag, val=val):
+                err_buf = io.StringIO()
+                with contextlib.redirect_stderr(err_buf):
+                    with self.assertRaises(SystemExit) as ctx:
+                        rfmap_soak.main(["--out-dir", str(out_dir), flag, val])
+                self.assertEqual(ctx.exception.code, 2)
+                self.assertFalse(out_dir.exists())
+
+        # Direct subprocess checks matching acceptance criteria
+        for flag, val in (("--interval", "nan"), ("--rss-budget-mb", "inf")):
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "deck" / "lab" / "rfmap" / "soak.py"),
+                    "--out-dir",
+                    str(out_dir),
+                    flag,
+                    val,
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertFalse(out_dir.exists())
+
+        # Direct Python caller validation for run_soak
+        for bad_samples in (0, -1, 1.5, float("nan"), True, False):
+            with self.subTest(soak_samples=bad_samples):
+                with self.assertRaises(ValueError):
+                    rfmap_soak.run_soak(
+                        samples_count=bad_samples,  # type: ignore[arg-type]
+                        interval_sec=1.0,
+                        out_dir=out_dir,
+                    )
+        for param in ("interval_sec", "rss_budget_mb"):
+            for bad in (float("nan"), float("inf"), float("-inf"), 0.0, -5.0, True, False):
+                kwargs: Dict[str, Any] = {
+                    "samples_count": 1,
+                    "interval_sec": 1.0,
+                    "out_dir": out_dir,
+                    "rss_budget_mb": 350.0,
+                }
+                kwargs[param] = bad
+                with self.subTest(soak_param=param, value=bad):
+                    with self.assertRaises(ValueError):
+                        rfmap_soak.run_soak(**kwargs)
+        self.assertFalse(out_dir.exists())
 
 
 class TestRfmapGuardedFileReaders(unittest.TestCase):

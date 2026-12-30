@@ -4885,6 +4885,258 @@ class TestSensorOrientationUpstreamStatusGating(unittest.TestCase):
         self.assertIsNone(imu_live_no_mag["orientation"]["heading_deg"])
         self.assertLessEqual(imu_live_no_mag["tilt_delta_deg"], 0.2)
 
+    def test_sensor_mag_standby_gates_stale_jsonl_headings_and_allows_recovery(self) -> None:
+        now = 1_750_030_350.0
+        state_file = os.path.join(self.tmpdir, "mag_standby_state.json")
+        jsonl_file = os.path.join(self.tmpdir, "mag_standby_fusion.jsonl")
+        baseline = {"pitch_deg": 1.0, "roll_deg": 0.0, "heading_deg": 90.0}
+
+        # 1. Fresh sensor_state.json mag=STANDBY with earlier mag=LIVE JSONL ticks
+        with open(jsonl_file, "w", encoding="utf-8") as fh:
+            for dt, h_deg in ((10.0, 10.0), (5.0, 270.0)):
+                fh.write(
+                    json.dumps(
+                        {
+                            "ts": now - dt,
+                            "type": "fusion_tick",
+                            "pitch_deg": 1.0,
+                            "roll_deg": 0.0,
+                            "heading_deg": h_deg,
+                            "gravity_mps2": 9.81,
+                            "status": {"accel": "LIVE", "gyro": "LIVE", "mag": "LIVE"},
+                        }
+                    )
+                    + "\n"
+                )
+        runtime.write_json_atomic(
+            state_file,
+            {
+                "ts": now - 1.0,
+                "daemon_status": "RUNNING",
+                "orientation": {
+                    "pitch_deg": 1.1,
+                    "roll_deg": 0.0,
+                    "heading_deg": 270.0,
+                    "gravity_mps2": 9.81,
+                },
+                "sensors": {
+                    "accel": {"status": "LIVE"},
+                    "mag": {"status": "STANDBY_NO_DATA"},
+                },
+            },
+        )
+        imu_state_standby = rrm.read_sensor_orientation_adapter(
+            state_file=state_file,
+            jsonl_file=jsonl_file,
+            baseline_orientation=baseline,
+            now=now,
+            max_age_s=30.0,
+        )
+        self.assertEqual(imu_state_standby["status"], "LIVE")
+        self.assertTrue(imu_state_standby["stationary"])
+        self.assertEqual(imu_state_standby["reason"], "STATIONARY_CONFIRMED")
+        self.assertIsNone(imu_state_standby["orientation"]["heading_deg"])
+        self.assertLessEqual(imu_state_standby["tilt_delta_deg"], 0.2)
+        self.assertEqual(imu_state_standby["confidence_boost"], 0.08)
+
+        # Downstream calibrate_room_baseline and infer_room_occupancy stay LIVE/CALIBRATED
+        obs = [
+            _make_obs(
+                now - 6.0 + i * 2.0,
+                [
+                    {"bssid": "ap:01", "freq_mhz": 5180, "rssi_dbm": -50.0 - i * 2.5, "short_var": 5.0, "z_score": -3.0},
+                    {"bssid": "ap:02", "freq_mhz": 5240, "rssi_dbm": -52.0 - i * 2.5, "short_var": 5.0, "z_score": -3.0},
+                ],
+            )
+            for i in range(4)
+        ]
+        cal = rrm.calibrate_room_baseline(obs, sensor_adapter=imu_state_standby, min_samples=3, now=now)
+        self.assertEqual(cal["status"], "CALIBRATED")
+        snap = rrm.infer_room_occupancy(obs, sensor_adapter=imu_state_standby, now=now)
+        self.assertEqual(snap["status"], "LIVE")
+        self.assertNotEqual(snap["reason"], "DEVICE_ORIENTATION_SHIFTED")
+
+        # Pitch shift during mag=STANDBY still triggers DEVICE_ORIENTATION_SHIFTED
+        runtime.write_json_atomic(
+            state_file,
+            {
+                "ts": now - 1.0,
+                "daemon_status": "RUNNING",
+                "orientation": {
+                    "pitch_deg": 25.0,
+                    "roll_deg": 0.0,
+                    "heading_deg": 270.0,
+                    "gravity_mps2": 9.81,
+                },
+                "sensors": {
+                    "accel": {"status": "LIVE"},
+                    "mag": {"status": "STANDBY_NO_DATA"},
+                },
+            },
+        )
+        imu_tilted_no_mag = rrm.read_sensor_orientation_adapter(
+            state_file=state_file,
+            jsonl_file=jsonl_file,
+            baseline_orientation=baseline,
+            now=now,
+            max_age_s=30.0,
+        )
+        self.assertEqual(imu_tilted_no_mag["status"], "LIVE")
+        self.assertFalse(imu_tilted_no_mag["stationary"])
+        self.assertEqual(imu_tilted_no_mag["reason"], "DEVICE_ORIENTATION_SHIFTED")
+        self.assertIsNone(imu_tilted_no_mag["orientation"]["heading_deg"])
+
+        # 2. Untimestamped sensor_state.json mag=STANDBY suppresses JSONL headings
+        runtime.write_json_atomic(
+            state_file,
+            {
+                "daemon_status": "RUNNING",
+                "sensors": {
+                    "accel": {"status": "LIVE"},
+                    "mag": {"status": "STANDBY_NO_HARDWARE"},
+                },
+            },
+        )
+        imu_untimestamped = rrm.read_sensor_orientation_adapter(
+            state_file=state_file,
+            jsonl_file=jsonl_file,
+            baseline_orientation=baseline,
+            now=now,
+            max_age_s=30.0,
+        )
+        self.assertEqual(imu_untimestamped["status"], "LIVE")
+        self.assertTrue(imu_untimestamped["stationary"])
+        self.assertEqual(imu_untimestamped["reason"], "STATIONARY_CONFIRMED")
+        self.assertIsNone(imu_untimestamped["orientation"]["heading_deg"])
+        self.assertLessEqual(imu_untimestamped["tilt_delta_deg"], 0.2)
+
+        # 3. JSONL-only mag=LIVE -> mag=STANDBY transition suppresses stale headings
+        jsonl_transition = os.path.join(self.tmpdir, "mag_transition_fusion.jsonl")
+        with open(jsonl_transition, "w", encoding="utf-8") as fh:
+            for dt, h_deg, mag_st in (
+                (10.0, 10.0, "LIVE"),
+                (5.0, 270.0, "LIVE"),
+                (1.0, 270.0, "STANDBY_BRIDGE_STALE"),
+            ):
+                fh.write(
+                    json.dumps(
+                        {
+                            "ts": now - dt,
+                            "type": "fusion_tick",
+                            "pitch_deg": 1.0,
+                            "roll_deg": 0.0,
+                            "heading_deg": h_deg,
+                            "gravity_mps2": 9.81,
+                            "status": {"accel": "LIVE", "mag": mag_st},
+                        }
+                    )
+                    + "\n"
+                )
+        imu_jsonl_transition = rrm.read_sensor_orientation_adapter(
+            state_file=None,
+            jsonl_file=jsonl_transition,
+            baseline_orientation=baseline,
+            now=now,
+            max_age_s=30.0,
+        )
+        self.assertEqual(imu_jsonl_transition["status"], "LIVE")
+        self.assertTrue(imu_jsonl_transition["stationary"])
+        self.assertEqual(imu_jsonl_transition["reason"], "STATIONARY_CONFIRMED")
+        self.assertIsNone(imu_jsonl_transition["orientation"]["heading_deg"])
+        self.assertLessEqual(imu_jsonl_transition["tilt_delta_deg"], 0.2)
+
+        # 4. mag=STANDBY -> mag=LIVE recovery: newer JSONL LIVE tick after older state STANDBY
+        jsonl_recovery = os.path.join(self.tmpdir, "mag_recovery_fusion.jsonl")
+        runtime.write_json_atomic(
+            state_file,
+            {
+                "ts": now - 5.0,
+                "daemon_status": "RUNNING",
+                "orientation": {
+                    "pitch_deg": 1.0,
+                    "roll_deg": 0.0,
+                    "heading_deg": 270.0,
+                    "gravity_mps2": 9.81,
+                },
+                "sensors": {
+                    "accel": {"status": "LIVE"},
+                    "mag": {"status": "STANDBY_NO_DATA"},
+                },
+            },
+        )
+        with open(jsonl_recovery, "w", encoding="utf-8") as fh:
+            # Older pre-standby tick (suppressed because ts <= state_ts)
+            fh.write(
+                json.dumps(
+                    {
+                        "ts": now - 8.0,
+                        "type": "fusion_tick",
+                        "pitch_deg": 1.0,
+                        "roll_deg": 0.0,
+                        "heading_deg": 270.0,
+                        "gravity_mps2": 9.81,
+                        "status": {"accel": "LIVE", "mag": "LIVE"},
+                    }
+                )
+                + "\n"
+            )
+            # Newer post-standby recovery tick (ts > state_ts)
+            fh.write(
+                json.dumps(
+                    {
+                        "ts": now - 1.0,
+                        "type": "fusion_tick",
+                        "pitch_deg": 1.0,
+                        "roll_deg": 0.0,
+                        "heading_deg": 90.5,
+                        "gravity_mps2": 9.81,
+                        "status": {"accel": "LIVE", "mag": "LIVE"},
+                    }
+                )
+                + "\n"
+            )
+        imu_recovered = rrm.read_sensor_orientation_adapter(
+            state_file=state_file,
+            jsonl_file=jsonl_recovery,
+            baseline_orientation=baseline,
+            now=now,
+            max_age_s=30.0,
+        )
+        self.assertEqual(imu_recovered["status"], "LIVE")
+        self.assertTrue(imu_recovered["stationary"])
+        self.assertEqual(imu_recovered["reason"], "STATIONARY_CONFIRMED")
+        self.assertEqual(imu_recovered["orientation"]["heading_deg"], 90.5)
+        self.assertLessEqual(imu_recovered["tilt_delta_deg"], 0.6)
+
+        # After recovery, a genuine LIVE yaw shift is detected again
+        with open(jsonl_recovery, "a", encoding="utf-8") as fh:
+            fh.write(
+                json.dumps(
+                    {
+                        "ts": now - 0.5,
+                        "type": "fusion_tick",
+                        "pitch_deg": 1.0,
+                        "roll_deg": 0.0,
+                        "heading_deg": 270.0,
+                        "gravity_mps2": 9.81,
+                        "status": {"accel": "LIVE", "mag": "LIVE"},
+                    }
+                )
+                + "\n"
+            )
+        imu_recovered_yaw = rrm.read_sensor_orientation_adapter(
+            state_file=state_file,
+            jsonl_file=jsonl_recovery,
+            baseline_orientation=baseline,
+            now=now,
+            max_age_s=30.0,
+        )
+        self.assertEqual(imu_recovered_yaw["status"], "LIVE")
+        self.assertFalse(imu_recovered_yaw["stationary"])
+        self.assertEqual(imu_recovered_yaw["reason"], "DEVICE_ORIENTATION_SHIFTED")
+        self.assertEqual(imu_recovered_yaw["orientation"]["heading_deg"], 270.0)
+        self.assertGreaterEqual(imu_recovered_yaw["tilt_delta_deg"], 179.0)
+
     def test_occupancy_inference_and_calibration_under_stopped_or_standby_sensor_probe(self) -> None:
         now = 1_750_030_400.0
         state_file = os.path.join(self.tmpdir, "sensor_state.json")

@@ -66,13 +66,39 @@ from deck.lab.runtime import (
     utc_iso,
 )
 
+try:
+    from deck.lab.validation import (
+        argparse_non_negative_float,
+        argparse_positive_float,
+        require_finite_float,
+        require_int,
+        require_non_negative_float,
+        require_positive_float,
+    )
+except ImportError:  # pragma: no cover - direct script execution inside chroot
+    _lab_dir = Path(__file__).resolve().parent.parent
+    if str(_lab_dir) not in sys.path:
+        sys.path.append(str(_lab_dir))
+    from validation import (  # type: ignore
+        argparse_non_negative_float,
+        argparse_positive_float,
+        require_finite_float,
+        require_int,
+        require_non_negative_float,
+        require_positive_float,
+    )
+
 
 def parse_xyz(raw: str) -> Tuple[float, float, float]:
     """Parse ``x,y,z`` coordinate string in meters."""
     parts = [p.strip() for p in raw.split(",")]
     if len(parts) != 3:
         raise ValueError(f"Expected x,y,z coordinates, got: {raw!r}")
-    return (float(parts[0]), float(parts[1]), float(parts[2]))
+    return (
+        require_finite_float(parts[0], "x"),
+        require_finite_float(parts[1], "y"),
+        require_finite_float(parts[2], "z"),
+    )
 
 
 def parse_ap_anchor_spec(spec: str) -> APAnchor:
@@ -83,8 +109,14 @@ def parse_ap_anchor_spec(spec: str) -> APAnchor:
     parts = [p.strip() for p in rest.split(",")]
     if len(parts) < 3:
         raise ValueError(f"Expected at least x,y,z for AP anchor {bssid!r}")
-    x, y, z = float(parts[0]), float(parts[1]), float(parts[2])
-    freq_mhz = float(parts[3]) if len(parts) >= 4 and parts[3] else 2437.0
+    x = require_finite_float(parts[0], "x")
+    y = require_finite_float(parts[1], "y")
+    z = require_finite_float(parts[2], "z")
+    freq_mhz = (
+        require_positive_float(parts[3], "freq_mhz")
+        if len(parts) >= 4 and parts[3]
+        else 2437.0
+    )
     label = parts[4] if len(parts) >= 5 else ""
     return APAnchor(
         bssid=bssid.strip().lower(),
@@ -145,13 +177,17 @@ def collect_live_wpa_frames(
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> List[Dict[str, Any]]:
     """Collect measured multi-BSSID frames from wpa_supplicant SCAN_RESULTS."""
-    count = max(1, int(samples))
-    delay = max(0.0, float(interval_s))
+    count = require_int(samples, "samples", min_value=1)
+    delay = require_non_negative_float(interval_s, "interval_s")
+    min_scan_interval = require_non_negative_float(
+        min_scan_interval_s, "min_scan_interval_s"
+    )
+    scan_settle = require_non_negative_float(scan_settle_s, "scan_settle_s")
     frames: List[Dict[str, Any]] = []
     with LiveWpaSampler(
         sock_path=sock_path,
-        min_scan_interval_s=min_scan_interval_s,
-        scan_settle_s=scan_settle_s,
+        min_scan_interval_s=min_scan_interval,
+        scan_settle_s=scan_settle,
         client=wpa_client,
         monotonic_fn=monotonic_fn,
         time_fn=time_fn,
@@ -239,11 +275,13 @@ def run_calibration(
     lock_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Update and atomically save ``room_calibration.json`` from measured frames."""
-    if isinstance(min_samples, bool) or int(min_samples) < DEFAULT_MIN_CALIBRATION_SAMPLES:
-        raise ValueError(
-            f"min_samples must be >= {DEFAULT_MIN_CALIBRATION_SAMPLES}, got {min_samples!r}"
-        )
-    min_samples = int(min_samples)
+    min_samples = require_int(
+        min_samples,
+        "min_samples",
+        min_value=DEFAULT_MIN_CALIBRATION_SAMPLES,
+    )
+    if ceiling_z_m is not None:
+        ceiling_z_m = require_positive_float(ceiling_z_m, "ceiling_z_m")
     if mode not in ("quiet", "room"):
         raise ValueError(f"Unsupported calibration mode: {mode!r}")
     if mode == "room" and (not room_id or room_id not in ROOM_IDS):
@@ -446,6 +484,18 @@ def run_calibration(
             lock.release()
 
 
+def _argparse_bounded_int(*, min_value: int, name: str) -> Callable[[str], int]:
+    """Return an argparse ``type=`` converter enforcing integer >= ``min_value``."""
+
+    def _convert(raw: str) -> int:
+        try:
+            return require_int(raw, name, min_value=min_value, clamp=False)
+        except ValueError as exc:
+            raise argparse.ArgumentTypeError(str(exc)) from exc
+
+    return _convert
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         description="Calibrate stationary 3D RF room baselines into room_calibration.json."
@@ -476,25 +526,28 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     parser.add_argument(
         "--samples",
-        type=int,
+        type=_argparse_bounded_int(min_value=1, name="samples"),
         default=10,
         help="Number of live SCAN_RESULTS samples to collect when --input-file is omitted.",
     )
     parser.add_argument(
         "--interval-s",
-        type=float,
+        type=argparse_non_negative_float,
         default=DEFAULT_MIN_SCAN_INTERVAL_S,
         help="Delay in seconds between live SCAN_RESULTS samples.",
     )
     parser.add_argument(
         "--min-samples",
-        type=int,
+        type=_argparse_bounded_int(
+            min_value=DEFAULT_MIN_CALIBRATION_SAMPLES,
+            name="min-samples",
+        ),
         default=DEFAULT_MIN_CALIBRATION_SAMPLES,
         help="Minimum samples per BSSID required to accept a profile.",
     )
     parser.add_argument(
         "--ceiling-z",
-        type=float,
+        type=argparse_positive_float,
         default=None,
         help=f"Ceiling height in meters (default {DEFAULT_CEILING_Z_M}).",
     )
@@ -518,13 +571,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     parser.add_argument(
         "--min-scan-interval-s",
-        type=float,
+        type=argparse_non_negative_float,
         default=DEFAULT_MIN_SCAN_INTERVAL_S,
         help="Minimum interval in seconds between active SCAN commands.",
     )
     parser.add_argument(
         "--scan-settle-s",
-        type=float,
+        type=argparse_non_negative_float,
         default=DEFAULT_SCAN_SETTLE_S,
         help="Delay in seconds to wait for an active SCAN to settle before reading SCAN_RESULTS.",
     )

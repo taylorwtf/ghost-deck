@@ -1265,10 +1265,12 @@ def read_sensor_orientation_adapter(
     recent_rolls: List[float] = []
     recent_headings: List[float] = []
 
+    state_mag_heading_allowed = True
+    state_ts: Optional[float] = None
     state_obj = load_json_opt(state_file) if state_file else None
     if state_obj is not None:
-        ts_val = parse_ts_epoch(state_obj, keys=("ts", "ts_epoch"))
-        state_is_fresh_or_untimestamped = ts_val is None or ts_val >= cutoff
+        state_ts = parse_ts_epoch(state_obj, keys=("ts", "ts_epoch"))
+        state_is_fresh_or_untimestamped = state_ts is None or state_ts >= cutoff
         mag_heading_allowed = True
 
         if state_is_fresh_or_untimestamped:
@@ -1312,14 +1314,15 @@ def read_sensor_orientation_adapter(
                     mag_status = str(mag_obj.get("status")).strip().upper()
                     if mag_status != "LIVE":
                         mag_heading_allowed = False
+        state_mag_heading_allowed = mag_heading_allowed
 
         orient = state_obj.get("orientation")
-        if ts_val is not None and ts_val >= cutoff and isinstance(orient, Mapping):
+        if state_ts is not None and state_ts >= cutoff and isinstance(orient, Mapping):
             pitch = _coerce_float(orient.get("pitch_deg"))
             roll = _coerce_float(orient.get("roll_deg"))
             heading = _coerce_float(orient.get("heading_deg")) if mag_heading_allowed else None
             gravity = _coerce_float(orient.get("gravity_mps2"))
-            sample_ts = ts_val
+            sample_ts = state_ts
             if pitch is not None:
                 recent_pitches.append(pitch)
             if roll is not None:
@@ -1344,7 +1347,10 @@ def read_sensor_orientation_adapter(
             if rec_state is not None and str(rec_state).strip().upper() != "LIVE":
                 continue
 
-            rec_mag_heading_allowed = True
+            rec_mag_heading_allowed = (
+                state_mag_heading_allowed
+                or (state_ts is not None and ts_val > state_ts)
+            )
             rec_status = rec.get("status")
             if isinstance(rec_status, Mapping):
                 if "accel" in rec_status:
@@ -1393,7 +1399,7 @@ def read_sensor_orientation_adapter(
         deltas.append(_max_angular_drift_deg(recent_pitches))
     if len(recent_rolls) >= 2:
         deltas.append(_max_angular_drift_deg(recent_rolls))
-    if len(recent_headings) >= 2:
+    if heading is not None and len(recent_headings) >= 2:
         deltas.append(_max_angular_drift_deg(recent_headings))
 
     if isinstance(baseline_orientation, Mapping):
@@ -1408,9 +1414,8 @@ def read_sensor_orientation_adapter(
             deltas.append(_angular_diff_deg(roll, base_r))
             for r_val in recent_rolls:
                 deltas.append(_angular_diff_deg(r_val, base_r))
-        if base_h is not None:
-            if heading is not None:
-                deltas.append(_angular_diff_deg(heading, base_h))
+        if base_h is not None and heading is not None:
+            deltas.append(_angular_diff_deg(heading, base_h))
             for h_val in recent_headings:
                 deltas.append(_angular_diff_deg(h_val, base_h))
 
