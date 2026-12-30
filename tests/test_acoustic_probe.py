@@ -4195,5 +4195,157 @@ class TestNoiseFloorGuardsAndFailClosedGates(unittest.TestCase):
             self.assertEqual(spy_hf.call_count, 1)
 
 
+class TestGuardedWavIO(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix="test_acoustic_wav_io_")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def test_read_wav_pcm16_rejects_fifo_dir_device_symlink_and_oversized(self):
+        import errno
+        from unittest import mock
+
+        valid_wav = os.path.join(self.tmpdir, "valid.wav")
+        acoustic_probe.generate_stimulus_wav(
+            valid_wav,
+            sample_rate=48000,
+            duration_s=0.05,
+            waveform="sine",
+            freq_start_hz=19000.0,
+        )
+
+        # FIFO fails fast without blocking
+        fifo_path = os.path.join(self.tmpdir, "input.fifo")
+        os.mkfifo(fifo_path)
+        t0 = time.monotonic()
+        with self.assertRaises(OSError):
+            acoustic_probe.read_wav_pcm16(fifo_path)
+        self.assertLess(time.monotonic() - t0, 1.0)
+
+        # Directory and device node fail fast
+        subdir = os.path.join(self.tmpdir, "not_a_wav_dir")
+        os.mkdir(subdir)
+        with self.assertRaises(OSError) as ctx_dir:
+            acoustic_probe.read_wav_pcm16(subdir)
+        self.assertEqual(ctx_dir.exception.errno, errno.EISDIR)
+
+        if os.path.exists("/dev/null"):
+            with self.assertRaises(OSError):
+                acoustic_probe.read_wav_pcm16("/dev/null")
+
+        # Symlink leaf and symlink parent directory fail with ELOOP
+        sym_wav = os.path.join(self.tmpdir, "sym.wav")
+        os.symlink(valid_wav, sym_wav)
+        with self.assertRaises(OSError) as ctx_sym:
+            acoustic_probe.read_wav_pcm16(sym_wav)
+        self.assertEqual(ctx_sym.exception.errno, errno.ELOOP)
+
+        real_dir = os.path.join(self.tmpdir, "real_wav_dir")
+        os.mkdir(real_dir)
+        nested_wav = os.path.join(real_dir, "nested.wav")
+        acoustic_probe.generate_stimulus_wav(nested_wav, sample_rate=48000, duration_s=0.02)
+        sym_dir = os.path.join(self.tmpdir, "sym_wav_dir")
+        os.symlink(real_dir, sym_dir)
+        with self.assertRaises(OSError) as ctx_pdir:
+            acoustic_probe.read_wav_pcm16(os.path.join(sym_dir, "nested.wav"))
+        self.assertEqual(ctx_pdir.exception.errno, errno.ELOOP)
+
+        # Oversized WAV by max_bytes or max_frames fails BEFORE struct.unpack is called
+        file_size = os.path.getsize(valid_wav)
+        with mock.patch.object(
+            acoustic_probe.struct,
+            "unpack",
+            side_effect=AssertionError("struct.unpack must not be called on oversized WAV"),
+        ):
+            with self.assertRaises(ValueError):
+                acoustic_probe.read_wav_pcm16(valid_wav, max_bytes=file_size - 1)
+            with self.assertRaises(ValueError):
+                acoustic_probe.read_wav_pcm16(valid_wav, max_frames=100)
+
+        # read_and_validate_wav_pcm16 surfaces rejected WAV errors cleanly without mock audio
+        for bad_path in (fifo_path, sym_wav, subdir):
+            pcm, err = acoustic_probe.read_and_validate_wav_pcm16(
+                bad_path, expected_rate=48000, expected_channels=1
+            )
+            self.assertIsNone(pcm)
+            self.assertIsNotNone(err)
+            self.assertIn("invalid wav output", err)
+
+        pcm_over, err_over = acoustic_probe.read_and_validate_wav_pcm16(
+            valid_wav, expected_rate=48000, expected_channels=1, max_frames=100
+        )
+        self.assertIsNone(pcm_over)
+        self.assertIsNotNone(err_over)
+        self.assertIn("invalid wav output", err_over)
+
+    def test_generate_stimulus_wav_refuses_symlinks_and_writes_atomically(self):
+        import errno
+        from unittest import mock
+
+        victim = os.path.join(self.tmpdir, "victim.txt")
+        with open(victim, "wb") as fh:
+            fh.write(b"ORIGINAL-CONTENT")
+
+        valid_link = os.path.join(self.tmpdir, "stim_link.wav")
+        os.symlink(victim, valid_link)
+        broken_target = os.path.join(self.tmpdir, "broken_target.wav")
+        broken_link = os.path.join(self.tmpdir, "broken_stim_link.wav")
+        os.symlink(broken_target, broken_link)
+
+        for link_path in (valid_link, broken_link):
+            with self.assertRaises(OSError) as ctx:
+                acoustic_probe.generate_stimulus_wav(
+                    link_path, sample_rate=48000, duration_s=0.02
+                )
+            self.assertEqual(ctx.exception.errno, errno.ELOOP)
+
+        with open(victim, "rb") as fh:
+            self.assertEqual(fh.read(), b"ORIGINAL-CONTENT")
+        self.assertFalse(os.path.exists(broken_target))
+
+        # Invalid numeric arguments fail before creating any file
+        bad_wav = os.path.join(self.tmpdir, "bad_stim.wav")
+        for kwargs in (
+            {"duration_s": float("nan")},
+            {"amplitude": True},
+            {"sample_rate": False},
+            {"waveform": "square"},
+        ):
+            with self.assertRaises(ValueError):
+                acoustic_probe.generate_stimulus_wav(bad_wav, **kwargs)
+            self.assertFalse(os.path.exists(bad_wav))
+
+        # Atomic replace and temp-file cleanup on error
+        out_dir = os.path.join(self.tmpdir, "atomic_stim")
+        os.mkdir(out_dir)
+        out_wav = os.path.join(out_dir, "stim.wav")
+        real_replace = os.replace
+        replace_calls = []
+
+        def _spy_replace(src, dst):
+            replace_calls.append((src, dst))
+            real_replace(src, dst)
+
+        with mock.patch("os.replace", side_effect=_spy_replace):
+            acoustic_probe.generate_stimulus_wav(out_wav, sample_rate=48000, duration_s=0.02)
+        self.assertEqual(len(replace_calls), 1)
+        self.assertEqual(replace_calls[0][1], os.path.abspath(out_wav))
+        self.assertEqual(
+            [n for n in os.listdir(out_dir) if n.startswith(".tmp_lab_")], []
+        )
+
+        # Cleanup temp files if os.replace fails
+        with mock.patch("os.replace", side_effect=OSError(errno.EIO, "replace failed")):
+            with self.assertRaises(OSError):
+                acoustic_probe.generate_stimulus_wav(
+                    os.path.join(out_dir, "failed.wav"), sample_rate=48000, duration_s=0.02
+                )
+        self.assertFalse(os.path.exists(os.path.join(out_dir, "failed.wav")))
+        self.assertEqual(
+            [n for n in os.listdir(out_dir) if n.startswith(".tmp_lab_")], []
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

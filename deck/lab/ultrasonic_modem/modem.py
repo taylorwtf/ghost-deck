@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import errno
+import io
 import json
 import math
 import os
@@ -35,6 +36,7 @@ try:
         LabInstanceLock,
         RotatingJsonlWriter,
         STANDBY_LOCK_CONTENDED,
+        atomic_write_bytes,
         lab_runtime_path,
     )
     from deck.lab.ultrasonic_modem import (
@@ -72,6 +74,7 @@ except ImportError:  # pragma: no cover - direct script execution inside chroot
         LabInstanceLock,
         RotatingJsonlWriter,
         STANDBY_LOCK_CONTENDED,
+        atomic_write_bytes,
         lab_runtime_path,
     )
     from deck.lab.ultrasonic_modem import (  # type: ignore
@@ -1088,7 +1091,7 @@ def modulate_packet(
 
 
 def write_pcm16_wav(wav_path: str, samples: Sequence[float], sample_rate: int) -> str:
-    """Write normalized float samples [-1.0, 1.0] to a mono 16-bit PCM WAV file."""
+    """Write normalized float samples [-1.0, 1.0] atomically to a mono 16-bit PCM WAV file."""
     ints: List[int] = []
     for idx, s in enumerate(samples):
         if isinstance(s, bool):
@@ -1097,11 +1100,13 @@ def write_pcm16_wav(wav_path: str, samples: Sequence[float], sample_rate: int) -
         if not math.isfinite(val):
             raise ValueError(f"PCM16 sample at index {idx} must be a finite number, got {s!r}")
         ints.append(int(round(max(-1.0, min(1.0, val)) * 32767.0)))
-    with wave.open(wav_path, "wb") as wf:
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
         wf.setnchannels(1)
         wf.setsampwidth(2)
         wf.setframerate(int(sample_rate))
         wf.writeframes(struct.pack("<%dh" % len(ints), *ints))
+    atomic_write_bytes(wav_path, buf.getvalue())
     return wav_path
 
 
@@ -1483,11 +1488,17 @@ def demodulate_wav(
     fec: str = FEC_HAMMING74,
     carriers_hz: Optional[Sequence[float]] = None,
     samples_per_symbol: Optional[int] = None,
+    max_bytes: int = acoustic_probe.DEFAULT_MAX_WAV_BYTES,
+    max_frames: int = acoustic_probe.DEFAULT_MAX_WAV_FRAMES,
 ) -> Dict[str, Any]:
     """Read a 16-bit PCM WAV file and demodulate an ultrasonic FSK packet."""
     if samples_per_symbol is not None:
         _validate_samples_per_symbol(samples_per_symbol)
-    pcm = acoustic_probe.read_wav_pcm16(wav_path)
+    pcm = acoustic_probe.read_wav_pcm16(
+        wav_path,
+        max_bytes=max_bytes,
+        max_frames=max_frames,
+    )
     captured_rate = int(pcm["sample_rate"])
     captured_channels = int(pcm["channels"])
     if pcm["n_frames"] <= 0 or pcm["non_zero_frames"] <= 0:
