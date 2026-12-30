@@ -141,7 +141,8 @@ const toasts = [];
 function toast(msg) { toasts.push(msg); }
 function drawFx2() {}
 function drawSigLab() {}
-function render() {}
+let renderCount = 0;
+function render() { renderCount++; }
 let mockContacts = [];
 function normContacts() { return mockContacts; }
 function computeOpState(liveN, hudHover, alertPulse) {
@@ -422,6 +423,145 @@ console.log(JSON.stringify({
         self.assertEqual(res["afterCleanRefresh"]["note"], "server-v5")
         self.assertEqual(res["afterCleanRefresh"]["err"], "")
         self.assertFalse(res["afterCleanRefresh"]["dirty"])
+
+    def test_fm_meta_304_refreshes_open_drawer_without_calling_render(self):
+        res = _run_node_harness(
+            r"""
+M = { state: {} };
+openDrawer("w:304:01");
+popFetch("/api/contact?key=w%3A304%3A01").resolve(
+  makeResp(true, 200, {
+    key: "w:304:01",
+    facts: { ssid: "AP-304", bssid: "aa:bb:cc:dd:ee:01", chan: 6, mhz: 2437, rssi: -70 },
+    note: "note-v1",
+    watch: false,
+    hist: []
+  })
+);
+await flush();
+
+// Prime meta state via HTTP 200
+fm();
+popFetch("/api/meta").resolve(makeResp(true, 200, { watch: ["w:304:01"], occ: { "w:304:01": 3 }, presence_1h: 2 }));
+popFetch("/api/hists").resolve(makeResp(true, 200, {}));
+await flush();
+popFetch("/api/contact?key=w%3A304%3A01").resolve(
+  makeResp(true, 200, {
+    key: "w:304:01",
+    facts: { ssid: "AP-304", bssid: "aa:bb:cc:dd:ee:01", chan: 6, mhz: 2437, rssi: -70 },
+    note: "note-v1",
+    watch: true,
+    hist: []
+  })
+);
+await flush();
+
+// 1. /api/meta returns HTTP 304 while drawer is open -> must refresh drawer without calling render() or mutating WATCH/OCC/PRES
+renderCount = 0;
+fetchLog.length = 0;
+fm();
+popFetch("/api/meta").resolve(makeResp(false, 304, null));
+popFetch("/api/hists").resolve(makeResp(false, 304, null));
+await flush();
+const refreshReq = popFetch("/api/contact?key=w%3A304%3A01");
+refreshReq.resolve(
+  makeResp(true, 200, {
+    key: "w:304:01",
+    facts: { ssid: "AP-304", bssid: "aa:bb:cc:dd:ee:01", chan: 6, mhz: 2437, rssi: -58 },
+    note: "note-v2",
+    watch: true,
+    hist: []
+  })
+);
+await flush();
+const afterMeta304Open = {
+  renderCount: renderCount,
+  refreshUrl: refreshReq.url,
+  note: els.dwN.value,
+  html: els.dwB.innerHTML,
+  watchHasKey: !!WATCH["w:304:01"],
+  occVal: OCC["w:304:01"],
+  pres: PRES
+};
+
+// 2. Dirty unsaved note is preserved across /api/meta 304 refresh
+els.dwN.value = "unsaved-304-draft";
+els.dwN.dispatch("input");
+renderCount = 0;
+fetchLog.length = 0;
+fm();
+popFetch("/api/meta").resolve(makeResp(false, 304, null));
+popFetch("/api/hists").resolve(makeResp(false, 304, null));
+await flush();
+popFetch("/api/contact?key=w%3A304%3A01").resolve(
+  makeResp(true, 200, {
+    key: "w:304:01",
+    facts: { ssid: "AP-304", bssid: "aa:bb:cc:dd:ee:01", chan: 6, mhz: 2437, rssi: -52 },
+    note: "note-v3",
+    watch: true,
+    hist: []
+  })
+);
+await flush();
+const afterDirtyMeta304 = {
+  renderCount: renderCount,
+  note: els.dwN.value,
+  dirty: DW_NOTE_DIRTY,
+  html: els.dwB.innerHTML
+};
+
+// 3. When DRAW_PENDING is true (manual switch in flight), /api/meta 304 skips drawer refresh
+openDrawer("w:304:02");
+const pendingSwitch = popFetch("/api/contact?key=w%3A304%3A02");
+renderCount = 0;
+fetchLog.length = 0;
+fm();
+popFetch("/api/meta").resolve(makeResp(false, 304, null));
+popFetch("/api/hists").resolve(makeResp(false, 304, null));
+await flush();
+const pendingContactFetches = fetchLog.filter(function(x) { return x.url.indexOf("/api/contact") === 0; }).length;
+const pendingRenderCount = renderCount;
+pendingSwitch.resolve(makeResp(false, 500, { err: "cancelled" }));
+await flush();
+
+// 4. When drawer is hidden, /api/meta 304 skips drawer refresh
+els.drawer.style.display = "none";
+renderCount = 0;
+fetchLog.length = 0;
+fm();
+popFetch("/api/meta").resolve(makeResp(false, 304, null));
+popFetch("/api/hists").resolve(makeResp(false, 304, null));
+await flush();
+const hiddenContactFetches = fetchLog.filter(function(x) { return x.url.indexOf("/api/contact") === 0; }).length;
+const hiddenRenderCount = renderCount;
+
+console.log(JSON.stringify({
+  afterMeta304Open: afterMeta304Open,
+  afterDirtyMeta304: afterDirtyMeta304,
+  pendingContactFetches: pendingContactFetches,
+  pendingRenderCount: pendingRenderCount,
+  hiddenContactFetches: hiddenContactFetches,
+  hiddenRenderCount: hiddenRenderCount
+}));
+"""
+        )
+        self.assertEqual(res["afterMeta304Open"]["renderCount"], 0)
+        self.assertEqual(res["afterMeta304Open"]["refreshUrl"], "/api/contact?key=w%3A304%3A01")
+        self.assertEqual(res["afterMeta304Open"]["note"], "note-v2")
+        self.assertIn("-58 dBm", res["afterMeta304Open"]["html"])
+        self.assertTrue(res["afterMeta304Open"]["watchHasKey"])
+        self.assertEqual(res["afterMeta304Open"]["occVal"], 3)
+        self.assertEqual(res["afterMeta304Open"]["pres"], 2)
+
+        self.assertEqual(res["afterDirtyMeta304"]["renderCount"], 0)
+        self.assertEqual(res["afterDirtyMeta304"]["note"], "unsaved-304-draft")
+        self.assertTrue(res["afterDirtyMeta304"]["dirty"])
+        self.assertIn("-52 dBm", res["afterDirtyMeta304"]["html"])
+
+        self.assertEqual(res["pendingContactFetches"], 0)
+        self.assertEqual(res["pendingRenderCount"], 0)
+        self.assertEqual(res["hiddenContactFetches"], 0)
+        self.assertEqual(res["hiddenRenderCount"], 0)
 
     def test_watch_toggle_handles_auth_http_and_network_errors_without_focus_or_fm(self):
         res = _run_node_harness(

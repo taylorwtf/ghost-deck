@@ -76,6 +76,7 @@ class TestRfWatchdog(unittest.TestCase):
             "STATE": rf_watchdog.STATE,
             "BASE": rf_watchdog.BASE,
             "OUT": rf_watchdog.OUT,
+            "ALERTS_JSONL": rf_watchdog.ALERTS_JSONL,
             "WD_RESET": rf_watchdog.WD_RESET,
             "LTE_STATE": rf_watchdog.LTE_STATE,
             "MIB_OBS": rf_watchdog.MIB_OBS,
@@ -89,6 +90,7 @@ class TestRfWatchdog(unittest.TestCase):
         rf_watchdog.STATE = self.state_path
         rf_watchdog.BASE = self.base_path
         rf_watchdog.OUT = self.out_path
+        rf_watchdog.ALERTS_JSONL = os.path.join(self.tmpdir, "alerts.jsonl")
         rf_watchdog.WD_RESET = self.wd_reset_path
         rf_watchdog.LTE_STATE = self.lte_state_path
         rf_watchdog.MIB_OBS = self.mib_obs_path
@@ -113,6 +115,26 @@ class TestRfWatchdog(unittest.TestCase):
         )
         conn.commit()
         conn.close()
+
+    def test_run_cycle_appends_alerts_jsonl_with_fleet_fields(self):
+        alerts_path = os.path.join(self.tmpdir, "alerts.jsonl")
+        self._insert_wifi([
+            ("aa:bb:cc:dd:ee:01", "LedgerNet", 1, 2412, -50, "WPA2", "Vendor", 1.0, 1.0),
+        ])
+        with mock.patch.object(rf_watchdog, "ALERTS_JSONL", alerts_path, create=True):
+            base, alerts, wrote = rf_watchdog.run_cycle({"bssids": {}, "ssid_bss": {}}, [], dirty=False)
+            self.assertTrue(wrote)
+            with open(alerts_path, "r", encoding="utf-8") as f:
+                records = [json.loads(line) for line in f if line.strip()]
+            self.assertEqual(len(records), 1)
+            record = records[0]
+            self.assertEqual(record["source"], "rf_watchdog")
+            self.assertEqual(record["rule"], "NEW_BSSID")
+            self.assertEqual(record["level"], "INFO")
+            self.assertIn("LedgerNet", record["text"])
+            base, alerts, wrote = rf_watchdog.run_cycle(base, alerts, dirty=False)
+            with open(alerts_path, "r", encoding="utf-8") as f:
+                self.assertEqual(len([line for line in f if line.strip()]), 1)
 
     def test_legacy_list_migration_on_load_and_compacts_disk(self):
         legacy = {
@@ -1440,11 +1462,13 @@ class TestRfWatchdogHaPush(unittest.TestCase):
             "STATE": rf_watchdog.STATE,
             "BASE": rf_watchdog.BASE,
             "OUT": rf_watchdog.OUT,
+            "ALERTS_JSONL": rf_watchdog.ALERTS_JSONL,
             "WD_RESET": rf_watchdog.WD_RESET,
             "LTE_STATE": rf_watchdog.LTE_STATE,
             "MIB_OBS": rf_watchdog.MIB_OBS,
             "PAGING_OBS": rf_watchdog.PAGING_OBS,
             "HA_URL": rf_watchdog.HA_URL,
+            "HA_OK": rf_watchdog.HA_OK,
             "HA_TOKEN_FILE": rf_watchdog.HA_TOKEN_FILE,
             "HA_TIMEOUT": rf_watchdog.HA_TIMEOUT,
             "HA_QUEUE_MAX": rf_watchdog.HA_QUEUE_MAX,
@@ -1458,11 +1482,13 @@ class TestRfWatchdogHaPush(unittest.TestCase):
         rf_watchdog.STATE = self.state_path
         rf_watchdog.BASE = self.base_path
         rf_watchdog.OUT = self.out_path
+        rf_watchdog.ALERTS_JSONL = os.path.join(self.tmpdir, "alerts.jsonl")
         rf_watchdog.WD_RESET = self.wd_reset_path
         rf_watchdog.LTE_STATE = self.lte_state_path
         rf_watchdog.MIB_OBS = self.mib_obs_path
         rf_watchdog.PAGING_OBS = self.paging_obs_path
         rf_watchdog.HA_TOKEN_FILE = self.token_path
+        rf_watchdog.HA_OK = os.path.join(self.tmpdir, "ha_ok")
         rf_watchdog._hb = 0
         rf_watchdog.ALERT_T.clear()
 
@@ -1483,6 +1509,17 @@ class TestRfWatchdogHaPush(unittest.TestCase):
         )
         conn.commit()
         conn.close()
+
+    def test_ha_deliver_touches_ha_ok_on_success(self):
+        ha_ok = os.path.join(self.tmpdir, "ha_ok")
+        resp = mock.MagicMock()
+        resp.__enter__.return_value = resp
+        resp.read.return_value = b"{}"
+        resp.status = 200
+        with mock.patch.object(rf_watchdog, "HA_OK", ha_ok, create=True), \
+             mock.patch("rf_watchdog.urllib.request.urlopen", return_value=resp):
+            rf_watchdog._ha_deliver("sensor.rfdeck_link", "LIVE", {})
+        self.assertTrue(os.path.exists(ha_ok))
 
     def test_default_ha_url_env_override_and_trailing_slash_stripping(self):
         self.assertEqual(self._orig_attrs["HA_URL"], "http://192.168.137.1:8123")
@@ -1709,6 +1746,7 @@ class TestRfWatchdogSchemaParity(unittest.TestCase):
             "STATE": rf_watchdog.STATE,
             "BASE": rf_watchdog.BASE,
             "OUT": rf_watchdog.OUT,
+            "ALERTS_JSONL": rf_watchdog.ALERTS_JSONL,
             "WD_RESET": rf_watchdog.WD_RESET,
             "LTE_STATE": rf_watchdog.LTE_STATE,
             "MIB_OBS": rf_watchdog.MIB_OBS,
@@ -1722,6 +1760,7 @@ class TestRfWatchdogSchemaParity(unittest.TestCase):
         rf_watchdog.STATE = self.state_path
         rf_watchdog.BASE = self.base_path
         rf_watchdog.OUT = self.out_path
+        rf_watchdog.ALERTS_JSONL = os.path.join(self.tmpdir, "alerts.jsonl")
         rf_watchdog.WD_RESET = self.wd_reset_path
         rf_watchdog.LTE_STATE = self.lte_state_path
         rf_watchdog.MIB_OBS = self.mib_obs_path
@@ -1831,6 +1870,7 @@ class TestRfWatchdogMultiNode(unittest.TestCase):
             "STATE": rf_watchdog.STATE,
             "BASE": rf_watchdog.BASE,
             "OUT": rf_watchdog.OUT,
+            "ALERTS_JSONL": rf_watchdog.ALERTS_JSONL,
             "WD_RESET": rf_watchdog.WD_RESET,
             "LTE_STATE": rf_watchdog.LTE_STATE,
             "MIB_OBS": rf_watchdog.MIB_OBS,
@@ -1844,6 +1884,7 @@ class TestRfWatchdogMultiNode(unittest.TestCase):
         rf_watchdog.STATE = self.state_path
         rf_watchdog.BASE = self.base_path
         rf_watchdog.OUT = self.out_path
+        rf_watchdog.ALERTS_JSONL = os.path.join(self.tmpdir, "alerts.jsonl")
         rf_watchdog.WD_RESET = self.wd_reset_path
         rf_watchdog.LTE_STATE = self.lte_state_path
         rf_watchdog.MIB_OBS = self.mib_obs_path

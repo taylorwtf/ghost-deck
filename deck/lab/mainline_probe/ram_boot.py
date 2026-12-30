@@ -28,6 +28,9 @@ from . import (
     FAIL_FASTBOOT_ERROR,
     FAIL_FORBIDDEN_COMMAND,
     FAIL_UNSAFE_IMAGE_PATH,
+    FILE_READ_MISSING,
+    FILE_READ_OK,
+    FILE_READ_UNSAFE_PATH,
     STANDBY_CHECKSUM_MISSING,
     STANDBY_FASTBOOT_MISSING,
     STANDBY_IMAGE_MISSING,
@@ -35,6 +38,9 @@ from . import (
     STATUS_FAIL,
     STATUS_OK,
     STATUS_STANDBY,
+    UnsafeFilePathError,
+    open_regular_file_stream,
+    read_regular_file_text_with_status,
 )
 
 # Strictly allowed read-only or volatile-RAM fastboot subcommands.
@@ -75,6 +81,7 @@ PROTECTED_PARTITIONS = frozenset(
 
 _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _HASH_CHUNK_BYTES = 65536
+DEFAULT_MAX_IMAGE_BYTES = 128 * 1024 * 1024  # 128 MiB ceiling for boot images
 
 
 class ForbiddenFastbootCommandError(ValueError):
@@ -154,22 +161,42 @@ def validate_fastboot_argv(argv: Sequence[str]) -> Tuple[bool, str]:
     return False, f"Unhandled fastboot subcommand: {subcmd!r}"
 
 
-def compute_sha256_file(path: Union[str, Path]) -> str:
+def _hash_stream(
+    fh: Any,
+    *,
+    max_bytes: Optional[int],
+    path_str: str,
+) -> str:
+    """Stream-hash a binary file object in 64 KiB chunks while enforcing ``max_bytes``."""
+    digest = hashlib.sha256()
+    total_read = 0
+    while True:
+        if max_bytes is not None:
+            remaining = max_bytes - total_read
+            to_read = min(_HASH_CHUNK_BYTES, remaining + 1)
+        else:
+            to_read = _HASH_CHUNK_BYTES
+        chunk = fh.read(to_read)
+        if not chunk:
+            break
+        total_read += len(chunk)
+        if max_bytes is not None and total_read > max_bytes:
+            raise ValueError(
+                f"Image exceeds maximum allowed size ({max_bytes} bytes): {path_str}"
+            )
+        digest.update(chunk)
+    return digest.hexdigest().lower()
+
+
+def compute_sha256_file(
+    path: Union[str, Path],
+    *,
+    max_bytes: int = DEFAULT_MAX_IMAGE_BYTES,
+) -> str:
     """Compute lowercase SHA-256 hex digest of a regular, non-symlink file."""
     target = Path(path)
-    if target.is_symlink():
-        raise ValueError(f"Refusing to hash symlink: {target}")
-    if not target.is_file():
-        raise FileNotFoundError(f"Image file not found or not a regular file: {target}")
-
-    digest = hashlib.sha256()
-    with open(target, "rb") as fh:
-        while True:
-            chunk = fh.read(_HASH_CHUNK_BYTES)
-            if not chunk:
-                break
-            digest.update(chunk)
-    return digest.hexdigest().lower()
+    with open_regular_file_stream(target, max_bytes=max_bytes) as (fh, _st):
+        return _hash_stream(fh, max_bytes=max_bytes, path_str=str(target))
 
 
 def load_expected_sha256_from_manifest(
@@ -178,14 +205,21 @@ def load_expected_sha256_from_manifest(
 ) -> Optional[str]:
     """Look up a 64-hex SHA-256 digest for ``image_name`` in a local ``.sha256`` file."""
     mpath = Path(manifest_path)
-    if mpath.is_symlink():
-        raise UnsafeManifestPathError(f"Refusing symlinked SHA-256 manifest: {mpath}")
-    if not mpath.is_file():
+    read_res = read_regular_file_text_with_status(mpath)
+    if read_res.status == FILE_READ_MISSING:
         return None
+    if read_res.status == FILE_READ_UNSAFE_PATH:
+        raise UnsafeManifestPathError(
+            f"Unsafe SHA-256 manifest path: {read_res.reason}"
+        )
+    if read_res.status != FILE_READ_OK or read_res.text is None:
+        raise ValueError(
+            f"Unable to read SHA-256 manifest {mpath}: {read_res.reason}"
+        )
 
     target_base = os.path.basename(image_name)
     matches: List[str] = []
-    for raw_line in mpath.read_text(encoding="utf-8").splitlines():
+    for raw_line in read_res.text.splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#"):
             continue
@@ -217,20 +251,80 @@ def verify_image_sha256(
     *,
     expected_sha256: Optional[str] = None,
     manifest_path: Optional[Union[str, Path]] = None,
+    max_image_bytes: int = DEFAULT_MAX_IMAGE_BYTES,
 ) -> Dict[str, Any]:
     """Verify a local boot image against an expected SHA-256 digest offline."""
     target = Path(image_path)
-    if target.is_symlink():
-        return {
-            "status": STATUS_FAIL,
-            "reason": FAIL_UNSAFE_IMAGE_PATH,
-            "verified": False,
-            "image_path": str(target),
-            "expected_sha256": None,
-            "actual_sha256": None,
-            "detail": "Refusing symlinked image path",
-        }
-    if not target.is_file():
+    try:
+        with open_regular_file_stream(target, max_bytes=max_image_bytes) as (fh, st):
+            resolved_expected: Optional[str] = None
+            if expected_sha256 is not None and expected_sha256.strip():
+                candidate = expected_sha256.strip()
+                if not _SHA256_RE.match(candidate):
+                    return {
+                        "status": STATUS_FAIL,
+                        "reason": FAIL_CHECKSUM_MISMATCH,
+                        "verified": False,
+                        "image_path": str(target),
+                        "expected_sha256": candidate,
+                        "actual_sha256": None,
+                        "detail": "Expected SHA-256 must be exactly 64 hexadecimal characters",
+                    }
+                resolved_expected = candidate.lower()
+            elif manifest_path is not None:
+                try:
+                    resolved_expected = load_expected_sha256_from_manifest(
+                        manifest_path, target.name
+                    )
+                except UnsafeManifestPathError as exc:
+                    return {
+                        "status": STATUS_FAIL,
+                        "reason": FAIL_UNSAFE_IMAGE_PATH,
+                        "verified": False,
+                        "image_path": str(target),
+                        "expected_sha256": None,
+                        "actual_sha256": None,
+                        "detail": str(exc),
+                    }
+                except (OSError, UnicodeDecodeError, ValueError) as exc:
+                    return {
+                        "status": STATUS_FAIL,
+                        "reason": FAIL_CHECKSUM_MISMATCH,
+                        "verified": False,
+                        "image_path": str(target),
+                        "expected_sha256": None,
+                        "actual_sha256": None,
+                        "detail": f"Unable to load SHA-256 manifest {manifest_path}: {exc}",
+                    }
+
+            if resolved_expected is None:
+                return {
+                    "status": STATUS_STANDBY,
+                    "reason": STANDBY_CHECKSUM_MISSING,
+                    "verified": False,
+                    "image_path": str(target),
+                    "expected_sha256": None,
+                    "actual_sha256": None,
+                    "detail": (
+                        "Offline SHA-256 verification required before fastboot boot; "
+                        "provide --expected-sha256 or a local --sha256-manifest."
+                    ),
+                }
+
+            try:
+                actual = _hash_stream(fh, max_bytes=max_image_bytes, path_str=str(target))
+            except (OSError, ValueError) as exc:
+                return {
+                    "status": STATUS_FAIL,
+                    "reason": FAIL_UNSAFE_IMAGE_PATH,
+                    "verified": False,
+                    "image_path": str(target),
+                    "expected_sha256": resolved_expected,
+                    "actual_sha256": None,
+                    "detail": f"Unable to read local image {target}: {exc}",
+                }
+            size_bytes = st.st_size
+    except FileNotFoundError:
         return {
             "status": STATUS_STANDBY,
             "reason": STANDBY_IMAGE_MISSING,
@@ -240,69 +334,13 @@ def verify_image_sha256(
             "actual_sha256": None,
             "detail": f"Local prebuilt image not found: {target}",
         }
-
-    resolved_expected: Optional[str] = None
-    if expected_sha256 is not None and expected_sha256.strip():
-        candidate = expected_sha256.strip()
-        if not _SHA256_RE.match(candidate):
-            return {
-                "status": STATUS_FAIL,
-                "reason": FAIL_CHECKSUM_MISMATCH,
-                "verified": False,
-                "image_path": str(target),
-                "expected_sha256": candidate,
-                "actual_sha256": None,
-                "detail": "Expected SHA-256 must be exactly 64 hexadecimal characters",
-            }
-        resolved_expected = candidate.lower()
-    elif manifest_path is not None:
-        try:
-            resolved_expected = load_expected_sha256_from_manifest(manifest_path, target.name)
-        except UnsafeManifestPathError as exc:
-            return {
-                "status": STATUS_FAIL,
-                "reason": FAIL_UNSAFE_IMAGE_PATH,
-                "verified": False,
-                "image_path": str(target),
-                "expected_sha256": None,
-                "actual_sha256": None,
-                "detail": str(exc),
-            }
-        except (OSError, UnicodeDecodeError, ValueError) as exc:
-            return {
-                "status": STATUS_FAIL,
-                "reason": FAIL_CHECKSUM_MISMATCH,
-                "verified": False,
-                "image_path": str(target),
-                "expected_sha256": None,
-                "actual_sha256": None,
-                "detail": f"Unable to load SHA-256 manifest {manifest_path}: {exc}",
-            }
-
-    if resolved_expected is None:
-        return {
-            "status": STATUS_STANDBY,
-            "reason": STANDBY_CHECKSUM_MISSING,
-            "verified": False,
-            "image_path": str(target),
-            "expected_sha256": None,
-            "actual_sha256": None,
-            "detail": (
-                "Offline SHA-256 verification required before fastboot boot; "
-                "provide --expected-sha256 or a local --sha256-manifest."
-            ),
-        }
-
-    try:
-        actual = compute_sha256_file(target)
-        size_bytes = target.stat().st_size
-    except (OSError, ValueError) as exc:
+    except (UnsafeFilePathError, OSError, ValueError) as exc:
         return {
             "status": STATUS_FAIL,
             "reason": FAIL_UNSAFE_IMAGE_PATH,
             "verified": False,
             "image_path": str(target),
-            "expected_sha256": resolved_expected,
+            "expected_sha256": None,
             "actual_sha256": None,
             "detail": f"Unable to read local image {target}: {exc}",
         }

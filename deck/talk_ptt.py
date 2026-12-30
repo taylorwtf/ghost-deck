@@ -26,6 +26,7 @@ TALK_LOG_MAX_BYTES = int(os.environ.get("TALK_LOG_MAX_BYTES", str(5 * 1024 * 102
 TALK_LOG_BACKUPS = int(os.environ.get("TALK_LOG_BACKUPS", "1"))
 ALERTS_LOG_MAX_BYTES = int(os.environ.get("ALERTS_LOG_MAX_BYTES", str(5 * 1024 * 1024)))
 ALERTS_LOG_BACKUPS = int(os.environ.get("ALERTS_LOG_BACKUPS", "1"))
+ALERTS_LOCK_TIMEOUT = float(os.environ.get("ALERTS_LOCK_TIMEOUT", "2.0"))
 TALK_MAX_BYTES = int(os.environ.get("TALK_MAX_BYTES", str(50 * 1024 * 1024)))
 TALK_MAX_FILES = int(os.environ.get("TALK_MAX_FILES", "200"))
 GAP = 1.5          # seconds of silence that count as release (fp source)
@@ -154,11 +155,16 @@ def append_talk_jsonl(rec, path=None, max_bytes=None, backup_count=None):
 
 
 def append_alerts_jsonl(rec, path=None, max_bytes=None, backup_count=None):
+    rec = dict(rec)
+    rec.setdefault("level", "INFO")
+    rec.setdefault("text", rec.get("detail", rec.get("data", "")))
     writer = RotatingJsonlWriter(
         path or ALERTS,
         max_bytes=ALERTS_LOG_MAX_BYTES if max_bytes is None else max_bytes,
         backup_count=ALERTS_LOG_BACKUPS if backup_count is None else backup_count,
         keep_open=False,
+        file_lock=True,
+        lock_timeout=ALERTS_LOCK_TIMEOUT,
     )
     writer.write_record(rec)
 

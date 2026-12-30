@@ -7380,7 +7380,7 @@ class H(BaseHTTPRequestHandler):
                 occ = {}
                 for b, nn in c.execute(
                     "SELECT CASE WHEN CAST(mhz AS INTEGER) > 4900 THEN '5G' "
-                    "WHEN CAST(mhz AS INTEGER) > 2480 THEN 'SUB5' ELSE '2.4G' END, "
+                    "WHEN CAST(mhz AS INTEGER) > 2485 THEN 'SUB5' ELSE '2.4G' END, "
                     "COUNT(DISTINCT LOWER(bssid)) FROM wifi "
                     "WHERE mhz IS NOT NULL AND CAST(mhz AS INTEGER) > 0 GROUP BY 1"
                 ):
