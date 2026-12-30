@@ -6383,14 +6383,15 @@ function syncSceneDom(sc){if(!isValidScene(sc))sc=SCENE;
  if(document.body&&document.body.classList)document.body.classList.toggle("sleep",sc==="sleep");}
 function hydrateSavedScene(){if(_sceneHydrated)return;
  _sceneHydrated=true;
- var saved=localStorage.getItem("deck_scene");
+ var saved=null;
+ try{saved=localStorage.getItem("deck_scene");}catch(e){saved=null;}
  SCENE=isValidScene(saved)?saved:"patrol";
- if(saved!==null&&!isValidScene(saved))localStorage.setItem("deck_scene",SCENE);
+ if(saved!==null&&!isValidScene(saved)){try{localStorage.setItem("deck_scene",SCENE);}catch(e){}}
  syncSceneDom(SCENE);
  if(SCENE==="sleep"&&SND&&$("sndBtn"))$("sndBtn").click();}
 hydrateSavedScene();
 function applyScene(sc){if(!isValidScene(sc))return;
- SCENE=sc;localStorage.setItem("deck_scene",sc);
+ SCENE=sc;try{localStorage.setItem("deck_scene",sc);}catch(e){}
  syncSceneDom(sc);
  if(sc==="patrol"){setView("hud");if(!SND)$("sndBtn").click();}
  if(sc==="hunt"){setView("graph");if(!SND)$("sndBtn").click();}

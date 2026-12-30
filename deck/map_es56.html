@@ -283,8 +283,9 @@ if (typeof Blob !== "undefined" && !Blob.prototype.text) {
     };
   }
 
+  window.__AMAP_DEFAULT_ORIGIN = location.origin + "/ham";
   try { localStorage.removeItem("amap_token"); } catch (e) {}
-  localStorage.setItem("amap_origin", location.origin + "/ham");
+  try { localStorage.setItem("amap_origin", window.__AMAP_DEFAULT_ORIGIN); } catch (e) {}
   var MAP_LOAD_TIMEOUT_MS = 10000;
   var MAP_RETRY_BASE_MS = 2000;
   var MAP_RETRY_MAX_MS = 30000;
