@@ -2110,6 +2110,140 @@ class TestExpandedRuntimeAndGates(unittest.TestCase):
         self.assertTrue(report["graduation_ready"])
         self.assertEqual(report["gates"][-1]["status"], "READY")
 
+    def test_load_json_with_status_and_soak_gate_distinguish_missing_and_invalid_reports(
+        self,
+    ) -> None:
+        self.assertIn("load_json_with_status", runtime.__all__)
+        self.assertIn("JsonLoadResult", runtime.__all__)
+        self.assertIn("JSON_LOAD_OK", runtime.__all__)
+        self.assertIn("JSON_LOAD_MISSING", runtime.__all__)
+        self.assertIn("JSON_LOAD_ERROR", runtime.__all__)
+
+        base = Path(self.tmpdir) / "soak_faults"
+        base.mkdir()
+
+        # 1. Missing report -> PENDING with existing reason format
+        missing_dir = base / "missing"
+        missing_dir.mkdir()
+        missing_path = missing_dir / "latest_soak.json"
+        missing_load = runtime.load_json_with_status(missing_path)
+        self.assertEqual(missing_load.status, runtime.JSON_LOAD_MISSING)
+        self.assertIsNone(missing_load.data)
+        pending = lab_gates.evaluate_soak_gate(
+            missing_dir, gate_number=3, gate_name="soak_missing"
+        )
+        self.assertEqual(pending["status"], "PENDING")
+        self.assertEqual(pending["reason"], f"no soak report found at {missing_path}")
+
+        # 2. Truncated / corrupt JSON -> FAIL
+        corrupt_dir = base / "corrupt"
+        corrupt_dir.mkdir()
+        (corrupt_dir / "latest_soak.json").write_text('{"status": "PASS"', encoding="utf-8")
+        corrupt_res = lab_gates.evaluate_soak_gate(
+            corrupt_dir, gate_number=3, gate_name="soak_corrupt"
+        )
+        self.assertEqual(corrupt_res["status"], "FAIL")
+        self.assertIn("invalid JSON", corrupt_res["reason"])
+
+        # 3. Empty JSON object {} -> valid dict, fails field validation (NOT PENDING)
+        empty_dir = base / "empty_obj"
+        empty_dir.mkdir()
+        (empty_dir / "latest_soak.json").write_text("{}\n", encoding="utf-8")
+        empty_load = runtime.load_json_with_status(empty_dir / "latest_soak.json")
+        self.assertEqual(empty_load.status, runtime.JSON_LOAD_OK)
+        self.assertEqual(empty_load.data, {})
+        empty_res = lab_gates.evaluate_soak_gate(
+            empty_dir, gate_number=3, gate_name="soak_empty"
+        )
+        self.assertEqual(empty_res["status"], "FAIL")
+        self.assertIn("soak status=None", empty_res["reason"])
+
+        # 4. Non-dict JSON (array) -> FAIL
+        array_dir = base / "array"
+        array_dir.mkdir()
+        (array_dir / "latest_soak.json").write_text("[1, 2, 3]\n", encoding="utf-8")
+        array_res = lab_gates.evaluate_soak_gate(
+            array_dir, gate_number=3, gate_name="soak_array"
+        )
+        self.assertEqual(array_res["status"], "FAIL")
+        self.assertIn("expected JSON object", array_res["reason"])
+
+        # 5. Leaf symlink (both valid target and broken symlink) -> FAIL
+        valid_target = base / "valid_target.json"
+        runtime.write_json_atomic(
+            valid_target,
+            {
+                "status": "PASS",
+                "duration_nominal_sec": 1200.0,
+                "peak_total_rss_mb": 150.0,
+                "new_oom_events": [],
+            },
+        )
+        sym_dir = base / "symlink_valid"
+        sym_dir.mkdir()
+        os.symlink(valid_target, sym_dir / "latest_soak.json")
+        sym_res = lab_gates.evaluate_soak_gate(
+            sym_dir, gate_number=3, gate_name="soak_symlink"
+        )
+        self.assertEqual(sym_res["status"], "FAIL")
+        self.assertIn("symlink", sym_res["reason"].lower())
+
+        broken_sym_dir = base / "symlink_broken"
+        broken_sym_dir.mkdir()
+        os.symlink(base / "does_not_exist.json", broken_sym_dir / "latest_soak.json")
+        broken_sym_res = lab_gates.evaluate_soak_gate(
+            broken_sym_dir, gate_number=3, gate_name="soak_broken_symlink"
+        )
+        self.assertEqual(broken_sym_res["status"], "FAIL")
+        self.assertIn("symlink", broken_sym_res["reason"].lower())
+
+        # 6. Directory path (non-regular file) -> FAIL
+        dir_case = base / "dir_case"
+        dir_case.mkdir()
+        (dir_case / "latest_soak.json").mkdir()
+        dir_res = lab_gates.evaluate_soak_gate(
+            dir_case, gate_number=3, gate_name="soak_dir"
+        )
+        self.assertEqual(dir_res["status"], "FAIL")
+        self.assertIn("not a regular file", dir_res["reason"])
+
+        # 7. Oversized file above DEFAULT_MAX_JSON_READ_BYTES -> FAIL
+        oversized_dir = base / "oversized"
+        oversized_dir.mkdir()
+        oversized_path = oversized_dir / "latest_soak.json"
+        padding = "a" * (runtime.DEFAULT_MAX_JSON_READ_BYTES + 16)
+        oversized_path.write_text(f'{{"pad": "{padding}"}}\n', encoding="utf-8")
+        oversized_res = lab_gates.evaluate_soak_gate(
+            oversized_dir, gate_number=3, gate_name="soak_oversized"
+        )
+        self.assertEqual(oversized_res["status"], "FAIL")
+        self.assertIn("byte limit", oversized_res["reason"])
+
+        # 8. ENOTDIR (non-directory parent) -> FAIL
+        not_a_dir = base / "not_a_dir"
+        not_a_dir.write_text("file\n", encoding="utf-8")
+        enotdir_res = lab_gates.evaluate_soak_gate(
+            not_a_dir, gate_number=3, gate_name="soak_enotdir"
+        )
+        self.assertEqual(enotdir_res["status"], "FAIL")
+        self.assertIn("cannot stat", enotdir_res["reason"])
+
+        # 9. EACCES permission error -> FAIL (skip if running as root)
+        if hasattr(os, "geteuid") and os.geteuid() != 0:
+            eacces_dir = base / "eacces"
+            eacces_dir.mkdir()
+            eacces_path = eacces_dir / "latest_soak.json"
+            eacces_path.write_text('{"status": "PASS"}\n', encoding="utf-8")
+            os.chmod(eacces_path, 0o000)
+            try:
+                eacces_res = lab_gates.evaluate_soak_gate(
+                    eacces_dir, gate_number=3, gate_name="soak_eacces"
+                )
+                self.assertEqual(eacces_res["status"], "FAIL")
+                self.assertIn("cannot open", eacces_res["reason"])
+            finally:
+                os.chmod(eacces_path, 0o600)
+
     def test_shared_soak_gate_opt_in_rss_and_restart_guardrails(self) -> None:
         out_dir = Path(self.tmpdir) / "soak_strict"
         out_dir.mkdir()

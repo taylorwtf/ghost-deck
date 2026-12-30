@@ -18,6 +18,7 @@ import ctypes
 import errno
 import fcntl
 import os
+import stat
 import struct
 import time
 from pathlib import Path
@@ -45,6 +46,9 @@ ADJ_OFFSET_SS_READ = 0xA001
 RTC_RD_TIME = 0x80247009
 RTC_TIME_STRUCT_FMT = "<9i"
 RTC_TIME_STRUCT_SIZE = struct.calcsize(RTC_TIME_STRUCT_FMT)
+
+# Upper bound for /proc/self/status reads (procfs files report st_size == 0)
+MAX_PROC_STATUS_BYTES = 65536
 
 
 class Timeval(ctypes.Structure):
@@ -141,26 +145,61 @@ def parse_proc_status_capabilities(text: str) -> Dict[str, Any]:
     }
 
 
+def _proc_cap_error(code: int) -> Dict[str, Any]:
+    return {
+        "ok": False,
+        "errno": code,
+        "errno_name": errno_name(code),
+        "cap_eff_hex": None,
+        "cap_prm_hex": None,
+        "cap_bnd_hex": None,
+        "cap_sys_time": False,
+        "cap_net_bind_service": False,
+        "seccomp_mode": None,
+        "euid": os.geteuid() if hasattr(os, "geteuid") else None,
+    }
+
+
 def probe_proc_capabilities(
     proc_status_path: Union[str, Path] = "/proc/self/status",
 ) -> Dict[str, Any]:
     """Read and parse capability bitmasks from ``/proc/self/status``."""
+    path_str = os.fspath(proc_status_path)
+    open_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+    )
+    fd: Optional[int] = None
     try:
-        text = Path(proc_status_path).read_text(encoding="utf-8", errors="replace")
+        fd = os.open(path_str, open_flags)
+        fd_st = os.fstat(fd)
+        if not stat.S_ISREG(fd_st.st_mode):
+            return _proc_cap_error(errno.EINVAL)
+        if fd_st.st_size > MAX_PROC_STATUS_BYTES:
+            return _proc_cap_error(errno.EFBIG)
+
+        chunks = []
+        total = 0
+        while True:
+            remaining = MAX_PROC_STATUS_BYTES - total
+            chunk = os.read(fd, min(4096, remaining + 1))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > MAX_PROC_STATUS_BYTES:
+                return _proc_cap_error(errno.EFBIG)
+            chunks.append(chunk)
+        text = b"".join(chunks).decode("utf-8", errors="replace")
     except OSError as exc:
         code = exc.errno or errno.EIO
-        return {
-            "ok": False,
-            "errno": code,
-            "errno_name": errno_name(code),
-            "cap_eff_hex": None,
-            "cap_prm_hex": None,
-            "cap_bnd_hex": None,
-            "cap_sys_time": False,
-            "cap_net_bind_service": False,
-            "seccomp_mode": None,
-            "euid": os.geteuid() if hasattr(os, "geteuid") else None,
-        }
+        return _proc_cap_error(code)
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
     return parse_proc_status_capabilities(text)
 
 
@@ -288,8 +327,17 @@ def read_rtc_time(
     """Read current UTC time from ``/dev/rtc0`` via ``RTC_RD_TIME`` ioctl."""
     path_str = str(rtc_path)
     fd: Optional[int] = None
+    open_flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
     try:
-        fd = os.open(path_str, os.O_RDONLY)
+        fd = os.open(path_str, open_flags)
+        if not stat.S_ISCHR(os.fstat(fd).st_mode):
+            return {
+                "ok": False,
+                "errno": errno.ENOTTY,
+                "errno_name": "ENOTTY",
+                "rtc_epoch": None,
+                "rtc_utc": None,
+            }
         buf = bytearray(RTC_TIME_STRUCT_SIZE)
         ioctl_fn(fd, RTC_RD_TIME, buf, True)
         decoded = decode_rtc_time_bytes(bytes(buf))
@@ -338,9 +386,13 @@ def probe_rtc(
     write_ok = False
     write_err = 0
     fd: Optional[int] = None
+    write_flags = os.O_RDWR | getattr(os, "O_NONBLOCK", 0)
     try:
-        fd = os.open(path_str, os.O_RDWR)
-        write_ok = True
+        fd = os.open(path_str, write_flags)
+        if stat.S_ISCHR(os.fstat(fd).st_mode):
+            write_ok = True
+        else:
+            write_err = errno.ENOTTY
     except OSError as exc:
         write_err = exc.errno or errno.EACCES
     finally:

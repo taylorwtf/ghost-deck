@@ -102,7 +102,11 @@ def write_json_atomic(
     _runtime_write_json_atomic(path, payload, mode=mode)
 
 
-def open_regular_readonly(path: Union[str, Path]) -> IO[str]:
+def open_regular_readonly(
+    path: Union[str, Path],
+    *,
+    errors: str = "strict",
+) -> IO[str]:
     """Open ``path`` for UTF-8 reading with ``O_NOFOLLOW``, ``O_NONBLOCK``, and ``S_ISREG`` checks.
 
     Raises ``OSError(errno.ELOOP, ...)`` for symlinks, ``FileNotFoundError`` if
@@ -132,7 +136,7 @@ def open_regular_readonly(path: Union[str, Path]) -> IO[str]:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise OSError(errno.EINVAL, "not a regular file", target_str)
-        return os.fdopen(fd, "r", encoding="utf-8")
+        return os.fdopen(fd, "r", encoding="utf-8", errors=errors)
     except BaseException:
         try:
             os.close(fd)

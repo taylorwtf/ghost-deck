@@ -24,6 +24,9 @@
   #tray:focus,.amap #hint:focus{outline-offset:-2px}
   .amap input:focus,.amap select:focus,.amap textarea:focus,.amap .item input:focus,.amap dialog input:focus,.amap dialog select:focus,.amap dialog textarea:focus,#deckAuthInput:focus{border-color:#2dccd3;border-color:var(--ui-border-active,#2dccd3)}
   .amap button.solid:focus,#deckAuthBtn:focus{box-shadow:0 0 0 2px #05070B}
+  @media (prefers-reduced-motion: reduce){
+    html,body,#amap-root,#amap-root *,#amap-root *::before,#amap-root *::after,#deckAuthOverlay,#deckAuthOverlay *,.amap,.amap *,.amap *::before,.amap *::after{animation:none !important;transition:none !important}
+  }
 </style>
 </head>
 <body>
@@ -148,14 +151,14 @@ if (typeof Blob !== "undefined" && !Blob.prototype.text) {
     authPromptOpen = true;
     var ov = document.createElement("div");
     ov.id = "deckAuthOverlay";
-    ov.style.cssText = "position:fixed;top:0;right:0;bottom:0;left:0;z-index:99999;background:rgba(5,7,11,0.92);display:flex;align-items:center;justify-content:center;font-family:monospace;color:#e8ecf4";
+    ov.style.cssText = "position:fixed;top:0;right:0;bottom:0;left:0;z-index:99999;background:rgba(5,7,11,0.92);display:flex;align-items:flex-start;justify-content:center;overflow-y:auto;box-sizing:border-box;padding:16px;touch-action:pan-y;font-family:monospace;color:#e8ecf4";
     ov.innerHTML =
-      '<div class="deck-auth-card" style="width:420px;max-width:92vw;box-sizing:border-box;background:#080c17;padding:24px">' +
+      '<div class="deck-auth-card" style="width:420px;max-width:100%;flex-shrink:0;margin:auto 0;min-width:0;box-sizing:border-box;background:#080c17;padding:24px;word-wrap:break-word;overflow-wrap:break-word">' +
         '<div style="color:#2dccd3;font-size:0.75rem;font-weight:700;letter-spacing:1.4px;margin-bottom:8px">GHOST DECK // MAP AUTH REQUIRED</div>' +
         '<div style="color:#98a2b6;font-size:0.75rem;margin-bottom:14px">Enter bearer token from /root/deck/deck_token</div>' +
         '<input id="deckAuthInput" type="password" autocomplete="off" placeholder="Bearer token" style="width:100%;box-sizing:border-box;padding:10px;background:#05080f;color:#ffffff;font-family:inherit;font-size:0.8125rem;margin-bottom:10px">' +
         '<div id="deckAuthErr" style="color:#e2554f;font-size:0.75rem;min-height:18px;margin-bottom:10px"></div>' +
-        '<button id="deckAuthBtn" type="button" style="width:100%;box-sizing:border-box;padding:10px;background:#2dccd3;color:#000000;font-family:inherit;font-weight:700;letter-spacing:1px;cursor:pointer">AUTHENTICATE</button>' +
+        '<button id="deckAuthBtn" type="button" style="width:100%;box-sizing:border-box;padding:10px;background:#2dccd3;color:#000000;font-family:inherit;font-size:0.8125rem;font-weight:700;letter-spacing:1px;white-space:normal;word-wrap:break-word;overflow-wrap:break-word;cursor:pointer">AUTHENTICATE</button>' +
       '</div>';
     document.body.appendChild(ov);
     var inp = document.getElementById("deckAuthInput");
@@ -283,8 +286,9 @@ if (typeof Blob !== "undefined" && !Blob.prototype.text) {
     };
   }
 
+  window.__AMAP_DEFAULT_ORIGIN = location.origin + "/ham";
   try { localStorage.removeItem("amap_token"); } catch (e) {}
-  localStorage.setItem("amap_origin", location.origin + "/ham");
+  try { localStorage.setItem("amap_origin", window.__AMAP_DEFAULT_ORIGIN); } catch (e) {}
   var MAP_LOAD_TIMEOUT_MS = 10000;
   var MAP_RETRY_BASE_MS = 2000;
   var MAP_RETRY_MAX_MS = 30000;

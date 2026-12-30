@@ -65,6 +65,10 @@ EVENT_LOG_UNSAFE_SYMLINK = "EVENT_LOG_UNSAFE_SYMLINK"
 EVENT_LOG_NON_REGULAR = "EVENT_LOG_NON_REGULAR"
 EVENT_LOG_IO_ERROR_PREFIX = "EVENT_LOG_IO_ERROR:"
 
+JSON_LOAD_OK = "OK"
+JSON_LOAD_MISSING = "MISSING"
+JSON_LOAD_ERROR = "ERROR"
+
 DEFAULT_MAX_JSONL_BYTES = 10 * 1024 * 1024  # 10 MiB total cap per JSONL stream
 DEFAULT_JSONL_BACKUPS = 2
 DEFAULT_MAX_JSON_READ_BYTES = 2 * 1024 * 1024  # 2 MiB ceiling for shared JSON reads
@@ -710,6 +714,102 @@ def read_regular_file_bytes(
             pass
 
 
+@dataclasses.dataclass(frozen=True)
+class JsonLoadResult:
+    """Structured outcome of ``load_json_with_status``."""
+
+    status: str
+    data: Optional[Dict[str, Any]] = None
+    reason: Optional[str] = None
+
+
+def _read_regular_file_bytes_with_status(
+    path: Union[str, os.PathLike[str]],
+    *,
+    max_bytes: int,
+) -> Tuple[Optional[bytes], str, Optional[str]]:
+    """Read a regular file without following leaf symlinks or blocking on special files.
+
+    Enforces ``max_bytes`` via both ``os.fstat(fd).st_size`` and bounded ``os.read``
+    loops, distinguishing missing files (``JSON_LOAD_MISSING``) from refusal or I/O
+    errors (``JSON_LOAD_ERROR``), and always closing ``fd``.
+    """
+    path_str = os.fspath(path)
+    if max_bytes < 0:
+        return None, JSON_LOAD_ERROR, f"invalid max_bytes ({max_bytes}) for {path_str}"
+    try:
+        pre_st = os.lstat(path_str)
+    except OSError as exc:
+        if exc.errno == errno.ENOENT:
+            return None, JSON_LOAD_MISSING, None
+        return (
+            None,
+            JSON_LOAD_ERROR,
+            f"cannot stat {path_str}: {exc.strerror or exc}",
+        )
+    if stat.S_ISLNK(pre_st.st_mode):
+        return None, JSON_LOAD_ERROR, f"refusing symlink at {path_str}"
+    if not stat.S_ISREG(pre_st.st_mode):
+        return None, JSON_LOAD_ERROR, f"path is not a regular file: {path_str}"
+
+    flags = os.O_RDONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    if hasattr(os, "O_NONBLOCK"):
+        flags |= os.O_NONBLOCK
+
+    try:
+        fd = os.open(path_str, flags)
+    except OSError as exc:
+        if exc.errno == errno.ENOENT:
+            return None, JSON_LOAD_MISSING, None
+        if exc.errno == errno.ELOOP:
+            return None, JSON_LOAD_ERROR, f"refusing symlink at {path_str}"
+        return (
+            None,
+            JSON_LOAD_ERROR,
+            f"cannot open {path_str}: {exc.strerror or exc}",
+        )
+
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None, JSON_LOAD_ERROR, f"path is not a regular file: {path_str}"
+        if st.st_size > max_bytes:
+            return (
+                None,
+                JSON_LOAD_ERROR,
+                f"file exceeds {max_bytes} byte limit ({st.st_size} bytes): {path_str}",
+            )
+        chunks: List[bytes] = []
+        total = 0
+        while True:
+            remaining = max_bytes - total
+            chunk = os.read(fd, min(65536, remaining + 1))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                return (
+                    None,
+                    JSON_LOAD_ERROR,
+                    f"file exceeds {max_bytes} byte limit: {path_str}",
+                )
+            chunks.append(chunk)
+        return b"".join(chunks), JSON_LOAD_OK, None
+    except OSError as exc:
+        return (
+            None,
+            JSON_LOAD_ERROR,
+            f"cannot read {path_str}: {exc.strerror or exc}",
+        )
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
 def _read_regular_file_bytes(
     path: Union[str, os.PathLike[str]],
     *,
@@ -720,52 +820,41 @@ def _read_regular_file_bytes(
     Enforces ``max_bytes`` via both ``os.fstat(fd).st_size`` and bounded ``os.read``
     loops, returning ``None`` on refusal or I/O error and always closing ``fd``.
     """
-    if max_bytes < 0:
-        return None
+    raw, _status, _reason = _read_regular_file_bytes_with_status(
+        path, max_bytes=max_bytes
+    )
+    return raw
+
+
+def load_json_with_status(
+    path: Union[str, os.PathLike[str]],
+    *,
+    max_bytes: int = DEFAULT_MAX_JSON_READ_BYTES,
+) -> JsonLoadResult:
+    """Load a JSON object file, distinguishing missing files from invalid/unreadable ones."""
+    raw, status, reason = _read_regular_file_bytes_with_status(
+        path, max_bytes=max_bytes
+    )
+    if status != JSON_LOAD_OK or raw is None:
+        return JsonLoadResult(status=status, data=None, reason=reason)
     path_str = os.fspath(path)
     try:
-        pre_st = os.lstat(path_str)
-    except OSError:
-        return None
-    if stat.S_ISLNK(pre_st.st_mode) or not stat.S_ISREG(pre_st.st_mode):
-        return None
-
-    flags = os.O_RDONLY
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
-    if hasattr(os, "O_NONBLOCK"):
-        flags |= os.O_NONBLOCK
-
-    try:
-        fd = os.open(path_str, flags)
-    except OSError:
-        return None
-
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            return None
-        if st.st_size > max_bytes:
-            return None
-        chunks: List[bytes] = []
-        total = 0
-        while True:
-            remaining = max_bytes - total
-            chunk = os.read(fd, min(65536, remaining + 1))
-            if not chunk:
-                break
-            total += len(chunk)
-            if total > max_bytes:
-                return None
-            chunks.append(chunk)
-        return b"".join(chunks)
-    except OSError:
-        return None
-    finally:
-        try:
-            os.close(fd)
-        except OSError:
-            pass
+        data = json.loads(raw.decode("utf-8", errors="replace"))
+    except ValueError as exc:
+        return JsonLoadResult(
+            status=JSON_LOAD_ERROR,
+            data=None,
+            reason=f"invalid JSON at {path_str}: {exc}",
+        )
+    if not isinstance(data, dict):
+        return JsonLoadResult(
+            status=JSON_LOAD_ERROR,
+            data=None,
+            reason=(
+                f"expected JSON object at {path_str}, got {type(data).__name__}"
+            ),
+        )
+    return JsonLoadResult(status=JSON_LOAD_OK, data=data, reason=None)
 
 
 def load_json_opt(
@@ -1477,6 +1566,10 @@ __all__ = [
     "EVENT_LOG_NON_REGULAR",
     "EVENT_LOG_OK",
     "EVENT_LOG_UNSAFE_SYMLINK",
+    "JSON_LOAD_ERROR",
+    "JSON_LOAD_MISSING",
+    "JSON_LOAD_OK",
+    "JsonLoadResult",
     "JsonlAppendResult",
     "LabInstanceLock",
     "LockContentionError",
@@ -1498,6 +1591,7 @@ __all__ = [
     "lab_runtime_dir",
     "lab_runtime_path",
     "load_json_opt",
+    "load_json_with_status",
     "load_jsonl",
     "lock_io_error_from_result",
     "measure_pipeline_rss_mb",

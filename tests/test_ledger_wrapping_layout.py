@@ -68,6 +68,20 @@ class TestLedgerSharedClassesStatic(unittest.TestCase):
                 f"{name}() must not use inline fixed-px widths",
             )
 
+    def test_mobile_actlog_wrapping_css_and_title_attribute(self):
+        mobile_m = re.search(r"@media\s*\(max-width:767px\)\{([\s\S]*?)\n\}", self.css)
+        self.assertIsNotNone(mobile_m, "Missing @media (max-width:767px) block in deck/index.html")
+        mobile_css = mobile_m.group(1)
+        self.assertRegex(mobile_css, r"\.ledger-head\{[^}]*flex-wrap:wrap")
+        self.assertRegex(mobile_css, r"\.ledger-head \.ledger-action\{[^}]*white-space:normal")
+        self.assertRegex(mobile_css, r"\.ledger-head \.ledger-action\{[^}]*overflow:visible")
+        self.assertRegex(mobile_css, r"\.ledger-head \.ledger-action\{[^}]*text-overflow:clip")
+        self.assertRegex(mobile_css, r"\.ledger-head \.ledger-action\{[^}]*overflow-wrap:break-word")
+        self.assertRegex(mobile_css, r"\.ledger-head \.ledger-action\{[^}]*word-break:break-word")
+        draw_m = re.search(r"function drawACTLog\(\)\{[\s\S]*?\n\}", self.html)
+        self.assertIsNotNone(draw_m)
+        self.assertIn('class="ledger-main ledger-action" title="', draw_m.group(0))
+
 
 @unittest.skipIf(sync_playwright is None, "playwright is not installed")
 class TestLedgerWrappingLayoutBrowser(unittest.TestCase):
@@ -295,6 +309,37 @@ class TestLedgerWrappingLayoutBrowser(unittest.TestCase):
                                     f"Expected wrapped multi-line rows on 360x640 @ 100% in #{container_id}: {m}",
                                 )
 
+                            if container_id == "presLedger":
+                                pres_metrics = page.evaluate(
+                                    """() => {
+                                        var rows = Array.prototype.slice.call(document.querySelectorAll('#presLedger .ledger-pres'));
+                                        return rows.map(function(row) {
+                                            var main = row.querySelector('.ledger-main');
+                                            return {
+                                                key: row.getAttribute('data-k') || '',
+                                                role: row.getAttribute('role') || '',
+                                                tabindex: row.getAttribute('tabindex') || '',
+                                                text: main ? main.textContent.trim() : '',
+                                                title: main ? (main.getAttribute('title') || '') : '',
+                                                clientWidth: main ? main.clientWidth : 0,
+                                                scrollWidth: main ? main.scrollWidth : 0
+                                            };
+                                        });
+                                    }"""
+                                )
+                                self.assertEqual(len(pres_metrics), 3)
+                                for pm in pres_metrics:
+                                    self.assertTrue(pm["key"], f"Missing data-k on .ledger-pres at {width}x{height} @ {root_px}: {pm}")
+                                    self.assertEqual(pm["role"], "button")
+                                    self.assertEqual(pm["tabindex"], "0")
+                                    self.assertTrue(pm["title"], f"Missing title on .ledger-main at {width}x{height} @ {root_px}: {pm}")
+                                    self.assertEqual(pm["title"], pm["text"])
+                                    self.assertLessEqual(
+                                        pm["scrollWidth"],
+                                        pm["clientWidth"] + 0.5,
+                                        f".ledger-pres .ledger-main clipped at {width}x{height} @ {root_px}: {pm}",
+                                    )
+
                             if container_id == "vaultRows":
                                 verify_metrics = page.evaluate(
                                     """() => {
@@ -348,6 +393,249 @@ class TestLedgerWrappingLayoutBrowser(unittest.TestCase):
             self.assertEqual(m["overlaps"], [], f"#vaultRows cells overlapped after VERIFY: {m}")
         finally:
             ctx.close()
+
+    def test_actlog_narrow_viewport_wraps_all_builtin_and_custom_actions(self):
+        builtin_actions = [
+            "baseline",
+            "decode",
+            "selfpull",
+            "export",
+            "reload_kiosk",
+            "brightness",
+            "governor",
+            "guard_toggle",
+            "webhook",
+        ]
+        now_s = 1798146374
+
+        # Batch 1: all 9 built-in ACTS keys in OK and FAIL states (18 rows) + 1 long custom key (19 rows max rendered)
+        batch_builtin = []
+        offset = 600
+        for act in builtin_actions:
+            batch_builtin.append({
+                "ts": now_s - offset,
+                "action": act,
+                "result": {"ok": True, "action": act},
+            })
+            offset -= 20
+            batch_builtin.append({
+                "ts": now_s - offset,
+                "action": act,
+                "result": {"ok": False, "err": f"{act}_failed"},
+            })
+            offset -= 20
+        batch_builtin.append({
+            "ts": now_s - 15,
+            "action": "rf_watchdog_baseline_refresh_extended_diag",
+            "result": {"ok": False, "err": "timeout_waiting_for_wlan1mon_baseline_cal"},
+        })
+
+        # Batch 2: additional long custom keys and edge-case action values
+        batch_custom = [
+            {
+                "ts": now_s - 90,
+                "action": "wifi_channel_hop_reset",
+                "result": {"ok": True, "restarted": ["wifi_sniffer", "ble_scanner"]},
+            },
+            {
+                "ts": now_s - 60,
+                "action": "rf_watchdog_baseline_refresh_extended_diag",
+                "result": {"ok": False, "err": "timeout_waiting_for_wlan1mon_baseline_cal"},
+            },
+            {
+                "ts": now_s - 30,
+                "action": "custom_super_long_identifier_without_spaces_0123456789abcdef",
+                "result": {"ok": True, "code": 0},
+            },
+            {
+                "ts": now_s - 10,
+                "action": "",
+                "result": {"ok": True},
+            },
+        ]
+
+        ctx, page = self._open_seeded_deck(320, 568)
+        try:
+            active_rows = {"rows": batch_builtin}
+            page.unroute("**/api/actlog")
+            page.route(
+                "**/api/actlog",
+                lambda route: route.fulfill(
+                    status=200,
+                    content_type="application/json",
+                    body=json.dumps(active_rows["rows"]),
+                ),
+            )
+
+            for batch_name, rows in (("builtin_ok_fail_and_long", batch_builtin), ("custom_and_edge", batch_custom)):
+                active_rows["rows"] = rows
+                for root_px in TEXT_SCALES:
+                    with self.subTest(batch=batch_name, viewport="320x568", scale=root_px):
+                        page.evaluate("(sz) => { document.documentElement.style.fontSize = sz; }", root_px)
+                        page.wait_for_timeout(80)
+                        self._switch_and_draw(page, "act")
+
+                        m = self._measure_ledger(page, "actLog", ".ledger-age, .ledger-action, .ledger-status, .ledger-json")
+                        self.assertEqual(m["rowCount"], len(rows), f"Expected {len(rows)} rendered rows: {m}")
+                        self.assertLessEqual(
+                            m["scrollWidth"],
+                            m["clientWidth"],
+                            f"#actLog overflowed horizontally at 320x568 @ {root_px}: {m}",
+                        )
+                        self.assertLessEqual(
+                            m["docScrollW"],
+                            320 + 0.5,
+                            f"Document overflowed horizontally at 320x568 @ {root_px}: {m}",
+                        )
+                        self.assertEqual(
+                            m["overlaps"],
+                            [],
+                            f"Cells overlapped in #actLog at 320x568 @ {root_px}: {m}",
+                        )
+
+                        action_metrics = page.evaluate(
+                            """() => {
+                                var c = document.getElementById('actLog');
+                                var cr = c.getBoundingClientRect();
+                                var els = Array.prototype.slice.call(c.querySelectorAll('.ledger-head .ledger-action'));
+                                return els.map(function(el) {
+                                    var r = el.getBoundingClientRect();
+                                    return {
+                                        text: el.textContent,
+                                        title: el.getAttribute('title'),
+                                        hasTitleAttr: el.hasAttribute('title'),
+                                        scrollWidth: el.scrollWidth,
+                                        clientWidth: el.clientWidth,
+                                        right: r.right,
+                                        containerRight: cr.right
+                                    };
+                                });
+                            }"""
+                        )
+                        self.assertEqual(len(action_metrics), len(rows))
+                        expected_newest_first = [r["action"] for r in reversed(rows)]
+                        self.assertEqual([am["text"] for am in action_metrics], expected_newest_first)
+                        for am in action_metrics:
+                            self.assertTrue(am["hasTitleAttr"], f"Missing title attribute on .ledger-action: {am}")
+                            self.assertEqual(am["title"], am["text"], f"title attribute mismatch: {am}")
+                            self.assertLessEqual(
+                                am["scrollWidth"],
+                                am["clientWidth"],
+                                f"Action truncated at 320x568 @ {root_px}: {am}",
+                            )
+                            self.assertLessEqual(
+                                am["right"],
+                                am["containerRight"] + 0.5,
+                                f"Action exceeded #actLog right edge at 320x568 @ {root_px}: {am}",
+                            )
+        finally:
+            ctx.close()
+
+    def test_pres_ledger_tooltips_fallback_and_drawer_access(self):
+        from urllib.parse import parse_qs, urlparse
+
+        for width, height in ((360, 640), (1280, 800)):
+            ctx, page = self._open_seeded_deck(width, height)
+            try:
+                def _handle_contact(route):
+                    qs = parse_qs(urlparse(route.request.url).query)
+                    k = (qs.get("key") or [""])[0]
+                    route.fulfill(
+                        status=200,
+                        content_type="application/json",
+                        body=json.dumps({
+                            "key": k,
+                            "facts": {"ssid": k, "rssi": -54},
+                            "note": "",
+                            "watched": False,
+                            "hist": [],
+                        }),
+                    )
+
+                page.route("**/api/contact*", _handle_contact)
+                page.evaluate(
+                    """() => {
+                        window.INS = {
+                            contacts: {
+                                'w:aa:bb:cc:dd:ee:01': { n: 248, dwell_h: 12.5, last_ago: 18, label: 'CORP_GUEST_WIFI_NORTH_TOWER_5GHZ', labeled: true },
+                                'w:aa:bb:cc:dd:ee:02': { n: 104, dwell_h: 4.2, last_ago: 640, label: 'XFINITY_MESH_SECTOR_7_5G', labeled: false },
+                                'w:de:ad:be:ef:00:99': { n: 55, dwell_h: 1.5, last_ago: 90, label: '', labeled: false },
+                                'b:ca:fe:ba:be:11:22': { n: 37, dwell_h: 0.8, last_ago: 2100, labeled: true }
+                            }
+                        };
+                    }"""
+                )
+                for root_px in TEXT_SCALES:
+                    with self.subTest(viewport=f"{width}x{height}", scale=root_px):
+                        page.evaluate("(sz) => { document.documentElement.style.fontSize = sz; }", root_px)
+                        page.wait_for_timeout(80)
+                        self._switch_and_draw(page, "pres")
+
+                        rows_info = page.evaluate(
+                            """() => {
+                                var rows = Array.prototype.slice.call(document.querySelectorAll('#presLedger .ledger-pres'));
+                                return rows.map(function(row) {
+                                    var main = row.querySelector('.ledger-main');
+                                    return {
+                                        key: row.getAttribute('data-k') || '',
+                                        text: main ? main.textContent.trim() : '',
+                                        title: main ? (main.getAttribute('title') || '') : '',
+                                        clientWidth: main ? main.clientWidth : 0,
+                                        scrollWidth: main ? main.scrollWidth : 0
+                                    };
+                                });
+                            }"""
+                        )
+                        self.assertEqual(len(rows_info), 4)
+                        expected = [
+                            ("w:aa:bb:cc:dd:ee:01", "CORP_GUEST_WIFI_NORTH_TOWER_5GHZ"),
+                            ("w:aa:bb:cc:dd:ee:02", "XFINITY_MESH_SECTOR_7_5G"),
+                            ("w:de:ad:be:ef:00:99", "de:ad:be:ef:00"),
+                            ("b:ca:fe:ba:be:11:22", "ca:fe:ba:be:11"),
+                        ]
+                        for info, (exp_k, exp_lbl) in zip(rows_info, expected):
+                            self.assertEqual(info["key"], exp_k)
+                            self.assertEqual(info["text"], exp_lbl)
+                            self.assertEqual(info["title"], exp_lbl)
+                            self.assertLessEqual(
+                                info["scrollWidth"],
+                                info["clientWidth"] + 0.5,
+                                f"Clipped .ledger-main at {width}x{height} @ {root_px}: {info}",
+                            )
+
+                # Reset to 100% scale to verify click, Enter, and Space drawer activation
+                page.evaluate("() => { document.documentElement.style.fontSize = '16px'; }")
+                page.wait_for_timeout(60)
+                self._switch_and_draw(page, "pres")
+
+                # 1. Click opens drawer
+                page.locator("#presLedger .ledger-pres").nth(0).click()
+                page.wait_for_function("() => document.getElementById('drawer').style.display === 'block'", timeout=5000)
+                self.assertEqual(page.evaluate("() => window.DRAWK"), "w:aa:bb:cc:dd:ee:01")
+                page.evaluate("() => { if (typeof closeDrawer === 'function') closeDrawer(); else document.getElementById('drawer').style.display = 'none'; }")
+                page.wait_for_timeout(40)
+
+                # 2. Enter opens drawer
+                row1 = page.locator("#presLedger .ledger-pres").nth(1)
+                row1.focus()
+                page.keyboard.press("Enter")
+                page.wait_for_function("() => document.getElementById('drawer').style.display === 'block'", timeout=5000)
+                self.assertEqual(page.evaluate("() => window.DRAWK"), "w:aa:bb:cc:dd:ee:02")
+                page.evaluate("() => { if (typeof closeDrawer === 'function') closeDrawer(); else document.getElementById('drawer').style.display = 'none'; }")
+                page.wait_for_timeout(40)
+
+                # 3. Space opens drawer without scrolling #presLedger
+                row2 = page.locator("#presLedger .ledger-pres").nth(2)
+                row2.focus()
+                scroll_before = page.evaluate("() => document.getElementById('presLedger').scrollTop")
+                page.keyboard.press("Space")
+                page.wait_for_function("() => document.getElementById('drawer').style.display === 'block'", timeout=5000)
+                self.assertEqual(page.evaluate("() => window.DRAWK"), "w:de:ad:be:ef:00:99")
+                scroll_after = page.evaluate("() => document.getElementById('presLedger').scrollTop")
+                self.assertEqual(scroll_after, scroll_before)
+                page.evaluate("() => { if (typeof closeDrawer === 'function') closeDrawer(); else document.getElementById('drawer').style.display = 'none'; }")
+            finally:
+                ctx.close()
 
 
 if __name__ == "__main__":

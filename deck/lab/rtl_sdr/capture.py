@@ -48,6 +48,13 @@ try:
         append_jsonl as _runtime_append_jsonl,
         write_json_atomic as _runtime_write_json_atomic,
     )
+    from ..validation import (
+        argparse_int,
+        argparse_positive_float,
+        require_int,
+        require_non_negative_float,
+        require_positive_float,
+    )
 except ImportError:  # pragma: no cover - direct script execution inside chroot
     _pkg_dir = Path(__file__).resolve().parent
     _lab_dir = _pkg_dir.parent
@@ -72,6 +79,13 @@ except ImportError:  # pragma: no cover - direct script execution inside chroot
         STANDBY_LOCK_CONTENDED,
         append_jsonl as _runtime_append_jsonl,
         write_json_atomic as _runtime_write_json_atomic,
+    )
+    from validation import (  # type: ignore
+        argparse_int,
+        argparse_positive_float,
+        require_int,
+        require_non_negative_float,
+        require_positive_float,
     )
 
 
@@ -100,9 +114,18 @@ def compute_backoff_delay(
     cap_sec: float = 60.0,
 ) -> float:
     """Compute capped exponential backoff delay (attempt >= 1)."""
-    exp = max(0, int(attempt) - 1)
-    delay = base_sec * (factor ** exp)
-    return float(min(cap_sec, max(0.0, delay)))
+    attempt_val = require_int(attempt, "attempt")
+    base_val = require_non_negative_float(base_sec, "base_sec")
+    factor_val = require_positive_float(factor, "factor")
+    cap_val = require_non_negative_float(cap_sec, "cap_sec")
+    if base_val == 0.0:
+        return 0.0
+    exp = max(0, attempt_val - 1)
+    try:
+        delay = base_val * (factor_val ** exp)
+    except OverflowError:
+        return float(cap_val)
+    return float(min(cap_val, max(0.0, delay)))
 
 
 def parse_ism433_line(line: str, ts_utc: Optional[str] = None) -> Optional[Dict[str, Any]]:
@@ -292,20 +315,36 @@ class RtlCaptureRunner:
     ) -> None:
         if mode not in DEFAULT_FREQS:
             raise ValueError(f"mode must be one of {tuple(DEFAULT_FREQS)}")
+        device_index_val = require_int(device_index, "device_index", min_value=0)
+        freq_hz_val = (
+            require_int(freq_hz, "freq_hz", min_value=1)
+            if freq_hz is not None
+            else DEFAULT_FREQS[mode]
+        )
+        poll_interval_val = require_positive_float(poll_interval_sec, "poll_interval_sec")
+        backoff_base_val = require_positive_float(backoff_base_sec, "backoff_base_sec")
+        backoff_cap_val = require_positive_float(backoff_cap_sec, "backoff_cap_sec")
+        stability_reset_val = require_non_negative_float(stability_reset_sec, "stability_reset_sec")
+        rss_ceiling_val = require_positive_float(rss_ceiling_mb, "rss_ceiling_mb")
+        rss_check_interval_val = require_positive_float(
+            rss_check_interval_sec, "rss_check_interval_sec"
+        )
+        max_output_bytes_val = require_int(max_output_bytes, "max_output_bytes", min_value=1)
+
         self.mode = mode
         self.out_dir = Path(out_dir)
         self.lock_file = Path(lock_file) if lock_file is not None else (self.out_dir / "rtl_sdr_capture.lock")
-        self.device_index = device_index
-        self.freq_hz = freq_hz or DEFAULT_FREQS[mode]
+        self.device_index = device_index_val
+        self.freq_hz = freq_hz_val
         self.gain = gain
         self.explicit_binary = binary
-        self.poll_interval_sec = poll_interval_sec
-        self.backoff_base_sec = backoff_base_sec
-        self.backoff_cap_sec = backoff_cap_sec
-        self.stability_reset_sec = stability_reset_sec
-        self.rss_ceiling_mb = rss_ceiling_mb
-        self.rss_check_interval_sec = rss_check_interval_sec
-        self.max_output_bytes = max_output_bytes
+        self.poll_interval_sec = poll_interval_val
+        self.backoff_base_sec = backoff_base_val
+        self.backoff_cap_sec = backoff_cap_val
+        self.stability_reset_sec = stability_reset_val
+        self.rss_ceiling_mb = rss_ceiling_val
+        self.rss_check_interval_sec = rss_check_interval_val
+        self.max_output_bytes = max_output_bytes_val
         self.dev_bus_usb_root = dev_bus_usb_root
         self.sys_usb_root = sys_usb_root
         self.use_libusb = use_libusb
@@ -746,6 +785,10 @@ class RtlCaptureRunner:
         max_session_sec: Optional[float] = None,
     ) -> Dict[str, Any]:
         """Main self-healing supervision loop guarded by non-blocking flock."""
+        if max_cycles is not None:
+            max_cycles = require_int(max_cycles, "max_cycles", min_value=1)
+        if max_session_sec is not None:
+            max_session_sec = require_positive_float(max_session_sec, "max_session_sec")
         lock = LabInstanceLock(self.lock_file)
         lock_res = lock.try_acquire()
         if not lock_res.acquired:
@@ -881,7 +924,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--freq",
-        type=int,
+        type=argparse_int(min_value=1, name="freq"),
         default=None,
         help="Center frequency in Hz (defaults: 433920000 for ism433, 1090000000 for adsb1090).",
     )
@@ -892,7 +935,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--device-index",
-        type=int,
+        type=argparse_int(min_value=0, name="device_index"),
         default=0,
         help="RTL-SDR device index (default: 0).",
     )
@@ -920,31 +963,31 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--duration",
-        type=float,
+        type=argparse_positive_float,
         default=None,
         help="Optional maximum capture session duration in seconds.",
     )
     p.add_argument(
         "--poll-interval",
-        type=float,
+        type=argparse_positive_float,
         default=5.0,
         help="Hot-plug wait interval in seconds while in STANDBY (default: 5.0).",
     )
     p.add_argument(
         "--backoff-base",
-        type=float,
+        type=argparse_positive_float,
         default=2.0,
         help="Initial exponential backoff delay in seconds on disconnect (default: 2.0).",
     )
     p.add_argument(
         "--backoff-cap",
-        type=float,
+        type=argparse_positive_float,
         default=60.0,
         help="Maximum capped exponential backoff delay in seconds (default: 60.0).",
     )
     p.add_argument(
         "--rss-limit-mb",
-        type=float,
+        type=argparse_positive_float,
         default=DEFAULT_RSS_CEILING_MB,
         help=f"Combined production+lab RSS ceiling in MB (default: {DEFAULT_RSS_CEILING_MB}).",
     )
