@@ -4952,5 +4952,328 @@ class TestSensorOrientationUpstreamStatusGating(unittest.TestCase):
         self.assertIsNone(cal["reference_orientation"])
 
 
+class TestRfRoomMapNumericValidation(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.mkdtemp(prefix="rrm_val_")
+        self.addCleanup(lambda: shutil.rmtree(self.tmpdir, ignore_errors=True))
+
+    def _parse_expect_exit_2(self, argv: list[str]) -> str:
+        parser = rrm.build_arg_parser()
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            with self.assertRaises(SystemExit) as ctx:
+                parser.parse_args(argv)
+        self.assertEqual(ctx.exception.code, 2, f"Expected exit 2 for argv={argv!r}")
+        return stderr.getvalue()
+
+    def test_cli_defaults_and_valid_boundaries_preserved(self) -> None:
+        parser = rrm.build_arg_parser()
+        defaults = parser.parse_args([])
+        self.assertEqual(defaults.window_s, rrm.DEFAULT_WINDOW_S)
+        self.assertEqual(defaults.max_age_s, rrm.DEFAULT_MAX_AGE_S)
+        self.assertEqual(defaults.link_threshold, rrm.DEFAULT_LINK_THRESHOLD)
+        self.assertEqual(defaults.corr_threshold, rrm.DEFAULT_CORR_THRESHOLD)
+        self.assertEqual(defaults.max_events_bytes, rrm.DEFAULT_MAX_EVENTS_BYTES)
+        self.assertEqual(defaults.backup_count, rrm.DEFAULT_BACKUP_COUNT)
+        self.assertEqual(defaults.calibration_window_s, rrm.DEFAULT_CALIBRATION_WINDOW_S)
+        self.assertEqual(defaults.min_calibration_samples, rrm.DEFAULT_CALIBRATION_MIN_SAMPLES)
+        self.assertEqual(defaults.interval, rrm.DEFAULT_INTERVAL_S)
+        self.assertIsNone(defaults.duration)
+        self.assertIsNone(defaults.max_cycles)
+
+        bounded = parser.parse_args(
+            [
+                "--window-s", "0.5",
+                "--max-age-s", "0.25",
+                "--link-threshold", "0.01",
+                "--corr-threshold", "-1.0",
+                "--max-events-bytes", "256",
+                "--backup-count", "0",
+                "--calibration-window-s", "1.0",
+                "--min-calibration-samples", "2",
+                "--interval", "0.1",
+                "--duration", "5.0",
+                "--max-cycles", "1",
+            ]
+        )
+        self.assertEqual(bounded.corr_threshold, -1.0)
+        self.assertEqual(bounded.max_events_bytes, 256)
+        self.assertEqual(bounded.backup_count, 0)
+        self.assertEqual(bounded.min_calibration_samples, 2)
+        self.assertEqual(bounded.duration, 5.0)
+        self.assertEqual(bounded.max_cycles, 1)
+
+        upper_corr = parser.parse_args(["--corr-threshold", "1.0"])
+        self.assertEqual(upper_corr.corr_threshold, 1.0)
+
+    def test_cli_rejects_invalid_numeric_flags(self) -> None:
+        positive_float_flags = [
+            "--window-s",
+            "--max-age-s",
+            "--link-threshold",
+            "--calibration-window-s",
+            "--interval",
+            "--duration",
+        ]
+        for flag in positive_float_flags:
+            for bad in ("nan", "inf", "-inf", "0", "-1", "-0.5", "notanumber"):
+                with self.subTest(flag=flag, bad=bad):
+                    self._parse_expect_exit_2([flag, bad])
+
+        for bad in ("nan", "inf", "-inf", "-1.01", "1.01", "2.0", "bad"):
+            with self.subTest(flag="--corr-threshold", bad=bad):
+                self._parse_expect_exit_2(["--corr-threshold", bad])
+
+        int_flag_bad_cases = {
+            "--max-events-bytes": ("255", "0", "-10", "512.5", "nan"),
+            "--backup-count": ("-1", "-5", "1.5", "inf"),
+            "--min-calibration-samples": ("1", "0", "-2", "2.5", "nan"),
+            "--max-cycles": ("0", "-1", "2.5", "nan"),
+        }
+        for flag, bad_vals in int_flag_bad_cases.items():
+            for bad in bad_vals:
+                with self.subTest(flag=flag, bad=bad):
+                    self._parse_expect_exit_2([flag, bad])
+
+    def test_main_enforces_cross_flag_rotation_bounds_before_lock(self) -> None:
+        lockfile = os.path.join(self.tmpdir, "room.lock")
+        state_file = os.path.join(self.tmpdir, "state.json")
+        events_file = os.path.join(self.tmpdir, "events.jsonl")
+        baseline_file = os.path.join(self.tmpdir, "baseline.json")
+
+        # backup_count > 0 with max_events_bytes < 512 must fail before acquiring lockfile
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            with self.assertRaises(SystemExit) as ctx:
+                rrm.main(
+                    [
+                        "--once",
+                        "--lockfile", lockfile,
+                        "--state-file", state_file,
+                        "--events-file", events_file,
+                        "--baseline-file", baseline_file,
+                        "--max-events-bytes", "256",
+                        "--backup-count", "1",
+                    ]
+                )
+        self.assertEqual(ctx.exception.code, 2)
+        self.assertIn("512", stderr.getvalue())
+        self.assertFalse(os.path.exists(lockfile))
+
+        # backup_count == 0 with max_events_bytes == 256 succeeds
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            rc = rrm.main(
+                [
+                    "--once",
+                    "--json",
+                    "--lockfile", lockfile,
+                    "--state-file", state_file,
+                    "--events-file", events_file,
+                    "--baseline-file", baseline_file,
+                    "--motion-events", os.path.join(self.tmpdir, "missing_events.jsonl"),
+                    "--motion-state", os.path.join(self.tmpdir, "missing_state.json"),
+                    "--phy-db", os.path.join(self.tmpdir, "missing_phy.db"),
+                    "--phy-jsonl", os.path.join(self.tmpdir, "missing_phy.jsonl"),
+                    "--lte-dir", os.path.join(self.tmpdir, "missing_lte"),
+                    "--lte-state", os.path.join(self.tmpdir, "missing_lte.json"),
+                    "--rtl-dir", os.path.join(self.tmpdir, "missing_rtl"),
+                    "--sensor-state", os.path.join(self.tmpdir, "missing_sensor.json"),
+                    "--sensor-jsonl", os.path.join(self.tmpdir, "missing_sensor.jsonl"),
+                    "--max-events-bytes", "256",
+                    "--backup-count", "0",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        payload = json.loads(stdout.getvalue())
+        self.assertEqual(payload["status"], "STANDBY")
+
+    def test_calibration_and_inference_reject_invalid_numeric_params(self) -> None:
+        now = 1_750_040_000.0
+        obs = [
+            _make_obs(
+                now - 2.0,
+                [
+                    {"bssid": "aa:01", "freq_mhz": 5180, "rssi_dbm": -50.0, "short_var": 0.0, "z_score": 0.0},
+                    {"bssid": "aa:02", "freq_mhz": 5240, "rssi_dbm": -52.0, "short_var": 0.0, "z_score": 0.0},
+                    {"bssid": "aa:03", "freq_mhz": 2437, "rssi_dbm": -54.0, "short_var": 0.0, "z_score": 0.0},
+                ],
+            )
+        ]
+
+        # Mode 1: calibration window_s & min_samples validation
+        for bad_w in (float("nan"), float("inf"), float("-inf"), 0.0, -5.0, True, False):
+            with self.subTest(bad_window_s=bad_w):
+                with self.assertRaises(ValueError):
+                    rrm.calibrate_room_baseline(obs, window_s=bad_w, now=now)
+
+        for bad_min in (1, 0, -3, 2.5, True, False):
+            with self.subTest(bad_min_samples=bad_min):
+                with self.assertRaises(ValueError):
+                    rrm.calibrate_room_baseline(obs, min_samples=bad_min, now=now)
+
+        # Mode 2 & 3: link_threshold <= 0.0 (false WHOLE_ROOM_HIGH_ACTIVITY) & NaN/Inf (silent EMPTY)
+        for bad_lt in (0.0, -1.0, float("nan"), float("inf"), float("-inf"), True, False):
+            with self.subTest(bad_link_threshold=bad_lt):
+                with self.assertRaises(ValueError):
+                    rrm.compute_perturbation_vectors(obs, link_threshold=bad_lt)
+                with self.assertRaises(ValueError):
+                    rrm.compute_perturbation_vectors([], link_threshold=bad_lt)
+                with self.assertRaises(ValueError):
+                    rrm.infer_room_occupancy(obs, link_threshold=bad_lt, now=now)
+                with self.assertRaises(ValueError):
+                    rrm.infer_room_occupancy([], link_threshold=bad_lt, now=now)
+
+        # corr_threshold bounds [-1.0, 1.0]
+        corr_matrix = {"bssids": [], "matrix": [], "pairs": []}
+        for bad_ct in (float("nan"), float("inf"), float("-inf"), -1.01, 1.01, True, False):
+            with self.subTest(bad_corr_threshold=bad_ct):
+                with self.assertRaises(ValueError):
+                    rrm.cluster_perturbed_links([], corr_matrix, corr_threshold=bad_ct)
+                with self.assertRaises(ValueError):
+                    rrm.infer_room_occupancy([], corr_threshold=bad_ct, now=now)
+
+        # Boundary corr_threshold values -1.0 and 1.0 remain valid
+        self.assertEqual(
+            rrm.cluster_perturbed_links([], corr_matrix, corr_threshold=-1.0)["occupancy_zone"],
+            rrm.ZONE_STANDBY,
+        )
+        self.assertEqual(
+            rrm.cluster_perturbed_links([], corr_matrix, corr_threshold=1.0)["occupancy_zone"],
+            rrm.ZONE_STANDBY,
+        )
+
+    def test_readers_and_adapters_reject_staleness_bypass_params(self) -> None:
+        now = 1_750_040_100.0
+        bad_windows = (float("nan"), float("inf"), float("-inf"), 0.0, -10.0, True, False)
+        for bad in bad_windows:
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    rrm.read_wifi_motion_observations(
+                        events_path=None, state_path=None, window_s=bad, now=now
+                    )
+                with self.assertRaises(ValueError):
+                    rrm.read_wifi_phy_metadata(
+                        db_path=None, jsonl_path=None, max_age_s=bad, now=now
+                    )
+                with self.assertRaises(ValueError):
+                    rrm.read_lte_phy_adapter(
+                        lte_dir=None, state_file=None, max_age_s=bad, now=now
+                    )
+                with self.assertRaises(ValueError):
+                    rrm.read_rtl_sdr_adapter(
+                        rtl_dir=None, max_age_s=bad, now=now
+                    )
+                with self.assertRaises(ValueError):
+                    rrm.read_sensor_orientation_adapter(
+                        state_file=None, jsonl_file=None, max_age_s=bad, now=now
+                    )
+
+    def test_daemon_init_calibration_and_run_reject_invalid_params_before_work(self) -> None:
+        writer = runtime.RotatingJsonlWriter(
+            os.path.join(self.tmpdir, "events.jsonl"),
+            max_total_bytes=4096,
+            backup_count=1,
+        )
+        common_kwargs = {
+            "motion_events_path": os.path.join(self.tmpdir, "m_events.jsonl"),
+            "motion_state_path": os.path.join(self.tmpdir, "m_state.json"),
+            "phy_db_path": os.path.join(self.tmpdir, "phy.db"),
+            "phy_jsonl_path": os.path.join(self.tmpdir, "phy.jsonl"),
+            "lte_dir": os.path.join(self.tmpdir, "lte"),
+            "lte_state_path": os.path.join(self.tmpdir, "lte.json"),
+            "rtl_dir": os.path.join(self.tmpdir, "rtl"),
+            "sensor_state_path": os.path.join(self.tmpdir, "sensor.json"),
+            "sensor_jsonl_path": os.path.join(self.tmpdir, "sensor.jsonl"),
+            "baseline_path": os.path.join(self.tmpdir, "baseline.json"),
+            "state_path": os.path.join(self.tmpdir, "state.json"),
+            "events_writer": writer,
+        }
+
+        for kw in (
+            {"window_s": float("inf")},
+            {"window_s": 0.0},
+            {"window_s": True},
+            {"max_age_s": float("nan")},
+            {"max_age_s": -1.0},
+            {"link_threshold": 0.0},
+            {"link_threshold": float("nan")},
+            {"corr_threshold": 1.5},
+            {"corr_threshold": float("nan")},
+            {"corr_threshold": False},
+        ):
+            with self.subTest(init_kw=kw):
+                with self.assertRaises(ValueError):
+                    rrm.RfRoomMapDaemon(**common_kwargs, **kw)
+
+        step_calls = 0
+
+        def _fail_if_step_called() -> dict:
+            nonlocal step_calls
+            step_calls += 1
+            return {}
+
+        daemon = rrm.RfRoomMapDaemon(**common_kwargs, sleep_fn=lambda _s: None)
+        daemon.step = _fail_if_step_called  # type: ignore[method-assign]
+
+        for bad_cal_w in (float("nan"), float("inf"), 0.0, -2.0, True):
+            with self.subTest(bad_cal_w=bad_cal_w):
+                with self.assertRaises(ValueError):
+                    daemon.run_calibration(calibration_window_s=bad_cal_w)
+
+        for bad_min_s in (1, 0, -1, 2.5, False):
+            with self.subTest(bad_min_s=bad_min_s):
+                with self.assertRaises(ValueError):
+                    daemon.run_calibration(min_samples=bad_min_s)
+
+        # Mode 5: daemon.run rejects invalid interval_s, duration_s, max_cycles before first cycle
+        for run_kw in (
+            {"interval_s": float("inf"), "max_cycles": 1},
+            {"interval_s": float("nan"), "max_cycles": 1},
+            {"interval_s": 0.0, "max_cycles": 1},
+            {"interval_s": -1.0, "max_cycles": 1},
+            {"interval_s": True, "max_cycles": 1},
+            {"duration_s": float("nan")},
+            {"duration_s": float("inf")},
+            {"duration_s": 0.0},
+            {"duration_s": -0.5},
+            {"duration_s": True},
+            {"max_cycles": 0},
+            {"max_cycles": -1},
+            {"max_cycles": 1.5},
+            {"max_cycles": True},
+        ):
+            with self.subTest(run_kw=run_kw):
+                with self.assertRaises(ValueError):
+                    daemon.run(**run_kw)
+        self.assertEqual(step_calls, 0)
+
+    def test_direct_chroot_script_execution(self) -> None:
+        script_path = str(REPO_ROOT / "deck" / "lab" / "rf_room_map.py")
+        clean_env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+
+        help_proc = subprocess.run(
+            [sys.executable, script_path, "--help"],
+            env=clean_env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        self.assertEqual(help_proc.returncode, 0, help_proc.stderr)
+        self.assertIn("--calibration-window-s", help_proc.stdout)
+
+        bad_proc = subprocess.run(
+            [sys.executable, script_path, "--calibration-window-s", "nan", "--calibrate"],
+            env=clean_env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        self.assertEqual(bad_proc.returncode, 2, bad_proc.stderr)
+        self.assertIn("non-finite", bad_proc.stderr.lower())
+
+
 if __name__ == "__main__":
     unittest.main()
