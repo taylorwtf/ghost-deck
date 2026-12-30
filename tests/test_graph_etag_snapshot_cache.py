@@ -587,6 +587,155 @@ class TestIndexHtmlES5AndConditionalPolling(unittest.TestCase):
             deck_server.invalidate_graph_snapshot_cache()
             shutil.rmtree(tmpdir, ignore_errors=True)
 
+    @unittest.skipUnless(HAS_PLAYWRIGHT, "playwright not installed")
+    def test_meta_304_refreshes_open_contact_drawer_without_main_render(self):
+        tmpdir = tempfile.mkdtemp(prefix="ghost_deck_pw_meta304_")
+        db_path = os.path.join(tmpdir, "rf.db")
+        _init_graph_wal_db(db_path)
+        orig_rfdb = deck_server.RFDB
+        orig_tok = deck_server.AUTH_TOKEN
+        deck_server.RFDB = db_path
+        deck_server.AUTH_TOKEN = "pw-etag-token"
+        deck_server.invalidate_field_cache()
+        deck_server.invalidate_graph_snapshot_cache()
+
+        httpd = deck_server.BoundedThreadingHTTPServer(("127.0.0.1", 0), deck_server.H)
+        port = httpd.server_address[1]
+        srv_thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        srv_thread.start()
+
+        try:
+            with sync_playwright() as pw:
+                browser = pw.chromium.launch(headless=True, args=["--no-sandbox", "--disable-dev-shm-usage"])
+                context = browser.new_context(viewport={"width": 1280, "height": 800})
+                page = context.new_page()
+                page_errors = []
+                page.on("pageerror", lambda err: page_errors.append(str(err)))
+
+                page.add_init_script(
+                    """
+                    window.WebSocket = function() {
+                        this.readyState = 1;
+                        this.close = function() {};
+                        this.send = function() {};
+                    };
+                    """
+                )
+
+                req_log = []
+
+                def on_response(resp):
+                    if "/api/" in resp.url:
+                        req_log.append({
+                            "path": resp.url.split(f":{port}", 1)[-1],
+                            "status": resp.status,
+                            "inm": resp.request.headers.get("if-none-match"),
+                            "etag": resp.headers.get("etag"),
+                        })
+
+                page.route("**/api/acks*", lambda route: route.abort())
+                page.route("**/api/stage2*", lambda route: route.abort())
+                page.on("response", on_response)
+
+                page.goto(f"http://127.0.0.1:{port}/?boot=0&deck_token=pw-etag-token", wait_until="domcontentloaded")
+                page.evaluate(
+                    """
+                    var b = document.getElementById('bootz');
+                    if (b) b.style.display = 'none';
+                    var auth = document.getElementById('deckAuthOverlay');
+                    if (auth) auth.style.display = 'none';
+                    M = { state: { lte: 'STANDBY', wifi: 'SCANNING', lte_cells: [] }, wifi: [], watchdog: { alerts: [] } };
+                    if (typeof fetchACKS === 'function') fetchACKS = function() {};
+                    if (typeof fetchINS === 'function') fetchINS = function() {};
+                    if (typeof fetchHist === 'function') fetchHist = function() {};
+                    if (typeof poll === 'function') poll = function() {};
+                    window._cnt = { render: 0, drawDW: 0 };
+                    var _origRender = render;
+                    render = function() { window._cnt.render++; return _origRender.apply(this, arguments); };
+                    var _origDW = drawDW;
+                    drawDW = function() { window._cnt.drawDW++; return _origDW.apply(this, arguments); };
+                    """
+                )
+
+                # Prime /api/meta, /api/hists, and /api/contact ETags via initial 200s
+                page.evaluate(
+                    """
+                    openDrawer('w:aa:bb:cc:dd:ee:01');
+                    fm();
+                    """
+                )
+                page.wait_for_timeout(800)
+
+                contact_path = "/api/contact?key=w%3Aaa%3Abb%3Acc%3Add%3Aee%3A01"
+                before = page.evaluate(
+                    "({ cnt: Object.assign({}, window._cnt), note: $('dwN').value, body: $('dwB').innerHTML })"
+                )
+                self.assertEqual(before["note"], "initial note")
+                self.assertIn("-54 dBm", before["body"])
+
+                # 1. Both /api/meta and /api/contact unchanged -> fm() triggers conditional contact fetch, both 304, zero redraws
+                req_log.clear()
+                page.evaluate("fm();")
+                page.wait_for_timeout(600)
+
+                after_304 = page.evaluate("({ cnt: Object.assign({}, window._cnt), note: $('dwN').value })")
+                meta_304 = [r for r in req_log if r["path"] == "/api/meta"]
+                hists_304 = [r for r in req_log if r["path"] == "/api/hists"]
+                contact_304 = [r for r in req_log if r["path"] == contact_path]
+                self.assertTrue(meta_304, f"Expected /api/meta request, got {req_log}")
+                self.assertEqual(meta_304[-1]["status"], 304)
+                self.assertTrue(meta_304[-1]["inm"])
+                self.assertTrue(hists_304, f"Expected /api/hists request, got {req_log}")
+                self.assertEqual(hists_304[-1]["status"], 304)
+                self.assertTrue(contact_304, f"Expected /api/contact refresh on /api/meta 304, got {req_log}")
+                self.assertEqual(contact_304[-1]["status"], 304)
+                self.assertTrue(contact_304[-1]["inm"])
+                self.assertEqual(after_304["cnt"]["drawDW"], before["cnt"]["drawDW"])
+                self.assertEqual(after_304["cnt"]["render"], before["cnt"]["render"])
+
+                # 2. Mutate contact note & wifi RSSI while /api/meta and /api/hists remain unchanged -> /api/meta 304, /api/contact 200
+                act_res = deck_server.do_action(
+                    {"action": "note_set", "key": "w:aa:bb:cc:dd:ee:01", "txt": "updated via meta 304"},
+                    auth_token="pw-etag-token",
+                )
+                self.assertTrue(act_res.get("ok"))
+                conn = sqlite3.connect(db_path)
+                conn.execute("UPDATE wifi SET rssi = -43 WHERE bssid = 'aa:bb:cc:dd:ee:01'")
+                conn.commit()
+                conn.close()
+
+                req_log.clear()
+                page.evaluate("fm();")
+                page.wait_for_timeout(600)
+
+                after_200 = page.evaluate(
+                    "({ cnt: Object.assign({}, window._cnt), note: $('dwN').value, body: $('dwB').innerHTML })"
+                )
+                meta_2 = [r for r in req_log if r["path"] == "/api/meta"]
+                hists_2 = [r for r in req_log if r["path"] == "/api/hists"]
+                contact_2 = [r for r in req_log if r["path"] == contact_path]
+                self.assertTrue(meta_2, f"Expected /api/meta request, got {req_log}")
+                self.assertEqual(meta_2[-1]["status"], 304)
+                self.assertTrue(hists_2, f"Expected /api/hists request, got {req_log}")
+                self.assertEqual(hists_2[-1]["status"], 304)
+                self.assertTrue(contact_2, f"Expected /api/contact request on /api/meta 304, got {req_log}")
+                self.assertEqual(contact_2[-1]["status"], 200)
+                self.assertEqual(after_200["note"], "updated via meta 304")
+                self.assertIn("-43 dBm", after_200["body"])
+                self.assertEqual(after_200["cnt"]["drawDW"], after_304["cnt"]["drawDW"] + 1)
+                self.assertEqual(after_200["cnt"]["render"], after_304["cnt"]["render"])
+
+                self.assertEqual(page_errors, [])
+                browser.close()
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+            deck_server.RFDB = orig_rfdb
+            deck_server.AUTH_TOKEN = orig_tok
+            deck_server.invalidate_field_cache()
+            deck_server.invalidate_graph_snapshot_cache()
+            shutil.rmtree(tmpdir, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -3469,8 +3469,9 @@ function fm(){_LAST_FETCH.fm=Date.now();
  var _es=typeof _etagStore==="function"?_etagStore:function(){};
  HISTS_REQ_ID=(typeof HISTS_REQ_ID==="number"?HISTS_REQ_ID:0)+1;
  var reqId=HISTS_REQ_ID;
- _ef(mUrl,true).then(function(r){var et=_er(r);if(r.status===304){_es(mUrl,et);return null;}if(!r.ok)throw new Error(r.status);return r.json().then(function(d){return {d:d,et:et};});}).then(function(res){
+ _ef(mUrl,true).then(function(r){var et=_er(r);if(r.status===304){_es(mUrl,et);return {notModified:true};}if(!r.ok)throw new Error(r.status);return r.json().then(function(d){return {d:d,et:et};});}).then(function(res){
   if(!res)return;
+  if(res.notModified){if(DRAWK&&!DRAW_PENDING&&$("drawer")&&$("drawer").style.display==="block")openDrawer(DRAWK,{refresh:true});return;}
   var d=res.d;
   if(!d||typeof d!=="object"||Array.isArray(d))return;
   _es(mUrl,res.et);
