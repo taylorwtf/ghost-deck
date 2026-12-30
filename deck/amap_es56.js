@@ -33,6 +33,29 @@ const safeImageUrl = (u) => {
   if (!/^[a-z][a-z0-9+.-]*:/i.test(s) && !s.startsWith("//")) return s;
   return null;
 };
+function safeStorageGet(key) {
+  try {
+    return localStorage.getItem(key);
+  } catch (e) {
+    return null;
+  }
+}
+function safeStorageSet(key, value) {
+  try {
+    localStorage.setItem(key, value);
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
+function safeStorageRemove(key) {
+  try {
+    localStorage.removeItem(key);
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
 function readFileText(file) {
   if (file && typeof file.text === "function") {
     return file.text();
@@ -804,6 +827,14 @@ function isValidCandidatePolygon(origPts, candPts) {
   return isSimplePolygon(candPts);
 }
 class MapCore {
+  static _storageGet(key) {
+    if (typeof safeStorageGet === "function") return safeStorageGet(key);
+    try {
+      return localStorage.getItem(key);
+    } catch (e) {
+      return null;
+    }
+  }
   constructor(root, opts) {
     opts = opts || {};
     this.kiosk = !!opts.kiosk;
@@ -1037,7 +1068,7 @@ class MapCore {
   voiceInit() {
     this._voiceInited = true;
     this._voiceGen = (this._voiceGen || 0) + 1;
-    this.voiceUrl = MapCore.normalizeVoiceUrl(localStorage.getItem("amap_voice"));
+    this.voiceUrl = MapCore.normalizeVoiceUrl(MapCore._storageGet("amap_voice"));
     this._vReply = "";
     this._vState = "offline";
     this._vRendered = null;
@@ -1056,7 +1087,7 @@ class MapCore {
     const b = this.el("#bHermes");
     if (!b) return;
     const hico = b.querySelector(".hico");
-    const safeArt = safeImageUrl(localStorage.getItem("amap_icon"));
+    const safeArt = safeImageUrl(MapCore._storageGet("amap_icon"));
     hico.textContent = "";
     if (safeArt) {
       const img = document.createElement("img");
@@ -1516,7 +1547,7 @@ class MapCore {
     } else if (Array.isArray(colorV) && colorV.length === 2 && typeof colorV[0] === "number" && isFinite(colorV[0]) && typeof colorV[1] === "number" && isFinite(colorV[1]) && this.canColor(e)) {
       d.hs_color = [Math.round(colorV[0]), Math.round(Math.max(0, Math.min(100, colorV[1])))];
     }
-    if ((d.brightness != null || d.kelvin != null || d.hs_color != null) && localStorage.getItem("amap_bmode") === "transition") {
+    if ((d.brightness != null || d.kelvin != null || d.hs_color != null) && MapCore._storageGet("amap_bmode") === "transition") {
       d.transition = 0.4;
     }
     return this.call("turn_on", d);
@@ -4593,6 +4624,32 @@ class RestBridge {
     this._saveResolve = null;
     this.init();
   }
+  static _storageGet(key) {
+    if (typeof safeStorageGet === "function") return safeStorageGet(key);
+    try {
+      return localStorage.getItem(key);
+    } catch (e) {
+      return null;
+    }
+  }
+  static _storageSet(key, value) {
+    if (typeof safeStorageSet === "function") return safeStorageSet(key, value);
+    try {
+      localStorage.setItem(key, value);
+      return true;
+    } catch (e) {
+      return false;
+    }
+  }
+  static _storageRemove(key) {
+    if (typeof safeStorageRemove === "function") return safeStorageRemove(key);
+    try {
+      localStorage.removeItem(key);
+      return true;
+    } catch (e) {
+      return false;
+    }
+  }
   static tokenFromSession() {
     try {
       const j = JSON.parse(localStorage.getItem("hassTokens") || "null");
@@ -4605,11 +4662,9 @@ class RestBridge {
     return this.base === location.origin + "/ham";
   }
   init() {
-    this.base = (localStorage.getItem("amap_origin") || location.origin).replace(/\/$/, "");
-    try {
-      localStorage.removeItem("amap_token");
-    } catch (e) {
-    }
+    var defaultOrigin = typeof window !== "undefined" && window && window.__AMAP_DEFAULT_ORIGIN ? window.__AMAP_DEFAULT_ORIGIN : location.origin;
+    this.base = (RestBridge._storageGet("amap_origin") || defaultOrigin).replace(/\/$/, "");
+    RestBridge._storageRemove("amap_token");
     this.token = this.isProxyBase() ? null : RestBridge.tokenFromSession();
     this.core.setBridge(this);
     if (!this._visBound && typeof document !== "undefined" && document.addEventListener) {
@@ -4801,7 +4856,7 @@ class RestBridge {
       const tok = (t || "").trim();
       if (!tok) throw new Error("credential empty");
       this.token = tok;
-      localStorage.setItem("amap_token", tok);
+      RestBridge._storageSet("amap_token", tok);
       return this.connect();
     }).catch((e) => {
       this.connected = false;
@@ -5214,7 +5269,7 @@ class RestBridge {
     });
   }
   stamp() {
-    localStorage.setItem("amap_layout_at", String(Date.now()));
+    RestBridge._storageSet("amap_layout_at", String(Date.now()));
   }
   _persistSyncedLayout(layout, successMessage, gen) {
     var self = this;
@@ -5263,10 +5318,11 @@ class RestBridge {
       return;
     }
     const storeAt = Date.parse(j.at || "") || 0;
-    const localAt = parseInt(localStorage.getItem("amap_layout_at") || "0", 10);
-    if (localAt > storeAt + 5e3 && localStorage.getItem("amap_layout")) {
+    const localAt = parseInt(RestBridge._storageGet("amap_layout_at") || "0", 10);
+    var savedLayoutRaw = localAt > storeAt + 5e3 ? RestBridge._storageGet("amap_layout") : null;
+    if (savedLayoutRaw) {
       try {
-        const l = JSON.parse(localStorage.getItem("amap_layout"));
+        const l = JSON.parse(savedLayoutRaw);
         if (validateLayout(l) && l.rooms.length > 0) {
           core.L = l;
           if (typeof core.mergeEntities === "function") core.mergeEntities();
@@ -5336,32 +5392,32 @@ class RestBridge {
   }
   settings() {
     return {
-      token: localStorage.getItem("amap_token") || "",
-      origin: localStorage.getItem("amap_origin") || "",
-      voiceUrl: RestBridge.normalizeVoiceUrl(localStorage.getItem("amap_voice") || ""),
-      bmode: localStorage.getItem("amap_bmode") || "instant",
+      token: RestBridge._storageGet("amap_token") || "",
+      origin: RestBridge._storageGet("amap_origin") || "",
+      voiceUrl: RestBridge.normalizeVoiceUrl(RestBridge._storageGet("amap_voice") || ""),
+      bmode: RestBridge._storageGet("amap_bmode") || "instant",
       status: `${this.base} \xB7 ${this.connected ? "connected, " + Object.keys(this.core.states).filter((k) => k.startsWith("light.")).length + " lights" : "not connected"}`
     };
   }
   applySettings(s) {
-    if (s.token) localStorage.setItem("amap_token", s.token);
-    else localStorage.removeItem("amap_token");
-    if (s.origin) localStorage.setItem("amap_origin", s.origin);
-    else localStorage.removeItem("amap_origin");
+    if (s.token) RestBridge._storageSet("amap_token", s.token);
+    else RestBridge._storageRemove("amap_token");
+    if (s.origin) RestBridge._storageSet("amap_origin", s.origin);
+    else RestBridge._storageRemove("amap_origin");
     if (Object.prototype.hasOwnProperty.call(s, "voiceUrl")) {
       const rawVoice = typeof s.voiceUrl === "string" ? s.voiceUrl.trim() : "";
       if (!rawVoice) {
-        localStorage.removeItem("amap_voice");
+        RestBridge._storageRemove("amap_voice");
       } else {
         const cleanVoice = RestBridge.normalizeVoiceUrl(rawVoice);
         if (cleanVoice) {
-          localStorage.setItem("amap_voice", cleanVoice);
+          RestBridge._storageSet("amap_voice", cleanVoice);
         } else if (this.core && this.core.toast) {
           this.core.toast("voice URL must start with http:// or https://", true);
         }
       }
     }
-    localStorage.setItem("amap_bmode", s.bmode || "instant");
+    RestBridge._storageSet("amap_bmode", s.bmode || "instant");
     var prevBase = this.base;
     var prevToken = this.token;
     var nextToken = s.token || RestBridge.tokenFromSession();
