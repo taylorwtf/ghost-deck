@@ -286,6 +286,50 @@ def parse_scan_results(raw: str) -> List[Dict[str, Any]]:
     return list(by_bssid.values())
 
 
+def _parse_proc_wireless_row(
+    dev: str,
+    rest: str,
+) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """Parse a single /proc/net/wireless interface row."""
+    parts = rest.split()
+    if len(parts) < 3:
+        return None, "PROC_WIRELESS_MALFORMED"
+
+    try:
+        if len(parts) >= 4:
+            # Standard Linux /proc/net/wireless: status, link, level, noise
+            link = float(parts[1].rstrip("."))
+            raw_level = float(parts[2].rstrip("."))
+            raw_noise = float(parts[3].rstrip("."))
+        else:
+            # Compact 3-field fallback (link, level, noise)
+            link = float(parts[0].rstrip("."))
+            raw_level = float(parts[1].rstrip("."))
+            raw_noise = float(parts[2].rstrip("."))
+    except ValueError:
+        return None, "PROC_WIRELESS_PARSE_ERROR"
+
+    # Disconnected interfaces commonly report link=0, level=0 or level=-256
+    if raw_level == 0.0 or raw_level <= -256.0:
+        return None, "WIFI_DISCONNECTED"
+
+    # Handle WEXT unsigned 8-bit dBm representation (e.g., 204 -> -52 dBm)
+    rssi = raw_level - 256.0 if (128.0 < raw_level <= 255.0 and link > 0.0) else raw_level
+
+    if not is_valid_rssi(rssi):
+        return None, "WIFI_DISCONNECTED"
+
+    reading: Dict[str, Any] = {
+        "rssi_dbm": rssi,
+        "link_quality": link,
+        "source": "proc_wireless",
+        "interface": dev,
+    }
+    if math.isfinite(raw_noise) and MIN_VALID_NOISE_DBM <= raw_noise < MAX_VALID_NOISE_DBM:
+        reading["noise_dbm"] = raw_noise
+    return reading, None
+
+
 def read_proc_wireless(
     proc_path: str = DEFAULT_PROC_WIRELESS,
     iface: str = DEFAULT_IFACE,
@@ -302,57 +346,34 @@ def read_proc_wireless(
     except OSError:
         return None, "PROC_WIRELESS_UNAVAILABLE"
 
+    exact_row: Optional[Tuple[str, str]] = None
+    fallback_rows: List[Tuple[str, str]] = []
+    allow_fallback = not iface or iface == "wlan0"
+
     for line in lines:
         s = line.strip()
         if ":" not in s:
             continue
         dev, rest = s.split(":", 1)
         dev = dev.strip()
-        if iface:
-            if dev != iface and not (iface == "wlan0" and dev.startswith("wlan")):
-                continue
-        elif not dev.startswith("wlan"):
-            continue
+        if iface and dev == iface:
+            if exact_row is None:
+                exact_row = (dev, rest)
+        elif allow_fallback and dev.startswith("wlan"):
+            fallback_rows.append((dev, rest))
 
-        parts = rest.split()
-        if len(parts) < 3:
-            return None, "PROC_WIRELESS_MALFORMED"
+    if exact_row is not None:
+        return _parse_proc_wireless_row(*exact_row)
 
-        try:
-            if len(parts) >= 4:
-                # Standard Linux /proc/net/wireless: status, link, level, noise
-                link = float(parts[1].rstrip("."))
-                raw_level = float(parts[2].rstrip("."))
-                raw_noise = float(parts[3].rstrip("."))
-            else:
-                # Compact 3-field fallback (link, level, noise)
-                link = float(parts[0].rstrip("."))
-                raw_level = float(parts[1].rstrip("."))
-                raw_noise = float(parts[2].rstrip("."))
-        except ValueError:
-            return None, "PROC_WIRELESS_PARSE_ERROR"
+    first_error: Optional[str] = None
+    for dev, rest in fallback_rows:
+        reading, reason = _parse_proc_wireless_row(dev, rest)
+        if reading is not None:
+            return reading, None
+        if first_error is None and reason is not None:
+            first_error = reason
 
-        # Disconnected interfaces commonly report link=0, level=0 or level=-256
-        if raw_level == 0.0 or raw_level <= -256.0:
-            return None, "WIFI_DISCONNECTED"
-
-        # Handle WEXT unsigned 8-bit dBm representation (e.g., 204 -> -52 dBm)
-        rssi = raw_level - 256.0 if (128.0 < raw_level <= 255.0 and link > 0.0) else raw_level
-
-        if not is_valid_rssi(rssi):
-            return None, "WIFI_DISCONNECTED"
-
-        reading: Dict[str, Any] = {
-            "rssi_dbm": rssi,
-            "link_quality": link,
-            "source": "proc_wireless",
-            "interface": dev,
-        }
-        if math.isfinite(raw_noise) and MIN_VALID_NOISE_DBM <= raw_noise < MAX_VALID_NOISE_DBM:
-            reading["noise_dbm"] = raw_noise
-        return reading, None
-
-    return None, "WIFI_DISCONNECTED"
+    return None, first_error or "WIFI_DISCONNECTED"
 
 
 def _recv_dgram(sock: Any, bufsize: int) -> Tuple[bytes, bool]:

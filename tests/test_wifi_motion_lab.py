@@ -256,6 +256,127 @@ class TestWifiMotionLabParsing(unittest.TestCase):
         self.assertIsNone(reading)
         self.assertEqual(err, "WIFI_DISCONNECTED")
 
+    def test_read_proc_wireless_prefers_exact_wlan0_over_preceding_wlan1(self):
+        td = tempfile.mkdtemp(prefix="mlab_proc_")
+        self.addCleanup(shutil.rmtree, td, True)
+        proc_file = os.path.join(td, "wireless")
+
+        # Disconnected wlan1 above live wlan0
+        with open(proc_file, "w", encoding="utf-8") as fh:
+            fh.write(
+                "Inter-| sta-|   Quality        |\n"
+                " wlan1: 0000    0.    0.  -256  0 0 0 0 0 0\n"
+                " wlan0: 0000   58.  -52.  -95.  0 0 0 0 0 0\n"
+            )
+        reading, err = wml.read_proc_wireless(proc_file, "wlan0")
+        self.assertIsNone(err)
+        self.assertEqual(reading["interface"], "wlan0")
+        self.assertEqual(reading["rssi_dbm"], -52.0)
+
+        # Live wlan1 above live wlan0
+        with open(proc_file, "w", encoding="utf-8") as fh:
+            fh.write(
+                "Inter-| sta-|   Quality        |\n"
+                " wlan1: 0000   32.  -78.  -95.  0 0 0 0 0 0\n"
+                " wlan0: 0000   58.  -52.  -95.  0 0 0 0 0 0\n"
+            )
+        reading, err = wml.read_proc_wireless(proc_file, "wlan0")
+        self.assertIsNone(err)
+        self.assertEqual(reading["interface"], "wlan0")
+        self.assertEqual(reading["rssi_dbm"], -52.0)
+
+        # Malformed wlan1 above live wlan0
+        with open(proc_file, "w", encoding="utf-8") as fh:
+            fh.write(
+                "Inter-| sta-|   Quality        |\n"
+                " wlan1: 0000\n"
+                " wlan0: 0000   58.  -52.  -95.  0 0 0 0 0 0\n"
+            )
+        reading, err = wml.read_proc_wireless(proc_file, "wlan0")
+        self.assertIsNone(err)
+        self.assertEqual(reading["interface"], "wlan0")
+        self.assertEqual(reading["rssi_dbm"], -52.0)
+
+    def test_read_proc_wireless_exact_disconnected_does_not_switch_radio(self):
+        td = tempfile.mkdtemp(prefix="mlab_proc_")
+        self.addCleanup(shutil.rmtree, td, True)
+        proc_file = os.path.join(td, "wireless")
+        with open(proc_file, "w", encoding="utf-8") as fh:
+            fh.write(
+                "Inter-| sta-|   Quality        |\n"
+                " wlan0: 0000    0.    0.  -256  0 0 0 0 0 0\n"
+                " wlan1: 0000   55.  -58.  -95.  0 0 0 0 0 0\n"
+            )
+        reading, err = wml.read_proc_wireless(proc_file, "wlan0")
+        self.assertIsNone(reading)
+        self.assertEqual(err, "WIFI_DISCONNECTED")
+
+    def test_read_proc_wireless_fallback_when_wlan0_absent(self):
+        td = tempfile.mkdtemp(prefix="mlab_proc_")
+        self.addCleanup(shutil.rmtree, td, True)
+        proc_file = os.path.join(td, "wireless")
+
+        # Fallback to live wlan1 when wlan0 is absent
+        with open(proc_file, "w", encoding="utf-8") as fh:
+            fh.write(
+                "Inter-| sta-|   Quality        |\n"
+                " wlan1: 0000   44.  -63.  -95.  0 0 0 0 0 0\n"
+            )
+        reading, err = wml.read_proc_wireless(proc_file, "wlan0")
+        self.assertIsNone(err)
+        self.assertEqual(reading["interface"], "wlan1")
+        self.assertEqual(reading["rssi_dbm"], -63.0)
+
+        # Fallback skips broken/disconnected wlan1 and returns live wlan2
+        with open(proc_file, "w", encoding="utf-8") as fh:
+            fh.write(
+                "Inter-| sta-|   Quality        |\n"
+                " wlan1: 0000    0.    0.  -256  0 0 0 0 0 0\n"
+                " wlan2: 0000   40.  -66.  -95.  0 0 0 0 0 0\n"
+            )
+        reading, err = wml.read_proc_wireless(proc_file, "wlan0")
+        self.assertIsNone(err)
+        self.assertEqual(reading["interface"], "wlan2")
+        self.assertEqual(reading["rssi_dbm"], -66.0)
+
+        # All fallback rows failing returns first error reason
+        with open(proc_file, "w", encoding="utf-8") as fh:
+            fh.write(
+                "Inter-| sta-|   Quality        |\n"
+                " wlan1: 0000\n"
+                " wlan2: 0000    0.    0.  -256  0 0 0 0 0 0\n"
+            )
+        reading, err = wml.read_proc_wireless(proc_file, "wlan0")
+        self.assertIsNone(reading)
+        self.assertEqual(err, "PROC_WIRELESS_MALFORMED")
+
+    def test_read_proc_wireless_explicit_non_wlan0_iface(self):
+        td = tempfile.mkdtemp(prefix="mlab_proc_")
+        self.addCleanup(shutil.rmtree, td, True)
+        proc_file = os.path.join(td, "wireless")
+
+        # Matches explicit wlan1 even when wlan0 is listed first
+        with open(proc_file, "w", encoding="utf-8") as fh:
+            fh.write(
+                "Inter-| sta-|   Quality        |\n"
+                " wlan0: 0000   58.  -52.  -95.  0 0 0 0 0 0\n"
+                " wlan1: 0000   41.  -67.  -95.  0 0 0 0 0 0\n"
+            )
+        reading, err = wml.read_proc_wireless(proc_file, "wlan1")
+        self.assertIsNone(err)
+        self.assertEqual(reading["interface"], "wlan1")
+        self.assertEqual(reading["rssi_dbm"], -67.0)
+
+        # Does not fall back to wlan0 when explicit wlan1 is absent
+        with open(proc_file, "w", encoding="utf-8") as fh:
+            fh.write(
+                "Inter-| sta-|   Quality        |\n"
+                " wlan0: 0000   58.  -52.  -95.  0 0 0 0 0 0\n"
+            )
+        reading, err = wml.read_proc_wireless(proc_file, "wlan1")
+        self.assertIsNone(reading)
+        self.assertEqual(err, "WIFI_DISCONNECTED")
+
     def test_parse_wpa_status_bssid_and_state(self):
         raw = (
             "bssid=AA:BB:CC:DD:EE:01\n"
