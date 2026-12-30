@@ -2270,8 +2270,18 @@ function makeNode(tag) {
     title: "",
     style: {},
     dataset: {},
+    attrs: {},
     children: [],
     parentNode: null,
+    setAttribute(k, v) {
+      this.attrs[k] = String(v);
+    },
+    getAttribute(k) {
+      return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null;
+    },
+    removeAttribute(k) {
+      delete this.attrs[k];
+    },
     get firstChild() {
       return this.children.length ? this.children[0] : null;
     },
