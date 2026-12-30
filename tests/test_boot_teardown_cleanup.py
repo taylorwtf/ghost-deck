@@ -105,6 +105,56 @@ class TestBootTeardownCleanupStatic(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, f"acorn --ecma5 failed: {proc.stderr}")
 
+    def test_auth_input_and_boot_keydown_guards_static_and_es5(self):
+        auth_body = _extract_function_body(
+            self.html, "window.showDeckAuthPrompt=function(reasonMsg)"
+        )
+        keydown_body = _extract_function_body(self.html, "function onBootKeydown(ev)")
+
+        # Auth input Enter handler stops propagation and prevents default before submit()
+        self.assertIn('ev.key==="Enter"||ev.keyCode===13', auth_body)
+        self.assertIn("ev.preventDefault()", auth_body)
+        self.assertIn("ev.stopPropagation()", auth_body)
+        self.assertLess(
+            auth_body.index("ev.stopPropagation()"),
+            auth_body.index("submit();}}"),
+            "ev.stopPropagation() must run before submit()",
+        )
+
+        # onBootKeydown guards against defaultPrevented, #deckAuthOverlay, and editable focus
+        self.assertIn("ev.defaultPrevented", keydown_body)
+        self.assertIn('getElementById("deckAuthOverlay")', keydown_body)
+        self.assertIn('typeof isEditableTarget==="function"', keydown_body)
+        self.assertIn('"INPUT"', keydown_body)
+        self.assertIn('"TEXTAREA"', keydown_body)
+        self.assertIn('"SELECT"', keydown_body)
+        self.assertIn("document.activeElement", keydown_body)
+
+        # Strict Chrome 56 ES5 compliance on showDeckAuthPrompt and onBootKeydown
+        for name, body in (
+            ("showDeckAuthPrompt", auth_body),
+            ("onBootKeydown", keydown_body),
+        ):
+            self.assertNotRegex(body, r"\b(?:let|const)\s+", f"ES6 declaration in {name}")
+            self.assertNotIn("=>", body, f"Arrow function in {name}")
+            self.assertNotIn("`", body, f"Template literal in {name}")
+
+        acorn_bin = shutil.which("acorn") or "/opt/npm-tools/node_modules/.bin/acorn"
+        if os.path.exists(acorn_bin):
+            wrapped = f"(function(reasonMsg){auth_body});"
+            proc = subprocess.run(
+                [acorn_bin, "--ecma5", "--silent"],
+                input=wrapped,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(
+                proc.returncode,
+                0,
+                f"acorn --ecma5 failed on showDeckAuthPrompt: {proc.stderr}",
+            )
+
 
 @unittest.skipIf(NODE_BIN is None, "node is not installed")
 class TestBootTeardownCleanupNode(unittest.TestCase):
@@ -457,6 +507,142 @@ vm.runInNewContext(code, sandbox);
                 self.assertEqual(post["canvasWidth"], 0)
                 self.assertEqual(post["canvasHeight"], 0)
 
+    def test_boot_keydown_guards_in_node_vm(self):
+        harness = r"""
+const fs = require("fs");
+const vm = require("vm");
+const payload = JSON.parse(fs.readFileSync(0, "utf8"));
+
+function runCase(cfg) {
+  let bzParent = { removeChild(c) { if (c) c.parentNode = null; } };
+  let bzClass = "";
+  const bz = {
+    id: "bootz",
+    parentNode: bzParent,
+    style: {},
+    get className() { return bzClass; },
+    set className(v) { bzClass = String(v); },
+    addEventListener() {},
+    removeEventListener() {}
+  };
+  const cv = {
+    id: "bootCanvas",
+    parentNode: bz,
+    width: 1920,
+    height: 1200,
+    getBoundingClientRect() { return { left: 0, top: 0, width: 1920, height: 1200 }; },
+    getContext() {
+      return {
+        setTransform() {}, clearRect() {}, fillRect() {}, strokeRect() {},
+        beginPath() {}, moveTo() {}, lineTo() {}, closePath() {}, stroke() {}, fill() {},
+        save() {}, restore() {}, rect() {}, clip() {}, fillText() {},
+        measureText(t) { return { width: String(t).length * 6 }; },
+        fillStyle: "", strokeStyle: "", lineWidth: 1, font: "", textAlign: "left"
+      };
+    }
+  };
+  const elems = { bootz: bz, bootCanvas: cv };
+  const docListeners = {};
+  let isEditableCalls = 0;
+  const sandbox = {
+    Date: { now: () => 1000 },
+    Math, Float32Array, Array, Error, parseFloat, isFinite,
+    SND: false, M: null,
+    HUD_SCOPE_PLOT: { W: 1920, H: 400, pL: 64, pR: 1856, baseNear: 360, baseFar: 120, peakH: 200, pIn: 84 },
+    SPEC_PROJ: {
+      BANDS: [{ label: "LTE", compactLabel: "LTE", tinyLabel: "L" }],
+      mapBin: () => 40, bandForBin: () => ({ divStart: 0, divEnd: 120 }),
+      binToMhz: () => 2437, calloutTag: (l) => l
+    },
+    isValidSig: (v) => typeof v === "number" && isFinite(v),
+    bandOf: () => "B2",
+    bandFreq: () => ({ dl: "1960" }),
+    setView: () => {},
+    $: (id) => elems[id] || null,
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    requestAnimationFrame: () => 1,
+    cancelAnimationFrame: () => {},
+    navigator: { userAgent: "Mozilla/5.0 (X11; Linux x86_64) Chrome/120.0.0.0" },
+    document: {
+      activeElement: cfg.activeElement || null,
+      getElementById(id) {
+        if (id === "deckAuthOverlay" && cfg.hasAuthOverlay) return { id: "deckAuthOverlay" };
+        return elems[id] || null;
+      },
+      addEventListener(type, fn) { (docListeners[type] = docListeners[type] || []).push(fn); },
+      removeEventListener(type, fn) {
+        if (!docListeners[type]) return;
+        docListeners[type] = docListeners[type].filter(f => f !== fn);
+      }
+    },
+    window: {
+      innerWidth: 1920, innerHeight: 1200,
+      addEventListener() {}, removeEventListener() {}
+    },
+    fetch: () => Promise.resolve({ ok: true, json: () => Promise.resolve({}) })
+  };
+  if (cfg.defineIsEditableTarget) {
+    sandbox.isEditableTarget = function(el) {
+      isEditableCalls++;
+      return !!(el && el.customEditable);
+    };
+  }
+  vm.runInNewContext(payload.code, sandbox);
+  (docListeners.keydown || []).slice().forEach(fn => fn(cfg.event));
+  return { morphed: bzClass === "morph", isEditableCalls };
+}
+
+const results = {
+  defaultPrevented: runCase({ event: { key: "Enter", keyCode: 13, defaultPrevented: true } }),
+  authOverlayWithButtonFocus: runCase({
+    hasAuthOverlay: true,
+    activeElement: { tagName: "BUTTON" },
+    event: { key: "Enter", keyCode: 13, target: { tagName: "BUTTON" } }
+  }),
+  inputTargetFallback: runCase({
+    event: { key: "Enter", keyCode: 13, target: { tagName: "INPUT" } }
+  }),
+  textareaActiveFallback: runCase({
+    activeElement: { tagName: "TEXTAREA" },
+    event: { key: "Enter", keyCode: 13, target: { tagName: "BODY" } }
+  }),
+  selectTargetFallback: runCase({
+    event: { key: "Enter", keyCode: 13, target: { tagName: "SELECT" } }
+  }),
+  contentEditableTextNodeFallback: runCase({
+    event: { key: "Enter", keyCode: 13, target: { nodeType: 3, parentNode: { isContentEditable: true } } }
+  }),
+  delegatesToIsEditableTarget: runCase({
+    defineIsEditableTarget: true,
+    event: { key: "Enter", keyCode: 13, target: { tagName: "DIV", customEditable: true } }
+  }),
+  unblockedNormalEnter: runCase({
+    activeElement: { tagName: "BODY" },
+    event: { key: "Enter", keyCode: 13, target: { tagName: "BODY" } }
+  })
+};
+console.log(JSON.stringify(results));
+"""
+        proc = subprocess.run(
+            [NODE_BIN, "-e", harness],
+            input=json.dumps({"code": self.boot_iife}),
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, f"Node guard test failed: {proc.stderr}\n{proc.stdout}")
+        res = json.loads(proc.stdout.strip())
+        self.assertFalse(res["defaultPrevented"]["morphed"])
+        self.assertFalse(res["authOverlayWithButtonFocus"]["morphed"])
+        self.assertFalse(res["inputTargetFallback"]["morphed"])
+        self.assertFalse(res["textareaActiveFallback"]["morphed"])
+        self.assertFalse(res["selectTargetFallback"]["morphed"])
+        self.assertFalse(res["contentEditableTextNodeFallback"]["morphed"])
+        self.assertFalse(res["delegatesToIsEditableTarget"]["morphed"])
+        self.assertGreaterEqual(res["delegatesToIsEditableTarget"]["isEditableCalls"], 1)
+        self.assertTrue(res["unblockedNormalEnter"]["morphed"])
+
 
 @unittest.skipIf(sync_playwright is None, "playwright is not installed")
 class TestBootTeardownCleanupBrowser(unittest.TestCase):
@@ -572,6 +758,74 @@ class TestBootTeardownCleanupBrowser(unittest.TestCase):
         try:
             page.keyboard.press("Enter")
             self._assert_clean_after_exit(page, errors)
+        finally:
+            ctx.close()
+
+    def test_auth_overlay_enter_in_input_and_button_keeps_boot_splash_intact(self):
+        def return_401_challenge(page):
+            def handle_401(route):
+                route.fulfill(
+                    status=401,
+                    headers={"WWW-Authenticate": 'Bearer realm="ghost-deck"'},
+                    content_type="application/json",
+                    body='{"error":"unauthorized"}',
+                )
+
+            page.route("**/api/**", handle_401)
+
+        ctx, page, errors = self._open_instrumented_boot_page(
+            custom_routes=return_401_challenge
+        )
+        try:
+            page.wait_for_selector("#deckAuthOverlay", state="visible", timeout=5000)
+            page.wait_for_selector("#deckAuthInput", state="visible", timeout=5000)
+
+            # Press Enter inside #deckAuthInput with empty token
+            page.locator("#deckAuthInput").focus()
+            page.keyboard.press("Enter")
+            page.wait_for_timeout(600)
+
+            after_input_enter = page.evaluate(
+                """() => {
+                    var bz = document.getElementById('bootz');
+                    var ov = document.getElementById('deckAuthOverlay');
+                    var err = document.getElementById('deckAuthErr');
+                    return {
+                        bootExists: !!bz,
+                        bootClass: bz ? bz.className : null,
+                        overlayExists: !!ov,
+                        errText: err ? err.textContent : ''
+                    };
+                }"""
+            )
+            self.assertTrue(after_input_enter["bootExists"], "#bootz must remain intact")
+            self.assertNotEqual(after_input_enter["bootClass"], "morph")
+            self.assertTrue(after_input_enter["overlayExists"])
+            self.assertIn("Bearer token is required.", after_input_enter["errText"])
+
+            # Press Enter while #deckAuthBtn has focus
+            page.locator("#deckAuthBtn").focus()
+            page.keyboard.press("Enter")
+            page.wait_for_timeout(600)
+
+            after_btn_enter = page.evaluate(
+                """() => {
+                    var bz = document.getElementById('bootz');
+                    var ov = document.getElementById('deckAuthOverlay');
+                    return {
+                        bootExists: !!bz,
+                        bootClass: bz ? bz.className : null,
+                        overlayExists: !!ov
+                    };
+                }"""
+            )
+            self.assertTrue(
+                after_btn_enter["bootExists"],
+                "#bootz must remain intact when pressing Enter on #deckAuthBtn",
+            )
+            self.assertNotEqual(after_btn_enter["bootClass"], "morph")
+            self.assertTrue(after_btn_enter["overlayExists"])
+            self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
         finally:
             ctx.close()
 
