@@ -6439,7 +6439,7 @@ $("repCopy").onclick=function(){var t=document.createRange();t.selectNodeContent
 /* Always land on HUD from splash; scenes only switch on explicit operator action */
 // ================= NG12-NG15: OPERATOR RIG, GROK STUDIO & TACTILE AUDIO =================
 (function(){
- var OP_STATE={active:null,items:[],grok_ready:false,generating:false,img:null,imgReady:false,imgError:false,imgSeq:0,alertPulse:0,lastBlink:0,blinkT:0,frame:0,lastTs:0,animT:0,domAcc:0};
+ var OP_STATE={active:null,items:[],grok_ready:false,generating:false,img:null,imgReady:false,imgError:false,imgSrc:"",imgSeq:0,alertPulse:0,lastBlink:0,blinkT:0,frame:0,lastTs:0,animT:0,domAcc:0};
  var OP_RAF=0;
  function scheduleOpRig(){
   if(VIEW!=="hud"||document.hidden||OP_RAF)return;
@@ -6480,11 +6480,16 @@ $("repCopy").onclick=function(){var t=document.createRange();t.selectNodeContent
     }
    }
   }
+  if(op.portrait&&op.portrait===OP_STATE.imgSrc&&!OP_STATE.imgError){
+   if(typeof scheduleOpRig==="function")scheduleOpRig();
+   return;
+  }
   var seq=(OP_STATE.imgSeq||0)+1;
   OP_STATE.imgSeq=seq;
   OP_STATE.imgReady=false;
   OP_STATE.imgError=false;
   if(op.portrait){
+   OP_STATE.imgSrc=op.portrait;
    var im=new Image();
    im.onload=function(){
     if(OP_STATE.imgSeq!==seq)return;
@@ -6502,6 +6507,7 @@ $("repCopy").onclick=function(){var t=document.createRange();t.selectNodeContent
    };
    im.src=op.portrait+(op.portrait.indexOf("?")>=0?"&":"?")+"t="+Date.now();
   }else{
+   OP_STATE.imgSrc="";
    OP_STATE.img=null;
    OP_STATE.imgError=true;
    scheduleOpRig();
@@ -6704,6 +6710,7 @@ $("repCopy").onclick=function(){var t=document.createRange();t.selectNodeContent
     else if(opPaused){st.textContent="PAUSED";st.style.color="#f5b041";}
     else if(opStale){st.textContent="STALE";st.style.color="#f5b041";}
     else if(hoverLive||DRAWK){st.textContent="TARGET LOCK";st.style.color="#2dccd3";}
+    else if(isSleep){st.textContent="SLEEP";st.style.color="#8b97ad";}
     else{st.textContent=liveN>0?("TRACKING "+liveN):"STANDBY";st.style.color="#2dccd3";}
    }
   }

@@ -967,12 +967,14 @@ class TestSleepSceneQuietingBrowser(unittest.TestCase):
                 """() => ({
                     hudFrames: HUD_FRM - window.__hudFrmStart,
                     opDraws: window.__drawCounts.op,
-                    opState: document.getElementById('opState').textContent
+                    opState: document.getElementById('opState').textContent,
+                    opStateColor: getComputedStyle(document.getElementById('opState')).color
                 })"""
             )
             self.assertEqual(while_fresh["hudFrames"], 0)
             self.assertEqual(while_fresh["opDraws"], 0)
-            self.assertEqual(while_fresh["opState"], "TRACKING 1")
+            self.assertEqual(while_fresh["opState"], "SLEEP")
+            self.assertEqual(while_fresh["opStateColor"], "rgb(139, 151, 173)")
 
             page.evaluate(
                 """() => {
@@ -1043,7 +1045,8 @@ class TestSleepSceneQuietingBrowser(unittest.TestCase):
                     wfDirty: HUD_WF_DIRTY,
                     sleepDirty: HUD_SLEEP_DIRTY,
                     hudTexts: window.__hudTexts.slice(),
-                    opState: document.getElementById('opState').textContent
+                    opState: document.getElementById('opState').textContent,
+                    opStateColor: getComputedStyle(document.getElementById('opState')).color
                 })"""
             )
             self.assertEqual(after_hb_recover["hudFrames"], 1)
@@ -1053,7 +1056,8 @@ class TestSleepSceneQuietingBrowser(unittest.TestCase):
             self.assertFalse(after_hb_recover["sleepDirty"])
             self.assertIn("10s", after_hb_recover["hudTexts"])
             self.assertNotIn("STALE", after_hb_recover["hudTexts"])
-            self.assertEqual(after_hb_recover["opState"], "TRACKING 1")
+            self.assertEqual(after_hb_recover["opState"], "SLEEP")
+            self.assertEqual(after_hb_recover["opStateColor"], "rgb(139, 151, 173)")
 
             # Subsequent healthy heartbeat while fresh schedules zero HUD redraws.
             page.evaluate(
