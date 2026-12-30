@@ -3213,7 +3213,7 @@ function saveKeysEnabled(on){
 var KEYS_ENABLED=loadKeysEnabled();
 document.addEventListener("keydown",function(ev){
  var map={"[":function(){tmSet(Math.min(1440,(TM.on?tmMinAgo():0)+5));},"]":function(){tmSet(Math.max(0,(TM.on?tmMinAgo():0)-5));},"l":tmLive};
- if(ev.key==="Escape"){closeDrawer();if(typeof closePal==="function")closePal(true);else if($("pal"))$("pal").style.display="none";if(typeof window._closeOpDrawer==="function")window._closeOpDrawer(true);else{var opd=$("opDrawer");if(opd)opd.style.display="none";}if(typeof closeReport==="function")closeReport(true);else if($("rep"))$("rep").style.display="none";if(typeof tmIsOpen==="function"&&tmIsOpen()&&typeof tmClose==="function")tmClose(true);if(typeof HUD_PINNED_LOCK!=="undefined"&&HUD_PINNED_LOCK!==null){HUD_PINNED_LOCK=null;if(typeof HUD_OVERFLOW_CURSOR!=="undefined")HUD_OVERFLOW_CURSOR=-1;if(typeof clearHudHover==="function")clearHudHover(false);if(typeof scheduleHudScope==="function")scheduleHudScope();if(typeof window!=="undefined"&&typeof window._opSchedule==="function")window._opSchedule();}return;}
+ if(ev.key==="Escape"){closeDrawer();if(typeof closePal==="function")closePal(true);else if($("pal"))$("pal").style.display="none";if(typeof window!=="undefined"&&typeof window._closeOpDrawer==="function")window._closeOpDrawer(true);else{var opd=$("opDrawer");if(opd)opd.style.display="none";}if(typeof closeReport==="function")closeReport(true);else if($("rep"))$("rep").style.display="none";if(typeof tmIsOpen==="function"&&tmIsOpen()&&typeof tmClose==="function")tmClose(true);if(typeof HUD_PINNED_LOCK!=="undefined"&&HUD_PINNED_LOCK!==null){HUD_PINNED_LOCK=null;if(typeof HUD_OVERFLOW_CURSOR!=="undefined")HUD_OVERFLOW_CURSOR=-1;if(typeof clearHudHover==="function")clearHudHover(false);if(typeof scheduleHudScope==="function")scheduleHudScope();if(typeof window!=="undefined"&&typeof window._opSchedule==="function")window._opSchedule();}return;}
  if($("pal").style.display==="block"||isEditableTarget(document.activeElement)||isEditableTarget(ev.target))return;
  if(ev.ctrlKey||ev.metaKey)return;
  if(!KEYS_ENABLED&&!ev.altKey)return;
@@ -6644,6 +6644,13 @@ function runCmd(c){if(c==="sp")applyScene("patrol");else if(c==="sh")applyScene(
  else setView(c);}
 
 // ================= W6 SHIFT REPORT =================
+var REP_RETURN_FOCUS=null;
+function closeReport(restoreFocus){
+ var rp=$("rep"),wasOpen=!!(rp&&rp.style&&rp.style.display==="block");
+ if(rp)rp.style.display="none";
+ var rf=REP_RETURN_FOCUS;REP_RETURN_FOCUS=null;
+ if(wasOpen&&restoreFocus!==false&&rf&&typeof rf.focus==="function"){try{rf.focus();}catch(e){}}
+}
 function openReport(){var now=Date.now()/1000,cs=(INS&&INS.contacts)||{},i;
  var L=[],arr=(INS&&INS.arrivals)||[],ap=(INS&&INS.approaching)||[],rc=(INS&&INS.receding)||[];
  var silent=0;for(var k in cs)if(cs[k].last_ago>900&&cs[k].last_ago<5400)silent++;
@@ -6667,19 +6674,11 @@ function openReport(){var now=Date.now()/1000,cs=(INS&&INS.contacts)||{},i;
   for(var r4 in fe)L.push("  "+r4+": "+fe[r4]);}
  L.push("");
  L.push("WATCHED: "+(Object.keys(WATCH||{}).join(", ")||"none"));
- var REP_RETURN_FOCUS=null;
- function closeReport(restoreFocus){
-  var rp=$("rep"),wasOpen=!!(rp&&rp.style&&rp.style.display==="block");
-  if(rp)rp.style.display="none";
-  var rf=REP_RETURN_FOCUS;REP_RETURN_FOCUS=null;
-  if(wasOpen&&restoreFocus!==false&&rf&&typeof rf.focus==="function"){try{rf.focus();}catch(e){}}
- }
  $("repB").textContent=L.join("\n");
  if(typeof document!=="undefined"&&document.activeElement&&document.activeElement!==document.body)REP_RETURN_FOCUS=document.activeElement;
- $("rep").style.display="block";
- if(typeof $("rep").focus==="function"){try{$("rep").focus();}catch(e){}}
- window.closeReport=closeReport;}
-$("repX").onclick=function(){if(typeof window.closeReport==="function")window.closeReport(true);else $("rep").style.display="none";};
+ if(typeof setTimeout==="function"&&typeof $("rep").focus==="function"){setTimeout(function(){var r=$("rep");if(r&&r.style&&r.style.display==="block"){try{r.focus();}catch(e){}}},0);}
+ $("rep").style.display="block";}
+$("repX").onclick=function(){closeReport(true);};
 $("repCopy").onclick=function(){var t=document.createRange();t.selectNodeContents($("repB"));
  var sel=window.getSelection();sel.removeAllRanges();sel.addRange(t);
  try{document.execCommand("copy");toast("report copied");}catch(e){toast("select + copy manually");}};
