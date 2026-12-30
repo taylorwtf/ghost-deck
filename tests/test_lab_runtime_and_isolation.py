@@ -2530,6 +2530,162 @@ class TestExpandedRuntimeAndGates(unittest.TestCase):
                 f"is_strict_false should reject {non_false!r}",
             )
 
+    def test_shared_safe_file_readers_and_streaming_opener(self) -> None:
+        for sym in (
+            "FILE_READ_OK",
+            "FILE_READ_MISSING",
+            "FILE_READ_UNSAFE_PATH",
+            "FILE_READ_ERROR",
+            "FileReadBytesResult",
+            "FileReadTextResult",
+            "UnsafeFilePathError",
+            "read_regular_file_bytes_with_status",
+            "read_regular_file_text_with_status",
+            "open_regular_file_stream",
+        ):
+            self.assertIn(sym, runtime.__all__)
+
+        case_dir = Path(self.tmpdir) / "shared_safe_readers"
+        case_dir.mkdir()
+
+        reg_file = case_dir / "sample.txt"
+        reg_file.write_text("hello-tb-x704v\n", encoding="utf-8")
+
+        # OK bytes & text
+        b_res = runtime.read_regular_file_bytes_with_status(reg_file)
+        self.assertEqual(b_res.status, runtime.FILE_READ_OK)
+        self.assertEqual(b_res.data, b"hello-tb-x704v\n")
+        self.assertEqual(b_res.size_bytes, len(b"hello-tb-x704v\n"))
+        self.assertIsNone(b_res.reason)
+
+        t_res = runtime.read_regular_file_text_with_status(reg_file)
+        self.assertEqual(t_res.status, runtime.FILE_READ_OK)
+        self.assertEqual(t_res.text, "hello-tb-x704v\n")
+        self.assertEqual(t_res.size_bytes, len(b"hello-tb-x704v\n"))
+
+        # MISSING (ENOENT)
+        missing = case_dir / "does_not_exist.txt"
+        self.assertEqual(
+            runtime.read_regular_file_bytes_with_status(missing).status,
+            runtime.FILE_READ_MISSING,
+        )
+        self.assertEqual(
+            runtime.read_regular_file_text_with_status(missing).status,
+            runtime.FILE_READ_MISSING,
+        )
+        with self.assertRaises(FileNotFoundError):
+            with runtime.open_regular_file_stream(missing):
+                pass
+
+        # UNSAFE_PATH: symlink, broken symlink, FIFO, directory, /dev/null
+        sym_file = case_dir / "sym.txt"
+        os.symlink(reg_file, sym_file)
+        broken_sym = case_dir / "broken.txt"
+        os.symlink(case_dir / "absent_target.txt", broken_sym)
+        fifo_path = case_dir / "pipe.fifo"
+        os.mkfifo(fifo_path)
+        sub_dir = case_dir / "subdir"
+        sub_dir.mkdir()
+
+        unsafe_paths: list[Path] = [sym_file, broken_sym, fifo_path, sub_dir]
+        if os.path.exists("/dev/null"):
+            unsafe_paths.append(Path("/dev/null"))
+
+        for unsafe_path in unsafe_paths:
+            res_b = runtime.read_regular_file_bytes_with_status(unsafe_path)
+            self.assertEqual(
+                res_b.status,
+                runtime.FILE_READ_UNSAFE_PATH,
+                msg=f"Expected UNSAFE_PATH for {unsafe_path}, got {res_b}",
+            )
+            self.assertIsNone(res_b.data)
+            res_t = runtime.read_regular_file_text_with_status(unsafe_path)
+            self.assertEqual(res_t.status, runtime.FILE_READ_UNSAFE_PATH)
+            self.assertIsNone(res_t.text)
+            with self.assertRaises(runtime.UnsafeFilePathError):
+                with runtime.open_regular_file_stream(unsafe_path):
+                    pass
+
+        # ERROR: strict UTF-8 decoding failure
+        bad_utf8 = case_dir / "bad_utf8.txt"
+        bad_utf8.write_bytes(b"\xff\xfe\x00not-utf8")
+        bad_t = runtime.read_regular_file_text_with_status(bad_utf8)
+        self.assertEqual(bad_t.status, runtime.FILE_READ_ERROR)
+        self.assertIsNone(bad_t.text)
+        self.assertIn("utf-8", (bad_t.reason or "").lower())
+
+        # ERROR: oversized file via fstat and via post-fstat read loop (capped at max_bytes + 1)
+        big_file = case_dir / "big.bin"
+        big_file.write_bytes(b"A" * 100)
+        over_res = runtime.read_regular_file_bytes_with_status(big_file, max_bytes=32)
+        self.assertEqual(over_res.status, runtime.FILE_READ_ERROR)
+        self.assertIsNone(over_res.data)
+        self.assertIn("limit", (over_res.reason or "").lower())
+
+        with self.assertRaises(ValueError):
+            with runtime.open_regular_file_stream(big_file, max_bytes=32):
+                pass
+
+        real_fstat = os.fstat
+        real_read = os.read
+        bytes_read_counter = {"total": 0}
+
+        def _fake_small_fstat(fd: int) -> object:
+            st = real_fstat(fd)
+            return os.stat_result(
+                (st.st_mode, st.st_ino, st.st_dev, st.st_nlink, st.st_uid, st.st_gid, 1, st.st_atime, st.st_mtime, st.st_ctime)
+            )
+
+        def _counting_read(fd: int, n: int) -> bytes:
+            chunk = real_read(fd, n)
+            bytes_read_counter["total"] += len(chunk)
+            return chunk
+
+        with mock.patch.object(runtime.os, "fstat", side_effect=_fake_small_fstat), mock.patch.object(
+            runtime.os, "read", side_effect=_counting_read
+        ):
+            grown_res = runtime.read_regular_file_bytes_with_status(big_file, max_bytes=32)
+        self.assertEqual(grown_res.status, runtime.FILE_READ_ERROR)
+        self.assertLessEqual(bytes_read_counter["total"], 33)
+
+        # Invalid max_bytes values fail closed
+        for bad_cap in (-1, True, False, 1.5, "10"):
+            bad_res = runtime.read_regular_file_bytes_with_status(
+                reg_file, max_bytes=bad_cap  # type: ignore[arg-type]
+            )
+            self.assertEqual(bad_res.status, runtime.FILE_READ_ERROR)
+
+        # Streaming opener yields (stream, fstat) and closes fd on fstat/fdopen error
+        with runtime.open_regular_file_stream(reg_file, max_bytes=1024) as (fh, st):
+            self.assertEqual(st.st_size, len(b"hello-tb-x704v\n"))
+            self.assertEqual(fh.read(), b"hello-tb-x704v\n")
+        self.assertTrue(fh.closed)
+
+        opened_fds: list[int] = []
+        closed_fds: list[int] = []
+        real_open = os.open
+        real_close = os.close
+
+        def _track_open(path_arg, flags, *args, **kwargs):
+            fd = real_open(path_arg, flags, *args, **kwargs)
+            opened_fds.append(fd)
+            return fd
+
+        def _track_close(fd):
+            closed_fds.append(fd)
+            return real_close(fd)
+
+        with mock.patch.object(runtime.os, "open", side_effect=_track_open), mock.patch.object(
+            runtime.os, "close", side_effect=_track_close
+        ), mock.patch.object(
+            runtime.os, "fdopen", side_effect=OSError(errno.EMFILE, "fdopen fail")
+        ):
+            with self.assertRaises(OSError):
+                with runtime.open_regular_file_stream(reg_file):
+                    pass
+        self.assertEqual(len(opened_fds), 1)
+        self.assertEqual(closed_fds, opened_fds)
+
 
 class TestLabStructuralDriftGuard(unittest.TestCase):
     def test_no_raw_flock_or_unbounded_jsonl_appenders_outside_runtime(self) -> None:

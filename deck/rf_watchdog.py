@@ -12,17 +12,26 @@ try:
     from rfdb_fleet import get_local_node_id, table_has_column
 except ImportError:  # pragma: no cover - package import path
     from deck.rfdb_fleet import get_local_node_id, table_has_column
+try:
+    from state_io import RotatingJsonlWriter
+except ImportError:  # pragma: no cover - package import path
+    from deck.state_io import RotatingJsonlWriter
 
 DB = "/root/deck/rf.db"
 STATE = "/data/adb/edge-core/deck_state.json"
 BASE = "/root/deck/watchdog.json"
 OUT = "/data/adb/edge-core/watchdog_state.json"
+ALERTS_JSONL = "/data/local/alerts.jsonl"
+ALERTS_LOG_MAX_BYTES = int(os.environ.get("ALERTS_LOG_MAX_BYTES", str(5 * 1024 * 1024)))
+ALERTS_LOG_BACKUPS = int(os.environ.get("ALERTS_LOG_BACKUPS", "1"))
+ALERTS_LOCK_TIMEOUT = float(os.environ.get("ALERTS_LOCK_TIMEOUT", "2.0"))
 WD_RESET = "/data/adb/edge-core/wd_reset"
 LTE_STATE = "/data/adb/edge-core/lte_state.json"
 MIB_OBS = "/data/adb/edge-core/mib_obs.json"
 PAGING_OBS = "/data/adb/edge-core/paging_obs.json"
 HA_URL = os.environ.get("HA_URL", "http://192.168.137.1:8123")  # operator-authoritative; old HA IPs are banned, do not reintroduce
 HA_TOKEN_FILE = "/root/deck/ha_token"
+HA_OK = "/data/adb/edge-core/ha_ok"
 HA_TIMEOUT = 2
 HA_QUEUE_MAX = 64
 HA_BACKOFF_BASE = 5.0
@@ -134,12 +143,90 @@ def _same_file_stat(st1, st2):
 
 def now(): return time.strftime("%FT%T%z")
 
+
+def format_ledger_alert(alert):
+    """Normalize an RF watchdog alert for the shared JSONL ledger."""
+    ts_val = alert.get("ts") or now()
+    rule = alert.get("rule") or ""
+    detail = alert.get("data")
+    if detail is None:
+        detail = alert.get("msg", alert.get("detail", ""))
+    sev = alert.get("sev") or "INFO"
+    level = {"HIGH": "WARN"}.get(sev, sev)
+    rec = {
+        "ts": ts_val,
+        "level": level,
+        "text": detail,
+        "source": "rf_watchdog",
+        "sev": sev,
+        "rule": rule,
+        "data": detail,
+        "detail": detail,
+        "ack_id": f"{ts_val}|{rule}",
+    }
+    if alert.get("key"):
+        rec["key"] = alert["key"]
+    return rec
+
+
+def append_alerts_jsonl(records, path=None, max_bytes=None, backup_count=None, lock_timeout=None):
+    """Append normalized alert record(s) without blocking RF monitoring."""
+    if not records:
+        return True
+    items = [records] if isinstance(records, dict) else list(records)
+    if not items:
+        return True
+    target = ALERTS_JSONL if path is None else path
+    cap = ALERTS_LOG_MAX_BYTES if max_bytes is None else max_bytes
+    backups = ALERTS_LOG_BACKUPS if backup_count is None else backup_count
+    timeout = ALERTS_LOCK_TIMEOUT if lock_timeout is None else lock_timeout
+    try:
+        writer = RotatingJsonlWriter(
+            target,
+            max_bytes=cap,
+            backup_count=backups,
+            keep_open=False,
+            file_lock=True,
+            lock_timeout=timeout,
+        )
+        for rec in items:
+            writer.write_record(rec)
+        return True
+    except OSError as exc:
+        try:
+            sys.stderr.write(f"rf_watchdog: alerts ledger write failed ({target}): {exc}\n")
+        except Exception:
+            pass
+        return False
+
+
 def _read_ha_token():
     try:
         with open(HA_TOKEN_FILE, "r", encoding="utf-8") as f:
             return f.read().strip()
     except OSError:
         return ""
+
+
+def _touch_ha_ok():
+    try:
+        with open(HA_OK, "a", encoding="utf-8"):
+            pass
+        os.utime(HA_OK, None)
+    except OSError:
+        pass
+
+
+def _extract_http_status(resp):
+    status = getattr(resp, "status", None)
+    if isinstance(status, int) and not isinstance(status, bool):
+        return status
+    getcode = getattr(resp, "getcode", None)
+    if callable(getcode):
+        code = getcode()
+        if isinstance(code, int) and not isinstance(code, bool):
+            return code
+    return 200
 
 
 def _ha_deliver(entity, state, attrs):
@@ -161,6 +248,10 @@ def _ha_deliver(entity, state, attrs):
                      "Content-Type": "application/json"}, method="POST")
         with urllib.request.urlopen(req, timeout=HA_TIMEOUT) as resp:
             resp.read()
+            status = _extract_http_status(resp)
+        if not 200 <= status < 300:
+            raise OSError("Home Assistant returned HTTP %s" % status)
+        _touch_ha_ok()
         _ha_consec_fails = 0
         _ha_cooldown_until = 0.0
     except Exception:
@@ -584,11 +675,13 @@ def run_cycle(base, alerts, dirty=False):
         db.commit()
     finally:
         db.close()
-    # collect unpushed alerts and heartbeat, persist OUT and BASE first, then dispatch HA pushes
+    # collect unpushed alerts and heartbeat, persist OUT and BASE first, then append ledger & dispatch HA pushes
     pending_pushes = []
+    new_ledger_alerts = []
     for a in next_alerts:
         if "_pushed" not in a:
             a["_pushed"] = ts
+            new_ledger_alerts.append(format_ledger_alert(a))
             pending_pushes.append((
                 "sensor.rfdeck_alert",
                 a.get("rule"),
@@ -622,6 +715,8 @@ def run_cycle(base, alerts, dirty=False):
     ALERT_T.clear()
     ALERT_T.update(next_alert_t)
     _hb = next_hb
+    if new_ledger_alerts:
+        append_alerts_jsonl(new_ledger_alerts)
     for entity, state, attrs in pending_pushes:
         ha_push(entity, state, attrs)
     return next_base, next_alerts, next_dirty

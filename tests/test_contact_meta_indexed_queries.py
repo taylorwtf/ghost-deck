@@ -418,6 +418,39 @@ class TestContactAndMetaIndexedQueries(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(meta["occ"], {"2.4G": 2, "SUB5": 1, "5G": 1})
 
+    def test_meta_api_occ_counts_channel_14_in_24g_and_2486_in_sub5(self):
+        now = time.time()
+        conn = sqlite3.connect(self.db_path)
+        try:
+            wifi_rows = [
+                # Channel 14 (2484 MHz) and upper 2.4G cutoff (2485 MHz) -> 2.4G
+                ("aa:bb:cc:14:00:01", "AP-CH14", 14, 2484, -62, "WPA2", "V", now - 100, now - 5, "node-a"),
+                ("aa:bb:cc:14:00:02", "AP-2485", 14, 2485, -64, "WPA2", "V", now - 100, now - 5, "node-a"),
+                # 2486 MHz through 4900 MHz -> SUB5
+                ("aa:bb:cc:14:00:03", "AP-2486", 0, 2486, -68, "WPA2", "V", now - 100, now - 5, "node-a"),
+                ("aa:bb:cc:14:00:04", "AP-4900", 0, 4900, -70, "WPA2", "V", now - 100, now - 5, "node-a"),
+                # > 4900 MHz -> 5G
+                ("aa:bb:cc:14:00:05", "AP-4901", 0, 4901, -58, "WPA3", "V", now - 100, now - 5, "node-a"),
+                # Invalid mhz values remain excluded
+                ("aa:bb:cc:14:00:90", "UNK-NULL", 0, None, -80, "WPA2", "V", now - 100, now - 5, "node-a"),
+                ("aa:bb:cc:14:00:91", "UNK-ZERO", 0, 0, -80, "WPA2", "V", now - 100, now - 5, "node-a"),
+                ("aa:bb:cc:14:00:92", "UNK-NEG", 0, -2484, -80, "WPA2", "V", now - 100, now - 5, "node-a"),
+                ("aa:bb:cc:14:00:93", "UNK-EMPTY", 0, "", -80, "WPA2", "V", now - 100, now - 5, "node-a"),
+                ("aa:bb:cc:14:00:94", "UNK-STR", 0, "unknown", -80, "WPA2", "V", now - 100, now - 5, "node-a"),
+            ]
+            conn.executemany(
+                "INSERT INTO wifi (bssid, ssid, chan, mhz, rssi, cipher, vendor, first, last, node_id) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                wifi_rows,
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        status, meta = self._get("/api/meta")
+        self.assertEqual(status, 200)
+        self.assertEqual(meta["occ"], {"2.4G": 2, "SUB5": 2, "5G": 1})
+
 
 if __name__ == "__main__":
     unittest.main()
