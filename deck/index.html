@@ -744,8 +744,8 @@ body.sleep #light.alert,body.sleep #bootOpImg,body.sleep #bootz .bootbar i.scan{
 }
 
 /* ==== WCAG 2.2 G195 KEYBOARD FOCUS INDICATORS (CHROME 56 SAFE) ==== */
-button:focus,input:focus,textarea:focus,select:focus,.ui-ctrl:focus,.tb:focus,.btn:focus,.tmbtn:focus,.op-mini:focus,.op-card:focus,.op-chip:focus,#presNow .chip:focus,.ledger-pres:focus,.tab:focus,#bootz #enterB:focus,.scroll-region:focus,.view:focus,.tbl-scroll:focus,.ovl:focus,#hudScopeC:focus{outline:2px solid var(--ui-border-active);outline-offset:1px}
-.scroll-region:focus,.view:focus,.tbl-scroll:focus,.ovl:focus,#hudScopeC:focus{outline-offset:-2px}
+button:focus,input:focus,textarea:focus,select:focus,.ui-ctrl:focus,.tb:focus,.btn:focus,.tmbtn:focus,.op-mini:focus,.op-card:focus,.op-chip:focus,#presNow .chip:focus,.ledger-pres:focus,.tab:focus,#bootz #enterB:focus,.scroll-region:focus,.view:focus,.tbl-scroll:focus,.ovl:focus,#hudScopeC:focus,#wf:focus{outline:2px solid var(--ui-border-active);outline-offset:1px}
+.scroll-region:focus,.view:focus,.tbl-scroll:focus,.ovl:focus,#hudScopeC:focus,#wf:focus{outline-offset:-2px}
 button:focus{outline-offset:2px}
 input:focus,textarea:focus,select:focus,.ui-ctrl:focus,.tb:focus,.btn:focus,.tmbtn:focus,.op-mini:focus,.op-card:focus,.op-chip:focus,#presNow .chip:focus{border-color:var(--ui-border-active)}
 
@@ -910,8 +910,8 @@ input:focus,textarea:focus,select:focus,.ui-ctrl:focus,.tb:focus,.btn:focus,.tmb
     <div class="card" style="margin-bottom:14px">
      <div class="h2">BAND WATERFALL <span class="r">one row per BSS sorted by freq &middot; RSSI tier by height, pattern &amp; color &middot; last 60 min</span></div>
      <div class="fx-key" id="wfLegend"></div>
-     <div class="legend" id="wfReadout" aria-live="polite" style="min-height:16px;margin:2px 0 6px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis"></div>
-     <canvas id="wf" width="1660" height="300"></canvas>
+     <div class="legend" id="wfReadout" aria-live="polite" style="min-height:16px;margin:2px 0 6px;white-space:normal;word-wrap:break-word;overflow-wrap:break-word;line-height:1.35"></div>
+     <canvas id="wf" width="1660" height="300" tabindex="0" role="application" aria-label="Band waterfall Wi-Fi RSSI history. Use Up and Down arrow keys to select rows, Left and Right arrow keys to step minute buckets, Enter or Space to open contact dossier, Escape to clear selection."></canvas>
     </div>
     <div class="card" style="margin-bottom:14px">
      <div class="h2">PRESENCE HEAT <span class="r">7 days x 24 hours &middot; numeric detections per hour</span></div>
@@ -5622,7 +5622,7 @@ function _wfUpdateReadout(){
   return;
  }
  if(!_WF_HOVER||_WF_HOVER.idx<0||_WF_HOVER.idx>=_WF_META.rows.length){
-  el.textContent="HOVER ROW FOR READOUT \u00b7 CLICK FOR CONTACT";
+  el.textContent="HOVER ROW, TAP, OR USE ARROWS FOR READOUT \u00b7 CLICK, TAP AGAIN, OR ENTER FOR CONTACT";
   return;
  }
  var row=_WF_META.rows[_WF_HOVER.idx];
@@ -5632,12 +5632,14 @@ function _wfUpdateReadout(){
  var mnStr=(mn===0)?"NOW":((mn>0)?("-"+mn+"m"):"LATEST");
  var rssiVal=(mn>=0&&row.buck&&typeof row.buck[mn]==="number"&&isFinite(row.buck[mn]))?row.buck[mn]:((mn<0&&typeof row.rssi==="number"&&isFinite(row.rssi))?row.rssi:null);
  var rssiStr=(rssiVal!==null)?(Math.round(rssiVal)+" dBm"):"NO SIGNAL";
- el.textContent=mhzStr+" \u00b7 "+ident+" \u00b7 "+mnStr+" \u00b7 "+rssiStr+" \u00b7 CLICK FOR CONTACT";
+ el.textContent=mhzStr+" \u00b7 "+ident+" \u00b7 "+mnStr+" \u00b7 "+rssiStr+" \u00b7 CLICK, TAP AGAIN, OR ENTER FOR CONTACT";
 }
 function _wfBind(c){
  if(!c||c._wfBound||typeof c.addEventListener!=="function")return;
  c._wfBound=true;
+ var touchStart=null,lastTouchTs=0;
  c.addEventListener("mousemove",function(ev){
+  if(lastTouchTs&&(Date.now()-lastTouchTs)<500)return;
   var hit=_wfHitTest(c,ev);
   var prevIdx=_WF_HOVER?_WF_HOVER.idx:-1,prevMn=_WF_HOVER?_WF_HOVER.mn:-2;
   if(hit){
@@ -5651,15 +5653,99 @@ function _wfBind(c){
   if(nextIdx!==prevIdx||nextMn!==prevMn)drawFx2();
  });
  c.addEventListener("mouseleave",function(){
+  if(lastTouchTs&&(Date.now()-lastTouchTs)<500)return;
   if(c.style)c.style.cursor="default";
   if(_WF_HOVER){_WF_HOVER=null;drawFx2();}
  });
+ c.addEventListener("touchstart",function(ev){
+  if(!ev||!ev.touches||ev.touches.length!==1){touchStart=null;return;}
+  touchStart={x:ev.touches[0].clientX,y:ev.touches[0].clientY};
+ },{passive:true});
+ c.addEventListener("touchcancel",function(){
+  touchStart=null;
+ },{passive:true});
+ c.addEventListener("touchend",function(ev){
+  if(!touchStart||!ev||!ev.changedTouches||!ev.changedTouches.length){touchStart=null;return;}
+  var t=ev.changedTouches[0];
+  var dx=t.clientX-touchStart.x,dy=t.clientY-touchStart.y;
+  touchStart=null;
+  if((dx*dx+dy*dy)>=100)return;
+  lastTouchTs=Date.now();
+  var hit=_wfHitTest(c,{clientX:t.clientX,clientY:t.clientY});
+  if(!hit){
+   if(_WF_HOVER){_WF_HOVER=null;drawFx2();}
+   return;
+  }
+  var sameRow=!!(_WF_HOVER&&_WF_HOVER.idx===hit.idx);
+  _WF_HOVER={idx:hit.idx,mn:hit.mn};
+  drawFx2();
+  if(sameRow&&hit.row&&hit.row.bssid){
+   if(typeof sfx==="function")sfx("detent");
+   if(typeof openDrawer==="function")openDrawer("w:"+hit.row.bssid);
+  }
+ });
  c.addEventListener("click",function(ev){
+  if(lastTouchTs&&(Date.now()-lastTouchTs)<500)return;
   var hit=_wfHitTest(c,ev);
   if(hit&&hit.row&&hit.row.bssid){
    if(typeof sfx==="function")sfx("detent");
    if(typeof openDrawer==="function")openDrawer("w:"+hit.row.bssid);
   }
+ });
+ c.addEventListener("keydown",function(ev){
+  if(!ev)return;
+  var k=ev.key,kc=ev.keyCode;
+  var rows=(_WF_META&&Array.isArray(_WF_META.rows))?_WF_META.rows:[];
+  if(k==="ArrowDown"||k==="Down"||kc===40||k==="ArrowUp"||k==="Up"||kc===38){
+   if(ev.altKey||ev.ctrlKey||ev.metaKey)return;
+   if(ev.preventDefault)ev.preventDefault();
+   if(!rows.length){if(_WF_HOVER){_WF_HOVER=null;drawFx2();}return;}
+   var curIdx=(_WF_HOVER&&_WF_HOVER.idx>=0&&_WF_HOVER.idx<rows.length)?_WF_HOVER.idx:-1;
+   var curMn=(_WF_HOVER&&typeof _WF_HOVER.mn==="number"&&_WF_HOVER.mn>=0&&_WF_HOVER.mn<60)?_WF_HOVER.mn:0;
+   var isDown=(k==="ArrowDown"||k==="Down"||kc===40);
+   var nextIdx;
+   if(curIdx===-1){
+    nextIdx=isDown?0:(rows.length-1);
+   }else{
+    nextIdx=isDown?((curIdx+1)%rows.length):((curIdx-1+rows.length)%rows.length);
+   }
+   _WF_HOVER={idx:nextIdx,mn:curMn};
+   drawFx2();
+  }else if(k==="ArrowLeft"||k==="Left"||kc===37||k==="ArrowRight"||k==="Right"||kc===39){
+   if(ev.altKey||ev.ctrlKey||ev.metaKey)return;
+   if(ev.preventDefault)ev.preventDefault();
+   if(!rows.length){if(_WF_HOVER){_WF_HOVER=null;drawFx2();}return;}
+   var rowIdx=(_WF_HOVER&&_WF_HOVER.idx>=0&&_WF_HOVER.idx<rows.length)?_WF_HOVER.idx:0;
+   var baseMn=(_WF_HOVER&&typeof _WF_HOVER.mn==="number"&&_WF_HOVER.mn>=0&&_WF_HOVER.mn<60)?_WF_HOVER.mn:0;
+   var isLeft=(k==="ArrowLeft"||k==="Left"||kc===37);
+   var nextMn=isLeft?Math.min(59,baseMn+1):Math.max(0,baseMn-1);
+   _WF_HOVER={idx:rowIdx,mn:nextMn};
+   drawFx2();
+  }else if(k==="Enter"||kc===13||k===" "||k==="Spacebar"||k==="Space"||kc===32){
+   if(ev.altKey||ev.ctrlKey||ev.metaKey)return;
+   if(_WF_HOVER&&_WF_HOVER.idx>=0&&_WF_HOVER.idx<rows.length){
+    var selRow=rows[_WF_HOVER.idx];
+    if(selRow&&selRow.bssid){
+     if(ev.preventDefault)ev.preventDefault();
+     if(typeof sfx==="function")sfx("detent");
+     if(typeof openDrawer==="function")openDrawer("w:"+selRow.bssid);
+    }
+   }else if(_WF_HOVER){
+    _WF_HOVER=null;
+    drawFx2();
+   }
+  }else if(k==="Escape"||k==="Esc"||kc===27){
+   if(_WF_HOVER){
+    var ovlOpen=(typeof isAnyModalOverlayOpen==="function")?isAnyModalOverlayOpen():false;
+    _WF_HOVER=null;
+    drawFx2();
+    if(ev.preventDefault)ev.preventDefault();
+    if(!ovlOpen&&ev.stopPropagation)ev.stopPropagation();
+   }
+  }
+ });
+ c.addEventListener("blur",function(){
+  if(_WF_HOVER){_WF_HOVER=null;drawFx2();}
  });
 }
 var _hudOccSlots=null;
