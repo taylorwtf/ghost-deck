@@ -4079,5 +4079,306 @@ class TestSocketFallbackRotationAndCli(unittest.TestCase):
                 )
 
 
+class TestWifiMotionLabNumericValidation(unittest.TestCase):
+    """Regression tests for DetectorConfig, RssiSampler, Daemon, and CLI numeric validation."""
+
+    def test_detector_config_rejects_invalid_numeric_params_and_accepts_boundaries(self):
+        import math
+
+        bad_positive_floats = (
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            True,
+            False,
+            0,
+            0.0,
+            -0.5,
+            -1,
+        )
+        for field_name in (
+            "window_s",
+            "short_window_s",
+            "variance_threshold",
+            "z_threshold",
+            "min_std_dbm",
+            "ambient_short_window_s",
+        ):
+            for bad_val in bad_positive_floats:
+                with self.subTest(field=field_name, value=bad_val):
+                    with self.assertRaises(ValueError):
+                        wml.DetectorConfig(**{field_name: bad_val})
+
+        bad_unit_floats = bad_positive_floats + (1.0001, 2.0)
+        for field_name in ("ewma_alpha", "hysteresis_ratio"):
+            for bad_val in bad_unit_floats:
+                with self.subTest(field=field_name, value=bad_val):
+                    with self.assertRaises(ValueError):
+                        wml.DetectorConfig(**{field_name: bad_val})
+
+        bad_pos_ints = (0, -1, True, False, 1.5, float("nan"), float("inf"))
+        for field_name in ("warmup_samples", "ambient_top_k", "ambient_warmup_samples"):
+            for bad_val in bad_pos_ints:
+                with self.subTest(field=field_name, value=bad_val):
+                    with self.assertRaises(ValueError):
+                        wml.DetectorConfig(**{field_name: bad_val})
+
+        # Valid boundary values must be accepted and produce finite detector outputs.
+        cfg = wml.DetectorConfig(
+            window_s=0.5,
+            short_window_s=0.5,
+            ewma_alpha=1.0,
+            warmup_samples=1,
+            variance_threshold=0.01,
+            z_threshold=0.01,
+            min_std_dbm=0.01,
+            hysteresis_ratio=1.0,
+            ambient_top_k=1,
+            ambient_warmup_samples=1,
+            ambient_short_window_s=0.5,
+        )
+        self.assertEqual(cfg.ewma_alpha, 1.0)
+        self.assertEqual(cfg.hysteresis_ratio, 1.0)
+        self.assertEqual(cfg.warmup_samples, 1)
+        self.assertEqual(cfg.ambient_top_k, 1)
+        self.assertEqual(cfg.ambient_warmup_samples, 1)
+
+        detector = wml.MotionDetector(cfg)
+        res = detector.update(
+            1.0,
+            {
+                "source": "signal_poll",
+                "sensing_mode": "associated",
+                "bssid": "aa:bb:cc:dd:ee:01",
+                "rssi_dbm": -55.0,
+            },
+        )
+        self.assertEqual(res["link_status"], "LIVE")
+        self.assertTrue(math.isfinite(res["ewma_dbm"]))
+
+    def test_rssi_sampler_rejects_invalid_scan_interval_s(self):
+        td = tempfile.mkdtemp(prefix="mlab_sampler_val_")
+        self.addCleanup(shutil.rmtree, td, True)
+        client = wml.WpaSignalClient(sock_path=os.path.join(td, "missing.sock"), timeout_s=0.1, client_dir=td)
+        self.addCleanup(client.close)
+
+        for bad_val in (float("nan"), float("inf"), float("-inf"), True, False, 0, 0.0, -5.0):
+            with self.subTest(scan_interval_s=bad_val):
+                with self.assertRaises(ValueError):
+                    wml.RssiSampler(
+                        wpa_client=client,
+                        proc_wireless_path=os.path.join(td, "no_proc"),
+                        scan_interval_s=bad_val,
+                    )
+
+        sampler = wml.RssiSampler(
+            wpa_client=client,
+            proc_wireless_path=os.path.join(td, "no_proc"),
+            scan_interval_s=0.25,
+        )
+        self.assertEqual(sampler.scan_interval_s, 0.25)
+
+    def test_daemon_init_and_run_validate_numeric_params_and_boundaries(self):
+        td = tempfile.mkdtemp(prefix="mlab_daemon_val_")
+        self.addCleanup(shutil.rmtree, td, True)
+        state_file = os.path.join(td, "state.json")
+        events_file = os.path.join(td, "events.jsonl")
+
+        class _StubSampler:
+            def __init__(self):
+                self.closed = False
+                self.calls = 0
+
+            def sample(self):
+                self.calls += 1
+                return None, "WIFI_DISCONNECTED"
+
+            def close(self):
+                self.closed = True
+
+        detector = wml.MotionDetector()
+        writer = wml.RotatingJsonlWriter(events_file, max_total_bytes=4096, backup_count=0)
+
+        for field_name in ("state_heartbeat_s", "recent_obs_min_interval_s"):
+            for bad_val in (float("nan"), float("inf"), float("-inf"), True, False, -0.01, -1):
+                with self.subTest(field=field_name, value=bad_val):
+                    with self.assertRaises(ValueError):
+                        wml.WifiMotionLabDaemon(
+                            sampler=_StubSampler(),
+                            detector=detector,
+                            state_path=state_file,
+                            events_writer=writer,
+                            **{field_name: bad_val},
+                        )
+
+        for bad_len in (0, -1, True, False, 1.5, float("nan"), float("inf")):
+            with self.subTest(recent_obs_max_len=bad_len):
+                with self.assertRaises(ValueError):
+                    wml.WifiMotionLabDaemon(
+                        sampler=_StubSampler(),
+                        detector=detector,
+                        state_path=state_file,
+                        events_writer=writer,
+                        recent_obs_max_len=bad_len,
+                    )
+
+        # Boundary values: 0.0 for heartbeat/interval, 1 for recent_obs_max_len
+        sampler = _StubSampler()
+        daemon = wml.WifiMotionLabDaemon(
+            sampler=sampler,
+            detector=detector,
+            state_path=state_file,
+            events_writer=writer,
+            state_heartbeat_s=0.0,
+            recent_obs_min_interval_s=0.0,
+            recent_obs_max_len=1,
+            sleep_fn=lambda _s: None,
+        )
+        self.assertEqual(daemon.state_heartbeat_s, 0.0)
+        self.assertEqual(daemon.recent_obs_min_interval_s, 0.0)
+        self.assertEqual(daemon.recent_obs_max_len, 1)
+
+        # Invalid duration_s and max_samples in run() fail fast before closing sampler
+        for bad_dur in (float("nan"), float("inf"), float("-inf"), True, False, -0.1):
+            with self.subTest(duration_s=bad_dur):
+                with self.assertRaises(ValueError):
+                    daemon.run(duration_s=bad_dur)
+                self.assertFalse(sampler.closed)
+                self.assertEqual(sampler.calls, 0)
+
+        for bad_max in (-1, True, False, 1.5, float("nan"), float("inf")):
+            with self.subTest(max_samples=bad_max):
+                with self.assertRaises(ValueError):
+                    daemon.run(max_samples=bad_max)
+                self.assertFalse(sampler.closed)
+                self.assertEqual(sampler.calls, 0)
+
+        # Valid boundary inputs max_samples=0 and duration_s=0.0 exit cleanly with 0 samples
+        daemon.run(max_samples=0)
+        self.assertEqual(daemon.samples_total, 0)
+        self.assertTrue(sampler.closed)
+
+        sampler2 = _StubSampler()
+        daemon2 = wml.WifiMotionLabDaemon(
+            sampler=sampler2,
+            detector=detector,
+            state_path=state_file,
+            events_writer=writer,
+            sleep_fn=lambda _s: None,
+        )
+        daemon2.run(duration_s=0.0)
+        self.assertEqual(daemon2.samples_total, 0)
+        self.assertTrue(sampler2.closed)
+
+    def test_arg_parser_validates_all_numeric_flags_and_preserves_boundaries(self):
+        import contextlib
+        import io
+
+        parser = wml.build_arg_parser()
+
+        def _assert_rejected(flag: str, raw_val: str) -> None:
+            buf = io.StringIO()
+            with contextlib.redirect_stderr(buf):
+                with self.assertRaises(SystemExit) as cm:
+                    parser.parse_args([flag, raw_val])
+            self.assertEqual(cm.exception.code, 2, f"Expected exit 2 for {flag} {raw_val}")
+
+        for flag in (
+            "--poll-hz",
+            "--window-s",
+            "--short-window-s",
+            "--variance-threshold",
+            "--z-threshold",
+            "--scan-interval-s",
+        ):
+            for bad in ("nan", "inf", "-inf", "0", "0.0", "-1", "-0.5", "True", "False", "abc"):
+                with self.subTest(flag=flag, raw=bad):
+                    _assert_rejected(flag, bad)
+
+        for flag in ("--state-heartbeat-s", "--duration-s"):
+            for bad in ("nan", "inf", "-inf", "-0.1", "-1", "True", "False", "abc"):
+                with self.subTest(flag=flag, raw=bad):
+                    _assert_rejected(flag, bad)
+
+        for bad in ("nan", "inf", "-inf", "0", "0.0", "-0.1", "1.01", "2", "True", "False", "abc"):
+            with self.subTest(flag="--ewma-alpha", raw=bad):
+                _assert_rejected("--ewma-alpha", bad)
+
+        for bad in ("0", "-1", "1.5", "nan", "inf", "True", "False", "abc"):
+            with self.subTest(flag="--warmup-samples", raw=bad):
+                _assert_rejected("--warmup-samples", bad)
+
+        for bad in ("511", "0", "-1", "512.5", "nan", "inf", "True", "False"):
+            with self.subTest(flag="--max-events-bytes", raw=bad):
+                _assert_rejected("--max-events-bytes", bad)
+
+        for flag in ("--backup-count", "--max-samples", "--recent"):
+            for bad in ("-1", "1.5", "nan", "inf", "True", "False", "abc"):
+                with self.subTest(flag=flag, raw=bad):
+                    _assert_rejected(flag, bad)
+
+        # Valid boundary values across all numeric flags
+        args = parser.parse_args(
+            [
+                "--poll-hz", "0.5",
+                "--state-heartbeat-s", "0.0",
+                "--window-s", "1.0",
+                "--short-window-s", "0.5",
+                "--ewma-alpha", "1.0",
+                "--warmup-samples", "1",
+                "--variance-threshold", "0.1",
+                "--z-threshold", "0.5",
+                "--max-events-bytes", "512",
+                "--backup-count", "0",
+                "--scan-interval-s", "0.5",
+                "--duration-s", "0.0",
+                "--max-samples", "0",
+                "--recent", "0",
+            ]
+        )
+        self.assertEqual(args.poll_hz, 0.5)
+        self.assertEqual(args.state_heartbeat_s, 0.0)
+        self.assertEqual(args.window_s, 1.0)
+        self.assertEqual(args.short_window_s, 0.5)
+        self.assertEqual(args.ewma_alpha, 1.0)
+        self.assertEqual(args.warmup_samples, 1)
+        self.assertEqual(args.variance_threshold, 0.1)
+        self.assertEqual(args.z_threshold, 0.5)
+        self.assertEqual(args.max_events_bytes, 512)
+        self.assertEqual(args.backup_count, 0)
+        self.assertEqual(args.scan_interval_s, 0.5)
+        self.assertEqual(args.duration_s, 0.0)
+        self.assertEqual(args.max_samples, 0)
+        self.assertEqual(args.recent, 0)
+
+        # Invalid numeric CLI arg must fail before lock acquisition
+        td = tempfile.mkdtemp(prefix="mlab_cli_val_lock_")
+        self.addCleanup(shutil.rmtree, td, True)
+        lock_path = os.path.join(td, "daemon.lock")
+        buf = io.StringIO()
+        with contextlib.redirect_stderr(buf):
+            with self.assertRaises(SystemExit) as cm:
+                wml.main(["--ewma-alpha", "nan", "--lockfile", lock_path])
+        self.assertEqual(cm.exception.code, 2)
+        self.assertFalse(os.path.exists(lock_path))
+
+    def test_direct_script_execution_chroot_import_fallback(self):
+        import subprocess
+
+        env = os.environ.copy()
+        env.pop("PYTHONPATH", None)
+        script_path = os.path.join(REPO_ROOT, "deck", "lab", "wifi_motion_lab.py")
+        proc = subprocess.run(
+            [sys.executable, script_path, "--help"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=f"stderr:\n{proc.stderr}")
+        self.assertIn("--ewma-alpha", proc.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()
