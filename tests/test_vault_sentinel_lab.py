@@ -6,7 +6,6 @@ import errno
 import hashlib
 import json
 import os
-import shutil
 import signal
 import sqlite3
 import subprocess
@@ -14,6 +13,7 @@ import sys
 import tempfile
 import threading
 import time
+import tracemalloc
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -45,6 +45,7 @@ from deck.lab.vault_sentinel.io_utils import (
     acquire_exclusive_lock,
     append_bounded_jsonl,
     append_jsonl_durable,
+    copy_regular_file_bounded,
     enforce_out_cap,
     open_regular_readonly,
     release_exclusive_lock,
@@ -4930,15 +4931,19 @@ class TestUsbEvictionAndSingleFileTamperCheck(unittest.TestCase):
         self._write_signed_usb_state(evicted_names)
 
         copied_ring_files: list[Path] = []
-        real_copy2 = shutil.copy2
+        real_copy = copy_regular_file_bounded
 
-        def _spy_copy2(src: str | Path, dst: str | Path, *args, **kwargs):
+        def _spy_copy(src: str | Path, dst: str | Path, *args, **kwargs):
+            copied = real_copy(src, dst, *args, **kwargs)
             src_path = Path(src)
             if src_path.parent in (self.ring_dir, self.usb_ring):
                 copied_ring_files.append(src_path)
-            return real_copy2(src, dst, *args, **kwargs)
+            return copied
 
-        with mock.patch("deck.lab.vault_sentinel.verify.shutil.copy2", side_effect=_spy_copy2):
+        with mock.patch(
+            "deck.lab.vault_sentinel.verify.copy_regular_file_bounded",
+            side_effect=_spy_copy,
+        ):
             report = run_tamper_detection_check(
                 ledger_path=self.out_dir / "vault_ledger.jsonl",
                 key_path=self.out_dir / "vault_key.json",
@@ -5617,6 +5622,200 @@ class TestUsbEvictionAndSingleFileTamperCheck(unittest.TestCase):
                 )
                 self.assertEqual(g1["status"], "FAIL", g1)
                 self.assertIn(expected_substr, g1["reason"], g1)
+
+    def test_copy_regular_file_bounded_symlink_fifo_and_max_bytes(self) -> None:
+        src = self.root / "payload.bin"
+        payload = bytes(range(256)) * 1024  # 256 KiB
+        src.write_bytes(payload)
+
+        # Binary mode on open_regular_readonly returns exact bytes
+        with open_regular_readonly(src, binary=True) as fh:
+            self.assertEqual(fh.read(), payload)
+
+        # Regular bounded copy succeeds and returns exact byte count
+        dst = self.root / "copied.bin"
+        copied = copy_regular_file_bounded(src, dst, max_bytes=len(payload), chunk_size=4096)
+        self.assertEqual(copied, len(payload))
+        self.assertEqual(dst.read_bytes(), payload)
+
+        # Symlink source is rejected with ELOOP and does not create dst
+        sym_src = self.root / "sym_src.bin"
+        sym_src.symlink_to(src)
+        sym_dst = self.root / "sym_dst.bin"
+        with self.assertRaises(OSError) as sym_ctx:
+            copy_regular_file_bounded(sym_src, sym_dst)
+        self.assertEqual(sym_ctx.exception.errno, errno.ELOOP)
+        self.assertFalse(sym_dst.exists())
+
+        # Symlink destination is rejected with ELOOP
+        other_target = self.root / "other_target.bin"
+        other_target.write_bytes(b"original")
+        sym_out = self.root / "sym_out.bin"
+        sym_out.symlink_to(other_target)
+        with self.assertRaises(OSError) as sym_out_ctx:
+            copy_regular_file_bounded(src, sym_out)
+        self.assertEqual(sym_out_ctx.exception.errno, errno.ELOOP)
+        self.assertEqual(other_target.read_bytes(), b"original")
+
+        # FIFO source is rejected with EINVAL without blocking
+        fifo_src = self.root / "fifo_src.bin"
+        os.mkfifo(fifo_src)
+        fifo_dst = self.root / "fifo_dst.bin"
+        t0 = time.monotonic()
+        with self.assertRaises(OSError) as fifo_ctx:
+            copy_regular_file_bounded(fifo_src, fifo_dst)
+        elapsed = time.monotonic() - t0
+        self.assertEqual(fifo_ctx.exception.errno, errno.EINVAL)
+        self.assertLess(elapsed, 2.0)
+        self.assertFalse(fifo_dst.exists())
+
+        # Oversized source rejected via fstat pre-check without leaving dst
+        over_dst = self.root / "over_dst.bin"
+        with self.assertRaises(ValueError):
+            copy_regular_file_bounded(src, over_dst, max_bytes=len(payload) - 1, chunk_size=4096)
+        self.assertFalse(over_dst.exists())
+
+        # File growing past max_bytes mid-stream unlinks partial dst and raises ValueError
+        grow_dst = self.root / "grow_dst.bin"
+        real_fstat = os.fstat
+
+        def _small_src_fstat(fd: int):
+            st = real_fstat(fd)
+            if st.st_size == len(payload):
+                return os.stat_result(
+                    (
+                        st.st_mode,
+                        st.st_ino,
+                        st.st_dev,
+                        st.st_nlink,
+                        st.st_uid,
+                        st.st_gid,
+                        4096,
+                        st.st_atime,
+                        st.st_mtime,
+                        st.st_ctime,
+                    )
+                )
+            return st
+
+        with mock.patch("deck.lab.vault_sentinel.io_utils.os.fstat", side_effect=_small_src_fstat):
+            with self.assertRaises(ValueError):
+                copy_regular_file_bounded(src, grow_dst, max_bytes=8192, chunk_size=4096)
+        self.assertFalse(grow_dst.exists())
+
+    def test_tamper_check_streaming_memory_bound_on_multimegabyte_segment(self) -> None:
+        seg_size = 8 * 1024 * 1024  # 8 MiB
+        self._seed_usb_segments(count=1, payload_size=seg_size)
+
+        tracemalloc.start()
+        try:
+            tracemalloc.reset_peak()
+            report = run_tamper_detection_check(
+                ledger_path=self.out_dir / "vault_ledger.jsonl",
+                key_path=self.out_dir / "vault_key.json",
+                ring_dirs=(self.ring_dir, self.usb_ring),
+                out_dir=self.out_dir,
+                usb_state_path=self.usb_state_path,
+                usb_eviction_key_path=self.usb_eviction_key_path,
+            )
+            _cur, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+
+        self.assertTrue(report["passed"], report)
+        self.assertTrue(report["file_tamper_detected"], report)
+        self.assertTrue(report["ledger_tamper_detected"], report)
+        self.assertTrue(report["eviction_tamper_detected"], report)
+        # Peak Python heap must stay far below the 8 MiB segment size
+        self.assertLess(
+            peak,
+            2 * 1024 * 1024,
+            f"tracemalloc peak {peak} bytes exceeded 2 MiB bound on {seg_size}-byte segment",
+        )
+
+    def test_tamper_check_skips_empty_symlink_and_fifo_candidates(self) -> None:
+        created = self._seed_usb_segments(count=4, payload_size=1024)
+        # Replace segment 0 with an empty file, seal a fresh ledger including it
+        empty_seg = self.usb_ring / "seg_0000_empty.dlf"
+        empty_seg.write_bytes(b"")
+        # Rebuild ledger with: [empty, seg1, seg2, seg3]
+        (self.out_dir / "vault_ledger.jsonl").unlink()
+        (self.out_dir / "vault_key.json").unlink()
+        rfdb = self.root / "rf_edge.db"
+        conn = sqlite3.connect(str(rfdb))
+        try:
+            conn.execute(
+                "CREATE TABLE ring_manifest(path TEXT PRIMARY KEY, size INTEGER, sha TEXT, ts REAL)"
+            )
+            ordered = [
+                ("seg_0000_empty.dlf", empty_seg),
+                (created[0][0], created[0][1]),
+                (created[1][0], created[1][1]),
+                (created[2][0], created[2][1]),
+            ]
+            for idx, (fname, fpath) in enumerate(ordered):
+                data = fpath.read_bytes()
+                sha = hashlib.sha256(data).hexdigest()
+                conn.execute(
+                    "INSERT INTO ring_manifest(path, size, sha, ts) VALUES (?, ?, ?, ?)",
+                    (f"usb__{fname}", len(data), sha, 1700000000.0 + idx),
+                )
+            conn.commit()
+        finally:
+            conn.close()
+
+        seal_ring_manifest(
+            out_dir=self.out_dir,
+            rfdb_path=rfdb,
+            ring_dirs=(self.ring_dir, self.usb_ring),
+            hwrng_path=self.hwrng,
+        )
+
+        # Simulate a post-baseline TOCTOU swap: created[0] becomes a symlink,
+        # created[1] becomes a FIFO, while created[2] remains a valid regular segment.
+        real_verify = verify_ledger_and_files
+        swapped = False
+        seg0_backup = created[0][1].read_bytes()
+        seg1_backup = created[1][1].read_bytes()
+        target_outside = self.root / "outside_target.dlf"
+        target_outside.write_bytes(seg0_backup)
+
+        def _verify_then_swap(*args, **kwargs):
+            nonlocal swapped
+            res = real_verify(*args, **kwargs)
+            if not swapped:
+                swapped = True
+                created[0][1].unlink()
+                created[0][1].symlink_to(target_outside)
+                created[1][1].unlink()
+                os.mkfifo(created[1][1])
+            return res
+
+        t0 = time.monotonic()
+        with mock.patch(
+            "deck.lab.vault_sentinel.verify.verify_ledger_and_files",
+            side_effect=_verify_then_swap,
+        ):
+            report = run_tamper_detection_check(
+                ledger_path=self.out_dir / "vault_ledger.jsonl",
+                key_path=self.out_dir / "vault_key.json",
+                ring_dirs=(self.ring_dir, self.usb_ring),
+                out_dir=self.out_dir,
+                usb_state_path=self.usb_state_path,
+                usb_eviction_key_path=self.usb_eviction_key_path,
+            )
+        elapsed = time.monotonic() - t0
+        self.assertLess(elapsed, 5.0)
+        # Tamper detection on created[2] still succeeded without blocking on FIFO or following symlink
+        self.assertTrue(report["file_tamper_detected"], report)
+        file_errs = [e for e in report["file_tamper_errors"] if e.get("err") == "file_sha_mismatch"]
+        self.assertEqual(len(file_errs), 1, report["file_tamper_errors"])
+        self.assertEqual(file_errs[0]["file_name"], f"usb__{created[2][0]}")
+        # Restore backup bytes so tearDown stays tidy
+        created[0][1].unlink()
+        created[0][1].write_bytes(seg0_backup)
+        created[1][1].unlink()
+        created[1][1].write_bytes(seg1_backup)
 
 
 if __name__ == "__main__":
