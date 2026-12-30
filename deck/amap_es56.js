@@ -560,6 +560,10 @@ const STYLE = `
  .amap.edit aside{display:flex;width:100%;max-width:100%;flex:0 1 auto;max-height:80vh;border-left:0;border-top:1px solid ${P.line};min-height:0}
  .amap #toast{position:fixed;top:auto;bottom:16px;max-width:calc(100% - 24px);max-height:calc(100vh - 32px);transform:translateX(-50%) translateY(6px)}
 }
+@media (max-height:480px){
+ .amap.edit #tray{min-height:120px}
+ .amap.edit #hint{max-height:72px}
+}
 @media (prefers-reduced-motion: reduce){
  .amap,.amap *,.amap *::before,.amap *::after{animation:none !important;transition:none !important}
 }
