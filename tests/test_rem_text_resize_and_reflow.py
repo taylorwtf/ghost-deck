@@ -513,6 +513,34 @@ class TestRemTypographyStaticAudit(unittest.TestCase):
             self.assertIsNone(re.search(r"\binset\s*:", body), f"Found CSS inset in {name}: {body}")
             self.assertIsNone(re.search(r"\b(?:min|max|clamp)\s*\(", body), f"Found min/max/clamp() in {name}: {body}")
 
+    def test_alerts_rule_pill_wrapping_rules(self):
+        css = self._read_index_style()
+        pill_rule = re.search(r"(?:^|\n)\.pill\{([^}]*)\}", css)
+        self.assertIsNotNone(pill_rule, "Expected .pill CSS rule in deck/index.html")
+        body = pill_rule.group(1)
+        for prop in (
+            "display:inline-block",
+            "max-width:100%",
+            "box-sizing:border-box",
+            "white-space:normal",
+            "word-wrap:break-word",
+            "overflow-wrap:break-word",
+            "word-break:break-word",
+            "vertical-align:top",
+            "line-height:1.35",
+            "padding:4px 9px",
+            "margin:0 6px 6px 0",
+            "font-size:0.6875rem",
+        ):
+            self.assertIn(prop, body, f"Missing {prop} in .pill: {body}")
+        # Chrome 56-safe properties only: no overflow-wrap:anywhere, gap, grid, inset, aspect-ratio, or min/max/clamp()
+        self.assertNotIn("overflow-wrap:anywhere", body, f"Found overflow-wrap:anywhere in .pill: {body}")
+        self.assertIsNone(re.search(r"(?:^|;)\s*(?:row-|column-)?gap\s*:", body), f"Found CSS gap in .pill: {body}")
+        self.assertIsNone(re.search(r"display\s*:\s*(?:inline-)?grid\b", body), f"Found CSS grid in .pill: {body}")
+        self.assertIsNone(re.search(r"(?:^|;)\s*(?:inset|aspect-ratio)\s*:", body), f"Found inset/aspect-ratio in .pill: {body}")
+        self.assertIsNone(re.search(r"\b(?:min|max|clamp)\s*\(", body), f"Found min/max/clamp() in .pill: {body}")
+        self.assertNotIn(":focus-visible", css)
+
 
 @unittest.skipUnless(sync_playwright is not None, "playwright is not installed")
 class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
@@ -3229,6 +3257,148 @@ class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
                         self.assertTrue(rm["capScrollOk"], f".cap text overflow on #barR at {vw}x{vh} @ {root_px}: {rm}")
                         self.assertTrue(rm["pctScrollOk"], f".pct text overflow on #barR at {vw}x{vh} @ {root_px}: {rm}")
                         self.assertLessEqual(rm["sheetRight"], rm["vw"] + tol)
+            finally:
+                ctx.close()
+
+    def test_alerts_rule_pills_wrap_without_overflow_at_100_and_200_percent(self):
+        rules = [
+            "NEW_BSSID",
+            "EVIL_TWIN",
+            "OPEN_CIPHER",
+            "LTE:CELLWATCH_ACTIVE",
+            "LTE:CELLWATCH_IMSI_DET",
+            "RF_WATCHDOG_SUPERLONG_24",
+        ]
+        viewports = (
+            (320, 568),
+            (360, 640),
+        )
+        for vw, vh in viewports:
+            ctx, page = self._open_deck(vw, vh)
+            try:
+                page.evaluate(
+                    """(rules) => {
+                        if (typeof pauseLiveLink === 'function') pauseLiveLink();
+                        var tab = document.querySelector('#tabs .tab[data-v="alr"]');
+                        if (tab) tab.click();
+                        M = M || {};
+                        M.watchdog = Object.assign({}, M.watchdog || {}, {
+                            rules_active: rules,
+                            alerts: []
+                        });
+                        if (typeof renderAlerts === 'function') renderAlerts();
+                    }""",
+                    rules,
+                )
+                page.wait_for_function(
+                    "(n) => document.querySelectorAll('#rulesList .pill').length === n",
+                    arg=len(rules),
+                )
+
+                for root_px in ("16px", "32px"):
+                    with self.subTest(viewport=f"{vw}x{vh}", root_font_size=root_px):
+                        page.evaluate("(sz) => { document.documentElement.style.fontSize = sz; }", root_px)
+                        page.wait_for_timeout(80)
+                        m = page.evaluate(
+                            """() => {
+                                var valr = document.getElementById('v-alr');
+                                var rl = document.getElementById('rulesList');
+                                var card = rl.closest('.card');
+                                var rlR = rl.getBoundingClientRect();
+                                var cardR = card.getBoundingClientRect();
+                                var pills = Array.from(rl.querySelectorAll('.pill')).map(function(el) {
+                                    var r = el.getBoundingClientRect();
+                                    return {
+                                        text: el.textContent.trim(),
+                                        left: r.left,
+                                        right: r.right,
+                                        width: r.width,
+                                        height: r.height,
+                                        scrollW: el.scrollWidth,
+                                        clientW: el.clientWidth
+                                    };
+                                });
+                                return {
+                                    vw: window.innerWidth,
+                                    docScrollW: document.documentElement.scrollWidth,
+                                    valrClientW: valr.clientWidth,
+                                    valrScrollW: valr.scrollWidth,
+                                    cardClientW: card.clientWidth,
+                                    cardScrollW: card.scrollWidth,
+                                    cardRect: { left: cardR.left, right: cardR.right },
+                                    rlClientW: rl.clientWidth,
+                                    rlScrollW: rl.scrollWidth,
+                                    rlRect: { left: rlR.left, right: rlR.right },
+                                    pills: pills
+                                };
+                            }"""
+                        )
+
+                        self.assertLessEqual(
+                            m["docScrollW"],
+                            vw + 0.5,
+                            f"Document overflowed horizontally at {vw}x{vh} @ {root_px}: {m}",
+                        )
+                        self.assertLessEqual(
+                            m["valrScrollW"],
+                            m["valrClientW"],
+                            f"#v-alr overflowed horizontally at {vw}x{vh} @ {root_px}: {m}",
+                        )
+                        self.assertLessEqual(
+                            m["cardScrollW"],
+                            m["cardClientW"],
+                            f".card overflowed horizontally at {vw}x{vh} @ {root_px}: {m}",
+                        )
+                        self.assertLessEqual(
+                            m["rlScrollW"],
+                            m["rlClientW"],
+                            f"#rulesList overflowed horizontally at {vw}x{vh} @ {root_px}: {m}",
+                        )
+                        self.assertEqual(len(m["pills"]), len(rules), f"Expected {len(rules)} pills: {m}")
+                        for pill in m["pills"]:
+                            self.assertGreaterEqual(
+                                pill["left"],
+                                m["rlRect"]["left"] - 1.0,
+                                f"Pill left outside #rulesList at {vw}x{vh} @ {root_px}: {pill} vs {m['rlRect']}",
+                            )
+                            self.assertLessEqual(
+                                pill["right"],
+                                m["rlRect"]["right"] + 1.0,
+                                f"Pill right outside #rulesList at {vw}x{vh} @ {root_px}: {pill} vs {m['rlRect']}",
+                            )
+                            self.assertLessEqual(
+                                pill["right"],
+                                m["cardRect"]["right"] + 1.0,
+                                f"Pill right outside .card at {vw}x{vh} @ {root_px}: {pill} vs {m['cardRect']}",
+                            )
+                            self.assertLessEqual(
+                                pill["right"],
+                                vw + 0.5,
+                                f"Pill clipped past viewport at {vw}x{vh} @ {root_px}: {pill}",
+                            )
+                            self.assertLessEqual(
+                                pill["scrollW"],
+                                pill["clientW"] + 1,
+                                f"Pill text overflowed pill box at {vw}x{vh} @ {root_px}: {pill}",
+                            )
+
+                # Verify empty-state fallback remains intact when rules_active is empty
+                empty_state = page.evaluate(
+                    """() => {
+                        M.watchdog = Object.assign({}, M.watchdog || {}, { rules_active: [] });
+                        if (typeof renderAlerts === 'function') renderAlerts();
+                        var rl = document.getElementById('rulesList');
+                        return {
+                            text: rl.textContent.trim(),
+                            pillCount: rl.querySelectorAll('.pill').length,
+                            rlScrollW: rl.scrollWidth,
+                            rlClientW: rl.clientWidth
+                        };
+                    }"""
+                )
+                self.assertEqual(empty_state["text"], "rules not reported")
+                self.assertEqual(empty_state["pillCount"], 0)
+                self.assertLessEqual(empty_state["rlScrollW"], empty_state["rlClientW"])
             finally:
                 ctx.close()
 
