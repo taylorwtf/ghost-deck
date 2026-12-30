@@ -431,6 +431,71 @@ class TestMapHeaderReflowStaticGuards(unittest.TestCase):
             self.assertIsNone(re.search(r"\binset\s*:", snippet), f"Chrome 56 guard: found inset in {snippet}")
             self.assertIsNone(re.search(r"(?<![a-zA-Z-])gap\s*:", snippet), f"Chrome 56 guard: found gap in {snippet}")
 
+    def test_chrome56_auth_overlay_reflow_and_scaling_static_guards(self):
+        with open(os.path.join(DECK_DIR, "map_es56.html"), "r", encoding="utf-8") as f:
+            html = f.read()
+
+        fn_match = re.search(
+            r"function showDeckAuthPrompt\(\)\s*\{(.*?)document\.body\.appendChild\(ov\);",
+            html,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(fn_match, "Expected showDeckAuthPrompt() in deck/map_es56.html")
+        fn_body = fn_match.group(1)
+
+        ov_match = re.search(r'ov\.style\.cssText\s*=\s*"([^"]+)"', fn_body)
+        card_match = re.search(r'<div class="deck-auth-card" style="([^"]+)"', fn_body)
+        btn_match = re.search(r'<button id="deckAuthBtn"[^>]*style="([^"]+)"', fn_body)
+
+        self.assertIsNotNone(ov_match, "Expected ov.style.cssText in showDeckAuthPrompt()")
+        self.assertIsNotNone(card_match, "Expected .deck-auth-card inline style in showDeckAuthPrompt()")
+        self.assertIsNotNone(btn_match, "Expected #deckAuthBtn inline style in showDeckAuthPrompt()")
+
+        ov_style = ov_match.group(1)
+        card_style = card_match.group(1)
+        btn_style = btn_match.group(1)
+
+        # #deckAuthOverlay: safe vertical scrolling without top clipping
+        self.assertNotIn("align-items:center", ov_style)
+        for prop in (
+            "align-items:flex-start",
+            "overflow-y:auto",
+            "box-sizing:border-box",
+            "padding:16px",
+            "touch-action:pan-y",
+        ):
+            self.assertIn(prop, ov_style, f"Missing {prop} in #deckAuthOverlay style: {ov_style}")
+
+        # .deck-auth-card: bounded width and word wrapping for unbroken token paths/errors
+        self.assertNotIn("max-width:92vw", card_style)
+        for prop in (
+            "max-width:100%",
+            "flex-shrink:0",
+            "margin:auto 0",
+            "min-width:0",
+            "word-wrap:break-word",
+            "overflow-wrap:break-word",
+        ):
+            self.assertIn(prop, card_style, f"Missing {prop} in .deck-auth-card style: {card_style}")
+
+        # #deckAuthBtn: rem font-size matching #deckAuthInput and wrapping on narrow viewports
+        for prop in (
+            "font-size:0.8125rem",
+            "white-space:normal",
+            "word-wrap:break-word",
+            "overflow-wrap:break-word",
+        ):
+            self.assertIn(prop, btn_style, f"Missing {prop} in #deckAuthBtn style: {btn_style}")
+
+        # Chrome 56 compatibility guard across all showDeckAuthPrompt inline styles
+        for snippet in (ov_style, card_style, btn_style):
+            self.assertNotIn("overflow-wrap:anywhere", snippet, f"Chrome 56 guard: found anywhere in {snippet}")
+            self.assertIsNone(re.search(r"(?<![a-zA-Z-])gap\s*:", snippet), f"Chrome 56 guard: found gap in {snippet}")
+            self.assertIsNone(re.search(r"display\s*:\s*(?:inline-)?grid\b", snippet), f"Chrome 56 guard: found grid in {snippet}")
+            self.assertIsNone(re.search(r"\binset\s*:", snippet), f"Chrome 56 guard: found inset in {snippet}")
+            self.assertIsNone(re.search(r"\b(?:min|max|clamp)\s*\(", snippet), f"Chrome 56 guard: found modern math fn in {snippet}")
+            self.assertNotIn(":focus-visible", snippet, f"Chrome 56 guard: found :focus-visible in {snippet}")
+
 
 @unittest.skipUnless(sync_playwright is not None, "playwright is not installed in this python environment")
 class TestMapHeaderReflowBrowser(unittest.TestCase):
@@ -1669,6 +1734,176 @@ class TestMapHeaderReflowBrowser(unittest.TestCase):
                             self.assertEqual(m["position"], "absolute", f"Expected desktop absolute #sheet on {width}x{height} @ {scale_label}: {m}")
 
                 self.assertEqual(console_errors, [])
+                self.assertEqual(page_errors, [])
+            finally:
+                context.close()
+
+    def test_auth_overlay_reflow_and_scaling_at_200_percent(self):
+        tol = 1.0
+        viewports = (
+            (320, 568),
+            (360, 640),
+            (568, 320),
+        )
+        for width, height in viewports:
+            context = self.browser.new_context(viewport={"width": width, "height": height})
+            page = context.new_page()
+            page_errors = []
+            page.route("**/favicon.ico", lambda route: route.fulfill(status=204, body=""))
+            page.on("pageerror", lambda err: page_errors.append(str(err)))
+            try:
+                page.goto(f"{self.base_url}/map/", wait_until="domcontentloaded")
+                page.wait_for_function("() => typeof window.showDeckAuthPrompt === 'function'")
+                page.evaluate("() => window.showDeckAuthPrompt()")
+                page.wait_for_selector("#deckAuthOverlay #deckAuthBtn", timeout=5000)
+
+                # Mock 401 on token verification so #deckAuthErr renders the real HTTP 401 error text
+                page.route(
+                    "**/map/apartment-map.js",
+                    lambda route: route.fulfill(
+                        status=401,
+                        headers={"WWW-Authenticate": 'Bearer realm="ghost-deck"'},
+                        body="Unauthorized",
+                    ),
+                )
+                page.fill("#deckAuthInput", "invalid-token-for-reflow-check")
+                page.click("#deckAuthBtn")
+                page.wait_for_function(
+                    "() => { const e = document.getElementById('deckAuthErr'); return e && e.textContent.indexOf('401') !== -1; }",
+                    timeout=5000,
+                )
+
+                for scale_label, root_px, expected_font_px in (
+                    ("100%", "16px", 13.0),
+                    ("200%", "32px", 26.0),
+                ):
+                    with self.subTest(viewport=f"{width}x{height}", scale=scale_label):
+                        page.evaluate(
+                            """(sz) => {
+                                document.documentElement.style.fontSize = sz;
+                                const ov = document.getElementById('deckAuthOverlay');
+                                if (ov) ov.scrollTop = 0;
+                            }""",
+                            root_px,
+                        )
+                        page.wait_for_timeout(40)
+
+                        m = page.evaluate(
+                            """() => {
+                                const ov = document.getElementById('deckAuthOverlay');
+                                const card = ov.querySelector('.deck-auth-card');
+                                const inp = document.getElementById('deckAuthInput');
+                                const btn = document.getElementById('deckAuthBtn');
+                                const ovCs = getComputedStyle(ov);
+                                const cardCs = getComputedStyle(card);
+                                const inpCs = getComputedStyle(inp);
+                                const btnCs = getComputedStyle(btn);
+                                const cr = card.getBoundingClientRect();
+                                const br = btn.getBoundingClientRect();
+                                return {
+                                    vw: window.innerWidth,
+                                    vh: window.innerHeight,
+                                    docScrollW: document.documentElement.scrollWidth,
+                                    ovClientW: ov.clientWidth,
+                                    ovScrollW: ov.scrollWidth,
+                                    ovClientH: ov.clientHeight,
+                                    ovScrollH: ov.scrollHeight,
+                                    ovAlignItems: ovCs.alignItems,
+                                    ovInlineAlignItems: ov.style.alignItems,
+                                    ovOverflowY: ovCs.overflowY,
+                                    ovTouchAction: ovCs.touchAction,
+                                    cardClientW: card.clientWidth,
+                                    cardScrollW: card.scrollWidth,
+                                    cardOverflowWrap: cardCs.overflowWrap,
+                                    btnClientW: btn.clientWidth,
+                                    btnScrollW: btn.scrollWidth,
+                                    btnFontSize: parseFloat(btnCs.fontSize),
+                                    inpFontSize: parseFloat(inpCs.fontSize),
+                                    btnWhiteSpace: btnCs.whiteSpace,
+                                    cardRect: {
+                                        left: cr.left,
+                                        right: cr.right,
+                                        top: cr.top,
+                                        bottom: cr.bottom,
+                                        width: cr.width,
+                                        height: cr.height,
+                                    },
+                                    btnRect: {
+                                        left: br.left,
+                                        right: br.right,
+                                        top: br.top,
+                                        bottom: br.bottom,
+                                    },
+                                };
+                            }"""
+                        )
+
+                        # Computed styles
+                        self.assertEqual(m["ovInlineAlignItems"], "flex-start")
+                        self.assertIn(m["ovAlignItems"], ("flex-start", "flow-start"))
+                        self.assertEqual(m["ovOverflowY"], "auto")
+                        self.assertEqual(m["ovTouchAction"], "pan-y")
+                        self.assertEqual(m["cardOverflowWrap"], "break-word")
+                        self.assertEqual(m["btnWhiteSpace"], "normal")
+
+                        # Button font scales with root rem and matches #deckAuthInput
+                        self.assertAlmostEqual(
+                            m["btnFontSize"],
+                            expected_font_px,
+                            delta=0.5,
+                            msg=f"#deckAuthBtn font-size did not scale at {scale_label}: {m}",
+                        )
+                        self.assertAlmostEqual(
+                            m["btnFontSize"],
+                            m["inpFontSize"],
+                            delta=0.5,
+                            msg=f"#deckAuthBtn font-size mismatch with #deckAuthInput: {m}",
+                        )
+
+                        # Zero horizontal overflow anywhere
+                        self.assertLessEqual(m["docScrollW"], width + tol, f"Document overflowed horizontally: {m}")
+                        self.assertLessEqual(m["ovScrollW"], m["ovClientW"] + tol, f"#deckAuthOverlay overflowed horizontally: {m}")
+                        self.assertLessEqual(m["cardScrollW"], m["cardClientW"] + tol, f".deck-auth-card overflowed horizontally: {m}")
+                        self.assertLessEqual(m["btnScrollW"], m["btnClientW"] + tol, f"#deckAuthBtn overflowed horizontally: {m}")
+                        self.assertGreaterEqual(m["cardRect"]["left"], -tol, f".deck-auth-card clipped left: {m}")
+                        self.assertLessEqual(m["cardRect"]["right"], width + tol, f".deck-auth-card clipped right: {m}")
+
+                        # Top of card must never clip into negative coordinates
+                        self.assertGreaterEqual(
+                            m["cardRect"]["top"],
+                            16.0 - tol,
+                            f".deck-auth-card top clipped above 16px overlay padding: {m}",
+                        )
+
+                        # If card overflows vertically, scrolling #deckAuthOverlay must reach #deckAuthBtn cleanly
+                        if width == 568 and height == 320 and scale_label == "200%":
+                            self.assertGreater(
+                                m["ovScrollH"],
+                                m["ovClientH"],
+                                f"Expected vertical scrolling on 568x320 @ 200%: {m}",
+                            )
+                        if m["ovScrollH"] > m["ovClientH"] + tol:
+                            scrolled = page.evaluate(
+                                """() => {
+                                    const ov = document.getElementById('deckAuthOverlay');
+                                    ov.scrollTop = ov.scrollHeight;
+                                    const card = ov.querySelector('.deck-auth-card');
+                                    const btn = document.getElementById('deckAuthBtn');
+                                    const cr = card.getBoundingClientRect();
+                                    const br = btn.getBoundingClientRect();
+                                    return {
+                                        scrollTop: ov.scrollTop,
+                                        cardBottom: cr.bottom,
+                                        btnTop: br.top,
+                                        btnBottom: br.bottom,
+                                    };
+                                }"""
+                            )
+                            self.assertGreater(scrolled["scrollTop"], 0, f"#deckAuthOverlay failed to scroll: {scrolled}")
+                            self.assertGreaterEqual(scrolled["btnTop"], -tol, f"#deckAuthBtn clipped top after scroll: {scrolled}")
+                            self.assertLessEqual(scrolled["btnBottom"], height + tol, f"#deckAuthBtn clipped bottom after scroll: {scrolled}")
+                            self.assertLessEqual(scrolled["cardBottom"], height + tol, f".deck-auth-card clipped bottom after scroll: {scrolled}")
+
                 self.assertEqual(page_errors, [])
             finally:
                 context.close()

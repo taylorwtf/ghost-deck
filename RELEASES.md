@@ -1,3 +1,26 @@
+## 2026.12.30.1 (2026-12-30 09:40 MST)
+- #1288 Fix test_contact_drawer_state EYE harness extraction and recency fixture 
+- #1286 Add Chrome 56 ES5 ETag and HTTP 304 caching to loadField() 
+- #1285 Wire drawFx2 into renderFx with Time Machine clock support 
+- #1284 Fix map auth overlay reflow and button text scaling 
+- #1283 Fix portrait #field aspect ratio shrinkage on rotation 
+- #1282 Filter and redraw contact drawer chart during Time Machine replay 
+- #1281 Harden file readers in sensor probe verifier 
+- #1278 Preserve full LTE streak key on Spectrum Field click 
+- #1271 fix(ui): inherit integer line-height on mobile #sub to avoid fractional hudScopeC offset 
+- #1280 Rebalance edit tray flex budget and mobile sidebar height 
+- #1276 Wrap live tray lamp names and sync native title tooltips 
+- #1275 fix(wifi_phy_probe): validate SIGNAL_POLL dBm and link fields 
+- #1274 Add early exit and ascending probe to LTE cells scan 
+- #1272 Add Chrome 56-safe word wrapping to .kv .k keys 
+
+## 2026.12.30.1 (2026-12-30 08:22 MST)
+- #1280 Rebalance edit tray flex budget and mobile sidebar height 
+- #1276 Wrap live tray lamp names and sync native title tooltips 
+- #1275 fix(wifi_phy_probe): validate SIGNAL_POLL dBm and link fields 
+- #1274 Add early exit and ascending probe to LTE cells scan 
+- #1272 Add Chrome 56-safe word wrapping to .kv .k keys 
+
 ## 2026.12.30.1 (2026-12-30 07:45 MST)
 - (no PR merges in this window)
 
