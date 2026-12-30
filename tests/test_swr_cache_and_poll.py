@@ -201,6 +201,11 @@ class TestSwrCacheAndPoll(unittest.TestCase):
         )
         m_poll = re.search(r"function poll\(\)\{.*?\}\n", html, re.DOTALL)
         m_ins = re.search(r"function fetchINS\(\)\{.*?\}\n", html, re.DOTALL)
+        m_acks = re.search(r"function fetchACKS\(\)\{.*?\n\}\n", html, re.DOTALL)
+        m_post_ack = re.search(r"function postAck\(.*?\n\}\n", html, re.DOTALL)
+        m_refresh = re.search(
+            r"function refreshStaleEndpoints\(v\)\{.*?\n\}\n", html, re.DOTALL
+        )
         m_vis = re.search(
             r'document\.addEventListener\("visibilitychange".*?\nwindow\.addEventListener\("pagehide".*?\n',
             html,
@@ -211,6 +216,9 @@ class TestSwrCacheAndPoll(unittest.TestCase):
         )
         self.assertIsNotNone(m_poll, "Could not locate poll()")
         self.assertIsNotNone(m_ins, "Could not locate fetchINS()")
+        self.assertIsNotNone(m_acks, "Could not locate fetchACKS()")
+        self.assertIsNotNone(m_post_ack, "Could not locate postAck()")
+        self.assertIsNotNone(m_refresh, "Could not locate refreshStaleEndpoints()")
         self.assertIsNotNone(
             m_vis, "Could not locate visibilitychange/pagehide listeners"
         )
@@ -219,6 +227,9 @@ class TestSwrCacheAndPoll(unittest.TestCase):
             "cache": m_cache.group(0),
             "poll": m_poll.group(0),
             "fetchINS": m_ins.group(0),
+            "fetchACKS": m_acks.group(0),
+            "postAck": m_post_ack.group(0),
+            "refreshStaleEndpoints": m_refresh.group(0),
             "lifecycle": m_vis.group(0),
         }
 
@@ -249,6 +260,15 @@ class TestSwrCacheAndPoll(unittest.TestCase):
         self.assertIn("if(!d.wifi)", snippets["poll"])
         self.assertIn("IS_CACHED=false", snippets["poll"])
         self.assertIn("saveCache()", snippets["poll"])
+        self.assertIn('_isStale("acks",60000)', snippets["poll"])
+        self.assertIn("_LAST_FETCH.acks=Date.now()", snippets["fetchACKS"])
+        self.assertIn("if(!r.ok)", snippets["fetchACKS"])
+        self.assertIn("_LAST_FETCH.acks=0", snippets["fetchACKS"])
+        self.assertIn("if(!r.ok)", snippets["postAck"])
+        self.assertIn("!Array.isArray(d.acks)", snippets["postAck"])
+        self.assertIn("_LAST_FETCH.acks=Date.now()", snippets["postAck"])
+        self.assertIn('_isStale("acks",60000)', snippets["refreshStaleEndpoints"])
+        self.assertIn('v==="alr"', snippets["refreshStaleEndpoints"])
         self.assertIn("saveCache(true)", snippets["lifecycle"])
 
     def test_save_cache_60s_throttle_idle_and_settimeout_fallback(self):
@@ -874,6 +894,321 @@ class TestSwrCacheAndPoll(unittest.TestCase):
             self.assertEqual(res["okCount"], 2)
             self.assertEqual(res["sbCount"], 4)
             self.assertIn("2/6 SUBSYSTEMS LIVE", res["bootMsg"])
+            self.assertEqual(page_errors, [])
+        finally:
+            context.close()
+
+    def test_fetch_acks_preserves_state_on_http_and_payload_errors(self):
+        alert_ts = "2026-12-30T08:00:00Z"
+        aid = f"{alert_ts}|NEW_BSSID"
+        acks_mode = {
+            "kind": "ok",
+            "status": 200,
+            "body": json.dumps({aid: "ACK"}),
+            "ct": "application/json",
+        }
+        post_mode = {
+            "status": 200,
+            "body": json.dumps({"ok": True, "acks": {aid: "DIS"}}),
+        }
+
+        context = self.browser.new_context(viewport={"width": 1280, "height": 800})
+        page = context.new_page()
+        page_errors = []
+        page.on("pageerror", lambda err: page_errors.append(str(err)))
+        page.add_init_script(
+            """
+            window.WebSocket = function() {
+                this.readyState = 1;
+                this.close = function() {};
+                this.send = function() {};
+            };
+            """
+        )
+
+        def handle_api(route):
+            url = route.request.url
+            if "/api/acks" in url:
+                if acks_mode["kind"] == "abort":
+                    route.abort("failed")
+                    return
+                route.fulfill(
+                    status=acks_mode["status"],
+                    content_type=acks_mode["ct"],
+                    body=acks_mode["body"],
+                )
+                return
+            if "/api/ack" in url and route.request.method == "POST":
+                route.fulfill(
+                    status=post_mode["status"],
+                    content_type="application/json",
+                    body=post_mode["body"],
+                )
+                return
+            if "/api/stage2" in url:
+                route.fulfill(
+                    status=200,
+                    content_type="application/json",
+                    body=json.dumps(_sample_stage2(include_wifi=True)),
+                )
+                return
+            route.fulfill(status=200, content_type="application/json", body="{}")
+
+        page.route("**/api/**", handle_api)
+        try:
+            page.goto(
+                f"http://127.0.0.1:{self.port}/index.html",
+                wait_until="domcontentloaded",
+            )
+            page.evaluate(
+                """
+                (cfg) => {
+                    var b = document.getElementById("bootz");
+                    if (b) b.style.display = "none";
+                    window.M = {
+                        state: {
+                            lte: "DIAG_LIVE_VIA_USB",
+                            wifi: "SCANNING",
+                            lte_cells: [],
+                            ts: cfg.alertTs
+                        },
+                        wifi: [],
+                        ring: [],
+                        watchdog: {
+                            alerts: [{
+                                sev: "HIGH",
+                                rule: "NEW_BSSID",
+                                data: "aa:bb:cc:dd:ee:01",
+                                ts: cfg.alertTs
+                            }],
+                            rules_active: ["NEW_BSSID"]
+                        }
+                    };
+                    var seed = {};
+                    seed[cfg.aid] = "ACK";
+                    window.ACKS = seed;
+                    _LAST_FETCH.acks = Date.now();
+                    render();
+                    window._ackRenderCount = 0;
+                    var origRender = render;
+                    render = function() {
+                        window._ackRenderCount++;
+                        return origRender.apply(this, arguments);
+                    };
+                }
+                """,
+                {"alertTs": alert_ts, "aid": aid},
+            )
+            initial_acked = page.evaluate(
+                '() => !!document.querySelector("#alrBox .alr.alr-acked")'
+            )
+            self.assertTrue(initial_acked)
+
+            error_cases = [
+                ("http_401", "ok", 401, '{"ok":false,"err":"unauthorized"}', "application/json"),
+                ("http_500_json", "ok", 500, '{"ok":false,"err":"internal"}', "application/json"),
+                ("http_500_text", "ok", 500, "Internal Server Error", "text/plain"),
+                ("http_200_err_flag", "ok", 200, '{"ok":false,"err":"unauthorized"}', "application/json"),
+                ("http_200_error_key", "ok", 200, '{"error":"bad_payload"}', "application/json"),
+                ("http_200_array", "ok", 200, '["a1"]', "application/json"),
+                ("http_200_null", "ok", 200, "null", "application/json"),
+                ("http_200_bad_json", "ok", 200, "{not-json", "application/json"),
+                ("network_abort", "abort", 0, "", "application/json"),
+            ]
+
+            for label, kind, status, body, ct in error_cases:
+                acks_mode.update({"kind": kind, "status": status, "body": body, "ct": ct})
+                page.evaluate(
+                    """
+                    () => {
+                        window._ackRenderCount = 0;
+                        fetchACKS();
+                    }
+                    """
+                )
+                page.wait_for_function("() => _LAST_FETCH.acks === 0", timeout=2000)
+                page.wait_for_timeout(40)
+                state = page.evaluate(
+                    """
+                    () => ({
+                        acks: window.ACKS,
+                        lastFetch: _LAST_FETCH.acks,
+                        renderCount: window._ackRenderCount,
+                        hasAckedClass: !!document.querySelector("#alrBox .alr.alr-acked"),
+                    })
+                    """
+                )
+                self.assertEqual(state["acks"], {aid: "ACK"}, f"Failed case {label}")
+                self.assertEqual(state["lastFetch"], 0, f"Failed case {label}")
+                self.assertEqual(state["renderCount"], 0, f"Failed case {label}")
+                self.assertTrue(state["hasAckedClass"], f"Failed case {label}")
+
+            # Valid 200 OK empty JSON map {} must update window.ACKS and re-render
+            acks_mode.update({"kind": "ok", "status": 200, "body": "{}", "ct": "application/json"})
+            page.evaluate("() => { window._ackRenderCount = 0; fetchACKS(); }")
+            page.wait_for_function(
+                "() => Object.keys(window.ACKS).length === 0", timeout=2000
+            )
+            after_empty = page.evaluate(
+                """
+                () => ({
+                    acks: window.ACKS,
+                    lastFetch: _LAST_FETCH.acks,
+                    renderCount: window._ackRenderCount,
+                    hasAckedClass: !!document.querySelector("#alrBox .alr.alr-acked"),
+                })
+                """
+            )
+            self.assertEqual(after_empty["acks"], {})
+            self.assertGreater(after_empty["lastFetch"], 0)
+            self.assertEqual(after_empty["renderCount"], 1)
+            self.assertFalse(after_empty["hasAckedClass"])
+
+            # postAck() must ignore HTTP 401 and malformed d.acks, and accept valid plain object
+            post_mode.update({"status": 401, "body": '{"ok":false,"err":"unauthorized"}'})
+            page.evaluate(
+                '(aid) => { _LAST_FETCH.acks = 12345; window._ackRenderCount = 0; postAck(aid, "ACK"); }',
+                aid,
+            )
+            page.wait_for_timeout(80)
+            self.assertEqual(page.evaluate("() => window.ACKS"), {})
+            self.assertEqual(page.evaluate("() => _LAST_FETCH.acks"), 12345)
+
+            post_mode.update({"status": 200, "body": '{"ok":true,"acks":["bad"]}'})
+            page.evaluate('(aid) => { postAck(aid, "ACK"); }', aid)
+            page.wait_for_timeout(80)
+            self.assertEqual(page.evaluate("() => window.ACKS"), {})
+            self.assertEqual(page.evaluate("() => _LAST_FETCH.acks"), 12345)
+
+            post_mode.update(
+                {"status": 200, "body": json.dumps({"ok": True, "acks": {aid: "DIS"}})}
+            )
+            page.evaluate('(aid) => { postAck(aid, "DIS"); }', aid)
+            page.wait_for_function('(aid) => window.ACKS[aid] === "DIS"', arg=aid, timeout=2000)
+            self.assertGreater(page.evaluate("() => _LAST_FETCH.acks"), 12345)
+            self.assertTrue(
+                page.evaluate('() => !!document.querySelector("#alrBox .alr.alr-acked")')
+            )
+            self.assertEqual(page_errors, [])
+        finally:
+            context.close()
+
+    def test_fetch_acks_offline_boot_recovery_and_staleness_throttle(self):
+        acks_hits = []
+        acks_online = {"ready": False, "payload": {"a1": "ACK"}}
+
+        context = self.browser.new_context(viewport={"width": 1280, "height": 800})
+        page = context.new_page()
+        page_errors = []
+        page.on("pageerror", lambda err: page_errors.append(str(err)))
+        page.add_init_script(
+            """
+            window.__mockWs = null;
+            window.WebSocket = function() {
+                this.readyState = 1;
+                this.close = function() {};
+                this.send = function() {};
+                window.__mockWs = this;
+            };
+            """
+        )
+
+        def handle_api(route):
+            url = route.request.url
+            if "/api/acks" in url:
+                acks_hits.append(time.time())
+                if not acks_online["ready"]:
+                    route.fulfill(
+                        status=500,
+                        content_type="application/json",
+                        body='{"ok":false,"err":"boot_offline"}',
+                    )
+                    return
+                route.fulfill(
+                    status=200,
+                    content_type="application/json",
+                    body=json.dumps(acks_online["payload"]),
+                )
+                return
+            if "/api/stage2" in url:
+                route.fulfill(
+                    status=200,
+                    content_type="application/json",
+                    body=json.dumps(_sample_stage2(include_wifi=True)),
+                )
+                return
+            route.fulfill(status=200, content_type="application/json", body="{}")
+
+        page.route("**/api/**", handle_api)
+        try:
+            page.goto(
+                f"http://127.0.0.1:{self.port}/index.html",
+                wait_until="domcontentloaded",
+            )
+            page.evaluate(
+                '() => { var b = document.getElementById("bootz"); if (b) b.style.display = "none"; }'
+            )
+            # Simulate initial offline boot failure
+            page.evaluate("() => { fetchACKS(); }")
+            page.wait_for_function("() => _LAST_FETCH.acks === 0", timeout=2000)
+            self.assertGreaterEqual(len(acks_hits), 1)
+            self.assertEqual(page.evaluate("() => window.ACKS"), {})
+
+            # Bring backend online and verify recovery via refreshStaleEndpoints("hud")
+            acks_online["ready"] = True
+            hits_before = len(acks_hits)
+            page.evaluate('() => { refreshStaleEndpoints("hud"); }')
+            page.wait_for_function('() => window.ACKS.a1 === "ACK"', timeout=2000)
+            self.assertEqual(len(acks_hits), hits_before + 1)
+
+            # Within 60s window, all recovery hooks must be throttled (0 redundant fetches)
+            hits_after_fresh = len(acks_hits)
+            page.evaluate(
+                """
+                () => {
+                    refreshStaleEndpoints("hud");
+                    refreshStaleEndpoints("alr");
+                    if (window.__mockWs && window.__mockWs.onopen) window.__mockWs.onopen();
+                    poll();
+                }
+                """
+            )
+            page.wait_for_timeout(150)
+            self.assertEqual(len(acks_hits), hits_after_fresh)
+
+            # Once stale (>=60s), refreshStaleEndpoints("alr") must re-fetch
+            acks_online["payload"] = {"a1": "DIS"}
+            page.evaluate(
+                '() => { _LAST_FETCH.acks = Date.now() - 61000; refreshStaleEndpoints("alr"); }'
+            )
+            page.wait_for_function('() => window.ACKS.a1 === "DIS"', timeout=2000)
+            self.assertEqual(len(acks_hits), hits_after_fresh + 1)
+
+            # Once stale (>=60s), sock.onopen must re-fetch
+            acks_online["payload"] = {"a1": "ACK", "a2": "ACK"}
+            page.evaluate(
+                """
+                () => {
+                    _LAST_FETCH.acks = Date.now() - 61000;
+                    if (window.__mockWs && window.__mockWs.onopen) window.__mockWs.onopen();
+                }
+                """
+            )
+            page.wait_for_function('() => window.ACKS.a2 === "ACK"', timeout=2000)
+            self.assertEqual(len(acks_hits), hits_after_fresh + 2)
+
+            # Once stale (>=60s), poll() after successful /api/stage2 must re-fetch
+            acks_online["payload"] = {"a1": "ACK", "a2": "DIS", "a3": "ACK"}
+            page.evaluate(
+                """
+                () => {
+                    _LAST_FETCH.acks = Date.now() - 61000;
+                    poll();
+                }
+                """
+            )
+            page.wait_for_function('() => window.ACKS.a3 === "ACK"', timeout=2000)
+            self.assertEqual(len(acks_hits), hits_after_fresh + 3)
             self.assertEqual(page_errors, [])
         finally:
             context.close()
