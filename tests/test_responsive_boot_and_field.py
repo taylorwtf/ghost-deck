@@ -169,6 +169,7 @@ class TestStaticConstraints(unittest.TestCase):
         self.assertIn('<canvas id="field" width="1864" height="1010"></canvas>', html)
         self.assertIn("function syncBootLayout()", html)
         self.assertIn("orientationchange", html)
+        self.assertIn('addEventListener("orientationchange",onFieldResize);', html)
 
 
 @unittest.skipIf(sync_playwright is None, "playwright is not installed")
@@ -693,6 +694,151 @@ class TestResponsiveBootAndField(unittest.TestCase):
             self.assertEqual(m["bh"], m["FH"])
             self.assertAlmostEqual(m["fcH"], m["bh"], delta=1.0)
             self.assertLessEqual(m["fcBot"], m["vfBot"] + 1.0)
+        finally:
+            ctx.close()
+
+    def test_field_portrait_aspect_ratio_preserved_on_rotation_dpr2(self):
+        # 1) Measure fresh 800x1280 portrait at DPR 2 (Lenovo Tab 4 10 Plus)
+        fresh_ctx = self.browser.new_context(
+            viewport={"width": 800, "height": 1280},
+            device_scale_factor=2,
+        )
+        try:
+            fresh_page = fresh_ctx.new_page()
+            _install_api_stubs(fresh_page)
+            fresh_page.goto(self.base_url, wait_until="domcontentloaded")
+            fresh_page.wait_for_timeout(450)
+            fresh_page.locator("#enterB").click()
+            fresh_page.wait_for_timeout(520)
+            fresh_page.evaluate("setView('field');")
+            fresh_page.wait_for_timeout(350)
+            fresh = fresh_page.evaluate(
+                """() => {
+                var fc = document.getElementById('field');
+                var r = fc.getBoundingClientRect();
+                return {
+                    cssW: r.width,
+                    cssH: r.height,
+                    bw: fc.width,
+                    bh: fc.height,
+                    FW: FW,
+                    FH: FH
+                };
+            }"""
+            )
+        finally:
+            fresh_ctx.close()
+
+        self.assertEqual(fresh["bw"], fresh["FW"])
+        self.assertEqual(fresh["bh"], fresh["FH"])
+        self.assertAlmostEqual(fresh["cssW"], fresh["bw"], delta=1.0)
+        self.assertAlmostEqual(fresh["cssH"], fresh["bh"], delta=1.0)
+        expected_h = max(1, round(fresh["bw"] * (1010.0 / 1864.0)))
+        self.assertEqual(fresh["bh"], expected_h)
+
+        # 2) Start in 1280x800 landscape at DPR 2, enter field view, then rotate to 800x1280
+        ctx = self.browser.new_context(
+            viewport={"width": 1280, "height": 800},
+            device_scale_factor=2,
+        )
+        try:
+            page = ctx.new_page()
+            errors = []
+            page.on("pageerror", lambda err: errors.append(str(err)))
+            _install_api_stubs(page)
+            page.goto(self.base_url, wait_until="domcontentloaded")
+            page.wait_for_timeout(450)
+            page.locator("#enterB").click()
+            page.wait_for_timeout(520)
+            page.evaluate("setView('field');")
+            page.wait_for_timeout(350)
+
+            landscape = page.evaluate(
+                """() => {
+                var fc = document.getElementById('field');
+                var r = fc.getBoundingClientRect();
+                return { cssW: r.width, cssH: r.height, bw: fc.width, bh: fc.height };
+            }"""
+            )
+            self.assertGreater(landscape["bw"], fresh["bw"])
+
+            # Rotate from landscape (1280x800) to portrait (800x1280)
+            page.set_viewport_size({"width": 800, "height": 1280})
+            page.wait_for_timeout(350)
+
+            rotated = page.evaluate(
+                """() => {
+                var fc = document.getElementById('field');
+                var r = fc.getBoundingClientRect();
+                return {
+                    cssW: r.width,
+                    cssH: r.height,
+                    bw: fc.width,
+                    bh: fc.height,
+                    FW: FW,
+                    FH: FH
+                };
+            }"""
+            )
+            self.assertEqual(rotated["bw"], rotated["FW"])
+            self.assertEqual(rotated["bh"], rotated["FH"])
+            self.assertEqual(
+                rotated["bw"],
+                fresh["bw"],
+                f"Expected rotated portrait width {fresh['bw']}, got {rotated['bw']}",
+            )
+            self.assertEqual(
+                rotated["bh"],
+                fresh["bh"],
+                f"Expected rotated portrait height {fresh['bh']} (no shrinkage), got {rotated['bh']}",
+            )
+            self.assertAlmostEqual(rotated["cssW"], fresh["cssW"], delta=1.0)
+            self.assertAlmostEqual(rotated["cssH"], fresh["cssH"], delta=1.0)
+
+            # Verify click hit-testing remains accurate after rotation
+            pt = page.evaluate(
+                """() => {
+                var fc = document.getElementById('field');
+                var r = fc.getBoundingClientRect();
+                var px = fX(2437);
+                var py = fY(F.mins - 10);
+                return {
+                    x: r.left + (px / FW) * r.width,
+                    y: r.top + (py / FH) * r.height
+                };
+            }"""
+            )
+            page.mouse.click(pt["x"], pt["y"])
+            page.wait_for_timeout(250)
+            drawer_open = page.evaluate(
+                "window.getComputedStyle(document.getElementById('drawer')).display === 'block'"
+            )
+            drawer_title = page.evaluate(
+                "document.getElementById('dwT').textContent"
+            )
+            self.assertTrue(drawer_open, "Clicking rotated #field streak did not open drawer")
+            self.assertIn("CORP-AP-01", drawer_title)
+
+            # Verify dispatching orientationchange triggers syncFieldSize via onFieldResize
+            page.evaluate(
+                """() => {
+                window.__syncFieldCalls = 0;
+                var origSync = syncFieldSize;
+                syncFieldSize = function() {
+                    window.__syncFieldCalls++;
+                    return origSync.apply(this, arguments);
+                };
+                window.dispatchEvent(new Event('orientationchange'));
+            }"""
+            )
+            page.wait_for_timeout(250)
+            sync_calls = page.evaluate("window.__syncFieldCalls")
+            self.assertGreaterEqual(
+                sync_calls,
+                1,
+                f"Expected orientationchange to invoke syncFieldSize, got {sync_calls} calls",
+            )
+            self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
         finally:
             ctx.close()
 

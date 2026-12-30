@@ -107,6 +107,10 @@ from deck.lab.validation import (  # noqa: E402
     require_positive_float,
 )
 from deck.lab.sensor_probe.verify import (  # noqa: E402
+    DEFAULT_MAX_ENABLE_NODE_READ_BYTES,
+    DEFAULT_MAX_JSON_READ_BYTES,
+    DEFAULT_MAX_JSONL_READ_BYTES,
+    _read_enable_node,
     build_arg_parser as build_verify_arg_parser,
     load_jsonl,
     main as verify_main,
@@ -1915,6 +1919,271 @@ class TestVerificationScript(unittest.TestCase):
             with contextlib.redirect_stdout(io.StringIO()):
                 with self.assertRaises(ValueError):
                     verify_main(["--jsonl-file", jsonl_path, "--json"])
+
+    def test_verify_file_readers_reject_fifos_without_blocking(self) -> None:
+        if not hasattr(os, "mkfifo"):
+            self.skipTest("os.mkfifo is not available on this platform")
+
+        # 1. Active JSONL FIFO raises OSError immediately without blocking.
+        fifo_jsonl = os.path.join(self.tmpdir, "active.jsonl")
+        os.mkfifo(fifo_jsonl)
+        t0 = time.monotonic()
+        with self.assertRaises(OSError):
+            load_jsonl(fifo_jsonl)
+        self.assertLess(time.monotonic() - t0, 1.0)
+
+        # 2. Rotated .1 JSONL FIFO is skipped without blocking; regular active file still loads.
+        mixed_jsonl = os.path.join(self.tmpdir, "mixed_fifo.jsonl")
+        os.mkfifo(f"{mixed_jsonl}.1")
+        _write_file(mixed_jsonl, json.dumps({"seq": 1}) + "\n")
+        t0 = time.monotonic()
+        loaded = load_jsonl(mixed_jsonl)
+        self.assertLess(time.monotonic() - t0, 1.0)
+        self.assertEqual(loaded, [{"seq": 1}])
+
+        # 3. State file FIFO fails closed as corrupt_state_file without blocking.
+        valid_jsonl = os.path.join(self.tmpdir, "valid_for_fifo_state.jsonl")
+        with open(valid_jsonl, "w", encoding="utf-8") as handle:
+            for rec in self._build_valid_ticks(with_baro=True):
+                handle.write(json.dumps(rec) + "\n")
+        fifo_state = os.path.join(self.tmpdir, "state.fifo.json")
+        os.mkfifo(fifo_state)
+        lock_path = os.path.join(self.tmpdir, "fifo_state.lock")
+
+        t0 = time.monotonic()
+        report = verify_run(
+            jsonl_file=valid_jsonl,
+            state_file=fifo_state,
+            lock_file=lock_path,
+            check_shutdown=True,
+        )
+        self.assertLess(time.monotonic() - t0, 1.0)
+        self.assertFalse(report["passed"])
+        self.assertEqual(report["shutdown_cleanup"]["reason"], "corrupt_state_file")
+        self.assertIn("state_error", report["shutdown_cleanup"])
+        json.dumps(report, allow_nan=False)
+
+        # 4. Enable-node FIFO returns None without blocking and fails shutdown cleanup closed.
+        fifo_enable = os.path.join(self.tmpdir, "enable.fifo")
+        os.mkfifo(fifo_enable)
+        t0 = time.monotonic()
+        self.assertIsNone(_read_enable_node(fifo_enable))
+        res_shutdown = verify_shutdown_cleanup(
+            state={
+                "daemon_status": STATUS_STOPPED,
+                "disabled_on_exit": [
+                    {"enable_path": fifo_enable, "disabled": True}
+                ],
+                "stats": {"active_enable_nodes": [fifo_enable]},
+            },
+            lock_file=lock_path,
+        )
+        self.assertLess(time.monotonic() - t0, 1.0)
+        self.assertFalse(res_shutdown["passed"])
+        self.assertEqual(res_shutdown["reason"], "enable_nodes_still_active")
+        self.assertFalse(res_shutdown["enable_nodes_disabled"])
+
+    def test_verify_file_readers_reject_symlinks(self) -> None:
+        if not hasattr(os, "symlink"):
+            self.skipTest("os.symlink is not available on this platform")
+
+        # 1. Active JSONL symlink (pointing to a valid file or dangling) raises OSError,
+        # even when a regular rotated backup exists.
+        real_jsonl = os.path.join(self.tmpdir, "real_target.jsonl")
+        _write_file(real_jsonl, json.dumps({"seq": 99}) + "\n")
+        sym_jsonl = os.path.join(self.tmpdir, "sym_active.jsonl")
+        _write_file(f"{sym_jsonl}.1", json.dumps({"seq": 1}) + "\n")
+        os.symlink(real_jsonl, sym_jsonl)
+        with self.assertRaises(OSError):
+            load_jsonl(sym_jsonl)
+
+        dangling_jsonl = os.path.join(self.tmpdir, "dangling_active.jsonl")
+        os.symlink(os.path.join(self.tmpdir, "does_not_exist.jsonl"), dangling_jsonl)
+        with self.assertRaises(OSError):
+            load_jsonl(dangling_jsonl)
+
+        # 2. Rotated .1 JSONL symlink is skipped; regular .2 and active files still load.
+        rot_jsonl = os.path.join(self.tmpdir, "rot_sym.jsonl")
+        _write_file(f"{rot_jsonl}.2", json.dumps({"seq": 1}) + "\n")
+        os.symlink(real_jsonl, f"{rot_jsonl}.1")
+        _write_file(rot_jsonl, json.dumps({"seq": 2}) + "\n")
+        loaded = load_jsonl(rot_jsonl)
+        self.assertEqual([r["seq"] for r in loaded], [1, 2])
+
+        # 3. State file symlinks (valid target and dangling) fail closed as corrupt_state_file.
+        valid_jsonl = os.path.join(self.tmpdir, "valid_for_sym_state.jsonl")
+        with open(valid_jsonl, "w", encoding="utf-8") as handle:
+            for rec in self._build_valid_ticks(with_baro=True):
+                handle.write(json.dumps(rec) + "\n")
+        real_state = os.path.join(self.tmpdir, "real_state.json")
+        _write_file(
+            real_state,
+            json.dumps({"daemon_status": STATUS_STOPPED, "disabled_on_exit": []}),
+        )
+        sym_state = os.path.join(self.tmpdir, "sym_state.json")
+        os.symlink(real_state, sym_state)
+        dangling_state = os.path.join(self.tmpdir, "dangling_state.json")
+        os.symlink(os.path.join(self.tmpdir, "no_such_state.json"), dangling_state)
+        lock_path = os.path.join(self.tmpdir, "sym_state.lock")
+
+        for sp in (sym_state, dangling_state):
+            report = verify_run(
+                jsonl_file=valid_jsonl,
+                state_file=sp,
+                lock_file=lock_path,
+                check_shutdown=True,
+            )
+            self.assertFalse(report["passed"], msg=sp)
+            self.assertEqual(
+                report["shutdown_cleanup"]["reason"], "corrupt_state_file", msg=sp
+            )
+            self.assertIn("state_error", report["shutdown_cleanup"], msg=sp)
+            json.dumps(report, allow_nan=False)
+
+        # 4. Enable-node symlinks (spoofed "0" target and dangling) fail shutdown cleanup closed.
+        real_zero = os.path.join(self.tmpdir, "real_zero_enable")
+        _write_file(real_zero, "0\n")
+        sym_enable = os.path.join(self.tmpdir, "sym_enable")
+        os.symlink(real_zero, sym_enable)
+        dangling_enable = os.path.join(self.tmpdir, "dangling_enable")
+        os.symlink(os.path.join(self.tmpdir, "missing_enable_target"), dangling_enable)
+
+        self.assertIsNone(_read_enable_node(sym_enable))
+        self.assertIsNone(_read_enable_node(dangling_enable))
+
+        for ep in (sym_enable, dangling_enable):
+            res_disabled = verify_shutdown_cleanup(
+                state={
+                    "daemon_status": STATUS_STOPPED,
+                    "disabled_on_exit": [{"enable_path": ep, "disabled": True}],
+                },
+                lock_file=lock_path,
+            )
+            self.assertFalse(res_disabled["passed"], msg=ep)
+            self.assertEqual(
+                res_disabled["reason"], "enable_nodes_still_active", msg=ep
+            )
+
+            res_active = verify_shutdown_cleanup(
+                state={
+                    "daemon_status": STATUS_STOPPED,
+                    "disabled_on_exit": [],
+                    "stats": {"active_enable_nodes": [ep]},
+                },
+                lock_file=lock_path,
+            )
+            self.assertFalse(res_active["passed"], msg=ep)
+            self.assertEqual(
+                res_active["reason"], "enable_nodes_still_active", msg=ep
+            )
+
+    def test_verify_file_readers_enforce_size_caps(self) -> None:
+        # 1. load_jsonl enforces single-segment and cumulative multi-segment byte caps.
+        cap_jsonl = os.path.join(self.tmpdir, "capped.jsonl")
+        seg_payload = (json.dumps({"seq": 1, "pad": "x" * 100}) + "\n").encode("utf-8")
+        seg_len = len(seg_payload)
+        _write_bytes(f"{cap_jsonl}.2", seg_payload)
+        _write_bytes(f"{cap_jsonl}.1", seg_payload)
+        _write_bytes(cap_jsonl, seg_payload)
+
+        # Exact cumulative fit succeeds.
+        loaded_exact = load_jsonl(cap_jsonl, max_bytes=seg_len * 3)
+        self.assertEqual(len(loaded_exact), 3)
+
+        # Cumulative size exceeding cap raises ValueError even though each segment fits individually.
+        with self.assertRaises(ValueError):
+            load_jsonl(cap_jsonl, max_bytes=seg_len * 3 - 1)
+
+        # Default constant cap is respected when max_bytes is omitted.
+        with mock.patch(
+            "deck.lab.sensor_probe.verify.DEFAULT_MAX_JSONL_READ_BYTES",
+            seg_len * 2,
+        ):
+            with self.assertRaises(ValueError):
+                load_jsonl(cap_jsonl)
+
+        # 2. verify_run rejects state files larger than DEFAULT_MAX_JSON_READ_BYTES (2 MiB).
+        valid_jsonl = os.path.join(self.tmpdir, "valid_for_big_state.jsonl")
+        with open(valid_jsonl, "w", encoding="utf-8") as handle:
+            for rec in self._build_valid_ticks(with_baro=True):
+                handle.write(json.dumps(rec) + "\n")
+        oversized_state = os.path.join(self.tmpdir, "oversized_state.json")
+        padding = "a" * (DEFAULT_MAX_JSON_READ_BYTES + 1)
+        _write_file(
+            oversized_state,
+            json.dumps(
+                {
+                    "daemon_status": STATUS_STOPPED,
+                    "disabled_on_exit": [],
+                    "pad": padding,
+                }
+            ),
+        )
+        lock_path = os.path.join(self.tmpdir, "big_state.lock")
+        report = verify_run(
+            jsonl_file=valid_jsonl,
+            state_file=oversized_state,
+            lock_file=lock_path,
+            check_shutdown=True,
+        )
+        self.assertFalse(report["passed"])
+        self.assertEqual(report["shutdown_cleanup"]["reason"], "corrupt_state_file")
+        self.assertIn("state_error", report["shutdown_cleanup"])
+        self.assertIn("ValueError", report["shutdown_cleanup"]["state_error"])
+
+        # 3. _read_enable_node allows up to 4096 bytes (sysfs PAGE_SIZE) and rejects 4097 bytes.
+        exact_enable = os.path.join(self.tmpdir, "enable_4096")
+        _write_bytes(
+            exact_enable,
+            b"0" + b" " * (DEFAULT_MAX_ENABLE_NODE_READ_BYTES - 2) + b"\n",
+        )
+        self.assertEqual(
+            os.stat(exact_enable).st_size, DEFAULT_MAX_ENABLE_NODE_READ_BYTES
+        )
+        self.assertEqual(_read_enable_node(exact_enable), "0")
+
+        oversized_enable = os.path.join(self.tmpdir, "enable_4097")
+        _write_bytes(
+            oversized_enable,
+            b"0" + b" " * (DEFAULT_MAX_ENABLE_NODE_READ_BYTES - 1) + b"\n",
+        )
+        self.assertEqual(
+            os.stat(oversized_enable).st_size, DEFAULT_MAX_ENABLE_NODE_READ_BYTES + 1
+        )
+        self.assertIsNone(_read_enable_node(oversized_enable))
+
+        res_big_enable = verify_shutdown_cleanup(
+            state={
+                "daemon_status": STATUS_STOPPED,
+                "disabled_on_exit": [
+                    {"enable_path": oversized_enable, "disabled": True}
+                ],
+            },
+            lock_file=lock_path,
+        )
+        self.assertFalse(res_big_enable["passed"])
+        self.assertEqual(res_big_enable["reason"], "enable_nodes_still_active")
+
+    def test_read_enable_node_rejects_non_ascii_bytes_without_crashing(self) -> None:
+        lock_path = os.path.join(self.tmpdir, "non_ascii_enable.lock")
+        for idx, payload in enumerate((b"\xff\xfe\n", b"0\x80\n", b"\xc3\xa9\n")):
+            enable_path = os.path.join(self.tmpdir, f"non_ascii_enable_{idx}")
+            _write_bytes(enable_path, payload)
+            self.assertIsNone(_read_enable_node(enable_path), msg=f"payload={payload!r}")
+            res = verify_shutdown_cleanup(
+                state={
+                    "daemon_status": STATUS_STOPPED,
+                    "disabled_on_exit": [
+                        {"enable_path": enable_path, "disabled": True}
+                    ],
+                },
+                lock_file=lock_path,
+            )
+            self.assertFalse(res["passed"], msg=f"payload={payload!r}")
+            self.assertEqual(
+                res["reason"], "enable_nodes_still_active", msg=f"payload={payload!r}"
+            )
+            json.dumps(res, allow_nan=False)
 
 
 class TestAndroidSensorBridge(unittest.TestCase):
