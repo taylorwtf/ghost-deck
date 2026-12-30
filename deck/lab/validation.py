@@ -175,9 +175,33 @@ def argparse_bounded_float(
     return _convert
 
 
+def argparse_int(
+    *,
+    min_value: Optional[int] = None,
+    max_value: Optional[int] = None,
+    name: str = "value",
+) -> Callable[[str], int]:
+    """Return an argparse ``type=`` converter enforcing integer [min_value, max_value] bounds."""
+
+    def _convert(raw: str) -> int:
+        try:
+            return require_int(
+                raw,
+                name,
+                min_value=min_value,
+                max_value=max_value,
+                clamp=False,
+            )
+        except ValueError as exc:
+            raise argparse.ArgumentTypeError(str(exc)) from exc
+
+    return _convert
+
+
 __all__ = [
     "argparse_bounded_float",
     "argparse_finite_float",
+    "argparse_int",
     "argparse_non_negative_float",
     "argparse_positive_float",
     "parse_finite_float",

@@ -22,6 +22,14 @@ try:
     from .usb_env import sample_pipeline_rss
     from ..gates import DEFAULT_PRODUCTION_RESTART_PROCESSES
     from ..runtime import write_json_atomic as _runtime_write_json_atomic
+    from ..validation import (
+        argparse_int,
+        argparse_non_negative_float,
+        argparse_positive_float,
+        require_int,
+        require_non_negative_float,
+        require_positive_float,
+    )
 except ImportError:  # pragma: no cover - direct script execution inside chroot
     _pkg_dir = Path(__file__).resolve().parent
     _lab_dir = _pkg_dir.parent
@@ -36,6 +44,14 @@ except ImportError:  # pragma: no cover - direct script execution inside chroot
     from usb_env import sample_pipeline_rss  # type: ignore
     from deck.lab.gates import DEFAULT_PRODUCTION_RESTART_PROCESSES  # type: ignore
     from runtime import write_json_atomic as _runtime_write_json_atomic  # type: ignore
+    from validation import (  # type: ignore
+        argparse_int,
+        argparse_non_negative_float,
+        argparse_positive_float,
+        require_int,
+        require_non_negative_float,
+        require_positive_float,
+    )
 
 
 _OOM_RE = re.compile(r"(out of memory|oom-killer|killed process)", re.IGNORECASE)
@@ -114,6 +130,10 @@ def run_soak(
     tracked_processes: Sequence[str] = DEFAULT_PRODUCTION_RESTART_PROCESSES,
 ) -> Dict[str, Any]:
     """Run an RSS soak test (default: 21 samples @ 60s = 20 minutes elapsed)."""
+    samples_count = require_int(samples_count, "samples_count", min_value=1)
+    interval_sec = require_non_negative_float(interval_sec, "interval_sec")
+    rss_budget_mb = require_positive_float(rss_budget_mb, "rss_budget_mb")
+
     ts_start = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     ts_slug = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
     t0 = time.monotonic()
@@ -319,10 +339,25 @@ def run_soak(
 
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="20-minute RSS & OOM soak monitor for RTL-SDR lab Gate 3.")
-    p.add_argument("--samples", type=int, default=21, help="Number of RSS samples (default: 21 = 20 min @ 60s).")
-    p.add_argument("--interval", type=float, default=60.0, help="Seconds between samples (default: 60.0).")
+    p.add_argument(
+        "--samples",
+        type=argparse_int(min_value=1, name="samples"),
+        default=21,
+        help="Number of RSS samples (default: 21 = 20 min @ 60s).",
+    )
+    p.add_argument(
+        "--interval",
+        type=argparse_non_negative_float,
+        default=60.0,
+        help="Seconds between samples (default: 60.0).",
+    )
     p.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR, help="Output directory for soak reports.")
-    p.add_argument("--rss-budget-mb", type=float, default=RSS_BUDGET_MB, help="Total RSS budget in MB (default: 350).")
+    p.add_argument(
+        "--rss-budget-mb",
+        type=argparse_positive_float,
+        default=RSS_BUDGET_MB,
+        help="Total RSS budget in MB (default: 350).",
+    )
     return p
 
 

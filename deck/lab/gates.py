@@ -24,12 +24,20 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 try:
-    from deck.lab.runtime import load_json_opt
+    from deck.lab.runtime import (
+        JSON_LOAD_MISSING,
+        JSON_LOAD_OK,
+        load_json_with_status,
+    )
 except ImportError:  # pragma: no cover - direct script execution inside chroot
     _lab_dir = os.path.dirname(os.path.abspath(__file__))
     if _lab_dir not in sys.path:
         sys.path.append(_lab_dir)
-    from runtime import load_json_opt  # type: ignore
+    from runtime import (  # type: ignore
+        JSON_LOAD_MISSING,
+        JSON_LOAD_OK,
+        load_json_with_status,
+    )
 
 DEFAULT_MIN_SOAK_DURATION_SEC = 20 * 60.0  # 1200 seconds
 DEFAULT_RSS_BUDGET_MB = 350.0
@@ -190,14 +198,22 @@ def evaluate_soak_gate(
 ) -> Dict[str, Any]:
     """Evaluate a recorded soak report against duration, RSS, OOM, and optional budgets."""
     soak_path = Path(out_dir) / soak_filename
-    soak = load_json_opt(soak_path)
-    if not soak:
+    load_res = load_json_with_status(soak_path)
+    if load_res.status == JSON_LOAD_MISSING:
         return {
             "gate": gate_number,
             "name": gate_name,
             "status": "PENDING",
             "reason": f"no soak report found at {soak_path}",
         }
+    if load_res.status != JSON_LOAD_OK or load_res.data is None:
+        return {
+            "gate": gate_number,
+            "name": gate_name,
+            "status": "FAIL",
+            "reason": load_res.reason or f"invalid soak report at {soak_path}",
+        }
+    soak = load_res.data
 
     failures: List[str] = []
     if soak.get("status") != "PASS":
