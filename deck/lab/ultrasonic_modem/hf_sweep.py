@@ -487,14 +487,19 @@ def run_sequential_half_duplex_probe(
         fd_cap, cap_wav = tempfile.mkstemp(prefix="lab_hf_seq_rx_", suffix=".wav")
         os.close(fd_cap)
 
-        acoustic_probe.generate_stimulus_wav(
-            stim_wav,
-            sample_rate=rate,
-            duration_s=min(0.5, win * 0.5),
-            waveform="sine",
-            freq_start_hz=tone_hz,
-            amplitude=amplitude,
-        )
+        try:
+            acoustic_probe.generate_stimulus_wav(
+                stim_wav,
+                sample_rate=rate,
+                duration_s=min(0.5, win * 0.5),
+                waveform="sine",
+                freq_start_hz=tone_hz,
+                amplitude=amplitude,
+            )
+        except (OSError, ValueError) as exc:
+            result["status"] = STANDBY_UNSUPPORTED_RATE
+            result["detail"] = f"stimulus wav generation failed: {exc}"
+            return result
 
         if acoustic_probe.stop_requested():
             result["status"] = STANDBY_ALSA_BUSY
@@ -673,14 +678,19 @@ def run_concurrent_duplex_probe(
         fd_cap, cap_wav = tempfile.mkstemp(prefix="lab_hf_rx_", suffix=".wav")
         os.close(fd_cap)
 
-        acoustic_probe.generate_stimulus_wav(
-            stim_wav,
-            sample_rate=rate,
-            duration_s=win + 0.25,
-            waveform="sine",
-            freq_start_hz=tone_hz,
-            amplitude=amplitude,
-        )
+        try:
+            acoustic_probe.generate_stimulus_wav(
+                stim_wav,
+                sample_rate=rate,
+                duration_s=win + 0.25,
+                waveform="sine",
+                freq_start_hz=tone_hz,
+                amplitude=amplitude,
+            )
+        except (OSError, ValueError) as exc:
+            result["status"] = STANDBY_UNSUPPORTED_RATE
+            result["detail"] = f"stimulus wav generation failed: {exc}"
+            return result
 
         if acoustic_probe.stop_requested():
             result["status"] = STANDBY_ALSA_BUSY

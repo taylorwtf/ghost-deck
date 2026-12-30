@@ -15,6 +15,7 @@ Operating rules:
 """
 
 import argparse
+import io
 import json
 import math
 import os
@@ -34,7 +35,9 @@ try:
     )
     from deck.lab.runtime import (
         LabInstanceLock,
+        atomic_write_bytes as _runtime_atomic_write_bytes,
         lab_runtime_path,
+        read_regular_file_bytes as _runtime_read_regular_file_bytes,
         write_json_atomic as _runtime_write_json_atomic,
     )
 except ImportError:  # pragma: no cover - direct script execution inside chroot
@@ -48,7 +51,9 @@ except ImportError:  # pragma: no cover - direct script execution inside chroot
     )
     from runtime import (  # type: ignore
         LabInstanceLock,
+        atomic_write_bytes as _runtime_atomic_write_bytes,
         lab_runtime_path,
+        read_regular_file_bytes as _runtime_read_regular_file_bytes,
         write_json_atomic as _runtime_write_json_atomic,
     )
 
@@ -65,6 +70,9 @@ DEFAULT_BITS = 16
 DEFAULT_WINDOW_S = 1.5
 MIN_WINDOW_S = 1.0
 MAX_WINDOW_S = 2.0
+# Default WAV read caps sized for the 2.0 s lab capture window at 96 kHz stereo with headroom
+DEFAULT_MAX_WAV_FRAMES = 4 * 96000  # 384,000 frames (4.0 s @ 96 kHz)
+DEFAULT_MAX_WAV_BYTES = 2 * 1024 * 1024  # 2 MiB (~5.46 s @ 96 kHz stereo PCM16)
 CAPTURE_STARTUP_TIMEOUT_S = 1.0
 CAPTURE_STARTUP_POLL_S = 0.01
 DEFAULT_CARRIER_HZ = 19000.0
@@ -206,13 +214,29 @@ def _stop_child(proc, prefer_sigint=False, sigint_timeout=3.0):
         return proc.poll()
 
 
-def read_wav_pcm16(wav_path):
+def read_wav_pcm16(
+    wav_path,
+    *,
+    max_bytes=DEFAULT_MAX_WAV_BYTES,
+    max_frames=DEFAULT_MAX_WAV_FRAMES,
+):
     """Read a 16-bit PCM WAV file into per-channel normalized float lists [-1.0, 1.0].
+
+    Loads bounded regular-file bytes via ``read_regular_file_bytes`` (enforcing parent
+    ``lstat``, ``O_NOFOLLOW``, ``O_NONBLOCK``, ``S_ISREG``, and ``max_bytes``) and enforces
+    ``max_frames`` before reading/unpacking PCM frames.
 
     Returns dict with sample_rate, channels, sampwidth, n_frames, channel_samples,
     channel_rms, and non_zero_frames; or raises ValueError / wave.Error / OSError.
     """
-    with wave.open(wav_path, "rb") as wf:
+    if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes < 0:
+        raise ValueError("max_bytes must be a non-negative integer, got %r" % (max_bytes,))
+    if isinstance(max_frames, bool) or not isinstance(max_frames, int) or max_frames < 0:
+        raise ValueError("max_frames must be a non-negative integer, got %r" % (max_frames,))
+
+    raw_file_bytes = _runtime_read_regular_file_bytes(wav_path, max_bytes=max_bytes)
+
+    with wave.open(io.BytesIO(raw_file_bytes), "rb") as wf:
         channels = wf.getnchannels()
         sampwidth = wf.getsampwidth()
         sample_rate = wf.getframerate()
@@ -222,9 +246,17 @@ def read_wav_pcm16(wav_path):
                 "unsupported WAV format: ch=%d width=%d rate=%d"
                 % (channels, sampwidth, sample_rate)
             )
+        if n_frames > max_frames:
+            raise ValueError(
+                "WAV frame count %d exceeds maximum allowed %d" % (n_frames, max_frames)
+            )
         raw = wf.readframes(n_frames)
 
     actual_frames = len(raw) // (2 * channels)
+    if actual_frames > max_frames:
+        raise ValueError(
+            "WAV frame count %d exceeds maximum allowed %d" % (actual_frames, max_frames)
+        )
     if actual_frames <= 0:
         return {
             "sample_rate": sample_rate,
@@ -279,7 +311,14 @@ def read_wav_pcm16(wav_path):
     }
 
 
-def read_and_validate_wav_pcm16(wav_path, *, expected_rate, expected_channels):
+def read_and_validate_wav_pcm16(
+    wav_path,
+    *,
+    expected_rate,
+    expected_channels,
+    max_bytes=DEFAULT_MAX_WAV_BYTES,
+    max_frames=DEFAULT_MAX_WAV_FRAMES,
+):
     """Read a 16-bit PCM WAV and enforce exact sample rate, channels, and non-zero PCM.
 
     Returns ``(pcm, error_detail)``. On validation failure, ``pcm`` still contains the
@@ -287,7 +326,7 @@ def read_and_validate_wav_pcm16(wav_path, *, expected_rate, expected_channels):
     ``error_detail`` describes why validation failed. On success, ``error_detail`` is ``None``.
     """
     try:
-        pcm = read_wav_pcm16(wav_path)
+        pcm = read_wav_pcm16(wav_path, max_bytes=max_bytes, max_frames=max_frames)
     except Exception as exc:
         return None, "invalid wav output: %s" % exc
 
@@ -1452,38 +1491,53 @@ def generate_stimulus_wav(
     fft_size=None,
 ):
     """Generate a local 16-bit mono stimulus WAV for optional active tinyplay transmission."""
-    n_frames = max(1, int(round(sample_rate * duration_s)))
+    for name, val in (
+        ("sample_rate", sample_rate),
+        ("duration_s", duration_s),
+        ("freq_start_hz", freq_start_hz),
+        ("freq_end_hz", freq_end_hz),
+        ("amplitude", amplitude),
+        ("sweep_s", sweep_s),
+    ):
+        if isinstance(val, bool) or not math.isfinite(float(val)):
+            raise ValueError("%s must be a finite number, got %r" % (name, val))
+    sr = int(sample_rate)
+    if sr <= 0:
+        raise ValueError("sample_rate must be > 0, got %r" % (sample_rate,))
+    n_frames = max(1, int(round(sr * float(duration_s))))
     amp = max(0.0, min(0.95, float(amplitude)))
     scale = 32767.0 * amp
 
     samples = []
     if waveform == "sine":
         freq = (
-            align_carrier_to_fft_bin(freq_start_hz, sample_rate, fft_size=fft_size)
+            align_carrier_to_fft_bin(freq_start_hz, sr, fft_size=fft_size)
             if align_to_fft_bin
             else float(freq_start_hz)
         )
-        w = 2.0 * math.pi * freq / float(sample_rate)
+        w = 2.0 * math.pi * freq / float(sr)
         for i in range(n_frames):
             samples.append(int(round(scale * math.sin(w * i))))
     elif waveform == "fmcw":
-        sweep_frames = max(1, int(round(sample_rate * float(sweep_s))))
+        sweep_frames = max(1, int(round(sr * float(sweep_s))))
         f0 = float(freq_start_hz)
         bw = float(freq_end_hz) - f0
-        t_sweep = sweep_frames / float(sample_rate)
+        t_sweep = sweep_frames / float(sr)
         k = bw / t_sweep
         for i in range(n_frames):
-            t = (i % sweep_frames) / float(sample_rate)
+            t = (i % sweep_frames) / float(sr)
             phase = 2.0 * math.pi * (f0 * t + 0.5 * k * t * t)
             samples.append(int(round(scale * math.sin(phase))))
     else:
         raise ValueError("unsupported stimulus waveform: %s" % waveform)
 
-    with wave.open(wav_path, "wb") as wf:
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
         wf.setnchannels(1)
         wf.setsampwidth(2)
-        wf.setframerate(int(sample_rate))
+        wf.setframerate(sr)
         wf.writeframes(struct.pack("<%dh" % len(samples), *samples))
+    _runtime_atomic_write_bytes(wav_path, buf.getvalue())
     return wav_path
 
 

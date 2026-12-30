@@ -533,15 +533,15 @@ def is_lock_held(lock_path: Union[str, os.PathLike[str]]) -> bool:
             pass
 
 
-def atomic_write_text(
+def atomic_write_bytes(
     path: Union[str, os.PathLike[str]],
-    content: str,
+    data: Union[bytes, bytearray, memoryview],
     *,
     mode: Optional[int] = None,
     dir_mode: Optional[int] = None,
     prefix: str = ".tmp_lab_",
 ) -> None:
-    """Atomically write UTF-8 text via exclusive ``0o600`` temp file + ``os.fsync`` + ``os.replace``.
+    """Atomically write bytes via exclusive ``0o600`` temp file + ``os.fsync`` + ``os.replace``.
 
     Refuses symlink targets (including broken symlinks) with ``OSError(errno.ELOOP)``.
     """
@@ -576,10 +576,10 @@ def atomic_write_text(
                 "Failed to allocate unique temporary file",
                 parent,
             )
-        handle = os.fdopen(fd, "w", encoding="utf-8")
+        handle = os.fdopen(fd, "wb")
         fd = None
         with handle:
-            handle.write(content)
+            handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
         if mode is not None:
@@ -599,6 +599,27 @@ def atomic_write_text(
             except OSError:
                 pass
         raise
+
+
+def atomic_write_text(
+    path: Union[str, os.PathLike[str]],
+    content: str,
+    *,
+    mode: Optional[int] = None,
+    dir_mode: Optional[int] = None,
+    prefix: str = ".tmp_lab_",
+) -> None:
+    """Atomically write UTF-8 text via exclusive ``0o600`` temp file + ``os.fsync`` + ``os.replace``.
+
+    Refuses symlink targets (including broken symlinks) with ``OSError(errno.ELOOP)``.
+    """
+    atomic_write_bytes(
+        path,
+        content.encode("utf-8"),
+        mode=mode,
+        dir_mode=dir_mode,
+        prefix=prefix,
+    )
 
 
 def write_json_atomic(
@@ -624,6 +645,69 @@ def write_json_atomic(
         + "\n"
     )
     atomic_write_text(path, text, mode=mode, dir_mode=dir_mode, prefix=prefix)
+
+
+def read_regular_file_bytes(
+    path: Union[str, os.PathLike[str]],
+    *,
+    max_bytes: int,
+) -> bytes:
+    """Read a regular file with parent lstat, ``O_NOFOLLOW | O_NONBLOCK``, ``S_ISREG``, and byte cap.
+
+    Raises ``OSError`` (including ``errno.ELOOP`` for symlinks, ``errno.EISDIR`` for directories,
+    ``errno.ENOTDIR`` for non-directory parents, and ``errno.EINVAL`` for FIFOs/device nodes)
+    or ``ValueError`` when ``max_bytes`` is invalid or exceeded.
+    """
+    if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes < 0:
+        raise ValueError(f"max_bytes must be a non-negative integer, got {max_bytes!r}")
+
+    path_str = os.fspath(path)
+    parent_dir = os.path.dirname(path_str) or "."
+    dir_st = os.lstat(parent_dir)
+    if stat.S_ISLNK(dir_st.st_mode):
+        raise OSError(errno.ELOOP, "Refusing read through symlink parent directory", parent_dir)
+    if not stat.S_ISDIR(dir_st.st_mode):
+        raise OSError(errno.ENOTDIR, "Parent path is not a directory", parent_dir)
+
+    pre_st = os.lstat(path_str)
+    if stat.S_ISLNK(pre_st.st_mode):
+        raise OSError(errno.ELOOP, "Refusing read of symlink", path_str)
+    if stat.S_ISDIR(pre_st.st_mode):
+        raise OSError(errno.EISDIR, "Refusing read of directory", path_str)
+    if not stat.S_ISREG(pre_st.st_mode):
+        raise OSError(errno.EINVAL, "Refusing read of non-regular file", path_str)
+
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(path_str, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            if stat.S_ISDIR(st.st_mode):
+                raise OSError(errno.EISDIR, "Refusing read of directory", path_str)
+            raise OSError(errno.EINVAL, "Refusing read of non-regular file", path_str)
+        if st.st_size > max_bytes:
+            raise ValueError(
+                f"file exceeds maximum allowed size ({st.st_size} > {max_bytes} bytes): {path_str}"
+            )
+        chunks: List[bytes] = []
+        total = 0
+        while True:
+            remaining = max_bytes - total
+            chunk = os.read(fd, min(65536, remaining + 1))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise ValueError(
+                    f"file exceeds maximum allowed size (> {max_bytes} bytes): {path_str}"
+                )
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
 
 
 def _read_regular_file_bytes(
