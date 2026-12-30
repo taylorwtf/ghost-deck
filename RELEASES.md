@@ -1,3 +1,10 @@
+## 2026.12.30.1 (2026-12-30 08:22 MST)
+- #1280 Rebalance edit tray flex budget and mobile sidebar height 
+- #1276 Wrap live tray lamp names and sync native title tooltips 
+- #1275 fix(wifi_phy_probe): validate SIGNAL_POLL dBm and link fields 
+- #1274 Add early exit and ascending probe to LTE cells scan 
+- #1272 Add Chrome 56-safe word wrapping to .kv .k keys 
+
 ## 2026.12.30.1 (2026-12-30 07:45 MST)
 - (no PR merges in this window)
 
