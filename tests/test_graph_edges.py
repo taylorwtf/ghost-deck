@@ -432,6 +432,197 @@ class TestGraphEdges(unittest.TestCase):
                 overlaps = not (ax2 <= bx1 or ax1 >= bx2 or ay2 <= by1 or ay1 >= by2)
                 self.assertFalse(overlaps, f"Label overlap between {t1!r} and {t2!r}")
 
+    def test_malformed_timestamps_skipped_without_inflating_nb_or_collapsing_anchor_ring(self):
+        # Realistic 24h Unix epoch buckets (~1.77e9) so [0, -70] would inflate NB by >20,000x if unguarded.
+        base_b = 5900000
+        clean_hists = {
+            "w:aa:00:00:00:00:01": _pts([base_b + k for k in range(20)], repeats=1),   # Anchor 1 (20/20 buckets)
+            "w:aa:00:00:00:00:02": _pts([base_b + k for k in range(20)], repeats=1),   # Anchor 2 (20/20 buckets)
+            "w:bb:00:00:00:00:01": _pts([base_b + k for k in range(6)], repeats=2),    # Transient 1 (6/20 buckets, 12 pts)
+            "w:bb:00:00:00:00:02": _pts([base_b + k for k in range(6)], repeats=2),    # Transient 2 (6/20 buckets, 12 pts)
+        }
+        wifi = [
+            {"bssid": "aa:00:00:00:00:01", "ssid": "AnchorA", "mhz": 2437, "chan": 6, "rssi": -50, "first": 1, "last": 2},
+            {"bssid": "aa:00:00:00:00:02", "ssid": "AnchorB", "mhz": 5180, "chan": 36, "rssi": -52, "first": 1, "last": 2},
+            {"bssid": "bb:00:00:00:00:01", "ssid": "TransA", "mhz": 2412, "chan": 1, "rssi": -65, "first": 1, "last": 2},
+            {"bssid": "bb:00:00:00:00:02", "ssid": "TransB", "mhz": 2462, "chan": 11, "rssi": -66, "first": 1, "last": 2},
+        ]
+        clean = self._run_graph(clean_hists, wifi=wifi)
+        self.assertEqual(clean["NB"], 20)
+        clean_anchors = sorted(n["k"] for n in clean["nodes"] if n["ring"] == 1)
+        clean_trans = sorted(n["k"] for n in clean["nodes"] if n["ring"] == 0)
+        self.assertEqual(clean_anchors, ["w:aa:00:00:00:00:01", "w:aa:00:00:00:00:02"])
+        self.assertEqual(clean_trans, ["w:bb:00:00:00:00:01", "w:bb:00:00:00:00:02"])
+        clean_edges = self._edge_by_keys(clean)
+        self.assertIn(("w:bb:00:00:00:00:01", "w:bb:00:00:00:00:02"), clean_edges)
+
+        # Now inject null, [null, -70], [0, -70], [-100, -70], [NaN, -70], [Infinity, -70],
+        # ["1770000000", -70], plus a contact containing only malformed samples.
+        payload = json.dumps({"hists": clean_hists, "wifi": wifi})
+        script = (
+            "var payload = " + payload + ";\n"
+            "var NOW = 1770000000000;\n"
+            "var HISTS = payload.hists;\n"
+            "HISTS['w:aa:00:00:00:00:01'].push(null, [null, -70], [0, -70], [-100, -70], [NaN, -70], [Infinity, -70], ['1770000000', -70]);\n"
+            "HISTS['w:bb:00:00:00:00:01'].push(null, [0, -70], [NaN, -70]);\n"
+            "HISTS['w:cc:00:00:00:00:99'] = [null, [null, -70], [0, -70], [NaN, -70], [Infinity, -70], [-1, -70]];\n"
+            "var M = { state: {}, wifi: payload.wifi };\n"
+            "var GN = null;\n"
+            "function $(id) { return { width: 1816, height: 940 }; }\n"
+            "function drawGraph() {}\n"
+            + self.js_code
+            + "\nloadGraph();\n"
+            "console.log(JSON.stringify({\n"
+            "  nodes: GN.nodes.map(function(n){ return { k: n.k, deg: n.deg, ring: n.ring }; }),\n"
+            "  edges: GN.edges,\n"
+            "  NB: GN.NB,\n"
+            "  sparse: !!GN.sparse\n"
+            "}));\n"
+        )
+        proc = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True)
+        dirty = json.loads(proc.stdout)
+
+        self.assertEqual(dirty["NB"], clean["NB"])
+        self.assertEqual(dirty["sparse"], clean["sparse"])
+        self.assertEqual(
+            sorted(n["k"] for n in dirty["nodes"] if n["ring"] == 1),
+            clean_anchors,
+        )
+        self.assertEqual(
+            sorted(n["k"] for n in dirty["nodes"] if n["ring"] == 0),
+            clean_trans,
+        )
+        self.assertNotIn("w:cc:00:00:00:00:99", [n["k"] for n in dirty["nodes"]])
+        self.assertEqual(self._edge_by_keys(dirty), clean_edges)
+
+    def test_timemachine_replay_uses_tm_hists_cutoff_and_tmcons_ssids(self):
+        with open(INDEX_HTML, "r", encoding="utf-8") as fh:
+            html = fh.read()
+        tm_cons_m = re.search(r"function tmCons\(cons\)\{[\s\S]*?return out;\}", html)
+        self.assertIsNotNone(tm_cons_m, "Failed to extract tmCons from deck/index.html")
+
+        base_b = 5900000
+        # Replay cutoff at end of bucket base_b + 19 (20 buckets: base_b .. base_b+19)
+        replay_t = (base_b + 19) * 300 + 250
+        # Live HISTS only has recent/live-only emitters
+        live_hists = {
+            "w:11:00:00:00:00:99": _pts([base_b + 25, base_b + 26], repeats=4),
+        }
+        # TM_HISTS has deep history:
+        # - Anchor spanning 20 buckets <= replay_t
+        # - Two past mesh APs sharing SSID "CorpMesh":
+        #   - mesh1 active near replay_t (within 300s -> kept by tmCons)
+        #   - mesh2 active in earlier buckets (base_b+1, base_b+2) + future bucket (base_b+22),
+        #     NOT within 300s of replay_t -> excluded from tmCons -> must NOT form live-only sameSS edge!
+        # - mesh3 shares SSID "CorpMesh" AND is active within 300s of replay_t -> forms sameSS edge with mesh1!
+        # - future_only has samples strictly > replay_t -> must be excluded from nodes!
+        tm_hists = {
+            "w:ff:00:00:00:00:00": _pts([base_b + k for k in range(20)], repeats=1),
+            "w:aa:00:00:00:00:01": _pts([base_b + 18, base_b + 19], repeats=4),
+            "w:aa:00:00:00:00:02": _pts([base_b + 1, base_b + 2, base_b + 22, base_b + 23], repeats=4),
+            "w:aa:00:00:00:00:03": _pts([base_b + 10, base_b + 19], repeats=4),
+            "w:ee:00:00:00:00:01": _pts([base_b + 21, base_b + 22], repeats=5),
+        }
+        wifi = [
+            {"bssid": "ff:00:00:00:00:00", "ssid": "AnchorNet", "mhz": 2462, "chan": 11, "rssi": -50, "first": 1, "last": 2},
+            {"bssid": "aa:00:00:00:00:01", "ssid": "CorpMesh", "mhz": 2437, "chan": 6, "rssi": -55, "first": 1, "last": 2},
+            {"bssid": "aa:00:00:00:00:02", "ssid": "CorpMesh", "mhz": 5180, "chan": 36, "rssi": -58, "first": 1, "last": 2},
+            {"bssid": "aa:00:00:00:00:03", "ssid": "CorpMesh", "mhz": 2412, "chan": 1, "rssi": -59, "first": 1, "last": 2},
+            {"bssid": "ee:00:00:00:00:01", "ssid": "FutureNet", "mhz": 2437, "chan": 6, "rssi": -60, "first": 1, "last": 2},
+        ]
+        payload = json.dumps({
+            "liveHists": live_hists,
+            "tmHists": tm_hists,
+            "wifi": wifi,
+            "replayT": replay_t,
+            "beforeAllT": base_b * 300 - 600,
+        })
+        script = (
+            "var payload = " + payload + ";\n"
+            "var NOW = 1770000000000;\n"
+            "var HISTS = payload.liveHists;\n"
+            "var TM_HISTS = payload.tmHists;\n"
+            "var TM = { on: true, t: payload.replayT };\n"
+            "var M = { state: {}, wifi: payload.wifi };\n"
+            "var WATCH = {}, INS = { contacts: {} };\n"
+            "var GN = null;\n"
+            "var drawTexts = [];\n"
+            "var ctx = {\n"
+            "  font: '', fillStyle: '', strokeStyle: '', lineWidth: 1, textAlign: 'left',\n"
+            "  fillRect: function(){}, strokeRect: function(){}, beginPath: function(){},\n"
+            "  moveTo: function(){}, lineTo: function(){}, arc: function(){}, fill: function(){}, stroke: function(){},\n"
+            "  measureText: function(s){ return { width: String(s).length * 6.5 }; },\n"
+            "  fillText: function(s){ drawTexts.push(String(s)); }\n"
+            "};\n"
+            "function $(id) { return { width: 1816, height: 940, getContext: function(){ return ctx; } }; }\n"
+            + tm_cons_m.group(0) + "\n"
+            + self.js_code + "\n"
+            + self.draw_graph_js + "\n"
+            "function snap() {\n"
+            "  return {\n"
+            "    nodes: GN.nodes.map(function(n){ return { k: n.k, deg: n.deg, ring: n.ring }; }),\n"
+            "    edges: GN.edges,\n"
+            "    NB: GN.NB,\n"
+            "    texts: drawTexts.slice()\n"
+            "  };\n"
+            "}\n"
+            "// 1. Active replay with TM_HISTS loaded\n"
+            "drawTexts = []; loadGraph();\n"
+            "var replaySnap = snap();\n"
+            "// 2. Fallback to HISTS when TM_HISTS is null (still enforces TM.t)\n"
+            "TM_HISTS = null;\n"
+            "HISTS = payload.tmHists;\n"
+            "drawTexts = []; loadGraph();\n"
+            "var fallbackSnap = snap();\n"
+            "// 3. Replay before any recorded sample -> standard empty state, zero synthetic nodes\n"
+            "TM_HISTS = payload.tmHists;\n"
+            "TM.t = payload.beforeAllT;\n"
+            "drawTexts = []; loadGraph();\n"
+            "var emptyBeforeSnap = snap();\n"
+            "// 4. Active replay with non-finite TM.t -> empty series, zero synthetic nodes\n"
+            "TM.t = NaN;\n"
+            "drawTexts = []; loadGraph();\n"
+            "var nanTmSnap = snap();\n"
+            "console.log(JSON.stringify({\n"
+            "  replay: replaySnap,\n"
+            "  fallback: fallbackSnap,\n"
+            "  emptyBefore: emptyBeforeSnap,\n"
+            "  nanTm: nanTmSnap\n"
+            "}));\n"
+        )
+        proc = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True)
+        res = json.loads(proc.stdout)
+
+        # 1. Replay with TM_HISTS
+        replay_keys = {n["k"] for n in res["replay"]["nodes"]}
+        self.assertIn("w:ff:00:00:00:00:00", replay_keys)
+        self.assertIn("w:aa:00:00:00:00:01", replay_keys)
+        self.assertIn("w:aa:00:00:00:00:02", replay_keys)
+        self.assertIn("w:aa:00:00:00:00:03", replay_keys)
+        self.assertNotIn("w:ee:00:00:00:00:01", replay_keys)
+        self.assertNotIn("w:11:00:00:00:00:99", replay_keys)
+        self.assertEqual(res["replay"]["NB"], 20)
+        replay_edges = self._edge_by_keys(res["replay"])
+        # mesh1 and mesh3 are both active within 300s of TM.t -> linked via sameSS
+        self.assertIn(("w:aa:00:00:00:00:01", "w:aa:00:00:00:00:03"), replay_edges)
+        # mesh2 is NOT active within 300s of TM.t -> tmCons excludes it from ssidOf -> no sameSS edge
+        self.assertNotIn(("w:aa:00:00:00:00:01", "w:aa:00:00:00:00:02"), replay_edges)
+        self.assertNotIn(("w:aa:00:00:00:00:02", "w:aa:00:00:00:00:03"), replay_edges)
+
+        # 2. Fallback to HISTS when TM_HISTS is null
+        self.assertEqual({n["k"] for n in res["fallback"]["nodes"]}, replay_keys)
+        self.assertEqual(res["fallback"]["NB"], 20)
+
+        # 3. Replay before any samples -> 0 nodes + standard empty-state card
+        self.assertEqual(res["emptyBefore"]["nodes"], [])
+        self.assertEqual(res["emptyBefore"]["NB"], 1)
+        self.assertIn("CONTACTS BELOW GRAPH THRESHOLDS", res["emptyBefore"]["texts"])
+
+        # 4. Replay with non-finite TM.t -> 0 nodes + standard empty-state card
+        self.assertEqual(res["nanTm"]["nodes"], [])
+        self.assertEqual(res["nanTm"]["NB"], 1)
+        self.assertIn("CONTACTS BELOW GRAPH THRESHOLDS", res["nanTm"]["texts"])
+
     def test_load_graph_and_draw_graph_are_strictly_es5(self):
         for fn_name, src in [("loadGraph", self.load_graph_js), ("drawGraph", self.draw_graph_js)]:
             for pattern, label in [

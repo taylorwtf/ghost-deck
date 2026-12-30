@@ -2307,6 +2307,147 @@ function $(id) {{
         self.assertIn("PAST_RULE", lv["alertRows"])
         self.assertIn("FUTURE_RULE", lv["alertRows"])
 
+    def test_graph_dirty_flag_and_render_active_view_on_tm_controls(self):
+        html = _read_index_html()
+        tm_block = _extract_js_block(html, "var TM_HISTS=null;", "var _LAST_FETCH={};")
+        rav_block = _extract_js_block(html, "function renderActiveView(){", "function renderHud(){")
+        render_block = _extract_js_block(html, "function render(){", "function syncLiveLinkChrome(")
+        setview_block = _extract_js_block(html, "function setView(v){", "function connect(){")
+        fm_block = _extract_js_block(html, "function fm(){", "setTimeout(function(){if(!document.hidden")
+        script = f"""
+var FIXED_NOW_MS = 1766000000000;
+Date.now = function() {{ return FIXED_NOW_MS; }};
+var NOW = FIXED_NOW_MS;
+var t0 = 0;
+var IS_CACHED = false;
+var VIEW = "hud";
+var M = {{ state: {{}}, watchdog: {{ alerts: [] }}, wifi: [] }};
+var HIST = null, HISTS = {{}}, HISTS_MINS = 40, HISTS_REV = 0, HISTS_REQ_ID = 0;
+var hist = [], seen = {{}}, WATCH = {{}}, OCC = {{}}, PRES = 0, DRAWK = null, DRAW_PENDING = false;
+var _LAST_FETCH = {{}};
+var HUD_WF_TS = 0, HUD_WF_DIRTY = false, HUD_HOVER = null, HUD_RAF = 0;
+var GN = null;
+var document = {{
+  hidden: false,
+  querySelectorAll: function() {{ return []; }}
+}};
+var window = {{}};
+var domNodes = {{}};
+function $(id) {{
+  if (!domNodes[id]) {{
+    domNodes[id] = {{
+      id: id, style: {{}}, textContent: "", value: 0, className: "",
+      attrs: {{}},
+      setAttribute: function(k, v) {{ this.attrs[k] = v; }},
+      getAttribute: function(k) {{ return this.attrs[k] || null; }}
+    }};
+  }}
+  return domNodes[id];
+}}
+var pendingFetches = [];
+function fetch(url) {{
+  var entry = {{ url: url, resolve: null, reject: null }};
+  var p = new Promise(function(res, rej) {{ entry.resolve = res; entry.reject = rej; }});
+  pendingFetches.push(entry);
+  return p;
+}}
+function flushMicrotasks() {{
+  return new Promise(function(resolve) {{ setImmediate(function() {{ setImmediate(resolve); }}); }});
+}}
+function normContacts() {{ return []; }}
+function refTimeS() {{ return TM.on ? TM.t : NOW / 1000; }}
+function syncLiveLinkChrome() {{}}
+function alertSound() {{}}
+function renderFoot() {{}}
+function renderHud() {{}}
+function renderWifi() {{}}
+function renderLte() {{}}
+function renderAlerts() {{}}
+function renderFx() {{}}
+function drawFx2() {{}}
+function drawSigLab() {{}}
+function refreshStaleEndpoints() {{}}
+var loadGraphCalls = 0;
+function loadGraph() {{
+  if (typeof DIRTY === "object" && DIRTY) DIRTY.graph = false;
+  loadGraphCalls++;
+  GN = {{ nodes: [], edges: [], NB: 1 }};
+}}
+{tm_block}
+{rav_block}
+{render_block}
+{setview_block}
+{fm_block}
+(function() {{
+  var initialDirtyGraph = DIRTY.graph;
+
+  // 1. While on HUD, tmSet() marks DIRTY.graph = true without calling loadGraph()
+  DIRTY.graph = false;
+  tmSet(60);
+  var afterTmOnHud = {{ calls: loadGraphCalls, dirty: DIRTY.graph }};
+
+  // 2. Switching to GRAPH triggers loadGraph() exactly once (no duplicate between renderActiveView and setView)
+  setView("graph");
+  var afterSetViewGraph = {{ calls: loadGraphCalls, dirty: DIRTY.graph }};
+
+  // 3. TM_HISTS deep history arrival triggers render() -> renderActiveView() -> loadGraph()
+  var req1 = pendingFetches.shift();
+  req1.resolve({{ ok: true, json: function() {{ return Promise.resolve({{ "w:aa": [[1765990000, -60]] }}); }} }});
+  flushMicrotasks().then(function() {{
+    var afterTmHistsArrival = {{ calls: loadGraphCalls, dirty: DIRTY.graph, deep: TM.deep }};
+
+    // 4. Scrubbing while on GRAPH triggers loadGraph()
+    tmSet(120);
+    var afterScrubOnGraph = {{ calls: loadGraphCalls, dirty: DIRTY.graph }};
+
+    // 5. Returning to LIVE via tmLive() triggers loadGraph()
+    tmLive();
+    var afterTmLive = {{ calls: loadGraphCalls, dirty: DIRTY.graph, on: TM.on }};
+
+    // 6. Re-entering replay and closing via tmClose() triggers loadGraph()
+    tmSet(30);
+    var callsBeforeClose = loadGraphCalls;
+    tmClose(false);
+    var afterTmClose = {{ deltaCalls: loadGraphCalls - callsBeforeClose, dirty: DIRTY.graph, on: TM.on }};
+
+    // 7. fm("graph") resolution with M present triggers loadGraph() exactly once (via render -> renderActiveView)
+    var callsBeforeFm = loadGraphCalls;
+    fm("graph");
+    while (pendingFetches.length) {{
+      var pf = pendingFetches.shift();
+      if (pf.url.indexOf("/api/hists") === 0) {{
+        pf.resolve({{ ok: true, json: function() {{ return Promise.resolve({{ "w:bb": [[1765995000, -58]] }}); }} }});
+      }} else {{
+        pf.resolve({{ ok: true, json: function() {{ return Promise.resolve({{ watch: [], occ: {{}}, presence_1h: 1 }}); }} }});
+      }}
+    }}
+    return flushMicrotasks().then(function() {{
+      var afterFmOnGraph = {{ deltaCalls: loadGraphCalls - callsBeforeFm, dirty: DIRTY.graph }};
+      console.log(JSON.stringify({{
+        initialDirtyGraph: initialDirtyGraph,
+        afterTmOnHud: afterTmOnHud,
+        afterSetViewGraph: afterSetViewGraph,
+        afterTmHistsArrival: afterTmHistsArrival,
+        afterScrubOnGraph: afterScrubOnGraph,
+        afterTmLive: afterTmLive,
+        afterTmClose: afterTmClose,
+        afterFmOnGraph: afterFmOnGraph
+      }}));
+    }});
+  }});
+}})();
+"""
+        res = _run_node(script)
+        self.assertTrue(res["initialDirtyGraph"])
+        self.assertEqual(res["afterTmOnHud"], {"calls": 0, "dirty": True})
+        self.assertEqual(res["afterSetViewGraph"], {"calls": 1, "dirty": False})
+        self.assertEqual(res["afterTmHistsArrival"], {"calls": 2, "dirty": False, "deep": True})
+        self.assertEqual(res["afterScrubOnGraph"], {"calls": 3, "dirty": False})
+        self.assertEqual(res["afterTmLive"], {"calls": 4, "dirty": False, "on": False})
+        self.assertEqual(res["afterTmClose"], {"deltaCalls": 1, "dirty": False, "on": False})
+        # fm() resolves both /api/meta (1 render) and /api/hists (1 render -> 1 loadGraph, not 2 for hists)
+        self.assertEqual(res["afterFmOnGraph"], {"deltaCalls": 2, "dirty": False})
+
 
 if __name__ == "__main__":
     unittest.main()

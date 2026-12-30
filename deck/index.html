@@ -1746,7 +1746,7 @@ function tmPhyAt(t,maxAgeSec){
  return bestVal;
 }
 var _renderCons=null,_renderAllCons=null,_renderAlerts=[],_renderAllAlerts=null,_renderFreshAl=0;
-var DIRTY={hud:true,wifi:true,lte:true,alr:true,fx:true};
+var DIRTY={hud:true,wifi:true,lte:true,alr:true,fx:true,graph:true};
 var _LAST_FETCH={};
 function _isStale(k,ms){return !_LAST_FETCH[k]||(Date.now()-_LAST_FETCH[k]>=ms);}
 var _HUD_SVG_NS="http://www.w3.org/2000/svg";
@@ -2167,6 +2167,7 @@ function renderActiveView(){
  else if(VIEW==="lte"&&DIRTY.lte){DIRTY.lte=false;renderLte();}
  else if(VIEW==="alr"&&DIRTY.alr){DIRTY.alr=false;renderAlerts();}
  else if(VIEW==="fx"&&DIRTY.fx){DIRTY.fx=false;renderFx();}
+ else if(VIEW==="graph"&&DIRTY.graph){DIRTY.graph=false;if(typeof loadGraph==="function")loadGraph();}
 }
 function renderHud(){
  if(!M)return;
@@ -2213,7 +2214,7 @@ function render(){
  if(!TM.on){hist.push([Math.round(nowS),(s.lte_diag_bytes||0)/1024,cons.length]);
  if(hist.length>240)hist.shift();}
  renderFoot(s);
- DIRTY.hud=DIRTY.wifi=DIRTY.lte=DIRTY.alr=DIRTY.fx=true;
+ DIRTY.hud=DIRTY.wifi=DIRTY.lte=DIRTY.alr=DIRTY.fx=DIRTY.graph=true;
  renderActiveView();
 }
 function syncLiveLinkChrome(optNowS,optAllCons,optLiveFreshAl){
@@ -3050,7 +3051,7 @@ function setView(v){VIEW=v;var i,tabs=document.querySelectorAll(".tab"),tabsBar=
  if(v!=="field"&&typeof stopFieldLoop==="function")stopFieldLoop();
  if(v==="field"){loadField();}
  if(v==="pres"){loadPres();}
- if(v==="graph"){loadGraph();drawSigLab(true);}
+ if(v==="graph"){if(!GN||DIRTY.graph)loadGraph();drawSigLab(true);}
  refreshStaleEndpoints(v);}
 function connect(){
  if(_wsPaused||document.hidden)return;
@@ -3269,8 +3270,9 @@ function fm(){_LAST_FETCH.fm=Date.now();
   if(reqId!==HISTS_REQ_ID)return;
   if(!h||typeof h!=="object"||Array.isArray(h)||h.err||h.error)return;
   HISTS=h;HISTS_MINS=reqMins;HISTS_REV++;
+  if(typeof DIRTY==="object"&&DIRTY)DIRTY.graph=true;
   if(VIEW==="fx")drawFx2();
-  if(VIEW==="graph"){if(typeof loadGraph==="function")loadGraph();drawSigLab(false);}
+  if(VIEW==="graph"){if(!M&&typeof loadGraph==="function")loadGraph();drawSigLab(false);}
   if(M)render();}).catch(function(){});}
 setTimeout(function(){if(!document.hidden&&(VIEW==="hud"||VIEW==="pres"))fetchINS();},2200);
 function fetchEST(){_LAST_FETCH.est=Date.now();fetch("/api/estate").then(function(r){if(!r.ok)throw new Error(r.status);return r.json();}).then(function(d){
@@ -6096,13 +6098,24 @@ function loadPres(){if(!INS){fetchINS();}
 
 // ================= W4 RELATIONSHIP GRAPH =================
 var GN=null;
-function loadGraph(){var ks=Object.keys(HISTS||{}),i,j;
- var buck={},top=[],bmin=9e15,bmax=0;
- for(i=0;i<ks.length;i++){var pts=HISTS[ks[i]]||[],bt={};
-  for(j=0;j<pts.length;j++){var b=Math.floor(pts[j][0]/300);bt[b]=1;
-   if(pts[j][0]<bmin)bmin=pts[j][0];if(pts[j][0]>bmax)bmax=pts[j][0];}
-  buck[ks[i]]=bt;top.push([pts.length,ks[i]]);}
- var NB=Math.max(1,Math.floor(bmax/300)-Math.floor(bmin/300)+1);
+function loadGraph(){if(typeof DIRTY==="object"&&DIRTY)DIRTY.graph=false;
+ var tmActive=!!(typeof TM==="object"&&TM&&TM.on);
+ var hasTmT=tmActive&&typeof TM.t==="number"&&isFinite(TM.t);
+ var tmCutoff=hasTmT?TM.t:null;
+ var src=(tmActive&&typeof TM_HISTS==="object"&&TM_HISTS)?TM_HISTS:(HISTS||{});
+ var ks=Object.keys(src||{}),i,j;
+ var buck={},top=[],bmin=Infinity,bmax=0;
+ for(i=0;i<ks.length;i++){var pts=src[ks[i]]||[],bt={},vc=0;
+  if(!tmActive||hasTmT){
+   for(j=0;j<pts.length;j++){var p=pts[j];
+    if(!p||typeof p!=="object")continue;
+    var ts=p[0];
+    if(typeof ts!=="number"||!isFinite(ts)||ts<=0)continue;
+    if(tmActive&&ts>tmCutoff)continue;
+    var b=Math.floor(ts/300);bt[b]=1;vc++;
+    if(ts<bmin)bmin=ts;if(ts>bmax)bmax=ts;}}
+  buck[ks[i]]=bt;top.push([vc,ks[i]]);}
+ var NB=(bmax>=bmin)?Math.max(1,Math.floor(bmax/300)-Math.floor(bmin/300)+1):1;
  var bcnt={};for(i=0;i<ks.length;i++){var c0=0;for(var k9 in buck[ks[i]])c0++;bcnt[ks[i]]=c0;}
  top.sort(function(a,b){return b[0]-a[0];});
  var sel=[],pick={},sparse=false;
@@ -6117,7 +6130,8 @@ function loadGraph(){var ks=Object.keys(HISTS||{}),i,j;
     sel.push(top[i][1]);if(bcnt[top[i][1]]<0.5*NB)pick[top[i][1]]=1;}}
   if(sel.length>0)sparse=true;}
  var nodes=sel.map(function(kk2){return {k:kk2,x:0,y:0,vx:0,vy:0,deg:0,ring:pick[kk2]?0:1};});
- var ssidOf={},cn=normContacts();
+ var ssidOf={},rawCn=normContacts();
+ var cn=(tmActive&&typeof tmCons==="function")?tmCons(rawCn):rawCn;
  for(i=0;i<cn.length;i++)if(cn[i].skey&&cn[i].skey.indexOf("w:")===0&&cn[i].id){
   var ss=String(cn[i].id).trim();
   if(ss&&ss!=="?"&&ss!=="<hidden>")ssidOf[cn[i].skey]=ss;}
