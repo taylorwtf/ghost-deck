@@ -4952,5 +4952,310 @@ class TestSensorOrientationUpstreamStatusGating(unittest.TestCase):
         self.assertIsNone(cal["reference_orientation"])
 
 
+class TestUncalibratedBssidUnmappedIsolation(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.mkdtemp(prefix="rf_room_map_unmapped_")
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def _build_three_ap_calibrated_baseline(self, now: float) -> dict:
+        cal_obs = [
+            _make_obs(
+                now - 30.0 + i * 2.0,
+                [
+                    {"bssid": "aa:00:00:00:00:01", "freq_mhz": 5180, "rssi_dbm": -50.0 + (0.2 if i % 2 else -0.2)},
+                    {"bssid": "aa:00:00:00:00:02", "freq_mhz": 5240, "rssi_dbm": -54.0 + (0.2 if i % 2 else -0.2)},
+                    {"bssid": "aa:00:00:00:00:03", "freq_mhz": 2437, "rssi_dbm": -60.0 + (0.2 if i % 2 else -0.2)},
+                ],
+            )
+            for i in range(6)
+        ]
+        baseline = rrm.calibrate_room_baseline(cal_obs, min_samples=3, now=now - 15.0)
+        self.assertEqual(baseline["status"], "CALIBRATED")
+        self.assertEqual(baseline["links"]["aa:00:00:00:00:01"]["sector"], "SECTOR_A")
+        self.assertEqual(baseline["links"]["aa:00:00:00:00:01"]["slot_angle_deg"], 0.0)
+        self.assertEqual(baseline["links"]["aa:00:00:00:00:02"]["sector"], "SECTOR_B")
+        self.assertEqual(baseline["links"]["aa:00:00:00:00:02"]["slot_angle_deg"], 120.0)
+        self.assertEqual(baseline["links"]["aa:00:00:00:00:03"]["sector"], "SECTOR_C")
+        self.assertEqual(baseline["links"]["aa:00:00:00:00:03"]["slot_angle_deg"], 240.0)
+        return baseline
+
+    def test_uncalibrated_bssid_at_sorted_index_zero_isolated_in_unmapped(self) -> None:
+        now = 1_750_040_000.0
+        baseline = self._build_three_ap_calibrated_baseline(now)
+
+        # Exact commit 8beb9051 repro: 3 quiet calibrated APs + 1 active uncalibrated AP sorting at index 0
+        obs = [
+            _make_obs(
+                now - 8.0 + i * 2.0,
+                [
+                    {"bssid": "aa:00:00:00:00:01", "freq_mhz": 5180, "rssi_dbm": -50.0, "short_var": 0.04, "z_score": 0.0},
+                    {"bssid": "aa:00:00:00:00:02", "freq_mhz": 5240, "rssi_dbm": -54.0, "short_var": 0.04, "z_score": 0.0},
+                    {"bssid": "aa:00:00:00:00:03", "freq_mhz": 2437, "rssi_dbm": -60.0, "short_var": 0.04, "z_score": 0.0},
+                    {
+                        "bssid": "00:11:22:33:44:55",
+                        "freq_mhz": 5180,
+                        "rssi_dbm": -52.0 - i * 3.0,
+                        "ewma_dbm": -52.0,
+                        "short_var": 9.0,
+                        "z_score": 6.0,
+                    },
+                ],
+            )
+            for i in range(5)
+        ]
+
+        live_lte = {
+            "adapter": "lte_phy_tap",
+            "status": "LIVE",
+            "reason": "OK",
+            "confidence_boost": 0.12,
+        }
+        snap = rrm.infer_room_occupancy(obs, baseline=baseline, lte_adapter=live_lte, now=now)
+        self.assertEqual(snap["status"], "LIVE")
+        self.assertTrue(snap["calibrated"])
+        self.assertEqual(snap["occupancy_zone"], rrm.ZONE_EMPTY)
+        self.assertEqual(snap["active_sectors"], [])
+        self.assertEqual(snap["clusters"], [])
+        self.assertIsNone(snap["position_2d"])
+        self.assertIsNone(snap["position_3d"])
+        self.assertEqual(snap["wifi_confidence"], 0.0)
+        self.assertEqual(snap["confidence"], 0.0)
+
+        unmapped = snap["unmapped_activity"]
+        self.assertEqual(unmapped["sector"], rrm.SECTOR_UNMAPPED)
+        self.assertIsNone(unmapped["slot_angle_deg"])
+        self.assertEqual(unmapped["bssids"], ["00:11:22:33:44:55"])
+        self.assertEqual(unmapped["count"], 1)
+        self.assertGreater(unmapped["max_weighted_score"], 5.0)
+
+    def test_mixed_calibrated_sector_b_and_uncalibrated_activity_isolates_geometry(self) -> None:
+        now = 1_750_040_100.0
+        baseline = self._build_three_ap_calibrated_baseline(now)
+
+        # Calibrated AP in SECTOR_B (120 deg) and uncalibrated AP (00:11:22:33:44:55) fluctuate in lockstep
+        deltas = [0.0, -3.0, -6.0, -8.0, -5.0, -7.0]
+        obs = [
+            _make_obs(
+                now - 12.0 + i * 2.0,
+                [
+                    {"bssid": "aa:00:00:00:00:01", "freq_mhz": 5180, "rssi_dbm": -50.0, "short_var": 0.04, "z_score": 0.0},
+                    {
+                        "bssid": "aa:00:00:00:00:02",
+                        "freq_mhz": 5240,
+                        "rssi_dbm": -54.0 + d,
+                        "short_var": 4.0,
+                        "z_score": -4.0,
+                    },
+                    {"bssid": "aa:00:00:00:00:03", "freq_mhz": 2437, "rssi_dbm": -60.0, "short_var": 0.04, "z_score": 0.0},
+                    {
+                        "bssid": "00:11:22:33:44:55",
+                        "freq_mhz": 5180,
+                        "rssi_dbm": -50.0 + d,
+                        "ewma_dbm": -50.0,
+                        "short_var": 9.0,
+                        "z_score": -6.0,
+                    },
+                ],
+            )
+            for i, d in enumerate(deltas)
+        ]
+
+        snap = rrm.infer_room_occupancy(obs, baseline=baseline, now=now)
+        self.assertEqual(snap["status"], "LIVE")
+        self.assertEqual(snap["occupancy_zone"], rrm.ZONE_LOCALIZED_SECTOR)
+        self.assertEqual(snap["active_sectors"], ["SECTOR_B"])
+        self.assertEqual(len(snap["clusters"]), 1)
+        self.assertEqual(snap["clusters"][0]["bssids"], ["aa:00:00:00:00:02"])
+        self.assertEqual(snap["clusters"][0]["sectors"], ["SECTOR_B"])
+        self.assertEqual(snap["clusters"][0]["azimuth_deg"], 120.0)
+        self.assertAlmostEqual(snap["position_2d"]["x"], math.cos(math.radians(120.0)), places=4)
+        self.assertAlmostEqual(snap["position_2d"]["y"], math.sin(math.radians(120.0)), places=4)
+        self.assertAlmostEqual(snap["position_3d"]["x"], snap["position_2d"]["x"], places=4)
+        self.assertAlmostEqual(snap["position_3d"]["y"], snap["position_2d"]["y"], places=4)
+
+        unmapped = snap["unmapped_activity"]
+        self.assertEqual(unmapped["sector"], rrm.SECTOR_UNMAPPED)
+        self.assertIsNone(unmapped["slot_angle_deg"])
+        self.assertEqual(unmapped["bssids"], ["00:11:22:33:44:55"])
+        self.assertEqual(unmapped["count"], 1)
+        self.assertGreater(unmapped["max_weighted_score"], 5.0)
+
+    def test_active_ratio_denominator_excludes_uncalibrated_links(self) -> None:
+        now = 1_750_040_200.0
+        baseline = self._build_three_ap_calibrated_baseline(now)
+        empty_corr = {"bssids": [], "matrix": [], "pairs": []}
+
+        # 3 active calibrated APs + 5 quiet uncalibrated APs -> 3/3 = 1.0 >= 0.75 (WHOLE_ROOM_HIGH_ACTIVITY)
+        vecs_all_cal_active = [
+            {"bssid": "aa:00:00:00:00:01", "band": "5 GHz", "norm_perturbation": 3.0, "weighted_score": 4.0, "active": True},
+            {"bssid": "aa:00:00:00:00:02", "band": "5 GHz", "norm_perturbation": 3.0, "weighted_score": 4.0, "active": True},
+            {"bssid": "aa:00:00:00:00:03", "band": "2.4 GHz", "norm_perturbation": 3.0, "weighted_score": 3.0, "active": True},
+        ] + [
+            {"bssid": f"00:00:00:00:00:0{i}", "band": "2.4 GHz", "norm_perturbation": 0.0, "weighted_score": 0.0, "active": False}
+            for i in range(1, 6)
+        ]
+        res_high = rrm.cluster_perturbed_links(vecs_all_cal_active, empty_corr, baseline=baseline)
+        self.assertEqual(res_high["occupancy_zone"], rrm.ZONE_WHOLE_ROOM_HIGH_ACTIVITY)
+        self.assertEqual(res_high["active_sectors"], ["SECTOR_A", "SECTOR_B", "SECTOR_C"])
+        self.assertEqual(res_high["unmapped_activity"]["count"], 0)
+        self.assertEqual(res_high["unmapped_activity"]["bssids"], [])
+
+        # 2 of 3 calibrated APs active + 5 active uncalibrated APs -> 2/3 < 0.75 (NOT WHOLE_ROOM_HIGH_ACTIVITY)
+        vecs_two_cal_five_uncal = [
+            {"bssid": "aa:00:00:00:00:01", "band": "5 GHz", "norm_perturbation": 3.0, "weighted_score": 4.0, "active": True},
+            {"bssid": "aa:00:00:00:00:02", "band": "5 GHz", "norm_perturbation": 3.0, "weighted_score": 4.0, "active": True},
+            {"bssid": "aa:00:00:00:00:03", "band": "2.4 GHz", "norm_perturbation": 0.0, "weighted_score": 0.0, "active": False},
+        ] + [
+            {"bssid": f"00:00:00:00:00:0{i}", "band": "5 GHz", "norm_perturbation": 4.0, "weighted_score": 6.0 + i, "active": True}
+            for i in range(1, 6)
+        ]
+        res_not_high = rrm.cluster_perturbed_links(vecs_two_cal_five_uncal, empty_corr, baseline=baseline)
+        self.assertEqual(res_not_high["occupancy_zone"], rrm.ZONE_MULTI_SECTOR_TRANSIT)
+        self.assertEqual(res_not_high["active_sectors"], ["SECTOR_A", "SECTOR_B"])
+        self.assertEqual(res_not_high["unmapped_activity"]["count"], 5)
+        self.assertEqual(res_not_high["unmapped_activity"]["max_weighted_score"], 11.0)
+
+    def test_uncalibrated_and_standby_baseline_fallback_preserves_ambient_clustering(self) -> None:
+        empty_corr = {"bssids": [], "matrix": [], "pairs": []}
+        vecs = [
+            {"bssid": "00:11:22:33:44:55", "band": "5 GHz", "norm_perturbation": 4.0, "weighted_score": 5.4, "active": True},
+            {"bssid": "aa:00:00:00:00:01", "band": "5 GHz", "norm_perturbation": 0.0, "weighted_score": 0.0, "active": False},
+            {"bssid": "aa:00:00:00:00:02", "band": "2.4 GHz", "norm_perturbation": 0.0, "weighted_score": 0.0, "active": False},
+        ]
+        for non_cal in (None, {"schema_version": 1, "status": "STANDBY", "links": {}}):
+            with self.subTest(baseline=non_cal):
+                res = rrm.cluster_perturbed_links(vecs, empty_corr, baseline=non_cal)
+                self.assertEqual(res["occupancy_zone"], rrm.ZONE_LOCALIZED_SECTOR)
+                self.assertEqual(res["active_sectors"], ["SECTOR_A"])
+                self.assertEqual(res["position_2d"], {"x": 1.0, "y": 0.0})
+                self.assertEqual(res["unmapped_activity"]["count"], 0)
+                self.assertEqual(res["unmapped_activity"]["bssids"], [])
+
+    def test_daemon_step_jsonl_and_format_summary_surface_unmapped_activity(self) -> None:
+        now = 1_750_040_300.0
+        motion_events = os.path.join(self.tmpdir, "wifi_motion_events.jsonl")
+        motion_state = os.path.join(self.tmpdir, "wifi_motion_state.json")
+        baseline_path = os.path.join(self.tmpdir, "room_baseline.json")
+        state_path = os.path.join(self.tmpdir, "room_map_state.json")
+        events_path = os.path.join(self.tmpdir, "room_map_events.jsonl")
+
+        # Write calibration frames for 3 room APs
+        cal_obs = [
+            _make_obs(
+                now - 20.0 + i * 2.0,
+                [
+                    {"bssid": "aa:00:00:00:00:01", "freq_mhz": 5180, "rssi_dbm": -50.0},
+                    {"bssid": "aa:00:00:00:00:02", "freq_mhz": 5240, "rssi_dbm": -54.0},
+                    {"bssid": "aa:00:00:00:00:03", "freq_mhz": 2437, "rssi_dbm": -60.0},
+                ],
+            )
+            for i in range(4)
+        ]
+        with open(motion_events, "w", encoding="utf-8") as fh:
+            for rec in cal_obs:
+                fh.write(json.dumps(rec) + "\n")
+
+        writer = runtime.RotatingJsonlWriter(events_path, max_total_bytes=65536, backup_count=2)
+        daemon = rrm.RfRoomMapDaemon(
+            motion_events_path=motion_events,
+            motion_state_path=motion_state,
+            phy_db_path=os.path.join(self.tmpdir, "missing_phy.db"),
+            phy_jsonl_path=os.path.join(self.tmpdir, "missing_phy.jsonl"),
+            lte_dir=os.path.join(self.tmpdir, "missing_lte"),
+            lte_state_path=os.path.join(self.tmpdir, "missing_lte.json"),
+            rtl_dir=os.path.join(self.tmpdir, "missing_rtl"),
+            sensor_state_path=os.path.join(self.tmpdir, "missing_sensor.json"),
+            sensor_jsonl_path=os.path.join(self.tmpdir, "missing_sensor.jsonl"),
+            baseline_path=baseline_path,
+            state_path=state_path,
+            events_writer=writer,
+            wall_time_fn=lambda: now,
+        )
+
+        cal = daemon.run_calibration(calibration_window_s=60.0, min_samples=3)
+        self.assertEqual(cal["status"], "CALIBRATED")
+        loaded = rrm.load_room_baseline(baseline_path)
+        self.assertIsNotNone(loaded)
+        assert loaded is not None
+        self.assertEqual(loaded["schema_version"], 1)
+        self.assertEqual(loaded["links"]["aa:00:00:00:00:01"]["sector"], "SECTOR_A")
+        self.assertEqual(loaded["links"]["aa:00:00:00:00:01"]["slot_angle_deg"], 0.0)
+
+        # Append live frames where only uncalibrated neighbor AP 00:11:22:33:44:55 fluctuates
+        live_obs = [
+            _make_obs(
+                now - 6.0 + i * 2.0,
+                [
+                    {"bssid": "aa:00:00:00:00:01", "freq_mhz": 5180, "rssi_dbm": -50.0, "short_var": 0.02, "z_score": 0.0},
+                    {"bssid": "aa:00:00:00:00:02", "freq_mhz": 5240, "rssi_dbm": -54.0, "short_var": 0.02, "z_score": 0.0},
+                    {"bssid": "aa:00:00:00:00:03", "freq_mhz": 2437, "rssi_dbm": -60.0, "short_var": 0.02, "z_score": 0.0},
+                    {
+                        "bssid": "00:11:22:33:44:55",
+                        "freq_mhz": 5180,
+                        "rssi_dbm": -55.0 - i * 4.0,
+                        "ewma_dbm": -55.0,
+                        "short_var": 8.0,
+                        "z_score": 5.5,
+                    },
+                ],
+            )
+            for i in range(4)
+        ]
+        with open(motion_events, "w", encoding="utf-8") as fh:
+            for rec in live_obs:
+                fh.write(json.dumps(rec) + "\n")
+
+        snap = daemon.step()
+        self.assertEqual(snap["occupancy_zone"], rrm.ZONE_EMPTY)
+        self.assertEqual(snap["active_sectors"], [])
+        self.assertEqual(snap["unmapped_activity"]["count"], 1)
+        self.assertEqual(snap["unmapped_activity"]["bssids"], ["00:11:22:33:44:55"])
+
+        # Verify valid bounded JSONL event carries unmapped_activity count
+        with open(events_path, "r", encoding="utf-8") as fh:
+            lines = [line.strip() for line in fh if line.strip()]
+        self.assertEqual(len(lines), 1)
+        ev = json.loads(lines[0])
+        self.assertEqual(ev["event"], "room_map_snapshot")
+        self.assertEqual(ev["occupancy_zone"], rrm.ZONE_EMPTY)
+        self.assertEqual(ev["active_sectors"], [])
+        self.assertEqual(ev["unmapped_activity_count"], 1)
+        self.assertEqual(ev["unmapped_activity"]["bssids"], ["00:11:22:33:44:55"])
+
+        # Verify build_summary + format_summary displays unmapped active BSSID count
+        summary = rrm.build_summary(state_path=state_path, baseline_path=baseline_path)
+        formatted = rrm.format_summary(summary)
+        self.assertIn("Unmapped    : 1", formatted)
+        self.assertIn("00:11:22:33:44:55", formatted)
+
+        # Verify schema v1 backward compatibility when baseline links omit slot_angle_deg/sector
+        legacy_v1_baseline = {
+            "schema_version": 1,
+            "status": "CALIBRATED",
+            "bssid_count": 2,
+            "links": {
+                "aa:00:00:00:00:01": {"bssid": "aa:00:00:00:00:01", "mean_rssi_dbm": -50.0, "baseline_var": 0.25},
+                "aa:00:00:00:00:02": {"bssid": "aa:00:00:00:00:02", "mean_rssi_dbm": -54.0, "baseline_var": 0.25},
+            },
+        }
+        legacy_path = os.path.join(self.tmpdir, "legacy_v1_baseline.json")
+        rrm.save_room_baseline(legacy_v1_baseline, legacy_path)
+        loaded_legacy = rrm.load_room_baseline(legacy_path)
+        self.assertIsNotNone(loaded_legacy)
+        clustered_legacy = rrm.cluster_perturbed_links(
+            [
+                {"bssid": "00:11:22:33:44:55", "band": "5 GHz", "weighted_score": 8.0, "active": True},
+                {"bssid": "aa:00:00:00:00:01", "band": "5 GHz", "weighted_score": 0.0, "active": False},
+                {"bssid": "aa:00:00:00:00:02", "band": "5 GHz", "weighted_score": 4.0, "active": True},
+            ],
+            {"bssids": [], "matrix": [], "pairs": []},
+            baseline=loaded_legacy,
+        )
+        self.assertEqual(clustered_legacy["active_sectors"], ["SECTOR_B"])
+        self.assertEqual(clustered_legacy["unmapped_activity"]["bssids"], ["00:11:22:33:44:55"])
+
+
 if __name__ == "__main__":
     unittest.main()

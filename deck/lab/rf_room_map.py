@@ -109,6 +109,7 @@ ZONE_EMPTY = "EMPTY"
 ZONE_LOCALIZED_SECTOR = "LOCALIZED_SECTOR"
 ZONE_MULTI_SECTOR_TRANSIT = "MULTI_SECTOR_TRANSIT"
 ZONE_WHOLE_ROOM_HIGH_ACTIVITY = "WHOLE_ROOM_HIGH_ACTIVITY"
+SECTOR_UNMAPPED = "UNMAPPED"
 
 # Algorithm defaults
 DEFAULT_WINDOW_S = 30.0
@@ -1451,7 +1452,11 @@ def calibrate_room_baseline(
         }
 
     phy = phy_metadata or {}
-    sector_map = {k.strip().lower(): str(v) for k, v in (bssid_sector_map or {}).items()}
+    sector_map = {
+        k.strip().lower(): str(v).strip()
+        for k, v in (bssid_sector_map or {}).items()
+        if isinstance(k, str) and k.strip() and str(v).strip()
+    }
 
     samples_by_bssid: Dict[str, List[float]] = collections.defaultdict(list)
     freq_by_bssid: Dict[str, int] = {}
@@ -1830,6 +1835,17 @@ def compute_link_correlation_matrix(
     }
 
 
+def _empty_unmapped_activity() -> Dict[str, Any]:
+    """Return an empty UNMAPPED activity telemetry bucket."""
+    return {
+        "sector": SECTOR_UNMAPPED,
+        "slot_angle_deg": None,
+        "bssids": [],
+        "count": 0,
+        "max_weighted_score": 0.0,
+    }
+
+
 def cluster_perturbed_links(
     perturbation_vectors: Sequence[Mapping[str, Any]],
     corr_matrix: Mapping[str, Any],
@@ -1847,30 +1863,93 @@ def cluster_perturbed_links(
             "position_2d": None,
             "position_3d": None,
             "wifi_confidence": 0.0,
+            "unmapped_activity": _empty_unmapped_activity(),
         }
 
-    base_links = baseline.get("links", {}) if isinstance(baseline, Mapping) else {}
+    is_calibrated_baseline = (
+        isinstance(baseline, Mapping)
+        and baseline.get("status") == "CALIBRATED"
+        and isinstance(baseline.get("links"), Mapping)
+    )
     all_bssids = [str(v["bssid"]) for v in perturbation_vectors]
     by_bssid = {str(v["bssid"]): v for v in perturbation_vectors}
-    active_bssids = [b for b in all_bssids if bool(by_bssid[b].get("active"))]
 
-    # Assign deterministic angular slots & sector labels
-    slot_angles: Dict[str, float] = {}
+    # Assign deterministic angular slots & sector labels.
+    # When a calibrated baseline is active, baseline["links"] is the sole owner of
+    # calibrated sector labels and angular slots; uncalibrated links are isolated
+    # into the UNMAPPED bucket with slot_angle_deg=None.
+    slot_angles: Dict[str, Optional[float]] = {}
     sector_labels: Dict[str, str] = {}
-    total_n = len(all_bssids)
-    for idx, bssid in enumerate(all_bssids):
-        base_rec = base_links.get(bssid) if isinstance(base_links, Mapping) else None
-        if isinstance(base_rec, Mapping) and _coerce_float(base_rec.get("slot_angle_deg")) is not None:
-            angle = float(base_rec["slot_angle_deg"])
-        else:
-            angle = round((360.0 * idx) / max(1, total_n), 2)
-        if heading_deg is not None:
-            angle = (angle + float(heading_deg)) % 360.0
-        slot_angles[bssid] = angle
+    if is_calibrated_baseline:
+        normalized_base_links: Dict[str, Mapping[str, Any]] = {}
+        for raw_k, raw_v in baseline["links"].items():  # type: ignore[index]
+            if isinstance(raw_k, str) and raw_k.strip() and isinstance(raw_v, Mapping):
+                normalized_base_links[raw_k.strip().lower()] = raw_v
+        base_idx_by_bssid = {
+            b: idx for idx, b in enumerate(sorted(normalized_base_links.keys()))
+        }
+        total_base_links = len(base_idx_by_bssid)
 
-        if isinstance(base_rec, Mapping) and base_rec.get("sector"):
-            sector_labels[bssid] = str(base_rec["sector"])
+        calibrated_bssids: List[str] = []
+        uncalibrated_bssids: List[str] = []
+        for bssid in all_bssids:
+            norm_key = bssid.strip().lower()
+            base_rec = normalized_base_links.get(norm_key)
+            if base_rec is not None:
+                calibrated_bssids.append(bssid)
+                raw_angle = _coerce_float(base_rec.get("slot_angle_deg"))
+                if raw_angle is not None:
+                    angle = raw_angle
+                else:
+                    angle = round(
+                        (360.0 * base_idx_by_bssid[norm_key]) / max(1, total_base_links),
+                        2,
+                    )
+                if heading_deg is not None:
+                    angle = (angle + float(heading_deg)) % 360.0
+                slot_angles[bssid] = angle
+
+                raw_sector = base_rec.get("sector")
+                if raw_sector is not None and str(raw_sector).strip():
+                    sector_labels[bssid] = str(raw_sector).strip()
+                else:
+                    sector_labels[bssid] = f"SECTOR_{chr(65 + (base_idx_by_bssid[norm_key] % 26))}"
+            else:
+                uncalibrated_bssids.append(bssid)
+                slot_angles[bssid] = None
+                sector_labels[bssid] = SECTOR_UNMAPPED
+
+        active_uncalibrated_bssids = sorted(
+            b for b in uncalibrated_bssids if bool(by_bssid[b].get("active"))
+        )
+        if active_uncalibrated_bssids:
+            unmapped_scores = [
+                float(_coerce_float(by_bssid[b].get("weighted_score")) or 0.0)
+                for b in active_uncalibrated_bssids
+            ]
+            unmapped_activity: Dict[str, Any] = {
+                "sector": SECTOR_UNMAPPED,
+                "slot_angle_deg": None,
+                "bssids": active_uncalibrated_bssids,
+                "count": len(active_uncalibrated_bssids),
+                "max_weighted_score": round(max(unmapped_scores), 4),
+            }
         else:
+            unmapped_activity = _empty_unmapped_activity()
+
+        clustering_bssids = calibrated_bssids
+        active_bssids = [b for b in calibrated_bssids if bool(by_bssid[b].get("active"))]
+        total_n = len(clustering_bssids)
+    else:
+        unmapped_activity = _empty_unmapped_activity()
+        clustering_bssids = all_bssids
+        active_bssids = [b for b in all_bssids if bool(by_bssid[b].get("active"))]
+        total_n = len(all_bssids)
+        for idx, bssid in enumerate(all_bssids):
+            angle = round((360.0 * idx) / max(1, total_n), 2)
+            if heading_deg is not None:
+                angle = (angle + float(heading_deg)) % 360.0
+            slot_angles[bssid] = angle
             sector_labels[bssid] = f"SECTOR_{chr(65 + (idx % 26))}"
 
     if not active_bssids:
@@ -1881,6 +1960,7 @@ def cluster_perturbed_links(
             "position_2d": None,
             "position_3d": None,
             "wifi_confidence": 0.0,
+            "unmapped_activity": unmapped_activity,
         }
 
     # Build adjacency graph among active BSSIDs where pairwise correlation >= corr_threshold
@@ -1918,8 +1998,8 @@ def cluster_perturbed_links(
         mean_score = sum(scores) / len(scores)
         comp_sectors = sorted({sector_labels[b] for b in comp})
         # Circular mean azimuth for the cluster
-        sin_sum = sum(math.sin(math.radians(slot_angles[b])) * float(by_bssid[b]["weighted_score"]) for b in comp)
-        cos_sum = sum(math.cos(math.radians(slot_angles[b])) * float(by_bssid[b]["weighted_score"]) for b in comp)
+        sin_sum = sum(math.sin(math.radians(float(slot_angles[b]))) * float(by_bssid[b]["weighted_score"]) for b in comp)  # type: ignore[arg-type]
+        cos_sum = sum(math.cos(math.radians(float(slot_angles[b]))) * float(by_bssid[b]["weighted_score"]) for b in comp)  # type: ignore[arg-type]
         azimuth = round((math.degrees(math.atan2(sin_sum, cos_sum)) + 360.0) % 360.0, 1)
         clusters.append(
             {
@@ -1939,11 +2019,11 @@ def cluster_perturbed_links(
     # Coarse 2D centroid in [-1.0, 1.0] weighted by active link perturbation
     total_w = sum(float(by_bssid[b]["weighted_score"]) for b in active_bssids)
     x_2d = sum(
-        math.cos(math.radians(slot_angles[b])) * float(by_bssid[b]["weighted_score"])
+        math.cos(math.radians(float(slot_angles[b]))) * float(by_bssid[b]["weighted_score"])  # type: ignore[arg-type]
         for b in active_bssids
     ) / max(1e-9, total_w)
     y_2d = sum(
-        math.sin(math.radians(slot_angles[b])) * float(by_bssid[b]["weighted_score"])
+        math.sin(math.radians(float(slot_angles[b]))) * float(by_bssid[b]["weighted_score"])  # type: ignore[arg-type]
         for b in active_bssids
     ) / max(1e-9, total_w)
     pos_2d = {"x": round(x_2d, 4), "y": round(y_2d, 4)}
@@ -1990,6 +2070,7 @@ def cluster_perturbed_links(
         "position_2d": pos_2d,
         "position_3d": pos_3d,
         "wifi_confidence": wifi_conf,
+        "unmapped_activity": unmapped_activity,
     }
 
 
@@ -2052,6 +2133,7 @@ def infer_room_occupancy(
             "wifi_confidence": None,
             "active_sectors": [],
             "clusters": [],
+            "unmapped_activity": _empty_unmapped_activity(),
             "position_2d": None,
             "position_3d": None,
             "bssid_count": 0,
@@ -2073,6 +2155,7 @@ def infer_room_occupancy(
             "wifi_confidence": None,
             "active_sectors": [],
             "clusters": [],
+            "unmapped_activity": _empty_unmapped_activity(),
             "position_2d": None,
             "position_3d": None,
             "bssid_count": 0,
@@ -2102,6 +2185,7 @@ def infer_room_occupancy(
             "wifi_confidence": None,
             "active_sectors": [],
             "clusters": [],
+            "unmapped_activity": _empty_unmapped_activity(),
             "position_2d": None,
             "position_3d": None,
             "bssid_count": 0,
@@ -2150,6 +2234,7 @@ def infer_room_occupancy(
             "wifi_confidence": None,
             "active_sectors": [],
             "clusters": [],
+            "unmapped_activity": _empty_unmapped_activity(),
             "position_2d": None,
             "position_3d": None,
             "bssid_count": len(pert_vecs),
@@ -2178,6 +2263,7 @@ def infer_room_occupancy(
         "wifi_confidence": round(wifi_conf, 4),
         "active_sectors": clustered["active_sectors"],
         "clusters": clustered["clusters"],
+        "unmapped_activity": clustered["unmapped_activity"],
         "position_2d": clustered["position_2d"],
         "position_3d": clustered["position_3d"],
         "bssid_count": len(pert_vecs),
@@ -2359,6 +2445,11 @@ class RfRoomMapDaemon:
             snapshot["reason"] = motion_reason
         snapshot["phy_status"] = phy_status
 
+        unmapped = snapshot.get("unmapped_activity")
+        unmapped_payload = (
+            dict(unmapped) if isinstance(unmapped, Mapping) else _empty_unmapped_activity()
+        )
+        unmapped_count = int(unmapped_payload.get("count", 0))
         append_res = self.events_writer.try_append(
             {
                 "event": "room_map_snapshot",
@@ -2370,6 +2461,8 @@ class RfRoomMapDaemon:
                 "occupancy_zone": snapshot["occupancy_zone"],
                 "confidence": snapshot["confidence"],
                 "active_sectors": snapshot["active_sectors"],
+                "unmapped_activity_count": unmapped_count,
+                "unmapped_activity": unmapped_payload,
                 "position_2d": snapshot["position_2d"],
                 "position_3d": snapshot["position_3d"],
                 "bssid_count": snapshot["bssid_count"],
@@ -2418,24 +2511,38 @@ def build_summary(
             "occupancy_zone": ZONE_STANDBY,
             "confidence": None,
             "active_sectors": [],
+            "unmapped_activity": _empty_unmapped_activity(),
             "bssid_count": 0,
             "calibrated": bool(baseline and baseline.get("status") == "CALIBRATED"),
             "baseline_bssid_count": int(baseline.get("bssid_count", 0)) if baseline else 0,
             "state_path": state_path,
         }
     out = dict(state)
+    if not isinstance(out.get("unmapped_activity"), Mapping):
+        out["unmapped_activity"] = _empty_unmapped_activity()
     out["baseline_bssid_count"] = int(baseline.get("bssid_count", 0)) if baseline else 0
     return out
 
 
 def format_summary(summary: Mapping[str, Any]) -> str:
     """Format a read-only room-map summary for terminal output."""
+    unmapped = summary.get("unmapped_activity")
+    unmapped_count = int(unmapped.get("count", 0)) if isinstance(unmapped, Mapping) else 0
+    unmapped_bssids = unmapped.get("bssids") if isinstance(unmapped, Mapping) else []
+    unmapped_line = f"Unmapped    : {unmapped_count}"
+    if unmapped_count > 0 and isinstance(unmapped_bssids, list) and unmapped_bssids:
+        unmapped_max = _coerce_float(unmapped.get("max_weighted_score"))
+        if unmapped_max is not None:
+            unmapped_line += f" (max_score={unmapped_max}, bssids={unmapped_bssids})"
+        else:
+            unmapped_line += f" (bssids={unmapped_bssids})"
     return "\n".join(
         [
             "=== RF Room Map Summary (read-only) ===",
             f"Status      : {summary.get('status')} (reason={summary.get('reason')})",
             f"Zone        : {summary.get('occupancy_zone')} | Confidence: {summary.get('confidence')}",
             f"Sectors     : {summary.get('active_sectors') or []}",
+            unmapped_line,
             f"Calibrated  : {summary.get('calibrated')} (baseline_bssids={summary.get('baseline_bssid_count', 0)}, live_bssids={summary.get('bssid_count', 0)})",
             f"Position 2D : {summary.get('position_2d')} | 3D: {summary.get('position_3d')}",
         ]
