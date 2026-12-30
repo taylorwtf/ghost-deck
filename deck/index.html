@@ -125,8 +125,8 @@ body{font-family:-apple-system,'Helvetica Neue',Helvetica,Arial,sans-serif;color
 #v-hud.on{display:flex;flex-direction:column}
 
 /* ==== SECTION HEADINGS ==== */
-.h2{font-size:0.625rem;color:#737e96;letter-spacing:1.8px;font-weight:700;margin:0 0 8px 0;text-transform:uppercase;display:flex;align-items:center}
-.h2 .r{color:#8b97ad;color:var(--ink-muted);font-size:0.6875rem;font-weight:400;letter-spacing:.3px;margin-left:10px;text-transform:none}
+.h2{font-size:0.625rem;color:#737e96;letter-spacing:1.8px;font-weight:700;margin:0 0 8px 0;text-transform:uppercase;display:flex;flex-wrap:wrap;align-items:center;min-width:0;max-width:100%}
+.h2 .r{color:#8b97ad;color:var(--ink-muted);font-size:0.6875rem;font-weight:400;letter-spacing:.3px;margin-left:10px;text-transform:none;flex:0 1 auto;min-width:0;max-width:calc(100% - 10px);white-space:normal;overflow-wrap:break-word;word-wrap:break-word;word-break:break-word}
 #exportsList .card .h2{display:block;min-width:0;max-width:100%;white-space:normal;line-height:1.35;overflow-wrap:break-word;word-wrap:break-word;word-break:break-word}
 
 /* ==== HERO SPECTRUM ANALYZER BAY (SPLASH-MATCHED PURE #000000 2.5D OPTICAL INSTRUMENT) ==== */
@@ -690,7 +690,7 @@ body.sleep #light.alert,body.sleep #bootOpImg,body.sleep #bootz .bootbar i.scan{
  .dwrow.fld-row .btn.sm:last-child{margin-right:0}
  #sigSel{max-width:100%}
  .h2{flex-wrap:wrap}
- .h2 .r{margin-left:0;margin-top:2px;width:100%}
+ .h2 .r{margin-left:0;margin-top:2px;width:100%;max-width:100%}
  #bootStageRow{padding:8px 12px 6px}
  #bootHero .brand-title{font-size:1.625rem;letter-spacing:.06em}
  .boot-brand-row{flex-wrap:wrap;margin-bottom:6px}
