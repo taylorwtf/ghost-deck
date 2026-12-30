@@ -3826,7 +3826,10 @@ function updateHudScope(cons){HUD_CONS=cons||[];
  HUD_WF_DIRTY=true;
  var sm=$("scopeMeta"),pk=-Infinity,activeCnt=0,hasValid=false;
  for(var i=0;i<HUD_CONS.length;i++){
-  var s0=HUD_CONS[i].sig;
+  var c0=HUD_CONS[i];
+  if(!c0)continue;
+  if(c0.type==="LTE CELL"&&(typeof c0.mhz!=="number"||!isFinite(c0.mhz)))continue;
+  var s0=c0.sig;
   if(isValidSig(s0)){activeCnt++;if(!hasValid||s0>pk){pk=s0;hasValid=true;}}
  }
  if(sm){

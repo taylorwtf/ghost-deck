@@ -30,11 +30,13 @@ class TestHudLteUnmappedStaticAndNode(unittest.TestCase):
     def setUpClass(cls):
         with open(INDEX_HTML, "r", encoding="utf-8") as fh:
             cls.html = fh.read()
+        cls.is_valid_sig_src = _extract_function_full(cls.html, "function isValidSig(sig)")
         cls.band_of_src = _extract_function_full(cls.html, "function bandOf(e)")
         cls.band_freq_src = _extract_function_full(cls.html, "function bandFreq(band,e)")
         cls.norm_contacts_src = _extract_function_full(cls.html, "function normContacts()")
         cls.spec_proj_src = _extract_function_full(cls.html, "var SPEC_PROJ=(function()") + ")();"
         cls.hud_map_src = _extract_function_full(cls.html, "function hudMapBin(mhz,radio)")
+        cls.update_hud_scope_src = _extract_function_full(cls.html, "function updateHudScope(cons)")
         cls.hud_loop_src = _extract_function_full(cls.html, "function hudScopeLoop()")
 
     def test_strict_es5_syntax_and_no_1950_fallback(self):
@@ -54,6 +56,7 @@ class TestHudLteUnmappedStaticAndNode(unittest.TestCase):
         ]
         for name, src in [
             ("normContacts", self.norm_contacts_src),
+            ("updateHudScope", self.update_hud_scope_src),
             ("hudScopeLoop", self.hud_loop_src),
         ]:
             for pattern, label in forbidden:
@@ -67,11 +70,13 @@ class TestHudLteUnmappedStaticAndNode(unittest.TestCase):
         if not node_bin:
             self.skipTest("node is not installed")
         driver = "\n".join([
+            self.is_valid_sig_src,
             self.band_of_src,
             self.band_freq_src,
             self.norm_contacts_src,
             self.spec_proj_src,
             self.hud_map_src,
+            self.update_hud_scope_src,
             self.hud_loop_src,
             script_tail,
         ])
@@ -212,6 +217,77 @@ class TestHudLteUnmappedStaticAndNode(unittest.TestCase):
             else:
                 self.assertEqual(p["bn"], res["expectedWifiBin"])
 
+    def test_update_hud_scope_excludes_unmapped_lte_from_scope_meta(self):
+        script = """
+        var HUD_CONS = [];
+        var HUD_WF_DIRTY = false;
+        var HUD_SLEEP_DIRTY = false;
+        var _hudScopeMeta = null;
+        function scheduleHudScope() {}
+        function makeNode(tag) {
+            return {
+                tagName: tag,
+                children: [],
+                parentNode: null,
+                get firstChild() { return this.children.length ? this.children[0] : null; },
+                appendChild: function(ch) { ch.parentNode = this; this.children.push(ch); return ch; },
+                removeChild: function(ch) {
+                    var idx = this.children.indexOf(ch);
+                    if (idx >= 0) this.children.splice(idx, 1);
+                    ch.parentNode = null;
+                    return ch;
+                },
+                get textContent() {
+                    var out = "";
+                    for (var i = 0; i < this.children.length; i++) {
+                        var ch = this.children[i];
+                        out += (ch.nodeValue !== undefined) ? ch.nodeValue : ch.textContent;
+                    }
+                    return out;
+                }
+            };
+        }
+        var scopeMetaEl = makeNode("span");
+        function $(id) { return id === "scopeMeta" ? scopeMetaEl : null; }
+        var document = {
+            createElement: function(tag) { return makeNode(tag); },
+            createTextNode: function(val) { return { nodeValue: String(val), parentNode: null }; }
+        };
+
+        updateHudScope([
+            null,
+            {key: "L:201:700", type: "LTE CELL", skey: "c:201", id: "PCI 201", mhz: 1940, sig: -65},
+            {key: "L:202:?", type: "LTE CELL", skey: "c:202", id: "PCI 202", mhz: null, sig: -45},
+            {key: "L:203:?", type: "LTE CELL", skey: "c:203", id: "PCI 203", sig: -44},
+            {key: "L:204:?", type: "LTE CELL", skey: "c:204", id: "PCI 204", mhz: NaN, sig: -43},
+            {key: "L:205:?", type: "LTE CELL", skey: "c:205", id: "PCI 205", mhz: Infinity, sig: -42},
+            {key: "L:206:?", type: "LTE CELL", skey: "c:206", id: "PCI 206", mhz: "1940", sig: -41},
+            {key: "W:10", type: "WIFI BSS", skey: "w:10", id: "VALID-WIFI", mhz: 2437, sig: -55},
+            {key: "W:11", type: "WIFI BSS", skey: "w:11", id: "FALLBACK-WIFI", mhz: null, sig: -60},
+            {key: "W:12", type: "WIFI BSS", skey: "w:12", id: "NOREAD-WIFI", mhz: 2437, sig: 0}
+        ]);
+        var mixedMeta = scopeMetaEl.textContent;
+
+        updateHudScope([
+            null,
+            {key: "L:301:?", type: "LTE CELL", skey: "c:301", id: "PCI 301", mhz: null, sig: -45},
+            {key: "L:302:?", type: "LTE CELL", skey: "c:302", id: "PCI 302", mhz: NaN, sig: -55},
+            {key: "L:303:?", type: "LTE CELL", skey: "c:303", id: "PCI 303", mhz: Infinity, sig: -50},
+            {key: "L:304:?", type: "LTE CELL", skey: "c:304", id: "PCI 304", mhz: "1940", sig: -48}
+        ]);
+        var onlyUnmappedMeta = scopeMetaEl.textContent;
+
+        console.log(JSON.stringify({
+            mixedMeta: mixedMeta,
+            onlyUnmappedMeta: onlyUnmappedMeta
+        }));
+        """
+        res = self._run_node(script)
+        self.assertIn("3 ACTIVE CARRIERS", res["mixedMeta"])
+        self.assertIn("PEAK -55 dBm", res["mixedMeta"])
+        self.assertIn("0 ACTIVE CARRIERS", res["onlyUnmappedMeta"])
+        self.assertIn("PEAK FLOOR", res["onlyUnmappedMeta"])
+
 
 @unittest.skipIf(sync_playwright is None, "playwright is not installed")
 class TestHudLteUnmappedBrowser(unittest.TestCase):
@@ -319,7 +395,8 @@ class TestHudLteUnmappedBrowser(unittest.TestCase):
                     var cons = (typeof normContacts === 'function') ? normContacts() : [];
                     return {
                         contacts: cons.map(function(c) { return {id: c.id, type: c.type, mhz: c.mhz, freq: c.freq}; }),
-                        peaks: (window.HUD_PEAKS || []).map(function(p) { return {id: p.c.id, type: p.c.type, mhz: p.c.mhz, bn: p.bn}; }),
+                        peaks: (window.HUD_PEAKS || []).map(function(p) { return {id: p.c.id, type: p.c.type, mhz: p.c.mhz, bn: p.bn, sig: p.sig}; }),
+                        scopeMeta: (document.getElementById('scopeMeta') || {}).textContent || '',
                         texts: Array.from(new Set(window.__hudCanvasTexts || []))
                     };
                 })()
@@ -340,9 +417,144 @@ class TestHudLteUnmappedBrowser(unittest.TestCase):
             self.assertIn("CORP-AP", peak_ids)
             self.assertNotIn("PCI 402", peak_ids)
             self.assertNotIn("PCI 403", peak_ids)
+            self.assertEqual(len(info["peaks"]), 2)
+            self.assertIn("2 ACTIVE CARRIERS", info["scopeMeta"])
+            self.assertIn("PEAK -48 dBm", info["scopeMeta"])
 
             self.assertFalse(any("PCI 402" in t for t in info["texts"]))
             self.assertFalse(any("PCI 403" in t for t in info["texts"]))
+        finally:
+            ctx.close()
+
+    def test_scope_meta_excludes_stronger_unmapped_lte_and_reports_floor_when_only_unmapped(self):
+        ctx = self.browser.new_context(viewport={"width": 1440, "height": 900})
+        page = ctx.new_page()
+        errors = []
+        page.on("pageerror", lambda err: errors.append(str(err)))
+
+        now_ts = int(time.time())
+        field_data = _make_field_payload()
+        stage2_data = {
+            "state": {
+                "wifi": "LIVE",
+                "lte": "LIVE",
+                "ble": "STANDBY",
+                "gnss": "LIVE",
+                "rtl_sdr": "STANDBY",
+                "sdcard": "LIVE",
+                "wifi_networks": 1,
+                "lte_cells": [
+                    {"pci": 501, "earfcn": 700, "rsrp": -66, "t": now_ts},
+                    {"pci": 502, "earfcn": 2700, "rsrp": -45, "t": now_ts},
+                    {"pci": 503, "rsrp": -46, "t": now_ts},
+                ],
+            },
+            "watchdog": {},
+            "wifi": [
+                {
+                    "bssid": "aa:bb:cc:dd:ee:02",
+                    "ssid": "PLOTTED-AP",
+                    "rssi": -51,
+                    "mhz": 2437,
+                    "chan": 6,
+                    "first": now_ts - 60,
+                    "last": now_ts,
+                }
+            ],
+            "ring": ["ring_001.bin"],
+            "mib": None,
+            "paging": None,
+            "phy": None,
+            "ha_ts": None,
+            "cells_n": 3,
+            "gnss_n": 1,
+        }
+
+        def handle_route(route):
+            url = route.request.url
+            if "/api/stage2" in url:
+                route.fulfill(status=200, content_type="application/json", body=json.dumps(stage2_data))
+            elif "/api/field" in url:
+                route.fulfill(status=200, content_type="application/json", body=json.dumps(field_data))
+            elif "/api/" in url:
+                route.fulfill(status=200, content_type="application/json", body="{}")
+            else:
+                route.continue_()
+
+        page.route("**/*", handle_route)
+
+        try:
+            page.goto(self.base_url, wait_until="load")
+            page.wait_for_timeout(1200)
+            page.click("#enterB")
+            page.wait_for_timeout(900)
+
+            mixed = page.evaluate(
+                """
+                (function() {
+                    if (typeof hudScopeLoop === 'function') hudScopeLoop();
+                    return {
+                        peaks: (window.HUD_PEAKS || []).map(function(p) { return {id: p.c.id, sig: p.sig}; }),
+                        scopeMeta: (document.getElementById('scopeMeta') || {}).textContent || '',
+                        rowCount: document.querySelectorAll('#cb .row').length
+                    };
+                })()
+                """
+            )
+            self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
+            self.assertEqual(mixed["rowCount"], 4)
+            self.assertEqual(len(mixed["peaks"]), 2)
+            self.assertEqual(mixed["peaks"][0], {"id": "PLOTTED-AP", "sig": -51})
+            self.assertEqual(mixed["peaks"][1], {"id": "PCI 501", "sig": -66})
+            self.assertIn("2 ACTIVE CARRIERS", mixed["scopeMeta"])
+            self.assertIn("PEAK -51 dBm", mixed["scopeMeta"])
+
+            unmapped_only_payload = {
+                "state": {
+                    "wifi": "STANDBY",
+                    "lte": "LIVE",
+                    "ble": "STANDBY",
+                    "gnss": "STANDBY",
+                    "rtl_sdr": "STANDBY",
+                    "sdcard": "LIVE",
+                    "wifi_networks": 0,
+                    "lte_cells": [
+                        {"pci": 502, "earfcn": 2700, "rsrp": -45, "t": now_ts},
+                        {"pci": 503, "rsrp": -55, "t": now_ts},
+                    ],
+                },
+                "watchdog": {},
+                "wifi": [],
+                "ring": [],
+                "mib": None,
+                "paging": None,
+                "phy": None,
+                "ha_ts": None,
+                "cells_n": 2,
+                "gnss_n": 0,
+            }
+            only_unmapped = page.evaluate(
+                """(m) => {
+                    window.M = m;
+                    window.lastMsg = Date.now();
+                    window.IS_CACHED = false;
+                    if (typeof resetHudScopeHistory === 'function') resetHudScopeHistory();
+                    if (typeof hudWfClear === 'function') hudWfClear();
+                    window.render();
+                    if (typeof hudScopeLoop === 'function') hudScopeLoop();
+                    return {
+                        peaksLen: (window.HUD_PEAKS || []).length,
+                        scopeMeta: (document.getElementById('scopeMeta') || {}).textContent || '',
+                        rowCount: document.querySelectorAll('#cb .row').length
+                    };
+                }""",
+                unmapped_only_payload,
+            )
+            self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
+            self.assertEqual(only_unmapped["rowCount"], 2)
+            self.assertEqual(only_unmapped["peaksLen"], 0)
+            self.assertIn("0 ACTIVE CARRIERS", only_unmapped["scopeMeta"])
+            self.assertIn("PEAK FLOOR", only_unmapped["scopeMeta"])
         finally:
             ctx.close()
 
