@@ -46,12 +46,14 @@ def _extract_drawer_sources():
     globals_line = _extract_block(html, "var WATCH={},", "\nvar INS=")
     fm_src = _extract_block(html, "function fm(){", "\nsetTimeout(function(){if(!document.hidden")
     drawer_src = _extract_block(html, "function openDrawer(", "\nvar PCMD=")
+    eye_guards_src = _extract_block(html, "function isBootSplashActive(){", '\n$("eyeBtn").onclick=')
     eye_src = _extract_block(html, "function eyeTick(){", "\nsetInterval(function(){if(!document.hidden)eyeTick();}")
     return {
         "field_err": field_err_src,
         "globals": globals_line,
         "fm": fm_src,
         "drawer": drawer_src,
+        "eye_guards": eye_guards_src,
         "eye": eye_src,
     }
 
@@ -65,6 +67,7 @@ def _run_node_harness(scenario_js):
             "var INS=null,M=null,VIEW='hud',_LAST_FETCH={};",
             sources["fm"],
             sources["drawer"],
+            sources["eye_guards"],
             sources["eye"],
         ]
     )
@@ -637,7 +640,8 @@ results.networkErr = {
 // 6. eyeTick must still work after failed lookup from closed drawer
 EYE = true;
 mockContacts = [{ skey: "w:ee:99" }];
-HISTS = { "w:ee:99": [[1, -80], [2, -70], [3, -65], [4, -55]] };
+const nowS = Math.floor(Date.now() / 1000);
+HISTS = { "w:ee:99": [[nowS - 90, -80], [nowS - 60, -70], [nowS - 30, -65], [nowS - 5, -55]] };
 fetchLog.length = 0;
 eyeTick();
 results.eyeTriggeredUrl = fetchLog.length ? fetchLog[0].url : null;
