@@ -20,6 +20,7 @@ import errno
 import json
 import math
 import os
+import stat
 import sys
 from typing import Any, Dict, List, Optional, Union
 
@@ -57,6 +58,22 @@ except ImportError:  # pragma: no cover - direct script execution inside chroot
         require_positive_float,
     )
 
+try:
+    from deck.lab.runtime import (
+        DEFAULT_MAX_JSON_READ_BYTES,
+        DEFAULT_MAX_JSONL_READ_BYTES,
+    )
+except ImportError:  # pragma: no cover - direct script execution inside chroot
+    _lab_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if _lab_dir not in sys.path:
+        sys.path.append(_lab_dir)
+    from runtime import (  # type: ignore
+        DEFAULT_MAX_JSON_READ_BYTES,
+        DEFAULT_MAX_JSONL_READ_BYTES,
+    )
+
+DEFAULT_MAX_ENABLE_NODE_READ_BYTES = 4096
+
 TARGET_GRAVITY_MPS2 = 9.81
 GRAVITY_TOLERANCE_MPS2 = 0.5
 DEFAULT_MAX_GRAVITY_GAP_S = 2.0
@@ -70,8 +87,80 @@ def angular_distance_deg(a: float, b: float) -> float:
     return diff
 
 
-def load_jsonl(path: Union[str, os.PathLike[str]]) -> List[Dict[str, Any]]:
+def _read_regular_file_bytes(
+    path: Union[str, os.PathLike[str]],
+    *,
+    max_bytes: int,
+) -> bytes:
+    """Read a regular file without following leaf symlinks or blocking on special files.
+
+    Raises ``OSError`` on symlinks, non-regular files, or I/O errors, and
+    ``ValueError`` when the file exceeds ``max_bytes`` (or ``max_bytes < 0``).
+    """
+    if max_bytes < 0:
+        raise ValueError(f"max_bytes must be non-negative, got {max_bytes}")
+
+    path_str = os.fspath(path)
+    pre_st = os.lstat(path_str)
+    if stat.S_ISLNK(pre_st.st_mode):
+        raise OSError(errno.ELOOP, f"Refusing to follow symlink: {path_str}", path_str)
+    if not stat.S_ISREG(pre_st.st_mode):
+        err_no = errno.EISDIR if stat.S_ISDIR(pre_st.st_mode) else errno.EINVAL
+        raise OSError(
+            err_no, f"Refusing to read non-regular file: {path_str}", path_str
+        )
+
+    flags = os.O_RDONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    if hasattr(os, "O_NONBLOCK"):
+        flags |= os.O_NONBLOCK
+
+    fd = os.open(path_str, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            err_no = errno.EISDIR if stat.S_ISDIR(st.st_mode) else errno.EINVAL
+            raise OSError(
+                err_no, f"Refusing to read non-regular file: {path_str}", path_str
+            )
+        if st.st_size > max_bytes:
+            raise ValueError(
+                f"File exceeds maximum allowed size of {max_bytes} bytes: "
+                f"{path_str} ({st.st_size} bytes)"
+            )
+        chunks: List[bytes] = []
+        total = 0
+        while True:
+            remaining = max_bytes - total
+            chunk = os.read(fd, min(65536, remaining + 1))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise ValueError(
+                    f"File exceeds maximum allowed size of {max_bytes} bytes: "
+                    f"{path_str}"
+                )
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def load_jsonl(
+    path: Union[str, os.PathLike[str]],
+    *,
+    max_bytes: Optional[int] = None,
+) -> List[Dict[str, Any]]:
     """Load dict records from rotated ``.N`` backups (oldest-first) and the active JSONL file."""
+    budget = DEFAULT_MAX_JSONL_READ_BYTES if max_bytes is None else max_bytes
+    if budget < 0:
+        raise ValueError(f"max_bytes must be non-negative, got {budget}")
+
     base_path = os.fspath(path)
     parent_dir = os.path.dirname(base_path)
     base_name = os.path.basename(base_path)
@@ -91,30 +180,54 @@ def load_jsonl(path: Union[str, os.PathLike[str]]) -> List[Dict[str, Any]]:
             if not (suffix.isascii() and suffix.isdigit()):
                 continue
             candidate = os.path.join(parent_dir, entry) if parent_dir else entry
-            if os.path.isfile(candidate):
+            try:
+                cand_st = os.lstat(candidate)
+            except OSError:
+                continue
+            if stat.S_ISREG(cand_st.st_mode):
                 backups.append((int(suffix), candidate))
 
     # Oldest rotated backup first (highest numeric suffix), active file last.
     ordered_paths = [p for _, p in sorted(backups, reverse=True)]
-    if os.path.isfile(base_path):
+    try:
+        base_st = os.lstat(base_path)
+    except FileNotFoundError:
+        base_st = None
+    if base_st is not None:
+        if stat.S_ISLNK(base_st.st_mode):
+            raise OSError(
+                errno.ELOOP, f"Refusing to follow symlink: {base_path}", base_path
+            )
+        if not stat.S_ISREG(base_st.st_mode):
+            err_no = errno.EISDIR if stat.S_ISDIR(base_st.st_mode) else errno.EINVAL
+            raise OSError(
+                err_no, f"Refusing to read non-regular file: {base_path}", base_path
+            )
         ordered_paths.append(base_path)
 
     if not ordered_paths:
         raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), base_path)
 
+    remaining_budget = budget
     records: List[Dict[str, Any]] = []
     for seg_path in ordered_paths:
-        with open(seg_path, "r", encoding="utf-8", errors="replace") as handle:
-            for line in handle:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    rec = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if isinstance(rec, dict):
-                    records.append(rec)
+        raw = _read_regular_file_bytes(seg_path, max_bytes=remaining_budget)
+        remaining_budget -= len(raw)
+        decoded = (
+            raw.decode("utf-8", errors="replace")
+            .replace("\r\n", "\n")
+            .replace("\r", "\n")
+        )
+        for line in decoded.split("\n"):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(rec, dict):
+                records.append(rec)
     return records
 
 
@@ -480,9 +593,11 @@ def verify_barometer(
 def _read_enable_node(enable_path: str) -> Optional[str]:
     """Read a sysfs enable node value, returning None if unreadable."""
     try:
-        with open(enable_path, "r", encoding="ascii") as handle:
-            return handle.read().strip()
-    except OSError:
+        raw = _read_regular_file_bytes(
+            enable_path, max_bytes=DEFAULT_MAX_ENABLE_NODE_READ_BYTES
+        )
+        return raw.decode("ascii").strip()
+    except (OSError, ValueError, UnicodeDecodeError):
         return None
 
 
@@ -526,7 +641,7 @@ def verify_shutdown_cleanup(
                 if ep in seen_paths:
                     continue
                 seen_paths.add(ep)
-            path_exists = bool(isinstance(ep, str) and ep and os.path.exists(ep))
+            path_exists = bool(isinstance(ep, str) and ep and os.path.lexists(ep))
             current_val = _read_enable_node(ep) if path_exists else None
             is_zero = (
                 current_val == "0"
@@ -560,7 +675,7 @@ def verify_shutdown_cleanup(
             if ep in seen_paths:
                 continue
             seen_paths.add(ep)
-            current_val = _read_enable_node(ep) if os.path.exists(ep) else None
+            current_val = _read_enable_node(ep) if os.path.lexists(ep) else None
             is_zero = current_val == "0"
             if not is_zero:
                 all_disabled = False
@@ -621,11 +736,13 @@ def verify_run(
     ticks = [r for r in records if r.get("type") == "fusion_tick"]
     state: Optional[Dict[str, Any]] = None
     state_error: Optional[str] = None
-    if state_file and os.path.exists(state_file):
+    if state_file and os.path.lexists(state_file):
         try:
-            with open(state_file, "r", encoding="utf-8") as handle:
-                loaded_state = json.load(handle)
-        except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+            raw_state = _read_regular_file_bytes(
+                state_file, max_bytes=DEFAULT_MAX_JSON_READ_BYTES
+            )
+            loaded_state = json.loads(raw_state.decode("utf-8"))
+        except (OSError, ValueError, json.JSONDecodeError, UnicodeDecodeError) as exc:
             state_error = f"{type(exc).__name__}: {exc}"
         else:
             if isinstance(loaded_state, dict):
