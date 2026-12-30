@@ -2247,6 +2247,242 @@ function makeHeaders(map) {
             finally:
                 browser.close()
 
+    def test_cold_boot_lamp_seeding_and_reduced_motion_guards(self):
+        try:
+            from playwright.sync_api import sync_playwright
+        except ImportError:
+            self.skipTest("playwright not available")
+
+        amap_path = os.path.join(DECK_DIR, "amap_es56.js")
+        with open(amap_path, "r", encoding="utf-8") as f:
+            amap_src = f.read()
+
+        map_html_path = os.path.join(DECK_DIR, "map_es56.html")
+        with open(map_html_path, "r", encoding="utf-8") as f:
+            map_html = f.read()
+        self.assertIn("@media (prefers-reduced-motion: reduce)", map_html)
+
+        base_states = {x["entity_id"]: x for x in build_synthetic_ha_states(living_lr1_on=True, living_lr1_bri=204)}
+        base_states["light.bedroom_be1"] = {
+            "entity_id": "light.bedroom_be1",
+            "state": "unavailable",
+            "attributes": {"friendly_name": "Bed 1"},
+        }
+
+        with sync_playwright() as p:
+            browser = p.chromium.launch(args=["--no-sandbox", "--disable-dev-shm-usage"])
+            try:
+                # 1. Standard motion: zero pulses on cold boot & new lamp discovery, active pulses on genuine toggles
+                ctx_norm = browser.new_context(viewport={"width": 1280, "height": 800}, reduced_motion="no-preference")
+                page_norm = ctx_norm.new_page()
+                page_norm.route(
+                    "http://127.0.0.1/test-pulse-norm",
+                    lambda route: route.fulfill(
+                        status=200,
+                        content_type="text/html",
+                        body='<!doctype html><html><body><div id="test-root" style="position:fixed;top:0;right:0;bottom:0;left:0"></div></body></html>',
+                    ),
+                )
+                page_norm.goto("http://127.0.0.1/test-pulse-norm")
+                page_norm.add_script_tag(content=amap_src + "\nwindow.__MapCore = MapCore;")
+
+                norm = page_norm.evaluate(
+                    """(initialStates) => {
+                      let beginCalls = 0;
+                      if (typeof SVGAnimateElement !== "undefined" && SVGAnimateElement.prototype.beginElement) {
+                        const origBegin = SVGAnimateElement.prototype.beginElement;
+                        SVGAnimateElement.prototype.beginElement = function() {
+                          beginCalls++;
+                          return origBegin.apply(this, arguments);
+                        };
+                      }
+                      const root = document.getElementById("test-root");
+                      const core = new window.__MapCore(root, { kiosk: false });
+                      const preHydrationPrevKeys = Object.keys(core._onPrev || {}).length;
+                      const preHydrationPulses = core.gHalo.querySelectorAll("circle.pulse").length;
+
+                      const s1 = JSON.parse(JSON.stringify(initialStates));
+                      core.setStates(s1);
+                      const coldBootPulses = core.gHalo.querySelectorAll("circle.pulse").length;
+                      const coldBootBeginCalls = beginCalls;
+                      const seededLr1 = core._onPrev["light.living_room_lr1"];
+                      const seededLr2 = core._onPrev["light.living_room_lr2"];
+                      const seededBe1 = core._onPrev["light.bedroom_be1"];
+
+                      // Newly discovered lit lamp after hydration must seed without pulsing
+                      const s2 = JSON.parse(JSON.stringify(s1));
+                      s2["light.new_bonus_lamp"] = {
+                        entity_id: "light.new_bonus_lamp",
+                        state: "on",
+                        attributes: { friendly_name: "Bonus", brightness: 200 },
+                      };
+                      core.setStates(s2);
+                      const newLampPulses = core.gHalo.querySelectorAll("circle.pulse").length;
+                      const newLampBeginCalls = beginCalls;
+                      const seededBonus = core._onPrev["light.new_bonus_lamp"];
+
+                      // Genuine toggle: on -> off
+                      core.states["light.living_room_lr1"].state = "off";
+                      core.paintEntity("light.living_room_lr1");
+                      const afterOffPulses = core.gHalo.querySelectorAll("circle.pulse").length;
+                      const afterOffBeginCalls = beginCalls;
+
+                      // Genuine toggle: off -> on
+                      core.states["light.living_room_lr2"].state = "on";
+                      core.states["light.living_room_lr2"].attributes.brightness = 180;
+                      core.paintEntity("light.living_room_lr2");
+                      const afterOnPulses = core.gHalo.querySelectorAll("circle.pulse").length;
+                      const afterOnBeginCalls = beginCalls;
+
+                      // Unreachable lamp recovers in on state -> single pulse
+                      core.states["light.bedroom_be1"].state = "on";
+                      core.states["light.bedroom_be1"].attributes.brightness = 160;
+                      core.paintEntity("light.bedroom_be1");
+                      const afterRecoverPulses = core.gHalo.querySelectorAll("circle.pulse").length;
+                      const afterRecoverBeginCalls = beginCalls;
+
+                      return {
+                        preHydrationPrevKeys,
+                        preHydrationPulses,
+                        coldBootPulses,
+                        coldBootBeginCalls,
+                        seededLr1,
+                        seededLr2,
+                        seededBe1,
+                        newLampPulses,
+                        newLampBeginCalls,
+                        seededBonus,
+                        afterOffPulses,
+                        afterOffBeginCalls,
+                        afterOnPulses,
+                        afterOnBeginCalls,
+                        afterRecoverPulses,
+                        afterRecoverBeginCalls,
+                      };
+                    }""",
+                    base_states,
+                )
+                ctx_norm.close()
+
+                self.assertEqual(norm["preHydrationPrevKeys"], 0)
+                self.assertEqual(norm["preHydrationPulses"], 0)
+                self.assertEqual(norm["coldBootPulses"], 0)
+                self.assertEqual(norm["coldBootBeginCalls"], 0)
+                self.assertIs(norm["seededLr1"], True)
+                self.assertIs(norm["seededLr2"], False)
+                self.assertIs(norm["seededBe1"], False)
+                self.assertEqual(norm["newLampPulses"], 0)
+                self.assertEqual(norm["newLampBeginCalls"], 0)
+                self.assertIs(norm["seededBonus"], True)
+                self.assertEqual(norm["afterOffPulses"], 1)
+                self.assertEqual(norm["afterOffBeginCalls"], 2)
+                self.assertEqual(norm["afterOnPulses"], 2)
+                self.assertEqual(norm["afterOnBeginCalls"], 4)
+                self.assertEqual(norm["afterRecoverPulses"], 3)
+                self.assertEqual(norm["afterRecoverBeginCalls"], 6)
+
+                # 2. Reduced motion: zero pulses on boot & toggles, disabled CSS animations & transitions, static cues intact
+                ctx_red = browser.new_context(viewport={"width": 1280, "height": 800}, reduced_motion="reduce")
+                page_red = ctx_red.new_page()
+                page_red.route(
+                    "http://127.0.0.1/test-pulse-reduced",
+                    lambda route: route.fulfill(
+                        status=200,
+                        content_type="text/html",
+                        body='<!doctype html><html><body><div id="test-root" style="position:fixed;top:0;right:0;bottom:0;left:0"></div></body></html>',
+                    ),
+                )
+                page_red.goto("http://127.0.0.1/test-pulse-reduced")
+                page_red.add_script_tag(content=amap_src + "\nwindow.__MapCore = MapCore;")
+
+                red = page_red.evaluate(
+                    """(initialStates) => {
+                      let beginCalls = 0;
+                      if (typeof SVGAnimateElement !== "undefined" && SVGAnimateElement.prototype.beginElement) {
+                        const origBegin = SVGAnimateElement.prototype.beginElement;
+                        SVGAnimateElement.prototype.beginElement = function() {
+                          beginCalls++;
+                          return origBegin.apply(this, arguments);
+                        };
+                      }
+                      const root = document.getElementById("test-root");
+                      const core = new window.__MapCore(root, { kiosk: false });
+                      const s1 = JSON.parse(JSON.stringify(initialStates));
+                      core.setStates(s1);
+                      const coldBootPulses = core.gHalo.querySelectorAll("circle.pulse").length;
+
+                      // Runtime toggles under reduced motion: no pulses, state still updates
+                      core.states["light.living_room_lr1"].state = "off";
+                      core.paintEntity("light.living_room_lr1");
+                      core.states["light.living_room_lr2"].state = "on";
+                      core.states["light.living_room_lr2"].attributes.brightness = 200;
+                      core.paintEntity("light.living_room_lr2");
+                      const togglePulses = core.gHalo.querySelectorAll("circle.pulse").length;
+                      const lr1Lit = core.gLamps.querySelector('[data-light="light.living_room_lr1"]').classList.contains("lit");
+                      const lr2Lit = core.gLamps.querySelector('[data-light="light.living_room_lr2"]').classList.contains("lit");
+                      const prevLr1 = core._onPrev["light.living_room_lr1"];
+                      const prevLr2 = core._onPrev["light.living_room_lr2"];
+
+                      // Hermes listening dot: animation disabled, static gold cue intact
+                      const hermesBtn = root.querySelector(".amap .hermes");
+                      hermesBtn.classList.add("st-listening");
+                      const hdotStyle = getComputedStyle(hermesBtn.querySelector(".hdot"));
+
+                      // CSS transitions disabled across .amap descendants
+                      const asideDur = getComputedStyle(root.querySelector(".amap aside")).transitionDuration;
+                      const roomDur = getComputedStyle(root.querySelector(".amap .room")).transitionDuration;
+                      const furnDur = getComputedStyle(root.querySelector(".amap #gFurn")).transitionDuration;
+                      const sheetEl = root.querySelector(".amap #sheet");
+                      const sheetDur = getComputedStyle(sheetEl).transitionDuration;
+
+                      // Sheet toggles cleanly without transitionend dependency
+                      core.openLightSheet("light.living_room_lr2");
+                      const sheetShown = sheetEl.classList.contains("show") && getComputedStyle(sheetEl).visibility === "visible";
+                      core.closeSheet();
+                      const sheetHidden = !sheetEl.classList.contains("show") && getComputedStyle(sheetEl).visibility === "hidden";
+
+                      return {
+                        coldBootPulses,
+                        togglePulses,
+                        beginCalls,
+                        lr1Lit,
+                        lr2Lit,
+                        prevLr1,
+                        prevLr2,
+                        hdotAnimName: hdotStyle.animationName,
+                        hdotBg: hdotStyle.backgroundColor,
+                        hdotShadow: hdotStyle.boxShadow,
+                        asideDur,
+                        roomDur,
+                        furnDur,
+                        sheetDur,
+                        sheetShown,
+                        sheetHidden,
+                      };
+                    }""",
+                    base_states,
+                )
+                ctx_red.close()
+
+                self.assertEqual(red["coldBootPulses"], 0)
+                self.assertEqual(red["togglePulses"], 0)
+                self.assertEqual(red["beginCalls"], 0)
+                self.assertFalse(red["lr1Lit"])
+                self.assertTrue(red["lr2Lit"])
+                self.assertIs(red["prevLr1"], False)
+                self.assertIs(red["prevLr2"], True)
+                self.assertEqual(red["hdotAnimName"], "none")
+                self.assertEqual(red["hdotBg"], "rgb(255, 200, 94)")
+                self.assertNotEqual(red["hdotShadow"], "none")
+                self.assertEqual(red["asideDur"], "0s")
+                self.assertEqual(red["roomDur"], "0s")
+                self.assertEqual(red["furnDur"], "0s")
+                self.assertEqual(red["sheetDur"], "0s")
+                self.assertTrue(red["sheetShown"])
+                self.assertTrue(red["sheetHidden"])
+            finally:
+                browser.close()
+
 
 if __name__ == "__main__":
     unittest.main()
