@@ -1173,7 +1173,7 @@ function clearFieldError(inputEl,errEl){
     });
   }
   btn.onclick=submit;
-  inp.onkeydown=function(ev){if(ev.key==="Enter")submit();};
+  inp.onkeydown=function(ev){if(ev&&(ev.key==="Enter"||ev.keyCode===13)){if(ev.preventDefault)ev.preventDefault();if(ev.stopPropagation)ev.stopPropagation();submit();}};
   setTimeout(function(){try{inp.focus();}catch(e){}},50);
  };
  function isDeckAuthChallenge(resp){
@@ -5780,6 +5780,18 @@ var BOOT_RAF=0;
  function leave(){done();}
  if(eb)eb.onclick=leave;
  function onBootKeydown(ev){
+  if(!ev||ev.defaultPrevented)return;
+  if(document&&typeof document.getElementById==="function"&&document.getElementById("deckAuthOverlay"))return;
+  function _isEdit(el){
+   if(!el)return false;
+   if(typeof isEditableTarget==="function")return isEditableTarget(el);
+   if(el.nodeType===3)el=el.parentNode;
+   if(!el)return false;
+   if(el.isContentEditable)return true;
+   var tag=el.tagName?String(el.tagName).toUpperCase():"";
+   return tag==="INPUT"||tag==="TEXTAREA"||tag==="SELECT";
+  }
+  if(_isEdit(ev.target)||_isEdit(document&&document.activeElement))return;
   if((ev.key==="Enter"||ev.keyCode===13)&&bz&&bz.parentNode)done();}
  document.addEventListener("keydown",onBootKeydown);
  if(bi)bi.className="scan";
