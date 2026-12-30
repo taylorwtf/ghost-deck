@@ -28,7 +28,7 @@ DEFAULT_MIN_SCAN_INTERVAL_S = 2.0
 DEFAULT_SCAN_SETTLE_S = 1.5
 DEFAULT_WINDOW_MAX_SAMPLES = 10
 DEFAULT_WINDOW_MAX_AGE_S = 30.0
-DEFAULT_MAX_TRACKED_BSSIDS = 64
+DEFAULT_MAX_TRACKED_BSSIDS = 256
 DEFAULT_ONCE_SAMPLES = 3
 DEFAULT_ONCE_INTERVAL_S = DEFAULT_MIN_SCAN_INTERVAL_S
 
@@ -184,11 +184,16 @@ class LiveWpaSampler:
 
         if len(self._windows) > self.max_tracked_bssids:
             excess = len(self._windows) - self.max_tracked_bssids
-            oldest = sorted(
+            evict = sorted(
                 self._windows.items(),
-                key=lambda item: item[1][-1][0],
+                key=lambda item: (
+                    item[1][-1][0],
+                    sum(x for _t, x in item[1]) / len(item[1]),
+                    len(item[1]),
+                    item[0],
+                ),
             )[:excess]
-            for bssid, _buf in oldest:
+            for bssid, _buf in evict:
                 del self._windows[bssid]
 
     def sample_observations(
