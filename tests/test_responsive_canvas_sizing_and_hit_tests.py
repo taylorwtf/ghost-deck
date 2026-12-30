@@ -713,12 +713,39 @@ class TestResponsiveCanvasSizingAndHitTests(unittest.TestCase):
         try:
             before = page.evaluate(
                 """() => {
+                    window.TM.on = false;
+                    window.TM.play = false;
+                    window.IS_CACHED = false;
+                    window.lastMsg = Date.now();
+                    if (typeof hudScopeLoop === 'function') hudScopeLoop();
+                    // Seed several lit rows into HUD_WF before orientationchange
+                    window.HUD_WF_TS -= 600;
                     if (typeof hudScopeLoop === 'function') hudScopeLoop();
                     var sc = document.getElementById('hudScopeC');
                     var spk = document.getElementById('spk');
-                    return { w: sc.width, wfW: window.HUD_WF.width, wfH: window.HUD_WF.height, spkW: spk.width };
+                    var wf = window.HUD_WF;
+                    var wctx = wf.getContext('2d');
+                    var dpr = (typeof wf._dpr === 'number' && wf._dpr > 0) ? wf._dpr : 1;
+                    var pL = Math.round(window.HUD_SCOPE_PLOT.pL * dpr);
+                    var pR = Math.round(window.HUD_SCOPE_PLOT.pR * dpr);
+                    var d = wctx.getImageData(pL, 0, Math.max(1, pR - pL), wf.height).data;
+                    var litPlot = 0;
+                    for (var i = 0; i < d.length; i += 4) {
+                        if (d[i] > 10 || d[i + 1] > 10 || d[i + 2] > 10) litPlot++;
+                    }
+                    return {
+                        w: sc.width,
+                        wfW: wf.width,
+                        wfH: wf.height,
+                        pL: wf._pL,
+                        pR: wf._pR,
+                        litPlot: litPlot,
+                        spkW: spk.width
+                    };
                 }"""
             )
+            self.assertEqual(before["pL"], 56)
+            self.assertGreater(before["litPlot"], 0)
             page.set_viewport_size({"width": 360, "height": 640})
             page.evaluate("window.dispatchEvent(new Event('orientationchange'));")
             page.wait_for_timeout(300)
@@ -727,11 +754,39 @@ class TestResponsiveCanvasSizingAndHitTests(unittest.TestCase):
                     if (typeof hudScopeLoop === 'function') hudScopeLoop();
                     var sc = document.getElementById('hudScopeC');
                     var spk = document.getElementById('spk');
-                    return { w: sc.width, wfW: window.HUD_WF.width, wfH: window.HUD_WF.height, spkW: spk.width };
+                    var wf = window.HUD_WF;
+                    var wctx = wf.getContext('2d');
+                    var dpr = (typeof wf._dpr === 'number' && wf._dpr > 0) ? wf._dpr : 1;
+                    var pL = Math.round(window.HUD_SCOPE_PLOT.pL * dpr);
+                    var pR = Math.round(window.HUD_SCOPE_PLOT.pR * dpr);
+                    function countLit(x0, x1) {
+                        if (x1 <= x0) return 0;
+                        var d = wctx.getImageData(x0, 0, x1 - x0, wf.height).data;
+                        var n = 0;
+                        for (var i = 0; i < d.length; i += 4) {
+                            if (d[i] > 10 || d[i + 1] > 10 || d[i + 2] > 10) n++;
+                        }
+                        return n;
+                    }
+                    return {
+                        w: sc.width,
+                        wfW: wf.width,
+                        wfH: wf.height,
+                        pL: wf._pL,
+                        pR: wf._pR,
+                        litPlot: countLit(pL, pR),
+                        litLeftGutter: countLit(0, pL),
+                        litRightMargin: countLit(pR, wf.width),
+                        spkW: spk.width
+                    };
                 }"""
             )
             self.assertLess(after["w"], before["w"])
             self.assertEqual(after["wfW"], after["w"])
+            self.assertEqual(after["pL"], 44)
+            self.assertGreater(after["litPlot"], 0)
+            self.assertEqual(after["litLeftGutter"], 0)
+            self.assertEqual(after["litRightMargin"], 0)
             self.assertLess(after["spkW"], before["spkW"])
 
             # Verify #phyBig resizes on viewport change

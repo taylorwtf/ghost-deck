@@ -64,10 +64,15 @@ class TestHudWaterfallStatic(unittest.TestCase):
         self.assertNotIn('wx.fillRect(wx0,0,16,rows);', self.hud_body)
         self.assertIn("SPEC_PROJ.bandForBin", self.hud_body)
         self.assertIn("HUD_WF._dpr=dpr", self.hud_body)
+        self.assertIn("HUD_WF._pL=pL", self.hud_body)
+        self.assertIn("HUD_WF._pR=pR", self.hud_body)
         self.assertIn("x.drawImage(HUD_WF,0,0,HUD_WF.width,HUD_WF.height,0,SH+2,W,WH);", self.hud_body)
         self.assertIn("if(wx0.setTransform)wx0.setTransform(1,0,0,1,0,0);", self.wf_clear_body)
+        self.assertIn("HUD_WF_TM_T=0;", self.wf_clear_body)
         self.assertIn("PAUSED", self.hud_body)
-        self.assertIn("REPLAY", self.hud_body)
+        self.assertIn("-480x", self.hud_body)
+        self.assertIn("HUD_WF_TM_T", self.hud_body)
+        self.assertIn("HUD_WF_REPLAY_ROWS", self.hud_body)
         self.assertIn("STALE", self.hud_body)
         self.assertIn('typeof hudWfClear==="function"', self.tm_set_body)
         self.assertIn('typeof hudWfClear==="function"', self.tm_live_body)
@@ -506,26 +511,97 @@ class TestHudWaterfallBrowser(unittest.TestCase):
                             window.lastMsg = t - 21000;
                         }, 1600, 50);
 
-                        var replayRes = runWindow(function(t) {
+                        // Replay mode: calling hudScopeLoop repeatedly without advancing TM.t adds 0 rows,
+                        // and each tmSet(m, true) tick adds exactly HUD_WF_REPLAY_ROWS * dpr rows.
+                        var wfDprNow = (typeof wfCanvas._dpr === "number" && wfCanvas._dpr > 0) ? wfCanvas._dpr : 1;
+                        var expectedReplayPxRows = Math.round((window.HUD_WF_REPLAY_ROWS || 2) * wfDprNow);
+                        window.tmSet(2, false);
+                        window.TM.play = true;
+                        window.IS_CACHED = false;
+                        window.lastMsg = simNow;
+                        // Render initial TM.t once to seed HUD_WF_TM_T
+                        simNow += 50;
+                        window.hudScopeLoop();
+
+                        var replayStaticRes = runWindow(function(t) {
                             window.TM.on = true;
                             window.TM.play = true;
                             window.IS_CACHED = false;
                             window.lastMsg = t;
                         }, 1600, 50);
 
-                        // Freeze for 1600ms, then resume live telemetry without resetting HUD_WF_TS manually
-                        window.TM.on = true;
-                        window.TM.play = false;
+                        var replayTickRows = [];
+                        var replayHoldRows = [];
+                        var replayTickTmv = [];
+                        var replayTickAria = [];
+                        var replayGutter = [];
+                        for (var tk = 1; tk <= 3; tk++) {
+                            var tickRows = 0;
+                            var holdRows = 0;
+                            simNow += 250;
+                            window.lastMsg = simNow;
+                            window.tmSet(2 + tk * 2, true);
+                            replayTickTmv.push(document.getElementById("tmv").textContent);
+                            replayTickAria.push(document.getElementById("tmsl").getAttribute("aria-valuetext"));
+                            CanvasRenderingContext2D.prototype.fillRect = function(x, y, w, h) {
+                                if (this.canvas === wfCanvas && x === 0 && y === 0 && w === wfCanvas.width && this.fillStyle === "#000000") {
+                                    tickRows += h;
+                                }
+                                return origFillRect.apply(this, arguments);
+                            };
+                            CanvasRenderingContext2D.prototype.fillText = function(txt, x, y) {
+                                if (this.canvas === scopeCanvas && x === 10 && y > window.HUD_SCOPE_PLOT.SH) {
+                                    replayGutter.push(String(txt));
+                                }
+                                return origFillText.apply(this, arguments);
+                            };
+                            replayGutter = [];
+                            window.hudScopeLoop();
+                            CanvasRenderingContext2D.prototype.fillRect = origFillRect;
+                            CanvasRenderingContext2D.prototype.fillText = origFillText;
+                            replayTickRows.push(tickRows);
+
+                            CanvasRenderingContext2D.prototype.fillRect = function(x, y, w, h) {
+                                if (this.canvas === wfCanvas && x === 0 && y === 0 && w === wfCanvas.width && this.fillStyle === "#000000") {
+                                    holdRows += h;
+                                }
+                                return origFillRect.apply(this, arguments);
+                            };
+                            for (var hf = 0; hf < 3; hf++) {
+                                simNow += 50;
+                                window.hudScopeLoop();
+                            }
+                            CanvasRenderingContext2D.prototype.fillRect = origFillRect;
+                            replayHoldRows.push(holdRows);
+                        }
+                        var replayRes = {
+                            staticRows: replayStaticRes.rows,
+                            gutter: replayGutter,
+                            tickRows: replayTickRows,
+                            holdRows: replayHoldRows,
+                            expectedPxRows: expectedReplayPxRows,
+                            tmvLabels: replayTickTmv,
+                            ariaLabels: replayTickAria,
+                            tmTBeforePause: window.HUD_WF_TM_T
+                        };
+
+                        // Pause from replay via #tmpb click -> drops -480x from #tmv and clears HUD_WF_TM_T
+                        document.getElementById("tmpb").click();
+                        var pausedTmvAfterClick = document.getElementById("tmv").textContent;
+                        var pausedAriaAfterClick = document.getElementById("tmsl").getAttribute("aria-valuetext");
                         window.IS_CACHED = false;
                         window.lastMsg = simNow;
                         for (var f = 0; f < 32; f++) {
                             simNow += 50;
                             window.hudScopeLoop();
                         }
+                        var tmTAfterPause = window.HUD_WF_TM_T;
 
                         // Now resume live telemetry
-                        window.TM.on = false;
-                        window.TM.play = false;
+                        window.tmLive();
+                        var liveTmvAfterLive = document.getElementById("tmv").textContent;
+                        var liveAriaAfterLive = document.getElementById("tmsl").getAttribute("aria-valuetext");
+                        var tmTAfterLive = window.HUD_WF_TM_T;
                         window.IS_CACHED = false;
                         window.lastMsg = simNow;
 
@@ -567,6 +643,12 @@ class TestHudWaterfallBrowser(unittest.TestCase):
                             disconnected: disconnectedRes,
                             stale20s: stale20sRes,
                             replay: replayRes,
+                            pausedTmvAfterClick: pausedTmvAfterClick,
+                            pausedAriaAfterClick: pausedAriaAfterClick,
+                            tmTAfterPause: tmTAfterPause,
+                            liveTmvAfterLive: liveTmvAfterLive,
+                            liveAriaAfterLive: liveAriaAfterLive,
+                            tmTAfterLive: tmTAfterLive,
                             resumeImmediateRows: resumeStep1Rows,
                             resumeNextTickRows: resumeStep2Rows,
                             resumeGutter: resumeGutter
@@ -594,8 +676,24 @@ class TestHudWaterfallBrowser(unittest.TestCase):
             self.assertEqual(res["stale20s"]["rows"], 0)
             self.assertEqual(res["stale20s"]["gutter"], ["WF", "STALE"])
 
-            self.assertGreater(res["replay"]["rows"], 0)
-            self.assertEqual(res["replay"]["gutter"], ["WF", "REPLAY"])
+            self.assertEqual(res["replay"]["staticRows"], 0)
+            self.assertEqual(res["replay"]["gutter"], ["WF", "-480x"])
+            self.assertEqual(
+                res["replay"]["tickRows"],
+                [res["replay"]["expectedPxRows"]] * 3,
+            )
+            self.assertEqual(res["replay"]["holdRows"], [0, 0, 0])
+            self.assertGreater(res["replay"]["tmTBeforePause"], 0)
+            for lbl, aria in zip(res["replay"]["tmvLabels"], res["replay"]["ariaLabels"]):
+                self.assertIn("-480x", lbl)
+                self.assertEqual(aria, lbl)
+
+            self.assertNotIn("-480x", res["pausedTmvAfterClick"])
+            self.assertEqual(res["pausedAriaAfterClick"], res["pausedTmvAfterClick"])
+            self.assertEqual(res["tmTAfterPause"], 0)
+            self.assertEqual(res["liveTmvAfterLive"], "LIVE")
+            self.assertEqual(res["liveAriaAfterLive"], "LIVE")
+            self.assertEqual(res["tmTAfterLive"], 0)
 
             self.assertEqual(res["resumeImmediateRows"], 0)
             self.assertEqual(res["resumeNextTickRows"], 1)
@@ -1309,11 +1407,14 @@ class TestHudWaterfallBrowser(unittest.TestCase):
                         ).data;
                         window.HUD_HOVER = null;
 
-                        // 4. Canvas resize in Sleep mode without new telemetry stays blank until next updateHudScope
+                        // 4. Canvas resize in Sleep mode without new telemetry preserves existing waterfall pixels and HUD_WF_TS
+                        var beforeResizeLit = countAllLit();
+                        var beforeResizeTs = window.HUD_WF_TS;
                         window.HUD_WF._logW = -1;
                         simNow += 500;
                         window.hudScopeLoop();
-                        var afterResizeBlankLit = countAllLit();
+                        var afterResizePreservedLit = countAllLit();
+                        var afterResizeTs = window.HUD_WF_TS;
                         simNow += 2000;
                         window.lastMsg = simNow;
                         window.updateHudScope(cons);
@@ -1362,7 +1463,9 @@ class TestHudWaterfallBrowser(unittest.TestCase):
                             hoverUnchanged: beforeHoverChecksum === afterHoverChecksum,
                             hoverTsUnchanged: beforeHoverTs === afterHoverTs,
                             hoverGuideR: hoverGuidePx[0],
-                            afterResizeBlankLit: afterResizeBlankLit,
+                            beforeResizeLit: beforeResizeLit,
+                            afterResizePreservedLit: afterResizePreservedLit,
+                            resizeTsPreserved: beforeResizeTs === afterResizeTs,
                             afterResizeNextTelemetryLit: afterResizeNextTelemetryLit,
                             sleepExpectedGapRows: sleepExpectedGapRows,
                             sleepGapTopLit: sleepGapTopLit,
@@ -1396,8 +1499,10 @@ class TestHudWaterfallBrowser(unittest.TestCase):
             self.assertTrue(res["hoverUnchanged"])
             self.assertTrue(res["hoverTsUnchanged"])
             self.assertGreater(res["hoverGuideR"], 20)
-            # 4. Resize in Sleep mode without telemetry stays blank until next updateHudScope
-            self.assertEqual(res["afterResizeBlankLit"], 0)
+            # 4. Resize in Sleep mode without telemetry preserves waterfall pixels and HUD_WF_TS
+            self.assertGreater(res["beforeResizeLit"], 0)
+            self.assertGreater(res["afterResizePreservedLit"], 0)
+            self.assertTrue(res["resizeTsPreserved"])
             self.assertGreater(res["afterResizeNextTelemetryLit"], 0)
             # 5. Sleep gap > 5000ms inserts black gap and resumes on next 2s snapshot
             self.assertGreater(res["sleepExpectedGapRows"], 20)
@@ -1410,6 +1515,120 @@ class TestHudWaterfallBrowser(unittest.TestCase):
             self.assertEqual(res["patrolStallGapLit"], 0)
             self.assertTrue(res["patrolStallTsMatched"])
             self.assertFalse(res["patrolDirtyAfter"])
+        finally:
+            ctx.close()
+
+    def test_resize_across_440px_breakpoint_preserves_band_aligned_pixels_and_ts(self):
+        ctx, page, errors = self._open_hud_page(viewport={"width": 960, "height": 600})
+        try:
+            seed = page.evaluate(
+                """() => {
+                    var origDateNow = Date.now;
+                    var origPerfNow = performance.now;
+                    var simNow = 1766000000000;
+                    window.__wfSimNow = simNow;
+                    Date.now = function() { return window.__wfSimNow; };
+                    performance.now = function() { return window.__wfSimNow; };
+                    window.__wfOrigDateNow = origDateNow;
+                    window.__wfOrigPerfNow = origPerfNow;
+
+                    window.TM.on = false;
+                    window.TM.play = false;
+                    window.IS_CACHED = false;
+                    window.SCENE = "patrol";
+                    window.WATCH = {};
+                    window.HUD_HOVER = null;
+                    window.lastMsg = window.__wfSimNow;
+
+                    var cons = [
+                        { key: "L:1", skey: "l:1", type: "LTE CELL", id: "LTE-A", mhz: 1200, sig: -48 },
+                        { key: "W:1", skey: "w:1", type: "WIFI BSS", id: "WIFI-B", mhz: 2437, sig: -46 },
+                        { key: "W:2", skey: "w:2", type: "WIFI BSS", id: "WIFI-C", mhz: 5500, sig: -45 }
+                    ];
+                    window.updateHudScope(cons);
+                    window.hudScopeLoop();
+                    window.hudWfClear();
+                    var stepTick = Math.ceil(10000 / (window.HUD_WF._logH || window.HUD_WF.height)) + 10;
+                    for (var s = 0; s < 5; s++) {
+                        window.__wfSimNow += stepTick;
+                        window.lastMsg = window.__wfSimNow;
+                        window.hudScopeLoop();
+                    }
+                    return {
+                        beforeW: window.HUD_SCOPE_PLOT.W,
+                        beforePL: window.HUD_WF._pL,
+                        beforePR: window.HUD_WF._pR,
+                        beforeTs: window.HUD_WF_TS
+                    };
+                }"""
+            )
+            self.assertEqual(seed["beforePL"], 56)
+
+            # Resize across the 440px breakpoint (pL: 56 -> 44, right margin: 18 -> 8)
+            page.set_viewport_size({"width": 360, "height": 640})
+            after = page.evaluate(
+                """() => {
+                    try {
+                        window.syncViewCanvases("hud", true);
+                        // Call hudScopeLoop WITHOUT advancing clock past stepMs so only migrated pixels exist
+                        window.hudScopeLoop();
+                        var wf = window.HUD_WF;
+                        var wctx = wf.getContext("2d");
+                        var dpr = (typeof wf._dpr === "number" && wf._dpr > 0) ? wf._dpr : 1;
+                        var pL = window.HUD_SCOPE_PLOT.pL;
+                        var pR = window.HUD_SCOPE_PLOT.pR;
+                        var pW = pR - pL;
+                        function countBoxLit(x0, x1) {
+                            var bx0 = Math.max(0, Math.min(wf.width, Math.floor(x0)));
+                            var bx1 = Math.max(bx0, Math.min(wf.width, Math.ceil(x1)));
+                            if (bx1 <= bx0) return 0;
+                            var d = wctx.getImageData(bx0, 0, bx1 - bx0, wf.height).data;
+                            var n = 0;
+                            for (var p = 0; p < d.length; p += 4) {
+                                if (d[p] > 10 || d[p + 1] > 10 || d[p + 2] > 10) n++;
+                            }
+                            return n;
+                        }
+                        var bands = [
+                            { name: "A", mhz: 1200, type: "LTE CELL" },
+                            { name: "B", mhz: 2437, type: "WIFI BSS" },
+                            { name: "C", mhz: 5500, type: "WIFI BSS" }
+                        ];
+                        var colLit = {};
+                        for (var i = 0; i < bands.length; i++) {
+                            var bn = window.hudMapBin(bands[i].mhz, bands[i].type);
+                            var cx = (pL + (bn / (window.HUD_BINS - 1)) * pW) * dpr;
+                            colLit[bands[i].name] = countBoxLit(cx - 2 * dpr, cx + 2 * dpr);
+                        }
+                        return {
+                            afterW: window.HUD_SCOPE_PLOT.W,
+                            afterPL: wf._pL,
+                            afterPR: wf._pR,
+                            afterTs: window.HUD_WF_TS,
+                            leftGutterLit: countBoxLit(0, Math.round(pL * dpr)),
+                            rightMarginLit: countBoxLit(Math.round(pR * dpr), wf.width),
+                            colLit: colLit
+                        };
+                    } finally {
+                        Date.now = window.__wfOrigDateNow;
+                        performance.now = window.__wfOrigPerfNow;
+                    }
+                }"""
+            )
+
+            self.assertEqual(errors, [], f"Unexpected browser errors: {errors}")
+            self.assertLess(after["afterW"], 440)
+            self.assertEqual(after["afterPL"], 44)
+            self.assertEqual(after["afterPR"], after["afterW"] - 8)
+            self.assertEqual(after["afterTs"], seed["beforeTs"])
+            self.assertEqual(after["leftGutterLit"], 0)
+            self.assertEqual(after["rightMarginLit"], 0)
+            for band in ("A", "B", "C"):
+                self.assertGreater(
+                    after["colLit"][band],
+                    0,
+                    f"Band {band} carrier column lost after 440px breakpoint resize: {after}",
+                )
         finally:
             ctx.close()
 
