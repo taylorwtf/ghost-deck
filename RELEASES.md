@@ -1,3 +1,6 @@
+## 2026.12.30.3 (2026-12-30 15:38 MST)
+- #1333 Refresh open contact drawer on /api/meta HTTP 304 
+
 ## 2026.12.30.2 (2026-12-30 14:59 MST)
 - #1337 Add shared safe file readers in lab runtime and harden mainline_probe I/O 
 - #1334 Enforce zero-mock Wi-Fi frequency gating and 2485 MHz band alignment 

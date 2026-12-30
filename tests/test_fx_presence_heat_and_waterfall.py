@@ -382,6 +382,258 @@ class TestFxWaterfallAndHeatUI(unittest.TestCase):
         self.assertIn("NOW", res_pop["hoverReadout"])
         self.assertEqual(res_pop["openedDrawers"], ["w:aa:bb:cc:dd:ee:04"])
         self.assertIn("HOVER ROW", res_pop["leaveReadout"])
+        self.assertIn("TAP", res_pop["leaveReadout"])
+        self.assertIn("ARROWS", res_pop["leaveReadout"])
+
+    def test_wf_readout_wrapping_and_canvas_aria_focus_markup(self):
+        html = _read_index_html()
+        readout_m = re.search(r'<div\b[^>]*\bid="wfReadout"[^>]*>', html)
+        self.assertIsNotNone(readout_m, "#wfReadout element not found")
+        readout_tag = readout_m.group(0)
+        self.assertIn("white-space:normal", readout_tag)
+        self.assertIn("word-wrap:break-word", readout_tag)
+        self.assertIn("overflow-wrap:break-word", readout_tag)
+        self.assertIn("line-height:1.35", readout_tag)
+        self.assertNotIn("white-space:nowrap", readout_tag)
+        self.assertNotIn("overflow:hidden", readout_tag)
+        self.assertNotIn("text-overflow:ellipsis", readout_tag)
+
+        wf_m = re.search(r'<canvas\b[^>]*\bid="wf"[^>]*>', html)
+        self.assertIsNotNone(wf_m, "#wf canvas element not found")
+        wf_tag = wf_m.group(0)
+        self.assertIn('tabindex="0"', wf_tag)
+        self.assertIn('role="application"', wf_tag)
+        aria_m = re.search(r'aria-label="([^"]+)"', wf_tag)
+        self.assertIsNotNone(aria_m, "#wf missing aria-label")
+        aria_label = aria_m.group(1).lower()
+        self.assertIn("arrow", aria_label)
+        self.assertIn("enter", aria_label)
+        self.assertIn("escape", aria_label)
+
+        # Verify #wf:focus is present in both WCAG 2.2 G195 focus rules (2px outline + inset -2px)
+        self.assertRegex(
+            html,
+            r"#hudScopeC:focus,#wf:focus\{outline:2px solid var\(--ui-border-active\)",
+        )
+        self.assertRegex(
+            html,
+            r"#hudScopeC:focus,#wf:focus\{outline-offset:-2px\}",
+        )
+
+    def test_wf_keyboard_navigation_and_guards(self):
+        script = _build_interactive_replay_prefix() + """
+        var sfxCalls = [];
+        sfx = function(kind){ sfxCalls.push(kind); };
+        M.wifi = [
+          { bssid: "aa:bb:cc:dd:ee:01", ssid: "CorpWiFi", mhz: 2412, rssi: -48, last: NOW_S - 10 },
+          { bssid: "aa:bb:cc:dd:ee:02", ssid: "GuestNet", mhz: 2462, rssi: -72, last: NOW_S - 15 },
+          { bssid: "aa:bb:cc:dd:ee:03", ssid: "Lab5G", mhz: 5180, rssi: -55, last: NOW_S - 20 }
+        ];
+        HISTS = {
+          "w:aa:bb:cc:dd:ee:02": [
+            [NOW_S - 10, -72],
+            [NOW_S - 125, -61]
+          ]
+        };
+        drawFx2();
+        var wf = $("wf");
+        function fireKey(key, extra) {
+          var prevented = false, stopped = false;
+          var ev = {
+            key: key,
+            keyCode: 0,
+            altKey: false,
+            ctrlKey: false,
+            metaKey: false,
+            preventDefault: function(){ prevented = true; },
+            stopPropagation: function(){ stopped = true; }
+          };
+          if (extra) {
+            for (var p in extra) {
+              if (Object.prototype.hasOwnProperty.call(extra, p)) ev[p] = extra[p];
+            }
+          }
+          wf.dispatch("keydown", ev);
+          return {
+            prevented: prevented,
+            stopped: stopped,
+            hover: _WF_HOVER ? { idx: _WF_HOVER.idx, mn: _WF_HOVER.mn } : null,
+            readout: $("wfReadout").textContent
+          };
+        }
+
+        // ArrowDown selects row 0 at NOW (mn=0), then row 1
+        var d0 = fireKey("ArrowDown");
+        var d1 = fireKey("ArrowDown");
+        // ArrowLeft steps mn toward -60m (0 -> 1 -> 2), matching -2m history bucket (-61 dBm)
+        var l1 = fireKey("ArrowLeft");
+        var l2 = fireKey("ArrowLeft");
+        // ArrowRight steps back toward NOW (2 -> 1 -> 0) and clamps at 0
+        var r1 = fireKey("ArrowRight");
+        var r0 = fireKey("ArrowRight");
+        var rClamp = fireKey("ArrowRight");
+        // Modifier keys must be ignored
+        var modIgnored = fireKey("ArrowDown", { ctrlKey: true });
+        var altIgnored = fireKey("Enter", { altKey: true });
+        // Enter opens drawer for selected row 1
+        var enterRes = fireKey("Enter");
+        // ArrowUp moves back to row 0, then Space opens drawer for row 0
+        var u0 = fireKey("ArrowUp");
+        var spaceRes = fireKey(" ");
+        // ArrowUp from row 0 wraps to last row (2)
+        var uWrap = fireKey("ArrowUp");
+        // Escape clears selection and stops propagation
+        var escRes = fireKey("Escape");
+        // Select again and blur -> clears selection
+        var dAgain = fireKey("ArrowDown");
+        wf.dispatch("blur", {});
+        var blurHover = _WF_HOVER;
+        var blurReadout = $("wfReadout").textContent;
+        // Out-of-range _WF_HOVER.idx when live rows shrink between draws
+        _WF_HOVER = { idx: 99, mn: 0 };
+        var staleEnter = fireKey("Enter");
+        // Empty standby state guard
+        M.wifi = [];
+        drawFx2();
+        var emptyDown = fireKey("ArrowDown");
+        var emptyLeft = fireKey("ArrowLeft");
+        var emptyEnter = fireKey("Enter");
+
+        console.log(JSON.stringify({
+          d0: d0, d1: d1, l1: l1, l2: l2, r1: r1, r0: r0, rClamp: rClamp,
+          modIgnored: modIgnored, altIgnored: altIgnored,
+          enterRes: enterRes, u0: u0, spaceRes: spaceRes, uWrap: uWrap,
+          escRes: escRes, dAgain: dAgain,
+          blurHover: blurHover, blurReadout: blurReadout,
+          staleEnter: staleEnter,
+          emptyDown: emptyDown, emptyLeft: emptyLeft, emptyEnter: emptyEnter,
+          openedDrawers: openedDrawers, sfxCalls: sfxCalls
+        }));
+        """
+        res = _run_node(script)
+        self.assertEqual(res["d0"]["hover"], {"idx": 0, "mn": 0})
+        self.assertTrue(res["d0"]["prevented"])
+        self.assertIn("2412 MHz", res["d0"]["readout"])
+        self.assertIn("CorpWiFi", res["d0"]["readout"])
+        self.assertIn("NOW", res["d0"]["readout"])
+
+        self.assertEqual(res["d1"]["hover"], {"idx": 1, "mn": 0})
+        self.assertEqual(res["l1"]["hover"], {"idx": 1, "mn": 1})
+        self.assertEqual(res["l2"]["hover"], {"idx": 1, "mn": 2})
+        self.assertIn("-2m", res["l2"]["readout"])
+        self.assertIn("-61 dBm", res["l2"]["readout"])
+
+        self.assertEqual(res["r1"]["hover"], {"idx": 1, "mn": 1})
+        self.assertEqual(res["r0"]["hover"], {"idx": 1, "mn": 0})
+        self.assertEqual(res["rClamp"]["hover"], {"idx": 1, "mn": 0})
+
+        self.assertFalse(res["modIgnored"]["prevented"])
+        self.assertEqual(res["modIgnored"]["hover"], {"idx": 1, "mn": 0})
+        self.assertFalse(res["altIgnored"]["prevented"])
+
+        self.assertTrue(res["enterRes"]["prevented"])
+        self.assertEqual(res["u0"]["hover"], {"idx": 0, "mn": 0})
+        self.assertTrue(res["spaceRes"]["prevented"])
+        self.assertEqual(res["uWrap"]["hover"], {"idx": 2, "mn": 0})
+
+        self.assertTrue(res["escRes"]["prevented"])
+        self.assertTrue(res["escRes"]["stopped"])
+        self.assertIsNone(res["escRes"]["hover"])
+        self.assertIn("HOVER ROW", res["escRes"]["readout"])
+
+        self.assertEqual(res["dAgain"]["hover"], {"idx": 0, "mn": 0})
+        self.assertIsNone(res["blurHover"])
+        self.assertIn("HOVER ROW", res["blurReadout"])
+
+        self.assertIsNone(res["staleEnter"]["hover"])
+        self.assertIsNone(res["emptyDown"]["hover"])
+        self.assertIsNone(res["emptyLeft"]["hover"])
+        self.assertIsNone(res["emptyEnter"]["hover"])
+        self.assertEqual(res["openedDrawers"], ["w:aa:bb:cc:dd:ee:02", "w:aa:bb:cc:dd:ee:01"])
+        self.assertEqual(res["sfxCalls"], ["detent", "detent"])
+
+    def test_wf_touch_first_tap_inspects_second_tap_opens_and_drag_ignored(self):
+        script = _build_interactive_replay_prefix() + """
+        var sfxCalls = [];
+        sfx = function(kind){ sfxCalls.push(kind); };
+        M.wifi = [
+          { bssid: "aa:bb:cc:dd:ee:01", ssid: "CorpWiFi", mhz: 2412, rssi: -48, last: NOW_S - 10 },
+          { bssid: "aa:bb:cc:dd:ee:02", ssid: "GuestNet", mhz: 2462, rssi: -75, last: NOW_S - 15 }
+        ];
+        drawFx2();
+        var wf = $("wf");
+
+        function tap(x0, y0, x1, y1) {
+          var startPrevented = false;
+          wf.dispatch("touchstart", {
+            touches: [{ clientX: x0, clientY: y0 }],
+            preventDefault: function(){ startPrevented = true; }
+          });
+          wf.dispatch("touchend", {
+            changedTouches: [{ clientX: x1, clientY: y1 }]
+          });
+          return {
+            startPrevented: startPrevented,
+            hover: _WF_HOVER ? { idx: _WF_HOVER.idx, mn: _WF_HOVER.mn } : null,
+            readout: $("wfReadout").textContent,
+            drawers: openedDrawers.slice()
+          };
+        }
+
+        // First tap on row 0 at right edge (NOW, mn=0) -> inspects without opening drawer
+        var firstTap = tap(1650, 18 + 9, 1652, 18 + 11);
+        // Trailing synthetic mousemove (e.g. landing in header after readout wraps), mouseleave, and click within 500ms must be suppressed
+        wf.dispatch("mousemove", { clientX: 1652, clientY: 5 });
+        wf.dispatch("mouseleave", {});
+        var hoverAfterSyntheticMove = _WF_HOVER ? { idx: _WF_HOVER.idx, mn: _WF_HOVER.mn } : null;
+        wf.dispatch("click", { clientX: 1652, clientY: 18 + 11 });
+        var drawersAfterSyntheticClick = openedDrawers.slice();
+
+        // Drag >= 10px (vertical scroll) must be ignored
+        var dragRes = tap(1650, 18 + 18 + 9, 1650, 18 + 18 + 21);
+
+        // Tap on row 1 (different row) -> switches inspection without opening drawer
+        var switchRowTap = tap(1650, 18 + 18 + 9, 1650, 18 + 18 + 9);
+
+        // Second tap on same selected row 1 -> opens drawer once; trailing click suppressed
+        var secondTap = tap(1640, 18 + 18 + 9, 1640, 18 + 18 + 9);
+        wf.dispatch("click", { clientX: 1640, clientY: 18 + 18 + 9 });
+        var drawersAfterSecondClick = openedDrawers.slice();
+
+        console.log(JSON.stringify({
+          firstTap: firstTap,
+          hoverAfterSyntheticMove: hoverAfterSyntheticMove,
+          drawersAfterSyntheticClick: drawersAfterSyntheticClick,
+          dragRes: dragRes,
+          switchRowTap: switchRowTap,
+          secondTap: secondTap,
+          drawersAfterSecondClick: drawersAfterSecondClick,
+          sfxCalls: sfxCalls
+        }));
+        """
+        res = _run_node(script)
+        self.assertFalse(res["firstTap"]["startPrevented"])
+        self.assertEqual(res["firstTap"]["hover"], {"idx": 0, "mn": 0})
+        self.assertEqual(res["hoverAfterSyntheticMove"], {"idx": 0, "mn": 0})
+        self.assertIn("2412 MHz", res["firstTap"]["readout"])
+        self.assertIn("CorpWiFi", res["firstTap"]["readout"])
+        self.assertIn("-48 dBm", res["firstTap"]["readout"])
+        self.assertEqual(res["firstTap"]["drawers"], [])
+        self.assertEqual(res["drawersAfterSyntheticClick"], [])
+
+        # Vertical drag >= 10px preserved previous hover and did not open drawer
+        self.assertEqual(res["dragRes"]["hover"], {"idx": 0, "mn": 0})
+        self.assertEqual(res["dragRes"]["drawers"], [])
+
+        # Tapping row 1 switched selection without opening drawer
+        self.assertEqual(res["switchRowTap"]["hover"], {"idx": 1, "mn": 0})
+        self.assertIn("GuestNet", res["switchRowTap"]["readout"])
+        self.assertEqual(res["switchRowTap"]["drawers"], [])
+
+        # Second tap on row 1 opened drawer once and suppressed trailing synthetic click
+        self.assertEqual(res["secondTap"]["drawers"], ["w:aa:bb:cc:dd:ee:02"])
+        self.assertEqual(res["drawersAfterSecondClick"], ["w:aa:bb:cc:dd:ee:02"])
+        self.assertEqual(res["sfxCalls"], ["detent"])
 
     def test_wf_hover_sweep_isolates_heat_sync_and_legends_with_offscreen_cache(self):
         script = _build_interactive_replay_prefix() + """
@@ -545,7 +797,7 @@ class TestFxWaterfallAndHeatUI(unittest.TestCase):
         var viewAfterDrag = VIEW;
         var drawersAfterDrag = openedDrawers.slice();
 
-        // Short tap on row 1 (5180 Lab5G) -> opens drawer once (even with trailing synthetic click)
+        // First tap on row 1 (5180 Lab5G) -> inspects row 1 without opening drawer
         var tapY = 18 + 18 + 9;
         var tapStart = { target: wf, touches: [{ clientX: 500, clientY: tapY }] };
         wf.dispatch("touchstart", tapStart);
@@ -555,6 +807,15 @@ class TestFxWaterfallAndHeatUI(unittest.TestCase):
           changedTouches: [{ clientX: 502, clientY: tapY + 1 }],
           preventDefault: function(){ prevented++; }
         };
+        wf.dispatch("touchend", tapEnd);
+        dispatchDoc("touchend", tapEnd);
+        wf.dispatch("click", { clientX: 502, clientY: tapY + 1 });
+        var drawersAfterFirstTap = openedDrawers.slice();
+        var readoutAfterFirstTap = $("wfReadout").textContent;
+
+        // Second tap on same selected row 1 -> opens drawer once (even with trailing synthetic click)
+        wf.dispatch("touchstart", tapStart);
+        dispatchDoc("touchstart", tapStart);
         wf.dispatch("touchend", tapEnd);
         dispatchDoc("touchend", tapEnd);
         wf.dispatch("click", { clientX: 502, clientY: tapY + 1 });
@@ -571,6 +832,8 @@ class TestFxWaterfallAndHeatUI(unittest.TestCase):
           dragReadout: dragReadout,
           viewAfterDrag: viewAfterDrag,
           drawersAfterDrag: drawersAfterDrag,
+          drawersAfterFirstTap: drawersAfterFirstTap,
+          readoutAfterFirstTap: readoutAfterFirstTap,
           drawersAfterTap: drawersAfterTap,
           viewAfterTap: viewAfterTap,
           readoutAfterCancel: readoutAfterCancel
@@ -583,6 +846,8 @@ class TestFxWaterfallAndHeatUI(unittest.TestCase):
         self.assertIn("CorpWiFi", res["dragReadout"])
         self.assertEqual(res["viewAfterDrag"], "fx")
         self.assertEqual(res["drawersAfterDrag"], [])
+        self.assertEqual(res["drawersAfterFirstTap"], [])
+        self.assertIn("Lab5G", res["readoutAfterFirstTap"])
         self.assertEqual(res["drawersAfterTap"], ["w:aa:bb:cc:dd:ee:04"])
         self.assertEqual(res["viewAfterTap"], "fx")
         self.assertIn("HOVER ROW", res["readoutAfterCancel"])
