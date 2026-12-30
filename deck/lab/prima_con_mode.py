@@ -18,8 +18,10 @@ Guardrails:
 from __future__ import annotations
 
 import dataclasses
+import errno
 import os
 import re
+import stat
 import subprocess
 import sys
 import time
@@ -125,52 +127,96 @@ def default_command_runner(cmd: Sequence[str], timeout_s: float = 10.0) -> Comma
 
 
 def read_text_no_symlink(path: PathLike) -> Tuple[Optional[str], Optional[str]]:
-    """Read UTF-8 text from ``path`` without following symlinks."""
+    """Read UTF-8 text from an existing regular file without following symlinks or blocking."""
     p_str = os.fspath(path)
-    if os.path.islink(p_str):
-        return None, f"UNSAFE_SYMLINK:{p_str}"
-    if not os.path.exists(p_str):
+    try:
+        pre_st = os.lstat(p_str)
+    except FileNotFoundError:
         return None, f"MISSING_FILE:{p_str}"
+    except OSError as exc:
+        return None, f"OPEN_ERROR:{exc.errno}:{p_str}"
+    if stat.S_ISLNK(pre_st.st_mode):
+        return None, f"UNSAFE_SYMLINK:{p_str}"
+    if not stat.S_ISREG(pre_st.st_mode):
+        return None, f"NOT_REGULAR_FILE:{p_str}"
 
     flags = os.O_RDONLY
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
+    if hasattr(os, "O_NONBLOCK"):
+        flags |= os.O_NONBLOCK
 
     try:
         fd = os.open(p_str, flags)
     except OSError as exc:
+        if exc.errno in (errno.EISDIR, errno.ENXIO):
+            return None, f"NOT_REGULAR_FILE:{p_str}"
         return None, f"OPEN_ERROR:{exc.errno}:{p_str}"
 
+    fd_owned = True
     try:
-        with os.fdopen(fd, "rb") as fh:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None, f"NOT_REGULAR_FILE:{p_str}"
+        fh = os.fdopen(fd, "rb")
+        fd_owned = False
+        with fh:
             return fh.read().decode("utf-8", errors="replace"), None
     except OSError as exc:
         return None, f"READ_ERROR:{exc.errno}:{p_str}"
+    finally:
+        if fd_owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
 
 def write_text_no_symlink(path: PathLike, content: str) -> Optional[str]:
-    """Write ASCII text to an existing file without following symlinks."""
+    """Write ASCII text to an existing regular file without following symlinks or blocking."""
     p_str = os.fspath(path)
-    if os.path.islink(p_str):
-        return f"UNSAFE_SYMLINK:{p_str}"
-    if not os.path.exists(p_str):
+    try:
+        pre_st = os.lstat(p_str)
+    except FileNotFoundError:
         return f"MISSING_FILE:{p_str}"
+    except OSError as exc:
+        return f"OPEN_ERROR:{exc.errno}:{p_str}"
+    if stat.S_ISLNK(pre_st.st_mode):
+        return f"UNSAFE_SYMLINK:{p_str}"
+    if not stat.S_ISREG(pre_st.st_mode):
+        return f"NOT_REGULAR_FILE:{p_str}"
 
     flags = os.O_WRONLY | os.O_TRUNC
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
+    if hasattr(os, "O_NONBLOCK"):
+        flags |= os.O_NONBLOCK
 
     try:
         fd = os.open(p_str, flags)
     except OSError as exc:
+        if exc.errno in (errno.EISDIR, errno.ENXIO):
+            return f"NOT_REGULAR_FILE:{p_str}"
         return f"OPEN_ERROR:{exc.errno}:{p_str}"
 
+    fd_owned = True
     try:
-        with os.fdopen(fd, "wb") as fh:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return f"NOT_REGULAR_FILE:{p_str}"
+        fh = os.fdopen(fd, "wb")
+        fd_owned = False
+        with fh:
             fh.write(content.encode("ascii"))
             fh.flush()
     except OSError as exc:
         return f"WRITE_ERROR:{exc.errno}:{p_str}"
+    finally:
+        if fd_owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
     return None
 
 
