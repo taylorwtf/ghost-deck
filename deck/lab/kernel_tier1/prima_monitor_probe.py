@@ -84,6 +84,12 @@ try:
         RotatingJsonlWriter,
         lab_runtime_path,
     )
+    from deck.lab.validation import (
+        argparse_positive_float,
+        require_bounded_float,
+        require_int,
+        require_positive_float,
+    )
 except ImportError:  # pragma: no cover - direct execution fallback
     _repo_root = str(Path(__file__).resolve().parents[3])
     if _repo_root not in sys.path:
@@ -126,6 +132,12 @@ except ImportError:  # pragma: no cover - direct execution fallback
         LabInstanceLock,
         RotatingJsonlWriter,
         lab_runtime_path,
+    )
+    from deck.lab.validation import (
+        argparse_positive_float,
+        require_bounded_float,
+        require_int,
+        require_positive_float,
     )
 
 PROBE_NAME = "prima_monitor_probe"
@@ -246,6 +258,7 @@ def _capture_with_tcpdump(
     settle_timeout_s: float = DEFAULT_MONITOR_SETTLE_TIMEOUT_S,
     settle_poll_s: float = DEFAULT_MONITOR_SETTLE_POLL_S,
 ) -> Tuple[Optional[int], Optional[str]]:
+    validated_max_frames = require_int(max_frames, "max_frames", min_value=1, clamp=False)
     iface_type_path = Path(sys_net_root) / interface / "type"
     settle_err = _wait_for_radiotap_iface(
         iface_type_path,
@@ -263,7 +276,7 @@ def _capture_with_tcpdump(
         "-y",
         "IEEE802_11_RADIO",
         "-c",
-        str(max(1, int(max_frames))),
+        str(validated_max_frames),
         "-nn",
         "-e",
         "-l",
@@ -400,6 +413,7 @@ def _capture_with_af_packet(
     settle_timeout_s: float = DEFAULT_MONITOR_SETTLE_TIMEOUT_S,
     settle_poll_s: float = DEFAULT_MONITOR_SETTLE_POLL_S,
 ) -> Tuple[Optional[int], Optional[str]]:
+    validated_max_frames = require_int(max_frames, "max_frames", min_value=1, clamp=False)
     if not hasattr(socket, "AF_PACKET"):
         return None, "AF_PACKET_UNSUPPORTED"
 
@@ -419,7 +433,7 @@ def _capture_with_af_packet(
         sock.setblocking(False)
         deadline = time.monotonic() + duration_s
         observed = 0
-        while observed < max_frames:
+        while observed < validated_max_frames:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
@@ -455,7 +469,14 @@ def _capture_with_af_packet(
 
 
 def _clamp_duration(duration_s: float) -> float:
-    return max(MIN_DURATION_S, min(MAX_DURATION_S, float(duration_s)))
+    valid_duration = require_positive_float(duration_s, "duration_s")
+    return require_bounded_float(
+        valid_duration,
+        "duration_s",
+        min_value=MIN_DURATION_S,
+        max_value=MAX_DURATION_S,
+        clamp=True,
+    )
 
 
 def _base_report(
@@ -527,6 +548,7 @@ def run_probe(
     timestamp = _utc_now_iso()
     source_env = os.environ if env is None else env
     bounded_duration = _clamp_duration(duration_s)
+    validated_max_frames = require_int(max_frames, "max_frames", min_value=1, clamp=False)
 
     if not is_opt_in_enabled(source_env):
         return _base_report(
@@ -737,12 +759,14 @@ def run_probe(
                             failures.append(f"IFACE_UP_MONITOR_FAILED:{up_err}")
                         else:
                             if capture_fn is not None:
-                                frames, cap_err = capture_fn(interface, bounded_duration, max_frames)
+                                frames, cap_err = capture_fn(
+                                    interface, bounded_duration, validated_max_frames
+                                )
                             elif capture_tools["tcpdump_available"] and capture_tools["tcpdump_path"]:
                                 frames, cap_err = _capture_with_tcpdump(
                                     interface,
                                     bounded_duration,
-                                    max_frames,
+                                    validated_max_frames,
                                     tcpdump_path=capture_tools["tcpdump_path"],
                                     command_runner=command_runner,
                                     sys_net_root=sys_net_root,
@@ -753,7 +777,7 @@ def run_probe(
                                 frames, cap_err = _capture_with_af_packet(
                                     interface,
                                     bounded_duration,
-                                    max_frames,
+                                    validated_max_frames,
                                     sys_net_root=sys_net_root,
                                     settle_timeout_s=settle_timeout_s,
                                     settle_poll_s=settle_poll_s,
@@ -848,6 +872,14 @@ def run_probe(
         lock.release()
 
 
+def _argparse_positive_int(raw: str) -> int:
+    """argparse ``type=`` converter accepting only integers >= 1."""
+    try:
+        return require_int(raw, "max_frames", min_value=1, clamp=False)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
@@ -862,7 +894,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--duration-s",
-        type=float,
+        type=argparse_positive_float,
         default=DEFAULT_DURATION_S,
         help=(
             f"Bounded capture duration in seconds (default: {DEFAULT_DURATION_S}, "
@@ -871,7 +903,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--max-frames",
-        type=int,
+        type=_argparse_positive_int,
         default=DEFAULT_MAX_FRAMES,
         help=f"Maximum frames to capture before stopping early (default: {DEFAULT_MAX_FRAMES}).",
     )

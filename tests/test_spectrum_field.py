@@ -1109,6 +1109,59 @@ class TestIndexHtmlSpectrumField(unittest.TestCase):
                 f"Found non-ES5 construct ({label}) in edited Spectrum Field / tmpb blocks",
             )
 
+    def test_load_field_etag_and_304_caching_static_and_es5(self):
+        import subprocess
+
+        self.assertIn("var F=null,FETAG=null,", self.field_js)
+        lf_start = self.field_js.index("function loadField(){")
+        lf_end = self.field_js.index('setInterval(function(){if(!document.hidden&&VIEW==="field")loadField();},60000);', lf_start)
+        lf_body = self.field_js[lf_start:lf_end]
+
+        self.assertIn('var opts=(FETAG&&F)?{headers:{"If-None-Match":FETAG}}:undefined;', lf_body)
+        self.assertIn('fetch("/api/field",opts)', lf_body)
+        self.assertIn('r.headers&&typeof r.headers.get==="function"', lf_body)
+        self.assertIn("r.status===304", lf_body)
+        self.assertLess(
+            lf_body.index("r.status===304"),
+            lf_body.index("r.json()"),
+            "HTTP 304 must short-circuit before r.json()",
+        )
+        self.assertIn("FETAG=res.etag||null;", lf_body)
+        self.assertLess(
+            lf_body.index("FETAG=res.etag||null;"),
+            lf_body.index("if(!syncFieldSize())buildField();"),
+            "FETAG must be updated before running syncFieldSize()/buildField()",
+        )
+
+        # Chrome 56 strict ES5 check (regex + acorn --ecma5 when installed)
+        for pattern, label in [
+            (r"\blet\s+", "let"),
+            (r"\bconst\s+", "const"),
+            (r"=>", "arrow function"),
+            (r"`", "template literal"),
+            (r"\?\.", "optional chaining"),
+            (r"\?\?", "nullish coalescing"),
+            (r"\basync\b", "async"),
+            (r"\bawait\b", "await"),
+        ]:
+            self.assertIsNone(
+                re.search(pattern, lf_body),
+                f"Found non-ES5 construct ({label}) in loadField()",
+            )
+        acorn_bin = shutil.which("acorn")
+        if acorn_bin:
+            proc = subprocess.run(
+                [acorn_bin, "--ecma5", "--silent"],
+                input=lf_body,
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(
+                proc.returncode,
+                0,
+                f"acorn --ecma5 failed on loadField(): {proc.stderr}",
+            )
+
 
 @unittest.skipUnless(HAS_PLAYWRIGHT, "playwright is not installed")
 class TestSpectrumFieldBrowser(unittest.TestCase):
@@ -4524,6 +4577,204 @@ class TestSpectrumFieldBrowser(unittest.TestCase):
             # Cyan Time Machine cursor line (rgba(45,204,211,0.9)) must be painted after resize
             self.assertGreater(resize_check["maxG"], 150, f"TM cursor lost after resize: {resize_check}")
             self.assertGreater(resize_check["maxB"], 150, f"TM cursor lost after resize: {resize_check}")
+
+            self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
+        finally:
+            page.close()
+
+    def test_load_field_etag_304_caching_auth_merge_and_edge_cases(self):
+        field_payload = _make_mock_field()
+        prov_payload = _make_mock_field_prov()
+        page = self.browser.new_page(viewport={"width": 1920, "height": 1200})
+        errors = []
+        page.on("pageerror", lambda err: errors.append(str(err)))
+
+        req_log = []
+        resp_plan = [
+            # 1. Initial 200 with ETag
+            {"status": 200, "etag": '"field-v1"', "body": json.dumps(field_payload)},
+            # 2. Unchanged poll -> 304 Not Modified with same ETag
+            {"status": 304, "etag": '"field-v1"', "body": ""},
+            # 3. Transient 503 error -> keeps FETAG and F
+            {"status": 503, "etag": None, "body": json.dumps({"error": "field database temporarily unavailable"})},
+            # 4. Recovery via 304 with rotated ETag -> clears error banner, skips buildField
+            {"status": 304, "etag": '"field-v1b"', "body": ""},
+            # 5. Updated snapshot 200 with new ETag -> rebuilds field
+            {"status": 200, "etag": '"field-v2"', "body": json.dumps(field_payload)},
+            # 6. 200 without ETag -> clears FETAG to null
+            {"status": 200, "etag": None, "body": json.dumps(field_payload)},
+            # 7. Unexpected 304 when F is null -> clears FETAG, sets error, schedules retry
+            {"status": 304, "etag": '"stale-etag"', "body": ""},
+            # 8. Recovery 200 after unexpected 304 -> omits If-None-Match
+            {"status": 200, "etag": '"field-v3"', "body": json.dumps(field_payload)},
+        ]
+
+        def _route_api(route):
+            url = route.request.url
+            if "/api/field_prov" in url:
+                route.fulfill(
+                    status=200,
+                    content_type="application/json",
+                    body=json.dumps(prov_payload),
+                )
+            elif "/api/field" in url:
+                headers = dict(route.request.headers)
+                req_log.append(
+                    {
+                        "if_none_match": headers.get("if-none-match"),
+                        "authorization": headers.get("authorization"),
+                    }
+                )
+                step = resp_plan.pop(0) if resp_plan else {
+                    "status": 200,
+                    "etag": '"field-fallback"',
+                    "body": json.dumps(field_payload),
+                }
+                resp_headers = {"Cache-Control": "no-cache"}
+                if step["etag"] is not None:
+                    resp_headers["ETag"] = step["etag"]
+                route.fulfill(
+                    status=step["status"],
+                    content_type="application/json",
+                    headers=resp_headers,
+                    body=step["body"],
+                )
+            else:
+                route.fulfill(status=200, content_type="application/json", body="{}")
+
+        page.route("**/api/**", _route_api)
+        try:
+            page.goto(
+                f"http://127.0.0.1:{self.port}/index.html", wait_until="domcontentloaded"
+            )
+            page.evaluate(
+                """() => {
+                    var b = document.getElementById('bootz');
+                    if (b) b.style.display = 'none';
+                    try { sessionStorage.setItem('deck_token', 'test-bearer-tok'); } catch (e) {}
+                    window._buildCount = 0;
+                    var origBuild = buildField;
+                    buildField = function() {
+                        window._buildCount++;
+                        return origBuild.apply(this, arguments);
+                    };
+                    window._jsonCalls = 0;
+                    var origJson = Response.prototype.json;
+                    Response.prototype.json = function() {
+                        window._jsonCalls++;
+                        return origJson.apply(this, arguments);
+                    };
+                }"""
+            )
+
+            # Step 1: Initial 200 stores ETag and runs buildField()
+            page.evaluate("setView('field');")
+            page.wait_for_function(
+                "typeof F !== 'undefined' && F !== null && !FLOAD_INFLIGHT && FNEXT > 0"
+            )
+            page.wait_for_timeout(150)
+            s1 = page.evaluate(
+                "({fetag: FETAG, buildCount: window._buildCount, jsonCalls: window._jsonCalls, fstat: document.getElementById('fstat').textContent, fnext: FNEXT, fretryN: FRETRY_N})"
+            )
+            self.assertEqual(s1["fetag"], '"field-v1"')
+            self.assertGreaterEqual(s1["buildCount"], 1)
+            self.assertIn("EMITTERS", s1["fstat"])
+            self.assertEqual(s1["fretryN"], 0)
+            self.assertIsNone(req_log[0]["if_none_match"])
+            self.assertEqual(req_log[0]["authorization"], "Bearer test-bearer-tok")
+            b1 = s1["buildCount"]
+            j1 = s1["jsonCalls"]
+
+            # Step 2: Subsequent poll sends If-None-Match merged with Authorization;
+            # 304 skips buildField() and r.json(), refreshes FNEXT, keeps F & #fstat intact
+            page.evaluate("FNEXT = 0; loadField();")
+            page.wait_for_function("!FLOAD_INFLIGHT && FNEXT > 0")
+            s2 = page.evaluate(
+                "({fetag: FETAG, buildCount: window._buildCount, jsonCalls: window._jsonCalls, fstat: document.getElementById('fstat').textContent, fretryN: FRETRY_N, fretryT: FRETRY_T})"
+            )
+            self.assertEqual(len(req_log), 2)
+            self.assertEqual(req_log[1]["if_none_match"], '"field-v1"')
+            self.assertEqual(req_log[1]["authorization"], "Bearer test-bearer-tok")
+            self.assertEqual(s2["fetag"], '"field-v1"')
+            self.assertEqual(s2["buildCount"], b1, "304 cache hit must not call buildField()")
+            self.assertEqual(s2["jsonCalls"], j1, "304 cache hit must not call r.json()")
+            self.assertIn("EMITTERS", s2["fstat"])
+            self.assertEqual(s2["fretryN"], 0)
+            self.assertEqual(s2["fretryT"], 0)
+
+            # Step 3: Transient 503 preserves FETAG & F while setting error banner
+            page.evaluate("FNEXT = 0; loadField();")
+            page.wait_for_function(
+                "!FLOAD_INFLIGHT && document.getElementById('fstat').textContent.indexOf('FIELD ERR:') === 0"
+            )
+            s3 = page.evaluate(
+                "({fetag: FETAG, hasF: F !== null, buildCount: window._buildCount, jsonCalls: window._jsonCalls, fnext: FNEXT, fretryN: FRETRY_N, fstat: document.getElementById('fstat').textContent})"
+            )
+            self.assertEqual(s3["fetag"], '"field-v1"')
+            self.assertTrue(s3["hasF"])
+            self.assertEqual(s3["buildCount"], b1)
+            self.assertEqual(s3["fnext"], 0)
+            self.assertGreater(s3["fretryN"], 0)
+            self.assertIn("FIELD ERR:", s3["fstat"])
+            j3 = s3["jsonCalls"]
+
+            # Step 4: Later 304 recovers cleanly, updates rotated ETag, clears error banner, skips buildField & r.json
+            page.evaluate("loadField();")
+            page.wait_for_function("!FLOAD_INFLIGHT && FNEXT > 0")
+            s4 = page.evaluate(
+                "({fetag: FETAG, buildCount: window._buildCount, jsonCalls: window._jsonCalls, fstat: document.getElementById('fstat').textContent, fretryN: FRETRY_N, fretryT: FRETRY_T})"
+            )
+            self.assertEqual(req_log[3]["if_none_match"], '"field-v1"')
+            self.assertEqual(s4["fetag"], '"field-v1b"')
+            self.assertEqual(s4["buildCount"], b1, "304 recovery must not call buildField()")
+            self.assertEqual(s4["jsonCalls"], j3, "304 recovery must not call r.json()")
+            self.assertIn("EMITTERS", s4["fstat"])
+            self.assertNotIn("FIELD ERR:", s4["fstat"])
+            self.assertEqual(s4["fretryN"], 0)
+            self.assertEqual(s4["fretryT"], 0)
+
+            # Step 5: Updated 200 with new ETag stores new ETag and runs buildField()
+            page.evaluate("FNEXT = 0; loadField();")
+            page.wait_for_function("!FLOAD_INFLIGHT && FNEXT > 0")
+            s5 = page.evaluate("({fetag: FETAG, buildCount: window._buildCount})")
+            self.assertEqual(req_log[4]["if_none_match"], '"field-v1b"')
+            self.assertEqual(s5["fetag"], '"field-v2"')
+            self.assertEqual(s5["buildCount"], b1 + 1)
+
+            # Step 6: 200 without ETag clears FETAG to null
+            page.evaluate("FNEXT = 0; loadField();")
+            page.wait_for_function("!FLOAD_INFLIGHT && FNEXT > 0")
+            s6 = page.evaluate("({fetag: FETAG, buildCount: window._buildCount})")
+            self.assertEqual(req_log[5]["if_none_match"], '"field-v2"')
+            self.assertIsNone(s6["fetag"])
+            self.assertEqual(s6["buildCount"], b1 + 2)
+
+            # Step 7: Unexpected 304 when F is null clears FETAG, resets FNEXT, sets error, schedules retry
+            page.evaluate("F = null; FETAG = '\"stale-etag\"'; FNEXT = 0; loadField();")
+            page.wait_for_function(
+                "!FLOAD_INFLIGHT && document.getElementById('fstat').textContent === 'FIELD ERR: HTTP 304'"
+            )
+            s7 = page.evaluate(
+                "({fetag: FETAG, fnext: FNEXT, fretryT: FRETRY_T, fretryN: FRETRY_N, buildCount: window._buildCount})"
+            )
+            self.assertIsNone(req_log[6]["if_none_match"], "Must not send If-None-Match when F is null")
+            self.assertIsNone(s7["fetag"])
+            self.assertEqual(s7["fnext"], 0)
+            self.assertNotEqual(s7["fretryT"], 0)
+            self.assertGreater(s7["fretryN"], 0)
+            self.assertEqual(s7["buildCount"], b1 + 2)
+
+            # Step 8: Subsequent poll fetches full 200 without If-None-Match and recovers
+            page.evaluate("loadField();")
+            page.wait_for_function("!FLOAD_INFLIGHT && F !== null && FNEXT > 0")
+            s8 = page.evaluate(
+                "({fetag: FETAG, buildCount: window._buildCount, fretryN: FRETRY_N, fstat: document.getElementById('fstat').textContent})"
+            )
+            self.assertIsNone(req_log[7]["if_none_match"])
+            self.assertEqual(s8["fetag"], '"field-v3"')
+            self.assertEqual(s8["buildCount"], b1 + 3)
+            self.assertEqual(s8["fretryN"], 0)
+            self.assertIn("EMITTERS", s8["fstat"])
 
             self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
         finally:
