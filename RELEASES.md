@@ -1,3 +1,8 @@
+## 2026.12.30.4 (2026-12-30 16:16 MST)
+- #1342 Wrap Band Waterfall readout and add touch and keyboard access 
+- #1341 Add dialog ARIA semantics and ES5 Tab focus trap to Apartment Map #sheet 
+- #1332 Merge branch 'main' into stitch/wrap-signal-lab-heading-metadata-jm1-5b43e22f-6087-4e14-bc
+
 ## 2026.12.30.3 (2026-12-30 15:38 MST)
 - #1333 Refresh open contact drawer on /api/meta HTTP 304 
 
