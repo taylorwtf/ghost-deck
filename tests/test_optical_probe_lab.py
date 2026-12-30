@@ -3414,6 +3414,198 @@ class TestStageBWitnessGuardsAndVerification(unittest.TestCase):
         json.dumps(corr_none_motion, allow_nan=False)
 
 
+class TestOpticalProbeIoSafety(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmpdir = Path(tempfile.mkdtemp(prefix="optical_probe_io_safety_"))
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def test_load_jsonl_stream_ignores_rotated_fifo_without_blocking(self) -> None:
+        if not hasattr(os, "mkfifo"):
+            self.skipTest("os.mkfifo not available on this platform")
+        base_path = self.tmpdir / "optical_samples.jsonl"
+        fifo_backup = self.tmpdir / "optical_samples.jsonl.1"
+        os.mkfifo(fifo_backup)
+        base_path.write_text('{"seq": 1, "status": "LIVE"}\n', encoding="utf-8")
+
+        t0 = time.monotonic()
+        records = verify.load_jsonl_stream(str(base_path))
+        elapsed = time.monotonic() - t0
+
+        self.assertLess(elapsed, 1.0, "load_jsonl_stream blocked on rotated FIFO")
+        self.assertEqual(records, [{"seq": 1, "status": "LIVE"}])
+
+    def test_load_jsonl_stream_refuses_symlinks_on_base_and_rotated_backups(self) -> None:
+        secret = self.tmpdir / "secret_target.jsonl"
+        secret.write_text('{"secret": true}\n', encoding="utf-8")
+
+        # 1. Symlinked base file only -> zero records
+        linked_base = self.tmpdir / "linked_base.jsonl"
+        os.symlink(secret, linked_base)
+        self.assertEqual(verify.load_jsonl_stream(str(linked_base)), [])
+
+        # 2. Regular base file + symlinked rotated backup -> only regular base records
+        regular_base = self.tmpdir / "regular_samples.jsonl"
+        regular_base.write_text('{"seq": 2}\n', encoding="utf-8")
+        linked_backup = self.tmpdir / "regular_samples.jsonl.1"
+        os.symlink(secret, linked_backup)
+        self.assertEqual(verify.load_jsonl_stream(str(regular_base)), [{"seq": 2}])
+
+    def test_load_jsonl_stream_enforces_default_10_mib_aggregate_cap(self) -> None:
+        cap = runtime.DEFAULT_MAX_JSONL_READ_BYTES
+        self.assertEqual(cap, 10 * 1024 * 1024)
+
+        # 1. Single oversized file (> 10 MiB) is refused completely
+        oversized_base = self.tmpdir / "oversized.jsonl"
+        line = '{"seq":1,"pad":"' + ("x" * 1000) + '"}\n'
+        repeat_over = (cap // len(line)) + 2
+        oversized_base.write_text(line * repeat_over, encoding="utf-8")
+        self.assertGreater(oversized_base.stat().st_size, cap)
+        self.assertEqual(verify.load_jsonl_stream(str(oversized_base)), [])
+
+        # 2. Multi-segment aggregate cap: .1 (~6 MiB) + base (~5 MiB) > 10 MiB
+        #    Oldest segment (.1) fits and is loaded; active file exceeds remaining budget and is refused.
+        multi_base = self.tmpdir / "multi.jsonl"
+        multi_backup = self.tmpdir / "multi.jsonl.1"
+        six_mib_count = (6 * 1024 * 1024) // len(line)
+        five_mib_count = (5 * 1024 * 1024) // len(line)
+        backup_line = '{"seg":"backup","pad":"' + ("a" * 1000) + '"}\n'
+        active_line = '{"seg":"active","pad":"' + ("b" * 1000) + '"}\n'
+        multi_backup.write_text(backup_line * six_mib_count, encoding="utf-8")
+        multi_base.write_text(active_line * five_mib_count, encoding="utf-8")
+        self.assertGreater(
+            multi_backup.stat().st_size + multi_base.stat().st_size, cap
+        )
+
+        loaded = verify.load_jsonl_stream(str(multi_base))
+        self.assertEqual(len(loaded), six_mib_count)
+        self.assertTrue(all(rec.get("seg") == "backup" for rec in loaded))
+
+    def test_verify_storage_and_lock_rejects_invalid_max_total_bytes(self) -> None:
+        samples_path = self.tmpdir / "optical_samples.jsonl"
+        witness_path = self.tmpdir / "optical_witness.jsonl"
+        lock_path = self.tmpdir / "optical_probe.lock"
+        samples_path.write_text('{"seq": 1}\n', encoding="utf-8")
+        witness_path.write_text('{"seq": 1}\n', encoding="utf-8")
+
+        bad_caps: tuple[object, ...] = (
+            0,
+            -1,
+            -1024,
+            False,
+            True,
+            1.5,
+            "1024",
+            None,
+            float("nan"),
+            float("inf"),
+        )
+        for bad_cap in bad_caps:
+            with self.subTest(max_total_bytes=bad_cap):
+                res = verify.verify_storage_and_lock(
+                    str(samples_path),
+                    str(witness_path),
+                    str(lock_path),
+                    max_total_bytes=bad_cap,  # type: ignore[arg-type]
+                )
+                self.assertFalse(res["passed"])
+                self.assertEqual(res["reason"], "invalid_max_total_bytes")
+                self.assertIsNone(res["max_total_bytes"])
+                json.dumps(res, allow_nan=False)
+
+    def test_verify_storage_and_lock_excludes_symlinks_from_total_bytes(self) -> None:
+        samples_path = self.tmpdir / "optical_samples.jsonl"
+        witness_path = self.tmpdir / "optical_witness.jsonl"
+        lock_path = self.tmpdir / "optical_probe.lock"
+
+        external_big = self.tmpdir / "external_big.jsonl"
+        external_big.write_bytes(b"x" * 8192)
+        os.symlink(external_big, samples_path)
+        os.symlink(external_big, self.tmpdir / "optical_witness.jsonl.1")
+        witness_path.write_bytes(b'{"ok":true}\n')
+
+        res = verify.verify_storage_and_lock(
+            str(samples_path),
+            str(witness_path),
+            str(lock_path),
+            max_total_bytes=1024,
+        )
+        self.assertTrue(res["passed"])
+        self.assertEqual(res["reason"], "ok")
+        self.assertEqual(res["total_jsonl_bytes"], len(b'{"ok":true}\n'))
+        self.assertEqual(res["max_total_bytes"], 1024)
+        json.dumps(res, allow_nan=False)
+
+    def test_watchdog_tailer_rejects_symlinks_fifos_and_oversized_files(self) -> None:
+        # 1. Missing file -> MISSING
+        missing_path = self.tmpdir / "missing_watchdog_state.json"
+        tailer_missing = correlator.WatchdogAlertTailer(str(missing_path))
+        self.assertEqual(tailer_missing.poll_new_alerts(), [])
+        self.assertEqual(tailer_missing.last_status, "MISSING")
+
+        # 2. Symlink to valid JSON target -> READ_ERROR
+        real_state = self.tmpdir / "real_watchdog_state.json"
+        valid_doc = {
+            "alerts": [
+                {
+                    "ts": "2026-12-20T20:00:36+0000",
+                    "sev": "HIGH",
+                    "rule": "EVIL_TWIN",
+                    "key": "aa:bb:cc:dd:ee:ff",
+                }
+            ]
+        }
+        real_state.write_text(json.dumps(valid_doc), encoding="utf-8")
+        symlink_state = self.tmpdir / "symlink_watchdog_state.json"
+        os.symlink(real_state, symlink_state)
+        tailer_symlink = correlator.WatchdogAlertTailer(str(symlink_state))
+        self.assertEqual(tailer_symlink.poll_new_alerts(), [])
+        self.assertEqual(tailer_symlink.last_status, "READ_ERROR")
+
+        # 3. Broken symlink -> READ_ERROR (not MISSING)
+        broken_symlink = self.tmpdir / "broken_watchdog_state.json"
+        os.symlink(self.tmpdir / "does_not_exist.json", broken_symlink)
+        tailer_broken = correlator.WatchdogAlertTailer(str(broken_symlink))
+        self.assertEqual(tailer_broken.poll_new_alerts(), [])
+        self.assertEqual(tailer_broken.last_status, "READ_ERROR")
+
+        # 4. FIFO -> non-blocking READ_ERROR
+        if hasattr(os, "mkfifo"):
+            fifo_state = self.tmpdir / "fifo_watchdog_state.json"
+            os.mkfifo(fifo_state)
+            tailer_fifo = correlator.WatchdogAlertTailer(str(fifo_state))
+            t0 = time.monotonic()
+            alerts = tailer_fifo.poll_new_alerts()
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 1.0, "WatchdogAlertTailer blocked on FIFO")
+            self.assertEqual(alerts, [])
+            self.assertEqual(tailer_fifo.last_status, "READ_ERROR")
+
+        # 5. Oversized JSON file (> 2 MiB) -> READ_ERROR
+        oversized_state = self.tmpdir / "oversized_watchdog_state.json"
+        big_payload = json.dumps(
+            {
+                "alerts": valid_doc["alerts"],
+                "padding": "z" * (runtime.DEFAULT_MAX_JSON_READ_BYTES + 1024),
+            }
+        )
+        oversized_state.write_text(big_payload, encoding="utf-8")
+        self.assertGreater(
+            oversized_state.stat().st_size, runtime.DEFAULT_MAX_JSON_READ_BYTES
+        )
+        tailer_big = correlator.WatchdogAlertTailer(str(oversized_state))
+        self.assertEqual(tailer_big.poll_new_alerts(), [])
+        self.assertEqual(tailer_big.last_status, "READ_ERROR")
+
+        # 6. Regular file under 2 MiB succeeds with OK
+        tailer_ok = correlator.WatchdogAlertTailer(str(real_state))
+        fresh = tailer_ok.poll_new_alerts()
+        self.assertEqual(tailer_ok.last_status, "OK")
+        self.assertEqual(len(fresh), 1)
+        self.assertEqual(fresh[0]["rule"], "EVIL_TWIN")
+
+
 class TestOpticalProbeIsolationAndDirectExecution(unittest.TestCase):
     def test_default_paths_strictly_under_data_local_lab_optical_probe(self) -> None:
         paths = [
