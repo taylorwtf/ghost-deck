@@ -2762,7 +2762,8 @@ function renderWifi(){var s=M.state||{},i;
    '<div class="rd dim">'+esc(wf.cipher||"-")+'</div><div class="ro">'+firstAgo+'</div>'+
    '<div class="rc">'+lastAgo+'</div></div>';}
  if(!rows)rows='<div class="quiet">'+(tmOn?"NO REPLAY BSS OBSERVED":"NO BSS OBSERVED - ENVIRONMENT QUIET")+'</div>';
- $("wifiRows").innerHTML=rows;}
+ $("wifiRows").innerHTML=rows;
+ if(typeof _HEAT_DATA!=="undefined"&&_HEAT_DATA&&typeof paintHeat==="function")paintHeat(_HEAT_DATA);}
 function renderLte(){var s=M.state||{},i;
  var tmOn=!!(typeof TM==="object"&&TM&&TM.on&&typeof TM.t==="number"&&isFinite(TM.t));
  var tmT=tmOn?TM.t:null;
@@ -2822,6 +2823,7 @@ function renderLte(){var s=M.state||{},i;
  ];
  var ds="";for(i=0;i<pst.length;i++)ds+='<div class="k">'+pst[i][0]+'</div><div class="v">'+esc(pst[i][1])+'</div>';
  $("decStats").innerHTML=ds;
+ if(typeof _LTE_TRUTH_DATA!=="undefined"&&_LTE_TRUTH_DATA&&typeof paintLTETruth==="function")paintLTETruth(_LTE_TRUTH_DATA);
  var c=$("phyBig");if(!c)return;
  if(typeof syncCanvasSize==="function")syncCanvasSize(c);
  var sz=(typeof canvasLogicalSize==="function")?canvasLogicalSize(c,820,230):{W:c.width||820,H:c.height||230,dpr:1};
@@ -3298,7 +3300,17 @@ function paintHeat(d){
  var chans=d.chans||[],grid=d.grid||{};
  var bucketS=(typeof d.bucket==="number"&&d.bucket>0)?d.bucket:300;
  var winS=(typeof d.ts==="number"&&typeof d.t0==="number"&&d.ts>d.t0)?(d.ts-d.t0):21600;
+ var winStart=(typeof d.t0==="number"&&isFinite(d.t0))?d.t0:((typeof d.ts==="number"&&isFinite(d.ts))?(d.ts-winS):(Date.now()/1000-winS));
+ var winEnd=(typeof d.ts==="number"&&isFinite(d.ts)&&d.ts>winStart)?d.ts:(winStart+winS);
  var nb=Math.max(1,Math.round(winS/bucketS));
+ var tmOn=!!(typeof TM==="object"&&TM&&TM.on&&typeof TM.t==="number"&&isFinite(TM.t));
+ var tmT=tmOn?TM.t:null;
+ var beforeWin=tmOn&&(tmT<winStart);
+ var cutoffIdx=nb-1;
+ if(tmOn){
+  cutoffIdx=(tmT<=winStart)?-1:Math.min(nb-1,Math.floor((tmT-winStart)/bucketS)-1);
+ }
+ var elapsedB=tmOn?(cutoffIdx<0?0:(cutoffIdx+1)):nb;
  var hOpts=(typeof heatCanvasOpts==="function")?heatCanvasOpts(d):null;
  var targetH=hOpts?hOpts.defaultH:(chans.length?Math.max(240,Math.min(720,30+chans.length*12)):240);
  var synced=(typeof syncCanvasSize==="function")?syncCanvasSize(cv,hOpts||{defaultW:1818,defaultH:targetH,minH:targetH,maxH:targetH,aspect:targetH/1818}):null;
@@ -3312,18 +3324,24 @@ function paintHeat(d){
  var g=cv.getContext("2d"),W=sz.W,H=sz.H;
  if(g.setTransform)g.setTransform(sz.dpr,0,0,sz.dpr,0,0);
  g.clearRect(0,0,W,H);g.fillStyle="#05080f";g.fillRect(0,0,W,H);
- if(!chans.length){var h0=$("heatMeta");if(h0)h0.textContent="NO CHANNEL DATA";return;}
+ if(!chans.length){var h0=$("heatMeta");if(h0)h0.textContent=tmOn?"REPLAY · NO CHANNEL DATA":"NO CHANNEL DATA";return;}
  var labW=(W<420)?44:52,plotBottom=H-26,rowH=Math.max(8,Math.min(24,Math.floor((plotBottom-4)/chans.length))),barH=Math.max(2,rowH-4);
  var plotX=labW+4,plotW=Math.max(1,W-labW-10),colW=plotW/nb,barW=(colW>=3)?Math.max(1,colW-1):Math.max(1,colW);
  var rendered=Math.min(chans.length,Math.max(0,Math.floor((plotBottom-4)/rowH)));
- var peak=1,ci,b;
- for(ci=0;ci<rendered;ci++){var arr0=grid[chans[ci]]||[];for(b=0;b<arr0.length;b++)if(arr0[b]>peak)peak=arr0[b];}
+ var rawPeak=0,ci,b;
+ for(ci=0;ci<rendered;ci++){
+  var arr0=grid[chans[ci]]||[];
+  var maxB=tmOn?Math.min(arr0.length-1,cutoffIdx):(arr0.length-1);
+  for(b=0;b<=maxB;b++){if(arr0[b]>rawPeak)rawPeak=arr0[b];}
+ }
+ var peak=rawPeak>0?rawPeak:1;
  g.font="9px 'JetBrains Mono',Menlo,monospace";g.textAlign="left";
  for(ci=0;ci<rendered;ci++){
   var y=4+ci*rowH;
   g.fillStyle="#98a2b6";g.fillText("CH "+chans[ci],2,y+Math.floor((rowH+6)/2));
   var arr=grid[chans[ci]]||[];
-  for(b=0;b<arr.length;b++){
+  var maxDraw=tmOn?Math.min(arr.length-1,cutoffIdx):(arr.length-1);
+  for(b=0;b<=maxDraw;b++){
    var v=arr[b];if(!v)continue;
    var t=Math.min(1,v/peak),r2,g2,b3,u;
    if(t<0.5){u=t/0.5;r2=Math.round(45*u);g2=Math.round(156+48*u);b3=Math.round(166+45*u);}
@@ -3332,11 +3350,37 @@ function paintHeat(d){
    g.fillRect(plotX+b*colW,y+2,barW,barH);
   }
  }
+ var offMin=tmOn?Math.max(0,Math.round((winEnd-tmT)/60)):0;
+ if(tmOn){
+  var maskH=Math.max(1,plotBottom-2);
+  if(beforeWin){
+   g.fillStyle="rgba(30,39,58,0.38)";
+   g.fillRect(plotX,2,plotW,maskH);
+  }else{
+   var frac=Math.max(0,Math.min(1,(tmT-winStart)/winS));
+   var cursorX=plotX+frac*plotW;
+   var maskW=Math.max(0,(plotX+plotW)-cursorX);
+   if(maskW>0){
+    g.fillStyle="rgba(30,39,58,0.38)";
+    g.fillRect(cursorX,2,maskW,maskH);
+   }
+   var cx=Math.round(cursorX)+0.5;
+   g.strokeStyle="#2dccd3";g.lineWidth=2;
+   g.beginPath();g.moveTo(cx,2);g.lineTo(cx,plotBottom);g.stroke();
+   g.lineWidth=1;
+   var tl="-"+offMin+"m";
+   g.font="700 9px 'JetBrains Mono',Menlo,monospace";
+   var tw2=g.measureText?g.measureText(tl).width:(tl.length*6);
+   var tlx=(cursorX+4+tw2<=plotX+plotW-2)?(cursorX+4):Math.max(plotX+2,cursorX-4-tw2);
+   g.fillStyle="#050810";g.fillRect(tlx-2,4,tw2+4,11);
+   g.fillStyle="#2dccd3";g.textAlign="left";g.fillText(tl,tlx,13);
+  }
+ }
  var axisY=plotBottom+4;
  g.strokeStyle="#1e273a";g.lineWidth=1;
  g.beginPath();g.moveTo(plotX,axisY+0.5);g.lineTo(plotX+plotW,axisY+0.5);g.stroke();
  var hrs=Math.max(1,Math.round(winS/3600)),halfH=Math.round(hrs/2);
- var ticks=[{x:plotX,lbl:"-"+hrs+"H",align:"left"},{x:plotX+Math.floor(plotW/2),lbl:"-"+halfH+"H",align:"center"},{x:plotX+plotW,lbl:"NOW",align:"right"}];
+ var ticks=[{x:plotX,lbl:"-"+hrs+"H",align:"left"},{x:plotX+Math.floor(plotW/2),lbl:"-"+halfH+"H",align:"center"},{x:plotX+plotW,lbl:tmOn?"END":"NOW",align:"right"}];
  g.fillStyle="#98a2b6";g.font="9px 'JetBrains Mono',Menlo,monospace";
  for(var ti=0;ti<ticks.length;ti++){
   var tk=ticks[ti];
@@ -3347,7 +3391,18 @@ function paintHeat(d){
  }
  g.textAlign="left";
  var chLbl=(rendered<chans.length)?(rendered+"/"+chans.length+" CH"):(rendered+" CH");
- var hm=$("heatMeta");if(hm)hm.textContent=hrs+"H · "+chLbl+" · "+nb+" BUCKETS · PEAK "+peak+" CONTACTS/BUCKET";
+ var hm=$("heatMeta");
+ if(hm){
+  if(tmOn){
+   if(beforeWin){
+    hm.textContent="REPLAY -"+offMin+"m · BEFORE "+hrs+"H HEATMAP WINDOW · "+chLbl+" · 0/"+nb+" BUCKETS";
+   }else{
+    hm.textContent="REPLAY -"+offMin+"m · "+hrs+"H · "+chLbl+" · "+elapsedB+"/"+nb+" BUCKETS · PEAK "+rawPeak+" CONTACTS/BUCKET";
+   }
+  }else{
+   hm.textContent=hrs+"H · "+chLbl+" · "+nb+" BUCKETS · PEAK "+peak+" CONTACTS/BUCKET";
+  }
+ }
 }
 function _heatErr(status){
  _LAST_FETCH.heat=0;
@@ -3427,9 +3482,11 @@ function paintLTETruth(d){
  if(g.setTransform)g.setTransform(sz.dpr,0,0,sz.dpr,0,0);
  g.clearRect(0,0,W,H);g.fillStyle="#05080f";g.fillRect(0,0,W,H);
  var cells=d.cells||[];var nb=(d.bucket_count&&d.bucket_count>0)?d.bucket_count:144;
+ var tmOn=!!(typeof TM==="object"&&TM&&TM.on&&typeof TM.t==="number"&&isFinite(TM.t));
+ var tmT=tmOn?TM.t:null;
  g.font="9px 'JetBrains Mono',Menlo,monospace";
- if(!cells.length){var m0=$("lteTruthMeta");if(m0)m0.textContent="NO CELL DATA 24H";
-  var kv0=$("lteTruthKv");if(kv0)kv0.innerHTML="<div>SIM: <b>"+esc(d.sim||"ABSENT")+"</b></div>";return;}
+ if(!cells.length){var m0=$("lteTruthMeta");if(m0)m0.textContent=tmOn?"REPLAY · NO CELL DATA 24H":"NO CELL DATA 24H";
+  var kv0=$("lteTruthKv");if(kv0)kv0.innerHTML="<div>SIM: <b>"+(tmOn?"live-only":esc(d.sim||"ABSENT"))+"</b></div>";return;}
  var labW=(W<420)?84:110,plotBottom=H-26,rowH=Math.max(8,Math.min(28,Math.floor((plotBottom-4)/cells.length))),barH=Math.max(2,rowH-4);
  var availW=Math.max(1,W-labW-10);
  var colW=(availW>=nb*2)?Math.floor(availW/nb):(availW/nb);
@@ -3442,16 +3499,26 @@ function paintLTETruth(d){
   for(var ci0=0;ci0<cells.length;ci0++){if(cells[ci0]&&cells[ci0].last>absNow)absNow=cells[ci0].last;}
   winStart=absNow-winS;
  }
+ var beforeWin=tmOn&&(tmT<winStart);
+ var cutoffIdx=nb-1;
+ if(tmOn){
+  cutoffIdx=(tmT<=winStart)?-1:Math.min(nb-1,Math.floor((tmT-winStart)/winS*nb)-1);
+ }
+ var elapsedB=tmOn?(cutoffIdx<0?0:(cutoffIdx+1)):nb;
  var plotX=labW+4,plotW=nb*colW;
+ var clippedCounts=[];
  for(var ci=0;ci<cells.length;ci++){
-  var y=4+ci*rowH;
-  if(y+rowH>plotBottom)break;
   var cell=cells[ci];
-  var pciLbl=(cell.pci==null?"?":String(cell.pci));
-  var earLbl=(cell.earfcn==null?"?":String(cell.earfcn));
-  var rowLbl=(W<420)?("P"+pciLbl+" E"+earLbl):("PCI "+pciLbl+" E"+earLbl);
-  g.fillStyle="#98a2b6";g.fillText(rowLbl,2,y+Math.floor((rowH+6)/2));
-  g.fillStyle= ci===0 ? "#2dccd3" : "#009CA6";
+  var y=4+ci*rowH;
+  var drawRow=(y+rowH<=plotBottom);
+  if(drawRow){
+   var pciLbl=(cell.pci==null?"?":String(cell.pci));
+   var earLbl=(cell.earfcn==null?"?":String(cell.earfcn));
+   var rowLbl=(W<420)?("P"+pciLbl+" E"+earLbl):("PCI "+pciLbl+" E"+earLbl);
+   g.fillStyle="#98a2b6";g.fillText(rowLbl,2,y+Math.floor((rowH+6)/2));
+   g.fillStyle= ci===0 ? "#2dccd3" : "#009CA6";
+  }
+  var seenB={},cntB=0;
   if(Array.isArray(cell.bucket_runs)){
    for(var ri=0;ri<cell.bucket_runs.length;ri++){
     var run=cell.bucket_runs[ri];
@@ -3460,24 +3527,64 @@ function paintLTETruth(d){
     if(rb0<0)rb0=0;if(rb0>nb-1)rb0=nb-1;
     if(rb1<0)rb1=0;if(rb1>nb-1)rb1=nb-1;
     if(rb1<rb0){var tmp=rb0;rb0=rb1;rb1=tmp;}
-    g.fillRect(plotX+rb0*colW,y+2,Math.max(1,(rb1-rb0+1)*colW),barH);
+    if(tmOn){
+     if(cutoffIdx<0||rb0>cutoffIdx)continue;
+     if(rb1>cutoffIdx)rb1=cutoffIdx;
+     for(var bk=rb0;bk<=rb1;bk++){if(!seenB[bk]){seenB[bk]=1;cntB++;}}
+    }
+    if(drawRow)g.fillRect(plotX+rb0*colW,y+2,Math.max(1,(rb1-rb0+1)*colW),barH);
    }
   }else if(cell.first!=null){
    var fb=Math.floor((cell.first-winStart)/winS*nb);
    if(fb<0)fb=0;if(fb>nb-1)fb=nb-1;
-   g.fillRect(plotX+fb*colW,y+2,Math.max(1,colW),barH);
+   var fbOk=!tmOn||(cell.first<=tmT&&fb<=cutoffIdx);
+   if(fbOk){
+    if(tmOn&&!seenB[fb]){seenB[fb]=1;cntB++;}
+    if(drawRow)g.fillRect(plotX+fb*colW,y+2,Math.max(1,colW),barH);
+   }
    if(cell.last!=null&&cell.last!==cell.first){
     var lb=Math.floor((cell.last-winStart)/winS*nb);
     if(lb<0)lb=0;if(lb>nb-1)lb=nb-1;
-    g.fillRect(plotX+lb*colW,y+2,Math.max(1,colW),barH);
+    var lbOk=!tmOn||(cell.last<=tmT&&lb<=cutoffIdx);
+    if(lbOk){
+     if(tmOn&&!seenB[lb]){seenB[lb]=1;cntB++;}
+     if(drawRow)g.fillRect(plotX+lb*colW,y+2,Math.max(1,colW),barH);
+    }
    }
+  }
+  clippedCounts[ci]=cntB;
+ }
+ var offMin=tmOn?Math.max(0,Math.round((absNow-tmT)/60)):0;
+ if(tmOn){
+  var maskH=Math.max(1,plotBottom-2);
+  if(beforeWin){
+   g.fillStyle="rgba(30,39,58,0.38)";
+   g.fillRect(plotX,2,plotW,maskH);
+  }else{
+   var frac=Math.max(0,Math.min(1,(tmT-winStart)/winS));
+   var cursorX=plotX+frac*plotW;
+   var maskW=Math.max(0,(plotX+plotW)-cursorX);
+   if(maskW>0){
+    g.fillStyle="rgba(30,39,58,0.38)";
+    g.fillRect(cursorX,2,maskW,maskH);
+   }
+   var cx=Math.round(cursorX)+0.5;
+   g.strokeStyle="#2dccd3";g.lineWidth=2;
+   g.beginPath();g.moveTo(cx,2);g.lineTo(cx,plotBottom);g.stroke();
+   g.lineWidth=1;
+   var tl="-"+offMin+"m";
+   g.font="700 9px 'JetBrains Mono',Menlo,monospace";
+   var tw2=g.measureText?g.measureText(tl).width:(tl.length*6);
+   var tlx=(cursorX+4+tw2<=plotX+plotW-2)?(cursorX+4):Math.max(plotX+2,cursorX-4-tw2);
+   g.fillStyle="#050810";g.fillRect(tlx-2,4,tw2+4,11);
+   g.fillStyle="#2dccd3";g.textAlign="left";g.fillText(tl,tlx,13);
   }
  }
  var axisY=plotBottom+4;
  g.strokeStyle="#1e273a";g.lineWidth=1;
  g.beginPath();g.moveTo(plotX,axisY+0.5);g.lineTo(plotX+plotW,axisY+0.5);g.stroke();
  var hrs=Math.max(1,Math.round(winS/3600)),halfH=Math.round(hrs/2);
- var ticks=[{x:plotX,lbl:"-"+hrs+"H",align:"left"},{x:plotX+Math.floor(plotW/2),lbl:"-"+halfH+"H",align:"center"},{x:plotX+plotW,lbl:"NOW",align:"right"}];
+ var ticks=[{x:plotX,lbl:"-"+hrs+"H",align:"left"},{x:plotX+Math.floor(plotW/2),lbl:"-"+halfH+"H",align:"center"},{x:plotX+plotW,lbl:tmOn?"END":"NOW",align:"right"}];
  g.fillStyle="#98a2b6";g.font="9px 'JetBrains Mono',Menlo,monospace";
  for(var ti=0;ti<ticks.length;ti++){
   var tk=ticks[ti];
@@ -3489,19 +3596,41 @@ function paintLTETruth(d){
  g.textAlign="left";
  var totalCarriers=(typeof d.total_cells==="number"&&d.total_cells>cells.length)?d.total_cells:cells.length;
  var carrierLbl=(totalCarriers>cells.length)?(cells.length+"/"+totalCarriers+" CARRIERS"):(cells.length+" CARRIER"+(cells.length===1?"":"S"));
- var m1=$("lteTruthMeta");if(m1)m1.textContent=hrs+"H · "+carrierLbl+" · "+nb+"×10M · SIM "+(d.sim||"ABSENT");
+ var m1=$("lteTruthMeta");
+ if(m1){
+  if(tmOn){
+   if(beforeWin){
+    m1.textContent="REPLAY -"+offMin+"m · BEFORE "+hrs+"H WINDOW · "+carrierLbl+" · 0/"+nb+"×10M · SIM live-only";
+   }else{
+    m1.textContent="REPLAY -"+offMin+"m · "+hrs+"H · "+carrierLbl+" · "+elapsedB+"/"+nb+"×10M · SIM live-only";
+   }
+  }else{
+   m1.textContent=hrs+"H · "+carrierLbl+" · "+nb+"×10M · SIM "+(d.sim||"ABSENT");
+  }
+ }
  var kv=$("lteTruthKv");
  if(kv){var h="";var m=d.mib||{};
-  h+="<div>SIM: <b>"+esc(d.sim||"ABSENT")+"</b> · MIB: <b>"+esc(m.dl_bw||"?")+" / phich "+esc(m.phich||"?")+"</b> · MIB_TS "+(d.mib_ts?new Date(d.mib_ts*1000).toISOString().slice(11,19):"--")+"Z</div>";
+  if(tmOn){
+   h+="<div>SIM: <b>live-only</b> · MIB: <b>live-only</b> · MIB_TS <b>live-only</b></div>";
+  }else{
+   h+="<div>SIM: <b>"+esc(d.sim||"ABSENT")+"</b> · MIB: <b>"+esc(m.dl_bw||"?")+" / phich "+esc(m.phich||"?")+"</b> · MIB_TS "+(d.mib_ts?new Date(d.mib_ts*1000).toISOString().slice(11,19):"--")+"Z</div>";
+  }
   for(var i=0;i<cells.length;i++){
    var cRow=cells[i];
    var pTxt=esc(cRow.pci==null?"?":String(cRow.pci));
    var eTxt=esc(cRow.earfcn==null?"?":String(cRow.earfcn));
-   var actB=(typeof cRow.active_buckets==="number")?cRow.active_buckets:0;
-   var pctB=Math.round((actB/nb)*100);
-   var fTxt=cRow.first?new Date(cRow.first*1000).toISOString().slice(5,16).replace("T"," "):"--";
-   var lTxt=cRow.last?new Date(cRow.last*1000).toISOString().slice(5,16).replace("T"," "):"--";
-   h+="<div>PCI <b>"+pTxt+"</b> EARFCN <b>"+eTxt+"</b> HITS <b>"+cRow.n+"</b> BUCKETS <b>"+actB+"/"+nb+" ("+pctB+"%)</b> FIRST "+fTxt+" LAST "+lTxt+"</div>";
+   if(tmOn){
+    var actR=clippedCounts[i]||0;
+    var pctR=elapsedB>0?Math.round((actR/elapsedB)*100):0;
+    var fTxtR=(cRow.first&&cRow.first<=tmT)?new Date(cRow.first*1000).toISOString().slice(5,16).replace("T"," "):"--";
+    h+="<div>PCI <b>"+pTxt+"</b> EARFCN <b>"+eTxt+"</b> HITS <b>live-only</b> BUCKETS <b>"+actR+"/"+elapsedB+" ("+pctR+"%)</b> FIRST "+fTxtR+" LAST <b>live-only</b></div>";
+   }else{
+    var actB=(typeof cRow.active_buckets==="number")?cRow.active_buckets:0;
+    var pctB=Math.round((actB/nb)*100);
+    var fTxt=cRow.first?new Date(cRow.first*1000).toISOString().slice(5,16).replace("T"," "):"--";
+    var lTxt=cRow.last?new Date(cRow.last*1000).toISOString().slice(5,16).replace("T"," "):"--";
+    h+="<div>PCI <b>"+pTxt+"</b> EARFCN <b>"+eTxt+"</b> HITS <b>"+cRow.n+"</b> BUCKETS <b>"+actB+"/"+nb+" ("+pctB+"%)</b> FIRST "+fTxt+" LAST "+lTxt+"</div>";
+   }
   }
   kv.innerHTML=h;}
 }

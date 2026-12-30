@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import threading
@@ -205,6 +206,188 @@ class TestLteTruthBucketProjection(unittest.TestCase):
         self.assertNotIn("=>", fn_src, "ES6 arrow function found in drawLTETruth")
         self.assertNotIn("`", fn_src, "ES6 template literal found in drawLTETruth")
 
+    def test_paint_lte_truth_replay_clipping_and_live_restore(self):
+        index_path = os.path.join(DECK_DIR, "index.html")
+        with open(index_path, "r", encoding="utf-8") as fh:
+            html = fh.read()
+        m = re.search(
+            r"var _LTE_TRUTH_DATA=null;\s*function paintLTETruth\(d\).*?function _lteTruthErr\(status\)",
+            html,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(m, "Expected paintLTETruth() in deck/index.html")
+        fn_src = m.group(0)[: m.group(0).rfind("function _lteTruthErr")]
+
+        now = 1700000000
+        win_start = now - 86400
+        payload = {
+            "hours": 24,
+            "bucket_s": 600,
+            "bucket_count": 144,
+            "window_start": win_start,
+            "window_end": now,
+            "sim": "READY",
+            "mib": {"dl_bw": "20MHz", "phich": "normal"},
+            "mib_ts": now - 60,
+            "total_cells": 3,
+            "cells": [
+                {
+                    "pci": 303,
+                    "earfcn": 5180,
+                    "n": 999,
+                    "active_buckets": 111,
+                    "bucket_runs": [[10, 120]],
+                    "first": win_start + 10 * 600,
+                    "last": win_start + 120 * 600,
+                },
+                {
+                    "pci": 404,
+                    "earfcn": 600,
+                    "n": 888,
+                    "active_buckets": 21,
+                    "bucket_runs": [[80, 100]],
+                    "first": win_start + 80 * 600,
+                    "last": win_start + 100 * 600,
+                },
+                {
+                    "pci": 505,
+                    "earfcn": 1950,
+                    "n": 777,
+                    "active_buckets": 2,
+                    "first": win_start + 20 * 600,
+                    "last": win_start + 110 * 600,
+                },
+            ],
+        }
+        harness = r"""
+var fs = require("fs");
+var vm = require("vm");
+var input = JSON.parse(fs.readFileSync(0, "utf8"));
+
+function makeCanvas() {
+  var ops = [];
+  var ctx = {
+    fillStyle: "", strokeStyle: "", lineWidth: 1, font: "", textAlign: "left",
+    clearRect: function(x, y, w, h) { ops.push({ op: "clearRect", x: x, y: y, w: w, h: h }); },
+    fillRect: function(x, y, w, h) { ops.push({ op: "fillRect", x: x, y: y, w: w, h: h, fillStyle: this.fillStyle }); },
+    fillText: function(text, x, y) { ops.push({ op: "fillText", text: String(text), x: x, y: y, fillStyle: this.fillStyle, textAlign: this.textAlign }); },
+    beginPath: function() { ops.push({ op: "beginPath" }); },
+    moveTo: function(x, y) { ops.push({ op: "moveTo", x: x, y: y }); },
+    lineTo: function(x, y) { ops.push({ op: "lineTo", x: x, y: y }); },
+    stroke: function() { ops.push({ op: "stroke", strokeStyle: this.strokeStyle, lineWidth: this.lineWidth }); }
+  };
+  return { width: 1782, height: 190, getContext: function() { return ctx; }, _ops: ops, _reset: function() { ops.length = 0; } };
+}
+
+var cv = makeCanvas();
+var meta = { textContent: "" };
+var kv = { innerHTML: "" };
+var sandbox = {
+  TM: { on: false, t: 0 },
+  Date: Date,
+  Math: Math,
+  esc: function(s) { return String(s == null ? "" : s); },
+  $: function(id) {
+    if (id === "lteC") return cv;
+    if (id === "lteTruthMeta") return meta;
+    if (id === "lteTruthKv") return kv;
+    return null;
+  }
+};
+vm.runInNewContext(input.fnSrc, sandbox);
+
+function snap() {
+  var ops = cv._ops.slice();
+  var bars = ops.filter(function(o) { return o.op === "fillRect" && (o.fillStyle === "#2dccd3" || o.fillStyle === "#009CA6"); });
+  var masks = ops.filter(function(o) { return o.op === "fillRect" && o.fillStyle === "rgba(30,39,58,0.38)"; });
+  var cursors = ops.filter(function(o) { return o.op === "stroke" && o.strokeStyle === "#2dccd3" && o.lineWidth === 2; });
+  var texts = ops.filter(function(o) { return o.op === "fillText"; }).map(function(o) { return o.text; });
+  return {
+    meta: meta.textContent,
+    kv: kv.innerHTML,
+    barCount: bars.length,
+    maxBarRight: bars.length ? Math.max.apply(null, bars.map(function(b) { return b.x + b.w; })) : 0,
+    maskCount: masks.length,
+    maskX: masks.length ? masks[0].x : null,
+    cursorCount: cursors.length,
+    texts: texts
+  };
+}
+
+// 1. Midpoint replay (window_start + 72 * 600)
+sandbox.TM.on = true;
+sandbox.TM.t = input.payload.window_start + 72 * 600;
+cv._reset();
+sandbox.paintLTETruth(input.payload);
+var mid = snap();
+
+// 2. Out-of-window replay (window_start - 3600)
+sandbox.TM.on = true;
+sandbox.TM.t = input.payload.window_start - 3600;
+cv._reset();
+sandbox.paintLTETruth(input.payload);
+var before = snap();
+
+// 3. Live restoration
+sandbox.TM.on = false;
+sandbox.TM.t = 0;
+cv._reset();
+sandbox.paintLTETruth(input.payload);
+var live = snap();
+
+process.stdout.write(JSON.stringify({ mid: mid, before: before, live: live }));
+"""
+        proc = subprocess.run(
+            ["node", "-e", harness],
+            input=json.dumps({"fnSrc": fn_src, "payload": payload}),
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, f"Node harness failed: {proc.stderr}")
+        res = json.loads(proc.stdout)
+
+        mid = res["mid"]
+        # Carrier 0 clipped run [10, 71] (1 bar), Carrier 1 omitted (0 bars), Carrier 2 only first (1 bar) -> 2 bars total
+        self.assertEqual(mid["barCount"], 2)
+        self.assertEqual(mid["maskCount"], 1)
+        self.assertEqual(mid["cursorCount"], 1)
+        self.assertLessEqual(mid["maxBarRight"], mid["maskX"] + 0.5)
+        self.assertNotIn("NOW", mid["texts"])
+        self.assertIn("END", mid["texts"])
+        self.assertIn("REPLAY -720m", mid["meta"])
+        self.assertIn("72/144×10M", mid["meta"])
+        self.assertIn("SIM live-only", mid["meta"])
+        self.assertNotIn("READY", mid["meta"])
+        self.assertIn("SIM: <b>live-only</b> · MIB: <b>live-only</b> · MIB_TS <b>live-only</b>", mid["kv"])
+        self.assertIn("HITS <b>live-only</b>", mid["kv"])
+        self.assertIn("LAST <b>live-only</b>", mid["kv"])
+        self.assertIn("BUCKETS <b>62/72 (86%)</b>", mid["kv"])
+        self.assertIn("BUCKETS <b>0/72 (0%)</b>", mid["kv"])
+        self.assertIn("BUCKETS <b>1/72 (1%)</b>", mid["kv"])
+        # Zero leakage of live totals or MIB values
+        self.assertNotIn("999", mid["kv"])
+        self.assertNotIn("888", mid["kv"])
+        self.assertNotIn("777", mid["kv"])
+        self.assertNotIn("20MHz", mid["kv"])
+
+        before = res["before"]
+        self.assertEqual(before["barCount"], 0)
+        self.assertEqual(before["maskCount"], 1)
+        self.assertEqual(before["cursorCount"], 0)
+        self.assertIn("BEFORE 24H WINDOW", before["meta"])
+        self.assertIn("BUCKETS <b>0/0 (0%)</b>", before["kv"])
+
+        live = res["live"]
+        # Carrier 0 (1 bar) + Carrier 1 (1 bar) + Carrier 2 (first + last = 2 bars) = 4 bars
+        self.assertEqual(live["barCount"], 4)
+        self.assertEqual(live["maskCount"], 0)
+        self.assertEqual(live["cursorCount"], 0)
+        self.assertIn("NOW", live["texts"])
+        self.assertIn("SIM READY", live["meta"])
+        self.assertIn("HITS <b>999</b>", live["kv"])
+        self.assertIn("20MHz", live["kv"])
+
 
 @unittest.skipIf(sync_playwright is None, "playwright is not installed")
 class TestLteTruthCanvasRendering(unittest.TestCase):
@@ -373,6 +556,93 @@ class TestLteTruthCanvasRendering(unittest.TestCase):
             self.assertLessEqual(pixel_report["scrollWidth"], pixel_report["clientWidth"])
             self.assertEqual(page_errors, [])
             self.assertEqual(console_errors, [])
+        finally:
+            context.close()
+
+    def test_tm_scrub_live_close_repaints_lte_canvas_without_extra_fetches(self):
+        context = self.browser.new_context(viewport={"width": 1024, "height": 600})
+        page = context.new_page()
+        page_errors = []
+        lte_truth_requests = []
+        page.on("pageerror", lambda err: page_errors.append(str(err)))
+        page.on(
+            "request",
+            lambda req: lte_truth_requests.append(req.url) if "/api/lte_truth" in req.url else None,
+        )
+
+        try:
+            page.goto(f"{self.base_url}/?deck_token={self.token}", wait_until="domcontentloaded", timeout=15000)
+            page.wait_for_selector("#main", timeout=10000)
+            page.evaluate(
+                """() => {
+                    var boot = document.getElementById('coldBoot');
+                    if (boot) boot.style.display = 'none';
+                    if (typeof setView === 'function') setView('lte');
+                    if (typeof drawLTETruth === 'function') drawLTETruth();
+                }"""
+            )
+            page.wait_for_function(
+                "() => { var m = document.getElementById('lteTruthMeta'); return m && m.textContent.indexOf('5 CARRIERS') >= 0; }",
+                timeout=10000,
+            )
+            reqs_before_scrub = len(lte_truth_requests)
+
+            # Scrub Time Machine to -720m (midpoint of 24h window)
+            replay_report = page.evaluate(
+                """() => {
+                    tmSet(720);
+                    var cv = document.getElementById('lteC');
+                    var g = cv.getContext('2d');
+                    var W = cv.width, H = cv.height;
+                    var nb = 144, labW = 110, plotBottom = H - 26;
+                    var rowH = Math.max(8, Math.min(28, Math.floor((plotBottom - 4) / 5)));
+                    var colW = Math.max(2, Math.floor((W - labW - 10) / nb));
+                    var plotX = labW + 4;
+                    var futureActive = 0, pastActive = 0;
+                    for (var b = 0; b < nb; b++) {
+                        var x = plotX + b * colW + Math.floor(colW / 2);
+                        var y = 4 + Math.floor(rowH / 2);
+                        var px = g.getImageData(x, y, 1, 1).data;
+                        var active = px[1] > 100 && px[2] > 100;
+                        if (b >= 74 && active) futureActive++;
+                        if (b < 70 && active) pastActive++;
+                    }
+                    return {
+                        meta: document.getElementById('lteTruthMeta').textContent,
+                        kv: document.getElementById('lteTruthKv').innerText,
+                        futureActive: futureActive,
+                        pastActive: pastActive
+                    };
+                }"""
+            )
+            self.assertIn("REPLAY", replay_report["meta"])
+            self.assertIn("SIM live-only", replay_report["meta"])
+            self.assertIn("HITS live-only", replay_report["kv"])
+            self.assertIn("LAST live-only", replay_report["kv"])
+            self.assertGreater(replay_report["pastActive"], 50)
+            self.assertEqual(replay_report["futureActive"], 0)
+
+            # Return to live via tmLive() and via tmClose(false)
+            live_report = page.evaluate(
+                """() => {
+                    tmLive();
+                    var afterLiveMeta = document.getElementById('lteTruthMeta').textContent;
+                    tmSet(720);
+                    tmClose(false);
+                    var afterCloseMeta = document.getElementById('lteTruthMeta').textContent;
+                    var afterCloseKv = document.getElementById('lteTruthKv').innerText;
+                    return {
+                        afterLiveMeta: afterLiveMeta,
+                        afterCloseMeta: afterCloseMeta,
+                        afterCloseKv: afterCloseKv
+                    };
+                }"""
+            )
+            self.assertNotIn("REPLAY", live_report["afterLiveMeta"])
+            self.assertNotIn("REPLAY", live_report["afterCloseMeta"])
+            self.assertIn("BUCKETS 133/144 (92%)", live_report["afterCloseKv"])
+            self.assertEqual(len(lte_truth_requests), reqs_before_scrub)
+            self.assertEqual(page_errors, [])
         finally:
             context.close()
 

@@ -2068,6 +2068,82 @@ function $(id) {{
         self.assertIn("-48 dBm", lv["rows"])
         self.assertIn('<div class="rc">5s</div>', lv["rows"])
 
+    def test_render_wifi_and_lte_repaint_cached_charts_on_tm_updates(self):
+        html = _read_index_html()
+        ago_block = _extract_js_block(html, "function fmtDur(", "var TSChart=(function(){")
+        ts_block = _extract_js_block(html, "var TSChart=(function(){", "function fit(){}")
+        norm_block = _extract_js_block(html, "function bandOf(", "var TM_HISTS=null;")
+        tm_block = _extract_js_block(html, "var TM_HISTS=null;", "var DIRTY={hud:true")
+        st_block = _extract_js_block(html, "function shortSt(", "function spark(){")
+        wifi_block = _extract_js_block(html, "function renderWifi(){", "function renderLte(){")
+        lte_block = _extract_js_block(html, "function renderLte(){", "function renderAlerts(){")
+        script = f"""
+var FIXED_NOW_MS = 1766000000000;
+Date.now = function() {{ return FIXED_NOW_MS; }};
+var NOW = FIXED_NOW_MS;
+var VIEW = "wifi";
+var HISTS = {{}}, HISTS_REV = 0, HIST = null, hist = [], seen = {{}};
+function esc(s) {{ return String(s == null ? "" : s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;"); }}
+var document = {{ hidden: false, querySelector: function() {{ return {{ textContent: "" }}; }} }};
+var domNodes = {{}};
+function $(id) {{
+  if (!domNodes[id]) {{
+    domNodes[id] = {{
+      id: id, width: 820, height: 230, style: {{}}, textContent: "", innerHTML: "", value: 0,
+      setAttribute: function() {{}},
+      getContext: function() {{
+        return {{
+          fillStyle: "", strokeStyle: "", lineWidth: 1, font: "",
+          fillRect: function() {{}}, fillText: function() {{}},
+          measureText: function(t) {{ return {{ width: String(t).length * 6 }}; }},
+          beginPath: function() {{}}, moveTo: function() {{}}, lineTo: function() {{}}, stroke: function() {{}}
+        }};
+      }}
+    }};
+  }}
+  return domNodes[id];
+}}
+function fetch() {{ return Promise.resolve({{ ok: true, json: function() {{ return Promise.resolve({{}}); }} }}); }}
+var heatCalls = [], lteCalls = [];
+var _HEAT_DATA = {{ ts: FIXED_NOW_MS / 1000, t0: FIXED_NOW_MS / 1000 - 21600, bucket: 300, chans: [6], grid: {{ "6": [1] }} }};
+var _LTE_TRUTH_DATA = {{ hours: 24, bucket_count: 144, window_start: FIXED_NOW_MS / 1000 - 86400, window_end: FIXED_NOW_MS / 1000, cells: [] }};
+function paintHeat(d) {{ heatCalls.push({{ on: TM.on, t: TM.t, data: d === _HEAT_DATA }}); }}
+function paintLTETruth(d) {{ lteCalls.push({{ on: TM.on, t: TM.t, data: d === _LTE_TRUTH_DATA }}); }}
+var M = {{ state: {{ lte_cells: [] }}, wifi: [], ring: [], phy: {{ vals: [] }} }};
+function render() {{
+  _renderCons = tmCons(normContacts());
+  if (VIEW === "wifi") renderWifi();
+  else if (VIEW === "lte") renderLte();
+}}
+{ago_block}
+{ts_block}
+{norm_block}
+{tm_block}
+{st_block}
+{wifi_block}
+{lte_block}
+(function() {{
+  VIEW = "wifi";
+  tmSet(180);
+  tmLive();
+  tmSet(60);
+  tmClose(false);
+
+  VIEW = "lte";
+  tmSet(720);
+  tmLive();
+  tmSet(120);
+  tmClose(false);
+
+  console.log(JSON.stringify({{ heatCalls: heatCalls, lteCalls: lteCalls }}));
+}})();
+"""
+        res = _run_node(script)
+        self.assertEqual([c["on"] for c in res["heatCalls"]], [True, False, True, False])
+        self.assertTrue(all(c["data"] for c in res["heatCalls"]))
+        self.assertEqual([c["on"] for c in res["lteCalls"]], [True, False, True, False])
+        self.assertTrue(all(c["data"] for c in res["lteCalls"]))
+
     def test_render_lte_replay_projection_masking_and_phybig(self):
         html = _read_index_html()
         ts_block = _extract_js_block(html, "var TSChart=(function(){", "function fit(){}")

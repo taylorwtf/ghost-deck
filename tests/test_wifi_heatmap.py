@@ -650,6 +650,137 @@ class TestWifiHeatmapCanvasRendering(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, f"node --check failed: {proc.stderr}")
 
+    def test_replay_midpoint_out_of_window_and_live_restore(self):
+        fn_src = _extract_draw_heat()
+        now = 1700000000
+        t0 = now - 6 * 3600
+        # Buckets 0..35 have peak 2; buckets 36..71 have peak 40
+        ch6 = [2 if b < 36 else 40 for b in range(72)]
+        ch36 = [1 if b < 36 else 25 for b in range(72)]
+        payload = {
+            "ts": now,
+            "t0": t0,
+            "bucket": 300,
+            "chans": [6, 36],
+            "grid": {"6": ch6, "36": ch36},
+        }
+        harness = r"""
+var fs = require("fs");
+var vm = require("vm");
+var input = JSON.parse(fs.readFileSync(0, "utf8"));
+
+function makeCanvas() {
+  var ops = [];
+  var ctx = {
+    fillStyle: "", strokeStyle: "", lineWidth: 1, font: "", textAlign: "left",
+    clearRect: function(x, y, w, h) { ops.push({ op: "clearRect", x: x, y: y, w: w, h: h }); },
+    fillRect: function(x, y, w, h) { ops.push({ op: "fillRect", x: x, y: y, w: w, h: h, fillStyle: this.fillStyle }); },
+    fillText: function(text, x, y) { ops.push({ op: "fillText", text: String(text), x: x, y: y, fillStyle: this.fillStyle, textAlign: this.textAlign }); },
+    beginPath: function() { ops.push({ op: "beginPath" }); },
+    moveTo: function(x, y) { ops.push({ op: "moveTo", x: x, y: y }); },
+    lineTo: function(x, y) { ops.push({ op: "lineTo", x: x, y: y }); },
+    stroke: function() { ops.push({ op: "stroke", strokeStyle: this.strokeStyle, lineWidth: this.lineWidth }); }
+  };
+  return { width: 1818, height: 240, getContext: function() { return ctx; }, _ops: ops, _reset: function() { ops.length = 0; } };
+}
+
+var cv = makeCanvas();
+var heatMeta = { textContent: "" };
+var sandbox = {
+  _LAST_FETCH: {},
+  TM: { on: false, t: 0 },
+  Date: Date,
+  Math: Math,
+  $: function(id) {
+    if (id === "heatC") return cv;
+    if (id === "heatMeta") return heatMeta;
+    return null;
+  },
+  fetch: function() { return Promise.resolve({ ok: true, status: 200, json: function() { return Promise.resolve(input.payload); } }); }
+};
+vm.runInNewContext(input.fnSrc, sandbox);
+
+function snap() {
+  var ops = cv._ops.slice();
+  var cells = ops.filter(function(o) { return o.op === "fillRect" && o.fillStyle.indexOf("rgb(") === 0; });
+  var masks = ops.filter(function(o) { return o.op === "fillRect" && o.fillStyle === "rgba(30,39,58,0.38)"; });
+  var cursors = ops.filter(function(o) { return o.op === "stroke" && o.strokeStyle === "#2dccd3" && o.lineWidth === 2; });
+  var texts = ops.filter(function(o) { return o.op === "fillText"; }).map(function(o) { return o.text; });
+  return {
+    meta: heatMeta.textContent,
+    cellCount: cells.length,
+    maxCellX: cells.length ? Math.max.apply(null, cells.map(function(c) { return c.x + c.w; })) : 0,
+    hotPeakCells: cells.filter(function(c) { return c.fillStyle === "rgb(226,27,121)"; }).length,
+    maskCount: masks.length,
+    maskRect: masks.length ? masks[0] : null,
+    cursorCount: cursors.length,
+    texts: texts
+  };
+}
+
+// 1. Replay at exact midpoint (t0 + 36 * 300)
+sandbox.TM.on = true;
+sandbox.TM.t = input.payload.t0 + 36 * 300;
+cv._reset();
+sandbox.paintHeat(input.payload);
+var mid = snap();
+
+// 2. Replay before 6h window (t0 - 3600)
+sandbox.TM.on = true;
+sandbox.TM.t = input.payload.t0 - 3600;
+cv._reset();
+sandbox.paintHeat(input.payload);
+var before = snap();
+
+// 3. Return to live mode
+sandbox.TM.on = false;
+sandbox.TM.t = 0;
+cv._reset();
+sandbox.paintHeat(input.payload);
+var live = snap();
+
+process.stdout.write(JSON.stringify({ mid: mid, before: before, live: live }));
+"""
+        proc = subprocess.run(
+            ["node", "-e", harness],
+            input=json.dumps({"fnSrc": fn_src, "payload": payload}),
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, f"Node harness failed: {proc.stderr}")
+        res = json.loads(proc.stdout)
+
+        # Midpoint replay: 36 past buckets * 2 channels = 72 cells, zero future cells
+        mid = res["mid"]
+        self.assertEqual(mid["cellCount"], 72)
+        self.assertEqual(mid["hotPeakCells"], 36)  # ch6 past peak=2 gets full hot rgb(226,27,121)
+        self.assertEqual(mid["maskCount"], 1)
+        self.assertEqual(mid["cursorCount"], 1)
+        self.assertLessEqual(mid["maxCellX"], mid["maskRect"]["x"] + 0.5)
+        self.assertNotIn("NOW", mid["texts"])
+        self.assertIn("END", mid["texts"])
+        self.assertIn("REPLAY -180m", mid["meta"])
+        self.assertIn("36/72 BUCKETS", mid["meta"])
+        self.assertIn("PEAK 2 CONTACTS/BUCKET", mid["meta"])
+
+        # Before 6h window: zero cells, full-plot future mask, out-of-window meta
+        before = res["before"]
+        self.assertEqual(before["cellCount"], 0)
+        self.assertEqual(before["maskCount"], 1)
+        self.assertEqual(before["cursorCount"], 0)
+        self.assertNotIn("NOW", before["texts"])
+        self.assertIn("BEFORE 6H HEATMAP WINDOW", before["meta"])
+        self.assertIn("0/72 BUCKETS", before["meta"])
+
+        # Live restoration: all 144 cells, peak 40, NOW tick restored
+        live = res["live"]
+        self.assertEqual(live["cellCount"], 144)
+        self.assertEqual(live["maskCount"], 0)
+        self.assertEqual(live["cursorCount"], 0)
+        self.assertIn("NOW", live["texts"])
+        self.assertEqual(live["meta"], "6H · 2 CH · 72 BUCKETS · PEAK 40 CONTACTS/BUCKET")
+
 
 if __name__ == "__main__":
     unittest.main()
