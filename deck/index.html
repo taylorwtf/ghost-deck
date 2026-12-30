@@ -4751,7 +4751,7 @@ function openDrawer(skey,opts){if(!skey)return;
    return;
   }
   if(!isRefresh)DRAW_PENDING=false;
-  if(isEyeOpen&&(!EYE||EYE_PAUSED||isUiInterruptBlocked())){DRAW_OPENED_BY_EYE=false;return;}
+  if(isEyeOpen&&(!EYE||EYE_PAUSED||(typeof isUiInterruptBlocked==="function"&&isUiInterruptBlocked()))){DRAW_OPENED_BY_EYE=false;return;}
   if(isRefresh&&($("drawer").style.display!=="block"||DRAWK!==skey))return;
   committed=true;
   var activeEvt=isRefresh?((opts&&opts.evt)?opts.evt:(DRAWK===skey?DRAW_EVT:null)):((opts&&opts.evt)?opts.evt:null);
@@ -5084,12 +5084,12 @@ if($("keysBtn")){
  syncKeysBtn();
 }
 function eyeTick(){
- if(!EYE||EYE_PAUSED||DRAWK||DRAW_PENDING||isUiInterruptBlocked())return;
+ if(!EYE||EYE_PAUSED||DRAWK||DRAW_PENDING||(typeof isUiInterruptBlocked==="function"&&isUiInterruptBlocked()))return;
  var nowMs=Date.now(),nowS=nowMs/1000,cutoffS=nowS-EYE_WINDOW_S;
  var cons=normContacts(),best=null,bd=0,i;
  for(i=0;i<cons.length;i++){
   var c=cons[i];
-  if(!c||!c.skey||isEyeCoolingDown(c.skey,nowMs))continue;
+  if(!c||!c.skey||(typeof isEyeCoolingDown==="function"&&isEyeCoolingDown(c.skey,nowMs)))continue;
   var pts=HISTS[c.skey]||[];
   if(pts.length<4)continue;
   var lo=1e9,hi=-1e9,cnt=0;
@@ -5105,7 +5105,7 @@ function eyeTick(){
   if(hi-lo>bd){bd=hi-lo;best=c;}
  }
  if(best&&bd>=8){
-  recordEyeCooldown(best.skey,nowMs);
+  if(typeof recordEyeCooldown==="function")recordEyeCooldown(best.skey,nowMs);
   openDrawer(best.skey,{source:"eye"});
  }
 }
