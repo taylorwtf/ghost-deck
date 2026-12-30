@@ -2270,6 +2270,13 @@ function makeNode(tag) {
     title: "",
     style: {},
     dataset: {},
+    attributes: {},
+    setAttribute(name, value) {
+      this.attributes[name] = String(value);
+    },
+    getAttribute(name) {
+      return Object.prototype.hasOwnProperty.call(this.attributes, name) ? this.attributes[name] : null;
+    },
     children: [],
     parentNode: null,
     get firstChild() {

@@ -27,6 +27,7 @@ from deck.lab.mainline_probe import (
     probe,
     ram_boot,
 )
+from deck.lab import runtime as lab_runtime
 from deck.lab.runtime import ENV_RUNTIME_ROOT, LabInstanceLock
 
 
@@ -625,14 +626,14 @@ class TestOfflineDtsAndManifestValidation(unittest.TestCase):
         unreadable = Path(self.tmpdir) / "unreadable.dts"
         unreadable.write_text("/dts-v1/;\n", encoding="utf-8")
         if hasattr(os, "geteuid") and os.geteuid() == 0:
-            real_read_text = Path.read_text
+            real_open = os.open
 
-            def _deny_unreadable(p: Path, *args, **kwargs):
-                if p == unreadable:
+            def _deny_unreadable(p, *args, **kwargs):
+                if os.fspath(p) == str(unreadable):
                     raise PermissionError(f"Permission denied: {p}")
-                return real_read_text(p, *args, **kwargs)
+                return real_open(p, *args, **kwargs)
 
-            with mock.patch.object(Path, "read_text", autospec=True, side_effect=_deny_unreadable):
+            with mock.patch.object(lab_runtime.os, "open", side_effect=_deny_unreadable):
                 rc2, data2, entries2 = self._run_cli(
                     ["validate", "--dts", str(unreadable)], runtime_root
                 )
@@ -675,14 +676,14 @@ class TestOfflineDtsAndManifestValidation(unittest.TestCase):
         unreadable = Path(self.tmpdir) / "unreadable_manifest.json"
         unreadable.write_text("{}", encoding="utf-8")
         if hasattr(os, "geteuid") and os.geteuid() == 0:
-            real_read_text = Path.read_text
+            real_open = os.open
 
-            def _deny_unreadable(p: Path, *args, **kwargs):
-                if p == unreadable:
+            def _deny_unreadable(p, *args, **kwargs):
+                if os.fspath(p) == str(unreadable):
                     raise PermissionError(f"Permission denied: {p}")
-                return real_read_text(p, *args, **kwargs)
+                return real_open(p, *args, **kwargs)
 
-            with mock.patch.object(Path, "read_text", autospec=True, side_effect=_deny_unreadable):
+            with mock.patch.object(lab_runtime.os, "open", side_effect=_deny_unreadable):
                 rc2, data2, entries2 = self._run_cli(
                     ["validate", "--panel-manifest", str(unreadable)], runtime_root
                 )
@@ -701,6 +702,65 @@ class TestOfflineDtsAndManifestValidation(unittest.TestCase):
         self.assertFalse(data2["artifacts"]["panel_manifest"]["valid"])
         self.assertEqual(len(entries2), 2)
         self.assertEqual(entries2[-1]["status"], pkg.STATUS_FAIL)
+
+    def test_dts_and_panel_manifest_reject_oversized_and_special_files(self) -> None:
+        oversized_limit = pkg.DEFAULT_MAX_JSON_READ_BYTES
+        oversized_dts = Path(self.tmpdir) / "oversized.dts"
+        oversized_dts.write_bytes(b"a" * (oversized_limit + 1))
+
+        dts_res = artifacts.validate_dts_draft(oversized_dts)
+        self.assertFalse(dts_res["valid"])
+        self.assertTrue(any("limit" in e.lower() for e in dts_res["errors"]))
+
+        oversized_manifest = Path(self.tmpdir) / "oversized_manifest.json"
+        oversized_manifest.write_bytes(b" " * (oversized_limit + 1))
+        manifest_res = artifacts.validate_panel_manifest(oversized_manifest)
+        self.assertFalse(manifest_res["valid"])
+        self.assertTrue(any("limit" in e.lower() for e in manifest_res["errors"]))
+
+        # Verify bounded read never reads more than max_bytes + 1 even if fstat lies
+        real_fstat = os.fstat
+        real_read = os.read
+        read_bytes = {"dts": 0, "manifest": 0}
+
+        def _spoof_small_fstat(fd: int) -> object:
+            st = real_fstat(fd)
+            return os.stat_result(
+                (st.st_mode, st.st_ino, st.st_dev, st.st_nlink, st.st_uid, st.st_gid, 1, st.st_atime, st.st_mtime, st.st_ctime)
+            )
+
+        for key, path_obj, fn in (
+            ("dts", oversized_dts, artifacts.validate_dts_draft),
+            ("manifest", oversized_manifest, artifacts.validate_panel_manifest),
+        ):
+            def _counting_read(fd: int, n: int, _k: str = key) -> bytes:
+                chunk = real_read(fd, n)
+                read_bytes[_k] += len(chunk)
+                return chunk
+
+            with mock.patch.object(lab_runtime.os, "fstat", side_effect=_spoof_small_fstat), mock.patch.object(
+                lab_runtime.os, "read", side_effect=_counting_read
+            ):
+                res = fn(path_obj)
+            self.assertFalse(res["valid"])
+            self.assertLessEqual(read_bytes[key], oversized_limit + 1)
+
+        # FIFOs, directories, symlinks, and /dev/null fail closed without hanging
+        fifo_path = Path(self.tmpdir) / "artifact.fifo"
+        os.mkfifo(fifo_path)
+        sub_dir = Path(self.tmpdir) / "artifact_dir"
+        sub_dir.mkdir()
+        sym_path = Path(self.tmpdir) / "artifact_sym.dts"
+        os.symlink(pkg.DTS_DRAFT_PATH, sym_path)
+        special_paths = [fifo_path, sub_dir, sym_path]
+        if os.path.exists("/dev/null"):
+            special_paths.append(Path("/dev/null"))
+
+        for sp in special_paths:
+            res_dts = artifacts.validate_dts_draft(sp)
+            self.assertFalse(res_dts["valid"], msg=f"Expected DTS fail for {sp}")
+            res_man = artifacts.validate_panel_manifest(sp)
+            self.assertFalse(res_man["valid"], msg=f"Expected manifest fail for {sp}")
 
 
 class TestRamBootHarnessSafety(unittest.TestCase):
@@ -1014,14 +1074,14 @@ class TestRamBootHarnessSafety(unittest.TestCase):
         unreadable = Path(self.tmpdir) / "unreadable.sha256"
         unreadable.write_text(f"{self.img_sha256}  {self.img_path.name}\n", encoding="utf-8")
         if hasattr(os, "geteuid") and os.geteuid() == 0:
-            real_read_text = Path.read_text
+            real_open = os.open
 
-            def _deny_manifest(p: Path, *args, **kwargs):
-                if p == unreadable:
+            def _deny_manifest(p, *args, **kwargs):
+                if os.fspath(p) == str(unreadable):
                     raise PermissionError(f"Permission denied: {p}")
-                return real_read_text(p, *args, **kwargs)
+                return real_open(p, *args, **kwargs)
 
-            with mock.patch.object(Path, "read_text", autospec=True, side_effect=_deny_manifest):
+            with mock.patch.object(lab_runtime.os, "open", side_effect=_deny_manifest):
                 rc2, data2, entries2 = self._run_ram_boot_cli(
                     [
                         "ram-boot",
@@ -1062,14 +1122,14 @@ class TestRamBootHarnessSafety(unittest.TestCase):
         unreadable_img.write_bytes(self.img_bytes)
 
         if hasattr(os, "geteuid") and os.geteuid() == 0:
-            real_open = open
+            real_open = os.open
 
             def _deny_image(file, *args, **kwargs):
-                if Path(file) == unreadable_img:
+                if os.fspath(file) == str(unreadable_img):
                     raise PermissionError(f"Permission denied: {file}")
                 return real_open(file, *args, **kwargs)
 
-            with mock.patch("builtins.open", side_effect=_deny_image):
+            with mock.patch.object(lab_runtime.os, "open", side_effect=_deny_image):
                 rc, data, entries = self._run_ram_boot_cli(
                     [
                         "ram-boot",
@@ -1105,25 +1165,122 @@ class TestRamBootHarnessSafety(unittest.TestCase):
         self.assertEqual(entries[0]["status"], pkg.STATUS_FAIL)
         self.assertEqual(entries[0]["reason"], pkg.FAIL_UNSAFE_IMAGE_PATH)
 
-        # OSError during target.stat() after hashing must also fail closed
-        with mock.patch.object(ram_boot, "compute_sha256_file", return_value=self.img_sha256):
-            real_stat = Path.stat
-            stat_calls = {"count": 0}
-
-            def _fail_final_stat(p: Path, *args, **kwargs):
-                if p == self.img_path:
-                    stat_calls["count"] += 1
-                    # is_symlink() and is_file() call stat first; fail on the explicit target.stat()
-                    if stat_calls["count"] >= 3:
-                        raise OSError("I/O error during stat")
-                return real_stat(p, *args, **kwargs)
-
-            with mock.patch.object(Path, "stat", autospec=True, side_effect=_fail_final_stat):
-                res_stat = ram_boot.verify_image_sha256(
-                    self.img_path, expected_sha256=self.img_sha256
-                )
+        # OSError during descriptor os.fstat() must fail closed without calling Path.stat()
+        with mock.patch.object(
+            lab_runtime.os, "fstat", side_effect=OSError("I/O error during fstat")
+        ):
+            res_stat = ram_boot.verify_image_sha256(
+                self.img_path, expected_sha256=self.img_sha256
+            )
         self.assertEqual(res_stat["status"], pkg.STATUS_FAIL)
         self.assertEqual(res_stat["reason"], pkg.FAIL_UNSAFE_IMAGE_PATH)
+
+        # Happy path obtains size_bytes from os.fstat without any Path.stat() call
+        with mock.patch.object(
+            Path, "stat", side_effect=AssertionError("Path.stat must not be called")
+        ):
+            res_ok = ram_boot.verify_image_sha256(
+                self.img_path, expected_sha256=self.img_sha256
+            )
+        self.assertEqual(res_ok["status"], pkg.STATUS_OK)
+        self.assertEqual(res_ok["size_bytes"], len(self.img_bytes))
+
+    def test_ram_boot_rejects_fifo_directory_dev_null_and_oversized_manifest_and_image(
+        self,
+    ) -> None:
+        fifo_path = Path(self.tmpdir) / "pipe.fifo"
+        os.mkfifo(fifo_path)
+        dir_path = Path(self.tmpdir) / "a_directory"
+        dir_path.mkdir()
+        sym_path = Path(self.tmpdir) / "sym_target.img"
+        os.symlink(self.img_path, sym_path)
+
+        unsafe_paths = [sym_path, fifo_path, dir_path]
+        if os.path.exists("/dev/null"):
+            unsafe_paths.append(Path("/dev/null"))
+
+        for idx, unsafe_path in enumerate(unsafe_paths):
+            # Unsafe --image (even without checksum) must fail closed with exit code 1
+            rt_img = os.path.join(self.tmpdir, f"rt_unsafe_img_{idx}")
+            rc_img, data_img, _ = self._run_ram_boot_cli(
+                ["ram-boot", "--image", str(unsafe_path), "--dry-run"],
+                rt_img,
+            )
+            self.assertEqual(rc_img, 1, msg=f"Expected exit 1 for unsafe image {unsafe_path}")
+            self.assertEqual(data_img["status"], pkg.STATUS_FAIL)
+            self.assertEqual(data_img["reason"], pkg.FAIL_UNSAFE_IMAGE_PATH)
+
+            # Unsafe --sha256-manifest must fail closed with exit code 1
+            with self.assertRaises(ram_boot.UnsafeManifestPathError):
+                ram_boot.load_expected_sha256_from_manifest(unsafe_path, self.img_path.name)
+            rt_man = os.path.join(self.tmpdir, f"rt_unsafe_man_{idx}")
+            rc_man, data_man, _ = self._run_ram_boot_cli(
+                [
+                    "ram-boot",
+                    "--image",
+                    str(self.img_path),
+                    "--sha256-manifest",
+                    str(unsafe_path),
+                    "--dry-run",
+                ],
+                rt_man,
+            )
+            self.assertEqual(rc_man, 1, msg=f"Expected exit 1 for unsafe manifest {unsafe_path}")
+            self.assertEqual(data_man["status"], pkg.STATUS_FAIL)
+            self.assertEqual(data_man["reason"], pkg.FAIL_UNSAFE_IMAGE_PATH)
+
+        # Oversized .sha256 manifest (> 2 MiB) fails closed
+        oversized_manifest = Path(self.tmpdir) / "oversized.sha256"
+        oversized_manifest.write_bytes(b"#" * (pkg.DEFAULT_MAX_JSON_READ_BYTES + 1))
+        with self.assertRaises(ValueError):
+            ram_boot.load_expected_sha256_from_manifest(oversized_manifest, self.img_path.name)
+        res_over_man = ram_boot.verify_image_sha256(
+            self.img_path, manifest_path=oversized_manifest
+        )
+        self.assertEqual(res_over_man["status"], pkg.STATUS_FAIL)
+        self.assertEqual(res_over_man["reason"], pkg.FAIL_CHECKSUM_MISMATCH)
+
+        # Image exceeding max_image_bytes fails closed
+        res_over_img = ram_boot.verify_image_sha256(
+            self.img_path,
+            expected_sha256=self.img_sha256,
+            max_image_bytes=len(self.img_bytes) - 1,
+        )
+        self.assertEqual(res_over_img["status"], pkg.STATUS_FAIL)
+        self.assertEqual(res_over_img["reason"], pkg.FAIL_UNSAFE_IMAGE_PATH)
+
+        # Truly missing image & manifest still return STANDBY with exit code 0
+        rt_miss_img = os.path.join(self.tmpdir, "rt_miss_img")
+        rc_miss_img, data_miss_img, _ = self._run_ram_boot_cli(
+            [
+                "ram-boot",
+                "--image",
+                str(Path(self.tmpdir) / "truly_missing.img"),
+                "--expected-sha256",
+                self.img_sha256,
+                "--dry-run",
+            ],
+            rt_miss_img,
+        )
+        self.assertEqual(rc_miss_img, 0)
+        self.assertEqual(data_miss_img["status"], pkg.STATUS_STANDBY)
+        self.assertEqual(data_miss_img["reason"], pkg.STANDBY_IMAGE_MISSING)
+
+        rt_miss_man = os.path.join(self.tmpdir, "rt_miss_man")
+        rc_miss_man, data_miss_man, _ = self._run_ram_boot_cli(
+            [
+                "ram-boot",
+                "--image",
+                str(self.img_path),
+                "--sha256-manifest",
+                str(Path(self.tmpdir) / "truly_missing.sha256"),
+                "--dry-run",
+            ],
+            rt_miss_man,
+        )
+        self.assertEqual(rc_miss_man, 0)
+        self.assertEqual(data_miss_man["status"], pkg.STATUS_STANDBY)
+        self.assertEqual(data_miss_man["reason"], pkg.STANDBY_CHECKSUM_MISSING)
 
     def test_malformed_target_manifest_digest_fails_closed_via_unit_and_cli(self) -> None:
         corrupt_manifest = Path(self.tmpdir) / "corrupt.sha256"
@@ -1508,6 +1665,49 @@ class TestLteParityGate(unittest.TestCase):
         self.assertEqual(res["verdict"], pkg.VERDICT_FAIL_DIAG_GAP_BLOCKING)
         self.assertFalse(res["graduation_allowed"])
         self.assertEqual(sorted(res["missing_diag_frames"]), ["0xB0C0", "0xB112"])
+
+    def test_qmi_observation_loader_rejects_oversized_non_utf8_and_special_files(self) -> None:
+        tmpdir = tempfile.mkdtemp(prefix="mainline_qmi_io_test_")
+        try:
+            oversized = Path(tmpdir) / "oversized_qmi.json"
+            oversized.write_bytes(b" " * (pkg.DEFAULT_MAX_JSON_READ_BYTES + 1))
+            with self.assertRaises(ValueError):
+                lte_parity_gate.load_qmi_observation_file(oversized)
+
+            non_utf8 = Path(tmpdir) / "non_utf8_qmi.json"
+            non_utf8.write_bytes(b"\xff\xfe{}")
+            with self.assertRaises(ValueError):
+                lte_parity_gate.load_qmi_observation_file(non_utf8)
+
+            valid_qmi = Path(tmpdir) / "valid_qmi.json"
+            valid_qmi.write_text('{"qmi_fields": {}}', encoding="utf-8")
+            sym_qmi = Path(tmpdir) / "sym_qmi.json"
+            os.symlink(valid_qmi, sym_qmi)
+            fifo_qmi = Path(tmpdir) / "qmi.fifo"
+            os.mkfifo(fifo_qmi)
+            dir_qmi = Path(tmpdir) / "qmi_dir"
+            dir_qmi.mkdir()
+
+            special_paths = [sym_qmi, fifo_qmi, dir_qmi]
+            if os.path.exists("/dev/null"):
+                special_paths.append(Path("/dev/null"))
+            for sp in special_paths:
+                with self.assertRaises(ValueError, msg=f"Expected ValueError for {sp}"):
+                    lte_parity_gate.load_qmi_observation_file(sp)
+
+            # End-to-end CLI returns structured FAIL and exit code 1 for oversized and FIFO
+            runtime_root = os.path.join(tmpdir, "rt_qmi_io")
+            env = {pkg.ENV_OPT_IN: "1", ENV_RUNTIME_ROOT: runtime_root}
+            for bad_path in (oversized, non_utf8, fifo_qmi):
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = probe.main(["parity", "--qmi-observation", str(bad_path)], env=env)
+                self.assertEqual(rc, 1)
+                data = json.loads(buf.getvalue())
+                self.assertEqual(data["status"], pkg.STATUS_FAIL)
+                self.assertEqual(data["reason"], pkg.FAIL_QMI_OBSERVATION_INVALID)
+        finally:
+            shutil.rmtree(tmpdir, ignore_errors=True)
 
 
 class TestFeasibilityMatrixAndIsolation(unittest.TestCase):
