@@ -155,6 +155,7 @@ class TestHistsApiIndexedDownsampling(unittest.TestCase):
         deck_server.s2_db = tracked_s2_db
 
         for path in ("/api/hists", "/api/hists?mins=40", "/api/hists?mins=360", "/api/hists?mins=1440"):
+            deck_server.invalidate_graph_snapshot_cache(("hists",))
             traced.clear()
             raw = self._get_raw(path)
             self.assertEqual(
