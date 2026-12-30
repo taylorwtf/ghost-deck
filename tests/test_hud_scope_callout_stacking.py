@@ -229,8 +229,17 @@ class TestHudScopeCalloutStackingBrowser(unittest.TestCase):
         page.wait_for_timeout(350)
         return ctx, page, errors
 
-    def _trace_frame(self, page, wifi_list, lte_list, watch_keys, sim_now=1766000000000):
-        """Render one hudScopeLoop frame while recording stems, diamonds, callout boxes, pills, and text."""
+    def _trace_frame(
+        self,
+        page,
+        wifi_list,
+        lte_list,
+        watch_keys,
+        sim_now=1766000000000,
+        hover_key=None,
+        pinned_key=None,
+    ):
+        """Render one hudScopeLoop frame while recording stems, diamonds, squares, focus rings, boxes, pills, and text."""
         return page.evaluate(
             """(cfg) => {
                 var origDateNow = Date.now;
@@ -242,6 +251,7 @@ class TestHudScopeCalloutStackingBrowser(unittest.TestCase):
                     beginPath: ctx.beginPath,
                     moveTo: ctx.moveTo,
                     lineTo: ctx.lineTo,
+                    arc: ctx.arc,
                     closePath: ctx.closePath,
                     stroke: ctx.stroke,
                     fill: ctx.fill,
@@ -251,11 +261,13 @@ class TestHudScopeCalloutStackingBrowser(unittest.TestCase):
                 };
                 var seq = 0;
                 var curPath = [];
+                var curArc = null;
                 var curClosed = false;
                 var curDash = [];
                 var stems = [];
                 var diamonds = [];
                 var squares = [];
+                var focusRings = [];
                 var boxes = [];
                 var pills = [];
                 var freqChips = [];
@@ -268,7 +280,8 @@ class TestHudScopeCalloutStackingBrowser(unittest.TestCase):
                     for (var wi = 0; wi < cfg.watchKeys.length; wi++) {
                         window.WATCH[cfg.watchKeys[wi]] = 1;
                     }
-                    window.HUD_HOVER = null;
+                    window.HUD_HOVER = cfg.hoverKey || null;
+                    window.HUD_PINNED_LOCK = cfg.pinnedKey || null;
                     window.HISTS = {};
                     var wifi = cfg.wifi.map(function(w) {
                         return {
@@ -298,6 +311,7 @@ class TestHudScopeCalloutStackingBrowser(unittest.TestCase):
 
                     ctx.beginPath = function() {
                         curPath = [];
+                        curArc = null;
                         curClosed = false;
                         return orig.beginPath.apply(this, arguments);
                     };
@@ -308,6 +322,10 @@ class TestHudScopeCalloutStackingBrowser(unittest.TestCase):
                     ctx.lineTo = function(x, y) {
                         curPath.push([x, y]);
                         return orig.lineTo.apply(this, arguments);
+                    };
+                    ctx.arc = function(x, y, r) {
+                        curArc = { x: x, y: y, r: r };
+                        return orig.arc.apply(this, arguments);
                     };
                     ctx.closePath = function() {
                         curClosed = true;
@@ -323,12 +341,20 @@ class TestHudScopeCalloutStackingBrowser(unittest.TestCase):
                     ctx.stroke = function() {
                         seq++;
                         var st = String(this.strokeStyle).toLowerCase();
-                        if ((st === "#e21b79" || st === "rgba(45, 204, 211, 0.82)") && !curClosed && curPath.length >= 2 && curPath.length <= 3) {
+                        if ((st === "#e21b79" || st === "#2dccd3" || st === "rgba(45, 204, 211, 0.82)") && !curClosed && !curArc && curPath.length >= 2 && curPath.length <= 3) {
                             stems.push({
                                 seq: seq,
                                 style: st,
                                 dash: curDash.slice(),
                                 pts: curPath.map(function(p) { return [p[0], p[1]]; })
+                            });
+                        } else if (st === "#2dccd3" && curArc && Math.abs(curArc.r - 9) < 0.01) {
+                            focusRings.push({
+                                seq: seq,
+                                cx: curArc.x,
+                                cy: curArc.y,
+                                r: curArc.r,
+                                lineWidth: this.lineWidth
                             });
                         }
                         return orig.stroke.apply(this, arguments);
@@ -407,11 +433,16 @@ class TestHudScopeCalloutStackingBrowser(unittest.TestCase):
                         stems: stems,
                         diamonds: diamonds,
                         squares: squares,
+                        focusRings: focusRings,
                         boxes: boxes,
                         pills: pills,
                         freqChips: freqChips,
                         texts: texts,
                         dashAfterLastStem: dashAfterLastStem,
+                        overflowPill: window.HUD_OVERFLOW_PILL ? {
+                            label: window.HUD_OVERFLOW_PILL.label,
+                            keys: window.HUD_OVERFLOW_PILL.keys.slice()
+                        } : null,
                         plot: {
                             W: hp.W,
                             H: hp.H,
@@ -424,13 +455,26 @@ class TestHudScopeCalloutStackingBrowser(unittest.TestCase):
                             topY: hp.baseNear - hp.peakH
                         },
                         peaks: window.HUD_PEAKS.map(function(p) {
-                            return { x: p.x, y: p.y, ey: Math.max(Math.max(12, hp.baseNear - hp.peakH), p.y), hot: p.hot, watched: p.watched, sig: p.sig, id: p.c.id };
+                            return {
+                                x: p.x,
+                                y: p.y,
+                                ey: Math.max(Math.max(12, hp.baseNear - hp.peakH), p.y),
+                                hot: p.hot,
+                                watched: p.watched,
+                                hovered: p.hovered,
+                                pinned: p.pinned,
+                                focused: p.focused,
+                                sig: p.sig,
+                                id: p.c.id,
+                                skey: p.c.skey
+                            };
                         })
                     };
                 } finally {
                     ctx.beginPath = orig.beginPath;
                     ctx.moveTo = orig.moveTo;
                     ctx.lineTo = orig.lineTo;
+                    ctx.arc = orig.arc;
                     ctx.closePath = orig.closePath;
                     ctx.stroke = orig.stroke;
                     ctx.fill = orig.fill;
@@ -440,7 +484,14 @@ class TestHudScopeCalloutStackingBrowser(unittest.TestCase):
                     Date.now = origDateNow;
                 }
             }""",
-            {"wifi": wifi_list, "lte": lte_list, "watchKeys": watch_keys, "simNow": sim_now},
+            {
+                "wifi": wifi_list,
+                "lte": lte_list,
+                "watchKeys": watch_keys,
+                "simNow": sim_now,
+                "hoverKey": hover_key,
+                "pinnedKey": pinned_key,
+            },
         )
 
     def test_six_clustered_watched_24ghz_emitters_layering_and_anchors(self):
@@ -1034,6 +1085,187 @@ class TestHudScopeCalloutStackingBrowser(unittest.TestCase):
                     if _rects_overlap(b_rect, sq_rect):
                         peak_tip_overlaps += 1
             self.assertEqual(peak_tip_overlaps, 0, "Zero callout boxes may overlap watched diamonds or unwatched peak tips")
+        finally:
+            ctx.close()
+
+    def test_non_hot_hidden_ssid_renders_peak_square_without_callout_slot(self):
+        ctx, page, errors = self._open_hud_page(viewport={"width": 1280, "height": 800})
+        try:
+            wifi = [
+                {"bssid": "aa:bb:cc:aa:00:01", "ssid": "<hidden>", "mhz": 2437, "chan": 6, "rssi": -42},
+                {"bssid": "aa:bb:cc:aa:00:02", "ssid": "", "mhz": 5180, "chan": 36, "rssi": -46},
+                {"bssid": "aa:bb:cc:aa:00:03", "ssid": "CORP-AP", "mhz": 2412, "chan": 1, "rssi": -50},
+                {"bssid": "aa:bb:cc:aa:00:04", "ssid": "LAB-5G", "mhz": 5745, "chan": 149, "rssi": -54},
+            ]
+            trace = self._trace_frame(page, wifi, [], [])
+            self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
+
+            self.assertEqual(len(trace["peaks"]), 4)
+            self.assertEqual(len(trace["squares"]), 4, "Every non-hot peak including <hidden> and empty SSID must render a 4x4 square")
+            self.assertEqual(len(trace["diamonds"]), 0)
+            self.assertEqual(len(trace["boxes"]), 2, "Non-hot hidden emitters must not consume callout box slots")
+
+            box_texts = [t["text"] for t in trace["texts"]]
+            self.assertFalse(any("<hidden>" in txt for txt in box_texts))
+
+            # Verify each hidden peak has a matching 4x4 square at its exact peak coordinates
+            for skey in ("w:aa:bb:cc:aa:00:01", "w:aa:bb:cc:aa:00:02"):
+                pk = next(p for p in trace["peaks"] if p["skey"] == skey)
+                matched_sq = [
+                    sq for sq in trace["squares"]
+                    if abs(sq["cx"] - pk["x"]) < 0.5 and abs(sq["cy"] - pk["ey"]) < 0.5
+                ]
+                self.assertEqual(len(matched_sq), 1, f"Expected 4x4 peak square for {skey}")
+
+            # Verify markerBoxes collision registration prevents callout boxes from occluding hidden squares
+            for box in trace["boxes"]:
+                b_rect = (box["x"], box["y"], box["x"] + box["w"], box["y"] + box["h"])
+                for sq in trace["squares"]:
+                    sq_rect = (sq["cx"] - 2.0, sq["cy"] - 2.0, sq["cx"] + 2.0, sq["cy"] + 2.0)
+                    self.assertFalse(_rects_overlap(b_rect, sq_rect), "Callout box must not occlude hidden peak square")
+
+            # Hovering the <hidden> emitter promotes it to a hot diamond + 9px cyan focus ring
+            hover_trace = self._trace_frame(page, wifi, [], [], hover_key="w:aa:bb:cc:aa:00:01")
+            self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
+            self.assertEqual(len(hover_trace["squares"]), 3)
+            self.assertEqual(len(hover_trace["diamonds"]), 1)
+            self.assertEqual(len(hover_trace["focusRings"]), 1)
+            self.assertAlmostEqual(hover_trace["focusRings"][0]["r"], 9.0, places=2)
+            self.assertAlmostEqual(hover_trace["focusRings"][0]["lineWidth"], 1.5, places=2)
+        finally:
+            ctx.close()
+
+    def test_unplaced_hovered_unwatched_peak_renders_diamond_and_focus_ring(self):
+        ctx, page, errors = self._open_hud_page(viewport={"width": 420, "height": 800})
+        try:
+            # Top-row -10 dBm watched peaks across all 3 bands have markerBoxes reaching topLaneY (66-6=60 < 62),
+            # and dense lower-row peaks fill all remaining vertical lanes so callout placement fails (overlap=true).
+            lte = [
+                {"pci": 101, "earfcn": 500, "rsrp": -10},
+                {"pci": 102, "earfcn": 500, "rsrp": -35},
+                {"pci": 103, "earfcn": 500, "rsrp": -60},
+                {"pci": 104, "earfcn": 500, "rsrp": -85},
+                {"pci": 201, "earfcn": 5110, "rsrp": -10},
+                {"pci": 202, "earfcn": 5110, "rsrp": -35},
+                {"pci": 203, "earfcn": 5110, "rsrp": -60},
+                {"pci": 204, "earfcn": 5110, "rsrp": -85},
+            ]
+            wifi = [
+                {"bssid": f"aa:bb:cc:bb:00:{idx:02x}", "ssid": f"AP_{idx:02d}", "mhz": mhz, "chan": 6, "rssi": rssi}
+                for idx, (mhz, rssi) in enumerate([
+                    (2412, -10), (2437, -10), (2462, -10),
+                    (5180, -10), (5500, -10), (5825, -10),
+                    (2412, -35), (2437, -35), (2462, -35),
+                    (5180, -35), (5500, -35), (5825, -35),
+                    (2412, -60), (2437, -60), (2462, -60),
+                    (5180, -60), (5500, -60), (5825, -60),
+                    (2412, -85), (2437, -85), (2462, -85),
+                    (5180, -85), (5500, -85), (5825, -85),
+                ])
+            ]
+            # Make all top-row peaks watched EXCEPT AP_01 (2437 MHz, -10 dBm), which is hovered & unwatched
+            watch_keys = [
+                "c:101", "c:201",
+                "w:aa:bb:cc:bb:00:00",
+                "w:aa:bb:cc:bb:00:02",
+                "w:aa:bb:cc:bb:00:03",
+                "w:aa:bb:cc:bb:00:04",
+                "w:aa:bb:cc:bb:00:05",
+            ]
+            hover_key = "w:aa:bb:cc:bb:00:01"
+            trace = self._trace_frame(page, wifi, lte, watch_keys, hover_key=hover_key)
+            self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
+
+            hovered_pk = next(p for p in trace["peaks"] if p["skey"] == hover_key)
+            self.assertTrue(hovered_pk["hot"] and hovered_pk["hovered"] and not hovered_pk["watched"])
+            # Confirm the hovered unwatched peak's callout box was NOT placed
+            self.assertFalse(
+                any("[LOCK] AP_01" in t["text"] for t in trace["texts"]),
+                "Expected hovered unwatched peak to be unplaced in dense 420x800 plot",
+            )
+            # Pass 2 Loop 3 must render its magenta diamond and 9px cyan focus ring (lineWidth 1.5)
+            matched_diamonds = [
+                d for d in trace["diamonds"]
+                if abs(d["cx"] - hovered_pk["x"]) < 0.5 and abs(d["cy"] - hovered_pk["ey"]) < 0.5
+            ]
+            self.assertEqual(len(matched_diamonds), 1, "Unplaced hovered unwatched peak must render a magenta diamond")
+            self.assertEqual(len(trace["focusRings"]), 1, "Unplaced hovered unwatched peak must render a 9px cyan focus ring")
+            self.assertAlmostEqual(trace["focusRings"][0]["cx"], hovered_pk["x"], places=2)
+            self.assertAlmostEqual(trace["focusRings"][0]["cy"], hovered_pk["ey"], places=2)
+            self.assertAlmostEqual(trace["focusRings"][0]["r"], 9.0, places=2)
+            self.assertAlmostEqual(trace["focusRings"][0]["lineWidth"], 1.5, places=2)
+            # Unwatched peak must NEVER enter HUD_OVERFLOW_PILL
+            self.assertIsNotNone(trace["overflowPill"])
+            self.assertNotIn(hover_key, trace["overflowPill"]["keys"])
+            self.assertEqual(sorted(trace["overflowPill"]["keys"]), sorted(watch_keys))
+        finally:
+            ctx.close()
+
+    def test_unplaced_focused_watched_peak_renders_diamond_and_focus_ring(self):
+        ctx, page, errors = self._open_hud_page(viewport={"width": 420, "height": 800})
+        try:
+            lte = [
+                {"pci": 101, "earfcn": 500, "rsrp": -10},
+                {"pci": 102, "earfcn": 500, "rsrp": -35},
+                {"pci": 103, "earfcn": 500, "rsrp": -60},
+                {"pci": 104, "earfcn": 500, "rsrp": -85},
+                {"pci": 201, "earfcn": 5110, "rsrp": -10},
+                {"pci": 202, "earfcn": 5110, "rsrp": -35},
+                {"pci": 203, "earfcn": 5110, "rsrp": -60},
+                {"pci": 204, "earfcn": 5110, "rsrp": -85},
+            ]
+            wifi = [
+                {"bssid": f"aa:bb:cc:cc:00:{idx:02x}", "ssid": f"WP_{idx:02d}", "mhz": mhz, "chan": 6, "rssi": rssi}
+                for idx, (mhz, rssi) in enumerate([
+                    (2412, -10), (2437, -10), (2462, -10),
+                    (5180, -10), (5500, -10), (5825, -10),
+                    (2412, -35), (2437, -35), (2462, -35),
+                    (5180, -35), (5500, -35), (5825, -35),
+                    (2412, -60), (2437, -60), (2462, -60),
+                    (5180, -60), (5500, -60), (5825, -60),
+                    (2412, -85), (2437, -85), (2462, -85),
+                    (5180, -85), (5500, -85), (5825, -85),
+                ])
+            ]
+            watch_keys = [
+                "c:101", "c:201",
+                "w:aa:bb:cc:cc:00:00",
+                "w:aa:bb:cc:cc:00:01",
+                "w:aa:bb:cc:cc:00:02",
+                "w:aa:bb:cc:cc:00:03",
+                "w:aa:bb:cc:cc:00:04",
+                "w:aa:bb:cc:cc:00:05",
+            ]
+
+            # Case 1: unplaced hovered watched peak -> 9px cyan focus ring with lineWidth 1.5
+            trace_hover = self._trace_frame(page, wifi, lte, watch_keys, hover_key="w:aa:bb:cc:cc:00:01")
+            self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
+            hovered_pk = next(p for p in trace_hover["peaks"] if p["skey"] == "w:aa:bb:cc:cc:00:01")
+            self.assertFalse(
+                any("[LOCK] WP_01" in t["text"] for t in trace_hover["texts"]),
+                "Expected hovered watched peak to be unplaced in dense 420x800 plot",
+            )
+            self.assertEqual(len(trace_hover["diamonds"]), len(watch_keys), "All watched peaks must render magenta diamonds")
+            self.assertEqual(len(trace_hover["focusRings"]), 1, "Unplaced hovered watched peak must render a 9px cyan focus ring")
+            self.assertAlmostEqual(trace_hover["focusRings"][0]["cx"], hovered_pk["x"], places=2)
+            self.assertAlmostEqual(trace_hover["focusRings"][0]["cy"], hovered_pk["ey"], places=2)
+            self.assertAlmostEqual(trace_hover["focusRings"][0]["lineWidth"], 1.5, places=2)
+            self.assertIsNotNone(trace_hover["overflowPill"])
+            self.assertEqual(sorted(trace_hover["overflowPill"]["keys"]), sorted(watch_keys))
+
+            # Case 2: unplaced pinned watched peak -> 9px cyan focus ring with lineWidth 2
+            trace_pin = self._trace_frame(page, wifi, lte, watch_keys, pinned_key="w:aa:bb:cc:cc:00:02")
+            self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
+            pinned_pk = next(p for p in trace_pin["peaks"] if p["skey"] == "w:aa:bb:cc:cc:00:02")
+            self.assertFalse(
+                any("[LOCK] WP_02" in t["text"] for t in trace_pin["texts"]),
+                "Expected pinned watched peak to be unplaced in dense 420x800 plot",
+            )
+            self.assertEqual(len(trace_pin["diamonds"]), len(watch_keys), "All watched peaks must render magenta diamonds")
+            self.assertEqual(len(trace_pin["focusRings"]), 1, "Unplaced pinned watched peak must render a 9px cyan focus ring")
+            self.assertAlmostEqual(trace_pin["focusRings"][0]["cx"], pinned_pk["x"], places=2)
+            self.assertAlmostEqual(trace_pin["focusRings"][0]["cy"], pinned_pk["ey"], places=2)
+            self.assertAlmostEqual(trace_pin["focusRings"][0]["lineWidth"], 2.0, places=2)
         finally:
             ctx.close()
 

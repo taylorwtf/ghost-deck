@@ -40,7 +40,9 @@ class TestHudLteUnmappedStaticAndNode(unittest.TestCase):
     def test_strict_es5_syntax_and_no_1950_fallback(self):
         self.assertNotIn(":1950", self.norm_contacts_src)
         self.assertNotIn("1950", self.norm_contacts_src)
-        self.assertIn("hudMapBin(c0.mhz||2437,c0.type)", self.hud_loop_src)
+        self.assertNotIn("||2437", self.norm_contacts_src)
+        self.assertIn("hudMapBin(c0.mhz,c0.type)", self.hud_loop_src)
+        self.assertNotIn("||2437", self.hud_loop_src)
 
         forbidden = [
             (r"\bconst\b", "const"),
@@ -133,9 +135,10 @@ class TestHudLteUnmappedStaticAndNode(unittest.TestCase):
         self.assertEqual(by_id["PCI 103"]["freq"], "? / 2700")
         self.assertEqual(by_id["PCI 105"]["freq"], "-")
 
-        # Wi-Fi contacts keep measured or 2437 MHz fallback
+        # Wi-Fi contacts preserve measured MHz and keep mhz: null when unmapped
         self.assertEqual(by_id["CORP-AP"]["mhz"], 2437)
-        self.assertEqual(by_id["NO-MHZ-AP"]["mhz"], 2437)
+        self.assertIsNone(by_id["NO-MHZ-AP"]["mhz"])
+        self.assertEqual(by_id["NO-MHZ-AP"]["freq"], "- ch6")
 
     def test_hud_scope_loop_omits_unmapped_lte_peaks_and_plots_valid_emitters(self):
         script = """
@@ -205,7 +208,7 @@ class TestHudLteUnmappedStaticAndNode(unittest.TestCase):
         """
         res = self._run_node(script)
         peak_ids = [p["id"] for p in res["peaks"]]
-        self.assertEqual(set(peak_ids), {"PCI 201", "VALID-WIFI", "FALLBACK-WIFI"})
+        self.assertEqual(set(peak_ids), {"PCI 201", "VALID-WIFI"})
         for p in res["peaks"]:
             if p["id"] == "PCI 201":
                 self.assertEqual(p["bn"], res["expectedLteBin"])

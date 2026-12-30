@@ -123,8 +123,8 @@ class TestDeckCanvasKeyboardAndAriaStatic(unittest.TestCase):
         self.assertEqual(len(canvases), 14, f"Expected 14 canvases, found {len(canvases)}")
 
         decorative_ids = {"bootCanvas", "opCanvas"}
-        interactive_ids = {"hudScopeC", "field", "graphC"}
-        telemetry_ids = {"tlc", "spk", "heatC", "phyBig", "lteC", "wf", "heat", "sigC", "dwC"}
+        interactive_ids = {"hudScopeC", "field", "graphC", "wf"}
+        telemetry_ids = {"tlc", "spk", "heatC", "phyBig", "lteC", "heat", "sigC", "dwC"}
 
         seen_ids = set()
         for attrs, inner in canvases:
