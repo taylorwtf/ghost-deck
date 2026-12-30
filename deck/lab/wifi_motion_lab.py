@@ -62,6 +62,14 @@ try:
         select_layout_tier,
         wrap_text,
     )
+    from deck.lab.validation import (
+        argparse_non_negative_float,
+        argparse_positive_float,
+        require_bounded_float,
+        require_int,
+        require_non_negative_float,
+        require_positive_float,
+    )
     from deck.lab.wifi_sockets import (
         DEFAULT_VENDOR_WPA_SOCK,
         DEFAULT_WPA_SOCK_CANDIDATES,
@@ -90,6 +98,14 @@ except ImportError:  # pragma: no cover - direct script execution inside chroot
         resolve_terminal_width,
         select_layout_tier,
         wrap_text,
+    )
+    from validation import (  # type: ignore
+        argparse_non_negative_float,
+        argparse_positive_float,
+        require_bounded_float,
+        require_int,
+        require_non_negative_float,
+        require_positive_float,
     )
     from wifi_sockets import (  # type: ignore
         DEFAULT_VENDOR_WPA_SOCK,
@@ -593,13 +609,12 @@ class RssiSampler:
         scan_interval_s: float = DEFAULT_SCAN_INTERVAL_S,
         monotonic_fn: Callable[[], float] = time.monotonic,
     ) -> None:
-        if scan_interval_s <= 0:
-            raise ValueError("scan_interval_s must be > 0")
+        validated_scan_interval_s = require_positive_float(scan_interval_s, "scan_interval_s")
         self.wpa_client = wpa_client if wpa_client is not None else WpaSignalClient()
         self.proc_wireless_path = proc_wireless_path
         self.iface = iface
         self.unassociated_scan_mode = bool(unassociated_scan_mode)
-        self.scan_interval_s = float(scan_interval_s)
+        self.scan_interval_s = validated_scan_interval_s
         self._monotonic = monotonic_fn
         self._last_scan_mono: Optional[float] = None
         self._last_ambient_rows: Optional[List[Dict[str, Any]]] = None
@@ -748,6 +763,12 @@ class RssiSampler:
         return None, wpa_reason or proc_reason or "NO_LIVE_RSSI"
 
 
+def _require_unit_interval_positive(value: Any, name: str) -> float:
+    """Validate and return a finite, non-boolean float in (0.0, 1.0]."""
+    fval = require_positive_float(value, name)
+    return require_bounded_float(fval, name, max_value=1.0)
+
+
 @dataclasses.dataclass
 class DetectorConfig:
     window_s: float = DEFAULT_WINDOW_S
@@ -761,6 +782,27 @@ class DetectorConfig:
     ambient_top_k: int = DEFAULT_AMBIENT_TOP_K
     ambient_warmup_samples: int = DEFAULT_AMBIENT_WARMUP_SAMPLES
     ambient_short_window_s: float = DEFAULT_AMBIENT_SHORT_WINDOW_S
+
+    def __post_init__(self) -> None:
+        self.window_s = require_positive_float(self.window_s, "window_s")
+        self.short_window_s = require_positive_float(self.short_window_s, "short_window_s")
+        self.ewma_alpha = _require_unit_interval_positive(self.ewma_alpha, "ewma_alpha")
+        self.warmup_samples = require_int(self.warmup_samples, "warmup_samples", min_value=1)
+        self.variance_threshold = require_positive_float(
+            self.variance_threshold, "variance_threshold"
+        )
+        self.z_threshold = require_positive_float(self.z_threshold, "z_threshold")
+        self.min_std_dbm = require_positive_float(self.min_std_dbm, "min_std_dbm")
+        self.hysteresis_ratio = _require_unit_interval_positive(
+            self.hysteresis_ratio, "hysteresis_ratio"
+        )
+        self.ambient_top_k = require_int(self.ambient_top_k, "ambient_top_k", min_value=1)
+        self.ambient_warmup_samples = require_int(
+            self.ambient_warmup_samples, "ambient_warmup_samples", min_value=1
+        )
+        self.ambient_short_window_s = require_positive_float(
+            self.ambient_short_window_s, "ambient_short_window_s"
+        )
 
 
 class MotionDetector:
@@ -1793,29 +1835,26 @@ class WifiMotionLabDaemon:
         wall_time_fn: Callable[[], float] = time.time,
         sleep_fn: Callable[[float], None] = time.sleep,
     ) -> None:
-        if (
-            isinstance(poll_hz, bool)
-            or not isinstance(poll_hz, (int, float))
-            or not math.isfinite(poll_hz)
-            or poll_hz <= 0
-        ):
-            raise ValueError("poll_hz must be finite and > 0")
-        if not math.isfinite(state_heartbeat_s) or state_heartbeat_s < 0:
-            raise ValueError("state_heartbeat_s must be finite and >= 0")
-        if not math.isfinite(recent_obs_min_interval_s) or recent_obs_min_interval_s < 0:
-            raise ValueError("recent_obs_min_interval_s must be finite and >= 0")
-        if recent_obs_max_len < 1:
-            raise ValueError("recent_obs_max_len must be >= 1")
+        validated_poll_hz = require_positive_float(poll_hz, "poll_hz")
+        validated_state_heartbeat_s = require_non_negative_float(
+            state_heartbeat_s, "state_heartbeat_s"
+        )
+        validated_recent_obs_min_interval_s = require_non_negative_float(
+            recent_obs_min_interval_s, "recent_obs_min_interval_s"
+        )
+        validated_recent_obs_max_len = require_int(
+            recent_obs_max_len, "recent_obs_max_len", min_value=1
+        )
         self.sampler = sampler
         self.detector = detector
         self.state_path = state_path
         self.events_writer = events_writer or RotatingJsonlWriter(DEFAULT_EVENTS_FILE)
-        self.poll_hz = float(poll_hz)
+        self.poll_hz = validated_poll_hz
         self.interval_s = 1.0 / self.poll_hz
         self.log_samples = log_samples
-        self.state_heartbeat_s = float(state_heartbeat_s)
-        self.recent_obs_min_interval_s = float(recent_obs_min_interval_s)
-        self.recent_obs_max_len = int(recent_obs_max_len)
+        self.state_heartbeat_s = validated_state_heartbeat_s
+        self.recent_obs_min_interval_s = validated_recent_obs_min_interval_s
+        self.recent_obs_max_len = validated_recent_obs_max_len
         self._monotonic = monotonic_fn
         self._wall_time = wall_time_fn
         self._sleep = sleep_fn
@@ -2069,6 +2108,10 @@ class WifiMotionLabDaemon:
         max_samples: Optional[int] = None,
         duration_s: Optional[float] = None,
     ) -> None:
+        if max_samples is not None:
+            max_samples = require_int(max_samples, "max_samples", min_value=0)
+        if duration_s is not None:
+            duration_s = require_non_negative_float(duration_s, "duration_s")
         start_mono = self._monotonic()
         next_tick = start_mono
         try:
@@ -2102,14 +2145,28 @@ class WifiMotionLabDaemon:
                 self.sampler.close()
 
 
-def _parse_positive_finite_float(raw: str) -> float:
-    try:
-        value = float(raw)
-    except ValueError as exc:
-        raise argparse.ArgumentTypeError(f"invalid float value: {raw!r}") from exc
-    if not math.isfinite(value) or value <= 0:
-        raise argparse.ArgumentTypeError(f"must be finite and > 0, got {raw!r}")
-    return value
+def _argparse_bounded_int(*, min_value: int, name: str) -> Callable[[str], int]:
+    """Return an argparse ``type=`` converter enforcing integer >= ``min_value``."""
+
+    def _convert(raw: str) -> int:
+        try:
+            return require_int(raw, name, min_value=min_value, clamp=False)
+        except ValueError as exc:
+            raise argparse.ArgumentTypeError(str(exc)) from exc
+
+    return _convert
+
+
+def _argparse_unit_interval_positive(name: str) -> Callable[[str], float]:
+    """Return an argparse ``type=`` converter enforcing finite float in (0.0, 1.0]."""
+
+    def _convert(raw: str) -> float:
+        try:
+            return _require_unit_interval_positive(raw, name)
+        except ValueError as exc:
+            raise argparse.ArgumentTypeError(str(exc)) from exc
+
+    return _convert
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -2128,24 +2185,64 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--lockfile", default=DEFAULT_LOCKFILE, help="Non-blocking flock single-instance lockfile")
     p.add_argument(
         "--poll-hz",
-        type=_parse_positive_finite_float,
+        type=argparse_positive_float,
         default=DEFAULT_POLL_HZ,
         help="Polling rate in Hz (recommended 1-2)",
     )
     p.add_argument(
         "--state-heartbeat-s",
-        type=float,
+        type=argparse_non_negative_float,
         default=DEFAULT_STATE_HEARTBEAT_S,
         help="Minimum interval in seconds between steady-state JSON flushes (default: 3.0; transitions flush immediately)",
     )
-    p.add_argument("--window-s", type=float, default=DEFAULT_WINDOW_S, help="Sliding window seconds (default: 30)")
-    p.add_argument("--short-window-s", type=float, default=DEFAULT_SHORT_WINDOW_S, help="Short variance window seconds (5-15)")
-    p.add_argument("--ewma-alpha", type=float, default=DEFAULT_EWMA_ALPHA, help="EWMA smoothing factor (0-1)")
-    p.add_argument("--warmup-samples", type=int, default=DEFAULT_WARMUP_SAMPLES, help="Warm-up live samples before classification")
-    p.add_argument("--variance-threshold", type=float, default=DEFAULT_VARIANCE_THRESHOLD, help="Short-window variance threshold (dB^2)")
-    p.add_argument("--z-threshold", type=float, default=DEFAULT_Z_THRESHOLD, help="Absolute z-score threshold for MOTION")
-    p.add_argument("--max-events-bytes", type=int, default=DEFAULT_MAX_EVENTS_BYTES, help="Total disk cap for rotating JSONL logs in bytes")
-    p.add_argument("--backup-count", type=int, default=DEFAULT_BACKUP_COUNT, help="Number of rotated JSONL archive files")
+    p.add_argument(
+        "--window-s",
+        type=argparse_positive_float,
+        default=DEFAULT_WINDOW_S,
+        help="Sliding window seconds (default: 30)",
+    )
+    p.add_argument(
+        "--short-window-s",
+        type=argparse_positive_float,
+        default=DEFAULT_SHORT_WINDOW_S,
+        help="Short variance window seconds (5-15)",
+    )
+    p.add_argument(
+        "--ewma-alpha",
+        type=_argparse_unit_interval_positive("ewma-alpha"),
+        default=DEFAULT_EWMA_ALPHA,
+        help="EWMA smoothing factor (0-1]",
+    )
+    p.add_argument(
+        "--warmup-samples",
+        type=_argparse_bounded_int(min_value=1, name="warmup-samples"),
+        default=DEFAULT_WARMUP_SAMPLES,
+        help="Warm-up live samples before classification",
+    )
+    p.add_argument(
+        "--variance-threshold",
+        type=argparse_positive_float,
+        default=DEFAULT_VARIANCE_THRESHOLD,
+        help="Short-window variance threshold (dB^2)",
+    )
+    p.add_argument(
+        "--z-threshold",
+        type=argparse_positive_float,
+        default=DEFAULT_Z_THRESHOLD,
+        help="Absolute z-score threshold for MOTION",
+    )
+    p.add_argument(
+        "--max-events-bytes",
+        type=_argparse_bounded_int(min_value=512, name="max-events-bytes"),
+        default=DEFAULT_MAX_EVENTS_BYTES,
+        help="Total disk cap for rotating JSONL logs in bytes",
+    )
+    p.add_argument(
+        "--backup-count",
+        type=_argparse_bounded_int(min_value=0, name="backup-count"),
+        default=DEFAULT_BACKUP_COUNT,
+        help="Number of rotated JSONL archive files",
+    )
     p.add_argument("--transitions-only", action="store_true", help="Log only state transitions (skip per-sample JSONL records)")
     p.add_argument(
         "--log-samples",
@@ -2161,15 +2258,30 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--scan-interval-s",
-        type=float,
+        type=argparse_positive_float,
         default=DEFAULT_SCAN_INTERVAL_S,
         help="Minimum interval in seconds between active SCAN triggers in unassociated mode (default: 5.0)",
     )
-    p.add_argument("--duration-s", type=float, default=None, help="Optional max runtime in seconds (for soak tests)")
-    p.add_argument("--max-samples", type=int, default=None, help="Optional max poll iterations")
+    p.add_argument(
+        "--duration-s",
+        type=argparse_non_negative_float,
+        default=None,
+        help="Optional max runtime in seconds (for soak tests)",
+    )
+    p.add_argument(
+        "--max-samples",
+        type=_argparse_bounded_int(min_value=0, name="max-samples"),
+        default=None,
+        help="Optional max poll iterations",
+    )
     p.add_argument("--summary", action="store_true", help="Read-only CLI summary mode (inspect state without running daemon)")
     p.add_argument("--json", action="store_true", help="Output summary as JSON (used with --summary)")
-    p.add_argument("--recent", type=int, default=10, help="Number of recent transitions to display in --summary")
+    p.add_argument(
+        "--recent",
+        type=_argparse_bounded_int(min_value=0, name="recent"),
+        default=10,
+        help="Number of recent transitions to display in --summary",
+    )
     p.add_argument("--watch", action="store_true", help="Continuously refresh --summary every 1 s")
     return p
 
