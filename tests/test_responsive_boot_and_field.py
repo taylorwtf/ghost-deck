@@ -865,7 +865,7 @@ class TestResponsiveBootAndField(unittest.TestCase):
                 };
                 var origFillRect = CanvasRenderingContext2D.prototype.fillRect;
                 CanvasRenderingContext2D.prototype.fillRect = function(x, y, w, h) {
-                    if (this.canvas && this.canvas.id === 'bootCanvas' && this.fillStyle === '#0a101d' && w === 136 && h === 28) {
+                    if (this.canvas && this.canvas.id === 'bootCanvas' && this.fillStyle === '#0a101d' && w === 136 && (h === 28 || h === 18)) {
                         window.__bootCurFrame.boxes.push({ x: x, y: y, w: w, h: h });
                     }
                     return origFillRect.apply(this, arguments);
@@ -1128,6 +1128,196 @@ class TestResponsiveBootAndField(unittest.TestCase):
                         0.0,
                         f"Band B and Band C overlap at {width}x{height}: {lbl_b} vs {lbl_c}",
                     )
+                finally:
+                    ctx.close()
+
+    def test_boot_callouts_anchored_in_header_reserve_across_viewports(self):
+        viewports = [
+            (1920, 1200),
+            (1280, 800),
+            (1024, 600),
+            (360, 640),
+        ]
+        for width, height in viewports:
+            with self.subTest(viewport=f"{width}x{height}"):
+                ctx = self.browser.new_context(viewport={"width": width, "height": height})
+                page = ctx.new_page()
+                errors = []
+                page.on("pageerror", lambda err: errors.append(str(err)))
+                _install_api_stubs(page)
+                page.add_init_script(
+                    """
+                    (function() {
+                        window.__bootCurFrame = { boxes: [], stems: [] };
+                        window.__bootLastFrame = { boxes: [], stems: [] };
+                        var curPath = [];
+                        var origClearRect = CanvasRenderingContext2D.prototype.clearRect;
+                        CanvasRenderingContext2D.prototype.clearRect = function() {
+                            if (this.canvas && this.canvas.id === 'bootCanvas') {
+                                if (window.__bootCurFrame.boxes.length || window.__bootCurFrame.stems.length) {
+                                    window.__bootLastFrame = window.__bootCurFrame;
+                                }
+                                window.__bootCurFrame = { boxes: [], stems: [] };
+                            }
+                            return origClearRect.apply(this, arguments);
+                        };
+                        var origBeginPath = CanvasRenderingContext2D.prototype.beginPath;
+                        CanvasRenderingContext2D.prototype.beginPath = function() {
+                            if (this.canvas && this.canvas.id === 'bootCanvas') {
+                                curPath = [];
+                            }
+                            return origBeginPath.apply(this, arguments);
+                        };
+                        var origMoveTo = CanvasRenderingContext2D.prototype.moveTo;
+                        CanvasRenderingContext2D.prototype.moveTo = function(x, y) {
+                            if (this.canvas && this.canvas.id === 'bootCanvas') {
+                                curPath.push({ op: 'M', x: x, y: y });
+                            }
+                            return origMoveTo.apply(this, arguments);
+                        };
+                        var origLineTo = CanvasRenderingContext2D.prototype.lineTo;
+                        CanvasRenderingContext2D.prototype.lineTo = function(x, y) {
+                            if (this.canvas && this.canvas.id === 'bootCanvas') {
+                                curPath.push({ op: 'L', x: x, y: y });
+                            }
+                            return origLineTo.apply(this, arguments);
+                        };
+                        var origStroke = CanvasRenderingContext2D.prototype.stroke;
+                        CanvasRenderingContext2D.prototype.stroke = function() {
+                            if (
+                                this.canvas &&
+                                this.canvas.id === 'bootCanvas' &&
+                                String(this.strokeStyle).replace(/\\s+/g, '') === 'rgba(45,204,211,0.82)' &&
+                                curPath.length === 3
+                            ) {
+                                window.__bootCurFrame.stems.push(curPath.slice());
+                            }
+                            return origStroke.apply(this, arguments);
+                        };
+                        var origFillRect = CanvasRenderingContext2D.prototype.fillRect;
+                        CanvasRenderingContext2D.prototype.fillRect = function(x, y, w, h) {
+                            if (this.canvas && this.canvas.id === 'bootCanvas' && this.fillStyle === '#0a101d' && w === 136 && (h === 28 || h === 18)) {
+                                window.__bootCurFrame.boxes.push({ x: x, y: y, w: w, h: h });
+                            }
+                            return origFillRect.apply(this, arguments);
+                        };
+                    })();
+                    """
+                )
+                try:
+                    page.goto(self.base_url, wait_until="load")
+                    page.evaluate("document.fonts ? document.fonts.ready : Promise.resolve()")
+                    # Wait past initial acquisition sweep (1.48s) so all bins are armed
+                    page.wait_for_timeout(1700)
+                    page.route("**/api/stage2**", lambda route: route.abort())
+                    now_s = int(time.time())
+                    page.evaluate(
+                        """(payload) => {
+                            window.bootFeed(payload);
+                        }""",
+                        {
+                            "state": {
+                                "wifi": "LIVE",
+                                "lte": "STANDBY",
+                                "ble": "STANDBY",
+                                "gnss": "LIVE",
+                                "rtl_sdr": "STANDBY",
+                                "sdcard": "LIVE",
+                                "wifi_networks": 3,
+                                "lte_cells": [],
+                            },
+                            "wifi": [
+                                {
+                                    "bssid": "aa:bb:cc:dd:ee:21",
+                                    "ssid": "NearMax_14",
+                                    "rssi": -14,
+                                    "mhz": 2437,
+                                    "last": now_s,
+                                },
+                                {
+                                    "bssid": "aa:bb:cc:dd:ee:22",
+                                    "ssid": "Strong5G_22",
+                                    "rssi": -22,
+                                    "mhz": 5500,
+                                    "last": now_s,
+                                },
+                            ],
+                            "ring": ["ring_001.bin"],
+                        },
+                    )
+                    page.wait_for_timeout(450)
+                    snap = page.evaluate(
+                        """() => ({
+                            geom: window.__bootGeom,
+                            frame: window.__bootLastFrame
+                        })"""
+                    )
+                    self.assertEqual(errors, [], f"Unexpected page errors at {width}x{height}: {errors}")
+
+                    geom = snap["geom"]
+                    frame = snap["frame"]
+                    boxes = frame["boxes"]
+                    stems = frame["stems"]
+
+                    for key in ("headerReserve", "calloutY", "calloutH"):
+                        self.assertIn(key, geom, f"Missing {key} on window.__bootGeom at {width}x{height}")
+
+                    dbm10_y = geom["baseNear"] - geom["peakH"]
+                    min_y = geom["pTop"] + 22
+                    max_bot = dbm10_y - 4
+                    callout_y = geom["calloutY"]
+                    callout_h = geom["calloutH"]
+
+                    if (width, height) == (1920, 1200):
+                        self.assertEqual(callout_h, 28)
+                        self.assertEqual(callout_y, geom["pTop"] + 48)
+                    elif (width, height) == (1280, 800):
+                        self.assertEqual(callout_h, 18)
+
+                    if callout_h > 0:
+                        self.assertIn(callout_h, (18, 28))
+                        self.assertGreaterEqual(
+                            callout_y,
+                            min_y,
+                            f"calloutY {callout_y} overlaps plot header ({min_y}) at {width}x{height}",
+                        )
+                        self.assertLessEqual(
+                            callout_y + callout_h,
+                            max_bot,
+                            f"callout bottom {callout_y + callout_h} intrudes below -10 dBm reserve ({max_bot}) at {width}x{height}",
+                        )
+                        self.assertGreaterEqual(
+                            len(boxes),
+                            1,
+                            f"Expected at least 1 callout box at {width}x{height}, got {boxes}",
+                        )
+                        self.assertEqual(len(stems), len(boxes))
+                        expected_elbow_y = callout_y + round(callout_h / 2)
+                        for box in boxes:
+                            self.assertEqual(box["y"], callout_y)
+                            self.assertEqual(box["h"], callout_h)
+                            self.assertGreaterEqual(box["y"], min_y)
+                            self.assertLessEqual(box["y"] + box["h"], max_bot)
+                        for stem in stems:
+                            start_pt, elbow_pt, end_pt = stem
+                            self.assertEqual(elbow_pt["y"], expected_elbow_y)
+                            self.assertEqual(end_pt["y"], expected_elbow_y)
+                            self.assertGreaterEqual(
+                                start_pt["y"],
+                                elbow_pt["y"],
+                                f"Leader stem inverted downward at {width}x{height}: {stem}",
+                            )
+                    else:
+                        self.assertEqual(
+                            boxes,
+                            [],
+                            f"Expected suppressed callout boxes when calloutH == 0 at {width}x{height}",
+                        )
+                        self.assertEqual(
+                            stems,
+                            [],
+                            f"Expected suppressed leader stems when calloutH == 0 at {width}x{height}",
+                        )
                 finally:
                     ctx.close()
 

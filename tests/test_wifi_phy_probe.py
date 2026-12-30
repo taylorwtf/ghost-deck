@@ -461,6 +461,29 @@ class TestWifiPhyProbeParsers(unittest.TestCase):
         self.assertEqual(field_status["ftm_responder"], "OBSERVED")
         self.assertEqual(field_status["ftm_initiator"], "OBSERVED")
 
+    def test_parse_scan_results_filters_sentinel_rssi_and_deduplicates_bssids(self):
+        raw = (
+            "bssid / frequency / signal level / flags / ssid\n"
+            "AA:BB:CC:DD:EE:01\t5180\t-9999\t[WPA2-PSK-CCMP][ESS]\tSentinelFirst\n"
+            "AA:BB:CC:DD:EE:01\t5180\t-54\t[WPA2-PSK-CCMP][ESS]\tValidAfterSentinel\n"
+            "aa:bb:cc:dd:ee:01\t5180\t-48\t[WPA2-PSK-CCMP][ESS]\tMixedCaseDup\n"
+            "11:22:33:44:55:66\t2412\t0\t[ESS]\tZeroSentinel\n"
+            "11:22:33:44:55:67\t2412\t-121\t[ESS]\tTooLowSentinel\n"
+            "11:22:33:44:55:68\t2412\t1\t[ESS]\tPositiveSentinel\n"
+            "22:33:44:55:66:77\t2437\t-120\t[ESS]\tLowBoundAP\n"
+            "22:33:44:55:66:77\t2437\t-60\t[ESS]\tExactDup\n"
+            "33:44:55:66:77:88\t5200\t-1\t[ESS]\tHighBoundAP\n"
+        )
+        rows = wifi_phy_probe.parse_scan_results(raw)
+        self.assertEqual(
+            [(r["bssid"], r["rssi"], r["ssid"]) for r in rows],
+            [
+                ("AA:BB:CC:DD:EE:01", -54, "ValidAfterSentinel"),
+                ("22:33:44:55:66:77", -120, "LowBoundAP"),
+                ("33:44:55:66:77:88", -1, "HighBoundAP"),
+            ],
+        )
+
 
 class TestWifiPhyProbeRuntime(unittest.TestCase):
     def setUp(self):
@@ -1443,6 +1466,272 @@ class TestWifiPhyProbeRuntime(unittest.TestCase):
                 self.assertEqual(len(fh.readlines()), 1)
             with open(victim_path, "r", encoding="utf-8") as fh:
                 self.assertEqual(fh.read(), "UNTOUCHED_MAIN\n")
+        finally:
+            server.stop()
+
+    def test_sentinel_only_bss_reports_standby_no_live_wifi(self):
+        sock_path = os.path.join(self.tmpdir, "sentinel_bss_wlan0")
+        db_path = os.path.join(self.tmpdir, "sentinel_bss.db")
+        bssid_a = "02:00:00:00:07:01"
+        bssid_b = "02:00:00:00:07:02"
+        responses = {
+            "SIGNAL_POLL": "FAIL\n",
+            "SCAN_RESULTS": (
+                "bssid / frequency / signal level / flags / ssid\n"
+                f"{bssid_a}\t5180\t-55\t[WPA2-PSK-CCMP][ESS]\tSentinelAP\n"
+            ),
+            f"BSS {bssid_a}": (
+                f"bssid={bssid_a}\n"
+                "freq=5180\n"
+                "level=-9999\n"
+                "noise=9999\n"
+                "ssid=SentinelAP\n"
+            ),
+        }
+        server = _FakeWpaServer(sock_path, responses)
+        server.start()
+        conn = wifi_phy_probe.init_lab_db(db_path)
+        try:
+            # 1. Failing SIGNAL_POLL + sentinel-only BSS -> STANDBY / NO_LIVE_WIFI
+            cycle = wifi_phy_probe.probe_once(sock_path=sock_path, db_conn=conn, timeout=0.5)
+            self.assertEqual(cycle["status"], "STANDBY")
+            self.assertEqual(cycle["reason"], "NO_LIVE_WIFI")
+            self.assertEqual(cycle["bss_count"], 1)
+            self.assertIsNone(cycle["bss"][0]["rssi"])
+            self.assertIsNone(cycle["bss"][0]["noise"])
+            self.assertEqual(
+                conn.execute("SELECT status, bss_count FROM probe_cycles").fetchone(),
+                ("STANDBY", 1),
+            )
+            self.assertEqual(
+                conn.execute("SELECT rssi, noise FROM bss_phy").fetchone(),
+                (None, None),
+            )
+
+            # 2. Sentinel-only BSS followed by mid-cycle transport error -> STANDBY
+            responses["SCAN_RESULTS"] = (
+                "bssid / frequency / signal level / flags / ssid\n"
+                f"{bssid_a}\t5180\t-55\t[WPA2-PSK-CCMP][ESS]\tSentinelAP\n"
+                f"{bssid_b}\t5180\t-58\t[WPA2-PSK-CCMP][ESS]\tTimeoutAP\n"
+            )
+            responses[f"BSS {bssid_b}"] = None
+            cycle_err = wifi_phy_probe.probe_once(sock_path=sock_path, db_conn=conn, timeout=0.08)
+            self.assertEqual(cycle_err["status"], "STANDBY")
+            self.assertEqual(cycle_err["reason"], "WPA_CTRL_UNRESPONSIVE")
+            self.assertEqual(cycle_err["bss_count"], 1)
+
+            # 3. Valid noise alone on a BSS record still qualifies as LIVE
+            responses["SCAN_RESULTS"] = (
+                "bssid / frequency / signal level / flags / ssid\n"
+                f"{bssid_a}\t5180\t-55\t[WPA2-PSK-CCMP][ESS]\tNoiseOnlyAP\n"
+            )
+            responses[f"BSS {bssid_a}"] = (
+                f"bssid={bssid_a}\n"
+                "freq=5180\n"
+                "level=0\n"
+                "noise=-92\n"
+                "ssid=NoiseOnlyAP\n"
+            )
+            cycle_noise = wifi_phy_probe.probe_once(sock_path=sock_path, db_conn=conn, timeout=0.5)
+            self.assertEqual(cycle_noise["status"], "LIVE")
+            self.assertEqual(cycle_noise["reason"], "OK")
+            self.assertIsNone(cycle_noise["bss"][0]["rssi"])
+            self.assertEqual(cycle_noise["bss"][0]["noise"], -92)
+        finally:
+            conn.close()
+            server.stop()
+
+    def test_probe_once_deduplicates_and_filters_scan_results_before_bss_queries(self):
+        sock_path = os.path.join(self.tmpdir, "dedup_wlan0")
+        db_path = os.path.join(self.tmpdir, "dedup.db")
+        bssid_1_upper = "AA:BB:CC:DD:EE:01"
+        bssid_1_lower = "aa:bb:cc:dd:ee:01"
+        bssid_bad = "AA:BB:CC:DD:EE:02"
+        bssid_2 = "AA:BB:CC:DD:EE:03"
+        responses = {
+            "SIGNAL_POLL": "RSSI=-50\nFREQUENCY=5180\n",
+            "SCAN_RESULTS": (
+                "bssid / frequency / signal level / flags / ssid\n"
+                f"{bssid_1_upper}\t5180\t-52\t[WPA2-PSK-CCMP][ESS]\tAP1\n"
+                f"{bssid_1_lower}\t5180\t-55\t[WPA2-PSK-CCMP][ESS]\tAP1_Dup\n"
+                f"{bssid_bad}\t5180\t-9999\t[WPA2-PSK-CCMP][ESS]\tSentinelAP\n"
+                f"{bssid_2}\t2437\t-63\t[WPA2-PSK-CCMP][ESS]\tAP2\n"
+                f"{bssid_2.lower()}\t2437\t-64\t[WPA2-PSK-CCMP][ESS]\tAP2_Dup\n"
+            ),
+            f"BSS {bssid_1_upper}": f"bssid={bssid_1_upper}\nfreq=5180\nlevel=-52\nssid=AP1\n",
+            f"BSS {bssid_2}": f"bssid={bssid_2}\nfreq=2437\nlevel=-63\nssid=AP2\n",
+        }
+        server = _FakeWpaServer(sock_path, responses)
+        server.start()
+        conn = wifi_phy_probe.init_lab_db(db_path)
+        try:
+            cycle = wifi_phy_probe.probe_once(sock_path=sock_path, db_conn=conn, timeout=0.5)
+            self.assertEqual(cycle["status"], "LIVE")
+            self.assertEqual(cycle["bss_count"], 2)
+            self.assertEqual(
+                server.received_commands,
+                ["SIGNAL_POLL", "SCAN_RESULTS", f"BSS {bssid_1_upper}", f"BSS {bssid_2}"],
+            )
+            rows = conn.execute("SELECT bssid, rssi FROM bss_phy ORDER BY rowid").fetchall()
+            self.assertEqual(rows, [(bssid_1_upper, -52), (bssid_2, -63)])
+        finally:
+            conn.close()
+            server.stop()
+
+    def test_probe_once_max_bss_zero_and_invalid_bounds(self):
+        sock_path = os.path.join(self.tmpdir, "max_bss_wlan0")
+        bssid = "02:00:00:00:08:01"
+        responses = {
+            "SIGNAL_POLL": "RSSI=-48\nFREQUENCY=5180\n",
+            "SCAN_RESULTS": (
+                "bssid / frequency / signal level / flags / ssid\n"
+                f"{bssid}\t5180\t-54\t[WPA2-PSK-CCMP][ESS]\tZeroMaxAP\n"
+            ),
+            f"BSS {bssid}": f"bssid={bssid}\nfreq=5180\nlevel=-54\nssid=ZeroMaxAP\n",
+        }
+        server = _FakeWpaServer(sock_path, responses)
+        server.start()
+        try:
+            cycle = wifi_phy_probe.probe_once(sock_path=sock_path, timeout=0.5, max_bss=0)
+            self.assertEqual(cycle["status"], "LIVE")
+            self.assertEqual(cycle["reason"], "OK")
+            self.assertEqual(cycle["bss_count"], 0)
+            self.assertEqual(server.received_commands, ["SIGNAL_POLL", "SCAN_RESULTS"])
+        finally:
+            server.stop()
+
+        missing_sock = os.path.join(self.tmpdir, "absent_bounds_wlan0")
+        for bad_max_bss in (-1, -10, True, False, 1.5, "abc"):
+            with self.subTest(bad_max_bss=bad_max_bss):
+                with self.assertRaises(ValueError):
+                    wifi_phy_probe.probe_once(sock_path=missing_sock, max_bss=bad_max_bss)
+
+        for bad_timeout in (0, -1.0, float("nan"), float("inf"), float("-inf"), True):
+            with self.subTest(bad_timeout=bad_timeout):
+                with self.assertRaises(ValueError):
+                    wifi_phy_probe.probe_once(sock_path=missing_sock, timeout=bad_timeout)
+
+    def test_wpa_ctrl_session_timeout_validation_and_overflow_handling(self):
+        sock_path = os.path.join(self.tmpdir, "bounds_wlan0")
+        responses = {"SIGNAL_POLL": "RSSI=-50\nFREQUENCY=5180\n"}
+        server = _FakeWpaServer(sock_path, responses)
+        server.start()
+        try:
+            for bad_timeout in (0, -0.5, float("nan"), float("inf"), float("-inf"), True, False):
+                with self.subTest(init_timeout=bad_timeout):
+                    with self.assertRaises(ValueError):
+                        wifi_phy_probe.WpaCtrlSession(sock_path=sock_path, timeout=bad_timeout)
+
+            with wifi_phy_probe.WpaCtrlSession(sock_path=sock_path, timeout=0.5) as session:
+                for bad_timeout in (0, -1.0, float("nan"), float("inf"), float("-inf"), True):
+                    with self.subTest(cmd_timeout=bad_timeout):
+                        with self.assertRaises(ValueError):
+                            session.cmd("SIGNAL_POLL", timeout=bad_timeout)
+
+                # Huge finite timeout triggers OverflowError in socket.settimeout() and degrades cleanly
+                st_cmd, pl_cmd = session.cmd("SIGNAL_POLL", timeout=1e300)
+                self.assertEqual(st_cmd, "STANDBY")
+                self.assertTrue(pl_cmd.startswith("ERR "))
+
+            # OverflowError during open() is caught, socket cleaned up, and cmd() returns STANDBY
+            with wifi_phy_probe.WpaCtrlSession(sock_path=sock_path, timeout=1e300) as session:
+                self.assertIsNone(session._sock)
+                st_open, pl_open = session.cmd("SIGNAL_POLL")
+                self.assertEqual(st_open, "STANDBY")
+                self.assertTrue(pl_open.startswith("ERR "))
+        finally:
+            server.stop()
+
+    def test_main_cli_numeric_bounds_validation(self):
+        sock_path = os.path.join(self.tmpdir, "cli_bounds_wlan0")
+        db_path = os.path.join(self.tmpdir, "cli_bounds.db")
+        lock_path = os.path.join(self.tmpdir, "cli_bounds.lock")
+
+        invalid_flag_cases = [
+            ["--timeout", "0"],
+            ["--timeout", "-1"],
+            ["--timeout", "nan"],
+            ["--timeout", "inf"],
+            ["--timeout", "-inf"],
+            ["--interval", "0"],
+            ["--interval", "-0.5"],
+            ["--interval", "nan"],
+            ["--interval", "inf"],
+            ["--prune-interval", "0"],
+            ["--prune-interval", "-5"],
+            ["--prune-interval", "nan"],
+            ["--prune-interval", "inf"],
+            ["--duration", "-1"],
+            ["--duration", "nan"],
+            ["--duration", "inf"],
+            ["--duration", "-inf"],
+            ["--retention-s", "-1"],
+            ["--retention-s", "nan"],
+            ["--retention-s", "inf"],
+            ["--max-bss", "-1"],
+            ["--max-bss", "1.5"],
+            ["--max-bss", "nan"],
+        ]
+        for flags in invalid_flag_cases:
+            with self.subTest(flags=flags):
+                stderr_buf = io.StringIO()
+                with contextlib.redirect_stderr(stderr_buf):
+                    with self.assertRaises(SystemExit) as ctx:
+                        wifi_phy_probe.main(
+                            [
+                                "--sock",
+                                sock_path,
+                                "--db",
+                                db_path,
+                                "--lockfile",
+                                lock_path,
+                                "--once",
+                                *flags,
+                            ]
+                        )
+                self.assertEqual(ctx.exception.code, 2)
+
+        # Valid boundary values: --max-bss 0, --duration 0, --retention-s 0
+        bssid = "02:00:00:00:09:01"
+        responses = {
+            "SIGNAL_POLL": "RSSI=-49\nFREQUENCY=5180\n",
+            "SCAN_RESULTS": (
+                "bssid / frequency / signal level / flags / ssid\n"
+                f"{bssid}\t5180\t-52\t[WPA2-PSK-CCMP][ESS]\tCliBoundAP\n"
+            ),
+            f"BSS {bssid}": f"bssid={bssid}\nfreq=5180\nlevel=-52\nssid=CliBoundAP\n",
+        }
+        server = _FakeWpaServer(sock_path, responses)
+        server.start()
+        try:
+            stdout_buf = io.StringIO()
+            with contextlib.redirect_stdout(stdout_buf):
+                rc = wifi_phy_probe.main(
+                    [
+                        "--sock",
+                        sock_path,
+                        "--db",
+                        db_path,
+                        "--lockfile",
+                        lock_path,
+                        "--max-bss",
+                        "0",
+                        "--duration",
+                        "0",
+                        "--retention-s",
+                        "0",
+                        "--timeout",
+                        "0.5",
+                        "--interval",
+                        "0.5",
+                        "--prune-interval",
+                        "1.0",
+                        "--once",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            self.assertIn("status=LIVE bss=0", stdout_buf.getvalue())
+            self.assertEqual(server.received_commands, ["SIGNAL_POLL", "SCAN_RESULTS"])
         finally:
             server.stop()
 
