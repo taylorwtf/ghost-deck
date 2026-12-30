@@ -1135,6 +1135,264 @@ class TestCalibrateWorkerAndGates(unittest.TestCase):
         self.assertEqual(g2["status"], "PASS", g2)
         self.assertEqual(g2["calibrated_rooms"], 1)
 
+        # Omitted optional fields (variance_dbm2, std_dbm, perturbation_score) keep defaults
+        minimal_quiet = {"aa:bb:cc:dd:ee:01": {"mean_rssi_dbm": -60.0}}
+        minimal_prof = dict(
+            valid_prof,
+            bssid_profiles={"aa:bb:cc:dd:ee:01": {"sample_count": 3}},
+        )
+        self.assertTrue(is_room_calibrated(minimal_prof, minimal_quiet))
+
+        # Non-Mapping quiet_baseline entries must fail validation
+        for bad_q_entry in (None, [], "bad", 42):
+            self.assertFalse(
+                is_room_calibrated(valid_prof, {"aa:bb:cc:dd:ee:01": bad_q_entry})
+            )
+
+        # Invalid mean_rssi_dbm in quiet_baseline must fail validation
+        for bad_mean in (
+            None,
+            True,
+            False,
+            "-60.0",
+            0.0,
+            -125.0,
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+        ):
+            bad_q = {
+                "aa:bb:cc:dd:ee:01": {
+                    "mean_rssi_dbm": bad_mean,
+                    "variance_dbm2": 0.04,
+                    "std_dbm": 0.2,
+                }
+            }
+            self.assertFalse(is_room_calibrated(valid_prof, bad_q))
+        self.assertFalse(
+            is_room_calibrated(
+                valid_prof,
+                {"aa:bb:cc:dd:ee:01": {"variance_dbm2": 0.04, "std_dbm": 0.2}},
+            )
+        )
+
+        # Explicit invalid variance_dbm2 / std_dbm in quiet_baseline must fail validation
+        for bad_nonneg in (
+            None,
+            True,
+            False,
+            "0.2",
+            -0.01,
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+        ):
+            bad_var_q = {
+                "aa:bb:cc:dd:ee:01": {
+                    "mean_rssi_dbm": -60.0,
+                    "variance_dbm2": bad_nonneg,
+                    "std_dbm": 0.2,
+                }
+            }
+            self.assertFalse(is_room_calibrated(valid_prof, bad_var_q))
+            bad_std_q = {
+                "aa:bb:cc:dd:ee:01": {
+                    "mean_rssi_dbm": -60.0,
+                    "variance_dbm2": 0.04,
+                    "std_dbm": bad_nonneg,
+                }
+            }
+            self.assertFalse(is_room_calibrated(valid_prof, bad_std_q))
+
+        # Non-Mapping room bssid_profiles entries and invalid perturbation_score must fail
+        for bad_bssid_prof in (None, [], "bad", 1.0):
+            self.assertFalse(
+                is_room_calibrated(
+                    dict(valid_prof, bssid_profiles={"aa:bb:cc:dd:ee:01": bad_bssid_prof}),
+                    quiet,
+                )
+            )
+        for bad_pert in (
+            None,
+            True,
+            False,
+            "3.0",
+            -0.5,
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+        ):
+            bad_pert_prof = dict(
+                valid_prof,
+                bssid_profiles={
+                    "aa:bb:cc:dd:ee:01": {
+                        "perturbation_score": bad_pert,
+                        "sample_count": 3,
+                    }
+                },
+            )
+            self.assertFalse(is_room_calibrated(bad_pert_prof, quiet))
+
+        # In-memory scorer parity for NaN/Inf corrupt fields (cannot serialize via allow_nan=False)
+        nan_cal = {
+            "schema_version": SCHEMA_VERSION,
+            "floorplan": fp.to_dict(),
+            "quiet_baseline": {
+                "aa:bb:cc:dd:ee:01": {
+                    "mean_rssi_dbm": -60.0,
+                    "variance_dbm2": float("nan"),
+                    "std_dbm": 0.2,
+                },
+                "aa:bb:cc:dd:ee:02": {
+                    "mean_rssi_dbm": -58.0,
+                    "variance_dbm2": 0.04,
+                    "std_dbm": 0.2,
+                },
+            },
+            "rooms": {
+                "kitchen": valid_prof,
+                "bedroom": dict(
+                    valid_prof,
+                    room_id="bedroom",
+                    bssid_profiles={
+                        "aa:bb:cc:dd:ee:02": {
+                            "perturbation_score": float("inf"),
+                            "sample_count": 3,
+                        }
+                    },
+                ),
+            },
+        }
+        nan_scorer = RoomOccupancyScorer(floorplan=fp, calibration=nan_cal)
+        nan_state = nan_scorer.score(
+            {
+                "aa:bb:cc:dd:ee:01": {"rssi_dbm": -60.0, "variance_dbm2": 0.04},
+                "aa:bb:cc:dd:ee:02": {"rssi_dbm": -58.0, "variance_dbm2": 0.04},
+            },
+            sample_ts=now,
+            now=now,
+        )
+        self.assertEqual(nan_state["overall_state"], STATE_STANDBY)
+        self.assertEqual(nan_state["reason"], REASON_UNCALIBRATED)
+        nan_by_id = {r["room_id"]: r for r in nan_state["rooms"]}
+        self.assertEqual(nan_by_id["kitchen"]["reason"], REASON_UNCALIBRATED)
+        self.assertEqual(nan_by_id["bedroom"]["reason"], REASON_UNCALIBRATED)
+
+        # Gate 2 + scorer parity: three corrupted rooms fail calibration and report UNCALIBRATED,
+        # while a room with mixed valid + corrupt BSSIDs remains calibrated and skips only the corrupt entry.
+        mixed_quiet = {
+            "aa:bb:cc:dd:ee:01": {
+                "mean_rssi_dbm": -60.0,
+                "variance_dbm2": 0.04,
+                "std_dbm": 0.2,
+                "sample_count": 5,
+            },
+            "aa:bb:cc:dd:ee:02": "corrupt-not-a-mapping",
+            "aa:bb:cc:dd:ee:03": {
+                "mean_rssi_dbm": -55.0,
+                "variance_dbm2": -0.5,
+                "std_dbm": 0.2,
+            },
+            "aa:bb:cc:dd:ee:04": {
+                "mean_rssi_dbm": 0.0,
+                "variance_dbm2": 0.04,
+                "std_dbm": 0.2,
+            },
+        }
+        mixed_prof = dict(
+            valid_prof,
+            room_id="kitchen",
+            bssid_profiles={
+                "aa:bb:cc:dd:ee:01": {"perturbation_score": 3.0, "sample_count": 3},
+                "aa:bb:cc:dd:ee:02": {"perturbation_score": 2.0, "sample_count": 3},
+                "aa:bb:cc:dd:ee:03": {"perturbation_score": -1.0, "sample_count": 3},
+            },
+        )
+        self.assertTrue(is_room_calibrated(mixed_prof, mixed_quiet))
+
+        corrupt_dir = self.tmpdir / "g2_corrupt_bssid_parity"
+        corrupt_dir.mkdir()
+        corrupt_cal = {
+            "schema_version": SCHEMA_VERSION,
+            "floorplan": fp.to_dict(),
+            "quiet_baseline": mixed_quiet,
+            "rooms": {
+                "kitchen": mixed_prof,
+                "closet": dict(
+                    valid_prof,
+                    room_id="closet",
+                    bssid_profiles={
+                        "aa:bb:cc:dd:ee:02": {"perturbation_score": 2.0, "sample_count": 3}
+                    },
+                ),
+                "bathroom": dict(
+                    valid_prof,
+                    room_id="bathroom",
+                    bssid_profiles={
+                        "aa:bb:cc:dd:ee:03": {"perturbation_score": 2.0, "sample_count": 3}
+                    },
+                ),
+                "bedroom": dict(
+                    valid_prof,
+                    room_id="bedroom",
+                    bssid_profiles={
+                        "aa:bb:cc:dd:ee:01": {
+                            "perturbation_score": -2.0,
+                            "sample_count": 3,
+                        }
+                    },
+                ),
+            },
+        }
+        write_json_atomic(corrupt_dir / "room_calibration.json", corrupt_cal)
+        corrupt_worker = rfmap_worker.RfmapInferenceWorker(out_dir=corrupt_dir)
+        corrupt_state = corrupt_worker.run_once(
+            {
+                "aa:bb:cc:dd:ee:01": {"rssi_dbm": -60.0, "variance_dbm2": 0.04},
+                "aa:bb:cc:dd:ee:02": {"rssi_dbm": -58.0, "variance_dbm2": 0.04},
+                "aa:bb:cc:dd:ee:03": {"rssi_dbm": -55.0, "variance_dbm2": 0.04},
+            },
+            sample_ts=now,
+            now=now,
+        )
+        corrupt_by_id = {r["room_id"]: r for r in corrupt_state["rooms"]}
+        self.assertEqual(corrupt_by_id["kitchen"]["state"], STATE_QUIET)
+        self.assertEqual(corrupt_by_id["kitchen"]["matched_bssids"], 1)
+        for rid in ("closet", "bathroom", "bedroom"):
+            self.assertEqual(corrupt_by_id[rid]["state"], STATE_STANDBY)
+            self.assertEqual(corrupt_by_id[rid]["reason"], REASON_UNCALIBRATED)
+
+        g2_corrupt = rfmap_gates.evaluate_gate_2(corrupt_dir, now=now)
+        self.assertEqual(g2_corrupt["status"], "PASS", g2_corrupt)
+        self.assertEqual(g2_corrupt["calibrated_rooms"], 1)
+
+        # If only the three corrupted rooms exist, Gate 2 must FAIL with 0 calibrated rooms
+        all_corrupt_dir = self.tmpdir / "g2_all_corrupt_bssid_parity"
+        all_corrupt_dir.mkdir()
+        all_corrupt_cal = dict(
+            corrupt_cal,
+            rooms={
+                rid: corrupt_cal["rooms"][rid]
+                for rid in ("closet", "bathroom", "bedroom")
+            },
+        )
+        write_json_atomic(all_corrupt_dir / "room_calibration.json", all_corrupt_cal)
+        all_corrupt_worker = rfmap_worker.RfmapInferenceWorker(out_dir=all_corrupt_dir)
+        all_corrupt_state = all_corrupt_worker.run_once(
+            {
+                "aa:bb:cc:dd:ee:01": {"rssi_dbm": -60.0, "variance_dbm2": 0.04},
+                "aa:bb:cc:dd:ee:02": {"rssi_dbm": -58.0, "variance_dbm2": 0.04},
+                "aa:bb:cc:dd:ee:03": {"rssi_dbm": -55.0, "variance_dbm2": 0.04},
+            },
+            sample_ts=now,
+            now=now,
+        )
+        self.assertEqual(all_corrupt_state["overall_state"], STATE_STANDBY)
+        self.assertEqual(all_corrupt_state["reason"], REASON_UNCALIBRATED)
+        g2_all_corrupt = rfmap_gates.evaluate_gate_2(all_corrupt_dir, now=now)
+        self.assertEqual(g2_all_corrupt["status"], "FAIL", g2_all_corrupt)
+        self.assertEqual(g2_all_corrupt["calibrated_rooms"], 0)
+
     def test_gate_2_accepts_genuine_no_overlapping_bssids_standby_and_rejects_invalid_or_all_standby(
         self,
     ) -> None:
@@ -4853,7 +5111,7 @@ class TestCalibrationValidationAndFailClosedWorker(unittest.TestCase):
                 STATE_STANDBY,
                 f"perturbation_score={bad_pert!r} should degrade to STANDBY",
             )
-            self.assertEqual(p_res["reason"], REASON_NO_OVERLAPPING_BSSIDS)
+            self.assertEqual(p_res["reason"], REASON_UNCALIBRATED)
             self.assertIsNone(p_res["active_room"])
 
     def test_worker_survives_all_7_calibration_mutations_and_recovers(self) -> None:
@@ -4903,8 +5161,8 @@ class TestCalibrationValidationAndFailClosedWorker(unittest.TestCase):
             ("tablet_anchor_invalid", _mut_tablet_anchor_bad, REASON_UNCALIBRATED),
             ("rooms_non_list", _mut_rooms_bad, REASON_UNCALIBRATED),
             ("ap_anchor_missing_coords", _mut_ap_anchors_bad, REASON_UNCALIBRATED),
-            ("quiet_baseline_malformed", _mut_quiet_baseline_bad, REASON_NO_OVERLAPPING_BSSIDS),
-            ("bssid_profile_perturbation_str", _mut_bssid_profile_bad, REASON_NO_OVERLAPPING_BSSIDS),
+            ("quiet_baseline_malformed", _mut_quiet_baseline_bad, REASON_UNCALIBRATED),
+            ("bssid_profile_perturbation_str", _mut_bssid_profile_bad, REASON_UNCALIBRATED),
         ]
 
         out_dir = self.tmpdir / "worker_mutations"

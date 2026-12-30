@@ -239,6 +239,43 @@ def _is_finite_nonneg_number(value: Any) -> bool:
     return math.isfinite(v) and v >= 0.0
 
 
+def _parse_quiet_baseline_entry(
+    entry: Any,
+) -> Optional[Tuple[float, float, float]]:
+    """Parse a quiet_baseline BSSID entry into ``(mean, var, std)`` or None."""
+    if not isinstance(entry, Mapping):
+        return None
+    raw_q_mean = entry.get("mean_rssi_dbm")
+    if (
+        isinstance(raw_q_mean, bool)
+        or not isinstance(raw_q_mean, (int, float))
+        or not is_valid_rssi(raw_q_mean)
+    ):
+        return None
+    raw_q_var = entry.get("variance_dbm2", 0.0)
+    if not _is_finite_nonneg_number(raw_q_var):
+        return None
+    q_var = float(raw_q_var)
+    if "std_dbm" in entry:
+        raw_q_std = entry["std_dbm"]
+        if not _is_finite_nonneg_number(raw_q_std):
+            return None
+        q_std = float(raw_q_std)
+    else:
+        q_std = math.sqrt(q_var)
+    return float(raw_q_mean), q_var, q_std
+
+
+def _parse_room_bssid_perturbation(entry: Any) -> Optional[float]:
+    """Parse a room bssid_profiles entry into a finite non-negative perturbation or None."""
+    if not isinstance(entry, Mapping):
+        return None
+    raw_pert = entry.get("perturbation_score", 0.0)
+    if not _is_finite_nonneg_number(raw_pert):
+        return None
+    return float(raw_pert)
+
+
 def recompute_bssid_profile(
     profile_entry: Mapping[str, Any],
     quiet_entry: Mapping[str, Any],
@@ -458,7 +495,9 @@ def is_room_calibrated(
     if not isinstance(quiet_baseline, Mapping) or not quiet_baseline:
         return False
     return any(
-        bssid in quiet_baseline and isinstance(prof, Mapping)
+        bssid in quiet_baseline
+        and _parse_quiet_baseline_entry(quiet_baseline[bssid]) is not None
+        and _parse_room_bssid_perturbation(prof) is not None
         for bssid, prof in bssid_profs.items()
     )
 
@@ -766,28 +805,10 @@ class RoomOccupancyScorer:
             bssid = normalize_bssid(raw_bssid)
             if not bssid or bssid not in quiet_baseline or not isinstance(obs, Mapping):
                 continue
-            q = quiet_baseline[bssid]
-            if not isinstance(q, Mapping):
+            parsed_q = _parse_quiet_baseline_entry(quiet_baseline[bssid])
+            if parsed_q is None:
                 continue
-            raw_q_mean = q.get("mean_rssi_dbm")
-            if (
-                isinstance(raw_q_mean, bool)
-                or not isinstance(raw_q_mean, (int, float))
-                or not is_valid_rssi(raw_q_mean)
-            ):
-                continue
-            raw_q_var = q.get("variance_dbm2", 0.0)
-            if not _is_finite_nonneg_number(raw_q_var):
-                continue
-            q_var = float(raw_q_var)
-            if "std_dbm" in q:
-                raw_q_std = q["std_dbm"]
-                if not _is_finite_nonneg_number(raw_q_std):
-                    continue
-                q_std = float(raw_q_std)
-            else:
-                q_std = math.sqrt(q_var)
-            q_mean = float(raw_q_mean)
+            q_mean, q_var, q_std = parsed_q
 
             live_rssi = obs.get("rssi_dbm", obs.get("rssi"))
             live_var = obs.get("variance_dbm2", obs.get("variance"))
@@ -841,12 +862,12 @@ class RoomOccupancyScorer:
 
             overlap: Dict[str, float] = {}
             for b, p in bssid_profs.items():
-                if b not in live_perturbations or not isinstance(p, Mapping):
+                if b not in live_perturbations:
                     continue
-                raw_pert = p.get("perturbation_score", 0.0)
-                if not _is_finite_nonneg_number(raw_pert):
+                pert = _parse_room_bssid_perturbation(p)
+                if pert is None:
                     continue
-                overlap[b] = float(raw_pert)
+                overlap[b] = pert
             if not overlap:
                 standby_reasons[rid] = REASON_NO_OVERLAPPING_BSSIDS
                 continue
