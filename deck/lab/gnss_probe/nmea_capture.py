@@ -15,6 +15,7 @@ Enforces:
 from __future__ import annotations
 
 import errno
+import math
 import os
 import select
 import signal
@@ -147,12 +148,12 @@ def _parse_nmea_coord(raw: str, hemi: str, is_lon: bool) -> Optional[float]:
         minutes = float(raw_s[deg_digits:])
     except ValueError:
         return None
-    if minutes < 0.0 or minutes >= 60.0:
+    if deg < 0 or not math.isfinite(minutes) or minutes < 0.0 or minutes >= 60.0:
         return None
     val = deg + (minutes / 60.0)
     if hemi_u in ("S", "W"):
         val = -val
-    if abs(val) > max_abs:
+    if not math.isfinite(val) or abs(val) > max_abs:
         return None
     return round(val, 7)
 
@@ -172,9 +173,12 @@ def _safe_float(val: str) -> Optional[float]:
     if not s:
         return None
     try:
-        return float(s)
+        fval = float(s)
     except ValueError:
         return None
+    if not math.isfinite(fval):
+        return None
+    return fval
 
 
 def _format_nmea_utc_time(raw_time: str) -> Optional[str]:
@@ -1037,6 +1041,48 @@ class SelfHealingGnssCapture:
             self.last_state = state
         return snap
 
+    def _emit_safe_standby(
+        self,
+        state: str,
+        reason: str,
+        device: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Emit a ZERO-MOCK standby snapshot without allowing JSON ValueError to escape."""
+        try:
+            return self._emit_status(
+                state=state,
+                reason=reason,
+                device=device,
+                record=None,
+            )
+        except ValueError:
+            snap = build_status_snapshot(
+                state=state,
+                reason=reason,
+                device=device,
+                record=None,
+                fix_count=self.fix_count,
+                modem_audit_summary=None,
+                rss_mb=None,
+            )
+            try:
+                write_json_atomic(self.status_path, snap)
+            except ValueError:
+                pass
+            if state != self.last_state:
+                try:
+                    self._log_event(
+                        "state_transition",
+                        state=state,
+                        prev_state=self.last_state,
+                        device=device,
+                        reason=reason,
+                    )
+                except ValueError:
+                    pass
+                self.last_state = state
+            return snap
+
     def _sleep_interruptible(
         self,
         seconds: float,
@@ -1080,24 +1126,78 @@ class SelfHealingGnssCapture:
         if len(raw_buf) > 16384:
             del raw_buf[:-1024]
 
+        accepted: List[Dict[str, Any]] = []
         for rec in emitted:
             if rec.get("fix_valid"):
+                try:
+                    append_jsonl(self.jsonl_path, rec)
+                except ValueError as exc:
+                    try:
+                        self._log_event(
+                            "serialization_error",
+                            state=STATE_STANDBY_NO_FIX,
+                            device=device,
+                            error=str(exc),
+                        )
+                    except ValueError:
+                        pass
+                    self._emit_safe_standby(
+                        state=STATE_STANDBY_NO_FIX,
+                        reason=f"json_serialization_error: {exc}",
+                        device=device,
+                    )
+                    continue
                 self.fix_count += 1
-                append_jsonl(self.jsonl_path, rec)
-                self._emit_status(
-                    state=rec["state"],
-                    reason="verified_fix",
-                    device=device,
-                    record=rec,
-                )
+                try:
+                    self._emit_status(
+                        state=rec["state"],
+                        reason="verified_fix",
+                        device=device,
+                        record=rec,
+                    )
+                except ValueError as exc:
+                    try:
+                        self._log_event(
+                            "serialization_error",
+                            state=STATE_STANDBY_NO_FIX,
+                            device=device,
+                            error=str(exc),
+                        )
+                    except ValueError:
+                        pass
+                    self._emit_safe_standby(
+                        state=STATE_STANDBY_NO_FIX,
+                        reason=f"json_serialization_error: {exc}",
+                        device=device,
+                    )
+                    continue
+                accepted.append(rec)
             else:
-                self._emit_status(
-                    state=STATE_STANDBY_NO_FIX,
-                    reason="receiver_connected_no_fix",
-                    device=device,
-                    record=rec,
-                )
-        return emitted
+                try:
+                    self._emit_status(
+                        state=STATE_STANDBY_NO_FIX,
+                        reason="receiver_connected_no_fix",
+                        device=device,
+                        record=rec,
+                    )
+                except ValueError as exc:
+                    try:
+                        self._log_event(
+                            "serialization_error",
+                            state=STATE_STANDBY_NO_FIX,
+                            device=device,
+                            error=str(exc),
+                        )
+                    except ValueError:
+                        pass
+                    self._emit_safe_standby(
+                        state=STATE_STANDBY_NO_FIX,
+                        reason=f"json_serialization_error: {exc}",
+                        device=device,
+                    )
+                    continue
+                accepted.append(rec)
+        return accepted
 
     def run(
         self,
@@ -1233,6 +1333,28 @@ class SelfHealingGnssCapture:
                         state=STATE_STANDBY_NO_USB_SERIAL,
                         reason=f"usb_disconnected: {exc}",
                         device=None,
+                    )
+                    if not self._stop_event.is_set() and (
+                        max_cycles is None or cycles < max_cycles
+                    ):
+                        self._sleep_interruptible(backoff, deadline=deadline)
+                        backoff = min(self.max_backoff_s, backoff * 2.0)
+                except ValueError as exc:
+                    try:
+                        self._log_event(
+                            "serialization_error",
+                            state=STATE_STANDBY_NO_FIX,
+                            device=dev_path,
+                            error=str(exc),
+                        )
+                    except ValueError:
+                        pass
+                    reader.close()
+                    self._active_reader = None
+                    last_snap = self._emit_safe_standby(
+                        state=STATE_STANDBY_NO_FIX,
+                        reason=f"json_serialization_error: {exc}",
+                        device=dev_path,
                     )
                     if not self._stop_event.is_set() and (
                         max_cycles is None or cycles < max_cycles

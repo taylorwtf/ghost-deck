@@ -30,6 +30,13 @@ if __package__ in (None, ""):
         str(Path(__file__).resolve().parent.parent.parent.parent),
     )
 
+from deck.lab.gates import (
+    as_finite_number,
+    as_non_negative_int,
+    as_strict_int,
+    is_strict_false,
+    is_strict_true,
+)
 from deck.lab.gnss_probe import (
     DEFAULT_EVENTS_PATH,
     DEFAULT_JSONL_PATH,
@@ -58,22 +65,22 @@ def load_jsonl(path: Path) -> List[Dict[str, Any]]:
 
 def is_valid_3d_fix(rec: Dict[str, Any]) -> bool:
     """Return True iff ``rec`` is a valid 3D fix meeting Gate 1 field constraints."""
-    if not rec.get("fix_valid"):
+    if not isinstance(rec, dict):
         return False
-    lat = rec.get("lat")
-    lon = rec.get("lon")
-    alt = rec.get("alt")
-    sats = rec.get("sats")
-    cn0 = rec.get("cn0")
-    if lat is None or lon is None or alt is None or sats is None or cn0 is None:
+    if not is_strict_true(rec.get("fix_valid")):
         return False
-    try:
-        lat_f = float(lat)
-        lon_f = float(lon)
-        float(alt)
-        sats_i = int(sats)
-        cn0_f = float(cn0)
-    except (TypeError, ValueError):
+    lat_f = as_finite_number(rec.get("lat"))
+    lon_f = as_finite_number(rec.get("lon"))
+    alt_f = as_finite_number(rec.get("alt"))
+    sats_i = as_strict_int(rec.get("sats"))
+    cn0_f = as_finite_number(rec.get("cn0"))
+    if (
+        lat_f is None
+        or lon_f is None
+        or alt_f is None
+        or sats_i is None
+        or cn0_f is None
+    ):
         return False
     if not (-90.0 <= lat_f <= 90.0 and -180.0 <= lon_f <= 180.0):
         return False
@@ -145,8 +152,17 @@ def verify_zero_mock_status(status: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     """Verify status.json obeys ZERO-MOCK rules."""
     if status is None:
         return {"passed": False, "reason": "status.json missing or unreadable"}
+    if not isinstance(status, dict):
+        return {"passed": False, "reason": "status.json payload is not a JSON object"}
 
-    if int(status.get("synthetic_rows", 0)) != 0:
+    raw_synthetic = status.get("synthetic_rows", 0)
+    synthetic_rows = as_non_negative_int(raw_synthetic)
+    if synthetic_rows is None:
+        return {
+            "passed": False,
+            "reason": f"synthetic_rows is invalid: {raw_synthetic!r}",
+        }
+    if synthetic_rows != 0:
         return {"passed": False, "reason": "synthetic_rows is non-zero"}
 
     state = str(status.get("state", ""))
@@ -165,13 +181,46 @@ def verify_modem_audit_artifact(audit: Optional[Dict[str, Any]]) -> Dict[str, An
     """Verify modem_audit.json is read-only, never opened /dev/diag, and covers 0x1476-0x1478."""
     if audit is None:
         return {"passed": False, "reason": "modem_audit.json missing or unreadable"}
-    if audit.get("audit_mode") != "READ_ONLY" or audit.get("diag_opened") is not False:
+    if not isinstance(audit, dict):
+        return {"passed": False, "reason": "modem_audit.json payload is not a JSON object"}
+    if audit.get("audit_mode") != "READ_ONLY" or not is_strict_false(audit.get("diag_opened")):
         return {"passed": False, "reason": "modem audit was not strictly read-only"}
-    if int(audit.get("synthetic_rows", 0)) != 0:
+
+    raw_synthetic = audit.get("synthetic_rows", 0)
+    synthetic_rows = as_non_negative_int(raw_synthetic)
+    if synthetic_rows is None:
+        return {
+            "passed": False,
+            "reason": f"modem audit synthetic_rows is invalid: {raw_synthetic!r}",
+        }
+    if synthetic_rows != 0:
         return {"passed": False, "reason": "modem audit reported synthetic_rows != 0"}
 
-    diag = audit.get("diag_gnss") or {}
-    codes = {c.get("code_int") for c in (diag.get("log_codes") or []) if isinstance(c, dict)}
+    diag = audit.get("diag_gnss")
+    if not isinstance(diag, dict):
+        return {
+            "passed": False,
+            "reason": "modem audit diag_gnss section is missing or not a JSON object",
+        }
+    qmi_loc = audit.get("qmi_loc")
+    if not isinstance(qmi_loc, dict):
+        return {
+            "passed": False,
+            "reason": "modem audit qmi_loc section is missing or not a JSON object",
+        }
+
+    raw_log_codes = diag.get("log_codes")
+    if not isinstance(raw_log_codes, list):
+        return {
+            "passed": False,
+            "reason": "modem audit diag_gnss.log_codes is missing or not a list",
+        }
+    codes = set()
+    for entry in raw_log_codes:
+        if isinstance(entry, dict):
+            code_int = as_strict_int(entry.get("code_int"))
+            if code_int is not None:
+                codes.add(code_int)
     expected = set(DIAG_GNSS_LOG_CODES.keys())
     if not expected.issubset(codes):
         return {
@@ -188,7 +237,7 @@ def verify_modem_audit_artifact(audit: Optional[Dict[str, Any]]) -> Dict[str, An
         "passed": True,
         "reason": f"read-only modem audit verified (diag_state={diag.get('state')})",
         "diag_state": diag.get("state"),
-        "qmi_loc_readiness": (audit.get("qmi_loc") or {}).get("readiness"),
+        "qmi_loc_readiness": qmi_loc.get("readiness"),
     }
 
 
@@ -206,23 +255,41 @@ def verify_geojson_projection(records: Sequence[Dict[str, Any]]) -> Dict[str, An
             "feature_count": 0,
         }
 
+    validated_tuples = []
+    for r in valid_rows:
+        ts_f = as_finite_number(r.get("ts"))
+        lat_f = as_finite_number(r.get("lat"))
+        lon_f = as_finite_number(r.get("lon"))
+        alt_f = as_finite_number(r.get("alt"))
+        sats_i = as_strict_int(r.get("sats"))
+        cn0_f = as_finite_number(r.get("cn0"))
+        if ts_f is None:
+            return {
+                "passed": False,
+                "reason": "verified 3D fix row is missing or has non-finite ts field",
+                "feature_count": 0,
+            }
+        if (
+            lat_f is None
+            or lon_f is None
+            or alt_f is None
+            or sats_i is None
+            or cn0_f is None
+        ):
+            return {
+                "passed": False,
+                "reason": "verified 3D fix row has non-finite numeric fields",
+                "feature_count": 0,
+            }
+        validated_tuples.append((ts_f, lat_f, lon_f, alt_f, sats_i, cn0_f))
+
     conn = sqlite3.connect(":memory:")
     try:
         conn.execute(
             "CREATE TABLE gnss(ts REAL,lat REAL,lon REAL,alt REAL,sats INTEGER,cn0 REAL)"
         )
-        for r in valid_rows:
-            conn.execute(
-                "INSERT INTO gnss VALUES(?,?,?,?,?,?)",
-                (
-                    float(r["ts"]),
-                    float(r["lat"]),
-                    float(r["lon"]),
-                    float(r["alt"]),
-                    int(r["sats"]),
-                    float(r["cn0"]),
-                ),
-            )
+        for row_tuple in validated_tuples:
+            conn.execute("INSERT INTO gnss VALUES(?,?,?,?,?,?)", row_tuple)
         conn.commit()
 
         features: List[Dict[str, Any]] = []
@@ -242,19 +309,55 @@ def verify_geojson_projection(records: Sequence[Dict[str, Any]]) -> Dict[str, An
         "features": features,
         "meta": {"note": "coordinates only from live GNSS fixes; empty until fix feed exists"},
     }
-    # Validate GeoJSON structure
-    valid_feats = all(
-        f["type"] == "Feature"
-        and f["geometry"]["type"] == "Point"
-        and len(f["geometry"]["coordinates"]) == 2
-        and f["properties"]["sats"] >= MIN_SATS_3D
-        and f["properties"]["cn0"] > 0
-        for f in fc["features"]
-    )
+
+    def _is_valid_feature(feat: Dict[str, Any]) -> bool:
+        if feat.get("type") != "Feature":
+            return False
+        geom = feat.get("geometry")
+        props = feat.get("properties")
+        if not isinstance(geom, dict) or not isinstance(props, dict):
+            return False
+        if geom.get("type") != "Point":
+            return False
+        coords = geom.get("coordinates")
+        if not isinstance(coords, list) or len(coords) != 2:
+            return False
+        lon_v = as_finite_number(coords[0])
+        lat_v = as_finite_number(coords[1])
+        ts_v = as_finite_number(props.get("ts"))
+        alt_v = as_finite_number(props.get("alt"))
+        sats_v = as_strict_int(props.get("sats"))
+        cn0_v = as_finite_number(props.get("cn0"))
+        if (
+            lon_v is None
+            or lat_v is None
+            or ts_v is None
+            or alt_v is None
+            or sats_v is None
+            or cn0_v is None
+        ):
+            return False
+        return (
+            -180.0 <= lon_v <= 180.0
+            and -90.0 <= lat_v <= 90.0
+            and sats_v >= MIN_SATS_3D
+            and cn0_v > 0.0
+        )
+
+    valid_feats = all(_is_valid_feature(f) for f in fc["features"])
     if not valid_feats or not fc["features"]:
         return {
             "passed": False,
             "reason": "projected GeoJSON features failed structural validation",
+            "feature_count": len(fc["features"]),
+        }
+
+    try:
+        json.dumps(fc, allow_nan=False)
+    except (TypeError, ValueError) as exc:
+        return {
+            "passed": False,
+            "reason": f"projected GeoJSON failed strict JSON serialization: {exc}",
             "feature_count": len(fc["features"]),
         }
 

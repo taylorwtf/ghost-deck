@@ -53,6 +53,8 @@ from deck.lab.gnss_probe.nmea_capture import (
     UBX_ID_NAV_SAT,
     UBX_ID_NAV_SVINFO,
     UBX_NAV_PVT_LEN,
+    _parse_nmea_coord,
+    _safe_float,
     build_ubx_frame,
     compute_nmea_checksum,
     demux_gnss_stream,
@@ -67,9 +69,12 @@ from deck.lab.gnss_probe.nmea_capture import (
 )
 from deck.lab.gnss_probe.probe import run_hardware_preflight, run_probe
 from deck.lab.gnss_probe.verify import (
+    is_valid_3d_fix,
     verify_consecutive_fixes,
     verify_geojson_projection,
+    verify_modem_audit_artifact,
     verify_run,
+    verify_zero_mock_status,
 )
 
 
@@ -1875,6 +1880,263 @@ class TestSelfHealingRecoveryAndGates(unittest.TestCase):
                         cap.backoff_history,
                         [1.0, 2.0, 4.0, 8.0, 16.0, 30.0, 1.0, 2.0],
                     )
+
+
+class TestValidatorAndNmeaHardening(unittest.TestCase):
+    def _base_fix(self, **overrides: Any) -> Dict[str, Any]:
+        rec: Dict[str, Any] = {
+            "ts": 1700000000.0,
+            "fix_valid": True,
+            "lat": 37.7749,
+            "lon": -122.4194,
+            "alt": 15.4,
+            "sats": 8,
+            "cn0": 38.5,
+        }
+        rec.update(overrides)
+        return rec
+
+    def _base_modem_audit(self) -> Dict[str, Any]:
+        return {
+            "audit_mode": "READ_ONLY",
+            "diag_opened": False,
+            "synthetic_rows": 0,
+            "diag_gnss": {
+                "state": "DIAG_IDLE_MAINTENANCE_CANDIDATE",
+                "diag_busy": False,
+                "probe_allowed_now": True,
+                "log_codes": [{"code_int": code} for code in DIAG_GNSS_LOG_CODES.keys()],
+            },
+            "qmi_loc": {"readiness": "QMUX_GPS_SOCKET_PRESENT"},
+        }
+
+    def test_is_valid_3d_fix_rejects_nonfinite_bools_fractional_and_truthy_strings(self) -> None:
+        self.assertTrue(is_valid_3d_fix(self._base_fix()))
+        self.assertFalse(is_valid_3d_fix("not-a-dict"))  # type: ignore[arg-type]
+
+        invalid_cases = [
+            ("nan_lat", {"lat": float("nan")}),
+            ("inf_lat", {"lat": float("inf")}),
+            ("neg_inf_lon", {"lon": float("-inf")}),
+            ("nan_alt", {"alt": float("nan")}),
+            ("inf_alt", {"alt": float("inf")}),
+            ("nan_cn0", {"cn0": float("nan")}),
+            ("inf_cn0", {"cn0": float("inf")}),
+            ("bool_lat", {"lat": True}),
+            ("bool_lon", {"lon": False}),
+            ("bool_alt", {"alt": True}),
+            ("bool_cn0", {"cn0": True}),
+            ("bool_sats", {"sats": True}),
+            ("truthy_string_fix_valid", {"fix_valid": "yes"}),
+            ("int_fix_valid", {"fix_valid": 1}),
+            ("fractional_sats", {"sats": 4.5}),
+            ("inf_sats_no_overflow", {"sats": float("inf")}),
+            ("nan_sats", {"sats": float("nan")}),
+            ("string_lat", {"lat": "37.7749"}),
+        ]
+        for label, overrides in invalid_cases:
+            with self.subTest(case=label):
+                self.assertFalse(is_valid_3d_fix(self._base_fix(**overrides)))
+
+    def test_verify_zero_mock_status_handles_malformed_fields_cleanly(self) -> None:
+        valid_status = {
+            "state": STATE_LIVE_USB_NMEA,
+            "synthetic_rows": 0,
+            "lat": 37.7749,
+            "lon": -122.4194,
+            "alt": 15.4,
+        }
+        self.assertTrue(verify_zero_mock_status(valid_status)["passed"])
+
+        bad_inputs: List[Tuple[str, Any]] = [
+            ("none_status", None),
+            ("list_status", []),
+            ("string_status", "not-a-dict"),
+            ("synthetic_none", {**valid_status, "synthetic_rows": None}),
+            ("synthetic_string", {**valid_status, "synthetic_rows": "0"}),
+            ("synthetic_false_bool", {**valid_status, "synthetic_rows": False}),
+            ("synthetic_true_bool", {**valid_status, "synthetic_rows": True}),
+            ("synthetic_inf", {**valid_status, "synthetic_rows": float("inf")}),
+            ("synthetic_nan", {**valid_status, "synthetic_rows": float("nan")}),
+            ("synthetic_negative", {**valid_status, "synthetic_rows": -1}),
+            ("synthetic_fractional", {**valid_status, "synthetic_rows": 0.5}),
+            ("synthetic_nonzero", {**valid_status, "synthetic_rows": 1}),
+        ]
+        for label, payload in bad_inputs:
+            with self.subTest(case=label):
+                res = verify_zero_mock_status(payload)
+                self.assertFalse(res["passed"])
+                self.assertTrue(res["reason"])
+
+    def test_verify_modem_audit_artifact_handles_malformed_fields_cleanly(self) -> None:
+        base = self._base_modem_audit()
+        self.assertTrue(verify_modem_audit_artifact(base)["passed"])
+
+        bad_inputs: List[Tuple[str, Any]] = [
+            ("none_audit", None),
+            ("non_dict_audit", ["bad"]),
+            ("diag_opened_zero", {**base, "diag_opened": 0}),
+            ("diag_opened_string", {**base, "diag_opened": "false"}),
+            ("diag_opened_none", {**base, "diag_opened": None}),
+            ("synthetic_none", {**base, "synthetic_rows": None}),
+            ("synthetic_string", {**base, "synthetic_rows": "0"}),
+            ("synthetic_bool", {**base, "synthetic_rows": False}),
+            ("synthetic_inf", {**base, "synthetic_rows": float("inf")}),
+            ("diag_gnss_none", {**base, "diag_gnss": None}),
+            ("diag_gnss_string", {**base, "diag_gnss": "bad"}),
+            ("diag_gnss_list", {**base, "diag_gnss": []}),
+            (
+                "log_codes_not_list",
+                {**base, "diag_gnss": {**base["diag_gnss"], "log_codes": 123}},
+            ),
+            (
+                "log_codes_unhashable_code_int",
+                {**base, "diag_gnss": {**base["diag_gnss"], "log_codes": [{"code_int": [1, 2]}]}},
+            ),
+            ("qmi_loc_none", {**base, "qmi_loc": None}),
+            ("qmi_loc_string", {**base, "qmi_loc": "bad"}),
+            ("qmi_loc_list", {**base, "qmi_loc": []}),
+        ]
+        for label, payload in bad_inputs:
+            with self.subTest(case=label):
+                res = verify_modem_audit_artifact(payload)
+                self.assertFalse(res["passed"])
+                self.assertTrue(res["reason"])
+
+    def test_verify_geojson_projection_rejects_missing_or_nonfinite_ts_and_bad_json(self) -> None:
+        self.assertTrue(verify_geojson_projection([self._base_fix()])["passed"])
+
+        missing_ts = self._base_fix()
+        del missing_ts["ts"]
+        res_missing = verify_geojson_projection([missing_ts])
+        self.assertFalse(res_missing["passed"])
+        self.assertIn("ts", res_missing["reason"])
+
+        for label, bad_ts in [
+            ("none_ts", None),
+            ("nan_ts", float("nan")),
+            ("inf_ts", float("inf")),
+            ("bool_ts", True),
+            ("str_ts", "1700000000.0"),
+        ]:
+            with self.subTest(case=label):
+                res = verify_geojson_projection([self._base_fix(ts=bad_ts)])
+                self.assertFalse(res["passed"])
+                self.assertIn("ts", res["reason"])
+
+        with mock.patch(
+            "deck.lab.gnss_probe.verify.json.dumps",
+            side_effect=ValueError("Out of range float values are not JSON compliant"),
+        ):
+            res_json = verify_geojson_projection([self._base_fix()])
+            self.assertFalse(res_json["passed"])
+            self.assertIn("JSON", res_json["reason"])
+
+    def test_nmea_parsers_reject_nonfinite_floats_and_coords(self) -> None:
+        for token in ("NaN", "nan", "inf", "-inf", "Infinity", "-Infinity"):
+            with self.subTest(token=token):
+                self.assertIsNone(_safe_float(token))
+
+        self.assertIsNone(_parse_nmea_coord("48NaN", "N", is_lon=False))
+        self.assertIsNone(_parse_nmea_coord("48inf", "N", is_lon=False))
+        self.assertIsNone(_parse_nmea_coord("122NaN", "W", is_lon=True))
+        self.assertIsNone(_parse_nmea_coord("122inf", "W", is_lon=True))
+
+        gga_nan_coord = make_nmea("GPGGA,123519,48NaN,N,01131.000,E,1,08,NaN,inf,M,46.9,M,,")
+        parsed_gga = parse_gga(gga_nan_coord)
+        self.assertIsNotNone(parsed_gga)
+        self.assertFalse(parsed_gga["fix_valid"])
+        self.assertIsNone(parsed_gga["lat"])
+        self.assertIsNone(parsed_gga["alt"])
+        self.assertIsNone(parsed_gga["hdop"])
+
+        rmc_nan_fields = make_nmea("GNRMC,123519,A,48NaN,N,12225.1640,W,NaN,inf,181226,,,A")
+        parsed_rmc = parse_rmc(rmc_nan_fields)
+        self.assertIsNotNone(parsed_rmc)
+        self.assertFalse(parsed_rmc["fix_valid"])
+        self.assertIsNone(parsed_rmc["lat"])
+        self.assertIsNone(parsed_rmc["speed_mps"])
+        self.assertIsNone(parsed_rmc["course_deg"])
+
+    def test_self_healing_capture_survives_nonfinite_nmea_and_serialization_value_error(
+        self,
+    ) -> None:
+        gga_nan_coord = make_nmea("GPGGA,123519,48NaN,N,01131.000,E,1,08,NaN,inf,M,46.9,M,,")
+        gga_inf_alt = make_nmea("GPGGA,123520,3746.4940,N,12225.1640,W,1,08,inf,NaN,M,-30.0,M,,")
+        gsv_valid = make_nmea("GPGSV,1,1,04,02,55,070,41,04,44,180,39,07,32,110,37,09,22,290,35")
+        rmc_valid = make_nmea("GNRMC,123521,A,3746.4940,N,12225.1640,W,0.1,90.0,181226,,,A")
+        gga_valid = make_nmea("GNGGA,123521,3746.4940,N,12225.1640,W,1,08,0.9,15.4,M,-30.0,M,,")
+
+        stream = (
+            "\r\n".join([gga_nan_coord, gga_inf_alt, gsv_valid, rmc_valid, gga_valid]) + "\r\n"
+        ).encode("ascii")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out"
+            cap = SelfHealingGnssCapture(
+                out_dir=out_dir,
+                device_finder=lambda: ("/dev/ttyACM0", "USB_SERIAL_READY"),
+                reader_factory=lambda _d, _b: _ScriptedSerialReader([stream]),
+                sleep_fn=lambda _s: None,
+            )
+            snap = cap.run(max_cycles=1)
+            self.assertEqual(snap["state"], STATE_STANDBY_NO_USB_SERIAL)
+            # gga_inf_alt (valid lat/lon, alt=None, hdop=None) + gga_valid both serialize cleanly
+            self.assertEqual(cap.fix_count, 2)
+            rows = [
+                json.loads(line)
+                for line in (out_dir / "gnss_lab.jsonl").read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            self.assertEqual(len(rows), 2)
+            self.assertIsNone(rows[0]["alt"])
+            self.assertIsNone(rows[0]["hdop"])
+            self.assertAlmostEqual(rows[1]["alt"], 15.4, places=1)
+
+        # Also verify defensive ValueError recovery when a JSON write raises ValueError
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out"
+            real_append = append_jsonl
+            fail_once = [True]
+
+            def _flaky_append(path: Path, record: Dict[str, Any], **kwargs: Any) -> None:
+                if path.name == "gnss_lab.jsonl" and fail_once[0]:
+                    fail_once[0] = False
+                    raise ValueError("Out of range float values are not JSON compliant")
+                real_append(path, record, **kwargs)
+
+            two_fixes = (
+                "\r\n".join(
+                    [
+                        gsv_valid,
+                        rmc_valid,
+                        gga_valid,
+                        make_nmea("GNGGA,123522,3746.4940,N,12225.1640,W,1,08,0.9,16.0,M,-30.0,M,,"),
+                    ]
+                )
+                + "\r\n"
+            ).encode("ascii")
+
+            cap = SelfHealingGnssCapture(
+                out_dir=out_dir,
+                device_finder=lambda: ("/dev/ttyACM0", "USB_SERIAL_READY"),
+                reader_factory=lambda _d, _b: _ScriptedSerialReader([two_fixes]),
+                sleep_fn=lambda _s: None,
+            )
+            with mock.patch(
+                "deck.lab.gnss_probe.nmea_capture.append_jsonl",
+                side_effect=_flaky_append,
+            ):
+                cap.run(max_cycles=1)
+
+            # First fix hit ValueError and fell back to standby; second fix succeeded
+            self.assertEqual(cap.fix_count, 1)
+            events = [
+                json.loads(line)
+                for line in (out_dir / "events.jsonl").read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            self.assertTrue(any(ev.get("event") == "serialization_error" for ev in events))
 
 
 if __name__ == "__main__":
