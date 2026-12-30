@@ -209,7 +209,11 @@ def evaluate_gate_2(out_dir: Path) -> Dict[str, Any]:
     if res.get("status") == "PENDING":
         return res
 
-    soak = load_json_opt(out_dir / DEFAULT_SOAK_REPORT_PATH.name) or {}
+    soak = load_json_opt(out_dir / DEFAULT_SOAK_REPORT_PATH.name)
+    if soak is None:
+        if res.get("status") == "FAIL":
+            return res
+        soak = {}
     extra_failures: List[str] = []
 
     raw_tpe = soak.get("trace_pipe_errors")
