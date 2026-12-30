@@ -1741,6 +1741,149 @@ class TestFleetHttpEndpointsAndFiltering(unittest.TestCase):
         finally:
             deck_server.RFDB = orig_db
 
+    def test_fleet_ingest_normalizes_rssi_hist_keys_and_fuses_views(self):
+        # Ingest uppercase w:, padded w:, legacy L:<pci>:<earfcn>, canonical c:, and custom keys
+        bssid_upper = "AA:BB:CC:DD:EE:FF"
+        bssid_lower = bssid_upper.lower()
+        status, raw = self._req(
+            "POST",
+            "/api/fleet/ingest",
+            body={
+                "node_id": "scout-1",
+                "ts": self.now,
+                "wifi": [
+                    {
+                        "bssid": bssid_upper,
+                        "ssid": "ScoutNet",
+                        "chan": 6,
+                        "mhz": 2437,
+                        "rssi": -54,
+                        "first": self.now - 120,
+                        "last": self.now,
+                    },
+                ],
+                "rssi_hist": [
+                    {"key": f"w:{bssid_upper}", "ts": self.now - 60, "v": -58.0},
+                    {"key": f" w:  {bssid_upper}  ", "ts": self.now - 30, "v": -55.0},
+                    {"key": "L:42:1850", "ts": self.now - 50, "v": -91.0},
+                    {"key": "c:42", "ts": self.now - 20, "v": -87.0},
+                    {"key": "custom:Sensor-1", "ts": self.now - 10, "v": -42.5},
+                ],
+            },
+        )
+        self.assertEqual(status, 200, raw)
+        self.assertTrue(json.loads(raw)["ok"])
+
+        # 1. atlas reports fused hist_n=2 for scout-1 and combined fleet view
+        for node_filter in ("scout-1", None):
+            rows = deck_server.atlas(10, node_id=node_filter)
+            by_bssid = {r["bssid"].lower(): r for r in rows}
+            self.assertIn(bssid_lower, by_bssid)
+            self.assertEqual(by_bssid[bssid_lower]["hist_n"], 2)
+
+        # 2. query_hists emits canonical fused keys and leaves non-w:/L:/c: keys unchanged
+        conn = deck_server.s2_db()
+        try:
+            hists = deck_server.query_hists(conn, mins=40, now=self.now, node_id="scout-1")
+        finally:
+            conn.close()
+        self.assertEqual(set(hists.keys()), {f"w:{bssid_lower}", "c:42", "custom:Sensor-1"})
+        self.assertEqual([v for _, v in hists[f"w:{bssid_lower}"]], [-58.0, -55.0])
+        self.assertEqual([v for _, v in hists["c:42"]], [-91.0, -87.0])
+        self.assertEqual([v for _, v in hists["custom:Sensor-1"]], [-42.5])
+
+        # 3. /api/contact returns fused history for both canonical and legacy/uppercase query keys
+        for w_key in (f"w:{bssid_lower}", f"w:{bssid_upper}"):
+            status, raw = self._req("GET", f"/api/contact?key={w_key}")
+            self.assertEqual(status, 200, raw)
+            body = json.loads(raw)
+            self.assertEqual(body["key"], f"w:{bssid_lower}")
+            self.assertEqual([v for _, v in body["hist"]], [-58.0, -55.0])
+
+        for c_key in ("c:42", "L:42:1850"):
+            status, raw = self._req("GET", f"/api/contact?key={c_key}")
+            self.assertEqual(status, 200, raw)
+            body = json.loads(raw)
+            self.assertEqual(body["key"], "c:42")
+            self.assertEqual([v for _, v in body["hist"]], [-91.0, -87.0])
+
+    def test_fleet_ingest_rssi_hist_key_validation_edge_cases(self):
+        # Bare prefix keys must be rejected with invalid_rssi_hist_row before DB writes
+        bare_keys = ["", "   ", "w:", "w:   ", "c:", "c:   ", "L:", "L:   "]
+        with mock.patch.object(deck_server, "wr_db", side_effect=AssertionError("wr_db should not be called")):
+            for bad_key in bare_keys:
+                status, raw = self._req(
+                    "POST",
+                    "/api/fleet/ingest",
+                    body={
+                        "node_id": "scout-1",
+                        "rssi_hist": [{"key": bad_key, "ts": self.now, "v": -65.0}],
+                    },
+                )
+                self.assertEqual(status, 400, f"expected 400 for {bad_key!r}, got {status}: {raw}")
+                self.assertIn("invalid_rssi_hist_row", raw)
+
+        # Oversized raw keys (including whitespace-padded w: and oversized L: keys)
+        # must be rejected with rssi_hist_key_too_large before normalization
+        max_len = deck_server.FLEET_MAX_RSSI_KEY_LEN
+        oversized_keys = [
+            "w:" + (" " * max_len) + "aa",
+            "L:42:" + ("1" * max_len),
+            "k" * (max_len + 1),
+        ]
+        with mock.patch.object(deck_server, "wr_db", side_effect=AssertionError("wr_db should not be called")):
+            for big_key in oversized_keys:
+                status, raw = self._req(
+                    "POST",
+                    "/api/fleet/ingest",
+                    body={
+                        "node_id": "scout-1",
+                        "rssi_hist": [{"key": big_key, "ts": self.now, "v": -65.0}],
+                    },
+                )
+                self.assertEqual(status, 400, f"expected 400 for oversized key len={len(big_key)}, got {status}: {raw}")
+                self.assertIn("rssi_hist_key_too_large", raw)
+
+    def test_atlas_matches_lowercase_hist_and_notes_for_legacy_uppercase_wifi_bssid(self):
+        legacy_path = os.path.join(self.tmpdir, "legacy_atlas_upper.db")
+        conn = sqlite3.connect(legacy_path)
+        try:
+            conn.execute(
+                "CREATE TABLE wifi ("
+                "bssid TEXT PRIMARY KEY, ssid TEXT, chan INTEGER, mhz INTEGER, "
+                "rssi INTEGER, cipher TEXT, vendor TEXT, first REAL, last REAL)"
+            )
+            conn.execute("CREATE TABLE notes (key TEXT PRIMARY KEY, txt TEXT)")
+            conn.execute("CREATE TABLE rssi_hist (key TEXT, ts REAL, v REAL)")
+            conn.execute("CREATE TABLE events (ts REAL, src TEXT, kind TEXT, data TEXT)")
+            conn.execute(
+                "INSERT INTO wifi (bssid, ssid, chan, mhz, rssi, cipher, vendor, first, last) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                ("AA:BB:CC:DD:EE:77", "UpperAP", 11, 2462, -61, "WPA2", "V", 1000.0, 2000.0),
+            )
+            conn.execute("INSERT INTO notes (key, txt) VALUES (?, ?)", ("w:aa:bb:cc:dd:ee:77", "KnownAP"))
+            conn.executemany(
+                "INSERT INTO rssi_hist (key, ts, v) VALUES (?, ?, ?)",
+                [
+                    ("w:aa:bb:cc:dd:ee:77", 1900.0, -63.0),
+                    ("w:aa:bb:cc:dd:ee:77", 1950.0, -61.0),
+                ],
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        orig_db = deck_server.RFDB
+        deck_server.RFDB = legacy_path
+        try:
+            rows = deck_server.atlas(24)
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["bssid"], "AA:BB:CC:DD:EE:77")
+            self.assertEqual(rows[0]["hist_n"], 2)
+            self.assertEqual(rows[0]["label"], "KnownAP")
+        finally:
+            deck_server.RFDB = orig_db
+
 
 if __name__ == "__main__":
     unittest.main()

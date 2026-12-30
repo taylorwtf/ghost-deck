@@ -1783,7 +1783,7 @@ def atlas(n=24, node_id=None):
                 rows = [tuple(r) + (local_nid, 1) for r in raw_rows]
             if not rows:
                 return out
-            keys = list(dict.fromkeys("w:" + r[0] for r in rows))
+            keys = list(dict.fromkeys("w:" + r[0].lower() for r in rows))
             selected = set(r[0].lower() for r in rows)
             labels = {}
             hist = {}
@@ -1830,12 +1830,13 @@ def atlas(n=24, node_id=None):
                     sight[key] = sight.get(key, 0) + 1
             for r in rows:
                 b = r[0]
+                b_lo = b.lower()
                 first, last = r[5], r[6]
                 dwell_s = max(0, int(last - first)) if (first is not None and last is not None) else 0
                 out.append({"bssid": b, "oui": b[:8].upper(), "ssid": r[1], "chan": r[2],
                             "mhz": r[3], "rssi": r[4], "first": first, "last": last,
-                            "dwell_s": dwell_s, "hist_n": hist.get("w:" + b, 0),
-                            "sight_n": sight.get(b.lower(), 0), "label": labels.get("w:" + b, ""),
+                            "dwell_s": dwell_s, "hist_n": hist.get("w:" + b_lo, 0),
+                            "sight_n": sight.get(b_lo, 0), "label": labels.get("w:" + b_lo, ""),
                             "node_id": r[7], "node_count": int(r[8])})
     except Exception:
         pass
@@ -4456,6 +4457,9 @@ def fleet_ingest(payload, now=None, authenticated_node_id=None):
                 key_s = key.strip()
                 if len(key_s) > FLEET_MAX_RSSI_KEY_LEN:
                     raise ValueError("rssi_hist_key_too_large")
+                key_s = _norm_contact_key(key_s)
+                if key_s in ("", "w:", "c:", "L:"):
+                    raise ValueError("invalid_rssi_hist_row")
                 out_rows.append((key_s, ts_v, val_v, node_id))
             elif tbl == "gnss":
                 ts_v = _valid_ingest_ts(row.get("ts", node_ts), now_ts)
