@@ -1485,7 +1485,6 @@ class MapCore {
       await this.ha.callService(dom, svc, data);
       if (this.ha.refresh && !(opts && opts.skipRefresh)) await this.ha.refresh(data.entity_id);
       this.paintEntity(data.entity_id);
-      this.paintTray();
       this.paintChips();
       return true;
     } catch (e) {
@@ -2484,9 +2483,30 @@ class MapCore {
     }
   }
   paintEntity(e) {
+    if (typeof e === "string" && (e.indexOf("light.") === 0 || e.indexOf("switch.") === 0)) {
+      var found = false;
+      var lights = this.L && Array.isArray(this.L.lights) ? this.L.lights : [];
+      var i;
+      for (i = 0; i < lights.length; i++) {
+        if (lights[i] && lights[i].e === e) {
+          found = true;
+          break;
+        }
+      }
+      if (!found && this.L && Array.isArray(this.L.hidden)) {
+        for (i = 0; i < this.L.hidden.length; i++) {
+          if (this.L.hidden[i] === e) {
+            found = true;
+            break;
+          }
+        }
+      }
+      if (!found) this.mergeEntities();
+    }
     this._syncStateSig(e);
     this.paintLamps();
     this.paintRoomsDynamic();
+    if (!this.EDIT) this.paintTray();
     this.syncSheet();
   }
   paintTray() {
