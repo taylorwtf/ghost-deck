@@ -504,7 +504,8 @@ const STYLE = `
 .amap .trow>*+*{margin-left:8px}
 .amap .trow button{flex:1;justify-content:center}
 .amap button:focus,.amap input:focus,.amap select:focus,.amap textarea:focus,.amap .hermes:focus,.amap .bar:focus,.amap .swatch:focus,.amap .achip:focus,.amap .item:focus,.amap g.lamp:focus,.amap polygon.room:focus,.amap #tray:focus,.amap #hint:focus{outline:2px solid #2dccd3;outline-color:var(--ui-border-active,#2dccd3);outline-offset:2px}
-.amap #tray:focus,.amap #hint:focus,.amap .item:focus{outline-offset:-2px}
+.amap #tray:focus,.amap #hint:focus{outline-offset:-2px}
+.amap .item:focus{outline-offset:-2px}
 .amap input:focus,.amap select:focus,.amap textarea:focus,.amap .item input:focus,.amap dialog input:focus,.amap dialog select:focus,.amap dialog textarea:focus{border-color:#2dccd3;border-color:var(--ui-border-active,#2dccd3)}
 .amap button.solid:focus{box-shadow:0 0 0 2px #05070B}
 @media (max-width:1100px){
@@ -3644,9 +3645,9 @@ class MapCore {
     var pctBtnsHtml = dim ? `<button data-act="25">25%</button><button data-act="50">50%</button><button data-act="100">100%</button>` : "";
     s.innerHTML = `<div class="hd"><b>${escHtml(this.nameFor(e))}</b><span>${escHtml(this.roomFor(e) ? this.roomFor(e).name : "unplaced")} \xB7 ${status}</span></div>
       ${barBHtml}
-      ${this.canTemp(e) ? `<div class="bar" id="barK" tabindex="0" style="min-height:2.875rem;margin-top:10px"><div class="cap">Warm \u21C4 Cool</div><div class="fill" style="width:${kPct}%;background:linear-gradient(90deg,#FF9D4A,#E6F0FF)"></div><div class="pct" style="font-size:0.9375rem">${this.sheetK ? this.sheetK + "K" : "\u2014"}</div></div>` : ""}
-      ${col ? `<div class="bar hue" id="barH" tabindex="0" style="min-height:3.375rem;margin-top:10px"><div class="bg"></div><div class="cap">Hue</div><div class="thumb" style="left:${(this.sheetH / 3.6).toFixed(2)}%"></div><div class="pct" style="font-size:0.9375rem">${Math.round(this.sheetH)}\xB0</div></div>
-      <div class="bar sat" id="barS" tabindex="0" style="min-height:2.875rem;margin-top:8px"><div class="bg" style="background:linear-gradient(90deg,#FFFFFF,${hsHex(this.sheetH, 100, 100)})"></div><div class="cap">Saturation</div><div class="thumb" style="left:${this.sheetS.toFixed(1)}%"></div><div class="pct" style="font-size:0.9375rem">${Math.round(this.sheetS)}%</div></div>
+      ${this.canTemp(e) ? `<div class="bar" id="barK" style="min-height:2.875rem;margin-top:10px" tabindex="0"><div class="cap">Warm \u21C4 Cool</div><div class="fill" style="width:${kPct}%;background:linear-gradient(90deg,#FF9D4A,#E6F0FF)"></div><div class="pct" style="font-size:0.9375rem">${this.sheetK ? this.sheetK + "K" : "\u2014"}</div></div>` : ""}
+      ${col ? `<div class="bar hue" id="barH" style="min-height:3.375rem;margin-top:10px" tabindex="0"><div class="bg"></div><div class="cap">Hue</div><div class="thumb" style="left:${(this.sheetH / 3.6).toFixed(2)}%"></div><div class="pct" style="font-size:0.9375rem">${Math.round(this.sheetH)}\xB0</div></div>
+      <div class="bar sat" id="barS" style="min-height:2.875rem;margin-top:8px" tabindex="0"><div class="bg" style="background:linear-gradient(90deg,#FFFFFF,${hsHex(this.sheetH, 100, 100)})"></div><div class="cap">Saturation</div><div class="thumb" style="left:${this.sheetS.toFixed(1)}%"></div><div class="pct" style="font-size:0.9375rem">${Math.round(this.sheetS)}%</div></div>
       <div class="swatches">${SWATCHES.map((w) => `<div class="swatch${w.s ? "" : " w"}" tabindex="0" data-hue="${w.h}" data-sat="${w.s}" style="background:${w.s ? hsHex(w.h, w.s, 100) : "transparent"}">${w.n}</div>`).join("")}</div>` : ""}
       <div class="row">
         <button data-act="on">On</button><button data-act="off">Off</button>
