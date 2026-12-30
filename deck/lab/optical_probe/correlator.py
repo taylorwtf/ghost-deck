@@ -12,19 +12,21 @@ from __future__ import annotations
 import collections
 import datetime
 import hashlib
-import json
 import math
 import os
 import re
+import stat
 import time
 from typing import Any, Deque, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
+from deck.lab.runtime import load_json_opt
 from deck.lab.optical_probe import (
     DEFAULT_WATCHDOG_STATE,
     STATUS_LIVE,
     STATUS_STANDBY,
     TARGET_ALERT_RULES,
 )
+from deck.lab.validation import require_finite_float
 
 DEFAULT_CORRELATION_WINDOW_SEC = 15.0
 DEFAULT_SAMPLE_BUFFER_MAX = 600
@@ -119,22 +121,26 @@ class WatchdogAlertTailer:
 
     def poll_new_alerts(self) -> List[Dict[str, Any]]:
         """Read ``watchdog_state.json`` read-only and return unseen target alerts."""
-        if not os.path.isfile(self.path):
+        try:
+            st = os.lstat(self.path)
+        except FileNotFoundError:
             self.last_status = "MISSING"
             self.last_error = "watchdog_state_missing"
             return []
-
-        try:
-            with open(self.path, "r", encoding="utf-8") as fh:
-                doc = json.load(fh)
-        except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+        except OSError as exc:
             self.last_status = "READ_ERROR"
             self.last_error = str(exc)[:160]
             return []
 
-        if not isinstance(doc, dict):
-            self.last_status = "INVALID"
-            self.last_error = "watchdog_state_not_object"
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            self.last_status = "READ_ERROR"
+            self.last_error = "watchdog_state_not_regular_file"
+            return []
+
+        doc = load_json_opt(self.path)
+        if doc is None:
+            self.last_status = "READ_ERROR"
+            self.last_error = "watchdog_state_unreadable_or_invalid"
             return []
 
         raw_alerts = doc.get("alerts")
@@ -206,7 +212,7 @@ class OpticalWitnessCorrelator:
         now: Optional[float] = None,
     ) -> Dict[str, Any]:
         """Link an RF alert to matching live optical samples within ``window_sec``."""
-        ts_now = time.time() if now is None else float(now)
+        ts_now = time.time() if now is None else require_finite_float(now, "now")
         alert_ts = _parse_finite_float(alert.get("_epoch_ts"))
         if alert_ts is None or alert_ts < 0.0:
             alert_ts = parse_alert_timestamp(alert.get("ts"))

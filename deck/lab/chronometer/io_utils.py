@@ -10,7 +10,7 @@ import stat
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Mapping, Optional, Union
+from typing import Any, Dict, List, Mapping, Optional, Tuple, Union
 
 from . import (
     DEFAULT_JSONL_MAX_BACKUPS,
@@ -21,6 +21,7 @@ from . import (
 
 try:
     from deck.lab.runtime import (
+        DEFAULT_MAX_JSON_READ_BYTES,
         acquire_exclusive_lock,
         append_regular_bytes as _runtime_append_regular_bytes,
         is_opt_in_enabled as _runtime_is_opt_in_enabled,
@@ -34,6 +35,7 @@ except ImportError:  # pragma: no cover - direct script execution inside chroot
     if _lab_dir not in sys.path:
         sys.path.append(_lab_dir)
     from runtime import (  # type: ignore
+        DEFAULT_MAX_JSON_READ_BYTES,
         acquire_exclusive_lock,
         append_regular_bytes as _runtime_append_regular_bytes,
         is_opt_in_enabled as _runtime_is_opt_in_enabled,
@@ -247,6 +249,123 @@ def append_jsonl_bounded(
     return rotated
 
 
+def read_regular_file_bytes(
+    path: Union[str, Path],
+    max_bytes: int = DEFAULT_MAX_JSON_READ_BYTES,
+) -> Optional[Tuple[bytes, os.stat_result]]:
+    """Read a regular file without following symlinks or blocking on special files.
+
+    Enforces ``max_bytes`` via both ``os.fstat(fd).st_size`` and a bounded
+    ``os.read`` loop, returning ``(raw_bytes, fd_stat)`` on success or ``None``
+    on refusal or I/O error while always closing ``fd``.
+    """
+    if max_bytes < 0:
+        return None
+    path_str = os.fspath(path)
+    try:
+        pre_st = os.lstat(path_str)
+    except OSError:
+        return None
+    if stat.S_ISLNK(pre_st.st_mode) or not stat.S_ISREG(pre_st.st_mode):
+        return None
+
+    open_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
+    try:
+        fd = os.open(path_str, open_flags)
+    except OSError:
+        return None
+
+    try:
+        fd_st = os.fstat(fd)
+        if not stat.S_ISREG(fd_st.st_mode):
+            return None
+        if fd_st.st_size > max_bytes:
+            return None
+        chunks: List[bytes] = []
+        total = 0
+        while True:
+            remaining = max_bytes - total
+            chunk = os.read(fd, min(65536, remaining + 1))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                return None
+            chunks.append(chunk)
+        return b"".join(chunks), fd_st
+    except OSError:
+        return None
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def read_regular_file_tail_bytes(
+    path: Union[str, Path],
+    tail_bytes: int,
+    max_tail_bytes: int = DEFAULT_MAX_JSON_READ_BYTES,
+) -> Optional[bytes]:
+    """Read up to the last ``tail_bytes`` of a regular file safely and boundedly.
+
+    Refuses symlinks and non-regular files via ``os.lstat``, ``O_NOFOLLOW |
+    O_NONBLOCK``, and ``os.fstat(fd)``. Clamps ``tail_bytes`` to
+    ``max_tail_bytes`` and bounds the ``os.read`` loop so post-stat file growth
+    cannot allocate unbounded memory.
+    """
+    if tail_bytes <= 0 or max_tail_bytes <= 0:
+        return None
+    limit = min(int(tail_bytes), int(max_tail_bytes))
+    path_str = os.fspath(path)
+    try:
+        pre_st = os.lstat(path_str)
+    except OSError:
+        return None
+    if stat.S_ISLNK(pre_st.st_mode) or not stat.S_ISREG(pre_st.st_mode):
+        return None
+
+    open_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
+    try:
+        fd = os.open(path_str, open_flags)
+    except OSError:
+        return None
+
+    try:
+        fd_st = os.fstat(fd)
+        if not stat.S_ISREG(fd_st.st_mode):
+            return None
+        size = fd_st.st_size
+        if size <= 0:
+            return b""
+        if size > limit:
+            os.lseek(fd, size - limit, os.SEEK_SET)
+        chunks: List[bytes] = []
+        total = 0
+        while total < limit:
+            chunk = os.read(fd, min(65536, limit - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        return b"".join(chunks)
+    except OSError:
+        return None
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
 def errno_name(code: Optional[int]) -> Optional[str]:
     """Convert an integer ``errno`` to its symbolic name (e.g. ``EPERM``)."""
     if code is None or code == 0:
@@ -255,6 +374,7 @@ def errno_name(code: Optional[int]) -> Optional[str]:
 
 
 __all__ = [
+    "DEFAULT_MAX_JSON_READ_BYTES",
     "acquire_exclusive_lock",
     "append_jsonl_bounded",
     "copy_truncate_rotate",
@@ -263,6 +383,8 @@ __all__ = [
     "is_opt_in_enabled",
     "measure_self_rss_mb",
     "parse_utc_iso",
+    "read_regular_file_bytes",
+    "read_regular_file_tail_bytes",
     "release_exclusive_lock",
     "rtc_tuple_to_epoch",
     "utc_iso",

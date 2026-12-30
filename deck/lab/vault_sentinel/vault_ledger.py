@@ -142,6 +142,7 @@ def _locate_confined_ring_file(
 
     fp: Optional[str] = None
     matched_dir: Optional[str] = None
+    file_id: Optional[Tuple[int, int]] = None
     for d in search_dirs:
         if not d:
             continue
@@ -150,7 +151,13 @@ def _locate_confined_ring_file(
             continue
         base_real = os.path.realpath(d_str)
         cand = os.path.join(base_real, target_name)
-        if os.path.islink(cand):
+        try:
+            st = os.lstat(cand)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return {"ok": False, "err": "io_error", "name": name}
+        if stat.S_ISLNK(st.st_mode):
             return {"ok": False, "err": "invalid_path", "name": name}
         cand_real = os.path.realpath(cand)
         try:
@@ -158,12 +165,14 @@ def _locate_confined_ring_file(
                 return {"ok": False, "err": "invalid_path", "name": name}
         except ValueError:
             continue
-        if os.path.isfile(cand_real):
-            fp = cand_real
-            matched_dir = base_real
-            break
+        if not stat.S_ISREG(st.st_mode):
+            return {"ok": False, "err": "invalid_path", "name": name}
+        fp = cand_real
+        matched_dir = base_real
+        file_id = (st.st_dev, st.st_ino)
+        break
 
-    if not fp:
+    if not fp or file_id is None:
         return {"ok": False, "err": "missing", "name": name}
 
     return {
@@ -171,6 +180,7 @@ def _locate_confined_ring_file(
         "name": name,
         "resolved_path": fp,
         "ring_dir": matched_dir,
+        "file_id": file_id,
     }
 
 
@@ -186,21 +196,27 @@ def hash_confined_ring_file(
     fp = str(located["resolved_path"])
     matched_dir = located["ring_dir"]
 
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
     try:
         fd = os.open(fp, flags)
     except OSError as exc:
-        if exc.errno == errno.ELOOP:
+        if exc.errno in (errno.ELOOP, errno.EISDIR, errno.ENXIO):
             return {"ok": False, "err": "invalid_path", "name": name}
         if exc.errno == errno.ENOENT:
             return {"ok": False, "err": "missing", "name": name}
         return {"ok": False, "err": "io_error", "name": name}
 
+    file_id: Optional[Tuple[int, int]] = None
     try:
         with os.fdopen(fd, "rb") as fh:
             st = os.fstat(fh.fileno())
             if not stat.S_ISREG(st.st_mode):
                 return {"ok": False, "err": "invalid_path", "name": name}
+            file_id = (st.st_dev, st.st_ino)
             if st.st_size > max_bytes:
                 return {"ok": False, "err": "too_large", "name": name}
             sha256 = hashlib.sha256()
@@ -223,6 +239,7 @@ def hash_confined_ring_file(
         "sha256": sha256.hexdigest(),
         "ring_dir": matched_dir,
         "resolved_path": fp,
+        "file_id": file_id,
     }
 
 
@@ -676,14 +693,13 @@ def discover_ledger_epochs_strict(
             if entry.is_symlink():
                 symlinks.append(entry)
                 continue
-            if entry.is_file():
-                archived.append((int(m.group(1)), entry))
+            archived.append((int(m.group(1)), entry))
     archived.sort(key=lambda item: (item[0], item[1].name))
     symlinks.sort(key=lambda p: p.name)
     epochs = [p for _, p in archived]
     if active.is_symlink():
         symlinks.append(active)
-    elif active.is_file():
+    elif active.exists():
         epochs.append(active)
     return epochs, symlinks
 
@@ -1387,10 +1403,14 @@ def seal_ring_manifest(
                 }
 
         already_sealed_paths: Set[str] = set()
+        already_sealed_file_ids: Set[Tuple[int, int]] = set()
         for existing_name in already_sealed:
             loc = _locate_confined_ring_file(existing_name, ring_dirs=ring_dirs)
             if loc["ok"]:
                 already_sealed_paths.add(str(loc["resolved_path"]))
+                loc_file_id = loc.get("file_id")
+                if isinstance(loc_file_id, tuple) and len(loc_file_id) == 2:
+                    already_sealed_file_ids.add(loc_file_id)
 
         sealed_new = 0
         skipped: List[Dict[str, Any]] = []
@@ -1415,6 +1435,17 @@ def seal_ring_manifest(
             if isinstance(resolved_path, str) and resolved_path in already_sealed_paths:
                 skipped.append(
                     {"file_name": fname, "reason": "duplicate_resolved_path"}
+                )
+                continue
+
+            file_id = hashed.get("file_id")
+            if (
+                isinstance(file_id, tuple)
+                and len(file_id) == 2
+                and file_id in already_sealed_file_ids
+            ):
+                skipped.append(
+                    {"file_name": fname, "reason": "duplicate_inode"}
                 )
                 continue
 
@@ -1589,6 +1620,8 @@ def seal_ring_manifest(
             already_sealed.add(fname)
             if isinstance(resolved_path, str):
                 already_sealed_paths.add(resolved_path)
+            if isinstance(file_id, tuple) and len(file_id) == 2:
+                already_sealed_file_ids.add(file_id)
             last_seq = seq
             prev_chain_hash = chain_hash
             sealed_new += 1

@@ -1542,9 +1542,347 @@ class TestFleetHttpEndpointsAndFiltering(unittest.TestCase):
             self.assertEqual(rows[0]["ssid"], "NewCase")
             self.assertEqual(rows[0]["node_id"], local_nid)
             self.assertEqual(rows[0]["node_count"], 1)
+            self.assertAlmostEqual(rows[0]["first"], self.now - 300, places=3)
+            self.assertAlmostEqual(rows[0]["last"], self.now - 5, places=3)
             self.assertEqual(deck_server.wifi_rows(24, conn=conn, node_id="other-node"), [])
         finally:
             conn.close()
+
+    def test_fleet_wifi_earliest_first_seen_dwell_and_contact_api(self):
+        conn = sqlite3.connect(self.db_path)
+        try:
+            conn.execute("DELETE FROM wifi")
+            conn.execute("DELETE FROM rssi_hist")
+            conn.execute("DELETE FROM events")
+            conn.executemany(
+                "INSERT INTO wifi (bssid, ssid, chan, mhz, rssi, cipher, vendor, first, last, node_id) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    # Multi-node AP: tb-x704v saw it hours earlier; scout saw it more recently.
+                    ("aa:bb:cc:dd:ee:01", "OldSSID", 1, 2412, -78, "WPA2", "OldVendor", 1000.0, 15400.0, "tb-x704v"),
+                    ("aa:bb:cc:dd:ee:01", "NewSSID", 36, 5180, -48, "WPA3", "NewVendor", 15450.0, 15460.0, "scout"),
+                    # Mixed-case on same node (scout) to test single-node earliest first aggregation.
+                    ("AA:BB:CC:DD:EE:02", "UpperAP", 6, 2437, -70, "WPA2", "V1", 2000.0, 2100.0, "scout"),
+                    ("aa:bb:cc:dd:ee:02", "LowerAP", 11, 2462, -55, "WPA3", "V2", 2500.0, 2600.0, "scout"),
+                    # NULL and 0 first timestamps must not erase a positive first timestamp.
+                    ("aa:bb:cc:dd:ee:03", "NullFirst", 1, 2412, -65, "WPA2", "V", None, 3100.0, "tb-x704v"),
+                    ("aa:bb:cc:dd:ee:03", "ZeroFirst", 6, 2437, -60, "WPA2", "V", 0.0, 3200.0, "scout-a"),
+                    ("AA:BB:CC:DD:EE:03", "PosFirst", 11, 2462, -50, "WPA3", "V3", 3000.0, 3500.0, "scout"),
+                    # All-zero first fallback.
+                    ("aa:bb:cc:dd:ee:04", "AllZero", 1, 2412, -62, "WPA2", "V", 0.0, 4000.0, "tb-x704v"),
+                    ("aa:bb:cc:dd:ee:04", "AllZero2", 6, 2437, -58, "WPA2", "V", None, 4100.0, "scout"),
+                    # All-NULL first fallback (no synthesized timestamps).
+                    ("aa:bb:cc:dd:ee:05", "AllNull", 1, 2412, -64, "WPA2", "V", None, 5000.0, "scout"),
+                    # Clock skew: first > last must clamp dwell_s to 0.
+                    ("aa:bb:cc:dd:ee:06", "SkewAP", 6, 2437, -52, "WPA2", "V", 6100.0, 6000.0, "scout"),
+                ],
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        deck_server.invalidate_s2_cache()
+
+        # 1. /api/atlas fleet view
+        status, raw = self._req("GET", "/api/atlas")
+        self.assertEqual(status, 200, raw)
+        atlas_by_mac = {r["bssid"].lower(): r for r in json.loads(raw)}
+
+        ap1 = atlas_by_mac["aa:bb:cc:dd:ee:01"]
+        self.assertEqual(ap1["first"], 1000.0)
+        self.assertEqual(ap1["last"], 15460.0)
+        self.assertEqual(ap1["dwell_s"], 14460)
+        self.assertEqual(ap1["node_id"], "scout")
+        self.assertEqual(ap1["node_count"], 2)
+        self.assertEqual(ap1["ssid"], "NewSSID")
+        self.assertEqual(ap1["chan"], 36)
+        self.assertEqual(ap1["mhz"], 5180)
+        self.assertEqual(ap1["rssi"], -48)
+
+        ap2 = atlas_by_mac["aa:bb:cc:dd:ee:02"]
+        self.assertEqual(ap2["first"], 2000.0)
+        self.assertEqual(ap2["last"], 2600.0)
+        self.assertEqual(ap2["dwell_s"], 600)
+        self.assertEqual(ap2["ssid"], "LowerAP")
+
+        ap3 = atlas_by_mac["aa:bb:cc:dd:ee:03"]
+        self.assertEqual(ap3["first"], 3000.0)
+        self.assertEqual(ap3["last"], 3500.0)
+        self.assertEqual(ap3["dwell_s"], 500)
+        self.assertEqual(ap3["node_count"], 3)
+
+        ap4 = atlas_by_mac["aa:bb:cc:dd:ee:04"]
+        self.assertEqual(ap4["first"], 0.0)
+        self.assertEqual(ap4["last"], 4100.0)
+
+        ap5 = atlas_by_mac["aa:bb:cc:dd:ee:05"]
+        self.assertIsNone(ap5["first"])
+        self.assertEqual(ap5["last"], 5000.0)
+        self.assertEqual(ap5["dwell_s"], 0)
+
+        ap6 = atlas_by_mac["aa:bb:cc:dd:ee:06"]
+        self.assertEqual(ap6["first"], 6100.0)
+        self.assertEqual(ap6["last"], 6000.0)
+        self.assertEqual(ap6["dwell_s"], 0)
+
+        # 2. /api/wifi and /api/stage2 match fleet first/last and latest radio metadata
+        for ep in ("/api/wifi", "/api/stage2"):
+            status, raw = self._req("GET", ep)
+            self.assertEqual(status, 200, raw)
+            doc = json.loads(raw)
+            rows = doc["wifi"] if ep == "/api/stage2" else doc
+            by_mac = {r["bssid"].lower(): r for r in rows}
+
+            w1 = by_mac["aa:bb:cc:dd:ee:01"]
+            self.assertEqual(w1["first"], 1000.0)
+            self.assertEqual(w1["last"], 15460.0)
+            self.assertEqual(w1["ssid"], "NewSSID")
+            self.assertEqual(w1["chan"], 36)
+            self.assertEqual(w1["rssi"], -48)
+            self.assertEqual(w1["cipher"], "WPA3")
+            self.assertEqual(w1["vendor"], "NewVendor")
+            self.assertEqual(w1["node_id"], "scout")
+            self.assertEqual(w1["node_count"], 2)
+
+            w3 = by_mac["aa:bb:cc:dd:ee:03"]
+            self.assertEqual(w3["first"], 3000.0)
+            self.assertEqual(w3["last"], 3500.0)
+
+            w5 = by_mac["aa:bb:cc:dd:ee:05"]
+            self.assertIsNone(w5["first"])
+
+        # 3. Single-node ?node_id= scopes first, last, and dwell_s to that node and merges mixed-case
+        status, raw = self._req("GET", "/api/atlas?node_id=tb-x704v")
+        self.assertEqual(status, 200, raw)
+        atlas_tb = {r["bssid"].lower(): r for r in json.loads(raw)}
+        self.assertEqual(atlas_tb["aa:bb:cc:dd:ee:01"]["first"], 1000.0)
+        self.assertEqual(atlas_tb["aa:bb:cc:dd:ee:01"]["last"], 15400.0)
+        self.assertEqual(atlas_tb["aa:bb:cc:dd:ee:01"]["dwell_s"], 14400)
+
+        status, raw = self._req("GET", "/api/atlas?node_id=scout")
+        self.assertEqual(status, 200, raw)
+        atlas_scout = {r["bssid"].lower(): r for r in json.loads(raw)}
+        self.assertEqual(atlas_scout["aa:bb:cc:dd:ee:01"]["first"], 15450.0)
+        self.assertEqual(atlas_scout["aa:bb:cc:dd:ee:01"]["last"], 15460.0)
+        self.assertEqual(atlas_scout["aa:bb:cc:dd:ee:01"]["dwell_s"], 10)
+        self.assertEqual(atlas_scout["aa:bb:cc:dd:ee:02"]["first"], 2000.0)
+        self.assertEqual(atlas_scout["aa:bb:cc:dd:ee:02"]["last"], 2600.0)
+        self.assertEqual(atlas_scout["aa:bb:cc:dd:ee:02"]["dwell_s"], 600)
+
+        status, raw = self._req("GET", "/api/wifi?node_id=scout")
+        self.assertEqual(status, 200, raw)
+        wifi_scout = {r["bssid"].lower(): r for r in json.loads(raw)}
+        self.assertEqual(wifi_scout["aa:bb:cc:dd:ee:01"]["first"], 15450.0)
+        self.assertEqual(wifi_scout["aa:bb:cc:dd:ee:02"]["first"], 2000.0)
+        self.assertEqual(wifi_scout["aa:bb:cc:dd:ee:02"]["last"], 2600.0)
+
+        # 4. /api/contact matches case-insensitively and returns fleet earliest first + latest radio metadata
+        for key_param in ("w:aa:bb:cc:dd:ee:01", "w:AA:BB:CC:DD:EE:01"):
+            status, raw = self._req("GET", f"/api/contact?key={key_param}")
+            self.assertEqual(status, 200, raw)
+            facts = json.loads(raw)["facts"]
+            self.assertIsNotNone(facts)
+            self.assertEqual(facts["first"], 1000.0)
+            self.assertEqual(facts["last"], 15460.0)
+            self.assertEqual(facts["ssid"], "NewSSID")
+            self.assertEqual(facts["chan"], 36)
+            self.assertEqual(facts["mhz"], 5180)
+            self.assertEqual(facts["rssi"], -48)
+            self.assertEqual(facts["cipher"], "WPA3")
+            self.assertEqual(facts["vendor"], "NewVendor")
+
+        # Mixed-case + NULL/zero first in contact lookup
+        status, raw = self._req("GET", "/api/contact?key=w:aa:bb:cc:dd:ee:03")
+        self.assertEqual(status, 200, raw)
+        facts3 = json.loads(raw)["facts"]
+        self.assertIsNotNone(facts3)
+        self.assertEqual(facts3["first"], 3000.0)
+        self.assertEqual(facts3["last"], 3500.0)
+        self.assertEqual(facts3["ssid"], "PosFirst")
+
+        # Missing BSSID returns facts: None
+        status, raw = self._req("GET", "/api/contact?key=w:ff:ff:ff:ff:ff:ff")
+        self.assertEqual(status, 200, raw)
+        self.assertIsNone(json.loads(raw)["facts"])
+
+    def test_atlas_legacy_schema_merges_mixed_case_earliest_first(self):
+        legacy_path = os.path.join(self.tmpdir, "legacy_atlas.db")
+        conn = sqlite3.connect(legacy_path)
+        try:
+            conn.execute(
+                "CREATE TABLE wifi ("
+                "bssid TEXT PRIMARY KEY, ssid TEXT, chan INTEGER, mhz INTEGER, "
+                "rssi INTEGER, cipher TEXT, vendor TEXT, first REAL, last REAL)"
+            )
+            conn.execute("CREATE TABLE notes (key TEXT PRIMARY KEY, txt TEXT)")
+            conn.execute("CREATE TABLE rssi_hist (key TEXT, ts REAL, v REAL)")
+            conn.execute("CREATE TABLE events (ts REAL, src TEXT, kind TEXT, data TEXT)")
+            conn.executemany(
+                "INSERT INTO wifi (bssid, ssid, chan, mhz, rssi, cipher, vendor, first, last) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    ("AA:BB:CC:DD:EE:09", "OldCase", 1, 2412, -72, "WPA2", "V", 1000.0, 2000.0),
+                    ("aa:bb:cc:dd:ee:09", "NewCase", 6, 2437, -50, "WPA3", "V", 2500.0, 2600.0),
+                ],
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        orig_db = deck_server.RFDB
+        deck_server.RFDB = legacy_path
+        try:
+            rows = deck_server.atlas(24)
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["bssid"], "aa:bb:cc:dd:ee:09")
+            self.assertEqual(rows[0]["ssid"], "NewCase")
+            self.assertEqual(rows[0]["first"], 1000.0)
+            self.assertEqual(rows[0]["last"], 2600.0)
+            self.assertEqual(rows[0]["dwell_s"], 1600)
+        finally:
+            deck_server.RFDB = orig_db
+
+    def test_fleet_ingest_normalizes_rssi_hist_keys_and_fuses_views(self):
+        # Ingest uppercase w:, padded w:, legacy L:<pci>:<earfcn>, canonical c:, and custom keys
+        bssid_upper = "AA:BB:CC:DD:EE:FF"
+        bssid_lower = bssid_upper.lower()
+        status, raw = self._req(
+            "POST",
+            "/api/fleet/ingest",
+            body={
+                "node_id": "scout-1",
+                "ts": self.now,
+                "wifi": [
+                    {
+                        "bssid": bssid_upper,
+                        "ssid": "ScoutNet",
+                        "chan": 6,
+                        "mhz": 2437,
+                        "rssi": -54,
+                        "first": self.now - 120,
+                        "last": self.now,
+                    },
+                ],
+                "rssi_hist": [
+                    {"key": f"w:{bssid_upper}", "ts": self.now - 60, "v": -58.0},
+                    {"key": f" w:  {bssid_upper}  ", "ts": self.now - 30, "v": -55.0},
+                    {"key": "L:42:1850", "ts": self.now - 50, "v": -91.0},
+                    {"key": "c:42", "ts": self.now - 20, "v": -87.0},
+                    {"key": "custom:Sensor-1", "ts": self.now - 10, "v": -42.5},
+                ],
+            },
+        )
+        self.assertEqual(status, 200, raw)
+        self.assertTrue(json.loads(raw)["ok"])
+
+        # 1. atlas reports fused hist_n=2 for scout-1 and combined fleet view
+        for node_filter in ("scout-1", None):
+            rows = deck_server.atlas(10, node_id=node_filter)
+            by_bssid = {r["bssid"].lower(): r for r in rows}
+            self.assertIn(bssid_lower, by_bssid)
+            self.assertEqual(by_bssid[bssid_lower]["hist_n"], 2)
+
+        # 2. query_hists emits canonical fused keys and leaves non-w:/L:/c: keys unchanged
+        conn = deck_server.s2_db()
+        try:
+            hists = deck_server.query_hists(conn, mins=40, now=self.now, node_id="scout-1")
+        finally:
+            conn.close()
+        self.assertEqual(set(hists.keys()), {f"w:{bssid_lower}", "c:42", "custom:Sensor-1"})
+        self.assertEqual([v for _, v in hists[f"w:{bssid_lower}"]], [-58.0, -55.0])
+        self.assertEqual([v for _, v in hists["c:42"]], [-91.0, -87.0])
+        self.assertEqual([v for _, v in hists["custom:Sensor-1"]], [-42.5])
+
+        # 3. /api/contact returns fused history for both canonical and legacy/uppercase query keys
+        for w_key in (f"w:{bssid_lower}", f"w:{bssid_upper}"):
+            status, raw = self._req("GET", f"/api/contact?key={w_key}")
+            self.assertEqual(status, 200, raw)
+            body = json.loads(raw)
+            self.assertEqual(body["key"], f"w:{bssid_lower}")
+            self.assertEqual([v for _, v in body["hist"]], [-58.0, -55.0])
+
+        for c_key in ("c:42", "L:42:1850"):
+            status, raw = self._req("GET", f"/api/contact?key={c_key}")
+            self.assertEqual(status, 200, raw)
+            body = json.loads(raw)
+            self.assertEqual(body["key"], "c:42")
+            self.assertEqual([v for _, v in body["hist"]], [-91.0, -87.0])
+
+    def test_fleet_ingest_rssi_hist_key_validation_edge_cases(self):
+        # Bare prefix keys must be rejected with invalid_rssi_hist_row before DB writes
+        bare_keys = ["", "   ", "w:", "w:   ", "c:", "c:   ", "L:", "L:   "]
+        with mock.patch.object(deck_server, "wr_db", side_effect=AssertionError("wr_db should not be called")):
+            for bad_key in bare_keys:
+                status, raw = self._req(
+                    "POST",
+                    "/api/fleet/ingest",
+                    body={
+                        "node_id": "scout-1",
+                        "rssi_hist": [{"key": bad_key, "ts": self.now, "v": -65.0}],
+                    },
+                )
+                self.assertEqual(status, 400, f"expected 400 for {bad_key!r}, got {status}: {raw}")
+                self.assertIn("invalid_rssi_hist_row", raw)
+
+        # Oversized raw keys (including whitespace-padded w: and oversized L: keys)
+        # must be rejected with rssi_hist_key_too_large before normalization
+        max_len = deck_server.FLEET_MAX_RSSI_KEY_LEN
+        oversized_keys = [
+            "w:" + (" " * max_len) + "aa",
+            "L:42:" + ("1" * max_len),
+            "k" * (max_len + 1),
+        ]
+        with mock.patch.object(deck_server, "wr_db", side_effect=AssertionError("wr_db should not be called")):
+            for big_key in oversized_keys:
+                status, raw = self._req(
+                    "POST",
+                    "/api/fleet/ingest",
+                    body={
+                        "node_id": "scout-1",
+                        "rssi_hist": [{"key": big_key, "ts": self.now, "v": -65.0}],
+                    },
+                )
+                self.assertEqual(status, 400, f"expected 400 for oversized key len={len(big_key)}, got {status}: {raw}")
+                self.assertIn("rssi_hist_key_too_large", raw)
+
+    def test_atlas_matches_lowercase_hist_and_notes_for_legacy_uppercase_wifi_bssid(self):
+        legacy_path = os.path.join(self.tmpdir, "legacy_atlas_upper.db")
+        conn = sqlite3.connect(legacy_path)
+        try:
+            conn.execute(
+                "CREATE TABLE wifi ("
+                "bssid TEXT PRIMARY KEY, ssid TEXT, chan INTEGER, mhz INTEGER, "
+                "rssi INTEGER, cipher TEXT, vendor TEXT, first REAL, last REAL)"
+            )
+            conn.execute("CREATE TABLE notes (key TEXT PRIMARY KEY, txt TEXT)")
+            conn.execute("CREATE TABLE rssi_hist (key TEXT, ts REAL, v REAL)")
+            conn.execute("CREATE TABLE events (ts REAL, src TEXT, kind TEXT, data TEXT)")
+            conn.execute(
+                "INSERT INTO wifi (bssid, ssid, chan, mhz, rssi, cipher, vendor, first, last) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                ("AA:BB:CC:DD:EE:77", "UpperAP", 11, 2462, -61, "WPA2", "V", 1000.0, 2000.0),
+            )
+            conn.execute("INSERT INTO notes (key, txt) VALUES (?, ?)", ("w:aa:bb:cc:dd:ee:77", "KnownAP"))
+            conn.executemany(
+                "INSERT INTO rssi_hist (key, ts, v) VALUES (?, ?, ?)",
+                [
+                    ("w:aa:bb:cc:dd:ee:77", 1900.0, -63.0),
+                    ("w:aa:bb:cc:dd:ee:77", 1950.0, -61.0),
+                ],
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        orig_db = deck_server.RFDB
+        deck_server.RFDB = legacy_path
+        try:
+            rows = deck_server.atlas(24)
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["bssid"], "AA:BB:CC:DD:EE:77")
+            self.assertEqual(rows[0]["hist_n"], 2)
+            self.assertEqual(rows[0]["label"], "KnownAP")
+        finally:
+            deck_server.RFDB = orig_db
 
 
 if __name__ == "__main__":

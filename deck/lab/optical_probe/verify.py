@@ -20,6 +20,7 @@ import glob
 import json
 import math
 import os
+import stat
 import statistics
 import sys
 from pathlib import Path
@@ -43,7 +44,11 @@ from deck.lab.optical_probe import (
     STATUS_LIVE,
     TARGET_ALERT_RULES,
 )
-from deck.lab.runtime import is_lock_held
+from deck.lab.runtime import (
+    DEFAULT_MAX_JSONL_READ_BYTES,
+    is_lock_held,
+    load_jsonl,
+)
 
 DEFAULT_MIN_LUMA_DELTA = 25.0
 DEFAULT_MIN_MOTION_DELTA = 5.0
@@ -72,34 +77,46 @@ def _parse_positive_finite_float(value: Any) -> Optional[float]:
     return parsed
 
 
+def _parse_positive_int(value: Any) -> Optional[int]:
+    """Return ``value`` for strictly positive non-boolean integers, else ``None``."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    if value <= 0:
+        return None
+    return value
+
+
 def load_jsonl_stream(base_path: str) -> List[Dict[str, Any]]:
     """Load records from an active JSONL file and any rotated ``.N`` backups."""
     records: List[Dict[str, Any]] = []
     backups: List[tuple[int, str]] = []
-    for candidate in glob.glob(f"{base_path}.*"):
+    for candidate in glob.glob(f"{glob.escape(base_path)}.*"):
         suffix = candidate[len(base_path) + 1 :]
         if suffix.isdigit():
             backups.append((int(suffix), candidate))
     # Oldest backup first, active file last
     ordered_paths = [p for _, p in sorted(backups, reverse=True)]
-    if os.path.isfile(base_path):
-        ordered_paths.append(base_path)
+    ordered_paths.append(base_path)
 
+    remaining_bytes = DEFAULT_MAX_JSONL_READ_BYTES
     for path in ordered_paths:
+        if remaining_bytes <= 0:
+            break
         try:
-            with open(path, "r", encoding="utf-8") as fh:
-                for line in fh:
-                    line = line.strip()
-                    if not line:
-                        continue
-                    try:
-                        rec = json.loads(line)
-                    except json.JSONDecodeError:
-                        continue
-                    if isinstance(rec, dict):
-                        records.append(rec)
+            st = os.lstat(path)
         except OSError:
             continue
+        if not stat.S_ISREG(st.st_mode):
+            continue
+        if st.st_size > remaining_bytes:
+            continue
+        segment_records = load_jsonl(
+            path,
+            skip_invalid=True,
+            max_bytes=remaining_bytes,
+        )
+        records.extend(segment_records)
+        remaining_bytes = max(0, remaining_bytes - st.st_size)
     return records
 
 
@@ -325,18 +342,28 @@ def verify_storage_and_lock(
     max_total_bytes: int = DEFAULT_MAX_JSONL_BYTES,
 ) -> Dict[str, Any]:
     """Verify aggregate JSONL bytes <= cap and flock lockfile is released."""
+    parsed_max_total_bytes = _parse_positive_int(max_total_bytes)
     total_bytes = 0
     for base in (samples_path, witness_path):
-        candidates = [base] + glob.glob(f"{base}.*")
+        candidates = [base] + glob.glob(f"{glob.escape(base)}.*")
         for p in set(candidates):
             try:
-                if os.path.isfile(p):
-                    total_bytes += os.path.getsize(p)
+                st = os.lstat(p)
             except OSError:
-                pass
+                continue
+            if stat.S_ISREG(st.st_mode):
+                total_bytes += st.st_size
 
     lock_held = is_lock_held(lock_path)
-    within_cap = total_bytes <= int(max_total_bytes)
+    if parsed_max_total_bytes is None:
+        return {
+            "passed": False,
+            "reason": "invalid_max_total_bytes",
+            "total_jsonl_bytes": total_bytes,
+            "max_total_bytes": None,
+            "lock_held": lock_held,
+        }
+    within_cap = total_bytes <= parsed_max_total_bytes
     passed = within_cap and not lock_held
     reason = "ok"
     if not within_cap:
@@ -347,7 +374,7 @@ def verify_storage_and_lock(
         "passed": passed,
         "reason": reason,
         "total_jsonl_bytes": total_bytes,
-        "max_total_bytes": int(max_total_bytes),
+        "max_total_bytes": parsed_max_total_bytes,
         "lock_held": lock_held,
     }
 

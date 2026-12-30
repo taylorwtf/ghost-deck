@@ -70,6 +70,26 @@ except ImportError:  # pragma: no cover - direct script execution inside chroot
         write_json_atomic,
     )
 
+try:
+    from deck.lab.validation import (
+        argparse_bounded_float,
+        argparse_positive_float,
+        require_bounded_float,
+        require_int,
+        require_positive_float,
+    )
+except ImportError:  # pragma: no cover - direct script execution inside chroot
+    _lab_dir = os.path.dirname(os.path.abspath(__file__))
+    if _lab_dir not in sys.path:
+        sys.path.insert(0, _lab_dir)
+    from validation import (  # type: ignore
+        argparse_bounded_float,
+        argparse_positive_float,
+        require_bounded_float,
+        require_int,
+        require_positive_float,
+    )
+
 # Isolated lab output paths (all under /data/local/lab/rf_room_map/)
 DEFAULT_LAB_DIR = str(lab_runtime_dir("rf_room_map"))
 DEFAULT_BASELINE_FILE = str(lab_runtime_path("rf_room_map", "room_baseline.json"))
@@ -511,6 +531,7 @@ def read_wifi_motion_observations(
     ``bssid_vectors``. Returns ``([], reason)`` when absent, stale, or in
     upstream ``STANDBY`` / warmup (ZERO-MOCK).
     """
+    valid_window_s = require_positive_float(window_s, "window_s")
     has_events = bool(
         events_path and (os.path.isfile(events_path) or os.path.isfile(f"{events_path}.1"))
     )
@@ -519,7 +540,7 @@ def read_wifi_motion_observations(
         return [], "WIFI_MOTION_INPUT_ABSENT"
 
     ref_now = time.time() if now is None else float(now)
-    cutoff = ref_now - max(1.0, float(window_s))
+    cutoff = ref_now - max(1.0, valid_window_s)
 
     event_records: List[Dict[str, Any]] = []
     events_hit_older = False
@@ -655,10 +676,11 @@ def read_wifi_phy_metadata(
 
     Never creates a missing SQLite database. Returns ``(meta_by_bssid, status)``.
     """
+    valid_max_age_s = require_positive_float(max_age_s, "max_age_s")
     meta: Dict[str, Dict[str, Any]] = {}
     sources_read = 0
     ref_now = time.time() if now is None else float(now)
-    cutoff = ref_now - max(1.0, float(max_age_s))
+    cutoff = ref_now - max(1.0, valid_max_age_s)
 
     if db_path and os.path.isfile(db_path):
         conn: Optional[sqlite3.Connection] = None
@@ -773,8 +795,9 @@ def read_lte_phy_adapter(
 
     Cleanly reports ``STANDBY`` with zero confidence boost when absent or stale.
     """
+    valid_max_age_s = require_positive_float(max_age_s, "max_age_s")
     ref_now = time.time() if now is None else float(now)
-    cutoff = ref_now - max(1.0, float(max_age_s))
+    cutoff = ref_now - max(1.0, valid_max_age_s)
 
     state_obj = load_json_opt(state_file) if state_file else None
     if state_obj is not None:
@@ -965,8 +988,9 @@ def read_rtl_sdr_adapter(
     transmitters do not fabricate variance. Cleanly reports ``STANDBY`` with
     zero confidence boost when absent, in standby, or stale.
     """
+    valid_max_age_s = require_positive_float(max_age_s, "max_age_s")
     ref_now = time.time() if now is None else float(now)
-    cutoff = ref_now - max(1.0, float(max_age_s))
+    cutoff = ref_now - max(1.0, valid_max_age_s)
 
     if not rtl_dir or not os.path.isdir(rtl_dir):
         return {
@@ -1226,8 +1250,9 @@ def read_sensor_orientation_adapter(
     orientation (boosting confidence when still, dampening when moved/tilted).
     Cleanly reports ``STANDBY`` when absent, stale, or sensors lack live data.
     """
+    valid_max_age_s = require_positive_float(max_age_s, "max_age_s")
     ref_now = time.time() if now is None else float(now)
-    cutoff = ref_now - max(1.0, float(max_age_s))
+    cutoff = ref_now - max(1.0, valid_max_age_s)
 
     pitch: Optional[float] = None
     roll: Optional[float] = None
@@ -1239,10 +1264,12 @@ def read_sensor_orientation_adapter(
     recent_rolls: List[float] = []
     recent_headings: List[float] = []
 
+    state_mag_heading_allowed = True
+    state_ts: Optional[float] = None
     state_obj = load_json_opt(state_file) if state_file else None
     if state_obj is not None:
-        ts_val = parse_ts_epoch(state_obj, keys=("ts", "ts_epoch"))
-        state_is_fresh_or_untimestamped = ts_val is None or ts_val >= cutoff
+        state_ts = parse_ts_epoch(state_obj, keys=("ts", "ts_epoch"))
+        state_is_fresh_or_untimestamped = state_ts is None or state_ts >= cutoff
         mag_heading_allowed = True
 
         if state_is_fresh_or_untimestamped:
@@ -1286,14 +1313,15 @@ def read_sensor_orientation_adapter(
                     mag_status = str(mag_obj.get("status")).strip().upper()
                     if mag_status != "LIVE":
                         mag_heading_allowed = False
+        state_mag_heading_allowed = mag_heading_allowed
 
         orient = state_obj.get("orientation")
-        if ts_val is not None and ts_val >= cutoff and isinstance(orient, Mapping):
+        if state_ts is not None and state_ts >= cutoff and isinstance(orient, Mapping):
             pitch = _coerce_float(orient.get("pitch_deg"))
             roll = _coerce_float(orient.get("roll_deg"))
             heading = _coerce_float(orient.get("heading_deg")) if mag_heading_allowed else None
             gravity = _coerce_float(orient.get("gravity_mps2"))
-            sample_ts = ts_val
+            sample_ts = state_ts
             if pitch is not None:
                 recent_pitches.append(pitch)
             if roll is not None:
@@ -1318,7 +1346,10 @@ def read_sensor_orientation_adapter(
             if rec_state is not None and str(rec_state).strip().upper() != "LIVE":
                 continue
 
-            rec_mag_heading_allowed = True
+            rec_mag_heading_allowed = (
+                state_mag_heading_allowed
+                or (state_ts is not None and ts_val > state_ts)
+            )
             rec_status = rec.get("status")
             if isinstance(rec_status, Mapping):
                 if "accel" in rec_status:
@@ -1367,7 +1398,7 @@ def read_sensor_orientation_adapter(
         deltas.append(_max_angular_drift_deg(recent_pitches))
     if len(recent_rolls) >= 2:
         deltas.append(_max_angular_drift_deg(recent_rolls))
-    if len(recent_headings) >= 2:
+    if heading is not None and len(recent_headings) >= 2:
         deltas.append(_max_angular_drift_deg(recent_headings))
 
     if isinstance(baseline_orientation, Mapping):
@@ -1382,9 +1413,8 @@ def read_sensor_orientation_adapter(
             deltas.append(_angular_diff_deg(roll, base_r))
             for r_val in recent_rolls:
                 deltas.append(_angular_diff_deg(r_val, base_r))
-        if base_h is not None:
-            if heading is not None:
-                deltas.append(_angular_diff_deg(heading, base_h))
+        if base_h is not None and heading is not None:
+            deltas.append(_angular_diff_deg(heading, base_h))
             for h_val in recent_headings:
                 deltas.append(_angular_diff_deg(h_val, base_h))
 
@@ -1430,8 +1460,9 @@ def calibrate_room_baseline(
     or ``5 GHz``), and ``channel_width``. Returns ``status="STANDBY"`` with zero
     fabricated links when insufficient observations exist.
     """
+    valid_window_s = require_positive_float(window_s, "window_s")
+    min_n = require_int(min_samples, "min_samples", min_value=2, clamp=False)
     ts_now = time.time() if now is None else float(now)
-    min_n = max(2, int(min_samples))
     if (
         isinstance(sensor_adapter, Mapping)
         and sensor_adapter.get("status") == "LIVE"
@@ -1443,7 +1474,7 @@ def calibrate_room_baseline(
             "reason": "DEVICE_ORIENTATION_SHIFTED",
             "calibrated_at": utc_iso(ts_now),
             "calibrated_at_epoch": round(ts_now, 3),
-            "window_s": float(window_s),
+            "window_s": valid_window_s,
             "min_samples": min_n,
             "bssid_count": 0,
             "links": {},
@@ -1530,7 +1561,7 @@ def calibrate_room_baseline(
             "reason": standby_reason,
             "calibrated_at": utc_iso(ts_now),
             "calibrated_at_epoch": round(ts_now, 3),
-            "window_s": float(window_s),
+            "window_s": valid_window_s,
             "min_samples": min_n,
             "bssid_count": 0,
             "links": {},
@@ -1543,7 +1574,7 @@ def calibrate_room_baseline(
         "reason": "OK",
         "calibrated_at": utc_iso(ts_now),
         "calibrated_at_epoch": round(ts_now, 3),
-        "window_s": float(window_s),
+        "window_s": valid_window_s,
         "min_samples": min_n,
         "bssid_count": len(links),
         "links": links,
@@ -1585,6 +1616,7 @@ def compute_perturbation_vectors(
     max_bssid_age_s: float = DEFAULT_BSSID_MAX_AGE_S,
 ) -> List[Dict[str, Any]]:
     """Compute normalized band- and width-weighted perturbation vectors per BSSID."""
+    valid_link_threshold = require_positive_float(link_threshold, "link_threshold")
     if not observations:
         return []
 
@@ -1700,7 +1732,7 @@ def compute_perturbation_vectors(
         # Normalized perturbation magnitude: combines excess variance ratio and deviation z-score
         norm_perturbation = math.sqrt(max(0.0, excess_var_ratio)) + 0.5 * norm_z
         weighted_score = norm_perturbation * weight
-        active = weighted_score >= float(link_threshold)
+        active = weighted_score >= valid_link_threshold
 
         results.append(
             {
@@ -1839,6 +1871,13 @@ def cluster_perturbed_links(
     heading_deg: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Cluster simultaneously perturbed & correlated AP subsets into sectors and zones."""
+    valid_corr_threshold = require_bounded_float(
+        corr_threshold,
+        "corr_threshold",
+        min_value=-1.0,
+        max_value=1.0,
+        clamp=False,
+    )
     if not perturbation_vectors:
         return {
             "occupancy_zone": ZONE_STANDBY,
@@ -1910,7 +1949,7 @@ def cluster_perturbed_links(
             for nxt in active_bssids:
                 if nxt in visited:
                     continue
-                if pair_corr.get((cur, nxt), 0.0) >= float(corr_threshold):
+                if pair_corr.get((cur, nxt), 0.0) >= valid_corr_threshold:
                     visited.add(nxt)
                     queue.append(nxt)
         comp.sort()
@@ -2010,6 +2049,14 @@ def infer_room_occupancy(
     now: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Run full multi-BSSID perturbation, correlation, zone clustering, and radio fusion."""
+    valid_link_threshold = require_positive_float(link_threshold, "link_threshold")
+    valid_corr_threshold = require_bounded_float(
+        corr_threshold,
+        "corr_threshold",
+        min_value=-1.0,
+        max_value=1.0,
+        clamp=False,
+    )
     ts_now = time.time() if now is None else float(now)
 
     adapters: Dict[str, Dict[str, Any]] = {
@@ -2087,7 +2134,7 @@ def infer_room_occupancy(
         phy_metadata=phy_metadata,
         min_var_floor=min_var_floor,
         min_std_floor=min_std_floor,
-        link_threshold=link_threshold,
+        link_threshold=valid_link_threshold,
         max_bssid_age_s=max_bssid_age_s,
     )
     if not pert_vecs:
@@ -2128,7 +2175,7 @@ def infer_room_occupancy(
         pert_vecs,
         corr_matrix,
         baseline=baseline,
-        corr_threshold=corr_threshold,
+        corr_threshold=valid_corr_threshold,
         heading_deg=heading_deg,
     )
 
@@ -2233,10 +2280,16 @@ class RfRoomMapDaemon:
             max_total_bytes=DEFAULT_MAX_EVENTS_BYTES,
             backup_count=DEFAULT_BACKUP_COUNT,
         )
-        self.window_s = float(window_s)
-        self.max_age_s = float(max_age_s)
-        self.link_threshold = float(link_threshold)
-        self.corr_threshold = float(corr_threshold)
+        self.window_s = require_positive_float(window_s, "window_s")
+        self.max_age_s = require_positive_float(max_age_s, "max_age_s")
+        self.link_threshold = require_positive_float(link_threshold, "link_threshold")
+        self.corr_threshold = require_bounded_float(
+            corr_threshold,
+            "corr_threshold",
+            min_value=-1.0,
+            max_value=1.0,
+            clamp=False,
+        )
         self._wall_time = wall_time_fn
         self._sleep = sleep_fn
         self._stop = False
@@ -2276,11 +2329,13 @@ class RfRoomMapDaemon:
         bssid_sector_map: Optional[Mapping[str, str]] = None,
     ) -> Dict[str, Any]:
         """Execute stationary empty-room calibration and persist room_baseline.json."""
+        valid_cal_window_s = require_positive_float(calibration_window_s, "calibration_window_s")
+        valid_min_samples = require_int(min_samples, "min_samples", min_value=2, clamp=False)
         now = self._wall_time()
         observations, _reason = read_wifi_motion_observations(
             events_path=self.motion_events_path,
             state_path=self.motion_state_path,
-            window_s=calibration_window_s,
+            window_s=valid_cal_window_s,
             now=now,
         )
         phy_meta, _phy_status = read_wifi_phy_metadata(
@@ -2293,14 +2348,14 @@ class RfRoomMapDaemon:
             state_file=self.sensor_state_path,
             jsonl_file=self.sensor_jsonl_path,
             now=now,
-            max_age_s=float(calibration_window_s),
+            max_age_s=valid_cal_window_s,
         )
         baseline = calibrate_room_baseline(
             observations,
             phy_metadata=phy_meta,
             sensor_adapter=sensor_ad,
-            min_samples=min_samples,
-            window_s=calibration_window_s,
+            min_samples=valid_min_samples,
+            window_s=valid_cal_window_s,
             bssid_sector_map=bssid_sector_map,
             now=now,
         )
@@ -2387,20 +2442,31 @@ class RfRoomMapDaemon:
         max_cycles: Optional[int] = None,
         duration_s: Optional[float] = None,
     ) -> int:
+        valid_interval_s = require_positive_float(interval_s, "interval_s")
+        valid_max_cycles = (
+            require_int(max_cycles, "max_cycles", min_value=1, clamp=False)
+            if max_cycles is not None
+            else None
+        )
+        valid_duration_s = (
+            require_positive_float(duration_s, "duration_s")
+            if duration_s is not None
+            else None
+        )
         start = time.monotonic()
         cycles = 0
         while not self._stop:
-            if max_cycles is not None and cycles >= max_cycles:
+            if valid_max_cycles is not None and cycles >= valid_max_cycles:
                 break
-            if duration_s is not None and (time.monotonic() - start) >= duration_s:
+            if valid_duration_s is not None and (time.monotonic() - start) >= valid_duration_s:
                 break
             self.step()
             cycles += 1
-            if max_cycles is not None and cycles >= max_cycles:
+            if valid_max_cycles is not None and cycles >= valid_max_cycles:
                 break
-            if duration_s is not None and (time.monotonic() - start) >= duration_s:
+            if valid_duration_s is not None and (time.monotonic() - start) >= valid_duration_s:
                 break
-            self._sleep(max(0.1, float(interval_s)))
+            self._sleep(max(0.1, valid_interval_s))
         return cycles
 
 
@@ -2447,6 +2513,18 @@ def format_summary(summary: Mapping[str, Any]) -> str:
 # ---------------------------------------------------------------------------
 
 
+def _argparse_bounded_int(*, min_value: int, name: str) -> Callable[[str], int]:
+    """Return an argparse ``type=`` converter enforcing integer >= ``min_value``."""
+
+    def _convert(raw: str) -> int:
+        try:
+            return require_int(raw, name, min_value=min_value, clamp=False)
+        except ValueError as exc:
+            raise argparse.ArgumentTypeError(str(exc)) from exc
+
+    return _convert
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         description="Isolated stationary multi-BSSID spatial perturbation & room-zone occupancy engine."
@@ -2464,26 +2542,57 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--state-file", default=DEFAULT_STATE_FILE, help="Output atomic room-map state JSON path")
     p.add_argument("--events-file", default=DEFAULT_EVENTS_FILE, help="Output rotating JSONL events path")
     p.add_argument("--lockfile", default=DEFAULT_LOCKFILE, help="Non-blocking flock single-instance lockfile")
-    p.add_argument("--window-s", type=float, default=DEFAULT_WINDOW_S, help="Observation sliding window seconds")
-    p.add_argument("--max-age-s", type=float, default=DEFAULT_MAX_AGE_S, help="Max age for optional adapter logs")
-    p.add_argument("--link-threshold", type=float, default=DEFAULT_LINK_THRESHOLD, help="Weighted per-link perturbation threshold")
-    p.add_argument("--corr-threshold", type=float, default=DEFAULT_CORR_THRESHOLD, help="Pairwise correlation clustering threshold")
-    p.add_argument("--max-events-bytes", type=int, default=DEFAULT_MAX_EVENTS_BYTES, help="Rotating JSONL byte cap")
-    p.add_argument("--backup-count", type=int, default=DEFAULT_BACKUP_COUNT, help="Rotating JSONL backup count")
+    p.add_argument("--window-s", type=argparse_positive_float, default=DEFAULT_WINDOW_S, help="Observation sliding window seconds")
+    p.add_argument("--max-age-s", type=argparse_positive_float, default=DEFAULT_MAX_AGE_S, help="Max age for optional adapter logs")
+    p.add_argument("--link-threshold", type=argparse_positive_float, default=DEFAULT_LINK_THRESHOLD, help="Weighted per-link perturbation threshold")
+    p.add_argument(
+        "--corr-threshold",
+        type=argparse_bounded_float(min_value=-1.0, max_value=1.0, name="corr-threshold"),
+        default=DEFAULT_CORR_THRESHOLD,
+        help="Pairwise correlation clustering threshold",
+    )
+    p.add_argument(
+        "--max-events-bytes",
+        type=_argparse_bounded_int(min_value=256, name="max-events-bytes"),
+        default=DEFAULT_MAX_EVENTS_BYTES,
+        help="Rotating JSONL byte cap",
+    )
+    p.add_argument(
+        "--backup-count",
+        type=_argparse_bounded_int(min_value=0, name="backup-count"),
+        default=DEFAULT_BACKUP_COUNT,
+        help="Rotating JSONL backup count",
+    )
     p.add_argument("--calibrate", action="store_true", help="Run stationary empty-room baseline calibration and exit")
-    p.add_argument("--calibration-window-s", type=float, default=DEFAULT_CALIBRATION_WINDOW_S, help="Calibration window seconds")
-    p.add_argument("--min-calibration-samples", type=int, default=DEFAULT_CALIBRATION_MIN_SAMPLES, help="Min samples per BSSID for calibration")
+    p.add_argument(
+        "--calibration-window-s",
+        type=argparse_positive_float,
+        default=DEFAULT_CALIBRATION_WINDOW_S,
+        help="Calibration window seconds",
+    )
+    p.add_argument(
+        "--min-calibration-samples",
+        type=_argparse_bounded_int(min_value=2, name="min-calibration-samples"),
+        default=DEFAULT_CALIBRATION_MIN_SAMPLES,
+        help="Min samples per BSSID for calibration",
+    )
     p.add_argument("--once", action="store_true", help="Run a single inference cycle and exit")
-    p.add_argument("--interval", type=float, default=DEFAULT_INTERVAL_S, help="Loop interval seconds")
-    p.add_argument("--duration", type=float, default=None, help="Optional max runtime seconds")
-    p.add_argument("--max-cycles", type=int, default=None, help="Optional max inference cycles")
+    p.add_argument("--interval", type=argparse_positive_float, default=DEFAULT_INTERVAL_S, help="Loop interval seconds")
+    p.add_argument("--duration", type=argparse_positive_float, default=None, help="Optional max runtime seconds")
+    p.add_argument(
+        "--max-cycles",
+        type=_argparse_bounded_int(min_value=1, name="max-cycles"),
+        default=None,
+        help="Optional max inference cycles",
+    )
     p.add_argument("--summary", action="store_true", help="Read-only summary mode (no lock required)")
     p.add_argument("--json", action="store_true", help="Emit JSON output (with --summary, --once, or --calibrate)")
     return p
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    args = build_arg_parser().parse_args(argv)
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
 
     if args.summary:
         summary = build_summary(
@@ -2496,6 +2605,12 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(format_summary(summary), flush=True)
         return 0
 
+    if args.backup_count > 0 and args.max_events_bytes < 512:
+        parser.error(
+            f"Invalid --max-events-bytes: must be >= 512 when --backup-count > 0 "
+            f"(got max_events_bytes={args.max_events_bytes}, backup_count={args.backup_count})"
+        )
+
     lock = LabInstanceLock(args.lockfile)
     lock_res = lock.try_acquire()
     if not lock_res.acquired:
@@ -2506,11 +2621,19 @@ def main(argv: Optional[List[str]] = None) -> int:
         )
         return 0
 
-    writer = RotatingJsonlWriter(
-        path=args.events_file,
-        max_total_bytes=args.max_events_bytes,
-        backup_count=args.backup_count,
-    )
+    if args.backup_count == 0:
+        writer = RotatingJsonlWriter(
+            path=args.events_file,
+            max_file_bytes=args.max_events_bytes,
+            max_total_bytes=args.max_events_bytes,
+            backup_count=0,
+        )
+    else:
+        writer = RotatingJsonlWriter(
+            path=args.events_file,
+            max_total_bytes=args.max_events_bytes,
+            backup_count=args.backup_count,
+        )
     daemon = RfRoomMapDaemon(
         motion_events_path=args.motion_events,
         motion_state_path=args.motion_state,

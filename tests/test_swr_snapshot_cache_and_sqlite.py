@@ -431,6 +431,7 @@ class TestSWRSnapshotCacheAndSQLite(unittest.TestCase):
                 self.assertGreater(opens, before_opens, f"{name} did not open a DB connection on error path")
                 self.assertEqual(opens, closes, f"{name} leaked DB connection on query error")
 
+            deck_server.invalidate_graph_snapshot_cache()
             for name, path in http_handlers:
                 before_opens = opens
                 try:

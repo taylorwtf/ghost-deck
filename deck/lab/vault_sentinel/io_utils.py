@@ -107,11 +107,14 @@ def write_json_atomic(
 def open_regular_readonly(
     path: Union[str, Path],
     binary: bool = False,
+    *,
+    errors: str = "strict",
 ) -> IO[Any]:
     """Open ``path`` for reading with ``O_NOFOLLOW``, ``O_NONBLOCK``, and ``S_ISREG`` checks.
 
-    When ``binary`` is False (default), returns a UTF-8 text stream (``"r"``);
-    when True, returns a binary stream (``"rb"``).
+    When ``binary`` is False (default), returns a UTF-8 text stream (``"r"``)
+    using the given ``errors`` handler; when True, returns a binary stream
+    (``"rb"``).
 
     Raises ``OSError(errno.ELOOP, ...)`` for symlinks, ``FileNotFoundError`` if
     missing, and ``OSError(errno.EINVAL, ...)`` if the target or opened
@@ -142,7 +145,7 @@ def open_regular_readonly(
             raise OSError(errno.EINVAL, "not a regular file", target_str)
         if binary:
             return os.fdopen(fd, "rb")
-        return os.fdopen(fd, "r", encoding="utf-8")
+        return os.fdopen(fd, "r", encoding="utf-8", errors=errors)
     except BaseException:
         try:
             os.close(fd)

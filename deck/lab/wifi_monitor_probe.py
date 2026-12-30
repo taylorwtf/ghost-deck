@@ -727,6 +727,8 @@ def _translate_sysfs_error(err: str) -> str:
         return "unsafe_symlink"
     if err.startswith("MISSING_FILE:"):
         return "missing"
+    if err.startswith("NOT_REGULAR_FILE:"):
+        return "not_regular_file"
     if err.startswith("INVALID_CON_MODE_VALUE:"):
         raw = err.split(":", 1)[1]
         if raw in ("''", '""', ""):

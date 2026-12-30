@@ -44,7 +44,13 @@ from . import (
     STATE_STANDBY,
 )
 from .capabilities import read_rtc_time
-from .io_utils import parse_utc_iso, utc_iso
+from .io_utils import (
+    DEFAULT_MAX_JSON_READ_BYTES,
+    parse_utc_iso,
+    read_regular_file_bytes,
+    read_regular_file_tail_bytes,
+    utc_iso,
+)
 
 LIVE_GNSS_STATES = frozenset({STATE_LIVE_USB_NMEA, STATE_LIVE_USB_UBX})
 MAX_FUTURE_SKEW_S = 5.0
@@ -275,14 +281,16 @@ def _read_gnss_status_record(
     status_path: Union[str, Path] = DEFAULT_GNSS_STATUS_PATH,
     now_ts: Optional[float] = None,
     max_age_s: float = DEFAULT_MAX_GNSS_AGE_S,
+    max_bytes: int = DEFAULT_MAX_JSON_READ_BYTES,
 ) -> Tuple[Optional[TimeSample], Optional[float]]:
     """Read ``gnss_probe/out/status.json`` returning ``(live_sample, fresh_non_live_ts)``."""
-    path = Path(status_path)
-    if not path.is_file():
+    loaded = read_regular_file_bytes(status_path, max_bytes=max_bytes)
+    if loaded is None:
         return None, None
+    raw, _st = loaded
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        data = json.loads(raw.decode("utf-8"))
+    except ValueError:
         return None, None
     now = time.time() if now_ts is None else float(now_ts)
     sample = _sample_from_gnss_record(data, "gnss_status", now, max_age_s)
@@ -295,10 +303,14 @@ def read_gnss_status_file(
     status_path: Union[str, Path] = DEFAULT_GNSS_STATUS_PATH,
     now_ts: Optional[float] = None,
     max_age_s: float = DEFAULT_MAX_GNSS_AGE_S,
+    max_bytes: int = DEFAULT_MAX_JSON_READ_BYTES,
 ) -> Optional[TimeSample]:
     """Read a live GNSS UTC reference from ``gnss_probe/out/status.json``."""
     sample, _non_live_ts = _read_gnss_status_record(
-        status_path=status_path, now_ts=now_ts, max_age_s=max_age_s
+        status_path=status_path,
+        now_ts=now_ts,
+        max_age_s=max_age_s,
+        max_bytes=max_bytes,
     )
     return sample
 
@@ -310,18 +322,12 @@ def read_gnss_jsonl_tail(
     tail_bytes: int = 16384,
 ) -> Optional[TimeSample]:
     """Read the newest valid GNSS UTC reference from ``gnss_probe/out/gnss_lab.jsonl``."""
-    path = Path(jsonl_path)
-    if not path.is_file():
-        return None
-    try:
-        size = path.stat().st_size
-        if size <= 0:
-            return None
-        with open(path, "rb") as fh:
-            if size > tail_bytes:
-                fh.seek(size - tail_bytes)
-            raw = fh.read()
-    except OSError:
+    raw = read_regular_file_tail_bytes(
+        jsonl_path,
+        tail_bytes=tail_bytes,
+        max_tail_bytes=DEFAULT_MAX_JSON_READ_BYTES,
+    )
+    if not raw:
         return None
 
     now = time.time() if now_ts is None else float(now_ts)
@@ -346,6 +352,7 @@ def read_modem_qc_offset(
     decode_state_path: Union[str, Path] = DEFAULT_DECODE_STATE_PATH,
     now_ts: Optional[float] = None,
     max_age_s: float = DEFAULT_MAX_DECODE_STATE_AGE_S,
+    max_bytes: int = DEFAULT_MAX_JSON_READ_BYTES,
 ) -> Optional[TimeSample]:
     """Read secondary offline ``qc_offset`` from ``/data/adb/edge-core/decode_state.json``.
 
@@ -356,12 +363,13 @@ def read_modem_qc_offset(
     non-UTC offsets are rejected so pre-fix GPS-time values are never promoted.
     """
     path = Path(decode_state_path)
-    if not path.is_file():
+    loaded = read_regular_file_bytes(path, max_bytes=max_bytes)
+    if loaded is None:
         return None
+    raw, st = loaded
     try:
-        st = path.stat()
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        data = json.loads(raw.decode("utf-8"))
+    except ValueError:
         return None
     if not isinstance(data, dict):
         return None

@@ -37,20 +37,26 @@ from deck.lab.chronometer import (
 from deck.lab.chronometer.capabilities import (
     ADJ_OFFSET_SINGLESHOT,
     ADJ_OFFSET_SS_READ,
+    MAX_PROC_STATUS_BYTES,
     RTC_TIME_STRUCT_FMT,
     decode_rtc_time_bytes,
     parse_proc_status_capabilities,
     probe_adjtimex,
     probe_clock_adjtime,
+    probe_proc_capabilities,
     probe_rtc,
+    read_rtc_time,
     run_capability_probe,
 )
 from deck.lab.chronometer.discipline import ClockDiscipliner
 from deck.lab.chronometer.io_utils import (
+    DEFAULT_MAX_JSON_READ_BYTES,
     acquire_exclusive_lock,
     append_jsonl_bounded,
     copy_truncate_rotate,
     parse_utc_iso,
+    read_regular_file_bytes,
+    read_regular_file_tail_bytes,
     release_exclusive_lock,
     utc_iso,
     write_json_atomic,
@@ -332,31 +338,28 @@ class TestChronometerLab(unittest.TestCase):
             idx["i"] += 1
             return 0
 
-        with tempfile.TemporaryDirectory() as tmp:
-            fake_rtc = Path(tmp) / "rtc0"
-            fake_rtc.write_bytes(b"")
-            mon = RtcDriftMonitor(rtc_path=fake_rtc, ioctl_fn=fake_ioctl)
+        mon = RtcDriftMonitor(rtc_path=Path("/dev/null"), ioctl_fn=fake_ioctl)
 
-            s1 = mon.sample(local_ts=epoch, mono_ts=1000.0)
-            self.assertTrue(s1["available"])
-            self.assertAlmostEqual(s1["rtc_offset_s"], 0.0, places=3)
-            self.assertIsNone(s1["rtc_drift_ppm"])
+        s1 = mon.sample(local_ts=epoch, mono_ts=1000.0)
+        self.assertTrue(s1["available"])
+        self.assertAlmostEqual(s1["rtc_offset_s"], 0.0, places=3)
+        self.assertIsNone(s1["rtc_drift_ppm"])
 
-            # Below default min_window_s=300.0 -> drift suppressed during warmup
-            s2 = mon.sample(local_ts=epoch + 100.0, mono_ts=1100.0)
-            self.assertTrue(s2["available"])
-            self.assertAlmostEqual(s2["rtc_offset_s"], 1.0, places=3)
-            self.assertIsNone(s2["rtc_drift_ppm"])
+        # Below default min_window_s=300.0 -> drift suppressed during warmup
+        s2 = mon.sample(local_ts=epoch + 100.0, mono_ts=1100.0)
+        self.assertTrue(s2["available"])
+        self.assertAlmostEqual(s2["rtc_offset_s"], 1.0, places=3)
+        self.assertIsNone(s2["rtc_drift_ppm"])
 
-            s3 = mon.sample(local_ts=epoch + 200.0, mono_ts=1200.0)
-            self.assertTrue(s3["available"])
-            self.assertAlmostEqual(s3["rtc_offset_s"], 2.0, places=3)
-            self.assertIsNone(s3["rtc_drift_ppm"])
+        s3 = mon.sample(local_ts=epoch + 200.0, mono_ts=1200.0)
+        self.assertTrue(s3["available"])
+        self.assertAlmostEqual(s3["rtc_offset_s"], 2.0, places=3)
+        self.assertIsNone(s3["rtc_drift_ppm"])
 
-            s4 = mon.sample(local_ts=epoch + 300.0, mono_ts=1300.0)
-            self.assertTrue(s4["available"])
-            self.assertAlmostEqual(s4["rtc_offset_s"], 3.0, places=3)
-            self.assertAlmostEqual(s4["rtc_drift_ppm"], 10000.0, places=1)
+        s4 = mon.sample(local_ts=epoch + 300.0, mono_ts=1300.0)
+        self.assertTrue(s4["available"])
+        self.assertAlmostEqual(s4["rtc_offset_s"], 3.0, places=3)
+        self.assertAlmostEqual(s4["rtc_drift_ppm"], 10000.0, places=1)
 
     def test_rtc_drift_quantization_jitter_and_warmup(self) -> None:
         base_epoch = parse_utc_iso("2026-12-18T12:00:00Z")
@@ -379,30 +382,27 @@ class TestChronometerLab(unittest.TestCase):
             )
             return 0
 
-        with tempfile.TemporaryDirectory() as tmp:
-            fake_rtc = Path(tmp) / "rtc0"
-            fake_rtc.write_bytes(b"")
-            mon = RtcDriftMonitor(rtc_path=fake_rtc, ioctl_fn=fake_ioctl)
+        mon = RtcDriftMonitor(rtc_path=Path("/dev/null"), ioctl_fn=fake_ioctl)
 
-            # Poll a 0 ppm RTC at 2.015s intervals (1-second integer quantization)
-            dt = 2.015
-            max_abs_ppm = 0.0
-            last_res: dict[str, Any] = {}
-            for step in range(300):
-                elapsed = step * dt
-                now = base_epoch + 0.37 + elapsed
-                current_rtc["epoch"] = now
-                res = mon.sample(local_ts=now, mono_ts=5000.0 + elapsed)
-                last_res = res
-                if elapsed < 300.0:
-                    self.assertIsNone(res["rtc_drift_ppm"])
-                else:
-                    self.assertIsNotNone(res["rtc_drift_ppm"])
-                    max_abs_ppm = max(max_abs_ppm, abs(res["rtc_drift_ppm"]))
+        # Poll a 0 ppm RTC at 2.015s intervals (1-second integer quantization)
+        dt = 2.015
+        max_abs_ppm = 0.0
+        last_res: dict[str, Any] = {}
+        for step in range(300):
+            elapsed = step * dt
+            now = base_epoch + 0.37 + elapsed
+            current_rtc["epoch"] = now
+            res = mon.sample(local_ts=now, mono_ts=5000.0 + elapsed)
+            last_res = res
+            if elapsed < 300.0:
+                self.assertIsNone(res["rtc_drift_ppm"])
+            else:
+                self.assertIsNotNone(res["rtc_drift_ppm"])
+                max_abs_ppm = max(max_abs_ppm, abs(res["rtc_drift_ppm"]))
 
-            # Quantization noise over >=300s stays bounded well below legacy +488,833 ppm spikes
-            self.assertLess(max_abs_ppm, 1000.0)
-            self.assertLess(abs(last_res["rtc_drift_ppm"]), 150.0)
+        # Quantization noise over >=300s stays bounded well below legacy +488,833 ppm spikes
+        self.assertLess(max_abs_ppm, 1000.0)
+        self.assertLess(abs(last_res["rtc_drift_ppm"]), 150.0)
 
     def test_rtc_drift_immune_to_wall_clock_slew_and_step(self) -> None:
         base_epoch = parse_utc_iso("2026-12-18T12:00:00Z")
@@ -425,37 +425,34 @@ class TestChronometerLab(unittest.TestCase):
             )
             return 0
 
-        with tempfile.TemporaryDirectory() as tmp:
-            fake_rtc = Path(tmp) / "rtc0"
-            fake_rtc.write_bytes(b"")
-            mon = RtcDriftMonitor(rtc_path=fake_rtc, ioctl_fn=fake_ioctl)
+        mon = RtcDriftMonitor(rtc_path=Path("/dev/null"), ioctl_fn=fake_ioctl)
 
-            # Warm up 0 ppm RTC for 300s at exact 2s intervals
-            for elapsed in range(0, 302, 2):
-                current_rtc["epoch"] = base_epoch + elapsed
-                res = mon.sample(
-                    local_ts=base_epoch + elapsed,
-                    mono_ts=1000.0 + elapsed,
-                )
-            self.assertAlmostEqual(res["rtc_drift_ppm"], 0.0, places=3)
-
-            # +500 ms CLOCK_REALTIME slew changes rtc_offset_s but leaves rtc_drift_ppm at 0
-            current_rtc["epoch"] = base_epoch + 302
-            slew_res = mon.sample(
-                local_ts=base_epoch + 302.5,
-                mono_ts=1302.0,
+        # Warm up 0 ppm RTC for 300s at exact 2s intervals
+        for elapsed in range(0, 302, 2):
+            current_rtc["epoch"] = base_epoch + elapsed
+            res = mon.sample(
+                local_ts=base_epoch + elapsed,
+                mono_ts=1000.0 + elapsed,
             )
-            self.assertAlmostEqual(slew_res["rtc_offset_s"], -0.5, places=3)
-            self.assertAlmostEqual(slew_res["rtc_drift_ppm"], 0.0, places=3)
+        self.assertAlmostEqual(res["rtc_drift_ppm"], 0.0, places=3)
 
-            # -10 s CLOCK_REALTIME backward step changes rtc_offset_s but leaves rtc_drift_ppm at 0
-            current_rtc["epoch"] = base_epoch + 304
-            step_res = mon.sample(
-                local_ts=base_epoch + 294.0,
-                mono_ts=1304.0,
-            )
-            self.assertAlmostEqual(step_res["rtc_offset_s"], 10.0, places=3)
-            self.assertAlmostEqual(step_res["rtc_drift_ppm"], 0.0, places=3)
+        # +500 ms CLOCK_REALTIME slew changes rtc_offset_s but leaves rtc_drift_ppm at 0
+        current_rtc["epoch"] = base_epoch + 302
+        slew_res = mon.sample(
+            local_ts=base_epoch + 302.5,
+            mono_ts=1302.0,
+        )
+        self.assertAlmostEqual(slew_res["rtc_offset_s"], -0.5, places=3)
+        self.assertAlmostEqual(slew_res["rtc_drift_ppm"], 0.0, places=3)
+
+        # -10 s CLOCK_REALTIME backward step changes rtc_offset_s but leaves rtc_drift_ppm at 0
+        current_rtc["epoch"] = base_epoch + 304
+        step_res = mon.sample(
+            local_ts=base_epoch + 294.0,
+            mono_ts=1304.0,
+        )
+        self.assertAlmostEqual(step_res["rtc_offset_s"], 10.0, places=3)
+        self.assertAlmostEqual(step_res["rtc_drift_ppm"], 0.0, places=3)
 
     def test_rtc_drift_step_reset_non_monotonic_and_read_failure(self) -> None:
         base_epoch = parse_utc_iso("2026-12-18T12:00:00Z")
@@ -480,57 +477,54 @@ class TestChronometerLab(unittest.TestCase):
             )
             return 0
 
-        with tempfile.TemporaryDirectory() as tmp:
-            fake_rtc = Path(tmp) / "rtc0"
-            fake_rtc.write_bytes(b"")
-            mon = RtcDriftMonitor(rtc_path=fake_rtc, ioctl_fn=fake_ioctl)
+        mon = RtcDriftMonitor(rtc_path=Path("/dev/null"), ioctl_fn=fake_ioctl)
 
-            # Warm up to 300s
-            for elapsed in range(0, 302, 2):
-                state["epoch"] = base_epoch + elapsed
-                res = mon.sample(local_ts=base_epoch + elapsed, mono_ts=100.0 + elapsed)
-            self.assertAlmostEqual(res["rtc_drift_ppm"], 0.0, places=3)
-            window_len_before_fail = len(mon._samples)
+        # Warm up to 300s
+        for elapsed in range(0, 302, 2):
+            state["epoch"] = base_epoch + elapsed
+            res = mon.sample(local_ts=base_epoch + elapsed, mono_ts=100.0 + elapsed)
+        self.assertAlmostEqual(res["rtc_drift_ppm"], 0.0, places=3)
+        window_len_before_fail = len(mon._samples)
 
-            # Failed read must return unavailable payload without altering sample window
-            state["fail"] = True
-            fail_res = mon.sample(local_ts=base_epoch + 302, mono_ts=402.0)
-            self.assertFalse(fail_res["available"])
-            self.assertEqual(fail_res["errno"], errno.EIO)
-            self.assertIsNone(fail_res["rtc_offset_s"])
-            self.assertAlmostEqual(fail_res["rtc_drift_ppm"], 0.0, places=3)
-            self.assertEqual(len(mon._samples), window_len_before_fail)
+        # Failed read must return unavailable payload without altering sample window
+        state["fail"] = True
+        fail_res = mon.sample(local_ts=base_epoch + 302, mono_ts=402.0)
+        self.assertFalse(fail_res["available"])
+        self.assertEqual(fail_res["errno"], errno.EIO)
+        self.assertIsNone(fail_res["rtc_offset_s"])
+        self.assertAlmostEqual(fail_res["rtc_drift_ppm"], 0.0, places=3)
+        self.assertEqual(len(mon._samples), window_len_before_fail)
 
-            # Recovery read continues using existing window
-            state["fail"] = False
-            state["epoch"] = base_epoch + 304
-            ok_res = mon.sample(local_ts=base_epoch + 304, mono_ts=404.0)
-            self.assertTrue(ok_res["available"])
-            self.assertAlmostEqual(ok_res["rtc_drift_ppm"], 0.0, places=3)
+        # Recovery read continues using existing window
+        state["fail"] = False
+        state["epoch"] = base_epoch + 304
+        ok_res = mon.sample(local_ts=base_epoch + 304, mono_ts=404.0)
+        self.assertTrue(ok_res["available"])
+        self.assertAlmostEqual(ok_res["rtc_drift_ppm"], 0.0, places=3)
 
-            # RTC step (+10s > step_threshold_s=2.0) resets window and clears drift
-            state["epoch"] = base_epoch + 316
-            step_res = mon.sample(local_ts=base_epoch + 306, mono_ts=406.0)
-            self.assertTrue(step_res["available"])
-            self.assertIsNone(step_res["rtc_drift_ppm"])
-            self.assertEqual(len(mon._samples), 1)
+        # RTC step (+10s > step_threshold_s=2.0) resets window and clears drift
+        state["epoch"] = base_epoch + 316
+        step_res = mon.sample(local_ts=base_epoch + 306, mono_ts=406.0)
+        self.assertTrue(step_res["available"])
+        self.assertIsNone(step_res["rtc_drift_ppm"])
+        self.assertEqual(len(mon._samples), 1)
 
-            # Re-warming for < 300s stays None, then recovers at 300s
-            for extra in range(2, 300, 2):
-                state["epoch"] = base_epoch + 316 + extra
-                mid_res = mon.sample(
-                    local_ts=base_epoch + 306 + extra,
-                    mono_ts=406.0 + extra,
-                )
-                self.assertIsNone(mid_res["rtc_drift_ppm"])
-            state["epoch"] = base_epoch + 316 + 300
-            recovered = mon.sample(local_ts=base_epoch + 606, mono_ts=706.0)
-            self.assertAlmostEqual(recovered["rtc_drift_ppm"], 0.0, places=3)
+        # Re-warming for < 300s stays None, then recovers at 300s
+        for extra in range(2, 300, 2):
+            state["epoch"] = base_epoch + 316 + extra
+            mid_res = mon.sample(
+                local_ts=base_epoch + 306 + extra,
+                mono_ts=406.0 + extra,
+            )
+            self.assertIsNone(mid_res["rtc_drift_ppm"])
+        state["epoch"] = base_epoch + 316 + 300
+        recovered = mon.sample(local_ts=base_epoch + 606, mono_ts=706.0)
+        self.assertAlmostEqual(recovered["rtc_drift_ppm"], 0.0, places=3)
 
-            # Non-advancing mono_ts resets window and clears drift
-            non_mono = mon.sample(local_ts=base_epoch + 608, mono_ts=706.0)
-            self.assertIsNone(non_mono["rtc_drift_ppm"])
-            self.assertEqual(len(mon._samples), 1)
+        # Non-advancing mono_ts resets window and clears drift
+        non_mono = mon.sample(local_ts=base_epoch + 608, mono_ts=706.0)
+        self.assertIsNone(non_mono["rtc_drift_ppm"])
+        self.assertEqual(len(mon._samples), 1)
 
     def test_rtc_drift_max_window_eviction_fusion_forward_and_mono_fallback(self) -> None:
         base_epoch = parse_utc_iso("2026-12-18T12:00:00Z")
@@ -555,8 +549,7 @@ class TestChronometerLab(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            fake_rtc = root / "rtc0"
-            fake_rtc.write_bytes(b"")
+            fake_rtc = Path("/dev/null")
 
             # Verify max_window_s eviction keeps only recent samples
             mon = RtcDriftMonitor(
@@ -3513,6 +3506,479 @@ class TestChronometerLab(unittest.TestCase):
 
         # 2. Single 540s gap absorbing +0.270s (> MAX_CLOCK_STEP_S=0.25s) in one jump, then finishing slew
         _run_slew_scenario([540.0, 260.0])
+
+    def test_bounded_regular_file_helpers_edge_cases(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            reg = root / "sample.bin"
+            reg.write_bytes(b"0123456789abcdef")
+            empty = root / "empty.bin"
+            empty.write_bytes(b"")
+
+            # Valid regular file read returns (bytes, fd_stat)
+            loaded = read_regular_file_bytes(reg, max_bytes=32)
+            self.assertIsNotNone(loaded)
+            assert loaded is not None
+            raw, st = loaded
+            self.assertEqual(raw, b"0123456789abcdef")
+            self.assertEqual(st.st_size, 16)
+
+            # Empty file and max_bytes boundaries
+            loaded_empty = read_regular_file_bytes(empty, max_bytes=0)
+            self.assertIsNotNone(loaded_empty)
+            assert loaded_empty is not None
+            self.assertEqual(loaded_empty[0], b"")
+            self.assertIsNone(read_regular_file_bytes(reg, max_bytes=0))
+            self.assertIsNone(read_regular_file_bytes(reg, max_bytes=-1))
+            self.assertIsNone(read_regular_file_bytes(reg, max_bytes=15))
+
+            # Directory and missing path refused
+            self.assertIsNone(read_regular_file_bytes(root))
+            self.assertIsNone(read_regular_file_bytes(root / "missing.json"))
+
+            # Tail reader valid, empty, clamped, and non-positive bounds
+            self.assertEqual(read_regular_file_tail_bytes(reg, tail_bytes=6), b"abcdef")
+            self.assertEqual(read_regular_file_tail_bytes(reg, tail_bytes=64), b"0123456789abcdef")
+            self.assertEqual(
+                read_regular_file_tail_bytes(reg, tail_bytes=64, max_tail_bytes=4),
+                b"cdef",
+            )
+            self.assertEqual(read_regular_file_tail_bytes(empty, tail_bytes=16), b"")
+            self.assertIsNone(read_regular_file_tail_bytes(reg, tail_bytes=0))
+            self.assertIsNone(read_regular_file_tail_bytes(reg, tail_bytes=-8))
+            self.assertIsNone(read_regular_file_tail_bytes(reg, tail_bytes=8, max_tail_bytes=0))
+            self.assertIsNone(read_regular_file_tail_bytes(root, tail_bytes=8))
+            self.assertIsNone(read_regular_file_tail_bytes(root / "missing.jsonl", tail_bytes=8))
+
+            # Post-stat growth beyond max_bytes must fail closed in read_regular_file_bytes
+            grow_file = root / "growing.json"
+            grow_file.write_bytes(b"{" + b" " * 10)
+            real_fstat = os.fstat
+            grew = {"done": False}
+
+            def _grow_after_fstat(fd: int) -> os.stat_result:
+                res = real_fstat(fd)
+                if not grew["done"]:
+                    grew["done"] = True
+                    with open(grow_file, "ab") as fh:
+                        fh.write(b"x" * 128)
+                return res
+
+            with mock.patch("deck.lab.chronometer.io_utils.os.fstat", side_effect=_grow_after_fstat):
+                self.assertIsNone(read_regular_file_bytes(grow_file, max_bytes=32))
+
+    def test_telemetry_readers_reject_symlinks_and_preserve_valid_reads(self) -> None:
+        now = parse_utc_iso("2026-12-18T12:35:00Z")
+        assert now is not None
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            status_real = root / "status_real.json"
+            jsonl_real = root / "gnss_real.jsonl"
+            decode_real = root / "decode_real.json"
+
+            write_json_atomic(
+                status_real,
+                {
+                    "ts": now - 2.0,
+                    "utc_time": "2026-12-18T12:34:58.500000Z",
+                    "state": STATE_LIVE_USB_NMEA,
+                    "sats": 9,
+                },
+            )
+            jsonl_real.write_text(
+                json.dumps(
+                    {
+                        "ts": now - 3.0,
+                        "utc_time": "2026-12-18T12:34:57.200000Z",
+                        "state": STATE_LIVE_USB_NMEA,
+                        "fix_valid": True,
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            write_json_atomic(
+                decode_real,
+                {
+                    "qc_offset": -1.25,
+                    "qc_timescale": "utc",
+                    "qc_leap_seconds": 18,
+                },
+            )
+            target_mtime = now - 5.0
+            os.utime(decode_real, (target_mtime, target_mtime))
+
+            # Valid regular files succeed; read_modem_qc_offset uses fd_stat.st_mtime without Path.stat()
+            s_status = read_gnss_status_file(status_real, now_ts=now, max_age_s=30.0)
+            self.assertIsNotNone(s_status)
+            assert s_status is not None
+            self.assertAlmostEqual(s_status.offset_s, 0.5, places=3)
+
+            s_jsonl = read_gnss_jsonl_tail(jsonl_real, now_ts=now, max_age_s=30.0)
+            self.assertIsNotNone(s_jsonl)
+            assert s_jsonl is not None
+            self.assertAlmostEqual(s_jsonl.offset_s, 0.2, places=3)
+
+            with mock.patch.object(Path, "stat", side_effect=AssertionError("unexpected Path.stat()")):
+                s_modem = read_modem_qc_offset(decode_real, now_ts=now, max_age_s=120.0)
+            self.assertIsNotNone(s_modem)
+            assert s_modem is not None
+            self.assertAlmostEqual(s_modem.offset_s, -1.25, places=3)
+            self.assertAlmostEqual(s_modem.metadata["mtime"], round(target_mtime, 3), places=2)
+
+            # Symlinks to the exact same valid files must be refused by all three readers
+            status_link = root / "status_link.json"
+            jsonl_link = root / "gnss_link.jsonl"
+            decode_link = root / "decode_link.json"
+            status_link.symlink_to(status_real)
+            jsonl_link.symlink_to(jsonl_real)
+            decode_link.symlink_to(decode_real)
+
+            self.assertIsNone(read_gnss_status_file(status_link, now_ts=now, max_age_s=30.0))
+            self.assertIsNone(read_gnss_jsonl_tail(jsonl_link, now_ts=now, max_age_s=30.0))
+            self.assertIsNone(read_modem_qc_offset(decode_link, now_ts=now, max_age_s=120.0))
+
+            fusion = ChronometerFusion(
+                gnss_status_path=status_link,
+                gnss_jsonl_path=jsonl_link,
+                decode_state_path=decode_link,
+                rtc_path=root / "no_rtc0",
+            )
+            polled = fusion.poll(now_ts=now)
+            self.assertEqual(polled["state"], STATE_STANDBY)
+            self.assertEqual(polled["stratum"], 16)
+
+    def test_telemetry_readers_reject_static_and_toctou_fifos_and_symlinks(self) -> None:
+        if not hasattr(os, "mkfifo"):
+            self.skipTest("os.mkfifo not available on this platform")
+
+        now = parse_utc_iso("2026-12-18T12:35:00Z")
+        assert now is not None
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fifo_path = root / "trap.fifo"
+            os.mkfifo(fifo_path)
+
+            # Static FIFO must fail closed immediately without blocking
+            t0 = time.monotonic()
+            self.assertIsNone(read_gnss_status_file(fifo_path, now_ts=now))
+            self.assertIsNone(read_gnss_jsonl_tail(fifo_path, now_ts=now))
+            self.assertIsNone(read_modem_qc_offset(fifo_path, now_ts=now))
+            self.assertLess(time.monotonic() - t0, 0.5)
+
+            # TOCTOU swap: regular file replaced by FIFO or symlink between os.lstat and os.open
+            real_open = os.open
+
+            for swap_kind in ("fifo", "symlink"):
+                for reader_name, reader_fn in (
+                    ("gnss_status", lambda p: read_gnss_status_file(p, now_ts=now)),
+                    ("gnss_jsonl", lambda p: read_gnss_jsonl_tail(p, now_ts=now)),
+                    ("modem_qc", lambda p: read_modem_qc_offset(p, now_ts=now)),
+                ):
+                    target = root / f"toctou_{swap_kind}_{reader_name}"
+                    target.write_text("{}", encoding="utf-8")
+                    replacement = root / f"replacement_{swap_kind}_{reader_name}"
+                    if swap_kind == "fifo":
+                        os.mkfifo(replacement)
+                    else:
+                        real_doc = root / f"real_{swap_kind}_{reader_name}.json"
+                        real_doc.write_text(
+                            json.dumps(
+                                {
+                                    "ts": now - 1.0,
+                                    "utc_time": "2026-12-18T12:34:59Z",
+                                    "state": STATE_LIVE_USB_NMEA,
+                                    "qc_offset": 0.5,
+                                    "qc_timescale": "utc",
+                                }
+                            ),
+                            encoding="utf-8",
+                        )
+                        replacement.symlink_to(real_doc)
+
+                    swapped = {"done": False}
+
+                    def _swap_before_open(
+                        path_arg: Any,
+                        flags: int,
+                        mode: int = 0o777,
+                        *,
+                        _target: Path = target,
+                        _replacement: Path = replacement,
+                        _swapped: dict[str, bool] = swapped,
+                    ) -> int:
+                        if not _swapped["done"] and os.fspath(path_arg) == os.fspath(_target):
+                            _swapped["done"] = True
+                            os.replace(_replacement, _target)
+                        return real_open(path_arg, flags, mode)
+
+                    start = time.monotonic()
+                    with mock.patch(
+                        "deck.lab.chronometer.io_utils.os.open",
+                        side_effect=_swap_before_open,
+                    ):
+                        result = reader_fn(target)
+                    elapsed = time.monotonic() - start
+                    self.assertIsNone(result, f"{reader_name} failed to reject TOCTOU {swap_kind}")
+                    self.assertTrue(swapped["done"])
+                    self.assertLess(elapsed, 0.5)
+
+    def test_telemetry_readers_enforce_size_caps_concurrent_growth_and_utf8_errors(self) -> None:
+        now = parse_utc_iso("2026-12-18T12:35:00Z")
+        assert now is not None
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # 1. Oversized JSON files (> DEFAULT_MAX_JSON_READ_BYTES) are rejected
+            oversized_status = root / "oversized_status.json"
+            oversized_decode = root / "oversized_decode.json"
+            pad = " " * (DEFAULT_MAX_JSON_READ_BYTES + 1024)
+            oversized_status.write_text(
+                json.dumps(
+                    {
+                        "ts": now - 1.0,
+                        "utc_time": "2026-12-18T12:34:59Z",
+                        "state": STATE_LIVE_USB_NMEA,
+                        "pad": pad,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            oversized_decode.write_text(
+                json.dumps(
+                    {
+                        "qc_offset": 0.25,
+                        "qc_timescale": "utc",
+                        "pad": pad,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            os.utime(oversized_decode, (now - 2.0, now - 2.0))
+            self.assertIsNone(read_gnss_status_file(oversized_status, now_ts=now))
+            self.assertIsNone(read_modem_qc_offset(oversized_decode, now_ts=now))
+
+            # 2. Malformed UTF-8 payloads return None without raising
+            bad_utf8_status = root / "bad_utf8_status.json"
+            bad_utf8_decode = root / "bad_utf8_decode.json"
+            bad_utf8_status.write_bytes(b"\xff\xfe\xfd")
+            bad_utf8_decode.write_bytes(b"\xff\xfe\xfd")
+            self.assertIsNone(read_gnss_status_file(bad_utf8_status, now_ts=now))
+            self.assertIsNone(read_modem_qc_offset(bad_utf8_decode, now_ts=now))
+
+            # 3. Non-positive tail_bytes returns None
+            jsonl_path = root / "gnss_lab.jsonl"
+            valid_line = (
+                json.dumps(
+                    {
+                        "ts": now - 2.0,
+                        "utc_time": "2026-12-18T12:34:58.250000Z",
+                        "state": STATE_LIVE_USB_NMEA,
+                        "fix_valid": True,
+                    }
+                )
+                + "\n"
+            )
+            jsonl_path.write_text(valid_line, encoding="utf-8")
+            self.assertIsNone(read_gnss_jsonl_tail(jsonl_path, now_ts=now, tail_bytes=0))
+            self.assertIsNone(read_gnss_jsonl_tail(jsonl_path, now_ts=now, tail_bytes=-1024))
+
+            # 4. Post-stat concurrent JSONL growth is strictly bounded to tail_bytes
+            growing_jsonl = root / "growing_gnss.jsonl"
+            growing_jsonl.write_text(valid_line, encoding="utf-8")
+            real_fstat = os.fstat
+            grew = {"done": False}
+            filler_chunk = (b'{"noise":"' + b"A" * 4080 + b'"}\n') * 128  # ~512 KiB appended after fstat
+
+            def _append_after_fstat(fd: int) -> os.stat_result:
+                res = real_fstat(fd)
+                if not grew["done"]:
+                    grew["done"] = True
+                    with open(growing_jsonl, "ab") as fh:
+                        fh.write(filler_chunk)
+                return res
+
+            with mock.patch(
+                "deck.lab.chronometer.io_utils.os.fstat",
+                side_effect=_append_after_fstat,
+            ):
+                tail_raw = read_regular_file_tail_bytes(growing_jsonl, tail_bytes=4096)
+            self.assertIsNotNone(tail_raw)
+            assert tail_raw is not None
+            self.assertTrue(grew["done"])
+            self.assertLessEqual(len(tail_raw), 4096)
+
+            # Oversized tail_bytes argument is clamped to DEFAULT_MAX_JSON_READ_BYTES
+            sample_clamped = read_gnss_jsonl_tail(
+                jsonl_path,
+                now_ts=now,
+                max_age_s=30.0,
+                tail_bytes=DEFAULT_MAX_JSON_READ_BYTES * 8,
+            )
+            self.assertIsNotNone(sample_clamped)
+            assert sample_clamped is not None
+            self.assertAlmostEqual(sample_clamped.offset_s, 0.25, places=3)
+
+    def test_rtc_probes_reject_fifo_and_regular_files_and_allow_chr_symlink(self) -> None:
+        ioctl_called = {"count": 0}
+        valid_rtc_raw = struct.pack(RTC_TIME_STRUCT_FMT, 0, 0, 12, 18, 11, 126, 5, 351, 0)
+
+        def fake_ioctl(_fd: int, _req: int, buf: bytearray, _mutate: bool) -> int:
+            ioctl_called["count"] += 1
+            buf[:] = valid_rtc_raw
+            return 0
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # 1. Writable regular file must not be reported as readable/writable RTC hardware
+            regular_file = root / "regular_rtc"
+            regular_file.write_bytes(b"not-a-device")
+            read_reg = read_rtc_time(regular_file, ioctl_fn=fake_ioctl)
+            self.assertFalse(read_reg["ok"])
+            self.assertEqual(read_reg["errno"], errno.ENOTTY)
+            self.assertEqual(read_reg["errno_name"], "ENOTTY")
+            self.assertEqual(ioctl_called["count"], 0)
+
+            probe_reg = probe_rtc(regular_file, ioctl_fn=fake_ioctl)
+            self.assertTrue(probe_reg["exists"])
+            self.assertFalse(probe_reg["read_ok"])
+            self.assertEqual(probe_reg["read_errno"], errno.ENOTTY)
+            self.assertEqual(probe_reg["read_errno_name"], "ENOTTY")
+            self.assertFalse(probe_reg["write_ok"])
+            self.assertEqual(probe_reg["write_errno"], errno.ENOTTY)
+            self.assertEqual(probe_reg["write_errno_name"], "ENOTTY")
+            self.assertEqual(ioctl_called["count"], 0)
+
+            # 2. FIFO must not block read_rtc_time(), probe_rtc(), or run_chronometer()
+            fifo_rtc = root / "rtc_fifo"
+            os.mkfifo(fifo_rtc)
+
+            start = time.monotonic()
+            read_fifo = read_rtc_time(fifo_rtc, ioctl_fn=fake_ioctl)
+            self.assertLess(time.monotonic() - start, 0.5)
+            self.assertFalse(read_fifo["ok"])
+            self.assertEqual(read_fifo["errno"], errno.ENOTTY)
+            self.assertEqual(read_fifo["errno_name"], "ENOTTY")
+            self.assertEqual(ioctl_called["count"], 0)
+
+            start = time.monotonic()
+            probe_fifo = probe_rtc(fifo_rtc, ioctl_fn=fake_ioctl)
+            self.assertLess(time.monotonic() - start, 0.5)
+            self.assertTrue(probe_fifo["exists"])
+            self.assertFalse(probe_fifo["read_ok"])
+            self.assertEqual(probe_fifo["read_errno"], errno.ENOTTY)
+            self.assertFalse(probe_fifo["write_ok"])
+            self.assertIn(probe_fifo["write_errno"], (errno.ENOTTY, errno.ENXIO))
+            self.assertEqual(ioctl_called["count"], 0)
+
+            out_dir = root / "chronometer_out"
+            start = time.monotonic()
+            run_chronometer(
+                out_dir=out_dir,
+                env={ENV_OPT_IN: "1"},
+                rtc_path=fifo_rtc,
+                gnss_status_path=root / "missing_gnss.json",
+                gnss_jsonl_path=root / "missing_gnss.jsonl",
+                decode_state_path=root / "missing_decode.json",
+                interval_s=0.01,
+                max_iterations=1,
+            )
+            self.assertLess(time.monotonic() - start, 1.5)
+            caps_doc = json.loads((out_dir / "capabilities.json").read_text(encoding="utf-8"))
+            self.assertFalse(caps_doc["rtc"]["read_ok"])
+            self.assertEqual(caps_doc["rtc"]["read_errno"], errno.ENOTTY)
+            self.assertFalse(caps_doc["rtc"]["write_ok"])
+            self.assertIn(caps_doc["rtc"]["write_errno"], (errno.ENOTTY, errno.ENXIO))
+
+            # 3. Symlink pointing to a character device (/dev/null) remains valid
+            rtc_symlink = root / "rtc"
+            rtc_symlink.symlink_to("/dev/null")
+
+            probe_link = probe_rtc(rtc_symlink, ioctl_fn=fake_ioctl)
+            self.assertTrue(probe_link["exists"])
+            self.assertTrue(probe_link["read_ok"])
+            self.assertEqual(probe_link["read_errno"], 0)
+            self.assertEqual(probe_link["rtc_utc"], "2026-12-18T12:00:00Z")
+            self.assertTrue(probe_link["write_ok"])
+            self.assertEqual(probe_link["write_errno"], 0)
+            self.assertIsNone(probe_link["write_errno_name"])
+            self.assertEqual(ioctl_called["count"], 1)
+
+            probe_link_real = probe_rtc(rtc_symlink)
+            self.assertTrue(probe_link_real["exists"])
+            self.assertFalse(probe_link_real["read_ok"])
+            self.assertIn(probe_link_real["read_errno"], (errno.ENOTTY, errno.EINVAL))
+            self.assertTrue(probe_link_real["write_ok"])
+            self.assertEqual(probe_link_real["write_errno"], 0)
+
+    def test_proc_capabilities_probe_nonblocking_type_symlink_and_size_cap(self) -> None:
+        # 1. Real /proc/self/status (symlink parent /proc/self, st_size == 0 procfs file) works
+        if Path("/proc/self/status").exists():
+            real_proc = probe_proc_capabilities("/proc/self/status")
+            self.assertTrue(real_proc["ok"])
+            self.assertEqual(real_proc["errno"], 0)
+            self.assertIsNotNone(real_proc["cap_eff_hex"])
+
+        mask_both = (1 << CAP_SYS_TIME) | (1 << CAP_NET_BIND_SERVICE)
+        valid_status = (
+            f"Name:\tpython3\n"
+            f"CapEff:\t{mask_both:016x}\n"
+            f"CapPrm:\t{mask_both:016x}\n"
+            f"CapBnd:\t{mask_both:016x}\n"
+            f"Seccomp:\t2\n"
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # 2. FIFO must not block and returns EINVAL
+            fifo_status = root / "status_fifo"
+            os.mkfifo(fifo_status)
+            start = time.monotonic()
+            res_fifo = probe_proc_capabilities(fifo_status)
+            self.assertLess(time.monotonic() - start, 0.5)
+            self.assertFalse(res_fifo["ok"])
+            self.assertEqual(res_fifo["errno"], errno.EINVAL)
+            self.assertEqual(res_fifo["errno_name"], "EINVAL")
+
+            # 3. Symlink leaf is rejected with ELOOP
+            real_file = root / "real_status"
+            real_file.write_text(valid_status, encoding="utf-8")
+            link_status = root / "link_status"
+            link_status.symlink_to(real_file)
+            res_link = probe_proc_capabilities(link_status)
+            self.assertFalse(res_link["ok"])
+            self.assertEqual(res_link["errno"], errno.ELOOP)
+            self.assertEqual(res_link["errno_name"], "ELOOP")
+
+            # 4. Oversized file (> MAX_PROC_STATUS_BYTES) returns EFBIG
+            oversized = root / "oversized_status"
+            pad_len = MAX_PROC_STATUS_BYTES - len(valid_status.encode("utf-8")) + 1
+            oversized.write_text(valid_status + ("#" * pad_len), encoding="utf-8")
+            res_big = probe_proc_capabilities(oversized)
+            self.assertFalse(res_big["ok"])
+            self.assertEqual(res_big["errno"], errno.EFBIG)
+            self.assertEqual(res_big["errno_name"], "EFBIG")
+
+            # 5. Exact MAX_PROC_STATUS_BYTES file succeeds
+            exact_cap = root / "exact_cap_status"
+            exact_pad = MAX_PROC_STATUS_BYTES - len(valid_status.encode("utf-8"))
+            exact_cap.write_text(valid_status + ("#" * exact_pad), encoding="utf-8")
+            res_exact = probe_proc_capabilities(exact_cap)
+            self.assertTrue(res_exact["ok"])
+            self.assertEqual(res_exact["errno"], 0)
+            self.assertTrue(res_exact["cap_sys_time"])
+            self.assertTrue(res_exact["cap_net_bind_service"])
+
+            # 6. Missing file preserves ENOENT
+            res_missing = probe_proc_capabilities(root / "does_not_exist")
+            self.assertFalse(res_missing["ok"])
+            self.assertEqual(res_missing["errno"], errno.ENOENT)
+            self.assertEqual(res_missing["errno_name"], "ENOENT")
 
 
 if __name__ == "__main__":

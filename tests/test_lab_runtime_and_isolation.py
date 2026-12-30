@@ -1090,6 +1090,254 @@ class TestRuntimeHelper(unittest.TestCase):
         )
         conn.close()
 
+    def test_sqlite_pruner_rejects_invalid_numeric_parameters_without_touching_rows(
+        self,
+    ) -> None:
+        db_path = os.path.join(self.tmpdir, "validate_params.db")
+        conn = sqlite3.connect(db_path)
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("CREATE TABLE events (ts REAL, payload TEXT)")
+        now = 1_750_000_000.0
+        # Include both very old and recent rows so any accidental DELETE would drop rows.
+        rows = [(now - 100_000.0 + i, "P" * 1024) for i in range(10)] + [
+            (now - 5.0 + i, "R" * 1024) for i in range(10)
+        ]
+        conn.executemany("INSERT INTO events VALUES(?, ?)", rows)
+        conn.commit()
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+        invalid_non_neg_floats = [
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            -1.0,
+            -0.001,
+            True,
+            False,
+        ]
+        invalid_finite_floats = [
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            True,
+            False,
+        ]
+        invalid_non_neg_ints = [True, False, 1.5, float("nan"), -1]
+        invalid_pos_ints = [True, False, 1.5, float("nan"), 0, -1]
+
+        cases: list[tuple[str, dict[str, object]]] = []
+        for bad in invalid_non_neg_floats:
+            cases.append((f"retention_s={bad!r}", {"retention_s": bad}))
+            cases.append(
+                (f"table_retention_s={bad!r}", {"table_retention_s": {"events": bad}})
+            )
+            cases.append(
+                (f"tuple_retention={bad!r}", {"tables": [("events", "ts", bad)]})
+            )
+            cases.append((f"min_valid_epoch={bad!r}", {"min_valid_epoch": bad}))
+            cases.append(
+                (
+                    f"table_min_recency_s={bad!r}",
+                    {"table_min_recency_s": {"events": bad}},
+                )
+            )
+        for bad in invalid_finite_floats:
+            cases.append((f"now={bad!r}", {"now": bad}))
+        for bad in invalid_non_neg_ints:
+            cases.append((f"max_db_bytes={bad!r}", {"max_db_bytes": bad}))
+            cases.append((f"table_tiers={bad!r}", {"table_tiers": {"events": bad}}))
+        for bad in invalid_pos_ints:
+            cases.append((f"batch_size={bad!r}", {"batch_size": bad}))
+            cases.append((f"max_batches={bad!r}", {"max_batches": bad}))
+
+        for label, overrides in cases:
+            with self.subTest(case=label):
+                traced: list[str] = []
+                kwargs: dict[str, object] = {
+                    "now": now,
+                    "retention_s": 3600.0,
+                    "max_db_bytes": 1024,
+                    "batch_size": 10,
+                    "max_batches": 5,
+                    "min_valid_epoch": runtime.MIN_SYNCED_EPOCH_S,
+                }
+                tables = overrides.pop("tables", ["events"])
+                kwargs.update(overrides)
+                conn.set_trace_callback(traced.append)
+                try:
+                    with self.assertRaises(ValueError):
+                        runtime.prune_sqlite_tables(conn, tables, **kwargs)  # type: ignore[arg-type]
+                finally:
+                    conn.set_trace_callback(None)
+                self.assertEqual(
+                    traced,
+                    [],
+                    f"Expected zero SQL statements before ValueError for {label}, got {traced}",
+                )
+                self.assertEqual(
+                    conn.execute("SELECT COUNT(*) FROM events").fetchone()[0], 20
+                )
+
+        # Finite pre-sync timestamps still trigger clock_unsynced without deleting rows
+        for pre_sync_now in (5000.0, 0.0, -10.0):
+            with self.subTest(pre_sync_now=pre_sync_now):
+                res_skip = runtime.prune_sqlite_tables(
+                    conn,
+                    ["events"],
+                    now=pre_sync_now,
+                    retention_s=3600.0,
+                    db_path=db_path,
+                )
+                self.assertTrue(res_skip["skipped"])
+                self.assertEqual(res_skip["reason"], "clock_unsynced")
+                self.assertEqual(res_skip["deleted"], 0)
+                self.assertEqual(
+                    conn.execute("SELECT COUNT(*) FROM events").fetchone()[0], 20
+                )
+
+        # max_db_bytes=0 and max_db_bytes=None disable size-cap pruning
+        for disabled_cap in (0, None):
+            with self.subTest(max_db_bytes=disabled_cap):
+                res_no_cap = runtime.prune_sqlite_tables(
+                    conn,
+                    ["events"],
+                    now=now,
+                    retention_s=1_000_000.0,
+                    max_db_bytes=disabled_cap,
+                    db_path=db_path,
+                )
+                self.assertFalse(res_no_cap["skipped"])
+                self.assertEqual(res_no_cap["deleted"], 0)
+                self.assertEqual(res_no_cap["size_pruned"], 0)
+                self.assertEqual(
+                    conn.execute("SELECT COUNT(*) FROM events").fetchone()[0], 20
+                )
+        conn.close()
+
+    def test_sqlite_db_bytes_and_live_bytes_ignore_symlinks_fifos_and_dirs(
+        self,
+    ) -> None:
+        db_path = os.path.join(self.tmpdir, "symlink_guard.db")
+        conn = sqlite3.connect(db_path)
+        conn.execute("CREATE TABLE events (ts REAL, payload TEXT)")
+        now = 1_750_000_000.0
+        conn.executemany(
+            "INSERT INTO events VALUES(?, ?)",
+            [(now - 10.0 + i, "X" * 128) for i in range(10)],
+        )
+        conn.commit()
+
+        # Large external file that must never inflate sqlite_db_bytes or _sqlite_live_bytes
+        big_external = Path(self.tmpdir) / "external_blob.bin"
+        big_external.write_bytes(b"Z" * (256 * 1024))
+
+        base_db_bytes = runtime.sqlite_db_bytes(db_path)
+        base_live_bytes = runtime._sqlite_live_bytes(conn, db_path)
+        self.assertGreater(base_db_bytes, 0)
+        self.assertGreater(base_live_bytes, 0)
+        self.assertLess(base_db_bytes, 64 * 1024)
+
+        # 1. Symlinked -wal and -shm pointing to large external file contribute 0 bytes
+        wal_path = Path(db_path + "-wal")
+        shm_path = Path(db_path + "-shm")
+        os.symlink(big_external, wal_path)
+        os.symlink(big_external, shm_path)
+        try:
+            self.assertEqual(runtime.sqlite_db_bytes(db_path), base_db_bytes)
+            self.assertEqual(
+                runtime._sqlite_live_bytes(conn, db_path), base_live_bytes
+            )
+            # Remove -wal before SQLite write (keeping symlinked -shm) so SQLite
+            # can execute normally while pruner evaluates the byte ceiling.
+            wal_path.unlink()
+            res = runtime.prune_sqlite_tables(
+                conn,
+                ["events"],
+                now=now,
+                retention_s=86400.0,
+                max_db_bytes=128 * 1024,
+                db_path=db_path,
+            )
+            self.assertEqual(res["size_pruned"], 0)
+            self.assertEqual(
+                conn.execute("SELECT COUNT(*) FROM events").fetchone()[0], 10
+            )
+        finally:
+            wal_path.unlink(missing_ok=True)
+            shm_path.unlink(missing_ok=True)
+
+        # 2. FIFO sidecars contribute 0 bytes without blocking
+        os.mkfifo(wal_path)
+        os.mkfifo(shm_path)
+        try:
+            t0 = time.monotonic()
+            self.assertEqual(runtime.sqlite_db_bytes(db_path), base_db_bytes)
+            self.assertEqual(
+                runtime._sqlite_live_bytes(conn, db_path), base_live_bytes
+            )
+            self.assertLess(time.monotonic() - t0, 0.5)
+        finally:
+            wal_path.unlink(missing_ok=True)
+            shm_path.unlink(missing_ok=True)
+
+        # 3. Directory sidecars contribute 0 bytes
+        wal_path.mkdir()
+        shm_path.mkdir()
+        try:
+            self.assertEqual(runtime.sqlite_db_bytes(db_path), base_db_bytes)
+            self.assertEqual(
+                runtime._sqlite_live_bytes(conn, db_path), base_live_bytes
+            )
+        finally:
+            wal_path.rmdir()
+            shm_path.rmdir()
+
+        # 4. Symlinked database file pointing to a real DB contributes 0 bytes
+        sym_db = Path(self.tmpdir) / "sym_target.db"
+        os.symlink(db_path, sym_db)
+        sym_conn = sqlite3.connect(str(sym_db))
+        try:
+            self.assertEqual(runtime.sqlite_db_bytes(sym_db), 0)
+            self.assertEqual(runtime._sqlite_live_bytes(sym_conn, sym_db), 0)
+        finally:
+            sym_conn.close()
+            sym_db.unlink(missing_ok=True)
+
+        conn.close()
+
+    def test_runtime_direct_script_import_fallback_resolves_validation(self) -> None:
+        lab_dir = REPO_ROOT / "deck" / "lab"
+        script = (
+            "import sqlite3, sys\n"
+            f"sys.path = [{str(lab_dir)!r}] + [p for p in sys.path if p != {str(REPO_ROOT)!r}]\n"
+            "import runtime\n"
+            "conn = sqlite3.connect(':memory:')\n"
+            "conn.execute('CREATE TABLE t (ts REAL)')\n"
+            "try:\n"
+            "    runtime.prune_sqlite_tables(conn, ['t'], now=1_750_000_000.0, retention_s=float('nan'))\n"
+            "except ValueError:\n"
+            "    print('OK')\n"
+            "else:\n"
+            "    raise SystemExit('expected ValueError')\n"
+        )
+        env = dict(os.environ)
+        env.pop("PYTHONPATH", None)
+        proc = subprocess.run(
+            [sys.executable, "-c", script],
+            cwd=self.tmpdir,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=15,
+        )
+        self.assertEqual(
+            proc.returncode,
+            0,
+            f"Direct script import failed: stdout={proc.stdout!r} stderr={proc.stderr!r}",
+        )
+        self.assertEqual(proc.stdout.strip(), "OK")
+
 
 class TestBoundedWifiPhyAndSensorProbe(unittest.TestCase):
     def setUp(self) -> None:
@@ -1774,6 +2022,140 @@ class TestExpandedRuntimeAndGates(unittest.TestCase):
         )
         self.assertTrue(report["graduation_ready"])
         self.assertEqual(report["gates"][-1]["status"], "READY")
+
+    def test_load_json_with_status_and_soak_gate_distinguish_missing_and_invalid_reports(
+        self,
+    ) -> None:
+        self.assertIn("load_json_with_status", runtime.__all__)
+        self.assertIn("JsonLoadResult", runtime.__all__)
+        self.assertIn("JSON_LOAD_OK", runtime.__all__)
+        self.assertIn("JSON_LOAD_MISSING", runtime.__all__)
+        self.assertIn("JSON_LOAD_ERROR", runtime.__all__)
+
+        base = Path(self.tmpdir) / "soak_faults"
+        base.mkdir()
+
+        # 1. Missing report -> PENDING with existing reason format
+        missing_dir = base / "missing"
+        missing_dir.mkdir()
+        missing_path = missing_dir / "latest_soak.json"
+        missing_load = runtime.load_json_with_status(missing_path)
+        self.assertEqual(missing_load.status, runtime.JSON_LOAD_MISSING)
+        self.assertIsNone(missing_load.data)
+        pending = lab_gates.evaluate_soak_gate(
+            missing_dir, gate_number=3, gate_name="soak_missing"
+        )
+        self.assertEqual(pending["status"], "PENDING")
+        self.assertEqual(pending["reason"], f"no soak report found at {missing_path}")
+
+        # 2. Truncated / corrupt JSON -> FAIL
+        corrupt_dir = base / "corrupt"
+        corrupt_dir.mkdir()
+        (corrupt_dir / "latest_soak.json").write_text('{"status": "PASS"', encoding="utf-8")
+        corrupt_res = lab_gates.evaluate_soak_gate(
+            corrupt_dir, gate_number=3, gate_name="soak_corrupt"
+        )
+        self.assertEqual(corrupt_res["status"], "FAIL")
+        self.assertIn("invalid JSON", corrupt_res["reason"])
+
+        # 3. Empty JSON object {} -> valid dict, fails field validation (NOT PENDING)
+        empty_dir = base / "empty_obj"
+        empty_dir.mkdir()
+        (empty_dir / "latest_soak.json").write_text("{}\n", encoding="utf-8")
+        empty_load = runtime.load_json_with_status(empty_dir / "latest_soak.json")
+        self.assertEqual(empty_load.status, runtime.JSON_LOAD_OK)
+        self.assertEqual(empty_load.data, {})
+        empty_res = lab_gates.evaluate_soak_gate(
+            empty_dir, gate_number=3, gate_name="soak_empty"
+        )
+        self.assertEqual(empty_res["status"], "FAIL")
+        self.assertIn("soak status=None", empty_res["reason"])
+
+        # 4. Non-dict JSON (array) -> FAIL
+        array_dir = base / "array"
+        array_dir.mkdir()
+        (array_dir / "latest_soak.json").write_text("[1, 2, 3]\n", encoding="utf-8")
+        array_res = lab_gates.evaluate_soak_gate(
+            array_dir, gate_number=3, gate_name="soak_array"
+        )
+        self.assertEqual(array_res["status"], "FAIL")
+        self.assertIn("expected JSON object", array_res["reason"])
+
+        # 5. Leaf symlink (both valid target and broken symlink) -> FAIL
+        valid_target = base / "valid_target.json"
+        runtime.write_json_atomic(
+            valid_target,
+            {
+                "status": "PASS",
+                "duration_nominal_sec": 1200.0,
+                "peak_total_rss_mb": 150.0,
+                "new_oom_events": [],
+            },
+        )
+        sym_dir = base / "symlink_valid"
+        sym_dir.mkdir()
+        os.symlink(valid_target, sym_dir / "latest_soak.json")
+        sym_res = lab_gates.evaluate_soak_gate(
+            sym_dir, gate_number=3, gate_name="soak_symlink"
+        )
+        self.assertEqual(sym_res["status"], "FAIL")
+        self.assertIn("symlink", sym_res["reason"].lower())
+
+        broken_sym_dir = base / "symlink_broken"
+        broken_sym_dir.mkdir()
+        os.symlink(base / "does_not_exist.json", broken_sym_dir / "latest_soak.json")
+        broken_sym_res = lab_gates.evaluate_soak_gate(
+            broken_sym_dir, gate_number=3, gate_name="soak_broken_symlink"
+        )
+        self.assertEqual(broken_sym_res["status"], "FAIL")
+        self.assertIn("symlink", broken_sym_res["reason"].lower())
+
+        # 6. Directory path (non-regular file) -> FAIL
+        dir_case = base / "dir_case"
+        dir_case.mkdir()
+        (dir_case / "latest_soak.json").mkdir()
+        dir_res = lab_gates.evaluate_soak_gate(
+            dir_case, gate_number=3, gate_name="soak_dir"
+        )
+        self.assertEqual(dir_res["status"], "FAIL")
+        self.assertIn("not a regular file", dir_res["reason"])
+
+        # 7. Oversized file above DEFAULT_MAX_JSON_READ_BYTES -> FAIL
+        oversized_dir = base / "oversized"
+        oversized_dir.mkdir()
+        oversized_path = oversized_dir / "latest_soak.json"
+        padding = "a" * (runtime.DEFAULT_MAX_JSON_READ_BYTES + 16)
+        oversized_path.write_text(f'{{"pad": "{padding}"}}\n', encoding="utf-8")
+        oversized_res = lab_gates.evaluate_soak_gate(
+            oversized_dir, gate_number=3, gate_name="soak_oversized"
+        )
+        self.assertEqual(oversized_res["status"], "FAIL")
+        self.assertIn("byte limit", oversized_res["reason"])
+
+        # 8. ENOTDIR (non-directory parent) -> FAIL
+        not_a_dir = base / "not_a_dir"
+        not_a_dir.write_text("file\n", encoding="utf-8")
+        enotdir_res = lab_gates.evaluate_soak_gate(
+            not_a_dir, gate_number=3, gate_name="soak_enotdir"
+        )
+        self.assertEqual(enotdir_res["status"], "FAIL")
+        self.assertIn("cannot stat", enotdir_res["reason"])
+
+        # 9. EACCES permission error -> FAIL (skip if running as root)
+        if hasattr(os, "geteuid") and os.geteuid() != 0:
+            eacces_dir = base / "eacces"
+            eacces_dir.mkdir()
+            eacces_path = eacces_dir / "latest_soak.json"
+            eacces_path.write_text('{"status": "PASS"}\n', encoding="utf-8")
+            os.chmod(eacces_path, 0o000)
+            try:
+                eacces_res = lab_gates.evaluate_soak_gate(
+                    eacces_dir, gate_number=3, gate_name="soak_eacces"
+                )
+                self.assertEqual(eacces_res["status"], "FAIL")
+                self.assertIn("cannot open", eacces_res["reason"])
+            finally:
+                os.chmod(eacces_path, 0o600)
 
     def test_shared_soak_gate_opt_in_rss_and_restart_guardrails(self) -> None:
         out_dir = Path(self.tmpdir) / "soak_strict"

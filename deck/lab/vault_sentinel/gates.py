@@ -20,6 +20,8 @@ artifacts under ``deck/lab/vault_sentinel/out/`` against:
 from __future__ import annotations
 
 import argparse
+import os
+import stat
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Union
@@ -31,8 +33,11 @@ if __package__ in (None, ""):
     )
 
 from deck.lab.gates import (
+    as_non_negative_int,
+    as_positive_int,
     assemble_gate_report,
     evaluate_soak_gate,
+    is_strict_true,
     run_gates_cli,
 )
 from deck.lab.vault_sentinel import (
@@ -68,7 +73,7 @@ def evaluate_gate_1(
     probe = load_json_opt(probe_path)
     tamper = load_json_opt(tamper_path)
 
-    if not probe or not probe.get("preflight"):
+    if not probe or probe.get("preflight") is None:
         return {
             "gate": 1,
             "name": "preflight_and_tamper_detection",
@@ -85,32 +90,58 @@ def evaluate_gate_1(
 
     pre = probe["preflight"]
     failures: List[str] = []
-    if not pre.get("hwrng", {}).get("live_read_ok"):
-        failures.append("preflight /dev/hwrng live_read_ok=False")
-    if pre.get("debugfs", {}).get("state") != "DEBUGFS_READY":
-        failures.append(
-            f"preflight debugfs state={pre.get('debugfs', {}).get('state')}"
-        )
-    if not pre.get("ring_manifest", {}).get("accessible"):
-        failures.append("preflight ring_manifest accessible=False")
+    if not isinstance(pre, dict):
+        failures.append(f"preflight section invalid ({type(pre).__name__})")
+    else:
+        hwrng = pre.get("hwrng")
+        if not isinstance(hwrng, dict):
+            failures.append(f"preflight hwrng section invalid ({hwrng!r})")
+        elif not is_strict_true(hwrng.get("live_read_ok")):
+            failures.append(
+                f"preflight /dev/hwrng live_read_ok={hwrng.get('live_read_ok')!r}"
+            )
 
-    verified_segs = int(tamper.get("verified_segments") or 0)
-    if verified_segs < MIN_SEALED_SEGMENTS:
+        debugfs = pre.get("debugfs")
+        if not isinstance(debugfs, dict):
+            failures.append(f"preflight debugfs section invalid ({debugfs!r})")
+        elif debugfs.get("state") != "DEBUGFS_READY":
+            failures.append(f"preflight debugfs state={debugfs.get('state')}")
+
+        ring_manifest = pre.get("ring_manifest")
+        if not isinstance(ring_manifest, dict):
+            failures.append(
+                f"preflight ring_manifest section invalid ({ring_manifest!r})"
+            )
+        elif not is_strict_true(ring_manifest.get("accessible")):
+            failures.append(
+                f"preflight ring_manifest accessible={ring_manifest.get('accessible')!r}"
+            )
+
+    raw_verified = tamper.get("verified_segments")
+    verified_segs = as_non_negative_int(raw_verified)
+    if verified_segs is None:
+        failures.append(
+            f"verified_segments missing or invalid ({raw_verified!r})"
+        )
+    elif verified_segs < MIN_SEALED_SEGMENTS:
         failures.append(
             f"verified segments {verified_segs} < required {MIN_SEALED_SEGMENTS}"
         )
-    if (
-        "live_verified_segments" in tamper
-        and int(tamper.get("live_verified_segments") or 0) < 1
-    ):
-        failures.append("no live verified ring segments in tamper check")
-    if not tamper.get("passed"):
+
+    raw_live_verified = tamper.get("live_verified_segments")
+    live_verified_segs = as_positive_int(raw_live_verified)
+    if live_verified_segs is None:
+        failures.append(
+            f"live_verified_segments missing or invalid ({raw_live_verified!r})"
+        )
+
+    if not is_strict_true(tamper.get("passed")):
         failures.append(f"tamper check failed: {tamper.get('reason')}")
-    if not tamper.get("file_tamper_detected"):
+    if not is_strict_true(tamper.get("file_tamper_detected")):
         failures.append("1-byte ring file tamper not detected")
-    if not tamper.get("ledger_tamper_detected"):
+    if not is_strict_true(tamper.get("ledger_tamper_detected")):
         failures.append("1-byte ledger row tamper not detected")
-    if not tamper.get("eviction_tamper_detected"):
+    if not is_strict_true(tamper.get("eviction_tamper_detected")):
         failures.append("forged USB eviction tamper not detected")
 
     _secret, eviction_key_err = _load_trusted_eviction_key(usb_eviction_key_path)
@@ -119,7 +150,7 @@ def evaluate_gate_1(
             f"eviction key untrusted: {eviction_key_err or 'untrusted eviction key'}"
         )
 
-    if "eviction_key_trusted" in tamper and tamper.get("eviction_key_trusted") is not True:
+    if not is_strict_true(tamper.get("eviction_key_trusted")):
         key_detail = tamper.get("eviction_key_error") or "untrusted eviction key"
         failures.append(f"tamper report recorded untrusted eviction key: {key_detail}")
 
@@ -147,7 +178,7 @@ def evaluate_gate_1(
             "name": "preflight_and_tamper_detection",
             "status": "FAIL",
             "reason": "; ".join(failures),
-            "verified_segments": verified_segs,
+            "verified_segments": verified_segs if verified_segs is not None else 0,
         }
 
     return {
@@ -178,7 +209,11 @@ def evaluate_gate_2(out_dir: Path) -> Dict[str, Any]:
     if res.get("status") == "PENDING":
         return res
 
-    soak = load_json_opt(out_dir / DEFAULT_SOAK_REPORT_PATH.name) or {}
+    soak = load_json_opt(out_dir / DEFAULT_SOAK_REPORT_PATH.name)
+    if soak is None:
+        if res.get("status") == "FAIL":
+            return res
+        soak = {}
     extra_failures: List[str] = []
 
     raw_tpe = soak.get("trace_pipe_errors")
@@ -236,9 +271,20 @@ def evaluate_gate_3(
     """Gate 3: Offline chain, signature, and ring-file verification."""
     ledger_path = out_dir / DEFAULT_LEDGER_PATH.name
     key_path = out_dir / DEFAULT_KEY_PATH.name
-    if (not ledger_path.is_file() and not ledger_path.is_symlink()) or (
-        not key_path.is_file() and not key_path.is_symlink()
-    ):
+    has_missing = False
+    has_non_regular = False
+    for artifact_path in (ledger_path, key_path):
+        try:
+            st = os.lstat(artifact_path)
+        except FileNotFoundError:
+            has_missing = True
+        except OSError:
+            has_non_regular = True
+        else:
+            if not stat.S_ISREG(st.st_mode):
+                has_non_regular = True
+
+    if has_missing and not has_non_regular:
         return {
             "gate": 3,
             "name": "offline_vault_verification",

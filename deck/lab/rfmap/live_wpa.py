@@ -18,17 +18,35 @@ Wraps ``WpaSignalClient`` from ``deck/lab/wifi_motion_lab.py`` with:
 from __future__ import annotations
 
 import collections
+import sys
 import time
+from pathlib import Path
 from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
 
 from deck.lab.rfmap.model import is_valid_rssi, normalize_bssid
 from deck.lab.wifi_motion_lab import WpaSignalClient
 
+try:
+    from deck.lab.validation import (
+        require_int,
+        require_non_negative_float,
+        require_positive_float,
+    )
+except ImportError:  # pragma: no cover - direct script execution inside chroot
+    _lab_dir = Path(__file__).resolve().parent.parent
+    if str(_lab_dir) not in sys.path:
+        sys.path.append(str(_lab_dir))
+    from validation import (  # type: ignore
+        require_int,
+        require_non_negative_float,
+        require_positive_float,
+    )
+
 DEFAULT_MIN_SCAN_INTERVAL_S = 2.0
 DEFAULT_SCAN_SETTLE_S = 1.5
 DEFAULT_WINDOW_MAX_SAMPLES = 10
 DEFAULT_WINDOW_MAX_AGE_S = 30.0
-DEFAULT_MAX_TRACKED_BSSIDS = 64
+DEFAULT_MAX_TRACKED_BSSIDS = 256
 DEFAULT_ONCE_SAMPLES = 3
 DEFAULT_ONCE_INTERVAL_S = DEFAULT_MIN_SCAN_INTERVAL_S
 
@@ -58,23 +76,22 @@ class LiveWpaSampler:
         time_fn: Callable[[], float] = time.time,
         sleep_fn: Callable[[float], None] = time.sleep,
     ) -> None:
-        if min_scan_interval_s < 0.0:
-            raise ValueError("min_scan_interval_s must be >= 0")
-        if scan_settle_s < 0.0:
-            raise ValueError("scan_settle_s must be >= 0")
-        if window_max_samples < 1:
-            raise ValueError("window_max_samples must be >= 1")
-        if window_max_age_s <= 0.0:
-            raise ValueError("window_max_age_s must be > 0")
-        if max_tracked_bssids < 1:
-            raise ValueError("max_tracked_bssids must be >= 1")
-
         self.sock_path = sock_path
-        self.min_scan_interval_s = float(min_scan_interval_s)
-        self.scan_settle_s = float(scan_settle_s)
-        self.window_max_samples = int(window_max_samples)
-        self.window_max_age_s = float(window_max_age_s)
-        self.max_tracked_bssids = int(max_tracked_bssids)
+        self.min_scan_interval_s = require_non_negative_float(
+            min_scan_interval_s, "min_scan_interval_s"
+        )
+        self.scan_settle_s = require_non_negative_float(
+            scan_settle_s, "scan_settle_s"
+        )
+        self.window_max_samples = require_int(
+            window_max_samples, "window_max_samples", min_value=1
+        )
+        self.window_max_age_s = require_positive_float(
+            window_max_age_s, "window_max_age_s"
+        )
+        self.max_tracked_bssids = require_int(
+            max_tracked_bssids, "max_tracked_bssids", min_value=1
+        )
 
         self._client: Any = (
             client if client is not None else WpaSignalClient(sock_path=sock_path)
@@ -184,11 +201,16 @@ class LiveWpaSampler:
 
         if len(self._windows) > self.max_tracked_bssids:
             excess = len(self._windows) - self.max_tracked_bssids
-            oldest = sorted(
+            evict = sorted(
                 self._windows.items(),
-                key=lambda item: item[1][-1][0],
+                key=lambda item: (
+                    item[1][-1][0],
+                    sum(x for _t, x in item[1]) / len(item[1]),
+                    len(item[1]),
+                    item[0],
+                ),
             )[:excess]
-            for bssid, _buf in oldest:
+            for bssid, _buf in evict:
                 del self._windows[bssid]
 
     def sample_observations(
@@ -262,8 +284,8 @@ class LiveWpaSampler:
         interval_s: float = DEFAULT_ONCE_INTERVAL_S,
     ) -> Tuple[Optional[Dict[str, Dict[str, float]]], Optional[float]]:
         """Collect a bounded multi-sample burst for ``worker.py --once``."""
-        count = max(1, int(samples))
-        delay = max(0.0, float(interval_s))
+        count = require_int(samples, "samples", min_value=1)
+        delay = require_non_negative_float(interval_s, "interval_s")
         if self.min_scan_interval_s > 0.0:
             delay = max(delay, self.min_scan_interval_s)
         latest_obs: Optional[Dict[str, Dict[str, float]]] = None

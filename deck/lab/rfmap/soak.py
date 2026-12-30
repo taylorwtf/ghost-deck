@@ -44,6 +44,22 @@ from deck.lab.rfmap import (
 )
 from deck.lab.runtime import utc_iso, write_json_atomic
 
+try:
+    from deck.lab.validation import (
+        argparse_positive_float,
+        require_int,
+        require_positive_float,
+    )
+except ImportError:  # pragma: no cover - direct script execution inside chroot
+    _lab_dir = Path(__file__).resolve().parent.parent
+    if str(_lab_dir) not in sys.path:
+        sys.path.append(str(_lab_dir))
+    from validation import (  # type: ignore
+        argparse_positive_float,
+        require_int,
+        require_positive_float,
+    )
+
 _OOM_RE = re.compile(r"(out of memory|oom-killer|killed process)", re.IGNORECASE)
 
 
@@ -210,6 +226,10 @@ def run_soak(
     tracked_processes: Sequence[str] = DEFAULT_PRODUCTION_RESTART_PROCESSES,
 ) -> Dict[str, Any]:
     """Run an RFMap RSS, OOM, and daemon-restart soak (default: 21 samples @ 60s = 20m)."""
+    count = require_int(samples_count, "samples_count", min_value=1)
+    interval_sec = require_positive_float(interval_sec, "interval_sec")
+    rss_budget_mb = require_positive_float(rss_budget_mb, "rss_budget_mb")
+
     ts_start = utc_iso()
     ts_slug = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
     t0 = monotonic_fn()
@@ -222,21 +242,56 @@ def run_soak(
     peak_lab_mb = 0.0
     min_avail_mb: Optional[float] = None
 
-    last_seen_pids: Dict[str, Set[int]] = {proc: set() for proc in tracked_processes}
+    prev_pids: Dict[str, Set[int]] = {proc: set() for proc in tracked_processes}
+    ever_seen: Dict[str, bool] = {proc: False for proc in tracked_processes}
+    pending_disappearances: Dict[str, int] = {proc: 0 for proc in tracked_processes}
+    pending_spawn_pids: Dict[str, Set[int]] = {proc: set() for proc in tracked_processes}
     production_restarts: Dict[str, int] = {proc: 0 for proc in tracked_processes}
 
-    count = max(1, int(samples_count))
     for idx in range(count):
         s = sample_fn()
         cur_tracked = _extract_sample_tracked_pids(s, tracked_processes)
         for proc in tracked_processes:
             current_pids = cur_tracked[proc]
-            if not current_pids:
+            if not ever_seen[proc]:
+                if current_pids:
+                    ever_seen[proc] = True
+                prev_pids[proc] = set(current_pids)
                 continue
-            prev_pids = last_seen_pids[proc]
-            if prev_pids and (current_pids - prev_pids) and (prev_pids - current_pids):
-                production_restarts[proc] += 1
-            last_seen_pids[proc] = set(current_pids)
+
+            added = current_pids - prev_pids[proc]
+            removed = prev_pids[proc] - current_pids
+            prev_pids[proc] = set(current_pids)
+
+            transient_exits = removed & pending_spawn_pids[proc]
+            if transient_exits:
+                pending_spawn_pids[proc] -= transient_exits
+                removed = removed - transient_exits
+
+            direct = min(len(added), len(removed))
+            if direct:
+                production_restarts[proc] += direct
+            unmatched_added = sorted(added)[direct:]
+            rem_removed = len(removed) - direct
+
+            if unmatched_added:
+                closed = min(len(unmatched_added), pending_disappearances[proc])
+                if closed:
+                    production_restarts[proc] += closed
+                    pending_disappearances[proc] -= closed
+                    unmatched_added = unmatched_added[closed:]
+                if unmatched_added:
+                    pending_spawn_pids[proc].update(unmatched_added)
+
+            if rem_removed:
+                closed = min(rem_removed, len(pending_spawn_pids[proc]))
+                if closed:
+                    production_restarts[proc] += closed
+                    for pid in sorted(pending_spawn_pids[proc])[:closed]:
+                        pending_spawn_pids[proc].remove(pid)
+                    rem_removed -= closed
+                if rem_removed:
+                    pending_disappearances[proc] += rem_removed
 
         total_rss = float(s["total_rss_mb"])
         lab_rss = float(s["lab_rss_mb"])
@@ -311,19 +366,31 @@ def run_soak(
     return report
 
 
+def _argparse_bounded_int(*, min_value: int, name: str) -> Callable[[str], int]:
+    """Return an argparse ``type=`` converter enforcing integer >= ``min_value``."""
+
+    def _convert(raw: str) -> int:
+        try:
+            return require_int(raw, name, min_value=min_value, clamp=False)
+        except ValueError as exc:
+            raise argparse.ArgumentTypeError(str(exc)) from exc
+
+    return _convert
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         description="20-minute RSS, OOM, and daemon-restart soak monitor for RFMap lab Gate 3."
     )
     p.add_argument(
         "--samples",
-        type=int,
+        type=_argparse_bounded_int(min_value=1, name="samples"),
         default=21,
         help="Number of RSS samples (default: 21 = 20 min @ 60s).",
     )
     p.add_argument(
         "--interval",
-        type=float,
+        type=argparse_positive_float,
         default=60.0,
         help="Seconds between samples (default: 60.0).",
     )
@@ -335,7 +402,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--rss-budget-mb",
-        type=float,
+        type=argparse_positive_float,
         default=RSS_BUDGET_MB,
         help="Combined production + lab RSS budget in MB (default: 350).",
     )

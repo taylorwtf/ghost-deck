@@ -107,6 +107,10 @@ from deck.lab.validation import (  # noqa: E402
     require_positive_float,
 )
 from deck.lab.sensor_probe.verify import (  # noqa: E402
+    DEFAULT_MAX_ENABLE_NODE_READ_BYTES,
+    DEFAULT_MAX_JSON_READ_BYTES,
+    DEFAULT_MAX_JSONL_READ_BYTES,
+    _read_enable_node,
     build_arg_parser as build_verify_arg_parser,
     load_jsonl,
     main as verify_main,
@@ -1687,6 +1691,499 @@ class TestVerificationScript(unittest.TestCase):
         )
         self.assertIn("state_error", report_dir["shutdown_cleanup"])
         json.dumps(report_dir, allow_nan=False)
+
+    def test_verify_gravity_overflow_safe_hypot_and_rejects_boolean_accel(self) -> None:
+        # 1. Large finite accel vector (1e200) must not raise OverflowError; fails cleanly.
+        huge_ticks = [
+            {
+                "ts": 100.0,
+                "type": "fusion_tick",
+                "gravity_mps2": None,
+                "accel": {"x": 1e200, "y": 1e200, "z": 1e200},
+            }
+        ]
+        res_huge = verify_gravity(huge_ticks, min_duration_s=0.0, max_gap_s=0.0)
+        self.assertFalse(res_huge["passed"])
+        self.assertEqual(res_huge["reason"], "insufficient_consecutive_gravity_window")
+        self.assertEqual(res_huge["sample_count"], 1)
+        self.assertEqual(res_huge["out_of_bounds_count"], 1)
+        json.dumps(res_huge, allow_nan=False)
+
+        # 2. Vector whose hypot overflows to +inf is rejected as non-finite without crashing.
+        overflow_hypot_ticks = [
+            {
+                "ts": 100.0,
+                "type": "fusion_tick",
+                "gravity_mps2": None,
+                "accel": {"x": 1.5e308, "y": 1.5e308, "z": 1.5e308},
+            }
+        ]
+        res_overflow = verify_gravity(
+            overflow_hypot_ticks, min_duration_s=0.0, max_gap_s=0.0
+        )
+        self.assertFalse(res_overflow["passed"])
+        self.assertEqual(res_overflow["reason"], "no_gravity_samples")
+        self.assertEqual(res_overflow["sample_count"], 0)
+        json.dumps(res_overflow, allow_nan=False)
+
+        # 3. Boolean x, y, or z accel axes are rejected.
+        for bad_accel in (
+            {"x": True, "y": 0.0, "z": 9.81},
+            {"x": 0.0, "y": False, "z": 9.81},
+            {"x": 0.0, "y": 9.81, "z": True},
+        ):
+            bool_ticks = [
+                {
+                    "ts": 100.0,
+                    "type": "fusion_tick",
+                    "gravity_mps2": None,
+                    "accel": bad_accel,
+                }
+            ]
+            res_bool = verify_gravity(bool_ticks, min_duration_s=0.0, max_gap_s=0.0)
+            self.assertFalse(res_bool["passed"], msg=f"bad_accel={bad_accel!r}")
+            self.assertEqual(
+                res_bool["reason"], "no_gravity_samples", msg=f"bad_accel={bad_accel!r}"
+            )
+            self.assertEqual(res_bool["sample_count"], 0, msg=f"bad_accel={bad_accel!r}")
+
+        # 4. Valid numeric string accel axes still pass.
+        str_ticks = [
+            {
+                "ts": 100.0,
+                "type": "fusion_tick",
+                "gravity_mps2": None,
+                "accel": {"x": "0.0", "y": "0.0", "z": "9.81"},
+            }
+        ]
+        res_str = verify_gravity(str_ticks, min_duration_s=0.0, max_gap_s=0.0)
+        self.assertTrue(res_str["passed"])
+        self.assertEqual(res_str["reason"], "ok")
+        self.assertEqual(res_str["sample_count"], 1)
+
+    def test_verify_barometer_rejects_non_positive_pressures_and_invalid_thresholds(
+        self,
+    ) -> None:
+        for bad_pressure in (-500.0, 0.0, -0.0, "-500.0", "0.0"):
+            bad_ticks = [
+                {"pressure_hpa": 1013.25, "status": {"baro": STATUS_LIVE}},
+                {"pressure_hpa": bad_pressure, "status": {"baro": STATUS_LIVE}},
+            ]
+            res = verify_barometer(bad_ticks)
+            self.assertFalse(res["passed"], msg=f"bad_pressure={bad_pressure!r}")
+            self.assertEqual(
+                res["reason"],
+                "invalid_pressure_sample",
+                msg=f"bad_pressure={bad_pressure!r}",
+            )
+            self.assertEqual(
+                res["invalid_sample_count"], 1, msg=f"bad_pressure={bad_pressure!r}"
+            )
+            json.dumps(res, allow_nan=False)
+
+        valid_ticks = [
+            {"pressure_hpa": 1013.25, "status": {"baro": STATUS_LIVE}},
+            {"pressure_hpa": 1013.05, "status": {"baro": STATUS_LIVE}},
+        ]
+        for bad_threshold in (
+            0.0,
+            -0.05,
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            True,
+            False,
+        ):
+            with self.assertRaises(
+                ValueError, msg=f"min_delta_hpa={bad_threshold!r}"
+            ):
+                verify_barometer(valid_ticks, min_delta_hpa=bad_threshold)  # type: ignore[arg-type]
+
+    def test_verify_shutdown_cleanup_rejects_non_boolean_disabled_flags(self) -> None:
+        absent_path = os.path.join(self.tmpdir, "absent_enable_node")
+        lock_path = os.path.join(self.tmpdir, "shutdown_flag.lock")
+        for bad_flag in ("false", "true", 1, 0, None, False):
+            res = verify_shutdown_cleanup(
+                state={
+                    "daemon_status": STATUS_STOPPED,
+                    "disabled_on_exit": [
+                        {"enable_path": absent_path, "disabled": bad_flag}
+                    ],
+                },
+                lock_file=lock_path,
+            )
+            self.assertFalse(res["passed"], msg=f"bad_flag={bad_flag!r}")
+            self.assertEqual(
+                res["reason"],
+                "enable_nodes_still_active",
+                msg=f"bad_flag={bad_flag!r}",
+            )
+            self.assertFalse(
+                res["enable_checks"][0]["disabled"], msg=f"bad_flag={bad_flag!r}"
+            )
+
+    def test_verify_api_threshold_validation(self) -> None:
+        ticks = self._build_valid_ticks(with_baro=False)
+
+        for bad_non_neg in (-0.1, float("nan"), float("inf"), float("-inf"), True, False):
+            with self.assertRaises(ValueError):
+                verify_gravity(ticks, min_duration_s=bad_non_neg)  # type: ignore[arg-type]
+            with self.assertRaises(ValueError):
+                verify_gravity(ticks, max_gap_s=bad_non_neg)  # type: ignore[arg-type]
+            with self.assertRaises(ValueError):
+                verify_gravity(ticks, tolerance=bad_non_neg)  # type: ignore[arg-type]
+            with self.assertRaises(ValueError):
+                verify_heading_sweep(ticks, cardinal_tolerance_deg=bad_non_neg)  # type: ignore[arg-type]
+
+        for bad_pos in (0.0, -1.0, float("nan"), float("inf"), float("-inf"), True, False):
+            with self.assertRaises(ValueError):
+                verify_gravity(ticks, target_g=bad_pos)  # type: ignore[arg-type]
+            with self.assertRaises(ValueError):
+                verify_heading_sweep(ticks, max_step_deg=bad_pos)  # type: ignore[arg-type]
+
+        for bad_samples in (0, -1, True, False, 1.5, float("nan")):
+            with self.assertRaises(ValueError):
+                verify_gravity(ticks, min_samples=bad_samples)  # type: ignore[arg-type]
+
+    def test_verify_cli_arg_validation_and_strict_json_output(self) -> None:
+        parser = build_verify_arg_parser()
+        invalid_argvs = [
+            ["--min-gravity-duration", "-1"],
+            ["--min-gravity-duration", "nan"],
+            ["--min-gravity-duration", "inf"],
+            ["--min-gravity-duration", "-inf"],
+            ["--max-gravity-gap", "-0.5"],
+            ["--max-gravity-gap", "nan"],
+            ["--max-gravity-gap", "inf"],
+            ["--min-baro-delta", "0"],
+            ["--min-baro-delta", "-0.05"],
+            ["--min-baro-delta", "nan"],
+            ["--min-baro-delta", "inf"],
+            ["--min-gravity-samples", "0"],
+            ["--min-gravity-samples", "-3"],
+            ["--min-gravity-samples", "1.5"],
+            ["--min-gravity-samples", "nan"],
+        ]
+        for argv in invalid_argvs:
+            with contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit, msg=f"argv={argv!r}") as ctx:
+                    parser.parse_args(argv)
+            self.assertEqual(ctx.exception.code, 2, msg=f"argv={argv!r}")
+
+        parsed = parser.parse_args(
+            [
+                "--min-gravity-duration",
+                "0",
+                "--max-gravity-gap",
+                "0",
+                "--min-gravity-samples",
+                "1",
+                "--min-baro-delta",
+                "0.01",
+            ]
+        )
+        self.assertEqual(parsed.min_gravity_duration, 0.0)
+        self.assertEqual(parsed.max_gravity_gap, 0.0)
+        self.assertEqual(parsed.min_gravity_samples, 1)
+        self.assertAlmostEqual(parsed.min_baro_delta, 0.01)
+
+        # main(--json) emits strict RFC 8259 JSON without NaN/Infinity.
+        jsonl_path = os.path.join(self.tmpdir, "strict_json.jsonl")
+        with open(jsonl_path, "w", encoding="utf-8") as handle:
+            for rec in self._build_valid_ticks(with_baro=True):
+                handle.write(json.dumps(rec) + "\n")
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = verify_main(
+                [
+                    "--jsonl-file",
+                    jsonl_path,
+                    "--skip-shutdown-check",
+                    "--json",
+                ]
+            )
+        self.assertEqual(rc, 0)
+
+        def _reject_nonfinite(constant: str) -> None:
+            raise ValueError(f"Non-standard JSON constant: {constant}")
+
+        loaded = json.loads(out.getvalue(), parse_constant=_reject_nonfinite)
+        self.assertTrue(loaded["passed"])
+
+        # Verify allow_nan=False is enforced in main() if a NaN ever appeared in report.
+        with mock.patch(
+            "deck.lab.sensor_probe.verify.verify_run",
+            return_value={"passed": False, "bad": float("nan")},
+        ):
+            with contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(ValueError):
+                    verify_main(["--jsonl-file", jsonl_path, "--json"])
+
+    def test_verify_file_readers_reject_fifos_without_blocking(self) -> None:
+        if not hasattr(os, "mkfifo"):
+            self.skipTest("os.mkfifo is not available on this platform")
+
+        # 1. Active JSONL FIFO raises OSError immediately without blocking.
+        fifo_jsonl = os.path.join(self.tmpdir, "active.jsonl")
+        os.mkfifo(fifo_jsonl)
+        t0 = time.monotonic()
+        with self.assertRaises(OSError):
+            load_jsonl(fifo_jsonl)
+        self.assertLess(time.monotonic() - t0, 1.0)
+
+        # 2. Rotated .1 JSONL FIFO is skipped without blocking; regular active file still loads.
+        mixed_jsonl = os.path.join(self.tmpdir, "mixed_fifo.jsonl")
+        os.mkfifo(f"{mixed_jsonl}.1")
+        _write_file(mixed_jsonl, json.dumps({"seq": 1}) + "\n")
+        t0 = time.monotonic()
+        loaded = load_jsonl(mixed_jsonl)
+        self.assertLess(time.monotonic() - t0, 1.0)
+        self.assertEqual(loaded, [{"seq": 1}])
+
+        # 3. State file FIFO fails closed as corrupt_state_file without blocking.
+        valid_jsonl = os.path.join(self.tmpdir, "valid_for_fifo_state.jsonl")
+        with open(valid_jsonl, "w", encoding="utf-8") as handle:
+            for rec in self._build_valid_ticks(with_baro=True):
+                handle.write(json.dumps(rec) + "\n")
+        fifo_state = os.path.join(self.tmpdir, "state.fifo.json")
+        os.mkfifo(fifo_state)
+        lock_path = os.path.join(self.tmpdir, "fifo_state.lock")
+
+        t0 = time.monotonic()
+        report = verify_run(
+            jsonl_file=valid_jsonl,
+            state_file=fifo_state,
+            lock_file=lock_path,
+            check_shutdown=True,
+        )
+        self.assertLess(time.monotonic() - t0, 1.0)
+        self.assertFalse(report["passed"])
+        self.assertEqual(report["shutdown_cleanup"]["reason"], "corrupt_state_file")
+        self.assertIn("state_error", report["shutdown_cleanup"])
+        json.dumps(report, allow_nan=False)
+
+        # 4. Enable-node FIFO returns None without blocking and fails shutdown cleanup closed.
+        fifo_enable = os.path.join(self.tmpdir, "enable.fifo")
+        os.mkfifo(fifo_enable)
+        t0 = time.monotonic()
+        self.assertIsNone(_read_enable_node(fifo_enable))
+        res_shutdown = verify_shutdown_cleanup(
+            state={
+                "daemon_status": STATUS_STOPPED,
+                "disabled_on_exit": [
+                    {"enable_path": fifo_enable, "disabled": True}
+                ],
+                "stats": {"active_enable_nodes": [fifo_enable]},
+            },
+            lock_file=lock_path,
+        )
+        self.assertLess(time.monotonic() - t0, 1.0)
+        self.assertFalse(res_shutdown["passed"])
+        self.assertEqual(res_shutdown["reason"], "enable_nodes_still_active")
+        self.assertFalse(res_shutdown["enable_nodes_disabled"])
+
+    def test_verify_file_readers_reject_symlinks(self) -> None:
+        if not hasattr(os, "symlink"):
+            self.skipTest("os.symlink is not available on this platform")
+
+        # 1. Active JSONL symlink (pointing to a valid file or dangling) raises OSError,
+        # even when a regular rotated backup exists.
+        real_jsonl = os.path.join(self.tmpdir, "real_target.jsonl")
+        _write_file(real_jsonl, json.dumps({"seq": 99}) + "\n")
+        sym_jsonl = os.path.join(self.tmpdir, "sym_active.jsonl")
+        _write_file(f"{sym_jsonl}.1", json.dumps({"seq": 1}) + "\n")
+        os.symlink(real_jsonl, sym_jsonl)
+        with self.assertRaises(OSError):
+            load_jsonl(sym_jsonl)
+
+        dangling_jsonl = os.path.join(self.tmpdir, "dangling_active.jsonl")
+        os.symlink(os.path.join(self.tmpdir, "does_not_exist.jsonl"), dangling_jsonl)
+        with self.assertRaises(OSError):
+            load_jsonl(dangling_jsonl)
+
+        # 2. Rotated .1 JSONL symlink is skipped; regular .2 and active files still load.
+        rot_jsonl = os.path.join(self.tmpdir, "rot_sym.jsonl")
+        _write_file(f"{rot_jsonl}.2", json.dumps({"seq": 1}) + "\n")
+        os.symlink(real_jsonl, f"{rot_jsonl}.1")
+        _write_file(rot_jsonl, json.dumps({"seq": 2}) + "\n")
+        loaded = load_jsonl(rot_jsonl)
+        self.assertEqual([r["seq"] for r in loaded], [1, 2])
+
+        # 3. State file symlinks (valid target and dangling) fail closed as corrupt_state_file.
+        valid_jsonl = os.path.join(self.tmpdir, "valid_for_sym_state.jsonl")
+        with open(valid_jsonl, "w", encoding="utf-8") as handle:
+            for rec in self._build_valid_ticks(with_baro=True):
+                handle.write(json.dumps(rec) + "\n")
+        real_state = os.path.join(self.tmpdir, "real_state.json")
+        _write_file(
+            real_state,
+            json.dumps({"daemon_status": STATUS_STOPPED, "disabled_on_exit": []}),
+        )
+        sym_state = os.path.join(self.tmpdir, "sym_state.json")
+        os.symlink(real_state, sym_state)
+        dangling_state = os.path.join(self.tmpdir, "dangling_state.json")
+        os.symlink(os.path.join(self.tmpdir, "no_such_state.json"), dangling_state)
+        lock_path = os.path.join(self.tmpdir, "sym_state.lock")
+
+        for sp in (sym_state, dangling_state):
+            report = verify_run(
+                jsonl_file=valid_jsonl,
+                state_file=sp,
+                lock_file=lock_path,
+                check_shutdown=True,
+            )
+            self.assertFalse(report["passed"], msg=sp)
+            self.assertEqual(
+                report["shutdown_cleanup"]["reason"], "corrupt_state_file", msg=sp
+            )
+            self.assertIn("state_error", report["shutdown_cleanup"], msg=sp)
+            json.dumps(report, allow_nan=False)
+
+        # 4. Enable-node symlinks (spoofed "0" target and dangling) fail shutdown cleanup closed.
+        real_zero = os.path.join(self.tmpdir, "real_zero_enable")
+        _write_file(real_zero, "0\n")
+        sym_enable = os.path.join(self.tmpdir, "sym_enable")
+        os.symlink(real_zero, sym_enable)
+        dangling_enable = os.path.join(self.tmpdir, "dangling_enable")
+        os.symlink(os.path.join(self.tmpdir, "missing_enable_target"), dangling_enable)
+
+        self.assertIsNone(_read_enable_node(sym_enable))
+        self.assertIsNone(_read_enable_node(dangling_enable))
+
+        for ep in (sym_enable, dangling_enable):
+            res_disabled = verify_shutdown_cleanup(
+                state={
+                    "daemon_status": STATUS_STOPPED,
+                    "disabled_on_exit": [{"enable_path": ep, "disabled": True}],
+                },
+                lock_file=lock_path,
+            )
+            self.assertFalse(res_disabled["passed"], msg=ep)
+            self.assertEqual(
+                res_disabled["reason"], "enable_nodes_still_active", msg=ep
+            )
+
+            res_active = verify_shutdown_cleanup(
+                state={
+                    "daemon_status": STATUS_STOPPED,
+                    "disabled_on_exit": [],
+                    "stats": {"active_enable_nodes": [ep]},
+                },
+                lock_file=lock_path,
+            )
+            self.assertFalse(res_active["passed"], msg=ep)
+            self.assertEqual(
+                res_active["reason"], "enable_nodes_still_active", msg=ep
+            )
+
+    def test_verify_file_readers_enforce_size_caps(self) -> None:
+        # 1. load_jsonl enforces single-segment and cumulative multi-segment byte caps.
+        cap_jsonl = os.path.join(self.tmpdir, "capped.jsonl")
+        seg_payload = (json.dumps({"seq": 1, "pad": "x" * 100}) + "\n").encode("utf-8")
+        seg_len = len(seg_payload)
+        _write_bytes(f"{cap_jsonl}.2", seg_payload)
+        _write_bytes(f"{cap_jsonl}.1", seg_payload)
+        _write_bytes(cap_jsonl, seg_payload)
+
+        # Exact cumulative fit succeeds.
+        loaded_exact = load_jsonl(cap_jsonl, max_bytes=seg_len * 3)
+        self.assertEqual(len(loaded_exact), 3)
+
+        # Cumulative size exceeding cap raises ValueError even though each segment fits individually.
+        with self.assertRaises(ValueError):
+            load_jsonl(cap_jsonl, max_bytes=seg_len * 3 - 1)
+
+        # Default constant cap is respected when max_bytes is omitted.
+        with mock.patch(
+            "deck.lab.sensor_probe.verify.DEFAULT_MAX_JSONL_READ_BYTES",
+            seg_len * 2,
+        ):
+            with self.assertRaises(ValueError):
+                load_jsonl(cap_jsonl)
+
+        # 2. verify_run rejects state files larger than DEFAULT_MAX_JSON_READ_BYTES (2 MiB).
+        valid_jsonl = os.path.join(self.tmpdir, "valid_for_big_state.jsonl")
+        with open(valid_jsonl, "w", encoding="utf-8") as handle:
+            for rec in self._build_valid_ticks(with_baro=True):
+                handle.write(json.dumps(rec) + "\n")
+        oversized_state = os.path.join(self.tmpdir, "oversized_state.json")
+        padding = "a" * (DEFAULT_MAX_JSON_READ_BYTES + 1)
+        _write_file(
+            oversized_state,
+            json.dumps(
+                {
+                    "daemon_status": STATUS_STOPPED,
+                    "disabled_on_exit": [],
+                    "pad": padding,
+                }
+            ),
+        )
+        lock_path = os.path.join(self.tmpdir, "big_state.lock")
+        report = verify_run(
+            jsonl_file=valid_jsonl,
+            state_file=oversized_state,
+            lock_file=lock_path,
+            check_shutdown=True,
+        )
+        self.assertFalse(report["passed"])
+        self.assertEqual(report["shutdown_cleanup"]["reason"], "corrupt_state_file")
+        self.assertIn("state_error", report["shutdown_cleanup"])
+        self.assertIn("ValueError", report["shutdown_cleanup"]["state_error"])
+
+        # 3. _read_enable_node allows up to 4096 bytes (sysfs PAGE_SIZE) and rejects 4097 bytes.
+        exact_enable = os.path.join(self.tmpdir, "enable_4096")
+        _write_bytes(
+            exact_enable,
+            b"0" + b" " * (DEFAULT_MAX_ENABLE_NODE_READ_BYTES - 2) + b"\n",
+        )
+        self.assertEqual(
+            os.stat(exact_enable).st_size, DEFAULT_MAX_ENABLE_NODE_READ_BYTES
+        )
+        self.assertEqual(_read_enable_node(exact_enable), "0")
+
+        oversized_enable = os.path.join(self.tmpdir, "enable_4097")
+        _write_bytes(
+            oversized_enable,
+            b"0" + b" " * (DEFAULT_MAX_ENABLE_NODE_READ_BYTES - 1) + b"\n",
+        )
+        self.assertEqual(
+            os.stat(oversized_enable).st_size, DEFAULT_MAX_ENABLE_NODE_READ_BYTES + 1
+        )
+        self.assertIsNone(_read_enable_node(oversized_enable))
+
+        res_big_enable = verify_shutdown_cleanup(
+            state={
+                "daemon_status": STATUS_STOPPED,
+                "disabled_on_exit": [
+                    {"enable_path": oversized_enable, "disabled": True}
+                ],
+            },
+            lock_file=lock_path,
+        )
+        self.assertFalse(res_big_enable["passed"])
+        self.assertEqual(res_big_enable["reason"], "enable_nodes_still_active")
+
+    def test_read_enable_node_rejects_non_ascii_bytes_without_crashing(self) -> None:
+        lock_path = os.path.join(self.tmpdir, "non_ascii_enable.lock")
+        for idx, payload in enumerate((b"\xff\xfe\n", b"0\x80\n", b"\xc3\xa9\n")):
+            enable_path = os.path.join(self.tmpdir, f"non_ascii_enable_{idx}")
+            _write_bytes(enable_path, payload)
+            self.assertIsNone(_read_enable_node(enable_path), msg=f"payload={payload!r}")
+            res = verify_shutdown_cleanup(
+                state={
+                    "daemon_status": STATUS_STOPPED,
+                    "disabled_on_exit": [
+                        {"enable_path": enable_path, "disabled": True}
+                    ],
+                },
+                lock_file=lock_path,
+            )
+            self.assertFalse(res["passed"], msg=f"payload={payload!r}")
+            self.assertEqual(
+                res["reason"], "enable_nodes_still_active", msg=f"payload={payload!r}"
+            )
+            json.dumps(res, allow_nan=False)
 
 
 class TestAndroidSensorBridge(unittest.TestCase):
@@ -3996,6 +4493,32 @@ class TestSensorProbeNumericBoundaryValidation(unittest.TestCase):
             check=False,
         )
         self.assertEqual(res_verify.returncode, 0, res_verify.stderr)
+
+        res_verify_bad = subprocess.run(
+            [sys.executable, verify_script, "--min-baro-delta", "nan"],
+            cwd=self.tmpdir,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        self.assertEqual(res_verify_bad.returncode, 2, res_verify_bad.stderr)
+        self.assertIn("--min-baro-delta", res_verify_bad.stderr)
+
+        res_verify_bad_samples = subprocess.run(
+            [sys.executable, verify_script, "--min-gravity-samples", "0"],
+            cwd=self.tmpdir,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        self.assertEqual(
+            res_verify_bad_samples.returncode, 2, res_verify_bad_samples.stderr
+        )
+        self.assertIn("--min-gravity-samples", res_verify_bad_samples.stderr)
 
 
 if __name__ == "__main__":

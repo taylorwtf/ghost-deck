@@ -2211,6 +2211,273 @@ class TestSignedVaultLedgerAndVerification(unittest.TestCase):
             [{"file_name": "usb__" + usb_only_name, "reason": "duplicate_resolved_path"}],
         )
 
+    def test_hardlinked_ring_segments_rejected_by_sealer_verifier_and_gate_3(
+        self,
+    ) -> None:
+        from deck.lab.vault_sentinel import LEDGER_GENESIS_HASH
+
+        hl_ring = self.root / "hl_ring"
+        hl_ring.mkdir()
+        payload = b"SINGLE-PHYSICAL-SEGMENT-PAYLOAD-FOR-HARDLINKS"
+        payload_sha = hashlib.sha256(payload).hexdigest()
+
+        base_name = "hardlink_00.dlf"
+        base_path = hl_ring / base_name
+        base_path.write_bytes(payload)
+        names = [base_name]
+        for idx in range(1, 5):
+            link_name = f"hardlink_{idx:02d}.dlf"
+            os.link(base_path, hl_ring / link_name)
+            names.append(link_name)
+
+        # hash_confined_ring_file exposes distinct resolved_path but identical file_id
+        h0 = hash_confined_ring_file(names[0], ring_dirs=(hl_ring,))
+        h1 = hash_confined_ring_file(names[1], ring_dirs=(hl_ring,))
+        self.assertTrue(h0["ok"])
+        self.assertTrue(h1["ok"])
+        self.assertNotEqual(h0["resolved_path"], h1["resolved_path"])
+        self.assertEqual(h0["file_id"], h1["file_id"])
+
+        # 1. seal_ring_manifest seals only 1 physical file and skips 4 hardlinks with duplicate_inode
+        hl_db = self.root / "hl_rf.db"
+        conn = sqlite3.connect(str(hl_db))
+        try:
+            conn.execute(
+                "CREATE TABLE ring_manifest(path TEXT PRIMARY KEY, size INTEGER, sha TEXT, ts REAL)"
+            )
+            for idx, fname in enumerate(names):
+                conn.execute(
+                    "INSERT INTO ring_manifest VALUES(?,?,?,?)",
+                    (fname, len(payload), payload_sha[:32], 1700000200.0 + idx),
+                )
+            conn.commit()
+        finally:
+            conn.close()
+
+        seal_out = self.root / "hl_seal_out"
+        seal_res = seal_ring_manifest(
+            out_dir=seal_out,
+            rfdb_path=hl_db,
+            ring_dirs=(hl_ring,),
+            hwrng_path=self.hwrng,
+        )
+        self.assertEqual(seal_res["state"], STATE_LIVE_VAULT_SEALED, seal_res)
+        self.assertEqual(seal_res["sealed_new"], 1)
+        self.assertEqual(seal_res["total_sealed"], 1)
+        self.assertEqual(
+            seal_res["skipped"],
+            [{"file_name": n, "reason": "duplicate_inode"} for n in names[1:]],
+        )
+
+        # Cross-run re-seal continues skipping hardlinks with duplicate_inode
+        seal_res2 = seal_ring_manifest(
+            out_dir=seal_out,
+            rfdb_path=hl_db,
+            ring_dirs=(hl_ring,),
+            hwrng_path=self.hwrng,
+        )
+        self.assertEqual(seal_res2["state"], STATE_LIVE_VAULT_SEALED, seal_res2)
+        self.assertEqual(seal_res2["sealed_new"], 0)
+        self.assertEqual(seal_res2["total_sealed"], 1)
+        self.assertEqual(
+            seal_res2["skipped"],
+            [{"file_name": n, "reason": "duplicate_inode"} for n in names[1:]],
+        )
+
+        g3_sealed = evaluate_gate_3(
+            seal_out,
+            ring_dirs=(hl_ring,),
+            usb_eviction_key_path=self.usb_eviction_key_path,
+        )
+        self.assertEqual(g3_sealed["status"], "FAIL", g3_sealed)
+        self.assertEqual(g3_sealed["verified_count"], 1)
+
+        # 2. Forged ledger with 5 signed hardlink rows fails offline verify and Gate 3
+        forged_out = self.root / "hl_forged_out"
+        forged_out.mkdir()
+        key_path = forged_out / "vault_key.json"
+        ledger_path = forged_out / "vault_ledger.jsonl"
+        key_bytes, key_meta = anchor_or_load_signing_key(
+            key_path=key_path,
+            hwrng_path=self.hwrng,
+            allow_create=True,
+        )
+        key_id = str(key_meta["key_id"])
+
+        prev_hash = LEDGER_GENESIS_HASH
+        for idx, fname in enumerate(names, start=1):
+            row = self._build_signed_segment_row(
+                seq=idx,
+                file_name=fname,
+                size=len(payload),
+                sha256_hex=payload_sha,
+                prev_chain_hash=prev_hash,
+                key_bytes=key_bytes,
+                key_id=key_id,
+                nonce_seed=0x4000 + idx,
+            )
+            append_jsonl_durable(ledger_path, row)
+            prev_hash = str(row["chain_hash"])
+
+        ver = verify_ledger_and_files(
+            ledger_path=ledger_path,
+            key_path=key_path,
+            ring_dirs=(hl_ring,),
+            check_files=True,
+        )
+        self.assertFalse(ver["passed"], ver)
+        self.assertEqual(ver["verified_count"], 1)
+        self.assertEqual(ver["live_verified_count"], 1)
+        self.assertEqual(
+            [e["err"] for e in ver["errors"]],
+            ["duplicate_inode"] * 4,
+        )
+        self.assertEqual([e["line"] for e in ver["errors"]], [2, 3, 4, 5])
+
+        g3_forged = evaluate_gate_3(
+            forged_out,
+            ring_dirs=(hl_ring,),
+            usb_eviction_key_path=self.usb_eviction_key_path,
+        )
+        self.assertEqual(g3_forged["status"], "FAIL", g3_forged)
+        self.assertEqual(g3_forged["verified_count"], 1)
+
+        # Metadata-only verification (check_files=False) does not inspect file_id
+        ver_meta = verify_ledger_and_files(
+            ledger_path=ledger_path,
+            key_path=key_path,
+            ring_dirs=(hl_ring,),
+            check_files=False,
+        )
+        self.assertTrue(ver_meta["passed"], ver_meta)
+        self.assertEqual(ver_meta["verified_count"], 5)
+
+    def test_hash_confined_ring_file_rejects_fifo_nonblocking(self) -> None:
+        fifo_name = "blocking_pipe.dlf"
+        fifo_path = self.ring_dir / fifo_name
+        os.mkfifo(fifo_path)
+
+        # Direct call rejects FIFO via lstat without blocking
+        res = hash_confined_ring_file(fifo_name, ring_dirs=(self.ring_dir,))
+        self.assertFalse(res["ok"], res)
+        self.assertEqual(res["err"], "invalid_path")
+
+        # Simulated TOCTOU where _locate_confined_ring_file returns the FIFO path:
+        # os.open uses O_NONBLOCK so it does not hang waiting for a writer
+        fake_located = {
+            "ok": True,
+            "name": fifo_name,
+            "resolved_path": str(fifo_path),
+            "ring_dir": str(self.ring_dir.resolve()),
+            "file_id": (0, 0),
+        }
+        with mock.patch(
+            "deck.lab.vault_sentinel.vault_ledger._locate_confined_ring_file",
+            return_value=fake_located,
+        ):
+            res_toctou = hash_confined_ring_file(fifo_name, ring_dirs=(self.ring_dir,))
+        self.assertFalse(res_toctou["ok"], res_toctou)
+        self.assertEqual(res_toctou["err"], "invalid_path")
+
+        # EISDIR and ENXIO from os.open map to invalid_path
+        for err_no in (errno.EISDIR, errno.ENXIO):
+            with mock.patch(
+                "deck.lab.vault_sentinel.vault_ledger.os.open",
+                side_effect=OSError(err_no, "non-regular"),
+            ):
+                res_err = hash_confined_ring_file(
+                    self.segments[0][0],
+                    ring_dirs=(self.ring_dir,),
+                )
+            self.assertFalse(res_err["ok"], res_err)
+            self.assertEqual(res_err["err"], "invalid_path")
+
+    def test_discover_and_verify_reject_non_regular_archived_and_active_epochs(
+        self,
+    ) -> None:
+        res = seal_ring_manifest(
+            out_dir=self.out_dir,
+            rfdb_path=self.rfdb,
+            ring_dirs=(self.ring_dir,),
+            hwrng_path=self.hwrng,
+            max_epoch_bytes=600,
+        )
+        self.assertEqual(res["state"], STATE_LIVE_VAULT_SEALED, res)
+        ledger_path = self.out_dir / "vault_ledger.jsonl"
+        key_path = self.out_dir / "vault_key.json"
+
+        # 1. Non-regular FIFO archived epoch entry is surfaced and rejected
+        fifo_epoch = self.out_dir / "vault_ledger.000098.jsonl"
+        os.mkfifo(fifo_epoch)
+        epochs_found, symlinks_found = discover_ledger_epochs_strict(ledger_path)
+        self.assertIn(fifo_epoch, epochs_found)
+        self.assertNotIn(fifo_epoch, symlinks_found)
+
+        ver_fifo = verify_ledger_and_files(
+            ledger_path=ledger_path,
+            key_path=key_path,
+            ring_dirs=(self.ring_dir,),
+        )
+        self.assertFalse(ver_fifo["passed"], ver_fifo)
+        self.assertIn("invalid_ledger_file", [e["err"] for e in ver_fifo["errors"]])
+
+        seal_fifo = seal_ring_manifest(
+            out_dir=self.out_dir,
+            rfdb_path=self.rfdb,
+            ring_dirs=(self.ring_dir,),
+            hwrng_path=self.hwrng,
+        )
+        self.assertEqual(seal_fifo["state"], STATE_DEGRADED_LEDGER_CORRUPT, seal_fifo)
+        self.assertEqual(seal_fifo["error"]["err"], "invalid_ledger_file")
+        fifo_epoch.unlink()
+
+        # 2. Directory archived epoch entry is surfaced and rejected
+        dir_epoch = self.out_dir / "vault_ledger.000099.jsonl"
+        dir_epoch.mkdir()
+        epochs_found, symlinks_found = discover_ledger_epochs_strict(ledger_path)
+        self.assertIn(dir_epoch, epochs_found)
+        self.assertNotIn(dir_epoch, symlinks_found)
+
+        ver_dir = verify_ledger_and_files(
+            ledger_path=ledger_path,
+            key_path=key_path,
+            ring_dirs=(self.ring_dir,),
+        )
+        self.assertFalse(ver_dir["passed"], ver_dir)
+        self.assertIn("invalid_ledger_file", [e["err"] for e in ver_dir["errors"]])
+        dir_epoch.rmdir()
+
+        # 3. Non-regular active ledger path (FIFO and directory) is surfaced and rejected
+        active_backup = self.root / "active_ledger_backup.jsonl"
+        active_backup.write_bytes(ledger_path.read_bytes())
+        ledger_path.unlink()
+        os.mkfifo(ledger_path)
+
+        epochs_found, symlinks_found = discover_ledger_epochs_strict(ledger_path)
+        self.assertIn(ledger_path, epochs_found)
+        self.assertNotIn(ledger_path, symlinks_found)
+        ver_active_fifo = verify_ledger_and_files(
+            ledger_path=ledger_path,
+            key_path=key_path,
+            ring_dirs=(self.ring_dir,),
+        )
+        self.assertFalse(ver_active_fifo["passed"], ver_active_fifo)
+        self.assertIn("invalid_ledger_file", [e["err"] for e in ver_active_fifo["errors"]])
+
+        ledger_path.unlink()
+        ledger_path.mkdir()
+        epochs_found, symlinks_found = discover_ledger_epochs_strict(ledger_path)
+        self.assertIn(ledger_path, epochs_found)
+        ver_active_dir = verify_ledger_and_files(
+            ledger_path=ledger_path,
+            key_path=key_path,
+            ring_dirs=(self.ring_dir,),
+        )
+        self.assertFalse(ver_active_dir["passed"], ver_active_dir)
+        self.assertIn("invalid_ledger_file", [e["err"] for e in ver_active_dir["errors"]])
+        ledger_path.rmdir()
+        ledger_path.write_bytes(active_backup.read_bytes())
+
 
 class TestTracepointSentinelAndRotation(unittest.TestCase):
     def setUp(self) -> None:
@@ -3181,6 +3448,33 @@ class TestTracepointSentinelAndRotation(unittest.TestCase):
         self.assertEqual(g2["status"], "FAIL")
         self.assertIn("trace_pipe_errors=", g2["reason"])
 
+    def test_gate_2_distinguishes_missing_and_invalid_soak_report_files(self) -> None:
+        # Missing report -> PENDING
+        missing_dir = self.root / "g2_missing"
+        missing_dir.mkdir()
+        g2_missing = evaluate_gate_2(missing_dir)
+        self.assertEqual(g2_missing["status"], "PENDING")
+        self.assertIn("no soak report found", g2_missing["reason"])
+
+        # Corrupt JSON -> FAIL with file fault only (no fallback {} field errors)
+        corrupt_dir = self.root / "g2_corrupt"
+        corrupt_dir.mkdir()
+        (corrupt_dir / "latest_soak.json").write_text('{"status": "PASS"', encoding="utf-8")
+        g2_corrupt = evaluate_gate_2(corrupt_dir)
+        self.assertEqual(g2_corrupt["status"], "FAIL")
+        self.assertIn("invalid JSON", g2_corrupt["reason"])
+        self.assertNotIn("trace_pipe_errors", g2_corrupt["reason"])
+        self.assertNotIn("oom_observable", g2_corrupt["reason"])
+
+        # Empty JSON object {} -> FAIL with field validation errors
+        empty_dir = self.root / "g2_empty"
+        empty_dir.mkdir()
+        (empty_dir / "latest_soak.json").write_text("{}\n", encoding="utf-8")
+        g2_empty = evaluate_gate_2(empty_dir)
+        self.assertEqual(g2_empty["status"], "FAIL")
+        self.assertIn("soak status=None", g2_empty["reason"])
+        self.assertIn("trace_pipe_errors", g2_empty["reason"])
+
     def test_initial_trace_pipe_open_error_fails_fast_and_reports_standby(
         self,
     ) -> None:
@@ -3498,23 +3792,31 @@ class TestTracepointSentinelAndRotation(unittest.TestCase):
             poll_interval=0.05,
             oom_fn=lambda: {"accessible": True, "oom_events": []},
         )
-        real_write_text = Path.write_text
-        real_read_text = Path.read_text
+        from deck.lab.vault_sentinel import sentinel as sentinel_mod
 
-        def _fail_disable_write(self_path: Path, data: str, *args: object, **kwargs: object) -> int:
-            if self_path.name == "enable" and data.strip() == "0":
+        real_write_ascii = sentinel_mod._write_regular_ascii
+        real_read_opt = sentinel_mod._read_text_opt
+
+        def _fail_disable_write(target_path: Path, data: str) -> None:
+            if target_path.name == "enable" and data.strip() == "0":
                 raise OSError(errno.EIO, "teardown write failed")
-            return real_write_text(self_path, data, *args, **kwargs)  # type: ignore[arg-type]
+            real_write_ascii(target_path, data)
 
-        def _fail_readback(self_path: Path, *args: object, **kwargs: object) -> str:
-            if self_path.name == "enable" and sentinel._enabled_paths:
-                raise OSError(errno.EIO, "teardown readback failed")
-            return real_read_text(self_path, *args, **kwargs)  # type: ignore[arg-type]
+        def _fail_readback(target_path: Path) -> str | None:
+            if target_path.name == "enable" and sentinel._enabled_paths:
+                return None
+            return real_read_opt(target_path)
 
         # Case 1: Both teardown write and readback fail -> enabled_after_teardown > 0 & failed_paths non-empty
         with (
-            mock.patch.object(Path, "write_text", _fail_disable_write),
-            mock.patch.object(Path, "read_text", _fail_readback),
+            mock.patch(
+                "deck.lab.vault_sentinel.sentinel._write_regular_ascii",
+                side_effect=_fail_disable_write,
+            ),
+            mock.patch(
+                "deck.lab.vault_sentinel.sentinel._read_text_opt",
+                side_effect=_fail_readback,
+            ),
         ):
             report = sentinel.run(duration_seconds=0.08, install_signals=False)
 
@@ -3550,7 +3852,10 @@ class TestTracepointSentinelAndRotation(unittest.TestCase):
             oom_fn=lambda: {"accessible": True, "oom_events": []},
         )
         with (
-            mock.patch.object(Path, "write_text", _fail_disable_write),
+            mock.patch(
+                "deck.lab.vault_sentinel.sentinel._write_regular_ascii",
+                side_effect=_fail_disable_write,
+            ),
             mock.patch(
                 "deck.lab.vault_sentinel.sentinel._read_text_opt",
                 side_effect=lambda p: "0",
@@ -3818,6 +4123,220 @@ class TestTracepointSentinelAndRotation(unittest.TestCase):
         self.assertEqual(report["enabled_after_teardown"], 0)
         self.assertEqual(list(detector._history["sched_switch"]), [1.0, 1.0])
 
+    def test_fifo_at_trace_does_not_hang_and_probe_rejects(self) -> None:
+        trace_path = self.tracing / "trace"
+        trace_path.unlink()
+        os.mkfifo(trace_path)
+
+        probe = probe_debugfs_tracing(
+            tracing_dir=self.tracing,
+            proc_mounts_path=self.root / "no_mounts",
+        )
+        self.assertFalse(probe["trace_readable"])
+        self.assertEqual(probe["state"], STATE_STANDBY_NO_DEBUGFS)
+
+        sentinel = TracepointSentinel(
+            out_dir=self.out_dir,
+            tracing_dir=self.tracing,
+            sys_root=self.sys_root,
+            poll_interval=0.05,
+            truncate_trace_fallback=True,
+        )
+        t0 = time.monotonic()
+        self.assertEqual(sentinel._read_and_clear_trace(trace_path), "")
+        report = sentinel.run(duration_seconds=0.1, install_signals=False)
+        self.assertLess(time.monotonic() - t0, 1.0)
+        self.assertEqual(report["state"], STATE_STANDBY_NO_DEBUGFS)
+        self.assertEqual(report["reason"], "debugfs_tracing_unavailable")
+        self.assertEqual(report["polls"], 0)
+
+    def test_symlink_at_trace_with_truncate_fallback_no_leak_or_truncation(
+        self,
+    ) -> None:
+        victim = self.root / "victim_trace.txt"
+        victim_payload = (
+            "  secret-1 [000] d..1 1.001: sched_switch: prev=secret next=canary\n"
+        )
+        victim.write_text(victim_payload, encoding="ascii")
+
+        trace_path = self.tracing / "trace"
+        trace_path.unlink()
+        os.symlink(victim, trace_path)
+
+        probe = probe_debugfs_tracing(
+            tracing_dir=self.tracing,
+            proc_mounts_path=self.root / "no_mounts",
+        )
+        self.assertFalse(probe["trace_readable"])
+
+        sentinel = TracepointSentinel(
+            out_dir=self.out_dir,
+            tracing_dir=self.tracing,
+            sys_root=self.sys_root,
+            poll_interval=0.05,
+            truncate_trace_fallback=True,
+        )
+        self.assertEqual(sentinel._read_and_clear_trace(trace_path), "")
+        self.assertEqual(victim.read_text(encoding="ascii"), victim_payload)
+
+        report = sentinel.run(duration_seconds=0.1, install_signals=False)
+        self.assertEqual(report["state"], STATE_STANDBY_NO_DEBUGFS)
+        self.assertEqual(report["reason"], "debugfs_tracing_unavailable")
+        self.assertEqual(victim.read_text(encoding="ascii"), victim_payload)
+
+    def test_symlink_at_enable_no_external_overwrite_and_clean_teardown(
+        self,
+    ) -> None:
+        victim = self.root / "victim_enable.txt"
+        victim.write_text("0\n", encoding="ascii")
+
+        first_subsys = next(iter(CURATED_TRACEPOINTS))
+        first_ev = CURATED_TRACEPOINTS[first_subsys][0]
+        symlink_enable = self.tracing / "events" / first_subsys / first_ev / "enable"
+        symlink_enable.unlink()
+        os.symlink(victim, symlink_enable)
+
+        # Also place a FIFO at a second enable path to verify non-blocking rejection
+        second_ev = CURATED_TRACEPOINTS[first_subsys][1]
+        fifo_enable = self.tracing / "events" / first_subsys / second_ev / "enable"
+        fifo_enable.unlink()
+        os.mkfifo(fifo_enable)
+
+        total_curated = sum(len(evs) for evs in CURATED_TRACEPOINTS.values())
+        probe = probe_debugfs_tracing(
+            tracing_dir=self.tracing,
+            proc_mounts_path=self.root / "no_mounts",
+        )
+        self.assertEqual(probe["curated_controllable_count"], total_curated - 2)
+        subsys_entries = {e["event"]: e for e in probe["curated_available"][first_subsys]}
+        self.assertFalse(subsys_entries[first_ev]["exists"])
+        self.assertFalse(subsys_entries[first_ev]["writable"])
+        self.assertFalse(subsys_entries[second_ev]["exists"])
+        self.assertFalse(subsys_entries[second_ev]["writable"])
+
+        sentinel = TracepointSentinel(
+            out_dir=self.out_dir,
+            tracing_dir=self.tracing,
+            sys_root=self.sys_root,
+            poll_interval=0.05,
+            oom_fn=lambda: {"accessible": True, "oom_events": []},
+        )
+        t0 = time.monotonic()
+        report = sentinel.run(duration_seconds=0.08, install_signals=False)
+        self.assertLess(time.monotonic() - t0, 1.0)
+        self.assertEqual(report["state"], STATE_LIVE_SENTINEL)
+        self.assertEqual(victim.read_text(encoding="ascii"), "0\n")
+        self.assertNotIn(first_ev, report["monitored_events"])
+        self.assertNotIn(second_ev, report["monitored_events"])
+        self.assertEqual(report["teardown"]["disabled_count"], total_curated - 2)
+        self.assertEqual(report["teardown"]["failed_paths"], [])
+        self.assertEqual(report["enabled_after_teardown"], 0)
+
+        # Mid-run swap of an already-enabled tracepoint to a symlink must not
+        # overwrite the victim during disable_all_enabled() and must report failure.
+        victim_teardown = self.root / "victim_teardown.txt"
+        victim_teardown.write_text("KEEP-ME\n", encoding="ascii")
+        sentinel2 = TracepointSentinel(
+            out_dir=self.out_dir,
+            tracing_dir=self.tracing,
+            sys_root=self.sys_root,
+        )
+        enabled = sentinel2._enable_curated(self.tracing)
+        self.assertEqual(len(enabled), total_curated - 2)
+        swapped_enable = sentinel2._enabled_paths[0]
+        swapped_enable.unlink()
+        os.symlink(victim_teardown, swapped_enable)
+        teardown = sentinel2.disable_all_enabled()
+        self.assertEqual(victim_teardown.read_text(encoding="ascii"), "KEEP-ME\n")
+        self.assertIn(str(swapped_enable), teardown["failed_paths"])
+        self.assertIn(str(swapped_enable), teardown["remaining_enabled"])
+        self.assertEqual(teardown["enabled_after_teardown"], 1)
+
+    def test_symlink_at_trace_pipe_triggers_fatal_error_without_leak_or_fallback(
+        self,
+    ) -> None:
+        victim = self.root / "victim_pipe.txt"
+        victim_payload = (
+            "  secret-9 [000] d..1 9.001: sched_switch: prev=secret next=leak\n"
+        )
+        victim.write_text(victim_payload, encoding="ascii")
+
+        # Populate regular trace file to prove symlinked trace_pipe never falls back to trace
+        (self.tracing / "trace").write_text(
+            "  fallback-1 [000] d..1 1.001: sched_switch: prev=a next=b\n",
+            encoding="ascii",
+        )
+        pipe_path = self.tracing / "trace_pipe"
+        os.symlink(victim, pipe_path)
+
+        probe = probe_debugfs_tracing(
+            tracing_dir=self.tracing,
+            proc_mounts_path=self.root / "no_mounts",
+        )
+        self.assertFalse(probe["trace_pipe_readable"])
+        self.assertEqual(probe["state"], STATE_STANDBY_NO_DEBUGFS)
+        self.assertEqual(probe["reason"], "trace_pipe_unreadable")
+
+        # Direct _read_and_clear_trace must reject symlink with fatal ELOOP without fallback
+        sentinel = TracepointSentinel(
+            out_dir=self.out_dir,
+            tracing_dir=self.tracing,
+            sys_root=self.sys_root,
+        )
+        self.assertEqual(sentinel._read_and_clear_trace(self.tracing / "trace"), "")
+        self.assertEqual(sentinel._trace_pipe_errors, 1)
+        self.assertTrue(sentinel._stop_requested)
+
+        # Full run() with symlinked trace_pipe must fail fast with trace_pipe_errors,
+        # without reading victim or falling back to trace, and tear down cleanly.
+        sentinel_run = TracepointSentinel(
+            out_dir=self.out_dir,
+            tracing_dir=self.tracing,
+            sys_root=self.sys_root,
+            poll_interval=0.1,
+            oom_fn=lambda: {"accessible": True, "oom_events": []},
+        )
+        t0 = time.monotonic()
+        report = sentinel_run.run(duration_seconds=5.0, install_signals=False)
+        self.assertLess(time.monotonic() - t0, 1.0)
+        self.assertEqual(report["state"], STATE_STANDBY_NO_DEBUGFS)
+        self.assertEqual(report["status"], "FAIL")
+        self.assertEqual(report["reason"], "sentinel_trace_pipe_errors")
+        self.assertEqual(report["trace_pipe_errors"], 1)
+        self.assertEqual(report["polls"], 0)
+        self.assertEqual(report["total_events_observed"], 0)
+        self.assertEqual(report["enabled_after_teardown"], 0)
+
+        # Dangling symlink at trace_pipe must also fail closed without falling back to trace
+        pipe_path.unlink()
+        os.symlink(self.root / "nonexistent_victim.txt", pipe_path)
+        sentinel_dangling = TracepointSentinel(
+            out_dir=self.out_dir,
+            tracing_dir=self.tracing,
+            sys_root=self.sys_root,
+        )
+        self.assertEqual(
+            sentinel_dangling._read_and_clear_trace(self.tracing / "trace"), ""
+        )
+        self.assertEqual(sentinel_dangling._trace_pipe_errors, 1)
+        self.assertTrue(sentinel_dangling._stop_requested)
+
+    def test_check_debugfs_mounts_still_follows_proc_mounts_symlink(self) -> None:
+        from deck.lab.vault_sentinel.sentinel import check_debugfs_mounts
+
+        real_mounts = self.root / "self_mounts"
+        real_mounts.write_text(
+            "tracefs /sys/kernel/tracing tracefs rw,relatime 0 0\n",
+            encoding="ascii",
+        )
+        mounts_link = self.root / "proc_mounts_symlink"
+        os.symlink(real_mounts, mounts_link)
+
+        info = check_debugfs_mounts(proc_mounts_path=mounts_link)
+        self.assertTrue(info["proc_mounts_readable"])
+        self.assertTrue(info["tracefs_mounted"])
+        self.assertEqual(info["tracefs_mounts"], ["/sys/kernel/tracing"])
+
 
 class TestGraduationGates(unittest.TestCase):
     def setUp(self) -> None:
@@ -3992,6 +4511,171 @@ class TestGraduationGates(unittest.TestCase):
                 self.assertEqual(g3["status"], "FAIL", g3)
                 errs = [e["err"] for e in g3["errors"]]
                 self.assertIn(expected_err, errs, g3)
+
+    def test_gate_1_fails_closed_on_malformed_preflight_and_tamper_fields(self) -> None:
+        base_probe = {
+            "preflight": {
+                "hwrng": {"live_read_ok": True},
+                "debugfs": {"state": "DEBUGFS_READY"},
+                "ring_manifest": {"accessible": True},
+            }
+        }
+        base_tamper = {
+            "passed": True,
+            "reason": "1-byte file, ledger, and forged-eviction tamper all detected",
+            "verified_segments": 5,
+            "live_verified_segments": 5,
+            "file_tamper_detected": True,
+            "ledger_tamper_detected": True,
+            "eviction_tamper_detected": True,
+            "eviction_key_trusted": True,
+            "eviction_key_error": None,
+            "eviction_tamper_errors": [{"err": "eviction_sig_invalid"}],
+        }
+
+        write_json_atomic(self.out_dir / "latest_probe.json", base_probe)
+        write_json_atomic(self.out_dir / "latest_tamper_check.json", base_tamper)
+        g1_ok = evaluate_gate_1(
+            self.out_dir, usb_eviction_key_path=self.usb_eviction_key_path
+        )
+        self.assertEqual(g1_ok["status"], "PASS", g1_ok)
+
+        # Opt-in disabled (preflight is None) must preserve PENDING
+        write_json_atomic(self.out_dir / "latest_probe.json", {"preflight": None})
+        g1_pending = evaluate_gate_1(
+            self.out_dir, usb_eviction_key_path=self.usb_eviction_key_path
+        )
+        self.assertEqual(g1_pending["status"], "PENDING", g1_pending)
+
+        preflight_cases = [
+            ("preflight_string", {"preflight": "bad"}, "preflight section invalid"),
+            ("preflight_list", {"preflight": []}, "preflight section invalid"),
+            ("preflight_empty_str", {"preflight": ""}, "preflight section invalid"),
+            ("preflight_false", {"preflight": False}, "preflight section invalid"),
+            ("preflight_empty_dict", {"preflight": {}}, "preflight hwrng section invalid"),
+            (
+                "hwrng_null",
+                {"preflight": {**base_probe["preflight"], "hwrng": None}},
+                "preflight hwrng section invalid",
+            ),
+            (
+                "debugfs_list",
+                {"preflight": {**base_probe["preflight"], "debugfs": []}},
+                "preflight debugfs section invalid",
+            ),
+            (
+                "ring_manifest_str",
+                {"preflight": {**base_probe["preflight"], "ring_manifest": "ok"}},
+                "preflight ring_manifest section invalid",
+            ),
+            (
+                "live_read_ok_str_false",
+                {"preflight": {**base_probe["preflight"], "hwrng": {"live_read_ok": "false"}}},
+                "live_read_ok='false'",
+            ),
+            (
+                "accessible_str_false",
+                {"preflight": {**base_probe["preflight"], "ring_manifest": {"accessible": "false"}}},
+                "accessible='false'",
+            ),
+        ]
+        for label, probe_payload, expected_substr in preflight_cases:
+            with self.subTest(preflight_case=label):
+                write_json_atomic(self.out_dir / "latest_probe.json", probe_payload)
+                write_json_atomic(self.out_dir / "latest_tamper_check.json", base_tamper)
+                g1 = evaluate_gate_1(
+                    self.out_dir, usb_eviction_key_path=self.usb_eviction_key_path
+                )
+                self.assertEqual(g1["status"], "FAIL", g1)
+                self.assertIn(expected_substr, g1["reason"], g1)
+
+        write_json_atomic(self.out_dir / "latest_probe.json", base_probe)
+        tamper_cases = [
+            ("verified_segments_str", {**base_tamper, "verified_segments": "not-an-int"}, "verified_segments missing or invalid"),
+            ("verified_segments_numeric_str", {**base_tamper, "verified_segments": "5"}, "verified_segments missing or invalid"),
+            ("verified_segments_bool", {**base_tamper, "verified_segments": True}, "verified_segments missing or invalid"),
+            ("verified_segments_float", {**base_tamper, "verified_segments": 5.5}, "verified_segments missing or invalid"),
+            ("verified_segments_negative", {**base_tamper, "verified_segments": -1}, "verified_segments missing or invalid"),
+            ("verified_segments_omitted", {k: v for k, v in base_tamper.items() if k != "verified_segments"}, "verified_segments missing or invalid"),
+            ("live_verified_segments_omitted", {k: v for k, v in base_tamper.items() if k != "live_verified_segments"}, "live_verified_segments missing or invalid"),
+            ("live_verified_segments_zero", {**base_tamper, "live_verified_segments": 0}, "live_verified_segments missing or invalid"),
+            ("live_verified_segments_str", {**base_tamper, "live_verified_segments": "5"}, "live_verified_segments missing or invalid"),
+            ("live_verified_segments_bool", {**base_tamper, "live_verified_segments": True}, "live_verified_segments missing or invalid"),
+            ("passed_str_false", {**base_tamper, "passed": "false"}, "tamper check failed"),
+            ("file_tamper_str_false", {**base_tamper, "file_tamper_detected": "false"}, "1-byte ring file tamper not detected"),
+            ("ledger_tamper_str_false", {**base_tamper, "ledger_tamper_detected": "false"}, "1-byte ledger row tamper not detected"),
+            ("eviction_tamper_str_false", {**base_tamper, "eviction_tamper_detected": "false"}, "forged USB eviction tamper not detected"),
+            ("eviction_key_trusted_omitted", {k: v for k, v in base_tamper.items() if k != "eviction_key_trusted"}, "tamper report recorded untrusted eviction key"),
+            ("eviction_key_trusted_str_false", {**base_tamper, "eviction_key_trusted": "false"}, "tamper report recorded untrusted eviction key"),
+            ("eviction_key_trusted_int_one", {**base_tamper, "eviction_key_trusted": 1}, "tamper report recorded untrusted eviction key"),
+        ]
+        for label, tamper_payload, expected_substr in tamper_cases:
+            with self.subTest(tamper_case=label):
+                write_json_atomic(self.out_dir / "latest_tamper_check.json", tamper_payload)
+                g1 = evaluate_gate_1(
+                    self.out_dir, usb_eviction_key_path=self.usb_eviction_key_path
+                )
+                self.assertEqual(g1["status"], "FAIL", g1)
+                self.assertIn(expected_substr, g1["reason"], g1)
+
+    def test_gate_3_fails_closed_on_non_regular_ledger_or_key_paths(self) -> None:
+        seed_dir = self.root / "seed_out"
+        seal_ring_manifest(
+            out_dir=seed_dir,
+            rfdb_path=self.rfdb,
+            ring_dirs=(self.ring_dir,),
+            hwrng_path=self.hwrng,
+        )
+        valid_ledger_bytes = (seed_dir / "vault_ledger.jsonl").read_bytes()
+        valid_key_bytes = (seed_dir / "vault_key.json").read_bytes()
+
+        # Missing one artifact while the other is a regular file stays PENDING
+        only_key_dir = self.root / "only_key"
+        only_key_dir.mkdir()
+        (only_key_dir / "vault_key.json").write_bytes(valid_key_bytes)
+        self.assertEqual(
+            evaluate_gate_3(only_key_dir, ring_dirs=(self.ring_dir,))["status"],
+            "PENDING",
+        )
+
+        only_ledger_dir = self.root / "only_ledger"
+        only_ledger_dir.mkdir()
+        (only_ledger_dir / "vault_ledger.jsonl").write_bytes(valid_ledger_bytes)
+        self.assertEqual(
+            evaluate_gate_3(only_ledger_dir, ring_dirs=(self.ring_dir,))["status"],
+            "PENDING",
+        )
+
+        def _make_non_regular(path: Path, kind: str) -> None:
+            if kind == "fifo":
+                os.mkfifo(path)
+            elif kind == "dir":
+                path.mkdir()
+            elif kind == "symlink":
+                os.symlink(seed_dir / path.name, path)
+            else:
+                raise AssertionError(f"unexpected kind: {kind}")
+
+        for target in ("ledger", "key"):
+            for kind in ("fifo", "dir", "symlink"):
+                for peer_present in (True, False):
+                    label = f"{target}_{kind}_peer_{'present' if peer_present else 'missing'}"
+                    with self.subTest(case=label):
+                        case_dir = self.root / f"g3_{label}"
+                        case_dir.mkdir()
+                        ledger_path = case_dir / "vault_ledger.jsonl"
+                        key_path = case_dir / "vault_key.json"
+                        if target == "ledger":
+                            _make_non_regular(ledger_path, kind)
+                            if peer_present:
+                                key_path.write_bytes(valid_key_bytes)
+                        else:
+                            _make_non_regular(key_path, kind)
+                            if peer_present:
+                                ledger_path.write_bytes(valid_ledger_bytes)
+
+                        g3 = evaluate_gate_3(case_dir, ring_dirs=(self.ring_dir,))
+                        self.assertEqual(g3["status"], "FAIL", g3)
 
 
 class TestUsbEvictionAndSingleFileTamperCheck(unittest.TestCase):

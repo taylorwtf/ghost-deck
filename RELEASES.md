@@ -1,3 +1,289 @@
+## 2026.12.30.1 (2026-12-30 10:55 MST)
+- #1308 Validate duration_s and max_frames before toggling prima con_mode 
+- #1307 Validate detector, sampler, daemon, and CLI numeric parameters in wifi_motion_lab 
+- #1306 Guard wifi_motion_lab summary readers and enforce strict JSON 
+- #1305 Harden Wi-Fi lab launcher trust checks and mksh mode parsing 
+- #1304 Harden wifi_phy_probe liveness, scan parsing, and CLI bounds 
+- #1303 Gate stale magnetometer headings during standby in rf_room_map 
+- #1301 Anchor boot canvas callouts inside header reserve 
+- #1300 Skip unchanged portrait reload and show muted SLEEP status in Operator Rig 
+- #1297 Guard auth input and boot keydown handlers against unintended splash teardown 
+- #1296 Merge remote-tracking branch 'origin/main' into stitch/snapshot-etag-cache-es5-304-polling
+- #1295 fix(hud): clear pinned lock when overflow ends and gate focus on plottability 
+- #1294 Normalize rssi_hist keys in fleet_ingest and lowercase atlas lookups 
+- #1292 Guard frontend localStorage calls with ES5 helpers 
+- #1291 Merge remote-tracking branch 'origin/main' into stitch/amap-lamp-label-collision-avoidance
+- #1290 Wrap Presence contact labels and add ledger tooltips and drawer access 
+- #1289 Seed initial lamp state and enforce reduced-motion guards 
+- #1288 Fix test_contact_drawer_state EYE harness extraction and recency fixture 
+- #1286 Add Chrome 56 ES5 ETag and HTTP 304 caching to loadField() 
+- #1285 Wire drawFx2 into renderFx with Time Machine clock support 
+- #1284 Fix map auth overlay reflow and button text scaling 
+- #1283 Fix portrait #field aspect ratio shrinkage on rotation 
+- #1282 Filter and redraw contact drawer chart during Time Machine replay 
+- #1281 Harden file readers in sensor probe verifier 
+- #1278 Preserve full LTE streak key on Spectrum Field click 
+- #1271 fix(ui): inherit integer line-height on mobile #sub to avoid fractional hudScopeC offset 
+- #1280 Rebalance edit tray flex budget and mobile sidebar height 
+- #1276 Wrap live tray lamp names and sync native title tooltips 
+- #1275 fix(wifi_phy_probe): validate SIGNAL_POLL dBm and link fields 
+- #1274 Add early exit and ascending probe to LTE cells scan 
+- #1272 Add Chrome 56-safe word wrapping to .kv .k keys 
+
+## 2026.12.30.1 (2026-12-30 09:40 MST)
+- #1288 Fix test_contact_drawer_state EYE harness extraction and recency fixture 
+- #1286 Add Chrome 56 ES5 ETag and HTTP 304 caching to loadField() 
+- #1285 Wire drawFx2 into renderFx with Time Machine clock support 
+- #1284 Fix map auth overlay reflow and button text scaling 
+- #1283 Fix portrait #field aspect ratio shrinkage on rotation 
+- #1282 Filter and redraw contact drawer chart during Time Machine replay 
+- #1281 Harden file readers in sensor probe verifier 
+- #1278 Preserve full LTE streak key on Spectrum Field click 
+- #1271 fix(ui): inherit integer line-height on mobile #sub to avoid fractional hudScopeC offset 
+- #1280 Rebalance edit tray flex budget and mobile sidebar height 
+- #1276 Wrap live tray lamp names and sync native title tooltips 
+- #1275 fix(wifi_phy_probe): validate SIGNAL_POLL dBm and link fields 
+- #1274 Add early exit and ascending probe to LTE cells scan 
+- #1272 Add Chrome 56-safe word wrapping to .kv .k keys 
+
+## 2026.12.30.1 (2026-12-30 08:22 MST)
+- #1280 Rebalance edit tray flex budget and mobile sidebar height 
+- #1276 Wrap live tray lamp names and sync native title tooltips 
+- #1275 fix(wifi_phy_probe): validate SIGNAL_POLL dBm and link fields 
+- #1274 Add early exit and ascending probe to LTE cells scan 
+- #1272 Add Chrome 56-safe word wrapping to .kv .k keys 
+
+## 2026.12.30.1 (2026-12-30 07:45 MST)
+- (no PR merges in this window)
+
+## 2026.12.30.1 (2026-12-30 06:32 MST)
+- (no PR merges in this window)
+
+## 2026.12.30.1 (2026-12-30 05:46 MST)
+- (no PR merges in this window)
+
+## 2026.12.30.1 (2026-12-30 05:05 MST)
+- (no PR merges in this window)
+
+## 2026.12.30.1 (2026-12-30 03:46 MST)
+- (no PR merges in this window)
+
+## 2026.12.30.1 (2026-12-30 03:00 MST)
+- (no PR merges in this window)
+
+## 2026.12.30.1 (2026-12-30 02:22 MST)
+- (no PR merges in this window)
+
+## 2026.12.30.1 (2026-12-30 01:36 MST)
+- (no PR merges in this window)
+
+## 2026.12.30.1 (2026-12-30 00:54 MST)
+- #1266 Harden SQLite pruner parameter validation and symlink guards 
+- #1263 Harden wifi_motion_lab_ctl.sh module trust checks and directory normalization 
+- #1253 Prefer exact interface match before wlan* fallback in read_proc_wireless 
+- #1261 Harden chronometer telemetry readers with bounded non-following I/O 
+- #1259 Validate RF room map CLI and runtime numeric parameters 
+- #1258 rfmap: evict weak BSSIDs deterministically and raise tracked cap to 256 
+- #1256 Harden prima_con_mode.py with regular-file and O_NONBLOCK checks 
+- #1255 Delegate optical probe I/O to runtime helpers and harden storage check 
+- #1254 fix(rfmap): track pending PID spawns and exits across soak samples 
+- #1250 Preserve EARFCN and scan 24h LTE cells in /api/contact 
+- #1247 Reject symlinks and bound capture reads in RTL-SDR Gate 2 
+- #1246 Order field_bundle Wi-Fi metadata by latest timestamp 
+- #1245 Aggregate earliest first-seen across fleet Wi-Fi queries and contact lookup 
+- #1244 vault_sentinel: deduplicate segments by device/inode and harden non-regular file handling 
+- #1243 Harden sensor_probe verify.py with deck.lab.validation helpers 
+- #1242 Fix inspect_dev_bus_usb permission accounting to fail closed 
+- #1241 Harden Vault Sentinel Gate 1 and Gate 3 validation 
+- #1240 Validate finite floats in optical probe witness, correlator, and metrics 
+- #1230 Merge remote-tracking branch 'origin/main' into stitch/validate-finite-poll-hz-and-timesta
+- #1222 Merge remote-tracking branch 'origin/main' into stitch/guard-early-return-jsonl-writes-jm0
+- #1239 Use flex truncation in HUD Contacts identity cell 
+- #1238 Anchor lamp sheet to viewport on tablet and short-height screens 
+- #1237 Scale AMap edit sidebar with rem width and wrap lamp labels 
+- #1236 Harden runtime lock and reader helpers with non-blocking fd checks 
+- #1235 Enforce upstream status gating in read_sensor_orientation_adapter 
+- #1234 Remove mobile max-height cap on contacts card (#conWrap) 
+- #1233 rfmap: unify calibration floorplan resolution across Gate 2 and scorer 
+- #1232 Deduplicate ambient BSSIDs in unassociated scan updates 
+- #1231 Adopt try_append and event_log health in Wi-Fi daemons 
+- #1227 Merge branch 'main' into stitch/fix-wifi-probe-runtime-root-paths-jm0-9e6c05b2-4770-4c16-a
+- #1202 Merge branch 'main' into stitch/harden-camera2-helper-luma-json-ipc-jm1-28922ff5-8f28-463d
+- #1229 Centralize strict numeric and boolean gate validators in deck/lab/gates.py 
+- #1228 Validate ultrasonic modem DSP parameters and harden sweep report reads 
+- #1226 fix(rtl_sdr): fail closed on missing or unreadable /dev/bus/usb 
+- #1225 Fix radiotap namespace word index tracking across extended present words 
+- #1224 Add shared numeric validation module for sensor_probe 
+- #1223 Add non-fatal RotatingJsonlWriter.try_append for RFMap daemons 
+- #1221 rfmap: fail closed on untagged room profiles when expected geometry is provided 
+- #1219 Harden vault sentinel and chronometer file I/O helpers 
+- #1218 vault_sentinel: reject duplicate segment filenames and path aliases 
+- #1217 fix(wifi_phy_probe): validate HT secondary offset and merge wider VHT widths 
+- #1212 Allow atomic report temp os.open in modem_ctrl_probe Stage 1 test 
+- #1210 Merge remote-tracking branch 'origin/main' into stitch/fix-overflow-unpin-wrap-waterfall-f
+
+## 2026.12.29.2 (2026-12-29 23:31 MST)
+- #1266 Harden SQLite pruner parameter validation and symlink guards 
+- #1263 Harden wifi_motion_lab_ctl.sh module trust checks and directory normalization 
+- #1253 Prefer exact interface match before wlan* fallback in read_proc_wireless 
+- #1261 Harden chronometer telemetry readers with bounded non-following I/O 
+- #1259 Validate RF room map CLI and runtime numeric parameters 
+- #1258 rfmap: evict weak BSSIDs deterministically and raise tracked cap to 256 
+- #1256 Harden prima_con_mode.py with regular-file and O_NONBLOCK checks 
+- #1255 Delegate optical probe I/O to runtime helpers and harden storage check 
+- #1254 fix(rfmap): track pending PID spawns and exits across soak samples 
+- #1250 Preserve EARFCN and scan 24h LTE cells in /api/contact 
+- #1247 Reject symlinks and bound capture reads in RTL-SDR Gate 2 
+- #1246 Order field_bundle Wi-Fi metadata by latest timestamp 
+- #1245 Aggregate earliest first-seen across fleet Wi-Fi queries and contact lookup 
+- #1244 vault_sentinel: deduplicate segments by device/inode and harden non-regular file handling 
+- #1243 Harden sensor_probe verify.py with deck.lab.validation helpers 
+- #1242 Fix inspect_dev_bus_usb permission accounting to fail closed 
+- #1241 Harden Vault Sentinel Gate 1 and Gate 3 validation 
+- #1240 Validate finite floats in optical probe witness, correlator, and metrics 
+- #1230 Merge remote-tracking branch 'origin/main' into stitch/validate-finite-poll-hz-and-timesta
+- #1222 Merge remote-tracking branch 'origin/main' into stitch/guard-early-return-jsonl-writes-jm0
+- #1239 Use flex truncation in HUD Contacts identity cell 
+- #1238 Anchor lamp sheet to viewport on tablet and short-height screens 
+- #1237 Scale AMap edit sidebar with rem width and wrap lamp labels 
+- #1236 Harden runtime lock and reader helpers with non-blocking fd checks 
+- #1235 Enforce upstream status gating in read_sensor_orientation_adapter 
+- #1234 Remove mobile max-height cap on contacts card (#conWrap) 
+- #1233 rfmap: unify calibration floorplan resolution across Gate 2 and scorer 
+- #1232 Deduplicate ambient BSSIDs in unassociated scan updates 
+- #1231 Adopt try_append and event_log health in Wi-Fi daemons 
+- #1227 Merge branch 'main' into stitch/fix-wifi-probe-runtime-root-paths-jm0-9e6c05b2-4770-4c16-a
+- #1202 Merge branch 'main' into stitch/harden-camera2-helper-luma-json-ipc-jm1-28922ff5-8f28-463d
+- #1229 Centralize strict numeric and boolean gate validators in deck/lab/gates.py 
+- #1228 Validate ultrasonic modem DSP parameters and harden sweep report reads 
+- #1226 fix(rtl_sdr): fail closed on missing or unreadable /dev/bus/usb 
+- #1225 Fix radiotap namespace word index tracking across extended present words 
+- #1224 Add shared numeric validation module for sensor_probe 
+- #1223 Add non-fatal RotatingJsonlWriter.try_append for RFMap daemons 
+- #1221 rfmap: fail closed on untagged room profiles when expected geometry is provided 
+- #1219 Harden vault sentinel and chronometer file I/O helpers 
+- #1218 vault_sentinel: reject duplicate segment filenames and path aliases 
+- #1217 fix(wifi_phy_probe): validate HT secondary offset and merge wider VHT widths 
+- #1212 Allow atomic report temp os.open in modem_ctrl_probe Stage 1 test 
+- #1210 Merge remote-tracking branch 'origin/main' into stitch/fix-overflow-unpin-wrap-waterfall-f
+
+## 2026.12.29.2 (2026-12-29 22:50 MST)
+- #1266 Harden SQLite pruner parameter validation and symlink guards 
+- #1263 Harden wifi_motion_lab_ctl.sh module trust checks and directory normalization 
+- #1253 Prefer exact interface match before wlan* fallback in read_proc_wireless 
+- #1261 Harden chronometer telemetry readers with bounded non-following I/O 
+- #1259 Validate RF room map CLI and runtime numeric parameters 
+- #1258 rfmap: evict weak BSSIDs deterministically and raise tracked cap to 256 
+- #1256 Harden prima_con_mode.py with regular-file and O_NONBLOCK checks 
+- #1255 Delegate optical probe I/O to runtime helpers and harden storage check 
+- #1254 fix(rfmap): track pending PID spawns and exits across soak samples 
+- #1250 Preserve EARFCN and scan 24h LTE cells in /api/contact 
+- #1247 Reject symlinks and bound capture reads in RTL-SDR Gate 2 
+- #1246 Order field_bundle Wi-Fi metadata by latest timestamp 
+- #1245 Aggregate earliest first-seen across fleet Wi-Fi queries and contact lookup 
+- #1244 vault_sentinel: deduplicate segments by device/inode and harden non-regular file handling 
+- #1243 Harden sensor_probe verify.py with deck.lab.validation helpers 
+- #1242 Fix inspect_dev_bus_usb permission accounting to fail closed 
+- #1241 Harden Vault Sentinel Gate 1 and Gate 3 validation 
+- #1240 Validate finite floats in optical probe witness, correlator, and metrics 
+- #1230 Merge remote-tracking branch 'origin/main' into stitch/validate-finite-poll-hz-and-timesta
+- #1222 Merge remote-tracking branch 'origin/main' into stitch/guard-early-return-jsonl-writes-jm0
+- #1239 Use flex truncation in HUD Contacts identity cell 
+- #1238 Anchor lamp sheet to viewport on tablet and short-height screens 
+- #1237 Scale AMap edit sidebar with rem width and wrap lamp labels 
+- #1236 Harden runtime lock and reader helpers with non-blocking fd checks 
+- #1235 Enforce upstream status gating in read_sensor_orientation_adapter 
+- #1234 Remove mobile max-height cap on contacts card (#conWrap) 
+- #1233 rfmap: unify calibration floorplan resolution across Gate 2 and scorer 
+- #1232 Deduplicate ambient BSSIDs in unassociated scan updates 
+- #1231 Adopt try_append and event_log health in Wi-Fi daemons 
+- #1227 Merge branch 'main' into stitch/fix-wifi-probe-runtime-root-paths-jm0-9e6c05b2-4770-4c16-a
+- #1202 Merge branch 'main' into stitch/harden-camera2-helper-luma-json-ipc-jm1-28922ff5-8f28-463d
+- #1229 Centralize strict numeric and boolean gate validators in deck/lab/gates.py 
+- #1228 Validate ultrasonic modem DSP parameters and harden sweep report reads 
+- #1226 fix(rtl_sdr): fail closed on missing or unreadable /dev/bus/usb 
+- #1225 Fix radiotap namespace word index tracking across extended present words 
+- #1224 Add shared numeric validation module for sensor_probe 
+- #1223 Add non-fatal RotatingJsonlWriter.try_append for RFMap daemons 
+- #1221 rfmap: fail closed on untagged room profiles when expected geometry is provided 
+- #1219 Harden vault sentinel and chronometer file I/O helpers 
+- #1218 vault_sentinel: reject duplicate segment filenames and path aliases 
+- #1217 fix(wifi_phy_probe): validate HT secondary offset and merge wider VHT widths 
+- #1212 Allow atomic report temp os.open in modem_ctrl_probe Stage 1 test 
+- #1210 Merge remote-tracking branch 'origin/main' into stitch/fix-overflow-unpin-wrap-waterfall-f
+
+## 2026.12.29.2 (2026-12-29 22:11 MST)
+- #1266 Harden SQLite pruner parameter validation and symlink guards 
+- #1263 Harden wifi_motion_lab_ctl.sh module trust checks and directory normalization 
+- #1253 Prefer exact interface match before wlan* fallback in read_proc_wireless 
+- #1261 Harden chronometer telemetry readers with bounded non-following I/O 
+- #1259 Validate RF room map CLI and runtime numeric parameters 
+- #1258 rfmap: evict weak BSSIDs deterministically and raise tracked cap to 256 
+- #1256 Harden prima_con_mode.py with regular-file and O_NONBLOCK checks 
+- #1255 Delegate optical probe I/O to runtime helpers and harden storage check 
+- #1254 fix(rfmap): track pending PID spawns and exits across soak samples 
+- #1250 Preserve EARFCN and scan 24h LTE cells in /api/contact 
+- #1247 Reject symlinks and bound capture reads in RTL-SDR Gate 2 
+- #1246 Order field_bundle Wi-Fi metadata by latest timestamp 
+- #1245 Aggregate earliest first-seen across fleet Wi-Fi queries and contact lookup 
+- #1244 vault_sentinel: deduplicate segments by device/inode and harden non-regular file handling 
+- #1243 Harden sensor_probe verify.py with deck.lab.validation helpers 
+- #1242 Fix inspect_dev_bus_usb permission accounting to fail closed 
+- #1241 Harden Vault Sentinel Gate 1 and Gate 3 validation 
+- #1240 Validate finite floats in optical probe witness, correlator, and metrics 
+- #1230 Merge remote-tracking branch 'origin/main' into stitch/validate-finite-poll-hz-and-timesta
+- #1222 Merge remote-tracking branch 'origin/main' into stitch/guard-early-return-jsonl-writes-jm0
+- #1239 Use flex truncation in HUD Contacts identity cell 
+- #1238 Anchor lamp sheet to viewport on tablet and short-height screens 
+- #1237 Scale AMap edit sidebar with rem width and wrap lamp labels 
+- #1236 Harden runtime lock and reader helpers with non-blocking fd checks 
+- #1235 Enforce upstream status gating in read_sensor_orientation_adapter 
+- #1234 Remove mobile max-height cap on contacts card (#conWrap) 
+- #1233 rfmap: unify calibration floorplan resolution across Gate 2 and scorer 
+- #1232 Deduplicate ambient BSSIDs in unassociated scan updates 
+- #1231 Adopt try_append and event_log health in Wi-Fi daemons 
+- #1227 Merge branch 'main' into stitch/fix-wifi-probe-runtime-root-paths-jm0-9e6c05b2-4770-4c16-a
+- #1202 Merge branch 'main' into stitch/harden-camera2-helper-luma-json-ipc-jm1-28922ff5-8f28-463d
+- #1229 Centralize strict numeric and boolean gate validators in deck/lab/gates.py 
+- #1228 Validate ultrasonic modem DSP parameters and harden sweep report reads 
+- #1226 fix(rtl_sdr): fail closed on missing or unreadable /dev/bus/usb 
+- #1225 Fix radiotap namespace word index tracking across extended present words 
+- #1224 Add shared numeric validation module for sensor_probe 
+- #1223 Add non-fatal RotatingJsonlWriter.try_append for RFMap daemons 
+- #1221 rfmap: fail closed on untagged room profiles when expected geometry is provided 
+- #1219 Harden vault sentinel and chronometer file I/O helpers 
+- #1218 vault_sentinel: reject duplicate segment filenames and path aliases 
+- #1217 fix(wifi_phy_probe): validate HT secondary offset and merge wider VHT widths 
+- #1212 Allow atomic report temp os.open in modem_ctrl_probe Stage 1 test 
+- #1210 Merge remote-tracking branch 'origin/main' into stitch/fix-overflow-unpin-wrap-waterfall-f
+
+## 2026.12.29.2 (2026-12-29 12:35 MST)
+- #1230 Merge remote-tracking branch 'origin/main' into stitch/validate-finite-poll-hz-and-timesta
+- #1222 Merge remote-tracking branch 'origin/main' into stitch/guard-early-return-jsonl-writes-jm0
+- #1239 Use flex truncation in HUD Contacts identity cell 
+- #1238 Anchor lamp sheet to viewport on tablet and short-height screens 
+- #1237 Scale AMap edit sidebar with rem width and wrap lamp labels 
+- #1236 Harden runtime lock and reader helpers with non-blocking fd checks 
+- #1235 Enforce upstream status gating in read_sensor_orientation_adapter 
+- #1234 Remove mobile max-height cap on contacts card (#conWrap) 
+- #1233 rfmap: unify calibration floorplan resolution across Gate 2 and scorer 
+- #1232 Deduplicate ambient BSSIDs in unassociated scan updates 
+- #1231 Adopt try_append and event_log health in Wi-Fi daemons 
+- #1227 Merge branch 'main' into stitch/fix-wifi-probe-runtime-root-paths-jm0-9e6c05b2-4770-4c16-a
+- #1202 Merge branch 'main' into stitch/harden-camera2-helper-luma-json-ipc-jm1-28922ff5-8f28-463d
+- #1229 Centralize strict numeric and boolean gate validators in deck/lab/gates.py 
+- #1228 Validate ultrasonic modem DSP parameters and harden sweep report reads 
+- #1226 fix(rtl_sdr): fail closed on missing or unreadable /dev/bus/usb 
+- #1225 Fix radiotap namespace word index tracking across extended present words 
+- #1224 Add shared numeric validation module for sensor_probe 
+- #1223 Add non-fatal RotatingJsonlWriter.try_append for RFMap daemons 
+- #1221 rfmap: fail closed on untagged room profiles when expected geometry is provided 
+- #1219 Harden vault sentinel and chronometer file I/O helpers 
+- #1218 vault_sentinel: reject duplicate segment filenames and path aliases 
+- #1217 fix(wifi_phy_probe): validate HT secondary offset and merge wider VHT widths 
+- #1212 Allow atomic report temp os.open in modem_ctrl_probe Stage 1 test 
+- #1210 Merge remote-tracking branch 'origin/main' into stitch/fix-overflow-unpin-wrap-waterfall-f
+
 ## 2026.12.29.2 (2026-12-29 11:39 MST)
 - #1239 Use flex truncation in HUD Contacts identity cell 
 - #1238 Anchor lamp sheet to viewport on tablet and short-height screens 

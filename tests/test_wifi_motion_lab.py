@@ -256,6 +256,127 @@ class TestWifiMotionLabParsing(unittest.TestCase):
         self.assertIsNone(reading)
         self.assertEqual(err, "WIFI_DISCONNECTED")
 
+    def test_read_proc_wireless_prefers_exact_wlan0_over_preceding_wlan1(self):
+        td = tempfile.mkdtemp(prefix="mlab_proc_")
+        self.addCleanup(shutil.rmtree, td, True)
+        proc_file = os.path.join(td, "wireless")
+
+        # Disconnected wlan1 above live wlan0
+        with open(proc_file, "w", encoding="utf-8") as fh:
+            fh.write(
+                "Inter-| sta-|   Quality        |\n"
+                " wlan1: 0000    0.    0.  -256  0 0 0 0 0 0\n"
+                " wlan0: 0000   58.  -52.  -95.  0 0 0 0 0 0\n"
+            )
+        reading, err = wml.read_proc_wireless(proc_file, "wlan0")
+        self.assertIsNone(err)
+        self.assertEqual(reading["interface"], "wlan0")
+        self.assertEqual(reading["rssi_dbm"], -52.0)
+
+        # Live wlan1 above live wlan0
+        with open(proc_file, "w", encoding="utf-8") as fh:
+            fh.write(
+                "Inter-| sta-|   Quality        |\n"
+                " wlan1: 0000   32.  -78.  -95.  0 0 0 0 0 0\n"
+                " wlan0: 0000   58.  -52.  -95.  0 0 0 0 0 0\n"
+            )
+        reading, err = wml.read_proc_wireless(proc_file, "wlan0")
+        self.assertIsNone(err)
+        self.assertEqual(reading["interface"], "wlan0")
+        self.assertEqual(reading["rssi_dbm"], -52.0)
+
+        # Malformed wlan1 above live wlan0
+        with open(proc_file, "w", encoding="utf-8") as fh:
+            fh.write(
+                "Inter-| sta-|   Quality        |\n"
+                " wlan1: 0000\n"
+                " wlan0: 0000   58.  -52.  -95.  0 0 0 0 0 0\n"
+            )
+        reading, err = wml.read_proc_wireless(proc_file, "wlan0")
+        self.assertIsNone(err)
+        self.assertEqual(reading["interface"], "wlan0")
+        self.assertEqual(reading["rssi_dbm"], -52.0)
+
+    def test_read_proc_wireless_exact_disconnected_does_not_switch_radio(self):
+        td = tempfile.mkdtemp(prefix="mlab_proc_")
+        self.addCleanup(shutil.rmtree, td, True)
+        proc_file = os.path.join(td, "wireless")
+        with open(proc_file, "w", encoding="utf-8") as fh:
+            fh.write(
+                "Inter-| sta-|   Quality        |\n"
+                " wlan0: 0000    0.    0.  -256  0 0 0 0 0 0\n"
+                " wlan1: 0000   55.  -58.  -95.  0 0 0 0 0 0\n"
+            )
+        reading, err = wml.read_proc_wireless(proc_file, "wlan0")
+        self.assertIsNone(reading)
+        self.assertEqual(err, "WIFI_DISCONNECTED")
+
+    def test_read_proc_wireless_fallback_when_wlan0_absent(self):
+        td = tempfile.mkdtemp(prefix="mlab_proc_")
+        self.addCleanup(shutil.rmtree, td, True)
+        proc_file = os.path.join(td, "wireless")
+
+        # Fallback to live wlan1 when wlan0 is absent
+        with open(proc_file, "w", encoding="utf-8") as fh:
+            fh.write(
+                "Inter-| sta-|   Quality        |\n"
+                " wlan1: 0000   44.  -63.  -95.  0 0 0 0 0 0\n"
+            )
+        reading, err = wml.read_proc_wireless(proc_file, "wlan0")
+        self.assertIsNone(err)
+        self.assertEqual(reading["interface"], "wlan1")
+        self.assertEqual(reading["rssi_dbm"], -63.0)
+
+        # Fallback skips broken/disconnected wlan1 and returns live wlan2
+        with open(proc_file, "w", encoding="utf-8") as fh:
+            fh.write(
+                "Inter-| sta-|   Quality        |\n"
+                " wlan1: 0000    0.    0.  -256  0 0 0 0 0 0\n"
+                " wlan2: 0000   40.  -66.  -95.  0 0 0 0 0 0\n"
+            )
+        reading, err = wml.read_proc_wireless(proc_file, "wlan0")
+        self.assertIsNone(err)
+        self.assertEqual(reading["interface"], "wlan2")
+        self.assertEqual(reading["rssi_dbm"], -66.0)
+
+        # All fallback rows failing returns first error reason
+        with open(proc_file, "w", encoding="utf-8") as fh:
+            fh.write(
+                "Inter-| sta-|   Quality        |\n"
+                " wlan1: 0000\n"
+                " wlan2: 0000    0.    0.  -256  0 0 0 0 0 0\n"
+            )
+        reading, err = wml.read_proc_wireless(proc_file, "wlan0")
+        self.assertIsNone(reading)
+        self.assertEqual(err, "PROC_WIRELESS_MALFORMED")
+
+    def test_read_proc_wireless_explicit_non_wlan0_iface(self):
+        td = tempfile.mkdtemp(prefix="mlab_proc_")
+        self.addCleanup(shutil.rmtree, td, True)
+        proc_file = os.path.join(td, "wireless")
+
+        # Matches explicit wlan1 even when wlan0 is listed first
+        with open(proc_file, "w", encoding="utf-8") as fh:
+            fh.write(
+                "Inter-| sta-|   Quality        |\n"
+                " wlan0: 0000   58.  -52.  -95.  0 0 0 0 0 0\n"
+                " wlan1: 0000   41.  -67.  -95.  0 0 0 0 0 0\n"
+            )
+        reading, err = wml.read_proc_wireless(proc_file, "wlan1")
+        self.assertIsNone(err)
+        self.assertEqual(reading["interface"], "wlan1")
+        self.assertEqual(reading["rssi_dbm"], -67.0)
+
+        # Does not fall back to wlan0 when explicit wlan1 is absent
+        with open(proc_file, "w", encoding="utf-8") as fh:
+            fh.write(
+                "Inter-| sta-|   Quality        |\n"
+                " wlan0: 0000   58.  -52.  -95.  0 0 0 0 0 0\n"
+            )
+        reading, err = wml.read_proc_wireless(proc_file, "wlan1")
+        self.assertIsNone(reading)
+        self.assertEqual(err, "WIFI_DISCONNECTED")
+
     def test_parse_wpa_status_bssid_and_state(self):
         raw = (
             "bssid=AA:BB:CC:DD:EE:01\n"
@@ -3813,6 +3934,450 @@ class TestSocketFallbackRotationAndCli(unittest.TestCase):
                 self.assertEqual(len(fh.readlines()), 1)
             with open(victim_path, "r", encoding="utf-8") as fh:
                 self.assertEqual(fh.read(), "UNTOUCHED\n")
+
+    def test_summary_readers_refuse_fifo_without_blocking(self):
+        td = tempfile.mkdtemp(prefix="mlab_fifo_guard_")
+        self.addCleanup(shutil.rmtree, td, True)
+        state_fifo = os.path.join(td, "state.fifo")
+        events_fifo = os.path.join(td, "events.fifo")
+        os.mkfifo(state_fifo)
+        os.mkfifo(events_fifo)
+
+        t0 = time.monotonic()
+        state = wml.read_motion_state(state_fifo)
+        events = wml.read_motion_events(events_fifo, limit=10)
+        elapsed = time.monotonic() - t0
+
+        self.assertLess(elapsed, 0.5)
+        self.assertEqual(state["state"], "STANDBY")
+        self.assertEqual(state["link_status"], "STANDBY")
+        self.assertTrue(state["reason"].startswith("STATE_READ_ERROR:"))
+        self.assertEqual(events, [])
+
+    def test_summary_readers_reject_leaf_symlinks(self):
+        td = tempfile.mkdtemp(prefix="mlab_symlink_guard_")
+        self.addCleanup(shutil.rmtree, td, True)
+        secret_state = os.path.join(td, "secret_state.json")
+        secret_events = os.path.join(td, "secret_events.jsonl")
+        with open(secret_state, "w", encoding="utf-8") as fh:
+            json.dump({"state": "OCCUPIED", "link_status": "LIVE", "bssid": "aa:bb:cc:dd:ee:ff"}, fh)
+        with open(secret_events, "w", encoding="utf-8") as fh:
+            fh.write('{"event": "state_transition", "to": "OCCUPIED"}\n')
+
+        state_link = os.path.join(td, "state_link.json")
+        events_link = os.path.join(td, "events_link.jsonl")
+        broken_link = os.path.join(td, "broken_state_link.json")
+        os.symlink(secret_state, state_link)
+        os.symlink(secret_events, events_link)
+        os.symlink(os.path.join(td, "does_not_exist.json"), broken_link)
+
+        state = wml.read_motion_state(state_link)
+        self.assertEqual(state["state"], "STANDBY")
+        self.assertTrue(state["reason"].startswith("STATE_READ_ERROR:"))
+        self.assertIsNone(state["bssid"])
+
+        broken_state = wml.read_motion_state(broken_link)
+        self.assertEqual(broken_state["state"], "STANDBY")
+        self.assertTrue(broken_state["reason"].startswith("STATE_READ_ERROR:"))
+
+        events = wml.read_motion_events(events_link, limit=10)
+        self.assertEqual(events, [])
+
+    def test_summary_readers_reject_oversized_state_and_events(self):
+        td = tempfile.mkdtemp(prefix="mlab_oversized_guard_")
+        self.addCleanup(shutil.rmtree, td, True)
+
+        big_state = os.path.join(td, "big_state.json")
+        pad = "a" * (wml.DEFAULT_MAX_JSON_READ_BYTES + 64)
+        with open(big_state, "w", encoding="utf-8") as fh:
+            json.dump({"state": "OCCUPIED", "link_status": "LIVE", "pad": pad}, fh)
+        self.assertGreater(os.path.getsize(big_state), wml.DEFAULT_MAX_JSON_READ_BYTES)
+
+        state = wml.read_motion_state(big_state)
+        self.assertEqual(state["state"], "STANDBY")
+        self.assertEqual(state["link_status"], "STANDBY")
+        self.assertTrue(state["reason"].startswith("STATE_READ_ERROR:"))
+
+        big_events = os.path.join(td, "big_events.jsonl")
+        with open(big_events, "wb") as fh:
+            fh.write(b'{"event": "state_transition", "to": "OCCUPIED"}\n')
+            fh.truncate(wml.DEFAULT_MAX_JSONL_READ_BYTES + 1)
+        self.assertGreater(os.path.getsize(big_events), wml.DEFAULT_MAX_JSONL_READ_BYTES)
+
+        events = wml.read_motion_events(big_events, limit=10)
+        self.assertEqual(events, [])
+
+    def test_read_motion_events_and_summary_json_enforce_strict_rfc8259_json(self):
+        import contextlib
+        import io
+
+        td = tempfile.mkdtemp(prefix="mlab_strict_json_")
+        self.addCleanup(shutil.rmtree, td, True)
+        state_path = os.path.join(td, "state.json")
+        events_path = os.path.join(td, "events.jsonl")
+
+        with open(state_path, "w", encoding="utf-8") as fh:
+            json.dump(
+                {
+                    "state": "OCCUPIED",
+                    "link_status": "LIVE",
+                    "reason": "RSSI_VARIANCE",
+                    "source": "wpa_supplicant",
+                    "ts_epoch": time.time(),
+                },
+                fh,
+            )
+
+        raw_lines = (
+            b'{"event": "state_transition", "to": "OCCUPIED", "z_score": NaN}\r\n'
+            b'{"event": "state_transition", "to": "STILL", "z_score": Infinity}\r'
+            b'{"event": "state_transition", "to": "STANDBY", "z_score": -Infinity}\n'
+            b'{"event": "state_transition", "to": "OCCUPIED", "z_score": 3.1, "note": "bad-\xff-utf8"}\r\n'
+            b'{"event": "sample", "z_score": 1.2}\n'
+        )
+        with open(events_path, "wb") as fh:
+            fh.write(raw_lines)
+
+        events = wml.read_motion_events(events_path, limit=10, transitions_only=True)
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["z_score"], 3.1)
+        self.assertIn("\ufffd", events[0]["note"])
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = wml.main(
+                [
+                    "--summary",
+                    "--json",
+                    "--state-file",
+                    state_path,
+                    "--events-file",
+                    events_path,
+                ]
+            )
+        self.assertEqual(rc, 0)
+        parsed = json.loads(out.getvalue(), parse_constant=wml._reject_json_constant)
+        self.assertEqual(parsed["state"], "OCCUPIED")
+        self.assertEqual(len(parsed["recent_transitions"]), 1)
+        self.assertEqual(parsed["recent_transitions"][0]["z_score"], 3.1)
+
+        with mock.patch.object(
+            wml,
+            "build_summary",
+            return_value={"state": "OCCUPIED", "z_score": float("nan")},
+        ):
+            with self.assertRaises(ValueError):
+                wml.main(
+                    [
+                        "--summary",
+                        "--json",
+                        "--state-file",
+                        state_path,
+                        "--events-file",
+                        events_path,
+                    ]
+                )
+
+
+class TestWifiMotionLabNumericValidation(unittest.TestCase):
+    """Regression tests for DetectorConfig, RssiSampler, Daemon, and CLI numeric validation."""
+
+    def test_detector_config_rejects_invalid_numeric_params_and_accepts_boundaries(self):
+        import math
+
+        bad_positive_floats = (
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            True,
+            False,
+            0,
+            0.0,
+            -0.5,
+            -1,
+        )
+        for field_name in (
+            "window_s",
+            "short_window_s",
+            "variance_threshold",
+            "z_threshold",
+            "min_std_dbm",
+            "ambient_short_window_s",
+        ):
+            for bad_val in bad_positive_floats:
+                with self.subTest(field=field_name, value=bad_val):
+                    with self.assertRaises(ValueError):
+                        wml.DetectorConfig(**{field_name: bad_val})
+
+        bad_unit_floats = bad_positive_floats + (1.0001, 2.0)
+        for field_name in ("ewma_alpha", "hysteresis_ratio"):
+            for bad_val in bad_unit_floats:
+                with self.subTest(field=field_name, value=bad_val):
+                    with self.assertRaises(ValueError):
+                        wml.DetectorConfig(**{field_name: bad_val})
+
+        bad_pos_ints = (0, -1, True, False, 1.5, float("nan"), float("inf"))
+        for field_name in ("warmup_samples", "ambient_top_k", "ambient_warmup_samples"):
+            for bad_val in bad_pos_ints:
+                with self.subTest(field=field_name, value=bad_val):
+                    with self.assertRaises(ValueError):
+                        wml.DetectorConfig(**{field_name: bad_val})
+
+        # Valid boundary values must be accepted and produce finite detector outputs.
+        cfg = wml.DetectorConfig(
+            window_s=0.5,
+            short_window_s=0.5,
+            ewma_alpha=1.0,
+            warmup_samples=1,
+            variance_threshold=0.01,
+            z_threshold=0.01,
+            min_std_dbm=0.01,
+            hysteresis_ratio=1.0,
+            ambient_top_k=1,
+            ambient_warmup_samples=1,
+            ambient_short_window_s=0.5,
+        )
+        self.assertEqual(cfg.ewma_alpha, 1.0)
+        self.assertEqual(cfg.hysteresis_ratio, 1.0)
+        self.assertEqual(cfg.warmup_samples, 1)
+        self.assertEqual(cfg.ambient_top_k, 1)
+        self.assertEqual(cfg.ambient_warmup_samples, 1)
+
+        detector = wml.MotionDetector(cfg)
+        res = detector.update(
+            1.0,
+            {
+                "source": "signal_poll",
+                "sensing_mode": "associated",
+                "bssid": "aa:bb:cc:dd:ee:01",
+                "rssi_dbm": -55.0,
+            },
+        )
+        self.assertEqual(res["link_status"], "LIVE")
+        self.assertTrue(math.isfinite(res["ewma_dbm"]))
+
+    def test_rssi_sampler_rejects_invalid_scan_interval_s(self):
+        td = tempfile.mkdtemp(prefix="mlab_sampler_val_")
+        self.addCleanup(shutil.rmtree, td, True)
+        client = wml.WpaSignalClient(sock_path=os.path.join(td, "missing.sock"), timeout_s=0.1, client_dir=td)
+        self.addCleanup(client.close)
+
+        for bad_val in (float("nan"), float("inf"), float("-inf"), True, False, 0, 0.0, -5.0):
+            with self.subTest(scan_interval_s=bad_val):
+                with self.assertRaises(ValueError):
+                    wml.RssiSampler(
+                        wpa_client=client,
+                        proc_wireless_path=os.path.join(td, "no_proc"),
+                        scan_interval_s=bad_val,
+                    )
+
+        sampler = wml.RssiSampler(
+            wpa_client=client,
+            proc_wireless_path=os.path.join(td, "no_proc"),
+            scan_interval_s=0.25,
+        )
+        self.assertEqual(sampler.scan_interval_s, 0.25)
+
+    def test_daemon_init_and_run_validate_numeric_params_and_boundaries(self):
+        td = tempfile.mkdtemp(prefix="mlab_daemon_val_")
+        self.addCleanup(shutil.rmtree, td, True)
+        state_file = os.path.join(td, "state.json")
+        events_file = os.path.join(td, "events.jsonl")
+
+        class _StubSampler:
+            def __init__(self):
+                self.closed = False
+                self.calls = 0
+
+            def sample(self):
+                self.calls += 1
+                return None, "WIFI_DISCONNECTED"
+
+            def close(self):
+                self.closed = True
+
+        detector = wml.MotionDetector()
+        writer = wml.RotatingJsonlWriter(events_file, max_total_bytes=4096, backup_count=0)
+
+        for field_name in ("state_heartbeat_s", "recent_obs_min_interval_s"):
+            for bad_val in (float("nan"), float("inf"), float("-inf"), True, False, -0.01, -1):
+                with self.subTest(field=field_name, value=bad_val):
+                    with self.assertRaises(ValueError):
+                        wml.WifiMotionLabDaemon(
+                            sampler=_StubSampler(),
+                            detector=detector,
+                            state_path=state_file,
+                            events_writer=writer,
+                            **{field_name: bad_val},
+                        )
+
+        for bad_len in (0, -1, True, False, 1.5, float("nan"), float("inf")):
+            with self.subTest(recent_obs_max_len=bad_len):
+                with self.assertRaises(ValueError):
+                    wml.WifiMotionLabDaemon(
+                        sampler=_StubSampler(),
+                        detector=detector,
+                        state_path=state_file,
+                        events_writer=writer,
+                        recent_obs_max_len=bad_len,
+                    )
+
+        # Boundary values: 0.0 for heartbeat/interval, 1 for recent_obs_max_len
+        sampler = _StubSampler()
+        daemon = wml.WifiMotionLabDaemon(
+            sampler=sampler,
+            detector=detector,
+            state_path=state_file,
+            events_writer=writer,
+            state_heartbeat_s=0.0,
+            recent_obs_min_interval_s=0.0,
+            recent_obs_max_len=1,
+            sleep_fn=lambda _s: None,
+        )
+        self.assertEqual(daemon.state_heartbeat_s, 0.0)
+        self.assertEqual(daemon.recent_obs_min_interval_s, 0.0)
+        self.assertEqual(daemon.recent_obs_max_len, 1)
+
+        # Invalid duration_s and max_samples in run() fail fast before closing sampler
+        for bad_dur in (float("nan"), float("inf"), float("-inf"), True, False, -0.1):
+            with self.subTest(duration_s=bad_dur):
+                with self.assertRaises(ValueError):
+                    daemon.run(duration_s=bad_dur)
+                self.assertFalse(sampler.closed)
+                self.assertEqual(sampler.calls, 0)
+
+        for bad_max in (-1, True, False, 1.5, float("nan"), float("inf")):
+            with self.subTest(max_samples=bad_max):
+                with self.assertRaises(ValueError):
+                    daemon.run(max_samples=bad_max)
+                self.assertFalse(sampler.closed)
+                self.assertEqual(sampler.calls, 0)
+
+        # Valid boundary inputs max_samples=0 and duration_s=0.0 exit cleanly with 0 samples
+        daemon.run(max_samples=0)
+        self.assertEqual(daemon.samples_total, 0)
+        self.assertTrue(sampler.closed)
+
+        sampler2 = _StubSampler()
+        daemon2 = wml.WifiMotionLabDaemon(
+            sampler=sampler2,
+            detector=detector,
+            state_path=state_file,
+            events_writer=writer,
+            sleep_fn=lambda _s: None,
+        )
+        daemon2.run(duration_s=0.0)
+        self.assertEqual(daemon2.samples_total, 0)
+        self.assertTrue(sampler2.closed)
+
+    def test_arg_parser_validates_all_numeric_flags_and_preserves_boundaries(self):
+        import contextlib
+        import io
+
+        parser = wml.build_arg_parser()
+
+        def _assert_rejected(flag: str, raw_val: str) -> None:
+            buf = io.StringIO()
+            with contextlib.redirect_stderr(buf):
+                with self.assertRaises(SystemExit) as cm:
+                    parser.parse_args([flag, raw_val])
+            self.assertEqual(cm.exception.code, 2, f"Expected exit 2 for {flag} {raw_val}")
+
+        for flag in (
+            "--poll-hz",
+            "--window-s",
+            "--short-window-s",
+            "--variance-threshold",
+            "--z-threshold",
+            "--scan-interval-s",
+        ):
+            for bad in ("nan", "inf", "-inf", "0", "0.0", "-1", "-0.5", "True", "False", "abc"):
+                with self.subTest(flag=flag, raw=bad):
+                    _assert_rejected(flag, bad)
+
+        for flag in ("--state-heartbeat-s", "--duration-s"):
+            for bad in ("nan", "inf", "-inf", "-0.1", "-1", "True", "False", "abc"):
+                with self.subTest(flag=flag, raw=bad):
+                    _assert_rejected(flag, bad)
+
+        for bad in ("nan", "inf", "-inf", "0", "0.0", "-0.1", "1.01", "2", "True", "False", "abc"):
+            with self.subTest(flag="--ewma-alpha", raw=bad):
+                _assert_rejected("--ewma-alpha", bad)
+
+        for bad in ("0", "-1", "1.5", "nan", "inf", "True", "False", "abc"):
+            with self.subTest(flag="--warmup-samples", raw=bad):
+                _assert_rejected("--warmup-samples", bad)
+
+        for bad in ("511", "0", "-1", "512.5", "nan", "inf", "True", "False"):
+            with self.subTest(flag="--max-events-bytes", raw=bad):
+                _assert_rejected("--max-events-bytes", bad)
+
+        for flag in ("--backup-count", "--max-samples", "--recent"):
+            for bad in ("-1", "1.5", "nan", "inf", "True", "False", "abc"):
+                with self.subTest(flag=flag, raw=bad):
+                    _assert_rejected(flag, bad)
+
+        # Valid boundary values across all numeric flags
+        args = parser.parse_args(
+            [
+                "--poll-hz", "0.5",
+                "--state-heartbeat-s", "0.0",
+                "--window-s", "1.0",
+                "--short-window-s", "0.5",
+                "--ewma-alpha", "1.0",
+                "--warmup-samples", "1",
+                "--variance-threshold", "0.1",
+                "--z-threshold", "0.5",
+                "--max-events-bytes", "512",
+                "--backup-count", "0",
+                "--scan-interval-s", "0.5",
+                "--duration-s", "0.0",
+                "--max-samples", "0",
+                "--recent", "0",
+            ]
+        )
+        self.assertEqual(args.poll_hz, 0.5)
+        self.assertEqual(args.state_heartbeat_s, 0.0)
+        self.assertEqual(args.window_s, 1.0)
+        self.assertEqual(args.short_window_s, 0.5)
+        self.assertEqual(args.ewma_alpha, 1.0)
+        self.assertEqual(args.warmup_samples, 1)
+        self.assertEqual(args.variance_threshold, 0.1)
+        self.assertEqual(args.z_threshold, 0.5)
+        self.assertEqual(args.max_events_bytes, 512)
+        self.assertEqual(args.backup_count, 0)
+        self.assertEqual(args.scan_interval_s, 0.5)
+        self.assertEqual(args.duration_s, 0.0)
+        self.assertEqual(args.max_samples, 0)
+        self.assertEqual(args.recent, 0)
+
+        # Invalid numeric CLI arg must fail before lock acquisition
+        td = tempfile.mkdtemp(prefix="mlab_cli_val_lock_")
+        self.addCleanup(shutil.rmtree, td, True)
+        lock_path = os.path.join(td, "daemon.lock")
+        buf = io.StringIO()
+        with contextlib.redirect_stderr(buf):
+            with self.assertRaises(SystemExit) as cm:
+                wml.main(["--ewma-alpha", "nan", "--lockfile", lock_path])
+        self.assertEqual(cm.exception.code, 2)
+        self.assertFalse(os.path.exists(lock_path))
+
+    def test_direct_script_execution_chroot_import_fallback(self):
+        import subprocess
+
+        env = os.environ.copy()
+        env.pop("PYTHONPATH", None)
+        script_path = os.path.join(REPO_ROOT, "deck", "lab", "wifi_motion_lab.py")
+        proc = subprocess.run(
+            [sys.executable, script_path, "--help"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=f"stderr:\n{proc.stderr}")
+        self.assertIn("--ewma-alpha", proc.stdout)
 
 
 if __name__ == "__main__":

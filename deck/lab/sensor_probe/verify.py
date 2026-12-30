@@ -20,6 +20,7 @@ import errno
 import json
 import math
 import os
+import stat
 import sys
 from typing import Any, Dict, List, Optional, Union
 
@@ -36,12 +37,42 @@ from deck.lab.sensor_probe import (
 from deck.lab.sensor_probe.io_utils import is_lock_held
 
 try:
-    from deck.lab.validation import parse_finite_float
+    from deck.lab.validation import (
+        argparse_non_negative_float,
+        argparse_positive_float,
+        parse_finite_float,
+        require_int,
+        require_non_negative_float,
+        require_positive_float,
+    )
 except ImportError:  # pragma: no cover - direct script execution inside chroot
     _lab_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     if _lab_dir not in sys.path:
         sys.path.append(_lab_dir)
-    from validation import parse_finite_float  # type: ignore
+    from validation import (  # type: ignore
+        argparse_non_negative_float,
+        argparse_positive_float,
+        parse_finite_float,
+        require_int,
+        require_non_negative_float,
+        require_positive_float,
+    )
+
+try:
+    from deck.lab.runtime import (
+        DEFAULT_MAX_JSON_READ_BYTES,
+        DEFAULT_MAX_JSONL_READ_BYTES,
+    )
+except ImportError:  # pragma: no cover - direct script execution inside chroot
+    _lab_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if _lab_dir not in sys.path:
+        sys.path.append(_lab_dir)
+    from runtime import (  # type: ignore
+        DEFAULT_MAX_JSON_READ_BYTES,
+        DEFAULT_MAX_JSONL_READ_BYTES,
+    )
+
+DEFAULT_MAX_ENABLE_NODE_READ_BYTES = 4096
 
 TARGET_GRAVITY_MPS2 = 9.81
 GRAVITY_TOLERANCE_MPS2 = 0.5
@@ -56,8 +87,80 @@ def angular_distance_deg(a: float, b: float) -> float:
     return diff
 
 
-def load_jsonl(path: Union[str, os.PathLike[str]]) -> List[Dict[str, Any]]:
+def _read_regular_file_bytes(
+    path: Union[str, os.PathLike[str]],
+    *,
+    max_bytes: int,
+) -> bytes:
+    """Read a regular file without following leaf symlinks or blocking on special files.
+
+    Raises ``OSError`` on symlinks, non-regular files, or I/O errors, and
+    ``ValueError`` when the file exceeds ``max_bytes`` (or ``max_bytes < 0``).
+    """
+    if max_bytes < 0:
+        raise ValueError(f"max_bytes must be non-negative, got {max_bytes}")
+
+    path_str = os.fspath(path)
+    pre_st = os.lstat(path_str)
+    if stat.S_ISLNK(pre_st.st_mode):
+        raise OSError(errno.ELOOP, f"Refusing to follow symlink: {path_str}", path_str)
+    if not stat.S_ISREG(pre_st.st_mode):
+        err_no = errno.EISDIR if stat.S_ISDIR(pre_st.st_mode) else errno.EINVAL
+        raise OSError(
+            err_no, f"Refusing to read non-regular file: {path_str}", path_str
+        )
+
+    flags = os.O_RDONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    if hasattr(os, "O_NONBLOCK"):
+        flags |= os.O_NONBLOCK
+
+    fd = os.open(path_str, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            err_no = errno.EISDIR if stat.S_ISDIR(st.st_mode) else errno.EINVAL
+            raise OSError(
+                err_no, f"Refusing to read non-regular file: {path_str}", path_str
+            )
+        if st.st_size > max_bytes:
+            raise ValueError(
+                f"File exceeds maximum allowed size of {max_bytes} bytes: "
+                f"{path_str} ({st.st_size} bytes)"
+            )
+        chunks: List[bytes] = []
+        total = 0
+        while True:
+            remaining = max_bytes - total
+            chunk = os.read(fd, min(65536, remaining + 1))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise ValueError(
+                    f"File exceeds maximum allowed size of {max_bytes} bytes: "
+                    f"{path_str}"
+                )
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def load_jsonl(
+    path: Union[str, os.PathLike[str]],
+    *,
+    max_bytes: Optional[int] = None,
+) -> List[Dict[str, Any]]:
     """Load dict records from rotated ``.N`` backups (oldest-first) and the active JSONL file."""
+    budget = DEFAULT_MAX_JSONL_READ_BYTES if max_bytes is None else max_bytes
+    if budget < 0:
+        raise ValueError(f"max_bytes must be non-negative, got {budget}")
+
     base_path = os.fspath(path)
     parent_dir = os.path.dirname(base_path)
     base_name = os.path.basename(base_path)
@@ -77,30 +180,54 @@ def load_jsonl(path: Union[str, os.PathLike[str]]) -> List[Dict[str, Any]]:
             if not (suffix.isascii() and suffix.isdigit()):
                 continue
             candidate = os.path.join(parent_dir, entry) if parent_dir else entry
-            if os.path.isfile(candidate):
+            try:
+                cand_st = os.lstat(candidate)
+            except OSError:
+                continue
+            if stat.S_ISREG(cand_st.st_mode):
                 backups.append((int(suffix), candidate))
 
     # Oldest rotated backup first (highest numeric suffix), active file last.
     ordered_paths = [p for _, p in sorted(backups, reverse=True)]
-    if os.path.isfile(base_path):
+    try:
+        base_st = os.lstat(base_path)
+    except FileNotFoundError:
+        base_st = None
+    if base_st is not None:
+        if stat.S_ISLNK(base_st.st_mode):
+            raise OSError(
+                errno.ELOOP, f"Refusing to follow symlink: {base_path}", base_path
+            )
+        if not stat.S_ISREG(base_st.st_mode):
+            err_no = errno.EISDIR if stat.S_ISDIR(base_st.st_mode) else errno.EINVAL
+            raise OSError(
+                err_no, f"Refusing to read non-regular file: {base_path}", base_path
+            )
         ordered_paths.append(base_path)
 
     if not ordered_paths:
         raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), base_path)
 
+    remaining_budget = budget
     records: List[Dict[str, Any]] = []
     for seg_path in ordered_paths:
-        with open(seg_path, "r", encoding="utf-8", errors="replace") as handle:
-            for line in handle:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    rec = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if isinstance(rec, dict):
-                    records.append(rec)
+        raw = _read_regular_file_bytes(seg_path, max_bytes=remaining_budget)
+        remaining_budget -= len(raw)
+        decoded = (
+            raw.decode("utf-8", errors="replace")
+            .replace("\r\n", "\n")
+            .replace("\r", "\n")
+        )
+        for line in decoded.split("\n"):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(rec, dict):
+                records.append(rec)
     return records
 
 
@@ -113,8 +240,13 @@ def verify_gravity(
     min_samples: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Verify consecutive stationary gravity readings stay within 9.81 +/- 0.5 m/s^2."""
+    min_duration_s = require_non_negative_float(min_duration_s, "min_duration_s")
+    target_g = require_positive_float(target_g, "target_g")
+    tolerance = require_non_negative_float(tolerance, "tolerance")
+    max_gap_s = require_non_negative_float(max_gap_s, "max_gap_s")
+
     if min_samples is not None:
-        required_min_samples = max(1, int(min_samples))
+        required_min_samples = require_int(min_samples, "min_samples", min_value=1)
     elif min_duration_s > 0:
         if math.isfinite(max_gap_s) and max_gap_s > 0:
             required_min_samples = max(2, math.ceil(min_duration_s / max_gap_s) + 1)
@@ -149,14 +281,13 @@ def verify_gravity(
                 g = None
         elif raw_g is None and isinstance(rec.get("accel"), dict):
             a = rec["accel"]
-            try:
-                ax = float(a["x"])
-                ay = float(a["y"])
-                az = float(a["z"])
-                if math.isfinite(ax) and math.isfinite(ay) and math.isfinite(az):
-                    g = math.sqrt(ax ** 2 + ay ** 2 + az ** 2)
-            except (KeyError, TypeError, ValueError):
-                g = None
+            ax = parse_finite_float(a.get("x"), allow_str=True)
+            ay = parse_finite_float(a.get("y"), allow_str=True)
+            az = parse_finite_float(a.get("z"), allow_str=True)
+            if ax is not None and ay is not None and az is not None:
+                cand = math.hypot(ax, ay, az)
+                if math.isfinite(cand):
+                    g = cand
 
         if g is not None:
             gravity_sample_count += 1
@@ -257,6 +388,10 @@ def verify_heading_sweep(
     max_step_deg: float = 45.0,
 ) -> Dict[str, Any]:
     """Verify 360-degree heading sweep covers all cardinal bearings smoothly."""
+    cardinal_tolerance_deg = require_non_negative_float(
+        cardinal_tolerance_deg, "cardinal_tolerance_deg"
+    )
+    max_step_deg = require_positive_float(max_step_deg, "max_step_deg")
     headings: List[float] = []
     invalid_sample_count = 0
     for rec in ticks:
@@ -345,6 +480,7 @@ def verify_barometer(
     min_delta_hpa: float = 0.05,
 ) -> Dict[str, Any]:
     """Verify barometer either logs a real elevation delta or reports STANDBY cleanly."""
+    min_delta_hpa = require_positive_float(min_delta_hpa, "min_delta_hpa")
     pressures: List[float] = []
     baro_statuses: set[str] = set()
     standby_pressure_violations = 0
@@ -365,7 +501,7 @@ def verify_barometer(
             if isinstance(baro_status, str) and baro_status.startswith("STANDBY"):
                 standby_pressure_violations += 1
             parsed = parse_finite_float(raw_pressure, allow_str=True)
-            if parsed is None:
+            if parsed is None or parsed <= 0.0:
                 invalid_sample_count += 1
             else:
                 pressures.append(parsed)
@@ -457,9 +593,11 @@ def verify_barometer(
 def _read_enable_node(enable_path: str) -> Optional[str]:
     """Read a sysfs enable node value, returning None if unreadable."""
     try:
-        with open(enable_path, "r", encoding="ascii") as handle:
-            return handle.read().strip()
-    except OSError:
+        raw = _read_regular_file_bytes(
+            enable_path, max_bytes=DEFAULT_MAX_ENABLE_NODE_READ_BYTES
+        )
+        return raw.decode("ascii").strip()
+    except (OSError, ValueError, UnicodeDecodeError):
         return None
 
 
@@ -503,12 +641,12 @@ def verify_shutdown_cleanup(
                 if ep in seen_paths:
                     continue
                 seen_paths.add(ep)
-            path_exists = bool(isinstance(ep, str) and ep and os.path.exists(ep))
+            path_exists = bool(isinstance(ep, str) and ep and os.path.lexists(ep))
             current_val = _read_enable_node(ep) if path_exists else None
             is_zero = (
                 current_val == "0"
                 if path_exists
-                else bool(item.get("disabled"))
+                else (item.get("disabled") is True)
             )
             if not is_zero:
                 all_disabled = False
@@ -537,7 +675,7 @@ def verify_shutdown_cleanup(
             if ep in seen_paths:
                 continue
             seen_paths.add(ep)
-            current_val = _read_enable_node(ep) if os.path.exists(ep) else None
+            current_val = _read_enable_node(ep) if os.path.lexists(ep) else None
             is_zero = current_val == "0"
             if not is_zero:
                 all_disabled = False
@@ -598,11 +736,13 @@ def verify_run(
     ticks = [r for r in records if r.get("type") == "fusion_tick"]
     state: Optional[Dict[str, Any]] = None
     state_error: Optional[str] = None
-    if state_file and os.path.exists(state_file):
+    if state_file and os.path.lexists(state_file):
         try:
-            with open(state_file, "r", encoding="utf-8") as handle:
-                loaded_state = json.load(handle)
-        except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+            raw_state = _read_regular_file_bytes(
+                state_file, max_bytes=DEFAULT_MAX_JSON_READ_BYTES
+            )
+            loaded_state = json.loads(raw_state.decode("utf-8"))
+        except (OSError, ValueError, json.JSONDecodeError, UnicodeDecodeError) as exc:
             state_error = f"{type(exc).__name__}: {exc}"
         else:
             if isinstance(loaded_state, dict):
@@ -646,6 +786,14 @@ def verify_run(
     }
 
 
+def _argparse_positive_int(raw: str) -> int:
+    """argparse ``type=`` converter accepting only integers >= 1."""
+    try:
+        return require_int(raw, "value", min_value=1)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Verify Ghost Deck lab 9-DOF + barometer fusion logs."
@@ -653,14 +801,26 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--jsonl-file", default=DEFAULT_JSONL_FILE)
     parser.add_argument("--state-file", default=DEFAULT_STATE_FILE)
     parser.add_argument("--lock-file", default=DEFAULT_LOCK_FILE)
-    parser.add_argument("--min-gravity-duration", type=float, default=30.0)
+    parser.add_argument(
+        "--min-gravity-duration",
+        type=argparse_non_negative_float,
+        default=30.0,
+    )
     parser.add_argument(
         "--max-gravity-gap",
-        type=float,
+        type=argparse_non_negative_float,
         default=DEFAULT_MAX_GRAVITY_GAP_S,
     )
-    parser.add_argument("--min-gravity-samples", type=int, default=None)
-    parser.add_argument("--min-baro-delta", type=float, default=0.05)
+    parser.add_argument(
+        "--min-gravity-samples",
+        type=_argparse_positive_int,
+        default=None,
+    )
+    parser.add_argument(
+        "--min-baro-delta",
+        type=argparse_positive_float,
+        default=0.05,
+    )
     parser.add_argument("--skip-shutdown-check", action="store_true")
     parser.add_argument("--json", action="store_true")
     return parser
@@ -679,7 +839,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         min_gravity_samples=args.min_gravity_samples,
     )
     if args.json:
-        print(json.dumps(report, indent=2, sort_keys=True))
+        print(json.dumps(report, indent=2, sort_keys=True, allow_nan=False))
     else:
         status = "PASS" if report["passed"] else "FAIL"
         print(f"=== Lab 9-DOF & Barometer Verification: {status} ===")

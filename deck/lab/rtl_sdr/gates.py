@@ -13,10 +13,12 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import re
+import stat
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, BinaryIO, Dict, Iterator, List, Optional, Sequence
 
 if __package__ in (None, ""):
     sys.path.insert(
@@ -41,8 +43,86 @@ from deck.lab.runtime import load_json_opt as _load_json_opt
 MIN_PROBE_DURATION_SEC = 60.0
 MIN_SOAK_DURATION_SEC = 20 * 60.0  # 1200 seconds
 
+# Capture file read ceilings to protect the 350 MB tablet RSS budget.
+# MAX_CAPTURE_FILE_BYTES aligns with RtlCaptureRunner.max_output_bytes (50 MiB).
+MAX_CAPTURE_FILE_BYTES = 50 * 1024 * 1024
+MAX_CAPTURE_LINE_BYTES = 64 * 1024
+
 _CAPTURE_FILE_RE = re.compile(r"^capture_.*\.jsonl(?:\.[0-9]+)?$")
 _ADSB_RAW_HEX_RE = re.compile(r"^(?:[0-9A-Fa-f]{14}|[0-9A-Fa-f]{28})$")
+
+
+def _is_regular_capture_file(path: Path) -> bool:
+    """Return True only if path is a regular file without following symlinks."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISREG(st.st_mode)
+
+
+def _open_regular_capture_file(path: Path) -> Optional[BinaryIO]:
+    """Open a regular capture file safely without following symlinks or blocking."""
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
+    try:
+        fd = os.open(os.fspath(path), flags)
+    except OSError:
+        return None
+
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            os.close(fd)
+            return None
+        return os.fdopen(fd, "rb")
+    except OSError:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        return None
+
+
+def _iter_bounded_capture_lines(
+    fh: BinaryIO,
+    *,
+    max_file_bytes: int = MAX_CAPTURE_FILE_BYTES,
+    max_line_bytes: int = MAX_CAPTURE_LINE_BYTES,
+) -> Iterator[str]:
+    """Stream UTF-8 lines from fh while enforcing per-file and per-line byte caps.
+
+    Oversized lines (or fragments without a newline that exceed max_line_bytes)
+    are discarded incrementally without buffering unbounded bytes in memory.
+    """
+    if max_file_bytes <= 0 or max_line_bytes <= 0:
+        return
+
+    bytes_read = 0
+    skipping_oversized_line = False
+    while bytes_read < max_file_bytes:
+        remaining_file = max_file_bytes - bytes_read
+        read_limit = min(max_line_bytes + 1, remaining_file)
+        chunk = fh.readline(read_limit)
+        if not chunk:
+            break
+        bytes_read += len(chunk)
+
+        has_newline = chunk.endswith(b"\n")
+        if skipping_oversized_line:
+            if has_newline:
+                skipping_oversized_line = False
+            continue
+
+        if len(chunk) > max_line_bytes:
+            if not has_newline:
+                skipping_oversized_line = True
+            continue
+
+        yield chunk.decode("utf-8", errors="replace")
 
 
 def _as_finite_number(value: Any) -> Optional[float]:
@@ -239,7 +319,7 @@ def evaluate_gate_2(out_dir: Path) -> Dict[str, Any]:
     capture_files = sorted(
         p
         for p in out_dir.glob("capture_*.jsonl*")
-        if p.is_file() and _CAPTURE_FILE_RE.fullmatch(p.name) is not None
+        if _CAPTURE_FILE_RE.fullmatch(p.name) is not None and _is_regular_capture_file(p)
     )
     if not capture_files:
         return {
@@ -254,33 +334,50 @@ def evaluate_gate_2(out_dir: Path) -> Dict[str, Any]:
     valid_adsb = 0
     checked_files: List[str] = []
     for cf in capture_files:
+        fh = _open_regular_capture_file(cf)
+        if fh is None:
+            continue
         checked_files.append(cf.name)
         try:
-            for raw_line in cf.read_text(encoding="utf-8", errors="replace").splitlines():
-                line = raw_line.strip()
-                if not line:
-                    continue
-                try:
-                    rec = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if not isinstance(rec, dict):
-                    continue
-                mode = rec.get("mode")
-                source = rec.get("source")
-                frame = rec.get("frame")
-                raw_hex = rec.get("raw_hex")
-                if mode == "ism433" and source == "rtl_433" and isinstance(frame, dict) and bool(frame):
-                    valid_ism += 1
-                elif (
-                    mode == "adsb1090"
-                    and source == "dump1090"
-                    and isinstance(raw_hex, str)
-                    and _ADSB_RAW_HEX_RE.fullmatch(raw_hex) is not None
+            with fh:
+                for raw_line in _iter_bounded_capture_lines(
+                    fh,
+                    max_file_bytes=MAX_CAPTURE_FILE_BYTES,
+                    max_line_bytes=MAX_CAPTURE_LINE_BYTES,
                 ):
-                    valid_adsb += 1
+                    line = raw_line.strip()
+                    if not line:
+                        continue
+                    try:
+                        rec = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(rec, dict):
+                        continue
+                    mode = rec.get("mode")
+                    source = rec.get("source")
+                    frame = rec.get("frame")
+                    raw_hex = rec.get("raw_hex")
+                    if mode == "ism433" and source == "rtl_433" and isinstance(frame, dict) and bool(frame):
+                        valid_ism += 1
+                    elif (
+                        mode == "adsb1090"
+                        and source == "dump1090"
+                        and isinstance(raw_hex, str)
+                        and _ADSB_RAW_HEX_RE.fullmatch(raw_hex) is not None
+                    ):
+                        valid_adsb += 1
         except OSError:
             continue
+
+    if not checked_files:
+        return {
+            "gate": 2,
+            "name": "real_signal_offline_decode",
+            "status": "PENDING",
+            "reason": f"no capture JSONL files found in {out_dir}",
+            "valid_frames": 0,
+        }
 
     total = valid_ism + valid_adsb
     if total > 0:

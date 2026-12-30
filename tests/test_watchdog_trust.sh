@@ -189,8 +189,18 @@ chmod 700 "$LAB_DIR"
 LAB_SCRIPT="$LAB_DIR/wifi_motion_lab.py"
 printf '#!/usr/bin/env python3\nprint("ok")\n' > "$LAB_SCRIPT"
 chmod 700 "$LAB_SCRIPT"
+for _lab_dep in \
+  "$LAB_DIR/runtime.py" \
+  "$LAB_DIR/validation.py" \
+  "$LAB_DIR/terminal_layout.py" \
+  "$LAB_DIR/wifi_sockets.py" \
+  "$GOOD_DIR/terminal_layout.py"
+do
+  printf 'TRUSTED = True\n' > "$_lab_dep"
+  chmod 600 "$_lab_dep"
+done
 
-assert_pass "0700 lab/wifi_motion_lab.py in 0700 lab and 0700 deck passes isolated check_wifi_motion_lab_target" \
+assert_pass "0700 lab/wifi_motion_lab.py with trusted modules in 0700 lab and 0700 deck passes isolated check_wifi_motion_lab_target" \
   check_wifi_motion_lab_target "$LAB_SCRIPT" "$CURRENT_UID"
 
 chmod 770 "$LAB_DIR"
@@ -203,12 +213,126 @@ assert_fail "world-writable lab/wifi_motion_lab.py is rejected" \
   check_wifi_motion_lab_target "$LAB_SCRIPT" "$CURRENT_UID"
 chmod 700 "$LAB_SCRIPT"
 
+chmod 666 "$LAB_DIR/runtime.py"
+assert_fail "world-writable lab/runtime.py is rejected by check_wifi_motion_lab_target" \
+  check_wifi_motion_lab_target "$LAB_SCRIPT" "$CURRENT_UID"
+assert_fail "launch_wifi_motion_lab refuses world-writable lab/runtime.py" \
+  sh -c 'DECK_LAB_CTL_LIB_ONLY=1; . "$1"; DECK="$2" DECK_LAB_RUNTIME_ROOT="$3" DECK_ENABLE_WIFI_MOTION_LAB=1 launch_wifi_motion_lab "$4" >/dev/null 2>&1' \
+  _ "$REPO_ROOT/deck/lab/wifi_motion_lab_ctl.sh" "$GOOD_DIR" "$TMPDIR_ROOT/lab_rt" "$CURRENT_UID"
+chmod 600 "$LAB_DIR/runtime.py"
+
+chmod 666 "$LAB_DIR/validation.py"
+assert_fail "world-writable lab/validation.py is rejected by check_wifi_motion_lab_target" \
+  check_wifi_motion_lab_target "$LAB_SCRIPT" "$CURRENT_UID"
+assert_fail "launch_wifi_motion_lab refuses world-writable lab/validation.py" \
+  sh -c 'DECK_LAB_CTL_LIB_ONLY=1; . "$1"; DECK="$2" DECK_LAB_RUNTIME_ROOT="$3" DECK_ENABLE_WIFI_MOTION_LAB=1 launch_wifi_motion_lab "$4" >/dev/null 2>&1' \
+  _ "$REPO_ROOT/deck/lab/wifi_motion_lab_ctl.sh" "$GOOD_DIR" "$TMPDIR_ROOT/lab_rt" "$CURRENT_UID"
+chmod 600 "$LAB_DIR/validation.py"
+
+mv "$LAB_DIR/validation.py" "$TMPDIR_ROOT/validation.py.bak"
+ln -s "$TMPDIR_ROOT/validation.py.bak" "$LAB_DIR/validation.py"
+assert_fail "symlinked lab/validation.py is rejected by check_wifi_motion_lab_target" \
+  check_wifi_motion_lab_target "$LAB_SCRIPT" "$CURRENT_UID"
+assert_err_contains "symlinked lab/validation.py error mentions symlink" "symlink"
+rm -f "$LAB_DIR/validation.py"
+
+assert_fail "missing lab/validation.py is rejected by check_wifi_motion_lab_target" \
+  check_wifi_motion_lab_target "$LAB_SCRIPT" "$CURRENT_UID"
+mv "$TMPDIR_ROOT/validation.py.bak" "$LAB_DIR/validation.py"
+
+UNTRUSTED_REPO_ROOT="$TMPDIR_ROOT/untrusted_repo_root"
+mkdir -p "$UNTRUSTED_REPO_ROOT/deck/lab"
+chmod 700 "$UNTRUSTED_REPO_ROOT" "$UNTRUSTED_REPO_ROOT/deck" "$UNTRUSTED_REPO_ROOT/deck/lab"
+printf '#!/usr/bin/env python3\nprint("ok")\n' > "$UNTRUSTED_REPO_ROOT/deck/lab/wifi_motion_lab.py"
+chmod 700 "$UNTRUSTED_REPO_ROOT/deck/lab/wifi_motion_lab.py"
+for _lab_dep in \
+  "$UNTRUSTED_REPO_ROOT/deck/lab/runtime.py" \
+  "$UNTRUSTED_REPO_ROOT/deck/lab/validation.py" \
+  "$UNTRUSTED_REPO_ROOT/deck/lab/terminal_layout.py" \
+  "$UNTRUSTED_REPO_ROOT/deck/lab/wifi_sockets.py" \
+  "$UNTRUSTED_REPO_ROOT/deck/terminal_layout.py"
+do
+  printf 'TRUSTED = True\n' > "$_lab_dep"
+  chmod 600 "$_lab_dep"
+done
+assert_pass "trusted parent repo root passes check_wifi_motion_lab_target" \
+  check_wifi_motion_lab_target "$UNTRUSTED_REPO_ROOT/deck/lab/wifi_motion_lab.py" "$CURRENT_UID"
+chmod 770 "$UNTRUSTED_REPO_ROOT"
+assert_fail "group-writable parent repo root is rejected by check_wifi_motion_lab_target" \
+  check_wifi_motion_lab_target "$UNTRUSTED_REPO_ROOT/deck/lab/wifi_motion_lab.py" "$CURRENT_UID"
+assert_err_contains "group-writable parent repo root error mentions repo root" "repo root"
+chmod 777 "$UNTRUSTED_REPO_ROOT"
+assert_fail "world-writable parent repo root is rejected by check_wifi_motion_lab_target" \
+  check_wifi_motion_lab_target "$UNTRUSTED_REPO_ROOT/deck/lab/wifi_motion_lab.py" "$CURRENT_UID"
+assert_fail "launch_wifi_motion_lab refuses world-writable parent repo root" \
+  sh -c 'DECK_LAB_CTL_LIB_ONLY=1; . "$1"; DECK="$2" DECK_LAB_RUNTIME_ROOT="$3" DECK_ENABLE_WIFI_MOTION_LAB=1 launch_wifi_motion_lab "$4" >/dev/null 2>&1' \
+  _ "$REPO_ROOT/deck/lab/wifi_motion_lab_ctl.sh" "$UNTRUSTED_REPO_ROOT/deck" "$TMPDIR_ROOT/lab_rt" "$CURRENT_UID"
+chmod 700 "$UNTRUSTED_REPO_ROOT"
+
+SYM_REPO_ROOT="$TMPDIR_ROOT/sym_repo_root"
+ln -s "$UNTRUSTED_REPO_ROOT" "$SYM_REPO_ROOT"
+assert_fail "symlinked parent repo root is rejected by check_wifi_motion_lab_target" \
+  check_wifi_motion_lab_target "$SYM_REPO_ROOT/deck/lab/wifi_motion_lab.py" "$CURRENT_UID"
+assert_err_contains "symlinked parent repo root error mentions symlink" "symlink"
+
+chmod 666 "$GOOD_DIR/terminal_layout.py"
+assert_fail "world-writable deck/terminal_layout.py is rejected by check_wifi_motion_lab_target" \
+  check_wifi_motion_lab_target "$LAB_SCRIPT" "$CURRENT_UID"
+chmod 600 "$GOOD_DIR/terminal_layout.py"
+
+mv "$LAB_DIR/terminal_layout.py" "$TMPDIR_ROOT/terminal_layout.py.bak"
+ln -s "$TMPDIR_ROOT/terminal_layout.py.bak" "$LAB_DIR/terminal_layout.py"
+assert_fail "symlinked lab/terminal_layout.py is rejected by check_wifi_motion_lab_target" \
+  check_wifi_motion_lab_target "$LAB_SCRIPT" "$CURRENT_UID"
+assert_err_contains "symlinked lab/terminal_layout.py error mentions symlink" "symlink"
+rm -f "$LAB_DIR/terminal_layout.py"
+mv "$TMPDIR_ROOT/terminal_layout.py.bak" "$LAB_DIR/terminal_layout.py"
+
+mv "$LAB_DIR/wifi_sockets.py" "$TMPDIR_ROOT/wifi_sockets.py.bak"
+assert_fail "missing lab/wifi_sockets.py is rejected by check_wifi_motion_lab_target" \
+  check_wifi_motion_lab_target "$LAB_SCRIPT" "$CURRENT_UID"
+mv "$TMPDIR_ROOT/wifi_sockets.py.bak" "$LAB_DIR/wifi_sockets.py"
+
+mv "$GOOD_DIR/terminal_layout.py" "$TMPDIR_ROOT/deck_terminal_layout.py.bak"
+assert_fail "missing deck/terminal_layout.py is rejected by check_wifi_motion_lab_target" \
+  check_wifi_motion_lab_target "$LAB_SCRIPT" "$CURRENT_UID"
+mv "$TMPDIR_ROOT/deck_terminal_layout.py.bak" "$GOOD_DIR/terminal_layout.py"
+
+printf '# trusted init\n' > "$LAB_DIR/__init__.py"
+chmod 600 "$LAB_DIR/__init__.py"
+printf '# trusted deck init\n' > "$GOOD_DIR/__init__.py"
+chmod 600 "$GOOD_DIR/__init__.py"
+assert_pass "trusted 0600 lab/__init__.py and deck/__init__.py pass check_wifi_motion_lab_target" \
+  check_wifi_motion_lab_target "$LAB_SCRIPT" "$CURRENT_UID"
+
+chmod 666 "$LAB_DIR/__init__.py"
+assert_fail "world-writable lab/__init__.py is rejected by check_wifi_motion_lab_target" \
+  check_wifi_motion_lab_target "$LAB_SCRIPT" "$CURRENT_UID"
+rm -f "$LAB_DIR/__init__.py"
+
+rm -f "$GOOD_DIR/__init__.py"
+ln -s "$TMPDIR_ROOT/nonexistent_init_target.py" "$GOOD_DIR/__init__.py"
+assert_fail "dangling symlink deck/__init__.py is rejected by check_wifi_motion_lab_target" \
+  check_wifi_motion_lab_target "$LAB_SCRIPT" "$CURRENT_UID"
+assert_err_contains "dangling symlink deck/__init__.py error mentions symlink" "symlink"
+rm -f "$GOOD_DIR/__init__.py"
+
 SYM_LAB_DIR="$GOOD_DIR/sym_lab"
 ln -s "$LAB_DIR" "$SYM_LAB_DIR"
 assert_fail "symlinked lab directory is rejected by isolated check_wifi_motion_lab_target" \
   check_wifi_motion_lab_target "$SYM_LAB_DIR/wifi_motion_lab.py" "$CURRENT_UID"
+assert_fail "trailing-slash symlinked directory is rejected by verify_trusted_dir" \
+  verify_trusted_dir "$SYM_LAB_DIR/" "$CURRENT_UID"
+assert_err_contains "trailing-slash symlinked directory error mentions symlink" "symlink"
+assert_fail "multi-trailing-slash symlinked directory is rejected by verify_trusted_dir" \
+  verify_trusted_dir "$SYM_LAB_DIR///" "$CURRENT_UID"
+assert_pass "valid directory with trailing slash passes verify_trusted_dir" \
+  verify_trusted_dir "$LAB_DIR/" "$CURRENT_UID"
+assert_pass "root directory with repeated slashes normalizes to / in verify_trusted_dir" \
+  verify_trusted_dir "///" 0
 
-# Verify launch_wifi_motion_lab defaults to --transitions-only and honors DECK_WIFI_MOTION_LAB_LOG_SAMPLES=1
+# Verify launch_wifi_motion_lab defaults to --transitions-only, honors DECK_WIFI_MOTION_LAB_LOG_SAMPLES=1,
+# and runs python3 in isolated mode (-I) so PYTHONPATH cannot shadow trusted modules.
 printf '#!/usr/bin/env python3\nimport sys\nprint(" ".join(sys.argv[1:]))\n' > "$LAB_SCRIPT"
 chmod 700 "$LAB_SCRIPT"
 _default_lab_args=$(DECK="$GOOD_DIR" DECK_LAB_RUNTIME_ROOT="$TMPDIR_ROOT/lab_rt" \
@@ -229,6 +353,27 @@ if [ "$_override_lab_args" = "--max-samples 1" ]; then
 else
   FAIL=$((FAIL + 1))
   printf 'FAIL: launch_wifi_motion_lab override expected "--max-samples 1", got "%s"\n' "$_override_lab_args" >&2
+fi
+
+SHADOW_PY_DIR="$TMPDIR_ROOT/shadow_py"
+mkdir -p "$SHADOW_PY_DIR"
+printf 'SHADOWED = True\n' > "$SHADOW_PY_DIR/runtime.py"
+cat > "$LAB_SCRIPT" <<'EOF'
+#!/usr/bin/env python3
+import os, sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import runtime
+print("isolated=%s shadowed=%s" % (sys.flags.isolated, getattr(runtime, "SHADOWED", False)))
+EOF
+chmod 700 "$LAB_SCRIPT"
+_iso_out=$(PYTHONPATH="$SHADOW_PY_DIR" DECK="$GOOD_DIR" DECK_LAB_RUNTIME_ROOT="$TMPDIR_ROOT/lab_rt" \
+  DECK_ENABLE_WIFI_MOTION_LAB=1 launch_wifi_motion_lab "$CURRENT_UID")
+if [ "$_iso_out" = "isolated=1 shadowed=False" ]; then
+  PASS=$((PASS + 1))
+  printf 'PASS: launch_wifi_motion_lab runs python3 in isolated mode (-I) ignoring PYTHONPATH\n'
+else
+  FAIL=$((FAIL + 1))
+  printf 'FAIL: launch_wifi_motion_lab isolated mode expected "isolated=1 shadowed=False", got "%s"\n' "$_iso_out" >&2
 fi
 
 # Re-source deck_watchdog.sh so subsequent tests exercise production watchdog functions directly
@@ -543,14 +688,73 @@ done
 unset MOCK_STAT_UID MOCK_STAT_DEFAULT_MODE MOCK_STAT_MODE MOCK_STAT_TARGET
 PATH="$ORIG_PATH"
 
-# 15. Static regression check: block leading-zero octal arithmetic in $(( ... )) across boot/*.sh
-OCTAL_ARITH_HITS=$(grep -En '(&[[:space:]]*0[0-7]+|\$\(\([^)]*([^0-9a-zA-Z_]|^)0([0-7]|\$))' "$REPO_ROOT"/boot/*.sh || true)
+# 14b. Mode-matrix regression tests for deck/lab/wifi_motion_lab_ctl.sh (mksh-safe POSIX case checks)
+DECK_LAB_CTL_LIB_ONLY=1
+# shellcheck source=../deck/lab/wifi_motion_lab_ctl.sh
+. "$REPO_ROOT/deck/lab/wifi_motion_lab_ctl.sh"
+
+PATH="$MODE_MOCK_BIN:$ORIG_PATH"
+MOCK_STAT_UID="0"
+MOCK_STAT_DEFAULT_MODE="0700"
+export MOCK_STAT_UID MOCK_STAT_DEFAULT_MODE
+
+for _m in $SAFE_MODES; do
+  MOCK_STAT_MODE="$_m"
+  export MOCK_STAT_MODE
+
+  MOCK_STAT_TARGET="$MODE_TEST_DIR"
+  export MOCK_STAT_TARGET
+  assert_pass "wifi_motion_lab_ctl.sh verify_trusted_dir accepts safe mode $_m" \
+    verify_trusted_dir "$MODE_TEST_DIR" 0
+
+  MOCK_STAT_TARGET="$MODE_TEST_SCRIPT"
+  export MOCK_STAT_TARGET
+  assert_pass "wifi_motion_lab_ctl.sh verify_trusted_script accepts safe mode $_m" \
+    verify_trusted_script "$MODE_TEST_SCRIPT" 0
+done
+
+for _m in $UNSAFE_MODES; do
+  MOCK_STAT_MODE="$_m"
+  export MOCK_STAT_MODE
+
+  MOCK_STAT_TARGET="$MODE_TEST_DIR"
+  export MOCK_STAT_TARGET
+  assert_fail "wifi_motion_lab_ctl.sh verify_trusted_dir rejects unsafe mode $_m" \
+    verify_trusted_dir "$MODE_TEST_DIR" 0
+  assert_err_contains "wifi_motion_lab_ctl.sh verify_trusted_dir unsafe mode $_m error format" "unsafe mode $_m (group/world-writable)"
+
+  MOCK_STAT_TARGET="$MODE_TEST_SCRIPT"
+  export MOCK_STAT_TARGET
+  assert_fail "wifi_motion_lab_ctl.sh verify_trusted_script rejects unsafe mode $_m" \
+    verify_trusted_script "$MODE_TEST_SCRIPT" 0
+  assert_err_contains "wifi_motion_lab_ctl.sh verify_trusted_script unsafe mode $_m error format" "unsafe mode $_m (group/world-writable)"
+done
+
+for _bad in "" "0888" "rwxr-xr-x"; do
+  MOCK_STAT_MODE="$_bad"
+  export MOCK_STAT_MODE
+  MOCK_STAT_TARGET="$MODE_TEST_DIR"
+  export MOCK_STAT_TARGET
+  assert_fail "wifi_motion_lab_ctl.sh verify_trusted_dir fails closed on invalid stat mode '$_bad'" \
+    verify_trusted_dir "$MODE_TEST_DIR" 0
+
+  MOCK_STAT_TARGET="$MODE_TEST_SCRIPT"
+  export MOCK_STAT_TARGET
+  assert_fail "wifi_motion_lab_ctl.sh verify_trusted_script fails closed on invalid stat mode '$_bad'" \
+    verify_trusted_script "$MODE_TEST_SCRIPT" 0
+done
+
+unset MOCK_STAT_UID MOCK_STAT_DEFAULT_MODE MOCK_STAT_MODE MOCK_STAT_TARGET
+PATH="$ORIG_PATH"
+
+# 15. Static regression check: block leading-zero octal arithmetic in $(( ... )) across boot/*.sh and deck/lab/wifi_motion_lab_ctl.sh
+OCTAL_ARITH_HITS=$(grep -En '(&[[:space:]]*0[0-7]+|\$\(\([^)]*([^0-9a-zA-Z_]|^)0([0-7]|\$))' "$REPO_ROOT"/boot/*.sh "$REPO_ROOT"/deck/lab/wifi_motion_lab_ctl.sh || true)
 if [ -z "$OCTAL_ARITH_HITS" ]; then
   PASS=$((PASS + 1))
-  printf 'PASS: static check confirms zero leading-zero octal arithmetic in boot/*.sh\n'
+  printf 'PASS: static check confirms zero leading-zero octal arithmetic in boot/*.sh and deck/lab/wifi_motion_lab_ctl.sh\n'
 else
   FAIL=$((FAIL + 1))
-  printf 'FAIL: leading-zero octal arithmetic detected in boot/*.sh:\n%s\n' "$OCTAL_ARITH_HITS" >&2
+  printf 'FAIL: leading-zero octal arithmetic detected in boot/*.sh or deck/lab/wifi_motion_lab_ctl.sh:\n%s\n' "$OCTAL_ARITH_HITS" >&2
 fi
 
 # 16. Optional capability-checked sensor_daemon helpers in deck/deck_watchdog.sh

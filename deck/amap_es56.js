@@ -33,6 +33,29 @@ const safeImageUrl = (u) => {
   if (!/^[a-z][a-z0-9+.-]*:/i.test(s) && !s.startsWith("//")) return s;
   return null;
 };
+function safeStorageGet(key) {
+  try {
+    return localStorage.getItem(key);
+  } catch (e) {
+    return null;
+  }
+}
+function safeStorageSet(key, value) {
+  try {
+    localStorage.setItem(key, value);
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
+function safeStorageRemove(key) {
+  try {
+    localStorage.removeItem(key);
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
 function readFileText(file) {
   if (file && typeof file.text === "function") {
     return file.text();
@@ -422,7 +445,8 @@ const STYLE = `
 .amap aside h2{font-size:0.625rem;letter-spacing:.16em;text-transform:uppercase;color:${P.faint};
  margin:0;padding:14px 14px 6px}
 .amap #tray{overflow-y:auto;flex:1 9999 auto;min-height:120px;touch-action:pan-y}
-.amap .tray-tools{display:flex;flex-wrap:wrap;align-items:center;padding:10px 14px;border-bottom:1px solid #0E141D}
+.amap.edit #tray{min-height:270px}
+.amap .tray-tools{display:flex;flex-wrap:wrap;align-items:center;padding:6px 14px;border-bottom:1px solid #0E141D}
 .amap .tray-tools>button{margin:3px 6px 3px 0}
 .amap .item{position:relative;display:flex;align-items:center;padding:8px 14px;min-height:52px;height:auto;cursor:pointer;
  border-bottom:1px solid #0E141D;transition:background .12s}
@@ -434,9 +458,8 @@ const STYLE = `
 .amap .item .drag-grip:active{cursor:grabbing}
 .amap .sw{width:9px;height:9px;border-radius:50%;flex:0 0 auto;background:${P.off}}
 .amap .sw.on{background:${P.lamp};box-shadow:0 0 9px ${P.lamp}}
-.amap .item .nm{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:${P.txt}}
-.amap.edit .item .nm{white-space:normal;word-wrap:break-word;overflow-wrap:break-word;text-overflow:clip;line-height:1.25}
-.amap .item .sub{color:${P.faint};font-variant-numeric:tabular-nums}
+.amap .item .nm{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:clip;white-space:normal;word-wrap:break-word;overflow-wrap:break-word;line-height:1.25;color:${P.txt}}
+.amap .item .sub{flex:0 0 auto;white-space:nowrap;color:${P.faint};font-variant-numeric:tabular-nums}
 .amap .item input{flex:1;min-width:0;min-height:44px;padding:4px 8px;background:${P.bg};color:${P.txt};border:1px solid #627394;border-color:var(--ui-border-default,#627394);border-radius:3px;font:inherit}
 .amap .item input:hover{border-color:#8aa0c8;border-color:var(--ui-border-hover,#8aa0c8)}
 .amap #hint{padding:10px 14px;color:${P.faint};font-size:0.65625rem;letter-spacing:.04em;border-top:1px solid ${P.line};
@@ -532,8 +555,11 @@ const STYLE = `
  .amap #stage{min-height:260px}
  .amap.edit main{flex-direction:column}
  .amap.edit #stage{flex:1 0 260px;min-height:260px}
- .amap.edit aside{display:flex;width:100%;max-width:100%;flex:0 1 auto;max-height:55vh;border-left:0;border-top:1px solid ${P.line};min-height:0}
+ .amap.edit aside{display:flex;width:100%;max-width:100%;flex:0 1 auto;max-height:80vh;border-left:0;border-top:1px solid ${P.line};min-height:0}
  .amap #toast{position:fixed;top:auto;bottom:16px;max-width:calc(100% - 24px);max-height:calc(100vh - 32px);transform:translateX(-50%) translateY(6px)}
+}
+@media (prefers-reduced-motion: reduce){
+ .amap,.amap *,.amap *::before,.amap *::after{animation:none !important;transition:none !important}
 }
 `;
 const SKELETON = `
@@ -801,6 +827,14 @@ function isValidCandidatePolygon(origPts, candPts) {
   return isSimplePolygon(candPts);
 }
 class MapCore {
+  static _storageGet(key) {
+    if (typeof safeStorageGet === "function") return safeStorageGet(key);
+    try {
+      return localStorage.getItem(key);
+    } catch (e) {
+      return null;
+    }
+  }
   constructor(root, opts) {
     opts = opts || {};
     this.kiosk = !!opts.kiosk;
@@ -987,6 +1021,7 @@ class MapCore {
     this._onResize = function() {
       if (self._destroyed) return;
       self.layoutRoomLabels();
+      self.layoutLampLabels();
       if (self.EDIT) {
         self.syncEditVertexScale();
       }
@@ -999,6 +1034,7 @@ class MapCore {
           if (self._destroyed) return;
           if (self._lastRoomLabelScale !== self.rootTextScale()) {
             self.layoutRoomLabels();
+            self.layoutLampLabels();
           }
         });
         this._rootFontObserver.observe(document.documentElement, {
@@ -1032,7 +1068,7 @@ class MapCore {
   voiceInit() {
     this._voiceInited = true;
     this._voiceGen = (this._voiceGen || 0) + 1;
-    this.voiceUrl = MapCore.normalizeVoiceUrl(localStorage.getItem("amap_voice"));
+    this.voiceUrl = MapCore.normalizeVoiceUrl(MapCore._storageGet("amap_voice"));
     this._vReply = "";
     this._vState = "offline";
     this._vRendered = null;
@@ -1051,7 +1087,7 @@ class MapCore {
     const b = this.el("#bHermes");
     if (!b) return;
     const hico = b.querySelector(".hico");
-    const safeArt = safeImageUrl(localStorage.getItem("amap_icon"));
+    const safeArt = safeImageUrl(MapCore._storageGet("amap_icon"));
     hico.textContent = "";
     if (safeArt) {
       const img = document.createElement("img");
@@ -1485,7 +1521,6 @@ class MapCore {
       await this.ha.callService(dom, svc, data);
       if (this.ha.refresh && !(opts && opts.skipRefresh)) await this.ha.refresh(data.entity_id);
       this.paintEntity(data.entity_id);
-      this.paintTray();
       this.paintChips();
       return true;
     } catch (e) {
@@ -1511,7 +1546,7 @@ class MapCore {
     } else if (Array.isArray(colorV) && colorV.length === 2 && typeof colorV[0] === "number" && isFinite(colorV[0]) && typeof colorV[1] === "number" && isFinite(colorV[1]) && this.canColor(e)) {
       d.hs_color = [Math.round(colorV[0]), Math.round(Math.max(0, Math.min(100, colorV[1])))];
     }
-    if ((d.brightness != null || d.kelvin != null || d.hs_color != null) && localStorage.getItem("amap_bmode") === "transition") {
+    if ((d.brightness != null || d.kelvin != null || d.hs_color != null) && MapCore._storageGet("amap_bmode") === "transition") {
       d.transition = 0.4;
     }
     return this.call("turn_on", d);
@@ -2282,6 +2317,15 @@ class MapCore {
       if (n) g.appendChild(n);
     });
   }
+  _prefersReducedMotion() {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return false;
+    try {
+      var mq = window.matchMedia("(prefers-reduced-motion: reduce)");
+      return !!(mq && mq.matches);
+    } catch (e) {
+      return false;
+    }
+  }
   paintLamps() {
     const gh = this.gHalo, gl = this.gLamps, defs = this.gDefs;
     if (!this._onPrev) this._onPrev = {};
@@ -2407,40 +2451,49 @@ class MapCore {
         setAttr(entry.haloOuter, "display", "none");
         setAttr(entry.haloInner, "display", "none");
       }
-      if (!!this._onPrev[l.e] !== !!on && !ur) {
-        this._onPrev[l.e] = on;
-        const pc = this.el0("circle", {
-          cx: l.x,
-          cy: l.y,
-          r: 12,
-          class: "pulse",
-          fill: "none",
-          stroke: on ? col : P.off,
-          "stroke-width": 3,
-          "stroke-opacity": 0
-        });
-        const ar = this.el0("animate", { attributeName: "r", from: 12, to: 44, dur: "0.55s", begin: "indefinite", fill: "freeze" });
-        const ao = this.el0("animate", {
-          attributeName: "stroke-opacity",
-          from: on ? "0.7" : "0.5",
-          to: "0",
-          dur: "0.55s",
-          begin: "indefinite",
-          fill: "freeze"
-        });
-        pc.appendChild(ar);
-        pc.appendChild(ao);
-        gh.appendChild(pc);
-        try {
-          ar.beginElement();
-          ao.beginElement();
-        } catch (e) {
+      if (this.statesLoaded) {
+        var hasPrev = Object.prototype.hasOwnProperty.call(this._onPrev, l.e);
+        if (!hasPrev) {
+          this._onPrev[l.e] = ur ? false : !!on;
+        } else if (!!this._onPrev[l.e] !== !!on && !ur) {
+          this._onPrev[l.e] = !!on;
+          if (!this._prefersReducedMotion()) {
+            var pc = this.el0("circle", {
+              cx: l.x,
+              cy: l.y,
+              r: 12,
+              class: "pulse",
+              fill: "none",
+              stroke: on ? col : P.off,
+              "stroke-width": 3,
+              "stroke-opacity": 0
+            });
+            var ar = this.el0("animate", { attributeName: "r", from: 12, to: 44, dur: "0.55s", begin: "indefinite", fill: "freeze" });
+            var ao = this.el0("animate", {
+              attributeName: "stroke-opacity",
+              from: on ? "0.7" : "0.5",
+              to: "0",
+              dur: "0.55s",
+              begin: "indefinite",
+              fill: "freeze"
+            });
+            pc.appendChild(ar);
+            pc.appendChild(ao);
+            gh.appendChild(pc);
+            try {
+              ar.beginElement();
+              ao.beginElement();
+            } catch (e) {
+            }
+            setTimeout((function (node) {
+              return function () {
+                if (node.parentNode) node.parentNode.removeChild(node);
+              };
+            })(pc), 600);
+          }
+        } else if (ur) {
+          this._onPrev[l.e] = false;
         }
-        setTimeout(() => {
-          if (pc.parentNode) pc.parentNode.removeChild(pc);
-        }, 600);
-      } else if (ur) {
-        this._onPrev[l.e] = false;
       }
       const cls = "lamp" + (on && !ur ? " lit" : "") + (c && !ur ? " colour" : "") + (ur ? " unreach" : "") + (this.sheetE === l.e ? " sel" : "") + (entry.g.classList.contains("press") ? " press" : "");
       setAttr(entry.g, "class", cls);
@@ -2482,11 +2535,246 @@ class MapCore {
         delete this._onPrev[id];
       }
     }
+    this.layoutLampLabels();
+  }
+  _lampLabelMaxWidth(light, lights, base) {
+    var padEdge = 4;
+    var minFloor = 48;
+    var vbW = base && isFinite(base.w) && base.w > 0 ? base.w : 1400;
+    var maxW = vbW - 2 * padEdge;
+    if (!light || !isFinite(light.x) || !isFinite(light.y)) {
+      return maxW < minFloor ? minFloor : maxW;
+    }
+    var minDx = Infinity;
+    var i, other, dx, dy;
+    if (lights && lights.length) {
+      for (i = 0; i < lights.length; i++) {
+        other = lights[i];
+        if (!other || other === light || other.e === light.e) continue;
+        if (!isFinite(other.x) || !isFinite(other.y)) continue;
+        dy = Math.abs(other.y - light.y);
+        if (dy > 110) continue;
+        dx = Math.abs(other.x - light.x);
+        if (dx > 1 && dx < minDx) {
+          minDx = dx;
+        }
+      }
+    }
+    if (isFinite(minDx)) {
+      var neighborCap = minDx - 12;
+      if (neighborCap < maxW) maxW = neighborCap;
+    }
+    if (!isFinite(maxW) || maxW < minFloor) return minFloor;
+    return maxW;
+  }
+  _fitLampLabelEl(el, maxW) {
+    if (!el) return;
+    if (el.getAttribute("textLength") !== null) el.removeAttribute("textLength");
+    if (el.getAttribute("lengthAdjust") !== null) el.removeAttribute("lengthAdjust");
+    if (!el.textContent || !isFinite(maxW) || maxW <= 0) return;
+    var width = 0;
+    if (typeof el.getComputedTextLength === "function") {
+      try {
+        var len = el.getComputedTextLength();
+        if (isFinite(len) && len > width) width = len;
+      } catch (e) {}
+    }
+    if (typeof el.getBBox === "function") {
+      try {
+        var box = el.getBBox();
+        if (box && isFinite(box.width) && box.width > width) width = box.width;
+      } catch (e) {}
+    }
+    if (width > maxW) {
+      el.setAttribute("textLength", String(Math.round(maxW * 100) / 100));
+      el.setAttribute("lengthAdjust", "spacingAndGlyphs");
+    }
+  }
+  _lampRectOverlapArea(a, b, pad) {
+    var p = isFinite(pad) && pad > 0 ? pad : 0;
+    var ix = Math.min(a.x + a.w, b.x + b.w + p) - Math.max(a.x, b.x - p);
+    if (ix <= 0) return 0;
+    var iy = Math.min(a.y + a.h, b.y + b.h + p) - Math.max(a.y, b.y - p);
+    if (iy <= 0) return 0;
+    return ix * iy;
+  }
+  layoutLampLabels() {
+    if (!this._lampEls || !this.L || !Array.isArray(this.L.lights)) return;
+    var scale = this.rootTextScale();
+    this._lastLampLabelScale = scale;
+    var base = this.BASE && isFinite(this.BASE.x) && isFinite(this.BASE.y) &&
+      isFinite(this.BASE.w) && isFinite(this.BASE.h)
+      ? this.BASE
+      : { x: -25, y: -25, w: 1400, h: 850 };
+    var padEdge = 4;
+    var minX = base.x + padEdge;
+    var maxX = base.x + base.w - padEdge;
+    var minY = base.y + padEdge;
+    var maxY = base.y + base.h - padEdge;
+    var pad = Math.max(5, 3 * scale);
+    var obstacles = [];
+    var i, r, rels, rb;
+    if (this._roomEls && Array.isArray(this.L.rooms)) {
+      for (i = 0; i < this.L.rooms.length; i++) {
+        r = this.L.rooms[i];
+        rels = r ? this._roomEls[r.id] : null;
+        if (!rels) continue;
+        if (rels.lab && rels.lab.textContent && typeof rels.lab.getBBox === "function") {
+          try {
+            rb = rels.lab.getBBox();
+            if (rb && isFinite(rb.x) && isFinite(rb.y) && isFinite(rb.width) &&
+                isFinite(rb.height) && rb.width > 0 && rb.height > 0) {
+              obstacles.push({ x: rb.x, y: rb.y, w: rb.width, h: rb.height });
+            }
+          } catch (e) {}
+        }
+        if (rels.stat && rels.stat.textContent && typeof rels.stat.getBBox === "function") {
+          try {
+            rb = rels.stat.getBBox();
+            if (rb && isFinite(rb.x) && isFinite(rb.y) && isFinite(rb.width) &&
+                isFinite(rb.height) && rb.width > 0 && rb.height > 0) {
+              obstacles.push({ x: rb.x, y: rb.y, w: rb.width, h: rb.height });
+            }
+          } catch (e) {}
+        }
+      }
+    }
+    var lights = this.L.lights;
+    var j, k, l, entry, lbl, maxW, belowY, aboveY, midY, cands, cand;
+    var cx, cy, anchor, box, rect, dxClamp, dyClamp, overlap, outPenalty, score;
+    var bestScore, bestPos, bestBox;
+    for (i = 0; i < lights.length; i++) {
+      l = lights[i];
+      if (!l || !l.e) continue;
+      entry = this._lampEls[l.e];
+      lbl = entry ? entry.lbl : null;
+      if (!lbl) continue;
+      if (lbl.getAttribute("textLength") !== null) lbl.removeAttribute("textLength");
+      if (lbl.getAttribute("lengthAdjust") !== null) lbl.removeAttribute("lengthAdjust");
+      if (typeof lbl.getBBox !== "function") {
+        lbl.setAttribute("x", String(l.x));
+        lbl.setAttribute("y", String(l.y + 36));
+        lbl.setAttribute("text-anchor", "middle");
+        continue;
+      }
+      maxW = this._lampLabelMaxWidth(l, lights, base);
+      lbl.setAttribute("x", String(l.x));
+      lbl.setAttribute("y", String(l.y + 36));
+      lbl.setAttribute("text-anchor", "middle");
+      this._fitLampLabelEl(lbl, maxW);
+      belowY = l.y + 22 + 14 * scale;
+      aboveY = l.y - 22 - 4 * scale;
+      midY = l.y + 4 * scale;
+      cands = [
+        { x: l.x, y: belowY, a: "middle" },
+        { x: l.x, y: aboveY, a: "middle" },
+        { x: l.x - 24, y: midY, a: "end" },
+        { x: l.x + 24, y: midY, a: "start" },
+        { x: l.x, y: belowY + 18 * scale, a: "middle" },
+        { x: l.x, y: aboveY - 18 * scale, a: "middle" },
+        { x: l.x - 24, y: aboveY, a: "end" },
+        { x: l.x + 24, y: aboveY, a: "start" },
+        { x: l.x - 24, y: belowY, a: "end" },
+        { x: l.x + 24, y: belowY, a: "start" },
+        { x: l.x, y: belowY + 36 * scale, a: "middle" },
+        { x: l.x, y: aboveY - 36 * scale, a: "middle" }
+      ];
+      bestScore = Infinity;
+      bestPos = null;
+      bestBox = null;
+      for (j = 0; j < cands.length; j++) {
+        cand = cands[j];
+        cx = cand.x;
+        cy = cand.y;
+        anchor = cand.a;
+        lbl.setAttribute("x", String(cx));
+        lbl.setAttribute("y", String(cy));
+        lbl.setAttribute("text-anchor", anchor);
+        box = null;
+        try {
+          box = lbl.getBBox();
+        } catch (e) {
+          box = null;
+        }
+        if (!box || !isFinite(box.x) || !isFinite(box.y) ||
+            !isFinite(box.width) || !isFinite(box.height) ||
+            box.width <= 0 || box.height <= 0) {
+          bestPos = { x: l.x, y: l.y + 36, a: "middle" };
+          bestBox = null;
+          break;
+        }
+        dxClamp = 0;
+        dyClamp = 0;
+        if (box.x < minX) dxClamp = minX - box.x;
+        else if (box.x + box.width > maxX) dxClamp = maxX - (box.x + box.width);
+        if (box.y < minY) dyClamp = minY - box.y;
+        else if (box.y + box.height > maxY) dyClamp = maxY - (box.y + box.height);
+        if (dxClamp !== 0 || dyClamp !== 0) {
+          cx = Math.round((cx + dxClamp) * 100) / 100;
+          cy = Math.round((cy + dyClamp) * 100) / 100;
+          lbl.setAttribute("x", String(cx));
+          lbl.setAttribute("y", String(cy));
+          try {
+            box = lbl.getBBox();
+          } catch (e) {}
+        }
+        rect = { x: box.x, y: box.y, w: box.width, h: box.height };
+        overlap = 0;
+        for (k = 0; k < obstacles.length; k++) {
+          overlap += this._lampRectOverlapArea(rect, obstacles[k], pad);
+        }
+        outPenalty = 0;
+        if (rect.x < minX) outPenalty += (minX - rect.x) * rect.h;
+        if (rect.x + rect.w > maxX) outPenalty += (rect.x + rect.w - maxX) * rect.h;
+        if (rect.y < minY) outPenalty += (minY - rect.y) * rect.w;
+        if (rect.y + rect.h > maxY) outPenalty += (rect.y + rect.h - maxY) * rect.w;
+        score = overlap + outPenalty * 10;
+        if (score < bestScore) {
+          bestScore = score;
+          bestPos = { x: cx, y: cy, a: anchor };
+          bestBox = rect;
+        }
+        if (score === 0) break;
+      }
+      if (bestPos) {
+        lbl.setAttribute("x", String(bestPos.x));
+        lbl.setAttribute("y", String(bestPos.y));
+        lbl.setAttribute("text-anchor", bestPos.a);
+      } else {
+        lbl.setAttribute("x", String(l.x));
+        lbl.setAttribute("y", String(l.y + 36));
+        lbl.setAttribute("text-anchor", "middle");
+      }
+      if (bestBox) {
+        obstacles.push(bestBox);
+      }
+    }
   }
   paintEntity(e) {
+    if (typeof e === "string" && (e.indexOf("light.") === 0 || e.indexOf("switch.") === 0)) {
+      var found = false;
+      var lights = this.L && Array.isArray(this.L.lights) ? this.L.lights : [];
+      var i;
+      for (i = 0; i < lights.length; i++) {
+        if (lights[i] && lights[i].e === e) {
+          found = true;
+          break;
+        }
+      }
+      if (!found && this.L && Array.isArray(this.L.hidden)) {
+        for (i = 0; i < this.L.hidden.length; i++) {
+          if (this.L.hidden[i] === e) {
+            found = true;
+            break;
+          }
+        }
+      }
+      if (!found) this.mergeEntities();
+    }
     this._syncStateSig(e);
     this.paintLamps();
     this.paintRoomsDynamic();
+    if (!this.EDIT) this.paintTray();
     this.syncSheet();
   }
   paintTray() {
@@ -2569,6 +2857,7 @@ class MapCore {
           var nm = document.createElement("span");
           nm.className = "nm";
           nm.textContent = nmText;
+          nm.title = nmText;
           var sub = document.createElement("span");
           sub.className = "sub";
           if (subColor) sub.style.color = subColor;
@@ -2619,6 +2908,7 @@ class MapCore {
           }
           if (item.nmText !== nmText) {
             item.nm.textContent = nmText;
+            item.nm.title = nmText;
             item.nmText = nmText;
           }
           if (item.subColor !== subColor) {
@@ -4354,6 +4644,32 @@ class RestBridge {
     this._saveResolve = null;
     this.init();
   }
+  static _storageGet(key) {
+    if (typeof safeStorageGet === "function") return safeStorageGet(key);
+    try {
+      return localStorage.getItem(key);
+    } catch (e) {
+      return null;
+    }
+  }
+  static _storageSet(key, value) {
+    if (typeof safeStorageSet === "function") return safeStorageSet(key, value);
+    try {
+      localStorage.setItem(key, value);
+      return true;
+    } catch (e) {
+      return false;
+    }
+  }
+  static _storageRemove(key) {
+    if (typeof safeStorageRemove === "function") return safeStorageRemove(key);
+    try {
+      localStorage.removeItem(key);
+      return true;
+    } catch (e) {
+      return false;
+    }
+  }
   static tokenFromSession() {
     try {
       const j = JSON.parse(localStorage.getItem("hassTokens") || "null");
@@ -4366,11 +4682,9 @@ class RestBridge {
     return this.base === location.origin + "/ham";
   }
   init() {
-    this.base = (localStorage.getItem("amap_origin") || location.origin).replace(/\/$/, "");
-    try {
-      localStorage.removeItem("amap_token");
-    } catch (e) {
-    }
+    var defaultOrigin = typeof window !== "undefined" && window && window.__AMAP_DEFAULT_ORIGIN ? window.__AMAP_DEFAULT_ORIGIN : location.origin;
+    this.base = (RestBridge._storageGet("amap_origin") || defaultOrigin).replace(/\/$/, "");
+    RestBridge._storageRemove("amap_token");
     this.token = this.isProxyBase() ? null : RestBridge.tokenFromSession();
     this.core.setBridge(this);
     if (!this._visBound && typeof document !== "undefined" && document.addEventListener) {
@@ -4562,7 +4876,7 @@ class RestBridge {
       const tok = (t || "").trim();
       if (!tok) throw new Error("credential empty");
       this.token = tok;
-      localStorage.setItem("amap_token", tok);
+      RestBridge._storageSet("amap_token", tok);
       return this.connect();
     }).catch((e) => {
       this.connected = false;
@@ -4975,7 +5289,7 @@ class RestBridge {
     });
   }
   stamp() {
-    localStorage.setItem("amap_layout_at", String(Date.now()));
+    RestBridge._storageSet("amap_layout_at", String(Date.now()));
   }
   _persistSyncedLayout(layout, successMessage, gen) {
     var self = this;
@@ -5024,10 +5338,11 @@ class RestBridge {
       return;
     }
     const storeAt = Date.parse(j.at || "") || 0;
-    const localAt = parseInt(localStorage.getItem("amap_layout_at") || "0", 10);
-    if (localAt > storeAt + 5e3 && localStorage.getItem("amap_layout")) {
+    const localAt = parseInt(RestBridge._storageGet("amap_layout_at") || "0", 10);
+    var savedLayoutRaw = localAt > storeAt + 5e3 ? RestBridge._storageGet("amap_layout") : null;
+    if (savedLayoutRaw) {
       try {
-        const l = JSON.parse(localStorage.getItem("amap_layout"));
+        const l = JSON.parse(savedLayoutRaw);
         if (validateLayout(l) && l.rooms.length > 0) {
           core.L = l;
           if (typeof core.mergeEntities === "function") core.mergeEntities();
@@ -5097,32 +5412,32 @@ class RestBridge {
   }
   settings() {
     return {
-      token: localStorage.getItem("amap_token") || "",
-      origin: localStorage.getItem("amap_origin") || "",
-      voiceUrl: RestBridge.normalizeVoiceUrl(localStorage.getItem("amap_voice") || ""),
-      bmode: localStorage.getItem("amap_bmode") || "instant",
+      token: RestBridge._storageGet("amap_token") || "",
+      origin: RestBridge._storageGet("amap_origin") || "",
+      voiceUrl: RestBridge.normalizeVoiceUrl(RestBridge._storageGet("amap_voice") || ""),
+      bmode: RestBridge._storageGet("amap_bmode") || "instant",
       status: `${this.base} \xB7 ${this.connected ? "connected, " + Object.keys(this.core.states).filter((k) => k.startsWith("light.")).length + " lights" : "not connected"}`
     };
   }
   applySettings(s) {
-    if (s.token) localStorage.setItem("amap_token", s.token);
-    else localStorage.removeItem("amap_token");
-    if (s.origin) localStorage.setItem("amap_origin", s.origin);
-    else localStorage.removeItem("amap_origin");
+    if (s.token) RestBridge._storageSet("amap_token", s.token);
+    else RestBridge._storageRemove("amap_token");
+    if (s.origin) RestBridge._storageSet("amap_origin", s.origin);
+    else RestBridge._storageRemove("amap_origin");
     if (Object.prototype.hasOwnProperty.call(s, "voiceUrl")) {
       const rawVoice = typeof s.voiceUrl === "string" ? s.voiceUrl.trim() : "";
       if (!rawVoice) {
-        localStorage.removeItem("amap_voice");
+        RestBridge._storageRemove("amap_voice");
       } else {
         const cleanVoice = RestBridge.normalizeVoiceUrl(rawVoice);
         if (cleanVoice) {
-          localStorage.setItem("amap_voice", cleanVoice);
+          RestBridge._storageSet("amap_voice", cleanVoice);
         } else if (this.core && this.core.toast) {
           this.core.toast("voice URL must start with http:// or https://", true);
         }
       }
     }
-    localStorage.setItem("amap_bmode", s.bmode || "instant");
+    RestBridge._storageSet("amap_bmode", s.bmode || "instant");
     var prevBase = this.base;
     var prevToken = this.token;
     var nextToken = s.token || RestBridge.tokenFromSession();
