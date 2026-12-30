@@ -2247,6 +2247,418 @@ function makeHeaders(map) {
             finally:
                 browser.close()
 
+    def test_rest_bridge_ws_paint_entity_merges_lights_and_repaints_live_tray(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not available")
+
+        js_test = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+const src = fs.readFileSync(process.argv[1], "utf8");
+const end = src.indexOf("class HassBridge {");
+assert(end > 0, "Could not locate HassBridge class");
+const bundleCode = src.slice(0, end) + "\nmodule.exports = { MapCore, RestBridge };";
+
+function makeNode(tag) {
+  const node = {
+    tagName: String(tag || "div").toUpperCase(),
+    className: "",
+    textContent: "",
+    title: "",
+    style: {},
+    dataset: {},
+    children: [],
+    parentNode: null,
+    get firstChild() {
+      return this.children.length ? this.children[0] : null;
+    },
+    get nextSibling() {
+      if (!this.parentNode) return null;
+      const idx = this.parentNode.children.indexOf(this);
+      return idx >= 0 && idx + 1 < this.parentNode.children.length ? this.parentNode.children[idx + 1] : null;
+    },
+    appendChild(child) {
+      if (child.parentNode) child.parentNode.removeChild(child);
+      child.parentNode = this;
+      this.children.push(child);
+      return child;
+    },
+    insertBefore(child, ref) {
+      if (child.parentNode) child.parentNode.removeChild(child);
+      child.parentNode = this;
+      if (!ref) {
+        this.children.push(child);
+        return child;
+      }
+      const idx = this.children.indexOf(ref);
+      if (idx < 0) this.children.push(child);
+      else this.children.splice(idx, 0, child);
+      return child;
+    },
+    removeChild(child) {
+      const idx = this.children.indexOf(child);
+      if (idx >= 0) {
+        this.children.splice(idx, 1);
+        child.parentNode = null;
+      }
+      return child;
+    },
+  };
+  Object.defineProperty(node, "innerHTML", {
+    get() { return ""; },
+    set(v) {
+      if (v === "") {
+        for (let i = 0; i < this.children.length; i++) this.children[i].parentNode = null;
+        this.children = [];
+      }
+    },
+  });
+  return node;
+}
+
+const store = {
+  amap_origin: "http://127.0.0.1:8123",
+  hassTokens: JSON.stringify({ access_token: "direct-tok" }),
+};
+const localStorage = {
+  getItem: (k) => (Object.prototype.hasOwnProperty.call(store, k) ? store[k] : null),
+  setItem: (k, v) => { store[k] = String(v); },
+  removeItem: (k) => { delete store[k]; },
+};
+const doc = {
+  hidden: false,
+  addEventListener: () => {},
+  createElement: (tag) => makeNode(tag),
+  querySelector: () => null,
+};
+
+let lastWs = null;
+class FakeWebSocket {
+  constructor(url) {
+    this.url = url;
+    this.readyState = 1;
+    this.sent = [];
+    lastWs = this;
+  }
+  send(msg) {
+    this.sent.push(msg);
+  }
+}
+
+let fetchHandler = null;
+const fetch = (url, opts) => Promise.resolve(fetchHandler(url, opts));
+
+const sandbox = {
+  localStorage,
+  document: doc,
+  location: { origin: "http://127.0.0.1:8400", search: "?kiosk=1" },
+  URLSearchParams,
+  fetch,
+  WebSocket: FakeWebSocket,
+  setTimeout: () => 1,
+  clearTimeout: () => {},
+  Set,
+  Map,
+  Object,
+  Array,
+  Math,
+  Number,
+  String,
+  Boolean,
+  JSON,
+  RegExp,
+  Date,
+  isFinite,
+  module: { exports: null },
+};
+
+vm.runInNewContext(bundleCode, sandbox);
+const { MapCore, RestBridge } = sandbox.module.exports;
+
+const core = Object.create(MapCore.prototype);
+const trayEl = makeNode("div");
+const trayTitleEl = makeNode("div");
+const els = { "#tray": trayEl, "#trayTitle": trayTitleEl };
+core.el = (sel) => els[sel] || null;
+core.L = {
+  rooms: [{ id: "living_room", name: "Living", p: [[0, 0], [400, 0], [400, 300], [0, 300]] }],
+  lights: [{ e: "light.living_lr1", x: 100, y: 100 }],
+  hidden: ["light.secret_hidden"],
+};
+core.states = {};
+core.statesLoaded = false;
+core._prevSigs = null;
+core._animsPending = false;
+core.anims = new Map();
+core.EDIT = false;
+core._trayEls = null;
+core.setBridge = (b) => { core.ha = b; };
+core.setConn = () => {};
+core.setDay = () => {};
+core.paintLamps = () => {};
+core.paintRoomsDynamic = () => {};
+core.paintChips = () => {};
+core.syncSheet = () => {};
+core.toast = () => {};
+
+let mergeCalls = 0;
+const origMergeEntities = MapCore.prototype.mergeEntities;
+core.mergeEntities = function() {
+  mergeCalls += 1;
+  return origMergeEntities.call(this);
+};
+
+let buildTrayEditCalls = 0;
+core.buildTrayEdit = function() {
+  buildTrayEditCalls += 1;
+  trayEl.innerHTML = "";
+  const sentinel = makeNode("div");
+  sentinel.className = "rebuilt-edit-tray";
+  trayEl.appendChild(sentinel);
+};
+
+function makeHeaders(map) {
+  return { get: (k) => map[k] || map[k.toLowerCase()] || null };
+}
+
+function getTraySummary() {
+  const headers = [];
+  const items = {};
+  for (let i = 0; i < trayEl.children.length; i++) {
+    const ch = trayEl.children[i];
+    if (ch.tagName === "H2") {
+      headers.push(ch.textContent);
+    } else if (ch.className === "item") {
+      const sub = ch.children.find((c) => c.className === "sub");
+      const nm = ch.children.find((c) => c.className === "nm");
+      items[ch.dataset.light] = {
+        node: ch,
+        name: nm ? nm.textContent : "",
+        sub: sub ? sub.textContent : "",
+      };
+    }
+  }
+  return { headers, items };
+}
+
+(async () => {
+  const initialStates = [
+    {
+      entity_id: "light.living_lr1",
+      state: "off",
+      attributes: { friendly_name: "Living Lamp", supported_color_modes: ["brightness"] },
+    },
+  ];
+  fetchHandler = () => ({
+    ok: true,
+    status: 200,
+    headers: makeHeaders({ ETag: '"etag-1"' }),
+    json: async () => initialStates,
+  });
+
+  const bridge = new RestBridge(core);
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.ok(lastWs, "RestBridge must open WebSocket in direct mode");
+
+  let tray = getTraySummary();
+  assert.deepStrictEqual(tray.headers, ["Living \u00b7 0/1"]);
+  assert.strictEqual(tray.items["light.living_lr1"].sub, "off");
+  const origHeaderNode = trayEl.children[0];
+  const origLr1Node = tray.items["light.living_lr1"].node;
+
+  // 1. WebSocket state_changed for known light updates live #tray in place without calling mergeEntities
+  mergeCalls = 0;
+  lastWs.onmessage({
+    data: JSON.stringify({
+      type: "event",
+      event: {
+        data: {
+          new_state: {
+            entity_id: "light.living_lr1",
+            state: "on",
+            attributes: { friendly_name: "Living Lamp", brightness: 255, supported_color_modes: ["brightness"] },
+          },
+        },
+      },
+    }),
+  });
+  tray = getTraySummary();
+  assert.strictEqual(mergeCalls, 0, "Known light WS event must not call mergeEntities");
+  assert.deepStrictEqual(tray.headers, ["Living \u00b7 1/1"]);
+  assert.strictEqual(tray.items["light.living_lr1"].sub, "100%");
+  assert.strictEqual(trayEl.children[0], origHeaderNode, "Header DOM node should update in place");
+  assert.strictEqual(tray.items["light.living_lr1"].node, origLr1Node, "Item DOM node should update in place");
+
+  // 2. WebSocket state_changed for brand-new light.* and switch.* merges them and survives follow-up REST poll
+  const brandNewLight = {
+    entity_id: "light.brand_new_lamp",
+    state: "on",
+    attributes: {
+      friendly_name: "Brand New Lamp",
+      brightness: 128,
+      supported_color_modes: ["brightness"],
+      suggested_area: "living_room",
+    },
+  };
+  const brandNewSwitch = {
+    entity_id: "switch.desk_fan",
+    state: "on",
+    attributes: {
+      friendly_name: "Desk Fan",
+      area_id: "living_room",
+    },
+  };
+  lastWs.onmessage({
+    data: JSON.stringify({
+      type: "event",
+      event: { data: { new_state: brandNewLight } },
+    }),
+  });
+  assert.strictEqual(mergeCalls, 1, "Unknown light WS event must trigger mergeEntities");
+  assert.ok(core.L.lights.some((l) => l.e === "light.brand_new_lamp"), "New light must be merged into L.lights");
+  tray = getTraySummary();
+  assert.deepStrictEqual(tray.headers, ["Living \u00b7 2/2"]);
+  assert.strictEqual(tray.items["light.brand_new_lamp"].name, "Brand New Lamp");
+  assert.strictEqual(tray.items["light.brand_new_lamp"].sub, "50%");
+
+  lastWs.onmessage({
+    data: JSON.stringify({
+      type: "event",
+      event: { data: { new_state: brandNewSwitch } },
+    }),
+  });
+  assert.strictEqual(mergeCalls, 2, "Unknown switch WS event must trigger mergeEntities");
+  assert.ok(core.L.lights.some((l) => l.e === "switch.desk_fan"), "New switch must be merged into L.lights");
+  tray = getTraySummary();
+  assert.deepStrictEqual(tray.headers, ["Living \u00b7 3/3"]);
+  assert.ok(tray.items["switch.desk_fan"], "New switch must appear in #tray");
+
+  // Follow-up REST poll with identical states (matching _prevSigs) keeps merged entities in L.lights and #tray
+  const statesAfterWs = [
+    {
+      entity_id: "light.living_lr1",
+      state: "on",
+      attributes: { friendly_name: "Living Lamp", brightness: 255, supported_color_modes: ["brightness"] },
+    },
+    brandNewLight,
+    brandNewSwitch,
+  ];
+  fetchHandler = () => ({
+    ok: true,
+    status: 200,
+    headers: makeHeaders({ ETag: '"etag-2"' }),
+    json: async () => statesAfterWs,
+  });
+  await bridge.poll();
+  assert.ok(core.L.lights.some((l) => l.e === "light.brand_new_lamp"));
+  assert.ok(core.L.lights.some((l) => l.e === "switch.desk_fan"));
+  tray = getTraySummary();
+  assert.deepStrictEqual(tray.headers, ["Living \u00b7 3/3"]);
+  assert.ok(tray.items["light.brand_new_lamp"]);
+  assert.ok(tray.items["switch.desk_fan"]);
+
+  // 3. Hidden entity WS event must stay excluded from L.lights and #tray
+  mergeCalls = 0;
+  lastWs.onmessage({
+    data: JSON.stringify({
+      type: "event",
+      event: {
+        data: {
+          new_state: {
+            entity_id: "light.secret_hidden",
+            state: "on",
+            attributes: { friendly_name: "Hidden Lamp", suggested_area: "living_room" },
+          },
+        },
+      },
+    }),
+  });
+  assert.strictEqual(mergeCalls, 0, "Hidden entity WS event must not call mergeEntities");
+  assert.strictEqual(core.L.lights.some((l) => l.e === "light.secret_hidden"), false, "Hidden entity must not enter L.lights");
+  tray = getTraySummary();
+  assert.strictEqual(tray.items["light.secret_hidden"], undefined, "Hidden entity must not appear in #tray");
+
+  // 4. In EDIT mode, WS events must NOT repaint or rebuild #tray
+  core.EDIT = true;
+  core._trayEls = null;
+  trayEl.innerHTML = "";
+  const focusedInput = makeNode("input");
+  focusedInput.className = "room-name-input";
+  trayEl.appendChild(focusedInput);
+  buildTrayEditCalls = 0;
+
+  lastWs.onmessage({
+    data: JSON.stringify({
+      type: "event",
+      event: {
+        data: {
+          new_state: {
+            entity_id: "light.living_lr1",
+            state: "off",
+            attributes: { friendly_name: "Living Lamp", supported_color_modes: ["brightness"] },
+          },
+        },
+      },
+    }),
+  });
+  assert.strictEqual(core.states["light.living_lr1"].state, "off");
+  assert.strictEqual(buildTrayEditCalls, 0, "WS event in EDIT mode must not call buildTrayEdit");
+  assert.strictEqual(trayEl.children.length, 1);
+  assert.strictEqual(trayEl.children[0], focusedInput, "Edit tray input must remain untouched");
+
+  // Exiting EDIT mode repaints live tray with updated state
+  core.EDIT = false;
+  core.paintTray();
+  tray = getTraySummary();
+  assert.deepStrictEqual(tray.headers, ["Living \u00b7 2/3"]);
+  assert.strictEqual(tray.items["light.living_lr1"].sub, "off");
+
+  // 5. _svc paints tray exactly once in live mode and skips paintTray in EDIT mode
+  let paintTrayCalls = 0;
+  const origPaintTray = MapCore.prototype.paintTray;
+  core.paintTray = function() {
+    paintTrayCalls += 1;
+    return origPaintTray.call(this);
+  };
+  core.ha = {
+    connected: true,
+    callService: async () => {},
+    refresh: async (eid) => {
+      core.states[eid] = {
+        entity_id: eid,
+        state: "on",
+        attributes: { friendly_name: "Living Lamp", brightness: 204, supported_color_modes: ["brightness"] },
+      };
+    },
+  };
+  const okLive = await core._svc("turn_on", { entity_id: "light.living_lr1" });
+  assert.strictEqual(okLive, true);
+  assert.strictEqual(paintTrayCalls, 1, "_svc must paint live #tray exactly once");
+
+  core.EDIT = true;
+  paintTrayCalls = 0;
+  buildTrayEditCalls = 0;
+  const okEdit = await core._svc("turn_off", { entity_id: "light.living_lr1" });
+  assert.strictEqual(okEdit, true);
+  assert.strictEqual(paintTrayCalls, 0, "_svc in EDIT mode must not call paintTray");
+  assert.strictEqual(buildTrayEditCalls, 0, "_svc in EDIT mode must not call buildTrayEdit");
+})().catch((e) => {
+  console.error(e);
+  process.exit(1);
+});
+"""
+        proc = subprocess.run(
+            [node, "-e", js_test, os.path.join(DECK_DIR, "amap_es56.js")],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(proc.returncode, 0, f"WS paintEntity integration test failed:\n{proc.stdout}\n{proc.stderr}")
+
     def test_cold_boot_lamp_seeding_and_reduced_motion_guards(self):
         try:
             from playwright.sync_api import sync_playwright
