@@ -217,6 +217,7 @@ class RfmapInferenceWorker:
         )
         self._last_active_room: Optional[str] = None
         self._last_overall_state: Optional[str] = None
+        self._last_reason: Optional[str] = None
         self._event_log_status: str = EVENT_LOG_OK
         self._event_log_error: Optional[str] = None
         self._event_log_errno: Optional[int] = None
@@ -317,6 +318,7 @@ class RfmapInferenceWorker:
             state_changed = (
                 result["overall_state"] != self._last_overall_state
                 or result["active_room"] != self._last_active_room
+                or result["reason"] != self._last_reason
             )
             if state_changed:
                 append_res = self._events_writer.try_append(
@@ -330,8 +332,10 @@ class RfmapInferenceWorker:
                     }
                 )
                 self._record_event_log_result(append_res)
-                self._last_overall_state = result["overall_state"]
-                self._last_active_room = result["active_room"]
+                if append_res.ok:
+                    self._last_overall_state = result["overall_state"]
+                    self._last_active_room = result["active_room"]
+                    self._last_reason = result["reason"]
 
             result["event_log"] = self._event_log_health()
             write_json_atomic(self.state_path, result, mode=0o640)
