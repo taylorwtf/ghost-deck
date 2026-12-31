@@ -35,6 +35,24 @@ def _make_script(path, mode=0o700, content="#!/bin/sh\n"):
     os.chmod(path, mode)
 
 
+def _make_trusted_wifi_motion_lab(deck_dir):
+    """Create wifi_motion_lab.py and its five required imported modules under trusted modes."""
+    lab_dir = os.path.join(deck_dir, "lab")
+    os.makedirs(lab_dir, mode=0o700, exist_ok=True)
+    os.chmod(lab_dir, 0o700)
+    lab_script = os.path.join(lab_dir, "wifi_motion_lab.py")
+    _make_script(lab_script, 0o700, content="#!/usr/bin/env python3\n")
+    for mod_path in (
+        os.path.join(lab_dir, "runtime.py"),
+        os.path.join(lab_dir, "validation.py"),
+        os.path.join(lab_dir, "terminal_layout.py"),
+        os.path.join(lab_dir, "wifi_sockets.py"),
+        os.path.join(deck_dir, "terminal_layout.py"),
+    ):
+        _make_script(mod_path, 0o600, content="TRUSTED = True\n")
+    return lab_script
+
+
 class TestDeckSupervisorTrustChecks(unittest.TestCase):
     def setUp(self):
         self.tmpdir = tempfile.TemporaryDirectory()
@@ -150,8 +168,7 @@ class TestDeckSupervisorTrustChecks(unittest.TestCase):
         self.assertTrue(ok, err)
 
     def test_wifi_motion_lab_target_checks_deck_lab_and_script(self):
-        lab_script = os.path.join(self.deck, "lab", "wifi_motion_lab.py")
-        _make_script(lab_script, 0o700)
+        lab_script = _make_trusted_wifi_motion_lab(self.deck)
         ok, err = deck_supervisor.check_wifi_motion_lab_target(
             lab_script, expected_uid=self.uid
         )
@@ -179,6 +196,210 @@ class TestDeckSupervisorTrustChecks(unittest.TestCase):
         )
         self.assertFalse(ok)
         self.assertIn("symlink", err)
+
+    def test_wifi_motion_lab_target_checks_repo_root_and_imported_modules(self):
+        repo_root = os.path.join(self.tmpdir.name, "repo")
+        deck_dir = os.path.join(repo_root, "deck")
+        os.makedirs(deck_dir, mode=0o700)
+        os.chmod(repo_root, 0o700)
+        os.chmod(deck_dir, 0o700)
+        lab_script = _make_trusted_wifi_motion_lab(deck_dir)
+        lab_dir = os.path.dirname(lab_script)
+
+        ok, err = deck_supervisor.check_wifi_motion_lab_target(
+            lab_script, expected_uid=self.uid
+        )
+        self.assertTrue(ok, err)
+
+        # Untrusted repo_root rejected
+        os.chmod(repo_root, 0o770)
+        ok, err = deck_supervisor.check_wifi_motion_lab_target(
+            lab_script, expected_uid=self.uid
+        )
+        self.assertFalse(ok)
+        self.assertIn("repo root", err)
+        os.chmod(repo_root, 0o700)
+
+        sym_repo = os.path.join(self.tmpdir.name, "sym_repo")
+        os.symlink(repo_root, sym_repo)
+        ok, err = deck_supervisor.check_wifi_motion_lab_target(
+            os.path.join(sym_repo, "deck", "lab", "wifi_motion_lab.py"),
+            expected_uid=self.uid,
+        )
+        self.assertFalse(ok)
+        self.assertIn("symlink", err)
+
+        # Imported module checks (unsafe mode, symlink, missing)
+        for mod_path in (
+            os.path.join(lab_dir, "runtime.py"),
+            os.path.join(lab_dir, "validation.py"),
+            os.path.join(lab_dir, "terminal_layout.py"),
+            os.path.join(lab_dir, "wifi_sockets.py"),
+            os.path.join(deck_dir, "terminal_layout.py"),
+        ):
+            os.chmod(mod_path, 0o666)
+            ok, err = deck_supervisor.check_wifi_motion_lab_target(
+                lab_script, expected_uid=self.uid
+            )
+            self.assertFalse(ok, "expected rejection for world-writable %s" % mod_path)
+            self.assertIn("group/world-writable", err)
+            os.chmod(mod_path, 0o600)
+
+            bak = mod_path + ".bak"
+            os.rename(mod_path, bak)
+            ok, _ = deck_supervisor.check_wifi_motion_lab_target(
+                lab_script, expected_uid=self.uid
+            )
+            self.assertFalse(ok, "expected rejection for missing %s" % mod_path)
+            os.symlink(bak, mod_path)
+            ok, err = deck_supervisor.check_wifi_motion_lab_target(
+                lab_script, expected_uid=self.uid
+            )
+            self.assertFalse(ok, "expected rejection for symlinked %s" % mod_path)
+            self.assertIn("symlink", err)
+            os.unlink(mod_path)
+            os.rename(bak, mod_path)
+
+        # Optional __init__.py checks
+        lab_init = os.path.join(lab_dir, "__init__.py")
+        deck_init = os.path.join(deck_dir, "__init__.py")
+        _make_script(lab_init, 0o600, content="# init\n")
+        _make_script(deck_init, 0o600, content="# init\n")
+        ok, err = deck_supervisor.check_wifi_motion_lab_target(
+            lab_script, expected_uid=self.uid
+        )
+        self.assertTrue(ok, err)
+
+        os.chmod(lab_init, 0o666)
+        ok, err = deck_supervisor.check_wifi_motion_lab_target(
+            lab_script, expected_uid=self.uid
+        )
+        self.assertFalse(ok)
+        self.assertIn("group/world-writable", err)
+        os.unlink(lab_init)
+
+        os.unlink(deck_init)
+        os.symlink(os.path.join(self.tmpdir.name, "dangling_init.py"), deck_init)
+        ok, err = deck_supervisor.check_wifi_motion_lab_target(
+            lab_script, expected_uid=self.uid
+        )
+        self.assertFalse(ok)
+        self.assertIn("symlink", err)
+        os.unlink(deck_init)
+
+    def test_wifi_motion_lab_target_checks_pycache_and_pyc_files(self):
+        lab_script = _make_trusted_wifi_motion_lab(self.deck)
+        lab_dir = os.path.dirname(lab_script)
+        lab_cache = os.path.join(lab_dir, "__pycache__")
+        deck_cache = os.path.join(self.deck, "__pycache__")
+
+        # Empty 0700 __pycache__ directories pass
+        os.makedirs(lab_cache, mode=0o700)
+        os.chmod(lab_cache, 0o700)
+        os.makedirs(deck_cache, mode=0o700)
+        os.chmod(deck_cache, 0o700)
+        ok, err = deck_supervisor.check_wifi_motion_lab_target(
+            lab_script, expected_uid=self.uid
+        )
+        self.assertTrue(ok, err)
+
+        # Trusted 0700/__pycache__ with 0600 .pyc files passes
+        lab_pyc = os.path.join(lab_cache, "wifi_sockets.cpython-312.pyc")
+        deck_pyc = os.path.join(deck_cache, "terminal_layout.cpython-312.pyc")
+        _make_script(lab_pyc, 0o600, content="trusted")
+        _make_script(deck_pyc, 0o600, content="trusted")
+        ok, err = deck_supervisor.check_wifi_motion_lab_target(
+            lab_script, expected_uid=self.uid
+        )
+        self.assertTrue(ok, err)
+
+        # Group/world-writable __pycache__ rejected
+        for cache_dir in (lab_cache, deck_cache):
+            for bad_mode in (0o770, 0o777):
+                os.chmod(cache_dir, bad_mode)
+                ok, err = deck_supervisor.check_wifi_motion_lab_target(
+                    lab_script, expected_uid=self.uid
+                )
+                self.assertFalse(ok)
+                self.assertIn("group/world-writable", err)
+            os.chmod(cache_dir, 0o700)
+
+        # Untrusted .pyc inside __pycache__ rejected
+        for pyc_path in (lab_pyc, deck_pyc):
+            os.chmod(pyc_path, 0o777)
+            ok, err = deck_supervisor.check_wifi_motion_lab_target(
+                lab_script, expected_uid=self.uid
+            )
+            self.assertFalse(ok)
+            self.assertIn("group/world-writable", err)
+            os.chmod(pyc_path, 0o600)
+
+        # Symlinked .pyc inside __pycache__ rejected
+        sym_pyc = os.path.join(lab_cache, "sym.pyc")
+        os.symlink(lab_pyc, sym_pyc)
+        ok, err = deck_supervisor.check_wifi_motion_lab_target(
+            lab_script, expected_uid=self.uid
+        )
+        self.assertFalse(ok)
+        self.assertIn("symlink", err)
+        os.unlink(sym_pyc)
+
+        # Nested subdirectory inside __pycache__ rejected
+        nested_dir = os.path.join(lab_cache, "nested")
+        os.makedirs(nested_dir, mode=0o700)
+        os.chmod(nested_dir, 0o700)
+        ok, err = deck_supervisor.check_wifi_motion_lab_target(
+            lab_script, expected_uid=self.uid
+        )
+        self.assertFalse(ok)
+        self.assertIn("not a regular file", err)
+        os.rmdir(nested_dir)
+
+        # Symlinked __pycache__ (including dangling) rejected
+        os.unlink(lab_pyc)
+        os.rmdir(lab_cache)
+        os.symlink(os.path.join(self.tmpdir.name, "missing_cache"), lab_cache)
+        ok, err = deck_supervisor.check_wifi_motion_lab_target(
+            lab_script, expected_uid=self.uid
+        )
+        self.assertFalse(ok)
+        self.assertIn("symlink", err)
+        os.unlink(lab_cache)
+
+        os.unlink(deck_pyc)
+        os.rmdir(deck_cache)
+        os.symlink(os.path.join(self.tmpdir.name, "missing_deck_cache"), deck_cache)
+        ok, err = deck_supervisor.check_wifi_motion_lab_target(
+            lab_script, expected_uid=self.uid
+        )
+        self.assertFalse(ok)
+        self.assertIn("symlink", err)
+        os.unlink(deck_cache)
+
+        # Direct .pyc files in lab_dir or deck_dir
+        direct_pyc = os.path.join(lab_dir, "wifi_sockets.pyc")
+        _make_script(direct_pyc, 0o600, content="trusted")
+        ok, err = deck_supervisor.check_wifi_motion_lab_target(
+            lab_script, expected_uid=self.uid
+        )
+        self.assertTrue(ok, err)
+
+        os.chmod(direct_pyc, 0o666)
+        ok, err = deck_supervisor.check_wifi_motion_lab_target(
+            lab_script, expected_uid=self.uid
+        )
+        self.assertFalse(ok)
+        self.assertIn("group/world-writable", err)
+        os.unlink(direct_pyc)
+
+        sym_direct_pyc = os.path.join(self.deck, "terminal_layout.pyc")
+        os.symlink(os.path.join(self.tmpdir.name, "missing_direct.pyc"), sym_direct_pyc)
+        ok, err = deck_supervisor.check_wifi_motion_lab_target(
+            lab_script, expected_uid=self.uid
+        )
+        self.assertFalse(ok)
+        self.assertIn("symlink", err)
+        os.unlink(sym_direct_pyc)
 
 
 class TestDeckSupervisorCycleAndRegressions(unittest.TestCase):
@@ -293,8 +514,7 @@ class TestDeckSupervisorCycleAndRegressions(unittest.TestCase):
     def test_relaunches_all_core_daemons_optional_ble_lab_and_kiosk(self):
         ble_script = os.path.join(self.deck, "ble_poll.sh")
         _make_script(ble_script, 0o700)
-        lab_script = os.path.join(self.deck, "lab", "wifi_motion_lab.py")
-        _make_script(lab_script, 0o700)
+        lab_script = _make_trusted_wifi_motion_lab(self.deck)
         lab_flag = os.path.join(self.deck, "lab", ".enable_wifi_motion_lab")
         _make_script(lab_flag, 0o700, content="1\n")
 
@@ -342,8 +562,7 @@ class TestDeckSupervisorCycleAndRegressions(unittest.TestCase):
         )
 
     def test_wifi_motion_lab_log_samples_env_override(self):
-        lab_script = os.path.join(self.deck, "lab", "wifi_motion_lab.py")
-        _make_script(lab_script, 0o700)
+        lab_script = _make_trusted_wifi_motion_lab(self.deck)
         self._populate_all_core_and_kiosk_running()
 
         spawned = []
@@ -979,8 +1198,7 @@ class TestDeckSupervisorBatteryLoadShedding(unittest.TestCase):
 
     def test_drop_to_7_sheds_wifi_motion_lab_and_restores_at_22(self):
         self.assertIn("lab/wifi_motion_lab.py", deck_supervisor.SHED_DAEMON_REL)
-        lab_script = os.path.join(self.deck, "lab", "wifi_motion_lab.py")
-        _make_script(lab_script, 0o700, content="#!/usr/bin/env python3\n")
+        lab_script = _make_trusted_wifi_motion_lab(self.deck)
 
         # Populate all core daemons + running wifi_motion_lab.py (launched with --transitions-only)
         pid_by_rel = self._populate_procs(include_kiosk=True)
