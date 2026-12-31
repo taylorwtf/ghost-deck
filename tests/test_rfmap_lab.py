@@ -54,6 +54,7 @@ from deck.lab.rfmap.floorplan import (
     FloorplanConfig,
     Point3D,
     ROOM_IDS,
+    RoomVolume,
     fresnel_radius_m,
     fresnel_room_intersection_score,
     point_in_polygon_2d,
@@ -231,6 +232,245 @@ class TestFloorplanGeometry(unittest.TestCase):
         self.assertEqual(
             fresnel_room_intersection_score(patio, fp.tablet_anchor, ap), 0.0
         )
+
+    def test_rejects_degenerate_self_intersecting_and_overflowing_room_polygons(self) -> None:
+        base_fp = FloorplanConfig.default().to_dict()
+
+        bad_polygons: List[Tuple[str, List[List[float]]]] = [
+            # Collinear (exact and floating-point)
+            ("collinear_horizontal", [[0.0, 0.0], [100.0, 0.0], [200.0, 0.0]]),
+            ("collinear_diagonal", [[0.0, 0.0], [30.0, 30.0], [60.0, 60.0]]),
+            ("collinear_float", [[0.0, 0.0], [0.3, 0.3], [0.6, 0.6]]),
+            # Collapsed / single-point
+            ("collapsed_point", [[100.0, 100.0], [100.0, 100.0], [100.0, 100.0]]),
+            ("collapsed_segment", [[0.0, 0.0], [100.0, 0.0], [100.0, 0.0], [0.0, 0.0]]),
+            # Symmetric bowtie (zero signed area, crossing non-adjacent edges)
+            ("symmetric_bowtie", [[0.0, 0.0], [200.0, 200.0], [200.0, 0.0], [0.0, 200.0]]),
+            # Asymmetric bowtie (non-zero signed area, crossing non-adjacent edges)
+            ("asymmetric_bowtie", [[0.0, 0.0], [400.0, 400.0], [400.0, 0.0], [0.0, 100.0]]),
+            # Figure-8 touching at a shared interior vertex
+            (
+                "figure8_touch",
+                [[0.0, 0.0], [200.0, 0.0], [100.0, 100.0], [200.0, 200.0], [0.0, 200.0], [100.0, 100.0]],
+            ),
+            # Overflowing coordinates (area_m2 / centroid_m overflow to inf/nan)
+            ("overflow_1e155", [[0.0, 0.0], [1e155, 0.0], [1e155, 1e155]]),
+            ("overflow_centroid_1e105", [[0.0, 0.0], [1e105, 0.0], [1e105, 1e105]]),
+        ]
+
+        for label, poly in bad_polygons:
+            payload = dict(
+                base_fp,
+                rooms=[{"id": "bad_room", "name": "Bad Room", "p": poly}],
+            )
+            with self.assertRaises(ValueError, msg=f"from_dict should reject {label}"):
+                FloorplanConfig.from_dict(payload)
+
+            poly_t = tuple((float(p[0]), float(p[1])) for p in poly)
+            poly_m = tuple((p[0] / 100.0, p[1] / 100.0) for p in poly_t)
+            with self.assertRaises(ValueError, msg=f"RoomVolume should reject {label}"):
+                RoomVolume(
+                    room_id="bad_room",
+                    name="Bad Room",
+                    polygon_plan=poly_t,
+                    polygon_m=poly_m,
+                    z_min_m=0.0,
+                    z_max_m=2.6,
+                )
+
+            # resolve_calibration_floorplan fails closed to (default, False)
+            resolved_fp, valid = resolve_calibration_floorplan({"floorplan": payload})
+            self.assertFalse(valid, msg=f"resolve_calibration_floorplan should reject {label}")
+            self.assertEqual(len(resolved_fp.rooms), 8)
+
+    def test_valid_concave_bedroom_roundtrip_parity(self) -> None:
+        fp = FloorplanConfig.default(ceiling_z_m=2.6)
+        roundtrip = FloorplanConfig.from_dict(fp.to_dict())
+        bedroom = roundtrip.get_room("bedroom")
+        self.assertIsNotNone(bedroom)
+        assert bedroom is not None
+        self.assertAlmostEqual(bedroom.area_m2, 21.0, places=4)
+        self.assertAlmostEqual(bedroom.volume_m3, 21.0 * 2.6, places=4)
+        self.assertTrue(bedroom.contains_point(Point3D(3.2, 3.0, 1.2)))
+        self.assertFalse(bedroom.contains_point(Point3D(5.5, 3.2, 1.2)))
+
+    def test_direct_constructors_validate_geometry_bounds_and_types(self) -> None:
+        valid_pt = Point3D(1.0, 2.0, 3.0)
+        valid_ap = APAnchor(bssid="aa:bb:cc:dd:ee:01", position=valid_pt, freq_mhz=2437.0)
+        valid_poly_plan = ((0.0, 0.0), (200.0, 0.0), (200.0, 200.0), (0.0, 200.0))
+        valid_poly_m = ((0.0, 0.0), (2.0, 0.0), (2.0, 2.0), (0.0, 2.0))
+        valid_room = RoomVolume(
+            room_id="r1",
+            name="Room 1",
+            polygon_plan=valid_poly_plan,
+            polygon_m=valid_poly_m,
+            z_min_m=0.0,
+            z_max_m=2.6,
+        )
+
+        # Point3D direct constructor
+        for coords in (
+            (float("nan"), 0.0, 0.0),
+            (0.0, float("inf"), 0.0),
+            (0.0, 0.0, float("-inf")),
+            (True, 0.0, 0.0),
+            (0.0, False, 0.0),
+            ("1.0", 0.0, 0.0),
+            (None, 0.0, 0.0),
+        ):
+            with self.assertRaises(ValueError, msg=f"Point3D should reject {coords!r}"):
+                Point3D(*coords)  # type: ignore[arg-type]
+
+        # APAnchor direct constructor
+        for kwargs in (
+            {"bssid": "", "position": valid_pt},
+            {"bssid": "   ", "position": valid_pt},
+            {"bssid": 123, "position": valid_pt},
+            {"bssid": "aa:bb", "position": (1.0, 2.0, 3.0)},
+            {"bssid": "aa:bb", "position": valid_pt, "freq_mhz": 0.0},
+            {"bssid": "aa:bb", "position": valid_pt, "freq_mhz": -2437.0},
+            {"bssid": "aa:bb", "position": valid_pt, "freq_mhz": float("nan")},
+            {"bssid": "aa:bb", "position": valid_pt, "freq_mhz": float("inf")},
+            {"bssid": "aa:bb", "position": valid_pt, "freq_mhz": True},
+            {"bssid": "aa:bb", "position": valid_pt, "label": 42},
+        ):
+            with self.assertRaises(ValueError, msg=f"APAnchor should reject {kwargs!r}"):
+                APAnchor(**kwargs)  # type: ignore[arg-type]
+
+        # RoomVolume direct constructor
+        base_room_kwargs: Dict[str, Any] = {
+            "room_id": "r1",
+            "name": "Room 1",
+            "polygon_plan": valid_poly_plan,
+            "polygon_m": valid_poly_m,
+            "z_min_m": 0.0,
+            "z_max_m": 2.6,
+        }
+        for overrides in (
+            {"room_id": ""},
+            {"room_id": "   "},
+            {"room_id": 123},
+            {"name": ""},
+            {"name": None},
+            {"z_min_m": 2.6, "z_max_m": 2.6},
+            {"z_min_m": 3.0, "z_max_m": 2.6},
+            {"z_min_m": float("nan"), "z_max_m": 2.6},
+            {"z_min_m": 0.0, "z_max_m": float("inf")},
+            {"z_min_m": False, "z_max_m": 2.6},
+            {"z_min_m": 0.0, "z_max_m": True},
+            {"z_min_m": -1e308, "z_max_m": 1e308},
+            {"polygon_m": ((0.0, 0.0), (1.0, 0.0))},
+            {"polygon_plan": ((0.0, 0.0), (1.0, 0.0))},
+            {"polygon_m": ((0.0, 0.0), (float("nan"), 0.0), (1.0, 1.0))},
+            {"polygon_m": ((0.0, 0.0), (True, 0.0), (1.0, 1.0))},
+        ):
+            kw = dict(base_room_kwargs, **overrides)
+            with self.assertRaises(ValueError, msg=f"RoomVolume should reject {overrides!r}"):
+                RoomVolume(**kw)
+
+        # FloorplanConfig direct constructor
+        base_fp_kwargs: Dict[str, Any] = {
+            "name": "Apartment",
+            "plan_rev": 1,
+            "grid": 25,
+            "units_per_meter": 100.0,
+            "ceiling_z_m": 2.6,
+            "tablet_anchor": valid_pt,
+            "rooms": (valid_room,),
+            "ap_anchors": {"aa:bb:cc:dd:ee:01": valid_ap},
+        }
+        for overrides in (
+            {"name": ""},
+            {"name": "   "},
+            {"name": 123},
+            {"plan_rev": True},
+            {"plan_rev": "1"},
+            {"grid": 0},
+            {"grid": -5},
+            {"grid": True},
+            {"units_per_meter": 0.0},
+            {"units_per_meter": True},
+            {"ceiling_z_m": -1.0},
+            {"ceiling_z_m": False},
+            {"tablet_anchor": (1.0, 2.0, 3.0)},
+            {"rooms": ()},
+            {"rooms": "not_rooms"},
+            {"rooms": ("not_a_room",)},
+            {"rooms": (valid_room, valid_room)},
+            {"ap_anchors": "not_a_dict"},
+            {"ap_anchors": {"": valid_ap}},
+            {"ap_anchors": {"aa:bb": "not_an_ap"}},
+        ):
+            kw = dict(base_fp_kwargs, **overrides)
+            with self.assertRaises(ValueError, msg=f"FloorplanConfig should reject {overrides!r}"):
+                FloorplanConfig(**kw)
+
+    def test_floorplan_default_rejects_invalid_inputs(self) -> None:
+        valid_ap = APAnchor(
+            bssid="aa:bb:cc:dd:ee:01",
+            position=Point3D(1.0, 2.0, 2.0),
+        )
+        for kwargs in (
+            {"units_per_meter": 0},
+            {"units_per_meter": -100.0},
+            {"units_per_meter": float("nan")},
+            {"units_per_meter": float("inf")},
+            {"units_per_meter": True},
+            {"units_per_meter": 1e-308},
+            {"ceiling_z_m": 0},
+            {"ceiling_z_m": -2.6},
+            {"ceiling_z_m": float("nan")},
+            {"ceiling_z_m": True},
+            {"tablet_anchor": ()},
+            {"tablet_anchor": (1.0, 2.0)},
+            {"tablet_anchor": (1.0, 2.0, 3.0, 4.0)},
+            {"tablet_anchor": "123"},
+            {"tablet_anchor": (True, 2.0, 3.0)},
+            {"tablet_anchor": (float("nan"), 2.0, 3.0)},
+            {"ap_anchors": "not_a_mapping"},
+            {"ap_anchors": {"": valid_ap}},
+            {"ap_anchors": {"aa:bb:cc:dd:ee:01": "not_an_ap"}},
+        ):
+            with self.assertRaises(
+                ValueError, msg=f"FloorplanConfig.default should reject {kwargs!r}"
+            ):
+                FloorplanConfig.default(**kwargs)  # type: ignore[arg-type]
+
+    def test_fresnel_room_intersection_score_raises_on_overflowing_links(self) -> None:
+        fp = FloorplanConfig.default()
+        living = fp.get_room("living_room")
+        assert living is not None
+
+        # Overflowing link_len (dx*dx -> inf)
+        ap_far = APAnchor(
+            bssid="aa:bb:cc:dd:ee:01",
+            position=Point3D(1e200, 0.0, 0.0),
+        )
+        with self.assertRaises(ValueError):
+            fresnel_room_intersection_score(living, Point3D(-1e200, 0.0, 0.0), ap_far)
+
+        # Overflowing dx (1e308 - (-1e308) -> inf)
+        ap_extreme = APAnchor(
+            bssid="aa:bb:cc:dd:ee:02",
+            position=Point3D(1e308, 0.0, 0.0),
+        )
+        with self.assertRaises(ValueError):
+            fresnel_room_intersection_score(
+                living, Point3D(-1e308, 0.0, 0.0), ap_extreme
+            )
+
+        # Finite link_len (~1e153), overflowing Fresnel radius r_f
+        ap_rf_overflow = APAnchor(
+            bssid="aa:bb:cc:dd:ee:03",
+            position=Point3D(1e153, 0.0, 0.0),
+        )
+        with self.assertRaises(ValueError):
+            fresnel_room_intersection_score(
+                living,
+                Point3D(0.0, 0.0, 0.0),
+                ap_rf_overflow,
+                zone_order=10**9,
+            )
 
 
 class TestRoomOccupancyModel(unittest.TestCase):

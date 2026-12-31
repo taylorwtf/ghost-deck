@@ -211,6 +211,109 @@ def _as_int(value: Any, field: str) -> int:
     return int(value)
 
 
+def _orient_2d(
+    p: Tuple[float, float],
+    q: Tuple[float, float],
+    r: Tuple[float, float],
+) -> float:
+    return (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])
+
+
+def _on_segment_2d(
+    p: Tuple[float, float],
+    q: Tuple[float, float],
+    r: Tuple[float, float],
+    eps: float = 1e-12,
+) -> bool:
+    return (
+        min(p[0], r[0]) - eps <= q[0] <= max(p[0], r[0]) + eps
+        and min(p[1], r[1]) - eps <= q[1] <= max(p[1], r[1]) + eps
+    )
+
+
+def _segments_intersect_2d(
+    a1: Tuple[float, float],
+    a2: Tuple[float, float],
+    b1: Tuple[float, float],
+    b2: Tuple[float, float],
+    eps: float = 1e-12,
+) -> bool:
+    """Return True if closed 2D segments [a1, a2] and [b1, b2] intersect."""
+    if (
+        max(a1[0], a2[0]) + eps < min(b1[0], b2[0])
+        or max(b1[0], b2[0]) + eps < min(a1[0], a2[0])
+        or max(a1[1], a2[1]) + eps < min(b1[1], b2[1])
+        or max(b1[1], b2[1]) + eps < min(a1[1], a2[1])
+    ):
+        return False
+    o1 = _orient_2d(a1, a2, b1)
+    o2 = _orient_2d(a1, a2, b2)
+    o3 = _orient_2d(b1, b2, a1)
+    o4 = _orient_2d(b1, b2, a2)
+    if not (
+        math.isfinite(o1)
+        and math.isfinite(o2)
+        and math.isfinite(o3)
+        and math.isfinite(o4)
+    ):
+        raise ValueError("polygon edge orientation overflow")
+    if ((o1 > eps and o2 < -eps) or (o1 < -eps and o2 > eps)) and (
+        (o3 > eps and o4 < -eps) or (o3 < -eps and o4 > eps)
+    ):
+        return True
+    if abs(o1) <= eps and _on_segment_2d(a1, b1, a2, eps):
+        return True
+    if abs(o2) <= eps and _on_segment_2d(a1, b2, a2, eps):
+        return True
+    if abs(o3) <= eps and _on_segment_2d(b1, a1, b2, eps):
+        return True
+    if abs(o4) <= eps and _on_segment_2d(b1, a2, b2, eps):
+        return True
+    return False
+
+
+def _polygon_has_self_intersection(polygon: Sequence[Tuple[float, float]]) -> bool:
+    """Return True if any two non-adjacent edges of a 2D polygon intersect."""
+    n = len(polygon)
+    if n < 4:
+        return False
+    for i in range(n):
+        a1 = polygon[i]
+        a2 = polygon[(i + 1) % n]
+        for j in range(i + 2, n):
+            if i == 0 and j == n - 1:
+                continue
+            b1 = polygon[j]
+            b2 = polygon[(j + 1) % n]
+            if _segments_intersect_2d(a1, a2, b1, b2):
+                return True
+    return False
+
+
+def _validate_polygon_2d(
+    polygon: Any,
+    field: str,
+) -> Tuple[Tuple[float, float], ...]:
+    if (
+        not isinstance(polygon, Sequence)
+        or isinstance(polygon, (str, bytes))
+        or len(polygon) < 3
+    ):
+        raise ValueError(f"{field} must be a sequence of at least 3 vertices")
+    pts: List[Tuple[float, float]] = []
+    for idx, pt in enumerate(polygon):
+        if (
+            not isinstance(pt, Sequence)
+            or isinstance(pt, (str, bytes))
+            or len(pt) != 2
+        ):
+            raise ValueError(f"{field}[{idx}] must be a 2-element coordinate pair")
+        px = _as_finite_float(pt[0], f"{field}[{idx}][0]")
+        py = _as_finite_float(pt[1], f"{field}[{idx}][1]")
+        pts.append((px, py))
+    return tuple(pts)
+
+
 @dataclasses.dataclass(frozen=True)
 class Point3D:
     """3D coordinate in meters."""
@@ -218,6 +321,11 @@ class Point3D:
     x: float
     y: float
     z: float
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "x", _as_finite_float(self.x, "Point3D.x"))
+        object.__setattr__(self, "y", _as_finite_float(self.y, "Point3D.y"))
+        object.__setattr__(self, "z", _as_finite_float(self.z, "Point3D.z"))
 
     def to_dict(self) -> Dict[str, float]:
         return {"x": round(self.x, 4), "y": round(self.y, 4), "z": round(self.z, 4)}
@@ -242,6 +350,17 @@ class APAnchor:
     position: Point3D
     freq_mhz: float = 2437.0
     label: str = ""
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.bssid, str) or not self.bssid.strip():
+            raise ValueError("APAnchor.bssid must be a non-empty string")
+        if not isinstance(self.position, Point3D):
+            raise ValueError("APAnchor.position must be a Point3D")
+        object.__setattr__(
+            self, "freq_mhz", _as_positive_float(self.freq_mhz, "APAnchor.freq_mhz")
+        )
+        if not isinstance(self.label, str):
+            raise ValueError("APAnchor.label must be a string")
 
     @property
     def wavelength_m(self) -> float:
@@ -288,6 +407,44 @@ class RoomVolume:
     polygon_m: Tuple[Tuple[float, float], ...]
     z_min_m: float
     z_max_m: float
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.room_id, str) or not self.room_id.strip():
+            raise ValueError("RoomVolume.room_id must be a non-empty string")
+        if not isinstance(self.name, str) or not self.name.strip():
+            raise ValueError("RoomVolume.name must be a non-empty string")
+        z_min = _as_finite_float(self.z_min_m, "RoomVolume.z_min_m")
+        z_max = _as_finite_float(self.z_max_m, "RoomVolume.z_max_m")
+        if not (z_min < z_max) or not math.isfinite(z_max - z_min):
+            raise ValueError("RoomVolume requires finite z_min_m < z_max_m")
+        object.__setattr__(self, "z_min_m", z_min)
+        object.__setattr__(self, "z_max_m", z_max)
+
+        poly_plan = _validate_polygon_2d(
+            self.polygon_plan, f"RoomVolume({self.room_id}).polygon_plan"
+        )
+        poly_m = _validate_polygon_2d(
+            self.polygon_m, f"RoomVolume({self.room_id}).polygon_m"
+        )
+        object.__setattr__(self, "polygon_plan", poly_plan)
+        object.__setattr__(self, "polygon_m", poly_m)
+
+        area = self.area_m2
+        if not math.isfinite(area) or area <= 1e-12:
+            raise ValueError(
+                f"RoomVolume '{self.room_id}' must have positive finite area_m2"
+            )
+        volume = self.volume_m3
+        if not math.isfinite(volume) or volume <= 0.0:
+            raise ValueError(
+                f"RoomVolume '{self.room_id}' must have positive finite volume_m3"
+            )
+        # Validate centroid_m finiteness (Point3D.__post_init__ checks x, y, z)
+        _ = self.centroid_m
+        if _polygon_has_self_intersection(self.polygon_m):
+            raise ValueError(
+                f"RoomVolume '{self.room_id}' polygon must not self-intersect"
+            )
 
     @property
     def area_m2(self) -> float:
@@ -378,10 +535,19 @@ def fresnel_room_intersection_score(
     dy = ap.position.y - tablet.y
     dz = ap.position.z - tablet.z
     link_len = math.sqrt(dx * dx + dy * dy + dz * dz)
+    if not (
+        math.isfinite(dx)
+        and math.isfinite(dy)
+        and math.isfinite(dz)
+        and math.isfinite(link_len)
+    ):
+        raise ValueError("Fresnel link length must be finite")
     if link_len <= 1e-9:
         return 1.0 if room.contains_point(tablet) else 0.0
 
     lam = ap.wavelength_m
+    if not math.isfinite(lam) or lam <= 0.0:
+        raise ValueError("Fresnel wavelength must be positive and finite")
     weighted_hits = 0.0
     total_weight = 0.0
 
@@ -395,11 +561,15 @@ def fresnel_room_intersection_score(
         d1 = link_len * t
         d2 = link_len * (1.0 - t)
         r_f = fresnel_radius_m(d1, d2, lam, zone_order=zone_order)
+        if not math.isfinite(r_f):
+            raise ValueError("Fresnel radius must be finite")
         # Weight central Fresnel region proportionally to its cross-sectional radius
         w = max(0.05, r_f)
         total_weight += w
 
         dist = room.distance_to_point_3d(pt)
+        if not math.isfinite(dist):
+            raise ValueError("Fresnel sample distance must be finite")
         if dist <= 1e-9:
             weighted_hits += w
         elif r_f > 1e-9 and dist < r_f:
@@ -426,8 +596,44 @@ class FloorplanConfig:
     ap_anchors: Dict[str, APAnchor] = dataclasses.field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        _as_positive_float(self.units_per_meter, "units_per_meter")
-        _as_positive_float(self.ceiling_z_m, "ceiling_z_m")
+        if not isinstance(self.name, str) or not self.name.strip():
+            raise ValueError("FloorplanConfig.name must be a non-empty string")
+        self.plan_rev = _as_int(self.plan_rev, "plan_rev")
+        self.grid = _as_int(self.grid, "grid")
+        if self.grid <= 0:
+            raise ValueError("grid must be > 0")
+        self.units_per_meter = _as_positive_float(
+            self.units_per_meter, "units_per_meter"
+        )
+        self.ceiling_z_m = _as_positive_float(self.ceiling_z_m, "ceiling_z_m")
+        if not isinstance(self.tablet_anchor, Point3D):
+            raise ValueError("tablet_anchor must be a Point3D")
+        if (
+            not isinstance(self.rooms, Sequence)
+            or isinstance(self.rooms, (str, bytes))
+            or not self.rooms
+        ):
+            raise ValueError("rooms must be a non-empty sequence of RoomVolume")
+        seen_ids: set[str] = set()
+        validated_rooms: List[RoomVolume] = []
+        for idx, room in enumerate(self.rooms):
+            if not isinstance(room, RoomVolume):
+                raise ValueError(f"rooms[{idx}] must be a RoomVolume")
+            if room.room_id in seen_ids:
+                raise ValueError(f"duplicate room id '{room.room_id}'")
+            seen_ids.add(room.room_id)
+            validated_rooms.append(room)
+        self.rooms = tuple(validated_rooms)
+        if not isinstance(self.ap_anchors, Mapping):
+            raise ValueError("ap_anchors must be a mapping")
+        validated_anchors: Dict[str, APAnchor] = {}
+        for bssid, anchor in self.ap_anchors.items():
+            if not isinstance(bssid, str) or not bssid.strip():
+                raise ValueError("ap_anchors key must be a non-empty string")
+            if not isinstance(anchor, APAnchor):
+                raise ValueError(f"ap_anchors[{bssid!r}] must be an APAnchor")
+            validated_anchors[bssid] = anchor
+        self.ap_anchors = validated_anchors
 
     @property
     def room_ids(self) -> Tuple[str, ...]:
@@ -492,12 +698,28 @@ class FloorplanConfig:
         ap_anchors: Optional[Mapping[str, APAnchor]] = None,
     ) -> "FloorplanConfig":
         """Build the default 8-room apartment config matching ``deck/amap_es56.js``."""
-        tx, ty, tz = tablet_anchor or DEFAULT_TABLET_ANCHOR_M
+        validated_units = _as_positive_float(units_per_meter, "units_per_meter")
+        validated_ceiling = _as_positive_float(ceiling_z_m, "ceiling_z_m")
+        if tablet_anchor is None:
+            tx, ty, tz = DEFAULT_TABLET_ANCHOR_M
+        else:
+            if (
+                not isinstance(tablet_anchor, Sequence)
+                or isinstance(tablet_anchor, (str, bytes))
+                or len(tablet_anchor) != 3
+            ):
+                raise ValueError(
+                    "tablet_anchor must be a 3-element coordinate sequence"
+                )
+            tx = _as_finite_float(tablet_anchor[0], "tablet_anchor[0]")
+            ty = _as_finite_float(tablet_anchor[1], "tablet_anchor[1]")
+            tz = _as_finite_float(tablet_anchor[2], "tablet_anchor[2]")
+
         volumes: List[RoomVolume] = []
         for raw in DEFAULT_AMAP_ROOMS:
             poly_plan = tuple((float(pt[0]), float(pt[1])) for pt in raw["p"])
             poly_m = tuple(
-                (pt[0] / units_per_meter, pt[1] / units_per_meter)
+                (pt[0] / validated_units, pt[1] / validated_units)
                 for pt in poly_plan
             )
             volumes.append(
@@ -507,19 +729,26 @@ class FloorplanConfig:
                     polygon_plan=poly_plan,
                     polygon_m=poly_m,
                     z_min_m=0.0,
-                    z_max_m=float(ceiling_z_m),
+                    z_max_m=validated_ceiling,
                 )
             )
-        anchors = {
-            k.strip().lower(): v for k, v in (ap_anchors or {}).items()
-        }
+        anchors: Dict[str, APAnchor] = {}
+        if ap_anchors is not None:
+            if not isinstance(ap_anchors, Mapping):
+                raise ValueError("ap_anchors must be a mapping")
+            for k, v in ap_anchors.items():
+                if not isinstance(k, str) or not k.strip():
+                    raise ValueError("ap_anchors key must be a non-empty string")
+                if not isinstance(v, APAnchor):
+                    raise ValueError(f"ap_anchors[{k!r}] must be an APAnchor")
+                anchors[k.strip().lower()] = v
         return cls(
             name="Apartment",
             plan_rev=DEFAULT_PLAN_REV,
             grid=DEFAULT_GRID,
-            units_per_meter=float(units_per_meter),
-            ceiling_z_m=float(ceiling_z_m),
-            tablet_anchor=Point3D(x=float(tx), y=float(ty), z=float(tz)),
+            units_per_meter=validated_units,
+            ceiling_z_m=validated_ceiling,
+            tablet_anchor=Point3D(x=tx, y=ty, z=tz),
             rooms=tuple(volumes),
             ap_anchors=anchors,
         )
