@@ -4378,6 +4378,308 @@ class TestWifiMotionLabNumericValidation(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, msg=f"stderr:\n{proc.stderr}")
         self.assertIn("--ewma-alpha", proc.stdout)
+        self.assertIn("--stale-metric-ttl-s", proc.stdout)
+
+
+class TestBoundedStaleMetricTtl(unittest.TestCase):
+    def test_stale_metric_ttl_config_default_and_validation(self):
+        cfg_default = wml.DetectorConfig(window_s=12.0)
+        self.assertEqual(
+            cfg_default.stale_metric_ttl_s,
+            12.0 * wml.DEFAULT_STALE_METRIC_TTL_MULTIPLIER,
+        )
+
+        cfg_explicit = wml.DetectorConfig(window_s=30.0, stale_metric_ttl_s=15.0)
+        self.assertEqual(cfg_explicit.stale_metric_ttl_s, 15.0)
+
+        for bad_ttl in (0, 0.0, -5.0, float("nan"), float("inf"), float("-inf"), True, False):
+            with self.subTest(bad_ttl=bad_ttl):
+                with self.assertRaises(ValueError):
+                    wml.DetectorConfig(stale_metric_ttl_s=bad_ttl)
+
+        args = wml.build_arg_parser().parse_args(["--stale-metric-ttl-s", "18.5"])
+        self.assertEqual(args.stale_metric_ttl_s, 18.5)
+
+    def test_associated_sparse_window_ttl_hold_expiry_and_recovery(self):
+        cfg = wml.DetectorConfig(
+            window_s=5.0,
+            short_window_s=2.0,
+            warmup_samples=4,
+            variance_threshold=1.5,
+            z_threshold=2.5,
+            stale_metric_ttl_s=10.0,
+        )
+        det = wml.MotionDetector(cfg)
+        bssid = "aa:bb:cc:dd:ee:01"
+
+        # Warm up and trigger MOTION with alternating RSSI
+        t = 100.0
+        for idx, rssi in enumerate((-55.0, -55.0, -55.0, -55.0, -45.0, -65.0)):
+            res = det.update(
+                t + idx * 0.5,
+                {"rssi_dbm": rssi, "source": "signal_poll", "bssid": bssid},
+            )
+        last_fresh_t = t + 5 * 0.5
+        self.assertEqual(res["state"], "MOTION")
+        self.assertEqual(res["link_status"], "LIVE")
+        self.assertFalse(res["metrics_stale"])
+        self.assertEqual(res["metrics_age_s"], 0.0)
+
+        # Sparse sample after window_s (5.0s) but within stale_metric_ttl_s (10.0s):
+        # holds prior MOTION metrics marked stale with monotonic age.
+        res_hold = det.update(
+            last_fresh_t + 6.0,
+            {"rssi_dbm": -55.0, "source": "signal_poll", "bssid": bssid},
+        )
+        self.assertEqual(res_hold["window_samples"], 1)
+        self.assertEqual(res_hold["state"], "MOTION")
+        self.assertEqual(res_hold["link_status"], "LIVE")
+        self.assertTrue(res_hold["warmup_complete"])
+        self.assertTrue(res_hold["metrics_stale"])
+        self.assertEqual(res_hold["metrics_age_s"], 6.0)
+        self.assertIsNotNone(res_hold["variance"])
+
+        # Another sparse sample past stale_metric_ttl_s (12.0s since last fresh metric):
+        # expires to STANDBY with STALE_METRICS_EXPIRED and null derived metrics.
+        res_exp = det.update(
+            last_fresh_t + 12.0,
+            {"rssi_dbm": -55.0, "source": "signal_poll", "bssid": bssid},
+        )
+        self.assertEqual(res_exp["state"], "STANDBY")
+        self.assertEqual(res_exp["link_status"], "STANDBY")
+        self.assertEqual(res_exp["reason"], "STALE_METRICS_EXPIRED")
+        self.assertTrue(res_exp["state_changed"])
+        self.assertFalse(res_exp["warmup_complete"])
+        self.assertTrue(res_exp["metrics_stale"])
+        self.assertEqual(res_exp["metrics_age_s"], 12.0)
+        self.assertIsNone(res_exp["variance"])
+        self.assertIsNone(res_exp["std_dbm"])
+        self.assertIsNone(res_exp["z_score"])
+        self.assertEqual(len(res_exp["bssid_vectors"]), 1)
+        self.assertIsNone(res_exp["bssid_vectors"][0]["short_var"])
+        self.assertIsNone(res_exp["bssid_vectors"][0]["z_score"])
+        self.assertIsNone(det._last_live_metrics_mono)
+
+        # Fresh quiet samples at 2 Hz re-warm and recover cleanly to STILL
+        recover_t = last_fresh_t + 13.0
+        for idx in range(4):
+            res_rec = det.update(
+                recover_t + idx * 0.5,
+                {"rssi_dbm": -55.0, "source": "signal_poll", "bssid": bssid},
+            )
+            if idx < 3:
+                self.assertEqual(res_rec["state"], "STANDBY")
+                self.assertEqual(res_rec["reason"], "WARMUP")
+                self.assertFalse(res_rec["warmup_complete"])
+            else:
+                self.assertEqual(res_rec["state"], "STILL")
+                self.assertEqual(res_rec["link_status"], "LIVE")
+                self.assertTrue(res_rec["warmup_complete"])
+                self.assertFalse(res_rec["metrics_stale"])
+                self.assertEqual(res_rec["metrics_age_s"], 0.0)
+
+    def test_unassociated_sparse_window_ttl_hold_expiry_and_recovery(self):
+        def make_scan(r1: float, r2: float, fresh: bool = True):
+            return {
+                "source": "scan_results",
+                "sensing_mode": "unassociated_scan",
+                "scan_fresh": fresh,
+                "ambient_bssids": [
+                    {"bssid": "aa:bb:cc:dd:ee:01", "rssi_dbm": r1},
+                    {"bssid": "aa:bb:cc:dd:ee:02", "rssi_dbm": r2},
+                ],
+            }
+
+        cfg = wml.DetectorConfig(
+            window_s=5.0,
+            short_window_s=2.0,
+            ambient_short_window_s=3.0,
+            ambient_warmup_samples=2,
+            variance_threshold=1.5,
+            z_threshold=2.5,
+            stale_metric_ttl_s=10.0,
+        )
+        det = wml.MotionDetector(cfg)
+
+        det.update(100.0, make_scan(-55.0, -60.0))
+        res_motion = det.update(101.0, make_scan(-45.0, -50.0))
+        self.assertEqual(res_motion["state"], "MOTION")
+        self.assertEqual(res_motion["link_status"], "LIVE")
+        self.assertFalse(res_motion["metrics_stale"])
+        self.assertEqual(res_motion["metrics_age_s"], 0.0)
+
+        # Sparse fresh scan at +6.0s (> window_s=5.0, <= ttl=10.0): holds MOTION marked stale
+        res_hold = det.update(107.0, make_scan(-55.0, -60.0))
+        self.assertEqual(res_hold["state"], "MOTION")
+        self.assertEqual(res_hold["link_status"], "LIVE")
+        self.assertTrue(res_hold["warmup_complete"])
+        self.assertTrue(res_hold["metrics_stale"])
+        self.assertEqual(res_hold["metrics_age_s"], 6.0)
+        self.assertIsNotNone(res_hold["variance"])
+
+        # Another sparse fresh scan at +12.5s since last fresh metric (> ttl=10.0):
+        # expires to STANDBY with STALE_SCAN_EXPIRED and null derived metrics.
+        res_exp = det.update(113.5, make_scan(-55.0, -60.0))
+        self.assertEqual(res_exp["state"], "STANDBY")
+        self.assertEqual(res_exp["link_status"], "STANDBY")
+        self.assertEqual(res_exp["reason"], "STALE_SCAN_EXPIRED")
+        self.assertTrue(res_exp["state_changed"])
+        self.assertFalse(res_exp["warmup_complete"])
+        self.assertTrue(res_exp["metrics_stale"])
+        self.assertEqual(res_exp["metrics_age_s"], 12.5)
+        self.assertIsNone(res_exp["variance"])
+        self.assertIsNone(res_exp["std_dbm"])
+        self.assertIsNone(res_exp["z_score"])
+        self.assertTrue(all(v["short_var"] is None and v["z_score"] is None for v in res_exp["bssid_vectors"]))
+        self.assertIsNone(det._last_ambient_result_mono)
+
+        # Fresh scans at normal cadence re-warm and recover to STILL
+        res_w = det.update(115.0, make_scan(-55.0, -60.0))
+        self.assertEqual(res_w["state"], "STANDBY")
+        self.assertEqual(res_w["reason"], "WARMUP")
+        res_ok = det.update(116.0, make_scan(-55.0, -60.0))
+        self.assertEqual(res_ok["state"], "STILL")
+        self.assertEqual(res_ok["link_status"], "LIVE")
+        self.assertFalse(res_ok["metrics_stale"])
+        self.assertEqual(res_ok["metrics_age_s"], 0.0)
+
+    def test_unassociated_scan_fresh_false_ttl_expiry_3000s_and_recovery(self):
+        def make_scan(r1: float, r2: float, fresh: bool):
+            return {
+                "source": "scan_results",
+                "sensing_mode": "unassociated_scan",
+                "scan_fresh": fresh,
+                "ambient_bssids": [
+                    {"bssid": "aa:bb:cc:dd:ee:01", "rssi_dbm": r1},
+                    {"bssid": "aa:bb:cc:dd:ee:02", "rssi_dbm": r2},
+                ],
+            }
+
+        cfg = wml.DetectorConfig(
+            window_s=10.0,
+            ambient_short_window_s=10.0,
+            ambient_warmup_samples=2,
+            variance_threshold=1.5,
+            z_threshold=2.5,
+            stale_metric_ttl_s=20.0,
+        )
+        det = wml.MotionDetector(cfg)
+
+        det.update(100.0, make_scan(-55.0, -60.0, fresh=True))
+        res_motion = det.update(105.0, make_scan(-45.0, -50.0, fresh=True))
+        self.assertEqual(res_motion["state"], "MOTION")
+        self.assertEqual(res_motion["link_status"], "LIVE")
+
+        # Within TTL (normal inter-scan pause): holds cached ambient output with monotonic age
+        res_cached = det.update(109.0, make_scan(-45.0, -50.0, fresh=False))
+        self.assertEqual(res_cached["state"], "MOTION")
+        self.assertEqual(res_cached["link_status"], "LIVE")
+        self.assertFalse(res_cached["metrics_stale"])
+        self.assertEqual(res_cached["metrics_age_s"], 4.0)
+
+        # Past TTL (25.0s > 20.0s): expires to STANDBY with STALE_SCAN_EXPIRED and null metrics
+        res_exp = det.update(130.0, make_scan(-45.0, -50.0, fresh=False))
+        self.assertEqual(res_exp["state"], "STANDBY")
+        self.assertEqual(res_exp["link_status"], "STANDBY")
+        self.assertEqual(res_exp["reason"], "STALE_SCAN_EXPIRED")
+        self.assertTrue(res_exp["state_changed"])
+        self.assertFalse(res_exp["warmup_complete"])
+        self.assertTrue(res_exp["metrics_stale"])
+        self.assertEqual(res_exp["metrics_age_s"], 25.0)
+        self.assertIsNone(res_exp["rssi_dbm"])
+        self.assertIsNone(res_exp["variance"])
+        self.assertIsNone(res_exp["std_dbm"])
+        self.assertIsNone(res_exp["z_score"])
+        self.assertEqual(res_exp["bssid_vectors"], [])
+
+        # Repeated scan_fresh=False calls up to 3000s stay STANDBY with STALE_SCAN_EXPIRED
+        for elapsed in (100.0, 600.0, 3000.0):
+            res_long = det.update(105.0 + elapsed, make_scan(-45.0, -50.0, fresh=False))
+            self.assertEqual(res_long["state"], "STANDBY")
+            self.assertEqual(res_long["link_status"], "STANDBY")
+            self.assertEqual(res_long["reason"], "STALE_SCAN_EXPIRED")
+            self.assertFalse(res_long["state_changed"])
+            self.assertIsNone(res_long["variance"])
+
+        # Recovery when fresh scans resume
+        res_w = det.update(3110.0, make_scan(-55.0, -60.0, fresh=True))
+        self.assertEqual(res_w["state"], "STANDBY")
+        self.assertEqual(res_w["reason"], "WARMUP")
+        res_rec = det.update(3115.0, make_scan(-55.0, -60.0, fresh=True))
+        self.assertEqual(res_rec["state"], "STILL")
+        self.assertEqual(res_rec["link_status"], "LIVE")
+        self.assertFalse(res_rec["metrics_stale"])
+        self.assertEqual(res_rec["metrics_age_s"], 0.0)
+
+    def test_daemon_persists_rfc8259_stale_fields_and_clears_recent_observations_on_expiry(self):
+        td = tempfile.mkdtemp(prefix="mlab_stale_ttl_")
+        self.addCleanup(shutil.rmtree, td, True)
+        state_file = os.path.join(td, "state.json")
+        events_file = os.path.join(td, "events.jsonl")
+
+        clock = {"mono": 100.0, "wall": 1_750_000_000.0}
+        rssi_box = {"val": -55.0}
+
+        class _StubSampler:
+            def sample(self):
+                return {
+                    "rssi_dbm": rssi_box["val"],
+                    "source": "signal_poll",
+                    "bssid": "aa:bb:cc:dd:ee:01",
+                }, None
+
+            def close(self):
+                pass
+
+        daemon = wml.WifiMotionLabDaemon(
+            sampler=_StubSampler(),  # type: ignore[arg-type]
+            detector=wml.MotionDetector(
+                wml.DetectorConfig(
+                    window_s=5.0,
+                    short_window_s=2.0,
+                    warmup_samples=2,
+                    stale_metric_ttl_s=10.0,
+                )
+            ),
+            state_path=state_file,
+            events_writer=wml.RotatingJsonlWriter(events_file, max_total_bytes=65536),
+            poll_hz=2.0,
+            log_samples=True,
+            state_heartbeat_s=0.0,
+            monotonic_fn=lambda: clock["mono"],
+            wall_time_fn=lambda: clock["wall"],
+            sleep_fn=lambda _s: None,
+        )
+
+        # Two fresh ticks to reach LIVE/STILL
+        for step_t in (100.0, 100.5):
+            clock["mono"] = step_t
+            clock["wall"] = 1_750_000_000.0 + (step_t - 100.0)
+            daemon.step()
+
+        # Sparse hold within TTL (t=106.5): must not append stale held observation
+        clock["mono"] = 106.5
+        clock["wall"] = 1_750_000_006.5
+        hold_doc = daemon.step()
+        self.assertTrue(hold_doc["metrics_stale"])
+        self.assertEqual(hold_doc["metrics_age_s"], 6.0)
+        self.assertEqual(hold_doc["thresholds"]["stale_metric_ttl_s"], 10.0)
+
+        # Expire past TTL (t=112.5): transitions to STANDBY and clears recent_observations
+        clock["mono"] = 112.5
+        clock["wall"] = 1_750_000_012.5
+        exp_doc = daemon.step()
+        self.assertEqual(exp_doc["state"], "STANDBY")
+        self.assertEqual(exp_doc["reason"], "STALE_METRICS_EXPIRED")
+        self.assertEqual(exp_doc["recent_observations"], [])
+
+        # Strict RFC-8259 JSON verification (no NaN/Inf)
+        persisted = wml.read_motion_state(state_file)
+        self.assertEqual(persisted["reason"], "STALE_METRICS_EXPIRED")
+        self.assertTrue(persisted["metrics_stale"])
+        self.assertEqual(persisted["metrics_age_s"], 12.0)
+        events = wml.read_motion_events(events_file, limit=20)
+        self.assertTrue(any(ev.get("reason") == "STALE_METRICS_EXPIRED" for ev in events))
 
 
 if __name__ == "__main__":

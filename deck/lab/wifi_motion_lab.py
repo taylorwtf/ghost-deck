@@ -147,6 +147,7 @@ DEFAULT_AMBIENT_TOP_K = 5
 MAX_BSSID_VECTORS = 32
 DEFAULT_AMBIENT_WARMUP_SAMPLES = 3
 DEFAULT_AMBIENT_SHORT_WINDOW_S = 20.0
+DEFAULT_STALE_METRIC_TTL_MULTIPLIER = 2.0
 MIN_AMBIENT_BSSIDS = 2
 
 MIN_VALID_RSSI_DBM = -120.0
@@ -788,6 +789,7 @@ class DetectorConfig:
     ambient_top_k: int = DEFAULT_AMBIENT_TOP_K
     ambient_warmup_samples: int = DEFAULT_AMBIENT_WARMUP_SAMPLES
     ambient_short_window_s: float = DEFAULT_AMBIENT_SHORT_WINDOW_S
+    stale_metric_ttl_s: Optional[float] = None
 
     def __post_init__(self) -> None:
         self.window_s = require_positive_float(self.window_s, "window_s")
@@ -808,6 +810,11 @@ class DetectorConfig:
         )
         self.ambient_short_window_s = require_positive_float(
             self.ambient_short_window_s, "ambient_short_window_s"
+        )
+        if self.stale_metric_ttl_s is None:
+            self.stale_metric_ttl_s = self.window_s * DEFAULT_STALE_METRIC_TTL_MULTIPLIER
+        self.stale_metric_ttl_s = require_positive_float(
+            self.stale_metric_ttl_s, "stale_metric_ttl_s"
         )
 
 
@@ -832,6 +839,7 @@ class MotionDetector:
         self._warmup_count: int = 0
         self._warmup_latched: bool = False
         self._last_live_metrics: Optional[Tuple[float, float, float]] = None
+        self._last_live_metrics_mono: Optional[float] = None
         self._reconnect_count: int = 0
         self._had_live_before: bool = False
         self.current_bssid: Optional[str] = None
@@ -843,6 +851,7 @@ class MotionDetector:
         self._ambient_windows: Dict[str, Deque[Tuple[float, float]]] = {}
         self._ambient_ewmas: Dict[str, float] = {}
         self._last_ambient_result: Optional[Dict[str, Any]] = None
+        self._last_ambient_result_mono: Optional[float] = None
         self._ambient_warmup_latched: bool = False
 
     def reset_window(self) -> None:
@@ -851,12 +860,29 @@ class MotionDetector:
         self._warmup_count = 0
         self._warmup_latched = False
         self._last_live_metrics = None
+        self._last_live_metrics_mono = None
 
     def reset_ambient_windows(self) -> None:
         self._ambient_windows.clear()
         self._ambient_ewmas.clear()
         self._last_ambient_result = None
+        self._last_ambient_result_mono = None
         self._ambient_warmup_latched = False
+
+    def _compute_stale_age(
+        self, mono_ts: float, last_fresh_mono: Optional[float]
+    ) -> Tuple[bool, Optional[float]]:
+        """Return (expired, rounded_age_s) against cfg.stale_metric_ttl_s using monotonic time."""
+        if (
+            last_fresh_mono is None
+            or not math.isfinite(mono_ts)
+            or not math.isfinite(last_fresh_mono)
+        ):
+            return True, None
+        raw_age = max(0.0, mono_ts - last_fresh_mono)
+        if not math.isfinite(raw_age):
+            return True, None
+        return raw_age > self.cfg.stale_metric_ttl_s, round(raw_age, 3)
 
     def _prior_baseline_std(self, prior_vals: Sequence[float]) -> float:
         """Compute sample standard deviation from prior window samples, floored by min_std_dbm."""
@@ -939,24 +965,66 @@ class MotionDetector:
                 "window_samples": 0,
                 "short_window_samples": 0,
                 "warmup_complete": False,
+                "metrics_stale": False,
+                "metrics_age_s": None,
                 "reconnect_count": self._reconnect_count,
             }
 
         # Between bounded scan intervals, hold prior ambient classification without duplicating samples;
-        # reject non-fresh scans when no live ambient baseline exists.
+        # expire to STANDBY once elapsed monotonic age exceeds stale_metric_ttl_s, and reject
+        # non-fresh scans when no live ambient baseline exists.
         if reading.get("scan_fresh") is False:
             if self._last_ambient_result is not None:
-                held = dict(self._last_ambient_result)
-                held["prev_state"] = prev_state
-                held["state_changed"] = False
-                held["ambient_bssid_count"] = ambient_count
-                if isinstance(held.get("bssid_vectors"), list):
-                    held["bssid_vectors"] = [dict(v) for v in held["bssid_vectors"]]
-                return held
+                expired, metrics_age_s = self._compute_stale_age(
+                    mono_ts, self._last_ambient_result_mono
+                )
+                if not expired:
+                    held = dict(self._last_ambient_result)
+                    held["prev_state"] = prev_state
+                    held["state_changed"] = False
+                    held["ambient_bssid_count"] = ambient_count
+                    held["metrics_stale"] = bool(held.get("metrics_stale", False))
+                    held["metrics_age_s"] = metrics_age_s
+                    if isinstance(held.get("bssid_vectors"), list):
+                        held["bssid_vectors"] = [dict(v) for v in held["bssid_vectors"]]
+                    return held
+                self.reset_ambient_windows()
+                self._link_status = "STANDBY"
+                self._state = "STANDBY"
+                self._reason = "STALE_SCAN_EXPIRED"
+                return {
+                    "state": self._state,
+                    "prev_state": prev_state,
+                    "state_changed": (self._state != prev_state or self._link_status != prev_link),
+                    "link_status": self._link_status,
+                    "reason": self._reason,
+                    "source": "scan_results",
+                    "sensing_mode": "unassociated_scan",
+                    "bssid": None,
+                    "roam_count": self.roam_count,
+                    "ambient_bssid_count": ambient_count,
+                    "rssi_dbm": None,
+                    "ewma_dbm": None,
+                    "variance": None,
+                    "std_dbm": None,
+                    "z_score": None,
+                    "bssid_vectors": [],
+                    "window_samples": 0,
+                    "short_window_samples": 0,
+                    "warmup_complete": False,
+                    "metrics_stale": True,
+                    "metrics_age_s": metrics_age_s,
+                    "reconnect_count": self._reconnect_count,
+                }
+            was_stale_expired = (
+                prev_state == "STANDBY"
+                and prev_link == "STANDBY"
+                and self._reason == "STALE_SCAN_EXPIRED"
+            )
             self.reset_ambient_windows()
             self._link_status = "STANDBY"
             self._state = "STANDBY"
-            self._reason = "STALE_SCAN_WITHOUT_BASELINE"
+            self._reason = "STALE_SCAN_EXPIRED" if was_stale_expired else "STALE_SCAN_WITHOUT_BASELINE"
             return {
                 "state": self._state,
                 "prev_state": prev_state,
@@ -977,6 +1045,8 @@ class MotionDetector:
                 "window_samples": 0,
                 "short_window_samples": 0,
                 "warmup_complete": False,
+                "metrics_stale": was_stale_expired,
+                "metrics_age_s": None,
                 "reconnect_count": self._reconnect_count,
             }
 
@@ -1129,13 +1199,60 @@ class MotionDetector:
                 "window_samples": total_full_samples,
                 "short_window_samples": total_short_samples,
                 "warmup_complete": False,
+                "metrics_stale": False,
+                "metrics_age_s": None,
                 "reconnect_count": self._reconnect_count,
             }
             self._last_ambient_result = dict(out)
+            self._last_ambient_result_mono = mono_ts
             return out
 
         if len(per_bssid_vars) < MIN_AMBIENT_BSSIDS:
-            # Severe post-warmup stall: hold prior live state without reverting to WARMUP
+            # Post-warmup sparse window: hold prior live metrics only within stale_metric_ttl_s;
+            # once expired, clear stale state and transition to STANDBY with null derived metrics.
+            expired, metrics_age_s = self._compute_stale_age(
+                mono_ts, self._last_ambient_result_mono
+            )
+            if expired:
+                self.reset_ambient_windows()
+                self._link_status = "STANDBY"
+                self._state = "STANDBY"
+                self._reason = "STALE_SCAN_EXPIRED"
+                expired_vectors = [
+                    {
+                        "bssid": v["bssid"],
+                        "freq_mhz": v.get("freq_mhz"),
+                        "rssi_dbm": v.get("rssi_dbm"),
+                        "ewma_dbm": v.get("ewma_dbm"),
+                        "short_var": None,
+                        "z_score": None,
+                    }
+                    for v in bssid_vectors
+                ]
+                return {
+                    "state": self._state,
+                    "prev_state": prev_state,
+                    "state_changed": (self._state != prev_state or self._link_status != prev_link),
+                    "link_status": self._link_status,
+                    "reason": self._reason,
+                    "source": "scan_results",
+                    "sensing_mode": "unassociated_scan",
+                    "bssid": None,
+                    "roam_count": self.roam_count,
+                    "ambient_bssid_count": ambient_count,
+                    "rssi_dbm": round(strongest_rssi, 3),
+                    "ewma_dbm": round(strongest_ewma, 3),
+                    "variance": None,
+                    "std_dbm": None,
+                    "z_score": None,
+                    "bssid_vectors": expired_vectors,
+                    "window_samples": total_full_samples,
+                    "short_window_samples": total_short_samples,
+                    "warmup_complete": False,
+                    "metrics_stale": True,
+                    "metrics_age_s": metrics_age_s,
+                    "reconnect_count": self._reconnect_count,
+                }
             prior = self._last_ambient_result or {}
             out = {
                 "state": self._state,
@@ -1157,6 +1274,8 @@ class MotionDetector:
                 "window_samples": total_full_samples,
                 "short_window_samples": total_short_samples,
                 "warmup_complete": True,
+                "metrics_stale": True,
+                "metrics_age_s": metrics_age_s,
                 "reconnect_count": self._reconnect_count,
             }
             self._last_ambient_result = dict(out)
@@ -1209,9 +1328,12 @@ class MotionDetector:
             "window_samples": total_full_samples,
             "short_window_samples": total_short_samples,
             "warmup_complete": True,
+            "metrics_stale": False,
+            "metrics_age_s": 0.0,
             "reconnect_count": self._reconnect_count,
         }
         self._last_ambient_result = dict(out)
+        self._last_ambient_result_mono = mono_ts
         return out
 
     def update(
@@ -1260,6 +1382,8 @@ class MotionDetector:
                 "window_samples": 0,
                 "short_window_samples": 0,
                 "warmup_complete": False,
+                "metrics_stale": False,
+                "metrics_age_s": None,
                 "reconnect_count": self._reconnect_count,
             }
 
@@ -1397,6 +1521,8 @@ class MotionDetector:
                 "window_samples": len(full_vals),
                 "short_window_samples": len(short_vals),
                 "warmup_complete": False,
+                "metrics_stale": False,
+                "metrics_age_s": None,
                 "reconnect_count": self._reconnect_count,
             }
             for extra in ("link_speed_mbps", "noise_dbm", "frequency_mhz", "link_quality", "interface", "wpa_state"):
@@ -1411,7 +1537,62 @@ class MotionDetector:
         elif len(full_vals) >= min_var_samples:
             var_vals = full_vals[-max(min_var_samples, int(self.cfg.warmup_samples)):]
         else:
-            # Severe post-warmup stall: hold prior live state without emitting WARMUP
+            # Post-warmup sparse window: hold prior live metrics only within stale_metric_ttl_s;
+            # once expired, clear stale state and transition to STANDBY with null derived metrics.
+            expired, metrics_age_s = self._compute_stale_age(
+                mono_ts, self._last_live_metrics_mono
+            )
+            if expired:
+                ewma_snapshot = round(self._ewma, 3) if self._ewma is not None else None
+                self.reset_window()
+                self._link_status = "STANDBY"
+                self._state = "STANDBY"
+                self._reason = "STALE_METRICS_EXPIRED"
+                expired_vectors: List[Dict[str, Any]] = (
+                    [
+                        {
+                            "bssid": bssid,
+                            "freq_mhz": assoc_freq_mhz,
+                            "rssi_dbm": round(rssi, 3),
+                            "ewma_dbm": ewma_snapshot,
+                            "short_var": None,
+                            "z_score": None,
+                        }
+                    ]
+                    if bssid is not None
+                    else []
+                )
+                out = {
+                    "state": self._state,
+                    "prev_state": prev_state,
+                    "state_changed": (self._state != prev_state or self._link_status != prev_link),
+                    "link_status": self._link_status,
+                    "reason": self._reason,
+                    "source": reading.get("source", "unknown"),
+                    "sensing_mode": "associated",
+                    "bssid": bssid,
+                    "roam_count": self.roam_count,
+                    "roam_guard_active": roam_guard_active,
+                    "degraded_reason": degraded_reason,
+                    "ambient_bssid_count": 0,
+                    "rssi_dbm": round(rssi, 3),
+                    "ewma_dbm": ewma_snapshot,
+                    "variance": None,
+                    "std_dbm": None,
+                    "z_score": None,
+                    "bssid_vectors": expired_vectors,
+                    "window_samples": len(full_vals),
+                    "short_window_samples": len(short_vals),
+                    "warmup_complete": False,
+                    "metrics_stale": True,
+                    "metrics_age_s": metrics_age_s,
+                    "reconnect_count": self._reconnect_count,
+                }
+                for extra in ("link_speed_mbps", "noise_dbm", "frequency_mhz", "link_quality", "interface", "wpa_state"):
+                    if extra in reading:
+                        out[extra] = reading[extra]
+                return out
+
             held_var, held_std, held_z = (
                 self._last_live_metrics if self._last_live_metrics is not None else (None, None, None)
             )
@@ -1451,6 +1632,8 @@ class MotionDetector:
                 "window_samples": len(full_vals),
                 "short_window_samples": len(short_vals),
                 "warmup_complete": True,
+                "metrics_stale": True,
+                "metrics_age_s": metrics_age_s,
                 "reconnect_count": self._reconnect_count,
             }
             for extra in ("link_speed_mbps", "noise_dbm", "frequency_mhz", "link_quality", "interface", "wpa_state"):
@@ -1469,6 +1652,7 @@ class MotionDetector:
         ref_ewma = prev_ewma if prev_ewma is not None else self._ewma
         z_score = (rssi - ref_ewma) / baseline_std
         self._last_live_metrics = (short_var, short_std, z_score)
+        self._last_live_metrics_mono = mono_ts
 
         enter_motion = (
             short_var >= self.cfg.variance_threshold
@@ -1530,6 +1714,8 @@ class MotionDetector:
             "window_samples": len(full_vals),
             "short_window_samples": len(short_vals),
             "warmup_complete": True,
+            "metrics_stale": False,
+            "metrics_age_s": 0.0,
             "reconnect_count": self._reconnect_count,
         }
         for extra in ("link_speed_mbps", "noise_dbm", "frequency_mhz", "link_quality", "interface", "wpa_state"):
@@ -1688,6 +1874,8 @@ def build_summary(
         "window_samples": state.get("window_samples"),
         "short_window_samples": state.get("short_window_samples"),
         "warmup_complete": state.get("warmup_complete"),
+        "metrics_stale": state.get("metrics_stale", False),
+        "metrics_age_s": state.get("metrics_age_s"),
         "poll_hz": state.get("poll_hz"),
         "samples_total": state.get("samples_total"),
         "samples_live": state.get("samples_live"),
@@ -1974,7 +2162,10 @@ class WifiMotionLabDaemon:
 
         if is_live_obs:
             bssid_vectors = res.get("bssid_vectors")
-            is_fresh_reading = not (isinstance(reading, dict) and reading.get("scan_fresh") is False)
+            is_fresh_reading = (
+                not (isinstance(reading, dict) and reading.get("scan_fresh") is False)
+                and res.get("metrics_stale") is not True
+            )
             if (
                 is_fresh_reading
                 and isinstance(bssid_vectors, list)
@@ -2026,6 +2217,8 @@ class WifiMotionLabDaemon:
             "window_samples": res["window_samples"],
             "short_window_samples": res["short_window_samples"],
             "warmup_complete": res["warmup_complete"],
+            "metrics_stale": bool(res.get("metrics_stale", False)),
+            "metrics_age_s": res.get("metrics_age_s"),
             "samples_total": self.samples_total,
             "samples_live": self.samples_live,
             "samples_dropped": self.samples_dropped,
@@ -2037,6 +2230,7 @@ class WifiMotionLabDaemon:
                 "ewma_alpha": self.detector.cfg.ewma_alpha,
                 "variance_threshold": self.detector.cfg.variance_threshold,
                 "z_threshold": self.detector.cfg.z_threshold,
+                "stale_metric_ttl_s": self.detector.cfg.stale_metric_ttl_s,
             },
         }
         for extra in ("link_speed_mbps", "noise_dbm", "frequency_mhz", "link_quality", "interface", "wpa_state"):
@@ -2064,6 +2258,8 @@ class WifiMotionLabDaemon:
                     "ewma_dbm": res["ewma_dbm"],
                     "variance": res["variance"],
                     "z_score": res["z_score"],
+                    "metrics_stale": bool(res.get("metrics_stale", False)),
+                    "metrics_age_s": res.get("metrics_age_s"),
                     "bssid_vectors": res.get("bssid_vectors", []),
                 }
             )
@@ -2086,6 +2282,8 @@ class WifiMotionLabDaemon:
                     "ewma_dbm": res["ewma_dbm"],
                     "variance": res["variance"],
                     "z_score": res["z_score"],
+                    "metrics_stale": bool(res.get("metrics_stale", False)),
+                    "metrics_age_s": res.get("metrics_age_s"),
                     "bssid_vectors": res.get("bssid_vectors", []),
                 }
             )
@@ -2218,6 +2416,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Short variance window seconds (5-15)",
     )
     p.add_argument(
+        "--stale-metric-ttl-s",
+        type=argparse_positive_float,
+        default=None,
+        help="Max monotonic age in seconds before held stale metrics expire to STANDBY (default: 2x window-s)",
+    )
+    p.add_argument(
         "--ewma-alpha",
         type=_argparse_unit_interval_positive("ewma-alpha"),
         default=DEFAULT_EWMA_ALPHA,
@@ -2335,6 +2539,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         warmup_samples=args.warmup_samples,
         variance_threshold=args.variance_threshold,
         z_threshold=args.z_threshold,
+        stale_metric_ttl_s=args.stale_metric_ttl_s,
     )
     wpa_client = WpaSignalClient(sock_path=args.sock)
     sampler = RssiSampler(

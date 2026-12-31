@@ -5526,6 +5526,145 @@ class TestRfRoomMapNumericValidation(unittest.TestCase):
         self.assertEqual(bad_proc.returncode, 2, bad_proc.stderr)
         self.assertIn("non-finite", bad_proc.stderr.lower())
 
+    def test_stale_held_and_stale_expired_wifi_motion_observations_rejected(self) -> None:
+        now = 1_750_009_000.0
+
+        # Predicate checks: reject metrics_stale=True and stale-expiry reasons;
+        # accept fresh live records and legacy records omitting metrics_stale.
+        self.assertTrue(rrm.is_live_wifi_motion_observation({"ts": now, "bssid_vectors": []}))
+        self.assertTrue(
+            rrm.is_live_wifi_motion_observation(
+                {
+                    "ts": now,
+                    "state": "MOTION",
+                    "reason": "VARIANCE_EXCEEDED",
+                    "warmup_complete": True,
+                    "metrics_stale": False,
+                    "metrics_age_s": 0.0,
+                }
+            )
+        )
+        self.assertFalse(
+            rrm.is_live_wifi_motion_observation(
+                {
+                    "ts": now,
+                    "state": "MOTION",
+                    "reason": "VARIANCE_EXCEEDED",
+                    "warmup_complete": True,
+                    "metrics_stale": True,
+                    "metrics_age_s": 6.0,
+                }
+            )
+        )
+        self.assertFalse(rrm.is_live_wifi_motion_observation({"reason": "STALE_METRICS_EXPIRED"}))
+        self.assertFalse(rrm.is_live_wifi_motion_observation({"reason": "STALE_SCAN_EXPIRED"}))
+        self.assertFalse(
+            rrm.is_live_wifi_motion_observation({"reason": "STALE_SCAN_WITHOUT_BASELINE"})
+        )
+
+        # Standby reason mapping
+        self.assertEqual(
+            rrm._wifi_motion_standby_reason({"reason": "STALE_METRICS_EXPIRED"}),
+            "WIFI_MOTION_STALE_METRICS_EXPIRED",
+        )
+        self.assertEqual(
+            rrm._wifi_motion_standby_reason({"reason": "STALE_SCAN_EXPIRED"}),
+            "WIFI_MOTION_STALE_SCAN_EXPIRED",
+        )
+        self.assertEqual(
+            rrm._wifi_motion_standby_reason({"reason": "STALE_SCAN_WITHOUT_BASELINE"}),
+            "WIFI_MOTION_STALE_SCAN_WITHOUT_BASELINE",
+        )
+        self.assertEqual(
+            rrm._wifi_motion_standby_reason(
+                {"state": "MOTION", "reason": "VARIANCE_EXCEEDED", "metrics_stale": True}
+            ),
+            "WIFI_MOTION_STALE_METRICS",
+        )
+
+        # End-to-end: MotionDetector sparse-window stale-held and expired records must
+        # not latch room occupancy in infer_room_occupancy or read_wifi_motion_observations.
+        det = wml.MotionDetector(
+            wml.DetectorConfig(
+                window_s=5.0,
+                short_window_s=2.0,
+                warmup_samples=3,
+                variance_threshold=1.5,
+                z_threshold=2.5,
+                stale_metric_ttl_s=10.0,
+            )
+        )
+        bssid = "aa:00:00:00:00:01"
+        live_frames: list[dict] = []
+        for idx, rssi in enumerate((-55.0, -55.0, -55.0, -45.0, -65.0)):
+            frame = det.update(
+                100.0 + idx * 0.5,
+                {"rssi_dbm": rssi, "source": "signal_poll", "bssid": bssid},
+            )
+            frame["ts"] = now - 20.0 + idx * 0.5
+            frame["ts_epoch"] = frame["ts"]
+            live_frames.append(frame)
+
+        stale_held = det.update(
+            108.0,
+            {"rssi_dbm": -55.0, "source": "signal_poll", "bssid": bssid},
+        )
+        self.assertEqual(stale_held["state"], "MOTION")
+        self.assertTrue(stale_held["metrics_stale"])
+        stale_held["ts"] = now - 5.0
+        stale_held["ts_epoch"] = stale_held["ts"]
+        self.assertFalse(rrm.is_live_wifi_motion_observation(stale_held))
+
+        snap_held = rrm.infer_room_occupancy(live_frames + [stale_held], now=now)
+        self.assertEqual(snap_held["status"], "STANDBY")
+        self.assertEqual(snap_held["reason"], "WIFI_MOTION_STALE_METRICS")
+        self.assertEqual(snap_held["occupancy_zone"], rrm.ZONE_STANDBY)
+
+        stale_expired = det.update(
+            114.0,
+            {"rssi_dbm": -55.0, "source": "signal_poll", "bssid": bssid},
+        )
+        self.assertEqual(stale_expired["state"], "STANDBY")
+        self.assertEqual(stale_expired["reason"], "STALE_METRICS_EXPIRED")
+        stale_expired["ts"] = now - 1.0
+        stale_expired["ts_epoch"] = stale_expired["ts"]
+        self.assertFalse(rrm.is_live_wifi_motion_observation(stale_expired))
+
+        snap_expired = rrm.infer_room_occupancy(live_frames + [stale_held, stale_expired], now=now)
+        self.assertEqual(snap_expired["status"], "STANDBY")
+        self.assertEqual(snap_expired["reason"], "WIFI_MOTION_STALE_METRICS_EXPIRED")
+        self.assertEqual(snap_expired["occupancy_zone"], rrm.ZONE_STANDBY)
+
+        # Persisted state + JSONL reader must also reject stale-held and stale-expired frames
+        events_file = os.path.join(self.tmpdir, "stale_events.jsonl")
+        state_file = os.path.join(self.tmpdir, "stale_state.json")
+        with open(events_file, "w", encoding="utf-8") as fh:
+            for rec in live_frames + [stale_held]:
+                fh.write(json.dumps(rec) + "\n")
+        runtime.write_json_atomic(state_file, stale_held)
+
+        obs_held, reason_held = rrm.read_wifi_motion_observations(
+            events_path=events_file,
+            state_path=state_file,
+            window_s=30.0,
+            now=now,
+        )
+        self.assertEqual(obs_held, [])
+        self.assertEqual(reason_held, "WIFI_MOTION_STALE_METRICS")
+
+        with open(events_file, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(stale_expired) + "\n")
+        runtime.write_json_atomic(state_file, stale_expired)
+
+        obs_exp, reason_exp = rrm.read_wifi_motion_observations(
+            events_path=events_file,
+            state_path=state_file,
+            window_s=30.0,
+            now=now,
+        )
+        self.assertEqual(obs_exp, [])
+        self.assertEqual(reason_exp, "WIFI_MOTION_STALE_METRICS_EXPIRED")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -467,16 +467,20 @@ def _extract_vectors_from_motion_record(rec: Mapping[str, Any]) -> List[Dict[str
 # ---------------------------------------------------------------------------
 
 _WARMUP_REASONS = frozenset({"WARMUP", "AP_ROAM_WARMUP"})
+_STALE_REASONS = frozenset(
+    {"STALE_METRICS_EXPIRED", "STALE_SCAN_EXPIRED", "STALE_SCAN_WITHOUT_BASELINE"}
+)
 
 
 def is_live_wifi_motion_observation(rec: Mapping[str, Any]) -> bool:
     """Return True if a wifi_motion_lab observation is eligible for live sensing.
 
-    Rejects records where ``state`` is ``"STANDBY"``, ``reason`` is ``"WARMUP"``
-    or ``"AP_ROAM_WARMUP"``, or ``warmup_complete`` is explicitly ``False``.
-    Missing ``state``, ``reason``, or ``warmup_complete`` fields are allowed to
-    preserve compatibility with minimal callers and legacy logs. Normal live
-    records with ``roam_guard_active=True`` are accepted.
+    Rejects records where ``state`` is ``"STANDBY"``, ``reason`` is a warmup or
+    stale-expiry code, ``warmup_complete`` is explicitly ``False``, or
+    ``metrics_stale`` is explicitly ``True``. Missing ``state``, ``reason``,
+    ``warmup_complete``, or ``metrics_stale`` fields are allowed to preserve
+    compatibility with minimal callers and legacy logs. Normal live records with
+    ``roam_guard_active=True`` are accepted.
     """
     if not isinstance(rec, Mapping):
         return False
@@ -484,9 +488,13 @@ def is_live_wifi_motion_observation(rec: Mapping[str, Any]) -> bool:
     if isinstance(state, str) and state.strip().upper() == "STANDBY":
         return False
     reason = rec.get("reason")
-    if isinstance(reason, str) and reason.strip().upper() in _WARMUP_REASONS:
-        return False
+    if isinstance(reason, str):
+        norm_reason = reason.strip().upper()
+        if norm_reason in _WARMUP_REASONS or norm_reason in _STALE_REASONS:
+            return False
     if rec.get("warmup_complete") is False:
+        return False
+    if rec.get("metrics_stale") is True:
         return False
     return True
 
@@ -512,6 +520,10 @@ def _wifi_motion_standby_reason(rec: Mapping[str, Any]) -> str:
                 return "WIFI_MOTION_AP_ROAM_WARMUP"
             if norm == "WARMUP":
                 return "WIFI_MOTION_WARMUP"
+            if norm in _STALE_REASONS:
+                return f"WIFI_MOTION_{norm}"
+        if rec.get("metrics_stale") is True:
+            return "WIFI_MOTION_STALE_METRICS"
         if rec.get("warmup_complete") is False:
             return "WIFI_MOTION_WARMUP"
     return "WIFI_MOTION_STANDBY"
@@ -617,6 +629,8 @@ def read_wifi_motion_observations(
         }
         if "warmup_complete" in rec:
             obs["warmup_complete"] = rec.get("warmup_complete")
+        if "metrics_stale" in rec:
+            obs["metrics_stale"] = rec.get("metrics_stale")
         parsed_by_ts[ts_key] = obs
 
     parsed = list(parsed_by_ts.values())
