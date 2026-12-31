@@ -3089,6 +3089,11 @@ def _norm_watch_key(key):
     return _norm_contact_key(key)
 
 
+_WIFI_KEY_NORM_SQL_PREDICATE = (
+    "(SUBSTR(TRIM(key), 1, 2) = 'w:' AND ('w:' || LOWER(TRIM(SUBSTR(TRIM(key), 3)))) = ?)"
+)
+
+
 def do_action(p, auth_token=None):
     if not verify_auth_token(auth_token):
         return {"ok": False, "err": "unauthorized"}
@@ -3105,6 +3110,11 @@ def do_action(p, auth_token=None):
                     "OR (TRIM(key) GLOB ? AND TRIM(key) NOT GLOB ?)",
                     (raw_key, wkey, f"L:{lte_pci}:*", f"L:{lte_pci}:*:*"),
                 )
+            elif wkey.startswith("w:"):
+                c.execute(
+                    f"DELETE FROM watch WHERE key=? OR key=? OR {_WIFI_KEY_NORM_SQL_PREDICATE}",
+                    (wkey, raw_key, wkey),
+                )
             c.execute("INSERT OR REPLACE INTO watch VALUES(?,?)", (wkey, time.time()))
             c.commit()
         invalidate_field_cache()
@@ -3117,8 +3127,7 @@ def do_action(p, auth_token=None):
         with contextlib.closing(wr_db()) as c:
             if wkey.startswith("w:"):
                 c.execute(
-                    "DELETE FROM watch WHERE key=? OR key=? "
-                    "OR (SUBSTR(TRIM(key), 1, 2) = 'w:' AND ('w:' || LOWER(TRIM(SUBSTR(TRIM(key), 3)))) = ?)",
+                    f"DELETE FROM watch WHERE key=? OR key=? OR {_WIFI_KEY_NORM_SQL_PREDICATE}",
                     (wkey, raw_key, wkey),
                 )
             elif lte_pci is not None:
@@ -3146,8 +3155,7 @@ def do_action(p, auth_token=None):
                 )
             elif nkey.startswith("w:"):
                 c.execute(
-                    "DELETE FROM notes WHERE key=? OR key=? "
-                    "OR (SUBSTR(TRIM(key), 1, 2) = 'w:' AND ('w:' || LOWER(TRIM(SUBSTR(TRIM(key), 3)))) = ?)",
+                    f"DELETE FROM notes WHERE key=? OR key=? OR {_WIFI_KEY_NORM_SQL_PREDICATE}",
                     (nkey, raw_key, nkey),
                 )
             if p.get("txt"):
@@ -7714,6 +7722,19 @@ class H(BaseHTTPRequestHandler):
                         "WHERE key=? OR TRIM(key)=? OR (TRIM(key) GLOB ? AND TRIM(key) NOT GLOB ?) "
                         "LIMIT 1",
                         (key, key, f"L:{lte_pci}:*", f"L:{lte_pci}:*:*"),
+                    ).fetchone()
+                elif key.startswith("w:"):
+                    n = c.execute(
+                        f"SELECT txt FROM notes "
+                        f"WHERE key=? OR {_WIFI_KEY_NORM_SQL_PREDICATE} "
+                        "ORDER BY CASE WHEN key=? THEN 0 ELSE 1 END, rowid DESC LIMIT 1",
+                        (key, key, key),
+                    ).fetchone()
+                    w = c.execute(
+                        f"SELECT ts FROM watch "
+                        f"WHERE key=? OR {_WIFI_KEY_NORM_SQL_PREDICATE} "
+                        "LIMIT 1",
+                        (key, key),
                     ).fetchone()
                 else:
                     n = c.execute("SELECT txt FROM notes WHERE key=?", (key,)).fetchone()
