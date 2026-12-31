@@ -5527,5 +5527,305 @@ class TestRfRoomMapNumericValidation(unittest.TestCase):
         self.assertIn("non-finite", bad_proc.stderr.lower())
 
 
+class TestDeltaHeadingRotationAndFiniteGuards(unittest.TestCase):
+    def _make_baseline(
+        self,
+        *,
+        heading_deg: object = 180.0,
+        include_ref_orientation: bool = True,
+    ) -> dict:
+        ref_orientation = (
+            {
+                "pitch_deg": 0.0,
+                "roll_deg": 0.0,
+                "heading_deg": heading_deg,
+                "gravity_mps2": 9.81,
+            }
+            if include_ref_orientation
+            else None
+        )
+        return {
+            "schema_version": 1,
+            "status": "CALIBRATED",
+            "reason": "OK",
+            "bssid_count": 2,
+            "links": {
+                "ap:01": {
+                    "bssid": "ap:01",
+                    "mean_rssi_dbm": -50.0,
+                    "baseline_var": 0.25,
+                    "baseline_std_dbm": 0.5,
+                    "freq_mhz": 5180,
+                    "band": "5 GHz",
+                    "channel_width": "80 MHz",
+                    "width_mhz": 80,
+                    "weight": 1.62,
+                    "slot_angle_deg": 0.0,
+                    "sector": "SECTOR_A",
+                },
+                "ap:02": {
+                    "bssid": "ap:02",
+                    "mean_rssi_dbm": -55.0,
+                    "baseline_var": 0.25,
+                    "baseline_std_dbm": 0.5,
+                    "freq_mhz": 2437,
+                    "band": "2.4 GHz",
+                    "channel_width": "20 MHz",
+                    "width_mhz": 20,
+                    "weight": 1.0,
+                    "slot_angle_deg": 180.0,
+                    "sector": "SECTOR_B",
+                },
+            },
+            "reference_orientation": ref_orientation,
+        }
+
+    def _make_perturbed_obs(self, now: float) -> list[dict]:
+        # Only ap:01 (slot_angle_deg = 0.0) is perturbed; ap:02 stays calm at baseline mean
+        return [
+            _make_obs(
+                now - 6.0 + i * 2.0,
+                [
+                    {
+                        "bssid": "ap:01",
+                        "freq_mhz": 5180,
+                        "rssi_dbm": -50.0 - delta,
+                        "short_var": 4.0,
+                        "z_score": -4.0,
+                    },
+                    {
+                        "bssid": "ap:02",
+                        "freq_mhz": 2437,
+                        "rssi_dbm": -55.0,
+                        "short_var": 0.05,
+                        "z_score": 0.0,
+                    },
+                ],
+            )
+            for i, delta in enumerate([3.0, 5.0, 7.0, 6.0])
+        ]
+
+    def _make_pert_vecs(self) -> list[dict]:
+        return [
+            {
+                "bssid": "ap:01",
+                "band": "5 GHz",
+                "norm_perturbation": 4.0,
+                "weighted_score": 6.48,
+                "active": True,
+            },
+            {
+                "bssid": "ap:02",
+                "band": "2.4 GHz",
+                "norm_perturbation": 0.0,
+                "weighted_score": 0.0,
+                "active": False,
+            },
+        ]
+
+    def test_stationary_live_and_standby_magnetometer_toggle_keeps_coordinates_stable(self) -> None:
+        now = 1_750_050_000.0
+        baseline = self._make_baseline(heading_deg=180.0)
+        obs = self._make_perturbed_obs(now)
+
+        standby_sensor = {
+            "adapter": "sensor_probe",
+            "status": "STANDBY",
+            "reason": "MAGNETOMETER_DROPOUT",
+            "stationary": None,
+            "tilt_delta_deg": None,
+            "orientation": None,
+            "confidence_boost": 0.0,
+        }
+        live_sensor = {
+            "adapter": "sensor_probe",
+            "status": "LIVE",
+            "reason": "STATIONARY_CONFIRMED",
+            "stationary": True,
+            "tilt_delta_deg": 0.0,
+            "orientation": {
+                "pitch_deg": 0.0,
+                "roll_deg": 0.0,
+                "heading_deg": 180.0,
+                "gravity_mps2": 9.81,
+            },
+            "confidence_boost": 0.08,
+        }
+        live_accel_only_sensor = {
+            "adapter": "sensor_probe",
+            "status": "LIVE",
+            "reason": "STATIONARY_CONFIRMED",
+            "stationary": True,
+            "tilt_delta_deg": 0.0,
+            "orientation": {
+                "pitch_deg": 0.0,
+                "roll_deg": 0.0,
+                "heading_deg": None,
+                "gravity_mps2": 9.81,
+            },
+            "confidence_boost": 0.08,
+        }
+
+        snap_standby = rrm.infer_room_occupancy(
+            obs, baseline=baseline, sensor_adapter=standby_sensor, now=now
+        )
+        snap_live = rrm.infer_room_occupancy(
+            obs, baseline=baseline, sensor_adapter=live_sensor, now=now
+        )
+        snap_live_no_mag = rrm.infer_room_occupancy(
+            obs, baseline=baseline, sensor_adapter=live_accel_only_sensor, now=now
+        )
+
+        for label, snap in (
+            ("standby", snap_standby),
+            ("live", snap_live),
+            ("live_no_mag", snap_live_no_mag),
+        ):
+            with self.subTest(state=label):
+                self.assertEqual(snap["status"], "LIVE")
+                self.assertEqual(len(snap["clusters"]), 1)
+                self.assertEqual(snap["clusters"][0]["azimuth_deg"], 0.0)
+                self.assertEqual(snap["position_2d"], {"x": 1.0, "y": 0.0})
+                self.assertEqual(snap["position_3d"], {"x": 1.0, "y": 0.0, "z_layer": None})
+
+    def test_circular_wraparound_near_zero_and_360_uses_signed_delta(self) -> None:
+        now = 1_750_050_100.0
+        obs = self._make_perturbed_obs(now)
+        vecs = self._make_pert_vecs()
+        empty_corr = {"bssids": ["ap:01", "ap:02"], "matrix": [], "pairs": []}
+
+        # 359.0 -> 1.0 is a +2.0 deg delta (not a 358.0 deg jump)
+        base_359 = self._make_baseline(heading_deg=359.0)
+        res_plus = rrm.cluster_perturbed_links(vecs, empty_corr, baseline=base_359, heading_deg=1.0)
+        self.assertEqual(res_plus["clusters"][0]["azimuth_deg"], 2.0)
+        self.assertAlmostEqual(res_plus["position_2d"]["x"], round(math.cos(math.radians(2.0)), 4))
+        self.assertAlmostEqual(res_plus["position_2d"]["y"], round(math.sin(math.radians(2.0)), 4))
+
+        # Verify through infer_room_occupancy as well
+        sensor_plus = {
+            "adapter": "sensor_probe",
+            "status": "LIVE",
+            "reason": "STATIONARY_CONFIRMED",
+            "stationary": True,
+            "tilt_delta_deg": 2.0,
+            "orientation": {"pitch_deg": 0.0, "roll_deg": 0.0, "heading_deg": 1.0},
+            "confidence_boost": 0.08,
+        }
+        snap_plus = rrm.infer_room_occupancy(
+            obs, baseline=base_359, sensor_adapter=sensor_plus, now=now
+        )
+        self.assertEqual(snap_plus["clusters"][0]["azimuth_deg"], 2.0)
+        self.assertEqual(snap_plus["position_2d"], res_plus["position_2d"])
+
+        # 1.0 -> 359.0 is a -2.0 deg delta -> slot 0.0 wraps to 358.0 deg
+        base_1 = self._make_baseline(heading_deg=1.0)
+        res_minus = rrm.cluster_perturbed_links(vecs, empty_corr, baseline=base_1, heading_deg=359.0)
+        self.assertEqual(res_minus["clusters"][0]["azimuth_deg"], 358.0)
+        self.assertAlmostEqual(res_minus["position_2d"]["x"], round(math.cos(math.radians(358.0)), 4))
+        self.assertAlmostEqual(res_minus["position_2d"]["y"], round(math.sin(math.radians(358.0)), 4))
+
+    def test_missing_or_invalid_reference_orientation_applies_zero_rotation(self) -> None:
+        now = 1_750_050_200.0
+        obs = self._make_perturbed_obs(now)
+        live_sensor = {
+            "adapter": "sensor_probe",
+            "status": "LIVE",
+            "reason": "STATIONARY_CONFIRMED",
+            "stationary": True,
+            "tilt_delta_deg": 0.0,
+            "orientation": {"pitch_deg": 0.0, "roll_deg": 0.0, "heading_deg": 180.0},
+            "confidence_boost": 0.08,
+        }
+        standby_sensor = {
+            "adapter": "sensor_probe",
+            "status": "STANDBY",
+            "reason": "NOT_CONFIGURED",
+            "stationary": None,
+            "confidence_boost": 0.0,
+        }
+
+        cases = [
+            ("ref_orientation_none", self._make_baseline(include_ref_orientation=False)),
+            ("ref_heading_none", self._make_baseline(heading_deg=None)),
+            ("ref_heading_nan", self._make_baseline(heading_deg=float("nan"))),
+            ("ref_heading_inf", self._make_baseline(heading_deg=float("inf"))),
+            ("ref_heading_bool", self._make_baseline(heading_deg=True)),
+            ("ref_heading_str", self._make_baseline(heading_deg="north")),
+        ]
+        for label, baseline in cases:
+            with self.subTest(case=label):
+                snap_standby = rrm.infer_room_occupancy(
+                    obs, baseline=baseline, sensor_adapter=standby_sensor, now=now
+                )
+                snap_live = rrm.infer_room_occupancy(
+                    obs, baseline=baseline, sensor_adapter=live_sensor, now=now
+                )
+                self.assertEqual(snap_live["clusters"][0]["azimuth_deg"], 0.0)
+                self.assertEqual(snap_live["position_2d"], {"x": 1.0, "y": 0.0})
+                self.assertEqual(snap_live["position_2d"], snap_standby["position_2d"])
+                self.assertEqual(snap_live["position_3d"], snap_standby["position_3d"])
+                self.assertEqual(
+                    snap_live["clusters"][0]["azimuth_deg"],
+                    snap_standby["clusters"][0]["azimuth_deg"],
+                )
+
+    def test_non_finite_or_invalid_heading_deg_produces_finite_unrotated_coordinates(self) -> None:
+        baseline = self._make_baseline(heading_deg=180.0)
+        vecs = self._make_pert_vecs()
+        empty_corr = {"bssids": ["ap:01", "ap:02"], "matrix": [], "pairs": []}
+        unrotated = rrm.cluster_perturbed_links(vecs, empty_corr, baseline=baseline, heading_deg=None)
+        self.assertEqual(unrotated["clusters"][0]["azimuth_deg"], 0.0)
+        self.assertEqual(unrotated["position_2d"], {"x": 1.0, "y": 0.0})
+
+        bad_headings = (
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            True,
+            False,
+            "bad-heading",
+        )
+        for bad_heading in bad_headings:
+            with self.subTest(heading_deg=bad_heading):
+                res = rrm.cluster_perturbed_links(
+                    vecs,
+                    empty_corr,
+                    baseline=baseline,
+                    heading_deg=bad_heading,  # type: ignore[arg-type]
+                )
+                az = res["clusters"][0]["azimuth_deg"]
+                pos_2d = res["position_2d"]
+                pos_3d = res["position_3d"]
+                self.assertTrue(math.isfinite(az))
+                self.assertTrue(math.isfinite(pos_2d["x"]))
+                self.assertTrue(math.isfinite(pos_2d["y"]))
+                self.assertTrue(math.isfinite(pos_3d["x"]))
+                self.assertTrue(math.isfinite(pos_3d["y"]))
+                self.assertEqual(az, unrotated["clusters"][0]["azimuth_deg"])
+                self.assertEqual(pos_2d, unrotated["position_2d"])
+                self.assertEqual(pos_3d, unrotated["position_3d"])
+
+    def test_device_orientation_shifted_gate_remains_standby(self) -> None:
+        now = 1_750_050_300.0
+        baseline = self._make_baseline(heading_deg=180.0)
+        obs = self._make_perturbed_obs(now)
+        shifted_sensor = {
+            "adapter": "sensor_probe",
+            "status": "LIVE",
+            "reason": "DEVICE_ORIENTATION_SHIFTED",
+            "stationary": False,
+            "tilt_delta_deg": 25.0,
+            "orientation": {"pitch_deg": 25.0, "roll_deg": 0.0, "heading_deg": 180.0},
+            "confidence_boost": -0.25,
+        }
+        snap = rrm.infer_room_occupancy(
+            obs, baseline=baseline, sensor_adapter=shifted_sensor, now=now
+        )
+        self.assertEqual(snap["status"], "STANDBY")
+        self.assertEqual(snap["reason"], "DEVICE_ORIENTATION_SHIFTED")
+        self.assertIsNone(snap["position_2d"])
+        self.assertIsNone(snap["position_3d"])
+
+
 if __name__ == "__main__":
     unittest.main()
