@@ -670,5 +670,97 @@ class TestRegularFileAndNonBlockingIo(unittest.TestCase):
         self.assertFalse(state_fifo.exists())
 
 
+class TestInterfaceValidationAndSysfsPaths(unittest.TestCase):
+    VALID_INTERFACES = (
+        "wlan0",
+        "wlan0.1",
+        "p2p-dev-wlan0",
+        "mon_0",
+        "a" * 15,
+    )
+    INVALID_INTERFACES: tuple[object, ...] = (
+        "",
+        " ",
+        "   ",
+        " wlan0",
+        "wlan0 ",
+        "bad iface",
+        "wlan0\t0",
+        ".",
+        "..",
+        "../evil",
+        "/tmp/evil",
+        "a/b",
+        "a\\b",
+        "wlan0\x00x",
+        "wlan0\n",
+        "wlan0\r",
+        "wlan0\x1b",
+        "wlan0\x7f",
+        "wlan0\x85",
+        "-V",
+        "-",
+        "--help",
+        "a" * 16,
+        "é" * 8,  # 16 UTF-8 bytes
+        None,
+        123,
+        b"wlan0",
+    )
+
+    def test_validate_interface_name_accepts_valid_and_rejects_invalid_inputs(self) -> None:
+        for iface in self.VALID_INTERFACES:
+            with self.subTest(valid=iface):
+                self.assertEqual(prima_con_mode.validate_interface_name(iface), iface)
+                self.assertEqual(prima_con_mode.argparse_interface_name(iface), iface)
+
+        for bad in self.INVALID_INTERFACES:
+            with self.subTest(invalid=bad):
+                with self.assertRaises(ValueError):
+                    prima_con_mode.validate_interface_name(bad)
+
+    def test_sysfs_iface_type_path_stays_within_sys_net_root(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "sys_net"
+            root.mkdir()
+            for iface in self.VALID_INTERFACES:
+                with self.subTest(valid=iface):
+                    type_path = prima_con_mode.sysfs_iface_type_path(root, iface)
+                    self.assertEqual(type_path, root / iface / "type")
+                    self.assertEqual(type_path.relative_to(root).parts, (iface, "type"))
+
+            for bad in self.INVALID_INTERFACES:
+                with self.subTest(invalid=bad):
+                    with self.assertRaises(ValueError):
+                        prima_con_mode.sysfs_iface_type_path(root, bad)  # type: ignore[arg-type]
+
+            with self.assertRaises(ValueError):
+                prima_con_mode.sysfs_iface_type_path("", "wlan0")
+            with self.assertRaises(ValueError):
+                prima_con_mode.sysfs_iface_type_path("/sys/class/net\x00x", "wlan0")
+
+    def test_bring_interface_up_rejects_unsafe_names_and_uses_dev_keyword(self) -> None:
+        seen_cmds: list[list[str]] = []
+
+        def recording_runner(cmd: Sequence[str], timeout_s: float = 5.0) -> prima_con_mode.CommandResult:
+            seen_cmds.append(list(cmd))
+            return prima_con_mode.CommandResult(returncode=0)
+
+        for bad in ("-V", "../evil", "/tmp/evil", "a/b", "a\\b", "wlan0\x00x", "wlan0\n", "a" * 16, "", ".", ".."):
+            with self.subTest(invalid=bad):
+                ok, err = prima_con_mode.bring_interface_up(bad, command_runner=recording_runner)
+                self.assertFalse(ok)
+                self.assertEqual(err, f"invalid_interface:{bad!r}")
+        self.assertEqual(seen_cmds, [])
+
+        for iface in self.VALID_INTERFACES:
+            with self.subTest(valid=iface):
+                seen_cmds.clear()
+                ok, err = prima_con_mode.bring_interface_up(iface, command_runner=recording_runner)
+                self.assertTrue(ok)
+                self.assertIsNone(err)
+                self.assertEqual(seen_cmds, [["ip", "link", "set", "dev", iface, "up"]])
+
+
 if __name__ == "__main__":
     unittest.main()

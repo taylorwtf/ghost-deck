@@ -68,6 +68,7 @@ try:
         CommandResult,
         CommandRunner,
         DEFAULT_CON_MODE_LOCKFILE,
+        argparse_interface_name,
         bring_interface_up,
         check_transport_safety,
         default_command_runner,
@@ -76,6 +77,8 @@ try:
         parse_adb_usb_devices as _parse_adb_usb_devices,
         read_con_mode,
         read_text_no_symlink as _read_text_no_symlink,
+        sysfs_iface_type_path,
+        validate_interface_name,
         write_con_mode,
         write_text_no_symlink as _write_text_no_symlink,
     )
@@ -117,6 +120,7 @@ except ImportError:  # pragma: no cover - direct execution fallback
         CommandResult,
         CommandRunner,
         DEFAULT_CON_MODE_LOCKFILE,
+        argparse_interface_name,
         bring_interface_up,
         check_transport_safety,
         default_command_runner,
@@ -125,6 +129,8 @@ except ImportError:  # pragma: no cover - direct execution fallback
         parse_adb_usb_devices as _parse_adb_usb_devices,
         read_con_mode,
         read_text_no_symlink as _read_text_no_symlink,
+        sysfs_iface_type_path,
+        validate_interface_name,
         write_con_mode,
         write_text_no_symlink as _write_text_no_symlink,
     )
@@ -258,8 +264,9 @@ def _capture_with_tcpdump(
     settle_timeout_s: float = DEFAULT_MONITOR_SETTLE_TIMEOUT_S,
     settle_poll_s: float = DEFAULT_MONITOR_SETTLE_POLL_S,
 ) -> Tuple[Optional[int], Optional[str]]:
+    validated_interface = validate_interface_name(interface)
     validated_max_frames = require_int(max_frames, "max_frames", min_value=1, clamp=False)
-    iface_type_path = Path(sys_net_root) / interface / "type"
+    iface_type_path = sysfs_iface_type_path(sys_net_root, validated_interface)
     settle_err = _wait_for_radiotap_iface(
         iface_type_path,
         settle_timeout_s=settle_timeout_s,
@@ -272,7 +279,7 @@ def _capture_with_tcpdump(
     cmd = [
         tcpdump_path,
         "-i",
-        interface,
+        validated_interface,
         "-y",
         "IEEE802_11_RADIO",
         "-c",
@@ -413,11 +420,12 @@ def _capture_with_af_packet(
     settle_timeout_s: float = DEFAULT_MONITOR_SETTLE_TIMEOUT_S,
     settle_poll_s: float = DEFAULT_MONITOR_SETTLE_POLL_S,
 ) -> Tuple[Optional[int], Optional[str]]:
+    validated_interface = validate_interface_name(interface)
     validated_max_frames = require_int(max_frames, "max_frames", min_value=1, clamp=False)
     if not hasattr(socket, "AF_PACKET"):
         return None, "AF_PACKET_UNSUPPORTED"
 
-    iface_type_path = Path(sys_net_root) / interface / "type"
+    iface_type_path = sysfs_iface_type_path(sys_net_root, validated_interface)
     settle_err = _wait_for_radiotap_iface(
         iface_type_path,
         settle_timeout_s=settle_timeout_s,
@@ -429,7 +437,7 @@ def _capture_with_af_packet(
     sock: Optional[socket.socket] = None
     try:
         sock = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(ETH_P_ALL))
-        sock.bind((interface, 0))
+        sock.bind((validated_interface, 0))
         sock.setblocking(False)
         deadline = time.monotonic() + duration_s
         observed = 0
@@ -547,8 +555,10 @@ def run_probe(
     """Run the opt-in ADB-safe prima ``con_mode=4`` monitor-mode probe."""
     timestamp = _utc_now_iso()
     source_env = os.environ if env is None else env
+    validated_interface = validate_interface_name(interface)
     bounded_duration = _clamp_duration(duration_s)
     validated_max_frames = require_int(max_frames, "max_frames", min_value=1, clamp=False)
+    interface = validated_interface
 
     if not is_opt_in_enabled(source_env):
         return _base_report(
@@ -726,7 +736,7 @@ def run_probe(
             signal.signal(signal.SIGINT, _handle_signal)
             signal.signal(signal.SIGTERM, _handle_signal)
 
-        iface_type_path = Path(sys_net_root) / interface / "type"
+        iface_type_path = sysfs_iface_type_path(sys_net_root, interface)
 
         try:
             write_err = write_con_mode(con_mode_path, MONITOR_CON_MODE)
@@ -909,6 +919,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--interface",
+        type=argparse_interface_name,
         default=DEFAULT_WIFI_INTERFACE,
         help=f"Wi-Fi interface name (default: {DEFAULT_WIFI_INTERFACE}).",
     )

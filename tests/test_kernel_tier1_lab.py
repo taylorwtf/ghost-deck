@@ -1377,7 +1377,7 @@ class TestPrimaMonitorProbe(unittest.TestCase):
         self.assertEqual(observed_mode_in_capture, ["4"])
         self.assertEqual(self.con_mode.read_text(encoding="utf-8").strip(), "0")
         self.assertGreaterEqual(
-            commands_seen.count(["ip", "link", "set", "wlan0", "up"]),
+            commands_seen.count(["ip", "link", "set", "dev", "wlan0", "up"]),
             2,
         )
 
@@ -1420,7 +1420,7 @@ class TestPrimaMonitorProbe(unittest.TestCase):
         self.assertTrue(any("CAPTURE_EXCEPTION" in f for f in report["failures"]))
         self.assertEqual(self.con_mode.read_text(encoding="utf-8").strip(), "0")
         self.assertGreaterEqual(
-            restore_calls.count(["ip", "link", "set", "wlan0", "up"]),
+            restore_calls.count(["ip", "link", "set", "dev", "wlan0", "up"]),
             2,
         )
 
@@ -2490,7 +2490,7 @@ class TestPrimaMonitorProbe(unittest.TestCase):
         ip_calls = [(cmd, mode) for cmd, mode in seen_cmds if cmd[:3] == ["ip", "link", "set"]]
         tcpdump_calls = [cmd for cmd, _ in seen_cmds if cmd[0] == "/usr/sbin/tcpdump"]
         self.assertEqual(tcpdump_calls, [])
-        self.assertEqual(ip_calls, [(["ip", "link", "set", "wlan0", "up"], "0")])
+        self.assertEqual(ip_calls, [(["ip", "link", "set", "dev", "wlan0", "up"], "0")])
 
         # 2. Symlinked interface type fails closed immediately without waiting for settle_timeout_s
         sys_net_sym = self.tmpdir / "sys_net_run_probe_sym"
@@ -3502,7 +3502,7 @@ class TestPrimaMonitorProbe(unittest.TestCase):
         )
         self.assertTrue(report["wifi_recovered"])
         self.assertEqual(report["con_mode_after"], 0)
-        self.assertEqual(ip_calls, [(["ip", "link", "set", "wlan0", "up"], "0")])
+        self.assertEqual(ip_calls, [(["ip", "link", "set", "dev", "wlan0", "up"], "0")])
 
     def test_report_write_error_on_readonly_dir_and_file_parent_emits_stdout_json(self) -> None:
         # Case 1: PermissionError during tempfile.mkstemp (works even under UID 0)
@@ -3797,6 +3797,132 @@ class TestPrimaMonitorProbe(unittest.TestCase):
                         )
                 mock_socket.assert_not_called()
 
+    def test_run_probe_and_capture_helpers_reject_invalid_interfaces_before_con_mode_write(
+        self,
+    ) -> None:
+        lock_file = self.tmpdir / "iface_validation.lock"
+        sys_net = self.tmpdir / "sys_net_iface_validation"
+        sys_net.mkdir()
+        # Plant an external type file that ../evil would reach if traversal were allowed
+        evil_dir = self.tmpdir / "evil"
+        evil_dir.mkdir()
+        (evil_dir / "type").write_text("803\n", encoding="utf-8")
+
+        invalid_interfaces: tuple[object, ...] = (
+            "",
+            " ",
+            "bad iface",
+            ".",
+            "..",
+            "../evil",
+            "/tmp/evil",
+            "a/b",
+            "a\\b",
+            "wlan0\x00x",
+            "wlan0\n",
+            "wlan0\x1b",
+            "-V",
+            "a" * 16,
+            "é" * 8,
+            None,
+        )
+
+        for bad_iface in invalid_interfaces:
+            with self.subTest(entry="run_probe", interface=bad_iface):
+                with (
+                    mock.patch.object(prima_monitor_probe, "write_con_mode") as mock_write,
+                    mock.patch.object(
+                        prima_monitor_probe, "_read_text_no_symlink"
+                    ) as mock_read,
+                ):
+                    with self.assertRaises(ValueError):
+                        prima_monitor_probe.run_probe(
+                            env=self.env_on,
+                            execute=True,
+                            duration_s=1.0,
+                            interface=bad_iface,  # type: ignore[arg-type]
+                            con_mode_path=self.con_mode,
+                            usb_state_path=self.usb_state,
+                            usb_functions_path=self.usb_functions,
+                            sys_net_root=sys_net,
+                            lock_path=lock_file,
+                        )
+                mock_write.assert_not_called()
+                mock_read.assert_not_called()
+                self.assertEqual(self.con_mode.read_text(encoding="utf-8").strip(), "0")
+                self.assertFalse(lock_file.exists())
+
+            with self.subTest(entry="tcpdump", interface=bad_iface):
+                runner_called = False
+
+                def unexpected_runner(
+                    cmd: list[str], timeout_s: float
+                ) -> prima_monitor_probe.CommandResult:
+                    nonlocal runner_called
+                    runner_called = True
+                    return prima_monitor_probe.CommandResult(returncode=0)
+
+                with mock.patch.object(
+                    prima_monitor_probe, "_read_text_no_symlink"
+                ) as mock_read:
+                    with self.assertRaises(ValueError):
+                        prima_monitor_probe._capture_with_tcpdump(
+                            bad_iface,  # type: ignore[arg-type]
+                            1.0,
+                            4,
+                            tcpdump_path="/usr/sbin/tcpdump",
+                            command_runner=unexpected_runner,
+                            sys_net_root=sys_net,
+                        )
+                mock_read.assert_not_called()
+                self.assertFalse(runner_called)
+
+            with self.subTest(entry="af_packet", interface=bad_iface):
+                with (
+                    mock.patch.object(
+                        prima_monitor_probe, "_read_text_no_symlink"
+                    ) as mock_read,
+                    mock.patch.object(
+                        prima_monitor_probe.socket, "socket"
+                    ) as mock_socket,
+                ):
+                    with self.assertRaises(ValueError):
+                        prima_monitor_probe._capture_with_af_packet(
+                            bad_iface,  # type: ignore[arg-type]
+                            1.0,
+                            4,
+                            sys_net_root=sys_net,
+                        )
+                mock_read.assert_not_called()
+                mock_socket.assert_not_called()
+
+    def test_build_arg_parser_validates_interface_argument(self) -> None:
+        parser = prima_monitor_probe.build_arg_parser()
+
+        for bad_iface in (
+            "",
+            "bad iface",
+            ".",
+            "..",
+            "../evil",
+            "/tmp/evil",
+            "a/b",
+            "a\\b",
+            "wlan0\x00x",
+            "wlan0\n",
+            "-V",
+            "a" * 16,
+        ):
+            with self.subTest(bad_iface=bad_iface):
+                with contextlib.redirect_stderr(io.StringIO()):
+                    with self.assertRaises(SystemExit) as ctx:
+                        parser.parse_args([f"--interface={bad_iface}"])
+                self.assertNotEqual(ctx.exception.code, 0)
+
+        for valid_iface in ("wlan0", "wlan0.1", "p2p-dev-wlan0", "mon_0"):
+            with self.subTest(valid_iface=valid_iface):
+                parsed = parser.parse_args(["--interface", valid_iface])
+                self.assertEqual(parsed.interface, valid_iface)
 
 
 if __name__ == "__main__":
