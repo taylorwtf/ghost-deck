@@ -835,11 +835,14 @@ def validate_occupancy_state(
     calibrated_set = (
         set(calibrated_room_ids) if calibrated_room_ids is not None else None
     )
-    expected_room_set = set(ROOM_IDS)
+    expected_room_ids = floorplan.room_ids if floorplan is not None else ROOM_IDS
+    expected_room_set = set(expected_room_ids)
     active_room = state.get("active_room")
     state_rooms = state.get("rooms")
     if not isinstance(state_rooms, list):
-        failures.append(f"occupancy_state.json must report all {len(ROOM_IDS)} rooms")
+        failures.append(
+            f"occupancy_state.json must report all {len(expected_room_ids)} rooms"
+        )
     else:
         seen_ids: List[str] = []
         seen_set = set()
@@ -1055,7 +1058,7 @@ def validate_occupancy_state(
             failures.append(
                 f"unknown room_id(s) in occupancy_state.json: {unknown_ids}"
             )
-        missing_ids = [rid for rid in ROOM_IDS if rid not in seen_set]
+        missing_ids = [rid for rid in expected_room_ids if rid not in seen_set]
         if missing_ids:
             failures.append(
                 f"missing room_id(s) in occupancy_state.json: {missing_ids}"

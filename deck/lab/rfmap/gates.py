@@ -488,7 +488,7 @@ def evaluate_gate_2(
     if floorplan_valid and isinstance(rooms_cal, dict) and isinstance(quiet, dict):
         expected_tablet_anchor = resolved_fp.tablet_anchor.to_dict()
         expected_ceiling_z_m = resolved_fp.ceiling_z_m
-        for rid in ROOM_IDS:
+        for rid in resolved_fp.room_ids:
             entry = rooms_cal.get(rid)
             if is_room_calibrated(
                 entry,
@@ -516,7 +516,7 @@ def evaluate_gate_2(
             "gate": 2,
             "name": "on_device_calibration_and_zero_mock",
             "status": "PENDING",
-            "reason": f"calibration present ({len(calibrated_ids)}/8 rooms) but no live state at {state_path}",
+            "reason": f"calibration present ({len(calibrated_ids)}/{len(resolved_fp.room_ids)} rooms) but no live state at {state_path}",
             "calibrated_rooms": len(calibrated_ids),
         }
     if state_res.status != JSON_LOAD_OK or state_res.data is None:
@@ -605,7 +605,7 @@ def evaluate_gate_2(
         "name": "on_device_calibration_and_zero_mock",
         "status": "PASS",
         "reason": (
-            f"verified on-device calibration ({len(calibrated_ids)}/8 rooms, "
+            f"verified on-device calibration ({len(calibrated_ids)}/{len(resolved_fp.room_ids)} rooms, "
             f"{len(quiet)} baseline BSSIDs) and zero-mock occupancy state"
         ),
         "calibrated_rooms": len(calibrated_ids),

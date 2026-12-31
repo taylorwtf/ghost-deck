@@ -2611,6 +2611,257 @@ class TestCalibrateWorkerAndGates(unittest.TestCase):
                 self.assertEqual(g2_with_state["calibrated_rooms"], 0)
                 self.assertIn("invalid floorplan", g2_with_state["reason"])
 
+    def test_gate_2_and_validate_occupancy_state_custom_room_id_floorplan(self) -> None:
+        now = 1_710_000_200.0
+        custom_fp_dict: Dict[str, Any] = {
+            "meta": {
+                "name": "Studio",
+                "planRev": 2,
+                "grid": 100,
+                "units_per_meter": 100.0,
+                "ceiling_z_m": 2.6,
+            },
+            "tablet_anchor": {"x": 2.0, "y": 2.0, "z": 1.0},
+            "rooms": [
+                {
+                    "id": "studio_main",
+                    "name": "Studio Main",
+                    "p": [[0, 0], [500, 0], [500, 400], [0, 400]],
+                },
+                {
+                    "id": "studio_bath",
+                    "name": "Studio Bath",
+                    "p": [[500, 0], [750, 0], [750, 400], [500, 400]],
+                },
+            ],
+        }
+        custom_fp = FloorplanConfig.from_dict(custom_fp_dict)
+        self.assertEqual(custom_fp.room_ids, ("studio_main", "studio_bath"))
+
+        bssids = ["aa:bb:cc:dd:ee:01", "aa:bb:cc:dd:ee:02"]
+        quiet_frames = [
+            {"bssids": {b: -60.0 + ((s % 3) - 1) * 0.25 for b in bssids}}
+            for s in range(8)
+        ]
+        quiet = build_quiet_baseline(quiet_frames)
+        anchor_dict = custom_fp.tablet_anchor.to_dict()
+
+        def _make_room_frames(primary_idx: int) -> List[Dict[str, Any]]:
+            frames: List[Dict[str, Any]] = []
+            for s in range(8):
+                obs: Dict[str, float] = {}
+                for idx, b in enumerate(bssids):
+                    if idx == primary_idx:
+                        obs[b] = -60.0 - 8.5 + ((s % 2) * 2 - 1) * 1.5
+                    else:
+                        obs[b] = -60.0 + ((s % 3) - 1) * 0.25
+                frames.append({"bssids": obs})
+            return frames
+
+        cal: Dict[str, Any] = {
+            "schema_version": SCHEMA_VERSION,
+            "floorplan": custom_fp.to_dict(),
+            "quiet_baseline": quiet,
+            "rooms": {
+                "studio_main": build_room_profile(
+                    "studio_main",
+                    _make_room_frames(0),
+                    quiet,
+                    tablet_anchor=anchor_dict,
+                    ceiling_z_m=custom_fp.ceiling_z_m,
+                ),
+                "studio_bath": build_room_profile(
+                    "studio_bath",
+                    _make_room_frames(1),
+                    quiet,
+                    tablet_anchor=anchor_dict,
+                    ceiling_z_m=custom_fp.ceiling_z_m,
+                ),
+                # Stray default room entry outside custom_fp.room_ids must be ignored
+                "living_room": build_room_profile(
+                    "living_room",
+                    _make_room_frames(0),
+                    quiet,
+                    tablet_anchor=anchor_dict,
+                    ceiling_z_m=custom_fp.ceiling_z_m,
+                ),
+            },
+        }
+
+        case_dir = self.tmpdir / "g2_custom_room_ids"
+        case_dir.mkdir()
+        RoomCalibrationStore(case_dir / "room_calibration.json").save(cal)
+
+        # 1. Without occupancy_state.json -> PENDING with 2/2 rooms
+        g2_pending = rfmap_gates.evaluate_gate_2(case_dir, now=now)
+        self.assertEqual(g2_pending["status"], "PENDING", g2_pending)
+        self.assertEqual(g2_pending["calibrated_rooms"], 2)
+        self.assertIn("2/2 rooms", g2_pending["reason"])
+
+        # 2. Live state from RoomOccupancyScorer -> PASS with 2/2 rooms
+        live_obs = {
+            bssids[0]: {"rssi_dbm": -69.0, "variance_dbm2": 2.0},
+            bssids[1]: {"rssi_dbm": -60.0, "variance_dbm2": 0.1},
+        }
+        scorer = RoomOccupancyScorer(calibration=cal)
+        live_state = scorer.score(live_obs, sample_ts=now, now=now)
+        self.assertEqual(live_state["overall_state"], STATE_OCCUPIED, live_state)
+        self.assertEqual(live_state["active_room"], "studio_main")
+        self.assertEqual(
+            validate_occupancy_state(
+                live_state,
+                floorplan=custom_fp,
+                calibrated_room_ids=custom_fp.room_ids,
+            ),
+            [],
+        )
+
+        write_json_atomic(case_dir / "occupancy_state.json", live_state)
+        g2_pass = rfmap_gates.evaluate_gate_2(case_dir, now=now)
+        self.assertEqual(g2_pass["status"], "PASS", g2_pass)
+        self.assertEqual(g2_pass["calibrated_rooms"], 2)
+        self.assertIn("2/2 rooms", g2_pass["reason"])
+
+        # 3. Missing a custom room -> FAIL
+        missing_room_state = json.loads(json.dumps(live_state))
+        missing_room_state["rooms"] = [
+            r for r in missing_room_state["rooms"] if r["room_id"] != "studio_bath"
+        ]
+        errs_missing = validate_occupancy_state(
+            missing_room_state,
+            floorplan=custom_fp,
+            calibrated_room_ids=custom_fp.room_ids,
+        )
+        self.assertTrue(
+            any("missing room_id" in e and "studio_bath" in e for e in errs_missing),
+            errs_missing,
+        )
+        write_json_atomic(case_dir / "occupancy_state.json", missing_room_state)
+        g2_missing = rfmap_gates.evaluate_gate_2(case_dir, now=now)
+        self.assertEqual(g2_missing["status"], "FAIL", g2_missing)
+        self.assertIn("missing room_id", g2_missing["reason"])
+        self.assertIn("studio_bath", g2_missing["reason"])
+
+        # 4. Unknown room (e.g., default living_room) -> FAIL
+        unknown_room_state = json.loads(json.dumps(live_state))
+        unknown_entry = json.loads(json.dumps(unknown_room_state["rooms"][0]))
+        unknown_entry["room_id"] = "living_room"
+        unknown_room_state["rooms"].append(unknown_entry)
+        errs_unknown = validate_occupancy_state(
+            unknown_room_state,
+            floorplan=custom_fp,
+            calibrated_room_ids=custom_fp.room_ids,
+        )
+        self.assertTrue(
+            any("unknown room_id" in e and "living_room" in e for e in errs_unknown),
+            errs_unknown,
+        )
+        write_json_atomic(case_dir / "occupancy_state.json", unknown_room_state)
+        g2_unknown = rfmap_gates.evaluate_gate_2(case_dir, now=now)
+        self.assertEqual(g2_unknown["status"], "FAIL", g2_unknown)
+        self.assertIn("unknown room_id", g2_unknown["reason"])
+        self.assertIn("living_room", g2_unknown["reason"])
+
+        # 5. Non-list rooms reports expected count from floorplan (or ROOM_IDS when omitted)
+        bad_rooms_state = json.loads(json.dumps(live_state))
+        bad_rooms_state["rooms"] = "not-a-list"
+        errs_custom_count = validate_occupancy_state(
+            bad_rooms_state,
+            floorplan=custom_fp,
+            calibrated_room_ids=custom_fp.room_ids,
+        )
+        self.assertTrue(
+            any("all 2 rooms" in e for e in errs_custom_count),
+            errs_custom_count,
+        )
+        errs_default_count = validate_occupancy_state(
+            bad_rooms_state,
+            floorplan=None,
+            calibrated_room_ids=custom_fp.room_ids,
+        )
+        self.assertTrue(
+            any(f"all {len(ROOM_IDS)} rooms" in e for e in errs_default_count),
+            errs_default_count,
+        )
+
+    def test_gate_2_subset_floorplan_dynamic_room_count(self) -> None:
+        now = 1_710_000_300.0
+        subset_rooms = [
+            r for r in DEFAULT_AMAP_ROOMS if r["id"] in ("living_room", "kitchen")
+        ]
+        self.assertEqual(len(subset_rooms), 2)
+        subset_fp = FloorplanConfig.from_dict(
+            {
+                "meta": {
+                    "name": "TwoRoomSubset",
+                    "planRev": 1,
+                    "grid": 100,
+                    "units_per_meter": 100.0,
+                    "ceiling_z_m": 2.7,
+                },
+                "tablet_anchor": {"x": 8.5, "y": 5.5, "z": 0.9},
+                "rooms": subset_rooms,
+            }
+        )
+
+        bssids = ["aa:bb:cc:dd:ee:11", "aa:bb:cc:dd:ee:12"]
+        quiet_frames = [
+            {"bssids": {b: -58.0 + ((s % 3) - 1) * 0.25 for b in bssids}}
+            for s in range(8)
+        ]
+        quiet = build_quiet_baseline(quiet_frames)
+        living_frames = [
+            {
+                "bssids": {
+                    bssids[0]: -66.0 + ((s % 2) * 2 - 1) * 1.5,
+                    bssids[1]: -58.0 + ((s % 3) - 1) * 0.25,
+                }
+            }
+            for s in range(8)
+        ]
+        cal: Dict[str, Any] = {
+            "schema_version": SCHEMA_VERSION,
+            "floorplan": subset_fp.to_dict(),
+            "quiet_baseline": quiet,
+            "rooms": {
+                "living_room": build_room_profile(
+                    "living_room",
+                    living_frames,
+                    quiet,
+                    tablet_anchor=subset_fp.tablet_anchor.to_dict(),
+                    ceiling_z_m=subset_fp.ceiling_z_m,
+                ),
+            },
+        }
+
+        case_dir = self.tmpdir / "g2_subset_floorplan"
+        case_dir.mkdir()
+        RoomCalibrationStore(case_dir / "room_calibration.json").save(cal)
+
+        # PENDING without occupancy_state.json shows 1/2 rooms
+        g2_pending = rfmap_gates.evaluate_gate_2(case_dir, now=now)
+        self.assertEqual(g2_pending["status"], "PENDING", g2_pending)
+        self.assertEqual(g2_pending["calibrated_rooms"], 1)
+        self.assertIn("1/2 rooms", g2_pending["reason"])
+        self.assertNotIn("/8 rooms", g2_pending["reason"])
+
+        # PASS with live occupancy_state.json shows 1/2 rooms
+        live_obs = {
+            bssids[0]: {"rssi_dbm": -66.5, "variance_dbm2": 2.0},
+            bssids[1]: {"rssi_dbm": -58.0, "variance_dbm2": 0.1},
+        }
+        scorer = RoomOccupancyScorer(calibration=cal)
+        live_state = scorer.score(live_obs, sample_ts=now, now=now)
+        self.assertEqual(live_state["overall_state"], STATE_OCCUPIED, live_state)
+        self.assertEqual(live_state["active_room"], "living_room")
+
+        write_json_atomic(case_dir / "occupancy_state.json", live_state)
+        g2_pass = rfmap_gates.evaluate_gate_2(case_dir, now=now)
+        self.assertEqual(g2_pass["status"], "PASS", g2_pass)
+        self.assertEqual(g2_pass["calibrated_rooms"], 1)
+        self.assertIn("1/2 rooms", g2_pass["reason"])
+        self.assertNotIn("/8 rooms", g2_pass["reason"])
+
     def test_gate_3_enforces_elapsed_duration_positive_rss_and_zero_restarts(self) -> None:
         def _eval_soak(name: str, payload: Dict[str, Any]) -> Dict[str, Any]:
             d = self.tmpdir / f"g3_{name}"
