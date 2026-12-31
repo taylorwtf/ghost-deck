@@ -1649,6 +1649,310 @@ class TestOperatorAssets(unittest.TestCase):
         with open(roster_path, "r", encoding="utf-8") as fh:
             self.assertEqual(fh.read(), roster_before)
 
+    def test_select_updates_active_id_across_switches_partial_renames_and_validates_explicit_id(self):
+        active_path = os.path.join(self.assets_dir, "active.json")
+
+        # Select Grok operator -> id derives from portrait filename stem
+        status, payload = self._request(
+            "POST",
+            "/api/operator/select",
+            {
+                "name": "GROK_1700000001",
+                "portrait": "/assets/grok_1700000001.png",
+                "video": "",
+                "source": "grok",
+            },
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["active"]["id"], "grok_1700000001")
+        with open(active_path, "r", encoding="utf-8") as fh:
+            self.assertEqual(json.load(fh)["id"], "grok_1700000001")
+
+        # Partial rename without portrait or id change preserves existing id
+        status, payload = self._request(
+            "POST",
+            "/api/operator/select",
+            {"name": "NOVA-1"},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["active"]["name"], "NOVA-1")
+        self.assertEqual(payload["active"]["id"], "grok_1700000001")
+
+        # Switching from Grok operator to RECON01 (operator_hud.png) resets id to 'default'
+        status, payload = self._request(
+            "POST",
+            "/api/operator/select",
+            {
+                "name": "RECON01",
+                "portrait": "/assets/operator_hud.png",
+                "video": "/assets/operator_splash.mp4",
+                "source": "local",
+            },
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["active"]["id"], "default")
+        with open(active_path, "r", encoding="utf-8") as fh:
+            self.assertEqual(json.load(fh)["id"], "default")
+
+        # Switching to OPERATOR_RIG updates id to portrait stem 'operator_rig'
+        status, payload = self._request(
+            "POST",
+            "/api/operator/select",
+            {
+                "name": "OPERATOR_RIG",
+                "portrait": "/assets/operator_rig.png",
+                "video": "",
+                "source": "local",
+            },
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["active"]["id"], "operator_rig")
+        with open(active_path, "r", encoding="utf-8") as fh:
+            self.assertEqual(json.load(fh)["id"], "operator_rig")
+
+        # Switching to canonical operator_hud.webp also sets id to 'default'
+        with open(os.path.join(self.assets_dir, "operator_hud.webp"), "wb") as fh:
+            fh.write(b"RIFF\x00\x00\x00\x00WEBP")
+        status, payload = self._request(
+            "POST",
+            "/api/operator/select",
+            {
+                "name": "RECON01",
+                "portrait": "/assets/operator_hud.webp",
+                "video": "/assets/operator_splash.mp4",
+                "source": "local",
+            },
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["active"]["id"], "default")
+
+        # Explicit valid id is stripped and persisted; subsequent partial update preserves it
+        status, payload = self._request(
+            "POST",
+            "/api/operator/select",
+            {
+                "id": "  custom_op_42  ",
+                "name": "VANGUARD",
+                "portrait": "/assets/operator_rig.png",
+                "video": "",
+                "source": "local",
+            },
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["active"]["id"], "custom_op_42")
+
+        status, payload = self._request(
+            "POST",
+            "/api/operator/select",
+            {"name": "VANGUARD-2", "portrait": "/assets/operator_rig.png"},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["active"]["id"], "custom_op_42")
+
+        with open(active_path, "r", encoding="utf-8") as fh:
+            before_invalid = fh.read()
+
+        # Invalid explicit id payloads return HTTP 400 and leave active.json unchanged
+        for bad_id in ("", "   ", None, 123, ["bad"], {"nested": "id"}):
+            status, payload = self._request(
+                "POST",
+                "/api/operator/select",
+                {
+                    "id": bad_id,
+                    "name": "RECON01",
+                    "portrait": "/assets/operator_hud.png",
+                    "video": "",
+                    "source": "local",
+                },
+            )
+            self.assertEqual(status, 400, f"Expected 400 for id={bad_id!r}, got {status}: {payload!r}")
+            self.assertFalse(payload["ok"])
+            with open(active_path, "r", encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), before_invalid)
+
+    def test_operator_async_request_sequencing_and_gen_status_preservation_es5(self):
+        index_path = os.path.join(DECK_DIR, "index.html")
+        with open(index_path, "r", encoding="utf-8") as fh:
+            html = fh.read()
+
+        marker = "// ================= NG12-NG15: OPERATOR RIG, GROK STUDIO & TACTILE AUDIO ================="
+        start = html.index(marker)
+        end = html.index("</script>", start)
+        iife_src = html[start:end]
+
+        node_bin = shutil.which("node")
+        self.assertIsNotNone(node_bin, "node is required for client async guard verification")
+
+        driver = (
+            "var window = {};\n"
+            "var VIEW = 'hud';\n"
+            "var HUD_CONS = [], HUD_HOVER = null, DRAWK = null, DW = null;\n"
+            "var toasts = [], sfxLog = [], images = [];\n"
+            "var pendingList = [], pendingSelect = [], pendingGen = [];\n"
+            "function toast(m){ toasts.push(String(m)); }\n"
+            "function sfx(k){ sfxLog.push(String(k)); }\n"
+            "function esc(s){ return String(s||''); }\n"
+            "function setFieldError(el,errEl,msg){ if(errEl) errEl.textContent=msg; }\n"
+            "function clearFieldError(el,errEl){ if(errEl) errEl.textContent=''; }\n"
+            "function requestAnimationFrame(cb){ return 1; }\n"
+            "function Image(){ this.onload=null; this.onerror=null; this.src=''; images.push(this); }\n"
+            "var fakeCtx = {\n"
+            "  clearRect:function(){}, strokeStyle:'', lineWidth:1, beginPath:function(){}, moveTo:function(){}, lineTo:function(){}, stroke:function(){},\n"
+            "  fillStyle:'', font:'', textAlign:'left', save:function(){}, restore:function(){}, fillRect:function(){},\n"
+            "  drawImage:function(){}, fillText:function(){}\n"
+            "};\n"
+            "var cardEls = [];\n"
+            "var els = {\n"
+            "  opRoster: {\n"
+            "    innerHTML: '',\n"
+            "    querySelectorAll: function(){\n"
+            "      cardEls = [];\n"
+            "      var re = /data-idx=\"(\\d+)\"/g, m;\n"
+            "      while((m = re.exec(this.innerHTML)) !== null){\n"
+            "        (function(idx){\n"
+            "          cardEls.push({ getAttribute:function(){ return idx; }, onclick:null });\n"
+            "        })(m[1]);\n"
+            "      }\n"
+            "      return cardEls;\n"
+            "    }\n"
+            "  },\n"
+            "  opGenStat: {textContent:''},\n"
+            "  opPrompt: {value:'neon scout', addEventListener:function(){}},\n"
+            "  opName: {value:'NOVA'},\n"
+            "  opKey: {value:''},\n"
+            "  opPromptErr: {textContent:''},\n"
+            "  opGoBtn: {textContent:'GENERATE WITH GROK', disabled:false, onclick:null},\n"
+            "  opBtn: {onclick:null}, opDrawer: {style:{display:'none'}}, opCycleBtn: {onclick:null},\n"
+            "  opCanvas: {width:276, height:316, getContext:function(){return fakeCtx;}},\n"
+            "  bootOpName: {textContent:''}, bootOpTag: {textContent:''}, bootOpStat: {textContent:''},\n"
+            "  opTitle: {textContent:''}, opSrc: {textContent:''},\n"
+            "  bootVid: {style:{}, getAttribute:function(){return '';}, setAttribute:function(){}, pause:function(){}, load:function(){}, play:function(){}},\n"
+            "  bootOpImg: {style:{}, src:''}\n"
+            "};\n"
+            "function $(id){ return Object.prototype.hasOwnProperty.call(els, id) ? els[id] : null; }\n"
+            "var document = { querySelectorAll: function(){ return []; }, hidden: false };\n"
+            "function fetch(url, opts){\n"
+            "  if(url === '/api/operator/list'){\n"
+            "    return new Promise(function(resolve, reject){ pendingList.push({resolve:resolve, reject:reject}); });\n"
+            "  }\n"
+            "  if(url === '/api/operator/select'){\n"
+            "    return new Promise(function(resolve, reject){ pendingSelect.push({body:JSON.parse(opts.body), resolve:resolve, reject:reject}); });\n"
+            "  }\n"
+            "  if(url === '/api/operator/generate'){\n"
+            "    return new Promise(function(resolve, reject){ pendingGen.push({resolve:resolve, reject:reject}); });\n"
+            "  }\n"
+            "  return Promise.reject(new Error('unexpected '+url));\n"
+            "}\n"
+            "function okJson(obj){ return {ok:true, status:200, json:function(){ return Promise.resolve(obj); }}; }\n"
+            "function errJson(st, obj){ return {ok:false, status:st, json:function(){ return Promise.resolve(obj); }}; }\n"
+            + iife_src
+            + "\n"
+            "var OP_RECON = {id:'default', name:'RECON01', portrait:'/assets/operator_hud.webp', video:'', source:'local'};\n"
+            "var OP_RIG = {id:'operator_rig', name:'OPERATOR_RIG', portrait:'/assets/operator_rig.png', video:'', source:'local'};\n"
+            "var OP_GROK = {id:'grok_1700000001', name:'SPECTRE', portrait:'/assets/grok_1700000001.png', video:'', source:'grok'};\n"
+            "var OP_NOVA = {id:'grok_1700000099_abcd1234', name:'NOVA', portrait:'/assets/grok_1700000099_abcd1234.png', video:'', source:'grok'};\n"
+            "var ITEMS = [OP_RECON, OP_RIG, OP_GROK];\n"
+            "function flush(){ return new Promise(function(r){ setTimeout(r, 20); }); }\n"
+            "var out = {};\n"
+            "// 1. Initial loadOperators resolves\n"
+            "pendingList.shift().resolve(okJson({active:OP_RECON, items:ITEMS, grok_ready:true}));\n"
+            "flush().then(function(){\n"
+            "  out.initTitle = els.opTitle.textContent;\n"
+            "  // 2. Out-of-order selectOperator: select OP_RIG (slow), then select OP_GROK (fast)\n"
+            "  toasts = []; sfxLog = [];\n"
+            "  cardEls[1].onclick();\n"
+            "  cardEls[2].onclick();\n"
+            "  var reqRig = pendingSelect.shift();\n"
+            "  var reqGrok = pendingSelect.shift();\n"
+            "  reqGrok.resolve(okJson({ok:true, active:OP_GROK}));\n"
+            "  return flush().then(function(){\n"
+            "    out.afterFastSelect = els.opTitle.textContent;\n"
+            "    // Now slow earlier select resolves late -> must be ignored\n"
+            "    reqRig.resolve(okJson({ok:true, active:OP_RIG}));\n"
+            "    return flush();\n"
+            "  });\n"
+            "}).then(function(){\n"
+            "  out.afterStaleSelect = els.opTitle.textContent;\n"
+            "  out.toastsAfterOutOfOrderSelect = toasts.slice();\n"
+            "  // 3. Out-of-order loadOperators vs selectOperator: openOpDrawer (slow list), then select OP_RIG (fast)\n"
+            "  window.openOpDrawer();\n"
+            "  var slowList = pendingList.shift();\n"
+            "  cardEls[1].onclick();\n"
+            "  var fastSel = pendingSelect.shift();\n"
+            "  fastSel.resolve(okJson({ok:true, active:OP_RIG}));\n"
+            "  return flush().then(function(){\n"
+            "    out.afterSelectOverList = els.opTitle.textContent;\n"
+            "    // Slow list returns stale OP_RECON -> must be ignored\n"
+            "    slowList.resolve(okJson({active:OP_RECON, items:ITEMS, grok_ready:true}));\n"
+            "    return flush();\n"
+            "  });\n"
+            "}).then(function(){\n"
+            "  out.afterStaleList = els.opTitle.textContent;\n"
+            "  // 4. Pre-existing loadOperators resolving after opGoBtn starts synthesis must NOT overwrite #opGenStat\n"
+            "  window.openOpDrawer();\n"
+            "  var preGenList = pendingList.shift();\n"
+            "  els.opGoBtn.onclick();\n"
+            "  out.statOnGenStart = els.opGenStat.textContent;\n"
+            "  preGenList.resolve(okJson({active:OP_RIG, items:ITEMS, grok_ready:true}));\n"
+            "  return flush();\n"
+            "}).then(function(){\n"
+            "  out.statAfterPreGenList = els.opGenStat.textContent;\n"
+            "  // 5. Reopening drawer while generating (both 200 and 500) must preserve #opGenStat\n"
+            "  window.openOpDrawer();\n"
+            "  pendingList.shift().resolve(okJson({active:OP_RIG, items:ITEMS, grok_ready:true}));\n"
+            "  return flush();\n"
+            "}).then(function(){\n"
+            "  out.statAfterReopenOk = els.opGenStat.textContent;\n"
+            "  window.openOpDrawer();\n"
+            "  pendingList.shift().resolve(errJson(500, {ok:false, err:'boom'}));\n"
+            "  return flush();\n"
+            "}).then(function(){\n"
+            "  out.statAfterReopenErr = els.opGenStat.textContent;\n"
+            "  // 6. Generation completion supersedes an earlier in-flight selectOperator\n"
+            "  cardEls[0].onclick();\n"
+            "  var staleSelectBeforeGenDone = pendingSelect.shift();\n"
+            "  pendingGen.shift().resolve(okJson({ok:true, active:OP_NOVA}));\n"
+            "  return flush().then(function(){\n"
+            "    out.titleRightAfterGen = els.opTitle.textContent;\n"
+            "    out.statRightAfterGen = els.opGenStat.textContent;\n"
+            "    // Resolve the stale select started before generation completed -> must be ignored\n"
+            "    staleSelectBeforeGenDone.resolve(okJson({ok:true, active:OP_RECON}));\n"
+            "    // Resolve the post-gen loadOperators(true)\n"
+            "    var postGenList = pendingList.shift();\n"
+            "    postGenList.resolve(okJson({active:OP_NOVA, items:ITEMS.concat([OP_NOVA]), grok_ready:true}));\n"
+            "    return flush();\n"
+            "  });\n"
+            "}).then(function(){\n"
+            "  out.titleFinalAfterGen = els.opTitle.textContent;\n"
+            "  out.statFinalAfterGen = els.opGenStat.textContent;\n"
+            "  console.log(JSON.stringify(out));\n"
+            "});\n"
+        )
+
+        proc = subprocess.run(
+            [node_bin, "-e", driver],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=10,
+        )
+        out = json.loads(proc.stdout.strip())
+        self.assertEqual(out["initTitle"], "OP · RECON01")
+        self.assertEqual(out["afterFastSelect"], "OP · SPECTRE")
+        self.assertEqual(out["afterStaleSelect"], "OP · SPECTRE")
+        self.assertEqual(out["toastsAfterOutOfOrderSelect"], ["operator SPECTRE"])
+        self.assertEqual(out["afterSelectOverList"], "OP · OPERATOR_RIG")
+        self.assertEqual(out["afterStaleList"], "OP · OPERATOR_RIG")
+        self.assertEqual(out["statOnGenStart"], "CALLING XAI GROK IMAGINE...")
+        self.assertEqual(out["statAfterPreGenList"], "CALLING XAI GROK IMAGINE...")
+        self.assertEqual(out["statAfterReopenOk"], "CALLING XAI GROK IMAGINE...")
+        self.assertEqual(out["statAfterReopenErr"], "CALLING XAI GROK IMAGINE...")
+        self.assertEqual(out["titleRightAfterGen"], "OP · NOVA")
+        self.assertEqual(out["statRightAfterGen"], "SYNTH LOCKED · NOVA")
+        self.assertEqual(out["titleFinalAfterGen"], "OP · NOVA")
+        self.assertEqual(out["statFinalAfterGen"], "SYNTH LOCKED · NOVA")
+
 
 if __name__ == "__main__":
     unittest.main()
