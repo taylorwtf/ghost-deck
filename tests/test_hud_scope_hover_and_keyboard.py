@@ -3014,6 +3014,207 @@ class TestHudScopeHoverAndKeyboardBrowser(unittest.TestCase):
         finally:
             ctx.close()
 
+    def test_hud_scope_drawer_lifecycle_restores_selection_and_handles_stale_or_failed(self):
+        ctx, page, errors = self._open_hud_page()
+        try:
+            fail_mode = {"fail": False}
+
+            def _contact_route(route):
+                if fail_mode["fail"]:
+                    route.fulfill(
+                        status=200,
+                        content_type="application/json",
+                        body=json.dumps({"error": "injected failure"}),
+                    )
+                    return
+                qs = route.request.url.split("key=", 1)
+                key = qs[1].split("&", 1)[0].replace("%3A", ":").replace("%3a", ":") if len(qs) > 1 else "w:aa:00:00:00:00:01"
+                route.fulfill(
+                    status=200,
+                    content_type="application/json",
+                    body=json.dumps({
+                        "key": key,
+                        "facts": {"ssid": "TEST-AP", "bssid": key[2:] if key.startswith("w:") else key, "mhz": 2437, "rssi": -50},
+                        "watch": False,
+                        "note": "",
+                        "active_days_7d": 1,
+                        "hist": [],
+                    }),
+                )
+
+            page.route("**/api/contact*", _contact_route)
+
+            expected_x_order = page.evaluate(
+                """() => {
+                    var simNow = 1766000000000;
+                    window.VIEW = "hud";
+                    window.TM.on = false;
+                    window.TM.play = false;
+                    window.IS_CACHED = false;
+                    window.lastMsg = simNow;
+                    window.WATCH = {};
+                    window.HUD_HOVER = null;
+                    window.HUD_PINNED_LOCK = null;
+                    window.HISTS = {};
+                    window.M = {
+                        ts: simNow / 1000,
+                        state: { lte_cells: [] },
+                        watchdog: { alerts: [] },
+                        wifi: [
+                            { bssid: "aa:10:00:00:00:01", ssid: "PEAK-A", mhz: 2412, chan: 1, rssi: -60, first: simNow / 1000 - 60, last: simNow / 1000 },
+                            { bssid: "aa:10:00:00:00:02", ssid: "PEAK-B", mhz: 2437, chan: 6, rssi: -52, first: simNow / 1000 - 60, last: simNow / 1000 },
+                            { bssid: "aa:10:00:00:00:03", ssid: "PEAK-C", mhz: 5180, chan: 36, rssi: -45, first: simNow / 1000 - 60, last: simNow / 1000 }
+                        ],
+                        cells: []
+                    };
+                    window.render();
+                    window.hudScopeLoop();
+                    document.getElementById("hudScopeC").focus();
+                    return window.HUD_PEAKS.slice().sort(function(a, b) { return a.x - b.x; }).map(function(p) { return p.c.skey; });
+                }"""
+            )
+            self.assertEqual(
+                expected_x_order,
+                ["w:aa:10:00:00:00:01", "w:aa:10:00:00:00:02", "w:aa:10:00:00:00:03"],
+            )
+
+            # Step to index 1 (PEAK-B), open drawer with Enter, verify HUD_HOVER cleared while open
+            page.keyboard.press("ArrowRight")
+            page.keyboard.press("ArrowRight")
+            self.assertEqual(page.evaluate("() => window.HUD_HOVER"), expected_x_order[1])
+            page.keyboard.press("Enter")
+            page.wait_for_timeout(120)
+            while_open = page.evaluate(
+                """() => ({
+                    display: window.getComputedStyle(document.getElementById("drawer")).display,
+                    drawk: window.DRAWK,
+                    hover: window.HUD_HOVER,
+                    activeId: document.activeElement ? document.activeElement.id : null
+                })"""
+            )
+            self.assertEqual(while_open["display"], "block")
+            self.assertEqual(while_open["drawk"], expected_x_order[1])
+            self.assertIsNone(while_open["hover"])
+            self.assertEqual(while_open["activeId"], "drawer")
+
+            # Escape closes drawer, restores focus + HUD_HOVER + #cb .row.hi, and next ArrowRight advances to index 2
+            page.keyboard.press("Escape")
+            after_close = page.evaluate(
+                """() => {
+                    var hi = [];
+                    var rows = document.querySelectorAll("#cb .row.hi");
+                    for (var i = 0; i < rows.length; i++) hi.push(rows[i].getAttribute("data-k"));
+                    return {
+                        display: window.getComputedStyle(document.getElementById("drawer")).display,
+                        activeId: document.activeElement ? document.activeElement.id : null,
+                        hover: window.HUD_HOVER,
+                        hi: hi
+                    };
+                }"""
+            )
+            self.assertEqual(after_close["display"], "none")
+            self.assertEqual(after_close["activeId"], "hudScopeC")
+            self.assertEqual(after_close["hover"], expected_x_order[1])
+            self.assertEqual(after_close["hi"], [expected_x_order[1]])
+
+            page.keyboard.press("ArrowRight")
+            self.assertEqual(page.evaluate("() => window.HUD_HOVER"), expected_x_order[2])
+
+            # Stale target disappearance while #drawer is open: focus returns to #hudScopeC without stale reticle
+            page.keyboard.press("Enter")
+            page.wait_for_timeout(120)
+            self.assertEqual(page.evaluate("() => window.DRAWK"), expected_x_order[2])
+            page.evaluate(
+                """() => {
+                    window.M.wifi = window.M.wifi.filter(function(w) { return w.bssid !== "aa:10:00:00:00:03"; });
+                    window.render();
+                    window.hudScopeLoop();
+                }"""
+            )
+            page.keyboard.press("Escape")
+            after_stale = page.evaluate(
+                """() => ({
+                    activeId: document.activeElement ? document.activeElement.id : null,
+                    hover: window.HUD_HOVER,
+                    hiCount: document.querySelectorAll("#cb .row.hi").length
+                })"""
+            )
+            self.assertEqual(after_stale["activeId"], "hudScopeC")
+            self.assertIsNone(after_stale["hover"])
+            self.assertEqual(after_stale["hiCount"], 0)
+
+            # failDrawer restores HUD_HOVER when /api/contact fails and focus stays on #hudScopeC
+            page.keyboard.press("ArrowRight")
+            self.assertEqual(page.evaluate("() => window.HUD_HOVER"), expected_x_order[0])
+            fail_mode["fail"] = True
+            page.keyboard.press("Enter")
+            page.wait_for_timeout(120)
+            after_fail = page.evaluate(
+                """() => ({
+                    drawerDisplay: window.getComputedStyle(document.getElementById("drawer")).display,
+                    activeId: document.activeElement ? document.activeElement.id : null,
+                    hover: window.HUD_HOVER
+                })"""
+            )
+            self.assertEqual(after_fail["drawerDisplay"], "none")
+            self.assertEqual(after_fail["activeId"], "hudScopeC")
+            self.assertEqual(after_fail["hover"], expected_x_order[0])
+            self.assertEqual(errors, [], f"Unexpected browser errors: {errors}")
+        finally:
+            ctx.close()
+
+    def test_hud_scope_lock_callout_fallback_for_empty_null_and_hidden_ids(self):
+        ctx, page, errors = self._open_hud_page()
+        try:
+            res = page.evaluate(
+                """() => {
+                    var simNow = 1766000000000;
+                    window.VIEW = "hud";
+                    window.TM.on = false;
+                    window.TM.play = false;
+                    window.IS_CACHED = false;
+                    window.lastMsg = simNow;
+                    window.WATCH = {};
+                    window.HUD_PINNED_LOCK = null;
+                    window.HUD_CONS = [
+                        { skey: "w:aa:bb:cc:11:22:33", id: "", id2: "aa:bb:cc:11:22:33", type: "WIFI BSS", mhz: 2412, freq: "2412 MHz ch1", sig: -42 },
+                        { skey: "w:null-id-node", id: null, id2: "", type: "WIFI BSS", mhz: 2437, freq: "2437 MHz ch6", sig: -46 },
+                        { skey: "w:de:ad:be:ef:00:01", id: "<hidden>", id2: "de:ad:be:ef:00:01", type: "WIFI BSS", mhz: 5180, freq: "5.18 GHz ch36", sig: -50 }
+                    ];
+                    var sc = document.getElementById("hudScopeC");
+                    var sctx = sc.getContext("2d");
+                    var origFillText = sctx.fillText;
+                    var captured = {};
+                    var keys = ["w:aa:bb:cc:11:22:33", "w:null-id-node", "w:de:ad:be:ef:00:01"];
+                    try {
+                        for (var i = 0; i < keys.length; i++) {
+                            var locks = [];
+                            sctx.fillText = function(txt) {
+                                var s = String(txt);
+                                if (s.indexOf("[LOCK] ") === 0) locks.push(s);
+                                return origFillText.apply(this, arguments);
+                            };
+                            window.HUD_HOVER = keys[i];
+                            window.hudScopeLoop();
+                            captured[keys[i]] = locks;
+                        }
+                    } finally {
+                        sctx.fillText = origFillText;
+                    }
+                    return captured;
+                }"""
+            )
+            self.assertEqual(res["w:aa:bb:cc:11:22:33"], ["[LOCK] 11:22:33"])
+            self.assertEqual(res["w:null-id-node"], ["[LOCK] null-id-nod"])
+            self.assertEqual(res["w:de:ad:be:ef:00:01"], ["[LOCK] EF:00:01"])
+            for k, locks in res.items():
+                self.assertTrue(locks, f"Expected [LOCK] callout for {k}")
+                for lbl in locks:
+                    self.assertTrue(lbl[len("[LOCK] "):].strip(), f"Empty [LOCK] suffix for {k}: {lbl!r}")
+            self.assertEqual(errors, [], f"Unexpected browser errors: {errors}")
+        finally:
+            ctx.close()
+
 
 if __name__ == "__main__":
     unittest.main()

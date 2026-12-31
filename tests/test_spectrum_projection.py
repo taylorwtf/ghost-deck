@@ -439,6 +439,47 @@ class TestSpectrumProjectionStaticAndNode(unittest.TestCase):
         self.assertEqual(res["wifi24Boot"], "CORP-AP 2G")
         self.assertEqual(res["wifi5Boot"], "CORP-AP 5G")
 
+    def test_callout_tag_fallback_chain_for_empty_null_whitespace_and_hidden(self):
+        script = """
+        console.log(JSON.stringify({
+            fromMacId2: SPEC_PROJ.calloutTag("", false, {id2: "aa:bb:cc:dd:ee:01", skey: "w:aa:bb:cc:dd:ee:01", freq: "2437 MHz ch6", mhz: 2437}),
+            fromSecondaryId2: SPEC_PROJ.calloutTag(null, false, {id2: "MIB 20 normal", skey: "c:401", mhz: 1960}),
+            fromSkeyMac: SPEC_PROJ.calloutTag("<hidden>", false, {id2: "", skey: "w:11:22:33:44:55:66", mhz: 5180}),
+            fromSkeyPlain: SPEC_PROJ.calloutTag("   ", false, {id2: "-", skey: "w:node-42", mhz: 2437}),
+            fromFreq: SPEC_PROJ.calloutTag("", false, {id2: null, skey: "", freq: "2437 MHz", mhz: 2437}),
+            fromMhz: SPEC_PROJ.calloutTag(null, false, {id2: "", skey: "", freq: "-", mhz: 2437.4}),
+            hiddenFallback: SPEC_PROJ.calloutTag("<hidden>", false, {id2: "", skey: "", freq: "-", mhz: null}),
+            unnamedFallback: SPEC_PROJ.calloutTag("", false, {id2: null, skey: null, freq: "?", mhz: null}),
+            dupFallback: SPEC_PROJ.calloutTag("<hidden>", true, {id2: "", skey: "", freq: "-", mhz: null, radio: "WIFI BSS", bin: 74})
+        }));
+        """
+        res = self._run_node(script)
+        self.assertEqual(res["fromMacId2"], "DD:EE:01")
+        self.assertEqual(res["fromSecondaryId2"], "MIB 20 normal")
+        self.assertEqual(res["fromSkeyMac"], "44:55:66")
+        self.assertEqual(res["fromSkeyPlain"], "node-42")
+        self.assertEqual(res["fromFreq"], "2437 MHz")
+        self.assertEqual(res["fromMhz"], "2437 MHz")
+        self.assertEqual(res["hiddenFallback"], "HIDDEN")
+        self.assertEqual(res["unnamedFallback"], "UNNAMED")
+        self.assertEqual(res["dupFallback"], "HIDDEN 5G")
+
+        emitters = [
+            {"skey": "w:aa:bb:cc:01:02:03", "id": "", "id2": "aa:bb:cc:01:02:03", "type": "WIFI BSS", "mhz": 2412, "sig": -45},
+            {"skey": "w:node-null", "id": None, "id2": "", "type": "WIFI BSS", "mhz": 2437, "sig": -48},
+            {"skey": "w:11:22:33:44:55:66", "id": "<hidden>", "id2": "11:22:33:44:55:66", "type": "WIFI BSS", "mhz": 5180, "sig": -50},
+        ]
+        for target_skey, expected_lock in (
+            ("w:aa:bb:cc:01:02:03", "[LOCK] 01:02:03"),
+            ("w:node-null", "[LOCK] node-null"),
+            ("w:11:22:33:44:55:66", "[LOCK] 44:55:66"),
+        ):
+            res_hud = self._run_hud_scope_node(emitters, watch_keys=[], hover_key=target_skey)
+            lock_labels = [t["text"] for t in res_hud["lockTexts"]]
+            self.assertIn(expected_lock, lock_labels)
+            for lbl in lock_labels:
+                self.assertTrue(lbl[len("[LOCK] "):].strip(), f"Blank [LOCK] label rendered: {lbl!r}")
+
     def _run_hud_scope_node(self, emitters, watch_keys=None, hover_key=None):
         node_bin = shutil.which("node")
         if not node_bin:

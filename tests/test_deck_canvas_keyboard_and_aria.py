@@ -681,6 +681,179 @@ class TestDeckCanvasKeyboardAndAriaBrowser(unittest.TestCase):
         finally:
             ctx.close()
 
+    def test_field_and_graph_drawer_lifecycle_restore_and_stale_guards(self):
+        ctx, page, errors = self._open_page()
+        try:
+            # --- #field: emitter mode and event mode ---
+            field_setup = page.evaluate(
+                """() => {
+                    var nowSec = Math.floor(Date.now() / 1000);
+                    window.FNEXT = Date.now();
+                    var mins = 120;
+                    var rowFull = "4".repeat(mins);
+                    window.F = {
+                        mins: mins,
+                        t0: nowSec - mins * 60,
+                        t1: nowSec,
+                        watch: [],
+                        keys: [
+                            { k: "L:210:1950", ck: "L:210:1950", kind: "lte", mhz: 1960, label: "PCI 210", row: rowFull },
+                            { k: "w:aa:20:00:00:00:02", ck: "w:aa:20:00:00:00:02", kind: "wifi", mhz: 2437, label: "FIELD-MID", row: rowFull },
+                            { k: "w:aa:20:00:00:00:03", ck: "w:aa:20:00:00:00:03", kind: "wifi", mhz: 5180, label: "FIELD-HI", row: rowFull }
+                        ],
+                        evts: [
+                            { t: nowSec - 600, mhz: 2437, rule: "EVIL_TWIN", k: "w:aa:20:00:00:00:02", detail: "clone" },
+                            { t: nowSec - 300, mhz: 5180, rule: "NEW_BSSID", k: "w:aa:20:00:00:00:03", detail: "seen" }
+                        ]
+                    };
+                    window.FL.wifi = 1;
+                    window.FL.lte = 1;
+                    window.FL.evt = 1;
+                    window.TM.on = false;
+                    window.setView("field");
+                    window.syncFieldSize();
+                    window.buildField();
+                    window.fieldLoop();
+                    document.getElementById("field").focus();
+                    return {
+                        emitters: window.fieldVisibleEmitters().map(function(e) { return e.id; }),
+                        events: window.fieldVisibleEvents().map(function(e) { return e.id; })
+                    };
+                }"""
+            )
+            self.assertEqual(len(field_setup["emitters"]), 3)
+            self.assertEqual(len(field_setup["events"]), 2)
+
+            # Emitter mode: ArrowRight -> ArrowRight (index 1) -> Enter -> Escape -> ArrowRight advances to index 2
+            page.keyboard.press("ArrowRight")
+            page.keyboard.press("ArrowRight")
+            self.assertEqual(page.evaluate("() => window.F_KB_SEL.id"), field_setup["emitters"][1])
+            page.keyboard.press("Enter")
+            page.wait_for_timeout(150)
+            self.assertEqual(page.evaluate("() => window.DRAWK"), "w:aa:20:00:00:00:02")
+            page.keyboard.press("Escape")
+            after_em = page.evaluate(
+                """() => ({
+                    activeId: document.activeElement ? document.activeElement.id : null,
+                    sel: window.F_KB_SEL
+                })"""
+            )
+            self.assertEqual(after_em["activeId"], "field")
+            self.assertEqual(after_em["sel"], {"mode": "emitter", "id": field_setup["emitters"][1]})
+            page.keyboard.press("ArrowRight")
+            self.assertEqual(page.evaluate("() => window.F_KB_SEL.id"), field_setup["emitters"][2])
+
+            # Event mode: ArrowDown (event 0) -> Enter -> Escape -> ArrowDown advances to event 1
+            page.keyboard.press("ArrowDown")
+            self.assertEqual(page.evaluate("() => window.F_KB_SEL"), {"mode": "event", "id": field_setup["events"][0]})
+            page.keyboard.press("Enter")
+            page.wait_for_timeout(150)
+            self.assertEqual(page.evaluate("() => window.DRAWK"), "w:aa:20:00:00:00:03")
+            page.keyboard.press("Escape")
+            self.assertEqual(page.evaluate("() => window.F_KB_SEL"), {"mode": "event", "id": field_setup["events"][0]})
+            page.keyboard.press("ArrowDown")
+            self.assertEqual(page.evaluate("() => window.F_KB_SEL"), {"mode": "event", "id": field_setup["events"][1]})
+
+            # Stale emitter disappearance while #drawer is open
+            page.keyboard.press("ArrowRight")
+            page.keyboard.press("ArrowRight")
+            self.assertEqual(page.evaluate("() => window.F_KB_SEL.id"), field_setup["emitters"][1])
+            page.keyboard.press("Enter")
+            page.wait_for_timeout(150)
+            page.evaluate("() => { window.FL.wifi = 0; window.buildField(); }")
+            page.keyboard.press("Escape")
+            after_field_stale = page.evaluate(
+                """() => ({
+                    activeId: document.activeElement ? document.activeElement.id : null,
+                    sel: window.F_KB_SEL
+                })"""
+            )
+            self.assertEqual(after_field_stale["activeId"], "field")
+            self.assertIsNone(after_field_stale["sel"])
+            page.evaluate("() => { window.FL.wifi = 1; window.buildField(); }")
+
+            # --- #graphC: restore selection, stale disappearance, and view-switch clearing ---
+            graph_order = page.evaluate(
+                """() => {
+                    var nowSec = Math.floor(Date.now() / 1000);
+                    window.HISTS_MINS = 1440;
+                    if (window._LAST_FETCH) window._LAST_FETCH.fm = Date.now();
+                    window.WATCH = {};
+                    window.INS = {
+                        contacts: {
+                            "w:cc:00:00:00:00:01": { label: "G-ALPHA" },
+                            "w:cc:00:00:00:00:02": { label: "G-BRAVO" },
+                            "w:cc:00:00:00:00:03": { label: "G-CHARLIE" }
+                        }
+                    };
+                    var pts = [];
+                    for (var i = 0; i < 8; i++) pts.push([nowSec - i * 300, -55]);
+                    window.HISTS = {
+                        "w:cc:00:00:00:00:01": pts,
+                        "w:cc:00:00:00:00:02": pts,
+                        "w:cc:00:00:00:00:03": pts
+                    };
+                    window.setView("graph");
+                    window.loadGraph();
+                    document.getElementById("graphC").focus();
+                    return window.graphOrderedNodes().map(function(n) { return n.k; });
+                }"""
+            )
+            self.assertEqual(len(graph_order), 3)
+
+            # ArrowRight -> ArrowRight (index 1) -> Enter -> Escape -> ArrowRight advances to index 2
+            page.keyboard.press("ArrowRight")
+            page.keyboard.press("ArrowRight")
+            self.assertEqual(page.evaluate("() => window.GRAPH_KB_KEY"), graph_order[1])
+            page.keyboard.press("Enter")
+            page.wait_for_timeout(150)
+            self.assertEqual(page.evaluate("() => window.DRAWK"), graph_order[1])
+            page.keyboard.press("Escape")
+            after_graph = page.evaluate(
+                """() => ({
+                    activeId: document.activeElement ? document.activeElement.id : null,
+                    kbKey: window.GRAPH_KB_KEY
+                })"""
+            )
+            self.assertEqual(after_graph["activeId"], "graphC")
+            self.assertEqual(after_graph["kbKey"], graph_order[1])
+            page.keyboard.press("ArrowRight")
+            self.assertEqual(page.evaluate("() => window.GRAPH_KB_KEY"), graph_order[2])
+
+            # Stale node disappearance while #drawer is open
+            page.keyboard.press("Enter")
+            page.wait_for_timeout(150)
+            page.evaluate(
+                """(goneKey) => {
+                    window.GN.nodes = window.GN.nodes.filter(function(n) { return n.k !== goneKey; });
+                    window.drawGraph();
+                }""",
+                graph_order[2],
+            )
+            page.keyboard.press("Escape")
+            after_graph_stale = page.evaluate(
+                """() => ({
+                    activeId: document.activeElement ? document.activeElement.id : null,
+                    kbKey: window.GRAPH_KB_KEY
+                })"""
+            )
+            self.assertEqual(after_graph_stale["activeId"], "graphC")
+            self.assertIsNone(after_graph_stale["kbKey"])
+
+            # Switching views clears DRAW_RETURN_KB so closing drawer does not restore stale reticle
+            page.keyboard.press("ArrowRight")
+            self.assertEqual(page.evaluate("() => window.GRAPH_KB_KEY"), graph_order[0])
+            page.keyboard.press("Enter")
+            page.wait_for_timeout(150)
+            page.evaluate('() => window.setView("hud")')
+            self.assertIsNone(page.evaluate("() => window.DRAW_RETURN_KB"))
+            page.keyboard.press("Escape")
+            self.assertIsNone(page.evaluate("() => window.GRAPH_KB_KEY"))
+
+            self.assertEqual(errors, [], f"Unexpected browser errors: {errors}")
+        finally:
+            ctx.close()
+
 
 if __name__ == "__main__":
     unittest.main()
