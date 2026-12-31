@@ -30,6 +30,19 @@ def parse_finite_float(value: Any, *, allow_str: bool = False) -> Optional[float
     return parsed
 
 
+def parse_non_negative_float(value: Any, *, allow_str: bool = False) -> Optional[float]:
+    """Parse ``value`` as a finite float >= 0.0, or return ``None`` if invalid.
+
+    Always rejects ``None``, ``bool``, ``NaN``, ``+/-Inf``, and values < 0.0.
+    By default only accepts numeric ``int``/``float`` inputs (strict JSON
+    number semantics); set ``allow_str=True`` to also parse numeric strings.
+    """
+    parsed = parse_finite_float(value, allow_str=allow_str)
+    if parsed is None or parsed < 0.0:
+        return None
+    return 0.0 if parsed == 0.0 else parsed
+
+
 def require_finite_float(value: Any, name: str = "value") -> float:
     """Validate and return a finite, non-boolean float, or raise ``ValueError``."""
     if isinstance(value, bool):
@@ -205,6 +218,7 @@ __all__ = [
     "argparse_non_negative_float",
     "argparse_positive_float",
     "parse_finite_float",
+    "parse_non_negative_float",
     "require_bounded_float",
     "require_finite_float",
     "require_int",

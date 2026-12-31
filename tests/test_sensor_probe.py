@@ -100,6 +100,7 @@ from deck.lab.validation import (  # noqa: E402
     argparse_non_negative_float,
     argparse_positive_float,
     parse_finite_float,
+    parse_non_negative_float,
     require_bounded_float,
     require_finite_float,
     require_int,
@@ -4091,6 +4092,22 @@ class TestSharedNumericValidation(unittest.TestCase):
         for bad in (None, True, False, float("nan"), float("inf"), float("-inf"), "nan", "inf", "abc"):
             self.assertIsNone(
                 parse_finite_float(bad, allow_str=True),
+                f"expected None (allow_str=True) for {bad!r}",
+            )
+
+    def test_parse_non_negative_float_strict_and_allow_str(self) -> None:
+        self.assertEqual(parse_non_negative_float(0), 0.0)
+        self.assertEqual(parse_non_negative_float(-0.0), 0.0)
+        self.assertFalse(math.copysign(1.0, parse_non_negative_float(-0.0)) < 0.0)
+        self.assertAlmostEqual(parse_non_negative_float(3.25), 3.25)
+        for bad in (None, True, False, -0.001, -3.25, float("nan"), float("inf"), float("-inf"), "1.5", "nan", object()):
+            self.assertIsNone(parse_non_negative_float(bad), f"expected None for {bad!r}")
+
+        self.assertEqual(parse_non_negative_float("0", allow_str=True), 0.0)
+        self.assertAlmostEqual(parse_non_negative_float("1.5", allow_str=True), 1.5)
+        for bad in (None, True, False, -1.0, "-0.1", float("nan"), float("inf"), float("-inf"), "nan", "inf", "abc"):
+            self.assertIsNone(
+                parse_non_negative_float(bad, allow_str=True),
                 f"expected None (allow_str=True) for {bad!r}",
             )
 
