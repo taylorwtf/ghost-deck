@@ -1287,5 +1287,146 @@ RC=$?
 assert_eq "rollback_boot accepts normal --backup-dir with trailing slash" "0" "$RC"
 assert_contains "rollback_boot trailing-slash normal --backup-dir status READY" "$OUT" '"status":"READY"'
 
+# ==============================================================================
+# 7. Output/backup collision, rollback_manifest.json validation & bare PATH tests
+# ==============================================================================
+# --out colliding with any backup artifact in an empty backup dir fails closed before repacking
+for _art in stock_boot.img stock_boot.sha256 rollback_manifest.json; do
+  COL_EMPTY_BAK="$TMPDIR_ROOT/bak_collide_empty_$_art"
+  mkdir -p "$COL_EMPTY_BAK"
+  OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/swap_boot_kernel.sh" \
+    --boot "$STOCK_BOOT" --kernel "$VALID_IMG" --dtb "$VALID_DTB" \
+    --backup-dir "$COL_EMPTY_BAK" --out "$COL_EMPTY_BAK/$_art" \
+    --magiskboot "$MOCK_BIN/mock_magiskboot" 2>&1)
+  RC=$?
+  assert_eq "swap_boot_kernel rejects --out colliding with empty-dir $_art" "1" "$RC"
+  assert_contains "swap_boot_kernel empty-dir $_art collision error message" "$OUT" "collide"
+  assert_eq "swap_boot_kernel empty-dir $_art collision leaves backup dir empty" "" "$(ls -A "$COL_EMPTY_BAK")"
+done
+
+# --out colliding with existing backup artifacts fails closed even with --overwrite-backup and preserves backup
+for _art in stock_boot.img stock_boot.sha256 rollback_manifest.json; do
+  COL_POP_BAK="$TMPDIR_ROOT/bak_collide_pop_$_art"
+  cp -R "$BACKUP_DIR" "$COL_POP_BAK"
+  ORIG_COL_SHA=$(cat "$COL_POP_BAK/stock_boot.sha256")
+  OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/swap_boot_kernel.sh" \
+    --boot "$STOCK_BOOT" --kernel "$VALID_IMG" --dtb "$VALID_DTB" \
+    --backup-dir "$COL_POP_BAK" --out "$COL_POP_BAK/$_art" \
+    --magiskboot "$MOCK_BIN/mock_magiskboot" --overwrite-backup 2>&1)
+  RC=$?
+  assert_eq "swap_boot_kernel rejects --out colliding with existing $_art under --overwrite-backup" "1" "$RC"
+  assert_contains "swap_boot_kernel existing $_art collision error message" "$OUT" "collide"
+  assert_eq "swap_boot_kernel existing $_art collision preserves stock_boot.sha256" "$ORIG_COL_SHA" "$(cat "$COL_POP_BAK/stock_boot.sha256")"
+  OUT_RB=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/rollback_boot.sh" --backup-dir "$COL_POP_BAK")
+  RC_RB=$?
+  assert_eq "rollback_boot still passes after rejected $_art collision" "0" "$RC_RB"
+  assert_contains "rollback_boot status READY after rejected $_art collision" "$OUT_RB" '"status":"READY"'
+done
+
+# --out colliding via symlinked parent directory is caught via physical path resolution (pwd -P)
+COL_PHYS_BAK="$TMPDIR_ROOT/bak_collide_phys"
+COL_PHYS_LINK="$TMPDIR_ROOT/bak_collide_phys_link"
+cp -R "$BACKUP_DIR" "$COL_PHYS_BAK"
+ln -s "$COL_PHYS_BAK" "$COL_PHYS_LINK"
+OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/swap_boot_kernel.sh" \
+  --boot "$STOCK_BOOT" --kernel "$VALID_IMG" --dtb "$VALID_DTB" \
+  --backup-dir "$COL_PHYS_BAK" --out "$COL_PHYS_LINK/stock_boot.img" \
+  --magiskboot "$MOCK_BIN/mock_magiskboot" --overwrite-backup 2>&1)
+RC=$?
+assert_eq "swap_boot_kernel rejects --out colliding via symlinked parent dir" "1" "$RC"
+assert_contains "swap_boot_kernel symlinked parent collision error message" "$OUT" "collide"
+OUT_RB=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/rollback_boot.sh" --backup-dir "$COL_PHYS_BAK")
+RC_RB=$?
+assert_eq "rollback_boot still passes after rejected symlinked parent collision" "0" "$RC_RB"
+
+# rollback_boot.sh preserves optionality when rollback_manifest.json is absent
+NO_MANIFEST_DIR="$TMPDIR_ROOT/backup_no_manifest"
+cp -R "$BACKUP_DIR" "$NO_MANIFEST_DIR"
+rm -f "$NO_MANIFEST_DIR/rollback_manifest.json"
+OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/rollback_boot.sh" --backup-dir "$NO_MANIFEST_DIR")
+RC=$?
+assert_eq "rollback_boot succeeds when rollback_manifest.json is absent" "0" "$RC"
+assert_contains "rollback_boot absent manifest status READY" "$OUT" '"status":"READY"'
+
+# rollback_boot.sh fails closed when rollback_manifest.json is a directory (emit and --execute modes)
+DIR_MANIFEST_BAK="$TMPDIR_ROOT/backup_dir_manifest"
+cp -R "$BACKUP_DIR" "$DIR_MANIFEST_BAK"
+rm -f "$DIR_MANIFEST_BAK/rollback_manifest.json"
+mkdir -p "$DIR_MANIFEST_BAK/rollback_manifest.json"
+OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/rollback_boot.sh" --backup-dir "$DIR_MANIFEST_BAK" 2>&1)
+RC=$?
+assert_eq "rollback_boot rejects directory rollback_manifest.json in emit mode" "1" "$RC"
+assert_contains "rollback_boot directory manifest error message" "$OUT" "not a regular file"
+
+: > "$FASTBOOT_LOG"
+OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/rollback_boot.sh" \
+  --backup-dir "$DIR_MANIFEST_BAK" --fastboot "$MOCK_BIN/mock_fastboot" --execute 2>&1)
+RC=$?
+assert_eq "rollback_boot rejects directory rollback_manifest.json in --execute mode" "1" "$RC"
+assert_eq "rollback_boot does not invoke fastboot on directory manifest" "" "$(cat "$FASTBOOT_LOG")"
+
+# rollback_boot.sh fails closed without traceback on JSON array, invalid JSON, or non-string/missing SHA
+for _bad_case in "array:[]" "string:\"not-an-object\"" "invalid:{not json" "missing_key:{}" "non_string:{\"stock_boot_sha256\":123}"; do
+  _case_name="${_bad_case%%:*}"
+  _case_payload="${_bad_case#*:}"
+  BAD_JSON_BAK="$TMPDIR_ROOT/backup_bad_manifest_${_case_name}"
+  cp -R "$BACKUP_DIR" "$BAD_JSON_BAK"
+  printf '%s\n' "$_case_payload" > "$BAD_JSON_BAK/rollback_manifest.json"
+  : > "$FASTBOOT_LOG"
+  OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/rollback_boot.sh" \
+    --backup-dir "$BAD_JSON_BAK" --fastboot "$MOCK_BIN/mock_fastboot" --execute 2>&1)
+  RC=$?
+  assert_eq "rollback_boot rejects malformed rollback_manifest.json ($_case_name)" "1" "$RC"
+  assert_contains "rollback_boot malformed manifest ($_case_name) error message" "$OUT" "malformed rollback_manifest.json"
+  assert_eq "rollback_boot malformed manifest ($_case_name) emits no Traceback" "0" "$(printf '%s' "$OUT" | grep -c 'Traceback\|AttributeError' || true)"
+  assert_eq "rollback_boot malformed manifest ($_case_name) does not invoke fastboot" "" "$(cat "$FASTBOOT_LOG")"
+done
+
+# Explicit bare PATH names work for --magiskboot and --fastboot
+OUT=$(DECK_LAB_KERNEL_TIER1=1 PATH="$SYM_BIN_DIR:$PATH" sh "$LAB_DIR/swap_boot_kernel.sh" \
+  --boot "$STOCK_BOOT" --kernel "$VALID_IMG" --dtb "$VALID_DTB" \
+  --backup-dir "$TMPDIR_ROOT/bak_bare_mb" --out "$TMPDIR_ROOT/out_bare_mb.img" \
+  --magiskboot magiskboot)
+RC=$?
+assert_eq "swap_boot_kernel resolves bare PATH name for --magiskboot" "0" "$RC"
+assert_contains "swap_boot_kernel bare --magiskboot status PASS" "$OUT" '"status":"PASS"'
+
+: > "$FASTBOOT_LOG"
+OUT=$(DECK_LAB_KERNEL_TIER1=1 PATH="$SYM_BIN_DIR:$PATH" sh "$LAB_DIR/rollback_boot.sh" \
+  --backup-dir "$BACKUP_DIR" --fastboot fastboot --execute)
+RC=$?
+assert_eq "rollback_boot resolves bare PATH name for --fastboot" "0" "$RC"
+assert_contains "rollback_boot bare --fastboot status EXECUTED" "$OUT" '"status":"EXECUTED"'
+assert_contains "rollback_boot bare --fastboot invoked fastboot" "$(cat "$FASTBOOT_LOG")" "fastboot flash boot $BACKUP_DIR/stock_boot.img"
+
+# Bare missing tool names and shell builtins/functions trigger STANDBY (exit 2, or 0 with --allow-standby)
+for _bad_tool in no_such_tier1_tool cd die; do
+  OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/swap_boot_kernel.sh" \
+    --boot "$STOCK_BOOT" --kernel "$VALID_IMG" --backup-dir "$TMPDIR_ROOT/bak_bad_mb_$_bad_tool" \
+    --magiskboot "$_bad_tool" --dry-run)
+  RC=$?
+  assert_eq "swap_boot_kernel rejects bare --magiskboot $_bad_tool with exit 2" "2" "$RC"
+  assert_contains "swap_boot_kernel bare --magiskboot $_bad_tool reports STANDBY_MAGISKBOOT_MISSING" "$OUT" "STANDBY_MAGISKBOOT_MISSING"
+
+  OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/rollback_boot.sh" \
+    --backup-dir "$BACKUP_DIR" --fastboot "$_bad_tool" --execute)
+  RC=$?
+  assert_eq "rollback_boot rejects bare --fastboot $_bad_tool with exit 2" "2" "$RC"
+  assert_contains "rollback_boot bare --fastboot $_bad_tool reports STANDBY_FASTBOOT_MISSING" "$OUT" "STANDBY_FASTBOOT_MISSING"
+done
+
+OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/swap_boot_kernel.sh" \
+  --boot "$STOCK_BOOT" --kernel "$VALID_IMG" --backup-dir "$TMPDIR_ROOT/bak_bad_mb_allow" \
+  --magiskboot no_such_tier1_tool --dry-run --allow-standby)
+RC=$?
+assert_eq "swap_boot_kernel bare missing --magiskboot with --allow-standby exits 0" "0" "$RC"
+assert_contains "swap_boot_kernel bare missing --magiskboot --allow-standby reports STANDBY" "$OUT" "STANDBY_MAGISKBOOT_MISSING"
+
+OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/rollback_boot.sh" \
+  --backup-dir "$BACKUP_DIR" --fastboot no_such_tier1_tool --execute --allow-standby)
+RC=$?
+assert_eq "rollback_boot bare missing --fastboot with --allow-standby exits 0" "0" "$RC"
+assert_contains "rollback_boot bare missing --fastboot --allow-standby reports STANDBY" "$OUT" "STANDBY_FASTBOOT_MISSING"
+
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

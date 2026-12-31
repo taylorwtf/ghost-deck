@@ -70,6 +70,16 @@ refuse_symlink() {
 resolve_executable_path() {
   _p="$1"
   [ -n "$_p" ] || return 1
+  case "$_p" in
+    */*) ;;
+    *)
+      _p=$(command -v -- "$_p" 2>/dev/null || true)
+      case "$_p" in
+        */*) ;;
+        *) return 1 ;;
+      esac
+      ;;
+  esac
   if command -v readlink >/dev/null 2>&1; then
     _resolved=$(readlink -f -- "$_p" 2>/dev/null || true)
     if [ -n "$_resolved" ]; then
@@ -174,8 +184,26 @@ ACTUAL_SHA256=$(sha256_file "$STOCK_IMG")
   die "SHA-256 mismatch for $STOCK_IMG (expected $EXPECTED_SHA256, actual $ACTUAL_SHA256)"
 
 # Cross-check rollback_manifest.json if present
-if [ -f "$ROLLBACK_MANIFEST" ]; then
-  MANIFEST_SHA256=$("$PYTHON_BIN" -c 'import json,sys; print(json.load(open(sys.argv[1],"r",encoding="utf-8")).get("stock_boot_sha256",""))' "$ROLLBACK_MANIFEST")
+if [ -e "$ROLLBACK_MANIFEST" ]; then
+  [ -f "$ROLLBACK_MANIFEST" ] || \
+    die "rollback_manifest.json exists and is not a regular file: $ROLLBACK_MANIFEST"
+  MANIFEST_SHA256=$("$PYTHON_BIN" - "$ROLLBACK_MANIFEST" <<'PYEOF' || true
+import json, sys
+try:
+    with open(sys.argv[1], "r", encoding="utf-8") as fh:
+        data = json.load(fh)
+    if not isinstance(data, dict):
+        sys.exit(1)
+    val = data.get("stock_boot_sha256", "")
+    if not isinstance(val, str) or not val:
+        sys.exit(1)
+    print(val)
+except Exception:
+    sys.exit(1)
+PYEOF
+)
+  [ -n "$MANIFEST_SHA256" ] || \
+    die "malformed rollback_manifest.json: $ROLLBACK_MANIFEST"
   [ "$MANIFEST_SHA256" = "$ACTUAL_SHA256" ] || \
     die "rollback_manifest.json SHA-256 mismatch ($MANIFEST_SHA256 != $ACTUAL_SHA256)"
 fi

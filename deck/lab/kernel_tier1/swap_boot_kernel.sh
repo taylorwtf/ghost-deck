@@ -92,6 +92,16 @@ resolve_existing_path() {
 resolve_executable_path() {
   _p="$1"
   [ -n "$_p" ] || return 1
+  case "$_p" in
+    */*) ;;
+    *)
+      _p=$(command -v -- "$_p" 2>/dev/null || true)
+      case "$_p" in
+        */*) ;;
+        *) return 1 ;;
+      esac
+      ;;
+  esac
   if command -v readlink >/dev/null 2>&1; then
     _resolved=$(readlink -f -- "$_p" 2>/dev/null || true)
     if [ -n "$_resolved" ]; then
@@ -232,7 +242,7 @@ if [ "$DRY_RUN" -eq 0 ]; then
   [ ! -d "$OUT_IMG" ] || die "--out exists and is a directory: $OUT_IMG"
   OUT_DIR_PARENT=$(dirname -- "$OUT_IMG")
   [ -d "$OUT_DIR_PARENT" ] || die "output directory does not exist: $OUT_DIR_PARENT"
-  OUT_DIR_PARENT_ABS=$(CDPATH= cd -- "$OUT_DIR_PARENT" && pwd)
+  OUT_DIR_PARENT_ABS=$(CDPATH= cd -- "$OUT_DIR_PARENT" && pwd -P)
   OUT_IMG_ABS="$OUT_DIR_PARENT_ABS/$(basename -- "$OUT_IMG")"
   [ ! -d "$OUT_IMG_ABS" ] || die "--out exists and is a directory: $OUT_IMG_ABS"
 else
@@ -365,7 +375,7 @@ fi
 REUSE_EXISTING_BACKUP=0
 if [ -e "$BACKUP_DIR" ]; then
   [ -d "$BACKUP_DIR" ] || die "--backup-dir exists and is not a directory: $BACKUP_DIR"
-  BACKUP_DIR_ABS=$(CDPATH= cd -- "$BACKUP_DIR" && pwd)
+  BACKUP_DIR_ABS=$(CDPATH= cd -- "$BACKUP_DIR" && pwd -P)
   ARCHIVED_STOCK="$BACKUP_DIR_ABS/stock_boot.img"
   SHA_MANIFEST="$BACKUP_DIR_ABS/stock_boot.sha256"
   ROLLBACK_MANIFEST="$BACKUP_DIR_ABS/rollback_manifest.json"
@@ -377,6 +387,12 @@ if [ -e "$BACKUP_DIR" ]; then
   [ ! -d "$ARCHIVED_STOCK" ] || die "archived stock_boot.img exists and is a directory: $ARCHIVED_STOCK"
   [ ! -d "$SHA_MANIFEST" ] || die "stock_boot.sha256 exists and is a directory: $SHA_MANIFEST"
   [ ! -d "$ROLLBACK_MANIFEST" ] || die "rollback_manifest.json exists and is a directory: $ROLLBACK_MANIFEST"
+
+  if [ "$OUT_IMG_ABS" = "$ARCHIVED_STOCK" ] || \
+     [ "$OUT_IMG_ABS" = "$SHA_MANIFEST" ] || \
+     [ "$OUT_IMG_ABS" = "$ROLLBACK_MANIFEST" ]; then
+    die "--out cannot collide with backup artifact: $OUT_IMG_ABS"
+  fi
 
   if [ -e "$ARCHIVED_STOCK" ] || [ -e "$SHA_MANIFEST" ] || [ -e "$ROLLBACK_MANIFEST" ]; then
     if [ "$OVERWRITE_BACKUP" -eq 0 ]; then
@@ -460,7 +476,7 @@ REPACKED_RAMDISK_SHA=$(sha256_file "$VERIFY_DIR/ramdisk.cpio")
 
 # Step 5: Stage backup files and rollback manifest, then commit backup before --out
 mkdir -p "$BACKUP_DIR"
-BACKUP_DIR_ABS=$(CDPATH= cd -- "$BACKUP_DIR" && pwd)
+BACKUP_DIR_ABS=$(CDPATH= cd -- "$BACKUP_DIR" && pwd -P)
 ARCHIVED_STOCK="$BACKUP_DIR_ABS/stock_boot.img"
 SHA_MANIFEST="$BACKUP_DIR_ABS/stock_boot.sha256"
 ROLLBACK_MANIFEST="$BACKUP_DIR_ABS/rollback_manifest.json"
