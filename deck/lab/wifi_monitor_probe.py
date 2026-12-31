@@ -57,12 +57,15 @@ try:
         REASON_UNSAFE_SYMLINK,
         REASON_USB_ADB_UNVERIFIED,
         REASON_WIFI_TRANSPORT_REFUSED,
+        argparse_interface_name,
         bring_interface_up,
         check_transport_safety,
         default_command_runner,
         default_con_mode_lockfile,
         read_con_mode,
         read_text_no_symlink,
+        sysfs_iface_type_path,
+        validate_interface_name,
         write_con_mode,
     )
     from deck.lab.runtime import (
@@ -93,12 +96,15 @@ except ImportError:  # pragma: no cover - direct script execution inside chroot
         REASON_UNSAFE_SYMLINK,
         REASON_USB_ADB_UNVERIFIED,
         REASON_WIFI_TRANSPORT_REFUSED,
+        argparse_interface_name,
         bring_interface_up,
         check_transport_safety,
         default_command_runner,
         default_con_mode_lockfile,
         read_con_mode,
         read_text_no_symlink,
+        sysfs_iface_type_path,
+        validate_interface_name,
         write_con_mode,
     )
     from runtime import (  # type: ignore
@@ -872,7 +878,7 @@ class ConModeController:
     ) -> None:
         self.con_mode_path = os.fspath(con_mode_path)
         self.state_path = os.fspath(state_path)
-        self.iface = iface
+        self.iface = validate_interface_name(iface, name="iface")
         self.command_runner = command_runner
         self.env = env
         self.usb_state_path = os.fspath(usb_state_path)
@@ -901,7 +907,10 @@ class ConModeController:
             return False, None, err
         if not os.access(self.con_mode_path, os.W_OK):
             return False, val, "permission_denied"
-        type_path = os.path.join(self.sys_net_dir, self.iface, "type")
+        try:
+            type_path = sysfs_iface_type_path(self.sys_net_dir, self.iface)
+        except ValueError:
+            return False, val, f"invalid_interface:{self.iface!r}"
         _, type_err = read_text_no_symlink(type_path)
         if type_err is not None and _translate_sysfs_error(type_err) == "unsafe_symlink":
             return False, val, "unsafe_symlink"
@@ -928,7 +937,10 @@ class ConModeController:
         ``/sys/class/net/<iface>``), returns ``(True, None)`` once the deadline
         elapses so the caller still attempts ``bring_interface_up()``.
         """
-        type_path = os.path.join(self.sys_net_dir, self.iface, "type")
+        try:
+            type_path = sysfs_iface_type_path(self.sys_net_dir, self.iface)
+        except ValueError:
+            return False, f"invalid_interface:{self.iface!r}"
         last_state = "unobserved"
         saw_iface_type = False
 
@@ -1252,7 +1264,7 @@ class RawPacketSource:
         settle_poll_s: float = DEFAULT_MONITOR_SETTLE_POLL_S,
         sys_net_dir: Union[str, os.PathLike[str]] = DEFAULT_SYS_NET_DIR,
     ) -> None:
-        self.iface = iface
+        self.iface = validate_interface_name(iface, name="iface")
         self.bufsize = int(bufsize)
         self.settle_timeout_s = float(settle_timeout_s)
         self.settle_poll_s = float(settle_poll_s)
@@ -1261,7 +1273,10 @@ class RawPacketSource:
 
     def _wait_for_radiotap_iface(self) -> None:
         """Poll ``/sys/class/net/<iface>/type`` until it reports radiotap (803)."""
-        type_path = os.path.join(self.sys_net_dir, self.iface, "type")
+        try:
+            type_path = sysfs_iface_type_path(self.sys_net_dir, self.iface)
+        except ValueError as exc:
+            raise OSError(errno.EINVAL, str(exc)) from exc
         deadline = time.monotonic() + max(0.0, self.settle_timeout_s)
         poll_s = max(0.001, self.settle_poll_s)
         last_state: str = "unobserved"
@@ -1312,9 +1327,11 @@ class RawPacketSource:
 
     def _ensure_iface_up(self, sock: socket.socket) -> None:
         """Ensure ``IFF_UP`` is set on ``self.iface`` via ``SIOCGIFFLAGS``/``SIOCSIFFLAGS``."""
-        iface_bytes = self.iface.encode("utf-8")
-        if not iface_bytes or len(iface_bytes) >= 16:
-            raise OSError(errno.EINVAL, f"Invalid interface name: {self.iface!r}")
+        try:
+            validated_iface = validate_interface_name(self.iface, name="iface")
+        except ValueError as exc:
+            raise OSError(errno.EINVAL, f"Invalid interface name: {self.iface!r}") from exc
+        iface_bytes = validated_iface.encode("utf-8")
         ifreq = struct.pack("16sH22x", iface_bytes, 0)
         res = fcntl.ioctl(sock.fileno(), SIOCGIFFLAGS, ifreq)
         (flags,) = struct.unpack_from("H", res, 16)
@@ -1410,6 +1427,7 @@ def run_capture(
     sta_settle_poll_s: float = DEFAULT_STA_SETTLE_POLL_S,
 ) -> Dict[str, Any]:
     """Run a bounded radiotap capture (or watchdog restore) with full safety guards."""
+    iface = validate_interface_name(iface, name="iface")
     if mode not in ("binned", "frames"):
         raise ValueError(f"Unsupported capture mode: {mode!r}")
     if not watchdog_only:
@@ -1777,6 +1795,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--iface",
+        type=argparse_interface_name,
         default=DEFAULT_IFACE,
         help="wireless interface name for raw radiotap capture (default: wlan0)",
     )

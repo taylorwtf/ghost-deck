@@ -1257,7 +1257,7 @@ class TestConModeLifecycleAndStandby(unittest.TestCase):
             self.assertTrue(res["restore"]["iface_up"])
             self.assertEqual(res["restore"]["verified_con_mode"], int(prior))
             self.assertTrue(source.closed)
-        self.assertIn(["ip", "link", "set", "wlan0", "up"], self.commands_seen)
+        self.assertIn(["ip", "link", "set", "dev", "wlan0", "up"], self.commands_seen)
 
     def test_con_mode_restored_on_raw_socket_open_error(self) -> None:
         self._write_sysfs("0\n")
@@ -1398,7 +1398,7 @@ class TestConModeLifecycleAndStandby(unittest.TestCase):
         self.assertEqual(res["restored_con_mode"], 0)
         self.assertEqual(self._read_sysfs(), "0")
         self.assertFalse(os.path.exists(self.state_file))
-        self.assertIn(["ip", "link", "set", "wlan0", "up"], self.commands_seen)
+        self.assertIn(["ip", "link", "set", "dev", "wlan0", "up"], self.commands_seen)
 
     def test_lock_contention_emits_standby_without_touching_sysfs(self) -> None:
         self._write_sysfs("0\n")
@@ -3455,7 +3455,7 @@ class TestSharedPrimaConModeSafetyAndLocking(unittest.TestCase):
         self.assertIsNone(ctrl.original_mode)
         self.assertFalse(os.path.exists(self.state_file))
         self.assertEqual(self._read_sysfs(), "0")
-        self.assertIn(["ip", "link", "set", "wlan0", "up"], commands)
+        self.assertIn(["ip", "link", "set", "dev", "wlan0", "up"], commands)
 
     def test_enter_monitor_mode_readback_failure_restores_non_sta_and_keeps_state_on_link_up_failure(
         self,
@@ -3559,7 +3559,7 @@ class TestSharedPrimaConModeSafetyAndLocking(unittest.TestCase):
         self.assertIn("iface_up_failed:rc=2", restore_res["error"])
         self.assertEqual(restore_res["verified_con_mode"], 0)
         self.assertTrue(os.path.exists(self.state_file))
-        self.assertIn(["ip", "link", "set", "wlan0", "up"], commands)
+        self.assertIn(["ip", "link", "set", "dev", "wlan0", "up"], commands)
 
         # Watchdog restore also fails closed when link-up fails
         with open(self.con_mode, "w", encoding="utf-8") as fh:
@@ -5619,6 +5619,154 @@ class TestEarlyReturnJsonlWriteErrors(unittest.TestCase):
         self.assertEqual(emitted["kind"], "watchdog")
         self.assertEqual(emitted["status"], wmp.STATUS_STANDBY)
         self.assertEqual(emitted["jsonl_write_error"], f"OSError:{errno.ELOOP}")
+
+
+class TestInterfaceValidation(unittest.TestCase):
+    VALID_INTERFACES = ("wlan0", "wlan0.1", "p2p-dev-wlan0", "mon_0", "a" * 15)
+    INVALID_INTERFACES: tuple[object, ...] = (
+        "",
+        " ",
+        "bad iface",
+        ".",
+        "..",
+        "../evil",
+        "/tmp/evil",
+        "a/b",
+        "a\\b",
+        "wlan0\x00x",
+        "wlan0\n",
+        "wlan0\x1b",
+        "-V",
+        "a" * 16,
+        "é" * 8,
+        None,
+    )
+
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.mkdtemp(prefix="wmp_iface_val_")
+        self.con_mode = os.path.join(self.tmpdir, "con_mode")
+        with open(self.con_mode, "w", encoding="utf-8") as fh:
+            fh.write("0\n")
+        self.usb_state = os.path.join(self.tmpdir, "usb_state")
+        with open(self.usb_state, "w", encoding="utf-8") as fh:
+            fh.write("CONFIGURED\n")
+        self.usb_functions = os.path.join(self.tmpdir, "usb_functions")
+        with open(self.usb_functions, "w", encoding="utf-8") as fh:
+            fh.write("mtp,adb\n")
+        self.lockfile = os.path.join(self.tmpdir, "prima_con_mode.lock")
+        self.state_file = os.path.join(self.tmpdir, "con_mode_state.json")
+        self.jsonl_file = os.path.join(self.tmpdir, "capture.jsonl")
+        self.sys_net_dir = os.path.join(self.tmpdir, "sys_net")
+        os.makedirs(self.sys_net_dir, exist_ok=True)
+        # External type file that ../evil would reach if path traversal were allowed
+        self.evil_dir = os.path.join(self.tmpdir, "evil")
+        os.makedirs(self.evil_dir, exist_ok=True)
+        with open(os.path.join(self.evil_dir, "type"), "w", encoding="utf-8") as fh:
+            fh.write("803\n")
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def test_run_capture_controller_and_raw_source_reject_invalid_interfaces(self) -> None:
+        for bad_iface in self.INVALID_INTERFACES:
+            with self.subTest(entry="run_capture", iface=bad_iface):
+                with (
+                    mock.patch.object(wmp, "_write_con_mode_value") as mock_write,
+                    mock.patch.object(wmp, "read_text_no_symlink") as mock_read,
+                ):
+                    with self.assertRaises(ValueError):
+                        wmp.run_capture(
+                            allow_monitor_mode=True,
+                            duration_s=1.0,
+                            iface=bad_iface,  # type: ignore[arg-type]
+                            con_mode_path=self.con_mode,
+                            lockfile=self.lockfile,
+                            state_file=self.state_file,
+                            jsonl_path=self.jsonl_file,
+                            env={},
+                            usb_state_path=self.usb_state,
+                            usb_functions_path=self.usb_functions,
+                            sys_net_dir=self.sys_net_dir,
+                        )
+                mock_write.assert_not_called()
+                mock_read.assert_not_called()
+                with open(self.con_mode, "r", encoding="utf-8") as fh:
+                    self.assertEqual(fh.read().strip(), "0")
+                self.assertFalse(os.path.exists(self.state_file))
+                self.assertFalse(os.path.exists(self.lockfile))
+
+            with self.subTest(entry="ConModeController", iface=bad_iface):
+                with self.assertRaises(ValueError):
+                    wmp.ConModeController(
+                        con_mode_path=self.con_mode,
+                        state_path=self.state_file,
+                        iface=bad_iface,  # type: ignore[arg-type]
+                        sys_net_dir=self.sys_net_dir,
+                    )
+
+            with self.subTest(entry="RawPacketSource", iface=bad_iface):
+                with self.assertRaises(ValueError):
+                    wmp.RawPacketSource(
+                        iface=bad_iface,  # type: ignore[arg-type]
+                        sys_net_dir=self.sys_net_dir,
+                    )
+
+    def test_post_init_mutated_iface_never_escapes_sys_net_dir(self) -> None:
+        ctrl = wmp.ConModeController(
+            con_mode_path=self.con_mode,
+            state_path=self.state_file,
+            iface="wlan0",
+            sys_net_dir=self.sys_net_dir,
+        )
+        ctrl.iface = "../evil"
+        with mock.patch.object(wmp, "read_text_no_symlink") as mock_read:
+            ok, _, detail = ctrl.check_available()
+            self.assertFalse(ok)
+            self.assertTrue(detail.startswith("invalid_interface:"), detail)
+            settled, settle_err = ctrl._wait_for_sta_iface(
+                deadline=time.monotonic() + 0.1,
+                poll_s=0.01,
+            )
+            self.assertFalse(settled)
+            self.assertTrue((settle_err or "").startswith("invalid_interface:"), settle_err)
+        mock_read.assert_not_called()
+
+        src = wmp.RawPacketSource(iface="wlan0", sys_net_dir=self.sys_net_dir)
+        src.iface = "../evil"
+        with mock.patch.object(wmp, "read_text_no_symlink") as mock_read:
+            with self.assertRaises(OSError) as ctx:
+                src._wait_for_radiotap_iface()
+            self.assertEqual(ctx.exception.errno, errno.EINVAL)
+        mock_read.assert_not_called()
+
+    def test_build_arg_parser_and_main_validate_iface(self) -> None:
+        parser = wmp.build_arg_parser()
+
+        for bad_iface in (
+            "",
+            "bad iface",
+            ".",
+            "..",
+            "../evil",
+            "/tmp/evil",
+            "a/b",
+            "a\\b",
+            "wlan0\x00x",
+            "wlan0\n",
+            "-V",
+            "a" * 16,
+        ):
+            with self.subTest(bad_iface=bad_iface):
+                stderr_buf = io.StringIO()
+                with mock.patch("sys.stderr", stderr_buf):
+                    with self.assertRaises(SystemExit) as ctx:
+                        parser.parse_args([f"--iface={bad_iface}"])
+                self.assertEqual(ctx.exception.code, 2)
+
+        for valid_iface in self.VALID_INTERFACES:
+            with self.subTest(valid_iface=valid_iface):
+                parsed = parser.parse_args(["--iface", valid_iface])
+                self.assertEqual(parsed.iface, valid_iface)
 
 
 if __name__ == "__main__":
