@@ -1373,8 +1373,8 @@ class MapCore {
     if (this._animsPending) this.restoreAnims();
     if (!firstLoad && !lightsChanged && !chipsChanged) return;
     if (lightsChanged) {
-      this.paintLamps();
       this.paintRoomsDynamic();
+      this.paintLamps();
       this.paintTray();
       this.paintChips();
       this.syncSheet();
@@ -2850,8 +2850,8 @@ class MapCore {
       if (!found) this.mergeEntities();
     }
     this._syncStateSig(e);
-    this.paintLamps();
     this.paintRoomsDynamic();
+    this.paintLamps();
     if (!this.EDIT) this.paintTray();
     this.syncSheet();
   }
