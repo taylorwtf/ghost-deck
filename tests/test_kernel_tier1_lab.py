@@ -467,31 +467,261 @@ class TestAuditProbeAndIsolation(unittest.TestCase):
 
     def test_missing_config_gz_returns_standby_zero_mock(self) -> None:
         _, modules, version, pstore = self._create_passing_proc_tree()
+        missing_cfg = self.tmpdir / "missing_config.gz"
         report = audit_probe.run_audit(
             env=self.env_on,
-            config_gz_path=self.tmpdir / "missing_config.gz",
+            config_gz_path=missing_cfg,
             modules_path=modules,
             version_path=version,
             pstore_dir=pstore,
         )
         self.assertEqual(report["status"], "STANDBY")
         self.assertEqual(report["reason"], kernel_tier1.REASON_CONFIG_GZ_MISSING)
+        self.assertEqual(report["failures"], [])
         self.assertFalse(report["kconfig"]["present"])
         self.assertEqual(report["kconfig"]["required_flags"], {})
 
+        buf = io.StringIO()
+        with mock.patch.dict(os.environ, self.env_on, clear=False):
+            with contextlib.redirect_stdout(buf):
+                rc = audit_probe.main(
+                    [
+                        "--config-gz",
+                        str(missing_cfg),
+                        "--modules",
+                        str(modules),
+                        "--version",
+                        str(version),
+                        "--pstore-dir",
+                        str(pstore),
+                        "--compact",
+                    ]
+                )
+        self.assertEqual(rc, 0, buf.getvalue())
+        cli_payload = json.loads(buf.getvalue())
+        self.assertEqual(cli_payload["status"], "STANDBY")
+        self.assertEqual(cli_payload["reason"], kernel_tier1.REASON_CONFIG_GZ_MISSING)
+
     def test_missing_proc_modules_returns_standby_zero_mock(self) -> None:
         cfg_gz, _, version, pstore = self._create_passing_proc_tree()
+        missing_modules = self.tmpdir / "missing_modules"
         report = audit_probe.run_audit(
             env=self.env_on,
             config_gz_path=cfg_gz,
-            modules_path=self.tmpdir / "missing_modules",
+            modules_path=missing_modules,
             version_path=version,
             pstore_dir=pstore,
         )
         self.assertEqual(report["status"], "STANDBY")
         self.assertEqual(report["reason"], kernel_tier1.REASON_PROC_MODULES_MISSING)
+        self.assertEqual(report["failures"], [])
         self.assertFalse(report["modules"]["present"])
         self.assertEqual(report["modules"]["loaded_modules"], [])
+
+        buf = io.StringIO()
+        with mock.patch.dict(os.environ, self.env_on, clear=False):
+            with contextlib.redirect_stdout(buf):
+                rc = audit_probe.main(
+                    [
+                        "--config-gz",
+                        str(cfg_gz),
+                        "--modules",
+                        str(missing_modules),
+                        "--version",
+                        str(version),
+                        "--pstore-dir",
+                        str(pstore),
+                        "--compact",
+                    ]
+                )
+        self.assertEqual(rc, 0, buf.getvalue())
+        cli_payload = json.loads(buf.getvalue())
+        self.assertEqual(cli_payload["status"], "STANDBY")
+        self.assertEqual(cli_payload["reason"], kernel_tier1.REASON_PROC_MODULES_MISSING)
+
+    def test_missing_both_config_gz_and_proc_modules_clean_keeps_config_precedence(self) -> None:
+        _, _, version, pstore = self._create_passing_proc_tree()
+        missing_cfg = self.tmpdir / "missing_config.gz"
+        missing_modules = self.tmpdir / "missing_modules"
+        report = audit_probe.run_audit(
+            env=self.env_on,
+            config_gz_path=missing_cfg,
+            modules_path=missing_modules,
+            version_path=version,
+            pstore_dir=pstore,
+        )
+        self.assertEqual(report["status"], "STANDBY")
+        self.assertEqual(report["reason"], kernel_tier1.REASON_CONFIG_GZ_MISSING)
+        self.assertEqual(report["failures"], [])
+
+    def test_missing_config_gz_does_not_mask_pstore_or_vermagic_failures(self) -> None:
+        _, modules, version, _ = self._create_passing_proc_tree()
+        missing_cfg = self.tmpdir / "missing_config.gz"
+        base_modules_text = modules.read_text(encoding="utf-8")
+        base_version_text = version.read_text(encoding="utf-8")
+
+        cases = [
+            ("pstore_crash", True, False, ["PSTORE_CRASH_ARTIFACTS:1"]),
+            ("vermagic_mismatch", False, True, ["VERMAGIC_MISMATCH"]),
+            (
+                "pstore_and_vermagic",
+                True,
+                True,
+                ["VERMAGIC_MISMATCH", "PSTORE_CRASH_ARTIFACTS:1"],
+            ),
+        ]
+        for case_name, add_pstore, bad_vermagic, expected_failures in cases:
+            with self.subTest(case=case_name):
+                case_dir = self.tmpdir / f"case_cfg_{case_name}"
+                case_dir.mkdir()
+                case_modules = case_dir / "modules"
+                case_modules.write_text(base_modules_text, encoding="utf-8")
+                case_version = case_dir / "version"
+                case_version.write_text(
+                    "Linux version 4.9.337-other (gcc) #1 SMP\n"
+                    if bad_vermagic
+                    else base_version_text,
+                    encoding="utf-8",
+                )
+                case_pstore = case_dir / "pstore"
+                case_pstore.mkdir()
+                if add_pstore:
+                    (case_pstore / "console-ramoops-0").write_text(
+                        "Kernel panic - not syncing\n", encoding="utf-8"
+                    )
+
+                report = audit_probe.run_audit(
+                    env=self.env_on,
+                    config_gz_path=missing_cfg,
+                    modules_path=case_modules,
+                    version_path=case_version,
+                    pstore_dir=case_pstore,
+                )
+                self.assertEqual(report["status"], "FAIL", report)
+                self.assertEqual(report["failures"], expected_failures, report)
+                self.assertEqual(report["reason"], expected_failures[0], report)
+                self.assertFalse(report["kconfig"]["present"])
+
+                buf = io.StringIO()
+                with mock.patch.dict(os.environ, self.env_on, clear=False):
+                    with contextlib.redirect_stdout(buf):
+                        rc = audit_probe.main(
+                            [
+                                "--config-gz",
+                                str(missing_cfg),
+                                "--modules",
+                                str(case_modules),
+                                "--version",
+                                str(case_version),
+                                "--pstore-dir",
+                                str(case_pstore),
+                                "--compact",
+                            ]
+                        )
+                self.assertEqual(rc, 1, buf.getvalue())
+                cli_payload = json.loads(buf.getvalue())
+                self.assertEqual(cli_payload["status"], "FAIL")
+                self.assertEqual(cli_payload["failures"], expected_failures)
+
+    def test_missing_proc_modules_does_not_mask_kconfig_pstore_or_vermagic_failures(self) -> None:
+        _, _, version, _ = self._create_passing_proc_tree()
+        missing_modules = self.tmpdir / "missing_modules"
+        base_frag = kernel_tier1.DEFAULT_FRAGMENT_PATH.read_text(encoding="utf-8")
+        base_version_text = version.read_text(encoding="utf-8")
+
+        cases = [
+            (
+                "forbidden_kconfig_flags",
+                base_frag + "\nCONFIG_KPROBES=y\nCONFIG_BPF_SYSCALL=y\n",
+                False,
+                False,
+                ["KCONFIG_TIER1_VALIDATION_FAILED"],
+            ),
+            (
+                "missing_tier1_flag",
+                base_frag.replace("CONFIG_MODULE_UNLOAD=y", "# CONFIG_MODULE_UNLOAD is not set"),
+                False,
+                False,
+                ["KCONFIG_TIER1_VALIDATION_FAILED"],
+            ),
+            (
+                "pstore_crash",
+                base_frag,
+                True,
+                False,
+                ["PSTORE_CRASH_ARTIFACTS:1"],
+            ),
+            (
+                "vermagic_mismatch",
+                base_frag,
+                False,
+                True,
+                ["VERMAGIC_MISMATCH"],
+            ),
+            (
+                "all_active_failures",
+                base_frag + "\nCONFIG_KPROBES=y\nCONFIG_BPF_SYSCALL=y\n",
+                True,
+                True,
+                [
+                    "KCONFIG_TIER1_VALIDATION_FAILED",
+                    "VERMAGIC_MISMATCH",
+                    "PSTORE_CRASH_ARTIFACTS:1",
+                ],
+            ),
+        ]
+        for case_name, cfg_text, add_pstore, bad_vermagic, expected_failures in cases:
+            with self.subTest(case=case_name):
+                case_dir = self.tmpdir / f"case_mod_{case_name}"
+                case_dir.mkdir()
+                case_cfg = case_dir / "config.gz"
+                case_cfg.write_bytes(gzip.compress(cfg_text.encode("utf-8")))
+                case_version = case_dir / "version"
+                case_version.write_text(
+                    "Linux version 4.9.337-other (gcc) #1 SMP\n"
+                    if bad_vermagic
+                    else base_version_text,
+                    encoding="utf-8",
+                )
+                case_pstore = case_dir / "pstore"
+                case_pstore.mkdir()
+                if add_pstore:
+                    (case_pstore / "console-ramoops-0").write_text(
+                        "Kernel panic - not syncing\n", encoding="utf-8"
+                    )
+
+                report = audit_probe.run_audit(
+                    env=self.env_on,
+                    config_gz_path=case_cfg,
+                    modules_path=missing_modules,
+                    version_path=case_version,
+                    pstore_dir=case_pstore,
+                )
+                self.assertEqual(report["status"], "FAIL", report)
+                self.assertEqual(report["failures"], expected_failures, report)
+                self.assertEqual(report["reason"], expected_failures[0], report)
+                self.assertFalse(report["modules"]["present"])
+
+                buf = io.StringIO()
+                with mock.patch.dict(os.environ, self.env_on, clear=False):
+                    with contextlib.redirect_stdout(buf):
+                        rc = audit_probe.main(
+                            [
+                                "--config-gz",
+                                str(case_cfg),
+                                "--modules",
+                                str(missing_modules),
+                                "--version",
+                                str(case_version),
+                                "--pstore-dir",
+                                str(case_pstore),
+                                "--compact",
+                            ]
+                        )
+                self.assertEqual(rc, 1, buf.getvalue())
+                cli_payload = json.loads(buf.getvalue())
+                self.assertEqual(cli_payload["status"], "FAIL")
+                self.assertEqual(cli_payload["failures"], expected_failures)
 
     def test_corrupt_config_gz_fails_closed_with_exit_code_1(self) -> None:
         cfg_gz, modules, version, pstore = self._create_passing_proc_tree()
