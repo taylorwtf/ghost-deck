@@ -23,6 +23,7 @@ sys.path.insert(0, DECK_DIR)
 
 import deck_server  # noqa: E402
 import rf_collector  # noqa: E402
+import rfdb_fleet  # noqa: E402
 
 
 def _init_collector_db(db_path):
@@ -269,6 +270,41 @@ class TestPresenceHeatApi(unittest.TestCase):
         st_bad, raw_bad = self._get("/api/presence_heat?node_id=../etc")
         self.assertEqual(st_bad, 400)
         self.assertEqual(json.loads(raw_bad.decode("utf-8"))["err"], "invalid_node_id")
+
+    def test_node_scoped_query_plan_uses_covering_index(self):
+        now = time.time()
+        now_lt = time.localtime(now)
+        y, m, d = now_lt.tm_year, now_lt.tm_mon, now_lt.tm_mday
+        t0 = time.mktime((y, m, d - 6, 0, 0, 0, 0, 0, -1))
+        conn = sqlite3.connect(self.db_path)
+        try:
+            rfdb_fleet.migrate_rfdb_node_provenance(conn)
+            conn.executemany(
+                "INSERT INTO rssi_hist(key,ts,v,node_id) VALUES (?,?,?,?)",
+                [
+                    ("w:11:11:11:11:11:01", now - 60, -60.0, "scout"),
+                    ("w:11:11:11:11:11:02", now - 86400 * 2, -62.0, "scout"),
+                    ("w:22:22:22:22:22:01", now - 60, -55.0, "alpha"),
+                ],
+            )
+            conn.commit()
+
+            sql, params = deck_server._presence_heat_query_spec(
+                t0, now, has_node=True, node_id="scout"
+            )
+            plan_text = "\n".join(
+                row[3] for row in conn.execute("EXPLAIN QUERY PLAN " + sql, params)
+            )
+            self.assertIn("COVERING INDEX idx_rssi_hist_node_ts", plan_text)
+            self.assertNotIn("SCAN rssi_hist", plan_text)
+        finally:
+            conn.close()
+
+        st_scout, raw_scout = self._get("/api/presence_heat?node_id=scout")
+        self.assertEqual(st_scout, 200)
+        d_scout = json.loads(raw_scout.decode("utf-8"))
+        self.assertEqual(d_scout["total"], 2)
+        self.assertGreater(sum(d_scout["days"][2]), 0)
 
 
 class TestFxWaterfallAndHeatUI(unittest.TestCase):
