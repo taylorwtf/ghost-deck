@@ -26,6 +26,7 @@ if _DECK_DIR not in sys.path:
 
 try:
     from deck.lab.runtime import (
+        DaemonLifecycleGuard,
         LabInstanceLock,
         STANDBY_LOCK_CONTENDED,
         lab_runtime_path,
@@ -34,6 +35,7 @@ except ImportError:  # pragma: no cover - direct script execution inside chroot
     if _LAB_DIR not in sys.path:
         sys.path.insert(0, _LAB_DIR)
     from runtime import (  # type: ignore
+        DaemonLifecycleGuard,
         LabInstanceLock,
         STANDBY_LOCK_CONTENDED,
         lab_runtime_path,
@@ -570,42 +572,29 @@ def main(argv=None):
                     help="Seconds of silence before transitioning to STANDBY")
     args = ap.parse_args(argv)
 
-    lock = LabInstanceLock(args.lockfile)
-    lock_res = lock.try_acquire()
-    if not lock_res.acquired:
-        print(
-            f"[lte_phy_tap] status={lock_res.status} reason={lock_res.reason} "
-            f"lock={args.lockfile} owner_pid={lock_res.owner_pid}",
-            flush=True,
+    with DaemonLifecycleGuard(args.lockfile, service_name="lte_phy_tap") as guard:
+        if not guard.acquired:
+            return 0
+
+        worker = LtePhyTapWorker(
+            tap_host=args.host,
+            tap_port=args.port,
+            out_dir=args.out_dir,
+            state_file=args.state_file,
+            cap_bytes=args.cap_bytes,
+            max_file_bytes=args.max_file_bytes,
+            silence_timeout_s=args.silence_timeout,
         )
-        return 0
 
-    worker = LtePhyTapWorker(
-        tap_host=args.host,
-        tap_port=args.port,
-        out_dir=args.out_dir,
-        state_file=args.state_file,
-        cap_bytes=args.cap_bytes,
-        max_file_bytes=args.max_file_bytes,
-        silence_timeout_s=args.silence_timeout,
-    )
+        def _handle_sig(_signum, _frame):
+            worker.stop()
 
-    def _handle_sig(_signum, _frame):
-        worker.stop()
+        guard.install_signals(_handle_sig)
 
-    old_sigint = signal.getsignal(signal.SIGINT)
-    old_sigterm = signal.getsignal(signal.SIGTERM)
-    signal.signal(signal.SIGINT, _handle_sig)
-    signal.signal(signal.SIGTERM, _handle_sig)
-
-    try:
-        worker.run()
-    except KeyboardInterrupt:
-        worker.stop()
-    finally:
-        signal.signal(signal.SIGINT, old_sigint)
-        signal.signal(signal.SIGTERM, old_sigterm)
-        lock.release()
+        try:
+            worker.run()
+        except KeyboardInterrupt:
+            worker.stop()
     return 0
 
 

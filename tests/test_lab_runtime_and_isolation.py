@@ -10,11 +10,13 @@ import io
 import json
 import os
 import shutil
+import signal
 import sqlite3
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -30,6 +32,7 @@ from deck.lab import (
     gnss_probe,
     lte_phy_tap,
     modem_ctrl_probe,
+    rf_room_map,
     rtl_sdr,
     runtime,
     sensor_probe,
@@ -3011,6 +3014,442 @@ class TestExpandedRuntimeAndGates(unittest.TestCase):
                 )
                 with self.assertRaises(ValueError):
                     runtime.load_jsonl(const_jsonl, skip_invalid=False)
+
+
+class TestDaemonLifecycleGuard(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.mkdtemp(prefix="lab_lifecycle_guard_test_")
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def _assert_lock_released(self, lock_path: str, msg: str = "") -> None:
+        probe = runtime.LabInstanceLock(lock_path)
+        res = probe.try_acquire()
+        try:
+            self.assertTrue(res.acquired, msg or f"lock remained held: {lock_path}")
+        finally:
+            probe.release()
+
+    def test_exported_in_all_and_contended_standby_output(self) -> None:
+        self.assertIn("DaemonLifecycleGuard", runtime.__all__)
+        lock_path = os.path.join(self.tmpdir, "contended.lock")
+        holder = runtime.LabInstanceLock(lock_path)
+        self.assertTrue(holder.try_acquire().acquired)
+        try:
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                with runtime.DaemonLifecycleGuard(
+                    lock_path, service_name="demo_daemon"
+                ) as guard:
+                    self.assertFalse(guard.acquired)
+                    self.assertIsNotNone(guard.lock_result)
+                    assert guard.lock_result is not None
+                    self.assertEqual(guard.lock_result.status, "STANDBY")
+                    self.assertEqual(
+                        guard.lock_result.reason, runtime.STANDBY_LOCK_CONTENDED
+                    )
+                    with self.assertRaises(RuntimeError):
+                        guard.install_signals(lambda _s, _f: None)
+            out = buf.getvalue().strip()
+            self.assertEqual(
+                out,
+                f"[demo_daemon] status=STANDBY reason={runtime.STANDBY_LOCK_CONTENDED} "
+                f"lock={lock_path} owner_pid={os.getpid()}",
+            )
+            # Holder must still own the lock after contended guard exits.
+            probe = runtime.LabInstanceLock(lock_path)
+            self.assertFalse(probe.try_acquire().acquired)
+        finally:
+            holder.release()
+
+    def test_non_main_thread_failure_releases_lock_in_both_modes(self) -> None:
+        for pass_in_init in (False, True):
+            with self.subTest(pass_in_init=pass_in_init):
+                lock_path = os.path.join(
+                    self.tmpdir, f"non_main_{int(pass_in_init)}.lock"
+                )
+                errors: list[BaseException] = []
+
+                def _worker() -> None:
+                    try:
+                        if pass_in_init:
+                            with runtime.DaemonLifecycleGuard(
+                                lock_path,
+                                service_name="thread_daemon",
+                                signal_handler=lambda _s, _f: None,
+                            ):
+                                pass
+                        else:
+                            with runtime.DaemonLifecycleGuard(
+                                lock_path, service_name="thread_daemon"
+                            ) as guard:
+                                self.assertTrue(guard.acquired)
+                                guard.install_signals(lambda _s, _f: None)
+                    except BaseException as exc:
+                        errors.append(exc)
+
+                t = threading.Thread(target=_worker)
+                t.start()
+                t.join(timeout=5.0)
+                self.assertFalse(t.is_alive())
+                self.assertEqual(len(errors), 1)
+                self.assertIsInstance(errors[0], ValueError)
+                self._assert_lock_released(lock_path, "lock leaked in worker thread")
+
+    def test_partial_sigterm_failure_restores_sigint_only_and_releases_lock(self) -> None:
+        lock_path = os.path.join(self.tmpdir, "partial_sigterm.lock")
+        orig_sigint = signal.getsignal(signal.SIGINT)
+        orig_sigterm = signal.getsignal(signal.SIGTERM)
+        real_signal = signal.signal
+        calls: list[tuple[int, Any]] = []
+
+        def _fail_sigterm(sig: int, handler: Any) -> Any:
+            calls.append((sig, handler))
+            if sig == signal.SIGTERM:
+                raise OSError("simulated SIGTERM install failure")
+            return real_signal(sig, handler)
+
+        with mock.patch.object(runtime.signal, "signal", side_effect=_fail_sigterm):
+            with self.assertRaisesRegex(OSError, "simulated SIGTERM install failure"):
+                with runtime.DaemonLifecycleGuard(lock_path) as guard:
+                    self.assertTrue(guard.acquired)
+                    guard.install_signals(lambda _s, _f: None)
+
+        # SIGINT installed, SIGTERM failed, then ONLY SIGINT restored.
+        self.assertEqual([c[0] for c in calls], [signal.SIGINT, signal.SIGTERM, signal.SIGINT])
+        self.assertEqual(signal.getsignal(signal.SIGINT), orig_sigint)
+        self.assertEqual(signal.getsignal(signal.SIGTERM), orig_sigterm)
+        self._assert_lock_released(lock_path)
+
+    def test_none_previous_sigint_handler_skips_none_restores_sigterm_and_releases_lock(
+        self,
+    ) -> None:
+        lock_path = os.path.join(self.tmpdir, "none_prev_sigint.lock")
+        orig_sigint = signal.getsignal(signal.SIGINT)
+        orig_sigterm = signal.getsignal(signal.SIGTERM)
+        real_getsignal = signal.getsignal
+        real_signal = signal.signal
+        restored: list[tuple[int, Any]] = []
+
+        def _fake_getsignal(sig: int) -> Any:
+            if sig == signal.SIGINT:
+                return None
+            return real_getsignal(sig)
+
+        def _spy_signal(sig: int, handler: Any) -> Any:
+            if handler in (orig_sigint, orig_sigterm, None):
+                restored.append((sig, handler))
+            return real_signal(sig, handler)
+
+        try:
+            with (
+                mock.patch.object(runtime.signal, "getsignal", side_effect=_fake_getsignal),
+                mock.patch.object(runtime.signal, "signal", side_effect=_spy_signal),
+            ):
+                with runtime.DaemonLifecycleGuard(lock_path) as guard:
+                    self.assertTrue(guard.acquired)
+                    guard.install_signals(lambda _s, _f: None)
+        finally:
+            real_signal(signal.SIGINT, orig_sigint)
+            real_signal(signal.SIGTERM, orig_sigterm)
+
+        self.assertEqual(restored, [(signal.SIGTERM, orig_sigterm)])
+        self.assertEqual(signal.getsignal(signal.SIGTERM), orig_sigterm)
+        self._assert_lock_released(lock_path)
+
+    def test_constructor_failure_and_signal_restore_errors_reverse_order(self) -> None:
+        lock_path = os.path.join(self.tmpdir, "ctor_fail.lock")
+        orig_sigint = signal.getsignal(signal.SIGINT)
+        orig_sigterm = signal.getsignal(signal.SIGTERM)
+
+        with self.subTest(case="startup_failure_before_install_signals"):
+            with self.assertRaisesRegex(RuntimeError, "writer init boom"):
+                with runtime.DaemonLifecycleGuard(lock_path) as guard:
+                    self.assertTrue(guard.acquired)
+                    raise RuntimeError("writer init boom")
+            self._assert_lock_released(lock_path)
+
+        with self.subTest(case="restore_error_without_primary_error_reraises"):
+            real_signal = signal.signal
+            restore_order: list[int] = []
+
+            def _flaky_restore(sig: int, handler: Any) -> Any:
+                if handler in (orig_sigint, orig_sigterm):
+                    restore_order.append(sig)
+                    real_signal(sig, handler)
+                    if sig == signal.SIGTERM:
+                        raise OSError("sigterm restore boom")
+                    return orig_sigint
+                return real_signal(sig, handler)
+
+            with mock.patch.object(runtime.signal, "signal", side_effect=_flaky_restore):
+                with self.assertRaisesRegex(OSError, "sigterm restore boom"):
+                    with runtime.DaemonLifecycleGuard(lock_path) as guard:
+                        guard.install_signals(lambda _s, _f: None)
+
+            self.assertEqual(restore_order, [signal.SIGTERM, signal.SIGINT])
+            self.assertEqual(signal.getsignal(signal.SIGINT), orig_sigint)
+            self.assertEqual(signal.getsignal(signal.SIGTERM), orig_sigterm)
+            self._assert_lock_released(lock_path)
+
+        with self.subTest(case="restore_error_with_primary_error_preserves_primary"):
+            real_signal = signal.signal
+            restore_order = []
+
+            def _flaky_restore_primary(sig: int, handler: Any) -> Any:
+                if handler in (orig_sigint, orig_sigterm):
+                    restore_order.append(sig)
+                    real_signal(sig, handler)
+                    if sig == signal.SIGTERM:
+                        raise OSError("secondary restore boom")
+                    return orig_sigint
+                return real_signal(sig, handler)
+
+            with mock.patch.object(
+                runtime.signal, "signal", side_effect=_flaky_restore_primary
+            ):
+                with self.assertRaisesRegex(RuntimeError, "primary body boom"):
+                    with runtime.DaemonLifecycleGuard(lock_path) as guard:
+                        guard.install_signals(lambda _s, _f: None)
+                        raise RuntimeError("primary body boom")
+
+            self.assertEqual(restore_order, [signal.SIGTERM, signal.SIGINT])
+            self.assertEqual(signal.getsignal(signal.SIGINT), orig_sigint)
+            self.assertEqual(signal.getsignal(signal.SIGTERM), orig_sigterm)
+            self._assert_lock_released(lock_path)
+
+    def test_all_four_daemons_release_lock_and_restore_signals_across_four_fault_scenarios(
+        self,
+    ) -> None:
+        orig_sigint = signal.getsignal(signal.SIGINT)
+        orig_sigterm = signal.getsignal(signal.SIGTERM)
+        real_signal = signal.signal
+        real_getsignal = signal.getsignal
+
+        def _invoke_daemon(name: str, case_dir: str, lock_path: str, ctor_fail: bool) -> None:
+            if name == "wifi_motion_lab":
+                argv = [
+                    "--sock",
+                    os.path.join(case_dir, "missing.sock"),
+                    "--proc-wireless",
+                    os.path.join(case_dir, "missing_wireless"),
+                    "--state-file",
+                    os.path.join(case_dir, "motion_state.json"),
+                    "--events-file",
+                    os.path.join(case_dir, "motion_events.jsonl"),
+                    "--lockfile",
+                    lock_path,
+                    "--max-samples",
+                    "1",
+                    "--poll-hz",
+                    "20",
+                ]
+                if ctor_fail:
+                    with mock.patch.object(
+                        wifi_motion_lab,
+                        "RotatingJsonlWriter",
+                        side_effect=RuntimeError("simulated motion writer failure"),
+                    ):
+                        wifi_motion_lab.main(argv)
+                else:
+                    with mock.patch.object(
+                        wifi_motion_lab.WifiMotionLabDaemon, "run", return_value=None
+                    ):
+                        wifi_motion_lab.main(argv)
+            elif name == "rf_room_map":
+                argv = [
+                    "--motion-events",
+                    os.path.join(case_dir, "motion_events.jsonl"),
+                    "--motion-state",
+                    os.path.join(case_dir, "motion_state.json"),
+                    "--phy-db",
+                    os.path.join(case_dir, "phy.db"),
+                    "--phy-jsonl",
+                    os.path.join(case_dir, "phy.jsonl"),
+                    "--lte-dir",
+                    os.path.join(case_dir, "lte"),
+                    "--lte-state",
+                    os.path.join(case_dir, "lte_state.json"),
+                    "--rtl-dir",
+                    os.path.join(case_dir, "rtl"),
+                    "--sensor-state",
+                    os.path.join(case_dir, "sensor_state.json"),
+                    "--sensor-jsonl",
+                    os.path.join(case_dir, "sensor.jsonl"),
+                    "--baseline-file",
+                    os.path.join(case_dir, "baseline.json"),
+                    "--state-file",
+                    os.path.join(case_dir, "room_state.json"),
+                    "--events-file",
+                    os.path.join(case_dir, "room_events.jsonl"),
+                    "--lockfile",
+                    lock_path,
+                    "--once",
+                ]
+                if ctor_fail:
+                    with mock.patch.object(
+                        rf_room_map,
+                        "RotatingJsonlWriter",
+                        side_effect=RuntimeError("simulated rf_room_map writer failure"),
+                    ):
+                        rf_room_map.main(argv)
+                else:
+                    with mock.patch.object(
+                        rf_room_map.RfRoomMapDaemon,
+                        "step",
+                        return_value={
+                            "status": "STANDBY",
+                            "occupancy_zone": "EMPTY",
+                            "confidence": 0.0,
+                            "active_sectors": [],
+                        },
+                    ):
+                        rf_room_map.main(argv)
+            elif name == "lte_phy_tap":
+                argv = [
+                    "--host",
+                    "192.0.2.1" if ctor_fail else "127.0.0.1",
+                    "--port",
+                    "10000",
+                    "--out-dir",
+                    os.path.join(case_dir, "lte_out"),
+                    "--state-file",
+                    os.path.join(case_dir, "lte_state.json"),
+                    "--lockfile",
+                    lock_path,
+                ]
+                if ctor_fail:
+                    lte_phy_tap.main(argv)
+                else:
+                    with mock.patch.object(
+                        lte_phy_tap.LtePhyTapWorker, "run", return_value=None
+                    ):
+                        lte_phy_tap.main(argv)
+            elif name == "wifi_phy_probe":
+                argv = [
+                    "--sock",
+                    os.path.join(case_dir, "missing_phy.sock"),
+                    "--db",
+                    os.path.join(case_dir, "phy.db"),
+                    "--jsonl",
+                    os.path.join(case_dir, "phy.jsonl"),
+                    "--lockfile",
+                    lock_path,
+                    "--once",
+                ]
+                if ctor_fail:
+                    with mock.patch.object(
+                        wifi_phy_probe,
+                        "RotatingJsonlWriter",
+                        side_effect=RuntimeError("simulated phy writer failure"),
+                    ):
+                        wifi_phy_probe.main(argv)
+                else:
+                    with mock.patch.object(
+                        wifi_phy_probe,
+                        "probe_once",
+                        return_value={
+                            "ts": time.time(),
+                            "status": "STANDBY",
+                            "bss_count": 0,
+                            "signal_poll": {"rssi": None, "noise": None},
+                            "latency_ms": 0.1,
+                        },
+                    ), mock.patch.object(wifi_phy_probe, "prune_lab_db"):
+                        wifi_phy_probe.main(argv)
+            else:
+                raise AssertionError(f"unknown daemon {name}")
+
+        daemons = ("wifi_motion_lab", "rf_room_map", "lte_phy_tap", "wifi_phy_probe")
+        scenarios = (
+            "constructor_failure",
+            "non_main_thread",
+            "partial_sigterm_failure",
+            "none_prev_sigint",
+        )
+
+        for daemon_name in daemons:
+            for scenario in scenarios:
+                with self.subTest(daemon=daemon_name, scenario=scenario):
+                    case_dir = os.path.join(self.tmpdir, f"{daemon_name}_{scenario}")
+                    os.makedirs(case_dir, exist_ok=True)
+                    lock_path = os.path.join(case_dir, f"{daemon_name}.lock")
+
+                    if scenario == "constructor_failure":
+                        with contextlib.redirect_stdout(io.StringIO()):
+                            with self.assertRaises((RuntimeError, ValueError)):
+                                _invoke_daemon(daemon_name, case_dir, lock_path, ctor_fail=True)
+                    elif scenario == "non_main_thread":
+                        thread_errs: list[BaseException] = []
+
+                        def _run_in_thread() -> None:
+                            try:
+                                with contextlib.redirect_stdout(io.StringIO()):
+                                    _invoke_daemon(
+                                        daemon_name, case_dir, lock_path, ctor_fail=False
+                                    )
+                            except BaseException as exc:
+                                thread_errs.append(exc)
+
+                        t = threading.Thread(target=_run_in_thread)
+                        t.start()
+                        t.join(timeout=5.0)
+                        self.assertFalse(t.is_alive())
+                        self.assertEqual(len(thread_errs), 1)
+                        self.assertIsInstance(thread_errs[0], ValueError)
+                    elif scenario == "partial_sigterm_failure":
+                        def _fail_sigterm(sig: int, handler: Any) -> Any:
+                            if sig == signal.SIGTERM:
+                                raise OSError("simulated SIGTERM registration failure")
+                            return real_signal(sig, handler)
+
+                        with (
+                            mock.patch.object(
+                                runtime.signal, "signal", side_effect=_fail_sigterm
+                            ),
+                            contextlib.redirect_stdout(io.StringIO()),
+                        ):
+                            with self.assertRaisesRegex(
+                                OSError, "simulated SIGTERM registration failure"
+                            ):
+                                _invoke_daemon(
+                                    daemon_name, case_dir, lock_path, ctor_fail=False
+                                )
+                    elif scenario == "none_prev_sigint":
+                        def _none_sigint(sig: int) -> Any:
+                            if sig == signal.SIGINT:
+                                return None
+                            return real_getsignal(sig)
+
+                        try:
+                            with (
+                                mock.patch.object(
+                                    runtime.signal, "getsignal", side_effect=_none_sigint
+                                ),
+                                contextlib.redirect_stdout(io.StringIO()),
+                            ):
+                                _invoke_daemon(
+                                    daemon_name, case_dir, lock_path, ctor_fail=False
+                                )
+                        finally:
+                            real_signal(signal.SIGINT, orig_sigint)
+                            real_signal(signal.SIGTERM, orig_sigterm)
+
+                    self._assert_lock_released(
+                        lock_path,
+                        f"{daemon_name} leaked lock in scenario={scenario}",
+                    )
+                    self.assertEqual(
+                        signal.getsignal(signal.SIGINT),
+                        orig_sigint,
+                        f"{daemon_name} leaked SIGINT in scenario={scenario}",
+                    )
+                    self.assertEqual(
+                        signal.getsignal(signal.SIGTERM),
+                        orig_sigterm,
+                        f"{daemon_name} leaked SIGTERM in scenario={scenario}",
+                    )
 
 
 class TestLabStructuralDriftGuard(unittest.TestCase):

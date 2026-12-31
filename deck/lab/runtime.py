@@ -28,6 +28,7 @@ import fcntl
 import json
 import os
 import re
+import signal
 import sqlite3
 import stat
 import sys
@@ -37,6 +38,7 @@ from pathlib import Path
 from typing import (
     Any,
     BinaryIO,
+    Callable,
     Dict,
     Iterator,
     List,
@@ -479,6 +481,104 @@ class LabInstanceLock:
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         self.release()
+
+
+class DaemonLifecycleGuard:
+    """Reusable stdlib-only single-instance lock and signal lifecycle guard.
+
+    Acquires ``LabInstanceLock`` via non-blocking ``try_acquire()`` on entry,
+    emits the standard ``STANDBY`` status line when contended (if
+    ``service_name`` is provided), and guarantees reverse-order signal
+    restoration and unconditional lock release on exit.
+    """
+
+    def __init__(
+        self,
+        lock_path: Union[str, os.PathLike[str]],
+        *,
+        service_name: Optional[str] = None,
+        signals: Sequence[int] = (signal.SIGINT, signal.SIGTERM),
+        signal_handler: Optional[Callable[[int, Any], Any]] = None,
+        announce_standby: bool = True,
+    ) -> None:
+        self.lock_path = os.fspath(lock_path)
+        self.service_name = service_name
+        self._default_signals: Tuple[int, ...] = tuple(signals)
+        self._initial_handler = signal_handler
+        self._announce_standby = announce_standby
+        self.lock = LabInstanceLock(self.lock_path)
+        self.lock_result: Optional[LockResult] = None
+        self._installed_signals: List[Tuple[int, Any]] = []
+        self._released: bool = False
+
+    @property
+    def acquired(self) -> bool:
+        return self.lock_result is not None and self.lock_result.acquired
+
+    @property
+    def installed_signals(self) -> Tuple[Tuple[int, Any], ...]:
+        return tuple(self._installed_signals)
+
+    def install_signals(
+        self,
+        handler: Callable[[int, Any], Any],
+        signals: Optional[Sequence[int]] = None,
+    ) -> None:
+        """Install ``handler`` for each signal, recording ``(sig, old_handler)``
+        only after registration succeeds."""
+        if not self.acquired:
+            raise RuntimeError("DaemonLifecycleGuard lock is not acquired")
+        target_signals = self._default_signals if signals is None else tuple(signals)
+        for sig in target_signals:
+            old_handler = signal.getsignal(sig)
+            signal.signal(sig, handler)
+            self._installed_signals.append((sig, old_handler))
+
+    def _teardown(self, *, has_primary_error: bool) -> None:
+        if self._released:
+            return
+        self._released = True
+        first_sig_err: Optional[Exception] = None
+        try:
+            while self._installed_signals:
+                sig, old_handler = self._installed_signals.pop()
+                if old_handler is None:
+                    continue
+                try:
+                    signal.signal(sig, old_handler)
+                except Exception as exc:
+                    if first_sig_err is None:
+                        first_sig_err = exc
+        finally:
+            self.lock.release()
+        if first_sig_err is not None and not has_primary_error:
+            raise first_sig_err
+
+    def __enter__(self) -> "DaemonLifecycleGuard":
+        self._released = False
+        self._installed_signals.clear()
+        lock_res = self.lock.try_acquire()
+        self.lock_result = lock_res
+        if not lock_res.acquired:
+            if self._announce_standby and self.service_name:
+                print(
+                    f"[{self.service_name}] status={lock_res.status} reason={lock_res.reason} "
+                    f"lock={self.lock_path} owner_pid={lock_res.owner_pid}",
+                    flush=True,
+                )
+            return self
+        if self._initial_handler is not None:
+            try:
+                self.install_signals(self._initial_handler)
+            except BaseException:
+                self._teardown(has_primary_error=True)
+                raise
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        if not self.acquired:
+            return
+        self._teardown(has_primary_error=exc_type is not None)
 
 
 def acquire_exclusive_lock(
@@ -1885,6 +1985,7 @@ __all__ = [
     "DEFAULT_SQLITE_MAX_BYTES",
     "DEFAULT_SQLITE_PRUNE_BATCH",
     "DEFAULT_SQLITE_RETENTION_S",
+    "DaemonLifecycleGuard",
     "ENV_RUNTIME_ROOT",
     "EVENT_LOG_DEGRADED",
     "EVENT_LOG_IO_ERROR_PREFIX",

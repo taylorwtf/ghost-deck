@@ -38,6 +38,7 @@ try:
     from deck.lab.runtime import (
         DEFAULT_JSONL_BACKUPS,
         DEFAULT_MAX_JSONL_BYTES,
+        DaemonLifecycleGuard,
         EVENT_LOG_DEGRADED,
         EVENT_LOG_OK,
         JsonlAppendResult,
@@ -57,6 +58,7 @@ except ImportError:  # pragma: no cover - direct script execution inside chroot
     from runtime import (  # type: ignore
         DEFAULT_JSONL_BACKUPS,
         DEFAULT_MAX_JSONL_BYTES,
+        DaemonLifecycleGuard,
         EVENT_LOG_DEGRADED,
         EVENT_LOG_OK,
         JsonlAppendResult,
@@ -2656,57 +2658,47 @@ def main(argv: Optional[List[str]] = None) -> int:
             f"(got max_events_bytes={args.max_events_bytes}, backup_count={args.backup_count})"
         )
 
-    lock = LabInstanceLock(args.lockfile)
-    lock_res = lock.try_acquire()
-    if not lock_res.acquired:
-        print(
-            f"[rf_room_map] status={lock_res.status} reason={lock_res.reason} "
-            f"lock={args.lockfile} owner_pid={lock_res.owner_pid}",
-            flush=True,
+    with DaemonLifecycleGuard(args.lockfile, service_name="rf_room_map") as guard:
+        if not guard.acquired:
+            return 0
+
+        if args.backup_count == 0:
+            writer = RotatingJsonlWriter(
+                path=args.events_file,
+                max_file_bytes=args.max_events_bytes,
+                max_total_bytes=args.max_events_bytes,
+                backup_count=0,
+            )
+        else:
+            writer = RotatingJsonlWriter(
+                path=args.events_file,
+                max_total_bytes=args.max_events_bytes,
+                backup_count=args.backup_count,
+            )
+        daemon = RfRoomMapDaemon(
+            motion_events_path=args.motion_events,
+            motion_state_path=args.motion_state,
+            phy_db_path=args.phy_db,
+            phy_jsonl_path=args.phy_jsonl,
+            lte_dir=args.lte_dir,
+            lte_state_path=args.lte_state,
+            rtl_dir=args.rtl_dir,
+            sensor_state_path=args.sensor_state,
+            sensor_jsonl_path=args.sensor_jsonl,
+            baseline_path=args.baseline_file,
+            state_path=args.state_file,
+            events_writer=writer,
+            window_s=args.window_s,
+            max_age_s=args.max_age_s,
+            link_threshold=args.link_threshold,
+            corr_threshold=args.corr_threshold,
         )
-        return 0
 
-    if args.backup_count == 0:
-        writer = RotatingJsonlWriter(
-            path=args.events_file,
-            max_file_bytes=args.max_events_bytes,
-            max_total_bytes=args.max_events_bytes,
-            backup_count=0,
-        )
-    else:
-        writer = RotatingJsonlWriter(
-            path=args.events_file,
-            max_total_bytes=args.max_events_bytes,
-            backup_count=args.backup_count,
-        )
-    daemon = RfRoomMapDaemon(
-        motion_events_path=args.motion_events,
-        motion_state_path=args.motion_state,
-        phy_db_path=args.phy_db,
-        phy_jsonl_path=args.phy_jsonl,
-        lte_dir=args.lte_dir,
-        lte_state_path=args.lte_state,
-        rtl_dir=args.rtl_dir,
-        sensor_state_path=args.sensor_state,
-        sensor_jsonl_path=args.sensor_jsonl,
-        baseline_path=args.baseline_file,
-        state_path=args.state_file,
-        events_writer=writer,
-        window_s=args.window_s,
-        max_age_s=args.max_age_s,
-        link_threshold=args.link_threshold,
-        corr_threshold=args.corr_threshold,
-    )
+        def _handle_sig(_signum: int, _frame: Any) -> None:
+            daemon.request_stop()
 
-    def _handle_sig(_signum: int, _frame: Any) -> None:
-        daemon.request_stop()
+        guard.install_signals(_handle_sig)
 
-    old_sigint = signal.getsignal(signal.SIGINT)
-    old_sigterm = signal.getsignal(signal.SIGTERM)
-    signal.signal(signal.SIGINT, _handle_sig)
-    signal.signal(signal.SIGTERM, _handle_sig)
-
-    try:
         if args.calibrate:
             baseline = daemon.run_calibration(
                 calibration_window_s=args.calibration_window_s,
@@ -2739,10 +2731,6 @@ def main(argv: Optional[List[str]] = None) -> int:
             max_cycles=args.max_cycles,
             duration_s=args.duration,
         )
-    finally:
-        signal.signal(signal.SIGINT, old_sigint)
-        signal.signal(signal.SIGTERM, old_sigterm)
-        lock.release()
     return 0
 
 

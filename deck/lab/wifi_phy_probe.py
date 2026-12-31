@@ -31,6 +31,7 @@ try:
         DEFAULT_MAX_JSONL_BYTES,
         DEFAULT_SQLITE_MAX_BYTES,
         DEFAULT_SQLITE_RETENTION_S,
+        DaemonLifecycleGuard,
         EVENT_LOG_DEGRADED,
         EVENT_LOG_OK,
         LabInstanceLock,
@@ -60,6 +61,7 @@ except ImportError:  # pragma: no cover - direct script execution inside chroot
         DEFAULT_MAX_JSONL_BYTES,
         DEFAULT_SQLITE_MAX_BYTES,
         DEFAULT_SQLITE_RETENTION_S,
+        DaemonLifecycleGuard,
         EVENT_LOG_DEGRADED,
         EVENT_LOG_OK,
         LabInstanceLock,
@@ -899,29 +901,17 @@ def main(argv=None):
     parser.add_argument("--once", action="store_true", help="run a single probe cycle and exit")
     args = parser.parse_args(argv)
 
-    lock = LabInstanceLock(args.lockfile)
-    lock_res = lock.try_acquire()
-    if not lock_res.acquired:
-        print(
-            f"[wifi_phy_probe] status={lock_res.status} reason={lock_res.reason} "
-            f"lock={args.lockfile} owner_pid={lock_res.owner_pid}",
-            flush=True,
-        )
-        return 0
+    with DaemonLifecycleGuard(args.lockfile, service_name="wifi_phy_probe") as guard:
+        if not guard.acquired:
+            return 0
 
-    conn = None
-    installed_signals = []
-    try:
         stop_flag = False
 
         def _handle_sig(_signum, _frame):
             nonlocal stop_flag
             stop_flag = True
 
-        for sig in (signal.SIGINT, signal.SIGTERM):
-            old_handler = signal.getsignal(sig)
-            signal.signal(sig, _handle_sig)
-            installed_signals.append((sig, old_handler))
+        guard.install_signals(_handle_sig)
 
         jsonl_writer = (
             RotatingJsonlWriter(
@@ -933,80 +923,66 @@ def main(argv=None):
             else None
         )
 
-        conn = init_lab_db(args.db)
-        start = time.monotonic()
-        last_prune = 0.0
-        event_log_dropped = 0
-        while not stop_flag:
-            cycle = probe_once(
-                sock_path=args.sock,
-                db_conn=conn,
-                jsonl_path=args.jsonl,
-                jsonl_writer=jsonl_writer,
-                timeout=args.timeout,
-                max_bss=args.max_bss,
-                stop_check=lambda: stop_flag,
-            )
-            if stop_flag:
-                break
-            now_mono = time.monotonic()
-            if last_prune == 0.0 or (now_mono - last_prune) >= args.prune_interval:
-                prune_lab_db(
-                    conn,
-                    now=cycle["ts"],
-                    retention_s=args.retention_s,
-                    max_db_bytes=args.max_db_bytes,
-                    db_path=args.db,
-                )
-                last_prune = now_mono
-            event_log = cycle.get("event_log")
-            event_log_suffix = ""
-            if isinstance(event_log, dict):
-                event_log_dropped += int(event_log.get("dropped_count", 0))
-                event_log["dropped_count"] = event_log_dropped
-                if event_log.get("status") == EVENT_LOG_DEGRADED:
-                    event_log_suffix = (
-                        f" event_log={event_log['status']}"
-                        f" event_log_reason={event_log['reason']}"
-                        f" event_log_dropped={event_log_dropped}"
-                    )
-                elif event_log_dropped > 0:
-                    event_log_suffix = (
-                        f" event_log={event_log['status']}"
-                        f" event_log_dropped={event_log_dropped}"
-                    )
-            print(
-                f"[wifi_phy_probe] status={cycle['status']} bss={cycle['bss_count']} "
-                f"rssi={cycle['signal_poll']['rssi']} noise={cycle['signal_poll']['noise']} "
-                f"latency_ms={cycle['latency_ms']:.2f}{event_log_suffix}",
-                flush=True,
-            )
-            if args.once or stop_flag:
-                break
-            if args.duration > 0 and (time.monotonic() - start) >= args.duration:
-                break
-            sleep_end = time.monotonic() + max(0.5, args.interval)
-            while not stop_flag and time.monotonic() < sleep_end:
-                time.sleep(min(0.2, max(0.0, sleep_end - time.monotonic())))
-    finally:
+        conn = None
         try:
+            conn = init_lab_db(args.db)
+            start = time.monotonic()
+            last_prune = 0.0
+            event_log_dropped = 0
+            while not stop_flag:
+                cycle = probe_once(
+                    sock_path=args.sock,
+                    db_conn=conn,
+                    jsonl_path=args.jsonl,
+                    jsonl_writer=jsonl_writer,
+                    timeout=args.timeout,
+                    max_bss=args.max_bss,
+                    stop_check=lambda: stop_flag,
+                )
+                if stop_flag:
+                    break
+                now_mono = time.monotonic()
+                if last_prune == 0.0 or (now_mono - last_prune) >= args.prune_interval:
+                    prune_lab_db(
+                        conn,
+                        now=cycle["ts"],
+                        retention_s=args.retention_s,
+                        max_db_bytes=args.max_db_bytes,
+                        db_path=args.db,
+                    )
+                    last_prune = now_mono
+                event_log = cycle.get("event_log")
+                event_log_suffix = ""
+                if isinstance(event_log, dict):
+                    event_log_dropped += int(event_log.get("dropped_count", 0))
+                    event_log["dropped_count"] = event_log_dropped
+                    if event_log.get("status") == EVENT_LOG_DEGRADED:
+                        event_log_suffix = (
+                            f" event_log={event_log['status']}"
+                            f" event_log_reason={event_log['reason']}"
+                            f" event_log_dropped={event_log_dropped}"
+                        )
+                    elif event_log_dropped > 0:
+                        event_log_suffix = (
+                            f" event_log={event_log['status']}"
+                            f" event_log_dropped={event_log_dropped}"
+                        )
+                print(
+                    f"[wifi_phy_probe] status={cycle['status']} bss={cycle['bss_count']} "
+                    f"rssi={cycle['signal_poll']['rssi']} noise={cycle['signal_poll']['noise']} "
+                    f"latency_ms={cycle['latency_ms']:.2f}{event_log_suffix}",
+                    flush=True,
+                )
+                if args.once or stop_flag:
+                    break
+                if args.duration > 0 and (time.monotonic() - start) >= args.duration:
+                    break
+                sleep_end = time.monotonic() + max(0.5, args.interval)
+                while not stop_flag and time.monotonic() < sleep_end:
+                    time.sleep(min(0.2, max(0.0, sleep_end - time.monotonic())))
+        finally:
             if conn is not None:
                 conn.close()
-        finally:
-            try:
-                first_sig_err = None
-                for sig, old_handler in reversed(installed_signals):
-                    if old_handler is None:
-                        continue
-                    try:
-                        signal.signal(sig, old_handler)
-                    except Exception as exc:
-                        if first_sig_err is None:
-                            first_sig_err = exc
-                if first_sig_err is not None:
-                    raise first_sig_err
-            finally:
-                lock.release()
     return 0
 
 

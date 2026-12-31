@@ -1887,7 +1887,7 @@ class TestWifiPhyProbeRuntime(unittest.TestCase):
                     side_effect=RuntimeError("simulated db init failure"),
                 ),
             ):
-                with self.assertRaisesRegex(OSError, "simulated signal restore failure"):
+                with self.assertRaisesRegex(RuntimeError, "simulated db init failure"):
                     wifi_phy_probe.main(
                         [
                             "--sock",
@@ -1907,6 +1907,57 @@ class TestWifiPhyProbeRuntime(unittest.TestCase):
             res = probe_lock.try_acquire()
             try:
                 self.assertTrue(res.acquired, "lock leaked after signal.signal() failure")
+            finally:
+                probe_lock.release()
+
+        with self.subTest(failure="signal_restore_no_primary_error"):
+            real_signal = signal.signal
+            restore_calls = []
+
+            def flaky_signal_clean_exit(sig, handler):
+                if handler in (orig_sigint, orig_sigterm):
+                    restore_calls.append(sig)
+                    if sig == signal.SIGTERM:
+                        real_signal(sig, handler)
+                        raise OSError("simulated signal restore failure")
+                return real_signal(sig, handler)
+
+            fake_cycle = {
+                "ts": time.time(),
+                "status": "STANDBY",
+                "bss_count": 0,
+                "signal_poll": {"rssi": None, "noise": None},
+                "latency_ms": 0.1,
+            }
+            with (
+                mock.patch.object(
+                    wifi_phy_probe.signal, "signal", side_effect=flaky_signal_clean_exit
+                ),
+                mock.patch.object(wifi_phy_probe, "probe_once", return_value=fake_cycle),
+                mock.patch.object(wifi_phy_probe, "prune_lab_db"),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                with self.assertRaisesRegex(OSError, "simulated signal restore failure"):
+                    wifi_phy_probe.main(
+                        [
+                            "--sock",
+                            sock_path,
+                            "--db",
+                            db_path,
+                            "--lockfile",
+                            lock_path,
+                            "--once",
+                        ]
+                    )
+            self.assertEqual(restore_calls, [signal.SIGTERM, signal.SIGINT])
+            self.assertEqual(signal.getsignal(signal.SIGINT), orig_sigint)
+            self.assertEqual(signal.getsignal(signal.SIGTERM), orig_sigterm)
+            probe_lock = wifi_phy_probe.LabInstanceLock(lock_path)
+            res = probe_lock.try_acquire()
+            try:
+                self.assertTrue(
+                    res.acquired, "lock leaked after signal.signal() restore failure"
+                )
             finally:
                 probe_lock.release()
 

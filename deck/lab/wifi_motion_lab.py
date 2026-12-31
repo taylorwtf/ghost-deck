@@ -46,6 +46,7 @@ try:
     from deck.lab.runtime import (
         DEFAULT_MAX_JSON_READ_BYTES,
         DEFAULT_MAX_JSONL_READ_BYTES,
+        DaemonLifecycleGuard,
         EVENT_LOG_DEGRADED,
         EVENT_LOG_OK,
         JsonlAppendResult,
@@ -86,6 +87,7 @@ except ImportError:  # pragma: no cover - direct script execution inside chroot
     from runtime import (  # type: ignore
         DEFAULT_MAX_JSON_READ_BYTES,
         DEFAULT_MAX_JSONL_READ_BYTES,
+        DaemonLifecycleGuard,
         EVENT_LOG_DEGRADED,
         EVENT_LOG_OK,
         JsonlAppendResult,
@@ -2317,63 +2319,48 @@ def main(argv: Optional[List[str]] = None) -> int:
         except KeyboardInterrupt:
             return 0
 
-    lock = LabInstanceLock(args.lockfile)
-    lock_res = lock.try_acquire()
-    if not lock_res.acquired:
-        print(
-            f"[wifi_motion_lab] status={lock_res.status} reason={lock_res.reason} "
-            f"lock={args.lockfile} owner_pid={lock_res.owner_pid}",
-            flush=True,
+    with DaemonLifecycleGuard(args.lockfile, service_name="wifi_motion_lab") as guard:
+        if not guard.acquired:
+            return 0
+
+        verify_socks_available(args.sock)
+        cfg = DetectorConfig(
+            window_s=args.window_s,
+            short_window_s=args.short_window_s,
+            ewma_alpha=args.ewma_alpha,
+            warmup_samples=args.warmup_samples,
+            variance_threshold=args.variance_threshold,
+            z_threshold=args.z_threshold,
         )
-        return 0
+        wpa_client = WpaSignalClient(sock_path=args.sock)
+        sampler = RssiSampler(
+            wpa_client=wpa_client,
+            proc_wireless_path=args.proc_wireless,
+            iface=args.iface,
+            unassociated_scan_mode=args.unassociated_scan_mode,
+            scan_interval_s=args.scan_interval_s,
+        )
+        detector = MotionDetector(cfg)
+        writer = RotatingJsonlWriter(
+            path=args.events_file,
+            max_total_bytes=args.max_events_bytes,
+            backup_count=args.backup_count,
+        )
+        daemon = WifiMotionLabDaemon(
+            sampler=sampler,
+            detector=detector,
+            state_path=args.state_file,
+            events_writer=writer,
+            poll_hz=args.poll_hz,
+            log_samples=not args.transitions_only,
+            state_heartbeat_s=args.state_heartbeat_s,
+        )
 
-    verify_socks_available(args.sock)
-    cfg = DetectorConfig(
-        window_s=args.window_s,
-        short_window_s=args.short_window_s,
-        ewma_alpha=args.ewma_alpha,
-        warmup_samples=args.warmup_samples,
-        variance_threshold=args.variance_threshold,
-        z_threshold=args.z_threshold,
-    )
-    wpa_client = WpaSignalClient(sock_path=args.sock)
-    sampler = RssiSampler(
-        wpa_client=wpa_client,
-        proc_wireless_path=args.proc_wireless,
-        iface=args.iface,
-        unassociated_scan_mode=args.unassociated_scan_mode,
-        scan_interval_s=args.scan_interval_s,
-    )
-    detector = MotionDetector(cfg)
-    writer = RotatingJsonlWriter(
-        path=args.events_file,
-        max_total_bytes=args.max_events_bytes,
-        backup_count=args.backup_count,
-    )
-    daemon = WifiMotionLabDaemon(
-        sampler=sampler,
-        detector=detector,
-        state_path=args.state_file,
-        events_writer=writer,
-        poll_hz=args.poll_hz,
-        log_samples=not args.transitions_only,
-        state_heartbeat_s=args.state_heartbeat_s,
-    )
+        def _handle_sig(_signum: int, _frame: Any) -> None:
+            daemon.request_stop()
 
-    def _handle_sig(_signum: int, _frame: Any) -> None:
-        daemon.request_stop()
-
-    old_sigint = signal.getsignal(signal.SIGINT)
-    old_sigterm = signal.getsignal(signal.SIGTERM)
-    signal.signal(signal.SIGINT, _handle_sig)
-    signal.signal(signal.SIGTERM, _handle_sig)
-
-    try:
+        guard.install_signals(_handle_sig)
         daemon.run(max_samples=args.max_samples, duration_s=args.duration_s)
-    finally:
-        signal.signal(signal.SIGINT, old_sigint)
-        signal.signal(signal.SIGTERM, old_sigterm)
-        lock.release()
     return 0
 
 
