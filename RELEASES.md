@@ -1,3 +1,25 @@
+## 2026.12.31.3 (2026-12-31 06:49 MST)
+- #1399 Enforce strict caps, safe rotation, and structured try_append errors in RotatingJsonlWrite
+- #1398 Propagate transient SQLite errors from hist_bundle to /api/hist 
+- #1397 Unify spectrum field watch source and invalidate cursor target cache 
+- #1396 Add gate-aware /api/rfmap endpoint and opt-in /map/ RF MAP overlay 
+- #1395 Clear HUD waterfall on reset and insert black gap rows on short absences 
+- #1394 Reserve sweep chip clearance above boot canvas callouts 
+- #1385 Guard ov.setAttribute in showDeckAuthPrompt for minimal DOM mocks 
+- #1392 Add fallback overlay for selected graph labels in drawGraph 
+- #1391 Harden output path, commit case, and git status guards in build_tier1.sh 
+- #1389 Paint SLEEP waterfall top row after gap cutoff 
+- #1387 Wire announceCanvasStatus into HUD scope keyboard navigation 
+- #1386 Fix ES5 Band Waterfall replay projection, BSSID normalization, and RSSI validation 
+- #1383 Align active_days_7d windows to seven local calendar days 
+- #1382 Map errno.ELOOP to UNSAFE_SYMLINK in prima_con_mode.py 
+- #1381 Guard operator async state and update active operator ID 
+- #1380 Run paintRoomsDynamic before paintLamps on live updates 
+- #1379 Enforce strict parameter validation and non-negative variance parsing in rf_room_map 
+- #1378 Anchor packet timestamps to monotonic clock and guard RSSI bin rollover 
+- #1377 fix(rfmap): track STANDBY reasons and gate state latching on append success 
+- #1375 Normalize EYE cooldown keys in deck/index.html 
+
 ## 2026.12.31.2 (2026-12-31 00:43 MST)
 - #1369 Add adaptive stride and vertical collision guard to Field time labels 
 
