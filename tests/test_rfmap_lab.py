@@ -6370,12 +6370,13 @@ class TestCalibrationLockSerialization(unittest.TestCase):
         with mock.patch.object(
             rfmap_worker, "write_json_atomic", wraps=write_json_atomic
         ) as mock_write:
-            # Cycle 1: symlinked event log fails non-fatally; state transitions still advance
+            # Cycle 1: symlinked event log fails non-fatally; state does NOT latch
             res1 = worker.run_once(quiet_live, sample_ts=now, now=now)
             self.assertEqual(mock_write.call_count, 1)
             self.assertEqual(res1["overall_state"], STATE_QUIET)
-            self.assertEqual(worker._last_overall_state, STATE_QUIET)
+            self.assertIsNone(worker._last_overall_state)
             self.assertIsNone(worker._last_active_room)
+            self.assertIsNone(worker._last_reason)
             self.assertEqual(res1["event_log"]["status"], EVENT_LOG_DEGRADED)
             self.assertEqual(res1["event_log"]["reason"], EVENT_LOG_UNSAFE_SYMLINK)
             self.assertEqual(res1["event_log"]["errno"], errno.ELOOP)
@@ -6386,70 +6387,157 @@ class TestCalibrationLockSerialization(unittest.TestCase):
             assert persisted1 is not None
             self.assertEqual(persisted1["event_log"], res1["event_log"])
 
-            # Cycle 2: same state (no transition) does not increment dropped_count
+            # Cycle 2: same state while symlink persists retries append and increments dropped_count
             res2 = worker.run_once(quiet_live, sample_ts=now + 1.0, now=now + 1.0)
             self.assertEqual(mock_write.call_count, 2)
+            self.assertIsNone(worker._last_overall_state)
+            self.assertIsNone(worker._last_active_room)
+            self.assertIsNone(worker._last_reason)
             self.assertEqual(res2["event_log"]["status"], EVENT_LOG_DEGRADED)
             self.assertEqual(res2["event_log"]["reason"], EVENT_LOG_UNSAFE_SYMLINK)
-            self.assertEqual(res2["event_log"]["dropped_count"], 1)
+            self.assertEqual(res2["event_log"]["dropped_count"], 2)
 
-            # Clear symlink fault -> next transition recovers and retains cumulative dropped_count
+            # Cycle 3: clear symlink fault -> next same-state tick recovers to OK and latches
             events_path.unlink()
-            res3 = worker.run_once(
-                _occupied_live("kitchen"), sample_ts=now + 2.0, now=now + 2.0
-            )
+            res3 = worker.run_once(quiet_live, sample_ts=now + 2.0, now=now + 2.0)
             self.assertEqual(mock_write.call_count, 3)
-            self.assertEqual(res3["overall_state"], STATE_OCCUPIED)
-            self.assertEqual(res3["active_room"], "kitchen")
-            self.assertEqual(worker._last_overall_state, STATE_OCCUPIED)
-            self.assertEqual(worker._last_active_room, "kitchen")
+            self.assertEqual(res3["overall_state"], STATE_QUIET)
+            self.assertIsNone(res3["active_room"])
+            self.assertEqual(worker._last_overall_state, STATE_QUIET)
+            self.assertIsNone(worker._last_active_room)
+            self.assertEqual(worker._last_reason, REASON_OK)
             self.assertEqual(res3["event_log"]["status"], EVENT_LOG_OK)
             self.assertEqual(res3["event_log"]["reason"], EVENT_LOG_OK)
             self.assertIsNone(res3["event_log"]["errno"])
-            self.assertEqual(res3["event_log"]["dropped_count"], 1)
+            self.assertEqual(res3["event_log"]["dropped_count"], 2)
 
             persisted3 = load_json_opt(worker.state_path)
             assert persisted3 is not None
             self.assertEqual(persisted3["event_log"], res3["event_log"])
             lines_after_3 = events_path.read_text(encoding="utf-8").splitlines()
             self.assertEqual(len(lines_after_3), 1)
-            self.assertEqual(json.loads(lines_after_3[0])["active_room"], "kitchen")
+            self.assertEqual(json.loads(lines_after_3[0])["overall_state"], STATE_QUIET)
+            self.assertEqual(json.loads(lines_after_3[0])["reason"], REASON_OK)
 
-            # Cycle 4: simulated ENOSPC fails non-fatally and advances state
+            # Cycle 4: steady-state same-state tick after recovery skips duplicate append
+            res4 = worker.run_once(quiet_live, sample_ts=now + 3.0, now=now + 3.0)
+            self.assertEqual(mock_write.call_count, 4)
+            self.assertEqual(res4["event_log"]["status"], EVENT_LOG_OK)
+            self.assertEqual(res4["event_log"]["dropped_count"], 2)
+            self.assertEqual(
+                len(events_path.read_text(encoding="utf-8").splitlines()), 1
+            )
+
+            # Cycle 5: simulated ENOSPC on transition fails non-fatally and preserves prior latched state
             with mock.patch.object(
                 worker._events_writer,
                 "append",
                 side_effect=OSError(errno.ENOSPC, "No space left on device"),
             ):
-                res4 = worker.run_once(
-                    quiet_live, sample_ts=now + 3.0, now=now + 3.0
+                res5 = worker.run_once(
+                    _occupied_live("kitchen"), sample_ts=now + 4.0, now=now + 4.0
                 )
-            self.assertEqual(mock_write.call_count, 4)
-            self.assertEqual(res4["overall_state"], STATE_QUIET)
-            self.assertEqual(worker._last_overall_state, STATE_QUIET)
-            self.assertIsNone(worker._last_active_room)
-            self.assertEqual(res4["event_log"]["status"], EVENT_LOG_DEGRADED)
-            self.assertEqual(
-                res4["event_log"]["reason"],
-                f"{EVENT_LOG_IO_ERROR_PREFIX}{errno.ENOSPC}",
-            )
-            self.assertEqual(res4["event_log"]["errno"], errno.ENOSPC)
-            self.assertEqual(res4["event_log"]["dropped_count"], 2)
-
-            # Cycle 5: ENOSPC clears -> recovers to OK while retaining dropped_count=2
-            res5 = worker.run_once(
-                _occupied_live("living_room"), sample_ts=now + 4.0, now=now + 4.0
-            )
             self.assertEqual(mock_write.call_count, 5)
             self.assertEqual(res5["overall_state"], STATE_OCCUPIED)
-            self.assertEqual(res5["active_room"], "living_room")
-            self.assertEqual(res5["event_log"]["status"], EVENT_LOG_OK)
-            self.assertEqual(res5["event_log"]["reason"], EVENT_LOG_OK)
-            self.assertIsNone(res5["event_log"]["errno"])
-            self.assertEqual(res5["event_log"]["dropped_count"], 2)
-            lines_after_5 = events_path.read_text(encoding="utf-8").splitlines()
-            self.assertEqual(len(lines_after_5), 2)
-            self.assertEqual(json.loads(lines_after_5[1])["active_room"], "living_room")
+            self.assertEqual(res5["active_room"], "kitchen")
+            self.assertEqual(worker._last_overall_state, STATE_QUIET)
+            self.assertIsNone(worker._last_active_room)
+            self.assertEqual(worker._last_reason, REASON_OK)
+            self.assertEqual(res5["event_log"]["status"], EVENT_LOG_DEGRADED)
+            self.assertEqual(
+                res5["event_log"]["reason"],
+                f"{EVENT_LOG_IO_ERROR_PREFIX}{errno.ENOSPC}",
+            )
+            self.assertEqual(res5["event_log"]["errno"], errno.ENOSPC)
+            self.assertEqual(res5["event_log"]["dropped_count"], 3)
+
+            # Cycle 6: ENOSPC clears -> same-state OCCUPIED tick recovers to OK and latches
+            res6 = worker.run_once(
+                _occupied_live("kitchen"), sample_ts=now + 5.0, now=now + 5.0
+            )
+            self.assertEqual(mock_write.call_count, 6)
+            self.assertEqual(res6["overall_state"], STATE_OCCUPIED)
+            self.assertEqual(res6["active_room"], "kitchen")
+            self.assertEqual(worker._last_overall_state, STATE_OCCUPIED)
+            self.assertEqual(worker._last_active_room, "kitchen")
+            self.assertEqual(worker._last_reason, REASON_OK)
+            self.assertEqual(res6["event_log"]["status"], EVENT_LOG_OK)
+            self.assertEqual(res6["event_log"]["reason"], EVENT_LOG_OK)
+            self.assertIsNone(res6["event_log"]["errno"])
+            self.assertEqual(res6["event_log"]["dropped_count"], 3)
+            lines_after_6 = events_path.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(lines_after_6), 2)
+            self.assertEqual(json.loads(lines_after_6[1])["active_room"], "kitchen")
+
+    def test_worker_run_once_records_consecutive_standby_reason_transitions(
+        self,
+    ) -> None:
+        now = 1_750_000_000.0
+        fp, cal, bssids = _build_synthetic_8room_fixture(with_ap_anchors=False)
+        out_dir = self.tmpdir / "worker_standby_reasons"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        cal_path = out_dir / "room_calibration.json"
+        events_path = out_dir / "occupancy_events.jsonl"
+
+        worker = rfmap_worker.RfmapInferenceWorker(
+            out_dir=out_dir,
+            floorplan=fp,
+        )
+
+        valid_live = {
+            b: {"rssi_dbm": -58.0, "variance_dbm2": 0.04} for b in bssids
+        }
+        non_overlapping_live = {
+            "ff:ee:dd:cc:bb:01": {"rssi_dbm": -62.0, "variance_dbm2": 0.25},
+        }
+
+        # 1. STANDBY / NO_RF_INPUT (empty observations, no calibration yet)
+        res1 = worker.run_once(None, sample_ts=None, now=now)
+        self.assertEqual(res1["overall_state"], STATE_STANDBY)
+        self.assertEqual(res1["reason"], REASON_NO_RF_INPUT)
+
+        # Duplicate NO_RF_INPUT tick should not append a second record
+        res1_dup = worker.run_once(None, sample_ts=None, now=now + 1.0)
+        self.assertEqual(res1_dup["overall_state"], STATE_STANDBY)
+        self.assertEqual(res1_dup["reason"], REASON_NO_RF_INPUT)
+
+        # 2. STANDBY / UNCALIBRATED (fresh RF observations, calibration file missing)
+        res2 = worker.run_once(valid_live, sample_ts=now + 2.0, now=now + 2.0)
+        self.assertEqual(res2["overall_state"], STATE_STANDBY)
+        self.assertEqual(res2["reason"], REASON_UNCALIBRATED)
+
+        # 3. STANDBY / STALE_RF_INPUT (calibration present, sample older than max_stale_sec)
+        RoomCalibrationStore(cal_path).save(cal)
+        stale_ts = now + 3.0 - (worker.scorer_config.max_stale_sec + 5.0)
+        res3 = worker.run_once(valid_live, sample_ts=stale_ts, now=now + 3.0)
+        self.assertEqual(res3["overall_state"], STATE_STANDBY)
+        self.assertEqual(res3["reason"], REASON_STALE_RF_INPUT)
+
+        # 4. STANDBY / NO_OVERLAPPING_BSSIDS (calibration present, fresh non-overlapping BSSIDs)
+        res4 = worker.run_once(
+            non_overlapping_live, sample_ts=now + 4.0, now=now + 4.0
+        )
+        self.assertEqual(res4["overall_state"], STATE_STANDBY)
+        self.assertEqual(res4["reason"], REASON_NO_OVERLAPPING_BSSIDS)
+
+        events = [
+            json.loads(line)
+            for line in events_path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        self.assertEqual(len(events), 4)
+        self.assertEqual(
+            [(ev["overall_state"], ev["reason"]) for ev in events],
+            [
+                (STATE_STANDBY, REASON_NO_RF_INPUT),
+                (STATE_STANDBY, REASON_UNCALIBRATED),
+                (STATE_STANDBY, REASON_STALE_RF_INPUT),
+                (STATE_STANDBY, REASON_NO_OVERLAPPING_BSSIDS),
+            ],
+        )
+        self.assertEqual(worker._last_overall_state, STATE_STANDBY)
+        self.assertIsNone(worker._last_active_room)
+        self.assertEqual(worker._last_reason, REASON_NO_OVERLAPPING_BSSIDS)
 
     def test_validate_occupancy_state_geometry_energy_and_room_evidence(self) -> None:
         fp, cal, bssids = _build_synthetic_8room_fixture(with_ap_anchors=True)
