@@ -762,10 +762,11 @@ class TestHudWaterfallBrowser(unittest.TestCase):
             )
 
             # Scenario C assertions: hidden/empty SSID hot targets are not skipped
+            # and render deterministic fallback labels derived from stripped skey
             tags_c = res["scenC"]["tags"]
             self.assertEqual(len(tags_c), 6)
-            self.assertIn("[LOCK] <hidden>", tags_c)
-            self.assertIn("[LOCK] ", tags_c)
+            self.assertIn("[LOCK] hid:1", tags_c)
+            self.assertIn("[LOCK] emp:1", tags_c)
 
             # Scenario D assertions: adjacent hot boxes separate via altFlip without overlap
             boxes_d = res["scenD"]["boxes"]
