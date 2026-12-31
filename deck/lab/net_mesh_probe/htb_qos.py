@@ -519,9 +519,11 @@ class _TosHTTPConnection(http.client.HTTPConnection):
         timeout: Any = socket._GLOBAL_DEFAULT_TIMEOUT,
         source_address: Optional[Tuple[str, int]] = None,
         ip_tos: Optional[int] = None,
+        _on_socket: Optional[Callable[[Optional[socket.socket]], None]] = None,
     ) -> None:
         super().__init__(host, port=port, timeout=timeout, source_address=source_address)
         self.ip_tos = ip_tos
+        self._on_socket = _on_socket
 
     def connect(self) -> None:
         err: Optional[OSError] = None
@@ -539,6 +541,8 @@ class _TosHTTPConnection(http.client.HTTPConnection):
                         pass
                 if self.source_address:
                     sock.bind(self.source_address)
+                if self._on_socket is not None:
+                    self._on_socket(sock)
                 sock.connect(sa)
                 self.sock = sock
                 if self._tunnel_host:
@@ -546,6 +550,8 @@ class _TosHTTPConnection(http.client.HTTPConnection):
                 return
             except OSError as exc:
                 err = exc
+                if self._on_socket is not None:
+                    self._on_socket(None)
                 if sock is not None:
                     try:
                         sock.close()
@@ -562,10 +568,18 @@ def _measure_single_http_get(
     timeout: float = 2.0,
     ip_tos: Optional[int] = None,
     max_read_bytes: int = 65536,
+    stop_event: Optional[threading.Event] = None,
+    _on_socket: Optional[Callable[[Optional[socket.socket]], None]] = None,
 ) -> Tuple[Optional[float], Optional[int], int, Optional[str]]:
     """Perform a single local HTTP GET and return (rtt_ms, status, bytes_read, error)."""
+    if stop_event is not None and stop_event.is_set():
+        return None, None, 0, None
+
     conn: Optional[http.client.HTTPConnection] = None
+    resp: Optional[http.client.HTTPResponse] = None
     t0 = time.monotonic()
+    resp_status: Optional[int] = None
+    total = 0
     try:
         parsed = urllib.parse.urlsplit(url)
         host = parsed.hostname or "127.0.0.1"
@@ -574,24 +588,67 @@ def _measure_single_http_get(
         if parsed.query:
             path = f"{path}?{parsed.query}"
 
-        conn = _TosHTTPConnection(host, port, timeout=timeout, ip_tos=ip_tos)
+        conn = _TosHTTPConnection(
+            host,
+            port,
+            timeout=timeout,
+            ip_tos=ip_tos,
+            _on_socket=_on_socket,
+        )
         conn.connect()
+        active_sock = conn.sock
+        if stop_event is not None and stop_event.is_set():
+            return None, None, 0, None
         conn.request("GET", path)
         resp = conn.getresponse()
-        total = 0
+        resp_status = resp.status
+        if stop_event is not None and stop_event.is_set():
+            elapsed_ms = (time.monotonic() - t0) * 1000.0
+            return elapsed_ms, resp_status, 0, None
+
+        if stop_event is not None and active_sock is not None:
+            read_slice = max(0.01, min(float(timeout), 0.1))
+            try:
+                active_sock.settimeout(read_slice)
+            except OSError:
+                pass
+
+        last_read_t = time.monotonic()
         while True:
-            chunk = resp.read(16384)
+            if stop_event is not None and stop_event.is_set():
+                break
+            try:
+                chunk = resp.read1(16384) if stop_event is not None else resp.read(16384)
+            except socket.timeout:
+                if stop_event is not None and stop_event.is_set():
+                    break
+                if (time.monotonic() - last_read_t) >= timeout:
+                    raise
+                continue
             if not chunk:
                 break
+            last_read_t = time.monotonic()
             total += len(chunk)
             if max_read_bytes > 0 and total >= max_read_bytes:
                 break
         elapsed_ms = (time.monotonic() - t0) * 1000.0
-        return elapsed_ms, resp.status, total, None
+        return elapsed_ms, resp_status, total, None
     except (OSError, http.client.HTTPException, ValueError) as exc:
+        if stop_event is not None and stop_event.is_set():
+            if resp_status is not None:
+                elapsed_ms = (time.monotonic() - t0) * 1000.0
+                return elapsed_ms, resp_status, total, None
+            return None, None, 0, None
         err = str(exc).strip() or type(exc).__name__
         return None, None, 0, err
     finally:
+        if _on_socket is not None:
+            _on_socket(None)
+        if resp is not None:
+            try:
+                resp.close()
+            except OSError:
+                pass
         if conn is not None:
             try:
                 conn.close()
@@ -609,6 +666,9 @@ def measure_control_and_bulk_phase(
 ) -> Dict[str, Any]:
     """Measure real control-plane HTTP RTT concurrently with optional bulk download."""
     stop_bulk = threading.Event()
+    bulk_lock = threading.Lock()
+    active_sock_lock = threading.Lock()
+    active_bulk_sock: List[Optional[socket.socket]] = [None]
     bulk_stats: Dict[str, Any] = {
         "url": bulk_url,
         "requests": 0,
@@ -617,6 +677,24 @@ def measure_control_and_bulk_phase(
         "throughput_bps": None,
         "errors": 0,
     }
+
+    def _set_active_bulk_socket(sock: Optional[socket.socket]) -> None:
+        with active_sock_lock:
+            active_bulk_sock[0] = sock
+        if sock is not None and stop_bulk.is_set():
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+    def _abort_active_bulk_socket() -> None:
+        with active_sock_lock:
+            sock = active_bulk_sock[0]
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
 
     def _bulk_worker() -> None:
         if not bulk_url:
@@ -628,19 +706,26 @@ def measure_control_and_bulk_phase(
                 timeout=timeout,
                 ip_tos=None,
                 max_read_bytes=4 * 1024 * 1024,
+                stop_event=stop_bulk,
+                _on_socket=_set_active_bulk_socket,
             )
-            bulk_stats["requests"] += 1
-            if err is None and status is not None:
-                bulk_stats["bytes_transferred"] += nbytes
-            else:
-                bulk_stats["errors"] += 1
-                time.sleep(0.05)
+            if stop_bulk.is_set() and status is None and nbytes == 0 and err is None:
+                break
+            with bulk_lock:
+                bulk_stats["requests"] += 1
+                if err is None and status is not None:
+                    bulk_stats["bytes_transferred"] += nbytes
+                elif not stop_bulk.is_set():
+                    bulk_stats["errors"] += 1
+            if err is not None and not stop_bulk.is_set():
+                stop_bulk.wait(0.05)
         elapsed = max(0.001, time.monotonic() - t_start)
-        bulk_stats["elapsed_s"] = round(elapsed, 3)
-        if bulk_stats["bytes_transferred"] > 0:
-            bulk_stats["throughput_bps"] = round(
-                (bulk_stats["bytes_transferred"] * 8.0) / elapsed, 1
-            )
+        with bulk_lock:
+            bulk_stats["elapsed_s"] = round(elapsed, 3)
+            if bulk_stats["bytes_transferred"] > 0:
+                bulk_stats["throughput_bps"] = round(
+                    (bulk_stats["bytes_transferred"] * 8.0) / elapsed, 1
+                )
 
     worker: Optional[threading.Thread] = None
     if bulk_url:
@@ -650,6 +735,7 @@ def measure_control_and_bulk_phase(
     rtts_ms: List[float] = []
     http_statuses: List[int] = []
     errors: List[str] = []
+    worker_stopped = True
     try:
         for _ in range(max(1, int(samples))):
             rtt, status, _, err = _measure_single_http_get(
@@ -664,8 +750,14 @@ def measure_control_and_bulk_phase(
                 errors.append(err)
     finally:
         stop_bulk.set()
+        _abort_active_bulk_socket()
         if worker is not None:
             worker.join(timeout=timeout + 1.0)
+            worker_stopped = not worker.is_alive()
+
+    with bulk_lock:
+        bulk_snapshot = dict(bulk_stats)
+    bulk_snapshot["worker_stopped"] = worker_stopped
 
     rtts_sorted = sorted(rtts_ms)
     if not rtts_sorted:
@@ -678,7 +770,7 @@ def measure_control_and_bulk_phase(
             "rtt_ms": {"min": None, "p50": None, "p95": None, "max": None},
             "http_statuses": http_statuses,
             "errors": errors[:5],
-            "bulk": bulk_stats,
+            "bulk": bulk_snapshot,
         }
 
     return {
@@ -695,7 +787,7 @@ def measure_control_and_bulk_phase(
         },
         "http_statuses": sorted(set(http_statuses)),
         "errors": errors[:5],
-        "bulk": bulk_stats,
+        "bulk": bulk_snapshot,
     }
 
 
