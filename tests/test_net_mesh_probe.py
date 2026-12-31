@@ -1373,6 +1373,357 @@ class TestWireGuardAndHtbLogic(unittest.TestCase):
         self.assertGreater(phase["bulk"]["errors"], 0)
         self.assertEqual(phase["bulk"]["bytes_transferred"], 0)
 
+    def _start_throttled_bulk_server(
+        self,
+        *,
+        bulk_total_bytes: int = 4 * 1024 * 1024,
+        bulk_rate_bps: float = 6_000_000.0,
+        control_delay_s: float = 0.03,
+    ) -> Tuple[http.server.ThreadingHTTPServer, threading.Event, threading.Thread]:
+        stop_streams = threading.Event()
+        chunk_size = 16384
+        chunk_payload = b"B" * chunk_size
+        chunk_interval_s = (chunk_size * 8.0) / bulk_rate_bps
+
+        class _ThrottledHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, _fmt: str, *_args: Any) -> None:
+                return
+
+            def do_GET(self) -> None:
+                if self.path.startswith("/api/meta"):
+                    if control_delay_s > 0:
+                        stop_streams.wait(control_delay_s)
+                    body = b'{"ok":true}'
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    try:
+                        self.wfile.write(body)
+                        self.wfile.flush()
+                    except OSError:
+                        pass
+                    return
+
+                if self.path.startswith("/ring/"):
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("Content-Length", str(bulk_total_bytes))
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    sent = 0
+                    while sent < bulk_total_bytes and not stop_streams.is_set():
+                        to_send = min(chunk_size, bulk_total_bytes - sent)
+                        try:
+                            self.wfile.write(
+                                chunk_payload if to_send == chunk_size else chunk_payload[:to_send]
+                            )
+                            self.wfile.flush()
+                        except OSError:
+                            break
+                        sent += to_send
+                        if sent < bulk_total_bytes:
+                            stop_streams.wait(chunk_interval_s)
+                    return
+
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.send_header("Connection", "close")
+                self.end_headers()
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _ThrottledHandler)
+        srv.daemon_threads = True
+        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread.start()
+        return srv, stop_streams, thread
+
+    def test_measure_control_and_bulk_phase_cancels_throttled_bulk_worker_and_snapshots_stats(
+        self,
+    ) -> None:
+        bulk_total = 4 * 1024 * 1024
+        srv, stop_streams, _thread = self._start_throttled_bulk_server(
+            bulk_total_bytes=bulk_total,
+            bulk_rate_bps=6_000_000.0,
+            control_delay_s=0.03,
+        )
+        port = srv.server_address[1]
+        try:
+            t0 = time.monotonic()
+            phase = htb_qos.measure_control_and_bulk_phase(
+                control_url=f"http://127.0.0.1:{port}/api/meta",
+                bulk_url=f"http://127.0.0.1:{port}/ring/bench.bin",
+                samples=8,
+                timeout=2.0,
+            )
+            elapsed = time.monotonic() - t0
+
+            self.assertEqual(phase["status"], "OK")
+            self.assertEqual(phase["samples_ok"], 8)
+            # Full 4 MiB @ 6 Mbps would take >5.5s; cooperative cancel exits well before timeout+1s.
+            self.assertLess(elapsed, 2.0)
+
+            bulk = phase["bulk"]
+            self.assertTrue(bulk["worker_stopped"])
+            self.assertEqual(bulk["errors"], 0)
+            self.assertGreater(bulk["bytes_transferred"], 0)
+            self.assertLess(bulk["bytes_transferred"], bulk_total)
+            self.assertIsNotNone(bulk["throughput_bps"])
+            self.assertGreater(bulk["throughput_bps"], 0.0)
+
+            # Returned bulk dict must be an immutable snapshot with no post-return mutation.
+            snapshot = dict(bulk)
+            time.sleep(0.15)
+            self.assertEqual(phase["bulk"], snapshot)
+        finally:
+            stop_streams.set()
+            srv.shutdown()
+            srv.server_close()
+
+    def test_measure_single_http_get_stop_event_pre_first_byte_and_stalled_server(self) -> None:
+        # 1. stop_event already set before opening connection -> zero bytes, no error.
+        already_stopped = threading.Event()
+        already_stopped.set()
+        rtt, status, nbytes, err = htb_qos._measure_single_http_get(
+            "http://127.0.0.1:1/ring/bench.bin",
+            timeout=1.0,
+            stop_event=already_stopped,
+        )
+        self.assertIsNone(rtt)
+        self.assertIsNone(status)
+        self.assertEqual(nbytes, 0)
+        self.assertIsNone(err)
+
+        # 2. Stalled body read after headers: stop_event wakes read loop promptly.
+        release_stalled = threading.Event()
+        stalled_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        stalled_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        stalled_sock.bind(("127.0.0.1", 0))
+        stalled_sock.listen(8)
+        stalled_port = stalled_sock.getsockname()[1]
+
+        def _serve_stalled(send_headers: bool) -> None:
+            stalled_sock.settimeout(0.1)
+            conns: List[socket.socket] = []
+            try:
+                while not release_stalled.is_set():
+                    try:
+                        c, _ = stalled_sock.accept()
+                    except socket.timeout:
+                        continue
+                    except OSError:
+                        break
+                    conns.append(c)
+                    try:
+                        c.settimeout(0.2)
+                        c.recv(4096)
+                        if send_headers:
+                            c.sendall(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 4194304\r\nConnection: close\r\n\r\n"
+                            )
+                    except OSError:
+                        pass
+            finally:
+                for c in conns:
+                    try:
+                        c.close()
+                    except OSError:
+                        pass
+
+        # 2a. Headers sent, body stalled -> stop_event returns 200 with 0 bytes and no error.
+        t_body_stall = threading.Thread(target=_serve_stalled, args=(True,), daemon=True)
+        t_body_stall.start()
+        try:
+            stop_ev = threading.Event()
+            timer = threading.Timer(0.1, stop_ev.set)
+            timer.start()
+            t0 = time.monotonic()
+            rtt, status, nbytes, err = htb_qos._measure_single_http_get(
+                f"http://127.0.0.1:{stalled_port}/ring/bench.bin",
+                timeout=2.0,
+                max_read_bytes=4 * 1024 * 1024,
+                stop_event=stop_ev,
+            )
+            elapsed = time.monotonic() - t0
+            timer.cancel()
+            self.assertLess(elapsed, 1.0)
+            self.assertIsNotNone(rtt)
+            self.assertEqual(status, 200)
+            self.assertEqual(nbytes, 0)
+            self.assertIsNone(err)
+        finally:
+            release_stalled.set()
+            t_body_stall.join(timeout=1.0)
+            stalled_sock.close()
+
+        # 2b. Stalled server before headers in measure_control_and_bulk_phase -> unblocks promptly.
+        release_hdr_stall = threading.Event()
+        hdr_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        hdr_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        hdr_sock.bind(("127.0.0.1", 0))
+        hdr_sock.listen(8)
+        hdr_port = hdr_sock.getsockname()[1]
+
+        def _serve_no_headers() -> None:
+            hdr_sock.settimeout(0.1)
+            conns: List[socket.socket] = []
+            try:
+                while not release_hdr_stall.is_set():
+                    try:
+                        c, _ = hdr_sock.accept()
+                    except socket.timeout:
+                        continue
+                    except OSError:
+                        break
+                    conns.append(c)
+                    try:
+                        c.settimeout(0.2)
+                        c.recv(4096)
+                    except OSError:
+                        pass
+            finally:
+                for c in conns:
+                    try:
+                        c.close()
+                    except OSError:
+                        pass
+
+        t_hdr_stall = threading.Thread(target=_serve_no_headers, daemon=True)
+        t_hdr_stall.start()
+        ctrl_srv = peer_server.create_peer_http_server("127.0.0.1", 0, bulk_bytes=16384)
+        ctrl_port = ctrl_srv.server_address[1]
+        ctrl_thread = threading.Thread(target=ctrl_srv.serve_forever, daemon=True)
+        ctrl_thread.start()
+        try:
+            t0 = time.monotonic()
+            phase = htb_qos.measure_control_and_bulk_phase(
+                control_url=f"http://127.0.0.1:{ctrl_port}/api/meta",
+                bulk_url=f"http://127.0.0.1:{hdr_port}/ring/bench.bin",
+                samples=4,
+                timeout=2.0,
+            )
+            elapsed = time.monotonic() - t0
+            self.assertEqual(phase["status"], "OK")
+            self.assertLess(elapsed, 1.5)
+            self.assertTrue(phase["bulk"]["worker_stopped"])
+            self.assertEqual(phase["bulk"]["bytes_transferred"], 0)
+            self.assertEqual(phase["bulk"]["errors"], 0)
+        finally:
+            release_hdr_stall.set()
+            t_hdr_stall.join(timeout=1.0)
+            hdr_sock.close()
+            ctrl_srv.shutdown()
+            ctrl_srv.server_close()
+
+    def test_htb_stage2_throttled_bulk_propagates_nonzero_min_bulk_bytes(self) -> None:
+        srv, stop_streams, _thread = self._start_throttled_bulk_server(
+            bulk_total_bytes=4 * 1024 * 1024,
+            bulk_rate_bps=6_000_000.0,
+            control_delay_s=0.03,
+        )
+        port = srv.server_address[1]
+        wg0_stats = (
+            "class htb 1:10 parent 1:1 dev wg-lab0 prio 1 rate 4Mbit ceil 10Mbit\n"
+            " Sent 2048 bytes 15 pkt (dropped 0, overlimits 0 requeues 0)\n"
+            "class htb 1:20 parent 1:1 dev wg-lab0 prio 3 rate 2Mbit ceil 6Mbit\n"
+            " Sent 1024 bytes 10 pkt (dropped 0, overlimits 0 requeues 0)\n"
+        )
+        wg1_stats_high = (
+            "class htb 1:10 parent 1:1 dev wg-lab1 prio 1 rate 4Mbit ceil 10Mbit\n"
+            " Sent 4096 bytes 12 pkt (dropped 0, overlimits 0 requeues 0)\n"
+            "class htb 1:20 parent 1:1 dev wg-lab1 prio 3 rate 2Mbit ceil 6Mbit\n"
+            " Sent 4194304 bytes 2900 pkt (dropped 0, overlimits 20 requeues 0)\n"
+        )
+        wg1_stats_too_low = (
+            "class htb 1:10 parent 1:1 dev wg-lab1 prio 1 rate 4Mbit ceil 10Mbit\n"
+            " Sent 4096 bytes 12 pkt (dropped 0, overlimits 0 requeues 0)\n"
+            "class htb 1:20 parent 1:1 dev wg-lab1 prio 3 rate 2Mbit ceil 6Mbit\n"
+            " Sent 1 bytes 1 pkt (dropped 0, overlimits 0 requeues 0)\n"
+        )
+
+        def _make_cmd_runner(peer_stats: str):
+            def _run(cmd: Sequence[str], _timeout: float) -> Tuple[int, str, str]:
+                if cmd[1:3] == ["route", "get"]:
+                    return 0, "10.99.77.2 dev wg-lab0 src 10.99.77.1\n", ""
+                if cmd[1:3] == ["qdisc", "show"]:
+                    return 0, "qdisc noqueue 0: dev wg-lab0 root refcnt 2\n", ""
+                if cmd == ["/sbin/tc", "-s", "class", "show", "dev", "wg-lab0"]:
+                    return 0, wg0_stats, ""
+                if cmd == [
+                    "/sbin/ip",
+                    "netns",
+                    "exec",
+                    "wg-lab-peer-77",
+                    "/sbin/tc",
+                    "-s",
+                    "class",
+                    "show",
+                    "dev",
+                    "wg-lab1",
+                ]:
+                    return 0, peer_stats, ""
+                return 0, "", ""
+
+            return _run
+
+        try:
+            # 1. Peer 1:20 counter covers transferred throttled bulk bytes -> VERIFIED with nonzero min_bulk_bytes.
+            with mock.patch.object(
+                htb_qos,
+                "validate_benchmark_url_route",
+                return_value=(True, "OK", {"interface": "wg-lab0"}),
+            ):
+                res_ok = htb_qos.run_htb_stage2(
+                    target_iface="wg-lab0",
+                    peer_iface="wg-lab1",
+                    peer_netns="wg-lab-peer-77",
+                    control_url=f"http://127.0.0.1:{port}/api/meta",
+                    bulk_url=f"http://127.0.0.1:{port}/ring/bench.bin",
+                    samples=6,
+                    which_fn=lambda name: f"/sbin/{name}" if name in ("ip", "tc") else None,
+                    run_cmd=_make_cmd_runner(wg1_stats_high),
+                )
+            self.assertEqual(res_ok["status"], "VERIFIED")
+            shaped_bytes = res_ok["shaped"]["bulk"]["bytes_transferred"]
+            self.assertGreater(shaped_bytes, 0)
+            self.assertTrue(res_ok["shaped"]["bulk"]["worker_stopped"])
+            self.assertEqual(
+                res_ok["peer_class_counter_verification"]["min_bulk_bytes"],
+                shaped_bytes,
+            )
+            self.assertTrue(res_ok["peer_class_counter_verification"]["bulk_bytes_ok"])
+
+            # 2. Peer 1:20 counter below transferred bulk bytes -> STANDBY (proves nonzero threshold enforced).
+            with mock.patch.object(
+                htb_qos,
+                "validate_benchmark_url_route",
+                return_value=(True, "OK", {"interface": "wg-lab0"}),
+            ):
+                res_low = htb_qos.run_htb_stage2(
+                    target_iface="wg-lab0",
+                    peer_iface="wg-lab1",
+                    peer_netns="wg-lab-peer-77",
+                    control_url=f"http://127.0.0.1:{port}/api/meta",
+                    bulk_url=f"http://127.0.0.1:{port}/ring/bench.bin",
+                    samples=6,
+                    which_fn=lambda name: f"/sbin/{name}" if name in ("ip", "tc") else None,
+                    run_cmd=_make_cmd_runner(wg1_stats_too_low),
+                )
+            self.assertEqual(res_low["status"], "STANDBY")
+            low_shaped_bytes = res_low["shaped"]["bulk"]["bytes_transferred"]
+            self.assertGreater(low_shaped_bytes, 0)
+            self.assertEqual(
+                res_low["peer_class_counter_verification"]["min_bulk_bytes"],
+                low_shaped_bytes,
+            )
+            self.assertFalse(res_low["peer_class_counter_verification"]["bulk_bytes_ok"])
+        finally:
+            stop_streams.set()
+            srv.shutdown()
+            srv.server_close()
+
     def test_resolve_bulk_url_defaults_in_loopback_mode(self) -> None:
         cfg_loopback = probe.ProbeConfig(stage2_active=True)
         self.assertEqual(
