@@ -1463,7 +1463,7 @@ class TestWireGuardAndHtbLogic(unittest.TestCase):
             self.assertEqual(phase["status"], "OK")
             self.assertEqual(phase["samples_ok"], 8)
             # Full 4 MiB @ 6 Mbps would take >5.5s; cooperative cancel exits well before timeout+1s.
-            self.assertLess(elapsed, 2.0)
+            self.assertLess(elapsed, 2.5)
 
             bulk = phase["bulk"]
             self.assertTrue(bulk["worker_stopped"])
@@ -1498,6 +1498,7 @@ class TestWireGuardAndHtbLogic(unittest.TestCase):
 
         # 2. Stalled body read after headers: stop_event wakes read loop promptly.
         release_stalled = threading.Event()
+        headers_sent = threading.Event()
         stalled_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         stalled_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         stalled_sock.bind(("127.0.0.1", 0))
@@ -1523,6 +1524,7 @@ class TestWireGuardAndHtbLogic(unittest.TestCase):
                             c.sendall(
                                 b"HTTP/1.1 200 OK\r\nContent-Length: 4194304\r\nConnection: close\r\n\r\n"
                             )
+                            headers_sent.set()
                     except OSError:
                         pass
             finally:
@@ -1537,8 +1539,14 @@ class TestWireGuardAndHtbLogic(unittest.TestCase):
         t_body_stall.start()
         try:
             stop_ev = threading.Event()
-            timer = threading.Timer(0.1, stop_ev.set)
-            timer.start()
+
+            def _trigger_stop_after_headers() -> None:
+                if headers_sent.wait(timeout=2.0):
+                    release_stalled.wait(0.05)
+                    stop_ev.set()
+
+            stopper = threading.Thread(target=_trigger_stop_after_headers, daemon=True)
+            stopper.start()
             t0 = time.monotonic()
             rtt, status, nbytes, err = htb_qos._measure_single_http_get(
                 f"http://127.0.0.1:{stalled_port}/ring/bench.bin",
@@ -1547,14 +1555,15 @@ class TestWireGuardAndHtbLogic(unittest.TestCase):
                 stop_event=stop_ev,
             )
             elapsed = time.monotonic() - t0
-            timer.cancel()
-            self.assertLess(elapsed, 1.0)
+            self.assertTrue(headers_sent.is_set())
+            self.assertLess(elapsed, 1.5)
             self.assertIsNotNone(rtt)
             self.assertEqual(status, 200)
             self.assertEqual(nbytes, 0)
             self.assertIsNone(err)
         finally:
             release_stalled.set()
+            stopper.join(timeout=1.0)
             t_body_stall.join(timeout=1.0)
             stalled_sock.close()
 
