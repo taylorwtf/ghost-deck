@@ -317,6 +317,87 @@ assert_fail "dangling symlink deck/__init__.py is rejected by check_wifi_motion_
 assert_err_contains "dangling symlink deck/__init__.py error mentions symlink" "symlink"
 rm -f "$GOOD_DIR/__init__.py"
 
+# 10c. __pycache__ and .pyc trust checks in deck/lab/wifi_motion_lab_ctl.sh
+mkdir -p "$LAB_DIR/__pycache__" "$GOOD_DIR/__pycache__"
+chmod 700 "$LAB_DIR/__pycache__" "$GOOD_DIR/__pycache__"
+assert_pass "empty 0700 lab/__pycache__ and deck/__pycache__ pass check_wifi_motion_lab_target" \
+  check_wifi_motion_lab_target "$LAB_SCRIPT" "$CURRENT_UID"
+
+printf 'trusted bytecode' > "$LAB_DIR/__pycache__/wifi_sockets.cpython-312.pyc"
+chmod 600 "$LAB_DIR/__pycache__/wifi_sockets.cpython-312.pyc"
+printf 'trusted bytecode' > "$GOOD_DIR/__pycache__/terminal_layout.cpython-312.pyc"
+chmod 600 "$GOOD_DIR/__pycache__/terminal_layout.cpython-312.pyc"
+assert_pass "trusted 0700/__pycache__ with 0600 .pyc files passes check_wifi_motion_lab_target" \
+  check_wifi_motion_lab_target "$LAB_SCRIPT" "$CURRENT_UID"
+
+chmod 770 "$LAB_DIR/__pycache__"
+assert_fail "group-writable 0770 lab/__pycache__ is rejected" \
+  check_wifi_motion_lab_target "$LAB_SCRIPT" "$CURRENT_UID"
+assert_err_contains "group-writable lab/__pycache__ error mentions unsafe mode" "unsafe mode"
+chmod 777 "$LAB_DIR/__pycache__"
+assert_fail "world-writable 0777 lab/__pycache__ is rejected" \
+  check_wifi_motion_lab_target "$LAB_SCRIPT" "$CURRENT_UID"
+chmod 700 "$LAB_DIR/__pycache__"
+
+chmod 770 "$GOOD_DIR/__pycache__"
+assert_fail "group-writable 0770 deck/__pycache__ is rejected" \
+  check_wifi_motion_lab_target "$LAB_SCRIPT" "$CURRENT_UID"
+chmod 700 "$GOOD_DIR/__pycache__"
+
+chmod 777 "$LAB_DIR/__pycache__/wifi_sockets.cpython-312.pyc"
+assert_fail "world-writable 0777 .pyc inside lab/__pycache__ is rejected" \
+  check_wifi_motion_lab_target "$LAB_SCRIPT" "$CURRENT_UID"
+assert_fail "launch_wifi_motion_lab refuses world-writable poisoned .pyc in lab/__pycache__" \
+  sh -c 'DECK_LAB_CTL_LIB_ONLY=1; . "$1"; DECK="$2" DECK_LAB_RUNTIME_ROOT="$3" DECK_ENABLE_WIFI_MOTION_LAB=1 launch_wifi_motion_lab "$4" >/dev/null 2>&1' \
+  _ "$REPO_ROOT/deck/lab/wifi_motion_lab_ctl.sh" "$GOOD_DIR" "$TMPDIR_ROOT/lab_rt" "$CURRENT_UID"
+chmod 600 "$LAB_DIR/__pycache__/wifi_sockets.cpython-312.pyc"
+
+chmod 666 "$GOOD_DIR/__pycache__/terminal_layout.cpython-312.pyc"
+assert_fail "world-writable 0666 .pyc inside deck/__pycache__ is rejected" \
+  check_wifi_motion_lab_target "$LAB_SCRIPT" "$CURRENT_UID"
+chmod 600 "$GOOD_DIR/__pycache__/terminal_layout.cpython-312.pyc"
+
+ln -s "$LAB_DIR/__pycache__/wifi_sockets.cpython-312.pyc" "$LAB_DIR/__pycache__/sym.pyc"
+assert_fail "symlinked .pyc inside lab/__pycache__ is rejected" \
+  check_wifi_motion_lab_target "$LAB_SCRIPT" "$CURRENT_UID"
+assert_err_contains "symlinked .pyc error mentions symlink" "symlink"
+rm -f "$LAB_DIR/__pycache__/sym.pyc"
+
+mkdir -p "$LAB_DIR/__pycache__/nested_subdir"
+chmod 700 "$LAB_DIR/__pycache__/nested_subdir"
+assert_fail "nested subdirectory inside lab/__pycache__ is rejected" \
+  check_wifi_motion_lab_target "$LAB_SCRIPT" "$CURRENT_UID"
+rmdir "$LAB_DIR/__pycache__/nested_subdir"
+
+rm -rf "$LAB_DIR/__pycache__"
+ln -s "$TMPDIR_ROOT/nonexistent_pycache" "$LAB_DIR/__pycache__"
+assert_fail "symlinked lab/__pycache__ is rejected" \
+  check_wifi_motion_lab_target "$LAB_SCRIPT" "$CURRENT_UID"
+assert_err_contains "symlinked lab/__pycache__ error mentions symlink" "symlink"
+rm -f "$LAB_DIR/__pycache__"
+
+rm -rf "$GOOD_DIR/__pycache__"
+ln -s "$TMPDIR_ROOT/nonexistent_deck_pycache" "$GOOD_DIR/__pycache__"
+assert_fail "symlinked deck/__pycache__ is rejected" \
+  check_wifi_motion_lab_target "$LAB_SCRIPT" "$CURRENT_UID"
+assert_err_contains "symlinked deck/__pycache__ error mentions symlink" "symlink"
+rm -f "$GOOD_DIR/__pycache__"
+
+printf 'direct pyc' > "$LAB_DIR/runtime.pyc"
+chmod 600 "$LAB_DIR/runtime.pyc"
+assert_pass "trusted 0600 direct .pyc in lab dir passes check_wifi_motion_lab_target" \
+  check_wifi_motion_lab_target "$LAB_SCRIPT" "$CURRENT_UID"
+chmod 666 "$LAB_DIR/runtime.pyc"
+assert_fail "world-writable direct .pyc in lab dir is rejected" \
+  check_wifi_motion_lab_target "$LAB_SCRIPT" "$CURRENT_UID"
+rm -f "$LAB_DIR/runtime.pyc"
+
+ln -s "$TMPDIR_ROOT/nonexistent_direct.pyc" "$GOOD_DIR/terminal_layout.pyc"
+assert_fail "symlinked direct .pyc in deck dir is rejected" \
+  check_wifi_motion_lab_target "$LAB_SCRIPT" "$CURRENT_UID"
+assert_err_contains "symlinked direct .pyc error mentions symlink" "symlink"
+rm -f "$GOOD_DIR/terminal_layout.pyc"
+
 SYM_LAB_DIR="$GOOD_DIR/sym_lab"
 ln -s "$LAB_DIR" "$SYM_LAB_DIR"
 assert_fail "symlinked lab directory is rejected by isolated check_wifi_motion_lab_target" \
@@ -332,7 +413,7 @@ assert_pass "root directory with repeated slashes normalizes to / in verify_trus
   verify_trusted_dir "///" 0
 
 # Verify launch_wifi_motion_lab defaults to --transitions-only, honors DECK_WIFI_MOTION_LAB_LOG_SAMPLES=1,
-# and runs python3 in isolated mode (-I) so PYTHONPATH cannot shadow trusted modules.
+# and runs python3 in isolated mode (-I) with -B so PYTHONPATH cannot shadow trusted modules and no bytecode is written.
 printf '#!/usr/bin/env python3\nimport sys\nprint(" ".join(sys.argv[1:]))\n' > "$LAB_SCRIPT"
 chmod 700 "$LAB_SCRIPT"
 _default_lab_args=$(DECK="$GOOD_DIR" DECK_LAB_RUNTIME_ROOT="$TMPDIR_ROOT/lab_rt" \
@@ -363,17 +444,18 @@ cat > "$LAB_SCRIPT" <<'EOF'
 import os, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import runtime
-print("isolated=%s shadowed=%s" % (sys.flags.isolated, getattr(runtime, "SHADOWED", False)))
+print("isolated=%s no_pyc=%s shadowed=%s" % (sys.flags.isolated, sys.flags.dont_write_bytecode, getattr(runtime, "SHADOWED", False)))
 EOF
 chmod 700 "$LAB_SCRIPT"
+rm -rf "$LAB_DIR/__pycache__"
 _iso_out=$(PYTHONPATH="$SHADOW_PY_DIR" DECK="$GOOD_DIR" DECK_LAB_RUNTIME_ROOT="$TMPDIR_ROOT/lab_rt" \
   DECK_ENABLE_WIFI_MOTION_LAB=1 launch_wifi_motion_lab "$CURRENT_UID")
-if [ "$_iso_out" = "isolated=1 shadowed=False" ]; then
+if [ "$_iso_out" = "isolated=1 no_pyc=1 shadowed=False" ] && [ ! -e "$LAB_DIR/__pycache__" ]; then
   PASS=$((PASS + 1))
-  printf 'PASS: launch_wifi_motion_lab runs python3 in isolated mode (-I) ignoring PYTHONPATH\n'
+  printf 'PASS: launch_wifi_motion_lab runs python3 with -I -B ignoring PYTHONPATH and not writing __pycache__\n'
 else
   FAIL=$((FAIL + 1))
-  printf 'FAIL: launch_wifi_motion_lab isolated mode expected "isolated=1 shadowed=False", got "%s"\n' "$_iso_out" >&2
+  printf 'FAIL: launch_wifi_motion_lab isolated/-B expected "isolated=1 no_pyc=1 shadowed=False" and no __pycache__, got "%s"\n' "$_iso_out" >&2
 fi
 
 # Re-source deck_watchdog.sh so subsequent tests exercise production watchdog functions directly

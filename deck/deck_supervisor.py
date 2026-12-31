@@ -215,16 +215,85 @@ def check_ble_poll_target(ble_script, legacy_ble=LEGACY_BLE_POLL, expected_uid=0
     return verify_trusted_script(ble_script, expected_uid=expected_uid)
 
 
+def verify_trusted_pycache(base_dir, expected_uid=0):
+    """Verify optional __pycache__ directory, all contained entries, and any direct .pyc files."""
+    if not base_dir:
+        return False, "empty directory path"
+    cache_dir = os.path.join(base_dir, "__pycache__")
+    if os.path.lexists(cache_dir):
+        ok, err = verify_trusted_dir(cache_dir, expected_uid=expected_uid)
+        if not ok:
+            return False, "pycache %s" % err
+        try:
+            cache_entries = sorted(os.listdir(cache_dir))
+        except OSError as exc:
+            return False, "failed to list pycache %s: %s" % (cache_dir, exc)
+        for name in cache_entries:
+            entry_path = os.path.join(cache_dir, name)
+            ok, err = verify_trusted_script(entry_path, expected_uid=expected_uid)
+            if not ok:
+                return False, "pycache %s" % err
+    try:
+        base_entries = sorted(os.listdir(base_dir))
+    except OSError as exc:
+        return False, "failed to list directory %s: %s" % (base_dir, exc)
+    for name in base_entries:
+        if not name.endswith(".pyc"):
+            continue
+        pyc_path = os.path.join(base_dir, name)
+        ok, err = verify_trusted_script(pyc_path, expected_uid=expected_uid)
+        if not ok:
+            return False, "bytecode %s" % err
+    return True, ""
+
+
 def check_wifi_motion_lab_target(lab_script, expected_uid=0):
     """Validate optional deck/lab/wifi_motion_lab.py target behind full trust checks."""
     if not lab_script:
         return False, "empty lab script path"
     lab_dir = os.path.dirname(lab_script)
     deck_dir = os.path.dirname(lab_dir)
+    repo_root = os.path.dirname(deck_dir) or ("." if deck_dir else "")
+
+    ok, err = verify_trusted_dir(repo_root, expected_uid=expected_uid)
+    if not ok:
+        return False, "repo root %s" % err
     ok, err = verify_trusted_dir(deck_dir, expected_uid=expected_uid)
     if not ok:
         return False, "deck %s" % err
-    return verify_trusted_script(lab_script, expected_uid=expected_uid)
+    ok, err = verify_trusted_dir(lab_dir, expected_uid=expected_uid)
+    if not ok:
+        return False, "lab %s" % err
+    ok, err = verify_trusted_script(lab_script, expected_uid=expected_uid)
+    if not ok:
+        return False, err
+
+    for mod_path in (
+        os.path.join(lab_dir, "runtime.py"),
+        os.path.join(lab_dir, "validation.py"),
+        os.path.join(lab_dir, "terminal_layout.py"),
+        os.path.join(lab_dir, "wifi_sockets.py"),
+        os.path.join(deck_dir, "terminal_layout.py"),
+    ):
+        ok, err = verify_trusted_script(mod_path, expected_uid=expected_uid)
+        if not ok:
+            return False, err
+
+    for init_path in (
+        os.path.join(lab_dir, "__init__.py"),
+        os.path.join(deck_dir, "__init__.py"),
+    ):
+        if os.path.lexists(init_path):
+            ok, err = verify_trusted_script(init_path, expected_uid=expected_uid)
+            if not ok:
+                return False, err
+
+    for cache_base in (lab_dir, deck_dir):
+        ok, err = verify_trusted_pycache(cache_base, expected_uid=expected_uid)
+        if not ok:
+            return False, err
+
+    return True, ""
 
 
 def has_evdev_sensors(input_devices_path=None, input_dev_dir=None):

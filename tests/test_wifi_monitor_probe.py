@@ -909,6 +909,154 @@ class TestRadiotapAndDot11Parser(unittest.TestCase):
         self.assertIsNone(stats["rssi_max_dbm"])
         self.assertIsNone(stats["noise_mean_dbm"])
 
+    def test_rssi_bin_aggregator_exact_unix_epoch_100ms_boundaries(self) -> None:
+        pkt = _build_beacon_frame(bssid="aa:bb:cc:dd:ee:01", signal_dbm=-55, noise_dbm=-92)
+        base_ms = 1750000000000  # 1750000000.0 s
+        for i in range(100):
+            start_ms = base_ms + i * 100
+            end_ms = start_ms + 100
+            ts = start_ms / 1000.0
+            frame = wmp.parse_radiotap_frame(pkt, ts=ts)
+            self.assertIsNotNone(frame)
+            assert frame is not None
+            agg = wmp.RssiBinAggregator(bin_ms=100)
+            self.assertIsNone(agg.add_frame(frame))
+            rec = agg.flush()
+            self.assertIsNotNone(rec)
+            assert rec is not None
+            self.assertEqual(rec["bin_start_ts"], start_ms / 1000.0)
+            self.assertEqual(rec["bin_end_ts"], end_ms / 1000.0)
+            self.assertLessEqual(rec["bin_start_ts"], ts)
+            self.assertLess(ts, rec["bin_end_ts"])
+
+    def test_rssi_bin_aggregator_small_decimal_and_subms_boundaries(self) -> None:
+        pkt = _build_beacon_frame(bssid="aa:bb:cc:dd:ee:01", signal_dbm=-55, noise_dbm=-92)
+
+        # Small decimal boundaries: 0.0 to 1.9 in 0.1 s steps
+        for i in range(20):
+            ts = i / 10.0
+            frame = wmp.parse_radiotap_frame(pkt, ts=ts)
+            self.assertIsNotNone(frame)
+            assert frame is not None
+            agg = wmp.RssiBinAggregator(bin_ms=100)
+            self.assertIsNone(agg.add_frame(frame))
+            rec = agg.flush()
+            self.assertIsNotNone(rec)
+            assert rec is not None
+            self.assertEqual(rec["bin_start_ts"], (i * 100) / 1000.0)
+            self.assertEqual(rec["bin_end_ts"], ((i + 1) * 100) / 1000.0)
+            self.assertLessEqual(rec["bin_start_ts"], ts)
+            self.assertLess(ts, rec["bin_end_ts"])
+
+        # Sub-millisecond timestamps just before a 100 ms boundary stay in the preceding bin
+        for ts, expected_start, expected_end in (
+            (0.099999, 0.0, 0.1),
+            (0.299999, 0.2, 0.3),
+            (1750000000.099999, 1750000000.0, 1750000000.1),
+        ):
+            frame = wmp.parse_radiotap_frame(pkt, ts=ts)
+            self.assertIsNotNone(frame)
+            assert frame is not None
+            agg = wmp.RssiBinAggregator(bin_ms=100)
+            self.assertIsNone(agg.add_frame(frame))
+            rec = agg.flush()
+            self.assertIsNotNone(rec)
+            assert rec is not None
+            self.assertEqual(rec["bin_start_ts"], expected_start)
+            self.assertEqual(rec["bin_end_ts"], expected_end)
+            self.assertLessEqual(rec["bin_start_ts"], ts)
+            self.assertLess(ts, rec["bin_end_ts"])
+
+    def test_rssi_bin_aggregator_non_100ms_widths_and_negative_timestamps(self) -> None:
+        pkt = _build_beacon_frame(bssid="aa:bb:cc:dd:ee:01", signal_dbm=-55, noise_dbm=-92)
+
+        # Non-100 ms bin widths
+        for bin_ms, ts, expected_start, expected_end in (
+            (50, 0.15, 0.15, 0.2),
+            (250, 0.75, 0.75, 1.0),
+            (300, 0.3, 0.3, 0.6),
+            (300, 0.6, 0.6, 0.9),
+            (300, 0.9, 0.9, 1.2),
+            (1000, 1750000001.0, 1750000001.0, 1750000002.0),
+        ):
+            frame = wmp.parse_radiotap_frame(pkt, ts=ts)
+            self.assertIsNotNone(frame)
+            assert frame is not None
+            agg = wmp.RssiBinAggregator(bin_ms=bin_ms)
+            self.assertIsNone(agg.add_frame(frame))
+            rec = agg.flush()
+            self.assertIsNotNone(rec)
+            assert rec is not None
+            self.assertEqual(rec["bin_ms"], bin_ms)
+            self.assertEqual(rec["bin_start_ts"], expected_start)
+            self.assertEqual(rec["bin_end_ts"], expected_end)
+            self.assertLessEqual(rec["bin_start_ts"], ts)
+            self.assertLess(ts, rec["bin_end_ts"])
+
+        # Negative timestamps
+        for ts, expected_start, expected_end in (
+            (-0.05, -0.1, 0.0),
+            (-0.1, -0.1, 0.0),
+            (-0.100001, -0.2, -0.1),
+            (-0.3, -0.3, -0.2),
+        ):
+            frame = wmp.parse_radiotap_frame(pkt, ts=ts)
+            self.assertIsNotNone(frame)
+            assert frame is not None
+            agg = wmp.RssiBinAggregator(bin_ms=100)
+            self.assertIsNone(agg.add_frame(frame))
+            rec = agg.flush()
+            self.assertIsNotNone(rec)
+            assert rec is not None
+            self.assertEqual(rec["bin_start_ts"], expected_start)
+            self.assertEqual(rec["bin_end_ts"], expected_end)
+            self.assertLessEqual(rec["bin_start_ts"], ts)
+            self.assertLess(ts, rec["bin_end_ts"])
+
+    def test_non_finite_and_invalid_timestamps_rejected_by_parser_and_aggregator(self) -> None:
+        pkt = _build_beacon_frame(bssid="aa:bb:cc:dd:ee:01", signal_dbm=-52, noise_dbm=-94)
+
+        invalid_ts_values: list[object] = [
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            True,
+            False,
+            "1750000000.1",
+            "not-a-number",
+            1 + 2j,
+            object(),
+        ]
+        for bad_ts in invalid_ts_values:
+            self.assertIsNone(wmp.parse_radiotap_frame(pkt, ts=bad_ts))  # type: ignore[arg-type]
+
+        # Valid open bin must remain intact when direct RadiotapFrame has invalid/non-finite ts
+        agg = wmp.RssiBinAggregator(bin_ms=100)
+        valid_frame = wmp.parse_radiotap_frame(pkt, ts=10.1)
+        self.assertIsNotNone(valid_frame)
+        assert valid_frame is not None
+        self.assertIsNone(agg.add_frame(valid_frame))
+
+        for bad_ts in (*invalid_ts_values, None, 1e308):
+            bad_frame = wmp.RadiotapFrame(
+                **{
+                    **valid_frame.__dict__,
+                    "ts": bad_ts,  # type: ignore[arg-type]
+                    "bssid": "ba:ad:00:00:00:01",
+                    "signal_dbm": -99,
+                }
+            )
+            self.assertIsNone(agg.add_frame(bad_frame))
+
+        flushed = agg.flush()
+        self.assertIsNotNone(flushed)
+        assert flushed is not None
+        self.assertEqual(flushed["bin_start_ts"], 10.1)
+        self.assertEqual(flushed["bin_end_ts"], 10.2)
+        self.assertEqual(flushed["frame_count"], 1)
+        self.assertEqual(list(flushed["bssids"].keys()), ["aa:bb:cc:dd:ee:01"])
+        self.assertEqual(flushed["bssids"]["aa:bb:cc:dd:ee:01"]["rssi_mean_dbm"], -52.0)
+
     def test_dot11_rejects_reserved_ext_type_and_truncated_mac_headers(self) -> None:
         rt = _build_radiotap(present_words=[1 << 5], fields=struct.pack("<b", -65))
 
@@ -1109,7 +1257,7 @@ class TestConModeLifecycleAndStandby(unittest.TestCase):
             self.assertTrue(res["restore"]["iface_up"])
             self.assertEqual(res["restore"]["verified_con_mode"], int(prior))
             self.assertTrue(source.closed)
-        self.assertIn(["ip", "link", "set", "wlan0", "up"], self.commands_seen)
+        self.assertIn(["ip", "link", "set", "dev", "wlan0", "up"], self.commands_seen)
 
     def test_con_mode_restored_on_raw_socket_open_error(self) -> None:
         self._write_sysfs("0\n")
@@ -1250,7 +1398,7 @@ class TestConModeLifecycleAndStandby(unittest.TestCase):
         self.assertEqual(res["restored_con_mode"], 0)
         self.assertEqual(self._read_sysfs(), "0")
         self.assertFalse(os.path.exists(self.state_file))
-        self.assertIn(["ip", "link", "set", "wlan0", "up"], self.commands_seen)
+        self.assertIn(["ip", "link", "set", "dev", "wlan0", "up"], self.commands_seen)
 
     def test_lock_contention_emits_standby_without_touching_sysfs(self) -> None:
         self._write_sysfs("0\n")
@@ -3307,7 +3455,7 @@ class TestSharedPrimaConModeSafetyAndLocking(unittest.TestCase):
         self.assertIsNone(ctrl.original_mode)
         self.assertFalse(os.path.exists(self.state_file))
         self.assertEqual(self._read_sysfs(), "0")
-        self.assertIn(["ip", "link", "set", "wlan0", "up"], commands)
+        self.assertIn(["ip", "link", "set", "dev", "wlan0", "up"], commands)
 
     def test_enter_monitor_mode_readback_failure_restores_non_sta_and_keeps_state_on_link_up_failure(
         self,
@@ -3411,7 +3559,7 @@ class TestSharedPrimaConModeSafetyAndLocking(unittest.TestCase):
         self.assertIn("iface_up_failed:rc=2", restore_res["error"])
         self.assertEqual(restore_res["verified_con_mode"], 0)
         self.assertTrue(os.path.exists(self.state_file))
-        self.assertIn(["ip", "link", "set", "wlan0", "up"], commands)
+        self.assertIn(["ip", "link", "set", "dev", "wlan0", "up"], commands)
 
         # Watchdog restore also fails closed when link-up fails
         with open(self.con_mode, "w", encoding="utf-8") as fh:
@@ -5471,6 +5619,154 @@ class TestEarlyReturnJsonlWriteErrors(unittest.TestCase):
         self.assertEqual(emitted["kind"], "watchdog")
         self.assertEqual(emitted["status"], wmp.STATUS_STANDBY)
         self.assertEqual(emitted["jsonl_write_error"], f"OSError:{errno.ELOOP}")
+
+
+class TestInterfaceValidation(unittest.TestCase):
+    VALID_INTERFACES = ("wlan0", "wlan0.1", "p2p-dev-wlan0", "mon_0", "a" * 15)
+    INVALID_INTERFACES: tuple[object, ...] = (
+        "",
+        " ",
+        "bad iface",
+        ".",
+        "..",
+        "../evil",
+        "/tmp/evil",
+        "a/b",
+        "a\\b",
+        "wlan0\x00x",
+        "wlan0\n",
+        "wlan0\x1b",
+        "-V",
+        "a" * 16,
+        "é" * 8,
+        None,
+    )
+
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.mkdtemp(prefix="wmp_iface_val_")
+        self.con_mode = os.path.join(self.tmpdir, "con_mode")
+        with open(self.con_mode, "w", encoding="utf-8") as fh:
+            fh.write("0\n")
+        self.usb_state = os.path.join(self.tmpdir, "usb_state")
+        with open(self.usb_state, "w", encoding="utf-8") as fh:
+            fh.write("CONFIGURED\n")
+        self.usb_functions = os.path.join(self.tmpdir, "usb_functions")
+        with open(self.usb_functions, "w", encoding="utf-8") as fh:
+            fh.write("mtp,adb\n")
+        self.lockfile = os.path.join(self.tmpdir, "prima_con_mode.lock")
+        self.state_file = os.path.join(self.tmpdir, "con_mode_state.json")
+        self.jsonl_file = os.path.join(self.tmpdir, "capture.jsonl")
+        self.sys_net_dir = os.path.join(self.tmpdir, "sys_net")
+        os.makedirs(self.sys_net_dir, exist_ok=True)
+        # External type file that ../evil would reach if path traversal were allowed
+        self.evil_dir = os.path.join(self.tmpdir, "evil")
+        os.makedirs(self.evil_dir, exist_ok=True)
+        with open(os.path.join(self.evil_dir, "type"), "w", encoding="utf-8") as fh:
+            fh.write("803\n")
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def test_run_capture_controller_and_raw_source_reject_invalid_interfaces(self) -> None:
+        for bad_iface in self.INVALID_INTERFACES:
+            with self.subTest(entry="run_capture", iface=bad_iface):
+                with (
+                    mock.patch.object(wmp, "_write_con_mode_value") as mock_write,
+                    mock.patch.object(wmp, "read_text_no_symlink") as mock_read,
+                ):
+                    with self.assertRaises(ValueError):
+                        wmp.run_capture(
+                            allow_monitor_mode=True,
+                            duration_s=1.0,
+                            iface=bad_iface,  # type: ignore[arg-type]
+                            con_mode_path=self.con_mode,
+                            lockfile=self.lockfile,
+                            state_file=self.state_file,
+                            jsonl_path=self.jsonl_file,
+                            env={},
+                            usb_state_path=self.usb_state,
+                            usb_functions_path=self.usb_functions,
+                            sys_net_dir=self.sys_net_dir,
+                        )
+                mock_write.assert_not_called()
+                mock_read.assert_not_called()
+                with open(self.con_mode, "r", encoding="utf-8") as fh:
+                    self.assertEqual(fh.read().strip(), "0")
+                self.assertFalse(os.path.exists(self.state_file))
+                self.assertFalse(os.path.exists(self.lockfile))
+
+            with self.subTest(entry="ConModeController", iface=bad_iface):
+                with self.assertRaises(ValueError):
+                    wmp.ConModeController(
+                        con_mode_path=self.con_mode,
+                        state_path=self.state_file,
+                        iface=bad_iface,  # type: ignore[arg-type]
+                        sys_net_dir=self.sys_net_dir,
+                    )
+
+            with self.subTest(entry="RawPacketSource", iface=bad_iface):
+                with self.assertRaises(ValueError):
+                    wmp.RawPacketSource(
+                        iface=bad_iface,  # type: ignore[arg-type]
+                        sys_net_dir=self.sys_net_dir,
+                    )
+
+    def test_post_init_mutated_iface_never_escapes_sys_net_dir(self) -> None:
+        ctrl = wmp.ConModeController(
+            con_mode_path=self.con_mode,
+            state_path=self.state_file,
+            iface="wlan0",
+            sys_net_dir=self.sys_net_dir,
+        )
+        ctrl.iface = "../evil"
+        with mock.patch.object(wmp, "read_text_no_symlink") as mock_read:
+            ok, _, detail = ctrl.check_available()
+            self.assertFalse(ok)
+            self.assertTrue(detail.startswith("invalid_interface:"), detail)
+            settled, settle_err = ctrl._wait_for_sta_iface(
+                deadline=time.monotonic() + 0.1,
+                poll_s=0.01,
+            )
+            self.assertFalse(settled)
+            self.assertTrue((settle_err or "").startswith("invalid_interface:"), settle_err)
+        mock_read.assert_not_called()
+
+        src = wmp.RawPacketSource(iface="wlan0", sys_net_dir=self.sys_net_dir)
+        src.iface = "../evil"
+        with mock.patch.object(wmp, "read_text_no_symlink") as mock_read:
+            with self.assertRaises(OSError) as ctx:
+                src._wait_for_radiotap_iface()
+            self.assertEqual(ctx.exception.errno, errno.EINVAL)
+        mock_read.assert_not_called()
+
+    def test_build_arg_parser_and_main_validate_iface(self) -> None:
+        parser = wmp.build_arg_parser()
+
+        for bad_iface in (
+            "",
+            "bad iface",
+            ".",
+            "..",
+            "../evil",
+            "/tmp/evil",
+            "a/b",
+            "a\\b",
+            "wlan0\x00x",
+            "wlan0\n",
+            "-V",
+            "a" * 16,
+        ):
+            with self.subTest(bad_iface=bad_iface):
+                stderr_buf = io.StringIO()
+                with mock.patch("sys.stderr", stderr_buf):
+                    with self.assertRaises(SystemExit) as ctx:
+                        parser.parse_args([f"--iface={bad_iface}"])
+                self.assertEqual(ctx.exception.code, 2)
+
+        for valid_iface in self.VALID_INTERFACES:
+            with self.subTest(valid_iface=valid_iface):
+                parsed = parser.parse_args(["--iface", valid_iface])
+                self.assertEqual(parsed.iface, valid_iface)
 
 
 if __name__ == "__main__":

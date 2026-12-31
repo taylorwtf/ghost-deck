@@ -976,7 +976,7 @@ class TestIndexHtmlSpectrumField(unittest.TestCase):
 
     def test_field_loop_dedup_and_visibility_guards(self):
         self.assertIn(
-            "function stopFieldLoop(){if(FRAF){cancelAnimationFrame(FRAF);FRAF=0;}if(FRETRY_T){clearTimeout(FRETRY_T);FRETRY_T=0;}F_DIRTY=true;F_LAST_TS=0;}",
+            "function stopFieldLoop(){if(FRAF){cancelAnimationFrame(FRAF);FRAF=0;}if(FRETRY_T){clearTimeout(FRETRY_T);FRETRY_T=0;}F_DIRTY=true;F_LAST_TS=0;F_KB_TGT=null;}",
             self.field_js,
         )
         self.assertIn(

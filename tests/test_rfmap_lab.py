@@ -4827,7 +4827,7 @@ class TestRfmapSoakRunnerAndHardenedGates(unittest.TestCase):
             },
         }
 
-        # 1. Invalid elapsed_sec values (NaN, Inf, -Inf, bool, None, string, missing)
+        # 1. Invalid elapsed_sec values (NaN, Inf, -Inf rejected at JSON load; bool, None, string at field check)
         for label, bad_elapsed in (
             ("nan", float("nan")),
             ("pos_inf", float("inf")),
@@ -4840,7 +4840,10 @@ class TestRfmapSoakRunnerAndHardenedGates(unittest.TestCase):
             p = dict(base, elapsed_sec=bad_elapsed)
             res = _write_and_eval(f"elapsed_{label}", p)
             self.assertEqual(res["status"], "FAIL", f"elapsed={label}: {res}")
-            self.assertIn("elapsed_sec", res["reason"])
+            if label in ("nan", "pos_inf", "neg_inf"):
+                self.assertIn("invalid json", res["reason"].lower())
+            else:
+                self.assertIn("elapsed_sec", res["reason"])
 
         missing_elapsed = dict(base)
         missing_elapsed.pop("elapsed_sec")
@@ -5729,6 +5732,193 @@ class TestCalibrationValidationAndFailClosedWorker(unittest.TestCase):
             )
             self.assertIsNone(parsed_fallback["sample_ts"])
 
+    def test_build_room_profile_validates_quiet_baseline_entries(self) -> None:
+        b_valid = "aa:bb:cc:dd:ee:01"
+        b_bad = "aa:bb:cc:dd:ee:02"
+        frames = [
+            {"bssids": {b_valid: -65.0 + (i % 2) * 1.0, b_bad: -62.0}}
+            for i in range(6)
+        ]
+
+        # 1. Non-mapping quiet_baseline returns uncalibrated profile instead of raising
+        for bad_qb in (None, [], "corrupt", 42):
+            with self.subTest(quiet_baseline=bad_qb):
+                prof = build_room_profile("kitchen", frames, bad_qb)  # type: ignore[arg-type]
+                self.assertFalse(prof["calibrated"])
+                self.assertEqual(prof["bssid_profiles"], {})
+                self.assertEqual(prof["sample_count"], 0)
+
+        # 2. Malformed quiet_baseline entries are skipped cleanly
+        malformed_entries: List[Any] = [
+            "corrupt",
+            None,
+            [],
+            123,
+            {},
+            {"mean_rssi_dbm": "NaN", "variance_dbm2": 0.1, "std_dbm": 0.3},
+            {"mean_rssi_dbm": float("nan"), "variance_dbm2": 0.1, "std_dbm": 0.3},
+            {"mean_rssi_dbm": float("inf"), "variance_dbm2": 0.1, "std_dbm": 0.3},
+            {"mean_rssi_dbm": float("-inf"), "variance_dbm2": 0.1, "std_dbm": 0.3},
+            {"mean_rssi_dbm": -58.0, "variance_dbm2": float("nan"), "std_dbm": 0.3},
+            {"mean_rssi_dbm": -58.0, "variance_dbm2": float("inf"), "std_dbm": 0.3},
+            {"mean_rssi_dbm": -58.0, "variance_dbm2": 0.1, "std_dbm": float("nan")},
+            {"mean_rssi_dbm": -58.0, "variance_dbm2": 0.1, "std_dbm": float("inf")},
+            {"mean_rssi_dbm": True, "variance_dbm2": 0.1, "std_dbm": 0.3},
+            {"mean_rssi_dbm": False, "variance_dbm2": 0.1, "std_dbm": 0.3},
+            {"mean_rssi_dbm": True, "variance_dbm2": -5.0},
+            {"mean_rssi_dbm": -58.0, "variance_dbm2": True, "std_dbm": 0.3},
+            {"mean_rssi_dbm": -58.0, "variance_dbm2": 0.1, "std_dbm": False},
+            {"mean_rssi_dbm": -58.0, "variance_dbm2": -0.5, "std_dbm": 0.3},
+            {"mean_rssi_dbm": -58.0, "variance_dbm2": 0.1, "std_dbm": -0.2},
+            {"mean_rssi_dbm": 0.0, "variance_dbm2": 0.1, "std_dbm": 0.3},
+            {"mean_rssi_dbm": -150.0, "variance_dbm2": 0.1, "std_dbm": 0.3},
+        ]
+        for idx, bad_entry in enumerate(malformed_entries):
+            with self.subTest(case=idx, bad_entry=bad_entry):
+                prof = build_room_profile(
+                    "kitchen",
+                    frames,
+                    {b_valid: bad_entry, b_bad: bad_entry},
+                )
+                self.assertFalse(prof["calibrated"])
+                self.assertEqual(prof["bssid_profiles"], {})
+                self.assertEqual(prof["sample_count"], 0)
+
+        # 3. Mixed valid and malformed BSSIDs: malformed skipped, valid preserved accurately
+        mixed_frames = [
+            {"bssids": {b_valid: -65.0 + (i % 2) * 1.0, b_bad: -62.0}}
+            for i in range(6)
+        ] + [{"bssids": {b_bad: -62.0}} for _ in range(4)]  # b_bad has 10 samples > b_valid's 6
+        valid_q_entry = {"mean_rssi_dbm": -58.0, "variance_dbm2": 0.25, "std_dbm": 0.5}
+        mixed_prof = build_room_profile(
+            "kitchen",
+            mixed_frames,
+            {b_valid: valid_q_entry, b_bad: {"mean_rssi_dbm": True, "variance_dbm2": -5.0}},
+        )
+        clean_prof = build_room_profile("kitchen", mixed_frames, {b_valid: valid_q_entry})
+        self.assertTrue(mixed_prof["calibrated"])
+        self.assertEqual(list(mixed_prof["bssid_profiles"].keys()), [b_valid])
+        self.assertEqual(mixed_prof["sample_count"], 6)
+        self.assertEqual(
+            mixed_prof["bssid_profiles"][b_valid],
+            clean_prof["bssid_profiles"][b_valid],
+        )
+
+        # 4. Valid entry omitting optional variance_dbm2 / std_dbm uses _parse_quiet_baseline_entry defaults
+        minimal_qb = {b_valid: {"mean_rssi_dbm": -58.0}}
+        minimal_prof = build_room_profile("kitchen", frames, minimal_qb)
+        self.assertTrue(minimal_prof["calibrated"])
+        self.assertTrue(is_room_calibrated(minimal_prof, minimal_qb))
+        self.assertAlmostEqual(
+            minimal_prof["bssid_profiles"][b_valid]["delta_rssi_dbm"],
+            -6.5,
+            places=4,
+        )
+
+    def test_run_calibration_room_skips_malformed_quiet_baseline_and_preserves_standby(
+        self,
+    ) -> None:
+        b1 = "11:22:33:44:55:01"
+        b2 = "11:22:33:44:55:02"
+        b3 = "11:22:33:44:55:03"
+        room_frames = [
+            {"bssids": {b1: -66.0 + (i % 2) * 1.0, b2: -63.0, b3: -64.0}}
+            for i in range(6)
+        ]
+
+        # 1. All overlapping quiet_baseline entries malformed -> STANDBY without calling store.save
+        all_bad_cases: List[Tuple[str, Dict[str, Any]]] = [
+            ("non_mapping_string", {b1: "corrupt", b2: None}),
+            ("nan_string_and_bool", {b1: {"mean_rssi_dbm": "NaN", "variance_dbm2": 0.1}, b2: {"mean_rssi_dbm": True, "variance_dbm2": -5.0}}),
+            ("negative_var_and_std", {b1: {"mean_rssi_dbm": -58.0, "variance_dbm2": -1.0}, b2: {"mean_rssi_dbm": -58.0, "variance_dbm2": 0.1, "std_dbm": -0.5}}),
+        ]
+        for label, bad_qb in all_bad_cases:
+            with self.subTest(case=label):
+                case_dir = self.tmpdir / f"cal_bad_{label}"
+                case_dir.mkdir()
+                cal_path = case_dir / "room_calibration.json"
+                fp = FloorplanConfig.default()
+                initial_payload = {
+                    "schema_version": SCHEMA_VERSION,
+                    "created_utc": "2026-12-30T00:00:00Z",
+                    "updated_utc": "2026-12-30T00:00:00Z",
+                    "floorplan": fp.to_dict(),
+                    "quiet_baseline_epoch": "epoch-bad-test",
+                    "quiet_baseline": bad_qb,
+                    "rooms": {},
+                }
+                write_json_atomic(cal_path, initial_payload)
+                before_text = cal_path.read_text(encoding="utf-8")
+
+                with mock.patch.object(
+                    RoomCalibrationStore, "save", side_effect=AssertionError("save must not be called")
+                ):
+                    res = rfmap_calibrate.run_calibration(
+                        mode="room",
+                        room_id="kitchen",
+                        calibration_path=cal_path,
+                        frames=room_frames,
+                    )
+
+                self.assertEqual(res["status"], STATE_STANDBY)
+                self.assertEqual(res["reason"], "INSUFFICIENT_ROOM_SAMPLES")
+                self.assertEqual(res["room_id"], "kitchen")
+                self.assertEqual(res["bssids_matched"], 0)
+                self.assertEqual(cal_path.read_text(encoding="utf-8"), before_text)
+
+        # 2. Mixed valid and malformed quiet_baseline entries -> OK, persists only valid BSSID
+        mixed_dir = self.tmpdir / "cal_mixed_qb"
+        mixed_dir.mkdir()
+        mixed_cal_path = mixed_dir / "room_calibration.json"
+        fp = FloorplanConfig.default()
+        mixed_qb = {
+            b1: {"mean_rssi_dbm": -58.0, "variance_dbm2": 0.2, "std_dbm": math.sqrt(0.2)},
+            b2: "corrupt",
+            b3: {"mean_rssi_dbm": True, "variance_dbm2": -5.0},
+        }
+        write_json_atomic(
+            mixed_cal_path,
+            {
+                "schema_version": SCHEMA_VERSION,
+                "created_utc": "2026-12-30T00:00:00Z",
+                "updated_utc": "2026-12-30T00:00:00Z",
+                "floorplan": fp.to_dict(),
+                "quiet_baseline_epoch": "epoch-mixed-test",
+                "quiet_baseline": mixed_qb,
+                "rooms": {},
+            },
+        )
+        res_mixed = rfmap_calibrate.run_calibration(
+            mode="room",
+            room_id="kitchen",
+            calibration_path=mixed_cal_path,
+            frames=room_frames,
+        )
+        self.assertEqual(res_mixed["status"], "OK")
+        self.assertEqual(res_mixed["room_id"], "kitchen")
+        self.assertEqual(res_mixed["bssids_matched"], 1)
+        self.assertEqual(res_mixed["sample_count"], 6)
+
+        def _reject_json_constant(token: str) -> Any:
+            raise ValueError(f"Non-standard JSON constant: {token}")
+
+        saved_data = json.loads(
+            mixed_cal_path.read_text(encoding="utf-8"),
+            parse_constant=_reject_json_constant,
+        )
+        kitchen_prof = saved_data["rooms"]["kitchen"]
+        self.assertTrue(kitchen_prof["calibrated"])
+        self.assertEqual(list(kitchen_prof["bssid_profiles"].keys()), [b1])
+        self.assertTrue(
+            is_room_calibrated(
+                kitchen_prof,
+                saved_data["quiet_baseline"],
+                quiet_baseline_epoch="epoch-mixed-test",
+                expected_tablet_anchor=fp.tablet_anchor.to_dict(),
+                expected_ceiling_z_m=fp.ceiling_z_m,
+            )
+        )
+
 
 class TestCalibrationLockSerialization(unittest.TestCase):
     def setUp(self) -> None:
@@ -6598,6 +6788,116 @@ class TestCalibrationLockSerialization(unittest.TestCase):
         ):
             self.assertIn(expected_field, res_combined["reason"])
 
+    def test_gate_2_fails_closed_on_corrupt_symlink_non_object_and_empty_artifacts(
+        self,
+    ) -> None:
+        fp, cal, bssids = _build_synthetic_8room_fixture(with_ap_anchors=True)
+        now = 1_750_000_000.0
+        scorer = RoomOccupancyScorer(floorplan=fp, calibration=cal)
+        live_quiet = scorer.score(
+            {b: {"rssi_dbm": -58.0, "variance_dbm2": 0.04} for b in bssids},
+            sample_ts=now - 1.0,
+            now=now,
+        )
+
+        # 1. Truly missing room_calibration.json -> PENDING
+        missing_cal_dir = self.tmpdir / "g2_missing_cal"
+        missing_cal_dir.mkdir()
+        res_missing_cal = rfmap_gates.evaluate_gate_2(missing_cal_dir, now=now)
+        self.assertEqual(res_missing_cal["status"], "PENDING", res_missing_cal)
+        self.assertEqual(res_missing_cal["calibrated_rooms"], 0)
+        self.assertIn("no calibration profile found", res_missing_cal["reason"])
+
+        # 2. Valid calibration + truly missing occupancy_state.json -> PENDING
+        missing_state_dir = self.tmpdir / "g2_missing_state"
+        missing_state_dir.mkdir()
+        write_json_atomic(missing_state_dir / "room_calibration.json", cal)
+        res_missing_state = rfmap_gates.evaluate_gate_2(missing_state_dir, now=now)
+        self.assertEqual(res_missing_state["status"], "PENDING", res_missing_state)
+        self.assertEqual(res_missing_state["calibrated_rooms"], 8)
+        self.assertIn("no live state", res_missing_state["reason"])
+
+        # 3. Corrupt JSON, symlink, non-object JSON, and empty {} in room_calibration.json -> FAIL
+        cal_target = self.tmpdir / "g2_real_cal_target.json"
+        write_json_atomic(cal_target, cal)
+
+        for case_name, setup_fn, expected_substr in (
+            (
+                "cal_corrupt_json",
+                lambda p: p.write_text("{not valid json", encoding="utf-8"),
+                "invalid JSON",
+            ),
+            (
+                "cal_symlink",
+                lambda p: p.symlink_to(cal_target),
+                "symlink",
+            ),
+            (
+                "cal_non_object",
+                lambda p: p.write_text("[1, 2, 3]", encoding="utf-8"),
+                "expected JSON object",
+            ),
+            (
+                "cal_empty_object",
+                lambda p: p.write_text("{}", encoding="utf-8"),
+                "schema_version",
+            ),
+        ):
+            d = self.tmpdir / f"g2_{case_name}"
+            d.mkdir()
+            setup_fn(d / "room_calibration.json")
+            write_json_atomic(d / "occupancy_state.json", live_quiet)
+            res = rfmap_gates.evaluate_gate_2(d, now=now)
+            self.assertEqual(res["status"], "FAIL", (case_name, res))
+            self.assertEqual(res["calibrated_rooms"], 0, (case_name, res))
+            self.assertIn(expected_substr, res["reason"], (case_name, res))
+
+        # 4. Corrupt JSON, symlink, non-object JSON, and empty {} in occupancy_state.json -> FAIL
+        state_target = self.tmpdir / "g2_real_state_target.json"
+        write_json_atomic(state_target, live_quiet)
+
+        for case_name, setup_fn, expected_substr in (
+            (
+                "state_corrupt_json",
+                lambda p: p.write_text("{corrupt", encoding="utf-8"),
+                "invalid JSON",
+            ),
+            (
+                "state_symlink",
+                lambda p: p.symlink_to(state_target),
+                "symlink",
+            ),
+            (
+                "state_non_object",
+                lambda p: p.write_text("[]", encoding="utf-8"),
+                "expected JSON object",
+            ),
+            (
+                "state_empty_object",
+                lambda p: p.write_text("{}", encoding="utf-8"),
+                "sample_ts",
+            ),
+        ):
+            d = self.tmpdir / f"g2_{case_name}"
+            d.mkdir()
+            write_json_atomic(d / "room_calibration.json", cal)
+            setup_fn(d / "occupancy_state.json")
+            res = rfmap_gates.evaluate_gate_2(d, now=now)
+            self.assertEqual(res["status"], "FAIL", (case_name, res))
+            self.assertEqual(res["calibrated_rooms"], 8, (case_name, res))
+            self.assertIn(expected_substr, res["reason"], (case_name, res))
+
+        # 5. Calibration schema failures + corrupt/symlinked occupancy_state.json -> FAIL surfacing both
+        combined_dir = self.tmpdir / "g2_cal_schema_and_corrupt_state"
+        combined_dir.mkdir()
+        (combined_dir / "room_calibration.json").write_text("{}", encoding="utf-8")
+        (combined_dir / "occupancy_state.json").write_text("{bad", encoding="utf-8")
+        res_both = rfmap_gates.evaluate_gate_2(combined_dir, now=now)
+        self.assertEqual(res_both["status"], "FAIL", res_both)
+        self.assertEqual(res_both["calibrated_rooms"], 0, res_both)
+        self.assertIn("schema_version", res_both["reason"])
+        self.assertIn("invalid JSON", res_both["reason"])
+
 
 class TestRfmapNumericAndCliBoundaryValidation(unittest.TestCase):
     """Regression tests for NaN/Inf/bool/out-of-domain rejection across rfmap boundaries."""
@@ -7026,6 +7326,97 @@ class TestRfmapNumericAndCliBoundaryValidation(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         rfmap_soak.run_soak(**kwargs)
         self.assertFalse(out_dir.exists())
+
+    def test_room_calibration_store_and_frame_loader_reject_corrupt_utf8_and_nonfinite(
+        self,
+    ) -> None:
+        case_dir = self.tmpdir / "strict_rfmap_io"
+        case_dir.mkdir()
+
+        # 1. RoomCalibrationStore.load rejects invalid UTF-8 bytes (no mutated room keys)
+        utf8_cal_path = case_dir / "utf8_corrupt_calibration.json"
+        utf8_cal_path.write_bytes(
+            b'{"schema_version": 1, "rooms": {"kit\xff\xfechen": {"calibrated": true}}}\n'
+        )
+        utf8_store = RoomCalibrationStore(utf8_cal_path)
+        self.assertIsNone(utf8_store.load())
+        reinit_cal = utf8_store.load_or_init()
+        self.assertEqual(reinit_cal["rooms"], {})
+        utf8_store.save(reinit_cal)
+        self.assertIsNotNone(utf8_store.load())
+
+        # 2. RoomCalibrationStore.load rejects NaN/Infinity/-Infinity so save() never crashes
+        for label, literal in (
+            ("nan", "NaN"),
+            ("pos_inf", "Infinity"),
+            ("neg_inf", "-Infinity"),
+        ):
+            with self.subTest(calibration_constant=label):
+                cal_path = case_dir / f"const_{label}_calibration.json"
+                cal_path.write_text(
+                    (
+                        '{"schema_version": 1, "quiet_baseline": '
+                        f'{{"aa:bb:cc:dd:ee:01": {{"mean_dbm": {literal}}}}}, "rooms": {{}}}}\n'
+                    ),
+                    encoding="utf-8",
+                )
+                store = RoomCalibrationStore(cal_path)
+                self.assertIsNone(store.load())
+                fresh = store.load_or_init()
+                store.save(fresh)
+                reloaded = store.load()
+                self.assertIsNotNone(reloaded)
+
+        # 3. load_frames_from_file rejects invalid UTF-8 and non-finite constants in JSON files
+        bad_utf8_frames = case_dir / "bad_utf8_frames.json"
+        bad_utf8_frames.write_bytes(
+            b'{"frames": [{"bssids": {"aa:bb:cc:\xff:ee:01": -55.0}}]}\n'
+        )
+        self.assertEqual(rfmap_calibrate.load_frames_from_file(bad_utf8_frames), [])
+
+        for label, literal in (
+            ("nan", "NaN"),
+            ("pos_inf", "Infinity"),
+            ("neg_inf", "-Infinity"),
+        ):
+            with self.subTest(frames_json_constant=label):
+                bad_list_json = case_dir / f"bad_list_{label}.json"
+                bad_list_json.write_text(
+                    f'[{{"bssids": {{"aa:bb:cc:dd:ee:01": {literal}}}}}]\n',
+                    encoding="utf-8",
+                )
+                self.assertEqual(
+                    rfmap_calibrate.load_frames_from_file(bad_list_json),
+                    [],
+                )
+
+                bad_obj_json = case_dir / f"bad_obj_{label}.json"
+                bad_obj_json.write_text(
+                    f'{{"frames": [{{"bssids": {{"aa:bb:cc:dd:ee:01": {literal}}}}}]}}\n',
+                    encoding="utf-8",
+                )
+                self.assertEqual(
+                    rfmap_calibrate.load_frames_from_file(bad_obj_json),
+                    [],
+                )
+
+        # 4. load_frames_from_file on .jsonl skips corrupt UTF-8 / NaN lines and preserves valid siblings
+        mixed_jsonl = case_dir / "mixed_frames.jsonl"
+        mixed_jsonl.write_bytes(
+            b'{"bssids": {"aa:bb:cc:dd:ee:01": -55.0}}\n'
+            b'{"bssids": {"aa:bb:cc:\xff:ee:01": -60.0}}\n'
+            b'{"bssids": {"aa:bb:cc:dd:ee:01": NaN}}\n'
+            b'{"bssids": {"aa:bb:cc:dd:ee:01": Infinity}}\n'
+            b'{"bssids": {"aa:bb:cc:dd:ee:01": -Infinity}}\n'
+            b'{"bssids": {"aa:bb:cc:dd:ee:01": -58.5}}\n'
+        )
+        self.assertEqual(
+            rfmap_calibrate.load_frames_from_file(mixed_jsonl),
+            [
+                {"bssids": {"aa:bb:cc:dd:ee:01": -55.0}},
+                {"bssids": {"aa:bb:cc:dd:ee:01": -58.5}},
+            ],
+        )
 
 
 if __name__ == "__main__":

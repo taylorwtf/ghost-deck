@@ -30,6 +30,7 @@ import errno
 import fcntl
 import json
 import math
+import numbers
 import os
 import select
 import signal
@@ -56,12 +57,15 @@ try:
         REASON_UNSAFE_SYMLINK,
         REASON_USB_ADB_UNVERIFIED,
         REASON_WIFI_TRANSPORT_REFUSED,
+        argparse_interface_name,
         bring_interface_up,
         check_transport_safety,
         default_command_runner,
         default_con_mode_lockfile,
         read_con_mode,
         read_text_no_symlink,
+        sysfs_iface_type_path,
+        validate_interface_name,
         write_con_mode,
     )
     from deck.lab.runtime import (
@@ -92,12 +96,15 @@ except ImportError:  # pragma: no cover - direct script execution inside chroot
         REASON_UNSAFE_SYMLINK,
         REASON_USB_ADB_UNVERIFIED,
         REASON_WIFI_TRANSPORT_REFUSED,
+        argparse_interface_name,
         bring_interface_up,
         check_transport_safety,
         default_command_runner,
         default_con_mode_lockfile,
         read_con_mode,
         read_text_no_symlink,
+        sysfs_iface_type_path,
+        validate_interface_name,
         write_con_mode,
     )
     from runtime import (  # type: ignore
@@ -573,6 +580,19 @@ def parse_dot11_header(payload: bytes) -> Optional[Dot11Header]:
     )
 
 
+def _coerce_finite_ts(ts: Any) -> Optional[float]:
+    """Return ``float(ts)`` if ``ts`` is a finite real number (excluding ``bool``)."""
+    if isinstance(ts, bool) or not isinstance(ts, numbers.Real):
+        return None
+    try:
+        ts_f = float(ts)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(ts_f):
+        return None
+    return ts_f
+
+
 def parse_radiotap_frame(
     packet: bytes,
     *,
@@ -594,8 +614,16 @@ def parse_radiotap_frame(
     if rt.signal_dbm is not None and rt.noise_dbm is not None:
         snr_db = rt.signal_dbm - rt.noise_dbm
 
+    if ts is None:
+        frame_ts = time.time()
+    else:
+        coerced_ts = _coerce_finite_ts(ts)
+        if coerced_ts is None:
+            return None
+        frame_ts = coerced_ts
+
     return RadiotapFrame(
-        ts=time.time() if ts is None else float(ts),
+        ts=frame_ts,
         tsft_us=rt.tsft_us,
         freq_mhz=rt.freq_mhz,
         channel_flags=rt.channel_flags,
@@ -624,7 +652,7 @@ class RssiBinAggregator:
         if bin_ms <= 0:
             raise ValueError("bin_ms must be > 0")
         self.bin_ms = int(bin_ms)
-        self._bin_s = self.bin_ms / 1000.0
+        self._bin_us = self.bin_ms * 1000
         self._current_bin_idx: Optional[int] = None
         self._frame_count = 0
         self._unattributed_frames = 0
@@ -644,8 +672,14 @@ class RssiBinAggregator:
         """Add one frame; returns a completed bin dict when the window rolls over."""
         if frame.flags is not None and (frame.flags & RADIOTAP_FLAG_BADFCS):
             return None
+        frame_ts = _coerce_finite_ts(frame.ts)
+        if frame_ts is None:
+            return None
+        ts_us_f = frame_ts * 1_000_000
+        if not math.isfinite(ts_us_f):
+            return None
 
-        bin_idx = int(frame.ts // self._bin_s)
+        bin_idx = round(ts_us_f) // self._bin_us
         emitted: Optional[Dict[str, Any]] = None
         if self._current_bin_idx is not None and bin_idx != self._current_bin_idx:
             emitted = self.flush()
@@ -682,8 +716,10 @@ class RssiBinAggregator:
             self._current_bin_idx = None
             return None
 
-        bin_start = round(self._current_bin_idx * self._bin_s, 6)
-        bin_end = round(bin_start + self._bin_s, 6)
+        bin_start_ms = self._current_bin_idx * self.bin_ms
+        bin_end_ms = (self._current_bin_idx + 1) * self.bin_ms
+        bin_start_ts = bin_start_ms / 1000.0
+        bin_end_ts = bin_end_ms / 1000.0
         bssids_out: Dict[str, Dict[str, Any]] = {}
         for bssid, bucket in sorted(self._per_bssid.items()):
             rssi_vals = bucket["rssi_vals"]
@@ -706,8 +742,8 @@ class RssiBinAggregator:
 
         record = {
             "kind": "rssi_bin",
-            "bin_start_ts": bin_start,
-            "bin_end_ts": bin_end,
+            "bin_start_ts": bin_start_ts,
+            "bin_end_ts": bin_end_ts,
             "bin_ms": self.bin_ms,
             "frame_count": self._frame_count,
             "unattributed_frames": self._unattributed_frames,
@@ -842,7 +878,7 @@ class ConModeController:
     ) -> None:
         self.con_mode_path = os.fspath(con_mode_path)
         self.state_path = os.fspath(state_path)
-        self.iface = iface
+        self.iface = validate_interface_name(iface, name="iface")
         self.command_runner = command_runner
         self.env = env
         self.usb_state_path = os.fspath(usb_state_path)
@@ -871,7 +907,10 @@ class ConModeController:
             return False, None, err
         if not os.access(self.con_mode_path, os.W_OK):
             return False, val, "permission_denied"
-        type_path = os.path.join(self.sys_net_dir, self.iface, "type")
+        try:
+            type_path = sysfs_iface_type_path(self.sys_net_dir, self.iface)
+        except ValueError:
+            return False, val, f"invalid_interface:{self.iface!r}"
         _, type_err = read_text_no_symlink(type_path)
         if type_err is not None and _translate_sysfs_error(type_err) == "unsafe_symlink":
             return False, val, "unsafe_symlink"
@@ -898,7 +937,10 @@ class ConModeController:
         ``/sys/class/net/<iface>``), returns ``(True, None)`` once the deadline
         elapses so the caller still attempts ``bring_interface_up()``.
         """
-        type_path = os.path.join(self.sys_net_dir, self.iface, "type")
+        try:
+            type_path = sysfs_iface_type_path(self.sys_net_dir, self.iface)
+        except ValueError:
+            return False, f"invalid_interface:{self.iface!r}"
         last_state = "unobserved"
         saw_iface_type = False
 
@@ -1222,7 +1264,7 @@ class RawPacketSource:
         settle_poll_s: float = DEFAULT_MONITOR_SETTLE_POLL_S,
         sys_net_dir: Union[str, os.PathLike[str]] = DEFAULT_SYS_NET_DIR,
     ) -> None:
-        self.iface = iface
+        self.iface = validate_interface_name(iface, name="iface")
         self.bufsize = int(bufsize)
         self.settle_timeout_s = float(settle_timeout_s)
         self.settle_poll_s = float(settle_poll_s)
@@ -1231,7 +1273,10 @@ class RawPacketSource:
 
     def _wait_for_radiotap_iface(self) -> None:
         """Poll ``/sys/class/net/<iface>/type`` until it reports radiotap (803)."""
-        type_path = os.path.join(self.sys_net_dir, self.iface, "type")
+        try:
+            type_path = sysfs_iface_type_path(self.sys_net_dir, self.iface)
+        except ValueError as exc:
+            raise OSError(errno.EINVAL, str(exc)) from exc
         deadline = time.monotonic() + max(0.0, self.settle_timeout_s)
         poll_s = max(0.001, self.settle_poll_s)
         last_state: str = "unobserved"
@@ -1282,9 +1327,11 @@ class RawPacketSource:
 
     def _ensure_iface_up(self, sock: socket.socket) -> None:
         """Ensure ``IFF_UP`` is set on ``self.iface`` via ``SIOCGIFFLAGS``/``SIOCSIFFLAGS``."""
-        iface_bytes = self.iface.encode("utf-8")
-        if not iface_bytes or len(iface_bytes) >= 16:
-            raise OSError(errno.EINVAL, f"Invalid interface name: {self.iface!r}")
+        try:
+            validated_iface = validate_interface_name(self.iface, name="iface")
+        except ValueError as exc:
+            raise OSError(errno.EINVAL, f"Invalid interface name: {self.iface!r}") from exc
+        iface_bytes = validated_iface.encode("utf-8")
         ifreq = struct.pack("16sH22x", iface_bytes, 0)
         res = fcntl.ioctl(sock.fileno(), SIOCGIFFLAGS, ifreq)
         (flags,) = struct.unpack_from("H", res, 16)
@@ -1380,6 +1427,7 @@ def run_capture(
     sta_settle_poll_s: float = DEFAULT_STA_SETTLE_POLL_S,
 ) -> Dict[str, Any]:
     """Run a bounded radiotap capture (or watchdog restore) with full safety guards."""
+    iface = validate_interface_name(iface, name="iface")
     if mode not in ("binned", "frames"):
         raise ValueError(f"Unsupported capture mode: {mode!r}")
     if not watchdog_only:
@@ -1747,6 +1795,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--iface",
+        type=argparse_interface_name,
         default=DEFAULT_IFACE,
         help="wireless interface name for raw radiotap capture (default: wlan0)",
     )

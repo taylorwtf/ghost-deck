@@ -223,13 +223,17 @@ class TestSpectrumProjectionStaticAndNode(unittest.TestCase):
         self.assertEqual(boot_emit[0]["lbl"], "CH14-AP")
         self.assertEqual(boot_emit[0]["bin"], 68)
 
-        # 5) occStrip() in Time Machine replay skips unmapped Wi-Fi and aligns 2485 MHz cutoff
+        # 5) occStrip() in Time Machine replay skips unmapped Wi-Fi and invalid RSSI,
+        #    aligns 2485/4900 MHz cutoffs, applies .obv styling, and toggles REPLAY / ALL-TIME
         occ_script = (
-            self.occ_strip_src
+            self.hud_plottable_src
+            + "\n"
+            + self.occ_strip_src
             + "\n"
             + """
             var TM = { on: true };
-            var OCC = { "2.4G": 99, "SUB5": 99, "5G": 99 };
+            var OCC = { "2.4G": 99, "SUB5": 88, "5G": 77 };
+            var PRES = 24;
             var _hudOccSlots = null;
             var _renderCons = [];
             function makeNode(tag) {
@@ -250,6 +254,12 @@ class TestSpectrumProjectionStaticAndNode(unittest.TestCase):
                 { type: "WIFI BSS", mhz: 0, sig: -55 },
                 { type: "WIFI BSS", mhz: -2412, sig: -55 },
                 { type: "WIFI BSS", sig: -55 },
+                { type: "WIFI BSS", mhz: 2412, sig: 0 },
+                { type: "WIFI BSS", mhz: 2437, sig: NaN },
+                { type: "WIFI BSS", mhz: 2462, sig: null },
+                { type: "WIFI BSS", mhz: 3600, sig: -200 },
+                { type: "WIFI BSS", mhz: 5180, sig: -250 },
+                { type: "WIFI BSS", mhz: 5220 },
                 { type: "WIFI BSS", mhz: 2484, sig: -55 },
                 { type: "WIFI BSS", mhz: 2485, sig: -55 },
                 { type: "WIFI BSS", mhz: 2486, sig: -55 },
@@ -257,15 +267,144 @@ class TestSpectrumProjectionStaticAndNode(unittest.TestCase):
                 { type: "WIFI BSS", mhz: 5180, sig: -55 },
                 { type: "LTE CELL", mhz: 1960, sig: -70 }
             ]);
-            console.log(JSON.stringify({
+            var replayModeOb = _hudOccSlots.modeOb;
+            var replayModeTxt = _hudOccSlots.modeNode.nodeValue;
+            var obvClasses = [
+                _hudOccSlots.bars[0].ob.children[2].className,
+                _hudOccSlots.bars[1].ob.children[2].className,
+                _hudOccSlots.bars[2].ob.children[2].className
+            ];
+            var replayVals = {
                 b24: _hudOccSlots.bars[0].val,
                 bSub5: _hudOccSlots.bars[1].val,
-                b5: _hudOccSlots.bars[2].val
+                b5: _hudOccSlots.bars[2].val,
+                pres: _hudOccSlots.presVal
+            };
+            TM.on = false;
+            occStrip([]);
+            var liveModeSameNode = (_hudOccSlots.modeOb === replayModeOb);
+            var liveModeTxt = _hudOccSlots.modeNode.nodeValue;
+            var liveVals = {
+                b24: _hudOccSlots.bars[0].val,
+                bSub5: _hudOccSlots.bars[1].val,
+                b5: _hudOccSlots.bars[2].val,
+                pres: _hudOccSlots.presVal
+            };
+            console.log(JSON.stringify({
+                replayVals: replayVals,
+                liveVals: liveVals,
+                obvClasses: obvClasses,
+                replayModeTxt: replayModeTxt,
+                liveModeTxt: liveModeTxt,
+                liveModeSameNode: liveModeSameNode,
+                modeObClass: replayModeOb.className,
+                modeKClass: replayModeOb.children[0].className
             }));
             """
         )
         occ_res = self._run_node(occ_script)
-        self.assertEqual(occ_res, {"b24": "2", "bSub5": "2", "b5": "1"})
+        self.assertEqual(occ_res["replayVals"], {"b24": "2", "bSub5": "2", "b5": "1", "pres": "-"})
+        self.assertEqual(occ_res["liveVals"], {"b24": "99", "bSub5": "88", "b5": "77", "pres": "24"})
+        self.assertEqual(occ_res["obvClasses"], ["obv", "obv", "obv"])
+        self.assertEqual(occ_res["replayModeTxt"], "REPLAY")
+        self.assertEqual(occ_res["liveModeTxt"], "ALL-TIME")
+        self.assertTrue(occ_res["liveModeSameNode"])
+        self.assertEqual(occ_res["modeObClass"], "ob")
+        self.assertEqual(occ_res["modeKClass"], "k")
+
+    def test_wifi_band_cutoffs_2485_and_4900_parity_and_occ_fallback(self):
+        script = (
+            self.occ_strip_src
+            + "\n"
+            + """
+            var bandChecks = {
+                c24: SPEC_PROJ.WIFI_24_MAX_MHZ,
+                c5: SPEC_PROJ.WIFI_5G_MIN_MHZ,
+                occ2484: SPEC_PROJ.wifiOccBand(2484),
+                occ2485: SPEC_PROJ.wifiOccBand(2485),
+                occ2486: SPEC_PROJ.wifiOccBand(2486),
+                occ3000: SPEC_PROJ.wifiOccBand(3000),
+                occ4900: SPEC_PROJ.wifiOccBand(4900),
+                occ4901: SPEC_PROJ.wifiOccBand(4901),
+                occ5180: SPEC_PROJ.wifiOccBand(5180),
+                wf2485: SPEC_PROJ.bandFor(2485, "wifi").id,
+                wf2486: SPEC_PROJ.bandFor(2486, "wifi").id,
+                wf3000: SPEC_PROJ.bandFor(3000, "wifi").id,
+                wf4900: SPEC_PROJ.bandFor(4900, "wifi").id,
+                wf4901: SPEC_PROJ.bandFor(4901, "wifi").id,
+                wf5180: SPEC_PROJ.bandFor(5180, "wifi").id,
+                fb1960: SPEC_PROJ.bandFor(1960).id,
+                fb2485: SPEC_PROJ.bandFor(2485).id,
+                fb2486: SPEC_PROJ.bandFor(2486).id,
+                fb3000: SPEC_PROJ.bandFor(3000).id,
+                fb4900: SPEC_PROJ.bandFor(4900).id,
+                fb4901: SPEC_PROJ.bandFor(4901).id,
+                fb5180: SPEC_PROJ.bandFor(5180).id
+            };
+            // Verify standalone occStrip fallback without hudIsPlottableContact / isValidSig
+            var TM = { on: true };
+            var OCC = { "2.4G": 5, "SUB5": 5, "5G": 5 };
+            var PRES = 10;
+            var _hudOccSlots = null;
+            var _renderCons = [];
+            function makeNode(tag) {
+                var n = { tagName: tag, className: "", style: {}, children: [], parentNode: null, nodeValue: "" };
+                n.appendChild = function(ch) { ch.parentNode = n; n.children.push(ch); return ch; };
+                n.removeChild = function(ch) { var idx = n.children.indexOf(ch); if (idx >= 0) { n.children.splice(idx, 1); ch.parentNode = null; } return ch; };
+                Object.defineProperty(n, "firstChild", { get: function() { return n.children[0] || null; } });
+                return n;
+            }
+            var occEl = makeNode("div");
+            function $(id) { return id === "occ" ? occEl : null; }
+            var document = {
+                createElement: function(t) { return makeNode(t); },
+                createTextNode: function(s) { var t = makeNode("#text"); t.nodeValue = String(s); return t; }
+            };
+            occStrip([
+                { type: "WIFI BSS", mhz: 2437, sig: 0 },
+                { type: "WIFI BSS", mhz: 2437, sig: -200 },
+                { type: "WIFI BSS", mhz: 2437, sig: NaN },
+                { type: "WIFI BSS", mhz: 2437, sig: null },
+                { type: "WIFI BSS", mhz: 2485, sig: -199 },
+                { type: "WIFI BSS", mhz: 4900, sig: -72 },
+                { type: "WIFI BSS", mhz: 4901, sig: -65 }
+            ]);
+            console.log(JSON.stringify({
+                bandChecks: bandChecks,
+                fallbackOcc: {
+                    mode: _hudOccSlots.modeVal,
+                    b24: _hudOccSlots.bars[0].val,
+                    bSub5: _hudOccSlots.bars[1].val,
+                    b5: _hudOccSlots.bars[2].val
+                }
+            }));
+            """
+        )
+        res = self._run_node(script)
+        bc = res["bandChecks"]
+        self.assertEqual(bc["c24"], 2485)
+        self.assertEqual(bc["c5"], 4900)
+        self.assertEqual(bc["occ2484"], "2.4G")
+        self.assertEqual(bc["occ2485"], "2.4G")
+        self.assertEqual(bc["occ2486"], "SUB5")
+        self.assertEqual(bc["occ3000"], "SUB5")
+        self.assertEqual(bc["occ4900"], "SUB5")
+        self.assertEqual(bc["occ4901"], "5G")
+        self.assertEqual(bc["occ5180"], "5G")
+        self.assertEqual(bc["wf2485"], "B")
+        self.assertEqual(bc["wf2486"], "B")
+        self.assertEqual(bc["wf3000"], "B")
+        self.assertEqual(bc["wf4900"], "B")
+        self.assertEqual(bc["wf4901"], "C")
+        self.assertEqual(bc["wf5180"], "C")
+        self.assertEqual(bc["fb1960"], "A")
+        self.assertEqual(bc["fb2485"], "B")
+        self.assertEqual(bc["fb2486"], "B")
+        self.assertEqual(bc["fb3000"], "B")
+        self.assertEqual(bc["fb4900"], "B")
+        self.assertEqual(bc["fb4901"], "C")
+        self.assertEqual(bc["fb5180"], "C")
+        self.assertEqual(res["fallbackOcc"], {"mode": "REPLAY", "b24": "1", "bSub5": "1", "b5": "1"})
 
     def test_band_table_metadata_and_axis_labels(self):
         res = self._run_node("console.log(JSON.stringify({bins: SPEC_PROJ.BINS, bands: SPEC_PROJ.BANDS}));")

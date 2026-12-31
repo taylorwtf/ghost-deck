@@ -61,6 +61,7 @@ class TestTerrainAndBootPerfStatic(unittest.TestCase):
         self.assertIn('typeof Path2D==="function"', hud_body)
         self.assertIn("HUD_RX[", hud_body)
         self.assertIn("HUD_BG", hud_body)
+        self.assertIn("HUD_GRID_OVL", hud_body)
         self.assertIn("HUD_TERRAIN_FILLS", hud_body)
         self.assertIn("HUD_TERRAIN_STROKES", hud_body)
         self.assertNotIn("var HUD_TERRAIN=", self.html)
@@ -413,10 +414,12 @@ class TestTerrainAndBootPerfBrowser(unittest.TestCase):
                     function resetCounts() {
                         counts = {
                             bgStrokes: 0,
+                            gridOvlStrokes: 0,
                             scopeStaticStrokes: 0,
                             scopeStaticTexts: 0,
                             scopeTerrainFills: 0,
                             bgBlits: 0,
+                            gridOvlBlits: 0,
                             otherScopeBlits: 0,
                             path2dAllocs: 0
                         };
@@ -429,11 +432,13 @@ class TestTerrainAndBootPerfBrowser(unittest.TestCase):
                         window.hudScopeLoop();
 
                         var initBgRef = window.HUD_BG;
+                        var initGridOvlRef = window.HUD_GRID_OVL;
                         var hasTerrCanvas = typeof window.HUD_TERRAIN !== "undefined";
 
                         CanvasRenderingContext2D.prototype.stroke = function() {
                             if (counts) {
                                 if (this.canvas === window.HUD_BG) counts.bgStrokes++;
+                                if (this.canvas === window.HUD_GRID_OVL) counts.gridOvlStrokes++;
                                 if (this.canvas && this.canvas.id === "hudScopeC") {
                                     var ss = String(this.strokeStyle).replace(/\\s+/g, "");
                                     if (STATIC_STROKES[ss]) counts.scopeStaticStrokes++;
@@ -451,6 +456,8 @@ class TestTerrainAndBootPerfBrowser(unittest.TestCase):
                             if (counts && this.canvas && this.canvas.id === "hudScopeC") {
                                 if (img === window.HUD_BG) {
                                     counts.bgBlits++;
+                                } else if (img === window.HUD_GRID_OVL) {
+                                    counts.gridOvlBlits++;
                                 } else if (img !== window.HUD_WF) {
                                     counts.otherScopeBlits++;
                                 }
@@ -498,12 +505,18 @@ class TestTerrainAndBootPerfBrowser(unittest.TestCase):
                         var resizeFrame = runMeasuredFrame();
                         var resizedMeta = {
                             sameBgElem: window.HUD_BG === initBgRef,
+                            sameGridOvlElem: window.HUD_GRID_OVL === initGridOvlRef,
                             hasTerrCanvas: hasTerrCanvas,
                             bgW: window.HUD_BG.width,
                             bgH: window.HUD_BG.height,
                             bgLogW: window.HUD_BG._logW,
                             bgLogH: window.HUD_BG._logH,
                             bgDpr: window.HUD_BG._dpr,
+                            gridOvlW: window.HUD_GRID_OVL.width,
+                            gridOvlH: window.HUD_GRID_OVL.height,
+                            gridOvlLogW: window.HUD_GRID_OVL._logW,
+                            gridOvlLogH: window.HUD_GRID_OVL._logH,
+                            gridOvlDpr: window.HUD_GRID_OVL._dpr,
                             fillsLen: window.HUD_TERRAIN_FILLS ? window.HUD_TERRAIN_FILLS.length : 0,
                             strokesLen: window.HUD_TERRAIN_STROKES ? window.HUD_TERRAIN_STROKES.length : 0
                         };
@@ -536,16 +549,20 @@ class TestTerrainAndBootPerfBrowser(unittest.TestCase):
 
             cf = res["cachedFrame"]
             self.assertEqual(cf["bgStrokes"], 0, f"Expected 0 HUD_BG strokes on cached frame: {cf}")
+            self.assertEqual(cf["gridOvlStrokes"], 0, f"Expected 0 HUD_GRID_OVL strokes on cached frame: {cf}")
             self.assertEqual(cf["scopeStaticStrokes"], 0, f"Expected 0 static grid strokes on #hudScopeC: {cf}")
             self.assertEqual(cf["scopeStaticTexts"], 0, f"Expected 0 static axis/band fillText calls on #hudScopeC: {cf}")
             self.assertEqual(cf["bgBlits"], 1, f"Expected 1 HUD_BG blit on #hudScopeC: {cf}")
+            self.assertEqual(cf["gridOvlBlits"], 1, f"Expected 1 HUD_GRID_OVL blit on #hudScopeC: {cf}")
             self.assertEqual(cf["otherScopeBlits"], 0, f"Expected 0 offscreen terrain blits on #hudScopeC: {cf}")
             self.assertEqual(cf["path2dAllocs"], 0, f"Expected 0 Path2D rebuilds on cached frame: {cf}")
             self.assertEqual(cf["scopeTerrainFills"], 8, f"Expected 8 direct terrain fills on #hudScopeC: {cf}")
 
             df = res["dirtyFrame"]
             self.assertEqual(df["bgStrokes"], 0, f"Expected 0 HUD_BG strokes on dirty 15 Hz frame: {df}")
+            self.assertEqual(df["gridOvlStrokes"], 0, f"Expected 0 HUD_GRID_OVL strokes on dirty 15 Hz frame: {df}")
             self.assertEqual(df["bgBlits"], 1, f"Expected 1 HUD_BG blit on dirty 15 Hz frame: {df}")
+            self.assertEqual(df["gridOvlBlits"], 1, f"Expected 1 HUD_GRID_OVL blit on dirty 15 Hz frame: {df}")
             self.assertEqual(df["otherScopeBlits"], 0, f"Expected 0 offscreen terrain blits on dirty 15 Hz frame: {df}")
             self.assertEqual(df["path2dAllocs"], 16, f"Expected 16 Path2D allocs on dirty 15 Hz frame: {df}")
             self.assertEqual(df["scopeTerrainFills"], 8)
@@ -555,14 +572,20 @@ class TestTerrainAndBootPerfBrowser(unittest.TestCase):
             self.assertEqual(res["resetFrame"]["scopeTerrainFills"], 8)
 
             self.assertGreater(res["resizeFrame"]["bgStrokes"], 0, "Expected HUD_BG rebuild on resize/DPR switch")
+            self.assertGreater(res["resizeFrame"]["gridOvlStrokes"], 0, "Expected HUD_GRID_OVL rebuild on resize/DPR switch")
+            self.assertEqual(res["resizeFrame"]["gridOvlBlits"], 1, "Expected 1 HUD_GRID_OVL blit on resize frame")
             self.assertEqual(res["resizeFrame"]["path2dAllocs"], 16, "Expected Path2D terrain cache rebuild on resize")
             self.assertEqual(res["resizeFrame"]["scopeTerrainFills"], 8)
             rm = res["resizedMeta"]
             self.assertFalse(rm["hasTerrCanvas"], "HUD_TERRAIN offscreen canvas must not exist")
             self.assertTrue(rm["sameBgElem"], "HUD_BG canvas element must be reused on resize")
+            self.assertTrue(rm["sameGridOvlElem"], "HUD_GRID_OVL canvas element must be reused on resize")
             self.assertEqual(rm["bgLogW"], 360)
             self.assertEqual(rm["bgDpr"], 2)
             self.assertEqual(rm["bgW"], 720)
+            self.assertEqual(rm["gridOvlLogW"], 360)
+            self.assertEqual(rm["gridOvlDpr"], 2)
+            self.assertEqual(rm["gridOvlW"], 720)
             self.assertEqual(rm["fillsLen"], 8)
             self.assertEqual(rm["strokesLen"], 8)
         finally:

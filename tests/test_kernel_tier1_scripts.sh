@@ -535,6 +535,107 @@ OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/build_tier1.sh" \
 RC=$?
 assert_eq "build_tier1 hash-only mock_git merge-base prefix check passes" "0" "$RC"
 
+# Nested output symlink guards: build, logs, defconfig.log, build.log, build_manifest.json, modules.manifest, build/.config
+SENTINEL_FILE="$TMPDIR_ROOT/external_sentinel.txt"
+printf 'UNTOUCHED_SENTINEL\n' > "$SENTINEL_FILE"
+EXTERNAL_DIR="$TMPDIR_ROOT/external_dir"
+mkdir -p "$EXTERNAL_DIR"
+
+# Symlinked $OUT_DIR/build (with trailing slash on --out-dir)
+BOUT_SYM_BUILD="$TMPDIR_ROOT/bout_sym_build"
+mkdir -p "$BOUT_SYM_BUILD"
+ln -s "$EXTERNAL_DIR" "$BOUT_SYM_BUILD/build"
+OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/build_tier1.sh" \
+  --kernel-src "$KSRC" --out-dir "$BOUT_SYM_BUILD/" \
+  --git-bin "$MOCK_BIN/mock_git" --make-bin "$MOCK_BIN/mock_make" \
+  --cross-compile "$MOCK_BIN/mock_aarch64-linux-gnu-" 2>&1)
+RC=$?
+assert_eq "build_tier1 refuses symlinked build dir" "1" "$RC"
+assert_contains "build_tier1 symlinked build dir error" "$OUT" "refusing symlink"
+assert_eq "build_tier1 symlinked build dir leaves external dir empty" "" "$(ls -A "$EXTERNAL_DIR")"
+
+# Symlinked $OUT_DIR/logs
+BOUT_SYM_LOGS="$TMPDIR_ROOT/bout_sym_logs"
+mkdir -p "$BOUT_SYM_LOGS"
+ln -s "$EXTERNAL_DIR" "$BOUT_SYM_LOGS/logs"
+OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/build_tier1.sh" \
+  --kernel-src "$KSRC" --out-dir "$BOUT_SYM_LOGS" \
+  --git-bin "$MOCK_BIN/mock_git" --make-bin "$MOCK_BIN/mock_make" \
+  --cross-compile "$MOCK_BIN/mock_aarch64-linux-gnu-" 2>&1)
+RC=$?
+assert_eq "build_tier1 refuses symlinked logs dir" "1" "$RC"
+assert_contains "build_tier1 symlinked logs dir error" "$OUT" "refusing symlink"
+assert_eq "build_tier1 symlinked logs dir leaves external dir empty" "" "$(ls -A "$EXTERNAL_DIR")"
+
+# Symlinked nested output files must be refused and leave external sentinel untouched
+for _rel_path in \
+  "logs/defconfig.log" \
+  "logs/build.log" \
+  "build_manifest.json" \
+  "modules.manifest" \
+  "build/.config"; do
+  _case_tag=$(printf '%s' "$_rel_path" | tr '/.' '__')
+  _case_out="$TMPDIR_ROOT/bout_sym_${_case_tag}"
+  mkdir -p "$_case_out/build" "$_case_out/logs"
+  ln -s "$SENTINEL_FILE" "$_case_out/$_rel_path"
+  OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/build_tier1.sh" \
+    --kernel-src "$KSRC" --out-dir "$_case_out" \
+    --git-bin "$MOCK_BIN/mock_git" --make-bin "$MOCK_BIN/mock_make" \
+    --cross-compile "$MOCK_BIN/mock_aarch64-linux-gnu-" 2>&1)
+  RC=$?
+  assert_eq "build_tier1 refuses symlinked $_rel_path" "1" "$RC"
+  assert_contains "build_tier1 symlinked $_rel_path error" "$OUT" "refusing symlink"
+  assert_eq "build_tier1 symlinked $_rel_path leaves sentinel untouched" "UNTOUCHED_SENTINEL" "$(cat "$SENTINEL_FILE")"
+done
+
+# Empty, wildcard, short, and non-hex --expected-commit values must fail closed
+for _bad_commit in "" "*" "f21" "zzzz" "f21bb40e*"; do
+  _label="${_bad_commit:-<empty>}"
+  OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/build_tier1.sh" \
+    --kernel-src "$KSRC" --out-dir "$TMPDIR_ROOT/bout_bad_commit" \
+    --expected-commit "$_bad_commit" \
+    --git-bin "$MOCK_BIN/mock_git" --make-bin "$MOCK_BIN/mock_make" \
+    --cross-compile "$MOCK_BIN/mock_aarch64-linux-gnu-" 2>&1)
+  RC=$?
+  assert_eq "build_tier1 rejects invalid --expected-commit '$_label'" "1" "$RC"
+  assert_contains "build_tier1 invalid --expected-commit '$_label' error" "$OUT" "--expected-commit"
+done
+
+# Empty BASE_COMMIT from git merge-base must fail closed
+cat > "$MOCK_BIN/mock_git_empty_merge_base" <<'EOF'
+#!/bin/sh
+subcmd=""
+for arg in "$@"; do
+  case "$arg" in
+    rev-parse|merge-base|status)
+      subcmd="$arg"
+      break
+      ;;
+  esac
+done
+case "$subcmd" in
+  rev-parse)
+    printf '%s\n' "f21bb40e154a1111222233334444555566667777"
+    ;;
+  merge-base)
+    exit 1
+    ;;
+esac
+EOF
+chmod 755 "$MOCK_BIN/mock_git_empty_merge_base"
+OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/build_tier1.sh" \
+  --kernel-src "$KSRC" --out-dir "$TMPDIR_ROOT/bout_empty_merge_base" \
+  --git-bin "$MOCK_BIN/mock_git_empty_merge_base" --make-bin "$MOCK_BIN/mock_make" \
+  --cross-compile "$MOCK_BIN/mock_aarch64-linux-gnu-" 2>&1)
+RC=$?
+assert_eq "build_tier1 empty git merge-base fails closed" "1" "$RC"
+assert_contains "build_tier1 empty git merge-base error" "$OUT" "merge-base"
+
+# Atomic manifest staging leaves no leftover temp files on PASS or BUILD_RC=2 FAIL
+assert_eq "build_tier1 PASS leaves no temp manifest files" "" "$(find "$TMPDIR_ROOT/bout_ok" -maxdepth 1 -name '.*.tmp.*')"
+assert_eq "build_tier1 BUILD_RC=2 leaves no temp manifest files" "" "$(find "$TMPDIR_ROOT/bout_rc2" -maxdepth 1 -name '.*.tmp.*')"
+assert_eq "build_tier1 BUILD_RC=2 writes build_manifest.json" "1" "$([ -f "$TMPDIR_ROOT/bout_rc2/build_manifest.json" ] && echo 1 || echo 0)"
+
 # ==============================================================================
 # 2. swap_boot_kernel.sh tests
 # ==============================================================================

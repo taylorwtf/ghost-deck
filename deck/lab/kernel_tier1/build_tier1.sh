@@ -34,6 +34,28 @@ EXTRA_MAKE_ARGS=""
 MAKE_ARGS_QUOTED=""
 ALLOW_STANDBY=0
 ALLOW_DIRTY=0
+MANIFEST_TMP=""
+KO_MANIFEST_TMP=""
+
+cleanup() {
+  if [ -n "$MANIFEST_TMP" ]; then
+    rm -f "$MANIFEST_TMP"
+  fi
+  if [ -n "$KO_MANIFEST_TMP" ]; then
+    rm -f "$KO_MANIFEST_TMP"
+  fi
+}
+
+handle_signal() {
+  _sig_rc="$1"
+  trap - EXIT INT TERM
+  cleanup
+  exit "$_sig_rc"
+}
+
+trap cleanup EXIT
+trap 'handle_signal 130' INT
+trap 'handle_signal 143' TERM
 
 usage() {
   cat >&2 <<'EOF'
@@ -241,6 +263,14 @@ fi
 [ -n "$KERNEL_SRC" ] || { usage; die "--kernel-src is required"; }
 [ -n "$OUT_DIR" ] || { usage; die "--out-dir is required"; }
 
+case "$EXPECTED_COMMIT" in
+  ''|*[!0-9a-fA-F]*)
+    die "invalid --expected-commit: must be a hexadecimal git commit prefix (at least 4 hex characters): $EXPECTED_COMMIT"
+    ;;
+esac
+[ "${#EXPECTED_COMMIT}" -ge 4 ] || \
+  die "invalid --expected-commit: must be at least 4 hexadecimal characters: $EXPECTED_COMMIT"
+
 refuse_symlink "$KERNEL_SRC" "--kernel-src"
 refuse_symlink "$OUT_DIR" "--out-dir"
 refuse_symlink "$FRAGMENT_PATH" "--fragment"
@@ -302,6 +332,8 @@ PYEOF
 ACTUAL_COMMIT=$("$GIT_BIN" -C "$KERNEL_SRC" rev-parse HEAD 2>/dev/null || true)
 [ -n "$ACTUAL_COMMIT" ] || die "failed to read git HEAD from $KERNEL_SRC"
 BASE_COMMIT=$("$GIT_BIN" -C "$KERNEL_SRC" merge-base "$EXPECTED_COMMIT" HEAD 2>/dev/null || true)
+[ -n "$BASE_COMMIT" ] || \
+  die "failed to compute git merge-base for pinned commit ($EXPECTED_COMMIT) in $KERNEL_SRC"
 case "$BASE_COMMIT" in
   "$EXPECTED_COMMIT"*)
     ;;
@@ -323,16 +355,40 @@ fi
 "$PYTHON_BIN" "$KCONFIG_PY" --fragment "$FRAGMENT_PATH" --compact >/dev/null || \
   die "Tier-1 Kconfig fragment validation failed: $FRAGMENT_PATH"
 
-mkdir -p "$OUT_DIR/build" "$OUT_DIR/logs"
-BUILD_DIR=$(CDPATH= cd -- "$OUT_DIR/build" && pwd)
-LOG_DIR=$(CDPATH= cd -- "$OUT_DIR/logs" && pwd)
-OUT_DIR_ABS=$(CDPATH= cd -- "$OUT_DIR" && pwd)
+OUT_DIR_CLEAN="$OUT_DIR"
+while [ "$OUT_DIR_CLEAN" != "/" ]; do
+  case "$OUT_DIR_CLEAN" in
+    */) OUT_DIR_CLEAN="${OUT_DIR_CLEAN%/}" ;;
+    *) break ;;
+  esac
+done
+if [ "$OUT_DIR_CLEAN" = "/" ]; then
+  OUT_BUILD_PATH="/build"
+  OUT_LOGS_PATH="/logs"
+else
+  OUT_BUILD_PATH="$OUT_DIR_CLEAN/build"
+  OUT_LOGS_PATH="$OUT_DIR_CLEAN/logs"
+fi
+
+refuse_symlink "$OUT_BUILD_PATH" "build output directory"
+refuse_symlink "$OUT_LOGS_PATH" "logs output directory"
+
+mkdir -p "$OUT_BUILD_PATH" "$OUT_LOGS_PATH"
+BUILD_DIR=$(CDPATH= cd -- "$OUT_BUILD_PATH" && pwd)
+LOG_DIR=$(CDPATH= cd -- "$OUT_LOGS_PATH" && pwd)
+OUT_DIR_ABS=$(CDPATH= cd -- "$OUT_DIR_CLEAN" && pwd)
 KERNEL_SRC_ABS=$(CDPATH= cd -- "$KERNEL_SRC" && pwd)
 
 DEFCONFIG_LOG="$LOG_DIR/defconfig.log"
 BUILD_LOG="$LOG_DIR/build.log"
 MANIFEST_PATH="$OUT_DIR_ABS/build_manifest.json"
 KO_MANIFEST_PATH="$OUT_DIR_ABS/modules.manifest"
+
+refuse_symlink "$DEFCONFIG_LOG" "defconfig.log"
+refuse_symlink "$BUILD_LOG" "build.log"
+refuse_symlink "$MANIFEST_PATH" "build_manifest.json"
+refuse_symlink "$KO_MANIFEST_PATH" "modules.manifest"
+refuse_symlink "$BUILD_DIR/.config" ".config"
 
 # Step 3: Apply pinned defconfig
 set +e
@@ -374,11 +430,13 @@ BUILD_RC=$?
 set -e
 
 if [ "$BUILD_RC" -ne 0 ]; then
-  "$PYTHON_BIN" - "$MANIFEST_PATH" "$ACTUAL_COMMIT" "$BASE_COMMIT" "$GIT_DIRTY" \
+  refuse_symlink "$MANIFEST_PATH" "build_manifest.json"
+  MANIFEST_TMP=$(mktemp "$OUT_DIR_ABS/.build_manifest.json.tmp.XXXXXX")
+  RESULT_JSON=$("$PYTHON_BIN" - "$MANIFEST_TMP" "$ACTUAL_COMMIT" "$BASE_COMMIT" "$GIT_DIRTY" \
     "$DEFCONFIG" "$BUILD_RC" "$BUILD_LOG" <<'PYEOF'
 import json, sys
 from pathlib import Path
-manifest_path, commit, base_commit, git_dirty_s, defconfig, rc_s, log_path = sys.argv[1:8]
+manifest_tmp_path, commit, base_commit, git_dirty_s, defconfig, rc_s, log_path = sys.argv[1:8]
 log_tail = ""
 try:
     lines = Path(log_path).read_text(encoding="utf-8", errors="replace").splitlines()
@@ -396,9 +454,14 @@ payload = {
     "build_log": log_path,
     "diagnostic_tail": log_tail,
 }
-Path(manifest_path).write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+Path(manifest_tmp_path).write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 print(json.dumps(payload, separators=(",", ":"), sort_keys=True))
 PYEOF
+  )
+  refuse_symlink "$MANIFEST_PATH" "build_manifest.json"
+  mv -f "$MANIFEST_TMP" "$MANIFEST_PATH"
+  MANIFEST_TMP=""
+  printf '%s\n' "$RESULT_JSON"
   exit "$BUILD_RC"
 fi
 
@@ -422,17 +485,24 @@ else
 fi
 
 # Step 7: Collect built in-tree .ko artifacts
-find "$BUILD_DIR" -type f -name '*.ko' | sort > "$KO_MANIFEST_PATH"
+refuse_symlink "$KO_MANIFEST_PATH" "modules.manifest"
+KO_MANIFEST_TMP=$(mktemp "$OUT_DIR_ABS/.modules.manifest.tmp.XXXXXX")
+find "$BUILD_DIR" -type f -name '*.ko' | sort > "$KO_MANIFEST_TMP"
+refuse_symlink "$KO_MANIFEST_PATH" "modules.manifest"
+mv -f "$KO_MANIFEST_TMP" "$KO_MANIFEST_PATH"
+KO_MANIFEST_TMP=""
 IMAGE_SHA256=$(sha256_file "$IMAGE_GZ_DTB")
 
-"$PYTHON_BIN" - "$MANIFEST_PATH" "$ACTUAL_COMMIT" "$BASE_COMMIT" "$GIT_DIRTY" "$KERNEL_RELEASE" \
+refuse_symlink "$MANIFEST_PATH" "build_manifest.json"
+MANIFEST_TMP=$(mktemp "$OUT_DIR_ABS/.build_manifest.json.tmp.XXXXXX")
+RESULT_JSON=$("$PYTHON_BIN" - "$MANIFEST_TMP" "$ACTUAL_COMMIT" "$BASE_COMMIT" "$GIT_DIRTY" "$KERNEL_RELEASE" \
   "$DEFCONFIG" "$CROSS_COMPILE" "$IMAGE_GZ_DTB" "$IMAGE_SHA256" "$KO_MANIFEST_PATH" \
   "$BUILD_LOG" "$DTB_JSON" <<'PYEOF'
 import json, sys
 from pathlib import Path
 
 (
-    manifest_path,
+    manifest_tmp_path,
     commit,
     base_commit,
     git_dirty_s,
@@ -468,6 +538,11 @@ payload = {
     "ko_artifacts": ko_files,
     "build_log": build_log,
 }
-Path(manifest_path).write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+Path(manifest_tmp_path).write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 print(json.dumps(payload, separators=(",", ":"), sort_keys=True))
 PYEOF
+)
+refuse_symlink "$MANIFEST_PATH" "build_manifest.json"
+mv -f "$MANIFEST_TMP" "$MANIFEST_PATH"
+MANIFEST_TMP=""
+printf '%s\n' "$RESULT_JSON"

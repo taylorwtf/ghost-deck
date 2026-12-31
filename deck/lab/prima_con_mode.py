@@ -11,12 +11,13 @@ Guardrails:
   zero network calls.
 - FAIL-CLOSED: Rejects Wi-Fi SSH sessions, wireless TCP ADB, unverified USB ADB,
   and symlinked sysfs paths before touching ``con_mode``.
-- SELF-HEALING: Provides shared ``ip link set <iface> up`` restoration so
+- SELF-HEALING: Provides shared ``ip link set dev <iface> up`` restoration so
   returning to ``con_mode=0`` restores STA connectivity.
 """
 
 from __future__ import annotations
 
+import argparse
 import dataclasses
 import errno
 import os
@@ -25,6 +26,7 @@ import stat
 import subprocess
 import sys
 import time
+import unicodedata
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
@@ -40,6 +42,8 @@ DEFAULT_CON_MODE_PATH = "/sys/module/wlan/parameters/con_mode"
 DEFAULT_USB_STATE_PATH = "/sys/class/android_usb/android0/state"
 DEFAULT_USB_FUNCTIONS_PATH = "/sys/class/android_usb/android0/functions"
 DEFAULT_WIFI_INTERFACE = "wlan0"
+IFNAMSIZ = 16
+MAX_INTERFACE_NAME_BYTES = IFNAMSIZ - 1
 
 CON_MODE_STA = 0
 CON_MODE_MONITOR = 4
@@ -491,6 +495,76 @@ def check_transport_safety(
     }
 
 
+def validate_interface_name(interface: Any, name: str = "interface") -> str:
+    """Validate a Linux network interface name against ``IFNAMSIZ`` and safety rules.
+
+    Enforces:
+    - ``str`` type and 1 to 15 UTF-8 bytes (Linux ``IFNAMSIZ`` is 16 incl. NUL).
+    - Rejects empty strings, whitespace, ``.``, ``..``, ``/``, ``\\``, NUL bytes,
+      control characters, and leading ``-`` (CLI option injection).
+    """
+    if not isinstance(interface, str):
+        raise ValueError(f"Invalid {name}: expected str, got {type(interface).__name__}")
+    if not interface:
+        raise ValueError(f"Invalid {name}: interface name must not be empty")
+    if interface in (".", ".."):
+        raise ValueError(f"Invalid {name}: path traversal segment {interface!r} is not allowed")
+    if interface.startswith("-"):
+        raise ValueError(f"Invalid {name}: leading '-' is not allowed in {interface!r}")
+    if "/" in interface or "\\" in interface:
+        raise ValueError(f"Invalid {name}: path separators are not allowed in {interface!r}")
+    for ch in interface:
+        code = ord(ch)
+        if code == 0 or code < 0x20 or code == 0x7F or ch.isspace() or unicodedata.category(ch).startswith("C"):
+            raise ValueError(
+                f"Invalid {name}: whitespace or control characters are not allowed in {interface!r}"
+            )
+    try:
+        encoded = interface.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ValueError(f"Invalid {name}: invalid UTF-8 in {interface!r}") from exc
+    if len(encoded) > MAX_INTERFACE_NAME_BYTES:
+        raise ValueError(
+            f"Invalid {name}: UTF-8 byte length {len(encoded)} exceeds "
+            f"Linux IFNAMSIZ limit ({MAX_INTERFACE_NAME_BYTES} bytes) for {interface!r}"
+        )
+    return interface
+
+
+def argparse_interface_name(raw: str) -> str:
+    """argparse ``type=`` converter enforcing ``validate_interface_name``."""
+    try:
+        return validate_interface_name(raw, name="interface")
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
+def sysfs_iface_type_path(sys_net_root: PathLike, interface: str) -> Path:
+    """Return validated ``<sys_net_root>/<interface>/type`` confirmed inside ``sys_net_root``.
+
+    Uses lexical path normalization rather than symlink resolution so real Linux
+    ``/sys/class/net/<iface>`` device symlinks remain supported while symlinked
+    ``type`` files continue to be rejected by ``read_text_no_symlink()``.
+    """
+    iface = validate_interface_name(interface)
+    root_str = os.fspath(sys_net_root)
+    if not root_str or "\x00" in root_str:
+        raise ValueError(f"Invalid sys_net_root: {sys_net_root!r}")
+    root_abs = Path(os.path.abspath(root_str))
+    candidate = Path(os.path.abspath(os.path.join(os.fspath(root_abs), iface, "type")))
+    try:
+        rel = candidate.relative_to(root_abs)
+    except ValueError as exc:
+        raise ValueError(
+            f"Interface sysfs path escapes sys_net_root {root_abs}: {candidate}"
+        ) from exc
+    if rel.parts != (iface, "type"):
+        raise ValueError(
+            f"Interface sysfs path escapes sys_net_root {root_abs}: {candidate}"
+        )
+    return candidate
+
+
 def bring_interface_up(
     interface: str,
     *,
@@ -499,7 +573,7 @@ def bring_interface_up(
     retry_timeout_s: float = 0.0,
     retry_poll_s: float = 0.05,
 ) -> Tuple[bool, Optional[str]]:
-    """Bring ``interface`` up via ``ip link set <interface> up``.
+    """Bring ``interface`` up via ``ip link set dev <interface> up``.
 
     When ``retry_timeout_s > 0``, retries transient non-zero exit codes (such
     as transient ``ENODEV`` during driver mode transitions) until the timeout
@@ -507,8 +581,9 @@ def bring_interface_up(
     timeouts, or ``returncode == 127`` (``NOT_FOUND``). Defaults to single-shot
     behavior (``retry_timeout_s=0.0``).
     """
-    iface = (interface or "").strip()
-    if not iface or len(iface.encode("utf-8")) >= 16 or any(ch.isspace() for ch in iface):
+    try:
+        iface = validate_interface_name(interface)
+    except ValueError:
         return False, f"invalid_interface:{interface!r}"
 
     retry_window_s = max(0.0, float(retry_timeout_s))
@@ -516,7 +591,7 @@ def bring_interface_up(
     deadline = time.monotonic() + retry_window_s
 
     while True:
-        res = command_runner(["ip", "link", "set", iface, "up"], timeout_s)
+        res = command_runner(["ip", "link", "set", "dev", iface, "up"], timeout_s)
         if res.timed_out:
             return False, f"iface_up_timeout:{iface}"
         if res.returncode == 0:
@@ -542,9 +617,12 @@ __all__ = [
     "DEFAULT_USB_STATE_PATH",
     "DEFAULT_WIFI_INTERFACE",
     "ENV_RUNTIME_ROOT",
+    "IFNAMSIZ",
+    "MAX_INTERFACE_NAME_BYTES",
     "REASON_UNSAFE_SYMLINK",
     "REASON_USB_ADB_UNVERIFIED",
     "REASON_WIFI_TRANSPORT_REFUSED",
+    "argparse_interface_name",
     "bring_interface_up",
     "check_transport_safety",
     "default_command_runner",
@@ -555,6 +633,8 @@ __all__ = [
     "parse_adb_usb_devices",
     "read_con_mode",
     "read_text_no_symlink",
+    "sysfs_iface_type_path",
+    "validate_interface_name",
     "write_con_mode",
     "write_text_no_symlink",
 ]

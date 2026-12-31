@@ -65,7 +65,11 @@ from deck.lab.rfmap.model import (
     resolve_calibration_floorplan,
     validate_occupancy_state,
 )
-from deck.lab.runtime import load_json_opt
+from deck.lab.runtime import (
+    JSON_LOAD_MISSING,
+    JSON_LOAD_OK,
+    load_json_with_status,
+)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent.parent
 MIN_SOAK_DURATION_SEC = DEFAULT_MIN_SOAK_DURATION_SEC
@@ -447,8 +451,8 @@ def evaluate_gate_2(
     cal_path = out_dir / "room_calibration.json"
     state_path = out_dir / "occupancy_state.json"
 
-    cal = load_json_opt(cal_path)
-    if not cal:
+    cal_res = load_json_with_status(cal_path)
+    if cal_res.status == JSON_LOAD_MISSING:
         return {
             "gate": 2,
             "name": "on_device_calibration_and_zero_mock",
@@ -456,6 +460,15 @@ def evaluate_gate_2(
             "reason": f"no calibration profile found at {cal_path}",
             "calibrated_rooms": 0,
         }
+    if cal_res.status != JSON_LOAD_OK or cal_res.data is None:
+        return {
+            "gate": 2,
+            "name": "on_device_calibration_and_zero_mock",
+            "status": "FAIL",
+            "reason": cal_res.reason or f"invalid calibration profile at {cal_path}",
+            "calibrated_rooms": 0,
+        }
+    cal = cal_res.data
 
     failures: List[str] = []
     cal_ver = cal.get("schema_version")
@@ -489,8 +502,8 @@ def evaluate_gate_2(
     if not calibrated_ids:
         failures.append("zero calibrated rooms in room_calibration.json")
 
-    state = load_json_opt(state_path)
-    if not state:
+    state_res = load_json_with_status(state_path)
+    if state_res.status == JSON_LOAD_MISSING:
         if failures:
             return {
                 "gate": 2,
@@ -506,6 +519,18 @@ def evaluate_gate_2(
             "reason": f"calibration present ({len(calibrated_ids)}/8 rooms) but no live state at {state_path}",
             "calibrated_rooms": len(calibrated_ids),
         }
+    if state_res.status != JSON_LOAD_OK or state_res.data is None:
+        failures.append(
+            state_res.reason or f"invalid occupancy state at {state_path}"
+        )
+        return {
+            "gate": 2,
+            "name": "on_device_calibration_and_zero_mock",
+            "status": "FAIL",
+            "reason": "; ".join(failures),
+            "calibrated_rooms": len(calibrated_ids),
+        }
+    state = state_res.data
 
     overall_state = state.get("overall_state")
 
