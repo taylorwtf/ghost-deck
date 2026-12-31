@@ -671,7 +671,7 @@ class TestRemTypographyStaticAudit(unittest.TestCase):
             self.assertIn(prop, ov_css, f"Missing {prop} in #deckAuthOverlay cssText: {ov_css}")
         self.assertNotIn("align-items:center", ov_css)
 
-        card_match = re.search(r'<div style="([^"]+)">\'\+\s*\n\s*\'<div style="([^"]+)">GHOST DECK // AUTH REQUIRED</div>', prompt_src)
+        card_match = re.search(r'<div style="([^"]+)">\'\+\s*\n\s*\'<div(?:\s+id="deckAuthTitle")?\s+style="([^"]+)">GHOST DECK // AUTH REQUIRED</div>', prompt_src)
         self.assertIsNotNone(card_match, "Expected auth card and heading styles in window.showDeckAuthPrompt")
         card_css, heading_css = card_match.group(1), card_match.group(2)
         for prop in ("margin:auto", "flex:0 0 auto", "min-width:0", "max-width:100%", "box-sizing:border-box"):
@@ -685,7 +685,7 @@ class TestRemTypographyStaticAudit(unittest.TestCase):
         for prop in ("max-width:100%", "white-space:normal", "overflow-wrap:break-word", "word-wrap:break-word", "word-break:break-word"):
             self.assertIn(prop, label_css, f"Missing {prop} in auth label style: {label_css}")
 
-        btn_match = re.search(r'<button id="deckAuthBtn" style="([^"]+)">', prompt_src)
+        btn_match = re.search(r'<button(?:\s+type="button")?\s+id="deckAuthBtn"(?:\s+type="button")?\s+style="([^"]+)">', prompt_src)
         self.assertIsNotNone(btn_match, "Expected #deckAuthBtn in window.showDeckAuthPrompt")
         btn_css = btn_match.group(1)
         for prop in (

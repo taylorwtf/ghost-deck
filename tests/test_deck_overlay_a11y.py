@@ -70,6 +70,45 @@ class TestDeckOverlayStaticAndEs5(unittest.TestCase):
                 f"#{close_id} must be a <button type=\"button\" class=\"x\">CLOSE</button>",
             )
 
+        # Native button controls for #repCopy, #dwNB, and #dwS
+        for btn_id, label in (
+            ("repCopy", "COPY"),
+            ("dwNB", "SAVE NOTE"),
+            ("dwS", "WATCH"),
+        ):
+            action_btn_match = re.search(
+                rf'<button\s+type="button"\s+class="btn sm"\s+id="{btn_id}"[^>]*>{label}</button>',
+                html,
+            )
+            self.assertIsNotNone(
+                action_btn_match,
+                f"#{btn_id} must be a <button type=\"button\" class=\"btn sm\">{label}</button>",
+            )
+
+        # .btn CSS includes font-family:inherit and line-height:inherit for Chrome 56 native button parity
+        btn_css_match = re.search(r"^\.btn\{[^}]+\}", html, re.MULTILINE)
+        self.assertIsNotNone(btn_css_match, "Missing .btn CSS rule")
+        btn_css = btn_css_match.group(0)
+        self.assertIn("font-family:inherit", btn_css)
+        self.assertIn("line-height:inherit", btn_css)
+
+        # #deckAuthOverlay dialog attributes, title id, and button type
+        auth_match = re.search(
+            r"window\.showDeckAuthPrompt=function\(reasonMsg\)\{[\s\S]*?document\.body\.appendChild\(ov\);",
+            html,
+        )
+        self.assertIsNotNone(auth_match, "Missing showDeckAuthPrompt()")
+        auth_src = auth_match.group(0)
+        self.assertIn('ov.setAttribute("role","dialog")', auth_src)
+        self.assertIn('ov.setAttribute("aria-modal","true")', auth_src)
+        self.assertIn('ov.setAttribute("aria-labelledby","deckAuthTitle")', auth_src)
+        self.assertIn('ov.setAttribute("tabindex","-1")', auth_src)
+        self.assertIn('id="deckAuthTitle"', auth_src)
+        self.assertRegex(
+            auth_src,
+            r'<button\s+(?:id="deckAuthBtn"\s+type="button"|type="button"\s+id="deckAuthBtn")',
+        )
+
         # .x CSS resets native button chrome without :focus-visible
         css_match = re.search(r"^\.x\{[^}]+\}", html, re.MULTILINE)
         self.assertIsNotNone(css_match, "Missing .x CSS rule")
@@ -79,11 +118,12 @@ class TestDeckOverlayStaticAndEs5(unittest.TestCase):
         self.assertIn("padding:0", x_css)
         self.assertNotIn(":focus-visible", html)
 
-        # isOverlayOpen includes all four modal overlays
+        # isOverlayOpen includes all four modal overlays and checks isAuthOverlayOpen
         iso_match = re.search(r"function isOverlayOpen\(\)\{[\s\S]*?\n \}", html)
         self.assertIsNotNone(iso_match, "Missing isOverlayOpen()")
         for ovl_id, _, _ in OVERLAY_SPECS:
             self.assertIn(f'"{ovl_id}"', iso_match.group(0))
+        self.assertIn("isAuthOverlayOpen()", iso_match.group(0))
 
     def test_modal_helpers_and_index_scripts_are_strict_es5(self):
         html = _read_index_html()
@@ -461,6 +501,11 @@ class TestDeckOverlayA11yPlaywright(unittest.TestCase):
 
                     # Should wrap across multiple focusable elements
                     self.assertGreaterEqual(len(set(seen_fwd)), 2, f"Tab did not cycle in #{ovl_id}: {seen_fwd}")
+                    if ovl_id == "rep":
+                        self.assertIn("repCopy", seen_fwd, f"Tab did not reach #repCopy in #rep: {seen_fwd}")
+                    elif ovl_id == "drawer":
+                        self.assertIn("dwNB", seen_fwd, f"Tab did not reach #dwNB in #drawer: {seen_fwd}")
+                        self.assertIn("dwS", seen_fwd, f"Tab did not reach #dwS in #drawer: {seen_fwd}")
 
                     page.keyboard.press("Escape")
                     page.wait_for_selector(f"#{ovl_id}", state="hidden", timeout=5000)
@@ -470,6 +515,7 @@ class TestDeckOverlayA11yPlaywright(unittest.TestCase):
                 """() => {
                     openReport();
                     document.getElementById('repX').disabled = true;
+                    document.getElementById('repCopy').disabled = true;
                     document.getElementById('repB').style.display = 'none';
                 }"""
             )
@@ -480,6 +526,7 @@ class TestDeckOverlayA11yPlaywright(unittest.TestCase):
             page.evaluate(
                 """() => {
                     document.getElementById('repX').disabled = false;
+                    document.getElementById('repCopy').disabled = false;
                     document.getElementById('repB').style.display = '';
                     closeReport();
                 }"""
@@ -547,6 +594,134 @@ class TestDeckOverlayA11yPlaywright(unittest.TestCase):
                     # Escape dismisses the overlay
                     page.keyboard.press("Escape")
                     page.wait_for_selector(f"#{ovl_id}", state="hidden", timeout=5000)
+        finally:
+            context.close()
+
+    def test_auth_overlay_dialog_semantics_focus_trap_escape_and_shortcuts_over_drawer(self):
+        context, page = self._open_deck()
+        try:
+            page.evaluate(
+                """() => {
+                    setView('hud');
+                    if (NIGHT) document.getElementById('nightBtn').click();
+                    if (EYE) document.getElementById('eyeBtn').click();
+                    if (!SND) document.getElementById('sndBtn').click();
+                    if (TM.on) tmLive();
+                    openDrawer('w:aa:bb:cc:dd:ee:01');
+                }"""
+            )
+            page.wait_for_selector("#drawer", state="visible", timeout=5000)
+
+            # Mount #deckAuthOverlay while #drawer holds MODAL_ACTIVE_ID
+            page.evaluate("() => { window.showDeckAuthPrompt('Session expired'); }")
+            page.wait_for_selector("#deckAuthOverlay", state="visible", timeout=5000)
+            page.wait_for_timeout(80)
+
+            sem = page.evaluate(
+                """() => {
+                    var ov = document.getElementById('deckAuthOverlay');
+                    var title = document.getElementById('deckAuthTitle');
+                    var btn = document.getElementById('deckAuthBtn');
+                    return {
+                        role: ov.getAttribute('role'),
+                        ariaModal: ov.getAttribute('aria-modal'),
+                        ariaLabelledby: ov.getAttribute('aria-labelledby'),
+                        tabindex: ov.getAttribute('tabindex'),
+                        titleText: title ? title.textContent : '',
+                        btnTag: btn ? btn.tagName : '',
+                        btnType: btn ? btn.getAttribute('type') : '',
+                        activeId: document.activeElement ? document.activeElement.id : ''
+                    };
+                }"""
+            )
+            self.assertEqual(sem["role"], "dialog")
+            self.assertEqual(sem["ariaModal"], "true")
+            self.assertEqual(sem["ariaLabelledby"], "deckAuthTitle")
+            self.assertEqual(sem["tabindex"], "-1")
+            self.assertIn("AUTH REQUIRED", sem["titleText"])
+            self.assertEqual(sem["btnTag"], "BUTTON")
+            self.assertEqual(sem["btnType"], "button")
+            self.assertEqual(sem["activeId"], "deckAuthInput")
+
+            # Tab and Shift+Tab stay trapped inside #deckAuthOverlay and never leak to #drawer
+            seen_fwd = []
+            for _ in range(6):
+                page.keyboard.press("Tab")
+                info = page.evaluate(
+                    """() => {
+                        var ov = document.getElementById('deckAuthOverlay');
+                        var ae = document.activeElement;
+                        return {
+                            inside: !!(ov && ae && (ae === ov || ov.contains(ae))),
+                            id: ae ? ae.id : ''
+                        };
+                    }"""
+                )
+                self.assertTrue(info["inside"], f"Tab escaped #deckAuthOverlay: {info}")
+                seen_fwd.append(info["id"])
+            self.assertEqual(set(seen_fwd), {"deckAuthInput", "deckAuthBtn"})
+
+            seen_bwd = []
+            for _ in range(6):
+                page.keyboard.press("Shift+Tab")
+                info = page.evaluate(
+                    """() => {
+                        var ov = document.getElementById('deckAuthOverlay');
+                        var ae = document.activeElement;
+                        return {
+                            inside: !!(ov && ae && (ae === ov || ov.contains(ae))),
+                            id: ae ? ae.id : ''
+                        };
+                    }"""
+                )
+                self.assertTrue(info["inside"], f"Shift+Tab escaped #deckAuthOverlay: {info}")
+                seen_bwd.append(info["id"])
+            self.assertEqual(set(seen_bwd), {"deckAuthInput", "deckAuthBtn"})
+
+            # When #deckAuthBtn is disabled (VERIFYING... state), focus stays on #deckAuthInput
+            page.evaluate("() => { document.getElementById('deckAuthBtn').disabled = true; }")
+            page.keyboard.press("Tab")
+            self.assertEqual(page.evaluate("() => document.activeElement.id"), "deckAuthInput")
+            page.keyboard.press("Shift+Tab")
+            self.assertEqual(page.evaluate("() => document.activeElement.id"), "deckAuthInput")
+            page.evaluate("() => { document.getElementById('deckAuthBtn').disabled = false; }")
+
+            # Escape does NOT dismiss #deckAuthOverlay or underlying #drawer
+            page.keyboard.press("Escape")
+            esc_state = page.evaluate(
+                """() => ({
+                    authOpen: !!document.getElementById('deckAuthOverlay'),
+                    drawerDisplay: document.getElementById('drawer').style.display
+                })"""
+            )
+            self.assertTrue(esc_state["authOpen"], "Escape must not remove #deckAuthOverlay")
+            self.assertEqual(esc_state["drawerDisplay"], "block", "Escape behind #deckAuthOverlay must not close #drawer")
+
+            # Background shortcuts are suppressed when focus is on non-editable #deckAuthBtn
+            page.evaluate("() => { document.getElementById('deckAuthBtn').focus(); }")
+            for key in ("2", "3", "/", "n", "e", "s", "[", "]", "l"):
+                page.keyboard.press(key)
+
+            sc_state = page.evaluate(
+                """() => ({
+                    view: VIEW,
+                    night: NIGHT,
+                    eye: EYE,
+                    snd: SND,
+                    tmOn: !!(TM && TM.on),
+                    palOpen: document.getElementById('pal').style.display === 'block',
+                    drawerDisplay: document.getElementById('drawer').style.display,
+                    authOpen: !!document.getElementById('deckAuthOverlay')
+                })"""
+            )
+            self.assertEqual(sc_state["view"], "hud", f"Shortcut changed view behind #deckAuthOverlay: {sc_state}")
+            self.assertFalse(sc_state["night"], f"'n' toggled NIGHT behind #deckAuthOverlay: {sc_state}")
+            self.assertFalse(sc_state["eye"], f"'e' toggled EYE behind #deckAuthOverlay: {sc_state}")
+            self.assertTrue(sc_state["snd"], f"'s' toggled SND behind #deckAuthOverlay: {sc_state}")
+            self.assertFalse(sc_state["tmOn"], f"TM shortcut fired behind #deckAuthOverlay: {sc_state}")
+            self.assertFalse(sc_state["palOpen"], f"'/' opened #pal behind #deckAuthOverlay: {sc_state}")
+            self.assertEqual(sc_state["drawerDisplay"], "block")
+            self.assertTrue(sc_state["authOpen"])
         finally:
             context.close()
 
