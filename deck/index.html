@@ -6142,8 +6142,20 @@ function buildField(){F_KB_TGT=null;if(!F||FW<1||FH<1)return;
    var fia=colIA[ry];if(fia===256)continue;
    var aByte=256-fia;if(aByte>255)aByte=255;else if(aByte<1)aByte=1;
    gCols[i]=((aByte<<24)|(((colB[ry]+128)>>8)<<16)|(((colG[ry]+128)>>8)<<8)|((colR[ry]+128)>>8))>>>0;}}
+ var fMins=(F&&typeof F.mins==="number"&&isFinite(F.mins)&&F.mins>0)?F.mins:0;
+ var minTimeGap=18,topY=30,botY=hF-6;
+ var tStrides=[120,240,360,480,720],tStride=tStrides[tStrides.length-1];
+ if(fMins>0){
+  for(var ti=0;ti<tStrides.length;ti++){
+   var cand=tStrides[ti],prevTY=topY,okStride=true;
+   for(mm=cand;mm<fMins;mm+=cand){
+    gy=(mm/fMins)*hF;
+    ly=Math.min(botY,Math.max(topY,gy+16));
+    if(ly-prevTY<minTimeGap||botY-ly<minTimeGap){okStride=false;break;}
+    prevTY=ly;}
+   if(okStride){tStride=cand;break;}}}
  if(hGrid.fill)hGrid.fill(0);else{for(ry=0;ry<hF;ry++)hGrid[ry]=0;}
- for(mm=120;mm<F.mins;mm+=120){yi=Math.round((mm/F.mins)*hF);if(yi>=0&&yi<hF)hGrid[yi]=1;}
+ if(fMins>0){for(mm=tStride;mm<fMins;mm+=tStride){yi=Math.round((mm/fMins)*hF);if(yi>=0&&yi<hF)hGrid[yi]=1;}}
  for(ry=0;ry<hF;ry++){
   if(hGrid[ry]){for(si=0;si<nStrips;si++)stripC[si]=FHGRID32;}
   else if(ry<20){for(si=0;si<nStrips;si++)stripC[si]=FBG32;}
@@ -6198,9 +6210,21 @@ function buildField(){F_KB_TGT=null;if(!F||FW<1||FH<1)return;
   drawnTicks.push({lb:lb,gx:gx,tw:ltw,tx:tx});}
  for(i=0;i<drawnTicks.length;i++){x.fillText(drawnTicks[i].lb,drawnTicks[i].tx,15);}
  x.fillStyle="#b6bcc9";x.font="bold 13px monospace";
- for(mm=0;mm<=F.mins;mm+=120){gy=(mm/F.mins)*hF;
-  ly=mm===0?30:(mm>=F.mins?hF-6:Math.min(hF-6,Math.max(30,gy+16)));
-  x.fillText(mm===0?"NOW":"-"+(mm/60)+"H",wF-58,ly);}
+ if(fMins>0&&hF>=topY){
+  var drawnTime=[],hasBot=(botY-topY>=minTimeGap);
+  drawnTime.push({lb:"NOW",y:topY});
+  var lastTimeY=topY;
+  for(mm=tStride;mm<fMins;mm+=tStride){
+   gy=(mm/fMins)*hF;
+   ly=Math.min(botY,Math.max(topY,gy+16));
+   if(ly-lastTimeY<minTimeGap)continue;
+   if(hasBot&&botY-ly<minTimeGap)continue;
+   drawnTime.push({lb:"-"+(mm/60)+"H",y:ly});
+   lastTimeY=ly;}
+  if(hasBot){
+   var botLbl=(fMins%60===0)?("-"+(fMins/60)+"H"):(fMins<60?("-"+Math.round(fMins)+"M"):("-"+(Math.round((fMins/60)*10)/10)+"H"));
+   drawnTime.push({lb:botLbl,y:botY});}
+  for(i=0;i<drawnTime.length;i++){x.fillText(drawnTime[i].lb,wF-58,drawnTime[i].y);}}
  var idx=[];
  for(i=0;i<visMeta.length;i++)idx.push([actCnt[visMeta[i][0].k]||0,i]);
  idx.sort(function(a,b){return b[0]-a[0];});
