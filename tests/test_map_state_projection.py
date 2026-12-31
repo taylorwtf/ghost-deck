@@ -738,8 +738,8 @@ const core = {
     events.push({ type: "setStates", keys: Object.keys(m).sort(), sun: m["sun.sun"] && m["sun.sun"].state });
     core.mergeEntities();
     if (m["sun.sun"]) core.setDay(m["sun.sun"].state === "above_horizon");
-    core.paintLamps();
     core.paintRoomsDynamic();
+    core.paintLamps();
     core.paintTray();
     core.paintChips();
   },
@@ -804,7 +804,7 @@ function makeHeaders(map) {
   assert.strictEqual(core.day, false, "setStates() must update sun.sun day/night state");
   assert.deepStrictEqual(
     events.map((e) => e.type),
-    ["setStates", "mergeEntities", "setDay", "paintLamps", "paintRoomsDynamic", "paintTray", "paintChips"],
+    ["setStates", "mergeEntities", "setDay", "paintRoomsDynamic", "paintLamps", "paintTray", "paintChips"],
     "Fallback must invoke core.setStates(map) so all state pipelines run"
   );
 
@@ -2901,6 +2901,314 @@ function getTraySummary() {
                 self.assertTrue(red["sheetHidden"])
             finally:
                 browser.close()
+
+    def test_live_updates_paint_rooms_before_lamps_and_avoid_room_status_overlap(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not available")
+
+        js_test = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+const src = fs.readFileSync(process.argv[1], "utf8");
+const end = src.indexOf("class HassBridge {");
+assert(end > 0, "Could not locate HassBridge class");
+const bundleCode = src.slice(0, end) + "\nmodule.exports = { MapCore };";
+
+function makeSvgNode(tag) {
+  const attrs = {};
+  const node = {
+    tagName: String(tag || "g"),
+    textContent: "",
+    children: [],
+    parentNode: null,
+    classList: {
+      contains(cls) {
+        return String(attrs.class || "").split(/\s+/).indexOf(cls) >= 0;
+      },
+      add(cls) {
+        const parts = String(attrs.class || "").split(/\s+/).filter(Boolean);
+        if (parts.indexOf(cls) < 0) parts.push(cls);
+        attrs.class = parts.join(" ");
+      },
+      remove(cls) {
+        const parts = String(attrs.class || "").split(/\s+/).filter((c) => c && c !== cls);
+        attrs.class = parts.join(" ");
+      },
+    },
+    setAttribute(name, value) {
+      attrs[name] = String(value);
+    },
+    getAttribute(name) {
+      return Object.prototype.hasOwnProperty.call(attrs, name) ? attrs[name] : null;
+    },
+    removeAttribute(name) {
+      delete attrs[name];
+    },
+    appendChild(child) {
+      if (child.parentNode) child.parentNode.removeChild(child);
+      child.parentNode = this;
+      this.children.push(child);
+      return child;
+    },
+    removeChild(child) {
+      const idx = this.children.indexOf(child);
+      if (idx >= 0) {
+        this.children.splice(idx, 1);
+        child.parentNode = null;
+      }
+      return child;
+    },
+    querySelectorAll() {
+      return [];
+    },
+    querySelector() {
+      return null;
+    },
+  };
+  Object.defineProperty(node, "innerHTML", {
+    get() { return ""; },
+    set(v) {
+      if (v === "") {
+        for (let i = 0; i < this.children.length; i++) this.children[i].parentNode = null;
+        this.children = [];
+      }
+    },
+  });
+  if (tag === "text") {
+    node.getComputedTextLength = function() {
+      const tl = parseFloat(attrs.textLength);
+      if (isFinite(tl) && tl > 0) return tl;
+      return String(this.textContent || "").length * 8;
+    };
+    node.getBBox = function() {
+      const text = String(this.textContent || "");
+      const w = this.getComputedTextLength();
+      const h = text ? 14 : 0;
+      const xAttr = parseFloat(attrs.x);
+      const yAttr = parseFloat(attrs.y);
+      const cx = isFinite(xAttr) ? xAttr : 0;
+      const cy = isFinite(yAttr) ? yAttr : 0;
+      const anchor = attrs["text-anchor"] || "start";
+      let x = cx;
+      if (anchor === "middle") x = cx - w / 2;
+      else if (anchor === "end") x = cx - w;
+      return { x, y: cy - 12, width: w, height: h };
+    };
+  }
+  return node;
+}
+
+const doc = {
+  hidden: false,
+  addEventListener: () => {},
+  createElementNS: (_ns, tag) => makeSvgNode(tag),
+  createElement: (tag) => makeSvgNode(tag),
+  querySelector: () => null,
+};
+
+const sandbox = {
+  document: doc,
+  window: { matchMedia: () => ({ matches: true }) },
+  location: { origin: "http://127.0.0.1:8400", search: "" },
+  localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+  URLSearchParams,
+  setTimeout: () => 1,
+  clearTimeout: () => {},
+  Set,
+  Map,
+  Object,
+  Array,
+  Math,
+  Number,
+  String,
+  Boolean,
+  JSON,
+  RegExp,
+  Date,
+  isFinite,
+  parseFloat,
+  parseInt,
+  module: { exports: null },
+};
+
+vm.runInNewContext(bundleCode, sandbox);
+const { MapCore } = sandbox.module.exports;
+
+function makeCore() {
+  const core = Object.create(MapCore.prototype);
+  core.L = {
+    rooms: [
+      { id: "living", name: "Living", p: [[0, 0], [400, 0], [400, 400], [0, 400]] },
+    ],
+    lights: [
+      { e: "light.living_1", x: 265, y: 182 },
+      { e: "light.living_2", x: 60, y: 60 },
+      { e: "light.living_3", x: 60, y: 340 },
+      { e: "light.living_4", x: 340, y: 340 },
+    ],
+    hidden: [],
+  };
+  core.BASE = { x: 0, y: 0, w: 400, h: 400 };
+  core.EDIT = false;
+  core.selected = null;
+  core.states = {};
+  core.statesLoaded = false;
+  core._prevSigs = null;
+  core._animsPending = false;
+  core.anims = new Map();
+  core._onPrev = {};
+  core._lampEls = {};
+  core._roomEls = {};
+  core._lastRoomLabelScale = 1;
+  core.gDefs = makeSvgNode("defs");
+  core.gRooms = makeSvgNode("g");
+  core.gHalo = makeSvgNode("g");
+  core.gLamps = makeSvgNode("g");
+  core.gEdit = makeSvgNode("g");
+  core.rootTextScale = () => 1;
+  core.prefersReducedMotion = () => true;
+  core.setDay = () => {};
+  core.paintTray = () => {};
+  core.paintChips = () => {};
+  core.syncSheet = () => {};
+  core.mergeEntities = () => {};
+  core.el0 = (tag, attrs) => {
+    const n = makeSvgNode(tag);
+    if (attrs) {
+      const keys = Object.keys(attrs);
+      for (let i = 0; i < keys.length; i++) {
+        const k = keys[i];
+        if (attrs[k] != null) n.setAttribute(k, attrs[k]);
+      }
+    }
+    return n;
+  };
+  const poly = core.el0("polygon", { class: "room" });
+  const gi = core.el0("polygon", { display: "none" });
+  const lab = core.el0("text", { x: 200, y: 194, class: "roomlab", "text-anchor": "middle" });
+  lab.textContent = "Living";
+  const stat = core.el0("text", { x: 200, y: 218, class: "roomstat", "text-anchor": "middle" });
+  stat.textContent = "0/4";
+  core._roomEls.living = {
+    poly,
+    gi,
+    lab,
+    stat,
+    centroid: { x: 200, y: 200 },
+    maxW: 360,
+  };
+  return core;
+}
+
+function makeStates(l1On) {
+  const mk = (id, name, on, bri) => ({
+    entity_id: id,
+    state: on ? "on" : "off",
+    attributes: Object.assign(
+      { friendly_name: name, supported_color_modes: ["brightness"] },
+      on ? { brightness: bri } : {}
+    ),
+  });
+  return {
+    "light.living_1": mk("light.living_1", "Lamp 1", l1On, 191),
+    "light.living_2": mk("light.living_2", "Lamp 2", false, 0),
+    "light.living_3": mk("light.living_3", "Lamp 3", false, 0),
+    "light.living_4": mk("light.living_4", "Lamp 4", false, 0),
+  };
+}
+
+function boxOverlapArea(a, b) {
+  const ix = Math.min(a.x + a.width, b.x + b.width) - Math.max(a.x, b.x);
+  if (ix <= 0) return 0;
+  const iy = Math.min(a.y + a.height, b.y + b.height) - Math.max(a.y, b.y);
+  if (iy <= 0) return 0;
+  return ix * iy;
+}
+
+// 1. Verify MapCore.prototype.setStates runs paintRoomsDynamic before paintLamps
+{
+  const core = makeCore();
+  const order = [];
+  const origRooms = MapCore.prototype.paintRoomsDynamic;
+  const origLamps = MapCore.prototype.paintLamps;
+  core.paintRoomsDynamic = function() {
+    order.push("paintRoomsDynamic");
+    return origRooms.call(this);
+  };
+  core.paintLamps = function() {
+    order.push("paintLamps");
+    return origLamps.call(this);
+  };
+
+  core.setStates(makeStates(false));
+  assert.strictEqual(core._roomEls.living.stat.textContent, "0/4");
+  order.length = 0;
+
+  core.setStates(makeStates(true));
+  assert.strictEqual(core._roomEls.living.stat.textContent, "1/4 \xB7 75%");
+  assert.deepStrictEqual(
+    order,
+    ["paintRoomsDynamic", "paintLamps"],
+    "setStates must call paintRoomsDynamic before paintLamps"
+  );
+  const statBox = core._roomEls.living.stat.getBBox();
+  const lblBox = core._lampEls["light.living_1"].lbl.getBBox();
+  assert.strictEqual(
+    boxOverlapArea(lblBox, statBox),
+    0,
+    "setStates must leave zero overlap between lamp label and widened room status"
+  );
+}
+
+// 2. Verify MapCore.prototype.paintEntity runs paintRoomsDynamic before paintLamps
+{
+  const core = makeCore();
+  core.setStates(makeStates(false));
+  assert.strictEqual(core._roomEls.living.stat.textContent, "0/4");
+
+  const order = [];
+  const origRooms = MapCore.prototype.paintRoomsDynamic;
+  const origLamps = MapCore.prototype.paintLamps;
+  core.paintRoomsDynamic = function() {
+    order.push("paintRoomsDynamic");
+    return origRooms.call(this);
+  };
+  core.paintLamps = function() {
+    order.push("paintLamps");
+    return origLamps.call(this);
+  };
+
+  core.states["light.living_1"] = makeStates(true)["light.living_1"];
+  core.paintEntity("light.living_1");
+  assert.strictEqual(core._roomEls.living.stat.textContent, "1/4 \xB7 75%");
+  assert.deepStrictEqual(
+    order,
+    ["paintRoomsDynamic", "paintLamps"],
+    "paintEntity must call paintRoomsDynamic before paintLamps"
+  );
+  const statBox = core._roomEls.living.stat.getBBox();
+  const lblBox = core._lampEls["light.living_1"].lbl.getBBox();
+  assert.strictEqual(
+    boxOverlapArea(lblBox, statBox),
+    0,
+    "paintEntity must leave zero overlap between lamp label and widened room status"
+  );
+}
+"""
+        proc = subprocess.run(
+            [node, "-e", js_test, os.path.join(DECK_DIR, "amap_es56.js")],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(
+            proc.returncode,
+            0,
+            f"Live update paint order / overlap test failed:\n{proc.stdout}\n{proc.stderr}",
+        )
 
 
 if __name__ == "__main__":
