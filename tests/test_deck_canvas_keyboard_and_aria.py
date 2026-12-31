@@ -182,9 +182,10 @@ class TestDeckCanvasKeyboardAndAriaBrowser(unittest.TestCase):
         cls.httpd.shutdown()
         cls.httpd.server_close()
 
-    def _open_page(self, viewport=None):
+    def _open_page(self, viewport=None, device_scale_factor=1):
         ctx = self.browser.new_context(
-            viewport=viewport or {"width": 1280, "height": 800}
+            viewport=viewport or {"width": 1280, "height": 800},
+            device_scale_factor=device_scale_factor,
         )
         page = ctx.new_page()
         errors = []
@@ -1165,6 +1166,155 @@ class TestDeckCanvasKeyboardAndAriaBrowser(unittest.TestCase):
                     self.assertTrue(txt.endswith("..."), f"Expected truncated badge ending in '...', got {txt!r}")
                     self.assertLessEqual(measured_w, max_w + 0.5)
                     self.assertLessEqual(tx + min(measured_w, max_w), kbx + kbw)
+                    self.assertEqual(errors, [], f"Unexpected browser errors: {errors}")
+                finally:
+                    ctx.close()
+
+    def test_graph_selected_label_fallback_renders_all_30_nodes_across_viewports(self):
+        viewports = [
+            (1280, 800),
+            (800, 1280),
+            (360, 800),
+        ]
+        for vw, vh in viewports:
+            with self.subTest(viewport=f"{vw}x{vh}@2x"):
+                ctx, page, errors = self._open_page(
+                    viewport={"width": vw, "height": vh},
+                    device_scale_factor=2,
+                )
+                try:
+                    res = page.evaluate(
+                        """() => {
+                            var nowSec = Math.floor(Date.now() / 1000);
+                            window.HISTS_MINS = 1440;
+                            if (window._LAST_FETCH) window._LAST_FETCH.fm = Date.now();
+                            window.WATCH = {
+                                "w:dd:00:00:00:00:00": 1,
+                                "w:dd:00:00:00:00:05": 1
+                            };
+                            var contacts = {};
+                            var hists = {};
+                            var allLabels = {};
+                            for (var i = 0; i < 30; i++) {
+                                var hex = (i < 16 ? "0" : "") + i.toString(16);
+                                var k = (i % 3 === 0 ? "b:dd:00:00:00:00:" : "w:dd:00:00:00:00:") + hex;
+                                var lbl = "NODE-" + (i < 10 ? "0" : "") + i + "-ALPHA";
+                                contacts[k] = { label: lbl };
+                                var pts = [];
+                                // First 15: transient (8 buckets < 50% of 30); Next 15: anchor (18 buckets >= 50% of 30)
+                                var cnt = (i < 15) ? 8 : 18;
+                                var startBucket = (i < 15) ? (i % 10) : 0;
+                                for (var b = 0; b < cnt; b++) {
+                                    pts.push([nowSec - (startBucket + b) * 300, -52 - (i % 15)]);
+                                }
+                                hists[k] = pts;
+                            }
+                            window.INS = { contacts: contacts };
+                            window.HISTS = hists;
+                            window.setView("graph");
+                            window.loadGraph();
+
+                            var gc = document.getElementById("graphC");
+                            var gsz = (typeof window.canvasLogicalSize === "function")
+                                ? window.canvasLogicalSize(gc, 1816, 940)
+                                : { W: gc.width || 1816, H: gc.height || 940, dpr: 1 };
+                            var W = gsz.W, H = gsz.H;
+                            var gctx = gc.getContext("2d");
+                            var origStrokeRect = gctx.strokeRect;
+                            var origFillText = gctx.fillText;
+
+                            for (var j = 0; j < window.GN.nodes.length; j++) {
+                                var nk = window.GN.nodes[j].k;
+                                var rawLbl = contacts[nk] ? contacts[nk].label : nk.slice(2, 14);
+                                allLabels[rawLbl.slice(0, W < 480 ? 12 : 18)] = nk;
+                                allLabels[rawLbl.slice(0, W < 480 ? 8 : 10)] = nk;
+                            }
+
+                            var perNode = [];
+                            for (var idx = 0; idx < window.GN.nodes.length; idx++) {
+                                var node = window.GN.nodes[idx];
+                                window.GRAPH_KB_KEY = node.k;
+                                var expectedLbl = String(contacts[node.k].label).slice(0, W < 480 ? 12 : 18);
+                                var seq = 0;
+                                var pill = null;
+                                var selText = null;
+                                var maxOtherLabelSeq = 0;
+                                var lineWidthAfter = null;
+
+                                gctx.strokeRect = function(rx, ry, rw, rh) {
+                                    if (String(this.strokeStyle).toLowerCase() === "#2dccd3" && this.lineWidth >= 1.5) {
+                                        pill = { x: rx, y: ry, w: rw, h: rh, lw: this.lineWidth, seq: ++seq };
+                                    }
+                                    return origStrokeRect.apply(this, arguments);
+                                };
+                                gctx.fillText = function(txt, tx, ty) {
+                                    if (txt === expectedLbl) {
+                                        selText = { txt: txt, font: this.font, seq: ++seq };
+                                    } else if (allLabels[txt]) {
+                                        maxOtherLabelSeq = ++seq;
+                                    }
+                                    return origFillText.apply(this, arguments);
+                                };
+                                try {
+                                    window.drawGraph();
+                                    lineWidthAfter = gctx.lineWidth;
+                                } finally {
+                                    gctx.strokeRect = origStrokeRect;
+                                    gctx.fillText = origFillText;
+                                }
+                                perNode.push({
+                                    k: node.k,
+                                    pill: pill,
+                                    selText: selText,
+                                    maxOtherLabelSeq: maxOtherLabelSeq,
+                                    lineWidthAfter: lineWidthAfter
+                                });
+                            }
+                            return {
+                                W: W,
+                                H: H,
+                                nodeCount: window.GN.nodes.length,
+                                perNode: perNode
+                            };
+                        }"""
+                    )
+                    self.assertEqual(res["nodeCount"], 30)
+                    self.assertEqual(len(res["perNode"]), 30)
+                    W = res["W"]
+                    H = res["H"]
+                    rendered = 0
+                    for entry in res["perNode"]:
+                        pill = entry["pill"]
+                        sel_text = entry["selText"]
+                        self.assertIsNotNone(
+                            pill,
+                            f"Selected pill dropped for {entry['k']} at {vw}x{vh}@2x",
+                        )
+                        self.assertIsNotNone(
+                            sel_text,
+                            f"Selected label text dropped for {entry['k']} at {vw}x{vh}@2x",
+                        )
+                        rendered += 1
+                        self.assertGreaterEqual(pill["x"] - pill["lw"] / 2.0, 0)
+                        self.assertGreaterEqual(pill["y"] - pill["lw"] / 2.0, 0)
+                        self.assertLessEqual(pill["x"] + pill["w"] + pill["lw"] / 2.0, W)
+                        self.assertLessEqual(pill["y"] + pill["h"] + pill["lw"] / 2.0, H)
+                        self.assertTrue(
+                            sel_text["font"].startswith("bold "),
+                            f"Expected bold selected font, got {sel_text['font']!r}",
+                        )
+                        self.assertGreater(
+                            pill["seq"],
+                            entry["maxOtherLabelSeq"],
+                            f"Selected pill for {entry['k']} did not paint on final overlay pass",
+                        )
+                        self.assertGreater(
+                            sel_text["seq"],
+                            entry["maxOtherLabelSeq"],
+                            f"Selected text for {entry['k']} did not paint on final overlay pass",
+                        )
+                        self.assertEqual(entry["lineWidthAfter"], 1)
+                    self.assertEqual(rendered, 30)
                     self.assertEqual(errors, [], f"Unexpected browser errors: {errors}")
                 finally:
                     ctx.close()
