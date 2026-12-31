@@ -624,6 +624,147 @@ class TestRegularFileAndNonBlockingIo(unittest.TestCase):
             self.assertIsNone(text)
             self.assertEqual(read_err, f"NOT_REGULAR_FILE:{dir_path}")
 
+    def test_parent_symlink_loop_maps_eloop_to_unsafe_symlink(self) -> None:
+        loop_a = self.tmpdir / "loop_a"
+        loop_b = self.tmpdir / "loop_b"
+        os.symlink(loop_b, loop_a)
+        os.symlink(loop_a, loop_b)
+        target = loop_a / "con_mode"
+
+        text, read_err = prima_con_mode.read_text_no_symlink(target)
+        self.assertIsNone(text)
+        self.assertEqual(read_err, f"UNSAFE_SYMLINK:{target}")
+
+        write_err = prima_con_mode.write_text_no_symlink(target, "0\n")
+        self.assertEqual(write_err, f"UNSAFE_SYMLINK:{target}")
+
+    def test_post_lstat_open_eloop_race_maps_to_unsafe_symlink(self) -> None:
+        reg_file = self.tmpdir / "con_mode"
+        reg_file.write_text("0\n", encoding="utf-8")
+        fake_reg_stat = os.stat_result((stat.S_IFREG | 0o600, 0, 0, 1, 0, 0, 0, 0, 0, 0))
+
+        with (
+            mock.patch.object(os, "lstat", return_value=fake_reg_stat),
+            mock.patch.object(
+                os,
+                "open",
+                side_effect=OSError(errno.ELOOP, "Too many levels of symbolic links"),
+            ),
+        ):
+            text, read_err = prima_con_mode.read_text_no_symlink(reg_file)
+            self.assertIsNone(text)
+            self.assertEqual(read_err, f"UNSAFE_SYMLINK:{reg_file}")
+
+            write_err = prima_con_mode.write_text_no_symlink(reg_file, "4\n")
+            self.assertEqual(write_err, f"UNSAFE_SYMLINK:{reg_file}")
+
+    def test_non_eloop_lstat_and_open_errors_preserve_open_error_token(self) -> None:
+        target = self.tmpdir / "restricted"
+        target.write_text("0\n", encoding="utf-8")
+        fake_reg_stat = os.stat_result((stat.S_IFREG | 0o600, 0, 0, 1, 0, 0, 0, 0, 0, 0))
+
+        with mock.patch.object(
+            os, "lstat", side_effect=OSError(errno.EACCES, "Permission denied")
+        ):
+            text, read_err = prima_con_mode.read_text_no_symlink(target)
+            self.assertIsNone(text)
+            self.assertEqual(read_err, f"OPEN_ERROR:{errno.EACCES}:{target}")
+            self.assertEqual(
+                prima_con_mode.write_text_no_symlink(target, "0\n"),
+                f"OPEN_ERROR:{errno.EACCES}:{target}",
+            )
+
+        with (
+            mock.patch.object(os, "lstat", return_value=fake_reg_stat),
+            mock.patch.object(
+                os, "open", side_effect=OSError(errno.EACCES, "Permission denied")
+            ),
+        ):
+            text, read_err = prima_con_mode.read_text_no_symlink(target)
+            self.assertIsNone(text)
+            self.assertEqual(read_err, f"OPEN_ERROR:{errno.EACCES}:{target}")
+            self.assertEqual(
+                prima_con_mode.write_text_no_symlink(target, "0\n"),
+                f"OPEN_ERROR:{errno.EACCES}:{target}",
+            )
+
+    def test_check_transport_safety_fails_closed_on_eloop_even_with_usb_adb_device(self) -> None:
+        loop_a = self.tmpdir / "usb_loop_a"
+        loop_b = self.tmpdir / "usb_loop_b"
+        os.symlink(loop_b, loop_a)
+        os.symlink(loop_a, loop_b)
+        loop_state = loop_a / "state"
+        loop_functions = loop_a / "functions"
+        valid_state = self.tmpdir / "valid_state"
+        valid_state.write_text("CONFIGURED\n", encoding="utf-8")
+        valid_functions = self.tmpdir / "valid_functions"
+        valid_functions.write_text("mtp,adb\n", encoding="utf-8")
+
+        adb_out = "List of devices attached\nHA0ABCDE\tdevice usb:1-1 product:p model:m\n"
+        seen_cmds: list[list[str]] = []
+
+        def tracking_runner(
+            cmd: Sequence[str], timeout_s: float = 5.0
+        ) -> prima_con_mode.CommandResult:
+            cmd_list = list(cmd)
+            seen_cmds.append(cmd_list)
+            if cmd_list == ["adb", "devices", "-l"]:
+                return prima_con_mode.CommandResult(returncode=0, stdout=adb_out)
+            return prima_con_mode.CommandResult(returncode=1)
+
+        # Real parent symlink loop on usb_state_path must fail closed and never call adb devices -l.
+        res_state = prima_con_mode.check_transport_safety(
+            env={},
+            usb_state_path=loop_state,
+            usb_functions_path=valid_functions,
+            command_runner=tracking_runner,
+        )
+        self.assertFalse(res_state["safe"])
+        self.assertFalse(res_state["usb_adb_verified"])
+        self.assertIsNone(res_state["verification_method"])
+        self.assertEqual(res_state["reason"], prima_con_mode.REASON_UNSAFE_SYMLINK)
+        self.assertEqual(res_state["symlink_error"], f"UNSAFE_SYMLINK:{loop_state}")
+        self.assertNotIn(["adb", "devices", "-l"], seen_cmds)
+
+        # Real parent symlink loop on usb_functions_path must also fail closed.
+        seen_cmds.clear()
+        res_func = prima_con_mode.check_transport_safety(
+            env={},
+            usb_state_path=valid_state,
+            usb_functions_path=loop_functions,
+            command_runner=tracking_runner,
+        )
+        self.assertFalse(res_func["safe"])
+        self.assertFalse(res_func["usb_adb_verified"])
+        self.assertIsNone(res_func["verification_method"])
+        self.assertEqual(res_func["reason"], prima_con_mode.REASON_UNSAFE_SYMLINK)
+        self.assertEqual(res_func["symlink_error"], f"UNSAFE_SYMLINK:{loop_functions}")
+        self.assertNotIn(["adb", "devices", "-l"], seen_cmds)
+
+        # Mocked O_NOFOLLOW os.open ELOOP race on usb_state_path must also fail closed.
+        seen_cmds.clear()
+        fake_reg_stat = os.stat_result((stat.S_IFREG | 0o600, 0, 0, 1, 0, 0, 0, 0, 0, 0))
+        with (
+            mock.patch.object(os, "lstat", return_value=fake_reg_stat),
+            mock.patch.object(
+                os,
+                "open",
+                side_effect=OSError(errno.ELOOP, "Too many levels of symbolic links"),
+            ),
+        ):
+            res_race = prima_con_mode.check_transport_safety(
+                env={},
+                usb_state_path=valid_state,
+                usb_functions_path=valid_functions,
+                command_runner=tracking_runner,
+            )
+        self.assertFalse(res_race["safe"])
+        self.assertFalse(res_race["usb_adb_verified"])
+        self.assertIsNone(res_race["verification_method"])
+        self.assertEqual(res_race["reason"], prima_con_mode.REASON_UNSAFE_SYMLINK)
+        self.assertEqual(res_race["symlink_error"], f"UNSAFE_SYMLINK:{valid_state}")
+        self.assertNotIn(["adb", "devices", "-l"], seen_cmds)
+
     def test_translate_sysfs_error_maps_not_regular_file(self) -> None:
         self.assertEqual(
             wmp._translate_sysfs_error("NOT_REGULAR_FILE:/tmp/fifo"),
