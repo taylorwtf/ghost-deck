@@ -721,6 +721,137 @@ class TestBandWaterfallRendering(unittest.TestCase):
         ]
         self.assertEqual(len(live_cells), 2, f"Expected 2 live heat cells, got: {live_cells}")
 
+    def test_wf_hover_border_and_crosshair_drawn_after_all_rows(self):
+        script = _build_replay_prefix() + """
+        M.wifi = [
+          { bssid: "aa:bb:cc:dd:ee:01", ssid: "Row0", mhz: 2412, rssi: -45, last: NOW_S - 10 },
+          { bssid: "aa:bb:cc:dd:ee:02", ssid: "Row1", mhz: 2437, rssi: -60, last: NOW_S - 10 },
+          { bssid: "aa:bb:cc:dd:ee:03", ssid: "Row2", mhz: 2462, rssi: -75, last: NOW_S - 10 },
+          { bssid: "aa:bb:cc:dd:ee:04", ssid: "Row3", mhz: 5180, rssi: -50, last: NOW_S - 10 },
+          { bssid: "aa:bb:cc:dd:ee:05", ssid: "Row4", mhz: 5220, rssi: -68, last: NOW_S - 10 }
+        ];
+        HISTS = {};
+        for (var r = 0; r < M.wifi.length; r++) {
+          HISTS["w:" + M.wifi[r].bssid] = [
+            [NOW_S - 10 * 60, -52 - r * 5],
+            [NOW_S - 25 * 60, -48 - r * 4]
+          ];
+        }
+        function runCase(hover) {
+          _WF_HOVER = hover;
+          opsByCanvas.wf.length = 0;
+          opsByCanvas.heat.length = 0;
+          drawFx2();
+          return {
+            ops: opsByCanvas.wf.slice(),
+            hoverAfter: _WF_HOVER ? { idx: _WF_HOVER.idx, mn: _WF_HOVER.mn } : null,
+            metaRows: _WF_META.rows.map(function(row){ return { y0: row.y0, y1: row.y1 }; }),
+            rh: _WF_META.rh,
+            topPad: _WF_META.topPad,
+            H: _WF_META.H
+          };
+        }
+        var out = {
+          row0: runCase({ idx: 0, mn: 25 }),
+          midRow: runCase({ idx: 2, mn: 25 }),
+          lastRow: runCase({ idx: 4, mn: 25 }),
+          gutter: runCase({ idx: 1, mn: -1 }),
+          outOfBounds: runCase({ idx: 99, mn: 10 }),
+          negativeIdx: runCase({ idx: -1, mn: 10 })
+        };
+        M.wifi = [];
+        out.standby = runCase({ idx: 0, mn: 10 });
+        console.log(JSON.stringify(out));
+        """
+        res = _run_node(script)
+
+        for label, hover_idx in (("row0", 0), ("midRow", 2), ("lastRow", 4)):
+            case = res[label]
+            ops = case["ops"]
+            row_y0 = case["metaRows"][hover_idx]["y0"]
+            row_y1 = case["metaRows"][hover_idx]["y1"]
+
+            divider_idxs = [
+                i for i, op in enumerate(ops)
+                if op["op"] == "stroke" and op["strokeStyle"] == "#0d1320"
+            ]
+            bar_idxs = [
+                i for i, op in enumerate(ops)
+                if op["op"] == "fillRect"
+                and op["x"] >= 192
+                and op["y"] >= case["topPad"]
+                and op["fillStyle"] != "rgba(45,204,211,0.16)"
+            ]
+            hov_row_bar_idxs = [
+                i for i in bar_idxs
+                if row_y0 <= ops[i]["y"] < row_y1
+            ]
+            hov_fill_idxs = [
+                i for i, op in enumerate(ops)
+                if op["op"] == "fillRect" and op["fillStyle"] == "rgba(45,204,211,0.16)"
+            ]
+            border_idxs = [
+                i for i, op in enumerate(ops)
+                if op["op"] == "strokeRect" and op["strokeStyle"] == "rgba(45,204,211,0.65)"
+            ]
+            crosshair_idxs = [
+                i for i, op in enumerate(ops)
+                if op["op"] == "stroke" and op["strokeStyle"] == "rgba(255,255,255,0.45)"
+            ]
+            header_bg_idxs = [
+                i for i, op in enumerate(ops)
+                if op["op"] == "fillRect"
+                and op["fillStyle"] == "#05080f"
+                and op["x"] == 0 and op["y"] == 0 and op["h"] == case["topPad"] - 1
+            ]
+
+            self.assertEqual(len(divider_idxs), 4, f"{label}: expected 4 row dividers")
+            self.assertGreater(len(bar_idxs), 0, f"{label}: expected RSSI bars")
+            self.assertGreater(len(hov_row_bar_idxs), 0, f"{label}: expected bars in hovered row")
+            self.assertEqual(len(hov_fill_idxs), 1, f"{label}: expected 1 hover row fill")
+            self.assertEqual(len(border_idxs), 1, f"{label}: expected 1 hover row border")
+            self.assertEqual(len(crosshair_idxs), 1, f"{label}: expected 1 crosshair stroke")
+            self.assertEqual(len(header_bg_idxs), 1, f"{label}: expected 1 top header bg")
+
+            # Hover fill precedes hovered row's bars
+            self.assertLess(hov_fill_idxs[0], min(hov_row_bar_idxs), f"{label}: hover fill must precede hovered row bars")
+
+            # Both border and crosshair come after every row divider and every RSSI bar, and before top axis header
+            last_row_paint = max(max(divider_idxs), max(bar_idxs))
+            self.assertGreater(border_idxs[0], last_row_paint, f"{label}: hover border must be drawn after all rows/dividers/bars")
+            self.assertGreater(crosshair_idxs[0], last_row_paint, f"{label}: crosshair must be drawn after all rows/dividers/bars")
+            self.assertLess(border_idxs[0], header_bg_idxs[0], f"{label}: hover border must precede top header")
+            self.assertLess(crosshair_idxs[0], header_bg_idxs[0], f"{label}: crosshair must precede top header")
+
+            # Verify border geometry matches hovered row and crosshair spans topPad..H
+            border_op = ops[border_idxs[0]]
+            self.assertAlmostEqual(border_op["y"], row_y0 + 0.5, places=3)
+            self.assertEqual(border_op["h"], max(1, case["rh"] - 1))
+            crosshair_op = ops[crosshair_idxs[0]]
+            self.assertEqual(crosshair_op["path"][0][2], case["topPad"])
+            self.assertEqual(crosshair_op["path"][1][2], case["H"])
+
+        # Left label gutter hover (_WF_HOVER.mn === -1): draws row border after all rows, no vertical crosshair
+        gutter_ops = res["gutter"]["ops"]
+        gutter_dividers = [i for i, op in enumerate(gutter_ops) if op["op"] == "stroke" and op["strokeStyle"] == "#0d1320"]
+        gutter_bars = [
+            i for i, op in enumerate(gutter_ops)
+            if op["op"] == "fillRect" and op["x"] >= 192 and op["y"] >= res["gutter"]["topPad"]
+            and op["fillStyle"] != "rgba(45,204,211,0.16)"
+        ]
+        gutter_borders = [i for i, op in enumerate(gutter_ops) if op["op"] == "strokeRect" and op["strokeStyle"] == "rgba(45,204,211,0.65)"]
+        gutter_crosshairs = [i for i, op in enumerate(gutter_ops) if op["op"] == "stroke" and op["strokeStyle"] == "rgba(255,255,255,0.45)"]
+        self.assertEqual(len(gutter_borders), 1)
+        self.assertGreater(gutter_borders[0], max(max(gutter_dividers), max(gutter_bars)))
+        self.assertEqual(gutter_crosshairs, [])
+
+        # Out-of-bounds, negative idx, and standby states clear _WF_HOVER and draw no border or crosshair
+        for empty_key in ("outOfBounds", "negativeIdx", "standby"):
+            self.assertIsNone(res[empty_key]["hoverAfter"], f"{empty_key}: expected _WF_HOVER cleared")
+            empty_ops = res[empty_key]["ops"]
+            self.assertFalse(any(op["op"] == "strokeRect" and op["strokeStyle"] == "rgba(45,204,211,0.65)" for op in empty_ops))
+            self.assertFalse(any(op["op"] == "stroke" and op["strokeStyle"] == "rgba(255,255,255,0.45)" for op in empty_ops))
+
 
 if __name__ == "__main__":
     unittest.main()

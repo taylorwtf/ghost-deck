@@ -5589,6 +5589,7 @@ function drawFx2(){
   var charW=(rh<11)?5.2:((W<480)?5.8:6.4);
   var maxChars=Math.max(8,Math.floor((wfLabW-10)/charW));
   var step=plotW/60,bw=Math.max(1,Math.ceil(step)-1);
+  var hovRowY=-1;
   for(var i=0;i<rows.length&&(topPad+i*rh)<H;i++){
    var r=rows[i];if(!r)continue;
    var pts=(r.bssid&&hsrc["w:"+r.bssid])?hsrc["w:"+r.bssid]:[];
@@ -5609,7 +5610,7 @@ function drawFx2(){
    if(fullLbl.length>maxChars)fullLbl=fullLbl.slice(0,maxChars-1)+"\u2026";
    _WF_META.rows.push({bssid:r.bssid||"",ssid:rawSsid,mhz:r.mhz,rssi:r.rssi,last:r.last,buck:buck,label:fullLbl,y0:rowY,y1:rowY+rh});
    var isHov=!!(_WF_HOVER&&_WF_HOVER.idx===i);
-   if(isHov){x.fillStyle="rgba(45,204,211,0.16)";x.fillRect(0,rowY,W,rh);}
+   if(isHov){hovRowY=rowY;x.fillStyle="rgba(45,204,211,0.16)";x.fillRect(0,rowY,W,rh);}
    if(i>0){x.strokeStyle="#0d1320";x.lineWidth=1;x.beginPath();x.moveTo(0,rowY+0.5);x.lineTo(W,rowY+0.5);x.stroke();}
    if(rh>=7){
     x.fillStyle=isHov?"#ffffff":"#c4cde0";x.font=lblFont;x.textAlign="left";x.textBaseline="middle";
@@ -5625,16 +5626,16 @@ function drawFx2(){
     x.fillRect(bx,by,bw,bh);
     if(tier.idx===3){x.fillStyle="#ffffff";x.fillRect(bx,by,bw,1);}
    }
-   if(isHov){
-    x.strokeStyle="rgba(45,204,211,0.65)";x.lineWidth=1;
-    x.strokeRect(0.5,rowY+0.5,Math.max(1,W-1),Math.max(1,rh-1));
-    if(_WF_HOVER.mn>=0&&_WF_HOVER.mn<60){
-     var hx=Math.max(plotX,Math.min(W-1,Math.round(W-(_WF_HOVER.mn+0.5)*step)))+0.5;
-     x.strokeStyle="rgba(255,255,255,0.45)";x.beginPath();x.moveTo(hx,topPad);x.lineTo(hx,H);x.stroke();
-    }
+  }
+  if(_WF_HOVER&&(_WF_HOVER.idx<0||_WF_HOVER.idx>=_WF_META.rows.length))_WF_HOVER=null;
+  if(_WF_HOVER&&hovRowY>=0){
+   x.strokeStyle="rgba(45,204,211,0.65)";x.lineWidth=1;
+   x.strokeRect(0.5,hovRowY+0.5,Math.max(1,W-1),Math.max(1,rh-1));
+   if(typeof _WF_HOVER.mn==="number"&&_WF_HOVER.mn>=0&&_WF_HOVER.mn<60){
+    var hx=Math.max(plotX,Math.min(W-1,Math.round(W-(_WF_HOVER.mn+0.5)*step)))+0.5;
+    x.strokeStyle="rgba(255,255,255,0.45)";x.beginPath();x.moveTo(hx,topPad);x.lineTo(hx,H);x.stroke();
    }
   }
-  if(_WF_HOVER&&_WF_HOVER.idx>=_WF_META.rows.length)_WF_HOVER=null;
  }
  x.fillStyle="#05080f";x.fillRect(0,0,W,topPad-1);
  x.strokeStyle="#1a2234";x.lineWidth=1;x.beginPath();x.moveTo(0,topPad-0.5);x.lineTo(W,topPad-0.5);x.stroke();
