@@ -10,12 +10,38 @@ import math
 from typing import Any, Callable, Optional
 
 
+_MAX_INT_REPR_BITS = 256
+
+
+def _format_invalid_value(value: Any, *, max_len: int = 80) -> str:
+    """Return a bounded, safe string representation of an invalid numeric input.
+
+    Summarizes huge integers by sign and bit length without invoking
+    ``int.__repr__`` so values exceeding ``sys.get_int_max_str_digits()``
+    never trigger a secondary ``ValueError`` during error formatting.
+    """
+    if isinstance(value, int) and not isinstance(value, bool):
+        bits = value.bit_length()
+        if bits > _MAX_INT_REPR_BITS:
+            sign = "-" if value < 0 else ""
+            return f"<{sign}{type(value).__name__} ({bits} bits)>"
+        return repr(value)
+    try:
+        rendered = repr(value)
+    except Exception:
+        return f"<{type(value).__name__}>"
+    if len(rendered) > max_len:
+        return f"{rendered[: max_len - 3]}..."
+    return rendered
+
+
 def parse_finite_float(value: Any, *, allow_str: bool = False) -> Optional[float]:
     """Parse ``value`` as a finite float, or return ``None`` if invalid.
 
-    Always rejects ``None``, ``bool``, ``NaN``, and ``+/-Inf``. By default only
-    accepts numeric ``int``/``float`` inputs (strict JSON number semantics);
-    set ``allow_str=True`` to also parse numeric strings.
+    Always rejects ``None``, ``bool``, ``NaN``, ``+/-Inf``, and oversized
+    integers that overflow float conversion. By default only accepts numeric
+    ``int``/``float`` inputs (strict JSON number semantics); set
+    ``allow_str=True`` to also parse numeric strings.
     """
     if value is None or isinstance(value, bool):
         return None
@@ -23,7 +49,7 @@ def parse_finite_float(value: Any, *, allow_str: bool = False) -> Optional[float
         return None
     try:
         parsed = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     if not math.isfinite(parsed):
         return None
@@ -36,10 +62,14 @@ def require_finite_float(value: Any, name: str = "value") -> float:
         raise ValueError(f"Invalid {name}: boolean value {value!r} is not allowed")
     try:
         fval = float(value)
-    except (TypeError, ValueError) as exc:
-        raise ValueError(f"Invalid {name}: expected finite float, got {value!r}") from exc
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(
+            f"Invalid {name}: expected finite float, got {_format_invalid_value(value)}"
+        ) from exc
     if not math.isfinite(fval):
-        raise ValueError(f"Invalid {name}: non-finite float {value!r} is not allowed")
+        raise ValueError(
+            f"Invalid {name}: non-finite float {_format_invalid_value(value)} is not allowed"
+        )
     return fval
 
 
@@ -47,7 +77,9 @@ def require_positive_float(value: Any, name: str = "value") -> float:
     """Validate and return a finite, non-boolean float strictly greater than 0.0."""
     fval = require_finite_float(value, name)
     if fval <= 0.0:
-        raise ValueError(f"Invalid {name}: must be > 0, got {value!r}")
+        raise ValueError(
+            f"Invalid {name}: must be > 0, got {_format_invalid_value(value)}"
+        )
     return fval
 
 
@@ -55,7 +87,9 @@ def require_non_negative_float(value: Any, name: str = "value") -> float:
     """Validate and return a finite, non-boolean float >= 0.0."""
     fval = require_finite_float(value, name)
     if fval < 0.0:
-        raise ValueError(f"Invalid {name}: must be >= 0, got {value!r}")
+        raise ValueError(
+            f"Invalid {name}: must be >= 0, got {_format_invalid_value(value)}"
+        )
     return fval
 
 
@@ -85,9 +119,13 @@ def require_bounded_float(
             fval = float(max_value)
         return fval
     if min_value is not None and fval < min_value:
-        raise ValueError(f"Invalid {name}: must be >= {min_value}, got {value!r}")
+        raise ValueError(
+            f"Invalid {name}: must be >= {min_value}, got {_format_invalid_value(value)}"
+        )
     if max_value is not None and fval > max_value:
-        raise ValueError(f"Invalid {name}: must be <= {max_value}, got {value!r}")
+        raise ValueError(
+            f"Invalid {name}: must be <= {max_value}, got {_format_invalid_value(value)}"
+        )
     return fval
 
 

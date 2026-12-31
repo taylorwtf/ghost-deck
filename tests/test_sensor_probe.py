@@ -4159,6 +4159,62 @@ class TestSharedNumericValidation(unittest.TestCase):
         with self.assertRaises(argparse.ArgumentTypeError):
             bounded("1.5")
 
+    def test_oversized_integers_return_none_or_raise_bounded_value_error(self) -> None:
+        huge_pos = json.loads("1" + "0" * 400)
+        huge_neg = json.loads("-1" + "0" * 400)
+        str_digit_limit = getattr(sys, "get_int_max_str_digits", lambda: 4300)()
+        over_str_limit_pos = 10 ** (str_digit_limit + 100)
+        over_str_limit_neg = -over_str_limit_pos
+
+        for bad in (huge_pos, huge_neg, over_str_limit_pos, over_str_limit_neg):
+            self.assertIsNone(parse_finite_float(bad))
+            self.assertIsNone(parse_finite_float(bad, allow_str=True))
+
+        for bad_str in ("1" + "0" * 400, "-1" + "0" * 400):
+            self.assertIsNone(parse_finite_float(bad_str))
+            self.assertIsNone(parse_finite_float(bad_str, allow_str=True))
+
+        bounded = argparse_bounded_float(min_value=0.0, max_value=1.0, name="alpha")
+        for bad in (huge_pos, huge_neg, over_str_limit_pos, over_str_limit_neg):
+            with self.assertRaises(ValueError) as ctx:
+                require_finite_float(bad, "param")
+            self.assertIsInstance(ctx.exception.__cause__, OverflowError)
+            msg = str(ctx.exception)
+            self.assertNotIn("Exceeds the limit", msg)
+            self.assertLess(len(msg), 200)
+
+            with self.assertRaises(ValueError):
+                require_positive_float(bad, "param")
+            with self.assertRaises(ValueError):
+                require_non_negative_float(bad, "param")
+            with self.assertRaises(ValueError):
+                require_bounded_float(bad, "param", min_value=0.0, max_value=1.0, clamp=False)
+            with self.assertRaises(ValueError):
+                require_bounded_float(bad, "param", min_value=0.0, max_value=1.0, clamp=True)
+
+            # CLI converters also reject oversized integer values and strings without OverflowError
+            with self.assertRaises(argparse.ArgumentTypeError):
+                argparse_finite_float(bad)  # type: ignore[arg-type]
+            with self.assertRaises(argparse.ArgumentTypeError):
+                argparse_positive_float(bad)  # type: ignore[arg-type]
+            with self.assertRaises(argparse.ArgumentTypeError):
+                argparse_non_negative_float(bad)  # type: ignore[arg-type]
+            with self.assertRaises(argparse.ArgumentTypeError):
+                bounded(bad)  # type: ignore[arg-type]
+
+        for bad_str in ("1" + "0" * 400, "-1" + "0" * 400, "1" + "0" * (str_digit_limit + 100)):
+            with self.assertRaises(ValueError) as ctx:
+                require_finite_float(bad_str, "param")
+            self.assertLess(len(str(ctx.exception)), 200)
+            with self.assertRaises(argparse.ArgumentTypeError):
+                argparse_finite_float(bad_str)
+            with self.assertRaises(argparse.ArgumentTypeError):
+                argparse_positive_float(bad_str)
+            with self.assertRaises(argparse.ArgumentTypeError):
+                argparse_non_negative_float(bad_str)
+            with self.assertRaises(argparse.ArgumentTypeError):
+                bounded(bad_str)
+
 
 class TestSensorProbeNumericBoundaryValidation(unittest.TestCase):
     """Regression tests for non-finite, bool, and shutdown-fallback boundaries."""
@@ -4264,6 +4320,43 @@ class TestSensorProbeNumericBoundaryValidation(unittest.TestCase):
         self.assertEqual(snap.status, STATUS_STANDBY_BRIDGE_STALE)
         for stype in ("accel", "gyro", "mag", "baro"):
             self.assertEqual(snap.sensors[stype].status, STATUS_STANDBY_BRIDGE_STALE)
+
+    def test_sensor_bridge_backend_handles_oversized_json_integers_without_overflow(self) -> None:
+        now = 1700010000.0
+        bridge_path = os.path.join(self.bridge_dir, "sensor_bridge.json")
+        backend = SensorBridgeBackend(bridge_dir=self.bridge_dir, stale_sec=5.0)
+
+        # Oversized positive and negative JSON integers in top-level ts -> STANDBY_BRIDGE_INVALID
+        for huge_num in ("1" + "0" * 400, "-1" + "0" * 400):
+            raw_json = (
+                '{"ts": ' + huge_num + ', "status": "LIVE", '
+                '"source": "android_sensor_manager", '
+                '"coordinate_frame": "body_flu"}'
+            )
+            _write_file(bridge_path, raw_json)
+            snap = backend.read_snapshot(now=now)
+            self.assertEqual(snap.status, STATUS_STANDBY_BRIDGE_INVALID)
+            self.assertEqual(snap.error, "missing_or_invalid_ts")
+
+        # Oversized JSON integer in stale_after_s -> STANDBY_BRIDGE_INVALID
+        payload = self._valid_bridge_payload(now)
+        payload["stale_after_s"] = 10**400
+        _write_file(bridge_path, json.dumps(payload))
+        snap = backend.read_snapshot(now=now)
+        self.assertEqual(snap.status, STATUS_STANDBY_BRIDGE_INVALID)
+        self.assertEqual(snap.error, "invalid_stale_after_s")
+
+        # Oversized JSON integer in sensor axis -> sensor marked STANDBY_BRIDGE_INVALID
+        payload = self._valid_bridge_payload(now)
+        payload["accel"]["x"] = -10**400
+        _write_file(bridge_path, json.dumps(payload))
+        snap = backend.read_snapshot(now=now)
+        self.assertEqual(snap.sensors["accel"].status, STATUS_STANDBY_BRIDGE_INVALID)
+
+        # Oversized now parameter raises ValueError instead of OverflowError
+        for bad_now in (10**400, -10**400):
+            with self.assertRaises(ValueError):
+                backend.read_snapshot(now=bad_now)  # type: ignore[arg-type]
 
     def test_daemon_init_and_run_reject_invalid_params_before_lock(self) -> None:
         state_file = os.path.join(self.tmpdir, "sensor_state.json")

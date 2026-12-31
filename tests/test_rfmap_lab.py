@@ -6673,6 +6673,24 @@ class TestRfmapNumericAndCliBoundaryValidation(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         ScorerConfig(**{field_name: bad})
 
+        # Oversized positive and negative integers raise bounded ValueError, not OverflowError
+        float_fields = (
+            "max_stale_sec",
+            "min_std_dbm",
+            "min_perturbation_std",
+            "quiet_energy_threshold",
+            "occupied_prob_threshold",
+            "cosine_weight",
+            "bayes_weight",
+            "fresnel_alpha",
+        )
+        for field_name in float_fields:
+            for bad in (10**400, -10**400, 10**5000):
+                with self.subTest(field=field_name, bits=bad.bit_length()):
+                    with self.assertRaises(ValueError) as ctx:
+                        ScorerConfig(**{field_name: bad})
+                    self.assertLess(len(str(ctx.exception)), 200)
+
     def test_scorer_staleness_guard_fails_closed_on_non_finite_now_and_mutated_config(
         self,
     ) -> None:
