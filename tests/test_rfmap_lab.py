@@ -3642,6 +3642,88 @@ class TestLiveWpaSamplerAndWorkerLifecycle(unittest.TestCase):
                 scan_settle_s=-0.1,
             )
 
+    def test_fetch_scan_rows_propagates_scan_results_fail_and_socket_errors(self) -> None:
+        from deck.lab.wifi_motion_lab import WpaSignalClient
+
+        mono = [100.0]
+        wall = [1_750_000_000.0]
+
+        def _advance(sec: float) -> None:
+            mono[0] += sec
+            wall[0] += sec
+
+        client = WpaSignalClient(sock_path="/nonexistent/wlan0")
+        scan_results_reply = {"raw": "FAIL\n"}
+
+        def _fake_send(cmd: bytes, bufsize: int = 4096) -> Tuple[Optional[str], Optional[str]]:
+            if cmd == b"SCAN":
+                return "OK\n", None
+            if cmd == b"SCAN_RESULTS":
+                return scan_results_reply["raw"], None
+            return None, "WPA_SOCKET_ERROR"
+
+        client._send_command = _fake_send  # type: ignore[method-assign]
+
+        with rfmap_live_wpa.LiveWpaSampler(
+            client=client,
+            min_scan_interval_s=2.0,
+            scan_settle_s=0.0,
+            monotonic_fn=lambda: mono[0],
+            time_fn=lambda: wall[0],
+            sleep_fn=_advance,
+        ) as sampler:
+            # FAIL -> WPA_SCAN_RESULTS_FAIL (not masked as WPA_SCAN_RESULTS_EMPTY)
+            rows, err, fresh = sampler.fetch_scan_rows()
+            self.assertIsNone(rows)
+            self.assertEqual(err, "WPA_SCAN_RESULTS_FAIL")
+            self.assertFalse(fresh)
+            self.assertEqual(sampler.last_error, "WPA_SCAN_RESULTS_FAIL")
+
+            # ERR -> WPA_SOCKET_ERROR
+            _advance(2.0)
+            scan_results_reply["raw"] = "ERR timeout\n"
+            rows, err, fresh = sampler.fetch_scan_rows()
+            self.assertIsNone(rows)
+            self.assertEqual(err, "WPA_SOCKET_ERROR")
+            self.assertFalse(fresh)
+            self.assertEqual(sampler.last_error, "WPA_SOCKET_ERROR")
+
+            # UNKNOWN COMMAND -> WPA_SCAN_RESULTS_FAIL
+            _advance(2.0)
+            scan_results_reply["raw"] = "UNKNOWN COMMAND\n"
+            rows, err, fresh = sampler.fetch_scan_rows()
+            self.assertIsNone(rows)
+            self.assertEqual(err, "WPA_SCAN_RESULTS_FAIL")
+            self.assertFalse(fresh)
+            self.assertEqual(sampler.last_error, "WPA_SCAN_RESULTS_FAIL")
+
+            # Header-only empty scan -> genuine WPA_SCAN_RESULTS_EMPTY
+            _advance(2.0)
+            scan_results_reply["raw"] = "bssid / frequency / signal level / flags / ssid\n"
+            rows, err, fresh = sampler.fetch_scan_rows()
+            self.assertIsNone(rows)
+            self.assertEqual(err, "WPA_SCAN_RESULTS_EMPTY")
+            self.assertFalse(fresh)
+            self.assertEqual(sampler.last_error, "WPA_SCAN_RESULTS_EMPTY")
+
+            # Valid scan establishes observations, then empty reply -> fatal WPA_EMPTY_REPLY (NO_RF_INPUT)
+            _advance(2.0)
+            scan_results_reply["raw"] = (
+                "bssid / frequency / signal level / flags / ssid\n"
+                "aa:bb:cc:dd:ee:01\t5180\t-55\t[ESS]\tOffice5G\n"
+            )
+            obs, ts = sampler.sample_observations()
+            self.assertIsNotNone(obs)
+            self.assertIsNotNone(ts)
+            self.assertIsNone(sampler.last_error)
+
+            _advance(2.0)
+            scan_results_reply["raw"] = ""
+            obs_err, ts_err = sampler.sample_observations()
+            self.assertIsNone(obs_err)
+            self.assertIsNone(ts_err)
+            self.assertEqual(sampler.last_error, "WPA_EMPTY_REPLY")
+
     def test_worker_daemon_closes_socket_on_keyboard_interrupt_lock_contention_and_error(
         self,
     ) -> None:

@@ -2767,6 +2767,166 @@ class TestSocketFallbackRotationAndCli(unittest.TestCase):
         self.assertEqual(doc_rec2["link_status"], "LIVE")
         self.assertEqual(sampler._last_scan_mono, 16.0)
 
+    def test_query_scan_results_classifies_error_replies_and_preserves_valid_empty_scan(self):
+        client = wml.WpaSignalClient(sock_path="/nonexistent/wlan0")
+        responses = [
+            ("FAIL\n", None),
+            ("FAIL-BUSY\n", None),
+            ("ERR timeout\n", None),
+            ("ERR\n", None),
+            ("UNKNOWN COMMAND\n", None),
+            ("", None),
+            ("   \n\t ", None),
+            ("bssid / frequency / signal level / flags / ssid\n", None),
+            (
+                "bssid / frequency / signal level / flags / ssid\n"
+                "aa:bb:cc:dd:ee:01\t2412\t-50\t[ESS]\tFAIL\n"
+                "aa:bb:cc:dd:ee:02\t5180\t-60\t[ESS]\tERR\n",
+                None,
+            ),
+        ]
+        idx = {"i": 0}
+
+        def _fake_send(_cmd, bufsize=65535):
+            resp = responses[idx["i"]]
+            idx["i"] += 1
+            return resp
+
+        client._send_command = _fake_send  # type: ignore[method-assign]
+
+        self.assertEqual(client.query_scan_results(), (None, "WPA_SCAN_RESULTS_FAIL"))
+        self.assertEqual(client.query_scan_results(), (None, "WPA_SCAN_RESULTS_FAIL"))
+        self.assertEqual(client.query_scan_results(), (None, "WPA_SOCKET_ERROR"))
+        self.assertEqual(client.query_scan_results(), (None, "WPA_SOCKET_ERROR"))
+        self.assertEqual(client.query_scan_results(), (None, "WPA_SCAN_RESULTS_FAIL"))
+        self.assertEqual(client.query_scan_results(), (None, "WPA_EMPTY_REPLY"))
+        self.assertEqual(client.query_scan_results(), (None, "WPA_EMPTY_REPLY"))
+        self.assertEqual(client.query_scan_results(), ([], None))
+
+        rows, err = client.query_scan_results()
+        self.assertIsNone(err)
+        self.assertIsNotNone(rows)
+        assert rows is not None
+        by_bssid = {r["bssid"]: r for r in rows}
+        self.assertEqual(by_bssid["aa:bb:cc:dd:ee:01"]["ssid"], "FAIL")
+        self.assertEqual(by_bssid["aa:bb:cc:dd:ee:02"]["ssid"], "ERR")
+
+    def test_unassociated_scan_aborts_on_socket_unavailable_empty_reply_and_scan_results_fail(self):
+        td = tempfile.mkdtemp(prefix="mlab_unassoc_sock_errs_")
+        self.addCleanup(shutil.rmtree, td, True)
+        missing_proc = os.path.join(td, "no_wireless")
+        state_file = os.path.join(td, "wifi_motion_state.json")
+        events_file = os.path.join(td, "wifi_motion_events.jsonl")
+
+        rows = [
+            {"bssid": "aa:bb:cc:dd:ee:01", "freq": 5180, "rssi_dbm": -55.0},
+            {"bssid": "aa:bb:cc:dd:ee:02", "freq": 2437, "rssi_dbm": -62.0},
+        ]
+
+        class StubWpaClient:
+            def __init__(self):
+                self.signal_poll = (None, "WIFI_DISCONNECTED")
+                self.scan_resp = (True, None)
+                self.results_resp = (rows, None)
+                self.trigger_calls = 0
+
+            def query_signal_poll(self):
+                return self.signal_poll
+
+            def trigger_scan(self):
+                self.trigger_calls += 1
+                return self.scan_resp
+
+            def query_scan_results(self):
+                return self.results_resp
+
+            def query_status(self):
+                return {"wpa_state": "DISCONNECTED"}, None
+
+            def close(self):
+                pass
+
+        client = StubWpaClient()
+        clock = {"t": 0.0}
+        sampler = wml.RssiSampler(
+            wpa_client=client,
+            proc_wireless_path=missing_proc,
+            iface="wlan0",
+            unassociated_scan_mode=True,
+            scan_interval_s=5.0,
+            monotonic_fn=lambda: clock["t"],
+        )
+        detector = wml.MotionDetector(
+            wml.DetectorConfig(ambient_warmup_samples=2, ambient_short_window_s=20.0)
+        )
+        writer = wml.RotatingJsonlWriter(events_file, max_total_bytes=16384, backup_count=1)
+        daemon = wml.WifiMotionLabDaemon(
+            sampler=sampler,
+            detector=detector,
+            state_path=state_file,
+            events_writer=writer,
+            poll_hz=2.0,
+            log_samples=False,
+            monotonic_fn=lambda: clock["t"],
+        )
+
+        # t=0.0: Healthy scan populates ambient cache
+        doc0 = daemon.step()
+        self.assertEqual(doc0["link_status"], "LIVE")
+        self.assertIsNotNone(sampler._last_ambient_rows)
+        self.assertEqual(sampler._last_scan_mono, 0.0)
+
+        # t=5.0: trigger_scan returns WPA_SOCKET_UNAVAILABLE -> clears cache, does not advance _last_scan_mono
+        clock["t"] = 5.0
+        client.scan_resp = (False, "WPA_SOCKET_UNAVAILABLE")
+        doc_unavail = daemon.step()
+        self.assertEqual(doc_unavail["state"], "STANDBY")
+        self.assertEqual(doc_unavail["reason"], "WPA_SOCKET_UNAVAILABLE")
+        self.assertIsNone(sampler._last_ambient_rows)
+        self.assertEqual(sampler._last_scan_mono, 0.0)
+
+        # t=5.5: trigger_scan returns WPA_EMPTY_REPLY -> clears cache, does not advance _last_scan_mono
+        clock["t"] = 5.5
+        client.scan_resp = (False, "WPA_EMPTY_REPLY")
+        doc_empty = daemon.step()
+        self.assertEqual(doc_empty["state"], "STANDBY")
+        self.assertEqual(doc_empty["reason"], "WPA_EMPTY_REPLY")
+        self.assertIsNone(sampler._last_ambient_rows)
+        self.assertEqual(sampler._last_scan_mono, 0.0)
+
+        # t=6.0: Socket recovers -> immediate retry because _last_scan_mono stayed at 0.0
+        clock["t"] = 6.0
+        client.scan_resp = (True, None)
+        doc_rec = daemon.step()
+        self.assertEqual(doc_rec["link_status"], "LIVE")
+        self.assertEqual(sampler._last_scan_mono, 6.0)
+
+        # t=11.0: trigger_scan succeeds, query_scan_results returns WPA_SCAN_RESULTS_FAIL
+        clock["t"] = 11.0
+        client.results_resp = (None, "WPA_SCAN_RESULTS_FAIL")
+        calls_before = client.trigger_calls
+        doc_fail = daemon.step()
+        self.assertEqual(client.trigger_calls, calls_before + 1)
+        self.assertEqual(doc_fail["state"], "STANDBY")
+        self.assertEqual(doc_fail["reason"], "WPA_SCAN_RESULTS_FAIL")
+        self.assertIsNone(sampler._last_ambient_rows)
+        self.assertEqual(sampler._last_scan_mono, 11.0)
+
+        # t=12.0: Sub-interval tick returns SCAN_INTERVAL_WAIT without replaying empty rows or flooding SCAN
+        clock["t"] = 12.0
+        doc_wait = daemon.step()
+        self.assertEqual(doc_wait["state"], "STANDBY")
+        self.assertEqual(doc_wait["reason"], "SCAN_INTERVAL_WAIT")
+        self.assertEqual(client.trigger_calls, calls_before + 1)
+
+        # t=16.0: Genuine zero-AP scan ([], None) maps to INSUFFICIENT_AMBIENT_BSS
+        clock["t"] = 16.0
+        client.results_resp = ([], None)
+        doc_zero_ap = daemon.step()
+        self.assertEqual(doc_zero_ap["state"], "STANDBY")
+        self.assertEqual(doc_zero_ap["reason"], "INSUFFICIENT_AMBIENT_BSS")
+        self.assertEqual(sampler._last_ambient_rows, [])
+
     def test_unassociated_to_associated_to_unassociated_invalidates_scan_cache(self):
         td = tempfile.mkdtemp(prefix="mlab_mode_switch_")
         self.addCleanup(shutil.rmtree, td, True)

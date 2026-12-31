@@ -598,6 +598,13 @@ class WpaSignalClient:
         raw, err = self._send_command(b"SCAN_RESULTS", bufsize=65535)
         if err is not None or raw is None:
             return None, err
+        stripped = raw.strip()
+        if not stripped:
+            return None, "WPA_EMPTY_REPLY"
+        if stripped.startswith("ERR"):
+            return None, "WPA_SOCKET_ERROR"
+        if stripped.startswith(("FAIL", "UNKNOWN COMMAND")):
+            return None, "WPA_SCAN_RESULTS_FAIL"
         return parse_scan_results(raw), None
 
 
@@ -648,7 +655,13 @@ class RssiSampler:
 
         # Trigger active SCAN at most once per scan_interval_s to avoid starving rf_collector.py
         _ok, scan_err = self.wpa_client.trigger_scan()
-        if scan_err in ("WPA_SOCKET_MOUNT_MISSING", "WPA_CTRL_UNRESPONSIVE", "WPA_CTRL_TRUNCATED"):
+        if scan_err in (
+            "WPA_SOCKET_MOUNT_MISSING",
+            "WPA_CTRL_UNRESPONSIVE",
+            "WPA_CTRL_TRUNCATED",
+            "WPA_SOCKET_UNAVAILABLE",
+            "WPA_EMPTY_REPLY",
+        ):
             self._last_ambient_rows = None
             return None, scan_err
 

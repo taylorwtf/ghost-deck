@@ -55,6 +55,7 @@ FATAL_WPA_ERRORS = frozenset(
         "WPA_SOCKET_MOUNT_MISSING",
         "WPA_CTRL_UNRESPONSIVE",
         "WPA_CTRL_TRUNCATED",
+        "WPA_EMPTY_REPLY",
     }
 )
 
