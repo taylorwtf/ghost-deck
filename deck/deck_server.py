@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # deck_server.py - native-chroot telemetry server for TB-X704V deck
 # Serves /index.html on :8400 and /api/telemetry + /api/action. All values real sysfs/procfs.
-import base64, contextlib, errno, glob, hashlib, hmac, html, ipaddress, json, logging, math, os, re, secrets, select, shutil, signal, socket, sqlite3, stat, subprocess, sys, tempfile, threading, time
+import base64, contextlib, datetime, errno, glob, hashlib, hmac, html, ipaddress, json, logging, math, os, re, secrets, select, shutil, signal, socket, sqlite3, stat, subprocess, sys, tempfile, threading, time
 from collections import OrderedDict, deque
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -3836,24 +3836,16 @@ _HIST_ROWS_CACHE = {}
 
 
 def _local_day_windows_7d(now=None):
-    """Return local calendar-day (lo, hi, strict_lo) bounds from now-7d through today."""
+    """Return local calendar-day (lo, hi, strict_lo) bounds for the last 7 local calendar days (today-6d through today)."""
     now_ts = time.time() if now is None else float(now)
-    cutoff = now_ts - 7 * 86400
-    start_lt = time.localtime(cutoff)
-    y, m, d = start_lt.tm_year, start_lt.tm_mon, start_lt.tm_mday
-    windows = []
-    day_idx = 0
-    cur_lo = cutoff
-    strict_lo = True
-    while True:
-        day_idx += 1
-        next_mid = time.mktime((y, m, d + day_idx, 0, 0, 0, 0, 0, -1))
-        windows.append((cur_lo, next_mid, strict_lo))
-        if next_mid > now_ts:
-            break
-        cur_lo = next_mid
-        strict_lo = False
-    return windows
+    now_lt = time.localtime(now_ts)
+    today = datetime.date(now_lt.tm_year, now_lt.tm_mon, now_lt.tm_mday)
+    start_day = today - datetime.timedelta(days=6)
+    midnights = [
+        time.mktime((day.year, day.month, day.day, 0, 0, 0, 0, 0, -1))
+        for day in (start_day + datetime.timedelta(days=offset) for offset in range(8))
+    ]
+    return [(midnights[i], midnights[i + 1], False) for i in range(7)]
 
 
 def _count_active_days_7d(conn, key, now=None):

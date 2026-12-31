@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Regression tests for indexed queries in /api/contact and /api/meta."""
 
+import datetime
 import json
 import os
 import shutil
@@ -63,8 +64,13 @@ def _init_fleet_db(db_path, with_rssi_hist_keys=True, populate_trigger=True):
 
 
 def _ref_active_days_7d(timestamps, now_ts):
-    cutoff = now_ts - 7 * 86400
-    return len({time.strftime("%Y%m%d", time.localtime(ts)) for ts in timestamps if ts > cutoff})
+    now_lt = time.localtime(now_ts)
+    today = datetime.date(now_lt.tm_year, now_lt.tm_mon, now_lt.tm_mday)
+    start_day = today - datetime.timedelta(days=6)
+    end_day = today + datetime.timedelta(days=1)
+    lo = time.mktime((start_day.year, start_day.month, start_day.day, 0, 0, 0, 0, 0, -1))
+    hi = time.mktime((end_day.year, end_day.month, end_day.day, 0, 0, 0, 0, 0, -1))
+    return len({time.strftime("%Y%m%d", time.localtime(ts)) for ts in timestamps if lo <= ts < hi})
 
 
 class TestContactAndMetaIndexedQueries(unittest.TestCase):
@@ -126,19 +132,20 @@ class TestContactAndMetaIndexedQueries(unittest.TestCase):
                     time.tzset()
 
                 # 1) Spring-forward DST (2026-03-08 02:00 PST -> 03:00 PDT).
-                # now = 2026-03-09 00:30:00 PDT => cutoff = 2026-03-01 23:30:00 PST (9 local calendar days!).
+                # now = 2026-03-09 00:30:00 PDT => 7 local calendar days: 2026-03-03 through 2026-03-09.
                 now_spring = time.mktime((2026, 3, 9, 0, 30, 0, 0, 0, -1))
-                cutoff_spring = now_spring - 7 * 86400
+                spring_windows = deck_server._local_day_windows_7d(now=now_spring)
+                self.assertEqual(len(spring_windows), 7)
+                self.assertTrue(all(strict_lo is False for _, _, strict_lo in spring_windows))
+                start_spring = time.mktime((2026, 3, 3, 0, 0, 0, 0, 0, -1))
                 spring_samples = [
-                    cutoff_spring - 1.0,  # excluded (before cutoff)
-                    cutoff_spring,  # excluded (strict ts > cutoff)
-                    cutoff_spring + 60.0,  # 2026-03-01 23:31 PST (day 1)
-                    time.mktime((2026, 3, 2, 0, 0, 0, 0, 0, -1)),  # exact midnight (day 2)
-                    time.mktime((2026, 3, 2, 23, 59, 59, 0, 0, -1)),  # duplicate day 2
-                    time.mktime((2026, 3, 5, 12, 0, 0, 0, 0, -1)),  # day 3
-                    time.mktime((2026, 3, 8, 1, 30, 0, 0, 0, -1)),  # DST day before jump (day 4)
-                    time.mktime((2026, 3, 8, 3, 30, 0, 0, 0, -1)),  # DST day after jump (same day 4)
-                    time.mktime((2026, 3, 9, 0, 15, 0, 0, 0, -1)),  # today (day 5)
+                    start_spring - 1.0,  # 2026-03-02 23:59:59 PST (excluded)
+                    start_spring,  # 2026-03-03 00:00:00 PST exact midnight (day 1)
+                    time.mktime((2026, 3, 3, 23, 59, 59, 0, 0, -1)),  # duplicate day 1
+                    time.mktime((2026, 3, 5, 12, 0, 0, 0, 0, -1)),  # day 2
+                    time.mktime((2026, 3, 8, 1, 30, 0, 0, 0, -1)),  # DST day before jump (day 3)
+                    time.mktime((2026, 3, 8, 3, 30, 0, 0, 0, -1)),  # DST day after jump (same day 3)
+                    time.mktime((2026, 3, 9, 0, 15, 0, 0, 0, -1)),  # today (day 4)
                 ]
                 key_s = "w:aa:bb:cc:dd:ee:01"
                 conn.executemany(
@@ -150,15 +157,18 @@ class TestContactAndMetaIndexedQueries(unittest.TestCase):
                     deck_server._count_active_days_7d(conn, key_s, now=now_spring),
                     _ref_active_days_7d(spring_samples, now_spring),
                 )
-                self.assertEqual(deck_server._count_active_days_7d(conn, key_s, now=now_spring), 5)
+                self.assertEqual(deck_server._count_active_days_7d(conn, key_s, now=now_spring), 4)
 
                 # 2) Fall-back DST (2026-11-01 02:00 PDT -> 01:00 PST).
-                # now = 2026-11-02 23:30:00 PST => cutoff = 2026-10-27 00:30:00 PDT (7 local calendar days).
+                # now = 2026-11-02 23:30:00 PST => 7 local calendar days: 2026-10-27 through 2026-11-02.
                 now_fall = time.mktime((2026, 11, 2, 23, 30, 0, 0, 0, -1))
-                cutoff_fall = now_fall - 7 * 86400
+                fall_windows = deck_server._local_day_windows_7d(now=now_fall)
+                self.assertEqual(len(fall_windows), 7)
+                self.assertTrue(all(strict_lo is False for _, _, strict_lo in fall_windows))
+                start_fall = time.mktime((2026, 10, 27, 0, 0, 0, 0, 0, -1))
                 fall_samples = [
-                    cutoff_fall,  # excluded
-                    cutoff_fall + 10.0,  # 2026-10-27 (day 1)
+                    start_fall - 1.0,  # 2026-10-26 23:59:59 PDT (excluded)
+                    start_fall,  # 2026-10-27 00:00:00 PDT exact midnight (day 1)
                     time.mktime((2026, 11, 1, 1, 30, 0, 0, 0, 1)),  # 1:30 PDT (day 2)
                     time.mktime((2026, 11, 1, 1, 30, 0, 0, 0, 0)),  # 1:30 PST (same day 2)
                     time.mktime((2026, 11, 2, 23, 29, 0, 0, 0, -1)),  # 2026-11-02 (day 3)
@@ -183,6 +193,106 @@ class TestContactAndMetaIndexedQueries(unittest.TestCase):
                     time.tzset()
         finally:
             conn.close()
+
+    def test_active_days_7d_persistent_emitter_boundaries_and_rollovers(self):
+        conn = sqlite3.connect(self.db_path)
+        try:
+            orig_tz = os.environ.get("TZ")
+            try:
+                os.environ["TZ"] = "America/Los_Angeles"
+                if hasattr(time, "tzset"):
+                    time.tzset()
+
+                # Persistent emitter over 10 consecutive days across normal midday, DST, month, and year rollovers.
+                cases = [
+                    ("normal_midday", datetime.date(2026, 12, 31), 12),
+                    ("spring_dst", datetime.date(2026, 3, 9), 12),
+                    ("fall_dst", datetime.date(2026, 11, 2), 12),
+                    ("month_rollover", datetime.date(2026, 3, 2), 12),
+                    ("leap_month_rollover", datetime.date(2024, 3, 2), 12),
+                    ("year_rollover", datetime.date(2027, 1, 2), 12),
+                ]
+                for idx, (label, today, hour) in enumerate(cases):
+                    now_ts = time.mktime((today.year, today.month, today.day, hour, 0, 0, 0, 0, -1))
+                    windows = deck_server._local_day_windows_7d(now=now_ts)
+                    self.assertEqual(len(windows), 7, label)
+                    self.assertTrue(all(strict_lo is False for _, _, strict_lo in windows), label)
+
+                    key = f"w:aa:bb:cc:dd:10:{idx:02x}"
+                    samples = []
+                    for back in range(10):
+                        day = today - datetime.timedelta(days=back)
+                        samples.append(time.mktime((day.year, day.month, day.day, 0, 0, 0, 0, 0, -1)))
+                        samples.append(time.mktime((day.year, day.month, day.day, 12, 0, 0, 0, 0, -1)))
+                    conn.executemany(
+                        "INSERT INTO rssi_hist (key, ts, v) VALUES (?, ?, -58)",
+                        [(key, ts) for ts in samples],
+                    )
+                    conn.commit()
+                    got = deck_server._count_active_days_7d(conn, key, now=now_ts)
+                    self.assertEqual(got, 7, label)
+                    self.assertEqual(got, _ref_active_days_7d(samples, now_ts), label)
+
+                # Exact midnight boundary check: 1s before start midnight is excluded, exact start midnight is included,
+                # and exact next-day midnight (today + 1) is excluded.
+                today = datetime.date(2027, 1, 2)
+                now_ts = time.mktime((today.year, today.month, today.day, 12, 0, 0, 0, 0, -1))
+                start_day = today - datetime.timedelta(days=6)  # 2026-12-27
+                next_day = today + datetime.timedelta(days=1)  # 2027-01-03
+                start_mid = time.mktime((start_day.year, start_day.month, start_day.day, 0, 0, 0, 0, 0, -1))
+                next_mid = time.mktime((next_day.year, next_day.month, next_day.day, 0, 0, 0, 0, 0, -1))
+
+                key_before = "w:aa:bb:cc:dd:20:01"
+                conn.executemany(
+                    "INSERT INTO rssi_hist (key, ts, v) VALUES (?, ?, -62)",
+                    [(key_before, start_mid - 1.0), (key_before, next_mid)],
+                )
+                key_exact = "w:aa:bb:cc:dd:20:02"
+                conn.execute(
+                    "INSERT INTO rssi_hist (key, ts, v) VALUES (?, ?, -62)",
+                    (key_exact, start_mid),
+                )
+                conn.commit()
+                self.assertEqual(deck_server._count_active_days_7d(conn, key_before, now=now_ts), 0)
+                self.assertEqual(deck_server._count_active_days_7d(conn, key_exact, now=now_ts), 1)
+            finally:
+                if orig_tz is None:
+                    os.environ.pop("TZ", None)
+                else:
+                    os.environ["TZ"] = orig_tz
+                if hasattr(time, "tzset"):
+                    time.tzset()
+        finally:
+            conn.close()
+
+    def test_contact_api_persistent_emitter_never_exceeds_7_active_days(self):
+        now_ts = time.time()
+        now_lt = time.localtime(now_ts)
+        today = datetime.date(now_lt.tm_year, now_lt.tm_mon, now_lt.tm_mday)
+        bssid = "aa:bb:cc:dd:ee:77"
+        conn = sqlite3.connect(self.db_path)
+        try:
+            conn.execute(
+                "INSERT INTO wifi (bssid, ssid, chan, mhz, rssi, cipher, vendor, first, last, node_id) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (bssid, "PERSIST-AP", 6, 2437, -50, "WPA2", "VendorP", now_ts - 10 * 86400, now_ts - 5, "node-a"),
+            )
+            rows = []
+            for back in range(10):
+                day = today - datetime.timedelta(days=back)
+                ts = time.mktime((day.year, day.month, day.day, 0, 1, 0, 0, 0, -1))
+                rows.append((f"w:{bssid}", ts, -52, "node-a"))
+            conn.executemany(
+                "INSERT INTO rssi_hist (key, ts, v, node_id) VALUES (?, ?, ?, ?)",
+                rows,
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        status, body = self._get(f"/api/contact?key=w:{bssid}")
+        self.assertEqual(status, 200)
+        self.assertEqual(body["active_days_7d"], 7)
 
     def test_contact_api_multinode_wifi_returns_freshest_observation(self):
         now = time.time()
