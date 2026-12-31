@@ -3120,7 +3120,7 @@ function setView(v){VIEW=v;var i,tabs=document.querySelectorAll(".tab"),tabsBar=
  if(v==="hud"){if(typeof scheduleHudScope==="function")scheduleHudScope();else if(!HUD_RAF&&!document.hidden)HUD_RAF=requestAnimationFrame(hudScopeLoop);if(typeof window!=="undefined"&&typeof window._opSchedule==="function")window._opSchedule();}
  if(v==="fx"){if(_isStale("exports",60000))loadExports();if(!M&&typeof drawFx2==="function")drawFx2();drawVault();}
  if(v==="act"){drawACTLog();}
- if(v!=="field"){if(typeof F_KB_SEL!=="undefined")F_KB_SEL=null;if(typeof stopFieldLoop==="function")stopFieldLoop();}
+ if(v!=="field"){if(typeof F_KB_SEL!=="undefined")F_KB_SEL=null;if(typeof F_KB_TGT!=="undefined")F_KB_TGT=null;if(typeof stopFieldLoop==="function")stopFieldLoop();}
  if(v==="field"){loadField();}
  if(v==="pres"){loadPres();}
  if(v!=="graph"){if(typeof GRAPH_KB_KEY!=="undefined")GRAPH_KB_KEY=null;}
@@ -6000,7 +6000,7 @@ if(document.fonts&&document.fonts.ready){
 /* WS drives live state; avoid redundant /api/stage2 HTTP polling */
 /* ===== SPECTRUM FIELD ===== */
 var F=null,FETAG=null,FIMG=null,FIMG_CTX=null,FIMG_DATA=null,FIMG_U32=null,FIMG_W=0,FIMG_H=0,FL={wifi:1,lte:1,evt:1,watch:1},FRAF=0,FNEXT=0,FRESIZE_T=0,FRETRY_T=0,FLOAD_INFLIGHT=false,FRETRY_N=0;
-var F_DIRTY=true,F_LAST_TS=0,F_EVT_PTS=[],F_PULSE_EVTS=[],F_WATCH_PTS=[],F_LAST_TM_ON=false,F_LAST_TM_T=0,F_LAST_TM_PLAY=false,F_LAST_EVT=-1,F_LAST_WATCH=-1,F_KB_SEL=null,F_LAST_KB_SIG="";
+var F_DIRTY=true,F_LAST_TS=0,F_EVT_PTS=[],F_PULSE_EVTS=[],F_WATCH_PTS=[],F_LAST_TM_ON=false,F_LAST_TM_T=0,F_LAST_TM_PLAY=false,F_LAST_EVT=-1,F_LAST_WATCH=-1,F_KB_SEL=null,F_KB_TGT=null,F_LAST_KB_SIG="";
 var FCOL_R=null,FCOL_G=null,FCOL_B=null,FCOL_IA=null,FX_CUT=null,FX_S=null,FSTR_X=null,FSTR_C=null,FSTR_BG=null,FH_GRID=null,FG_COLS=null,FG_S0=null,FG_S1=null;
 var F0=600,F1=6000,FW_DEF=1864,FH_DEF=1010,FW=FW_DEF,FH=FH_DEF;
 var FSEG=[[600,2380,0,0.24],[2380,2485,0.24,0.53],[2485,5150,0.53,0.66],[5150,5900,0.66,1.0]];
@@ -6055,7 +6055,7 @@ function normFieldKey(k){
   }
  }
  return k;}
-function buildField(){if(!F||FW<1||FH<1)return;
+function buildField(){F_KB_TGT=null;if(!F||FW<1||FH<1)return;
  if(!FIMG){FIMG=document.createElement("canvas");FIMG_CTX=FIMG.getContext("2d");}
  if(FIMG_W!==FW||FIMG_H!==FH||!FIMG_DATA||FIMG.width!==FW||FIMG.height!==FH){
   FIMG.width=FW;FIMG.height=FH;FIMG_W=FW;FIMG_H=FH;
@@ -6375,9 +6375,8 @@ function fieldLoop(ts){if(FRAF){cancelAnimationFrame(FRAF);FRAF=0;}if(VIEW!=="fi
  var c=$("field");if(!c){FRAF=0;return;}
  var isDirect=(typeof ts!=="number"||isNaN(ts));
  var nowMs=isDirect?((window.performance&&performance.now)?performance.now():Date.now()):ts;
- var kbTgt=(typeof fieldActiveTarget==="function")?fieldActiveTarget():null;
- var kbSig=kbTgt?(kbTgt.mode+":"+kbTgt.id+":"+Math.round(kbTgt.x)+":"+Math.round(kbTgt.y)):"";
- var stateChanged=(F_DIRTY||TM.on!==F_LAST_TM_ON||TM.t!==F_LAST_TM_T||TM.play!==F_LAST_TM_PLAY||FL.evt!==F_LAST_EVT||FL.watch!==F_LAST_WATCH||kbSig!==F_LAST_KB_SIG);
+ var kbSelKey=(F_KB_SEL&&F_KB_SEL.mode)?(F_KB_SEL.mode+":"+F_KB_SEL.id):"";
+ var stateChanged=(F_DIRTY||TM.on!==F_LAST_TM_ON||TM.t!==F_LAST_TM_T||TM.play!==F_LAST_TM_PLAY||FL.evt!==F_LAST_EVT||FL.watch!==F_LAST_WATCH||kbSelKey!==F_LAST_KB_SIG);
  var tmOn=!!(TM.on&&F),i,hasEvtPulse=false;
  if(FL.evt){
   if(tmOn){
@@ -6449,6 +6448,9 @@ function fieldLoop(ts){if(FRAF){cancelAnimationFrame(FRAF);FRAF=0;}if(VIEW!=="fi
      x.fillText(wp.label,wlx,wly);}}}
   if(tmOn&&ty>=0&&ty<=FH){x.fillStyle="rgba(45,204,211,0.9)";x.fillRect(0,ty,FW,2);
    x.fillStyle="rgba(3,6,17,0.72)";x.fillRect(0,0,FW,Math.max(0,ty-2));}
+  if(isDirect||stateChanged){F_KB_TGT=(kbSelKey&&typeof fieldActiveTarget==="function")?fieldActiveTarget():null;}
+  else if(!kbSelKey){F_KB_TGT=null;}
+  var kbTgt=F_KB_TGT;
   if(kbTgt){
    var kx=kbTgt.x,ky=kbTgt.y,kTop=tmOn?Math.max(0,ty):0;
    x.save();
@@ -6472,14 +6474,20 @@ function fieldLoop(ts){if(FRAF){cancelAnimationFrame(FRAF);FRAF=0;}if(VIEW!=="fi
    var kbm=x.measureText?x.measureText(kbLbl):null;
    var kbtw=(kbm&&kbm.width>0)?kbm.width:(kbLbl.length*7.2);
    var kbw=Math.min(Math.max(120,FW-76),Math.ceil(kbtw+18)),kbh=24;
+   var maxTxtW=Math.max(16,kbw-18);
+   if(kbtw>maxTxtW&&x.measureText){
+    var kbEll="."+"."+".",kbCut=kbLbl;
+    while(kbCut.length>1&&x.measureText(kbCut+kbEll).width>maxTxtW){kbCut=kbCut.slice(0,-1);}
+    kbLbl=kbCut+kbEll;
+   }
    var kbx=Math.max(6,FW-68-kbw),kby=22;
    x.fillStyle="rgba(8,14,28,0.92)";x.fillRect(kbx,kby,kbw,kbh);
    x.strokeStyle="#2dccd3";x.lineWidth=1.5;x.strokeRect(kbx+0.5,kby+0.5,kbw-1,kbh-1);
    x.fillStyle="#2dccd3";x.textAlign="left";x.textBaseline="alphabetic";
-   x.fillText(kbLbl,kbx+9,kby+16);
+   x.fillText(kbLbl,kbx+9,kby+16,maxTxtW);
    x.restore();
   }
-  F_DIRTY=false;F_LAST_TM_ON=TM.on;F_LAST_TM_T=TM.t;F_LAST_TM_PLAY=TM.play;F_LAST_EVT=FL.evt;F_LAST_WATCH=FL.watch;F_LAST_KB_SIG=kbSig;
+  F_DIRTY=false;F_LAST_TM_ON=TM.on;F_LAST_TM_T=TM.t;F_LAST_TM_PLAY=TM.play;F_LAST_EVT=FL.evt;F_LAST_WATCH=FL.watch;F_LAST_KB_SIG=kbSelKey;
  }else{
   x.drawImage(FIMG,0,0,FW,2,0,0,FW,2);
   if(TM.on&&F){var ity=fY(Math.max(0,Math.min(F.mins,F.mins-(F.t1-TM.t)/60)));
@@ -6492,7 +6500,7 @@ function fieldLoop(ts){if(FRAF){cancelAnimationFrame(FRAF);FRAF=0;}if(VIEW!=="fi
   x.fillStyle="rgba(45,204,211,"+sa.toFixed(2)+")";x.fillRect(0,0,FW,2);}
  F_LAST_TS=nowMs;
  if(shouldLoop)FRAF=requestAnimationFrame(fieldLoop);}
-function stopFieldLoop(){if(FRAF){cancelAnimationFrame(FRAF);FRAF=0;}if(FRETRY_T){clearTimeout(FRETRY_T);FRETRY_T=0;}F_DIRTY=true;F_LAST_TS=0;}
+function stopFieldLoop(){if(FRAF){cancelAnimationFrame(FRAF);FRAF=0;}if(FRETRY_T){clearTimeout(FRETRY_T);FRETRY_T=0;}F_DIRTY=true;F_LAST_TS=0;F_KB_TGT=null;}
 function startFieldLoop(){F_DIRTY=true;F_LAST_TS=0;if(VIEW==="field"&&FIMG&&!document.hidden&&!FRAF)FRAF=requestAnimationFrame(fieldLoop);}
 function scheduleFieldRetry(){
  if(VIEW!=="field"||document.hidden||FRETRY_T)return;
@@ -6551,7 +6559,7 @@ setInterval(function(){if(!document.hidden&&VIEW==="field")loadField();},60000);
 (function(){var bs=document.querySelectorAll("#fbar .tb");
  for(var i=0;i<bs.length;i++)(function(el){el.onclick=function(){var k=el.getAttribute("data-l");
   FL[k]=FL[k]?0:1;el.className="tb"+(FL[k]?" on":"");
-  if(k==="wifi"||k==="lte")buildField();if(F_KB_SEL&&!fieldActiveTarget())F_KB_SEL=null;F_DIRTY=true;startFieldLoop();};})(bs[i]);})();
+  if(k==="wifi"||k==="lte")buildField();if(F_KB_SEL&&!fieldActiveTarget()){F_KB_SEL=null;F_KB_TGT=null;}F_DIRTY=true;startFieldLoop();};})(bs[i]);})();
 $("field").onclick=function(ev){if(!F||!F.keys||!(F.mins>0)||!(FH>0))return;
  var r=this.getBoundingClientRect();
  if(!r.width||!r.height)return;
@@ -6627,7 +6635,7 @@ $("field").onclick=function(ev){if(!F||!F.keys||!(F.mins>0)||!(FH>0))return;
    ev.preventDefault();
    var list=fieldVisibleEmitters();
    if(!list.length){
-    if(F_KB_SEL!==null){F_KB_SEL=null;redrawFieldKb();}
+    if(F_KB_SEL!==null){F_KB_SEL=null;F_KB_TGT=null;redrawFieldKb();}
     if(typeof announceCanvasStatus==="function")announceCanvasStatus("No visible emitters in Spectrum Field.");
     return;
    }
@@ -6645,7 +6653,7 @@ $("field").onclick=function(ev){if(!F||!F.keys||!(F.mins>0)||!(FH>0))return;
    ev.preventDefault();
    var elist=fieldVisibleEvents();
    if(!elist.length){
-    if(F_KB_SEL&&F_KB_SEL.mode==="event"){F_KB_SEL=null;redrawFieldKb();}
+    if(F_KB_SEL&&F_KB_SEL.mode==="event"){F_KB_SEL=null;F_KB_TGT=null;redrawFieldKb();}
     if(typeof announceCanvasStatus==="function")announceCanvasStatus("No visible events in Spectrum Field.");
     return;
    }
@@ -6674,7 +6682,7 @@ $("field").onclick=function(ev){if(!F||!F.keys||!(F.mins>0)||!(FH>0))return;
   }else if(k==="Escape"||k==="Esc"||kc===27){
    if(F_KB_SEL!==null){
     var ovlOpen=(typeof deckIsOverlayOpen==="function")?deckIsOverlayOpen():false;
-    F_KB_SEL=null;
+    F_KB_SEL=null;F_KB_TGT=null;
     redrawFieldKb();
     ev.preventDefault();
     if(!ovlOpen)ev.stopPropagation();
@@ -6682,7 +6690,7 @@ $("field").onclick=function(ev){if(!F||!F.keys||!(F.mins>0)||!(FH>0))return;
   }
  });
  fc.addEventListener("blur",function(){
-  if(F_KB_SEL!==null){F_KB_SEL=null;redrawFieldKb();}
+  if(F_KB_SEL!==null){F_KB_SEL=null;F_KB_TGT=null;redrawFieldKb();}
  });
 })();
 /* WTF OS 1.0 Next-Gen Choreographed Ignition + Sweep-Triggered Spring Physics + Spatial Morph (zero gradients) */
