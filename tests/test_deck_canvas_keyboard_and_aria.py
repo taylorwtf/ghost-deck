@@ -681,6 +681,215 @@ class TestDeckCanvasKeyboardAndAriaBrowser(unittest.TestCase):
         finally:
             ctx.close()
 
+    def test_field_parked_cursor_skips_emitter_scans_on_throttled_and_pulse_frames(self):
+        ctx, page, errors = self._open_page()
+        try:
+            res = page.evaluate(
+                """() => {
+                    var nowSec = Math.floor(Date.now() / 1000);
+                    window.FNEXT = Date.now();
+                    window.FL = { wifi: 1, lte: 1, evt: 1, watch: 1 };
+                    window.TM.on = false;
+                    window.TM.play = false;
+                    var row = new Array(401).join(" ") + new Array(1041).join("M");
+                    var keys = [];
+                    for (var i = 0; i < 120; i++) {
+                        var hex = i.toString(16);
+                        if (hex.length < 2) hex = "0" + hex;
+                        var k = "w:aa:bb:cc:dd:00:" + hex;
+                        keys.push({
+                            k: k,
+                            ck: k,
+                            label: "EMITTER-" + i,
+                            mhz: 2412 + (i % 60) * 5,
+                            kind: (i % 3 === 0) ? "lte" : "wifi",
+                            row: row
+                        });
+                    }
+                    window.WATCH = {};
+                    window.WATCH[keys[0].k] = 1;
+                    window.F = {
+                        mins: 1440,
+                        t1: nowSec,
+                        watch: [keys[0].k],
+                        keys: keys,
+                        evts: [
+                            { t: nowSec - 120, mhz: 2412, rule: "EVIL_TWIN", k: keys[0].k, detail: "pulse", layer: "wifi" }
+                        ]
+                    };
+                    window.setView("field");
+                    window.syncFieldSize();
+                    window.buildField();
+                    window.stopFieldLoop();
+
+                    // Park cursor on first emitter and perform initial dirty render at ts=1000
+                    window.F_KB_SEL = { mode: "emitter", id: keys[0].k };
+                    window.F_DIRTY = true;
+                    window.fieldLoop(1000);
+                    var cachedAfterInitial = !!(window.F_KB_TGT && window.F_KB_TGT.id === keys[0].k);
+
+                    // Instrument fieldVisibleEmitters to count scans
+                    var origVisible = window.fieldVisibleEmitters;
+                    var idleCalls = 0;
+                    var pulseCalls = 0;
+                    var changeCalls = 0;
+                    var phase = "idle";
+                    window.fieldVisibleEmitters = function() {
+                        if (phase === "idle") idleCalls++;
+                        else if (phase === "pulse") pulseCalls++;
+                        else if (phase === "change") changeCalls++;
+                        return origVisible.apply(this, arguments);
+                    };
+
+                    try {
+                        // Throttled idle frames (< 83ms after ts=1000)
+                        for (var f = 1; f <= 4; f++) {
+                            window.fieldLoop(1000 + f * 16);
+                        }
+                        // Pulse-only frame (>= 83ms after ts=1000, stateChanged=false)
+                        phase = "pulse";
+                        window.fieldLoop(1100);
+                        // More throttled idle frames (< 83ms after ts=1100)
+                        phase = "idle";
+                        for (var g = 1; g <= 4; g++) {
+                            window.fieldLoop(1100 + g * 16);
+                        }
+                        // Genuine state change (Time Machine scrub) must refresh cached target
+                        phase = "change";
+                        window.TM.on = true;
+                        window.TM.t = nowSec - 600;
+                        window.fieldLoop(1200);
+                        var cachedAfterTm = !!(window.F_KB_TGT && window.F_KB_TGT.id === keys[0].k);
+                        // Throttled frame after TM scrub should not scan again
+                        phase = "idle";
+                        window.fieldLoop(1216);
+                    } finally {
+                        window.fieldVisibleEmitters = origVisible;
+                    }
+
+                    window.buildField();
+                    var clearedAfterBuild = (window.F_KB_TGT === null);
+                    window.F_DIRTY = true;
+                    window.fieldLoop(1300);
+                    var restoredAfterLoop = !!(window.F_KB_TGT && window.F_KB_TGT.id === keys[0].k);
+                    window.stopFieldLoop();
+                    var clearedAfterStop = (window.F_KB_TGT === null);
+
+                    return {
+                        cachedAfterInitial: cachedAfterInitial,
+                        idleCalls: idleCalls,
+                        pulseCalls: pulseCalls,
+                        changeCalls: changeCalls,
+                        cachedAfterTm: cachedAfterTm,
+                        clearedAfterBuild: clearedAfterBuild,
+                        restoredAfterLoop: restoredAfterLoop,
+                        clearedAfterStop: clearedAfterStop
+                    };
+                }"""
+            )
+            self.assertTrue(res["cachedAfterInitial"])
+            self.assertEqual(res["idleCalls"], 0, f"Expected 0 scans on throttled idle frames, got {res['idleCalls']}")
+            self.assertEqual(res["pulseCalls"], 0, f"Expected 0 scans on pulse-only frame, got {res['pulseCalls']}")
+            self.assertEqual(res["changeCalls"], 1, f"Expected 1 scan on TM state change, got {res['changeCalls']}")
+            self.assertTrue(res["cachedAfterTm"])
+            self.assertTrue(res["clearedAfterBuild"])
+            self.assertTrue(res["restoredAfterLoop"])
+            self.assertTrue(res["clearedAfterStop"])
+            self.assertEqual(errors, [], f"Unexpected browser errors: {errors}")
+        finally:
+            ctx.close()
+
+    def test_field_cursor_badge_truncates_and_bounds_text_on_narrow_viewports(self):
+        for width in (320, 360, 390):
+            with self.subTest(viewport_width=width):
+                ctx, page, errors = self._open_page(viewport={"width": width, "height": 700})
+                try:
+                    res = page.evaluate(
+                        """() => {
+                            var nowSec = Math.floor(Date.now() / 1000);
+                            window.FNEXT = Date.now();
+                            window.FL = { wifi: 1, lte: 1, evt: 1, watch: 1 };
+                            window.TM.on = false;
+                            window.TM.play = false;
+                            var k = "w:aa:00:00:00:00:99";
+                            window.WATCH = {};
+                            window.WATCH[k] = 1;
+                            window.F = {
+                                mins: 120,
+                                t1: nowSec,
+                                watch: [k],
+                                keys: [
+                                    {
+                                        k: k,
+                                        ck: k,
+                                        label: "VERY-LONG-WATCHED-EMITTER-SSID-99",
+                                        mhz: 5745,
+                                        kind: "wifi",
+                                        row: new Array(121).join("M")
+                                    }
+                                ],
+                                evts: []
+                            };
+                            window.setView("field");
+                            window.syncFieldSize();
+                            window.buildField();
+                            window.stopFieldLoop();
+                            window.F_KB_SEL = { mode: "emitter", id: k };
+                            window.F_DIRTY = true;
+
+                            var c = document.getElementById("field");
+                            var ctx = c.getContext("2d");
+                            var origFillRect = ctx.fillRect;
+                            var origFillText = ctx.fillText;
+                            var badgeBox = null;
+                            var badgeText = null;
+                            ctx.fillRect = function(rx, ry, rw, rh) {
+                                if (ry === 22 && rh === 24) {
+                                    badgeBox = { x: rx, y: ry, w: rw, h: rh };
+                                }
+                                return origFillRect.apply(this, arguments);
+                            };
+                            ctx.fillText = function(txt, tx, ty, maxW) {
+                                if (ty === 38) {
+                                    var m = ctx.measureText(txt);
+                                    badgeText = {
+                                        txt: txt,
+                                        x: tx,
+                                        y: ty,
+                                        maxW: maxW,
+                                        measuredW: m ? m.width : null
+                                    };
+                                }
+                                return origFillText.apply(this, arguments);
+                            };
+                            try {
+                                window.fieldLoop();
+                            } finally {
+                                ctx.fillRect = origFillRect;
+                                ctx.fillText = origFillText;
+                            }
+                            return { fw: window.FW, badgeBox: badgeBox, badgeText: badgeText };
+                        }"""
+                    )
+                    self.assertIsNotNone(res["badgeBox"], "Cursor badge box was not drawn")
+                    self.assertIsNotNone(res["badgeText"], "Cursor badge text was not drawn")
+                    kbx = res["badgeBox"]["x"]
+                    kbw = res["badgeBox"]["w"]
+                    max_w = res["badgeText"]["maxW"]
+                    txt = res["badgeText"]["txt"]
+                    tx = res["badgeText"]["x"]
+                    measured_w = res["badgeText"]["measuredW"]
+
+                    self.assertIsNotNone(max_w, "fillText must receive explicit maxWidth")
+                    self.assertLessEqual(max_w, kbw - 18)
+                    self.assertEqual(max_w, max(16, kbw - 18))
+                    self.assertTrue(txt.endswith("..."), f"Expected truncated badge ending in '...', got {txt!r}")
+                    self.assertLessEqual(measured_w, max_w + 0.5)
+                    self.assertLessEqual(tx + min(measured_w, max_w), kbx + kbw)
+                    self.assertEqual(errors, [], f"Unexpected browser errors: {errors}")
+                finally:
+                    ctx.close()
+
 
 if __name__ == "__main__":
     unittest.main()
