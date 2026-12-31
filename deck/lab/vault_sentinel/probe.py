@@ -33,6 +33,7 @@ if __package__ in (None, ""):
 
 from deck.lab.vault_sentinel import (
     DEFAULT_HWRNG_PATH,
+    DEFAULT_LEDGER_PATH,
     DEFAULT_LOCK_PATH,
     DEFAULT_OUT_CAP_BYTES,
     DEFAULT_OUT_DIR,
@@ -248,15 +249,32 @@ def run_probe(
 
         if not preflight_only:
             if seal_vault:
-                vault_seal_res = seal_ring_manifest(
-                    out_dir=out_path,
-                    rfdb_path=rfdb_path,
-                    ring_dirs=ring_dirs,
-                    hwrng_path=hwrng_path,
-                    max_epoch_bytes=max_ledger_epoch_bytes,
-                    lock_path=effective_lock,
-                    lock_held=True,
-                )
+                if not manifest_ok:
+                    manifest_err = (
+                        preflight["ring_manifest"].get("error")
+                        or "ring_manifest_inaccessible"
+                    )
+                    vault_seal_res = {
+                        "ts": utc_iso(),
+                        "state": STATE_PREFLIGHT_DEGRADED,
+                        "reason": f"ring_manifest_unavailable:{manifest_err}",
+                        "sealed_new": 0,
+                        "total_sealed": 0,
+                        "skipped": [],
+                        "key_id": None,
+                        "ledger_path": str(out_path / DEFAULT_LEDGER_PATH.name),
+                        "synthetic_records": 0,
+                    }
+                else:
+                    vault_seal_res = seal_ring_manifest(
+                        out_dir=out_path,
+                        rfdb_path=rfdb_path,
+                        ring_dirs=ring_dirs,
+                        hwrng_path=hwrng_path,
+                        max_epoch_bytes=max_ledger_epoch_bytes,
+                        lock_path=effective_lock,
+                        lock_held=True,
+                    )
                 if (
                     vault_seal_res["state"]
                     in (

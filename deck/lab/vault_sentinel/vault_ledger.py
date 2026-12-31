@@ -24,6 +24,7 @@ import stat
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
+from urllib.parse import quote as _url_quote
 
 from . import (
     DEFAULT_HWRNG_PATH,
@@ -547,46 +548,78 @@ def _ring_manifest_has_node_id(conn: sqlite3.Connection) -> bool:
     return "node_id" in cols
 
 
+def _open_rfdb_readonly(
+    rfdb_path: Union[str, Path],
+    *,
+    timeout: float = 5.0,
+) -> sqlite3.Connection:
+    """Validate ``rfdb_path`` is a non-symlink regular file and open in SQLite read-only URI mode."""
+    db_str = os.fspath(rfdb_path)
+    st = os.lstat(db_str)
+    if stat.S_ISLNK(st.st_mode):
+        raise OSError(errno.ELOOP, "refusing symlink rf.db", db_str)
+    if not stat.S_ISREG(st.st_mode):
+        raise OSError(errno.EINVAL, "rf.db is not a regular file", db_str)
+    encoded_path = _url_quote(os.path.abspath(db_str), safe="/")
+    return sqlite3.connect(f"file:{encoded_path}?mode=ro", uri=True, timeout=timeout)
+
+
 def probe_ring_manifest(
     rfdb_path: Union[str, Path] = DEFAULT_RFDB_PATH,
     ring_dirs: Sequence[Union[str, Path]] = (DEFAULT_RING_DIR, DEFAULT_USB_RING_DIR),
 ) -> Dict[str, Any]:
     """Read-only probe of ``rf.db`` ``ring_manifest`` table and ring directories."""
-    db_str = str(rfdb_path)
-    db_exists = os.path.isfile(db_str)
-    db_readable = bool(db_exists and os.access(db_str, os.R_OK))
+    db_str = os.fspath(rfdb_path)
+    db_exists = False
+    db_readable = False
     table_exists = False
     row_count = 0
     err: Optional[str] = None
 
-    if db_readable:
-        conn: Optional[sqlite3.Connection] = None
-        try:
-            conn = sqlite3.connect(f"file:{db_str}?mode=ro", uri=True, timeout=5)
-            cur = conn.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' AND name='ring_manifest'"
-            )
-            table_exists = cur.fetchone() is not None
-            if table_exists:
-                if _ring_manifest_has_node_id(conn):
-                    ring_nodes = _get_local_ring_node_ids()
-                    placeholders = ",".join("?" for _ in ring_nodes)
-                    row = conn.execute(
-                        f"SELECT COUNT(*) FROM ring_manifest WHERE node_id IN ({placeholders})",
-                        ring_nodes,
-                    ).fetchone()
-                else:
-                    row = conn.execute("SELECT COUNT(*) FROM ring_manifest").fetchone()
-                row_count = int(row[0]) if row else 0
-        except sqlite3.Error as exc:
-            err = str(exc)
-        finally:
-            if conn is not None:
-                conn.close()
-    elif not db_exists:
+    conn: Optional[sqlite3.Connection] = None
+    try:
+        conn = _open_rfdb_readonly(db_str)
+        db_exists = True
+        db_readable = True
+        cur = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='ring_manifest'"
+        )
+        table_exists = cur.fetchone() is not None
+        if table_exists:
+            if _ring_manifest_has_node_id(conn):
+                ring_nodes = _get_local_ring_node_ids()
+                placeholders = ",".join("?" for _ in ring_nodes)
+                row = conn.execute(
+                    f"SELECT COUNT(*) FROM ring_manifest WHERE node_id IN ({placeholders})",
+                    ring_nodes,
+                ).fetchone()
+            else:
+                row = conn.execute("SELECT COUNT(*) FROM ring_manifest").fetchone()
+            row_count = int(row[0]) if row else 0
+    except FileNotFoundError:
         err = "rfdb_missing"
-    else:
-        err = "rfdb_unreadable"
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            err = "rfdb_symlink_rejected"
+        elif exc.errno == errno.EINVAL:
+            err = "rfdb_not_regular_file"
+        elif exc.errno in (errno.EACCES, errno.EPERM):
+            db_exists = True
+            err = "rfdb_unreadable"
+        else:
+            err = str(exc)
+    except sqlite3.Error as exc:
+        if conn is None:
+            db_exists = True
+            if not os.access(db_str, os.R_OK):
+                err = "rfdb_unreadable"
+            else:
+                err = str(exc)
+        else:
+            err = str(exc)
+    finally:
+        if conn is not None:
+            conn.close()
 
     dir_info: List[Dict[str, Any]] = []
     for d in ring_dirs:
@@ -606,25 +639,24 @@ def probe_ring_manifest(
         "ring_manifest_exists": table_exists,
         "ring_manifest_rows": row_count,
         "ring_dirs": dir_info,
-        "accessible": bool(db_readable and table_exists),
+        "accessible": bool(db_readable and table_exists and err is None),
         "error": err,
     }
 
 
-def read_ring_manifest_rows(
+def _read_ring_manifest_rows_with_error(
     rfdb_path: Union[str, Path] = DEFAULT_RFDB_PATH,
-) -> List[Dict[str, Any]]:
-    """Read completed local and USB DIAG ``ring_manifest`` rows from ``rf.db`` in read-only URI mode."""
-    db_str = str(rfdb_path)
-    if not os.path.isfile(db_str):
-        return []
-    conn = sqlite3.connect(f"file:{db_str}?mode=ro", uri=True, timeout=5)
+) -> Tuple[List[Dict[str, Any]], Optional[str]]:
+    """Read completed local and USB DIAG ``ring_manifest`` rows, returning ``(rows, error)``."""
+    db_str = os.fspath(rfdb_path)
+    conn: Optional[sqlite3.Connection] = None
     try:
+        conn = _open_rfdb_readonly(db_str)
         cur = conn.execute(
             "SELECT name FROM sqlite_master WHERE type='table' AND name='ring_manifest'"
         )
         if cur.fetchone() is None:
-            return []
+            return [], None
         if _ring_manifest_has_node_id(conn):
             ring_nodes = _get_local_ring_node_ids()
             placeholders = ",".join("?" for _ in ring_nodes)
@@ -637,8 +669,23 @@ def read_ring_manifest_rows(
             rows = conn.execute(
                 "SELECT path, size, sha, ts FROM ring_manifest ORDER BY ts ASC, path ASC"
             ).fetchall()
+    except FileNotFoundError:
+        return [], "rfdb_missing"
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            return [], "rfdb_symlink_rejected"
+        if exc.errno == errno.EINVAL:
+            return [], "rfdb_not_regular_file"
+        if exc.errno in (errno.EACCES, errno.EPERM):
+            return [], "rfdb_unreadable"
+        return [], str(exc)
+    except sqlite3.Error as exc:
+        if conn is None and not os.access(db_str, os.R_OK):
+            return [], "rfdb_unreadable"
+        return [], str(exc)
     finally:
-        conn.close()
+        if conn is not None:
+            conn.close()
 
     out: List[Dict[str, Any]] = []
     for path, size, sha, ts in rows:
@@ -650,7 +697,15 @@ def read_ring_manifest_rows(
                 "manifest_ts": ts,
             }
         )
-    return out
+    return out, None
+
+
+def read_ring_manifest_rows(
+    rfdb_path: Union[str, Path] = DEFAULT_RFDB_PATH,
+) -> List[Dict[str, Any]]:
+    """Read completed local and USB DIAG ``ring_manifest`` rows from ``rf.db`` in read-only URI mode."""
+    rows, _err = _read_ring_manifest_rows_with_error(rfdb_path=rfdb_path)
+    return rows
 
 
 def _fsync_dir(dir_path: Path) -> None:
@@ -1267,7 +1322,6 @@ def seal_ring_manifest(
             }
 
     try:
-        manifest_rows = read_ring_manifest_rows(rfdb_path=rfdb_path)
         try:
             loaded_epochs, existing_rows, last_seq, prev_chain_hash = (
                 _load_existing_ledger_epochs(ledger_path)
@@ -1298,6 +1352,22 @@ def seal_ring_manifest(
         already_sealed = {
             str(r["file_name"]) for r in existing_segment_rows if "file_name" in r
         }
+
+        manifest_rows, rfdb_err = _read_ring_manifest_rows_with_error(
+            rfdb_path=rfdb_path
+        )
+        if rfdb_err is not None:
+            return {
+                "ts": utc_iso(),
+                "state": STATE_PREFLIGHT_DEGRADED,
+                "reason": f"ring_manifest_unavailable:{rfdb_err}",
+                "sealed_new": 0,
+                "total_sealed": existing_sealed_count,
+                "skipped": [],
+                "key_id": None,
+                "ledger_path": str(ledger_path),
+                "synthetic_records": 0,
+            }
 
         if existing_sealed_count == 0 and not existing_rows and not manifest_rows:
             return {

@@ -76,7 +76,9 @@ from deck.lab.vault_sentinel.vault_ledger import (
     discover_ledger_epochs,
     discover_ledger_epochs_strict,
     hash_confined_ring_file,
+    probe_ring_manifest,
     read_hwrng_bytes,
+    read_ring_manifest_rows,
     seal_ring_manifest,
 )
 from deck.lab.vault_sentinel.verify import (
@@ -1608,6 +1610,297 @@ class TestSignedVaultLedgerAndVerification(unittest.TestCase):
         )
         self.assertEqual(latest["state"], STATE_STANDBY_NO_DEBUGFS)
         self.assertEqual(latest["vault_seal"]["state"], STATE_PREFLIGHT_DEGRADED)
+
+    def test_rfdb_corrupt_handled_across_probe_read_seal_and_run_probe(self) -> None:
+        corrupt_db = self.root / "corrupt_rf.db"
+        corrupt_db.write_bytes(b"not a valid sqlite3 database header at all")
+
+        probe = probe_ring_manifest(rfdb_path=corrupt_db, ring_dirs=(self.ring_dir,))
+        self.assertFalse(probe["accessible"])
+        self.assertTrue(probe["rfdb_exists"])
+        self.assertFalse(probe["ring_manifest_exists"])
+        self.assertIsNotNone(probe["error"])
+
+        self.assertEqual(read_ring_manifest_rows(rfdb_path=corrupt_db), [])
+
+        # Fresh vault: PREFLIGHT_DEGRADED without creating vault_key.json or vault_ledger.jsonl
+        fresh_out = self.root / "corrupt_rfdb_fresh_out"
+        res_fresh = seal_ring_manifest(
+            out_dir=fresh_out,
+            rfdb_path=corrupt_db,
+            ring_dirs=(self.ring_dir,),
+            hwrng_path=self.hwrng,
+        )
+        self.assertEqual(res_fresh["state"], STATE_PREFLIGHT_DEGRADED)
+        self.assertEqual(res_fresh["sealed_new"], 0)
+        self.assertEqual(res_fresh["total_sealed"], 0)
+        self.assertIsNone(res_fresh["key_id"])
+        self.assertFalse((fresh_out / "vault_key.json").exists())
+        self.assertFalse((fresh_out / "vault_ledger.jsonl").exists())
+
+        # Corrupt existing ledger + corrupt rf.db still reports DEGRADED_LEDGER_CORRUPT
+        corrupt_ledger_out = self.root / "corrupt_both_out"
+        corrupt_ledger_out.mkdir(parents=True, exist_ok=True)
+        (corrupt_ledger_out / "vault_ledger.jsonl").write_text(
+            "{corrupt json\n", encoding="utf-8"
+        )
+        res_both = seal_ring_manifest(
+            out_dir=corrupt_ledger_out,
+            rfdb_path=corrupt_db,
+            ring_dirs=(self.ring_dir,),
+            hwrng_path=self.hwrng,
+        )
+        self.assertEqual(res_both["state"], STATE_DEGRADED_LEDGER_CORRUPT)
+        self.assertEqual(res_both["sealed_new"], 0)
+        self.assertEqual(res_both["total_sealed"], 0)
+
+        # Existing sealed ledger + corrupt rf.db returns PREFLIGHT_DEGRADED with total_sealed preserved
+        sealed_out = self.root / "existing_sealed_corrupt_rfdb_out"
+        res_init = seal_ring_manifest(
+            out_dir=sealed_out,
+            rfdb_path=self.rfdb,
+            ring_dirs=(self.ring_dir,),
+            hwrng_path=self.hwrng,
+        )
+        self.assertEqual(res_init["state"], STATE_LIVE_VAULT_SEALED)
+        self.assertEqual(res_init["total_sealed"], 5)
+
+        res_degraded = seal_ring_manifest(
+            out_dir=sealed_out,
+            rfdb_path=corrupt_db,
+            ring_dirs=(self.ring_dir,),
+            hwrng_path=self.hwrng,
+        )
+        self.assertEqual(res_degraded["state"], STATE_PREFLIGHT_DEGRADED)
+        self.assertEqual(res_degraded["sealed_new"], 0)
+        self.assertEqual(res_degraded["total_sealed"], 5)
+
+        # run_probe(seal_vault=True) completes cleanly and emits status.json + latest_probe.json
+        probe_out = self.root / "probe_corrupt_rfdb_out"
+        code, report = run_probe(
+            out_dir=probe_out,
+            env={ENV_OPT_IN: "1"},
+            hwrng_path=self.hwrng,
+            tracing_dir=self.root / "no_tracing",
+            proc_mounts_path=self.root / "no_mounts",
+            rfdb_path=corrupt_db,
+            ring_dirs=(self.ring_dir,),
+            sys_root=self.root / "no_sys",
+            seal_vault=True,
+            sentinel_seconds=0.05,
+        )
+        self.assertEqual(code, 0)
+        self.assertIsNotNone(report["vault_seal"])
+        self.assertEqual(report["vault_seal"]["state"], STATE_PREFLIGHT_DEGRADED)
+        self.assertEqual(report["vault_seal"]["sealed_new"], 0)
+        self.assertEqual(report["vault_seal"]["total_sealed"], 0)
+        self.assertIsNotNone(report["sentinel_soak"])
+        self.assertTrue((probe_out / "status.json").is_file())
+        self.assertTrue((probe_out / "latest_probe.json").is_file())
+        self.assertFalse((probe_out / "vault_key.json").exists())
+        self.assertFalse((probe_out / "vault_ledger.jsonl").exists())
+
+    def test_rfdb_unreadable_chmod_000_handled_across_readers_and_probe(self) -> None:
+        if os.geteuid() == 0:
+            self.skipTest("chmod 000 is still readable by root")
+
+        unreadable_db = self.root / "unreadable_rf.db"
+        _create_rfdb_with_segments(unreadable_db, self.root / "unreadable_ring", count=1)
+        os.chmod(unreadable_db, 0)
+        self.addCleanup(lambda: os.chmod(unreadable_db, 0o644) if unreadable_db.exists() else None)
+
+        probe = probe_ring_manifest(rfdb_path=unreadable_db, ring_dirs=(self.ring_dir,))
+        self.assertFalse(probe["accessible"])
+        self.assertFalse(probe["rfdb_readable"])
+        self.assertEqual(probe["error"], "rfdb_unreadable")
+
+        self.assertEqual(read_ring_manifest_rows(rfdb_path=unreadable_db), [])
+
+        seal_out = self.root / "unreadable_seal_out"
+        res = seal_ring_manifest(
+            out_dir=seal_out,
+            rfdb_path=unreadable_db,
+            ring_dirs=(self.ring_dir,),
+            hwrng_path=self.hwrng,
+        )
+        self.assertEqual(res["state"], STATE_PREFLIGHT_DEGRADED)
+        self.assertIn("rfdb_unreadable", res["reason"])
+        self.assertEqual(res["sealed_new"], 0)
+        self.assertEqual(res["total_sealed"], 0)
+        self.assertFalse((seal_out / "vault_key.json").exists())
+        self.assertFalse((seal_out / "vault_ledger.jsonl").exists())
+
+        probe_out = self.root / "unreadable_probe_out"
+        code, report = run_probe(
+            out_dir=probe_out,
+            env={ENV_OPT_IN: "1"},
+            hwrng_path=self.hwrng,
+            tracing_dir=self.root / "no_tracing",
+            proc_mounts_path=self.root / "no_mounts",
+            rfdb_path=unreadable_db,
+            ring_dirs=(self.ring_dir,),
+            sys_root=self.root / "no_sys",
+            seal_vault=True,
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(report["state"], STATE_STANDBY_NO_DEBUGFS)
+        self.assertEqual(report["vault_seal"]["state"], STATE_PREFLIGHT_DEGRADED)
+        self.assertIn("rfdb_unreadable", report["vault_seal"]["reason"])
+        self.assertTrue((probe_out / "status.json").is_file())
+        self.assertTrue((probe_out / "latest_probe.json").is_file())
+
+    def test_rfdb_exclusive_lock_handled_and_run_probe_gates_seal(self) -> None:
+        locked_db = self.root / "locked_rf.db"
+        _create_rfdb_with_segments(locked_db, self.root / "locked_ring", count=1)
+
+        locker = sqlite3.connect(str(locked_db), isolation_level=None)
+        try:
+            locker.execute("BEGIN EXCLUSIVE")
+
+            # Use short timeout for direct reader/sealer checks while exercising real BEGIN EXCLUSIVE lock
+            orig_open = __import__(
+                "deck.lab.vault_sentinel.vault_ledger", fromlist=["_open_rfdb_readonly"]
+            )._open_rfdb_readonly
+            with mock.patch(
+                "deck.lab.vault_sentinel.vault_ledger._open_rfdb_readonly",
+                side_effect=lambda p, timeout=5.0: orig_open(p, timeout=0.05),
+            ):
+                probe = probe_ring_manifest(rfdb_path=locked_db, ring_dirs=(self.ring_dir,))
+                self.assertFalse(probe["accessible"])
+                self.assertIsNotNone(probe["error"])
+                self.assertIn("locked", probe["error"].lower())
+
+                self.assertEqual(read_ring_manifest_rows(rfdb_path=locked_db), [])
+
+                seal_out = self.root / "locked_seal_out"
+                res = seal_ring_manifest(
+                    out_dir=seal_out,
+                    rfdb_path=locked_db,
+                    ring_dirs=(self.ring_dir,),
+                    hwrng_path=self.hwrng,
+                )
+                self.assertEqual(res["state"], STATE_PREFLIGHT_DEGRADED)
+                self.assertIn("locked", res["reason"].lower())
+                self.assertEqual(res["sealed_new"], 0)
+                self.assertEqual(res["total_sealed"], 0)
+                self.assertFalse((seal_out / "vault_key.json").exists())
+                self.assertFalse((seal_out / "vault_ledger.jsonl").exists())
+
+                # run_probe must gate seal_ring_manifest when manifest_ok is False (no duplicate lock wait)
+                probe_out = self.root / "locked_probe_out"
+                with mock.patch(
+                    "deck.lab.vault_sentinel.probe.seal_ring_manifest",
+                    side_effect=AssertionError("seal_ring_manifest must not be called when manifest_ok is False"),
+                ):
+                    code, report = run_probe(
+                        out_dir=probe_out,
+                        env={ENV_OPT_IN: "1"},
+                        hwrng_path=self.hwrng,
+                        tracing_dir=self.root / "no_tracing",
+                        proc_mounts_path=self.root / "no_mounts",
+                        rfdb_path=locked_db,
+                        ring_dirs=(self.ring_dir,),
+                        sys_root=self.root / "no_sys",
+                        seal_vault=True,
+                    )
+                self.assertEqual(code, 0)
+                self.assertEqual(report["state"], STATE_STANDBY_NO_DEBUGFS)
+                self.assertEqual(report["vault_seal"]["state"], STATE_PREFLIGHT_DEGRADED)
+                self.assertIn("locked", report["vault_seal"]["reason"].lower())
+                self.assertTrue((probe_out / "status.json").is_file())
+                self.assertTrue((probe_out / "latest_probe.json").is_file())
+        finally:
+            try:
+                locker.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            locker.close()
+
+    def test_rfdb_symlink_and_non_regular_file_rejected(self) -> None:
+        sym_db = self.root / "symlink_rf.db"
+        os.symlink(self.rfdb, sym_db)
+
+        probe_sym = probe_ring_manifest(rfdb_path=sym_db, ring_dirs=(self.ring_dir,))
+        self.assertFalse(probe_sym["accessible"])
+        self.assertFalse(probe_sym["rfdb_exists"])
+        self.assertEqual(probe_sym["error"], "rfdb_symlink_rejected")
+        self.assertEqual(read_ring_manifest_rows(rfdb_path=sym_db), [])
+
+        sym_out = self.root / "symlink_seal_out"
+        res_sym = seal_ring_manifest(
+            out_dir=sym_out,
+            rfdb_path=sym_db,
+            ring_dirs=(self.ring_dir,),
+            hwrng_path=self.hwrng,
+        )
+        self.assertEqual(res_sym["state"], STATE_PREFLIGHT_DEGRADED)
+        self.assertIn("rfdb_symlink_rejected", res_sym["reason"])
+        self.assertEqual(res_sym["sealed_new"], 0)
+        self.assertEqual(res_sym["total_sealed"], 0)
+        self.assertFalse((sym_out / "vault_key.json").exists())
+        self.assertFalse((sym_out / "vault_ledger.jsonl").exists())
+
+        probe_out = self.root / "symlink_probe_out"
+        code, report = run_probe(
+            out_dir=probe_out,
+            env={ENV_OPT_IN: "1"},
+            hwrng_path=self.hwrng,
+            tracing_dir=self.root / "no_tracing",
+            proc_mounts_path=self.root / "no_mounts",
+            rfdb_path=sym_db,
+            ring_dirs=(self.ring_dir,),
+            sys_root=self.root / "no_sys",
+            seal_vault=True,
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(report["vault_seal"]["state"], STATE_PREFLIGHT_DEGRADED)
+        self.assertIn("rfdb_symlink_rejected", report["vault_seal"]["reason"])
+        self.assertTrue((probe_out / "status.json").is_file())
+        self.assertTrue((probe_out / "latest_probe.json").is_file())
+
+        # Non-regular file (directory) is also rejected cleanly
+        dir_db = self.root / "dir_not_rfdb"
+        dir_db.mkdir()
+        probe_dir = probe_ring_manifest(rfdb_path=dir_db, ring_dirs=(self.ring_dir,))
+        self.assertFalse(probe_dir["accessible"])
+        self.assertEqual(probe_dir["error"], "rfdb_not_regular_file")
+        self.assertEqual(read_ring_manifest_rows(rfdb_path=dir_db), [])
+
+    def test_rfdb_uri_special_chars_hash_and_query_percent_encoded(self) -> None:
+        for db_name in ("rf#1.db", "rf?mode=rw.db"):
+            with self.subTest(db_name=db_name):
+                case_dir = self.root / f"uri_case_{db_name.replace('#', 'H').replace('?', 'Q').replace('=', 'E')}"
+                case_dir.mkdir()
+                ring_dir = case_dir / "ring"
+                special_db = case_dir / db_name
+                _create_rfdb_with_segments(special_db, ring_dir, count=2)
+
+                before_entries = sorted(p.name for p in case_dir.iterdir())
+                probe = probe_ring_manifest(rfdb_path=special_db, ring_dirs=(ring_dir,))
+                self.assertTrue(probe["accessible"], probe)
+                self.assertTrue(probe["ring_manifest_exists"])
+                self.assertEqual(probe["ring_manifest_rows"], 2)
+                self.assertIsNone(probe["error"])
+
+                rows = read_ring_manifest_rows(rfdb_path=special_db)
+                self.assertEqual(len(rows), 2)
+
+                seal_out = case_dir / "out"
+                res = seal_ring_manifest(
+                    out_dir=seal_out,
+                    rfdb_path=special_db,
+                    ring_dirs=(ring_dir,),
+                    hwrng_path=self.hwrng,
+                )
+                self.assertEqual(res["state"], STATE_LIVE_VAULT_SEALED, res)
+                self.assertEqual(res["sealed_new"], 2)
+                self.assertEqual(res["total_sealed"], 2)
+
+                # Confirm no stray file (e.g. truncated "rf") was created by URI parsing
+                after_entries = sorted(
+                    p.name for p in case_dir.iterdir() if p.name != "out"
+                )
+                self.assertEqual(after_entries, before_entries)
 
     def test_verify_fails_closed_on_non_ascii_digests_and_signatures(self) -> None:
         seal_ring_manifest(
