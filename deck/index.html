@@ -7894,7 +7894,7 @@ $("repCopy").onclick=function(){var t=document.createRange();t.selectNodeContent
     if(_opFocus&&cc.skey===_opFocus){hoverLive=true;focusLbl=String(cc.id||cc.skey).toUpperCase().slice(0,18);}
    }
   }
-  if(DRAWK&&DW&&DW.facts)focusLbl=String(DW.facts.ssid||DW.facts.bssid||DRAWK).toUpperCase().slice(0,18);
+  if(DRAWK)focusLbl=String((DW&&DW.facts&&(DW.facts.ssid||DW.facts.bssid))||(DW&&DW.key)||DRAWK).toUpperCase().slice(0,18);
   var rfNorm=hasPeak?Math.max(0,Math.min(1,(peakDbm+105)/75)):0;
   var opPaused=!!(typeof TM!=="undefined"&&TM&&TM.on&&!TM.play);
   var opReplay=!!(typeof TM!=="undefined"&&TM&&TM.on&&TM.play);

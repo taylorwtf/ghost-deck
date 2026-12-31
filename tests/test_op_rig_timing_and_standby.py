@@ -67,6 +67,13 @@ class TestOpRigStatic(unittest.TestCase):
         self.assertNotIn("OP_STATE.frame%15", self.draw_body)
         self.assertNotIn("-0.015", self.draw_body)
 
+    def test_draw_op_rig_focus_label_fallback_when_drawk_active(self):
+        self.assertNotIn("if(DRAWK&&DW&&DW.facts)", self.draw_body)
+        self.assertIn(
+            "if(DRAWK)focusLbl=String((DW&&DW.facts&&(DW.facts.ssid||DW.facts.bssid))||(DW&&DW.key)||DRAWK).toUpperCase().slice(0,18);",
+            self.draw_body,
+        )
+
 
 @unittest.skipIf(sync_playwright is None, "playwright is not installed")
 class TestOpRigBrowser(unittest.TestCase):
@@ -1277,6 +1284,138 @@ class TestOpRigBrowser(unittest.TestCase):
             self.assertEqual(res["sleepEmpty"]["color"], "rgb(139, 151, 173)")
             self.assertEqual(res["resumed"]["text"], "TRACKING 2")
             self.assertEqual(res["resumed"]["color"], "rgb(45, 204, 211)")
+        finally:
+            ctx.close()
+
+    def test_drawer_focus_label_fallback_without_facts_and_close_restore(self):
+        ctx, page, errors = self._open_controlled_hud_page()
+        try:
+            # Override /api/contact for a BLE key that returns facts: null (matching deck_server.py)
+            ble_key = "b:aa:bb:cc:dd:ee:ff"
+
+            def _handle_ble_contact(route):
+                url = route.request.url
+                if "key=b%3Aaa%3Abb%3Acc%3Add%3Aee%3Aff" in url or f"key={ble_key}" in url:
+                    route.fulfill(
+                        status=200,
+                        content_type="application/json",
+                        body=json.dumps(
+                            {
+                                "key": ble_key,
+                                "facts": None,
+                                "active_days_7d": 1,
+                                "note": "",
+                                "watch": False,
+                                "series": [],
+                            }
+                        ),
+                    )
+                    return
+                route.fallback()
+
+            page.route("**/api/contact*", _handle_ble_contact)
+
+            # Open BLE contact via real openDrawer() so DRAWK and DW (with facts: null) are populated
+            page.evaluate(f"() => window.openDrawer({json.dumps(ble_key)})")
+            page.wait_for_function(
+                f"() => window.DRAWK === {json.dumps(ble_key)} && window.DW && window.DW.facts === null",
+                timeout=3000,
+            )
+
+            res = page.evaluate(
+                """() => {
+                    var origDateNow = Date.now;
+                    var simNow = 1766000000000;
+                    var rafTs = 1000;
+                    Date.now = function() { return simNow; };
+                    try {
+                        function stepFrames(n) {
+                            for (var k = 0; k < n; k++) {
+                                rafTs += 16.6667;
+                                simNow += 17;
+                                window.__opRigCb(rafTs);
+                            }
+                        }
+
+                        function readOp() {
+                            return {
+                                state: document.getElementById("opState").textContent,
+                                focus: document.getElementById("opFocus").textContent
+                            };
+                        }
+
+                        window.VIEW = "hud";
+                        window.SCENE = "patrol";
+                        window.TM.on = false;
+                        window.TM.play = false;
+                        window.IS_CACHED = false;
+                        window.lastMsg = simNow;
+                        window.HUD_HOVER = null;
+                        window.HUD_CONS = [
+                            { skey: "w:1", id: "AP1", type: "WIFI BSS", mhz: 2437, sig: -48 }
+                        ];
+
+                        // 1. BLE contact opened via openDrawer with facts: null
+                        stepFrames(20);
+                        var bleNullFacts = readOp();
+
+                        // 2. DW === null while DRAWK is set -> falls back to DRAWK (18-char uppercase)
+                        window.DRAWK = "lte:cell-1234567890-extra";
+                        window.DW = null;
+                        stepFrames(20);
+                        var dwNull = readOp();
+
+                        // 3. facts.ssid takes priority over facts.bssid and DW.key
+                        window.DRAWK = "wifi:aa:bb:cc:dd:ee:01";
+                        window.DW = {
+                            key: "wifi:aa:bb:cc:dd:ee:01",
+                            facts: { ssid: "Corp-AP-Alpha", bssid: "aa:bb:cc:dd:ee:01" }
+                        };
+                        stepFrames(20);
+                        var ssidPriority = readOp();
+
+                        // 4. Empty facts.ssid falls back to facts.bssid
+                        window.DW = {
+                            key: "wifi:aa:bb:cc:dd:ee:01",
+                            facts: { ssid: "", bssid: "aa:bb:cc:dd:ee:01" }
+                        };
+                        stepFrames(20);
+                        var bssidFallback = readOp();
+
+                        // 5. Empty facts object falls back to DW.key (truncated to 18 uppercase chars)
+                        window.DRAWK = "fallback-drawk-key";
+                        window.DW = {
+                            key: "ble:11:22:33:44:55:66",
+                            facts: {}
+                        };
+                        stepFrames(20);
+                        var emptyFactsKeyFallback = readOp();
+
+                        // 6. closeDrawer() clears DRAWK/DW and restores WIDEBAND SCAN
+                        window.closeDrawer();
+                        stepFrames(20);
+                        var afterClose = readOp();
+
+                        return {
+                            bleNullFacts: bleNullFacts,
+                            dwNull: dwNull,
+                            ssidPriority: ssidPriority,
+                            bssidFallback: bssidFallback,
+                            emptyFactsKeyFallback: emptyFactsKeyFallback,
+                            afterClose: afterClose
+                        };
+                    } finally {
+                        Date.now = origDateNow;
+                    }
+                }"""
+            )
+            self.assertEqual(errors, [], f"Unexpected browser errors: {errors}")
+            self.assertEqual(res["bleNullFacts"], {"state": "TARGET LOCK", "focus": "B:AA:BB:CC:DD:EE:F"})
+            self.assertEqual(res["dwNull"], {"state": "TARGET LOCK", "focus": "LTE:CELL-123456789"})
+            self.assertEqual(res["ssidPriority"], {"state": "TARGET LOCK", "focus": "CORP-AP-ALPHA"})
+            self.assertEqual(res["bssidFallback"], {"state": "TARGET LOCK", "focus": "AA:BB:CC:DD:EE:01"})
+            self.assertEqual(res["emptyFactsKeyFallback"], {"state": "TARGET LOCK", "focus": "BLE:11:22:33:44:55"})
+            self.assertEqual(res["afterClose"], {"state": "TRACKING 1", "focus": "WIDEBAND SCAN"})
         finally:
             ctx.close()
 
