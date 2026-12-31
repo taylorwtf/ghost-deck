@@ -1125,6 +1125,8 @@ class TestConModeLifecycleAndStandby(unittest.TestCase):
         self.commands_seen.append(list(cmd))
         if list(cmd)[:3] == ["ip", "link", "set"]:
             return wmp.CommandResult(returncode=0)
+        if cmd and cmd[0] == "getprop":
+            return wmp.CommandResult(returncode=127, stderr="NOT_FOUND:getprop")
         return wmp.CommandResult(returncode=1, stderr="unavailable")
 
     def _safe_kwargs(self) -> dict:
@@ -1327,6 +1329,8 @@ class TestConModeLifecycleAndStandby(unittest.TestCase):
             "def ok_runner(cmd, timeout_s=5.0):\n"
             "    if list(cmd)[:3] == ['ip', 'link', 'set']:\n"
             "        return wmp.CommandResult(returncode=0)\n"
+            "    if cmd and cmd[0] == 'getprop':\n"
+            "        return wmp.CommandResult(returncode=127, stderr='NOT_FOUND:getprop')\n"
             "    return wmp.CommandResult(returncode=1)\n"
             "wmp.run_capture(\n"
             "    allow_monitor_mode=True,\n"
@@ -2027,6 +2031,8 @@ class TestRawPacketSourceAndHardening(unittest.TestCase):
         self.commands_seen.append(list(cmd))
         if list(cmd)[:3] == ["ip", "link", "set"]:
             return wmp.CommandResult(returncode=0)
+        if cmd and cmd[0] == "getprop":
+            return wmp.CommandResult(returncode=127, stderr="NOT_FOUND:getprop")
         return wmp.CommandResult(returncode=1, stderr="unavailable")
 
     def _safe_kwargs(self) -> dict:
@@ -3150,6 +3156,8 @@ class TestSharedPrimaConModeSafetyAndLocking(unittest.TestCase):
     def _ok_ip_runner(cmd, timeout_s: float = 5.0) -> prima_con_mode.CommandResult:
         if list(cmd)[:3] == ["ip", "link", "set"]:
             return prima_con_mode.CommandResult(returncode=0)
+        if cmd and cmd[0] == "getprop":
+            return prima_con_mode.CommandResult(returncode=127, stderr="NOT_FOUND:getprop")
         return prima_con_mode.CommandResult(returncode=1, stderr="unavailable")
 
     def test_ssh_env_vars_refuse_con_mode_4(self) -> None:
@@ -3211,6 +3219,8 @@ class TestSharedPrimaConModeSafetyAndLocking(unittest.TestCase):
         def tcp_port_runner(cmd, timeout_s: float = 5.0) -> prima_con_mode.CommandResult:
             if list(cmd) == ["getprop", "service.adb.tcp.port"]:
                 return prima_con_mode.CommandResult(returncode=0, stdout="5555\n")
+            if cmd and cmd[0] == "getprop":
+                return prima_con_mode.CommandResult(returncode=0, stdout="")
             return prima_con_mode.CommandResult(returncode=1)
 
         res_port = wmp.run_capture(
@@ -3264,6 +3274,8 @@ class TestSharedPrimaConModeSafetyAndLocking(unittest.TestCase):
                 )
             if cmd_list[:3] == ["ip", "link", "set"]:
                 return prima_con_mode.CommandResult(returncode=0)
+            if cmd and cmd[0] == "getprop":
+                return prima_con_mode.CommandResult(returncode=0, stdout="")
             return prima_con_mode.CommandResult(returncode=1)
 
         # Case 1: USB sysfs reports DISCONNECTED while getprop sys.usb.state still reports mtp,adb
@@ -3321,6 +3333,8 @@ class TestSharedPrimaConModeSafetyAndLocking(unittest.TestCase):
         def getprop_only_runner(cmd, timeout_s: float = 5.0) -> prima_con_mode.CommandResult:
             if list(cmd) == ["getprop", "sys.usb.state"]:
                 return prima_con_mode.CommandResult(returncode=0, stdout="mtp,adb\n")
+            if cmd and cmd[0] == "getprop":
+                return prima_con_mode.CommandResult(returncode=0, stdout="")
             return prima_con_mode.CommandResult(returncode=1)
 
         safety_missing = prima_con_mode.check_transport_safety(
@@ -3338,6 +3352,8 @@ class TestSharedPrimaConModeSafetyAndLocking(unittest.TestCase):
                 return prima_con_mode.CommandResult(returncode=0, stdout="-1\n")
             if list(cmd) == ["getprop", "persist.adb.tcp.port"]:
                 return prima_con_mode.CommandResult(returncode=0, stdout="5555\n")
+            if cmd and cmd[0] == "getprop":
+                return prima_con_mode.CommandResult(returncode=0, stdout="")
             return prima_con_mode.CommandResult(returncode=1)
 
         res = wmp.run_capture(
@@ -3424,6 +3440,8 @@ class TestSharedPrimaConModeSafetyAndLocking(unittest.TestCase):
             commands.append(list(cmd))
             if list(cmd)[:3] == ["ip", "link", "set"]:
                 return prima_con_mode.CommandResult(returncode=0)
+            if cmd and cmd[0] == "getprop":
+                return prima_con_mode.CommandResult(returncode=127, stderr="NOT_FOUND:getprop")
             return prima_con_mode.CommandResult(returncode=1)
 
         def fake_write(path: str, val: int) -> str | None:
@@ -3467,6 +3485,8 @@ class TestSharedPrimaConModeSafetyAndLocking(unittest.TestCase):
         def failing_ip_runner(cmd, timeout_s: float = 5.0) -> prima_con_mode.CommandResult:
             if list(cmd)[:3] == ["ip", "link", "set"]:
                 return prima_con_mode.CommandResult(returncode=2, stderr="RTNETLINK error")
+            if cmd and cmd[0] == "getprop":
+                return prima_con_mode.CommandResult(returncode=127, stderr="NOT_FOUND:getprop")
             return prima_con_mode.CommandResult(returncode=1)
 
         def fake_write(path: str, val: int) -> str | None:
@@ -3536,6 +3556,8 @@ class TestSharedPrimaConModeSafetyAndLocking(unittest.TestCase):
             commands.append(list(cmd))
             if list(cmd)[:3] == ["ip", "link", "set"]:
                 return prima_con_mode.CommandResult(returncode=2, stderr="RTNETLINK error")
+            if cmd and cmd[0] == "getprop":
+                return prima_con_mode.CommandResult(returncode=127, stderr="NOT_FOUND:getprop")
             return prima_con_mode.CommandResult(returncode=1)
 
         ctrl = wmp.ConModeController(
@@ -3671,6 +3693,8 @@ class TestStaSettleAndLinkUpRetries(unittest.TestCase):
     def _ok_runner(cmd, timeout_s: float = 5.0) -> wmp.CommandResult:
         if list(cmd)[:3] == ["ip", "link", "set"]:
             return wmp.CommandResult(returncode=0)
+        if cmd and cmd[0] == "getprop":
+            return wmp.CommandResult(returncode=127, stderr="NOT_FOUND:getprop")
         return wmp.CommandResult(returncode=1, stderr="unavailable")
 
     def test_restore_polls_803_to_missing_to_ether_then_brings_iface_up(self) -> None:
@@ -3691,6 +3715,8 @@ class TestStaSettleAndLinkUpRetries(unittest.TestCase):
             if list(cmd)[:3] == ["ip", "link", "set"]:
                 events.append("ip_up")
                 return wmp.CommandResult(returncode=0)
+            if cmd and cmd[0] == "getprop":
+                return wmp.CommandResult(returncode=127, stderr="NOT_FOUND:getprop")
             return wmp.CommandResult(returncode=1)
 
         ctrl = self._make_controller(command_runner=_runner)
@@ -3722,6 +3748,8 @@ class TestStaSettleAndLinkUpRetries(unittest.TestCase):
                         stderr='Cannot find device "wlan0"\n',
                     )
                 return wmp.CommandResult(returncode=0)
+            if cmd and cmd[0] == "getprop":
+                return wmp.CommandResult(returncode=127, stderr="NOT_FOUND:getprop")
             return wmp.CommandResult(returncode=1)
 
         ctrl = self._make_controller(command_runner=_transient_runner)
@@ -3762,6 +3790,8 @@ class TestStaSettleAndLinkUpRetries(unittest.TestCase):
                 if ip_calls["n"] == 1:
                     return wmp.CommandResult(returncode=1, stderr='Cannot find device "wlan0"\n')
                 return wmp.CommandResult(returncode=0)
+            if cmd and cmd[0] == "getprop":
+                return wmp.CommandResult(returncode=127, stderr="NOT_FOUND:getprop")
             return wmp.CommandResult(returncode=1)
 
         ctrl = self._make_controller(command_runner=_runner)
@@ -3792,6 +3822,8 @@ class TestStaSettleAndLinkUpRetries(unittest.TestCase):
                 if ip_calls["n"] == 1:
                     return wmp.CommandResult(returncode=1, stderr='Cannot find device "wlan0"\n')
                 return wmp.CommandResult(returncode=0)
+            if cmd and cmd[0] == "getprop":
+                return wmp.CommandResult(returncode=127, stderr="NOT_FOUND:getprop")
             return wmp.CommandResult(returncode=1)
 
         def _ignore_4_write(path: str, val: int) -> str | None:
@@ -3816,6 +3848,8 @@ class TestStaSettleAndLinkUpRetries(unittest.TestCase):
         def _always_fail_ip(cmd, timeout_s: float = 5.0) -> wmp.CommandResult:
             if list(cmd)[:3] == ["ip", "link", "set"]:
                 return wmp.CommandResult(returncode=1, stderr='Cannot find device "wlan0"\n')
+            if cmd and cmd[0] == "getprop":
+                return wmp.CommandResult(returncode=127, stderr="NOT_FOUND:getprop")
             return wmp.CommandResult(returncode=1)
 
         ctrl_fail = self._make_controller(
@@ -3838,6 +3872,8 @@ class TestStaSettleAndLinkUpRetries(unittest.TestCase):
             if list(cmd)[:3] == ["ip", "link", "set"]:
                 ip_calls["n"] += 1
                 return wmp.CommandResult(returncode=0)
+            if cmd and cmd[0] == "getprop":
+                return wmp.CommandResult(returncode=127, stderr="NOT_FOUND:getprop")
             return wmp.CommandResult(returncode=1)
 
         ctrl = self._make_controller(
@@ -3881,6 +3917,8 @@ class TestStaSettleAndLinkUpRetries(unittest.TestCase):
             if list(cmd)[:3] == ["ip", "link", "set"]:
                 ip_calls["n"] += 1
                 return wmp.CommandResult(returncode=0)
+            if cmd and cmd[0] == "getprop":
+                return wmp.CommandResult(returncode=127, stderr="NOT_FOUND:getprop")
             return wmp.CommandResult(returncode=1)
 
         ctrl = self._make_controller(command_runner=_ok_runner, sta_settle_timeout_s=5.0)
@@ -3953,6 +3991,8 @@ class TestStaSettleAndLinkUpRetries(unittest.TestCase):
             if list(cmd)[:3] == ["ip", "link", "set"]:
                 ip_calls["n"] += 1
                 return wmp.CommandResult(returncode=0)
+            if cmd and cmd[0] == "getprop":
+                return wmp.CommandResult(returncode=127, stderr="NOT_FOUND:getprop")
             return wmp.CommandResult(returncode=1)
 
         ctrl = self._make_controller(command_runner=_ok_runner, sta_settle_timeout_s=5.0)
@@ -3978,6 +4018,8 @@ class TestStaSettleAndLinkUpRetries(unittest.TestCase):
             if list(cmd)[:3] == ["ip", "link", "set"]:
                 ip_calls["n"] += 1
                 return wmp.CommandResult(returncode=0)
+            if cmd and cmd[0] == "getprop":
+                return wmp.CommandResult(returncode=127, stderr="NOT_FOUND:getprop")
             return wmp.CommandResult(returncode=1)
 
         res = wmp.run_capture(
@@ -4025,6 +4067,8 @@ class TestStaSettleAndLinkUpRetries(unittest.TestCase):
                         stderr='Cannot find device "wlan0"\n',
                     )
                 return wmp.CommandResult(returncode=0)
+            if cmd and cmd[0] == "getprop":
+                return wmp.CommandResult(returncode=127, stderr="NOT_FOUND:getprop")
             return wmp.CommandResult(returncode=1)
 
         ctrl = self._make_controller(
@@ -4074,6 +4118,8 @@ class TestStaSettleAndLinkUpRetries(unittest.TestCase):
                         stderr='Cannot find device "wlan0"\n',
                     )
                 return wmp.CommandResult(returncode=0)
+            if cmd and cmd[0] == "getprop":
+                return wmp.CommandResult(returncode=127, stderr="NOT_FOUND:getprop")
             return wmp.CommandResult(returncode=1)
 
         ctrl = self._make_controller(
@@ -4107,6 +4153,8 @@ class TestStaSettleAndLinkUpRetries(unittest.TestCase):
             if list(cmd)[:3] == ["ip", "link", "set"]:
                 rc127_calls["n"] += 1
                 return wmp.CommandResult(returncode=127, stderr="not found")
+            if cmd and cmd[0] == "getprop":
+                return wmp.CommandResult(returncode=127, stderr="NOT_FOUND:getprop")
             return wmp.CommandResult(returncode=1)
 
         ctrl_127 = self._make_controller(
@@ -4134,6 +4182,8 @@ class TestStaSettleAndLinkUpRetries(unittest.TestCase):
             if list(cmd)[:3] == ["ip", "link", "set"]:
                 timeout_calls["n"] += 1
                 return wmp.CommandResult(returncode=-1, timed_out=True)
+            if cmd and cmd[0] == "getprop":
+                return wmp.CommandResult(returncode=127, stderr="NOT_FOUND:getprop")
             return wmp.CommandResult(returncode=1)
 
         with open(self.con_mode, "w", encoding="utf-8") as fh:
@@ -4167,6 +4217,8 @@ class TestStaSettleAndLinkUpRetries(unittest.TestCase):
             if list(cmd)[:3] == ["ip", "link", "set"]:
                 ip_calls["n"] += 1
                 return wmp.CommandResult(returncode=1)
+            if cmd and cmd[0] == "getprop":
+                return wmp.CommandResult(returncode=127, stderr="NOT_FOUND:getprop")
             return wmp.CommandResult(returncode=1)
 
         ctrl = self._make_controller(
@@ -4595,6 +4647,8 @@ class TestStateFileRestoreAndRefusalGuards(unittest.TestCase):
     def _ok_runner(self, cmd: list[str], timeout_s: float = 5.0) -> wmp.CommandResult:
         if list(cmd)[:3] == ["ip", "link", "set"]:
             return wmp.CommandResult(returncode=0)
+        if cmd and cmd[0] == "getprop":
+            return wmp.CommandResult(returncode=127, stderr="NOT_FOUND:getprop")
         return wmp.CommandResult(returncode=1)
 
     def test_failed_state_write_leaves_con_mode_untouched_and_skips_spurious_restore(self) -> None:
@@ -4611,6 +4665,8 @@ class TestStateFileRestoreAndRefusalGuards(unittest.TestCase):
             if list(cmd)[:3] == ["ip", "link", "set"]:
                 ip_calls["n"] += 1
                 return wmp.CommandResult(returncode=0)
+            if cmd and cmd[0] == "getprop":
+                return wmp.CommandResult(returncode=127, stderr="NOT_FOUND:getprop")
             return wmp.CommandResult(returncode=1)
 
         ctrl = wmp.ConModeController(
@@ -5372,6 +5428,8 @@ class TestEarlyReturnJsonlWriteErrors(unittest.TestCase):
     def _ok_runner(self, cmd: list[str], timeout_s: float = 5.0) -> wmp.CommandResult:
         if list(cmd)[:3] == ["ip", "link", "set"]:
             return wmp.CommandResult(returncode=0)
+        if cmd and cmd[0] == "getprop":
+            return wmp.CommandResult(returncode=127, stderr="NOT_FOUND:getprop")
         return wmp.CommandResult(returncode=1)
 
     def _run_early_return_branch(

@@ -1303,6 +1303,8 @@ class TestPrimaMonitorProbe(unittest.TestCase):
                     returncode=0,
                     stdout="List of devices attached\n192.168.1.50:5555 device product:tbx704\n",
                 )
+            if cmd and cmd[0] == "getprop":
+                return prima_monitor_probe.CommandResult(returncode=127, stderr="NOT_FOUND:getprop")
             return prima_monitor_probe.CommandResult(returncode=1, stderr="unavailable")
 
         report = prima_monitor_probe.run_probe(
@@ -1351,6 +1353,8 @@ class TestPrimaMonitorProbe(unittest.TestCase):
                     stderr="7 packets captured\n7 packets received by filter\n",
                     timed_out=True,
                 )
+            if cmd and cmd[0] == "getprop":
+                return prima_monitor_probe.CommandResult(returncode=127, stderr="NOT_FOUND:getprop")
             return prima_monitor_probe.CommandResult(returncode=1)
 
         with self._patch_sta_type_transition(type_file):
@@ -1428,6 +1432,8 @@ class TestPrimaMonitorProbe(unittest.TestCase):
         def unavailable_runner(
             cmd: list[str], timeout_s: float
         ) -> prima_monitor_probe.CommandResult:
+            if cmd and cmd[0] == "getprop":
+                return prima_monitor_probe.CommandResult(returncode=127, stderr="NOT_FOUND:getprop")
             return prima_monitor_probe.CommandResult(returncode=1, stderr="unavailable")
 
         # Case 1: usb_functions file is missing while usb_state is CONFIGURED
@@ -1498,6 +1504,8 @@ class TestPrimaMonitorProbe(unittest.TestCase):
         ) -> prima_monitor_probe.CommandResult:
             if cmd == ["getprop", "service.adb.tcp.port"]:
                 return prima_monitor_probe.CommandResult(returncode=0, stdout="5555\n")
+            if cmd and cmd[0] == "getprop":
+                return prima_monitor_probe.CommandResult(returncode=0, stdout="")
             return prima_monitor_probe.CommandResult(returncode=1)
 
         report_port = prima_monitor_probe.run_probe(
@@ -1525,6 +1533,8 @@ class TestPrimaMonitorProbe(unittest.TestCase):
                     ["getprop", "service.adb.tls.port"],
                 ):
                     return prima_monitor_probe.CommandResult(returncode=0, stdout=val)
+                if cmd and cmd[0] == "getprop":
+                    return prima_monitor_probe.CommandResult(returncode=0, stdout="")
                 return prima_monitor_probe.CommandResult(returncode=1)
 
             transport = prima_monitor_probe.check_transport_safety(
@@ -1542,6 +1552,8 @@ class TestPrimaMonitorProbe(unittest.TestCase):
         ) -> prima_monitor_probe.CommandResult:
             if list(cmd) == ["getprop", "service.adb.tls.port"]:
                 return prima_monitor_probe.CommandResult(returncode=0, stdout="39421\n")
+            if cmd and cmd[0] == "getprop":
+                return prima_monitor_probe.CommandResult(returncode=0, stdout="")
             return prima_monitor_probe.CommandResult(returncode=1)
 
         report_tls_port = prima_monitor_probe.run_probe(
@@ -1603,6 +1615,8 @@ class TestPrimaMonitorProbe(unittest.TestCase):
         ) -> prima_monitor_probe.CommandResult:
             if cmd[:3] == ["ip", "link", "set"]:
                 return prima_monitor_probe.CommandResult(returncode=0)
+            if cmd and cmd[0] == "getprop":
+                return prima_monitor_probe.CommandResult(returncode=127, stderr="NOT_FOUND:getprop")
             return prima_monitor_probe.CommandResult(returncode=1)
 
         report = prima_monitor_probe.run_probe(
@@ -1656,6 +1670,8 @@ class TestPrimaMonitorProbe(unittest.TestCase):
         ) -> prima_monitor_probe.CommandResult:
             if cmd[:3] == ["ip", "link", "set"]:
                 return prima_monitor_probe.CommandResult(returncode=0)
+            if cmd and cmd[0] == "getprop":
+                return prima_monitor_probe.CommandResult(returncode=127, stderr="NOT_FOUND:getprop")
             return prima_monitor_probe.CommandResult(returncode=1)
 
         report = prima_monitor_probe.run_probe(
@@ -1687,7 +1703,11 @@ class TestPrimaMonitorProbe(unittest.TestCase):
         self.assertEqual(rc, 1)
 
     def test_strict_usb_functions_and_wireless_tcp_adb_refusal(self) -> None:
-        fail_runner = lambda cmd, timeout_s=5.0: prima_monitor_probe.CommandResult(returncode=1)
+        fail_runner = lambda cmd, timeout_s=5.0: (
+            prima_monitor_probe.CommandResult(returncode=127, stderr="NOT_FOUND:getprop")
+            if (cmd and cmd[0] == "getprop")
+            else prima_monitor_probe.CommandResult(returncode=1)
+        )
 
         # Missing, empty, and non-adb usb_functions must all fail closed
         for label, content in (
@@ -1730,6 +1750,8 @@ class TestPrimaMonitorProbe(unittest.TestCase):
         def tcp_prop_runner(cmd: list[str], timeout_s: float) -> prima_monitor_probe.CommandResult:
             if list(cmd) == ["getprop", "service.adb.tcp.port"]:
                 return prima_monitor_probe.CommandResult(returncode=0, stdout="5555\n")
+            if cmd and cmd[0] == "getprop":
+                return prima_monitor_probe.CommandResult(returncode=0, stdout="")
             return prima_monitor_probe.CommandResult(returncode=1)
 
         report_prop = prima_monitor_probe.run_probe(
@@ -1751,6 +1773,8 @@ class TestPrimaMonitorProbe(unittest.TestCase):
                 return prima_monitor_probe.CommandResult(returncode=0, stdout="mtp,adb\n")
             if cmd_list[:3] == ["ip", "link", "set"]:
                 return prima_monitor_probe.CommandResult(returncode=0)
+            if cmd and cmd[0] == "getprop":
+                return prima_monitor_probe.CommandResult(returncode=0, stdout="")
             return prima_monitor_probe.CommandResult(returncode=1)
 
         # DISCONNECTED USB state with getprop sys.usb.state=mtp,adb must fail closed
@@ -1791,6 +1815,8 @@ class TestPrimaMonitorProbe(unittest.TestCase):
         def persist_tcp_runner(cmd: list[str], timeout_s: float) -> prima_monitor_probe.CommandResult:
             if list(cmd) == ["getprop", "persist.adb.tcp.port"]:
                 return prima_monitor_probe.CommandResult(returncode=0, stdout="5555\n")
+            if cmd and cmd[0] == "getprop":
+                return prima_monitor_probe.CommandResult(returncode=0, stdout="")
             return prima_monitor_probe.CommandResult(returncode=1)
 
         report_persist = prima_monitor_probe.run_probe(
@@ -1811,6 +1837,8 @@ class TestPrimaMonitorProbe(unittest.TestCase):
         def persist_tls_runner(cmd: list[str], timeout_s: float) -> prima_monitor_probe.CommandResult:
             if list(cmd) == ["getprop", "persist.adb.tls_server.enable"]:
                 return prima_monitor_probe.CommandResult(returncode=0, stdout="1\n")
+            if cmd and cmd[0] == "getprop":
+                return prima_monitor_probe.CommandResult(returncode=0, stdout="")
             return prima_monitor_probe.CommandResult(returncode=1)
 
         report_persist_tls = prima_monitor_probe.run_probe(
@@ -1845,6 +1873,8 @@ class TestPrimaMonitorProbe(unittest.TestCase):
                     # Simulate a second SIGTERM arriving during finally restoration
                     os.kill(os.getpid(), signal.SIGTERM)
                 return prima_monitor_probe.CommandResult(returncode=0)
+            if cmd and cmd[0] == "getprop":
+                return prima_monitor_probe.CommandResult(returncode=127, stderr="NOT_FOUND:getprop")
             return prima_monitor_probe.CommandResult(returncode=1)
 
         def interrupt_during_capture(iface: str, dur: float, max_f: int) -> tuple[int, None]:
@@ -1896,6 +1926,8 @@ class TestPrimaMonitorProbe(unittest.TestCase):
         def ok_ip_runner(cmd: list[str], timeout_s: float) -> prima_monitor_probe.CommandResult:
             if list(cmd)[:3] == ["ip", "link", "set"]:
                 return prima_monitor_probe.CommandResult(returncode=0)
+            if cmd and cmd[0] == "getprop":
+                return prima_monitor_probe.CommandResult(returncode=127, stderr="NOT_FOUND:getprop")
             return prima_monitor_probe.CommandResult(returncode=1)
 
         report = prima_monitor_probe.run_probe(
@@ -2408,6 +2440,8 @@ class TestPrimaMonitorProbe(unittest.TestCase):
                     stderr="3 packets captured\n",
                     timed_out=True,
                 )
+            if cmd and cmd[0] == "getprop":
+                return prima_monitor_probe.CommandResult(returncode=127, stderr="NOT_FOUND:getprop")
             return prima_monitor_probe.CommandResult(returncode=1)
 
         def flip_to_radiotap_after_con_mode_4() -> None:
@@ -2461,6 +2495,8 @@ class TestPrimaMonitorProbe(unittest.TestCase):
             seen_cmds.append((list(cmd), self.con_mode.read_text(encoding="utf-8").strip()))
             if cmd[:3] == ["ip", "link", "set"]:
                 return prima_monitor_probe.CommandResult(returncode=0)
+            if cmd and cmd[0] == "getprop":
+                return prima_monitor_probe.CommandResult(returncode=127, stderr="NOT_FOUND:getprop")
             return prima_monitor_probe.CommandResult(returncode=1)
 
         report = prima_monitor_probe.run_probe(
@@ -2565,6 +2601,8 @@ class TestPrimaMonitorProbe(unittest.TestCase):
                     stderr="5 packets captured\n",
                     timed_out=True,
                 )
+            if cmd and cmd[0] == "getprop":
+                return prima_monitor_probe.CommandResult(returncode=127, stderr="NOT_FOUND:getprop")
             return prima_monitor_probe.CommandResult(returncode=1)
 
         with self._patch_sta_type_transition(type_file):
@@ -2609,6 +2647,8 @@ class TestPrimaMonitorProbe(unittest.TestCase):
                     stderr="2 packets captured\n",
                     timed_out=True,
                 )
+            if cmd and cmd[0] == "getprop":
+                return prima_monitor_probe.CommandResult(returncode=127, stderr="NOT_FOUND:getprop")
             return prima_monitor_probe.CommandResult(returncode=1)
 
         with self._patch_sta_type_transition(type_file):
@@ -2649,6 +2689,8 @@ class TestPrimaMonitorProbe(unittest.TestCase):
                     stderr="3 packets captured\n",
                     timed_out=True,
                 )
+            if cmd and cmd[0] == "getprop":
+                return prima_monitor_probe.CommandResult(returncode=127, stderr="NOT_FOUND:getprop")
             return prima_monitor_probe.CommandResult(returncode=1)
 
         def flip_to_radiotap() -> None:
@@ -2711,6 +2753,8 @@ class TestPrimaMonitorProbe(unittest.TestCase):
             if cmd[0] == "/usr/sbin/tcpdump":
                 tcpdump_calls.append(list(cmd))
                 return prima_monitor_probe.CommandResult(returncode=0, stderr="1 packets captured\n")
+            if cmd and cmd[0] == "getprop":
+                return prima_monitor_probe.CommandResult(returncode=127, stderr="NOT_FOUND:getprop")
             return prima_monitor_probe.CommandResult(returncode=1)
 
         # Stuck at ARPHRD_ETHER (1) -> TCPDUMP_NOT_RADIOTAP
@@ -2983,6 +3027,8 @@ class TestPrimaMonitorProbe(unittest.TestCase):
                     stderr="4 packets captured\n",
                     timed_out=True,
                 )
+            if cmd and cmd[0] == "getprop":
+                return prima_monitor_probe.CommandResult(returncode=127, stderr="NOT_FOUND:getprop")
             return prima_monitor_probe.CommandResult(returncode=1)
 
         def flip_to_radiotap() -> None:
@@ -3091,6 +3137,8 @@ class TestPrimaMonitorProbe(unittest.TestCase):
                     stderr="5 packets captured\n",
                     timed_out=True,
                 )
+            if cmd and cmd[0] == "getprop":
+                return prima_monitor_probe.CommandResult(returncode=127, stderr="NOT_FOUND:getprop")
             return prima_monitor_probe.CommandResult(returncode=1)
 
         with self._patch_sta_type_transition(type_file):
@@ -3152,6 +3200,8 @@ class TestPrimaMonitorProbe(unittest.TestCase):
                     stderr="2 packets captured\n",
                     timed_out=True,
                 )
+            if cmd and cmd[0] == "getprop":
+                return prima_monitor_probe.CommandResult(returncode=127, stderr="NOT_FOUND:getprop")
             return prima_monitor_probe.CommandResult(returncode=1)
 
         with mock.patch.object(
@@ -3203,6 +3253,8 @@ class TestPrimaMonitorProbe(unittest.TestCase):
                     stderr="2 packets captured\n",
                     timed_out=True,
                 )
+            if cmd and cmd[0] == "getprop":
+                return prima_monitor_probe.CommandResult(returncode=127, stderr="NOT_FOUND:getprop")
             return prima_monitor_probe.CommandResult(returncode=1)
 
         t0 = time.monotonic()
@@ -3251,6 +3303,8 @@ class TestPrimaMonitorProbe(unittest.TestCase):
                     stderr="2 packets captured\n",
                     timed_out=True,
                 )
+            if cmd and cmd[0] == "getprop":
+                return prima_monitor_probe.CommandResult(returncode=127, stderr="NOT_FOUND:getprop")
             return prima_monitor_probe.CommandResult(returncode=1)
 
         report = prima_monitor_probe.run_probe(
@@ -3296,6 +3350,8 @@ class TestPrimaMonitorProbe(unittest.TestCase):
                         stderr="2 packets captured\n",
                         timed_out=True,
                     )
+                if cmd and cmd[0] == "getprop":
+                    return prima_monitor_probe.CommandResult(returncode=127, stderr="NOT_FOUND:getprop")
                 return prima_monitor_probe.CommandResult(returncode=1)
 
             def err_on_sta_reader(path: Path) -> tuple[str | None, str | None]:
@@ -3358,6 +3414,8 @@ class TestPrimaMonitorProbe(unittest.TestCase):
                     stderr="2 packets captured\n",
                     timed_out=True,
                 )
+            if cmd and cmd[0] == "getprop":
+                return prima_monitor_probe.CommandResult(returncode=127, stderr="NOT_FOUND:getprop")
             return prima_monitor_probe.CommandResult(returncode=1)
 
         with mock.patch.object(
@@ -3414,6 +3472,8 @@ class TestPrimaMonitorProbe(unittest.TestCase):
                     stderr="2 packets captured\n",
                     timed_out=True,
                 )
+            if cmd and cmd[0] == "getprop":
+                return prima_monitor_probe.CommandResult(returncode=127, stderr="NOT_FOUND:getprop")
             return prima_monitor_probe.CommandResult(returncode=1)
 
         with mock.patch.object(
@@ -3475,6 +3535,8 @@ class TestPrimaMonitorProbe(unittest.TestCase):
             if cmd[:3] == ["ip", "link", "set"]:
                 ip_calls.append((list(cmd), self.con_mode.read_text(encoding="utf-8").strip()))
                 return prima_monitor_probe.CommandResult(returncode=0)
+            if cmd and cmd[0] == "getprop":
+                return prima_monitor_probe.CommandResult(returncode=127, stderr="NOT_FOUND:getprop")
             return prima_monitor_probe.CommandResult(returncode=1)
 
         report = prima_monitor_probe.run_probe(
@@ -4103,6 +4165,8 @@ class TestPrimaMonitorProbe(unittest.TestCase):
                         return prima_monitor_probe.CommandResult(returncode=0)
                     if cmd[0] == "/usr/sbin/tcpdump":
                         return res
+                    if cmd and cmd[0] == "getprop":
+                        return prima_monitor_probe.CommandResult(returncode=127, stderr="NOT_FOUND:getprop")
                     return prima_monitor_probe.CommandResult(returncode=1)
 
                 with self._patch_sta_type_transition(type_file):

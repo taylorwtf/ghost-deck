@@ -295,6 +295,25 @@ def parse_adb_usb_devices(stdout: str) -> List[str]:
     return usb_serials
 
 
+def _unverified_getprop_result(prop: str, res: CommandResult) -> Dict[str, Any]:
+    """Build a fail-closed result when ``getprop`` times out or fails with an error."""
+    stderr_summary = (res.stderr or "").strip()
+    if res.timed_out:
+        error = f"GETPROP_TIMEOUT:{prop}"
+    elif stderr_summary:
+        error = stderr_summary
+    else:
+        error = f"GETPROP_EXIT:{res.returncode}"
+    return {
+        "tcp_adb_detected": False,
+        "tcp_adb_unverified": True,
+        "tcp_adb_source": prop,
+        "getprop_timed_out": bool(res.timed_out),
+        "getprop_returncode": res.returncode,
+        "getprop_error": error,
+    }
+
+
 def detect_wireless_tcp_adb(
     env: Mapping[str, str],
     command_runner: CommandRunner = default_command_runner,
@@ -303,6 +322,8 @@ def detect_wireless_tcp_adb(
 
     Inspects ``ANDROID_SERIAL``, ``service.adb.tcp.port``, ``persist.adb.tcp.port``,
     Android 11+ TLS ``service.adb.tls.port``, and ``persist.adb.tls_server.enable``.
+    Fails closed immediately if any ``getprop`` call times out or exits with a code
+    other than ``0`` or ``127`` (missing ``getprop`` binary).
     """
     android_serial = env.get("ANDROID_SERIAL", "").strip()
     if android_serial and is_wireless_adb_serial(android_serial):
@@ -314,7 +335,9 @@ def detect_wireless_tcp_adb(
 
     for prop in ("service.adb.tcp.port", "persist.adb.tcp.port", "service.adb.tls.port"):
         tcp_port_res = command_runner(["getprop", prop], 3.0)
-        if tcp_port_res.returncode == 0 and not tcp_port_res.timed_out:
+        if tcp_port_res.timed_out or tcp_port_res.returncode not in (0, 127):
+            return _unverified_getprop_result(prop, tcp_port_res)
+        if tcp_port_res.returncode == 0:
             raw_port = tcp_port_res.stdout.strip()
             if raw_port:
                 try:
@@ -329,7 +352,9 @@ def detect_wireless_tcp_adb(
                     }
 
     tls_enable_res = command_runner(["getprop", "persist.adb.tls_server.enable"], 3.0)
-    if tls_enable_res.returncode == 0 and not tls_enable_res.timed_out:
+    if tls_enable_res.timed_out or tls_enable_res.returncode not in (0, 127):
+        return _unverified_getprop_result("persist.adb.tls_server.enable", tls_enable_res)
+    if tls_enable_res.returncode == 0:
         if tls_enable_res.stdout.strip().lower() in {"1", "true"}:
             return {
                 "tcp_adb_detected": True,
