@@ -1163,9 +1163,36 @@ def read_rtl_sdr_adapter(
     }
 
 
+def _signed_angular_diff_deg(a: float, b: float) -> float:
+    """Return signed shortest circular difference ``a - b`` in degrees in ``[-180.0, 180.0)``."""
+    return ((a % 360.0) - (b % 360.0) + 180.0) % 360.0 - 180.0
+
+
 def _angular_diff_deg(a: float, b: float) -> float:
     diff = (a - b + 180.0) % 360.0 - 180.0
     return abs(diff)
+
+
+def _compute_heading_delta_deg(
+    heading_deg: Any,
+    baseline: Optional[Mapping[str, Any]],
+) -> float:
+    """Return signed circular heading delta from ``baseline['reference_orientation']['heading_deg']``.
+
+    Returns ``0.0`` whenever either live or baseline heading is absent, boolean,
+    non-numeric, or non-finite.
+    """
+    live_heading = _coerce_float(heading_deg)
+    if live_heading is None or not isinstance(baseline, Mapping):
+        return 0.0
+    ref_orient = baseline.get("reference_orientation")
+    if not isinstance(ref_orient, Mapping):
+        return 0.0
+    base_heading = _coerce_float(ref_orient.get("heading_deg"))
+    if base_heading is None:
+        return 0.0
+    delta = _signed_angular_diff_deg(live_heading, base_heading)
+    return delta if math.isfinite(delta) else 0.0
 
 
 def _max_angular_drift_deg(values: Sequence[float]) -> float:
@@ -1894,17 +1921,25 @@ def cluster_perturbed_links(
     active_bssids = [b for b in all_bssids if bool(by_bssid[b].get("active"))]
 
     # Assign deterministic angular slots & sector labels
+    heading_offset_deg = _compute_heading_delta_deg(heading_deg, baseline)
     slot_angles: Dict[str, float] = {}
     sector_labels: Dict[str, str] = {}
     total_n = len(all_bssids)
     for idx, bssid in enumerate(all_bssids):
         base_rec = base_links.get(bssid) if isinstance(base_links, Mapping) else None
-        if isinstance(base_rec, Mapping) and _coerce_float(base_rec.get("slot_angle_deg")) is not None:
-            angle = float(base_rec["slot_angle_deg"])
+        base_slot_angle = (
+            _coerce_float(base_rec.get("slot_angle_deg"))
+            if isinstance(base_rec, Mapping)
+            else None
+        )
+        if base_slot_angle is not None:
+            angle = base_slot_angle
         else:
             angle = round((360.0 * idx) / max(1, total_n), 2)
-        if heading_deg is not None:
-            angle = (angle + float(heading_deg)) % 360.0
+        if heading_offset_deg != 0.0:
+            angle = (angle + heading_offset_deg) % 360.0
+            if angle >= 360.0:
+                angle = 0.0
         slot_angles[bssid] = angle
 
         if isinstance(base_rec, Mapping) and base_rec.get("sector"):
