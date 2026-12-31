@@ -1,3 +1,13 @@
+## 2026.12.30.5 (2026-12-30 16:55 MST)
+- #1335 Merge remote-tracking branch 'origin/main' into stitch/add-bounded-file-reader-runtime-jm0
+- #1329 Merge remote-tracking branch 'origin/main' into stitch/deck-canvas-keyboard-nav-aria-jm0-7
+- #1328 Merge remote-tracking branch 'origin/main' into stitch/gate-map-brightness-on-candim-jm1-4
+
+## 2026.12.30.4 (2026-12-30 16:16 MST)
+- #1342 Wrap Band Waterfall readout and add touch and keyboard access 
+- #1341 Add dialog ARIA semantics and ES5 Tab focus trap to Apartment Map #sheet 
+- #1332 Merge branch 'main' into stitch/wrap-signal-lab-heading-metadata-jm1-5b43e22f-6087-4e14-bc
+
 ## 2026.12.30.3 (2026-12-30 15:38 MST)
 - #1333 Refresh open contact drawer on /api/meta HTTP 304 
 
