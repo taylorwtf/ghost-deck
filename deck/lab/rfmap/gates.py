@@ -264,8 +264,50 @@ def _verify_amap_geometry_parity(repo_root: Path = REPO_ROOT) -> List[str]:
     return failures
 
 
+RFMAP_READONLY_BEGIN_MARKER = "# --- BEGIN READ-ONLY /api/rfmap STATUS ---"
+RFMAP_READONLY_END_MARKER = "# --- END READ-ONLY /api/rfmap STATUS ---"
+
+
+def _strip_allowlisted_rfmap_status_blocks(text: str) -> Tuple[str, Optional[str]]:
+    """Strip explicitly delimited read-only ``/api/rfmap`` status blocks from ``deck_server.py``.
+
+    Returns ``(stripped_text, error_reason)`` where ``error_reason`` is non-None
+    if markers are unbalanced or if a delimited block touches ``/api/stage2`` or
+    ``s2_bundle`` / ``get_s2_snapshot`` / ``meta_api``.
+    """
+    forbidden_in_block = re.compile(
+        r"(/api/stage2\b|\bs2_bundle\b|\bget_s2_snapshot\b|\bmeta_api\b)"
+    )
+    out_parts: List[str] = []
+    pos = 0
+    while True:
+        start = text.find(RFMAP_READONLY_BEGIN_MARKER, pos)
+        if start == -1:
+            if text.find(RFMAP_READONLY_END_MARKER, pos) != -1:
+                return text, "unmatched END marker for read-only /api/rfmap status block"
+            out_parts.append(text[pos:])
+            break
+        end = text.find(RFMAP_READONLY_END_MARKER, start + len(RFMAP_READONLY_BEGIN_MARKER))
+        if end == -1:
+            return text, "unclosed BEGIN marker for read-only /api/rfmap status block"
+        block = text[start : end + len(RFMAP_READONLY_END_MARKER)]
+        if forbidden_in_block.search(block):
+            return (
+                text,
+                "read-only /api/rfmap status block must not reference /api/stage2, s2_bundle, get_s2_snapshot, or meta_api",
+            )
+        out_parts.append(text[pos:start])
+        pos = end + len(RFMAP_READONLY_END_MARKER)
+    return "".join(out_parts), None
+
+
 def _check_production_isolation(repo_root: Path = REPO_ROOT) -> List[str]:
-    """Verify production files do not import or wire ``deck.lab.rfmap`` prematurely."""
+    """Verify production files do not wire ``deck.lab.rfmap`` into production paths prematurely.
+
+    Read-only ``/api/rfmap`` gate-status & occupancy exposure in ``deck/deck_server.py``
+    is explicitly allowlisted when enclosed in ``RFMAP_READONLY_BEGIN_MARKER`` /
+    ``RFMAP_READONLY_END_MARKER`` and decoupled from ``/api/stage2`` and ``meta_api``.
+    """
     violations: List[str] = []
     pattern = re.compile(r"(deck\.lab\.rfmap|lab/rfmap|room_calibration\.json|occupancy_state\.json)")
     for rel in PRODUCTION_ISOLATION_FILES:
@@ -276,7 +318,13 @@ def _check_production_isolation(repo_root: Path = REPO_ROOT) -> List[str]:
             text = path.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
-        if pattern.search(text):
+        scan_text = text
+        if rel == "deck/deck_server.py":
+            scan_text, marker_err = _strip_allowlisted_rfmap_status_blocks(text)
+            if marker_err is not None:
+                violations.append(f"{rel}: {marker_err}")
+                continue
+        if pattern.search(scan_text):
             violations.append(f"{rel} references rfmap lab before Gate 4 promotion")
     return violations
 

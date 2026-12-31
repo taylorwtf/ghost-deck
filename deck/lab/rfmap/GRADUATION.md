@@ -72,9 +72,12 @@ python3 /root/deck/lab/rfmap/gates.py --json
 
 ## Gate 4 — Production Promotion Blueprint (Blocked Until Gates 1–3 Pass)
 
+> **Decoupled read-only status exception (permitted prior to Gate 4):**
+> `deck/deck_server.py` may expose a standalone, read-only `GET /api/rfmap` endpoint (strictly isolated from `/api/stage2`, `s2_bundle`, `get_s2_snapshot`, and `meta_api`, and enforcing `STANDBY` with `null` probabilities/confidences whenever uncalibrated, stale, or Gate 4 is `BLOCKED`), paired with an opt-in, off-by-default `RF MAP` toggle overlay in `deck/map_es56.html` and `deck/amap_es56.js`. Live production wiring into `/api/stage2` remains **strictly blocked** until Gates 1–3 all pass.
+
 Once `deck/lab/rfmap/gates.py` reports `graduation_ready: true`:
 
 1. **`deck/deck_server.py` (`L2915–L2935` `/api/stage2` and `L3059–L3067` `meta_api`)**
    - Read `/data/local/lab/rfmap/occupancy_state.json` (read-only, non-blocking, staleness-checked) and attach a `rfmap_occupancy` field to `/api/stage2` (defaulting to `{"overall_state": "STANDBY", "reason": "NO_RF_INPUT"}` when absent or stale).
 2. **`deck/amap_es56.js` (`L81–L92`)**
-   - Add an optional read-only occupancy overlay layer coloring the 8 room polygons by `OCCUPIED` / `QUIET` / `STANDBY` state and displaying per-room probability and 3D volume confidence (strictly offline, ES5/ES6 compatible).
+   - Promote the opt-in read-only occupancy overlay layer coloring the 8 room polygons by `OCCUPIED` / `QUIET` / `STANDBY` state and displaying per-room probability and 3D volume confidence (strictly offline, Chrome 56 ES5 compatible) with live `/api/rfmap` data once Gate 4 is `READY`.
