@@ -5342,7 +5342,7 @@ function drawDW(){var c=$("dwC");if(!c||!DW)return;
   var dwLbl=(DW&&DW.facts&&DW.facts.ssid)||((DW&&DW.key)||"contact");
   setCanvasFallback(c,"Contact RSSI history for "+dwLbl+": "+validCnt+" samples, "+vMin+" to "+vMax+" dBm"+(lp&&isN(lp[1])?(", latest "+lp[1]+" dBm"):"")+".");
  }}
-function closeDrawer(){var dwEl=$("drawer"),wasOpen=!!(dwEl&&dwEl.style&&dwEl.style.display==="block"),closedKey=DRAWK;if(closedKey&&typeof recordEyeCooldown==="function")recordEyeCooldown(closedKey,Date.now());DRAW_REQ_ID++;DRAW_PENDING=false;DRAW_OPENED_BY_EYE=false;dwEl.style.display="none";if(typeof clearActiveModalOverlay==="function")clearActiveModalOverlay("drawer");DRAWK=null;DRAW_EVT=null;DW=null;DW_NOTE_DIRTY=false;clearFieldError($("dwN"),$("dwNErr"));var rf=DRAW_RETURN_FOCUS;DRAW_RETURN_FOCUS=null;if(wasOpen&&rf&&typeof rf.focus==="function"){var conn=(rf.isConnected===undefined)?true:!!rf.isConnected;var vis=true;if(conn&&typeof window!=="undefined"&&typeof window.getComputedStyle==="function"){try{var cs=window.getComputedStyle(rf);if(cs&&(cs.display==="none"||cs.visibility==="hidden"))vis=false;}catch(e){}}if(conn&&vis&&typeof rf.getBoundingClientRect==="function"){try{var br=rf.getBoundingClientRect();if(br&&br.width===0&&br.height===0)vis=false;}catch(e){}}if(conn&&vis){try{rf.focus();}catch(e){}}}if(typeof window!=="undefined"&&typeof window._opSchedule==="function")window._opSchedule();}
+function closeDrawer(){var dwEl=$("drawer"),wasOpen=!!(dwEl&&dwEl.style&&dwEl.style.display==="block"),closedKey=(DW&&DW.key)?DW.key:DRAWK;if(closedKey&&typeof recordEyeCooldown==="function")recordEyeCooldown(closedKey,Date.now());DRAW_REQ_ID++;DRAW_PENDING=false;DRAW_OPENED_BY_EYE=false;dwEl.style.display="none";if(typeof clearActiveModalOverlay==="function")clearActiveModalOverlay("drawer");DRAWK=null;DRAW_EVT=null;DW=null;DW_NOTE_DIRTY=false;clearFieldError($("dwN"),$("dwNErr"));var rf=DRAW_RETURN_FOCUS;DRAW_RETURN_FOCUS=null;if(wasOpen&&rf&&typeof rf.focus==="function"){var conn=(rf.isConnected===undefined)?true:!!rf.isConnected;var vis=true;if(conn&&typeof window!=="undefined"&&typeof window.getComputedStyle==="function"){try{var cs=window.getComputedStyle(rf);if(cs&&(cs.display==="none"||cs.visibility==="hidden"))vis=false;}catch(e){}}if(conn&&vis&&typeof rf.getBoundingClientRect==="function"){try{var br=rf.getBoundingClientRect();if(br&&br.width===0&&br.height===0)vis=false;}catch(e){}}if(conn&&vis){try{rf.focus();}catch(e){}}}if(typeof window!=="undefined"&&typeof window._opSchedule==="function")window._opSchedule();}
 $("dwX").onclick=closeDrawer;
 if($("dwN"))$("dwN").addEventListener("input",function(){DW_NOTE_DIRTY=true;clearFieldError($("dwN"),$("dwNErr"));});
 $("dwS").onclick=function(){if(!DW)return;
@@ -5459,16 +5459,18 @@ function isUiInterruptBlocked(){
  return false;
 }
 function recordEyeCooldown(skey,nowMs){
- if(!skey)return;
+ var k=(typeof normFieldKey==="function")?normFieldKey(skey):((typeof skey==="string")?skey.trim():"");
+ if(!k)return;
  var t=(typeof nowMs==="number"&&isFinite(nowMs))?nowMs:Date.now();
- EYE_COOLDOWN[skey]=t+EYE_COOLDOWN_MS;
+ EYE_COOLDOWN[k]=t+EYE_COOLDOWN_MS;
 }
 function isEyeCoolingDown(skey,nowMs){
- if(!skey)return false;
- var exp=EYE_COOLDOWN[skey];
+ var k=(typeof normFieldKey==="function")?normFieldKey(skey):((typeof skey==="string")?skey.trim():"");
+ if(!k)return false;
+ var exp=EYE_COOLDOWN[k];
  if(typeof exp!=="number"||!isFinite(exp))return false;
  var t=(typeof nowMs==="number"&&isFinite(nowMs))?nowMs:Date.now();
- if(t>=exp){delete EYE_COOLDOWN[skey];return false;}
+ if(t>=exp){delete EYE_COOLDOWN[k];return false;}
  return true;
 }
 function syncEyeBtn(){
