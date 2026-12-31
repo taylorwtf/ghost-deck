@@ -40,6 +40,7 @@ try:
         prune_sqlite_tables,
     )
     from deck.lab.validation import (
+        argparse_int,
         argparse_non_negative_float,
         argparse_positive_float,
         require_int,
@@ -68,6 +69,7 @@ except ImportError:  # pragma: no cover - direct script execution inside chroot
         prune_sqlite_tables,
     )
     from validation import (  # type: ignore
+        argparse_int,
         argparse_non_negative_float,
         argparse_positive_float,
         require_int,
@@ -842,13 +844,13 @@ def main(argv=None):
     parser.add_argument("--jsonl", default=None, help="optional rotating JSONL output path")
     parser.add_argument(
         "--jsonl-max-bytes",
-        type=int,
+        type=argparse_int(min_value=512, name="jsonl_max_bytes"),
         default=DEFAULT_JSONL_MAX_BYTES,
         help="total byte cap for optional --jsonl output",
     )
     parser.add_argument(
         "--jsonl-backups",
-        type=int,
+        type=argparse_int(min_value=0, name="jsonl_backups"),
         default=DEFAULT_JSONL_BACKUPS,
         help="rotated backup count for optional --jsonl output",
     )
@@ -860,7 +862,7 @@ def main(argv=None):
     )
     parser.add_argument(
         "--max-db-bytes",
-        type=int,
+        type=argparse_int(min_value=0, name="max_db_bytes"),
         default=DEFAULT_MAX_DB_BYTES,
         help="maximum SQLite DB size in bytes (including WAL/SHM)",
     )
@@ -907,32 +909,34 @@ def main(argv=None):
         )
         return 0
 
-    stop_flag = False
-
-    def _handle_sig(_signum, _frame):
-        nonlocal stop_flag
-        stop_flag = True
-
-    old_sigint = signal.getsignal(signal.SIGINT)
-    old_sigterm = signal.getsignal(signal.SIGTERM)
-    signal.signal(signal.SIGINT, _handle_sig)
-    signal.signal(signal.SIGTERM, _handle_sig)
-
-    jsonl_writer = (
-        RotatingJsonlWriter(
-            args.jsonl,
-            max_total_bytes=args.jsonl_max_bytes,
-            backup_count=args.jsonl_backups,
-        )
-        if args.jsonl
-        else None
-    )
-
-    conn = init_lab_db(args.db)
-    start = time.monotonic()
-    last_prune = 0.0
-    event_log_dropped = 0
+    conn = None
+    installed_signals = []
     try:
+        stop_flag = False
+
+        def _handle_sig(_signum, _frame):
+            nonlocal stop_flag
+            stop_flag = True
+
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            old_handler = signal.getsignal(sig)
+            signal.signal(sig, _handle_sig)
+            installed_signals.append((sig, old_handler))
+
+        jsonl_writer = (
+            RotatingJsonlWriter(
+                args.jsonl,
+                max_total_bytes=args.jsonl_max_bytes,
+                backup_count=args.jsonl_backups,
+            )
+            if args.jsonl
+            else None
+        )
+
+        conn = init_lab_db(args.db)
+        start = time.monotonic()
+        last_prune = 0.0
+        event_log_dropped = 0
         while not stop_flag:
             cycle = probe_once(
                 sock_path=args.sock,
@@ -985,10 +989,24 @@ def main(argv=None):
             while not stop_flag and time.monotonic() < sleep_end:
                 time.sleep(min(0.2, max(0.0, sleep_end - time.monotonic())))
     finally:
-        conn.close()
-        signal.signal(signal.SIGINT, old_sigint)
-        signal.signal(signal.SIGTERM, old_sigterm)
-        lock.release()
+        try:
+            if conn is not None:
+                conn.close()
+        finally:
+            try:
+                first_sig_err = None
+                for sig, old_handler in reversed(installed_signals):
+                    if old_handler is None:
+                        continue
+                    try:
+                        signal.signal(sig, old_handler)
+                    except Exception as exc:
+                        if first_sig_err is None:
+                            first_sig_err = exc
+                if first_sig_err is not None:
+                    raise first_sig_err
+            finally:
+                lock.release()
     return 0
 
 
