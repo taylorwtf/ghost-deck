@@ -561,6 +561,186 @@ console.log(JSON.stringify({
             {"palDisp": "none", "tmDisp": "none", "focusLog": []},
         )
 
+    def test_manual_scrub_and_jumps_during_playback_continue_from_live_offset(self):
+        script = _build_harness() + """
+tmLive();
+$("tmpb").click();
+tickIntervals(3);
+var beforeScrub = {
+  play: TM.play,
+  slider: $("tmsl").value,
+  minAgo: tmMinAgo(),
+  intervals: activeIntervalCount()
+};
+
+// 1. Manual slider scrub forward to 300m during active playback
+$("tmsl").value = "300";
+$("tmsl").oninput.call($("tmsl"));
+var afterSliderScrub = {
+  play: TM.play,
+  slider: $("tmsl").value,
+  minAgo: tmMinAgo(),
+  intervals: activeIntervalCount()
+};
+var sliderTicks = [];
+for (var i = 0; i < 3; i++) {
+  tickIntervals(1);
+  sliderTicks.push({
+    play: TM.play,
+    slider: $("tmsl").value,
+    minAgo: tmMinAgo()
+  });
+}
+
+// 2. Manual slider scrub backward to 20m during active playback
+$("tmsl").value = "20";
+$("tmsl").oninput.call($("tmsl"));
+tickIntervals(1);
+var afterBackScrubTick = {
+  play: TM.play,
+  slider: $("tmsl").value,
+  minAgo: tmMinAgo()
+};
+
+// 3. [ and ] hotkeys during active playback
+pressKey("[");
+var afterLeftBracket = { play: TM.play, slider: $("tmsl").value, minAgo: tmMinAgo() };
+tickIntervals(1);
+var afterLeftBracketTick = { play: TM.play, slider: $("tmsl").value, minAgo: tmMinAgo() };
+
+pressKey("]");
+var afterRightBracket = { play: TM.play, slider: $("tmsl").value, minAgo: tmMinAgo() };
+tickIntervals(1);
+var afterRightBracketTick = { play: TM.play, slider: $("tmsl").value, minAgo: tmMinAgo() };
+
+// 4. Command palette runCmd("tm60") and runCmd("tm360") during active playback
+runCmd("tm60");
+var afterTm60 = { play: TM.play, slider: $("tmsl").value, minAgo: tmMinAgo() };
+var tm60Ticks = [];
+for (var j = 0; j < 2; j++) {
+  tickIntervals(1);
+  tm60Ticks.push({ play: TM.play, slider: $("tmsl").value, minAgo: tmMinAgo() });
+}
+
+runCmd("tm360");
+var afterTm360 = { play: TM.play, slider: $("tmsl").value, minAgo: tmMinAgo() };
+var tm360Ticks = [];
+for (var k = 0; k < 2; k++) {
+  tickIntervals(1);
+  tm360Ticks.push({ play: TM.play, slider: $("tmsl").value, minAgo: tmMinAgo() });
+}
+
+// 5. Manual slider scrub near 1440 boundary clamps and stops playback on next tick
+$("tmsl").value = "1439";
+$("tmsl").oninput.call($("tmsl"));
+tickIntervals(1);
+var afterBoundaryTick = {
+  on: TM.on,
+  play: TM.play,
+  iv: TM.iv,
+  slider: $("tmsl").value,
+  minAgo: tmMinAgo(),
+  btn: $("tmpb").textContent,
+  intervals: activeIntervalCount()
+};
+
+console.log(JSON.stringify({
+  beforeScrub: beforeScrub,
+  afterSliderScrub: afterSliderScrub,
+  sliderTicks: sliderTicks,
+  afterBackScrubTick: afterBackScrubTick,
+  afterLeftBracket: afterLeftBracket,
+  afterLeftBracketTick: afterLeftBracketTick,
+  afterRightBracket: afterRightBracket,
+  afterRightBracketTick: afterRightBracketTick,
+  afterTm60: afterTm60,
+  tm60Ticks: tm60Ticks,
+  afterTm360: afterTm360,
+  tm360Ticks: tm360Ticks,
+  afterBoundaryTick: afterBoundaryTick
+}));
+"""
+        res = _run_node(script)
+        self.assertEqual(res["beforeScrub"], {"play": True, "slider": 6, "minAgo": 6, "intervals": 1})
+        self.assertEqual(res["afterSliderScrub"], {"play": True, "slider": 300, "minAgo": 300, "intervals": 1})
+        self.assertEqual(
+            res["sliderTicks"],
+            [
+                {"play": True, "slider": 302, "minAgo": 302},
+                {"play": True, "slider": 304, "minAgo": 304},
+                {"play": True, "slider": 306, "minAgo": 306},
+            ],
+        )
+        self.assertEqual(res["afterBackScrubTick"], {"play": True, "slider": 22, "minAgo": 22})
+        self.assertEqual(res["afterLeftBracket"], {"play": True, "slider": 27, "minAgo": 27})
+        self.assertEqual(res["afterLeftBracketTick"], {"play": True, "slider": 29, "minAgo": 29})
+        self.assertEqual(res["afterRightBracket"], {"play": True, "slider": 24, "minAgo": 24})
+        self.assertEqual(res["afterRightBracketTick"], {"play": True, "slider": 26, "minAgo": 26})
+        self.assertEqual(res["afterTm60"], {"play": True, "slider": 60, "minAgo": 60})
+        self.assertEqual(
+            res["tm60Ticks"],
+            [
+                {"play": True, "slider": 62, "minAgo": 62},
+                {"play": True, "slider": 64, "minAgo": 64},
+            ],
+        )
+        self.assertEqual(res["afterTm360"], {"play": True, "slider": 360, "minAgo": 360})
+        self.assertEqual(
+            res["tm360Ticks"],
+            [
+                {"play": True, "slider": 362, "minAgo": 362},
+                {"play": True, "slider": 364, "minAgo": 364},
+            ],
+        )
+        self.assertEqual(
+            res["afterBoundaryTick"],
+            {
+                "on": True,
+                "play": False,
+                "iv": None,
+                "slider": 1440,
+                "minAgo": 1440,
+                "btn": "PLAY",
+                "intervals": 0,
+            },
+        )
+
+    def test_play_starting_at_1440_clamps_and_stops_on_first_tick(self):
+        script = _build_harness() + """
+tmSet(1440);
+$("tmpb").click();
+var started = {
+  play: TM.play,
+  btn: $("tmpb").textContent,
+  intervals: activeIntervalCount()
+};
+tickIntervals(1);
+var afterTick = {
+  on: TM.on,
+  play: TM.play,
+  iv: TM.iv,
+  slider: $("tmsl").value,
+  minAgo: tmMinAgo(),
+  btn: $("tmpb").textContent,
+  intervals: activeIntervalCount()
+};
+console.log(JSON.stringify({ started: started, afterTick: afterTick }));
+"""
+        res = _run_node(script)
+        self.assertEqual(res["started"], {"play": True, "btn": "PAUSE", "intervals": 1})
+        self.assertEqual(
+            res["afterTick"],
+            {
+                "on": True,
+                "play": False,
+                "iv": None,
+                "slider": 1440,
+                "minAgo": 1440,
+                "btn": "PLAY",
+                "intervals": 0,
+            },
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
