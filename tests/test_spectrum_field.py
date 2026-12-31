@@ -1188,10 +1188,11 @@ class TestSpectrumFieldBrowser(unittest.TestCase):
         cls.httpd.shutdown()
         cls.httpd.server_close()
 
-    def _open_field_page(self, field_data=None):
+    def _open_field_page(self, field_data=None, viewport=None):
         field_payload = field_data or _make_mock_field()
         prov_payload = _make_mock_field_prov()
-        page = self.browser.new_page(viewport={"width": 1920, "height": 1200})
+        vp = viewport or {"width": 1920, "height": 1200}
+        page = self.browser.new_page(viewport=vp)
         errors = []
         page.on("pageerror", lambda err: errors.append(str(err)))
 
@@ -1468,6 +1469,144 @@ class TestSpectrumFieldBrowser(unittest.TestCase):
             self.assertEqual(guard["FH"], guard["prevH"])
 
             self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
+        finally:
+            page.close()
+
+    def test_y_axis_time_label_adaptive_stride_and_collision_guard_across_viewports(self):
+        field_data = _make_mock_field()
+        viewports = [
+            (
+                {"width": 1280, "height": 800},
+                ["NOW"] + [f"-{h}H" for h in range(2, 26, 2)],
+            ),
+            (
+                {"width": 800, "height": 1280},
+                ["NOW", "-4H", "-8H", "-12H", "-16H", "-20H", "-24H"],
+            ),
+            (
+                {"width": 360, "height": 800},
+                ["NOW", "-6H", "-12H", "-18H", "-24H"],
+            ),
+        ]
+        for vp, expected_labels in viewports:
+            page, errors = self._open_field_page(field_data, viewport=vp)
+            try:
+                res = page.evaluate(
+                    """() => {
+                        var calls = [];
+                        var orig = CanvasRenderingContext2D.prototype.fillText;
+                        CanvasRenderingContext2D.prototype.fillText = function(text, x, y) {
+                            calls.push({text: String(text), x: x, y: y});
+                            return orig.apply(this, arguments);
+                        };
+                        try {
+                            buildField();
+                        } finally {
+                            CanvasRenderingContext2D.prototype.fillText = orig;
+                        }
+                        var gridRows = [];
+                        for (var r = 0; r < FH; r++) {
+                            if (FH_GRID[r]) gridRows.push(r);
+                        }
+                        return {calls: calls, FW: FW, FH: FH, gridRows: gridRows};
+                    }"""
+                )
+                fw = res["FW"]
+                fh = res["FH"]
+                time_calls = [
+                    c for c in res["calls"] if c["x"] == fw - 58
+                ]
+                texts = [c["text"] for c in time_calls]
+                ys = [c["y"] for c in time_calls]
+
+                self.assertEqual(
+                    texts,
+                    expected_labels,
+                    f"Viewport {vp} (FH={fh}): unexpected time labels {texts}",
+                )
+                self.assertEqual(ys[0], 30, f"Viewport {vp}: NOW must anchor at y=30")
+                self.assertEqual(
+                    ys[-1], fh - 6, f"Viewport {vp}: -24H must anchor at y=FH-6"
+                )
+                self.assertEqual(
+                    len(res["gridRows"]),
+                    len(expected_labels) - 2,
+                    f"Viewport {vp}: horizontal gridlines should match intermediate labels",
+                )
+                for idx in range(1, len(ys)):
+                    dy = ys[idx] - ys[idx - 1]
+                    self.assertGreater(
+                        dy,
+                        13.0,
+                        f"Viewport {vp}: overlap between {texts[idx - 1]} ({ys[idx - 1]}) and {texts[idx]} ({ys[idx]})",
+                    )
+                    self.assertGreaterEqual(
+                        dy,
+                        18.0,
+                        f"Viewport {vp}: spacing below 18px between {texts[idx - 1]} and {texts[idx]} (dy={dy})",
+                    )
+                self.assertEqual(errors, [], f"Viewport {vp} page errors: {errors}")
+            finally:
+                page.close()
+
+        # Verify short canvas heights and non-standard F.mins windows
+        page, errors = self._open_field_page(
+            field_data, viewport={"width": 1280, "height": 800}
+        )
+        try:
+            edge = page.evaluate(
+                """() => {
+                    function probe(fhVal, minsVal) {
+                        var calls = [];
+                        var orig = CanvasRenderingContext2D.prototype.fillText;
+                        CanvasRenderingContext2D.prototype.fillText = function(text, x, y) {
+                            calls.push({text: String(text), x: x, y: y});
+                            return orig.apply(this, arguments);
+                        };
+                        var oldH = FH, oldMins = F.mins;
+                        try {
+                            FH = fhVal;
+                            F.mins = minsVal;
+                            buildField();
+                        } finally {
+                            F.mins = oldMins;
+                            FH = oldH;
+                            CanvasRenderingContext2D.prototype.fillText = orig;
+                        }
+                        return calls.filter(function(c) { return c.x === FW - 58; });
+                    }
+                    return {
+                        short50: probe(50, 1440),
+                        tiny24: probe(24, 1440),
+                        mins300: probe(300, 300),
+                        mins90: probe(300, 90),
+                        mins0: probe(300, 0)
+                    };
+                }"""
+            )
+            self.assertEqual(
+                [c["text"] for c in edge["short50"]],
+                ["NOW"],
+                f"Expected only NOW for hF=50, got {edge['short50']}",
+            )
+            self.assertEqual(edge["short50"][0]["y"], 30)
+            self.assertEqual(
+                edge["tiny24"],
+                [],
+                f"Expected no time labels for hF=24, got {edge['tiny24']}",
+            )
+            self.assertEqual(
+                [c["text"] for c in edge["mins300"]],
+                ["NOW", "-2H", "-4H", "-5H"],
+            )
+            self.assertEqual(edge["mins300"][0]["y"], 30)
+            self.assertEqual(edge["mins300"][-1]["y"], 294)
+            self.assertEqual(
+                [c["text"] for c in edge["mins90"]],
+                ["NOW", "-1.5H"],
+            )
+            self.assertEqual(edge["mins0"], [])
+            self.assertEqual(errors, [], f"Edge-case page errors: {errors}")
         finally:
             page.close()
 
