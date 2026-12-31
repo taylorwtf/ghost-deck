@@ -7207,6 +7207,11 @@ function loadGraph(){var ks=Object.keys(HISTS||{}),i,j;
  else if(nodes.length===1){
   if(nodes[0].x<padL)nodes[0].x=padL;if(nodes[0].x>gw-padR)nodes[0].x=gw-padR;
   if(nodes[0].y<padT)nodes[0].y=padT;if(nodes[0].y>gh-padB)nodes[0].y=gh-padB;}
+ if(typeof GRAPH_KB_KEY!=="undefined"&&GRAPH_KB_KEY!==null){
+  var kbFound=false;
+  for(var ki=0;ki<nodes.length;ki++){if(nodes[ki].k===GRAPH_KB_KEY){kbFound=true;break;}}
+  if(!kbFound)GRAPH_KB_KEY=null;
+ }
  GN={nodes:nodes,edges:edges,buck:buck,bcnt:bcnt,NB:NB,sparse:sparse,rawCount:ks.length,innerRx:innerRx,innerRy:innerRy,outerRx:outerRx,outerRy:outerRy,layoutW:gw,layoutH:gh};drawGraph();}
 function drawGraph(){if(!GN)return;var c=$("graphC");if(!c)return;
  var gsz=(typeof canvasLogicalSize==="function")?canvasLogicalSize(c,1816,940):{W:c.width||1816,H:c.height||940,dpr:1};
@@ -7304,15 +7309,17 @@ function drawGraph(){if(!GN)return;var c=$("graphC");if(!c)return;
  var hasWatch=typeof WATCH!=="undefined"&&WATCH;
  var hasIns=typeof INS!=="undefined"&&INS&&INS.contacts;
  var selKbKey=(typeof GRAPH_KB_KEY!=="undefined"&&GRAPH_KB_KEY)?GRAPH_KB_KEY:null;
+ var selNode=null,selR=0;
  for(i=0;i<GN.nodes.length;i++){var n=GN.nodes[i],r=6+Math.min(8,n.deg),hot=hasWatch&&WATCH[n.k];
   x.fillStyle=hot?"#e21b79":(n.k.indexOf("w:")===0?"#2dccd3":"#b6bcc9");
   x.beginPath();x.arc(n.x,n.y,r,0,6.29);x.fill();
   if(hot){x.strokeStyle="#e21b79";x.lineWidth=1;x.beginPath();x.arc(n.x,n.y,r+5,0,6.29);x.stroke();}
-  if(selKbKey&&n.k===selKbKey){
-   x.strokeStyle="#2dccd3";x.lineWidth=2.5;x.beginPath();x.arc(n.x,n.y,r+8,0,6.29);x.stroke();
-   x.strokeStyle="rgba(45,204,211,0.55)";x.lineWidth=1.5;x.beginPath();x.arc(n.x,n.y,r+13,0,6.29);x.stroke();
-   x.lineWidth=1;
-  }}
+  if(selKbKey&&n.k===selKbKey){selNode=n;selR=r;}}
+ if(selNode){
+  x.strokeStyle="#2dccd3";x.lineWidth=2.5;x.beginPath();x.arc(selNode.x,selNode.y,selR+8,0,6.29);x.stroke();
+  x.strokeStyle="rgba(45,204,211,0.55)";x.lineWidth=1.5;x.beginPath();x.arc(selNode.x,selNode.y,selR+13,0,6.29);x.stroke();
+  x.lineWidth=1;
+ }
  // Labels: prioritized by keyboard selection, watch status then degree, measured after setting x.font, non-overlapping anchor boxes
  var order=[];
  for(i=0;i<GN.nodes.length;i++){
@@ -7329,7 +7336,7 @@ function drawGraph(){if(!GN)return;var c=$("graphC");if(!c)return;
   {x1:legX-4,y1:legY-4,x2:legX+legW+6,y2:legY+legH+6}
  ];
  for(i=0;i<GN.nodes.length;i++){
-  var nc=GN.nodes[i],ncr=6+Math.min(8,nc.deg||0)+3;
+  var nc=GN.nodes[i],ncr=6+Math.min(8,nc.deg||0)+((selKbKey&&nc.k===selKbKey)?14:3);
   placed.push({x1:nc.x-ncr,y1:nc.y-ncr,x2:nc.x+ncr,y2:nc.y+ncr});}
  function boxHits(r1,list){
   for(var bi=0;bi<list.length;bi++){
@@ -7342,7 +7349,7 @@ function drawGraph(){if(!GN)return;var c=$("graphC");if(!c)return;
   lb=String(lb).slice(0,big?(W<480?12:18):(W<480?8:10));
   x.font=big?(W<480?"bold 11px monospace":"bold 14px monospace"):(W<480?"10px monospace":"11px monospace");
   var tw=x.measureText(lb).width||lb.length*(big?8.5:6.6);
-  var th=big?(W<480?13:16):(W<480?12:13),nr=6+Math.min(8,item.deg)+(item.sel?8:0);
+  var th=big?(W<480?13:16):(W<480?12:13),nr=6+Math.min(8,item.deg)+(item.sel?14:0);
   var cands=[
    [n2.x+nr+6,n2.y-th/2],
    [n2.x-nr-6-tw,n2.y-th/2],
@@ -7362,7 +7369,7 @@ function drawGraph(){if(!GN)return;var c=$("graphC");if(!c)return;
    bx=cands[ci][0];by=cands[ci][1];
    if(bx<10)bx=10;if(bx+tw>W-10)bx=W-10-tw;
    if(by<10)by=10;if(by+th>H-10)by=H-10-th;
-   rect={x1:bx-2,y1:by-1,x2:bx+tw+2,y2:by+th+1};
+   rect=item.sel?{x1:bx-6,y1:by-4,x2:bx+tw+6,y2:by+th+4}:{x1:bx-2,y1:by-1,x2:bx+tw+2,y2:by+th+1};
    if(!boxHits(rect,placed)){chosen={x:bx,y:by,rect:rect};break;}}
   if(chosen){
    placed.push(chosen.rect);

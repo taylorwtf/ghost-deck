@@ -45,6 +45,7 @@ class TestDeckCanvasKeyboardAndAriaStatic(unittest.TestCase):
             "function fieldActiveTarget()",
             "function fieldLoop(ts)",
             "function graphOrderedNodes()",
+            "function loadGraph()",
             "function drawGraph()",
         ):
             cls.funcs[sig] = _extract_function_body(cls.html, sig)
@@ -592,6 +593,284 @@ class TestDeckCanvasKeyboardAndAriaBrowser(unittest.TestCase):
             page.evaluate('() => document.getElementById("graphC").blur()')
             self.assertIsNone(page.evaluate("() => window.GRAPH_KB_KEY"))
 
+            self.assertEqual(errors, [], f"Unexpected browser errors: {errors}")
+        finally:
+            ctx.close()
+
+    def test_graph_focus_ring_overlay_order_and_expanded_bounds(self):
+        ctx, page, errors = self._open_page()
+        try:
+            res = page.evaluate(
+                """() => {
+                    window.setView("graph");
+                    var gc = document.getElementById("graphC");
+                    if (typeof window.syncCanvasSize === "function") window.syncCanvasSize(gc);
+                    var gsz = (typeof window.canvasLogicalSize === "function")
+                        ? window.canvasLogicalSize(gc, 1816, 940)
+                        : { W: gc.width || 1816, H: gc.height || 940, dpr: 1 };
+                    var W = gsz.W, H = gsz.H;
+
+                    window.WATCH = { "w:aa:00:00:00:00:02": 1 };
+                    window.INS = {
+                        contacts: {
+                            "w:aa:00:00:00:00:01": { label: "SEL-ALPHA" },
+                            "w:aa:00:00:00:00:02": { label: "NEIGHBOR-B" },
+                            "w:aa:00:00:00:00:03": { label: "CLOSE-C" }
+                        }
+                    };
+                    // Node 0 is selected; node 1 is a higher-index watched neighbor overlapping the halo;
+                    // node 2 is positioned just to the right so its primary label would clip the selected pill/halo if unexpanded.
+                    var selX = Math.round(W * 0.45), selY = Math.round(H * 0.5);
+                    window.GN = {
+                        nodes: [
+                            { k: "w:aa:00:00:00:00:01", x: selX, y: selY, deg: 2, ring: 0 },
+                            { k: "w:aa:00:00:00:00:02", x: selX + 12, y: selY + 4, deg: 2, ring: 0 },
+                            { k: "w:aa:00:00:00:00:03", x: selX + 26, y: selY - 2, deg: 1, ring: 0 }
+                        ],
+                        edges: [[0, 1, 4], [0, 2, 2]],
+                        buck: {},
+                        bcnt: { "w:aa:00:00:00:00:01": 10, "w:aa:00:00:00:00:02": 8, "w:aa:00:00:00:00:03": 6 },
+                        NB: 20,
+                        sparse: false,
+                        rawCount: 3,
+                        layoutW: W,
+                        layoutH: H
+                    };
+                    window.GRAPH_KB_KEY = "w:aa:00:00:00:00:01";
+
+                    var gctx = gc.getContext("2d");
+                    var origBegin = gctx.beginPath, origArc = gctx.arc, origFill = gctx.fill;
+                    var origStroke = gctx.stroke, origStrokeRect = gctx.strokeRect, origFillText = gctx.fillText;
+                    var seq = 0, path = [], nodeFills = [], watchStrokes = [], focusRings = [];
+                    var pillRects = [], labelDraws = [];
+
+                    gctx.beginPath = function() { path = []; return origBegin.apply(this, arguments); };
+                    gctx.arc = function(ax, ay, ar) { path.push({ x: ax, y: ay, r: ar }); return origArc.apply(this, arguments); };
+                    gctx.fill = function() {
+                        if (path.length === 1 && path[0].r >= 6) {
+                            nodeFills.push({ seq: ++seq, x: path[0].x, y: path[0].y, r: path[0].r });
+                        }
+                        return origFill.apply(this, arguments);
+                    };
+                    gctx.stroke = function() {
+                        if (path.length === 1) {
+                            var ss = String(this.strokeStyle).toLowerCase();
+                            if (ss === "#e21b79") {
+                                watchStrokes.push({ seq: ++seq, x: path[0].x, y: path[0].y, r: path[0].r, lw: this.lineWidth });
+                            } else if (ss === "#2dccd3" || ss.indexOf("45, 204, 211") !== -1 || ss.indexOf("45,204,211") !== -1) {
+                                if (path[0].r >= 10) {
+                                    focusRings.push({ seq: ++seq, x: path[0].x, y: path[0].y, r: path[0].r, lw: this.lineWidth });
+                                }
+                            }
+                        }
+                        return origStroke.apply(this, arguments);
+                    };
+                    gctx.strokeRect = function(rx, ry, rw, rh) {
+                        var ss = String(this.strokeStyle).toLowerCase();
+                        if (ss === "#2dccd3" && this.lineWidth >= 1.5) {
+                            pillRects.push({ x: rx, y: ry, w: rw, h: rh, lw: this.lineWidth });
+                        }
+                        return origStrokeRect.apply(this, arguments);
+                    };
+                    gctx.fillText = function(txt, tx, ty) {
+                        if (txt === "SEL-ALPHA" || txt === "NEIGHBOR-B" || txt === "CLOSE-C") {
+                            var tw = this.measureText(txt).width || txt.length * 8.5;
+                            var th = (W < 480) ? 13 : 16;
+                            labelDraws.push({ txt: txt, x: tx, y: ty - th + 3, w: tw, h: th });
+                        }
+                        return origFillText.apply(this, arguments);
+                    };
+
+                    var lineWidthAfter = null;
+                    try {
+                        window.drawGraph();
+                        lineWidthAfter = gctx.lineWidth;
+                    } finally {
+                        gctx.beginPath = origBegin;
+                        gctx.arc = origArc;
+                        gctx.fill = origFill;
+                        gctx.stroke = origStroke;
+                        gctx.strokeRect = origStrokeRect;
+                        gctx.fillText = origFillText;
+                    }
+
+                    // Also test edge-clamped selected pill near canvas edges
+                    var edgePills = [];
+                    var edgePositions = [
+                        { x: 14, y: 14 },
+                        { x: W - 14, y: H - 14 }
+                    ];
+                    for (var ep = 0; ep < edgePositions.length; ep++) {
+                        window.GN.nodes = [
+                            { k: "w:aa:00:00:00:00:01", x: edgePositions[ep].x, y: edgePositions[ep].y, deg: 2, ring: 0 }
+                        ];
+                        window.GN.edges = [];
+                        var cap = [];
+                        gctx.strokeRect = function(rx, ry, rw, rh) {
+                            if (String(this.strokeStyle).toLowerCase() === "#2dccd3" && this.lineWidth >= 1.5) {
+                                cap.push({ x: rx, y: ry, w: rw, h: rh, lw: this.lineWidth });
+                            }
+                            return origStrokeRect.apply(this, arguments);
+                        };
+                        try { window.drawGraph(); } finally { gctx.strokeRect = origStrokeRect; }
+                        edgePills.push(cap[0] || null);
+                    }
+
+                    return {
+                        W: W,
+                        H: H,
+                        selX: selX,
+                        selY: selY,
+                        selR: 8,
+                        nodeFills: nodeFills,
+                        watchStrokes: watchStrokes,
+                        focusRings: focusRings,
+                        pillRects: pillRects,
+                        labelDraws: labelDraws,
+                        lineWidthAfter: lineWidthAfter,
+                        edgePills: edgePills
+                    };
+                }"""
+            )
+
+            # 1. Focus rings paint on overlay pass after all base node fills and watched rings
+            self.assertEqual(len(res["nodeFills"]), 3)
+            self.assertEqual(len(res["watchStrokes"]), 1)
+            self.assertEqual(len(res["focusRings"]), 2)
+            last_base_seq = max(
+                [nf["seq"] for nf in res["nodeFills"]]
+                + [ws["seq"] for ws in res["watchStrokes"]]
+            )
+            for ring in res["focusRings"]:
+                self.assertGreater(
+                    ring["seq"],
+                    last_base_seq,
+                    f"Focus ring {ring} painted before last base node/watch ring ({last_base_seq})",
+                )
+            self.assertEqual([r["r"] for r in res["focusRings"]], [res["selR"] + 8, res["selR"] + 13])
+            self.assertEqual([r["lw"] for r in res["focusRings"]], [2.5, 1.5])
+            self.assertEqual(res["lineWidthAfter"], 1)
+
+            # 2. Expanded halo (r + 14) and selected pill bounds do not collide with labels
+            self.assertEqual(len(res["pillRects"]), 1)
+            pill = res["pillRects"][0]
+            halo_r = res["selR"] + 14
+            halo_box = (
+                res["selX"] - halo_r,
+                res["selY"] - halo_r,
+                res["selX"] + halo_r,
+                res["selY"] + halo_r,
+            )
+            pill_visual = (
+                pill["x"] - pill["lw"] / 2.0,
+                pill["y"] - pill["lw"] / 2.0,
+                pill["x"] + pill["w"] + pill["lw"] / 2.0,
+                pill["y"] + pill["h"] + pill["lw"] / 2.0,
+            )
+
+            def overlaps(a, b):
+                return not (a[2] <= b[0] or a[0] >= b[2] or a[3] <= b[1] or a[1] >= b[3])
+
+            self.assertFalse(
+                overlaps(pill_visual, halo_box),
+                f"Selected pill {pill_visual} overlaps selected halo {halo_box}",
+            )
+            neighbor_labels = [ld for ld in res["labelDraws"] if ld["txt"] != "SEL-ALPHA"]
+            self.assertGreaterEqual(len(neighbor_labels), 1)
+            for nl in neighbor_labels:
+                nbox = (nl["x"], nl["y"], nl["x"] + nl["w"], nl["y"] + nl["h"])
+                self.assertFalse(
+                    overlaps(nbox, halo_box),
+                    f"Neighbor label {nl['txt']} {nbox} overlaps selected halo {halo_box}",
+                )
+                self.assertFalse(
+                    overlaps(nbox, pill_visual),
+                    f"Neighbor label {nl['txt']} {nbox} overlaps selected pill {pill_visual}",
+                )
+
+            # 3. Edge-clamped selected pills stay inside canvas bounds [0, W] x [0, H]
+            for ep in res["edgePills"]:
+                self.assertIsNotNone(ep)
+                self.assertGreaterEqual(ep["x"] - ep["lw"] / 2.0, 0)
+                self.assertGreaterEqual(ep["y"] - ep["lw"] / 2.0, 0)
+                self.assertLessEqual(ep["x"] + ep["w"] + ep["lw"] / 2.0, res["W"])
+                self.assertLessEqual(ep["y"] + ep["h"] + ep["lw"] / 2.0, res["H"])
+
+            self.assertEqual(errors, [], f"Unexpected browser errors: {errors}")
+        finally:
+            ctx.close()
+
+    def test_graph_load_prunes_stale_kb_key_and_preserves_existing(self):
+        ctx, page, errors = self._open_page()
+        try:
+            res = page.evaluate(
+                """() => {
+                    var nowSec = Math.floor(Date.now() / 1000);
+                    window.HISTS_MINS = 1440;
+                    if (window._LAST_FETCH) window._LAST_FETCH.fm = Date.now();
+                    var pts = [];
+                    for (var i = 0; i < 8; i++) pts.push([nowSec - i * 300, -55]);
+                    window.HISTS = {
+                        "w:cc:00:00:00:00:01": pts,
+                        "w:cc:00:00:00:00:02": pts,
+                        "w:cc:00:00:00:00:03": pts
+                    };
+                    window.setView("graph");
+                    window.loadGraph();
+
+                    // Select contact 1 and reload while it still exists (e.g. resize / live refresh)
+                    window.GRAPH_KB_KEY = "w:cc:00:00:00:00:01";
+                    window.loadGraph();
+                    var preservedKey = window.GRAPH_KB_KEY;
+
+                    // Remove contact 1 and reload -> GRAPH_KB_KEY must be pruned to null and no focus ring drawn
+                    delete window.HISTS["w:cc:00:00:00:00:01"];
+                    var gc = document.getElementById("graphC");
+                    var gctx = gc.getContext("2d");
+                    var origArc = gctx.arc, origStroke = gctx.stroke, origBegin = gctx.beginPath;
+                    var path = [], ringsAfterPrune = 0;
+                    gctx.beginPath = function() { path = []; return origBegin.apply(this, arguments); };
+                    gctx.arc = function(ax, ay, ar) { path.push(ar); return origArc.apply(this, arguments); };
+                    gctx.stroke = function() {
+                        if (path.length === 1 && String(this.strokeStyle).toLowerCase() === "#2dccd3" && this.lineWidth >= 2) {
+                            ringsAfterPrune++;
+                        }
+                        return origStroke.apply(this, arguments);
+                    };
+                    try { window.loadGraph(); } finally {
+                        gctx.arc = origArc; gctx.stroke = origStroke; gctx.beginPath = origBegin;
+                    }
+                    var afterRemoveKey = window.GRAPH_KB_KEY;
+
+                    // Empty HISTS -> prune GRAPH_KB_KEY to null
+                    window.GRAPH_KB_KEY = "w:cc:00:00:00:00:02";
+                    window.HISTS = {};
+                    window.loadGraph();
+                    var afterEmptyKey = window.GRAPH_KB_KEY;
+
+                    // Sparse HISTS without selected contact -> prune GRAPH_KB_KEY to null
+                    window.GRAPH_KB_KEY = "w:cc:00:00:00:00:02";
+                    window.HISTS = { "w:cc:00:00:00:00:99": [[nowSec, -60]] };
+                    window.loadGraph();
+                    var afterSparseKey = window.GRAPH_KB_KEY;
+                    var wasSparse = !!(window.GN && window.GN.sparse);
+
+                    return {
+                        preservedKey: preservedKey,
+                        afterRemoveKey: afterRemoveKey,
+                        ringsAfterPrune: ringsAfterPrune,
+                        afterEmptyKey: afterEmptyKey,
+                        afterSparseKey: afterSparseKey,
+                        wasSparse: wasSparse
+                    };
+                }"""
+            )
+            self.assertEqual(res["preservedKey"], "w:cc:00:00:00:00:01")
+            self.assertIsNone(res["afterRemoveKey"])
+            self.assertEqual(res["ringsAfterPrune"], 0)
+            self.assertIsNone(res["afterEmptyKey"])
+            self.assertIsNone(res["afterSparseKey"])
+            self.assertTrue(res["wasSparse"])
             self.assertEqual(errors, [], f"Unexpected browser errors: {errors}")
         finally:
             ctx.close()
