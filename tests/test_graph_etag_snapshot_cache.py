@@ -295,6 +295,56 @@ class TestGraphEtagSnapshotCacheServer(unittest.TestCase):
         self.assertNotEqual(hdr_h4["etag"], hdr_h3["etag"])
         self.assertIn("w:aa:bb:cc:dd:ee:99", json.loads(body_h4))
 
+    def test_hist_cold_lock_error_returns_503_and_recovers_without_poisoning(self):
+        with mock.patch.object(
+            deck_server,
+            "s2_db",
+            side_effect=sqlite3.OperationalError("database is locked"),
+        ):
+            with self.assertLogs("deck_server", level="WARNING") as cm:
+                status1, body1, hdrs1 = self._get("/api/hist")
+
+        self.assertEqual(status1, 503)
+        self.assertEqual(hdrs1.get("cache-control"), "no-store")
+        self.assertEqual(
+            json.loads(body1.decode("utf-8")),
+            {"error": "history database temporarily unavailable"},
+        )
+        self.assertTrue(any("/api/hist" in msg for msg in cm.output))
+        self.assertEqual(deck_server._GRAPH_SNAPSHOT_CACHE.stats("hist"), 0)
+
+        # Once the lock clears, /api/hist recovers immediately with real data
+        status2, body2, hdrs2 = self._get("/api/hist")
+        self.assertEqual(status2, 200)
+        self.assertEqual(hdrs2.get("cache-control"), "no-cache")
+        parsed2 = json.loads(body2.decode("utf-8"))
+        self.assertEqual(len(parsed2["phy"]), 12)
+        self.assertEqual(len(parsed2["cellcounts"]), 1)
+        self.assertEqual(deck_server._GRAPH_SNAPSHOT_CACHE.stats("hist"), 1)
+
+    def test_hist_uninitialized_db_returns_200_empty_bundle(self):
+        empty_db = os.path.join(self.tmpdir, "empty_rf.db")
+        sqlite3.connect(empty_db).close()
+        deck_server.RFDB = empty_db
+        deck_server.invalidate_graph_snapshot_cache()
+
+        status, body, hdrs = self._get("/api/hist")
+        self.assertEqual(status, 200)
+        self.assertEqual(hdrs.get("cache-control"), "no-cache")
+        self.assertEqual(
+            json.loads(body.decode("utf-8")),
+            {"phy": [], "cellcounts": [], "events": []},
+        )
+
+    def test_hist_bundle_default_fallback_returns_empty_on_db_error(self):
+        with mock.patch.object(
+            deck_server,
+            "s2_db",
+            side_effect=sqlite3.OperationalError("database is locked"),
+        ):
+            result = deck_server.hist_bundle()
+        self.assertEqual(result, {"phy": [], "cellcounts": [], "events": []})
+
 
 class TestGraphSnapshotCacheLRUAndConcurrency(unittest.TestCase):
     def setUp(self):
