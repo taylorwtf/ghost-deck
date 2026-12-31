@@ -1162,6 +1162,67 @@ class TestIndexHtmlSpectrumField(unittest.TestCase):
                 f"acorn --ecma5 failed on loadField(): {proc.stderr}",
             )
 
+    def test_field_watch_unification_and_es5_syntax(self):
+        self.assertIn("var WATCH={},WATCH_SYNCED=false", self.html)
+        self.assertIn("function fieldWatchSet(){", self.field_js)
+        self.assertIn("function fieldWatchSig(){", self.field_js)
+        self.assertIn("F_LAST_WATCH_SIG=\"\"", self.field_js)
+        self.assertIn("watchSig!==F_LAST_WATCH_SIG", self.field_js)
+        self.assertIn("F_LAST_WATCH_SIG=watchSig;", self.field_js)
+        self.assertIn("var watchSet=fieldWatchSet();", self.field_js)
+
+        fiw_start = self.field_js.index("function fieldIsWatched(ke){")
+        fiw_end = self.field_js.index("function fieldVisibleEmitters(){", fiw_start)
+        fiw_body = self.field_js[fiw_start:fiw_end]
+        self.assertIn("fieldWatchSet()", fiw_body)
+        self.assertNotIn("F.watch", fiw_body)
+
+        ws_start = self.field_js.index("function fieldWatchSet(){")
+        ws_end = self.field_js.index("function buildField(){", ws_start)
+        ws_body = self.field_js[ws_start:ws_end]
+
+        fm_start = self.html.index("function fm(){")
+        fm_end = self.html.index("function fetchEST(){", fm_start)
+        fm_body = self.html[fm_start:fm_end]
+        self.assertIn("WATCH_SYNCED=true;", fm_body)
+        self.assertIn("nextWatchSig!==prevWatchSig", fm_body)
+
+        check_blocks = [
+            ("fieldWatchSet/Sig", ws_body),
+            ("fieldIsWatched", fiw_body),
+            ("fm", fm_body),
+        ]
+        import shutil
+        import subprocess
+        acorn_bin = shutil.which("acorn") or "/opt/npm-tools/node_modules/.bin/acorn"
+        for name, code in check_blocks:
+            for pattern, label in [
+                (r"\blet\s+", "let"),
+                (r"\bconst\s+", "const"),
+                (r"=>", "arrow function"),
+                (r"`", "template literal"),
+                (r"\?\.", "optional chaining"),
+                (r"\?\?", "nullish coalescing"),
+                (r"\basync\b", "async"),
+                (r"\bawait\b", "await"),
+            ]:
+                self.assertIsNone(
+                    re.search(pattern, code),
+                    f"Found non-ES5 construct ({label}) in {name}",
+                )
+            if acorn_bin and os.path.exists(acorn_bin):
+                proc = subprocess.run(
+                    [acorn_bin, "--ecma5", "--silent"],
+                    input=code,
+                    text=True,
+                    capture_output=True,
+                )
+                self.assertEqual(
+                    proc.returncode,
+                    0,
+                    f"acorn --ecma5 failed on {name}: {proc.stderr}",
+                )
+
 
 @unittest.skipUnless(HAS_PLAYWRIGHT, "playwright is not installed")
 class TestSpectrumFieldBrowser(unittest.TestCase):
@@ -4914,6 +4975,198 @@ class TestSpectrumFieldBrowser(unittest.TestCase):
             self.assertEqual(s8["buildCount"], b1 + 3)
             self.assertEqual(s8["fretryN"], 0)
             self.assertIn("EMITTERS", s8["fstat"])
+
+            self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
+        finally:
+            page.close()
+
+    def test_field_watch_source_unification_and_cursor_cache_invalidation(self):
+        field_payload = _make_mock_field()
+        prov_payload = _make_mock_field_prov()
+        page = self.browser.new_page(viewport={"width": 1920, "height": 1200})
+        errors = []
+        page.on("pageerror", lambda err: errors.append(str(err)))
+
+        meta_state = {"body": {}, "etag": None}
+        action_log = []
+
+        def _route_api(route):
+            url = route.request.url
+            if "/api/field_prov" in url:
+                route.fulfill(
+                    status=200,
+                    content_type="application/json",
+                    body=json.dumps(prov_payload),
+                )
+            elif "/api/field" in url:
+                route.fulfill(
+                    status=200,
+                    content_type="application/json",
+                    body=json.dumps(field_payload),
+                )
+            elif "/api/meta" in url:
+                headers = {"Cache-Control": "no-cache"}
+                if meta_state["etag"]:
+                    headers["ETag"] = meta_state["etag"]
+                route.fulfill(
+                    status=200,
+                    content_type="application/json",
+                    headers=headers,
+                    body=json.dumps(meta_state["body"]),
+                )
+            elif "/api/contact" in url:
+                route.fulfill(
+                    status=200,
+                    content_type="application/json",
+                    body=json.dumps(
+                        {
+                            "key": "w:aa:bb:cc:dd:ee:01",
+                            "watch": "w:aa:bb:cc:dd:ee:01" in (meta_state["body"].get("watch") or []),
+                            "note": "",
+                            "facts": {"ssid": "HOME-2G", "bssid": "aa:bb:cc:dd:ee:01"},
+                            "hist": [],
+                        }
+                    ),
+                )
+            elif "/api/action" in url:
+                payload = json.loads(route.request.post_data or "{}")
+                action_log.append(payload)
+                cur = list(meta_state["body"].get("watch") or [])
+                if payload.get("action") == "watch_add":
+                    if payload.get("key") not in cur:
+                        cur.append(payload.get("key"))
+                elif payload.get("action") == "watch_del":
+                    cur = [k for k in cur if k != payload.get("key")]
+                meta_state["body"] = {"watch": cur, "occ": {}, "presence_1h": 0}
+                meta_state["etag"] = f'"meta-act-{len(action_log)}"'
+                route.fulfill(
+                    status=200,
+                    content_type="application/json",
+                    body=json.dumps({"ok": True}),
+                )
+            else:
+                route.fulfill(status=200, content_type="application/json", body="{}")
+
+        page.route("**/api/**", _route_api)
+        try:
+            page.goto(
+                f"http://127.0.0.1:{self.port}/index.html", wait_until="domcontentloaded"
+            )
+            page.evaluate(
+                """() => {
+                    var b = document.getElementById('bootz');
+                    if (b) b.style.display = 'none';
+                }"""
+            )
+            page.evaluate("setView('field');")
+            page.wait_for_function("typeof F !== 'undefined' && F !== null && FIMG !== null")
+            page.wait_for_timeout(120)
+
+            # 1. Pre-sync fallback: /api/meta returned {}, so F.watch (['c:202']) is used
+            s1 = page.evaluate(
+                """() => ({
+                    synced: WATCH_SYNCED,
+                    watchPts: F_WATCH_PTS.map(function(p){ return p.label; }),
+                    c202: fieldIsWatched(F.keys[1]),
+                    w01: fieldIsWatched(F.keys[3])
+                })"""
+            )
+            self.assertFalse(s1["synced"])
+            self.assertEqual(s1["watchPts"], ["PCI 202 B3"])
+            self.assertTrue(s1["c202"])
+            self.assertFalse(s1["w01"])
+
+            # 2. Live watch addition via /api/meta updates F_WATCH_PTS, fieldIsWatched, and F_KB_TGT.watched
+            meta_state["body"] = {
+                "watch": ["c:202", "w:AA:BB:CC:DD:EE:01"],
+                "occ": {},
+                "presence_1h": 0,
+            }
+            meta_state["etag"] = '"meta-v2"'
+            page.evaluate("fm();")
+            page.wait_for_function("WATCH_SYNCED === true && F_WATCH_PTS.length === 2")
+            page.evaluate(
+                """() => {
+                    F_KB_SEL = { mode: 'emitter', id: 'w:aa:bb:cc:dd:ee:01' };
+                    startFieldLoop();
+                }"""
+            )
+            page.wait_for_function("F_KB_TGT && F_KB_TGT.id === 'w:aa:bb:cc:dd:ee:01'")
+            s2 = page.evaluate(
+                """() => ({
+                    synced: WATCH_SYNCED,
+                    watchPts: F_WATCH_PTS.map(function(p){ return p.label; }),
+                    w01: fieldIsWatched(F.keys[3]),
+                    kbWatched: F_KB_TGT ? F_KB_TGT.watched : null
+                })"""
+            )
+            self.assertTrue(s2["synced"])
+            self.assertEqual(set(s2["watchPts"]), {"PCI 202 B3", "HOME-2G"})
+            self.assertTrue(s2["w01"])
+            self.assertTrue(s2["kbWatched"])
+
+            # 3. Direct live WATCH deletion clears F_KB_TGT.watched on the next animation frame
+            page.evaluate("delete WATCH['w:AA:BB:CC:DD:EE:01'];")
+            page.wait_for_function(
+                "F_KB_TGT && F_KB_TGT.id === 'w:aa:bb:cc:dd:ee:01' && F_KB_TGT.watched === false"
+            )
+            s3 = page.evaluate(
+                """() => ({
+                    w01: fieldIsWatched(F.keys[3]),
+                    kbWatched: F_KB_TGT ? F_KB_TGT.watched : null
+                })"""
+            )
+            self.assertFalse(s3["w01"])
+            self.assertFalse(s3["kbWatched"])
+
+            # 4. Unwatching cached F.watch emitter via /api/meta (watch: []) clears ring and badge
+            page.evaluate(
+                """() => {
+                    F_KB_SEL = { mode: 'emitter', id: 'c:202' };
+                    startFieldLoop();
+                }"""
+            )
+            page.wait_for_function("F_KB_TGT && F_KB_TGT.id === 'c:202' && F_KB_TGT.watched === true")
+            meta_state["body"] = {"watch": [], "occ": {}, "presence_1h": 0}
+            meta_state["etag"] = '"meta-v3"'
+            page.evaluate("fm();")
+            page.wait_for_function(
+                "F_WATCH_PTS.length === 0 && F_KB_TGT && F_KB_TGT.id === 'c:202' && F_KB_TGT.watched === false"
+            )
+            s4 = page.evaluate(
+                """() => ({
+                    synced: WATCH_SYNCED,
+                    staleFWatch: F.watch.slice(),
+                    watchPtsLen: F_WATCH_PTS.length,
+                    c202: fieldIsWatched(F.keys[1]),
+                    kbWatched: F_KB_TGT ? F_KB_TGT.watched : null
+                })"""
+            )
+            self.assertTrue(s4["synced"])
+            self.assertEqual(s4["staleFWatch"], ["c:202"])
+            self.assertEqual(s4["watchPtsLen"], 0)
+            self.assertFalse(s4["c202"])
+            self.assertFalse(s4["kbWatched"])
+
+            # 5. Drawer dwS.onclick immediately updates WATCH, F_WATCH_PTS, and F_KB_TGT.watched
+            page.evaluate(
+                """() => {
+                    F_KB_SEL = { mode: 'emitter', id: 'w:aa:bb:cc:dd:ee:01' };
+                    openDrawer('w:aa:bb:cc:dd:ee:01');
+                }"""
+            )
+            page.wait_for_function("DW && DW.key === 'w:aa:bb:cc:dd:ee:01'")
+            page.click("#dwS")
+            page.wait_for_function(
+                "F_WATCH_PTS.length === 1 && F_KB_TGT && F_KB_TGT.id === 'w:aa:bb:cc:dd:ee:01' && F_KB_TGT.watched === true"
+            )
+            page.click("#dwS")
+            page.wait_for_function(
+                "F_WATCH_PTS.length === 0 && F_KB_TGT && F_KB_TGT.id === 'w:aa:bb:cc:dd:ee:01' && F_KB_TGT.watched === false"
+            )
+            self.assertEqual(len(action_log), 2)
+            self.assertEqual(action_log[0]["action"], "watch_add")
+            self.assertEqual(action_log[1]["action"], "watch_del")
 
             self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
         finally:
