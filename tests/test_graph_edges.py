@@ -451,6 +451,232 @@ class TestGraphEdges(unittest.TestCase):
                     f"ES5 violation ({label}) found in {fn_name}",
                 )
 
+    def _run_graph_custom(self, payload, tail_js):
+        script = (
+            "var payload = " + json.dumps(payload) + ";\n"
+            "var NOW = 1770000000000;\n"
+            "var HISTS = payload.hists || {};\n"
+            "var TM_HISTS = payload.hasOwnProperty('tm_hists') ? payload.tm_hists : null;\n"
+            "var TM = payload.tm || { on: false, t: 0, loading: false };\n"
+            "var HISTS_REV = payload.hists_rev || 1;\n"
+            "var M = { state: payload.state || {}, wifi: payload.wifi || [] };\n"
+            "var WATCH = payload.watch || {};\n"
+            "var INS = { contacts: payload.ins_contacts || {} };\n"
+            "var GN = null, GRAPH_KB_KEY = payload.kb_key || null, GRAPH_HOVER_KEY = payload.hover_key || null;\n"
+            "var DIRTY = { graph: true };\n"
+            "var drawLog = { texts: [], measures: [], rects: [], lines: [], arcs: [] };\n"
+            "var drawCount = 0;\n"
+            "var curPath = [];\n"
+            "function charWidthForFont(f) {\n"
+            "  if (!f) return 0;\n"
+            "  if (f.indexOf('16px') >= 0) return 9.6;\n"
+            "  if (f.indexOf('14px') >= 0) return 8.6;\n"
+            "  if (f.indexOf('12px') >= 0) return 7.2;\n"
+            "  if (f.indexOf('11px') >= 0) return 6.6;\n"
+            "  return 6.0;\n"
+            "}\n"
+            "var ctx = {\n"
+            "  font: '', fillStyle: '', strokeStyle: '', lineWidth: 1, textAlign: 'left',\n"
+            "  fillRect: function(x,y,w,h){ drawLog.rects.push({op:'fill',x:x,y:y,w:w,h:h,fill:this.fillStyle}); },\n"
+            "  strokeRect: function(x,y,w,h){ drawLog.rects.push({op:'stroke',x:x,y:y,w:w,h:h,stroke:this.strokeStyle,lw:this.lineWidth}); },\n"
+            "  beginPath: function(){ curPath = []; },\n"
+            "  moveTo: function(x,y){ curPath.push({op:'M',x:x,y:y}); },\n"
+            "  lineTo: function(x,y){ curPath.push({op:'L',x:x,y:y}); },\n"
+            "  arc: function(x,y,r){ curPath.push({op:'A',x:x,y:y,r:r}); },\n"
+            "  fill: function(){},\n"
+            "  stroke: function(){\n"
+            "    if (curPath.length === 2 && curPath[0].op === 'M' && curPath[1].op === 'L') {\n"
+            "      drawLog.lines.push({x1:curPath[0].x,y1:curPath[0].y,x2:curPath[1].x,y2:curPath[1].y,stroke:this.strokeStyle,lw:this.lineWidth});\n"
+            "    } else if (curPath.length === 1 && curPath[0].op === 'A') {\n"
+            "      drawLog.arcs.push({x:curPath[0].x,y:curPath[0].y,r:curPath[0].r,stroke:this.strokeStyle,lw:this.lineWidth});\n"
+            "    }\n"
+            "  },\n"
+            "  measureText: function(s){\n"
+            "    var w = String(s).length * charWidthForFont(this.font);\n"
+            "    drawLog.measures.push({ text: String(s), font: this.font, width: w });\n"
+            "    return { width: w };\n"
+            "  },\n"
+            "  fillText: function(s, x, y){\n"
+            "    var w = String(s).length * charWidthForFont(this.font);\n"
+            "    drawLog.texts.push({ text: String(s), x: x, y: y, font: this.font, align: this.textAlign, fill: this.fillStyle, width: w });\n"
+            "  }\n"
+            "};\n"
+            "var canvasW = payload.width || 1816, canvasH = payload.height || 940;\n"
+            "function $(id) { return { width: canvasW, height: canvasH, getContext: function(){ return ctx; } }; }\n"
+            + self.js_code + "\n"
+            + self.draw_graph_js + "\n"
+            "var _origDraw = drawGraph;\n"
+            "drawGraph = function(){ drawCount++; return _origDraw.apply(this, arguments); };\n"
+            + tail_js
+        )
+        proc = subprocess.run(
+            ["node", "-e", script],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return json.loads(proc.stdout)
+
+    def test_time_machine_filters_future_samples_prefers_tm_hists_and_blocks_future_ssid(self):
+        # Bucket 1..6 = ts 300..1830, cutoff TM.t = 1900.
+        # Future contact appears only at buckets 10..15 (ts 3000..4530 > 1900).
+        # Live HISTS has a live-only contact that is absent from TM_HISTS.
+        # Future contact shares SSID "CorpMesh" with historical contact 1, but must not leak into replay.
+        tm_t = 1900
+        live_hists = {
+            "w:99:00:00:00:00:01": _pts([1, 2, 3, 4, 5, 6], repeats=2),
+        }
+        tm_hists = {
+            "w:aa:00:00:00:00:01": _pts([1, 2, 3, 4, 5, 6], repeats=2) + _pts([10, 11], repeats=2),
+            "w:aa:00:00:00:00:02": _pts([1, 2, 3, 4, 5, 6], repeats=2),
+            "w:aa:00:00:00:00:03": _pts([10, 11, 12, 13, 14, 15], repeats=2),  # future only
+            "w:ff:00:00:00:00:00": _pts(list(range(1, 21))),
+        }
+        wifi = [
+            {"bssid": "aa:00:00:00:00:01", "ssid": "CorpMesh", "mhz": 2437, "chan": 6, "rssi": -55, "first": 300, "last": 3500},
+            {"bssid": "aa:00:00:00:00:02", "ssid": "OtherNet", "mhz": 2412, "chan": 1, "rssi": -60, "first": 300, "last": 1800},
+            {"bssid": "aa:00:00:00:00:03", "ssid": "CorpMesh", "mhz": 5180, "chan": 36, "rssi": -58, "first": 3000, "last": 4500},
+            {"bssid": "ff:00:00:00:00:00", "ssid": "Anchor", "mhz": 2462, "chan": 11, "rssi": -50, "first": 300, "last": 6000},
+        ]
+        res = self._run_graph_custom(
+            {
+                "hists": live_hists,
+                "tm_hists": tm_hists,
+                "tm": {"on": True, "t": tm_t, "loading": False},
+                "wifi": wifi,
+            },
+            "loadGraph();\n"
+            "console.log(JSON.stringify({\n"
+            "  keys: GN.nodes.map(function(n){ return n.k; }),\n"
+            "  edges: GN.edges,\n"
+            "  NB: GN.NB,\n"
+            "  tm: GN.tm,\n"
+            "  texts: drawLog.texts.map(function(t){ return t.text; })\n"
+            "}));\n",
+        )
+        self.assertIn("w:aa:00:00:00:00:01", res["keys"])
+        self.assertIn("w:aa:00:00:00:00:02", res["keys"])
+        self.assertNotIn("w:aa:00:00:00:00:03", res["keys"])
+        self.assertNotIn("w:99:00:00:00:00:01", res["keys"])
+        self.assertEqual(res["NB"], 6)
+        self.assertTrue(res["tm"]["on"])
+        self.assertEqual(res["tm"]["t"], tm_t)
+        self.assertFalse(res["tm"]["loading"])
+        self.assertTrue(any(txt.startswith("REPLAY @ ") for txt in res["texts"]), res["texts"])
+
+    def test_time_machine_loading_fallback_and_replay_empty_states(self):
+        # 1) TM_HISTS not loaded yet (null) and TM.loading=true -> falls back to HISTS filtered at TM.t and renders REPLAY LOADING badge
+        res_loading = self._run_graph_custom(
+            {
+                "hists": {
+                    "w:aa:00:00:00:00:01": _pts([1, 2], repeats=4),
+                    "w:aa:00:00:00:00:02": _pts([10, 11], repeats=4),
+                },
+                "tm_hists": None,
+                "tm": {"on": True, "t": 1000, "loading": True},
+            },
+            "loadGraph();\n"
+            "console.log(JSON.stringify({\n"
+            "  keys: GN.nodes.map(function(n){ return n.k; }),\n"
+            "  tm: GN.tm,\n"
+            "  texts: drawLog.texts.map(function(t){ return t.text; })\n"
+            "}));\n",
+        )
+        self.assertEqual(res_loading["keys"], ["w:aa:00:00:00:00:01"])
+        self.assertTrue(res_loading["tm"]["loading"])
+        self.assertTrue(any("REPLAY LOADING" in txt for txt in res_loading["texts"]), res_loading["texts"])
+
+        # 2) Replay at timestamp before any recorded sample -> replay-specific empty state
+        res_empty = self._run_graph_custom(
+            {
+                "hists": {},
+                "tm_hists": {"w:aa:00:00:00:00:01": _pts([10, 11], repeats=4)},
+                "tm": {"on": True, "t": 500, "loading": False},
+            },
+            "loadGraph();\n"
+            "console.log(JSON.stringify({\n"
+            "  nodes: GN.nodes.length,\n"
+            "  texts: drawLog.texts.map(function(t){ return t.text; })\n"
+            "}));\n",
+        )
+        self.assertEqual(res_empty["nodes"], 0)
+        self.assertTrue(any("NO HISTORICAL CO-PRESENCE AT" in txt for txt in res_empty["texts"]), res_empty["texts"])
+
+    def test_load_graph_revision_gating_skips_unchanged_polls_and_rebuilds_on_changes(self):
+        hists = {
+            "w:aa:00:00:00:00:01": _pts([1, 2, 3, 4, 5, 6], repeats=2),
+            "w:aa:00:00:00:00:02": _pts([1, 2, 3, 4, 5, 6], repeats=2),
+            "w:ff:00:00:00:00:00": _pts(list(range(1, 21))),
+        }
+        res = self._run_graph_custom(
+            {"hists": hists, "hists_rev": 1},
+            "loadGraph(); var gn1 = GN, c1 = drawCount;\n"
+            "loadGraph(); var gn2 = GN, c2 = drawCount;\n"
+            "loadGraph(true); var gn3 = GN, c3 = drawCount;\n"
+            "HISTS_REV++; loadGraph(); var c4 = drawCount;\n"
+            "TM.on = true; TM.t = 1900; loadGraph(); var c5 = drawCount;\n"
+            "loadGraph(); var c6 = drawCount;\n"
+            "TM.t = 1600; loadGraph(); var c7 = drawCount;\n"
+            "canvasW = 1280; loadGraph(); var c8 = drawCount;\n"
+            "console.log(JSON.stringify({\n"
+            "  sameRef: gn1 === gn2, forcedNew: gn3 !== gn2,\n"
+            "  counts: [c1, c2, c3, c4, c5, c6, c7, c8]\n"
+            "}));\n",
+        )
+        self.assertTrue(res["sameRef"])
+        self.assertTrue(res["forcedNew"])
+        self.assertEqual(res["counts"], [1, 1, 2, 3, 4, 4, 5, 6])
+
+    def test_hover_and_keyboard_highlights_dim_unrelated_edges_and_guarantee_pill(self):
+        # Two disjoint co-presence pairs + background anchor so hovering node A1 brightens A1-A2 and dims B1-B2.
+        hists = {
+            "w:aa:00:00:00:00:01": _pts([1, 2, 3, 4, 5, 6], repeats=2),
+            "w:aa:00:00:00:00:02": _pts([1, 2, 3, 4, 5, 6], repeats=2),
+            "w:bb:00:00:00:00:01": _pts([10, 11, 12, 13, 14, 15], repeats=2),
+            "w:bb:00:00:00:00:02": _pts([10, 11, 12, 13, 14, 15], repeats=2),
+            "w:ff:00:00:00:00:00": _pts(list(range(1, 21))),
+        }
+        ins_contacts = {
+            "w:aa:00:00:00:00:01": {"label": "ALPHA-ONE"},
+            "w:aa:00:00:00:00:02": {"label": "ALPHA-TWO"},
+            "w:bb:00:00:00:00:01": {"label": "BETA-ONE"},
+            "w:bb:00:00:00:00:02": {"label": "BETA-TWO"},
+        }
+        res = self._run_graph_custom(
+            {"hists": hists, "ins_contacts": ins_contacts, "hover_key": "w:aa:00:00:00:00:01"},
+            "loadGraph();\n"
+            "var hovLines = drawLog.lines.slice(), hovArcs = drawLog.arcs.slice(), hovRects = drawLog.rects.slice(), hovTexts = drawLog.texts.slice();\n"
+            "drawLog.lines = []; drawLog.arcs = []; drawLog.rects = []; drawLog.texts = [];\n"
+            "GRAPH_HOVER_KEY = null; drawGraph();\n"
+            "var normLines = drawLog.lines.slice();\n"
+            "console.log(JSON.stringify({\n"
+            "  hovLines: hovLines, hovArcs: hovArcs, hovRects: hovRects, hovTexts: hovTexts, normLines: normLines\n"
+            "}));\n",
+        )
+        bright_edges = [l for l in res["hovLines"] if "120,242,248" in l["stroke"] and l["lw"] >= 2.0]
+        dim_edges = [l for l in res["hovLines"] if l["stroke"] == "rgba(45,204,211,0.06)"]
+        self.assertGreaterEqual(len(bright_edges), 1)
+        self.assertGreaterEqual(len(dim_edges), 1)
+        # Hover halo (#e8fcff) and neighbor accent ring (rgba(160,244,248,0.58))
+        self.assertTrue(any(a["stroke"] == "#e8fcff" for a in res["hovArcs"]))
+        self.assertTrue(any("160,244,248" in a["stroke"] for a in res["hovArcs"]))
+        # Hover label pill (#e8fcff border + #f0fdff text)
+        self.assertTrue(any(r["op"] == "stroke" and r["stroke"] == "#e8fcff" for r in res["hovRects"]))
+        self.assertTrue(any(t["text"] == "ALPHA-ONE" and t["fill"] == "#f0fdff" for t in res["hovTexts"]))
+        # Clearing hover restores normal edge opacity (no 0.06 dimmed edges)
+        self.assertFalse(any(l["stroke"] == "rgba(45,204,211,0.06)" for l in res["normLines"]))
+
+    def test_dirty_graph_render_dispatch_and_pointer_handlers_in_html(self):
+        with open(INDEX_HTML, "r", encoding="utf-8") as fh:
+            html = fh.read()
+        self.assertIn("var DIRTY={hud:true,wifi:true,lte:true,alr:true,fx:true,graph:true};", html)
+        self.assertIn('else if(VIEW==="graph"&&DIRTY.graph){DIRTY.graph=false;if(typeof loadGraph==="function")loadGraph();}', html)
+        self.assertIn("DIRTY.hud=DIRTY.wifi=DIRTY.lte=DIRTY.alr=DIRTY.fx=DIRTY.graph=true;", html)
+        self.assertIn("var GN=null,GRAPH_KB_KEY=null,GRAPH_HOVER_KEY=null;", html)
+        self.assertIn('if(v!=="graph"){if(typeof GRAPH_KB_KEY!=="undefined")GRAPH_KB_KEY=null;if(typeof GRAPH_HOVER_KEY!=="undefined")GRAPH_HOVER_KEY=null;}', html)
+        self.assertIn("if(nextKey!==GRAPH_HOVER_KEY){", html)
+        self.assertIn("if(GRAPH_HOVER_KEY!==null){", html)
+
 
 if __name__ == "__main__":
     unittest.main()
