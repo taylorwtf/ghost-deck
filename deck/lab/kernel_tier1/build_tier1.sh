@@ -110,6 +110,29 @@ refuse_symlink() {
   fi
 }
 
+refuse_non_regular_file() {
+  _nr_p="$1"
+  _nr_label="$2"
+  [ -n "$_nr_p" ] || return 0
+  refuse_symlink "$_nr_p" "$_nr_label"
+  if [ -e "$_check" ] && [ ! -f "$_check" ]; then
+    die "refusing non-regular file for $_nr_label: $_nr_p"
+  fi
+}
+
+atomic_replace_file() {
+  _ar_src="$1"
+  _ar_dst="$2"
+  _ar_label="$3"
+  "$PYTHON_BIN" -c 'import os, sys
+try:
+    os.replace(sys.argv[1], sys.argv[2])
+except OSError as exc:
+    sys.stderr.write(f"ERROR: failed to replace {sys.argv[3]} ({sys.argv[2]}): {exc}\n")
+    sys.exit(1)
+' "$_ar_src" "$_ar_dst" "$_ar_label" || exit 1
+}
+
 sha256_file() {
   _f="$1"
   if command -v sha256sum >/dev/null 2>&1; then
@@ -270,6 +293,7 @@ case "$EXPECTED_COMMIT" in
 esac
 [ "${#EXPECTED_COMMIT}" -ge 4 ] || \
   die "invalid --expected-commit: must be at least 4 hexadecimal characters: $EXPECTED_COMMIT"
+EXPECTED_COMMIT=$(printf '%s' "$EXPECTED_COMMIT" | tr 'A-F' 'a-f')
 
 refuse_symlink "$KERNEL_SRC" "--kernel-src"
 refuse_symlink "$OUT_DIR" "--out-dir"
@@ -334,6 +358,7 @@ ACTUAL_COMMIT=$("$GIT_BIN" -C "$KERNEL_SRC" rev-parse HEAD 2>/dev/null || true)
 BASE_COMMIT=$("$GIT_BIN" -C "$KERNEL_SRC" merge-base "$EXPECTED_COMMIT" HEAD 2>/dev/null || true)
 [ -n "$BASE_COMMIT" ] || \
   die "failed to compute git merge-base for pinned commit ($EXPECTED_COMMIT) in $KERNEL_SRC"
+BASE_COMMIT=$(printf '%s' "$BASE_COMMIT" | tr 'A-F' 'a-f')
 case "$BASE_COMMIT" in
   "$EXPECTED_COMMIT"*)
     ;;
@@ -342,7 +367,13 @@ case "$BASE_COMMIT" in
     ;;
 esac
 
-GIT_STATUS_OUT=$("$GIT_BIN" -C "$KERNEL_SRC" status --porcelain 2>/dev/null || true)
+set +e
+GIT_STATUS_OUT=$("$GIT_BIN" -C "$KERNEL_SRC" status --porcelain 2>/dev/null)
+GIT_STATUS_RC=$?
+set -e
+if [ "$GIT_STATUS_RC" -ne 0 ]; then
+  die "git status --porcelain failed with RC=$GIT_STATUS_RC in $KERNEL_SRC"
+fi
 GIT_DIRTY=0
 if [ -n "$GIT_STATUS_OUT" ]; then
   GIT_DIRTY=1
@@ -384,11 +415,11 @@ BUILD_LOG="$LOG_DIR/build.log"
 MANIFEST_PATH="$OUT_DIR_ABS/build_manifest.json"
 KO_MANIFEST_PATH="$OUT_DIR_ABS/modules.manifest"
 
-refuse_symlink "$DEFCONFIG_LOG" "defconfig.log"
-refuse_symlink "$BUILD_LOG" "build.log"
-refuse_symlink "$MANIFEST_PATH" "build_manifest.json"
-refuse_symlink "$KO_MANIFEST_PATH" "modules.manifest"
-refuse_symlink "$BUILD_DIR/.config" ".config"
+refuse_non_regular_file "$DEFCONFIG_LOG" "defconfig.log"
+refuse_non_regular_file "$BUILD_LOG" "build.log"
+refuse_non_regular_file "$MANIFEST_PATH" "build_manifest.json"
+refuse_non_regular_file "$KO_MANIFEST_PATH" "modules.manifest"
+refuse_non_regular_file "$BUILD_DIR/.config" ".config"
 
 # Step 3: Apply pinned defconfig
 set +e
@@ -430,7 +461,7 @@ BUILD_RC=$?
 set -e
 
 if [ "$BUILD_RC" -ne 0 ]; then
-  refuse_symlink "$MANIFEST_PATH" "build_manifest.json"
+  refuse_non_regular_file "$MANIFEST_PATH" "build_manifest.json"
   MANIFEST_TMP=$(mktemp "$OUT_DIR_ABS/.build_manifest.json.tmp.XXXXXX")
   RESULT_JSON=$("$PYTHON_BIN" - "$MANIFEST_TMP" "$ACTUAL_COMMIT" "$BASE_COMMIT" "$GIT_DIRTY" \
     "$DEFCONFIG" "$BUILD_RC" "$BUILD_LOG" <<'PYEOF'
@@ -458,8 +489,8 @@ Path(manifest_tmp_path).write_text(json.dumps(payload, indent=2, sort_keys=True)
 print(json.dumps(payload, separators=(",", ":"), sort_keys=True))
 PYEOF
   )
-  refuse_symlink "$MANIFEST_PATH" "build_manifest.json"
-  mv -f "$MANIFEST_TMP" "$MANIFEST_PATH"
+  refuse_non_regular_file "$MANIFEST_PATH" "build_manifest.json"
+  atomic_replace_file "$MANIFEST_TMP" "$MANIFEST_PATH" "build_manifest.json"
   MANIFEST_TMP=""
   printf '%s\n' "$RESULT_JSON"
   exit "$BUILD_RC"
@@ -485,15 +516,15 @@ else
 fi
 
 # Step 7: Collect built in-tree .ko artifacts
-refuse_symlink "$KO_MANIFEST_PATH" "modules.manifest"
+refuse_non_regular_file "$KO_MANIFEST_PATH" "modules.manifest"
 KO_MANIFEST_TMP=$(mktemp "$OUT_DIR_ABS/.modules.manifest.tmp.XXXXXX")
 find "$BUILD_DIR" -type f -name '*.ko' | sort > "$KO_MANIFEST_TMP"
-refuse_symlink "$KO_MANIFEST_PATH" "modules.manifest"
-mv -f "$KO_MANIFEST_TMP" "$KO_MANIFEST_PATH"
+refuse_non_regular_file "$KO_MANIFEST_PATH" "modules.manifest"
+atomic_replace_file "$KO_MANIFEST_TMP" "$KO_MANIFEST_PATH" "modules.manifest"
 KO_MANIFEST_TMP=""
 IMAGE_SHA256=$(sha256_file "$IMAGE_GZ_DTB")
 
-refuse_symlink "$MANIFEST_PATH" "build_manifest.json"
+refuse_non_regular_file "$MANIFEST_PATH" "build_manifest.json"
 MANIFEST_TMP=$(mktemp "$OUT_DIR_ABS/.build_manifest.json.tmp.XXXXXX")
 RESULT_JSON=$("$PYTHON_BIN" - "$MANIFEST_TMP" "$ACTUAL_COMMIT" "$BASE_COMMIT" "$GIT_DIRTY" "$KERNEL_RELEASE" \
   "$DEFCONFIG" "$CROSS_COMPILE" "$IMAGE_GZ_DTB" "$IMAGE_SHA256" "$KO_MANIFEST_PATH" \
@@ -542,7 +573,7 @@ Path(manifest_tmp_path).write_text(json.dumps(payload, indent=2, sort_keys=True)
 print(json.dumps(payload, separators=(",", ":"), sort_keys=True))
 PYEOF
 )
-refuse_symlink "$MANIFEST_PATH" "build_manifest.json"
-mv -f "$MANIFEST_TMP" "$MANIFEST_PATH"
+refuse_non_regular_file "$MANIFEST_PATH" "build_manifest.json"
+atomic_replace_file "$MANIFEST_TMP" "$MANIFEST_PATH" "build_manifest.json"
 MANIFEST_TMP=""
 printf '%s\n' "$RESULT_JSON"

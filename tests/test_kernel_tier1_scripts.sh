@@ -97,6 +97,7 @@ case "$subcmd" in
     if [ -n "${MOCK_GIT_STATUS:-}" ]; then
       printf '%s\n' "$MOCK_GIT_STATUS"
     fi
+    exit "${MOCK_GIT_STATUS_RC:-0}"
     ;;
   *)
     printf '%s\n' "${MOCK_GIT_HEAD:-f21bb40e154a1111222233334444555566667777}"
@@ -635,6 +636,68 @@ assert_contains "build_tier1 empty git merge-base error" "$OUT" "merge-base"
 assert_eq "build_tier1 PASS leaves no temp manifest files" "" "$(find "$TMPDIR_ROOT/bout_ok" -maxdepth 1 -name '.*.tmp.*')"
 assert_eq "build_tier1 BUILD_RC=2 leaves no temp manifest files" "" "$(find "$TMPDIR_ROOT/bout_rc2" -maxdepth 1 -name '.*.tmp.*')"
 assert_eq "build_tier1 BUILD_RC=2 writes build_manifest.json" "1" "$([ -f "$TMPDIR_ROOT/bout_rc2/build_manifest.json" ] && echo 1 || echo 0)"
+
+# Pre-existing directory at output file paths must fail closed and leave directory empty
+for _dir_rel_path in \
+  "build_manifest.json" \
+  "modules.manifest" \
+  "logs/defconfig.log" \
+  "logs/build.log" \
+  "build/.config"; do
+  _dir_tag=$(printf '%s' "$_dir_rel_path" | tr '/.' '__')
+  _dir_out="$TMPDIR_ROOT/bout_dir_${_dir_tag}"
+  mkdir -p "$_dir_out/build" "$_dir_out/logs" "$_dir_out/$_dir_rel_path"
+  OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/build_tier1.sh" \
+    --kernel-src "$KSRC" --out-dir "$_dir_out" \
+    --git-bin "$MOCK_BIN/mock_git" --make-bin "$MOCK_BIN/mock_make" \
+    --cross-compile "$MOCK_BIN/mock_aarch64-linux-gnu-" 2>&1)
+  RC=$?
+  assert_eq "build_tier1 rejects directory $_dir_rel_path" "1" "$RC"
+  assert_contains "build_tier1 directory $_dir_rel_path error" "$OUT" "refusing non-regular file"
+  assert_eq "build_tier1 directory $_dir_rel_path stays empty" "" "$(ls -A "$_dir_out/$_dir_rel_path")"
+  assert_eq "build_tier1 directory $_dir_rel_path leaves no temp files" "" "$(find "$_dir_out" -maxdepth 1 -name '.*.tmp.*')"
+done
+
+# Uppercase --expected-commit prefix matches lowercase git merge-base output
+OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/build_tier1.sh" \
+  --kernel-src "$KSRC" --out-dir "$TMPDIR_ROOT/bout_upper_commit" \
+  --expected-commit "F21BB40E154A" \
+  --git-bin "$MOCK_BIN/mock_git" --make-bin "$MOCK_BIN/mock_make" \
+  --cross-compile "$MOCK_BIN/mock_aarch64-linux-gnu-")
+RC=$?
+assert_eq "build_tier1 accepts uppercase --expected-commit" "0" "$RC"
+assert_contains "build_tier1 uppercase --expected-commit status PASS" "$OUT" '"status":"PASS"'
+assert_contains "build_tier1 uppercase --expected-commit records base_commit" "$OUT" '"base_commit":"f21bb40e154a1111222233334444555566667777"'
+
+# Uppercase git merge-base output matches lowercase --expected-commit
+OUT=$(DECK_LAB_KERNEL_TIER1=1 MOCK_GIT_MERGE_BASE="F21BB40E154A1111222233334444555566667777" \
+  sh "$LAB_DIR/build_tier1.sh" \
+  --kernel-src "$KSRC" --out-dir "$TMPDIR_ROOT/bout_upper_merge_base" \
+  --expected-commit "f21bb40e154a" \
+  --git-bin "$MOCK_BIN/mock_git" --make-bin "$MOCK_BIN/mock_make" \
+  --cross-compile "$MOCK_BIN/mock_aarch64-linux-gnu-")
+RC=$?
+assert_eq "build_tier1 accepts uppercase git merge-base output" "0" "$RC"
+assert_contains "build_tier1 uppercase git merge-base status PASS" "$OUT" '"status":"PASS"'
+
+# git status exit 128 must fail closed both without and with --allow-dirty
+OUT=$(DECK_LAB_KERNEL_TIER1=1 MOCK_GIT_STATUS_RC=128 sh "$LAB_DIR/build_tier1.sh" \
+  --kernel-src "$KSRC" --out-dir "$TMPDIR_ROOT/bout_git_status_128" \
+  --git-bin "$MOCK_BIN/mock_git" --make-bin "$MOCK_BIN/mock_make" \
+  --cross-compile "$MOCK_BIN/mock_aarch64-linux-gnu-" 2>&1)
+RC=$?
+assert_eq "build_tier1 fails closed on git status exit 128" "1" "$RC"
+assert_contains "build_tier1 git status exit 128 error" "$OUT" "git status --porcelain failed with RC=128"
+assert_eq "build_tier1 git status exit 128 writes no manifest" "0" "$([ -e "$TMPDIR_ROOT/bout_git_status_128/build_manifest.json" ] && echo 1 || echo 0)"
+
+OUT=$(DECK_LAB_KERNEL_TIER1=1 MOCK_GIT_STATUS_RC=128 sh "$LAB_DIR/build_tier1.sh" \
+  --kernel-src "$KSRC" --out-dir "$TMPDIR_ROOT/bout_git_status_128_dirty" \
+  --git-bin "$MOCK_BIN/mock_git" --make-bin "$MOCK_BIN/mock_make" \
+  --cross-compile "$MOCK_BIN/mock_aarch64-linux-gnu-" --allow-dirty 2>&1)
+RC=$?
+assert_eq "build_tier1 fails closed on git status exit 128 even with --allow-dirty" "1" "$RC"
+assert_contains "build_tier1 git status exit 128 with --allow-dirty error" "$OUT" "git status --porcelain failed with RC=128"
+assert_eq "build_tier1 git status exit 128 with --allow-dirty writes no manifest" "0" "$([ -e "$TMPDIR_ROOT/bout_git_status_128_dirty/build_manifest.json" ] && echo 1 || echo 0)"
 
 # ==============================================================================
 # 2. swap_boot_kernel.sh tests
