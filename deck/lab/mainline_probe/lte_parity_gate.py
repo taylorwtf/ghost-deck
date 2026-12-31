@@ -22,6 +22,7 @@ from __future__ import annotations
 import glob
 import json
 import math
+import re
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
@@ -46,6 +47,23 @@ REQUIRED_QMI_CELL_IDENTITY_FIELDS: Tuple[str, ...] = ("pci", "earfcn")
 REQUIRED_QMI_AREA_IDENTITY_ANY_OF: Tuple[str, ...] = ("tac", "cell_id", "enodeb")
 REQUIRED_QMI_BAND_FIELDS: Tuple[str, ...] = ("band",)
 REQUIRED_QMI_SIGNAL_FIELDS: Tuple[str, ...] = ("rsrp", "rsrq", "rssi")
+
+# 3GPP LTE per-field validation bounds (aligned with deck/scout_ingest.py:L352-L384
+# and deck/lab/mainline_probe/lte_parity_gate.py:L12).
+QMI_INT_FIELD_BOUNDS: Dict[str, Tuple[int, int]] = {
+    "pci": (0, 503),
+    "earfcn": (0, 262143),
+    "tac": (0, 65535),
+    "cell_id": (0, 268435455),
+    "enodeb": (0, 1048575),
+}
+QMI_SIGNAL_FIELD_BOUNDS: Dict[str, Tuple[float, float]] = {
+    "rsrp": (-140.0, -43.0),
+    "rsrq": (-34.0, 3.0),
+    "rssi": (-140.0, -20.0),
+}
+QMI_BAND_NUMBER_BOUNDS: Tuple[int, int] = (1, 256)
+_LTE_BAND_STRING_RE = re.compile(r"^(?:B|LTE_BC|BAND\s+)([0-9]{1,3})$", re.IGNORECASE)
 
 # /dev/diag frame types currently required by Ghost Deck LTE pipelines
 # (deck/lab/README.md:L56-L57 and deck/STAGE2_REPORT.md:L39-L51).
@@ -79,21 +97,50 @@ def scan_local_lte_endpoints(
     }
 
 
-def _has_real_value(mapping: Mapping[str, Any], key: str) -> bool:
+def _is_valid_qmi_int(val: Any, low: int, high: int) -> bool:
+    if isinstance(val, bool) or not isinstance(val, int):
+        return False
+    return low <= val <= high
+
+
+def _is_valid_qmi_signal(val: Any, low: float, high: float) -> bool:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return False
+    return math.isfinite(val) and low <= val <= high
+
+
+def _is_valid_qmi_band(val: Any) -> bool:
+    low, high = QMI_BAND_NUMBER_BOUNDS
+    if isinstance(val, bool):
+        return False
+    if isinstance(val, int):
+        return low <= val <= high
+    if isinstance(val, str):
+        match = _LTE_BAND_STRING_RE.fullmatch(val.strip())
+        if match is None:
+            return False
+        band_num = int(match.group(1))
+        return low <= band_num <= high
+    return False
+
+
+def _is_valid_qmi_field(mapping: Mapping[str, Any], key: str) -> bool:
     if key not in mapping:
         return False
     val = mapping[key]
-    if val is None:
+    if val is None or isinstance(val, bool):
         return False
-    if isinstance(val, str) and not val.strip():
+    if isinstance(val, (Mapping, list, tuple, set)):
         return False
-    if isinstance(val, bool):
-        return val
-    if isinstance(val, float) and not math.isfinite(val):
-        return False
-    if isinstance(val, (Mapping, list, tuple, set)) and len(val) == 0:
-        return False
-    return True
+    if key in QMI_INT_FIELD_BOUNDS:
+        low, high = QMI_INT_FIELD_BOUNDS[key]
+        return _is_valid_qmi_int(val, low, high)
+    if key in QMI_SIGNAL_FIELD_BOUNDS:
+        low, high = QMI_SIGNAL_FIELD_BOUNDS[key]
+        return _is_valid_qmi_signal(val, low, high)
+    if key == "band":
+        return _is_valid_qmi_band(val)
+    return False
 
 
 def _diag_value_satisfied(val: Any) -> bool:
@@ -159,12 +206,12 @@ def evaluate_lte_parity(
         *REQUIRED_QMI_BAND_FIELDS,
         *REQUIRED_QMI_SIGNAL_FIELDS,
     ):
-        if _has_real_value(qmi_fields, field):
+        if _is_valid_qmi_field(qmi_fields, field):
             present_qmi.append(field)
         else:
             missing_qmi.append(field)
 
-    area_present = [f for f in REQUIRED_QMI_AREA_IDENTITY_ANY_OF if _has_real_value(qmi_fields, f)]
+    area_present = [f for f in REQUIRED_QMI_AREA_IDENTITY_ANY_OF if _is_valid_qmi_field(qmi_fields, f)]
     if area_present:
         present_qmi.extend(area_present)
     else:

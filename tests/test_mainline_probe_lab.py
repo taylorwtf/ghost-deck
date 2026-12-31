@@ -1611,9 +1611,9 @@ class TestLteParityGate(unittest.TestCase):
                 "earfcn": 0,
                 "tac": 0,
                 "band": "B1",
-                "rsrp": 0.0,
+                "rsrp": -95.0,
                 "rsrq": 0,
-                "rssi": 0.0,
+                "rssi": -68.0,
             },
             "diag_frames": {"0xB0C0": 1, "0xB112": 1},
         }
@@ -1622,6 +1622,239 @@ class TestLteParityGate(unittest.TestCase):
         self.assertEqual(res["verdict"], pkg.VERDICT_PASS_QMI_AND_DIAG_PARITY)
         self.assertTrue(res["graduation_allowed"])
         self.assertEqual(res["missing_qmi_fields"], [])
+
+    def test_boolean_qmi_values_are_rejected(self) -> None:
+        obs = {
+            "qmi_fields": {
+                "pci": True,
+                "earfcn": True,
+                "tac": True,
+                "cell_id": True,
+                "enodeb": False,
+                "band": True,
+                "rsrp": True,
+                "rsrq": False,
+                "rssi": True,
+            },
+            "diag_frames": {"0xB0C0": 5, "0xB112": 10},
+        }
+        res = lte_parity_gate.evaluate_lte_parity(observation=obs)
+        self.assertEqual(res["status"], pkg.STATUS_FAIL)
+        self.assertEqual(res["verdict"], pkg.VERDICT_FAIL_QMI_FIELDS_INCOMPLETE)
+        self.assertFalse(res["graduation_allowed"])
+        self.assertEqual(
+            set(res["missing_qmi_fields"]),
+            {"pci", "earfcn", "band", "rsrp", "rsrq", "rssi", "tac|cell_id|enodeb"},
+        )
+
+    def test_placeholder_strings_and_non_empty_containers_are_rejected(self) -> None:
+        for placeholder in ("N/A", "unknown", "TODO", "TBD"):
+            obs = {
+                "qmi_fields": {
+                    "pci": placeholder,
+                    "earfcn": placeholder,
+                    "tac": placeholder,
+                    "band": placeholder,
+                    "rsrp": placeholder,
+                    "rsrq": placeholder,
+                    "rssi": placeholder,
+                },
+                "diag_frames": {"0xB0C0": 5, "0xB112": 10},
+            }
+            res = lte_parity_gate.evaluate_lte_parity(observation=obs)
+            self.assertEqual(res["status"], pkg.STATUS_FAIL, msg=f"Placeholder {placeholder} passed")
+            self.assertEqual(res["verdict"], pkg.VERDICT_FAIL_QMI_FIELDS_INCOMPLETE)
+            self.assertFalse(res["graduation_allowed"])
+            self.assertEqual(
+                set(res["missing_qmi_fields"]),
+                {"pci", "earfcn", "band", "rsrp", "rsrq", "rssi", "tac|cell_id|enodeb"},
+            )
+
+        container_obs = {
+            "qmi_fields": {
+                "pci": [208],
+                "earfcn": {"value": 2000},
+                "tac": (4321,),
+                "cell_id": [12345],
+                "enodeb": {"id": 100},
+                "band": ["B7"],
+                "rsrp": [-95],
+                "rsrq": {"db": -10},
+                "rssi": {-68},
+            },
+            "diag_frames": {"0xB0C0": 5, "0xB112": 10},
+        }
+        res_container = lte_parity_gate.evaluate_lte_parity(observation=container_obs)
+        self.assertEqual(res_container["status"], pkg.STATUS_FAIL)
+        self.assertEqual(res_container["verdict"], pkg.VERDICT_FAIL_QMI_FIELDS_INCOMPLETE)
+        self.assertFalse(res_container["graduation_allowed"])
+        self.assertEqual(
+            set(res_container["missing_qmi_fields"]),
+            {"pci", "earfcn", "band", "rsrp", "rsrq", "rssi", "tac|cell_id|enodeb"},
+        )
+
+    def test_sentinel_and_out_of_range_qmi_numbers_are_rejected(self) -> None:
+        base_qmi = {
+            "pci": 208,
+            "earfcn": 2000,
+            "tac": 4321,
+            "band": "B7",
+            "rsrp": -95,
+            "rsrq": -10,
+            "rssi": -68,
+        }
+        diag = {"0xB0C0": 5, "0xB112": 10}
+        invalid_cases = [
+            ("pci", -1, "pci"),
+            ("pci", 504, "pci"),
+            ("pci", 2147483647, "pci"),
+            ("pci", 208.0, "pci"),
+            ("earfcn", -1, "earfcn"),
+            ("earfcn", 262144, "earfcn"),
+            ("earfcn", 2147483647, "earfcn"),
+            ("earfcn", 2000.5, "earfcn"),
+            ("tac", -1, "tac|cell_id|enodeb"),
+            ("tac", 65536, "tac|cell_id|enodeb"),
+            ("tac", 2147483647, "tac|cell_id|enodeb"),
+            ("band", 0, "band"),
+            ("band", -1, "band"),
+            ("band", 257, "band"),
+            ("band", 7.0, "band"),
+            ("band", "B0", "band"),
+            ("band", "B257", "band"),
+            ("band", "LTE_BC0", "band"),
+            ("band", "Band 257", "band"),
+            ("band", "7", "band"),
+            ("rsrp", 0, "rsrp"),
+            ("rsrp", 0.0, "rsrp"),
+            ("rsrp", 100, "rsrp"),
+            ("rsrp", -141, "rsrp"),
+            ("rsrp", -42, "rsrp"),
+            ("rsrp", 2147483647, "rsrp"),
+            ("rsrq", -35, "rsrq"),
+            ("rsrq", 4, "rsrq"),
+            ("rsrq", 100, "rsrq"),
+            ("rsrq", 2147483647, "rsrq"),
+            ("rssi", 0, "rssi"),
+            ("rssi", 0.0, "rssi"),
+            ("rssi", 100, "rssi"),
+            ("rssi", -141, "rssi"),
+            ("rssi", -19, "rssi"),
+            ("rssi", 2147483647, "rssi"),
+        ]
+        for field, bad_val, expected_missing in invalid_cases:
+            qmi = dict(base_qmi)
+            qmi[field] = bad_val
+            res = lte_parity_gate.evaluate_lte_parity(
+                observation={"qmi_fields": qmi, "diag_frames": diag}
+            )
+            self.assertEqual(
+                res["status"], pkg.STATUS_FAIL, msg=f"Expected FAIL for {field}={bad_val!r}"
+            )
+            self.assertEqual(res["verdict"], pkg.VERDICT_FAIL_QMI_FIELDS_INCOMPLETE)
+            self.assertFalse(res["graduation_allowed"])
+            self.assertEqual(
+                res["missing_qmi_fields"],
+                [expected_missing],
+                msg=f"Unexpected missing_qmi_fields for {field}={bad_val!r}",
+            )
+
+        # Area identity alternatives cell_id and enodeb also enforce 3GPP integer bounds
+        for area_field, bad_val in (
+            ("cell_id", -1),
+            ("cell_id", 268435456),
+            ("cell_id", 100.0),
+            ("enodeb", -1),
+            ("enodeb", 1048576),
+            ("enodeb", 100.0),
+        ):
+            qmi = {k: v for k, v in base_qmi.items() if k != "tac"}
+            qmi[area_field] = bad_val
+            res = lte_parity_gate.evaluate_lte_parity(
+                observation={"qmi_fields": qmi, "diag_frames": diag}
+            )
+            self.assertEqual(res["status"], pkg.STATUS_FAIL)
+            self.assertEqual(res["verdict"], pkg.VERDICT_FAIL_QMI_FIELDS_INCOMPLETE)
+            self.assertEqual(res["missing_qmi_fields"], ["tac|cell_id|enodeb"])
+
+    def test_valid_band_formats_and_3gpp_bounds_pass(self) -> None:
+        diag = {"0xB0C0": 2, "0xB112": 4}
+        for valid_band in ("B2", "B7", "LTE_BC2", "Band 7", "  b66  ", 1, 7, 256):
+            obs = {
+                "qmi_fields": {
+                    "pci": 503,
+                    "earfcn": 262143,
+                    "enodeb": 1048575,
+                    "band": valid_band,
+                    "rsrp": -140.0,
+                    "rsrq": -34.0,
+                    "rssi": -140.0,
+                },
+                "diag_frames": diag,
+            }
+            res = lte_parity_gate.evaluate_lte_parity(observation=obs)
+            self.assertEqual(res["status"], pkg.STATUS_OK, msg=f"Band {valid_band!r} failed")
+            self.assertEqual(res["verdict"], pkg.VERDICT_PASS_QMI_AND_DIAG_PARITY)
+            self.assertTrue(res["graduation_allowed"])
+            self.assertEqual(res["missing_qmi_fields"], [])
+
+        # Upper signal bounds and zero cell_id / enodeb also pass
+        upper_obs = {
+            "qmi_fields": {
+                "pci": 0,
+                "earfcn": 0,
+                "cell_id": 0,
+                "enodeb": 0,
+                "band": "LTE_BC256",
+                "rsrp": -43,
+                "rsrq": 3,
+                "rssi": -20,
+            },
+            "diag_frames": diag,
+        }
+        res_upper = lte_parity_gate.evaluate_lte_parity(observation=upper_obs)
+        self.assertEqual(res_upper["status"], pkg.STATUS_OK)
+        self.assertEqual(res_upper["verdict"], pkg.VERDICT_PASS_QMI_AND_DIAG_PARITY)
+        self.assertTrue(res_upper["graduation_allowed"])
+        self.assertEqual(res_upper["missing_qmi_fields"], [])
+
+    def test_cli_parity_rejects_sentinel_and_placeholder_qmi_payloads(self) -> None:
+        tmpdir = tempfile.mkdtemp(prefix="mainline_qmi_validation_cli_")
+        try:
+            obs_path = Path(tmpdir) / "sentinel_obs.json"
+            obs_path.write_text(
+                json.dumps(
+                    {
+                        "qmi_fields": {
+                            "pci": -1,
+                            "earfcn": 2147483647,
+                            "tac": True,
+                            "band": "N/A",
+                            "rsrp": 0,
+                            "rsrq": 100,
+                            "rssi": "unknown",
+                        },
+                        "diag_frames": {"0xB0C0": 5, "0xB112": 10},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            runtime_root = os.path.join(tmpdir, "rt_qmi_val")
+            env = {pkg.ENV_OPT_IN: "1", ENV_RUNTIME_ROOT: runtime_root}
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = probe.main(["parity", "--qmi-observation", str(obs_path)], env=env)
+            self.assertEqual(rc, 1)
+            data = json.loads(buf.getvalue())
+            self.assertEqual(data["status"], pkg.STATUS_FAIL)
+            self.assertEqual(data["reason"], pkg.VERDICT_FAIL_QMI_FIELDS_INCOMPLETE)
+            self.assertFalse(data["parity"]["graduation_allowed"])
+            self.assertEqual(
+                set(data["parity"]["missing_qmi_fields"]),
+                {"pci", "earfcn", "band", "rsrp", "rsrq", "rssi", "tac|cell_id|enodeb"},
+            )
+        finally:
+            shutil.rmtree(tmpdir, ignore_errors=True)
 
     def test_uppercase_and_duplicate_case_diag_frames_dicts_pass(self) -> None:
         base_qmi = {
