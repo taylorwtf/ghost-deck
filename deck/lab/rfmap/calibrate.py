@@ -58,7 +58,14 @@ from deck.lab.rfmap.model import (
     new_baseline_epoch,
     recompute_bssid_profile,
 )
-from deck.lab.runtime import LabInstanceLock, load_jsonl, utc_iso
+from deck.lab.runtime import (
+    DEFAULT_MAX_JSONL_READ_BYTES,
+    FILE_READ_OK,
+    LabInstanceLock,
+    load_jsonl,
+    read_regular_file_text_with_status,
+    utc_iso,
+)
 
 try:
     from deck.lab.validation import (
@@ -120,17 +127,33 @@ def parse_ap_anchor_spec(spec: str) -> APAnchor:
     )
 
 
+def _reject_json_constant(token: str) -> Any:
+    """Reject non-standard RFC 8259 JSON constants (NaN, Infinity, -Infinity)."""
+    raise ValueError(f"non-standard JSON constant not allowed: {token}")
+
+
 def load_frames_from_file(path: Path) -> List[Dict[str, Any]]:
     """Load calibration frames from a JSON array/object or JSONL capture file."""
-    text = path.read_text(encoding="utf-8", errors="replace").strip()
+    p = Path(path)
+    if p.suffix.lower() == ".jsonl":
+        return load_jsonl(p, skip_invalid=True)
+    text_res = read_regular_file_text_with_status(
+        p,
+        max_bytes=DEFAULT_MAX_JSONL_READ_BYTES,
+        encoding="utf-8",
+        errors="strict",
+    )
+    if text_res.status != FILE_READ_OK or text_res.text is None:
+        return []
+    text = text_res.text.strip()
     if not text:
         return []
-    if path.suffix.lower() == ".jsonl":
-        return load_jsonl(path, skip_invalid=True)
     try:
-        parsed = json.loads(text)
+        parsed = json.loads(text, parse_constant=_reject_json_constant)
     except json.JSONDecodeError:
-        return load_jsonl(path, skip_invalid=True)
+        return load_jsonl(p, skip_invalid=True)
+    except ValueError:
+        return []
     if isinstance(parsed, list):
         return [item for item in parsed if isinstance(item, dict)]
     if isinstance(parsed, dict):
