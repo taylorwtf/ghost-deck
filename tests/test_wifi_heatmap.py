@@ -630,25 +630,352 @@ class TestWifiHeatmapCanvasRendering(unittest.TestCase):
         text_ops = [op for op in res_empty["ops"] if op["op"] == "fillText"]
         self.assertEqual(text_ops, [])
 
+    def test_stepped_bar_heights_peak_caps_and_min_height_floor(self):
+        now = 1700000000
+        t0 = now - 6 * 3600
+        # 4 channels -> rowH=24, barH=20 -> steps 1,2,3,4 produce heights 5,10,15,20
+        grid = {
+            "1": [1] + [0] * 71,  # 1/8 = 0.125 -> step 1 -> 5px
+            "6": [2] + [0] * 71,  # 2/8 = 0.25  -> step 2 -> 10px
+            "11": [4] + [0] * 71,  # 4/8 = 0.50  -> step 3 -> 15px
+            "36": [8] + [0] * 71,  # 8/8 = 1.00  -> step 4 -> 20px + white peak cap
+        }
+        payload = {
+            "ts": now,
+            "t0": t0,
+            "bucket": 300,
+            "chans": [1, 6, 11, 36],
+            "grid": grid,
+        }
+        [res] = _run_draw_heat_in_node([payload])
+
+        bar_ops = [
+            op for op in res["ops"]
+            if op["op"] == "fillRect" and op["fillStyle"].startswith("rgb(")
+        ]
+        self.assertEqual(len(bar_ops), 4)
+        heights = [op["h"] for op in bar_ops]
+        self.assertEqual(heights, [5, 10, 15, 20])
+        # Verify each bar is anchored to the bottom baseline of its row (y + 2 + barH)
+        for idx, bar in enumerate(bar_ops):
+            expected_bottom = 4 + idx * 24 + 2 + 20
+            self.assertEqual(bar["y"] + bar["h"], expected_bottom)
+
+        # Verify 1px white peak cap appears ONLY on the peak cell (CH 36, bucket 0)
+        cap_ops = [
+            op for op in res["ops"]
+            if op["op"] == "fillRect" and op["fillStyle"] == "#ffffff"
+        ]
+        self.assertEqual(len(cap_ops), 1)
+        self.assertEqual(cap_ops[0]["h"], 1)
+        self.assertEqual(cap_ops[0]["y"], bar_ops[3]["y"])
+        self.assertEqual(cap_ops[0]["x"], bar_ops[3]["x"])
+        self.assertEqual(cap_ops[0]["w"], bar_ops[3]["w"])
+
+        # Verify minimum 2px bar height floor on 86-channel capped dataset (rowH=8, barH=4)
+        chans_90 = list(range(1, 91))
+        grid_90 = {}
+        for idx, ch in enumerate(chans_90):
+            buckets = [0] * 72
+            buckets[0] = 8 if idx == 0 else 1  # step 4 vs step 1
+            grid_90[str(ch)] = buckets
+        [res_cap] = _run_draw_heat_in_node([{
+            "ts": now,
+            "t0": t0,
+            "bucket": 300,
+            "chans": chans_90,
+            "grid": grid_90,
+        }])
+        cap_bars = [
+            op for op in res_cap["ops"]
+            if op["op"] == "fillRect" and op["fillStyle"].startswith("rgb(")
+        ]
+        self.assertEqual(len(cap_bars), 86)
+        self.assertTrue(all(op["h"] >= 2 for op in cap_bars))
+        self.assertEqual(cap_bars[0]["h"], 4)  # peak bar full 4px
+        self.assertEqual(cap_bars[1]["h"], 2)  # low step floored at 2px
+
+    def test_cell_inspection_pointer_touch_keyboard_legend_and_refresh(self):
+        index_path = os.path.join(DECK_DIR, "index.html")
+        with open(index_path, "r", encoding="utf-8") as fh:
+            html = fh.read()
+        fn_src = _extract_draw_heat()
+        a11y_start = html.index("function densityStep(cnt,maxVal){")
+        a11y_end = html.index("function renderPresLegend(){", a11y_start)
+        a11y_snippet = html[a11y_start:a11y_end]
+
+        harness = r"""
+var fs = require("fs");
+var vm = require("vm");
+var input = JSON.parse(fs.readFileSync(0, "utf8"));
+
+var listeners = {};
+var ops = [];
+var paintCount = 0;
+var fakeNow = 100000;
+
+var ctx = {
+  fillStyle: "",
+  strokeStyle: "",
+  lineWidth: 1,
+  font: "",
+  textAlign: "left",
+  clearRect: function(x, y, w, h) {
+    paintCount++;
+    ops.push({ op: "clearRect", x: x, y: y, w: w, h: h });
+  },
+  fillRect: function(x, y, w, h) {
+    ops.push({ op: "fillRect", x: x, y: y, w: w, h: h, fillStyle: this.fillStyle });
+  },
+  strokeRect: function(x, y, w, h) {
+    ops.push({ op: "strokeRect", x: x, y: y, w: w, h: h, strokeStyle: this.strokeStyle });
+  },
+  fillText: function(text, x, y) {
+    ops.push({ op: "fillText", text: String(text), x: x, y: y, fillStyle: this.fillStyle });
+  },
+  beginPath: function() { ops.push({ op: "beginPath" }); },
+  moveTo: function(x, y) { ops.push({ op: "moveTo", x: x, y: y }); },
+  lineTo: function(x, y) { ops.push({ op: "lineTo", x: x, y: y }); },
+  stroke: function() { ops.push({ op: "stroke", strokeStyle: this.strokeStyle }); }
+};
+
+var cv = {
+  width: 1000,
+  height: 240,
+  style: { cursor: "default" },
+  getContext: function() { return ctx; },
+  getBoundingClientRect: function() { return { left: 0, top: 0, width: 1000, height: cv.height }; },
+  addEventListener: function(type, fn, opt) {
+    listeners[type] = { fn: fn, opt: opt || null };
+  }
+};
+
+var heatMeta = { textContent: "" };
+var heatCLegend = { innerHTML: "" };
+var heatCReadout = { textContent: "" };
+
+function FakeDate(ms) {
+  return new Date(ms);
+}
+FakeDate.now = function() { return fakeNow; };
+
+var sandbox = {
+  _LAST_FETCH: {},
+  Date: FakeDate,
+  Math: Math,
+  $: function(id) {
+    if (id === "heatC") return cv;
+    if (id === "heatMeta") return heatMeta;
+    if (id === "heatCLegend") return heatCLegend;
+    if (id === "heatCReadout") return heatCReadout;
+    return null;
+  },
+  fetch: function() { return Promise.resolve({ ok: true, status: 200, json: function() { return Promise.resolve(null); } }); }
+};
+
+vm.runInNewContext(
+  "var A11Y = (function(){\n" + input.a11ySrc + "\nreturn { densityStep: densityStep, renderHeatCLegend: renderHeatCLegend }; })();\n" + input.fnSrc,
+  sandbox
+);
+
+var t0 = 1700000000;
+var payload = {
+  t0: t0,
+  ts: t0 + 3600,
+  bucket: 300,
+  chans: [1, 6, 36],
+  grid: {
+    "1": [2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    "6": [0, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    "36": [1, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+  }
+};
+
+sandbox._HEAT_DATA = payload;
+sandbox.paintHeat(payload);
+
+var out = {
+  initialReadout: heatCReadout.textContent,
+  legendHtml: heatCLegend.innerHTML,
+  touchStartPassive: !!(listeners.touchstart && listeners.touchstart.opt && listeners.touchstart.opt.passive),
+  touchCancelPassive: !!(listeners.touchcancel && listeners.touchcancel.opt && listeners.touchcancel.opt.passive)
+};
+
+// Keyboard ArrowDown -> selects CH 1, bucket 0 (2 contacts)
+var prevented = 0;
+listeners.keydown.fn({ key: "ArrowDown", keyCode: 40, preventDefault: function() { prevented++; } });
+out.afterDownReadout = heatCReadout.textContent;
+out.afterDownPrevented = prevented;
+out.hasRowHighlight = ops.some(function(o) { return o.op === "fillRect" && o.fillStyle === "rgba(45,204,211,0.14)"; });
+out.hasCrosshair = ops.some(function(o) { return o.op === "stroke" && o.strokeStyle === "rgba(255,255,255,0.45)"; });
+out.hasCellOutline = ops.some(function(o) { return o.op === "strokeRect" && o.strokeStyle === "rgba(45,204,211,0.85)"; });
+
+// ArrowRight -> CH 1, bucket 1 (empty bucket -> 0 CONTACTS)
+listeners.keydown.fn({ key: "ArrowRight", keyCode: 39, preventDefault: function() {} });
+out.afterRightEmptyReadout = heatCReadout.textContent;
+
+// ArrowDown -> CH 6, bucket 1 (8 contacts -> PEAK)
+listeners.keydown.fn({ key: "ArrowDown", keyCode: 40, preventDefault: function() {} });
+out.afterDownPeakReadout = heatCReadout.textContent;
+
+// Escape -> clears selection
+var stopped = 0;
+listeners.keydown.fn({ key: "Escape", keyCode: 27, preventDefault: function() {}, stopPropagation: function() { stopped++; } });
+out.afterEscReadout = heatCReadout.textContent;
+out.escStopped = stopped;
+
+// Mousemove onto CH 36 (row 2), bucket 2 (4 contacts)
+var m = sandbox._HEAT_META;
+var mx = m.plotX + 2.5 * m.colW;
+var my = 4 + 2.5 * m.rowH;
+var paintsBefore = paintCount;
+listeners.mousemove.fn({ clientX: mx, clientY: my });
+out.afterMouseMoveReadout = heatCReadout.textContent;
+out.paintsOnCellChange = paintCount - paintsBefore;
+
+// Same cell mousemove should NOT repaint
+paintsBefore = paintCount;
+listeners.mousemove.fn({ clientX: mx + 1, clientY: my });
+out.paintsOnSameCell = paintCount - paintsBefore;
+
+// Mouseleave clears hover
+listeners.mouseleave.fn();
+out.afterMouseLeaveReadout = heatCReadout.textContent;
+
+// Touch drag (>=10px) is ignored
+var tapX = m.plotX + 1.5 * m.colW;
+var tapY = 4 + 1.5 * m.rowH;
+listeners.touchstart.fn({ touches: [{ clientX: tapX, clientY: tapY }] });
+listeners.touchend.fn({ changedTouches: [{ clientX: tapX + 15, clientY: tapY }] });
+out.afterTouchDragReadout = heatCReadout.textContent;
+
+// Short tap selects CH 6, bucket 1 (PEAK) and suppresses mousemove for 500ms
+listeners.touchstart.fn({ touches: [{ clientX: tapX, clientY: tapY }] });
+listeners.touchend.fn({ changedTouches: [{ clientX: tapX + 2, clientY: tapY + 2 }] });
+out.afterTouchTapReadout = heatCReadout.textContent;
+
+fakeNow += 200; // within 500ms suppression window
+listeners.mousemove.fn({ clientX: mx, clientY: my });
+out.duringSuppressionReadout = heatCReadout.textContent;
+
+fakeNow += 400; // past 500ms suppression window
+listeners.mousemove.fn({ clientX: mx, clientY: my });
+out.afterSuppressionReadout = heatCReadout.textContent;
+
+// Dataset shrink clamps _HEAT_HOVER (was ci=2, b=2 -> shrink to 1 chan -> ci=0)
+var shrunkPayload = {
+  t0: t0,
+  ts: t0 + 3600,
+  bucket: 300,
+  chans: [1],
+  grid: { "1": [2, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0] }
+};
+sandbox._HEAT_DATA = shrunkPayload;
+sandbox.paintHeat(shrunkPayload);
+out.afterShrinkHover = sandbox._HEAT_HOVER;
+out.afterShrinkReadout = heatCReadout.textContent;
+
+// Empty dataset clears _HEAT_HOVER and shows STANDBY
+var emptyPayload = { t0: t0, ts: t0 + 3600, bucket: 300, chans: [], grid: {} };
+sandbox._HEAT_DATA = emptyPayload;
+sandbox.paintHeat(emptyPayload);
+out.afterEmptyHover = sandbox._HEAT_HOVER;
+out.afterEmptyReadout = heatCReadout.textContent;
+out.afterEmptyLegend = heatCLegend.innerHTML;
+
+process.stdout.write(JSON.stringify(out));
+"""
+        proc = subprocess.run(
+            ["node", "-e", harness],
+            input=json.dumps({"fnSrc": fn_src, "a11ySrc": a11y_snippet}),
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, f"Node interaction harness failed: {proc.stderr}")
+        res = json.loads(proc.stdout)
+
+        self.assertIn("HOVER CELL", res["initialReadout"])
+        self.assertIn("DENSITY SCALE (0..8 CONTACTS)", res["legendHtml"])
+        self.assertIn("fk-sw-empty", res["legendHtml"])
+        self.assertIn("fk-sw-t4", res["legendHtml"])
+        self.assertIn("white cap", res["legendHtml"])
+        self.assertTrue(res["touchStartPassive"])
+        self.assertTrue(res["touchCancelPassive"])
+
+        self.assertIn("CH 1", res["afterDownReadout"])
+        self.assertIn("2 CONTACTS", res["afterDownReadout"])
+        self.assertEqual(res["afterDownPrevented"], 1)
+        self.assertTrue(res["hasRowHighlight"])
+        self.assertTrue(res["hasCrosshair"])
+        self.assertTrue(res["hasCellOutline"])
+
+        self.assertIn("CH 1", res["afterRightEmptyReadout"])
+        self.assertIn("0 CONTACTS", res["afterRightEmptyReadout"])
+
+        self.assertIn("CH 6", res["afterDownPeakReadout"])
+        self.assertIn("8 CONTACTS (PEAK)", res["afterDownPeakReadout"])
+
+        self.assertIn("HOVER CELL", res["afterEscReadout"])
+        self.assertEqual(res["escStopped"], 1)
+
+        self.assertIn("CH 36", res["afterMouseMoveReadout"])
+        self.assertIn("4 CONTACTS", res["afterMouseMoveReadout"])
+        self.assertEqual(res["paintsOnCellChange"], 1)
+        self.assertEqual(res["paintsOnSameCell"], 0)
+        self.assertIn("HOVER CELL", res["afterMouseLeaveReadout"])
+
+        self.assertIn("HOVER CELL", res["afterTouchDragReadout"])
+        self.assertIn("CH 6", res["afterTouchTapReadout"])
+        self.assertIn("8 CONTACTS (PEAK)", res["afterTouchTapReadout"])
+        self.assertEqual(res["duringSuppressionReadout"], res["afterTouchTapReadout"])
+        self.assertIn("CH 36", res["afterSuppressionReadout"])
+
+        self.assertEqual(res["afterShrinkHover"], {"ci": 0, "b": 2})
+        self.assertIn("CH 1", res["afterShrinkReadout"])
+        self.assertIn("1 CONTACT", res["afterShrinkReadout"])
+
+        self.assertIsNone(res["afterEmptyHover"])
+        self.assertIn("STANDBY", res["afterEmptyReadout"])
+        self.assertIn("STANDBY", res["afterEmptyLegend"])
+
     def test_draw_heat_is_strictly_chrome_56_es5(self):
         fn_src = _extract_draw_heat()
-        self.assertIsNone(re.search(r"\b(let|const)\b", fn_src), "ES6 let/const found in drawHeat")
-        self.assertNotIn("=>", fn_src, "ES6 arrow function found in drawHeat")
-        self.assertNotIn("`", fn_src, "ES6 template literal found in drawHeat")
-        self.assertNotIn("...", fn_src, "ES6 spread/rest found in drawHeat")
-        self.assertNotIn("?.", fn_src, "Optional chaining found in drawHeat")
-        self.assertNotIn("??", fn_src, "Nullish coalescing found in drawHeat")
-        self.assertNotIn("Number.isFinite", fn_src, "Number.isFinite found in drawHeat")
+        index_path = os.path.join(DECK_DIR, "index.html")
+        with open(index_path, "r", encoding="utf-8") as fh:
+            html = fh.read()
+        leg_m = re.search(r"function renderHeatCLegend\(peak\)\{.*?\n \}", html, re.DOTALL)
+        self.assertIsNotNone(leg_m, "renderHeatCLegend not found in deck/index.html")
+        combined = fn_src + "\n" + leg_m.group(0)
+
+        self.assertIsNone(re.search(r"\b(let|const)\b", combined), "ES6 let/const found in drawHeat/renderHeatCLegend")
+        self.assertNotIn("=>", combined, "ES6 arrow function found in drawHeat/renderHeatCLegend")
+        self.assertNotIn("`", combined, "ES6 template literal found in drawHeat/renderHeatCLegend")
+        self.assertNotIn("...", combined, "ES6 spread/rest found in drawHeat/renderHeatCLegend")
+        self.assertNotIn("?.", combined, "Optional chaining found in drawHeat/renderHeatCLegend")
+        self.assertNotIn("??", combined, "Nullish coalescing found in drawHeat/renderHeatCLegend")
+        self.assertNotIn("Number.isFinite", combined, "Number.isFinite found in drawHeat/renderHeatCLegend")
 
         # Confirm valid JS syntax via Node
         proc = subprocess.run(
             ["node", "--check"],
-            input=fn_src,
+            input=combined,
             text=True,
             capture_output=True,
             check=False,
         )
         self.assertEqual(proc.returncode, 0, f"node --check failed: {proc.stderr}")
+
+        acorn_bin = shutil.which("acorn") or "/opt/npm-tools/node_modules/.bin/acorn"
+        if os.path.exists(acorn_bin):
+            aproc = subprocess.run(
+                [acorn_bin, "--ecma5", "--silent"],
+                input=combined,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(aproc.returncode, 0, f"acorn --ecma5 failed: {aproc.stderr}")
 
 
 if __name__ == "__main__":

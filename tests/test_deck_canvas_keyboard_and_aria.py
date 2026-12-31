@@ -114,8 +114,10 @@ class TestDeckCanvasKeyboardAndAriaStatic(unittest.TestCase):
     def test_focus_css_chrome56_rules(self):
         self.assertIn("#field:focus", self.html)
         self.assertIn("#graphC:focus", self.html)
+        self.assertIn("#heatC:focus", self.html)
         self.assertNotIn("#field:focus-visible", self.html)
         self.assertNotIn("#graphC:focus-visible", self.html)
+        self.assertNotIn("#heatC:focus-visible", self.html)
 
     def test_all_14_canvases_have_valid_aria_metadata(self):
         canvases = re.findall(
@@ -124,8 +126,8 @@ class TestDeckCanvasKeyboardAndAriaStatic(unittest.TestCase):
         self.assertEqual(len(canvases), 14, f"Expected 14 canvases, found {len(canvases)}")
 
         decorative_ids = {"bootCanvas", "opCanvas"}
-        interactive_ids = {"hudScopeC", "field", "graphC", "wf"}
-        telemetry_ids = {"tlc", "spk", "heatC", "phyBig", "lteC", "heat", "sigC", "dwC"}
+        interactive_ids = {"hudScopeC", "field", "graphC", "wf", "heatC"}
+        telemetry_ids = {"tlc", "spk", "phyBig", "lteC", "heat", "sigC", "dwC"}
 
         seen_ids = set()
         for attrs, inner in canvases:
