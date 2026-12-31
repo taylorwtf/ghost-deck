@@ -118,6 +118,10 @@ if (typeof Blob !== "undefined" && !Blob.prototype.text) {
       url === "/ham" ||
       url.indexOf(location.origin + "/map") === 0 ||
       url.indexOf("/map") === 0 ||
+      url === location.origin + "/api/rfmap" ||
+      url.indexOf(location.origin + "/api/rfmap?") === 0 ||
+      url === "/api/rfmap" ||
+      url.indexOf("/api/rfmap?") === 0 ||
       url === "apartment-map.js" ||
       url.indexOf("apartment-map.js?") === 0
     );

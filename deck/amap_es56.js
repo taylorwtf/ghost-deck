@@ -361,6 +361,47 @@ const STYLE = `
 .amap button.solid{background:${P.ui};border-color:${P.ui};color:#04121B;font-weight:600}
 .amap button.solid:hover{background:#7BD4F8;border-color:#7BD4F8}
 .amap button.on{border-color:${P.ui};color:${P.ui}}
+.amap button.rfmap-btn{min-height:44px;height:auto;font-size:0.75rem;letter-spacing:.14em;font-weight:600}
+.amap button.rfmap-btn .rfdot{width:8px;height:8px;border-radius:50%;background:#475569;flex:0 0 auto;display:inline-block}
+.amap button.rfmap-btn.on{border-color:#22d3ee;color:#67e8f9;background:rgba(34,211,238,.12);box-shadow:0 0 12px rgba(34,211,238,.22)}
+.amap button.rfmap-btn.on .rfdot{background:#22d3ee;box-shadow:0 0 6px #22d3ee}
+.amap #gRfmap{pointer-events:none}
+.amap .rfmap-poly{pointer-events:none;transition:fill-opacity .2s,stroke-opacity .2s}
+.amap .rfmap-poly.st-occupied{fill:#14b8a6;fill-opacity:.18;stroke:#2dd4bf;stroke-width:2.5;stroke-opacity:.95}
+.amap .rfmap-poly.st-quiet{fill:#47695c;fill-opacity:.14;stroke:#4d7c6f;stroke-width:1.6;stroke-opacity:.85}
+.amap .rfmap-poly.st-standby{fill:#94a3b8;fill-opacity:.04;stroke:#64748b;stroke-width:1.6;stroke-dasharray:6 4;stroke-opacity:.8}
+.amap .rfmap-lbl{font-size:0.75rem;letter-spacing:.9px;text-transform:uppercase;pointer-events:none}
+.amap .rfmap-lbl.st-occupied{fill:#5eead4;font-weight:700}
+.amap .rfmap-lbl.st-quiet{fill:#6ee7b7;fill-opacity:.82}
+.amap .rfmap-lbl.st-standby{fill:#8fa2b4;fill-opacity:.9}
+.amap .rfmap-panel{padding:12px 14px 12px;border-bottom:1px solid ${P.line};flex:0 0 auto;background:${P.panel}}
+.amap .rfmap-hd{display:flex;align-items:center;justify-content:space-between;margin-bottom:8px}
+.amap .rfmap-hd-ttl{font-size:0.65625rem;letter-spacing:.18em;text-transform:uppercase;color:${P.dim};font-weight:600}
+.amap .rfmap-age{font-size:0.625rem;letter-spacing:.12em;text-transform:uppercase;color:#22d3ee;font-weight:600;font-variant-numeric:tabular-nums}
+.amap .rfmap-age.stale{color:${P.lamp}}
+.amap .rfmap-pill{display:flex;align-items:center;padding:7px 10px;border-radius:4px;border:1px solid #334155;background:rgba(15,23,42,.55);margin-bottom:9px}
+.amap .rfmap-pill.st-occupied{border-color:rgba(45,212,191,.45);background:rgba(20,184,166,.12)}
+.amap .rfmap-pill.st-quiet{border-color:rgba(77,124,111,.55);background:rgba(71,105,92,.14)}
+.amap .rfmap-pill.st-standby{border-style:dashed;border-color:#475569;background:rgba(148,163,184,.06)}
+.amap .rfmap-pdot{width:8px;height:8px;border-radius:50%;flex:0 0 auto;margin-right:8px;background:#64748b}
+.amap .rfmap-pill.st-occupied .rfmap-pdot{background:#2dd4bf;box-shadow:0 0 6px #2dd4bf}
+.amap .rfmap-pill.st-quiet .rfmap-pdot{background:#6ee7b7}
+.amap .rfmap-pill.st-standby .rfmap-pdot{background:#94a3b8}
+.amap .rfmap-ptxt{font-size:0.71875rem;letter-spacing:.09em;text-transform:uppercase;font-weight:600;color:${P.txt};min-width:0;overflow-wrap:break-word;word-wrap:break-word}
+.amap .rfmap-pill.st-occupied .rfmap-ptxt{color:#99f6e4}
+.amap .rfmap-pill.st-quiet .rfmap-ptxt{color:#a7f3d0}
+.amap .rfmap-pill.st-standby .rfmap-ptxt{color:#cbd5e1}
+.amap .rfmap-cal{font-size:0.625rem;letter-spacing:.12em;text-transform:uppercase;color:${P.txt};font-weight:600;margin-bottom:6px;font-variant-numeric:tabular-nums}
+.amap .rfmap-gates{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;font-size:0.625rem;letter-spacing:.08em;text-transform:uppercase;color:${P.dim};margin-bottom:6px}
+.amap .rfmap-gate{margin:2px 6px 2px 0;white-space:nowrap}
+.amap .rfmap-gate:last-child{margin-right:0}
+.amap .rfmap-gate b{font-weight:700}
+.amap .rfmap-gate .gs-pass{color:#34d399}
+.amap .rfmap-gate .gs-ready{color:#22d3ee}
+.amap .rfmap-gate .gs-pending{color:#94a3b8}
+.amap .rfmap-gate .gs-blocked{color:#f59e0b}
+.amap .rfmap-gate .gs-fail{color:${P.bad}}
+.amap .rfmap-note{font-size:0.625rem;color:${P.faint};line-height:1.35;margin:0}
 .amap .hide{display:none!important}
 .amap main{flex:1 1 auto;display:flex;min-height:0}
 .amap #stage{flex:1 1 auto;position:relative;overflow:hidden;background:${P.stage}}
@@ -578,6 +619,7 @@ const SKELETON = `
   <div class="spacer"></div>
   <button id="bUndo" class="icon hide" title="Undo (Cmd/Ctrl+Z)">${ICON.undo}</button>
   <span id="sceneBtns"></span>
+  <button id="bRfmap" class="rfmap-btn" type="button" aria-pressed="false" title="Toggle RF room occupancy overlay"><span class="rfdot"></span><span>RF MAP</span></button>
   <button id="bAllOff" title="Turn every mapped light off">${ICON.power}<span>All off</span></button>
   <button id="bEdit" title="Edit rooms and lamp positions">${ICON.edit}<span>Edit</span></button>
   <button id="bDone" class="solid hide" title="Finish editing (Esc)">${ICON.done}<span>Done</span></button>
@@ -588,13 +630,14 @@ const SKELETON = `
   <div id="stage">
     <svg class="map" id="svg" viewBox="-25 -25 1400 850" preserveAspectRatio="xMidYMid meet">
       <defs id="gDefs"></defs>
-      <g id="gGrid" class="grid"></g><g id="gRooms"></g><g id="gFurn"></g><g id="gDoors"></g><g id="gHalo"></g><g id="gLamps"></g>
+      <g id="gGrid" class="grid"></g><g id="gRooms"></g><g id="gRfmap" class="rfmap-layer" display="none"></g><g id="gFurn"></g><g id="gDoors"></g><g id="gHalo"></g><g id="gLamps"></g>
       <g id="gGuides"></g><g id="gEdit"></g>
     </svg>
     <div id="toast"></div>
     <div id="sheet" role="dialog" aria-modal="true" aria-hidden="true" tabindex="-1"></div>
   </div>
   <aside id="aside">
+    <section id="rfmapPanel" class="rfmap-panel hide" aria-live="polite"></section>
     <h2 id="trayTitle">Lights</h2>
     <div id="tray"></div>
     <div id="hint" tabindex="0"></div>
@@ -878,6 +921,12 @@ class MapCore {
     this._voiceGen = 0;
     this._voicePollGen = 0;
     this._voiceInited = false;
+    this._rfmapOn = false;
+    this._rfmapTimer = null;
+    this._rfmapPollGen = 0;
+    this._rfmapInFlight = false;
+    this._rfmapData = null;
+    this._rfmapErr = "";
     this.sheetE = null;
     this.sheetRoom = null;
     this.sheetMode = null;
@@ -906,6 +955,7 @@ class MapCore {
     this.svg = this.el("#svg");
     this.gGrid = this.el("#gGrid");
     this.gRooms = this.el("#gRooms");
+    this.gRfmap = this.el("#gRfmap");
     this.gDoors = this.el("#gDoors");
     this.gHalo = this.el("#gHalo");
     this.gLamps = this.el("#gLamps");
@@ -954,6 +1004,7 @@ class MapCore {
       this._cancelCanvasDrag();
     }
     this.voiceDestroy();
+    this._rfmapDestroy();
     if (this.anims) {
       this.anims.forEach((j) => {
         if (j && j.timer) clearInterval(j.timer);
@@ -2096,6 +2147,9 @@ class MapCore {
     });
     this.layoutRoomLabels();
     this.paintEditVertices();
+    if (this._rfmapOn) {
+      this._rfmapRenderSvg();
+    }
   }
   rootTextScale() {
     var px = 16;
@@ -2220,6 +2274,9 @@ class MapCore {
       els = this._roomEls[r.id];
       if (!els) continue;
       this._layoutRoomLabelPair(els, scale);
+    }
+    if (this._rfmapOn) {
+      this._rfmapRenderSvg();
     }
   }
   svgUnitPerPx() {
@@ -4547,12 +4604,288 @@ class MapCore {
       this.toast("all off \xB7 stopped " + animList.length + " animation" + (animList.length > 1 ? "s" : "") + (ur ? " \xB7 " + ur + " unreachable skipped" : ""));
     }
   }
+  _rfmapClearTimer() {
+    if (this._rfmapTimer !== null) {
+      clearTimeout(this._rfmapTimer);
+      this._rfmapTimer = null;
+    }
+  }
+  _rfmapDestroy() {
+    this._rfmapOn = false;
+    this._rfmapPollGen += 1;
+    this._rfmapInFlight = false;
+    this._rfmapClearTimer();
+  }
+  toggleRfmap(forceState) {
+    var next = typeof forceState === "boolean" ? forceState : !this._rfmapOn;
+    this._rfmapOn = next;
+    var btn = this.el ? this.el("#bRfmap") : null;
+    var panel = this.el ? this.el("#rfmapPanel") : null;
+    if (btn) {
+      if (next) {
+        btn.classList.add("on");
+        btn.setAttribute("aria-pressed", "true");
+      } else {
+        btn.classList.remove("on");
+        btn.setAttribute("aria-pressed", "false");
+      }
+    }
+    if (!next) {
+      this._rfmapPollGen += 1;
+      this._rfmapInFlight = false;
+      this._rfmapClearTimer();
+      if (panel) panel.classList.add("hide");
+      if (this.gRfmap) {
+        this.gRfmap.setAttribute("display", "none");
+        this.gRfmap.innerHTML = "";
+      }
+      return;
+    }
+    if (panel) panel.classList.remove("hide");
+    if (this.gRfmap) this.gRfmap.removeAttribute("display");
+    this._rfmapRender();
+    this._rfmapPoll();
+  }
+  _rfmapSchedule() {
+    var self = this;
+    this._rfmapClearTimer();
+    if (!this._rfmapOn || this._destroyed) return;
+    this._rfmapTimer = setTimeout(function () {
+      self._rfmapTimer = null;
+      self._rfmapPoll();
+    }, 4000);
+  }
+  _rfmapPoll() {
+    var self = this;
+    if (!this._rfmapOn || this._destroyed) return;
+    if (this._rfmapInFlight) return;
+    if (typeof fetch !== "function") {
+      this._rfmapErr = "fetch unavailable";
+      this._rfmapRender();
+      return;
+    }
+    this._rfmapInFlight = true;
+    this._rfmapPollGen += 1;
+    var gen = this._rfmapPollGen;
+    fetch("/api/rfmap", { cache: "no-store", credentials: "same-origin" })
+      .then(function (resp) {
+        if (!resp || !resp.ok) {
+          throw new Error("HTTP " + (resp ? resp.status : "error"));
+        }
+        return resp.json();
+      })
+      .then(function (data) {
+        if (self._destroyed || !self._rfmapOn || gen !== self._rfmapPollGen) return;
+        self._rfmapInFlight = false;
+        self._rfmapErr = "";
+        self._rfmapData = data && typeof data === "object" ? data : null;
+        self._rfmapRender();
+        self._rfmapSchedule();
+      })
+      .catch(function (err) {
+        if (self._destroyed || !self._rfmapOn || gen !== self._rfmapPollGen) return;
+        self._rfmapInFlight = false;
+        self._rfmapErr = err && err.message ? String(err.message) : "poll failed";
+        self._rfmapRender();
+        self._rfmapSchedule();
+      });
+  }
+  _rfmapRoomName(roomId) {
+    var i;
+    if (this.L && Array.isArray(this.L.rooms)) {
+      for (i = 0; i < this.L.rooms.length; i++) {
+        if (this.L.rooms[i] && this.L.rooms[i].id === roomId) {
+          return this.L.rooms[i].name || roomId;
+        }
+      }
+    }
+    return String(roomId || "").replace(/_/g, " ");
+  }
+  _rfmapRender() {
+    if (!this._rfmapOn) return;
+    this._rfmapRenderSidebar();
+    this._rfmapRenderSvg();
+  }
+  _rfmapRenderSidebar() {
+    var panel = this.el ? this.el("#rfmapPanel") : null;
+    if (!panel) return;
+    while (panel.firstChild) {
+      panel.removeChild(panel.firstChild);
+    }
+    var d = this._rfmapData;
+    var overall = d && typeof d.overall_state === "string" ? d.overall_state.toUpperCase() : "STANDBY";
+    if (overall !== "OCCUPIED" && overall !== "QUIET") overall = "STANDBY";
+    var reason = d && typeof d.reason === "string" && d.reason ? d.reason : (this._rfmapErr ? "POLL_ERROR" : "LOADING");
+    var calRooms = d && typeof d.calibrated_rooms === "number" && isFinite(d.calibrated_rooms) ? d.calibrated_rooms : 0;
+    var totRooms = d && typeof d.total_rooms === "number" && isFinite(d.total_rooms) && d.total_rooms > 0 ? d.total_rooms : 8;
+    var ageVal = d && typeof d.sample_age_s === "number" && isFinite(d.sample_age_s) ? d.sample_age_s : null;
+
+    var hd = document.createElement("div");
+    hd.className = "rfmap-hd";
+    var ttl = document.createElement("span");
+    ttl.className = "rfmap-hd-ttl";
+    ttl.textContent = "RF OCCUPANCY";
+    var ageEl = document.createElement("span");
+    var ageText = "NO DATA";
+    var ageStale = false;
+    if (reason === "STALE_RF_INPUT") {
+      ageText = ageVal !== null ? "STALE " + ageVal.toFixed(1) + "s" : "STALE";
+      ageStale = true;
+    } else if (ageVal !== null) {
+      ageText = "AGE " + ageVal.toFixed(1) + "s";
+    } else if (this._rfmapErr) {
+      ageText = "ERR";
+      ageStale = true;
+    }
+    ageEl.className = "rfmap-age" + (ageStale ? " stale" : "");
+    ageEl.textContent = ageText;
+    hd.appendChild(ttl);
+    hd.appendChild(ageEl);
+    panel.appendChild(hd);
+
+    var pill = document.createElement("div");
+    var stCls = overall === "OCCUPIED" ? "st-occupied" : (overall === "QUIET" ? "st-quiet" : "st-standby");
+    pill.className = "rfmap-pill " + stCls;
+    var dot = document.createElement("span");
+    dot.className = "rfmap-pdot";
+    var ptxt = document.createElement("span");
+    ptxt.className = "rfmap-ptxt";
+    if (overall === "OCCUPIED") {
+      var actName = d && d.active_room ? this._rfmapRoomName(d.active_room).toUpperCase() : "";
+      ptxt.textContent = actName ? "OCCUPIED \xB7 " + actName : "OCCUPIED";
+    } else if (overall === "QUIET") {
+      ptxt.textContent = "QUIET";
+    } else {
+      ptxt.textContent = "STANDBY (" + reason + ")";
+    }
+    pill.appendChild(dot);
+    pill.appendChild(ptxt);
+    panel.appendChild(pill);
+
+    var cal = document.createElement("div");
+    cal.className = "rfmap-cal";
+    cal.textContent = calRooms + "/" + totRooms + " ROOMS CALIBRATED";
+    panel.appendChild(cal);
+
+    var gatesRow = document.createElement("div");
+    gatesRow.className = "rfmap-gates";
+    var gatesList = d && Array.isArray(d.gates) && d.gates.length ? d.gates : [
+      { gate: 1, status: "PENDING" },
+      { gate: 2, status: "PENDING" },
+      { gate: 3, status: "PENDING" },
+      { gate: 4, status: "BLOCKED" }
+    ];
+    var i, gItem, gSpan, gStrong, gStat, gCls;
+    for (i = 0; i < gatesList.length; i++) {
+      gItem = gatesList[i];
+      if (!gItem) continue;
+      gStat = String(gItem.status || "PENDING").toUpperCase();
+      gCls = "gs-pending";
+      if (gStat === "PASS") gCls = "gs-pass";
+      else if (gStat === "READY") gCls = "gs-ready";
+      else if (gStat === "BLOCKED") gCls = "gs-blocked";
+      else if (gStat === "FAIL") gCls = "gs-fail";
+      gSpan = document.createElement("span");
+      gSpan.className = "rfmap-gate";
+      gSpan.appendChild(document.createTextNode("G" + String(gItem.gate || (i + 1)) + " "));
+      gStrong = document.createElement("b");
+      gStrong.className = gCls;
+      gStrong.textContent = gStat;
+      gSpan.appendChild(gStrong);
+      gatesRow.appendChild(gSpan);
+    }
+    panel.appendChild(gatesRow);
+
+    var note = document.createElement("p");
+    note.className = "rfmap-note";
+    note.textContent = this._rfmapErr
+      ? "RFMap poll error (" + this._rfmapErr + ") \u2014 STANDBY"
+      : "Uncalibrated rooms stay in STANDBY";
+    panel.appendChild(note);
+  }
+  _rfmapRenderSvg() {
+    var g = this.gRfmap;
+    if (!g || !this._rfmapOn || !this.L || !Array.isArray(this.L.rooms)) return;
+    g.innerHTML = "";
+    g.removeAttribute("display");
+    var byId = {};
+    var i, item;
+    if (this._rfmapData && Array.isArray(this._rfmapData.rooms)) {
+      for (i = 0; i < this._rfmapData.rooms.length; i++) {
+        item = this._rfmapData.rooms[i];
+        if (item && typeof item.room_id === "string") {
+          byId[item.room_id] = item;
+        }
+      }
+    }
+    var scale = this.rootTextScale();
+    var r, els, rf, rState, stCls, pts, j, poly, statY, lblY, txt, prob, vc, rReason, lbl;
+    for (i = 0; i < this.L.rooms.length; i++) {
+      r = this.L.rooms[i];
+      if (!r || !Array.isArray(r.p)) continue;
+      rf = byId[r.id] || null;
+      rState = rf && typeof rf.state === "string" ? rf.state.toUpperCase() : "STANDBY";
+      if (rState !== "OCCUPIED" && rState !== "QUIET") rState = "STANDBY";
+      stCls = rState === "OCCUPIED" ? "st-occupied" : (rState === "QUIET" ? "st-quiet" : "st-standby");
+
+      pts = [];
+      for (j = 0; j < r.p.length; j++) {
+        pts.push(r.p[j][0] + "," + r.p[j][1]);
+      }
+      poly = this.el0("polygon", {
+        points: pts.join(" "),
+        class: "rfmap-poly " + stCls,
+        "data-rf-room": r.id,
+        "data-rf-state": rState
+      });
+      g.appendChild(poly);
+
+      els = this._roomEls ? this._roomEls[r.id] : null;
+      var c = els && els.centroid ? els.centroid : this.centroid(r.p);
+      var maxW = els && els.maxW ? els.maxW : this.roomLabelMaxWidth(r.p, c);
+      statY = els && els.stat ? parseFloat(els.stat.getAttribute("y")) : NaN;
+      if (!isFinite(statY)) statY = c.y + 18 * scale;
+      lblY = statY + 18 * scale;
+
+      prob = rf && typeof rf.probability === "number" && isFinite(rf.probability) ? rf.probability : null;
+      vc = rf && typeof rf.volume_confidence === "number" && isFinite(rf.volume_confidence) ? rf.volume_confidence : null;
+      rReason = rf && typeof rf.reason === "string" && rf.reason ? rf.reason : "UNCALIBRATED";
+
+      if (rState === "OCCUPIED" && prob !== null) {
+        txt = "OCCUPIED \xB7 " + Math.round(prob * 100) + "%";
+        if (vc !== null) txt += " \xB7 3D " + vc.toFixed(2);
+      } else if (rState === "QUIET" && prob !== null) {
+        txt = "QUIET \xB7 " + Math.round(prob * 100) + "%";
+        if (vc !== null) txt += " \xB7 3D " + vc.toFixed(2);
+      } else {
+        txt = "STANDBY \xB7 " + rReason;
+      }
+
+      lbl = this.el0("text", {
+        x: c.x,
+        y: lblY,
+        class: "rfmap-lbl " + stCls,
+        "text-anchor": "middle",
+        "data-rf-label": r.id
+      });
+      lbl.textContent = txt;
+      g.appendChild(lbl);
+      this._fitRoomLabelEl(lbl, maxW);
+    }
+  }
   bindHeader() {
+    var self = this;
     this.el("#bHome").onclick = () => this.homeVB();
     this.el("#bAllOff").onclick = () => this.allOff(true);
     this.el("#bEdit").onclick = () => this.setEdit(true);
     this.el("#bDone").onclick = () => this.setEdit(false);
     this.el("#bUndo").onclick = () => this.undo();
+    var bRfmap = this.el("#bRfmap");
+    if (bRfmap) {
+      bRfmap.onclick = function () {
+        self.toggleRfmap();
+      };
+    }
     this.el("#bGear").onclick = () => {
       if (!this.ha || !this.ha.settings) return;
       const s = this.ha.settings();

@@ -6301,6 +6301,380 @@ def get_graph_snapshot(endpoint, key, builder, rfdb=None, max_age=None):
     return _GRAPH_SNAPSHOT_CACHE.get_or_build(endpoint, key, builder, rfdb=rfdb, max_age=max_age)
 
 
+# --- BEGIN READ-ONLY /api/rfmap STATUS ---
+RFMAP_OUT_DIR = None
+RFMAP_MAX_STALE_S = 30.0
+RFMAP_FUTURE_SKEW_S = 5.0
+RFMAP_CACHE_TTL_S = 5.0
+RFMAP_MAX_STATE_BYTES = 512 * 1024
+
+_RFMAP_DEFAULT_ROOMS = (
+    ("closet", "Closet"),
+    ("bathroom", "Bathroom"),
+    ("kitchen", "Kitchen"),
+    ("dining_room", "Dining Room"),
+    ("hallway", "Hallway"),
+    ("bedroom", "Bedroom"),
+    ("living_room", "Living Room"),
+    ("patio", "Enclosed Patio"),
+)
+
+_RFMAP_CACHE_LOCK = threading.Lock()
+_RFMAP_CACHE = {
+    "key": None,
+    "built_at": 0.0,
+    "gate_report": None,
+    "state_raw": None,
+    "state_err": None,
+}
+
+
+def invalidate_rfmap_cache():
+    with _RFMAP_CACHE_LOCK:
+        _RFMAP_CACHE["key"] = None
+        _RFMAP_CACHE["built_at"] = 0.0
+        _RFMAP_CACHE["gate_report"] = None
+        _RFMAP_CACHE["state_raw"] = None
+        _RFMAP_CACHE["state_err"] = None
+
+
+def _rfmap_import_modules():
+    """Import rfmap gates and floorplan modules offline using stdlib-only paths."""
+    repo_root = os.path.dirname(DECK_DIR)
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
+    from deck.lab.rfmap import gates as rfmap_gates
+    from deck.lab.rfmap import floorplan as rfmap_floorplan
+    return rfmap_gates, rfmap_floorplan
+
+
+def _rfmap_resolve_out_dir():
+    from pathlib import Path
+    if RFMAP_OUT_DIR is not None:
+        return Path(RFMAP_OUT_DIR)
+    env_root = os.environ.get("DECK_LAB_RUNTIME_ROOT", "").strip()
+    if env_root:
+        return Path(env_root) / "rfmap"
+    return Path("/data/local/lab/rfmap")
+
+
+def _rfmap_stat_sig(path):
+    try:
+        st = os.lstat(str(path))
+        return (st.st_mode, st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
+def _rfmap_read_state_file(path):
+    """Read and parse occupancy_state.json safely (non-symlink, bounded bytes)."""
+    try:
+        st = os.lstat(str(path))
+    except FileNotFoundError:
+        return None, "MISSING"
+    except OSError:
+        return None, "UNREADABLE"
+    import stat as _stat
+    if not _stat.S_ISREG(st.st_mode) or st.st_size > RFMAP_MAX_STATE_BYTES:
+        return None, "UNREADABLE"
+    try:
+        with open(str(path), "rb") as fh:
+            raw = fh.read(RFMAP_MAX_STATE_BYTES + 1)
+        if len(raw) > RFMAP_MAX_STATE_BYTES:
+            return None, "UNREADABLE"
+        parsed = json.loads(raw.decode("utf-8"))
+    except Exception:
+        return None, "MALFORMED"
+    if not isinstance(parsed, dict):
+        return None, "MALFORMED"
+    return parsed, None
+
+
+def _rfmap_finite_float(value):
+    if value is None or isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    v = float(value)
+    return v if math.isfinite(v) else None
+
+
+def _rfmap_standby_rooms(canonical_rooms, reason):
+    out = []
+    for rid, name in canonical_rooms:
+        out.append(
+            {
+                "room_id": rid,
+                "name": name,
+                "state": "STANDBY",
+                "reason": reason,
+                "probability": None,
+                "volume_confidence": None,
+            }
+        )
+    return out
+
+
+def get_rfmap_snapshot(now=None, out_dir=None, max_stale_s=None):
+    """Return normalized, zero-mock read-only RFMap gate and occupancy snapshot.
+
+    Uses mtime + TTL caching so HTTP worker threads never block or blow the
+    350 MB combined RSS budget. Strictly enforces STANDBY with null room
+    probabilities and 3D volume confidences whenever uncalibrated, stale,
+    malformed, or Gate 4 is blocked.
+    """
+    ts_now = time.time() if now is None else float(now)
+    stale_limit = RFMAP_MAX_STALE_S if max_stale_s is None else float(max_stale_s)
+    from pathlib import Path
+    resolved_dir = Path(out_dir) if out_dir is not None else _rfmap_resolve_out_dir()
+    cal_path = resolved_dir / "room_calibration.json"
+    state_path = resolved_dir / "occupancy_state.json"
+    soak_path = resolved_dir / "latest_soak.json"
+
+    sig = (
+        str(resolved_dir),
+        _rfmap_stat_sig(cal_path),
+        _rfmap_stat_sig(state_path),
+        _rfmap_stat_sig(soak_path),
+    )
+
+    canonical_rooms = _RFMAP_DEFAULT_ROOMS
+    gate_report = None
+    state_raw = None
+    state_err = None
+
+    with _RFMAP_CACHE_LOCK:
+        cache_hit = (
+            _RFMAP_CACHE["key"] == sig
+            and _RFMAP_CACHE["gate_report"] is not None
+            and abs(ts_now - _RFMAP_CACHE["built_at"]) < RFMAP_CACHE_TTL_S
+        )
+        if cache_hit:
+            gate_report = _RFMAP_CACHE["gate_report"]
+            state_raw = _RFMAP_CACHE["state_raw"]
+            state_err = _RFMAP_CACHE["state_err"]
+
+    if gate_report is None:
+        state_raw, state_err = _rfmap_read_state_file(state_path)
+        try:
+            rfmap_gates, rfmap_floorplan = _rfmap_import_modules()
+            canonical_rooms = tuple(
+                (str(r["id"]), str(r["name"]))
+                for r in rfmap_floorplan.DEFAULT_AMAP_ROOMS
+            )
+            gate_report = rfmap_gates.evaluate_all_gates(
+                resolved_dir,
+                now=ts_now,
+                max_state_age_s=stale_limit,
+            )
+        except Exception:
+            LOGGER.exception("rfmap gate evaluation failed; falling back to STANDBY")
+            gate_report = {
+                "graduation_ready": False,
+                "gates": [
+                    {"gate": 1, "name": "offline_model_standby_and_isolation", "status": "FAIL", "reason": "gate evaluator unavailable"},
+                    {"gate": 2, "name": "on_device_calibration_and_zero_mock", "status": "PENDING", "reason": "unavailable", "calibrated_rooms": 0},
+                    {"gate": 3, "name": "soak_20m_rss_under_350mb", "status": "PENDING", "reason": "unavailable"},
+                    {"gate": 4, "name": "production_promotion", "status": "BLOCKED", "reason": "blocked until Gates 1, 2, and 3 all PASS"},
+                ],
+            }
+        with _RFMAP_CACHE_LOCK:
+            _RFMAP_CACHE["key"] = sig
+            _RFMAP_CACHE["built_at"] = ts_now
+            _RFMAP_CACHE["gate_report"] = gate_report
+            _RFMAP_CACHE["state_raw"] = state_raw
+            _RFMAP_CACHE["state_err"] = state_err
+
+    graduation_ready = bool(gate_report.get("graduation_ready", False))
+    raw_gates = gate_report.get("gates") if isinstance(gate_report.get("gates"), list) else []
+    gates_out = []
+    calibrated_rooms = 0
+    for g in raw_gates:
+        if not isinstance(g, dict):
+            continue
+        g_num = g.get("gate")
+        entry = {
+            "gate": g_num,
+            "name": str(g.get("name", "")),
+            "status": str(g.get("status", "PENDING")),
+            "reason": str(g.get("reason", "")),
+        }
+        if g_num == 2:
+            cal_val = g.get("calibrated_rooms", 0)
+            if isinstance(cal_val, int) and not isinstance(cal_val, bool):
+                calibrated_rooms = max(0, min(len(canonical_rooms), cal_val))
+            entry["calibrated_rooms"] = calibrated_rooms
+        gates_out.append(entry)
+
+    sample_age_s = None
+    sample_ts = None
+    if isinstance(state_raw, dict):
+        sample_ts = _rfmap_finite_float(state_raw.get("sample_ts"))
+        if sample_ts is not None:
+            age = ts_now - sample_ts
+            if age >= -RFMAP_FUTURE_SKEW_S:
+                sample_age_s = round(max(0.0, age), 2)
+
+    is_stale = (
+        sample_ts is None
+        or (ts_now - sample_ts) > stale_limit
+        or (ts_now - sample_ts) < -RFMAP_FUTURE_SKEW_S
+    )
+
+    if state_err == "MISSING":
+        reason = "UNCALIBRATED" if calibrated_rooms == 0 else ("GATE_BLOCKED" if not graduation_ready else "NO_RF_INPUT")
+        return {
+            "ok": True,
+            "ts": round(ts_now, 3),
+            "overall_state": "STANDBY",
+            "reason": reason,
+            "graduation_ready": graduation_ready,
+            "calibrated_rooms": calibrated_rooms,
+            "total_rooms": len(canonical_rooms),
+            "sample_age_s": None,
+            "active_room": None,
+            "gates": gates_out,
+            "rooms": _rfmap_standby_rooms(canonical_rooms, "UNCALIBRATED" if calibrated_rooms == 0 else reason),
+        }
+
+    if state_err is not None or not isinstance(state_raw, dict):
+        return {
+            "ok": True,
+            "ts": round(ts_now, 3),
+            "overall_state": "STANDBY",
+            "reason": "MALFORMED_STATE",
+            "graduation_ready": graduation_ready,
+            "calibrated_rooms": calibrated_rooms,
+            "total_rooms": len(canonical_rooms),
+            "sample_age_s": None,
+            "active_room": None,
+            "gates": gates_out,
+            "rooms": _rfmap_standby_rooms(canonical_rooms, "MALFORMED_STATE"),
+        }
+
+    if is_stale:
+        return {
+            "ok": True,
+            "ts": round(ts_now, 3),
+            "overall_state": "STANDBY",
+            "reason": "STALE_RF_INPUT",
+            "graduation_ready": graduation_ready,
+            "calibrated_rooms": calibrated_rooms,
+            "total_rooms": len(canonical_rooms),
+            "sample_age_s": sample_age_s,
+            "active_room": None,
+            "gates": gates_out,
+            "rooms": _rfmap_standby_rooms(canonical_rooms, "STALE_RF_INPUT"),
+        }
+
+    if not graduation_ready:
+        reason = "UNCALIBRATED" if calibrated_rooms == 0 else "GATE_BLOCKED"
+        return {
+            "ok": True,
+            "ts": round(ts_now, 3),
+            "overall_state": "STANDBY",
+            "reason": reason,
+            "graduation_ready": False,
+            "calibrated_rooms": calibrated_rooms,
+            "total_rooms": len(canonical_rooms),
+            "sample_age_s": sample_age_s,
+            "active_room": None,
+            "gates": gates_out,
+            "rooms": _rfmap_standby_rooms(canonical_rooms, reason),
+        }
+
+    raw_rooms = state_raw.get("rooms")
+    by_id = {}
+    if isinstance(raw_rooms, list):
+        for item in raw_rooms:
+            if isinstance(item, dict) and isinstance(item.get("room_id"), str):
+                by_id[item["room_id"]] = item
+
+    rooms_out = []
+    occupied_best_id = None
+    occupied_best_prob = -1.0
+    any_quiet = False
+
+    for rid, name in canonical_rooms:
+        src = by_id.get(rid)
+        if not isinstance(src, dict):
+            rooms_out.append(
+                {
+                    "room_id": rid,
+                    "name": name,
+                    "state": "STANDBY",
+                    "reason": "UNCALIBRATED",
+                    "probability": None,
+                    "volume_confidence": None,
+                }
+            )
+            continue
+        r_state = src.get("state")
+        r_prob = _rfmap_finite_float(src.get("probability"))
+        r_vc = _rfmap_finite_float(src.get("volume_confidence"))
+        if (
+            r_state in ("OCCUPIED", "QUIET")
+            and r_prob is not None
+            and 0.0 <= r_prob <= 1.0
+        ):
+            safe_vc = round(r_vc, 4) if (r_vc is not None and 0.0 <= r_vc <= 1.0) else None
+            safe_prob = round(r_prob, 4)
+            rooms_out.append(
+                {
+                    "room_id": rid,
+                    "name": name,
+                    "state": r_state,
+                    "reason": str(src.get("reason") or "OK"),
+                    "probability": safe_prob,
+                    "volume_confidence": safe_vc,
+                }
+            )
+            if r_state == "OCCUPIED":
+                if safe_prob > occupied_best_prob:
+                    occupied_best_prob = safe_prob
+                    occupied_best_id = rid
+            else:
+                any_quiet = True
+        else:
+            r_reason = str(src.get("reason") or "UNCALIBRATED")
+            rooms_out.append(
+                {
+                    "room_id": rid,
+                    "name": name,
+                    "state": "STANDBY",
+                    "reason": r_reason,
+                    "probability": None,
+                    "volume_confidence": None,
+                }
+            )
+
+    if occupied_best_id is not None:
+        overall_state = "OCCUPIED"
+        overall_reason = "OK"
+        active_room = occupied_best_id
+    elif any_quiet:
+        overall_state = "QUIET"
+        overall_reason = "OK"
+        active_room = None
+    else:
+        overall_state = "STANDBY"
+        overall_reason = str(state_raw.get("reason") or "UNCALIBRATED")
+        active_room = None
+
+    return {
+        "ok": True,
+        "ts": round(ts_now, 3),
+        "overall_state": overall_state,
+        "reason": overall_reason,
+        "graduation_ready": True,
+        "calibrated_rooms": calibrated_rooms,
+        "total_rooms": len(canonical_rooms),
+        "sample_age_s": sample_age_s,
+        "active_room": active_room,
+        "gates": gates_out,
+        "rooms": rooms_out,
+    }
+# --- END READ-ONLY /api/rfmap STATUS ---
+
+
 class H(BaseHTTPRequestHandler):
     timeout = DEFAULT_REQUEST_TIMEOUT
 
@@ -7134,6 +7508,12 @@ class H(BaseHTTPRequestHandler):
                 else:
                     payload_bytes, _ = _serialize_s2_bundle(s2_bundle(node_id=node_id))
                 self._send(200, payload_bytes)
+            except Exception:
+                LOGGER.exception("API error on %s", path_only)
+                self._send_json_error(500, "internal server error")
+        elif path_only == "/api/rfmap":
+            try:
+                self._send(200, json.dumps(get_rfmap_snapshot()))
             except Exception:
                 LOGGER.exception("API error on %s", path_only)
                 self._send_json_error(500, "internal server error")
