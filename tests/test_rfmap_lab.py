@@ -5729,6 +5729,193 @@ class TestCalibrationValidationAndFailClosedWorker(unittest.TestCase):
             )
             self.assertIsNone(parsed_fallback["sample_ts"])
 
+    def test_build_room_profile_validates_quiet_baseline_entries(self) -> None:
+        b_valid = "aa:bb:cc:dd:ee:01"
+        b_bad = "aa:bb:cc:dd:ee:02"
+        frames = [
+            {"bssids": {b_valid: -65.0 + (i % 2) * 1.0, b_bad: -62.0}}
+            for i in range(6)
+        ]
+
+        # 1. Non-mapping quiet_baseline returns uncalibrated profile instead of raising
+        for bad_qb in (None, [], "corrupt", 42):
+            with self.subTest(quiet_baseline=bad_qb):
+                prof = build_room_profile("kitchen", frames, bad_qb)  # type: ignore[arg-type]
+                self.assertFalse(prof["calibrated"])
+                self.assertEqual(prof["bssid_profiles"], {})
+                self.assertEqual(prof["sample_count"], 0)
+
+        # 2. Malformed quiet_baseline entries are skipped cleanly
+        malformed_entries: List[Any] = [
+            "corrupt",
+            None,
+            [],
+            123,
+            {},
+            {"mean_rssi_dbm": "NaN", "variance_dbm2": 0.1, "std_dbm": 0.3},
+            {"mean_rssi_dbm": float("nan"), "variance_dbm2": 0.1, "std_dbm": 0.3},
+            {"mean_rssi_dbm": float("inf"), "variance_dbm2": 0.1, "std_dbm": 0.3},
+            {"mean_rssi_dbm": float("-inf"), "variance_dbm2": 0.1, "std_dbm": 0.3},
+            {"mean_rssi_dbm": -58.0, "variance_dbm2": float("nan"), "std_dbm": 0.3},
+            {"mean_rssi_dbm": -58.0, "variance_dbm2": float("inf"), "std_dbm": 0.3},
+            {"mean_rssi_dbm": -58.0, "variance_dbm2": 0.1, "std_dbm": float("nan")},
+            {"mean_rssi_dbm": -58.0, "variance_dbm2": 0.1, "std_dbm": float("inf")},
+            {"mean_rssi_dbm": True, "variance_dbm2": 0.1, "std_dbm": 0.3},
+            {"mean_rssi_dbm": False, "variance_dbm2": 0.1, "std_dbm": 0.3},
+            {"mean_rssi_dbm": True, "variance_dbm2": -5.0},
+            {"mean_rssi_dbm": -58.0, "variance_dbm2": True, "std_dbm": 0.3},
+            {"mean_rssi_dbm": -58.0, "variance_dbm2": 0.1, "std_dbm": False},
+            {"mean_rssi_dbm": -58.0, "variance_dbm2": -0.5, "std_dbm": 0.3},
+            {"mean_rssi_dbm": -58.0, "variance_dbm2": 0.1, "std_dbm": -0.2},
+            {"mean_rssi_dbm": 0.0, "variance_dbm2": 0.1, "std_dbm": 0.3},
+            {"mean_rssi_dbm": -150.0, "variance_dbm2": 0.1, "std_dbm": 0.3},
+        ]
+        for idx, bad_entry in enumerate(malformed_entries):
+            with self.subTest(case=idx, bad_entry=bad_entry):
+                prof = build_room_profile(
+                    "kitchen",
+                    frames,
+                    {b_valid: bad_entry, b_bad: bad_entry},
+                )
+                self.assertFalse(prof["calibrated"])
+                self.assertEqual(prof["bssid_profiles"], {})
+                self.assertEqual(prof["sample_count"], 0)
+
+        # 3. Mixed valid and malformed BSSIDs: malformed skipped, valid preserved accurately
+        mixed_frames = [
+            {"bssids": {b_valid: -65.0 + (i % 2) * 1.0, b_bad: -62.0}}
+            for i in range(6)
+        ] + [{"bssids": {b_bad: -62.0}} for _ in range(4)]  # b_bad has 10 samples > b_valid's 6
+        valid_q_entry = {"mean_rssi_dbm": -58.0, "variance_dbm2": 0.25, "std_dbm": 0.5}
+        mixed_prof = build_room_profile(
+            "kitchen",
+            mixed_frames,
+            {b_valid: valid_q_entry, b_bad: {"mean_rssi_dbm": True, "variance_dbm2": -5.0}},
+        )
+        clean_prof = build_room_profile("kitchen", mixed_frames, {b_valid: valid_q_entry})
+        self.assertTrue(mixed_prof["calibrated"])
+        self.assertEqual(list(mixed_prof["bssid_profiles"].keys()), [b_valid])
+        self.assertEqual(mixed_prof["sample_count"], 6)
+        self.assertEqual(
+            mixed_prof["bssid_profiles"][b_valid],
+            clean_prof["bssid_profiles"][b_valid],
+        )
+
+        # 4. Valid entry omitting optional variance_dbm2 / std_dbm uses _parse_quiet_baseline_entry defaults
+        minimal_qb = {b_valid: {"mean_rssi_dbm": -58.0}}
+        minimal_prof = build_room_profile("kitchen", frames, minimal_qb)
+        self.assertTrue(minimal_prof["calibrated"])
+        self.assertTrue(is_room_calibrated(minimal_prof, minimal_qb))
+        self.assertAlmostEqual(
+            minimal_prof["bssid_profiles"][b_valid]["delta_rssi_dbm"],
+            -6.5,
+            places=4,
+        )
+
+    def test_run_calibration_room_skips_malformed_quiet_baseline_and_preserves_standby(
+        self,
+    ) -> None:
+        b1 = "11:22:33:44:55:01"
+        b2 = "11:22:33:44:55:02"
+        b3 = "11:22:33:44:55:03"
+        room_frames = [
+            {"bssids": {b1: -66.0 + (i % 2) * 1.0, b2: -63.0, b3: -64.0}}
+            for i in range(6)
+        ]
+
+        # 1. All overlapping quiet_baseline entries malformed -> STANDBY without calling store.save
+        all_bad_cases: List[Tuple[str, Dict[str, Any]]] = [
+            ("non_mapping_string", {b1: "corrupt", b2: None}),
+            ("nan_string_and_bool", {b1: {"mean_rssi_dbm": "NaN", "variance_dbm2": 0.1}, b2: {"mean_rssi_dbm": True, "variance_dbm2": -5.0}}),
+            ("negative_var_and_std", {b1: {"mean_rssi_dbm": -58.0, "variance_dbm2": -1.0}, b2: {"mean_rssi_dbm": -58.0, "variance_dbm2": 0.1, "std_dbm": -0.5}}),
+        ]
+        for label, bad_qb in all_bad_cases:
+            with self.subTest(case=label):
+                case_dir = self.tmpdir / f"cal_bad_{label}"
+                case_dir.mkdir()
+                cal_path = case_dir / "room_calibration.json"
+                fp = FloorplanConfig.default()
+                initial_payload = {
+                    "schema_version": SCHEMA_VERSION,
+                    "created_utc": "2026-12-30T00:00:00Z",
+                    "updated_utc": "2026-12-30T00:00:00Z",
+                    "floorplan": fp.to_dict(),
+                    "quiet_baseline_epoch": "epoch-bad-test",
+                    "quiet_baseline": bad_qb,
+                    "rooms": {},
+                }
+                write_json_atomic(cal_path, initial_payload)
+                before_text = cal_path.read_text(encoding="utf-8")
+
+                with mock.patch.object(
+                    RoomCalibrationStore, "save", side_effect=AssertionError("save must not be called")
+                ):
+                    res = rfmap_calibrate.run_calibration(
+                        mode="room",
+                        room_id="kitchen",
+                        calibration_path=cal_path,
+                        frames=room_frames,
+                    )
+
+                self.assertEqual(res["status"], STATE_STANDBY)
+                self.assertEqual(res["reason"], "INSUFFICIENT_ROOM_SAMPLES")
+                self.assertEqual(res["room_id"], "kitchen")
+                self.assertEqual(res["bssids_matched"], 0)
+                self.assertEqual(cal_path.read_text(encoding="utf-8"), before_text)
+
+        # 2. Mixed valid and malformed quiet_baseline entries -> OK, persists only valid BSSID
+        mixed_dir = self.tmpdir / "cal_mixed_qb"
+        mixed_dir.mkdir()
+        mixed_cal_path = mixed_dir / "room_calibration.json"
+        fp = FloorplanConfig.default()
+        mixed_qb = {
+            b1: {"mean_rssi_dbm": -58.0, "variance_dbm2": 0.2, "std_dbm": math.sqrt(0.2)},
+            b2: "corrupt",
+            b3: {"mean_rssi_dbm": True, "variance_dbm2": -5.0},
+        }
+        write_json_atomic(
+            mixed_cal_path,
+            {
+                "schema_version": SCHEMA_VERSION,
+                "created_utc": "2026-12-30T00:00:00Z",
+                "updated_utc": "2026-12-30T00:00:00Z",
+                "floorplan": fp.to_dict(),
+                "quiet_baseline_epoch": "epoch-mixed-test",
+                "quiet_baseline": mixed_qb,
+                "rooms": {},
+            },
+        )
+        res_mixed = rfmap_calibrate.run_calibration(
+            mode="room",
+            room_id="kitchen",
+            calibration_path=mixed_cal_path,
+            frames=room_frames,
+        )
+        self.assertEqual(res_mixed["status"], "OK")
+        self.assertEqual(res_mixed["room_id"], "kitchen")
+        self.assertEqual(res_mixed["bssids_matched"], 1)
+        self.assertEqual(res_mixed["sample_count"], 6)
+
+        def _reject_json_constant(token: str) -> Any:
+            raise ValueError(f"Non-standard JSON constant: {token}")
+
+        saved_data = json.loads(
+            mixed_cal_path.read_text(encoding="utf-8"),
+            parse_constant=_reject_json_constant,
+        )
+        kitchen_prof = saved_data["rooms"]["kitchen"]
+        self.assertTrue(kitchen_prof["calibrated"])
+        self.assertEqual(list(kitchen_prof["bssid_profiles"].keys()), [b1])
+        self.assertTrue(
+            is_room_calibrated(
+                kitchen_prof,
+                saved_data["quiet_baseline"],
+                quiet_baseline_epoch="epoch-mixed-test",
+                expected_tablet_anchor=fp.tablet_anchor.to_dict(),
+                expected_ceiling_z_m=fp.ceiling_z_m,
+            )
+        )
+
 
 class TestCalibrationLockSerialization(unittest.TestCase):
     def setUp(self) -> None:

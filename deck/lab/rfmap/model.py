@@ -410,38 +410,39 @@ def build_room_profile(
     bssid_profiles: Dict[str, Dict[str, Any]] = {}
     max_samples = 0
 
-    for bssid, vals in sorted(series.items()):
-        if len(vals) < min_samples:
-            continue
-        if bssid not in quiet_baseline:
-            continue
-        q = quiet_baseline[bssid]
-        q_mean = float(q["mean_rssi_dbm"])
-        q_var = float(q["variance_dbm2"])
-        q_std = float(q.get("std_dbm", math.sqrt(max(0.0, q_var))))
+    if isinstance(quiet_baseline, Mapping):
+        for bssid, vals in sorted(series.items()):
+            if len(vals) < min_samples:
+                continue
+            if bssid not in quiet_baseline:
+                continue
+            parsed_q = _parse_quiet_baseline_entry(quiet_baseline[bssid])
+            if parsed_q is None:
+                continue
+            q_mean, q_var, q_std = parsed_q
 
-        mean, var = _mean_and_variance(vals)
-        std = math.sqrt(var)
-        delta_rssi = mean - q_mean
-        var_ratio = (var + 1e-4) / (q_var + 1e-4)
-        pert = compute_bssid_perturbation(
-            live_rssi_dbm=mean,
-            live_variance_dbm2=var,
-            quiet_mean_dbm=q_mean,
-            quiet_variance_dbm2=q_var,
-            quiet_std_dbm=q_std,
-        )
-        bssid_profiles[bssid] = {
-            "mean_rssi_dbm": round(mean, 4),
-            "variance_dbm2": round(var, 6),
-            "std_dbm": round(std, 4),
-            "delta_rssi_dbm": round(delta_rssi, 4),
-            "variance_ratio": round(var_ratio, 4),
-            "perturbation_score": round(pert, 6),
-            "sample_count": len(vals),
-        }
-        if len(vals) > max_samples:
-            max_samples = len(vals)
+            mean, var = _mean_and_variance(vals)
+            std = math.sqrt(var)
+            delta_rssi = mean - q_mean
+            var_ratio = (var + 1e-4) / (q_var + 1e-4)
+            pert = compute_bssid_perturbation(
+                live_rssi_dbm=mean,
+                live_variance_dbm2=var,
+                quiet_mean_dbm=q_mean,
+                quiet_variance_dbm2=q_var,
+                quiet_std_dbm=q_std,
+            )
+            bssid_profiles[bssid] = {
+                "mean_rssi_dbm": round(mean, 4),
+                "variance_dbm2": round(var, 6),
+                "std_dbm": round(std, 4),
+                "delta_rssi_dbm": round(delta_rssi, 4),
+                "variance_ratio": round(var_ratio, 4),
+                "perturbation_score": round(pert, 6),
+                "sample_count": len(vals),
+            }
+            if len(vals) > max_samples:
+                max_samples = len(vals)
 
     calibrated = len(bssid_profiles) > 0 and max_samples >= min_samples
     profile: Dict[str, Any] = {
