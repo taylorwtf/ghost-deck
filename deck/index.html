@@ -3106,7 +3106,6 @@ function refreshStaleEndpoints(v){
   if(!F||Date.now()-FNEXT>=60000)loadField();
  }else if(v==="pres"){
   if(_isStale("ins",60000))fetchINS();
-  if(_isStale("presLedger",60000))drawPresLedger();
  }else if(v==="graph"){
   if(HISTS_MINS<1440||_isStale("fm",30000))fm(v);
  }
@@ -3128,7 +3127,7 @@ function setView(v){VIEW=v;var i,tabs=document.querySelectorAll(".tab"),tabsBar=
  if(v==="act"){drawACTLog();}
  if(v!=="field"){if(typeof F_KB_SEL!=="undefined")F_KB_SEL=null;if(typeof F_KB_TGT!=="undefined")F_KB_TGT=null;if(typeof stopFieldLoop==="function")stopFieldLoop();}
  if(v==="field"){loadField();}
- if(v==="pres"){loadPres();}
+ if(v==="pres"){loadPres();drawPresLedger();}
  if(v!=="graph"){if(typeof GRAPH_KB_KEY!=="undefined")GRAPH_KB_KEY=null;}
  if(v==="graph"){loadGraph();drawSigLab(true);}
  refreshStaleEndpoints(v);}

@@ -77,6 +77,34 @@ def _extract_open_report_function():
     return m.group(0)
 
 
+def _extract_view_switch_functions():
+    with open(INDEX_HTML, "r", encoding="utf-8") as fh:
+        html = fh.read()
+    is_stale_m = re.search(r"function _isStale\(k,ms\)\{[^\n]+\}", html)
+    refresh_m = re.search(r"function refreshStaleEndpoints\(v\)\{[\s\S]*?\n\}", html)
+    set_view_m = re.search(r"function setView\(v\)\{[\s\S]*?refreshStaleEndpoints\(v\);\}", html)
+    fetch_ins_m = re.search(
+        r"var _API_ETAGS=\{\},_API_ETAG_N=0;[\s\S]*?function fetchINS\(\)\{[\s\S]*?\}\)\.catch\(function\(\)\{\}\);\}",
+        html,
+    )
+    load_pres_m = re.search(r"function loadPres\(\)\{[\s\S]*?\n// ================= W4", html)
+    if not (is_stale_m and refresh_m and set_view_m and fetch_ins_m and load_pres_m):
+        raise AssertionError(
+            "Failed to extract _isStale/refreshStaleEndpoints/setView/fetchINS/loadPres from deck/index.html"
+        )
+    load_pres_src = load_pres_m.group(0)[: -len("\n// ================= W4")]
+    return "\n".join(
+        [
+            _extract_js_functions(),
+            is_stale_m.group(0),
+            refresh_m.group(0),
+            set_view_m.group(0),
+            fetch_ins_m.group(0),
+            load_pres_src,
+        ]
+    )
+
+
 class TestPresLedgerBackend(unittest.TestCase):
     def setUp(self):
         self.tmpdir = tempfile.mkdtemp(prefix="ghost_deck_pres_")
@@ -366,6 +394,288 @@ class TestPresLedgerFrontend(unittest.TestCase):
         self.assertIn("presence_1h 0", res["empty"])
         self.assertIn("WATCHED: none", res["empty"])
         self.assertNotIn("presence_1h null", res["empty"])
+
+    def test_pres_view_switch_updates_ledger_after_off_tab_ins_refresh_within_60s(self):
+        bundle_code = _extract_view_switch_functions()
+        harness = """
+const vm = require('vm');
+const code = %s;
+let nowMs = 1770000000000;
+function FakeDate(...args) {
+  if (args.length === 0) return new Date(nowMs);
+  return new Date(...args);
+}
+FakeDate.now = () => nowMs;
+FakeDate.UTC = Date.UTC;
+FakeDate.parse = Date.parse;
+FakeDate.prototype = Date.prototype;
+
+const els = {
+  tabs: null,
+  presNow: { innerHTML: '', onclick: null },
+  presGrid: { innerHTML: '', onclick: null },
+  presCount: { textContent: '' },
+  presLedger: { innerHTML: '', onclick: null, onkeydown: null },
+  presLedgerMeta: { textContent: '' },
+};
+let nextInsights = null;
+const fetchUrls = [];
+const ctx = {
+  Date: FakeDate,
+  Promise,
+  setTimeout,
+  clearTimeout,
+  console,
+  Object,
+  Array,
+  Number,
+  String,
+  Boolean,
+  Math,
+  isFinite,
+  JSON,
+  Error,
+  _LAST_FETCH: {},
+  VIEW: 'hud',
+  M: null,
+  HISTS: {},
+  HISTS_MINS: 0,
+  PRES_HEAT: null,
+  F: null,
+  FNEXT: 0,
+  HUD_WF_TS: 0,
+  HUD_WF_DIRTY: false,
+  HUD_LAST_TS: 0,
+  HUD_RIDGE_ACC: 0,
+  HUD_HOVER: null,
+  HUD_RAF: 0,
+  document: {
+    hidden: false,
+    querySelectorAll: () => [],
+  },
+  localStorage: { setItem: () => {} },
+  A11Y: { renderPresLegend: () => {}, densityStep: () => 1 },
+  $: (id) => els[id] || null,
+  renderActiveView: () => {},
+  requestAnimationFrame: () => 1,
+  hudScopeLoop: () => {},
+  fetchEST: () => {},
+  fm: () => {},
+  fetchHist: () => {},
+  narr: () => {},
+  render: () => {},
+  trMark: () => '',
+  openDrawer: () => {},
+  fetch: (url) => {
+    fetchUrls.push(url);
+    const payload = nextInsights;
+    return Promise.resolve({
+      ok: true,
+      status: 200,
+      headers: { get: () => '' },
+      json: () => Promise.resolve(payload),
+    });
+  },
+};
+ctx.window = ctx;
+vm.createContext(ctx);
+vm.runInContext(code, ctx);
+
+function flush() { return new Promise((r) => setTimeout(r, 10)); }
+function chipCount(html) { return (html.match(/class="chip hot"/g) || []).length; }
+function snap() {
+  return {
+    view: ctx.VIEW,
+    presNowChips: chipCount(els.presNow.innerHTML),
+    presCount: els.presCount.textContent,
+    presLedgerHtml: els.presLedger.innerHTML,
+    presLedgerMeta: els.presLedgerMeta.textContent,
+    lastPresLedger: ctx._LAST_FETCH.presLedger || 0,
+    fetchCount: fetchUrls.length,
+  };
+}
+
+(async () => {
+  ctx.INS = {
+    contacts: {
+      'w:aa:bb:cc:dd:ee:01': { n: 10, dwell_h: 1, last_ago: 15, close: -52, slope: 0, label: 'Alpha', labeled: false },
+    },
+  };
+  ctx.setView('pres');
+  const initialPres = snap();
+
+  nowMs += 10000;
+  ctx.setView('hud');
+
+  nowMs += 35000;
+  nextInsights = {
+    contacts: {
+      'w:aa:bb:cc:dd:ee:01': { n: 12, dwell_h: 1, last_ago: 10, close: -50, slope: 0, label: 'Alpha', labeled: true },
+      'w:aa:bb:cc:dd:ee:02': { n: 8, dwell_h: 2, last_ago: 30, close: -58, slope: 0, label: 'Bravo', labeled: false },
+      'w:aa:bb:cc:dd:ee:03': { n: 5, dwell_h: 1, last_ago: 60, close: -64, slope: 0, label: 'Charlie', labeled: false },
+    },
+  };
+  ctx.fetchINS();
+  await flush();
+  const afterOffTabFetch = snap();
+
+  nowMs += 5000;
+  ctx.setView('pres');
+  const afterReturnToPres = snap();
+
+  console.log(JSON.stringify({ initialPres, afterOffTabFetch, afterReturnToPres }));
+})();
+""" % json.dumps(bundle_code)
+        res = self._run_node(harness)
+
+        init = res["initialPres"]
+        self.assertEqual(init["view"], "pres")
+        self.assertEqual(init["presNowChips"], 1)
+        self.assertTrue(init["presCount"].startswith("1 here now"))
+        self.assertIn("TRACKED <b>1</b>", init["presLedgerHtml"])
+        self.assertIn("HERE NOW <b>1</b>", init["presLedgerHtml"])
+        self.assertEqual(init["presLedgerMeta"], "1 tracked · 0 labeled")
+
+        off_tab = res["afterOffTabFetch"]
+        self.assertEqual(off_tab["view"], "hud")
+        self.assertIn("TRACKED <b>1</b>", off_tab["presLedgerHtml"])
+
+        ret = res["afterReturnToPres"]
+        self.assertEqual(ret["view"], "pres")
+        self.assertEqual(ret["presNowChips"], 3)
+        self.assertTrue(ret["presCount"].startswith("3 here now"))
+        self.assertIn("TRACKED <b>3</b> · LABELED <b>1</b> · HERE NOW <b>3</b>", ret["presLedgerHtml"])
+        self.assertEqual(ret["presLedgerMeta"], "3 tracked · 1 labeled")
+        self.assertIn("Bravo", ret["presLedgerHtml"])
+        self.assertIn("Charlie", ret["presLedgerHtml"])
+
+    def test_pres_view_switch_cold_start_with_null_ins_fetches_once_and_renders_both(self):
+        bundle_code = _extract_view_switch_functions()
+        harness = """
+const vm = require('vm');
+const code = %s;
+let nowMs = 1770000000000;
+function FakeDate(...args) {
+  if (args.length === 0) return new Date(nowMs);
+  return new Date(...args);
+}
+FakeDate.now = () => nowMs;
+FakeDate.UTC = Date.UTC;
+FakeDate.parse = Date.parse;
+FakeDate.prototype = Date.prototype;
+
+const els = {
+  tabs: null,
+  presNow: { innerHTML: '', onclick: null },
+  presGrid: { innerHTML: '', onclick: null },
+  presCount: { textContent: '' },
+  presLedger: { innerHTML: '', onclick: null, onkeydown: null },
+  presLedgerMeta: { textContent: '' },
+};
+let resolveFetch = null;
+const fetchUrls = [];
+const ctx = {
+  Date: FakeDate,
+  Promise,
+  setTimeout,
+  clearTimeout,
+  console,
+  Object,
+  Array,
+  Number,
+  String,
+  Boolean,
+  Math,
+  isFinite,
+  JSON,
+  Error,
+  _LAST_FETCH: {},
+  VIEW: 'hud',
+  M: null,
+  HISTS: {},
+  HISTS_MINS: 0,
+  PRES_HEAT: null,
+  F: null,
+  FNEXT: 0,
+  HUD_WF_TS: 0,
+  HUD_WF_DIRTY: false,
+  HUD_LAST_TS: 0,
+  HUD_RIDGE_ACC: 0,
+  HUD_HOVER: null,
+  HUD_RAF: 0,
+  document: {
+    hidden: false,
+    querySelectorAll: () => [],
+  },
+  localStorage: { setItem: () => {} },
+  A11Y: { renderPresLegend: () => {}, densityStep: () => 1 },
+  $: (id) => els[id] || null,
+  renderActiveView: () => {},
+  requestAnimationFrame: () => 1,
+  hudScopeLoop: () => {},
+  fetchEST: () => {},
+  fm: () => {},
+  fetchHist: () => {},
+  narr: () => {},
+  render: () => {},
+  trMark: () => '',
+  openDrawer: () => {},
+  fetch: (url) => {
+    fetchUrls.push(url);
+    return new Promise((resolve) => { resolveFetch = resolve; });
+  },
+};
+ctx.window = ctx;
+vm.createContext(ctx);
+vm.runInContext(code, ctx);
+
+function flush() { return new Promise((r) => setTimeout(r, 10)); }
+function chipCount(html) { return (html.match(/class="chip hot"/g) || []).length; }
+
+(async () => {
+  ctx.setView('pres');
+  const beforeResolve = {
+    fetchUrls: fetchUrls.slice(),
+    presNowHtml: els.presNow.innerHTML,
+    presLedgerHtml: els.presLedger.innerHTML,
+    presLedgerMeta: els.presLedgerMeta.textContent,
+  };
+  resolveFetch({
+    ok: true,
+    status: 200,
+    headers: { get: () => '' },
+    json: () => Promise.resolve({
+      contacts: {
+        'w:aa:bb:cc:dd:ee:01': { n: 10, dwell_h: 1, last_ago: 15, close: -52, slope: 0, label: 'Alpha', labeled: true },
+        'w:aa:bb:cc:dd:ee:02': { n: 6, dwell_h: 1, last_ago: 40, close: -61, slope: 0, label: 'Bravo', labeled: false },
+      },
+    }),
+  });
+  await flush();
+  const afterResolve = {
+    fetchUrls: fetchUrls.slice(),
+    presNowChips: chipCount(els.presNow.innerHTML),
+    presCount: els.presCount.textContent,
+    presLedgerHtml: els.presLedger.innerHTML,
+    presLedgerMeta: els.presLedgerMeta.textContent,
+  };
+  console.log(JSON.stringify({ beforeResolve, afterResolve }));
+})();
+""" % json.dumps(bundle_code)
+        res = self._run_node(harness)
+
+        before = res["beforeResolve"]
+        self.assertEqual(before["fetchUrls"], ["/api/insights"])
+        self.assertIn("NOBODY IN RANGE RIGHT NOW", before["presNowHtml"])
+        self.assertIn("TRACKED <b>0</b> · LABELED <b>0</b> · HERE NOW <b>0</b>", before["presLedgerHtml"])
+        self.assertEqual(before["presLedgerMeta"], "0 tracked · 0 labeled")
+
+        after = res["afterResolve"]
+        self.assertEqual(after["fetchUrls"], ["/api/insights"])
+        self.assertEqual(after["presNowChips"], 2)
+        self.assertTrue(after["presCount"].startswith("2 here now"))
+        self.assertIn("TRACKED <b>2</b> · LABELED <b>1</b> · HERE NOW <b>2</b>", after["presLedgerHtml"])
+        self.assertEqual(after["presLedgerMeta"], "2 tracked · 1 labeled")
 
 
 if __name__ == "__main__":
