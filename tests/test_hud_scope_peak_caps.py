@@ -726,8 +726,26 @@ class TestHudScopePeakCapsBrowser(unittest.TestCase):
                     Date.now = function() { return simNow; };
                     performance.now = function() { return simMono; };
                     window.requestAnimationFrame = function() { return 0; };
+                    function wfCountLit(yStartPx, yEndPx) {
+                        var wf = window.HUD_WF;
+                        if (!wf) return -1;
+                        var wctx = wf.getContext("2d");
+                        var y0 = Math.max(0, Math.min(wf.height, yStartPx));
+                        var y1 = Math.max(y0, Math.min(wf.height, yEndPx));
+                        if (y1 <= y0) return 0;
+                        var data = wctx.getImageData(0, y0, wf.width, y1 - y0).data;
+                        var lit = 0;
+                        for (var p = 0; p < data.length; p += 4) {
+                            if (data[p] > 10 || data[p + 1] > 10 || data[p + 2] > 10) lit++;
+                        }
+                        return lit;
+                    }
                     try {
                         window.applyScene("patrol");
+                        window.IS_CACHED = false;
+                        window.TM.on = false;
+                        window.TM.play = false;
+                        window.lastMsg = simNow;
                         window.resetHudScopeHistory();
                         window.HUD_LAST_TS = 0;
                         window.HUD_RAF = 0;
@@ -740,15 +758,20 @@ class TestHudScopePeakCapsBrowser(unittest.TestCase):
                         var binA = window.hudMapBin(739, "LTE CELL");
                         var binB = window.hudMapBin(2437, "WIFI");
 
-                        // Saturate HUD_PK and all 8 HUD_R slices
+                        // Saturate HUD_PK, all 8 HUD_R slices, and paint live HUD_WF rows
                         window.updateHudScope([bandAEmitter].concat(liveEmitters));
                         for (var f = 0; f < 10; f++) {
                             simNow += 70;
                             simMono += 70;
+                            window.lastMsg = simNow;
                             window.hudScopeLoop();
                         }
                         var pkABefore = window.HUD_PK[binA];
                         var pkBBefore = window.HUD_PK[binB];
+                        var wfLogH = window.HUD_WF._logH || window.HUD_WF.height;
+                        var wfDpr = (typeof window.HUD_WF._dpr === "number" && window.HUD_WF._dpr > 0) ? window.HUD_WF._dpr : 1;
+                        var expectedGapPx2s = Math.min(window.HUD_WF.height, Math.round(Math.min(wfLogH, Math.floor(2000 / (10000 / wfLogH))) * wfDpr));
+                        var wfLitBefore2s = wfCountLit(0, window.HUD_WF.height);
 
                         // Leave HUD via setView for 2000ms while Band A emitter vanishes
                         window.setView("wifi");
@@ -756,6 +779,7 @@ class TestHudScopePeakCapsBrowser(unittest.TestCase):
                         var absentTsOffTab = window.HUD_ABSENT_TS;
                         simNow += 2000;
                         simMono += 2000;
+                        window.lastMsg = simNow;
                         window.updateHudScope(liveEmitters);
                         window.setView("hud");
                         window.hudScopeLoop();
@@ -769,17 +793,22 @@ class TestHudScopePeakCapsBrowser(unittest.TestCase):
                             }
                         }
                         var frontSliceMaxB = window.HUD_R[0][binB];
+                        var wfTopGapLit2s = wfCountLit(0, expectedGapPx2s);
+                        var wfShiftedBelowGapLit2s = wfCountLit(expectedGapPx2s, window.HUD_WF.height);
+                        var wfTsAfter2sMatched = (window.HUD_WF_TS === simMono);
 
                         // Also verify partial ridge flush for a brief 200ms absence (3 slices flushed)
                         window.updateHudScope([bandAEmitter].concat(liveEmitters));
                         for (var f2 = 0; f2 < 10; f2++) {
                             simNow += 70;
                             simMono += 70;
+                            window.lastMsg = simNow;
                             window.hudScopeLoop();
                         }
                         window.setView("alerts");
                         simNow += 200;
                         simMono += 200;
+                        window.lastMsg = simNow;
                         window.updateHudScope(liveEmitters);
                         window.setView("hud");
                         window.hudScopeLoop();
@@ -789,6 +818,28 @@ class TestHudScopePeakCapsBrowser(unittest.TestCase):
                             window.HUD_R[3][binA]
                         );
                         var olderSliceVal = window.HUD_R[4][binA];
+
+                        // Verify wfFrozen (paused Time Machine) skips gap shifting on short 2000ms absence
+                        window.resetHudScopeHistory();
+                        window.updateHudScope([bandAEmitter].concat(liveEmitters));
+                        for (var f3 = 0; f3 < 6; f3++) {
+                            simNow += 70;
+                            simMono += 70;
+                            window.lastMsg = simNow;
+                            window.hudScopeLoop();
+                        }
+                        var wfFrozenBeforeTopLit = wfCountLit(0, expectedGapPx2s);
+                        window.TM.on = true;
+                        window.TM.play = false;
+                        window.setView("wifi");
+                        simNow += 2000;
+                        simMono += 2000;
+                        window.lastMsg = simNow;
+                        window.setView("hud");
+                        window.hudScopeLoop();
+                        var wfFrozenAfterTopLit = wfCountLit(0, expectedGapPx2s);
+                        window.TM.on = false;
+                        window.TM.play = false;
 
                         return {
                             pkABefore: pkABefore,
@@ -800,9 +851,18 @@ class TestHudScopePeakCapsBrowser(unittest.TestCase):
                             backSlicesMax2s: backSlicesMax2s,
                             frontSliceMaxB: frontSliceMaxB,
                             flushedSliceMax: flushedSliceMax,
-                            olderSliceVal: olderSliceVal
+                            olderSliceVal: olderSliceVal,
+                            expectedGapPx2s: expectedGapPx2s,
+                            wfLitBefore2s: wfLitBefore2s,
+                            wfTopGapLit2s: wfTopGapLit2s,
+                            wfShiftedBelowGapLit2s: wfShiftedBelowGapLit2s,
+                            wfTsAfter2sMatched: wfTsAfter2sMatched,
+                            wfFrozenBeforeTopLit: wfFrozenBeforeTopLit,
+                            wfFrozenAfterTopLit: wfFrozenAfterTopLit
                         };
                     } finally {
+                        window.TM.on = false;
+                        window.TM.play = false;
                         window.requestAnimationFrame = origRAF;
                         performance.now = origPerfNow;
                         Date.now = origDateNow;
@@ -819,9 +879,18 @@ class TestHudScopePeakCapsBrowser(unittest.TestCase):
             # All 7 background terrain slices are flushed to 0; live slice HUD_R[0] has Band B
             self.assertEqual(res["backSlicesMax2s"], 0.0)
             self.assertGreater(res["frontSliceMaxB"], 50.0)
+            # 2000ms absence inserts proportional black gap rows at top of HUD_WF while shifting older rows down
+            self.assertGreater(res["expectedGapPx2s"], 0)
+            self.assertGreater(res["wfLitBefore2s"], 0)
+            self.assertEqual(res["wfTopGapLit2s"], 0)
+            self.assertEqual(res["wfShiftedBelowGapLit2s"], res["wfLitBefore2s"])
+            self.assertTrue(res["wfTsAfter2sMatched"])
             # Brief 200ms absence flushes 3 slices (HUD_R[1..3] == 0) while preserving older pre-absence slice
             self.assertEqual(res["flushedSliceMax"], 0.0)
             self.assertGreater(res["olderSliceVal"], 50.0)
+            # Paused Time Machine (wfFrozen) preserves HUD_WF top pixels without shifting a black gap
+            self.assertGreater(res["wfFrozenBeforeTopLit"], 0)
+            self.assertEqual(res["wfFrozenAfterTopLit"], res["wfFrozenBeforeTopLit"])
         finally:
             ctx.close()
 
@@ -838,25 +907,43 @@ class TestHudScopePeakCapsBrowser(unittest.TestCase):
                     Date.now = function() { return simNow; };
                     performance.now = function() { return simMono; };
                     window.requestAnimationFrame = function() { return 0; };
+                    function wfCountAllLit() {
+                        var wf = window.HUD_WF;
+                        if (!wf) return -1;
+                        var wctx = wf.getContext("2d");
+                        var data = wctx.getImageData(0, 0, wf.width, wf.height).data;
+                        var lit = 0;
+                        for (var p = 0; p < data.length; p += 4) {
+                            if (data[p] > 10 || data[p + 1] > 10 || data[p + 2] > 10) lit++;
+                        }
+                        return lit;
+                    }
                     try {
                         var vanished = { skey: "lte:v", id: "VANISHED", type: "LTE CELL", mhz: 739, sig: -15 };
                         var live = { skey: "wifi:l", id: "LIVE_2G", type: "WIFI", mhz: 2437, sig: -42 };
                         var binV = window.hudMapBin(739, "LTE CELL");
                         var binL = window.hudMapBin(2437, "WIFI");
 
-                        // 1) Active mode: 6000ms absence (> 5000ms threshold) triggers full reset
+                        // 1) Active mode: 6000ms absence (> 5000ms threshold) triggers full reset including HUD_WF
                         window.applyScene("patrol");
+                        window.IS_CACHED = false;
+                        window.TM.on = false;
+                        window.TM.play = false;
+                        window.lastMsg = simNow;
                         window.resetHudScopeHistory();
                         window.HUD_LAST_TS = 0;
                         window.updateHudScope([vanished, live]);
                         for (var f = 0; f < 10; f++) {
                             simNow += 70;
                             simMono += 70;
+                            window.lastMsg = simNow;
                             window.hudScopeLoop();
                         }
+                        var activeWfLitBefore = wfCountAllLit();
                         window.setView("wifi");
                         simNow += 6000;
                         simMono += 6000;
+                        window.lastMsg = simNow;
                         window.updateHudScope([live]);
                         window.setView("hud");
                         window.hudScopeLoop();
@@ -866,17 +953,23 @@ class TestHudScopePeakCapsBrowser(unittest.TestCase):
                         for (var r = 1; r < window.HUD_R.length; r++) {
                             if (window.HUD_R[r][binV] > activeBackMax) activeBackMax = window.HUD_R[r][binV];
                         }
+                        var activeWfLitAfter = wfCountAllLit();
 
-                        // 2) Sleep mode: 6000ms absence resets history and keeps single-frame throttling (HUD_RAF === 0)
+                        // 2) Sleep mode: 6000ms absence resets history + HUD_WF and keeps single-frame throttling (HUD_RAF === 0)
                         window.applyScene("sleep");
                         window.resetHudScopeHistory();
                         window.HUD_LAST_TS = 0;
                         window.HUD_RAF = 0;
+                        simNow += 300;
+                        simMono += 300;
+                        window.lastMsg = simNow;
                         window.updateHudScope([vanished]);
                         window.hudScopeLoop();
+                        var sleepWfLitBefore = wfCountAllLit();
                         window.setView("alerts");
                         simNow += 6000;
                         simMono += 6000;
+                        window.lastMsg = simNow;
                         window.updateHudScope([]);
                         window.setView("hud");
                         window.hudScopeLoop();
@@ -886,8 +979,9 @@ class TestHudScopePeakCapsBrowser(unittest.TestCase):
                             if (window.HUD_R[r2][binV] > sleepBackMax) sleepBackMax = window.HUD_R[r2][binV];
                         }
                         var sleepRafAfterResume = window.HUD_RAF;
+                        var sleepWfLitAfter = wfCountAllLit();
 
-                        // 3) Monotonic rollback (absentMs < 0) triggers full reset
+                        // 3) Monotonic rollback (absentMs < 0) triggers full reset including HUD_WF
                         window.applyScene("patrol");
                         window.resetHudScopeHistory();
                         window.HUD_LAST_TS = 0;
@@ -895,8 +989,10 @@ class TestHudScopePeakCapsBrowser(unittest.TestCase):
                         for (var f3 = 0; f3 < 6; f3++) {
                             simNow += 70;
                             simMono += 70;
+                            window.lastMsg = simNow;
                             window.hudScopeLoop();
                         }
+                        var rollbackWfLitBefore = wfCountAllLit();
                         window.setView("wifi");
                         simMono -= 500;
                         window.updateHudScope([]);
@@ -907,16 +1003,23 @@ class TestHudScopePeakCapsBrowser(unittest.TestCase):
                         for (var r3 = 1; r3 < window.HUD_R.length; r3++) {
                             if (window.HUD_R[r3][binV] > rollbackBackMax) rollbackBackMax = window.HUD_R[r3][binV];
                         }
+                        var rollbackWfLitAfter = wfCountAllLit();
 
                         return {
                             activeVanishedPk: activeVanishedPk,
                             activeLivePk: activeLivePk,
                             activeBackMax: activeBackMax,
+                            activeWfLitBefore: activeWfLitBefore,
+                            activeWfLitAfter: activeWfLitAfter,
                             sleepVanishedPk: sleepVanishedPk,
                             sleepBackMax: sleepBackMax,
                             sleepRafAfterResume: sleepRafAfterResume,
+                            sleepWfLitBefore: sleepWfLitBefore,
+                            sleepWfLitAfter: sleepWfLitAfter,
                             rollbackVanishedPk: rollbackVanishedPk,
-                            rollbackBackMax: rollbackBackMax
+                            rollbackBackMax: rollbackBackMax,
+                            rollbackWfLitBefore: rollbackWfLitBefore,
+                            rollbackWfLitAfter: rollbackWfLitAfter
                         };
                     } finally {
                         window.requestAnimationFrame = origRAF;
@@ -929,11 +1032,17 @@ class TestHudScopePeakCapsBrowser(unittest.TestCase):
             self.assertLess(res["activeVanishedPk"], 3.8)
             self.assertGreater(res["activeLivePk"], 60.0)
             self.assertEqual(res["activeBackMax"], 0.0)
+            self.assertGreater(res["activeWfLitBefore"], 0)
+            self.assertEqual(res["activeWfLitAfter"], 0)
             self.assertLess(res["sleepVanishedPk"], 3.8)
             self.assertEqual(res["sleepBackMax"], 0.0)
             self.assertEqual(res["sleepRafAfterResume"], 0)
+            self.assertGreater(res["sleepWfLitBefore"], 0)
+            self.assertEqual(res["sleepWfLitAfter"], 0)
             self.assertLess(res["rollbackVanishedPk"], 3.8)
             self.assertEqual(res["rollbackBackMax"], 0.0)
+            self.assertGreater(res["rollbackWfLitBefore"], 0)
+            self.assertEqual(res["rollbackWfLitAfter"], 0)
         finally:
             ctx.close()
 
@@ -955,26 +1064,44 @@ class TestHudScopePeakCapsBrowser(unittest.TestCase):
                     Date.now = function() { return simNow; };
                     performance.now = function() { return simMono; };
                     window.requestAnimationFrame = function() { return 0; };
+                    function wfCountAllLit() {
+                        var wf = window.HUD_WF;
+                        if (!wf) return -1;
+                        var wctx = wf.getContext("2d");
+                        var data = wctx.getImageData(0, 0, wf.width, wf.height).data;
+                        var lit = 0;
+                        for (var p = 0; p < data.length; p += 4) {
+                            if (data[p] > 10 || data[p + 1] > 10 || data[p + 2] > 10) lit++;
+                        }
+                        return lit;
+                    }
                     try {
                         var vanished = { skey: "wifi:hid", id: "HIDDEN_VANISHED", type: "WIFI", mhz: 2437, sig: -18 };
                         var binH = window.hudMapBin(2437, "WIFI");
 
-                        // 1) Short 1000ms screen hide via visibilitychange must still fully reset HUD_PK and HUD_R
+                        // 1) Short 1000ms screen hide via visibilitychange must still fully reset HUD_PK, HUD_R, and HUD_WF
                         window.applyScene("patrol");
+                        window.IS_CACHED = false;
+                        window.TM.on = false;
+                        window.TM.play = false;
+                        window.lastMsg = simNow;
                         window.resetHudScopeHistory();
                         window.HUD_LAST_TS = 0;
                         window.updateHudScope([vanished]);
                         for (var f = 0; f < 10; f++) {
                             simNow += 70;
                             simMono += 70;
+                            window.lastMsg = simNow;
                             window.hudScopeLoop();
                         }
+                        var wfLitBeforeShortHide = wfCountAllLit();
                         hiddenFlag = true;
                         document.dispatchEvent(new Event("visibilitychange"));
                         var lastTsWhileHidden = window.HUD_LAST_TS;
                         var absentHiddenFlag = window.HUD_ABSENT_HIDDEN;
                         simNow += 1000;
                         simMono += 1000;
+                        window.lastMsg = simNow;
                         window.updateHudScope([]);
                         hiddenFlag = false;
                         document.dispatchEvent(new Event("visibilitychange"));
@@ -984,14 +1111,17 @@ class TestHudScopePeakCapsBrowser(unittest.TestCase):
                         for (var r = 1; r < window.HUD_R.length; r++) {
                             if (window.HUD_R[r][binH] > backMaxAfterShortHide) backMaxAfterShortHide = window.HUD_R[r][binH];
                         }
+                        var wfLitAfterShortHide = wfCountAllLit();
 
-                        // 2) Leaving HUD via setView then locking screen preserves initial HUD_ABSENT_TS and marks hidden
+                        // 2) Leaving HUD via setView then locking screen preserves initial HUD_ABSENT_TS, marks hidden, and clears HUD_WF
                         window.updateHudScope([vanished]);
                         for (var f2 = 0; f2 < 6; f2++) {
                             simNow += 70;
                             simMono += 70;
+                            window.lastMsg = simNow;
                             window.hudScopeLoop();
                         }
+                        var wfLitBeforeCombined = wfCountAllLit();
                         var leaveTs = simMono;
                         window.setView("wifi");
                         simNow += 1000;
@@ -1002,22 +1132,28 @@ class TestHudScopePeakCapsBrowser(unittest.TestCase):
                         var markedHidden = window.HUD_ABSENT_HIDDEN;
                         simNow += 500;
                         simMono += 500;
+                        window.lastMsg = simNow;
                         hiddenFlag = false;
                         document.dispatchEvent(new Event("visibilitychange"));
                         window.updateHudScope([]);
                         window.setView("hud");
                         window.hudScopeLoop();
                         var pkAfterCombined = window.HUD_PK[binH];
+                        var wfLitAfterCombined = wfCountAllLit();
 
                         return {
                             lastTsWhileHidden: lastTsWhileHidden,
                             absentHiddenFlag: absentHiddenFlag,
                             pkAfterShortHide: pkAfterShortHide,
                             backMaxAfterShortHide: backMaxAfterShortHide,
+                            wfLitBeforeShortHide: wfLitBeforeShortHide,
+                            wfLitAfterShortHide: wfLitAfterShortHide,
                             leaveTs: leaveTs,
                             preservedTs: preservedTs,
                             markedHidden: markedHidden,
-                            pkAfterCombined: pkAfterCombined
+                            pkAfterCombined: pkAfterCombined,
+                            wfLitBeforeCombined: wfLitBeforeCombined,
+                            wfLitAfterCombined: wfLitAfterCombined
                         };
                     } finally {
                         delete document.hidden;
@@ -1032,9 +1168,13 @@ class TestHudScopePeakCapsBrowser(unittest.TestCase):
             self.assertTrue(res["absentHiddenFlag"])
             self.assertLess(res["pkAfterShortHide"], 3.8)
             self.assertEqual(res["backMaxAfterShortHide"], 0.0)
+            self.assertGreater(res["wfLitBeforeShortHide"], 0)
+            self.assertEqual(res["wfLitAfterShortHide"], 0)
             self.assertEqual(res["preservedTs"], res["leaveTs"])
             self.assertTrue(res["markedHidden"])
             self.assertLess(res["pkAfterCombined"], 3.8)
+            self.assertGreater(res["wfLitBeforeCombined"], 0)
+            self.assertEqual(res["wfLitAfterCombined"], 0)
         finally:
             ctx.close()
 
