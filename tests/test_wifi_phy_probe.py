@@ -319,6 +319,44 @@ class TestWifiPhyProbeParsers(unittest.TestCase):
         self.assertFalse(wifi_phy_probe.is_valid_dbm(True))
         self.assertFalse(wifi_phy_probe.is_valid_dbm(False))
 
+    def test_is_valid_snr_bounds(self):
+        self.assertTrue(wifi_phy_probe.is_valid_snr(-30))
+        self.assertTrue(wifi_phy_probe.is_valid_snr(-5))
+        self.assertTrue(wifi_phy_probe.is_valid_snr(0))
+        self.assertTrue(wifi_phy_probe.is_valid_snr(43))
+        self.assertTrue(wifi_phy_probe.is_valid_snr(120))
+        self.assertFalse(wifi_phy_probe.is_valid_snr(-31))
+        self.assertFalse(wifi_phy_probe.is_valid_snr(-9999))
+        self.assertFalse(wifi_phy_probe.is_valid_snr(121))
+        self.assertFalse(wifi_phy_probe.is_valid_snr(9999))
+        self.assertFalse(wifi_phy_probe.is_valid_snr(None))
+        self.assertFalse(wifi_phy_probe.is_valid_snr(True))
+        self.assertFalse(wifi_phy_probe.is_valid_snr(False))
+        self.assertFalse(wifi_phy_probe.is_valid_snr(25.5))
+        self.assertFalse(wifi_phy_probe.is_valid_snr("25"))
+
+    def test_parse_signal_poll_filters_sentinel_snr_and_preserves_raw(self):
+        for bad_snr in ("9999", "-9999", "-31", "121"):
+            parsed = wifi_phy_probe.parse_signal_poll(
+                f"RSSI=-54\nLINKSPEED=433\nNOISE=-92\nSNR={bad_snr}\nFREQUENCY=5180\n"
+            )
+            self.assertEqual(parsed["status"], "LIVE")
+            self.assertEqual(parsed["rssi"], -54)
+            self.assertEqual(parsed["noise"], -92)
+            self.assertIsNone(parsed["snr"])
+            self.assertEqual(parsed["raw"]["SNR"], bad_snr)
+            field_status = wifi_phy_probe.summarize_unverified_fields(parsed, [])
+            self.assertTrue(field_status["snr"].startswith("STANDBY:"))
+
+        for good_snr in (-30, -5, 0, 43, 120):
+            parsed = wifi_phy_probe.parse_signal_poll(
+                f"RSSI=-54\nSNR={good_snr}\nFREQUENCY=5180\n"
+            )
+            self.assertEqual(parsed["snr"], good_snr)
+            self.assertEqual(parsed["raw"]["SNR"], str(good_snr))
+            field_status = wifi_phy_probe.summarize_unverified_fields(parsed, [])
+            self.assertEqual(field_status["snr"], "OBSERVED")
+
     def test_parse_bss_beacon_ie_fallback_and_tlv_merge(self):
         vht_80 = _make_tlv(192, bytes([1, 42, 0, 0, 0]))
         vht_160 = _make_tlv(192, bytes([1, 42, 50, 0, 0]))
@@ -460,6 +498,72 @@ class TestWifiPhyProbeParsers(unittest.TestCase):
         self.assertEqual(field_status["ie"], "OBSERVED")
         self.assertEqual(field_status["ftm_responder"], "OBSERVED")
         self.assertEqual(field_status["ftm_initiator"], "OBSERVED")
+
+    def test_parse_bss_validates_freq_snr_and_age_bounds(self):
+        vht_80 = _make_tlv(192, bytes([1, 42, 0, 0, 0]))
+        ext_cap = _make_tlv(127, bytes(8) + bytes([0xC0]))
+        beacon_hex = (vht_80 + ext_cap).hex()
+
+        # Sentinel snr, non-positive freq, and negative age are rejected while IE fields stay intact
+        rec_sentinels = wifi_phy_probe.parse_bss(
+            f"bssid=aa:bb:cc:dd:ee:20\nfreq=0\nlevel=-58\nnoise=-92\nsnr=9999\nage=-5\nbeacon_ie={beacon_hex}\n"
+        )
+        self.assertIsNone(rec_sentinels["freq"])
+        self.assertEqual(rec_sentinels["rssi"], -58)
+        self.assertEqual(rec_sentinels["noise"], -92)
+        self.assertIsNone(rec_sentinels["snr"])
+        self.assertIsNone(rec_sentinels["age"])
+        self.assertEqual(rec_sentinels["width"], "80 MHz")
+        self.assertIs(rec_sentinels["ftm_responder"], True)
+        self.assertIs(rec_sentinels["ftm_initiator"], True)
+
+        rec_neg_sentinels = wifi_phy_probe.parse_bss(
+            "bssid=aa:bb:cc:dd:ee:21\nfreq=-2412\nlevel=-60\nsnr=-9999\nage=-1\n"
+        )
+        self.assertIsNone(rec_neg_sentinels["freq"])
+        self.assertIsNone(rec_neg_sentinels["snr"])
+        self.assertIsNone(rec_neg_sentinels["age"])
+
+        rec_oob_snr = wifi_phy_probe.parse_bss(
+            "bssid=aa:bb:cc:dd:ee:22\nfreq=5180\nlevel=-60\nsnr=-31\n"
+        )
+        self.assertIsNone(rec_oob_snr["snr"])
+
+        rec_oob_snr_hi = wifi_phy_probe.parse_bss(
+            "bssid=aa:bb:cc:dd:ee:23\nfreq=5180\nlevel=-60\nsnr=121\n"
+        )
+        self.assertIsNone(rec_oob_snr_hi["snr"])
+
+        # Sentinel signal_poll SNR + sentinel BSS snr/age keep both fields STANDBY
+        sig_sentinel = wifi_phy_probe.parse_signal_poll("RSSI=-55\nSNR=9999\nFREQUENCY=5180\n")
+        field_status = wifi_phy_probe.summarize_unverified_fields(
+            sig_sentinel, [rec_sentinels, rec_neg_sentinels, rec_oob_snr, rec_oob_snr_hi]
+        )
+        self.assertTrue(field_status["snr"].startswith("STANDBY:"))
+        self.assertTrue(field_status["age"].startswith("STANDBY:"))
+
+        # Valid boundary values: age=0, snr=-30, snr=0, snr=120, freq>0
+        rec_valid_zero = wifi_phy_probe.parse_bss(
+            "bssid=aa:bb:cc:dd:ee:24\nfreq=2412\nlevel=-65\nsnr=0\nage=0\n"
+        )
+        self.assertEqual(rec_valid_zero["freq"], 2412)
+        self.assertEqual(rec_valid_zero["snr"], 0)
+        self.assertEqual(rec_valid_zero["age"], 0)
+
+        rec_valid_lo = wifi_phy_probe.parse_bss(
+            "bssid=aa:bb:cc:dd:ee:25\nfreq=5180\nlevel=-70\nsnr=-30\nage=12\n"
+        )
+        self.assertEqual(rec_valid_lo["snr"], -30)
+        self.assertEqual(rec_valid_lo["age"], 12)
+
+        rec_valid_hi = wifi_phy_probe.parse_bss(
+            "bssid=aa:bb:cc:dd:ee:26\nfreq=5180\nlevel=-40\nsnr=120\nage=0\n"
+        )
+        self.assertEqual(rec_valid_hi["snr"], 120)
+
+        obs_status = wifi_phy_probe.summarize_unverified_fields(None, [rec_valid_zero])
+        self.assertEqual(obs_status["snr"], "OBSERVED")
+        self.assertEqual(obs_status["age"], "OBSERVED")
 
     def test_parse_scan_results_filters_sentinel_rssi_and_deduplicates_bssids(self):
         raw = (

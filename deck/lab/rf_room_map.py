@@ -166,6 +166,17 @@ def _coerce_float(value: Any) -> Optional[float]:
     return num if math.isfinite(num) else None
 
 
+MIN_VALID_SNR_DB = -30.0
+MAX_VALID_SNR_DB = 120.0
+
+
+def _coerce_valid_snr(value: Any) -> Optional[float]:
+    num = _coerce_float(value)
+    if num is None or not (MIN_VALID_SNR_DB <= num <= MAX_VALID_SNR_DB):
+        return None
+    return num
+
+
 def _coerce_int(value: Any) -> Optional[int]:
     num = _coerce_float(value)
     if num is None:
@@ -710,7 +721,7 @@ def read_wifi_phy_metadata(
                     "width_mhz": parse_channel_width_mhz(width_str),
                     "rssi_dbm": _coerce_float(rssi),
                     "noise_dbm": _coerce_float(noise),
-                    "snr_db": _coerce_float(snr),
+                    "snr_db": _coerce_valid_snr(snr),
                     "ftm_responder": None if ftm_r is None else bool(ftm_r),
                     "ftm_initiator": None if ftm_i is None else bool(ftm_i),
                     "ts": ts_float,
@@ -766,7 +777,7 @@ def read_wifi_phy_metadata(
                     "width_mhz": parse_channel_width_mhz(width_str),
                     "rssi_dbm": _coerce_float(rec.get("rssi")),
                     "noise_dbm": _coerce_float(rec.get("noise")),
-                    "snr_db": _coerce_float(rec.get("snr")),
+                    "snr_db": _coerce_valid_snr(rec.get("snr")),
                     "ftm_responder": None if ftm_r is None else bool(ftm_r),
                     "ftm_initiator": None if ftm_i is None else bool(ftm_i),
                     "ts": ts_val,

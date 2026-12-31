@@ -126,6 +126,11 @@ def is_valid_dbm(val):
     return isinstance(val, int) and not isinstance(val, bool) and -120 <= val <= -1
 
 
+def is_valid_snr(val):
+    """Return True if val is a physically plausible Wi-Fi SNR reading in [-30, 120] dB."""
+    return isinstance(val, int) and not isinstance(val, bool) and -30 <= val <= 120
+
+
 _SESSION_SEQ = itertools.count(1)
 
 
@@ -454,6 +459,8 @@ def parse_signal_poll(raw):
     rssi = raw_rssi if is_valid_dbm(raw_rssi) else None
     raw_noise = _safe_int(kv.get("NOISE"))
     noise = raw_noise if is_valid_dbm(raw_noise) else None
+    raw_snr = _safe_int(kv.get("SNR"))
+    snr = raw_snr if is_valid_snr(raw_snr) else None
     raw_freq = _safe_int(kv.get("FREQUENCY"))
     freq = raw_freq if (raw_freq is not None and raw_freq > 0) else None
     raw_linkspeed = _safe_int(kv.get("LINKSPEED"))
@@ -464,7 +471,7 @@ def parse_signal_poll(raw):
         "reason": "OK" if is_live else "WIFI_DISCONNECTED",
         "rssi": rssi,
         "noise": noise,
-        "snr": _safe_int(kv.get("SNR")),
+        "snr": snr,
         "freq": freq,
         "linkspeed": linkspeed,
         "width": kv.get("WIDTH") or None,
@@ -494,18 +501,24 @@ def parse_bss(raw, fallback_bssid=None):
     )
     width = kv.get("width") or kv.get("WIDTH") or ie_width
     bssid = kv.get("bssid") or fallback_bssid
+    raw_freq = _safe_int(kv.get("freq"))
+    freq = raw_freq if (raw_freq is not None and raw_freq > 0) else None
     raw_rssi = _safe_int(kv.get("level"))
     rssi = raw_rssi if is_valid_dbm(raw_rssi) else None
     raw_noise = _safe_int(kv.get("noise"))
     noise = raw_noise if is_valid_dbm(raw_noise) else None
+    raw_snr = _safe_int(kv.get("snr"))
+    snr = raw_snr if is_valid_snr(raw_snr) else None
+    raw_age = _safe_int(kv.get("age"))
+    age = raw_age if (raw_age is not None and raw_age >= 0) else None
     return {
         "bssid": bssid,
         "ssid": kv.get("ssid") or "<hidden>",
-        "freq": _safe_int(kv.get("freq")),
+        "freq": freq,
         "rssi": rssi,
         "noise": noise,
-        "snr": _safe_int(kv.get("snr")),
-        "age": _safe_int(kv.get("age")),
+        "snr": snr,
+        "age": age,
         "tsf": _safe_int(kv.get("tsf")),
         "width": width,
         "ie": ie_hex or beacon_ie_hex,

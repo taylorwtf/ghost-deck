@@ -2027,6 +2027,73 @@ class TestOptionalAdaptersAndZeroMockIsolation(unittest.TestCase):
         self.assertEqual(entry["source"], "wifi_phy_db")
         self.assertAlmostEqual(entry["ts"], now - 5.0)
 
+    def test_read_wifi_phy_metadata_filters_sentinel_snr(self) -> None:
+        now = 1_750_001_000.0
+        phy_db = os.path.join(self.tmpdir, "snr_sentinel_wifi_phy.db")
+        conn = wpp.init_lab_db(phy_db)
+        rows = [
+            (now - 2.0, "aa:00:00:00:01:01", "SentHi", 5180, -52, -92, 9999, 1, 100, "80 MHz", None, 1, 0, "[]"),
+            (now - 2.0, "aa:00:00:00:01:02", "SentLo", 5180, -55, -92, -9999, 1, 100, "80 MHz", None, 0, 0, "[]"),
+            (now - 2.0, "aa:00:00:00:01:03", "OobLo", 2437, -60, -90, -31, 0, 100, "20 MHz", None, 0, 0, "[]"),
+            (now - 2.0, "aa:00:00:00:01:04", "OobHi", 2437, -60, -90, 121, 0, 100, "20 MHz", None, 0, 0, "[]"),
+            (now - 2.0, "aa:00:00:00:01:05", "ValidLo", 2437, -85, -55, -30, 0, 100, "20 MHz", None, 0, 0, "[]"),
+            (now - 2.0, "aa:00:00:00:01:06", "ValidZero", 2437, -80, -80, 0, 0, 100, "20 MHz", None, 0, 0, "[]"),
+            (now - 2.0, "aa:00:00:00:01:07", "ValidHi", 5180, -30, -95, 120, 0, 100, "80 MHz", None, 1, 1, "[]"),
+        ]
+        conn.executemany("INSERT INTO bss_phy VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)", rows)
+        conn.commit()
+        conn.close()
+
+        meta_db, status_db = rrm.read_wifi_phy_metadata(
+            db_path=phy_db,
+            jsonl_path=None,
+            now=now,
+            max_age_s=60.0,
+        )
+        self.assertEqual(status_db, "LIVE")
+        self.assertIsNone(meta_db["aa:00:00:00:01:01"]["snr_db"])
+        self.assertIsNone(meta_db["aa:00:00:00:01:02"]["snr_db"])
+        self.assertIsNone(meta_db["aa:00:00:00:01:03"]["snr_db"])
+        self.assertIsNone(meta_db["aa:00:00:00:01:04"]["snr_db"])
+        self.assertEqual(meta_db["aa:00:00:00:01:05"]["snr_db"], -30.0)
+        self.assertEqual(meta_db["aa:00:00:00:01:06"]["snr_db"], 0.0)
+        self.assertEqual(meta_db["aa:00:00:00:01:07"]["snr_db"], 120.0)
+
+        phy_jsonl = os.path.join(self.tmpdir, "snr_sentinel_wifi_phy.jsonl")
+        with open(phy_jsonl, "w", encoding="utf-8") as fh:
+            fh.write(
+                json.dumps(
+                    {
+                        "ts": now - 1.0,
+                        "bss": [
+                            {"bssid": "bb:00:00:00:01:01", "ssid": "SentHi", "freq": 5180, "snr": 9999},
+                            {"bssid": "bb:00:00:00:01:02", "ssid": "SentLo", "freq": 5180, "snr": -9999},
+                            {"bssid": "bb:00:00:00:01:03", "ssid": "BoolSnr", "freq": 2437, "snr": True},
+                            {"bssid": "bb:00:00:00:01:04", "ssid": "ValidLo", "freq": 2437, "snr": -30},
+                            {"bssid": "bb:00:00:00:01:05", "ssid": "ValidZero", "freq": 2437, "snr": 0},
+                            {"bssid": "bb:00:00:00:01:06", "ssid": "ValidNom", "freq": 5180, "snr": 38},
+                            {"bssid": "bb:00:00:00:01:07", "ssid": "ValidHi", "freq": 5180, "snr": 120},
+                        ],
+                    }
+                )
+                + "\n"
+            )
+
+        meta_jsonl, status_jsonl = rrm.read_wifi_phy_metadata(
+            db_path=None,
+            jsonl_path=phy_jsonl,
+            now=now,
+            max_age_s=60.0,
+        )
+        self.assertEqual(status_jsonl, "LIVE")
+        self.assertIsNone(meta_jsonl["bb:00:00:00:01:01"]["snr_db"])
+        self.assertIsNone(meta_jsonl["bb:00:00:00:01:02"]["snr_db"])
+        self.assertIsNone(meta_jsonl["bb:00:00:00:01:03"]["snr_db"])
+        self.assertEqual(meta_jsonl["bb:00:00:00:01:04"]["snr_db"], -30.0)
+        self.assertEqual(meta_jsonl["bb:00:00:00:01:05"]["snr_db"], 0.0)
+        self.assertEqual(meta_jsonl["bb:00:00:00:01:06"]["snr_db"], 38.0)
+        self.assertEqual(meta_jsonl["bb:00:00:00:01:07"]["snr_db"], 120.0)
+
     def test_zero_mock_when_all_inputs_absent_and_lock_contention(self) -> None:
         missing_phy_db = os.path.join(self.tmpdir, "missing_wifi_phy.db")
         state_path = os.path.join(self.tmpdir, "room_map_state.json")
