@@ -3712,8 +3712,7 @@ function paintLTETruth(d){
   if(typeof setCanvasFallback==="function")setCanvasFallback(cv,"Modem truth ledger 24-hour LTE cell timeline. STANDBY. SIM "+(d.sim||"ABSENT")+".");
   return;}
  var labW=(W<420)?84:110,plotBottom=H-26,rowH=Math.max(8,Math.min(28,Math.floor((plotBottom-4)/cells.length))),barH=Math.max(2,rowH-4);
- var availW=Math.max(1,W-labW-10);
- var colW=(availW>=nb*2)?Math.floor(availW/nb):(availW/nb);
+ var plotX=labW+4,plotW=Math.max(1,W-labW-10),colW=plotW/nb;
  var winStart,absNow,winS;
  if(typeof d.window_start==="number"&&typeof d.window_end==="number"&&d.window_end>d.window_start){
   winStart=d.window_start;absNow=d.window_end;winS=absNow-winStart;
@@ -3723,10 +3722,11 @@ function paintLTETruth(d){
   for(var ci0=0;ci0<cells.length;ci0++){if(cells[ci0]&&cells[ci0].last>absNow)absNow=cells[ci0].last;}
   winStart=absNow-winS;
  }
- var plotX=labW+4,plotW=nb*colW;
+ var rendered=0;
  for(var ci=0;ci<cells.length;ci++){
   var y=4+ci*rowH;
   if(y+rowH>plotBottom)break;
+  rendered++;
   var cell=cells[ci];
   var pciLbl=(cell.pci==null?"?":String(cell.pci));
   var earLbl=(cell.earfcn==null?"?":String(cell.earfcn));
@@ -3769,7 +3769,7 @@ function paintLTETruth(d){
  }
  g.textAlign="left";
  var totalCarriers=(typeof d.total_cells==="number"&&d.total_cells>cells.length)?d.total_cells:cells.length;
- var carrierLbl=(totalCarriers>cells.length)?(cells.length+"/"+totalCarriers+" CARRIERS"):(cells.length+" CARRIER"+(cells.length===1?"":"S"));
+ var carrierLbl=(rendered<totalCarriers)?(rendered+"/"+totalCarriers+" CARRIERS"):(rendered+" CARRIER"+(rendered===1?"":"S"));
  var m1=$("lteTruthMeta");if(m1)m1.textContent=hrs+"H · "+carrierLbl+" · "+nb+"×10M · SIM "+(d.sim||"ABSENT");
  if(typeof setCanvasFallback==="function")setCanvasFallback(cv,"Modem truth ledger: "+hrs+"h, "+carrierLbl+", SIM "+(d.sim||"ABSENT")+".");
  var kv=$("lteTruthKv");

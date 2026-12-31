@@ -341,10 +341,10 @@ class TestLteTruthCanvasRendering(unittest.TestCase):
                     var W = cv.width, H = cv.height;
                     var nb = 144, labW = 110, plotBottom = H - 26;
                     var rowH = Math.max(8, Math.min(28, Math.floor((plotBottom - 4) / 5)));
-                    var colW = Math.max(2, Math.floor((W - labW - 10) / nb));
+                    var colW = Math.max(1, W - labW - 10) / nb;
                     var plotX = labW + 4;
                     function isPainted(rowIdx, bucketIdx) {
-                        var x = plotX + bucketIdx * colW + Math.floor(colW / 2);
+                        var x = Math.floor(plotX + (bucketIdx + 0.5) * colW);
                         var y = 4 + rowIdx * rowH + Math.floor(rowH / 2);
                         var px = g.getImageData(x, y, 1, 1).data;
                         // Background is #05080f (5, 8, 15); active teal has G > 100 and B > 100
@@ -371,6 +371,157 @@ class TestLteTruthCanvasRendering(unittest.TestCase):
             self.assertEqual(pixel_report["row3Painted"], 2)
             self.assertEqual(pixel_report["row3GapPainted"], 0)
             self.assertLessEqual(pixel_report["scrollWidth"], pixel_report["clientWidth"])
+            self.assertEqual(page_errors, [])
+            self.assertEqual(console_errors, [])
+        finally:
+            context.close()
+
+    def test_portrait_800x1280_2x_fills_full_width_and_reports_truncated_carrier_count(self):
+        context = self.browser.new_context(
+            viewport={"width": 800, "height": 1280},
+            device_scale_factor=2,
+        )
+        page = context.new_page()
+        page_errors = []
+        console_errors = []
+        page.on("pageerror", lambda err: page_errors.append(str(err)))
+        page.on(
+            "console",
+            lambda msg: console_errors.append(msg.text)
+            if msg.type == "error" and "404 (Not Found)" not in msg.text
+            else None,
+        )
+
+        try:
+            page.goto(f"{self.base_url}/?deck_token={self.token}", wait_until="domcontentloaded", timeout=15000)
+            page.wait_for_selector("#main", timeout=10000)
+            report = page.evaluate(
+                """() => {
+                    var b = document.getElementById('bootz');
+                    if (b) b.remove();
+                    var boot = document.getElementById('coldBoot');
+                    if (boot) boot.style.display = 'none';
+                    if (typeof setView === 'function') setView('lte');
+
+                    var now = Math.floor(Date.now() / 1000);
+                    var cells = [];
+                    for (var i = 0; i < 20; i++) {
+                        cells.push({
+                            pci: 100 + i,
+                            earfcn: 900 + i * 10,
+                            n: 50 - i,
+                            active_buckets: 144,
+                            bucket_runs: [[0, 143]],
+                            first: now - 86400,
+                            last: now
+                        });
+                    }
+                    window.paintLTETruth({
+                        hours: 24,
+                        bucket_count: 144,
+                        window_start: now - 86400,
+                        window_end: now,
+                        sim: 'PRESENT',
+                        mib: { dl_bw: '20MHz', phich: 'normal' },
+                        mib_ts: now - 30,
+                        total_cells: 20,
+                        cells: cells
+                    });
+
+                    var cv = document.getElementById('lteC');
+                    var g = cv.getContext('2d');
+                    var dpr = cv._dpr || 1;
+                    var W = cv._logW || Math.round(cv.width / dpr);
+                    var H = cv._logH || Math.round(cv.height / dpr);
+                    var nb = 144;
+                    var labW = (W < 420) ? 84 : 110;
+                    var plotBottom = H - 26;
+                    var rowH = Math.max(8, Math.min(28, Math.floor((plotBottom - 4) / cells.length)));
+                    var plotX = labW + 4;
+                    var plotW = Math.max(1, W - labW - 10);
+                    var colW = plotW / nb;
+                    var expectedRight = plotX + plotW;
+
+                    // Scan row 0 across physical pixels to find rightmost painted teal pixel
+                    var sampleY = Math.floor((4 + rowH / 2) * dpr);
+                    var rightmostLogX = -1;
+                    for (var lx = Math.floor(plotX); lx < W; lx++) {
+                        var px = g.getImageData(Math.floor((lx + 0.5) * dpr), sampleY, 1, 1).data;
+                        if (px[1] > 100 && px[2] > 100) rightmostLogX = lx + 1;
+                    }
+                    // Verify bucket 0 and rightmost bucket nb - 1 are both painted
+                    var firstPx = g.getImageData(Math.floor((plotX + 0.5 * colW) * dpr), sampleY, 1, 1).data;
+                    var lastPx = g.getImageData(Math.floor((plotX + (nb - 0.5) * colW) * dpr), sampleY, 1, 1).data;
+
+                    var meta20 = document.getElementById('lteTruthMeta').textContent;
+                    var fallback20 = cv.textContent;
+                    var kvDivCount20 = document.getElementById('lteTruthKv').querySelectorAll('div').length;
+                    var kvText20 = document.getElementById('lteTruthKv').textContent;
+
+                    // Server-side truncation: 5 payload carriers, 12 total_cells -> 5/12 CARRIERS
+                    window.paintLTETruth({
+                        hours: 24,
+                        bucket_count: 144,
+                        window_start: now - 86400,
+                        window_end: now,
+                        sim: 'PRESENT',
+                        total_cells: 12,
+                        cells: cells.slice(0, 5)
+                    });
+                    var metaServerTrunc = document.getElementById('lteTruthMeta').textContent;
+
+                    // Edge case: rendered === 0 when plotBottom - 4 < rowH
+                    var origSync = window.syncCanvasSize;
+                    window.syncCanvasSize = function() {};
+                    cv._logH = 30;
+                    cv.height = Math.round(30 * dpr);
+                    window.paintLTETruth({
+                        hours: 24,
+                        bucket_count: 144,
+                        window_start: now - 86400,
+                        window_end: now,
+                        sim: 'PRESENT',
+                        total_cells: 5,
+                        cells: cells.slice(0, 5)
+                    });
+                    var metaZeroRendered = document.getElementById('lteTruthMeta').textContent;
+                    var fallbackZeroRendered = cv.textContent;
+                    window.syncCanvasSize = origSync;
+
+                    return {
+                        W: W,
+                        H: H,
+                        dpr: dpr,
+                        expectedRight: expectedRight,
+                        rightmostLogX: rightmostLogX,
+                        firstPainted: firstPx[1] > 100 && firstPx[2] > 100,
+                        lastPainted: lastPx[1] > 100 && lastPx[2] > 100,
+                        meta20: meta20,
+                        fallback20: fallback20,
+                        kvDivCount20: kvDivCount20,
+                        kvText20: kvText20,
+                        metaServerTrunc: metaServerTrunc,
+                        metaZeroRendered: metaZeroRendered,
+                        fallbackZeroRendered: fallbackZeroRendered
+                    };
+                }"""
+            )
+            self.assertEqual(report["dpr"], 2)
+            self.assertTrue(report["firstPainted"], "Expected first bucket to be painted")
+            self.assertTrue(report["lastPainted"], "Expected rightmost bucket to be painted")
+            self.assertLessEqual(
+                abs(report["expectedRight"] - report["rightmostLogX"]),
+                1,
+                f"Expected zero right void: expectedRight={report['expectedRight']}, rightmostLogX={report['rightmostLogX']}",
+            )
+            self.assertIn("13/20 CARRIERS", report["meta20"])
+            self.assertIn("13/20 CARRIERS", report["fallback20"])
+            self.assertEqual(report["kvDivCount20"], 21)  # 1 SIM/MIB header + 20 carrier rows
+            self.assertIn("PCI 100", report["kvText20"])
+            self.assertIn("PCI 119", report["kvText20"])
+            self.assertIn("5/12 CARRIERS", report["metaServerTrunc"])
+            self.assertIn("0/5 CARRIERS", report["metaZeroRendered"])
+            self.assertIn("0/5 CARRIERS", report["fallbackZeroRendered"])
             self.assertEqual(page_errors, [])
             self.assertEqual(console_errors, [])
         finally:
