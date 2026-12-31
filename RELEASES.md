@@ -1,3 +1,19 @@
+## 2026.12.30.6 (2026-12-30 23:32 MST)
+- #1364 Paint graph focus ring on overlay, expand bounds, and prune stale key 
+- #1362 Cache Spectrum Field cursor target past throttle and bound badge text 
+- #1361 Harden build_tier1.sh with nested symlink checks, atomic manifests, and commit guards 
+- #1360 Split HUD_GRID_OVL offscreen grid overlay above 2.5D RF terrain 
+- #1359 Align scope occupancy gating, Wi-Fi band cutoffs, and header styling 
+- #1357 Centralize interface validation and safe sysfs paths in prima_con_mode 
+- #1356 Apply elapsed-time absence decay and stale-gap reset to HUD scope 
+- #1351 Eliminate timer race in stalled-body HTB bulk cancellation test 
+- #1358 Harden shared runtime JSON and JSONL loaders against invalid UTF-8 and non-finite constant
+- #1353 Verify __pycache__ and lab modules in Wi-Fi motion lab trust checks 
+- #1352 Use integer microsecond binning and validate finite timestamps in wifi_monitor_probe 
+- #1349 Validate wifi_phy_probe CLI storage caps and guard startup cleanup 
+- #1347 Validate quiet baseline entries in build_room_profile 
+- #1344 fix(presence_heat): remove unary plus on node_id to use covering index 
+
 ## 2026.12.30.5 (2026-12-30 16:55 MST)
 - #1335 Merge remote-tracking branch 'origin/main' into stitch/add-bounded-file-reader-runtime-jm0
 - #1329 Merge remote-tracking branch 'origin/main' into stitch/deck-canvas-keyboard-nav-aria-jm0-7
