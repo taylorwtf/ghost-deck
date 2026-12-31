@@ -8,6 +8,7 @@ import json
 import os
 import signal
 import socket
+import sqlite3
 import sys
 import tempfile
 import threading
@@ -1906,6 +1907,240 @@ class TestWifiPhyProbeRuntime(unittest.TestCase):
                 self.assertTrue(res.acquired, "lock leaked after signal.signal() failure")
             finally:
                 probe_lock.release()
+
+    def test_init_lab_db_refuses_direct_and_broken_symlinks(self):
+        rf_db = os.path.join(self.tmpdir, "rf.db")
+        seed = sqlite3.connect(rf_db)
+        try:
+            seed.execute("PRAGMA journal_mode=DELETE")
+            seed.execute("CREATE TABLE sentinel (val TEXT)")
+            seed.execute("INSERT INTO sentinel VALUES ('keep')")
+            seed.commit()
+        finally:
+            seed.close()
+
+        direct_link = os.path.join(self.tmpdir, "wifi_phy_link.db")
+        os.symlink(rf_db, direct_link)
+        with self.assertRaises(OSError) as ctx:
+            wifi_phy_probe.init_lab_db(direct_link)
+        self.assertEqual(ctx.exception.errno, errno.ELOOP)
+
+        verify = sqlite3.connect(rf_db)
+        try:
+            mode = verify.execute("PRAGMA journal_mode").fetchone()[0]
+            self.assertEqual(mode.lower(), "delete")
+            tables = {
+                row[0]
+                for row in verify.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                ).fetchall()
+            }
+            self.assertEqual(tables, {"sentinel"})
+            self.assertEqual(
+                verify.execute("SELECT val FROM sentinel").fetchone()[0], "keep"
+            )
+        finally:
+            verify.close()
+
+        missing_target = os.path.join(self.tmpdir, "never_created.db")
+        broken_link = os.path.join(self.tmpdir, "broken_link.db")
+        os.symlink(missing_target, broken_link)
+        with self.assertRaises(OSError) as ctx:
+            wifi_phy_probe.init_lab_db(broken_link)
+        self.assertEqual(ctx.exception.errno, errno.ELOOP)
+        self.assertFalse(os.path.exists(missing_target))
+
+    def test_init_lab_db_refuses_symlinked_and_non_dir_parent_directories(self):
+        real_dir = os.path.join(self.tmpdir, "real_target_dir")
+        os.mkdir(real_dir)
+        link_dir = os.path.join(self.tmpdir, "link_dir")
+        os.symlink(real_dir, link_dir)
+
+        direct_under_link = os.path.join(link_dir, "wifi_phy.db")
+        with self.assertRaises(OSError) as ctx:
+            wifi_phy_probe.init_lab_db(direct_under_link)
+        self.assertEqual(ctx.exception.errno, errno.ELOOP)
+        self.assertFalse(os.path.exists(os.path.join(real_dir, "wifi_phy.db")))
+
+        nested_under_link = os.path.join(link_dir, "nested", "deep", "wifi_phy.db")
+        with self.assertRaises(OSError) as ctx:
+            wifi_phy_probe.init_lab_db(nested_under_link)
+        self.assertEqual(ctx.exception.errno, errno.ELOOP)
+        self.assertFalse(os.path.exists(os.path.join(real_dir, "nested")))
+
+        file_parent = os.path.join(self.tmpdir, "not_a_dir")
+        with open(file_parent, "w", encoding="utf-8") as fh:
+            fh.write("regular file\n")
+        for bad_path in (
+            os.path.join(file_parent, "wifi_phy.db"),
+            os.path.join(file_parent, "nested", "wifi_phy.db"),
+        ):
+            with self.subTest(bad_path=bad_path):
+                with self.assertRaises(OSError) as ctx:
+                    wifi_phy_probe.init_lab_db(bad_path)
+                self.assertEqual(ctx.exception.errno, errno.ENOTDIR)
+
+    def test_init_lab_db_refuses_symlinked_and_non_regular_sidecars(self):
+        for suffix in ("-wal", "-shm", "-journal"):
+            with self.subTest(sidecar=suffix):
+                sub = os.path.join(self.tmpdir, f"sidecar_{suffix.lstrip('-')}")
+                os.mkdir(sub)
+                victim = os.path.join(sub, "victim.bin")
+                with open(victim, "wb") as fh:
+                    fh.write(b"UNTOUCHED")
+                db_path = os.path.join(sub, "wifi_phy.db")
+                os.symlink(victim, f"{db_path}{suffix}")
+
+                with self.assertRaises(OSError) as ctx:
+                    wifi_phy_probe.init_lab_db(db_path)
+                self.assertEqual(ctx.exception.errno, errno.ELOOP)
+                self.assertFalse(os.path.exists(db_path))
+                with open(victim, "rb") as fh:
+                    self.assertEqual(fh.read(), b"UNTOUCHED")
+
+        dir_sub = os.path.join(self.tmpdir, "sidecar_dir")
+        os.mkdir(dir_sub)
+        dir_db = os.path.join(dir_sub, "wifi_phy.db")
+        os.mkdir(f"{dir_db}-wal")
+        with self.assertRaises(OSError) as ctx:
+            wifi_phy_probe.init_lab_db(dir_db)
+        self.assertEqual(ctx.exception.errno, errno.EISDIR)
+        self.assertFalse(os.path.exists(dir_db))
+
+        if hasattr(os, "mkfifo"):
+            fifo_sub = os.path.join(self.tmpdir, "sidecar_fifo")
+            os.mkdir(fifo_sub)
+            fifo_db = os.path.join(fifo_sub, "wifi_phy.db")
+            os.mkfifo(f"{fifo_db}-wal")
+            with self.assertRaises(OSError) as ctx:
+                wifi_phy_probe.init_lab_db(fifo_db)
+            self.assertEqual(ctx.exception.errno, errno.EINVAL)
+            self.assertFalse(os.path.exists(fifo_db))
+
+    def test_init_lab_db_refuses_non_regular_targets_and_allows_memory(self):
+        dir_target = os.path.join(self.tmpdir, "db_is_dir")
+        os.mkdir(dir_target)
+        with self.assertRaises(OSError) as ctx:
+            wifi_phy_probe.init_lab_db(dir_target)
+        self.assertEqual(ctx.exception.errno, errno.EISDIR)
+
+        if hasattr(os, "mkfifo"):
+            fifo_target = os.path.join(self.tmpdir, "db_is_fifo")
+            os.mkfifo(fifo_target)
+            with self.assertRaises(OSError) as ctx:
+                wifi_phy_probe.init_lab_db(fifo_target)
+            self.assertEqual(ctx.exception.errno, errno.EINVAL)
+
+        conn = wifi_phy_probe.init_lab_db(":memory:")
+        try:
+            tables = {
+                row[0]
+                for row in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                ).fetchall()
+            }
+            self.assertTrue({"probe_cycles", "signal_poll", "bss_phy"}.issubset(tables))
+        finally:
+            conn.close()
+
+    def test_main_degrades_to_standby_on_unsafe_db_and_releases_lock(self):
+        sock_path = os.path.join(self.tmpdir, "standby_db_missing_wlan0")
+        lock_path = os.path.join(self.tmpdir, "standby_db.lock")
+
+        rf_db = os.path.join(self.tmpdir, "prod_rf.db")
+        seed = sqlite3.connect(rf_db)
+        try:
+            seed.execute("PRAGMA journal_mode=DELETE")
+            seed.execute("CREATE TABLE sentinel (val TEXT)")
+            seed.commit()
+        finally:
+            seed.close()
+
+        direct_symlink = os.path.join(self.tmpdir, "cli_symlink.db")
+        os.symlink(rf_db, direct_symlink)
+
+        real_dir = os.path.join(self.tmpdir, "cli_real_dir")
+        os.mkdir(real_dir)
+        link_dir = os.path.join(self.tmpdir, "cli_link_dir")
+        os.symlink(real_dir, link_dir)
+        nested_symlink_parent = os.path.join(link_dir, "nested", "wifi_phy.db")
+
+        wal_victim = os.path.join(self.tmpdir, "cli_wal_victim")
+        with open(wal_victim, "wb") as fh:
+            fh.write(b"KEEP")
+        wal_symlink_db = os.path.join(self.tmpdir, "cli_wal_link.db")
+        os.symlink(wal_victim, f"{wal_symlink_db}-wal")
+
+        dir_db = os.path.join(self.tmpdir, "cli_dir_db")
+        os.mkdir(dir_db)
+
+        file_parent = os.path.join(self.tmpdir, "cli_file_parent")
+        with open(file_parent, "w", encoding="utf-8") as fh:
+            fh.write("x")
+        non_dir_parent_db = os.path.join(file_parent, "wifi_phy.db")
+
+        cases = [
+            ("direct_symlink", direct_symlink, wifi_phy_probe.STANDBY_DB_UNSAFE_SYMLINK),
+            ("symlink_parent", nested_symlink_parent, wifi_phy_probe.STANDBY_DB_UNSAFE_SYMLINK),
+            ("wal_symlink", wal_symlink_db, wifi_phy_probe.STANDBY_DB_UNSAFE_SYMLINK),
+            ("dir_target", dir_db, wifi_phy_probe.STANDBY_DB_INVALID_FILE),
+            ("non_dir_parent", non_dir_parent_db, wifi_phy_probe.STANDBY_DB_INVALID_FILE),
+        ]
+        if hasattr(os, "mkfifo"):
+            fifo_db = os.path.join(self.tmpdir, "cli_fifo_db")
+            os.mkfifo(fifo_db)
+            cases.append(("fifo_target", fifo_db, wifi_phy_probe.STANDBY_DB_INVALID_FILE))
+
+        orig_sigint = signal.getsignal(signal.SIGINT)
+        orig_sigterm = signal.getsignal(signal.SIGTERM)
+
+        for label, bad_db, expected_reason in cases:
+            with self.subTest(case=label):
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    rc = wifi_phy_probe.main(
+                        [
+                            "--sock",
+                            sock_path,
+                            "--db",
+                            bad_db,
+                            "--lockfile",
+                            lock_path,
+                            "--once",
+                        ]
+                    )
+                self.assertEqual(rc, 0)
+                line = out.getvalue().strip()
+                self.assertEqual(
+                    line,
+                    f"[wifi_phy_probe] status=STANDBY reason={expected_reason} db={bad_db}",
+                )
+                self.assertEqual(signal.getsignal(signal.SIGINT), orig_sigint)
+                self.assertEqual(signal.getsignal(signal.SIGTERM), orig_sigterm)
+                probe_lock = wifi_phy_probe.LabInstanceLock(lock_path)
+                res = probe_lock.try_acquire()
+                try:
+                    self.assertTrue(res.acquired, f"lock leaked for case={label}")
+                finally:
+                    probe_lock.release()
+
+        verify = sqlite3.connect(rf_db)
+        try:
+            self.assertEqual(
+                verify.execute("PRAGMA journal_mode").fetchone()[0].lower(),
+                "delete",
+            )
+            tables = {
+                row[0]
+                for row in verify.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                ).fetchall()
+            }
+            self.assertEqual(tables, {"sentinel"})
+        finally:
+            verify.close()
+        with open(wal_victim, "rb") as fh:
+            self.assertEqual(fh.read(), b"KEEP")
 
 
 if __name__ == "__main__":

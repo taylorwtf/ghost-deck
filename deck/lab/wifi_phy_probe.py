@@ -15,12 +15,14 @@ Guardrails:
 """
 
 import argparse
+import errno
 import itertools
 import json
 import os
 import signal
 import socket
 import sqlite3
+import stat
 import sys
 import threading
 import time
@@ -94,6 +96,8 @@ DEFAULT_MAX_DB_BYTES = DEFAULT_SQLITE_MAX_BYTES
 DEFAULT_PRUNE_INTERVAL_S = 3600.0
 DEFAULT_JSONL_MAX_BYTES = DEFAULT_MAX_JSONL_BYTES
 LAB_DB_TABLES = ("probe_cycles", "signal_poll", "bss_phy")
+STANDBY_DB_UNSAFE_SYMLINK = "STANDBY_DB_UNSAFE_SYMLINK"
+STANDBY_DB_INVALID_FILE = "STANDBY_DB_INVALID_FILE"
 
 # Fields whose availability on the stock Lenovo Tab 4 10 Plus (TB-X704V)
 # prima 3.18.140 wpa_supplicant driver requires on-device hardware verification.
@@ -515,12 +519,84 @@ def parse_bss(raw, fallback_bssid=None):
     }
 
 
+def _validate_and_prepare_lab_db_path(db_path):
+    """Validate that a lab SQLite path, its parent, and sidecars are safe regular files.
+
+    Skips filesystem checks only for ``":memory:"``. Raises ``OSError`` with:
+    - ``errno.ELOOP`` when the deepest existing parent, target DB, or an existing
+      ``-wal``/``-shm``/``-journal`` sidecar is a symlink.
+    - ``errno.ENOTDIR`` when the deepest existing parent is not a directory.
+    - ``errno.EISDIR`` when the target DB or an existing sidecar is a directory.
+    - ``errno.EINVAL`` when the target DB or an existing sidecar is a non-regular file.
+    """
+    raw_path = os.fspath(db_path)
+    if raw_path == ":memory:":
+        return raw_path
+
+    abs_db_path = os.path.abspath(raw_path)
+    parent = os.path.dirname(abs_db_path)
+    if parent:
+        cur = parent
+        while True:
+            try:
+                dir_st = os.lstat(cur)
+                break
+            except FileNotFoundError:
+                nxt = os.path.dirname(cur)
+                if nxt == cur:
+                    raise
+                cur = nxt
+        if stat.S_ISLNK(dir_st.st_mode):
+            raise OSError(errno.ELOOP, "Refusing SQLite DB under symlink parent directory", cur)
+        if not stat.S_ISDIR(dir_st.st_mode):
+            raise OSError(errno.ENOTDIR, "SQLite DB parent path is not a directory", cur)
+        os.makedirs(parent, exist_ok=True)
+
+    for candidate in (
+        abs_db_path,
+        f"{abs_db_path}-wal",
+        f"{abs_db_path}-shm",
+        f"{abs_db_path}-journal",
+    ):
+        try:
+            st = os.lstat(candidate)
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(st.st_mode):
+            raise OSError(errno.ELOOP, "Refusing symlink SQLite path", candidate)
+        if stat.S_ISDIR(st.st_mode):
+            raise OSError(errno.EISDIR, "Refusing directory SQLite path", candidate)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, "Refusing non-regular SQLite path", candidate)
+
+    flags = (
+        os.O_RDWR
+        | os.O_CREAT
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
+    try:
+        fd = os.open(abs_db_path, flags, 0o644)
+    except OSError as exc:
+        if exc.errno == errno.ENXIO:
+            raise OSError(errno.EINVAL, "Refusing non-regular SQLite path", abs_db_path) from exc
+        raise
+    try:
+        fd_st = os.fstat(fd)
+        if stat.S_ISDIR(fd_st.st_mode):
+            raise OSError(errno.EISDIR, "Refusing directory SQLite path", abs_db_path)
+        if not stat.S_ISREG(fd_st.st_mode):
+            raise OSError(errno.EINVAL, "Refusing non-regular SQLite path", abs_db_path)
+    finally:
+        os.close(fd)
+
+    return abs_db_path
+
+
 def init_lab_db(db_path=DEFAULT_DB):
     """Initialize the isolated lab SQLite store (never touches rf.db)."""
-    parent = os.path.dirname(os.path.abspath(db_path))
-    if parent:
-        os.makedirs(parent, exist_ok=True)
-    conn = sqlite3.connect(db_path, timeout=10)
+    target_path = _validate_and_prepare_lab_db_path(db_path)
+    conn = sqlite3.connect(target_path, timeout=10)
     conn.execute("PRAGMA auto_vacuum=INCREMENTAL")
     conn.execute("PRAGMA journal_mode=WAL")
     conn.executescript(
@@ -933,7 +1009,20 @@ def main(argv=None):
             else None
         )
 
-        conn = init_lab_db(args.db)
+        try:
+            conn = init_lab_db(args.db)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                db_reason = STANDBY_DB_UNSAFE_SYMLINK
+            elif exc.errno in (errno.EINVAL, errno.EISDIR, errno.ENOTDIR):
+                db_reason = STANDBY_DB_INVALID_FILE
+            else:
+                raise
+            print(
+                f"[wifi_phy_probe] status=STANDBY reason={db_reason} db={args.db}",
+                flush=True,
+            )
+            return 0
         start = time.monotonic()
         last_prune = 0.0
         event_log_dropped = 0
