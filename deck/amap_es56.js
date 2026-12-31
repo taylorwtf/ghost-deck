@@ -1375,7 +1375,7 @@ class MapCore {
     if (lightsChanged) {
       this.paintLamps();
       this.paintRoomsDynamic();
-      this.paintTray();
+      if (!this.EDIT) this.paintTray();
       this.paintChips();
       this.syncSheet();
     } else if (chipsChanged) {

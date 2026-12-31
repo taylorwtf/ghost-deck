@@ -2666,6 +2666,338 @@ function getTraySummary() {
         )
         self.assertEqual(proc.returncode, 0, f"WS paintEntity integration test failed:\n{proc.stdout}\n{proc.stderr}")
 
+    def test_set_states_preserves_edit_tray_and_focus(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not available")
+
+        js_test = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+const src = fs.readFileSync(process.argv[1], "utf8");
+const end = src.indexOf("class HassBridge {");
+assert(end > 0, "Could not locate HassBridge class");
+const bundleCode = src.slice(0, end) + "\nmodule.exports = { MapCore };";
+
+const bodyNode = { tagName: "BODY", children: [], parentNode: null };
+const doc = {
+  body: bodyNode,
+  documentElement: { tagName: "HTML" },
+  activeElement: bodyNode,
+  hidden: false,
+  addEventListener: () => {},
+  querySelector: () => null,
+};
+
+function makeClassList() {
+  const set = new Set();
+  return {
+    add: (c) => set.add(c),
+    remove: (c) => set.delete(c),
+    contains: (c) => set.has(c),
+    toggle: (c, force) => {
+      if (force === undefined) {
+        if (set.has(c)) { set.delete(c); return false; }
+        set.add(c); return true;
+      }
+      if (force) set.add(c); else set.delete(c);
+      return !!force;
+    },
+  };
+}
+
+function makeNode(tag) {
+  const node = {
+    tagName: String(tag || "div").toUpperCase(),
+    className: "",
+    classList: makeClassList(),
+    textContent: "",
+    title: "",
+    value: "",
+    style: {},
+    dataset: {},
+    attributes: {},
+    setAttribute(name, value) {
+      this.attributes[name] = String(value);
+    },
+    getAttribute(name) {
+      return Object.prototype.hasOwnProperty.call(this.attributes, name) ? this.attributes[name] : null;
+    },
+    focus() {
+      doc.activeElement = this;
+    },
+    contains(target) {
+      let cur = target;
+      while (cur) {
+        if (cur === this) return true;
+        cur = cur.parentNode || null;
+      }
+      return false;
+    },
+    children: [],
+    parentNode: null,
+    get firstChild() {
+      return this.children.length ? this.children[0] : null;
+    },
+    get nextSibling() {
+      if (!this.parentNode) return null;
+      const idx = this.parentNode.children.indexOf(this);
+      return idx >= 0 && idx + 1 < this.parentNode.children.length ? this.parentNode.children[idx + 1] : null;
+    },
+    appendChild(child) {
+      if (child.parentNode) child.parentNode.removeChild(child);
+      child.parentNode = this;
+      this.children.push(child);
+      return child;
+    },
+    insertBefore(child, ref) {
+      if (child.parentNode) child.parentNode.removeChild(child);
+      child.parentNode = this;
+      if (!ref) {
+        this.children.push(child);
+        return child;
+      }
+      const idx = this.children.indexOf(ref);
+      if (idx < 0) this.children.push(child);
+      else this.children.splice(idx, 0, child);
+      return child;
+    },
+    removeChild(child) {
+      const idx = this.children.indexOf(child);
+      if (idx >= 0) {
+        this.children.splice(idx, 1);
+        child.parentNode = null;
+      }
+      return child;
+    },
+  };
+  Object.defineProperty(node, "innerHTML", {
+    get() { return ""; },
+    set(v) {
+      if (v === "") {
+        if (this.contains(doc.activeElement)) doc.activeElement = doc.body;
+        for (let i = 0; i < this.children.length; i++) this.children[i].parentNode = null;
+        this.children = [];
+      }
+    },
+  });
+  return node;
+}
+
+doc.createElement = (tag) => makeNode(tag);
+
+const sandbox = {
+  document: doc,
+  Set,
+  Map,
+  Object,
+  Array,
+  Math,
+  Number,
+  String,
+  Boolean,
+  JSON,
+  RegExp,
+  Date,
+  isFinite,
+  module: { exports: null },
+};
+
+vm.runInNewContext(bundleCode, sandbox);
+const { MapCore } = sandbox.module.exports;
+
+const core = Object.create(MapCore.prototype);
+const trayEl = makeNode("div");
+const trayTitleEl = makeNode("div");
+const bEdit = makeNode("button");
+const bDone = makeNode("button");
+const bUndo = makeNode("button");
+const hintEl = makeNode("div");
+const els = {
+  "#tray": trayEl,
+  "#trayTitle": trayTitleEl,
+  "#bEdit": bEdit,
+  "#bDone": bDone,
+  "#bUndo": bUndo,
+  "#hint": hintEl,
+};
+core.el = (sel) => els[sel] || null;
+core.wrap = makeNode("div");
+core.gGuides = makeNode("g");
+core.undoStack = [];
+core.L = {
+  rooms: [{ id: "living_room", name: "Living", p: [[0, 0], [400, 0], [400, 300], [0, 300]] }],
+  lights: [{ e: "light.living_lr1", x: 100, y: 100 }],
+  hidden: [],
+};
+core.states = {};
+core.statesLoaded = false;
+core._prevSigs = null;
+core._animsPending = false;
+core.anims = new Map();
+core.EDIT = false;
+core._trayEls = null;
+core.setDay = () => {};
+core.paintStatic = () => {};
+core.closeSheet = () => {};
+core.toast = () => {};
+core._isFocusableControl = () => true;
+core._focusEl = (el) => { if (el && el.focus) el.focus(); };
+
+let paintLampsCalls = 0;
+let paintRoomsDynamicCalls = 0;
+let paintChipsCalls = 0;
+let syncSheetCalls = 0;
+let paintTrayCalls = 0;
+let buildTrayEditCalls = 0;
+
+core.paintLamps = () => { paintLampsCalls += 1; };
+core.paintRoomsDynamic = () => { paintRoomsDynamicCalls += 1; };
+core.paintChips = () => { paintChipsCalls += 1; };
+core.syncSheet = () => { syncSheetCalls += 1; };
+
+const origPaintTray = MapCore.prototype.paintTray;
+core.paintTray = function() {
+  paintTrayCalls += 1;
+  return origPaintTray.call(this);
+};
+core.buildTrayEdit = function() {
+  buildTrayEditCalls += 1;
+  trayEl.innerHTML = "";
+  const input = makeNode("input");
+  input.className = "room-name-input";
+  input.value = core.L.rooms[0].name;
+  trayEl.appendChild(input);
+};
+
+function getTraySummary() {
+  const headers = [];
+  const items = {};
+  for (let i = 0; i < trayEl.children.length; i++) {
+    const ch = trayEl.children[i];
+    if (ch.tagName === "H2") {
+      headers.push(ch.textContent);
+    } else if (ch.className === "item") {
+      const sub = ch.children.find((c) => c.className === "sub");
+      const nm = ch.children.find((c) => c.className === "nm");
+      items[ch.dataset.light] = {
+        node: ch,
+        name: nm ? nm.textContent : "",
+        sub: sub ? sub.textContent : "",
+      };
+    }
+  }
+  return { headers, items };
+}
+
+// 1. Initial live setStates populates #tray
+core.setStates({
+  "light.living_lr1": {
+    entity_id: "light.living_lr1",
+    state: "off",
+    attributes: { friendly_name: "Living Lamp", supported_color_modes: ["brightness"] },
+  },
+});
+assert.strictEqual(paintTrayCalls, 1, "Initial live setStates must call paintTray");
+let tray = getTraySummary();
+assert.deepStrictEqual(tray.headers, ["Living \u00b7 0/1"]);
+assert.strictEqual(tray.items["light.living_lr1"].sub, "off");
+
+// 2. Enter edit mode, type an unsaved room name, and focus the input
+core.setEdit(true);
+assert.strictEqual(core.EDIT, true);
+assert.strictEqual(buildTrayEditCalls, 1, "setEdit(true) should build the edit tray");
+const roomInput = trayEl.children[0];
+assert.ok(roomInput && roomInput.tagName === "INPUT", "Edit tray should contain room input");
+roomInput.value = "Unsaved Lounge Name";
+roomInput.focus();
+assert.strictEqual(doc.activeElement, roomInput);
+
+// 3. setStates in edit mode with changed light.*, switch.*, and newly discovered entities
+paintLampsCalls = 0;
+paintRoomsDynamicCalls = 0;
+paintChipsCalls = 0;
+syncSheetCalls = 0;
+paintTrayCalls = 0;
+buildTrayEditCalls = 0;
+
+core.setStates({
+  "light.living_lr1": {
+    entity_id: "light.living_lr1",
+    state: "on",
+    attributes: { friendly_name: "Living Lamp", brightness: 255, supported_color_modes: ["brightness"] },
+  },
+  "light.new_edit_lamp": {
+    entity_id: "light.new_edit_lamp",
+    state: "on",
+    attributes: { friendly_name: "New Edit Lamp", brightness: 128, supported_color_modes: ["brightness"], suggested_area: "living_room" },
+  },
+  "switch.edit_fan": {
+    entity_id: "switch.edit_fan",
+    state: "on",
+    attributes: { friendly_name: "Edit Fan", area_id: "living_room" },
+  },
+});
+
+assert.strictEqual(paintTrayCalls, 0, "setStates in EDIT mode must not call paintTray");
+assert.strictEqual(buildTrayEditCalls, 0, "setStates in EDIT mode must not rebuild edit tray");
+assert.strictEqual(trayEl.children.length, 1, "Edit tray children must remain intact");
+assert.strictEqual(trayEl.children[0], roomInput, "Room input node must not be replaced");
+assert.strictEqual(roomInput.value, "Unsaved Lounge Name", "Unsaved input value must survive setStates");
+assert.strictEqual(doc.activeElement, roomInput, "Input focus must survive setStates");
+
+assert.strictEqual(paintLampsCalls, 1, "paintLamps must still run during EDIT mode setStates");
+assert.strictEqual(paintRoomsDynamicCalls, 1, "paintRoomsDynamic must still run during EDIT mode setStates");
+assert.strictEqual(paintChipsCalls, 1, "paintChips must still run during EDIT mode setStates");
+assert.strictEqual(syncSheetCalls, 1, "syncSheet must still run during EDIT mode setStates");
+assert.ok(core.L.lights.some((l) => l.e === "light.new_edit_lamp"), "Newly discovered light must merge into L.lights");
+assert.ok(core.L.lights.some((l) => l.e === "switch.edit_fan"), "Newly discovered switch must merge into L.lights");
+
+// 4. Exiting edit mode via setEdit(false) repaints live tray with all updated states and merged entities
+paintTrayCalls = 0;
+core.setEdit(false);
+assert.strictEqual(core.EDIT, false);
+assert.strictEqual(paintTrayCalls, 1, "setEdit(false) must repaint the live tray via paint()");
+tray = getTraySummary();
+assert.deepStrictEqual(tray.headers, ["Living \u00b7 3/3"]);
+assert.strictEqual(tray.items["light.living_lr1"].sub, "100%");
+assert.strictEqual(tray.items["light.new_edit_lamp"].sub, "50%");
+assert.ok(tray.items["switch.edit_fan"], "Merged switch must appear in live tray after setEdit(false)");
+
+// 5. Live-mode setStates still calls paintTray and updates live tray
+paintTrayCalls = 0;
+core.setStates({
+  "light.living_lr1": {
+    entity_id: "light.living_lr1",
+    state: "off",
+    attributes: { friendly_name: "Living Lamp", supported_color_modes: ["brightness"] },
+  },
+  "light.new_edit_lamp": {
+    entity_id: "light.new_edit_lamp",
+    state: "on",
+    attributes: { friendly_name: "New Edit Lamp", brightness: 128, supported_color_modes: ["brightness"], suggested_area: "living_room" },
+  },
+  "switch.edit_fan": {
+    entity_id: "switch.edit_fan",
+    state: "off",
+    attributes: { friendly_name: "Edit Fan", area_id: "living_room" },
+  },
+});
+assert.strictEqual(paintTrayCalls, 1, "Live-mode setStates must still call paintTray");
+tray = getTraySummary();
+assert.deepStrictEqual(tray.headers, ["Living \u00b7 1/3"]);
+assert.strictEqual(tray.items["light.living_lr1"].sub, "off");
+"""
+        proc = subprocess.run(
+            [node, "-e", js_test, os.path.join(DECK_DIR, "amap_es56.js")],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(proc.returncode, 0, f"setStates edit-mode tray test failed:\n{proc.stdout}\n{proc.stderr}")
+
     def test_cold_boot_lamp_seeding_and_reduced_motion_guards(self):
         try:
             from playwright.sync_api import sync_playwright
