@@ -7647,7 +7647,7 @@ $("repCopy").onclick=function(){var t=document.createRange();t.selectNodeContent
 /* Always land on HUD from splash; scenes only switch on explicit operator action */
 // ================= NG12-NG15: OPERATOR RIG, GROK STUDIO & TACTILE AUDIO =================
 (function(){
- var OP_STATE={active:null,items:[],grok_ready:false,generating:false,img:null,imgReady:false,imgError:false,imgSrc:"",imgSeq:0,alertPulse:0,lastBlink:0,blinkT:0,frame:0,lastTs:0,animT:0,domAcc:0};
+ var OP_STATE={active:null,items:[],grok_ready:false,generating:false,img:null,imgReady:false,imgError:false,imgSrc:"",imgSeq:0,opReqSeq:0,alertPulse:0,lastBlink:0,blinkT:0,frame:0,lastTs:0,animT:0,domAcc:0};
  var OP_RAF=0;
  function scheduleOpRig(){
   if(VIEW!=="hud"||document.hidden||OP_RAF)return;
@@ -7746,12 +7746,16 @@ $("repCopy").onclick=function(){var t=document.createRange();t.selectNodeContent
  }
 
  function selectOperator(it){
+  var reqSeq=(OP_STATE.opReqSeq||0)+1;
+  OP_STATE.opReqSeq=reqSeq;
   fetch("/api/operator/select",{method:"POST",headers:{"Content-Type":"application/json"},
    body:JSON.stringify({name:it.name,portrait:it.portrait,video:it.video||"",source:it.source||"local"})})
   .then(function(r){
+   if(OP_STATE.opReqSeq!==reqSeq)return null;
    return r.json().then(function(d){return {ok:r.ok,status:r.status,data:d};},function(){return {ok:r.ok,status:r.status,data:null};});
   })
   .then(function(res){
+   if(OP_STATE.opReqSeq!==reqSeq||!res)return;
    var d=res.data;
    if(res.ok&&d&&d.ok&&d.active){
     applyOperator(d.active);
@@ -7764,6 +7768,7 @@ $("repCopy").onclick=function(){var t=document.createRange();t.selectNodeContent
    }
   })
   .catch(function(){
+   if(OP_STATE.opReqSeq!==reqSeq)return;
    toast("operator switch failed (network error)");
    sfx("alert");
   });
@@ -7774,7 +7779,10 @@ $("repCopy").onclick=function(){var t=document.createRange();t.selectNodeContent
  }
 
  function loadOperators(preserveStatus){
+  var reqSeq=(OP_STATE.opReqSeq||0)+1;
+  OP_STATE.opReqSeq=reqSeq;
   fetch("/api/operator/list").then(function(r){
+   if(OP_STATE.opReqSeq!==reqSeq)return null;
    if(!r||!r.ok){
     var err=new Error("HTTP "+(r?r.status:"ERR"));
     err.status=r?r.status:0;
@@ -7782,6 +7790,7 @@ $("repCopy").onclick=function(){var t=document.createRange();t.selectNodeContent
    }
    return r.json();
   }).then(function(d){
+   if(OP_STATE.opReqSeq!==reqSeq)return;
    if(!d||!Array.isArray(d.items)){markPortraitUnavailableIfIdle();return;}
    OP_STATE.items=d.items;
    OP_STATE.grok_ready=!!d.grok_ready;
@@ -7789,12 +7798,13 @@ $("repCopy").onclick=function(){var t=document.createRange();t.selectNodeContent
    else markPortraitUnavailableIfIdle();
    renderRoster();
    var gs=$("opGenStat");
-   if(gs&&!preserveStatus)gs.textContent=OP_STATE.grok_ready?"GROK KEY ARMED · AUTO-KEYS TO #000000":"ENTER XAI_API_KEY TO ARM GROK";
+   if(gs&&!preserveStatus&&!OP_STATE.generating)gs.textContent=OP_STATE.grok_ready?"GROK KEY ARMED · AUTO-KEYS TO #000000":"ENTER XAI_API_KEY TO ARM GROK";
   }).catch(function(err){
+   if(OP_STATE.opReqSeq!==reqSeq)return;
    markPortraitUnavailableIfIdle();
    var gs=$("opGenStat");
    var msg=(err&&err.status)?"OPERATOR ROSTER UNAVAILABLE (HTTP "+err.status+")":"OPERATOR ROSTER UNAVAILABLE";
-   if(gs&&!preserveStatus)gs.textContent=msg;
+   if(gs&&!preserveStatus&&!OP_STATE.generating)gs.textContent=msg;
    if(typeof toast==="function")toast(msg);
   });
  }
@@ -7810,7 +7820,7 @@ $("repCopy").onclick=function(){var t=document.createRange();t.selectNodeContent
  var fb=$("findBtn");if(fb)fb.addEventListener("click",function(){sfx("detent");});
 
  // Operator Studio Drawer (ng14)
- function openOpDrawer(){sfx("detent");clearFieldError($("opPrompt"),$("opPromptErr"));var d=$("opDrawer");if(typeof openModalOverlay==="function")openModalOverlay("opDrawer",$("opDrwX"));else if(d)d.style.display="block";loadOperators();}
+ function openOpDrawer(){sfx("detent");clearFieldError($("opPrompt"),$("opPromptErr"));var d=$("opDrawer");if(typeof openModalOverlay==="function")openModalOverlay("opDrawer",$("opDrwX"));else if(d)d.style.display="block";loadOperators(OP_STATE.generating);}
  function closeOpDrawer(){var d=$("opDrawer"),wasOpen=!!(d&&d.style&&d.style.display!=="none"&&d.style.display!=="");clearFieldError($("opPrompt"),$("opPromptErr"));if(typeof closeModalOverlay==="function")closeModalOverlay("opDrawer");else if(d)d.style.display="none";if(wasOpen)sfx("detent");}
  if(typeof window!=="undefined"){window.openOpDrawer=openOpDrawer;window.closeOpDrawer=closeOpDrawer;}
  var ob=$("opBtn");if(ob)ob.onclick=openOpDrawer;
@@ -7855,6 +7865,7 @@ $("repCopy").onclick=function(){var t=document.createRange();t.selectNodeContent
    if(res.ok&&d&&d.ok&&d.active){
     clearFieldError(pr,errEl);
     if(st)st.textContent="SYNTH LOCKED · "+d.active.name;
+    OP_STATE.opReqSeq=(OP_STATE.opReqSeq||0)+1;
     applyOperator(d.active);loadOperators(true);sfx("lock");toast("operator "+d.active.name+" live");
    }else{
     var msg=(d&&d.err)?String(d.err):("Generation failed"+(res.status?" (HTTP "+res.status+")":""));

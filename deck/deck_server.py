@@ -7464,6 +7464,16 @@ class H(BaseHTTPRequestHandler):
                     cur['video'] = _validate_op_asset(p['video'], 'video', adir)
                 else:
                     cur['video'] = _validate_op_asset(cur.get('video', ''), 'video', adir)
+                if 'id' in p:
+                    if not isinstance(p['id'], str) or not p['id'].strip():
+                        raise ValueError('invalid id')
+                    cur['id'] = p['id'].strip()
+                elif cur['portrait'] != prev_portrait:
+                    portrait_fn = os.path.basename(cur['portrait'])
+                    if portrait_fn in ('operator_hud.webp', 'operator_hud.png'):
+                        cur['id'] = 'default'
+                    else:
+                        cur['id'] = os.path.splitext(portrait_fn)[0]
                 if 'name' in p:
                     if not isinstance(p['name'], str) or not p['name'].strip():
                         raise ValueError('invalid name')
