@@ -122,6 +122,60 @@ verify_trusted_script() {
   return 0
 }
 
+verify_trusted_pycache() {
+  _cache_base="$1"
+  _cache_uid="${2:-0}"
+  TRUST_ERR=""
+
+  if [ -z "$_cache_base" ]; then
+    TRUST_ERR="empty directory path"
+    return 1
+  fi
+  while [ "$_cache_base" != "/" ]; do
+    case "$_cache_base" in
+      */) _cache_base="${_cache_base%/}" ;;
+      *) break ;;
+    esac
+  done
+  if [ "$_cache_base" = "/" ]; then
+    _cache_prefix=""
+  else
+    _cache_prefix="$_cache_base"
+  fi
+
+  _cache_dir="$_cache_prefix/__pycache__"
+  if [ -e "$_cache_dir" ] || [ -L "$_cache_dir" ]; then
+    if ! verify_trusted_dir "$_cache_dir" "$_cache_uid"; then
+      TRUST_ERR="pycache $TRUST_ERR"
+      return 1
+    fi
+    for _cache_entry in "$_cache_dir"/* "$_cache_dir"/.*; do
+      case "$_cache_entry" in
+        "$_cache_dir/."|"$_cache_dir/..") continue ;;
+      esac
+      if [ ! -e "$_cache_entry" ] && [ ! -L "$_cache_entry" ]; then
+        continue
+      fi
+      if ! verify_trusted_script "$_cache_entry" "$_cache_uid"; then
+        TRUST_ERR="pycache $TRUST_ERR"
+        return 1
+      fi
+    done
+  fi
+
+  for _pyc_file in "$_cache_prefix"/*.pyc "$_cache_prefix"/.*.pyc; do
+    if [ ! -e "$_pyc_file" ] && [ ! -L "$_pyc_file" ]; then
+      continue
+    fi
+    if ! verify_trusted_script "$_pyc_file" "$_cache_uid"; then
+      TRUST_ERR="bytecode $TRUST_ERR"
+      return 1
+    fi
+  done
+
+  return 0
+}
+
 # Validate optional deck/lab/wifi_motion_lab.py target behind full trust checks.
 check_wifi_motion_lab_target() {
   _lab_script="$1"
@@ -169,6 +223,12 @@ check_wifi_motion_lab_target() {
     fi
   done
 
+  for _cache_target in "$_lab_dir" "$_deck_dir"; do
+    if ! verify_trusted_pycache "$_cache_target" "$_target_uid"; then
+      return 1
+    fi
+  done
+
   return 0
 }
 
@@ -192,7 +252,7 @@ launch_wifi_motion_lab() {
   if [ "${DECK_WIFI_MOTION_LAB_LOG_SAMPLES:-0}" != "1" ]; then
     set -- --transitions-only "$@"
   fi
-  exec /usr/bin/python3 -I -u "$_lab_script" "$@"
+  exec /usr/bin/python3 -I -B -u "$_lab_script" "$@"
 }
 
 if [ "${DECK_LAB_CTL_LIB_ONLY:-0}" != "1" ]; then
