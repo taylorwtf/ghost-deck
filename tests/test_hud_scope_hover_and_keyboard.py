@@ -450,22 +450,29 @@ class TestHudScopeHoverAndKeyboardBrowser(unittest.TestCase):
                         return {
                             hover: window.HUD_HOVER,
                             hi: hi,
+                            live: document.getElementById("canvasLive").textContent,
                             peaksBySig: window.HUD_PEAKS.map(function(p) { return p.c.skey; })
                         };
                     }"""
                 )
 
-            # ArrowRight steps in x-order and wraps around
-            for expected_key in (
-                expected_x_order[0],
-                expected_x_order[1],
-                expected_x_order[2],
-                expected_x_order[0],
-            ):
+            # ArrowRight steps in x-order and wraps around, announcing each peak in #canvasLive
+            expected_right_steps = [
+                (expected_x_order[0], "LOW_24G", "2412 MHz", "-68 dBm", "unwatched", "(1 of 3)"),
+                (expected_x_order[1], "MID_24G", "2462 MHz", "-52 dBm", "watched", "(2 of 3)"),
+                (expected_x_order[2], "HIGH_5G", "5745 MHz", "-35 dBm", "unwatched", "(3 of 3)"),
+                (expected_x_order[0], "LOW_24G", "2412 MHz", "-68 dBm", "unwatched", "(1 of 3)"),
+            ]
+            for expected_key, exp_lbl, exp_mhz, exp_dbm, exp_watch, exp_idx in expected_right_steps:
                 page.keyboard.press("ArrowRight")
                 st = read_hover_and_hi()
                 self.assertEqual(st["hover"], expected_key)
                 self.assertEqual(st["hi"], [expected_key])
+                self.assertIn(exp_lbl, st["live"])
+                self.assertIn(exp_mhz, st["live"])
+                self.assertIn(exp_dbm, st["live"])
+                self.assertIn(exp_watch, st["live"])
+                self.assertIn(exp_idx, st["live"])
                 # HUD_PEAKS descending sig order must never be mutated
                 self.assertEqual(st["peaksBySig"], setup["peaksBySig"])
 
@@ -474,11 +481,21 @@ class TestHudScopeHoverAndKeyboardBrowser(unittest.TestCase):
             st = read_hover_and_hi()
             self.assertEqual(st["hover"], expected_x_order[2])
             self.assertEqual(st["hi"], [expected_x_order[2]])
+            self.assertIn("HIGH_5G", st["live"])
+            self.assertIn("5745 MHz", st["live"])
+            self.assertIn("-35 dBm", st["live"])
+            self.assertIn("unwatched", st["live"])
+            self.assertIn("(3 of 3)", st["live"])
 
             page.keyboard.press("ArrowLeft")
             st = read_hover_and_hi()
             self.assertEqual(st["hover"], expected_x_order[1])
             self.assertEqual(st["hi"], [expected_x_order[1]])
+            self.assertIn("MID_24G", st["live"])
+            self.assertIn("2462 MHz", st["live"])
+            self.assertIn("-52 dBm", st["live"])
+            self.assertIn("watched", st["live"])
+            self.assertIn("(2 of 3)", st["live"])
 
             # Enter opens Contact Drawer for active HUD_HOVER and moves focus to #drawer
             page.keyboard.press("Enter")
@@ -556,13 +573,15 @@ class TestHudScopeHoverAndKeyboardBrowser(unittest.TestCase):
                     return {
                         hover: window.HUD_HOVER,
                         hiCount: document.querySelectorAll("#cb .row.hi").length,
-                        docEscCount: window._testDocEscCount
+                        docEscCount: window._testDocEscCount,
+                        live: document.getElementById("canvasLive").textContent
                     };
                 }"""
             )
             self.assertIsNone(no_ovl_esc["hover"])
             self.assertEqual(no_ovl_esc["hiCount"], 0)
             self.assertEqual(no_ovl_esc["docEscCount"], 0)
+            self.assertEqual(no_ovl_esc["live"], "HUD Scope selection cleared.")
 
             # Edge case: removed HUD_HOVER target during live refresh falls back to first (Right) or last (Left)
             page.evaluate(
@@ -572,19 +591,47 @@ class TestHudScopeHoverAndKeyboardBrowser(unittest.TestCase):
                 }"""
             )
             page.keyboard.press("ArrowRight")
-            self.assertEqual(read_hover_and_hi()["hover"], expected_x_order[0])
+            st_fb_r = read_hover_and_hi()
+            self.assertEqual(st_fb_r["hover"], expected_x_order[0])
+            self.assertIn("LOW_24G", st_fb_r["live"])
+            self.assertIn("(1 of 3)", st_fb_r["live"])
 
             page.evaluate('() => { window.HUD_HOVER = "w:gone:from:peaks"; }')
             page.keyboard.press("ArrowLeft")
-            self.assertEqual(read_hover_and_hi()["hover"], expected_x_order[2])
+            st_fb_l = read_hover_and_hi()
+            self.assertEqual(st_fb_l["hover"], expected_x_order[2])
+            self.assertIn("HIGH_5G", st_fb_l["live"])
+            self.assertIn("(3 of 3)", st_fb_l["live"])
 
-            # Blur clears HUD_HOVER and #cb .row.hi
+            # Blur clears HUD_HOVER and #cb .row.hi without spamming #canvasLive
+            live_before_blur = st_fb_l["live"]
             page.evaluate('() => { document.getElementById("hudScopeC").blur(); }')
             after_blur = read_hover_and_hi()
             self.assertIsNone(after_blur["hover"])
             self.assertEqual(after_blur["hi"], [])
+            self.assertEqual(after_blur["live"], live_before_blur)
 
-            # Edge case: empty HUD_PEAKS does not throw and clears stale HUD_HOVER
+            # Edge case: non-finite frequency or RSSI omits those tokens (ZERO-MOCK)
+            page.evaluate(
+                """() => {
+                    window.HUD_PEAKS = [
+                        { c: { skey: "w:nf:01", id: "NO_METRICS", mhz: NaN }, x: 100, sig: NaN, watched: false }
+                    ];
+                    window.HUD_HOVER = null;
+                    document.getElementById("hudScopeC").focus();
+                }"""
+            )
+            page.keyboard.press("ArrowRight")
+            st_nf = read_hover_and_hi()
+            self.assertEqual(st_nf["hover"], "w:nf:01")
+            self.assertIn("NO_METRICS", st_nf["live"])
+            self.assertIn("unwatched", st_nf["live"])
+            self.assertIn("(1 of 1)", st_nf["live"])
+            self.assertNotIn("MHz", st_nf["live"])
+            self.assertNotIn("dBm", st_nf["live"])
+            self.assertNotIn("NaN", st_nf["live"])
+
+            # Edge case: empty HUD_PEAKS does not throw, clears stale HUD_HOVER, and announces empty state
             page.evaluate(
                 """() => {
                     window.HUD_CONS = [];
@@ -594,9 +641,31 @@ class TestHudScopeHoverAndKeyboardBrowser(unittest.TestCase):
                 }"""
             )
             page.keyboard.press("ArrowRight")
+            self.assertIsNone(page.evaluate("() => window.HUD_HOVER"))
+            self.assertEqual(
+                page.evaluate('() => document.getElementById("canvasLive").textContent'),
+                "No peaks in HUD Scope.",
+            )
+            page.evaluate('() => { document.getElementById("canvasLive").textContent = ""; }')
             page.keyboard.press("ArrowLeft")
+            self.assertEqual(
+                page.evaluate('() => document.getElementById("canvasLive").textContent'),
+                "No peaks in HUD Scope.",
+            )
+
+            # Edge case: stale Enter prunes inactive HUD_HOVER and announces stale peak notice
+            page.evaluate(
+                """() => {
+                    window.HUD_HOVER = "w:stale";
+                    document.getElementById("hudScopeC").focus();
+                }"""
+            )
             page.keyboard.press("Enter")
             self.assertIsNone(page.evaluate("() => window.HUD_HOVER"))
+            self.assertEqual(
+                page.evaluate('() => document.getElementById("canvasLive").textContent'),
+                "HUD Scope peak no longer active.",
+            )
             self.assertEqual(errors, [], f"Unexpected browser errors: {errors}")
         finally:
             ctx.close()
@@ -971,13 +1040,15 @@ class TestHudScopeHoverAndKeyboardBrowser(unittest.TestCase):
                     return {
                         hover: window.HUD_HOVER,
                         openCalls: window._testOpenDrawerCalls,
-                        drawerDisplay: window.getComputedStyle(document.getElementById("drawer")).display
+                        drawerDisplay: window.getComputedStyle(document.getElementById("drawer")).display,
+                        live: document.getElementById("canvasLive").textContent
                     };
                 }"""
             )
             self.assertIsNone(after_enter["hover"])
             self.assertEqual(after_enter["openCalls"], [])
             self.assertEqual(after_enter["drawerDisplay"], "none")
+            self.assertEqual(after_enter["live"], "HUD Scope peak no longer active.")
             self.assertEqual(contact_requests, [])
             self.assertEqual(errors, [], f"Unexpected browser errors: {errors}")
         finally:
