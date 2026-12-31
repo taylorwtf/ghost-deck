@@ -1700,7 +1700,7 @@ SELECT
     CAST(strftime('%H', ts, 'unixepoch', 'localtime') AS INTEGER) AS hr,
     COUNT(*) AS cnt
 FROM rssi_hist
-WHERE ts >= ? AND ts <= ? AND +node_id = ?
+WHERE ts >= ? AND ts <= ? AND node_id = ?
 GROUP BY day_str, hr
 """
 
