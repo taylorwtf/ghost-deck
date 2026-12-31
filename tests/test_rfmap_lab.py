@@ -6598,6 +6598,116 @@ class TestCalibrationLockSerialization(unittest.TestCase):
         ):
             self.assertIn(expected_field, res_combined["reason"])
 
+    def test_gate_2_fails_closed_on_corrupt_symlink_non_object_and_empty_artifacts(
+        self,
+    ) -> None:
+        fp, cal, bssids = _build_synthetic_8room_fixture(with_ap_anchors=True)
+        now = 1_750_000_000.0
+        scorer = RoomOccupancyScorer(floorplan=fp, calibration=cal)
+        live_quiet = scorer.score(
+            {b: {"rssi_dbm": -58.0, "variance_dbm2": 0.04} for b in bssids},
+            sample_ts=now - 1.0,
+            now=now,
+        )
+
+        # 1. Truly missing room_calibration.json -> PENDING
+        missing_cal_dir = self.tmpdir / "g2_missing_cal"
+        missing_cal_dir.mkdir()
+        res_missing_cal = rfmap_gates.evaluate_gate_2(missing_cal_dir, now=now)
+        self.assertEqual(res_missing_cal["status"], "PENDING", res_missing_cal)
+        self.assertEqual(res_missing_cal["calibrated_rooms"], 0)
+        self.assertIn("no calibration profile found", res_missing_cal["reason"])
+
+        # 2. Valid calibration + truly missing occupancy_state.json -> PENDING
+        missing_state_dir = self.tmpdir / "g2_missing_state"
+        missing_state_dir.mkdir()
+        write_json_atomic(missing_state_dir / "room_calibration.json", cal)
+        res_missing_state = rfmap_gates.evaluate_gate_2(missing_state_dir, now=now)
+        self.assertEqual(res_missing_state["status"], "PENDING", res_missing_state)
+        self.assertEqual(res_missing_state["calibrated_rooms"], 8)
+        self.assertIn("no live state", res_missing_state["reason"])
+
+        # 3. Corrupt JSON, symlink, non-object JSON, and empty {} in room_calibration.json -> FAIL
+        cal_target = self.tmpdir / "g2_real_cal_target.json"
+        write_json_atomic(cal_target, cal)
+
+        for case_name, setup_fn, expected_substr in (
+            (
+                "cal_corrupt_json",
+                lambda p: p.write_text("{not valid json", encoding="utf-8"),
+                "invalid JSON",
+            ),
+            (
+                "cal_symlink",
+                lambda p: p.symlink_to(cal_target),
+                "symlink",
+            ),
+            (
+                "cal_non_object",
+                lambda p: p.write_text("[1, 2, 3]", encoding="utf-8"),
+                "expected JSON object",
+            ),
+            (
+                "cal_empty_object",
+                lambda p: p.write_text("{}", encoding="utf-8"),
+                "schema_version",
+            ),
+        ):
+            d = self.tmpdir / f"g2_{case_name}"
+            d.mkdir()
+            setup_fn(d / "room_calibration.json")
+            write_json_atomic(d / "occupancy_state.json", live_quiet)
+            res = rfmap_gates.evaluate_gate_2(d, now=now)
+            self.assertEqual(res["status"], "FAIL", (case_name, res))
+            self.assertEqual(res["calibrated_rooms"], 0, (case_name, res))
+            self.assertIn(expected_substr, res["reason"], (case_name, res))
+
+        # 4. Corrupt JSON, symlink, non-object JSON, and empty {} in occupancy_state.json -> FAIL
+        state_target = self.tmpdir / "g2_real_state_target.json"
+        write_json_atomic(state_target, live_quiet)
+
+        for case_name, setup_fn, expected_substr in (
+            (
+                "state_corrupt_json",
+                lambda p: p.write_text("{corrupt", encoding="utf-8"),
+                "invalid JSON",
+            ),
+            (
+                "state_symlink",
+                lambda p: p.symlink_to(state_target),
+                "symlink",
+            ),
+            (
+                "state_non_object",
+                lambda p: p.write_text("[]", encoding="utf-8"),
+                "expected JSON object",
+            ),
+            (
+                "state_empty_object",
+                lambda p: p.write_text("{}", encoding="utf-8"),
+                "sample_ts",
+            ),
+        ):
+            d = self.tmpdir / f"g2_{case_name}"
+            d.mkdir()
+            write_json_atomic(d / "room_calibration.json", cal)
+            setup_fn(d / "occupancy_state.json")
+            res = rfmap_gates.evaluate_gate_2(d, now=now)
+            self.assertEqual(res["status"], "FAIL", (case_name, res))
+            self.assertEqual(res["calibrated_rooms"], 8, (case_name, res))
+            self.assertIn(expected_substr, res["reason"], (case_name, res))
+
+        # 5. Calibration schema failures + corrupt/symlinked occupancy_state.json -> FAIL surfacing both
+        combined_dir = self.tmpdir / "g2_cal_schema_and_corrupt_state"
+        combined_dir.mkdir()
+        (combined_dir / "room_calibration.json").write_text("{}", encoding="utf-8")
+        (combined_dir / "occupancy_state.json").write_text("{bad", encoding="utf-8")
+        res_both = rfmap_gates.evaluate_gate_2(combined_dir, now=now)
+        self.assertEqual(res_both["status"], "FAIL", res_both)
+        self.assertEqual(res_both["calibrated_rooms"], 0, res_both)
+        self.assertIn("schema_version", res_both["reason"])
+        self.assertIn("invalid JSON", res_both["reason"])
+
 
 class TestRfmapNumericAndCliBoundaryValidation(unittest.TestCase):
     """Regression tests for NaN/Inf/bool/out-of-domain rejection across rfmap boundaries."""
