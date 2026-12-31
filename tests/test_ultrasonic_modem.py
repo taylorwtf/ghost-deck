@@ -976,7 +976,7 @@ class TestStage2UltrasonicModem(unittest.TestCase):
         )
 
         jsonl_path = os.path.join(self.tmpdir, "modem_events.jsonl")
-        cap_bytes = 2048
+        cap_bytes = 4096
         opt_env = {ENV_OPT_IN: "1"}
 
         tx_res = modem.transmit_packet(

@@ -75,6 +75,8 @@ EVENT_LOG_OK = "OK"
 EVENT_LOG_DEGRADED = "DEGRADED"
 EVENT_LOG_UNSAFE_SYMLINK = "EVENT_LOG_UNSAFE_SYMLINK"
 EVENT_LOG_NON_REGULAR = "EVENT_LOG_NON_REGULAR"
+EVENT_LOG_SERIALIZATION_ERROR = "EVENT_LOG_SERIALIZATION_ERROR"
+EVENT_LOG_RECORD_TOO_LARGE = "EVENT_LOG_RECORD_TOO_LARGE"
 EVENT_LOG_IO_ERROR_PREFIX = "EVENT_LOG_IO_ERROR:"
 
 JSON_LOAD_OK = "OK"
@@ -1299,12 +1301,27 @@ def append_regular_bytes(
     return len(payload)
 
 
+class _RecordTooLargeError(ValueError):
+    """Internal ValueError subclass for JSONL records exceeding writer caps."""
+
+
 def _is_regular_file_nofollow(path: str) -> bool:
     try:
         st = os.lstat(path)
     except OSError:
         return False
     return stat.S_ISREG(st.st_mode)
+
+
+def _validate_rotation_dst(path: str) -> None:
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(st.st_mode):
+        raise OSError(errno.ELOOP, "refusing symlink rotation target", path)
+    if not stat.S_ISREG(st.st_mode):
+        raise OSError(errno.EINVAL, "not a regular file", path)
 
 
 class RotatingJsonlWriter:
@@ -1336,6 +1353,8 @@ class RotatingJsonlWriter:
             if max_total_bytes is not None:
                 if int(max_total_bytes) < 256:
                     raise ValueError("max_total_bytes must be >= 256")
+                if self.max_file_bytes > int(max_total_bytes):
+                    raise ValueError("max_file_bytes must be <= max_total_bytes")
                 self.max_total_bytes = int(max_total_bytes)
             else:
                 self.max_total_bytes = self.segment_cap * (self.backup_count + 1)
@@ -1359,18 +1378,27 @@ class RotatingJsonlWriter:
                     pass
             return
 
+        moves: List[Tuple[str, str]] = []
         for idx in range(self.backup_count, 1, -1):
             src = f"{self.path}.{idx - 1}"
             dst = f"{self.path}.{idx}"
             if _is_regular_file_nofollow(src):
-                os.replace(src, dst)
+                moves.append((src, dst))
 
         if _is_regular_file_nofollow(self.path):
-            os.replace(self.path, f"{self.path}.1")
+            moves.append((self.path, f"{self.path}.1"))
 
-    def _enforce_total_cap(self) -> None:
+        for _src, dst in moves:
+            _validate_rotation_dst(dst)
+
+        for src, dst in moves:
+            _validate_rotation_dst(dst)
+            os.replace(src, dst)
+
+    def _enforce_total_cap(self, reserve_bytes: int = 0) -> None:
+        budget = max(0, self.max_total_bytes - max(0, reserve_bytes))
         for idx in range(self.backup_count, 0, -1):
-            if self.total_bytes() <= self.max_total_bytes:
+            if self.total_bytes() <= budget:
                 return
             candidate = f"{self.path}.{idx}"
             if _is_regular_file_nofollow(candidate):
@@ -1396,10 +1424,6 @@ class RotatingJsonlWriter:
                 raise OSError(errno.EINVAL, "not a regular file", self.path)
             current_size = st.st_size
 
-        parent = os.path.dirname(abs_path)
-        if parent:
-            os.makedirs(parent, exist_ok=True)
-
         line = (
             json.dumps(
                 record,
@@ -1410,8 +1434,25 @@ class RotatingJsonlWriter:
             + "\n"
         ).encode("utf-8")
 
-        if current_size > 0 and current_size + len(line) > self.segment_cap:
+        max_record_bytes = min(self.segment_cap, self.max_total_bytes)
+        if len(line) > max_record_bytes:
+            raise _RecordTooLargeError(
+                f"serialized JSONL record ({len(line)} bytes) exceeds cap "
+                f"({max_record_bytes} bytes)"
+            )
+
+        parent = os.path.dirname(abs_path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+
+        if current_size > 0 and (
+            current_size + len(line) > self.segment_cap
+            or current_size + len(line) > self.max_total_bytes
+        ):
             self._rotate()
+
+        if self.total_bytes() + len(line) > self.max_total_bytes:
+            self._enforce_total_cap(reserve_bytes=len(line))
 
         append_regular_bytes(abs_path, line, create_parent=False)
 
@@ -1421,13 +1462,30 @@ class RotatingJsonlWriter:
         return len(line)
 
     def try_append(self, record: Any) -> JsonlAppendResult:
-        """Append one compact JSON record, catching ``OSError`` into a structured result.
+        """Append one compact JSON record, catching errors into a structured result.
 
-        Delegates to :meth:`append` so symlink, non-regular file, rotation, and
-        total-byte cap checks remain identical without raising ``OSError``.
+        Delegates to :meth:`append` so symlink, non-regular file, rotation,
+        serialization, and total-byte cap checks remain identical without
+        raising ``OSError``, ``ValueError``, or ``TypeError``.
         """
         try:
             written = self.append(record)
+        except _RecordTooLargeError:
+            return JsonlAppendResult(
+                ok=False,
+                bytes_written=0,
+                reason=EVENT_LOG_RECORD_TOO_LARGE,
+                errno=None,
+                path=self.path,
+            )
+        except (ValueError, TypeError):
+            return JsonlAppendResult(
+                ok=False,
+                bytes_written=0,
+                reason=EVENT_LOG_SERIALIZATION_ERROR,
+                errno=None,
+                path=self.path,
+            )
         except OSError as exc:
             if exc.errno == errno.ELOOP:
                 reason = EVENT_LOG_UNSAFE_SYMLINK
@@ -1832,6 +1890,8 @@ __all__ = [
     "EVENT_LOG_IO_ERROR_PREFIX",
     "EVENT_LOG_NON_REGULAR",
     "EVENT_LOG_OK",
+    "EVENT_LOG_RECORD_TOO_LARGE",
+    "EVENT_LOG_SERIALIZATION_ERROR",
     "EVENT_LOG_UNSAFE_SYMLINK",
     "FILE_READ_ERROR",
     "FILE_READ_MISSING",

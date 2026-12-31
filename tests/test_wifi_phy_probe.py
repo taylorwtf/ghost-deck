@@ -1753,9 +1753,12 @@ class TestWifiPhyProbeRuntime(unittest.TestCase):
                     ]
                 )
             self.assertEqual(rc, 0)
-            self.assertIn("status=LIVE bss=0", stdout_buf.getvalue())
+            stdout_text = stdout_buf.getvalue()
+            self.assertIn("status=LIVE bss=0", stdout_text)
+            self.assertIn("event_log=DEGRADED", stdout_text)
+            self.assertIn("event_log_reason=EVENT_LOG_RECORD_TOO_LARGE", stdout_text)
             self.assertEqual(server.received_commands, ["SIGNAL_POLL", "SCAN_RESULTS"])
-            self.assertTrue(os.path.exists(jsonl_path))
+            self.assertFalse(os.path.exists(jsonl_path))
         finally:
             server.stop()
 

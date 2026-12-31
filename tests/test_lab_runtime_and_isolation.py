@@ -588,6 +588,248 @@ class TestRuntimeHelper(unittest.TestCase):
                 reg_writer.append({"seq": 6})
             self.assertEqual(ctx_enospc.exception.errno, errno.ENOSPC)
 
+    def test_rotating_jsonl_writer_rejects_mismatched_caps_and_oversized_records(
+        self,
+    ) -> None:
+        # 1. max_file_bytes > max_total_bytes raises ValueError
+        mismatch_path = Path(self.tmpdir) / "mismatch.jsonl"
+        with self.assertRaises(ValueError):
+            runtime.RotatingJsonlWriter(
+                mismatch_path,
+                max_file_bytes=2048,
+                max_total_bytes=512,
+            )
+
+        # Equal caps are accepted and strictly enforced
+        equal_path = Path(self.tmpdir) / "equal_caps.jsonl"
+        equal_writer = runtime.RotatingJsonlWriter(
+            equal_path,
+            max_file_bytes=512,
+            max_total_bytes=512,
+            backup_count=2,
+        )
+        for i in range(10):
+            equal_writer.append({"seq": i, "pad": "a" * 200})
+            self.assertLessEqual(equal_writer.total_bytes(), 512)
+
+        # 2. Oversized 711-byte record against max_total_bytes=512
+        oversized_path = Path(self.tmpdir) / "oversized.jsonl"
+        oversized_writer = runtime.RotatingJsonlWriter(
+            oversized_path,
+            max_total_bytes=512,
+            backup_count=2,
+        )
+        # Construct an exact 711-byte serialized JSONL record:
+        # '{"payload":"' (12) + 696*'x' + '"}\n' (3) == 711 bytes
+        big_record = {"payload": "x" * 696}
+        serialized_len = len(
+            (
+                json.dumps(
+                    big_record,
+                    separators=(",", ":"),
+                    sort_keys=True,
+                    allow_nan=False,
+                )
+                + "\n"
+            ).encode("utf-8")
+        )
+        self.assertEqual(serialized_len, 711)
+
+        with self.assertRaises(ValueError):
+            oversized_writer.append(big_record)
+        self.assertEqual(oversized_writer.total_bytes(), 0)
+        self.assertFalse(oversized_path.exists())
+
+        res = oversized_writer.try_append(big_record)
+        self.assertEqual(
+            res,
+            runtime.JsonlAppendResult(
+                ok=False,
+                bytes_written=0,
+                reason=runtime.EVENT_LOG_RECORD_TOO_LARGE,
+                errno=None,
+                path=str(oversized_path),
+            ),
+        )
+        self.assertEqual(oversized_writer.total_bytes(), 0)
+        self.assertFalse(oversized_path.exists())
+
+        # 3. Record exceeding segment_cap (256) but <= max_total_bytes (512) is rejected
+        # without rotating or disturbing existing records
+        ok_res = oversized_writer.try_append({"seq": 1, "msg": "small"})
+        self.assertTrue(ok_res.ok)
+        before_bytes = oversized_writer.total_bytes()
+        seg_exceeding = {"payload": "y" * 300}
+        with self.assertRaises(ValueError):
+            oversized_writer.append(seg_exceeding)
+        seg_res = oversized_writer.try_append(seg_exceeding)
+        self.assertFalse(seg_res.ok)
+        self.assertEqual(seg_res.bytes_written, 0)
+        self.assertEqual(seg_res.reason, runtime.EVENT_LOG_RECORD_TOO_LARGE)
+        self.assertIsNone(seg_res.errno)
+        self.assertEqual(oversized_writer.total_bytes(), before_bytes)
+        self.assertFalse(os.path.lexists(f"{oversized_path}.1"))
+
+        # 4. Strict max_total_bytes enforcement across active + backups on every call
+        strict_path = Path(self.tmpdir) / "strict_total.jsonl"
+        strict_writer = runtime.RotatingJsonlWriter(
+            strict_path,
+            max_total_bytes=512,
+            backup_count=2,
+        )
+        for i in range(25):
+            r = strict_writer.try_append({"seq": i, "pad": "z" * 160})
+            self.assertTrue(r.ok)
+            self.assertLessEqual(strict_writer.total_bytes(), 512)
+
+    def test_rotating_jsonl_writer_rotation_refuses_backup_dirs_fifos_and_symlinks(
+        self,
+    ) -> None:
+        # 1. Directory at .1 -> EINVAL in append, EVENT_LOG_NON_REGULAR in try_append
+        dir_log = Path(self.tmpdir) / "rot_dir.jsonl"
+        dir_writer = runtime.RotatingJsonlWriter(
+            dir_log, max_file_bytes=256, backup_count=2
+        )
+        dir_writer.append({"seq": 1, "pad": "a" * 180})
+        backup1_dir = Path(f"{dir_log}.1")
+        backup1_dir.mkdir()
+        marker = backup1_dir / "keep.txt"
+        marker.write_text("DO_NOT_TOUCH\n", encoding="utf-8")
+
+        with self.assertRaises(OSError) as ctx_dir:
+            dir_writer.append({"seq": 2, "pad": "b" * 180})
+        self.assertEqual(ctx_dir.exception.errno, errno.EINVAL)
+        self.assertTrue(backup1_dir.is_dir())
+        self.assertEqual(marker.read_text(encoding="utf-8"), "DO_NOT_TOUCH\n")
+
+        res_dir = dir_writer.try_append({"seq": 2, "pad": "b" * 180})
+        self.assertFalse(res_dir.ok)
+        self.assertEqual(res_dir.bytes_written, 0)
+        self.assertEqual(res_dir.reason, runtime.EVENT_LOG_NON_REGULAR)
+        self.assertEqual(res_dir.errno, errno.EINVAL)
+        self.assertTrue(backup1_dir.is_dir())
+        self.assertEqual(marker.read_text(encoding="utf-8"), "DO_NOT_TOUCH\n")
+
+        # 2. FIFO at .1 -> EINVAL in append, EVENT_LOG_NON_REGULAR in try_append
+        fifo_log = Path(self.tmpdir) / "rot_fifo.jsonl"
+        fifo_writer = runtime.RotatingJsonlWriter(
+            fifo_log, max_file_bytes=256, backup_count=2
+        )
+        fifo_writer.append({"seq": 1, "pad": "a" * 180})
+        backup1_fifo = Path(f"{fifo_log}.1")
+        os.mkfifo(backup1_fifo)
+
+        with self.assertRaises(OSError) as ctx_fifo:
+            fifo_writer.append({"seq": 2, "pad": "b" * 180})
+        self.assertEqual(ctx_fifo.exception.errno, errno.EINVAL)
+        self.assertTrue(stat.S_ISFIFO(os.lstat(backup1_fifo).st_mode))
+
+        res_fifo = fifo_writer.try_append({"seq": 2, "pad": "b" * 180})
+        self.assertFalse(res_fifo.ok)
+        self.assertEqual(res_fifo.reason, runtime.EVENT_LOG_NON_REGULAR)
+        self.assertEqual(res_fifo.errno, errno.EINVAL)
+        self.assertTrue(stat.S_ISFIFO(os.lstat(backup1_fifo).st_mode))
+
+        # 3. Symlink at .1 -> ELOOP in append, EVENT_LOG_UNSAFE_SYMLINK in try_append,
+        # symlink and victim target untouched
+        sym_log = Path(self.tmpdir) / "rot_sym.jsonl"
+        sym_writer = runtime.RotatingJsonlWriter(
+            sym_log, max_file_bytes=256, backup_count=2
+        )
+        sym_writer.append({"seq": 1, "pad": "a" * 180})
+        victim = Path(self.tmpdir) / "rot_victim.txt"
+        victim.write_text("KEEP_VICTIM\n", encoding="utf-8")
+        backup1_sym = Path(f"{sym_log}.1")
+        os.symlink(victim, backup1_sym)
+
+        with self.assertRaises(OSError) as ctx_sym:
+            sym_writer.append({"seq": 2, "pad": "b" * 180})
+        self.assertEqual(ctx_sym.exception.errno, errno.ELOOP)
+        self.assertTrue(backup1_sym.is_symlink())
+        self.assertEqual(os.readlink(backup1_sym), str(victim))
+        self.assertEqual(victim.read_text(encoding="utf-8"), "KEEP_VICTIM\n")
+
+        res_sym = sym_writer.try_append({"seq": 2, "pad": "b" * 180})
+        self.assertFalse(res_sym.ok)
+        self.assertEqual(res_sym.bytes_written, 0)
+        self.assertEqual(res_sym.reason, runtime.EVENT_LOG_UNSAFE_SYMLINK)
+        self.assertEqual(res_sym.errno, errno.ELOOP)
+        self.assertTrue(backup1_sym.is_symlink())
+        self.assertEqual(os.readlink(backup1_sym), str(victim))
+        self.assertEqual(victim.read_text(encoding="utf-8"), "KEEP_VICTIM\n")
+
+        # 4. Symlink at .2 when .1 is regular -> ELOOP, .2 and .1 untouched
+        sym2_log = Path(self.tmpdir) / "rot_sym2.jsonl"
+        sym2_writer = runtime.RotatingJsonlWriter(
+            sym2_log, max_file_bytes=256, backup_count=2
+        )
+        sym2_writer.append({"seq": 1, "pad": "a" * 180})
+        sym2_writer.append({"seq": 2, "pad": "b" * 180})
+        self.assertTrue(Path(f"{sym2_log}.1").is_file())
+        backup1_before = Path(f"{sym2_log}.1").read_bytes()
+        victim2 = Path(self.tmpdir) / "rot_victim2.txt"
+        victim2.write_text("KEEP_VICTIM_2\n", encoding="utf-8")
+        backup2_sym = Path(f"{sym2_log}.2")
+        os.symlink(victim2, backup2_sym)
+
+        with self.assertRaises(OSError) as ctx_sym2:
+            sym2_writer.append({"seq": 3, "pad": "c" * 180})
+        self.assertEqual(ctx_sym2.exception.errno, errno.ELOOP)
+        self.assertTrue(backup2_sym.is_symlink())
+        self.assertEqual(victim2.read_text(encoding="utf-8"), "KEEP_VICTIM_2\n")
+        self.assertEqual(Path(f"{sym2_log}.1").read_bytes(), backup1_before)
+
+        res_sym2 = sym2_writer.try_append({"seq": 3, "pad": "c" * 180})
+        self.assertFalse(res_sym2.ok)
+        self.assertEqual(res_sym2.reason, runtime.EVENT_LOG_UNSAFE_SYMLINK)
+        self.assertEqual(res_sym2.errno, errno.ELOOP)
+        self.assertTrue(backup2_sym.is_symlink())
+        self.assertEqual(victim2.read_text(encoding="utf-8"), "KEEP_VICTIM_2\n")
+
+    def test_rotating_jsonl_writer_try_append_handles_serialization_errors(
+        self,
+    ) -> None:
+        log_path = Path(self.tmpdir) / "ser_err.jsonl"
+        writer = runtime.RotatingJsonlWriter(
+            log_path, max_file_bytes=512, backup_count=2
+        )
+
+        # Non-finite floats: NaN, +Inf, -Inf
+        for bad_float in (float("nan"), float("inf"), float("-inf")):
+            record = {"val": bad_float}
+            res = writer.try_append(record)
+            self.assertEqual(
+                res,
+                runtime.JsonlAppendResult(
+                    ok=False,
+                    bytes_written=0,
+                    reason=runtime.EVENT_LOG_SERIALIZATION_ERROR,
+                    errno=None,
+                    path=str(log_path),
+                ),
+            )
+            with self.assertRaises(ValueError):
+                writer.append(record)
+
+        # Non-JSON-serializable object
+        bad_obj_record = {"bad": {1, 2, 3}}
+        res_obj = writer.try_append(bad_obj_record)
+        self.assertEqual(
+            res_obj,
+            runtime.JsonlAppendResult(
+                ok=False,
+                bytes_written=0,
+                reason=runtime.EVENT_LOG_SERIALIZATION_ERROR,
+                errno=None,
+                path=str(log_path),
+            ),
+        )
+        with self.assertRaises(TypeError):
+            writer.append(bad_obj_record)
+
+        self.assertEqual(writer.total_bytes(), 0)
+        self.assertFalse(log_path.exists())
+
     def test_sqlite_pruner_clock_guard_batches_and_size_cap(self) -> None:
         db_path = os.path.join(self.tmpdir, "test.db")
         conn = sqlite3.connect(db_path)
