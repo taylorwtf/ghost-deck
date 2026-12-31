@@ -1159,7 +1159,7 @@ class RoomOccupancyScorer:
             or max_stale_sec is None
             or max_stale_sec <= 0.0
             or not math.isfinite(age_sec)
-            or not (-max_stale_sec <= age_sec <= max_stale_sec)
+            or not (0.0 <= age_sec <= max_stale_sec)
         ):
             rooms_out = [
                 self._standby_room_entry(r.room_id, REASON_STALE_RF_INPUT)

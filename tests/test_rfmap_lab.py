@@ -342,6 +342,20 @@ class TestRoomOccupancyModel(unittest.TestCase):
             self.assertEqual(r["reason"], REASON_STALE_RF_INPUT)
             self.assertIsNone(r["probability"])
 
+        # 3b. Future RF input (even within max_stale_sec) -> STANDBY (STALE_RF_INPUT)
+        res_future = scorer.score(
+            {b: {"rssi_dbm": -66.0, "variance_dbm2": 4.0} for b in bssids},
+            sample_ts=now + 10.0,
+            now=now,
+        )
+        self.assertEqual(res_future["overall_state"], STATE_STANDBY)
+        self.assertEqual(res_future["reason"], REASON_STALE_RF_INPUT)
+        self.assertIsNone(res_future["active_room"])
+        for r in res_future["rooms"]:
+            self.assertEqual(r["state"], STATE_STANDBY)
+            self.assertEqual(r["reason"], REASON_STALE_RF_INPUT)
+            self.assertIsNone(r["probability"])
+
         # 4. Missing RF input -> STANDBY (NO_RF_INPUT)
         res_none = scorer.score(None, sample_ts=None, now=now)
         self.assertEqual(res_none["overall_state"], STATE_STANDBY)
@@ -6728,6 +6742,74 @@ class TestRfmapNumericAndCliBoundaryValidation(unittest.TestCase):
                 self.assertIsNone(res["active_room"])
                 self.assertTrue(math.isfinite(res["ts"]))
                 self.assertIsInstance(res["ts_utc"], str)
+
+    def test_scorer_and_worker_reject_future_sample_ts_and_preserve_gate_2_boundary(
+        self,
+    ) -> None:
+        fp, cal, bssids = _build_synthetic_8room_fixture()
+        max_stale_sec = 30.0
+        now = 1_750_000_000.0
+        live_closet = {
+            b: {
+                "rssi_dbm": -58.0 - (7.0 if idx == 0 else 0.0),
+                "variance_dbm2": 3.5 if idx == 0 else 0.1,
+            }
+            for idx, b in enumerate(bssids)
+        }
+        scorer = RoomOccupancyScorer(
+            floorplan=fp,
+            calibration=cal,
+            config=ScorerConfig(max_stale_sec=max_stale_sec),
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "rfmap_out"
+            write_json_atomic(out_dir / "room_calibration.json", cal)
+            worker = rfmap_worker.RfmapInferenceWorker(
+                out_dir=out_dir,
+                scorer_config=ScorerConfig(max_stale_sec=max_stale_sec),
+            )
+
+            # Future timestamps ahead of `now` must fail closed to STANDBY / STALE_RF_INPUT
+            for lead_sec in (0.001, 25.0, max_stale_sec):
+                future_ts = now + lead_sec
+                with self.subTest(lead_sec=lead_sec):
+                    scorer_res = scorer.score(live_closet, sample_ts=future_ts, now=now)
+                    worker_res = worker.run_once(live_closet, sample_ts=future_ts, now=now)
+                    for label, res in (("scorer", scorer_res), ("worker", worker_res)):
+                        self.assertEqual(res["overall_state"], STATE_STANDBY, label)
+                        self.assertEqual(res["reason"], REASON_STALE_RF_INPUT, label)
+                        self.assertIsNone(res["active_room"], label)
+                        self.assertTrue(
+                            all(
+                                r["state"] == STATE_STANDBY
+                                and r["reason"] == REASON_STALE_RF_INPUT
+                                and r["probability"] is None
+                                for r in res["rooms"]
+                            ),
+                            label,
+                        )
+
+            # Exact boundary non-negative ages remain live and pass Gate 2
+            for label, valid_ts in (
+                ("zero_age", now),
+                ("exact_max_stale_sec", now - max_stale_sec),
+            ):
+                with self.subTest(boundary=label):
+                    scorer_res = scorer.score(live_closet, sample_ts=valid_ts, now=now)
+                    self.assertEqual(scorer_res["overall_state"], STATE_OCCUPIED)
+                    self.assertEqual(scorer_res["reason"], REASON_OK)
+
+                    worker_res = worker.run_once(live_closet, sample_ts=valid_ts, now=now)
+                    self.assertEqual(worker_res["overall_state"], STATE_OCCUPIED)
+                    self.assertEqual(worker_res["reason"], REASON_OK)
+
+                    g2 = rfmap_gates.evaluate_gate_2(
+                        out_dir=out_dir,
+                        max_state_age_s=max_stale_sec,
+                        now=now,
+                    )
+                    self.assertEqual(g2["status"], "PASS", g2.get("reason"))
 
     def test_live_wpa_sampler_rejects_invalid_numeric_inputs(self) -> None:
         stub = _StubWpaSignalClient(scan_results=[])
