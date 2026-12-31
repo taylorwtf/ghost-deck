@@ -909,6 +909,154 @@ class TestRadiotapAndDot11Parser(unittest.TestCase):
         self.assertIsNone(stats["rssi_max_dbm"])
         self.assertIsNone(stats["noise_mean_dbm"])
 
+    def test_rssi_bin_aggregator_exact_unix_epoch_100ms_boundaries(self) -> None:
+        pkt = _build_beacon_frame(bssid="aa:bb:cc:dd:ee:01", signal_dbm=-55, noise_dbm=-92)
+        base_ms = 1750000000000  # 1750000000.0 s
+        for i in range(100):
+            start_ms = base_ms + i * 100
+            end_ms = start_ms + 100
+            ts = start_ms / 1000.0
+            frame = wmp.parse_radiotap_frame(pkt, ts=ts)
+            self.assertIsNotNone(frame)
+            assert frame is not None
+            agg = wmp.RssiBinAggregator(bin_ms=100)
+            self.assertIsNone(agg.add_frame(frame))
+            rec = agg.flush()
+            self.assertIsNotNone(rec)
+            assert rec is not None
+            self.assertEqual(rec["bin_start_ts"], start_ms / 1000.0)
+            self.assertEqual(rec["bin_end_ts"], end_ms / 1000.0)
+            self.assertLessEqual(rec["bin_start_ts"], ts)
+            self.assertLess(ts, rec["bin_end_ts"])
+
+    def test_rssi_bin_aggregator_small_decimal_and_subms_boundaries(self) -> None:
+        pkt = _build_beacon_frame(bssid="aa:bb:cc:dd:ee:01", signal_dbm=-55, noise_dbm=-92)
+
+        # Small decimal boundaries: 0.0 to 1.9 in 0.1 s steps
+        for i in range(20):
+            ts = i / 10.0
+            frame = wmp.parse_radiotap_frame(pkt, ts=ts)
+            self.assertIsNotNone(frame)
+            assert frame is not None
+            agg = wmp.RssiBinAggregator(bin_ms=100)
+            self.assertIsNone(agg.add_frame(frame))
+            rec = agg.flush()
+            self.assertIsNotNone(rec)
+            assert rec is not None
+            self.assertEqual(rec["bin_start_ts"], (i * 100) / 1000.0)
+            self.assertEqual(rec["bin_end_ts"], ((i + 1) * 100) / 1000.0)
+            self.assertLessEqual(rec["bin_start_ts"], ts)
+            self.assertLess(ts, rec["bin_end_ts"])
+
+        # Sub-millisecond timestamps just before a 100 ms boundary stay in the preceding bin
+        for ts, expected_start, expected_end in (
+            (0.099999, 0.0, 0.1),
+            (0.299999, 0.2, 0.3),
+            (1750000000.099999, 1750000000.0, 1750000000.1),
+        ):
+            frame = wmp.parse_radiotap_frame(pkt, ts=ts)
+            self.assertIsNotNone(frame)
+            assert frame is not None
+            agg = wmp.RssiBinAggregator(bin_ms=100)
+            self.assertIsNone(agg.add_frame(frame))
+            rec = agg.flush()
+            self.assertIsNotNone(rec)
+            assert rec is not None
+            self.assertEqual(rec["bin_start_ts"], expected_start)
+            self.assertEqual(rec["bin_end_ts"], expected_end)
+            self.assertLessEqual(rec["bin_start_ts"], ts)
+            self.assertLess(ts, rec["bin_end_ts"])
+
+    def test_rssi_bin_aggregator_non_100ms_widths_and_negative_timestamps(self) -> None:
+        pkt = _build_beacon_frame(bssid="aa:bb:cc:dd:ee:01", signal_dbm=-55, noise_dbm=-92)
+
+        # Non-100 ms bin widths
+        for bin_ms, ts, expected_start, expected_end in (
+            (50, 0.15, 0.15, 0.2),
+            (250, 0.75, 0.75, 1.0),
+            (300, 0.3, 0.3, 0.6),
+            (300, 0.6, 0.6, 0.9),
+            (300, 0.9, 0.9, 1.2),
+            (1000, 1750000001.0, 1750000001.0, 1750000002.0),
+        ):
+            frame = wmp.parse_radiotap_frame(pkt, ts=ts)
+            self.assertIsNotNone(frame)
+            assert frame is not None
+            agg = wmp.RssiBinAggregator(bin_ms=bin_ms)
+            self.assertIsNone(agg.add_frame(frame))
+            rec = agg.flush()
+            self.assertIsNotNone(rec)
+            assert rec is not None
+            self.assertEqual(rec["bin_ms"], bin_ms)
+            self.assertEqual(rec["bin_start_ts"], expected_start)
+            self.assertEqual(rec["bin_end_ts"], expected_end)
+            self.assertLessEqual(rec["bin_start_ts"], ts)
+            self.assertLess(ts, rec["bin_end_ts"])
+
+        # Negative timestamps
+        for ts, expected_start, expected_end in (
+            (-0.05, -0.1, 0.0),
+            (-0.1, -0.1, 0.0),
+            (-0.100001, -0.2, -0.1),
+            (-0.3, -0.3, -0.2),
+        ):
+            frame = wmp.parse_radiotap_frame(pkt, ts=ts)
+            self.assertIsNotNone(frame)
+            assert frame is not None
+            agg = wmp.RssiBinAggregator(bin_ms=100)
+            self.assertIsNone(agg.add_frame(frame))
+            rec = agg.flush()
+            self.assertIsNotNone(rec)
+            assert rec is not None
+            self.assertEqual(rec["bin_start_ts"], expected_start)
+            self.assertEqual(rec["bin_end_ts"], expected_end)
+            self.assertLessEqual(rec["bin_start_ts"], ts)
+            self.assertLess(ts, rec["bin_end_ts"])
+
+    def test_non_finite_and_invalid_timestamps_rejected_by_parser_and_aggregator(self) -> None:
+        pkt = _build_beacon_frame(bssid="aa:bb:cc:dd:ee:01", signal_dbm=-52, noise_dbm=-94)
+
+        invalid_ts_values: list[object] = [
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            True,
+            False,
+            "1750000000.1",
+            "not-a-number",
+            1 + 2j,
+            object(),
+        ]
+        for bad_ts in invalid_ts_values:
+            self.assertIsNone(wmp.parse_radiotap_frame(pkt, ts=bad_ts))  # type: ignore[arg-type]
+
+        # Valid open bin must remain intact when direct RadiotapFrame has invalid/non-finite ts
+        agg = wmp.RssiBinAggregator(bin_ms=100)
+        valid_frame = wmp.parse_radiotap_frame(pkt, ts=10.1)
+        self.assertIsNotNone(valid_frame)
+        assert valid_frame is not None
+        self.assertIsNone(agg.add_frame(valid_frame))
+
+        for bad_ts in (*invalid_ts_values, None, 1e308):
+            bad_frame = wmp.RadiotapFrame(
+                **{
+                    **valid_frame.__dict__,
+                    "ts": bad_ts,  # type: ignore[arg-type]
+                    "bssid": "ba:ad:00:00:00:01",
+                    "signal_dbm": -99,
+                }
+            )
+            self.assertIsNone(agg.add_frame(bad_frame))
+
+        flushed = agg.flush()
+        self.assertIsNotNone(flushed)
+        assert flushed is not None
+        self.assertEqual(flushed["bin_start_ts"], 10.1)
+        self.assertEqual(flushed["bin_end_ts"], 10.2)
+        self.assertEqual(flushed["frame_count"], 1)
+        self.assertEqual(list(flushed["bssids"].keys()), ["aa:bb:cc:dd:ee:01"])
+        self.assertEqual(flushed["bssids"]["aa:bb:cc:dd:ee:01"]["rssi_mean_dbm"], -52.0)
+
     def test_dot11_rejects_reserved_ext_type_and_truncated_mac_headers(self) -> None:
         rt = _build_radiotap(present_words=[1 << 5], fields=struct.pack("<b", -65))
 
