@@ -191,6 +191,19 @@ class TestHudScopeCalloutStackingStatic(unittest.TestCase):
         self.assertNotIn("if(overlap&&p2.hot)", self.hud_body)
         self.assertNotIn("markerBoxes.length>=maxLbl", self.hud_body)
 
+    def test_unwatched_callouts_gated_on_watched_overflow(self):
+        loop_hdr = "for(i=0;i<calloutOrder.length&&lblCount<maxLbl;i++){var p2=calloutOrder[i];"
+        guard = "if(!p2.hot&&boxedWatchedCount<watchedTotal)break;"
+        hidden_skip = 'if((p2.c.id==="<hidden>"||!p2.c.id)&&!p2.hot)continue;'
+        self.assertIn(loop_hdr, self.hud_body)
+        self.assertIn(guard, self.hud_body)
+        self.assertIn(hidden_skip, self.hud_body)
+        loop_idx = self.hud_body.index(loop_hdr)
+        guard_idx = self.hud_body.index(guard)
+        skip_idx = self.hud_body.index(hidden_skip)
+        self.assertLess(loop_idx, guard_idx)
+        self.assertLess(guard_idx, skip_idx)
+
 
 @unittest.skipIf(sync_playwright is None, "playwright is not installed")
 class TestHudScopeCalloutStackingBrowser(unittest.TestCase):
@@ -1268,6 +1281,105 @@ class TestHudScopeCalloutStackingBrowser(unittest.TestCase):
             self.assertAlmostEqual(trace_pin["focusRings"][0]["lineWidth"], 2.0, places=2)
         finally:
             ctx.close()
+
+    def test_unwatched_callouts_gated_when_watched_locks_overflow(self):
+        # 13-emitter mixed workload: 8 watched Wi-Fi targets + 5 unwatched Wi-Fi/LTE emitters
+        wifi_13 = [
+            {"bssid": "aa:bb:cc:dd:00:01", "ssid": "CORP-LOCK-1", "mhz": 2412, "chan": 1, "rssi": -18},
+            {"bssid": "aa:bb:cc:dd:00:02", "ssid": "CORP-LOCK-2", "mhz": 2422, "chan": 3, "rssi": -22},
+            {"bssid": "aa:bb:cc:dd:00:03", "ssid": "CORP-LOCK-3", "mhz": 2437, "chan": 6, "rssi": -26},
+            {"bssid": "aa:bb:cc:dd:00:04", "ssid": "CORP-LOCK-4", "mhz": 2447, "chan": 8, "rssi": -30},
+            {"bssid": "aa:bb:cc:dd:00:05", "ssid": "CORP-LOCK-5", "mhz": 2462, "chan": 11, "rssi": -34},
+            {"bssid": "aa:bb:cc:dd:00:06", "ssid": "CORP-LOCK-6", "mhz": 5180, "chan": 36, "rssi": -28},
+            {"bssid": "aa:bb:cc:dd:00:07", "ssid": "CORP-LOCK-7", "mhz": 5500, "chan": 100, "rssi": -32},
+            {"bssid": "aa:bb:cc:dd:00:08", "ssid": "CORP-LOCK-8", "mhz": 5745, "chan": 149, "rssi": -36},
+            {"bssid": "aa:bb:cc:ee:00:01", "ssid": "GUEST-2G", "mhz": 2442, "chan": 7, "rssi": -58},
+            {"bssid": "aa:bb:cc:ee:00:02", "ssid": "GUEST-5G", "mhz": 5240, "chan": 48, "rssi": -62},
+            {"bssid": "aa:bb:cc:ee:00:03", "ssid": "CAFE-5G", "mhz": 5805, "chan": 161, "rssi": -66},
+        ]
+        lte_13 = [
+            {"pci": 100, "earfcn": 500, "rsrp": -55},
+            {"pci": 200, "earfcn": 5110, "rsrp": -64},
+        ]
+        watch_keys_8 = ["w:" + w["bssid"] for w in wifi_13[:8]]
+        unwatched_tags = ("PCI 100", "PCI 200", "GUEST-2G", "GUEST-5G", "CAFE-5G")
+
+        for width, height in ((390, 844), (800, 1280), (1280, 800)):
+            with self.subTest(viewport=f"{width}x{height}@2x"):
+                ctx, page, errors = self._open_hud_page(
+                    viewport={"width": width, "height": height},
+                    device_scale_factor=2,
+                )
+                try:
+                    # 1. Baseline overflow: zero unwatched callouts may render while watched locks overflow
+                    trace = self._trace_frame(page, wifi_13, lte_13, watch_keys_8)
+                    self.assertEqual(errors, [], f"Unexpected page errors at {width}x{height}: {errors}")
+                    self.assertEqual(len(trace["peaks"]), 13)
+                    self.assertEqual(len(trace["diamonds"]), 8, f"All 8 watched peaks must render diamonds at {width}x{height}")
+                    self.assertEqual(len(trace["squares"]), 5, f"All 5 unwatched peaks must render 4x4 squares at {width}x{height}")
+                    self.assertIsNotNone(trace["overflowPill"], f"Expected watched overflow pill at {width}x{height}")
+                    self.assertGreater(len(trace["overflowPill"]["keys"]), 0)
+
+                    unwatched_boxes = [b for b in trace["boxes"] if not b["hot"]]
+                    self.assertEqual(
+                        len(unwatched_boxes),
+                        0,
+                        f"Unwatched callout box rendered while watched locks overflowed at {width}x{height}",
+                    )
+                    drawn_texts = [t["text"] for t in trace["texts"]]
+                    for tag in unwatched_tags:
+                        self.assertNotIn(tag, drawn_texts, f"Unwatched tag {tag} must not claim a slot at {width}x{height}")
+
+                    # 2. After pinning an overflow lock via HUD_OVERFLOW_PILL: still zero unwatched callouts
+                    pin_key = trace["overflowPill"]["keys"][0]
+                    trace_pin = self._trace_frame(page, wifi_13, lte_13, watch_keys_8, pinned_key=pin_key)
+                    self.assertEqual(errors, [], f"Unexpected page errors after pin at {width}x{height}: {errors}")
+                    self.assertEqual(len(trace_pin["diamonds"]), 8)
+                    self.assertEqual(len(trace_pin["squares"]), 5)
+                    self.assertIsNotNone(trace_pin["overflowPill"])
+                    self.assertEqual(
+                        len([b for b in trace_pin["boxes"] if not b["hot"]]),
+                        0,
+                        f"Unwatched callout box rendered after pinning overflow lock at {width}x{height}",
+                    )
+                    pin_texts = [t["text"] for t in trace_pin["texts"]]
+                    for tag in unwatched_tags:
+                        self.assertNotIn(tag, pin_texts, f"Unwatched tag {tag} must not claim a slot after pin at {width}x{height}")
+
+                    # 3. Hovering an unwatched emitter (PCI 100) still renders its focused [LOCK] callout
+                    trace_hover = self._trace_frame(page, wifi_13, lte_13, watch_keys_8, hover_key="c:100")
+                    self.assertEqual(errors, [], f"Unexpected page errors on unwatched hover at {width}x{height}: {errors}")
+                    hovered_pk = next(p for p in trace_hover["peaks"] if p["skey"] == "c:100")
+                    self.assertTrue(hovered_pk["hot"] and hovered_pk["hovered"] and not hovered_pk["watched"])
+                    self.assertTrue(
+                        any("[LOCK] PCI 100" in t["text"] for t in trace_hover["texts"]),
+                        f"Hovered unwatched emitter must still render its focused callout at {width}x{height}",
+                    )
+                    self.assertEqual(
+                        len([b for b in trace_hover["boxes"] if not b["hot"]]),
+                        0,
+                        f"Unfocused unwatched callouts must stay gated during overflow at {width}x{height}",
+                    )
+
+                    # 4. When all watched targets fit (boxedWatchedCount === watchedTotal), unwatched emitters fill free slots
+                    wifi_fit = [
+                        {"bssid": "aa:bb:cc:dd:00:01", "ssid": "CORP-LOCK-1", "mhz": 2437, "chan": 6, "rssi": -24},
+                        {"bssid": "aa:bb:cc:ee:00:01", "ssid": "GUEST-5G", "mhz": 5745, "chan": 149, "rssi": -52},
+                    ]
+                    lte_fit = [{"pci": 100, "earfcn": 500, "rsrp": -55}]
+                    trace_fit = self._trace_frame(page, wifi_fit, lte_fit, ["w:aa:bb:cc:dd:00:01"])
+                    self.assertEqual(errors, [], f"Unexpected page errors in all-fit case at {width}x{height}: {errors}")
+                    self.assertIsNone(trace_fit["overflowPill"], f"Expected no overflow pill when all watched fit at {width}x{height}")
+                    hot_boxes_fit = [b for b in trace_fit["boxes"] if b["hot"]]
+                    unwatched_boxes_fit = [b for b in trace_fit["boxes"] if not b["hot"]]
+                    self.assertEqual(len(hot_boxes_fit), 1, f"Expected 1 watched callout box at {width}x{height}")
+                    self.assertGreaterEqual(
+                        len(unwatched_boxes_fit),
+                        1,
+                        f"Expected unwatched emitters to fill free callout slots when all watched fit at {width}x{height}",
+                    )
+                finally:
+                    ctx.close()
 
 
 if __name__ == "__main__":

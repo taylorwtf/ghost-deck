@@ -4579,6 +4579,7 @@ function hudScopeLoop(){if(VIEW!=="hud"||document.hidden){HUD_LAST_TS=0;HUD_RIDG
  var minTw=Math.min(64,Math.max(48,pW-rInset-16));
  var vpCap=Math.max(96,Math.floor(pW*0.44));
  for(i=0;i<calloutOrder.length&&lblCount<maxLbl;i++){var p2=calloutOrder[i];
+  if(!p2.hot&&boxedWatchedCount<watchedTotal)break;
   if((p2.c.id==="<hidden>"||!p2.c.id)&&!p2.hot)continue;
   var ey=Math.max(minMarkerY,p2.y),ty=topLaneY;
   var rawTag=String(p2.c.id||"").slice(0,12);
