@@ -3116,7 +3116,7 @@ function setView(v){VIEW=v;var i,tabs=document.querySelectorAll(".tab"),tabsBar=
  for(i=0;i<vs.length;i++){if(vs[i].id==="v-"+v)vs[i].classList.add("on");else vs[i].classList.remove("on");}
  if(typeof syncViewCanvases==="function")syncViewCanvases(v,false);
  renderActiveView();
- if(v!=="hud"){HUD_WF_TS=0;HUD_WF_DIRTY=false;if(typeof HUD_OVERFLOW_PILL!=="undefined")HUD_OVERFLOW_PILL=null;var _hadHudHover=(typeof clearHudHover==="function")?clearHudHover(true):(!!HUD_HOVER&&(HUD_HOVER=null,true));if(_hadHudHover&&typeof window!=="undefined"&&typeof window._opSchedule==="function")window._opSchedule();}
+ if(v!=="hud"){HUD_WF_TS=0;HUD_WF_DIRTY=false;HUD_LAST_TS=0;HUD_RIDGE_ACC=0;if(typeof markHudScopeAbsent==="function")markHudScopeAbsent(false);if(typeof HUD_OVERFLOW_PILL!=="undefined")HUD_OVERFLOW_PILL=null;var _hadHudHover=(typeof clearHudHover==="function")?clearHudHover(true):(!!HUD_HOVER&&(HUD_HOVER=null,true));if(_hadHudHover&&typeof window!=="undefined"&&typeof window._opSchedule==="function")window._opSchedule();}
  if(v==="hud"){if(typeof scheduleHudScope==="function")scheduleHudScope();else if(!HUD_RAF&&!document.hidden)HUD_RAF=requestAnimationFrame(hudScopeLoop);if(typeof window!=="undefined"&&typeof window._opSchedule==="function")window._opSchedule();}
  if(v==="fx"){if(_isStale("exports",60000))loadExports();if(!M&&typeof drawFx2==="function")drawFx2();drawVault();}
  if(v==="act"){drawACTLog();}
@@ -4158,6 +4158,12 @@ function updateHudScope(cons){HUD_CONS=cons||[];
  if(typeof window!=="undefined"&&typeof window._opSchedule==="function")window._opSchedule();}
 var HUD_BINS=120,HUD_SLICES=8,HUD_R=[],HUD_PK=[],HUD_FRM=0;
 var HUD_LAST_TS=0,HUD_RIDGE_ACC=0,HUD_RIDGE_STEP_MS=1000/15,HUD_SLEEP_DIRTY=false,HUD_SLEEP_NOW=0;
+var HUD_ABSENT_TS=0,HUD_ABSENT_HIDDEN=false,HUD_ABSENT_MAX_MS=5000;
+function hudMonoNow(){return (typeof performance!=="undefined"&&performance&&typeof performance.now==="function")?performance.now():Date.now();}
+function markHudScopeAbsent(fromHidden){
+ if(fromHidden)HUD_ABSENT_HIDDEN=true;
+ if(!(HUD_ABSENT_TS>0))HUD_ABSENT_TS=hudMonoNow();
+}
 var HUD_TIER_STROKE=["rgba(45,204,211,0.98)","rgba(45,204,211,0.44)","rgba(45,204,211,0.34)","rgba(45,204,211,0.26)","rgba(45,204,211,0.20)","rgba(45,204,211,0.15)","rgba(45,204,211,0.11)","rgba(45,204,211,0.08)"];
 var HUD_CUR=(typeof Float32Array==="function")?new Float32Array(HUD_BINS):new Array(HUD_BINS);
 var HUD_RX=(typeof Float32Array==="function")?new Float32Array(HUD_BINS):new Array(HUD_BINS);
@@ -4169,6 +4175,8 @@ function resetHudScopeHistory(){
  for(i=0;i<HUD_PK.length;i++)HUD_PK[i]=0;
  for(r=0;r<HUD_R.length;r++){row=HUD_R[r];if(row){for(i=0;i<row.length;i++)row[i]=0;}}
  HUD_RIDGE_ACC=HUD_RIDGE_STEP_MS;
+ HUD_ABSENT_TS=0;
+ HUD_ABSENT_HIDDEN=false;
  if(typeof HUD_TERRAIN_DIRTY!=="undefined")HUD_TERRAIN_DIRTY=true;
  if(typeof hudScopeLoop==="function")hudScopeLoop._terrainDirty=true;
  if(typeof HUD_SLEEP_DIRTY!=="undefined")HUD_SLEEP_DIRTY=true;
@@ -4240,13 +4248,42 @@ var SPEC_PROJ=(function(){
 })();
 function hudMapBin(mhz,radio){return SPEC_PROJ.mapBin(mhz,radio);}
 var HUD_SCOPE_PLOT={W:1818,H:404,SH:332,pL:56,pR:1800,baseNear:304,baseFar:74,peakH:236,pIn:84};
-function hudScopeLoop(){if(VIEW!=="hud"||document.hidden){HUD_LAST_TS=0;HUD_RIDGE_ACC=0;HUD_WF_TS=0;if(typeof HUD_WF_DIRTY!=="undefined")HUD_WF_DIRTY=false;HUD_RAF=0;return;}
- var c=$("hudScopeC");if(!c){HUD_LAST_TS=0;HUD_RIDGE_ACC=0;HUD_WF_TS=0;if(typeof HUD_WF_DIRTY!=="undefined")HUD_WF_DIRTY=false;if(typeof HUD_OVERFLOW_PILL!=="undefined")HUD_OVERFLOW_PILL=null;if(typeof HUD_PINNED_LOCK!=="undefined")HUD_PINNED_LOCK=null;if(typeof HUD_OVERFLOW_CURSOR!=="undefined")HUD_OVERFLOW_CURSOR=-1;HUD_RAF=0;return;}
+function hudScopeLoop(){if(VIEW!=="hud"||document.hidden){HUD_LAST_TS=0;HUD_RIDGE_ACC=0;HUD_WF_TS=0;if(typeof HUD_WF_DIRTY!=="undefined")HUD_WF_DIRTY=false;if(typeof markHudScopeAbsent==="function")markHudScopeAbsent(!!document.hidden);HUD_RAF=0;return;}
+ var c=$("hudScopeC");if(!c){HUD_LAST_TS=0;HUD_RIDGE_ACC=0;HUD_WF_TS=0;if(typeof HUD_WF_DIRTY!=="undefined")HUD_WF_DIRTY=false;if(typeof markHudScopeAbsent==="function")markHudScopeAbsent(!!document.hidden);if(typeof HUD_OVERFLOW_PILL!=="undefined")HUD_OVERFLOW_PILL=null;if(typeof HUD_PINNED_LOCK!=="undefined")HUD_PINNED_LOCK=null;if(typeof HUD_OVERFLOW_CURSOR!=="undefined")HUD_OVERFLOW_CURSOR=-1;HUD_RAF=0;return;}
  HUD_FRM++;var x=c.getContext("2d"),dpr=(typeof c._dpr==="number"&&c._dpr>0)?c._dpr:1;
  if(x.setTransform)x.setTransform(dpr,0,0,dpr,0,0);
  var W=HUD_SCOPE_PLOT.W,H=HUD_SCOPE_PLOT.H,SH=HUD_SCOPE_PLOT.SH,WH=H-SH-2,nowMs=Date.now();
  var monoMs=(typeof performance!=="undefined"&&performance&&typeof performance.now==="function")?performance.now():nowMs;
  var monoNow=monoMs*0.001;
+ var i;
+ var _absTs=(typeof HUD_ABSENT_TS!=="undefined")?HUD_ABSENT_TS:0;
+ var _absHid=(typeof HUD_ABSENT_HIDDEN!=="undefined")?!!HUD_ABSENT_HIDDEN:false;
+ if(_absTs>0||_absHid){
+  var wasAbsentHidden=_absHid;
+  var absentMs=(_absTs>0)?(monoMs-_absTs):-1;
+  var absMaxMs=(typeof HUD_ABSENT_MAX_MS!=="undefined")?HUD_ABSENT_MAX_MS:5000;
+  if(typeof HUD_ABSENT_TS!=="undefined")HUD_ABSENT_TS=0;
+  if(typeof HUD_ABSENT_HIDDEN!=="undefined")HUD_ABSENT_HIDDEN=false;
+  HUD_LAST_TS=0;
+  if(wasAbsentHidden||absentMs<0||absentMs>absMaxMs){
+   if(typeof resetHudScopeHistory==="function")resetHudScopeHistory();
+  }else if(absentMs>0){
+   var absDecay=4.8*(absentMs*0.001);
+   for(i=0;i<HUD_BINS;i++){HUD_PK[i]=Math.max(0,HUD_PK[i]-absDecay);}
+   var flushSlices=Math.min(HUD_SLICES,Math.floor(absentMs/HUD_RIDGE_STEP_MS));
+   if(flushSlices>0){
+    for(var fs=0;fs<flushSlices;fs++){
+     var _fsl=HUD_R.length>=HUD_SLICES?HUD_R.pop():((typeof Float32Array==="function")?new Float32Array(HUD_BINS):new Array(HUD_BINS));
+     for(i=0;i<_fsl.length;i++)_fsl[i]=0;
+     HUD_R.unshift(_fsl);
+    }
+    HUD_RIDGE_ACC=HUD_RIDGE_STEP_MS;
+    if(typeof HUD_TERRAIN_DIRTY!=="undefined")HUD_TERRAIN_DIRTY=true;
+    hudScopeLoop._terrainDirty=true;
+    if(typeof HUD_SLEEP_DIRTY!=="undefined")HUD_SLEEP_DIRTY=true;
+   }
+  }
+ }
  var isSleep=(typeof SCENE!=="undefined"&&SCENE==="sleep");
  var sleepDirty=(typeof HUD_SLEEP_DIRTY!=="undefined")?HUD_SLEEP_DIRTY:true;
  var sleepNow=(typeof HUD_SLEEP_NOW!=="undefined")?HUD_SLEEP_NOW:0;
@@ -5901,7 +5938,7 @@ function tickClock(){var d=new Date(),c=$("clock"),dt=$("date");
  _sleepWasStale=isFeedStale;}
 hydrateSavedScene();
 tickClock();setInterval(function(){if(!document.hidden)tickClock();},1000);
-document.addEventListener("visibilitychange",function(){if(document.hidden){HUD_WF_TS=0;HUD_WF_DIRTY=false;saveCache(true);pauseLiveLink();if(typeof stopFieldLoop==="function")stopFieldLoop();}else{tickClock();resumeLiveLink();render();refreshStaleEndpoints(VIEW);if(VIEW==="hud"){scheduleHudScope();if(typeof window!=="undefined"&&typeof window._opSchedule==="function")window._opSchedule();}if(VIEW==="field"&&typeof startFieldLoop==="function")startFieldLoop();}});
+document.addEventListener("visibilitychange",function(){if(document.hidden){HUD_WF_TS=0;HUD_WF_DIRTY=false;HUD_LAST_TS=0;HUD_RIDGE_ACC=0;if(typeof markHudScopeAbsent==="function")markHudScopeAbsent(true);saveCache(true);pauseLiveLink();if(typeof stopFieldLoop==="function")stopFieldLoop();}else{tickClock();resumeLiveLink();render();refreshStaleEndpoints(VIEW);if(VIEW==="hud"){scheduleHudScope();if(typeof window!=="undefined"&&typeof window._opSchedule==="function")window._opSchedule();}if(VIEW==="field"&&typeof startFieldLoop==="function")startFieldLoop();}});
 window.addEventListener("pagehide",function(){saveCache(true);});
 if(typeof syncViewCanvases==="function")syncViewCanvases(VIEW,false);
 if(loadCache()){render();if(INS)narr();}
