@@ -4156,7 +4156,7 @@ def _query_hist_phy(conn, cutoff_ts, node_id=None, local_nid=None, max_points=HI
     return out
 
 
-def hist_bundle(node_id=None):
+def hist_bundle(node_id=None, raise_db_errors=False):
     import collections, time as _t
     nowS = _t.time()
     out = {"phy": [], "cellcounts": [], "events": []}
@@ -4187,6 +4187,14 @@ def hist_bundle(node_id=None):
                 for r in lst:
                     seen_hours[hb].add((r.get("pci"), r.get("earfcn")))
             out["cellcounts"] = [[h, len(v)] for h, v in sorted(seen_hours.items())]
+    except sqlite3.DatabaseError as exc:
+        if raise_db_errors:
+            is_missing_schema = (
+                isinstance(exc, sqlite3.OperationalError)
+                and "no such table" in str(exc).lower()
+            )
+            if os.path.exists(RFDB) and not is_missing_schema:
+                raise
     except Exception:
         pass
     return out
@@ -7240,9 +7248,12 @@ class H(BaseHTTPRequestHandler):
                 payload_bytes, etag = get_graph_snapshot(
                     "hist",
                     (RFDB, node_id),
-                    lambda: hist_bundle(node_id=node_id),
+                    lambda: hist_bundle(node_id=node_id, raise_db_errors=True),
                 )
                 self._send_cached_json(payload_bytes, etag)
+            except sqlite3.DatabaseError as exc:
+                LOGGER.warning("Database error on %s: %s", path_only, exc)
+                self._send_json_error(503, "history database temporarily unavailable")
             except Exception:
                 LOGGER.exception("API error on %s", path_only)
                 self._send_json_error(500, "internal server error")
