@@ -4827,7 +4827,7 @@ class TestRfmapSoakRunnerAndHardenedGates(unittest.TestCase):
             },
         }
 
-        # 1. Invalid elapsed_sec values (NaN, Inf, -Inf, bool, None, string, missing)
+        # 1. Invalid elapsed_sec values (NaN, Inf, -Inf rejected at JSON load; bool, None, string at field check)
         for label, bad_elapsed in (
             ("nan", float("nan")),
             ("pos_inf", float("inf")),
@@ -4840,7 +4840,10 @@ class TestRfmapSoakRunnerAndHardenedGates(unittest.TestCase):
             p = dict(base, elapsed_sec=bad_elapsed)
             res = _write_and_eval(f"elapsed_{label}", p)
             self.assertEqual(res["status"], "FAIL", f"elapsed={label}: {res}")
-            self.assertIn("elapsed_sec", res["reason"])
+            if label in ("nan", "pos_inf", "neg_inf"):
+                self.assertIn("invalid json", res["reason"].lower())
+            else:
+                self.assertIn("elapsed_sec", res["reason"])
 
         missing_elapsed = dict(base)
         missing_elapsed.pop("elapsed_sec")
@@ -7323,6 +7326,97 @@ class TestRfmapNumericAndCliBoundaryValidation(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         rfmap_soak.run_soak(**kwargs)
         self.assertFalse(out_dir.exists())
+
+    def test_room_calibration_store_and_frame_loader_reject_corrupt_utf8_and_nonfinite(
+        self,
+    ) -> None:
+        case_dir = self.tmpdir / "strict_rfmap_io"
+        case_dir.mkdir()
+
+        # 1. RoomCalibrationStore.load rejects invalid UTF-8 bytes (no mutated room keys)
+        utf8_cal_path = case_dir / "utf8_corrupt_calibration.json"
+        utf8_cal_path.write_bytes(
+            b'{"schema_version": 1, "rooms": {"kit\xff\xfechen": {"calibrated": true}}}\n'
+        )
+        utf8_store = RoomCalibrationStore(utf8_cal_path)
+        self.assertIsNone(utf8_store.load())
+        reinit_cal = utf8_store.load_or_init()
+        self.assertEqual(reinit_cal["rooms"], {})
+        utf8_store.save(reinit_cal)
+        self.assertIsNotNone(utf8_store.load())
+
+        # 2. RoomCalibrationStore.load rejects NaN/Infinity/-Infinity so save() never crashes
+        for label, literal in (
+            ("nan", "NaN"),
+            ("pos_inf", "Infinity"),
+            ("neg_inf", "-Infinity"),
+        ):
+            with self.subTest(calibration_constant=label):
+                cal_path = case_dir / f"const_{label}_calibration.json"
+                cal_path.write_text(
+                    (
+                        '{"schema_version": 1, "quiet_baseline": '
+                        f'{{"aa:bb:cc:dd:ee:01": {{"mean_dbm": {literal}}}}}, "rooms": {{}}}}\n'
+                    ),
+                    encoding="utf-8",
+                )
+                store = RoomCalibrationStore(cal_path)
+                self.assertIsNone(store.load())
+                fresh = store.load_or_init()
+                store.save(fresh)
+                reloaded = store.load()
+                self.assertIsNotNone(reloaded)
+
+        # 3. load_frames_from_file rejects invalid UTF-8 and non-finite constants in JSON files
+        bad_utf8_frames = case_dir / "bad_utf8_frames.json"
+        bad_utf8_frames.write_bytes(
+            b'{"frames": [{"bssids": {"aa:bb:cc:\xff:ee:01": -55.0}}]}\n'
+        )
+        self.assertEqual(rfmap_calibrate.load_frames_from_file(bad_utf8_frames), [])
+
+        for label, literal in (
+            ("nan", "NaN"),
+            ("pos_inf", "Infinity"),
+            ("neg_inf", "-Infinity"),
+        ):
+            with self.subTest(frames_json_constant=label):
+                bad_list_json = case_dir / f"bad_list_{label}.json"
+                bad_list_json.write_text(
+                    f'[{{"bssids": {{"aa:bb:cc:dd:ee:01": {literal}}}}}]\n',
+                    encoding="utf-8",
+                )
+                self.assertEqual(
+                    rfmap_calibrate.load_frames_from_file(bad_list_json),
+                    [],
+                )
+
+                bad_obj_json = case_dir / f"bad_obj_{label}.json"
+                bad_obj_json.write_text(
+                    f'{{"frames": [{{"bssids": {{"aa:bb:cc:dd:ee:01": {literal}}}}}]}}\n',
+                    encoding="utf-8",
+                )
+                self.assertEqual(
+                    rfmap_calibrate.load_frames_from_file(bad_obj_json),
+                    [],
+                )
+
+        # 4. load_frames_from_file on .jsonl skips corrupt UTF-8 / NaN lines and preserves valid siblings
+        mixed_jsonl = case_dir / "mixed_frames.jsonl"
+        mixed_jsonl.write_bytes(
+            b'{"bssids": {"aa:bb:cc:dd:ee:01": -55.0}}\n'
+            b'{"bssids": {"aa:bb:cc:\xff:ee:01": -60.0}}\n'
+            b'{"bssids": {"aa:bb:cc:dd:ee:01": NaN}}\n'
+            b'{"bssids": {"aa:bb:cc:dd:ee:01": Infinity}}\n'
+            b'{"bssids": {"aa:bb:cc:dd:ee:01": -Infinity}}\n'
+            b'{"bssids": {"aa:bb:cc:dd:ee:01": -58.5}}\n'
+        )
+        self.assertEqual(
+            rfmap_calibrate.load_frames_from_file(mixed_jsonl),
+            [
+                {"bssids": {"aa:bb:cc:dd:ee:01": -55.0}},
+                {"bssids": {"aa:bb:cc:dd:ee:01": -58.5}},
+            ],
+        )
 
 
 if __name__ == "__main__":

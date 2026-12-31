@@ -1082,20 +1082,34 @@ def _read_regular_file_bytes(
     return raw
 
 
+def _reject_json_constant(token: str) -> Any:
+    """Reject non-standard RFC 8259 JSON constants (NaN, Infinity, -Infinity)."""
+    raise ValueError(f"non-standard JSON constant not allowed: {token}")
+
+
 def load_json_with_status(
     path: Union[str, os.PathLike[str]],
     *,
     max_bytes: int = DEFAULT_MAX_JSON_READ_BYTES,
 ) -> JsonLoadResult:
     """Load a JSON object file, distinguishing missing files from invalid/unreadable ones."""
-    raw, status, reason = _read_regular_file_bytes_with_status(
-        path, max_bytes=max_bytes
+    text_res = read_regular_file_text_with_status(
+        path,
+        max_bytes=max_bytes,
+        encoding="utf-8",
+        errors="strict",
     )
-    if status != JSON_LOAD_OK or raw is None:
-        return JsonLoadResult(status=status, data=None, reason=reason)
+    if text_res.status == FILE_READ_MISSING:
+        return JsonLoadResult(status=JSON_LOAD_MISSING, data=None, reason=None)
+    if text_res.status != FILE_READ_OK or text_res.text is None:
+        return JsonLoadResult(
+            status=JSON_LOAD_ERROR,
+            data=None,
+            reason=text_res.reason,
+        )
     path_str = os.fspath(path)
     try:
-        data = json.loads(raw.decode("utf-8", errors="replace"))
+        data = json.loads(text_res.text, parse_constant=_reject_json_constant)
     except ValueError as exc:
         return JsonLoadResult(
             status=JSON_LOAD_ERROR,
@@ -1119,14 +1133,10 @@ def load_json_opt(
     max_bytes: int = DEFAULT_MAX_JSON_READ_BYTES,
 ) -> Optional[Dict[str, Any]]:
     """Load a JSON object file if present, regular, bounded, and valid, else return None."""
-    raw = _read_regular_file_bytes(path, max_bytes=max_bytes)
-    if raw is None:
+    res = load_json_with_status(path, max_bytes=max_bytes)
+    if res.status != JSON_LOAD_OK:
         return None
-    try:
-        data = json.loads(raw.decode("utf-8", errors="replace"))
-        return data if isinstance(data, dict) else None
-    except ValueError:
-        return None
+    return res.data
 
 
 def load_jsonl(
@@ -1140,14 +1150,15 @@ def load_jsonl(
     if raw is None:
         return []
     out: List[Dict[str, Any]] = []
-    decoded = raw.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
-    for line in decoded.split("\n"):
-        text = line.strip()
-        if not text:
+    for raw_line in raw.replace(b"\r\n", b"\n").replace(b"\r", b"\n").split(b"\n"):
+        if not raw_line.strip():
             continue
         try:
-            obj = json.loads(text)
-        except json.JSONDecodeError:
+            text = raw_line.decode("utf-8", errors="strict").strip()
+            if not text:
+                continue
+            obj = json.loads(text, parse_constant=_reject_json_constant)
+        except (UnicodeDecodeError, ValueError):
             if skip_invalid:
                 continue
             raise

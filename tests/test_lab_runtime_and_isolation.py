@@ -2686,6 +2686,90 @@ class TestExpandedRuntimeAndGates(unittest.TestCase):
         self.assertEqual(len(opened_fds), 1)
         self.assertEqual(closed_fds, opened_fds)
 
+    def test_json_and_jsonl_loaders_reject_invalid_utf8_and_nonfinite_constants(
+        self,
+    ) -> None:
+        case_dir = Path(self.tmpdir) / "strict_json_loaders"
+        case_dir.mkdir()
+
+        # 1. Invalid UTF-8 bytes in JSON are rejected strictly (no U+FFFD replacement)
+        bad_utf8_json = case_dir / "bad_utf8.json"
+        bad_utf8_json.write_bytes(b'{"room": "kit\xff\xfechen"}\n')
+        utf8_res = runtime.load_json_with_status(bad_utf8_json)
+        self.assertEqual(utf8_res.status, runtime.JSON_LOAD_ERROR)
+        self.assertIsNone(utf8_res.data)
+        self.assertIn("utf-8", (utf8_res.reason or "").lower())
+        self.assertIsNone(runtime.load_json_opt(bad_utf8_json))
+
+        # 2. Non-standard JSON constants (NaN, Infinity, -Infinity) are rejected
+        for label, literal in (
+            ("nan", "NaN"),
+            ("pos_inf", "Infinity"),
+            ("neg_inf", "-Infinity"),
+        ):
+            with self.subTest(constant=label):
+                bad_const_json = case_dir / f"bad_{label}.json"
+                bad_const_json.write_text(
+                    f'{{"metric": {literal}}}\n', encoding="utf-8"
+                )
+                const_res = runtime.load_json_with_status(bad_const_json)
+                self.assertEqual(const_res.status, runtime.JSON_LOAD_ERROR)
+                self.assertIsNone(const_res.data)
+                self.assertIn("invalid json", (const_res.reason or "").lower())
+                self.assertIn(literal, const_res.reason or "")
+                self.assertIsNone(runtime.load_json_opt(bad_const_json))
+
+        # 3. Valid UTF-8 JSON object continues to load normally
+        valid_json = case_dir / "valid_utf8.json"
+        valid_json.write_text('{"room": "caf\\u00e9", "rssi": -61.5}\n', encoding="utf-8")
+        ok_res = runtime.load_json_with_status(valid_json)
+        self.assertEqual(ok_res.status, runtime.JSON_LOAD_OK)
+        self.assertEqual(ok_res.data, {"room": "café", "rssi": -61.5})
+        self.assertEqual(runtime.load_json_opt(valid_json), {"room": "café", "rssi": -61.5})
+
+        # 4. JSONL: invalid UTF-8 line is skipped with skip_invalid=True, raised with False
+        utf8_jsonl = case_dir / "bad_utf8.jsonl"
+        utf8_jsonl.write_bytes(
+            b'{"seq": 1}\n{"room": "bad\xff\xfe"}\n{"seq": 2}\n'
+        )
+        self.assertEqual(
+            runtime.load_jsonl(utf8_jsonl, skip_invalid=True),
+            [{"seq": 1}, {"seq": 2}],
+        )
+        with self.assertRaises(UnicodeDecodeError):
+            runtime.load_jsonl(utf8_jsonl, skip_invalid=False)
+
+        # 5. JSONL: truncated multi-byte UTF-8 tail line with CRLF siblings
+        truncated_tail_jsonl = case_dir / "truncated_tail.jsonl"
+        truncated_tail_jsonl.write_bytes(
+            b'{"seq": 1}\r\n{"seq": 2}\r\n{"tail": "\xe2\x82'
+        )
+        self.assertEqual(
+            runtime.load_jsonl(truncated_tail_jsonl, skip_invalid=True),
+            [{"seq": 1}, {"seq": 2}],
+        )
+        with self.assertRaises(UnicodeDecodeError):
+            runtime.load_jsonl(truncated_tail_jsonl, skip_invalid=False)
+
+        # 6. JSONL: NaN / Infinity / -Infinity lines skipped when skip_invalid=True, raised when False
+        for label, literal in (
+            ("nan", "NaN"),
+            ("pos_inf", "Infinity"),
+            ("neg_inf", "-Infinity"),
+        ):
+            with self.subTest(jsonl_constant=label):
+                const_jsonl = case_dir / f"const_{label}.jsonl"
+                const_jsonl.write_text(
+                    f'{{"seq": 1}}\n{{"seq": 2, "val": {literal}}}\n{{"seq": 3}}\n',
+                    encoding="utf-8",
+                )
+                self.assertEqual(
+                    runtime.load_jsonl(const_jsonl, skip_invalid=True),
+                    [{"seq": 1}, {"seq": 3}],
+                )
+                with self.assertRaises(ValueError):
+                    runtime.load_jsonl(const_jsonl, skip_invalid=False)
+
 
 class TestLabStructuralDriftGuard(unittest.TestCase):
     def test_no_raw_flock_or_unbounded_jsonl_appenders_outside_runtime(self) -> None:
