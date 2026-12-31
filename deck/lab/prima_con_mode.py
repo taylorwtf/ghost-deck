@@ -138,6 +138,8 @@ def read_text_no_symlink(path: PathLike) -> Tuple[Optional[str], Optional[str]]:
     except FileNotFoundError:
         return None, f"MISSING_FILE:{p_str}"
     except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            return None, f"UNSAFE_SYMLINK:{p_str}"
         return None, f"OPEN_ERROR:{exc.errno}:{p_str}"
     if stat.S_ISLNK(pre_st.st_mode):
         return None, f"UNSAFE_SYMLINK:{p_str}"
@@ -153,6 +155,8 @@ def read_text_no_symlink(path: PathLike) -> Tuple[Optional[str], Optional[str]]:
     try:
         fd = os.open(p_str, flags)
     except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            return None, f"UNSAFE_SYMLINK:{p_str}"
         if exc.errno in (errno.EISDIR, errno.ENXIO):
             return None, f"NOT_REGULAR_FILE:{p_str}"
         return None, f"OPEN_ERROR:{exc.errno}:{p_str}"
@@ -184,6 +188,8 @@ def write_text_no_symlink(path: PathLike, content: str) -> Optional[str]:
     except FileNotFoundError:
         return f"MISSING_FILE:{p_str}"
     except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            return f"UNSAFE_SYMLINK:{p_str}"
         return f"OPEN_ERROR:{exc.errno}:{p_str}"
     if stat.S_ISLNK(pre_st.st_mode):
         return f"UNSAFE_SYMLINK:{p_str}"
@@ -199,6 +205,8 @@ def write_text_no_symlink(path: PathLike, content: str) -> Optional[str]:
     try:
         fd = os.open(p_str, flags)
     except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            return f"UNSAFE_SYMLINK:{p_str}"
         if exc.errno in (errno.EISDIR, errno.ENXIO):
             return f"NOT_REGULAR_FILE:{p_str}"
         return f"OPEN_ERROR:{exc.errno}:{p_str}"
