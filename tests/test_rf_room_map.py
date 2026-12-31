@@ -5395,6 +5395,124 @@ class TestRfRoomMapNumericValidation(unittest.TestCase):
             rrm.ZONE_STANDBY,
         )
 
+        # min_var_floor & min_std_floor must be strictly positive finite non-booleans
+        standby_obs = [{"state": "STANDBY", "reason": "WARMUP", "ts_epoch": now, "bssid_vectors": []}]
+        for bad_floor in (0.0, -0.0, -0.25, float("nan"), float("inf"), float("-inf"), True, False):
+            with self.subTest(bad_min_var_floor=bad_floor):
+                with self.assertRaises(ValueError):
+                    rrm.compute_perturbation_vectors(obs, min_var_floor=bad_floor)
+                with self.assertRaises(ValueError):
+                    rrm.compute_perturbation_vectors([], min_var_floor=bad_floor)
+                with self.assertRaises(ValueError):
+                    rrm.infer_room_occupancy(obs, min_var_floor=bad_floor, now=now)
+                with self.assertRaises(ValueError):
+                    rrm.infer_room_occupancy([], min_var_floor=bad_floor, now=now)
+                with self.assertRaises(ValueError):
+                    rrm.infer_room_occupancy(standby_obs, min_var_floor=bad_floor, now=now)
+            with self.subTest(bad_min_std_floor=bad_floor):
+                with self.assertRaises(ValueError):
+                    rrm.compute_perturbation_vectors(obs, min_std_floor=bad_floor)
+                with self.assertRaises(ValueError):
+                    rrm.compute_perturbation_vectors([], min_std_floor=bad_floor)
+                with self.assertRaises(ValueError):
+                    rrm.infer_room_occupancy(obs, min_std_floor=bad_floor, now=now)
+                with self.assertRaises(ValueError):
+                    rrm.infer_room_occupancy([], min_std_floor=bad_floor, now=now)
+                with self.assertRaises(ValueError):
+                    rrm.infer_room_occupancy(standby_obs, min_std_floor=bad_floor, now=now)
+
+        # max_bssid_age_s must be non-negative finite non-boolean (0.0 allowed for strict latest-scan)
+        for bad_age in (-0.001, -6.0, float("nan"), float("inf"), float("-inf"), True, False):
+            with self.subTest(bad_max_bssid_age_s=bad_age):
+                with self.assertRaises(ValueError):
+                    rrm.compute_perturbation_vectors(obs, max_bssid_age_s=bad_age)
+                with self.assertRaises(ValueError):
+                    rrm.compute_perturbation_vectors([], max_bssid_age_s=bad_age)
+                with self.assertRaises(ValueError):
+                    rrm.infer_room_occupancy(obs, max_bssid_age_s=bad_age, now=now)
+                with self.assertRaises(ValueError):
+                    rrm.infer_room_occupancy([], max_bssid_age_s=bad_age, now=now)
+                with self.assertRaises(ValueError):
+                    rrm.infer_room_occupancy(standby_obs, max_bssid_age_s=bad_age, now=now)
+
+        # Strict latest-scan mode max_bssid_age_s=0.0 remains valid and JSON-safe
+        snap_zero_age = rrm.infer_room_occupancy(obs, max_bssid_age_s=0.0, now=now)
+        self.assertEqual(snap_zero_age["status"], "LIVE")
+        json.dumps(snap_zero_age, allow_nan=False)
+
+    def test_negative_short_var_and_baseline_var_fallback(self) -> None:
+        now = 1_750_040_050.0
+        # 20 dBm RSSI swing (no ewma_dbm, z_score=0.0) with corrupted negative short_var=-9.0
+        # must fall back to win_var (sample variance = 200.0) instead of masking movement as EMPTY
+        swing_obs = [
+            _make_obs(
+                now - 4.0,
+                [
+                    {"bssid": "aa:01", "freq_mhz": 5180, "rssi_dbm": -50.0, "short_var": 0.1, "z_score": 0.0},
+                ],
+            ),
+            _make_obs(
+                now - 2.0,
+                [
+                    {"bssid": "aa:01", "freq_mhz": 5180, "rssi_dbm": -70.0, "short_var": -9.0, "z_score": 0.0},
+                ],
+            ),
+        ]
+        vecs = rrm.compute_perturbation_vectors(swing_obs)
+        self.assertEqual(len(vecs), 1)
+        self.assertAlmostEqual(vecs[0]["short_var"], 200.0)
+        self.assertTrue(vecs[0]["active"])
+
+        snap = rrm.infer_room_occupancy(swing_obs, now=now)
+        self.assertEqual(snap["status"], "LIVE")
+        self.assertNotEqual(snap["occupancy_zone"], rrm.ZONE_EMPTY)
+        self.assertAlmostEqual(snap["perturbation_vectors"][0]["short_var"], 200.0)
+        self.assertTrue(snap["perturbation_vectors"][0]["active"])
+        json.dumps(snap, allow_nan=False)
+
+        # Boolean and non-finite short_var also fall back to win_var cleanly
+        for bad_short_var in (-9.0, True, False, float("nan"), float("inf"), float("-inf")):
+            with self.subTest(bad_short_var=bad_short_var):
+                obs_bad = [
+                    _make_obs(
+                        now - 4.0,
+                        [{"bssid": "aa:01", "freq_mhz": 5180, "rssi_dbm": -50.0, "short_var": 0.1, "z_score": 0.0}],
+                    ),
+                    _make_obs(
+                        now - 2.0,
+                        [{"bssid": "aa:01", "freq_mhz": 5180, "rssi_dbm": -70.0, "short_var": bad_short_var, "z_score": 0.0}],
+                    ),
+                ]
+                v_bad = rrm.compute_perturbation_vectors(obs_bad)
+                self.assertAlmostEqual(v_bad[0]["short_var"], 200.0)
+                self.assertTrue(v_bad[0]["active"])
+
+        # Corrupted baseline_var (negative, bool, NaN) falls back to validated min_var_floor
+        for bad_base_var in (-4.0, True, False, float("nan"), float("inf")):
+            with self.subTest(bad_base_var=bad_base_var):
+                baseline = {
+                    "status": "CALIBRATED",
+                    "links": {
+                        "aa:01": {
+                            "mean_rssi_dbm": -50.0,
+                            "baseline_var": bad_base_var,
+                            "freq_mhz": 5180,
+                            "band": rrm.BAND_5GHZ,
+                        }
+                    },
+                }
+                snap_cal = rrm.infer_room_occupancy(
+                    swing_obs,
+                    baseline=baseline,
+                    min_var_floor=0.5,
+                    min_std_floor=0.5,
+                    now=now,
+                )
+                self.assertEqual(snap_cal["status"], "LIVE")
+                self.assertTrue(snap_cal["perturbation_vectors"][0]["calibrated"])
+                self.assertTrue(snap_cal["perturbation_vectors"][0]["active"])
+                json.dumps(snap_cal, allow_nan=False)
+
     def test_readers_and_adapters_reject_staleness_bypass_params(self) -> None:
         now = 1_750_040_100.0
         bad_windows = (float("nan"), float("inf"), float("-inf"), 0.0, -10.0, True, False)

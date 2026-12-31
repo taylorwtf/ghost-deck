@@ -74,8 +74,10 @@ try:
     from deck.lab.validation import (
         argparse_bounded_float,
         argparse_positive_float,
+        parse_non_negative_float,
         require_bounded_float,
         require_int,
+        require_non_negative_float,
         require_positive_float,
     )
 except ImportError:  # pragma: no cover - direct script execution inside chroot
@@ -85,8 +87,10 @@ except ImportError:  # pragma: no cover - direct script execution inside chroot
     from validation import (  # type: ignore
         argparse_bounded_float,
         argparse_positive_float,
+        parse_non_negative_float,
         require_bounded_float,
         require_int,
+        require_non_negative_float,
         require_positive_float,
     )
 
@@ -1643,7 +1647,10 @@ def compute_perturbation_vectors(
     max_bssid_age_s: float = DEFAULT_BSSID_MAX_AGE_S,
 ) -> List[Dict[str, Any]]:
     """Compute normalized band- and width-weighted perturbation vectors per BSSID."""
+    valid_min_var_floor = require_positive_float(min_var_floor, "min_var_floor")
+    valid_min_std_floor = require_positive_float(min_std_floor, "min_std_floor")
     valid_link_threshold = require_positive_float(link_threshold, "link_threshold")
+    valid_max_bssid_age_s = require_non_negative_float(max_bssid_age_s, "max_bssid_age_s")
     if not observations:
         return []
 
@@ -1692,7 +1699,7 @@ def compute_perturbation_vectors(
     if not latest_by_bssid:
         return []
 
-    max_age = float(max_bssid_age_s)
+    max_age = valid_max_bssid_age_s
     results: List[Dict[str, Any]] = []
     for bssid in sorted(latest_by_bssid.keys()):
         bssid_ts = last_seen_ts_by_bssid.get(bssid)
@@ -1711,7 +1718,7 @@ def compute_perturbation_vectors(
         vals = series_by_bssid[bssid]
         rssi = float(latest["rssi_dbm"])
         _, win_var = _sample_mean_var(vals)
-        short_var = _coerce_float(latest.get("short_var"))
+        short_var = parse_non_negative_float(latest.get("short_var"))
         effective_var = short_var if short_var is not None else win_var
 
         base_rec = base_links.get(bssid) if isinstance(base_links, Mapping) else None
@@ -1735,12 +1742,12 @@ def compute_perturbation_vectors(
 
         base_mean = _coerce_float(base_rec.get("mean_rssi_dbm")) if isinstance(base_rec, Mapping) else None
         if base_mean is not None:
-            raw_base_var = _coerce_float(base_rec.get("baseline_var"))
-            if raw_base_var is not None and raw_base_var >= 0.0:
-                base_var = max(raw_base_var, float(min_var_floor))
+            raw_base_var = parse_non_negative_float(base_rec.get("baseline_var"))
+            if raw_base_var is not None:
+                base_var = max(raw_base_var, valid_min_var_floor)
             else:
-                base_var = float(min_var_floor)
-            base_std = max(math.sqrt(base_var), float(min_std_floor))
+                base_var = valid_min_var_floor
+            base_std = max(math.sqrt(base_var), valid_min_std_floor)
             delta_rssi = rssi - base_mean
             excess_var_ratio = max(0.0, effective_var - base_var) / base_var
             z_from_base = abs(delta_rssi) / base_std
@@ -1750,10 +1757,10 @@ def compute_perturbation_vectors(
         else:
             ewma = _coerce_float(latest.get("ewma_dbm"))
             delta_rssi = (rssi - ewma) if ewma is not None else 0.0
-            var_floor = max(float(min_var_floor), 0.25)
+            var_floor = max(valid_min_var_floor, 0.25)
             excess_var_ratio = max(0.0, effective_var - var_floor) / var_floor
             obs_z = abs(_coerce_float(latest.get("z_score")) or 0.0)
-            norm_z = max(abs(delta_rssi) / max(float(min_std_floor), 0.5), obs_z)
+            norm_z = max(abs(delta_rssi) / max(valid_min_std_floor, 0.5), obs_z)
             calibrated = False
 
         # Normalized perturbation magnitude: combines excess variance ratio and deviation z-score
@@ -2084,6 +2091,8 @@ def infer_room_occupancy(
     now: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Run full multi-BSSID perturbation, correlation, zone clustering, and radio fusion."""
+    valid_min_var_floor = require_positive_float(min_var_floor, "min_var_floor")
+    valid_min_std_floor = require_positive_float(min_std_floor, "min_std_floor")
     valid_link_threshold = require_positive_float(link_threshold, "link_threshold")
     valid_corr_threshold = require_bounded_float(
         corr_threshold,
@@ -2092,6 +2101,7 @@ def infer_room_occupancy(
         max_value=1.0,
         clamp=False,
     )
+    valid_max_bssid_age_s = require_non_negative_float(max_bssid_age_s, "max_bssid_age_s")
     ts_now = time.time() if now is None else float(now)
 
     adapters: Dict[str, Dict[str, Any]] = {
@@ -2167,10 +2177,10 @@ def infer_room_occupancy(
         live_observations,
         baseline=baseline,
         phy_metadata=phy_metadata,
-        min_var_floor=min_var_floor,
-        min_std_floor=min_std_floor,
+        min_var_floor=valid_min_var_floor,
+        min_std_floor=valid_min_std_floor,
         link_threshold=valid_link_threshold,
-        max_bssid_age_s=max_bssid_age_s,
+        max_bssid_age_s=valid_max_bssid_age_s,
     )
     if not pert_vecs:
         return {
