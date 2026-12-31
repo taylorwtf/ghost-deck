@@ -1134,7 +1134,7 @@ class TestHudScopeHoverAndKeyboardBrowser(unittest.TestCase):
             self.assertEqual(setup["pill"]["label"], "+3 LOCK")
             self.assertEqual(
                 setup["pill"]["cycleKeys"],
-                ["w:aa:bb:cc:99:00:03", "w:aa:bb:cc:99:00:04", "w:aa:bb:cc:99:00:05"],
+                ["w:aa:bb:cc:99:00:02", "w:aa:bb:cc:99:00:03", "w:aa:bb:cc:99:00:05"],
             )
             self.assertEqual(setup["pillCursor"], "pointer")
             self.assertEqual(setup["expandedCursor"], "pointer")
@@ -1166,15 +1166,15 @@ class TestHudScopeHoverAndKeyboardBrowser(unittest.TestCase):
                     }"""
                 )
 
-            # Click 1 pins LOCK_03 (+3 LOCK · 1/3)
+            # Click 1 pins LOCK_02 (+3 LOCK · 1/3)
             click1 = click_pill_and_read()
-            self.assertEqual(click1["pinned"], "w:aa:bb:cc:99:00:03")
+            self.assertEqual(click1["pinned"], "w:aa:bb:cc:99:00:02")
             self.assertIsNone(click1["hover"])
-            self.assertEqual(click1["hi"], ["w:aa:bb:cc:99:00:03"])
+            self.assertEqual(click1["hi"], ["w:aa:bb:cc:99:00:02"])
             self.assertEqual(click1["pillLabel"], "+3 LOCK \u00b7 1/3")
             self.assertEqual(click1["drawerDisplay"], "none")
             self.assertIsNotNone(click1["nextKeys"])
-            self.assertNotIn("w:aa:bb:cc:99:00:03", click1["nextKeys"])
+            self.assertNotIn("w:aa:bb:cc:99:00:02", click1["nextKeys"])
 
             # Moving pointer 5px below the pill and dispatching mouseleave must preserve pinned lock & #cb .row.hi
             after_move = page.evaluate(
@@ -1199,16 +1199,16 @@ class TestHudScopeHoverAndKeyboardBrowser(unittest.TestCase):
                 }""",
                 {"emptyX": setup["emptyCanvasCssX"], "belowY": setup["belowPillCssY"]},
             )
-            self.assertEqual(after_move["pinned"], "w:aa:bb:cc:99:00:03")
+            self.assertEqual(after_move["pinned"], "w:aa:bb:cc:99:00:02")
             self.assertIsNone(after_move["hover"])
-            self.assertEqual(after_move["hi"], ["w:aa:bb:cc:99:00:03"])
+            self.assertEqual(after_move["hi"], ["w:aa:bb:cc:99:00:02"])
             self.assertEqual(after_move["cursorBelow"], "")
             self.assertEqual(after_move["pillLabel"], "+3 LOCK \u00b7 1/3")
 
-            # Click 2 -> LOCK_04 (+3 LOCK · 2/3)
+            # Click 2 -> LOCK_03 (+3 LOCK · 2/3)
             click2 = click_pill_and_read()
-            self.assertEqual(click2["pinned"], "w:aa:bb:cc:99:00:04")
-            self.assertEqual(click2["hi"], ["w:aa:bb:cc:99:00:04"])
+            self.assertEqual(click2["pinned"], "w:aa:bb:cc:99:00:03")
+            self.assertEqual(click2["hi"], ["w:aa:bb:cc:99:00:03"])
             self.assertEqual(click2["pillLabel"], "+3 LOCK \u00b7 2/3")
             self.assertEqual(click2["drawerDisplay"], "none")
             self.assertIsNotNone(click2["nextKeys"])
@@ -1270,10 +1270,10 @@ class TestHudScopeHoverAndKeyboardBrowser(unittest.TestCase):
             self.assertEqual(click_below["pillLabel"], "+3 LOCK")
             self.assertEqual(click_below["drawerDisplay"], "none")
 
-            # Next tap re-enters cycle at LOCK_03 (+3 LOCK · 1/3)
+            # Next tap re-enters cycle at LOCK_02 (+3 LOCK · 1/3)
             repin1 = click_pill_and_read()
-            self.assertEqual(repin1["pinned"], "w:aa:bb:cc:99:00:03")
-            self.assertEqual(repin1["hi"], ["w:aa:bb:cc:99:00:03"])
+            self.assertEqual(repin1["pinned"], "w:aa:bb:cc:99:00:02")
+            self.assertEqual(repin1["hi"], ["w:aa:bb:cc:99:00:02"])
             self.assertEqual(repin1["pillLabel"], "+3 LOCK \u00b7 1/3")
 
             # Clicking empty canvas clears HUD_PINNED_LOCK and #cb .row.hi
@@ -1322,11 +1322,11 @@ class TestHudScopeHoverAndKeyboardBrowser(unittest.TestCase):
             self.assertEqual(
                 sleep_cycle,
                 [
+                    "w:aa:bb:cc:99:00:02",
                     "w:aa:bb:cc:99:00:03",
-                    "w:aa:bb:cc:99:00:04",
                     "w:aa:bb:cc:99:00:05",
                     None,
-                    "w:aa:bb:cc:99:00:03",
+                    "w:aa:bb:cc:99:00:02",
                 ],
             )
 
@@ -1413,7 +1413,7 @@ class TestHudScopeHoverAndKeyboardBrowser(unittest.TestCase):
                     ["w:aa:bb:cc:99:00:07", "w:aa:bb:cc:99:00:08"]
                     if width == 1280
                     else [
-                        "w:aa:bb:cc:99:00:05",
+                        "w:aa:bb:cc:99:00:03",
                         "w:aa:bb:cc:99:00:06",
                         "w:aa:bb:cc:99:00:07",
                         "w:aa:bb:cc:99:00:08",
@@ -1726,12 +1726,14 @@ class TestHudScopeHoverAndKeyboardBrowser(unittest.TestCase):
                         { bssid: "aa:bb:cc:52:00:01", ssid: "W1", mhz: 5825, chan: 165, rssi: -20, first: nowSec - 60, last: nowSec },
                         { bssid: "aa:bb:cc:52:00:02", ssid: "W2", mhz: 5785, chan: 157, rssi: -25, first: nowSec - 60, last: nowSec },
                         { bssid: "aa:bb:cc:52:00:03", ssid: "W3", mhz: 2412, chan: 1, rssi: -30, first: nowSec - 60, last: nowSec },
-                        { bssid: "aa:bb:cc:52:00:04", ssid: "W4", mhz: 2462, chan: 11, rssi: -35, first: nowSec - 60, last: nowSec },
-                        { bssid: "aa:bb:cc:52:00:05", ssid: "W5", mhz: 900, chan: 1, rssi: -65, first: nowSec - 60, last: nowSec }
+                        { bssid: "aa:bb:cc:52:00:04", ssid: "W4", mhz: 2462, chan: 11, rssi: -35, first: nowSec - 60, last: nowSec }
                     ];
                     // Add dense unwatched markers across 5 GHz and upper-2.4 GHz so W2 fails slotHits
-                    // while W1, W3, and W4 fit in callout boxes.
-                    var crowdFreqs = [2452, 2462, 2472, 5180, 5240, 5320, 5500, 5600, 5700, 5745, 5785, 5825];
+                    // while W1, W3, W4, and Band-A LTE W5 fit in callout boxes.
+                    var lte = [
+                        { pci: 505, earfcn: 1950, rsrp: -65, t: nowSec }
+                    ];
+                    var crowdFreqs = [5180, 5240, 5320, 5500, 5600, 5700, 5745, 5785, 5825];
                     var crowdRssis = [-18, -28, -38, -48, -58, -68, -78, -88];
                     var ci = 10;
                     for (var fi = 0; fi < crowdFreqs.length; fi++) {
@@ -1754,7 +1756,7 @@ class TestHudScopeHoverAndKeyboardBrowser(unittest.TestCase):
                         "w:aa:bb:cc:52:00:02": 1,
                         "w:aa:bb:cc:52:00:03": 1,
                         "w:aa:bb:cc:52:00:04": 1,
-                        "w:aa:bb:cc:52:00:05": 1
+                        "c:505": 1
                     };
                     window.WATCH = watch;
                     window.HUD_HOVER = null;
@@ -1763,7 +1765,7 @@ class TestHudScopeHoverAndKeyboardBrowser(unittest.TestCase):
                     window.HISTS = {};
                     window.M = {
                         ts: nowSec,
-                        state: { lte_cells: [] },
+                        state: { lte_cells: lte },
                         watchdog: { alerts: [] },
                         wifi: wifi,
                         cells: []
@@ -1812,11 +1814,11 @@ class TestHudScopeHoverAndKeyboardBrowser(unittest.TestCase):
             first_pin = res["firstPin"]
             second_unpin = res["secondUnpin"]
 
-            # Lower-ranked W5 is boxed while higher-ranked W2 is skipped by slotHits
-            self.assertIn("[LOCK] W5", initial["labels"])
+            # Lower-ranked Band-A LTE PCI 505 is boxed while higher-ranked W2 is skipped by slotHits
+            self.assertTrue(any("505" in lbl for lbl in initial["labels"]), f"Expected Band-A PCI 505 boxed, got {initial['labels']}")
             self.assertNotIn("[LOCK] W2", initial["labels"])
             self.assertEqual(initial["cycleKeys"], ["w:aa:bb:cc:52:00:02"])
-            self.assertNotIn("w:aa:bb:cc:52:00:05", initial["cycleKeys"])
+            self.assertNotIn("c:505", initial["cycleKeys"])
             self.assertEqual(initial["cycleKeys"], initial["keys"])
             self.assertEqual(initial["pillLabel"], "+1 LOCK")
 
@@ -2273,10 +2275,10 @@ class TestHudScopeHoverAndKeyboardBrowser(unittest.TestCase):
             self.assertEqual(res["afterPillHover"]["pillLabel"], "+2 LOCK")
             self.assertEqual(
                 res["afterPillHover"]["cycleKeys"],
-                ["w:aa:bb:cc:bb:00:03", "w:aa:bb:cc:bb:00:04"],
+                ["w:aa:bb:cc:bb:00:02", "w:aa:bb:cc:bb:00:04"],
             )
 
-            self.assertEqual(res["click1"]["pinned"], "w:aa:bb:cc:bb:00:03")
+            self.assertEqual(res["click1"]["pinned"], "w:aa:bb:cc:bb:00:02")
             self.assertEqual(res["click1"]["pillLabel"], "+2 LOCK \u00b7 1/2")
             self.assertEqual(res["click2"]["pinned"], "w:aa:bb:cc:bb:00:04")
             self.assertEqual(res["click2"]["pillLabel"], "+2 LOCK \u00b7 2/2")

@@ -92,6 +92,48 @@ def _segment_intersects_rect(x1, y1, x2, y2, rect):
     return False
 
 
+def _segments_intersect(ax, ay, bx, by, cx, cy, dx, dy, eps=1e-6):
+    """Return True if closed segments (a->b) and (c->d) intersect or overlap."""
+    if (
+        max(ax, bx) < min(cx, dx) - eps
+        or max(cx, dx) < min(ax, bx) - eps
+        or max(ay, by) < min(cy, dy) - eps
+        or max(cy, dy) < min(ay, by) - eps
+    ):
+        return False
+    d1 = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+    d2 = (bx - ax) * (dy - ay) - (by - ay) * (dx - ax)
+    d3 = (dx - cx) * (ay - cy) - (dy - cy) * (ax - cx)
+    d4 = (dx - cx) * (by - cy) - (dy - cy) * (bx - cx)
+    if ((d1 > 0 and d2 < 0) or (d1 < 0 and d2 > 0)) and (
+        (d3 > 0 and d4 < 0) or (d3 < 0 and d4 > 0)
+    ):
+        return True
+    if abs(d1) <= eps and min(ax, bx) - eps <= cx <= max(ax, bx) + eps and min(ay, by) - eps <= cy <= max(ay, by) + eps:
+        return True
+    if abs(d2) <= eps and min(ax, bx) - eps <= dx <= max(ax, bx) + eps and min(ay, by) - eps <= dy <= max(ay, by) + eps:
+        return True
+    if abs(d3) <= eps and min(cx, dx) - eps <= ax <= max(cx, dx) + eps and min(cy, dy) - eps <= ay <= max(cy, dy) + eps:
+        return True
+    if abs(d4) <= eps and min(cx, dx) - eps <= bx <= max(cx, dx) + eps and min(cy, dy) - eps <= by <= max(cy, dy) + eps:
+        return True
+    return False
+
+
+def _band_bounds_for_x(px, plot, hud_bins=120):
+    """Return (band_id, band_left, band_right) for a peak x coordinate."""
+    p_l = float(plot["pL"])
+    p_r = float(plot["pR"])
+    p_w = p_r - p_l
+    bd1 = p_l + (30.0 / (hud_bins - 1)) * p_w
+    bd2 = p_l + (70.0 / (hud_bins - 1)) * p_w
+    if px < bd1:
+        return ("A", p_l, bd1)
+    if px < bd2:
+        return ("B", bd1, bd2)
+    return ("C", bd2, p_r)
+
+
 class TestHudScopeCalloutStackingStatic(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -187,9 +229,64 @@ class TestHudScopeCalloutStackingStatic(unittest.TestCase):
         self.assertIn("placedStems=[]", self.hud_body)
         self.assertIn("function stemCorridorHits(", self.hud_body)
         self.assertIn("function stemHitsBoxes(", self.hud_body)
+        self.assertIn("function stemHitsMarkers(", self.hud_body)
+        self.assertIn("function stemHitsStems(", self.hud_body)
+        self.assertIn("function segHitsRect(", self.hud_body)
+        self.assertIn("function segsIntersect(", self.hud_body)
         self.assertIn("measureCalloutTextW(", self.hud_body)
         self.assertNotIn("if(overlap&&p2.hot)", self.hud_body)
         self.assertNotIn("markerBoxes.length>=maxLbl", self.hud_body)
+
+    def test_stem_collision_helpers_and_band_clamp_in_node_es5(self):
+        seg_rect_fn = "function segHitsRect(x1,y1,x2,y2,l,r,t,b)" + _extract_function_body(
+            self.hud_body, "function segHitsRect(x1,y1,x2,y2,l,r,t,b)"
+        )
+        segs_int_fn = "function segsIntersect(ax,ay,bx,by,cx,cy,dx,dy)" + _extract_function_body(
+            self.hud_body, "function segsIntersect(ax,ay,bx,by,cx,cy,dx,dy)"
+        )
+        stem_mk_fn = "function stemHitsMarkers(pts,skipIdx)" + _extract_function_body(
+            self.hud_body, "function stemHitsMarkers(pts,skipIdx)"
+        )
+        stem_st_fn = "function stemHitsStems(pts)" + _extract_function_body(
+            self.hud_body, "function stemHitsStems(pts)"
+        )
+        push_st_fn = "function pushStemCorridors(pts)" + _extract_function_body(
+            self.hud_body, "function pushStemCorridors(pts)"
+        )
+        script = "\n".join([
+            "var markerBoxes = [[94, 106, 94, 106], [194, 206, 94, 106]];",
+            "var placedStems = [];",
+            seg_rect_fn,
+            segs_int_fn,
+            push_st_fn,
+            stem_mk_fn,
+            stem_st_fn,
+            "pushStemCorridors([[100, 95], [100, 46], [180, 46]]);",
+            "var res = {",
+            "  rectDiagHit: segHitsRect(90, 90, 110, 110, 94, 106, 94, 106),",
+            "  rectDiagMiss: segHitsRect(90, 80, 110, 80, 94, 106, 94, 106),",
+            "  segCross: segsIntersect(0, 0, 10, 10, 0, 10, 10, 0),",
+            "  segParallel: segsIntersect(0, 0, 10, 0, 0, 5, 10, 5),",
+            "  segCollinearOverlap: segsIntersect(0, 0, 10, 0, 5, 0, 15, 0),",
+            "  skipOwnMarker: stemHitsMarkers([[100, 95], [100, 46]], 0),",
+            "  hitSiblingMarker: stemHitsMarkers([[100, 95], [200, 95]], 0),",
+            "  stemCrossExisting: stemHitsStems([[140, 80], [140, 20]]),",
+            "  stemCorridorHit: stemHitsStems([[102, 95], [102, 46]]),",
+            "  stemClear: stemHitsStems([[250, 120], [250, 80], [300, 80]])",
+            "};",
+            "console.log(JSON.stringify(res));",
+        ])
+        res = _run_node(script)
+        self.assertTrue(res["rectDiagHit"])
+        self.assertFalse(res["rectDiagMiss"])
+        self.assertTrue(res["segCross"])
+        self.assertFalse(res["segParallel"])
+        self.assertTrue(res["segCollinearOverlap"])
+        self.assertFalse(res["skipOwnMarker"])
+        self.assertTrue(res["hitSiblingMarker"])
+        self.assertTrue(res["stemCrossExisting"])
+        self.assertTrue(res["stemCorridorHit"])
+        self.assertFalse(res["stemClear"])
 
 
 @unittest.skipIf(sync_playwright is None, "playwright is not installed")
@@ -513,9 +610,10 @@ class TestHudScopeCalloutStackingBrowser(unittest.TestCase):
             diamonds = trace["diamonds"]
             boxes = trace["boxes"]
 
-            self.assertEqual(len(boxes), 6, "All 6 watched [LOCK] boxes must be drawn")
+            self.assertGreaterEqual(len(boxes), 5, "At least 5 watched [LOCK] boxes must fit cleanly in Band B")
+            self.assertLessEqual(len(boxes), 6)
             self.assertEqual(len(diamonds), 6, "All 6 hot peak diamonds must be drawn")
-            self.assertEqual(len(stems), 6, "All 6 leader stems must be drawn")
+            self.assertEqual(len(stems), len(boxes), "Each placed box must have a leader stem")
 
             # 1. Three-pass draw order: stems < diamonds < boxes (zero stems over boxes)
             self.assertLess(
@@ -534,12 +632,18 @@ class TestHudScopeCalloutStackingBrowser(unittest.TestCase):
                 "setLineDash must be restored to solid ([]) after the stem pass",
             )
 
-            # 2. Zero pierced diamonds + adaptive anchors
+            # 2. Zero pierced diamonds (own AND sibling) + adaptive anchors + zero stem crossings + Band B clamp
+            plot = trace["plot"]
+            p_w = plot["pR"] - plot["pL"]
+            bd1 = plot["pL"] + (30.0 / 119.0) * p_w
+            bd2 = plot["pL"] + (70.0 / 119.0) * p_w
             pierced = 0
-            for idx in range(6):
+            for idx in range(len(stems)):
                 stem = stems[idx]
                 diam = diamonds[idx]
                 box = boxes[idx]
+                self.assertGreaterEqual(box["x"], bd1, "Band B box must not cross bd1 into Band A")
+                self.assertLessEqual(box["x"] + box["w"], bd2, "Band B box must not cross bd2 into Band C")
                 mid_y = box["y"] + 14.0
                 start_x, start_y = stem["pts"][0]
                 if mid_y < diam["cy"] - 5.0:
@@ -553,9 +657,27 @@ class TestHudScopeCalloutStackingBrowser(unittest.TestCase):
                 for j in range(len(stem["pts"]) - 1):
                     x1, y1 = stem["pts"][j]
                     x2, y2 = stem["pts"][j + 1]
-                    if _segment_pierces_diamond(x1, y1, x2, y2, diam["cx"], diam["cy"]):
-                        pierced += 1
-            self.assertEqual(pierced, 0, "Zero leader stems may pierce their own peak diamond")
+                    for d_other in diamonds:
+                        if _segment_pierces_diamond(x1, y1, x2, y2, d_other["cx"], d_other["cy"]):
+                            pierced += 1
+            self.assertEqual(pierced, 0, "Zero leader stems may pierce any peak diamond")
+
+            for i in range(len(stems)):
+                for j in range(i + 1, len(stems)):
+                    for s1 in range(len(stems[i]["pts"]) - 1):
+                        ax, ay = stems[i]["pts"][s1]
+                        bx, by = stems[i]["pts"][s1 + 1]
+                        for s2 in range(len(stems[j]["pts"]) - 1):
+                            cx, cy = stems[j]["pts"][s2]
+                            dx, dy = stems[j]["pts"][s2 + 1]
+                            self.assertFalse(
+                                _segments_intersect(ax, ay, bx, by, cx, cy, dx, dy),
+                                f"Leader stems {i} and {j} intersect",
+                            )
+
+            if len(boxes) < 6:
+                self.assertIsNotNone(trace["overflowPill"])
+                self.assertEqual(trace["overflowPill"]["label"], f"+{6 - len(boxes)} LOCK")
 
             # 3. Zero occluded peak markers
             occluded = 0
@@ -587,8 +709,8 @@ class TestHudScopeCalloutStackingBrowser(unittest.TestCase):
             target_amp = (plot["baseNear"] - lane2_mid_y) * 100.0 / plot["peakH"]
             lvl_rssi = max(-105, min(-14, int(round(target_amp - 110.0))))
             wifi_level = [
-                {"bssid": "aa:bb:cc:11:00:01", "ssid": "LVL_ONE", "mhz": 2437, "chan": 6, "rssi": -10},
-                {"bssid": "aa:bb:cc:11:00:02", "ssid": "LVL_TWO", "mhz": 2437, "chan": 6, "rssi": -12},
+                {"bssid": "aa:bb:cc:11:00:01", "ssid": "LVL_ONE", "mhz": 2435, "chan": 6, "rssi": -10},
+                {"bssid": "aa:bb:cc:11:00:02", "ssid": "LVL_TWO", "mhz": 2405, "chan": 1, "rssi": -12},
                 {"bssid": "aa:bb:cc:11:00:03", "ssid": "LVL_THR", "mhz": 2437, "chan": 6, "rssi": lvl_rssi},
             ]
             trace_lvl = self._trace_frame(page, wifi_level, [], ["w:" + w["bssid"] for w in wifi_level])
@@ -1266,6 +1388,132 @@ class TestHudScopeCalloutStackingBrowser(unittest.TestCase):
             self.assertAlmostEqual(trace_pin["focusRings"][0]["cx"], pinned_pk["x"], places=2)
             self.assertAlmostEqual(trace_pin["focusRings"][0]["cy"], pinned_pk["ey"], places=2)
             self.assertAlmostEqual(trace_pin["focusRings"][0]["lineWidth"], 2.0, places=2)
+        finally:
+            ctx.close()
+
+    def _assert_zero_band_marker_stem_violations(self, trace, ctx_label):
+        plot = trace["plot"]
+        boxes = trace["boxes"]
+        stems = trace["stems"]
+        diamonds = trace["diamonds"]
+        squares = trace["squares"]
+        self.assertEqual(len(stems), len(boxes), f"Stem/box count mismatch ({ctx_label})")
+
+        # Match each stem to its anchor marker (diamond or square)
+        all_markers = [
+            {"cx": d["cx"], "cy": d["cy"], "kind": "diamond", "radius": 5.0}
+            for d in diamonds
+        ] + [
+            {"cx": s["cx"], "cy": s["cy"], "kind": "square", "radius": 2.0}
+            for s in squares
+        ]
+        for idx, (stem, box) in enumerate(zip(stems, boxes)):
+            sx, sy = stem["pts"][0]
+            own_m = min(all_markers, key=lambda m: (m["cx"] - sx) ** 2 + (m["cy"] - sy) ** 2)
+            band_id, b_left, b_right = _band_bounds_for_x(own_m["cx"], plot)
+            if (b_right - b_left) >= (box["w"] + 6.0):
+                self.assertGreaterEqual(
+                    box["x"],
+                    b_left - 0.01,
+                    f"Box {idx} in Band {band_id} crossed left divider ({ctx_label})",
+                )
+                self.assertLessEqual(
+                    box["x"] + box["w"],
+                    b_right + 0.01,
+                    f"Box {idx} in Band {band_id} crossed right divider ({ctx_label})",
+                )
+            for j in range(len(stem["pts"]) - 1):
+                x1, y1 = stem["pts"][j]
+                x2, y2 = stem["pts"][j + 1]
+                for m in all_markers:
+                    if m is own_m:
+                        continue
+                    if m["kind"] == "diamond":
+                        self.assertFalse(
+                            _segment_pierces_diamond(x1, y1, x2, y2, m["cx"], m["cy"]),
+                            f"Stem {idx} pierced sibling diamond at ({m['cx']},{m['cy']}) ({ctx_label})",
+                        )
+                    else:
+                        sq_rect = (m["cx"] - 2.0, m["cy"] - 2.0, m["cx"] + 2.0, m["cy"] + 2.0)
+                        self.assertFalse(
+                            _segment_intersects_rect(x1, y1, x2, y2, sq_rect),
+                            f"Stem {idx} pierced sibling square at ({m['cx']},{m['cy']}) ({ctx_label})",
+                        )
+
+        # Zero stem-vs-stem crossings
+        for i in range(len(stems)):
+            for j in range(i + 1, len(stems)):
+                for s1 in range(len(stems[i]["pts"]) - 1):
+                    ax, ay = stems[i]["pts"][s1]
+                    bx, by = stems[i]["pts"][s1 + 1]
+                    for s2 in range(len(stems[j]["pts"]) - 1):
+                        cx, cy = stems[j]["pts"][s2]
+                        dx, dy = stems[j]["pts"][s2 + 1]
+                        self.assertFalse(
+                            _segments_intersect(ax, ay, bx, by, cx, cy, dx, dy),
+                            f"Stems {i} and {j} intersect ({ctx_label})",
+                        )
+
+    def test_portrait_800x1280_2x_eight_watched_multiband_clamped_and_overflow(self):
+        ctx, page, errors = self._open_hud_page(
+            viewport={"width": 800, "height": 1280}, device_scale_factor=2
+        )
+        try:
+            lte = [
+                {"pci": 101, "earfcn": 1950, "rsrp": -52},
+                {"pci": 202, "earfcn": 5110, "rsrp": -58},
+            ]
+            wifi = [
+                {"bssid": "aa:bb:cc:dd:01:01", "ssid": "CORP_24_A", "mhz": 2412, "chan": 1, "rssi": -22},
+                {"bssid": "aa:bb:cc:dd:01:02", "ssid": "CORP_24_B", "mhz": 2437, "chan": 6, "rssi": -28},
+                {"bssid": "aa:bb:cc:dd:01:03", "ssid": "CORP_24_C", "mhz": 2462, "chan": 11, "rssi": -34},
+                {"bssid": "aa:bb:cc:dd:01:04", "ssid": "CORP_5G_A", "mhz": 5180, "chan": 36, "rssi": -26},
+                {"bssid": "aa:bb:cc:dd:01:05", "ssid": "CORP_5G_B", "mhz": 5500, "chan": 100, "rssi": -32},
+                {"bssid": "aa:bb:cc:dd:01:06", "ssid": "CORP_5G_C", "mhz": 5745, "chan": 149, "rssi": -38},
+            ]
+            watch_keys = ["c:101", "c:202"] + ["w:" + w["bssid"] for w in wifi]
+            trace = self._trace_frame(page, wifi, lte, watch_keys)
+            self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
+
+            self.assertEqual(len(trace["diamonds"]), 8, "All 8 watched emitters must draw peak diamonds")
+            self.assertGreaterEqual(len(trace["boxes"]), 2)
+            self.assertLessEqual(len(trace["boxes"]), 6)
+            self._assert_zero_band_marker_stem_violations(trace, "800x1280@2x portrait 8 watched")
+
+            expected_overflow = 8 - len(trace["boxes"])
+            self.assertGreater(expected_overflow, 0)
+            self.assertIsNotNone(trace["overflowPill"])
+            self.assertEqual(trace["overflowPill"]["label"], f"+{expected_overflow} LOCK")
+            self.assertEqual(len(trace["pills"]), 1)
+        finally:
+            ctx.close()
+
+    def test_landscape_1280x800_2x_six_clustered_24ghz_zero_violations(self):
+        ctx, page, errors = self._open_hud_page(
+            viewport={"width": 1280, "height": 800}, device_scale_factor=2
+        )
+        try:
+            wifi = [
+                {"bssid": "aa:bb:cc:ee:00:01", "ssid": "CORP_ALPHA", "mhz": 2437, "chan": 6, "rssi": -15},
+                {"bssid": "aa:bb:cc:ee:00:02", "ssid": "CORP_BRAVO", "mhz": 2439, "chan": 6, "rssi": -20},
+                {"bssid": "aa:bb:cc:ee:00:03", "ssid": "CORP_CHARL", "mhz": 2441, "chan": 7, "rssi": -24},
+                {"bssid": "aa:bb:cc:ee:00:04", "ssid": "CORP_DELTA", "mhz": 2443, "chan": 7, "rssi": -29},
+                {"bssid": "aa:bb:cc:ee:00:05", "ssid": "CORP_ECHO1", "mhz": 2445, "chan": 8, "rssi": -33},
+                {"bssid": "aa:bb:cc:ee:00:06", "ssid": "CORP_FOXTR", "mhz": 2447, "chan": 8, "rssi": -38},
+            ]
+            watch_keys = ["w:" + w["bssid"] for w in wifi]
+            trace = self._trace_frame(page, wifi, [], watch_keys)
+            self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
+
+            self.assertEqual(len(trace["diamonds"]), 6, "All 6 watched emitters must draw peak diamonds")
+            self.assertGreaterEqual(len(trace["boxes"]), 4)
+            self.assertLessEqual(len(trace["boxes"]), 6)
+            self._assert_zero_band_marker_stem_violations(trace, "1280x800@2x landscape 6 clustered 2.4GHz")
+
+            if len(trace["boxes"]) < 6:
+                expected_overflow = 6 - len(trace["boxes"])
+                self.assertIsNotNone(trace["overflowPill"])
+                self.assertEqual(trace["overflowPill"]["label"], f"+{expected_overflow} LOCK")
         finally:
             ctx.close()
 

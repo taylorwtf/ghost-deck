@@ -4530,8 +4530,43 @@ function hudScopeLoop(){if(VIEW!=="hud"||document.hidden){HUD_LAST_TS=0;HUD_RIDG
  function pushStemCorridors(pts){
   for(var si=0;si+1<pts.length;si++){
    var x1=pts[si][0],y1=pts[si][1],x2=pts[si+1][0],y2=pts[si+1][1];
-   placedStems.push([Math.min(x1,x2)-4,Math.max(x1,x2)+4,Math.min(y1,y2)-4,Math.max(y1,y2)+4]);
+   placedStems.push([Math.min(x1,x2)-4,Math.max(x1,x2)+4,Math.min(y1,y2)-4,Math.max(y1,y2)+4,x1,y1,x2,y2]);
   }
+ }
+ function segHitsRect(x1,y1,x2,y2,l,r,t,b){
+  if(Math.max(x1,x2)<l||Math.min(x1,x2)>r||Math.max(y1,y2)<t||Math.min(y1,y2)>b)return false;
+  var dx=x2-x1,dy=y2-y1,t0=0,t1=1,u;
+  if(dx===0){if(x1<l||x1>r)return false;}
+  else{
+   u=(l-x1)/dx;
+   if(dx>0){if(u>t0)t0=u;}else{if(u<t1)t1=u;}
+   u=(r-x1)/dx;
+   if(dx>0){if(u<t1)t1=u;}else{if(u>t0)t0=u;}
+   if(t0>t1)return false;
+  }
+  if(dy===0){if(y1<t||y1>b)return false;}
+  else{
+   u=(t-y1)/dy;
+   if(dy>0){if(u>t0)t0=u;}else{if(u<t1)t1=u;}
+   u=(b-y1)/dy;
+   if(dy>0){if(u<t1)t1=u;}else{if(u>t0)t0=u;}
+   if(t0>t1)return false;
+  }
+  return t0<=t1;
+ }
+ function segsIntersect(ax,ay,bx,by,cx,cy,dx,dy){
+  if(Math.max(ax,bx)<Math.min(cx,dx)||Math.max(cx,dx)<Math.min(ax,bx)||Math.max(ay,by)<Math.min(cy,dy)||Math.max(cy,dy)<Math.min(ay,by))return false;
+  var d1=(bx-ax)*(cy-ay)-(by-ay)*(cx-ax);
+  var d2=(bx-ax)*(dy-ay)-(by-ay)*(dx-ax);
+  var d3=(dx-cx)*(ay-cy)-(dy-cy)*(ax-cx);
+  var d4=(dx-cx)*(by-cy)-(dy-cy)*(bx-cx);
+  if(((d1>0&&d2<0)||(d1<0&&d2>0))&&((d3>0&&d4<0)||(d3<0&&d4>0)))return true;
+  var eps=1e-6;
+  if(Math.abs(d1)<=eps&&cx>=Math.min(ax,bx)-eps&&cx<=Math.max(ax,bx)+eps&&cy>=Math.min(ay,by)-eps&&cy<=Math.max(ay,by)+eps)return true;
+  if(Math.abs(d2)<=eps&&dx>=Math.min(ax,bx)-eps&&dx<=Math.max(ax,bx)+eps&&dy>=Math.min(ay,by)-eps&&dy<=Math.max(ay,by)+eps)return true;
+  if(Math.abs(d3)<=eps&&ax>=Math.min(cx,dx)-eps&&ax<=Math.max(cx,dx)+eps&&ay>=Math.min(cy,dy)-eps&&ay<=Math.max(cy,dy)+eps)return true;
+  if(Math.abs(d4)<=eps&&bx>=Math.min(cx,dx)-eps&&bx<=Math.max(cx,dx)+eps&&by>=Math.min(cy,dy)-eps&&by<=Math.max(cy,dy)+eps)return true;
+  return false;
  }
  function boxHits(l,r,t,b){
   for(var bi=0;bi<placedBoxes.length;bi++){
@@ -4567,11 +4602,33 @@ function hudScopeLoop(){if(VIEW!=="hud"||document.hidden){HUD_LAST_TS=0;HUD_RIDG
   }
   return false;
  }
- function slotHits(l,r,t,b,px,ey){
+ function stemHitsMarkers(pts,skipIdx){
+  for(var si=0;si+1<pts.length;si++){
+   var x1=pts[si][0],y1=pts[si][1],x2=pts[si+1][0],y2=pts[si+1][1];
+   for(var mi=0;mi<markerBoxes.length;mi++){
+    if(mi===skipIdx)continue;
+    var mb=markerBoxes[mi];
+    if(segHitsRect(x1,y1,x2,y2,mb[0],mb[1],mb[2],mb[3]))return true;
+   }
+  }
+  return false;
+ }
+ function stemHitsStems(pts){
+  for(var si=0;si+1<pts.length;si++){
+   var x1=pts[si][0],y1=pts[si][1],x2=pts[si+1][0],y2=pts[si+1][1];
+   for(var pi2=0;pi2<placedStems.length;pi2++){
+    var ps=placedStems[pi2];
+    if(ps.length>=8&&segsIntersect(x1,y1,x2,y2,ps[4],ps[5],ps[6],ps[7]))return true;
+    if(segHitsRect(x1,y1,x2,y2,ps[0],ps[1],ps[2],ps[3]))return true;
+   }
+  }
+  return false;
+ }
+ function slotHits(l,r,t,b,px,ey,peakIdx){
   if(boxHits(l,r,t,b)||markerHits(l+4,r-4,t-2,b+2)||stemCorridorHits(l+4,r-4,t-2,b+2))return true;
   if(typeof px==="number"&&typeof ey==="number"){
    var cPts=calloutStemPts(px,ey,l+6,t,(r-l)-12);
-   if(stemHitsBoxes(cPts))return true;
+   if(stemHitsBoxes(cPts)||stemHitsMarkers(cPts,peakIdx)||stemHitsStems(cPts))return true;
   }
   return false;
  }
@@ -4589,32 +4646,42 @@ function hudScopeLoop(){if(VIEW!=="hud"||document.hidden){HUD_LAST_TS=0;HUD_RIDG
   var maxTw=Math.min(p2.hot?160:136,Math.max(96,Math.min(pW-rInset-16,vpCap)));
   var tw=Math.max(minTw,Math.min(maxTw,textW+14));
   var minTx=pL+8,maxTx=Math.max(minTx,pR-tw-rInset);
-  var flipL=(p2.x+12+tw>pR-rInset);
-  var tx=flipL?(p2.x-tw-12):(p2.x+12);
-  tx=Math.max(minTx,Math.min(maxTx,tx));
-  var boxL=tx-6,boxR=tx+tw+6,overlap=slotHits(boxL,boxR,ty,ty+28,p2.x,ey);
+  var pBand=SPEC_PROJ.bandForBin(p2.bn);
+  var bandLeft=(pBand.id==="A")?pL:((pBand.id==="B")?bd1:bd2);
+  var bandRight=(pBand.id==="A")?bd1:((pBand.id==="B")?bd2:pR);
+  var bandW=Math.max(0,bandRight-bandLeft);
+  var bandPad=3;
+  var rawBandMinTx=Math.max(minTx,bandLeft+bandPad);
+  var rawBandMaxTx=Math.min(maxTx,bandRight-tw-bandPad);
+  var bandFits=(rawBandMinTx<=rawBandMaxTx);
+  var bandMinTx=bandFits?rawBandMinTx:minTx;
+  var bandMaxTx=bandFits?rawBandMaxTx:maxTx;
+  var flipL=bandFits?(p2.x+12>bandMaxTx):(p2.x+12+tw>pR-rInset);
+  var tx=bandFits?(flipL?(p2.x-tw-12):(p2.x+12)):Math.round(p2.x-tw*0.5);
+  tx=Math.max(bandMinTx,Math.min(bandMaxTx,tx));
+  var boxL=tx-6,boxR=tx+tw+6,overlap=slotHits(boxL,boxR,ty,ty+28,p2.x,ey,i);
   var altFlip=!flipL;
-  var altTx=altFlip?(p2.x-tw-12):(p2.x+12);
-  altTx=Math.max(minTx,Math.min(maxTx,altTx));
+  var altTx=bandFits?(altFlip?(p2.x-tw-12):(p2.x+12)):(flipL?(p2.x-tw-12):(p2.x+12));
+  altTx=Math.max(bandMinTx,Math.min(bandMaxTx,altTx));
   var altL=altTx-6,altR=altTx+tw+6;
   if(overlap){
-   if(!slotHits(altL,altR,ty,ty+28,p2.x,ey)){flipL=altFlip;tx=altTx;boxL=altL;boxR=altR;overlap=false;}
+   if(!slotHits(altL,altR,ty,ty+28,p2.x,ey,i)){flipL=altFlip;tx=altTx;boxL=altL;boxR=altR;overlap=false;}
   }
   if(overlap){
    for(var laneTy=ty+36;laneTy<=maxTy;laneTy+=36){
-    if(!slotHits(boxL,boxR,laneTy,laneTy+28,p2.x,ey)){ty=laneTy;overlap=false;break;}
-    if(!slotHits(altL,altR,laneTy,laneTy+28,p2.x,ey)){flipL=altFlip;tx=altTx;boxL=altL;boxR=altR;ty=laneTy;overlap=false;break;}
+    if(!slotHits(boxL,boxR,laneTy,laneTy+28,p2.x,ey,i)){ty=laneTy;overlap=false;break;}
+    if(!slotHits(altL,altR,laneTy,laneTy+28,p2.x,ey,i)){flipL=altFlip;tx=altTx;boxL=altL;boxR=altR;ty=laneTy;overlap=false;break;}
    }
-   if(overlap){
-    var dodgeStep=24,maxDodge=Math.min(pW,(tw+16)*3),dir1=flipL?-1:1,dir2=-dir1;
+   if(overlap&&bandFits){
+    var dodgeStep=24,maxDodge=Math.min(Math.max(0,bandMaxTx-bandMinTx),Math.min(bandW,Math.round(tw*1.5+32))),dir1=flipL?-1:1,dir2=-dir1;
     for(var dLaneTy=topLaneY;dLaneTy<=maxTy&&overlap;dLaneTy+=36){
      for(var dOff=dodgeStep;dOff<=maxDodge;dOff+=dodgeStep){
-      var cx1=Math.max(minTx,Math.min(maxTx,tx+dir1*dOff));
-      if(!slotHits(cx1-6,cx1+tw+6,dLaneTy,dLaneTy+28,p2.x,ey)){
+      var cx1=Math.max(bandMinTx,Math.min(bandMaxTx,tx+dir1*dOff));
+      if(!slotHits(cx1-6,cx1+tw+6,dLaneTy,dLaneTy+28,p2.x,ey,i)){
        tx=cx1;boxL=cx1-6;boxR=cx1+tw+6;ty=dLaneTy;flipL=(cx1+tw*0.5<p2.x);overlap=false;break;
       }
-      var cx2=Math.max(minTx,Math.min(maxTx,altTx+dir2*dOff));
-      if(!slotHits(cx2-6,cx2+tw+6,dLaneTy,dLaneTy+28,p2.x,ey)){
+      var cx2=Math.max(bandMinTx,Math.min(bandMaxTx,altTx+dir2*dOff));
+      if(!slotHits(cx2-6,cx2+tw+6,dLaneTy,dLaneTy+28,p2.x,ey,i)){
        tx=cx2;boxL=cx2-6;boxR=cx2+tw+6;ty=dLaneTy;flipL=(cx2+tw*0.5<p2.x);overlap=false;break;
       }
      }

@@ -767,14 +767,19 @@ class TestHudWaterfallBrowser(unittest.TestCase):
             self.assertIn("[LOCK] <hidden>", tags_c)
             self.assertIn("[LOCK] ", tags_c)
 
-            # Scenario D assertions: adjacent hot boxes separate via altFlip without overlap
+            # Scenario D assertions: same-frequency hot boxes separate cleanly without overlap
             boxes_d = res["scenD"]["boxes"]
             self.assertEqual(len(boxes_d), 2)
-            b0, b1 = sorted(boxes_d, key=lambda b: b["x"])
-            self.assertLessEqual(
-                b0["x"] + b0["w"],
-                b1["x"],
-                f"Expected adjacent hot callout boxes to separate via altFlip, got {boxes_d}",
+            b0, b1 = boxes_d[0], boxes_d[1]
+            overlaps_2d = (
+                b0["x"] < b1["x"] + b1["w"]
+                and b0["x"] + b0["w"] > b1["x"]
+                and b0["y"] < b1["y"] + b1["h"]
+                and b0["y"] + b0["h"] > b1["y"]
+            )
+            self.assertFalse(
+                overlaps_2d,
+                f"Expected adjacent hot callout boxes to separate without overlap, got {boxes_d}",
             )
         finally:
             ctx.close()
