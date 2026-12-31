@@ -37,12 +37,13 @@ import shutil
 import signal
 import socket
 import struct
+import subprocess
 import sys
 import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 try:
     from deck.lab.kernel_tier1 import (
@@ -160,6 +161,7 @@ MIN_80211_PAYLOAD_BYTES = 10
 DEFAULT_SYS_NET_ROOT = Path("/sys/class/net")
 DEFAULT_MONITOR_SETTLE_TIMEOUT_S = 2.0
 DEFAULT_MONITOR_SETTLE_POLL_S = 0.05
+DEFAULT_TCPDUMP_SIGINT_GRACE_S = 1.0
 
 _TCPDUMP_CAPTURED_RE = re.compile(r"(\d+)\s+packets?\s+captured", re.IGNORECASE)
 
@@ -245,12 +247,74 @@ def _parse_tcpdump_frame_count(stdout: str, stderr: str) -> Optional[int]:
     match = _TCPDUMP_CAPTURED_RE.search(stderr) or _TCPDUMP_CAPTURED_RE.search(stdout)
     if match:
         return int(match.group(1))
-    frame_lines = [
-        line
-        for line in stdout.splitlines()
-        if line.strip() and not line.strip().startswith("tcpdump:")
-    ]
-    return len(frame_lines)
+    return None
+
+
+def _run_tcpdump_with_graceful_sigint(
+    cmd: Sequence[str],
+    timeout_s: float,
+    *,
+    sigint_grace_s: float = DEFAULT_TCPDUMP_SIGINT_GRACE_S,
+) -> CommandResult:
+    """Run ``tcpdump`` with ``SIGINT`` before ``SIGKILL`` on timeout so stderr summary flushes."""
+    try:
+        proc = subprocess.Popen(
+            list(cmd),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+    except FileNotFoundError:
+        return CommandResult(returncode=127, stdout="", stderr=f"NOT_FOUND:{cmd[0]}")
+    except OSError as exc:
+        return CommandResult(returncode=126, stdout="", stderr=f"OS_ERROR:{exc.errno}:{exc}")
+
+    try:
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout_s)
+            return CommandResult(
+                returncode=proc.returncode if proc.returncode is not None else 0,
+                stdout=stdout or "",
+                stderr=stderr or "",
+                timed_out=False,
+            )
+        except subprocess.TimeoutExpired:
+            try:
+                proc.send_signal(signal.SIGINT)
+            except ProcessLookupError:
+                pass
+            try:
+                stdout, stderr = proc.communicate(timeout=max(0.0, float(sigint_grace_s)))
+            except subprocess.TimeoutExpired:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                stdout, stderr = proc.communicate()
+            return CommandResult(
+                returncode=proc.returncode if proc.returncode is not None else 124,
+                stdout=stdout or "",
+                stderr=stderr or "",
+                timed_out=True,
+            )
+    finally:
+        if proc.poll() is None:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+            try:
+                proc.wait(timeout=1.0)
+            except subprocess.TimeoutExpired:
+                pass
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
 
 
 def _capture_with_tcpdump(
@@ -263,6 +327,7 @@ def _capture_with_tcpdump(
     sys_net_root: Path = DEFAULT_SYS_NET_ROOT,
     settle_timeout_s: float = DEFAULT_MONITOR_SETTLE_TIMEOUT_S,
     settle_poll_s: float = DEFAULT_MONITOR_SETTLE_POLL_S,
+    sigint_grace_s: float = DEFAULT_TCPDUMP_SIGINT_GRACE_S,
 ) -> Tuple[Optional[int], Optional[str]]:
     validated_interface = validate_interface_name(interface)
     validated_max_frames = require_int(max_frames, "max_frames", min_value=1, clamp=False)
@@ -288,14 +353,27 @@ def _capture_with_tcpdump(
         "-e",
         "-l",
     ]
-    res = command_runner(cmd, duration_s)
+    if command_runner is default_command_runner:
+        res = _run_tcpdump_with_graceful_sigint(
+            cmd,
+            duration_s,
+            sigint_grace_s=sigint_grace_s,
+        )
+    else:
+        res = command_runner(cmd, duration_s)
     if res.timed_out:
-        return _parse_tcpdump_frame_count(res.stdout, res.stderr), None
+        frames = _parse_tcpdump_frame_count(res.stdout, res.stderr)
+        if frames is None:
+            return None, "TCPDUMP_TIMEOUT_NO_SUMMARY"
+        return frames, None
     if res.returncode != 0:
         detail = (res.stderr or res.stdout).strip().splitlines()
         msg = detail[0] if detail else f"rc={res.returncode}"
         return None, f"TCPDUMP_ERROR:{res.returncode}:{msg}"
-    return _parse_tcpdump_frame_count(res.stdout, res.stderr), None
+    frames = _parse_tcpdump_frame_count(res.stdout, res.stderr)
+    if frames is None:
+        return None, "TCPDUMP_SUMMARY_MISSING"
+    return frames, None
 
 
 def _is_plausible_radiotap_frame(packet: bytes) -> bool:

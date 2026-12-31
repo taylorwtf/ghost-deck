@@ -3924,6 +3924,311 @@ class TestPrimaMonitorProbe(unittest.TestCase):
                 parsed = parser.parse_args(["--interface", valid_iface])
                 self.assertEqual(parsed.interface, valid_iface)
 
+    def test_parse_tcpdump_frame_count_requires_verified_summary(self) -> None:
+        self.assertIsNone(
+            prima_monitor_probe._parse_tcpdump_frame_count(
+                "Warning: diagnostic banner line 1\nInterface initialized\n",
+                "",
+            )
+        )
+        self.assertIsNone(
+            prima_monitor_probe._parse_tcpdump_frame_count(
+                "12:00:00.000001 Beacon (TestAP)\n12:00:00.000002 Probe Request\n",
+                "tcpdump: listening on wlan0, link-type IEEE802_11_RADIO\n",
+            )
+        )
+        self.assertIsNone(prima_monitor_probe._parse_tcpdump_frame_count("", ""))
+        self.assertEqual(
+            prima_monitor_probe._parse_tcpdump_frame_count(
+                "diagnostic line\n",
+                "0 packets captured\n0 packets received by filter\n",
+            ),
+            0,
+        )
+        self.assertEqual(
+            prima_monitor_probe._parse_tcpdump_frame_count(
+                "",
+                "1 packet captured\n1 packet received by filter\n",
+            ),
+            1,
+        )
+        self.assertEqual(
+            prima_monitor_probe._parse_tcpdump_frame_count(
+                "12 packets captured\n",
+                "",
+            ),
+            12,
+        )
+
+    def test_capture_with_tcpdump_fails_closed_when_summary_missing(self) -> None:
+        sys_net = self.tmpdir / "sys_net_tcpdump_summary"
+        (sys_net / "wlan0").mkdir(parents=True)
+        (sys_net / "wlan0" / "type").write_text("803\n", encoding="utf-8")
+
+        cases = [
+            (
+                "timeout_diagnostic_stdout",
+                prima_monitor_probe.CommandResult(
+                    returncode=124,
+                    stdout="diagnostic banner 1\ndiagnostic banner 2\n",
+                    stderr="",
+                    timed_out=True,
+                ),
+                None,
+                "TCPDUMP_TIMEOUT_NO_SUMMARY",
+            ),
+            (
+                "timeout_multiline_without_summary",
+                prima_monitor_probe.CommandResult(
+                    returncode=124,
+                    stdout="12:00:00.000001 Beacon (TestAP)\n12:00:00.000002 Probe Request\n",
+                    stderr="tcpdump: listening on wlan0\n",
+                    timed_out=True,
+                ),
+                None,
+                "TCPDUMP_TIMEOUT_NO_SUMMARY",
+            ),
+            (
+                "zero_exit_without_summary",
+                prima_monitor_probe.CommandResult(
+                    returncode=0,
+                    stdout="diagnostic banner 1\ndiagnostic banner 2\n",
+                    stderr="",
+                    timed_out=False,
+                ),
+                None,
+                "TCPDUMP_SUMMARY_MISSING",
+            ),
+            (
+                "timeout_zero_packets_summary",
+                prima_monitor_probe.CommandResult(
+                    returncode=0,
+                    stdout="diagnostic banner\n",
+                    stderr="0 packets captured\n0 packets received by filter\n",
+                    timed_out=True,
+                ),
+                0,
+                None,
+            ),
+            (
+                "timeout_valid_summary",
+                prima_monitor_probe.CommandResult(
+                    returncode=0,
+                    stdout="12:00:00.000001 Beacon (TestAP)\n",
+                    stderr="9 packets captured\n9 packets received by filter\n",
+                    timed_out=True,
+                ),
+                9,
+                None,
+            ),
+            (
+                "zero_exit_valid_summary",
+                prima_monitor_probe.CommandResult(
+                    returncode=0,
+                    stdout="",
+                    stderr="3 packets captured\n3 packets received by filter\n",
+                    timed_out=False,
+                ),
+                3,
+                None,
+            ),
+        ]
+
+        for name, result, expected_frames, expected_err in cases:
+            with self.subTest(case=name):
+                frames, cap_err = prima_monitor_probe._capture_with_tcpdump(
+                    "wlan0",
+                    0.5,
+                    10,
+                    tcpdump_path="/usr/sbin/tcpdump",
+                    command_runner=lambda _cmd, _t, r=result: r,
+                    sys_net_root=sys_net,
+                    settle_timeout_s=0.2,
+                    settle_poll_s=0.01,
+                )
+                self.assertEqual(frames, expected_frames)
+                self.assertEqual(cap_err, expected_err)
+
+    def test_run_probe_fails_closed_on_missing_tcpdump_summary_and_zero_packets(self) -> None:
+        sys_net = self.tmpdir / "sys_net_probe_summary"
+        (sys_net / "wlan0").mkdir(parents=True)
+        type_file = sys_net / "wlan0" / "type"
+
+        scenarios = [
+            (
+                "timeout_no_summary",
+                prima_monitor_probe.CommandResult(
+                    returncode=124,
+                    stdout="banner line 1\nbanner line 2\n",
+                    stderr="",
+                    timed_out=True,
+                ),
+                "CAPTURE_ERROR:TCPDUMP_TIMEOUT_NO_SUMMARY",
+                None,
+            ),
+            (
+                "exit_zero_no_summary",
+                prima_monitor_probe.CommandResult(
+                    returncode=0,
+                    stdout="12:00:00.000001 Beacon (Fake)\n12:00:00.000002 Beacon (Fake2)\n",
+                    stderr="",
+                    timed_out=False,
+                ),
+                "CAPTURE_ERROR:TCPDUMP_SUMMARY_MISSING",
+                None,
+            ),
+            (
+                "zero_packets_captured",
+                prima_monitor_probe.CommandResult(
+                    returncode=0,
+                    stdout="banner line 1\n",
+                    stderr="0 packets captured\n0 packets received by filter\n",
+                    timed_out=True,
+                ),
+                "NO_RADIOTAP_FRAMES_OBSERVED",
+                0,
+            ),
+        ]
+
+        for name, tcpdump_result, expected_reason, expected_frames in scenarios:
+            with self.subTest(scenario=name):
+                type_file.write_text("803\n", encoding="utf-8")
+
+                def fake_runner(
+                    cmd: list[str],
+                    _t: float,
+                    res: prima_monitor_probe.CommandResult = tcpdump_result,
+                ) -> prima_monitor_probe.CommandResult:
+                    if cmd[:3] == ["ip", "link", "set"]:
+                        return prima_monitor_probe.CommandResult(returncode=0)
+                    if cmd[0] == "/usr/sbin/tcpdump":
+                        return res
+                    return prima_monitor_probe.CommandResult(returncode=1)
+
+                with self._patch_sta_type_transition(type_file):
+                    report = prima_monitor_probe.run_probe(
+                        env=self.env_on,
+                        execute=True,
+                        duration_s=0.5,
+                        con_mode_path=self.con_mode,
+                        usb_state_path=self.usb_state,
+                        usb_functions_path=self.usb_functions,
+                        sys_net_root=sys_net,
+                        command_runner=fake_runner,
+                        which_fn=lambda tool: "/usr/sbin/tcpdump" if tool == "tcpdump" else None,
+                    )
+
+                self.assertEqual(report["status"], "FAIL", report)
+                self.assertEqual(report["reason"], expected_reason, report)
+                self.assertEqual(report["radiotap_frames_observed"], expected_frames)
+                self.assertEqual(report["con_mode_after"], 0)
+                self.assertTrue(report["wifi_recovered"])
+
+    def test_capture_with_tcpdump_live_sigint_flushes_summary_and_sigkill_fallback(self) -> None:
+        sys_net = self.tmpdir / "sys_net_live_sigint"
+        (sys_net / "wlan0").mkdir(parents=True)
+        (sys_net / "wlan0" / "type").write_text("803\n", encoding="utf-8")
+
+        sigint_script = self.tmpdir / "fake_tcpdump_sigint.py"
+        sigint_script.write_text(
+            f"#!{sys.executable}\n"
+            "import signal, sys, time\n"
+            "def _on_sigint(_signum, _frame):\n"
+            "    sys.stderr.write('4 packets captured\\n4 packets received by filter\\n')\n"
+            "    sys.stderr.flush()\n"
+            "    sys.exit(0)\n"
+            "signal.signal(signal.SIGINT, _on_sigint)\n"
+            "sys.stdout.write('diagnostic banner\\n')\n"
+            "sys.stdout.flush()\n"
+            "while True:\n"
+            "    time.sleep(0.05)\n",
+            encoding="utf-8",
+        )
+        os.chmod(sigint_script, 0o755)
+
+        frames, cap_err = prima_monitor_probe._capture_with_tcpdump(
+            "wlan0",
+            0.25,
+            64,
+            tcpdump_path=str(sigint_script),
+            command_runner=prima_monitor_probe.default_command_runner,
+            sys_net_root=sys_net,
+            settle_timeout_s=0.2,
+            settle_poll_s=0.01,
+            sigint_grace_s=1.0,
+        )
+        self.assertIsNone(cap_err)
+        self.assertEqual(frames, 4)
+
+        pid_file = self.tmpdir / "ignore_sigint.pid"
+        ignore_script = self.tmpdir / "fake_tcpdump_ignore_sigint.py"
+        ignore_script.write_text(
+            f"#!{sys.executable}\n"
+            "import os, signal, sys, time\n"
+            "signal.signal(signal.SIGINT, signal.SIG_IGN)\n"
+            f"with open({str(pid_file)!r}, 'w', encoding='utf-8') as fh:\n"
+            "    fh.write(str(os.getpid()))\n"
+            "sys.stdout.write('diagnostic banner 1\\ndiagnostic banner 2\\n')\n"
+            "sys.stdout.flush()\n"
+            "time.sleep(30)\n",
+            encoding="utf-8",
+        )
+        os.chmod(ignore_script, 0o755)
+
+        frames_ignored, err_ignored = prima_monitor_probe._capture_with_tcpdump(
+            "wlan0",
+            0.2,
+            64,
+            tcpdump_path=str(ignore_script),
+            command_runner=prima_monitor_probe.default_command_runner,
+            sys_net_root=sys_net,
+            settle_timeout_s=0.2,
+            settle_poll_s=0.01,
+            sigint_grace_s=0.15,
+        )
+        self.assertIsNone(frames_ignored)
+        self.assertEqual(err_ignored, "TCPDUMP_TIMEOUT_NO_SUMMARY")
+        self.assertTrue(pid_file.is_file())
+        child_pid = int(pid_file.read_text(encoding="utf-8").strip())
+        with self.assertRaises(ProcessLookupError):
+            os.kill(child_pid, 0)
+
+    def test_run_tcpdump_with_graceful_sigint_reaps_child_on_probe_interrupted(self) -> None:
+        pid_file = self.tmpdir / "interrupt_child.pid"
+        sleeper = self.tmpdir / "fake_tcpdump_sleeper.py"
+        sleeper.write_text(
+            f"#!{sys.executable}\n"
+            "import os, time\n"
+            f"with open({str(pid_file)!r}, 'w', encoding='utf-8') as fh:\n"
+            "    fh.write(str(os.getpid()))\n"
+            "time.sleep(30)\n",
+            encoding="utf-8",
+        )
+        os.chmod(sleeper, 0o755)
+
+        def interrupt_on_communicate(self_proc: subprocess.Popen[str], timeout: float | None = None):
+            deadline = time.monotonic() + 2.0
+            while not pid_file.is_file() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            raise prima_monitor_probe._ProbeInterrupted(signal.SIGTERM)
+
+        with mock.patch.object(
+            subprocess.Popen,
+            "communicate",
+            new=interrupt_on_communicate,
+        ):
+            with self.assertRaises(prima_monitor_probe._ProbeInterrupted):
+                prima_monitor_probe._run_tcpdump_with_graceful_sigint(
+                    [str(sleeper)],
+                    timeout_s=2.0,
+                    sigint_grace_s=0.2,
+                )
+
+        self.assertTrue(pid_file.is_file())
+        child_pid = int(pid_file.read_text(encoding="utf-8").strip())
+        with self.assertRaises(ProcessLookupError):
+            os.kill(child_pid, 0)
+
 
 if __name__ == "__main__":
     unittest.main()
