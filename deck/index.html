@@ -6918,11 +6918,12 @@ var BOOT_RAF=0;
   baseFar0=pTop+topReserve;
   if(baseFar0>baseNear0-20)baseFar0=Math.max(pTop+16,baseNear0-20);
   var headerReserve=Math.min(138,Math.max(24,Math.round(pH*0.24)));
+  if(pH>=180)headerReserve=Math.max(66,headerReserve);
   peakH0=Math.max(30,Math.min(420,baseNear0-(pTop+headerReserve)));
   var dbm10Y=baseNear0-peakH0;
-  var calloutMinY=pTop+22,calloutAvail=(dbm10Y-4)-calloutMinY;
-  if(calloutAvail>=32){calloutH0=28;calloutY0=Math.min(pTop+48,dbm10Y-32);}
-  else if(calloutAvail>=22){calloutH0=18;calloutY0=dbm10Y-22;}
+  var calloutMinY=pTop+44,calloutAvail=(dbm10Y-4)-calloutMinY;
+  if(calloutAvail>=28){calloutH0=28;calloutY0=Math.min(pTop+48,dbm10Y-32);}
+  else if(calloutAvail>=18){calloutH0=18;calloutY0=Math.min(pTop+48,dbm10Y-22);}
   else{calloutH0=0;calloutY0=calloutMinY;}
   window.__bootGeom={W:W,H:H,bw:bw,bh:bh,pL:pL,pR:pR,pTop:pTop,pBot:pBot,baseFar:baseFar0,baseNear:baseNear0,peakH:peakH0,headerReserve:headerReserve,calloutY:calloutY0,calloutH:calloutH0,hudL:hudL,hudR:hudR,hudTop:hudTop,hudBot:hudBot,hudBaseNear:hudBaseNear,hudBaseFar:hudBaseFar,hudPeakH:hudPeakH,hudPIn:hudPIn};
  }

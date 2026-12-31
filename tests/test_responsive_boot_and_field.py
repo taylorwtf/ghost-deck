@@ -1139,6 +1139,7 @@ class TestResponsiveBootAndField(unittest.TestCase):
             (1920, 1200),
             (1280, 800),
             (1024, 600),
+            (960, 600),
             (360, 640),
         ]
         for width, height in viewports:
@@ -1151,16 +1152,16 @@ class TestResponsiveBootAndField(unittest.TestCase):
                 page.add_init_script(
                     """
                     (function() {
-                        window.__bootCurFrame = { boxes: [], stems: [] };
-                        window.__bootLastFrame = { boxes: [], stems: [] };
+                        window.__bootCurFrame = { boxes: [], stems: [], chips: [] };
+                        window.__bootLastFrame = { boxes: [], stems: [], chips: [] };
                         var curPath = [];
                         var origClearRect = CanvasRenderingContext2D.prototype.clearRect;
                         CanvasRenderingContext2D.prototype.clearRect = function() {
                             if (this.canvas && this.canvas.id === 'bootCanvas') {
-                                if (window.__bootCurFrame.boxes.length || window.__bootCurFrame.stems.length) {
+                                if (window.__bootCurFrame.boxes.length || window.__bootCurFrame.stems.length || window.__bootCurFrame.chips.length) {
                                     window.__bootLastFrame = window.__bootCurFrame;
                                 }
-                                window.__bootCurFrame = { boxes: [], stems: [] };
+                                window.__bootCurFrame = { boxes: [], stems: [], chips: [] };
                             }
                             return origClearRect.apply(this, arguments);
                         };
@@ -1199,8 +1200,12 @@ class TestResponsiveBootAndField(unittest.TestCase):
                         };
                         var origFillRect = CanvasRenderingContext2D.prototype.fillRect;
                         CanvasRenderingContext2D.prototype.fillRect = function(x, y, w, h) {
-                            if (this.canvas && this.canvas.id === 'bootCanvas' && this.fillStyle === '#0a101d' && w === 136 && (h === 28 || h === 18)) {
-                                window.__bootCurFrame.boxes.push({ x: x, y: y, w: w, h: h });
+                            if (this.canvas && this.canvas.id === 'bootCanvas') {
+                                if (this.fillStyle === '#0a101d' && w === 136 && (h === 28 || h === 18)) {
+                                    window.__bootCurFrame.boxes.push({ x: x, y: y, w: w, h: h });
+                                } else if (this.fillStyle === '#0b1120' && w === 84 && h === 16) {
+                                    window.__bootCurFrame.chips.push({ x: x, y: y, w: w, h: h });
+                                }
                             }
                             return origFillRect.apply(this, arguments);
                         };
@@ -1261,12 +1266,13 @@ class TestResponsiveBootAndField(unittest.TestCase):
                     frame = snap["frame"]
                     boxes = frame["boxes"]
                     stems = frame["stems"]
+                    chips = frame["chips"]
 
                     for key in ("headerReserve", "calloutY", "calloutH"):
                         self.assertIn(key, geom, f"Missing {key} on window.__bootGeom at {width}x{height}")
 
                     dbm10_y = geom["baseNear"] - geom["peakH"]
-                    min_y = geom["pTop"] + 22
+                    min_y = geom["pTop"] + 44
                     max_bot = dbm10_y - 4
                     callout_y = geom["calloutY"]
                     callout_h = geom["calloutH"]
@@ -1274,7 +1280,7 @@ class TestResponsiveBootAndField(unittest.TestCase):
                     if (width, height) == (1920, 1200):
                         self.assertEqual(callout_h, 28)
                         self.assertEqual(callout_y, geom["pTop"] + 48)
-                    elif (width, height) == (1280, 800):
+                    elif (width, height) in ((1280, 800), (1024, 600), (960, 600)):
                         self.assertEqual(callout_h, 18)
 
                     if callout_h > 0:
@@ -1282,7 +1288,7 @@ class TestResponsiveBootAndField(unittest.TestCase):
                         self.assertGreaterEqual(
                             callout_y,
                             min_y,
-                            f"calloutY {callout_y} overlaps plot header ({min_y}) at {width}x{height}",
+                            f"calloutY {callout_y} overlaps sweep chip reserve ({min_y}) at {width}x{height}",
                         )
                         self.assertLessEqual(
                             callout_y + callout_h,
@@ -1294,6 +1300,11 @@ class TestResponsiveBootAndField(unittest.TestCase):
                             1,
                             f"Expected at least 1 callout box at {width}x{height}, got {boxes}",
                         )
+                        self.assertGreaterEqual(
+                            len(chips),
+                            1,
+                            f"Expected at least 1 sweep chip at {width}x{height}, got {chips}",
+                        )
                         self.assertEqual(len(stems), len(boxes))
                         expected_elbow_y = callout_y + round(callout_h / 2)
                         for box in boxes:
@@ -1301,6 +1312,12 @@ class TestResponsiveBootAndField(unittest.TestCase):
                             self.assertEqual(box["h"], callout_h)
                             self.assertGreaterEqual(box["y"], min_y)
                             self.assertLessEqual(box["y"] + box["h"], max_bot)
+                            for chip in chips:
+                                self.assertGreaterEqual(
+                                    box["y"],
+                                    chip["y"] + chip["h"],
+                                    f"Callout box {box} intersects sweep chip {chip} at {width}x{height}",
+                                )
                         for stem in stems:
                             start_pt, elbow_pt, end_pt = stem
                             self.assertEqual(elbow_pt["y"], expected_elbow_y)
