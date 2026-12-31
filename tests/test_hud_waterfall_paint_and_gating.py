@@ -1186,9 +1186,11 @@ class TestHudWaterfallBrowser(unittest.TestCase):
             ctx.close()
 
     def test_sleep_mode_waterfall_telemetry_gating_and_isolation(self):
-        ctx, page, errors = self._open_hud_page()
-        try:
-            res = page.evaluate(
+        for dpr in (1, 2):
+            with self.subTest(dpr=dpr):
+                ctx, page, errors = self._open_hud_page(dpr=dpr)
+                try:
+                    res = page.evaluate(
                 """() => {
                     var origDateNow = Date.now;
                     var origPerfNow = performance.now;
@@ -1320,16 +1322,30 @@ class TestHudWaterfallBrowser(unittest.TestCase):
                         window.hudScopeLoop();
                         var afterResizeNextTelemetryLit = countAllLit();
 
-                        // 5. Sleep-mode gap > 5000ms fills a black anti-extrusion gap and resets HUD_WF_TS
+                        // 5. Sleep-mode gap > 5000ms fills a black anti-extrusion gap, paints top 1 logical row, and resets HUD_WF_TS
                         var sleepGapMs = 6000;
                         var sleepExpectedGapRows = Math.min(WH, Math.floor(sleepGapMs / (10000 / WH)));
+                        var sleepGapPxRows = Math.min(wf.height, Math.round(sleepExpectedGapRows * wfDpr));
+                        var sleepTopRowPx = Math.round(1 * wfDpr);
                         simNow += sleepGapMs;
                         window.lastMsg = simNow;
                         window.updateHudScope(cons);
                         window.hudScopeLoop();
                         var peerXAfterResize = findPeakX("w:22:33:44:55:66:02");
-                        var sleepGapTopLit = countColLitRows(peerXAfterResize, 0, Math.round(sleepExpectedGapRows * wfDpr));
+                        var sleepGapTopPaintedLit = countColLitRows(peerXAfterResize, 0, sleepTopRowPx);
+                        var sleepGapBelowTopLit = countColLitRows(peerXAfterResize, sleepTopRowPx, sleepGapPxRows);
                         var sleepGapTsMatched = (window.HUD_WF_TS === simNow);
+
+                        // Consecutive 6000ms Sleep-mode update keeps HUD_WF lit with black gap rows below the fresh top row
+                        simNow += sleepGapMs;
+                        window.lastMsg = simNow;
+                        window.updateHudScope(cons);
+                        window.hudScopeLoop();
+                        var sleepSecondGapTopPaintedLit = countColLitRows(peerXAfterResize, 0, sleepTopRowPx);
+                        var sleepSecondGapBelowTopLit = countColLitRows(peerXAfterResize, sleepTopRowPx, sleepGapPxRows);
+                        var sleepSecondGapTsMatched = (window.HUD_WF_TS === simNow);
+                        var sleepSecondGapAllLit = countAllLit();
+
                         simNow += 2000;
                         window.lastMsg = simNow;
                         window.updateHudScope(cons);
@@ -1365,8 +1381,14 @@ class TestHudWaterfallBrowser(unittest.TestCase):
                             afterResizeBlankLit: afterResizeBlankLit,
                             afterResizeNextTelemetryLit: afterResizeNextTelemetryLit,
                             sleepExpectedGapRows: sleepExpectedGapRows,
-                            sleepGapTopLit: sleepGapTopLit,
+                            sleepTopRowPx: sleepTopRowPx,
+                            sleepGapTopPaintedLit: sleepGapTopPaintedLit,
+                            sleepGapBelowTopLit: sleepGapBelowTopLit,
                             sleepGapTsMatched: sleepGapTsMatched,
+                            sleepSecondGapTopPaintedLit: sleepSecondGapTopPaintedLit,
+                            sleepSecondGapBelowTopLit: sleepSecondGapBelowTopLit,
+                            sleepSecondGapTsMatched: sleepSecondGapTsMatched,
+                            sleepSecondGapAllLit: sleepSecondGapAllLit,
                             sleepPostGapTopLit: sleepPostGapTopLit,
                             patrolSeedLit: patrolSeedLit,
                             patrolExpectedGapRows: patrolExpectedGapRows,
@@ -1381,37 +1403,43 @@ class TestHudWaterfallBrowser(unittest.TestCase):
                 }"""
             )
 
-            self.assertEqual(errors, [], f"Unexpected browser errors: {errors}")
-            self.assertFalse(res["dirtyAfterClear"])
-            # 1. 2000ms Sleep snapshots stay live and populated
-            self.assertEqual(len(res["sleep2sLit"]), 5)
-            for idx, lit in enumerate(res["sleep2sLit"]):
-                self.assertGreater(lit, 0, f"Sleep 2s snapshot {idx} blacked out HUD_WF")
-            self.assertEqual(res["sleep2sDirtyAfter"], [False] * 5)
-            self.assertGreater(res["sleep2sLit"][-1], res["sleep2sLit"][0])
-            # 2. 3000ms HTTP fallback cadence paints and grows
-            self.assertGreater(res["sleep3sLit"][0], 0)
-            self.assertGreater(res["sleep3sLit"][1], res["sleep3sLit"][0])
-            # 3. Hover transitions in Sleep mode leave HUD_WF and HUD_WF_TS untouched
-            self.assertTrue(res["hoverUnchanged"])
-            self.assertTrue(res["hoverTsUnchanged"])
-            self.assertGreater(res["hoverGuideR"], 20)
-            # 4. Resize in Sleep mode without telemetry stays blank until next updateHudScope
-            self.assertEqual(res["afterResizeBlankLit"], 0)
-            self.assertGreater(res["afterResizeNextTelemetryLit"], 0)
-            # 5. Sleep gap > 5000ms inserts black gap and resumes on next 2s snapshot
-            self.assertGreater(res["sleepExpectedGapRows"], 20)
-            self.assertEqual(res["sleepGapTopLit"], 0)
-            self.assertTrue(res["sleepGapTsMatched"])
-            self.assertGreater(res["sleepPostGapTopLit"], 0)
-            # 6. Patrol stall > 1000ms still triggers 1000ms anti-extrusion black gap
-            self.assertGreater(res["patrolSeedLit"], 0)
-            self.assertGreater(res["patrolExpectedGapRows"], 5)
-            self.assertEqual(res["patrolStallGapLit"], 0)
-            self.assertTrue(res["patrolStallTsMatched"])
-            self.assertFalse(res["patrolDirtyAfter"])
-        finally:
-            ctx.close()
+                    self.assertEqual(errors, [], f"Unexpected browser errors: {errors}")
+                    self.assertFalse(res["dirtyAfterClear"])
+                    # 1. 2000ms Sleep snapshots stay live and populated
+                    self.assertEqual(len(res["sleep2sLit"]), 5)
+                    for idx, lit in enumerate(res["sleep2sLit"]):
+                        self.assertGreater(lit, 0, f"Sleep 2s snapshot {idx} blacked out HUD_WF")
+                    self.assertEqual(res["sleep2sDirtyAfter"], [False] * 5)
+                    self.assertGreater(res["sleep2sLit"][-1], res["sleep2sLit"][0])
+                    # 2. 3000ms HTTP fallback cadence paints and grows
+                    self.assertGreater(res["sleep3sLit"][0], 0)
+                    self.assertGreater(res["sleep3sLit"][1], res["sleep3sLit"][0])
+                    # 3. Hover transitions in Sleep mode leave HUD_WF and HUD_WF_TS untouched
+                    self.assertTrue(res["hoverUnchanged"])
+                    self.assertTrue(res["hoverTsUnchanged"])
+                    self.assertGreater(res["hoverGuideR"], 20)
+                    # 4. Resize in Sleep mode without telemetry stays blank until next updateHudScope
+                    self.assertEqual(res["afterResizeBlankLit"], 0)
+                    self.assertGreater(res["afterResizeNextTelemetryLit"], 0)
+                    # 5. Sleep gap > 5000ms paints top 1 logical row, leaves gap rows below black, and stays lit across consecutive 6000ms updates
+                    self.assertGreater(res["sleepExpectedGapRows"], 20)
+                    self.assertEqual(res["sleepTopRowPx"], dpr)
+                    self.assertEqual(res["sleepGapTopPaintedLit"], res["sleepTopRowPx"])
+                    self.assertEqual(res["sleepGapBelowTopLit"], 0)
+                    self.assertTrue(res["sleepGapTsMatched"])
+                    self.assertEqual(res["sleepSecondGapTopPaintedLit"], res["sleepTopRowPx"])
+                    self.assertEqual(res["sleepSecondGapBelowTopLit"], 0)
+                    self.assertTrue(res["sleepSecondGapTsMatched"])
+                    self.assertGreater(res["sleepSecondGapAllLit"], 0)
+                    self.assertGreater(res["sleepPostGapTopLit"], 0)
+                    # 6. Patrol stall > 1000ms still triggers 1000ms anti-extrusion black gap
+                    self.assertGreater(res["patrolSeedLit"], 0)
+                    self.assertGreater(res["patrolExpectedGapRows"], 5)
+                    self.assertEqual(res["patrolStallGapLit"], 0)
+                    self.assertTrue(res["patrolStallTsMatched"])
+                    self.assertFalse(res["patrolDirtyAfter"])
+                finally:
+                    ctx.close()
 
 
 if __name__ == "__main__":
