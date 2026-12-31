@@ -1057,6 +1057,99 @@ class TestRadiotapAndDot11Parser(unittest.TestCase):
         self.assertEqual(list(flushed["bssids"].keys()), ["aa:bb:cc:dd:ee:01"])
         self.assertEqual(flushed["bssids"]["aa:bb:cc:dd:ee:01"]["rssi_mean_dbm"], -52.0)
 
+    def test_rssi_bin_aggregator_drops_backward_timestamps_without_rewinding(self) -> None:
+        agg = wmp.RssiBinAggregator(bin_ms=100)
+        pkt_a = _build_beacon_frame(bssid="aa:bb:cc:dd:ee:01", signal_dbm=-50, noise_dbm=-92)
+        pkt_old = _build_beacon_frame(bssid="ba:ad:00:00:00:01", signal_dbm=-95, noise_dbm=-92)
+
+        f1 = wmp.parse_radiotap_frame(pkt_a, ts=1000.51)
+        f2 = wmp.parse_radiotap_frame(pkt_a, ts=1000.55)
+        f_back = wmp.parse_radiotap_frame(pkt_old, ts=1000.12)
+        f3 = wmp.parse_radiotap_frame(pkt_a, ts=1000.58)
+        assert f1 is not None and f2 is not None and f_back is not None and f3 is not None
+
+        self.assertIsNone(agg.add_frame(f1))
+        self.assertIsNone(agg.add_frame(f2))
+        # Mid-bin step-back must not flush or rewind the active bin
+        self.assertIsNone(agg.add_frame(f_back))
+        self.assertEqual(agg.out_of_order_frames, 1)
+        self.assertIsNone(agg.add_frame(f3))
+
+        # Advancing to a newer bin flushes the intact 1000.5 bin once
+        f_next = wmp.parse_radiotap_frame(pkt_a, ts=1000.61)
+        assert f_next is not None
+        emitted = agg.add_frame(f_next)
+        self.assertIsNotNone(emitted)
+        assert emitted is not None
+        self.assertEqual(emitted["bin_start_ts"], 1000.5)
+        self.assertEqual(emitted["bin_end_ts"], 1000.6)
+        self.assertEqual(emitted["frame_count"], 3)
+        self.assertEqual(list(emitted["bssids"].keys()), ["aa:bb:cc:dd:ee:01"])
+        self.assertEqual(emitted["bssids"]["aa:bb:cc:dd:ee:01"]["rssi_mean_dbm"], -50.0)
+
+        # A backward frame after rollover is also dropped without corrupting 1000.6
+        f_late_prev = wmp.parse_radiotap_frame(pkt_old, ts=1000.59)
+        assert f_late_prev is not None
+        self.assertIsNone(agg.add_frame(f_late_prev))
+        self.assertEqual(agg.out_of_order_frames, 2)
+
+        final = agg.flush()
+        self.assertIsNotNone(final)
+        assert final is not None
+        self.assertEqual(final["bin_start_ts"], 1000.6)
+        self.assertEqual(final["frame_count"], 1)
+        self.assertEqual(list(final["bssids"].keys()), ["aa:bb:cc:dd:ee:01"])
+
+    def test_rssi_bin_aggregator_drops_post_flush_replay_and_handles_zero_bin(self) -> None:
+        agg = wmp.RssiBinAggregator(bin_ms=100)
+        pkt = _build_beacon_frame(bssid="aa:bb:cc:dd:ee:01", signal_dbm=-55, noise_dbm=-92)
+
+        f1 = wmp.parse_radiotap_frame(pkt, ts=1000.51)
+        assert f1 is not None
+        self.assertIsNone(agg.add_frame(f1))
+        first = agg.flush()
+        self.assertIsNotNone(first)
+        assert first is not None
+        self.assertEqual(first["bin_start_ts"], 1000.5)
+        self.assertEqual(first["frame_count"], 1)
+
+        # Repeated empty flush must preserve _last_flushed_bin_idx
+        self.assertIsNone(agg.flush())
+
+        # Replaying same-bin or earlier-bin timestamps after flush must be dropped
+        for replay_ts in (1000.59, 1000.50, 1000.12):
+            replay = wmp.parse_radiotap_frame(pkt, ts=replay_ts)
+            assert replay is not None
+            self.assertIsNone(agg.add_frame(replay))
+        self.assertEqual(agg.out_of_order_frames, 3)
+        self.assertIsNone(agg.flush())
+
+        # Strictly newer bin opens and flushes normally
+        f_newer = wmp.parse_radiotap_frame(pkt, ts=1000.62)
+        assert f_newer is not None
+        self.assertIsNone(agg.add_frame(f_newer))
+        second = agg.flush()
+        self.assertIsNotNone(second)
+        assert second is not None
+        self.assertEqual(second["bin_start_ts"], 1000.6)
+        self.assertEqual(second["frame_count"], 1)
+
+        # Verify bin_idx == 0 is guarded properly after flush (not treated as falsy)
+        agg_zero = wmp.RssiBinAggregator(bin_ms=100)
+        f_zero = wmp.parse_radiotap_frame(pkt, ts=0.05)
+        f_zero_replay = wmp.parse_radiotap_frame(pkt, ts=0.08)
+        f_neg_replay = wmp.parse_radiotap_frame(pkt, ts=-0.05)
+        assert f_zero is not None and f_zero_replay is not None and f_neg_replay is not None
+        self.assertIsNone(agg_zero.add_frame(f_zero))
+        zero_rec = agg_zero.flush()
+        self.assertIsNotNone(zero_rec)
+        assert zero_rec is not None
+        self.assertEqual(zero_rec["bin_start_ts"], 0.0)
+        self.assertIsNone(agg_zero.add_frame(f_zero_replay))
+        self.assertIsNone(agg_zero.add_frame(f_neg_replay))
+        self.assertEqual(agg_zero.out_of_order_frames, 2)
+        self.assertIsNone(agg_zero.flush())
+
     def test_dot11_rejects_reserved_ext_type_and_truncated_mac_headers(self) -> None:
         rt = _build_radiotap(present_words=[1 << 5], fields=struct.pack("<b", -65))
 
@@ -2252,6 +2345,72 @@ class TestRawPacketSourceAndHardening(unittest.TestCase):
                 ("wlan0", 0x0003, 0, wmp.ARPHRD_IEEE80211_RADIOTAP, b""),
             )
             self.assertIsNone(src.recv(0.01))
+
+    def test_raw_packet_source_recv_timestamps_stay_monotonic_when_wall_clock_steps_back(self) -> None:
+        pkt = _build_beacon_frame()
+        radiotap_addr = ("wlan0", 0x0003, 0, wmp.ARPHRD_IEEE80211_RADIOTAP, b"")
+
+        # 1. Anchored via open(): wall-clock step-back must not affect recv() timestamps
+        src = wmp.RawPacketSource(iface="wlan0")
+        fake_sock = mock.MagicMock()
+        fake_sock.recvfrom.return_value = (pkt, radiotap_addr)
+
+        wall_times = iter([1750000000.0, 1749999990.0, 1749999980.0])
+        mono_times = iter([100.0, 100.05, 100.15])
+
+        with (
+            mock.patch.object(wmp.socket, "AF_PACKET", 17, create=True),
+            mock.patch.object(wmp.socket, "socket", return_value=fake_sock),
+            mock.patch.object(src, "_wait_for_radiotap_iface"),
+            mock.patch.object(src, "_ensure_iface_up"),
+            mock.patch.object(wmp.select, "select", return_value=([fake_sock], [], [])),
+            mock.patch.object(wmp.time, "time", side_effect=lambda: next(wall_times)),
+            mock.patch.object(wmp.time, "monotonic", side_effect=lambda: next(mono_times)),
+        ):
+            src.open()
+            self.assertIsNotNone(src._epoch_offset)
+            r1 = src.recv(0.01)
+            r2 = src.recv(0.01)
+            self.assertIsNotNone(r1)
+            self.assertIsNotNone(r2)
+            assert r1 is not None and r2 is not None
+            ts1, data1 = r1
+            ts2, data2 = r2
+            self.assertEqual(data1, pkt)
+            self.assertEqual(data2, pkt)
+            self.assertAlmostEqual(ts1, 1750000000.05, places=6)
+            self.assertAlmostEqual(ts2, 1750000000.15, places=6)
+            self.assertGreater(ts2, ts1)
+
+        src.close()
+        self.assertIsNone(src._epoch_offset)
+
+        # 2. Direct _sock injection (without open()): lazy anchor on first recv()
+        src_direct = wmp.RawPacketSource(iface="wlan0")
+        fake_sock_direct = mock.MagicMock()
+        fake_sock_direct.recvfrom.return_value = (pkt, radiotap_addr)
+        src_direct._sock = fake_sock_direct
+
+        wall_times_direct = iter([1750000500.0, 1750000400.0])
+        mono_times_direct = iter([200.0, 200.25])
+
+        with (
+            mock.patch.object(wmp.select, "select", return_value=([fake_sock_direct], [], [])),
+            mock.patch.object(wmp.time, "time", side_effect=lambda: next(wall_times_direct)),
+            mock.patch.object(wmp.time, "monotonic", side_effect=lambda: next(mono_times_direct)),
+        ):
+            self.assertIsNone(src_direct._epoch_offset)
+            d1 = src_direct.recv(0.01)
+            d2 = src_direct.recv(0.01)
+            self.assertIsNotNone(d1)
+            self.assertIsNotNone(d2)
+            assert d1 is not None and d2 is not None
+            self.assertAlmostEqual(d1[0], 1750000500.0, places=6)
+            self.assertAlmostEqual(d2[0], 1750000500.25, places=6)
+            self.assertGreater(d2[0], d1[0])
+
+        src_direct.close()
+        self.assertIsNone(src_direct._epoch_offset)
 
     def test_run_capture_handles_enetdown_and_enxio_during_recv(self) -> None:
         for err_no in (errno.ENETDOWN, errno.ENXIO):

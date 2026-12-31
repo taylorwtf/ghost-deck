@@ -654,8 +654,10 @@ class RssiBinAggregator:
         self.bin_ms = int(bin_ms)
         self._bin_us = self.bin_ms * 1000
         self._current_bin_idx: Optional[int] = None
+        self._last_flushed_bin_idx: Optional[int] = None
         self._frame_count = 0
         self._unattributed_frames = 0
+        self.out_of_order_frames = 0
         self._per_bssid: Dict[str, Dict[str, Any]] = {}
 
     def _new_bucket(self) -> Dict[str, Any]:
@@ -681,9 +683,16 @@ class RssiBinAggregator:
 
         bin_idx = round(ts_us_f) // self._bin_us
         emitted: Optional[Dict[str, Any]] = None
-        if self._current_bin_idx is not None and bin_idx != self._current_bin_idx:
-            emitted = self.flush()
+        if self._current_bin_idx is not None:
+            if bin_idx < self._current_bin_idx:
+                self.out_of_order_frames += 1
+                return None
+            if bin_idx > self._current_bin_idx:
+                emitted = self.flush()
         if self._current_bin_idx is None:
+            if self._last_flushed_bin_idx is not None and bin_idx <= self._last_flushed_bin_idx:
+                self.out_of_order_frames += 1
+                return None
             self._current_bin_idx = bin_idx
 
         self._frame_count += 1
@@ -750,6 +759,7 @@ class RssiBinAggregator:
             "bssid_count": len(bssids_out),
             "bssids": bssids_out,
         }
+        self._last_flushed_bin_idx = self._current_bin_idx
         self._current_bin_idx = None
         self._frame_count = 0
         self._unattributed_frames = 0
@@ -1270,6 +1280,7 @@ class RawPacketSource:
         self.settle_poll_s = float(settle_poll_s)
         self.sys_net_dir = os.fspath(sys_net_dir)
         self._sock: Optional[socket.socket] = None
+        self._epoch_offset: Optional[float] = None
 
     def _wait_for_radiotap_iface(self) -> None:
         """Poll ``/sys/class/net/<iface>/type`` until it reports radiotap (803)."""
@@ -1356,6 +1367,7 @@ class RawPacketSource:
             sock.close()
             raise
         self._sock = sock
+        self._epoch_offset = time.time() - time.monotonic()
 
     def recv(self, timeout_s: float = DEFAULT_POLL_TIMEOUT_S) -> Optional[Tuple[float, bytes]]:
         if self._sock is None:
@@ -1378,7 +1390,10 @@ class RawPacketSource:
             or addr[3] != ARPHRD_IEEE80211_RADIOTAP
         ):
             return None
-        return time.time(), data
+        now_mono = time.monotonic()
+        if self._epoch_offset is None:
+            self._epoch_offset = time.time() - now_mono
+        return self._epoch_offset + now_mono, data
 
     def close(self) -> None:
         if self._sock is not None:
@@ -1387,6 +1402,7 @@ class RawPacketSource:
             except OSError:
                 pass
             self._sock = None
+        self._epoch_offset = None
 
 
 def _append_summary_nonfatal(
