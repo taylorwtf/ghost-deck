@@ -2,17 +2,19 @@
 
 Probes the vendor control socket path first (/data/vendor/wifi/wpa/sockets/wlan0)
 and the legacy chroot mount path second (/data/misc/wifi/sockets/wlan0) using
-stat.S_ISSOCK, without ever invoking mount() or creating directories.
+stat.S_ISSOCK and a zero-write AF_UNIX SOCK_DGRAM connect() liveness check,
+without ever invoking mount(), binding a client socket, or creating directories.
 
 Guardrails:
 - OFFLINE-FIRST: Python 3 standard library only; zero network calls.
-- ZERO-MOCK: Only reports paths that exist as real Unix domain sockets.
+- ZERO-MOCK: Only reports paths that exist as live Unix domain sockets.
 - ISOLATED: Read-only filesystem inspection; never touches rf.db or mounts.
 """
 
 from __future__ import annotations
 
 import os
+import socket
 import stat
 from typing import Callable, Optional, Sequence, Tuple
 
@@ -35,6 +37,22 @@ def is_unix_socket(path: str) -> bool:
         return False
 
 
+def is_live_unix_socket(path: str) -> bool:
+    """Read-only liveness check for a ``SOCK_DGRAM`` Unix domain socket.
+
+    Verifies ``stat.S_ISSOCK`` and performs an unbound ``AF_UNIX`` ``SOCK_DGRAM``
+    ``connect()`` probe without creating any temporary socket file on disk.
+    """
+    if not is_unix_socket(path):
+        return False
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as probe:
+            probe.connect(path)
+        return True
+    except OSError:
+        return False
+
+
 def candidate_wpa_sockets(
     sock_path: Optional[str] = None,
     candidates: Sequence[str] = DEFAULT_WPA_SOCK_CANDIDATES,
@@ -53,12 +71,12 @@ def candidate_wpa_sockets(
 def resolve_wpa_socket(
     sock_path: Optional[str] = None,
     candidates: Sequence[str] = DEFAULT_WPA_SOCK_CANDIDATES,
-    verifier: Callable[[str], bool] = is_unix_socket,
+    verifier: Callable[[str], bool] = is_live_unix_socket,
 ) -> Optional[str]:
-    """Resolve the first available Unix domain socket without mounting or mkdir.
+    """Resolve the first available live Unix domain socket without mounting or mkdir.
 
-    Returns the resolved socket path if found, or ``None`` if no candidate exists
-    as a Unix socket.
+    Returns the resolved socket path if found, or ``None`` if no candidate passes
+    ``verifier`` (which defaults to ``is_live_unix_socket``).
     """
     for candidate in candidate_wpa_sockets(sock_path, candidates=candidates):
         if verifier(candidate):

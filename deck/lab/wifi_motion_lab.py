@@ -76,6 +76,7 @@ try:
     from deck.lab.wifi_sockets import (
         DEFAULT_VENDOR_WPA_SOCK,
         DEFAULT_WPA_SOCK_CANDIDATES,
+        is_live_unix_socket,
         is_unix_socket,
         resolve_wpa_socket,
     )
@@ -116,6 +117,7 @@ except ImportError:  # pragma: no cover - direct script execution inside chroot
     from wifi_sockets import (  # type: ignore
         DEFAULT_VENDOR_WPA_SOCK,
         DEFAULT_WPA_SOCK_CANDIDATES,
+        is_live_unix_socket,
         is_unix_socket,
         resolve_wpa_socket,
     )
@@ -159,13 +161,14 @@ def verify_socks_available(
     sock_path: Optional[str] = None,
     candidates: Sequence[str] = DEFAULT_WPA_SOCK_CANDIDATES,
 ) -> bool:
-    """Read-only check that the wpa_supplicant control socket exists as a Unix socket.
+    """Read-only check that a live wpa_supplicant control socket is available.
 
     Never creates directories or invokes mount(). When sock_path is omitted,
     probes /data/vendor/wifi/wpa/sockets/wlan0 first and
-    /data/misc/wifi/sockets/wlan0 second via stat.S_ISSOCK.
+    /data/misc/wifi/sockets/wlan0 second via stat.S_ISSOCK and a zero-write
+    AF_UNIX SOCK_DGRAM connect() liveness check.
     """
-    return resolve_wpa_socket(sock_path, candidates=candidates, verifier=is_unix_socket) is not None
+    return resolve_wpa_socket(sock_path, candidates=candidates, verifier=is_live_unix_socket) is not None
 
 
 def is_valid_rssi(value: Optional[float]) -> bool:
@@ -414,7 +417,7 @@ class WpaSignalClient:
         self,
         sock_path: Optional[str] = None,
         timeout_s: float = 0.5,
-        sock_verifier: Callable[[str], bool] = is_unix_socket,
+        sock_verifier: Callable[[str], bool] = is_live_unix_socket,
         client_dir: Optional[str] = None,
         sock_candidates: Sequence[str] = DEFAULT_WPA_SOCK_CANDIDATES,
     ) -> None:
@@ -523,8 +526,10 @@ class WpaSignalClient:
                 last_err = "WPA_CTRL_UNRESPONSIVE"
             except OSError:
                 self.close()
-                if self._resolve_active_sock() is None:
+                next_sock = self._resolve_active_sock()
+                if next_sock is None:
                     return None, "WPA_SOCKET_MOUNT_MISSING"
+                target_sock = next_sock
                 last_err = "WPA_SOCKET_UNAVAILABLE"
         return None, last_err or "WPA_SOCKET_UNAVAILABLE"
 
