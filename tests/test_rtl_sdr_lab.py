@@ -2490,8 +2490,6 @@ class TestSoakAndGates:
             {"status": "PASS", "budget_mb": 350.0, "peak_total_rss_mb": -1.0},
             {"status": "PASS", "budget_mb": 350.0, "peak_total_rss_mb": False},
             {"status": "PASS", "budget_mb": True, "peak_total_rss_mb": 0.5},
-            {"status": "PASS", "budget_mb": 350.0, "peak_total_rss_mb": float("nan")},
-            {"status": "PASS", "budget_mb": float("inf"), "peak_total_rss_mb": 140.0},
             {"status": "PASS", "peak_total_rss_mb": 140.0},
             "not-a-dict",
         ]
@@ -2503,17 +2501,38 @@ class TestSoakAndGates:
             assert g1["status"] == "FAIL", f"expected FAIL for rss_budget={rss_case!r}"
             assert "RSS budget" in g1["reason"]
 
+        non_finite_rss_cases = [
+            {"status": "PASS", "budget_mb": 350.0, "peak_total_rss_mb": float("nan")},
+            {"status": "PASS", "budget_mb": float("inf"), "peak_total_rss_mb": 140.0},
+            {"status": "PASS", "budget_mb": float("-inf"), "peak_total_rss_mb": 140.0},
+        ]
+        for rss_case in non_finite_rss_cases:
+            payload = self._valid_probe_payload()
+            payload["checks"]["rss_budget"] = rss_case
+            (out_dir / "latest_probe.json").write_text(json.dumps(payload))
+            g1 = evaluate_gate_1(out_dir)
+            assert g1["status"] == "FAIL", f"expected FAIL for rss_budget={rss_case!r}"
+            assert "non-standard JSON constant" in g1["reason"]
+
     def test_gate1_rejects_malformed_elapsed_sec_without_raising(self, tmp_path: Path) -> None:
         out_dir = tmp_path / "out"
         out_dir.mkdir()
 
-        for bad_elapsed in (True, False, None, "65.0", float("nan"), float("inf"), float("-inf")):
+        for bad_elapsed in (True, False, None, "65.0"):
             payload = self._valid_probe_payload()
             payload["checks"]["rtl_test"]["elapsed_sec"] = bad_elapsed
             (out_dir / "latest_probe.json").write_text(json.dumps(payload))
             g1 = evaluate_gate_1(out_dir)
             assert g1["status"] == "FAIL", f"expected FAIL for elapsed_sec={bad_elapsed!r}"
             assert "elapsed_sec" in g1["reason"]
+
+        for non_finite in (float("nan"), float("inf"), float("-inf")):
+            payload = self._valid_probe_payload()
+            payload["checks"]["rtl_test"]["elapsed_sec"] = non_finite
+            (out_dir / "latest_probe.json").write_text(json.dumps(payload))
+            g1 = evaluate_gate_1(out_dir)
+            assert g1["status"] == "FAIL", f"expected FAIL for elapsed_sec={non_finite!r}"
+            assert "non-standard JSON constant" in g1["reason"]
 
     def test_gate1_rejects_excessive_lost_bytes_loss_pct_and_early_exit(
         self, tmp_path: Path
@@ -2547,8 +2566,8 @@ class TestSoakAndGates:
         assert g1_pct["status"] == "FAIL"
         assert "sample_loss_pct" in g1_pct["reason"]
 
-        # Malformed or non-finite loss metrics must fail closed without raising.
-        for bad_val in (None, "100", True, False, -1, float("nan"), float("inf"), float("-inf")):
+        # Malformed loss metrics must fail closed without raising.
+        for bad_val in (None, "100", True, False, -1):
             bad_bytes = self._valid_probe_payload()
             bad_bytes["checks"]["rtl_test"]["metrics"]["total_lost_bytes"] = bad_val
             (out_dir / "latest_probe.json").write_text(json.dumps(bad_bytes))
@@ -2562,6 +2581,22 @@ class TestSoakAndGates:
             g1_bad_p = evaluate_gate_1(out_dir)
             assert g1_bad_p["status"] == "FAIL", f"expected FAIL for sample_loss_pct={bad_val!r}"
             assert "sample_loss_pct" in g1_bad_p["reason"]
+
+        # Non-finite JSON constants must fail closed at the JSON loader layer.
+        for non_finite in (float("nan"), float("inf"), float("-inf")):
+            bad_bytes = self._valid_probe_payload()
+            bad_bytes["checks"]["rtl_test"]["metrics"]["total_lost_bytes"] = non_finite
+            (out_dir / "latest_probe.json").write_text(json.dumps(bad_bytes))
+            g1_bad_b = evaluate_gate_1(out_dir)
+            assert g1_bad_b["status"] == "FAIL", f"expected FAIL for total_lost_bytes={non_finite!r}"
+            assert "non-standard JSON constant" in g1_bad_b["reason"]
+
+            bad_pct = self._valid_probe_payload()
+            bad_pct["checks"]["rtl_test"]["metrics"]["sample_loss_pct"] = non_finite
+            (out_dir / "latest_probe.json").write_text(json.dumps(bad_pct))
+            g1_bad_p = evaluate_gate_1(out_dir)
+            assert g1_bad_p["status"] == "FAIL", f"expected FAIL for sample_loss_pct={non_finite!r}"
+            assert "non-standard JSON constant" in g1_bad_p["reason"]
 
         # Boundary values within caps with early_exit=False must PASS.
         ok = self._valid_probe_payload()
@@ -3948,5 +3983,33 @@ class TestRtlSdrNumericValidation(unittest.TestCase):
                 )
                 self.assertEqual(res.returncode, 2, f"{script_path.name} {argv}: {res.stderr}")
                 self.assertIn(expected_flag, res.stderr)
+
+    def test_gate1_fails_closed_on_corrupt_non_finite_invalid_utf8_and_empty_probe(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td) / "out"
+            out_dir.mkdir()
+            probe_path = out_dir / "latest_probe.json"
+
+            # Missing probe file stays PENDING.
+            g1_missing = evaluate_gate_1(out_dir)
+            self.assertEqual(g1_missing["status"], "PENDING", g1_missing)
+
+            # Corrupt JSON, non-object JSON, non-finite constants, invalid UTF-8, and {} fail closed.
+            cases = [
+                ("corrupt_json", b"{not valid json", "invalid JSON"),
+                ("non_object_json", b"[]", "expected JSON object"),
+                ("nan_constant", b'{"overall_status": "PASS", "v": NaN}', "non-standard JSON constant"),
+                ("inf_constant", b'{"overall_status": "PASS", "v": Infinity}', "non-standard JSON constant"),
+                ("neg_inf_constant", b'{"overall_status": "PASS", "v": -Infinity}', "non-standard JSON constant"),
+                ("invalid_utf8", b"\xff\xfe{}", "invalid utf-8 encoding"),
+                ("empty_object", b"{}", "overall_status=None"),
+            ]
+            for label, raw_bytes, expected_substr in cases:
+                with self.subTest(case=label):
+                    probe_path.write_bytes(raw_bytes)
+                    g1 = evaluate_gate_1(out_dir)
+                    self.assertEqual(g1["status"], "FAIL", g1)
+                    self.assertIn(expected_substr, g1["reason"], g1)
+
 
 

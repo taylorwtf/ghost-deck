@@ -26,6 +26,8 @@ try:
     from deck.lab.runtime import (
         DEFAULT_JSONL_BACKUPS,
         DEFAULT_MAX_JSONL_BYTES,
+        JSON_LOAD_MISSING,
+        JSON_LOAD_OK,
         RotatingJsonlWriter,
         acquire_exclusive_lock,
         append_jsonl as _runtime_append_jsonl,
@@ -33,6 +35,7 @@ try:
         is_lock_held,
         is_opt_in_enabled as _runtime_is_opt_in_enabled,
         load_json_opt,
+        load_json_with_status,
         load_jsonl,
         measure_pipeline_rss_mb as _runtime_measure_pipeline_rss_mb,
         measure_self_rss_mb,
@@ -47,6 +50,8 @@ except ImportError:  # pragma: no cover - direct script execution inside chroot
     from runtime import (  # type: ignore
         DEFAULT_JSONL_BACKUPS,
         DEFAULT_MAX_JSONL_BYTES,
+        JSON_LOAD_MISSING,
+        JSON_LOAD_OK,
         RotatingJsonlWriter,
         acquire_exclusive_lock,
         append_jsonl as _runtime_append_jsonl,
@@ -54,6 +59,7 @@ except ImportError:  # pragma: no cover - direct script execution inside chroot
         is_lock_held,
         is_opt_in_enabled as _runtime_is_opt_in_enabled,
         load_json_opt,
+        load_json_with_status,
         load_jsonl,
         measure_pipeline_rss_mb as _runtime_measure_pipeline_rss_mb,
         measure_self_rss_mb,
@@ -478,6 +484,8 @@ def measure_pipeline_rss_mb(
 
 
 __all__ = [
+    "JSON_LOAD_MISSING",
+    "JSON_LOAD_OK",
     "PROTECTED_LEDGER_EPOCH_GLOB",
     "PROTECTED_LEDGER_STAGING_GLOB",
     "PROTECTED_OUT_FILES",
@@ -492,6 +500,7 @@ __all__ = [
     "is_opt_in_enabled",
     "is_protected_out_file",
     "load_json_opt",
+    "load_json_with_status",
     "load_jsonl",
     "measure_pipeline_rss_mb",
     "measure_self_rss_mb",

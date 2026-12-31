@@ -4618,6 +4618,118 @@ class TestGraduationGates(unittest.TestCase):
                 self.assertEqual(g1["status"], "FAIL", g1)
                 self.assertIn(expected_substr, g1["reason"], g1)
 
+    def test_gate_1_fails_closed_on_corrupt_non_finite_and_invalid_utf8_reports(
+        self,
+    ) -> None:
+        from deck.lab.vault_sentinel import io_utils as vs_io_utils
+
+        for sym in (
+            "JSON_LOAD_MISSING",
+            "JSON_LOAD_OK",
+            "load_json_opt",
+            "load_json_with_status",
+        ):
+            self.assertTrue(hasattr(vs_io_utils, sym), f"missing export {sym}")
+            self.assertIn(sym, vs_io_utils.__all__)
+
+        base_probe = {
+            "preflight": {
+                "hwrng": {"live_read_ok": True},
+                "debugfs": {"state": "DEBUGFS_READY"},
+                "ring_manifest": {"accessible": True},
+            }
+        }
+        base_tamper = {
+            "passed": True,
+            "reason": "1-byte file, ledger, and forged-eviction tamper all detected",
+            "verified_segments": 5,
+            "live_verified_segments": 5,
+            "file_tamper_detected": True,
+            "ledger_tamper_detected": True,
+            "eviction_tamper_detected": True,
+            "eviction_key_trusted": True,
+            "eviction_key_error": None,
+            "eviction_tamper_errors": [{"err": "eviction_sig_invalid"}],
+        }
+        probe_path = self.out_dir / "latest_probe.json"
+        tamper_path = self.out_dir / "latest_tamper_check.json"
+
+        # Missing probe and missing tamper stay PENDING.
+        g1_empty = evaluate_gate_1(
+            self.out_dir, usb_eviction_key_path=self.usb_eviction_key_path
+        )
+        self.assertEqual(g1_empty["status"], "PENDING", g1_empty)
+
+        write_json_atomic(probe_path, base_probe)
+        g1_no_tamper = evaluate_gate_1(
+            self.out_dir, usb_eviction_key_path=self.usb_eviction_key_path
+        )
+        self.assertEqual(g1_no_tamper["status"], "PENDING", g1_no_tamper)
+
+        corrupt_cases = [
+            ("corrupt_json", b"{not valid json", "invalid JSON"),
+            ("non_object_json", b"[]", "expected JSON object"),
+            ("nan_constant", b'{"v": NaN}', "non-standard JSON constant"),
+            ("inf_constant", b'{"v": Infinity}', "non-standard JSON constant"),
+            ("neg_inf_constant", b'{"v": -Infinity}', "non-standard JSON constant"),
+            ("invalid_utf8", b"\xff\xfe{}", "invalid utf-8 encoding"),
+        ]
+
+        # Corrupt probe fails closed even with a valid tamper report.
+        write_json_atomic(tamper_path, base_tamper)
+        for label, raw_bytes, expected_substr in corrupt_cases:
+            with self.subTest(target="probe", case=label):
+                probe_path.write_bytes(raw_bytes)
+                g1 = evaluate_gate_1(
+                    self.out_dir, usb_eviction_key_path=self.usb_eviction_key_path
+                )
+                self.assertEqual(g1["status"], "FAIL", g1)
+                self.assertIn(expected_substr, g1["reason"], g1)
+
+        # Corrupt tamper fails closed with a valid probe report.
+        write_json_atomic(probe_path, base_probe)
+        for label, raw_bytes, expected_substr in corrupt_cases:
+            with self.subTest(target="tamper", case=label):
+                tamper_path.write_bytes(raw_bytes)
+                g1 = evaluate_gate_1(
+                    self.out_dir, usb_eviction_key_path=self.usb_eviction_key_path
+                )
+                self.assertEqual(g1["status"], "FAIL", g1)
+                self.assertIn(expected_substr, g1["reason"], g1)
+
+        # Corrupt tamper must NOT hide behind a missing probe or opt-in-disabled probe.
+        tamper_path.write_bytes(b"{corrupt tamper")
+        probe_path.unlink()
+        g1_missing_probe_corrupt_tamper = evaluate_gate_1(
+            self.out_dir, usb_eviction_key_path=self.usb_eviction_key_path
+        )
+        self.assertEqual(
+            g1_missing_probe_corrupt_tamper["status"],
+            "FAIL",
+            g1_missing_probe_corrupt_tamper,
+        )
+        self.assertIn("invalid JSON", g1_missing_probe_corrupt_tamper["reason"])
+
+        write_json_atomic(probe_path, {"preflight": None})
+        g1_optout_probe_corrupt_tamper = evaluate_gate_1(
+            self.out_dir, usb_eviction_key_path=self.usb_eviction_key_path
+        )
+        self.assertEqual(
+            g1_optout_probe_corrupt_tamper["status"],
+            "FAIL",
+            g1_optout_probe_corrupt_tamper,
+        )
+        self.assertIn("invalid JSON", g1_optout_probe_corrupt_tamper["reason"])
+
+        # Empty tamper JSON object {} flows into field validation and returns FAIL.
+        write_json_atomic(probe_path, base_probe)
+        tamper_path.write_text("{}", encoding="utf-8")
+        g1_empty_tamper = evaluate_gate_1(
+            self.out_dir, usb_eviction_key_path=self.usb_eviction_key_path
+        )
+        self.assertEqual(g1_empty_tamper["status"], "FAIL", g1_empty_tamper)
+        self.assertIn("verified_segments missing or invalid", g1_empty_tamper["reason"])
+
     def test_gate_3_fails_closed_on_non_regular_ledger_or_key_paths(self) -> None:
         seed_dir = self.root / "seed_out"
         seal_ring_manifest(

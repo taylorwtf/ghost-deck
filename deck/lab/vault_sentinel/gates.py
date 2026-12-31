@@ -56,7 +56,12 @@ from deck.lab.vault_sentinel import (
     MIN_SOAK_DURATION_SEC,
     RSS_BUDGET_MB,
 )
-from deck.lab.vault_sentinel.io_utils import load_json_opt
+from deck.lab.vault_sentinel.io_utils import (
+    JSON_LOAD_MISSING,
+    JSON_LOAD_OK,
+    load_json_opt,
+    load_json_with_status,
+)
 from deck.lab.vault_sentinel.verify import (
     _load_trusted_eviction_key,
     verify_ledger_and_files,
@@ -70,23 +75,54 @@ def evaluate_gate_1(
     """Gate 1: Preflight verified interfaces + >=5 sealed segments + tamper checks."""
     probe_path = out_dir / DEFAULT_PROBE_REPORT_PATH.name
     tamper_path = out_dir / DEFAULT_TAMPER_REPORT_PATH.name
-    probe = load_json_opt(probe_path)
-    tamper = load_json_opt(tamper_path)
+    probe_res = load_json_with_status(probe_path)
+    tamper_res = load_json_with_status(tamper_path)
 
-    if not probe or probe.get("preflight") is None:
+    load_errors: List[str] = []
+    if probe_res.status not in (JSON_LOAD_OK, JSON_LOAD_MISSING) or (
+        probe_res.status == JSON_LOAD_OK and probe_res.data is None
+    ):
+        load_errors.append(
+            probe_res.reason or f"invalid preflight report at {probe_path}"
+        )
+    if tamper_res.status not in (JSON_LOAD_OK, JSON_LOAD_MISSING) or (
+        tamper_res.status == JSON_LOAD_OK and tamper_res.data is None
+    ):
+        load_errors.append(
+            tamper_res.reason or f"invalid tamper check report at {tamper_path}"
+        )
+    if load_errors:
+        return {
+            "gate": 1,
+            "name": "preflight_and_tamper_detection",
+            "status": "FAIL",
+            "reason": "; ".join(load_errors),
+            "verified_segments": 0,
+        }
+
+    if probe_res.status == JSON_LOAD_MISSING or probe_res.data is None:
         return {
             "gate": 1,
             "name": "preflight_and_tamper_detection",
             "status": "PENDING",
             "reason": f"no on-device preflight report found at {probe_path}",
         }
-    if not tamper:
+    probe = probe_res.data
+    if probe.get("preflight") is None:
+        return {
+            "gate": 1,
+            "name": "preflight_and_tamper_detection",
+            "status": "PENDING",
+            "reason": f"no on-device preflight report found at {probe_path}",
+        }
+    if tamper_res.status == JSON_LOAD_MISSING or tamper_res.data is None:
         return {
             "gate": 1,
             "name": "preflight_and_tamper_detection",
             "status": "PENDING",
             "reason": f"no tamper check report found at {tamper_path}",
         }
+    tamper = tamper_res.data
 
     pre = probe["preflight"]
     failures: List[str] = []
