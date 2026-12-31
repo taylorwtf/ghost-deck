@@ -852,6 +852,214 @@ class TestBandWaterfallRendering(unittest.TestCase):
             self.assertFalse(any(op["op"] == "strokeRect" and op["strokeStyle"] == "rgba(45,204,211,0.65)" for op in empty_ops))
             self.assertFalse(any(op["op"] == "stroke" and op["strokeStyle"] == "rgba(255,255,255,0.45)" for op in empty_ops))
 
+    def test_rssi_tier_and_waterfall_reject_zero_and_le_neg200_sentinels(self):
+        script = _build_replay_prefix() + """
+        var tiers = {
+          zero: A11Y.rssiTier(0),
+          neg200: A11Y.rssiTier(-200),
+          neg201: A11Y.rssiTier(-201),
+          neg199: A11Y.rssiTier(-199)
+        };
+        M.wifi = [
+          { bssid: "aa:bb:cc:dd:ee:01", ssid: "ZeroAP", mhz: 2412, rssi: 0, last: NOW_S - 5 },
+          { bssid: "aa:bb:cc:dd:ee:02", ssid: "FloorAP", mhz: 2437, rssi: -200, last: NOW_S - 10 }
+        ];
+        HISTS = {
+          "w:aa:bb:cc:dd:ee:01": [[NOW_S - 60, 0], [NOW_S - 120, -200], [NOW_S - 180, -250]],
+          "w:aa:bb:cc:dd:ee:02": [[NOW_S - 60, 0]]
+        };
+        _WF_HOVER = { idx: 0, mn: 0 };
+        drawFx2();
+        var readoutMn0 = $("wfReadout").textContent;
+        _WF_HOVER = { idx: 0, mn: -1 };
+        drawFx2();
+        var readoutGutter = $("wfReadout").textContent;
+        console.log(JSON.stringify({
+          tiers: tiers,
+          wf: opsByCanvas.wf,
+          readoutMn0: readoutMn0,
+          readoutGutter: readoutGutter,
+          latestRssi0: _WF_META.rows[0].latestRssi,
+          latestRssi1: _WF_META.rows[1].latestRssi
+        }));
+        """
+        res = _run_node(script)
+        self.assertIsNone(res["tiers"]["zero"])
+        self.assertIsNone(res["tiers"]["neg200"])
+        self.assertIsNone(res["tiers"]["neg201"])
+        self.assertEqual(res["tiers"]["neg199"]["code"], "T1")
+
+        bars = [
+            op for op in _wf_bar_ops(res["wf"])
+            if op["fillStyle"] != "rgba(45,204,211,0.16)"
+        ]
+        self.assertEqual(bars, [], f"Expected zero bars and zero peak caps for 0/-200 dBm sentinels, got: {bars}")
+        self.assertIn("NO SIGNAL", res["readoutMn0"])
+        self.assertIn("NO SIGNAL", res["readoutGutter"])
+        self.assertIsNone(res["latestRssi0"])
+        self.assertIsNone(res["latestRssi1"])
+
+    def test_replay_projects_departed_emitters_and_omits_future_live_wifi(self):
+        html = _read_index_html()
+        ref_time_block = _extract_js_block(html, "function refTimeS(){", "function agoAt(")
+        script = _build_replay_prefix() + "\n" + ref_time_block + """
+        NOW = Date.UTC(2026, 5, 15, 15, 30, 0);
+        var nowS = NOW / 1000;
+        var replayT = nowS - 10800; // 12:30 UTC
+        M = {
+          wifi: [
+            { bssid: "FF:FF:FF:FF:FF:01", ssid: "FutureLiveAP", mhz: 5180, rssi: -42, last: nowS - 5 },
+            { bssid: "AA:BB:CC:DD:EE:02", ssid: "CorpWiFi", mhz: 2437, rssi: -42, last: nowS - 5 }
+          ]
+        };
+        var origWifiSnapshot = JSON.stringify(M.wifi);
+        var TM_HISTS = {
+          "w:aa:bb:cc:dd:ee:02": [[replayT - 1200, -68], [replayT - 600, -72], [nowS - 60, -42]],
+          "w:11:22:33:44:55:bb": [[replayT - 300, -60]],
+          "w:11:22:33:44:55:aa": [[replayT - 900, -80]],
+          "w:00:00:00:00:00:99": [[replayT - 120, 0], [replayT - 3600, -50], [replayT + 10, -45]],
+          "c:42": [[replayT - 60, -85]]
+        };
+        var TM = { on: true, t: replayT };
+        drawFx2();
+        console.log(JSON.stringify({
+          tmOn: _WF_META.tmOn,
+          refS: _WF_META.refS,
+          rows: _WF_META.rows.map(function(r) {
+            return {
+              bssid: r.bssid,
+              bssidLo: r.bssidLo,
+              ssid: r.ssid,
+              mhz: r.mhz,
+              rssi: r.rssi,
+              latestRssi: r.latestRssi,
+              label: r.label,
+              buck: r.buck
+            };
+          }),
+          wifiMutated: JSON.stringify(M.wifi) !== origWifiSnapshot
+        }));
+        """
+        res = _run_node(script, env={"TZ": "UTC"})
+        self.assertTrue(res["tmOn"])
+        self.assertEqual(res["refS"], (1781537400 - 10800))
+        self.assertFalse(res["wifiMutated"], "drawFx2() must not mutate M.wifi")
+
+        rows = res["rows"]
+        self.assertEqual(len(rows), 3, f"Expected 3 replay rows (1 resident + 2 departed), got: {rows}")
+        # Sorted by known mhz ascending, then unknown mhz by lowercase BSSID ascending
+        self.assertEqual([r["bssidLo"] for r in rows], [
+            "aa:bb:cc:dd:ee:02",
+            "11:22:33:44:55:aa",
+            "11:22:33:44:55:bb",
+        ])
+        # Resident row inherits ssid/mhz from M.wifi but never leaks live rssi (-42)
+        self.assertEqual(rows[0]["ssid"], "CorpWiFi")
+        self.assertEqual(rows[0]["mhz"], 2437)
+        self.assertIsNone(rows[0]["rssi"])
+        self.assertEqual(rows[0]["latestRssi"], -72)
+        self.assertEqual(rows[0]["buck"], {"10": -72, "20": -68})
+
+        # Departed emitters have no fabricated ssid/mhz, formatted with ---- and _wfMidMac()
+        self.assertEqual(rows[1]["ssid"], "")
+        self.assertIsNone(rows[1]["mhz"])
+        self.assertEqual(rows[1]["latestRssi"], -80)
+        self.assertTrue(rows[1]["label"].startswith("---- 11:22:"))
+        self.assertIn("\u2026", rows[1]["label"])
+        self.assertEqual(rows[2]["latestRssi"], -60)
+        self.assertTrue(rows[2]["label"].startswith("---- 11:22:"))
+
+    def test_uppercase_bssid_matches_lowercase_hists_in_live_mode(self):
+        script = _build_replay_prefix() + """
+        M.wifi = [
+          { bssid: "AA:BB:CC:DD:EE:FF", ssid: "UpperNet", mhz: 5180, rssi: -52, last: NOW_S - 15 }
+        ];
+        HISTS = {
+          "w:aa:bb:cc:dd:ee:ff": [
+            [NOW_S - 5 * 60 - 5, -62],
+            [NOW_S - 30 * 60 - 5, -75],
+            [NOW_S - 59 * 60 - 5, -88]
+          ]
+        };
+        drawFx2();
+        console.log(JSON.stringify({
+          bssidAfter: M.wifi[0].bssid,
+          row: _WF_META.rows[0],
+          wf: opsByCanvas.wf
+        }));
+        """
+        res = _run_node(script)
+        self.assertEqual(res["bssidAfter"], "AA:BB:CC:DD:EE:FF")
+        self.assertEqual(res["row"]["bssidLo"], "aa:bb:cc:dd:ee:ff")
+        self.assertEqual(res["row"]["buck"], {"0": -52, "5": -62, "30": -75, "59": -88})
+
+        W = 1660
+        step = (W - 192) / 60.0
+        bw = max(1, int(-(-step // 1)) - 1)
+        bars = _wf_bar_ops(res["wf"])
+        bar_xs = sorted({b["x"] for b in bars})
+        expected_xs = sorted([round(W - bw - mn * step) for mn in (0, 5, 30, 59)])
+        self.assertEqual(bar_xs, expected_xs)
+
+    def test_replay_readout_shows_replay_time_and_never_leaks_live_rssi(self):
+        html = _read_index_html()
+        ref_time_block = _extract_js_block(html, "function refTimeS(){", "function agoAt(")
+        script = _build_replay_prefix() + "\n" + ref_time_block + """
+        NOW = Date.UTC(2026, 5, 15, 15, 30, 0);
+        var nowS = NOW / 1000;
+        var replayT = nowS - 10800; // 12:30 UTC
+        M = {
+          wifi: [
+            { bssid: "AA:BB:CC:DD:EE:01", ssid: "ResidentAP", mhz: 2412, rssi: -42, last: nowS - 5 }
+          ]
+        };
+        var TM_HISTS = {
+          "w:aa:bb:cc:dd:ee:01": [[replayT - 600, -78], [nowS - 30, -42]],
+          "w:11:22:33:44:55:66": [[replayT - 15, -62]]
+        };
+        var TM = { on: true, t: replayT };
+
+        _WF_HOVER = { idx: 0, mn: 0 };
+        drawFx2();
+        var residentMn0 = $("wfReadout").textContent;
+
+        _WF_HOVER = { idx: 0, mn: -1 };
+        drawFx2();
+        var residentGutter = $("wfReadout").textContent;
+
+        _WF_HOVER = { idx: 1, mn: 0 };
+        drawFx2();
+        var departedMn0 = $("wfReadout").textContent;
+
+        _WF_HOVER = { idx: 1, mn: -1 };
+        drawFx2();
+        var departedGutter = $("wfReadout").textContent;
+
+        console.log(JSON.stringify({
+          residentMn0: residentMn0,
+          residentGutter: residentGutter,
+          departedMn0: departedMn0,
+          departedGutter: departedGutter
+        }));
+        """
+        res = _run_node(script, env={"TZ": "UTC"})
+        self.assertIn("REPLAY 12:30", res["residentMn0"])
+        self.assertNotIn("NOW", res["residentMn0"])
+        self.assertIn("NO SIGNAL", res["residentMn0"])
+        self.assertNotIn("-42 dBm", res["residentMn0"])
+
+        self.assertIn("LATEST", res["residentGutter"])
+        self.assertIn("-78 dBm", res["residentGutter"])
+        self.assertNotIn("-42 dBm", res["residentGutter"])
+
+        self.assertIn("REPLAY 12:30", res["departedMn0"])
+        self.assertNotIn("NOW", res["departedMn0"])
+        self.assertIn("-62 dBm", res["departedMn0"])
+        self.assertIn("-- MHz", res["departedMn0"])
+
+        self.assertIn("LATEST", res["departedGutter"])
+        self.assertIn("-62 dBm", res["departedGutter"])
+
 
 if __name__ == "__main__":
     unittest.main()

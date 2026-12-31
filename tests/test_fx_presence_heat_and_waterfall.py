@@ -671,6 +671,39 @@ class TestFxWaterfallAndHeatUI(unittest.TestCase):
         self.assertEqual(res["drawersAfterSecondClick"], ["w:aa:bb:cc:dd:ee:02"])
         self.assertEqual(res["sfxCalls"], ["detent"])
 
+    def test_wf_uppercase_bssid_click_touch_and_enter_open_lowercase_drawer_key(self):
+        script = _build_interactive_replay_prefix() + """
+        M.wifi = [
+          { bssid: "AA:BB:CC:DD:EE:FF", ssid: "UpperAP", mhz: 5180, rssi: -58, last: NOW_S - 10 }
+        ];
+        HISTS = {
+          "w:aa:bb:cc:dd:ee:ff": [[NOW_S - 180, -64]]
+        };
+        drawFx2();
+        var wf = $("wf");
+
+        // 1. Click opens lowercase w: key
+        wf.dispatch("click", { clientX: 300, clientY: 18 + 9 });
+
+        // 2. Keyboard ArrowDown + Enter opens lowercase w: key
+        wf.dispatch("keydown", { key: "ArrowDown", keyCode: 40, preventDefault: function(){} });
+        wf.dispatch("keydown", { key: "Enter", keyCode: 13, preventDefault: function(){} });
+
+        // 3. Double-tap opens lowercase w: key
+        _WF_HOVER = null;
+        wf.dispatch("touchstart", { touches: [{ clientX: 300, clientY: 18 + 9 }] });
+        wf.dispatch("touchend", { changedTouches: [{ clientX: 300, clientY: 18 + 9 }] });
+        wf.dispatch("touchstart", { touches: [{ clientX: 300, clientY: 18 + 9 }] });
+        wf.dispatch("touchend", { changedTouches: [{ clientX: 300, clientY: 18 + 9 }] });
+
+        console.log(JSON.stringify({ openedDrawers: openedDrawers }));
+        """
+        res = _run_node(script)
+        self.assertEqual(
+            res["openedDrawers"],
+            ["w:aa:bb:cc:dd:ee:ff", "w:aa:bb:cc:dd:ee:ff", "w:aa:bb:cc:dd:ee:ff"],
+        )
+
     def test_index_html_passes_strict_es5_acorn(self):
         acorn_bin = shutil.which("acorn") or "/opt/npm-tools/node_modules/.bin/acorn"
         if not os.path.exists(acorn_bin):
