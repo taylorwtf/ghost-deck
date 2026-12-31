@@ -1,3 +1,9 @@
+## 2026.12.31.1 (2026-12-31 00:05 MST)
+- #1371 Gate unwatched scope callouts when watched locks overflow 
+- #1370 Hoist waterfall hover crosshair and row border after the row loop 
+- #1367 fix(prima_monitor_probe): send SIGINT before SIGKILL and fail closed on missing tcpdump su
+- #1366 fix(rf_room_map): apply delta heading from baseline orientation with finite guards 
+
 ## 2026.12.30.6 (2026-12-30 23:32 MST)
 - #1364 Paint graph focus ring on overlay, expand bounds, and prune stale key 
 - #1362 Cache Spectrum Field cursor target past throttle and bound badge text 
