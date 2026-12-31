@@ -38,6 +38,7 @@ from deck.lab.rfmap import (
     STATE_OCCUPIED,
     STATE_QUIET,
     STATE_STANDBY,
+    VALID_STANDBY_REASONS,
 )
 from deck.lab import gates as lab_gates
 from deck.lab.rfmap import calibrate as rfmap_calibrate
@@ -6516,6 +6517,334 @@ class TestCalibrationLockSerialization(unittest.TestCase):
         self.assertTrue(
             any("volume_confidence" in e for e in errs_cal_vc),
             errs_cal_vc,
+        )
+
+    def test_validate_occupancy_state_strict_standby_invariants(self) -> None:
+        self.assertNotIn(REASON_OK, VALID_STANDBY_REASONS)
+        self.assertEqual(
+            VALID_STANDBY_REASONS,
+            frozenset(
+                {
+                    REASON_UNCALIBRATED,
+                    REASON_STALE_RF_INPUT,
+                    REASON_NO_RF_INPUT,
+                    REASON_NO_OVERLAPPING_BSSIDS,
+                    REASON_OPT_IN_DISABLED,
+                    REASON_LOCK_CONTENDED,
+                }
+            ),
+        )
+
+        fp, cal, bssids = _build_synthetic_8room_fixture(with_ap_anchors=True)
+        now = 1_750_000_000.0
+        scorer = RoomOccupancyScorer(floorplan=fp, calibration=cal)
+        live_quiet = scorer.score(
+            {b: {"rssi_dbm": -58.0, "variance_dbm2": 0.04} for b in bssids},
+            sample_ts=now - 1.0,
+            now=now,
+        )
+        self.assertEqual(live_quiet["overall_state"], STATE_QUIET)
+
+        # Reproduction payload: STANDBY with STATE_QUIET rooms, reason="OK", perturbation_energy=-999.0
+        bad_standby = dict(
+            live_quiet,
+            overall_state=STATE_STANDBY,
+            reason=REASON_OK,
+            perturbation_energy=-999.0,
+        )
+        repro_errs = validate_occupancy_state(
+            bad_standby, floorplan=fp, require_active=False
+        )
+        self.assertTrue(
+            any("reason" in e for e in repro_errs), repro_errs
+        )
+        self.assertTrue(
+            any("perturbation_energy" in e for e in repro_errs), repro_errs
+        )
+        self.assertTrue(
+            any(STATE_QUIET in e and "contradicts" in e for e in repro_errs),
+            repro_errs,
+        )
+
+        # Base valid STANDBY state
+        valid_standby = scorer.score(None, sample_ts=None, now=now)
+        self.assertEqual(
+            validate_occupancy_state(
+                valid_standby, floorplan=fp, require_active=False
+            ),
+            [],
+        )
+
+        # Invalid top-level STANDBY reason rejected (including REASON_OK and unhashable)
+        for bad_reason in (REASON_OK, None, "", "BOGUS_REASON", 123, ["UNCALIBRATED"]):
+            errs = validate_occupancy_state(
+                dict(valid_standby, reason=bad_reason),
+                floorplan=fp,
+                require_active=False,
+            )
+            self.assertTrue(
+                any("reason" in e for e in errs), (bad_reason, errs)
+            )
+
+        # Non-null perturbation_energy rejected on STANDBY
+        for bad_energy in (0.0, 0.5, -999.0, False, "0.0"):
+            errs = validate_occupancy_state(
+                dict(valid_standby, perturbation_energy=bad_energy),
+                floorplan=fp,
+                require_active=False,
+            )
+            self.assertTrue(
+                any("perturbation_energy" in e for e in errs),
+                (bad_energy, errs),
+            )
+
+        # Per-room STANDBY reason must be in VALID_STANDBY_REASONS (both filtered and unfiltered)
+        for bad_room_reason in (REASON_OK, None, "", "BOGUS", ["NO_RF_INPUT"]):
+            rooms = [dict(r) for r in valid_standby["rooms"]]
+            rooms[0]["reason"] = bad_room_reason
+            errs_unfiltered = validate_occupancy_state(
+                dict(valid_standby, rooms=rooms),
+                floorplan=fp,
+                require_active=False,
+            )
+            self.assertTrue(
+                any("reason" in e for e in errs_unfiltered),
+                (bad_room_reason, errs_unfiltered),
+            )
+            # Also verify uncalibrated room path when calibrated_room_ids is supplied
+            errs_uncal = validate_occupancy_state(
+                dict(valid_standby, rooms=rooms),
+                floorplan=fp,
+                calibrated_room_ids=[rooms[1]["room_id"]],
+                require_active=False,
+            )
+            self.assertTrue(
+                any("reason" in e and "ZERO-MOCK" in e for e in errs_uncal),
+                (bad_room_reason, errs_uncal),
+            )
+
+        # STATE_QUIET and STATE_OCCUPIED rooms rejected under overall_state=STATE_STANDBY
+        for bad_room_state in (STATE_QUIET, STATE_OCCUPIED):
+            rooms = [dict(r) for r in valid_standby["rooms"]]
+            rooms[0]["state"] = bad_room_state
+            rooms[0]["reason"] = REASON_OK
+            rooms[0]["probability"] = 0.5
+            rooms[0]["volume_confidence"] = 0.5
+            rooms[0]["matched_bssids"] = 1
+            errs = validate_occupancy_state(
+                dict(valid_standby, rooms=rooms),
+                floorplan=fp,
+                require_active=False,
+            )
+            self.assertTrue(
+                any(bad_room_state in e and "contradicts" in e for e in errs),
+                (bad_room_state, errs),
+            )
+
+        # All valid STANDBY outputs from RoomOccupancyScorer.score pass validation
+        standby_scenarios = [
+            ("no_rf", scorer.score(None, sample_ts=None, now=now)),
+            (
+                "stale_rf",
+                scorer.score(
+                    {b: {"rssi_dbm": -58.0, "variance_dbm2": 0.04} for b in bssids},
+                    sample_ts=now - 120.0,
+                    now=now,
+                ),
+            ),
+            (
+                "uncalibrated",
+                RoomOccupancyScorer(floorplan=fp, calibration=None).score(
+                    {b: {"rssi_dbm": -58.0, "variance_dbm2": 0.04} for b in bssids},
+                    sample_ts=now - 1.0,
+                    now=now,
+                ),
+            ),
+            (
+                "empty_quiet_baseline",
+                RoomOccupancyScorer(
+                    floorplan=fp, calibration={"quiet_baseline": {}, "rooms": {}}
+                ).score(
+                    {b: {"rssi_dbm": -58.0, "variance_dbm2": 0.04} for b in bssids},
+                    sample_ts=now - 1.0,
+                    now=now,
+                ),
+            ),
+        ]
+        for label, st in standby_scenarios:
+            self.assertEqual(st["overall_state"], STATE_STANDBY, label)
+            self.assertIsNone(st["perturbation_energy"], label)
+            self.assertEqual(
+                validate_occupancy_state(
+                    st, floorplan=fp, require_active=False
+                ),
+                [],
+                label,
+            )
+
+    def test_no_overlapping_bssids_null_energy_and_custom_floorplan_validation(
+        self,
+    ) -> None:
+        now = 1_750_000_000.0
+        # 1. NO_OVERLAPPING_BSSIDS with non-empty live_perturbations emits perturbation_energy=None
+        fp, cal, bssids = _build_synthetic_8room_fixture(with_ap_anchors=True)
+        extra_bssid = "ff:ee:dd:cc:bb:aa"
+        cal_with_extra = dict(cal)
+        cal_with_extra["quiet_baseline"] = dict(cal["quiet_baseline"])
+        cal_with_extra["quiet_baseline"][extra_bssid] = {
+            "mean_rssi_dbm": -60.0,
+            "variance_dbm2": 0.04,
+            "std_dbm": 0.2,
+            "sample_count": 5,
+        }
+        scorer = RoomOccupancyScorer(floorplan=fp, calibration=cal_with_extra)
+        no_overlap_state = scorer.score(
+            {extra_bssid: {"rssi_dbm": -72.0, "variance_dbm2": 1.0}},
+            sample_ts=now - 1.0,
+            now=now,
+        )
+        self.assertEqual(no_overlap_state["overall_state"], STATE_STANDBY)
+        self.assertEqual(
+            no_overlap_state["reason"], REASON_NO_OVERLAPPING_BSSIDS
+        )
+        self.assertIsNone(no_overlap_state["perturbation_energy"])
+        self.assertEqual(
+            validate_occupancy_state(
+                no_overlap_state,
+                floorplan=fp,
+                calibrated_room_ids=ROOM_IDS,
+                require_active=False,
+            ),
+            [],
+        )
+
+        # 2. Custom single-room floorplan (studio_main) validation
+        custom_fp = FloorplanConfig.from_dict(
+            {
+                "meta": {"name": "Studio", "planRev": 99, "ceiling_z_m": 3.0},
+                "tablet_anchor": {"x": 2.0, "y": 2.0, "z": 1.0},
+                "rooms": [
+                    {
+                        "id": "studio_main",
+                        "name": "Studio Main",
+                        "p": [[0, 0], [4, 0], [4, 4], [0, 4]],
+                    }
+                ],
+            }
+        )
+        b_studio = "aa:bb:cc:dd:ee:01"
+        b_other = "aa:bb:cc:dd:ee:02"
+        q_frames = [
+            {"bssids": {b_studio: -55.0, b_other: -60.0}},
+            {"bssids": {b_studio: -55.2, b_other: -60.1}},
+            {"bssids": {b_studio: -54.8, b_other: -59.9}},
+            {"bssids": {b_studio: -55.1, b_other: -60.0}},
+        ]
+        quiet_bl = build_quiet_baseline(q_frames)
+        r_frames = [
+            {"bssids": {b_studio: -64.0}},
+            {"bssids": {b_studio: -63.5}},
+            {"bssids": {b_studio: -64.5}},
+            {"bssids": {b_studio: -64.0}},
+        ]
+        studio_prof = build_room_profile(
+            "studio_main",
+            r_frames,
+            quiet_bl,
+            baseline_epoch="studio-epoch-1",
+            tablet_anchor=custom_fp.tablet_anchor.to_dict(),
+            ceiling_z_m=custom_fp.ceiling_z_m,
+        )
+        custom_cal = {
+            "schema_version": SCHEMA_VERSION,
+            "quiet_baseline_epoch": "studio-epoch-1",
+            "floorplan": custom_fp.to_dict(),
+            "quiet_baseline": quiet_bl,
+            "rooms": {"studio_main": studio_prof},
+        }
+        custom_scorer = RoomOccupancyScorer(
+            floorplan=custom_fp, calibration=custom_cal
+        )
+
+        # Valid active state on custom floorplan
+        custom_active = custom_scorer.score(
+            {b_studio: {"rssi_dbm": -64.0, "variance_dbm2": 2.0}},
+            sample_ts=now - 1.0,
+            now=now,
+        )
+        self.assertEqual(
+            validate_occupancy_state(
+                custom_active,
+                floorplan=custom_fp,
+                calibrated_room_ids=["studio_main"],
+                require_active=True,
+            ),
+            [],
+        )
+
+        # Valid STANDBY states on custom floorplan (no RF, stale, NO_OVERLAPPING_BSSIDS)
+        custom_standby_states = [
+            custom_scorer.score(None, sample_ts=None, now=now),
+            custom_scorer.score(
+                {b_studio: {"rssi_dbm": -55.0, "variance_dbm2": 0.04}},
+                sample_ts=now - 120.0,
+                now=now,
+            ),
+            custom_scorer.score(
+                {b_other: {"rssi_dbm": -70.0, "variance_dbm2": 1.0}},
+                sample_ts=now - 1.0,
+                now=now,
+            ),
+        ]
+        self.assertEqual(
+            custom_standby_states[2]["reason"], REASON_NO_OVERLAPPING_BSSIDS
+        )
+        self.assertIsNone(custom_standby_states[2]["perturbation_energy"])
+        for st in custom_standby_states:
+            self.assertEqual(
+                validate_occupancy_state(
+                    st,
+                    floorplan=custom_fp,
+                    calibrated_room_ids=["studio_main"],
+                    require_active=False,
+                ),
+                [],
+            )
+
+        # Missing custom room and unknown default room report clear errors
+        missing_errs = validate_occupancy_state(
+            dict(custom_standby_states[0], rooms=[]),
+            floorplan=custom_fp,
+            require_active=False,
+        )
+        self.assertTrue(
+            any("missing room_id" in e and "studio_main" in e for e in missing_errs),
+            missing_errs,
+        )
+
+        unknown_room = dict(custom_standby_states[0]["rooms"][0], room_id="living_room")
+        unknown_errs = validate_occupancy_state(
+            dict(custom_standby_states[0], rooms=[unknown_room]),
+            floorplan=custom_fp,
+            require_active=False,
+        )
+        self.assertTrue(
+            any("unknown room_id" in e and "living_room" in e for e in unknown_errs),
+            unknown_errs,
+        )
+        self.assertTrue(
+            any("missing room_id" in e and "studio_main" in e for e in unknown_errs),
+            unknown_errs,
+        )
+
+        non_list_errs = validate_occupancy_state(
+            dict(custom_standby_states[0], rooms="not-a-list"),
+            floorplan=custom_fp,
+            require_active=False,
+        )
+        self.assertTrue(
+            any("all 1 rooms" in e for e in non_list_errs),
+            non_list_errs,
         )
 
     def test_gate_2_rejects_mismatched_geometry_and_zero_evidence_repro_cases(

@@ -36,6 +36,7 @@ from deck.lab.rfmap import (
     STATE_QUIET,
     STATE_STANDBY,
     VALID_ROOM_STATES,
+    VALID_STANDBY_REASONS,
 )
 from deck.lab.rfmap.floorplan import APAnchor, FloorplanConfig, ROOM_IDS
 from deck.lab.runtime import load_json_opt, utc_iso, write_json_atomic
@@ -776,6 +777,15 @@ def validate_occupancy_state(
             failures.append(
                 f"occupancy_state reason={state_reason} (must be {REASON_OK})"
             )
+    elif overall_state == STATE_STANDBY:
+        if (
+            not isinstance(state_reason, str)
+            or state_reason not in VALID_STANDBY_REASONS
+        ):
+            failures.append(
+                f"occupancy_state reason={state_reason!r} "
+                f"(must be one of {sorted(VALID_STANDBY_REASONS)})"
+            )
 
     if floorplan is not None:
         state_rev = state.get("floorplan_rev")
@@ -830,21 +840,34 @@ def validate_occupancy_state(
                 f"occupancy_state perturbation_energy={pert_energy!r} "
                 f"must be a finite non-negative number"
             )
+    elif overall_state == STATE_STANDBY:
+        pert_energy = state.get("perturbation_energy")
+        if pert_energy is not None:
+            failures.append(
+                f"occupancy_state perturbation_energy={pert_energy!r} "
+                f"must be None when overall_state={STATE_STANDBY}"
+            )
 
     calibrated_set = (
         set(calibrated_room_ids) if calibrated_room_ids is not None else None
     )
-    expected_room_set = set(ROOM_IDS)
+    expected_room_ids = (
+        floorplan.room_ids if floorplan is not None else ROOM_IDS
+    )
+    expected_room_set = set(expected_room_ids)
     active_room = state.get("active_room")
     state_rooms = state.get("rooms")
     if not isinstance(state_rooms, list):
-        failures.append(f"occupancy_state.json must report all {len(ROOM_IDS)} rooms")
+        failures.append(
+            f"occupancy_state.json must report all {len(expected_room_ids)} rooms"
+        )
     else:
         seen_ids: List[str] = []
         seen_set = set()
         scored_calibrated_ids = set()
         room_states_by_id: Dict[str, Any] = {}
         occupied_room_ids: List[str] = []
+        quiet_room_ids: List[str] = []
         duplicate_ids: List[str] = []
         unknown_ids: List[str] = []
         is_active_overall = require_active or overall_state in (
@@ -872,6 +895,8 @@ def validate_occupancy_state(
             r_vol_conf = r.get("volume_confidence")
             if r_state == STATE_OCCUPIED:
                 occupied_room_ids.append(str(rid))
+            elif r_state == STATE_QUIET:
+                quiet_room_ids.append(str(rid))
             if rid in expected_room_set and rid not in room_states_by_id:
                 room_states_by_id[str(rid)] = r_state
 
@@ -957,6 +982,16 @@ def validate_occupancy_state(
                                 f"(must be {REASON_NO_OVERLAPPING_BSSIDS!r} or "
                                 f"{REASON_UNCALIBRATED!r})"
                             )
+                    elif overall_state == STATE_STANDBY:
+                        if (
+                            not isinstance(r_reason, str)
+                            or r_reason not in VALID_STANDBY_REASONS
+                        ):
+                            failures.append(
+                                f"{room_label} reported state={STATE_STANDBY} "
+                                f"with reason={r_reason!r} "
+                                f"(must be one of {sorted(VALID_STANDBY_REASONS)})"
+                            )
                     if r_prob is not None:
                         failures.append(
                             f"{room_label} in {STATE_STANDBY} "
@@ -982,11 +1017,22 @@ def validate_occupancy_state(
                     failures.append(
                         f"ZERO-MOCK violation: uncalibrated room {rid} reported state={r_state}"
                     )
-                if is_active_overall and r_reason != REASON_UNCALIBRATED:
-                    failures.append(
-                        f"ZERO-MOCK violation: uncalibrated room {rid} reported "
-                        f"reason={r_reason!r} (must be {REASON_UNCALIBRATED!r})"
-                    )
+                if is_active_overall:
+                    if r_reason != REASON_UNCALIBRATED:
+                        failures.append(
+                            f"ZERO-MOCK violation: uncalibrated room {rid} reported "
+                            f"reason={r_reason!r} (must be {REASON_UNCALIBRATED!r})"
+                        )
+                elif overall_state == STATE_STANDBY:
+                    if (
+                        not isinstance(r_reason, str)
+                        or r_reason not in VALID_STANDBY_REASONS
+                    ):
+                        failures.append(
+                            f"ZERO-MOCK violation: uncalibrated room {rid} reported "
+                            f"reason={r_reason!r} "
+                            f"(must be one of {sorted(VALID_STANDBY_REASONS)})"
+                        )
                 if r_prob is not None:
                     failures.append(
                         f"ZERO-MOCK violation: uncalibrated room {rid} reported non-null probability={r_prob}"
@@ -1039,6 +1085,11 @@ def validate_occupancy_state(
                     f"occupancy_state overall_state={overall_state} contradicts "
                     f"{STATE_OCCUPIED} room(s): {occupied_room_ids}"
                 )
+            if overall_state == STATE_STANDBY and quiet_room_ids:
+                failures.append(
+                    f"occupancy_state overall_state={STATE_STANDBY} contradicts "
+                    f"{STATE_QUIET} room(s): {quiet_room_ids}"
+                )
 
         if is_active_overall and calibrated_set and not scored_calibrated_ids:
             failures.append(
@@ -1054,7 +1105,7 @@ def validate_occupancy_state(
             failures.append(
                 f"unknown room_id(s) in occupancy_state.json: {unknown_ids}"
             )
-        missing_ids = [rid for rid in ROOM_IDS if rid not in seen_set]
+        missing_ids = [rid for rid in expected_room_ids if rid not in seen_set]
         if missing_ids:
             failures.append(
                 f"missing room_id(s) in occupancy_state.json: {missing_ids}"
@@ -1322,7 +1373,7 @@ class RoomOccupancyScorer:
                 now=ts_now,
                 rooms_out=rooms_out,
                 active_room=None,
-                perturbation_energy=0.0 if live_perturbations else None,
+                perturbation_energy=None,
             )
 
         # 5. Compute perturbation energy, Bayesian posteriors, and cosine similarities
