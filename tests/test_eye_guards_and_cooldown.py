@@ -370,6 +370,146 @@ class TestEyeGuardsSleepAndCooldownBrowser(unittest.TestCase):
             finally:
                 browser.close()
 
+    def test_cooldown_normalizes_lte_and_mixed_case_wifi_keys(self):
+        now_s = int(time.time())
+        volatile_hists = {
+            "c:123": [
+                [now_s - 100, -108],
+                [now_s - 70, -96],
+                [now_s - 40, -84],
+                [now_s - 10, -76],
+            ],
+            "w:aa:bb:cc:dd:ee:01": [
+                [now_s - 100, -82],
+                [now_s - 70, -70],
+                [now_s - 40, -58],
+                [now_s - 10, -50],
+            ],
+        }
+
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(headless=True)
+            try:
+                ctx, page, fetches = self._open_deck(browser, dismiss_boot=True)
+                page.evaluate(
+                    """(hists) => {
+                        var nowS = Math.floor(Date.now() / 1000);
+                        M = M || { state: {}, watchdog: {} };
+                        M.state = M.state || {};
+                        M.state.lte_cells = [
+                            { pci: 123, earfcn: 5110, rsrp: -76, t: nowS }
+                        ];
+                        M.wifi = [
+                            { bssid: 'aa:bb:cc:dd:ee:01', ssid: 'CORP-AP-01', rssi: -50, mhz: 2437, last: nowS }
+                        ];
+                        HISTS = hists;
+                        EYE_COOLDOWN = {};
+                    }""",
+                    volatile_hists,
+                )
+
+                page.click("#eyeBtn")
+
+                # 1. Dismiss LTE contact opened with Spectrum Field raw key L:123:5110
+                #    (mock /api/contact echoes raw key in d.key, exercising recordEyeCooldown normalization)
+                page.evaluate("() => openDrawer('L:123:5110')")
+                page.wait_for_function("() => document.getElementById('drawer').style.display === 'block'")
+                page.click("#dwX")
+                self.assertEqual(page.evaluate("() => document.getElementById('drawer').style.display"), "none")
+                self.assertTrue(
+                    page.evaluate("() => isEyeCoolingDown('c:123')"),
+                    "Dismissing L:123:5110 must cool down canonical c:123",
+                )
+                self.assertTrue(
+                    page.evaluate("() => isEyeCoolingDown('L:123:5110')"),
+                    "isEyeCoolingDown must normalize L:123:5110 to c:123",
+                )
+                self.assertIn(
+                    "c:123",
+                    page.evaluate("() => Object.keys(EYE_COOLDOWN)"),
+                    "EYE_COOLDOWN should store canonical c:123 key",
+                )
+
+                # 2. Dismiss Wi-Fi contact opened with uppercase BSSID w:AA:BB:CC:DD:EE:01
+                page.evaluate("() => openDrawer('w:AA:BB:CC:DD:EE:01')")
+                page.wait_for_function("() => document.getElementById('drawer').style.display === 'block'")
+                page.click("#dwX")
+                self.assertEqual(page.evaluate("() => document.getElementById('drawer').style.display"), "none")
+                self.assertTrue(
+                    page.evaluate("() => isEyeCoolingDown('w:aa:bb:cc:dd:ee:01')"),
+                    "Dismissing w:AA:BB:CC:DD:EE:01 must cool down lowercase w:aa:bb:cc:dd:ee:01",
+                )
+                self.assertTrue(
+                    page.evaluate("() => isEyeCoolingDown('w:AA:BB:CC:DD:EE:01')"),
+                    "isEyeCoolingDown must normalize uppercase Wi-Fi BSSID",
+                )
+
+                # 3. eyeTick() polling canonical c:123 and lowercase w:aa:bb:cc:dd:ee:01 must NOT re-open either
+                fetches.clear()
+                page.evaluate("() => eyeTick()")
+                page.wait_for_timeout(150)
+                self.assertEqual(
+                    len(fetches),
+                    0,
+                    "eyeTick re-opened dismissed L:123:5110 or w:AA:BB:CC:DD:EE:01 contact",
+                )
+                self.assertEqual(page.evaluate("() => document.getElementById('drawer').style.display"), "none")
+
+                # 4. closeDrawer() prefers canonical DW.key over raw DRAWK when present
+                pref_res = page.evaluate(
+                    """() => {
+                        EYE_COOLDOWN = {};
+                        DRAWK = 'raw-alias';
+                        DW = { key: 'c:42' };
+                        document.getElementById('drawer').style.display = 'block';
+                        closeDrawer();
+                        return {
+                            keys: Object.keys(EYE_COOLDOWN),
+                            cooling: isEyeCoolingDown('c:42'),
+                            rawCooling: isEyeCoolingDown('raw-alias')
+                        };
+                    }"""
+                )
+                self.assertEqual(pref_res["keys"], ["c:42"])
+                self.assertTrue(pref_res["cooling"])
+                self.assertFalse(pref_res["rawCooling"])
+
+                # 5. Edge cases: empty/whitespace/non-string keys ignored; out-of-range PCI stays trimmed
+                edge_res = page.evaluate(
+                    """() => {
+                        EYE_COOLDOWN = {};
+                        recordEyeCooldown('');
+                        recordEyeCooldown('   ');
+                        recordEyeCooldown(null);
+                        recordEyeCooldown(undefined);
+                        recordEyeCooldown(123);
+                        var emptyKeys = Object.keys(EYE_COOLDOWN).slice();
+                        var emptyCooling = (
+                            isEyeCoolingDown('') ||
+                            isEyeCoolingDown('   ') ||
+                            isEyeCoolingDown(null) ||
+                            isEyeCoolingDown(undefined) ||
+                            isEyeCoolingDown(123)
+                        );
+                        recordEyeCooldown(' L:999:5110 ');
+                        return {
+                            emptyKeys: emptyKeys,
+                            emptyCooling: emptyCooling,
+                            oorKeys: Object.keys(EYE_COOLDOWN),
+                            oorSelf: isEyeCoolingDown('L:999:5110'),
+                            oorCell: isEyeCoolingDown('c:999')
+                        };
+                    }"""
+                )
+                self.assertEqual(edge_res["emptyKeys"], [])
+                self.assertFalse(edge_res["emptyCooling"])
+                self.assertEqual(edge_res["oorKeys"], ["L:999:5110"])
+                self.assertTrue(edge_res["oorSelf"])
+                self.assertFalse(edge_res["oorCell"])
+                ctx.close()
+            finally:
+                browser.close()
+
 
 if __name__ == "__main__":
     unittest.main()
