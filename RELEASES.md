@@ -1,3 +1,6 @@
+## 2026.12.31.2 (2026-12-31 00:43 MST)
+- #1369 Add adaptive stride and vertical collision guard to Field time labels 
+
 ## 2026.12.31.1 (2026-12-31 00:05 MST)
 - #1371 Gate unwatched scope callouts when watched locks overflow 
 - #1370 Hoist waterfall hover crosshair and row border after the row loop 
