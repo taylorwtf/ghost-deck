@@ -8,9 +8,9 @@
  * HARDWARE FEASIBILITY STATUS:
  *   - VERIFIED: SoC MSM8953, PMIC family pm8953 + pmi8950, Adreno 506
  *     a506_zap PIL firmware segments (a506_zap.mdt, .b00, .b01, .b02) in
- *     /firmware/image (see boot/10-a506-zap-pil.sh:L1-L27).
+ *     /firmware/image (see boot/10-a506-zap-pil.sh:L1-L29).
  *   - VERIFIED: Goodix touchscreen controller (goodix-ts on /dev/input/event1,
- *     see deck/talk_ptt.py:L4-L28).
+ *     see deck/talk_ptt.py:L4-L40).
  *   - UNVERIFIED: All board-specific TLMM GPIOs, PMIC regulator rails/voltages,
  *     I2C bus numbers/addresses, NT51021B DSI panel wiring/timings, and wcn36xx
  *     Wi-Fi/BT firmware bringup require live downstream DTB extraction and
@@ -106,7 +106,7 @@
 /*
  * Touchscreen: Goodix controller (goodix-ts).
  * VERIFIED: /dev/input/event1 binds goodix-ts with ABS_MT_TRACKING_ID (0x39)
- *           confirmed in deck/talk_ptt.py:L4-L28.
+ *           confirmed in deck/talk_ptt.py:L4-L40.
  * UNVERIFIED: Exact I2C bus (blsp_i2c3 vs other), I2C address (0x14 vs 0x5d),
  *             IRQ/reset TLMM GPIOs, and VDDIO/AVDD regulator wiring require
  *             downstream DTB extraction and on-device mainline probe.
@@ -138,7 +138,7 @@
 /*
  * Adreno 506 GPU + ZAP shader PIL firmware.
  * VERIFIED: a506_zap.mdt, a506_zap.b00, a506_zap.b01, a506_zap.b02 exist in
- *           /firmware/image and are integrity-checked by boot/10-a506-zap-pil.sh:L1-L27.
+ *           /firmware/image and are integrity-checked by boot/10-a506-zap-pil.sh:L1-L29.
  * UNVERIFIED: Mainline msm DRM + Adreno 506 zap-shader loading on Linux 7.3.0
  *             requires on-device RAM-boot dmesg verification.
  */

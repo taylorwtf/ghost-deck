@@ -19,7 +19,7 @@ VERIFIED_FACTS: List[Dict[str, Any]] = [
             "exist in /firmware/image and are verified by early-boot PIL guard."
         ),
         "evidence": [
-            "boot/10-a506-zap-pil.sh:L1-L27",
+            "boot/10-a506-zap-pil.sh:L1-L29",
             "docs/reconstruction.md:L226-L275",
         ],
     },
@@ -31,7 +31,7 @@ VERIFIED_FACTS: List[Dict[str, Any]] = [
             "Touchscreen binds goodix-ts on /dev/input/event1 with ABS_MT_TRACKING_ID (0x39)."
         ),
         "evidence": [
-            "deck/talk_ptt.py:L4-L28",
+            "deck/talk_ptt.py:L4-L40",
         ],
     },
     {
@@ -56,9 +56,9 @@ VERIFIED_FACTS: List[Dict[str, Any]] = [
             "capturing 0xB0C0 LTE RRC OTA frames and 0xB112 PHY RSSI frames."
         ),
         "evidence": [
-            "deck/lab/README.md:L5-L68",
+            "deck/lab/README.md:L5-L75",
             "deck/STAGE2_REPORT.md:L39-L70",
-            "docs/reconstruction.md:L208-L224",
+            "docs/reconstruction.md:L148-L160",
         ],
     },
 ]
