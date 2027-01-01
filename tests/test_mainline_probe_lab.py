@@ -1477,6 +1477,207 @@ class TestRamBootHarnessSafety(unittest.TestCase):
         self.assertEqual(data_ok["status"], pkg.STATUS_STANDBY)
         self.assertEqual(data_ok["reason"], pkg.STANDBY_NO_DEVICE)
 
+    def test_multi_device_without_serial_fails_closed(self) -> None:
+        calls: list[list[str]] = []
+
+        def fake_multi_runner(argv, **_kwargs):
+            calls.append(list(argv))
+            if argv[1] == "devices":
+                return subprocess.CompletedProcess(
+                    argv,
+                    0,
+                    stdout="29c95dba\tfastboot\nabcd1234\tfastboot\n",
+                    stderr="",
+                )
+            raise AssertionError(f"fastboot boot should not be invoked: {argv}")
+
+        with mock.patch("shutil.which", return_value="/usr/bin/fastboot"):
+            # detect_fastboot_devices() still reports STATUS_OK with all attached devices
+            dev_res = ram_boot.detect_fastboot_devices(runner=fake_multi_runner)
+            self.assertEqual(dev_res["status"], pkg.STATUS_OK)
+            self.assertEqual(len(dev_res["devices"]), 2)
+
+            calls.clear()
+            res = ram_boot.run_ram_boot(
+                image_path=self.img_path,
+                expected_sha256=self.img_sha256,
+                serial=None,
+                runner=fake_multi_runner,
+            )
+
+        self.assertEqual(res["status"], pkg.STATUS_FAIL)
+        self.assertEqual(res["reason"], pkg.FAIL_MULTIPLE_FASTBOOT_DEVICES)
+        self.assertFalse(res["executed"])
+        self.assertEqual(res["command"], ["fastboot", "boot", str(self.img_path.resolve())])
+        self.assertEqual(res["sha256"]["verified"], True)
+        self.assertEqual(len(res["devices"]), 2)
+        self.assertIn("29c95dba", res["detail"])
+        self.assertIn("abcd1234", res["detail"])
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0], ["/usr/bin/fastboot", "devices"])
+
+        # CLI end-to-end exits 1 on multi-device untargeted ram-boot
+        fake_fb = Path(self.tmpdir) / "fake_fastboot_multi.sh"
+        fake_fb.write_text(
+            "#!/bin/sh\n"
+            "if [ \"$1\" = \"devices\" ]; then\n"
+            "  printf '29c95dba\\tfastboot\\nabcd1234\\tfastboot\\n'\n"
+            "  exit 0\n"
+            "fi\n"
+            "echo 'UNEXPECTED_BOOT_CALL' >&2\n"
+            "exit 99\n",
+            encoding="utf-8",
+        )
+        os.chmod(fake_fb, 0o755)
+
+        rt_multi = os.path.join(self.tmpdir, "rt_multi_dev")
+        rc, data, entries = self._run_ram_boot_cli(
+            [
+                "ram-boot",
+                "--image",
+                str(self.img_path),
+                "--expected-sha256",
+                self.img_sha256,
+                "--fastboot-bin",
+                str(fake_fb),
+            ],
+            rt_multi,
+        )
+        self.assertEqual(rc, 1)
+        self.assertEqual(data["status"], pkg.STATUS_FAIL)
+        self.assertEqual(data["reason"], pkg.FAIL_MULTIPLE_FASTBOOT_DEVICES)
+        self.assertFalse(data["ram_boot"]["executed"])
+        self.assertEqual(len(data["ram_boot"]["devices"]), 2)
+        self.assertEqual(entries[-1]["reason"], pkg.FAIL_MULTIPLE_FASTBOOT_DEVICES)
+
+    def test_multi_device_with_explicit_serial_and_single_device_untargeted_succeed(self) -> None:
+        calls: list[list[str]] = []
+
+        def fake_multi_runner(argv, **_kwargs):
+            calls.append(list(argv))
+            if argv[1] == "devices":
+                return subprocess.CompletedProcess(
+                    argv,
+                    0,
+                    stdout="29c95dba\tfastboot\nabcd1234\tfastboot\n",
+                    stderr="",
+                )
+            return subprocess.CompletedProcess(argv, 0, stdout="Sending 'boot.img'... OKAY\n", stderr="")
+
+        with mock.patch("shutil.which", return_value="/usr/bin/fastboot"):
+            res_targeted = ram_boot.run_ram_boot(
+                image_path=self.img_path,
+                expected_sha256=self.img_sha256,
+                serial="abcd1234",
+                runner=fake_multi_runner,
+            )
+
+        self.assertEqual(res_targeted["status"], pkg.STATUS_OK)
+        self.assertEqual(res_targeted["reason"], "RAM_BOOT_DISPATCHED")
+        self.assertTrue(res_targeted["executed"])
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(
+            calls[1],
+            ["/usr/bin/fastboot", "-s", "abcd1234", "boot", str(self.img_path.resolve())],
+        )
+
+        # Single-device untargeted dispatch remains allowed
+        single_calls: list[list[str]] = []
+
+        def fake_single_runner(argv, **_kwargs):
+            single_calls.append(list(argv))
+            if argv[1] == "devices":
+                return subprocess.CompletedProcess(argv, 0, stdout="29c95dba\tfastboot\n", stderr="")
+            return subprocess.CompletedProcess(argv, 0, stdout="Sending 'boot.img'... OKAY\n", stderr="")
+
+        with mock.patch("shutil.which", return_value="/usr/bin/fastboot"):
+            res_single = ram_boot.run_ram_boot(
+                image_path=self.img_path,
+                expected_sha256=self.img_sha256,
+                serial=None,
+                runner=fake_single_runner,
+            )
+
+        self.assertEqual(res_single["status"], pkg.STATUS_OK)
+        self.assertEqual(res_single["reason"], "RAM_BOOT_DISPATCHED")
+        self.assertTrue(res_single["executed"])
+        self.assertEqual(len(single_calls), 2)
+        self.assertEqual(
+            single_calls[1],
+            ["/usr/bin/fastboot", "boot", str(self.img_path.resolve())],
+        )
+
+    def test_invalid_serial_and_repeated_s_flag_are_rejected(self) -> None:
+        invalid_serials = [
+            "",
+            "   ",
+            "--set-active=b",
+            "--slot=other",
+            "--disable-verity",
+            "--force",
+            "-w",
+            " --set-active=b ",
+            " 29c95dba ",
+            "29c9 5dba",
+            "29c9\t5dba",
+            "29c9\n5dba",
+            "29c9\x005dba",
+            "29c9\x1b5dba",
+        ]
+
+        mock_runner = mock.MagicMock()
+        for bad_serial in invalid_serials:
+            ok_ser, _ = ram_boot.validate_fastboot_serial(bad_serial)
+            self.assertFalse(ok_ser, msg=f"Expected serial rejection for {bad_serial!r}")
+
+            ok_argv, _ = ram_boot.validate_fastboot_argv(
+                ["fastboot", "-s", bad_serial, "boot", str(self.img_path)]
+            )
+            self.assertFalse(ok_argv, msg=f"Expected argv rejection for -s {bad_serial!r}")
+
+            # Must fail closed even with dry_run=True and never treat empty/whitespace as omitted
+            res_dry = ram_boot.run_ram_boot(
+                image_path=self.img_path,
+                expected_sha256=self.img_sha256,
+                serial=bad_serial,
+                dry_run=True,
+                runner=mock_runner,
+            )
+            self.assertEqual(
+                res_dry["status"],
+                pkg.STATUS_FAIL,
+                msg=f"Expected STATUS_FAIL for serial={bad_serial!r}",
+            )
+            self.assertEqual(res_dry["reason"], pkg.FAIL_FORBIDDEN_COMMAND)
+            self.assertFalse(res_dry["executed"])
+
+            res_live = ram_boot.run_ram_boot(
+                image_path=self.img_path,
+                expected_sha256=self.img_sha256,
+                serial=bad_serial,
+                dry_run=False,
+                runner=mock_runner,
+            )
+            self.assertEqual(
+                res_live["status"],
+                pkg.STATUS_FAIL,
+                msg=f"Expected STATUS_FAIL for live serial={bad_serial!r}",
+            )
+            self.assertEqual(res_live["reason"], pkg.FAIL_FORBIDDEN_COMMAND)
+            self.assertFalse(res_live["executed"])
+
+        mock_runner.assert_not_called()
+
+        # Repeated -s flags must be rejected by validate_fastboot_argv()
+        repeated_cases = [
+            ["fastboot", "-s", "29c95dba", "-s", "abcd1234", "boot", str(self.img_path)],
+            ["fastboot", "-s", "29c95dba", "-s", "29c95dba", "devices"],
+        ]
+        for argv in repeated_cases:
+            ok_rep, reason_rep = ram_boot.validate_fastboot_argv(argv)
+            self.assertFalse(ok_rep, msg=f"Expected rejection for repeated -s: {argv}")
+            self.assertIn("-s", reason_rep)
+
 
 class TestLteParityGate(unittest.TestCase):
     def test_no_observation_returns_standby_zero_mock(self) -> None:
