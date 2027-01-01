@@ -94,12 +94,44 @@ class TestTerrainAndBootPerfStatic(unittest.TestCase):
         self.assertIn("document.fonts.ready", self.html)
 
     def test_modified_renderers_remain_strict_es5(self):
+        for func_sig in (
+            "function hudScopeLoop()",
+            "function tick()",
+            "function rebuildHudScopeCache(plottableFn)",
+            "function syncHudPeakFlags()",
+            "function ensureHudScopeCache(plottableFn)",
+            "function rebuildBootCarrier()",
+            "function drawOpRig(now)",
+        ):
+            body = _extract_function_body(self.html, func_sig)
+            self.assertNotRegex(body, r"\b(?:let|const)\s+", f"ES6 declaration in {func_sig}")
+            self.assertNotIn("=>", body, f"Arrow function in {func_sig}")
+            self.assertNotIn("`", body, f"Template literal in {func_sig}")
+
+    def test_hud_cache_op_rig_lookup_and_boot_elapsed_physics(self):
         hud_body = _extract_function_body(self.html, "function hudScopeLoop()")
+        op_body = _extract_function_body(self.html, "function drawOpRig(now)")
         tick_body = _extract_function_body(self.html, "function tick()")
-        for name, body in (("hudScopeLoop", hud_body), ("tick", tick_body)):
-            self.assertNotRegex(body, r"\b(?:let|const)\s+", f"ES6 declaration in {name}")
-            self.assertNotIn("=>", body, f"Arrow function in {name}")
-            self.assertNotIn("`", body, f"Template literal in {name}")
+
+        self.assertIn("ensureHudScopeCache(", hud_body)
+        self.assertIn("HUD_NOISE[", hud_body)
+        self.assertIn("HUD_CARRIER[", hud_body)
+        fast_path = hud_body.split("}else{", 1)[0]
+        self.assertNotIn("Math.exp(", fast_path)
+        self.assertNotIn("peaks.sort(", fast_path)
+
+        self.assertIn("HUD_PEAK_DBM", op_body)
+        self.assertIn("HUD_CON_MAP", op_body)
+        self.assertNotIn("for(var i=0;i<HUD_CONS.length", op_body)
+
+        self.assertIn("bootTarget[", tick_body)
+        self.assertIn("bootNoise[", tick_body)
+        self.assertIn("bootCarrier[", tick_body)
+        self.assertIn("6.0*dt", tick_body)
+        self.assertIn("BOOT_RIDGE_STEP_MS", tick_body)
+        self.assertNotIn("binVal.slice()", tick_body)
+        self.assertNotIn("frame%4===0", tick_body)
+        self.assertNotIn("Math.exp(", tick_body)
 
 
 @unittest.skipIf(sync_playwright is None, "playwright is not installed")
@@ -731,6 +763,388 @@ class TestTerrainAndBootPerfBrowser(unittest.TestCase):
             )
             self.assertEqual(res["resetState"]["lastTs"], 0)
             self.assertEqual(res["resetState"]["ridgeAcc"], 0)
+        finally:
+            ctx.close()
+
+    def test_hud_peaks_cache_reuse_in_place_flags_and_direct_reassignment(self):
+        ctx, page, errors = self._new_instrumented_page()
+        try:
+            page.wait_for_timeout(300)
+            page.locator("#enterB").click()
+            page.wait_for_timeout(400)
+
+            res = page.evaluate(
+                """() => {
+                    var origDateNow = Date.now;
+                    var origPerfNow = performance.now;
+                    var origSin = Math.sin;
+                    var origExp = Math.exp;
+                    var origCons = window.HUD_CONS;
+                    var origWatch = window.WATCH;
+                    var origHover = window.HUD_HOVER;
+                    var origPinned = window.HUD_PINNED_LOCK;
+                    var simNow = 1700000200000;
+                    try {
+                        Date.now = function() { return simNow; };
+                        performance.now = function() { return simNow; };
+                        window.WATCH = {};
+                        window.HUD_HOVER = null;
+                        window.HUD_PINNED_LOCK = null;
+                        var cList = [
+                            { skey: "w:2", id: "AP-LOW", type: "WIFI BSS", mhz: 5180, sig: -68 },
+                            { skey: "w:1", id: "AP-HIGH", type: "WIFI BSS", mhz: 2437, sig: -52 }
+                        ];
+                        window.updateHudScope(cList);
+                        window.HUD_LAST_TS = 0;
+                        window.HUD_RIDGE_ACC = 0;
+                        // Prime noise cache at t=0
+                        window.hudScopeLoop();
+
+                        var peaksRef0 = window.HUD_PEAKS;
+                        var peak0Ref = peaksRef0[0];
+                        var peak1Ref = peaksRef0[1];
+                        var carrierIsF32 = window.HUD_CARRIER instanceof Float32Array;
+                        var noiseIsF32 = window.HUD_NOISE instanceof Float32Array;
+                        var initialPeakDbm = window.HUD_PEAK_DBM;
+                        var mapHas1 = !!(window.HUD_CON_MAP && window.HUD_CON_MAP["w:1"] === cList[1]);
+                        var sortedOrder = peaksRef0.map(function(p) { return p.c.skey; });
+
+                        // Run 3 frames within the same 12 Hz noise bucket (+16ms each < 83.3ms)
+                        var sinCalls = 0, expCalls = 0;
+                        Math.sin = function() { sinCalls++; return origSin.apply(Math, arguments); };
+                        Math.exp = function() { expCalls++; return origExp.apply(Math, arguments); };
+                        for (var f = 1; f <= 3; f++) {
+                            simNow += 16;
+                            window.hudScopeLoop();
+                        }
+                        var sameRefSteady = (window.HUD_PEAKS === peaksRef0 && window.HUD_PEAKS[0] === peak0Ref && window.HUD_PEAKS[1] === peak1Ref);
+                        var steadySin = sinCalls;
+                        var steadyExp = expCalls;
+
+                        // Mutate HUD_HOVER and WATCH; verify in-place flag update without reallocating HUD_PEAKS
+                        window.HUD_HOVER = "w:2";
+                        window.WATCH = { "w:1": 1 };
+                        simNow += 16;
+                        window.hudScopeLoop();
+                        var sameRefAfterFlags = (window.HUD_PEAKS === peaksRef0 && window.HUD_PEAKS[0] === peak0Ref && window.HUD_PEAKS[1] === peak1Ref);
+                        var flagsAfter = {
+                            p0Watched: window.HUD_PEAKS[0].watched,
+                            p0Hot: window.HUD_PEAKS[0].hot,
+                            p1Hovered: window.HUD_PEAKS[1].hovered,
+                            p1Hot: window.HUD_PEAKS[1].hot
+                        };
+
+                        // Directly reassign window.HUD_CONS without calling updateHudScope
+                        window.HUD_CONS = [
+                            { skey: "w:3", id: "AP-NEW", type: "WIFI BSS", mhz: 2462, sig: -45 }
+                        ];
+                        simNow += 16;
+                        window.hudScopeLoop();
+                        var rebuiltOnDirect = (
+                            window.HUD_PEAKS !== peaksRef0 &&
+                            window.HUD_PEAKS.length === 1 &&
+                            window.HUD_PEAKS[0].c.skey === "w:3" &&
+                            window.HUD_PEAK_DBM === -45 &&
+                            !!(window.HUD_CON_MAP && window.HUD_CON_MAP["w:3"])
+                        );
+
+                        return {
+                            carrierIsF32: carrierIsF32,
+                            noiseIsF32: noiseIsF32,
+                            initialPeakDbm: initialPeakDbm,
+                            mapHas1: mapHas1,
+                            sortedOrder: sortedOrder,
+                            sameRefSteady: sameRefSteady,
+                            steadySin: steadySin,
+                            steadyExp: steadyExp,
+                            sameRefAfterFlags: sameRefAfterFlags,
+                            flagsAfter: flagsAfter,
+                            rebuiltOnDirect: rebuiltOnDirect
+                        };
+                    } finally {
+                        Math.sin = origSin;
+                        Math.exp = origExp;
+                        performance.now = origPerfNow;
+                        Date.now = origDateNow;
+                        window.HUD_HOVER = origHover;
+                        window.HUD_PINNED_LOCK = origPinned;
+                        window.WATCH = origWatch;
+                        window.updateHudScope(origCons);
+                    }
+                }"""
+            )
+            self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
+            self.assertTrue(res["carrierIsF32"], "HUD_CARRIER must be Float32Array")
+            self.assertTrue(res["noiseIsF32"], "HUD_NOISE must be Float32Array")
+            self.assertEqual(res["initialPeakDbm"], -52)
+            self.assertTrue(res["mapHas1"], "HUD_CON_MAP must index contacts by skey")
+            self.assertEqual(res["sortedOrder"], ["w:1", "w:2"])
+            self.assertTrue(res["sameRefSteady"], "HUD_PEAKS array and objects must be reused across steady frames")
+            self.assertEqual(res["steadySin"], 0, f"Expected 0 Math.sin calls within same 12 Hz tick, got {res['steadySin']}")
+            self.assertEqual(res["steadyExp"], 0, f"Expected 0 Math.exp calls on steady frames, got {res['steadyExp']}")
+            self.assertTrue(res["sameRefAfterFlags"], "Updating HUD_HOVER/WATCH must mutate peak flags in place")
+            self.assertEqual(
+                res["flagsAfter"],
+                {"p0Watched": True, "p0Hot": True, "p1Hovered": True, "p1Hot": True},
+            )
+            self.assertTrue(res["rebuiltOnDirect"], "Direct window.HUD_CONS reassignment must rebuild cache")
+        finally:
+            ctx.close()
+
+    def test_draw_op_rig_frame_rate_parity_and_no_hud_cons_rescan(self):
+        ctx = self.browser.new_context(viewport={"width": 1280, "height": 800})
+        page = ctx.new_page()
+        errors = []
+        page.on("pageerror", lambda err: errors.append(str(err)))
+        page.add_init_script(
+            """
+            (function() {
+                var origRAF = window.requestAnimationFrame.bind(window);
+                window.__opRigCb = null;
+                window.requestAnimationFrame = function(cb) {
+                    if (cb && cb.name === "drawOpRig") {
+                        window.__opRigCb = cb;
+                        return 0;
+                    }
+                    return origRAF(cb);
+                };
+            })();
+            """
+        )
+        _install_api_stubs(page)
+        try:
+            page.goto(f"{self.base_url}?boot=0", wait_until="domcontentloaded")
+            page.wait_for_timeout(300)
+
+            res = page.evaluate(
+                """() => {
+                    function runOpSim(fps) {
+                        var origDateNow = Date.now;
+                        var simNow = 1766100000000;
+                        var rafTs = 1000;
+                        var frames = fps; // 1.0 second
+                        var stepMs = 1000 / fps;
+                        Date.now = function() { return simNow; };
+                        try {
+                            window.VIEW = "hud";
+                            window.TM.on = false;
+                            window.TM.play = false;
+                            window.IS_CACHED = false;
+                            window.lastMsg = simNow;
+                            window.DRAWK = null;
+                            var contacts = [
+                                { skey: "w:1", id: "ALPHA", type: "WIFI BSS", mhz: 2437, sig: -48 },
+                                { skey: "w:2", id: "BRAVO", type: "WIFI BSS", mhz: 5180, sig: -64 }
+                            ];
+                            window.updateHudScope(contacts);
+                            window.HUD_HOVER = "w:2";
+
+                            // Count any element reads on HUD_CONS during drawOpRig
+                            var consReads = 0;
+                            var baseCons = window.HUD_CONS;
+                            var proxyCons = new Proxy(baseCons, {
+                                get: function(target, prop) {
+                                    if (prop === "0" || prop === "1") consReads++;
+                                    return target[prop];
+                                }
+                            });
+                            window.updateHudScope(proxyCons);
+                            consReads = 0;
+
+                            // Reset drawOpRig timing via leaving HUD once
+                            window.VIEW = "map";
+                            window.__opRigCb(rafTs);
+                            window.VIEW = "hud";
+
+                            // Trigger alertPulse = 1.0 and prime t=0
+                            window._opPulse(1.0);
+                            window.__opRigCb(rafTs);
+
+                            // Count #opPeak textContent writes over 1.0s
+                            var pkEl = document.getElementById("opPeak");
+                            var desc = Object.getOwnPropertyDescriptor(Node.prototype, "textContent");
+                            var domWrites = 0;
+                            Object.defineProperty(pkEl, "textContent", {
+                                configurable: true,
+                                get: function() { return desc.get.call(this); },
+                                set: function(v) { domWrites++; return desc.set.call(this, v); }
+                            });
+
+                            var pulseClearedAt = null;
+                            var sawAnomalyState = false;
+                            var origStroke = CanvasRenderingContext2D.prototype.stroke;
+                            var lastBracketColor = null;
+                            CanvasRenderingContext2D.prototype.stroke = function() {
+                                if (this.canvas && this.canvas.id === "opCanvas" && this.lineWidth === 1.5) {
+                                    lastBracketColor = String(this.strokeStyle).toLowerCase();
+                                }
+                                return origStroke.apply(this, arguments);
+                            };
+                            try {
+                                for (var f = 1; f <= frames; f++) {
+                                    rafTs += stepMs;
+                                    simNow += stepMs;
+                                    lastBracketColor = null;
+                                    window.__opRigCb(rafTs);
+                                    if (document.getElementById("opState").textContent === "ANOMALY LOCK") {
+                                        sawAnomalyState = true;
+                                    }
+                                    if (pulseClearedAt === null && lastBracketColor && lastBracketColor !== "#e21b79") {
+                                        pulseClearedAt = f / fps;
+                                    }
+                                }
+                            } finally {
+                                CanvasRenderingContext2D.prototype.stroke = origStroke;
+                                delete pkEl.textContent;
+                            }
+
+                            return {
+                                consReads: consReads,
+                                domWrites: domWrites,
+                                sawAnomalyState: sawAnomalyState,
+                                pulseClearedAt: pulseClearedAt,
+                                opPeak: document.getElementById("opPeak").textContent,
+                                opFocus: document.getElementById("opFocus").textContent,
+                                opState: document.getElementById("opState").textContent
+                            };
+                        } finally {
+                            Date.now = origDateNow;
+                        }
+                    }
+
+                    return { r60: runOpSim(60), r20: runOpSim(20) };
+                }"""
+            )
+            self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
+            for label, r in (("60fps", res["r60"]), ("20fps", res["r20"])):
+                self.assertEqual(r["consReads"], 0, f"{label} drawOpRig must not rescan HUD_CONS elements: {r}")
+                self.assertEqual(r["domWrites"], 4, f"{label} expected 4 bio DOM updates in 1.0s (250ms cadence), got {r['domWrites']}")
+                self.assertEqual(r["opPeak"], "-48 dBm")
+                self.assertEqual(r["opFocus"], "BRAVO")
+                self.assertTrue(r["sawAnomalyState"], f"{label} expected ANOMALY LOCK state during alertPulse")
+                self.assertEqual(r["opState"], "TARGET LOCK")
+                self.assertIsNotNone(r["pulseClearedAt"])
+                # alertPulse decays from 1.0 at 0.9/s, crossing 0.15 at ~0.944s
+                self.assertAlmostEqual(r["pulseClearedAt"], 0.95, delta=0.06, msg=f"{label} pulse cleared at {r['pulseClearedAt']}s")
+            self.assertAlmostEqual(
+                res["r60"]["pulseClearedAt"],
+                res["r20"]["pulseClearedAt"],
+                delta=0.06,
+                msg=f"60fps vs 20fps pulse decay mismatch: {res['r60']['pulseClearedAt']} vs {res['r20']['pulseClearedAt']}",
+            )
+        finally:
+            ctx.close()
+
+    def test_boot_canvas_recycled_typed_arrays_and_physics_parity(self):
+        ctx, page, errors = self._new_instrumented_page()
+        try:
+            page.wait_for_timeout(300)
+            res = page.evaluate(
+                """() => {
+                    function runBootSim(fps, durationSec) {
+                        var origDateNow = Date.now;
+                        var origSin = Math.sin;
+                        var origExp = Math.exp;
+                        var simNow = 1700000500000;
+                        var frames = Math.round(fps * durationSec);
+                        var stepMs = (durationSec * 1000) / frames;
+                        var bp = window.__bootPerf;
+                        var st = bp.getState();
+                        var origUnshift = st.HIST_R.unshift;
+                        var ridgeShifts = 0;
+                        var expCalls = 0;
+                        try {
+                            Date.now = function() { return simNow; };
+                            bp.setEmit([{ bin: 45, amp: 70, sig: -40, lbl: "TEST-AP" }]);
+                            bp.resetState(simNow - 2000);
+                            // Prime first frame at t=2.0s (all bins armed, dt=0)
+                            bp.tick();
+                            var initialSlices = st.HIST_R.slice();
+                            st.HIST_R.unshift = function() {
+                                ridgeShifts++;
+                                return origUnshift.apply(this, arguments);
+                            };
+                            Math.exp = function() { expCalls++; return origExp.apply(Math, arguments); };
+
+                            // Phase 1: spring rise toward 70 for 0.5s
+                            var halfFrames = Math.round(frames / 2);
+                            for (var f = 1; f <= halfFrames; f++) {
+                                simNow += stepMs;
+                                bp.tick();
+                            }
+                            var midVal = st.binVal[45];
+                            var midPeak = st.binPeak[45];
+
+                            // Phase 2: remove emitter and let peak decay for 0.5s
+                            bp.setEmit([]);
+                            for (var f2 = halfFrames + 1; f2 <= frames; f2++) {
+                                simNow += stepMs;
+                                bp.tick();
+                            }
+                            var endVal = st.binVal[45];
+                            var endPeak = st.binPeak[45];
+
+                            var allRecycled = st.HIST_R.length === st.HIST_SLICES && st.HIST_R.every(function(sl) {
+                                return (sl instanceof Float32Array) && initialSlices.indexOf(sl) !== -1;
+                            });
+
+                            return {
+                                midVal: midVal,
+                                midPeak: midPeak,
+                                endVal: endVal,
+                                endPeak: endPeak,
+                                peakDecay: midPeak - endPeak,
+                                ridgeShifts: ridgeShifts,
+                                expCalls: expCalls,
+                                allRecycled: allRecycled,
+                                typedBuffers: (
+                                    st.binVal instanceof Float32Array &&
+                                    st.binVel instanceof Float32Array &&
+                                    st.binPeak instanceof Float32Array &&
+                                    st.bootTarget instanceof Float32Array &&
+                                    st.bootNoise instanceof Float32Array &&
+                                    st.bootCarrier instanceof Float32Array
+                                )
+                            };
+                        } finally {
+                            st.HIST_R.unshift = origUnshift;
+                            Math.sin = origSin;
+                            Math.exp = origExp;
+                            Date.now = origDateNow;
+                        }
+                    }
+
+                    var r60 = runBootSim(60, 1.0);
+                    var r20 = runBootSim(20, 1.0);
+                    return { r60: r60, r20: r20 };
+                }"""
+            )
+            self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
+            for label, r in (("60fps", res["r60"]), ("20fps", res["r20"])):
+                self.assertTrue(r["typedBuffers"], f"{label} bootCanvas buffers must be Float32Array")
+                self.assertTrue(r["allRecycled"], f"{label} HIST_R slices must be recycled Float32Array instances")
+                self.assertEqual(r["expCalls"], 0, f"{label} tick() must not call Math.exp per frame")
+                self.assertTrue(14 <= r["ridgeShifts"] <= 15, f"{label} expected ~15 ridge shifts in 1.0s, got {r['ridgeShifts']}")
+                self.assertAlmostEqual(r["midVal"], 70.0, delta=3.0, msg=f"{label} spring should settle near 70, got {r['midVal']}")
+                self.assertAlmostEqual(r["peakDecay"], 3.0, delta=0.35, msg=f"{label} 0.5s peak decay at 6.0/s expected ~3.0, got {r['peakDecay']}")
+
+            self.assertAlmostEqual(
+                res["r60"]["midVal"],
+                res["r20"]["midVal"],
+                delta=1.5,
+                msg=f"60fps vs 20fps spring rise mismatch: {res['r60']['midVal']} vs {res['r20']['midVal']}",
+            )
+            self.assertAlmostEqual(
+                res["r60"]["peakDecay"],
+                res["r20"]["peakDecay"],
+                delta=0.25,
+                msg=f"60fps vs 20fps boot peak decay mismatch: {res['r60']['peakDecay']} vs {res['r20']['peakDecay']}",
+            )
+            self.assertLessEqual(
+                abs(res["r60"]["ridgeShifts"] - res["r20"]["ridgeShifts"]),
+                1,
+                f"60fps vs 20fps boot ridge shift mismatch: {res['r60']['ridgeShifts']} vs {res['r20']['ridgeShifts']}",
+            )
         finally:
             ctx.close()
 
