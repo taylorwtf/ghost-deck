@@ -1,10 +1,15 @@
+import http.server
+import json
 import os
 import signal
 import socket
+import stat
 import struct
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from unittest import mock
 
@@ -404,6 +409,10 @@ class TestDeckSupervisorTrustChecks(unittest.TestCase):
 
 class TestDeckSupervisorCycleAndRegressions(unittest.TestCase):
     def setUp(self):
+        deck_supervisor._TARGET_STATE.clear()
+        deck_supervisor._TRACKED_CHILDREN.clear()
+        self.addCleanup(deck_supervisor._TARGET_STATE.clear)
+        self.addCleanup(deck_supervisor._TRACKED_CHILDREN.clear)
         self.tmpdir = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmpdir.cleanup)
         self.uid = os.getuid()
@@ -804,6 +813,7 @@ class TestDeckSupervisorSNTPAndLogging(unittest.TestCase):
                 kiosk_wait=0,
                 enable_wifi_motion_lab=False,
             )
+            self.assertTrue(deck_supervisor.wait_periodic_jobs(timeout=2.0))
 
         with open(log_path, "r", encoding="utf-8") as fh:
             content = fh.read()
@@ -812,6 +822,10 @@ class TestDeckSupervisorSNTPAndLogging(unittest.TestCase):
 
 class TestDeckSupervisorBatteryLoadShedding(unittest.TestCase):
     def setUp(self):
+        deck_supervisor._TARGET_STATE.clear()
+        deck_supervisor._TRACKED_CHILDREN.clear()
+        self.addCleanup(deck_supervisor._TARGET_STATE.clear)
+        self.addCleanup(deck_supervisor._TRACKED_CHILDREN.clear)
         self.tmpdir = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmpdir.cleanup)
         self.uid = os.getuid()
@@ -865,6 +879,8 @@ class TestDeckSupervisorBatteryLoadShedding(unittest.TestCase):
         cap_path=None,
         log_path=None,
         enable_wifi_motion_lab=False,
+        now=None,
+        target_state=None,
     ):
         deck_supervisor.run_cycle(
             deck_dir=self.deck,
@@ -874,11 +890,13 @@ class TestDeckSupervisorBatteryLoadShedding(unittest.TestCase):
             expected_uid=self.uid,
             legacy_ble=os.path.join(self.tmpdir.name, "no_legacy.sh"),
             refusal_state=refusal_state,
+            now=now,
             run_periodic=False,
             kiosk_wait=0,
             enable_wifi_motion_lab=enable_wifi_motion_lab,
             battery_capacity_path=self.cap_path if cap_path is None else cap_path,
             shed_state=shed_state,
+            target_state=target_state,
         )
 
     def test_boot_hook_removes_power_governor_and_sentinel_core(self):
@@ -1411,8 +1429,8 @@ class TestDeckSupervisorBatteryLoadShedding(unittest.TestCase):
         with mock.patch.dict(os.environ, {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin"}, clear=False), \
              mock.patch.object(deck_supervisor.subprocess, "Popen") as m_popen, \
              mock.patch.object(deck_supervisor.subprocess, "call", side_effect=fake_call_127):
-            for _ in range(3):
-                self._run_once(refusal_state, shed_state)
+            for ts in (1000.0, 1020.0, 1060.0):
+                self._run_once(refusal_state, shed_state, now=ts)
 
         self.assertEqual(m_popen.call_count, 0)
         self.assertEqual(len(seen_paths), 3)
@@ -1429,11 +1447,11 @@ class TestDeckSupervisorBatteryLoadShedding(unittest.TestCase):
         self.assertEqual(len(kiosk_refusals), 1, "kiosk exit 127 refusal must be deduped: %r" % lines)
         self.assertFalse(any("kiosk check relaunch" in ln for ln in lines))
 
-        # Recovery on exit 0 clears refusal and logs relaunch
+        # Recovery on exit 0 clears refusal and logs relaunch (after backoff window expires)
         with mock.patch.dict(os.environ, {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin"}, clear=False), \
              mock.patch.object(deck_supervisor.subprocess, "Popen") as m_popen, \
              mock.patch.object(deck_supervisor.subprocess, "call", return_value=0):
-            self._run_once(refusal_state, shed_state)
+            self._run_once(refusal_state, shed_state, now=1140.0)
         self.assertNotIn("kiosk", refusal_state)
         with open(self.log_path, "r", encoding="utf-8") as fh:
             self.assertIn("kiosk check relaunch", fh.read())
@@ -1561,11 +1579,11 @@ class TestDeckSupervisorBatteryLoadShedding(unittest.TestCase):
 
         with mock.patch.object(deck_supervisor.subprocess, "Popen", side_effect=fake_popen), \
              mock.patch.object(deck_supervisor.subprocess, "call", side_effect=fake_call_timeout):
-            self._run_once(refusal_state, shed_state)
+            self._run_once(refusal_state, shed_state, now=2000.0)
             # Subsequent cycles with deck_server running still time out on am start
             self._populate_procs(include_kiosk=False)
-            self._run_once(refusal_state, shed_state)
-            self._run_once(refusal_state, shed_state)
+            self._run_once(refusal_state, shed_state, now=2020.0)
+            self._run_once(refusal_state, shed_state, now=2060.0)
 
         self.assertEqual(
             spawned,
@@ -1588,10 +1606,10 @@ class TestDeckSupervisorBatteryLoadShedding(unittest.TestCase):
             "kiosk timeout refusal must be deduplicated across cycles, got: %r" % lines,
         )
 
-        # Once am start succeeds, the kiosk refusal state clears
+        # Once am start succeeds (after backoff window), the kiosk refusal state clears
         with mock.patch.object(deck_supervisor.subprocess, "Popen") as m_popen, \
              mock.patch.object(deck_supervisor.subprocess, "call", return_value=0) as m_call:
-            self._run_once(refusal_state, shed_state)
+            self._run_once(refusal_state, shed_state, now=2140.0)
         self.assertEqual(m_popen.call_count, 0)
         self.assertEqual(m_call.call_count, 1)
         self.assertNotIn("kiosk", refusal_state)
@@ -1599,6 +1617,10 @@ class TestDeckSupervisorBatteryLoadShedding(unittest.TestCase):
 
 class TestDeckSupervisorSensorDaemon(unittest.TestCase):
     def setUp(self):
+        deck_supervisor._TARGET_STATE.clear()
+        deck_supervisor._TRACKED_CHILDREN.clear()
+        self.addCleanup(deck_supervisor._TARGET_STATE.clear)
+        self.addCleanup(deck_supervisor._TRACKED_CHILDREN.clear)
         self.tmpdir = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmpdir.cleanup)
         self.uid = os.getuid()
@@ -1667,6 +1689,7 @@ class TestDeckSupervisorSensorDaemon(unittest.TestCase):
         input_devices_path=None,
         input_dev_dir=None,
         enable_sensor_daemon=None,
+        target_state=None,
     ):
         deck_supervisor.run_cycle(
             deck_dir=self.deck,
@@ -1688,6 +1711,7 @@ class TestDeckSupervisorSensorDaemon(unittest.TestCase):
             input_dev_dir=(
                 self.input_dev_dir if input_dev_dir is None else input_dev_dir
             ),
+            target_state=target_state,
         )
 
     def test_has_evdev_sensors_matching_and_non_matching(self):
@@ -1877,7 +1901,7 @@ class TestDeckSupervisorSensorDaemon(unittest.TestCase):
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("DECK_ENABLE_SENSOR_DAEMON", None)
             with mock.patch.object(deck_supervisor.subprocess, "Popen", side_effect=fake_popen):
-                self._run_once({})
+                self._run_once({}, target_state={})
         self.assertEqual(spawned, [])
 
         # 2. Trusted 0600 flag file enables launch even without hardware sensors
@@ -1885,7 +1909,7 @@ class TestDeckSupervisorSensorDaemon(unittest.TestCase):
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("DECK_ENABLE_SENSOR_DAEMON", None)
             with mock.patch.object(deck_supervisor.subprocess, "Popen", side_effect=fake_popen):
-                self._run_once({})
+                self._run_once({}, target_state={})
         self.assertEqual(spawned, [["/usr/bin/python3", "-u", self.sensor_script]])
         os.unlink(flag_path)
 
@@ -1894,13 +1918,13 @@ class TestDeckSupervisorSensorDaemon(unittest.TestCase):
         os.chmod(self.sensor_script, 0o777)
         with mock.patch.dict(os.environ, {"DECK_ENABLE_SENSOR_DAEMON": "1"}), \
              mock.patch.object(deck_supervisor.subprocess, "Popen", side_effect=fake_popen):
-            self._run_once({})
+            self._run_once({}, target_state={})
         self.assertEqual(spawned, [])
         os.chmod(self.sensor_script, 0o700)
 
         with mock.patch.dict(os.environ, {"DECK_ENABLE_SENSOR_DAEMON": "1"}), \
              mock.patch.object(deck_supervisor.subprocess, "Popen", side_effect=fake_popen):
-            self._run_once({})
+            self._run_once({}, target_state={})
         self.assertEqual(spawned, [["/usr/bin/python3", "-u", self.sensor_script]])
 
         # 4. DECK_ENABLE_SENSOR_DAEMON=0 disables launch even when hardware sensors exist
@@ -1909,7 +1933,7 @@ class TestDeckSupervisorSensorDaemon(unittest.TestCase):
         spawned.clear()
         with mock.patch.dict(os.environ, {"DECK_ENABLE_SENSOR_DAEMON": "0"}), \
              mock.patch.object(deck_supervisor.subprocess, "Popen", side_effect=fake_popen):
-            self._run_once({})
+            self._run_once({}, target_state={})
         self.assertEqual(spawned, [])
 
     def test_battery_shedding_sigterms_sensor_daemon_and_restores_at_22(self):
@@ -1968,6 +1992,525 @@ class TestDeckSupervisorSensorDaemon(unittest.TestCase):
 
         self.assertFalse(shed_state["shed_daemons"])
         self.assertIn(["/usr/bin/python3", "-u", self.sensor_script], spawned)
+
+
+class TestDeckSupervisorHardening(unittest.TestCase):
+    def setUp(self):
+        deck_supervisor._TARGET_STATE.clear()
+        deck_supervisor._TRACKED_CHILDREN.clear()
+        self.addCleanup(deck_supervisor._TARGET_STATE.clear)
+        self.addCleanup(deck_supervisor._TRACKED_CHILDREN.clear)
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmpdir.cleanup)
+        self.uid = os.getuid()
+        self.deck = os.path.join(self.tmpdir.name, "deck")
+        self.log_dir = os.path.join(self.deck, "logs")
+        self.log_path = os.path.join(self.log_dir, "deck.log")
+        self.health_path = os.path.join(self.log_dir, "supervisor-health.json")
+        self.kmsg_path = os.path.join(self.tmpdir.name, "kmsg")
+        with open(self.kmsg_path, "w", encoding="utf-8"):
+            pass
+        self.proc_root = os.path.join(self.tmpdir.name, "proc")
+        self.cap_path = os.path.join(self.tmpdir.name, "battery_capacity")
+        os.makedirs(self.log_dir, mode=0o700)
+        os.chmod(self.deck, 0o700)
+        os.chmod(self.log_dir, 0o700)
+        os.makedirs(self.proc_root, mode=0o700)
+        with open(self.cap_path, "w", encoding="utf-8") as fh:
+            fh.write("80\n")
+
+        self.server_script = os.path.join(self.deck, "deck_server.py")
+        self.worker_script = os.path.join(self.deck, "rf_collector.py")
+        _make_script(self.server_script, 0o700, content="#!/usr/bin/env python3\n")
+        _make_script(self.worker_script, 0o700, content="#!/usr/bin/env python3\n")
+
+    def _set_procs(self, procs):
+        for entry in list(os.listdir(self.proc_root)):
+            pdir = os.path.join(self.proc_root, entry)
+            for fn in os.listdir(pdir):
+                os.unlink(os.path.join(pdir, fn))
+            os.rmdir(pdir)
+        _make_fake_proc(self.proc_root, procs)
+
+    def _run(
+        self,
+        now,
+        daemons=None,
+        target_state=None,
+        refusal_state=None,
+        tracked_children=None,
+        health_state_path=None,
+        server_probe=None,
+        probe_fail_threshold=3,
+        run_periodic=False,
+    ):
+        deck_supervisor.run_cycle(
+            deck_dir=self.deck,
+            daemons=[self.worker_script] if daemons is None else daemons,
+            log_path=self.log_path,
+            kmsg_path=self.kmsg_path,
+            proc_root=self.proc_root,
+            expected_uid=self.uid,
+            legacy_ble=os.path.join(self.tmpdir.name, "no_legacy.sh"),
+            refusal_state={} if refusal_state is None else refusal_state,
+            now=now,
+            run_periodic=run_periodic,
+            kiosk_wait=0,
+            enable_wifi_motion_lab=False,
+            battery_capacity_path=self.cap_path,
+            shed_state={},
+            enable_sensor_daemon=False,
+            target_state=target_state,
+            tracked_children=tracked_children,
+            health_state_path=self.health_path if health_state_path is None else health_state_path,
+            server_probe=server_probe,
+            probe_fail_threshold=probe_fail_threshold,
+        )
+
+    def test_daemon_crash_loop_exponential_backoff_caps_states_and_recovery(self):
+        self._set_procs({"500": [deck_supervisor.KIOSK_PKG]})
+        target_state = {}
+        refusal_state = {}
+        tracked_children = []
+        spawned_at = []
+
+        def fake_popen(cmd, **kwargs):
+            m = mock.MagicMock()
+            m.pid = 3000 + len(spawned_at)
+            m.poll.return_value = 1
+            spawned_at.append(cmd)
+            return m
+
+        expected_steps = [
+            # (failure_num, expected_delay, expected_status)
+            (1, 20.0, "RETRYING"),
+            (2, 40.0, "RETRYING"),
+            (3, 80.0, "DEGRADED"),
+            (4, 160.0, "DEGRADED"),
+            (5, 300.0, "DEGRADED"),
+            (6, 300.0, "HUNG"),
+            (7, 300.0, "HUNG"),
+        ]
+
+        t = 1000.0
+        with mock.patch.object(deck_supervisor.subprocess, "Popen", side_effect=fake_popen):
+            for idx, (fail_num, exp_delay, exp_status) in enumerate(expected_steps, start=1):
+                # Launch attempt at timestamp t
+                self._run(
+                    now=t,
+                    target_state=target_state,
+                    refusal_state=refusal_state,
+                    tracked_children=tracked_children,
+                )
+                self.assertEqual(len(spawned_at), idx)
+
+                # Next cycle (+20s): daemon is still absent -> records crash failure & enters backoff
+                t += 20.0
+                self._run(
+                    now=t,
+                    target_state=target_state,
+                    refusal_state=refusal_state,
+                    tracked_children=tracked_children,
+                )
+                self.assertEqual(len(spawned_at), idx, "must not respawn immediately on crash detection")
+                entry = target_state[self.worker_script]
+                self.assertEqual(entry["failures"], fail_num)
+                self.assertEqual(entry["backoff_secs"], exp_delay)
+                self.assertEqual(entry["status"], exp_status)
+                self.assertEqual(entry["next_retry_at"], t + exp_delay)
+
+                # Mid-backoff cycle must skip launch
+                self._run(
+                    now=t + exp_delay - 1.0,
+                    target_state=target_state,
+                    refusal_state=refusal_state,
+                    tracked_children=tracked_children,
+                )
+                self.assertEqual(len(spawned_at), idx, "must skip spawn while in backoff")
+
+                # Advance to retry timestamp for next iteration
+                t += exp_delay
+
+            # Recovery: daemon stays alive in /proc -> resets to HEALTHY
+            self._set_procs(
+                {
+                    "200": ["/usr/bin/python3", "-u", self.worker_script],
+                    "500": [deck_supervisor.KIOSK_PKG],
+                }
+            )
+            self._run(
+                now=t,
+                target_state=target_state,
+                refusal_state=refusal_state,
+                tracked_children=tracked_children,
+            )
+
+        entry = target_state[self.worker_script]
+        self.assertEqual(entry["status"], "HEALTHY")
+        self.assertEqual(entry["failures"], 0)
+        self.assertEqual(entry["backoff_secs"], 0.0)
+        self.assertEqual(entry["next_retry_at"], 0.0)
+        with open(self.log_path, "r", encoding="utf-8") as fh:
+            log_text = fh.read()
+        self.assertIn("health HEALTHY->RETRYING", log_text)
+        self.assertIn("health RETRYING->DEGRADED", log_text)
+        self.assertIn("health DEGRADED->HUNG", log_text)
+        self.assertIn("health HUNG->HEALTHY", log_text)
+
+    def test_supervisor_health_file_atomic_persistence_and_trust_checks(self):
+        self._set_procs(
+            {
+                "200": ["/usr/bin/python3", "-u", self.worker_script],
+                "500": [deck_supervisor.KIOSK_PKG],
+            }
+        )
+        target_state = {}
+        self._run(now=1765000000.0, target_state=target_state)
+
+        self.assertTrue(os.path.isfile(self.health_path))
+        st = os.lstat(self.health_path)
+        self.assertEqual(stat.S_IMODE(st.st_mode), 0o600)
+        leftovers = [f for f in os.listdir(self.log_dir) if ".tmp." in f]
+        self.assertEqual(leftovers, [])
+
+        with open(self.health_path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        self.assertEqual(data["status"], "HEALTHY")
+        self.assertIn(self.worker_script, data["targets"])
+        self.assertEqual(data["targets"][self.worker_script]["status"], "HEALTHY")
+        self.assertEqual(data["targets"]["kiosk"]["status"], "HEALTHY")
+
+        # Symlink target must be refused without touching decoy
+        decoy = os.path.join(self.tmpdir.name, "decoy.json")
+        with open(decoy, "w", encoding="utf-8") as fh:
+            fh.write("untouched\n")
+        sym_health = os.path.join(self.log_dir, "sym-health.json")
+        os.symlink(decoy, sym_health)
+        ok = deck_supervisor.write_supervisor_health(
+            target_state,
+            health_path=sym_health,
+            expected_uid=self.uid,
+            kmsg_path=self.kmsg_path,
+        )
+        self.assertFalse(ok)
+        with open(decoy, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), "untouched\n")
+
+        # World-writable parent dir must be refused
+        bad_dir = os.path.join(self.tmpdir.name, "bad_dir")
+        os.makedirs(bad_dir, mode=0o777)
+        os.chmod(bad_dir, 0o777)
+        ok = deck_supervisor.write_supervisor_health(
+            target_state,
+            health_path=os.path.join(bad_dir, "health.json"),
+            expected_uid=self.uid,
+            kmsg_path=self.kmsg_path,
+        )
+        self.assertFalse(ok)
+        self.assertFalse(os.path.exists(os.path.join(bad_dir, "health.json")))
+
+    def test_spawned_children_retained_and_reaped_without_zombies(self):
+        tracked_children = []
+        proc = deck_supervisor._spawn_daemon(
+            [sys.executable, "-c", "import sys; sys.exit(0)"],
+            log_path=self.log_path,
+            kmsg_path=self.kmsg_path,
+            expected_uid=self.uid,
+            tracked_children=tracked_children,
+        )
+        child_pid = proc.pid
+        self.assertEqual(len(tracked_children), 1)
+        self.assertIs(tracked_children[0], proc)
+
+        # Wait briefly until the short-lived child exits (without reaping it ourselves)
+        deadline = time.monotonic() + 3.0
+        reaped = []
+        while time.monotonic() < deadline:
+            reaped = deck_supervisor.reap_children(tracked_children)
+            if child_pid in reaped:
+                break
+            time.sleep(0.02)
+
+        self.assertIn(child_pid, reaped)
+        self.assertEqual(tracked_children, [])
+        # Confirm child is completely reaped (not a zombie)
+        with self.assertRaises(ChildProcessError):
+            os.waitpid(child_pid, os.WNOHANG)
+
+    def test_probe_deck_server_real_http_server_and_failure_modes(self):
+        mode = {"status": 200, "delay": 0.0}
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                if mode["delay"] > 0:
+                    time.sleep(mode["delay"])
+                try:
+                    self.send_response(mode["status"])
+                    self.end_headers()
+                    self.wfile.write(b'{"version":"1"}')
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+
+            def log_message(self, format, *args):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+
+        url = "http://127.0.0.1:%d/api/version" % port
+
+        with mock.patch.object(deck_supervisor, "_read_deck_token", return_value=""):
+            ok, err = deck_supervisor.probe_deck_server(url=url, timeout=1.0)
+            self.assertTrue(ok, err)
+
+            mode["status"] = 401
+            ok, err = deck_supervisor.probe_deck_server(url=url, timeout=1.0)
+            self.assertTrue(ok, err)
+
+            mode["status"] = 500
+            ok, err = deck_supervisor.probe_deck_server(url=url, timeout=1.0)
+            self.assertFalse(ok)
+            self.assertIn("500", err)
+
+            mode["status"] = 200
+            mode["delay"] = 0.4
+            ok, err = deck_supervisor.probe_deck_server(url=url, timeout=0.05)
+            self.assertFalse(ok)
+            self.assertTrue(err)
+
+    def test_wedged_deck_server_consecutive_probe_failures_terminate_and_backoff_restart(self):
+        self._set_procs(
+            {
+                "100": ["/usr/bin/python3", "-u", self.server_script],
+                "500": [deck_supervisor.KIOSK_PKG],
+            }
+        )
+        target_state = {}
+        refusal_state = {}
+        tracked_children = []
+        killed = []
+        spawned = []
+        probe_state = {"ok": False, "err": "timed out"}
+
+        def fake_probe():
+            return probe_state["ok"], probe_state["err"]
+
+        def fake_kill(pid, sig):
+            killed.append((pid, sig))
+
+        def fake_popen(cmd, **kwargs):
+            spawned.append(cmd)
+            m = mock.MagicMock()
+            m.pid = 4100 + len(spawned)
+            m.poll.return_value = None
+            return m
+
+        with mock.patch.object(deck_supervisor.os, "kill", side_effect=fake_kill), \
+             mock.patch.object(deck_supervisor.subprocess, "Popen", side_effect=fake_popen):
+            # Probes 1 and 2 fail: below threshold (3), no kill yet
+            self._run(
+                now=1000.0,
+                daemons=[self.server_script],
+                target_state=target_state,
+                refusal_state=refusal_state,
+                tracked_children=tracked_children,
+                server_probe=fake_probe,
+                probe_fail_threshold=3,
+            )
+            self._run(
+                now=1020.0,
+                daemons=[self.server_script],
+                target_state=target_state,
+                refusal_state=refusal_state,
+                tracked_children=tracked_children,
+                server_probe=fake_probe,
+                probe_fail_threshold=3,
+            )
+            self.assertEqual(killed, [])
+            self.assertEqual(spawned, [])
+            self.assertEqual(target_state[self.server_script]["probe_failures"], 2)
+
+            # Probe 3 fails: hits threshold -> SIGTERM pid 100 and enters backoff
+            self._run(
+                now=1040.0,
+                daemons=[self.server_script],
+                target_state=target_state,
+                refusal_state=refusal_state,
+                tracked_children=tracked_children,
+                server_probe=fake_probe,
+                probe_fail_threshold=3,
+            )
+            self.assertEqual(killed, [(100, signal.SIGTERM)])
+            self.assertEqual(spawned, [])
+            self.assertEqual(target_state[self.server_script]["status"], "RETRYING")
+            self.assertEqual(target_state[self.server_script]["failures"], 1)
+            self.assertEqual(target_state[self.server_script]["next_retry_at"], 1060.0)
+
+            # Process exited after SIGTERM; mid-backoff (1050s) does not restart yet
+            self._set_procs({"500": [deck_supervisor.KIOSK_PKG]})
+            self._run(
+                now=1050.0,
+                daemons=[self.server_script],
+                target_state=target_state,
+                refusal_state=refusal_state,
+                tracked_children=tracked_children,
+                server_probe=fake_probe,
+                probe_fail_threshold=3,
+            )
+            self.assertEqual(spawned, [])
+
+            # Once backoff expires (1060s), supervisor relaunches deck_server.py
+            self._run(
+                now=1060.0,
+                daemons=[self.server_script],
+                target_state=target_state,
+                refusal_state=refusal_state,
+                tracked_children=tracked_children,
+                server_probe=fake_probe,
+                probe_fail_threshold=3,
+            )
+            self.assertEqual(spawned, [["/usr/bin/python3", "-u", self.server_script]])
+
+            # New process responds to HTTP probe -> resets to HEALTHY
+            probe_state["ok"] = True
+            probe_state["err"] = ""
+            self._set_procs(
+                {
+                    "4101": ["/usr/bin/python3", "-u", self.server_script],
+                    "500": [deck_supervisor.KIOSK_PKG],
+                }
+            )
+            self._run(
+                now=1080.0,
+                daemons=[self.server_script],
+                target_state=target_state,
+                refusal_state=refusal_state,
+                tracked_children=tracked_children,
+                server_probe=fake_probe,
+                probe_fail_threshold=3,
+            )
+            self.assertEqual(target_state[self.server_script]["status"], "HEALTHY")
+            self.assertEqual(target_state[self.server_script]["failures"], 0)
+            self.assertEqual(target_state[self.server_script]["probe_failures"], 0)
+
+    def test_async_periodic_sntp_and_daily_export_do_not_block_run_cycle(self):
+        self._set_procs(
+            {
+                "200": ["/usr/bin/python3", "-u", self.worker_script],
+                "500": [deck_supervisor.KIOSK_PKG],
+            }
+        )
+        sntp_started = threading.Event()
+        export_started = threading.Event()
+        release = threading.Event()
+        sntp_calls = []
+        export_calls = []
+
+        def slow_sntp(log_fn=None):
+            sntp_calls.append(1)
+            sntp_started.set()
+            release.wait(timeout=5.0)
+            return True
+
+        def slow_export():
+            export_calls.append(1)
+            export_started.set()
+            release.wait(timeout=5.0)
+            return True
+
+        midnight_ts = time.mktime((2026, 12, 18, 0, 3, 0, 0, 0, -1))
+        self.addCleanup(release.set)
+        self.addCleanup(deck_supervisor.wait_periodic_jobs, 2.0)
+
+        with mock.patch.object(deck_supervisor, "last_sntp", 0.0), \
+             mock.patch.object(deck_supervisor, "last_export_day", None), \
+             mock.patch.object(deck_supervisor, "last_export_attempt", None), \
+             mock.patch.object(deck_supervisor, "sntp", side_effect=slow_sntp), \
+             mock.patch.object(deck_supervisor, "daily_export", side_effect=slow_export):
+            t0 = time.monotonic()
+            self._run(now=midnight_ts, target_state={}, run_periodic=True)
+            # Second cycle while both workers are still blocked: must not block or spawn duplicates
+            self._run(now=midnight_ts + 2000.0, target_state={}, run_periodic=True)
+            elapsed = time.monotonic() - t0
+
+            self.assertLess(elapsed, 1.0, "run_cycle must not block on slow sntp/daily_export")
+            self.assertTrue(sntp_started.wait(timeout=2.0))
+            self.assertTrue(export_started.wait(timeout=2.0))
+            self.assertEqual(len(sntp_calls), 1, "at most one sntp worker may run at a time")
+            self.assertEqual(len(export_calls), 1, "at most one daily_export worker may run at a time")
+
+            release.set()
+            self.assertTrue(deck_supervisor.wait_periodic_jobs(timeout=2.0))
+            self.assertEqual(deck_supervisor.last_export_day, "20261218")
+
+    def test_maybe_daily_export_respects_injected_now_timestamp(self):
+        noon_ts = time.mktime((2026, 12, 19, 12, 30, 0, 0, 0, -1))
+        midnight_ts = time.mktime((2026, 12, 20, 0, 4, 0, 0, 0, -1))
+
+        with mock.patch.object(deck_supervisor, "last_export_day", None), \
+             mock.patch.object(deck_supervisor, "last_export_attempt", None), \
+             mock.patch.object(deck_supervisor, "daily_export", return_value=True) as m_exp:
+            # 12:30 local time is outside the 00:00-00:10 window
+            self.assertFalse(deck_supervisor.maybe_daily_export(now=noon_ts))
+            self.assertEqual(m_exp.call_count, 0)
+            self.assertIsNone(deck_supervisor.last_export_day)
+
+            # 00:04 local time on 2026-12-20 triggers export and records that injected date
+            self.assertTrue(deck_supervisor.maybe_daily_export(now=midnight_ts))
+            self.assertEqual(m_exp.call_count, 1)
+            self.assertEqual(deck_supervisor.last_export_day, "20261220")
+
+    def test_kiosk_nonzero_exit_and_missing_post_launch_pid_trigger_backoff(self):
+        self._set_procs({"200": ["/usr/bin/python3", "-u", self.worker_script]})
+        target_state = {}
+        refusal_state = {}
+        seen_paths = []
+        rc_box = {"rc": 127}
+
+        def fake_call(cmd, **kwargs):
+            seen_paths.append(kwargs.get("env", {}).get("PATH", ""))
+            return rc_box["rc"]
+
+        with mock.patch.dict(os.environ, {"PATH": "/usr/bin:/bin"}, clear=False), \
+             mock.patch.object(deck_supervisor.subprocess, "call", side_effect=fake_call):
+            # Failure 1: non-zero exit records failure & enters 20s backoff
+            self._run(now=5000.0, target_state=target_state, refusal_state=refusal_state)
+            self.assertEqual(len(seen_paths), 1)
+            self.assertEqual(seen_paths[0].split(os.pathsep)[0], "/system/bin")
+            self.assertEqual(target_state["kiosk"]["failures"], 1)
+            self.assertEqual(target_state["kiosk"]["status"], "RETRYING")
+            self.assertEqual(target_state["kiosk"]["next_retry_at"], 5020.0)
+
+            # Mid-backoff (5010s): must skip am start
+            self._run(now=5010.0, target_state=target_state, refusal_state=refusal_state)
+            self.assertEqual(len(seen_paths), 1)
+
+            # At 5020s: am returns 0, but kiosk PID is still missing -> failure #2 & 40s backoff
+            rc_box["rc"] = 0
+            self._run(now=5020.0, target_state=target_state, refusal_state=refusal_state)
+            self.assertEqual(len(seen_paths), 2)
+            self.assertEqual(target_state["kiosk"]["failures"], 2)
+            self.assertIn("pid missing", target_state["kiosk"]["last_error"])
+            self.assertEqual(target_state["kiosk"]["next_retry_at"], 5060.0)
+
+            # Mid-backoff (5040s): skipped
+            self._run(now=5040.0, target_state=target_state, refusal_state=refusal_state)
+            self.assertEqual(len(seen_paths), 2)
+
+            # Kiosk appears in /proc -> recovers to HEALTHY
+            self._set_procs(
+                {
+                    "200": ["/usr/bin/python3", "-u", self.worker_script],
+                    "500": [deck_supervisor.KIOSK_PKG],
+                }
+            )
+            self._run(now=5050.0, target_state=target_state, refusal_state=refusal_state)
+            self.assertEqual(target_state["kiosk"]["status"], "HEALTHY")
+            self.assertEqual(target_state["kiosk"]["failures"], 0)
 
 
 if __name__ == "__main__":

@@ -1301,5 +1301,102 @@ else
 fi
 rm -rf "$WD_OWN_LOCK" "$WD_DECOY_OWNER"
 
+# ==============================================================================
+# 18. deck_watchdog.sh launch_kiosk /system/bin PATH prefix and exit-code checks
+# ==============================================================================
+WD_KIOSK_DECK="$TMPDIR_ROOT/wd_kiosk_deck"
+WD_KIOSK_LOG_DIR="$WD_KIOSK_DECK/logs"
+WD_KIOSK_LOG="$WD_KIOSK_LOG_DIR/deck.log"
+WD_FAKE_SYSBIN="$TMPDIR_ROOT/wd_fake_sysbin"
+mkdir -p "$WD_KIOSK_LOG_DIR" "$WD_FAKE_SYSBIN"
+chmod 700 "$WD_KIOSK_DECK" "$WD_KIOSK_LOG_DIR" "$WD_FAKE_SYSBIN"
+
+cat > "$WD_FAKE_SYSBIN/fake_am_helper" <<'EOF'
+#!/bin/sh
+exit 0
+EOF
+chmod 755 "$WD_FAKE_SYSBIN/fake_am_helper"
+
+cat > "$WD_FAKE_SYSBIN/am_ok" <<'EOF'
+#!/bin/sh
+exec fake_am_helper "$@"
+EOF
+chmod 755 "$WD_FAKE_SYSBIN/am_ok"
+
+cat > "$WD_FAKE_SYSBIN/am_fail" <<'EOF'
+#!/bin/sh
+printf 'app_process: not found\n' >&2
+exit 127
+EOF
+chmod 755 "$WD_FAKE_SYSBIN/am_fail"
+
+# Verify am_ok fails under chroot PATH without ANDROID_SYSTEM_BIN
+if PATH="/usr/bin:/bin" "$WD_FAKE_SYSBIN/am_ok" start -n com.local.deckkiosk/.MainActivity >/dev/null 2>&1; then
+  FAIL=$((FAIL + 1))
+  printf 'FAIL: am_ok unexpectedly succeeded without ANDROID_SYSTEM_BIN on PATH\n' >&2
+else
+  PASS=$((PASS + 1))
+  printf 'PASS: am_ok reproduces exit 127 without ANDROID_SYSTEM_BIN on PATH\n'
+fi
+
+# launch_kiosk prepends ANDROID_SYSTEM_BIN so am_ok succeeds and logs relaunch
+if (
+  DECK="$WD_KIOSK_DECK"
+  LOG_DIR="$WD_KIOSK_LOG_DIR"
+  LOG="$WD_KIOSK_LOG"
+  ANDROID_SYSTEM_BIN="$WD_FAKE_SYSBIN"
+  AM_BIN="$WD_FAKE_SYSBIN/am_ok"
+  PATH="/usr/bin:/bin"
+  launch_kiosk "$CURRENT_UID" 0
+); then
+  PASS=$((PASS + 1))
+  printf 'PASS: deck_watchdog launch_kiosk prepends ANDROID_SYSTEM_BIN to PATH and succeeds\n'
+else
+  FAIL=$((FAIL + 1))
+  printf 'FAIL: deck_watchdog launch_kiosk failed with valid ANDROID_SYSTEM_BIN wrapper\n' >&2
+fi
+
+if grep -q '\[SUP\] kiosk check relaunch pid=' "$WD_KIOSK_LOG"; then
+  PASS=$((PASS + 1))
+  printf 'PASS: deck_watchdog launch_kiosk logs relaunch on exit 0\n'
+else
+  FAIL=$((FAIL + 1))
+  printf 'FAIL: deck_watchdog launch_kiosk did not log relaunch on exit 0\n' >&2
+fi
+
+# launch_kiosk logs failure and returns non-zero when am exits non-zero
+: > "$WD_KIOSK_LOG"
+chmod 600 "$WD_KIOSK_LOG"
+if (
+  DECK="$WD_KIOSK_DECK"
+  LOG_DIR="$WD_KIOSK_LOG_DIR"
+  LOG="$WD_KIOSK_LOG"
+  ANDROID_SYSTEM_BIN="$WD_FAKE_SYSBIN"
+  AM_BIN="$WD_FAKE_SYSBIN/am_fail"
+  PATH="/usr/bin:/bin"
+  launch_kiosk "$CURRENT_UID" 0
+); then
+  FAIL=$((FAIL + 1))
+  printf 'FAIL: deck_watchdog launch_kiosk returned 0 on failing am wrapper\n' >&2
+else
+  _lk_fail_rc=$?
+  if [ "$_lk_fail_rc" -eq 127 ]; then
+    PASS=$((PASS + 1))
+    printf 'PASS: deck_watchdog launch_kiosk propagates non-zero exit code 127\n'
+  else
+    FAIL=$((FAIL + 1))
+    printf 'FAIL: deck_watchdog launch_kiosk expected rc 127, got %s\n' "$_lk_fail_rc" >&2
+  fi
+fi
+
+if grep -q 'REFUSED .*am_fail: kiosk launch failed: exit 127: app_process: not found' "$WD_KIOSK_LOG" \
+   && ! grep -q 'kiosk check relaunch' "$WD_KIOSK_LOG"; then
+  PASS=$((PASS + 1))
+  printf 'PASS: deck_watchdog launch_kiosk logs exit 127 failure without normal relaunch line\n'
+else
+  FAIL=$((FAIL + 1))
+  printf 'FAIL: deck_watchdog launch_kiosk log mismatch: %s\n' "$(cat "$WD_KIOSK_LOG" 2>/dev/null)" >&2
+fi
+
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

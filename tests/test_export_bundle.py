@@ -768,7 +768,7 @@ class TestSupervisorDailyExport(unittest.TestCase):
         self.assertIn("connection refused", log_text)
 
     def test_maybe_daily_export_retries_after_60s_cooldown_and_gates_last_export_day(self):
-        def fake_strftime(fmt):
+        def fake_strftime(fmt, *_args):
             if fmt == "%Y%m%d":
                 return "20261217"
             if fmt == "%H%M":
@@ -796,7 +796,7 @@ class TestSupervisorDailyExport(unittest.TestCase):
             self.assertEqual(m_exp.call_count, 2)
 
     def test_maybe_daily_export_skips_outside_midnight_window(self):
-        def fake_strftime(fmt):
+        def fake_strftime(fmt, *_args):
             if fmt == "%Y%m%d":
                 return "20261217"
             if fmt == "%H%M":
@@ -849,7 +849,7 @@ class TestSupervisorDailyExport(unittest.TestCase):
             self.assertTrue(deck_supervisor.daily_export())
 
     def test_maybe_daily_export_retries_partial_export_after_cooldown_until_complete(self):
-        def fake_strftime(fmt):
+        def fake_strftime(fmt, *_args):
             if fmt == "%Y%m%d":
                 return "20261217"
             if fmt == "%H%M":
