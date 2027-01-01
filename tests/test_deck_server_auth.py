@@ -1681,6 +1681,144 @@ class TestDeckServerAuth(unittest.TestCase):
                 status, _, _ = self._request(method, path, body=payload, headers=headers)
                 self.assertEqual(status, 401, f"expected 401 for shared fleet token on {method} {path}")
 
+    def test_cross_site_get_rejected_on_api_and_ring_routes(self):
+        auth_headers = {"Authorization": f"Bearer {self.token}"}
+        cookie_headers = {"Cookie": f"deck_token={self.token}"}
+        protected_paths = ("/api/meta", "/api/version", "/ring/sample.pcap")
+
+        bad_header_sets = (
+            {"Sec-Fetch-Site": "cross-site"},
+            {"Origin": "https://evil.example"},
+            {"Origin": "null"},
+            {"Origin": f"http://127.0.0.1:{self.port + 1}"},
+        )
+        for path in protected_paths:
+            for base_auth in (auth_headers, cookie_headers):
+                for bad in bad_header_sets:
+                    hdrs = dict(base_auth)
+                    hdrs.update(bad)
+                    code, body, _ = self._request("GET", path, headers=hdrs)
+                    self.assertEqual(
+                        code,
+                        403,
+                        f"Expected 403 for cross-site GET {path} with headers={hdrs}, got {code}",
+                    )
+                    self.assertEqual(json.loads(body).get("err"), "forbidden origin")
+
+        # Same-origin requests with valid auth continue to succeed
+        for path in protected_paths:
+            hdrs = {
+                "Authorization": f"Bearer {self.token}",
+                "Origin": f"http://127.0.0.1:{self.port}",
+                "Sec-Fetch-Site": "same-origin",
+            }
+            code, _, _ = self._request("GET", path, headers=hdrs)
+            self.assertEqual(code, 200, f"Expected 200 for same-origin GET {path}, got {code}")
+
+    def test_portless_host_header_rejected_on_non_standard_ports_and_allowed_on_standard_ports(self):
+        # Non-standard ephemeral test port must reject portless Host headers on GET and POST
+        for host_val in ("127.0.0.1", "localhost", "[::1]"):
+            raw_get = (
+                f"GET /api/meta HTTP/1.1\r\n"
+                f"Host: {host_val}\r\n"
+                f"Authorization: Bearer {self.token}\r\n"
+                f"Connection: close\r\n\r\n"
+            )
+            resp_get = self._raw_http(raw_get)
+            self.assertTrue(
+                resp_get.startswith(b"HTTP/1.0 403") or resp_get.startswith(b"HTTP/1.1 403"),
+                f"Expected 403 for portless GET Host={host_val!r}: {resp_get[:120]!r}",
+            )
+
+            raw_post = (
+                f"POST /api/action HTTP/1.1\r\n"
+                f"Host: {host_val}\r\n"
+                f"Authorization: Bearer {self.token}\r\n"
+                f"Content-Length: 2\r\n"
+                f"Connection: close\r\n\r\n{{}}"
+            )
+            resp_post = self._raw_http(raw_post)
+            self.assertTrue(
+                resp_post.startswith(b"HTTP/1.0 403") or resp_post.startswith(b"HTTP/1.1 403"),
+                f"Expected 403 for portless POST Host={host_val!r}: {resp_post[:120]!r}",
+            )
+
+        # Unit check for standard ports (80, 443) vs non-standard port (8400)
+        def _run_check_host(srv_port, host_hdr):
+            handler = object.__new__(deck_server.H)
+            handler.headers = {"Host": host_hdr}
+            handler.server = mock.Mock(server_address=("127.0.0.1", srv_port))
+            handler.connection = mock.Mock()
+            handler.connection.getsockname.return_value = ("127.0.0.1", srv_port)
+            sent = []
+            handler._send = lambda code, body, *a, **kw: sent.append((code, body))
+            ok = handler._check_host()
+            return ok, sent
+
+        for std_port in (80, 443):
+            ok, sent = _run_check_host(std_port, "127.0.0.1")
+            self.assertTrue(ok, f"Expected portless Host to be allowed on port {std_port}")
+            self.assertEqual(sent, [])
+
+            ok_explicit, sent_explicit = _run_check_host(std_port, f"127.0.0.1:{std_port}")
+            self.assertTrue(ok_explicit)
+            self.assertEqual(sent_explicit, [])
+
+            ok_wrong, sent_wrong = _run_check_host(std_port, "127.0.0.1:8400")
+            self.assertFalse(ok_wrong)
+            self.assertEqual(sent_wrong[0][0], 403)
+
+        ok_8400_portless, sent_8400 = _run_check_host(8400, "127.0.0.1")
+        self.assertFalse(ok_8400_portless)
+        self.assertEqual(sent_8400[0][0], 403)
+
+        ok_8400_explicit, sent_8400_explicit = _run_check_host(8400, "127.0.0.1:8400")
+        self.assertTrue(ok_8400_explicit)
+        self.assertEqual(sent_8400_explicit, [])
+
+    def test_post_content_length_validation_and_size_cap(self):
+        # Omitted Content-Length on empty POST defaults to 0
+        raw_omitted = (
+            f"POST /api/action HTTP/1.1\r\n"
+            f"Host: 127.0.0.1:{self.port}\r\n"
+            f"Authorization: Bearer {self.token}\r\n"
+            f"Connection: close\r\n\r\n"
+        )
+        resp_omitted = self._raw_http(raw_omitted)
+        self.assertTrue(
+            resp_omitted.startswith(b"HTTP/1.0 200") or resp_omitted.startswith(b"HTTP/1.1 200"),
+            resp_omitted[:120],
+        )
+
+        # Invalid, empty, signed, underscore, and negative Content-Length values return 400
+        for bad_cl in ("invalid", "", "-1", "+5", "1_000", "12.5"):
+            raw_bad = (
+                f"POST /api/action HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{self.port}\r\n"
+                f"Authorization: Bearer {self.token}\r\n"
+                f"Content-Length: {bad_cl}\r\n"
+                f"Connection: close\r\n\r\n"
+            )
+            resp_bad = self._raw_http(raw_bad)
+            self.assertTrue(
+                resp_bad.startswith(b"HTTP/1.0 400") or resp_bad.startswith(b"HTTP/1.1 400"),
+                f"Expected 400 for Content-Length={bad_cl!r}: {resp_bad[:120]!r}",
+            )
+
+        # Oversized Content-Length exceeding MAX_POST_BYTES returns 413
+        raw_big = (
+            f"POST /api/action HTTP/1.1\r\n"
+            f"Host: 127.0.0.1:{self.port}\r\n"
+            f"Authorization: Bearer {self.token}\r\n"
+            f"Content-Length: {deck_server.MAX_POST_BYTES + 1}\r\n"
+            f"Connection: close\r\n\r\n"
+        )
+        resp_big = self._raw_http(raw_big)
+        self.assertTrue(
+            resp_big.startswith(b"HTTP/1.0 413") or resp_big.startswith(b"HTTP/1.1 413"),
+            resp_big[:120],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

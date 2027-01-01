@@ -6774,7 +6774,11 @@ class H(BaseHTTPRequestHandler):
             srv_port = self.server.server_address[1]
         except Exception:
             srv_port = DEFAULT_PORT
-        if port is not None and port != srv_port:
+        if port is None:
+            if srv_port not in (80, 443):
+                self._send(403, json.dumps({"ok": False, "err": "forbidden host"}))
+                return False
+        elif port != srv_port:
             self._send(403, json.dumps({"ok": False, "err": "forbidden host"}))
             return False
         if hostname not in self._allowed_hostnames():
@@ -7357,7 +7361,7 @@ class H(BaseHTTPRequestHandler):
             _OP_GEN_LOCK.release()
     def do_GET(self):
         path_only = self.path.split("?", 1)[0]
-        if path_only == "/map" or path_only.startswith("/map/") or path_only.startswith("/ham/"):
+        if self._is_protected_path(path_only):
             if not self._check_origin_and_host():
                 return
         elif not self._check_host():
@@ -7813,14 +7817,11 @@ class H(BaseHTTPRequestHandler):
         if raw_cl is None:
             n = 0
         else:
-            try:
-                n = int(raw_cl)
-            except (TypeError, ValueError):
+            raw_cl_s = raw_cl.strip() if isinstance(raw_cl, str) else ""
+            if not raw_cl_s or not (raw_cl_s.isascii() and raw_cl_s.isdigit()):
                 self._send(400, json.dumps({"ok": False, "err": "invalid content-length"}))
                 return
-            if n < 0:
-                self._send(400, json.dumps({"ok": False, "err": "invalid content-length"}))
-                return
+            n = int(raw_cl_s)
         if n > MAX_POST_BYTES:
             self._send(413, json.dumps({"ok": False, "err": "payload_too_large"}))
             return
