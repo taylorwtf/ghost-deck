@@ -1759,7 +1759,7 @@ class TestMapHeaderReflowBrowser(unittest.TestCase):
 
                 # Mock 401 on token verification so #deckAuthErr renders the real HTTP 401 error text
                 page.route(
-                    "**/map/apartment-map.js",
+                    "**/api/auth/session",
                     lambda route: route.fulfill(
                         status=401,
                         headers={"WWW-Authenticate": 'Bearer realm="ghost-deck"'},
