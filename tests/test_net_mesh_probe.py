@@ -3195,6 +3195,320 @@ class TestTeardownAndDeadmanWatchdog(unittest.TestCase):
             signal.signal(signal.SIGINT, orig_sigint)
             signal.signal(signal.SIGTERM, orig_sigterm)
 
+    def test_teardown_manager_disarms_watchdog_before_running_parent_teardown(self) -> None:
+        watchdog_shim_log = os.path.join(self.tmpdir, "wd_disarm_first_shim.log")
+        shim_bin = os.path.join(self.tmpdir, "wd_disarm_first_shim.sh")
+        with open(shim_bin, "w", encoding="utf-8") as fh:
+            fh.write(f'#!/bin/sh\necho "$*" >> {watchdog_shim_log}\nexit 0\n')
+        os.chmod(shim_bin, 0o755)
+
+        trigger_log = os.path.join(self.tmpdir, "deadman_trigger_disarm_first.json")
+        plan = teardown.TeardownPlan(
+            wg_interfaces=["wg-lab0"],
+            htb_interface="rndis0",
+            htb_restore_kind="pfifo_fast",
+            ephemeral_files=[],
+            ip_path=shim_bin,
+            tc_path=shim_bin,
+            trigger_log_path=trigger_log,
+        )
+
+        watchdog_alive_at_first_cmd: List[bool] = []
+        watchdog_zombie_at_first_cmd: List[bool] = []
+        watchdog_attr_at_first_cmd: List[Optional[teardown.DeadmanWatchdog]] = []
+        parent_cmds: List[List[str]] = []
+        wd_pid_box: List[int] = []
+
+        def parent_run(cmd: Sequence[str], _timeout: float) -> Tuple[int, str, str]:
+            if not parent_cmds:
+                watchdog_alive_at_first_cmd.append(teardown._pid_alive(wd_pid_box[0]))
+                watchdog_zombie_at_first_cmd.append(teardown._is_zombie(wd_pid_box[0]))
+                watchdog_attr_at_first_cmd.append(mgr._watchdog)
+                # Sleep past the original 0.45s deadman deadline; if the watchdog
+                # had not been disarmed first, it would fire during parent teardown.
+                time.sleep(0.55)
+            parent_cmds.append(list(cmd))
+            if cmd[1:3] == ["link", "show"]:
+                return 1, "", "does not exist"
+            if cmd[1:3] == ["qdisc", "show"]:
+                return 0, "qdisc pfifo_fast 0: dev rndis0 root\n", ""
+            return 0, "", ""
+
+        mgr = teardown.TeardownManager(
+            plan,
+            duration_s=0.45,
+            runtime_dir=self.tmpdir,
+            run_cmd=parent_run,
+            install_signals=False,
+            enable_watchdog=True,
+        )
+        try:
+            wd_pid = mgr.arm()
+            self.assertIsNotNone(wd_pid)
+            assert wd_pid is not None
+            wd_pid_box.append(wd_pid)
+            time.sleep(0.08)
+
+            res = mgr.teardown()
+            self.assertEqual(watchdog_alive_at_first_cmd, [False])
+            self.assertEqual(watchdog_zombie_at_first_cmd, [False])
+            self.assertEqual(watchdog_attr_at_first_cmd, [None])
+            self.assertFalse(os.path.exists(watchdog_shim_log))
+            self.assertFalse(os.path.exists(trigger_log))
+            trigger_files = [
+                f for f in os.listdir(self.tmpdir) if f.startswith("deadman_trigger_")
+            ]
+            self.assertEqual(trigger_files, [])
+            self.assertTrue(res["verification"]["clean"])
+            self.assertGreaterEqual(len(parent_cmds), 3)
+        finally:
+            if mgr._watchdog is not None:
+                mgr._watchdog.disarm()
+                mgr._watchdog = None
+
+    def test_watchdog_loop_rechecks_disarm_sentinel_after_deadline(self) -> None:
+        sentinel_missing = os.path.join(self.tmpdir, ".disarm_missing")
+        sentinel_present = os.path.join(self.tmpdir, ".disarm_present")
+        with open(sentinel_present, "w", encoding="utf-8") as fh:
+            fh.write("disarmed\n")
+
+        trigger_log = os.path.join(self.tmpdir, "deadman_recheck_trigger.json")
+        plan_path = os.path.join(self.tmpdir, ".plan_recheck.json")
+        initial_plan = teardown.TeardownPlan(
+            wg_interfaces=["wg-lab0"],
+            htb_interface="rndis0",
+            htb_restore_kind="pfifo_fast",
+            ip_path="/sbin/ip",
+            tc_path="/sbin/tc",
+            disarm_sentinel=sentinel_missing,
+            trigger_log_path=trigger_log,
+        )
+        with open(plan_path, "w", encoding="utf-8") as fh:
+            json.dump(initial_plan.to_dict(), fh)
+
+        updated_plan = teardown.TeardownPlan.from_dict(initial_plan.to_dict())
+        updated_plan.disarm_sentinel = sentinel_present
+
+        def _update_plan_mid_sleep() -> None:
+            time.sleep(0.04)
+            tmp_path = f"{plan_path}.tmp"
+            with open(tmp_path, "w", encoding="utf-8") as fh:
+                json.dump(updated_plan.to_dict(), fh)
+            os.replace(tmp_path, plan_path)
+
+        updater = threading.Thread(target=_update_plan_mid_sleep, daemon=True)
+        updater.start()
+
+        executed: List[List[str]] = []
+
+        def recording_run(cmd: Sequence[str], _timeout: float) -> Tuple[int, str, str]:
+            executed.append(list(cmd))
+            return 0, "", ""
+
+        res = teardown.run_deadman_watchdog_loop(
+            parent_pid=os.getpid(),
+            duration_s=0.2,
+            plan_path=plan_path,
+            poll_interval_s=0.02,
+            run_cmd=recording_run,
+        )
+        updater.join(timeout=2.0)
+
+        self.assertEqual(res, {"triggered": False, "reason": "disarmed"})
+        self.assertEqual(executed, [])
+        self.assertFalse(os.path.exists(trigger_log))
+
+    def test_watchdog_shields_sigterm_and_disarm_waits_for_inflight_teardown(self) -> None:
+        # Part 1: Watchdog shields SIGTERM while mid-execute_teardown() and finishes
+        # both tc qdisc del and tc qdisc replace before exiting.
+        shim_log1 = os.path.join(self.tmpdir, "shield_shim1.log")
+        in_flight1 = os.path.join(self.tmpdir, "shield_inflight1.flag")
+        shim_bin1 = os.path.join(self.tmpdir, "shield_shim1.sh")
+        with open(shim_bin1, "w", encoding="utf-8") as fh:
+            fh.write(
+                "#!/bin/sh\n"
+                'if [ "$1" = "qdisc" ] && [ "$2" = "del" ]; then\n'
+                f'  echo started > {in_flight1}\n'
+                "  sleep 0.45\n"
+                "fi\n"
+                f'echo "wd:$*" >> {shim_log1}\n'
+                "exit 0\n"
+            )
+        os.chmod(shim_bin1, 0o755)
+
+        trigger_log1 = os.path.join(self.tmpdir, "shield_trigger1.json")
+        plan1 = teardown.TeardownPlan(
+            wg_interfaces=["wg-lab0"],
+            htb_interface="rndis0",
+            htb_restore_kind="pfifo_fast",
+            ephemeral_files=[],
+            ip_path=shim_bin1,
+            tc_path=shim_bin1,
+            trigger_log_path=trigger_log1,
+        )
+        wd = teardown.DeadmanWatchdog(
+            plan1,
+            duration_s=0.15,
+            runtime_dir=self.tmpdir,
+            poll_interval_s=0.02,
+        )
+        wd_pid1 = wd.arm()
+        self.assertIsNotNone(wd_pid1)
+        assert wd_pid1 is not None
+
+        deadline = time.monotonic() + 5.0
+        while not os.path.exists(in_flight1) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertTrue(os.path.exists(in_flight1), "watchdog did not enter execute_teardown")
+
+        # Short graceful_timeout_s forces disarm() to send SIGTERM while watchdog is mid-restore;
+        # SIGTERM shielding ensures the watchdog completes qdisc del + qdisc replace cleanly.
+        wd.disarm(graceful_timeout_s=0.1, terminate_timeout_s=3.0)
+
+        self.assertFalse(teardown._pid_alive(wd_pid1))
+        self.assertFalse(teardown._is_zombie(wd_pid1))
+        self.assertTrue(os.path.exists(trigger_log1))
+        with open(shim_log1, "r", encoding="utf-8") as fh:
+            lines1 = [ln.strip() for ln in fh.readlines()]
+        self.assertEqual(
+            lines1,
+            [
+                "wd:qdisc del dev rndis0 root",
+                "wd:qdisc replace dev rndis0 root pfifo_fast",
+                "wd:link del dev wg-lab0",
+            ],
+        )
+
+        # Part 2: TeardownManager.teardown() waits for an already-triggered watchdog to
+        # finish its restore before parent teardown commands execute (zero interleaving).
+        shared_log = os.path.join(self.tmpdir, "shield_shared2.log")
+        in_flight2 = os.path.join(self.tmpdir, "shield_inflight2.flag")
+        shim_bin2 = os.path.join(self.tmpdir, "shield_shim2.sh")
+        with open(shim_bin2, "w", encoding="utf-8") as fh:
+            fh.write(
+                "#!/bin/sh\n"
+                'if [ "$1" = "qdisc" ] && [ "$2" = "del" ]; then\n'
+                f'  echo started > {in_flight2}\n'
+                "  sleep 0.45\n"
+                "fi\n"
+                f'echo "wd:$*" >> {shared_log}\n'
+                "exit 0\n"
+            )
+        os.chmod(shim_bin2, 0o755)
+
+        trigger_log2 = os.path.join(self.tmpdir, "shield_trigger2.json")
+        plan2 = teardown.TeardownPlan(
+            wg_interfaces=["wg-lab0"],
+            htb_interface="rndis0",
+            htb_restore_kind="pfifo_fast",
+            ephemeral_files=[],
+            ip_path=shim_bin2,
+            tc_path=shim_bin2,
+            trigger_log_path=trigger_log2,
+        )
+        wd_alive_when_parent_starts: List[bool] = []
+        wd_pid2_box: List[int] = []
+
+        def parent_run2(cmd: Sequence[str], _timeout: float) -> Tuple[int, str, str]:
+            if not wd_alive_when_parent_starts:
+                wd_alive_when_parent_starts.append(teardown._pid_alive(wd_pid2_box[0]))
+            with open(shared_log, "a", encoding="utf-8") as fh:
+                fh.write(f"parent:{' '.join(cmd[1:])}\n")
+            if cmd[1:3] == ["link", "show"]:
+                return 1, "", "does not exist"
+            if cmd[1:3] == ["qdisc", "show"]:
+                return 0, "qdisc pfifo_fast 0: dev rndis0 root\n", ""
+            return 0, "", ""
+
+        mgr = teardown.TeardownManager(
+            plan2,
+            duration_s=0.15,
+            runtime_dir=self.tmpdir,
+            run_cmd=parent_run2,
+            install_signals=False,
+            enable_watchdog=True,
+        )
+        try:
+            wd_pid2 = mgr.arm()
+            self.assertIsNotNone(wd_pid2)
+            assert wd_pid2 is not None
+            wd_pid2_box.append(wd_pid2)
+
+            deadline = time.monotonic() + 5.0
+            while not os.path.exists(in_flight2) and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertTrue(os.path.exists(in_flight2), "watchdog did not start in-flight teardown")
+
+            res2 = mgr.teardown()
+            self.assertTrue(res2["verification"]["clean"])
+            self.assertEqual(wd_alive_when_parent_starts, [False])
+            self.assertFalse(teardown._pid_alive(wd_pid2))
+            self.assertFalse(teardown._is_zombie(wd_pid2))
+
+            with open(shared_log, "r", encoding="utf-8") as fh:
+                events = [ln.strip() for ln in fh.readlines()]
+            wd_indices = [i for i, e in enumerate(events) if e.startswith("wd:")]
+            parent_indices = [i for i, e in enumerate(events) if e.startswith("parent:")]
+            self.assertEqual(
+                [events[i] for i in wd_indices],
+                [
+                    "wd:qdisc del dev rndis0 root",
+                    "wd:qdisc replace dev rndis0 root pfifo_fast",
+                    "wd:link del dev wg-lab0",
+                ],
+            )
+            self.assertTrue(parent_indices)
+            self.assertLess(max(wd_indices), min(parent_indices))
+        finally:
+            if mgr._watchdog is not None:
+                mgr._watchdog.disarm()
+                mgr._watchdog = None
+
+    def test_disarm_reaps_hung_watchdog_after_sigkill_without_zombie(self) -> None:
+        self.assertGreaterEqual(teardown._DISARM_GRACEFUL_TIMEOUT_S, 10.0)
+
+        plan = teardown.TeardownPlan(
+            wg_interfaces=["wg-lab0"],
+            ip_path="/sbin/ip",
+            tc_path="/sbin/tc",
+            disarm_sentinel=os.path.join(self.tmpdir, ".disarm_hung"),
+        )
+        wd = teardown.DeadmanWatchdog(
+            plan,
+            duration_s=10.0,
+            runtime_dir=self.tmpdir,
+        )
+        # Spawn a hung child that ignores SIGTERM so disarm() must escalate to SIGKILL + wait().
+        hung_proc = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)",
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL,
+            text=True,
+            start_new_session=True,
+        )
+        hung_pid = hung_proc.pid
+        wd._proc = hung_proc
+        try:
+            # Give the child a moment to install SIG_IGN before disarming.
+            time.sleep(0.1)
+            wd.disarm(graceful_timeout_s=0.1, terminate_timeout_s=0.1)
+
+            self.assertIsNone(wd._proc)
+            self.assertFalse(teardown._pid_alive(hung_pid))
+            self.assertFalse(teardown._is_zombie(hung_pid))
+            # Confirm child was already reaped by disarm() (no zombie entry in process table).
+            with self.assertRaises(ChildProcessError):
+                os.waitpid(hung_pid, os.WNOHANG)
+        finally:
+            if hung_proc.poll() is None:
+                hung_proc.kill()
+                hung_proc.wait(timeout=2.0)
+
 
 class TestNonInterferenceAndLocalHttpBenchmark(unittest.TestCase):
     def setUp(self) -> None:

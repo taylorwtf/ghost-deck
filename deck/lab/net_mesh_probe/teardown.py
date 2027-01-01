@@ -351,22 +351,55 @@ def run_deadman_watchdog_loop(
     except (OSError, ValueError, TypeError):
         pass
 
-    result = execute_teardown(plan, run_cmd=run_cmd)
-    payload = {
-        "triggered": True,
-        "reason": trigger_reason,
-        "ts": time.time(),
-        "parent_pid": parent_pid,
-        "teardown": result,
-    }
-    if plan.trigger_log_path:
-        try:
-            os.makedirs(os.path.dirname(os.path.abspath(plan.trigger_log_path)), exist_ok=True)
-            with open(plan.trigger_log_path, "w", encoding="utf-8") as out_fh:
-                json.dump(payload, out_fh, indent=2, sort_keys=True)
-        except OSError:
-            pass
-    return payload
+    # Re-check disarm_sentinel after re-reading plan_path so a disarm written
+    # right as the deadline expired aborts watchdog teardown cleanly.
+    if plan.disarm_sentinel and os.path.exists(plan.disarm_sentinel):
+        return {"triggered": False, "reason": "disarmed"}
+
+    # Narrow TOCTOU window: if disarm() writes disarm_sentinel at the exact
+    # instant after this check and the watchdog enters execute_teardown(),
+    # shielding SIGTERM here ensures the watchdog finishes its tc/ip restore
+    # cleanly while DeadmanWatchdog.disarm() waits for it to exit before parent
+    # teardown starts.
+    prev_sigterm: Any = None
+    sigterm_shielded = False
+    try:
+        prev_sigterm = signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        sigterm_shielded = True
+    except (ValueError, OSError):
+        pass
+
+    try:
+        result = execute_teardown(plan, run_cmd=run_cmd)
+        payload = {
+            "triggered": True,
+            "reason": trigger_reason,
+            "ts": time.time(),
+            "parent_pid": parent_pid,
+            "teardown": result,
+        }
+        if plan.trigger_log_path:
+            try:
+                os.makedirs(
+                    os.path.dirname(os.path.abspath(plan.trigger_log_path)),
+                    exist_ok=True,
+                )
+                with open(plan.trigger_log_path, "w", encoding="utf-8") as out_fh:
+                    json.dump(payload, out_fh, indent=2, sort_keys=True)
+            except OSError:
+                pass
+        return payload
+    finally:
+        if sigterm_shielded:
+            try:
+                signal.signal(signal.SIGTERM, prev_sigterm)
+            except (ValueError, OSError):
+                pass
+
+
+_DISARM_GRACEFUL_TIMEOUT_S = 10.0
+_DISARM_TERMINATE_TIMEOUT_S = 2.0
+_DISARM_KILL_REAP_TIMEOUT_S = 5.0
 
 
 class DeadmanWatchdog:
@@ -463,8 +496,20 @@ class DeadmanWatchdog:
         )
         return self._proc.pid
 
-    def disarm(self) -> None:
-        """Write disarm sentinel and cleanly reap the watchdog subprocess."""
+    def disarm(
+        self,
+        *,
+        graceful_timeout_s: float = _DISARM_GRACEFUL_TIMEOUT_S,
+        terminate_timeout_s: float = _DISARM_TERMINATE_TIMEOUT_S,
+    ) -> None:
+        """Write disarm sentinel and cleanly reap the watchdog subprocess.
+
+        Waits up to ``graceful_timeout_s`` so an already-triggered watchdog
+        (which shields ``SIGTERM`` while running ``execute_teardown()``) can
+        complete its ``tc``/``ip`` restore cleanly before escalation. If forced
+        termination via ``SIGKILL`` is required, always reaps the child with
+        ``wait()`` to avoid leaving zombie processes.
+        """
         if self.plan.disarm_sentinel:
             try:
                 os.makedirs(
@@ -478,15 +523,19 @@ class DeadmanWatchdog:
 
         if self._proc is not None:
             try:
-                self._proc.wait(timeout=2.0)
+                self._proc.wait(timeout=graceful_timeout_s)
             except subprocess.TimeoutExpired:
                 try:
                     self._proc.terminate()
-                    self._proc.wait(timeout=1.0)
+                    self._proc.wait(timeout=terminate_timeout_s)
                 except (OSError, subprocess.TimeoutExpired):
                     try:
                         self._proc.kill()
                     except OSError:
+                        pass
+                    try:
+                        self._proc.wait(timeout=_DISARM_KILL_REAP_TIMEOUT_S)
+                    except (OSError, subprocess.TimeoutExpired):
                         pass
             self._proc = None
 
@@ -561,20 +610,34 @@ class TeardownManager:
         raise SystemExit(128 + signum)
 
     def teardown(self) -> Dict[str, Any]:
-        """Idempotently execute teardown, disarm watchdog, and restore signals."""
+        """Idempotently disarm watchdog, execute teardown, and restore signals.
+
+        Disarms and reaps the deadman watchdog before running parent
+        ``execute_teardown()`` and ``verify_clean_teardown()`` so parent and
+        watchdog never interleave ``tc``/``ip`` commands on ``rndis0`` or
+        ephemeral WireGuard interfaces.
+
+        Known tradeoff: disarming first removes watchdog backup if the parent
+        process receives ``SIGKILL`` during ``execute_teardown()`` itself.
+        Narrow TOCTOU window: if the watchdog passes its post-deadline
+        ``disarm_sentinel`` check and enters ``execute_teardown()`` at the
+        exact instant ``disarm()`` writes the sentinel, the watchdog shields
+        ``SIGTERM`` and finishes first while ``disarm()`` waits for it before
+        parent teardown begins.
+        """
         if self._torn_down or self._tearing_down:
             return self.last_teardown_result or {}
         self._tearing_down = True
         try:
+            if self._watchdog is not None:
+                self._watchdog.disarm()
+                self._watchdog = None
+
             result = execute_teardown(self.plan, run_cmd=self.run_cmd)
             verify = verify_clean_teardown(self.plan, run_cmd=self.run_cmd)
             result["verification"] = verify
             self.last_teardown_result = result
             self._torn_down = True
-
-            if self._watchdog is not None:
-                self._watchdog.disarm()
-                self._watchdog = None
 
             for sig, prev in list(self._prev_handlers.items()):
                 try:
