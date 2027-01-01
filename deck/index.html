@@ -3143,7 +3143,7 @@ function setView(v){VIEW=v;var i,tabs=document.querySelectorAll(".tab"),tabsBar=
  if(v==="graph"&&typeof DIRTY==="object"&&DIRTY)DIRTY.graph=false;
  renderActiveView();
  if(v!=="hud"){if(typeof stopHudScopeLoop==="function")stopHudScopeLoop();else{HUD_WF_TS=0;HUD_WF_DIRTY=false;HUD_LAST_TS=0;HUD_RIDGE_ACC=0;}if(typeof stopOpRig==="function")stopOpRig();if(typeof markHudScopeAbsent==="function")markHudScopeAbsent(false);if(typeof HUD_OVERFLOW_PILL!=="undefined")HUD_OVERFLOW_PILL=null;var _hadHudHover=(typeof clearHudHover==="function")?clearHudHover(true):(!!HUD_HOVER&&(HUD_HOVER=null,true));if(_hadHudHover&&typeof window!=="undefined"&&typeof window._opSchedule==="function")window._opSchedule();}
- if(v==="hud"){if(typeof startHudScopeLoop==="function")startHudScopeLoop();else if(typeof scheduleHudScope==="function")scheduleHudScope();else if(!HUD_RAF&&!document.hidden&&!isBootOpaque())HUD_RAF=requestAnimationFrame(hudScopeLoop);if(typeof startOpRig==="function")startOpRig();else if(typeof window!=="undefined"&&typeof window._opSchedule==="function")window._opSchedule();}
+ if(v==="hud"){if(typeof startHudScopeLoop==="function")startHudScopeLoop();else if(typeof scheduleHudScope==="function")scheduleHudScope();else if(!HUD_RAF&&!document.hidden&&!(typeof isBootOpaque==="function"&&isBootOpaque()))HUD_RAF=requestAnimationFrame(hudScopeLoop);if(typeof startOpRig==="function")startOpRig();else if(typeof window!=="undefined"&&typeof window._opSchedule==="function")window._opSchedule();}
  if(v==="fx"){if(_isStale("exports",60000))loadExports();if(!M&&typeof drawFx2==="function")drawFx2();drawVault();}
  if(v==="act"){drawACTLog();}
  if(v!=="field"){if(typeof F_KB_SEL!=="undefined")F_KB_SEL=null;if(typeof F_KB_TGT!=="undefined")F_KB_TGT=null;if(typeof stopFieldLoop==="function")stopFieldLoop();}
@@ -4340,8 +4340,8 @@ function hudScopeLoop(){
  var _rafTs=arguments.length>0?arguments[0]:undefined;
  var _isDirect=(typeof _rafTs!=="number"||!isFinite(_rafTs));
  var _bootOp=(typeof isBootOpaque==="function")?isBootOpaque():false;
- if(typeof HUD_TIMER!=="undefined"&&HUD_TIMER){clearTimeout(HUD_TIMER);HUD_TIMER=0;HUD_RAF=0;}
- if(HUD_RAF){cancelAnimationFrame(HUD_RAF);HUD_RAF=0;}
+ if(typeof HUD_TIMER!=="undefined"&&HUD_TIMER){if(typeof clearTimeout==="function")clearTimeout(HUD_TIMER);HUD_TIMER=0;HUD_RAF=0;}
+ if(HUD_RAF){if(typeof cancelAnimationFrame==="function")cancelAnimationFrame(HUD_RAF);HUD_RAF=0;}
  if(VIEW!=="hud"||document.hidden||_bootOp){if(typeof stopHudScopeLoop==="function")stopHudScopeLoop();else{HUD_LAST_TS=0;HUD_RIDGE_ACC=0;HUD_WF_TS=0;if(typeof HUD_WF_DIRTY!=="undefined")HUD_WF_DIRTY=false;}if(typeof markHudScopeAbsent==="function")markHudScopeAbsent(!!document.hidden);HUD_RAF=0;return;}
  var c=$("hudScopeC");if(!c){if(typeof stopHudScopeLoop==="function")stopHudScopeLoop();else{HUD_LAST_TS=0;HUD_RIDGE_ACC=0;HUD_WF_TS=0;if(typeof HUD_WF_DIRTY!=="undefined")HUD_WF_DIRTY=false;}if(typeof markHudScopeAbsent==="function")markHudScopeAbsent(!!document.hidden);if(typeof HUD_OVERFLOW_PILL!=="undefined")HUD_OVERFLOW_PILL=null;if(typeof HUD_PINNED_LOCK!=="undefined")HUD_PINNED_LOCK=null;if(typeof HUD_OVERFLOW_CURSOR!=="undefined")HUD_OVERFLOW_CURSOR=-1;HUD_RAF=0;return;}
  var nowMs=Date.now();
@@ -7246,18 +7246,23 @@ var BOOT_RAF=0;
   syncBootLayout();
   function tick(){
    BOOT_RAF=0;
-   if(document.hidden){if(bootTickTimer){clearTimeout(bootTickTimer);bootTickTimer=0;}bootLastTs=0;bootDrawTs=0;return;}
+   if(typeof document!=="undefined"&&document&&document.hidden){if(typeof bootTickTimer!=="undefined"&&bootTickTimer){if(typeof clearTimeout==="function")clearTimeout(bootTickTimer);bootTickTimer=0;}if(typeof bootLastTs!=="undefined")bootLastTs=0;if(typeof bootDrawTs!=="undefined")bootDrawTs=0;return;}
    var nowMs=Date.now();
-   if(bootDrawTs>0&&nowMs>=bootDrawTs&&(nowMs-bootDrawTs)<BOOT_MIN_FRAME_MS){
-    scheduleBootTick(BOOT_MIN_FRAME_MS-(nowMs-bootDrawTs));
+   var _bootMinMs=(typeof BOOT_MIN_FRAME_MS==="number"&&BOOT_MIN_FRAME_MS>0)?BOOT_MIN_FRAME_MS:33;
+   if(typeof bootDrawTs!=="undefined"&&bootDrawTs>0&&nowMs>=bootDrawTs&&(nowMs-bootDrawTs)<_bootMinMs){
+    if(typeof scheduleBootTick==="function")scheduleBootTick(_bootMinMs-(nowMs-bootDrawTs));
+    else BOOT_RAF=requestAnimationFrame(tick);
     return;
    }
    frame++;var t=(nowMs-t0)*0.001;
-   var stepDt=bootLastTs?Math.min(0.1,Math.max(0,(nowMs-bootLastTs)*0.001)):0.0167;
-   bootLastTs=nowMs;
+   var stepDt=(typeof bootLastTs!=="undefined"&&bootLastTs)?Math.min(0.1,Math.max(0,(nowMs-bootLastTs)*0.001)):0.0167;
+   if(typeof bootLastTs!=="undefined")bootLastTs=nowMs;
    var mU=morphing?Math.min(1,(nowMs-morphStart)/420):0,mE=easeOut3(mU);
-   bootClkAcc+=stepDt*1000;
-   if(clk&&bootClkAcc>=BOOT_CLK_STEP_MS){bootClkAcc=bootClkAcc%BOOT_CLK_STEP_MS;var d=new Date();clk.textContent=("0"+d.getHours()).slice(-2)+":"+("0"+d.getMinutes()).slice(-2)+":"+("0"+d.getSeconds()).slice(-2)+" LOCAL";}
+   var _clkStep=(typeof BOOT_CLK_STEP_MS==="number"&&BOOT_CLK_STEP_MS>0)?BOOT_CLK_STEP_MS:200;
+   if(typeof bootClkAcc!=="undefined"){
+    bootClkAcc+=stepDt*1000;
+    if(clk&&bootClkAcc>=_clkStep){bootClkAcc=bootClkAcc%_clkStep;var d=new Date();clk.textContent=("0"+d.getHours()).slice(-2)+":"+("0"+d.getMinutes()).slice(-2)+":"+("0"+d.getSeconds()).slice(-2)+" LOCAL";}
+   }
    // Sweep beam progress: initial high-velocity acquisition sweep (0.42s -> 1.48s), then steady patrol sweep
    var initSweep=t<0.42?0:(t<1.48?easeOut3((t-0.42)/1.06):1);
    var su=t<1.48?initSweep:((t-1.48)*0.085)%1;
@@ -7278,9 +7283,14 @@ var BOOT_RAF=0;
      else binPeak[sb]=Math.max(binVal[sb],binPeak[sb]-pkDec);
     }
    }
-   bootHistAcc=Math.min(BOOT_HIST_STEP_MS*4,bootHistAcc+stepDt*1000);
-   while(bootHistAcc>=BOOT_HIST_STEP_MS){
-    bootHistAcc-=BOOT_HIST_STEP_MS;
+   var _histStep=(typeof BOOT_HIST_STEP_MS==="number"&&BOOT_HIST_STEP_MS>0)?BOOT_HIST_STEP_MS:(1000/15);
+   if(typeof bootHistAcc!=="undefined"){
+    bootHistAcc=Math.min(_histStep*4,bootHistAcc+stepDt*1000);
+    while(bootHistAcc>=_histStep){
+     bootHistAcc-=_histStep;
+     HIST_R.unshift(binVal.slice());
+    }
+   }else{
     HIST_R.unshift(binVal.slice());
    }
    while(HIST_R.length>HIST_SLICES)HIST_R.pop();
@@ -7451,8 +7461,9 @@ var BOOT_RAF=0;
      x.fillStyle="#ffffff";x.font="700 9px 'JetBrains Mono',monospace";x.fillText(mTxt,mxB+12,pTop+35);
     }
    }
-   bootDrawTs=nowMs;
-   scheduleBootTick(BOOT_MIN_FRAME_MS);
+   if(typeof bootDrawTs!=="undefined")bootDrawTs=nowMs;
+   if(typeof scheduleBootTick==="function")scheduleBootTick(_bootMinMs);
+   else BOOT_RAF=requestAnimationFrame(tick);
   }
   bootTickFn=tick;
   if(!document.hidden)BOOT_RAF=requestAnimationFrame(tick);
