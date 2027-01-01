@@ -773,6 +773,11 @@ class TestRemTextResizeAndReflowBrowser(unittest.TestCase):
         ctx = self.browser.new_context(viewport={"width": width, "height": height})
         page = ctx.new_page()
         page.route("**/favicon.ico", lambda route: route.fulfill(status=204, body=""))
+        # Prevent unmocked FIELD SQLite endpoints (which return HTTP 200 empty
+        # payloads when rf.db is absent) from overwriting test-seeded INS/HISTS/META.
+        page.route("**/api/insights*", lambda route: route.abort())
+        page.route("**/api/hists*", lambda route: route.abort())
+        page.route("**/api/meta*", lambda route: route.abort())
         page.goto(f"{self.base_url}/?deck_token={self.deck_token}", wait_until="domcontentloaded", timeout=15000)
         page.wait_for_selector("#main", timeout=10000)
         page.evaluate(

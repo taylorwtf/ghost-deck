@@ -176,6 +176,11 @@ class TestLedgerWrappingLayoutBrowser(unittest.TestCase):
         page.route("**/api/vault", _handle_vault)
         page.route("**/api/verify", _handle_verify)
         page.route("**/api/actlog", _handle_actlog)
+        # Prevent unmocked FIELD SQLite endpoints (which return HTTP 200 empty
+        # payloads when rf.db is absent) from overwriting test-seeded window.INS.
+        page.route("**/api/insights*", lambda route: route.abort())
+        page.route("**/api/hists*", lambda route: route.abort())
+        page.route("**/api/meta*", lambda route: route.abort())
 
         page.goto(f"{self.base_url}/?deck_token={self.token}", wait_until="domcontentloaded", timeout=15000)
         page.wait_for_selector("#main", timeout=10000)

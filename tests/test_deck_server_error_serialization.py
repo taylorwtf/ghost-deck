@@ -223,33 +223,68 @@ class TestDeckServerErrorSerialization(unittest.TestCase):
         self.assertEqual(parsed["watch"], [])
         self.assertEqual(parsed["mins"], 1440)
 
-    def test_sqlite_get_handlers_return_500_json_when_rfdb_missing_or_empty(self):
-        """GET /api/meta, /api/contact, and /api/hists return HTTP 500 JSON instead of RemoteDisconnected."""
+    def test_sqlite_get_handlers_return_200_empty_when_rfdb_missing_or_empty_and_503_on_corrupt(self):
+        """GET /api/meta, /api/contact, and /api/hists return empty HTTP 200 on missing/empty rf.db and HTTP 503 on corrupt rf.db."""
         missing_db = os.path.join(self.tmpdir, "absent_rf.db")
         empty_db = os.path.join(self.tmpdir, "empty_rf.db")
         sqlite3.connect(empty_db).close()
+        corrupt_db = os.path.join(self.tmpdir, "corrupt_rf.db")
+        with open(corrupt_db, "wb") as fh:
+            fh.write(b"not a sqlite database")
 
         endpoints = [
-            ("/api/meta", "/api/meta"),
-            ("/api/contact?key=w:aa:bb:cc:dd:ee:ff", "/api/contact"),
-            ("/api/hists", "/api/hists"),
+            (
+                "/api/meta",
+                "/api/meta",
+                {"watch": [], "occ": {}, "presence_1h": 0, "hist_rows": 0},
+                "metadata database temporarily unavailable",
+            ),
+            (
+                "/api/contact?key=w:aa:bb:cc:dd:ee:ff",
+                "/api/contact",
+                {
+                    "key": "w:aa:bb:cc:dd:ee:ff",
+                    "hist": [],
+                    "facts": None,
+                    "note": "",
+                    "watch": False,
+                    "active_days_7d": 0,
+                },
+                "contact database temporarily unavailable",
+            ),
+            (
+                "/api/hists",
+                "/api/hists",
+                {},
+                "history database temporarily unavailable",
+            ),
         ]
         orig_rfdb = deck_server.RFDB
         try:
             for label, db_path in (("missing", missing_db), ("empty", empty_db)):
                 deck_server.RFDB = db_path
-                for req_path, log_path in endpoints:
+                deck_server.invalidate_graph_snapshot_cache()
+                for req_path, _, expected_empty, _ in endpoints:
                     with self.subTest(rfdb=label, path=req_path):
-                        with self.assertLogs("deck_server", level="ERROR") as cm:
-                            status, body, headers = self._get(req_path)
+                        status, body, headers = self._get(req_path)
+                        self.assertEqual(status, 200)
+                        self._assert_security_and_json_headers(headers, cache_control="no-cache")
+                        self.assertEqual(json.loads(body), expected_empty)
 
-                        self.assertEqual(status, 500)
-                        self._assert_security_and_json_headers(headers)
-                        self.assertEqual(json.loads(body), {"error": "internal server error"})
-                        self.assertNotIn(self.tmpdir, body)
-                        self.assertTrue(any(log_path in msg for msg in cm.output))
+            deck_server.RFDB = corrupt_db
+            deck_server.invalidate_graph_snapshot_cache()
+            for req_path, log_path, _, err_msg in endpoints:
+                with self.subTest(rfdb="corrupt", path=req_path):
+                    with self.assertLogs("deck_server", level="WARNING") as cm:
+                        status, body, headers = self._get(req_path)
+                    self.assertEqual(status, 503)
+                    self._assert_security_and_json_headers(headers)
+                    self.assertEqual(json.loads(body), {"error": err_msg})
+                    self.assertNotIn(self.tmpdir, body)
+                    self.assertTrue(any(log_path in msg for msg in cm.output))
         finally:
             deck_server.RFDB = orig_rfdb
+            deck_server.invalidate_graph_snapshot_cache()
 
     def test_sqlite_get_handlers_preserve_healthy_200_responses(self):
         """Healthy HTTP 200 responses for /api/meta, /api/contact, and /api/hists remain intact."""

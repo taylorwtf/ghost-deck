@@ -486,12 +486,12 @@ class TestContactAndMetaIndexedQueries(unittest.TestCase):
         finally:
             conn.close()
 
-        # Replacing an already-cached DB path with an empty SQLite file still returns HTTP 500.
+        # Replacing an already-cached DB path with an empty SQLite file returns empty HTTP 200 (not stale hist_rows).
         os.remove(other_db)
         sqlite3.connect(other_db).close()
-        status, err_body = self._get("/api/meta")
-        self.assertEqual(status, 500)
-        self.assertEqual(err_body, {"error": "internal server error"})
+        status, empty_body = self._get("/api/meta")
+        self.assertEqual(status, 200)
+        self.assertEqual(empty_body, {"watch": [], "occ": {}, "presence_1h": 0, "hist_rows": 0})
 
     def test_meta_api_occ_filters_invalid_mhz_and_deduplicates_multinode_bssids(self):
         now = time.time()
