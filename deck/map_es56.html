@@ -156,10 +156,12 @@ if (typeof Blob !== "undefined" && !Blob.prototype.text) {
     authPromptOpen = true;
     var ov = document.createElement("div");
     ov.id = "deckAuthOverlay";
-    ov.setAttribute("role", "dialog");
-    ov.setAttribute("aria-modal", "true");
-    ov.setAttribute("aria-labelledby", "deckAuthTitle");
-    ov.setAttribute("tabindex", "-1");
+    if (typeof ov.setAttribute === "function") {
+      ov.setAttribute("role", "dialog");
+      ov.setAttribute("aria-modal", "true");
+      ov.setAttribute("aria-labelledby", "deckAuthTitle");
+      ov.setAttribute("tabindex", "-1");
+    }
     ov.style.cssText = "position:fixed;top:0;right:0;bottom:0;left:0;z-index:99999;background:rgba(5,7,11,0.92);display:flex;align-items:flex-start;justify-content:center;overflow-y:auto;box-sizing:border-box;padding:16px;touch-action:pan-y;font-family:monospace;color:#e8ecf4";
     ov.innerHTML =
       '<div class="deck-auth-card" style="width:420px;max-width:100%;flex-shrink:0;margin:auto 0;min-width:0;box-sizing:border-box;background:#080c17;padding:24px;word-wrap:break-word;overflow-wrap:break-word">' +
