@@ -2082,6 +2082,147 @@ class TestRfWatchdogMultiNode(unittest.TestCase):
         self.assertEqual(deduped_fwd, expected)
         self.assertEqual(deduped_rev, expected)
 
+    def test_dedupe_wifi_rows_folds_case_variants_picking_freshest_last(self):
+        rows = [
+            ("AA:BB:CC:DD:EE:01", "LegacyNet", 2412, -75, "WPA2", 100.0),
+            ("aa:bb:cc:dd:ee:01", "FreshNet", 5180, -52, "WPA3", 250.0),
+            ("  BB:CC:DD:EE:FF:02 ", "OnlyUpper", 2437, -60, "OPEN", 150.0),
+        ]
+        deduped_fwd = rf_watchdog._dedupe_wifi_rows(rows)
+        deduped_rev = rf_watchdog._dedupe_wifi_rows(list(reversed(rows)))
+        expected = [
+            ("aa:bb:cc:dd:ee:01", "FreshNet", 5180, -52, "WPA3", 250.0),
+            ("bb:cc:dd:ee:ff:02", "OnlyUpper", 2437, -60, "OPEN", 150.0),
+        ]
+        self.assertEqual(deduped_fwd, expected)
+        self.assertEqual(deduped_rev, expected)
+
+    def test_normalize_base_folds_mixed_case_wifi_keys_and_compacts_disk(self):
+        legacy = {
+            "bssids": {
+                "AA:BB:CC:DD:EE:01": {"ssid": "OldName", "first": 100.0},
+                "aa:bb:cc:dd:ee:01": {"ssid": "NewName", "first": 200.0},
+                "BB:CC:DD:EE:FF:02": {"ssid": "UpperOnly", "first": 150.0},
+            },
+            "ssid_bss": {
+                "HomeNet": {
+                    "AA:BB:CC:DD:EE:01": 2412,
+                    "aa:bb:cc:dd:ee:01": 2437,
+                },
+                "LegacyListNet": [
+                    ["CC:DD:EE:FF:00:01", 2412],
+                    ["cc:dd:ee:ff:00:01", 2462],
+                ],
+            },
+            "watch_state": {
+                "w:AA:BB:CC:DD:EE:01": {"last": 500.0},
+                "w:aa:bb:cc:dd:ee:01": {"last": 900.0},
+                "w:BB:CC:DD:EE:FF:02": {"last": 400.0},
+                "L:101:1950": {"last": 700.0},
+                "c:101": {"last": 800.0},
+            },
+            "cipher_evt": {
+                "AA:BB:CC:DD:EE:01|OPEN": 20000,
+                "aa:bb:cc:dd:ee:01|OPEN": 20001,
+                "BB:CC:DD:EE:FF:02|WPA-PSK": 19999,
+            },
+        }
+        with open(self.base_path, "w", encoding="utf-8") as f:
+            json.dump(legacy, f)
+
+        base, dirty = rf_watchdog.load_base(self.base_path)
+        self.assertTrue(dirty)
+        self.assertEqual(
+            base["bssids"],
+            {
+                "aa:bb:cc:dd:ee:01": {"ssid": "NewName", "first": 100.0},
+                "bb:cc:dd:ee:ff:02": {"ssid": "UpperOnly", "first": 150.0},
+            },
+        )
+        self.assertEqual(base["ssid_bss"]["HomeNet"], {"aa:bb:cc:dd:ee:01": 2437})
+        self.assertEqual(base["ssid_bss"]["LegacyListNet"], {"cc:dd:ee:ff:00:01": 2462})
+        self.assertEqual(
+            base["watch_state"],
+            {
+                "w:aa:bb:cc:dd:ee:01": {"last": 900.0},
+                "w:bb:cc:dd:ee:ff:02": {"last": 400.0},
+                "L:101:1950": {"last": 700.0},
+                "c:101": {"last": 800.0},
+            },
+        )
+        self.assertEqual(
+            base["cipher_evt"],
+            {
+                "aa:bb:cc:dd:ee:01|OPEN": 20001,
+                "bb:cc:dd:ee:ff:02|WPA-PSK": 19999,
+            },
+        )
+
+        # Persist compacted baseline and verify subsequent load is clean.
+        base, _, wrote = rf_watchdog.run_cycle(base, [], dirty=dirty)
+        self.assertTrue(wrote)
+        reloaded, dirty_after = rf_watchdog.load_base(self.base_path)
+        self.assertFalse(dirty_after)
+        self.assertEqual(reloaded["bssids"], base["bssids"])
+        self.assertEqual(reloaded["ssid_bss"], base["ssid_bss"])
+        self.assertEqual(reloaded["cipher_evt"], base["cipher_evt"])
+
+    def test_unmigrated_mixed_case_rfdb_emits_no_false_alerts_and_fires_watchlist_seen(self):
+        t0 = 1_750_000_000.0
+        today_day = int(t0 // 86400)
+        upper_bssid = "AA:BB:CC:DD:EE:01"
+        lower_bssid = "aa:bb:cc:dd:ee:01"
+
+        # Unmigrated rf.db: both uppercase (older) and lowercase (fresher) rows for the same AP,
+        # plus a legacy uppercase watch row.
+        self._insert_wifi([
+            (upper_bssid, "HomeOpen", 1, 2412, -72, "OPEN", "V", t0 - 7200, t0 - 120, "tb-x704v"),
+            (lower_bssid, "HomeOpen", 6, 2437, -50, "OPEN", "V", t0 - 300, t0 - 10, "tb-x704v"),
+        ])
+        conn = sqlite3.connect(self.db_path)
+        conn.execute("INSERT INTO watch VALUES (?, ?)", ("w:" + upper_bssid, t0 - 7200))
+        conn.commit()
+        conn.close()
+
+        # Legacy uppercase watchdog.json baseline with >30m offline gap on watch_state and today's cipher_evt.
+        legacy_base = {
+            "bssids": {upper_bssid: {"ssid": "HomeOpen", "first": t0 - 7200}},
+            "ssid_bss": {"HomeOpen": {upper_bssid: 2412}},
+            "watch_state": {"w:" + upper_bssid: {"last": t0 - 2500}},
+            "cipher_evt": {upper_bssid + "|OPEN": today_day},
+        }
+        with open(self.base_path, "w", encoding="utf-8") as f:
+            json.dump(legacy_base, f)
+
+        base, dirty = rf_watchdog.load_base(self.base_path)
+        self.assertTrue(dirty)
+
+        with mock.patch("rf_watchdog.time.time", return_value=t0):
+            base, alerts, wrote = rf_watchdog.run_cycle(base, [], dirty=dirty)
+
+        self.assertTrue(wrote)
+        # Zero false EVIL_TWIN, NEW_BSSID, or duplicate CIPHER_OPEN events.
+        self.assertEqual([a for a in alerts if a.get("rule") == "EVIL_TWIN"], [])
+        self.assertEqual([a for a in alerts if a.get("rule") == "NEW_BSSID"], [])
+        self.assertEqual(self._fetch_events("EVIL_TWIN"), [])
+        self.assertEqual(self._fetch_events("NEW_BSSID"), [])
+        self.assertEqual(self._fetch_events("CIPHER_OPEN"), [])
+
+        # Emits HIGH WATCHLIST_SEEN using normalized lowercase key.
+        wl_alerts = [a for a in alerts if a.get("rule") == "WATCHLIST_SEEN"]
+        self.assertEqual(len(wl_alerts), 1)
+        self.assertEqual(wl_alerts[0]["sev"], "HIGH")
+        self.assertEqual(wl_alerts[0]["key"], "WATCH:w:" + lower_bssid)
+        wl_events = self._fetch_events("WATCHLIST_SEEN")
+        self.assertEqual(len(wl_events), 1)
+        self.assertEqual(wl_events[0][3], "w:" + lower_bssid)
+
+        # Freshest attributes (2437 MHz) won and watchdog_state.json reports exact baseline_bssids=1.
+        self.assertEqual(base["ssid_bss"]["HomeOpen"], {lower_bssid: 2437})
+        with open(self.out_path, "r", encoding="utf-8") as f:
+            out_state = json.load(f)
+        self.assertEqual(out_state["baseline_bssids"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

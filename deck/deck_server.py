@@ -3809,6 +3809,18 @@ def _hists_query_spec(mins, t0, node_id=None, *, legacy=False):
     return sql, (t0, HISTS_KEY_LIMIT, t0, bucket_s, max_buckets - 1, t0, bucket_s, t0)
 
 
+def _wifi_rssi_hist_key_candidates(key):
+    """Return explicit indexed lookup candidate keys for rssi_hist without COLLATE NOCASE."""
+    if isinstance(key, str) and key.startswith("w:"):
+        b = key[2:].strip()
+        lo = "w:" + b.lower()
+        hi = "w:" + b.upper()
+        if hi != lo:
+            return (lo, hi)
+        return (lo,)
+    return (key,)
+
+
 def query_hists(conn, mins=40, now=None, node_id=None):
     """Fetch up to 60 active keys' ordered [ts, v] history in a single SQLite query."""
     mins = max(HISTS_FULL_RES_MINS, min(1440, int(mins)))
@@ -3829,12 +3841,45 @@ def query_hists(conn, mins=40, now=None, node_id=None):
         else:
             raise
     out = {}
-    for k, ts, v in cur:
+    raw_for_key = {}
+    merged_keys = set()
+    for raw_k, ts, v in cur:
+        k = (
+            "w:" + raw_k[2:].strip().lower()
+            if isinstance(raw_k, str) and raw_k.startswith("w:")
+            else raw_k
+        )
+        prev_raw = raw_for_key.get(k)
+        if prev_raw is None:
+            raw_for_key[k] = raw_k
+        elif prev_raw != raw_k:
+            merged_keys.add(k)
         pts = out.get(k)
         if pts is None:
             out[k] = [[round(ts), v]]
         else:
             pts.append([round(ts), v])
+    if merged_keys:
+        bucketed = mins > HISTS_FULL_RES_MINS
+        for k in merged_keys:
+            pts = out[k]
+            pts.sort(key=lambda p: p[0])
+            if bucketed:
+                deduped = []
+                i = 0
+                n_pts = len(pts)
+                while i < n_pts:
+                    ts_i = pts[i][0]
+                    j = i + 1
+                    total_v = pts[i][1]
+                    cnt_v = 1
+                    while j < n_pts and pts[j][0] == ts_i:
+                        total_v += pts[j][1]
+                        cnt_v += 1
+                        j += 1
+                    deduped.append([ts_i, round(total_v / cnt_v, 1) if cnt_v > 1 else pts[i][1]])
+                    i = j
+                out[k] = deduped
     return out
 
 
@@ -3858,18 +3903,19 @@ def _local_day_windows_7d(now=None):
 
 def _count_active_days_7d(conn, key, now=None):
     """Count distinct local calendar days with rssi_hist rows over the last 7 days via indexed EXISTS probes."""
+    cands = _wifi_rssi_hist_key_candidates(key)
     active = 0
     for lo, hi, strict_lo in _local_day_windows_7d(now=now):
-        if strict_lo:
-            hit = conn.execute(
-                "SELECT EXISTS (SELECT 1 FROM rssi_hist WHERE key=? AND ts>? AND ts<?)",
-                (key, lo, hi),
-            ).fetchone()[0]
-        else:
-            hit = conn.execute(
-                "SELECT EXISTS (SELECT 1 FROM rssi_hist WHERE key=? AND ts>=? AND ts<?)",
-                (key, lo, hi),
-            ).fetchone()[0]
+        sql = (
+            "SELECT EXISTS (SELECT 1 FROM rssi_hist WHERE key=? AND ts>? AND ts<?)"
+            if strict_lo
+            else "SELECT EXISTS (SELECT 1 FROM rssi_hist WHERE key=? AND ts>=? AND ts<?)"
+        )
+        hit = 0
+        for ck in cands:
+            hit = conn.execute(sql, (ck, lo, hi)).fetchone()[0]
+            if hit:
+                break
         if hit:
             active += 1
     return active
@@ -3879,7 +3925,8 @@ def _query_presence_1h(conn, since_ts):
     """Count distinct keys seen since since_ts using rssi_hist_keys, with legacy fallback to rssi_hist."""
     try:
         pres = conn.execute(
-            "SELECT COUNT(DISTINCT key) FROM rssi_hist_keys WHERE last_ts > ?",
+            "SELECT COUNT(DISTINCT CASE WHEN SUBSTR(key, 1, 2) = 'w:' THEN LOWER(key) ELSE key END) "
+            "FROM rssi_hist_keys WHERE last_ts > ?",
             (since_ts,),
         ).fetchone()[0]
         if pres > 0:
@@ -3891,7 +3938,8 @@ def _query_presence_1h(conn, since_ts):
         if not ("no such table" in msg and "rssi_hist_keys" in msg):
             raise
     return conn.execute(
-        "SELECT COUNT(DISTINCT key) FROM rssi_hist WHERE ts > ?",
+        "SELECT COUNT(DISTINCT CASE WHEN SUBSTR(key, 1, 2) = 'w:' THEN LOWER(key) ELSE key END) "
+        "FROM rssi_hist WHERE ts > ?",
         (since_ts,),
     ).fetchone()[0]
 
@@ -5417,6 +5465,8 @@ def insights_bundle():
                 or not isinstance(peak_pack, str)
             ):
                 continue
+            if isinstance(key, str) and key.startswith("w:"):
+                key = "w:" + key[2:].strip().lower()
             try:
                 h_i = int(h)
                 min_ts_f = float(min_ts)
@@ -5497,8 +5547,17 @@ def insights_bundle():
                     st[12] += row_sxy
         names = {}
         try:
-            for b, nm, m in c.execute("SELECT bssid,ssid,mhz FROM wifi"):
-                names["w:" + b] = nm or "<hidden>"
+            for b, nm, m in c.execute(
+                "SELECT bssid, ssid, mhz FROM wifi ORDER BY COALESCE(last, 0) DESC, bssid DESC"
+            ):
+                if not b:
+                    continue
+                b_norm = str(b).strip().lower()
+                if not b_norm:
+                    continue
+                wkey = "w:" + b_norm
+                if wkey not in names or (nm and names[wkey] == "<hidden>"):
+                    names[wkey] = nm or "<hidden>"
         except Exception:
             pass
         notes = {}
@@ -5580,10 +5639,17 @@ def insights_bundle():
                             _FIRST_SEEN_DB_ID = db_id
                         cached_mn = _FIRST_SEEN_CACHE.get(key)
                 if cached_mn is None:
-                    has_older = c.execute(
-                        "SELECT 1 FROM rssi_hist WHERE key=? AND ts<? LIMIT 1",
-                        (key, t24),
-                    ).fetchone()
+                    cands = _wifi_rssi_hist_key_candidates(key)
+                    if len(cands) == 1:
+                        has_older = c.execute(
+                            "SELECT 1 FROM rssi_hist WHERE key=? AND ts<? LIMIT 1",
+                            (cands[0], t24),
+                        ).fetchone()
+                    else:
+                        has_older = c.execute(
+                            "SELECT 1 FROM rssi_hist WHERE key IN (?, ?) AND ts<? LIMIT 1",
+                            (cands[0], cands[1], t24),
+                        ).fetchone()
                     cached_mn = (t24 - 1.0) if has_older is not None else first24
                     if db_id is not None:
                         with _FIRST_SEEN_LOCK:
@@ -7697,19 +7763,34 @@ class H(BaseHTTPRequestHandler):
                                     ORDER BY COALESCE(last, 0) DESC, bssid DESC
                                 ) AS rn
                             FROM wifi
-                            WHERE LOWER(bssid) = ?
+                            WHERE LOWER(TRIM(bssid)) = ?
                         )
                         WHERE rn = 1
                         """,
                         (key[2:].lower(),),
                     ).fetchone()
                     if r:
-                        out["facts"] = dict(zip(("bssid", "ssid", "chan", "mhz", "rssi", "cipher", "vendor", "first", "last"), r))
+                        facts = dict(zip(("bssid", "ssid", "chan", "mhz", "rssi", "cipher", "vendor", "first", "last"), r))
+                        if isinstance(facts.get("bssid"), str):
+                            facts["bssid"] = facts["bssid"].strip().lower()
+                        out["facts"] = facts
                 elif lte_pci is not None:
                     out["facts"] = _lookup_lte_contact_facts(c, lte_pci, earfcn=lte_earfcn)
-                for ts, v in c.execute("SELECT ts,v FROM rssi_hist WHERE key=? ORDER BY ts DESC LIMIT 720", (key,)):
-                    out["hist"].append([round(ts), v])
-                out["hist"].reverse()
+                hist_cands = _wifi_rssi_hist_key_candidates(key)
+                if len(hist_cands) == 1:
+                    for ts, v in c.execute("SELECT ts,v FROM rssi_hist WHERE key=? ORDER BY ts DESC LIMIT 720", (hist_cands[0],)):
+                        out["hist"].append([round(ts), v])
+                    out["hist"].reverse()
+                else:
+                    r0 = c.execute("SELECT ts,v FROM rssi_hist WHERE key=? ORDER BY ts DESC LIMIT 720", (hist_cands[0],)).fetchall()
+                    r1 = c.execute("SELECT ts,v FROM rssi_hist WHERE key=? ORDER BY ts DESC LIMIT 720", (hist_cands[1],)).fetchall()
+                    if r0 and r1:
+                        merged_hist = sorted(r0 + r1, key=lambda row: row[0], reverse=True)[:720]
+                        merged_hist.reverse()
+                    else:
+                        merged_hist = r0 or r1
+                        merged_hist.reverse()
+                    out["hist"] = [[round(ts), v] for ts, v in merged_hist]
                 if lte_pci is not None:
                     n = c.execute(
                         "SELECT txt FROM notes "
@@ -7785,8 +7866,11 @@ class H(BaseHTTPRequestHandler):
                 for b, nn in c.execute(
                     "SELECT CASE WHEN CAST(mhz AS INTEGER) > 4900 THEN '5G' "
                     "WHEN CAST(mhz AS INTEGER) > 2485 THEN 'SUB5' ELSE '2.4G' END, "
-                    "COUNT(DISTINCT LOWER(bssid)) FROM wifi "
-                    "WHERE mhz IS NOT NULL AND CAST(mhz AS INTEGER) > 0 GROUP BY 1"
+                    "COUNT(*) FROM ("
+                    "SELECT mhz, ROW_NUMBER() OVER ("
+                    "PARTITION BY LOWER(TRIM(bssid)) ORDER BY COALESCE(last, 0) DESC, bssid DESC"
+                    ") AS rn FROM wifi WHERE mhz IS NOT NULL AND CAST(mhz AS INTEGER) > 0"
+                    ") WHERE rn = 1 GROUP BY 1"
                 ):
                     occ[b] = nn
                 pres = _query_presence_1h(c, time.time() - 3600)
