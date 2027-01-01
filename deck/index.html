@@ -5583,12 +5583,16 @@ function isUiInterruptBlocked(){
 }
 function recordEyeCooldown(skey,nowMs){
  var k=(typeof normFieldKey==="function")?normFieldKey(skey):((typeof skey==="string")?skey.trim():"");
+ var lk=(typeof legacyLteKey==="function")?legacyLteKey(k):"";
+ if(lk)k=lk;
  if(!k)return;
  var t=(typeof nowMs==="number"&&isFinite(nowMs))?nowMs:Date.now();
  EYE_COOLDOWN[k]=t+EYE_COOLDOWN_MS;
 }
 function isEyeCoolingDown(skey,nowMs){
  var k=(typeof normFieldKey==="function")?normFieldKey(skey):((typeof skey==="string")?skey.trim():"");
+ var lk=(typeof legacyLteKey==="function")?legacyLteKey(k):"";
+ if(lk)k=lk;
  if(!k)return false;
  var exp=EYE_COOLDOWN[k];
  if(typeof exp!=="number"||!isFinite(exp))return false;
@@ -6478,7 +6482,8 @@ function buildField(){F_KB_TGT=null;if(!F||FW<1||FH<1)return;
  var labelCands=[],seenLab={};
  for(i=0;i<visMeta.length;i++){
   var wke=visMeta[i][0];
-  if((watchSet[wke.ck||normFieldKey(wke.k)]||watchSet[wke.k])&&!seenLab[wke.k]){seenLab[wke.k]=1;labelCands.push([wke,visMeta[i][1],true]);}}
+  var wkeComp=(wke.k&&wke.k.indexOf("L:")===0)?("c:"+wke.k.slice(2)):"";
+  if((watchSet[wke.ck||normFieldKey(wke.k)]||watchSet[wke.k]||(wkeComp&&watchSet[wkeComp]))&&!seenLab[wke.k]){seenLab[wke.k]=1;labelCands.push([wke,visMeta[i][1],true]);}}
  for(q2=0;q2<12&&q2<idx.length;q2++){
   var tm2=visMeta[idx[q2][1]],tke=tm2[0];
   if(LABMAX[tke.k]&&!seenLab[tke.k]){seenLab[tke.k]=1;labelCands.push([tke,tm2[1],false]);}}
@@ -6549,7 +6554,8 @@ function fieldIsWatched(ke){
  if(!ke)return false;
  var ws=fieldWatchSet();
  var ck=ke.ck||normFieldKey(ke.k);
- return !!((ck&&ws[ck])||(ke.k&&(ws[ke.k]||ws[normFieldKey(ke.k)])));
+ var keComp=(ke.k&&ke.k.indexOf("L:")===0)?("c:"+ke.k.slice(2)):"";
+ return !!((ck&&ws[ck])||(ke.k&&(ws[ke.k]||ws[normFieldKey(ke.k)]))||(keComp&&ws[keComp]));
 }
 function fieldVisibleEmitters(){
  if(!F||!Array.isArray(F.keys)||!(F.mins>0))return [];

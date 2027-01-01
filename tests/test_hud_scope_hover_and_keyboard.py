@@ -2927,7 +2927,7 @@ class TestHudScopeHoverAndKeyboardBrowser(unittest.TestCase):
                 """() => ({
                     hover: window.HUD_HOVER,
                     hasWifi: window.hudHasContact("w:aa:bb:cc:d3:00:01"),
-                    hasLte: window.hudHasContact("c:301"),
+                    hasLte: window.hudHasContact("c:301:5230"),
                     opFocus: document.getElementById("opFocus").textContent,
                     opState: document.getElementById("opState").textContent
                 })"""
@@ -2943,7 +2943,7 @@ class TestHudScopeHoverAndKeyboardBrowser(unittest.TestCase):
                 """() => {
                     var nowSec = Date.now() / 1000;
                     window.lastMsg = Date.now();
-                    window.HUD_PINNED_LOCK = "c:301";
+                    window.HUD_PINNED_LOCK = "c:301:5230";
                     window.M = {
                         ts: nowSec,
                         state: {
@@ -2967,7 +2967,7 @@ class TestHudScopeHoverAndKeyboardBrowser(unittest.TestCase):
                         hover: window.HUD_HOVER,
                         pinned: window.HUD_PINNED_LOCK,
                         hasWifi: window.hudHasContact("w:aa:bb:cc:d3:00:01"),
-                        hasLte: window.hudHasContact("c:301"),
+                        hasLte: window.hudHasContact("c:301") || window.hudHasContact("c:301:5230"),
                         hasAnchor: window.hudHasContact("w:aa:bb:cc:d3:00:02"),
                         peakKeys: window.HUD_PEAKS.map(function(p) { return p.c.skey; }),
                         hi: hi
