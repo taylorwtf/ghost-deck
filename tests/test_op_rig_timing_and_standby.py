@@ -52,7 +52,7 @@ class TestOpRigStatic(unittest.TestCase):
         self.assertIn("animT:0", self.op_iife)
         self.assertIn("domAcc:0", self.op_iife)
         self.assertIn('imgSrc:""', self.op_iife)
-        self.assertIn("Math.min(0.25,Math.max(0,", self.draw_body)
+        self.assertIn("Math.min(0.1,Math.max(0,", self.draw_body)
         self.assertIn("0.9*dt", self.draw_body)
         self.assertIn("OP_STATE.domAcc>=0.25", self.draw_body)
         self.assertIn("var shouldLoop=(!isSleep&&(opActive||OP_STATE.alertPulse>0))", self.draw_body)
@@ -373,12 +373,14 @@ class TestOpRigBrowser(unittest.TestCase):
 
             self.assertEqual(errors, [], f"Unexpected browser errors: {errors}")
             self.assertGreater(res["live"]["eqDiff"], 0)
-            self.assertEqual(res["live"]["scanCount"], 20)
+            self.assertGreaterEqual(res["live"]["scanCount"], 4)
+            self.assertLessEqual(res["live"]["scanCount"], 6)
             self.assertGreater(res["live"]["scanLast"], res["live"]["scanFirst"])
             self.assertEqual(res["live"]["opState"], "TRACKING 2")
 
             self.assertGreater(res["replay"]["eqDiff"], 0)
-            self.assertEqual(res["replay"]["scanCount"], 20)
+            self.assertGreaterEqual(res["replay"]["scanCount"], 4)
+            self.assertLessEqual(res["replay"]["scanCount"], 6)
             self.assertNotEqual(res["replay"]["scanLast"], res["replay"]["scanFirst"])
             self.assertEqual(res["replay"]["opState"], "TRACKING 1")
         finally:
