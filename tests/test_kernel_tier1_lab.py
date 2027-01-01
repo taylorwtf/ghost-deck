@@ -1199,6 +1199,309 @@ class TestAuditProbeAndIsolation(unittest.TestCase):
         self.assertEqual(len(closed_fds), 1)
         self.assertFalse(Path(created_tmp[0]).exists())
 
+    def test_has_symlink_component_detects_nested_ancestors_and_darwin_root_symlinks(self) -> None:
+        real_dir = self.tmpdir / "real_dir"
+        real_dir.mkdir()
+        real_file = real_dir / "target.txt"
+        real_file.write_text("ok\n", encoding="utf-8")
+
+        self.assertFalse(kernel_tier1.has_symlink_component(real_file))
+
+        direct_sym = self.tmpdir / "direct_sym"
+        os.symlink(real_file, direct_sym)
+        self.assertTrue(kernel_tier1.has_symlink_component(direct_sym))
+
+        sym_parent = self.tmpdir / "sym_parent"
+        os.symlink(real_dir, sym_parent)
+        self.assertTrue(kernel_tier1.has_symlink_component(sym_parent / "target.txt"))
+        self.assertTrue(kernel_tier1.has_symlink_component(sym_parent / "nested" / "missing.json"))
+
+        # Simulate macOS where /var is a top-level OS symlink to /private/var
+        var_root = Path("/var")
+        user_sym = Path("/var/folders/xx/user_sym")
+
+        def fake_is_symlink(self_path: Path) -> bool:
+            return self_path in (var_root, user_sym)
+
+        with (
+            mock.patch.object(kernel_tier1.sys, "platform", "darwin"),
+            mock.patch.object(Path, "is_symlink", fake_is_symlink),
+        ):
+            self.assertFalse(
+                kernel_tier1.has_symlink_component(Path("/var/folders/xx/tmp123/config.gz"))
+            )
+            self.assertTrue(kernel_tier1.has_symlink_component(var_root))
+            self.assertTrue(
+                kernel_tier1.has_symlink_component(Path("/var/folders/xx/user_sym/config.gz"))
+            )
+
+    def test_symlink_inputs_and_ancestors_fail_closed_with_exit_code_1(self) -> None:
+        cfg_gz, modules, version, pstore = self._create_passing_proc_tree()
+        real_out_dir = self.tmpdir / "real_out"
+        real_out_dir.mkdir()
+        real_report = real_out_dir / "report.json"
+        real_report.write_text("{}\n", encoding="utf-8")
+        real_history = real_out_dir / "history.jsonl"
+        real_history.write_text("", encoding="utf-8")
+
+        sym_cfg = self.tmpdir / "sym_config.gz"
+        os.symlink(cfg_gz, sym_cfg)
+        sym_modules = self.tmpdir / "sym_modules"
+        os.symlink(modules, sym_modules)
+        sym_version = self.tmpdir / "sym_version"
+        os.symlink(version, sym_version)
+        sym_pstore = self.tmpdir / "sym_pstore"
+        os.symlink(pstore, sym_pstore)
+        sym_report = self.tmpdir / "sym_report.json"
+        os.symlink(real_report, sym_report)
+        sym_history = self.tmpdir / "sym_history.jsonl"
+        os.symlink(real_history, sym_history)
+
+        sym_parent = self.tmpdir / "sym_parent_dir"
+        os.symlink(self.tmpdir, sym_parent)
+        ancestor_cfg = sym_parent / "config.gz"
+        ancestor_report = sym_parent / "nested_report.json"
+        ancestor_history = sym_parent / "nested_history.jsonl"
+
+        self.assertEqual(
+            audit_probe._atomic_write_json(ancestor_report, {"ok": True}),
+            f"UNSAFE_SYMLINK:{ancestor_report}",
+        )
+
+        cases = [
+            ("config_gz", "--config-gz", sym_cfg, {"config_gz_path": sym_cfg}),
+            ("modules", "--modules", sym_modules, {"modules_path": sym_modules}),
+            ("version", "--version", sym_version, {"version_path": sym_version}),
+            ("pstore_dir", "--pstore-dir", sym_pstore, {"pstore_dir": sym_pstore}),
+            ("report_path", "--report-path", sym_report, {"report_path": sym_report}),
+            ("history_path", "--history-path", sym_history, {"history_path": sym_history}),
+            ("config_gz_ancestor", "--config-gz", ancestor_cfg, {"config_gz_path": ancestor_cfg}),
+            ("report_ancestor", "--report-path", ancestor_report, {"report_path": ancestor_report}),
+            ("history_ancestor", "--history-path", ancestor_history, {"history_path": ancestor_history}),
+        ]
+        for label, cli_flag, bad_path, override in cases:
+            with self.subTest(case=label):
+                kwargs: dict[str, object] = {
+                    "env": self.env_on,
+                    "config_gz_path": cfg_gz,
+                    "modules_path": modules,
+                    "version_path": version,
+                    "pstore_dir": pstore,
+                }
+                kwargs.update(override)
+                report = audit_probe.run_audit(**kwargs)  # type: ignore[arg-type]
+                expected_failure = f"UNSAFE_SYMLINK:{bad_path}"
+                self.assertEqual(report["status"], "FAIL", report)
+                self.assertEqual(report["reason"], expected_failure, report)
+                self.assertEqual(report["failures"], [expected_failure], report)
+                self.assertEqual(report["unsafe_path"], str(bad_path), report)
+
+                cli_args = [
+                    "--config-gz",
+                    str(cfg_gz),
+                    "--modules",
+                    str(modules),
+                    "--version",
+                    str(version),
+                    "--pstore-dir",
+                    str(pstore),
+                    "--compact",
+                ]
+                if cli_flag in cli_args:
+                    idx = cli_args.index(cli_flag)
+                    cli_args[idx + 1] = str(bad_path)
+                else:
+                    cli_args.extend([cli_flag, str(bad_path)])
+
+                buf = io.StringIO()
+                with mock.patch.dict(os.environ, self.env_on, clear=False):
+                    with contextlib.redirect_stdout(buf):
+                        rc = audit_probe.main(cli_args)
+                self.assertEqual(rc, 1, buf.getvalue())
+                cli_payload = json.loads(buf.getvalue())
+                self.assertEqual(cli_payload["status"], "FAIL", cli_payload)
+                self.assertEqual(cli_payload["reason"], expected_failure, cli_payload)
+
+    def test_build_manifest_symlink_ancestor_fails_closed(self) -> None:
+        cfg_gz, modules, version, pstore = self._create_passing_proc_tree()
+        manifest_dir = self.tmpdir / "manifest_real_dir"
+        manifest_dir.mkdir()
+        real_manifest = manifest_dir / "build_manifest.json"
+        real_manifest.write_text(
+            json.dumps({"kernel_release": kernel_tier1.EXPECTED_KERNEL_RELEASE}),
+            encoding="utf-8",
+        )
+        sym_dir = self.tmpdir / "manifest_sym_dir"
+        os.symlink(manifest_dir, sym_dir)
+        manifest_via_sym_parent = sym_dir / "build_manifest.json"
+
+        report = audit_probe.run_audit(
+            env=self.env_on,
+            config_gz_path=cfg_gz,
+            modules_path=modules,
+            version_path=version,
+            pstore_dir=pstore,
+            build_manifest_path=manifest_via_sym_parent,
+        )
+        self.assertEqual(report["status"], "FAIL", report)
+        self.assertEqual(report["reason"], "BUILD_MANIFEST_INVALID", report)
+        self.assertEqual(
+            report["build_manifest"]["error"],
+            f"UNSAFE_SYMLINK:{manifest_via_sym_parent}",
+        )
+
+        buf = io.StringIO()
+        with mock.patch.dict(os.environ, self.env_on, clear=False):
+            with contextlib.redirect_stdout(buf):
+                rc = audit_probe.main(
+                    [
+                        "--config-gz",
+                        str(cfg_gz),
+                        "--modules",
+                        str(modules),
+                        "--version",
+                        str(version),
+                        "--pstore-dir",
+                        str(pstore),
+                        "--build-manifest",
+                        str(manifest_via_sym_parent),
+                        "--compact",
+                    ]
+                )
+        self.assertEqual(rc, 1, buf.getvalue())
+        self.assertEqual(json.loads(buf.getvalue())["reason"], "BUILD_MANIFEST_INVALID")
+
+    def test_pstore_absent_regular_file_symlink_non_regular_and_unreadable(self) -> None:
+        cfg_gz, modules, version, pstore = self._create_passing_proc_tree()
+
+        # 1. Absent pstore directory remains clean (present=False, clean=True)
+        missing_pstore = self.tmpdir / "missing_pstore"
+        missing_res = audit_probe.inspect_pstore(missing_pstore)
+        self.assertFalse(missing_res["present"])
+        self.assertTrue(missing_res["clean"])
+        self.assertIsNone(missing_res["error"])
+        pass_report = audit_probe.run_audit(
+            env=self.env_on,
+            config_gz_path=cfg_gz,
+            modules_path=modules,
+            version_path=version,
+            pstore_dir=missing_pstore,
+        )
+        self.assertEqual(pass_report["status"], "PASS", pass_report)
+
+        # 2. Regular file as pstore_dir fails closed with NOT_A_DIRECTORY
+        pstore_file = self.tmpdir / "pstore_is_a_file"
+        pstore_file.write_text("not a dir\n", encoding="utf-8")
+        file_res = audit_probe.inspect_pstore(pstore_file)
+        self.assertFalse(file_res["clean"])
+        self.assertEqual(file_res["error"], f"NOT_A_DIRECTORY:{pstore_file}")
+        file_report = audit_probe.run_audit(
+            env=self.env_on,
+            config_gz_path=cfg_gz,
+            modules_path=modules,
+            version_path=version,
+            pstore_dir=pstore_file,
+        )
+        self.assertEqual(file_report["status"], "FAIL", file_report)
+        self.assertIn(f"PSTORE_INSPECT_FAILED:NOT_A_DIRECTORY:{pstore_file}", file_report["failures"])
+
+        # 3. Symlinked ramoops entry inside pstore returns clean=False with UNSAFE_SYMLINK
+        decoy_target = self.tmpdir / "decoy_ramoops"
+        decoy_target.write_text("panic\n", encoding="utf-8")
+        sym_ramoops = pstore / "console-ramoops-0"
+        os.symlink(decoy_target, sym_ramoops)
+        sym_entry_res = audit_probe.inspect_pstore(pstore)
+        self.assertFalse(sym_entry_res["clean"])
+        self.assertEqual(sym_entry_res["error"], f"UNSAFE_SYMLINK:{sym_ramoops}")
+        sym_entry_report = audit_probe.run_audit(
+            env=self.env_on,
+            config_gz_path=cfg_gz,
+            modules_path=modules,
+            version_path=version,
+            pstore_dir=pstore,
+        )
+        self.assertEqual(sym_entry_report["status"], "FAIL", sym_entry_report)
+        self.assertIn(
+            f"PSTORE_INSPECT_FAILED:UNSAFE_SYMLINK:{sym_ramoops}",
+            sym_entry_report["failures"],
+        )
+        sym_ramoops.unlink()
+
+        # 4. Non-regular ramoops entry (directory) returns clean=False with NOT_REGULAR_FILE
+        dir_ramoops = pstore / "dmesg-ramoops-0"
+        dir_ramoops.mkdir()
+        dir_entry_res = audit_probe.inspect_pstore(pstore)
+        self.assertFalse(dir_entry_res["clean"])
+        self.assertEqual(dir_entry_res["error"], f"NOT_REGULAR_FILE:{dir_ramoops}")
+        dir_entry_report = audit_probe.run_audit(
+            env=self.env_on,
+            config_gz_path=cfg_gz,
+            modules_path=modules,
+            version_path=version,
+            pstore_dir=pstore,
+        )
+        self.assertEqual(dir_entry_report["status"], "FAIL", dir_entry_report)
+        self.assertIn(
+            f"PSTORE_INSPECT_FAILED:NOT_REGULAR_FILE:{dir_ramoops}",
+            dir_entry_report["failures"],
+        )
+        dir_ramoops.rmdir()
+
+        # 5. Unreadable pstore directory (LIST_ERROR) reports PSTORE_INSPECT_FAILED, not PSTORE_CRASH_ARTIFACTS:0
+        with mock.patch.object(
+            audit_probe.os,
+            "listdir",
+            side_effect=PermissionError(errno.EACCES, "Permission denied", str(pstore)),
+        ):
+            buf = io.StringIO()
+            with mock.patch.dict(os.environ, self.env_on, clear=False):
+                with contextlib.redirect_stdout(buf):
+                    rc = audit_probe.main(
+                        [
+                            "--config-gz",
+                            str(cfg_gz),
+                            "--modules",
+                            str(modules),
+                            "--version",
+                            str(version),
+                            "--pstore-dir",
+                            str(pstore),
+                            "--compact",
+                        ]
+                    )
+        self.assertEqual(rc, 1, buf.getvalue())
+        list_err_payload = json.loads(buf.getvalue())
+        self.assertEqual(list_err_payload["status"], "FAIL", list_err_payload)
+        self.assertIn(
+            f"PSTORE_INSPECT_FAILED:LIST_ERROR:{errno.EACCES}:{pstore}",
+            list_err_payload["failures"],
+        )
+        self.assertNotIn("PSTORE_CRASH_ARTIFACTS:0", list_err_payload["failures"])
+
+        # 6. os.lstat EACCES on pstore_dir reports STAT_ERROR and works in kconfig_read_failed branch too
+        real_lstat = os.lstat
+
+        def fake_lstat(path: object, *args: object, **kwargs: object):
+            if os.fspath(path) == os.fspath(pstore):
+                raise PermissionError(errno.EACCES, "Permission denied", os.fspath(pstore))
+            return real_lstat(path, *args, **kwargs)
+
+        cfg_gz.write_bytes(b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03\xff\xff")
+        with mock.patch.object(audit_probe.os, "lstat", side_effect=fake_lstat):
+            stat_err_report = audit_probe.run_audit(
+                env=self.env_on,
+                config_gz_path=cfg_gz,
+                modules_path=modules,
+                version_path=version,
+                pstore_dir=pstore,
+            )
+        self.assertEqual(stat_err_report["status"], "FAIL", stat_err_report)
+        self.assertIn(
+            f"PSTORE_INSPECT_FAILED:STAT_ERROR:{errno.EACCES}:{pstore}",
+            stat_err_report["failures"],
+        )
+        self.assertNotIn("PSTORE_CRASH_ARTIFACTS:0", stat_err_report["failures"])
+
 
 
 class TestPrimaMonitorProbe(unittest.TestCase):

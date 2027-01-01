@@ -21,14 +21,13 @@ Guardrails:
 from __future__ import annotations
 
 import os
+import sys
 from pathlib import Path
 from typing import Mapping, Optional, Tuple
 
 try:
     from deck.lab.runtime import lab_runtime_dir, lab_runtime_path
 except ImportError:  # pragma: no cover - direct script execution fallback
-    import sys
-
     _repo_root = str(Path(__file__).resolve().parents[3])
     if _repo_root not in sys.path:
         sys.path.insert(0, _repo_root)
@@ -142,12 +141,17 @@ def is_opt_in_enabled(env: Optional[Mapping[str, str]] = None) -> bool:
     return source.get(ENV_OPT_IN, "").strip() == "1"
 
 
+_DARWIN_OS_ROOT_SYMLINKS = frozenset({Path("/tmp"), Path("/var"), Path("/etc")})
+
+
 def has_symlink_component(path: Path) -> bool:
     """Return True if ``path`` itself or any existing ancestor component is a symlink."""
-    cur = path
+    cur = Path(path)
     if cur.is_symlink():
         return True
-    # Check non-resolved lexical ancestors up to root; ignore standard OS root symlinks
-    # only if needed? No: reject symlink on target path itself and immediate parent chain
-    # within non-system paths. Checking cur.is_symlink() directly is always fail-closed.
+    for parent in cur.parents:
+        if sys.platform == "darwin" and parent in _DARWIN_OS_ROOT_SYMLINKS:
+            continue
+        if parent.is_symlink():
+            return True
     return False
