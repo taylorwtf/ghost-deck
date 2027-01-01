@@ -707,8 +707,8 @@ printf 'log\n' > "$MODE_TEST_LOG"
 chmod 700 "$MODE_TEST_SCRIPT"
 chmod 600 "$MODE_TEST_LOG"
 
-SAFE_MODES="0755 0750 0700 0644 0640 0600 2755"
-UNSAFE_MODES="0777 0776 0775 0770 0720 0664 0602 0020 0002"
+SAFE_MODES="0755 0750 0700 0644 0640 0600 2755 755 750 700 644 600 0"
+UNSAFE_MODES="0777 0776 0775 0770 0720 0664 0602 0020 0002 775 777 666 664 720 702 20 2"
 
 PATH="$MODE_MOCK_BIN:$ORIG_PATH"
 MOCK_STAT_UID="0"
@@ -829,14 +829,92 @@ done
 unset MOCK_STAT_UID MOCK_STAT_DEFAULT_MODE MOCK_STAT_MODE MOCK_STAT_TARGET
 PATH="$ORIG_PATH"
 
-# 15. Static regression check: block leading-zero octal arithmetic in $(( ... )) across boot/*.sh and deck/lab/wifi_motion_lab_ctl.sh
-OCTAL_ARITH_HITS=$(grep -En '(&[[:space:]]*0[0-7]+|\$\(\([^)]*([^0-9a-zA-Z_]|^)0([0-7]|\$))' "$REPO_ROOT"/boot/*.sh "$REPO_ROOT"/deck/lab/wifi_motion_lab_ctl.sh || true)
+# 14c. Mode-matrix regression tests for deck/deck_watchdog.sh (mksh-safe POSIX case checks)
+DECK_WATCHDOG_LIB_ONLY=1
+# shellcheck source=../deck/deck_watchdog.sh
+. "$REPO_ROOT/deck/deck_watchdog.sh"
+
+PATH="$MODE_MOCK_BIN:$ORIG_PATH"
+hash -r 2>/dev/null || true
+MOCK_STAT_UID="0"
+MOCK_STAT_DEFAULT_MODE="0700"
+export MOCK_STAT_UID MOCK_STAT_DEFAULT_MODE
+
+for _m in $SAFE_MODES; do
+  MOCK_STAT_MODE="$_m"
+  export MOCK_STAT_MODE
+
+  MOCK_STAT_TARGET="$MODE_TEST_DIR"
+  export MOCK_STAT_TARGET
+  assert_pass "deck/deck_watchdog.sh verify_trusted_dir accepts safe mode $_m" \
+    verify_trusted_dir "$MODE_TEST_DIR" 0
+
+  MOCK_STAT_TARGET="$MODE_TEST_SCRIPT"
+  export MOCK_STAT_TARGET
+  assert_pass "deck/deck_watchdog.sh verify_trusted_script accepts safe mode $_m" \
+    verify_trusted_script "$MODE_TEST_SCRIPT" 0
+
+  MOCK_STAT_TARGET="$MODE_TEST_LOG"
+  export MOCK_STAT_TARGET
+  assert_pass "deck/deck_watchdog.sh verify_trusted_log accepts safe mode $_m" \
+    verify_trusted_log "$MODE_TEST_LOG" 0
+done
+
+for _m in $UNSAFE_MODES; do
+  MOCK_STAT_MODE="$_m"
+  export MOCK_STAT_MODE
+
+  MOCK_STAT_TARGET="$MODE_TEST_DIR"
+  export MOCK_STAT_TARGET
+  assert_fail "deck/deck_watchdog.sh verify_trusted_dir rejects unsafe mode $_m" \
+    verify_trusted_dir "$MODE_TEST_DIR" 0
+  assert_err_contains "deck/deck_watchdog.sh verify_trusted_dir unsafe mode $_m error format" "unsafe mode $_m (group/world-writable)"
+
+  MOCK_STAT_TARGET="$MODE_TEST_SCRIPT"
+  export MOCK_STAT_TARGET
+  assert_fail "deck/deck_watchdog.sh verify_trusted_script rejects unsafe mode $_m" \
+    verify_trusted_script "$MODE_TEST_SCRIPT" 0
+  assert_err_contains "deck/deck_watchdog.sh verify_trusted_script unsafe mode $_m error format" "unsafe mode $_m (group/world-writable)"
+
+  MOCK_STAT_TARGET="$MODE_TEST_LOG"
+  export MOCK_STAT_TARGET
+  assert_fail "deck/deck_watchdog.sh verify_trusted_log rejects unsafe mode $_m" \
+    verify_trusted_log "$MODE_TEST_LOG" 0
+  assert_err_contains "deck/deck_watchdog.sh verify_trusted_log unsafe mode $_m error format" "unsafe mode $_m (group/world-writable)"
+done
+
+for _bad in "" "0888" "rwxr-xr-x"; do
+  MOCK_STAT_MODE="$_bad"
+  export MOCK_STAT_MODE
+  MOCK_STAT_TARGET="$MODE_TEST_DIR"
+  export MOCK_STAT_TARGET
+  assert_fail "deck/deck_watchdog.sh verify_trusted_dir fails closed on invalid stat mode '$_bad'" \
+    verify_trusted_dir "$MODE_TEST_DIR" 0
+
+  MOCK_STAT_TARGET="$MODE_TEST_SCRIPT"
+  export MOCK_STAT_TARGET
+  assert_fail "deck/deck_watchdog.sh verify_trusted_script fails closed on invalid stat mode '$_bad'" \
+    verify_trusted_script "$MODE_TEST_SCRIPT" 0
+
+  MOCK_STAT_TARGET="$MODE_TEST_LOG"
+  export MOCK_STAT_TARGET
+  assert_fail "deck/deck_watchdog.sh verify_trusted_log fails closed on invalid stat mode '$_bad'" \
+    verify_trusted_log "$MODE_TEST_LOG" 0
+done
+
+unset MOCK_STAT_UID MOCK_STAT_DEFAULT_MODE MOCK_STAT_MODE MOCK_STAT_TARGET
+PATH="$ORIG_PATH"
+hash -r 2>/dev/null || true
+
+# 15. Static regression check: block 0022 and leading-zero octal arithmetic in $(( ... )) across all boot/ and deck/ .sh files
+OCTAL_ARITH_HITS=$(find "$REPO_ROOT/boot" "$REPO_ROOT/deck" -type f -name '*.sh' \
+  -exec grep -En '(0022|&[[:space:]]*0[0-7]+|\$\(\([^)]*([^0-9a-zA-Z_]|^)0([0-7]|\$))' /dev/null {} + 2>/dev/null || true)
 if [ -z "$OCTAL_ARITH_HITS" ]; then
   PASS=$((PASS + 1))
-  printf 'PASS: static check confirms zero leading-zero octal arithmetic in boot/*.sh and deck/lab/wifi_motion_lab_ctl.sh\n'
+  printf 'PASS: static check confirms zero 0022 or leading-zero octal arithmetic in boot/ and deck/ .sh files\n'
 else
   FAIL=$((FAIL + 1))
-  printf 'FAIL: leading-zero octal arithmetic detected in boot/*.sh or deck/lab/wifi_motion_lab_ctl.sh:\n%s\n' "$OCTAL_ARITH_HITS" >&2
+  printf 'FAIL: 0022 or leading-zero octal arithmetic detected in boot/ or deck/ .sh files:\n%s\n' "$OCTAL_ARITH_HITS" >&2
 fi
 
 # 16. Optional capability-checked sensor_daemon helpers in deck/deck_watchdog.sh
