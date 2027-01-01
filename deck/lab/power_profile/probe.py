@@ -24,7 +24,7 @@ import re
 import sys
 import time
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Union
 
 if __package__ in (None, ""):
     sys.path.insert(
@@ -41,6 +41,7 @@ from deck.lab.power_profile import (
     DEVFREQ_CONTROL_ATTRS,
     DEVFREQ_INFO_ATTRS,
     ENV_OPT_IN,
+    EXIT_CODE_INVALID_ARGS,
     PMIC_CONTROL_ATTRS,
     STANDBY_OPT_IN_DISABLED,
     STANDBY_SYSFS_UNAVAILABLE,
@@ -49,6 +50,12 @@ from deck.lab.power_profile import (
     UNVERIFIED_HARDWARE_ASSUMPTIONS,
     USB_TELEMETRY_ATTRS,
     VERIFY_UNVERIFIED,
+)
+from deck.lab.power_profile.budgets import (
+    BudgetValidationError,
+    evaluate_samples,
+    load_budget,
+    verdict_to_exit_code,
 )
 from deck.lab.power_profile.io_utils import (
     append_jsonl,
@@ -468,6 +475,7 @@ def run_benchmark(
     sleep_fn: Callable[[float], None] = time.sleep,
     monotonic_fn: Callable[[], float] = time.monotonic,
     max_samples: Optional[int] = None,
+    budget: Optional[Union[str, os.PathLike[str], Mapping[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """Run Stage 1 real-signal baseline benchmark, logging mW and thermals to JSONL."""
     validated_duration = validate_finite_seconds(
@@ -476,6 +484,7 @@ def run_benchmark(
     validated_interval = validate_finite_seconds(
         interval_seconds, "interval_seconds"
     )
+    validated_budget = load_budget(budget) if budget is not None else None
     if not is_opt_in_enabled(env):
         return {
             "stage": "stage1_benchmark",
@@ -506,6 +515,7 @@ def run_benchmark(
     samples = 0
     mw_values: List[int] = []
     temp_values: List[float] = []
+    collected_records: List[Dict[str, Any]] = []
     write_errors: List[str] = []
 
     while True:
@@ -515,6 +525,8 @@ def run_benchmark(
             "sample_index": samples,
             **snap,
         }
+        if validated_budget is not None:
+            collected_records.append(record)
         try:
             append_jsonl(log_path, record)
         except OSError as exc:
@@ -534,7 +546,7 @@ def run_benchmark(
         remaining = deadline - now_mono
         sleep_fn(min(interval, remaining))
 
-    return {
+    result: Dict[str, Any] = {
         "stage": "stage1_benchmark",
         "status": STATUS_OK,
         "reason": "benchmark_complete",
@@ -555,6 +567,9 @@ def run_benchmark(
         },
         "write_errors": write_errors,
     }
+    if validated_budget is not None:
+        result["budget_verdict"] = evaluate_samples(collected_records, validated_budget)
+    return result
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -602,6 +617,11 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional cap on benchmark sample count.",
     )
+    parser.add_argument(
+        "--budget",
+        default=None,
+        help="Optional path to versioned JSON budget file for inline pass/fail gating.",
+    )
     return parser
 
 
@@ -623,13 +643,49 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 sort_keys=True,
             )
         )
-        return 2
+        return EXIT_CODE_INVALID_ARGS
+
+    loaded_budget: Optional[Dict[str, Any]] = None
+    if args.budget is not None:
+        if args.benchmark_seconds <= 0:
+            print(
+                json.dumps(
+                    {
+                        "stage": "stage1_benchmark",
+                        "status": STATUS_STANDBY,
+                        "reason": "invalid_budget_argument",
+                        "message": "--budget requires --benchmark-seconds > 0.",
+                    },
+                    indent=2,
+                    sort_keys=True,
+                )
+            )
+            return EXIT_CODE_INVALID_ARGS
+        try:
+            loaded_budget = load_budget(args.budget)
+        except BudgetValidationError as exc:
+            print(
+                json.dumps(
+                    {
+                        "stage": "stage1_benchmark",
+                        "status": STATUS_STANDBY,
+                        "reason": "invalid_budget",
+                        "budget_path": args.budget,
+                        "message": str(exc),
+                    },
+                    indent=2,
+                    sort_keys=True,
+                )
+            )
+            return EXIT_CODE_INVALID_ARGS
+
     manifest = run_capability_probe(
         sys_root=args.sys_root,
         proc_root=args.proc_root,
         manifest_out=args.manifest_out,
     )
     output: Dict[str, Any] = manifest
+    exit_code = 0
     if args.benchmark_seconds > 0 and manifest["status"] == STATUS_OK:
         bench = run_benchmark(
             duration_seconds=args.benchmark_seconds,
@@ -638,14 +694,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             proc_root=args.proc_root,
             log_path=args.log_path,
             max_samples=args.max_samples,
+            budget=loaded_budget,
         )
         output = {
             "status": bench["status"],
             "probe": manifest,
             "benchmark": bench,
         }
+        if "budget_verdict" in bench:
+            output["budget_verdict"] = bench["budget_verdict"]
+            exit_code = verdict_to_exit_code(bench["budget_verdict"]["verdict"])
     print(json.dumps(output, indent=2, sort_keys=True))
-    return 0
+    return exit_code
 
 
 if __name__ == "__main__":
