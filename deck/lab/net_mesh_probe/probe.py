@@ -88,6 +88,7 @@ if __package__ in (None, ""):  # pragma: no cover - direct chroot script executi
     from deck.lab.net_mesh_probe.htb_qos import (
         measure_control_and_bulk_phase,
         run_htb_stage2,
+        snapshot_interface_qdisc,
         validate_htb_target_interface,
     )
     from deck.lab.net_mesh_probe.non_interference import (
@@ -149,6 +150,7 @@ else:
     from .htb_qos import (
         measure_control_and_bulk_phase,
         run_htb_stage2,
+        snapshot_interface_qdisc,
         validate_htb_target_interface,
     )
     from .non_interference import (
@@ -477,11 +479,20 @@ def run_probe(
             htb_target,
             allow_rndis_qdisc=config.allow_rndis_qdisc,
         )
+        initial_htb_restore_kind: Optional[str] = None
+        if htb_allowed and tc_path:
+            pre_arm_qdisc = snapshot_interface_qdisc(
+                htb_target,
+                tc_path=tc_path,
+                run_cmd=run_cmd,
+            )
+            if pre_arm_qdisc.get("ok"):
+                initial_htb_restore_kind = pre_arm_qdisc.get("root_kind")
         teardown_plan = TeardownPlan(
             wg_interfaces=planned_ifaces,
             wg_netns=planned_netns,
             htb_interface=None,
-            htb_restore_kind=None,
+            htb_restore_kind=initial_htb_restore_kind,
             ephemeral_files=planned_files,
             ip_path=ip_path or "ip",
             tc_path=tc_path or "tc",
