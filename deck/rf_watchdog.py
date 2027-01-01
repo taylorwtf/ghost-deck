@@ -42,6 +42,8 @@ SQLITE_BUSY_TIMEOUT_MS = 15000
 LOOP_BACKOFF_BASE = 5.0
 LOOP_BACKOFF_MAX = 60.0
 EVIL_TWIN_RECENCY_S = 300
+ALERT_COOLDOWN_S = 900
+ALERT_COOLDOWN_CAP = 200
 IGNORED_SSIDS = frozenset({"<hidden>", "<unknown ssid>"})
 _hb = 0
 
@@ -122,7 +124,7 @@ _ha_cooldown_until = 0.0
 _HA_STOP = object()
 
 ALERT_T = {}
-def fresh(rule, key, cool=900, alert_t=None):
+def fresh(rule, key, cool=ALERT_COOLDOWN_S, alert_t=None):
     import hashlib
     target = ALERT_T if alert_t is None else alert_t
     k = rule + "|" + hashlib.sha1(str(key).encode()).hexdigest()[:12]
@@ -410,6 +412,39 @@ def load_alerts(path=None):
     return hydrated[-200:]
 
 
+def _prune_cooldowns(raw_map, now_ts=None, max_age=ALERT_COOLDOWN_S, cap=ALERT_COOLDOWN_CAP):
+    """Validate and prune cooldown timestamps to active, bounded entries."""
+    if not isinstance(raw_map, dict):
+        return {}
+    ref_ts = time.time() if now_ts is None else now_ts
+    active = []
+    for key, raw_ts in raw_map.items():
+        if not isinstance(key, str) or not key.strip():
+            continue
+        ts_val = _finite_num(raw_ts)
+        if ts_val is None or ts_val <= 0:
+            continue
+        if (ref_ts - ts_val) < max_age:
+            active.append((key, ts_val))
+    if len(active) > cap:
+        active.sort(key=lambda item: (-item[1], item[0]))
+        active = active[:cap]
+    return dict(active)
+
+
+def load_cooldowns(path=None, max_age=ALERT_COOLDOWN_S):
+    """Hydrate active cooldown timestamps from watchdog_state.json."""
+    target = OUT if path is None else path
+    try:
+        with open(target) as f:
+            data = json.load(f)
+    except Exception:
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return _prune_cooldowns(data.get("alert_t"), max_age=max_age)
+
+
 def _open_db(path=None):
     target = DB if path is None else path
     conn = sqlite3.connect(target, timeout=SQLITE_TIMEOUT)
@@ -693,12 +728,14 @@ def run_cycle(base, alerts, dirty=False):
     if next_hb % 6 == 1:
         pending_pushes.append(("sensor.rfdeck_link", "LIVE", {"deck": "tb-x704v", "cycle": ts}))
     next_alerts = next_alerts[-200:]
+    persisted_alert_t = _prune_cooldowns(next_alert_t, now_ts=ts)
     tmp = OUT + ".tmp"
     with open(tmp, "w") as f:
         json.dump({"ts": now(), "watch": "LIVE", "rules_active":
                    ["NEW_BSSID", "EVIL_TWIN", "OPEN_CIPHER",
                     "LTE:CELLWATCH_ACTIVE" if cells else "LTE:ARMED_NO_SIM"],
-                   "alerts": next_alerts[-50:], "baseline_bssids": len(next_base["bssids"])}, f)
+                   "alerts": next_alerts[-50:], "baseline_bssids": len(next_base["bssids"]),
+                   "alert_t": persisted_alert_t}, f)
     os.replace(tmp, OUT)
     if next_dirty:
         tmp = BASE + ".tmp"
@@ -713,7 +750,7 @@ def run_cycle(base, alerts, dirty=False):
         except FileNotFoundError:
             pass
     ALERT_T.clear()
-    ALERT_T.update(next_alert_t)
+    ALERT_T.update(persisted_alert_t)
     _hb = next_hb
     if new_ledger_alerts:
         append_alerts_jsonl(new_ledger_alerts)
@@ -725,6 +762,8 @@ def run_cycle(base, alerts, dirty=False):
 def main():
     base, dirty = load_base()
     alerts = load_alerts()
+    ALERT_T.clear()
+    ALERT_T.update(load_cooldowns())
     consec_errs = 0
     while True:
         try:
