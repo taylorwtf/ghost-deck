@@ -878,6 +878,290 @@ class TestSwrCacheAndPoll(unittest.TestCase):
         finally:
             context.close()
 
+    def test_graph_fetchins_scheduling_and_es5_syntax(self):
+        with open(INDEX_HTML, "r", encoding="utf-8") as fh:
+            html = fh.read()
+
+        m_ref = re.search(
+            r"function refreshStaleEndpoints\(v\)\{[\s\S]*?\n\}",
+            html,
+        )
+        m_ins = re.search(r"function fetchINS\(\)\{.*?\}\n", html, re.DOTALL)
+        m_boot_t = re.search(
+            r"setTimeout\(function\(\)\{if\(!document\.hidden[^\n]*fetchINS\(\);\},2200\);",
+            html,
+        )
+        m_int_t = re.search(
+            r"setInterval\(function\(\)\{if\(!document\.hidden[^\n]*fetchINS\(\);\},60000\);",
+            html,
+        )
+        self.assertIsNotNone(m_ref, "Could not locate refreshStaleEndpoints(v)")
+        self.assertIsNotNone(m_ins, "Could not locate fetchINS()")
+        self.assertIsNotNone(m_boot_t, "Could not locate 2200ms fetchINS startup timer")
+        self.assertIsNotNone(m_int_t, "Could not locate 60000ms fetchINS interval")
+
+        ref_code = m_ref.group(0)
+        ins_code = m_ins.group(0)
+        boot_code = m_boot_t.group(0)
+        int_code = m_int_t.group(0)
+
+        m_graph_branch = re.search(
+            r'else if\(v==="graph"\)\{[\s\S]*?\}',
+            ref_code,
+        )
+        self.assertIsNotNone(m_graph_branch, "Could not locate graph branch in refreshStaleEndpoints")
+        self.assertIn('if(_isStale("ins",60000))fetchINS();', m_graph_branch.group(0))
+
+        self.assertIn('VIEW==="graph"', boot_code)
+        self.assertIn('VIEW==="graph"', int_code)
+        self.assertIn('if(VIEW==="graph")', ins_code)
+        self.assertIn('if(typeof drawGraph==="function")drawGraph();', ins_code)
+        self.assertIn('if(typeof drawSigLab==="function")drawSigLab(true);', ins_code)
+
+        es6_patterns = [
+            (r"\blet\b", "let"),
+            (r"\bconst\b", "const"),
+            (r"=>", "arrow function"),
+            (r"\basync\b", "async"),
+            (r"\bawait\b", "await"),
+            (r"`", "template literal"),
+            (r"\?\.", "optional chaining"),
+            (r"\?\?", "nullish coalescing"),
+            (r"\bclass\b", "class"),
+        ]
+        for name, code in [
+            ("refreshStaleEndpoints", ref_code),
+            ("fetchINS", ins_code),
+            ("startupTimer", boot_code),
+            ("intervalTimer", int_code),
+        ]:
+            for pat, label in es6_patterns:
+                self.assertIsNone(
+                    re.search(pat, code),
+                    f"Found non-ES5 {label} in {name}: {code}",
+                )
+
+    def test_graph_fetchins_refreshes_graph_and_siglab_preserving_selection(self):
+        now = int(time.time())
+        base_bucket = (now // 300) * 300
+        hists_payload = {
+            "w:aa:bb:cc:dd:ee:01": [
+                [base_bucket - (18 - i) * 300, -55 - (i % 4)] for i in range(18)
+            ],
+            "w:aa:bb:cc:dd:ee:02": [
+                [base_bucket - (18 - i) * 300, -64 - (i % 3)] for i in range(18)
+            ],
+        }
+        ins_phase = {"n": 0}
+        ins_hits = []
+
+        def _make_insights():
+            ins_hits.append(time.time())
+            if ins_phase["n"] == 0:
+                return {
+                    "contacts": {
+                        "w:aa:bb:cc:dd:ee:01": {"label": "OLD_ALPHA", "slope": 0.0, "last_ago": 5},
+                        "w:aa:bb:cc:dd:ee:02": {"label": "OLD_BETA", "slope": 0.0, "last_ago": 5},
+                    },
+                    "arrivals": [],
+                    "approaching": [],
+                    "receding": [],
+                }
+            return {
+                "contacts": {
+                    "w:aa:bb:cc:dd:ee:01": {"label": "FRESH_ALPHA", "slope": 1.1, "last_ago": 2},
+                    "w:aa:bb:cc:dd:ee:02": {"label": "FRESH_BETA", "slope": -0.9, "last_ago": 3},
+                },
+                "arrivals": [],
+                "approaching": [],
+                "receding": [],
+            }
+
+        context = self.browser.new_context(viewport={"width": 1280, "height": 800})
+        page = context.new_page()
+        page_errors = []
+        page.on("pageerror", lambda err: page_errors.append(str(err)))
+
+        page.add_init_script(
+            """
+            window.WebSocket = function() {
+                this.readyState = 1;
+                this.close = function() {};
+                this.send = function() {};
+            };
+            """
+        )
+
+        def handle_api(route):
+            url = route.request.url
+            if "/api/stage2" in url:
+                body = _sample_stage2(include_wifi=True)
+            elif "/api/wifi" in url:
+                body = _sample_wifi()
+            elif "/api/insights" in url:
+                body = _make_insights()
+            elif "/api/meta" in url:
+                body = {
+                    "watch": ["w:aa:bb:cc:dd:ee:01"],
+                    "occ": {"2.4G": 2, "SUB5": 0, "5G": 1},
+                    "presence_1h": 2,
+                }
+            elif "/api/hists" in url:
+                body = hists_payload
+            elif "/api/estate" in url:
+                body = {
+                    "battery_pct": 90,
+                    "usb_online": "1",
+                    "daemons_up": 4,
+                    "daemons_total": 4,
+                    "rfdb_bytes": 1048576,
+                    "alerts_n": 0,
+                }
+            else:
+                body = {}
+            route.fulfill(
+                status=200,
+                content_type="application/json",
+                body=json.dumps(body),
+            )
+
+        page.route("**/api/**", handle_api)
+        try:
+            page.goto(
+                f"http://127.0.0.1:{self.port}/index.html?boot=0",
+                wait_until="domcontentloaded",
+            )
+            page.evaluate(
+                """
+                () => {
+                    var b = document.getElementById('bootz');
+                    if (b) b.style.display = 'none';
+                    _LAST_FETCH.ins = 0;
+                    INS = null;
+                }
+                """
+            )
+            hits_before_graph = len(ins_hits)
+            page.evaluate("setView('graph');")
+            page.wait_for_function(
+                """
+                () => {
+                    var sel = document.getElementById('sigSel');
+                    if (!sel || sel.options.length < 3) return false;
+                    var texts = Array.prototype.map.call(sel.options, function(o) { return o.textContent; });
+                    return texts.indexOf('OLD_ALPHA') >= 0 && texts.indexOf('OLD_BETA') >= 0;
+                }
+                """,
+                timeout=5000,
+            )
+            self.assertGreater(
+                len(ins_hits),
+                hits_before_graph,
+                "Switching to graph view should schedule /api/insights via refreshStaleEndpoints",
+            )
+
+            # Select the second contact in Signal Lab and hook #graphC fillText
+            page.evaluate(
+                """
+                () => {
+                    var sel = document.getElementById('sigSel');
+                    sel.value = 'w:aa:bb:cc:dd:ee:02';
+                    if (sel.onchange) sel.onchange();
+                    window._graphTexts = [];
+                    var origFillText = CanvasRenderingContext2D.prototype.fillText;
+                    CanvasRenderingContext2D.prototype.fillText = function(txt) {
+                        if (this && this.canvas && this.canvas.id === 'graphC') {
+                            window._graphTexts.push(String(txt));
+                        }
+                        return origFillText.apply(this, arguments);
+                    };
+                }
+                """
+            )
+            sel_before = page.evaluate(
+                "({ val: document.getElementById('sigSel').value, meta: document.getElementById('sigMeta').textContent })"
+            )
+            self.assertEqual(sel_before["val"], "w:aa:bb:cc:dd:ee:02")
+            self.assertIn("OLD_BETA", sel_before["meta"])
+
+            # Now expire INS staleness and trigger refreshStaleEndpoints('graph') with updated labels
+            ins_phase["n"] = 1
+            page.evaluate(
+                """
+                () => {
+                    window._graphTexts = [];
+                    _LAST_FETCH.ins = 0;
+                    refreshStaleEndpoints('graph');
+                }
+                """
+            )
+            page.wait_for_function(
+                """
+                () => {
+                    var m = document.getElementById('sigMeta');
+                    return m && m.textContent.indexOf('FRESH_BETA') >= 0;
+                }
+                """,
+                timeout=5000,
+            )
+
+            after = page.evaluate(
+                """
+                () => {
+                    var sel = document.getElementById('sigSel');
+                    return {
+                        val: sel.value,
+                        options: Array.prototype.map.call(sel.options, function(o) {
+                            return { value: o.value, text: o.textContent };
+                        }),
+                        meta: document.getElementById('sigMeta').textContent,
+                        graphTexts: window._graphTexts.slice(),
+                    };
+                }
+                """
+            )
+            self.assertEqual(
+                after["val"],
+                "w:aa:bb:cc:dd:ee:02",
+                "drawSigLab(true) on fetchINS completion must preserve selected contact",
+            )
+            opt_map = {o["value"]: o["text"] for o in after["options"]}
+            self.assertEqual(opt_map.get("w:aa:bb:cc:dd:ee:01"), "FRESH_ALPHA")
+            self.assertEqual(opt_map.get("w:aa:bb:cc:dd:ee:02"), "FRESH_BETA")
+            self.assertIn("FRESH_BETA", after["meta"])
+            self.assertTrue(
+                any("FRESH_ALPHA" in t for t in after["graphTexts"]),
+                f"Expected #graphC to redraw with FRESH_ALPHA, got {after['graphTexts']}",
+            )
+            self.assertTrue(
+                any("FRESH_BETA" in t for t in after["graphTexts"]),
+                f"Expected #graphC to redraw with FRESH_BETA, got {after['graphTexts']}",
+            )
+
+            # Edge case: fetchINS completes when GN is null and HISTS is empty
+            page.evaluate(
+                """
+                () => {
+                    GN = null;
+                    HISTS = {};
+                    _LAST_FETCH.ins = 0;
+                    fetchINS();
+                }
+                """
+            )
+            page.wait_for_function(
+                """
+                () => {
+                    var sel = document.getElementById('sigSel');
+                    return sel && sel.options.length === 1 && sel.selectedIndex === 0;
+                }
+                """,
+                timeout=5000,
+            )
+            self.assertEqual(page_errors, [])
+        finally:
+            context.close()
+
 
 if __name__ == "__main__":
     unittest.main()
