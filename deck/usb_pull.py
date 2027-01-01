@@ -33,6 +33,7 @@ import stat
 import struct
 import sys
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -76,6 +77,15 @@ _EVICTION_MSG_DOMAIN = "ghost-deck:usb-eviction-state"
 _HREF_RE = re.compile(r'href="([^"/]+?)"')
 _SAFE_FILENAME_RE = re.compile(r"^[A-Za-z0-9._-]+\.(?:pcap|dlf)$")
 _PART_PID_RE = re.compile(r"^.+\.([0-9]+)\.part$")
+_HTML_PREFIXES = (
+    b"<!doctype html",
+    b"<html",
+    b"<head",
+    b"<body",
+    b"<title",
+    b"<!--",
+)
+_last_listing_error = None
 
 _PCAP_LE_MAGICS = frozenset(
     (
@@ -702,14 +712,37 @@ def enforce_cap(
     return kept, (kept + reserve <= budget)
 
 
+def _is_html_content_type(headers):
+    if headers is None:
+        return False
+    raw = headers.get("Content-Type")
+    if not isinstance(raw, str):
+        return False
+    ct = raw.split(";", 1)[0].strip().lower()
+    return ct in ("text/html", "application/xhtml+xml")
+
+
+def _is_html_payload(data):
+    if not data:
+        return False
+    head = bytes(data).lstrip()[:64].lower()
+    return head.startswith(_HTML_PREFIXES)
+
+
 def listing(token=None, base=None):
+    global _last_listing_error
+    _last_listing_error = None
     tok = token if token is not None else load_token()
     if not tok:
+        _last_listing_error = "auth_unconfigured"
         return None
     url = _build_url("", base=base)
     try:
         with _open_authenticated(url, tok, timeout=8) as resp:
             raw = _read_bounded(resp, MAX_LISTING_BYTES, chunk_size=CHUNK_SIZE)
+        if not raw or not raw.strip():
+            _last_listing_error = "port 8099 returned empty listing"
+            return None
         html = raw.decode("utf-8", errors="replace")
         seen = set()
         files = []
@@ -721,19 +754,37 @@ def listing(token=None, base=None):
             seen.add(candidate)
             files.append(candidate)
         return files
-    except Exception:
+    except PermissionError as exc:
+        _last_listing_error = (
+            f"port 8099 returned invalid or unauthenticated data ({exc})"
+        )
+        return None
+    except urllib.error.HTTPError as exc:
+        _last_listing_error = f"port 8099 HTTP {exc.code}"
+        return None
+    except urllib.error.URLError as exc:
+        reason = getattr(exc, "reason", exc)
+        _last_listing_error = f"port 8099 channel down ({reason})"
+        return None
+    except Exception as exc:
+        _last_listing_error = f"port 8099 channel down ({exc})"
         return None
 
 
 def _download_file(filename, tmp_path, token, max_bytes, base=None):
     url = _build_url(filename, base=base)
     with _open_authenticated(url, token, timeout=60) as resp:
+        if _is_html_content_type(resp.headers):
+            raise ValueError(
+                f"Port 8099 returned HTML instead of capture data for {filename}"
+            )
         cl = _parse_content_length(resp.headers)
         if cl is not None and cl > max_bytes:
             raise ValueError(
                 f"Capture {filename} Content-Length {cl} exceeds limit {max_bytes}"
             )
         written = 0
+        sniff = bytearray()
         step = max(1, int(CHUNK_SIZE))
         with open(tmp_path, "wb") as fh:
             while True:
@@ -751,10 +802,18 @@ def _download_file(filename, tmp_path, token, max_bytes, base=None):
                         f"Capture {filename} stream exceeds Content-Length "
                         f"({written} > {cl})"
                     )
+                if len(sniff) < 128:
+                    sniff.extend(chunk[: 128 - len(sniff)])
                 fh.write(chunk)
             if cl is not None and written != cl:
                 raise ValueError(
                     f"Truncated capture {filename}: received {written} of {cl} bytes"
+                )
+            if written == 0:
+                raise ValueError(f"Empty response from port 8099 for {filename}")
+            if _is_html_payload(sniff):
+                raise ValueError(
+                    f"Port 8099 returned HTML instead of capture data for {filename}"
                 )
             fh.flush()
             os.fsync(fh.fileno())
@@ -936,8 +995,8 @@ def _update_state_ok(
         return None
 
 
-def sync(base=None, out_dir=None, state_file=None, cap=None, token=None):
-    global _last_sync_status
+def sync_detailed(base=None, out_dir=None, state_file=None, cap=None, token=None):
+    global _last_sync_status, _last_listing_error
     target_out = OUT if out_dir is None else out_dir
     target_state = _state_path() if state_file is None else state_file
     target_cap = CAP if cap is None else cap
@@ -954,17 +1013,36 @@ def sync(base=None, out_dir=None, state_file=None, cap=None, token=None):
             )
             sys.stderr.flush()
         _last_sync_status = "auth_unconfigured"
-        return "auth_unconfigured"
+        return {
+            "ok": False,
+            "status": "auth_unconfigured",
+            "pulled": 0,
+            "files": len(_ring_files(out_dir=target_out)),
+            "errors": 0,
+            "err": (
+                f"usb_pull auth unconfigured: missing or untrusted token "
+                f"({TOKEN_FILE})"
+            ),
+        }
 
     os.makedirs(target_out, exist_ok=True)
     sweep_orphan_parts(target_out)
+    _last_listing_error = None
     files = listing(token=tok, base=base)
     if files is None:
+        err_msg = _last_listing_error or "port 8099 channel down"
         _update_state_channel_down(
             state_path=target_state, out_dir=target_out, token=tok
         )
         _last_sync_status = "channel_down"
-        return "channel_down"
+        return {
+            "ok": False,
+            "status": "channel_down",
+            "pulled": 0,
+            "files": len(_ring_files(out_dir=target_out)),
+            "errors": 1,
+            "err": err_msg[:MAX_ERROR_LEN],
+        }
 
     evicted_set = set(_load_evicted(state_path=target_state, token=tok))
     sync_evicted = []
@@ -1039,10 +1117,54 @@ def sync(base=None, out_dir=None, state_file=None, cap=None, token=None):
         token=tok,
     )
     if isinstance(written_state, dict) and isinstance(written_state.get("status"), str):
-        _last_sync_status = written_state["status"]
+        final_status = written_state["status"]
     else:
-        _last_sync_status = "degraded" if errors > 0 else "ok"
-    return got
+        final_status = "degraded" if errors > 0 else "ok"
+    _last_sync_status = final_status
+    ring_count = len(_ring_files(out_dir=target_out))
+    if errors > 0:
+        if got > 0:
+            err_msg = (
+                f"pulled {got}, {errors} failed: {last_error}"
+                if last_error
+                else f"pulled {got}, {errors} failed"
+            )
+        else:
+            err_msg = last_error or "capture sync failed"
+        return {
+            "ok": False,
+            "status": final_status,
+            "pulled": got,
+            "files": ring_count,
+            "errors": errors,
+            "err": err_msg[:MAX_ERROR_LEN],
+        }
+    msg = (
+        f"pulled {got} capture" + ("" if got == 1 else "s")
+        if got > 0
+        else "up to date (0 new captures)"
+    )
+    return {
+        "ok": True,
+        "status": final_status,
+        "pulled": got,
+        "files": ring_count,
+        "errors": 0,
+        "msg": msg,
+    }
+
+
+def sync(base=None, out_dir=None, state_file=None, cap=None, token=None):
+    res = sync_detailed(
+        base=base,
+        out_dir=out_dir,
+        state_file=state_file,
+        cap=cap,
+        token=token,
+    )
+    if res["status"] in ("auth_unconfigured", "channel_down"):
+        return res["status"]
+    return res["pulled"]
 
 
 def acquire_lock(lock_path=None):

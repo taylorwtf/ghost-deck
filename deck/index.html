@@ -3021,7 +3021,7 @@ function loadExports(){
 var ACTS=[
  ["baseline","BASELINE","re-arm the watchdog contact baseline (clears NEW flags)"],
  ["decode","DECODE NOW","force a decode pass over the ring"],
- ["selfpull","SELF-PULL","tablet fetches latest captures from i9"],
+ ["sync_captures","SYNC CAPTURES","fetch latest LTE captures from i9"],
  ["export","EXPORT","snapshot CSV bundle + hash manifest"],
  ["reload_kiosk","RELOAD KIOSK","refresh the kiosk webview"],
  ["brightness","BRIGHTNESS +","raise screen brightness one step"],
@@ -3039,6 +3039,7 @@ function setActBusy(a,busy){
   el.classList.add("busy");
   el.setAttribute("aria-disabled","true");
   if(a==="decode")el.textContent="DECODING...";
+  else if(a==="sync_captures")el.textContent="SYNCING...";
  }else{
   el.classList.remove("busy");
   el.removeAttribute("aria-disabled");
@@ -3046,21 +3047,27 @@ function setActBusy(a,busy){
  }
 }
 function act(a,label){
- if(a==="decode"&&ACT_INFLIGHT[a])return;
- if(a==="decode"){ACT_INFLIGHT[a]=true;setActBusy(a,true);}
- function finish(){if(a==="decode"){delete ACT_INFLIGHT[a];setActBusy(a,false);}}
+ var trackBusy=(a==="decode"||a==="sync_captures");
+ if(trackBusy&&ACT_INFLIGHT[a])return;
+ if(trackBusy){ACT_INFLIGHT[a]=true;setActBusy(a,true);}
+ function finish(){if(trackBusy){delete ACT_INFLIGHT[a];setActBusy(a,false);}}
  fetch("/api/action",{method:"POST",headers:{"Content-Type":"application/json"},
-  body:JSON.stringify({action:a})}).then(function(r){return r.json()}).then(function(d){
+  body:JSON.stringify({action:a})}).then(function(r){
+   return r.json().then(function(d){return {httpOk:r.ok,status:r.status,data:d};},
+    function(){return {httpOk:r.ok,status:r.status,data:null};});
+  }).then(function(res){
   finish();
+  var d=res&&res.data;
   var errN=(d&&d.errors&&typeof d.errors==="object")?Object.keys(d.errors).length:0;
-  var ok=d&&d.ok!==false;
+  var ok=!!(res&&res.httpOk&&d&&d.ok===true);
   var msg;
   if(d&&d.busy){
    msg="BUSY - "+(d.err||"already in progress");
   }else if(ok){
    msg=(d.msg||d.dir||"ok")+(errN?(" ("+errN+" table err"+(errN===1?"":"s")+")"):"");
   }else{
-   msg="ERR "+((d&&d.err)||"unknown");
+   var errTxt=(d&&(d.err||d.error||d.msg))||(res&&!res.httpOk?("HTTP "+res.status):"unknown");
+   msg="ERR "+errTxt;
   }
   toast(label+": "+msg);
   if(typeof drawACTLog==="function")drawACTLog();
