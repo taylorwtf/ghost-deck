@@ -118,7 +118,12 @@ PROFILES = ("recon_low_heat", "balanced", "burst")
 
 DEFAULT_LOW_PCT = 40
 DEFAULT_HIGH_PCT = 80
+DEFAULT_THERMAL_CUTOFF_C = 45.0
+DEFAULT_THERMAL_RESUME_C = 40.0
 DEFAULT_DEADMAN_SECONDS = 300.0
+
+PREFLIGHT_PASS = "PASS"
+PREFLIGHT_PENDING = "PENDING"
 
 UNVERIFIED_HARDWARE_ASSUMPTIONS = (
     "Writable PMIC charging attributes (charging_enabled, input_suspend, "

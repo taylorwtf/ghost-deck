@@ -41,7 +41,10 @@ from deck.lab.power_profile import (
     DEVFREQ_CONTROL_ATTRS,
     DEVFREQ_INFO_ATTRS,
     ENV_OPT_IN,
+    MODULE_NAME,
     PMIC_CONTROL_ATTRS,
+    PREFLIGHT_PASS,
+    PREFLIGHT_PENDING,
     STANDBY_OPT_IN_DISABLED,
     STANDBY_SYSFS_UNAVAILABLE,
     STATUS_OK,
@@ -49,6 +52,7 @@ from deck.lab.power_profile import (
     UNVERIFIED_HARDWARE_ASSUMPTIONS,
     USB_TELEMETRY_ATTRS,
     VERIFY_UNVERIFIED,
+    lab_runtime_dir,
 )
 from deck.lab.power_profile.io_utils import (
     append_jsonl,
@@ -145,7 +149,48 @@ def read_battery_telemetry(sys_root: str = "/sys") -> Dict[str, Any]:
         if parsed_capacity is not None and 0 <= parsed_capacity <= 100
         else None
     )
+    try:
+        parsed_temp = int(data["temp"]) if data["temp"] is not None else None
+    except ValueError:
+        parsed_temp = None
+    data["temp_c"] = round(parsed_temp / 10.0, 1) if parsed_temp is not None else None
     return data
+
+
+def read_usb_telemetry(sys_root: str = "/sys") -> Dict[str, Any]:
+    """Read-only helper for ``online`` and ``present`` under ``/sys/class/power_supply/usb``.
+
+    Never fabricates values when sysfs nodes are missing or unreadable.
+    """
+    usb_dir = os.path.join(sys_root, "class", "power_supply", "usb")
+    parsed: Dict[str, Optional[int]] = {}
+    for attr in ("online", "present"):
+        raw = safe_read_text(os.path.join(usb_dir, attr))
+        if raw is None:
+            parsed[attr] = None
+            continue
+        try:
+            val = int(raw)
+        except ValueError:
+            parsed[attr] = None
+            continue
+        parsed[attr] = val if val >= 0 else None
+
+    online = parsed["online"]
+    present = parsed["present"]
+    connected: Optional[bool]
+    if online == 0 and present == 0:
+        connected = False
+    elif (online is not None and online > 0) or (present is not None and present > 0):
+        connected = True
+    else:
+        connected = None
+
+    return {
+        "online": online,
+        "present": present,
+        "connected": connected,
+    }
 
 
 def probe_cpufreq(
@@ -315,6 +360,7 @@ def sample_telemetry(sys_root: str = "/sys") -> Dict[str, Any]:
     """
     ts = time.time()
     bat = read_battery_telemetry(sys_root=sys_root)
+    usb = read_usb_telemetry(sys_root=sys_root)
     thermals = read_thermal_zones(sys_root=sys_root)
     zram = read_zram_stats(sys_root=sys_root)
     max_temp_c = max((z["c"] for z in thermals), default=None)
@@ -343,12 +389,220 @@ def sample_telemetry(sys_root: str = "/sys") -> Dict[str, Any]:
         "ts": round(ts, 3),
         "utc": utc_iso(ts),
         "battery": bat,
+        "usb": usb,
         "mW": bat["mW"],
         "thermal_zones": thermals,
         "max_temp_c": max_temp_c,
         "zram": zram,
         "cpu_governors": cpu_govs,
         "devfreq_governors": devfreq_govs,
+    }
+
+
+def _check_capability_manifest_artifact(path: str) -> Dict[str, Any]:
+    if not os.path.isfile(path):
+        return {
+            "path": path,
+            "exists": False,
+            "status": PREFLIGHT_PENDING,
+            "reason": "missing",
+        }
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+        return {
+            "path": path,
+            "exists": True,
+            "status": PREFLIGHT_PENDING,
+            "reason": f"invalid_json: {type(exc).__name__}",
+        }
+    if not isinstance(data, dict):
+        return {
+            "path": path,
+            "exists": True,
+            "status": PREFLIGHT_PENDING,
+            "reason": "invalid_schema",
+        }
+    if data.get("status") != STATUS_OK:
+        return {
+            "path": path,
+            "exists": True,
+            "status": PREFLIGHT_PENDING,
+            "reason": f"status_not_ok: {data.get('status')!r}",
+        }
+    if not isinstance(data.get("telemetry"), dict):
+        return {
+            "path": path,
+            "exists": True,
+            "status": PREFLIGHT_PENDING,
+            "reason": "missing_telemetry",
+        }
+    return {
+        "path": path,
+        "exists": True,
+        "status": PREFLIGHT_PASS,
+        "reason": "ok",
+    }
+
+
+def _check_baseline_snapshot_artifact(path: str) -> Dict[str, Any]:
+    if not os.path.isfile(path):
+        return {
+            "path": path,
+            "exists": False,
+            "status": PREFLIGHT_PENDING,
+            "reason": "missing",
+        }
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+        return {
+            "path": path,
+            "exists": True,
+            "status": PREFLIGHT_PENDING,
+            "reason": f"invalid_json: {type(exc).__name__}",
+        }
+    if not isinstance(data, dict):
+        return {
+            "path": path,
+            "exists": True,
+            "status": PREFLIGHT_PENDING,
+            "reason": "invalid_schema",
+        }
+    cpufreq = data.get("cpufreq")
+    devfreq = data.get("devfreq")
+    if not isinstance(cpufreq, dict) or not isinstance(devfreq, dict):
+        return {
+            "path": path,
+            "exists": True,
+            "status": PREFLIGHT_PENDING,
+            "reason": "missing_control_domains",
+        }
+    if not cpufreq and not devfreq:
+        return {
+            "path": path,
+            "exists": True,
+            "status": PREFLIGHT_PENDING,
+            "reason": "empty_snapshot",
+        }
+    return {
+        "path": path,
+        "exists": True,
+        "status": PREFLIGHT_PASS,
+        "reason": "ok",
+    }
+
+
+def _check_battery_guard_log_artifact(path: str) -> Dict[str, Any]:
+    if not os.path.isfile(path):
+        return {
+            "path": path,
+            "exists": False,
+            "status": PREFLIGHT_PENDING,
+            "reason": "missing",
+            "valid_records": 0,
+        }
+    valid_records = 0
+    malformed_lines = 0
+    non_empty_lines = 0
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            for raw_line in handle:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                non_empty_lines += 1
+                try:
+                    rec = json.loads(line)
+                except json.JSONDecodeError:
+                    malformed_lines += 1
+                    continue
+                if not isinstance(rec, dict):
+                    malformed_lines += 1
+                    continue
+                cap = rec.get("capacity_pct")
+                if (
+                    rec.get("event") == "guard_tick"
+                    and not isinstance(cap, bool)
+                    and isinstance(cap, int)
+                    and 0 <= cap <= 100
+                ):
+                    valid_records += 1
+    except (OSError, UnicodeDecodeError) as exc:
+        return {
+            "path": path,
+            "exists": True,
+            "status": PREFLIGHT_PENDING,
+            "reason": f"read_error: {type(exc).__name__}",
+            "valid_records": 0,
+        }
+    if non_empty_lines == 0:
+        return {
+            "path": path,
+            "exists": True,
+            "status": PREFLIGHT_PENDING,
+            "reason": "empty_file",
+            "valid_records": 0,
+        }
+    if valid_records == 0:
+        return {
+            "path": path,
+            "exists": True,
+            "status": PREFLIGHT_PENDING,
+            "reason": "no_valid_readings",
+            "valid_records": 0,
+            "malformed_lines": malformed_lines,
+        }
+    return {
+        "path": path,
+        "exists": True,
+        "status": PREFLIGHT_PASS,
+        "reason": "ok",
+        "valid_records": valid_records,
+        "malformed_lines": malformed_lines,
+    }
+
+
+def run_preflight(
+    out_dir: Optional[str] = None,
+    *,
+    env: Optional[Mapping[str, str]] = None,
+) -> Dict[str, Any]:
+    """Inspect ``lab_runtime_dir`` artifacts and report PASS/PENDING readiness."""
+    resolved_out_dir = (
+        out_dir if out_dir is not None else str(lab_runtime_dir(MODULE_NAME, env=env))
+    )
+    artifacts = {
+        "capability_manifest.json": _check_capability_manifest_artifact(
+            os.path.join(resolved_out_dir, "capability_manifest.json")
+        ),
+        "baseline_snapshot.json": _check_baseline_snapshot_artifact(
+            os.path.join(resolved_out_dir, "baseline_snapshot.json")
+        ),
+        "battery_guard.jsonl": _check_battery_guard_log_artifact(
+            os.path.join(resolved_out_dir, "battery_guard.jsonl")
+        ),
+    }
+    passed = [name for name, info in artifacts.items() if info["status"] == PREFLIGHT_PASS]
+    pending = [
+        name for name, info in artifacts.items() if info["status"] != PREFLIGHT_PASS
+    ]
+    missing = [name for name, info in artifacts.items() if not info["exists"]]
+    overall_status = PREFLIGHT_PASS if not pending else PREFLIGHT_PENDING
+    return {
+        "stage": "preflight",
+        "status": overall_status,
+        "out_dir": resolved_out_dir,
+        "utc": utc_iso(),
+        "artifacts": artifacts,
+        "summary": {
+            "total": len(artifacts),
+            "passed": len(passed),
+            "pending": len(pending),
+            "missing": missing,
+        },
     }
 
 
@@ -602,11 +856,25 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional cap on benchmark sample count.",
     )
+    parser.add_argument(
+        "--preflight",
+        action="store_true",
+        help="Inspect lab_runtime_dir artifacts and output PASS/PENDING readiness JSON.",
+    )
+    parser.add_argument(
+        "--out-dir",
+        default=None,
+        help="Optional runtime artifact directory override for --preflight.",
+    )
     return parser
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = _build_parser().parse_args(argv)
+    if args.preflight:
+        report = run_preflight(out_dir=args.out_dir)
+        print(json.dumps(report, indent=2, sort_keys=True))
+        return 0
     try:
         validate_finite_seconds(args.benchmark_seconds, "--benchmark-seconds")
         validate_finite_seconds(args.interval, "--interval")

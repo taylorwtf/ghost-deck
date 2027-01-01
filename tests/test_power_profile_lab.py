@@ -24,8 +24,12 @@ from deck.lab.power_profile import (
     DEFAULT_OUT_DIR,
     DEFAULT_PROFILES_LOCK_NAME,
     DEFAULT_PROFILES_LOCK_PATH,
+    DEFAULT_THERMAL_CUTOFF_C,
+    DEFAULT_THERMAL_RESUME_C,
     ENV_OPT_IN,
     PACKAGE_DIR,
+    PREFLIGHT_PASS,
+    PREFLIGHT_PENDING,
     STANDBY_LOCK_CONTENTION,
     STANDBY_NO_WRITABLE_CONTROLS,
     STANDBY_NO_WRITABLE_PMIC,
@@ -62,9 +66,11 @@ from deck.lab.power_profile.probe import (
     probe_power_supplies,
     read_battery_telemetry,
     read_thermal_zones,
+    read_usb_telemetry,
     read_zram_stats,
     run_benchmark,
     run_capability_probe,
+    run_preflight,
 )
 from deck.lab.power_profile.profiles import (
     PowerProfileSession,
@@ -4097,6 +4103,394 @@ class TestFiniteTimingValidation(unittest.TestCase):
                 ).read_text(encoding="utf-8").strip(),
                 "1",
             )
+
+
+class TestBatteryGuardSafeguardsAndPreflight(unittest.TestCase):
+    def test_read_battery_telemetry_parses_temp_c_safely(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sys_root = _build_synthetic_sysfs(Path(tmp) / "sys")
+            temp_file = sys_root / "class" / "power_supply" / "battery" / "temp"
+
+            for raw_val, expected_c in [
+                ("315", 31.5),
+                ("450", 45.0),
+                ("0", 0.0),
+                ("-55", -5.5),
+                ("", None),
+                ("nan", None),
+                ("bad", None),
+            ]:
+                with self.subTest(raw_temp=raw_val):
+                    os.chmod(temp_file, 0o644)
+                    temp_file.write_text(f"{raw_val}\n", encoding="utf-8")
+                    os.chmod(temp_file, 0o444)
+                    bat = read_battery_telemetry(str(sys_root))
+                    self.assertEqual(bat["temp"], raw_val)
+                    self.assertEqual(bat["temp_c"], expected_c)
+
+            # Missing temp node must return None without crashing or fabricating
+            os.unlink(temp_file)
+            bat_missing = read_battery_telemetry(str(sys_root))
+            self.assertIsNone(bat_missing["temp"])
+            self.assertIsNone(bat_missing["temp_c"])
+
+    def test_read_usb_telemetry_reads_online_and_present_safely(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sys_root = _build_synthetic_sysfs(Path(tmp) / "sys")
+            usb_dir = sys_root / "class" / "power_supply" / "usb"
+
+            # Default synthetic sysfs has online=1, present=1
+            usb = read_usb_telemetry(str(sys_root))
+            self.assertEqual(usb["online"], 1)
+            self.assertEqual(usb["present"], 1)
+            self.assertTrue(usb["connected"])
+
+            # Both 0 -> disconnected
+            for attr in ("online", "present"):
+                os.chmod(usb_dir / attr, 0o644)
+                _write_node(usb_dir / attr, "0\n", 0o444)
+            usb_off = read_usb_telemetry(str(sys_root))
+            self.assertEqual(usb_off["online"], 0)
+            self.assertEqual(usb_off["present"], 0)
+            self.assertFalse(usb_off["connected"])
+
+            # One 0 and one 1 -> still connected
+            os.chmod(usb_dir / "present", 0o644)
+            _write_node(usb_dir / "present", "1\n", 0o444)
+            usb_partial = read_usb_telemetry(str(sys_root))
+            self.assertEqual(usb_partial["online"], 0)
+            self.assertEqual(usb_partial["present"], 1)
+            self.assertTrue(usb_partial["connected"])
+
+            # Unparseable / negative values -> None
+            os.chmod(usb_dir / "online", 0o644)
+            os.chmod(usb_dir / "present", 0o644)
+            _write_node(usb_dir / "online", "bad\n", 0o444)
+            _write_node(usb_dir / "present", "-1\n", 0o444)
+            usb_bad = read_usb_telemetry(str(sys_root))
+            self.assertIsNone(usb_bad["online"])
+            self.assertIsNone(usb_bad["present"])
+            self.assertIsNone(usb_bad["connected"])
+
+            # Missing nodes -> None (no crash, no fabrication)
+            os.unlink(usb_dir / "online")
+            os.unlink(usb_dir / "present")
+            usb_missing = read_usb_telemetry(str(sys_root))
+            self.assertIsNone(usb_missing["online"])
+            self.assertIsNone(usb_missing["present"])
+            self.assertIsNone(usb_missing["connected"])
+
+    def test_evaluate_hysteresis_thermal_cutoff_and_cooldown(self) -> None:
+        # Thermal cutoff overrides low SoC charging
+        self.assertEqual(
+            evaluate_hysteresis(
+                25,
+                "charging",
+                temp_c=45.0,
+                thermal_cutoff_c=45.0,
+                thermal_resume_c=40.0,
+            ),
+            "paused",
+        )
+        # Stays paused while temp is above resume threshold even at low SoC
+        self.assertEqual(
+            evaluate_hysteresis(
+                25,
+                "paused",
+                temp_c=40.1,
+                thermal_cutoff_c=45.0,
+                thermal_resume_c=40.0,
+            ),
+            "paused",
+        )
+        # Resumes charging once temp cools to or below resume threshold at low SoC
+        self.assertEqual(
+            evaluate_hysteresis(
+                25,
+                "paused",
+                temp_c=40.0,
+                thermal_cutoff_c=45.0,
+                thermal_resume_c=40.0,
+            ),
+            "charging",
+        )
+        # Missing temp_c falls back to capacity-only hysteresis
+        self.assertEqual(evaluate_hysteresis(25, "paused", temp_c=None), "charging")
+        self.assertEqual(evaluate_hysteresis(85, "charging", temp_c=None), "paused")
+
+        # Invalid thermal thresholds or temp_c raise ValueError
+        with self.assertRaises(ValueError):
+            evaluate_hysteresis(50, "charging", thermal_cutoff_c=40.0, thermal_resume_c=40.0)
+        with self.assertRaises(ValueError):
+            evaluate_hysteresis(50, "charging", thermal_cutoff_c=38.0, thermal_resume_c=40.0)
+        with self.assertRaises(ValueError):
+            evaluate_hysteresis(50, "charging", temp_c=float("nan"))
+        with self.assertRaises(ValueError):
+            evaluate_hysteresis(50, "charging", temp_c=True)  # type: ignore[arg-type]
+
+    def test_battery_guard_thermal_cutoff_cooldown_and_resume(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sys_root = _build_synthetic_sysfs(
+                Path(tmp) / "sys",
+                pmic_attr="charging_enabled",
+                pmic_value="1",
+                capacity="65",
+            )
+            temp_file = sys_root / "class" / "power_supply" / "battery" / "temp"
+            pmic_file = sys_root / "class" / "power_supply" / "battery" / "charging_enabled"
+            guard_state = os.path.join(tmp, "guard.state")
+            log_path = os.path.join(tmp, "battery_guard.jsonl")
+
+            # Sequence of temps across 4 cycles:
+            # 0: 31.5 C (charging)
+            # 1: 45.0 C (hits thermal cutoff -> paused)
+            # 2: 42.0 C (in cooldown band -> stays paused)
+            # 3: 40.0 C (cooled to resume threshold -> resumes charging)
+            temp_sequence = ["315", "450", "420", "400"]
+            idx = {"i": 0}
+            real_read_bat = read_battery_telemetry
+
+            def stepped_battery_telemetry(sys_root: str = "/sys"):
+                i = min(idx["i"], len(temp_sequence) - 1)
+                idx["i"] += 1
+                os.chmod(temp_file, 0o644)
+                temp_file.write_text(f"{temp_sequence[i]}\n", encoding="utf-8")
+                os.chmod(temp_file, 0o444)
+                return real_read_bat(sys_root=sys_root)
+
+            with mock.patch(
+                "deck.lab.power_profile.battery_guard.read_battery_telemetry",
+                side_effect=stepped_battery_telemetry,
+            ):
+                guard = BatteryGuard(
+                    low_pct=40,
+                    high_pct=80,
+                    thermal_cutoff_c=45.0,
+                    thermal_resume_c=40.0,
+                    interval_seconds=0.05,
+                    sys_root=str(sys_root),
+                    lock_path=os.path.join(tmp, "guard.lock"),
+                    guard_state_path=guard_state,
+                    log_path=log_path,
+                    env={ENV_OPT_IN: "1"},
+                    install_signals=False,
+                )
+                res = guard.run(max_cycles=4, restore_on_exit=False)
+
+            self.assertEqual(res["status"], STATUS_OK)
+            self.assertEqual(res["cycles"], 4)
+            self.assertEqual(res["final_mode"], "charging")
+            self.assertEqual(pmic_file.read_text(encoding="utf-8").strip(), "1")
+
+            ticks = [
+                json.loads(line)
+                for line in Path(log_path).read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            self.assertEqual([t["mode"] for t in ticks], ["charging", "paused", "paused", "charging"])
+            self.assertEqual([t["temp_c"] for t in ticks], [31.5, 45.0, 42.0, 40.0])
+            self.assertEqual(
+                [t["safeguard_reason"] for t in ticks],
+                ["hysteresis_hold", "thermal_cutoff", "thermal_cooldown", "thermal_resumed"],
+            )
+
+            # guard.state preserves '<state_token> <capacity> <unix_ts>' format
+            parts = Path(guard_state).read_text(encoding="utf-8").strip().split()
+            self.assertEqual(len(parts), 3)
+            self.assertEqual(parts[0], "off")
+            self.assertEqual(parts[1], "65")
+            self.assertTrue(parts[2].isdigit())
+
+    def test_battery_guard_skips_pmic_writes_when_usb_disconnected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sys_root = _build_synthetic_sysfs(
+                Path(tmp) / "sys",
+                pmic_attr="charging_enabled",
+                pmic_value="1",
+                capacity="90",  # would normally pause charging
+            )
+            usb_dir = sys_root / "class" / "power_supply" / "usb"
+            os.chmod(usb_dir / "online", 0o644)
+            os.chmod(usb_dir / "present", 0o644)
+            _write_node(usb_dir / "online", "0\n", 0o444)
+            _write_node(usb_dir / "present", "0\n", 0o444)
+
+            guard_state = os.path.join(tmp, "guard.state")
+            log_path = os.path.join(tmp, "battery_guard.jsonl")
+            writes = []
+
+            def spy_write(path: str, value: str):
+                writes.append((path, value))
+                return safe_write_text(path, value)
+
+            guard = BatteryGuard(
+                interval_seconds=0.05,
+                sys_root=str(sys_root),
+                lock_path=os.path.join(tmp, "guard.lock"),
+                guard_state_path=guard_state,
+                log_path=log_path,
+                env={ENV_OPT_IN: "1"},
+                write_fn=spy_write,
+                install_signals=False,
+            )
+            res = guard.run(max_cycles=2, restore_on_exit=True)
+            self.assertEqual(res["status"], STATUS_OK)
+            self.assertEqual(res["cycles"], 2)
+            # Zero PMIC writes during loop and exit when USB is disconnected
+            self.assertEqual(writes, [])
+            self.assertIsNone(res["restored_pmic"])
+
+            ticks = [
+                json.loads(line)
+                for line in Path(log_path).read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            self.assertEqual(len(ticks), 2)
+            for tick in ticks:
+                self.assertEqual(tick["safeguard_reason"], "usb_disconnected")
+                self.assertTrue(tick["pmic_write_skipped"])
+                self.assertEqual(tick["usb_online"], 0)
+                self.assertEqual(tick["usb_present"], 0)
+
+            # guard.state preserves '<state_token> <capacity> <unix_ts>' format
+            parts = Path(guard_state).read_text(encoding="utf-8").strip().split()
+            self.assertEqual(len(parts), 3)
+            self.assertEqual(parts[1], "90")
+            self.assertTrue(parts[2].isdigit())
+
+    def test_battery_guard_handles_missing_temp_and_usb_nodes_without_crash(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sys_root = _build_synthetic_sysfs(
+                Path(tmp) / "sys",
+                pmic_attr="charging_enabled",
+                pmic_value="1",
+                capacity="85",
+            )
+            os.unlink(sys_root / "class" / "power_supply" / "battery" / "temp")
+            os.unlink(sys_root / "class" / "power_supply" / "usb" / "online")
+            os.unlink(sys_root / "class" / "power_supply" / "usb" / "present")
+
+            log_path = os.path.join(tmp, "battery_guard.jsonl")
+            guard = BatteryGuard(
+                interval_seconds=0.05,
+                sys_root=str(sys_root),
+                lock_path=os.path.join(tmp, "guard.lock"),
+                guard_state_path=os.path.join(tmp, "guard.state"),
+                log_path=log_path,
+                env={ENV_OPT_IN: "1"},
+                install_signals=False,
+            )
+            res = guard.run(once=True)
+            self.assertEqual(res["status"], STATUS_OK)
+            self.assertEqual(res["final_mode"], "paused")
+            tick = json.loads(Path(log_path).read_text(encoding="utf-8").strip())
+            self.assertIsNone(tick["temp_c"])
+            self.assertIsNone(tick["usb_online"])
+            self.assertIsNone(tick["usb_present"])
+            self.assertFalse(tick["pmic_write_skipped"])
+            self.assertEqual(tick["safeguard_reason"], "capacity_ceiling")
+
+    def test_probe_preflight_reports_pending_and_pass_via_api_and_cli(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            runtime_root = Path(tmp) / "runtime"
+            out_dir = runtime_root / "power_profile"
+            out_dir.mkdir(parents=True, exist_ok=True)
+            sys_root = _build_synthetic_sysfs(Path(tmp) / "sys")
+
+            # 1. Empty dir -> all PENDING
+            pending_report = run_preflight(out_dir=str(out_dir))
+            self.assertEqual(pending_report["stage"], "preflight")
+            self.assertEqual(pending_report["status"], PREFLIGHT_PENDING)
+            for name in (
+                "capability_manifest.json",
+                "baseline_snapshot.json",
+                "battery_guard.jsonl",
+            ):
+                self.assertEqual(
+                    pending_report["artifacts"][name]["status"], PREFLIGHT_PENDING
+                )
+                self.assertFalse(pending_report["artifacts"][name]["exists"])
+
+            # 2. Invalid / STANDBY / empty artifacts -> still PENDING
+            (out_dir / "capability_manifest.json").write_text(
+                json.dumps({"status": STATUS_STANDBY, "telemetry": None}),
+                encoding="utf-8",
+            )
+            (out_dir / "baseline_snapshot.json").write_text(
+                json.dumps({"cpufreq": {}, "devfreq": {}}),
+                encoding="utf-8",
+            )
+            (out_dir / "battery_guard.jsonl").write_text(
+                "{not-json}\n" + json.dumps({"event": "other"}) + "\n",
+                encoding="utf-8",
+            )
+            invalid_report = run_preflight(out_dir=str(out_dir))
+            self.assertEqual(invalid_report["status"], PREFLIGHT_PENDING)
+            self.assertEqual(
+                invalid_report["artifacts"]["capability_manifest.json"]["status"],
+                PREFLIGHT_PENDING,
+            )
+            self.assertEqual(
+                invalid_report["artifacts"]["baseline_snapshot.json"]["status"],
+                PREFLIGHT_PENDING,
+            )
+            self.assertEqual(
+                invalid_report["artifacts"]["battery_guard.jsonl"]["status"],
+                PREFLIGHT_PENDING,
+            )
+
+            # 3. Populate all 3 artifacts with real readings -> PASS
+            manifest_path = out_dir / "capability_manifest.json"
+            manifest = run_capability_probe(
+                sys_root=str(sys_root),
+                env={ENV_OPT_IN: "1"},
+                manifest_out=str(manifest_path),
+            )
+            self.assertEqual(manifest["status"], STATUS_OK)
+
+            snapshot = capture_baseline_snapshot(manifest)
+            (out_dir / "baseline_snapshot.json").write_text(
+                json.dumps(snapshot), encoding="utf-8"
+            )
+
+            guard_log_path = out_dir / "battery_guard.jsonl"
+            guard_log_path.unlink()
+            guard = BatteryGuard(
+                sys_root=str(sys_root),
+                out_dir=str(out_dir),
+                guard_state_path=os.path.join(tmp, "guard.state"),
+                env={ENV_OPT_IN: "1"},
+                install_signals=False,
+            )
+            guard_res = guard.run(once=True)
+            self.assertEqual(guard_res["status"], STATUS_OK)
+
+            # Verify via subprocess CLI using DECK_LAB_RUNTIME_DIR (no opt-in needed)
+            env_cli = {k: v for k, v in os.environ.items() if k != ENV_OPT_IN}
+            env_cli[ENV_RUNTIME_ROOT] = str(runtime_root)
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "deck/lab/power_profile/probe.py"),
+                    "--preflight",
+                ],
+                env=env_cli,
+                capture_output=True,
+                text=True,
+                timeout=10.0,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            cli_report = json.loads(proc.stdout)
+            self.assertEqual(cli_report["status"], PREFLIGHT_PASS)
+            self.assertEqual(cli_report["summary"]["passed"], 3)
+            self.assertEqual(cli_report["summary"]["pending"], 0)
+            for name in (
+                "capability_manifest.json",
+                "baseline_snapshot.json",
+                "battery_guard.jsonl",
+            ):
+                self.assertEqual(cli_report["artifacts"][name]["status"], PREFLIGHT_PASS)
 
 
 if __name__ == "__main__":
