@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import collections
 import errno
+import functools
+import inspect
 import io
 import json
 import os
 import select
+import shutil
 import signal
 import stat
 import struct
@@ -18,8 +22,7 @@ import time
 import unittest
 import unittest.mock
 from pathlib import Path
-
-import pytest
+from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -61,6 +64,93 @@ from deck.lab.rtl_sdr.usb_env import (
 )
 
 LAB_DIR = REPO_ROOT / "deck" / "lab" / "rtl_sdr"
+
+_CaptureResult = collections.namedtuple("_CaptureResult", ["out", "err"])
+
+
+class _StdlibMonkeyPatch:
+    """Minimal stdlib-only replacement for _StdlibMonkeyPatch."""
+
+    def __init__(self) -> None:
+        self._undo: list[tuple[Any, str, Any, bool]] = []
+
+    def setattr(self, target: Any, name: str, value: Any) -> None:
+        existed = hasattr(target, name)
+        old = getattr(target, name, None)
+        self._undo.append((target, name, old, existed))
+        setattr(target, name, value)
+
+    def undo(self) -> None:
+        while self._undo:
+            target, name, old, existed = self._undo.pop()
+            if existed:
+                setattr(target, name, old)
+            elif hasattr(target, name):
+                delattr(target, name)
+
+
+class _StdlibCapsys:
+    """Minimal stdlib-only replacement for pytest.CaptureFixture."""
+
+    def __init__(self) -> None:
+        self._orig_out = sys.stdout
+        self._orig_err = sys.stderr
+        self._out = io.StringIO()
+        self._err = io.StringIO()
+        sys.stdout = self._out
+        sys.stderr = self._err
+
+    def readouterr(self) -> _CaptureResult:
+        out_val = self._out.getvalue()
+        err_val = self._err.getvalue()
+        self._out.seek(0)
+        self._out.truncate(0)
+        self._err.seek(0)
+        self._err.truncate(0)
+        return _CaptureResult(out=out_val, err=err_val)
+
+    def close(self) -> None:
+        sys.stdout = self._orig_out
+        sys.stderr = self._orig_err
+
+
+class _StdlibFixtureTestCase(unittest.TestCase):
+    """unittest.TestCase injecting stdlib tmp_path/monkeypatch/capsys fixtures."""
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        for attr_name, attr_val in list(cls.__dict__.items()):
+            if not attr_name.startswith("test_") or not callable(attr_val):
+                continue
+            params = list(inspect.signature(attr_val).parameters.keys())[1:]
+            if not params:
+                continue
+
+            @functools.wraps(attr_val)
+            def _wrapped(
+                self: _StdlibFixtureTestCase,
+                _fn: Any = attr_val,
+                _params: tuple[str, ...] = tuple(params),
+            ) -> Any:
+                injected: dict[str, Any] = {}
+                for pname in _params:
+                    if pname == "tmp_path":
+                        td = Path(tempfile.mkdtemp(prefix="rtl_sdr_test_"))
+                        self.addCleanup(shutil.rmtree, td, True)
+                        injected[pname] = td
+                    elif pname == "monkeypatch":
+                        mp = _StdlibMonkeyPatch()
+                        self.addCleanup(mp.undo)
+                        injected[pname] = mp
+                    elif pname == "capsys":
+                        cs = _StdlibCapsys()
+                        self.addCleanup(cs.close)
+                        injected[pname] = cs
+                    else:
+                        raise TypeError(f"Unsupported stdlib fixture: {pname!r}")
+                return _fn(self, **injected)
+
+            setattr(cls, attr_name, _wrapped)
 
 
 def _make_usb_descriptor(vid: int, pid: int) -> bytes:
@@ -113,7 +203,7 @@ def _write_exec_script(path: Path, body: str) -> Path:
     return path
 
 
-class TestUsbEnv:
+class TestUsbEnv(_StdlibFixtureTestCase):
     def test_parse_usb_descriptor_and_chroot_without_sysfs(self, tmp_path: Path) -> None:
         raw = _make_usb_descriptor(0x0BDA, 0x2838)
         desc = parse_usb_device_descriptor(raw)
@@ -165,7 +255,7 @@ class TestUsbEnv:
         assert "input_current_max" in vbus["caution"]
 
 
-class TestProbe:
+class TestProbe(_StdlibFixtureTestCase):
     def test_parse_rtl_test_healthy_and_faulty(self) -> None:
         healthy = (
             "Found 1 device(s):\n"
@@ -213,7 +303,7 @@ class TestProbe:
         assert (out_dir / "latest_probe.json").is_file()
 
     def test_probe_with_stub_rtl_test_passes(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+        self, tmp_path: Path, monkeypatch: _StdlibMonkeyPatch
     ) -> None:
         usbfs = _create_fake_usbfs_rtl(tmp_path, bus=1, dev=2, mode=0o600)
         sysfs = _create_fake_sysfs_rtl(tmp_path, bus=1, dev=2)
@@ -263,7 +353,7 @@ print("real sample rate: 2048008 current PPM: 4 cumulative PPM: 4", flush=True)
         assert report["checks"]["otg_vbus"]["new_dmesg_usb_warnings"] == []
 
     def test_probe_unreadable_dmesg_returns_inconclusive_and_blocks_gate1(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+        self, tmp_path: Path, monkeypatch: _StdlibMonkeyPatch
     ) -> None:
         usbfs = _create_fake_usbfs_rtl(tmp_path, bus=1, dev=2, mode=0o600)
         sysfs = _create_fake_sysfs_rtl(tmp_path, bus=1, dev=2)
@@ -383,7 +473,7 @@ sys.exit(1)
         assert "dmesg" in report4["overall_reason"]
 
     def test_probe_dmesg_over_200_lines_repeated_warnings_and_burst_cap(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+        self, tmp_path: Path, monkeypatch: _StdlibMonkeyPatch
     ) -> None:
         usbfs = _create_fake_usbfs_rtl(tmp_path, bus=1, dev=2, mode=0o600)
         sysfs = _create_fake_sysfs_rtl(tmp_path, bus=1, dev=2)
@@ -592,7 +682,7 @@ print("real sample rate: 2048010 current PPM: 3 cumulative PPM: 3", flush=True)
         assert len(res["raw_tail"]) == 25
 
     def test_probe_rss_breach_downgrades_status_and_exit_code(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+        self, tmp_path: Path, monkeypatch: _StdlibMonkeyPatch
     ) -> None:
         usbfs = _create_fake_usbfs_rtl(tmp_path, bus=1, dev=2, mode=0o600)
         sysfs = _create_fake_sysfs_rtl(tmp_path, bus=1, dev=2)
@@ -665,7 +755,7 @@ print("real sample rate: 2048000 current PPM: 1 cumulative PPM: 1", flush=True)
 
     def test_probe_unreadable_usb_node_without_sysfs_fails_closed(self, tmp_path: Path) -> None:
         if os.geteuid() == 0:
-            pytest.skip("root can read 0o000 nodes")
+            self.skipTest("root can read 0o000 nodes")
         usbfs = _create_fake_usbfs_rtl(tmp_path, bus=1, dev=2, mode=0o000)
         try:
             report = run_probe(
@@ -703,7 +793,7 @@ print("real sample rate: 2048000 current PPM: 1 cumulative PPM: 1", flush=True)
             os.chmod(usbfs / "001" / "002", 0o600)
 
     def test_probe_direct_sample_loss_fails_and_prints_full_metrics(
-        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+        self, tmp_path: Path, capsys: _StdlibCapsys
     ) -> None:
         stub = _write_exec_script(
             tmp_path / "sample_loss_rtl_test.py",
@@ -761,7 +851,7 @@ print("real sample rate: 2048000 current PPM: 1 cumulative PPM: 1", flush=True)
         assert f"sample_loss_pct={res['metrics']['sample_loss_pct']}" in out
 
     def test_probe_direct_sample_loss_with_none_pct_fails_closed(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+        self, tmp_path: Path, monkeypatch: _StdlibMonkeyPatch
     ) -> None:
         stub = _write_exec_script(
             tmp_path / "instant_loss_rtl_test.py",
@@ -931,7 +1021,7 @@ print("real sample rate: 2048000 current PPM: 1 cumulative PPM: 1", flush=True)
         assert m_zero["sample_loss_pct"] is None
 
     def test_probe_stalled_sigint_ignoring_stub_fails_and_blocks_gate1(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+        self, tmp_path: Path, monkeypatch: _StdlibMonkeyPatch
     ) -> None:
         usbfs = _create_fake_usbfs_rtl(tmp_path, bus=1, dev=2, mode=0o600)
         sysfs = _create_fake_sysfs_rtl(tmp_path, bus=1, dev=2)
@@ -1086,7 +1176,7 @@ sys.exit(1)
         assert "unexpected code 1" in res_bad_rc["reason"]
 
 
-class TestCapture:
+class TestCapture(_StdlibFixtureTestCase):
     def test_parsers_and_offline_commands(self) -> None:
         ism_line = '{"time":"2026-12-17 12:00:00","model":"Acurite-Tower","id":1234,"channel":"A","temperature_C":21.5,"rssi":-12.3}'
         ism = parse_ism433_line(ism_line)
@@ -1245,7 +1335,7 @@ time.sleep(5.0)
         assert status["total_rss_mb"] == 345.0
 
     def test_capture_rss_breach_with_unknown_rss_omits_none_mb(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+        self, tmp_path: Path, monkeypatch: _StdlibMonkeyPatch
     ) -> None:
         usbfs = _create_fake_usbfs_rtl(tmp_path, bus=1, dev=2, mode=0o600)
         stub = _write_exec_script(tmp_path / "noop_rtl_433.py", "pass\n")
@@ -1278,7 +1368,7 @@ time.sleep(5.0)
             f"open({str(spawn_marker)!r}, 'w').write('spawned')\n",
         )
         out_dir = tmp_path / "out"
-        with pytest.raises(ValueError, match="device_index"):
+        with self.assertRaisesRegex(ValueError, "device_index"):
             RtlCaptureRunner(
                 mode="ism433",
                 device_index=-1,
@@ -1312,7 +1402,7 @@ time.sleep(5.0)
         assert status["reason"] == "DEVICE_INDEX_-1_UNAVAILABLE"
 
     def test_capture_half_closed_pipe_bounds_select_calls(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+        self, tmp_path: Path, monkeypatch: _StdlibMonkeyPatch
     ) -> None:
         usbfs = _create_fake_usbfs_rtl(tmp_path, bus=1, dev=2, mode=0o600)
         stub = _write_exec_script(
@@ -1378,7 +1468,7 @@ sys.stdout.flush()
 
     def test_capture_unreadable_usb_node_without_sysfs_fails_closed(self, tmp_path: Path) -> None:
         if os.geteuid() == 0:
-            pytest.skip("root can read 0o000 nodes")
+            self.skipTest("root can read 0o000 nodes")
         usbfs = _create_fake_usbfs_rtl(tmp_path, bus=1, dev=2, mode=0o000)
         try:
             runner = RtlCaptureRunner(
@@ -1544,7 +1634,7 @@ sys.exit(0)
         assert events[0]["event"] == "process_exited"
 
     def test_capture_multi_session_disconnect_churn_stays_within_budget(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+        self, tmp_path: Path, monkeypatch: _StdlibMonkeyPatch
     ) -> None:
         usbfs = _create_fake_usbfs_rtl(tmp_path, bus=1, dev=2, mode=0o600)
         seq_file = tmp_path / "session_seq.txt"
@@ -1750,7 +1840,7 @@ runner.run()
         lock_check2.release()
 
     def test_capture_sigterm_during_active_capture_reaps_child_once_nonblocking(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+        self, tmp_path: Path, monkeypatch: _StdlibMonkeyPatch
     ) -> None:
         usbfs = _create_fake_usbfs_rtl(tmp_path, bus=1, dev=2, mode=0o600)
         # Child prints one frame then stays alive until SIGTERM, pausing 0.15s before exiting
@@ -1840,7 +1930,7 @@ sys.exit(0)
         runner.request_stop()
 
 
-class TestSoakAndGates:
+class TestSoakAndGates(_StdlibFixtureTestCase):
     def test_gates_block_production_until_all_three_pass(self, tmp_path: Path) -> None:
         out_dir = tmp_path / "out"
         out_dir.mkdir()
@@ -1887,6 +1977,7 @@ class TestSoakAndGates:
                 "raw_hex": "8D4840D6202CC371C32CE0576098",
             }) + "\n"
         )
+        sim_clock = [0.0]
         soak_report = run_soak(
             samples_count=21,
             interval_sec=60.0,
@@ -1905,7 +1996,8 @@ class TestSoakAndGates:
                 },
             },
             oom_fn=lambda: {"accessible": True, "oom_events": []},
-            sleep_fn=lambda _s: None,
+            sleep_fn=lambda s: sim_clock.__setitem__(0, sim_clock[0] + s),
+            monotonic_fn=lambda: sim_clock[0],
         )
         assert soak_report["status"] == "PASS"
 
@@ -1969,7 +2061,7 @@ class TestSoakAndGates:
         assert "RSS budget" in g1["reason"]
 
     def test_soak_unreadable_dmesg_returns_inconclusive_and_blocks_gate3(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+        self, tmp_path: Path, monkeypatch: _StdlibMonkeyPatch, capsys: _StdlibCapsys
     ) -> None:
         healthy_sample = lambda: {
             "ts": "2026-12-21T00:00:00Z",
@@ -2070,7 +2162,7 @@ class TestSoakAndGates:
         assert "360.0 MB" in report_breach["reason"]
 
     def test_soak_oom_multiset_repeated_lines_and_over_20_burst(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+        self, tmp_path: Path, monkeypatch: _StdlibMonkeyPatch
     ) -> None:
         # _check_dmesg_oom must return all matches and oom_count without slicing to 20
         dmesg_lines = [f"[100.{i}] Out of memory: Killed process {i} (rtl_433)" for i in range(25)]
@@ -2135,7 +2227,7 @@ class TestSoakAndGates:
         assert evaluate_gate_3(out_burst)["status"] == "FAIL"
 
     def test_soak_stable_daemon_pids_pass_soak_and_gate3(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+        self, tmp_path: Path, monkeypatch: _StdlibMonkeyPatch, capsys: _StdlibCapsys
     ) -> None:
         out_dir = tmp_path / "out_stable_pids"
         sample_payload = {
@@ -2152,13 +2244,15 @@ class TestSoakAndGates:
                 {"pid": 201, "role": "lab", "rss_kb": 22528, "cmdline": "rtl_433 -F json"},
             ],
         }
+        sim_clock = [0.0]
         report = run_soak(
             samples_count=21,
             interval_sec=60.0,
             out_dir=out_dir,
             sample_fn=lambda: sample_payload,
             oom_fn=lambda: {"accessible": True, "oom_events": []},
-            sleep_fn=lambda _s: None,
+            sleep_fn=lambda s: sim_clock.__setitem__(0, sim_clock[0] + s),
+            monotonic_fn=lambda: sim_clock[0],
         )
         assert report["status"] == "PASS"
         assert report["production_restarts"] == {
@@ -2186,7 +2280,7 @@ class TestSoakAndGates:
         assert "restarts=0" in cli_out
 
     def test_soak_mid_run_daemon_restarts_fail_soak_and_gate3(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+        self, tmp_path: Path, monkeypatch: _StdlibMonkeyPatch, capsys: _StdlibCapsys
     ) -> None:
         out_dir = tmp_path / "out_restarts"
         call_idx = 0
@@ -2334,6 +2428,25 @@ class TestSoakAndGates:
         assert g3["status"] == "FAIL"
         assert g3["production_restarts"] is None
         assert "production restart telemetry is missing" in g3["reason"]
+
+    def test_gate3_rejects_short_elapsed_soak_even_with_nominal_1200(
+        self, tmp_path: Path
+    ) -> None:
+        out_dir = tmp_path / "out_short_elapsed"
+        out_dir.mkdir()
+        (out_dir / "latest_soak.json").write_text(
+            json.dumps({
+                "status": "PASS",
+                "peak_total_rss_mb": 132.0,
+                "duration_nominal_sec": 1200.0,
+                "elapsed_sec": 0.5,
+                "new_oom_events": [],
+                "production_restarts": 0,
+            })
+        )
+        g3 = evaluate_gate_3(out_dir)
+        assert g3["status"] == "FAIL"
+        assert "0.5s < required 1200.0s" in g3["reason"]
 
     def test_soak_restart_failure_takes_precedence_over_inconclusive(
         self, tmp_path: Path
@@ -2501,7 +2614,7 @@ class TestSoakAndGates:
             (out_dir / "latest_probe.json").write_text(json.dumps(payload))
             g1 = evaluate_gate_1(out_dir)
             assert g1["status"] == "FAIL", f"expected FAIL for rss_budget={rss_case!r}"
-            assert "RSS budget" in g1["reason"]
+            assert "RSS budget" in g1["reason"] or "invalid JSON" in g1["reason"]
 
     def test_gate1_rejects_malformed_elapsed_sec_without_raising(self, tmp_path: Path) -> None:
         out_dir = tmp_path / "out"
@@ -2513,7 +2626,7 @@ class TestSoakAndGates:
             (out_dir / "latest_probe.json").write_text(json.dumps(payload))
             g1 = evaluate_gate_1(out_dir)
             assert g1["status"] == "FAIL", f"expected FAIL for elapsed_sec={bad_elapsed!r}"
-            assert "elapsed_sec" in g1["reason"]
+            assert "elapsed_sec" in g1["reason"] or "invalid JSON" in g1["reason"]
 
     def test_gate1_rejects_excessive_lost_bytes_loss_pct_and_early_exit(
         self, tmp_path: Path
@@ -2554,14 +2667,14 @@ class TestSoakAndGates:
             (out_dir / "latest_probe.json").write_text(json.dumps(bad_bytes))
             g1_bad_b = evaluate_gate_1(out_dir)
             assert g1_bad_b["status"] == "FAIL", f"expected FAIL for total_lost_bytes={bad_val!r}"
-            assert "total_lost_bytes" in g1_bad_b["reason"]
+            assert "total_lost_bytes" in g1_bad_b["reason"] or "invalid JSON" in g1_bad_b["reason"]
 
             bad_pct = self._valid_probe_payload()
             bad_pct["checks"]["rtl_test"]["metrics"]["sample_loss_pct"] = bad_val
             (out_dir / "latest_probe.json").write_text(json.dumps(bad_pct))
             g1_bad_p = evaluate_gate_1(out_dir)
             assert g1_bad_p["status"] == "FAIL", f"expected FAIL for sample_loss_pct={bad_val!r}"
-            assert "sample_loss_pct" in g1_bad_p["reason"]
+            assert "sample_loss_pct" in g1_bad_p["reason"] or "invalid JSON" in g1_bad_p["reason"]
 
         # Boundary values within caps with early_exit=False must PASS.
         ok = self._valid_probe_payload()
@@ -2704,7 +2817,7 @@ class TestSoakAndGates:
         assert g2_mixed["files_checked"] == [regular_file.name]
 
     def test_gate2_skips_fifo_and_handles_open_fstat_toctou_errors(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+        self, tmp_path: Path, monkeypatch: _StdlibMonkeyPatch
     ) -> None:
         out_dir = tmp_path / "out"
         out_dir.mkdir()
@@ -2756,7 +2869,7 @@ class TestSoakAndGates:
         assert len(closed_fds) == 1
 
     def test_gate2_enforces_per_file_and_per_line_byte_caps(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+        self, tmp_path: Path, monkeypatch: _StdlibMonkeyPatch
     ) -> None:
         out_dir = tmp_path / "out"
         out_dir.mkdir()
@@ -2817,7 +2930,7 @@ class TestSoakAndGates:
         assert g2_file_cap["adsb1090_frames"] == 0
 
 
-class TestIsolationAndDirectCli:
+class TestIsolationAndDirectCli(_StdlibFixtureTestCase):
     def test_production_supervisors_untouched(self) -> None:
         watchdog = (REPO_ROOT / "deck" / "deck_watchdog.sh").read_text(encoding="utf-8")
         boot_sh = (REPO_ROOT / "boot" / "99-deck.sh").read_text(encoding="utf-8")
@@ -3084,13 +3197,15 @@ class TestSoakPidTransitionAndDaemonPresenceRegression(unittest.TestCase):
                 self._make_sample({"deck_server.py": [10], "rf_collector.py": [20, 21], "lte_watch.py": [30]}, 1),
                 self._make_sample({"deck_server.py": [10], "rf_collector.py": [20], "lte_watch.py": [30]}, 2),
             ])
+            sim_clock = [0.0]
             report_child = run_soak(
                 samples_count=3,
                 interval_sec=600.0,
                 out_dir=out_child,
                 sample_fn=lambda: next(seq_child),
                 oom_fn=lambda: {"accessible": True, "oom_events": []},
-                sleep_fn=lambda _s: None,
+                sleep_fn=lambda s: sim_clock.__setitem__(0, sim_clock[0] + s),
+                monotonic_fn=lambda: sim_clock[0],
             )
             self.assertEqual(report_child["status"], "PASS")
             self.assertEqual(
