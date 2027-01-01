@@ -67,8 +67,10 @@ from deck.lab.power_profile.io_utils import (
     validate_finite_seconds,
 )
 from deck.lab.power_profile.probe import (
+    compute_charge_path_metrics,
     probe_power_supplies,
     read_battery_telemetry,
+    read_usb_telemetry,
 )
 
 # Priority order for verified writable PMIC controls
@@ -717,6 +719,11 @@ class BatteryGuard:
 
             while not self._stop_event.is_set():
                 bat = read_battery_telemetry(sys_root=self.sys_root)
+                try:
+                    usb = read_usb_telemetry(sys_root=self.sys_root)
+                except OSError:
+                    usb = {}
+                charge_path = compute_charge_path_metrics(bat, usb)
                 cap = bat["capacity_pct"]
                 if (
                     cap is None
@@ -824,6 +831,14 @@ class BatteryGuard:
                             "mode": current_mode,
                             "capacity_pct": cap,
                             "mW": bat["mW"],
+                            "battery": {
+                                "voltage_now": bat.get("voltage_now"),
+                                "current_now": bat.get("current_now"),
+                                "temp": bat.get("temp"),
+                                "status": bat.get("status"),
+                            },
+                            "usb": usb,
+                            "charge_path": charge_path,
                             "pmic_control": control["key"],
                             "guard_state_written": state_ok,
                             "guard_state_error": state_err,
