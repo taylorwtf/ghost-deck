@@ -1911,5 +1911,450 @@ class TestWifiPhyProbeRuntime(unittest.TestCase):
                 probe_lock.release()
 
 
+class TestWifiPhyProbeAudit(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix="wphy_audit_")
+
+    def _assert_audit_schema(self, report):
+        expected_top = {
+            "schema_version",
+            "mode",
+            "read_only",
+            "ts",
+            "status",
+            "reason",
+            "interface",
+            "latency_ms",
+            "capabilities",
+            "unverified_prima_fields",
+            "con_mode",
+            "probes",
+        }
+        self.assertEqual(set(report.keys()), expected_top)
+        self.assertEqual(report["schema_version"], 1)
+        self.assertEqual(report["mode"], "audit")
+        self.assertIs(report["read_only"], True)
+        self.assertIn(report["status"], ("LIVE", "STANDBY"))
+        self.assertIsInstance(report["latency_ms"], float)
+        self.assertGreaterEqual(report["latency_ms"], 0.0)
+
+        # Every UNVERIFIED_PRIMA_FIELDS key must be present with OBSERVED or ABSENT
+        self.assertEqual(
+            list(report["capabilities"].keys()),
+            list(wifi_phy_probe.UNVERIFIED_PRIMA_FIELDS.keys()),
+        )
+        self.assertEqual(
+            list(report["unverified_prima_fields"].keys()),
+            list(wifi_phy_probe.UNVERIFIED_PRIMA_FIELDS.keys()),
+        )
+        for field, entry in report["capabilities"].items():
+            self.assertIn(entry["status"], ("OBSERVED", "ABSENT"))
+            self.assertIsInstance(entry["sources"], list)
+            self.assertEqual(
+                entry["unverified_note"],
+                wifi_phy_probe.UNVERIFIED_PRIMA_FIELDS[field],
+            )
+            if entry["status"] == "OBSERVED":
+                self.assertTrue(entry["sources"])
+                self.assertEqual(report["unverified_prima_fields"][field], "OBSERVED")
+            else:
+                self.assertEqual(entry["sources"], [])
+                self.assertTrue(
+                    report["unverified_prima_fields"][field].startswith("STANDBY:")
+                )
+
+        # con_mode block
+        con = report["con_mode"]
+        self.assertEqual(
+            set(con.keys()),
+            {"status", "reason", "path", "exists", "readable", "writable", "value", "mode"},
+        )
+        self.assertIn(con["status"], ("LIVE", "STANDBY"))
+        self.assertIsInstance(con["exists"], bool)
+        self.assertIsInstance(con["readable"], bool)
+        self.assertIsInstance(con["writable"], bool)
+
+        # probes block
+        probes = report["probes"]
+        self.assertEqual(
+            set(probes.keys()),
+            {"wpa_supplicant", "iw_station_dump", "proc_wireless"},
+        )
+        self.assertIn(probes["wpa_supplicant"]["status"], ("LIVE", "STANDBY"))
+        self.assertIn(probes["iw_station_dump"]["status"], ("LIVE", "STANDBY"))
+        self.assertIn(probes["proc_wireless"]["status"], ("LIVE", "STANDBY"))
+
+    def test_parse_and_probe_proc_wireless(self):
+        proc_path = os.path.join(self.tmpdir, "wireless")
+        # 1. Standard signed dBm with valid noise
+        with open(proc_path, "w", encoding="utf-8") as fh:
+            fh.write(
+                "Inter-| sta-|   Quality        |   Discarded packets               | Missed | WE\n"
+                " face | tus | link level noise |  nwid  crypt   frag  retry   misc | beacon | 22\n"
+                " wlan0: 0000   58.  -52.  -95.        0      0      0      0      0        0\n"
+            )
+        live = wifi_phy_probe.probe_proc_wireless(proc_path, iface="wlan0")
+        self.assertEqual(live["status"], "LIVE")
+        self.assertEqual(live["reason"], "OK")
+        self.assertEqual(live["rssi"], -52)
+        self.assertEqual(live["noise"], -95)
+        self.assertEqual(live["link_quality"], 58.0)
+
+        # 2. WEXT unsigned 8-bit dBm level (204 -> -52) and unsupported noise (-256 -> None)
+        with open(proc_path, "w", encoding="utf-8") as fh:
+            fh.write(" wlan0: 0000   64.  204.  -256        0      0      0      0      0        0\n")
+        wext = wifi_phy_probe.probe_proc_wireless(proc_path, iface="wlan0")
+        self.assertEqual(wext["status"], "LIVE")
+        self.assertEqual(wext["rssi"], -52)
+        self.assertIsNone(wext["noise"])
+
+        # 3. Disconnected sentinels -> STANDBY / WIFI_DISCONNECTED
+        with open(proc_path, "w", encoding="utf-8") as fh:
+            fh.write(" wlan0: 0000    0.    0.  -256        0      0      0      0      0        0\n")
+        disc = wifi_phy_probe.probe_proc_wireless(proc_path, iface="wlan0")
+        self.assertEqual(disc["status"], "STANDBY")
+        self.assertEqual(disc["reason"], "WIFI_DISCONNECTED")
+        self.assertIsNone(disc["rssi"])
+        self.assertIsNone(disc["noise"])
+
+        # 4. Missing interface -> STANDBY / INTERFACE_NOT_FOUND
+        missing_if = wifi_phy_probe.probe_proc_wireless(proc_path, iface="wlan9")
+        self.assertEqual(missing_if["status"], "STANDBY")
+        self.assertEqual(missing_if["reason"], "INTERFACE_NOT_FOUND")
+
+        # 5. Missing file -> STANDBY / PROC_WIRELESS_UNAVAILABLE
+        missing_file = wifi_phy_probe.probe_proc_wireless(
+            os.path.join(self.tmpdir, "no_such_wireless"), iface="wlan0"
+        )
+        self.assertEqual(missing_file["status"], "STANDBY")
+        self.assertEqual(missing_file["reason"], "PROC_WIRELESS_UNAVAILABLE")
+
+        # 6. Symlink refusal -> STANDBY / UNSAFE_SYMLINK
+        link_path = os.path.join(self.tmpdir, "wireless_link")
+        os.symlink(proc_path, link_path)
+        sym = wifi_phy_probe.probe_proc_wireless(link_path, iface="wlan0")
+        self.assertEqual(sym["status"], "STANDBY")
+        self.assertEqual(sym["reason"], "UNSAFE_SYMLINK")
+
+    def test_parse_and_probe_iw_station_dump(self):
+        sample_dump = (
+            "Station aa:bb:cc:dd:ee:ff (on wlan0)\n"
+            "\tinactive time:\t120 ms\n"
+            "\tsignal:  \t-52 [-54, -56] dBm\n"
+            "\tsignal avg:\t-53 dBm\n"
+            "\ttx bitrate:\t433.3 MBit/s VHT-MCS 9 80MHz short GI VHT-NSS 1\n"
+            "\trx bitrate:\t390.0 MBit/s VHT-MCS 8 40MHz VHT-NSS 1\n"
+            "\tconnected time:\t3600 seconds\n"
+        )
+        from deck.lab.prima_con_mode import CommandResult
+
+        def fake_runner_live(cmd, _timeout):
+            self.assertEqual(cmd, ["iw", "dev", "wlan0", "station", "dump"])
+            return CommandResult(returncode=0, stdout=sample_dump)
+
+        live = wifi_phy_probe.probe_iw_station_dump(
+            iface="wlan0", timeout=1.0, command_runner=fake_runner_live
+        )
+        self.assertEqual(live["status"], "LIVE")
+        self.assertEqual(live["reason"], "OK")
+        self.assertEqual(live["station_count"], 1)
+        st = live["stations"][0]
+        self.assertEqual(st["bssid"], "aa:bb:cc:dd:ee:ff")
+        self.assertEqual(st["rssi"], -52)
+        self.assertIsNone(st["noise"])
+        self.assertEqual(st["width"], "80 MHz")
+        self.assertEqual(st["inactive_ms"], 120)
+        self.assertEqual(st["connected_time_s"], 3600)
+
+        # Missing iw binary
+        not_found = wifi_phy_probe.probe_iw_station_dump(
+            iface="wlan0",
+            timeout=1.0,
+            command_runner=lambda _c, _t: CommandResult(returncode=127, stderr="NOT_FOUND:iw"),
+        )
+        self.assertEqual(not_found["status"], "STANDBY")
+        self.assertEqual(not_found["reason"], "IW_NOT_FOUND")
+
+        # Missing interface
+        no_dev = wifi_phy_probe.probe_iw_station_dump(
+            iface="wlan0",
+            timeout=1.0,
+            command_runner=lambda _c, _t: CommandResult(
+                returncode=237, stderr="command failed: No such device (-19)"
+            ),
+        )
+        self.assertEqual(no_dev["status"], "STANDBY")
+        self.assertEqual(no_dev["reason"], "INTERFACE_NOT_FOUND")
+
+        # Timeout
+        timed_out = wifi_phy_probe.probe_iw_station_dump(
+            iface="wlan0",
+            timeout=1.0,
+            command_runner=lambda _c, _t: CommandResult(returncode=124, timed_out=True),
+        )
+        self.assertEqual(timed_out["status"], "STANDBY")
+        self.assertEqual(timed_out["reason"], "IW_TIMEOUT")
+
+        # Empty output (not associated)
+        empty = wifi_phy_probe.probe_iw_station_dump(
+            iface="wlan0",
+            timeout=1.0,
+            command_runner=lambda _c, _t: CommandResult(returncode=0, stdout=""),
+        )
+        self.assertEqual(empty["status"], "STANDBY")
+        self.assertEqual(empty["reason"], "NO_ASSOCIATED_STATION")
+
+    def test_probe_con_mode_strictly_read_only(self):
+        con_path = os.path.join(self.tmpdir, "con_mode")
+        with open(con_path, "w", encoding="utf-8") as fh:
+            fh.write("0\n")
+        os.chmod(con_path, 0o644)
+        before_stat = os.stat(con_path)
+
+        rw = wifi_phy_probe.probe_con_mode(con_path)
+        after_stat = os.stat(con_path)
+        self.assertEqual(rw["status"], "LIVE")
+        self.assertEqual(rw["reason"], "OK")
+        self.assertIs(rw["exists"], True)
+        self.assertIs(rw["readable"], True)
+        self.assertIs(rw["writable"], True)
+        self.assertEqual(rw["value"], 0)
+        self.assertEqual(rw["mode"], "0o0644")
+        # Confirm file was never modified
+        self.assertEqual(before_stat.st_mtime_ns, after_stat.st_mtime_ns)
+        with open(con_path, encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), "0\n")
+
+        # Read-only permissions (0444) -> readable=True, writable=False
+        os.chmod(con_path, 0o444)
+        try:
+            ro = wifi_phy_probe.probe_con_mode(con_path)
+            self.assertEqual(ro["status"], "LIVE")
+            self.assertIs(ro["readable"], True)
+            self.assertIs(ro["writable"], False)
+            self.assertEqual(ro["value"], 0)
+            self.assertEqual(ro["mode"], "0o0444")
+        finally:
+            os.chmod(con_path, 0o644)
+
+        # Symlink refused
+        link_path = os.path.join(self.tmpdir, "con_mode_link")
+        os.symlink(con_path, link_path)
+        sym = wifi_phy_probe.probe_con_mode(link_path)
+        self.assertEqual(sym["status"], "STANDBY")
+        self.assertEqual(sym["reason"], "UNSAFE_SYMLINK")
+        self.assertIs(sym["readable"], False)
+        self.assertIs(sym["writable"], False)
+        self.assertIsNone(sym["value"])
+
+        # Missing file
+        missing = wifi_phy_probe.probe_con_mode(os.path.join(self.tmpdir, "missing_con_mode"))
+        self.assertEqual(missing["status"], "STANDBY")
+        self.assertEqual(missing["reason"], "CON_MODE_MISSING")
+        self.assertIs(missing["exists"], False)
+        self.assertIs(missing["readable"], False)
+        self.assertIs(missing["writable"], False)
+        self.assertIsNone(missing["value"])
+
+    def test_audit_cli_populated_mock_fixtures(self):
+        from deck.lab.prima_con_mode import CommandResult
+
+        sock_path = os.path.join(self.tmpdir, "audit_wlan0")
+        proc_path = os.path.join(self.tmpdir, "wireless")
+        con_path = os.path.join(self.tmpdir, "con_mode")
+        db_path = os.path.join(self.tmpdir, "should_not_exist.db")
+        lock_path = os.path.join(self.tmpdir, "should_not_exist.lock")
+        jsonl_path = os.path.join(self.tmpdir, "should_not_exist.jsonl")
+
+        with open(proc_path, "w", encoding="utf-8") as fh:
+            fh.write(
+                "Inter-| sta-|   Quality        |   Discarded packets               | Missed | WE\n"
+                " face | tus | link level noise |  nwid  crypt   frag  retry   misc | beacon | 22\n"
+                " wlan0: 0000   62.  -51.  -94.        0      0      0      0      0        0\n"
+            )
+        with open(con_path, "w", encoding="utf-8") as fh:
+            fh.write("0\n")
+        os.chmod(con_path, 0o644)
+
+        vht_80 = _make_tlv(192, bytes([1, 42, 0, 0, 0]))
+        ext_cap = _make_tlv(127, bytes(8) + bytes([0x40]))
+        ie_hex = (vht_80 + ext_cap).hex()
+        bssid = "aa:bb:cc:dd:ee:01"
+        responses = {
+            "SIGNAL_POLL": "RSSI=-51\nNOISE=-94\nFREQUENCY=5180\nLINKSPEED=433\n",
+            "SCAN_RESULTS": (
+                "bssid / frequency / signal level / flags / ssid\n"
+                f"{bssid}\t5180\t-54\t[WPA2-PSK-CCMP][ESS]\tAuditAP\n"
+            ),
+            f"BSS {bssid}": (
+                f"bssid={bssid}\n"
+                "freq=5180\n"
+                "level=-54\n"
+                "noise=-92\n"
+                "age=4\n"
+                "tsf=123456789\n"
+                f"ie={ie_hex}\n"
+                "ssid=AuditAP\n"
+            ),
+        }
+        iw_stdout = (
+            f"Station {bssid} (on wlan0)\n"
+            "\tsignal:\t-51 dBm\n"
+            "\ttx bitrate:\t433.3 MBit/s VHT-MCS 9 80MHz short GI VHT-NSS 1\n"
+        )
+        server = _FakeWpaServer(sock_path, responses)
+        server.start()
+        try:
+            stdout_buf = io.StringIO()
+            t0 = time.monotonic()
+            with (
+                mock.patch.object(
+                    wifi_phy_probe,
+                    "default_command_runner",
+                    return_value=CommandResult(returncode=0, stdout=iw_stdout),
+                ),
+                contextlib.redirect_stdout(stdout_buf),
+            ):
+                rc = wifi_phy_probe.main(
+                    [
+                        "--audit",
+                        "--sock",
+                        sock_path,
+                        "--iface",
+                        "wlan0",
+                        "--proc-wireless",
+                        proc_path,
+                        "--con-mode-path",
+                        con_path,
+                        "--db",
+                        db_path,
+                        "--lockfile",
+                        lock_path,
+                        "--jsonl",
+                        jsonl_path,
+                        "--timeout",
+                        "1.0",
+                    ]
+                )
+            elapsed = time.monotonic() - t0
+            self.assertEqual(rc, 0)
+            self.assertLess(elapsed, 5.0)
+            report = json.loads(stdout_buf.getvalue())
+            self._assert_audit_schema(report)
+
+            self.assertEqual(report["status"], "LIVE")
+            self.assertEqual(report["reason"], "OK")
+            self.assertEqual(report["interface"], "wlan0")
+
+            # Verify OBSERVED vs ABSENT across all UNVERIFIED_PRIMA_FIELDS
+            caps = report["capabilities"]
+            self.assertEqual(caps["noise"]["status"], "OBSERVED")
+            self.assertEqual(caps["noise"]["sources"], ["signal_poll", "bss", "proc_wireless"])
+            self.assertEqual(caps["snr"]["status"], "ABSENT")
+            self.assertEqual(caps["snr"]["sources"], [])
+            self.assertEqual(caps["age"]["status"], "OBSERVED")
+            self.assertEqual(caps["age"]["sources"], ["bss"])
+            self.assertEqual(caps["tsf"]["status"], "OBSERVED")
+            self.assertEqual(caps["tsf"]["sources"], ["bss"])
+            self.assertEqual(caps["width"]["status"], "OBSERVED")
+            self.assertEqual(caps["width"]["sources"], ["bss", "iw_station_dump"])
+            self.assertEqual(caps["ie"]["status"], "OBSERVED")
+            self.assertEqual(caps["ftm_responder"]["status"], "OBSERVED")
+            self.assertEqual(caps["ftm_initiator"]["status"], "OBSERVED")
+
+            # con_mode populated and read-only
+            self.assertEqual(report["con_mode"]["status"], "LIVE")
+            self.assertIs(report["con_mode"]["readable"], True)
+            self.assertIs(report["con_mode"]["writable"], True)
+            self.assertEqual(report["con_mode"]["value"], 0)
+
+            # Strictly read-only: no DB, JSONL, or lockfile created
+            self.assertFalse(os.path.exists(db_path))
+            self.assertFalse(os.path.exists(lock_path))
+            self.assertFalse(os.path.exists(jsonl_path))
+        finally:
+            server.stop()
+
+    def test_audit_cli_missing_interface_standby(self):
+        from deck.lab.prima_con_mode import CommandResult
+
+        missing_sock = os.path.join(self.tmpdir, "missing_wlan0")
+        missing_proc = os.path.join(self.tmpdir, "missing_wireless")
+        missing_con = os.path.join(self.tmpdir, "missing_con_mode")
+        db_path = os.path.join(self.tmpdir, "standby_should_not_exist.db")
+        lock_path = os.path.join(self.tmpdir, "standby_should_not_exist.lock")
+
+        stdout_buf = io.StringIO()
+        with (
+            mock.patch.object(
+                wifi_phy_probe,
+                "default_command_runner",
+                return_value=CommandResult(
+                    returncode=237, stderr="command failed: No such device (-19)"
+                ),
+            ),
+            contextlib.redirect_stdout(stdout_buf),
+        ):
+            rc = wifi_phy_probe.main(
+                [
+                    "--audit",
+                    "--sock",
+                    missing_sock,
+                    "--iface",
+                    "wlan0",
+                    "--proc-wireless",
+                    missing_proc,
+                    "--con-mode-path",
+                    missing_con,
+                    "--db",
+                    db_path,
+                    "--lockfile",
+                    lock_path,
+                    "--timeout",
+                    "0.5",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        report = json.loads(stdout_buf.getvalue())
+        self._assert_audit_schema(report)
+
+        self.assertEqual(report["status"], "STANDBY")
+        self.assertEqual(report["reason"], "NO_LIVE_WIFI_SOURCES")
+        for field in wifi_phy_probe.UNVERIFIED_PRIMA_FIELDS:
+            self.assertEqual(report["capabilities"][field]["status"], "ABSENT")
+            self.assertEqual(report["capabilities"][field]["sources"], [])
+            self.assertTrue(report["unverified_prima_fields"][field].startswith("STANDBY:"))
+
+        self.assertEqual(report["con_mode"]["status"], "STANDBY")
+        self.assertEqual(report["con_mode"]["reason"], "CON_MODE_MISSING")
+        self.assertIs(report["con_mode"]["exists"], False)
+        self.assertIs(report["con_mode"]["readable"], False)
+        self.assertIs(report["con_mode"]["writable"], False)
+        self.assertIsNone(report["con_mode"]["value"])
+
+        self.assertEqual(report["probes"]["wpa_supplicant"]["status"], "STANDBY")
+        self.assertEqual(
+            report["probes"]["wpa_supplicant"]["reason"], "WPA_SOCKET_MOUNT_MISSING"
+        )
+        self.assertEqual(report["probes"]["iw_station_dump"]["status"], "STANDBY")
+        self.assertEqual(
+            report["probes"]["iw_station_dump"]["reason"], "INTERFACE_NOT_FOUND"
+        )
+        self.assertEqual(report["probes"]["proc_wireless"]["status"], "STANDBY")
+        self.assertEqual(
+            report["probes"]["proc_wireless"]["reason"], "PROC_WIRELESS_UNAVAILABLE"
+        )
+        self.assertFalse(os.path.exists(db_path))
+        self.assertFalse(os.path.exists(lock_path))
+
+    def test_audit_cli_rejects_invalid_interface_name(self):
+        for bad_iface in ("../wlan0", "-dev", "wlan 0"):
+            with self.subTest(iface=bad_iface):
+                with contextlib.redirect_stderr(io.StringIO()):
+                    with self.assertRaises(SystemExit) as ctx:
+                        wifi_phy_probe.main(["--audit", "--iface", bad_iface])
+                self.assertEqual(ctx.exception.code, 2)
+
+
 if __name__ == "__main__":
     unittest.main()
