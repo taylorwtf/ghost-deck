@@ -7105,7 +7105,7 @@ class H(BaseHTTPRequestHandler):
         ctype = {'.mp4':'video/mp4','.webm':'video/webm','.png':'image/png','.jpg':'image/jpeg','.jpeg':'image/jpeg','.webp':'image/webp','.json':'application/json'}.get(ext) or mimetypes.guess_type(fp)[0] or 'application/octet-stream'
         etag = f'"{st.st_mtime_ns:x}-{sz:x}"'
         rng = self.headers.get('Range')
-        if not rng and self.headers.get('If-None-Match') == etag:
+        if not rng and _etag_matches(self.headers.get('If-None-Match'), etag):
             self.send_response(304)
             self.send_header('ETag', etag)
             self.send_header('Cache-Control', 'public, max-age=86400')
@@ -7520,10 +7520,11 @@ class H(BaseHTTPRequestHandler):
                 return
             try:
                 if node_id is None:
-                    payload_bytes, _ = get_s2_snapshot()
+                    payload_bytes, content_hash = get_s2_snapshot()
                 else:
-                    payload_bytes, _ = _serialize_s2_bundle(s2_bundle(node_id=node_id))
-                self._send(200, payload_bytes)
+                    payload_bytes, content_hash = _serialize_s2_bundle(s2_bundle(node_id=node_id))
+                etag = f'"{content_hash}"'
+                self._send_cached_json(payload_bytes, etag)
             except Exception:
                 LOGGER.exception("API error on %s", path_only)
                 self._send_json_error(500, "internal server error")

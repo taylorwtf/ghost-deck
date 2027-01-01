@@ -345,6 +345,91 @@ class TestGraphEtagSnapshotCacheServer(unittest.TestCase):
             result = deck_server.hist_bundle()
         self.assertEqual(result, {"phy": [], "cellcounts": [], "events": []})
 
+    def test_stage2_emits_etag_no_cache_and_honors_if_none_match(self):
+        deck_server.invalidate_s2_cache()
+        status1, body1, hdrs1 = self._get("/api/stage2")
+        self.assertEqual(status1, 200)
+        self.assertGreater(len(body1), 0)
+        etag1 = hdrs1.get("etag", "")
+        self.assertRegex(etag1, r'^"[0-9a-f]{64}"$')
+        self.assertEqual(hdrs1.get("cache-control"), "no-cache")
+
+        for inm in (etag1, f"W/{etag1}", f'"deadbeef", {etag1}', "*"):
+            with self.subTest(if_none_match=inm):
+                st304, b304, h304 = self._get("/api/stage2", if_none_match=inm)
+                self.assertEqual(st304, 304)
+                self.assertEqual(b304, b"")
+                self.assertEqual(h304.get("etag"), etag1)
+                self.assertEqual(h304.get("cache-control"), "no-cache")
+
+        # Node-scoped /api/stage2?node_id=... also emits ETag and honors If-None-Match
+        st_n1, b_n1, h_n1 = self._get("/api/stage2?node_id=tb-x704v")
+        self.assertEqual(st_n1, 200)
+        self.assertGreater(len(b_n1), 0)
+        etag_n1 = h_n1.get("etag", "")
+        self.assertRegex(etag_n1, r'^"[0-9a-f]{64}"$')
+        self.assertEqual(h_n1.get("cache-control"), "no-cache")
+        st_n2, b_n2, h_n2 = self._get("/api/stage2?node_id=tb-x704v", if_none_match=etag_n1)
+        self.assertEqual(st_n2, 304)
+        self.assertEqual(b_n2, b"")
+        self.assertEqual(h_n2.get("etag"), etag_n1)
+
+        # In-process fleet_ingest invalidates /api/stage2 and produces a fresh ETag
+        ingest_res = deck_server.fleet_ingest(
+            {
+                "node_id": "sensor-s2",
+                "role": "sensor",
+                "ts": time.time(),
+                "wifi": [
+                    {
+                        "bssid": "aa:bb:cc:dd:ee:77",
+                        "ssid": "NEW_STAGE2_AP",
+                        "chan": 1,
+                        "mhz": 2412,
+                        "rssi": -49,
+                        "cipher": "WPA2",
+                        "vendor": "VendorS2",
+                        "first": time.time() - 5,
+                        "last": time.time(),
+                    }
+                ],
+            }
+        )
+        self.assertTrue(ingest_res.get("ok"))
+        st2, body2, hdrs2 = self._get("/api/stage2", if_none_match=etag1)
+        self.assertEqual(st2, 200)
+        self.assertNotEqual(hdrs2.get("etag"), etag1)
+        self.assertEqual(hdrs2.get("cache-control"), "no-cache")
+        self.assertIn(b"NEW_STAGE2_AP", body2)
+
+    def test_send_file_range_matches_weak_list_and_wildcard_etags(self):
+        status1, body1, hdrs1 = self._get("/assets/operator_hud.webp")
+        self.assertEqual(status1, 200)
+        self.assertGreater(len(body1), 16)
+        etag = hdrs1.get("etag", "")
+        self.assertTrue(etag)
+
+        for inm in (etag, f"W/{etag}", f'"stale-tag", {etag}', "*"):
+            with self.subTest(if_none_match=inm):
+                st304, b304, h304 = self._get("/assets/operator_hud.webp", if_none_match=inm)
+                self.assertEqual(st304, 304)
+                self.assertEqual(b304, b"")
+                self.assertEqual(h304.get("etag"), etag)
+
+        # Range request bypasses 304 even when If-None-Match matches
+        req = urllib.request.Request(
+            self.base_url + "/assets/operator_hud.webp",
+            headers={
+                "Authorization": f"Bearer {self.token}",
+                "If-None-Match": etag,
+                "Range": "bytes=0-15",
+            },
+            method="GET",
+        )
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            self.assertEqual(resp.status, 206)
+            self.assertEqual(len(resp.read()), 16)
+
 
 class TestGraphSnapshotCacheLRUAndConcurrency(unittest.TestCase):
     def setUp(self):
@@ -782,6 +867,143 @@ class TestIndexHtmlES5AndConditionalPolling(unittest.TestCase):
             httpd.server_close()
             deck_server.RFDB = orig_rfdb
             deck_server.AUTH_TOKEN = orig_tok
+            deck_server.invalidate_field_cache()
+            deck_server.invalidate_graph_snapshot_cache()
+            shutil.rmtree(tmpdir, ignore_errors=True)
+
+    @unittest.skipUnless(HAS_PLAYWRIGHT, "playwright not installed")
+    def test_fetch_json_etag_poll_and_tmset_short_circuit_304(self):
+        tmpdir = tempfile.mkdtemp(prefix="ghost_deck_pw_s2tm_")
+        db_path = os.path.join(tmpdir, "rf.db")
+        _init_graph_wal_db(db_path)
+        orig_rfdb = deck_server.RFDB
+        orig_tok = deck_server.AUTH_TOKEN
+        deck_server.RFDB = db_path
+        deck_server.AUTH_TOKEN = "pw-s2tm-token"
+        deck_server.invalidate_s2_cache()
+        deck_server.invalidate_field_cache()
+        deck_server.invalidate_graph_snapshot_cache()
+
+        httpd = deck_server.BoundedThreadingHTTPServer(("127.0.0.1", 0), deck_server.H)
+        port = httpd.server_address[1]
+        srv_thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        srv_thread.start()
+
+        try:
+            with sync_playwright() as pw:
+                browser = pw.chromium.launch(headless=True, args=["--no-sandbox", "--disable-dev-shm-usage"])
+                context = browser.new_context(viewport={"width": 1280, "height": 800})
+                page = context.new_page()
+                page_errors = []
+                page.on("pageerror", lambda err: page_errors.append(str(err)))
+
+                page.add_init_script(
+                    """
+                    window.WebSocket = function() {
+                        this.readyState = 1;
+                        this.close = function() {};
+                        this.send = function() {};
+                    };
+                    """
+                )
+
+                req_log = []
+
+                def on_response(resp):
+                    if "/api/" in resp.url:
+                        req_log.append({
+                            "path": resp.url.split(f":{port}", 1)[-1],
+                            "status": resp.status,
+                            "inm": resp.request.headers.get("if-none-match"),
+                            "etag": resp.headers.get("etag"),
+                        })
+
+                page.route("**/api/acks*", lambda route: route.abort())
+                page.on("response", on_response)
+
+                page.goto(f"http://127.0.0.1:{port}/?boot=0&deck_token=pw-s2tm-token", wait_until="domcontentloaded")
+                page.evaluate(
+                    """
+                    var b = document.getElementById('bootz');
+                    if (b) b.style.display = 'none';
+                    var auth = document.getElementById('deckAuthOverlay');
+                    if (auth) auth.style.display = 'none';
+                    if (typeof fetchACKS === 'function') fetchACKS = function() {};
+                    if (typeof fetchINS === 'function') fetchINS = function() {};
+                    if (typeof fetchHist === 'function') fetchHist = function() {};
+                    _wsPaused = false;
+                    window._cnt = { render: 0, saveCache: 0 };
+                    var _origRender = render;
+                    render = function() { window._cnt.render++; return _origRender.apply(this, arguments); };
+                    var _origSave = saveCache;
+                    saveCache = function() { window._cnt.saveCache++; return _origSave.apply(this, arguments); };
+                    """
+                )
+
+                # 1. fetchJsonEtag() returns 200 then 304 without parsing JSON
+                fje = page.evaluate(
+                    """
+                    (function() {
+                        _API_ETAGS = {};
+                        _API_ETAG_N = 0;
+                        return fetchJsonEtag('/api/meta').then(function(r1) {
+                            return fetchJsonEtag('/api/meta').then(function(r2) {
+                                return { r1: r1, r2: r2 };
+                            });
+                        });
+                    })()
+                    """
+                )
+                self.assertEqual(fje["r1"]["status"], 200)
+                self.assertFalse(fje["r1"]["notModified"])
+                self.assertIsInstance(fje["r1"]["data"], dict)
+                self.assertEqual(fje["r2"]["status"], 304)
+                self.assertTrue(fje["r2"]["notModified"])
+                self.assertIsNone(fje["r2"]["data"])
+
+                # 2. poll() cold 200 -> warm 304 with zero render() / saveCache()
+                req_log.clear()
+                page.evaluate("IS_CACHED = false; _pollSig = null; poll();")
+                page.wait_for_timeout(500)
+                s2_cold = [r for r in req_log if r["path"] == "/api/stage2"]
+                self.assertTrue(s2_cold, f"Expected initial /api/stage2 poll, got {req_log}")
+                self.assertEqual(s2_cold[-1]["status"], 200)
+                self.assertTrue(s2_cold[-1]["etag"])
+
+                before_poll = page.evaluate("({ cnt: Object.assign({}, window._cnt) })")
+                req_log.clear()
+                page.evaluate("poll();")
+                page.wait_for_timeout(500)
+                s2_warm = [r for r in req_log if r["path"] == "/api/stage2"]
+                self.assertTrue(s2_warm, f"Expected warm /api/stage2 poll, got {req_log}")
+                self.assertEqual(s2_warm[-1]["status"], 304)
+                self.assertTrue(s2_warm[-1]["inm"])
+                after_poll = page.evaluate("({ cnt: Object.assign({}, window._cnt) })")
+                self.assertEqual(after_poll["cnt"]["render"], before_poll["cnt"]["render"])
+                self.assertEqual(after_poll["cnt"]["saveCache"], before_poll["cnt"]["saveCache"])
+
+                # 3. tmSet(30) after fm('graph') sends If-None-Match on /api/hists?mins=1440 and reuses HISTS on 304
+                page.evaluate("fm('graph');")
+                page.wait_for_timeout(500)
+                req_log.clear()
+                page.evaluate("tmSet(30);")
+                page.wait_for_timeout(500)
+                tm_reqs = [r for r in req_log if r["path"] == "/api/hists?mins=1440"]
+                self.assertTrue(tm_reqs, f"Expected /api/hists?mins=1440 from tmSet, got {req_log}")
+                self.assertEqual(tm_reqs[-1]["status"], 304)
+                self.assertTrue(tm_reqs[-1]["inm"])
+                tm_state = page.evaluate("({ deep: TM.deep, hasTmHists: !!(TM_HISTS && Object.keys(TM_HISTS).length > 0) })")
+                self.assertTrue(tm_state["deep"])
+                self.assertTrue(tm_state["hasTmHists"])
+
+                self.assertEqual(page_errors, [])
+                browser.close()
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+            deck_server.RFDB = orig_rfdb
+            deck_server.AUTH_TOKEN = orig_tok
+            deck_server.invalidate_s2_cache()
             deck_server.invalidate_field_cache()
             deck_server.invalidate_graph_snapshot_cache()
             shutil.rmtree(tmpdir, ignore_errors=True)
