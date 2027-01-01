@@ -3029,6 +3029,65 @@ var ACTS=[
  ["guard_toggle","BATTERY GUARD","toggle Stage1 battery guard"],
  ["webhook","TEST WEBHOOK","test webhook or Home Assistant API link"]];
 var ACT_INFLIGHT={};
+var DECODE_POLL_TIMER=null;
+var DECODE_POLL_MS=1000;
+var DECODE_POLL_MAX_MS=320000;
+var DECODE_POLL_MAX_ERR=5;
+function clearDecodePoll(){
+ if(DECODE_POLL_TIMER){clearTimeout(DECODE_POLL_TIMER);DECODE_POLL_TIMER=null;}
+}
+function pollDecodeStatus(runId,label){
+ clearDecodePoll();
+ var startedAt=Date.now();
+ var deadline=startedAt+DECODE_POLL_MAX_MS;
+ var errCount=0;
+ function done(msg){
+  clearDecodePoll();
+  delete ACT_INFLIGHT["decode"];
+  setActBusy("decode",false);
+  toast(label+": "+msg);
+  if(typeof drawACTLog==="function")drawACTLog();
+ }
+ function step(){
+  if(Date.now()>=deadline){
+   done("ERR timed out waiting for decode");
+   return;
+  }
+  fetch("/api/decode_status").then(function(r){
+   if(!r.ok)throw new Error("HTTP "+r.status);
+   return r.json();
+  }).then(function(st){
+   errCount=0;
+   if(st&&st.run_id===runId&&(st.state==="ok"||st.state==="error")){
+    if(st.state==="ok"){
+     var rrc=(typeof st.rrc_parsed==="number")?st.rrc_parsed:0;
+     var cells=(typeof st.cells==="number")?st.cells:0;
+     done("ok ("+rrc+" rrc, "+cells+" cells)");
+    }else{
+     done("ERR "+(st.err||st.decode_err||st.db_err||"decode failed"));
+    }
+    return;
+   }
+   if(st&&st.state==="idle"&&!st.active&&(!st.run_id||st.run_id!==runId)&&(Date.now()-startedAt)>10000){
+    done("ERR decode status unavailable");
+    return;
+   }
+   if(Date.now()>=deadline){
+    done("ERR timed out waiting for decode");
+    return;
+   }
+   DECODE_POLL_TIMER=setTimeout(step,DECODE_POLL_MS);
+  }).catch(function(e){
+   errCount+=1;
+   if(errCount>=DECODE_POLL_MAX_ERR||Date.now()>=deadline){
+    done("ERR status poll failed ("+e+")");
+    return;
+   }
+   DECODE_POLL_TIMER=setTimeout(step,DECODE_POLL_MS);
+  });
+ }
+ DECODE_POLL_TIMER=setTimeout(step,DECODE_POLL_MS);
+}
 function setActBusy(a,busy){
  var g=$("actGrid");
  if(!g)return;
@@ -3048,9 +3107,15 @@ function setActBusy(a,busy){
 function act(a,label){
  if(a==="decode"&&ACT_INFLIGHT[a])return;
  if(a==="decode"){ACT_INFLIGHT[a]=true;setActBusy(a,true);}
- function finish(){if(a==="decode"){delete ACT_INFLIGHT[a];setActBusy(a,false);}}
+ function finish(){if(a==="decode"){clearDecodePoll();delete ACT_INFLIGHT[a];setActBusy(a,false);}}
  fetch("/api/action",{method:"POST",headers:{"Content-Type":"application/json"},
   body:JSON.stringify({action:a})}).then(function(r){return r.json()}).then(function(d){
+  if(a==="decode"&&d&&d.queued&&d.run_id){
+   toast(label+": queued ("+d.run_id+")");
+   if(typeof drawACTLog==="function")drawACTLog();
+   pollDecodeStatus(d.run_id,label);
+   return;
+  }
   finish();
   var errN=(d&&d.errors&&typeof d.errors==="object")?Object.keys(d.errors).length:0;
   var ok=d&&d.ok!==false;

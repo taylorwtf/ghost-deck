@@ -2,7 +2,7 @@
 # lte_decode.py — DLF -> SIB1 cell facts -> rf.db cells + lte_state.json
 # Parses native DLF (12B log headers), handles LOG_LTE_RRC_OTA_MSG_LOG_C (0xB0C0),
 # decodes BCCH-DL-SCH SIBs with pycrate. Live data only; no fabrication.
-import collections, errno, fcntl, hashlib, importlib, json, math, ntpath, os, re, stat, struct, subprocess, sys, tempfile, threading, time
+import collections, errno, fcntl, hashlib, importlib, json, math, ntpath, os, re, secrets, stat, struct, subprocess, sys, tempfile, threading, time
 import sqlite3
 
 PYLIBS_DIR = "/root/deck/pylibs"
@@ -323,6 +323,8 @@ LTE_STATE = "/data/adb/edge-core/lte_state.json"
 RF_STATE = trusted_io.DEFAULT_RF_STATE_PATH
 STATE_F = "/data/adb/edge-core/decode_state.json"
 LOCK_F = None
+STATUS_F = None
+WAKE_F = None
 CELLS_F = "/data/adb/edge-core/decoded_cells.json"
 MIB_F = "/data/adb/edge-core/mib_obs.json"
 PAGE_F = "/data/adb/edge-core/paging_obs.json"
@@ -332,11 +334,83 @@ EXIT_OK = 0
 EXIT_ERR = 1
 EXIT_BUSY = 2
 
+LOOP_INTERVAL_S = 120.0
+WAKE_POLL_S = 0.5
+
 
 def _decode_lock_path():
     if LOCK_F is not None:
         return LOCK_F
     return os.path.abspath(STATE_F) + ".lock"
+
+
+def _decode_status_path():
+    if STATUS_F is not None:
+        return STATUS_F
+    return os.path.join(os.path.dirname(os.path.abspath(STATE_F)), "decode_status.json")
+
+
+def _decode_wake_path():
+    if WAKE_F is not None:
+        return WAKE_F
+    return os.path.join(os.path.dirname(os.path.abspath(STATE_F)), "decode_wake")
+
+
+def _new_run_id():
+    return "dec-%d-%s" % (int(time.time() * 1000), secrets.token_hex(4))
+
+
+def _write_decode_status(payload):
+    try:
+        atomic_write_json(_decode_status_path(), payload)
+    except Exception as e:
+        print("status_err", e, file=sys.stderr)
+
+
+def _consume_wake_request(wake_path=None):
+    wp = _decode_wake_path() if wake_path is None else wake_path
+    if not wp or not os.path.exists(wp):
+        return None
+    raw = ""
+    try:
+        with open(wp, "r", encoding="utf-8") as fh:
+            raw = fh.read(4096)
+    except FileNotFoundError:
+        return None
+    except Exception:
+        raw = ""
+    try:
+        os.unlink(wp)
+    except FileNotFoundError:
+        pass
+    except OSError:
+        pass
+    req = {}
+    text = raw.strip()
+    if text:
+        try:
+            parsed = json.loads(text)
+            if isinstance(parsed, dict):
+                req = parsed
+            else:
+                req = {"raw": text}
+        except Exception:
+            req = {"raw": text}
+    return req
+
+
+def _wait_for_wake(interval=None, poll_interval=None, wake_path=None):
+    wait_s = LOOP_INTERVAL_S if interval is None else max(0.0, float(interval))
+    poll_s = WAKE_POLL_S if poll_interval is None else max(0.01, float(poll_interval))
+    deadline = time.monotonic() + wait_s
+    while True:
+        req = _consume_wake_request(wake_path=wake_path)
+        if req is not None:
+            return req
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            return None
+        time.sleep(min(poll_s, rem))
 
 
 def _exit_code_for_result(res):
@@ -770,7 +844,7 @@ def _flush_rfdb(sib1_rows=(), manifest_rows=(), phy_rows=(),
 def db_upsert_obs(ts, sim, data, node_id=None):
     _flush_rfdb(cells_rows=[(ts, sim, json.dumps(data), node_id or get_local_node_id())])
 
-def decode_once():
+def decode_once(run_id=None, trigger=None):
     lock_path = _decode_lock_path()
     lock_parent = os.path.dirname(os.path.abspath(lock_path))
     if lock_parent:
@@ -785,14 +859,34 @@ def decode_once():
                 return {"ok": False, "busy": True, "err": "decode already in progress"}
             raise
         try:
-            return _decode_once_locked()
+            return _decode_once_locked(run_id=run_id, trigger=trigger)
         finally:
             fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
     finally:
         lock_fh.close()
 
 
-def _decode_once_locked():
+def _decode_once_locked(run_id=None, trigger=None):
+    rid = run_id if (isinstance(run_id, str) and run_id.strip()) else _new_run_id()
+    trig = trigger if (isinstance(trigger, str) and trigger.strip()) else "manual"
+    started_ts = time.time()
+    _write_decode_status({
+        "run_id": rid,
+        "state": "running",
+        "trigger": trig,
+        "pid": os.getpid(),
+        "started_ts": started_ts,
+        "finished_ts": None,
+        "updated_ts": started_ts,
+        "ok": None,
+        "err": None,
+        "db_err": None,
+        "decode_err": None,
+        "rrc_parsed": 0,
+        "cells": 0,
+        "mibs": 0,
+        "pages": 0,
+    })
     latest = []
     db_err = None
     decode_err = None
@@ -1043,9 +1137,31 @@ def _decode_once_locked():
         err_msg = "decode_err: " + decode_err
     elif db_err is not None:
         err_msg = "db_err: " + db_err
+    finished_ts = time.time()
+    final_state = "ok" if err_msg is None else "error"
+    _write_decode_status({
+        "run_id": rid,
+        "state": final_state,
+        "trigger": trig,
+        "pid": os.getpid(),
+        "started_ts": started_ts,
+        "finished_ts": finished_ts,
+        "updated_ts": finished_ts,
+        "duration_s": round(max(0.0, finished_ts - started_ts), 3),
+        "ok": err_msg is None,
+        "err": err_msg,
+        "db_err": db_err,
+        "decode_err": decode_err,
+        "rrc_parsed": n_parsed,
+        "cells": len(cells),
+        "mibs": mib_total,
+        "pages": pages,
+    })
     return {
         "ok": err_msg is None,
         "busy": False,
+        "run_id": rid,
+        "state": final_state,
         "db_err": db_err,
         "decode_err": decode_err,
         "err": err_msg,
@@ -1055,18 +1171,42 @@ def _decode_once_locked():
         "pages": pages,
     }
 
-def loop():
+
+def _parse_cli_opt(argv, flag):
+    for idx, tok in enumerate(argv):
+        if tok == flag and idx + 1 < len(argv):
+            return argv[idx + 1]
+        if tok.startswith(flag + "="):
+            return tok.split("=", 1)[1]
+    return None
+
+
+def loop(interval=None, poll_interval=None, max_cycles=None):
     print("pycrate_ready:", ensure_pycrate(), flush=True)
+    wait_s = LOOP_INTERVAL_S if interval is None else float(interval)
+    poll_s = WAKE_POLL_S if poll_interval is None else float(poll_interval)
+    cycles = 0
+    pending_wake = _consume_wake_request()
     while True:
         try:
-            decode_once()
+            if pending_wake is not None:
+                run_id = pending_wake.get("run_id") if isinstance(pending_wake, dict) else None
+                decode_once(run_id=run_id, trigger="wake")
+            else:
+                decode_once()
         except Exception as e:
             print("loop_err", e, file=sys.stderr, flush=True)
-        time.sleep(120)
+        cycles += 1
+        if max_cycles is not None and cycles >= max_cycles:
+            break
+        pending_wake = _wait_for_wake(interval=wait_s, poll_interval=poll_s)
+
 
 if __name__ == "__main__":
     if "--once" in sys.argv:
         ensure_pycrate()
-        sys.exit(_exit_code_for_result(decode_once()))
+        cli_run_id = _parse_cli_opt(sys.argv[1:], "--run-id")
+        cli_trigger = _parse_cli_opt(sys.argv[1:], "--trigger") or "once"
+        sys.exit(_exit_code_for_result(decode_once(run_id=cli_run_id, trigger=cli_trigger)))
     else:
         loop()

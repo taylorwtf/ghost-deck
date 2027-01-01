@@ -877,25 +877,27 @@ sys.exit(lte_decode._exit_code_for_result(lte_decode.decode_once()))
                 return {"ok": False, "busy": False, "err": "db_err: transient"}
             raise RuntimeError("unexpected transient failure")
 
-        sleeps = []
+        waits = []
 
-        def fake_sleep(sec):
-            sleeps.append(sec)
-            if len(sleeps) >= 3:
+        def fake_wait(interval=None, poll_interval=None, wake_path=None):
+            waits.append(interval)
+            if len(waits) >= 3:
                 raise StopIteration("end test loop")
+            return None
 
         stdout_buf = io.StringIO()
         stderr_buf = io.StringIO()
         with mock.patch.object(lte_decode, "ensure_pycrate", return_value=True), \
              mock.patch.object(lte_decode, "decode_once", side_effect=fake_decode_once), \
-             mock.patch.object(lte_decode.time, "sleep", side_effect=fake_sleep), \
+             mock.patch.object(lte_decode, "_consume_wake_request", return_value=None), \
+             mock.patch.object(lte_decode, "_wait_for_wake", side_effect=fake_wait), \
              redirect_stdout(stdout_buf), \
              redirect_stderr(stderr_buf):
             with self.assertRaises(StopIteration):
                 lte_decode.loop()
 
         self.assertEqual(len(calls), 3)
-        self.assertEqual(sleeps, [120, 120, 120])
+        self.assertEqual(waits, [120.0, 120.0, 120.0])
         self.assertIn("loop_err", stderr_buf.getvalue())
 
     def test_ld_test_flush_rfdb_schema_parity_migrated_and_legacy(self):

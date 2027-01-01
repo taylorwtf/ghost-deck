@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # deck_server.py - native-chroot telemetry server for TB-X704V deck
 # Serves /index.html on :8400 and /api/telemetry + /api/action. All values real sysfs/procfs.
-import base64, contextlib, datetime, errno, glob, hashlib, hmac, html, ipaddress, json, logging, math, os, re, secrets, select, shutil, signal, socket, sqlite3, stat, subprocess, sys, tempfile, threading, time
+import base64, contextlib, datetime, errno, fcntl, glob, hashlib, hmac, html, ipaddress, json, logging, math, os, re, secrets, select, shutil, signal, socket, sqlite3, stat, subprocess, sys, tempfile, threading, time
 from collections import OrderedDict, deque
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -21,6 +21,7 @@ READF_ALLOWED_FILENAMES = (
     "lte_state.json",
     "decoded_cells.json",
     "decode_state.json",
+    "decode_status.json",
     "watchdog_state.json",
     "usb_pull_state.json",
 )
@@ -65,6 +66,10 @@ try:
     from rf_collector import freq_to_chan, is_valid_wifi_row
 except ImportError:  # pragma: no cover - package import path
     from deck.rf_collector import freq_to_chan, is_valid_wifi_row
+try:
+    from state_io import atomic_write_json
+except ImportError:  # pragma: no cover - package import path
+    from deck.state_io import atomic_write_json
 GUARD_SCRIPT = os.path.join(DECK_DIR, "lab", "power_profile", "battery_guard.py")
 GUARD_EXTRA_ARGS = ()
 GUARD_READY_TIMEOUT = 1.5
@@ -352,6 +357,17 @@ DECK_TOKEN_FILE = os.environ.get("DECK_TOKEN_FILE", os.path.join(DECK_DIR, "deck
 AUTH_TOKEN = None
 _AUTH_LOCK = threading.Lock()
 _DECODE_LOCK = threading.Lock()
+_DECODE_FALLBACK_LOCK = threading.Lock()
+_DECODE_FALLBACK_STATE = {"active": False, "run_id": None, "thread": None}
+DECODE_SCRIPT = "/root/deck/lte_decode.py"
+DECODE_LOCK_FILE = None
+DECODE_STATUS_FILE = None
+DECODE_WAKE_FILE = None
+DECODE_WAKE_GRACE_S = 3.0
+DECODE_WATCH_POLL_S = 0.25
+DECODE_WATCH_TIMEOUT_S = 310.0
+DECODE_FALLBACK_TIMEOUT_S = 300.0
+DECODE_QUEUE_BUSY_GRACE_S = 10.0
 
 ALLOWED_OP_IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp")
 ALLOWED_OP_VIDEO_EXTS = (".mp4", ".webm")
@@ -3094,6 +3110,432 @@ _WIFI_KEY_NORM_SQL_PREDICATE = (
 )
 
 
+def _decode_lock_path():
+    if DECODE_LOCK_FILE is not None:
+        return DECODE_LOCK_FILE
+    return os.path.join(SENT, "decode_state.json.lock")
+
+
+def _decode_status_path():
+    if DECODE_STATUS_FILE is not None:
+        return DECODE_STATUS_FILE
+    return os.path.join(SENT, "decode_status.json")
+
+
+def _decode_wake_path():
+    if DECODE_WAKE_FILE is not None:
+        return DECODE_WAKE_FILE
+    return os.path.join(SENT, "decode_wake")
+
+
+def _new_decode_run_id():
+    return "dec-%d-%s" % (int(time.time() * 1000), secrets.token_hex(4))
+
+
+def _read_decode_status():
+    sp = _decode_status_path()
+    if not sp:
+        return None
+    try:
+        with open(sp, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def _write_decode_status(payload):
+    sp = _decode_status_path()
+    if not sp:
+        return
+    atomic_write_json(sp, payload)
+
+
+def _is_decode_lock_held():
+    lock_path = _decode_lock_path()
+    if not lock_path or not os.path.exists(lock_path):
+        return False
+    try:
+        with open(lock_path, "r+", encoding="utf-8") as fh:
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as exc:
+                if isinstance(exc, BlockingIOError) or exc.errno in (
+                    errno.EACCES,
+                    errno.EAGAIN,
+                    errno.EWOULDBLOCK,
+                ):
+                    return True
+                return False
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+            return False
+    except OSError:
+        return False
+
+
+def _is_lte_decode_daemon_running(proc_root="/proc"):
+    try:
+        entries = os.listdir(proc_root)
+    except OSError:
+        return False
+    for pid in entries:
+        if not pid.isdigit():
+            continue
+        try:
+            with open(os.path.join(proc_root, pid, "stat"), "r", encoding="utf-8", errors="replace") as sfh:
+                stat_txt = sfh.read()
+            rparen = stat_txt.rfind(")")
+            if rparen != -1:
+                fields = stat_txt[rparen + 1:].split()
+                if fields and fields[0] in ("Z", "X", "x"):
+                    continue
+        except OSError:
+            pass
+        try:
+            with open(os.path.join(proc_root, pid, "cmdline"), "rb") as cfh:
+                raw = cfh.read()
+        except OSError:
+            continue
+        if not raw:
+            continue
+        args = [tok.decode("utf-8", "ignore") for tok in raw.split(b"\x00") if tok]
+        if not args:
+            continue
+        if any(a == "lte_decode.py" or a.endswith("/lte_decode.py") for a in args):
+            if "--once" not in args:
+                return True
+    return False
+
+
+def _is_decode_active(cur_status=None):
+    with _DECODE_FALLBACK_LOCK:
+        if _DECODE_FALLBACK_STATE["active"]:
+            return True, _DECODE_FALLBACK_STATE["run_id"]
+    if _is_decode_lock_held():
+        rid = cur_status.get("run_id") if isinstance(cur_status, dict) else None
+        return True, rid
+    if isinstance(cur_status, dict) and cur_status.get("state") == "queued":
+        wp = _decode_wake_path()
+        try:
+            age = time.time() - float(cur_status.get("updated_ts") or 0.0)
+        except (TypeError, ValueError):
+            age = DECODE_QUEUE_BUSY_GRACE_S + 1.0
+        if wp and os.path.exists(wp) and 0.0 <= age < DECODE_QUEUE_BUSY_GRACE_S:
+            return True, cur_status.get("run_id")
+    return False, None
+
+
+def decode_status():
+    st = _read_decode_status()
+    active, active_run_id = _is_decode_active(st)
+    if not isinstance(st, dict):
+        return {
+            "ok": True,
+            "state": "running" if active else "idle",
+            "active": active,
+            "run_id": active_run_id,
+        }
+    out = dict(st)
+    out["active"] = active
+    if "state" not in out:
+        out["state"] = "running" if active else "idle"
+    if active_run_id and not out.get("run_id"):
+        out["run_id"] = active_run_id
+    return out
+
+
+def _record_decode_completion(run_id, status_dict, mode="wake"):
+    st = status_dict if isinstance(status_dict, dict) else {}
+    state = st.get("state")
+    ok = bool(st.get("ok")) if st.get("ok") is not None else (state == "ok")
+    err_msg = st.get("err")
+    if not ok and not err_msg:
+        err_msg = st.get("decode_err") or st.get("db_err") or "decode failed"
+    summary = (
+        f"ok ({st.get('rrc_parsed', 0)} rrc, {st.get('cells', 0)} cells)"
+        if ok
+        else f"error: {str(err_msg)[:160]}"
+    )
+    try:
+        evt("LTE", f"dlf decode {mode} {run_id}: {summary}")
+    except Exception:
+        pass
+    rec = {
+        "ok": ok,
+        "run_id": run_id,
+        "state": state or ("ok" if ok else "error"),
+        "mode": mode,
+        "rrc_parsed": st.get("rrc_parsed", 0),
+        "cells": st.get("cells", 0),
+        "mibs": st.get("mibs", 0),
+        "pages": st.get("pages", 0),
+    }
+    if err_msg:
+        rec["err"] = str(err_msg)[:300]
+    if st.get("db_err"):
+        rec["db_err"] = str(st.get("db_err"))[:300]
+    if st.get("decode_err"):
+        rec["decode_err"] = str(st.get("decode_err"))[:300]
+    try:
+        append_actlog({
+            "ts": time.time(),
+            "action": "decode",
+            "params": {"run_id": run_id, "phase": "complete", "mode": mode},
+            "result": rec,
+        })
+    except Exception:
+        pass
+
+
+def _run_decode_fallback(run_id, already_claimed=False):
+    if not already_claimed:
+        with _DECODE_FALLBACK_LOCK:
+            if _DECODE_FALLBACK_STATE["active"]:
+                return
+            _DECODE_FALLBACK_STATE["active"] = True
+            _DECODE_FALLBACK_STATE["run_id"] = run_id
+    started_ts = time.time()
+    try:
+        out = subprocess.run(
+            [
+                "/usr/bin/python3",
+                "-u",
+                DECODE_SCRIPT,
+                "--once",
+                "--run-id",
+                run_id,
+                "--trigger",
+                "fallback",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=DECODE_FALLBACK_TIMEOUT_S,
+        )
+        stdout_txt = out.stdout or ""
+        stderr_txt = out.stderr or ""
+        if out.returncode == 2:
+            evt("LTE", "dlf decode skipped: already in progress")
+            try:
+                append_actlog({
+                    "ts": time.time(),
+                    "action": "decode",
+                    "params": {"run_id": run_id, "phase": "complete", "mode": "fallback"},
+                    "result": {
+                        "ok": False,
+                        "busy": True,
+                        "run_id": run_id,
+                        "err": "decode already in progress",
+                    },
+                })
+            except Exception:
+                pass
+            return
+        st = _read_decode_status()
+        if isinstance(st, dict) and st.get("run_id") == run_id and st.get("state") in ("ok", "error"):
+            final_st = st
+        else:
+            finished_ts = time.time()
+            ok = out.returncode == 0
+            err_msg = None if ok else (stderr_txt.strip()[:300] or f"decode failed (exit {out.returncode})")
+            parsed_counts = {}
+            if stdout_txt.strip():
+                try:
+                    last_line = stdout_txt.strip().splitlines()[-1]
+                    parsed_obj = json.loads(last_line)
+                    if isinstance(parsed_obj, dict):
+                        parsed_counts = parsed_obj
+                except Exception:
+                    pass
+            final_st = {
+                "run_id": run_id,
+                "state": "ok" if ok else "error",
+                "trigger": "fallback",
+                "started_ts": started_ts,
+                "finished_ts": finished_ts,
+                "updated_ts": finished_ts,
+                "duration_s": round(max(0.0, finished_ts - started_ts), 3),
+                "ok": ok,
+                "err": err_msg,
+                "db_err": None,
+                "decode_err": None,
+                "rrc_parsed": parsed_counts.get("rrc_parsed", 0),
+                "cells": parsed_counts.get("cells", 0),
+                "mibs": parsed_counts.get("mibs", 0),
+                "pages": parsed_counts.get("pages", 0),
+            }
+            try:
+                _write_decode_status(final_st)
+            except Exception:
+                pass
+        _record_decode_completion(run_id, final_st, mode="fallback")
+    except Exception as e:
+        finished_ts = time.time()
+        err_st = {
+            "run_id": run_id,
+            "state": "error",
+            "trigger": "fallback",
+            "started_ts": started_ts,
+            "finished_ts": finished_ts,
+            "updated_ts": finished_ts,
+            "duration_s": round(max(0.0, finished_ts - started_ts), 3),
+            "ok": False,
+            "err": str(e)[:300],
+            "db_err": None,
+            "decode_err": str(e)[:300],
+            "rrc_parsed": 0,
+            "cells": 0,
+            "mibs": 0,
+            "pages": 0,
+        }
+        try:
+            _write_decode_status(err_st)
+        except Exception:
+            pass
+        _record_decode_completion(run_id, err_st, mode="fallback")
+    finally:
+        with _DECODE_FALLBACK_LOCK:
+            if _DECODE_FALLBACK_STATE["run_id"] == run_id:
+                _DECODE_FALLBACK_STATE["active"] = False
+                _DECODE_FALLBACK_STATE["run_id"] = None
+                _DECODE_FALLBACK_STATE["thread"] = None
+
+
+def _watch_decode_run(run_id):
+    started_mono = time.monotonic()
+    deadline = started_mono + max(1.0, float(DECODE_WATCH_TIMEOUT_S))
+    poll_s = max(0.02, float(DECODE_WATCH_POLL_S))
+    grace_s = max(0.05, float(DECODE_WAKE_GRACE_S))
+    fallback_tried = False
+    while time.monotonic() < deadline:
+        st = _read_decode_status()
+        if isinstance(st, dict) and st.get("run_id") == run_id and st.get("state") in ("ok", "error"):
+            _record_decode_completion(run_id, st, mode="wake")
+            return
+        elapsed = time.monotonic() - started_mono
+        if not fallback_tried and elapsed >= grace_s:
+            wp = _decode_wake_path()
+            is_still_queued = (
+                isinstance(st, dict)
+                and st.get("run_id") == run_id
+                and st.get("state") == "queued"
+            )
+            if is_still_queued and wp and os.path.exists(wp) and not _is_decode_lock_held():
+                fallback_tried = True
+                try:
+                    os.unlink(wp)
+                except OSError:
+                    pass
+                _run_decode_fallback(run_id, already_claimed=False)
+                return
+        if (
+            isinstance(st, dict)
+            and st.get("run_id") not in (None, run_id)
+            and st.get("state") in ("ok", "error")
+            and elapsed >= grace_s
+        ):
+            return
+        time.sleep(poll_s)
+    st = _read_decode_status()
+    if isinstance(st, dict) and st.get("run_id") == run_id and st.get("state") not in ("ok", "error"):
+        now_ts = time.time()
+        timeout_st = dict(st)
+        timeout_st.update({
+            "state": "error",
+            "ok": False,
+            "err": "decode timed out waiting for daemon",
+            "finished_ts": now_ts,
+            "updated_ts": now_ts,
+        })
+        try:
+            _write_decode_status(timeout_st)
+        except Exception:
+            pass
+        _record_decode_completion(run_id, timeout_st, mode="wake")
+
+
+def _trigger_decode_async():
+    if not _DECODE_LOCK.acquire(blocking=False):
+        evt("LTE", "dlf decode skipped: already in progress")
+        return {"ok": False, "busy": True, "err": "decode already in progress"}
+    try:
+        cur_st = _read_decode_status()
+        active, active_run_id = _is_decode_active(cur_st)
+        if active:
+            evt("LTE", "dlf decode skipped: already in progress")
+            busy_res = {"ok": False, "busy": True, "err": "decode already in progress"}
+            if active_run_id:
+                busy_res["run_id"] = active_run_id
+            return busy_res
+
+        run_id = _new_decode_run_id()
+        now_ts = time.time()
+        daemon_running = _is_lte_decode_daemon_running()
+        mode = "wake" if daemon_running else "fallback"
+        _write_decode_status({
+            "run_id": run_id,
+            "state": "queued",
+            "trigger": mode,
+            "started_ts": None,
+            "finished_ts": None,
+            "updated_ts": now_ts,
+            "ok": None,
+            "err": None,
+            "db_err": None,
+            "decode_err": None,
+            "rrc_parsed": 0,
+            "cells": 0,
+            "mibs": 0,
+            "pages": 0,
+        })
+        if daemon_running:
+            atomic_write_json(
+                _decode_wake_path(),
+                {"run_id": run_id, "ts": now_ts, "source": "action"},
+            )
+            t = threading.Thread(
+                target=_watch_decode_run,
+                args=(run_id,),
+                name="decode-watch-" + run_id,
+                daemon=True,
+            )
+            t.start()
+            evt("LTE", f"dlf decode queued (wake {run_id})")
+        else:
+            with _DECODE_FALLBACK_LOCK:
+                if _DECODE_FALLBACK_STATE["active"]:
+                    evt("LTE", "dlf decode skipped: already in progress")
+                    busy_res = {"ok": False, "busy": True, "err": "decode already in progress"}
+                    if _DECODE_FALLBACK_STATE["run_id"]:
+                        busy_res["run_id"] = _DECODE_FALLBACK_STATE["run_id"]
+                    return busy_res
+                _DECODE_FALLBACK_STATE["active"] = True
+                _DECODE_FALLBACK_STATE["run_id"] = run_id
+                t = threading.Thread(
+                    target=_run_decode_fallback,
+                    args=(run_id, True),
+                    name="decode-fallback-" + run_id,
+                    daemon=True,
+                )
+                _DECODE_FALLBACK_STATE["thread"] = t
+            t.start()
+            evt("LTE", f"dlf decode queued (fallback {run_id})")
+        return {
+            "ok": True,
+            "queued": True,
+            "run_id": run_id,
+            "state": "queued",
+            "mode": mode,
+            "msg": "queued",
+        }
+    except Exception as e:
+        return {"ok": False, "err": str(e)}
+    finally:
+        _DECODE_LOCK.release()
+
+
 def do_action(p, auth_token=None):
     if not verify_auth_token(auth_token):
         return {"ok": False, "err": "unauthorized"}
@@ -3254,27 +3696,7 @@ def do_action(p, auth_token=None):
         except Exception as e:
             return {"ok": False, "err": str(e)}
     if a == "decode":
-        if not _DECODE_LOCK.acquire(blocking=False):
-            evt("LTE", "dlf decode skipped: already in progress")
-            return {"ok": False, "busy": True, "err": "decode already in progress"}
-        try:
-            out = subprocess.run(
-                ["/usr/bin/python3", "-u", "/root/deck/lte_decode.py", "--once"],
-                capture_output=True, text=True, timeout=300)
-            stdout_txt = out.stdout or ""
-            stderr_txt = out.stderr or ""
-            if out.returncode == 2:
-                evt("LTE", "dlf decode skipped: already in progress")
-                return {"ok": False, "busy": True, "err": "decode already in progress"}
-            evt("LTE", "dlf decode: " + (stdout_txt or stderr_txt).strip()[:200])
-            if out.returncode == 0:
-                return {"ok": True, "out": stdout_txt[:500], "err": stderr_txt[:300]}
-            err_msg = stderr_txt.strip()[:300] or f"decode failed (exit {out.returncode})"
-            return {"ok": False, "returncode": out.returncode, "out": stdout_txt[:500], "err": err_msg}
-        except Exception as e:
-            return {"ok": False, "err": str(e)}
-        finally:
-            _DECODE_LOCK.release()
+        return _trigger_decode_async()
     if a == "export":
         stage_dir = None
         errors = {}
@@ -7474,6 +7896,8 @@ class H(BaseHTTPRequestHandler):
             self._send(200, json.dumps(alerts_export()))
         elif path_only == "/api/actlog":
             self._send(200, json.dumps(actlog_recent()))
+        elif path_only == "/api/decode_status":
+            self._send(200, json.dumps(decode_status()))
         elif path_only == "/api/field_prov":
             try:
                 self._send(200, json.dumps(field_prov()))
