@@ -24,7 +24,7 @@ import json
 import math
 import re
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 from . import (
     FILE_READ_MISSING,
@@ -41,6 +41,7 @@ from . import (
     VERDICT_STANDBY,
     read_regular_file_text_with_status,
 )
+from . import diag_hdlc, qrtr_qmi
 
 # Minimum cell identity, band, and signal strength fields required by Ghost Deck.
 REQUIRED_QMI_CELL_IDENTITY_FIELDS: Tuple[str, ...] = ("pci", "earfcn")
@@ -76,6 +77,13 @@ DEFAULT_MAINLINE_QMI_GLOBS: Tuple[str, ...] = (
     "/dev/cdc-wdm*",
     "/dev/wwan*qmi*",
     "/sys/bus/rpmsg/devices/*qmi*",
+    "/sys/bus/rpmsg/devices/*IPCRTR*",
+)
+DEFAULT_RPMSG_IPCRTR_GLOBS: Tuple[str, ...] = (
+    "/sys/bus/rpmsg/devices/*IPCRTR*",
+)
+DEFAULT_REMOTEPROC_GLOBS: Tuple[str, ...] = (
+    "/sys/class/remoteproc/remoteproc*",
 )
 DEFAULT_DIAG_DEVICE = "/dev/diag"
 
@@ -83,17 +91,79 @@ DEFAULT_DIAG_DEVICE = "/dev/diag"
 def scan_local_lte_endpoints(
     *,
     qmi_globs: Sequence[str] = DEFAULT_MAINLINE_QMI_GLOBS,
+    rpmsg_globs: Sequence[str] = DEFAULT_RPMSG_IPCRTR_GLOBS,
+    remoteproc_globs: Sequence[str] = DEFAULT_REMOTEPROC_GLOBS,
     diag_path: str = DEFAULT_DIAG_DEVICE,
+    qrtr_probe: Optional[Callable[[], Tuple[bool, Optional[str]]]] = None,
 ) -> Dict[str, Any]:
-    """Passively inspect local filesystem for mainline QMI and ``/dev/diag`` nodes."""
+    """Passively inspect local filesystem for mainline QMI/QRTR, remoteproc, and ``/dev/diag`` nodes."""
     qmi_nodes: List[str] = []
     for pattern in qmi_globs:
         qmi_nodes.extend(sorted(glob.glob(pattern)))
+    rpmsg_nodes: List[str] = []
+    for pattern in rpmsg_globs:
+        rpmsg_nodes.extend(sorted(glob.glob(pattern)))
+    remoteproc_nodes: List[str] = []
+    for pattern in remoteproc_globs:
+        remoteproc_nodes.extend(sorted(glob.glob(pattern)))
+
+    qmi_unique = sorted(set(qmi_nodes))
+    rpmsg_unique = sorted(set(rpmsg_nodes))
+    remoteproc_unique = sorted(set(remoteproc_nodes))
+
+    probe_fn = qrtr_qmi.probe_qrtr_support if qrtr_probe is None else qrtr_probe
+    qrtr_available, qrtr_error = probe_fn()
     diag_present = Path(diag_path).exists()
+
     return {
-        "qmi_endpoints": qmi_nodes,
+        "qmi_endpoints": qmi_unique,
+        "rpmsg_ipcrtr_endpoints": rpmsg_unique,
+        "remoteproc_nodes": remoteproc_unique,
+        "qrtr_available": bool(qrtr_available),
+        "qrtr_error": qrtr_error,
         "diag_present": diag_present,
         "diag_path": diag_path,
+    }
+
+
+def collect_live_lte_observation(
+    *,
+    diag_path: str = DEFAULT_DIAG_DEVICE,
+    qrtr_timeout_s: float = qrtr_qmi.DEFAULT_QRTR_TIMEOUT_S,
+    diag_timeout_s: float = diag_hdlc.DEFAULT_DIAG_TIMEOUT_S,
+    diag_max_bytes: int = diag_hdlc.DEFAULT_DIAG_MAX_BYTES,
+    socket_factory: Optional[Callable[[int, int], Any]] = None,
+    diag_stream: Optional[Any] = None,
+) -> Tuple[Optional[Dict[str, Any]], Dict[str, Any]]:
+    """Collect live LTE serving-cell fields over ``AF_QIPCRTR`` and ``/dev/diag`` HDLC.
+
+    Returns ``(observation, metadata)``. When ``AF_QIPCRTR`` is unsupported or no
+    QMI NAS server responds, ``observation`` is ``None`` (ZERO-MOCK).
+    """
+    qmi_res = qrtr_qmi.collect_qmi_nas_serving_cell(
+        timeout_s=qrtr_timeout_s,
+        socket_factory=socket_factory,
+    )
+    if qmi_res["status"] != STATUS_OK:
+        return None, {
+            "qmi": qmi_res,
+            "diag": None,
+        }
+
+    diag_res = diag_hdlc.collect_diag_log_counts(
+        diag_path=diag_path,
+        timeout_s=diag_timeout_s,
+        max_bytes=diag_max_bytes,
+        stream=diag_stream,
+    )
+    diag_frames = diag_res.get("diag_frames", {}) if diag_res.get("status") == STATUS_OK else {}
+    observation: Dict[str, Any] = {
+        "qmi_fields": dict(qmi_res.get("qmi_fields", {})),
+        "diag_frames": dict(diag_frames),
+    }
+    return observation, {
+        "qmi": qmi_res,
+        "diag": diag_res,
     }
 
 
@@ -158,6 +228,7 @@ def evaluate_lte_parity(
     *,
     allow_qmi_only_waiver: bool = False,
     endpoint_scan: Optional[Mapping[str, Any]] = None,
+    live_collector: Optional[Callable[[], Tuple[Optional[Dict[str, Any]], Dict[str, Any]]]] = None,
 ) -> Dict[str, Any]:
     """Evaluate mainline QMI telemetry parity against Ghost Deck ``/dev/diag`` requirements.
 
@@ -167,11 +238,25 @@ def evaluate_lte_parity(
       ``band``, ``rsrp``, ``rsrq``, ``rssi``)
     - ``diag_frames``: mapping or list indicating verified ``0xB0C0`` and ``0xB112``
       capture availability (e.g. ``{"0xB0C0": 12, "0xB112": 45}`` or ``{"0xB0C0": True}``)
+
+    When ``observation`` is ``None`` and ``AF_QIPCRTR`` is available (or
+    ``live_collector`` is supplied), attempts native QRTR QMI-NAS + ``/dev/diag``
+    collection before grading; degrades to ``STATUS_STANDBY`` with zero
+    fabricated telemetry if QRTR is unsupported or no NAS server responds.
     """
     scan = dict(endpoint_scan) if endpoint_scan is not None else scan_local_lte_endpoints()
+    live_collection_meta: Optional[Dict[str, Any]] = None
 
     if observation is None:
-        return {
+        if live_collector is not None:
+            observation, live_collection_meta = live_collector()
+        elif scan.get("qrtr_available"):
+            observation, live_collection_meta = collect_live_lte_observation(
+                diag_path=str(scan.get("diag_path", DEFAULT_DIAG_DEVICE)),
+            )
+
+    if observation is None:
+        res_standby: Dict[str, Any] = {
             "status": STATUS_STANDBY,
             "verdict": VERDICT_STANDBY,
             "reason": STANDBY_NO_LIVE_QMI_OBSERVATION,
@@ -193,6 +278,9 @@ def evaluate_lte_parity(
                 "--qmi-observation <path> to run the parity gate."
             ),
         }
+        if live_collection_meta is not None:
+            res_standby["live_collection"] = live_collection_meta
+        return res_standby
 
     qmi_fields = observation.get("qmi_fields")
     if not isinstance(qmi_fields, Mapping):
@@ -236,8 +324,13 @@ def evaluate_lte_parity(
         else:
             missing_diag_codes.append(code)
 
+    def _attach_live_meta(result: Dict[str, Any]) -> Dict[str, Any]:
+        if live_collection_meta is not None:
+            result["live_collection"] = live_collection_meta
+        return result
+
     if missing_qmi:
-        return {
+        return _attach_live_meta({
             "status": STATUS_FAIL,
             "verdict": VERDICT_FAIL_QMI_FIELDS_INCOMPLETE,
             "reason": VERDICT_FAIL_QMI_FIELDS_INCOMPLETE,
@@ -254,11 +347,11 @@ def evaluate_lte_parity(
             "detail": (
                 f"Mainline QMI observation missing required LTE fields: {', '.join(missing_qmi)}"
             ),
-        }
+        })
 
     if missing_diag_codes:
         if allow_qmi_only_waiver:
-            return {
+            return _attach_live_meta({
                 "status": STATUS_OK,
                 "verdict": VERDICT_PASS_QMI_ONLY_WAIVED,
                 "reason": VERDICT_PASS_QMI_ONLY_WAIVED,
@@ -277,8 +370,8 @@ def evaluate_lte_parity(
                     "QMI serving-cell fields satisfied and operator explicitly waived "
                     f"the /dev/diag gap ({', '.join(missing_diag_codes)})."
                 ),
-            }
-        return {
+            })
+        return _attach_live_meta({
             "status": STATUS_FAIL,
             "verdict": VERDICT_FAIL_DIAG_GAP_BLOCKING,
             "reason": VERDICT_FAIL_DIAG_GAP_BLOCKING,
@@ -297,9 +390,9 @@ def evaluate_lte_parity(
                 f"{', '.join(missing_diag_codes)} ({'; '.join(REQUIRED_DIAG_LOG_CODES[c] for c in missing_diag_codes)}). "
                 "Requires drivers/char/diag backport or explicit operator sign-off for QMI-only mode."
             ),
-        }
+        })
 
-    return {
+    return _attach_live_meta({
         "status": STATUS_OK,
         "verdict": VERDICT_PASS_QMI_AND_DIAG_PARITY,
         "reason": VERDICT_PASS_QMI_AND_DIAG_PARITY,
@@ -315,7 +408,7 @@ def evaluate_lte_parity(
             "All required LTE cell identity, band, signal strength, and "
             "0xB0C0/0xB112 broadcast/PHY telemetry requirements are satisfied."
         ),
-    }
+    })
 
 
 def load_qmi_observation_file(path: Union[str, Path]) -> Dict[str, Any]:

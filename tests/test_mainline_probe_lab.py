@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import io
 import json
 import os
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -22,9 +25,11 @@ if str(REPO_ROOT) not in sys.path:
 from deck.lab import mainline_probe as pkg
 from deck.lab.mainline_probe import (
     artifacts,
+    diag_hdlc,
     feasibility_matrix,
     lte_parity_gate,
     probe,
+    qrtr_qmi,
     ram_boot,
 )
 from deck.lab import runtime as lab_runtime
@@ -1977,6 +1982,498 @@ class TestFeasibilityMatrixAndIsolation(unittest.TestCase):
                     forbidden_exts,
                     msg=f"Proprietary/binary artifact must never be committed: {path}",
                 )
+
+    def test_dts_draft_includes_unverified_mpss_and_mpss_mem_nodes(self) -> None:
+        dts_text = pkg.DTS_DRAFT_PATH.read_text(encoding="utf-8")
+        self.assertIn("mpss_mem:", dts_text)
+        self.assertIn("&mpss", dts_text)
+        self.assertIn("memory-region = <&mpss_mem>;", dts_text)
+        self.assertIn("UNVERIFIED: confirm mpss_mem", dts_text)
+        res = artifacts.validate_dts_draft()
+        self.assertTrue(res["valid"], msg=f"DTS validation errors: {res['errors']}")
+
+
+class _FakeQrtrSocket:
+    """In-memory fake AF_QIPCRTR datagram socket for offline unit tests."""
+
+    def __init__(
+        self,
+        *,
+        responses: list[bytes],
+        local_node: int = 1,
+        raise_timeout_on_empty: bool = True,
+    ) -> None:
+        self._responses = list(responses)
+        self._local_node = local_node
+        self._raise_timeout_on_empty = raise_timeout_on_empty
+        self.sent: list[tuple[bytes, tuple[int, int]]] = []
+        self.closed = False
+        self.last_timeout: float | None = None
+
+    def getsockname(self) -> tuple[int, int]:
+        return (self._local_node, 10001)
+
+    def settimeout(self, timeout: float) -> None:
+        self.last_timeout = timeout
+
+    def sendto(self, data: bytes, addr: tuple[int, int]) -> int:
+        self.sent.append((data, addr))
+        return len(data)
+
+    def recvfrom(self, bufsize: int) -> tuple[bytes, tuple[int, int]]:
+        if self._responses:
+            pkt = self._responses.pop(0)
+            return pkt[:bufsize], (0, 0)
+        if self._raise_timeout_on_empty:
+            raise TimeoutError("fake QRTR timeout")
+        raise BlockingIOError("no packet")
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class _FakeDiagStream:
+    """In-memory fake /dev/diag stream supporting chunked reads, writes, and timeouts."""
+
+    def __init__(self, chunks: list[bytes | Exception]) -> None:
+        self._chunks = list(chunks)
+        self.written: list[bytes] = []
+
+    def write(self, data: bytes) -> int:
+        self.written.append(data)
+        return len(data)
+
+    def read(self, n: int) -> bytes:
+        if not self._chunks:
+            return b""
+        item = self._chunks.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        if len(item) <= n:
+            return item
+        self._chunks.insert(0, item[n:])
+        return item[:n]
+
+
+def _build_diag_log_frame(log_code: int, body: bytes = b"\x01\x02\x03\x04") -> bytes:
+    """Build a valid HDLC-framed DIAG_LOG_F (0x10) packet for testing."""
+    inner_len = 12 + len(body)
+    inner = struct.pack("<HHQ", inner_len, log_code, 0x1122334455667788) + body
+    outer = struct.pack("<BBH", diag_hdlc.DIAG_LOG_F, 0, inner_len) + inner
+    return diag_hdlc.hdlc_encode(outer)
+
+
+def _build_nas_serving_system_resp(txn_id: int, *, tac: int = 12345, cell_id: int = 0x01234502) -> bytes:
+    tlvs = {
+        qrtr_qmi.QMI_TLV_RESULT: struct.pack("<HH", 0, 0),
+        0x01: struct.pack("<BBBBBB", 1, 1, 1, 2, 1, 0x08),  # registered, LTE
+        0x12: struct.pack("<HH", 310, 410),
+        0x1D: struct.pack("<I", cell_id),
+        0x24: struct.pack("<H", tac),
+    }
+    return qrtr_qmi.encode_qmi_sdu(
+        qrtr_qmi.QMI_NAS_GET_SERVING_SYSTEM,
+        txn_id,
+        tlvs,
+        flags=qrtr_qmi.QMI_SDU_FLAG_RESPONSE,
+    )
+
+
+def _build_nas_signal_info_resp(
+    txn_id: int, *, rssi: int = -67, rsrq: int = -10, rsrp: int = -94, snr10: int = 145
+) -> bytes:
+    tlvs = {
+        qrtr_qmi.QMI_TLV_RESULT: struct.pack("<HH", 0, 0),
+        0x14: struct.pack("<bbhh", rssi, rsrq, rsrp, snr10),
+    }
+    return qrtr_qmi.encode_qmi_sdu(
+        qrtr_qmi.QMI_NAS_GET_SIGNAL_INFO,
+        txn_id,
+        tlvs,
+        flags=qrtr_qmi.QMI_SDU_FLAG_RESPONSE,
+    )
+
+
+def _build_nas_cell_location_resp(
+    txn_id: int,
+    *,
+    pci: int = 208,
+    earfcn: int = 3100,
+    tac: int = 12345,
+    cell_id: int = 0x01234502,
+    ext_earfcn: int | None = None,
+) -> bytes:
+    header = struct.pack(
+        "<B3sHIHHBBBB",
+        0,
+        b"\x13\x00\x14",
+        tac,
+        cell_id,
+        0xFFFF if ext_earfcn is not None else earfcn,
+        pci,
+        5,
+        2,
+        2,
+        2,
+    )
+    cell_entry = struct.pack("<Hhhhh", pci, -105, -945, -675, 20)
+    tlv_13 = header + bytes([1]) + cell_entry
+    tlvs: dict[int, bytes] = {
+        qrtr_qmi.QMI_TLV_RESULT: struct.pack("<HH", 0, 0),
+        0x13: tlv_13,
+    }
+    if ext_earfcn is not None:
+        tlvs[0x1D] = struct.pack("<I", ext_earfcn)
+    return qrtr_qmi.encode_qmi_sdu(
+        qrtr_qmi.QMI_NAS_GET_CELL_LOCATION_INFO,
+        txn_id,
+        tlvs,
+        flags=qrtr_qmi.QMI_SDU_FLAG_RESPONSE,
+    )
+
+
+class TestStatusFailClosedAndNativeCollectors(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.mkdtemp(prefix="mainline_native_collectors_")
+        self.runtime_root = os.path.join(self.tmpdir, "lab_runtime")
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def test_status_mode_propagates_parity_fail_and_exit_code_1(self) -> None:
+        env = {pkg.ENV_OPT_IN: "1", ENV_RUNTIME_ROOT: self.runtime_root}
+        diag_gap_obs = Path(self.tmpdir) / "diag_gap.json"
+        diag_gap_obs.write_text(
+            json.dumps(
+                {
+                    "qmi_fields": {
+                        "pci": 208,
+                        "earfcn": 3100,
+                        "tac": 12345,
+                        "band": "B7",
+                        "rsrp": -95,
+                        "rsrq": -10,
+                        "rssi": -68,
+                    },
+                    "diag_frames": {},
+                }
+            ),
+            encoding="utf-8",
+        )
+        incomplete_obs = Path(self.tmpdir) / "incomplete.json"
+        incomplete_obs.write_text(
+            json.dumps({"qmi_fields": {"pci": 208}, "diag_frames": {}}),
+            encoding="utf-8",
+        )
+
+        # Even on a workstation without fastboot (fb_res == STANDBY), failing parity must FAIL closed
+        with mock.patch("shutil.which", return_value=None):
+            res_gap = probe.execute_probe(
+                "status",
+                env=env,
+                qmi_observation_path=str(diag_gap_obs),
+            )
+            self.assertEqual(res_gap["status"], pkg.STATUS_FAIL)
+            self.assertEqual(res_gap["reason"], pkg.VERDICT_FAIL_DIAG_GAP_BLOCKING)
+
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = probe.main(["status", "--qmi-observation", str(incomplete_obs)], env=env)
+            self.assertEqual(rc, 1)
+            cli_data = json.loads(buf.getvalue())
+            self.assertEqual(cli_data["status"], pkg.STATUS_FAIL)
+            self.assertEqual(cli_data["reason"], pkg.VERDICT_FAIL_QMI_FIELDS_INCOMPLETE)
+
+        # Also when fastboot succeeds with an attached device, failing parity must NOT be masked as OK
+        def fake_fb_attached(argv, **_kwargs):
+            return subprocess.CompletedProcess(argv, 0, stdout="TBX704V123\tfastboot\n", stderr="")
+
+        with mock.patch("shutil.which", return_value="/usr/bin/fastboot"):
+            res_attached = probe.execute_probe(
+                "status",
+                env=env,
+                qmi_observation_path=str(diag_gap_obs),
+                runner=fake_fb_attached,
+            )
+        self.assertEqual(res_attached["status"], pkg.STATUS_FAIL)
+        self.assertEqual(res_attached["reason"], pkg.VERDICT_FAIL_DIAG_GAP_BLOCKING)
+
+    def test_scan_local_lte_endpoints_detects_rpmsg_ipcrtr_remoteproc_and_qrtr(self) -> None:
+        rpmsg_dir = Path(self.tmpdir) / "rpmsg"
+        rproc_dir = Path(self.tmpdir) / "remoteproc"
+        rpmsg_dir.mkdir()
+        rproc_dir.mkdir()
+        ipcrtr_node = rpmsg_dir / "4080000.remoteproc:glink-edge.IPCRTR.-1.-1"
+        ipcrtr_node.mkdir()
+        rproc_node = rproc_dir / "remoteproc0"
+        rproc_node.mkdir()
+        diag_file = Path(self.tmpdir) / "diag"
+        diag_file.write_text("", encoding="utf-8")
+
+        scan_msm = lte_parity_gate.scan_local_lte_endpoints(
+            qmi_globs=(str(rpmsg_dir / "*IPCRTR*"),),
+            rpmsg_globs=(str(rpmsg_dir / "*IPCRTR*"),),
+            remoteproc_globs=(str(rproc_dir / "remoteproc*"),),
+            diag_path=str(diag_file),
+            qrtr_probe=lambda: (True, None),
+        )
+        self.assertTrue(scan_msm["qrtr_available"])
+        self.assertIsNone(scan_msm["qrtr_error"])
+        self.assertEqual(scan_msm["rpmsg_ipcrtr_endpoints"], [str(ipcrtr_node)])
+        self.assertEqual(scan_msm["qmi_endpoints"], [str(ipcrtr_node)])
+        self.assertEqual(scan_msm["remoteproc_nodes"], [str(rproc_node)])
+        self.assertTrue(scan_msm["diag_present"])
+
+        # Non-QRTR host with EAFNOSUPPORT
+        def _raise_eafnosupport(_fam: int, _typ: int) -> None:
+            raise OSError(errno.EAFNOSUPPORT, "Address family not supported by protocol")
+
+        ok, err = qrtr_qmi.probe_qrtr_support(socket_factory=_raise_eafnosupport)
+        self.assertFalse(ok)
+        self.assertEqual(err, "EAFNOSUPPORT")
+
+        scan_non_qrtr = lte_parity_gate.scan_local_lte_endpoints(
+            qmi_globs=(str(Path(self.tmpdir) / "none*"),),
+            rpmsg_globs=(str(Path(self.tmpdir) / "none*"),),
+            remoteproc_globs=(str(Path(self.tmpdir) / "none*"),),
+            diag_path=str(Path(self.tmpdir) / "missing_diag"),
+            qrtr_probe=lambda: qrtr_qmi.probe_qrtr_support(socket_factory=_raise_eafnosupport),
+        )
+        self.assertFalse(scan_non_qrtr["qrtr_available"])
+        self.assertEqual(scan_non_qrtr["qrtr_error"], "EAFNOSUPPORT")
+        self.assertEqual(scan_non_qrtr["rpmsg_ipcrtr_endpoints"], [])
+        self.assertFalse(scan_non_qrtr["diag_present"])
+
+    def test_qrtr_service_lookup_and_qmi_nas_tlv_decoding(self) -> None:
+        # Packet round-trips
+        ctrl = qrtr_qmi.encode_qrtr_ctrl_pkt(
+            qrtr_qmi.QRTR_TYPE_NEW_SERVER, service=qrtr_qmi.QMI_SVC_NAS, instance=1, node=7, port=19
+        )
+        self.assertEqual(
+            qrtr_qmi.decode_qrtr_ctrl_pkt(ctrl),
+            {"cmd": qrtr_qmi.QRTR_TYPE_NEW_SERVER, "service": 3, "instance": 1, "node": 7, "port": 19},
+        )
+        with self.assertRaises(ValueError):
+            qrtr_qmi.decode_tlvs(b"\x01\x05\x00\xaa")  # truncated TLV
+
+        sentinel = qrtr_qmi.encode_qrtr_ctrl_pkt(qrtr_qmi.QRTR_TYPE_NEW_SERVER, 0, 0, 0, 0)
+        indication = qrtr_qmi.encode_qmi_sdu(
+            qrtr_qmi.QMI_NAS_GET_SERVING_SYSTEM, 99, {}, flags=qrtr_qmi.QMI_SDU_FLAG_INDICATION
+        )
+        fake_sock = _FakeQrtrSocket(
+            responses=[
+                ctrl,
+                sentinel,
+                indication,  # should be skipped while waiting for txn_id=1 response
+                _build_nas_serving_system_resp(1, tac=12345, cell_id=0x01234502),
+                _build_nas_signal_info_resp(2, rssi=-67, rsrq=-10, rsrp=-94, snr10=145),
+                _build_nas_cell_location_resp(3, pci=208, earfcn=3100, tac=12345, cell_id=0x01234502),
+            ]
+        )
+
+        res = qrtr_qmi.collect_qmi_nas_serving_cell(
+            timeout_s=0.5,
+            socket_factory=lambda fam, typ: fake_sock,
+        )
+        self.assertEqual(res["status"], pkg.STATUS_OK)
+        self.assertTrue(fake_sock.closed)
+        self.assertEqual(res["nas_server"], {"instance": 1, "node": 7, "port": 19})
+        fields = res["qmi_fields"]
+        self.assertEqual(fields["pci"], 208)
+        self.assertEqual(fields["earfcn"], 3100)
+        self.assertEqual(fields["band"], "B7")
+        self.assertEqual(fields["tac"], 12345)
+        self.assertEqual(fields["cell_id"], 0x01234502)
+        self.assertEqual(fields["enodeb"], 0x012345)
+        self.assertEqual(fields["rsrp"], -94)
+        self.assertEqual(fields["rsrq"], -10)
+        self.assertEqual(fields["rssi"], -67)
+
+        # Verify NEW_LOOKUP and DEL_LOOKUP were both sent to QRTR_PORT_CTRL
+        ctrl_cmds = [
+            qrtr_qmi.decode_qrtr_ctrl_pkt(pkt)["cmd"]
+            for pkt, addr in fake_sock.sent
+            if addr[1] == qrtr_qmi.QRTR_PORT_CTRL
+        ]
+        self.assertEqual(ctrl_cmds, [qrtr_qmi.QRTR_TYPE_NEW_LOOKUP, qrtr_qmi.QRTR_TYPE_DEL_LOOKUP])
+
+        # Verify extended 32-bit EARFCN (Band 66) decoding
+        ext_decoded = qrtr_qmi.decode_nas_cell_location_info(
+            qrtr_qmi.decode_qmi_sdu(_build_nas_cell_location_resp(1, pci=111, ext_earfcn=66786))
+        )
+        self.assertEqual(ext_decoded["earfcn"], 66786)
+        self.assertEqual(ext_decoded["band"], "B66")
+
+    def test_qrtr_eafnosupport_no_server_and_timeout_degrade_to_standby(self) -> None:
+        # 1. EAFNOSUPPORT -> STANDBY
+        def _raise_eafnosupport(_fam: int, _typ: int) -> None:
+            raise OSError(errno.EAFNOSUPPORT, "Address family not supported")
+
+        res_unsup = qrtr_qmi.collect_qmi_nas_serving_cell(socket_factory=_raise_eafnosupport)
+        self.assertEqual(res_unsup["status"], pkg.STATUS_STANDBY)
+        self.assertEqual(res_unsup["reason"], qrtr_qmi.STANDBY_QRTR_UNSUPPORTED)
+        self.assertFalse(res_unsup["qrtr_available"])
+        self.assertEqual(res_unsup["qmi_fields"], {})
+
+        # 2. No NAS server advertised -> STANDBY
+        sentinel = qrtr_qmi.encode_qrtr_ctrl_pkt(qrtr_qmi.QRTR_TYPE_NEW_SERVER, 0, 0, 0, 0)
+        sock_empty = _FakeQrtrSocket(responses=[sentinel])
+        res_no_srv = qrtr_qmi.collect_qmi_nas_serving_cell(
+            timeout_s=0.1, socket_factory=lambda _f, _t: sock_empty
+        )
+        self.assertEqual(res_no_srv["status"], pkg.STATUS_STANDBY)
+        self.assertEqual(res_no_srv["reason"], qrtr_qmi.STANDBY_NO_QMI_NAS_SERVER)
+        self.assertEqual(res_no_srv["qmi_fields"], {})
+
+        # 3. Server advertised but stalls on QMI queries -> bounded timeout STANDBY
+        ctrl = qrtr_qmi.encode_qrtr_ctrl_pkt(
+            qrtr_qmi.QRTR_TYPE_NEW_SERVER, service=qrtr_qmi.QMI_SVC_NAS, instance=0, node=3, port=8
+        )
+        sock_stall = _FakeQrtrSocket(responses=[ctrl, sentinel])
+        t0 = time.monotonic()
+        res_timeout = qrtr_qmi.collect_qmi_nas_serving_cell(
+            timeout_s=0.05, socket_factory=lambda _f, _t: sock_stall
+        )
+        elapsed = time.monotonic() - t0
+        self.assertEqual(res_timeout["status"], pkg.STATUS_STANDBY)
+        self.assertEqual(res_timeout["reason"], qrtr_qmi.STANDBY_QRTR_TIMEOUT)
+        self.assertLess(elapsed, 1.0)
+
+    def test_diag_hdlc_unescaping_log_mask_and_frame_counting(self) -> None:
+        # HDLC round-trip with 0x7E and 0x7D inside payload
+        tricky_payload = bytes([0x10, 0x00, 0x7E, 0x7D, 0x20, 0x5E, 0x5D, 0xB0, 0xC0])
+        encoded = diag_hdlc.hdlc_encode(tricky_payload)
+        self.assertTrue(encoded.endswith(bytes([diag_hdlc.HDLC_FLAG])))
+        # Inner bytes before trailing 0x7E must contain no raw 0x7E
+        self.assertNotIn(diag_hdlc.HDLC_FLAG, encoded[:-1])
+        self.assertEqual(diag_hdlc.hdlc_decode(encoded), tricky_payload)
+
+        # Corrupt CRC and truncated escape rejected
+        corrupted = bytearray(encoded)
+        corrupted[1] ^= 0xFF
+        with self.assertRaises(ValueError):
+            diag_hdlc.hdlc_decode(bytes(corrupted))
+        with self.assertRaises(ValueError):
+            diag_hdlc.hdlc_decode(bytes([0x10, 0x7D]))
+
+        # Log mask command encodes DIAG_LOG_CONFIG_F (0x73) SET_MASK (3) for equip 0xB
+        mask_cmds = diag_hdlc.build_diag_log_mask_command((0xB0C0, 0xB112))
+        self.assertEqual(len(mask_cmds), 1)
+        unframed_cmd = diag_hdlc.hdlc_decode(mask_cmds[0])
+        opcode, op, equip_id, num_items = struct.unpack_from("<B3xIII", unframed_cmd, 0)
+        self.assertEqual(opcode, diag_hdlc.DIAG_LOG_CONFIG_F)
+        self.assertEqual(op, diag_hdlc.LOG_CONFIG_SET_MASK_OP)
+        self.assertEqual(equip_id, 0xB)
+        self.assertEqual(num_items, 0x112 + 1)
+        mask_bytes = unframed_cmd[16:]
+        self.assertTrue(mask_bytes[0x0C0 // 8] & (1 << (0x0C0 % 8)))
+        self.assertTrue(mask_bytes[0x112 // 8] & (1 << (0x112 % 8)))
+
+        # Stream with 0xB0C0 (containing 0x7E/0x7D), 0xB112, unrelated 0xB0E2, and a bad CRC frame
+        f_b0c0 = _build_diag_log_frame(0xB0C0, b"\x7e\x7d\xaa\xbb")
+        f_b112_a = _build_diag_log_frame(0xB112, b"\x00\x01\x02")
+        f_b112_b = _build_diag_log_frame(0xB112, b"\x03\x04\x05")
+        f_other = _build_diag_log_frame(0xB0E2, b"\x99")
+        f_bad_crc = b"\x10\x00\x01\x02\x03\x7e"
+
+        # Test both raw HDLC stream (split mid-frame) and USER_SPACE_DATA_TYPE wrapped buffer
+        wrapped_chunk = (
+            struct.pack("<II", diag_hdlc.DIAG_USER_SPACE_DATA_TYPE, 2)
+            + struct.pack("<I", len(f_b0c0))
+            + f_b0c0
+            + struct.pack("<I", len(f_b112_a))
+            + f_b112_a
+        )
+        raw_tail = f_b112_b + f_other + f_bad_crc
+        stream = _FakeDiagStream([wrapped_chunk, raw_tail[:7], raw_tail[7:]])
+
+        res = diag_hdlc.collect_diag_log_counts(stream=stream, timeout_s=0.5)
+        self.assertEqual(res["status"], pkg.STATUS_OK)
+        self.assertEqual(res["diag_frames"], {"0xB0C0": 1, "0xB112": 2})
+        self.assertEqual(res["other_log_frames"], 1)
+        self.assertEqual(res["crc_errors"], 1)
+        self.assertEqual(res["mask_commands_sent"], 1)
+        self.assertEqual(len(stream.written), 1)
+
+        # Timeout & byte-limit bounds
+        stall_stream = _FakeDiagStream([TimeoutError("stalled")])
+        res_to = diag_hdlc.collect_diag_log_counts(stream=stall_stream, timeout_s=0.1)
+        self.assertEqual(res_to["status"], pkg.STATUS_OK)
+        self.assertTrue(res_to["timed_out"])
+        self.assertEqual(res_to["diag_frames"], {"0xB0C0": 0, "0xB112": 0})
+
+        flood_stream = _FakeDiagStream([f_b0c0 * 50])
+        res_cap = diag_hdlc.collect_diag_log_counts(stream=flood_stream, max_bytes=64, timeout_s=0.5)
+        self.assertLessEqual(res_cap["total_bytes_read"], 64)
+
+        # Missing /dev/diag degrades to STANDBY
+        res_missing = diag_hdlc.collect_diag_log_counts(
+            diag_path=os.path.join(self.tmpdir, "no_such_diag")
+        )
+        self.assertEqual(res_missing["status"], pkg.STATUS_STANDBY)
+        self.assertEqual(res_missing["reason"], diag_hdlc.STANDBY_DIAG_DEVICE_MISSING)
+
+    def test_evaluate_lte_parity_end_to_end_with_native_collectors(self) -> None:
+        ctrl = qrtr_qmi.encode_qrtr_ctrl_pkt(
+            qrtr_qmi.QRTR_TYPE_NEW_SERVER, service=qrtr_qmi.QMI_SVC_NAS, instance=0, node=1, port=5
+        )
+        sentinel = qrtr_qmi.encode_qrtr_ctrl_pkt(qrtr_qmi.QRTR_TYPE_NEW_SERVER, 0, 0, 0, 0)
+
+        def _make_live_collector(with_diag: bool):
+            def _collect():
+                fake_sock = _FakeQrtrSocket(
+                    responses=[
+                        ctrl,
+                        sentinel,
+                        _build_nas_serving_system_resp(1),
+                        _build_nas_signal_info_resp(2),
+                        _build_nas_cell_location_resp(3),
+                    ]
+                )
+                diag_stream = (
+                    _FakeDiagStream([_build_diag_log_frame(0xB0C0) + _build_diag_log_frame(0xB112)])
+                    if with_diag
+                    else None
+                )
+                return lte_parity_gate.collect_live_lte_observation(
+                    diag_path=os.path.join(self.tmpdir, "missing_diag"),
+                    socket_factory=lambda _f, _t: fake_sock,
+                    diag_stream=diag_stream,
+                )
+
+            return _collect
+
+        res_pass = lte_parity_gate.evaluate_lte_parity(
+            observation=None,
+            endpoint_scan={"qmi_endpoints": [], "qrtr_available": True, "diag_present": True},
+            live_collector=_make_live_collector(with_diag=True),
+        )
+        self.assertEqual(res_pass["status"], pkg.STATUS_OK)
+        self.assertEqual(res_pass["verdict"], pkg.VERDICT_PASS_QMI_AND_DIAG_PARITY)
+        self.assertTrue(res_pass["graduation_allowed"])
+
+        res_gap = lte_parity_gate.evaluate_lte_parity(
+            observation=None,
+            endpoint_scan={"qmi_endpoints": [], "qrtr_available": True, "diag_present": False},
+            live_collector=_make_live_collector(with_diag=False),
+        )
+        self.assertEqual(res_gap["status"], pkg.STATUS_FAIL)
+        self.assertEqual(res_gap["verdict"], pkg.VERDICT_FAIL_DIAG_GAP_BLOCKING)
+
+        # EAFNOSUPPORT live collector -> STANDBY with zero fabricated telemetry
+        def _eafnosupport_collector():
+            def _raise(_f: int, _t: int) -> None:
+                raise OSError(errno.EAFNOSUPPORT, "unsupported")
+
+            return lte_parity_gate.collect_live_lte_observation(socket_factory=_raise)
+
+        res_standby = lte_parity_gate.evaluate_lte_parity(
+            observation=None,
+            endpoint_scan={"qmi_endpoints": [], "qrtr_available": False, "qrtr_error": "EAFNOSUPPORT"},
+            live_collector=_eafnosupport_collector,
+        )
+        self.assertEqual(res_standby["status"], pkg.STATUS_STANDBY)
+        self.assertEqual(res_standby["reason"], pkg.STANDBY_NO_LIVE_QMI_OBSERVATION)
 
 
 if __name__ == "__main__":
