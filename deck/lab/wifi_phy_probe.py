@@ -15,17 +15,30 @@ Guardrails:
 """
 
 import argparse
+import errno
 import itertools
 import json
+import math
 import os
+import re
 import signal
 import socket
 import sqlite3
+import stat
 import sys
 import threading
 import time
 
 try:
+    from deck.lab.prima_con_mode import (
+        DEFAULT_CON_MODE_PATH,
+        DEFAULT_WIFI_INTERFACE,
+        argparse_interface_name,
+        default_command_runner,
+        read_con_mode,
+        read_text_no_symlink,
+        validate_interface_name,
+    )
     from deck.lab.runtime import (
         DEFAULT_JSONL_BACKUPS,
         DEFAULT_MAX_JSONL_BYTES,
@@ -55,6 +68,15 @@ except ImportError:  # pragma: no cover - direct script execution inside chroot
     _lab_dir = os.path.dirname(os.path.abspath(__file__))
     if _lab_dir not in sys.path:
         sys.path.insert(0, _lab_dir)
+    from prima_con_mode import (  # type: ignore
+        DEFAULT_CON_MODE_PATH,
+        DEFAULT_WIFI_INTERFACE,
+        argparse_interface_name,
+        default_command_runner,
+        read_con_mode,
+        read_text_no_symlink,
+        validate_interface_name,
+    )
     from runtime import (  # type: ignore
         DEFAULT_JSONL_BACKUPS,
         DEFAULT_MAX_JSONL_BYTES,
@@ -83,6 +105,9 @@ except ImportError:  # pragma: no cover - direct script execution inside chroot
 
 DEFAULT_SOCK = DEFAULT_VENDOR_WPA_SOCK
 DEFAULT_SOCK_CANDIDATES = DEFAULT_WPA_SOCK_CANDIDATES
+DEFAULT_IFACE = DEFAULT_WIFI_INTERFACE
+DEFAULT_PROC_WIRELESS = "/proc/net/wireless"
+DEFAULT_AUDIT_BUDGET_S = 4.5
 DEFAULT_DB = str(lab_runtime_path("wifi_phy_probe", "wifi_phy.db"))
 DEFAULT_LOCKFILE = str(lab_runtime_path("wifi_phy_probe", "wifi_phy_probe.lock"))
 DEFAULT_TIMEOUT = 1.5
@@ -830,6 +855,499 @@ def probe_once(
     return cycle
 
 
+_IW_STATION_HEADER_RE = re.compile(
+    r"^Station\s+([0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){5})\b"
+)
+_IW_DBM_RE = re.compile(r"(-?\d+)\s*(?:\[[^\]]*\]\s*)?dBm\b", re.IGNORECASE)
+_IW_WIDTH_RE = re.compile(r"\b(80\+80|160|80|40|20)\s*MHz\b", re.IGNORECASE)
+_IW_INT_RE = re.compile(r"(-?\d+)")
+
+
+def _parse_proc_dbm(raw_val, allow_wext_unsigned=False):
+    """Normalize a /proc/net/wireless level or noise token to integer dBm or None."""
+    if not math.isfinite(raw_val):
+        return None
+    if raw_val == 0.0 or raw_val <= -256.0:
+        return None
+    val = raw_val - 256.0 if (allow_wext_unsigned and 128.0 < raw_val <= 255.0) else raw_val
+    rounded = int(round(val))
+    return rounded if is_valid_dbm(rounded) else None
+
+
+def parse_proc_wireless(raw, iface=DEFAULT_IFACE):
+    """Parse /proc/net/wireless text for ``iface`` without inventing missing values."""
+    iface = validate_interface_name(iface)
+    base = {
+        "status": "STANDBY",
+        "reason": "INTERFACE_NOT_FOUND",
+        "interface": iface,
+        "link_quality": None,
+        "rssi": None,
+        "noise": None,
+    }
+    if not raw:
+        return base
+
+    matched_rest = None
+    for line in raw.splitlines():
+        s = line.strip()
+        if ":" not in s:
+            continue
+        dev, rest = s.split(":", 1)
+        if dev.strip() == iface:
+            matched_rest = rest
+            break
+
+    if matched_rest is None:
+        return base
+
+    parts = matched_rest.split()
+    if len(parts) < 3:
+        base["reason"] = "PROC_WIRELESS_MALFORMED"
+        return base
+
+    try:
+        if len(parts) >= 4:
+            # Standard Linux /proc/net/wireless: status, link, level, noise
+            link = float(parts[1].rstrip("."))
+            raw_level = float(parts[2].rstrip("."))
+            raw_noise = float(parts[3].rstrip("."))
+        else:
+            # Compact 3-field fallback: link, level, noise
+            link = float(parts[0].rstrip("."))
+            raw_level = float(parts[1].rstrip("."))
+            raw_noise = float(parts[2].rstrip("."))
+    except ValueError:
+        base["reason"] = "PROC_WIRELESS_MALFORMED"
+        return base
+
+    if not math.isfinite(link):
+        link = None
+    rssi = _parse_proc_dbm(raw_level, allow_wext_unsigned=(link is not None and link > 0.0))
+    noise = _parse_proc_dbm(raw_noise, allow_wext_unsigned=True)
+    is_live = rssi is not None or noise is not None
+    return {
+        "status": "LIVE" if is_live else "STANDBY",
+        "reason": "OK" if is_live else "WIFI_DISCONNECTED",
+        "interface": iface,
+        "link_quality": link,
+        "rssi": rssi,
+        "noise": noise,
+    }
+
+
+def probe_proc_wireless(proc_path=DEFAULT_PROC_WIRELESS, iface=DEFAULT_IFACE):
+    """Read-only probe of /proc/net/wireless for ``iface``."""
+    iface = validate_interface_name(iface)
+    p_str = os.fspath(proc_path)
+    raw, err = read_text_no_symlink(p_str)
+    if err is not None or raw is None:
+        if err and err.startswith("UNSAFE_SYMLINK:"):
+            reason = "UNSAFE_SYMLINK"
+        elif err and err.startswith("MISSING_FILE:"):
+            reason = "PROC_WIRELESS_UNAVAILABLE"
+        else:
+            reason = err or "PROC_WIRELESS_UNAVAILABLE"
+        return {
+            "status": "STANDBY",
+            "reason": reason,
+            "path": p_str,
+            "interface": iface,
+            "link_quality": None,
+            "rssi": None,
+            "noise": None,
+        }
+    parsed = parse_proc_wireless(raw, iface=iface)
+    parsed["path"] = p_str
+    return parsed
+
+
+def _extract_iw_width(text):
+    if not text:
+        return None
+    m = _IW_WIDTH_RE.search(text)
+    if not m:
+        return None
+    return f"{m.group(1)} MHz"
+
+
+def parse_iw_station_dump(raw):
+    """Parse ``iw dev <iface> station dump`` stdout into a list of station dicts."""
+    if not raw or not raw.strip():
+        return []
+
+    stations = []
+    current = None
+    signal_avg = None
+    tx_width = None
+    rx_width = None
+    raw_fields = set()
+
+    def _finalize():
+        nonlocal current, signal_avg, tx_width, rx_width, raw_fields
+        if current is None:
+            return
+        if current["rssi"] is None and signal_avg is not None:
+            current["rssi"] = signal_avg
+        current["width"] = _merge_ie_widths(tx_width, rx_width)
+        current["raw_fields"] = sorted(raw_fields)
+        stations.append(current)
+        current = None
+        signal_avg = None
+        tx_width = None
+        rx_width = None
+        raw_fields = set()
+
+    for line in raw.splitlines():
+        m_hdr = _IW_STATION_HEADER_RE.match(line.strip())
+        if m_hdr:
+            _finalize()
+            current = {
+                "bssid": m_hdr.group(1).lower(),
+                "rssi": None,
+                "noise": None,
+                "width": None,
+                "tx_bitrate": None,
+                "rx_bitrate": None,
+                "inactive_ms": None,
+                "connected_time_s": None,
+                "raw_fields": [],
+            }
+            continue
+        if current is None or ":" not in line:
+            continue
+        key, val = line.split(":", 1)
+        key = key.strip().lower()
+        val = val.strip()
+        if not key:
+            continue
+        raw_fields.add(key)
+
+        if key == "signal":
+            m_dbm = _IW_DBM_RE.search(val)
+            if m_dbm:
+                cand = _safe_int(m_dbm.group(1))
+                if is_valid_dbm(cand):
+                    current["rssi"] = cand
+        elif key == "signal avg":
+            m_dbm = _IW_DBM_RE.search(val)
+            if m_dbm:
+                cand = _safe_int(m_dbm.group(1))
+                if is_valid_dbm(cand):
+                    signal_avg = cand
+        elif key == "noise":
+            m_dbm = _IW_DBM_RE.search(val)
+            cand = _safe_int(m_dbm.group(1)) if m_dbm else _safe_int(val.split()[0] if val else None)
+            if is_valid_dbm(cand):
+                current["noise"] = cand
+        elif key == "tx bitrate":
+            current["tx_bitrate"] = val or None
+            tx_width = _extract_iw_width(val)
+        elif key == "rx bitrate":
+            current["rx_bitrate"] = val or None
+            rx_width = _extract_iw_width(val)
+        elif key == "inactive time":
+            m_int = _IW_INT_RE.search(val)
+            if m_int:
+                current["inactive_ms"] = _safe_int(m_int.group(1))
+        elif key == "connected time":
+            m_int = _IW_INT_RE.search(val)
+            if m_int:
+                current["connected_time_s"] = _safe_int(m_int.group(1))
+
+    _finalize()
+    return stations
+
+
+def probe_iw_station_dump(
+    iface=DEFAULT_IFACE,
+    timeout=DEFAULT_TIMEOUT,
+    command_runner=None,
+):
+    """Execute read-only ``iw dev <iface> station dump`` with a bounded timeout."""
+    iface = validate_interface_name(iface)
+    timeout = require_positive_float(timeout, "timeout")
+    runner = default_command_runner if command_runner is None else command_runner
+
+    res = runner(["iw", "dev", iface, "station", "dump"], timeout)
+    if res.timed_out:
+        return {
+            "status": "STANDBY",
+            "reason": "IW_TIMEOUT",
+            "interface": iface,
+            "station_count": 0,
+            "stations": [],
+        }
+    if res.returncode == 127:
+        return {
+            "status": "STANDBY",
+            "reason": "IW_NOT_FOUND",
+            "interface": iface,
+            "station_count": 0,
+            "stations": [],
+        }
+    if res.returncode != 0:
+        stderr_low = (res.stderr or "").lower()
+        if "no such device" in stderr_low or "not found" in stderr_low:
+            reason = "INTERFACE_NOT_FOUND"
+        else:
+            reason = f"IW_ERROR:rc={res.returncode}"
+        return {
+            "status": "STANDBY",
+            "reason": reason,
+            "interface": iface,
+            "station_count": 0,
+            "stations": [],
+        }
+
+    stations = parse_iw_station_dump(res.stdout)
+    if not stations:
+        return {
+            "status": "STANDBY",
+            "reason": "NO_ASSOCIATED_STATION",
+            "interface": iface,
+            "station_count": 0,
+            "stations": [],
+        }
+    return {
+        "status": "LIVE",
+        "reason": "OK",
+        "interface": iface,
+        "station_count": len(stations),
+        "stations": stations,
+    }
+
+
+def probe_con_mode(con_mode_path=DEFAULT_CON_MODE_PATH):
+    """Strictly read-only inspection of ``/sys/module/wlan/parameters/con_mode``.
+
+    Checks existence, symlink safety, permission bits / writability (via
+    ``stat`` + ``os.access(..., os.W_OK)`` without ever opening for write),
+    and current integer value via ``read_con_mode()``.
+    """
+    p_str = os.fspath(con_mode_path)
+    try:
+        st = os.lstat(p_str)
+    except FileNotFoundError:
+        return {
+            "status": "STANDBY",
+            "reason": "CON_MODE_MISSING",
+            "path": p_str,
+            "exists": False,
+            "readable": False,
+            "writable": False,
+            "value": None,
+            "mode": None,
+        }
+    except OSError as exc:
+        reason = "UNSAFE_SYMLINK" if exc.errno == errno.ELOOP else f"STAT_ERROR:{exc.errno}"
+        return {
+            "status": "STANDBY",
+            "reason": reason,
+            "path": p_str,
+            "exists": exc.errno != errno.ENOENT,
+            "readable": False,
+            "writable": False,
+            "value": None,
+            "mode": None,
+        }
+
+    if stat.S_ISLNK(st.st_mode):
+        return {
+            "status": "STANDBY",
+            "reason": "UNSAFE_SYMLINK",
+            "path": p_str,
+            "exists": True,
+            "readable": False,
+            "writable": False,
+            "value": None,
+            "mode": None,
+        }
+    if not stat.S_ISREG(st.st_mode):
+        return {
+            "status": "STANDBY",
+            "reason": "NOT_REGULAR_FILE",
+            "path": p_str,
+            "exists": True,
+            "readable": False,
+            "writable": False,
+            "value": None,
+            "mode": None,
+        }
+
+    mode_bits = stat.S_IMODE(st.st_mode)
+    mode_str = f"0o{mode_bits:04o}"
+    # Strictly read-only writability check: require at least one write bit in
+    # sysfs mode and os.access(..., W_OK); never open the file with O_WRONLY.
+    writable = bool(mode_bits & 0o222) and os.access(p_str, os.W_OK)
+
+    val, read_err = read_con_mode(p_str)
+    if read_err is None:
+        return {
+            "status": "LIVE",
+            "reason": "OK",
+            "path": p_str,
+            "exists": True,
+            "readable": True,
+            "writable": writable,
+            "value": val,
+            "mode": mode_str,
+        }
+
+    if read_err.startswith("INVALID_CON_MODE_VALUE:"):
+        return {
+            "status": "STANDBY",
+            "reason": read_err,
+            "path": p_str,
+            "exists": True,
+            "readable": True,
+            "writable": writable,
+            "value": None,
+            "mode": mode_str,
+        }
+
+    return {
+        "status": "STANDBY",
+        "reason": read_err,
+        "path": p_str,
+        "exists": True,
+        "readable": False,
+        "writable": writable,
+        "value": None,
+        "mode": mode_str,
+    }
+
+
+def summarize_audit_capabilities(signal_data, bss_records, iw_data=None, proc_data=None):
+    """Build deterministic OBSERVED/ABSENT capability matrix for UNVERIFIED_PRIMA_FIELDS."""
+    capabilities = {}
+    iw_stations = (iw_data or {}).get("stations") or []
+    for field, note in UNVERIFIED_PRIMA_FIELDS.items():
+        sources = []
+        if signal_data and signal_data.get(field) is not None:
+            sources.append("signal_poll")
+        if any(rec.get(field) is not None for rec in (bss_records or [])):
+            sources.append("bss")
+        if any(st.get(field) is not None for st in iw_stations):
+            sources.append("iw_station_dump")
+        if proc_data and proc_data.get(field) is not None:
+            sources.append("proc_wireless")
+        capabilities[field] = {
+            "status": "OBSERVED" if sources else "ABSENT",
+            "sources": sources,
+            "unverified_note": note,
+        }
+    return capabilities
+
+
+def run_audit(
+    sock_path=None,
+    iface=DEFAULT_IFACE,
+    proc_wireless_path=DEFAULT_PROC_WIRELESS,
+    con_mode_path=DEFAULT_CON_MODE_PATH,
+    timeout=DEFAULT_TIMEOUT,
+    max_bss=DEFAULT_MAX_BSS,
+    candidates=DEFAULT_WPA_SOCK_CANDIDATES,
+    command_runner=None,
+    audit_budget_s=DEFAULT_AUDIT_BUDGET_S,
+):
+    """Execute a strictly read-only one-shot PHY capability audit across all sources.
+
+    Probes:
+    - wpa_supplicant ``SIGNAL_POLL`` and ``BSS <bssid>`` (read-only, no DB/JSONL writes)
+    - ``iw dev <iface> station dump`` (read-only nl80211 query)
+    - ``/proc/net/wireless`` (read-only procfs inspection)
+    - ``/sys/module/wlan/parameters/con_mode`` (read-only sysfs inspection)
+    """
+    iface = validate_interface_name(iface)
+    timeout = require_positive_float(timeout, "timeout")
+    max_bss = require_int(max_bss, "max_bss", min_value=0)
+    budget_s = require_positive_float(audit_budget_s, "audit_budget_s")
+
+    t0 = time.monotonic()
+    ts = time.time()
+    deadline = t0 + budget_s
+
+    # Cap wpa_supplicant portion so iw + proc + con_mode always have budget left.
+    wpa_timeout = min(timeout, max(0.05, budget_s * 0.5))
+    wpa_deadline = t0 + max(0.1, budget_s * 0.6)
+    wpa_cycle = probe_once(
+        sock_path=sock_path,
+        db_conn=None,
+        jsonl_path=None,
+        timeout=wpa_timeout,
+        max_bss=max_bss,
+        candidates=candidates,
+        stop_check=lambda: time.monotonic() >= wpa_deadline,
+    )
+
+    remaining_for_iw = max(0.05, deadline - time.monotonic())
+    iw_data = probe_iw_station_dump(
+        iface=iface,
+        timeout=min(timeout, remaining_for_iw),
+        command_runner=command_runner,
+    )
+    proc_data = probe_proc_wireless(proc_path=proc_wireless_path, iface=iface)
+    con_mode_data = probe_con_mode(con_mode_path=con_mode_path)
+
+    signal_data = wpa_cycle["signal_poll"]
+    bss_records = wpa_cycle["bss"]
+    capabilities = summarize_audit_capabilities(
+        signal_data,
+        bss_records,
+        iw_data=iw_data,
+        proc_data=proc_data,
+    )
+    unverified_summary = {
+        field: (
+            "OBSERVED"
+            if cap["status"] == "OBSERVED"
+            else ("STANDBY:" + cap["unverified_note"])
+        )
+        for field, cap in capabilities.items()
+    }
+    bss_observed_fields = sorted(
+        {
+            field
+            for field in UNVERIFIED_PRIMA_FIELDS
+            if any(rec.get(field) is not None for rec in bss_records)
+        }
+    )
+
+    any_rf_live = any(
+        src["status"] == "LIVE" for src in (wpa_cycle, iw_data, proc_data)
+    )
+    overall_status = "LIVE" if any_rf_live else "STANDBY"
+    overall_reason = "OK" if any_rf_live else "NO_LIVE_WIFI_SOURCES"
+    latency_ms = round((time.monotonic() - t0) * 1000.0, 2)
+
+    return {
+        "schema_version": 1,
+        "mode": "audit",
+        "read_only": True,
+        "ts": ts,
+        "status": overall_status,
+        "reason": overall_reason,
+        "interface": iface,
+        "latency_ms": latency_ms,
+        "capabilities": capabilities,
+        "unverified_prima_fields": unverified_summary,
+        "con_mode": con_mode_data,
+        "probes": {
+            "wpa_supplicant": {
+                "status": wpa_cycle["status"],
+                "reason": wpa_cycle["reason"],
+                "sock_path": wpa_cycle["sock_path"],
+                "bss_count": wpa_cycle["bss_count"],
+                "signal_poll": signal_data,
+                "bss_observed_fields": bss_observed_fields,
+            },
+            "iw_station_dump": iw_data,
+            "proc_wireless": proc_data,
+        },
+    }
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(
         description="Isolated opt-in Wi-Fi PHY probe for wpa_supplicant SIGNAL_POLL and BSS <bssid>."
@@ -897,7 +1415,44 @@ def main(argv=None):
         help="max BSSIDs queried per cycle",
     )
     parser.add_argument("--once", action="store_true", help="run a single probe cycle and exit")
+    parser.add_argument(
+        "--audit",
+        action="store_true",
+        help=(
+            "run a strictly read-only one-shot PHY capability audit "
+            "(SIGNAL_POLL, BSS, iw station dump, /proc/net/wireless, con_mode), "
+            "print JSON, and exit"
+        ),
+    )
+    parser.add_argument(
+        "--iface",
+        type=argparse_interface_name,
+        default=DEFAULT_IFACE,
+        help="Wi-Fi interface name for --audit iw/proc probes (default: wlan0)",
+    )
+    parser.add_argument(
+        "--proc-wireless",
+        default=DEFAULT_PROC_WIRELESS,
+        help="/proc/net/wireless path for --audit",
+    )
+    parser.add_argument(
+        "--con-mode-path",
+        default=DEFAULT_CON_MODE_PATH,
+        help="sysfs con_mode path for read-only --audit inspection",
+    )
     args = parser.parse_args(argv)
+
+    if args.audit:
+        report = run_audit(
+            sock_path=args.sock,
+            iface=args.iface,
+            proc_wireless_path=args.proc_wireless,
+            con_mode_path=args.con_mode_path,
+            timeout=args.timeout,
+            max_bss=args.max_bss,
+        )
+        print(json.dumps(report, indent=2, allow_nan=False), flush=True)
+        return 0
 
     lock = LabInstanceLock(args.lockfile)
     lock_res = lock.try_acquire()
