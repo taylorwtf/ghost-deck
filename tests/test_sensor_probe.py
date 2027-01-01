@@ -36,6 +36,7 @@ from deck.lab.sensor_probe import (  # noqa: E402
     STATUS_STANDBY_BRIDGE_STALE,
     STATUS_STANDBY_NO_HARDWARE,
     STATUS_STANDBY_READ_ERROR,
+    STATUS_STANDBY_SENSOR_BRIDGE_REQUIRED,
     STATUS_STANDBY_SYSFS_UNAVAILABLE,
     STATUS_STOPPED,
     VALID_MOUNT_ORIENTATIONS,
@@ -45,9 +46,12 @@ from deck.lab.sensor_probe.discovery import (  # noqa: E402
     SensorActivator,
     SensorBridgeBackend,
     _read_float,
+    classify_android_sensor_type,
     classify_sensor_name,
+    parse_dumpsys_sensorservice,
     probe_hardware,
     read_iio_sample,
+    run_dumpsys_sensorservice,
 )
 from deck.lab.sensor_probe.evdev import (  # noqa: E402
     ABS_PRESSURE,
@@ -4536,6 +4540,386 @@ class TestSensorProbeNumericBoundaryValidation(unittest.TestCase):
             res_verify_bad_samples.returncode, 2, res_verify_bad_samples.stderr
         )
         self.assertIn("--min-gravity-samples", res_verify_bad_samples.stderr)
+
+
+LINEAGEOS_18_1_DUMPSYS_SENSORSERVICE_FIXTURE = """\
+Captured at: 12:34:56.900
+Sensor Device:
+Total 10 h/w sensors, 10 running 0 disabled clients:
+Sensor List:
+0x00000001) BMI160 Accelerometer      | Bosch            | ver: 1 | type: android.sensor.accelerometer(1) | perm: n/a | flags: 0x00000000
+\tcontinuous | minRate=5.00Hz | maxRate=400.00Hz | FIFO (max,reserved) = (1024, 0) events | non-wakeUp |
+\tmaxRange=78.453201 | resolution=0.002396 | power=0.180000mA
+0x00000002) BMI160 Accelerometer Wakeup | Bosch          | ver: 1 | type: android.sensor.accelerometer(1) | perm: n/a | flags: 0x00000001
+\tcontinuous | minDelay=2500us | maxDelay=200000us | maxRange=78.453201 | resolution=0.002396 | wakeUp |
+0x00000003) BMI160 Gyroscope          | Bosch            | ver: 1 | type: android.sensor.gyroscope(4) | perm: n/a | flags: 0x00000000
+\tcontinuous | minDelay=2500us | maxDelay=200000us | maxRange=34.906586 | resolution=0.001065 | non-wakeUp |
+0x00000004) AK09911 Magnetometer      | AKM              | ver: 1 | type: android.sensor.magnetic_field(2) | perm: n/a | flags: 0x00000000
+\tcontinuous | minRate=1.00Hz | maxRate=100.00Hz | maxRange=4912.000000 | resolution=0.150000 | non-wakeUp |
+0x00000005) BMP280 Pressure           | Bosch            | ver: 1 | type: android.sensor.pressure(6) | perm: n/a | flags: 0x00000000
+\tcontinuous | minDelay=20000us | maxDelay=1000000us | maxRange=1100.000000 | resolution=0.001600 | non-wakeUp |
+0x00000006) BMI160 Accelerometer Uncalibrated | Bosch    | ver: 1 | type: android.sensor.accelerometer_uncalibrated(35) | perm: n/a | flags: 0x00000000
+\tcontinuous | minRate=5.00Hz | maxRate=400.00Hz | non-wakeUp |
+0x00000007) STK3X1X Proximity         | Sensortek        | ver: 1 | type: android.sensor.proximity(8) | perm: n/a | flags: 0x00000001
+\ton-change | minDelay=0us | maxRange=5.000000 | resolution=1.000000 | wakeUp |
+0x00000008) Gravity                   | QTI              | ver: 2 | type: android.sensor.gravity(9) | perm: n/a | flags: 0x00000000
+\tcontinuous | minRate=5.00Hz | maxRate=200.00Hz | non-wakeUp |
+Fusion States:
+9-axis fusion disabled (0 clients), gyro-rate= 200.00Hz, q=< 0, 0, 0, 0 > (0), b=< 0, 0, 0 >
+Active sensors:
+BMI160 Accelerometer (handle=0x00000001, connections=1)
+BMI160 Gyroscope (handle=0x00000003, connections=1)
+Recent Sensor events:
+BMI160 Accelerometer: last 2 events
+\t 1 (ts=12345.678901234, wall=12:34:56.789) 0.12, -0.05, 9.81,
+\t 2 (ts=12345.698901234, wall=12:34:56.809) 0.11, -0.04, 9.82,
+BMI160 Gyroscope: last 1 events
+\t 1 (ts=12345.678901234, wall=12:34:56.789) 0.001, -0.002, 0.000,
+BMP280 Pressure: last 1 events
+\t 1 (ts=12345.650000000, wall=12:34:56.760) 1013.25,
+Active connections:
+"""
+
+
+class TestDumpsysSensorserviceFallback(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.mkdtemp(prefix="ghost_lab_dumpsys_")
+        self.sys_root = os.path.join(self.tmpdir, "sys")
+        self.proc_root = os.path.join(self.tmpdir, "proc")
+        self.dev_root = os.path.join(self.tmpdir, "dev")
+        self.bridge_dir = os.path.join(self.tmpdir, "sensor_bridge")
+        os.makedirs(self.sys_root, exist_ok=True)
+        os.makedirs(self.proc_root, exist_ok=True)
+        os.makedirs(os.path.join(self.dev_root, "input"), exist_ok=True)
+        _write_file(
+            os.path.join(self.proc_root, "mounts"),
+            "proc /proc proc rw 0 0\ndevtmpfs /dev devtmpfs rw 0 0\n",
+        )
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def _create_mounted_empty_sysfs(self) -> None:
+        os.makedirs(os.path.join(self.sys_root, "class", "sensors"), exist_ok=True)
+        _write_file(
+            os.path.join(self.proc_root, "mounts"),
+            f"proc /proc proc rw 0 0\nsysfs {self.sys_root} sysfs rw 0 0\n",
+        )
+
+    def test_parse_lineageos_18_1_dumpsys_sensorservice_fixture(self) -> None:
+        snap = parse_dumpsys_sensorservice(LINEAGEOS_18_1_DUMPSYS_SENSORSERVICE_FIXTURE)
+        self.assertTrue(snap.available)
+        self.assertEqual(snap.returncode, 0)
+        self.assertIsNone(snap.error)
+        self.assertEqual(len(snap.sensors), 8)
+        self.assertEqual(
+            snap.active_sensor_names,
+            ["BMI160 Accelerometer", "BMI160 Gyroscope"],
+        )
+
+        by_handle = {s.handle: s for s in snap.sensors}
+        accel = by_handle["0x00000001"]
+        self.assertEqual(accel.name, "BMI160 Accelerometer")
+        self.assertEqual(accel.vendor, "Bosch")
+        self.assertEqual(accel.version, 1)
+        self.assertEqual(accel.type_name, "android.sensor.accelerometer")
+        self.assertEqual(accel.type_id, 1)
+        self.assertEqual(accel.sensor_type, "accel")
+        self.assertAlmostEqual(accel.max_range, 78.453201, places=5)
+        self.assertAlmostEqual(accel.resolution, 0.002396, places=6)
+        self.assertEqual(accel.min_delay_us, 2500)  # derived from maxRate=400.00Hz
+        self.assertAlmostEqual(accel.min_rate_hz, 5.0, places=2)
+        self.assertAlmostEqual(accel.max_rate_hz, 400.0, places=2)
+        self.assertEqual(accel.reporting_mode, "continuous")
+        self.assertFalse(accel.wake_up)
+        self.assertTrue(accel.active)
+        self.assertEqual(len(accel.recent_events), 2)
+        self.assertEqual(accel.recent_events[0].values, [0.12, -0.05, 9.81])
+        self.assertEqual(accel.recent_events[0].unit, "m/s^2")
+        self.assertEqual(accel.recent_events[0].wall_time, "12:34:56.789")
+        self.assertAlmostEqual(accel.recent_events[0].ts_s, 12345.678901234, places=5)
+
+        gyro = by_handle["0x00000003"]
+        self.assertEqual(gyro.sensor_type, "gyro")
+        self.assertEqual(gyro.min_delay_us, 2500)
+        self.assertAlmostEqual(gyro.max_rate_hz, 400.0, places=2)
+        self.assertTrue(gyro.active)
+        self.assertEqual(len(gyro.recent_events), 1)
+        self.assertEqual(gyro.recent_events[0].values, [0.001, -0.002, 0.0])
+
+        mag = by_handle["0x00000004"]
+        self.assertEqual(mag.sensor_type, "mag")
+        self.assertEqual(mag.vendor, "AKM")
+        self.assertFalse(mag.active)
+        self.assertEqual(mag.min_delay_us, 10000)
+
+        baro = by_handle["0x00000005"]
+        self.assertEqual(baro.sensor_type, "baro")
+        self.assertAlmostEqual(baro.max_range, 1100.0, places=3)
+        self.assertAlmostEqual(baro.resolution, 0.0016, places=6)
+        self.assertEqual(len(baro.recent_events), 1)
+        self.assertEqual(baro.recent_events[0].values, [1013.25])
+        self.assertEqual(baro.recent_events[0].unit, "hPa")
+
+        # Non-primary / virtual / proximity sensors must not classify into primary hardware slots
+        self.assertIsNone(by_handle["0x00000006"].sensor_type)  # uncalibrated
+        self.assertIsNone(by_handle["0x00000007"].sensor_type)  # proximity
+        self.assertIsNone(by_handle["0x00000008"].sensor_type)  # gravity
+        self.assertIsNone(
+            classify_android_sensor_type("android.sensor.linear_acceleration", 10, "Linear Accel")
+        )
+
+    def test_run_dumpsys_missing_binary_and_timeout_and_nonzero_exit(self) -> None:
+        with mock.patch(
+            "deck.lab.sensor_probe.discovery.subprocess.run",
+            side_effect=FileNotFoundError("dumpsys not found"),
+        ):
+            missing = run_dumpsys_sensorservice(timeout_s=1.5)
+        self.assertFalse(missing.available)
+        self.assertIsNone(missing.returncode)
+        self.assertEqual(missing.error, "dumpsys_not_found")
+        self.assertEqual(missing.sensors, [])
+
+        with mock.patch(
+            "deck.lab.sensor_probe.discovery.subprocess.run",
+            side_effect=subprocess.TimeoutExpired(cmd=["dumpsys", "sensorservice"], timeout=1.5),
+        ):
+            timed_out = run_dumpsys_sensorservice(timeout_s=1.5)
+        self.assertFalse(timed_out.available)
+        self.assertIsNone(timed_out.returncode)
+        self.assertEqual(timed_out.error, "dumpsys_timeout")
+        self.assertEqual(timed_out.sensors, [])
+
+        nonzero = run_dumpsys_sensorservice(
+            timeout_s=1.0,
+            runner=lambda _cmd, _timeout: (1, "", "Can't find service: sensorservice\n"),
+        )
+        self.assertFalse(nonzero.available)
+        self.assertEqual(nonzero.returncode, 1)
+        self.assertIn("Can't find service", nonzero.error or "")
+
+        # Non-finite / bool timeout rejected
+        for bad in (float("nan"), float("inf"), float("-inf"), True, False):
+            with self.assertRaises(ValueError):
+                run_dumpsys_sensorservice(timeout_s=bad)  # type: ignore[arg-type]
+
+    def test_probe_falls_back_to_dumpsys_when_sysfs_unmounted_or_iio_absent(self) -> None:
+        captured_timeouts = []
+
+        def fake_runner(cmd: list[str], timeout_s: float) -> tuple[int, str, str]:
+            captured_timeouts.append((cmd, timeout_s))
+            return (0, LINEAGEOS_18_1_DUMPSYS_SENSORSERVICE_FIXTURE, "")
+
+        # 1. Unmounted /sys (TB-X704V default chroot) -> dumpsys fallback populates roster
+        report = run_probe(
+            sys_root=self.sys_root,
+            proc_root=self.proc_root,
+            dev_root=self.dev_root,
+            bridge_dir=self.bridge_dir,
+            dumpsys_timeout_s=2.0,
+            dumpsys_runner=fake_runner,
+        )
+        self.assertEqual(len(captured_timeouts), 1)
+        self.assertEqual(captured_timeouts[0][1], 2.0)
+        self.assertFalse(report["sysfs"]["mounted"])
+        self.assertIsNotNone(report["dumpsys_sensorservice"])
+        self.assertTrue(report["dumpsys_sensorservice"]["available"])
+        self.assertEqual(report["dumpsys_sensorservice"]["sensor_count"], 8)
+
+        # Prefers non-wakeUp BMI160 Accelerometer over Wakeup variant
+        self.assertEqual(
+            report["sensors"]["accel"]["device_name"], "BMI160 Accelerometer"
+        )
+        self.assertEqual(
+            report["sensors"]["accel"]["dumpsys_sensor"]["handle"], "0x00000001"
+        )
+        self.assertAlmostEqual(
+            report["sensors"]["accel"]["scale"], 0.002396, places=6
+        )
+        self.assertEqual(
+            report["sensors"]["accel"]["scale_source"], "dumpsys_resolution"
+        )
+        for stype in ("accel", "gyro", "mag", "baro"):
+            self.assertEqual(
+                report["sensors"][stype]["status"],
+                STATUS_STANDBY_SENSOR_BRIDGE_REQUIRED,
+            )
+            self.assertEqual(
+                report["sensors"][stype]["source_kind"],
+                "dumpsys_sensorservice",
+            )
+
+        # Verify table rendering at wide and narrow terminal widths
+        wide_table = format_inventory_table(report, width=110)
+        narrow_table = format_inventory_table(report, width=48)
+        self.assertIn("STANDBY_SENSOR_BRIDGE_REQUIRED", wide_table)
+        self.assertIn("BMI160 Accelerometer", wide_table)
+        self.assertIn("OK (8 sensors, 2 active)", wide_table)
+        self.assertIn("STANDBY_SENSOR_BRIDGE_REQUIRED", narrow_table)
+
+        # 2. Mounted /sys with no IIO/evdev nodes -> still falls back to dumpsys
+        self._create_mounted_empty_sysfs()
+        report_mounted = run_probe(
+            sys_root=self.sys_root,
+            proc_root=self.proc_root,
+            dev_root=self.dev_root,
+            bridge_dir=self.bridge_dir,
+            dumpsys_runner=fake_runner,
+        )
+        self.assertTrue(report_mounted["sysfs"]["mounted"])
+        for stype in ("accel", "gyro", "mag", "baro"):
+            self.assertEqual(
+                report_mounted["sensors"][stype]["status"],
+                STATUS_STANDBY_SENSOR_BRIDGE_REQUIRED,
+            )
+
+        # 3. enable_dumpsys_fallback=False (--no-dumpsys) skips dumpsys completely
+        calls_before = len(captured_timeouts)
+        report_no_dumpsys = run_probe(
+            sys_root=self.sys_root,
+            proc_root=self.proc_root,
+            dev_root=self.dev_root,
+            bridge_dir=self.bridge_dir,
+            enable_dumpsys_fallback=False,
+            dumpsys_runner=fake_runner,
+        )
+        self.assertEqual(len(captured_timeouts), calls_before)
+        self.assertIsNone(report_no_dumpsys["dumpsys_sensorservice"])
+        for stype in ("accel", "gyro", "mag", "baro"):
+            self.assertEqual(
+                report_no_dumpsys["sensors"][stype]["status"],
+                STATUS_STANDBY_NO_HARDWARE,
+            )
+
+    def test_probe_preserves_standby_when_dumpsys_missing_or_times_out(self) -> None:
+        # Unmounted /sys + missing dumpsys -> STANDBY_SYSFS_UNAVAILABLE
+        def raise_missing(_cmd: list[str], _timeout: float) -> tuple[int, str, str]:
+            raise FileNotFoundError("no dumpsys")
+
+        report_missing = run_probe(
+            sys_root=self.sys_root,
+            proc_root=self.proc_root,
+            dev_root=self.dev_root,
+            bridge_dir=self.bridge_dir,
+            dumpsys_runner=raise_missing,
+        )
+        self.assertFalse(report_missing["dumpsys_sensorservice"]["available"])
+        self.assertEqual(report_missing["dumpsys_sensorservice"]["error"], "dumpsys_not_found")
+        for stype in ("accel", "gyro", "mag", "baro"):
+            self.assertEqual(
+                report_missing["sensors"][stype]["status"],
+                STATUS_STANDBY_SYSFS_UNAVAILABLE,
+            )
+
+        # Mounted empty /sys + timeout -> STANDBY_NO_HARDWARE
+        self._create_mounted_empty_sysfs()
+
+        def raise_timeout(cmd: list[str], timeout: float) -> tuple[int, str, str]:
+            raise subprocess.TimeoutExpired(cmd=cmd, timeout=timeout)
+
+        report_timeout = run_probe(
+            sys_root=self.sys_root,
+            proc_root=self.proc_root,
+            dev_root=self.dev_root,
+            bridge_dir=self.bridge_dir,
+            dumpsys_runner=raise_timeout,
+        )
+        self.assertFalse(report_timeout["dumpsys_sensorservice"]["available"])
+        self.assertEqual(report_timeout["dumpsys_sensorservice"]["error"], "dumpsys_timeout")
+        for stype in ("accel", "gyro", "mag", "baro"):
+            self.assertEqual(
+                report_timeout["sensors"][stype]["status"],
+                STATUS_STANDBY_NO_HARDWARE,
+            )
+
+    def test_fusion_daemon_emits_standby_sensor_bridge_required_and_upgrades_to_bridge(self) -> None:
+        runner_calls = 0
+
+        def fake_runner(_cmd: list[str], _timeout: float) -> tuple[int, str, str]:
+            nonlocal runner_calls
+            runner_calls += 1
+            return (0, LINEAGEOS_18_1_DUMPSYS_SENSORSERVICE_FIXTURE, "")
+
+        daemon = LabFusionDaemon(
+            sys_root=self.sys_root,
+            proc_root=self.proc_root,
+            dev_root=self.dev_root,
+            bridge_dir=self.bridge_dir,
+            state_file=os.path.join(self.tmpdir, "sensor_state.json"),
+            jsonl_file=os.path.join(self.tmpdir, "sensor_fusion.jsonl"),
+            lock_file=os.path.join(self.tmpdir, "sensor_probe.lock"),
+            dumpsys_timeout_s=1.5,
+            dumpsys_runner=fake_runner,
+        )
+
+        daemon.rescan()
+        self.assertEqual(runner_calls, 1)
+        # poll_once must NOT poll dumpsys or fabricate any samples
+        self.assertEqual(daemon.poll_once(), 0)
+        self.assertEqual(runner_calls, 1)
+
+        snap = daemon.build_state_snapshot("RUNNING")
+        rec = daemon.build_jsonl_record()
+        self.assertTrue(snap["dumpsys_sensorservice"]["available"])
+        self.assertEqual(snap["dumpsys_sensorservice"]["sensor_count"], 8)
+        for stype in ("accel", "gyro", "mag", "baro"):
+            self.assertEqual(
+                snap["sensors"][stype]["status"],
+                STATUS_STANDBY_SENSOR_BRIDGE_REQUIRED,
+            )
+            self.assertEqual(
+                snap["sensors"][stype]["source_kind"], "dumpsys_sensorservice"
+            )
+            self.assertIsNone(snap["sensors"][stype]["last_sample"])
+            self.assertEqual(rec["status"][stype], STATUS_STANDBY_SENSOR_BRIDGE_REQUIRED)
+        self.assertIsNone(snap["orientation"]["pitch_deg"])
+        self.assertIsNone(snap["orientation"]["roll_deg"])
+        self.assertIsNone(snap["orientation"]["heading_deg"])
+        self.assertIsNone(snap["barometer"]["pressure_hpa"])
+
+        # Once Android SensorManager bridge appears, rescan + poll_once promotes to LIVE
+        now_ts = time.time()
+        os.makedirs(self.bridge_dir, exist_ok=True)
+        _write_file(
+            os.path.join(self.bridge_dir, "sensor_bridge.json"),
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "ts": now_ts,
+                    "source": "android_sensor_manager",
+                    "status": "LIVE",
+                    "stale_after_s": 5.0,
+                    "accel": {"x": 0.0, "y": 0.0, "z": 9.81, "unit": "m/s^2", "ts": now_ts},
+                    "gyro": {"x": 0.0, "y": 0.0, "z": 0.0, "unit": "rad/s", "ts": now_ts},
+                    "mag": {"x": 25.0, "y": 0.0, "z": -40.0, "unit": "uT", "ts": now_ts},
+                    "baro": {"pressure_hpa": 1013.25, "unit": "hPa", "ts": now_ts},
+                }
+            ),
+        )
+        daemon.rescan()
+        # Bridge is active -> dumpsys fallback is not even invoked on rescan
+        self.assertEqual(runner_calls, 1)
+        self.assertGreater(daemon.poll_once(now=now_ts + 0.05), 0)
+        snap_live = daemon.build_state_snapshot("RUNNING")
+        for stype in ("accel", "gyro", "mag", "baro"):
+            self.assertEqual(snap_live["sensors"][stype]["status"], STATUS_LIVE)
+            self.assertEqual(snap_live["sensors"][stype]["source_kind"], "android_bridge")
+
+    def test_probe_cli_dumpsys_flags_and_validation(self) -> None:
+        parsed = build_probe_arg_parser().parse_args(
+            ["--dumpsys-timeout", "2.5", "--no-dumpsys"]
+        )
+        self.assertAlmostEqual(parsed.dumpsys_timeout, 2.5)
+        self.assertTrue(parsed.no_dumpsys)
+
+        for bad in ("nan", "inf", "-inf", "0", "-1"):
+            buf = io.StringIO()
+            with contextlib.redirect_stderr(buf):
+                with mock.patch("deck.lab.sensor_probe.probe.run_probe") as mock_run:
+                    with self.assertRaises(SystemExit) as cm:
+                        probe_main(["--dumpsys-timeout", bad])
+                    self.assertEqual(cm.exception.code, 2, f"--dumpsys-timeout={bad}")
+                    mock_run.assert_not_called()
 
 
 if __name__ == "__main__":

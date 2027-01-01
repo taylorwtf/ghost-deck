@@ -12,13 +12,14 @@ import argparse
 import json
 import os
 import sys
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 if __package__ in (None, ""):
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))))
 
 from deck.lab.sensor_probe import (
     DEFAULT_BRIDGE_STALE_SEC,
+    DEFAULT_DUMPSYS_TIMEOUT_SEC,
     SENSOR_TYPES,
     STATUS_READY,
     STATUS_STANDBY_ENABLE_FAILED,
@@ -42,6 +43,7 @@ from deck.lab.terminal_layout import (
 try:
     from deck.lab.validation import (
         argparse_finite_float,
+        argparse_positive_float,
         require_bounded_float,
         require_finite_float,
     )
@@ -51,6 +53,7 @@ except ImportError:  # pragma: no cover - direct script execution inside chroot
         sys.path.append(_lab_dir)
     from validation import (  # type: ignore
         argparse_finite_float,
+        argparse_positive_float,
         require_bounded_float,
         require_finite_float,
     )
@@ -70,6 +73,18 @@ def format_inventory_table(report: Dict[str, Any], width: Optional[int] = None) 
     else:
         bridge_val = "DISABLED (sysfs-only mode)"
 
+    dumpsys = report.get("dumpsys_sensorservice")
+    if isinstance(dumpsys, dict):
+        if dumpsys.get("available"):
+            dumpsys_val = (
+                f"OK ({dumpsys.get('sensor_count', 0)} sensors, "
+                f"{len(dumpsys.get('active_sensor_names') or [])} active)"
+            )
+        else:
+            dumpsys_val = f"UNAVAILABLE ({dumpsys.get('error') or 'unavailable'})"
+    else:
+        dumpsys_val = "NOT INVOKED"
+
     lines: List[str] = []
     lines.extend(
         render_banner(
@@ -84,6 +99,7 @@ def format_inventory_table(report: Dict[str, Any], width: Optional[int] = None) 
             f"{'OK' if sysfs['mounted'] else 'UNAVAILABLE'} ({sysfs['sys_root']} - {sysfs['reason']})",
         ),
         ("android brg", bridge_val),
+        ("dumpsys", dumpsys_val),
         ("input devs", len(report["discovered_input_devices"])),
         ("sysfs nodes", len(report["discovered_sysfs_sensors"])),
         ("iio devices", len(report["discovered_iio_devices"])),
@@ -93,12 +109,12 @@ def format_inventory_table(report: Dict[str, Any], width: Optional[int] = None) 
 
     columns = [
         TableColumn("sensor", "SENSOR", min_width=6, max_width=8, weight=1, wrap=False),
-        TableColumn("status", "STATUS", min_width=10, max_width=28, weight=3, wrap=True),
+        TableColumn("status", "STATUS", min_width=10, max_width=30, weight=3, wrap=True),
         TableColumn(
             "source",
             "SOURCE",
             min_width=14 if tier == TIER_WIDE else 8,
-            max_width=14,
+            max_width=21,
             weight=2,
             wrap=True,
         ),
@@ -108,11 +124,16 @@ def format_inventory_table(report: Dict[str, Any], width: Optional[int] = None) 
     rows: List[Dict[str, Any]] = []
     for stype in SENSOR_TYPES:
         s = report["sensors"][stype]
+        ds = s.get("dumpsys_sensor")
+        ds_node = None
+        if isinstance(ds, dict) and ds.get("name"):
+            ds_node = f"{ds['name']} ({ds['handle']})" if ds.get("handle") else ds["name"]
         node_info = (
             s.get("bridge_path")
             or s["iio_device_path"]
             or s["evdev_path"]
             or s["sysfs_enable_path"]
+            or ds_node
             or "-"
         )
         scale_str = f"{s['scale']:.6g} ({s['scale_source']})"
@@ -123,8 +144,21 @@ def format_inventory_table(report: Dict[str, Any], width: Optional[int] = None) 
             "scale": scale_str,
             "node": node_info,
         }
+        notes = []
         if s["sysfs_enable_path"]:
-            row["_notes"] = [("enable", s["sysfs_enable_path"])]
+            notes.append(("enable", s["sysfs_enable_path"]))
+        if isinstance(ds, dict):
+            ds_parts = []
+            if ds.get("vendor"):
+                ds_parts.append(f"vendor={ds['vendor']}")
+            if ds.get("max_range") is not None:
+                ds_parts.append(f"maxRange={ds['max_range']}")
+            if ds.get("min_delay_us") is not None:
+                ds_parts.append(f"minDelay={ds['min_delay_us']}us")
+            if ds_parts:
+                notes.append(("dumpsys", ", ".join(ds_parts)))
+        if notes:
+            row["_notes"] = notes
         rows.append(row)
 
     lines.extend(
@@ -180,9 +214,15 @@ def run_probe(
     bridge_stale_sec: float = DEFAULT_BRIDGE_STALE_SEC,
     backend_mode: str = "auto",
     now: Optional[float] = None,
+    dumpsys_timeout_s: float = DEFAULT_DUMPSYS_TIMEOUT_SEC,
+    enable_dumpsys_fallback: bool = True,
+    dumpsys_runner: Optional[Callable[[List[str], float], Tuple[int, str, str]]] = None,
 ) -> Dict[str, Any]:
     validated_bridge_stale_sec = require_bounded_float(
         bridge_stale_sec, "bridge_stale_sec", min_value=0.1, clamp=True
+    )
+    validated_dumpsys_timeout_s = require_bounded_float(
+        dumpsys_timeout_s, "dumpsys_timeout_s", min_value=0.1, clamp=True
     )
     validated_now = require_finite_float(now, "now") if now is not None else None
     inventory = probe_hardware(
@@ -193,6 +233,9 @@ def run_probe(
         bridge_stale_sec=validated_bridge_stale_sec,
         backend_mode=backend_mode,
         now=validated_now,
+        dumpsys_timeout_s=validated_dumpsys_timeout_s,
+        enable_dumpsys_fallback=enable_dumpsys_fallback,
+        dumpsys_runner=dumpsys_runner,
     )
     report = inventory.to_dict()
 
@@ -252,7 +295,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--backend",
         choices=("auto", "sysfs", "bridge"),
         default="auto",
-        help="Discovery backend mode: auto (sysfs/evdev + bridge), sysfs, or bridge.",
+        help="Discovery backend mode: auto (sysfs/evdev + bridge + dumpsys fallback), sysfs, or bridge.",
+    )
+    parser.add_argument(
+        "--dumpsys-timeout",
+        type=argparse_positive_float,
+        default=DEFAULT_DUMPSYS_TIMEOUT_SEC,
+        help="Timeout in seconds for read-only dumpsys sensorservice fallback probe.",
+    )
+    parser.add_argument(
+        "--no-dumpsys",
+        action="store_true",
+        help="Disable read-only dumpsys sensorservice fallback when /sys or IIO nodes are absent.",
     )
     parser.add_argument(
         "--test-enable",
@@ -282,6 +336,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         bridge_dir=args.bridge_dir,
         bridge_stale_sec=args.bridge_stale_sec,
         backend_mode=args.backend,
+        dumpsys_timeout_s=args.dumpsys_timeout,
+        enable_dumpsys_fallback=not args.no_dumpsys,
     )
     if args.output:
         atomic_write_json(args.output, report)
