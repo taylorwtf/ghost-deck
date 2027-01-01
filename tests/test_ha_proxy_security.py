@@ -1095,6 +1095,7 @@ setImmediate(() => {
                 parsed,
                 {
                     "ok": False,
+                    "reason": "ha_auth_rejected",
                     "err": "Home Assistant authentication failed",
                     "upstream_status": upstream_code,
                 },
@@ -1415,6 +1416,154 @@ function makeIndexEnv(fetchImpl, metaToken) {
             timeout=10,
         )
         self.assertEqual(proc.returncode, 0, f"Node realm-gated auth test failed:\n{proc.stdout}\n{proc.stderr}")
+
+    def test_ham_structured_error_reasons_on_502_and_503(self):
+        # 1. Missing token -> 503 with reason=ha_token_missing and no path/token leak
+        missing_path = os.path.join(self.tmpdir, "secret_dir", "no_token_here")
+        deck_server.HA_TOKEN_FILE = missing_path
+        status, _, body = self._request(self.deck_srv.server_port, "GET", "/ham/api/states?scope=map")
+        self.assertEqual(status, 503)
+        parsed = json.loads(body.decode("utf-8"))
+        self.assertFalse(parsed["ok"])
+        self.assertEqual(parsed["reason"], "ha_token_missing")
+        self.assertNotIn(missing_path, body.decode("utf-8"))
+        self.assertNotIn(self.marker_token, body.decode("utf-8"))
+
+        # Restore token file
+        deck_server.HA_TOKEN_FILE = self.token_file
+
+        # 2. Upstream 502/503 -> preserves status and returns reason=ha_http_error
+        for code in (502, 503):
+            MockHAHandler.next_response = (code, {"Content-Type": "text/plain"}, b"raw upstream traceback SECRET")
+            status, _, body = self._request(self.deck_srv.server_port, "GET", "/ham/api/states?scope=map")
+            self.assertEqual(status, code)
+            parsed = json.loads(body.decode("utf-8"))
+            self.assertFalse(parsed["ok"])
+            self.assertEqual(parsed["reason"], "ha_http_error")
+            self.assertEqual(parsed["upstream_status"], code)
+            self.assertNotIn("SECRET", body.decode("utf-8"))
+
+        # 3. Upstream unreachable -> 502 with reason=ha_unreachable and no raw exception/token leak
+        MockHAHandler.next_response = None
+        closed_srv = ThreadingHTTPServer(("127.0.0.1", 0), MockHAHandler)
+        dead_port = closed_srv.server_port
+        closed_srv.server_close()
+        deck_server.HA_URL = f"http://127.0.0.1:{dead_port}"
+        status, _, body = self._request(self.deck_srv.server_port, "GET", "/ham/api/states?scope=map")
+        self.assertEqual(status, 502)
+        parsed = json.loads(body.decode("utf-8"))
+        self.assertFalse(parsed["ok"])
+        self.assertEqual(parsed["reason"], "ha_unreachable")
+        self.assertNotIn("Traceback", body.decode("utf-8"))
+        self.assertNotIn(self.marker_token, body.decode("utf-8"))
+
+    def test_ham_health_authorization_and_reachability_contract(self):
+        # 1. Unauthenticated remote client gets 401 with ghost-deck realm
+        status, headers, body = self._request(
+            self.remote_srv.server_port,
+            "GET",
+            "/ham/health",
+            auth=False,
+        )
+        self.assertEqual(status, 401)
+        hdr_lower = {k.lower(): v for k, v in headers.items()}
+        self.assertEqual(hdr_lower.get("www-authenticate"), 'Bearer realm="ghost-deck"')
+        self.assertNotIn(self.marker_token.encode("utf-8"), body)
+
+        # 2. Remote client with DECK_KIOSK_TOKEN configured requires valid kiosk token (403 without)
+        os.environ["DECK_KIOSK_TOKEN"] = "kiosk-health-secret"
+        try:
+            status, _, _ = self._request(self.remote_srv.server_port, "GET", "/ham/health")
+            self.assertEqual(status, 403)
+            status, _, _ = self._request(
+                self.remote_srv.server_port,
+                "GET",
+                "/ham/health",
+                headers={"X-Deck-Kiosk-Token": "wrong"},
+            )
+            self.assertEqual(status, 403)
+            status, headers, body = self._request(
+                self.remote_srv.server_port,
+                "GET",
+                "/ham/health",
+                headers={"X-Deck-Kiosk-Token": "kiosk-health-secret"},
+            )
+            self.assertEqual(status, 200)
+            parsed = json.loads(body.decode("utf-8"))
+            self.assertTrue(parsed["ok"])
+            self.assertTrue(parsed["reachable"])
+            self.assertEqual(parsed["reason"], "ok")
+            self.assertEqual(headers.get("Cache-Control"), "no-store")
+        finally:
+            os.environ.pop("DECK_KIOSK_TOKEN", None)
+
+        # 3. POST /ham/health is rejected (403)
+        status, _, _ = self._request(self.deck_srv.server_port, "POST", "/ham/health", body=b"{}")
+        self.assertEqual(status, 403)
+
+        # 4. Upstream 200 -> 200 ok, hits /api/ with server HA token
+        MockHAHandler.recorded_requests.clear()
+        status, headers, body = self._request(
+            self.deck_srv.server_port,
+            "GET",
+            "/ham/health",
+            headers={"Authorization": "Bearer SPOOFED"},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(headers.get("Cache-Control"), "no-store")
+        parsed = json.loads(body.decode("utf-8"))
+        self.assertEqual(parsed["ok"], True)
+        self.assertEqual(parsed["reachable"], True)
+        self.assertEqual(parsed["reason"], "ok")
+        self.assertEqual(len(MockHAHandler.recorded_requests), 1)
+        self.assertEqual(MockHAHandler.recorded_requests[0]["path"], "/api/")
+        self.assertEqual(MockHAHandler.recorded_requests[0]["authorization"], f"Bearer {self.marker_token}")
+
+        # 5. Missing HA token -> 503 ha_token_missing
+        deck_server.HA_TOKEN_FILE = os.path.join(self.tmpdir, "missing_health_token")
+        status, _, body = self._request(self.deck_srv.server_port, "GET", "/ham/health")
+        self.assertEqual(status, 503)
+        parsed = json.loads(body.decode("utf-8"))
+        self.assertEqual(parsed["ok"], False)
+        self.assertEqual(parsed["reachable"], False)
+        self.assertEqual(parsed["reason"], "ha_token_missing")
+        deck_server.HA_TOKEN_FILE = self.token_file
+
+        # 6. Upstream 401 -> 502 ha_auth_rejected without WWW-Authenticate
+        MockHAHandler.next_response = (
+            401,
+            {"Content-Type": "application/json", "WWW-Authenticate": 'Bearer realm="home-assistant"'},
+            b'{"message":"bad token"}',
+        )
+        status, headers, body = self._request(self.deck_srv.server_port, "GET", "/ham/health")
+        self.assertEqual(status, 502)
+        self.assertNotIn("www-authenticate", {k.lower() for k in headers})
+        parsed = json.loads(body.decode("utf-8"))
+        self.assertEqual(parsed["reachable"], False)
+        self.assertEqual(parsed["reason"], "ha_auth_rejected")
+        self.assertEqual(parsed["upstream_status"], 401)
+
+        # 7. Upstream 500 -> 502 ha_http_error
+        MockHAHandler.next_response = (500, {"Content-Type": "text/plain"}, b"boom")
+        status, _, body = self._request(self.deck_srv.server_port, "GET", "/ham/health")
+        self.assertEqual(status, 502)
+        parsed = json.loads(body.decode("utf-8"))
+        self.assertEqual(parsed["reachable"], False)
+        self.assertEqual(parsed["reason"], "ha_http_error")
+        self.assertEqual(parsed["upstream_status"], 500)
+
+        # 8. Upstream unreachable -> 502 ha_unreachable
+        MockHAHandler.next_response = None
+        closed_srv = ThreadingHTTPServer(("127.0.0.1", 0), MockHAHandler)
+        dead_port = closed_srv.server_port
+        closed_srv.server_close()
+        deck_server.HA_URL = f"http://127.0.0.1:{dead_port}"
+        status, _, body = self._request(self.deck_srv.server_port, "GET", "/ham/health")
+        self.assertEqual(status, 502)
+        parsed = json.loads(body.decode("utf-8"))
+        self.assertEqual(parsed["reachable"], False)
+        self.assertEqual(parsed["reason"], "ha_unreachable")
+        self.assertNotIn(self.marker_token, body.decode("utf-8"))
 
 
 if __name__ == "__main__":

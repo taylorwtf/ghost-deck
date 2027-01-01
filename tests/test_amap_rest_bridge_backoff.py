@@ -2769,6 +2769,460 @@ function makeHarness(opts) {
             f"RestBridge poll watchdog Node.js test failed:\n{proc.stdout}\n{proc.stderr}",
         )
 
+    def test_structured_proxy_reasons_and_retry_now_backoff_reset(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not available")
+
+        js_test = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+const src = fs.readFileSync(process.argv[1], "utf8");
+const rbStart = src.indexOf("class RestBridge {");
+const rbEnd = src.indexOf("class HassBridge {");
+assert(rbStart > 0 && rbEnd > rbStart, "Could not locate RestBridge class");
+const restBridgeCode = src.slice(rbStart, rbEnd) + "\nmodule.exports = RestBridge;";
+
+function flushMicrotasks() {
+  return new Promise((r) => setImmediate(r))
+    .then(() => new Promise((r) => setImmediate(r)))
+    .then(() => new Promise((r) => setImmediate(r)));
+}
+
+function makeHeaders(map) {
+  return { get: (k) => map[k] || map[k.toLowerCase()] || null };
+}
+
+const store = { amap_origin: "http://127.0.0.1:8400/ham" };
+const localStorage = {
+  getItem: (k) => (Object.prototype.hasOwnProperty.call(store, k) ? store[k] : null),
+  setItem: (k, v) => { store[k] = String(v); },
+  removeItem: (k) => { delete store[k]; },
+};
+
+let nextTimerId = 1;
+const timers = new Map();
+const scheduledDelays = [];
+const fetchCalls = [];
+let fetchHandler = () => Promise.resolve({
+  ok: false,
+  status: 503,
+  headers: makeHeaders({}),
+  json: () => Promise.resolve({ ok: false, reason: "ha_token_missing", err: "Home Assistant token unavailable" }),
+});
+
+const sandbox = {
+  localStorage,
+  document: { hidden: false, addEventListener: () => {} },
+  location: { origin: "http://127.0.0.1:8400", search: "?kiosk=1" },
+  URLSearchParams,
+  fetch: (url, init) => {
+    fetchCalls.push({ url, init });
+    return fetchHandler(url, init);
+  },
+  WebSocket: class {},
+  setTimeout: (fn, delay) => {
+    const id = nextTimerId++;
+    timers.set(id, { fn, delay });
+    scheduledDelays.push(delay);
+    return id;
+  },
+  clearTimeout: (id) => { timers.delete(id); },
+  setInterval: () => { throw new Error("setInterval banned"); },
+  clearInterval: () => {},
+  module: { exports: null },
+};
+
+vm.runInNewContext(restBridgeCode, sandbox);
+const RestBridge = sandbox.module.exports;
+
+const connCalls = [];
+const core = {
+  states: {},
+  connMeta: null,
+  lastSyncAt: null,
+  setBridge: () => {},
+  setConn: (label, warn, meta) => {
+    core.connMeta = meta || null;
+    connCalls.push({ label, warn: !!warn, meta: meta || null });
+  },
+  setStates: (m) => { core.states = m; },
+  L: { rooms: [], lights: [] },
+  paint: () => {},
+  toast: () => {},
+};
+
+function fireNextTimer() {
+  const first = timers.entries().next();
+  assert(!first.done, "Expected pending timer");
+  const [id, entry] = first.value;
+  timers.delete(id);
+  entry.fn();
+  return entry.delay;
+}
+
+(async () => {
+  // 1. Structured ha_token_missing
+  const bridge = new RestBridge(core);
+  bridge.pullLayout = () => { bridge._layoutPulled = true; };
+  await flushMicrotasks();
+  assert.strictEqual(bridge.lastErrorReason, "ha_token_missing");
+  assert.strictEqual(bridge.lastSyncAt, null);
+  let last = connCalls[connCalls.length - 1];
+  assert.strictEqual(last.meta.reason, "ha_token_missing");
+  assert.strictEqual(last.meta.title, "HA token missing");
+  assert.strictEqual(last.meta.lastSyncAt, null);
+
+  // 2. Structured ha_unreachable
+  fetchHandler = () => Promise.resolve({
+    ok: false,
+    status: 502,
+    headers: makeHeaders({}),
+    json: () => Promise.resolve({ ok: false, reason: "ha_unreachable", err: "Home Assistant unreachable" }),
+  });
+  fireNextTimer();
+  await flushMicrotasks();
+  assert.strictEqual(bridge.lastErrorReason, "ha_unreachable");
+  last = connCalls[connCalls.length - 1];
+  assert.strictEqual(last.meta.reason, "ha_unreachable");
+  assert.strictEqual(last.meta.title, "HA unreachable");
+
+  // 3. Structured ha_auth_rejected vs Deck 401
+  fetchHandler = () => Promise.resolve({
+    ok: false,
+    status: 502,
+    headers: makeHeaders({}),
+    json: () => Promise.resolve({
+      ok: false,
+      reason: "ha_auth_rejected",
+      err: "Home Assistant authentication failed",
+      upstream_status: 401,
+    }),
+  });
+  fireNextTimer();
+  await flushMicrotasks();
+  assert.strictEqual(bridge.lastErrorReason, "ha_auth_rejected");
+  last = connCalls[connCalls.length - 1];
+  assert.strictEqual(last.meta.reason, "ha_auth_rejected");
+  assert.strictEqual(last.meta.title, "HA auth rejected");
+  assert.strictEqual(last.meta.status, 401);
+
+  fetchHandler = () => Promise.resolve({
+    ok: false,
+    status: 401,
+    headers: makeHeaders({ "WWW-Authenticate": 'Bearer realm="ghost-deck"' }),
+    json: () => Promise.resolve({ ok: false, err: "unauthorized" }),
+  });
+  fireNextTimer();
+  await flushMicrotasks();
+  assert.strictEqual(bridge.lastErrorReason, "deck_auth_required");
+  last = connCalls[connCalls.length - 1];
+  assert.strictEqual(last.meta.reason, "deck_auth_required");
+  assert.strictEqual(last.meta.title, "Deck auth required");
+
+  // 4. retryNow() resets backoff (failCount was 4 -> 16s delay) and triggers immediate poll
+  assert.strictEqual(bridge.failCount, 4);
+  assert.strictEqual(scheduledDelays[scheduledDelays.length - 1], 16000);
+  const callsBeforeRetry = fetchCalls.length;
+  fetchHandler = () => Promise.resolve({
+    ok: false,
+    status: 502,
+    headers: makeHeaders({}),
+    json: () => Promise.resolve({ ok: false, reason: "ha_http_error", err: "upstream boom", upstream_status: 503 }),
+  });
+  await bridge.retryNow();
+  await flushMicrotasks();
+  assert.strictEqual(fetchCalls.length, callsBeforeRetry + 1, "retryNow must trigger immediate fetch");
+  assert.strictEqual(bridge.failCount, 1, "retryNow must reset backoff failCount before probing");
+  assert.strictEqual(scheduledDelays[scheduledDelays.length - 1], 2000, "Failed retryNow restarts backoff at 2000ms");
+  assert.strictEqual(bridge.lastErrorReason, "ha_http_error");
+
+  // 5. Successful retryNow() recovers and records lastSyncAt
+  fetchHandler = () => Promise.resolve({
+    ok: true,
+    status: 200,
+    headers: makeHeaders({ ETag: '"etag-retry-ok"' }),
+    json: () => Promise.resolve([{ entity_id: "light.kitchen_ki1", state: "on", attributes: { brightness: 180 } }]),
+  });
+  await bridge.retryNow();
+  await flushMicrotasks();
+  assert.strictEqual(bridge.connected, true);
+  assert.strictEqual(bridge.lastErrorReason, null);
+  assert.ok(typeof bridge.lastSyncAt === "number" && bridge.lastSyncAt > 0, "lastSyncAt must be recorded on sync");
+  assert.strictEqual(core.lastSyncAt, bridge.lastSyncAt);
+  const syncTs = bridge.lastSyncAt;
+
+  // 6. Mid-session failure preserves lastSyncAt in connMeta and clears _etag
+  fetchHandler = () => Promise.resolve({
+    ok: false,
+    status: 502,
+    headers: makeHeaders({}),
+    json: () => Promise.resolve({ ok: false, reason: "ha_unreachable", err: "Home Assistant unreachable" }),
+  });
+  fireNextTimer();
+  await flushMicrotasks();
+  assert.strictEqual(bridge.connected, false);
+  assert.strictEqual(bridge._etag, null);
+  last = connCalls[connCalls.length - 1];
+  assert.strictEqual(last.meta.reason, "ha_unreachable");
+  assert.strictEqual(last.meta.lastSyncAt, syncTs);
+})().catch((e) => {
+  console.error(e);
+  process.exit(1);
+});
+"""
+        proc = subprocess.run(
+            [node, "-e", js_test, AMAP_JS],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(
+            proc.returncode,
+            0,
+            f"Structured proxy reason & retryNow Node.js test failed:\n{proc.stdout}\n{proc.stderr}",
+        )
+
+    def test_chromium_offline_banner_degraded_canvas_and_retry_recovery(self):
+        try:
+            from playwright.sync_api import sync_playwright
+        except ImportError:
+            self.skipTest("playwright not available")
+
+        tmpdir = tempfile.mkdtemp(prefix="ghost_deck_offline_ui_test_")
+        token_file = os.path.join(tmpdir, "ha_token")
+        # Start with empty token file to trigger boot outage with ha_token_missing (503)
+        with open(token_file, "w", encoding="utf-8") as f:
+            f.write("")
+
+        ha_state = {
+            "online": True,
+            "kitchen_on": True,
+        }
+
+        class ControlledHAHandler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                if not ha_state["online"]:
+                    self.connection.close()
+                    return
+                if self.path == "/api/states":
+                    payload = [
+                        {
+                            "entity_id": "light.kitchen_ki1",
+                            "state": "on" if ha_state["kitchen_on"] else "off",
+                            "attributes": {
+                                "friendly_name": "Kitchen 1",
+                                "brightness": 210,
+                                "supported_color_modes": ["brightness"],
+                            },
+                        },
+                        {
+                            "entity_id": "light.living_room_lr1",
+                            "state": "on",
+                            "attributes": {
+                                "friendly_name": "Living 1",
+                                "brightness": 180,
+                                "supported_color_modes": ["hs"],
+                                "hs_color": [35, 45],
+                            },
+                        },
+                    ]
+                    raw = json.dumps(payload).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
+                if self.path == "/api/":
+                    raw = b'{"message":"API running."}'
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+        orig_token_file = deck_server.HA_TOKEN_FILE
+        orig_ha_url = deck_server.HA_URL
+        orig_auth_token = deck_server.AUTH_TOKEN
+        orig_kiosk_token = os.environ.get("DECK_KIOSK_TOKEN")
+        os.environ.pop("DECK_KIOSK_TOKEN", None)
+
+        mock_ha = ThreadingHTTPServer(("127.0.0.1", 0), ControlledHAHandler)
+        mock_ha_thread = threading.Thread(target=mock_ha.serve_forever, daemon=True)
+        mock_ha_thread.start()
+
+        deck_token = "test-deck-token-offline-ui"
+        deck_server.AUTH_TOKEN = deck_token
+        deck_server.HA_TOKEN_FILE = token_file
+        deck_server.HA_URL = f"http://127.0.0.1:{mock_ha.server_port}"
+
+        deck_srv = ThreadingHTTPServer(("127.0.0.1", 0), deck_server.H)
+        deck_thread = threading.Thread(target=deck_srv.serve_forever, daemon=True)
+        deck_thread.start()
+
+        try:
+            with sync_playwright() as pw:
+                chrome_path = "/usr/bin/google-chrome"
+                launch_kwargs = {"headless": True, "args": ["--no-sandbox"]}
+                if os.path.exists(chrome_path):
+                    launch_kwargs["executable_path"] = chrome_path
+                browser = pw.chromium.launch(**launch_kwargs)
+                try:
+                    page = browser.new_page(viewport={"width": 1024, "height": 600})
+                    page.goto(
+                        f"http://127.0.0.1:{deck_srv.server_port}/map/?deck_token={deck_token}&layout=reset",
+                        wait_until="domcontentloaded",
+                    )
+
+                    # 1. Boot outage: HA token missing -> banner visible, degraded canvas, Last sync: never
+                    page.wait_for_function(
+                        "() => window.amap && window.amap.bridge && window.amap.bridge.failCount >= 1"
+                    )
+                    boot_ui = page.evaluate(
+                        """() => {
+                            const wrap = document.querySelector(".amap");
+                            const banner = document.querySelector("#offlineBanner");
+                            const reason = document.querySelector("#obReason");
+                            const sync = document.querySelector("#obSync");
+                            const retry = document.querySelector("#bRetryConn");
+                            const header = document.querySelector("header");
+                            const stage = document.querySelector("#stage");
+                            return {
+                                degraded: wrap ? wrap.classList.contains("degraded") : false,
+                                connState: wrap ? wrap.getAttribute("data-conn-state") : "",
+                                bannerVisible: banner ? !banner.classList.contains("hide") : false,
+                                bannerReasonAttr: banner ? banner.getAttribute("data-reason") : "",
+                                reasonText: reason ? reason.textContent : "",
+                                syncText: sync ? sync.textContent : "",
+                                retryText: retry ? retry.textContent : "",
+                                bannerHeight: banner ? banner.getBoundingClientRect().height : 0,
+                                bannerTop: banner ? banner.getBoundingClientRect().top : 0,
+                                headerBottom: header ? header.getBoundingClientRect().bottom : 0,
+                                stageTop: stage ? stage.getBoundingClientRect().top : 0,
+                            };
+                        }"""
+                    )
+                    self.assertTrue(boot_ui["degraded"])
+                    self.assertEqual(boot_ui["connState"], "degraded")
+                    self.assertTrue(boot_ui["bannerVisible"])
+                    self.assertEqual(boot_ui["bannerReasonAttr"], "ha_token_missing")
+                    self.assertIn("HA token missing", boot_ui["reasonText"])
+                    self.assertIn("never", boot_ui["syncText"].lower())
+                    self.assertEqual(boot_ui["retryText"], "Retry now")
+                    # Compact banner sits cleanly between header and stage without overlapping
+                    self.assertGreaterEqual(boot_ui["bannerTop"], boot_ui["headerBottom"] - 1)
+                    self.assertLessEqual(boot_ui["bannerHeight"], 72)
+                    self.assertGreaterEqual(boot_ui["stageTop"], boot_ui["bannerTop"] + boot_ui["bannerHeight"] - 1)
+
+                    # Lamp tap fails closed with error toast and zero state mutation
+                    tap_ok = page.evaluate('() => window.amap.core.toggle("light.kitchen_ki1")')
+                    self.assertFalse(tap_ok)
+                    self.assertFalse(page.evaluate('() => "light.kitchen_ki1" in window.amap.core.states'))
+
+                    page.screenshot(path="/tmp/offline_boot_outage.png")
+
+                    # 2. Restore HA token and click Retry now -> immediate recovery
+                    with open(token_file, "w", encoding="utf-8") as f:
+                        f.write("VALID_HA_TOKEN_FOR_TEST\n")
+                    page.click("#bRetryConn")
+                    page.wait_for_function(
+                        "() => window.amap.bridge.connected === true && !document.querySelector('.amap').classList.contains('degraded')",
+                        timeout=8000,
+                    )
+                    live_ui = page.evaluate(
+                        """() => ({
+                            degraded: document.querySelector(".amap").classList.contains("degraded"),
+                            bannerHidden: document.querySelector("#offlineBanner").classList.contains("hide"),
+                            kitchenState: window.amap.core.states["light.kitchen_ki1"].state,
+                            lastSyncAt: window.amap.bridge.lastSyncAt,
+                        })"""
+                    )
+                    self.assertFalse(live_ui["degraded"])
+                    self.assertTrue(live_ui["bannerHidden"])
+                    self.assertEqual(live_ui["kitchenState"], "on")
+                    self.assertIsNotNone(live_ui["lastSyncAt"])
+
+                    # 3. Mid-session outage: HA drops -> poll fails -> degraded mode with last sync timestamp
+                    ha_state["online"] = False
+                    page.evaluate("() => window.amap.bridge.poll()")
+                    page.wait_for_function(
+                        "() => window.amap.bridge.connected === false && document.querySelector('.amap').classList.contains('degraded')",
+                        timeout=8000,
+                    )
+                    degraded_ui = page.evaluate(
+                        """() => ({
+                            degraded: document.querySelector(".amap").classList.contains("degraded"),
+                            bannerVisible: !document.querySelector("#offlineBanner").classList.contains("hide"),
+                            reasonAttr: document.querySelector("#offlineBanner").getAttribute("data-reason"),
+                            reasonText: document.querySelector("#obReason").textContent,
+                            syncText: document.querySelector("#obSync").textContent,
+                            syncAttr: document.querySelector("#obSync").getAttribute("data-last-sync"),
+                            etag: window.amap.bridge._etag,
+                            cachedKitchen: window.amap.core.states["light.kitchen_ki1"].state,
+                        })"""
+                    )
+                    self.assertTrue(degraded_ui["degraded"])
+                    self.assertTrue(degraded_ui["bannerVisible"])
+                    self.assertEqual(degraded_ui["reasonAttr"], "ha_unreachable")
+                    self.assertIn("HA unreachable", degraded_ui["reasonText"])
+                    self.assertNotIn("never", degraded_ui["syncText"].lower())
+                    self.assertTrue(len(degraded_ui["syncAttr"]) > 0)
+                    self.assertIsNone(degraded_ui["etag"])
+                    self.assertEqual(degraded_ui["cachedKitchen"], "on")
+
+                    # Tapping lamp during mid-session outage does NOT mutate cached state
+                    tap_mid = page.evaluate('() => window.amap.core.toggle("light.kitchen_ki1")')
+                    self.assertFalse(tap_mid)
+                    self.assertEqual(
+                        page.evaluate('() => window.amap.core.states["light.kitchen_ki1"].state'),
+                        "on",
+                    )
+
+                    page.screenshot(path="/tmp/offline_mid_session_degraded.png")
+
+                    # 4. HA returns with updated state (kitchen off) -> clicking Retry now clears banner and updates state
+                    ha_state["kitchen_on"] = False
+                    ha_state["online"] = True
+                    page.click("#bRetryConn")
+                    page.wait_for_function(
+                        "() => window.amap.bridge.connected === true && window.amap.core.states['light.kitchen_ki1'].state === 'off'",
+                        timeout=8000,
+                    )
+                    recovered_ui = page.evaluate(
+                        """() => ({
+                            degraded: document.querySelector(".amap").classList.contains("degraded"),
+                            bannerHidden: document.querySelector("#offlineBanner").classList.contains("hide"),
+                            kitchenState: window.amap.core.states["light.kitchen_ki1"].state,
+                        })"""
+                    )
+                    self.assertFalse(recovered_ui["degraded"])
+                    self.assertTrue(recovered_ui["bannerHidden"])
+                    self.assertEqual(recovered_ui["kitchenState"], "off")
+
+                    page.screenshot(path="/tmp/offline_recovered_live.png")
+                finally:
+                    browser.close()
+        finally:
+            deck_srv.shutdown()
+            deck_srv.server_close()
+            mock_ha.shutdown()
+            mock_ha.server_close()
+            deck_server.HA_TOKEN_FILE = orig_token_file
+            deck_server.HA_URL = orig_ha_url
+            deck_server.AUTH_TOKEN = orig_auth_token
+            if orig_kiosk_token is not None:
+                os.environ["DECK_KIOSK_TOKEN"] = orig_kiosk_token
+            shutil.rmtree(tmpdir, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()

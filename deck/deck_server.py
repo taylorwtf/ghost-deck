@@ -7415,7 +7415,14 @@ class H(BaseHTTPRequestHandler):
             return
         tok = _read_ha_token()
         if not tok:
-            self._send(503, json.dumps({"ok": False, "err": "Home Assistant token unavailable"}))
+            self._send(
+                503,
+                json.dumps({
+                    "ok": False,
+                    "reason": "ha_token_missing",
+                    "err": "Home Assistant token unavailable",
+                }),
+            )
             return
         url = HA_URL + upstream_path
         # Always inject the server-side Home Assistant bearer token; never forward client Authorization headers
@@ -7425,7 +7432,15 @@ class H(BaseHTTPRequestHandler):
         try:
             with _HA_PROXY_OPENER.open(req, timeout=10) as r:
                 if 300 <= r.status < 400:
-                    self._send(502, json.dumps({"ok": False, "err": "upstream redirect blocked"}))
+                    self._send(
+                        502,
+                        json.dumps({
+                            "ok": False,
+                            "reason": "ha_http_error",
+                            "err": "upstream redirect blocked",
+                            "upstream_status": r.status,
+                        }),
+                    )
                     return
                 raw = _read_bounded(r, HA_PROXY_MAX_BYTES)
                 ctype = r.headers.get("Content-Type", "application/json")
@@ -7448,14 +7463,34 @@ class H(BaseHTTPRequestHandler):
         except urllib.error.HTTPError as e:
             try:
                 if 300 <= e.code < 400:
-                    self._send(502, json.dumps({"ok": False, "err": "upstream redirect blocked"}))
+                    self._send(
+                        502,
+                        json.dumps({
+                            "ok": False,
+                            "reason": "ha_http_error",
+                            "err": "upstream redirect blocked",
+                            "upstream_status": e.code,
+                        }),
+                    )
                     return
                 if e.code in (401, 403):
                     self._send(
                         502,
                         json.dumps({
                             "ok": False,
+                            "reason": "ha_auth_rejected",
                             "err": "Home Assistant authentication failed",
+                            "upstream_status": e.code,
+                        }),
+                    )
+                    return
+                if e.code in (502, 503):
+                    self._send(
+                        e.code,
+                        json.dumps({
+                            "ok": False,
+                            "reason": "ha_http_error",
+                            "err": f"Home Assistant returned HTTP {e.code}",
                             "upstream_status": e.code,
                         }),
                     )
@@ -7464,16 +7499,169 @@ class H(BaseHTTPRequestHandler):
                 ctype = e.headers.get("Content-Type", "application/json") if e.headers else "application/json"
                 self._send(e.code, err_body, ctype)
             except _UpstreamResponseTooLarge:
-                self._send(502, json.dumps({"ok": False, "err": "upstream response too large"}))
+                self._send(
+                    502,
+                    json.dumps({
+                        "ok": False,
+                        "reason": "ha_http_error",
+                        "err": "upstream response too large",
+                    }),
+                )
             finally:
                 try:
                     e.close()
                 except Exception:
                     pass
         except _UpstreamResponseTooLarge:
-            self._send(502, json.dumps({"ok": False, "err": "upstream response too large"}))
+            self._send(
+                502,
+                json.dumps({
+                    "ok": False,
+                    "reason": "ha_http_error",
+                    "err": "upstream response too large",
+                }),
+            )
         except Exception as e:
-            self._send(502, json.dumps({"ok": False, "err": str(e)}))
+            LOGGER.warning("HA proxy request failed: %s", type(e).__name__)
+            self._send(
+                502,
+                json.dumps({
+                    "ok": False,
+                    "reason": "ha_unreachable",
+                    "err": "Home Assistant unreachable",
+                }),
+            )
+
+    def ha_health(self, authed_tok=None):
+        """Lightweight Home Assistant reachability check gated by _is_ha_authorized."""
+        if not self._is_ha_authorized(authed_tok=authed_tok):
+            self._send(403, json.dumps({"ok": False, "err": "forbidden"}))
+            return
+        no_store = {"Cache-Control": "no-store"}
+        tok = _read_ha_token()
+        if not tok:
+            self._send(
+                503,
+                json.dumps({
+                    "ok": False,
+                    "reachable": False,
+                    "reason": "ha_token_missing",
+                    "err": "Home Assistant token unavailable",
+                }),
+                extra_headers=no_store,
+            )
+            return
+        req = urllib.request.Request(
+            HA_URL + "/api/",
+            headers={"Authorization": f"Bearer {tok}"},
+            method="GET",
+        )
+        try:
+            with _HA_PROXY_OPENER.open(req, timeout=5) as r:
+                if 300 <= r.status < 400:
+                    self._send(
+                        502,
+                        json.dumps({
+                            "ok": False,
+                            "reachable": False,
+                            "reason": "ha_http_error",
+                            "err": "upstream redirect blocked",
+                            "upstream_status": r.status,
+                        }),
+                        extra_headers=no_store,
+                    )
+                    return
+                _read_bounded(r, HA_PROXY_MAX_ERROR_BYTES)
+                if 200 <= r.status < 300:
+                    self._send(
+                        200,
+                        json.dumps({
+                            "ok": True,
+                            "reachable": True,
+                            "reason": "ok",
+                            "upstream_status": r.status,
+                        }),
+                        extra_headers=no_store,
+                    )
+                    return
+                self._send(
+                    502,
+                    json.dumps({
+                        "ok": False,
+                        "reachable": False,
+                        "reason": "ha_http_error",
+                        "err": f"Home Assistant returned HTTP {r.status}",
+                        "upstream_status": r.status,
+                    }),
+                    extra_headers=no_store,
+                )
+        except urllib.error.HTTPError as e:
+            try:
+                if 300 <= e.code < 400:
+                    self._send(
+                        502,
+                        json.dumps({
+                            "ok": False,
+                            "reachable": False,
+                            "reason": "ha_http_error",
+                            "err": "upstream redirect blocked",
+                            "upstream_status": e.code,
+                        }),
+                        extra_headers=no_store,
+                    )
+                    return
+                if e.code in (401, 403):
+                    self._send(
+                        502,
+                        json.dumps({
+                            "ok": False,
+                            "reachable": False,
+                            "reason": "ha_auth_rejected",
+                            "err": "Home Assistant authentication failed",
+                            "upstream_status": e.code,
+                        }),
+                        extra_headers=no_store,
+                    )
+                    return
+                self._send(
+                    502,
+                    json.dumps({
+                        "ok": False,
+                        "reachable": False,
+                        "reason": "ha_http_error",
+                        "err": f"Home Assistant returned HTTP {e.code}",
+                        "upstream_status": e.code,
+                    }),
+                    extra_headers=no_store,
+                )
+            finally:
+                try:
+                    e.close()
+                except Exception:
+                    pass
+        except _UpstreamResponseTooLarge:
+            self._send(
+                502,
+                json.dumps({
+                    "ok": False,
+                    "reachable": False,
+                    "reason": "ha_http_error",
+                    "err": "upstream response too large",
+                }),
+                extra_headers=no_store,
+            )
+        except Exception as e:
+            LOGGER.warning("HA health probe failed: %s", type(e).__name__)
+            self._send(
+                502,
+                json.dumps({
+                    "ok": False,
+                    "reachable": False,
+                    "reason": "ha_unreachable",
+                    "err": "Home Assistant unreachable",
+                }),
+                extra_headers=no_store,
+            )
     def log_message(self, *a): pass
     def _touch_kiosk_liveness(self):
         try:
@@ -8310,7 +8498,10 @@ class H(BaseHTTPRequestHandler):
             if not self._is_ha_authorized(authed_tok=authed_tok):
                 self._send(403, json.dumps({"ok": False, "err": "forbidden"}))
                 return
-            self.ha_proxy(authed_tok=authed_tok)
+            if path_only == "/ham/health":
+                self.ha_health(authed_tok=authed_tok)
+            else:
+                self.ha_proxy(authed_tok=authed_tok)
         else: self._send(404, b"{}")
     def contact_api(self):
         import urllib.parse
