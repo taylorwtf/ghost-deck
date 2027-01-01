@@ -2,6 +2,7 @@
 # Isolated opt-in trust verifier and launcher for deck/lab/wifi_motion_lab.py.
 # Kept strictly under deck/lab/ so production deck/deck_watchdog.sh remains
 # completely free of experimental lab hooks.
+command set -o posix 2>/dev/null || true
 
 DECK="${DECK:-/root/deck}"
 LAB_RUNTIME_ROOT="${DECK_LAB_RUNTIME_ROOT:-/data/local/lab}"

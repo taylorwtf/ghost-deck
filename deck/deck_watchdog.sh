@@ -1,6 +1,7 @@
 #!/bin/sh
 # Deck supervisor v3: relaunch any dead daemon within 20s. Own log line, low cost.
 # v3: also supervises talk_ptt (push-to-talk) and ble_poll (BLE presence).
+command set -o posix 2>/dev/null || true
 DECK="${DECK:-/root/deck}"
 LOG_DIR="${LOG_DIR:-$DECK/logs}"
 LOG="${LOG:-$LOG_DIR/deck.log}"

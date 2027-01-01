@@ -3,6 +3,7 @@
 # Verifies Adreno 506 (a506_zap) GPU firmware across PIL search paths before KGSL
 # initialization and idempotently restores a verified msm-variant staged copy when
 # missing or mismatched (e.g. after a modem partition reflash).
+command set -o posix 2>/dev/null || true
 
 PIL_STAGE_DIR="${PIL_STAGE_DIR:-/data/adb/a506_zap}"
 PIL_MANIFEST_FILE="${PIL_MANIFEST_FILE:-$PIL_STAGE_DIR/a506_zap.sha256}"

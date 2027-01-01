@@ -1301,5 +1301,172 @@ else
 fi
 rm -rf "$WD_OWN_LOCK" "$WD_DECOY_OWNER"
 
+# 18. Mode-matrix regression tests for deck/deck_watchdog.sh (POSIX octal arithmetic)
+WD_MODE_DIR="$TMPDIR_ROOT/wd_mode_matrix"
+mkdir -p "$WD_MODE_DIR"
+chmod 700 "$WD_MODE_DIR"
+WD_MODE_SCRIPT="$WD_MODE_DIR/script.sh"
+WD_MODE_LOG="$WD_MODE_DIR/deck.log"
+printf '#!/bin/sh\necho ok\n' > "$WD_MODE_SCRIPT"
+printf 'log\n' > "$WD_MODE_LOG"
+chmod 700 "$WD_MODE_SCRIPT"
+chmod 600 "$WD_MODE_LOG"
+
+PATH="$MODE_MOCK_BIN:$ORIG_PATH"
+hash -r 2>/dev/null || true
+MOCK_STAT_UID="0"
+MOCK_STAT_DEFAULT_MODE="0700"
+export MOCK_STAT_UID MOCK_STAT_DEFAULT_MODE
+
+for _m in 755 750 700 644 600 0755 0750 0700 0644 0600; do
+  MOCK_STAT_MODE="$_m"
+  export MOCK_STAT_MODE
+
+  MOCK_STAT_TARGET="$WD_MODE_DIR"
+  export MOCK_STAT_TARGET
+  assert_pass "deck/deck_watchdog.sh verify_trusted_dir accepts safe mode $_m" \
+    verify_trusted_dir "$WD_MODE_DIR" 0
+
+  MOCK_STAT_TARGET="$WD_MODE_SCRIPT"
+  export MOCK_STAT_TARGET
+  assert_pass "deck/deck_watchdog.sh verify_trusted_script accepts safe mode $_m" \
+    verify_trusted_script "$WD_MODE_SCRIPT" 0
+
+  MOCK_STAT_TARGET="$WD_MODE_LOG"
+  export MOCK_STAT_TARGET
+  assert_pass "deck/deck_watchdog.sh verify_trusted_log accepts safe mode $_m" \
+    verify_trusted_log "$WD_MODE_LOG" 0
+done
+
+for _m in 777 0777 0775 0664 0020 0002; do
+  MOCK_STAT_MODE="$_m"
+  export MOCK_STAT_MODE
+
+  MOCK_STAT_TARGET="$WD_MODE_DIR"
+  export MOCK_STAT_TARGET
+  assert_fail "deck/deck_watchdog.sh verify_trusted_dir rejects unsafe mode $_m" \
+    verify_trusted_dir "$WD_MODE_DIR" 0
+  assert_err_contains "deck/deck_watchdog.sh verify_trusted_dir unsafe mode $_m error format" "unsafe mode $_m (group/world-writable)"
+
+  MOCK_STAT_TARGET="$WD_MODE_SCRIPT"
+  export MOCK_STAT_TARGET
+  assert_fail "deck/deck_watchdog.sh verify_trusted_script rejects unsafe mode $_m" \
+    verify_trusted_script "$WD_MODE_SCRIPT" 0
+  assert_err_contains "deck/deck_watchdog.sh verify_trusted_script unsafe mode $_m error format" "unsafe mode $_m (group/world-writable)"
+
+  MOCK_STAT_TARGET="$WD_MODE_LOG"
+  export MOCK_STAT_TARGET
+  assert_fail "deck/deck_watchdog.sh verify_trusted_log rejects unsafe mode $_m" \
+    verify_trusted_log "$WD_MODE_LOG" 0
+  assert_err_contains "deck/deck_watchdog.sh verify_trusted_log unsafe mode $_m error format" "unsafe mode $_m (group/world-writable)"
+done
+
+for _bad in "" "0888" "rwxr-xr-x"; do
+  MOCK_STAT_MODE="$_bad"
+  export MOCK_STAT_MODE
+  MOCK_STAT_TARGET="$WD_MODE_DIR"
+  export MOCK_STAT_TARGET
+  assert_fail "deck/deck_watchdog.sh verify_trusted_dir fails closed on invalid stat mode '$_bad'" \
+    verify_trusted_dir "$WD_MODE_DIR" 0
+done
+
+unset MOCK_STAT_UID MOCK_STAT_DEFAULT_MODE MOCK_STAT_MODE MOCK_STAT_TARGET
+PATH="$ORIG_PATH"
+hash -r 2>/dev/null || true
+
+# 19. POSIX mode load-time activation across all 7 Android/deck shell scripts
+_SHELL_SUPPORTS_POSIX_OPT=0
+if (command set -o posix) 2>/dev/null; then
+  _SHELL_SUPPORTS_POSIX_OPT=1
+fi
+
+check_script_enables_posix_mode() {
+  _rel="$1"
+  _lib_var="$2"
+  _full="$REPO_ROOT/$_rel"
+
+  if head -n 15 "$_full" | grep -Fq 'command set -o posix 2>/dev/null || true'; then
+    PASS=$((PASS + 1))
+    printf 'PASS: %s declares POSIX mode guard near top\n' "$_rel"
+  else
+    FAIL=$((FAIL + 1))
+    printf 'FAIL: %s missing POSIX mode guard near top\n' "$_rel" >&2
+  fi
+
+  if (
+    if [ "$_SHELL_SUPPORTS_POSIX_OPT" -eq 1 ]; then
+      command set +o posix 2>/dev/null || true
+    fi
+    eval "${_lib_var}=1"
+    export "$_lib_var"
+    BCB_BOOT_LIB="/nonexistent/99-deck.sh"
+    DECK_BOOT_LIB="/nonexistent/99-deck.sh"
+    export BCB_BOOT_LIB DECK_BOOT_LIB
+    . "$_full"
+    if [ "$_SHELL_SUPPORTS_POSIX_OPT" -eq 1 ]; then
+      set -o 2>/dev/null | grep -Eq '(^|[[:space:]])posix[[:space:]]+on($|[[:space:]])' || exit 11
+    fi
+    [ $(( (0755) & 0022 )) -eq 0 ] || exit 12
+    [ $(( (0777) & 0022 )) -ne 0 ] || exit 13
+  ); then
+    PASS=$((PASS + 1))
+    printf 'PASS: %s loads cleanly with POSIX octal arithmetic active\n' "$_rel"
+  else
+    FAIL=$((FAIL + 1))
+    printf 'FAIL: %s failed POSIX mode load-time verification\n' "$_rel" >&2
+  fi
+}
+
+check_script_enables_posix_mode "boot/99-deck.sh" "DECK_BOOT_LIB_ONLY"
+check_script_enables_posix_mode "boot/10-a506-zap-pil.sh" "A506_ZAP_PIL_LIB_ONLY"
+check_script_enables_posix_mode "boot/bcb_hygiene.sh" "BCB_HYGIENE_LIB_ONLY"
+check_script_enables_posix_mode "boot/restore-adb-keys.sh" "ADB_KEYS_RESTORE_LIB_ONLY"
+check_script_enables_posix_mode "boot/stage2-service.sh" "DECK_STAGE2_LIB_ONLY"
+check_script_enables_posix_mode "deck/deck_watchdog.sh" "DECK_WATCHDOG_LIB_ONLY"
+check_script_enables_posix_mode "deck/lab/wifi_motion_lab_ctl.sh" "DECK_LAB_CTL_LIB_ONLY"
+
+# Cross-script sourcing: boot/bcb_hygiene.sh and boot/stage2-service.sh sourcing boot/99-deck.sh
+if (
+  if [ "$_SHELL_SUPPORTS_POSIX_OPT" -eq 1 ]; then
+    command set +o posix 2>/dev/null || true
+  fi
+  BCB_HYGIENE_LIB_ONLY=1
+  BCB_EXPECTED_UID="$CURRENT_UID"
+  BCB_BOOT_LIB="$REPO_ROOT/boot/99-deck.sh"
+  export BCB_HYGIENE_LIB_ONLY BCB_EXPECTED_UID BCB_BOOT_LIB
+  . "$REPO_ROOT/boot/bcb_hygiene.sh"
+  if [ "$_SHELL_SUPPORTS_POSIX_OPT" -eq 1 ]; then
+    set -o 2>/dev/null | grep -Eq '(^|[[:space:]])posix[[:space:]]+on($|[[:space:]])' || exit 21
+  fi
+  command -v verify_trusted_dir >/dev/null 2>&1 || exit 22
+); then
+  PASS=$((PASS + 1))
+  printf 'PASS: boot/bcb_hygiene.sh cross-sources boot/99-deck.sh with POSIX mode intact\n'
+else
+  FAIL=$((FAIL + 1))
+  printf 'FAIL: boot/bcb_hygiene.sh cross-sourcing regression under POSIX mode\n' >&2
+fi
+
+if (
+  if [ "$_SHELL_SUPPORTS_POSIX_OPT" -eq 1 ]; then
+    command set +o posix 2>/dev/null || true
+  fi
+  DECK_STAGE2_LIB_ONLY=1
+  DECK_BOOT_LIB_ONLY=1
+  export DECK_STAGE2_LIB_ONLY DECK_BOOT_LIB_ONLY
+  . "$REPO_ROOT/boot/stage2-service.sh"
+  . "$REPO_ROOT/boot/99-deck.sh"
+  if [ "$_SHELL_SUPPORTS_POSIX_OPT" -eq 1 ]; then
+    set -o 2>/dev/null | grep -Eq '(^|[[:space:]])posix[[:space:]]+on($|[[:space:]])' || exit 31
+  fi
+  command -v verify_trusted_script >/dev/null 2>&1 || exit 32
+); then
+  PASS=$((PASS + 1))
+  printf 'PASS: boot/stage2-service.sh cross-sources boot/99-deck.sh with POSIX mode intact\n'
+else
+  FAIL=$((FAIL + 1))
+  printf 'FAIL: boot/stage2-service.sh cross-sourcing regression under POSIX mode\n' >&2
+fi
+
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
