@@ -98,8 +98,10 @@ class TestRfWatchdog(unittest.TestCase):
         rf_watchdog.ha_push = lambda *args, **kwargs: None
         rf_watchdog._hb = 0
         rf_watchdog.ALERT_T.clear()
+        rf_watchdog.reset_ha_delivery_state()
 
     def tearDown(self):
+        rf_watchdog.reset_ha_delivery_state()
         for k, v in self._orig_attrs.items():
             setattr(rf_watchdog, k, v)
         rf_watchdog.ALERT_T.clear()
@@ -597,7 +599,7 @@ class TestRfWatchdog(unittest.TestCase):
             json.dump({"alerts": "not-a-list"}, f)
         self.assertEqual(rf_watchdog.load_alerts(self.out_path), [])
 
-        # Mixed valid and invalid alert items -> filters invalid, marks missing _pushed
+        # Mixed valid and invalid alert items -> filters invalid, strips legacy _pushed, marks delivered in memory
         with open(self.out_path, "w", encoding="utf-8") as f:
             json.dump(
                 {
@@ -619,9 +621,11 @@ class TestRfWatchdog(unittest.TestCase):
         hydrated = rf_watchdog.load_alerts(self.out_path)
         self.assertEqual(len(hydrated), 2)
         self.assertEqual(hydrated[0]["rule"], "EVIL_TWIN")
-        self.assertIn("_pushed", hydrated[0])
+        self.assertNotIn("_pushed", hydrated[0])
+        self.assertEqual(rf_watchdog.get_alert_delivery_state(hydrated[0]), "delivered")
         self.assertEqual(hydrated[1]["rule"], "NEW_BSSID")
-        self.assertEqual(hydrated[1]["_pushed"], 1234.5)
+        self.assertNotIn("_pushed", hydrated[1])
+        self.assertEqual(rf_watchdog.get_alert_delivery_state(hydrated[1]), "delivered")
 
     def test_restart_hydration_preserves_alerts_dedupes_evil_twin_and_skips_ha_push(self):
         now_ts = time.time()
@@ -1491,9 +1495,11 @@ class TestRfWatchdogHaPush(unittest.TestCase):
         rf_watchdog.HA_OK = os.path.join(self.tmpdir, "ha_ok")
         rf_watchdog._hb = 0
         rf_watchdog.ALERT_T.clear()
+        rf_watchdog.reset_ha_delivery_state()
 
     def tearDown(self):
         rf_watchdog.stop_ha_worker(timeout=2.0, drain=False)
+        rf_watchdog.reset_ha_delivery_state()
         for k, v in self._orig_attrs.items():
             setattr(rf_watchdog, k, v)
         rf_watchdog.ALERT_T.clear()
@@ -1725,6 +1731,271 @@ class TestRfWatchdogHaPush(unittest.TestCase):
             self.assertEqual(rf_watchdog._ha_consec_fails, 0)
             rf_watchdog.stop_ha_worker(timeout=2.0, drain=True)
 
+    def test_ha_ok_atomic_write_and_failure_skip_and_readonly_guards(self):
+        ha_ok = os.path.join(self.tmpdir, "ha_ok")
+        rf_watchdog.HA_OK = ha_ok
+
+        # 1) Missing token -> does not create ha_ok
+        rf_watchdog.HA_TOKEN_FILE = os.path.join(self.tmpdir, "missing_token")
+        with mock.patch("rf_watchdog.urllib.request.urlopen") as mock_urlopen:
+            self.assertFalse(rf_watchdog._ha_deliver("sensor.rfdeck_link", "LIVE", {}))
+            mock_urlopen.assert_not_called()
+        self.assertFalse(os.path.exists(ha_ok))
+
+        # 2) Failed HTTP POST (network error) -> does not create ha_ok, engages cooldown
+        rf_watchdog.HA_TOKEN_FILE = self.token_path
+        rf_watchdog.HA_BACKOFF_BASE = 10.0
+        with mock.patch("rf_watchdog.urllib.request.urlopen", side_effect=OSError("boom")):
+            self.assertFalse(rf_watchdog._ha_deliver("sensor.rfdeck_link", "LIVE", {}))
+        self.assertFalse(os.path.exists(ha_ok))
+        self.assertEqual(rf_watchdog._ha_consec_fails, 1)
+
+        # 3) Active cooldown -> skips urlopen and does not create ha_ok
+        ok_resp = mock.MagicMock()
+        ok_resp.__enter__.return_value = ok_resp
+        ok_resp.read.return_value = b"{}"
+        ok_resp.status = 200
+        with mock.patch("rf_watchdog.urllib.request.urlopen", return_value=ok_resp) as mock_urlopen:
+            self.assertFalse(rf_watchdog._ha_deliver("sensor.rfdeck_link", "LIVE", {}))
+            mock_urlopen.assert_not_called()
+        self.assertFalse(os.path.exists(ha_ok))
+
+        # 4) Non-2xx HTTP status -> fails and does not create ha_ok
+        rf_watchdog._ha_cooldown_until = 0.0
+        rf_watchdog._ha_consec_fails = 0
+        bad_resp = mock.MagicMock()
+        bad_resp.__enter__.return_value = bad_resp
+        bad_resp.read.return_value = b"error"
+        bad_resp.status = 500
+        with mock.patch("rf_watchdog.urllib.request.urlopen", return_value=bad_resp):
+            self.assertFalse(rf_watchdog._ha_deliver("sensor.rfdeck_link", "LIVE", {}))
+        self.assertFalse(os.path.exists(ha_ok))
+        self.assertEqual(rf_watchdog._ha_consec_fails, 1)
+
+        # 5) Successful HTTP 2xx POST -> atomically creates and refreshes ha_ok with no leftover tmp files
+        rf_watchdog._ha_cooldown_until = 0.0
+        with mock.patch("rf_watchdog.urllib.request.urlopen", return_value=ok_resp):
+            self.assertTrue(rf_watchdog._ha_deliver("sensor.rfdeck_link", "LIVE", {}))
+        self.assertTrue(os.path.exists(ha_ok))
+        self.assertEqual(rf_watchdog._ha_consec_fails, 0)
+        self.assertEqual(rf_watchdog._ha_cooldown_until, 0.0)
+        self.assertEqual([f for f in os.listdir(self.tmpdir) if f.startswith("ha_ok.tmp")], [])
+        first_mtime = os.path.getmtime(ha_ok)
+
+        time.sleep(0.02)
+        with mock.patch("rf_watchdog.urllib.request.urlopen", return_value=ok_resp):
+            self.assertTrue(rf_watchdog._ha_deliver("sensor.rfdeck_link", "LIVE", {}))
+        self.assertGreaterEqual(os.path.getmtime(ha_ok), first_mtime)
+
+        # 6) Unwritable/read-only HA_OK path -> OSError ignored, does NOT trigger HTTP backoff
+        rf_watchdog.HA_OK = os.path.join(self.tmpdir, "readonly_dir", "ha_ok")
+        with mock.patch("rf_watchdog.urllib.request.urlopen", return_value=ok_resp), \
+             mock.patch("rf_watchdog.os.makedirs", side_effect=PermissionError("read-only filesystem")):
+            self.assertTrue(rf_watchdog._ha_deliver("sensor.rfdeck_link", "LIVE", {}))
+        self.assertEqual(rf_watchdog._ha_consec_fails, 0)
+        self.assertEqual(rf_watchdog._ha_cooldown_until, 0.0)
+
+    def test_watchdog_state_json_contains_no_pushed_keys(self):
+        now_ts = time.time()
+        self._insert_wifi([
+            ("aa:bb:cc:dd:ee:01", "CleanNet1", 1, 2412, -50, "WPA2", "V", now_ts, now_ts),
+            ("aa:bb:cc:dd:ee:02", "CleanNet2", 6, 2437, -52, "WPA2", "V", now_ts, now_ts),
+        ])
+        ok_resp = mock.MagicMock()
+        ok_resp.__enter__.return_value = ok_resp
+        ok_resp.read.return_value = b"{}"
+        ok_resp.status = 200
+
+        legacy_input = [{"ts": "t0", "sev": "INFO", "rule": "LEGACY", "data": "old", "_pushed": 999.0}]
+        with mock.patch("rf_watchdog.urllib.request.urlopen", return_value=ok_resp):
+            base, alerts, wrote = rf_watchdog.run_cycle({"bssids": {}, "ssid_bss": {}}, legacy_input, dirty=False)
+            rf_watchdog.stop_ha_worker(timeout=2.0, drain=True)
+
+        self.assertTrue(wrote)
+        with open(self.out_path, "r", encoding="utf-8") as f:
+            persisted = json.load(f)
+        self.assertGreaterEqual(len(persisted["alerts"]), 2)
+        for a in persisted["alerts"]:
+            self.assertNotIn("_pushed", a)
+        for a in alerts:
+            if a.get("rule") == "NEW_BSSID":
+                self.assertNotIn("_pushed", a)
+                self.assertEqual(rf_watchdog.get_alert_delivery_state(a), "delivered")
+
+    def test_queue_overflow_alert_stays_pending_and_retries_next_cycle(self):
+        now_ts = time.time()
+        rf_watchdog.HA_QUEUE_MAX = 1
+        self._insert_wifi([
+            (f"aa:bb:cc:dd:01:{i:02x}", f"OverflowNet{i}", 1, 2412, -50, "WPA2", "V", now_ts, now_ts)
+            for i in range(4)
+        ])
+
+        entered = threading.Event()
+        release = threading.Event()
+        delivered_data = []
+        delivered_lock = threading.Lock()
+
+        def blocking_then_fast_urlopen(req, timeout=None):
+            payload = json.loads(req.data.decode())
+            if req.full_url.endswith("/sensor.rfdeck_alert"):
+                if payload.get("state") == "SEED":
+                    entered.set()
+                    release.wait(timeout=5.0)
+                else:
+                    with delivered_lock:
+                        delivered_data.append(payload["attributes"]["data"])
+            resp = mock.MagicMock()
+            resp.__enter__.return_value = resp
+            resp.read.return_value = b"{}"
+            resp.status = 200
+            return resp
+
+        try:
+            with mock.patch("rf_watchdog.urllib.request.urlopen", side_effect=blocking_then_fast_urlopen):
+                # Pre-fill worker so queue (maxsize=1) overflows during run_cycle's 4 alerts.
+                self.assertTrue(rf_watchdog.ha_push("sensor.rfdeck_alert", "SEED", {"seed": 1}))
+                self.assertTrue(entered.wait(timeout=2.0))
+
+                base, alerts, wrote = rf_watchdog.run_cycle({"bssids": {}, "ssid_bss": {}}, [], dirty=False)
+                self.assertTrue(wrote)
+                self.assertEqual(len(alerts), 4)
+
+                # With maxsize=1, at most 1 of the 4 alerts fit in the queue; the rest must remain pending.
+                pending_after_c1 = [a for a in alerts if rf_watchdog.get_alert_delivery_state(a) == "pending"]
+                self.assertGreaterEqual(len(pending_after_c1), 3)
+
+                # Unblock worker and drain initial enqueued item(s).
+                release.set()
+                rf_watchdog._ha_queue.join()
+                self.assertEqual(len(delivered_data), 1)
+
+                # Cycle 2 retries all remaining pending alerts once queue has capacity.
+                rf_watchdog.HA_QUEUE_MAX = 16
+                rf_watchdog.stop_ha_worker(timeout=2.0, drain=True)
+                base, alerts, wrote2 = rf_watchdog.run_cycle(base, alerts, dirty=False)
+                self.assertFalse(wrote2)
+                rf_watchdog.stop_ha_worker(timeout=2.0, drain=True)
+
+                self.assertEqual(len(delivered_data), 4)
+                expected_data = {a["data"] for a in alerts}
+                self.assertEqual(set(delivered_data), expected_data)
+                for a in alerts:
+                    self.assertEqual(rf_watchdog.get_alert_delivery_state(a), "delivered")
+                self.assertTrue(os.path.exists(rf_watchdog.HA_OK))
+
+                # Ledger must contain each alert exactly once despite HA retry.
+                with open(rf_watchdog.ALERTS_JSONL, "r", encoding="utf-8") as f:
+                    ledger_lines = [json.loads(line) for line in f if line.strip()]
+                self.assertEqual(len(ledger_lines), 4)
+        finally:
+            release.set()
+            rf_watchdog.stop_ha_worker(timeout=2.0, drain=False)
+
+    def test_post_cooldown_retry_delivers_failed_and_skipped_alerts(self):
+        now_ts = time.time()
+        rf_watchdog.HA_BACKOFF_BASE = 0.15
+        rf_watchdog.HA_BACKOFF_MAX = 1.0
+        self._insert_wifi([
+            ("aa:bb:cc:dd:02:01", "RetryNet1", 1, 2412, -50, "WPA2", "V", now_ts, now_ts),
+            ("aa:bb:cc:dd:02:02", "RetryNet2", 6, 2437, -52, "WPA2", "V", now_ts, now_ts),
+        ])
+
+        fail_mode = {"fail": True}
+        delivered_alerts = []
+        attempts = []
+
+        def flaky_urlopen(req, timeout=None):
+            payload = json.loads(req.data.decode())
+            attempts.append((req.full_url, payload))
+            if fail_mode["fail"]:
+                raise OSError("temporary HA outage")
+            if req.full_url.endswith("/sensor.rfdeck_alert"):
+                delivered_alerts.append(payload["attributes"]["data"])
+            resp = mock.MagicMock()
+            resp.__enter__.return_value = resp
+            resp.read.return_value = b"{}"
+            resp.status = 200
+            return resp
+
+        with mock.patch("rf_watchdog.urllib.request.urlopen", side_effect=flaky_urlopen):
+            # Cycle 1: first alert fails HTTP POST, second is skipped by cooldown; neither creates ha_ok.
+            base, alerts, _ = rf_watchdog.run_cycle({"bssids": {}, "ssid_bss": {}}, [], dirty=False)
+            rf_watchdog._ha_queue.join()
+            self.assertEqual(len(alerts), 2)
+            self.assertEqual(len(attempts), 1)
+            self.assertEqual(rf_watchdog._ha_consec_fails, 1)
+            self.assertFalse(os.path.exists(rf_watchdog.HA_OK))
+            for a in alerts:
+                self.assertEqual(rf_watchdog.get_alert_delivery_state(a), "pending")
+
+            # Wait for cooldown to expire and bring HA back online.
+            time.sleep(0.2)
+            fail_mode["fail"] = False
+
+            # Cycle 2: both pending alerts retry and succeed.
+            base, alerts, _ = rf_watchdog.run_cycle(base, alerts, dirty=False)
+            rf_watchdog._ha_queue.join()
+            self.assertEqual(len(delivered_alerts), 2)
+            self.assertEqual(set(delivered_alerts), {a["data"] for a in alerts})
+            self.assertEqual(rf_watchdog._ha_consec_fails, 0)
+            self.assertTrue(os.path.exists(rf_watchdog.HA_OK))
+            for a in alerts:
+                self.assertEqual(rf_watchdog.get_alert_delivery_state(a), "delivered")
+
+            # Cycle 3: already-delivered alerts are not re-pushed.
+            attempts_before_c3 = len(attempts)
+            base, alerts, _ = rf_watchdog.run_cycle(base, alerts, dirty=False)
+            rf_watchdog._ha_queue.join()
+            self.assertEqual(len(attempts), attempts_before_c3)
+            rf_watchdog.stop_ha_worker(timeout=2.0, drain=True)
+
+    def test_delivery_tracking_prunes_ring_buffer_evictions_and_wd_reset(self):
+        ok_resp = mock.MagicMock()
+        ok_resp.__enter__.return_value = ok_resp
+        ok_resp.read.return_value = b"{}"
+        ok_resp.status = 200
+
+        # Seed 200 alerts and deliver them in cycle 1.
+        seeded_alerts = [
+            {"ts": f"t-{i}", "sev": "INFO", "rule": "SEED_ALERT", "data": f"seed-{i}"}
+            for i in range(200)
+        ]
+        rf_watchdog.HA_QUEUE_MAX = 256
+        with mock.patch("rf_watchdog.urllib.request.urlopen", return_value=ok_resp):
+            base, alerts, _ = rf_watchdog.run_cycle({"bssids": {}, "ssid_bss": {}}, seeded_alerts, dirty=False)
+            rf_watchdog.stop_ha_worker(timeout=2.0, drain=True)
+
+        self.assertEqual(len(alerts), 200)
+        self.assertEqual(rf_watchdog.get_alert_delivery_state(seeded_alerts[0]), "delivered")
+        self.assertEqual(rf_watchdog.get_alert_delivery_state(seeded_alerts[1]), "delivered")
+
+        # Insert 2 new BSSIDs so the oldest 2 alerts age out of the 200-alert ring buffer.
+        now_ts = time.time()
+        self._insert_wifi([
+            ("aa:bb:cc:dd:03:01", "EvictNet1", 1, 2412, -50, "WPA2", "V", now_ts, now_ts),
+            ("aa:bb:cc:dd:03:02", "EvictNet2", 6, 2437, -50, "WPA2", "V", now_ts, now_ts),
+        ])
+        with mock.patch("rf_watchdog.urllib.request.urlopen", return_value=ok_resp):
+            base, alerts, _ = rf_watchdog.run_cycle(base, alerts, dirty=False)
+            rf_watchdog.stop_ha_worker(timeout=2.0, drain=True)
+
+        self.assertEqual(len(alerts), 200)
+        self.assertIsNone(rf_watchdog.get_alert_delivery_state(seeded_alerts[0]))
+        self.assertIsNone(rf_watchdog.get_alert_delivery_state(seeded_alerts[1]))
+        self.assertEqual(rf_watchdog.get_alert_delivery_state(seeded_alerts[2]), "delivered")
+
+        # Trigger WD_RESET -> clears prior delivery tracking entries and tracks only new reset cycle alerts.
+        with open(self.wd_reset_path, "w", encoding="utf-8") as f:
+            f.write(str(now_ts))
+        with mock.patch("rf_watchdog.urllib.request.urlopen", return_value=ok_resp):
+            base, alerts_after_reset, _ = rf_watchdog.run_cycle(base, alerts, dirty=False)
+            rf_watchdog.stop_ha_worker(timeout=2.0, drain=True)
+
+        self.assertIsNone(rf_watchdog.get_alert_delivery_state(seeded_alerts[2]))
+        self.assertTrue(any(a.get("rule") == "BASELINE" for a in alerts_after_reset))
+        for a in alerts_after_reset:
+            self.assertEqual(rf_watchdog.get_alert_delivery_state(a), "delivered")
+
 
 class TestRfWatchdogSchemaParity(unittest.TestCase):
     def setUp(self):
@@ -1768,8 +2039,10 @@ class TestRfWatchdogSchemaParity(unittest.TestCase):
         rf_watchdog.ha_push = lambda *args, **kwargs: None
         rf_watchdog._hb = 0
         rf_watchdog.ALERT_T.clear()
+        rf_watchdog.reset_ha_delivery_state()
 
     def tearDown(self):
+        rf_watchdog.reset_ha_delivery_state()
         for k, v in self._orig_attrs.items():
             setattr(rf_watchdog, k, v)
         rf_watchdog.ALERT_T.clear()
@@ -1892,8 +2165,10 @@ class TestRfWatchdogMultiNode(unittest.TestCase):
         rf_watchdog.ha_push = lambda *args, **kwargs: None
         rf_watchdog._hb = 0
         rf_watchdog.ALERT_T.clear()
+        rf_watchdog.reset_ha_delivery_state()
 
     def tearDown(self):
+        rf_watchdog.reset_ha_delivery_state()
         for k, v in self._orig_attrs.items():
             setattr(rf_watchdog, k, v)
         rf_watchdog.ALERT_T.clear()

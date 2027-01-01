@@ -119,7 +119,64 @@ _ha_queue = None
 _ha_worker = None
 _ha_consec_fails = 0
 _ha_cooldown_until = 0.0
+_ha_alert_states = {}
+_ledger_written_alerts = set()
 _HA_STOP = object()
+
+
+def _hashable_field(val):
+    if isinstance(val, (str, int, float, bool)) or val is None:
+        return val
+    try:
+        return json.dumps(val, sort_keys=True)
+    except (TypeError, ValueError):
+        return str(val)
+
+
+def _alert_delivery_key(alert):
+    return (
+        _hashable_field(alert.get("ts")),
+        _hashable_field(alert.get("rule")),
+        _hashable_field(alert.get("sev")),
+        _hashable_field(alert.get("key", "")),
+        _hashable_field(alert.get("data")),
+    )
+
+
+def _payload_alert_delivery_key(entity, state, attrs):
+    if entity != "sensor.rfdeck_alert" or not isinstance(attrs, dict):
+        return None
+    if "ts" not in attrs and "data" not in attrs:
+        return None
+    return (
+        _hashable_field(attrs.get("ts")),
+        _hashable_field(state),
+        _hashable_field(attrs.get("sev")),
+        _hashable_field(attrs.get("key", "")),
+        _hashable_field(attrs.get("data")),
+    )
+
+
+def _set_tracked_alert_state(alert_key, status):
+    if alert_key is None:
+        return
+    with _ha_lock:
+        if alert_key in _ha_alert_states:
+            _ha_alert_states[alert_key] = status
+
+
+def get_alert_delivery_state(alert):
+    """Return the in-memory HA delivery state for an alert, or None if untracked."""
+    ak = _alert_delivery_key(alert)
+    with _ha_lock:
+        return _ha_alert_states.get(ak)
+
+
+def reset_ha_delivery_state():
+    """Clear in-memory HA alert delivery and ledger tracking state."""
+    with _ha_lock:
+        _ha_alert_states.clear()
+        _ledger_written_alerts.clear()
 
 ALERT_T = {}
 def fresh(rule, key, cool=900, alert_t=None):
@@ -209,12 +266,24 @@ def _read_ha_token():
 
 
 def _touch_ha_ok():
+    if not HA_OK:
+        return
+    tmp = None
     try:
-        with open(HA_OK, "a", encoding="utf-8"):
-            pass
-        os.utime(HA_OK, None)
+        parent = os.path.dirname(HA_OK)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        tmp = f"{HA_OK}.tmp.{os.getpid()}.{threading.get_ident()}"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(f"{time.time():.6f}\n")
+        os.replace(tmp, HA_OK)
     except OSError:
-        pass
+        if tmp is not None:
+            try:
+                if os.path.exists(tmp):
+                    os.unlink(tmp)
+            except OSError:
+                pass
 
 
 def _extract_http_status(resp):
@@ -231,15 +300,19 @@ def _extract_http_status(resp):
 
 def _ha_deliver(entity, state, attrs):
     global _ha_consec_fails, _ha_cooldown_until
+    alert_key = _payload_alert_delivery_key(entity, state, attrs)
     now_mono = time.monotonic()
     if now_mono < _ha_cooldown_until:
-        return
+        _set_tracked_alert_state(alert_key, "pending")
+        return False
     base_url = (HA_URL or "").strip().rstrip("/")
     if not base_url:
-        return
+        _set_tracked_alert_state(alert_key, "pending")
+        return False
     tok = _read_ha_token()
     if not tok:
-        return
+        _set_tracked_alert_state(alert_key, "pending")
+        return False
     try:
         req = urllib.request.Request(
             f"{base_url}/api/states/{entity}",
@@ -254,10 +327,14 @@ def _ha_deliver(entity, state, attrs):
         _touch_ha_ok()
         _ha_consec_fails = 0
         _ha_cooldown_until = 0.0
+        _set_tracked_alert_state(alert_key, "delivered")
+        return True
     except Exception:
         _ha_consec_fails += 1
         delay = min(HA_BACKOFF_MAX, HA_BACKOFF_BASE * (2 ** (_ha_consec_fails - 1)))
         _ha_cooldown_until = time.monotonic() + delay
+        _set_tracked_alert_state(alert_key, "pending")
+        return False
 
 
 def _ha_worker_loop(q):
@@ -301,7 +378,9 @@ def stop_ha_worker(timeout=5.0, drain=True):
         if not drain:
             while True:
                 try:
-                    q.get_nowait()
+                    dropped = q.get_nowait()
+                    if dropped is not _HA_STOP and isinstance(dropped, tuple) and len(dropped) == 3:
+                        _set_tracked_alert_state(_payload_alert_delivery_key(*dropped), "pending")
                     q.task_done()
                 except queue.Empty:
                     break
@@ -383,7 +462,7 @@ def load_base(path=None):
 
 
 def load_alerts(path=None):
-    """Hydrate prior valid alert dicts from watchdog_state.json and mark them pushed."""
+    """Hydrate prior valid alert dicts from watchdog_state.json and mark them delivered in memory."""
     target = OUT if path is None else path
     try:
         with open(target) as f:
@@ -396,18 +475,21 @@ def load_alerts(path=None):
     if not isinstance(raw_alerts, list):
         return []
     hydrated = []
-    pushed_ts = time.time()
     for item in raw_alerts:
         if not isinstance(item, dict):
             continue
         rule = item.get("rule")
         if not isinstance(rule, str) or not rule.strip():
             continue
-        entry = dict(item)
-        if "_pushed" not in entry:
-            entry["_pushed"] = pushed_ts
+        entry = {k: v for k, v in item.items() if k != "_pushed"}
         hydrated.append(entry)
-    return hydrated[-200:]
+    hydrated = hydrated[-200:]
+    with _ha_lock:
+        for entry in hydrated:
+            ak = _alert_delivery_key(entry)
+            _ha_alert_states[ak] = "delivered"
+            _ledger_written_alerts.add(ak)
+    return hydrated
 
 
 def _open_db(path=None):
@@ -675,30 +757,20 @@ def run_cycle(base, alerts, dirty=False):
         db.commit()
     finally:
         db.close()
-    # collect unpushed alerts and heartbeat, persist OUT and BASE first, then append ledger & dispatch HA pushes
-    pending_pushes = []
-    new_ledger_alerts = []
-    for a in next_alerts:
-        if "_pushed" not in a:
-            a["_pushed"] = ts
-            new_ledger_alerts.append(format_ledger_alert(a))
-            pending_pushes.append((
-                "sensor.rfdeck_alert",
-                a.get("rule"),
-                {"sev": a.get("sev"), "data": a.get("data"),
-                 "key": a.get("key", ""), "ts": a.get("ts")},
-            ))
+    # persist OUT and BASE first, then commit in-memory tracking, append ledger & dispatch HA pushes
     global _hb
     next_hb = _hb + 1
-    if next_hb % 6 == 1:
-        pending_pushes.append(("sensor.rfdeck_link", "LIVE", {"deck": "tb-x704v", "cycle": ts}))
     next_alerts = next_alerts[-200:]
+    persisted_alerts = [
+        {k: v for k, v in a.items() if k != "_pushed"}
+        for a in next_alerts[-50:]
+    ]
     tmp = OUT + ".tmp"
     with open(tmp, "w") as f:
         json.dump({"ts": now(), "watch": "LIVE", "rules_active":
                    ["NEW_BSSID", "EVIL_TWIN", "OPEN_CIPHER",
                     "LTE:CELLWATCH_ACTIVE" if cells else "LTE:ARMED_NO_SIM"],
-                   "alerts": next_alerts[-50:], "baseline_bssids": len(next_base["bssids"])}, f)
+                   "alerts": persisted_alerts, "baseline_bssids": len(next_base["bssids"])}, f)
     os.replace(tmp, OUT)
     if next_dirty:
         tmp = BASE + ".tmp"
@@ -715,10 +787,47 @@ def run_cycle(base, alerts, dirty=False):
     ALERT_T.clear()
     ALERT_T.update(next_alert_t)
     _hb = next_hb
+    active_keys = {_alert_delivery_key(a) for a in next_alerts}
+    pending_alert_pushes = []
+    new_ledger_alerts = []
+    with _ha_lock:
+        if reset_stat is not None:
+            _ha_alert_states.clear()
+            _ledger_written_alerts.clear()
+        else:
+            for k in list(_ha_alert_states):
+                if k not in active_keys:
+                    del _ha_alert_states[k]
+            _ledger_written_alerts.intersection_update(active_keys)
+        for a in next_alerts:
+            ak = _alert_delivery_key(a)
+            if ak not in _ledger_written_alerts:
+                _ledger_written_alerts.add(ak)
+                new_ledger_alerts.append(format_ledger_alert(a))
+            delivery_state = _ha_alert_states.get(ak)
+            if delivery_state not in ("in_flight", "delivered"):
+                _ha_alert_states[ak] = "in_flight"
+                pending_alert_pushes.append((
+                    ak,
+                    "sensor.rfdeck_alert",
+                    a.get("rule"),
+                    {"sev": a.get("sev"), "data": a.get("data"),
+                     "key": a.get("key", ""), "ts": a.get("ts")},
+                ))
     if new_ledger_alerts:
         append_alerts_jsonl(new_ledger_alerts)
-    for entity, state, attrs in pending_pushes:
-        ha_push(entity, state, attrs)
+    for ak, entity, state, attrs in pending_alert_pushes:
+        enqueued = False
+        try:
+            res = ha_push(entity, state, attrs)
+            enqueued = (res is not False)
+        finally:
+            if not enqueued:
+                with _ha_lock:
+                    if _ha_alert_states.get(ak) == "in_flight":
+                        _ha_alert_states[ak] = "pending"
+    if next_hb % 6 == 1:
+        ha_push("sensor.rfdeck_link", "LIVE", {"deck": "tb-x704v", "cycle": ts})
     return next_base, next_alerts, next_dirty
 
 
