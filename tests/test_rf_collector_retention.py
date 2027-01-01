@@ -574,7 +574,8 @@ class TestRfCollectorRetention(unittest.TestCase):
         self.db.commit()
         self.db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
 
-        ceiling = 163840
+        # 34 DB pages (base schema with startup indexes + 50 live Wi-Fi rows) + 32 KiB WAL-shm
+        ceiling = 172032
         self.assertGreater(lab_runtime.sqlite_db_bytes(self.db_path), ceiling * 2)
 
         traced_sql = []

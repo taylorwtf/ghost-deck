@@ -29,24 +29,42 @@ _NODE_INDEX_SPECS = {
     "wifi": (
         ("idx_wifi_last", "wifi(last)"),
         ("idx_wifi_node_last", "wifi(node_id, last)"),
+        ("idx_wifi_mhz_bssid", "wifi(mhz, bssid)"),
     ),
     "ring_manifest": (
         ("idx_ring_manifest_ts", "ring_manifest(ts)"),
+        ("idx_ring_manifest_ts_path", "ring_manifest(ts, path)"),
         ("idx_ring_manifest_node_ts", "ring_manifest(node_id, ts)"),
     ),
-    "events": (("idx_events_node_ts", "events(node_id, ts)"),),
-    "cells": (("idx_cells_node_ts", "cells(node_id, ts)"),),
+    "events": (
+        ("idx_events_kind_ts", "events(kind, ts)"),
+        ("idx_events_node_ts", "events(node_id, ts)"),
+    ),
+    "cells": (
+        ("idx_cells_ts", "cells(ts)"),
+        ("idx_cells_node_ts", "cells(node_id, ts)"),
+    ),
     "rssi_hist": (
         ("idx_rssi_hist_node_ts", "rssi_hist(node_id, ts)"),
     ),
     "gnss": (("idx_gnss_node_ts", "gnss(node_id, ts)"),),
     "sib1": (
+        ("idx_sib1_ts", "sib1(ts)"),
         ("idx_sib1_pci_ts", "sib1(pci, ts)"),
         ("idx_sib1_node_ts", "sib1(node_id, ts)"),
     ),
-    "phy": (("idx_phy_node_ts", "phy(node_id, ts)"),),
-    "mib": (("idx_mib_node_ts", "mib(node_id, ts)"),),
-    "paging": (("idx_paging_node_ts", "paging(node_id, ts)"),),
+    "phy": (
+        ("idx_phy_ts", "phy(ts)"),
+        ("idx_phy_node_ts", "phy(node_id, ts)"),
+    ),
+    "mib": (
+        ("idx_mib_ts", "mib(ts)"),
+        ("idx_mib_node_ts", "mib(node_id, ts)"),
+    ),
+    "paging": (
+        ("idx_paging_ts", "paging(ts)"),
+        ("idx_paging_node_ts", "paging(node_id, ts)"),
+    ),
 }
 
 FLEET_NODES_DDL = """

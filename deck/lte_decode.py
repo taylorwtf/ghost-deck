@@ -639,13 +639,19 @@ def _sha256_file(path, chunk_size=65536):
 
 _RFDB_SCHEMA = (
     f"CREATE TABLE IF NOT EXISTS sib1(ts REAL,pci INTEGER,earfcn INTEGER,data TEXT,node_id TEXT NOT NULL DEFAULT '{DEFAULT_NODE_ID}')",
+    "CREATE INDEX IF NOT EXISTS idx_sib1_ts ON sib1(ts)",
     "CREATE INDEX IF NOT EXISTS idx_sib1_pci_ts ON sib1(pci, ts)",
     f"CREATE TABLE IF NOT EXISTS ring_manifest(path TEXT,size INTEGER,sha TEXT,ts REAL,node_id TEXT NOT NULL DEFAULT '{DEFAULT_NODE_ID}',PRIMARY KEY(node_id,path))",
     "CREATE INDEX IF NOT EXISTS idx_ring_manifest_ts ON ring_manifest(ts)",
+    "CREATE INDEX IF NOT EXISTS idx_ring_manifest_ts_path ON ring_manifest(ts, path)",
     f"CREATE TABLE IF NOT EXISTS phy(ts REAL,rssi INTEGER,node_id TEXT NOT NULL DEFAULT '{DEFAULT_NODE_ID}')",
+    "CREATE INDEX IF NOT EXISTS idx_phy_ts ON phy(ts)",
     f"CREATE TABLE IF NOT EXISTS mib(ts REAL,json TEXT,node_id TEXT NOT NULL DEFAULT '{DEFAULT_NODE_ID}')",
+    "CREATE INDEX IF NOT EXISTS idx_mib_ts ON mib(ts)",
     f"CREATE TABLE IF NOT EXISTS paging(ts REAL,n INTEGER,recs INTEGER,node_id TEXT NOT NULL DEFAULT '{DEFAULT_NODE_ID}')",
+    "CREATE INDEX IF NOT EXISTS idx_paging_ts ON paging(ts)",
     f"CREATE TABLE IF NOT EXISTS cells(ts REAL,sim TEXT,data TEXT,node_id TEXT NOT NULL DEFAULT '{DEFAULT_NODE_ID}')",
+    "CREATE INDEX IF NOT EXISTS idx_cells_ts ON cells(ts)",
 )
 
 def _open_rfdb():

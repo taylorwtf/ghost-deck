@@ -3875,6 +3875,38 @@ def _count_active_days_7d(conn, key, now=None):
     return active
 
 
+def _query_contact_rssi_hist(conn, key, now=None, hist_limit=720):
+    """Fetch up to hist_limit recent [ts, v] samples and 7-day local active days in one indexed rssi_hist query."""
+    windows = _local_day_windows_7d(now=now)
+    start_lo = windows[0][0]
+    end_hi = windows[-1][1]
+    hist = []
+    active_days = set()
+    day_idx = len(windows) - 1
+    cur = conn.execute(
+        "SELECT ts, v FROM rssi_hist WHERE key = ? ORDER BY ts DESC",
+        (key,),
+    )
+    try:
+        for ts, v in cur:
+            if ts is None:
+                break
+            if len(hist) < hist_limit:
+                hist.append([round(ts), v])
+            if ts >= start_lo:
+                if ts < end_hi:
+                    while day_idx >= 0 and ts < windows[day_idx][0]:
+                        day_idx -= 1
+                    if day_idx >= 0 and windows[day_idx][0] <= ts < windows[day_idx][1]:
+                        active_days.add(day_idx)
+            elif len(hist) >= hist_limit:
+                break
+    finally:
+        cur.close()
+    hist.reverse()
+    return hist, len(active_days)
+
+
 def _query_presence_1h(conn, since_ts):
     """Count distinct keys seen since since_ts using rssi_hist_keys, with legacy fallback to rssi_hist."""
     try:
@@ -7707,9 +7739,7 @@ class H(BaseHTTPRequestHandler):
                         out["facts"] = dict(zip(("bssid", "ssid", "chan", "mhz", "rssi", "cipher", "vendor", "first", "last"), r))
                 elif lte_pci is not None:
                     out["facts"] = _lookup_lte_contact_facts(c, lte_pci, earfcn=lte_earfcn)
-                for ts, v in c.execute("SELECT ts,v FROM rssi_hist WHERE key=? ORDER BY ts DESC LIMIT 720", (key,)):
-                    out["hist"].append([round(ts), v])
-                out["hist"].reverse()
+                out["hist"], active_days_7d = _query_contact_rssi_hist(c, key)
                 if lte_pci is not None:
                     n = c.execute(
                         "SELECT txt FROM notes "
@@ -7741,7 +7771,7 @@ class H(BaseHTTPRequestHandler):
                     w = c.execute("SELECT ts FROM watch WHERE key=?", (key,)).fetchone()
                 if n: out["note"] = n[0]
                 if w: out["watch"] = True
-                out["active_days_7d"] = _count_active_days_7d(c, key)
+                out["active_days_7d"] = active_days_7d
             return out
         payload_bytes, etag = get_graph_snapshot(
             "contact",
