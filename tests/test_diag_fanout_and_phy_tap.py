@@ -487,6 +487,7 @@ class TestDiagBridgeFanout(unittest.TestCase):
     def test_main_exits_nonzero_and_updates_state_when_serve_diag_terminates(self):
         state_file = os.path.join(self.tmpdir, "lte_state.json")
         ring_dir = os.path.join(self.tmpdir, "ring")
+        lock_file = os.path.join(self.tmpdir, "lte_watch.lock")
         # Duplicate fd because main() closes fd on exit
         dup_fd = os.dup(self.diag_bridge_sock.fileno())
 
@@ -504,6 +505,7 @@ class TestDiagBridgeFanout(unittest.TestCase):
 
         with mock.patch.object(lte_watch, "RING", ring_dir), \
              mock.patch.object(lte_watch, "STATE", state_file), \
+             mock.patch.object(lte_watch, "LOCK", lock_file), \
              mock.patch.object(lte_watch, "open_diag", return_value=dup_fd), \
              mock.patch.object(lte_watch, "sim_state", return_value="ABSENT"), \
              mock.patch.object(lte_watch, "serve_diag", side_effect=_failing_serve_diag), \

@@ -173,7 +173,7 @@ def atomic_write_json(path, data, **dump_kwargs):
     """Atomically write JSON data to path using a PID-qualified temp file, fsync, and os.replace."""
     abs_path = os.path.abspath(path)
     parent = os.path.dirname(abs_path)
-    if parent:
+    if parent and not os.path.isdir(parent):
         os.makedirs(parent, exist_ok=True)
     base = os.path.basename(abs_path)
     tmp_path = os.path.join(
