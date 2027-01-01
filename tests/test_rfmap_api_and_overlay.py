@@ -487,6 +487,275 @@ class TestRfmapOverlayBrowser(unittest.TestCase):
         self.assertEqual(console_errors, [], f"Unexpected console errors: {console_errors}")
         self.assertEqual(page_errors, [], f"Unexpected page errors: {page_errors}")
 
+    def test_kiosk_rfmap_docked_status_bar_across_viewports_and_scales(self) -> None:
+        console_errors = []
+        page_errors = []
+        viewports = [
+            (360, 640),
+            (960, 600),
+            (1024, 600),
+            (1280, 800),
+        ]
+
+        # Helper to measure panel visibility, ancestor display, gate clipping, stage height, and overflow
+        measure_js = """() => {
+            var panels = document.querySelectorAll('#rfmapPanel');
+            var panel = panels[0] || null;
+            var stage = document.getElementById('stage');
+            var svg = document.getElementById('svg');
+            var sheet = document.getElementById('sheet');
+            var hasDisplayNoneAncestor = false;
+            var cur = panel;
+            while (cur && cur.nodeType === 1) {
+                if (getComputedStyle(cur).display === 'none') {
+                    hasDisplayNoneAncestor = true;
+                    break;
+                }
+                cur = cur.parentElement;
+            }
+            var pr = panel ? panel.getBoundingClientRect() : null;
+            var sr = stage ? stage.getBoundingClientRect() : null;
+            var svgr = svg ? svg.getBoundingClientRect() : null;
+            var shr = sheet ? sheet.getBoundingClientRect() : null;
+            var gates = panel ? Array.prototype.slice.call(panel.querySelectorAll('.rfmap-gate')) : [];
+            var gateClipped = false;
+            for (var i = 0; i < gates.length; i++) {
+                var gr = gates[i].getBoundingClientRect();
+                if (gr.width <= 0 || gr.height <= 0 || (pr && (gr.left < pr.left - 1 || gr.right > pr.right + 1))) {
+                    gateClipped = true;
+                }
+            }
+            return {
+                panelCount: panels.length,
+                ariaLive: panel ? panel.getAttribute('aria-live') : null,
+                isHiddenClass: panel ? panel.classList.contains('hide') : true,
+                hasDisplayNoneAncestor: hasDisplayNoneAncestor,
+                panelRect: pr ? { x: pr.x, y: pr.y, width: pr.width, height: pr.height, top: pr.top, bottom: pr.bottom } : null,
+                panelScrollW: panel ? panel.scrollWidth : 0,
+                panelClientW: panel ? panel.clientWidth : 0,
+                docScrollW: document.documentElement.scrollWidth,
+                docClientW: document.documentElement.clientWidth,
+                stageHeight: sr ? sr.height : 0,
+                svgHeight: svgr ? svgr.height : 0,
+                sheetShow: sheet ? sheet.classList.contains('show') : false,
+                sheetRect: shr ? { top: shr.top, bottom: shr.bottom, width: shr.width, height: shr.height } : null,
+                gateCount: gates.length,
+                gateClipped: gateClipped,
+                text: panel ? (panel.textContent || '') : '',
+            };
+        }"""
+
+        # Prepare QUIET and OCCUPIED payloads on disk for normal-state checks
+        now = time.time()
+        fp, cal, bssids = _build_5room_fixture()
+        scorer = RoomOccupancyScorer(floorplan=fp, calibration=cal)
+        quiet_obs = {b: {"rssi_dbm": -60.0, "variance_dbm2": 0.01} for b in bssids}
+        occ_obs = {b: {"rssi_dbm": -60.0, "variance_dbm2": 0.02} for b in bssids}
+        occ_obs[bssids[4]] = {"rssi_dbm": -52.5, "variance_dbm2": 32.0}
+
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            for width, height in viewports:
+                # Reset to uncalibrated STANDBY state for each viewport
+                for fname in ("room_calibration.json", "occupancy_state.json", "latest_soak.json"):
+                    fpath = self.tmpdir / fname
+                    if fpath.exists():
+                        fpath.unlink()
+                deck_server.invalidate_rfmap_cache()
+
+                context = browser.new_context(viewport={"width": width, "height": height})
+                page = context.new_page()
+                page.on("console", lambda msg: console_errors.append(msg.text) if msg.type == "error" else None)
+                page.on("pageerror", lambda err: page_errors.append(str(err)))
+
+                page.goto(f"http://127.0.0.1:{self.port}/map/?kiosk=1", wait_until="domcontentloaded")
+                page.wait_for_selector("#bRfmap", timeout=10000)
+
+                off_before = page.evaluate(measure_js)
+                self.assertEqual(off_before["panelCount"], 1, f"{width}x{height}")
+                self.assertEqual(off_before["ariaLive"], "polite", f"{width}x{height}")
+                self.assertTrue(off_before["isHiddenClass"], f"{width}x{height}")
+                self.assertEqual(off_before["panelRect"]["height"], 0, f"{width}x{height}")
+                stage_h_off = off_before["stageHeight"]
+
+                # 1. Toggle ON -> STANDBY at 100% scale
+                page.click("#bRfmap")
+                page.wait_for_function(
+                    "() => { var el = document.querySelector('#rfmapPanel'); return el && !el.classList.contains('hide') && el.textContent.indexOf('G1 PASS') !== -1; }",
+                    timeout=10000,
+                )
+                m = page.evaluate(measure_js)
+                self.assertEqual(m["panelCount"], 1, f"{width}x{height}")
+                self.assertEqual(m["ariaLive"], "polite", f"{width}x{height}")
+                self.assertFalse(m["hasDisplayNoneAncestor"], f"{width}x{height} panel inside display:none")
+                self.assertGreater(m["panelRect"]["width"], 0, f"{width}x{height} zero width")
+                self.assertGreater(m["panelRect"]["height"], 0, f"{width}x{height} zero height")
+                self.assertEqual(m["gateCount"], 4, f"{width}x{height}")
+                self.assertFalse(m["gateClipped"], f"{width}x{height} gate badge clipped: {m}")
+                self.assertLessEqual(m["panelScrollW"], m["panelClientW"] + 1, f"{width}x{height} panel horizontal overflow")
+                self.assertLessEqual(m["docScrollW"], m["docClientW"] + 1, f"{width}x{height} doc horizontal overflow")
+                self.assertIn("RF OCCUPANCY", m["text"])
+                self.assertIn("STANDBY (UNCALIBRATED)", m["text"])
+                self.assertIn("0/8 ROOMS CALIBRATED", m["text"])
+                self.assertIn("G4 BLOCKED", m["text"])
+                if width == 360:
+                    self.assertGreaterEqual(m["stageHeight"], 260.0 - 0.5, f"360x640 stage crushed: {m}")
+                elif width == 960:
+                    self.assertGreaterEqual(m["stageHeight"], 380.0, f"960x600 stage too small: {m}")
+
+                # 2. QUIET payload
+                write_json_atomic(self.tmpdir / "room_calibration.json", cal)
+                write_json_atomic(self.tmpdir / "occupancy_state.json", scorer.score(quiet_obs, sample_ts=now - 1.0, now=now))
+                write_json_atomic(
+                    self.tmpdir / "latest_soak.json",
+                    {
+                        "status": "PASS",
+                        "duration_nominal_sec": 1200.0,
+                        "elapsed_sec": 1205.0,
+                        "peak_total_rss_mb": 195.0,
+                        "new_oom_events": [],
+                        "production_restarts": 0,
+                    },
+                )
+                deck_server.invalidate_rfmap_cache()
+                page.click("#bRfmap")
+                page.click("#bRfmap")
+                page.wait_for_function(
+                    "() => { var el = document.querySelector('#rfmapPanel'); return el && el.textContent.indexOf('QUIET') !== -1; }",
+                    timeout=10000,
+                )
+                m_quiet = page.evaluate(measure_js)
+                self.assertIn("QUIET", m_quiet["text"])
+                self.assertIn("5/8 ROOMS CALIBRATED", m_quiet["text"])
+                self.assertGreater(m_quiet["panelRect"]["height"], 0)
+
+                # 3. OCCUPIED payload at 100% and 200% text scale
+                write_json_atomic(self.tmpdir / "occupancy_state.json", scorer.score(occ_obs, sample_ts=now - 1.2, now=now))
+                deck_server.invalidate_rfmap_cache()
+                page.click("#bRfmap")
+                page.click("#bRfmap")
+                page.wait_for_function(
+                    "() => { var el = document.querySelector('#rfmapPanel'); return el && el.textContent.indexOf('OCCUPIED') !== -1; }",
+                    timeout=10000,
+                )
+                page.evaluate("() => { document.documentElement.style.fontSize = '32px'; }")
+                m_200 = page.evaluate(measure_js)
+                self.assertIn("OCCUPIED · LIVING ROOM", m_200["text"])
+                self.assertIn("G4 READY", m_200["text"])
+                self.assertGreater(m_200["panelRect"]["width"], 0, f"{width}x{height} @200%")
+                self.assertGreater(m_200["panelRect"]["height"], 0, f"{width}x{height} @200%")
+                self.assertFalse(m_200["gateClipped"], f"{width}x{height} @200% gate clipped: {m_200}")
+                self.assertLessEqual(m_200["panelScrollW"], m_200["panelClientW"] + 1, f"{width}x{height} @200% panel overflow")
+                self.assertLessEqual(m_200["docScrollW"], m_200["docClientW"] + 1, f"{width}x{height} @200% doc overflow")
+                if width == 360:
+                    self.assertGreaterEqual(m_200["stageHeight"], 260.0 - 0.5, f"360x640 @200% stage crushed: {m_200}")
+                page.evaluate("() => { document.documentElement.style.fontSize = ''; }")
+
+                # 4. Opening #sheet overlays docked bar; closing restores visibility
+                page.evaluate("() => window.amap.core.openRoomSheet('living_room')")
+                page.wait_for_selector("#sheet.show button[data-act='close']", timeout=5000)
+                page.wait_for_function(
+                    "() => { var s = document.getElementById('sheet'); var t = getComputedStyle(s).transform; return s.classList.contains('show') && (t === 'none' || t === 'matrix(1, 0, 0, 1, 0, 0)'); }",
+                    timeout=5000,
+                )
+                m_sheet_open = page.evaluate(measure_js)
+                self.assertTrue(m_sheet_open["sheetShow"], f"{width}x{height} sheet did not open")
+                self.assertLessEqual(
+                    m_sheet_open["sheetRect"]["top"],
+                    m_sheet_open["panelRect"]["top"] + 1,
+                    f"{width}x{height} #sheet did not overlay #rfmapPanel: {m_sheet_open}",
+                )
+                self.assertGreaterEqual(
+                    m_sheet_open["sheetRect"]["bottom"],
+                    m_sheet_open["panelRect"]["bottom"] - 1,
+                    f"{width}x{height} #sheet bottom did not cover #rfmapPanel: {m_sheet_open}",
+                )
+                page.locator("#sheet button[data-act='close']").click()
+                page.wait_for_function("() => !document.getElementById('sheet').classList.contains('show')", timeout=5000)
+                m_sheet_closed = page.evaluate(measure_js)
+                self.assertFalse(m_sheet_closed["sheetShow"])
+                self.assertGreater(m_sheet_closed["panelRect"]["height"], 0)
+
+                # 5. Toggle OFF -> hides cleanly and restores full stage height
+                page.click("#bRfmap")
+                off_after = page.evaluate(measure_js)
+                self.assertTrue(off_after["isHiddenClass"])
+                self.assertEqual(off_after["panelRect"]["height"], 0)
+                self.assertAlmostEqual(off_after["stageHeight"], stage_h_off, delta=2.0)
+
+                context.close()
+
+            # 6. HTTP 503 poll error at 360x640 and 960x600 (100% and 200% text scale)
+            for width, height in ((360, 640), (960, 600)):
+                context = browser.new_context(viewport={"width": width, "height": height})
+                page = context.new_page()
+                page.route(
+                    "**/api/rfmap*",
+                    lambda route: route.fulfill(status=503, content_type="application/json", body='{"error":"unavailable"}'),
+                )
+                page.goto(f"http://127.0.0.1:{self.port}/map/?kiosk=1", wait_until="domcontentloaded")
+                page.wait_for_selector("#bRfmap", timeout=10000)
+                page.click("#bRfmap")
+                page.wait_for_function(
+                    "() => { var el = document.querySelector('#rfmapPanel'); return el && el.textContent.indexOf('POLL_ERROR') !== -1; }",
+                    timeout=10000,
+                )
+                for scale_px in ("", "32px"):
+                    page.evaluate("(sz) => { document.documentElement.style.fontSize = sz; }", scale_px)
+                    m_err = page.evaluate(measure_js)
+                    self.assertFalse(m_err["hasDisplayNoneAncestor"], f"503 {width}x{height} scale={scale_px}")
+                    self.assertGreater(m_err["panelRect"]["width"], 0)
+                    self.assertGreater(m_err["panelRect"]["height"], 0)
+                    self.assertIn("STANDBY (POLL_ERROR)", m_err["text"])
+                    self.assertIn("RFMap poll error (HTTP 503)", m_err["text"])
+                    self.assertFalse(m_err["gateClipped"], f"503 {width}x{height} scale={scale_px} clipped")
+                    self.assertLessEqual(m_err["panelScrollW"], m_err["panelClientW"] + 1)
+                    self.assertLessEqual(m_err["docScrollW"], m_err["docClientW"] + 1)
+                context.close()
+
+            # 7. Non-kiosk Edit mode at 960x600 keeps docked bar visible beside open Edit sidebar
+            context = browser.new_context(viewport={"width": 960, "height": 600})
+            page = context.new_page()
+            page.on("console", lambda msg: console_errors.append(msg.text) if msg.type == "error" else None)
+            page.on("pageerror", lambda err: page_errors.append(str(err)))
+            page.goto(f"http://127.0.0.1:{self.port}/map/", wait_until="domcontentloaded")
+            page.wait_for_selector("#bRfmap", timeout=10000)
+            page.click("#bEdit")
+            page.wait_for_selector(".amap.edit aside", timeout=5000)
+            page.click("#bRfmap")
+            page.wait_for_function(
+                "() => { var el = document.querySelector('#rfmapPanel'); return el && !el.classList.contains('hide') && el.textContent.indexOf('RF OCCUPANCY') !== -1; }",
+                timeout=10000,
+            )
+            m_edit = page.evaluate(
+                """() => {
+                    var panel = document.getElementById('rfmapPanel');
+                    var aside = document.getElementById('aside');
+                    var pr = panel.getBoundingClientRect();
+                    var ar = aside.getBoundingClientRect();
+                    return {
+                        panelCount: document.querySelectorAll('#rfmapPanel').length,
+                        liveCount: document.querySelectorAll('[aria-live=\"polite\"]').length,
+                        panelInAside: aside.contains(panel),
+                        asideDisplay: getComputedStyle(aside).display,
+                        panelRect: { width: pr.width, height: pr.height, right: pr.right },
+                        asideRect: { width: ar.width, height: ar.height, left: ar.left },
+                    };
+                }"""
+            )
+            self.assertEqual(m_edit["panelCount"], 1)
+            self.assertFalse(m_edit["panelInAside"])
+            self.assertEqual(m_edit["asideDisplay"], "flex")
+            self.assertGreater(m_edit["panelRect"]["width"], 0)
+            self.assertGreater(m_edit["panelRect"]["height"], 0)
+            self.assertLessEqual(m_edit["panelRect"]["right"], m_edit["asideRect"]["left"] + 1)
+            context.close()
+
+            browser.close()
+
+        self.assertEqual(console_errors, [], f"Unexpected console errors: {console_errors}")
+        self.assertEqual(page_errors, [], f"Unexpected page errors: {page_errors}")
+
 
 if __name__ == "__main__":
     unittest.main()
