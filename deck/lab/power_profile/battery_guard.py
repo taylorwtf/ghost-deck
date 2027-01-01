@@ -70,6 +70,7 @@ from deck.lab.power_profile.probe import (
     probe_power_supplies,
     read_battery_telemetry,
 )
+from deck.lab.power_profile.state_contract import write_guard_status
 
 # Priority order for verified writable PMIC controls
 PMIC_SELECTION_PRIORITY: Tuple[str, ...] = (
@@ -550,6 +551,31 @@ class BatteryGuard:
         except (OSError, PermissionError):
             pass
 
+    def _write_guard_status_best_effort(
+        self,
+        *,
+        status: str,
+        mode: str,
+        capacity_pct: Optional[int],
+        pmic_control: Optional[str],
+        reason: str,
+    ) -> None:
+        source_env = os.environ if self.env is None else self.env
+        exec_ctx = str(source_env.get("DECK_POWER_EXECUTION_CONTEXT", "")).strip() or "chroot"
+        try:
+            write_guard_status(
+                self.out_dir,
+                status=status,
+                mode=mode,
+                capacity_pct=capacity_pct,
+                pmic_control=pmic_control,
+                reason=reason,
+                guard_state_path=self.guard_state_path,
+                execution_context=exec_ctx,
+            )
+        except (OSError, PermissionError):
+            pass
+
     def run(
         self,
         *,
@@ -812,6 +838,13 @@ class BatteryGuard:
                 state_ok, state_err = write_guard_state(
                     self.guard_state_path, current_mode, cap
                 )
+                self._write_guard_status_best_effort(
+                    status=STATUS_OK,
+                    mode=current_mode,
+                    capacity_pct=cap,
+                    pmic_control=control["key"],
+                    reason="active",
+                )
                 if not ready_written:
                     ready_written = True
                     self._write_ready_file("ok", None, mode=current_mode)
@@ -879,6 +912,13 @@ class BatteryGuard:
                     except Exception:
                         cap_for_state = None
                 write_guard_state(self.guard_state_path, "off", cap_for_state)
+                self._write_guard_status_best_effort(
+                    status=STATUS_OK,
+                    mode="off",
+                    capacity_pct=cap_for_state,
+                    pmic_control=control["key"] if control is not None else None,
+                    reason=self._exit_reason,
+                )
             elif self._stop_event.is_set() and cycles == 0:
                 cap_for_state = last_capacity
                 if cap_for_state is None:
