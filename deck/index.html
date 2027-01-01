@@ -937,7 +937,7 @@ input:focus,textarea:focus,select:focus,.ui-ctrl:focus,.tb:focus,.btn:focus,.tmb
     <div id="fpProv" class="kv" style="margin-bottom:10px"></div>
     <div id="fbar">
      <span class="tb on" data-l="wifi">WI-FI</span><span class="tb on" data-l="lte">LTE</span><span class="tb on" data-l="evt">EVENTS</span><span class="tb on" data-l="watch">WATCH</span>
-     <span class="legend" style="margin-left:16px">X = FREQUENCY (LOG) &middot; Y = TIME (NOW AT TOP, 24H DOWN) &middot; TAP A STREAK FOR CONTACT</span>
+     <span class="legend" style="margin-left:16px">X = FREQUENCY (LOG) &middot; Y = TIME (NOW AT TOP, 24H DOWN) &middot; <span style="color:#8c94a4">&#9632;</span> UNMEASURED LTE (PRESENCE ONLY) &middot; TAP A STREAK FOR CONTACT</span>
      <span id="fstat" class="legend" style="margin-left:auto">FIELD: LOADING</span>
     </div>
     <div id="fieldWrap"><canvas id="field" width="1864" height="1010" tabindex="0" role="application" aria-label="Spectrum Field waterfall. Use Left and Right arrow keys to select emitters by frequency, Up and Down arrow keys to select events, Enter to inspect contact, Escape to clear selection.">Spectrum Field waterfall. STANDBY.</canvas></div>
@@ -6207,10 +6207,14 @@ function fPack(r,g,b,a){return FL_LE?(((a&255)<<24)|((b&255)<<16)|((g&255)<<8)|(
 var FBG32=fPack(5,7,15,255),FVGRID32=fPack(14,17,27,255),FHGRID32=fPack(26,31,44,255);
 var FLUT_RA=new Int32Array(71),FLUT_GA=new Int32Array(71),FLUT_BA=new Int32Array(71),FLUT_IA=new Int32Array(71);
 var FLUT_GRA=new Int32Array(71),FLUT_GGA=new Int32Array(71),FLUT_GBA=new Int32Array(71),FLUT_GIA=new Int32Array(71);
+var FPRES_RA,FPRES_GA,FPRES_BA,FPRES_IA,FPRES_GRA,FPRES_GGA,FPRES_GBA,FPRES_GIA;
 (function(){for(var i=0;i<=70;i++){var t=i/70,r=Math.round(45+181*t),g=Math.round(204-177*t),b=Math.round(211-90*t);
  var af=0.20+0.8*t,a256=Math.round(af*256),ga256=Math.round(af*0.35*256);
  FLUT_RA[i]=r*a256;FLUT_GA[i]=g*a256;FLUT_BA[i]=b*a256;FLUT_IA[i]=256-a256;
- FLUT_GRA[i]=r*ga256;FLUT_GGA[i]=g*ga256;FLUT_GBA[i]=b*ga256;FLUT_GIA[i]=256-ga256;}})();
+ FLUT_GRA[i]=r*ga256;FLUT_GGA[i]=g*ga256;FLUT_GBA[i]=b*ga256;FLUT_GIA[i]=256-ga256;}
+ var pa=Math.round(0.22*256),pga=Math.round(0.22*0.35*256);
+ FPRES_RA=140*pa;FPRES_GA=148*pa;FPRES_BA=164*pa;FPRES_IA=256-pa;
+ FPRES_GRA=140*pga;FPRES_GGA=148*pga;FPRES_GBA=164*pga;FPRES_GIA=256-pga;})();
 function fX(m){for(var i=0;i<FSEG.length;i++){var g=FSEG[i];
  if(m>=g[0]&&m<=g[1])return (g[2]+(m-g[0])/(g[1]-g[0])*(g[3]-g[2]))*FW;}
  return m<FSEG[0][0]?0:FW;}
@@ -6337,19 +6341,23 @@ function buildField(){F_KB_TGT=null;if(!F||FW<1||FH<1)return;
    var yy=yBase;
    for(mi=0;mi<rLen;mi++,yy-=yScale){
     cc=row.charCodeAt(mi);if(cc===32)continue;
-    cnt++;v=cc-143;ci=v+100;if(ci<0)ci=0;else if(ci>70)ci=70;
+    cnt++;
+    var isPres=(cc===33),ra,ga,ba,ia;
+    if(isPres){ra=FPRES_RA;ga=FPRES_GA;ba=FPRES_BA;ia=FPRES_IA;}
+    else{v=cc-143;ci=isLte?(v+110):(v+100);if(ci<0)ci=0;else if(ci>70)ci=70;
+     ra=FLUT_RA[ci];ga=FLUT_GA[ci];ba=FLUT_BA[ci];ia=FLUT_IA[ci];}
     var y0=(yy-yTop)|0,y1=(yy+yBot)|0;
     if(y0<0)y0=0;if(y1>hF)y1=hF;
-    var ra=FLUT_RA[ci],ga=FLUT_GA[ci],ba=FLUT_BA[ci],ia=FLUT_IA[ci];
     for(ry=y0;ry<y1;ry++){
      colR[ry]=ra+((colR[ry]*ia+128)>>8);
      colG[ry]=ga+((colG[ry]*ia+128)>>8);
      colB[ry]=ba+((colB[ry]*ia+128)>>8);
      colIA[ry]=(colIA[ry]*ia+128)>>8;}
     if(mi+1<rLen&&row.charCodeAt(mi+1)===32){
-     var gy0=(yy+1.2)|0,gy1=(yy+2.3)|0;
-     if(gy0<0)gy0=0;if(gy1>hF)gy1=hF;
-     var gra=FLUT_GRA[ci],gga=FLUT_GGA[ci],gba=FLUT_GBA[ci],gia=FLUT_GIA[ci];
+     var gy0=(yy-2.3)|0,gy1=(yy-1.2)|0;
+     if(gy0<0)gy0=0;else if(gy0>hF)gy0=hF;
+     if(gy1<0)gy1=0;else if(gy1>hF)gy1=hF;
+     var gra=isPres?FPRES_GRA:FLUT_GRA[ci],gga=isPres?FPRES_GGA:FLUT_GGA[ci],gba=isPres?FPRES_GBA:FLUT_GBA[ci],gia=isPres?FPRES_GIA:FLUT_GIA[ci];
      for(ry=gy0;ry<gy1;ry++){
       colR[ry]=gra+((colR[ry]*gia+128)>>8);
       colG[ry]=gga+((colG[ry]*gia+128)>>8);
