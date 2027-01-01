@@ -617,14 +617,14 @@ const SKELETON = `
   <button id="bHermes" class="hermes" title="Hermes voice \u2014 hold the Windows key on this panel to speak">
     <span class="hdot"></span><span class="hico"></span><span class="htx">HERMES</span></button>
   <div class="spacer"></div>
-  <button id="bUndo" class="icon hide" title="Undo (Cmd/Ctrl+Z)">${ICON.undo}</button>
+  <button id="bUndo" class="icon hide" title="Undo (Cmd/Ctrl+Z)" aria-label="Undo">${ICON.undo}</button>
   <span id="sceneBtns"></span>
   <button id="bRfmap" class="rfmap-btn" type="button" aria-pressed="false" title="Toggle RF room occupancy overlay"><span class="rfdot"></span><span>RF MAP</span></button>
   <button id="bAllOff" title="Turn every mapped light off">${ICON.power}<span>All off</span></button>
   <button id="bEdit" title="Edit rooms and lamp positions">${ICON.edit}<span>Edit</span></button>
   <button id="bDone" class="solid hide" title="Finish editing (Esc)">${ICON.done}<span>Done</span></button>
-  <button id="bGear" class="icon hide" title="Connection">${ICON.gear}</button>
-  <button id="bHome" class="icon" title="Reset view">${ICON.home}</button>
+  <button id="bGear" class="icon hide" title="Connection" aria-label="Connection">${ICON.gear}</button>
+  <button id="bHome" class="icon" title="Reset view" aria-label="Reset view">${ICON.home}</button>
 </header>
 <main>
   <div id="stage">
@@ -633,7 +633,7 @@ const SKELETON = `
       <g id="gGrid" class="grid"></g><g id="gRooms"></g><g id="gRfmap" class="rfmap-layer" display="none"></g><g id="gFurn"></g><g id="gDoors"></g><g id="gHalo"></g><g id="gLamps"></g>
       <g id="gGuides"></g><g id="gEdit"></g>
     </svg>
-    <div id="toast"></div>
+    <div id="toast" role="status" aria-live="polite" aria-atomic="true"></div>
     <div id="sheet" role="dialog" aria-modal="true" aria-hidden="true" tabindex="-1"></div>
   </div>
   <aside id="aside">
@@ -643,23 +643,24 @@ const SKELETON = `
     <div id="hint" tabindex="0"></div>
   </aside>
 </main>
-<dialog id="dlgSettings">
-  <b>Connection</b>
+<dialog id="dlgSettings" aria-labelledby="dlgSettingsTitle">
+  <b id="dlgSettingsTitle">Connection</b>
   <div id="connState" style="color:${P.dim};font-size:0.6875rem;margin:10px 0 2px"></div>
-  <label>Access token (blank = reuse the HA browser session)</label>
+  <label for="tok">Access token (blank = reuse the HA browser session)</label>
   <input id="tok" type="password" placeholder="long-lived access token" autocomplete="off" autocapitalize="none">
-  <label>Origin (blank = same server as this page)</label>
+  <label for="origin">Origin (blank = same server as this page)</label>
   <input id="origin" placeholder="same origin (e.g. /ham)" autocapitalize="none">
-  <label>Voice relay URL (blank = disabled)</label>
+  <label for="voiceUrl">Voice relay URL (blank = disabled)</label>
   <input id="voiceUrl" placeholder="http://127.0.0.1:8321" autocapitalize="none">
-  <label>Brightness mode</label>
+  <label for="bmode">Brightness mode</label>
   <select id="bmode"><option value="instant">Set brightness immediately</option><option value="transition">Fade over 0.4 s</option></select>
   <div class="trow"><button id="saveSettings" class="solid">Save</button><button id="closeSettings">Close</button></div>
 </dialog>
-<dialog id="dlgImport">
-  <b>Import layout</b>
-  <label>Paste layout JSON, or load a file</label>
+<dialog id="dlgImport" aria-labelledby="dlgImportTitle">
+  <b id="dlgImportTitle">Import layout</b>
+  <label for="fileIn">Load layout JSON file</label>
   <input id="fileIn" type="file" accept=".json,application/json">
+  <label for="jsonIn">Paste layout JSON</label>
   <textarea id="jsonIn" rows="8" style="font-size:0.6875rem"></textarea>
   <div class="trow"><button id="doImport" class="solid">Import</button><button id="closeImport">Cancel</button></div>
 </dialog>`;
@@ -1669,13 +1670,23 @@ class MapCore {
       const t = barH.querySelector(".thumb");
       if (t) t.style.left = (this.sheetH / 3.6).toFixed(2) + "%";
       const p = barH.querySelector(".pct");
-      if (p) p.textContent = Math.round(this.sheetH) + "\xB0";
+      var hRounded = Math.round(this.sheetH);
+      if (p) p.textContent = hRounded + "\xB0";
+      if (barH.setAttribute) {
+        barH.setAttribute("aria-valuenow", String(hRounded));
+        barH.setAttribute("aria-valuetext", hRounded + "\xB0");
+      }
     }
     if (barS) {
       const t = barS.querySelector(".thumb");
       if (t) t.style.left = this.sheetS.toFixed(1) + "%";
       const p = barS.querySelector(".pct");
-      if (p) p.textContent = Math.round(this.sheetS) + "%";
+      var sRounded = Math.round(this.sheetS);
+      if (p) p.textContent = sRounded + "%";
+      if (barS.setAttribute) {
+        barS.setAttribute("aria-valuenow", String(sRounded));
+        barS.setAttribute("aria-valuetext", sRounded + "%");
+      }
       const bg = barS.querySelector(".bg");
       if (bg) bg.style.background = "linear-gradient(90deg,#FFFFFF," + hsHex(this.sheetH, 100, 100) + ")";
     }
@@ -1956,7 +1967,7 @@ class MapCore {
   animSectionHtml(e) {
     if (!this.canDim(e)) return "";
     const allow = ANIMS.filter((a) => !a.color || this.canColor(e));
-    return `<div class="animsec"><div class="ac">Animation</div><div class="achips">` + allow.map((a) => `<div class="achip${this.anims.has(e) && this.anims.get(e).pr.id === a.id ? " sel" : ""}" tabindex="0" data-anim="${a.id}" style="background:linear-gradient(90deg,${a.g[0]},${a.g[1]})">${a.n}</div>`).join("") + `<div class="achip stop${this.anims.has(e) ? "" : " hide"}" tabindex="0" data-anim="stop">Stop</div></div></div>`;
+    return `<div class="animsec"><div class="ac">Animation</div><div class="achips">` + allow.map((a) => `<div class="achip${this.anims.has(e) && this.anims.get(e).pr.id === a.id ? " sel" : ""}" role="button" tabindex="0" data-anim="${a.id}" style="background:linear-gradient(90deg,${a.g[0]},${a.g[1]})">${a.n}</div>`).join("") + `<div class="achip stop${this.anims.has(e) ? "" : " hide"}" role="button" tabindex="0" data-anim="stop">Stop</div></div></div>`;
   }
   refreshAnimChips() {
     const s = this.el("#sheet");
@@ -2119,6 +2130,8 @@ class MapCore {
         fill: this.roomColor(r),
         stroke: this.roomColor(r),
         "data-room": r.id,
+        role: "button",
+        "aria-label": r.name || r.id,
         tabindex: "0"
       });
       g.appendChild(poly);
@@ -2517,7 +2530,7 @@ class MapCore {
         grad.appendChild(s2);
         defs.appendChild(grad);
         const halos = makeHalos(kind, gid);
-        const g = this.el0("g", { class: "lamp", "data-light": l.e, tabindex: "0" });
+        const g = this.el0("g", { class: "lamp", "data-light": l.e, role: "button", "aria-label": this.nameFor(l.e), tabindex: "0" });
         const hit = this.el0("circle", { cx: l.x, cy: l.y, r: 30, fill: "transparent", stroke: "none" });
         const ringWrap = this.el0("g", { transform: `translate(${l.x} ${l.y})` });
         const ring = this.el0("circle", { cx: 0, cy: 0, r: 13, class: "ring" });
@@ -2986,7 +2999,10 @@ class MapCore {
           var d = document.createElement("div");
           d.className = "item";
           d.dataset.light = lid;
-          if (d.setAttribute) d.setAttribute("tabindex", "0");
+          if (d.setAttribute) {
+            d.setAttribute("role", "button");
+            d.setAttribute("tabindex", "0");
+          }
           var sw = document.createElement("span");
           sw.className = swCls;
           if (swBg) sw.style.background = swBg;
@@ -4109,14 +4125,18 @@ class MapCore {
     var col = this.canColor(e);
     this.sheetMode = this.resolveSheetMode(this.sheetK, col, seed);
     var kPct = this.sheetK ? Math.max(0, Math.min(100, (this.sheetK - 2e3) / 4535 * 100)) : 60;
-    var barBHtml = dim ? `<div class="bar" id="barB" tabindex="0"><div class="cap">Brightness</div><div class="fill" style="width:${lit ? b : 0}%"></div><div class="pct">${lit ? b + "%" : "\u2014"}</div></div>` : "";
+    var kNow = this.sheetK ? this.sheetK : Math.round(2e3 + 4535 * kPct / 100);
+    var bNow = lit ? b : 0;
+    var hNow = Math.round(this.sheetH);
+    var sNow = Math.round(this.sheetS);
+    var barBHtml = dim ? `<div class="bar" id="barB" role="slider" tabindex="0" aria-label="Brightness" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${bNow}" aria-valuetext="${lit ? b + "%" : "Off"}"><div class="cap">Brightness</div><div class="fill" style="width:${bNow}%"></div><div class="pct">${lit ? b + "%" : "\u2014"}</div></div>` : "";
     var pctBtnsHtml = dim ? `<button data-act="25">25%</button><button data-act="50">50%</button><button data-act="100">100%</button>` : "";
     s.innerHTML = `<div class="hd"><b id="sheetTitle">${escHtml(this.nameFor(e))}</b><span>${escHtml(this.roomFor(e) ? this.roomFor(e).name : "unplaced")} \xB7 ${status}</span></div>
       ${barBHtml}
-      ${this.canTemp(e) ? `<div class="bar" id="barK" style="min-height:2.875rem;margin-top:10px" tabindex="0"><div class="cap">Warm \u21C4 Cool</div><div class="fill" style="width:${kPct}%;background:linear-gradient(90deg,#FF9D4A,#E6F0FF)"></div><div class="pct" style="font-size:0.9375rem">${this.sheetK ? this.sheetK + "K" : "\u2014"}</div></div>` : ""}
-      ${col ? `<div class="bar hue" id="barH" style="min-height:3.375rem;margin-top:10px" tabindex="0"><div class="bg"></div><div class="cap">Hue</div><div class="thumb" style="left:${(this.sheetH / 3.6).toFixed(2)}%"></div><div class="pct" style="font-size:0.9375rem">${Math.round(this.sheetH)}\xB0</div></div>
-      <div class="bar sat" id="barS" style="min-height:2.875rem;margin-top:8px" tabindex="0"><div class="bg" style="background:linear-gradient(90deg,#FFFFFF,${hsHex(this.sheetH, 100, 100)})"></div><div class="cap">Saturation</div><div class="thumb" style="left:${this.sheetS.toFixed(1)}%"></div><div class="pct" style="font-size:0.9375rem">${Math.round(this.sheetS)}%</div></div>
-      <div class="swatches">${SWATCHES.map((w) => `<div class="swatch${w.s ? "" : " w"}" tabindex="0" data-hue="${w.h}" data-sat="${w.s}" style="background:${w.s ? hsHex(w.h, w.s, 100) : "transparent"}">${w.n}</div>`).join("")}</div>` : ""}
+      ${this.canTemp(e) ? `<div class="bar" id="barK" style="min-height:2.875rem;margin-top:10px" role="slider" tabindex="0" aria-label="Color temperature" aria-valuemin="2000" aria-valuemax="6535" aria-valuenow="${kNow}" aria-valuetext="${this.sheetK ? this.sheetK + "K" : "\u2014"}"><div class="cap">Warm \u21C4 Cool</div><div class="fill" style="width:${kPct}%;background:linear-gradient(90deg,#FF9D4A,#E6F0FF)"></div><div class="pct" style="font-size:0.9375rem">${this.sheetK ? this.sheetK + "K" : "\u2014"}</div></div>` : ""}
+      ${col ? `<div class="bar hue" id="barH" style="min-height:3.375rem;margin-top:10px" role="slider" tabindex="0" aria-label="Hue" aria-valuemin="0" aria-valuemax="360" aria-valuenow="${hNow}" aria-valuetext="${hNow}\xB0"><div class="bg"></div><div class="cap">Hue</div><div class="thumb" style="left:${(this.sheetH / 3.6).toFixed(2)}%"></div><div class="pct" style="font-size:0.9375rem">${hNow}\xB0</div></div>
+      <div class="bar sat" id="barS" style="min-height:2.875rem;margin-top:8px" role="slider" tabindex="0" aria-label="Saturation" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${sNow}" aria-valuetext="${sNow}%"><div class="bg" style="background:linear-gradient(90deg,#FFFFFF,${hsHex(this.sheetH, 100, 100)})"></div><div class="cap">Saturation</div><div class="thumb" style="left:${this.sheetS.toFixed(1)}%"></div><div class="pct" style="font-size:0.9375rem">${sNow}%</div></div>
+      <div class="swatches">${SWATCHES.map((w) => `<div class="swatch${w.s ? "" : " w"}" role="button" tabindex="0" data-hue="${w.h}" data-sat="${w.s}" style="background:${w.s ? hsHex(w.h, w.s, 100) : "transparent"}">${w.n}</div>`).join("")}</div>` : ""}
       <div class="row">
         <button data-act="on">On</button><button data-act="off">Off</button>
         ${pctBtnsHtml}
@@ -4225,7 +4245,7 @@ class MapCore {
     var s = this.el("#sheet");
     this._recordSheetOpener(s);
     var barRHtml = hasDim
-      ? '<div class="bar" id="barR" tabindex="0"><div class="cap">All lamps to level</div><div class="fill" style="width:' + avg + '%"></div><div class="pct" id="pR">' + (avg ? avg + "%" : "\u2014") + "</div></div>"
+      ? '<div class="bar" id="barR" role="slider" tabindex="0" aria-label="All lamps to level" aria-valuemin="0" aria-valuemax="100" aria-valuenow="' + avg + '" aria-valuetext="' + (avg ? avg + "%" : "\u2014") + '"><div class="cap">All lamps to level</div><div class="fill" style="width:' + avg + '%"></div><div class="pct" id="pR">' + (avg ? avg + "%" : "\u2014") + "</div></div>"
       : "";
     var pctBtnsHtml = hasDim
       ? '<button data-act="25">25%</button><button data-act="50">50%</button><button data-act="100">100%</button>'
@@ -4328,8 +4348,13 @@ class MapCore {
         if (barB) {
           var fillB = barB.querySelector(".fill");
           var pctB = barB.querySelector(".pct");
-          if (fillB) fillB.style.width = (lit ? b : 0) + "%";
+          var bSync = lit ? b : 0;
+          if (fillB) fillB.style.width = bSync + "%";
           if (pctB) pctB.textContent = lit ? b + "%" : "\u2014";
+          if (barB.setAttribute) {
+            barB.setAttribute("aria-valuenow", String(bSync));
+            barB.setAttribute("aria-valuetext", lit ? b + "%" : "Off");
+          }
         }
       }
       var kVal = this.canTemp(e) ? this.kelvin(e) : null;
@@ -4344,6 +4369,10 @@ class MapCore {
           var pctK = barK.querySelector(".pct");
           if (fillK) fillK.style.width = kPct + "%";
           if (pctK) pctK.textContent = kVal ? kVal + "K" : "\u2014";
+          if (barK.setAttribute) {
+            barK.setAttribute("aria-valuenow", String(kVal ? kVal : Math.round(2e3 + 4535 * kPct / 100)));
+            barK.setAttribute("aria-valuetext", kVal ? kVal + "K" : "\u2014");
+          }
         }
       }
       if (this._draggingBar !== "#barK" && this._draggingBar !== "#barH" && this._draggingBar !== "#barS") {
@@ -4390,6 +4419,10 @@ class MapCore {
         if (barR) {
           var fillR = barR.querySelector(".fill");
           if (fillR) fillR.style.width = avg + "%";
+          if (barR.setAttribute) {
+            barR.setAttribute("aria-valuenow", String(avg));
+            barR.setAttribute("aria-valuetext", avg ? avg + "%" : "\u2014");
+          }
         }
         var pR = s.querySelector("#pR");
         if (pR) pR.textContent = avg ? avg + "%" : "\u2014";
@@ -4472,8 +4505,14 @@ class MapCore {
       last = v;
       if (thumb) thumb.style.left = v + "%";
       else if (fill) fill.style.width = v + "%";
+      var valText = fmt ? fmt(v) : sel === "#barK" ? Math.round(2e3 + 4535 * v / 100) + "K" : v + "%";
       if (pctEl && sel !== "#barR" && pctEl.id !== "pR")
-        pctEl.textContent = fmt ? fmt(v) : sel === "#barK" ? Math.round(2e3 + 4535 * v / 100) + "K" : v + "%";
+        pctEl.textContent = valText;
+      if (bar.setAttribute) {
+        var ariaNow = sel === "#barK" ? Math.round(2e3 + 4535 * v / 100) : sel === "#barH" ? Math.round(v * 3.6) : v;
+        bar.setAttribute("aria-valuenow", String(ariaNow));
+        bar.setAttribute("aria-valuetext", valText);
+      }
       return v;
     };
     const set = (ev) => {
@@ -5139,6 +5178,7 @@ class MapCore {
       sw.style.background = this.roomColor(r);
       const inp = document.createElement("input");
       inp.value = r.name == null ? "" : String(r.name);
+      if (inp.setAttribute) inp.setAttribute("aria-label", "Room name");
       inp.addEventListener("change", (ev) => {
         r.name = ev.target.value;
         this.save();
@@ -5148,6 +5188,7 @@ class MapCore {
       del.className = "icon";
       del.setAttribute("data-del", r.id == null ? "" : String(r.id));
       del.title = "Delete room";
+      del.setAttribute("aria-label", "Delete room " + (r.name == null ? "" : String(r.name)).trim());
       del.textContent = "\u2715";
       del.addEventListener("click", () => {
         var delBtns = tray && typeof tray.querySelectorAll === "function" ? tray.querySelectorAll("button[data-del]") : [];
@@ -5210,6 +5251,7 @@ class MapCore {
         rm.className = "icon";
         rm.setAttribute("data-rm", l.e == null ? "" : String(l.e));
         rm.title = "Remove from map";
+        rm.setAttribute("aria-label", "Remove " + lampName + " from map");
         rm.textContent = "\u2715";
         rm.onclick = () => {
           var rmBtns = tray && typeof tray.querySelectorAll === "function" ? tray.querySelectorAll("button[data-rm]") : [];
