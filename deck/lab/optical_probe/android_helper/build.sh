@@ -35,7 +35,15 @@ for tool in "$ANDROID_JAR" "$AAPT2" "$D8" "$ZIPALIGN" "$APKSIGNER"; do
   fi
 done
 
-rm -rf "$BUILD_DIR"
+rm -rf \
+  "${BUILD_DIR}/res_compiled" \
+  "${BUILD_DIR}/gen" \
+  "${BUILD_DIR}/classes" \
+  "${BUILD_DIR}/dex" \
+  "${BUILD_DIR}/unsigned.apk" \
+  "${BUILD_DIR}/aligned.apk" \
+  "${BUILD_DIR}/camera2-bridge-debug.apk" \
+  "${BUILD_DIR}/camera2-bridge-debug.apk.idsig"
 mkdir -p \
   "${BUILD_DIR}/res_compiled" \
   "${BUILD_DIR}/gen" \
@@ -79,16 +87,20 @@ echo "[5/5] Packaging, zipaligning, and signing debug APK..."
 (cd "${BUILD_DIR}/dex" && jar uf "${BUILD_DIR}/unsigned.apk" classes.dex)
 "$ZIPALIGN" -f -p 4 "${BUILD_DIR}/unsigned.apk" "${BUILD_DIR}/aligned.apk"
 
-KEYSTORE="${BUILD_DIR}/debug.keystore"
-keytool -genkeypair \
-  -keystore "$KEYSTORE" \
-  -storepass android \
-  -keypass android \
-  -alias androiddebugkey \
-  -keyalg RSA \
-  -keysize 2048 \
-  -validity 10000 \
-  -dname "CN=GhostDeck Lab,O=Local,C=US" >/dev/null 2>&1
+KEYSTORE="${KEYSTORE_PATH:-${HOME:-/tmp}/.ghostdeck-camera2-bridge/debug.keystore}"
+mkdir -p "$(dirname "$KEYSTORE")"
+if [ ! -f "$KEYSTORE" ]; then
+  keytool -genkeypair \
+    -keystore "$KEYSTORE" \
+    -storepass android \
+    -keypass android \
+    -alias androiddebugkey \
+    -keyalg RSA \
+    -keysize 2048 \
+    -validity 10000 \
+    -dname "CN=GhostDeck Lab,O=Local,C=US" >/dev/null 2>&1
+fi
+chmod 0600 "$KEYSTORE"
 
 OUT_APK="${BUILD_DIR}/camera2-bridge-debug.apk"
 "$APKSIGNER" sign \

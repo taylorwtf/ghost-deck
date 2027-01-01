@@ -74,12 +74,16 @@ bash deck/lab/optical_probe/android_helper/build.sh
 # Output: deck/lab/optical_probe/android_helper/build/camera2-bridge-debug.apk
 ```
 
+The build script persists and reuses the debug signing keystore at `~/.ghostdeck-camera2-bridge/debug.keystore` (override with `KEYSTORE_PATH`) with `0600` permissions so rebuilt APKs keep a stable signing certificate for in-place upgrades.
+
 #### 2. Install and grant camera permission on TB-X704V
 
 ```sh
 adb install -r deck/lab/optical_probe/android_helper/build/camera2-bridge-debug.apk
 adb shell pm grant com.local.camera2bridge android.permission.CAMERA
 ```
+
+If the device already has an APK signed by an older ephemeral keystore, run `adb uninstall com.local.camera2bridge` once (and re-apply the manual bind-mount in step 3) before subsequent in-place `adb install -r` upgrades will succeed.
 
 If `Camera2BridgeService` is started before `CAMERA` permission is granted (or while no Camera2 device is accessible), `Camera2LumaProducer` retries with capped exponential backoff (`5s -> 10s -> 15s` ceiling). Each retry re-checks permission and camera availability and refreshes `optical_frame.json` with an explicit `STANDBY_*` heartbeat so Stage B keeps reporting the true fault (e.g., `STANDBY_PERMISSION_DENIED` or `STANDBY_NO_CAMERA`) past the 30-second `STANDBY_BRIDGE_STALE` threshold while bounding standby `fsync` writes to at most 4 per minute. Granting `android.permission.CAMERA` at runtime via `adb shell pm grant` recovers capture to `LIVE` automatically within one retry interval (at most 15 seconds) without restarting `Camera2BridgeService`. Stopping or freezing the helper stops heartbeats and still fails over Stage B to `STANDBY_BRIDGE_STALE` after 30 seconds.
 
