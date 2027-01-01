@@ -566,7 +566,8 @@ class TestOperatorAssets(unittest.TestCase):
             return self._make_fake_url_resp(api_reply)
 
         patcher, calls = self._patch_external_urlopen(_oversize_handler)
-        with patcher:
+        public_dns = [(2, 1, 6, "", ("93.184.216.34", 443))]
+        with patcher, mock.patch.object(deck_server, "_resolve_op_image_host", return_value=public_dns):
             status, payload = self._request(
                 "POST",
                 "/api/operator/generate",
@@ -890,7 +891,8 @@ class TestOperatorAssets(unittest.TestCase):
             return self._make_fake_url_resp(api_reply)
 
         patcher, calls = self._patch_external_urlopen(_img_302_err)
-        with patcher:
+        public_dns = [(2, 1, 6, "", ("93.184.216.34", 443))]
+        with patcher, mock.patch.object(deck_server, "_resolve_op_image_host", return_value=public_dns):
             st, payload = self._request(
                 "POST",
                 "/api/operator/generate",
@@ -908,7 +910,7 @@ class TestOperatorAssets(unittest.TestCase):
             return self._make_fake_url_resp(api_reply)
 
         patcher, calls = self._patch_external_urlopen(_img_301_resp)
-        with patcher:
+        with patcher, mock.patch.object(deck_server, "_resolve_op_image_host", return_value=public_dns):
             st, payload = self._request(
                 "POST",
                 "/api/operator/generate",
@@ -1016,7 +1018,8 @@ class TestOperatorAssets(unittest.TestCase):
                 else self._make_fake_url_resp(api_reply)
             )
         )
-        with patcher:
+        public_dns = [(2, 1, 6, "", ("93.184.216.34", 443))]
+        with patcher, mock.patch.object(deck_server, "_resolve_op_image_host", return_value=public_dns):
             st, payload = self._request(
                 "POST",
                 "/api/operator/generate",
@@ -1059,7 +1062,7 @@ class TestOperatorAssets(unittest.TestCase):
                 else self._make_fake_url_resp(webp_reply)
             )
         )
-        with patcher:
+        with patcher, mock.patch.object(deck_server, "_resolve_op_image_host", return_value=public_dns):
             st, payload = self._request(
                 "POST",
                 "/api/operator/generate",
@@ -1952,6 +1955,106 @@ class TestOperatorAssets(unittest.TestCase):
         self.assertEqual(out["statRightAfterGen"], "SYNTH LOCKED · NOVA")
         self.assertEqual(out["titleFinalAfterGen"], "OP · NOVA")
         self.assertEqual(out["statFinalAfterGen"], "SYNTH LOCKED · NOVA")
+
+    def test_generate_ssrf_blocks_private_ips_allowlist_mismatches_and_final_url_and_sanitizes_xai_errors(self):
+        # 1) Direct non-public IP literals and localhost must be rejected before opening
+        blocked_literals = (
+            "https://127.0.0.1/secret.png",
+            "https://10.0.0.1/secret.png",
+            "https://172.16.0.1/secret.png",
+            "https://192.168.1.1/secret.png",
+            "https://169.254.169.254/latest/meta-data",
+            "https://224.0.0.1/multicast.png",
+            "https://0.0.0.0/unspec.png",
+            "https://240.0.0.1/reserved.png",
+            "https://[::1]/loopback.png",
+            "https://[::ffff:127.0.0.1]/mapped.png",
+            "https://localhost/local.png",
+            "https://user:pass@93.184.216.34/creds.png",
+        )
+        for bad_url in blocked_literals:
+            with self.subTest(bad_url=bad_url):
+                api_reply = json.dumps({"data": [{"url": bad_url}]}).encode("utf-8")
+                patcher, calls = self._patch_external_urlopen(
+                    lambda target, req, *a, **kw: self._make_fake_url_resp(api_reply)
+                )
+                with patcher:
+                    st, payload = self._request(
+                        "POST",
+                        "/api/operator/generate",
+                        {"prompt": "recon", "api_key": "xai-test", "save_key": False},
+                    )
+                self.assertEqual(st, 200)
+                self.assertEqual(payload, {"ok": False, "err": "invalid image url"})
+                self.assertEqual(len(calls), 1, f"Must not fetch SSRF URL {bad_url!r}")
+
+        # 2) Hostname resolving to private/mixed IP or failing DNS must be rejected before opening
+        dns_cases = (
+            ("private_dns", [(2, 1, 6, "", ("10.1.2.3", 443))]),
+            ("mixed_public_and_private", [(2, 1, 6, "", ("93.184.216.34", 443)), (2, 1, 6, "", ("169.254.169.254", 443))]),
+            ("ipv6_link_local", [(10, 1, 6, "", ("fe80::1", 443, 0, 0))]),
+        )
+        for label, resolved in dns_cases:
+            with self.subTest(dns_case=label):
+                img_url = "https://img.x.ai/op.png"
+                api_reply = json.dumps({"data": [{"url": img_url}]}).encode("utf-8")
+                patcher, calls = self._patch_external_urlopen(
+                    lambda target, req, *a, **kw: self._make_fake_url_resp(api_reply)
+                )
+                with patcher, mock.patch.object(deck_server, "_resolve_op_image_host", return_value=resolved):
+                    st, payload = self._request(
+                        "POST",
+                        "/api/operator/generate",
+                        {"prompt": "recon", "api_key": "xai-test", "save_key": False},
+                    )
+                self.assertEqual(st, 200)
+                self.assertEqual(payload, {"ok": False, "err": "invalid image url"})
+                self.assertEqual(len(calls), 1)
+
+        # 3) Host allowlist blocks non-allowlisted public hosts and permits allowlisted hosts
+        public_dns = [(2, 1, 6, "", ("93.184.216.34", 443))]
+        with mock.patch.object(deck_server, "OP_IMAGE_ALLOWED_HOSTS", ("img.x.ai",)), \
+             mock.patch.object(deck_server, "_resolve_op_image_host", return_value=public_dns):
+            self.assertFalse(deck_server._validate_op_image_url("https://evil.example/a.png"))
+            self.assertTrue(deck_server._validate_op_image_url("https://img.x.ai/a.png"))
+            self.assertTrue(deck_server._validate_op_image_url("https://cdn.img.x.ai/a.png"))
+
+        # 4) Post-response final_url pointing to a private IP is rejected
+        img_url = "https://img.x.ai/hop.png"
+        api_reply = json.dumps({"data": [{"url": img_url}]}).encode("utf-8")
+        png_bytes = b"\x89PNG\r\n\x1a\nHOPDATA"
+        patcher, calls = self._patch_external_urlopen(
+            lambda target, req, *a, **kw: (
+                self._make_fake_url_resp(png_bytes, url="https://127.0.0.1/internal.png")
+                if target == img_url
+                else self._make_fake_url_resp(api_reply)
+            )
+        )
+        with patcher, mock.patch.object(deck_server, "_resolve_op_image_host", return_value=public_dns):
+            st, payload = self._request(
+                "POST",
+                "/api/operator/generate",
+                {"prompt": "recon", "api_key": "xai-test", "save_key": False},
+            )
+        self.assertEqual(st, 200)
+        self.assertEqual(payload, {"ok": False, "err": "invalid image url"})
+        self.assertEqual(len(calls), 2)
+
+        # 5) Unexpected xAI request exception is sanitized and logged server-side
+        def _xai_boom(target, req, *a, **kw):
+            raise RuntimeError("secret-xai-internal-proxy:9999 connection reset")
+
+        patcher, _ = self._patch_external_urlopen(_xai_boom)
+        with patcher, self.assertLogs("deck_server", level="ERROR") as cm:
+            st, payload = self._request(
+                "POST",
+                "/api/operator/generate",
+                {"prompt": "recon", "api_key": "xai-test", "save_key": False},
+            )
+        self.assertEqual(st, 200)
+        self.assertEqual(payload, {"ok": False, "err": "xAI request failed"})
+        self.assertNotIn("secret-xai-internal-proxy", payload["err"])
+        self.assertTrue(any("secret-xai-internal-proxy" in msg for msg in cm.output))
 
 
 if __name__ == "__main__":

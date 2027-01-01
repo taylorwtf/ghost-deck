@@ -70,10 +70,12 @@ class TestDoActionHardening(unittest.TestCase):
     def test_restart_chroot_write_error_returns_err_dict(self):
         with mock.patch.object(deck_server, "DECK_DIR", self.tmpdir), \
              mock.patch.object(deck_server, "_write_op_file_atomic", side_effect=OSError("disk full")), \
-             mock.patch.object(deck_server, "evt") as mock_evt:
+             mock.patch.object(deck_server, "evt") as mock_evt, \
+             self.assertLogs("deck_server", level="ERROR") as cm:
             res = deck_server.do_action({"action": "restart_chroot"}, auth_token=self.token)
-        self.assertFalse(res["ok"])
-        self.assertIn("disk full", res["err"])
+        self.assertEqual(res, {"ok": False, "err": "failed to queue chroot restart"})
+        self.assertNotIn("disk full", res["err"])
+        self.assertTrue(any("disk full" in msg for msg in cm.output))
         mock_evt.assert_not_called()
 
     def test_restart_chroot_requires_auth_and_omits_legacy_pkill_or_chroot_up(self):
@@ -288,11 +290,14 @@ class TestDoActionHardening(unittest.TestCase):
 
         with mock.patch.object(deck_server.glob, "glob", return_value=[cpu2, cpu0, cpu1]), \
              mock.patch("builtins.open", side_effect=_fake_open), \
-             mock.patch.object(deck_server, "evt") as mock_evt:
+             mock.patch.object(deck_server, "evt") as mock_evt, \
+             self.assertLogs("deck_server", level="ERROR") as cm:
             res = deck_server.do_action({"action": "governor", "value": "powersave"}, auth_token=self.token)
 
         self.assertFalse(res["ok"])
-        self.assertIn("cpu2 read-only", res["err"])
+        self.assertEqual(res["err"], "failed to set governor")
+        self.assertNotIn("cpu2 read-only", res["err"])
+        self.assertTrue(any("cpu2 read-only" in msg for msg in cm.output))
         self.assertEqual(res["rolled_back"], 2)
         mock_evt.assert_not_called()
         # Sorted forward writes: cpu0, cpu1, cpu2 (fails); reverse rollback: cpu1, cpu0
@@ -330,11 +335,14 @@ class TestDoActionHardening(unittest.TestCase):
 
         with mock.patch.object(deck_server.glob, "glob", return_value=[cpu0, cpu1, cpu2, cpu3]), \
              mock.patch("builtins.open", side_effect=_fake_open), \
-             mock.patch.object(deck_server, "evt") as mock_evt:
+             mock.patch.object(deck_server, "evt") as mock_evt, \
+             self.assertLogs("deck_server", level="ERROR") as cm:
             res = deck_server.do_action({"action": "governor", "value": "performance"}, auth_token=self.token)
 
         self.assertFalse(res["ok"])
-        self.assertIn("cpu3 write failed", res["err"])
+        self.assertEqual(res["err"], "failed to set governor")
+        self.assertNotIn("cpu3 write failed", res["err"])
+        self.assertTrue(any("cpu3 write failed" in msg for msg in cm.output))
         # cpu2 had no prior snapshot, cpu1 rollback failed, cpu0 rolled back -> 1
         self.assertEqual(res["rolled_back"], 1)
         mock_evt.assert_not_called()
@@ -351,10 +359,12 @@ class TestDoActionHardening(unittest.TestCase):
             self.assertFalse(res["ok"], f"Expected failure for brightness={bad_val!r}")
             self.assertIn("err", res)
 
-        with mock.patch("builtins.open", side_effect=PermissionError("sysfs read-only")):
+        with mock.patch("builtins.open", side_effect=PermissionError("sysfs read-only")), \
+             self.assertLogs("deck_server", level="ERROR") as cm:
             res = deck_server.do_action({"action": "brightness", "value": 150}, auth_token=self.token)
-        self.assertFalse(res["ok"])
-        self.assertIn("sysfs read-only", res["err"])
+        self.assertEqual(res, {"ok": False, "err": "failed to set brightness"})
+        self.assertNotIn("sysfs read-only", res["err"])
+        self.assertTrue(any("sysfs read-only" in msg for msg in cm.output))
 
     def test_brightness_clamps_and_writes_cleanly(self):
         bright_file = os.path.join(self.tmpdir, "brightness")
@@ -713,6 +723,120 @@ class TestDoActionHardening(unittest.TestCase):
             res = deck_server.do_action({"action": "decode"}, auth_token=self.token)
         self.assertFalse(res["ok"])
         self.assertEqual(res["err"], "decode failed (exit 1)")
+
+    def test_selfpull_disabled_by_default(self):
+        env_clean = {k: v for k, v in os.environ.items() if k != "DECK_ENABLE_SELFPULL"}
+        with mock.patch.dict(os.environ, env_clean, clear=True), \
+             mock.patch.object(deck_server._HA_PROXY_OPENER, "open") as mock_open:
+            res = deck_server.do_action({"action": "selfpull"}, auth_token=self.token)
+        self.assertEqual(res, {"ok": False, "err": "selfpull disabled"})
+        mock_open.assert_not_called()
+
+    def test_selfpull_enabled_verifies_sha256_manifest_and_writes_atomically(self):
+        import hashlib
+
+        dest_dir = os.path.join(self.tmpdir, "selfpull_dest")
+        os.makedirs(dest_dir, exist_ok=True)
+        payloads = {name: f"# payload for {name}\n".encode("utf-8") for name in deck_server.SELFPULL_FILES}
+        manifest_bytes = json.dumps(
+            {name: hashlib.sha256(data).hexdigest() for name, data in payloads.items()}
+        ).encode("utf-8")
+
+        class _FakeResp:
+            status = 200
+
+            def __init__(self, body):
+                self._body = body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self, n=-1):
+                return self._body[:n] if n >= 0 else self._body
+
+        def _fake_open(url, timeout=20):
+            if url.endswith("/" + deck_server.SELFPULL_MANIFEST_NAME):
+                return _FakeResp(manifest_bytes)
+            fname = url.rsplit("/", 1)[-1]
+            return _FakeResp(payloads[fname])
+
+        with mock.patch.dict(os.environ, {"DECK_ENABLE_SELFPULL": "1"}, clear=False), \
+             mock.patch.object(deck_server, "SELFPULL_DEST_DIR", dest_dir), \
+             mock.patch.object(deck_server._HA_PROXY_OPENER, "open", side_effect=_fake_open), \
+             mock.patch.object(deck_server, "_write_op_file_atomic", wraps=deck_server._write_op_file_atomic) as mock_atomic:
+            res = deck_server.do_action({"action": "selfpull"}, auth_token=self.token)
+
+        self.assertTrue(res["ok"])
+        self.assertEqual(mock_atomic.call_count, len(deck_server.SELFPULL_FILES))
+        for name, expected_bytes in payloads.items():
+            with open(os.path.join(dest_dir, name), "rb") as fh:
+                self.assertEqual(fh.read(), expected_bytes)
+
+    def test_selfpull_checksum_mismatch_and_errors_do_not_corrupt_files_or_leak_exceptions(self):
+        import hashlib
+
+        dest_dir = os.path.join(self.tmpdir, "selfpull_mismatch")
+        os.makedirs(dest_dir, exist_ok=True)
+        existing_path = os.path.join(dest_dir, "deck_server.py")
+        with open(existing_path, "wb") as fh:
+            fh.write(b"# original intact deck_server\n")
+
+        payloads = {name: f"# new {name}\n".encode("utf-8") for name in deck_server.SELFPULL_FILES}
+        manifest = {name: hashlib.sha256(data).hexdigest() for name, data in payloads.items()}
+        # Tamper deck_server.py bytes after computing manifest
+        payloads["deck_server.py"] = b"# TAMPERED PAYLOAD\n"
+        manifest_bytes = json.dumps(manifest).encode("utf-8")
+
+        class _FakeResp:
+            status = 200
+
+            def __init__(self, body):
+                self._body = body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self, n=-1):
+                return self._body[:n] if n >= 0 else self._body
+
+        def _fake_open(url, timeout=20):
+            if url.endswith("/" + deck_server.SELFPULL_MANIFEST_NAME):
+                return _FakeResp(manifest_bytes)
+            fname = url.rsplit("/", 1)[-1]
+            if fname == "index.html":
+                raise RuntimeError("secret-selfpull-socket-error")
+            return _FakeResp(payloads[fname])
+
+        with mock.patch.dict(os.environ, {"DECK_ENABLE_SELFPULL": "1"}, clear=False), \
+             mock.patch.object(deck_server, "SELFPULL_DEST_DIR", dest_dir), \
+             mock.patch.object(deck_server._HA_PROXY_OPENER, "open", side_effect=_fake_open), \
+             self.assertLogs("deck_server", level="WARNING") as cm:
+            res = deck_server.do_action({"action": "selfpull"}, auth_token=self.token)
+
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["err"], "selfpull failed")
+        pulled_map = dict(res["pulled"])
+        self.assertEqual(pulled_map["deck_server.py"], "checksum mismatch")
+        self.assertEqual(pulled_map["index.html"], "download failed")
+        self.assertNotIn("secret-selfpull-socket-error", json.dumps(res))
+        self.assertTrue(any("secret-selfpull-socket-error" in msg for msg in cm.output))
+        with open(existing_path, "rb") as fh:
+            self.assertEqual(fh.read(), b"# original intact deck_server\n")
+
+        # Manifest fetch error is also sanitized
+        with mock.patch.dict(os.environ, {"DECK_ENABLE_SELFPULL": "1"}, clear=False), \
+             mock.patch.object(deck_server._HA_PROXY_OPENER, "open", side_effect=OSError("secret-manifest-refused")), \
+             self.assertLogs("deck_server", level="ERROR") as cm_man:
+            res_man = deck_server.do_action({"action": "selfpull"}, auth_token=self.token)
+        self.assertEqual(res_man, {"ok": False, "err": "selfpull manifest unavailable"})
+        self.assertNotIn("secret-manifest-refused", res_man["err"])
+        self.assertTrue(any("secret-manifest-refused" in msg for msg in cm_man.output))
 
     def test_decode_action_in_process_lock_rejects_overlapping_request(self):
         entered = threading.Event()

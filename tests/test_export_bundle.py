@@ -368,22 +368,28 @@ class TestExportBundle(unittest.TestCase):
         self._make_bundle("20261217_100001", payload_bytes=64)
 
         with mock.patch.object(deck_server, "s2_db", side_effect=sqlite3.OperationalError("database is locked")), \
-             mock.patch.object(deck_server, "_prune_exports") as m_prune:
+             mock.patch.object(deck_server, "_prune_exports") as m_prune, \
+             self.assertLogs("deck_server", level="ERROR") as cm1:
             res = deck_server.do_action({"action": "export"}, auth_token=self.token)
 
         self.assertFalse(res["ok"])
         self.assertIn("errors", res)
-        self.assertIn("database is locked", res["err"])
+        self.assertEqual(res["err"], "export failed")
+        self.assertNotIn("database is locked", res["err"])
+        self.assertTrue(any("database is locked" in msg for msg in cm1.output))
         self.assertEqual(m_prune.call_count, 0)
         self.assertEqual(sorted(os.listdir(self.export_dir)), ["20261217_100001"])
 
         with mock.patch.object(deck_server.os, "replace", side_effect=OSError("disk full")), \
-             mock.patch.object(deck_server, "_prune_exports") as m_prune2:
+             mock.patch.object(deck_server, "_prune_exports") as m_prune2, \
+             self.assertLogs("deck_server", level="ERROR") as cm2:
             res2 = deck_server.do_action({"action": "export"}, auth_token=self.token)
 
         self.assertFalse(res2["ok"])
         self.assertIn("errors", res2)
-        self.assertIn("disk full", res2["err"])
+        self.assertEqual(res2["err"], "export failed")
+        self.assertNotIn("disk full", res2["err"])
+        self.assertTrue(any("disk full" in msg for msg in cm2.output))
         self.assertEqual(m_prune2.call_count, 0)
         self.assertEqual(sorted(os.listdir(self.export_dir)), ["20261217_100001"])
 

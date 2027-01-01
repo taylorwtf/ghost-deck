@@ -1066,6 +1066,94 @@ class TestGuardToggle(unittest.TestCase):
         pid_file.write_text("", encoding="utf-8")
         self.assertEqual(deck_server.battery()["guard"], "off")
 
+    def test_parse_guard_pid_rejects_pid_one_and_guard_toggle_off_never_signals_init(self) -> None:
+        self.assertIsNone(deck_server._parse_guard_pid("1"))
+        self.assertIsNone(deck_server._parse_guard_pid(" 1\n"))
+        self.assertIsNone(deck_server._parse_guard_pid("0"))
+        self.assertIsNone(deck_server._parse_guard_pid("-1"))
+        self.assertEqual(deck_server._parse_guard_pid("2"), 2)
+        self.assertFalse(deck_server._is_guard_pid_alive(1))
+
+        pid_file = Path(self.sent_dir) / "guard-daemon.pid"
+        state_file = Path(self.sent_dir) / "guard.state"
+        pid_file.write_text("1\n", encoding="utf-8")
+
+        with mock.patch.object(deck_server.os, "kill") as mock_kill:
+            res = deck_server.do_action(
+                {"action": "guard_toggle", "value": "off"}, auth_token=self.token
+            )
+
+        self.assertEqual(res, {"ok": True})
+        mock_kill.assert_not_called()
+        self.assertEqual(pid_file.read_text(encoding="utf-8"), "")
+        self.assertEqual(state_file.read_text(encoding="utf-8").split()[0], "off")
+
+    def test_guard_toggle_off_unreadable_or_mismatched_cmdline_treated_as_stale(self) -> None:
+        pid_file = Path(self.sent_dir) / "guard-daemon.pid"
+        state_file = Path(self.sent_dir) / "guard.state"
+
+        for label, fake_cmdline in (
+            ("unreadable_cmdline", None),
+            ("mismatched_cmdline", b"/usr/bin/python3\x00/root/deck/other_daemon.py\x00"),
+        ):
+            with self.subTest(case=label):
+                pid_file.write_text("43210\n", encoding="utf-8")
+                if state_file.exists():
+                    state_file.unlink()
+                real_open = open
+
+                def _fake_open(path, *args, **kwargs):
+                    if path == "/proc/43210/stat":
+                        return mock.mock_open(read_data="43210 (python3) S 1 1 1\n")()
+                    return real_open(path, *args, **kwargs)
+
+                with mock.patch.object(deck_server.os, "waitpid", side_effect=ChildProcessError), \
+                     mock.patch.object(deck_server.os, "kill", return_value=None) as mock_kill, \
+                     mock.patch("builtins.open", side_effect=_fake_open), \
+                     mock.patch.object(deck_server, "_read_proc_cmdline", return_value=fake_cmdline):
+                    self.assertFalse(deck_server._is_guard_pid_alive(43210))
+                    mock_kill.reset_mock()
+                    res = deck_server.do_action(
+                        {"action": "guard_toggle", "value": "off"}, auth_token=self.token
+                    )
+
+                self.assertEqual(res, {"ok": True})
+                # os.kill(43210, 0) may be called by _is_guard_pid_alive, but SIGTERM must never be sent
+                for call in mock_kill.call_args_list:
+                    self.assertNotEqual(call.args[1], signal.SIGTERM)
+                self.assertEqual(pid_file.read_text(encoding="utf-8"), "")
+                self.assertEqual(state_file.read_text(encoding="utf-8").split()[0], "off")
+
+    def test_guard_toggle_sanitizes_permission_and_os_errors(self) -> None:
+        pid_file = Path(self.sent_dir) / "guard-daemon.pid"
+        pid_file.write_text("43210\n", encoding="utf-8")
+
+        with mock.patch.object(deck_server, "_is_guard_pid_alive", return_value=True), \
+             mock.patch.object(deck_server.os, "kill", side_effect=PermissionError("secret-eperm-detail")), \
+             self.assertLogs("deck_server", level="ERROR") as cm_off:
+            res_off = deck_server.do_action(
+                {"action": "guard_toggle", "value": "off"}, auth_token=self.token
+            )
+
+        self.assertEqual(res_off, {"ok": False, "err": "permission denied stopping guard"})
+        self.assertNotIn("secret-eperm-detail", res_off["err"])
+        self.assertTrue(any("secret-eperm-detail" in msg for msg in cm_off.output))
+
+        pid_file.write_text("", encoding="utf-8")
+        with mock.patch.object(
+            deck_server.subprocess,
+            "Popen",
+            side_effect=OSError("secret-spawn-failure /root/deck/battery_guard.py"),
+        ), self.assertLogs("deck_server", level="ERROR") as cm_on:
+            res_on = deck_server.do_action(
+                {"action": "guard_toggle", "value": "on"}, auth_token=self.token
+            )
+
+        self.assertEqual(res_on, {"ok": False, "err": "failed to start guard"})
+        self.assertNotIn("secret-spawn-failure", res_on["err"])
+        self.assertNotIn("/root/deck", res_on["err"])
+        self.assertTrue(any("secret-spawn-failure" in msg for msg in cm_on.output))
+
 
 if __name__ == "__main__":
     unittest.main()

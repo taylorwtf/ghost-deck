@@ -275,6 +275,105 @@ class TestDeckServerErrorSerialization(unittest.TestCase):
         hists = json.loads(body)
         self.assertIsInstance(hists, dict)
 
+    def _post(self, path, raw_body):
+        if isinstance(raw_body, (dict, list)):
+            data = json.dumps(raw_body).encode("utf-8")
+        elif isinstance(raw_body, str):
+            data = raw_body.encode("utf-8")
+        else:
+            data = raw_body
+        req = urllib.request.Request(
+            self.base_url + path,
+            data=data,
+            headers={
+                "Authorization": f"Bearer {self.token}",
+                "Origin": self.base_url,
+                "Content-Type": "application/json",
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                return resp.status, resp.read().decode("utf-8"), dict(resp.headers)
+        except urllib.error.HTTPError as e:
+            return e.code, e.read().decode("utf-8"), dict(e.headers)
+
+    def test_post_routes_separate_invalid_json_400_from_sanitized_500(self):
+        """POST /api/operator/select, /api/verify, and /api/action return 400 on bad JSON and sanitized 500 on internal errors."""
+        for path in ("/api/operator/select", "/api/verify", "/api/action"):
+            with self.subTest(kind="invalid_json", path=path):
+                status, body, headers = self._post(path, "{not valid json")
+                self.assertEqual(status, 400)
+                self._assert_security_and_json_headers(headers)
+                parsed = json.loads(body)
+                self.assertFalse(parsed["ok"])
+                self.assertIn("err", parsed)
+
+        leak_exc = RuntimeError('secret-internal "/root/deck/private.db" detail')
+        internal_cases = (
+            ("/api/operator/select", {"portrait": "/assets/operator_hud.png"}, "deck_server._validate_op_asset"),
+            ("/api/verify", {"name": "foo.csv", "sha": "abc"}, "deck_server.vault_verify"),
+            ("/api/action", {"action": "baseline"}, "deck_server.do_action"),
+        )
+        for path, payload, target in internal_cases:
+            with self.subTest(kind="internal_500", path=path):
+                with mock.patch(target, side_effect=leak_exc), \
+                     self.assertLogs("deck_server", level="ERROR") as cm:
+                    status, body, headers = self._post(path, payload)
+                self.assertEqual(status, 500)
+                self._assert_security_and_json_headers(headers)
+                parsed = json.loads(body)
+                self.assertEqual(parsed, {"ok": False, "err": "internal server error"})
+                self.assertNotIn("secret-internal", body)
+                self.assertNotIn("/root/deck", body)
+                self.assertTrue(any("secret-internal" in msg for msg in cm.output))
+
+    def test_ha_proxy_export_streams_and_readf_sanitize_raw_exceptions(self):
+        """ha_proxy 502, iter_csv_export, iter_geojson_export, and _read_allowed_state_file do not leak raw exceptions."""
+        # 1) ha_proxy unexpected exception -> 502 sanitized JSON
+        with mock.patch.object(deck_server, "_read_ha_token", return_value="ha-tok"), \
+             mock.patch.object(
+                 deck_server._HA_PROXY_OPENER,
+                 "open",
+                 side_effect=RuntimeError("secret-ha-upstream-host:8123 exploded"),
+             ), \
+             self.assertLogs("deck_server", level="ERROR") as cm_ha:
+            status, body, headers = self._get("/ham/api/states")
+        self.assertEqual(status, 502)
+        self._assert_security_and_json_headers(headers)
+        self.assertEqual(json.loads(body), {"ok": False, "err": "upstream request failed"})
+        self.assertNotIn("secret-ha-upstream-host", body)
+        self.assertTrue(any("secret-ha-upstream-host" in msg for msg in cm_ha.output))
+
+        # 2) iter_csv_export and iter_geojson_export -> sanitized stream errors
+        with mock.patch.object(deck_server, "s2_db", side_effect=sqlite3.OperationalError("secret /root/deck/rf.db locked")), \
+             self.assertLogs("deck_server", level="ERROR") as cm_csv:
+            csv_out = "".join(deck_server.iter_csv_export("wifi"))
+        self.assertEqual(csv_out, "# export unavailable")
+        self.assertNotIn("/root/deck/rf.db", csv_out)
+        self.assertTrue(any("secret /root/deck/rf.db locked" in msg for msg in cm_csv.output))
+
+        with mock.patch.object(deck_server, "s2_db", side_effect=sqlite3.OperationalError("secret /root/deck/rf.db locked")), \
+             self.assertLogs("deck_server", level="ERROR") as cm_geo:
+            geo_out = "".join(deck_server.iter_geojson_export())
+        geo_parsed = json.loads(geo_out)
+        self.assertEqual(geo_parsed, {"type": "FeatureCollection", "features": [], "meta": {"err": "export unavailable"}})
+        self.assertNotIn("/root/deck/rf.db", geo_out)
+        self.assertTrue(any("secret /root/deck/rf.db locked" in msg for msg in cm_geo.output))
+
+        # 3) _read_allowed_state_file -> sanitized OSError
+        adb_root = os.path.join(self.tmpdir, "adb_err")
+        os.makedirs(os.path.join(adb_root, "edge-core"), exist_ok=True)
+        with mock.patch.object(
+            deck_server.os,
+            "open",
+            side_effect=PermissionError("[Errno 13] Permission denied: '/data/adb/edge-core/lte_state.json'"),
+        ), self.assertLogs("deck_server", level="ERROR") as cm_rf:
+            rf_res = deck_server._read_allowed_state_file("edge-core/lte_state.json", base_dir=adb_root)
+        self.assertEqual(rf_res, {"ok": False, "err": "failed to read state file"})
+        self.assertNotIn("/data/adb/edge-core", rf_res["err"])
+        self.assertTrue(any("lte_state.json" in msg for msg in cm_rf.output))
+
 
 if __name__ == "__main__":
     unittest.main()
