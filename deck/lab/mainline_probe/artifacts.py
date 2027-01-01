@@ -11,7 +11,7 @@ import json
 import re
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 from . import (
     DTS_DRAFT_PATH,
@@ -36,8 +36,6 @@ REQUIRED_DTS_BINDINGS = (
     "lenovo,tb-x704v",
 )
 
-_BLOCK_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
-_LINE_COMMENT_RE = re.compile(r"//[^\n]*")
 _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 
 
@@ -50,9 +48,112 @@ def _is_valid_utc_timestamp(value: str) -> bool:
     return parsed.tzinfo is not None and parsed.utcoffset() == timedelta(0)
 
 
-def _strip_dts_comments(text: str) -> str:
-    without_block = _BLOCK_COMMENT_RE.sub("", text)
-    return _LINE_COMMENT_RE.sub("", without_block)
+def _scan_dts_text(text: str) -> Tuple[str, str, List[str]]:
+    """Single-pass lexical scanner for DTS comments and double-quoted strings.
+
+    Returns ``(stripped, masked, lex_errors)`` where:
+    - ``stripped`` has ``//`` and ``/* ... */`` comments removed (preserving
+      newlines and replacing block comments with a space so adjacent tokens
+      cannot merge) while keeping string literals intact for include and
+      binding checks.
+    - ``masked`` is identical to ``stripped`` except characters inside
+      double-quoted strings are replaced with spaces (preserving newlines) so
+      structural checks ignore braces and delimiters inside string literals.
+    - ``lex_errors`` lists unclosed ``/*``, stray ``*/``, or unterminated
+      string literal errors.
+    """
+    stripped_chars: List[str] = []
+    masked_chars: List[str] = []
+    lex_errors: List[str] = []
+
+    state = "NORMAL"
+    line = 1
+    block_start_line = 0
+    string_start_line = 0
+    i = 0
+    n = len(text)
+
+    while i < n:
+        ch = text[i]
+        if state == "NORMAL":
+            if ch == "/" and i + 1 < n and text[i + 1] == "/":
+                state = "LINE_COMMENT"
+                i += 2
+            elif ch == "/" and i + 1 < n and text[i + 1] == "*":
+                state = "BLOCK_COMMENT"
+                block_start_line = line
+                stripped_chars.append(" ")
+                masked_chars.append(" ")
+                i += 2
+            elif ch == "*" and i + 1 < n and text[i + 1] == "/":
+                lex_errors.append(f"Stray closing block comment '*/' at line {line}")
+                stripped_chars.append(" ")
+                masked_chars.append(" ")
+                i += 2
+            elif ch == '"':
+                state = "STRING"
+                string_start_line = line
+                stripped_chars.append(ch)
+                masked_chars.append(ch)
+                i += 1
+            else:
+                stripped_chars.append(ch)
+                masked_chars.append(ch)
+                if ch == "\n":
+                    line += 1
+                i += 1
+        elif state == "LINE_COMMENT":
+            if ch == "\n":
+                stripped_chars.append(ch)
+                masked_chars.append(ch)
+                line += 1
+                state = "NORMAL"
+            i += 1
+        elif state == "BLOCK_COMMENT":
+            if ch == "*" and i + 1 < n and text[i + 1] == "/":
+                state = "NORMAL"
+                i += 2
+            else:
+                if ch == "\n":
+                    stripped_chars.append(ch)
+                    masked_chars.append(ch)
+                    line += 1
+                i += 1
+        else:  # STRING
+            if ch == "\\":
+                stripped_chars.append(ch)
+                masked_chars.append(" ")
+                if i + 1 < n:
+                    nxt = text[i + 1]
+                    stripped_chars.append(nxt)
+                    masked_chars.append("\n" if nxt == "\n" else " ")
+                    if nxt == "\n":
+                        line += 1
+                    i += 2
+                else:
+                    i += 1
+            elif ch == '"':
+                stripped_chars.append(ch)
+                masked_chars.append(ch)
+                state = "NORMAL"
+                i += 1
+            else:
+                stripped_chars.append(ch)
+                masked_chars.append("\n" if ch == "\n" else " ")
+                if ch == "\n":
+                    line += 1
+                i += 1
+
+    if state == "BLOCK_COMMENT":
+        lex_errors.append(
+            f"Unclosed block comment '/*' starting at line {block_start_line}"
+        )
+    elif state == "STRING":
+        lex_errors.append(
+            f"Unterminated string literal starting at line {string_start_line}"
+        )
+
+    return "".join(stripped_chars), "".join(masked_chars), lex_errors
 
 
 def validate_dts_draft(
@@ -86,16 +187,26 @@ def validate_dts_draft(
             "warnings": [],
         }
     raw_text = read_res.text
-    stripped = _strip_dts_comments(raw_text)
+    stripped, masked, lex_errors = _scan_dts_text(raw_text)
+    errors.extend(lex_errors)
 
-    if "/dts-v1/;" not in stripped:
+    if "/dts-v1/;" not in masked:
         errors.append("Missing required '/dts-v1/;' header")
 
-    # Brace balance check
+    # Brace balance, node block presence, and top-level root '/ {' node check
     depth = 0
-    for idx, ch in enumerate(stripped):
+    node_blocks = 0
+    has_root_node = False
+    for idx, ch in enumerate(masked):
         if ch == "{":
+            if depth == 0:
+                prefix = masked[:idx].rstrip()
+                if prefix.endswith("/") and (
+                    len(prefix) == 1 or prefix[-2].isspace() or prefix[-2] == ";"
+                ):
+                    has_root_node = True
             depth += 1
+            node_blocks += 1
         elif ch == "}":
             depth -= 1
             if depth < 0:
@@ -103,10 +214,17 @@ def validate_dts_draft(
                 break
     if depth > 0:
         errors.append(f"Unclosed '{{' brace(s) remaining: depth={depth}")
+    if node_blocks == 0:
+        errors.append("DTS draft contains no node blocks")
+    if not has_root_node:
+        errors.append("Missing required root '/ {' node at top level")
 
-    # Closing node braces in DTS must terminate with '};'
-    for match in re.finditer(r"\}\s*([^;\s])", stripped):
-        errors.append(f"Node closing brace not followed by ';' near '{match.group(0)}'")
+    # Closing node braces in DTS must terminate with '};' (including at EOF)
+    for match in re.finditer(r"\}(?!\s*;)", masked):
+        snippet = masked[match.start() : match.start() + 16].strip()
+        errors.append(
+            f"Node closing brace not followed by ';' at offset {match.start()} near '{snippet}'"
+        )
 
     # Required includes
     for inc in REQUIRED_DTS_INCLUDES:
