@@ -386,11 +386,17 @@ def execute_probe(
                 if not artifacts["valid"]:
                     overall_status = STATUS_FAIL
                     overall_reason = FAIL_ARTIFACT_VALIDATION
+                elif fb_res["status"] == STATUS_FAIL:
+                    overall_status = STATUS_FAIL
+                    overall_reason = fb_res["reason"]
+                elif parity_res["status"] == STATUS_FAIL:
+                    overall_status = STATUS_FAIL
+                    overall_reason = parity_res["reason"]
                 elif fb_res["status"] != STATUS_OK:
                     overall_status = fb_res["status"]
                     overall_reason = fb_res["reason"]
-                elif parity_res["status"] == STATUS_STANDBY:
-                    overall_status = STATUS_STANDBY
+                elif parity_res["status"] != STATUS_OK:
+                    overall_status = parity_res["status"]
                     overall_reason = parity_res["reason"]
                 else:
                     overall_status = STATUS_OK

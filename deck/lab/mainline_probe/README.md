@@ -22,7 +22,9 @@ This package (`deck/lab/mainline_probe/`) establishes a strictly isolated, non-d
 - `nt51021b_panel_manifest.json`: Text-only `NT51021B` manifest compatible with `linux-mdss-dsi-panel-driver-generator`, with empty ZERO-MOCK init command placeholders and live downstream DTB extraction steps.
 - `artifacts.py`: Offline Python 3 stdlib syntax and schema validators for the DTS draft and panel manifest.
 - `ram_boot.py`: Non-destructive `fastboot boot` harness with forbidden-command rejection and offline SHA-256 verification.
-- `lte_parity_gate.py`: Mainline QMI vs `/dev/diag` (`0xB0C0` LTE RRC OTA, `0xB112` PHY RSSI) telemetry parity gate.
+- `lte_parity_gate.py`: Mainline QMI vs `/dev/diag` (`0xB0C0` LTE RRC OTA, `0xB112` PHY RSSI) telemetry parity gate, MSM8953 RPMSG IPCRTR / remoteproc / `AF_QIPCRTR` endpoint scanner, and live collector orchestration.
+- `qrtr_qmi.py`: Pure-Python stdlib `AF_QIPCRTR` (address family `42`) client for QRTR service lookup and QMI-NAS (`0x03`) serving-cell TLV decoding (`0x0024`, `0x0043`, `0x004F`).
+- `diag_hdlc.py`: Bounded pure-Python stdlib `/dev/diag` HDLC frame reader and log-mask configurator counting real `0xB0C0` and `0xB112` log packets without QCSuper.
 - `feasibility_matrix.py`: Structured hardware feasibility matrix, 4-point real-signal verification plan, and graduation criteria.
 - `probe.py` / `__main__.py`: Opt-in CLI orchestrator (`status`, `validate`, `ram-boot`, `verify-mainline`, `parity`, `matrix`).
 
