@@ -1257,8 +1257,30 @@ SENSOR_NAME_PATTERNS = (
     "accel", "gyro", "light", "als", "magn", "compass", "prox", "prs",
 )
 DAEMON_SCAN_TTL = 5.0
+WATCHDOG_STATE_FILE = None
+WATCHDOG_STALE_THRESHOLD_S = float(os.environ.get("DECK_WATCHDOG_STALE_S", "60"))
 _DAEMON_CACHE_LOCK = threading.Lock()
 _DAEMON_CACHE = {"ts": 0.0, "alive": None}
+
+
+def _watchdog_freshness(now_ts=None, state_path=None, stale_threshold_s=None):
+    ts_now = time.time() if now_ts is None else float(now_ts)
+    path = state_path if state_path is not None else (WATCHDOG_STATE_FILE or os.path.join(SENT, "watchdog_state.json"))
+    threshold = float(WATCHDOG_STALE_THRESHOLD_S if stale_threshold_s is None else stale_threshold_s)
+    try:
+        mtime = os.stat(path).st_mtime
+    except OSError:
+        return {
+            "watchdog_stale": True,
+            "watchdog_state_age_s": None,
+            "watchdog_state_mtime": None,
+        }
+    age_s = max(0.0, ts_now - mtime)
+    return {
+        "watchdog_stale": (ts_now - mtime) > threshold,
+        "watchdog_state_age_s": round(age_s, 1),
+        "watchdog_state_mtime": mtime,
+    }
 
 def _sensor_hardware_available(input_devices_path=None):
     target = INPUT_DEVICES_PATH if input_devices_path is None else input_devices_path
@@ -1519,6 +1541,7 @@ def estate():
         expected_keys.append("sensor_daemon")
     d["daemons_up"] = sum(1 for k in expected_keys if alive.get(k, 0) > 0)
     d["daemons_total"] = len(expected_keys)
+    d.update(_watchdog_freshness(now_ts=d["ts"]))
     try: d["rfdb_bytes"] = os.path.getsize(RFDB)
     except Exception: d["rfdb_bytes"] = 0
     try:

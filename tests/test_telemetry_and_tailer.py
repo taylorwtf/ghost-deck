@@ -619,6 +619,49 @@ class TestTelemetryAndTailer(unittest.TestCase):
         self.assertEqual(e_down["daemons_total"], len(deck_server.DAEMON_NAMES))
         self.assertEqual(e_down["daemons_up"], len(deck_server.DAEMON_NAMES) - 1)
 
+    def test_estate_reports_watchdog_staleness_from_watchdog_state_mtime(self):
+        all_up = {k: 1 for k in deck_server.DAEMON_NAMES}
+        wd_state = os.path.join(self.tmpdir, "watchdog_state.json")
+        deck_server.DAEMON_SCAN_TTL = 0.0
+
+        # Missing watchdog_state.json -> watchdog_stale is True even if daemon is running.
+        with mock.patch.object(deck_server, "WATCHDOG_STATE_FILE", wd_state), \
+             mock.patch.object(deck_server, "WATCHDOG_STALE_THRESHOLD_S", 60.0), \
+             mock.patch.object(deck_server, "_scan_daemons", return_value=all_up):
+            e_missing = deck_server.estate()
+        self.assertTrue(e_missing["watchdog_stale"])
+        self.assertIsNone(e_missing["watchdog_state_age_s"])
+        self.assertIsNone(e_missing["watchdog_state_mtime"])
+        self.assertEqual(e_missing["daemons"]["rf_watchdog"], 1)
+        self.assertEqual(e_missing["daemons_up"], len(deck_server.DAEMON_NAMES))
+        self.assertEqual(e_missing["daemons_total"], len(deck_server.DAEMON_NAMES))
+
+        # Fresh watchdog_state.json -> watchdog_stale is False.
+        now_ts = time.time()
+        with open(wd_state, "w", encoding="utf-8") as fh:
+            json.dump({"ts": "now", "alerts": []}, fh)
+        os.utime(wd_state, (now_ts - 5.0, now_ts - 5.0))
+        with mock.patch.object(deck_server, "WATCHDOG_STATE_FILE", wd_state), \
+             mock.patch.object(deck_server, "WATCHDOG_STALE_THRESHOLD_S", 60.0), \
+             mock.patch.object(deck_server, "_scan_daemons", return_value=all_up):
+            e_fresh = deck_server.estate()
+        self.assertFalse(e_fresh["watchdog_stale"])
+        self.assertIsNotNone(e_fresh["watchdog_state_age_s"])
+        self.assertLessEqual(e_fresh["watchdog_state_age_s"], 60.0)
+        self.assertAlmostEqual(e_fresh["watchdog_state_mtime"], now_ts - 5.0, delta=1.0)
+
+        # Stale watchdog_state.json (> threshold) -> watchdog_stale is True while process still up.
+        os.utime(wd_state, (now_ts - 120.0, now_ts - 120.0))
+        with mock.patch.object(deck_server, "WATCHDOG_STATE_FILE", wd_state), \
+             mock.patch.object(deck_server, "WATCHDOG_STALE_THRESHOLD_S", 60.0), \
+             mock.patch.object(deck_server, "_scan_daemons", return_value=all_up):
+            e_stale = deck_server.estate()
+        self.assertTrue(e_stale["watchdog_stale"])
+        self.assertGreater(e_stale["watchdog_state_age_s"], 60.0)
+        self.assertEqual(e_stale["daemons"]["rf_watchdog"], 1)
+        self.assertEqual(e_stale["daemons_up"], len(deck_server.DAEMON_NAMES))
+        self.assertEqual(e_stale["daemons_total"], len(deck_server.DAEMON_NAMES))
+
     def test_estate_sensor_daemon_capability_and_health_reporting(self):
         self.assertEqual(
             deck_server.OPTIONAL_DAEMON_NAMES.get("sensor_daemon"),

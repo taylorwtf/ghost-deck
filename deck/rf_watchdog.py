@@ -39,6 +39,8 @@ HA_BACKOFF_MAX = 60.0
 CYCLE = 10
 SQLITE_TIMEOUT = 15
 SQLITE_BUSY_TIMEOUT_MS = 15000
+ALERT_HISTORY_LIMIT = 200
+DEFAULT_COOLDOWN_S = 900
 LOOP_BACKOFF_BASE = 5.0
 LOOP_BACKOFF_MAX = 60.0
 EVIL_TWIN_RECENCY_S = 300
@@ -122,7 +124,7 @@ _ha_cooldown_until = 0.0
 _HA_STOP = object()
 
 ALERT_T = {}
-def fresh(rule, key, cool=900, alert_t=None):
+def fresh(rule, key, cool=DEFAULT_COOLDOWN_S, alert_t=None, cooldown_exp=None):
     import hashlib
     target = ALERT_T if alert_t is None else alert_t
     k = rule + "|" + hashlib.sha1(str(key).encode()).hexdigest()[:12]
@@ -130,6 +132,8 @@ def fresh(rule, key, cool=900, alert_t=None):
     if t - target.get(k, 0) < cool:
         return False
     target[k] = t
+    if cooldown_exp is not None:
+        cooldown_exp[k] = t + cool
     return True
 
 
@@ -382,8 +386,112 @@ def load_base(path=None):
     return base, (dirty if loaded else False)
 
 
-def load_alerts(path=None):
-    """Hydrate prior valid alert dicts from watchdog_state.json and mark them pushed."""
+def _ensure_state_tables(db):
+    """Create lightweight alert feed and cooldown tables in rf.db if absent."""
+    db.execute(
+        "CREATE TABLE IF NOT EXISTS watchdog_alerts ("
+        "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+        "ts TEXT NOT NULL, "
+        "sev TEXT NOT NULL, "
+        "rule TEXT NOT NULL, "
+        "alert_key TEXT NOT NULL DEFAULT '', "
+        "data TEXT NOT NULL DEFAULT '', "
+        "pushed_ts REAL, "
+        "payload_json TEXT NOT NULL)"
+    )
+    db.execute(
+        "CREATE TABLE IF NOT EXISTS watchdog_cooldowns ("
+        "cooldown_key TEXT PRIMARY KEY, "
+        "fired_ts REAL NOT NULL, "
+        "expires_ts REAL NOT NULL)"
+    )
+
+
+def _normalize_hydrated_alert(item, pushed_ts_fallback):
+    if not isinstance(item, dict):
+        return None
+    rule = item.get("rule")
+    if not isinstance(rule, str) or not rule.strip():
+        return None
+    entry = dict(item)
+    if "_pushed" not in entry:
+        entry["_pushed"] = pushed_ts_fallback
+    return entry
+
+
+def load_alerts_from_db(db_path=None):
+    """Load persisted alert feed items from SQLite watchdog_alerts."""
+    target = DB if db_path is None else db_path
+    if not target or not os.path.exists(target):
+        return []
+    db = None
+    try:
+        db = _open_db(target)
+        rows = db.execute(
+            "SELECT ts, sev, rule, alert_key, data, pushed_ts, payload_json "
+            "FROM watchdog_alerts ORDER BY id ASC"
+        ).fetchall()
+    except sqlite3.Error:
+        return []
+    finally:
+        if db is not None:
+            db.close()
+    if not rows:
+        return []
+    hydrated = []
+    fallback_ts = time.time()
+    for ts_val, sev, rule, alert_key, data, pushed_ts, payload_json in rows:
+        item = None
+        if isinstance(payload_json, str) and payload_json:
+            try:
+                parsed = json.loads(payload_json)
+                if isinstance(parsed, dict):
+                    item = parsed
+            except ValueError:
+                item = None
+        if item is None:
+            item = {
+                "ts": ts_val,
+                "sev": sev,
+                "rule": rule,
+                "data": data,
+            }
+            if alert_key:
+                item["key"] = alert_key
+        if pushed_ts is not None and "_pushed" not in item:
+            item["_pushed"] = pushed_ts
+        entry = _normalize_hydrated_alert(item, pushed_ts if pushed_ts is not None else fallback_ts)
+        if entry is not None:
+            hydrated.append(entry)
+    return hydrated[-ALERT_HISTORY_LIMIT:]
+
+
+def load_cooldowns(db_path=None, now_ts=None):
+    """Load active (non-expired) ALERT_T cooldowns from SQLite watchdog_cooldowns."""
+    target = DB if db_path is None else db_path
+    if not target or not os.path.exists(target):
+        return {}
+    ts_now = time.time() if now_ts is None else float(now_ts)
+    db = None
+    try:
+        db = _open_db(target)
+        rows = db.execute(
+            "SELECT cooldown_key, fired_ts FROM watchdog_cooldowns WHERE expires_ts > ?",
+            (ts_now,),
+        ).fetchall()
+    except sqlite3.Error:
+        return {}
+    finally:
+        if db is not None:
+            db.close()
+    out = {}
+    for ck, fired_ts in rows:
+        if isinstance(ck, str) and ck and _finite_num(fired_ts) is not None:
+            out[ck] = float(fired_ts)
+    return out
+
+
+def _load_alerts_from_json(path=None):
     target = OUT if path is None else path
     try:
         with open(target) as f:
@@ -398,16 +506,33 @@ def load_alerts(path=None):
     hydrated = []
     pushed_ts = time.time()
     for item in raw_alerts:
-        if not isinstance(item, dict):
-            continue
-        rule = item.get("rule")
-        if not isinstance(rule, str) or not rule.strip():
-            continue
-        entry = dict(item)
-        if "_pushed" not in entry:
-            entry["_pushed"] = pushed_ts
-        hydrated.append(entry)
-    return hydrated[-200:]
+        entry = _normalize_hydrated_alert(item, pushed_ts)
+        if entry is not None:
+            hydrated.append(entry)
+    return hydrated[-ALERT_HISTORY_LIMIT:]
+
+
+def load_alerts(path=None, db_path=None):
+    """Hydrate recent alerts from SQLite, falling back once to watchdog_state.json if empty."""
+    from_db = load_alerts_from_db(db_path=db_path)
+    if from_db:
+        return from_db
+    return _load_alerts_from_json(path=path)
+
+
+def _insert_watchdog_alert(db, alert):
+    ts_val = str(alert.get("ts") or "")
+    sev = str(alert.get("sev") or "INFO")
+    rule = str(alert.get("rule") or "")
+    alert_key = str(alert.get("key") or "")
+    data = str(alert.get("data") if alert.get("data") is not None else "")
+    pushed_ts = _finite_num(alert.get("_pushed"))
+    payload_json = json.dumps(alert, separators=(",", ":"))
+    db.execute(
+        "INSERT INTO watchdog_alerts(ts,sev,rule,alert_key,data,pushed_ts,payload_json) "
+        "VALUES(?,?,?,?,?,?,?)",
+        (ts_val, sev, rule, alert_key, data, pushed_ts, payload_json),
+    )
 
 
 def _open_db(path=None):
@@ -452,6 +577,7 @@ def run_cycle(base, alerts, dirty=False):
         next_alerts = copy.deepcopy(alerts)
         next_dirty = bool(dirty)
         next_alert_t = dict(ALERT_T)
+    next_cooldown_exp = {}
     try:
         with open(STATE) as f:
             st = json.load(f)
@@ -462,8 +588,11 @@ def run_cycle(base, alerts, dirty=False):
             st["cells"] = json.load(f).get("cells") or []
     except Exception:
         st["cells"] = []
+    pending_pushes = []
+    new_ledger_alerts = []
     db = _open_db()
     try:
+        _ensure_state_tables(db)
         events_has_node_id = table_has_column(db, "events", "node_id")
         rows = _dedupe_wifi_rows(
             db.execute("select bssid,ssid,mhz,rssi,cipher,last from wifi").fetchall()
@@ -523,7 +652,7 @@ def run_cycle(base, alerts, dirty=False):
                     _d = {"ts": now(), "sev": "HIGH", "rule": "WATCHLIST_SEEN",
                           "key": "WATCH:" + k,
                           "data": k + " back after %dm offline" % int((last_seen - prev) / 60)}
-                    if fresh("WATCHLIST_SEEN", k, alert_t=next_alert_t):
+                    if fresh("WATCHLIST_SEEN", k, alert_t=next_alert_t, cooldown_exp=next_cooldown_exp):
                         next_alerts.append(_d)
                         _insert_event(db, ts, "watch", "WATCHLIST_SEEN", evt_data, has_node_id=events_has_node_id)
                 new_entry = {"last": last_seen}
@@ -568,7 +697,7 @@ def run_cycle(base, alerts, dirty=False):
                         if not any(a.get("key") == key for a in next_alerts):
                             _d = {"ts": now(), "sev": "HIGH", "rule": "EVIL_TWIN",
                                   "key": key, "data": f"{ssid}: {bssid}@{mhz} vs {b2}@{m2}"}
-                            if fresh("EVIL_TWIN", key, alert_t=next_alert_t):
+                            if fresh("EVIL_TWIN", key, alert_t=next_alert_t, cooldown_exp=next_cooldown_exp):
                                 next_alerts.append(_d)
                                 _insert_event(db, ts, "watchdog", "EVIL_TWIN", _d["data"], has_node_id=events_has_node_id)
                 if ssid_map.get(bssid) != mhz:
@@ -624,7 +753,7 @@ def run_cycle(base, alerts, dirty=False):
                           prev_d.get("dl_bw"), fp.get("dl_bw"),
                           prev_d.get("phich"), fp.get("phich"),
                           prev_d.get("part_earfcn"), fp.get("part_earfcn"))}
-                if fresh("CELL_RECONFIG", _d.get("data", ""), alert_t=next_alert_t):
+                if fresh("CELL_RECONFIG", _d.get("data", ""), alert_t=next_alert_t, cooldown_exp=next_cooldown_exp):
                     next_alerts.append(_d)
                 reconfig_payload = dict(fp)
                 rc_pci = mob.get("pci") if isinstance(mob, dict) else None
@@ -672,27 +801,59 @@ def run_cycle(base, alerts, dirty=False):
                 next_dirty = True
         except Exception:
             pass
+        # Mark unpushed alerts and persist alerts + cooldowns in the same transaction as events.
+        newly_pushed = []
+        for a in next_alerts:
+            if "_pushed" not in a:
+                a["_pushed"] = ts
+                newly_pushed.append(a)
+                new_ledger_alerts.append(format_ledger_alert(a))
+                pending_pushes.append((
+                    "sensor.rfdeck_alert",
+                    a.get("rule"),
+                    {"sev": a.get("sev"), "data": a.get("data"),
+                     "key": a.get("key", ""), "ts": a.get("ts")},
+                ))
+        next_alerts = next_alerts[-ALERT_HISTORY_LIMIT:]
+        if reset_stat is not None:
+            db.execute("DELETE FROM watchdog_alerts")
+            db.execute("DELETE FROM watchdog_cooldowns")
+            for a in next_alerts:
+                _insert_watchdog_alert(db, a)
+        else:
+            existing_alert_rows = db.execute("SELECT COUNT(*) FROM watchdog_alerts").fetchone()[0]
+            if existing_alert_rows == 0:
+                to_insert = next_alerts
+            else:
+                to_insert = newly_pushed
+            for a in to_insert:
+                _insert_watchdog_alert(db, a)
+            if to_insert:
+                db.execute(
+                    "DELETE FROM watchdog_alerts "
+                    "WHERE id NOT IN (SELECT id FROM watchdog_alerts ORDER BY id DESC LIMIT ?)",
+                    (ALERT_HISTORY_LIMIT,),
+                )
+        db.execute("DELETE FROM watchdog_cooldowns WHERE expires_ts <= ?", (ts,))
+        for ck, fired_ts in next_alert_t.items():
+            fired_num = _finite_num(fired_ts)
+            if fired_num is None:
+                continue
+            exp_ts = next_cooldown_exp.get(ck, fired_num + DEFAULT_COOLDOWN_S)
+            if exp_ts > ts:
+                db.execute(
+                    "INSERT OR REPLACE INTO watchdog_cooldowns(cooldown_key,fired_ts,expires_ts) "
+                    "VALUES(?,?,?)",
+                    (ck, fired_num, float(exp_ts)),
+                )
         db.commit()
     finally:
         db.close()
-    # collect unpushed alerts and heartbeat, persist OUT and BASE first, then append ledger & dispatch HA pushes
-    pending_pushes = []
-    new_ledger_alerts = []
-    for a in next_alerts:
-        if "_pushed" not in a:
-            a["_pushed"] = ts
-            new_ledger_alerts.append(format_ledger_alert(a))
-            pending_pushes.append((
-                "sensor.rfdeck_alert",
-                a.get("rule"),
-                {"sev": a.get("sev"), "data": a.get("data"),
-                 "key": a.get("key", ""), "ts": a.get("ts")},
-            ))
+    # collect heartbeat, persist OUT and BASE first, then append ledger & dispatch HA pushes
     global _hb
     next_hb = _hb + 1
     if next_hb % 6 == 1:
         pending_pushes.append(("sensor.rfdeck_link", "LIVE", {"deck": "tb-x704v", "cycle": ts}))
-    next_alerts = next_alerts[-200:]
     tmp = OUT + ".tmp"
     with open(tmp, "w") as f:
         json.dump({"ts": now(), "watch": "LIVE", "rules_active":
@@ -725,6 +886,9 @@ def run_cycle(base, alerts, dirty=False):
 def main():
     base, dirty = load_base()
     alerts = load_alerts()
+    cooldowns = load_cooldowns()
+    if cooldowns:
+        ALERT_T.update(cooldowns)
     consec_errs = 0
     while True:
         try:
@@ -740,6 +904,12 @@ def main():
                 file=sys.stderr,
                 flush=True,
             )
+            db_alerts = load_alerts_from_db()
+            if db_alerts:
+                alerts = db_alerts
+            db_cooldowns = load_cooldowns()
+            if db_cooldowns:
+                ALERT_T.update(db_cooldowns)
         time.sleep(delay)
 
 if __name__ == "__main__":

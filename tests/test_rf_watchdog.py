@@ -1436,6 +1436,218 @@ class TestRfWatchdog(unittest.TestCase):
         self.assertAlmostEqual(base["watch_state"]["L:101:1950"]["last"], t0 - 10, places=3)
         self.assertAlmostEqual(base["watch_state"]["c:202"]["last"], t0 - 12, places=3)
 
+    def test_sqlite_persists_alerts_pushed_and_cooldowns_across_restart_without_json(self):
+        t0 = 1_700_000_000.0
+        self._insert_wifi([
+            ("aa:00:00:00:00:01", "CafeWiFi", 1, 2412, -45, "WPA2", "V", t0, t0),
+            ("aa:00:00:00:00:02", "CafeWiFi", 6, 2437, -48, "WPA2", "V", t0, t0),
+        ])
+
+        pushed = []
+        rf_watchdog.ha_push = lambda entity, state, attrs: pushed.append((entity, state, attrs))
+
+        with mock.patch("rf_watchdog.time.time", return_value=t0):
+            base, alerts, _ = rf_watchdog.run_cycle({"bssids": {}, "ssid_bss": {}}, [], dirty=False)
+
+        self.assertEqual(len([a for a in alerts if a.get("rule") == "EVIL_TWIN"]), 1)
+        self.assertEqual(len([p for p in pushed if p[0] == "sensor.rfdeck_alert" and p[1] == "EVIL_TWIN"]), 1)
+
+        # Verify watchdog_alerts and watchdog_cooldowns rows are persisted in SQLite.
+        conn = sqlite3.connect(self.db_path)
+        try:
+            db_alerts = conn.execute(
+                "SELECT rule, alert_key, pushed_ts FROM watchdog_alerts ORDER BY id ASC"
+            ).fetchall()
+            db_cooldowns = conn.execute(
+                "SELECT cooldown_key, fired_ts, expires_ts FROM watchdog_cooldowns"
+            ).fetchall()
+        finally:
+            conn.close()
+
+        evil_db_rows = [r for r in db_alerts if r[0] == "EVIL_TWIN"]
+        self.assertEqual(len(evil_db_rows), 1)
+        self.assertEqual(evil_db_rows[0][2], t0)
+        self.assertEqual(len(db_cooldowns), 1)
+        self.assertEqual(db_cooldowns[0][1], t0)
+        self.assertEqual(db_cooldowns[0][2], t0 + rf_watchdog.DEFAULT_COOLDOWN_S)
+
+        # Remove watchdog_state.json and wipe in-memory state to prove restart hydrates from SQLite.
+        os.unlink(self.out_path)
+        pushed.clear()
+        rf_watchdog.ALERT_T.clear()
+        rf_watchdog._hb = 0
+
+        t1 = t0 + 30.0
+        with mock.patch("rf_watchdog.time.time", return_value=t1):
+            restarted_base, restarted_dirty = rf_watchdog.load_base(self.base_path)
+            restarted_alerts = rf_watchdog.load_alerts(self.out_path)
+            restarted_cooldowns = rf_watchdog.load_cooldowns()
+            rf_watchdog.ALERT_T.update(restarted_cooldowns)
+
+            self.assertEqual(len(restarted_alerts), len(alerts))
+            evil_hydrated = [a for a in restarted_alerts if a.get("rule") == "EVIL_TWIN"]
+            self.assertEqual(len(evil_hydrated), 1)
+            self.assertEqual(evil_hydrated[0]["_pushed"], t0)
+            self.assertEqual(len(rf_watchdog.ALERT_T), 1)
+            self.assertEqual(next(iter(rf_watchdog.ALERT_T.values())), t0)
+
+            # Even if alerts list were empty, restored SQLite cooldown suppresses duplicate EVIL_TWIN.
+            restarted_base, restarted_alerts, _ = rf_watchdog.run_cycle(
+                restarted_base, restarted_alerts, dirty=restarted_dirty
+            )
+
+        self.assertEqual(len([a for a in restarted_alerts if a.get("rule") == "EVIL_TWIN"]), 1)
+        self.assertEqual(len(self._fetch_events("EVIL_TWIN")), 1)
+        self.assertEqual([p for p in pushed if p[0] == "sensor.rfdeck_alert"], [])
+        self.assertTrue(os.path.exists(self.out_path))
+
+        # Verify cooldown alone suppresses EVIL_TWIN even with an empty alert buffer after restart.
+        pushed.clear()
+        rf_watchdog.ALERT_T.clear()
+        with mock.patch("rf_watchdog.time.time", return_value=t1 + 10.0):
+            rf_watchdog.ALERT_T.update(rf_watchdog.load_cooldowns())
+            _, alerts_empty_buf, _ = rf_watchdog.run_cycle(restarted_base, [], dirty=False)
+        self.assertEqual([a for a in alerts_empty_buf if a.get("rule") == "EVIL_TWIN"], [])
+        self.assertEqual(len(self._fetch_events("EVIL_TWIN")), 1)
+        self.assertEqual([p for p in pushed if p[0] == "sensor.rfdeck_alert"], [])
+
+    def test_startup_falls_back_to_json_when_sqlite_empty_then_persists_to_sqlite(self):
+        legacy_alerts = [
+            {"ts": "2026-01-01T00:00:00+0000", "sev": "HIGH", "rule": "EVIL_TWIN",
+             "key": "EVIL_TWIN:LegacyNet:aa:bb", "data": "legacy", "_pushed": 100.0},
+        ]
+        with open(self.out_path, "w", encoding="utf-8") as f:
+            json.dump({"ts": "2026-01-01T00:00:00+0000", "alerts": legacy_alerts}, f)
+
+        # SQLite tables are absent/empty -> one-time fallback reads watchdog_state.json.
+        hydrated = rf_watchdog.load_alerts(self.out_path)
+        self.assertEqual(len(hydrated), 1)
+        self.assertEqual(hydrated[0]["key"], "EVIL_TWIN:LegacyNet:aa:bb")
+        self.assertEqual(hydrated[0]["_pushed"], 100.0)
+
+        # Running a cycle seeds the hydrated alerts into SQLite.
+        rf_watchdog.run_cycle({"bssids": {}, "ssid_bss": {}}, hydrated, dirty=False)
+        os.unlink(self.out_path)
+        from_db = rf_watchdog.load_alerts(self.out_path)
+        self.assertEqual(len(from_db), 1)
+        self.assertEqual(from_db[0]["key"], "EVIL_TWIN:LegacyNet:aa:bb")
+        self.assertEqual(from_db[0]["_pushed"], 100.0)
+
+    def test_wd_reset_clears_sqlite_alerts_and_cooldowns_and_prunes_to_200_cap(self):
+        t0 = 1_700_000_000.0
+        # Seed 240 alerts across initial state and run a cycle -> SQLite must prune to 200 newest.
+        seed_alerts = [
+            {"ts": f"t{i}", "sev": "INFO", "rule": "TEST_FLOOD", "key": f"k{i}", "data": f"d{i}", "_pushed": t0 + i}
+            for i in range(240)
+        ]
+        # Also insert an expired cooldown and an active cooldown.
+        rf_watchdog.ALERT_T["EXPIRED_RULE|old"] = t0 - 2000.0
+        rf_watchdog.ALERT_T["ACTIVE_RULE|cur"] = t0 - 10.0
+
+        with mock.patch("rf_watchdog.time.time", return_value=t0):
+            base, alerts, _ = rf_watchdog.run_cycle({"bssids": {}, "ssid_bss": {}}, seed_alerts, dirty=False)
+
+        conn = sqlite3.connect(self.db_path)
+        try:
+            alert_rows = conn.execute("SELECT alert_key FROM watchdog_alerts ORDER BY id ASC").fetchall()
+            cd_rows = conn.execute("SELECT cooldown_key FROM watchdog_cooldowns").fetchall()
+        finally:
+            conn.close()
+
+        self.assertEqual(len(alert_rows), rf_watchdog.ALERT_HISTORY_LIMIT)
+        self.assertEqual(alert_rows[0][0], "k40")
+        self.assertEqual(alert_rows[-1][0], "k239")
+        self.assertEqual([r[0] for r in cd_rows], ["ACTIVE_RULE|cur"])
+
+        # Add 15 more unpushed alerts in a subsequent cycle -> SQLite must remain capped at 200.
+        extra_alerts = list(alerts) + [
+            {"ts": f"e{i}", "sev": "INFO", "rule": "EXTRA", "key": f"ek{i}", "data": f"ed{i}"}
+            for i in range(15)
+        ]
+        with mock.patch("rf_watchdog.time.time", return_value=t0 + 10.0):
+            base, alerts, _ = rf_watchdog.run_cycle(base, extra_alerts, dirty=False)
+
+        conn = sqlite3.connect(self.db_path)
+        try:
+            alert_rows_after = conn.execute("SELECT alert_key FROM watchdog_alerts ORDER BY id ASC").fetchall()
+        finally:
+            conn.close()
+        self.assertEqual(len(alert_rows_after), rf_watchdog.ALERT_HISTORY_LIMIT)
+        self.assertEqual(alert_rows_after[0][0], "k55")
+        self.assertEqual(alert_rows_after[-1][0], "ek14")
+
+        # Trigger wd_reset -> clears persisted alert and cooldown rows in SQLite atomically.
+        with open(self.wd_reset_path, "w", encoding="utf-8") as f:
+            f.write(str(t0 + 20.0))
+
+        with mock.patch("rf_watchdog.time.time", return_value=t0 + 20.0):
+            base, alerts_reset, wrote = rf_watchdog.run_cycle(base, alerts, dirty=False)
+
+        self.assertTrue(wrote)
+        conn = sqlite3.connect(self.db_path)
+        try:
+            reset_alert_rows = conn.execute("SELECT rule, data FROM watchdog_alerts ORDER BY id ASC").fetchall()
+            reset_cd_rows = conn.execute("SELECT cooldown_key FROM watchdog_cooldowns").fetchall()
+        finally:
+            conn.close()
+
+        self.assertEqual(reset_alert_rows, [("BASELINE", "cleared by operator")])
+        self.assertEqual(reset_cd_rows, [])
+        self.assertEqual(len(alerts_reset), 1)
+        self.assertEqual(alerts_reset[0]["rule"], "BASELINE")
+
+    def test_oserror_on_watchdog_state_write_does_not_crash_main_or_lose_sqlite_alerts(self):
+        import io
+
+        t0 = 1_700_000_000.0
+        self._insert_wifi([
+            ("aa:00:00:00:00:01", "CafeWiFi", 1, 2412, -45, "WPA2", "V", t0, t0),
+            ("aa:00:00:00:00:02", "CafeWiFi", 6, 2437, -48, "WPA2", "V", t0, t0),
+        ])
+
+        pushed = []
+        rf_watchdog.ha_push = lambda entity, state, attrs: pushed.append((entity, state, attrs))
+
+        orig_replace = os.replace
+        out_replace_attempts = {"count": 0}
+
+        def flaky_replace(src, dst):
+            if dst == self.out_path:
+                out_replace_attempts["count"] += 1
+                if out_replace_attempts["count"] == 1:
+                    raise OSError("No space left on device")
+            return orig_replace(src, dst)
+
+        sleeps = []
+
+        def fake_sleep(sec):
+            sleeps.append(sec)
+            if len(sleeps) >= 2:
+                raise KeyboardInterrupt()
+
+        stderr_buf = io.StringIO()
+        with mock.patch("rf_watchdog.time.time", return_value=t0), \
+             mock.patch("rf_watchdog.os.replace", side_effect=flaky_replace), \
+             mock.patch("rf_watchdog.time.sleep", side_effect=fake_sleep), \
+             mock.patch("sys.stderr", stderr_buf):
+            with self.assertRaises(KeyboardInterrupt):
+                rf_watchdog.main()
+
+        # Cycle 1 failed on watchdog_state.json write (backoff), cycle 2 succeeded (CYCLE).
+        self.assertEqual(sleeps, [rf_watchdog.LOOP_BACKOFF_BASE, rf_watchdog.CYCLE])
+        self.assertIn("OSError", stderr_buf.getvalue())
+        self.assertIn("No space left on device", stderr_buf.getvalue())
+
+        # Committed EVIL_TWIN alert must not be lost and must appear in refreshed watchdog_state.json.
+        with open(self.out_path, "r", encoding="utf-8") as f:
+            snapshot = json.load(f)
+        evil_in_json = [a for a in snapshot["alerts"] if a.get("rule") == "EVIL_TWIN"]
+        self.assertEqual(len(evil_in_json), 1)
+        # No duplicate EVIL_TWIN event in SQLite across the retry cycle.
+        self.assertEqual(len(self._fetch_events("EVIL_TWIN")), 1)
+        self.assertEqual(len([p for p in pushed if p[0] == "sensor.rfdeck_alert" and p[1] == "EVIL_TWIN"]), 0)
+
+
 
 class TestRfWatchdogHaPush(unittest.TestCase):
     def setUp(self):
