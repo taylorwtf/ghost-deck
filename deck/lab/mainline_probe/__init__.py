@@ -73,6 +73,7 @@ except ImportError:  # pragma: no cover - direct script execution inside chroot
 
 MODULE_NAME = "mainline_probe"
 ENV_OPT_IN = "DECK_LAB_MAINLINE_PROBE"
+DEFAULT_OUT_DIR = lab_runtime_dir(MODULE_NAME)
 
 PACKAGE_DIR = Path(__file__).resolve().parent
 DTS_DRAFT_PATH = PACKAGE_DIR / "msm8953-lenovo-tb-x704v.dts"
