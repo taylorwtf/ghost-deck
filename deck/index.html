@@ -967,28 +967,28 @@ input:focus,textarea:focus,select:focus,.ui-ctrl:focus,.tb:focus,.btn:focus,.tmb
    </div>
   </div>
  </div>
- <div id="rep" class="ovl narrow scroll-region" tabindex="0" role="dialog" aria-modal="true" aria-label="Shift report">
-  <div class="ovh"><span>SHIFT REPORT</span><button type="button" class="x" id="repX">CLOSE</button></div>
+ <div id="rep" class="ovl narrow scroll-region" tabindex="0" role="dialog" aria-modal="true" aria-labelledby="repT" aria-label="Shift report">
+  <div class="ovh"><span id="repT">SHIFT REPORT</span><button type="button" class="x" id="repX">CLOSE</button></div>
   <pre id="repB" class="scroll-region" tabindex="0" role="group" aria-label="Shift report text" style="white-space:pre-wrap;font-size:0.75rem;line-height:1.6;color:#c8cdd8;margin:0"></pre>
   <button type="button" class="btn sm" id="repCopy" style="margin-top:12px">COPY</button>
  </div>
  <div id="toast" role="status" aria-live="polite" aria-atomic="true"></div>
  <div id="canvasLive" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
- <div id="drawer" class="ovl scroll-region" tabindex="0" role="dialog" aria-modal="true" aria-label="Contact details">
+ <div id="drawer" class="ovl scroll-region" tabindex="0" role="dialog" aria-modal="true" aria-labelledby="dwT" aria-label="Contact details">
   <div class="ovh"><span id="dwT">CONTACT</span><button type="button" class="x" id="dwX">CLOSE</button></div>
   <div id="dwB"></div>
   <canvas id="dwC" width="860" height="160" role="img" aria-label="Contact dossier RSSI history chart">Contact dossier RSSI history. STANDBY.</canvas>
   <div class="dwrow fld-row"><div class="fld"><label class="fld-lbl" for="dwN">Operator note</label><input id="dwN" maxlength="200" placeholder="OPERATOR NOTE"/></div><button type="button" class="btn sm" id="dwNB">SAVE NOTE</button><button type="button" class="btn sm" id="dwS">WATCH</button></div>
   <div id="dwNErr" class="field-err" role="alert"></div>
  </div>
- <div id="pal" class="ovl narrow scroll-region" tabindex="0" role="dialog" aria-modal="true" aria-label="Contact search">
-  <div class="ovh"><span>CONTACT SEARCH</span><button type="button" class="x" id="palX">CLOSE</button></div>
+ <div id="pal" class="ovl narrow scroll-region" tabindex="0" role="dialog" aria-modal="true" aria-labelledby="palT" aria-label="Contact search">
+  <div class="ovh"><span id="palT">CONTACT SEARCH</span><button type="button" class="x" id="palX">CLOSE</button></div>
   <label class="sr-only" for="palI">Filter contacts</label>
   <input id="palI" placeholder="TYPE TO FILTER CONTACTS"/>
   <div id="palL"></div>
  </div>
- <div id="opDrawer" class="ovl narrow scroll-region" tabindex="0" role="dialog" aria-modal="true" aria-label="Operator studio">
-  <div class="ovh"><span>OPERATOR STUDIO &middot; GROK PIPELINE</span><button type="button" class="x" id="opDrwX">CLOSE</button></div>
+ <div id="opDrawer" class="ovl narrow scroll-region" tabindex="0" role="dialog" aria-modal="true" aria-labelledby="opDrwT" aria-label="Operator studio">
+  <div class="ovh"><span id="opDrwT">OPERATOR STUDIO &middot; GROK PIPELINE</span><button type="button" class="x" id="opDrwX">CLOSE</button></div>
   <div class="op-sec-lbl">SAVED OPERATORS (HOT-SWAP)</div>
   <div id="opRoster"></div>
   <div class="op-sec-lbl" style="margin-top:14px">SYNTHESIZE NEW OPERATOR (XAI GROK)</div>

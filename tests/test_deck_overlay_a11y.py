@@ -24,10 +24,10 @@ REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 INDEX_HTML = os.path.join(REPO_ROOT, "deck", "index.html")
 
 OVERLAY_SPECS = (
-    ("rep", "repX", "Shift report"),
-    ("drawer", "dwX", "Contact details"),
-    ("pal", "palX", "Contact search"),
-    ("opDrawer", "opDrwX", "Operator studio"),
+    ("rep", "repX", "Shift report", "repT"),
+    ("drawer", "dwX", "Contact details", "dwT"),
+    ("pal", "palX", "Contact search", "palT"),
+    ("opDrawer", "opDrwX", "Operator studio", "opDrwT"),
 )
 
 
@@ -49,7 +49,7 @@ def _find_acorn():
 class TestDeckOverlayStaticAndEs5(unittest.TestCase):
     def test_overlay_markup_and_button_close_controls(self):
         html = _read_index_html()
-        for ovl_id, close_id, label in OVERLAY_SPECS:
+        for ovl_id, close_id, label, title_id in OVERLAY_SPECS:
             ovl_match = re.search(
                 rf'<div\s+id="{ovl_id}"[^>]*>',
                 html,
@@ -58,8 +58,18 @@ class TestDeckOverlayStaticAndEs5(unittest.TestCase):
             tag = ovl_match.group(0)
             self.assertIn('role="dialog"', tag, f"#{ovl_id} must declare role=\"dialog\"")
             self.assertIn('aria-modal="true"', tag, f"#{ovl_id} must declare aria-modal=\"true\"")
+            self.assertIn(f'aria-labelledby="{title_id}"', tag, f"#{ovl_id} must declare aria-labelledby=\"{title_id}\"")
             self.assertIn(f'aria-label="{label}"', tag, f"#{ovl_id} missing expected aria-label")
             self.assertNotIn('role="region"', tag, f"#{ovl_id} must not use role=\"region\"")
+
+            title_match = re.search(
+                rf'<div\s+class="ovh"><span\s+id="{title_id}">[^<]+</span>',
+                html,
+            )
+            self.assertIsNotNone(
+                title_match,
+                f"#{ovl_id} .ovh title span must declare id=\"{title_id}\"",
+            )
 
             btn_match = re.search(
                 rf'<button\s+type="button"\s+class="x"\s+id="{close_id}">CLOSE</button>',
@@ -121,7 +131,7 @@ class TestDeckOverlayStaticAndEs5(unittest.TestCase):
         # isOverlayOpen includes all four modal overlays and checks isAuthOverlayOpen
         iso_match = re.search(r"function isOverlayOpen\(\)\{[\s\S]*?\n \}", html)
         self.assertIsNotNone(iso_match, "Missing isOverlayOpen()")
-        for ovl_id, _, _ in OVERLAY_SPECS:
+        for ovl_id, _, _, _ in OVERLAY_SPECS:
             self.assertIn(f'"{ovl_id}"', iso_match.group(0))
         self.assertIn("isAuthOverlayOpen()", iso_match.group(0))
 
@@ -263,14 +273,25 @@ class TestDeckOverlayA11yPlaywright(unittest.TestCase):
         try:
             info = page.evaluate(
                 """() => {
-                    var ids = [['rep','repX'], ['drawer','dwX'], ['pal','palX'], ['opDrawer','opDrwX']];
-                    return ids.map(function(pair) {
-                        var ovl = document.getElementById(pair[0]);
-                        var btn = document.getElementById(pair[1]);
+                    var specs = [
+                        ['rep', 'repX', 'repT'],
+                        ['drawer', 'dwX', 'dwT'],
+                        ['pal', 'palX', 'palT'],
+                        ['opDrawer', 'opDrwX', 'opDrwT']
+                    ];
+                    return specs.map(function(spec) {
+                        var ovl = document.getElementById(spec[0]);
+                        var btn = document.getElementById(spec[1]);
+                        var lblId = ovl.getAttribute('aria-labelledby');
+                        var titleEl = lblId ? document.getElementById(lblId) : null;
                         return {
-                            id: pair[0],
+                            id: spec[0],
+                            expectedTitleId: spec[2],
                             role: ovl.getAttribute('role'),
                             ariaModal: ovl.getAttribute('aria-modal'),
+                            ariaLabelledby: lblId,
+                            titleInsideOverlay: !!(titleEl && ovl.contains(titleEl)),
+                            titleText: titleEl ? titleEl.textContent.trim() : '',
                             closeTag: btn.tagName,
                             closeType: btn.getAttribute('type')
                         };
@@ -280,6 +301,9 @@ class TestDeckOverlayA11yPlaywright(unittest.TestCase):
             for item in info:
                 self.assertEqual(item["role"], "dialog", item)
                 self.assertEqual(item["ariaModal"], "true", item)
+                self.assertEqual(item["ariaLabelledby"], item["expectedTitleId"], item)
+                self.assertTrue(item["titleInsideOverlay"], item)
+                self.assertTrue(item["titleText"], item)
                 self.assertEqual(item["closeTag"], "BUTTON", item)
                 self.assertEqual(item["closeType"], "button", item)
         finally:
