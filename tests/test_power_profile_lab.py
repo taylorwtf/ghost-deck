@@ -169,7 +169,7 @@ def _build_synthetic_sysfs(
 
     tz4 = root / "class" / "thermal" / "thermal_zone4"
     _write_node(tz4 / "type", "pm8953_tz\n", 0o444)
-    _write_node(tz4 / "temp", "95000\n", 0o444)  # >= 90 -> must be filtered out
+    _write_node(tz4 / "temp", "130000\n", 0o444)  # > 125 -> must be filtered out
 
     # zram0/mm_stat
     zram = root / "block" / "zram0"
@@ -4097,6 +4097,89 @@ class TestFiniteTimingValidation(unittest.TestCase):
                 ).read_text(encoding="utf-8").strip(),
                 "1",
             )
+
+
+class TestThermalCeilingAndFreqClamping(unittest.TestCase):
+    def test_probe_and_deck_server_preserve_92c_and_filter_above_125c(self) -> None:
+        from deck import deck_server
+        from deck.lab.power_profile.probe import sample_telemetry
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sys_root = Path(tmp) / "sys"
+            tz_hot = sys_root / "class" / "thermal" / "thermal_zone0"
+            _write_node(tz_hot / "type", "tsens_tz_sensor0\n", 0o444)
+            _write_node(tz_hot / "temp", "920\n", 0o444)  # 92.0 C
+
+            tz_ceil = sys_root / "class" / "thermal" / "thermal_zone1"
+            _write_node(tz_ceil / "type", "bms\n", 0o444)
+            _write_node(tz_ceil / "temp", "125000\n", 0o444)  # 125.0 C (inclusive)
+
+            tz_over = sys_root / "class" / "thermal" / "thermal_zone2"
+            _write_node(tz_over / "type", "pm8953_tz\n", 0o444)
+            _write_node(tz_over / "temp", "126000\n", 0o444)  # 126.0 C -> filtered out
+
+            probe_zones = {z["zone"]: z["c"] for z in read_thermal_zones(str(sys_root))}
+            self.assertEqual(
+                probe_zones,
+                {"tsens_tz_sensor0": 92.0, "bms": 125.0},
+            )
+            self.assertNotIn("pm8953_tz", probe_zones)
+
+            snap = sample_telemetry(sys_root=str(sys_root))
+            self.assertEqual(snap["max_temp_c"], 125.0)
+
+            server_zones = {
+                z["zone"]: z["c"] for z in deck_server.thermal_zones(sys_root=str(sys_root))
+            }
+            self.assertEqual(
+                server_zones,
+                {"tsens_tz_sensor0": 92.0, "bms": 125.0},
+            )
+            self.assertNotIn("pm8953_tz", server_zones)
+
+            # Single 92.0 C sensor must not collapse to None
+            os.unlink(tz_ceil / "temp")
+            snap_92 = sample_telemetry(sys_root=str(sys_root))
+            self.assertEqual(snap_92["max_temp_c"], 92.0)
+            self.assertEqual(
+                deck_server.thermal_zones(sys_root=str(sys_root)),
+                [{"zone": "tsens_tz_sensor0", "c": 92.0}],
+            )
+
+    def test_choose_max_freq_clamps_cpuinfo_min_to_max_when_available_missing(self) -> None:
+        from deck.lab.power_profile.profiles import _choose_max_freq
+
+        # Linearly interpolates and clamps within [cpuinfo_min_freq, cpuinfo_max_freq]
+        self.assertEqual(_choose_max_freq(0.5, None, "2016000", "652800"), "1334400")
+        self.assertEqual(_choose_max_freq(0.0, None, "2016000", "652800"), "652800")
+        self.assertEqual(_choose_max_freq(-0.2, None, "2016000", "652800"), "652800")
+        self.assertEqual(_choose_max_freq(1.0, None, "2016000", "652800"), "2016000")
+        self.assertEqual(_choose_max_freq(0.5, "", "1800000", "1800000"), "1800000")
+        # Missing cpuinfo_min_freq with ratio < 1.0 returns None safely
+        self.assertIsNone(_choose_max_freq(0.5, None, "2016000", None))
+
+        # End-to-end plan_profile_writes applies clamped scaling_max_freq without scaling_available_frequencies
+        with tempfile.TemporaryDirectory() as tmp:
+            sys_root = _build_synthetic_sysfs(Path(tmp) / "sys")
+            for cpu in ("cpu0", "cpu4"):
+                os.unlink(
+                    sys_root
+                    / "devices/system/cpu"
+                    / cpu
+                    / "cpufreq/scaling_available_frequencies"
+                )
+            manifest = run_capability_probe(
+                sys_root=str(sys_root),
+                env={ENV_OPT_IN: "1"},
+            )
+            self.assertEqual(manifest["status"], STATUS_OK)
+            writes = plan_profile_writes("recon_low_heat", manifest)
+            cpu_max_writes = {
+                item["device"]: item["value"]
+                for item in writes
+                if item["domain"] == "cpufreq" and item["attribute"] == "scaling_max_freq"
+            }
+            self.assertEqual(cpu_max_writes, {"cpu0": "1334400", "cpu4": "1334400"})
 
 
 if __name__ == "__main__":

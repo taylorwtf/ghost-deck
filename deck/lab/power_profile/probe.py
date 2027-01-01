@@ -62,6 +62,7 @@ from deck.lab.power_profile.io_utils import (
 )
 
 _CPU_INDEX_RE = re.compile(r"cpu(\d+)$")
+THERMAL_MAX_VALID_C = 125.0
 
 
 def _cpu_sort_key(path: str) -> tuple[int, str]:
@@ -71,7 +72,7 @@ def _cpu_sort_key(path: str) -> tuple[int, str]:
 
 
 def read_thermal_zones(sys_root: str = "/sys") -> List[Dict[str, Any]]:
-    """Read and scale thermal zones using exact ``deck/deck_server.py:L309-L327`` rules."""
+    """Read and scale thermal zones using exact ``deck/deck_server.py`` rules."""
     out: List[Dict[str, Any]] = []
     pattern = os.path.join(sys_root, "class", "thermal", "thermal_zone*")
     for zone_dir in sorted(glob.glob(pattern)):
@@ -90,7 +91,7 @@ def read_thermal_zones(sys_root: str = "/sys") -> List[Dict[str, Any]]:
             continue  # unconnected on this board
         else:
             scaled = val / 1000.0  # bms/pmu/charger: milli-degrees
-        if 0 < scaled < 90:
+        if 0 < scaled <= THERMAL_MAX_VALID_C:
             out.append(
                 {
                     "zone": typ,

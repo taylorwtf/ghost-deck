@@ -1970,5 +1970,234 @@ class TestDeckSupervisorSensorDaemon(unittest.TestCase):
         self.assertIn(["/usr/bin/python3", "-u", self.sensor_script], spawned)
 
 
+class TestDeckSupervisorThermalThrottling(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmpdir.cleanup)
+        self.uid = os.getuid()
+        self.deck = os.path.join(self.tmpdir.name, "deck")
+        self.log_dir = os.path.join(self.deck, "logs")
+        self.log_path = os.path.join(self.log_dir, "deck.log")
+        self.health_path = os.path.join(self.log_dir, "supervisor_health.json")
+        self.kmsg_path = os.path.join(self.tmpdir.name, "kmsg")
+        self.proc_root = os.path.join(self.tmpdir.name, "proc")
+        self.sys_root = os.path.join(self.tmpdir.name, "sys")
+        self.cap_path = os.path.join(self.tmpdir.name, "battery_capacity")
+        self.out_dir = os.path.join(self.tmpdir.name, "pp_out")
+        self.lock_path = os.path.join(self.out_dir, "profiles.lock")
+        self.snap_path = os.path.join(self.out_dir, "baseline_snapshot.json")
+
+        os.makedirs(self.log_dir, mode=0o700)
+        os.chmod(self.deck, 0o700)
+        os.chmod(self.log_dir, 0o700)
+        os.makedirs(self.proc_root, mode=0o700)
+        os.makedirs(self.out_dir, mode=0o700)
+
+        self.core_paths = [
+            os.path.join(self.deck, rel) for rel in deck_supervisor.CORE_DAEMON_REL
+        ]
+        for path in self.core_paths:
+            _make_script(path, 0o700, content="#!/usr/bin/env python3\n")
+        self.ble_script = os.path.join(self.deck, "ble_poll.sh")
+        _make_script(self.ble_script, 0o700, content="#!/bin/sh\n")
+        self.profiles_script = os.path.join(
+            self.deck, deck_supervisor.THERMAL_PROFILES_REL
+        )
+        _make_script(self.profiles_script, 0o700, content="#!/usr/bin/env python3\n")
+
+        with open(self.cap_path, "w", encoding="utf-8") as fh:
+            fh.write("80\n")
+
+        self._populate_all_running()
+        self._set_thermal_temp_c(55.0)
+        deck_supervisor._THERMAL_PROCS.clear()
+        self.addCleanup(deck_supervisor._THERMAL_PROCS.clear)
+
+    def _populate_all_running(self):
+        procs = {}
+        for idx, path in enumerate(self.core_paths, start=100):
+            procs[str(idx)] = ["/usr/bin/python3", "-u", path]
+        procs["400"] = ["/system/bin/sh", self.ble_script]
+        procs["500"] = [deck_supervisor.KIOSK_PKG]
+        _make_fake_proc(self.proc_root, procs)
+
+    def _set_thermal_temp_c(self, temp_c):
+        tz_dir = os.path.join(self.sys_root, "class", "thermal", "thermal_zone0")
+        os.makedirs(tz_dir, exist_ok=True)
+        with open(os.path.join(tz_dir, "type"), "w", encoding="utf-8") as fh:
+            fh.write("tsens_tz_sensor0\n")
+        with open(os.path.join(tz_dir, "temp"), "w", encoding="utf-8") as fh:
+            fh.write("%d\n" % int(round(temp_c * 10)))
+
+    def _run_once(self, refusal_state, thermal_state, now=1000.0):
+        return deck_supervisor.run_cycle(
+            deck_dir=self.deck,
+            log_path=self.log_path,
+            kmsg_path=self.kmsg_path,
+            proc_root=self.proc_root,
+            expected_uid=self.uid,
+            legacy_ble=os.path.join(self.tmpdir.name, "no_legacy.sh"),
+            refusal_state=refusal_state,
+            now=now,
+            run_periodic=False,
+            kiosk_wait=0,
+            enable_wifi_motion_lab=False,
+            battery_capacity_path=self.cap_path,
+            shed_state={},
+            enable_sensor_daemon=False,
+            thermal_state=thermal_state,
+            thermal_sys_root=self.sys_root,
+            thermal_high_c=80.0,
+            thermal_recovery_c=70.0,
+            thermal_deadman_seconds=120.0,
+            thermal_lock_path=self.lock_path,
+            thermal_out_dir=self.out_dir,
+            thermal_snapshot_path=self.snap_path,
+            health_path=self.health_path,
+        )
+
+    def test_thermal_watchdog_enters_recon_low_heat_and_restores_baseline(self):
+        refusal_state = {}
+        thermal_state = {}
+        spawned = []
+        killed = []
+
+        def fake_popen(cmd, **kwargs):
+            spawned.append((cmd, kwargs.get("env")))
+            m = mock.MagicMock()
+            m.pid = 7100 + len(spawned)
+            m.poll.return_value = None
+            return m
+
+        def fake_kill(pid, sig):
+            killed.append((pid, sig))
+
+        # 1. Normal temperature (55.0 C): baseline, zero forks
+        with mock.patch.object(deck_supervisor.subprocess, "Popen", side_effect=fake_popen), \
+             mock.patch.object(deck_supervisor.os, "kill", side_effect=fake_kill):
+            health = self._run_once(refusal_state, thermal_state, now=1000.0)
+
+        self.assertEqual(spawned, [])
+        self.assertEqual(killed, [])
+        self.assertFalse(health["thermal"]["throttled"])
+        self.assertEqual(health["thermal"]["active_profile"], "baseline")
+        self.assertEqual(health["thermal"]["max_temp_c"], 55.0)
+
+        # 2. Overheat temperature (92.0 C >= 80.0 C): spawns recon_low_heat non-blockingly
+        self._set_thermal_temp_c(92.0)
+        with mock.patch.object(deck_supervisor.subprocess, "Popen", side_effect=fake_popen), \
+             mock.patch.object(deck_supervisor.os, "kill", side_effect=fake_kill):
+            health = self._run_once(refusal_state, thermal_state, now=1020.0)
+
+        self.assertEqual(len(spawned), 1)
+        cmd, env = spawned[0]
+        self.assertEqual(cmd[:5], ["/usr/bin/python3", "-u", self.profiles_script, "--profile", "recon_low_heat"])
+        self.assertEqual(env.get("DECK_LAB_POWER_PROFILE"), "1")
+        self.assertTrue(health["thermal"]["throttled"])
+        self.assertEqual(health["thermal"]["active_profile"], "recon_low_heat")
+        self.assertEqual(health["thermal"]["max_temp_c"], 92.0)
+        self.assertEqual(health["thermal"]["profile_pid"], 7101)
+        self.assertEqual(health["thermal"]["last_transition"], "enter_recon_low_heat")
+
+        # Verify persisted supervisor_health.json matches returned health
+        with open(self.health_path, "r", encoding="utf-8") as fh:
+            persisted = deck_supervisor.json.load(fh)
+        self.assertTrue(persisted["thermal"]["throttled"])
+        self.assertEqual(persisted["thermal"]["active_profile"], "recon_low_heat")
+        self.assertEqual(persisted["thermal"]["max_temp_c"], 92.0)
+
+        # 3. Hysteresis band (75.0 C): stays throttled with zero new forks or signals
+        self._set_thermal_temp_c(75.0)
+        with mock.patch.object(deck_supervisor.subprocess, "Popen", side_effect=fake_popen), \
+             mock.patch.object(deck_supervisor.os, "kill", side_effect=fake_kill):
+            health = self._run_once(refusal_state, thermal_state, now=1040.0)
+
+        self.assertEqual(len(spawned), 1)
+        self.assertEqual(killed, [])
+        self.assertTrue(health["thermal"]["throttled"])
+        self.assertEqual(health["thermal"]["max_temp_c"], 75.0)
+
+        # 4. Recovery temperature (68.0 C <= 70.0 C): sends SIGTERM to restore baseline
+        self._set_thermal_temp_c(68.0)
+        with mock.patch.object(deck_supervisor.subprocess, "Popen", side_effect=fake_popen), \
+             mock.patch.object(deck_supervisor.os, "kill", side_effect=fake_kill):
+            health = self._run_once(refusal_state, thermal_state, now=1060.0)
+
+        self.assertEqual(killed, [(7101, signal.SIGTERM)])
+        self.assertFalse(health["thermal"]["throttled"])
+        self.assertEqual(health["thermal"]["active_profile"], "baseline")
+        self.assertIsNone(health["thermal"]["profile_pid"])
+        self.assertEqual(health["thermal"]["last_transition"], "restore_baseline")
+
+        with open(self.log_path, "r", encoding="utf-8") as fh:
+            log_text = fh.read()
+        self.assertIn("entering recon_low_heat pid=7101", log_text)
+        self.assertIn("restoring baseline profile", log_text)
+
+    def test_thermal_watchdog_respects_existing_profile_lockfile(self):
+        if REPO_ROOT not in sys.path:
+            sys.path.insert(0, REPO_ROOT)
+        from deck.lab.power_profile.io_utils import SingleInstanceLock
+
+        refusal_state = {}
+        thermal_state = {}
+        self._set_thermal_temp_c(92.0)
+
+        with SingleInstanceLock(self.lock_path):
+            with mock.patch.object(deck_supervisor.subprocess, "Popen") as m_popen:
+                health1 = self._run_once(refusal_state, thermal_state, now=2000.0)
+                health2 = self._run_once(refusal_state, thermal_state, now=2020.0)
+
+        self.assertEqual(m_popen.call_count, 0)
+        self.assertFalse(health1["thermal"]["throttled"])
+        self.assertTrue(health1["thermal"]["lock_contended"])
+        self.assertTrue(health2["thermal"]["lock_contended"])
+
+        with open(self.log_path, "r", encoding="utf-8") as fh:
+            lines = [ln.strip() for ln in fh if "profile lockfile held" in ln]
+        self.assertEqual(len(lines), 1)
+
+        # Once external lock is released, overheat triggers recon_low_heat cleanly
+        def fake_popen(cmd, **kwargs):
+            m = mock.MagicMock()
+            m.pid = 7201
+            m.poll.return_value = None
+            return m
+
+        with mock.patch.object(deck_supervisor.subprocess, "Popen", side_effect=fake_popen) as m_popen:
+            health3 = self._run_once(refusal_state, thermal_state, now=2040.0)
+        self.assertEqual(m_popen.call_count, 1)
+        self.assertTrue(health3["thermal"]["throttled"])
+        self.assertFalse(health3["thermal"]["lock_contended"])
+
+    def test_thermal_watchdog_restores_stale_snapshot_if_profile_process_died(self):
+        refusal_state = {}
+        thermal_state = {
+            "throttled": True,
+            "active_profile": "recon_low_heat",
+            "profile_pid": 7999,
+        }
+        with open(self.snap_path, "w", encoding="utf-8") as fh:
+            fh.write('{"cpufreq": {}, "devfreq": {}}\n')
+
+        self._set_thermal_temp_c(65.0)
+        spawned = []
+
+        def fake_popen(cmd, **kwargs):
+            spawned.append(cmd)
+            m = mock.MagicMock()
+            m.pid = 7301
+            m.poll.return_value = None
+            return m
+
+        with mock.patch.object(deck_supervisor.subprocess, "Popen", side_effect=fake_popen):
+            health = self._run_once(refusal_state, thermal_state, now=3000.0)
+
+        self.assertEqual(len(spawned), 1)
+        self.assertIn("--restore", spawned[0])
+        self.assertFalse(health["thermal"]["throttled"])
+        self.assertEqual(health["thermal"]["active_profile"], "baseline")
+
+
 if __name__ == "__main__":
     unittest.main()

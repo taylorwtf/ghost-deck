@@ -80,6 +80,22 @@ BATTERY_SHED_UI_PCT = 15
 BATTERY_SHED_DAEMONS_PCT = 8
 BATTERY_RESTORE_PCT = 22
 
+THERMAL_HIGH_WATERMARK_C = _parse_positive_timeout(
+    os.environ.get("DECK_THERMAL_HIGH_C"), default=80.0
+)
+THERMAL_RECOVERY_WATERMARK_C = _parse_positive_timeout(
+    os.environ.get("DECK_THERMAL_RECOVERY_C"), default=70.0
+)
+THERMAL_DEADMAN_SECONDS = _parse_positive_timeout(
+    os.environ.get("DECK_THERMAL_DEADMAN_SECONDS"), default=300.0
+)
+THERMAL_SYS_ROOT = os.environ.get("DECK_THERMAL_SYS_ROOT", "/sys")
+THERMAL_PROFILES_REL = os.path.join("lab", "power_profile", "profiles.py")
+THERMAL_PROFILE_NAME = "recon_low_heat"
+SUPERVISOR_HEALTH_PATH = os.environ.get(
+    "DECK_SUPERVISOR_HEALTH_PATH", os.path.join(LOG_DIR, "supervisor_health.json")
+)
+
 INPUT_DEVICES_PATH = os.environ.get(
     "DECK_INPUT_DEVICES_PATH", "/proc/bus/input/devices"
 )
@@ -948,6 +964,19 @@ EXPORT_RETRY_COOLDOWN = 60.0
 DAEMONS = [os.path.join(DECK, rel) for rel in CORE_DAEMON_REL]
 _REFUSAL_STATE = {}
 _BATTERY_SHED_STATE = {"shed_ui": False, "shed_daemons": False}
+_THERMAL_STATE = {
+    "throttled": False,
+    "active_profile": "baseline",
+    "max_temp_c": None,
+    "high_watermark_c": THERMAL_HIGH_WATERMARK_C,
+    "recovery_watermark_c": THERMAL_RECOVERY_WATERMARK_C,
+    "profile_pid": None,
+    "last_transition": None,
+    "last_transition_ts": None,
+    "last_check_ts": None,
+    "lock_contended": False,
+}
+_THERMAL_PROCS = {}
 
 
 def read_battery_capacity(path=None):
@@ -1122,17 +1151,19 @@ def _run_android_cmd(cmd, timeout=None, env=None, max_stderr=ANDROID_CMD_MAX_STD
                 pass
 
 
-def _spawn_daemon(cmd, log_path, kmsg_path, expected_uid):
+def _spawn_daemon(cmd, log_path, kmsg_path, expected_uid, env=None):
     lf = open_daemon_log(log_path=log_path, kmsg_path=kmsg_path, expected_uid=expected_uid)
     try:
         out = lf if lf is not None else subprocess.DEVNULL
-        return subprocess.Popen(
-            cmd,
-            stdout=out,
-            stderr=out,
-            stdin=subprocess.DEVNULL,
-            start_new_session=True,
-        )
+        popen_kwargs = {
+            "stdout": out,
+            "stderr": out,
+            "stdin": subprocess.DEVNULL,
+            "start_new_session": True,
+        }
+        if env is not None:
+            popen_kwargs["env"] = env
+        return subprocess.Popen(cmd, **popen_kwargs)
     finally:
         if lf is not None:
             lf.close()
@@ -1225,6 +1256,391 @@ def _evaluate_battery_shedding(
     return cap
 
 
+def _read_thermal_snapshot(sys_root=None):
+    """Read a real-signal thermal snapshot via power_profile.probe.sample_telemetry()."""
+    target_sys = THERMAL_SYS_ROOT if sys_root is None else sys_root
+    try:
+        from deck.lab.power_profile import probe as _pp_probe
+    except ImportError:
+        try:
+            from lab.power_profile import probe as _pp_probe
+        except ImportError:
+            return None, "power_profile.probe unavailable"
+    try:
+        snap = _pp_probe.sample_telemetry(sys_root=target_sys)
+    except Exception as exc:
+        return None, "thermal snapshot failed: %s" % exc
+    if not isinstance(snap, dict):
+        return None, "invalid thermal snapshot"
+    return snap, ""
+
+
+def _default_profile_lock_path(profile_out_dir=None):
+    if profile_out_dir:
+        return os.path.join(profile_out_dir, "profiles.lock")
+    try:
+        from deck.lab.power_profile import DEFAULT_PROFILES_LOCK_PATH
+        return DEFAULT_PROFILES_LOCK_PATH
+    except ImportError:
+        try:
+            from lab.power_profile import DEFAULT_PROFILES_LOCK_PATH
+            return DEFAULT_PROFILES_LOCK_PATH
+        except ImportError:
+            return None
+
+
+def _default_profile_snapshot_path(profile_out_dir=None):
+    if profile_out_dir:
+        return os.path.join(profile_out_dir, "baseline_snapshot.json")
+    try:
+        from deck.lab.power_profile import DEFAULT_SNAPSHOT_PATH
+        return DEFAULT_SNAPSHOT_PATH
+    except ImportError:
+        try:
+            from lab.power_profile import DEFAULT_SNAPSHOT_PATH
+            return DEFAULT_SNAPSHOT_PATH
+        except ImportError:
+            return None
+
+
+def _is_profile_lock_held(lock_path):
+    """Non-blocking check for whether another process holds the profiles.py flock."""
+    if not lock_path:
+        return False
+    try:
+        from deck.lab.runtime import is_lock_held
+    except ImportError:
+        try:
+            from lab.runtime import is_lock_held
+        except ImportError:
+            return False
+    try:
+        return bool(is_lock_held(lock_path))
+    except OSError:
+        return False
+
+
+def _reap_thermal_procs():
+    """Non-blockingly reap any exited supervisor-spawned thermal profile processes."""
+    for pid, proc in list(_THERMAL_PROCS.items()):
+        try:
+            rc = proc.poll()
+        except Exception:
+            _THERMAL_PROCS.pop(pid, None)
+            continue
+        if isinstance(rc, int):
+            _THERMAL_PROCS.pop(pid, None)
+
+
+def _evaluate_thermal_throttling(
+    base_deck,
+    snapshot,
+    refusal_state,
+    thermal_state,
+    log_line,
+    log_path=None,
+    kmsg_path=None,
+    expected_uid=0,
+    sys_root=None,
+    proc_root="/proc",
+    high_watermark_c=None,
+    recovery_watermark_c=None,
+    deadman_seconds=None,
+    profile_lock_path=None,
+    profile_out_dir=None,
+    profile_snapshot_path=None,
+    snapshot_fn=None,
+    now=None,
+):
+    """Evaluate thermal watchdog hysteresis and delegate throttling to profiles.py non-blockingly."""
+    ts = time.time() if now is None else float(now)
+    high_c = THERMAL_HIGH_WATERMARK_C if high_watermark_c is None else float(high_watermark_c)
+    rec_c = (
+        THERMAL_RECOVERY_WATERMARK_C
+        if recovery_watermark_c is None
+        else float(recovery_watermark_c)
+    )
+    if rec_c > high_c:
+        rec_c = high_c
+    dm_secs = (
+        THERMAL_DEADMAN_SECONDS if deadman_seconds is None else float(deadman_seconds)
+    )
+
+    thermal_state.setdefault("throttled", False)
+    thermal_state.setdefault("active_profile", "baseline")
+    thermal_state.setdefault("max_temp_c", None)
+    thermal_state.setdefault("profile_pid", None)
+    thermal_state.setdefault("last_transition", None)
+    thermal_state.setdefault("last_transition_ts", None)
+    thermal_state.setdefault("lock_contended", False)
+    thermal_state["high_watermark_c"] = high_c
+    thermal_state["recovery_watermark_c"] = rec_c
+    thermal_state["last_check_ts"] = round(ts, 3)
+
+    _reap_thermal_procs()
+
+    target_sys = THERMAL_SYS_ROOT if sys_root is None else sys_root
+    profiles_script = os.path.join(base_deck, THERMAL_PROFILES_REL)
+    running_pids = find_python_daemon_pids(profiles_script, snapshot)
+
+    tracked_pid = thermal_state.get("profile_pid")
+    if tracked_pid is not None:
+        tracked_alive = tracked_pid in running_pids or tracked_pid in _THERMAL_PROCS
+        if not tracked_alive:
+            thermal_state["profile_pid"] = None
+            tracked_pid = None
+
+    if snapshot_fn is not None:
+        try:
+            snap = snapshot_fn(sys_root=target_sys)
+            snap_err = ""
+        except Exception as exc:
+            snap = None
+            snap_err = "thermal snapshot failed: %s" % exc
+    else:
+        snap, snap_err = _read_thermal_snapshot(sys_root=target_sys)
+
+    if snap is None:
+        if snap_err:
+            _record_refusal("thermal_probe", target_sys, snap_err, refusal_state, log_line)
+        thermal_state["max_temp_c"] = None
+        return None
+    _clear_refusal("thermal_probe", refusal_state)
+
+    raw_max = snap.get("max_temp_c")
+    max_temp_c = None
+    if isinstance(raw_max, (int, float)) and math.isfinite(float(raw_max)):
+        max_temp_c = round(float(raw_max), 1)
+    thermal_state["max_temp_c"] = max_temp_c
+    if max_temp_c is None:
+        thermal_state["lock_contended"] = False
+        return None
+
+    lock_path = (
+        profile_lock_path
+        if profile_lock_path is not None
+        else _default_profile_lock_path(profile_out_dir=profile_out_dir)
+    )
+    snap_path = (
+        profile_snapshot_path
+        if profile_snapshot_path is not None
+        else _default_profile_snapshot_path(profile_out_dir=profile_out_dir)
+    )
+
+    if max_temp_c >= high_c:
+        already_active = thermal_state["throttled"] and tracked_pid is not None
+        if not already_active:
+            external_running = any(pid != tracked_pid for pid in running_pids)
+            if external_running or _is_profile_lock_held(lock_path):
+                thermal_state["lock_contended"] = True
+                _record_refusal(
+                    "thermal_lock",
+                    lock_path or profiles_script,
+                    "profile lockfile held; skipping thermal throttle",
+                    refusal_state,
+                    log_line,
+                )
+                return max_temp_c
+            thermal_state["lock_contended"] = False
+            _clear_refusal("thermal_lock", refusal_state)
+
+            ok, err = verify_trusted_script(profiles_script, expected_uid=expected_uid)
+            if not ok:
+                _record_refusal("thermal_profiles", profiles_script, err, refusal_state, log_line)
+                return max_temp_c
+
+            cmd = [
+                PYTHON_BIN,
+                "-u",
+                profiles_script,
+                "--profile",
+                THERMAL_PROFILE_NAME,
+                "--deadman-seconds",
+                str(dm_secs),
+                "--sys-root",
+                target_sys,
+                "--proc-root",
+                proc_root,
+            ]
+            if profile_out_dir:
+                cmd.extend(["--out-dir", profile_out_dir])
+            if profile_lock_path:
+                cmd.extend(["--lock-path", profile_lock_path])
+            if profile_snapshot_path:
+                cmd.extend(["--snapshot-path", profile_snapshot_path])
+
+            proc_env = dict(os.environ)
+            proc_env["DECK_LAB_POWER_PROFILE"] = "1"
+            try:
+                p = _spawn_daemon(cmd, log_path, kmsg_path, expected_uid, env=proc_env)
+            except OSError as exc:
+                _record_refusal(
+                    "thermal_profiles",
+                    profiles_script,
+                    "spawn failed: %s" % exc,
+                    refusal_state,
+                    log_line,
+                )
+                return max_temp_c
+
+            _clear_refusal("thermal_profiles", refusal_state)
+            _THERMAL_PROCS[p.pid] = p
+            thermal_state["throttled"] = True
+            thermal_state["active_profile"] = THERMAL_PROFILE_NAME
+            thermal_state["profile_pid"] = p.pid
+            thermal_state["last_transition"] = "enter_%s" % THERMAL_PROFILE_NAME
+            thermal_state["last_transition_ts"] = round(ts, 3)
+            log_line(
+                "[SUP] thermal max_temp_c=%.1fC >= %.1fC: entering %s pid=%d"
+                % (max_temp_c, high_c, THERMAL_PROFILE_NAME, p.pid)
+            )
+    elif max_temp_c <= rec_c:
+        thermal_state["lock_contended"] = False
+        _clear_refusal("thermal_lock", refusal_state)
+        if thermal_state["throttled"]:
+            signaled_any = False
+            if tracked_pid is not None:
+                try:
+                    os.kill(tracked_pid, signal.SIGTERM)
+                    signaled_any = True
+                except ProcessLookupError:
+                    pass
+                except OSError as exc:
+                    log_line(
+                        "[SUP] thermal restore failed SIGTERM pid=%d: %s"
+                        % (tracked_pid, exc)
+                    )
+                _THERMAL_PROCS.pop(tracked_pid, None)
+
+            if (
+                not signaled_any
+                and snap_path
+                and os.path.lexists(snap_path)
+                and not _is_profile_lock_held(lock_path)
+            ):
+                ok, _err = verify_trusted_script(profiles_script, expected_uid=expected_uid)
+                if ok:
+                    restore_cmd = [
+                        PYTHON_BIN,
+                        "-u",
+                        profiles_script,
+                        "--restore",
+                        "--sys-root",
+                        target_sys,
+                        "--proc-root",
+                        proc_root,
+                    ]
+                    if profile_out_dir:
+                        restore_cmd.extend(["--out-dir", profile_out_dir])
+                    if profile_lock_path:
+                        restore_cmd.extend(["--lock-path", profile_lock_path])
+                    if profile_snapshot_path:
+                        restore_cmd.extend(["--snapshot-path", profile_snapshot_path])
+                    proc_env = dict(os.environ)
+                    proc_env["DECK_LAB_POWER_PROFILE"] = "1"
+                    try:
+                        p = _spawn_daemon(
+                            restore_cmd, log_path, kmsg_path, expected_uid, env=proc_env
+                        )
+                        _THERMAL_PROCS[p.pid] = p
+                    except OSError as exc:
+                        log_line("[SUP] thermal baseline restore spawn failed: %s" % exc)
+
+            thermal_state["throttled"] = False
+            thermal_state["active_profile"] = "baseline"
+            thermal_state["profile_pid"] = None
+            thermal_state["last_transition"] = "restore_baseline"
+            thermal_state["last_transition_ts"] = round(ts, 3)
+            log_line(
+                "[SUP] thermal max_temp_c=%.1fC <= %.1fC: restoring baseline profile"
+                % (max_temp_c, rec_c)
+            )
+    else:
+        thermal_state["lock_contended"] = False
+
+    return max_temp_c
+
+
+def get_supervisor_health(shed_state=None, thermal_state=None, battery_cap=None, now=None):
+    """Build a JSON-serializable supervisor health telemetry dictionary."""
+    ts = time.time() if now is None else float(now)
+    bstate = _BATTERY_SHED_STATE if shed_state is None else shed_state
+    tstate = _THERMAL_STATE if thermal_state is None else thermal_state
+    return {
+        "ts": round(ts, 3),
+        "battery": {
+            "capacity_pct": battery_cap,
+            "shed_ui": bool(bstate.get("shed_ui", False)),
+            "shed_daemons": bool(bstate.get("shed_daemons", False)),
+        },
+        "thermal": {
+            "throttled": bool(tstate.get("throttled", False)),
+            "active_profile": tstate.get("active_profile", "baseline"),
+            "max_temp_c": tstate.get("max_temp_c"),
+            "high_watermark_c": tstate.get("high_watermark_c", THERMAL_HIGH_WATERMARK_C),
+            "recovery_watermark_c": tstate.get(
+                "recovery_watermark_c", THERMAL_RECOVERY_WATERMARK_C
+            ),
+            "profile_pid": tstate.get("profile_pid"),
+            "last_transition": tstate.get("last_transition"),
+            "last_transition_ts": tstate.get("last_transition_ts"),
+            "last_check_ts": tstate.get("last_check_ts"),
+            "lock_contended": bool(tstate.get("lock_contended", False)),
+        },
+    }
+
+
+def _write_supervisor_health(health_path, payload, expected_uid=None):
+    """Atomically write supervisor health telemetry JSON to a trusted path."""
+    if not health_path or os.path.islink(health_path):
+        return False
+    parent = os.path.dirname(os.path.abspath(health_path))
+    if expected_uid is not None:
+        ok, _err = verify_trusted_dir(parent, expected_uid=expected_uid)
+        if not ok:
+            return False
+    elif not os.path.isdir(parent) or os.path.islink(parent):
+        return False
+
+    tmp_path = "%s.tmp.%d.%d" % (health_path, os.getpid(), time.monotonic_ns())
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = -1
+    try:
+        fd = os.open(tmp_path, flags, 0o600)
+        os.fchmod(fd, 0o600)
+        raw = (json.dumps(payload, sort_keys=True) + "\n").encode("utf-8")
+        view = memoryview(raw)
+        written = 0
+        while written < len(view):
+            n = os.write(fd, view[written:])
+            if n <= 0:
+                raise OSError("short write writing supervisor health")
+            written += n
+        try:
+            os.fsync(fd)
+        except OSError:
+            pass
+        os.close(fd)
+        fd = -1
+        if os.path.islink(health_path):
+            os.unlink(tmp_path)
+            return False
+        os.replace(tmp_path, health_path)
+        return True
+    except OSError:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            if not os.path.islink(tmp_path) and os.path.lexists(tmp_path):
+                os.unlink(tmp_path)
+        except OSError:
+            pass
+        return False
+
+
 def run_cycle(
     deck_dir=None,
     daemons=None,
@@ -1243,6 +1659,16 @@ def run_cycle(
     enable_sensor_daemon=None,
     input_devices_path=None,
     input_dev_dir=None,
+    thermal_state=None,
+    thermal_sys_root=None,
+    thermal_high_c=None,
+    thermal_recovery_c=None,
+    thermal_deadman_seconds=None,
+    thermal_lock_path=None,
+    thermal_out_dir=None,
+    thermal_snapshot_path=None,
+    thermal_snapshot_fn=None,
+    health_path=None,
 ):
     """Execute one supervision cycle using a single /proc snapshot and in-process trust checks."""
     global last_sntp
@@ -1252,6 +1678,7 @@ def run_cycle(
     uid = EXPECTED_UID if expected_uid is None else expected_uid
     state = _REFUSAL_STATE if refusal_state is None else refusal_state
     bstate = _BATTERY_SHED_STATE if shed_state is None else shed_state
+    tstate = _THERMAL_STATE if thermal_state is None else thermal_state
 
     if daemons is None:
         daemon_list = (
@@ -1286,6 +1713,28 @@ def run_cycle(
     shed_daemon_paths = {
         os.path.normpath(os.path.join(base_deck, rel)) for rel in SHED_DAEMON_REL
     }
+
+    # 0b. Thermal watchdog check (non-blocking delegation to power_profile/profiles.py)
+    _evaluate_thermal_throttling(
+        base_deck=base_deck,
+        snapshot=snapshot,
+        refusal_state=state,
+        thermal_state=tstate,
+        log_line=log_line,
+        log_path=target_log,
+        kmsg_path=kmsg_path,
+        expected_uid=uid,
+        sys_root=thermal_sys_root,
+        proc_root=proc_root,
+        high_watermark_c=thermal_high_c,
+        recovery_watermark_c=thermal_recovery_c,
+        deadman_seconds=thermal_deadman_seconds,
+        profile_lock_path=thermal_lock_path,
+        profile_out_dir=thermal_out_dir,
+        profile_snapshot_path=thermal_snapshot_path,
+        snapshot_fn=thermal_snapshot_fn,
+        now=now,
+    )
 
     # 1. Core Python daemons
     for path in daemon_list:
@@ -1415,6 +1864,24 @@ def run_cycle(
             last_sntp = ts
             sntp(log_fn=log_line)
         maybe_daily_export(ts)
+
+    # 6. Supervisor health telemetry (battery + thermal throttle state)
+    health = get_supervisor_health(
+        shed_state=bstate,
+        thermal_state=tstate,
+        battery_cap=battery_cap,
+        now=now,
+    )
+    target_health_path = health_path
+    if target_health_path is None:
+        if log_path is not None:
+            target_health_path = os.path.join(
+                os.path.dirname(target_log), "supervisor_health.json"
+            )
+        else:
+            target_health_path = SUPERVISOR_HEALTH_PATH
+    _write_supervisor_health(target_health_path, health, expected_uid=uid)
+    return health
 
 
 def main():

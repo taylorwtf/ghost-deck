@@ -814,9 +814,13 @@ def cpu_snapshot():
                 cores.append((parts[0], vals[3] + vals[4], sum(vals)))   # idle+iowait, total
     return cores
 
-def thermal_zones():
+THERMAL_MAX_VALID_C = 125.0
+
+
+def thermal_zones(sys_root="/sys"):
     out = []
-    for z in sorted(glob.glob("/sys/class/thermal/thermal_zone*")):
+    pattern = os.path.join(sys_root, "class", "thermal", "thermal_zone*")
+    for z in sorted(glob.glob(pattern)):
         t = rd(f"{z}/temp")
         typ = rd(f"{z}/type", os.path.basename(z))
         if not (t and t.lstrip("-").isdigit()):
@@ -830,7 +834,7 @@ def thermal_zones():
             continue             # unconnected on this board
         else:
             v /= 1000.0          # bms/pmu/charger: milli-degrees
-        if 0 < v < 90:
+        if 0 < v <= THERMAL_MAX_VALID_C:
             out.append({"zone": typ, "c": round(v, 1)})
     return out
 

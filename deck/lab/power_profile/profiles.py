@@ -124,6 +124,7 @@ def _choose_max_freq(
     ratio: float,
     available_raw: Optional[str],
     cpuinfo_max_raw: Optional[str] = None,
+    cpuinfo_min_raw: Optional[str] = None,
 ) -> Optional[str]:
     freqs = _parse_sorted_ints(available_raw)
     if freqs:
@@ -131,9 +132,22 @@ def _choose_max_freq(
             return str(freqs[-1])
         idx = max(0, min(len(freqs) - 1, int((len(freqs) - 1) * ratio)))
         return str(freqs[idx])
-    if ratio >= 1.0 and cpuinfo_max_raw and cpuinfo_max_raw.isdigit():
-        return cpuinfo_max_raw
-    return None
+    max_raw = cpuinfo_max_raw.strip() if isinstance(cpuinfo_max_raw, str) else ""
+    max_freq = int(max_raw) if max_raw.isdigit() else None
+    if max_freq is None or max_freq <= 0:
+        return None
+    if ratio >= 1.0:
+        return str(max_freq)
+    min_raw = cpuinfo_min_raw.strip() if isinstance(cpuinfo_min_raw, str) else ""
+    min_freq = int(min_raw) if min_raw.isdigit() else None
+    if min_freq is None or min_freq <= 0:
+        return None
+    if min_freq >= max_freq:
+        return str(max_freq)
+    clamped_ratio = max(0.0, min(1.0, float(ratio)))
+    target = int(min_freq + (max_freq - min_freq) * clamped_ratio)
+    target = max(min_freq, min(max_freq, target))
+    return str(target)
 
 
 def _has_writable_baseline(node: Any) -> bool:
@@ -397,6 +411,8 @@ def plan_profile_writes(
                 spec["cpu_max_freq_ratio"],
                 attrs.get("scaling_available_frequencies", {}).get("value"),
                 attrs.get("cpuinfo_max_freq", {}).get("value"),
+                attrs.get("cpuinfo_min_freq", {}).get("value")
+                or attrs.get("scaling_min_freq", {}).get("value"),
             )
             if target_max:
                 writes.append(
