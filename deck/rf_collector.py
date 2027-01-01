@@ -46,6 +46,7 @@ OUI = "/root/deck/oui.txt"
 SCAN_S, POLL_S = 15, 5
 PRUNE_INTERVAL_S = 3600
 RETENTION_S = 7 * 86400
+ROLLUP_BUCKET_S = 300
 PRUNE_BATCH = 10000
 PRUNE_MAX_BATCHES = 10
 _DEFAULT_RF_DB_MAX_BYTES = 250 * 1024 * 1024
@@ -167,12 +168,20 @@ def db_init():
       node_id TEXT NOT NULL DEFAULT '{node_id}');
     CREATE TABLE IF NOT EXISTS rssi_hist(key TEXT,ts REAL,v REAL,
       node_id TEXT NOT NULL DEFAULT '{node_id}');
+    CREATE TABLE IF NOT EXISTS rssi_hist_5m(
+      key TEXT NOT NULL,
+      bucket INTEGER NOT NULL,
+      v_sum REAL NOT NULL,
+      v_cnt INTEGER NOT NULL,
+      PRIMARY KEY(key, bucket)
+    );
     CREATE TABLE IF NOT EXISTS watch(key TEXT,ts REAL,PRIMARY KEY(key));
     CREATE TABLE IF NOT EXISTS notes(key TEXT,txt TEXT,PRIMARY KEY(key));
     CREATE TABLE IF NOT EXISTS gnss(ts REAL,lat REAL,lon REAL,alt REAL,sats INTEGER,cn0 REAL,
       node_id TEXT NOT NULL DEFAULT '{node_id}');
     CREATE INDEX IF NOT EXISTS idx_rssi_hist_ts ON rssi_hist(ts);
     CREATE INDEX IF NOT EXISTS idx_rssi_hist_key_ts ON rssi_hist(key, ts);
+    CREATE INDEX IF NOT EXISTS idx_rssi_hist_5m_bucket ON rssi_hist_5m(bucket);
     CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts);
     CREATE INDEX IF NOT EXISTS idx_events_kind_data ON events(kind, data) WHERE kind='NEW_BSSID';
     CREATE INDEX IF NOT EXISTS idx_cells_ts ON cells(ts);
@@ -393,6 +402,19 @@ def hist_add(db, key, v, now, node_id=None):
                 "INSERT INTO rssi_hist(key,ts,v) VALUES(?,?,?)",
                 (key, now, v),
             )
+        bucket = int(math.floor(float(now) / ROLLUP_BUCKET_S)) * ROLLUP_BUCKET_S
+        try:
+            db.execute(
+                "INSERT INTO rssi_hist_5m(key,bucket,v_sum,v_cnt) VALUES(?,?,?,1) "
+                "ON CONFLICT(key,bucket) DO UPDATE SET "
+                "v_sum = rssi_hist_5m.v_sum + excluded.v_sum, "
+                "v_cnt = rssi_hist_5m.v_cnt + 1",
+                (key, bucket, float(v)),
+            )
+        except sqlite3.OperationalError as exc:
+            msg = str(exc).lower()
+            if not ("no such table" in msg and "rssi_hist_5m" in msg):
+                raise
         return True
     return False
 
@@ -777,6 +799,15 @@ def prune_db(
             specs.append(("rssi_hist_keys", "last_ts", RETENTION_S))
             table_tiers = dict(TABLE_SIZE_CAP_TIER)
             table_tiers["rssi_hist_keys"] = 0
+        if "rssi_hist_5m" in existing:
+            db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_rssi_hist_5m_bucket "
+                "ON rssi_hist_5m(bucket)"
+            )
+            specs.append(("rssi_hist_5m", "bucket", RETENTION_S))
+            if table_tiers is TABLE_SIZE_CAP_TIER:
+                table_tiers = dict(TABLE_SIZE_CAP_TIER)
+            table_tiers["rssi_hist_5m"] = 0
         result = prune_sqlite_tables(
             db,
             specs,
