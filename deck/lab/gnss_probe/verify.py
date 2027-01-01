@@ -31,6 +31,7 @@ if __package__ in (None, ""):
     )
 
 from deck.lab.gnss_probe import (
+    DEFAULT_DIAG_GNSS_JSONL_PATH,
     DEFAULT_EVENTS_PATH,
     DEFAULT_JSONL_PATH,
     DEFAULT_LOCK_PATH,
@@ -40,6 +41,7 @@ from deck.lab.gnss_probe import (
     DIAG_GNSS_LOG_CODES,
     LIVE_STATES,
     STANDBY_STATES,
+    STATE_STANDBY_DIAG_BUSY,
     STATE_STANDBY_NO_USB_SERIAL,
 )
 from deck.lab.gnss_probe.io_utils import is_lock_held
@@ -50,6 +52,23 @@ from deck.lab.runtime import (
 
 MIN_CONSECUTIVE_3D_FIXES = 10
 MIN_SATS_3D = 4
+RECOVERY_STANDBY_STATES = frozenset(
+    {
+        STATE_STANDBY_NO_USB_SERIAL,
+        STATE_STANDBY_DIAG_BUSY,
+    }
+)
+
+
+def resolve_jsonl_path(out_path: Path) -> Path:
+    """Return ``gnss_lab.jsonl`` if present, else ``gnss.jsonl`` if present, else default."""
+    primary = out_path / DEFAULT_JSONL_PATH.name
+    if primary.is_file():
+        return primary
+    diag_alt = out_path / DEFAULT_DIAG_GNSS_JSONL_PATH.name
+    if diag_alt.is_file():
+        return diag_alt
+    return primary
 
 
 def load_jsonl(path: Path) -> List[Dict[str, Any]]:
@@ -116,13 +135,13 @@ def verify_consecutive_fixes(
 
 
 def verify_unplug_replug_recovery(events: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
-    """Verify LIVE_USB_* -> STANDBY_NO_USB_SERIAL -> LIVE_USB_* recovery sequence."""
+    """Verify LIVE -> STANDBY_{NO_USB_SERIAL|DIAG_BUSY} -> LIVE recovery sequence."""
     states = [str(ev.get("state", "")) for ev in events if ev.get("state")]
-    stage = 0  # 0: waiting LIVE, 1: saw LIVE waiting STANDBY_NO_USB_SERIAL, 2: saw STANDBY waiting LIVE
+    stage = 0  # 0: waiting LIVE, 1: saw LIVE waiting STANDBY, 2: saw STANDBY waiting LIVE
     for st in states:
         if stage == 0 and st in LIVE_STATES:
             stage = 1
-        elif stage == 1 and st == STATE_STANDBY_NO_USB_SERIAL:
+        elif stage == 1 and st in RECOVERY_STANDBY_STATES:
             stage = 2
         elif stage == 2 and st in LIVE_STATES:
             stage = 3
@@ -132,7 +151,7 @@ def verify_unplug_replug_recovery(events: Sequence[Dict[str, Any]]) -> Dict[str,
     return {
         "passed": passed,
         "reason": (
-            "verified clean unplug-replug recovery (LIVE -> STANDBY_NO_USB_SERIAL -> LIVE)"
+            "verified clean disconnect-reconnect recovery (LIVE -> STANDBY -> LIVE)"
             if passed
             else f"unplug-replug recovery incomplete (stage={stage}/3)"
         ),
@@ -273,7 +292,7 @@ def verify_run(
 ) -> Dict[str, Any]:
     """Run all offline verification checks on ``out_dir``."""
     out_path = Path(out_dir)
-    records = load_jsonl(out_path / DEFAULT_JSONL_PATH.name)
+    records = load_jsonl(resolve_jsonl_path(out_path))
     events = load_jsonl(out_path / DEFAULT_EVENTS_PATH.name)
     status = load_json_opt(out_path / DEFAULT_STATUS_PATH.name)
     audit = load_json_opt(out_path / DEFAULT_MODEM_AUDIT_PATH.name)

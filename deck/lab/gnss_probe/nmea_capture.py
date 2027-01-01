@@ -38,6 +38,8 @@ from deck.lab.gnss_probe import (
     DEFAULT_JSONL_PATH,
     DEFAULT_OUT_DIR,
     DEFAULT_STATUS_PATH,
+    LIVE_STATES,
+    STATE_LIVE_MODEM_DIAG,
     STATE_LIVE_USB_NMEA,
     STATE_LIVE_USB_UBX,
     STATE_STANDBY_NO_FIX,
@@ -824,6 +826,60 @@ class GnssFixAggregator:
             "hdop": None,
         }
 
+    def feed_diag_gnss_cn0(self, cn0_values: Sequence[float]) -> None:
+        """Update C/N0 telemetry from decoded DIAG GNSS ``0x1477`` SV measurements."""
+        valid = [float(c) for c in cn0_values if c is not None and float(c) > 0.0]
+        if valid:
+            self._last_cn0_mean = round(sum(valid) / len(valid), 2)
+            self._last_cn0_sv_count = len(valid)
+        else:
+            self._last_cn0_mean = None
+            self._last_cn0_sv_count = 0
+
+    def feed_diag_gnss_measurement(self, meas_msg: Dict[str, Any]) -> None:
+        """Update C/N0 telemetry from a decoded DIAG ``0x1477`` measurement dict."""
+        self.feed_diag_gnss_cn0(meas_msg.get("cn0_values") or ())
+
+    def feed_diag_gnss_position(
+        self, pos: Dict[str, Any], now_ts: Optional[float] = None
+    ) -> Dict[str, Any]:
+        """Convert a decoded DIAG ``0x1476`` position report into a standardized fix/state record."""
+        ts = time.time() if now_ts is None else now_ts
+        fix_valid = bool(pos.get("fix_valid"))
+        if fix_valid:
+            return {
+                "ts": round(ts, 3),
+                "utc_time": pos.get("utc_time"),
+                "source": "modem_diag",
+                "device": self.device,
+                "state": STATE_LIVE_MODEM_DIAG,
+                "fix_valid": True,
+                "fix_quality": pos.get("pos_source"),
+                "lat": pos.get("lat"),
+                "lon": pos.get("lon"),
+                "alt": pos.get("alt"),
+                "sats": pos.get("sats"),
+                "cn0": self._last_cn0_mean,
+                "cn0_sv_count": self._last_cn0_sv_count,
+                "hdop": pos.get("hdop"),
+            }
+        return {
+            "ts": round(ts, 3),
+            "utc_time": pos.get("utc_time"),
+            "source": "modem_diag",
+            "device": self.device,
+            "state": STATE_STANDBY_NO_FIX,
+            "fix_valid": False,
+            "fix_quality": pos.get("pos_source", 0),
+            "lat": None,
+            "lon": None,
+            "alt": None,
+            "sats": pos.get("sats", 0),
+            "cn0": self._last_cn0_mean,
+            "cn0_sv_count": self._last_cn0_sv_count,
+            "hdop": pos.get("hdop"),
+        }
+
 
 # ---------------------------------------------------------------------------
 # POSIX termios serial port reader
@@ -936,7 +992,7 @@ def build_status_snapshot(
     rss_mb: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Build a ZERO-MOCK compliant atomic status snapshot for ``out/status.json``."""
-    is_live = state in (STATE_LIVE_USB_NMEA, STATE_LIVE_USB_UBX) and record is not None
+    is_live = state in LIVE_STATES and record is not None
     return {
         "ts": round(time.time(), 3),
         "utc_time": record.get("utc_time") if (is_live and record) else utc_iso(),
