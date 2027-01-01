@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- encoding: Utf-8 -*-
-from struct import pack, unpack, unpack_from, calcsize
+from struct import pack, unpack
 from subprocess import Popen, PIPE, DEVNULL, STDOUT
 from os.path import expandvars, dirname, realpath
 from os import makedirs, getenv, listdir
@@ -41,6 +41,14 @@ except Exception:
 
 from ..protocol.log_types import *
 from ..protocol.gsmtap import *
+from ..protocol.frame_parsers import (
+    FrameParseError,
+    parse_gprs_mac_signalling_message,
+    parse_gsm_rr_signalling_message,
+    parse_lte_rrc_ota_message,
+    parse_umts_nas_ota_message,
+    parse_wcdma_signalling_message,
+)
 
 """
     This module registers various diag LOG events, and tries to generate a
@@ -180,19 +188,16 @@ class PcapDumper(DecodedSibsDumper):
         packet = None
 
         if log_type == WCDMA_SIGNALLING_MESSAGE:  # 0x412f
-            if len(log_payload) < 4:
-                warning(
-                    'Truncated WCDMA_SIGNALLING_MESSAGE header (%d bytes)'
-                    % len(log_payload)
-                )
+            try:
+                frame = parse_wcdma_signalling_message(log_payload)
+            except FrameParseError as exc:
+                warning(str(exc))
                 return
 
             self.current_rat = '3g'
 
-            (channel_type, radio_bearer, length), signalling_message = (
-                unpack('<BBH', log_payload[:4]),
-                log_payload[4:],
-            )
+            if frame is None:
+                return  # Frames containing only a MIB or extension SIB, as already present in RRC frames, ignoring
 
             # GSMTAP definition:
             # - https://github.com/wireshark/wireshark/blob/wireshark-2.5.0/epan/dissectors/packet-gsmtap.h
@@ -200,48 +205,6 @@ class PcapDumper(DecodedSibsDumper):
 
             # RRC channel types:
             # - https://github.com/fgsect/scat/blob/0e1d3a4/parsers/qualcomm/diagwcdmalogparser.py#L259
-
-            if channel_type in (
-                254,
-                255,
-                0x89,
-                0xF0,
-                RRCLOG_EXTENSION_SIB,
-                RRCLOG_SIB_CONTAINER,
-            ):
-                return  # Frames containing only a MIB or extension SIB, as already present in RRC frames, ignoring
-
-            if (
-                channel_type >= 0x80
-            ):  # We are in presence of an explicit ARFCN/PSC
-                if len(signalling_message) < 4:
-                    warning(
-                        'Truncated WCDMA_SIGNALLING_MESSAGE ARFCN/PSC header (%d bytes)'
-                        % len(log_payload)
-                    )
-                    return
-                channel_type -= 0x80
-                signalling_message = signalling_message[4:]
-
-            if channel_type in (
-                RRCLOG_EXTENSION_SIB,
-                RRCLOG_SIB_CONTAINER,
-            ):
-                return
-
-            is_uplink = channel_type in (
-                RRCLOG_SIG_UL_CCCH,
-                RRCLOG_SIG_UL_DCCH,
-            )
-
-            if len(signalling_message) < length:
-                warning(
-                    'Truncated WCDMA_SIGNALLING_MESSAGE payload (declared %d bytes, got %d)'
-                    % (length, len(signalling_message))
-                )
-                return
-
-            packet = signalling_message[:length]
 
             gsmtap_channel_type = {
                 RRCLOG_SIG_UL_CCCH: GSMTAP_RRC_SUB_UL_CCCH_Message,
@@ -253,44 +216,30 @@ class PcapDumper(DecodedSibsDumper):
                 RRCLOG_SIG_DL_PCCH: GSMTAP_RRC_SUB_PCCH_Message,
                 RRCLOG_SIG_DL_MCCH: GSMTAP_RRC_SUB_MCCH_Message,
                 RRCLOG_SIG_DL_MSCH: GSMTAP_RRC_SUB_MSCH_Message,
-            }.get(channel_type)
+            }.get(frame.channel_type)
 
             if gsmtap_channel_type is None:
                 warning(
                     'Unknown log type received for WCDMA_SIGNALLING_MESSAGE: %d'
-                    % channel_type
+                    % frame.channel_type
                 )
                 return
 
             packet = self._build_gsmtap_ip(
-                GSMTAP_TYPE_UMTS_RRC, gsmtap_channel_type, packet, is_uplink
+                GSMTAP_TYPE_UMTS_RRC,
+                gsmtap_channel_type,
+                frame.payload,
+                frame.is_uplink,
             )
 
         elif log_type == LOG_GSM_RR_SIGNALING_MESSAGE_C:  # 0x512f
-            if len(log_payload) < 3:
-                warning(
-                    'Truncated LOG_GSM_RR_SIGNALING_MESSAGE_C header (%d bytes)'
-                    % len(log_payload)
-                )
+            try:
+                frame = parse_gsm_rr_signalling_message(log_payload)
+            except FrameParseError as exc:
+                warning(str(exc))
                 return
 
             self.current_rat = '2g'
-
-            (channel_type, message_type, length), signalling_message = (
-                unpack('<BBB', log_payload[:3]),
-                log_payload[3:],
-            )
-
-            if len(signalling_message) < length:
-                warning(
-                    'Truncated LOG_GSM_RR_SIGNALING_MESSAGE_C payload (declared %d bytes, got %d)'
-                    % (length, len(signalling_message))
-                )
-                return
-
-            packet = signalling_message[:length]
-
-            is_uplink = not bool(channel_type & 0x80)
 
             # GSMTAP definition:
             # - https://github.com/wireshark/wireshark/blob/wireshark-2.5.0/epan/dissectors/packet-gsmtap.h
@@ -306,12 +255,12 @@ class PcapDumper(DecodedSibsDumper):
                 FACCH_F: GSMTAP_CHANNEL_TCH_F | GSMTAP_CHANNEL_ACCH,
                 FACCH_H: GSMTAP_CHANNEL_TCH_F | GSMTAP_CHANNEL_ACCH,
                 L2_RACH_WITH_NO_DELAY: GSMTAP_CHANNEL_RACH,
-            }.get(channel_type & 0x7F)
+            }.get(frame.channel_type)
 
             if gsmtap_channel_type is None:
                 warning(
                     'Unknown log type received for LOG_GSM_RR_SIGNALING_MESSAGE_C: %d'
-                    % channel_type
+                    % frame.raw_channel_type
                 )
                 return
 
@@ -320,50 +269,28 @@ class PcapDumper(DecodedSibsDumper):
             # workaround for this is to set the interface type to A-bis.
 
             # Other channels that include just a L2 pseudo length before their
-            # protocol discriminator will have it removed.
+            # protocol discriminator have had it stripped by the shared parser.
 
             interface_type = GSMTAP_TYPE_ABIS
 
-            if gsmtap_channel_type in (
-                GSMTAP_CHANNEL_BCCH,
-                GSMTAP_CHANNEL_CCCH,
-            ):
-                if len(packet) < 2:
-                    warning(
-                        'Truncated GSM BCCH/CCCH payload (%d bytes)'
-                        % len(packet)
-                    )
-                    return
-                packet = packet[1:]
-
             packet = self._build_gsmtap_ip(
-                interface_type, gsmtap_channel_type, packet, is_uplink
+                interface_type,
+                gsmtap_channel_type,
+                frame.payload,
+                frame.is_uplink,
             )
 
         elif log_type == LOG_GPRS_MAC_SIGNALLING_MESSAGE_C:  # 0x5226
-            if len(log_payload) < 3:
-                warning(
-                    'Truncated LOG_GPRS_MAC_SIGNALLING_MESSAGE_C header (%d bytes)'
-                    % len(log_payload)
-                )
+            try:
+                frame = parse_gprs_mac_signalling_message(log_payload)
+            except FrameParseError as exc:
+                warning(str(exc))
                 return
 
             self.current_rat = '2g'
 
-            (channel_type, message_type, length), signalling_message = (
-                unpack('<BBB', log_payload[:3]),
-                log_payload[3:],
-            )
-
-            if message_type == PACKET_CHANNEL_REQUEST:
-                return  # "Internal use", discard
-
-            if len(signalling_message) < length:
-                warning(
-                    'Truncated LOG_GPRS_MAC_SIGNALLING_MESSAGE_C payload (declared %d bytes, got %d)'
-                    % (length, len(signalling_message))
-                )
-                return
+            if frame is None:
+                return  # Internal/ignored GPRS MAC frame
 
             # This contains the whole RLC/MAC header
 
@@ -373,129 +300,46 @@ class PcapDumper(DecodedSibsDumper):
             packet = bytes(
                 [
                     PAYLOAD_TYPE_CTRL_NO_OPT_OCTET << 6,
-                    *signalling_message[:length],
+                    *frame.payload,
                 ]
             )
-
-            is_uplink = not bool(channel_type & 0x80)
-
-            if channel_type == 255:
-                return
 
             gsmtap_channel_type = {
                 PACCH_RRBP_CHANNEL: GSMTAP_CHANNEL_PACCH,
                 UL_PACCH_CHANNEL: GSMTAP_CHANNEL_PACCH,
                 DL_PACCH_CHANNEL: GSMTAP_CHANNEL_PACCH,
-            }.get(channel_type)
+            }.get(frame.channel_type)
 
             if gsmtap_channel_type is None:
                 warning(
                     'Unknown log type received for LOG_GPRS_MAC_SIGNALLING_MESSAGE_C: %d'
-                    % channel_type
+                    % frame.channel_type
                 )
                 return
 
             packet = self._build_gsmtap_ip(
-                GSMTAP_TYPE_UM, gsmtap_channel_type, packet, is_uplink
+                GSMTAP_TYPE_UM, gsmtap_channel_type, packet, frame.is_uplink
             )
 
         elif log_type == LOG_LTE_RRC_OTA_MSG_LOG_C:  # 0xb0c0
-            if len(log_payload) < 6:
-                warning(
-                    'Truncated LOG_LTE_RRC_OTA_MSG_LOG_C header (%d bytes)'
-                    % len(log_payload)
-                )
+            try:
+                frame = parse_lte_rrc_ota_message(log_payload)
+            except FrameParseError as exc:
+                warning(str(exc))
                 return
 
             self.current_rat = '4g'
 
-            # Interesting structures are defined:
-            # - By MobileInsight here: https://github.com/mobile-insight/mobileinsight-core/blob/v3.2.0/dm_collector_c/log_packet.h#L200
-            # - By Moiji diag-parser here: https://github.com/moiji-mobile/diag-parser/blob/master/diag_input.c#L206
+            if frame is None:
+                return  # Frames containing only a MIB or extension SIB, as already present in RRC frames, ignoring
 
-            # Parse base header
-
-            (
-                (ext_header_ver, rrc_rel, rrc_ver, bearer_id, phy_cellid),
-                ext_header,
-            ) = (
-                unpack('<BBBBH', log_payload[:6]),
-                log_payload[6:],
-            )
-
-            if ext_header_ver >= 25:  # Handle post-NR releases
-                if len(log_payload) < 8:
-                    warning(
-                        'Truncated LOG_LTE_RRC_OTA_MSG_LOG_C v%d header (%d bytes)'
-                        % (ext_header_ver, len(log_payload))
-                    )
-                    return
-
-                (
-                    (
-                        ext_header_ver,
-                        rrc_rel,
-                        rrc_ver,
-                        nc_rrc_rel,
-                        bearer_id,
-                        phy_cellid,
-                    ),
-                    ext_header,
-                ) = unpack('<BBBHBH', log_payload[:8]), log_payload[8:]
-
-            # Parse extended header
-
-            freq_type = 'H' if ext_header_ver < 8 else 'I'
-
-            base_header_spec = '<' + freq_type + 'HBH'
-            base_header_size = calcsize(base_header_spec)
-            if len(ext_header) < base_header_size:
-                warning(
-                    'Truncated LOG_LTE_RRC_OTA_MSG_LOG_C extended header (%d bytes)'
-                    % len(log_payload)
-                )
-                return
-
-            sib_header_spec = '<' + freq_type + 'HB4xH'
-            sib_header_size = calcsize(sib_header_spec)
-
-            base_len = unpack_from('<H', ext_header, base_header_size - 2)[0]
-            avail_base = len(ext_header) - base_header_size
-
-            header_spec = base_header_spec
-            if base_len != avail_base and len(ext_header) >= sib_header_size:
-                sib_len = unpack_from('<H', ext_header, sib_header_size - 2)[0]
-                avail_sib = len(ext_header) - sib_header_size
-                if sib_len == avail_sib or (
-                    (base_len == 0 or base_len > avail_base)
-                    and sib_len <= avail_sib
-                ):
-                    header_spec = sib_header_spec
-
-            header_size = calcsize(header_spec)
-            (freq, sfn, channel_type, length), packet = (
-                unpack_from(header_spec, ext_header),
-                ext_header[header_size:],
-            )
-
-            if len(packet) < length:
-                warning(
-                    'Truncated LOG_LTE_RRC_OTA_MSG_LOG_C payload (declared %d bytes, got %d)'
-                    % (length, len(packet))
-                )
-                return
-
-            packet = packet[:length]
+            ext_header_ver = frame.ext_header_ver
+            channel_type = frame.channel_type
+            packet = frame.payload
 
             # GSMTAP definition:
             # - https://github.com/wireshark/wireshark/blob/wireshark-2.5.0/epan/dissectors/packet-gsmtap.h
             # - http://osmocom.org/projects/baseband/wiki/GSMTAP
-
-            if channel_type in (254, 255):
-                return  # Frames containing only a MIB or extension SIB, as already present in RRC frames, ignoring
-
-            if LTE_UL_DCCH_NB < channel_type <= LTE_UL_DCCH_NB + 9:
-                channel_type -= 9
 
             # See here for LTE channel constants (they heavily depend on baseband
             # versions): https://github.com/fgsect/scat/blob/01d5b81/parsers/qualcomm/diagltelogparser.py#L1207
@@ -738,36 +582,17 @@ class PcapDumper(DecodedSibsDumper):
             ):  # Not needed in 3G, where this is already embedded in RRC
                 return
 
-            if len(log_payload) < 5:
-                warning(
-                    'Truncated LOG_UMTS_NAS_OTA_MESSAGE_LOG_PACKET_C header (%d bytes)'
-                    % len(log_payload)
-                )
+            try:
+                frame = parse_umts_nas_ota_message(log_payload)
+            except FrameParseError as exc:
+                warning(str(exc))
                 return
-
-            # Header source: https://github.com/mobile-insight/mobileinsight-core/blob/v3.2.0/dm_collector_c/log_packet.h#L274
-
-            (is_uplink, length), signalling_message = (
-                unpack('<BI', log_payload[:5]),
-                log_payload[5:],
-            )
-
-            if len(signalling_message) < length:
-                warning(
-                    'Truncated LOG_UMTS_NAS_OTA_MESSAGE_LOG_PACKET_C payload (declared %d bytes, got %d)'
-                    % (length, len(signalling_message))
-                )
-                return
-
-            packet = signalling_message[:length]
-
-            is_uplink = bool(is_uplink)
 
             packet = self._build_gsmtap_ip(
                 GSMTAP_TYPE_ABIS,
                 GSMTAP_CHANNEL_SDCCH,
-                packet,
-                is_uplink,
+                frame.payload,
+                frame.is_uplink,
             )
 
         elif (
