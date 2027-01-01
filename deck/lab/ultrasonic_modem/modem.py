@@ -1684,7 +1684,9 @@ def transmit_packet(
                 detail="yielded on stop signal",
             )
 
-        alsa_fh = acoustic_probe.acquire_alsa_lock_nb(alsa_lock)
+        alsa_fh = acoustic_probe.acquire_alsa_lock_nb(
+            alsa_lock, owner_tag="ultrasonic_modem"
+        )
         if alsa_fh is None:
             return standby_report(
                 stage="stage2_modem_tx",
@@ -1866,7 +1868,9 @@ def receive_packet(
                 detail="yielded on stop signal",
             )
 
-        alsa_fh = acoustic_probe.acquire_alsa_lock_nb(alsa_lock)
+        alsa_fh = acoustic_probe.acquire_alsa_lock_nb(
+            alsa_lock, owner_tag="ultrasonic_modem"
+        )
         if alsa_fh is None:
             return standby_report(
                 stage="stage2_modem_rx",

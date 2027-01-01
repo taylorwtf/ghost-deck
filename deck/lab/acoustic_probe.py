@@ -125,13 +125,13 @@ def is_executable(path):
     return bool(path) and os.path.isfile(path) and os.access(path, os.X_OK)
 
 
-def acquire_alsa_lock_nb(lock_path=ALSA_LOCK):
+def acquire_alsa_lock_nb(lock_path=ALSA_LOCK, owner_tag="acoustic_probe"):
     """Attempt a non-blocking exclusive flock on ALSA_LOCK via ``LabInstanceLock``.
 
     Returns an acquired ``LabInstanceLock`` handle on success, or ``None`` if
     another process (e.g. talk_ptt.py) holds the lock or the path is unsafe.
     """
-    lock = LabInstanceLock(lock_path)
+    lock = LabInstanceLock(lock_path, owner_tag=owner_tag)
     res = lock.try_acquire()
     if not res.acquired:
         return None

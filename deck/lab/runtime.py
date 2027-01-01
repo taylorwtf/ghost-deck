@@ -252,7 +252,7 @@ class LockContentionError(RuntimeError):
 def _read_pid_from_fd(fd: int) -> Optional[int]:
     try:
         os.lseek(fd, 0, os.SEEK_SET)
-        raw = os.read(fd, 64).decode("ascii", "ignore").strip()
+        raw = os.read(fd, 128).decode("ascii", "ignore").strip()
         if not raw:
             return None
         first_token = raw.splitlines()[0].strip()
@@ -263,11 +263,27 @@ def _read_pid_from_fd(fd: int) -> Optional[int]:
         return None
 
 
+def _normalize_owner_tag(owner_tag: Optional[str]) -> Optional[str]:
+    if owner_tag is None:
+        return None
+    cleaned = str(owner_tag).strip()
+    if not cleaned:
+        return None
+    if not _MODULE_RE.match(cleaned):
+        raise ValueError(f"Invalid lock owner_tag: {owner_tag!r}")
+    return cleaned
+
+
 class LabInstanceLock:
     """Reusable non-blocking ``flock`` single-instance guard for lab daemons."""
 
-    def __init__(self, lock_path: Union[str, os.PathLike[str]]) -> None:
+    def __init__(
+        self,
+        lock_path: Union[str, os.PathLike[str]],
+        owner_tag: Optional[str] = None,
+    ) -> None:
         self.lock_path = os.fspath(lock_path)
+        self.owner_tag = _normalize_owner_tag(owner_tag)
         self._fd: Optional[int] = None
 
     @property
@@ -416,10 +432,11 @@ class LabInstanceLock:
             )
 
         pid = os.getpid()
+        payload = f"{self.owner_tag}:{pid}\n" if self.owner_tag else f"{pid}\n"
         try:
             os.ftruncate(fd, 0)
             os.lseek(fd, 0, os.SEEK_SET)
-            os.write(fd, f"{pid}\n".encode("ascii"))
+            os.write(fd, payload.encode("ascii"))
             os.fsync(fd)
         except OSError as exc:
             try:
@@ -483,6 +500,7 @@ class LabInstanceLock:
 
 def acquire_exclusive_lock(
     lockfile_path: Union[str, os.PathLike[str]],
+    owner_tag: Optional[str] = None,
 ) -> Optional[int]:
     """Acquire a non-blocking exclusive ``flock`` via ``LabInstanceLock``.
 
@@ -490,7 +508,7 @@ def acquire_exclusive_lock(
     ``0o600``. Returns the open file descriptor on success, or ``None`` on
     contention or unsafe path.
     """
-    lock = LabInstanceLock(lockfile_path)
+    lock = LabInstanceLock(lockfile_path, owner_tag=owner_tag)
     res = lock.try_acquire()
     if not res.acquired:
         return None

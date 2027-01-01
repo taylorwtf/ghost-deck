@@ -506,7 +506,9 @@ def run_sequential_half_duplex_probe(
             result["detail"] = "yielded on stop signal"
             return result
 
-        lock_fh = acoustic_probe.acquire_alsa_lock_nb(alsa_lock)
+        lock_fh = acoustic_probe.acquire_alsa_lock_nb(
+            alsa_lock, owner_tag="ultrasonic_modem"
+        )
         if lock_fh is None:
             result["status"] = STANDBY_ALSA_BUSY
             result["detail"] = f"lock held: {alsa_lock}"
@@ -697,7 +699,9 @@ def run_concurrent_duplex_probe(
             result["detail"] = "yielded on stop signal"
             return result
 
-        lock_fh = acoustic_probe.acquire_alsa_lock_nb(alsa_lock)
+        lock_fh = acoustic_probe.acquire_alsa_lock_nb(
+            alsa_lock, owner_tag="ultrasonic_modem"
+        )
         if lock_fh is None:
             result["status"] = STANDBY_ALSA_BUSY
             result["detail"] = f"lock held: {alsa_lock}"
@@ -1069,7 +1073,9 @@ def run_hf_sweep(
 
     try:
         # Check ALSA lock up-front so we yield immediately with zero spawned processes
-        alsa_probe_fh = acoustic_probe.acquire_alsa_lock_nb(alsa_lock)
+        alsa_probe_fh = acoustic_probe.acquire_alsa_lock_nb(
+            alsa_lock, owner_tag="ultrasonic_modem"
+        )
         if alsa_probe_fh is None:
             return _emit_standby(
                 STANDBY_ALSA_BUSY,

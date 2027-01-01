@@ -254,6 +254,64 @@ class TestTalkPttAlsaLock(unittest.TestCase):
         self.assertEqual(ctx.exception.errno, errno.ELOOP)
         self.assertFalse(os.path.exists(nonexistent))
 
+    def test_alsa_lock_contention_does_not_signal_unverified_holder_and_times_out_cleanly(self):
+        alsa_lock = os.path.join(self.tmpdir, "alsa_contended.lock")
+        alerts_path = os.path.join(self.tmpdir, "alerts.jsonl")
+        orig_alerts = talk_ptt.ALERTS
+        talk_ptt.ALSA_LOCK = alsa_lock
+        talk_ptt.ALERTS = alerts_path
+
+        holder = open(alsa_lock, "w+", encoding="utf-8")
+        try:
+            fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            holder.write("unknown_tool:999999\n")
+            holder.flush()
+
+            with mock.patch.object(talk_ptt.os, "kill") as mock_kill:
+                acquired = talk_ptt._acquire_alsa_lock(timeout=0.06, poll_interval=0.01)
+
+            self.assertFalse(acquired)
+            self.assertIsNone(talk_ptt.alsa_lock_fh)
+            mock_kill.assert_not_called()
+
+            with open(alerts_path, "r", encoding="utf-8") as fh:
+                line = fh.readline()
+            self.assertIn("alsa lock busy", line)
+            self.assertIn("owner=unknown_tool", line)
+        finally:
+            holder.close()
+            talk_ptt.ALERTS = orig_alerts
+
+    def test_alsa_lock_preempt_sends_sigterm_at_most_once_and_ignores_signal_errors(self):
+        import signal as _signal
+
+        alsa_lock = os.path.join(self.tmpdir, "alsa_preempt_err.lock")
+        alerts_path = os.path.join(self.tmpdir, "alerts_err.jsonl")
+        orig_alerts = talk_ptt.ALERTS
+        talk_ptt.ALSA_LOCK = alsa_lock
+        talk_ptt.ALERTS = alerts_path
+
+        holder = open(alsa_lock, "w+", encoding="utf-8")
+        try:
+            fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            holder.write("acoustic_probe:43210\n")
+            holder.flush()
+
+            for err_cls in (ProcessLookupError, PermissionError):
+                with self.subTest(err_cls=err_cls.__name__):
+                    with (
+                        mock.patch.object(talk_ptt, "_is_preemptible_lab_probe", return_value=True),
+                        mock.patch.object(talk_ptt.os, "kill", side_effect=err_cls()) as mock_kill,
+                    ):
+                        acquired = talk_ptt._acquire_alsa_lock(timeout=0.05, poll_interval=0.01)
+
+                    self.assertFalse(acquired)
+                    self.assertIsNone(talk_ptt.alsa_lock_fh)
+                    mock_kill.assert_called_once_with(43210, _signal.SIGTERM)
+        finally:
+            holder.close()
+            talk_ptt.ALERTS = orig_alerts
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -123,6 +123,7 @@ class TestTalkPttMaxDurAndLock(unittest.TestCase):
         talk_ptt.active = False
         talk_ptt.rec_proc = None
         talk_ptt.rec_start = None
+        talk_ptt.rec_start_mono = None
         talk_ptt.rec_path = None
         talk_ptt._release_alsa_lock()
 
@@ -539,6 +540,193 @@ class TestTalkPttMaxDurAndLock(unittest.TestCase):
 
         recs = self._read_talk_records()
         self.assertEqual([r["why"] for r in recs], ["ts-up", "ts-up"])
+
+    def test_backward_and_forward_wall_clock_steps_preserve_max_dur_gap_and_dur(self):
+        from unittest import mock
+
+        wall = [1700000000.0]
+        mono = [100.0]
+
+        with (
+            mock.patch.object(talk_ptt.time, "time", side_effect=lambda: wall[0]),
+            mock.patch.object(talk_ptt.time, "monotonic", side_effect=lambda: mono[0]),
+        ):
+            # 1. Backward 3600s SNTP step during held touchscreen recording
+            talk_ptt.handle_event(talk_ptt.TS_NODE, (talk_ptt.EV_ABS, talk_ptt.TRACKING_ID, 1))
+            self.assertTrue(talk_ptt.active)
+            self._wait_ready()
+
+            wall[0] -= 3600.0  # backward wall-clock jump
+            mono[0] = 159.9
+            talk_ptt.check_timeouts()
+            self.assertTrue(talk_ptt.active)
+
+            mono[0] = 160.0
+            talk_ptt.check_timeouts()
+            self.assertFalse(talk_ptt.active)
+
+            # 2. Backward 3600s SNTP step during fingerprint GAP window
+            wall[0] = 1700001000.0
+            mono[0] = 200.0
+            talk_ptt.handle_event(talk_ptt.FP_NODE, (1, 102, 1))
+            self.assertTrue(talk_ptt.active)
+            self._wait_ready()
+
+            wall[0] -= 3600.0
+            mono[0] = 201.4
+            talk_ptt.check_timeouts()
+            self.assertTrue(talk_ptt.active)
+
+            mono[0] = 201.5
+            talk_ptt.check_timeouts()
+            self.assertFalse(talk_ptt.active)
+
+            # 3. Forward 3600s wall-clock jump must not prematurely trip MAX_DUR
+            wall[0] = 1700002000.0
+            mono[0] = 300.0
+            talk_ptt.handle_event(talk_ptt.TS_NODE, (talk_ptt.EV_ABS, talk_ptt.TRACKING_ID, 2))
+            self.assertTrue(talk_ptt.active)
+            self._wait_ready()
+
+            wall[0] += 3600.0
+            mono[0] = 301.25
+            talk_ptt.check_timeouts()
+            self.assertTrue(talk_ptt.active)
+
+            talk_ptt.handle_event(talk_ptt.TS_NODE, (talk_ptt.EV_ABS, talk_ptt.TRACKING_ID, -1))
+            self.assertFalse(talk_ptt.active)
+
+        recs = self._read_talk_records()
+        self.assertEqual([r["why"] for r in recs], ["max-dur", "fp-gap", "ts-up"])
+        self.assertEqual(recs[0]["dur"], 60.0)
+        self.assertEqual(recs[0]["ts"], 1700000000.0)
+        self.assertEqual(recs[0]["ts_end"], 1699996400.0)
+        self.assertEqual(recs[1]["dur"], 1.5)
+        self.assertEqual(recs[2]["dur"], 1.25)
+        for rec in recs:
+            self.assertGreaterEqual(rec["dur"], 0.0)
+
+    def test_preempts_real_acoustic_probe_and_starts_recording_within_deadline(self):
+        probe_out = os.path.join(self.tmpdir, "probe_out.json")
+        probe_cap_pid = os.path.join(self.tmpdir, "probe_tinycap.pid")
+        probe_tinycap = _write_executable(
+            os.path.join(self.tmpdir, "probe_stub_tinycap.py"),
+            "#!/usr/bin/env python3\n"
+            "import os, signal, sys, time\n"
+            "out = sys.argv[1]\n"
+            "running = True\n"
+            "def on_stop(s, f):\n"
+            "    global running\n"
+            "    running = False\n"
+            "signal.signal(signal.SIGINT, on_stop)\n"
+            "signal.signal(signal.SIGTERM, on_stop)\n"
+            f"with open({probe_cap_pid!r}, 'w', encoding='utf-8') as fh:\n"
+            "    fh.write(str(os.getpid()))\n"
+            "with open(out + '.ready', 'w', encoding='utf-8') as fh:\n"
+            "    fh.write('ready')\n"
+            "while running:\n"
+            "    time.sleep(0.01)\n"
+            "sys.exit(0)\n",
+        )
+        probe_script = os.path.join(LAB_DIR, "acoustic_probe.py")
+        probe_proc = subprocess.Popen(
+            [
+                sys.executable,
+                probe_script,
+                "--rates",
+                "48000",
+                "--channels",
+                "1",
+                "--window",
+                "2.0",
+                "--tinycap",
+                probe_tinycap,
+                "--lock",
+                talk_ptt.ALSA_LOCK,
+                "--output",
+                probe_out,
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        try:
+            # Wait until acoustic_probe has acquired ALSA_LOCK and spawned tinycap
+            self._wait_for_file(probe_cap_pid, timeout_s=5.0)
+            with open(probe_cap_pid, "r", encoding="utf-8") as fh:
+                cap_pid = int(fh.read().strip())
+            with open(talk_ptt.ALSA_LOCK, "r", encoding="utf-8") as fh:
+                self.assertEqual(fh.read().strip(), f"acoustic_probe:{probe_proc.pid}")
+
+            t0 = time.monotonic()
+            started = talk_ptt.start_rec()
+            elapsed = time.monotonic() - t0
+
+            self.assertTrue(started)
+            self.assertTrue(talk_ptt.active)
+            self.assertLess(elapsed, 0.75)
+            with open(talk_ptt.ALSA_LOCK, "r", encoding="utf-8") as fh:
+                self.assertEqual(fh.read().strip(), f"talk_ptt:{os.getpid()}")
+
+            rc = probe_proc.wait(timeout=5)
+            self.assertEqual(rc, 0, msg=probe_proc.stderr.read().decode("utf-8", "ignore"))
+
+            # Probe must exit with STANDBY_ALSA_BUSY and zero orphaned children
+            with open(probe_out, "r", encoding="utf-8") as fh:
+                probe_report = json.load(fh)
+            self.assertEqual(probe_report["status"], acoustic_probe.STANDBY_ALSA_BUSY)
+            with self.assertRaises(ProcessLookupError):
+                os.kill(cap_pid, 0)
+        finally:
+            if talk_ptt.active or talk_ptt.rec_proc is not None:
+                talk_ptt.stop_rec(time.time(), "test-cleanup")
+            if probe_proc.poll() is None:
+                probe_proc.kill()
+                probe_proc.wait(timeout=2)
+            probe_proc.stdout.close()
+            probe_proc.stderr.close()
+
+    def test_unrelated_alsa_lock_holder_is_not_signaled_and_does_not_stall(self):
+        ready_file = os.path.join(self.tmpdir, "holder.ready")
+        holder_code = (
+            "import fcntl, os, sys, time\n"
+            "fh = open(sys.argv[1], 'w+', encoding='utf-8')\n"
+            "fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+            "fh.write(f'acoustic_probe:{os.getpid()}\\n')\n"
+            "fh.flush()\n"
+            "open(sys.argv[2], 'w', encoding='utf-8').write('ok')\n"
+            "time.sleep(10)\n"
+        )
+        holder_proc = subprocess.Popen(
+            [sys.executable, "-c", holder_code, talk_ptt.ALSA_LOCK, ready_file],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        orig_timeout = talk_ptt.ALSA_LOCK_TIMEOUT
+        try:
+            self._wait_for_file(ready_file, timeout_s=3.0)
+            talk_ptt.ALSA_LOCK_TIMEOUT = 0.15
+
+            t0 = time.monotonic()
+            talk_ptt.handle_event(talk_ptt.TS_NODE, (talk_ptt.EV_ABS, talk_ptt.TRACKING_ID, 1))
+            elapsed = time.monotonic() - t0
+
+            self.assertFalse(talk_ptt.active)
+            self.assertIsNone(talk_ptt.alsa_lock_fh)
+            self.assertEqual(talk_ptt.slots, set())
+            self.assertLess(elapsed, 0.5)
+            # Unrelated process (python -c) must NOT have been signaled
+            self.assertIsNone(holder_proc.poll())
+
+            with open(talk_ptt.ALERTS, "r", encoding="utf-8") as fh:
+                alerts = [json.loads(line) for line in fh if line.strip()]
+            self.assertEqual(len(alerts), 1)
+            self.assertIn("alsa lock busy", alerts[0]["detail"])
+            self.assertIn("preempt_sent=False", alerts[0]["detail"])
+        finally:
+            talk_ptt.ALSA_LOCK_TIMEOUT = orig_timeout
+            if holder_proc.poll() is None:
+                holder_proc.kill()
+                holder_proc.wait(timeout=2)
 
 
 class TestAcousticProbeStandbyAndCleanup(unittest.TestCase):

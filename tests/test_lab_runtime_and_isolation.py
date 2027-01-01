@@ -108,6 +108,41 @@ class TestRuntimeHelper(unittest.TestCase):
         self.assertEqual(res_sym.status, "STANDBY")
         self.assertIn("SYMLINK", res_sym.reason)
 
+    def test_flock_manager_optional_owner_tag_and_backward_compatible_pid_read(self) -> None:
+        lock_path = os.path.join(self.tmpdir, "tagged.lock")
+        tagged = runtime.LabInstanceLock(lock_path, owner_tag="acoustic_probe")
+        res = tagged.try_acquire()
+        self.assertTrue(res.acquired)
+        self.assertEqual(res.owner_pid, os.getpid())
+        try:
+            with open(lock_path, "r", encoding="utf-8") as fh:
+                self.assertEqual(fh.read().strip(), f"acoustic_probe:{os.getpid()}")
+
+            # Contending lock still parses PID from <owner_tag>:<pid>
+            contender = runtime.LabInstanceLock(lock_path, owner_tag="ultrasonic_modem")
+            res_busy = contender.try_acquire()
+            self.assertFalse(res_busy.acquired)
+            self.assertEqual(res_busy.reason, runtime.STANDBY_LOCK_CONTENDED)
+            self.assertEqual(res_busy.owner_pid, os.getpid())
+        finally:
+            tagged.release()
+
+        # Backward compatibility: _read_pid_from_fd handles plain <pid> and <tag>:<pid>
+        plain_path = os.path.join(self.tmpdir, "plain_pid.lock")
+        with open(plain_path, "w", encoding="utf-8") as fh:
+            fh.write("424242\n")
+        fd = os.open(plain_path, os.O_RDONLY)
+        try:
+            self.assertEqual(runtime._read_pid_from_fd(fd), 424242)
+        finally:
+            os.close(fd)
+
+        # Invalid owner_tag values are rejected
+        for bad_tag in ("bad:tag", "has space", "line\nbreak"):
+            with self.subTest(bad_tag=bad_tag):
+                with self.assertRaises(ValueError):
+                    runtime.LabInstanceLock(lock_path, owner_tag=bad_tag)
+
     def test_lock_helpers_reject_fifo_directory_and_toctou_without_blocking_or_fd_leak(
         self,
     ) -> None:
