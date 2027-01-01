@@ -660,16 +660,24 @@ def _release_rotate_lock(lock_dir, expected_pid=None, expected_token=None):
 
 
 def _copy_file_nofollow_0600(src_path, dst_path):
-    """Copy src_path to a new 0600 dst_path with O_NOFOLLOW; clean up dst_path on error."""
+    """Copy src_path to a new 0600 dst_path with O_NOFOLLOW and fstat checks; clean up dst_path on error."""
     nofollow = getattr(os, "O_NOFOLLOW", 0)
-    src_fd = os.open(src_path, os.O_RDONLY | nofollow)
+    nonblock = getattr(os, "O_NONBLOCK", 0)
+    cloexec = getattr(os, "O_CLOEXEC", 0)
+    src_fd = os.open(src_path, os.O_RDONLY | nofollow | nonblock | cloexec)
     dst_fd = -1
     try:
+        src_st = os.fstat(src_fd)
+        if not stat.S_ISREG(src_st.st_mode):
+            raise OSError("refusing to copy non-regular source file: %s" % src_path)
         dst_fd = os.open(
             dst_path,
-            os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow | cloexec,
             0o600,
         )
+        dst_st = os.fstat(dst_fd)
+        if not stat.S_ISREG(dst_st.st_mode):
+            raise OSError("refusing to copy to non-regular staging file: %s" % dst_path)
         while True:
             chunk = os.read(src_fd, 65536)
             if not chunk:
@@ -779,7 +787,10 @@ def rotate_log(
                     pass
                 return False
 
-        os.truncate(path, 0)
+        try:
+            os.truncate(path, 0)
+        except OSError:
+            return False
         return True
     finally:
         _release_rotate_lock(lock_dir, expected_pid=os.getpid(), expected_token=lock_token)

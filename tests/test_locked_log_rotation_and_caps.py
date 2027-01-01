@@ -2,9 +2,11 @@
 """Tests for locked cross-process log rotation, stale-lock recovery,
 per-writer storage caps, and talk_ptt WAV quota pruning."""
 
+import errno
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -559,6 +561,207 @@ class TestLockedLogRotationRace(unittest.TestCase):
                 )
             )
             self.assertFalse(os.path.exists(lock_dir))
+
+    def test_concurrent_rotation_all_four_rotators_with_deck_watchdog(self):
+        """Concurrent rotation across 99-deck.sh, stage2-service.sh, deck_watchdog.sh,
+        and deck_supervisor.py must serialize via .rotate.lock with a single backup shift."""
+        trials = 20
+        script_99 = os.path.join(BOOT_DIR, "99-deck.sh")
+        script_s2 = os.path.join(BOOT_DIR, "stage2-service.sh")
+        script_wd = os.path.join(DECK_DIR, "deck_watchdog.sh")
+        py_cmd = (
+            "import sys; sys.path.insert(0, %r); "
+            "import deck_supervisor; "
+            "deck_supervisor.rotate_log(sys.argv[1], max_bytes=1024, max_backups=3)"
+            % DECK_DIR
+        )
+
+        for trial in range(trials):
+            tdir = os.path.join(self.tmpdir, f"fourway_{trial}")
+            os.makedirs(tdir, mode=0o700)
+            log_path = os.path.join(tdir, "deck.log")
+            b1_path = log_path + ".1"
+            b2_path = log_path + ".2"
+            b3_path = log_path + ".3"
+            lock_dir = log_path + ".rotate.lock"
+
+            cur_payload = f"CURRENT_4WAY_{trial}_" + ("A" * 4096) + "\n"
+            prev_payload = f"PREVIOUS_4WAY_{trial}_" + ("B" * 2048) + "\n"
+
+            with open(log_path, "w", encoding="utf-8") as fh:
+                fh.write(cur_payload)
+            with open(b1_path, "w", encoding="utf-8") as fh:
+                fh.write(prev_payload)
+            orig_ino = os.stat(log_path).st_ino
+
+            sh_99 = (
+                f'DECK_BOOT_LIB_ONLY=1; . "{script_99}"; '
+                f'rotate_log "{log_path}" 1024 3 30 5'
+            )
+            sh_s2 = (
+                f'DECK_STAGE2_LIB_ONLY=1; . "{script_s2}"; '
+                f'rotate_log "{log_path}" 1024 3 30 5'
+            )
+            sh_wd = (
+                f'DECK_WATCHDOG_LIB_ONLY=1; . "{script_wd}"; '
+                f'rotate_log "{log_path}" 1024 3 30 5'
+            )
+
+            procs = [
+                subprocess.Popen(
+                    [sys.executable, "-c", py_cmd, log_path],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                ),
+                subprocess.Popen(["sh", "-c", sh_99], stdout=subprocess.PIPE, stderr=subprocess.PIPE),
+                subprocess.Popen(["sh", "-c", sh_s2], stdout=subprocess.PIPE, stderr=subprocess.PIPE),
+                subprocess.Popen(["sh", "-c", sh_wd], stdout=subprocess.PIPE, stderr=subprocess.PIPE),
+            ]
+            for proc in procs:
+                _out, err = proc.communicate(timeout=15)
+                self.assertEqual(
+                    proc.returncode,
+                    0,
+                    f"4-way trial {trial} worker failed rc={proc.returncode}: {err.decode('utf-8', 'replace')}",
+                )
+
+            self.assertEqual(os.stat(log_path).st_ino, orig_ino)
+            self.assertEqual(os.path.getsize(log_path), 0)
+            self.assertTrue(os.path.isfile(b1_path))
+            self.assertTrue(os.path.isfile(b2_path))
+            self.assertFalse(os.path.exists(b3_path), "Double backup shift detected")
+            with open(b1_path, "r", encoding="utf-8") as fh:
+                self.assertIn(f"CURRENT_4WAY_{trial}_", fh.read())
+            with open(b2_path, "r", encoding="utf-8") as fh:
+                self.assertIn(f"PREVIOUS_4WAY_{trial}_", fh.read())
+            self.assertFalse(os.path.exists(lock_dir))
+            stray_tmps = [f for f in os.listdir(tdir) if ".1.tmp." in f]
+            self.assertEqual(stray_tmps, [], f"Stray staging files left behind: {stray_tmps}")
+
+    def test_supervisor_copy_enospc_preserves_log_backups_and_cleans_staging(self):
+        """Mid-copy ENOSPC in deck_supervisor.rotate_log must remove partial staging file,
+        preserve live deck.log and prior .1/.2 backups, and release .rotate.lock."""
+        tdir = os.path.join(self.tmpdir, "sup_enospc")
+        os.makedirs(tdir, mode=0o700)
+        log_path = os.path.join(tdir, "deck.log")
+        payload = "PRESERVE_ON_ENOSPC_" + ("E" * 256) + "\n"
+        with open(log_path, "w", encoding="utf-8") as fh:
+            fh.write(payload)
+        with open(log_path + ".1", "w", encoding="utf-8") as fh:
+            fh.write("PRIOR_BACKUP_1\n")
+        with open(log_path + ".2", "w", encoding="utf-8") as fh:
+            fh.write("PRIOR_BACKUP_2\n")
+
+        real_write = os.write
+        triggered = {"enospc": False}
+
+        def failing_write(fd, data):
+            raw = bytes(data)
+            if b"PRESERVE_ON_ENOSPC_" in raw:
+                real_write(fd, raw[:16])
+                triggered["enospc"] = True
+                raise OSError(errno.ENOSPC, "No space left on device")
+            return real_write(fd, data)
+
+        with mock.patch.object(os, "write", side_effect=failing_write):
+            rotated = deck_supervisor.rotate_log(log_path, max_bytes=64, max_backups=3)
+
+        self.assertTrue(triggered["enospc"])
+        self.assertFalse(rotated)
+        with open(log_path, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), payload)
+        with open(log_path + ".1", "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), "PRIOR_BACKUP_1\n")
+        with open(log_path + ".2", "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), "PRIOR_BACKUP_2\n")
+        self.assertFalse(os.path.exists(log_path + ".3"))
+        self.assertFalse(os.path.exists(log_path + ".rotate.lock"))
+        stray_tmps = [f for f in os.listdir(tdir) if ".1.tmp." in f]
+        self.assertEqual(stray_tmps, [])
+
+    def test_supervisor_nofollow_fstat_and_0600_mode(self):
+        """deck_supervisor.rotate_log and _copy_file_nofollow_0600 must refuse symlinked
+        source/staging paths, reject non-regular files via os.fstat, and create .1 with 0o600."""
+        tdir = os.path.join(self.tmpdir, "sup_nofollow")
+        os.makedirs(tdir, mode=0o700)
+
+        # (a) Symlinked deck.log is refused without truncating target
+        real_target = os.path.join(tdir, "real_target.log")
+        target_payload = "REAL_TARGET_" + ("T" * 128) + "\n"
+        with open(real_target, "w", encoding="utf-8") as fh:
+            fh.write(target_payload)
+        sym_log = os.path.join(tdir, "sym_deck.log")
+        os.symlink(real_target, sym_log)
+        self.assertFalse(deck_supervisor.rotate_log(sym_log, max_bytes=32, max_backups=3))
+        with open(real_target, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), target_payload)
+
+        # (b) Symlinked staging path is refused without following or clobbering canary
+        staged_log = os.path.join(tdir, "staged_deck.log")
+        staged_payload = "STAGED_LIVE_" + ("S" * 128) + "\n"
+        with open(staged_log, "w", encoding="utf-8") as fh:
+            fh.write(staged_payload)
+        with open(staged_log + ".1", "w", encoding="utf-8") as fh:
+            fh.write("EXISTING_B1\n")
+        canary = os.path.join(tdir, "canary.txt")
+        with open(canary, "w", encoding="utf-8") as fh:
+            fh.write("CANARY_INTACT\n")
+        fixed_ns = 123456
+        sym_tmp = f"{staged_log}.1.tmp.{os.getpid()}.{fixed_ns}"
+        os.symlink(canary, sym_tmp)
+
+        with mock.patch.object(deck_supervisor.time, "monotonic_ns", return_value=fixed_ns):
+            rotated = deck_supervisor.rotate_log(staged_log, max_bytes=32, max_backups=3)
+        self.assertFalse(rotated)
+        with open(staged_log, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), staged_payload)
+        with open(staged_log + ".1", "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), "EXISTING_B1\n")
+        with open(canary, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), "CANARY_INTACT\n")
+        self.assertTrue(os.path.islink(sym_tmp))
+        self.assertFalse(os.path.exists(staged_log + ".rotate.lock"))
+
+        # (c) Non-regular source (FIFO) is rejected via os.fstat without blocking
+        fifo_path = os.path.join(tdir, "source.fifo")
+        os.mkfifo(fifo_path)
+        fifo_dst = os.path.join(tdir, "fifo.tmp")
+        with self.assertRaises(OSError):
+            deck_supervisor._copy_file_nofollow_0600(fifo_path, fifo_dst)
+        self.assertFalse(os.path.lexists(fifo_dst))
+
+        # (d) Permissive umask (0o000) still creates deck.log.1 with O_NOFOLLOW and mode 0o600
+        perm_log = os.path.join(tdir, "perm_deck.log")
+        perm_payload = "PERM_CHECK_" + ("P" * 128) + "\n"
+        with open(perm_log, "w", encoding="utf-8") as fh:
+            fh.write(perm_payload)
+        opened = []
+        real_open = os.open
+
+        def spy_open(path, flags, mode=0o777, *args, **kwargs):
+            opened.append((path, flags, mode))
+            return real_open(path, flags, mode, *args, **kwargs)
+
+        old_umask = os.umask(0o000)
+        try:
+            with mock.patch.object(os, "open", side_effect=spy_open):
+                rotated = deck_supervisor.rotate_log(perm_log, max_bytes=32, max_backups=3)
+        finally:
+            os.umask(old_umask)
+
+        self.assertTrue(rotated)
+        b1 = perm_log + ".1"
+        self.assertEqual(stat.S_IMODE(os.lstat(b1).st_mode), 0o600)
+        src_opens = [c for c in opened if c[0] == perm_log]
+        dst_opens = [c for c in opened if ".1.tmp." in c[0]]
+        self.assertEqual(len(src_opens), 1)
+        self.assertEqual(len(dst_opens), 1)
+        if hasattr(os, "O_NOFOLLOW"):
+            self.assertTrue(src_opens[0][1] & os.O_NOFOLLOW)
+            self.assertTrue(dst_opens[0][1] & os.O_NOFOLLOW)
+        self.assertEqual(dst_opens[0][2], 0o600)
+        self.assertTrue(dst_opens[0][1] & os.O_CREAT)
+        self.assertTrue(dst_opens[0][1] & os.O_EXCL)
 
 
 class TestPerWriterStorageCaps(unittest.TestCase):
