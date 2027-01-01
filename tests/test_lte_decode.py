@@ -2096,5 +2096,221 @@ class TestEnsurePycrate(unittest.TestCase):
             self.assertTrue(ld_test.ensure_pycrate())
 
 
+class TestRingCoordinationStateSafetyAndPruning(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix="lte_ring_coord_test_")
+        self.ring_dir = os.path.join(self.tmpdir, "ring")
+        self.usb_ring_dir = os.path.join(self.tmpdir, "usb_ring")
+        os.makedirs(self.ring_dir, exist_ok=True)
+        os.makedirs(self.usb_ring_dir, exist_ok=True)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def _module_paths(self, mod, base_dir, rings=None):
+        paths = {
+            "RING": self.ring_dir,
+            "RING_LOCK": None,
+            "RFDB": os.path.join(base_dir, "rf.db"),
+            "LTE_STATE": os.path.join(base_dir, "lte_state.json"),
+            "STATE_F": os.path.join(base_dir, "decode_state.json"),
+            "CELLS_F": os.path.join(base_dir, "decoded_cells.json"),
+            "MIB_F": os.path.join(base_dir, "mib_obs.json"),
+            "PAGE_F": os.path.join(base_dir, "paging_obs.json"),
+            "PHY_F": os.path.join(base_dir, "phy_rssi.json"),
+        }
+        if hasattr(mod, "RINGS"):
+            paths["RINGS"] = rings if rings is not None else [self.ring_dir]
+        if hasattr(mod, "RF_STATE"):
+            paths["RF_STATE"] = os.path.join(base_dir, "rf_state.json")
+        return paths
+
+    def test_unexpected_exception_preserves_diag_sib_live_in_lte_state_for_both_decoders(self):
+        dlf_path = os.path.join(self.ring_dir, "0001.dlf")
+        payload = _pack_rrc_ota_ext(101, 5110, 1, lte_decode.CH_BCCH_DLSCH, b"SIB1:0")
+        with open(dlf_path, "wb") as fh:
+            fh.write(_pack_dlf_record(lte_decode.LOG_RRC_OTA, payload))
+
+        for mod in (lte_decode, ld_test):
+            with self.subTest(module=mod.__name__):
+                sub_dir = os.path.join(self.tmpdir, mod.__name__ + "_err")
+                os.makedirs(sub_dir, exist_ok=True)
+                paths = self._module_paths(mod, sub_dir)
+                seeded_live = {
+                    "state": "DIAG_SIB_LIVE",
+                    "sim": "ABSENT",
+                    "cells": [{"pci": 321, "earfcn": 5110, "t": 1700000000.0}],
+                    "diag_decode_ts": 1700000000.0,
+                    "rrc_logs_total": 12,
+                    "mib_obs": 3,
+                    "paging_win": 1,
+                }
+                with open(paths["LTE_STATE"], "w", encoding="utf-8") as fh:
+                    json.dump(seeded_live, fh)
+
+                orig_sha_cache = dict(mod._sha_cache)
+                mod._sha_cache.clear()
+                try:
+                    with mock.patch.multiple(mod, **paths), \
+                         mock.patch.object(mod, "_rspec", False), \
+                         mock.patch.object(mod, "dl_sch_facts", side_effect=RuntimeError("boom")):
+                        mod.decode_once()
+                finally:
+                    mod._sha_cache.clear()
+                    mod._sha_cache.update(orig_sha_cache)
+
+                with open(paths["LTE_STATE"], "r", encoding="utf-8") as fh:
+                    after = json.load(fh)
+                self.assertEqual(after["state"], "DIAG_SIB_LIVE")
+                self.assertEqual(after["cells"], seeded_live["cells"])
+                self.assertEqual(after["rrc_logs_total"], 12)
+                self.assertEqual(after["mib_obs"], 3)
+                self.assertEqual(after["paging_win"], 1)
+
+    def test_mid_pass_file_not_found_preserves_live_state_and_decodes_remaining_files(self):
+        for mod in (lte_decode, ld_test):
+            with self.subTest(module=mod.__name__):
+                sub_dir = os.path.join(self.tmpdir, mod.__name__ + "_fnf")
+                ring_dir = os.path.join(sub_dir, "ring")
+                os.makedirs(ring_dir, exist_ok=True)
+                p1 = os.path.join(ring_dir, "0001.dlf")
+                p2 = os.path.join(ring_dir, "0002.dlf")
+                rec1 = _pack_dlf_record(lte_decode.LOG_PHY_SERING, _pack_phy_sering(-84))
+                rec2 = _pack_dlf_record(lte_decode.LOG_PHY_SERING, _pack_phy_sering(-91))
+                with open(p1, "wb") as fh:
+                    fh.write(rec1)
+                with open(p2, "wb") as fh:
+                    fh.write(rec2)
+
+                paths = self._module_paths(mod, sub_dir, rings=[ring_dir])
+                paths["RING"] = ring_dir
+                seeded_live = {
+                    "state": "DIAG_SIB_LIVE",
+                    "sim": "ABSENT",
+                    "cells": [{"pci": 222, "earfcn": 2100, "t": 1700000000.0}],
+                    "diag_decode_ts": 1700000000.0,
+                    "rrc_logs_total": 7,
+                }
+                with open(paths["LTE_STATE"], "w", encoding="utf-8") as fh:
+                    json.dump(seeded_live, fh)
+                key1 = f"{ring_dir}:0001.dlf" if hasattr(mod, "RINGS") else "0001.dlf"
+                key2 = f"{ring_dir}:0002.dlf" if hasattr(mod, "RINGS") else "0002.dlf"
+                with open(paths["STATE_F"], "w", encoding="utf-8") as fh:
+                    json.dump({"offsets": {key1: 0}, "sha": {key1: 12}}, fh)
+
+                real_stat = os.stat
+                unlinked = {"done": False}
+
+                def vanishing_stat(path, *args, **kwargs):
+                    if not unlinked["done"] and os.path.abspath(os.fspath(path)) == os.path.abspath(p1):
+                        unlinked["done"] = True
+                        os.unlink(p1)
+                    return real_stat(path, *args, **kwargs)
+
+                orig_sha_cache = dict(mod._sha_cache)
+                mod._sha_cache.clear()
+                try:
+                    with mock.patch.multiple(mod, **paths), \
+                         mock.patch.object(mod, "_rspec", False), \
+                         mock.patch.object(mod.os, "stat", side_effect=vanishing_stat):
+                        mod.decode_once()
+                finally:
+                    mod._sha_cache.clear()
+                    mod._sha_cache.update(orig_sha_cache)
+
+                with open(paths["LTE_STATE"], "r", encoding="utf-8") as fh:
+                    after = json.load(fh)
+                self.assertEqual(after["state"], "DIAG_SIB_LIVE")
+                self.assertEqual(after["cells"], seeded_live["cells"])
+
+                with open(paths["STATE_F"], "r", encoding="utf-8") as fh:
+                    st = json.load(fh)
+                self.assertNotIn(key1, st.get("offsets", {}))
+                self.assertNotIn(key1, st.get("sha", {}))
+                self.assertEqual(st["offsets"].get(key2), len(rec2))
+                self.assertEqual(st["sha"].get(key2), len(rec2))
+
+    def test_stale_keys_pruned_from_decode_state_and_modem_log_state(self):
+        rec = _pack_dlf_record(lte_decode.LOG_PHY_SERING, _pack_phy_sering(-86))
+        for mod in (lte_decode, ld_test):
+            with self.subTest(module=mod.__name__):
+                sub_dir = os.path.join(self.tmpdir, mod.__name__ + "_prune")
+                ring_dir = os.path.join(sub_dir, "ring")
+                missing_ring = os.path.join(sub_dir, "missing_usb_ring")
+                os.makedirs(ring_dir, exist_ok=True)
+                p1 = os.path.join(ring_dir, "0001.dlf")
+                p2 = os.path.join(ring_dir, "0002.dlf")
+                with open(p1, "wb") as fh:
+                    fh.write(rec)
+                with open(p2, "wb") as fh:
+                    fh.write(rec)
+
+                rings = [missing_ring, ring_dir]
+                paths = self._module_paths(mod, sub_dir, rings=rings)
+                paths["RING"] = ring_dir
+                key1 = f"{ring_dir}:0001.dlf" if hasattr(mod, "RINGS") else "0001.dlf"
+                key2 = f"{ring_dir}:0002.dlf" if hasattr(mod, "RINGS") else "0002.dlf"
+                unlisted_key = f"{missing_ring}:keep.dlf"
+
+                orig_sha_cache = dict(mod._sha_cache)
+                mod._sha_cache.clear()
+                try:
+                    with mock.patch.multiple(mod, **paths), \
+                         mock.patch.object(mod, "_rspec", False):
+                        mod.decode_once()
+                        with open(paths["STATE_F"], "r", encoding="utf-8") as fh:
+                            st1 = json.load(fh)
+                        self.assertIn(key1, st1["offsets"])
+                        self.assertIn(key2, st1["offsets"])
+                        self.assertIn(key1, st1["sha"])
+                        self.assertIn(key2, st1["sha"])
+
+                        # Inject a key for the unlistable ring directory to verify it is NOT pruned
+                        if hasattr(mod, "RINGS"):
+                            st1["offsets"][unlisted_key] = 42
+                            st1["sha"][unlisted_key] = 42
+                            with open(paths["STATE_F"], "w", encoding="utf-8") as fh:
+                                json.dump(st1, fh)
+
+                        os.unlink(p1)
+                        mod.decode_once()
+                finally:
+                    mod._sha_cache.clear()
+                    mod._sha_cache.update(orig_sha_cache)
+
+                with open(paths["STATE_F"], "r", encoding="utf-8") as fh:
+                    st2 = json.load(fh)
+                self.assertNotIn(key1, st2["offsets"])
+                self.assertNotIn(key1, st2["sha"])
+                self.assertEqual(st2["offsets"].get(key2), len(rec))
+                self.assertEqual(st2["sha"].get(key2), len(rec))
+                if hasattr(mod, "RINGS"):
+                    self.assertEqual(st2["offsets"].get(unlisted_key), 42)
+                    self.assertEqual(st2["sha"].get(unlisted_key), 42)
+
+        # Also verify modem_log.scan_ring_dirs prunes deleted files from state["off"]
+        # while preserving entries for unlistable ring directories.
+        m_ring = os.path.join(self.tmpdir, "modem_ring")
+        m_missing = os.path.join(self.tmpdir, "modem_missing_ring")
+        os.makedirs(m_ring, exist_ok=True)
+        mp1 = os.path.join(m_ring, "0001.dlf")
+        mp2 = os.path.join(m_ring, "0002.dlf")
+        with open(mp1, "wb") as fh:
+            fh.write(rec)
+        with open(mp2, "wb") as fh:
+            fh.write(rec)
+        m_state = {"off": {os.path.join(m_missing, "keep.dlf"): 99}}
+        with mock.patch.object(modem_log, "RING_DIRS", (m_missing, m_ring)), \
+             mock.patch.object(modem_log, "RING_LOCK", None):
+            modem_log.scan_ring_dirs(m_state)
+            self.assertIn(mp1, m_state["off"])
+            self.assertIn(mp2, m_state["off"])
+            os.unlink(mp1)
+            modem_log.scan_ring_dirs(m_state)
+        self.assertNotIn(mp1, m_state["off"])
+        self.assertEqual(m_state["off"].get(mp2), len(rec))
+        self.assertEqual(m_state["off"].get(os.path.join(m_missing, "keep.dlf")), 99)
+
+
 if __name__ == "__main__":
     unittest.main()

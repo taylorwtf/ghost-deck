@@ -10,7 +10,7 @@ import collections, contextlib, fcntl, json, os, queue, re, select, signal, sock
 _DECK_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _DECK_DIR not in sys.path:
     sys.path.insert(0, _DECK_DIR)
-from state_io import atomic_update_json
+from state_io import atomic_update_json, file_flock, ring_lock_path
 import trusted_io
 
 DIAG = "/dev/diag"
@@ -21,6 +21,8 @@ STATE = "/data/adb/edge-core/lte_state.json"
 SIDE = "/data/adb/edge-core/rf_state.json"   # root-only telephony sidecar (absent => ABSENT)
 QCS = "/root/deck/lte/qcsuper"
 CAP_BYTES = 250 * 1024 * 1024    # no microSD => 250 MB hard cap (rf_capabilities)
+RING_LOCK = None                 # optional override; defaults to ring_lock_path(RING)
+RING_LOCK_TIMEOUT = 10.0         # bounded wait before uncoordinated fallback trim
 ROTATE_S = 600
 SOCK_DIR = "/run/lte_watch"
 SOCK_PATH = os.path.join(SOCK_DIR, "diag.sock")
@@ -617,14 +619,35 @@ def ring_bytes():
             pass
     return tot
 
-def trim_ring(st, state_lock=None):
+def _ring_lock_path():
+    return ring_lock_path(RING, RING_LOCK)
+
+def _trim_ring_unlocked(st, state_lock=None):
     while ring_bytes() > CAP_BYTES:
         files = sorted(os.listdir(RING))
         if not files:
             break
-        os.unlink(os.path.join(RING, files[0]))
+        try:
+            os.unlink(os.path.join(RING, files[0]))
+        except FileNotFoundError:
+            continue
         with _lock_ctx(state_lock):
             st["ring_trimmed"] = st.get("ring_trimmed", 0) + 1
+
+def trim_ring(st, state_lock=None, lock_timeout=None):
+    if ring_bytes() <= CAP_BYTES:
+        return
+    timeout = RING_LOCK_TIMEOUT if lock_timeout is None else lock_timeout
+    lock_path = _ring_lock_path()
+    try:
+        with file_flock(lock_path, shared=False, timeout=timeout):
+            _trim_ring_unlocked(st, state_lock=state_lock)
+    except TimeoutError:
+        log(
+            "warning: ring lock %s timed out after %.2fs; "
+            "falling back to uncoordinated trim" % (lock_path, float(timeout))
+        )
+        _trim_ring_unlocked(st, state_lock=state_lock)
 
 def _terminate_proc(proc):
     if proc.poll() is None:

@@ -10,6 +10,64 @@ import threading
 import time
 
 
+def ring_lock_path(ring_dir, lock_path=None):
+    """Return the flock lockfile path for a ring directory.
+
+    Places the default lockfile adjacent to ring_dir (outside the directory)
+    so ring directory listing/trimming never encounters or unlinks it.
+    """
+    if lock_path is not None:
+        return os.path.abspath(os.fspath(lock_path))
+    return os.path.normpath(os.path.abspath(os.fspath(ring_dir))) + ".lock"
+
+
+@contextlib.contextmanager
+def file_flock(lock_path, shared=False, timeout=None, poll_interval=0.005):
+    """Acquire an fcntl.flock lock in shared (LOCK_SH) or exclusive (LOCK_EX) mode.
+
+    When timeout is None, blocks until the lock is acquired. When timeout is a
+    non-negative number of seconds, retries non-blocking acquisition until the
+    deadline and raises TimeoutError if the lock cannot be acquired in time.
+    """
+    if timeout is not None and float(timeout) < 0:
+        raise ValueError("timeout must be non-negative")
+    poll = float(poll_interval)
+    if poll <= 0:
+        raise ValueError("poll_interval must be positive")
+    abs_lock = os.path.abspath(os.fspath(lock_path))
+    lk_parent = os.path.dirname(abs_lock)
+    if lk_parent:
+        os.makedirs(lk_parent, exist_ok=True)
+    mode = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
+    with open(abs_lock, "a+", encoding="utf-8") as lock_fh:
+        fd = lock_fh.fileno()
+        if timeout is None:
+            fcntl.flock(fd, mode)
+        else:
+            deadline = time.monotonic() + float(timeout)
+            while True:
+                try:
+                    fcntl.flock(fd, mode | fcntl.LOCK_NB)
+                    break
+                except OSError as exc:
+                    if not (
+                        isinstance(exc, BlockingIOError)
+                        or exc.errno in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK)
+                    ):
+                        raise
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError(
+                            "Timed out acquiring %s lock %s"
+                            % ("shared" if shared else "exclusive", abs_lock)
+                        ) from exc
+                    time.sleep(min(poll, remaining))
+        try:
+            yield lock_fh
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+
+
 def atomic_write_json(path, data, **dump_kwargs):
     """Atomically write JSON data to path using a PID-qualified temp file, fsync, and os.replace."""
     abs_path = os.path.abspath(path)
