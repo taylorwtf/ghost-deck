@@ -26,9 +26,11 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import errno
 import json
 import os
 import re
+import stat
 import sys
 import tempfile
 from pathlib import Path
@@ -49,11 +51,11 @@ try:
         REASON_CONFIG_GZ_MISSING,
         REASON_OPT_IN_DISABLED,
         REASON_PROC_MODULES_MISSING,
-        REASON_UNSAFE_SYMLINK,
         STATE_FAIL,
         STATE_PASS,
         STATE_STANDBY,
         UNVERIFIED_HARDWARE_ASSUMPTIONS,
+        has_symlink_component,
         is_opt_in_enabled,
     )
     from deck.lab.kernel_tier1.kconfig import (
@@ -85,11 +87,11 @@ except ImportError:  # pragma: no cover - direct execution fallback
         REASON_CONFIG_GZ_MISSING,
         REASON_OPT_IN_DISABLED,
         REASON_PROC_MODULES_MISSING,
-        REASON_UNSAFE_SYMLINK,
         STATE_FAIL,
         STATE_PASS,
         STATE_STANDBY,
         UNVERIFIED_HARDWARE_ASSUMPTIONS,
+        has_symlink_component,
         is_opt_in_enabled,
     )
     from deck.lab.kernel_tier1.kconfig import (
@@ -129,6 +131,17 @@ def load_build_manifest_vermagic(
 ) -> Tuple[Optional[str], Dict[str, Any], Optional[str]]:
     """Load and validate ``kernel_release`` from a ``build_manifest.json`` file."""
     p_str = os.fspath(manifest_path)
+    if has_symlink_component(manifest_path):
+        err_msg = f"UNSAFE_SYMLINK:{p_str}"
+        return (
+            None,
+            {
+                "path": p_str,
+                "kernel_release": None,
+                "error": err_msg,
+            },
+            err_msg,
+        )
     raw, err = _read_text_no_symlink(manifest_path)
     if err is not None or raw is None:
         return (
@@ -253,7 +266,7 @@ def inspect_proc_modules(modules_path: Path) -> Dict[str, Any]:
 def inspect_pstore(pstore_dir: Path) -> Dict[str, Any]:
     """Inspect ``/sys/fs/pstore`` for ramoops crash artifacts."""
     p_str = os.fspath(pstore_dir)
-    if os.path.islink(p_str):
+    if has_symlink_component(pstore_dir):
         return {
             "present": False,
             "path": p_str,
@@ -262,7 +275,9 @@ def inspect_pstore(pstore_dir: Path) -> Dict[str, Any]:
             "artifacts": [],
             "error": f"UNSAFE_SYMLINK:{p_str}",
         }
-    if not os.path.isdir(p_str):
+    try:
+        st = os.lstat(p_str)
+    except FileNotFoundError:
         return {
             "present": False,
             "path": p_str,
@@ -270,6 +285,43 @@ def inspect_pstore(pstore_dir: Path) -> Dict[str, Any]:
             "artifact_count": 0,
             "artifacts": [],
             "error": None,
+        }
+    except OSError as exc:
+        if exc.errno == errno.ENOENT:
+            return {
+                "present": False,
+                "path": p_str,
+                "clean": True,
+                "artifact_count": 0,
+                "artifacts": [],
+                "error": None,
+            }
+        return {
+            "present": False,
+            "path": p_str,
+            "clean": False,
+            "artifact_count": 0,
+            "artifacts": [],
+            "error": f"STAT_ERROR:{exc.errno}:{p_str}",
+        }
+
+    if stat.S_ISLNK(st.st_mode):
+        return {
+            "present": False,
+            "path": p_str,
+            "clean": False,
+            "artifact_count": 0,
+            "artifacts": [],
+            "error": f"UNSAFE_SYMLINK:{p_str}",
+        }
+    if not stat.S_ISDIR(st.st_mode):
+        return {
+            "present": True,
+            "path": p_str,
+            "clean": False,
+            "artifact_count": 0,
+            "artifacts": [],
+            "error": f"NOT_A_DIRECTORY:{p_str}",
         }
 
     artifacts: List[str] = []
@@ -289,10 +341,36 @@ def inspect_pstore(pstore_dir: Path) -> Dict[str, Any]:
         if not entry.startswith(_PSTORE_PREFIXES):
             continue
         full = os.path.join(p_str, entry)
-        if os.path.islink(full):
-            continue
-        if os.path.isfile(full):
-            artifacts.append(entry)
+        try:
+            entry_st = os.lstat(full)
+        except OSError as exc:
+            return {
+                "present": True,
+                "path": p_str,
+                "clean": False,
+                "artifact_count": len(artifacts),
+                "artifacts": artifacts,
+                "error": f"STAT_ERROR:{exc.errno}:{full}",
+            }
+        if stat.S_ISLNK(entry_st.st_mode):
+            return {
+                "present": True,
+                "path": p_str,
+                "clean": False,
+                "artifact_count": len(artifacts),
+                "artifacts": artifacts,
+                "error": f"UNSAFE_SYMLINK:{full}",
+            }
+        if not stat.S_ISREG(entry_st.st_mode):
+            return {
+                "present": True,
+                "path": p_str,
+                "clean": False,
+                "artifact_count": len(artifacts),
+                "artifacts": artifacts,
+                "error": f"NOT_REGULAR_FILE:{full}",
+            }
+        artifacts.append(entry)
 
     return {
         "present": True,
@@ -306,7 +384,7 @@ def inspect_pstore(pstore_dir: Path) -> Dict[str, Any]:
 
 def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> Optional[str]:
     p_str = os.fspath(path)
-    if os.path.islink(p_str):
+    if has_symlink_component(path):
         return f"UNSAFE_SYMLINK:{p_str}"
     parent = os.path.dirname(os.path.abspath(p_str))
     fd: Optional[int] = None
@@ -436,16 +514,25 @@ def run_audit(
         else:
             resolved_expected_vermagic = EXPECTED_KERNEL_RELEASE
 
-        # Check for unsafe symlinks first
-        for candidate in (config_gz_path, modules_path, version_path, pstore_dir, resolved_report):
-            if os.path.islink(os.fspath(candidate)):
+        # Check for unsafe symlinks first (fail closed)
+        for candidate in (
+            config_gz_path,
+            modules_path,
+            version_path,
+            pstore_dir,
+            resolved_report,
+            resolved_history,
+        ):
+            if has_symlink_component(candidate):
+                failure = f"UNSAFE_SYMLINK:{candidate}"
                 return {
                     "timestamp_utc": timestamp,
                     "module": LAB_MODULE_NAME,
-                    "status": STATE_STANDBY,
-                    "reason": REASON_UNSAFE_SYMLINK,
+                    "status": STATE_FAIL,
+                    "reason": failure,
+                    "lock": lock_res.to_dict(),
                     "unsafe_path": os.fspath(candidate),
-                    "failures": [f"UNSAFE_SYMLINK:{candidate}"],
+                    "failures": [failure],
                     "unverified_hardware_assumptions": list(UNVERIFIED_HARDWARE_ASSUMPTIONS),
                 }
 
@@ -514,9 +601,13 @@ def run_audit(
             if not version_result["present"] or not version_result["vermagic_match"]:
                 failures.append("VERMAGIC_MISMATCH")
             if not pstore_result["clean"]:
-                failures.append(
-                    f"PSTORE_CRASH_ARTIFACTS:{pstore_result['artifact_count']}"
-                )
+                pstore_err = pstore_result.get("error")
+                if pstore_err:
+                    failures.append(f"PSTORE_INSPECT_FAILED:{pstore_err}")
+                else:
+                    failures.append(
+                        f"PSTORE_CRASH_ARTIFACTS:{pstore_result['artifact_count']}"
+                    )
             status = STATE_FAIL
             reason = failures[0]
         elif kconfig_missing:
@@ -531,9 +622,13 @@ def run_audit(
             if not version_result["present"] or not version_result["vermagic_match"]:
                 failures.append("VERMAGIC_MISMATCH")
             if not pstore_result["clean"]:
-                failures.append(
-                    f"PSTORE_CRASH_ARTIFACTS:{pstore_result['artifact_count']}"
-                )
+                pstore_err = pstore_result.get("error")
+                if pstore_err:
+                    failures.append(f"PSTORE_INSPECT_FAILED:{pstore_err}")
+                else:
+                    failures.append(
+                        f"PSTORE_CRASH_ARTIFACTS:{pstore_result['artifact_count']}"
+                    )
             if failures:
                 status = STATE_FAIL
                 reason = failures[0]
