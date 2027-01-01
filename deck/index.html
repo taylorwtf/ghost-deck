@@ -4456,7 +4456,7 @@ function hudScopeLoop(){if(VIEW!=="hud"||document.hidden){HUD_LAST_TS=0;HUD_RIDG
  var wfW=Math.round(W*dpr),wfH=Math.round(WH*dpr);
  if(!HUD_WF||HUD_WF.width!==wfW||HUD_WF.height!==wfH||HUD_WF._logW!==W||HUD_WF._logH!==WH||HUD_WF._dpr!==dpr){HUD_WF=document.createElement("canvas");HUD_WF.width=wfW;HUD_WF.height=wfH;HUD_WF._logW=W;HUD_WF._logH=WH;HUD_WF._dpr=dpr;var w0=HUD_WF.getContext("2d");if(w0){if(w0.setTransform)w0.setTransform(1,0,0,1,0,0);w0.fillStyle="#000000";w0.fillRect(0,0,wfW,wfH);}HUD_WF_TS=monoMs;}
  // Build live 120-bin spectrum vector from cached HUD_BASE_BINS + 12 Hz thermal noise
- var baseNear=HUD_SCOPE_PLOT.baseNear,baseFar=HUD_SCOPE_PLOT.baseFar,peakH=HUD_SCOPE_PLOT.peakH;
+ var i,baseNear=HUD_SCOPE_PLOT.baseNear,baseFar=HUD_SCOPE_PLOT.baseFar,peakH=HUD_SCOPE_PLOT.peakH;
  var nsSeed=Math.floor(now*12);
  if(typeof syncHudScopeCache==="function"&&typeof HUD_BASE_BINS!=="undefined"&&typeof HUD_NOISE_BINS!=="undefined"){
   syncHudScopeCache();
@@ -4474,19 +4474,19 @@ function hudScopeLoop(){if(VIEW!=="hud"||document.hidden){HUD_LAST_TS=0;HUD_RIDG
    if(typeof c.mhz!=="number"||!isFinite(c.mhz)||c.mhz<=0)return false;
    return true;
   };
+  var _fbKern=(typeof HUD_GAUSS_KERNEL!=="undefined")?HUD_GAUSS_KERNEL:[0.008166684163011348,0.04610088752834604,0.17714808978438656,0.46336936923117533,0.825052966980536,1,0.825052966980536,0.46336936923117533,0.17714808978438656,0.04610088752834604,0.008166684163011348];
   for(i=0;i<HUD_BINS;i++){var h1=Math.sin(i*12.9898+nsSeed*78.233)*43758.5453;HUD_CUR[i]=1.4+(h1-Math.floor(h1))*1.9;}
   var _fbPeaks=[];
   for(i=0;i<HUD_CONS.length;i++){var c0=HUD_CONS[i];if(!_plottable(c0))continue;
    var bn=hudMapBin(c0.mhz,c0.type),amp=Math.max(4,Math.min(100,c0.sig+110));
    var bnd=SPEC_PROJ.bandForBin(bn),bStart=Math.max(0,bnd.divStart),bEnd=Math.min(HUD_BINS,bnd.divEnd);
-   for(var dk=-5;dk<=5;dk++){var idx=bn+dk;if(idx>=bStart&&idx<bEnd){var gv=amp*(typeof HUD_GAUSS_KERNEL!=="undefined"?HUD_GAUSS_KERNEL[dk+5]:1);if(gv>HUD_CUR[idx])HUD_CUR[idx]=gv;}}
+   for(var dk=-5;dk<=5;dk++){var idx=bn+dk;if(idx>=bStart&&idx<bEnd){var gv=amp*_fbKern[dk+5];if(gv>HUD_CUR[idx])HUD_CUR[idx]=gv;}}
    var px=pL+(bn/(HUD_BINS-1))*pW,py=baseNear-(amp*peakH/100);
    var pinnedLock=(typeof HUD_PINNED_LOCK!=="undefined"&&HUD_PINNED_LOCK)?HUD_PINNED_LOCK:null;
    var watched=!!WATCH[c0.skey],hovered=(HUD_HOVER===c0.skey),pinned=!!(pinnedLock&&pinnedLock===c0.skey),focused=(hovered||pinned),hot=(watched||focused);
    _fbPeaks.push({c:c0,x:px,y:py,bn:bn,bw:16,watched:watched,hovered:hovered,pinned:pinned,focused:focused,hot:hot,sig:c0.sig});}
-  peaks=_fbPeaks;
-  peaks.sort(function(a,b){return b.sig-a.sig;});
-  HUD_PEAKS=peaks;
+  _fbPeaks.sort(function(a,b){return b.sig-a.sig;});
+  HUD_PEAKS=_fbPeaks;
  }
  var peaks=HUD_PEAKS;
  var pkDt=isSleep?Math.min(5.0,rawDt):dt;
