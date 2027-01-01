@@ -24,6 +24,22 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 try:
+    from deck.brand import (
+        add_banner_args,
+        format_tag,
+        print_banner as print_brand_banner,
+    )
+except ImportError:  # pragma: no cover - direct script execution inside chroot
+    _deck_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if _deck_dir not in sys.path:
+        sys.path.insert(0, _deck_dir)
+    from brand import (  # type: ignore
+        add_banner_args,
+        format_tag,
+        print_banner as print_brand_banner,
+    )
+
+try:
     from deck.lab.runtime import (
         JSON_LOAD_MISSING,
         JSON_LOAD_OK,
@@ -470,13 +486,20 @@ def run_gates_cli(
     if extra_args_fn is not None:
         extra_args_fn(parser)
     parser.add_argument("--json", action="store_true", help="Emit JSON report.")
+    add_banner_args(parser)
     args = parser.parse_args(argv)
 
     result = evaluate_fn(args)
     if args.json:
         print(json.dumps(result, indent=2, sort_keys=True))
     else:
-        print(f"[{banner}] graduation_ready={result['graduation_ready']}")
+        print_brand_banner(
+            banner,
+            json_mode=args.json,
+            quiet=args.quiet,
+            no_banner=args.no_banner,
+        )
+        print(f"{format_tag(banner)} graduation_ready={result['graduation_ready']}")
         for g in result["gates"]:
             print(f"  Gate {g['gate']} ({g['name']}): {g['status']} — {g['reason']}")
     return 0 if result["graduation_ready"] else 1

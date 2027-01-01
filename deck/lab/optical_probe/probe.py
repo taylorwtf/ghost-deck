@@ -41,6 +41,20 @@ if __package__ in (None, ""):
         ),
     )
 
+try:
+    from deck.brand import (
+        add_banner_args,
+        print_banner as print_brand_banner,
+    )
+except ImportError:  # pragma: no cover - direct script execution inside chroot
+    _deck_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    if _deck_dir not in sys.path:
+        sys.path.insert(0, _deck_dir)
+    from brand import (  # type: ignore
+        add_banner_args,
+        print_banner as print_brand_banner,
+    )
+
 from deck.lab.optical_probe import (
     DEFAULT_CAPABILITY_REPORT,
     OWNERSHIP_ANDROID_DAEMON_LOCKED,
@@ -593,6 +607,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
             f"(e.g. {DEFAULT_CAPABILITY_REPORT})."
         ),
     )
+    add_banner_args(parser)
     return parser
 
 
@@ -608,6 +623,13 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.json:
         print(json.dumps(report, indent=2, sort_keys=True))
     else:
+        print_brand_banner(
+            "optical-probe",
+            "Stage A Optical Capability Probe (Read-Only)",
+            json_mode=args.json,
+            quiet=args.quiet,
+            no_banner=args.no_banner,
+        )
         print(format_report_table(report))
     return 0
 
