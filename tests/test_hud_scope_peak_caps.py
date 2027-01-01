@@ -1178,6 +1178,135 @@ class TestHudScopePeakCapsBrowser(unittest.TestCase):
         finally:
             ctx.close()
 
+    def test_sleep_absence_returns_seed_top_waterfall_row_and_keep_raf_stopped(self):
+        ctx, page, errors = self._open_hud_page(1280, 800)
+        try:
+            res = page.evaluate(
+                """() => {
+                    var origDateNow = Date.now;
+                    var origPerfNow = performance.now;
+                    var origRAF = window.requestAnimationFrame;
+                    var origHiddenDesc = Object.getOwnPropertyDescriptor(Document.prototype, "hidden")
+                        || Object.getOwnPropertyDescriptor(document, "hidden");
+                    var hiddenFlag = false;
+                    Object.defineProperty(document, "hidden", {
+                        configurable: true,
+                        get: function() { return hiddenFlag; }
+                    });
+                    var simNow = 1766950000000;
+                    var simMono = 70000;
+                    Date.now = function() { return simNow; };
+                    performance.now = function() { return simMono; };
+                    window.requestAnimationFrame = function() { return 0; };
+
+                    function wfCountLit(fromY, toY) {
+                        var wf = window.HUD_WF;
+                        if (!wf) return -1;
+                        var y0 = Math.max(0, fromY);
+                        var y1 = Math.min(wf.height, toY);
+                        if (y1 <= y0) return 0;
+                        var wctx = wf.getContext("2d");
+                        var data = wctx.getImageData(0, y0, wf.width, y1 - y0).data;
+                        var lit = 0;
+                        for (var p = 0; p < data.length; p += 4) {
+                            if (data[p] > 10 || data[p + 1] > 10 || data[p + 2] > 10) lit++;
+                        }
+                        return lit;
+                    }
+
+                    try {
+                        var live = { skey: "wifi:sleep_live", id: "SLEEP_LIVE", type: "WIFI", mhz: 2437, sig: -42 };
+                        window.applyScene("sleep");
+                        window.IS_CACHED = false;
+                        window.TM.on = false;
+                        window.TM.play = false;
+                        window.lastMsg = simNow;
+                        window.resetHudScopeHistory();
+                        window.HUD_LAST_TS = 0;
+                        window.HUD_RAF = 0;
+                        window.updateHudScope([live]);
+                        simNow += 1000;
+                        simMono += 1000;
+                        window.lastMsg = simNow;
+                        window.hudScopeLoop();
+
+                        var wf = window.HUD_WF;
+                        var wfDpr = (typeof wf._dpr === "number" && wf._dpr > 0) ? wf._dpr : 1;
+                        var WH = wf._logH || wf.height;
+                        var row0Px = Math.round(1 * wfDpr);
+                        var gapPx1500 = Math.min(wf.height, Math.round(Math.min(WH, Math.floor(1500 / (10000 / WH))) * wfDpr));
+
+                        // 1) SLEEP 1500ms short absence return: row 0 seeded, gap below black, HUD_RAF === 0
+                        window.setView("wifi");
+                        simNow += 1500;
+                        simMono += 1500;
+                        window.lastMsg = simNow;
+                        window.setView("hud");
+                        window.hudScopeLoop();
+                        var shortRow0Lit = wfCountLit(0, row0Px);
+                        var shortGapBelowLit = wfCountLit(row0Px, gapPx1500);
+                        var shortRaf = window.HUD_RAF;
+
+                        // 2) SLEEP 5300ms long absence return: row 0 seeded, rows below black, HUD_RAF === 0
+                        window.setView("alerts");
+                        simNow += 5300;
+                        simMono += 5300;
+                        window.lastMsg = simNow;
+                        window.setView("hud");
+                        window.hudScopeLoop();
+                        var longRow0Lit = wfCountLit(0, row0Px);
+                        var longBelowLit = wfCountLit(row0Px, wf.height);
+                        var longRaf = window.HUD_RAF;
+
+                        // 3) SLEEP hidden-tab return: row 0 seeded, rows below black, HUD_RAF === 0
+                        hiddenFlag = true;
+                        document.dispatchEvent(new Event("visibilitychange"));
+                        simNow += 1500;
+                        simMono += 1500;
+                        window.lastMsg = simNow;
+                        hiddenFlag = false;
+                        document.dispatchEvent(new Event("visibilitychange"));
+                        window.hudScopeLoop();
+                        var hiddenRow0Lit = wfCountLit(0, row0Px);
+                        var hiddenBelowLit = wfCountLit(row0Px, wf.height);
+                        var hiddenRaf = window.HUD_RAF;
+
+                        return {
+                            shortRow0Lit: shortRow0Lit,
+                            shortGapBelowLit: shortGapBelowLit,
+                            shortRaf: shortRaf,
+                            longRow0Lit: longRow0Lit,
+                            longBelowLit: longBelowLit,
+                            longRaf: longRaf,
+                            hiddenRow0Lit: hiddenRow0Lit,
+                            hiddenBelowLit: hiddenBelowLit,
+                            hiddenRaf: hiddenRaf
+                        };
+                    } finally {
+                        if (origHiddenDesc) {
+                            Object.defineProperty(document, "hidden", origHiddenDesc);
+                        } else {
+                            delete document.hidden;
+                        }
+                        window.requestAnimationFrame = origRAF;
+                        performance.now = origPerfNow;
+                        Date.now = origDateNow;
+                    }
+                }"""
+            )
+            self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
+            self.assertGreater(res["shortRow0Lit"], 0)
+            self.assertEqual(res["shortGapBelowLit"], 0)
+            self.assertEqual(res["shortRaf"], 0)
+            self.assertGreater(res["longRow0Lit"], 0)
+            self.assertEqual(res["longBelowLit"], 0)
+            self.assertEqual(res["longRaf"], 0)
+            self.assertGreater(res["hiddenRow0Lit"], 0)
+            self.assertEqual(res["hiddenBelowLit"], 0)
+            self.assertEqual(res["hiddenRaf"], 0)
+        finally:
+            ctx.close()
+
 
 if __name__ == "__main__":
     unittest.main()
