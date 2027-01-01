@@ -145,28 +145,47 @@ def _acquire_alsa_lock():
 
 
 def append_talk_jsonl(rec, path=None, max_bytes=None, backup_count=None):
-    writer = RotatingJsonlWriter(
-        path or TALK_JSONL,
-        max_bytes=TALK_LOG_MAX_BYTES if max_bytes is None else max_bytes,
-        backup_count=TALK_LOG_BACKUPS if backup_count is None else backup_count,
-        keep_open=False,
-    )
-    writer.write_record(rec)
+    target = path or TALK_JSONL
+    try:
+        writer = RotatingJsonlWriter(
+            target,
+            max_bytes=TALK_LOG_MAX_BYTES if max_bytes is None else max_bytes,
+            backup_count=TALK_LOG_BACKUPS if backup_count is None else backup_count,
+            keep_open=False,
+        )
+        writer.write_record(rec)
+        return True
+    except OSError as exc:
+        try:
+            sys.stderr.write("[talk_ptt] talk ledger write failed (%s): %s\n" % (target, exc))
+        except Exception:
+            pass
+        return False
 
 
-def append_alerts_jsonl(rec, path=None, max_bytes=None, backup_count=None):
+def append_alerts_jsonl(rec, path=None, max_bytes=None, backup_count=None, lock_timeout=None):
     rec = dict(rec)
     rec.setdefault("level", "INFO")
     rec.setdefault("text", rec.get("detail", rec.get("data", "")))
-    writer = RotatingJsonlWriter(
-        path or ALERTS,
-        max_bytes=ALERTS_LOG_MAX_BYTES if max_bytes is None else max_bytes,
-        backup_count=ALERTS_LOG_BACKUPS if backup_count is None else backup_count,
-        keep_open=False,
-        file_lock=True,
-        lock_timeout=ALERTS_LOCK_TIMEOUT,
-    )
-    writer.write_record(rec)
+    target = path or ALERTS
+    timeout = ALERTS_LOCK_TIMEOUT if lock_timeout is None else lock_timeout
+    try:
+        writer = RotatingJsonlWriter(
+            target,
+            max_bytes=ALERTS_LOG_MAX_BYTES if max_bytes is None else max_bytes,
+            backup_count=ALERTS_LOG_BACKUPS if backup_count is None else backup_count,
+            keep_open=False,
+            file_lock=True,
+            lock_timeout=timeout,
+        )
+        writer.write_record(rec)
+        return True
+    except OSError as exc:
+        try:
+            sys.stderr.write("[talk_ptt] alerts ledger write failed (%s): %s\n" % (target, exc))
+        except Exception:
+            pass
+        return False
 
 
 def prune_talk_wavs(talk_dir=None, max_bytes=None, max_files=None, active_path=None):
@@ -251,14 +270,37 @@ def stop_rec(now, why):
             except Exception:
                 pass
         dur = round(now - rec_start, 2) if rec_start else 0
-        size = os.path.getsize(rec_path) if rec_path and os.path.exists(rec_path) else 0
-        append_talk_jsonl({"ts": rec_start, "ts_end": now, "type": "talk",
-                           "dur": dur, "events": n_events, "wav": rec_path,
-                           "wav_bytes": size, "why": why})
-        append_alerts_jsonl({"ts": now, "type": "talk",
-                             "detail": "ptt release (%s) dur=%s wav=%s bytes=%s"
-                             % (why, dur, rec_path, size)})
-        prune_talk_wavs(active_path=None)
+        size = 0
+        if rec_path:
+            try:
+                size = os.path.getsize(rec_path)
+            except OSError:
+                size = 0
+        try:
+            append_talk_jsonl({"ts": rec_start, "ts_end": now, "type": "talk",
+                               "dur": dur, "events": n_events, "wav": rec_path,
+                               "wav_bytes": size, "why": why})
+        except OSError as exc:
+            try:
+                sys.stderr.write("[talk_ptt] talk ledger write failed: %s\n" % exc)
+            except Exception:
+                pass
+        try:
+            append_alerts_jsonl({"ts": now, "type": "talk",
+                                 "detail": "ptt release (%s) dur=%s wav=%s bytes=%s"
+                                 % (why, dur, rec_path, size)})
+        except OSError as exc:
+            try:
+                sys.stderr.write("[talk_ptt] alerts ledger write failed: %s\n" % exc)
+            except Exception:
+                pass
+        try:
+            prune_talk_wavs(active_path=None)
+        except OSError as exc:
+            try:
+                sys.stderr.write("[talk_ptt] wav prune failed: %s\n" % exc)
+            except Exception:
+                pass
     finally:
         rec_proc = None
         rec_start = None
