@@ -1,9 +1,9 @@
 """Stage 1 passive device inventory and /proc open-FD holder contention guard.
 
 Strictly read-only: uses ``os.lstat`` / ``os.stat`` (and best-effort ``os.getxattr``
-for SELinux context) on candidate device paths and ``os.readlink`` / ``comm`` /
-``cmdline`` reads under ``/proc``. Performs ZERO ``open()`` calls on any modem
-device node or socket.
+for SELinux context) on candidate device paths and ``/proc/net/unix`` plus
+``os.readlink`` / ``comm`` / ``cmdline`` reads under ``/proc``. Performs ZERO
+``open()`` or ``connect()`` calls on any modem device node or socket.
 """
 
 from __future__ import annotations
@@ -121,49 +121,171 @@ def _is_qmuxd_holder(holder: Dict[str, object]) -> bool:
     return False
 
 
+def _parse_socket_inode(link_target: str) -> Optional[int]:
+    """Extract positive integer socket inode from a Linux ``socket:[<inode>]`` fd target."""
+    if link_target.startswith("socket:[") and link_target.endswith("]"):
+        inner = link_target[8:-1]
+        if inner.isdigit():
+            inode = int(inner)
+            if inode > 0:
+                return inode
+    return None
+
+
+def _read_proc_net_unix(
+    proc_root: str = "/proc",
+) -> Tuple[Optional[Dict[str, Set[int]]], Optional[str]]:
+    """Parse ``<proc_root>/net/unix`` into ``{path_or_realpath: {inode, ...}}``.
+
+    Returns ``(inodes_by_path, None)`` on success or ``(None, error_message)`` if
+    ``<proc_root>/net/unix`` cannot be read. Abstract Unix sockets (``@name``)
+    and unbound/zero-inode entries are ignored.
+    """
+    unix_table_path = os.path.join(proc_root, "net", "unix")
+    try:
+        with open(unix_table_path, "r", encoding="utf-8", errors="replace") as fh:
+            lines = fh.readlines()
+    except OSError as exc:
+        return None, exc.strerror or str(exc)
+
+    inodes_by_path: Dict[str, Set[int]] = {}
+    for line in lines:
+        parts = line.rstrip("\r\n").split(None, 7)
+        if len(parts) < 8:
+            continue
+        inode_str = parts[6]
+        if not inode_str.isdigit():
+            continue
+        inode = int(inode_str)
+        if inode <= 0:
+            continue
+        sock_path = parts[7].rstrip()
+        if not sock_path or sock_path.startswith("@"):
+            continue
+        inodes_by_path.setdefault(sock_path, set()).add(inode)
+        try:
+            real_sock_path = os.path.realpath(sock_path)
+        except OSError:
+            real_sock_path = sock_path
+        inodes_by_path.setdefault(real_sock_path, set()).add(inode)
+
+    return inodes_by_path, None
+
+
+def _classify_socket_resolution(
+    holders: Sequence[Dict[str, object]],
+    proc_root_readable: bool,
+    proc_root_error: Optional[str],
+    proc_net_unix_readable: bool,
+    proc_net_unix_error: Optional[str],
+    active_inodes: Sequence[int],
+    unresolved_inodes: Sequence[int],
+) -> Tuple[str, Optional[str]]:
+    """Compute ``(status, error_detail)`` describing socket holder verification state."""
+    if not proc_root_readable:
+        return "proc_root_unreadable", proc_root_error or "proc_root unreadable"
+    if not proc_net_unix_readable:
+        return "proc_net_unix_unreadable", proc_net_unix_error or "/proc/net/unix unreadable"
+    if any(not _is_qmuxd_holder(h) for h in holders):
+        return "verified_non_qmuxd", None
+    if unresolved_inodes:
+        inode_csv = ",".join(str(i) for i in unresolved_inodes)
+        return (
+            "unresolved_socket_inode",
+            f"active socket inode(s) [{inode_csv}] could not be mapped to a process in /proc/<pid>/fd",
+        )
+    if holders:
+        return "verified_qmuxd", None
+    if not active_inodes:
+        return "no_listener", None
+    return "unresolved_socket_inode", "active socket inode has no verified holder"
+
+
 def is_node_busy(
     holders: Sequence[Dict[str, object]],
     is_shared_socket: bool,
+    holder_resolution: Optional[Dict[str, object]] = None,
 ) -> bool:
-    """Return True if active ``/proc`` holders should block Stage 2 probing."""
-    if is_shared_socket:
-        return any(not _is_qmuxd_holder(h) for h in holders)
-    return len(holders) > 0
+    """Return True if active ``/proc`` holders or incomplete socket verification should block Stage 2 probing."""
+    if not is_shared_socket:
+        return len(holders) > 0
+
+    if holder_resolution is not None:
+        if not holder_resolution.get("proc_root_readable", True):
+            return True
+        if not holder_resolution.get("proc_net_unix_readable", True):
+            return True
+        if holder_resolution.get("unresolved_socket_inodes"):
+            return True
+
+    return any(not _is_qmuxd_holder(h) for h in holders)
 
 
-def find_node_holders(
+def inspect_node_holders(
     candidate_paths: Sequence[str],
     proc_root: str = "/proc",
     self_pid: Optional[int] = None,
-) -> Dict[str, List[Dict[str, object]]]:
-    """Scan ``proc_root/<pid>/fd`` to map each candidate node path to active holders.
+) -> Tuple[Dict[str, List[Dict[str, object]]], Dict[str, Dict[str, object]]]:
+    """Scan ``<proc_root>/net/unix`` and ``<proc_root>/<pid>/fd`` for candidate node holders.
 
-    Modeled on ``deck/lab/standalone_diag_probe.py:find_diag_conflicts``.
-    Returns a dict mapping each candidate ``path`` to a sorted list of holder dicts:
-    ``{"pid": int, "comm": str, "cmdline": List[str], "protected": bool, "matched_protected": Optional[str]}``.
+    Resolves both direct filesystem path symlinks (for character devices) and Linux
+    ``socket:[<inode>]`` descriptors (matched against ``<proc_root>/net/unix``).
+
+    Returns ``(holders_by_path, resolution_by_path)`` where ``resolution_by_path``
+    records passive socket holder-verification diagnostics for fail-closed gating.
     """
     my_pid = os.getpid() if self_pid is None else self_pid
     holders_by_path: Dict[str, List[Dict[str, object]]] = {p: [] for p in candidate_paths}
+    resolution_by_path: Dict[str, Dict[str, object]] = {}
 
-    if not candidate_paths or not os.path.isdir(proc_root):
-        return holders_by_path
+    if not candidate_paths:
+        return holders_by_path, resolution_by_path
 
     # Map both exact path and resolved realpath back to all matching candidate paths.
     lookup: Dict[str, Set[str]] = {}
+    cand_keys: Dict[str, Set[str]] = {}
     for path in candidate_paths:
-        lookup.setdefault(path, set()).add(path)
+        keys = {path}
         try:
             rp = os.path.realpath(path)
         except OSError:
             rp = path
-        lookup.setdefault(rp, set()).add(path)
+        keys.add(rp)
+        cand_keys[path] = keys
+        for key in keys:
+            lookup.setdefault(key, set()).add(path)
 
+    # Parse <proc_root>/net/unix for bound AF_UNIX socket inodes.
+    inodes_by_path, proc_net_unix_error = _read_proc_net_unix(proc_root)
+    proc_net_unix_readable = inodes_by_path is not None
+
+    active_inodes_by_path: Dict[str, Set[int]] = {p: set() for p in candidate_paths}
+    inode_to_candidates: Dict[int, Set[str]] = {}
+    if inodes_by_path is not None:
+        for path in candidate_paths:
+            for key in cand_keys[path]:
+                matched_inodes = inodes_by_path.get(key)
+                if matched_inodes:
+                    active_inodes_by_path[path].update(matched_inodes)
+                    for inode in matched_inodes:
+                        inode_to_candidates.setdefault(inode, set()).add(path)
+
+    resolved_inodes_by_path: Dict[str, Set[int]] = {p: set() for p in candidate_paths}
     seen_per_path: Dict[str, Set[int]] = {p: set() for p in candidate_paths}
 
-    try:
-        proc_entries = os.listdir(proc_root)
-    except OSError:
-        return holders_by_path
+    proc_root_readable = True
+    proc_root_error: Optional[str] = None
+    if not os.path.isdir(proc_root):
+        proc_root_readable = False
+        proc_root_error = f"{proc_root} is not a directory"
+        proc_entries: List[str] = []
+    else:
+        try:
+            proc_entries = os.listdir(proc_root)
+        except OSError as exc:
+            proc_root_readable = False
+            proc_root_error = exc.strerror or str(exc)
+            proc_entries = []
 
     for entry in proc_entries:
         if not entry.isdigit():
@@ -184,6 +306,15 @@ def find_node_holders(
                 link = os.readlink(os.path.join(fd_dir, fd_name))
             except OSError:
                 continue
+
+            sock_inode = _parse_socket_inode(link)
+            if sock_inode is not None:
+                if sock_inode in inode_to_candidates:
+                    for cand in inode_to_candidates[sock_inode]:
+                        matched_candidates.add(cand)
+                        resolved_inodes_by_path[cand].add(sock_inode)
+                continue
+
             normalized = link[:-10] if link.endswith(" (deleted)") else link
             if link in lookup:
                 matched_candidates.update(lookup[link])
@@ -208,9 +339,49 @@ def find_node_holders(
                 seen_per_path[cand].add(pid)
                 holders_by_path[cand].append(dict(holder_record))
 
-    for path in holders_by_path:
+    for path in candidate_paths:
         holders_by_path[path].sort(key=lambda h: int(h["pid"]))
+        active_sorted = sorted(active_inodes_by_path[path])
+        unresolved_sorted = sorted(
+            active_inodes_by_path[path] - resolved_inodes_by_path[path]
+        )
+        status, detail = _classify_socket_resolution(
+            holders=holders_by_path[path],
+            proc_root_readable=proc_root_readable,
+            proc_root_error=proc_root_error,
+            proc_net_unix_readable=proc_net_unix_readable,
+            proc_net_unix_error=proc_net_unix_error,
+            active_inodes=active_sorted,
+            unresolved_inodes=unresolved_sorted,
+        )
+        resolution_by_path[path] = {
+            "proc_root_readable": proc_root_readable,
+            "proc_net_unix_readable": proc_net_unix_readable,
+            "socket_inodes": active_sorted,
+            "unresolved_socket_inodes": unresolved_sorted,
+            "status": status,
+            "error": detail,
+        }
 
+    return holders_by_path, resolution_by_path
+
+
+def find_node_holders(
+    candidate_paths: Sequence[str],
+    proc_root: str = "/proc",
+    self_pid: Optional[int] = None,
+) -> Dict[str, List[Dict[str, object]]]:
+    """Scan ``proc_root/net/unix`` and ``proc_root/<pid>/fd`` to map each candidate node path to active holders.
+
+    Modeled on ``deck/lab/standalone_diag_probe.py:find_diag_conflicts``.
+    Returns a dict mapping each candidate ``path`` to a sorted list of holder dicts:
+    ``{"pid": int, "comm": str, "cmdline": List[str], "protected": bool, "matched_protected": Optional[str]}``.
+    """
+    holders_by_path, _ = inspect_node_holders(
+        candidate_paths=candidate_paths,
+        proc_root=proc_root,
+        self_pid=self_pid,
+    )
     return holders_by_path
 
 
@@ -305,7 +476,7 @@ def run_stage1_inventory(
         smd_globs=smd_globs,
         qmux_socket_globs=qmux_socket_globs,
     )
-    holders_by_path = find_node_holders(
+    holders_by_path, resolution_by_path = inspect_node_holders(
         candidate_paths=paths,
         proc_root=proc_root,
         self_pid=self_pid,
@@ -315,6 +486,7 @@ def run_stage1_inventory(
     for path in paths:
         node = stat_candidate_node(path, smd_at_ports=smd_at_ports)
         holders = holders_by_path.get(path, [])
+        resolution = resolution_by_path.get(path)
         shared_socket = bool(
             node.get("shared_socket")
             or node.get("kind") == "qmux_socket"
@@ -323,8 +495,30 @@ def run_stage1_inventory(
         node["shared_socket"] = shared_socket
         node["holders"] = holders
         if shared_socket:
-            node["listener_present"] = len(holders) > 0
-        node["busy"] = is_node_busy(holders, shared_socket)
+            socket_inodes = (
+                list(resolution.get("socket_inodes", []))  # type: ignore[arg-type]
+                if resolution is not None
+                else []
+            )
+            unresolved_inodes = (
+                list(resolution.get("unresolved_socket_inodes", []))  # type: ignore[arg-type]
+                if resolution is not None
+                else []
+            )
+            node["listener_present"] = bool(holders) or bool(socket_inodes)
+            node["holder_resolution_status"] = (
+                resolution.get("status") if resolution is not None else "unknown"
+            )
+            node["holder_resolution_error"] = (
+                resolution.get("error") if resolution is not None else None
+            )
+            node["socket_inodes"] = socket_inodes
+            node["unresolved_socket_inodes"] = unresolved_inodes
+        node["busy"] = is_node_busy(
+            holders,
+            shared_socket,
+            holder_resolution=resolution if shared_socket else None,
+        )
         node["protected_holders"] = [h for h in holders if h.get("protected")]
         inventory.append(node)
 

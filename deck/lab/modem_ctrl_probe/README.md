@@ -19,7 +19,8 @@ status without disturbing `rild`, `qmuxd`, `/dev/diag`, `lte_watch.py`,
   - **Stage 1 (passive inventory)**: Always runs read-only using `lstat`/`stat` (plus
     best-effort SELinux xattr read) over `/dev/smd*`, `/dev/smdcntl*`, `/dev/at_usb*`,
     `/dev/socket/qmux_radio/*`, and `/var/run/qmux_radio/*`, and inspects
-    `/proc/<pid>/fd` for active holders. Performs **zero** device opens or writes.
+    `/proc/net/unix` plus `/proc/<pid>/fd` for active holders. Performs **zero** device
+    opens or writes.
   - **Stage 2 (active read-only probe)**: Strictly gated behind
     `DECK_LAB_MODEM_PROBE=1`. When unset, the probe writes the atomic Stage 1 report
     and exits cleanly with `STANDBY_OPT_IN_REQUIRED`.
@@ -28,9 +29,12 @@ status without disturbing `rild`, `qmuxd`, `/dev/diag`, `lte_watch.py`,
   cleanly with `STANDBY_LOCK_CONTENDED` on contention.
 - **`/proc` open-FD contention guard**: Any exclusive character device node held by
   `rild`, `qmuxd`, `lte_watch.py`, or any other process is skipped with
-  `STANDBY_NODE_BUSY`. Shared `qmuxd`-held Unix domain sockets (`qmux_socket`) remain
-  connectable for read-only QMI client sessions (or report `STANDBY_NO_LISTENER` if no
-  listener is active).
+  `STANDBY_NODE_BUSY`. Shared `qmuxd`-held Unix domain sockets (`qmux_socket`) are
+  verified via `/proc/net/unix` socket inodes and `/proc/<pid>/fd` `socket:[<inode>]`
+  descriptors: sockets held exclusively by `qmuxd` remain connectable for read-only QMI
+  client sessions, stale sockets with a readable `/proc/net/unix` and zero active inodes
+  report `STANDBY_NO_LISTENER`, and sockets held by non-`qmuxd` processes or with
+  unverifiable holder identity fail closed with `STANDBY_NODE_BUSY`.
 - **Strict read-only AT allowlist**: Only `AT`, `ATI`, `AT+CGMR`, `AT+CSQ`, and
   `AT+CFUN?` are permitted. Any mutating, chained, or unknown command (e.g.,
   `AT+CFUN=`, `AT+COPS=`, `AT$QCNV`) raises `ValueError`. Each query is bounded to

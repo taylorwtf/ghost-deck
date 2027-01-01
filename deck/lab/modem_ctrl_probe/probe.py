@@ -51,7 +51,12 @@ from . import (
     UNVERIFIED_HARDWARE_ASSUMPTIONS,
 )
 from .at_probe import probe_at_serial_node, validate_at_commands
-from .inventory import find_node_holders, is_node_busy, run_stage1_inventory
+from .inventory import (
+    find_node_holders,
+    inspect_node_holders,
+    is_node_busy,
+    run_stage1_inventory,
+)
 from .qmi_qmux import probe_qmi_endpoint
 
 try:
@@ -275,26 +280,39 @@ class ModemCtrlProbe:
                     )
                     continue
 
-                # Re-scan /proc/<pid>/fd under the exclusive flock immediately before
-                # opening or connecting to this candidate node so mid-run daemon claims
-                # (rild, qmuxd, lte_watch.py, etc.) are never disturbed.
-                fresh_holders = find_node_holders(
+                # Re-scan /proc/net/unix and /proc/<pid>/fd under the exclusive flock
+                # immediately before opening or connecting to this candidate node so
+                # mid-run daemon claims (rild, qmuxd, lte_watch.py, etc.) or incomplete
+                # socket holder verification are never disturbed.
+                fresh_holders_map, fresh_resolution_map = inspect_node_holders(
                     [path],
                     proc_root=self.config.proc_root,
-                ).get(path, [])
-                if is_node_busy(fresh_holders, is_shared_socket):
-                    stage2_results.append(
-                        {
-                            "path": path,
-                            "kind": kind,
-                            "protocol": "SKIPPED",
-                            "status": STANDBY_NODE_BUSY,
-                            "holders": fresh_holders,
-                            "raw_excerpts": {},
-                            "parsed_telemetry": {"verified": False},
-                            "client_ids_released": [],
-                        }
-                    )
+                )
+                fresh_holders = fresh_holders_map.get(path, [])
+                fresh_resolution = fresh_resolution_map.get(path)
+                if is_node_busy(
+                    fresh_holders,
+                    is_shared_socket,
+                    holder_resolution=fresh_resolution if is_shared_socket else None,
+                ):
+                    busy_result: Dict[str, object] = {
+                        "path": path,
+                        "kind": kind,
+                        "protocol": "SKIPPED",
+                        "status": STANDBY_NODE_BUSY,
+                        "holders": fresh_holders,
+                        "raw_excerpts": {},
+                        "parsed_telemetry": {"verified": False},
+                        "client_ids_released": [],
+                    }
+                    if is_shared_socket and fresh_resolution is not None:
+                        busy_result["holder_resolution_status"] = fresh_resolution.get(
+                            "status"
+                        )
+                        busy_result["holder_resolution_error"] = fresh_resolution.get(
+                            "error"
+                        )
+                    stage2_results.append(busy_result)
                     continue
 
                 if kind in ("at_usb", "smd_at"):
