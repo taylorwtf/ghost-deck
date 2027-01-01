@@ -539,6 +539,192 @@ class TestPres24hRhythmAndOnDemandHistsFrontend(unittest.TestCase):
         finally:
             context.close()
 
+    def test_pres_now_sorts_by_descending_rssi_with_tie_breakers_and_non_finite_guard(self):
+        now = time.time()
+        # 25 active contacts from -35.0 dBm (NEAR-00) down to -95.0 dBm (FAR-24) in 2.5 dB steps,
+        # inserted in ascending-dBm (weakest-first) order to ensure sort actually reorders them.
+        contacts_25 = {}
+        expected_top20_keys = []
+        for idx in range(25):
+            rssi = -35.0 - idx * 2.5
+            prefix = "NEAR" if idx < 5 else "FAR"
+            key = f"w:aa:bb:cc:dd:00:{idx:02x}"
+            if idx < 20:
+                expected_top20_keys.append(key)
+        for idx in reversed(range(25)):
+            rssi = -35.0 - idx * 2.5
+            prefix = "NEAR" if idx < 5 else "FAR"
+            key = f"w:aa:bb:cc:dd:00:{idx:02x}"
+            contacts_25[key] = {
+                "n": 10,
+                "last_ago": 15 + idx,
+                "last_rssi": rssi,
+                "slope": 0.0,
+                "dwell_h": 1,
+                "hours": [0] * 23 + [10],
+                "close": rssi,
+                "close_ago": 15 + idx,
+                "note": "",
+                "labeled": False,
+                "label": f"{prefix}-{idx:02d}",
+            }
+
+        context = self.browser.new_context(viewport={"width": 1280, "height": 800})
+        page = context.new_page()
+        page_errors = []
+        page.on("pageerror", lambda err: page_errors.append(str(err)))
+
+        page.add_init_script(
+            """
+            window.WebSocket = function() {
+                this.readyState = 1;
+                this.close = function() {};
+                this.send = function() {};
+            };
+            """
+        )
+
+        def handle_api(route):
+            url = route.request.url
+            if "/api/insights" in url:
+                body = {"now": now, "contacts": contacts_25, "arrivals": [], "approaching": [], "receding": []}
+            elif "/api/hists" in url:
+                body = {}
+            elif "/api/stage2" in url:
+                body = {
+                    "state": {
+                        "lte": "STANDBY",
+                        "wifi": "SCANNING",
+                        "ble": "STANDBY",
+                        "gnss": "STANDBY",
+                        "rtl_sdr": "STANDBY",
+                        "wifi_networks": 25,
+                        "lte_cells": [],
+                        "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
+                    },
+                    "watchdog": {"alerts": [], "rules_active": []},
+                    "phy": {"last_rssi": -65, "vals": [-65]},
+                    "ring": [],
+                    "ha_ts": now - 5,
+                    "cells_n": 0,
+                    "gnss_n": 0,
+                    "wifi": [],
+                }
+            else:
+                body = {}
+            route.fulfill(status=200, content_type="application/json", body=json.dumps(body))
+
+        page.route("**/api/**", handle_api)
+        page.goto(f"http://127.0.0.1:{self.port}/index.html", wait_until="domcontentloaded")
+        page.evaluate("var b=document.getElementById('bootz'); if(b) b.style.display='none';")
+
+        try:
+            # 1) 25 active contacts: top 20 strongest (-35 dBm to -82.5 dBm) are shown in descending order,
+            #    while NEAR-00..NEAR-04 stay at the front and FAR-20..FAR-24 are evicted past the 20-chip cap.
+            page.evaluate(
+                """
+                (contacts) => {
+                    INS = { now: Date.now() / 1000, contacts: contacts, arrivals: [], approaching: [], receding: [] };
+                    setView('pres');
+                    loadPres();
+                }
+                """,
+                contacts_25,
+            )
+            page.wait_for_function("() => document.querySelectorAll('#presNow .chip').length === 20")
+            res_25 = page.evaluate(
+                """
+                () => {
+                    var chips = document.querySelectorAll('#presNow .chip');
+                    var keys = [], texts = [];
+                    for (var i = 0; i < chips.length; i++) {
+                        keys.push(chips[i].getAttribute('data-k'));
+                        texts.push(chips[i].textContent);
+                    }
+                    return {
+                        keys: keys,
+                        texts: texts,
+                        countText: document.getElementById('presCount').textContent
+                    };
+                }
+                """
+            )
+            self.assertEqual(len(res_25["keys"]), 20)
+            self.assertEqual(res_25["keys"], expected_top20_keys)
+            self.assertEqual(res_25["texts"][0], "NEAR-00 -35 dBm")
+            self.assertEqual(res_25["texts"][4], "NEAR-04 -45 dBm")
+            self.assertEqual(res_25["texts"][19], "FAR-19 -82.5 dBm")
+            self.assertTrue(res_25["countText"].startswith("25 here now"))
+            for evicted_idx in range(20, 25):
+                self.assertNotIn(f"w:aa:bb:cc:dd:00:{evicted_idx:02x}", res_25["keys"])
+
+            # 2) Equal-RSSI tie-breaking (ascending last_ago, then ascending contact key) and
+            #    non-finite / malformed close fallback (always sorted last).
+            tie_and_bad_res = page.evaluate(
+                """
+                () => {
+                    var mk = function(label, closeVal, lastAgo) {
+                        return {
+                            n: 3, last_ago: lastAgo, last_rssi: -60, slope: 0, dwell_h: 1,
+                            hours: [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,3],
+                            close: closeVal, close_ago: lastAgo, note: "", labeled: false, label: label
+                        };
+                    };
+                    INS = {
+                        now: Date.now() / 1000,
+                        contacts: {
+                            "w:bad_nan": mk("BAD_NAN", NaN, 5),
+                            "w:bad_undef": mk("BAD_UNDEF", undefined, 4),
+                            "w:bad_null": mk("BAD_NULL", null, 3),
+                            "w:bad_empty": mk("BAD_EMPTY", "", 2),
+                            "w:bad_str": mk("BAD_STR", "not-a-num", 1),
+                            "w:bad_inf": mk("BAD_INF", Infinity, 6),
+                            "w:bad_ninf": mk("BAD_NINF", -Infinity, 7),
+                            "w:tie_c": mk("TIE_C", -55, 20),
+                            "w:tie_a": mk("TIE_A", -55, 20),
+                            "w:tie_b": mk("TIE_B", -55, 20),
+                            "w:tie_fresh": mk("TIE_FRESH", -55, 5),
+                            "w:tie_stale": mk("TIE_STALE", -55, 60),
+                            "w:strong": mk("STRONG", -40, 90),
+                            "w:weak": mk("WEAK", -85, 1)
+                        },
+                        arrivals: [], approaching: [], receding: []
+                    };
+                    loadPres();
+                    var firstRun = [];
+                    var chips = document.querySelectorAll('#presNow .chip');
+                    for (var i = 0; i < chips.length; i++) firstRun.push(chips[i].getAttribute('data-k'));
+                    loadPres();
+                    var secondRun = [];
+                    chips = document.querySelectorAll('#presNow .chip');
+                    for (var j = 0; j < chips.length; j++) secondRun.push(chips[j].getAttribute('data-k'));
+                    return { firstRun: firstRun, secondRun: secondRun };
+                }
+                """
+            )
+            expected_tie_order = [
+                "w:strong",
+                "w:tie_fresh",
+                "w:tie_a",
+                "w:tie_b",
+                "w:tie_c",
+                "w:tie_stale",
+                "w:weak",
+                "w:bad_str",
+                "w:bad_empty",
+                "w:bad_null",
+                "w:bad_undef",
+                "w:bad_nan",
+                "w:bad_inf",
+                "w:bad_ninf",
+            ]
+            self.assertEqual(tie_and_bad_res["firstRun"], expected_tie_order)
+            self.assertEqual(tie_and_bad_res["secondRun"], expected_tie_order)
+
+            self.assertEqual(page_errors, [])
+        finally:
+            context.close()
+
 
 if __name__ == "__main__":
     unittest.main()

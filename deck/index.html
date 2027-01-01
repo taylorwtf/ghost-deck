@@ -7428,7 +7428,19 @@ function loadPres(){if(!INS){fetchINS();}
  var here=[],rows=[];
  for(i=0;i<keys.length;i++){var k=keys[i],d=cs[k];
   if(d.last_ago<=120)here.push([k,d]);}
- here.sort(function(a,b){return a[1].close-b[1].close;});
+ here.sort(function(a,b){
+  var ar=a[1].close,br=b[1].close;
+  var ac=(ar===null||typeof ar==="boolean"||(typeof ar==="string"&&!ar.trim()))?NaN:Number(ar);
+  var bc=(br===null||typeof br==="boolean"||(typeof br==="string"&&!br.trim()))?NaN:Number(br);
+  ac=isFinite(ac)?ac:-Infinity;
+  bc=isFinite(bc)?bc:-Infinity;
+  if(bc!==ac)return bc-ac;
+  var al=Number(a[1].last_ago),bl=Number(b[1].last_ago);
+  al=isFinite(al)?al:Infinity;
+  bl=isFinite(bl)?bl:Infinity;
+  if(al!==bl)return al-bl;
+  return a[0]<b[0]?-1:(a[0]>b[0]?1:0);
+ });
  var hh="";for(i=0;i<here.length&&i<20;i++){
   hh+='<span class="chip hot" data-k="'+here[i][0]+'">'+esc(here[i][1].label)+' '+here[i][1].close+' dBm</span>';}
  $("presNow").innerHTML=hh||'<div class="quiet">NOBODY IN RANGE RIGHT NOW</div>';
