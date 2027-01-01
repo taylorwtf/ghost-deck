@@ -1256,5 +1256,222 @@ class TestQcsuperMultiRatParsers(unittest.TestCase):
         self.assertEqual(pkts[1]["payload"], nas_body)
 
 
+class TestQcsuperSharedFrameParsers(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls._orig_sys_path = list(sys.path)
+        if QCSUPER_SRC_DIR not in sys.path:
+            sys.path.insert(0, QCSUPER_SRC_DIR)
+
+        cls._pycrate_stubs = _missing_pycrate_stubs()
+        cls._patcher = mock.patch.dict(sys.modules, cls._pycrate_stubs)
+        cls._patcher.start()
+
+        cls.parsers = importlib.import_module("qcsuper.protocol.frame_parsers")
+        cls.log_types = importlib.import_module("qcsuper.protocol.log_types")
+        cls.decoded_sibs_mod = importlib.import_module(
+            "qcsuper.modules.decoded_sibs_dump"
+        )
+        cls.pcap_mod = importlib.import_module("qcsuper.modules.pcap_dump")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._patcher.stop()
+        sys.path[:] = cls._orig_sys_path
+
+    def test_parse_wcdma_signalling_message_normal_explicit_ignored_and_truncated(self):
+        body = b"\xde\xad\xbe\xef"
+
+        # Standard channel without explicit ARFCN/PSC
+        raw_std = struct.pack("<BBH", self.log_types.RRCLOG_SIG_DL_DCCH, 3, len(body)) + body + b"\x00\x00"
+        frame = self.parsers.parse_wcdma_signalling_message(raw_std)
+        self.assertEqual(frame.channel_type, self.log_types.RRCLOG_SIG_DL_DCCH)
+        self.assertEqual(frame.radio_bearer, 3)
+        self.assertEqual(frame.length, len(body))
+        self.assertFalse(frame.is_uplink)
+        self.assertFalse(frame.has_explicit_arfcn_psc)
+        self.assertIsNone(frame.arfcn)
+        self.assertIsNone(frame.psc)
+        self.assertEqual(frame.payload, body)
+
+        # Explicit ARFCN/PSC on uplink UL_CCCH (0x80) and UL_DCCH (0x81)
+        for ch in (self.log_types.RRCLOG_SIG_UL_CCCH, self.log_types.RRCLOG_SIG_UL_DCCH):
+            raw_ul = (
+                struct.pack("<BBH", 0x80 | ch, 1, len(body))
+                + struct.pack("<HH", 10700, 321)
+                + body
+                + b"\xff"
+            )
+            f_ul = self.parsers.parse_wcdma_signalling_message(raw_ul)
+            self.assertEqual(f_ul.channel_type, ch)
+            self.assertTrue(f_ul.is_uplink)
+            self.assertTrue(f_ul.has_explicit_arfcn_psc)
+            self.assertEqual(f_ul.arfcn, 10700)
+            self.assertEqual(f_ul.psc, 321)
+            self.assertEqual(f_ul.payload, body)
+
+        # Ignored channels return None (both raw and post-strip)
+        for ignored_ch in (254, 255, 0x89, 0xF0, self.log_types.RRCLOG_EXTENSION_SIB, self.log_types.RRCLOG_SIB_CONTAINER):
+            self.assertIsNone(
+                self.parsers.parse_wcdma_signalling_message(struct.pack("<BBH", ignored_ch, 0, 0))
+            )
+        # 0x80 | RRCLOG_SIB_CONTAINER with 4-byte ARFCN/PSC header returns None
+        self.assertIsNone(
+            self.parsers.parse_wcdma_signalling_message(
+                struct.pack("<BBH", 0x80 | self.log_types.RRCLOG_SIB_CONTAINER, 0, 0) + b"\x00" * 4
+            )
+        )
+
+        # Truncated cases raise FrameParseError (never struct.error)
+        for bad in (
+            b"",
+            b"\x00\x01\x02",
+            struct.pack("<BBH", 0x80, 0, 4) + b"\x01\x02",
+            struct.pack("<BBH", self.log_types.RRCLOG_SIG_DL_BCCH_BCH, 0, 5) + b"\x01\x02",
+        ):
+            with self.assertRaises(self.parsers.FrameParseError):
+                self.parsers.parse_wcdma_signalling_message(bad)
+
+    def test_parse_gsm_rr_signalling_message_direction_l2_strip_and_bounds(self):
+        # Downlink SDCCH (0x80 bit set => is_uplink=False) with trailing padding
+        raw_dl = struct.pack("<BBB", 0x80 | self.log_types.SDCCH, 0x15, 3) + b"\x06\x1b\x01\x99\x88"
+        frame_dl = self.parsers.parse_gsm_rr_signalling_message(raw_dl)
+        self.assertEqual(frame_dl.raw_channel_type, 0x80 | self.log_types.SDCCH)
+        self.assertEqual(frame_dl.channel_type, self.log_types.SDCCH)
+        self.assertEqual(frame_dl.message_type, 0x15)
+        self.assertFalse(frame_dl.is_uplink)
+        self.assertEqual(frame_dl.payload, b"\x06\x1b\x01")
+
+        # Uplink BCCH strips 1-byte L2 pseudo-length
+        raw_bcch = struct.pack("<BBB", self.log_types.BCCH, 0x00, 3) + b"\x05\x06\x1b\xaa"
+        frame_bcch = self.parsers.parse_gsm_rr_signalling_message(raw_bcch)
+        self.assertTrue(frame_bcch.is_uplink)
+        self.assertEqual(frame_bcch.channel_type, self.log_types.BCCH)
+        self.assertEqual(frame_bcch.payload, b"\x06\x1b")
+
+        # Truncated header, declared length, and short BCCH/CCCH (<2 bytes) raise FrameParseError
+        for bad in (
+            b"\x01\x02",
+            struct.pack("<BBB", self.log_types.SDCCH, 0, 5) + b"\x01\x02",
+            struct.pack("<BBB", self.log_types.BCCH, 0, 1) + b"\x05",
+            struct.pack("<BBB", self.log_types.CCCH, 0, 0),
+        ):
+            with self.assertRaises(self.parsers.FrameParseError):
+                self.parsers.parse_gsm_rr_signalling_message(bad)
+
+    def test_parse_gprs_mac_signalling_message_direction_ignored_and_bounds(self):
+        # Ignored PACKET_CHANNEL_REQUEST and channel 255
+        self.assertIsNone(
+            self.parsers.parse_gprs_mac_signalling_message(
+                struct.pack("<BBB", self.log_types.UL_PACCH_CHANNEL, self.log_types.PACKET_CHANNEL_REQUEST, 0)
+            )
+        )
+        self.assertIsNone(
+            self.parsers.parse_gprs_mac_signalling_message(struct.pack("<BBB", 255, 1, 2) + b"\x01\x02")
+        )
+
+        # Valid UL and DL PACCH with trailing padding
+        ul_raw = struct.pack("<BBB", self.log_types.UL_PACCH_CHANNEL, 0x02, 2) + b"\x11\x22\x33"
+        ul_frame = self.parsers.parse_gprs_mac_signalling_message(ul_raw)
+        self.assertTrue(ul_frame.is_uplink)
+        self.assertEqual(ul_frame.payload, b"\x11\x22")
+
+        dl_raw = struct.pack("<BBB", self.log_types.DL_PACCH_CHANNEL, 0x02, 2) + b"\xaa\xbb"
+        dl_frame = self.parsers.parse_gprs_mac_signalling_message(dl_raw)
+        self.assertFalse(dl_frame.is_uplink)
+        self.assertEqual(dl_frame.payload, b"\xaa\xbb")
+
+        # Truncated header/payload
+        for bad in (b"\x04\x01", struct.pack("<BBB", self.log_types.UL_PACCH_CHANNEL, 0x01, 4) + b"\x01"):
+            with self.assertRaises(self.parsers.FrameParseError):
+                self.parsers.parse_gprs_mac_signalling_message(bad)
+
+    def test_parse_lte_rrc_ota_message_versions_sib_mask_nbiot_and_bounds(self):
+        body = b"\x10\x20\x30\x40\x50\x60"
+
+        # v14 without SIB mask + 4 bytes trailing padding must not falsely shift SIB mask
+        v14_padded = (
+            struct.pack("<BBBBH", 14, 10, 0, 1, 100)
+            + struct.pack("<IHBH", 1850, 123, self.log_types.LTE_DL_DCCH_v14, len(body))
+            + body
+            + b"\x00\x00\x00\x00"
+        )
+        f14 = self.parsers.parse_lte_rrc_ota_message(v14_padded)
+        self.assertEqual(f14.ext_header_ver, 14)
+        self.assertIsNone(f14.nc_rrc_rel)
+        self.assertFalse(f14.has_sib_mask)
+        self.assertIsNone(f14.sib_mask)
+        self.assertEqual(f14.freq, 1850)
+        self.assertEqual(f14.sfn, 123)
+        self.assertEqual(f14.channel_type, self.log_types.LTE_DL_DCCH_v14)
+        self.assertEqual(f14.payload, body)
+
+        # v25 with 8-byte base header and 4-byte SIB mask
+        v25_sib = (
+            struct.pack("<BBBHBH", 25, 15, 0, 7, 2, 200)
+            + struct.pack("<IHBIH", 6300, 456, self.log_types.LTE_BCCH_DL_SCH_v14, 0x00000003, len(body))
+            + body
+        )
+        f25 = self.parsers.parse_lte_rrc_ota_message(v25_sib)
+        self.assertEqual(f25.ext_header_ver, 25)
+        self.assertEqual(f25.nc_rrc_rel, 7)
+        self.assertTrue(f25.has_sib_mask)
+        self.assertEqual(f25.sib_mask, 0x00000003)
+        self.assertEqual(f25.payload, body)
+
+        # NB-IoT channel normalization (LTE_UL_DCCH_NB + 1 -> LTE_UL_DCCH_NB + 1 - 9)
+        nb_ch = self.log_types.LTE_UL_DCCH_NB + 2
+        nb_raw = (
+            struct.pack("<BBBBH", 14, 13, 0, 1, 50)
+            + struct.pack("<IHBH", 1850, 10, nb_ch, 2)
+            + b"\xaa\xbb"
+        )
+        f_nb = self.parsers.parse_lte_rrc_ota_message(nb_raw)
+        self.assertEqual(f_nb.channel_type, nb_ch - 9)
+        self.assertEqual(f_nb.payload, b"\xaa\xbb")
+
+        # Ignored channels 254 / 255 return None
+        for ignored_ch in (254, 255):
+            raw_ign = (
+                struct.pack("<BBBBH", 8, 10, 0, 1, 1)
+                + struct.pack("<IHBH", 1850, 0, ignored_ch, 2)
+                + b"\x00\x00"
+            )
+            self.assertIsNone(self.parsers.parse_lte_rrc_ota_message(raw_ign))
+
+        # Truncated cases raise FrameParseError
+        for bad in (
+            b"\x08\x01\x02",
+            struct.pack("<BBBBH", 25, 0, 0, 0, 1),
+            struct.pack("<BBBBH", 8, 0, 0, 0, 1) + b"\x00" * 4,
+            struct.pack("<BBBBH", 8, 0, 0, 0, 1)
+            + struct.pack("<IHBH", 1850, 0, self.log_types.LTE_DL_DCCH_v0, 20)
+            + b"\x01\x02",
+        ):
+            with self.assertRaises(self.parsers.FrameParseError):
+                self.parsers.parse_lte_rrc_ota_message(bad)
+
+    def test_parse_umts_nas_ota_message_slices_and_validates(self):
+        raw = struct.pack("<BI", 1, 3) + b"\x05\x08\x02\xde\xad"
+        frame = self.parsers.parse_umts_nas_ota_message(raw)
+        self.assertTrue(frame.is_uplink)
+        self.assertEqual(frame.length, 3)
+        self.assertEqual(frame.payload, b"\x05\x08\x02")
+
+        for bad in (b"\x01\x00\x00", struct.pack("<BI", 0, 10) + b"\x01\x02"):
+            with self.assertRaises(self.parsers.FrameParseError):
+                self.parsers.parse_umts_nas_ota_message(bad)
+
+    def test_pcap_and_sib_dumpers_share_single_wcdma_parser_function(self):
+        self.assertIs(
+            self.pcap_mod.parse_wcdma_signalling_message,
+            self.parsers.parse_wcdma_signalling_message,
+        )
+        self.assertIs(
+            self.decoded_sibs_mod.parse_wcdma_signalling_message,
+            self.parsers.parse_wcdma_signalling_message,
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
