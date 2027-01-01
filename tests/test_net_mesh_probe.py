@@ -1160,6 +1160,7 @@ class TestWireGuardAndHtbLogic(unittest.TestCase):
             deck_probe_fn=lambda **_kw: {"healthy": True, "http_status": 200},
             wg_runner=fake_wg_runner,
             htb_runner=lambda **_kw: {"status": "VERIFIED", "reason": "OK"},
+            peer_server_starter=lambda **_kw: {"ok": True, "pid": None, "error": None},
         )
         self.assertEqual(report["status"], "VERIFIED")
         self.assertTrue(report["teardown"]["verification"]["clean"])
@@ -3194,6 +3195,414 @@ class TestTeardownAndDeadmanWatchdog(unittest.TestCase):
         finally:
             signal.signal(signal.SIGINT, orig_sigint)
             signal.signal(signal.SIGTERM, orig_sigterm)
+
+    def test_peer_server_redirects_stderr_to_devnull_and_ignores_client_resets(self) -> None:
+        ip_shim = os.path.join(self.tmpdir, "ip_exec_shim.sh")
+        with open(ip_shim, "w", encoding="utf-8") as fh:
+            fh.write("#!/bin/sh\nshift 3\nexec \"$@\"\n")
+        os.chmod(ip_shim, 0o755)
+
+        runtime_dir = os.path.join(self.tmpdir, "peer_rt")
+        registered_pids: List[int] = []
+        registered_files: List[str] = []
+        sync_snapshots: List[List[int]] = []
+
+        def on_sync() -> None:
+            sync_snapshots.append(list(registered_pids))
+
+        res = peer_server.start_peer_http_server(
+            ip_path=ip_shim,
+            peer_netns="wg-lab-peer-test",
+            bind_host="127.0.0.1",
+            port=0,
+            runtime_dir=runtime_dir,
+            bulk_bytes=262144,
+            startup_timeout_s=5.0,
+            registered_pids=registered_pids,
+            registered_files=registered_files,
+            sync_plan=on_sync,
+        )
+        try:
+            self.assertTrue(res["ok"], f"start_peer_http_server failed: {res}")
+            pid = int(res["pid"])
+            self.assertGreater(pid, 0)
+            self.assertTrue(res.get("run_token"))
+            self.assertIn("--run-token", res["cmd"])
+            self.assertIn(res["run_token"], res["cmd"])
+            # sync_plan must have been invoked right after Popen and again on readiness.
+            self.assertGreaterEqual(len(sync_snapshots), 2)
+            self.assertIn(pid, registered_pids)
+
+            # Verify child fd 2 points to /dev/null and zero extra stderr log files exist.
+            fd2_target = os.readlink(f"/proc/{pid}/fd/2")
+            self.assertEqual(fd2_target, "/dev/null")
+            rt_entries = sorted(os.listdir(runtime_dir))
+            self.assertEqual(rt_entries, [os.path.basename(res["ready_file"])])
+
+            # Trigger abrupt TCP resets (SO_LINGER=0) while downloading bulk payload.
+            port = int(res["port"])
+            for _ in range(3):
+                sock = socket.create_connection(("127.0.0.1", port), timeout=2.0)
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                sock.sendall(
+                    b"GET /ring/bench.bin HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+                )
+                sock.recv(64)
+                sock.close()
+
+            # Server must remain healthy and serve /api/meta cleanly after resets.
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2.0)
+            try:
+                conn.request("GET", "/api/meta")
+                resp = conn.getresponse()
+                self.assertEqual(resp.status, 200)
+                body = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(body["ok"])
+            finally:
+                conn.close()
+
+            # Verify PeerHTTPServer.handle_error ignores client disconnect errors directly.
+            srv = peer_server.create_peer_http_server("127.0.0.1", 0, bulk_bytes=1024)
+            try:
+                for exc_cls in (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                    try:
+                        raise exc_cls("simulated client disconnect")
+                    except OSError:
+                        srv.handle_error(None, ("127.0.0.1", 12345))
+            finally:
+                srv.server_close()
+        finally:
+            if res.get("pid"):
+                plan = teardown.TeardownPlan(
+                    ephemeral_pids=registered_pids,
+                    ephemeral_files=registered_files,
+                    run_token=res.get("run_token"),
+                )
+                teardown.execute_teardown(plan, run_cmd=lambda _c, _t: (0, "", ""))
+
+    def test_start_peer_http_server_early_exit_captures_stderr_and_deregisters_pid(self) -> None:
+        fail_shim = os.path.join(self.tmpdir, "ip_fail_shim.sh")
+        with open(fail_shim, "w", encoding="utf-8") as fh:
+            fh.write("#!/bin/sh\necho 'simulated bind error: EADDRINUSE' >&2\nexit 17\n")
+        os.chmod(fail_shim, 0o755)
+
+        registered_pids: List[int] = []
+        sync_snapshots: List[List[int]] = []
+        res = peer_server.start_peer_http_server(
+            ip_path=fail_shim,
+            peer_netns="wg-lab-peer-early",
+            bind_host="127.0.0.1",
+            port=8400,
+            runtime_dir=self.tmpdir,
+            startup_timeout_s=2.0,
+            registered_pids=registered_pids,
+            sync_plan=lambda: sync_snapshots.append(list(registered_pids)),
+        )
+        self.assertFalse(res["ok"])
+        self.assertIn("simulated bind error: EADDRINUSE", str(res["error"]))
+        self.assertEqual(registered_pids, [])
+        self.assertGreaterEqual(len(sync_snapshots), 2)
+        self.assertEqual(len(sync_snapshots[0]), 1)
+        self.assertEqual(sync_snapshots[-1], [])
+
+    def test_start_peer_http_server_timeout_kills_process_group_and_deregisters_pid(self) -> None:
+        child_pid_file = os.path.join(self.tmpdir, "bg_child.pid")
+        hang_shim = os.path.join(self.tmpdir, "ip_hang_shim.sh")
+        with open(hang_shim, "w", encoding="utf-8") as fh:
+            fh.write(
+                "#!/bin/sh\n"
+                "sleep 30 &\n"
+                f"echo $! > {child_pid_file}\n"
+                "sleep 30\n"
+            )
+        os.chmod(hang_shim, 0o755)
+
+        registered_pids: List[int] = []
+        sync_snapshots: List[List[int]] = []
+        res = peer_server.start_peer_http_server(
+            ip_path=hang_shim,
+            peer_netns="wg-lab-peer-timeout",
+            bind_host="127.0.0.1",
+            port=8400,
+            runtime_dir=self.tmpdir,
+            startup_timeout_s=0.3,
+            registered_pids=registered_pids,
+            sync_plan=lambda: sync_snapshots.append(list(registered_pids)),
+        )
+        self.assertFalse(res["ok"])
+        self.assertIn("did not become ready", str(res["error"]))
+        self.assertEqual(registered_pids, [])
+        self.assertGreaterEqual(len(sync_snapshots), 2)
+        self.assertEqual(len(sync_snapshots[0]), 1)
+        self.assertEqual(sync_snapshots[-1], [])
+
+        # Confirm the grandchild process in the same session process group was also killed.
+        if os.path.exists(child_pid_file):
+            with open(child_pid_file, "r", encoding="utf-8") as fh:
+                bg_pid = int(fh.read().strip())
+            deadline = time.monotonic() + 2.0
+            while teardown._pid_alive(bg_pid) and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertFalse(
+                teardown._pid_alive(bg_pid),
+                "process group grandchild survived startup timeout killpg",
+            )
+
+    def test_execute_teardown_run_token_skips_unrelated_pid_and_kills_matching_pid(self) -> None:
+        script_path = str(REPO_ROOT / "deck" / "lab" / "net_mesh_probe" / "peer_server.py")
+        ready_file = os.path.join(self.tmpdir, "ready_tok.json")
+        run_token = "netmesh-token-verify-9999"
+
+        unrelated = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        matching = subprocess.Popen(
+            [
+                sys.executable,
+                script_path,
+                "--bind",
+                "127.0.0.1",
+                "--port",
+                "0",
+                "--ready-file",
+                ready_file,
+                "--run-token",
+                run_token,
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL,
+            text=True,
+            start_new_session=True,
+        )
+        try:
+            deadline = time.monotonic() + 5.0
+            while not os.path.exists(ready_file) and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertTrue(os.path.exists(ready_file))
+
+            plan = teardown.TeardownPlan(
+                ephemeral_pids=[unrelated.pid, matching.pid],
+                ephemeral_files=[ready_file],
+                run_token=run_token,
+            )
+            res = teardown.execute_teardown(plan, run_cmd=lambda _c, _t: (0, "", ""))
+            verify = teardown.verify_clean_teardown(plan, run_cmd=lambda _c, _t: (1, "", ""))
+
+            self.assertIn(matching.pid, res["terminated_pids"])
+            self.assertNotIn(unrelated.pid, res["terminated_pids"])
+            self.assertFalse(teardown._pid_alive(matching.pid))
+            self.assertTrue(
+                teardown._pid_alive(unrelated.pid),
+                "unrelated process without run_token must NOT be signaled",
+            )
+            self.assertTrue(verify["clean"])
+            self.assertEqual(verify["stale_pids"], [])
+        finally:
+            for p in (unrelated, matching):
+                if p.poll() is None:
+                    p.kill()
+                    p.wait(timeout=2.0)
+
+    def test_deadman_watchdog_pipe_eof_triggers_even_when_parent_pid_still_alive(self) -> None:
+        shim_log = os.path.join(self.tmpdir, "pipe_eof_shim.log")
+        shim_bin = os.path.join(self.tmpdir, "pipe_eof_shim.sh")
+        with open(shim_bin, "w", encoding="utf-8") as fh:
+            fh.write(f"#!/bin/sh\necho \"$@\" >> {shim_log}\nexit 0\n")
+        os.chmod(shim_bin, 0o755)
+
+        trigger_log = os.path.join(self.tmpdir, "pipe_eof_triggered.json")
+        plan = teardown.TeardownPlan(
+            wg_interfaces=["wg-lab0"],
+            ip_path=shim_bin,
+            tc_path=shim_bin,
+            trigger_log_path=trigger_log,
+        )
+        wd = teardown.DeadmanWatchdog(
+            plan,
+            duration_s=30.0,
+            runtime_dir=self.tmpdir,
+            poll_interval_s=0.5,
+        )
+        try:
+            wd.arm()
+            self.assertIsNotNone(wd._pipe_write_fd)
+            write_fd = wd._pipe_write_fd
+            assert write_fd is not None
+            wd._pipe_write_fd = None
+
+            # Close write end while parent_pid (os.getpid()) is STILL ALIVE
+            # (simulates parent death + immediate kernel reuse of parent_pid).
+            t0 = time.monotonic()
+            os.close(write_fd)
+
+            deadline = time.monotonic() + 3.0
+            while not os.path.exists(trigger_log) and time.monotonic() < deadline:
+                time.sleep(0.02)
+            elapsed = time.monotonic() - t0
+
+            self.assertTrue(os.path.exists(trigger_log), "watchdog did not trigger on pipe EOF")
+            self.assertLess(elapsed, 2.5, "pipe EOF should wake watchdog immediately")
+            with open(trigger_log, "r", encoding="utf-8") as fh:
+                payload = json.load(fh)
+            self.assertTrue(payload["triggered"])
+            self.assertEqual(payload["reason"], "parent_exited")
+        finally:
+            wd.disarm()
+
+        # Verify standalone fallback without --parent-pipe-fd still detects dead parent_pid.
+        plan_path = os.path.join(self.tmpdir, "fallback_plan.json")
+        fallback_trigger = os.path.join(self.tmpdir, "fallback_triggered.json")
+        fb_plan = teardown.TeardownPlan(
+            wg_interfaces=["wg-lab0"],
+            ip_path=shim_bin,
+            tc_path=shim_bin,
+            trigger_log_path=fallback_trigger,
+        )
+        with open(plan_path, "w", encoding="utf-8") as fh:
+            json.dump(fb_plan.to_dict(), fh)
+
+        dead_child = subprocess.Popen([sys.executable, "-c", "pass"])
+        dead_child.wait(timeout=2.0)
+        fb_res = teardown.run_deadman_watchdog_loop(
+            parent_pid=dead_child.pid,
+            duration_s=5.0,
+            plan_path=plan_path,
+            poll_interval_s=0.05,
+            parent_pipe_fd=None,
+            run_cmd=lambda _c, _t: (0, "", ""),
+        )
+        self.assertTrue(fb_res["triggered"])
+        self.assertEqual(fb_res["reason"], "parent_exited")
+
+        # Verify real SIGKILL on a parent process triggers pipe-EOF watchdog immediately.
+        sigkill_trigger = os.path.join(self.tmpdir, "sigkill_triggered.json")
+        armed_marker = os.path.join(self.tmpdir, "sigkill_armed.txt")
+        helper_code = (
+            "import sys, time\n"
+            f"sys.path.insert(0, {str(REPO_ROOT)!r})\n"
+            "from deck.lab.net_mesh_probe import teardown\n"
+            f"plan = teardown.TeardownPlan(wg_interfaces=['wg-lab0'], ip_path={shim_bin!r}, tc_path={shim_bin!r}, trigger_log_path={sigkill_trigger!r})\n"
+            f"wd = teardown.DeadmanWatchdog(plan, duration_s=30.0, runtime_dir={self.tmpdir!r}, poll_interval_s=0.5)\n"
+            "wd.arm()\n"
+            f"open({armed_marker!r}, 'w').write('armed')\n"
+            "time.sleep(30)\n"
+        )
+        parent_proc = subprocess.Popen(
+            [sys.executable, "-c", helper_code],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL,
+        )
+        try:
+            deadline = time.monotonic() + 5.0
+            while not os.path.exists(armed_marker) and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertTrue(os.path.exists(armed_marker), "helper parent did not arm watchdog")
+            t_kill = time.monotonic()
+            os.kill(parent_proc.pid, signal.SIGKILL)
+            parent_proc.wait(timeout=2.0)
+
+            deadline = time.monotonic() + 3.0
+            while not os.path.exists(sigkill_trigger) and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertTrue(
+                os.path.exists(sigkill_trigger),
+                "watchdog did not trigger immediately after parent SIGKILL",
+            )
+            self.assertLess(time.monotonic() - t_kill, 2.5)
+            with open(sigkill_trigger, "r", encoding="utf-8") as fh:
+                sk_payload = json.load(fh)
+            self.assertTrue(sk_payload["triggered"])
+            self.assertEqual(sk_payload["reason"], "parent_exited")
+        finally:
+            if parent_proc.poll() is None:
+                parent_proc.kill()
+                parent_proc.wait(timeout=2.0)
+
+    def test_run_probe_gates_stage2b_on_peer_server_ok_and_passes_sync_plan(self) -> None:
+        env_with_opt = {
+            runtime.ENV_RUNTIME_ROOT: self.tmpdir,
+            net_mesh_probe.ENV_OPT_IN: "1",
+        }
+        fake_diag = os.path.join(self.tmpdir, "diag")
+        with open(fake_diag, "w", encoding="utf-8") as fh:
+            fh.write("diag")
+
+        seen_peer_kwargs: Dict[str, Any] = {}
+        htb_called = False
+
+        def fake_peer_server(**kwargs: Any) -> Dict[str, Any]:
+            seen_peer_kwargs.update(kwargs)
+            return {
+                "ok": False,
+                "pid": None,
+                "error": "simulated peer bind failure",
+            }
+
+        def fake_htb(**_kwargs: Any) -> Dict[str, Any]:
+            nonlocal htb_called
+            htb_called = True
+            return {"status": "VERIFIED", "reason": "OK"}
+
+        def fake_run(cmd: Sequence[str], _timeout: float) -> Tuple[int, str, str]:
+            if cmd[1:3] == ["addr", "show"]:
+                return (
+                    0,
+                    "4: rndis0: <UP>\n    inet 10.77.77.2/24 brd 10.77.77.255 scope global rndis0\n",
+                    "",
+                )
+            if cmd[1:3] == ["link", "show"]:
+                return 1, "", "does not exist"
+            if cmd[1:3] == ["netns", "list"]:
+                return 0, "", ""
+            return 0, "", ""
+
+        cfg = probe.ProbeConfig(
+            stage2_active=True,
+            duration_s=10,
+            diag_path=fake_diag,
+            install_signals=False,
+            enable_watchdog=False,
+        )
+        report = probe.run_probe(
+            cfg,
+            env=env_with_opt,
+            which_fn=lambda name: f"/sbin/{name}" if name in ("ip", "tc", "wg", "bridge") else None,
+            run_cmd=fake_run,
+            netlink_probe_fn=lambda: {
+                "available": True,
+                "status": "OK",
+                "reason": "OK",
+                "family_id": 29,
+                "family_name": "wireguard",
+                "detail": "ok",
+            },
+            deck_probe_fn=lambda **_kw: {"healthy": True, "http_status": 200},
+            wg_runner=lambda **_kw: {
+                "status": "VERIFIED",
+                "reason": "OK",
+                "peer_netns": "wg-lab-peer-gate",
+            },
+            peer_server_starter=fake_peer_server,
+            htb_runner=fake_htb,
+        )
+        self.assertFalse(htb_called, "Stage 2B HTB must be skipped when peer_server fails")
+        self.assertTrue(callable(seen_peer_kwargs.get("sync_plan")))
+        self.assertTrue(isinstance(seen_peer_kwargs.get("run_token"), str))
+        self.assertTrue(bool(seen_peer_kwargs.get("run_token")))
+        self.assertEqual(report["status"], "STANDBY")
+        self.assertEqual(report["stage2"]["htb_qos"]["status"], "STANDBY")
+        self.assertTrue(report["stage2"]["htb_qos"]["skipped"])
+        self.assertEqual(
+            report["stage2"]["htb_qos"]["reason"],
+            net_mesh_probe.STANDBY_BENCHMARK_TARGET_UNREACHABLE,
+        )
+        self.assertIn("simulated peer bind failure", report["stage2"]["htb_qos"]["detail"])
 
 
 class TestNonInterferenceAndLocalHttpBenchmark(unittest.TestCase):
