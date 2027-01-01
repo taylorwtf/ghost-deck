@@ -163,11 +163,17 @@ class TestRfWatchdog(unittest.TestCase):
         self.assertTrue(dirty)
         self.assertEqual(
             base["ssid_bss"]["HomeNet"],
-            {"aa:bb:cc:dd:ee:01": 2437, "aa:bb:cc:dd:ee:02": 5180},
+            {
+                "aa:bb:cc:dd:ee:01": {"mhz": 2437, "cipher_tier": None},
+                "aa:bb:cc:dd:ee:02": {"mhz": 5180, "cipher_tier": None},
+            },
         )
         self.assertEqual(base["ssid_bss"]["EmptyNet"], {})
         self.assertEqual(base["ssid_bss"]["CorruptNet"], {})
-        self.assertEqual(base["ssid_bss"]["AlreadyDict"], {"11:22:33:44:55:66": 2462})
+        self.assertEqual(
+            base["ssid_bss"]["AlreadyDict"],
+            {"11:22:33:44:55:66": {"mhz": 2462, "cipher_tier": None}},
+        )
 
         # Running a cycle with initial dirty=True writes the compacted file even with empty wifi table.
         base, alerts, wrote = rf_watchdog.run_cycle(base, [], dirty=dirty)
@@ -176,7 +182,10 @@ class TestRfWatchdog(unittest.TestCase):
             persisted = json.load(f)
         self.assertEqual(
             persisted["ssid_bss"]["HomeNet"],
-            {"aa:bb:cc:dd:ee:01": 2437, "aa:bb:cc:dd:ee:02": 5180},
+            {
+                "aa:bb:cc:dd:ee:01": {"mhz": 2437, "cipher_tier": None},
+                "aa:bb:cc:dd:ee:02": {"mhz": 5180, "cipher_tier": None},
+            },
         )
 
         # Reloading the already-migrated file should report dirty=False.
@@ -198,7 +207,10 @@ class TestRfWatchdog(unittest.TestCase):
         self.assertTrue(wrote)
         self.assertEqual(
             base["ssid_bss"]["CorpWiFi"],
-            {"aa:bb:cc:dd:ee:01": 2412, "aa:bb:cc:dd:ee:02": 2462},
+            {
+                "aa:bb:cc:dd:ee:01": {"mhz": 2412, "cipher_tier": "WPA2"},
+                "aa:bb:cc:dd:ee:02": {"mhz": 2462, "cipher_tier": "WPA2"},
+            },
         )
 
         # Cycles 2..5: identical rows -> no duplicates, no watchdog.json rewrites.
@@ -213,10 +225,16 @@ class TestRfWatchdog(unittest.TestCase):
         ])
         base, alerts, wrote = rf_watchdog.run_cycle(base, alerts, dirty=False)
         self.assertTrue(wrote)
-        self.assertEqual(base["ssid_bss"]["CorpWiFi"]["aa:bb:cc:dd:ee:01"], 2437)
+        self.assertEqual(
+            base["ssid_bss"]["CorpWiFi"]["aa:bb:cc:dd:ee:01"],
+            {"mhz": 2437, "cipher_tier": "WPA2"},
+        )
         with open(self.base_path, "r", encoding="utf-8") as f:
             persisted = json.load(f)
-        self.assertEqual(persisted["ssid_bss"]["CorpWiFi"]["aa:bb:cc:dd:ee:01"], 2437)
+        self.assertEqual(
+            persisted["ssid_bss"]["CorpWiFi"]["aa:bb:cc:dd:ee:01"],
+            {"mhz": 2437, "cipher_tier": "WPA2"},
+        )
 
     def _fetch_events(self, kind=None):
         conn = sqlite3.connect(self.db_path)
@@ -320,12 +338,237 @@ class TestRfWatchdog(unittest.TestCase):
         # Baseline ssid_bss tracking must still record seen BSSIDs regardless of recency.
         self.assertEqual(
             base["ssid_bss"]["StaleBoth"],
-            {"aa:11:00:00:00:01": 2412, "aa:11:00:00:00:02": 2437},
+            {
+                "aa:11:00:00:00:01": {"mhz": 2412, "cipher_tier": "WPA2"},
+                "aa:11:00:00:00:02": {"mhz": 2437, "cipher_tier": "WPA2"},
+            },
         )
         self.assertEqual(
             base["ssid_bss"]["BaselineOnlyPeer"],
-            {"aa:44:00:00:00:01": 2412, "aa:44:00:00:00:02": 2437},
+            {
+                "aa:44:00:00:00:01": {"mhz": 2412, "cipher_tier": None},
+                "aa:44:00:00:00:02": {"mhz": 2437, "cipher_tier": "WPA2"},
+            },
         )
+
+    def test_normalize_base_migrates_legacy_formats_and_deduplicates_multi_ssid_bssids(self):
+        legacy = {
+            "bssids": {
+                "aa:bb:cc:dd:ee:01": {"ssid": "NewNet", "first": 100.0},
+            },
+            "ssid_bss": {
+                "OldNet": {"aa:bb:cc:dd:ee:01": 2412, "aa:bb:cc:dd:ee:02": 2437},
+                "NewNet": [
+                    ["aa:bb:cc:dd:ee:01", 2412],
+                    ["aa:bb:cc:dd:ee:02", 2462],
+                ],
+                "StructuredNet": {
+                    "aa:bb:cc:dd:ee:03": {"mhz": 5180, "cipher_tier": "[WPA2-PSK-CCMP][ESS]", "ts": 99999},
+                },
+            },
+            "ssid_cipher": {
+                "OldNet": "?",
+                "<hidden>": "WPA2",
+                "WeakNet": "OPEN",
+                "GoodNet": "WPA3",
+            },
+        }
+        with open(self.base_path, "w", encoding="utf-8") as f:
+            json.dump(legacy, f)
+
+        base, dirty = rf_watchdog.load_base(self.base_path)
+        self.assertTrue(dirty)
+
+        # Single-SSID ownership invariant: each BSSID appears under at most one SSID.
+        seen_bssids = {}
+        for ssid, entries in base["ssid_bss"].items():
+            for bssid in entries:
+                self.assertNotIn(bssid, seen_bssids, f"Duplicate BSSID {bssid} across SSIDs")
+                seen_bssids[bssid] = ssid
+        # aa:..:01 prefers NewNet per base["bssids"]
+        self.assertEqual(seen_bssids["aa:bb:cc:dd:ee:01"], "NewNet")
+        self.assertNotIn("aa:bb:cc:dd:ee:01", base["ssid_bss"]["OldNet"])
+        self.assertEqual(
+            base["ssid_bss"]["NewNet"]["aa:bb:cc:dd:ee:01"],
+            {"mhz": 2412, "cipher_tier": None},
+        )
+        # Structured record normalized (timestamp stripped, capability classified) and promoted to ssid_cipher.
+        self.assertEqual(
+            base["ssid_bss"]["StructuredNet"]["aa:bb:cc:dd:ee:03"],
+            {"mhz": 5180, "cipher_tier": "WPA2"},
+        )
+        self.assertEqual(
+            base["ssid_cipher"],
+            {"GoodNet": "WPA3", "StructuredNet": "WPA2"},
+        )
+
+        # Persist and reload: second load must report dirty=False.
+        base, _, wrote = rf_watchdog.run_cycle(base, [], dirty=dirty)
+        self.assertTrue(wrote)
+        reloaded, dirty_after = rf_watchdog.load_base(self.base_path)
+        self.assertFalse(dirty_after)
+        self.assertEqual(reloaded["ssid_bss"], base["ssid_bss"])
+        self.assertEqual(reloaded["ssid_cipher"], base["ssid_cipher"])
+
+    def test_active_bssid_rename_evicts_prior_ssid_and_prevents_false_evil_twin(self):
+        t0 = 1_700_000_000.0
+        ap1 = "aa:00:00:00:00:01"
+        ap2 = "00:00:00:00:00:02"  # Sorts before ap1 to test order-independent eviction
+
+        # Cycle 1: ap1 broadcasts OldNet on ch 1 (WPA2).
+        self._insert_wifi([
+            (ap1, "OldNet", 1, 2412, -45, "WPA2", "V", t0 - 60, t0 - 10),
+        ])
+        with mock.patch("rf_watchdog.time.time", return_value=t0):
+            base, alerts, wrote = rf_watchdog.run_cycle({"bssids": {}, "ssid_bss": {}}, [], dirty=False)
+        self.assertTrue(wrote)
+        self.assertIn(ap1, base["ssid_bss"]["OldNet"])
+        self.assertEqual(base["bssids"][ap1]["ssid"], "OldNet")
+
+        # Cycle 2: ap1 renames to NewNet while ap2 takes over OldNet on the same channel.
+        t1 = t0 + 20.0
+        self._insert_wifi([
+            (ap1, "NewNet", 1, 2412, -45, "WPA2", "V", t0 - 60, t1 - 5),
+            (ap2, "OldNet", 1, 2412, -48, "WPA2", "V", t1 - 5, t1 - 5),
+        ])
+        with mock.patch("rf_watchdog.time.time", return_value=t1):
+            base, alerts, wrote = rf_watchdog.run_cycle(base, alerts, dirty=False)
+
+        self.assertTrue(wrote)
+        self.assertEqual([a for a in alerts if a.get("rule") == "EVIL_TWIN"], [])
+        self.assertEqual(self._fetch_events("EVIL_TWIN"), [])
+        self.assertNotIn(ap1, base["ssid_bss"].get("OldNet", {}))
+        self.assertIn(ap1, base["ssid_bss"]["NewNet"])
+        self.assertIn(ap2, base["ssid_bss"]["OldNet"])
+        self.assertEqual(base["bssids"][ap1]["ssid"], "NewNet")
+
+        # Cycle 3: unchanged -> dirty stays False and watchdog.json is not rewritten.
+        with mock.patch("rf_watchdog.time.time", return_value=t1 + 10.0):
+            base, alerts, wrote = rf_watchdog.run_cycle(base, alerts, dirty=False)
+        self.assertFalse(wrote)
+
+    def test_live_cross_channel_cipher_downgrade_emits_deduplicated_evil_twin(self):
+        t0 = 1_700_000_000.0
+        # Legit WPA2 on ch 1 (2412) vs rogue OPEN on ch 11 (2462) — 50 MHz apart.
+        # Also test reversed BSSID sort order (rogue < legit) on a WPA3 SSID with WPA-PSK clone,
+        # and two WPA2 APs 50 MHz apart (must emit 0 alerts).
+        self._insert_wifi([
+            ("aa:00:00:00:00:01", "CorpNet", 1, 2412, -45, "[WPA2-PSK-CCMP][ESS]", "V", t0 - 10, t0 - 5),
+            ("aa:00:00:00:00:02", "CorpNet", 11, 2462, -48, "OPEN", "V", t0 - 10, t0 - 5),
+            ("11:00:00:00:00:01", "Office3", 11, 2462, -48, "WPA-PSK", "V", t0 - 10, t0 - 5),
+            ("ff:00:00:00:00:02", "Office3", 1, 2412, -45, "[RSN-SAE-CCMP][ESS]", "V", t0 - 10, t0 - 5),
+            ("bb:00:00:00:00:01", "MeshNet", 1, 2412, -45, "WPA2", "V", t0 - 10, t0 - 5),
+            ("bb:00:00:00:00:02", "MeshNet", 11, 2462, -48, "WPA2", "V", t0 - 10, t0 - 5),
+        ])
+
+        with mock.patch("rf_watchdog.time.time", return_value=t0):
+            base, alerts, wrote = rf_watchdog.run_cycle({"bssids": {}, "ssid_bss": {}}, [], dirty=False)
+
+        self.assertTrue(wrote)
+        evil_alerts = [a for a in alerts if a.get("rule") == "EVIL_TWIN"]
+        self.assertEqual(len(evil_alerts), 2)
+        evil_keys = {a["key"] for a in evil_alerts}
+        self.assertEqual(
+            evil_keys,
+            {
+                "EVIL_TWIN:CorpNet:aa:00:00:00:00:01:aa:00:00:00:00:02",
+                "EVIL_TWIN:Office3:11:00:00:00:00:01:ff:00:00:00:00:02",
+            },
+        )
+        self.assertTrue(all(a["sev"] == "HIGH" for a in evil_alerts))
+        self.assertEqual(len(self._fetch_events("EVIL_TWIN")), 2)
+        self.assertEqual(base["ssid_cipher"]["CorpNet"], "WPA2")
+        self.assertEqual(base["ssid_cipher"]["Office3"], "WPA3")
+        self.assertEqual(base["ssid_cipher"]["MeshNet"], "WPA2")
+
+        # Cycle 2: unchanged -> no duplicate alerts/events and no watchdog.json rewrite.
+        with mock.patch("rf_watchdog.time.time", return_value=t0 + 10.0):
+            base, alerts, wrote2 = rf_watchdog.run_cycle(base, alerts, dirty=False)
+        self.assertFalse(wrote2)
+        self.assertEqual(len([a for a in alerts if a.get("rule") == "EVIL_TWIN"]), 2)
+        self.assertEqual(len(self._fetch_events("EVIL_TWIN")), 2)
+
+    def test_persisted_baseline_posture_catches_downgrade_when_legit_ap_absent_and_ignores_stale(self):
+        t0 = 1_700_000_000.0
+        legit = "aa:00:00:00:00:01"
+        rogue = "aa:00:00:00:00:09"
+        stale_rogue = "bb:00:00:00:00:09"
+
+        # Cycle 1: legitimate WPA2 AP establishes CorpNet posture; WPA3 AP establishes VaultNet posture.
+        self._insert_wifi([
+            (legit, "CorpNet", 1, 2412, -45, "WPA2", "V", t0 - 10, t0 - 5),
+            ("bb:00:00:00:00:01", "VaultNet", 1, 2412, -45, "WPA3", "V", t0 - 10, t0 - 5),
+        ])
+        with mock.patch("rf_watchdog.time.time", return_value=t0):
+            base, alerts, wrote = rf_watchdog.run_cycle({"bssids": {}, "ssid_bss": {}}, [], dirty=False)
+        self.assertTrue(wrote)
+        self.assertEqual(base["ssid_cipher"]["CorpNet"], "WPA2")
+        self.assertEqual(base["ssid_cipher"]["VaultNet"], "WPA3")
+
+        # Cycle 2 (600s later): legit APs are outside the 300s scan window.
+        # - Active OPEN clone on CorpNet ch 11 -> MUST fire 1 HIGH EVIL_TWIN + 1 events row.
+        # - Historical/offline OPEN row on VaultNet -> MUST NOT fire.
+        t1 = t0 + 600.0
+        self._insert_wifi([
+            (rogue, "CorpNet", 11, 2462, -50, "[ESS]", "V", t1 - 10, t1 - 5),
+            (stale_rogue, "VaultNet", 11, 2462, -50, "OPEN", "V", t0 - 100, t0 - 100),
+        ])
+        with mock.patch("rf_watchdog.time.time", return_value=t1):
+            base, alerts, wrote = rf_watchdog.run_cycle(base, alerts, dirty=False)
+
+        evil_alerts = [a for a in alerts if a.get("rule") == "EVIL_TWIN"]
+        self.assertEqual(len(evil_alerts), 1)
+        self.assertEqual(evil_alerts[0]["sev"], "HIGH")
+        self.assertEqual(evil_alerts[0]["key"], f"EVIL_TWIN:CorpNet:{rogue}:downgrade")
+        self.assertIn("WPA2", evil_alerts[0]["data"])
+        self.assertEqual(len(self._fetch_events("EVIL_TWIN")), 1)
+        # Persisted posture must remain WPA2 (never downgraded by the OPEN clone).
+        self.assertEqual(base["ssid_cipher"]["CorpNet"], "WPA2")
+
+        # Cycle 3: unchanged -> deduplicated and no watchdog.json rewrite.
+        with mock.patch("rf_watchdog.time.time", return_value=t1 + 10.0):
+            base, alerts, wrote3 = rf_watchdog.run_cycle(base, alerts, dirty=False)
+        self.assertFalse(wrote3)
+        self.assertEqual(len([a for a in alerts if a.get("rule") == "EVIL_TWIN"]), 1)
+        self.assertEqual(len(self._fetch_events("EVIL_TWIN")), 1)
+
+    def test_unknown_cipher_never_poisons_posture_and_wd_reset_clears_posture(self):
+        t0 = 1_700_000_000.0
+        ap1 = "aa:00:00:00:00:01"
+        self._insert_wifi([
+            (ap1, "CorpNet", 1, 2412, -45, "WPA2", "V", t0 - 10, t0 - 5),
+            ("cc:00:00:00:00:01", "UnknownOnlyNet", 1, 2412, -55, "?", "V", t0 - 10, t0 - 5),
+        ])
+        with mock.patch("rf_watchdog.time.time", return_value=t0):
+            base, alerts, wrote = rf_watchdog.run_cycle({"bssids": {}, "ssid_bss": {}}, [], dirty=False)
+        self.assertTrue(wrote)
+        self.assertEqual(base["ssid_cipher"], {"CorpNet": "WPA2"})
+        self.assertEqual(base["ssid_bss"]["UnknownOnlyNet"]["cc:00:00:00:00:01"]["cipher_tier"], None)
+
+        # Dumpsys fallback reports "?" for CorpNet -> must preserve WPA2 and not mark dirty.
+        t1 = t0 + 20.0
+        self._insert_wifi([
+            (ap1, "CorpNet", 1, 2412, -45, "?", "V", t0 - 10, t1 - 5),
+        ])
+        with mock.patch("rf_watchdog.time.time", return_value=t1):
+            base, alerts, wrote = rf_watchdog.run_cycle(base, alerts, dirty=False)
+        self.assertEqual(base["ssid_bss"]["CorpNet"][ap1]["cipher_tier"], "WPA2")
+        self.assertEqual(base["ssid_cipher"]["CorpNet"], "WPA2")
+        self.assertEqual([a for a in alerts if a.get("rule") == "EVIL_TWIN"], [])
+
+        # Operator intentionally switches CorpNet to OPEN and triggers WD_RESET.
+        t2 = t1 + 20.0
+        self._insert_wifi([
+            (ap1, "CorpNet", 1, 2412, -45, "OPEN", "V", t0 - 10, t2 - 5),
+        ])
+        with open(self.wd_reset_path, "w", encoding="utf-8") as f:
+            f.write(str(t2))
+        with mock.patch("rf_watchdog.time.time", return_value=t2):
+            base, alerts, wrote = rf_watchdog.run_cycle(base, alerts, dirty=False)
+        self.assertTrue(wrote)
+        self.assertNotIn("CorpNet", base.get("ssid_cipher", {}))
+        self.assertEqual([a for a in alerts if a.get("rule") == "EVIL_TWIN"], [])
+        self.assertEqual(self._fetch_events("EVIL_TWIN"), [])
 
     def test_watchlist_cycle1_ts_and_no_per_key_sqlite_queries(self):
         now_ts = time.time()
@@ -1991,9 +2234,18 @@ class TestRfWatchdogMultiNode(unittest.TestCase):
 
             # Fresh timestamp and frequency must win over stale z-scout peer.
             self.assertAlmostEqual(base["watch_state"]["w:de:ad:be:ef:00:01"]["last"], fresh_ts, places=3)
-            self.assertEqual(base["ssid_bss"]["CafeWiFi"]["aa:00:00:00:00:01"], 2412)
-            self.assertEqual(base["ssid_bss"]["CafeWiFi"]["aa:00:00:00:00:02"], 2412)
-            self.assertEqual(base["ssid_bss"]["WatchedNet"]["de:ad:be:ef:00:01"], 2412)
+            self.assertEqual(
+                base["ssid_bss"]["CafeWiFi"]["aa:00:00:00:00:01"],
+                {"mhz": 2412, "cipher_tier": "WPA2"},
+            )
+            self.assertEqual(
+                base["ssid_bss"]["CafeWiFi"]["aa:00:00:00:00:02"],
+                {"mhz": 2412, "cipher_tier": "WPA2"},
+            )
+            self.assertEqual(
+                base["ssid_bss"]["WatchedNet"]["de:ad:be:ef:00:01"],
+                {"mhz": 2412, "cipher_tier": "WPA2"},
+            )
 
             # Single bulk wifi query invariant (no per-key WHERE bssid queries).
             per_key_queries = [q for q in executed_sql if "WHERE bssid" in q or "where bssid" in q]
@@ -2006,7 +2258,10 @@ class TestRfWatchdogMultiNode(unittest.TestCase):
                 self.assertFalse(wrote)
                 self.assertEqual(replaces, [self.out_path])
                 self.assertAlmostEqual(base["watch_state"]["w:de:ad:be:ef:00:01"]["last"], fresh_ts, places=3)
-                self.assertEqual(base["ssid_bss"]["CafeWiFi"]["aa:00:00:00:00:01"], 2412)
+                self.assertEqual(
+                    base["ssid_bss"]["CafeWiFi"]["aa:00:00:00:00:01"],
+                    {"mhz": 2412, "cipher_tier": "WPA2"},
+                )
 
     def test_multinode_null_last_alongside_fresh_and_null_only_bssid_preserved(self):
         t0 = 1_700_000_000.0
@@ -2028,10 +2283,16 @@ class TestRfWatchdogMultiNode(unittest.TestCase):
         evil_alerts = [a for a in alerts if a.get("rule") == "EVIL_TWIN"]
         self.assertEqual(len(evil_alerts), 1)
         self.assertIn("DualNet", evil_alerts[0]["key"])
-        self.assertEqual(base["ssid_bss"]["DualNet"]["aa:10:00:00:00:01"], 2412)
+        self.assertEqual(
+            base["ssid_bss"]["DualNet"]["aa:10:00:00:00:01"],
+            {"mhz": 2412, "cipher_tier": "WPA2"},
+        )
         self.assertEqual(
             base["ssid_bss"]["NullOnlyNet"],
-            {"bb:10:00:00:00:01": 2412, "bb:10:00:00:00:02": 2412},
+            {
+                "bb:10:00:00:00:01": {"mhz": 2412, "cipher_tier": "WPA2"},
+                "bb:10:00:00:00:02": {"mhz": 2412, "cipher_tier": "WPA2"},
+            },
         )
 
         # Unchanged next cycle must not rewrite watchdog.json.

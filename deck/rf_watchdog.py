@@ -3,7 +3,7 @@
 # Wi-Fi rules (LIVE now): NEW_BSSID, EVIL_TWIN (same SSID, diff BSSID, same/adjacent chan),
 # OPEN_CIPHER on named SSID. LTE rules (armed; active when sim=READY): UNSEEN_PCI_TAC,
 # RAT_DOWNGRADE, RSRP_DROP>15dB. BLE tracker rule dormant (STANDBY_STACK_LOCKED).
-import copy, json, math, os, queue, sqlite3, sys, threading, time, urllib.request
+import copy, json, math, os, queue, re, sqlite3, sys, threading, time, urllib.request
 
 _DECK_DIR = os.path.dirname(os.path.abspath(__file__))
 if _DECK_DIR and _DECK_DIR not in sys.path:
@@ -43,7 +43,59 @@ LOOP_BACKOFF_BASE = 5.0
 LOOP_BACKOFF_MAX = 60.0
 EVIL_TWIN_RECENCY_S = 300
 IGNORED_SSIDS = frozenset({"<hidden>", "<unknown ssid>"})
+STRONG_CIPHER_TIERS = frozenset({"WPA2", "WPA3"})
+WEAK_CIPHER_TIERS = frozenset({"OPEN", "WEP", "WPA-PSK"})
+CIPHER_TIER_RANK = {
+    "OPEN": 1,
+    "WEP": 2,
+    "WPA-PSK": 3,
+    "WPA2": 4,
+    "WPA3": 5,
+}
+_OPEN_CAP_SECURITY_TOKENS = frozenset({"OWE", "EAP", "PSK", "CCMP", "TKIP", "GCMP", "SUITE"})
 _hb = 0
+
+
+def classify_cipher_tier(cipher):
+    """Classify a raw Wi-Fi cipher/capability string into a canonical tier or None."""
+    if not isinstance(cipher, str):
+        return None
+    raw = cipher.strip()
+    if not raw or raw == "?":
+        return None
+    upper = raw.upper()
+    if upper in ("UNKNOWN", "?"):
+        return None
+    tokens = set(re.findall(r"[A-Z0-9]+", upper))
+    if "WPA3" in tokens or "SAE" in tokens:
+        return "WPA3"
+    if "WPA2" in tokens or "RSN" in tokens:
+        return "WPA2"
+    if "WPA" in tokens:
+        return "WPA-PSK"
+    if "WEP" in tokens:
+        return "WEP"
+    if upper in ("OPEN", "NONE") or (
+        "[" in raw and "]" in raw and not (tokens & _OPEN_CAP_SECURITY_TOKENS)
+    ):
+        return "OPEN"
+    return None
+
+
+def _stronger_cipher_tier(a, b):
+    rank_a = CIPHER_TIER_RANK.get(a, 0)
+    rank_b = CIPHER_TIER_RANK.get(b, 0)
+    if rank_a == 0 and rank_b == 0:
+        return None
+    return a if rank_a >= rank_b else b
+
+
+def _normalize_mhz(val):
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    if not math.isfinite(val):
+        return None
+    return val
 
 
 def _is_named_ssid(ssid):
@@ -336,7 +388,7 @@ def ha_push(entity, state, attrs):
 
 
 def normalize_base(base):
-    """Normalize baseline structure and migrate legacy list-formatted ssid_bss entries."""
+    """Normalize baseline structure, migrate legacy ssid_bss entries, and enforce single-SSID BSSID ownership."""
     dirty = False
     if not isinstance(base, dict):
         return {"bssids": {}, "ssid_bss": {}}, True
@@ -346,25 +398,108 @@ def normalize_base(base):
     ssid_bss = base.get("ssid_bss")
     if not isinstance(ssid_bss, dict):
         base["ssid_bss"] = {}
+        ssid_bss = base["ssid_bss"]
         dirty = True
     else:
         for ssid, entries in list(ssid_bss.items()):
             if isinstance(entries, dict):
+                migrated = {}
+                changed = False
+                for bssid, val in entries.items():
+                    if not isinstance(bssid, str) or not bssid:
+                        changed = True
+                        continue
+                    if isinstance(val, dict):
+                        norm_mhz = _normalize_mhz(val.get("mhz"))
+                        norm_tier = classify_cipher_tier(val.get("cipher_tier"))
+                        rec = {"mhz": norm_mhz, "cipher_tier": norm_tier}
+                        if val != rec:
+                            changed = True
+                        migrated[bssid] = rec
+                    elif val is None:
+                        migrated[bssid] = {"mhz": None, "cipher_tier": None}
+                        changed = True
+                    else:
+                        norm_mhz = _normalize_mhz(val)
+                        if norm_mhz is not None:
+                            migrated[bssid] = {"mhz": norm_mhz, "cipher_tier": None}
+                        changed = True
+                if changed:
+                    ssid_bss[ssid] = migrated
+                    dirty = True
+            else:
+                migrated = {}
+                if isinstance(entries, list):
+                    for item in entries:
+                        if (
+                            isinstance(item, (list, tuple))
+                            and len(item) == 2
+                            and isinstance(item[0], str)
+                            and item[0]
+                            and _normalize_mhz(item[1]) is not None
+                        ):
+                            migrated[item[0]] = {"mhz": item[1], "cipher_tier": None}
+                ssid_bss[ssid] = migrated
+                dirty = True
+
+        # Deduplicate BSSIDs appearing under multiple SSIDs (single-SSID ownership invariant).
+        bssid_owners = {}
+        for ssid, entries in ssid_bss.items():
+            for bssid in entries:
+                bssid_owners.setdefault(bssid, []).append(ssid)
+        bssids_map = base.get("bssids") or {}
+        for bssid, ssids in bssid_owners.items():
+            if len(ssids) <= 1:
                 continue
-            migrated = {}
-            if isinstance(entries, list):
-                for item in entries:
-                    if (
-                        isinstance(item, (list, tuple))
-                        and len(item) == 2
-                        and isinstance(item[0], str)
-                        and item[0]
-                        and isinstance(item[1], (int, float))
-                        and not isinstance(item[1], bool)
-                    ):
-                        migrated[item[0]] = item[1]
-            ssid_bss[ssid] = migrated
+            b_info = bssids_map.get(bssid)
+            preferred = b_info.get("ssid") if isinstance(b_info, dict) else None
+            keep_ssid = preferred if preferred in ssids else ssids[-1]
+            for ssid in ssids:
+                if ssid != keep_ssid:
+                    ssid_bss[ssid].pop(bssid, None)
             dirty = True
+
+    # Normalize optional persisted per-SSID strong cipher posture.
+    has_ssid_cipher = "ssid_cipher" in base
+    raw_sc = base.get("ssid_cipher")
+    norm_sc = {}
+    if has_ssid_cipher:
+        if isinstance(raw_sc, dict):
+            for ssid, tier_val in raw_sc.items():
+                if not isinstance(ssid, str) or not _is_named_ssid(ssid):
+                    dirty = True
+                    continue
+                tier = classify_cipher_tier(tier_val)
+                if tier in STRONG_CIPHER_TIERS:
+                    norm_sc[ssid] = _stronger_cipher_tier(norm_sc.get(ssid), tier)
+                    if tier_val != norm_sc[ssid]:
+                        dirty = True
+                else:
+                    dirty = True
+        else:
+            dirty = True
+
+    # Promote any strong cipher_tier already recorded in ssid_bss into ssid_cipher.
+    for ssid, entries in ssid_bss.items():
+        if not isinstance(ssid, str) or not _is_named_ssid(ssid):
+            continue
+        for rec in entries.values():
+            tier = rec.get("cipher_tier") if isinstance(rec, dict) else None
+            if tier in STRONG_CIPHER_TIERS:
+                best = _stronger_cipher_tier(norm_sc.get(ssid), tier)
+                if best != norm_sc.get(ssid):
+                    norm_sc[ssid] = best
+                    dirty = True
+
+    if norm_sc:
+        if not isinstance(raw_sc, dict) or raw_sc != norm_sc:
+            base["ssid_cipher"] = norm_sc
+            dirty = True
+    elif has_ssid_cipher:
+        if raw_sc != {}:
+            base["ssid_cipher"] = {}
+            dirty = True
+
     return base, dirty
 
 
@@ -449,8 +584,9 @@ def run_cycle(base, alerts, dirty=False):
         next_alert_t = {}
     else:
         next_base = copy.deepcopy(base)
+        next_base, norm_dirty = normalize_base(next_base)
         next_alerts = copy.deepcopy(alerts)
-        next_dirty = bool(dirty)
+        next_dirty = bool(dirty) or norm_dirty
         next_alert_t = dict(ALERT_T)
     try:
         with open(STATE) as f:
@@ -470,6 +606,19 @@ def run_cycle(base, alerts, dirty=False):
         )
         ts = time.time()
         wifi_last = {bssid: last for bssid, _, _, _, _, last in rows}
+        wifi_last_ssid = {(bssid, ssid): last for bssid, ssid, _, _, _, last in rows}
+        wifi_cipher_ssid = {
+            (bssid, ssid): classify_cipher_tier(cipher)
+            for bssid, ssid, _, _, cipher, _ in rows
+        }
+        live_strong_peers_by_ssid = {}
+        for bssid, ssid, _, _, cipher, last in rows:
+            if not _is_named_ssid(ssid):
+                continue
+            last_num = _finite_num(last)
+            if last_num is not None and (ts - last_num) < EVIL_TWIN_RECENCY_S:
+                if classify_cipher_tier(cipher) in STRONG_CIPHER_TIERS:
+                    live_strong_peers_by_ssid.setdefault(ssid, set()).add(bssid)
         cells = st.get("cells") or []
         lte_exact_last = {}
         lte_pci_last = {}
@@ -540,6 +689,22 @@ def run_cycle(base, alerts, dirty=False):
         except Exception:
             pass
 
+        # Pass 1: enforce single-SSID ownership before EVIL_TWIN checks so renamed
+        # BSSIDs are evicted from prior ssid_bss buckets regardless of BSSID sort order.
+        for bssid, ssid, _, _, _, _ in rows:
+            if not _is_named_ssid(ssid):
+                continue
+            for other_ssid in list(next_base["ssid_bss"]):
+                if other_ssid != ssid and bssid in next_base["ssid_bss"][other_ssid]:
+                    del next_base["ssid_bss"][other_ssid][bssid]
+                    if not next_base["ssid_bss"][other_ssid]:
+                        del next_base["ssid_bss"][other_ssid]
+                    next_dirty = True
+            existing_bssid = next_base["bssids"].get(bssid)
+            if isinstance(existing_bssid, dict) and existing_bssid.get("ssid") != ssid:
+                existing_bssid["ssid"] = ssid
+                next_dirty = True
+
         for bssid, ssid, mhz, rssi, cipher, last in rows:
             if bssid not in next_base["bssids"]:
                 next_base["bssids"][bssid] = {"ssid": ssid, "first": last}
@@ -556,24 +721,78 @@ def run_cycle(base, alerts, dirty=False):
                     ssid_map = {}
                     next_base["ssid_bss"][ssid] = ssid_map
                     next_dirty = True
-                if last is not None and (ts - last) < EVIL_TWIN_RECENCY_S:
-                    for b2, m2 in ssid_map.items():
-                        if b2 == bssid or m2 is None or mhz is None or abs(m2 - mhz) > 25:
+                tier = classify_cipher_tier(cipher)
+                last_num = _finite_num(last)
+                is_active = last_num is not None and (ts - last_num) < EVIL_TWIN_RECENCY_S
+                if is_active:
+                    for b2, rec2 in ssid_map.items():
+                        if b2 == bssid:
                             continue
-                        b2_last = wifi_last.get(b2)
+                        b2_last = _finite_num(wifi_last_ssid.get((b2, ssid)))
                         if b2_last is None or (ts - b2_last) >= EVIL_TWIN_RECENCY_S:
+                            continue
+                        m2 = rec2.get("mhz") if isinstance(rec2, dict) else _normalize_mhz(rec2)
+                        t2 = wifi_cipher_ssid.get((b2, ssid)) or (
+                            rec2.get("cipher_tier") if isinstance(rec2, dict) else None
+                        )
+                        is_prox = m2 is not None and mhz is not None and abs(m2 - mhz) <= 25
+                        is_downgrade = (
+                            (tier in WEAK_CIPHER_TIERS and t2 in STRONG_CIPHER_TIERS)
+                            or (tier in STRONG_CIPHER_TIERS and t2 in WEAK_CIPHER_TIERS)
+                        )
+                        if not (is_prox or is_downgrade):
                             continue
                         b_lo, b_hi = (bssid, b2) if bssid < b2 else (b2, bssid)
                         key = f"EVIL_TWIN:{ssid}:{b_lo}:{b_hi}"
                         if not any(a.get("key") == key for a in next_alerts):
+                            if is_downgrade:
+                                detail = f"{ssid}: {bssid}@{mhz} vs {b2}@{m2} ({tier} vs {t2})"
+                            else:
+                                detail = f"{ssid}: {bssid}@{mhz} vs {b2}@{m2}"
                             _d = {"ts": now(), "sev": "HIGH", "rule": "EVIL_TWIN",
-                                  "key": key, "data": f"{ssid}: {bssid}@{mhz} vs {b2}@{m2}"}
+                                  "key": key, "data": detail}
                             if fresh("EVIL_TWIN", key, alert_t=next_alert_t):
                                 next_alerts.append(_d)
                                 _insert_event(db, ts, "watchdog", "EVIL_TWIN", _d["data"], has_node_id=events_has_node_id)
-                if ssid_map.get(bssid) != mhz:
-                    ssid_map[bssid] = mhz
+                    if tier in WEAK_CIPHER_TIERS:
+                        live_strong_peers = live_strong_peers_by_ssid.get(ssid, set()) - {bssid}
+                        if not live_strong_peers:
+                            sc_map = next_base.get("ssid_cipher")
+                            persisted_posture = sc_map.get(ssid) if isinstance(sc_map, dict) else None
+                            if persisted_posture not in STRONG_CIPHER_TIERS:
+                                for b2, rec2 in ssid_map.items():
+                                    if b2 == bssid or not isinstance(rec2, dict):
+                                        continue
+                                    r_tier = rec2.get("cipher_tier")
+                                    if r_tier in STRONG_CIPHER_TIERS:
+                                        persisted_posture = _stronger_cipher_tier(persisted_posture, r_tier)
+                            if persisted_posture in STRONG_CIPHER_TIERS:
+                                key = f"EVIL_TWIN:{ssid}:{bssid}:downgrade"
+                                if not any(a.get("key") == key for a in next_alerts):
+                                    _d = {
+                                        "ts": now(),
+                                        "sev": "HIGH",
+                                        "rule": "EVIL_TWIN",
+                                        "key": key,
+                                        "data": f"{ssid}: {bssid}@{mhz} ({tier}) vs baseline {persisted_posture}",
+                                    }
+                                    if fresh("EVIL_TWIN", key, alert_t=next_alert_t):
+                                        next_alerts.append(_d)
+                                        _insert_event(db, ts, "watchdog", "EVIL_TWIN", _d["data"], has_node_id=events_has_node_id)
+                prev_rec = ssid_map.get(bssid)
+                prev_tier = prev_rec.get("cipher_tier") if isinstance(prev_rec, dict) else None
+                new_tier = tier if tier is not None else prev_tier
+                new_rec = {"mhz": _normalize_mhz(mhz), "cipher_tier": new_tier}
+                if prev_rec != new_rec:
+                    ssid_map[bssid] = new_rec
                     next_dirty = True
+                if tier in STRONG_CIPHER_TIERS:
+                    sc_map = next_base.get("ssid_cipher")
+                    cur_posture = sc_map.get(ssid) if isinstance(sc_map, dict) else None
+                    best_posture = _stronger_cipher_tier(cur_posture, tier)
+                    if best_posture != cur_posture:
+                        next_base.setdefault("ssid_cipher", {})[ssid] = best_posture
+                        next_dirty = True
             if cipher in ("OPEN", "WPA-PSK", "?") and _is_named_ssid(ssid):
                 _day = int(ts // 86400)
                 _ce = next_base.get("cipher_evt")
