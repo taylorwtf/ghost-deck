@@ -67,6 +67,7 @@ try:
         lab_runtime_path,
         read_bounded_regular_file,
     )
+    from deck.lab.validation import require_int
 except ImportError:  # pragma: no cover - direct execution fallback
     _repo_root = str(Path(__file__).resolve().parents[3])
     if _repo_root not in sys.path:
@@ -103,6 +104,7 @@ except ImportError:  # pragma: no cover - direct execution fallback
         lab_runtime_path,
         read_bounded_regular_file,
     )
+    from deck.lab.validation import require_int
 
 _PROC_VERSION_RE = re.compile(r"^Linux\s+version\s+(\S+)")
 _PSTORE_PREFIXES = ("console-ramoops", "dmesg-ramoops")
@@ -355,6 +357,9 @@ def run_audit(
     """Execute one opt-in post-boot kernel audit pass and return structured JSON."""
     timestamp = _utc_now_iso()
     source_env = os.environ if env is None else env
+    validated_max_history_bytes = require_int(
+        max_history_bytes, "max_history_bytes", min_value=512, clamp=False
+    )
 
     if not is_opt_in_enabled(source_env):
         return {
@@ -437,7 +442,14 @@ def run_audit(
             resolved_expected_vermagic = EXPECTED_KERNEL_RELEASE
 
         # Check for unsafe symlinks first
-        for candidate in (config_gz_path, modules_path, version_path, pstore_dir, resolved_report):
+        for candidate in (
+            config_gz_path,
+            modules_path,
+            version_path,
+            pstore_dir,
+            resolved_report,
+            resolved_history,
+        ):
             if os.path.islink(os.fspath(candidate)):
                 return {
                     "timestamp_utc": timestamp,
@@ -560,10 +572,10 @@ def run_audit(
 
         writer = RotatingJsonlWriter(
             resolved_history,
-            max_total_bytes=max_history_bytes,
+            max_total_bytes=validated_max_history_bytes,
             backup_count=2,
         )
-        writer.append(
+        append_res = writer.try_append(
             {
                 "timestamp_utc": timestamp,
                 "status": status,
@@ -578,6 +590,8 @@ def run_audit(
                 "failures": failures,
             }
         )
+        if not append_res.ok:
+            report["history_write_error"] = f"{append_res.reason}:{append_res.path}"
         return report
     finally:
         lock.release()
