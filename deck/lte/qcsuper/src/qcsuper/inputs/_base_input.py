@@ -37,6 +37,16 @@ DIAG_OPCODE_ERRORS = (
     DIAG_BAD_TRANS_F,
 )
 
+DIAG_IGNORED_ASYNC_OPCODES = (
+    DIAG_EVENT_REPORT_F,
+    DIAG_TRACE_EVENT_REPORT_F,
+    DIAG_MSG_SMALL_F,
+    DIAG_EXT_MSG_TERSE_XLATE_F,
+    DIAG_QSH_TRACE_PAYLOAD_F,
+)
+
+MAX_MULTI_RADIO_DEPTH = 4
+
 """
     With QCSuper, one or more modules can read/write to a Diag device or
     read from dump files. They do so through exactly one input (USB modem,
@@ -680,7 +690,11 @@ class BaseInput:
         received
     """
 
-    def dispatch_received_diag_packet(self, unframed_diag_packet):
+    def dispatch_received_diag_packet(self, unframed_diag_packet, _depth=0):
+
+        if not unframed_diag_packet:
+            warning('Dismissing empty Diag packet')
+            return
 
         opcode, payload = unframed_diag_packet[0], unframed_diag_packet[1:]
 
@@ -742,7 +756,21 @@ class BaseInput:
         elif opcode == DIAG_MULTI_RADIO_CMD_F:
             # See https://github.com/fgsect/scat/blob/f1538b3/parsers/qualcomm/qualcommparser.py#L331
 
-            self.dispatch_received_diag_packet(payload[7:])
+            if len(payload) < 8:
+                warning(
+                    'Dismissing truncated DIAG_MULTI_RADIO_CMD_F packet of payload size %d (minimum 8)'
+                    % len(payload)
+                )
+                return
+
+            if _depth >= MAX_MULTI_RADIO_DEPTH:
+                warning(
+                    'Dismissing DIAG_MULTI_RADIO_CMD_F packet exceeding max recursion depth (%d)'
+                    % MAX_MULTI_RADIO_DEPTH
+                )
+                return
+
+            self.dispatch_received_diag_packet(payload[7:], _depth=_depth + 1)
 
         elif opcode in (
             DIAG_MSG_F,
@@ -752,6 +780,12 @@ class BaseInput:
             DIAG_QSR4_EXT_MSG_TERSE_F,
         ):  # This is a "message" string
             self.dispatch_diag_message(opcode, payload)
+
+        elif opcode in DIAG_IGNORED_ASYNC_OPCODES:
+            debug(
+                '[<] Ignoring asynchronous Diag packet %s of length %d'
+                % (message_id_to_name.get(opcode, opcode), len(payload))
+            )
 
         else:  # This is a "response"
             self.dispatch_diag_response(unframed_diag_packet)

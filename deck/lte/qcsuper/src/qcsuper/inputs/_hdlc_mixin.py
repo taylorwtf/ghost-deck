@@ -68,16 +68,13 @@ class HdlcMixin:
 
     def hdlc_decapsulate(self, payload) -> bytes:
 
-        # Check the message length
+        # Validate and remove the trailer
 
-        if len(payload) < 3:
-            error('Too short Diag frame received')
+        if not payload or payload[-1:] != self.TRAILER_CHAR:
+            warning('Ignoring Diag frame missing HDLC trailer')
 
             raise self.InvalidFrameError
 
-        # Remove the trailer
-
-        assert payload[-1:] == self.TRAILER_CHAR
         payload = payload[:-1]
 
         # Unescape the message
@@ -90,6 +87,14 @@ class HdlcMixin:
             bytes([self.ESCAPE_CHAR[0], self.ESCAPE_CHAR[0] ^ 0x20]),
             self.ESCAPE_CHAR,
         )
+
+        # Check the message length after stripping trailer and unescaping
+        # (at least 1 byte of payload + 2 bytes of CRC-16)
+
+        if len(payload) < 3:
+            error('Too short Diag frame received')
+
+            raise self.InvalidFrameError
 
         # Check the CRC16
 
