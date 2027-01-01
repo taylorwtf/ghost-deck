@@ -52,6 +52,12 @@
 		#size-cells = <2>;
 		ranges;
 
+		/* UNVERIFIED: confirm mpss_mem base address and size from downstream TB-X704V DTB */
+		mpss_mem: mpss@86800000 {
+			reg = <0x0 0x86800000 0x0 0x05800000>;
+			no-map;
+		};
+
 		/* UNVERIFIED: confirm ramoops/pstore address on TB-X704V */
 		ramoops@9ff00000 {
 			compatible = "ramoops";
@@ -235,6 +241,19 @@
 
 &wcnss_iris {
 	compatible = "qcom,wcn3680"; /* UNVERIFIED: confirm WCN3680B vs WCN3660B on TB-X704V */
+};
+
+/*
+ * Modem Peripheral Subsystem (MPSS / Q6V5) for mainline QRTR/QMI LTE bringup.
+ * UNVERIFIED: Confirm mpss_mem reserved-memory region, regulator rails, and
+ *             on-device /firmware/image/modem.mdt PIL loading on Linux 7.3.0.
+ * NO PROPRIETARY BLOBS: firmware-name references on-device firmware only.
+ */
+&mpss {
+	status = "okay";
+
+	memory-region = <&mpss_mem>;
+	firmware-name = "qcom/msm8953/modem.mdt"; /* UNVERIFIED: confirm on-device modem PIL path */
 };
 
 /*
