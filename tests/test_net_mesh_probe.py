@@ -1482,6 +1482,227 @@ class TestWireGuardAndHtbLogic(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_tos_http_connection_preconnect_stop_event_guards(self) -> None:
+        # 1. stop_event already set before connect() -> ECANCELED before getaddrinfo().
+        stop_before = threading.Event()
+        stop_before.set()
+        conn = htb_qos._TosHTTPConnection(
+            "127.0.0.1",
+            80,
+            timeout=1.0,
+            stop_event=stop_before,
+        )
+        with mock.patch.object(
+            htb_qos.socket,
+            "getaddrinfo",
+            side_effect=AssertionError("getaddrinfo should not be called"),
+        ):
+            with self.assertRaises(OSError) as cm:
+                conn.connect()
+        self.assertEqual(cm.exception.errno, errno.ECANCELED)
+        self.assertIsNone(conn.sock)
+
+        # 2. stop_event set inside _on_socket(sock) before sock.connect(sa):
+        #    socket is closed, _on_socket(None) is called, and TCP connect is never attempted.
+        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(4)
+        port = listener.getsockname()[1]
+        try:
+            stop_in_cb = threading.Event()
+            seen_socks: List[Optional[socket.socket]] = []
+
+            def _on_sock_cancel(sock: Optional[socket.socket]) -> None:
+                seen_socks.append(sock)
+                if sock is not None:
+                    stop_in_cb.set()
+
+            conn2 = htb_qos._TosHTTPConnection(
+                "127.0.0.1",
+                port,
+                timeout=1.0,
+                stop_event=stop_in_cb,
+                _on_socket=_on_sock_cancel,
+            )
+            with self.assertRaises(OSError) as cm2:
+                conn2.connect()
+            self.assertEqual(cm2.exception.errno, errno.ECANCELED)
+            self.assertIsNone(conn2.sock)
+            self.assertEqual(len(seen_socks), 2)
+            self.assertIsNotNone(seen_socks[0])
+            self.assertEqual(seen_socks[0].fileno(), -1)
+            self.assertIsNone(seen_socks[1])
+
+            listener.settimeout(0.05)
+            with self.assertRaises(socket.timeout):
+                c, _ = listener.accept()
+                c.close()
+
+            # 3. stop_event becomes set right after sock.connect(sa):
+            #    closes sock, clears _on_socket(None), leaves conn.sock None, raises ECANCELED.
+            stop_after = threading.Event()
+            seen_after: List[Optional[socket.socket]] = []
+            real_socket_cls = socket.socket
+
+            class _CancelAfterConnectSocket(real_socket_cls):
+                def connect(self, address: Any) -> None:
+                    super().connect(address)
+                    stop_after.set()
+
+            conn3 = htb_qos._TosHTTPConnection(
+                "127.0.0.1",
+                port,
+                timeout=1.0,
+                stop_event=stop_after,
+                _on_socket=seen_after.append,
+            )
+            with mock.patch.object(htb_qos.socket, "socket", _CancelAfterConnectSocket):
+                with self.assertRaises(OSError) as cm3:
+                    conn3.connect()
+            self.assertEqual(cm3.exception.errno, errno.ECANCELED)
+            self.assertIsNone(conn3.sock)
+            self.assertEqual(len(seen_after), 2)
+            self.assertIsNotNone(seen_after[0])
+            self.assertEqual(seen_after[0].fileno(), -1)
+            self.assertIsNone(seen_after[1])
+        finally:
+            listener.close()
+
+    def test_abort_bulk_socket_enotconn_fallback_and_preconnect_race(self) -> None:
+        # 1. Unconnected TCP socket: shutdown(SHUT_RDWR) raises ENOTCONN -> fallback closes fd.
+        unconn = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            with self.assertRaises(OSError) as cm:
+                unconn.shutdown(socket.SHUT_RDWR)
+            self.assertEqual(cm.exception.errno, errno.ENOTCONN)
+
+            htb_qos._abort_bulk_socket(unconn)
+            self.assertEqual(unconn.fileno(), -1)
+
+            # Already-closed socket suppresses EBADF without raising.
+            htb_qos._abort_bulk_socket(unconn)
+        finally:
+            try:
+                unconn.close()
+            except OSError:
+                pass
+
+        # 2. Connected socket: uses shutdown(SHUT_RDWR) without closing the fd.
+        s1, s2 = socket.socketpair()
+        try:
+            htb_qos._abort_bulk_socket(s1)
+            self.assertNotEqual(s1.fileno(), -1)
+            s2.settimeout(0.5)
+            self.assertEqual(s2.recv(16), b"")
+        finally:
+            s1.close()
+            s2.close()
+
+        # 3. _set_active_bulk_socket when stop_bulk is already set closes unconnected socket
+        #    and does not retain it; measure_control_and_bulk_phase completes with worker_stopped.
+        ctrl_srv = peer_server.create_peer_http_server("127.0.0.1", 0, bulk_bytes=4096)
+        ctrl_port = ctrl_srv.server_address[1]
+        ctrl_thread = threading.Thread(target=ctrl_srv.serve_forever, daemon=True)
+        ctrl_thread.start()
+
+        captured_callback: List[Callable[[Optional[socket.socket]], None]] = []
+        real_tos_cls = htb_qos._TosHTTPConnection
+
+        class _CapturingTosHTTPConnection(real_tos_cls):
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                cb = kwargs.get("_on_socket")
+                if cb is not None and not captured_callback:
+                    captured_callback.append(cb)
+                super().__init__(*args, **kwargs)
+
+        try:
+            with mock.patch.object(htb_qos, "_TosHTTPConnection", _CapturingTosHTTPConnection):
+                phase = htb_qos.measure_control_and_bulk_phase(
+                    control_url=f"http://127.0.0.1:{ctrl_port}/api/meta",
+                    bulk_url=f"http://127.0.0.1:{ctrl_port}/ring/bench.bin",
+                    samples=2,
+                    timeout=1.0,
+                )
+            self.assertEqual(phase["status"], "OK")
+            self.assertTrue(phase["bulk"]["worker_stopped"])
+            self.assertEqual(phase["bulk"]["errors"], 0)
+
+            # After phase returns, stop_bulk is set; registering an unconnected socket
+            # must immediately close it via ENOTCONN fallback.
+            self.assertEqual(len(captured_callback), 1)
+            late_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                captured_callback[0](late_sock)
+                self.assertEqual(late_sock.fileno(), -1)
+            finally:
+                try:
+                    late_sock.close()
+                except OSError:
+                    pass
+        finally:
+            ctrl_srv.shutdown()
+            ctrl_srv.server_close()
+
+    def test_tos_http_connection_multi_address_getaddrinfo_aborts_on_stop_event(self) -> None:
+        # 1. stop_event becomes set during first address attempt -> breaks out of loop,
+        #    never attempts the second resolved address.
+        stop_ev = threading.Event()
+        attempted_addrs: List[Any] = []
+        fake_addrs = [
+            (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("127.0.0.1", 1)),
+            (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("127.0.0.1", 2)),
+        ]
+        real_socket_cls = socket.socket
+
+        class _FirstAddrCancelsSocket(real_socket_cls):
+            def connect(self, address: Any) -> None:
+                attempted_addrs.append(address)
+                stop_ev.set()
+                raise OSError(errno.ETIMEDOUT, "simulated connect timeout")
+
+        conn = htb_qos._TosHTTPConnection(
+            "dual-addr.local",
+            8400,
+            timeout=0.5,
+            stop_event=stop_ev,
+        )
+        with (
+            mock.patch.object(htb_qos.socket, "getaddrinfo", return_value=fake_addrs),
+            mock.patch.object(htb_qos.socket, "socket", _FirstAddrCancelsSocket),
+        ):
+            with self.assertRaises(OSError) as cm:
+                conn.connect()
+        self.assertEqual(cm.exception.errno, errno.ETIMEDOUT)
+        self.assertEqual(attempted_addrs, [("127.0.0.1", 1)])
+        self.assertIsNone(conn.sock)
+
+        # 2. stop_event set right after getaddrinfo() returns -> zero sockets created.
+        stop_post_gai = threading.Event()
+
+        def _gai_sets_stop(*_args: Any, **_kwargs: Any) -> List[Any]:
+            stop_post_gai.set()
+            return fake_addrs
+
+        conn2 = htb_qos._TosHTTPConnection(
+            "dual-addr.local",
+            8400,
+            timeout=0.5,
+            stop_event=stop_post_gai,
+        )
+        with (
+            mock.patch.object(htb_qos.socket, "getaddrinfo", side_effect=_gai_sets_stop),
+            mock.patch.object(
+                htb_qos.socket,
+                "socket",
+                side_effect=AssertionError("socket should not be created after stop_event"),
+            ),
+        ):
+            with self.assertRaises(OSError) as cm2:
+                conn2.connect()
+        self.assertEqual(cm2.exception.errno, errno.ECANCELED)
+        self.assertIsNone(conn2.sock)
+
     def test_measure_single_http_get_stop_event_pre_first_byte_and_stalled_server(self) -> None:
         # 1. stop_event already set before opening connection -> zero bytes, no error.
         already_stopped = threading.Event()
