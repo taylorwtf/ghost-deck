@@ -804,7 +804,12 @@ function makeEnv(metaToken, fetchImpl) {
     if (tok === "good-token-999") {
       return Promise.resolve({ ok: true, status: 200, text: () => Promise.resolve("// ok") });
     }
-    return Promise.resolve({ ok: false, status: 401, text: () => Promise.resolve('{"ok":false}') });
+    return Promise.resolve({
+      ok: false,
+      status: 401,
+      headers: new Headers({ "WWW-Authenticate": 'Bearer realm="ghost-deck"' }),
+      text: () => Promise.resolve('{"ok":false}'),
+    });
   };
   const env2 = makeEnv("", baseFetch2);
   assert.notStrictEqual(env2.sandbox.window.fetch, baseFetch2, "window.fetch must be wrapped even when no token is present");
@@ -939,7 +944,12 @@ function makeEnv(metaToken, fetchImpl) {
     if (attempt5 === 1) {
       return Promise.resolve({ ok: false, status: 500, text: () => Promise.resolve("err") });
     }
-    return Promise.resolve({ ok: false, status: 401, text: () => Promise.resolve('{"ok":false}') });
+    return Promise.resolve({
+      ok: false,
+      status: 401,
+      headers: new Headers({ "WWW-Authenticate": 'Bearer realm="ghost-deck"' }),
+      text: () => Promise.resolve('{"ok":false}'),
+    });
   });
   await flushMicrotasks();
   assert(env5.elements["deckMapLoadStatus"], "Initial 500 must show #deckMapLoadStatus");
@@ -960,6 +970,46 @@ function makeEnv(metaToken, fetchImpl) {
   }
   await flushMicrotasks();
   assert.strictEqual(attempt5, 2, "No further apartment-map.js fetches may occur after HTTP 401");
+
+  // 6. HTTP 401 on apartment-map.js without Deck realm (missing header or foreign realm)
+  //    must NOT open deckAuthOverlay; it must retry with backoff and recover on HTTP 200.
+  let attempt6 = 0;
+  const env6 = makeEnv("tok-valid-123", () => {
+    attempt6 += 1;
+    if (attempt6 === 1) {
+      return Promise.resolve({ ok: false, status: 401, headers: new Headers(), text: () => Promise.resolve("unauth") });
+    }
+    if (attempt6 === 2) {
+      return Promise.resolve({
+        ok: false,
+        status: 401,
+        headers: new Headers({ "WWW-Authenticate": 'Bearer realm="home-assistant"' }),
+        text: () => Promise.resolve("ha unauth"),
+      });
+    }
+    return Promise.resolve({ ok: true, status: 200, headers: new Headers(), text: () => Promise.resolve("// recovered") });
+  });
+  await flushMicrotasks();
+  assert.strictEqual(attempt6, 1);
+  assert.strictEqual(env6.elements["deckAuthOverlay"], undefined, "401 without WWW-Authenticate on apartment-map.js must not open deckAuthOverlay");
+  assert(env6.elements["deckMapLoadStatus"], "Non-deck 401 on apartment-map.js must show #deckMapLoadStatus");
+  assert(env6.elements["deckMapLoadStatus"].textContent.includes("HTTP 401"), "Status must report HTTP 401");
+  assert.strictEqual(env6.getTimers().length, 1);
+  assert.strictEqual(env6.getTimers()[0].ms, 2000);
+
+  env6.runTimer(env6.getTimers()[0].id);
+  await flushMicrotasks();
+  assert.strictEqual(attempt6, 2);
+  assert.strictEqual(env6.elements["deckAuthOverlay"], undefined, "401 with foreign realm on apartment-map.js must not open deckAuthOverlay");
+  assert.strictEqual(env6.getTimers().length, 1);
+  assert.strictEqual(env6.getTimers()[0].ms, 4000);
+
+  env6.runTimer(env6.getTimers()[0].id);
+  await flushMicrotasks();
+  assert.strictEqual(attempt6, 3);
+  assert.strictEqual(env6.elements["deckAuthOverlay"], undefined);
+  assert.strictEqual(env6.elements["deckMapLoadStatus"], undefined, "#deckMapLoadStatus must be removed after recovery");
+  assert.strictEqual(env6.scripts.length, 1, "Bundle must mount after recovering from non-deck 401");
 })().catch((err) => {
   console.error(err);
   process.exit(1);

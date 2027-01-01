@@ -379,7 +379,7 @@ if (typeof Blob !== "undefined" && !Blob.prototype.text) {
       .then(function (r) {
         if (settled || mapLoaded || attemptGen !== loadGeneration) return null;
         if (!r) throw new Error("empty response");
-        if (r.status === 401) {
+        if (isDeckAuthChallenge(r)) {
           settled = true;
           clearDeadline();
           clearRetryTimer();
