@@ -6691,6 +6691,169 @@ def get_rfmap_snapshot(now=None, out_dir=None, max_stale_s=None):
 # --- END READ-ONLY /api/rfmap STATUS ---
 
 
+# --- BEGIN READ-ONLY /api/lab/wifi_motion STATUS ---
+WIFI_MOTION_STATE_FILE = None
+WIFI_MOTION_MAX_STALE_S = 10.0
+WIFI_MOTION_FUTURE_SKEW_S = 5.0
+
+
+def _wifi_motion_import_modules():
+    """Import wifi_motion_lab and runtime helpers offline using stdlib-only paths."""
+    repo_root = os.path.dirname(DECK_DIR)
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
+    from deck.lab import wifi_motion_lab
+    from deck.lab import runtime as lab_runtime
+    return wifi_motion_lab, lab_runtime
+
+
+def _wifi_motion_resolve_state_path(lab_runtime=None):
+    if WIFI_MOTION_STATE_FILE is not None:
+        return str(WIFI_MOTION_STATE_FILE)
+    if lab_runtime is not None:
+        return str(lab_runtime.lab_runtime_path("wifi_motion_lab", "wifi_motion_state.json"))
+    env_root = os.environ.get("DECK_LAB_RUNTIME_ROOT", "").strip()
+    if env_root:
+        return os.path.join(env_root, "wifi_motion_lab", "wifi_motion_state.json")
+    return "/data/local/lab/wifi_motion_lab/wifi_motion_state.json"
+
+
+def _wifi_motion_finite_float(value):
+    if value is None or isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    v = float(value)
+    return v if math.isfinite(v) else None
+
+
+def get_wifi_motion_snapshot(now=None, state_path=None, max_stale_s=None):
+    """Return normalized, read-only stationary RF motion state from wifi_motion_state.json.
+
+    Calls deck.lab.wifi_motion_lab.read_motion_state() without ever starting or
+    mutating lab daemons. Returns STANDBY with null live metrics whenever the
+    state file is missing, unreadable, malformed, or stale.
+    """
+    ts_now = time.time() if now is None else float(now)
+    stale_limit = WIFI_MOTION_MAX_STALE_S if max_stale_s is None else float(max_stale_s)
+    try:
+        wifi_motion_lab, lab_runtime = _wifi_motion_import_modules()
+        resolved_path = str(state_path) if state_path is not None else _wifi_motion_resolve_state_path(lab_runtime)
+        raw = wifi_motion_lab.read_motion_state(resolved_path)
+    except Exception as exc:
+        LOGGER.exception("wifi_motion read_motion_state failed; falling back to STANDBY")
+        return {
+            "ok": True,
+            "state": "STANDBY",
+            "link_status": "STANDBY",
+            "reason": f"STATE_READ_ERROR:{type(exc).__name__}",
+            "source": "none",
+            "sensing_mode": "standby",
+            "stale": False,
+            "age_s": None,
+            "ts": None,
+            "ts_epoch": None,
+            "bssid": None,
+            "ambient_bssid_count": 0,
+            "rssi_dbm": None,
+            "ewma_dbm": None,
+            "variance": None,
+            "std_dbm": None,
+            "z_score": None,
+        }
+
+    if not isinstance(raw, dict):
+        raw = {}
+
+    raw_state = str(raw.get("state") or "STANDBY").upper()
+    reason = str(raw.get("reason") or "STANDBY")
+    link_status = str(raw.get("link_status") or "STANDBY")
+    source = str(raw.get("source") or "none")
+    sensing_mode = str(raw.get("sensing_mode") or "standby")
+    bssid = raw.get("bssid") if isinstance(raw.get("bssid"), str) else None
+    raw_amb = raw.get("ambient_bssid_count", 0)
+    ambient_bssid_count = int(raw_amb) if isinstance(raw_amb, int) and not isinstance(raw_amb, bool) and raw_amb >= 0 else 0
+
+    ts_epoch = _wifi_motion_finite_float(raw.get("ts_epoch"))
+    ts_str = raw.get("ts") if isinstance(raw.get("ts"), str) else None
+    age_s = None
+    stale = False
+    if ts_epoch is not None:
+        delta = ts_now - ts_epoch
+        if delta < -WIFI_MOTION_FUTURE_SKEW_S:
+            stale = True
+        else:
+            age_s = round(max(0.0, delta), 2)
+            stale = age_s > stale_limit
+    elif raw_state in ("STILL", "MOTION"):
+        stale = True
+
+    if raw_state not in ("STILL", "MOTION", "STANDBY"):
+        raw_state = "STANDBY"
+        reason = "INVALID_STATE"
+
+    if raw_state in ("STILL", "MOTION") and stale:
+        return {
+            "ok": True,
+            "state": "STANDBY",
+            "link_status": "STANDBY",
+            "reason": "STALE_STATE",
+            "source": source,
+            "sensing_mode": sensing_mode,
+            "stale": True,
+            "age_s": age_s,
+            "ts": ts_str,
+            "ts_epoch": ts_epoch,
+            "bssid": bssid,
+            "ambient_bssid_count": ambient_bssid_count,
+            "rssi_dbm": None,
+            "ewma_dbm": None,
+            "variance": None,
+            "std_dbm": None,
+            "z_score": None,
+        }
+
+    if raw_state == "STANDBY":
+        return {
+            "ok": True,
+            "state": "STANDBY",
+            "link_status": link_status,
+            "reason": reason,
+            "source": source,
+            "sensing_mode": sensing_mode,
+            "stale": stale,
+            "age_s": age_s,
+            "ts": ts_str,
+            "ts_epoch": ts_epoch,
+            "bssid": bssid,
+            "ambient_bssid_count": ambient_bssid_count,
+            "rssi_dbm": None,
+            "ewma_dbm": None,
+            "variance": None,
+            "std_dbm": None,
+            "z_score": None,
+        }
+
+    return {
+        "ok": True,
+        "state": raw_state,
+        "link_status": link_status,
+        "reason": reason,
+        "source": source,
+        "sensing_mode": sensing_mode,
+        "stale": False,
+        "age_s": age_s,
+        "ts": ts_str,
+        "ts_epoch": ts_epoch,
+        "bssid": bssid,
+        "ambient_bssid_count": ambient_bssid_count,
+        "rssi_dbm": _wifi_motion_finite_float(raw.get("rssi_dbm")),
+        "ewma_dbm": _wifi_motion_finite_float(raw.get("ewma_dbm")),
+        "variance": _wifi_motion_finite_float(raw.get("variance")),
+        "std_dbm": _wifi_motion_finite_float(raw.get("std_dbm")),
+        "z_score": _wifi_motion_finite_float(raw.get("z_score")),
+    }
+# --- END READ-ONLY /api/lab/wifi_motion STATUS ---
+
+
 class H(BaseHTTPRequestHandler):
     timeout = DEFAULT_REQUEST_TIMEOUT
 
@@ -7530,6 +7693,12 @@ class H(BaseHTTPRequestHandler):
         elif path_only == "/api/rfmap":
             try:
                 self._send(200, json.dumps(get_rfmap_snapshot()))
+            except Exception:
+                LOGGER.exception("API error on %s", path_only)
+                self._send_json_error(500, "internal server error")
+        elif path_only == "/api/lab/wifi_motion":
+            try:
+                self._send(200, json.dumps(get_wifi_motion_snapshot(), allow_nan=False))
             except Exception:
                 LOGGER.exception("API error on %s", path_only)
                 self._send_json_error(500, "internal server error")

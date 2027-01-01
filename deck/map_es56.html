@@ -122,6 +122,10 @@ if (typeof Blob !== "undefined" && !Blob.prototype.text) {
       url.indexOf(location.origin + "/api/rfmap?") === 0 ||
       url === "/api/rfmap" ||
       url.indexOf("/api/rfmap?") === 0 ||
+      url === location.origin + "/api/lab/wifi_motion" ||
+      url.indexOf(location.origin + "/api/lab/wifi_motion?") === 0 ||
+      url === "/api/lab/wifi_motion" ||
+      url.indexOf("/api/lab/wifi_motion?") === 0 ||
       url === "apartment-map.js" ||
       url.indexOf("apartment-map.js?") === 0
     );

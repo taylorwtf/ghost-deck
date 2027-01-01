@@ -402,6 +402,39 @@ const STYLE = `
 .amap .rfmap-gate .gs-blocked{color:#f59e0b}
 .amap .rfmap-gate .gs-fail{color:${P.bad}}
 .amap .rfmap-note{font-size:0.625rem;color:${P.faint};line-height:1.35;margin:0}
+.amap button.rfmotion-btn{position:absolute;top:14px;left:14px;z-index:4;min-height:44px;height:auto;font-size:0.75rem;letter-spacing:.14em;font-weight:600;background:rgba(13,19,28,.88)}
+.amap button.rfmotion-btn .rfmdot{width:8px;height:8px;border-radius:50%;background:#475569;flex:0 0 auto;display:inline-block}
+.amap button.rfmotion-btn.on{border-color:#22d3ee;color:#67e8f9;background:rgba(34,211,238,.12);box-shadow:0 0 12px rgba(34,211,238,.22)}
+.amap button.rfmotion-btn.on .rfmdot{background:#94a3b8}
+.amap button.rfmotion-btn.on.st-still{border-color:#34d399;color:#6ee7b7;background:rgba(16,185,129,.12);box-shadow:0 0 12px rgba(16,185,129,.22)}
+.amap button.rfmotion-btn.on.st-still .rfmdot{background:#34d399;box-shadow:0 0 6px #34d399}
+.amap button.rfmotion-btn.on.st-motion{border-color:#f59e0b;color:#fde68a;background:rgba(245,158,11,.16);box-shadow:0 0 14px rgba(245,158,11,.30)}
+.amap button.rfmotion-btn.on.st-motion .rfmdot{background:#f59e0b;box-shadow:0 0 8px #f59e0b}
+.amap #gRfMotion{pointer-events:none}
+.amap .rfmotion-ring-outer{pointer-events:none;transition:fill-opacity .2s,stroke-opacity .2s}
+.amap .rfmotion-ring-outer.st-motion{fill:#f59e0b;fill-opacity:.18;stroke:#fbbf24;stroke-width:3;stroke-opacity:.95}
+.amap .rfmotion-ring-outer.st-still{fill:#10b981;fill-opacity:.09;stroke:#34d399;stroke-width:2;stroke-opacity:.82}
+.amap .rfmotion-ring-outer.st-standby{fill:#94a3b8;fill-opacity:.04;stroke:#64748b;stroke-width:1.8;stroke-dasharray:6 5;stroke-opacity:.8}
+.amap .rfmotion-ring-inner{pointer-events:none}
+.amap .rfmotion-ring-inner.st-motion{fill:#f59e0b;fill-opacity:.22;stroke:#fde68a;stroke-width:2;stroke-opacity:.95}
+.amap .rfmotion-ring-inner.st-still{fill:#10b981;fill-opacity:.14;stroke:#6ee7b7;stroke-width:1.6;stroke-opacity:.85}
+.amap .rfmotion-ring-inner.st-standby{fill:#64748b;fill-opacity:.08;stroke:#94a3b8;stroke-width:1.4;stroke-dasharray:4 4;stroke-opacity:.8}
+.amap .rfmotion-dot{pointer-events:none}
+.amap .rfmotion-dot.st-motion{fill:#fbbf24;stroke:#05070B;stroke-width:2}
+.amap .rfmotion-dot.st-still{fill:#34d399;stroke:#05070B;stroke-width:2}
+.amap .rfmotion-dot.st-standby{fill:#94a3b8;stroke:#05070B;stroke-width:2}
+.amap .rfmotion-pill{fill:#080c17;fill-opacity:.92;stroke-width:1.8}
+.amap .rfmotion-pill.st-motion{stroke:#f59e0b}
+.amap .rfmotion-pill.st-still{stroke:#34d399}
+.amap .rfmotion-pill.st-standby{stroke:#64748b;stroke-dasharray:5 3}
+.amap .rfmotion-pdot.st-motion{fill:#fbbf24}
+.amap .rfmotion-pdot.st-still{fill:#34d399}
+.amap .rfmotion-pdot.st-standby{fill:#94a3b8}
+.amap .rfmotion-state{font-size:0.8125rem;letter-spacing:.12em;text-transform:uppercase;font-weight:700;pointer-events:none}
+.amap .rfmotion-state.st-motion{fill:#fde68a}
+.amap .rfmotion-state.st-still{fill:#6ee7b7}
+.amap .rfmotion-state.st-standby{fill:#cbd5e1}
+.amap .rfmotion-metrics{font-size:0.6875rem;letter-spacing:.08em;text-transform:uppercase;fill:${P.dim};font-variant-numeric:tabular-nums;pointer-events:none}
 .amap .hide{display:none!important}
 .amap main{flex:1 1 auto;display:flex;min-height:0}
 .amap #stage{flex:1 1 auto;position:relative;overflow:hidden;background:${P.stage}}
@@ -630,9 +663,10 @@ const SKELETON = `
   <div id="stage">
     <svg class="map" id="svg" viewBox="-25 -25 1400 850" preserveAspectRatio="xMidYMid meet">
       <defs id="gDefs"></defs>
-      <g id="gGrid" class="grid"></g><g id="gRooms"></g><g id="gRfmap" class="rfmap-layer" display="none"></g><g id="gFurn"></g><g id="gDoors"></g><g id="gHalo"></g><g id="gLamps"></g>
+      <g id="gGrid" class="grid"></g><g id="gRooms"></g><g id="gRfmap" class="rfmap-layer" display="none"></g><g id="gRfMotion" class="rfmotion-layer" display="none"></g><g id="gFurn"></g><g id="gDoors"></g><g id="gHalo"></g><g id="gLamps"></g>
       <g id="gGuides"></g><g id="gEdit"></g>
     </svg>
+    <button id="bRfMotion" class="rfmotion-btn" type="button" aria-pressed="false" title="Toggle stationary RF motion lab overlay"><span class="rfmdot"></span><span>RF MOTION</span></button>
     <div id="toast"></div>
     <div id="sheet" role="dialog" aria-modal="true" aria-hidden="true" tabindex="-1"></div>
   </div>
@@ -927,6 +961,12 @@ class MapCore {
     this._rfmapInFlight = false;
     this._rfmapData = null;
     this._rfmapErr = "";
+    this._rfMotionOn = false;
+    this._rfMotionTimer = null;
+    this._rfMotionPollGen = 0;
+    this._rfMotionInFlight = false;
+    this._rfMotionData = null;
+    this._rfMotionErr = "";
     this.sheetE = null;
     this.sheetRoom = null;
     this.sheetMode = null;
@@ -956,6 +996,7 @@ class MapCore {
     this.gGrid = this.el("#gGrid");
     this.gRooms = this.el("#gRooms");
     this.gRfmap = this.el("#gRfmap");
+    this.gRfMotion = this.el("#gRfMotion");
     this.gDoors = this.el("#gDoors");
     this.gHalo = this.el("#gHalo");
     this.gLamps = this.el("#gLamps");
@@ -1005,6 +1046,7 @@ class MapCore {
     }
     this.voiceDestroy();
     this._rfmapDestroy();
+    this._rfMotionDestroy();
     if (this.anims) {
       this.anims.forEach((j) => {
         if (j && j.timer) clearInterval(j.timer);
@@ -2150,6 +2192,9 @@ class MapCore {
     if (this._rfmapOn) {
       this._rfmapRenderSvg();
     }
+    if (this._rfMotionOn) {
+      this._rfMotionRenderSvg();
+    }
   }
   rootTextScale() {
     var px = 16;
@@ -2277,6 +2322,9 @@ class MapCore {
     }
     if (this._rfmapOn) {
       this._rfmapRenderSvg();
+    }
+    if (this._rfMotionOn) {
+      this._rfMotionRenderSvg();
     }
   }
   svgUnitPerPx() {
@@ -4873,6 +4921,205 @@ class MapCore {
       this._fitRoomLabelEl(lbl, maxW);
     }
   }
+  _rfMotionClearTimer() {
+    if (this._rfMotionTimer !== null) {
+      clearTimeout(this._rfMotionTimer);
+      this._rfMotionTimer = null;
+    }
+  }
+  _rfMotionDestroy() {
+    this._rfMotionOn = false;
+    this._rfMotionPollGen += 1;
+    this._rfMotionInFlight = false;
+    this._rfMotionClearTimer();
+  }
+  _rfMotionStateNorm() {
+    var d = this._rfMotionData;
+    var st = d && typeof d.state === "string" ? d.state.toUpperCase() : "STANDBY";
+    if (st !== "MOTION" && st !== "STILL") st = "STANDBY";
+    return st;
+  }
+  _rfMotionSyncButton(st) {
+    var btn = this.el ? this.el("#bRfMotion") : null;
+    if (!btn) return;
+    btn.classList.remove("st-motion");
+    btn.classList.remove("st-still");
+    btn.classList.remove("st-standby");
+    if (this._rfMotionOn) {
+      btn.classList.add("on");
+      btn.setAttribute("aria-pressed", "true");
+      if (st === "MOTION") btn.classList.add("st-motion");
+      else if (st === "STILL") btn.classList.add("st-still");
+      else btn.classList.add("st-standby");
+    } else {
+      btn.classList.remove("on");
+      btn.setAttribute("aria-pressed", "false");
+    }
+  }
+  toggleRfMotion(forceState) {
+    var next = typeof forceState === "boolean" ? forceState : !this._rfMotionOn;
+    this._rfMotionOn = next;
+    if (!next) {
+      this._rfMotionPollGen += 1;
+      this._rfMotionInFlight = false;
+      this._rfMotionClearTimer();
+      this._rfMotionSyncButton("STANDBY");
+      if (this.gRfMotion) {
+        this.gRfMotion.setAttribute("display", "none");
+        this.gRfMotion.innerHTML = "";
+      }
+      return;
+    }
+    this._rfMotionSyncButton(this._rfMotionStateNorm());
+    if (this.gRfMotion) this.gRfMotion.removeAttribute("display");
+    this._rfMotionRenderSvg();
+    this._rfMotionPoll();
+  }
+  _rfMotionSchedule() {
+    var self = this;
+    this._rfMotionClearTimer();
+    if (!this._rfMotionOn || this._destroyed) return;
+    this._rfMotionTimer = setTimeout(function () {
+      self._rfMotionTimer = null;
+      self._rfMotionPoll();
+    }, 2000);
+  }
+  _rfMotionPoll() {
+    var self = this;
+    if (!this._rfMotionOn || this._destroyed) return;
+    if (this._rfMotionInFlight) return;
+    if (typeof fetch !== "function") {
+      this._rfMotionErr = "fetch unavailable";
+      this._rfMotionData = null;
+      this._rfMotionRenderSvg();
+      return;
+    }
+    this._rfMotionInFlight = true;
+    this._rfMotionPollGen += 1;
+    var gen = this._rfMotionPollGen;
+    fetch("/api/lab/wifi_motion", { cache: "no-store", credentials: "same-origin" })
+      .then(function (resp) {
+        if (!resp || !resp.ok) {
+          throw new Error("HTTP " + (resp ? resp.status : "error"));
+        }
+        return resp.json();
+      })
+      .then(function (data) {
+        if (self._destroyed || !self._rfMotionOn || gen !== self._rfMotionPollGen) return;
+        self._rfMotionInFlight = false;
+        self._rfMotionErr = "";
+        self._rfMotionData = data && typeof data === "object" ? data : null;
+        self._rfMotionRenderSvg();
+        self._rfMotionSchedule();
+      })
+      .catch(function (err) {
+        if (self._destroyed || !self._rfMotionOn || gen !== self._rfMotionPollGen) return;
+        self._rfMotionInFlight = false;
+        self._rfMotionErr = err && err.message ? String(err.message) : "poll failed";
+        self._rfMotionData = null;
+        self._rfMotionRenderSvg();
+        self._rfMotionSchedule();
+      });
+  }
+  _rfMotionRenderSvg() {
+    var g = this.gRfMotion;
+    if (!g || !this._rfMotionOn) return;
+    g.innerHTML = "";
+    g.removeAttribute("display");
+
+    var d = this._rfMotionData;
+    var st = this._rfMotionStateNorm();
+    var stCls = st === "MOTION" ? "st-motion" : (st === "STILL" ? "st-still" : "st-standby");
+    this._rfMotionSyncButton(st);
+
+    var ax = 850;
+    var ay = 550;
+    var outerR = st === "MOTION" ? 96 : (st === "STILL" ? 72 : 64);
+    var innerR = st === "MOTION" ? 38 : 28;
+
+    var outerRing = this.el0("circle", {
+      cx: ax,
+      cy: ay,
+      r: outerR,
+      class: "rfmotion-ring-outer " + stCls,
+      "data-rf-motion-ring": "outer",
+      "data-rf-motion-state": st
+    });
+    var innerRing = this.el0("circle", {
+      cx: ax,
+      cy: ay,
+      r: innerR,
+      class: "rfmotion-ring-inner " + stCls,
+      "data-rf-motion-ring": "inner"
+    });
+    var dot = this.el0("circle", {
+      cx: ax,
+      cy: ay,
+      r: 6,
+      class: "rfmotion-dot " + stCls,
+      "data-rf-motion-anchor": "tablet"
+    });
+    g.appendChild(outerRing);
+    g.appendChild(innerRing);
+    g.appendChild(dot);
+
+    var varVal = d && typeof d.variance === "number" && isFinite(d.variance) ? d.variance : null;
+    var zVal = d && typeof d.z_score === "number" && isFinite(d.z_score) ? d.z_score : null;
+    var reason = d && typeof d.reason === "string" && d.reason ? d.reason : (this._rfMotionErr ? "POLL_ERROR" : "LOADING");
+    var metricText;
+    if (st === "MOTION" || st === "STILL") {
+      metricText = "VAR " + (varVal !== null ? varVal.toFixed(2) : "--") + " \xB7 Z " + (zVal !== null ? zVal.toFixed(2) : "--");
+    } else {
+      metricText = reason.length > 22 ? reason.slice(0, 22) : reason;
+    }
+
+    var badgeW = 200;
+    var badgeH = 44;
+    var bx = ax - 116;
+    var by = ay + innerR + 12;
+
+    var badgeG = this.el0("g", {
+      class: "rfmotion-badge " + stCls,
+      "data-rf-motion-badge": "1",
+      "data-rf-motion-state": st
+    });
+    var pill = this.el0("rect", {
+      x: bx,
+      y: by,
+      width: badgeW,
+      height: badgeH,
+      rx: 6,
+      ry: 6,
+      class: "rfmotion-pill " + stCls
+    });
+    var pdot = this.el0("circle", {
+      cx: bx + 16,
+      cy: by + 16,
+      r: 4.5,
+      class: "rfmotion-pdot " + stCls
+    });
+    var stateLbl = this.el0("text", {
+      x: bx + 28,
+      y: by + 20,
+      class: "rfmotion-state " + stCls,
+      "data-rf-motion-label": "state"
+    });
+    stateLbl.textContent = "RF " + st;
+
+    var metricsLbl = this.el0("text", {
+      x: bx + 28,
+      y: by + 36,
+      class: "rfmotion-metrics",
+      "data-rf-motion-label": "metrics"
+    });
+    metricsLbl.textContent = metricText;
+
+    badgeG.appendChild(pill);
+    badgeG.appendChild(pdot);
+    badgeG.appendChild(stateLbl);
+    badgeG.appendChild(metricsLbl);
+    g.appendChild(badgeG);
+  }
   bindHeader() {
     var self = this;
     this.el("#bHome").onclick = () => this.homeVB();
@@ -4884,6 +5131,12 @@ class MapCore {
     if (bRfmap) {
       bRfmap.onclick = function () {
         self.toggleRfmap();
+      };
+    }
+    var bRfMotion = this.el("#bRfMotion");
+    if (bRfMotion) {
+      bRfMotion.onclick = function () {
+        self.toggleRfMotion();
       };
     }
     this.el("#bGear").onclick = () => {
