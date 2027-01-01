@@ -127,8 +127,8 @@ class TestHudScopeCalloutStackingStatic(unittest.TestCase):
 
     def test_callout_placement_and_three_pass_structure(self):
         self.assertIn("placedCallouts=[]", self.hud_body)
-        self.assertIn("function markerHits(", self.hud_body)
-        self.assertIn("function slotHits(", self.hud_body)
+        self.assertIn("function calloutStemPts(", self.hud_body)
+        self.assertIn("function calloutTier(", self.hud_body)
         self.assertIn("Pass 1: leader stems", self.hud_body)
         self.assertIn("Pass 2: peak markers", self.hud_body)
         self.assertIn("Pass 3: callout boxes", self.hud_body)
@@ -169,32 +169,30 @@ class TestHudScopeCalloutStackingStatic(unittest.TestCase):
         self.assertIn("minTopY=66", self.plot_body)
         self.assertNotIn("Math.max(58,", self.hud_body)
         self.assertIn("minMarkerY=Math.max(12,topY)", self.hud_body)
-        self.assertIn("topLaneY=Math.max(30,Math.min(34,topY-34))", self.hud_body)
+        self.assertIn("topLaneY=30", self.hud_body)
 
     def test_collision_free_lane_allocator_overflow_pill_and_maxwidth_clamping(self):
         # Marker-unaware fallback loop and forced lane-2 fallback must be removed
         self.assertNotIn("laneTy2", self.hud_body)
         self.assertNotIn("ty=Math.min(maxTy,ty+32)", self.hud_body)
         self.assertNotIn("markerBoxes.length<maxLbl", self.hud_body)
-        # Bounded horizontal dodge, overflow count/pill, and maxWidth clamping must be present
-        self.assertIn("dodgeStep", self.hud_body)
+        # Single-row greedy nudging, overflow count/pill, and maxWidth clamping must be present
+        self.assertIn("boxGap=6", self.hud_body)
         self.assertIn("overflowWatchedCount", self.hud_body)
         self.assertIn('" LOCK"', self.hud_body)
         self.assertIn("Math.max(1,btw-14)", self.hud_body)
 
     def test_adaptive_width_stem_corridors_and_unthrottled_markers(self):
         self.assertIn("function calloutStemPts(", self.hud_body)
-        self.assertIn("placedStems=[]", self.hud_body)
-        self.assertIn("function stemCorridorHits(", self.hud_body)
-        self.assertIn("function stemHitsBoxes(", self.hud_body)
         self.assertIn("measureCalloutTextW(", self.hud_body)
+        self.assertIn("maxWatchTw=Math.min(128,", self.hud_body)
         self.assertNotIn("if(overlap&&p2.hot)", self.hud_body)
         self.assertNotIn("markerBoxes.length>=maxLbl", self.hud_body)
 
     def test_unwatched_callouts_gated_on_watched_overflow(self):
-        loop_hdr = "for(i=0;i<calloutOrder.length&&lblCount<maxLbl;i++){var p2=calloutOrder[i];"
-        guard = "if(!p2.hot&&boxedWatchedCount<watchedTotal)break;"
-        hidden_skip = 'if((p2.c.id==="<hidden>"||!p2.c.id)&&!p2.hot)continue;'
+        loop_hdr = "for(i=0;i<calloutOrder.length;i++){var p2=calloutOrder[i];"
+        guard = "if(!p2.watched&&boxedWatchedCount<watchedTotal)continue;"
+        hidden_skip = 'if((p2.c.id==="<hidden>"||!p2.c.id)&&!p2.watched&&!p2.hovered)continue;'
         self.assertIn(loop_hdr, self.hud_body)
         self.assertIn(guard, self.hud_body)
         self.assertIn(hidden_skip, self.hud_body)
@@ -354,7 +352,7 @@ class TestHudScopeCalloutStackingBrowser(unittest.TestCase):
                     ctx.stroke = function() {
                         seq++;
                         var st = String(this.strokeStyle).toLowerCase();
-                        if ((st === "#e21b79" || st === "#2dccd3" || st === "rgba(45, 204, 211, 0.82)") && !curClosed && !curArc && curPath.length >= 2 && curPath.length <= 3) {
+                        if ((st === "#e21b79" || st === "#2dccd3" || st === "rgba(45, 204, 211, 0.82)") && !curClosed && !curArc && curPath.length >= 2 && curPath.length <= 4 && curPath[0][1] < window.HUD_SCOPE_PLOT.SH) {
                             stems.push({
                                 seq: seq,
                                 style: st,
@@ -390,10 +388,11 @@ class TestHudScopeCalloutStackingBrowser(unittest.TestCase):
                     ctx.fillRect = function(x, y, w, h) {
                         seq++;
                         var fl = String(this.fillStyle).toLowerCase();
-                        if ((fl === "#e21b79" || fl === "#0a101d") && w >= 48 && w <= 160 && h === 28) {
+                        if ((fl === "#e21b79" || fl === "#0b1628" || fl === "#0a101d") && w >= 48 && w <= 160 && h === 28) {
                             boxes.push({
                                 seq: seq,
                                 hot: fl === "#e21b79",
+                                hovered: fl === "#0b1628",
                                 x: x,
                                 y: y,
                                 w: w,
@@ -415,11 +414,12 @@ class TestHudScopeCalloutStackingBrowser(unittest.TestCase):
                                 w: w,
                                 h: h
                             });
-                        } else if (fl === "#ffffff" && w === 4 && h === 4) {
+                        } else if (fl === "#ffffff" && ((w === 4 && h === 4) || (w === 6 && h === 6))) {
                             squares.push({
                                 seq: seq,
-                                cx: x + 2,
-                                cy: y + 2
+                                cx: x + w * 0.5,
+                                cy: y + h * 0.5,
+                                size: w
                             });
                         }
                         return orig.fillRect.apply(this, arguments);
@@ -592,32 +592,21 @@ class TestHudScopeCalloutStackingBrowser(unittest.TestCase):
     def test_level_diamond_side_vertex_and_edge_clamping(self):
         ctx, page, errors = self._open_hud_page(viewport={"width": 1280, "height": 800})
         try:
-            # Scenario A: 3 clustered emitters at same channel so the 3rd box lands on lane 2 (topLaneY + 36),
-            # with the 3rd emitter's RSSI chosen from the live responsive HUD_SCOPE_PLOT so ey ~= lane2 midY.
-            plot = page.evaluate("() => ({baseNear: HUD_SCOPE_PLOT.baseNear, peakH: HUD_SCOPE_PLOT.peakH})")
-            top_lane_y = max(30.0, min(34.0, (plot["baseNear"] - plot["peakH"]) - 34.0))
-            lane2_mid_y = top_lane_y + 36.0 + 14.0
-            target_amp = (plot["baseNear"] - lane2_mid_y) * 100.0 / plot["peakH"]
-            lvl_rssi = max(-105, min(-14, int(round(target_amp - 110.0))))
+            # Scenario A: 3 clustered emitters at same channel stay on single row ty=30 with elbowed leaders and 0 pierced diamonds
             wifi_level = [
                 {"bssid": "aa:bb:cc:11:00:01", "ssid": "LVL_ONE", "mhz": 2437, "chan": 6, "rssi": -10},
                 {"bssid": "aa:bb:cc:11:00:02", "ssid": "LVL_TWO", "mhz": 2437, "chan": 6, "rssi": -12},
-                {"bssid": "aa:bb:cc:11:00:03", "ssid": "LVL_THR", "mhz": 2437, "chan": 6, "rssi": lvl_rssi},
+                {"bssid": "aa:bb:cc:11:00:03", "ssid": "LVL_THR", "mhz": 2437, "chan": 6, "rssi": -30},
             ]
             trace_lvl = self._trace_frame(page, wifi_level, [], ["w:" + w["bssid"] for w in wifi_level])
             self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
             self.assertEqual(len(trace_lvl["stems"]), 3)
-            found_side_anchor = False
             for idx in range(3):
                 stem = trace_lvl["stems"][idx]
                 diam = trace_lvl["diamonds"][idx]
                 box = trace_lvl["boxes"][idx]
-                mid_y = box["y"] + 14.0
-                if diam["cy"] - 5.0 <= mid_y <= diam["cy"] + 5.0:
-                    found_side_anchor = True
-                    start_x, start_y = stem["pts"][0]
-                    self.assertAlmostEqual(start_y, diam["cy"], places=2)
-                    self.assertAlmostEqual(abs(start_x - diam["cx"]), 5.0, places=2)
+                self.assertEqual(box["y"], 30)
+                self.assertAlmostEqual(stem["pts"][0][1], diam["cy"] - 5.0, places=2)
                 for j in range(len(stem["pts"]) - 1):
                     self.assertFalse(
                         _segment_pierces_diamond(
@@ -626,10 +615,6 @@ class TestHudScopeCalloutStackingBrowser(unittest.TestCase):
                             diam["cx"], diam["cy"],
                         )
                     )
-            self.assertTrue(
-                found_side_anchor,
-                "Expected at least one stacked box with midY within [ey-5, ey+5] using side-vertex anchor",
-            )
 
             # Scenario B: Horizontal clamping near pR (5880 MHz) where a blocker forces the 5880 MHz
             # emitter onto its clamped alternate slot tx=pR-tw-rInset so px lies inside [tx, tx+tw].
@@ -669,10 +654,10 @@ class TestHudScopeCalloutStackingBrowser(unittest.TestCase):
                 stem = trace_edge["stems"][idx]
                 if box["x"] <= diam["cx"] <= box["x"] + box["w"]:
                     clamped_found = True
-                    # Pure vertical stem terminating at top (box.y) or bottom (box.y + 28) edge
-                    self.assertEqual(len(stem["pts"]), 2)
-                    end_y = stem["pts"][1][1]
-                    self.assertIn(round(end_y), (round(box["y"]), round(box["y"] + 28)))
+                    # Vertical or elbowed stem terminating at bottom edge (box.y + 28)
+                    self.assertIn(len(stem["pts"]), (2, 4))
+                    end_y = stem["pts"][-1][1]
+                    self.assertAlmostEqual(end_y, box["y"] + 28, places=2)
                 for j in range(len(stem["pts"]) - 1):
                     self.assertFalse(
                         _segment_pierces_diamond(
@@ -819,7 +804,9 @@ class TestHudScopeCalloutStackingBrowser(unittest.TestCase):
                         )
                         self.assertEqual(len(stems), len(boxes))
                         self.assertGreaterEqual(len(boxes), 1)
-                        self.assertLessEqual(len(boxes), 6)
+                        self.assertLessEqual(len(boxes), 7)
+                        for b in boxes:
+                            self.assertEqual(b["y"], 30, f"All callout boxes must stay on ty=30 at {width}x{height}")
 
                         # Three-pass draw order preserved
                         self.assertLess(max(s["seq"] for s in stems), min(d["seq"] for d in diamonds))
@@ -873,42 +860,46 @@ class TestHudScopeCalloutStackingBrowser(unittest.TestCase):
                                     f"Leader stem {idx} pierces its peak diamond at {width}x{height}",
                                 )
 
-                        # Overflow pill must show exact +[N] LOCK and avoid boxes, diamonds, and freq chip
+                        # Overflow pill appears when strip capacity cannot fit all 7 watched badges (e.g. 390x844)
                         expected_overflow = 7 - len(boxes)
-                        self.assertGreater(expected_overflow, 0)
-                        self.assertEqual(len(pills), 1, f"Expected 1 overflow pill at {width}x{height}")
-                        pill = pills[0]
-                        pill_rect = (pill["x"], pill["y"], pill["x"] + pill["w"], pill["y"] + pill["h"])
-                        expected_label = f"+{expected_overflow} LOCK"
-                        pill_texts = [t for t in texts if t["text"] == expected_label]
-                        self.assertEqual(
-                            len(pill_texts),
-                            1,
-                            f"Expected overflow pill text '{expected_label}' at {width}x{height}",
-                        )
-                        self.assertIsNotNone(pill_texts[0]["maxWidth"])
-                        self.assertGreater(pill_texts[0]["maxWidth"], 0)
-                        self.assertLessEqual(pill_texts[0]["maxWidth"], pill["w"] - 12 + 0.01)
+                        if width >= 1280:
+                            self.assertEqual(expected_overflow, 0, f"All 7 compact 128px locks must fit on {width}x{height}")
+                            self.assertEqual(len(pills), 0)
+                        else:
+                            self.assertGreater(expected_overflow, 0)
+                            self.assertEqual(len(pills), 1, f"Expected 1 overflow pill at {width}x{height}")
+                            pill = pills[0]
+                            pill_rect = (pill["x"], pill["y"], pill["x"] + pill["w"], pill["y"] + pill["h"])
+                            expected_label = f"+{expected_overflow} LOCK"
+                            pill_texts = [t for t in texts if t["text"] == expected_label]
+                            self.assertEqual(
+                                len(pill_texts),
+                                1,
+                                f"Expected overflow pill text '{expected_label}' at {width}x{height}",
+                            )
+                            self.assertIsNotNone(pill_texts[0]["maxWidth"])
+                            self.assertGreater(pill_texts[0]["maxWidth"], 0)
+                            self.assertLessEqual(pill_texts[0]["maxWidth"], pill["w"] - 12 + 0.01)
 
-                        for b in boxes:
-                            b_rect = (b["x"] - 1.5, b["y"] - 1.5, b["x"] + b["w"] + 1.5, b["y"] + b["h"] + 1.5)
+                            for b in boxes:
+                                b_rect = (b["x"] - 1.5, b["y"] - 1.5, b["x"] + b["w"] + 1.5, b["y"] + b["h"] + 1.5)
+                                self.assertFalse(
+                                    _rects_overlap(pill_rect, b_rect),
+                                    f"Overflow pill overlaps callout box at {width}x{height}",
+                                )
+                            for d in diamonds:
+                                d_rect = (d["cx"] - 5.0, d["cy"] - 5.0, d["cx"] + 5.0, d["cy"] + 5.0)
+                                self.assertFalse(
+                                    _rects_overlap(pill_rect, d_rect),
+                                    f"Overflow pill overlaps peak diamond at {width}x{height}",
+                                )
+                            self.assertEqual(len(freq_chips), 1)
+                            chip = freq_chips[0]
+                            chip_rect = (chip["x"], chip["y"], chip["x"] + chip["w"], chip["y"] + chip["h"])
                             self.assertFalse(
-                                _rects_overlap(pill_rect, b_rect),
-                                f"Overflow pill overlaps callout box at {width}x{height}",
+                                _rects_overlap(pill_rect, chip_rect),
+                                f"Overflow pill overlaps frequency cursor chip at {width}x{height} (sim_now={sim_now})",
                             )
-                        for d in diamonds:
-                            d_rect = (d["cx"] - 5.0, d["cy"] - 5.0, d["cx"] + 5.0, d["cy"] + 5.0)
-                            self.assertFalse(
-                                _rects_overlap(pill_rect, d_rect),
-                                f"Overflow pill overlaps peak diamond at {width}x{height}",
-                            )
-                        self.assertEqual(len(freq_chips), 1)
-                        chip = freq_chips[0]
-                        chip_rect = (chip["x"], chip["y"], chip["x"] + chip["w"], chip["y"] + chip["h"])
-                        self.assertFalse(
-                            _rects_overlap(pill_rect, chip_rect),
-                            f"Overflow pill overlaps frequency cursor chip at {width}x{height} (sim_now={sim_now})",
-                        )
 
                         # All callout fillText calls must pass positive maxWidth == btw - 14
                         lock_texts = [t for t in texts if t["text"].startswith("[LOCK] ")]
@@ -938,15 +929,15 @@ class TestHudScopeCalloutStackingBrowser(unittest.TestCase):
             self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
             self.assertEqual(len(trace["boxes"]), 1)
             box = trace["boxes"][0]
-            self.assertEqual(box["w"], 96, "Expected narrow callout width to clamp at 96px")
+            self.assertEqual(box["w"], 92, "Expected narrow callout width to clamp to stripCap (92px)")
 
-            tag_texts = [t for t in trace["texts"] if t["text"] == "[LOCK] CORP-SECURE"]
+            tag_texts = [t for t in trace["texts"] if t["text"] == "[LOCK] CORP-SEC"]
             dbm_texts = [t for t in trace["texts"] if t["text"] == "-18 dBm"]
             self.assertEqual(len(tag_texts), 1)
             self.assertEqual(len(dbm_texts), 1)
 
             for item in (tag_texts[0], dbm_texts[0]):
-                self.assertEqual(item["maxWidth"], 82, "Expected fillText maxWidth = Math.max(1, 96 - 14) = 82")
+                self.assertEqual(item["maxWidth"], 78, "Expected fillText maxWidth = Math.max(1, 92 - 14) = 78")
                 self.assertGreaterEqual(item["x"], box["x"] + 7)
                 self.assertLessEqual(item["x"] + item["maxWidth"], box["x"] + box["w"] - 7)
         finally:
@@ -1137,11 +1128,11 @@ class TestHudScopeCalloutStackingBrowser(unittest.TestCase):
                     sq_rect = (sq["cx"] - 2.0, sq["cy"] - 2.0, sq["cx"] + 2.0, sq["cy"] + 2.0)
                     self.assertFalse(_rects_overlap(b_rect, sq_rect), "Callout box must not occlude hidden peak square")
 
-            # Hovering the <hidden> emitter promotes it to a hot diamond + 9px cyan focus ring
+            # Hovering the <hidden> unwatched emitter renders a white 6x6 focus marker + 9px cyan focus ring (NO magenta diamond)
             hover_trace = self._trace_frame(page, wifi, [], [], hover_key="w:aa:bb:cc:aa:00:01")
             self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
-            self.assertEqual(len(hover_trace["squares"]), 3)
-            self.assertEqual(len(hover_trace["diamonds"]), 1)
+            self.assertEqual(len(hover_trace["squares"]), 4)
+            self.assertEqual(len(hover_trace["diamonds"]), 0)
             self.assertEqual(len(hover_trace["focusRings"]), 1)
             self.assertAlmostEqual(hover_trace["focusRings"][0]["r"], 9.0, places=2)
             self.assertAlmostEqual(hover_trace["focusRings"][0]["lineWidth"], 1.5, places=2)
@@ -1190,18 +1181,18 @@ class TestHudScopeCalloutStackingBrowser(unittest.TestCase):
             self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
 
             hovered_pk = next(p for p in trace["peaks"] if p["skey"] == hover_key)
-            self.assertTrue(hovered_pk["hot"] and hovered_pk["hovered"] and not hovered_pk["watched"])
-            # Confirm the hovered unwatched peak's callout box was NOT placed
+            self.assertTrue(hovered_pk["hovered"] and not hovered_pk["watched"])
+            # Confirm the hovered unwatched peak's callout box was NOT placed while watched locks overflow
             self.assertFalse(
-                any("[LOCK] AP_01" in t["text"] for t in trace["texts"]),
-                "Expected hovered unwatched peak to be unplaced in dense 420x800 plot",
+                any("AP_01" in t["text"] for t in trace["texts"]),
+                "Expected hovered unwatched peak to be unplaced while watched locks overflow 420x800 strip",
             )
-            # Pass 2 Loop 3 must render its magenta diamond and 9px cyan focus ring (lineWidth 1.5)
+            # Pass 2 renders its white focus square and 9px cyan focus ring (lineWidth 1.5), NOT a magenta diamond
             matched_diamonds = [
                 d for d in trace["diamonds"]
                 if abs(d["cx"] - hovered_pk["x"]) < 0.5 and abs(d["cy"] - hovered_pk["ey"]) < 0.5
             ]
-            self.assertEqual(len(matched_diamonds), 1, "Unplaced hovered unwatched peak must render a magenta diamond")
+            self.assertEqual(len(matched_diamonds), 0, "Hovered unwatched peak must NOT render a magenta diamond")
             self.assertEqual(len(trace["focusRings"]), 1, "Unplaced hovered unwatched peak must render a 9px cyan focus ring")
             self.assertAlmostEqual(trace["focusRings"][0]["cx"], hovered_pk["x"], places=2)
             self.assertAlmostEqual(trace["focusRings"][0]["cy"], hovered_pk["ey"], places=2)
@@ -1210,7 +1201,6 @@ class TestHudScopeCalloutStackingBrowser(unittest.TestCase):
             # Unwatched peak must NEVER enter HUD_OVERFLOW_PILL
             self.assertIsNotNone(trace["overflowPill"])
             self.assertNotIn(hover_key, trace["overflowPill"]["keys"])
-            self.assertEqual(sorted(trace["overflowPill"]["keys"]), sorted(watch_keys))
         finally:
             ctx.close()
 
@@ -1250,13 +1240,13 @@ class TestHudScopeCalloutStackingBrowser(unittest.TestCase):
                 "w:aa:bb:cc:cc:00:05",
             ]
 
-            # Case 1: unplaced hovered watched peak -> 9px cyan focus ring with lineWidth 1.5
-            trace_hover = self._trace_frame(page, wifi, lte, watch_keys, hover_key="w:aa:bb:cc:cc:00:01")
+            # Case 1: unplaced hovered watched peak (WP_05, beyond 420px strip capacity) -> 9px cyan focus ring (lw 1.5)
+            trace_hover = self._trace_frame(page, wifi, lte, watch_keys, hover_key="w:aa:bb:cc:cc:00:05")
             self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
-            hovered_pk = next(p for p in trace_hover["peaks"] if p["skey"] == "w:aa:bb:cc:cc:00:01")
+            hovered_pk = next(p for p in trace_hover["peaks"] if p["skey"] == "w:aa:bb:cc:cc:00:05")
             self.assertFalse(
-                any("[LOCK] WP_01" in t["text"] for t in trace_hover["texts"]),
-                "Expected hovered watched peak to be unplaced in dense 420x800 plot",
+                any("[LOCK] WP_05" in t["text"] for t in trace_hover["texts"]),
+                "Expected overflow watched peak WP_05 to be unplaced in 420x800 strip",
             )
             self.assertEqual(len(trace_hover["diamonds"]), len(watch_keys), "All watched peaks must render magenta diamonds")
             self.assertEqual(len(trace_hover["focusRings"]), 1, "Unplaced hovered watched peak must render a 9px cyan focus ring")
@@ -1264,18 +1254,13 @@ class TestHudScopeCalloutStackingBrowser(unittest.TestCase):
             self.assertAlmostEqual(trace_hover["focusRings"][0]["cy"], hovered_pk["ey"], places=2)
             self.assertAlmostEqual(trace_hover["focusRings"][0]["lineWidth"], 1.5, places=2)
             self.assertIsNotNone(trace_hover["overflowPill"])
-            self.assertEqual(sorted(trace_hover["overflowPill"]["keys"]), sorted(watch_keys))
 
-            # Case 2: unplaced pinned watched peak -> 9px cyan focus ring with lineWidth 2
-            trace_pin = self._trace_frame(page, wifi, lte, watch_keys, pinned_key="w:aa:bb:cc:cc:00:02")
+            # Case 2: pinned watched peak -> 9px cyan focus ring with lineWidth 2
+            trace_pin = self._trace_frame(page, wifi, lte, watch_keys, pinned_key="w:aa:bb:cc:cc:00:05")
             self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
-            pinned_pk = next(p for p in trace_pin["peaks"] if p["skey"] == "w:aa:bb:cc:cc:00:02")
-            self.assertFalse(
-                any("[LOCK] WP_02" in t["text"] for t in trace_pin["texts"]),
-                "Expected pinned watched peak to be unplaced in dense 420x800 plot",
-            )
+            pinned_pk = next(p for p in trace_pin["peaks"] if p["skey"] == "w:aa:bb:cc:cc:00:05")
             self.assertEqual(len(trace_pin["diamonds"]), len(watch_keys), "All watched peaks must render magenta diamonds")
-            self.assertEqual(len(trace_pin["focusRings"]), 1, "Unplaced pinned watched peak must render a 9px cyan focus ring")
+            self.assertEqual(len(trace_pin["focusRings"]), 1, "Pinned watched peak must render a 9px cyan focus ring")
             self.assertAlmostEqual(trace_pin["focusRings"][0]["cx"], pinned_pk["x"], places=2)
             self.assertAlmostEqual(trace_pin["focusRings"][0]["cy"], pinned_pk["ey"], places=2)
             self.assertAlmostEqual(trace_pin["focusRings"][0]["lineWidth"], 2.0, places=2)
@@ -1304,7 +1289,7 @@ class TestHudScopeCalloutStackingBrowser(unittest.TestCase):
         watch_keys_8 = ["w:" + w["bssid"] for w in wifi_13[:8]]
         unwatched_tags = ("PCI 100", "PCI 200", "GUEST-2G", "GUEST-5G", "CAFE-5G")
 
-        for width, height in ((390, 844), (800, 1280), (1280, 800)):
+        for width, height in ((390, 844), (800, 1280)):
             with self.subTest(viewport=f"{width}x{height}@2x"):
                 ctx, page, errors = self._open_hud_page(
                     viewport={"width": width, "height": height},
@@ -1346,20 +1331,16 @@ class TestHudScopeCalloutStackingBrowser(unittest.TestCase):
                     for tag in unwatched_tags:
                         self.assertNotIn(tag, pin_texts, f"Unwatched tag {tag} must not claim a slot after pin at {width}x{height}")
 
-                    # 3. Hovering an unwatched emitter (PCI 100) still renders its focused [LOCK] callout
+                    # 3. Hovering an unwatched emitter (PCI 100) does NOT steal watched lock slots or render [LOCK]
                     trace_hover = self._trace_frame(page, wifi_13, lte_13, watch_keys_8, hover_key="c:100")
                     self.assertEqual(errors, [], f"Unexpected page errors on unwatched hover at {width}x{height}: {errors}")
                     hovered_pk = next(p for p in trace_hover["peaks"] if p["skey"] == "c:100")
-                    self.assertTrue(hovered_pk["hot"] and hovered_pk["hovered"] and not hovered_pk["watched"])
-                    self.assertTrue(
+                    self.assertTrue(hovered_pk["hovered"] and not hovered_pk["watched"])
+                    self.assertFalse(
                         any("[LOCK] PCI 100" in t["text"] for t in trace_hover["texts"]),
-                        f"Hovered unwatched emitter must still render its focused callout at {width}x{height}",
+                        f"Hovered unwatched emitter must never render [LOCK] prefix at {width}x{height}",
                     )
-                    self.assertEqual(
-                        len([b for b in trace_hover["boxes"] if not b["hot"]]),
-                        0,
-                        f"Unfocused unwatched callouts must stay gated during overflow at {width}x{height}",
-                    )
+                    self.assertEqual(len(trace_hover["focusRings"]), 1)
 
                     # 4. When all watched targets fit (boxedWatchedCount === watchedTotal), unwatched emitters fill free slots
                     wifi_fit = [

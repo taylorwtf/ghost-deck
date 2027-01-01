@@ -691,20 +691,21 @@ class TestSpectrumProjectionStaticAndNode(unittest.TestCase):
             for i in range(10)
         ]
 
-        # Rank 8 (index 7, sig -75) watched
+        # Rank 8 (index 7, sig -75) watched -> exempt from 6-label standard cap
         res_watch = self._run_hud_scope_node(emitters, watch_keys=["wifi:07"], hover_key=None)
         lock_labels = [t["text"] for t in res_watch["lockTexts"]]
         self.assertIn("[LOCK] AP-07", lock_labels)
-        self.assertLessEqual(len(res_watch["boxes"]), 6)
+        self.assertLessEqual(len(res_watch["boxes"]), 7)
         sigs = [p["sig"] for p in res_watch["peakOrder"]]
         self.assertEqual(sigs, sorted(sigs, reverse=True))
         self.assertEqual(res_watch["peakOrder"][7]["skey"], "wifi:07")
 
-        # Rank 8 (index 7, sig -75) hovered
+        # Rank 8 (index 7, sig -75) hovered unwatched -> distinct hover style WITHOUT [LOCK] prefix
         res_hover = self._run_hud_scope_node(emitters, watch_keys=[], hover_key="wifi:07")
-        hover_labels = [t["text"] for t in res_hover["lockTexts"]]
-        self.assertIn("[LOCK] AP-07", hover_labels)
-        self.assertLessEqual(len(res_hover["boxes"]), 6)
+        hover_lock_labels = [t["text"] for t in res_hover["lockTexts"]]
+        self.assertEqual(hover_lock_labels, [])
+        all_hover_texts = [t["text"] for t in res_hover["texts"]]
+        self.assertIn("AP-07", all_hover_texts)
         sigs_h = [p["sig"] for p in res_hover["peakOrder"]]
         self.assertEqual(sigs_h, sorted(sigs_h, reverse=True))
         self.assertEqual(res_hover["peakOrder"][7]["skey"], "wifi:07")
@@ -718,15 +719,16 @@ class TestSpectrumProjectionStaticAndNode(unittest.TestCase):
         res = self._run_hud_scope_node(emitters, watch_keys=watched, hover_key="wifi:08")
         lock_labels = [t["text"] for t in res["lockTexts"]]
         self.assertEqual(len(lock_labels), 6)
-        self.assertEqual(lock_labels[0], "[LOCK] AP-08")
-        for idx in range(5):
+        for idx in range(6):
             self.assertIn(f"[LOCK] AP-0{idx}", lock_labels)
-        self.assertNotIn("[LOCK] AP-05", lock_labels)
+        all_texts = [t["text"] for t in res["texts"]]
+        self.assertIn("AP-08", all_texts)
+        self.assertNotIn("[LOCK] AP-08", lock_labels)
         sigs = [p["sig"] for p in res["peakOrder"]]
         self.assertEqual(sigs, sorted(sigs, reverse=True))
 
     def test_hud_hot_callouts_use_altflip_and_lane_stepping_without_overlap(self):
-        # Two adjacent hot peaks where altFlip clears -> separates horizontally at ty=34
+        # Two adjacent watched peaks nudge horizontally on single row ty=30 without overlap
         pair = [
             {"skey": "wifi:a", "id": "HOT-A", "type": "WIFI BSS", "mhz": 2437, "sig": -42},
             {"skey": "wifi:b", "id": "HOT-B", "type": "WIFI BSS", "mhz": 2435, "sig": -45},
@@ -734,15 +736,14 @@ class TestSpectrumProjectionStaticAndNode(unittest.TestCase):
         res_pair = self._run_hud_scope_node(pair, watch_keys=["wifi:a", "wifi:b"])
         hot_boxes = [b for b in res_pair["boxes"] if b["hot"]]
         self.assertEqual(len(hot_boxes), 2)
-        self.assertEqual(hot_boxes[0]["y"], 34)
-        self.assertEqual(hot_boxes[1]["y"], 34)
-        self.assertLess(hot_boxes[1]["x"], hot_boxes[0]["x"])
+        self.assertEqual(hot_boxes[0]["y"], 30)
+        self.assertEqual(hot_boxes[1]["y"], 30)
         self.assertFalse(
             self._boxes_overlap_2d(hot_boxes[0], hot_boxes[1]),
-            f"Adjacent [LOCK] boxes overlapped after altFlip: {hot_boxes}",
+            f"Adjacent [LOCK] boxes overlapped after horizontal nudging: {hot_boxes}",
         )
 
-        # Right-adjacent hot peak whose altFlip still clips the 6px margin -> steps to ty=70
+        # Right-adjacent watched peaks also stay on ty=30 without overlap
         right_pair = [
             {"skey": "wifi:ra", "id": "HOT-RA", "type": "WIFI BSS", "mhz": 2437, "sig": -42},
             {"skey": "wifi:rb", "id": "HOT-RB", "type": "WIFI BSS", "mhz": 2440, "sig": -45},
@@ -750,10 +751,10 @@ class TestSpectrumProjectionStaticAndNode(unittest.TestCase):
         res_rpair = self._run_hud_scope_node(right_pair, watch_keys=["wifi:ra", "wifi:rb"])
         r_boxes = [b for b in res_rpair["boxes"] if b["hot"]]
         self.assertEqual(len(r_boxes), 2)
-        self.assertEqual([b["y"] for b in r_boxes], [34, 70])
+        self.assertEqual([b["y"] for b in r_boxes], [30, 30])
         self.assertFalse(self._boxes_overlap_2d(r_boxes[0], r_boxes[1]))
 
-        # Four clustered hot peaks at the same frequency -> altFlip + 36px vertical lanes
+        # Four clustered watched peaks at the same frequency -> single-row ty=30 greedy nudging
         cluster = [
             {"skey": f"wifi:c{i}", "id": f"CLUST-{i}", "type": "WIFI BSS", "mhz": 2437, "sig": -40 - i * 2}
             for i in range(4)
@@ -764,15 +765,15 @@ class TestSpectrumProjectionStaticAndNode(unittest.TestCase):
         c_boxes = [b for b in res_cluster["boxes"] if b["hot"]]
         self.assertEqual(len(c_boxes), 4)
         for i in range(len(c_boxes)):
-            self.assertLess(c_boxes[i]["y"] + c_boxes[i]["h"], 332)
+            self.assertEqual(c_boxes[i]["y"], 30)
+            self.assertLessEqual(c_boxes[i]["y"] + c_boxes[i]["h"], 58)
             for j in range(i + 1, len(c_boxes)):
                 self.assertFalse(
                     self._boxes_overlap_2d(c_boxes[i], c_boxes[j]),
                     f"Clustered [LOCK] boxes {i} and {j} overlapped: {c_boxes[i]} vs {c_boxes[j]}",
                 )
         ys = sorted(set(b["y"] for b in c_boxes))
-        self.assertIn(34, ys)
-        self.assertIn(70, ys)
+        self.assertEqual(ys, [30])
 
         # Three adjacent hot peaks pinned at far-left edge (700 MHz LTE) where altFlip clamps to same x
         edge_cluster = [
@@ -784,7 +785,7 @@ class TestSpectrumProjectionStaticAndNode(unittest.TestCase):
         )
         e_boxes = [b for b in res_edge["boxes"] if b["hot"]]
         self.assertEqual(len(e_boxes), 3)
-        self.assertEqual([b["y"] for b in e_boxes], [34, 70, 106])
+        self.assertEqual([b["y"] for b in e_boxes], [30, 30, 30])
         for i in range(len(e_boxes)):
             self.assertLess(e_boxes[i]["y"] + e_boxes[i]["h"], 332)
             for j in range(i + 1, len(e_boxes)):
@@ -1091,16 +1092,20 @@ class TestSpectrumProjectionBrowser(unittest.TestCase):
                     var origFillText = CanvasRenderingContext2D.prototype.fillText;
                     var boxes = [];
                     var locks = [];
+                    var allTexts = [];
                     CanvasRenderingContext2D.prototype.fillRect = function(x, y, w, h) {
                         var fl = String(this.fillStyle).toLowerCase();
-                        if (this.canvas && this.canvas.id === 'hudScopeC' && h === 28 && w >= 48 && w <= 160 && (fl === '#e21b79' || fl === '#0a101d')) {
-                            boxes.push({x: x, y: y, w: w, h: h, hot: (fl === '#e21b79')});
+                        if (this.canvas && this.canvas.id === 'hudScopeC' && h === 28 && w >= 48 && w <= 160 && (fl === '#e21b79' || fl === '#0b1628' || fl === '#0a101d')) {
+                            boxes.push({x: x, y: y, w: w, h: h, hot: (fl === '#e21b79'), hovered: (fl === '#0b1628')});
                         }
                         return origFillRect.apply(this, arguments);
                     };
                     CanvasRenderingContext2D.prototype.fillText = function(txt, x, y) {
-                        if (this.canvas && this.canvas.id === 'hudScopeC' && String(txt).indexOf('[LOCK] ') === 0) {
-                            locks.push(String(txt));
+                        if (this.canvas && this.canvas.id === 'hudScopeC') {
+                            allTexts.push(String(txt));
+                            if (String(txt).indexOf('[LOCK] ') === 0) {
+                                locks.push(String(txt));
+                            }
                         }
                         return origFillText.apply(this, arguments);
                     };
@@ -1125,7 +1130,7 @@ class TestSpectrumProjectionBrowser(unittest.TestCase):
                         window.HUD_CONS = savedCons;
                         window.WATCH = savedWatch;
                         window.HUD_HOVER = savedHover;
-                        return {boxes: boxes, locks: locks, peakSigs: peakSigs};
+                        return {boxes: boxes, locks: locks, allTexts: allTexts, peakSigs: peakSigs};
                     } finally {
                         CanvasRenderingContext2D.prototype.fillRect = origFillRect;
                         CanvasRenderingContext2D.prototype.fillText = origFillText;
@@ -1133,11 +1138,12 @@ class TestSpectrumProjectionBrowser(unittest.TestCase):
                 })()
                 """
             )
-            self.assertIn("[LOCK] WEAK-8", hot_info["locks"])
+            self.assertIn("WEAK-8", hot_info["allTexts"])
+            self.assertNotIn("[LOCK] WEAK-8", hot_info["locks"])
             self.assertIn("[LOCK] SIG-02", hot_info["locks"])
             self.assertIn("[LOCK] SIG-03", hot_info["locks"])
             self.assertEqual(hot_info["peakSigs"], sorted(hot_info["peakSigs"], reverse=True))
-            hot_boxes = [b for b in hot_info["boxes"] if b["hot"]]
+            hot_boxes = [b for b in hot_info["boxes"] if b["hot"] or b.get("hovered")]
             self.assertEqual(len(hot_boxes), 3)
             for i in range(len(hot_boxes)):
                 self.assertLess(hot_boxes[i]["y"] + hot_boxes[i]["h"], 332)
