@@ -1367,6 +1367,22 @@ def vault(n=40):
 
 VAULT_VERIFY_CHUNK_SIZE = 65536
 VAULT_VERIFY_MAX_BYTES = 256 * 1024 * 1024  # 256 MiB upper cap for ring segment verification
+CONFINED_STREAM_CHUNK_SIZE = VAULT_VERIFY_CHUNK_SIZE
+ASSET_ALLOWED_EXTS = ALLOWED_OP_IMAGE_EXTS + ALLOWED_OP_VIDEO_EXTS
+FONT_ALLOWED_EXTS = (".woff2",)
+EXPORT_FILE_ALLOWED_EXTS = (".csv",)
+RING_FILE_MAX_BYTES = VAULT_VERIFY_MAX_BYTES  # 256 MiB cap for /ring/ downloads
+ASSET_FILE_MAX_BYTES = 32 * 1024 * 1024  # 32 MiB cap for /assets/ media
+FONT_FILE_MAX_BYTES = 8 * 1024 * 1024  # 8 MiB cap for /fonts/ woff2 files
+EXPORT_FILE_MAX_BYTES = 64 * 1024 * 1024  # 64 MiB cap for /api/exportfile CSVs
+_ASSET_MIME_MAP = {
+    ".mp4": "video/mp4",
+    ".webm": "video/webm",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+}
 
 
 def _is_valid_vault_name(name):
@@ -1375,6 +1391,80 @@ def _is_valid_vault_name(name):
     if "\x00" in name or "/" in name or "\\" in name:
         return False
     return os.path.basename(name) == name
+
+
+def _open_confined_file(root_dir, segments, allowed_exts=None, max_bytes=None):
+    """Confine, validate, and open a regular file under root_dir without following symlinks.
+
+    Returns (fd, stat_result, None) on success, or (None, None, err_code) on failure.
+    """
+    if not root_dir or not isinstance(root_dir, str) or not os.path.isdir(root_dir):
+        return None, None, "missing"
+    if isinstance(segments, str):
+        segments = (segments,)
+    if not segments:
+        return None, None, "invalid_name"
+    for seg in segments:
+        if not _is_valid_vault_name(seg):
+            return None, None, "invalid_name"
+
+    final_name = segments[-1]
+    if allowed_exts is not None:
+        if not final_name.lower().endswith(allowed_exts):
+            return None, None, "disallowed_ext"
+
+    base_real = os.path.realpath(root_dir)
+    if not os.path.isdir(base_real):
+        return None, None, "missing"
+
+    cur = base_real
+    for idx, seg in enumerate(segments):
+        cur = os.path.join(cur, seg)
+        if os.path.islink(cur):
+            return None, None, "invalid_path"
+        cur_real = os.path.realpath(cur)
+        try:
+            if os.path.commonpath([base_real, cur_real]) != base_real or cur_real == base_real:
+                return None, None, "invalid_path"
+        except ValueError:
+            return None, None, "invalid_path"
+        if idx < len(segments) - 1:
+            try:
+                dir_st = os.lstat(cur)
+            except OSError as e:
+                if e.errno in (errno.ENOENT, errno.ENOTDIR):
+                    return None, None, "missing"
+                return None, None, "io_error"
+            if stat.S_ISLNK(dir_st.st_mode) or not stat.S_ISDIR(dir_st.st_mode):
+                return None, None, "invalid_path"
+
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = None
+    try:
+        fd = os.open(cur, flags)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            os.close(fd)
+            fd = None
+            return None, None, "invalid_path"
+        if max_bytes is not None and st.st_size > max_bytes:
+            os.close(fd)
+            fd = None
+            return None, None, "too_large"
+        return fd, st, None
+    except OSError as e:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if e.errno == errno.ELOOP:
+            return None, None, "invalid_path"
+        if e.errno in (errno.ENOENT, errno.ENOTDIR):
+            return None, None, "missing"
+        if e.errno == errno.EISDIR:
+            return None, None, "invalid_path"
+        return None, None, "io_error"
 
 
 def _resolve_vault_path(name):
@@ -7095,60 +7185,163 @@ class H(BaseHTTPRequestHandler):
                 close_fn()
     def _send_json_error(self, code, message, key="error"):
         self._send(code, json.dumps({key: message}))
-    def _send_file_range(self, fp):
-        import mimetypes
-        if not os.path.isfile(fp):
-            self._send(404, b'not found', 'text/plain'); return
-        st = os.stat(fp)
-        sz = st.st_size
-        ext = os.path.splitext(fp)[1].lower()
-        ctype = {'.mp4':'video/mp4','.webm':'video/webm','.png':'image/png','.jpg':'image/jpeg','.jpeg':'image/jpeg','.webp':'image/webp','.json':'application/json'}.get(ext) or mimetypes.guess_type(fp)[0] or 'application/octet-stream'
-        etag = f'"{st.st_mtime_ns:x}-{sz:x}"'
-        rng = self.headers.get('Range')
-        if not rng and self.headers.get('If-None-Match') == etag:
-            self.send_response(304)
-            self.send_header('ETag', etag)
-            self.send_header('Cache-Control', 'public, max-age=86400')
-            self.send_header('X-Content-Type-Options', 'nosniff')
-            self.end_headers()
-            return
-        start, end = 0, sz - 1
-        status = 200
-        if rng and rng.startswith('bytes='):
-            try:
-                spec = rng.split('=', 1)[1].split(',')[0].strip()
-                a, b = spec.split('-', 1)
-                if a: start = int(a)
-                if b: end = int(b)
-                if start < 0: start = 0
-                if end >= sz: end = sz - 1
-                if start <= end:
-                    status = 206
-            except Exception:
-                start, end, status = 0, sz - 1, 200
-        length = max(0, end - start + 1)
-        self.send_response(status)
-        self.send_header('Content-Type', ctype)
-        self.send_header('X-Content-Type-Options', 'nosniff')
-        self.send_header('ETag', etag)
-        self.send_header('Accept-Ranges', 'bytes')
-        self.send_header('Cache-Control', 'public, max-age=86400')
-        if status == 206:
-            self.send_header('Content-Range', f'bytes {start}-{end}/{sz}')
-        self.send_header('Content-Length', str(length))
-        self.end_headers()
-        with open(fp, 'rb') as f:
-            f.seek(start)
-            rem = length
-            while rem > 0:
-                chunk = f.read(min(65536, rem))
-                if not chunk: break
+    def _stream_open_file(
+        self,
+        fd,
+        st,
+        ctype,
+        support_range=False,
+        cache_control=None,
+        extra_headers=None,
+        max_bytes=None,
+    ):
+        """Stream an already-opened, validated regular file descriptor in 64 KiB chunks."""
+        try:
+            with os.fdopen(fd, "rb") as f:
+                fd = None
+                sz = st.st_size
+                if max_bytes is not None and sz > max_bytes:
+                    self._send(413, b"payload too large", "text/plain")
+                    return
+                if support_range:
+                    etag = f'"{st.st_mtime_ns:x}-{sz:x}"'
+                    rng = self.headers.get("Range")
+                    if not rng and self.headers.get("If-None-Match") == etag:
+                        self.send_response(304)
+                        self.send_header("ETag", etag)
+                        if cache_control:
+                            self.send_header("Cache-Control", cache_control)
+                        self.send_header("X-Content-Type-Options", "nosniff")
+                        self.end_headers()
+                        return
+                    start, end = 0, sz - 1
+                    status = 200
+                    if rng and rng.startswith("bytes="):
+                        try:
+                            spec = rng.split("=", 1)[1].split(",")[0].strip()
+                            a, b = spec.split("-", 1)
+                            if a:
+                                start = int(a)
+                            if b:
+                                end = int(b)
+                            if start < 0:
+                                start = 0
+                            if end >= sz:
+                                end = sz - 1
+                            if start <= end:
+                                status = 206
+                        except Exception:
+                            start, end, status = 0, sz - 1, 200
+                    length = max(0, end - start + 1)
+                    self.send_response(status)
+                    self.send_header("Content-Type", ctype)
+                    self.send_header("X-Content-Type-Options", "nosniff")
+                    self.send_header("ETag", etag)
+                    self.send_header("Accept-Ranges", "bytes")
+                    if cache_control:
+                        self.send_header("Cache-Control", cache_control)
+                    if extra_headers:
+                        for k, v in extra_headers.items():
+                            self.send_header(k, v)
+                    if status == 206:
+                        self.send_header("Content-Range", f"bytes {start}-{end}/{sz}")
+                    self.send_header("Content-Length", str(length))
+                    self.end_headers()
+                    if start > 0:
+                        f.seek(start)
+                    rem = length
+                else:
+                    self.send_response(200)
+                    self.send_header("Content-Type", ctype)
+                    self.send_header("Cache-Control", cache_control or "no-store")
+                    self.send_header("X-Content-Type-Options", "nosniff")
+                    self.send_header("X-Frame-Options", "SAMEORIGIN")
+                    if extra_headers:
+                        for k, v in extra_headers.items():
+                            self.send_header(k, v)
+                    self.send_header("Content-Length", str(sz))
+                    self.end_headers()
+                    rem = sz
+
+                while rem > 0:
+                    chunk = f.read(min(CONFINED_STREAM_CHUNK_SIZE, rem))
+                    if not chunk:
+                        break
+                    try:
+                        self.wfile.write(chunk)
+                    except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
+                        self.close_connection = True
+                        break
+                    rem -= len(chunk)
+        finally:
+            if fd is not None:
                 try:
-                    self.wfile.write(chunk)
-                except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
-                    self.close_connection = True
-                    break
-                rem -= len(chunk)
+                    os.close(fd)
+                except OSError:
+                    pass
+
+    def _send_confined_file(
+        self,
+        root_dir,
+        segments,
+        ctype=None,
+        allowed_exts=None,
+        max_bytes=None,
+        support_range=False,
+        cache_control=None,
+        extra_headers=None,
+        not_found_body=b"",
+        not_found_ctype="text/plain",
+        too_large_body=b"payload too large",
+        too_large_ctype="text/plain",
+    ):
+        fd, st, err = _open_confined_file(
+            root_dir,
+            segments,
+            allowed_exts=allowed_exts,
+            max_bytes=max_bytes,
+        )
+        if err is not None:
+            if err == "too_large":
+                self._send(413, too_large_body, too_large_ctype)
+            else:
+                self._send(404, not_found_body, not_found_ctype)
+            return
+        if ctype is None:
+            ext = os.path.splitext(segments[-1])[1].lower()
+            ctype = _ASSET_MIME_MAP.get(ext, "application/octet-stream")
+        self._stream_open_file(
+            fd,
+            st,
+            ctype,
+            support_range=support_range,
+            cache_control=cache_control,
+            extra_headers=extra_headers,
+            max_bytes=max_bytes,
+        )
+
+    def _send_file_range(self, fp, allowed_exts=None, max_bytes=None):
+        if not fp or not isinstance(fp, str):
+            self._send(404, b"not found", "text/plain")
+            return
+        ext = os.path.splitext(fp)[1].lower()
+        if ext == ".json":
+            self._send(404, b"not found", "text/plain")
+            return
+        root_dir = os.path.dirname(os.path.abspath(fp))
+        name = os.path.basename(fp)
+        ctype = _ASSET_MIME_MAP.get(ext) or "application/octet-stream"
+        self._send_confined_file(
+            root_dir,
+            (name,),
+            ctype=ctype,
+            allowed_exts=allowed_exts,
+            max_bytes=ASSET_FILE_MAX_BYTES if max_bytes is None else max_bytes,
+            support_range=True,
+            cache_control="public, max-age=86400",
+            not_found_body=b"not found",
+            not_found_ctype="text/plain",
+        )
     def _op_active(self):
         adir = os.path.join(DECK_DIR, 'assets')
         os.makedirs(adir, exist_ok=True)
@@ -7401,8 +7594,17 @@ class H(BaseHTTPRequestHandler):
             except Exception: v='unknown'
             self._send(200, json.dumps({'version': v}))
         elif path_only.startswith('/assets/'):
-            name = os.path.basename(path_only)
-            self._send_file_range(os.path.join(DECK_DIR, 'assets', name))
+            rel = path_only[len('/assets/'):]
+            self._send_confined_file(
+                os.path.join(DECK_DIR, 'assets'),
+                (rel,),
+                allowed_exts=ASSET_ALLOWED_EXTS,
+                max_bytes=ASSET_FILE_MAX_BYTES,
+                support_range=True,
+                cache_control='public, max-age=86400',
+                not_found_body=b'not found',
+                not_found_ctype='text/plain',
+            )
         elif path_only == '/api/operator/list':
             self._send(200, json.dumps(self._op_list()))
         elif path_only == "/map":
@@ -7481,15 +7683,24 @@ class H(BaseHTTPRequestHandler):
                 LOGGER.exception("API error on %s", path_only)
                 self._send_json_error(500, "internal server error")
         elif path_only.startswith("/ring/"):
-            name = os.path.basename(path_only)
-            if name.startswith("usb__"):
-                fp = os.path.join(USB_RING, name[5:])
+            rel = path_only[len("/ring/"):]
+            if rel.startswith("usb__"):
+                ring_root = USB_RING
+                ring_name = rel[5:]
             else:
-                fp = os.path.join(RING_DIR, name)
-            try:
-                self._send(200, open(fp, "rb").read(), "application/octet-stream")
-            except Exception:
-                self._send(404, b"{}")
+                ring_root = RING_DIR
+                ring_name = rel
+            self._send_confined_file(
+                ring_root,
+                (ring_name,),
+                ctype="application/octet-stream",
+                allowed_exts=CAPTURE_EXTS,
+                max_bytes=RING_FILE_MAX_BYTES,
+                not_found_body=b"{}",
+                not_found_ctype="application/json",
+                too_large_body=json.dumps({"ok": False, "err": "too_large"}).encode("utf-8"),
+                too_large_ctype="application/json",
+            )
         elif path_only.startswith("/api/export/"):
             node_id, ok_nid = _parse_node_id_query(self.path)
             if not ok_nid:
@@ -7503,16 +7714,19 @@ class H(BaseHTTPRequestHandler):
             else:
                 self._send(404, b"{}")
         elif path_only.startswith("/fonts/"):
-            name = os.path.basename(path_only)
-            try:
-                self._send(
-                    200,
-                    open(f"{DECK_DIR}/fonts/{name}", "rb").read(),
-                    "font/woff2",
-                    extra_headers={"Cache-Control": "public, max-age=86400, immutable"},
-                )
-            except Exception:
-                self._send(404, b"")
+            rel = path_only[len("/fonts/"):]
+            self._send_confined_file(
+                os.path.join(DECK_DIR, "fonts"),
+                (rel,),
+                ctype="font/woff2",
+                allowed_exts=FONT_ALLOWED_EXTS,
+                max_bytes=FONT_FILE_MAX_BYTES,
+                cache_control="public, max-age=86400, immutable",
+                not_found_body=b"",
+                not_found_ctype="text/plain",
+                too_large_body=b"",
+                too_large_ctype="text/plain",
+            )
         elif path_only == "/api/stage2":
             node_id, ok_nid = _parse_node_id_query(self.path)
             if not ok_nid:
@@ -7574,9 +7788,17 @@ class H(BaseHTTPRequestHandler):
                 if not (okd and okt):
                     self._send(404, b"")
                     return
-                fp = os.path.join(EXPORT_DIR, d, "%s.csv" % t)
-                with open(fp, "rb") as fh:
-                    self._send(200, fh.read(), "text/csv; charset=utf-8")
+                self._send_confined_file(
+                    EXPORT_DIR,
+                    (d, "%s.csv" % t),
+                    ctype="text/csv; charset=utf-8",
+                    allowed_exts=EXPORT_FILE_ALLOWED_EXTS,
+                    max_bytes=EXPORT_FILE_MAX_BYTES,
+                    not_found_body=b"",
+                    not_found_ctype="text/plain",
+                    too_large_body=b"",
+                    too_large_ctype="text/plain",
+                )
             except Exception:
                 self._send(404, b"")
         elif path_only.startswith("/api/contact"):
