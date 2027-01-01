@@ -91,7 +91,7 @@ things — never bare `kill` / `pgrep`.
 
 | Component | Role |
 |---|---|
-| `deck_server.py` | Telemetry web server. Serves the deck UI on `:8400` and the `/api/stage2` state feed; CSV + GeoJSON export; one-click baseline reset. |
+| `deck_server.py` | Telemetry web server. Serves the deck UI on `:8400`, `/api/stage2`, `/api/fleet`, and `/api/fleet/ingest`; isolates remote nodes in per-node SQLite shards (`/root/deck/fleet/<node_id>.db` + `registry.db`) joined via read-only `ATTACH` views (up to 8 active shards per connection) with bounded retention pruning; CSV + GeoJSON export; one-click baseline reset. Note: external read-only scripts that open `/root/deck/rf.db` directly (such as `deck/rf_watchdog.py` and `deck/lab/vault_sentinel/`) only see local TB-X704V rows unless updated to read shards. |
 | `rf_collector.py` | Fusion collector. Wifi / BLE / GNSS scans and LTE state land in a SQLite WAL database (`rf.db`). Absent sensors report `STANDBY`. |
 | `rf_watchdog.py` | Alert engine. `NEW_BSSID` / `EVIL_TWIN` / `OPEN_CIPHER` detection armed on the live feeds. |
 | `lte_watch.py` | LTE supervisor. Holds sole ownership of `/dev/diag`, launches qcsuper, enforces the ring-buffer cap. |

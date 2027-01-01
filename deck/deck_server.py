@@ -30,6 +30,7 @@ if DECK_DIR not in sys.path:
 try:
     from rfdb_fleet import (
         DEFAULT_NODE_ID,
+        FLEET_NODES_DDL,
         MAX_FLEET_META_BYTES,
         MAX_FLEET_NODES,
         TELEMETRY_TABLES,
@@ -47,6 +48,7 @@ try:
 except ImportError:  # pragma: no cover - package import path
     from deck.rfdb_fleet import (
         DEFAULT_NODE_ID,
+        FLEET_NODES_DDL,
         MAX_FLEET_META_BYTES,
         MAX_FLEET_NODES,
         TELEMETRY_TABLES,
@@ -62,9 +64,27 @@ except ImportError:  # pragma: no cover - package import path
         validate_node_id,
     )
 try:
-    from rf_collector import freq_to_chan, is_valid_wifi_row
+    from rf_collector import (
+        TABLE_MIN_RECENCY_S,
+        TABLE_RETENTION_S,
+        TABLE_SIZE_CAP_TIER,
+        TABLE_TS_COL,
+        freq_to_chan,
+        is_valid_wifi_row,
+    )
 except ImportError:  # pragma: no cover - package import path
-    from deck.rf_collector import freq_to_chan, is_valid_wifi_row
+    from deck.rf_collector import (
+        TABLE_MIN_RECENCY_S,
+        TABLE_RETENTION_S,
+        TABLE_SIZE_CAP_TIER,
+        TABLE_TS_COL,
+        freq_to_chan,
+        is_valid_wifi_row,
+    )
+try:
+    from lab.runtime import MIN_SYNCED_EPOCH_S, prune_sqlite_tables
+except ImportError:  # pragma: no cover - package import path
+    from deck.lab.runtime import MIN_SYNCED_EPOCH_S, prune_sqlite_tables
 GUARD_SCRIPT = os.path.join(DECK_DIR, "lab", "power_profile", "battery_guard.py")
 GUARD_EXTRA_ARGS = ()
 GUARD_READY_TIMEOUT = 1.5
@@ -1659,7 +1679,7 @@ def heat(hours=6, bucket=300, node_id=None):
     nb = max(1, int(hours * 3600 / bucket))
     rows = []
     try:
-        with contextlib.closing(s2_db()) as c:
+        with contextlib.closing(_open_s2_db(node_id=node_id)) as c:
             has_node = (
                 table_has_column(c, "rssi_hist", "node_id")
                 and table_has_column(c, "wifi", "node_id")
@@ -1835,7 +1855,7 @@ def atlas(n=24, node_id=None):
     try:
         if not n or n <= 0:
             return out
-        with contextlib.closing(s2_db()) as c:
+        with contextlib.closing(_open_s2_db(node_id=node_id)) as c:
             has_wifi_node = table_has_column(c, "wifi", "node_id")
             if has_wifi_node:
                 if node_id is not None:
@@ -3658,8 +3678,499 @@ def _prune_exports(base_dir, keep_dir=None, max_bundles=None, max_bytes=None):
 
     return {"pruned": pruned, "freed_bytes": freed_bytes, "errors": errors}
 
-def s2_db():
-    return sqlite3.connect("file:%s?mode=ro" % RFDB, uri=True)
+FLEET_DIR = None  # optional override; defaults to DECK_FLEET_DIR or <dirname(RFDB)>/fleet (/root/deck/fleet)
+SHARD_NODE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+_SHARD_RESERVED_NAMES = frozenset(("registry", "rf", "main", "temp"))
+MAX_ATTACHED_SHARDS = 8  # stay strictly below SQLite default SQLITE_MAX_ATTACHED (10: main + temp + 8 shards)
+
+
+def _parse_shard_max_bytes():
+    raw = os.environ.get("DECK_FLEET_SHARD_MAX_BYTES", "").strip()
+    if raw:
+        try:
+            val = int(raw)
+            if val >= 64 * 1024:
+                return val
+        except ValueError:
+            pass
+    return 16 * 1024 * 1024
+
+
+FLEET_SHARD_MAX_BYTES = _parse_shard_max_bytes()
+FLEET_SHARD_PRUNE_INTERVAL_S = 300.0
+FLEET_SHARD_PRUNE_BATCH = 500
+FLEET_SHARD_PRUNE_MAX_BATCHES = 10
+
+_SHARD_TABLE_COLUMNS = {
+    "wifi": ("bssid", "ssid", "chan", "mhz", "rssi", "cipher", "vendor", "first", "last"),
+    "events": ("ts", "src", "kind", "data"),
+    "cells": ("ts", "sim", "data"),
+    "rssi_hist": ("key", "ts", "v"),
+    "gnss": ("ts", "lat", "lon", "alt", "sats", "cn0"),
+    "sib1": ("ts", "pci", "earfcn", "data"),
+    "ring_manifest": ("path", "size", "sha", "ts"),
+    "phy": ("ts", "rssi"),
+    "mib": ("ts", "json"),
+    "paging": ("ts", "n", "recs"),
+}
+
+_SHARD_TABLE_DDL = {
+    "wifi": (
+        "CREATE TABLE IF NOT EXISTS wifi(bssid TEXT PRIMARY KEY,ssid TEXT,chan INTEGER,"
+        "mhz INTEGER,rssi INTEGER,cipher TEXT,vendor TEXT,first REAL,last REAL)"
+    ),
+    "events": "CREATE TABLE IF NOT EXISTS events(ts REAL,src TEXT,kind TEXT,data TEXT)",
+    "cells": "CREATE TABLE IF NOT EXISTS cells(ts REAL,sim TEXT,data TEXT)",
+    "rssi_hist": "CREATE TABLE IF NOT EXISTS rssi_hist(key TEXT,ts REAL,v REAL)",
+    "gnss": "CREATE TABLE IF NOT EXISTS gnss(ts REAL,lat REAL,lon REAL,alt REAL,sats INTEGER,cn0 REAL)",
+    "sib1": "CREATE TABLE IF NOT EXISTS sib1(ts REAL,pci INTEGER,earfcn INTEGER,data TEXT)",
+    "ring_manifest": "CREATE TABLE IF NOT EXISTS ring_manifest(path TEXT PRIMARY KEY,size INTEGER,sha TEXT,ts REAL)",
+    "phy": "CREATE TABLE IF NOT EXISTS phy(ts REAL,rssi INTEGER)",
+    "mib": "CREATE TABLE IF NOT EXISTS mib(ts REAL,json TEXT)",
+    "paging": "CREATE TABLE IF NOT EXISTS paging(ts REAL,n INTEGER,recs INTEGER)",
+}
+
+_SHARD_TABLE_INDEXES = {
+    "wifi": ("CREATE INDEX IF NOT EXISTS idx_wifi_last ON wifi(last)",),
+    "events": ("CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts)",),
+    "cells": ("CREATE INDEX IF NOT EXISTS idx_cells_ts ON cells(ts)",),
+    "rssi_hist": (
+        "CREATE INDEX IF NOT EXISTS idx_rssi_hist_ts ON rssi_hist(ts)",
+        "CREATE INDEX IF NOT EXISTS idx_rssi_hist_key_ts ON rssi_hist(key, ts)",
+    ),
+    "gnss": ("CREATE INDEX IF NOT EXISTS idx_gnss_ts ON gnss(ts)",),
+    "sib1": ("CREATE INDEX IF NOT EXISTS idx_sib1_pci_ts ON sib1(pci, ts)",),
+    "ring_manifest": ("CREATE INDEX IF NOT EXISTS idx_ring_manifest_ts ON ring_manifest(ts)",),
+    "phy": ("CREATE INDEX IF NOT EXISTS idx_phy_ts ON phy(ts)",),
+    "mib": ("CREATE INDEX IF NOT EXISTS idx_mib_ts ON mib(ts)",),
+    "paging": ("CREATE INDEX IF NOT EXISTS idx_paging_ts ON paging(ts)",),
+}
+
+_SHARD_RSSI_HIST_KEYS_DDL = """
+CREATE TABLE IF NOT EXISTS rssi_hist_keys(
+    key TEXT PRIMARY KEY,
+    last_ts REAL NOT NULL
+)
+"""
+
+_SHARD_RSSI_HIST_KEYS_IDX_DDL = (
+    "CREATE INDEX IF NOT EXISTS idx_rssi_hist_keys_last_ts ON rssi_hist_keys(last_ts DESC)"
+)
+
+_SHARD_RSSI_HIST_KEYS_TRIGGER_DDL = """
+CREATE TRIGGER IF NOT EXISTS trg_shard_rssi_hist_keys_ai
+AFTER INSERT ON rssi_hist
+WHEN NEW.key IS NOT NULL AND NEW.ts IS NOT NULL
+BEGIN
+    INSERT INTO rssi_hist_keys(key, last_ts)
+    VALUES (NEW.key, NEW.ts)
+    ON CONFLICT(key) DO UPDATE SET last_ts = excluded.last_ts
+    WHERE excluded.last_ts > rssi_hist_keys.last_ts;
+END
+"""
+
+
+def validate_shard_node_id(raw):
+    """Return a validated lowercase slug node_id safe for shard paths, or None."""
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip()
+    if not cleaned or not SHARD_NODE_ID_RE.match(cleaned):
+        return None
+    if cleaned in _SHARD_RESERVED_NAMES:
+        return None
+    return cleaned
+
+
+def _fleet_dir(rfdb_path=None):
+    """Resolve the fleet shard directory (defaults to /root/deck/fleet when RFDB=/root/deck/rf.db)."""
+    if FLEET_DIR:
+        return FLEET_DIR
+    env_dir = os.environ.get("DECK_FLEET_DIR", "").strip()
+    if env_dir:
+        return env_dir
+    target = RFDB if rfdb_path is None else rfdb_path
+    base = os.path.dirname(os.path.abspath(target)) if target else "/root/deck"
+    return os.path.join(base, "fleet")
+
+
+def _fleet_dir_sig(fleet_dir):
+    """Return a deterministic stat signature for registry.db and active shard files.
+
+    Ignores -shm files and 0-byte -wal files created by read-only opens so
+    s2_db() reads do not trigger spurious Stage 2 snapshot cache invalidations.
+    """
+    entries = []
+    try:
+        with os.scandir(fleet_dir) as it:
+            for entry in it:
+                name = entry.name
+                if name.startswith("."):
+                    continue
+                is_db = name.endswith(".db")
+                is_wal = name.endswith(".db-wal")
+                if not (is_db or is_wal):
+                    continue
+                try:
+                    st = entry.stat()
+                except OSError:
+                    continue
+                if is_wal and st.st_size == 0:
+                    continue
+                entries.append((name, st.st_mtime_ns, st.st_size, st.st_ino))
+    except OSError:
+        return None
+    if len(entries) > 1:
+        entries.sort()
+    return tuple(entries)
+
+
+class FleetShardManager:
+    """Manages per-node remote SQLite shards under <fleet_dir>/<node_id>.db and registry.db.
+
+    Tool boundary note: External read-only scripts that open /root/deck/rf.db
+    directly (such as deck/rf_watchdog.py and deck/lab/vault_sentinel/) only
+    see local TB-X704V rows unless updated to attach or read remote shards.
+    """
+
+    def __init__(self):
+        self._prune_lock = threading.Lock()
+        self._last_prune_mono = {}
+
+    def fleet_dir(self, rfdb_path=None):
+        return _fleet_dir(rfdb_path=rfdb_path)
+
+    def registry_path(self, rfdb_path=None):
+        return os.path.join(self.fleet_dir(rfdb_path=rfdb_path), "registry.db")
+
+    def shard_path(self, node_id, rfdb_path=None):
+        nid = validate_shard_node_id(node_id)
+        if not nid:
+            raise ValueError("invalid_node_id")
+        if is_reserved_node_id(nid):
+            raise ValueError("reserved_node_id")
+        fdir = self.fleet_dir(rfdb_path=rfdb_path)
+        candidate = os.path.join(fdir, f"{nid}.db")
+        real_fdir = os.path.realpath(fdir)
+        real_cand = os.path.realpath(candidate)
+        if os.path.dirname(real_cand) != real_fdir:
+            raise ValueError("invalid_node_id")
+        return candidate
+
+    def open_registry(self, readonly=False, rfdb_path=None):
+        rpath = self.registry_path(rfdb_path=rfdb_path)
+        if readonly:
+            if not os.path.isfile(rpath):
+                return None
+            return sqlite3.connect(f"file:{rpath}?mode=ro", uri=True, timeout=15)
+        os.makedirs(self.fleet_dir(rfdb_path=rfdb_path), exist_ok=True)
+        conn = sqlite3.connect(rpath, timeout=15)
+        conn.execute("PRAGMA busy_timeout=15000")
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute(FLEET_NODES_DDL)
+        conn.commit()
+        return conn
+
+    def open_shard_writer(self, node_id, rfdb_path=None):
+        spath = self.shard_path(node_id, rfdb_path=rfdb_path)
+        os.makedirs(self.fleet_dir(rfdb_path=rfdb_path), exist_ok=True)
+        conn = sqlite3.connect(spath, timeout=15)
+        conn.execute("PRAGMA busy_timeout=15000")
+        conn.execute("PRAGMA auto_vacuum=INCREMENTAL")
+        conn.execute("PRAGMA journal_mode=WAL")
+        return conn
+
+    def ensure_shard_tables(self, conn, tables):
+        for tbl in tables:
+            ddl = _SHARD_TABLE_DDL.get(tbl)
+            if ddl:
+                conn.execute(ddl)
+            for idx_ddl in _SHARD_TABLE_INDEXES.get(tbl, ()):
+                conn.execute(idx_ddl)
+            if tbl == "rssi_hist":
+                conn.execute(_SHARD_RSSI_HIST_KEYS_DDL)
+                conn.execute(_SHARD_RSSI_HIST_KEYS_IDX_DDL)
+                conn.execute(_SHARD_RSSI_HIST_KEYS_TRIGGER_DDL)
+
+    def shard_bytes(self, node_id, rfdb_path=None):
+        try:
+            spath = self.shard_path(node_id, rfdb_path=rfdb_path)
+        except ValueError:
+            return 0
+        total = 0
+        for p in (spath, f"{spath}-wal"):
+            try:
+                total += os.stat(p).st_size
+            except OSError:
+                pass
+        return total
+
+    def _registry_last_seen(self, rfdb_path=None):
+        out = {}
+        conn = None
+        try:
+            conn = self.open_registry(readonly=True, rfdb_path=rfdb_path)
+            if conn is None or not table_exists(conn, "fleet_nodes"):
+                return out
+            for nid, last_seen in conn.execute(
+                "SELECT node_id, last_seen FROM fleet_nodes"
+            ):
+                if nid and last_seen is not None:
+                    out[nid] = float(last_seen)
+        except Exception:
+            pass
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+        return out
+
+    def list_all_shards(self, rfdb_path=None):
+        """Return all valid remote (node_id, shard_path, mtime) ordered by recency."""
+        fdir = self.fleet_dir(rfdb_path=rfdb_path)
+        reserved = get_reserved_node_ids()
+        found = []
+        try:
+            with os.scandir(fdir) as it:
+                for entry in it:
+                    name = entry.name
+                    if not name.endswith(".db") or name.startswith("."):
+                        continue
+                    stem = name[:-3]
+                    nid = validate_shard_node_id(stem)
+                    if not nid or nid in reserved:
+                        continue
+                    try:
+                        if not entry.is_file():
+                            continue
+                        st = entry.stat()
+                    except OSError:
+                        continue
+                    found.append((nid, entry.path, st.st_mtime))
+        except OSError:
+            return []
+        if not found:
+            return []
+        reg_seen = self._registry_last_seen(rfdb_path=rfdb_path)
+        found.sort(key=lambda item: (reg_seen.get(item[0], item[2]), item[2], item[0]), reverse=True)
+        return found
+
+    def list_active_shards(self, limit=None, rfdb_path=None):
+        """Return up to MAX_ATTACHED_SHARDS active (node_id, shard_path) tuples."""
+        cap = MAX_ATTACHED_SHARDS if limit is None else min(MAX_ATTACHED_SHARDS, max(0, int(limit)))
+        if cap <= 0:
+            return []
+        return [(nid, path) for nid, path, _mtime in self.list_all_shards(rfdb_path=rfdb_path)[:cap]]
+
+    def prune_shard(
+        self,
+        node_id,
+        now=None,
+        *,
+        max_db_bytes=None,
+        batch_size=FLEET_SHARD_PRUNE_BATCH,
+        max_batches=FLEET_SHARD_PRUNE_MAX_BATCHES,
+        rfdb_path=None,
+    ):
+        """Run bounded retention and size-cap pruning on a remote node shard."""
+        spath = self.shard_path(node_id, rfdb_path=rfdb_path)
+        if not os.path.isfile(spath):
+            return {"skipped": True, "reason": "missing_shard", "deleted": 0, "size_pruned": 0}
+        ts_now = time.time() if now is None else float(now)
+        cap_bytes = FLEET_SHARD_MAX_BYTES if max_db_bytes is None else max_db_bytes
+        conn = self.open_shard_writer(node_id, rfdb_path=rfdb_path)
+        try:
+            existing = {
+                row[0]
+                for row in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                ).fetchall()
+            }
+            for tbl in TABLE_RETENTION_S:
+                if tbl in existing:
+                    col = TABLE_TS_COL.get(tbl, "ts")
+                    conn.execute(f"CREATE INDEX IF NOT EXISTS idx_{tbl}_{col} ON {tbl}({col})")
+            specs = [
+                (tbl, TABLE_TS_COL.get(tbl, "ts"), win_s)
+                for tbl, win_s in TABLE_RETENTION_S.items()
+            ]
+            tiers = TABLE_SIZE_CAP_TIER
+            if "rssi_hist_keys" in existing:
+                conn.execute(_SHARD_RSSI_HIST_KEYS_IDX_DDL)
+                specs.append(("rssi_hist_keys", "last_ts", TABLE_RETENTION_S.get("rssi_hist", 7 * 86400)))
+                tiers = dict(TABLE_SIZE_CAP_TIER)
+                tiers["rssi_hist_keys"] = 0
+            return prune_sqlite_tables(
+                conn,
+                specs,
+                now=ts_now,
+                max_db_bytes=cap_bytes,
+                db_path=spath,
+                batch_size=batch_size,
+                max_batches=max_batches,
+                min_valid_epoch=MIN_SYNCED_EPOCH_S,
+                skip_missing_tables=True,
+                always_checkpoint=True,
+                table_tiers=tiers,
+                table_min_recency_s=TABLE_MIN_RECENCY_S,
+            )
+        except sqlite3.OperationalError as exc:
+            try:
+                conn.rollback()
+            except sqlite3.Error:
+                pass
+            LOGGER.warning("prune_shard(%s) error: %s", node_id, exc)
+            return {"skipped": True, "reason": str(exc), "deleted": 0, "size_pruned": 0}
+        finally:
+            conn.close()
+
+    def maybe_prune_shard(self, node_id, now=None, rfdb_path=None):
+        """Throttled shard pruning invoked after remote ingest."""
+        try:
+            spath = self.shard_path(node_id, rfdb_path=rfdb_path)
+        except ValueError:
+            return None
+        now_mono = time.monotonic()
+        over_cap = self.shard_bytes(node_id, rfdb_path=rfdb_path) > FLEET_SHARD_MAX_BYTES
+        with self._prune_lock:
+            last = self._last_prune_mono.get(spath)
+            if not over_cap and last is not None and (now_mono - last) < FLEET_SHARD_PRUNE_INTERVAL_S:
+                return None
+            self._last_prune_mono[spath] = now_mono
+        return self.prune_shard(node_id, now=now, rfdb_path=rfdb_path)
+
+    def prune_all_shards(self, now=None, **kwargs):
+        """Run bounded retention pruning across all remote shards in fleet_dir."""
+        results = {}
+        for nid, _path, _mtime in self.list_all_shards():
+            results[nid] = self.prune_shard(nid, now=now, **kwargs)
+        return results
+
+
+FLEET_SHARDS = FleetShardManager()
+
+
+def _attach_fleet_shards_and_views(conn, shards):
+    """Attach remote shards read-only and create TEMP UNION ALL views projecting node_id."""
+    attached = []
+    for idx, (snid, spath) in enumerate(shards[:MAX_ATTACHED_SHARDS]):
+        alias = f"shard_{idx}"
+        try:
+            conn.execute(f"ATTACH DATABASE ? AS {alias}", (f"file:{spath}?mode=ro",))
+            attached.append((alias, snid))
+        except sqlite3.Error as exc:
+            LOGGER.warning("Failed to attach fleet shard %s (%s): %s", snid, spath, exc)
+    if not attached:
+        return
+
+    local_nid = get_local_node_id()
+    main_tables = {
+        r[0]
+        for r in conn.execute(
+            "SELECT name FROM main.sqlite_master WHERE type='table'"
+        ).fetchall()
+    }
+    shard_tables = {}
+    for alias, _snid in attached:
+        shard_tables[alias] = {
+            r[0]
+            for r in conn.execute(
+                f"SELECT name FROM {alias}.sqlite_master WHERE type='table'"
+            ).fetchall()
+        }
+
+    for tbl, cols in _SHARD_TABLE_COLUMNS.items():
+        parts = []
+        if tbl in main_tables:
+            main_cols = {
+                r[1] for r in conn.execute(f"PRAGMA main.table_info({tbl})").fetchall()
+            }
+            col_exprs = [col if col in main_cols else f"NULL AS {col}" for col in cols]
+            if "node_id" in main_cols:
+                node_expr = f"COALESCE(NULLIF(node_id,''),'{local_nid}') AS node_id"
+            else:
+                node_expr = f"'{local_nid}' AS node_id"
+            parts.append(f"SELECT {', '.join(col_exprs)}, {node_expr} FROM main.{tbl}")
+        for alias, snid in attached:
+            if tbl in shard_tables[alias]:
+                col_list = ", ".join(cols)
+                parts.append(f"SELECT {col_list}, '{snid}' AS node_id FROM {alias}.{tbl}")
+        if parts:
+            conn.execute(f"CREATE TEMP VIEW {tbl} AS " + " UNION ALL ".join(parts))
+
+    # Unified rssi_hist_keys view for fast 24h /api/hists across main + shards
+    hk_parts = []
+    if "rssi_hist_keys" in main_tables:
+        hk_cols = {
+            r[1] for r in conn.execute("PRAGMA main.table_info(rssi_hist_keys)").fetchall()
+        }
+        if "node_id" in hk_cols:
+            hk_parts.append(
+                f"SELECT COALESCE(NULLIF(node_id,''),'{local_nid}') AS node_id, key, last_ts "
+                "FROM main.rssi_hist_keys"
+            )
+        else:
+            hk_parts.append(
+                f"SELECT '{local_nid}' AS node_id, key, last_ts FROM main.rssi_hist_keys"
+            )
+    elif "rssi_hist" in main_tables:
+        rh_cols = {
+            r[1] for r in conn.execute("PRAGMA main.table_info(rssi_hist)").fetchall()
+        }
+        if "node_id" in rh_cols:
+            hk_parts.append(
+                f"SELECT COALESCE(NULLIF(node_id,''),'{local_nid}') AS node_id, key, MAX(ts) AS last_ts "
+                "FROM main.rssi_hist WHERE key IS NOT NULL AND ts IS NOT NULL GROUP BY node_id, key"
+            )
+        else:
+            hk_parts.append(
+                f"SELECT '{local_nid}' AS node_id, key, MAX(ts) AS last_ts "
+                "FROM main.rssi_hist WHERE key IS NOT NULL AND ts IS NOT NULL GROUP BY key"
+            )
+    for alias, snid in attached:
+        if "rssi_hist_keys" in shard_tables[alias]:
+            hk_parts.append(
+                f"SELECT '{snid}' AS node_id, key, last_ts FROM {alias}.rssi_hist_keys"
+            )
+        elif "rssi_hist" in shard_tables[alias]:
+            hk_parts.append(
+                f"SELECT '{snid}' AS node_id, key, MAX(ts) AS last_ts "
+                f"FROM {alias}.rssi_hist WHERE key IS NOT NULL AND ts IS NOT NULL GROUP BY key"
+            )
+    if hk_parts:
+        conn.execute("CREATE TEMP VIEW rssi_hist_keys AS " + " UNION ALL ".join(hk_parts))
+
+
+def s2_db(node_id=None):
+    conn = sqlite3.connect("file:%s?mode=ro" % RFDB, uri=True)
+    shards = []
+    if node_id is not None:
+        snid = validate_shard_node_id(node_id)
+        if snid and not is_reserved_node_id(snid):
+            try:
+                spath = FLEET_SHARDS.shard_path(snid)
+                if os.path.isfile(spath):
+                    shards = [(snid, spath)]
+            except ValueError:
+                shards = []
+    else:
+        shards = FLEET_SHARDS.list_active_shards(limit=MAX_ATTACHED_SHARDS)
+    if shards:
+        try:
+            _attach_fleet_shards_and_views(conn, shards)
+        except Exception:
+            conn.close()
+            raise
+    return conn
+
+
+def _open_s2_db(node_id=None):
+    """Open s2_db() with 0 args when node_id is None to preserve 0-arg test mocks."""
+    if node_id is None:
+        return s2_db()
+    return s2_db(node_id=node_id)
 
 def wr_db():
     return sqlite3.connect(RFDB, timeout=15)
@@ -4010,7 +4521,7 @@ def wifi_rows(n=24, conn=None, node_id=None):
     c = conn
     try:
         if own:
-            c = s2_db()
+            c = _open_s2_db(node_id=node_id)
         has_node = table_has_column(c, "wifi", "node_id")
         if has_node:
             if node_id is not None:
@@ -4163,7 +4674,7 @@ def hist_bundle(node_id=None, raise_db_errors=False):
     if node_id is not None:
         out["node_id"] = node_id
     try:
-        with contextlib.closing(s2_db()) as c:
+        with contextlib.closing(_open_s2_db(node_id=node_id)) as c:
             local_nid = get_local_node_id()
             out["phy"] = _query_hist_phy(c, nowS - 86400, node_id=node_id, local_nid=local_nid)
             seen_hours = collections.defaultdict(set)
@@ -4335,9 +4846,10 @@ def _serialize_ingest_json_field(val, field_name, max_len=None):
 
 
 def fleet_status(usb_entries=None, state=None, conn=None, now=None):
-    """Build per-node fleet status map with heartbeat age, DIAG state, and record counts."""
+    """Build per-node fleet status map with heartbeat age, DIAG state, shard size, and record counts."""
     now_ts = time.time() if now is None else float(now)
     local_nid = get_local_node_id()
+    reserved_nids = get_reserved_node_ids()
     nodes = {}
 
     def _ensure_node(nid, role="sensor"):
@@ -4353,9 +4865,30 @@ def fleet_status(usb_entries=None, state=None, conn=None, now=None):
                 "meta": {},
                 "counts": {},
                 "total_rows": 0,
+                "shard_bytes": 0,
             }
             nodes[nid] = ent
         return ent
+
+    def _merge_fleet_node_row(nid, role, last_seen, diag_state, diag_bytes, meta_raw):
+        if not nid or nid in reserved_nids:
+            return
+        ent = _ensure_node(nid, role=role or "sensor")
+        if role:
+            ent["role"] = role
+        if last_seen is not None:
+            if ent["last_seen"] is None or float(last_seen) >= float(ent["last_seen"]):
+                ent["last_seen"] = float(last_seen)
+                if diag_state:
+                    ent["diag_state"] = diag_state
+                ent["diag_bytes"] = int(diag_bytes or 0)
+        if meta_raw:
+            try:
+                parsed_meta = json.loads(meta_raw)
+                if isinstance(parsed_meta, dict):
+                    ent["meta"] = parsed_meta
+            except Exception:
+                pass
 
     # 1. Local node state
     local_state = state
@@ -4375,6 +4908,10 @@ def fleet_status(usb_entries=None, state=None, conn=None, now=None):
             state_mtime = None
 
     local_ent = _ensure_node(local_nid, role="local")
+    try:
+        local_ent["shard_bytes"] = os.stat(RFDB).st_size
+    except OSError:
+        local_ent["shard_bytes"] = 0
     if isinstance(local_state, dict):
         local_ent["diag_state"] = str(local_state.get("lte") or "UNKNOWN")
         try:
@@ -4404,63 +4941,103 @@ def fleet_status(usb_entries=None, state=None, conn=None, now=None):
         usb_ent["diag_state"] = "DIAG_LIVE_VIA_USB" if has_fresh else "DIAG_STALE"
         usb_ent["diag_bytes"] = fresh_bytes
 
-    # 3. fleet_nodes table + per-table record counts from rf.db
+    # 3. Remote node metadata from fleet/registry.db
+    reg_conn = None
+    try:
+        reg_conn = FLEET_SHARDS.open_registry(readonly=True)
+        if reg_conn is not None and table_exists(reg_conn, "fleet_nodes"):
+            for nid, role, last_seen, diag_state, diag_bytes, meta_raw in reg_conn.execute(
+                "SELECT node_id,role,last_seen,diag_state,diag_bytes,meta "
+                "FROM fleet_nodes ORDER BY last_seen DESC LIMIT ?",
+                (MAX_FLEET_NODES,),
+            ):
+                _merge_fleet_node_row(nid, role, last_seen, diag_state, diag_bytes, meta_raw)
+    except Exception:
+        pass
+    finally:
+        if reg_conn is not None:
+            try:
+                reg_conn.close()
+            except Exception:
+                pass
+
+    # 4. Discover remote shard files on disk, record shard_bytes and per-table counts
+    shard_list = FLEET_SHARDS.list_all_shards()
+    shard_counted = set()
+    for snid, spath, smtime in shard_list:
+        ent = _ensure_node(snid)
+        ent["shard_bytes"] = FLEET_SHARDS.shard_bytes(snid)
+        if ent["last_seen"] is None:
+            ent["last_seen"] = smtime
+        sconn = None
+        try:
+            sconn = sqlite3.connect(f"file:{spath}?mode=ro", uri=True, timeout=5)
+            stables = {
+                r[0]
+                for r in sconn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                ).fetchall()
+            }
+            for tbl in TELEMETRY_TABLES:
+                if tbl not in stables:
+                    continue
+                cnt = sconn.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0]
+                if cnt:
+                    ent["counts"][tbl] = cnt
+            shard_counted.add(snid)
+        except Exception:
+            pass
+        finally:
+            if sconn is not None:
+                try:
+                    sconn.close()
+                except Exception:
+                    pass
+
+    # 5. Local rf.db counts (and any legacy fleet_nodes rows in rf.db)
     own = conn is None
     c = conn
     try:
         if own:
             try:
-                c = s2_db()
+                c = sqlite3.connect("file:%s?mode=ro" % RFDB, uri=True)
             except Exception:
                 c = None
         if c is not None:
-            reserved_nids = get_reserved_node_ids()
             if table_exists(c, "fleet_nodes"):
                 for nid, role, last_seen, diag_state, diag_bytes, meta_raw in c.execute(
                     "SELECT node_id,role,last_seen,diag_state,diag_bytes,meta "
                     "FROM fleet_nodes ORDER BY last_seen DESC LIMIT ?",
                     (MAX_FLEET_NODES,),
                 ):
-                    if nid in reserved_nids:
-                        continue
-                    ent = _ensure_node(nid, role=role or "sensor")
-                    if role:
-                        ent["role"] = role
-                    if last_seen is not None:
-                        if ent["last_seen"] is None or float(last_seen) >= float(ent["last_seen"]):
-                            ent["last_seen"] = float(last_seen)
-                            if diag_state:
-                                ent["diag_state"] = diag_state
-                            ent["diag_bytes"] = int(diag_bytes or 0)
-                    if meta_raw:
-                        try:
-                            parsed_meta = json.loads(meta_raw)
-                            if isinstance(parsed_meta, dict):
-                                ent["meta"] = parsed_meta
-                        except Exception:
-                            pass
+                    _merge_fleet_node_row(nid, role, last_seen, diag_state, diag_bytes, meta_raw)
             existing_tables = {
                 r[0]
                 for r in c.execute(
-                    "SELECT name FROM sqlite_master WHERE type='table'"
+                    "SELECT name FROM main.sqlite_master WHERE type='table'"
                 ).fetchall()
             }
             for tbl in TELEMETRY_TABLES:
                 if tbl not in existing_tables:
                     continue
-                if table_has_column(c, tbl, "node_id"):
+                main_cols = {
+                    r[1] for r in c.execute(f"PRAGMA main.table_info({tbl})").fetchall()
+                }
+                if "node_id" in main_cols:
                     for nid, cnt in c.execute(
-                        f"SELECT node_id, COUNT(*) FROM {tbl} GROUP BY node_id"
+                        f"SELECT node_id, COUNT(*) FROM main.{tbl} GROUP BY node_id"
                     ):
                         if not nid:
                             nid = local_nid
+                        if nid in shard_counted:
+                            continue
                         ent = _ensure_node(nid)
-                        ent["counts"][tbl] = cnt
+                        ent["counts"][tbl] = ent["counts"].get(tbl, 0) + cnt
                 else:
-                    cnt = c.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0]
+                    cnt = c.execute(f"SELECT COUNT(*) FROM main.{tbl}").fetchone()[0]
                     if cnt:
                         ent = _ensure_node(local_nid, role="local")
-                        ent["counts"][tbl] = cnt
+                        ent["counts"][tbl] = ent["counts"].get(tbl, 0) + cnt
     except Exception:
         pass
     finally:
@@ -4470,6 +5047,19 @@ def fleet_status(usb_entries=None, state=None, conn=None, now=None):
             except Exception:
                 pass
 
+    # Enforce MAX_FLEET_NODES cap across remote nodes (keep most recent last_seen)
+    remote_nids = [nid for nid in nodes if nid not in reserved_nids]
+    if MAX_FLEET_NODES > 0 and len(remote_nids) > MAX_FLEET_NODES:
+        remote_nids.sort(
+            key=lambda nid: (
+                nodes[nid]["last_seen"] if nodes[nid]["last_seen"] is not None else -1.0,
+                nid,
+            ),
+            reverse=True,
+        )
+        for drop_nid in remote_nids[MAX_FLEET_NODES:]:
+            del nodes[drop_nid]
+
     for ent in nodes.values():
         if ent["last_seen"] is not None:
             ent["heartbeat_age_s"] = round(max(0.0, now_ts - float(ent["last_seen"])), 1)
@@ -4478,16 +5068,17 @@ def fleet_status(usb_entries=None, state=None, conn=None, now=None):
 
 
 def fleet_ingest(payload, now=None, authenticated_node_id=None):
-    """Validate and atomically ingest a remote node's telemetry batch into rf.db."""
+    """Validate and atomically ingest a remote node's telemetry batch into its isolated shard and registry.db."""
     if not isinstance(payload, dict):
         raise ValueError("invalid_payload")
     now_ts = time.time() if now is None else float(now)
 
-    node_id = validate_node_id(payload.get("node_id"))
+    raw_node_id = payload.get("node_id")
+    if is_reserved_node_id(raw_node_id):
+        raise ValueError("reserved_node_id")
+    node_id = validate_shard_node_id(raw_node_id)
     if not node_id:
         raise ValueError("invalid_node_id")
-    if is_reserved_node_id(node_id):
-        raise ValueError("reserved_node_id")
     if authenticated_node_id is not None and node_id != authenticated_node_id:
         raise PermissionError("forbidden_node_id")
 
@@ -4600,7 +5191,7 @@ def fleet_ingest(payload, now=None, authenticated_node_id=None):
                 last_ts = _valid_ingest_ts(row.get("last", node_ts), now_ts)
                 if first_ts is None or last_ts is None:
                     raise ValueError("invalid_wifi_ts")
-                out_rows.append((bssid, ssid, chan, mhz, rssi, cipher, vendor, first_ts, last_ts, node_id))
+                out_rows.append((bssid, ssid, chan, mhz, rssi, cipher, vendor, first_ts, last_ts))
             elif tbl == "events":
                 ts_v = _valid_ingest_ts(row.get("ts", node_ts), now_ts)
                 src = row.get("src")
@@ -4620,7 +5211,7 @@ def fleet_ingest(payload, now=None, authenticated_node_id=None):
                     raise ValueError("invalid_event_row")
                 if len(data_v) > FLEET_MAX_EVENT_DATA_LEN:
                     raise ValueError("event_data_too_large")
-                out_rows.append((ts_v, src_s, kind_s, data_v, node_id))
+                out_rows.append((ts_v, src_s, kind_s, data_v))
             elif tbl == "cells":
                 ts_v = _valid_ingest_ts(row.get("ts", node_ts), now_ts)
                 if ts_v is None:
@@ -4629,7 +5220,7 @@ def fleet_ingest(payload, now=None, authenticated_node_id=None):
                 data_v = _serialize_ingest_json_field(
                     row.get("data"), "cells_data", max_len=FLEET_MAX_CELLS_DATA_LEN
                 )
-                out_rows.append((ts_v, sim, data_v, node_id))
+                out_rows.append((ts_v, sim, data_v))
             elif tbl == "rssi_hist":
                 key = row.get("key")
                 ts_v = _valid_ingest_ts(row.get("ts", node_ts), now_ts)
@@ -4642,7 +5233,7 @@ def fleet_ingest(payload, now=None, authenticated_node_id=None):
                 key_s = _norm_contact_key(key_s)
                 if key_s in ("", "w:", "c:", "L:"):
                     raise ValueError("invalid_rssi_hist_row")
-                out_rows.append((key_s, ts_v, val_v, node_id))
+                out_rows.append((key_s, ts_v, val_v))
             elif tbl == "gnss":
                 ts_v = _valid_ingest_ts(row.get("ts", node_ts), now_ts)
                 lat = _valid_ingest_float(row.get("lat"), min_v=-90.0, max_v=90.0)
@@ -4664,7 +5255,7 @@ def fleet_ingest(payload, now=None, authenticated_node_id=None):
                     cn0 = _valid_ingest_float(cn0, min_v=0.0, max_v=100.0)
                     if cn0 is None:
                         raise ValueError("invalid_gnss_cn0")
-                out_rows.append((ts_v, lat, lon, alt, sats, cn0, node_id))
+                out_rows.append((ts_v, lat, lon, alt, sats, cn0))
             elif tbl == "sib1":
                 ts_v = _valid_ingest_ts(row.get("ts", node_ts), now_ts)
                 pci = _valid_ingest_int(row.get("pci"), min_v=0, max_v=503)
@@ -4674,7 +5265,7 @@ def fleet_ingest(payload, now=None, authenticated_node_id=None):
                 data_v = _serialize_ingest_json_field(
                     row.get("data"), "sib1_data", max_len=FLEET_MAX_SIB1_DATA_LEN
                 )
-                out_rows.append((ts_v, pci, earfcn, data_v, node_id))
+                out_rows.append((ts_v, pci, earfcn, data_v))
             elif tbl == "ring_manifest":
                 path = row.get("path")
                 size = _valid_ingest_int(row.get("size"), min_v=0)
@@ -4695,13 +5286,13 @@ def fleet_ingest(payload, now=None, authenticated_node_id=None):
                     raise ValueError("ring_manifest_path_too_large")
                 if len(sha_s) > FLEET_MAX_RING_SHA_LEN:
                     raise ValueError("ring_manifest_sha_too_large")
-                out_rows.append((path_s, size, sha_s, ts_v, node_id))
+                out_rows.append((path_s, size, sha_s, ts_v))
             elif tbl == "phy":
                 ts_v = _valid_ingest_ts(row.get("ts", node_ts), now_ts)
                 rssi = _valid_ingest_int(row.get("rssi"), min_v=-140, max_v=-20)
                 if ts_v is None or rssi is None:
                     raise ValueError("invalid_phy_row")
-                out_rows.append((ts_v, rssi, node_id))
+                out_rows.append((ts_v, rssi))
             elif tbl == "mib":
                 ts_v = _valid_ingest_ts(row.get("ts", node_ts), now_ts)
                 if ts_v is None:
@@ -4709,22 +5300,22 @@ def fleet_ingest(payload, now=None, authenticated_node_id=None):
                 json_v = _serialize_ingest_json_field(
                     row.get("json"), "mib_json", max_len=FLEET_MAX_MIB_JSON_LEN
                 )
-                out_rows.append((ts_v, json_v, node_id))
+                out_rows.append((ts_v, json_v))
             elif tbl == "paging":
                 ts_v = _valid_ingest_ts(row.get("ts", node_ts), now_ts)
                 n_val = _valid_ingest_int(row.get("n"), min_v=0)
                 recs = _valid_ingest_int(row.get("recs"), min_v=0)
                 if ts_v is None or n_val is None or recs is None:
                     raise ValueError("invalid_paging_row")
-                out_rows.append((ts_v, n_val, recs, node_id))
+                out_rows.append((ts_v, n_val, recs))
         if out_rows:
             validated[tbl] = out_rows
 
-    _INSERT_SQL = {
+    _SHARD_INSERT_SQL = {
         "wifi": (
-            "INSERT INTO wifi(bssid,ssid,chan,mhz,rssi,cipher,vendor,first,last,node_id) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?) "
-            "ON CONFLICT(node_id,bssid) DO UPDATE SET "
+            "INSERT INTO wifi(bssid,ssid,chan,mhz,rssi,cipher,vendor,first,last) "
+            "VALUES(?,?,?,?,?,?,?,?,?) "
+            "ON CONFLICT(bssid) DO UPDATE SET "
             "ssid=CASE WHEN wifi.last IS NULL OR excluded.last >= wifi.last THEN excluded.ssid ELSE wifi.ssid END,"
             "chan=CASE WHEN wifi.last IS NULL OR excluded.last >= wifi.last THEN excluded.chan ELSE wifi.chan END,"
             "mhz=CASE WHEN wifi.last IS NULL OR excluded.last >= wifi.last THEN excluded.mhz ELSE wifi.mhz END,"
@@ -4733,38 +5324,23 @@ def fleet_ingest(payload, now=None, authenticated_node_id=None):
             "vendor=CASE WHEN wifi.last IS NULL OR excluded.last >= wifi.last THEN excluded.vendor ELSE wifi.vendor END,"
             "first=MIN(wifi.first,excluded.first),last=MAX(wifi.last,excluded.last)"
         ),
-        "events": "INSERT INTO events(ts,src,kind,data,node_id) VALUES(?,?,?,?,?)",
-        "cells": "INSERT INTO cells(ts,sim,data,node_id) VALUES(?,?,?,?)",
-        "rssi_hist": "INSERT INTO rssi_hist(key,ts,v,node_id) VALUES(?,?,?,?)",
-        "gnss": "INSERT INTO gnss(ts,lat,lon,alt,sats,cn0,node_id) VALUES(?,?,?,?,?,?,?)",
-        "sib1": "INSERT INTO sib1(ts,pci,earfcn,data,node_id) VALUES(?,?,?,?,?)",
-        "ring_manifest": "INSERT OR REPLACE INTO ring_manifest(path,size,sha,ts,node_id) VALUES(?,?,?,?,?)",
-        "phy": "INSERT INTO phy(ts,rssi,node_id) VALUES(?,?,?)",
-        "mib": "INSERT INTO mib(ts,json,node_id) VALUES(?,?,?)",
-        "paging": "INSERT INTO paging(ts,n,recs,node_id) VALUES(?,?,?,?)",
+        "events": "INSERT INTO events(ts,src,kind,data) VALUES(?,?,?,?)",
+        "cells": "INSERT INTO cells(ts,sim,data) VALUES(?,?,?)",
+        "rssi_hist": "INSERT INTO rssi_hist(key,ts,v) VALUES(?,?,?)",
+        "gnss": "INSERT INTO gnss(ts,lat,lon,alt,sats,cn0) VALUES(?,?,?,?,?,?)",
+        "sib1": "INSERT INTO sib1(ts,pci,earfcn,data) VALUES(?,?,?,?)",
+        "ring_manifest": "INSERT OR REPLACE INTO ring_manifest(path,size,sha,ts) VALUES(?,?,?,?)",
+        "phy": "INSERT INTO phy(ts,rssi) VALUES(?,?)",
+        "mib": "INSERT INTO mib(ts,json) VALUES(?,?)",
+        "paging": "INSERT INTO paging(ts,n,recs) VALUES(?,?,?)",
     }
 
-    c = wr_db()
+    # 1. Check cardinality cap and register/update node metadata in fleet/registry.db first
+    reg = FLEET_SHARDS.open_registry(readonly=False)
     try:
-        c.execute("PRAGMA busy_timeout=15000")
-        c.execute("PRAGMA journal_mode=WAL")
-        if MAX_FLEET_NODES > 0 and table_exists(c, "fleet_nodes"):
-            exists = c.execute(
-                "SELECT 1 FROM fleet_nodes WHERE node_id=?",
-                (node_id,),
-            ).fetchone()
-            if exists is None:
-                cur_count = c.execute("SELECT COUNT(*) FROM fleet_nodes").fetchone()[0]
-                if cur_count >= MAX_FLEET_NODES:
-                    raise ValueError("fleet_node_limit_exceeded")
-        c.execute("BEGIN IMMEDIATE")
-        for tbl in validated:
-            c.execute(_FLEET_ENSURE_DDL[tbl])
-        migrate_rfdb_node_provenance(c)
-        for tbl, rows in validated.items():
-            c.executemany(_INSERT_SQL[tbl], rows)
+        reg.execute("BEGIN IMMEDIATE")
         upsert_fleet_node(
-            c,
+            reg,
             node_id=node_id,
             role=role,
             last_seen=node_ts,
@@ -4773,16 +5349,38 @@ def fleet_ingest(payload, now=None, authenticated_node_id=None):
             meta=meta_json,
             max_nodes=MAX_FLEET_NODES,
         )
-        c.execute("COMMIT")
+        reg.execute("COMMIT")
     except Exception:
-        if c.in_transaction:
+        if reg.in_transaction:
             try:
-                c.execute("ROLLBACK")
+                reg.execute("ROLLBACK")
             except Exception:
                 pass
         raise
     finally:
-        c.close()
+        reg.close()
+
+    # 2. Write telemetry rows into isolated per-node shard <fleet_dir>/<node_id>.db (zero write lock on rf.db)
+    shard = FLEET_SHARDS.open_shard_writer(node_id)
+    try:
+        shard.execute("BEGIN IMMEDIATE")
+        if validated:
+            FLEET_SHARDS.ensure_shard_tables(shard, validated.keys())
+            for tbl, rows in validated.items():
+                shard.executemany(_SHARD_INSERT_SQL[tbl], rows)
+        shard.execute("COMMIT")
+    except Exception:
+        if shard.in_transaction:
+            try:
+                shard.execute("ROLLBACK")
+            except Exception:
+                pass
+        raise
+    finally:
+        shard.close()
+
+    # 3. Throttled bounded retention pruning on the remote shard
+    FLEET_SHARDS.maybe_prune_shard(node_id, now=now_ts)
 
     invalidate_s2_cache()
     invalidate_field_cache()
@@ -4856,7 +5454,7 @@ def s2_bundle(node_id=None):
     c = None
     try:
         try:
-            c = s2_db()
+            c = _open_s2_db(node_id=node_id)
         except Exception:
             c = None
         fleet_map = fleet_status(usb_entries=usb_entries, state=b.get("state"), conn=c)
@@ -4972,7 +5570,11 @@ def _dir_sig(path, fresh_window=None, now_wall=None):
 
 
 def _s2_source_fingerprint(cache_key, compute_usb_expiry=True):
-    rfdb, sent, ring_dir, usb_dir = cache_key
+    if len(cache_key) == 5:
+        rfdb, sent, ring_dir, usb_dir, fleet_dir = cache_key
+    else:
+        rfdb, sent, ring_dir, usb_dir = cache_key
+        fleet_dir = _fleet_dir(rfdb_path=rfdb)
     file_sigs = (
         _stat_sig(f"{sent}/deck_state.json"),
         _stat_sig(f"{sent}/watchdog_state.json"),
@@ -4992,7 +5594,8 @@ def _s2_source_fingerprint(cache_key, compute_usb_expiry=True):
         )
     else:
         usb_sig, usb_fresh_until = _dir_sig(usb_dir)
-    return (file_sigs, ring_sig, usb_sig), usb_fresh_until
+    fleet_sig = _fleet_dir_sig(fleet_dir)
+    return (file_sigs, ring_sig, usb_sig, fleet_sig), usb_fresh_until
 
 
 def invalidate_s2_cache():
@@ -5051,6 +5654,9 @@ def _build_s2_snapshot():
 def _s2_only_self_wal_touch(fp_before, fp_after):
     if fp_before[1] != fp_after[1] or fp_before[2] != fp_after[2]:
         return False
+    if len(fp_before) > 3 or len(fp_after) > 3:
+        if (fp_before[3] if len(fp_before) > 3 else None) != (fp_after[3] if len(fp_after) > 3 else None):
+            return False
     files_before, files_after = fp_before[0], fp_after[0]
     if files_before[:8] != files_after[:8]:
         return False
@@ -5084,7 +5690,7 @@ def _refresh_s2_snapshot_bg(cache_key, gen, token):
     with _S2_CACHE_LOCK:
         if _S2_CACHE["refreshing"].get(cache_key) is token:
             del _S2_CACHE["refreshing"][cache_key]
-        if _S2_CACHE["generation"] == gen and (RFDB, SENT, RING_DIR, USB_RING) == cache_key:
+        if _S2_CACHE["generation"] == gen and (RFDB, SENT, RING_DIR, USB_RING, _fleet_dir()) == cache_key:
             _S2_CACHE["built_at"] = time.monotonic()
             _S2_CACHE["key"] = cache_key
             _S2_CACHE["payload_bytes"] = payload_bytes
@@ -5094,7 +5700,7 @@ def _refresh_s2_snapshot_bg(cache_key, gen, token):
 
 
 def get_s2_snapshot():
-    cache_key = (RFDB, SENT, RING_DIR, USB_RING)
+    cache_key = (RFDB, SENT, RING_DIR, USB_RING, _fleet_dir())
     flight = None
     is_leader = False
     stale_snapshot = None
@@ -5187,7 +5793,7 @@ def get_s2_snapshot():
         with _S2_CACHE_LOCK:
             if (
                 _S2_CACHE["generation"] == flight["generation"]
-                and (RFDB, SENT, RING_DIR, USB_RING) == cache_key
+                and (RFDB, SENT, RING_DIR, USB_RING, _fleet_dir()) == cache_key
             ):
                 _S2_CACHE["built_at"] = time.monotonic()
                 _S2_CACHE["key"] = cache_key
@@ -5210,7 +5816,7 @@ def get_s2_snapshot():
 def iter_csv_export(table, batch_size=None, node_id=None):
     limit = max(1, int(EXPORT_BATCH_ROWS if batch_size is None else batch_size))
     try:
-        with contextlib.closing(s2_db()) as c:
+        with contextlib.closing(_open_s2_db(node_id=node_id)) as c:
             has_node = table_has_column(c, table, "node_id")
             if node_id is not None and has_node:
                 cur = c.execute("select * from %s where node_id=?" % table, (node_id,))
@@ -5239,7 +5845,7 @@ def csv_export(table, node_id=None):
 def iter_geojson_export(batch_size=None, node_id=None):
     limit = max(1, int(EXPORT_BATCH_ROWS if batch_size is None else batch_size))
     try:
-        with contextlib.closing(s2_db()) as c:
+        with contextlib.closing(_open_s2_db(node_id=node_id)) as c:
             has_node = table_has_column(c, "gnss", "node_id")
             local_nid = get_local_node_id()
             if has_node:
@@ -5943,12 +6549,16 @@ def _field_source_fingerprint(rfdb):
         _stat_sig(rfdb),
         _stat_sig(f"{rfdb}-wal"),
         _stat_sig(f"{rfdb}-shm"),
+        _fleet_dir_sig(_fleet_dir(rfdb_path=rfdb)),
     )
 
 
 def _field_only_self_wal_touch(fp_before, fp_after):
     if fp_before[0] != fp_after[0]:
         return False
+    if len(fp_before) > 3 or len(fp_after) > 3:
+        if (fp_before[3] if len(fp_before) > 3 else None) != (fp_after[3] if len(fp_after) > 3 else None):
+            return False
     wal_before, wal_after = fp_before[1], fp_after[1]
     if wal_before != wal_after:
         if not (wal_before is None and wal_after is not None and wal_after[1] == 0):
@@ -6186,9 +6796,10 @@ def _serialize_json_snapshot(payload_obj):
 def _graph_db_fingerprint(rfdb):
     fp = _field_source_fingerprint(rfdb)
     db_sig, wal_sig = fp[0], fp[1]
+    fleet_sig = fp[3] if len(fp) > 3 else None
     if wal_sig is not None and wal_sig[1] == 0:
         wal_sig = None
-    return (db_sig, wal_sig)
+    return (db_sig, wal_sig, fleet_sig)
 
 
 class _GraphSnapshotCache:
@@ -7762,7 +8373,7 @@ class H(BaseHTTPRequestHandler):
         except Exception:
             mins = 40
         def _build_hists():
-            with contextlib.closing(s2_db()) as c:
+            with contextlib.closing(_open_s2_db(node_id=node_id)) as c:
                 return query_hists(c, mins, node_id=node_id)
         payload_bytes, etag = get_graph_snapshot(
             "hists",
