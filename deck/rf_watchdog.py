@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # rf_watchdog.py - STAGE2 alert engine. Reads live feeds; never invents.
-# Wi-Fi rules (LIVE now): NEW_BSSID, EVIL_TWIN (same SSID, diff BSSID, same/adjacent chan),
+# Wi-Fi rules (LIVE now): NEW_BSSID, EVIL_TWIN (same SSID, diff BSSID, same/adjacent chan or cipher downgrade),
 # OPEN_CIPHER on named SSID. LTE rules (armed; active when sim=READY): UNSEEN_PCI_TAC,
 # RAT_DOWNGRADE, RSRP_DROP>15dB. BLE tracker rule dormant (STANDBY_STACK_LOCKED).
 import copy, json, math, os, queue, sqlite3, sys, threading, time, urllib.request
@@ -54,6 +54,52 @@ def _is_named_ssid(ssid):
     if len(norm) >= 2 and norm[0] == '"' and norm[-1] == '"':
         norm = norm[1:-1].strip()
     return bool(norm) and norm.lower() not in IGNORED_SSIDS
+
+
+def _classify_cipher(cipher):
+    """Classify a live wifi.cipher string into 'strong', 'weak', or 'unknown'."""
+    if cipher is None:
+        return "unknown"
+    raw = str(cipher).strip()
+    if not raw or raw == "?":
+        return "unknown"
+    upper = raw.upper()
+
+    if "[" in upper and "]" in upper:
+        tokens = [
+            tok.split("]", 1)[0].strip()
+            for tok in upper.split("[")
+            if "]" in tok
+        ]
+        tokens = [tok for tok in tokens if tok]
+        if not tokens:
+            return "unknown"
+        if any(
+            tok.startswith(("WPA3", "WPA2", "RSN")) or "SAE" in tok or tok == "OWE"
+            for tok in tokens
+        ):
+            return "strong"
+        if any(
+            tok in ("ESS", "IBSS", "OPEN", "WEP", "WPA")
+            or tok.startswith(("WEP", "WPA-"))
+            for tok in tokens
+        ):
+            return "weak"
+        return "unknown"
+
+    if upper == "UNKNOWN":
+        return "unknown"
+    if (
+        "WPA3" in upper
+        or "WPA2" in upper
+        or upper == "RSN"
+        or upper.startswith("RSN-")
+        or "SAE" in upper
+    ):
+        return "strong"
+    if upper in ("OPEN", "NONE", "WEP", "WPA", "WPA-PSK", "WPA-EAP") or upper.startswith(("WEP", "WPA-")):
+        return "weak"
+    return "unknown"
 
 
 def _valid_earfcn(val):
@@ -474,6 +520,7 @@ def run_cycle(base, alerts, dirty=False):
         )
         ts = time.time()
         wifi_last = {bssid: last for bssid, _, _, _, _, last in rows}
+        wifi_live = {(bssid, ssid): (last, cipher) for bssid, ssid, _, _, cipher, last in rows}
         cells = st.get("cells") or []
         lte_exact_last = {}
         lte_pci_last = {}
@@ -544,6 +591,12 @@ def run_cycle(base, alerts, dirty=False):
         except Exception:
             pass
 
+        bssid_to_ssids = {}
+        for s_name, s_map in next_base["ssid_bss"].items():
+            if isinstance(s_map, dict):
+                for b_key in s_map:
+                    bssid_to_ssids.setdefault(b_key, set()).add(s_name)
+
         for bssid, ssid, mhz, rssi, cipher, last in rows:
             if bssid not in next_base["bssids"]:
                 next_base["bssids"][bssid] = {"ssid": ssid, "first": last}
@@ -555,29 +608,65 @@ def run_cycle(base, alerts, dirty=False):
                                         "data": f"{ssid} {bssid} ch{mhz}"})
                 _insert_event(db, ts, "wifi", "NEW_BSSID", bssid, has_node_id=events_has_node_id)
             if _is_named_ssid(ssid):
+                b_rec = next_base["bssids"].get(bssid)
+                if isinstance(b_rec, dict) and b_rec.get("ssid") != ssid:
+                    b_rec["ssid"] = ssid
+                    next_dirty = True
+                prior_ssids = bssid_to_ssids.get(bssid)
+                if prior_ssids:
+                    for old_ssid in list(prior_ssids):
+                        if old_ssid == ssid:
+                            continue
+                        old_map = next_base["ssid_bss"].get(old_ssid)
+                        if isinstance(old_map, dict) and bssid in old_map:
+                            del old_map[bssid]
+                            if not old_map:
+                                del next_base["ssid_bss"][old_ssid]
+                            next_dirty = True
+                        prior_ssids.discard(old_ssid)
                 ssid_map = next_base["ssid_bss"].get(ssid)
                 if not isinstance(ssid_map, dict):
                     ssid_map = {}
                     next_base["ssid_bss"][ssid] = ssid_map
                     next_dirty = True
                 if last is not None and (ts - last) < EVIL_TWIN_RECENCY_S:
+                    tier = _classify_cipher(cipher)
                     for b2, m2 in ssid_map.items():
-                        if b2 == bssid or m2 is None or mhz is None or abs(m2 - mhz) > 25:
+                        if b2 == bssid:
                             continue
-                        b2_last = wifi_last.get(b2)
+                        peer_info = wifi_live.get((b2, ssid))
+                        if peer_info is None:
+                            continue
+                        b2_last, b2_cipher = peer_info
                         if b2_last is None or (ts - b2_last) >= EVIL_TWIN_RECENCY_S:
+                            continue
+                        near_chan = (
+                            m2 is not None
+                            and mhz is not None
+                            and abs(m2 - mhz) <= 25
+                        )
+                        b2_tier = _classify_cipher(b2_cipher)
+                        cipher_downgrade = (
+                            (tier == "strong" and b2_tier == "weak")
+                            or (tier == "weak" and b2_tier == "strong")
+                        )
+                        if not near_chan and not cipher_downgrade:
                             continue
                         b_lo, b_hi = (bssid, b2) if bssid < b2 else (b2, bssid)
                         key = f"EVIL_TWIN:{ssid}:{b_lo}:{b_hi}"
                         if not any(a.get("key") == key for a in next_alerts):
+                            detail = f"{ssid}: {bssid}@{mhz} vs {b2}@{m2}"
+                            if cipher_downgrade:
+                                detail += f" (cipher {cipher} vs {b2_cipher})"
                             _d = {"ts": now(), "sev": "HIGH", "rule": "EVIL_TWIN",
-                                  "key": key, "data": f"{ssid}: {bssid}@{mhz} vs {b2}@{m2}"}
+                                  "key": key, "data": detail}
                             if fresh("EVIL_TWIN", key, alert_t=next_alert_t):
                                 next_alerts.append(_d)
                                 _insert_event(db, ts, "watchdog", "EVIL_TWIN", _d["data"], has_node_id=events_has_node_id)
                 if ssid_map.get(bssid) != mhz:
                     ssid_map[bssid] = mhz
                     next_dirty = True
+                bssid_to_ssids.setdefault(bssid, set()).add(ssid)
             if cipher in ("OPEN", "WPA-PSK", "?") and _is_named_ssid(ssid):
                 _day = int(ts // 86400)
                 _ce = next_base.get("cipher_evt")
