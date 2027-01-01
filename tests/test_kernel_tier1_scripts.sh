@@ -182,7 +182,17 @@ if ready_file and not os.path.exists(ready_file):
 img_bytes = Path(sys.argv[1]).read_bytes()
 no_decomp = sys.argv[2] == "1"
 magic = b"MOCKREPACK!"
-if img_bytes.startswith(magic):
+if img_bytes.startswith(b"ANDROID!") and len(img_bytes) >= 1632:
+    klen, _kaddr, rlen, _raddr, _slen, _saddr, _taddr, page_size = struct.unpack_from(
+        "<8I", img_bytes, 8
+    )
+    k_aligned = ((klen + page_size - 1) // page_size) * page_size if klen else 0
+    kernel_data = img_bytes[page_size : page_size + klen]
+    ramdisk_offset = page_size + k_aligned
+    ramdisk_data = img_bytes[ramdisk_offset : ramdisk_offset + rlen]
+    if os.environ.get("MOCK_EMIT_KERNEL_DTB") == "1":
+        Path("kernel_dtb").write_bytes(b"STALE_STOCK_KERNEL_DTB")
+elif img_bytes.startswith(magic):
     offset = len(magic)
     klen, rlen = struct.unpack_from(">II", img_bytes, offset)
     offset += 8
@@ -293,7 +303,49 @@ printf 'fastboot %s\n' "\$*" >> "$FASTBOOT_LOG"
 exit 0
 EOF
 
-chmod 755 "$MOCK_BIN/mock_git" "$MOCK_BIN/mock_make" "$MOCK_BIN/mock_aarch64-linux-gnu-gcc" "$MOCK_BIN/mock_magiskboot" "$MOCK_BIN/mock_fastboot"
+cat > "$MOCK_BIN/mock_corrupt_python" <<'EOF'
+#!/bin/sh
+# Test-only python3 wrapper that corrupts the staged output of bootimg_swap.py --out
+# when MOCK_CORRUPT_REPACK_KERNEL=1 or MOCK_CORRUPT_REPACK_RAMDISK=1 is set so
+# swap_boot_kernel.sh's post-repack --verify step is exercised end-to-end.
+python3 "$@"
+rc=$?
+[ "$rc" -eq 0 ] || exit "$rc"
+is_swap=0
+out_target=""
+prev=""
+for arg in "$@"; do
+  case "$arg" in
+    *bootimg_swap.py) is_swap=1 ;;
+  esac
+  if [ "$prev" = "--out" ]; then
+    out_target="$arg"
+  fi
+  prev="$arg"
+done
+if [ "$is_swap" -eq 1 ] && [ -n "$out_target" ] && [ -f "$out_target" ]; then
+  if [ "${MOCK_CORRUPT_REPACK_KERNEL:-0}" = "1" ] || [ "${MOCK_CORRUPT_REPACK_RAMDISK:-0}" = "1" ]; then
+    python3 - "$out_target" "${MOCK_CORRUPT_REPACK_KERNEL:-0}" "${MOCK_CORRUPT_REPACK_RAMDISK:-0}" <<'PYEOF'
+import struct, sys
+from pathlib import Path
+p = Path(sys.argv[1])
+corrupt_k = sys.argv[2] == "1"
+corrupt_r = sys.argv[3] == "1"
+buf = bytearray(p.read_bytes())
+klen, _, rlen, _, _, _, _, page_size = struct.unpack_from("<8I", buf, 8)
+k_aligned = ((klen + page_size - 1) // page_size) * page_size if klen else 0
+if corrupt_k and klen > 0:
+    buf[page_size] ^= 0xFF
+if corrupt_r and rlen > 0:
+    buf[page_size + k_aligned] ^= 0xFF
+p.write_bytes(bytes(buf))
+PYEOF
+  fi
+fi
+exit 0
+EOF
+
+chmod 755 "$MOCK_BIN/mock_git" "$MOCK_BIN/mock_make" "$MOCK_BIN/mock_aarch64-linux-gnu-gcc" "$MOCK_BIN/mock_magiskboot" "$MOCK_BIN/mock_fastboot" "$MOCK_BIN/mock_corrupt_python"
 
 # ==============================================================================
 # 1. build_tier1.sh tests
@@ -703,7 +755,41 @@ assert_eq "build_tier1 git status exit 128 with --allow-dirty writes no manifest
 # 2. swap_boot_kernel.sh tests
 # ==============================================================================
 STOCK_BOOT="$TMPDIR_ROOT/stock_magisk_adb_boot.img"
-printf 'ANDROID!STOCK_MAGISK_V27_ADB_BOOT_IMG_DATA' > "$STOCK_BOOT"
+python3 - "$STOCK_BOOT" <<'PYEOF'
+import gzip, hashlib, struct, sys
+from pathlib import Path
+
+def make_boot_v0(kernel: bytes, ramdisk: bytes, tail: bytes = b"", page_size: int = 4096) -> bytes:
+    def pad(b: bytes) -> bytes:
+        if not b:
+            return b""
+        rem = len(b) % page_size
+        return b if rem == 0 else b + b"\x00" * (page_size - rem)
+    sha = hashlib.sha1()
+    for sec in (kernel, ramdisk, b""):
+        sha.update(sec)
+        sha.update(struct.pack("<I", len(sec)))
+    boot_id = sha.digest() + b"\x00" * 12
+    hdr = struct.pack(
+        "<8s10I16s512s32s1024s",
+        b"ANDROID!",
+        len(kernel), 0x80008000,
+        len(ramdisk), 0x81000000,
+        0, 0x80F00000,
+        0x80000100, page_size,
+        0, 0x16000150,
+        b"TBX704V".ljust(16, b"\x00"),
+        b"console=ttyHSL0,115200,n8".ljust(512, b"\x00"),
+        boot_id,
+        b"".ljust(1024, b"\x00"),
+    ).ljust(page_size, b"\x00")
+    return hdr + pad(kernel) + pad(ramdisk) + tail
+
+kernel = gzip.compress(b"ANDROID!STOCK_MAGISK_V27_OLD_KERNEL_IMAGE" * 32)
+ramdisk = gzip.compress(b"070701MOCK_RAMDISK_CPIO_CONTENT_V27_ADB_KEYS")
+tail = b"AVB_TRAILING_SIGNATURE_METADATA_STOCK"
+Path(sys.argv[1]).write_bytes(make_boot_v0(kernel, ramdisk, tail=tail))
+PYEOF
 
 OUT=$(sh "$LAB_DIR/swap_boot_kernel.sh" --boot "$STOCK_BOOT" --kernel "$VALID_IMG" --backup-dir "$TMPDIR_ROOT/bak0" --dry-run)
 RC=$?
@@ -774,7 +860,8 @@ CORRUPT_BAK_K_DIR="$TMPDIR_ROOT/bak_corrupt_k"
 mkdir -p "$CORRUPT_OUT_DIR"
 OUT=$(DECK_LAB_KERNEL_TIER1=1 MOCK_CORRUPT_REPACK_KERNEL=1 sh "$LAB_DIR/swap_boot_kernel.sh" \
   --boot "$STOCK_BOOT" --kernel "$VALID_IMG" --backup-dir "$CORRUPT_BAK_K_DIR" \
-  --out "$CORRUPT_OUT_DIR/tier1-corrupt-k.img" --magiskboot "$MOCK_BIN/mock_magiskboot" 2>&1)
+  --out "$CORRUPT_OUT_DIR/tier1-corrupt-k.img" --magiskboot "$MOCK_BIN/mock_magiskboot" \
+  --python-bin "$MOCK_BIN/mock_corrupt_python" 2>&1)
 RC=$?
 assert_eq "swap_boot_kernel fails closed on repacked kernel corruption" "1" "$RC"
 assert_contains "swap_boot_kernel reports kernel SHA-256 mismatch" "$OUT" "kernel SHA-256 mismatch"
@@ -788,7 +875,8 @@ CORRUPT_BAK_R_DIR="$TMPDIR_ROOT/bak_corrupt_r"
 mkdir -p "$CORRUPT_OUT_R_DIR" "$CORRUPT_BAK_R_DIR"
 OUT=$(DECK_LAB_KERNEL_TIER1=1 MOCK_CORRUPT_REPACK_RAMDISK=1 sh "$LAB_DIR/swap_boot_kernel.sh" \
   --boot "$STOCK_BOOT" --kernel "$VALID_IMG" --backup-dir "$CORRUPT_BAK_R_DIR" \
-  --out "$CORRUPT_OUT_R_DIR/tier1-corrupt-r.img" --magiskboot "$MOCK_BIN/mock_magiskboot" 2>&1)
+  --out "$CORRUPT_OUT_R_DIR/tier1-corrupt-r.img" --magiskboot "$MOCK_BIN/mock_magiskboot" \
+  --python-bin "$MOCK_BIN/mock_corrupt_python" 2>&1)
 RC=$?
 assert_eq "swap_boot_kernel fails closed on repacked ramdisk corruption" "1" "$RC"
 assert_contains "swap_boot_kernel reports ramdisk SHA-256 mismatch" "$OUT" "ramdisk.cpio SHA-256 mismatch"
@@ -806,23 +894,48 @@ RC=$?
 assert_eq "swap_boot_kernel refuses symlinked --boot" "1" "$RC"
 assert_contains "swap_boot_kernel symlink error message" "$OUT" "refusing symlink"
 
-# Synthetic boot images with explicit gzip-compressed and uncompressed ramdisk.cpio
+# Synthetic ANDROID! v0 boot images with explicit gzip-compressed and uncompressed ramdisk.cpio
 GZ_STOCK_BOOT="$TMPDIR_ROOT/stock_gz_boot.img"
 RAW_STOCK_BOOT="$TMPDIR_ROOT/stock_uncompressed_ramdisk_boot.img"
 python3 - "$VALID_IMG" "$GZ_STOCK_BOOT" "$RAW_STOCK_BOOT" <<'PYEOF'
-import gzip, struct, sys
+import gzip, hashlib, struct, sys
 from pathlib import Path
 
 kernel_gz_dtb = Path(sys.argv[1]).read_bytes()
 gz_boot = Path(sys.argv[2])
 raw_boot = Path(sys.argv[3])
-magic = b"MOCKREPACK!"
+
+def make_boot_v0(kernel: bytes, ramdisk: bytes, tail: bytes = b"", page_size: int = 4096) -> bytes:
+    def pad(b: bytes) -> bytes:
+        if not b:
+            return b""
+        rem = len(b) % page_size
+        return b if rem == 0 else b + b"\x00" * (page_size - rem)
+    sha = hashlib.sha1()
+    for sec in (kernel, ramdisk, b""):
+        sha.update(sec)
+        sha.update(struct.pack("<I", len(sec)))
+    boot_id = sha.digest() + b"\x00" * 12
+    hdr = struct.pack(
+        "<8s10I16s512s32s1024s",
+        b"ANDROID!",
+        len(kernel), 0x80008000,
+        len(ramdisk), 0x81000000,
+        0, 0x80F00000,
+        0x80000100, page_size,
+        0, 0x16000150,
+        b"TBX704V".ljust(16, b"\x00"),
+        b"console=ttyHSL0,115200,n8".ljust(512, b"\x00"),
+        boot_id,
+        b"".ljust(1024, b"\x00"),
+    ).ljust(page_size, b"\x00")
+    return hdr + pad(kernel) + pad(ramdisk) + tail
 
 ramdisk_raw = b"070701MOCK_UNCOMPRESSED_RAMDISK_CPIO_V27"
 ramdisk_gz = gzip.compress(ramdisk_raw)
 
-gz_boot.write_bytes(magic + struct.pack(">II", len(kernel_gz_dtb), len(ramdisk_gz)) + kernel_gz_dtb + ramdisk_gz)
-raw_boot.write_bytes(magic + struct.pack(">II", len(kernel_gz_dtb), len(ramdisk_raw)) + kernel_gz_dtb + ramdisk_raw)
+gz_boot.write_bytes(make_boot_v0(kernel_gz_dtb, ramdisk_gz, tail=b"AVB_GZ_TAIL"))
+raw_boot.write_bytes(make_boot_v0(kernel_gz_dtb, ramdisk_raw, tail=b"AVB_RAW_TAIL"))
 PYEOF
 
 # Gzip-compressed stock ramdisk + Image.gz-dtb: --dry-run and full swap
@@ -841,12 +954,32 @@ RC=$?
 assert_eq "swap_boot_kernel gzip stock full swap exits 0" "0" "$RC"
 assert_contains "swap_boot_kernel gzip stock full swap status PASS" "$OUT" '"status":"PASS"'
 
-# Verify repacked gzip image unpacks cleanly without -n and passes cpio inspection
+# Verify repacked gzip image unpacks cleanly without -n, passes cpio inspection,
+# and preserves ramdisk & AVB tail byte-for-byte
 REPACK_INSPECT_DIR="$TMPDIR_ROOT/repack_inspect"
 mkdir -p "$REPACK_INSPECT_DIR"
 (cd "$REPACK_INSPECT_DIR" && "$MOCK_BIN/mock_magiskboot" unpack "$GZ_SWAPPED_IMG" && "$MOCK_BIN/mock_magiskboot" cpio ramdisk.cpio "exists overlay.d/init.deck_adb.rc")
 RC=$?
 assert_eq "repacked gzip boot image passes plain unpack + cpio check" "0" "$RC"
+
+BYTE_CHECK=$(python3 - "$REPO_ROOT" "$GZ_STOCK_BOOT" "$VALID_IMG" "$GZ_SWAPPED_IMG" <<'PYEOF'
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from deck.lab.kernel_tier1 import bootimg_swap
+orig, e0 = bootimg_swap.parse_boot_image(Path(sys.argv[2]).read_bytes())
+swapped, e1 = bootimg_swap.parse_boot_image(Path(sys.argv[4]).read_bytes())
+kern = Path(sys.argv[3]).read_bytes()
+ok = (
+    e0 is None and e1 is None and orig is not None and swapped is not None
+    and swapped.kernel == kern
+    and swapped.ramdisk == orig.ramdisk
+    and swapped.tail == orig.tail == b"AVB_GZ_TAIL"
+)
+print("OK" if ok else f"FAIL:{e0}:{e1}")
+PYEOF
+)
+assert_eq "repacked gzip ANDROID! image preserves ramdisk and AVB tail byte-for-byte" "OK" "$BYTE_CHECK"
 
 # Uncompressed stock ramdisk: --dry-run and full swap
 OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/swap_boot_kernel.sh" \
@@ -1028,7 +1161,37 @@ assert_eq "rollback_boot did not invoke fastboot on mismatch" "" "$(cat "$FASTBO
 # 4. Backup guard & idempotent reuse tests (swap_boot_kernel.sh)
 # ==============================================================================
 ALT_STOCK_BOOT="$TMPDIR_ROOT/alt_stock_magisk_adb_boot.img"
-printf 'ANDROID!DIFFERENT_STOCK_MAGISK_V27_ADB_BOOT_IMG_DATA' > "$ALT_STOCK_BOOT"
+python3 - "$ALT_STOCK_BOOT" <<'PYEOF'
+import gzip, hashlib, struct, sys
+from pathlib import Path
+
+page_size = 4096
+def pad(b: bytes) -> bytes:
+    rem = len(b) % page_size
+    return b if rem == 0 else b + b"\x00" * (page_size - rem)
+
+kernel = gzip.compress(b"ANDROID!DIFFERENT_STOCK_MAGISK_V27_KERNEL" * 24)
+ramdisk = gzip.compress(b"070701ALT_MOCK_RAMDISK_CPIO_V27")
+sha = hashlib.sha1()
+for sec in (kernel, ramdisk, b""):
+    sha.update(sec)
+    sha.update(struct.pack("<I", len(sec)))
+boot_id = sha.digest() + b"\x00" * 12
+hdr = struct.pack(
+    "<8s10I16s512s32s1024s",
+    b"ANDROID!",
+    len(kernel), 0x80008000,
+    len(ramdisk), 0x81000000,
+    0, 0x80F00000,
+    0x80000100, page_size,
+    0, 0x16000150,
+    b"TBX704V_ALT".ljust(16, b"\x00"),
+    b"console=ttyHSL0,115200,n8".ljust(512, b"\x00"),
+    boot_id,
+    b"".ljust(1024, b"\x00"),
+).ljust(page_size, b"\x00")
+Path(sys.argv[1]).write_bytes(hdr + pad(kernel) + pad(ramdisk) + b"AVB_ALT_TAIL")
+PYEOF
 
 # Backup mismatch without --overwrite-backup must fail closed and leave backup untouched
 MISMATCH_DIR="$TMPDIR_ROOT/backup_mismatch"
@@ -1128,7 +1291,7 @@ ORIG_OW_FILES=$(ls -A "$OVERWRITE_FAIL_DIR" | sort)
 OUT=$(DECK_LAB_KERNEL_TIER1=1 MOCK_CORRUPT_REPACK_KERNEL=1 sh "$LAB_DIR/swap_boot_kernel.sh" \
   --boot "$ALT_STOCK_BOOT" --kernel "$VALID_IMG" --dtb "$VALID_DTB" \
   --backup-dir "$OVERWRITE_FAIL_DIR" --out "$TMPDIR_ROOT/out_overwrite_fail.img" \
-  --magiskboot "$MOCK_BIN/mock_magiskboot" --overwrite-backup 2>&1)
+  --magiskboot "$MOCK_BIN/mock_magiskboot" --python-bin "$MOCK_BIN/mock_corrupt_python" --overwrite-backup 2>&1)
 RC=$?
 AFTER_OW_STAT=$(python3 -c 'import os,sys; print([(os.stat(p).st_ino, os.stat(p).st_mtime_ns) for p in sys.argv[1:]])' \
   "$OVERWRITE_FAIL_DIR/stock_boot.img" "$OVERWRITE_FAIL_DIR/stock_boot.sha256" "$OVERWRITE_FAIL_DIR/rollback_manifest.json")
@@ -1149,7 +1312,7 @@ RETRY_OUT_IMG="$TMPDIR_ROOT/tier1-boot-retry.img"
 OUT=$(DECK_LAB_KERNEL_TIER1=1 MOCK_CORRUPT_REPACK_KERNEL=1 sh "$LAB_DIR/swap_boot_kernel.sh" \
   --boot "$STOCK_BOOT" --kernel "$VALID_IMG" --dtb "$VALID_DTB" \
   --backup-dir "$RETRY_BAK_DIR" --out "$RETRY_OUT_IMG" \
-  --magiskboot "$MOCK_BIN/mock_magiskboot" 2>&1)
+  --magiskboot "$MOCK_BIN/mock_magiskboot" --python-bin "$MOCK_BIN/mock_corrupt_python" 2>&1)
 RC=$?
 assert_eq "swap_boot_kernel fresh backup dir failed repack exits 1" "1" "$RC"
 assert_eq "swap_boot_kernel fresh backup dir not created on failed repack" "0" "$([ -e "$RETRY_BAK_DIR" ] && echo 1 || echo 0)"

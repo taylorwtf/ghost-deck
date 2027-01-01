@@ -26,7 +26,13 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from deck.lab import kernel_tier1, prima_con_mode, runtime, wifi_monitor_probe
-from deck.lab.kernel_tier1 import audit_probe, dtb_verify, kconfig, prima_monitor_probe
+from deck.lab.kernel_tier1 import (
+    audit_probe,
+    bootimg_swap,
+    dtb_verify,
+    kconfig,
+    prima_monitor_probe,
+)
 
 
 def make_synthetic_fdt(totalsize: int = kernel_tier1.EXPECTED_DTB_TOTALSIZE) -> bytes:
@@ -4228,6 +4234,379 @@ class TestPrimaMonitorProbe(unittest.TestCase):
         child_pid = int(pid_file.read_text(encoding="utf-8").strip())
         with self.assertRaises(ProcessLookupError):
             os.kill(child_pid, 0)
+
+
+def make_synthetic_cpio_newc(entries: list[tuple[str, bytes]]) -> bytes:
+    """Build a minimal valid SVR4 newc cpio archive with the given (name, data) pairs."""
+    chunks: list[bytes] = []
+    ino = 1
+    for name, content in entries:
+        name_bytes = name.encode("utf-8") + b"\x00"
+        hdr = (
+            f"070701"
+            f"{ino:08x}"
+            f"{0o100644:08x}"
+            f"{0:08x}{0:08x}{1:08x}{0:08x}"
+            f"{len(content):08x}"
+            f"{0:08x}{0:08x}{0:08x}{0:08x}"
+            f"{len(name_bytes):08x}"
+            f"{0:08x}"
+        ).encode("ascii")
+        ino += 1
+        entry_hdr = hdr + name_bytes
+        if len(entry_hdr) % 4:
+            entry_hdr += b"\x00" * (4 - (len(entry_hdr) % 4))
+        body = content
+        if len(body) % 4:
+            body += b"\x00" * (4 - (len(body) % 4))
+        chunks.append(entry_hdr + body)
+
+    trailer_name = b"TRAILER!!!\x00"
+    trailer_hdr = (
+        f"070701"
+        f"{0:08x}{0:08x}{0:08x}{0:08x}{1:08x}{0:08x}{0:08x}"
+        f"{0:08x}{0:08x}{0:08x}{0:08x}"
+        f"{len(trailer_name):08x}{0:08x}"
+    ).encode("ascii")
+    trailer = trailer_hdr + trailer_name
+    if len(trailer) % 4:
+        trailer += b"\x00" * (4 - (len(trailer) % 4))
+    chunks.append(trailer)
+    return b"".join(chunks)
+
+
+def make_synthetic_android_boot_img(
+    *,
+    kernel: bytes,
+    ramdisk: bytes,
+    second: bytes = b"",
+    recovery_dtbo: bytes = b"",
+    tail: bytes = b"",
+    page_size: int = 4096,
+    header_version: int = 0,
+    cmdline: bytes = b"console=ttyHSL0,115200,n8 androidboot.hardware=qcom",
+    extra_cmdline: bytes = b"buildvariant=userdebug",
+    name: bytes = b"TBX704V",
+) -> bytes:
+    """Construct a valid synthetic Android boot.img (header v0 or v1)."""
+    boot_id = bootimg_swap.compute_boot_id(
+        kernel,
+        ramdisk,
+        second,
+        header_version=header_version,
+        recovery_dtbo=recovery_dtbo,
+    )
+    name_padded = name[:16].ljust(16, b"\x00")
+    cmdline_padded = cmdline[:512].ljust(512, b"\x00")
+    extra_padded = extra_cmdline[:1024].ljust(1024, b"\x00")
+    hdr_v0 = struct.pack(
+        bootimg_swap.BOOT_HEADER_V0_FMT,
+        bootimg_swap.BOOT_MAGIC,
+        len(kernel),
+        0x80008000,
+        len(ramdisk),
+        0x81000000,
+        len(second),
+        0x80F00000,
+        0x80000100,
+        page_size,
+        header_version,
+        0x16000150,
+        name_padded,
+        cmdline_padded,
+        boot_id,
+        extra_padded,
+    )
+    kernel_padded = bootimg_swap._pad_to_page(kernel, page_size)
+    ramdisk_padded = bootimg_swap._pad_to_page(ramdisk, page_size)
+    second_padded = bootimg_swap._pad_to_page(second, page_size)
+
+    if header_version == 1:
+        dtbo_offset = (
+            page_size + len(kernel_padded) + len(ramdisk_padded) + len(second_padded)
+            if recovery_dtbo
+            else 0
+        )
+        hdr_ext = struct.pack(
+            bootimg_swap.BOOT_HEADER_V1_EXT_FMT,
+            len(recovery_dtbo),
+            dtbo_offset,
+            bootimg_swap.BOOT_HEADER_V1_SIZE,
+        )
+        hdr_raw = hdr_v0 + hdr_ext
+        dtbo_padded = bootimg_swap._pad_to_page(recovery_dtbo, page_size)
+    else:
+        hdr_raw = hdr_v0
+        dtbo_padded = b""
+
+    header_page = hdr_raw.ljust(page_size, b"\x00")
+    return b"".join((header_page, kernel_padded, ramdisk_padded, second_padded, dtbo_padded, tail))
+
+
+class TestBootImgSwap(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmpdir = Path(tempfile.mkdtemp(prefix="kt1_bootimg_swap_"))
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def test_v0_kernel_swap_preserves_ramdisk_second_and_avb_tail_byte_for_byte(self) -> None:
+        orig_kernel, _ = make_synthetic_image_gz_dtb(totalsize=4096)
+        new_kernel, _ = make_synthetic_image_gz_dtb(
+            totalsize=kernel_tier1.EXPECTED_DTB_TOTALSIZE
+        )
+        cpio_raw = make_synthetic_cpio_newc(
+            [
+                ("overlay.d/init.deck_adb.rc", b"on post-fs-data\n    exec /sbin/restore-adb-keys.sh\n"),
+                ("overlay.d/sbin/magisk64.xz", b"\xfd7zXZ\x00MAGISK64_PAYLOAD"),
+            ]
+        )
+        ramdisk_gz = gzip.compress(cpio_raw)
+        second_stage = b"SECOND_STAGE_BLOB_" * 17
+        avb_tail = b"AVBf\x00\x00\x00\x02SIGN_METADATA_VERBATIM" + (b"\x5a" * 127)
+
+        boot_bytes = make_synthetic_android_boot_img(
+            kernel=orig_kernel,
+            ramdisk=ramdisk_gz,
+            second=second_stage,
+            tail=avb_tail,
+            page_size=4096,
+            header_version=0,
+        )
+        repacked, info = bootimg_swap.repack_boot_image(boot_bytes, new_kernel)
+        self.assertTrue(info["ok"], info)
+        self.assertIsNotNone(repacked)
+        assert repacked is not None
+
+        orig_parsed, err0 = bootimg_swap.parse_boot_image(boot_bytes)
+        self.assertIsNone(err0)
+        assert orig_parsed is not None
+        new_parsed, err1 = bootimg_swap.parse_boot_image(repacked)
+        self.assertIsNone(err1)
+        assert new_parsed is not None
+
+        # Kernel replaced and page count updated
+        self.assertEqual(new_parsed.header.kernel_size, len(new_kernel))
+        self.assertEqual(new_parsed.kernel, new_kernel)
+        self.assertNotEqual(orig_parsed.ramdisk_offset, new_parsed.ramdisk_offset)
+
+        # Ramdisk, second stage, and trailing AVB/signature metadata are byte-for-byte identical
+        self.assertEqual(new_parsed.ramdisk, orig_parsed.ramdisk)
+        self.assertEqual(new_parsed.ramdisk, ramdisk_gz)
+        self.assertEqual(new_parsed.second, second_stage)
+        self.assertEqual(new_parsed.tail, avb_tail)
+
+        # Padding bytes after kernel are strictly zero-filled
+        k_aligned = bootimg_swap.page_align(len(new_kernel), 4096)
+        k_pad = repacked[
+            new_parsed.kernel_offset + len(new_kernel) : new_parsed.kernel_offset + k_aligned
+        ]
+        self.assertEqual(k_pad, b"\x00" * (k_aligned - len(new_kernel)))
+
+        # SHA-1 ID recomputed per AOSP mkbootimg spec
+        expected_id = bootimg_swap.compute_boot_id(
+            new_kernel, ramdisk_gz, second_stage, header_version=0
+        )
+        self.assertEqual(new_parsed.header.id_bytes, expected_id)
+        self.assertEqual(info["boot_id_sha1"], expected_id[:20].hex())
+
+        # Appended DTB inside swapped kernel still verifies at 252,059 bytes
+        fdt_off, fdt_hdr, fdt_err = dtb_verify.locate_trailing_fdt(new_parsed.kernel)
+        self.assertIsNone(fdt_err)
+        self.assertIsNotNone(fdt_off)
+        assert fdt_hdr is not None
+        self.assertEqual(fdt_hdr.totalsize, kernel_tier1.EXPECTED_DTB_TOTALSIZE)
+
+    def test_v0_uncompressed_cpio_ramdisk_preserved_verbatim(self) -> None:
+        orig_kernel = gzip.compress(b"OLD_KERNEL_STREAM") + make_synthetic_fdt(totalsize=2048)
+        new_kernel, _ = make_synthetic_image_gz_dtb(totalsize=4096)
+        cpio_raw = make_synthetic_cpio_newc([("overlay.d/init.deck_adb.rc", b"on boot\n")])
+
+        boot_bytes = make_synthetic_android_boot_img(
+            kernel=orig_kernel,
+            ramdisk=cpio_raw,
+            page_size=2048,
+            header_version=0,
+        )
+        repacked, info = bootimg_swap.repack_boot_image(boot_bytes, new_kernel)
+        self.assertTrue(info["ok"], info)
+        assert repacked is not None
+        parsed, err = bootimg_swap.parse_boot_image(repacked)
+        self.assertIsNone(err)
+        assert parsed is not None
+        self.assertEqual(parsed.ramdisk, cpio_raw)
+        self.assertTrue(parsed.ramdisk.startswith(b"070701"))
+
+    def test_v1_header_updates_recovery_dtbo_offset_and_preserves_dtbo_bytes(self) -> None:
+        orig_kernel = gzip.compress(b"SMALL_V1_KERNEL") + make_synthetic_fdt(totalsize=1024)
+        new_kernel = gzip.compress(b"LARGER_V1_KERNEL_" * 512) + make_synthetic_fdt(totalsize=8192)
+        ramdisk = gzip.compress(make_synthetic_cpio_newc([("init", b"ELF")]))
+        dtbo = b"DTBO_BLOB_V1_" * 400
+        avb_tail = b"AVB_FOOTER_V1_END"
+
+        boot_bytes = make_synthetic_android_boot_img(
+            kernel=orig_kernel,
+            ramdisk=ramdisk,
+            recovery_dtbo=dtbo,
+            tail=avb_tail,
+            page_size=4096,
+            header_version=1,
+        )
+        repacked, info = bootimg_swap.repack_boot_image(boot_bytes, new_kernel)
+        self.assertTrue(info["ok"], info)
+        assert repacked is not None
+
+        orig_parsed, err0 = bootimg_swap.parse_boot_image(boot_bytes)
+        new_parsed, err1 = bootimg_swap.parse_boot_image(repacked)
+        self.assertIsNone(err0)
+        self.assertIsNone(err1)
+        assert orig_parsed is not None and new_parsed is not None
+
+        self.assertEqual(new_parsed.header.header_version, 1)
+        self.assertEqual(new_parsed.recovery_dtbo, dtbo)
+        self.assertEqual(new_parsed.ramdisk, ramdisk)
+        self.assertEqual(new_parsed.tail, avb_tail)
+        self.assertNotEqual(
+            orig_parsed.header.recovery_dtbo_offset,
+            new_parsed.header.recovery_dtbo_offset,
+        )
+        self.assertEqual(new_parsed.header.recovery_dtbo_offset, new_parsed.recovery_dtbo_offset)
+
+    def test_file_swap_atomic_write_and_post_swap_verification(self) -> None:
+        orig_kernel = gzip.compress(b"STOCK_KERNEL") + make_synthetic_fdt(totalsize=2048)
+        new_kernel, _ = make_synthetic_image_gz_dtb(totalsize=kernel_tier1.EXPECTED_DTB_TOTALSIZE)
+        ramdisk_gz = gzip.compress(make_synthetic_cpio_newc([("overlay.d/init.deck_adb.rc", b"ok\n")]))
+        tail = b"QCOM_AVB_SIGNATURE_TAIL"
+
+        boot_path = self.tmpdir / "stock_boot.img"
+        kernel_path = self.tmpdir / "Image.gz-dtb"
+        out_dir = self.tmpdir / "out"
+        out_dir.mkdir()
+        out_path = out_dir / "tier1_boot.img"
+
+        boot_path.write_bytes(
+            make_synthetic_android_boot_img(
+                kernel=orig_kernel,
+                ramdisk=ramdisk_gz,
+                tail=tail,
+                page_size=4096,
+            )
+        )
+        kernel_path.write_bytes(new_kernel)
+
+        # Dry-run does not create output file
+        dry_res = bootimg_swap.swap_boot_kernel_file(boot_path, kernel_path, dry_run=True)
+        self.assertTrue(dry_res["ok"], dry_res)
+        self.assertFalse(out_path.exists())
+
+        # Full swap writes atomically and leaves no temp files
+        swap_res = bootimg_swap.swap_boot_kernel_file(boot_path, kernel_path, out_path)
+        self.assertTrue(swap_res["ok"], swap_res)
+        self.assertTrue(out_path.is_file())
+        self.assertEqual(sorted(p.name for p in out_dir.iterdir()), ["tier1_boot.img"])
+
+        verify_res = bootimg_swap.verify_swapped_boot_image(boot_path, kernel_path, out_path)
+        self.assertTrue(verify_res["ok"], verify_res)
+        self.assertEqual(verify_res["ramdisk_sha256"], verify_res["swapped_ramdisk_sha256"])
+        self.assertEqual(verify_res["kernel_sha256"], verify_res["swapped_kernel_sha256"])
+
+        # Corrupting 1 byte in ramdisk or tail or header ID is caught by verify
+        corrupt_ramdisk = bytearray(out_path.read_bytes())
+        parsed_out, _ = bootimg_swap.parse_boot_image(bytes(corrupt_ramdisk))
+        assert parsed_out is not None
+        corrupt_ramdisk[parsed_out.ramdisk_offset] ^= 0xFF
+        bad_rd_path = self.tmpdir / "bad_ramdisk.img"
+        bad_rd_path.write_bytes(bytes(corrupt_ramdisk))
+        bad_rd_res = bootimg_swap.verify_swapped_boot_image(boot_path, kernel_path, bad_rd_path)
+        self.assertFalse(bad_rd_res["ok"])
+        self.assertIn("RAMDISK_PAYLOAD_MISMATCH", bad_rd_res["errors"])
+
+        corrupt_tail = bytearray(out_path.read_bytes())
+        corrupt_tail[-1] ^= 0xFF
+        bad_tail_path = self.tmpdir / "bad_tail.img"
+        bad_tail_path.write_bytes(bytes(corrupt_tail))
+        bad_tail_res = bootimg_swap.verify_swapped_boot_image(boot_path, kernel_path, bad_tail_path)
+        self.assertFalse(bad_tail_res["ok"])
+        self.assertIn("TAIL_METADATA_MISMATCH", bad_tail_res["errors"])
+
+    def test_error_handling_magic_version_truncation_symlinks_and_cli(self) -> None:
+        # Bad magic
+        _, err = bootimg_swap.parse_boot_image(b"NOTABOO!" + b"\x00" * 4096)
+        self.assertIsNotNone(err)
+        self.assertTrue(str(err).startswith("BOOT_BAD_MAGIC:"), err)
+
+        # Unsupported header version (v2)
+        bad_v2 = bytearray(
+            make_synthetic_android_boot_img(
+                kernel=b"K" * 64,
+                ramdisk=b"R" * 64,
+                page_size=4096,
+                header_version=0,
+            )
+        )
+        struct.pack_into("<I", bad_v2, 40, 2)
+        _, err_v2 = bootimg_swap.parse_boot_image(bytes(bad_v2))
+        self.assertEqual(err_v2, "UNSUPPORTED_HEADER_VERSION:2")
+
+        # Invalid page size (non-power-of-two)
+        bad_ps = bytearray(
+            make_synthetic_android_boot_img(
+                kernel=b"K" * 64,
+                ramdisk=b"R" * 64,
+                page_size=4096,
+            )
+        )
+        struct.pack_into("<I", bad_ps, 36, 3000)
+        _, err_ps = bootimg_swap.parse_boot_image(bytes(bad_ps))
+        self.assertEqual(err_ps, "BOOT_INVALID_PAGE_SIZE:3000")
+
+        # Truncated image
+        valid_img = make_synthetic_android_boot_img(
+            kernel=b"K" * 5000,
+            ramdisk=b"R" * 2000,
+            page_size=4096,
+        )
+        _, err_trunc = bootimg_swap.parse_boot_image(valid_img[:-100])
+        self.assertIsNotNone(err_trunc)
+        self.assertTrue(str(err_trunc).startswith("BOOT_IMAGE_TRUNCATED:"), err_trunc)
+
+        # Symlink & directory refusal on output path
+        boot_p = self.tmpdir / "boot.img"
+        kern_p = self.tmpdir / "kernel.img"
+        boot_p.write_bytes(valid_img)
+        kern_p.write_bytes(b"NEW_K" * 100)
+
+        sym_out = self.tmpdir / "sym_out.img"
+        os.symlink(self.tmpdir / "target.img", sym_out)
+        res_sym = bootimg_swap.swap_boot_kernel_file(boot_p, kern_p, sym_out)
+        self.assertFalse(res_sym["ok"])
+        self.assertTrue(str(res_sym["error"]).startswith("UNSAFE_SYMLINK:"), res_sym)
+
+        dir_out = self.tmpdir / "dir_out"
+        dir_out.mkdir()
+        res_dir = bootimg_swap.swap_boot_kernel_file(boot_p, kern_p, dir_out)
+        self.assertFalse(res_dir["ok"])
+        self.assertTrue(str(res_dir["error"]).startswith("OUTPUT_IS_DIRECTORY:"), res_dir)
+
+        # Direct CLI --help without PYTHONPATH and --inspect
+        env_clean = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+        help_proc = subprocess.run(
+            [sys.executable, str(REPO_ROOT / "deck" / "lab" / "kernel_tier1" / "bootimg_swap.py"), "--help"],
+            capture_output=True,
+            text=True,
+            env=env_clean,
+            timeout=15,
+            check=False,
+        )
+        self.assertEqual(help_proc.returncode, 0, help_proc.stderr)
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = bootimg_swap.main(["--boot", str(boot_p), "--inspect", "--compact"])
+        self.assertEqual(rc, 0, buf.getvalue())
+        inspected = json.loads(buf.getvalue())
+        self.assertTrue(inspected["ok"])
+        self.assertEqual(inspected["header"]["page_size"], 4096)
 
 
 if __name__ == "__main__":
