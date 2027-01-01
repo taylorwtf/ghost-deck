@@ -66,9 +66,13 @@ try:
         is_opt_in_enabled,
     )
     from deck.lab.prima_con_mode import (
+        ARPHRD_ETHER,
+        ARPHRD_IEEE80211_RADIOTAP,
         CommandResult,
         CommandRunner,
         DEFAULT_CON_MODE_LOCKFILE,
+        IfaceTypeSettleResult,
+        _poll_iface_type_path,
         argparse_interface_name,
         bring_interface_up,
         check_transport_safety,
@@ -78,6 +82,7 @@ try:
         parse_adb_usb_devices as _parse_adb_usb_devices,
         read_con_mode,
         read_text_no_symlink as _read_text_no_symlink,
+        restore_con_mode_and_interface,
         sysfs_iface_type_path,
         validate_interface_name,
         write_con_mode,
@@ -118,9 +123,13 @@ except ImportError:  # pragma: no cover - direct execution fallback
         is_opt_in_enabled,
     )
     from deck.lab.prima_con_mode import (
+        ARPHRD_ETHER,
+        ARPHRD_IEEE80211_RADIOTAP,
         CommandResult,
         CommandRunner,
         DEFAULT_CON_MODE_LOCKFILE,
+        IfaceTypeSettleResult,
+        _poll_iface_type_path,
         argparse_interface_name,
         bring_interface_up,
         check_transport_safety,
@@ -130,6 +139,7 @@ except ImportError:  # pragma: no cover - direct execution fallback
         parse_adb_usb_devices as _parse_adb_usb_devices,
         read_con_mode,
         read_text_no_symlink as _read_text_no_symlink,
+        restore_con_mode_and_interface,
         sysfs_iface_type_path,
         validate_interface_name,
         write_con_mode,
@@ -155,8 +165,6 @@ DEFAULT_MAX_FRAMES = 64
 MONITOR_CON_MODE = 4
 STA_CON_MODE = 0
 ETH_P_ALL = 0x0003
-ARPHRD_ETHER = 1
-ARPHRD_IEEE80211_RADIOTAP = 803
 MIN_80211_PAYLOAD_BYTES = 10
 DEFAULT_SYS_NET_ROOT = Path("/sys/class/net")
 DEFAULT_MONITOR_SETTLE_TIMEOUT_S = 2.0
@@ -399,6 +407,23 @@ def _is_plausible_radiotap_frame(packet: bytes) -> bool:
     return True
 
 
+def _format_iface_type_error(
+    res: IfaceTypeSettleResult,
+    *,
+    error_prefix: str,
+    mismatch_code: str,
+    iface_type_path: Path,
+) -> str:
+    """Format a failed ``IfaceTypeSettleResult`` into ``prima_monitor_probe`` error tokens."""
+    if res.error_kind == "mismatch":
+        return f"{error_prefix}_{mismatch_code}:type={res.observed_type}:expected={res.expected_type}"
+    if res.error_kind == "invalid_value":
+        return f"{error_prefix}_IFACE_TYPE_INVALID:{res.raw_error!r}"
+    if res.raw_error is None:
+        return f"{error_prefix}_IFACE_TYPE_ERROR:UNOBSERVED:{iface_type_path}"
+    return f"{error_prefix}_IFACE_TYPE_ERROR:{res.raw_error}"
+
+
 def _wait_for_iface_type(
     iface_type_path: Path,
     expected_type: int,
@@ -411,64 +436,25 @@ def _wait_for_iface_type(
 ) -> Optional[str]:
     """Poll ``iface_type_path`` until it reports ``expected_type`` or times out.
 
-    Fails closed immediately on symlink or non-transient OS errors, while
-    retrying transient missing/driver-transition states until ``settle_timeout_s``.
-    When ``allow_unobserved_missing`` is ``True`` and the type file is never
-    observed (remaining missing or returning transient ``ENOENT``/``ENODEV``/``EAGAIN``
-    errors throughout the settle window), returns ``None`` at timeout for offline
-    test harness compatibility.
+    Delegates polling to ``prima_con_mode._poll_iface_type_path()`` so both
+    monitor-mode probes share identical symlink/transient-error handling.
     """
-    deadline = time.monotonic() + max(0.0, float(settle_timeout_s))
-    poll_s = max(0.001, float(settle_poll_s))
-    last_error: str = f"{error_prefix}_IFACE_TYPE_ERROR:UNOBSERVED:{iface_type_path}"
-    saw_iface_type = False
-    last_transient_missing = False
-
-    while True:
-        type_raw, type_err = _read_text_no_symlink(iface_type_path)
-        if type_err is not None:
-            if type_err.startswith("UNSAFE_SYMLINK:"):
-                return f"{error_prefix}_IFACE_TYPE_ERROR:{type_err}"
-            if type_err.startswith("MISSING_FILE:"):
-                last_error = f"{error_prefix}_IFACE_TYPE_ERROR:{type_err}"
-                last_transient_missing = True
-            else:
-                err_no: Optional[int] = None
-                for prefix in ("OPEN_ERROR:", "READ_ERROR:"):
-                    if type_err.startswith(prefix):
-                        try:
-                            err_no = int(type_err[len(prefix) :].split(":", 1)[0])
-                        except ValueError:
-                            err_no = None
-                        break
-                if err_no in (errno.ENOENT, errno.ENODEV, errno.EAGAIN):
-                    last_error = f"{error_prefix}_IFACE_TYPE_ERROR:{type_err}"
-                    last_transient_missing = True
-                else:
-                    return f"{error_prefix}_IFACE_TYPE_ERROR:{type_err}"
-        elif type_raw is None:
-            last_error = f"{error_prefix}_IFACE_TYPE_ERROR:{type_err}"
-            last_transient_missing = False
-        else:
-            saw_iface_type = True
-            last_transient_missing = False
-            try:
-                iface_type = int(type_raw.strip(), 0)
-            except ValueError:
-                last_error = f"{error_prefix}_IFACE_TYPE_INVALID:{type_raw.strip()!r}"
-            else:
-                if iface_type == expected_type:
-                    return None
-                last_error = (
-                    f"{error_prefix}_{mismatch_code}:type={iface_type}:expected={expected_type}"
-                )
-
-        remaining = deadline - time.monotonic()
-        if remaining <= 0.0:
-            if allow_unobserved_missing and not saw_iface_type and last_transient_missing:
-                return None
-            return last_error
-        time.sleep(min(poll_s, remaining))
+    res = _poll_iface_type_path(
+        iface_type_path,
+        expected_type,
+        timeout_s=settle_timeout_s,
+        poll_s=settle_poll_s,
+        allow_unobserved_missing=allow_unobserved_missing,
+        read_text_fn=_read_text_no_symlink,
+    )
+    if res.settled:
+        return None
+    return _format_iface_type_error(
+        res,
+        error_prefix=error_prefix,
+        mismatch_code=mismatch_code,
+        iface_type_path=iface_type_path,
+    )
 
 
 def _wait_for_radiotap_iface(
@@ -886,47 +872,46 @@ def run_probe(
                 signal.signal(signal.SIGINT, signal.SIG_IGN)
                 signal.signal(signal.SIGTERM, signal.SIG_IGN)
             try:
-                restore_write_err = write_con_mode(con_mode_path, STA_CON_MODE)
-                if restore_write_err is not None:
-                    failures.append(f"RESTORE_CON_MODE_WRITE_ERROR:{restore_write_err}")
-
-                restore_settle_err: Optional[str] = None
-                if capture_fn is None:
-                    restore_settle_err = _wait_for_iface_type(
-                        iface_type_path,
-                        ARPHRD_ETHER,
-                        settle_timeout_s=settle_timeout_s,
-                        settle_poll_s=settle_poll_s,
-                        error_prefix="RESTORE",
-                        allow_unobserved_missing=True,
-                    )
-                    if restore_settle_err is not None:
-                        failures.append(restore_settle_err)
-
-                if restore_settle_err is None:
-                    restore_up_ok, restore_up_err = bring_interface_up(
-                        interface,
-                        command_runner=command_runner,
-                        retry_timeout_s=settle_timeout_s,
-                        retry_poll_s=settle_poll_s,
-                    )
-                    if not restore_up_ok:
-                        failures.append(f"RESTORE_IFACE_UP_FAILED:{restore_up_err}")
-                else:
-                    restore_up_ok = False
-
-                con_mode_after, after_err = read_con_mode(con_mode_path)
-                if after_err is not None:
-                    failures.append(f"RESTORE_CON_MODE_READBACK_ERROR:{after_err}")
-                elif con_mode_after != STA_CON_MODE:
-                    failures.append(f"RESTORE_CON_MODE_MISMATCH:got={con_mode_after}")
-
-                wifi_recovered = (
-                    restore_write_err is None
-                    and restore_settle_err is None
-                    and con_mode_after == STA_CON_MODE
-                    and restore_up_ok
+                restore_res = restore_con_mode_and_interface(
+                    con_mode_path,
+                    interface,
+                    target_con_mode=STA_CON_MODE,
+                    sys_net_root=sys_net_root,
+                    settle_sta=(capture_fn is None),
+                    settle_timeout_s=settle_timeout_s,
+                    settle_poll_s=settle_poll_s,
+                    allow_unobserved_missing=True,
+                    command_runner=command_runner,
+                    write_con_mode_fn=write_con_mode,
+                    read_con_mode_fn=read_con_mode,
+                    read_text_fn=_read_text_no_symlink,
+                    bring_interface_up_fn=bring_interface_up,
                 )
+                con_mode_after = restore_res.con_mode_after
+                if restore_res.write_error is not None:
+                    failures.append(f"RESTORE_CON_MODE_WRITE_ERROR:{restore_res.write_error}")
+                elif restore_res.readback_error is not None:
+                    failures.append(
+                        f"RESTORE_CON_MODE_READBACK_ERROR:{restore_res.readback_error}"
+                    )
+                elif restore_res.readback_mismatch:
+                    failures.append(f"RESTORE_CON_MODE_MISMATCH:got={con_mode_after}")
+                elif (
+                    restore_res.settle_result is not None
+                    and not restore_res.settle_result.settled
+                ):
+                    failures.append(
+                        _format_iface_type_error(
+                            restore_res.settle_result,
+                            error_prefix="RESTORE",
+                            mismatch_code="IFACE_TYPE_MISMATCH",
+                            iface_type_path=iface_type_path,
+                        )
+                    )
+                elif restore_res.aborted_stage == "iface_up":
+                    failures.append(f"RESTORE_IFACE_UP_FAILED:{restore_res.iface_up_error}")
+
+                wifi_recovered = restore_res.restored
             finally:
                 if in_main_thread:
                     if prev_sigint is not None:

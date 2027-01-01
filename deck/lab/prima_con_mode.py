@@ -41,12 +41,16 @@ except ImportError:  # pragma: no cover - direct script execution inside chroot
 DEFAULT_CON_MODE_PATH = "/sys/module/wlan/parameters/con_mode"
 DEFAULT_USB_STATE_PATH = "/sys/class/android_usb/android0/state"
 DEFAULT_USB_FUNCTIONS_PATH = "/sys/class/android_usb/android0/functions"
+DEFAULT_SYS_NET_ROOT = "/sys/class/net"
 DEFAULT_WIFI_INTERFACE = "wlan0"
 IFNAMSIZ = 16
 MAX_INTERFACE_NAME_BYTES = IFNAMSIZ - 1
 
 CON_MODE_STA = 0
 CON_MODE_MONITOR = 4
+
+ARPHRD_ETHER = 1
+ARPHRD_IEEE80211_RADIOTAP = 803
 
 CON_MODE_LOCK_FILENAME = "prima_con_mode.lock"
 
@@ -613,19 +617,343 @@ def bring_interface_up(
         time.sleep(min(poll_s, remaining))
 
 
+@dataclasses.dataclass(frozen=True)
+class IfaceTypeSettleResult:
+    """Structured result from polling ``<sys_net_root>/<interface>/type``."""
+
+    settled: bool
+    expected_type: int
+    observed_type: Optional[int] = None
+    error_kind: Optional[str] = None
+    raw_error: Optional[str] = None
+    last_state: str = "unobserved"
+    timed_out: bool = False
+    unobserved_missing: bool = False
+
+
+@dataclasses.dataclass(frozen=True)
+class ConModeRestoreResult:
+    """Structured result from fail-closed ``con_mode`` and interface restoration."""
+
+    restored: bool
+    target_con_mode: int
+    con_mode_after: Optional[int]
+    interface: str
+    iface_up: bool
+    write_error: Optional[str] = None
+    readback_error: Optional[str] = None
+    readback_mismatch: bool = False
+    settle_result: Optional[IfaceTypeSettleResult] = None
+    iface_up_error: Optional[str] = None
+    aborted_stage: Optional[str] = None
+
+
+def _extract_sysfs_errno(err: str) -> Optional[int]:
+    """Extract numeric errno from ``OPEN_ERROR:<errno>:...`` or ``READ_ERROR:<errno>:...``."""
+    for prefix in ("OPEN_ERROR:", "READ_ERROR:"):
+        if err.startswith(prefix):
+            try:
+                return int(err[len(prefix) :].split(":", 1)[0])
+            except ValueError:
+                return None
+    return None
+
+
+def _poll_iface_type_path(
+    type_path: Path,
+    expected_type: int,
+    *,
+    timeout_s: float = 0.0,
+    poll_s: float = 0.05,
+    allow_unobserved_missing: bool = False,
+    read_text_fn: Callable[[PathLike], Tuple[Optional[str], Optional[str]]] = read_text_no_symlink,
+) -> IfaceTypeSettleResult:
+    """Poll ``type_path`` via ``read_text_fn`` until ``expected_type`` appears or timeout expires."""
+    deadline = time.monotonic() + max(0.0, float(timeout_s))
+    interval_s = max(0.001, float(poll_s))
+    saw_iface_type = False
+    last_transient_missing = False
+    last_state = "unobserved"
+    last_error_kind = "sysfs_error"
+    last_raw_error: Optional[str] = f"UNOBSERVED:{type_path}"
+    last_observed_type: Optional[int] = None
+
+    while True:
+        raw_text, read_err = read_text_fn(type_path)
+        if read_err is not None:
+            if read_err.startswith("UNSAFE_SYMLINK:"):
+                return IfaceTypeSettleResult(
+                    settled=False,
+                    expected_type=expected_type,
+                    error_kind="unsafe_symlink",
+                    raw_error=read_err,
+                    last_state="unsafe_symlink",
+                    timed_out=False,
+                )
+            if read_err.startswith("MISSING_FILE:"):
+                last_state = "missing"
+                last_error_kind = "sysfs_error"
+                last_raw_error = read_err
+                last_observed_type = None
+                last_transient_missing = True
+            else:
+                err_no = _extract_sysfs_errno(read_err)
+                if err_no == errno.ELOOP:
+                    return IfaceTypeSettleResult(
+                        settled=False,
+                        expected_type=expected_type,
+                        error_kind="unsafe_symlink",
+                        raw_error=read_err,
+                        last_state="unsafe_symlink",
+                        timed_out=False,
+                    )
+                if err_no in (errno.ENOENT, errno.ENODEV, errno.EAGAIN):
+                    last_state = f"os_error:{err_no}"
+                    last_error_kind = "sysfs_error"
+                    last_raw_error = read_err
+                    last_observed_type = None
+                    last_transient_missing = True
+                else:
+                    return IfaceTypeSettleResult(
+                        settled=False,
+                        expected_type=expected_type,
+                        error_kind="sysfs_error",
+                        raw_error=read_err,
+                        last_state=f"os_error:{err_no}" if err_no is not None else read_err,
+                        timed_out=False,
+                    )
+        elif raw_text is None:
+            last_state = "unobserved"
+            last_error_kind = "sysfs_error"
+            last_raw_error = None
+            last_observed_type = None
+            last_transient_missing = False
+        else:
+            saw_iface_type = True
+            last_transient_missing = False
+            stripped = raw_text.strip()
+            try:
+                iface_type = int(stripped, 0)
+            except ValueError:
+                last_state = "invalid_type"
+                last_error_kind = "invalid_value"
+                last_raw_error = stripped
+                last_observed_type = None
+            else:
+                if iface_type == expected_type:
+                    return IfaceTypeSettleResult(
+                        settled=True,
+                        expected_type=expected_type,
+                        observed_type=iface_type,
+                        last_state=f"type={iface_type}",
+                    )
+                last_state = f"type={iface_type}"
+                last_error_kind = "mismatch"
+                last_raw_error = None
+                last_observed_type = iface_type
+
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            if allow_unobserved_missing and not saw_iface_type and last_transient_missing:
+                return IfaceTypeSettleResult(
+                    settled=True,
+                    expected_type=expected_type,
+                    last_state=last_state,
+                    unobserved_missing=True,
+                )
+            return IfaceTypeSettleResult(
+                settled=False,
+                expected_type=expected_type,
+                observed_type=last_observed_type,
+                error_kind=last_error_kind,
+                raw_error=last_raw_error,
+                last_state=last_state,
+                timed_out=True,
+            )
+        time.sleep(min(interval_s, remaining))
+
+
+def wait_for_iface_type(
+    interface: str,
+    expected_type: int,
+    *,
+    sys_net_root: PathLike = DEFAULT_SYS_NET_ROOT,
+    timeout_s: float = 0.0,
+    poll_s: float = 0.05,
+    allow_unobserved_missing: bool = False,
+    read_text_fn: Callable[[PathLike], Tuple[Optional[str], Optional[str]]] = read_text_no_symlink,
+) -> IfaceTypeSettleResult:
+    """Poll ``<sys_net_root>/<interface>/type`` via ``read_text_no_symlink()`` until ``expected_type`` appears.
+
+    Fails closed immediately on invalid interface names, symlinked paths,
+    ``ELOOP``, or non-transient OS/file errors. Retries transient missing or
+    ``ENOENT``/``ENODEV``/``EAGAIN`` states until ``timeout_s`` elapses. When
+    ``allow_unobserved_missing=True`` and the type file is never observed
+    throughout the settle window, returns ``settled=True`` with
+    ``unobserved_missing=True`` so offline test harnesses without sysfs can
+    proceed after ``con_mode`` write and readback succeed.
+    """
+    try:
+        type_path = sysfs_iface_type_path(sys_net_root, interface)
+    except ValueError as exc:
+        return IfaceTypeSettleResult(
+            settled=False,
+            expected_type=expected_type,
+            error_kind="invalid_interface",
+            raw_error=str(exc),
+            last_state="invalid_interface",
+            timed_out=False,
+        )
+    return _poll_iface_type_path(
+        type_path,
+        expected_type,
+        timeout_s=timeout_s,
+        poll_s=poll_s,
+        allow_unobserved_missing=allow_unobserved_missing,
+        read_text_fn=read_text_fn,
+    )
+
+
+def restore_con_mode_and_interface(
+    con_mode_path: PathLike,
+    interface: str,
+    *,
+    target_con_mode: int = CON_MODE_STA,
+    sys_net_root: PathLike = DEFAULT_SYS_NET_ROOT,
+    settle_sta: bool = True,
+    settle_timeout_s: float = 0.0,
+    settle_poll_s: float = 0.05,
+    allow_unobserved_missing: bool = True,
+    command_runner: CommandRunner = default_command_runner,
+    write_con_mode_fn: Callable[[PathLike, int], Optional[str]] = write_con_mode,
+    read_con_mode_fn: Callable[[PathLike], Tuple[Optional[int], Optional[str]]] = read_con_mode,
+    read_text_fn: Callable[[PathLike], Tuple[Optional[str], Optional[str]]] = read_text_no_symlink,
+    bring_interface_up_fn: Callable[..., Tuple[bool, Optional[str]]] = bring_interface_up,
+) -> ConModeRestoreResult:
+    """Fail-closed orchestrator for restoring ``con_mode`` and bringing ``interface`` up.
+
+    Executes strictly in order:
+    1. Write ``target_con_mode`` to ``con_mode_path`` (abort immediately on error).
+    2. Read back ``con_mode_path`` and verify it equals ``target_con_mode``
+       (abort immediately on read error or mismatch).
+    3. When ``settle_sta`` is ``True`` and ``target_con_mode == CON_MODE_STA``,
+       poll ``<sys_net_root>/<interface>/type`` for ``ARPHRD_ETHER`` (1)
+       (abort immediately if settling fails).
+    4. Bring ``interface`` up via ``bring_interface_up_fn()``.
+
+    Never settles or invokes ``ip link`` when ``con_mode`` write or readback fails.
+    """
+    if isinstance(target_con_mode, bool) or not isinstance(target_con_mode, int):
+        raise ValueError(f"Invalid target_con_mode: expected int, got {type(target_con_mode).__name__}")
+    if target_con_mode == CON_MODE_MONITOR:
+        raise ValueError("Refusing to restore con_mode to CON_MODE_MONITOR (4)")
+
+    write_err = write_con_mode_fn(con_mode_path, target_con_mode)
+    if write_err is not None:
+        return ConModeRestoreResult(
+            restored=False,
+            target_con_mode=target_con_mode,
+            con_mode_after=None,
+            interface=interface,
+            iface_up=False,
+            write_error=write_err,
+            aborted_stage="write",
+        )
+
+    after_val, read_err = read_con_mode_fn(con_mode_path)
+    if read_err is not None:
+        return ConModeRestoreResult(
+            restored=False,
+            target_con_mode=target_con_mode,
+            con_mode_after=None,
+            interface=interface,
+            iface_up=False,
+            readback_error=read_err,
+            aborted_stage="readback",
+        )
+    if after_val != target_con_mode:
+        return ConModeRestoreResult(
+            restored=False,
+            target_con_mode=target_con_mode,
+            con_mode_after=after_val,
+            interface=interface,
+            iface_up=False,
+            readback_mismatch=True,
+            aborted_stage="readback",
+        )
+
+    timeout_s = max(0.0, float(settle_timeout_s))
+    poll_s = max(0.001, float(settle_poll_s))
+    settle_result: Optional[IfaceTypeSettleResult] = None
+    if settle_sta and target_con_mode == CON_MODE_STA:
+        settle_result = wait_for_iface_type(
+            interface,
+            ARPHRD_ETHER,
+            sys_net_root=sys_net_root,
+            timeout_s=timeout_s,
+            poll_s=poll_s,
+            allow_unobserved_missing=allow_unobserved_missing,
+            read_text_fn=read_text_fn,
+        )
+        if not settle_result.settled:
+            return ConModeRestoreResult(
+                restored=False,
+                target_con_mode=target_con_mode,
+                con_mode_after=after_val,
+                interface=interface,
+                iface_up=False,
+                settle_result=settle_result,
+                aborted_stage="settle",
+            )
+
+    link_up_ok, link_up_err = bring_interface_up_fn(
+        interface,
+        command_runner=command_runner,
+        retry_timeout_s=timeout_s,
+        retry_poll_s=poll_s,
+    )
+    if not link_up_ok:
+        return ConModeRestoreResult(
+            restored=False,
+            target_con_mode=target_con_mode,
+            con_mode_after=after_val,
+            interface=interface,
+            iface_up=False,
+            settle_result=settle_result,
+            iface_up_error=link_up_err or "iface_up_failed",
+            aborted_stage="iface_up",
+        )
+
+    return ConModeRestoreResult(
+        restored=True,
+        target_con_mode=target_con_mode,
+        con_mode_after=after_val,
+        interface=interface,
+        iface_up=True,
+        settle_result=settle_result,
+        iface_up_error=None,
+        aborted_stage=None,
+    )
+
+
 __all__ = [
+    "ARPHRD_ETHER",
+    "ARPHRD_IEEE80211_RADIOTAP",
     "CON_MODE_LOCK_FILENAME",
     "CON_MODE_MONITOR",
     "CON_MODE_STA",
     "CommandResult",
     "CommandRunner",
+    "ConModeRestoreResult",
     "DEFAULT_CON_MODE_LOCKFILE",
     "DEFAULT_CON_MODE_PATH",
+    "DEFAULT_SYS_NET_ROOT",
     "DEFAULT_USB_FUNCTIONS_PATH",
     "DEFAULT_USB_STATE_PATH",
     "DEFAULT_WIFI_INTERFACE",
     "ENV_RUNTIME_ROOT",
     "IFNAMSIZ",
+    "IfaceTypeSettleResult",
     "MAX_INTERFACE_NAME_BYTES",
     "REASON_UNSAFE_SYMLINK",
     "REASON_USB_ADB_UNVERIFIED",
@@ -641,8 +969,10 @@ __all__ = [
     "parse_adb_usb_devices",
     "read_con_mode",
     "read_text_no_symlink",
+    "restore_con_mode_and_interface",
     "sysfs_iface_type_path",
     "validate_interface_name",
+    "wait_for_iface_type",
     "write_con_mode",
     "write_text_no_symlink",
 ]

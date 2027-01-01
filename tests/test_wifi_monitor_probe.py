@@ -4129,6 +4129,157 @@ class TestStaSettleAndLinkUpRetries(unittest.TestCase):
         self.assertEqual(ip_calls["n"], 1)
         self.assertFalse(os.path.exists(self.state_file))
 
+    def test_restore_write_failures_abort_immediately_with_zero_ip_link_and_zero_stall(
+        self,
+    ) -> None:
+        # Test both missing sysfs type (previously brought wlan0 up!) and type=803
+        # (previously stalled for full sta_settle_timeout_s) across UNSAFE_SYMLINK,
+        # EACCES, and ENOENT write errors.
+        for sysfs_mode in ("missing_sysfs", "stuck_803"):
+            for err_kind in ("symlink", "eacces", "enoent"):
+                with self.subTest(sysfs_mode=sysfs_mode, err_kind=err_kind):
+                    type_path = os.path.join(self.sys_net_dir, "wlan0", "type")
+                    if sysfs_mode == "missing_sysfs":
+                        if os.path.lexists(type_path):
+                            os.unlink(type_path)
+                    else:
+                        self._set_iface_type("wlan0", "803\n")
+
+                    con_mode_path = os.path.join(self.tmpdir, f"cm_{sysfs_mode}_{err_kind}")
+                    with open(con_mode_path, "w", encoding="utf-8") as fh:
+                        fh.write("0\n")
+
+                    ip_calls = {"n": 0}
+
+                    def _ok_runner(cmd, timeout_s: float = 5.0) -> wmp.CommandResult:
+                        if list(cmd)[:3] == ["ip", "link", "set"]:
+                            ip_calls["n"] += 1
+                            return wmp.CommandResult(returncode=0)
+                        return wmp.CommandResult(returncode=1)
+
+                    ctrl = wmp.ConModeController(
+                        con_mode_path=con_mode_path,
+                        state_path=self.state_file,
+                        iface="wlan0",
+                        command_runner=_ok_runner,
+                        env={},
+                        usb_state_path=self.usb_state,
+                        usb_functions_path=self.usb_functions,
+                        sys_net_dir=self.sys_net_dir,
+                        sta_settle_timeout_s=5.0,
+                        sta_settle_poll_s=0.05,
+                    )
+                    entered, detail = ctrl.enter_monitor_mode()
+                    self.assertTrue(entered, detail)
+
+                    if err_kind == "symlink":
+                        real_cm = con_mode_path + ".real"
+                        os.rename(con_mode_path, real_cm)
+                        os.symlink(real_cm, con_mode_path)
+                        with mock.patch.object(wmp.time, "sleep") as sleep_mock:
+                            res = ctrl.restore()
+                        sleep_mock.assert_not_called()
+                        self.assertEqual(res["error"], "unsafe_symlink")
+                    elif err_kind == "enoent":
+                        os.unlink(con_mode_path)
+                        with mock.patch.object(wmp.time, "sleep") as sleep_mock:
+                            res = ctrl.restore()
+                        sleep_mock.assert_not_called()
+                        self.assertEqual(res["error"], "missing")
+                    else:
+                        with (
+                            mock.patch.object(
+                                wmp,
+                                "write_con_mode",
+                                return_value=f"OPEN_ERROR:{errno.EACCES}:{con_mode_path}",
+                            ),
+                            mock.patch.object(wmp.time, "sleep") as sleep_mock,
+                        ):
+                            res = ctrl.restore()
+                        sleep_mock.assert_not_called()
+                        self.assertEqual(res["error"], "permission_denied")
+
+                    self.assertFalse(res["restored"])
+                    self.assertFalse(res["iface_up"])
+                    self.assertEqual(ip_calls["n"], 0)
+                    self.assertTrue(os.path.exists(self.state_file))
+
+    def test_restore_and_watchdog_skip_settle_and_ip_up_on_readback_failure_or_mismatch(
+        self,
+    ) -> None:
+        self._set_iface_type("wlan0", "803\n")
+        ip_calls = {"n": 0}
+
+        def _ok_runner(cmd, timeout_s: float = 5.0) -> wmp.CommandResult:
+            if list(cmd)[:3] == ["ip", "link", "set"]:
+                ip_calls["n"] += 1
+                return wmp.CommandResult(returncode=0)
+            return wmp.CommandResult(returncode=1)
+
+        ctrl = self._make_controller(
+            command_runner=_ok_runner,
+            sta_settle_timeout_s=5.0,
+            sta_settle_poll_s=0.05,
+        )
+        entered, detail = ctrl.enter_monitor_mode()
+        self.assertTrue(entered, detail)
+
+        # 1. Readback stays at 4 after no-op write: restore() and watchdog_restore() both
+        #    skip settling and ip link without sleeping.
+        with (
+            mock.patch.object(wmp, "_write_con_mode_value", return_value=None),
+            mock.patch.object(wmp.time, "sleep") as sleep_mock,
+        ):
+            res_mismatch = ctrl.restore()
+            wd_mismatch = ctrl.watchdog_restore()
+        sleep_mock.assert_not_called()
+        self.assertFalse(res_mismatch["restored"])
+        self.assertFalse(res_mismatch["iface_up"])
+        self.assertIn("readback_mismatch", res_mismatch["error"])
+        self.assertEqual(wd_mismatch["status"], wmp.STATUS_STANDBY)
+        self.assertFalse(wd_mismatch["restored"])
+        self.assertFalse(wd_mismatch["iface_up"])
+        self.assertIn("readback_mismatch", wd_mismatch["detail"])
+        self.assertEqual(ip_calls["n"], 0)
+        self.assertTrue(os.path.exists(self.state_file))
+
+        # 2. Readback fails (unsafe_symlink) after write: both abort immediately
+        orig_read = wmp._read_con_mode_value
+        read_calls = {"n": 0}
+
+        def _fail_second_read(path: str):
+            read_calls["n"] += 1
+            if read_calls["n"] == 1:
+                return orig_read(path)
+            return None, "unsafe_symlink"
+
+        with (
+            mock.patch.object(wmp, "_write_con_mode_value", return_value=None),
+            mock.patch.object(wmp, "_read_con_mode_value", return_value=(None, "unsafe_symlink")),
+            mock.patch.object(wmp.time, "sleep") as sleep_mock,
+        ):
+            res_rerr = ctrl.restore()
+        sleep_mock.assert_not_called()
+        self.assertFalse(res_rerr["restored"])
+        self.assertFalse(res_rerr["iface_up"])
+        self.assertEqual(res_rerr["error"], "readback_failed:unsafe_symlink")
+        self.assertEqual(ip_calls["n"], 0)
+
+        read_calls["n"] = 0
+        with (
+            mock.patch.object(wmp, "_write_con_mode_value", return_value=None),
+            mock.patch.object(wmp, "_read_con_mode_value", side_effect=_fail_second_read),
+            mock.patch.object(wmp.time, "sleep") as sleep_mock,
+        ):
+            wd_rerr = ctrl.watchdog_restore()
+        sleep_mock.assert_not_called()
+        self.assertEqual(wd_rerr["status"], wmp.STATUS_STANDBY)
+        self.assertEqual(wd_rerr["reason"], prima_con_mode.REASON_UNSAFE_SYMLINK)
+        self.assertFalse(wd_rerr["restored"])
+        self.assertFalse(wd_rerr["iface_up"])
+        self.assertEqual(wd_rerr["detail"], "readback_failed:unsafe_symlink")
+        self.assertEqual(ip_calls["n"], 0)
+
     def test_run_capture_forwards_sta_settle_params(self) -> None:
         self._set_iface_type("wlan0", "803\n")
         ip_calls = {"n": 0}

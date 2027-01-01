@@ -903,5 +903,250 @@ class TestInterfaceValidationAndSysfsPaths(unittest.TestCase):
                 self.assertEqual(seen_cmds, [["ip", "link", "set", "dev", iface, "up"]])
 
 
+class TestSharedSettleAndRestoreOrchestration(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmpdir = Path(self._tmp.name)
+        self.con_mode = self.tmpdir / "con_mode"
+        self.con_mode.write_text("4\n", encoding="utf-8")
+        self.sys_net = self.tmpdir / "sys_net"
+        self.iface_dir = self.sys_net / "wlan0"
+        self.iface_dir.mkdir(parents=True)
+        self.type_file = self.iface_dir / "type"
+        self.type_file.write_text("803\n", encoding="utf-8")
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_wait_for_iface_type_transitions_symlink_and_unobserved_missing(self) -> None:
+        # 1. Delayed transition 803 -> missing -> 1 succeeds
+        polls = {"n": 0}
+
+        def fake_reader(path: prima_con_mode.PathLike) -> tuple[str | None, str | None]:
+            polls["n"] += 1
+            if polls["n"] == 1:
+                return "803\n", None
+            if polls["n"] == 2:
+                return None, f"MISSING_FILE:{path}"
+            return "1\n", None
+
+        res = prima_con_mode.wait_for_iface_type(
+            "wlan0",
+            prima_con_mode.ARPHRD_ETHER,
+            sys_net_root=self.sys_net,
+            timeout_s=0.5,
+            poll_s=0.005,
+            read_text_fn=fake_reader,
+        )
+        self.assertTrue(res.settled)
+        self.assertEqual(res.observed_type, 1)
+        self.assertFalse(res.unobserved_missing)
+        self.assertEqual(polls["n"], 3)
+
+        # 2. Symlink fails closed immediately without sleeping
+        real_type = self.tmpdir / "real_type"
+        real_type.write_text("1\n", encoding="utf-8")
+        self.type_file.unlink()
+        os.symlink(real_type, self.type_file)
+        with mock.patch.object(prima_con_mode.time, "sleep") as sleep_mock:
+            sym_res = prima_con_mode.wait_for_iface_type(
+                "wlan0",
+                prima_con_mode.ARPHRD_ETHER,
+                sys_net_root=self.sys_net,
+                timeout_s=5.0,
+                poll_s=0.05,
+            )
+        sleep_mock.assert_not_called()
+        self.assertFalse(sym_res.settled)
+        self.assertEqual(sym_res.error_kind, "unsafe_symlink")
+        self.assertFalse(sym_res.timed_out)
+
+        # 3. Unobserved missing allowed only when allow_unobserved_missing=True
+        absent_root = self.tmpdir / "absent_sys_net"
+        strict = prima_con_mode.wait_for_iface_type(
+            "wlan0",
+            prima_con_mode.ARPHRD_ETHER,
+            sys_net_root=absent_root,
+            timeout_s=0.01,
+            poll_s=0.005,
+            allow_unobserved_missing=False,
+        )
+        self.assertFalse(strict.settled)
+        self.assertTrue(strict.timed_out)
+
+        permissive = prima_con_mode.wait_for_iface_type(
+            "wlan0",
+            prima_con_mode.ARPHRD_ETHER,
+            sys_net_root=absent_root,
+            timeout_s=0.01,
+            poll_s=0.005,
+            allow_unobserved_missing=True,
+        )
+        self.assertTrue(permissive.settled)
+        self.assertTrue(permissive.unobserved_missing)
+
+        # 4. Invalid interface name fails immediately
+        invalid = prima_con_mode.wait_for_iface_type(
+            "../evil",
+            prima_con_mode.ARPHRD_ETHER,
+            sys_net_root=self.sys_net,
+            timeout_s=5.0,
+        )
+        self.assertFalse(invalid.settled)
+        self.assertEqual(invalid.error_kind, "invalid_interface")
+
+    def test_restore_orchestrator_aborts_immediately_on_write_error_without_settle_or_ip_link(
+        self,
+    ) -> None:
+        # Test real UNSAFE_SYMLINK, ENOENT, and mocked EACCES with type stuck at 803
+        # and a 5.0s settle timeout to verify zero settle stall and zero ip link calls.
+        ip_cmds: list[list[str]] = []
+
+        def recording_runner(cmd: Sequence[str], timeout_s: float = 5.0) -> prima_con_mode.CommandResult:
+            ip_cmds.append(list(cmd))
+            return prima_con_mode.CommandResult(returncode=0)
+
+        # Case 1: real symlink on con_mode
+        real_target = self.tmpdir / "real_con_mode"
+        real_target.write_text("4\n", encoding="utf-8")
+        sym_con_mode = self.tmpdir / "sym_con_mode"
+        os.symlink(real_target, sym_con_mode)
+
+        with mock.patch.object(prima_con_mode.time, "sleep") as sleep_mock:
+            res_sym = prima_con_mode.restore_con_mode_and_interface(
+                sym_con_mode,
+                "wlan0",
+                target_con_mode=prima_con_mode.CON_MODE_STA,
+                sys_net_root=self.sys_net,
+                settle_timeout_s=5.0,
+                settle_poll_s=0.05,
+                command_runner=recording_runner,
+            )
+        sleep_mock.assert_not_called()
+        self.assertFalse(res_sym.restored)
+        self.assertFalse(res_sym.iface_up)
+        self.assertEqual(res_sym.aborted_stage, "write")
+        self.assertTrue((res_sym.write_error or "").startswith("UNSAFE_SYMLINK:"))
+        self.assertIsNone(res_sym.settle_result)
+        self.assertEqual(ip_cmds, [])
+
+        # Case 2: missing con_mode (ENOENT)
+        missing_con_mode = self.tmpdir / "missing_con_mode"
+        with mock.patch.object(prima_con_mode.time, "sleep") as sleep_mock:
+            res_missing = prima_con_mode.restore_con_mode_and_interface(
+                missing_con_mode,
+                "wlan0",
+                target_con_mode=prima_con_mode.CON_MODE_STA,
+                sys_net_root=self.sys_net,
+                settle_timeout_s=5.0,
+                settle_poll_s=0.05,
+                command_runner=recording_runner,
+            )
+        sleep_mock.assert_not_called()
+        self.assertFalse(res_missing.restored)
+        self.assertFalse(res_missing.iface_up)
+        self.assertEqual(res_missing.aborted_stage, "write")
+        self.assertTrue((res_missing.write_error or "").startswith("MISSING_FILE:"))
+        self.assertEqual(ip_cmds, [])
+
+        # Case 3: EACCES write error
+        with mock.patch.object(prima_con_mode.time, "sleep") as sleep_mock:
+            res_eacces = prima_con_mode.restore_con_mode_and_interface(
+                self.con_mode,
+                "wlan0",
+                target_con_mode=prima_con_mode.CON_MODE_STA,
+                sys_net_root=self.sys_net,
+                settle_timeout_s=5.0,
+                settle_poll_s=0.05,
+                command_runner=recording_runner,
+                write_con_mode_fn=lambda p, _m: f"OPEN_ERROR:{errno.EACCES}:{p}",
+            )
+        sleep_mock.assert_not_called()
+        self.assertFalse(res_eacces.restored)
+        self.assertFalse(res_eacces.iface_up)
+        self.assertEqual(res_eacces.aborted_stage, "write")
+        self.assertIn(f"OPEN_ERROR:{errno.EACCES}:", res_eacces.write_error or "")
+        self.assertEqual(ip_cmds, [])
+
+    def test_restore_orchestrator_aborts_immediately_on_readback_failure_or_mismatch(self) -> None:
+        ip_cmds: list[list[str]] = []
+
+        def recording_runner(cmd: Sequence[str], timeout_s: float = 5.0) -> prima_con_mode.CommandResult:
+            ip_cmds.append(list(cmd))
+            return prima_con_mode.CommandResult(returncode=0)
+
+        # Case 1: write succeeds (no-op) but readback stays 4
+        with mock.patch.object(prima_con_mode.time, "sleep") as sleep_mock:
+            res_mismatch = prima_con_mode.restore_con_mode_and_interface(
+                self.con_mode,
+                "wlan0",
+                target_con_mode=prima_con_mode.CON_MODE_STA,
+                sys_net_root=self.sys_net,
+                settle_timeout_s=5.0,
+                settle_poll_s=0.05,
+                command_runner=recording_runner,
+                write_con_mode_fn=lambda _p, _m: None,
+            )
+        sleep_mock.assert_not_called()
+        self.assertFalse(res_mismatch.restored)
+        self.assertFalse(res_mismatch.iface_up)
+        self.assertEqual(res_mismatch.aborted_stage, "readback")
+        self.assertTrue(res_mismatch.readback_mismatch)
+        self.assertEqual(res_mismatch.con_mode_after, 4)
+        self.assertIsNone(res_mismatch.settle_result)
+        self.assertEqual(ip_cmds, [])
+
+        # Case 2: write succeeds but readback returns UNSAFE_SYMLINK
+        with mock.patch.object(prima_con_mode.time, "sleep") as sleep_mock:
+            res_read_err = prima_con_mode.restore_con_mode_and_interface(
+                self.con_mode,
+                "wlan0",
+                target_con_mode=prima_con_mode.CON_MODE_STA,
+                sys_net_root=self.sys_net,
+                settle_timeout_s=5.0,
+                settle_poll_s=0.05,
+                command_runner=recording_runner,
+                write_con_mode_fn=lambda _p, _m: None,
+                read_con_mode_fn=lambda p: (None, f"UNSAFE_SYMLINK:{p}"),
+            )
+        sleep_mock.assert_not_called()
+        self.assertFalse(res_read_err.restored)
+        self.assertFalse(res_read_err.iface_up)
+        self.assertEqual(res_read_err.aborted_stage, "readback")
+        self.assertTrue((res_read_err.readback_error or "").startswith("UNSAFE_SYMLINK:"))
+        self.assertEqual(ip_cmds, [])
+
+    def test_restore_orchestrator_happy_path_and_monitor_target_refusal(self) -> None:
+        self.type_file.write_text("1\n", encoding="utf-8")
+        ip_cmds: list[list[str]] = []
+
+        def recording_runner(cmd: Sequence[str], timeout_s: float = 5.0) -> prima_con_mode.CommandResult:
+            ip_cmds.append(list(cmd))
+            return prima_con_mode.CommandResult(returncode=0)
+
+        res = prima_con_mode.restore_con_mode_and_interface(
+            self.con_mode,
+            "wlan0",
+            target_con_mode=prima_con_mode.CON_MODE_STA,
+            sys_net_root=self.sys_net,
+            settle_timeout_s=1.0,
+            settle_poll_s=0.01,
+            command_runner=recording_runner,
+        )
+        self.assertTrue(res.restored)
+        self.assertTrue(res.iface_up)
+        self.assertEqual(res.con_mode_after, 0)
+        self.assertIsNone(res.aborted_stage)
+        self.assertEqual(ip_cmds, [["ip", "link", "set", "dev", "wlan0", "up"]])
+
+        with self.assertRaises(ValueError):
+            prima_con_mode.restore_con_mode_and_interface(
+                self.con_mode,
+                "wlan0",
+                target_con_mode=prima_con_mode.CON_MODE_MONITOR,
+                command_runner=recording_runner,
+            )
+
+
 if __name__ == "__main__":
     unittest.main()
