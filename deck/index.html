@@ -315,6 +315,7 @@ canvas{display:block;max-width:100%;height:auto}
 .btn:hover{border-color:var(--ui-border-active);color:#2dccd3}
 .btn.warn{border-color:var(--ui-border-warn);color:#ff4d9e;color:var(--accent-hot);background:#05080f}.btn.warn:hover{background:#e21b79;color:#ffffff}
 .btn.sm{padding:6px 12px;font-size:0.6875rem;margin:0 8px 8px 0}
+.btn.on{background:#161c2c;color:#2dccd3;border-color:var(--ui-border-active)}
 .btn.busy,.btn[aria-disabled="true"]{opacity:.55;cursor:not-allowed;border-color:var(--ui-border-active);color:#2dccd3}
 .tb{display:inline-block;padding:6px 11px;border:1px solid var(--ui-border-default);border-radius:2px;background:#0a0e1a;color:#737e96;font-size:0.6875rem;font-weight:700;letter-spacing:1px;cursor:pointer;user-select:none}
 .tb:hover{border-color:var(--ui-border-hover);color:#e8ecf4}
@@ -385,8 +386,15 @@ a{color:#2dccd3;color:var(--accent-cold);text-decoration:none}
 .pr{padding:9px 12px;border-bottom:1px solid #131826;font-size:0.8125rem;line-height:1.4;cursor:pointer;white-space:normal;overflow-wrap:break-word;word-wrap:break-word;word-break:break-word;min-width:0;max-width:100%;box-sizing:border-box}
 .pr b,.pr span{min-width:0;max-width:100%}
 .pr:hover{background:#121828}
-.actcell{display:inline-block;width:540px;vertical-align:top;margin:0 18px 14px 0}
+.actcell{display:inline-block;width:540px;vertical-align:top;margin:0 18px 14px 0;box-sizing:border-box}
 .actcell .legend{margin-top:4px}
+.hw-head{display:flex;flex-wrap:wrap;align-items:center;margin-bottom:6px;min-width:0;max-width:100%}
+.hw-title{font-size:0.6875rem;font-weight:700;letter-spacing:1.3px;color:#e8ecf4;margin-right:8px}
+.hw-state{display:inline-block;padding:2px 7px;border:1px solid #1e2536;border-radius:2px;background:#050810;color:#2dccd3;font-size:0.625rem;font-weight:700;letter-spacing:1px}
+.hw-state.standby{color:#8c98b0;border-color:#263047}
+.hw-state.err{color:#ff4d9e;border-color:#e21b79}
+.hw-row{display:flex;flex-wrap:wrap;align-items:center;min-width:0;max-width:100%}
+.hw-row .btn.sm{margin:0 6px 6px 0}
 #toast{position:absolute;left:50%;bottom:54px;transform:translateX(-50%);background:#121828;border:1px solid #2dccd3;border-radius:2px;
  color:#ffffff;padding:10px 18px;font-size:0.75rem;display:none;z-index:50;max-width:860px;box-shadow:0 12px 32px rgba(0,0,0,.7)}
 body.night #stage > *,body.night #deckAuthOverlay{filter:sepia(0.85) hue-rotate(-35deg) saturate(2.2) brightness(0.9)}
@@ -959,7 +967,7 @@ input:focus,textarea:focus,select:focus,.ui-ctrl:focus,.tb:focus,.btn:focus,.tmb
     <canvas id="sigC" width="1816" height="260" role="img" aria-label="Signal Lab contact RSSI history chart">Signal Lab contact RSSI history. STANDBY.</canvas>
    </div>
    <div class="view scroll-region" id="v-act" tabindex="0" role="region" aria-label="Deck controls view">
-    <div class="h2">DECK CONTROLS <span class="r">every action returns a result toast; nothing is synthetic</span></div>
+    <div class="h2">DECK CONTROLS <span class="r" id="actHwMeta">every action returns a result toast; nothing is synthetic</span></div>
     <div id="sceneRow"><span class="dim" style="margin-right:10px;font-size:0.6875rem;letter-spacing:1.2px">SCENE</span><span class="btn sm" data-s="patrol">PATROL</span><span class="btn sm" data-s="hunt">HUNT</span><span class="btn sm" data-s="sleep">SLEEP</span><span class="dim" id="sceneLbl"></span></div>
     <div id="actGrid"></div>
     <div class="h2" style="margin-top:16px">COMMAND RECEIPTS <span class="r" id="actLogMeta">every action logged with outcome</span></div>
@@ -3036,11 +3044,111 @@ var ACTS=[
  ["selfpull","SELF-PULL","tablet fetches latest captures from i9"],
  ["export","EXPORT","snapshot CSV bundle + hash manifest"],
  ["reload_kiosk","RELOAD KIOSK","refresh the kiosk webview"],
- ["brightness","BRIGHTNESS +","raise screen brightness one step"],
- ["governor","GOVERNOR CYCLE","cycle cpufreq governor preset"],
- ["guard_toggle","BATTERY GUARD","toggle Stage1 battery guard"],
+ ["brightness","BRIGHTNESS","step screen backlight brightness using live sysfs level"],
+ ["governor","CPU GOVERNOR","select cpufreq governor preset explicitly"],
+ ["guard_toggle","BATTERY GUARD","enable or disable Stage1 battery guard explicitly"],
  ["webhook","TEST WEBHOOK","test webhook or Home Assistant API link"]];
 var ACT_INFLIGHT={};
+var ACT_HW={loaded:false,err:null,gov:null,brightness:null,max_brightness:null,guard:null};
+function _setHwBadge(id,txt,cls){
+ var el=$(id);
+ if(!el)return;
+ el.textContent=txt;
+ el.className="hw-state"+(cls?(" "+cls):"");
+}
+function updateActHwUI(){
+ var meta=$("actHwMeta");
+ if(meta){
+  if(ACT_HW.err){meta.textContent=ACT_HW.err;}
+  else if(ACT_HW.loaded){meta.textContent="hardware state synced · explicit controls";}
+  else{meta.textContent="every action returns a result toast; nothing is synthetic";}
+ }
+ var g=$("actGrid");
+ if(!g)return;
+ if(ACT_HW.err){
+  _setHwBadge("hwBrightVal","ERR","err");
+  _setHwBadge("hwGovVal","ERR","err");
+  _setHwBadge("hwGuardVal","ERR","err");
+ }else if(!ACT_HW.loaded){
+  _setHwBadge("hwBrightVal","STANDBY","standby");
+  _setHwBadge("hwGovVal","STANDBY","standby");
+  _setHwBadge("hwGuardVal","STANDBY","standby");
+ }else{
+  if(ACT_HW.brightness!==null){
+   _setHwBadge("hwBrightVal",ACT_HW.brightness+(ACT_HW.max_brightness!==null?(" / "+ACT_HW.max_brightness):""),"");
+  }else{
+   _setHwBadge("hwBrightVal","STANDBY","standby");
+  }
+  if(ACT_HW.gov){
+   _setHwBadge("hwGovVal",String(ACT_HW.gov).toUpperCase(),"");
+  }else{
+   _setHwBadge("hwGovVal","STANDBY","standby");
+  }
+  if(ACT_HW.guard==="charging"||ACT_HW.guard==="paused"){
+   _setHwBadge("hwGuardVal","ON ("+String(ACT_HW.guard).toUpperCase()+")","");
+  }else if(ACT_HW.guard==="off"){
+   _setHwBadge("hwGuardVal","OFF","standby");
+  }else if(ACT_HW.guard==="standby"){
+   _setHwBadge("hwGuardVal","STANDBY","standby");
+  }else{
+   _setHwBadge("hwGuardVal","STANDBY","standby");
+  }
+ }
+ var i,btns=g.querySelectorAll('.hw-btn[data-a="governor"]');
+ for(i=0;i<btns.length;i++){
+  var gv=btns[i].getAttribute("data-val");
+  if(ACT_HW.loaded&&!ACT_HW.err&&ACT_HW.gov&&gv===ACT_HW.gov)btns[i].classList.add("on");
+  else btns[i].classList.remove("on");
+ }
+ var gBtns=g.querySelectorAll('.hw-btn[data-a="guard_toggle"]');
+ var guardOn=(ACT_HW.loaded&&!ACT_HW.err&&(ACT_HW.guard==="charging"||ACT_HW.guard==="paused"));
+ var guardOff=(ACT_HW.loaded&&!ACT_HW.err&&ACT_HW.guard==="off");
+ for(i=0;i<gBtns.length;i++){
+  var tv=gBtns[i].getAttribute("data-val");
+  if((tv==="on"&&guardOn)||(tv==="off"&&guardOff))gBtns[i].classList.add("on");
+  else gBtns[i].classList.remove("on");
+ }
+ var bBtns=g.querySelectorAll('.hw-btn[data-a="brightness"]');
+ var bReady=(ACT_HW.loaded&&!ACT_HW.err&&ACT_HW.brightness!==null&&ACT_HW.max_brightness!==null);
+ for(i=0;i<bBtns.length;i++){
+  if(bReady)bBtns[i].classList.remove("busy");
+  else bBtns[i].classList.add("busy");
+ }
+}
+function fetchActTelemetry(){
+ var failed=false;
+ fetch("/api/telemetry").then(function(r){
+  if(!r.ok){
+   failed=true;
+   ACT_HW.loaded=false;
+   ACT_HW.err="TELEMETRY ERROR (HTTP "+r.status+")";
+   updateActHwUI();
+   return null;
+  }
+  return r.json().then(function(d){return d;},function(){return null;});
+ }).then(function(d){
+  if(failed)return;
+  if(!d||typeof d!=="object"){
+   ACT_HW.loaded=false;
+   ACT_HW.err="TELEMETRY UNAVAILABLE";
+   updateActHwUI();
+   return;
+  }
+  ACT_HW.loaded=true;
+  ACT_HW.err=null;
+  ACT_HW.gov=(typeof d.gov==="string"&&d.gov)?d.gov:null;
+  ACT_HW.brightness=(typeof d.brightness==="number"&&isFinite(d.brightness))?d.brightness:null;
+  ACT_HW.max_brightness=(typeof d.max_brightness==="number"&&isFinite(d.max_brightness)&&d.max_brightness>0)?d.max_brightness:null;
+  ACT_HW.guard=(d.battery&&typeof d.battery.guard==="string"&&d.battery.guard)?d.battery.guard:null;
+  updateActHwUI();
+ }).catch(function(){
+  if(!failed){
+   ACT_HW.loaded=false;
+   ACT_HW.err="TELEMETRY UNAVAILABLE";
+   updateActHwUI();
+  }
+ });
+}
 function setActBusy(a,busy){
  var g=$("actGrid");
  if(!g)return;
@@ -3057,26 +3165,41 @@ function setActBusy(a,busy){
   el.textContent=orig;
  }
 }
-function act(a,label){
+function act(a,label,val){
  if(a==="decode"&&ACT_INFLIGHT[a])return;
  if(a==="decode"){ACT_INFLIGHT[a]=true;setActBusy(a,true);}
  function finish(){if(a==="decode"){delete ACT_INFLIGHT[a];setActBusy(a,false);}}
+ var payload={action:a};
+ if(typeof val!=="undefined"&&val!==null){payload.value=val;}
  fetch("/api/action",{method:"POST",headers:{"Content-Type":"application/json"},
-  body:JSON.stringify({action:a})}).then(function(r){return r.json()}).then(function(d){
+  body:JSON.stringify(payload)}).then(function(r){
+   return r.json().then(function(d){return {ok:r.ok,status:r.status,data:d};},
+    function(){return {ok:r.ok,status:r.status,data:null};});
+  }).then(function(res){
   finish();
+  var d=res.data;
+  if(!res.ok&&(!d||typeof d!=="object")){
+   toast(label+": ERR HTTP "+res.status);
+   if(typeof drawACTLog==="function")drawACTLog();
+   return;
+  }
   var errN=(d&&d.errors&&typeof d.errors==="object")?Object.keys(d.errors).length:0;
-  var ok=d&&d.ok!==false;
+  var ok=res.ok&&d&&d.ok!==false;
   var msg;
   if(d&&d.busy){
    msg="BUSY - "+(d.err||"already in progress");
   }else if(ok){
-   msg=(d.msg||d.dir||"ok")+(errN?(" ("+errN+" table err"+(errN===1?"":"s")+")"):"");
+   var okBase=(d&&d.msg)||(d&&d.dir)||(d&&typeof d.v==="number"?("level "+d.v):null)||(d&&d.gov?("gov "+d.gov):null)||"ok";
+   msg=okBase+(errN?(" ("+errN+" table err"+(errN===1?"":"s")+")"):"");
   }else{
-   msg="ERR "+((d&&d.err)||"unknown");
+   msg="ERR "+((d&&(d.err||d.msg))||(res.ok?"unknown":("HTTP "+res.status)));
   }
   toast(label+": "+msg);
   if(typeof drawACTLog==="function")drawACTLog();
   if(a==="export"&&ok&&typeof loadExports==="function")loadExports();
+  if(ok&&(a==="governor"||a==="brightness"||a==="guard_toggle")&&typeof fetchActTelemetry==="function"){
+   fetchActTelemetry();
+  }
  }).catch(function(e){finish();toast(label+": network error "+e);});}
 var TOAST_TIMER=null;
 function toast(t){var el=$("toast");el.textContent=t;el.style.display="block";
@@ -3084,19 +3207,69 @@ function toast(t){var el=$("toast");el.textContent=t;el.style.display="block";
  TOAST_TIMER=setTimeout(function(){el.style.display="none";TOAST_TIMER=null;},4200);}
 function renderActs(){if($("actGrid").childNodes.length)return;
  var h="";for(var i=0;i<ACTS.length;i++){
-  var cls=(ACTS[i][0]==="baseline")?"btn warn":"btn";
-  h+='<div class="actcell"><span class="'+cls+'" data-a="'+ACTS[i][0]+'" data-label="'+ACTS[i][1]+'">'+ACTS[i][1]+'</span>'+
-   '<div class="legend">'+ACTS[i][2]+'</div></div>';}
+  var key=ACTS[i][0],lbl=ACTS[i][1],leg=ACTS[i][2];
+  if(key==="brightness"){
+   h+='<div class="actcell" data-hw="brightness">'+
+    '<div class="hw-head"><span class="hw-title">'+lbl+'</span><span class="hw-state standby" id="hwBrightVal">STANDBY</span></div>'+
+    '<div class="hw-row">'+
+     '<span class="btn sm hw-btn" data-a="brightness" data-step="-1" data-label="BRIGHTNESS -">BRIGHTNESS -</span>'+
+     '<span class="btn sm hw-btn" data-a="brightness" data-step="1" data-label="BRIGHTNESS +">BRIGHTNESS +</span>'+
+    '</div>'+
+    '<div class="legend">'+leg+'</div></div>';
+  }else if(key==="governor"){
+   h+='<div class="actcell" data-hw="governor">'+
+    '<div class="hw-head"><span class="hw-title">'+lbl+'</span><span class="hw-state standby" id="hwGovVal">STANDBY</span></div>'+
+    '<div class="hw-row">'+
+     '<span class="btn sm hw-btn" data-a="governor" data-val="powersave" data-label="GOVERNOR POWERSAVE">POWERSAVE</span>'+
+     '<span class="btn sm hw-btn" data-a="governor" data-val="interactive" data-label="GOVERNOR INTERACTIVE">INTERACTIVE</span>'+
+     '<span class="btn sm hw-btn" data-a="governor" data-val="performance" data-label="GOVERNOR PERFORMANCE">PERFORMANCE</span>'+
+    '</div>'+
+    '<div class="legend">'+leg+'</div></div>';
+  }else if(key==="guard_toggle"){
+   h+='<div class="actcell" data-hw="guard_toggle">'+
+    '<div class="hw-head"><span class="hw-title">'+lbl+'</span><span class="hw-state standby" id="hwGuardVal">STANDBY</span></div>'+
+    '<div class="hw-row">'+
+     '<span class="btn sm hw-btn" data-a="guard_toggle" data-val="on" data-label="BATTERY GUARD ON">GUARD ON</span>'+
+     '<span class="btn sm hw-btn" data-a="guard_toggle" data-val="off" data-label="BATTERY GUARD OFF">GUARD OFF</span>'+
+    '</div>'+
+    '<div class="legend">'+leg+'</div></div>';
+  }else{
+   var cls=(key==="baseline")?"btn warn":"btn";
+   h+='<div class="actcell"><span class="'+cls+'" data-a="'+key+'" data-label="'+lbl+'">'+lbl+'</span>'+
+    '<div class="legend">'+leg+'</div></div>';
+  }
+ }
  $("actGrid").innerHTML=h;
  var g=$("actGrid");
  g.onclick=function(ev){var t=ev.target;
   while(t&&t!==g&&!t.getAttribute("data-a"))t=t.parentNode;
   if(t&&t.getAttribute("data-a")){
    var actName=t.getAttribute("data-a");
+   var actLbl=t.getAttribute("data-label")||t.textContent;
    if(t.getAttribute("aria-disabled")==="true"||ACT_INFLIGHT[actName])return;
-   act(actName,t.getAttribute("data-label")||t.textContent);
+   var stepAttr=t.getAttribute("data-step");
+   if(actName==="brightness"&&stepAttr){
+    if(!ACT_HW.loaded||ACT_HW.err||ACT_HW.brightness===null||ACT_HW.max_brightness===null){
+     toast(actLbl+": ERR "+(ACT_HW.err||"brightness telemetry unavailable (STANDBY)"));
+     return;
+    }
+    var dir=parseInt(stepAttr,10);
+    var step=Math.max(1,Math.round(ACT_HW.max_brightness/8));
+    var target=ACT_HW.brightness+(dir*step);
+    if(target<10)target=10;
+    if(target>ACT_HW.max_brightness)target=ACT_HW.max_brightness;
+    act(actName,actLbl,target);
+    return;
+   }
+   var valAttr=t.getAttribute("data-val");
+   if(valAttr!==null){
+    act(actName,actLbl,valAttr);
+    return;
+   }
+   act(actName,actLbl);
   }};
- $("btnExport").onclick=function(){act("export","EXPORT");};}
+ $("btnExport").onclick=function(){act("export","EXPORT");};
+ updateActHwUI();}
 function renderFoot(s){$("fStats").innerHTML='<span class="k">UP</span> '+
  (t0?((NOW/1000-t0)/60).toFixed(0)+"m":"-")+' &nbsp; <span class="k">SEEN</span> '+
  Object.keys(seen).length+' &nbsp; <span class="k">MODE</span> '+esc(s.lte||"?");}
@@ -3140,7 +3313,7 @@ function setView(v){VIEW=v;var i,tabs=document.querySelectorAll(".tab"),tabsBar=
  if(v!=="hud"){if(typeof stopHudScopeLoop==="function")stopHudScopeLoop();if(typeof window!=="undefined"&&typeof window.stopOpRigLoop==="function")window.stopOpRigLoop();HUD_WF_TS=0;HUD_WF_DIRTY=false;HUD_LAST_TS=0;HUD_RIDGE_ACC=0;if(typeof markHudScopeAbsent==="function")markHudScopeAbsent(false);if(typeof HUD_OVERFLOW_PILL!=="undefined")HUD_OVERFLOW_PILL=null;var _hadHudHover=(typeof clearHudHover==="function")?clearHudHover(true):(!!HUD_HOVER&&(HUD_HOVER=null,true));if(_hadHudHover&&typeof window!=="undefined"&&typeof window._opSchedule==="function")window._opSchedule();}
  if(v==="hud"){if(typeof startHudScopeLoop==="function")startHudScopeLoop();if(typeof window!=="undefined"&&typeof window.startOpRigLoop==="function")window.startOpRigLoop();}
  if(v==="fx"){if(_isStale("exports",60000))loadExports();if(!M&&typeof drawFx2==="function")drawFx2();drawVault();}
- if(v==="act"){drawACTLog();}
+ if(v==="act"){drawACTLog();if(typeof fetchActTelemetry==="function")fetchActTelemetry();}
  if(v!=="field"){if(typeof F_KB_SEL!=="undefined")F_KB_SEL=null;if(typeof F_KB_TGT!=="undefined")F_KB_TGT=null;if(typeof stopFieldLoop==="function")stopFieldLoop();}
  if(v==="field"){loadField();}
  if(v==="pres"){loadPres();drawPresLedger();}

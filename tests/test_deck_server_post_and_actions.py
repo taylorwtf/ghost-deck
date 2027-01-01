@@ -245,7 +245,9 @@ class TestDoActionHardening(unittest.TestCase):
         with mock.patch.object(deck_server.glob, "glob") as mock_glob, \
              mock.patch.object(deck_server, "evt") as mock_evt:
             res = deck_server.do_action({"action": "governor", "value": "invalid"}, auth_token=self.token)
-        self.assertEqual(res, {"ok": False})
+        self.assertFalse(res["ok"])
+        self.assertIn("err", res)
+        self.assertIn("governor", res["err"])
         mock_glob.assert_not_called()
         mock_evt.assert_not_called()
 
