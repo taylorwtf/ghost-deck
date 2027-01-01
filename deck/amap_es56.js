@@ -374,37 +374,43 @@ const STYLE = `
 .amap .rfmap-lbl.st-occupied{fill:#5eead4;font-weight:700}
 .amap .rfmap-lbl.st-quiet{fill:#6ee7b7;fill-opacity:.82}
 .amap .rfmap-lbl.st-standby{fill:#8fa2b4;fill-opacity:.9}
-.amap .rfmap-panel{padding:12px 14px 12px;border-bottom:1px solid ${P.line};flex:0 0 auto;background:${P.panel}}
-.amap .rfmap-hd{display:flex;align-items:center;justify-content:space-between;margin-bottom:8px}
-.amap .rfmap-hd-ttl{font-size:0.65625rem;letter-spacing:.18em;text-transform:uppercase;color:${P.dim};font-weight:600}
-.amap .rfmap-age{font-size:0.625rem;letter-spacing:.12em;text-transform:uppercase;color:#22d3ee;font-weight:600;font-variant-numeric:tabular-nums}
+.amap .rfmap-panel{display:flex;flex-wrap:wrap;align-items:center;padding:8px 14px;border-top:1px solid ${P.line2};flex:0 0 auto;background:${P.panel};min-width:0;max-width:100%;z-index:4}
+.amap .rfmap-hd{display:flex;align-items:center;flex:0 0 auto;margin:3px 12px 3px 0;max-width:100%}
+.amap .rfmap-hd-ttl{font-size:0.65625rem;letter-spacing:.16em;text-transform:uppercase;color:${P.dim};font-weight:600;margin-right:8px}
+.amap .rfmap-age{font-size:0.625rem;letter-spacing:.12em;text-transform:uppercase;color:#22d3ee;font-weight:600;font-variant-numeric:tabular-nums;white-space:nowrap}
 .amap .rfmap-age.stale{color:${P.lamp}}
-.amap .rfmap-pill{display:flex;align-items:center;padding:7px 10px;border-radius:4px;border:1px solid #334155;background:rgba(15,23,42,.55);margin-bottom:9px}
+.amap .rfmap-pill{display:inline-flex;align-items:center;padding:4px 10px;border-radius:4px;border:1px solid #334155;background:rgba(11,17,26,.85);margin:3px 12px 3px 0;max-width:100%;min-width:0}
 .amap .rfmap-pill.st-occupied{border-color:rgba(45,212,191,.45);background:rgba(20,184,166,.12)}
 .amap .rfmap-pill.st-quiet{border-color:rgba(77,124,111,.55);background:rgba(71,105,92,.14)}
-.amap .rfmap-pill.st-standby{border-style:dashed;border-color:#475569;background:rgba(148,163,184,.06)}
+.amap .rfmap-pill.st-standby{border-style:dashed;border-color:#475569;background:rgba(11,17,26,.85)}
 .amap .rfmap-pdot{width:8px;height:8px;border-radius:50%;flex:0 0 auto;margin-right:8px;background:#64748b}
 .amap .rfmap-pill.st-occupied .rfmap-pdot{background:#2dd4bf;box-shadow:0 0 6px #2dd4bf}
 .amap .rfmap-pill.st-quiet .rfmap-pdot{background:#6ee7b7}
 .amap .rfmap-pill.st-standby .rfmap-pdot{background:#94a3b8}
-.amap .rfmap-ptxt{font-size:0.71875rem;letter-spacing:.09em;text-transform:uppercase;font-weight:600;color:${P.txt};min-width:0;overflow-wrap:break-word;word-wrap:break-word}
+.amap .rfmap-ptxt{font-size:0.6875rem;letter-spacing:.09em;text-transform:uppercase;font-weight:600;color:${P.txt};min-width:0;overflow-wrap:break-word;word-wrap:break-word}
 .amap .rfmap-pill.st-occupied .rfmap-ptxt{color:#99f6e4}
 .amap .rfmap-pill.st-quiet .rfmap-ptxt{color:#a7f3d0}
-.amap .rfmap-pill.st-standby .rfmap-ptxt{color:#cbd5e1}
-.amap .rfmap-cal{font-size:0.625rem;letter-spacing:.12em;text-transform:uppercase;color:${P.txt};font-weight:600;margin-bottom:6px;font-variant-numeric:tabular-nums}
-.amap .rfmap-gates{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;font-size:0.625rem;letter-spacing:.08em;text-transform:uppercase;color:${P.dim};margin-bottom:6px}
-.amap .rfmap-gate{margin:2px 6px 2px 0;white-space:nowrap}
+.amap .rfmap-pill.st-standby .rfmap-ptxt{color:#e2e8f0}
+.amap .rfmap-cal{font-size:0.6875rem;letter-spacing:.1em;text-transform:uppercase;color:${P.txt};font-weight:700;margin:3px 12px 3px 0;font-variant-numeric:tabular-nums;max-width:100%;overflow-wrap:break-word;word-wrap:break-word}
+.amap .rfmap-gates{display:flex;flex-wrap:wrap;align-items:center;font-size:0.625rem;letter-spacing:.08em;text-transform:uppercase;color:${P.dim};margin:1px 12px 1px 0;max-width:100%}
+.amap .rfmap-gate{display:inline-flex;align-items:center;padding:2px 7px;border-radius:4px;border:1px solid #334155;background:rgba(30,41,59,.45);margin:2px 6px 2px 0;white-space:nowrap;max-width:100%}
 .amap .rfmap-gate:last-child{margin-right:0}
-.amap .rfmap-gate b{font-weight:700}
+.amap .rfmap-gate b{font-weight:700;margin-left:4px}
+.amap .rfmap-gate.gs-pass{border-color:rgba(16,185,129,.4);background:rgba(6,78,59,.35);color:#34d399}
+.amap .rfmap-gate.gs-ready{border-color:rgba(6,182,212,.4);background:rgba(22,78,99,.35);color:#67e8f9}
+.amap .rfmap-gate.gs-pending{border-color:rgba(71,85,105,.6);background:rgba(30,41,59,.5);color:#94a3b8}
+.amap .rfmap-gate.gs-blocked{border-color:rgba(245,158,11,.4);background:rgba(120,53,15,.35);color:#fbbf24}
+.amap .rfmap-gate.gs-fail{border-color:rgba(248,113,113,.45);background:rgba(127,29,29,.35);color:${P.bad}}
 .amap .rfmap-gate .gs-pass{color:#34d399}
-.amap .rfmap-gate .gs-ready{color:#22d3ee}
+.amap .rfmap-gate .gs-ready{color:#67e8f9}
 .amap .rfmap-gate .gs-pending{color:#94a3b8}
-.amap .rfmap-gate .gs-blocked{color:#f59e0b}
+.amap .rfmap-gate .gs-blocked{color:#fbbf24}
 .amap .rfmap-gate .gs-fail{color:${P.bad}}
-.amap .rfmap-note{font-size:0.625rem;color:${P.faint};line-height:1.35;margin:0}
+.amap .rfmap-note{font-size:0.625rem;color:${P.faint};line-height:1.35;margin:3px 0;min-width:0;max-width:100%;overflow-wrap:break-word;word-wrap:break-word}
 .amap .hide{display:none!important}
 .amap main{flex:1 1 auto;display:flex;min-height:0}
-.amap #stage{flex:1 1 auto;position:relative;overflow:hidden;background:${P.stage}}
+.amap .stage-col{flex:1 1 auto;display:flex;flex-direction:column;min-width:0;min-height:0;position:relative;overflow:hidden}
+.amap #stage{flex:1 1 auto;position:relative;overflow:hidden;min-height:0;background:${P.stage}}
 .amap #stage::after{content:"";position:absolute;top:0;right:0;bottom:0;left:0;pointer-events:none;
  background:radial-gradient(125% 95% at 50% 42%,transparent 62%,rgba(0,0,0,.30))}
 .amap svg.map{position:absolute;top:0;right:0;bottom:0;left:0;width:100%;height:100%;display:block;cursor:grab;touch-action:none}
@@ -596,8 +602,16 @@ const STYLE = `
  .amap button.icon{padding:0}
  .amap button.scene,.amap .hermes{font-size:0.71875rem;letter-spacing:.1em}
  .amap main{flex:1 0 auto;min-height:260px}
+ .amap .stage-col{flex:1 0 auto;min-height:260px}
  .amap #stage{min-height:260px}
+ .amap .rfmap-panel{flex-direction:column;align-items:stretch;padding:10px 14px 12px}
+ .amap .rfmap-hd{width:100%;justify-content:space-between;margin:0 0 7px 0}
+ .amap .rfmap-pill{width:100%;justify-content:center;padding:6px 10px;margin:0 0 7px 0}
+ .amap .rfmap-cal{width:100%;margin:0 0 6px 0}
+ .amap .rfmap-gates{width:100%;margin:0 0 6px 0}
+ .amap .rfmap-note{width:100%;margin:0}
  .amap.edit main{flex-direction:column}
+ .amap.edit .stage-col{flex:1 0 auto;width:100%}
  .amap.edit #stage{flex:1 0 260px;min-height:260px}
  .amap.edit aside{display:flex;width:100%;max-width:100%;flex:0 1 auto;max-height:80vh;border-left:0;border-top:1px solid ${P.line};min-height:0}
  .amap #toast{position:fixed;top:auto;bottom:16px;max-width:calc(100% - 24px);max-height:calc(100vh - 32px);transform:translateX(-50%) translateY(6px)}
@@ -627,17 +641,19 @@ const SKELETON = `
   <button id="bHome" class="icon" title="Reset view">${ICON.home}</button>
 </header>
 <main>
-  <div id="stage">
-    <svg class="map" id="svg" viewBox="-25 -25 1400 850" preserveAspectRatio="xMidYMid meet">
-      <defs id="gDefs"></defs>
-      <g id="gGrid" class="grid"></g><g id="gRooms"></g><g id="gRfmap" class="rfmap-layer" display="none"></g><g id="gFurn"></g><g id="gDoors"></g><g id="gHalo"></g><g id="gLamps"></g>
-      <g id="gGuides"></g><g id="gEdit"></g>
-    </svg>
-    <div id="toast"></div>
+  <div class="stage-col">
+    <div id="stage">
+      <svg class="map" id="svg" viewBox="-25 -25 1400 850" preserveAspectRatio="xMidYMid meet">
+        <defs id="gDefs"></defs>
+        <g id="gGrid" class="grid"></g><g id="gRooms"></g><g id="gRfmap" class="rfmap-layer" display="none"></g><g id="gFurn"></g><g id="gDoors"></g><g id="gHalo"></g><g id="gLamps"></g>
+        <g id="gGuides"></g><g id="gEdit"></g>
+      </svg>
+      <div id="toast"></div>
+    </div>
+    <section id="rfmapPanel" class="rfmap-panel hide" aria-live="polite"></section>
     <div id="sheet" role="dialog" aria-modal="true" aria-hidden="true" tabindex="-1"></div>
   </div>
   <aside id="aside">
-    <section id="rfmapPanel" class="rfmap-panel hide" aria-live="polite"></section>
     <h2 id="trayTitle">Lights</h2>
     <div id="tray"></div>
     <div id="hint" tabindex="0"></div>
@@ -4786,7 +4802,7 @@ class MapCore {
       else if (gStat === "BLOCKED") gCls = "gs-blocked";
       else if (gStat === "FAIL") gCls = "gs-fail";
       gSpan = document.createElement("span");
-      gSpan.className = "rfmap-gate";
+      gSpan.className = "rfmap-gate " + gCls;
       gSpan.appendChild(document.createTextNode("G" + String(gItem.gate || (i + 1)) + " "));
       gStrong = document.createElement("b");
       gStrong.className = gCls;
