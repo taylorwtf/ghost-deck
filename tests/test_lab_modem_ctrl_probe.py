@@ -1451,6 +1451,145 @@ class TestModemCtrlProbe(unittest.TestCase):
         with self.assertRaises(TimeoutError):
             timeout_session.query_dms_operating_mode(active_cid)
 
+    # 18. Stage 2 status aggregation filters to probeable channels so smd_other does not mask standby codes
+    def test_stage2_status_aggregation_ignores_smd_other_when_probeable_channels_exist(self):
+        self.assertEqual(
+            probe.PROBEABLE_KINDS,
+            ("at_usb", "smd_at", "qmi_smdcntl", "qmux_socket"),
+        )
+
+        # A. rild-held smd0 (STANDBY_NODE_BUSY) + smd2 (smd_other) -> STANDBY_NODE_BUSY
+        smd0 = os.path.join(self.dev_dir, "smd0")
+        smd2 = os.path.join(self.dev_dir, "smd2")
+        for p in (smd0, smd2):
+            with open(p, "wb") as fh:
+                fh.write(b"")
+        self._add_fake_proc(4101, "rild", ["/vendor/bin/hw/rild"], [smd0])
+
+        cfg = self._base_config()
+        runner = probe.ModemCtrlProbe(cfg, env={pkg.ENV_OPT_IN: "1"})
+        code, report = runner.run()
+
+        self.assertEqual(code, 0)
+        self.assertEqual(report["status"], pkg.STANDBY_NODE_BUSY)
+        self.assertEqual(report["stage2_status"], pkg.STANDBY_NODE_BUSY)
+        res_by_path = {r["path"]: r for r in report["stage2_results"]}
+        self.assertEqual(res_by_path[smd0]["kind"], "smd_at")
+        self.assertEqual(res_by_path[smd0]["status"], pkg.STANDBY_NODE_BUSY)
+        self.assertEqual(res_by_path[smd2]["kind"], "smd_other")
+        self.assertEqual(res_by_path[smd2]["protocol"], "SKIPPED")
+        self.assertEqual(res_by_path[smd2]["status"], pkg.STANDBY_UNSUPPORTED)
+
+        # Clean up rild holder before testing permission denied.
+        shutil.rmtree(os.path.join(self.proc_root, "4101"))
+
+        # B. smd0 permission denied (STANDBY_PERMISSION_DENIED) + smd2 (smd_other) -> STANDBY_PERMISSION_DENIED
+        real_open = os.open
+
+        def _deny_smd0(path, flags, *args, **kwargs):
+            if os.fspath(path) == smd0:
+                raise PermissionError(13, "Permission denied")
+            return real_open(path, flags, *args, **kwargs)
+
+        with mock.patch("os.open", side_effect=_deny_smd0):
+            code_perm, report_perm = probe.ModemCtrlProbe(
+                cfg, env={pkg.ENV_OPT_IN: "1"}
+            ).run()
+
+        self.assertEqual(code_perm, 0)
+        self.assertEqual(report_perm["status"], pkg.STANDBY_PERMISSION_DENIED)
+        self.assertEqual(report_perm["stage2_status"], pkg.STANDBY_PERMISSION_DENIED)
+        perm_by_path = {r["path"]: r for r in report_perm["stage2_results"]}
+        self.assertEqual(perm_by_path[smd0]["status"], pkg.STANDBY_PERMISSION_DENIED)
+        self.assertEqual(perm_by_path[smd2]["status"], pkg.STANDBY_UNSUPPORTED)
+
+        # C. Stale qmux_socket (STANDBY_NO_LISTENER) + smd2 (smd_other) -> STANDBY_NO_LISTENER
+        os.unlink(smd0)
+        stale_sock = os.path.join(self.qmux_dir, "qmux_stale_with_smd2")
+        s_stale = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s_stale.bind(stale_sock)
+        s_stale.close()
+
+        code_nl, report_nl = probe.ModemCtrlProbe(
+            cfg, env={pkg.ENV_OPT_IN: "1"}
+        ).run()
+
+        self.assertEqual(code_nl, 0)
+        self.assertEqual(report_nl["status"], pkg.STANDBY_NO_LISTENER)
+        self.assertEqual(report_nl["stage2_status"], pkg.STANDBY_NO_LISTENER)
+        nl_by_path = {r["path"]: r for r in report_nl["stage2_results"]}
+        self.assertEqual(nl_by_path[stale_sock]["status"], pkg.STANDBY_NO_LISTENER)
+        self.assertEqual(nl_by_path[smd2]["status"], pkg.STANDBY_UNSUPPORTED)
+        os.unlink(stale_sock)
+
+        # D. Broken symlink smd0 (STANDBY_NODE_ABSENT) + smd2 (smd_other) -> STANDBY_NODE_ABSENT
+        os.symlink(os.path.join(self.dev_dir, "nonexistent_target"), smd0)
+        code_abs, report_abs = probe.ModemCtrlProbe(
+            cfg, env={pkg.ENV_OPT_IN: "1"}
+        ).run()
+
+        self.assertEqual(code_abs, 0)
+        self.assertEqual(report_abs["status"], pkg.STANDBY_NODE_ABSENT)
+        self.assertEqual(report_abs["stage2_status"], pkg.STANDBY_NODE_ABSENT)
+        abs_by_path = {r["path"]: r for r in report_abs["stage2_results"]}
+        self.assertEqual(abs_by_path[smd0]["status"], pkg.STANDBY_NODE_ABSENT)
+        self.assertEqual(abs_by_path[smd2]["status"], pkg.STANDBY_UNSUPPORTED)
+        os.unlink(smd0)
+
+        # E. Mixed probeable statuses (busy smd0 + timed-out smd7) + smd2 -> STANDBY_UNSUPPORTED
+        with open(smd0, "wb") as fh:
+            fh.write(b"")
+        self._add_fake_proc(4102, "rild", ["/vendor/bin/hw/rild"], [smd0])
+
+        master_fd, slave_fd = os.openpty()
+        slave_path = os.ttyname(slave_fd)
+        smd7 = os.path.join(self.dev_dir, "smd7")
+        os.symlink(slave_path, smd7)
+        try:
+            mixed_cfg = self._base_config(at_timeout=0.1)
+            code_mix, report_mix = probe.ModemCtrlProbe(
+                mixed_cfg, env={pkg.ENV_OPT_IN: "1"}
+            ).run()
+        finally:
+            os.close(master_fd)
+            os.close(slave_fd)
+
+        self.assertEqual(code_mix, 0)
+        self.assertEqual(report_mix["status"], pkg.STANDBY_UNSUPPORTED)
+        self.assertEqual(report_mix["stage2_status"], pkg.STANDBY_UNSUPPORTED)
+        mix_by_path = {r["path"]: r for r in report_mix["stage2_results"]}
+        self.assertEqual(mix_by_path[smd0]["status"], pkg.STANDBY_NODE_BUSY)
+        self.assertEqual(mix_by_path[smd7]["status"], pkg.STANDBY_UNSUPPORTED)
+        self.assertEqual(mix_by_path[smd2]["status"], pkg.STANDBY_UNSUPPORTED)
+
+        # F. smd_other-only (and unknown-only) inventories still report STANDBY_UNSUPPORTED
+        os.unlink(smd0)
+        os.unlink(smd7)
+        shutil.rmtree(os.path.join(self.proc_root, "4102"))
+
+        code_only, report_only = probe.ModemCtrlProbe(
+            cfg, env={pkg.ENV_OPT_IN: "1"}
+        ).run()
+        self.assertEqual(code_only, 0)
+        self.assertEqual(report_only["status"], pkg.STANDBY_UNSUPPORTED)
+        self.assertEqual(report_only["stage2_status"], pkg.STANDBY_UNSUPPORTED)
+
+        # Direct aggregation check for unknown-only inventory.
+        status_unk, stage2_unk = probe._aggregate_stage2_status(
+            inventory=[{"path": "/dev/misc0", "kind": "unknown"}],
+            stage2_results=[
+                {
+                    "path": "/dev/misc0",
+                    "kind": "unknown",
+                    "status": pkg.STANDBY_UNSUPPORTED,
+                }
+            ],
+            verified_channels=[],
+            stopped=False,
+        )
+        self.assertEqual(status_unk, pkg.STANDBY_UNSUPPORTED)
+        self.assertEqual(stage2_unk, pkg.STANDBY_UNSUPPORTED)
+
 
 if __name__ == "__main__":
     unittest.main()
