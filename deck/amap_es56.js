@@ -574,9 +574,21 @@ const STYLE = `
 .amap .item:focus{outline-offset:-2px}
 .amap input:focus,.amap select:focus,.amap textarea:focus,.amap .item input:focus,.amap dialog input:focus,.amap dialog select:focus,.amap dialog textarea:focus{border-color:#2dccd3;border-color:var(--ui-border-active,#2dccd3)}
 .amap button.solid:focus{box-shadow:0 0 0 2px #05070B}
+.amap .bottom-tabs{display:none}
+.amap.placing svg.map{cursor:crosshair}
 @media (max-width:1100px){
+ .amap{padding-bottom:44px}
  .amap aside{display:none}
  .amap.edit aside{display:flex;width:17.5rem;flex:0 0 17.5rem;max-width:42%}
+ .amap.edit #hint{padding:9px 14px;line-height:1.45}
+ .amap.view-tray #stage{display:none}
+ .amap.view-tray aside,.amap.edit.view-tray aside{display:flex;width:100%;max-width:100%;flex:1 1 auto;max-height:none;border-left:0;border-top:0;min-height:0}
+ .amap .bottom-tabs{position:fixed;left:0;right:0;bottom:0;height:44px;display:flex;align-items:stretch;background:${P.panel};border-top:1px solid ${P.line};z-index:12}
+ .amap .bottom-tabs .btab{flex:1 1 0;min-width:0;min-height:44px;height:44px;margin:0;padding:0 12px;border:0;border-radius:0;border-top:2px solid transparent;background:transparent;color:${P.dim};display:flex;align-items:center;justify-content:center;font-size:0.75rem;font-weight:600;letter-spacing:.14em;text-transform:uppercase;cursor:pointer}
+ .amap .bottom-tabs .btab+.btab{border-left:1px solid ${P.line}}
+ .amap .bottom-tabs .btab:hover{background:${P.panel2};color:${P.txt}}
+ .amap .bottom-tabs .btab.on{color:${P.ui};border-top-color:${P.ui};background:${P.panel2}}
+ .amap .bottom-tabs .btab:focus{outline:2px solid #2dccd3;outline-color:var(--ui-border-active,#2dccd3);outline-offset:-2px}
 }
 @media (max-width:1100px), (max-height:700px){
  .amap #sheet{position:fixed;left:0;right:0;bottom:0;max-height:calc(100vh - 16px);z-index:15;touch-action:pan-y}
@@ -600,7 +612,23 @@ const STYLE = `
  .amap.edit main{flex-direction:column}
  .amap.edit #stage{flex:1 0 260px;min-height:260px}
  .amap.edit aside{display:flex;width:100%;max-width:100%;flex:0 1 auto;max-height:80vh;border-left:0;border-top:1px solid ${P.line};min-height:0}
+ .amap.view-tray{overflow:hidden}
+ .amap.view-tray main{flex:1 1 auto;min-height:0;overflow:hidden}
+ .amap.view-tray aside,.amap.edit.view-tray aside{display:flex;width:100%;max-width:100%;flex:1 1 auto;max-height:none;border-left:0;border-top:0;min-height:0}
  .amap #toast{position:fixed;top:auto;bottom:16px;max-width:calc(100% - 24px);max-height:calc(100vh - 32px);transform:translateX(-50%) translateY(6px)}
+}
+@media (max-width:600px){
+ .amap header{padding:4px 8px;min-height:0}
+ .amap header>*{margin:2px 4px 2px 0}
+ .amap header>*:last-child{margin-right:0}
+ .amap .brand .ttl{display:none}
+ .amap .chips{flex:1 0 calc(100% - 36px);width:auto;min-width:0;margin-right:0}
+ .amap .chips>span{margin:1px 10px 1px 0}
+ .amap header #sceneBtns,.amap header #sceneBtns>button,.amap header #bRfmap{display:none}
+ .amap header #bHermes{min-width:44px;width:44px;padding:0;justify-content:center}
+ .amap header #bHermes .htx,.amap header #bHermes .hico{display:none}
+ .amap header #bAllOff,.amap header #bEdit,.amap header #bDone{width:44px;min-width:44px;padding:0;justify-content:center}
+ .amap header #bAllOff>span,.amap header #bEdit>span,.amap header #bDone>span{display:none}
 }
 @media (max-height:480px){
  .amap.edit #tray{min-height:120px}
@@ -643,6 +671,10 @@ const SKELETON = `
     <div id="hint" tabindex="0"></div>
   </aside>
 </main>
+<nav id="bottomTabs" class="bottom-tabs" role="tablist" aria-label="View switcher">
+  <button id="tabMap" class="btab on" type="button" role="tab" aria-selected="true" aria-controls="stage" tabindex="0">Map</button>
+  <button id="tabTray" class="btab" type="button" role="tab" aria-selected="false" aria-controls="aside" tabindex="-1">Tray</button>
+</nav>
 <dialog id="dlgSettings">
   <b>Connection</b>
   <div id="connState" style="color:${P.dim};font-size:0.6875rem;margin:10px 0 2px"></div>
@@ -931,6 +963,8 @@ class MapCore {
     this.sheetRoom = null;
     this.sheetMode = null;
     this._draggingBar = null;
+    this._mobileTab = "map";
+    this._pendingPlaceLight = null;
     this.build();
     this.paint();
   }
@@ -978,6 +1012,7 @@ class MapCore {
     this.bindPointer();
     this.bindDialogs();
     this.bindTray();
+    this.bindBottomTabs();
     this._bindStageScrollGuard();
     this.clock();
     this.lastAct = Date.now();
@@ -997,6 +1032,7 @@ class MapCore {
   }
   destroy() {
     this._destroyed = true;
+    this._pendingPlaceLight = null;
     if (this._cancelTrayDrag) {
       this._cancelTrayDrag();
     }
@@ -3388,6 +3424,21 @@ class MapCore {
     });
     svg.addEventListener("pointerdown", (ev) => {
       if (ev.button === 2) return;
+      if (this.EDIT && this._pendingPlaceLight) {
+        this.act = {
+          kind: "bg",
+          pointerId: ev.pointerId,
+          e: null,
+          room: null,
+          sx: ev.clientX,
+          sy: ev.clientY,
+          t0: Date.now(),
+          armed: false,
+          moved: false
+        };
+        this.cap(svg, ev);
+        return;
+      }
       var vtxEl = this.EDIT && ev.target && ev.target.closest ? ev.target.closest(".vtx-group, rect.vtx, .vtx-hit") : null;
       var directVtx = this.EDIT && ev.target && ev.target.closest ? ev.target.closest("rect.vtx") : null;
       var lamp = ev.target && ev.target.closest ? ev.target.closest("g[data-light]") : null;
@@ -3598,6 +3649,10 @@ class MapCore {
       if (self._destroyed) return;
       if (a.moved) return;
       if (Date.now() - a.t0 > 700) return;
+      if (self.EDIT && self._pendingPlaceLight) {
+        self._placePendingLight(ev);
+        return;
+      }
       if (a.kind === "lamp") {
         if (self.EDIT) self.openLightSheet(a.e);
         else self.toggle(a.e);
@@ -4539,6 +4594,7 @@ class MapCore {
       ? (active === bEdit)
       : (active === bDone || active === bUndo || (tray && tray.contains && tray.contains(active)));
     this.EDIT = on;
+    this._clearPendingPlace();
     if (!on && this._cancelTrayDrag) {
       this._cancelTrayDrag();
     }
@@ -4930,7 +4986,10 @@ class MapCore {
         return;
       }
       if (key === "Escape") {
-        if (this.EDIT) this.setEdit(false);
+        if (this.EDIT && this._pendingPlaceLight) {
+          this._clearPendingPlace(true);
+          this.toast("placement canceled");
+        } else if (this.EDIT) this.setEdit(false);
         else this.closeSheet(true);
       }
       if ((key === "Delete" || key === "Backspace") && this.EDIT && this.selected) {
@@ -5010,25 +5069,155 @@ class MapCore {
       this.el("#dlgSettings").close();
     };
   }
+  isTrayTabActive() {
+    return this._mobileTab === "tray";
+  }
+  setMobileTab(tab) {
+    var next = tab === "tray" ? "tray" : "map";
+    this._mobileTab = next;
+    var isTray = next === "tray";
+    if (this.wrap && this.wrap.classList) {
+      this.wrap.classList.toggle("view-tray", isTray);
+    }
+    var tabMap = this.el ? this.el("#tabMap") : null;
+    var tabTray = this.el ? this.el("#tabTray") : null;
+    if (tabMap) {
+      if (tabMap.classList) tabMap.classList.toggle("on", !isTray);
+      tabMap.setAttribute("aria-selected", isTray ? "false" : "true");
+      tabMap.setAttribute("tabindex", isTray ? "-1" : "0");
+    }
+    if (tabTray) {
+      if (tabTray.classList) tabTray.classList.toggle("on", isTray);
+      tabTray.setAttribute("aria-selected", isTray ? "true" : "false");
+      tabTray.setAttribute("tabindex", isTray ? "0" : "-1");
+    }
+    if (isTray) {
+      this.closeSheet();
+    } else if (this.wrap) {
+      this.wrap.scrollTop = 0;
+    }
+  }
+  bindBottomTabs() {
+    var self = this;
+    var nav = this.el ? this.el("#bottomTabs") : null;
+    var tabMap = this.el ? this.el("#tabMap") : null;
+    var tabTray = this.el ? this.el("#tabTray") : null;
+    if (tabMap) {
+      tabMap.onclick = function() {
+        self.setMobileTab("map");
+      };
+    }
+    if (tabTray) {
+      tabTray.onclick = function() {
+        self.setMobileTab("tray");
+      };
+    }
+    if (nav) {
+      nav.addEventListener("keydown", function(ev) {
+        var key = ev && typeof ev.key === "string" ? ev.key : "";
+        var next = null;
+        if (key === "ArrowLeft" || key === "ArrowRight") {
+          next = self._mobileTab === "map" ? "tray" : "map";
+        } else if (key === "Home") {
+          next = "map";
+        } else if (key === "End") {
+          next = "tray";
+        }
+        if (!next) return;
+        if (ev.preventDefault) ev.preventDefault();
+        self.setMobileTab(next);
+        self._focusEl(next === "tray" ? tabTray : tabMap);
+      });
+    }
+  }
+  _clearPendingPlace(restoreHint) {
+    this._pendingPlaceLight = null;
+    if (this.wrap && this.wrap.classList) {
+      this.wrap.classList.remove("placing");
+    }
+    if (restoreHint && !this._destroyed) {
+      var hint = this.el ? this.el("#hint") : null;
+      if (hint) hint.textContent = this.EDIT ? HINT_EDIT : HINT_LIVE;
+    }
+  }
+  _startTapToPlace(lid) {
+    if (!this.EDIT || !lid) return;
+    var l = this.L && this.L.lights ? this.L.lights.find((x) => x.e === lid) : null;
+    if (!l) return;
+    this._pendingPlaceLight = lid;
+    if (this.wrap && this.wrap.classList) {
+      this.wrap.classList.add("placing");
+    }
+    this.setMobileTab("map");
+    var nm = this.nameFor(lid);
+    this.setHint(nm, P.ui, " \u2014 tap map to place (Esc to cancel)");
+    this.toast("Tap map to place " + nm);
+  }
+  _placePendingLight(ev) {
+    var lid = this._pendingPlaceLight;
+    if (!lid || !this.EDIT || this._destroyed) {
+      this._clearPendingPlace(true);
+      return;
+    }
+    var l = this.L && this.L.lights ? this.L.lights.find((x) => x.e === lid) : null;
+    this._clearPendingPlace(false);
+    if (!l) return;
+    var w = this.toWorld(ev);
+    var g = this.grid();
+    this.pushUndo();
+    l.x = Math.round(w.x / g) * g;
+    l.y = Math.round(w.y / g) * g;
+    this.save();
+    this.paint();
+    var hint = this.el ? this.el("#hint") : null;
+    if (hint) hint.textContent = HINT_EDIT;
+    var r = this.roomAt(l.x, l.y);
+    this.toast("Placed " + this.nameFor(l.e) + (r ? " in " + r.name : ""));
+  }
+  _focusFixtureFromTray(lid) {
+    if (!lid) return;
+    if (this.isTrayTabActive()) {
+      this.setMobileTab("map");
+      var entry = this._lampEls && this._lampEls[lid];
+      if (entry && entry.g) {
+        this._focusEl(entry.g);
+      }
+    }
+    this.openLightSheet(lid);
+  }
   bindTray() {
     var self = this;
     var tray = this.el("#tray");
     tray.addEventListener("click", (ev) => {
       const it = ev.target.closest(".item[data-light]");
-      if (it && !this.EDIT) this.openLightSheet(it.dataset.light);
+      if (!it) return;
+      if (!this.EDIT) {
+        this._focusFixtureFromTray(it.dataset.light);
+        return;
+      }
+      if (this.isTrayTabActive() && !["BUTTON", "INPUT"].includes(ev.target.tagName)) {
+        this._startTapToPlace(it.dataset.light);
+      }
     });
     tray.addEventListener("keydown", function(ev) {
-      if (self.EDIT) return;
       var key = ev && typeof ev.key === "string" ? ev.key : "";
       var isActivate = key === "Enter" || key === " " || key === "Spacebar" || (!key && ev && (ev.keyCode === 13 || ev.keyCode === 32));
       if (!isActivate) return;
       var it = ev && ev.target && ev.target.closest ? ev.target.closest(".item[data-light]") : null;
       if (!it) return;
+      if (self.EDIT) {
+        if (!self.isTrayTabActive()) return;
+        var tag = ev.target && ev.target.tagName ? ev.target.tagName.toUpperCase() : "";
+        if (tag === "BUTTON" || tag === "INPUT") return;
+        if (ev.preventDefault) ev.preventDefault();
+        self._startTapToPlace(it.dataset.light);
+        return;
+      }
       if (ev.preventDefault) ev.preventDefault();
-      self.openLightSheet(it.dataset.light);
+      self._focusFixtureFromTray(it.dataset.light);
     });
     this.el("#tray").addEventListener("pointerdown", (ev) => {
-      if (!this.EDIT || this._destroyed) return;
+      if (!this.EDIT || this._destroyed || this.isTrayTabActive()) return;
       const it = ev.target.closest(".item[data-light]");
       if (!it || ["BUTTON", "INPUT"].includes(ev.target.tagName)) return;
       const l = this.L.lights.find((x) => x.e === it.dataset.light);
