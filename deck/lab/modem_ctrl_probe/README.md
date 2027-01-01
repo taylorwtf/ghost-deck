@@ -28,9 +28,10 @@ status without disturbing `rild`, `qmuxd`, `/dev/diag`, `lte_watch.py`,
   cleanly with `STANDBY_LOCK_CONTENDED` on contention.
 - **`/proc` open-FD contention guard**: Any exclusive character device node held by
   `rild`, `qmuxd`, `lte_watch.py`, or any other process is skipped with
-  `STANDBY_NODE_BUSY`. Shared `qmuxd`-held Unix domain sockets (`qmux_socket`) remain
-  connectable for read-only QMI client sessions (or report `STANDBY_NO_LISTENER` if no
-  listener is active).
+  `STANDBY_NODE_BUSY`. Android `qmuxd` Unix domain sockets (`qmux_socket`) are
+  inventoried passively in Stage 1 and gated as `STANDBY_UNSUPPORTED` in Stage 2
+  without connecting or sending raw QMUX frames until `qmuxd` IPC framing is
+  confirmed.
 - **Strict read-only AT allowlist**: Only `AT`, `ATI`, `AT+CGMR`, `AT+CSQ`, and
   `AT+CFUN?` are permitted. Any mutating, chained, or unknown command (e.g.,
   `AT+CFUN=`, `AT+COPS=`, `AT$QCNV`) raises `ValueError`. Each query is bounded to

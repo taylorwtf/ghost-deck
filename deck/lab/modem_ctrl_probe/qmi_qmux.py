@@ -70,6 +70,11 @@ QMI_NAS_GET_SERVING_SYSTEM = 0x0024
 # Standard QMI Result TLV type.
 QMI_TLV_RESULT = 0x02
 
+QMUX_SOCKET_UNSUPPORTED_REASON = (
+    "qmuxd IPC framing is not enabled for qmux_socket endpoints; "
+    "raw QMUX 0x01 frames are only supported on /dev/smdcntl* character devices"
+)
+
 DMS_OPERATING_MODES: Dict[int, str] = {
     0: "online",
     1: "low_power",
@@ -293,8 +298,8 @@ def parse_nas_signal_strength(decoded: Dict[str, object]) -> Dict[str, object]:
         rssi_dbm = sig_val
         radio_interface = NAS_RADIO_INTERFACES.get(rat_code, f"RAT_0x{rat_code:02X}")
 
-    if ok and 0x14 in tlvs and len(tlvs[0x14]) >= 2:
-        rsrq_val, _ = struct.unpack_from("<bB", tlvs[0x14], 0)
+    if ok and 0x16 in tlvs and len(tlvs[0x16]) >= 2:
+        rsrq_val, _ = struct.unpack_from("<bB", tlvs[0x16], 0)
         rsrq_db = rsrq_val
 
     if ok and 0x18 in tlvs and len(tlvs[0x18]) >= 2:
@@ -672,22 +677,33 @@ def probe_qmi_endpoint(
     timeout: float = DEFAULT_QMI_TIMEOUT,
     stop_event: Optional[threading.Event] = None,
 ) -> Dict[str, object]:
-    """Connect to an uncontested QMI char device or ``qmuxd`` Unix socket and probe."""
+    """Connect to an uncontested ``/dev/smdcntl*`` QMI char device and probe.
+
+    Android ``qmuxd`` Unix sockets (``is_unix_socket=True``) require vendor IPC
+    headers rather than raw QMUX ``0x01`` frames, so they return
+    ``STANDBY_UNSUPPORTED`` without connecting or writing frames.
+    """
+    if is_unix_socket:
+        return {
+            "path": path,
+            "protocol": "QMI_QMUX",
+            "status": STANDBY_UNSUPPORTED,
+            "raw_excerpts": {},
+            "parsed_telemetry": {
+                "verified": False,
+                "dms_device_rev": None,
+                "dms_operating_mode": None,
+                "nas_serving_system": None,
+                "nas_signal_strength": None,
+            },
+            "errors": [QMUX_SOCKET_UNSUPPORTED_REASON],
+            "client_ids_released": [],
+        }
+
     transport: Optional[QmuxTransport] = None
     try:
-        if is_unix_socket:
-            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            sock.settimeout(timeout)
-            try:
-                sock.connect(path)
-                sock.setblocking(False)
-            except OSError:
-                sock.close()
-                raise
-            transport = QmuxTransport(sock=sock)
-        else:
-            fd = os.open(path, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
-            transport = QmuxTransport(fd=fd)
+        fd = os.open(path, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+        transport = QmuxTransport(fd=fd)
     except OSError as exc:
         standby = _errno_to_standby(exc.errno or errno.EIO)
         return {
