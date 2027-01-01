@@ -52,16 +52,20 @@ end-to-end harness to:
   mismatch, non-zero `BUILD_RC`, missing `overlay.d`/Magisk ramdisk entries, or
   missing/corrupt stock `boot.img` backup before touching `fastboot`.
 
-## Tier-1 Kconfig Scope (`tier1.fragment`)
+## Tier-1 Kconfig Scope (`tier1.fragment` + `profiles/*.fragment`)
 
-Enabled (`=y`):
+Base built-in profile (`tier1.fragment`, `=y` only):
 - `CONFIG_MODULES=y`, `CONFIG_MODULE_UNLOAD=y`, `CONFIG_MODVERSIONS=y`
 - `CONFIG_FUNCTION_TRACER=y`, `CONFIG_FUNCTION_GRAPH_TRACER=y`,
   `CONFIG_FTRACE_SYSCALLS=y`, `CONFIG_STACK_TRACER=y`
-- `CONFIG_NF_TABLES=y`
+- `CONFIG_NF_TABLES=y` + `CONFIG_NF_TABLES_{INET,IPV4,IPV6}=y` + core `CONFIG_NFT_*=y`
 - `CONFIG_VETH=y`
 - `CONFIG_VXLAN=y`
-- `CONFIG_USB_CONFIGFS=y`
+- `CONFIG_USB_CONFIGFS=y` + non-forbidden `CONFIG_USB_CONFIGFS_*=y`
+
+Composable modular driver profiles (`profiles/*.fragment`, `=m`):
+- `profiles/usb-serial.fragment`: `ftdi_sio`, `cp210x`, `pl2303`, `ch341`, `cdc_acm`
+- `profiles/rf-dongles.fragment`: `ATH9K_HTC`, `RTL28XXU`
 
 Explicitly rejected by `kconfig.py`:
 - `CONFIG_KPROBES*` / `CONFIG_KPROBE_EVENTS` / `CONFIG_OPTPROBES`
@@ -72,16 +76,27 @@ Explicitly rejected by `kconfig.py`:
 
 ## Operator Workflow
 
-### 1. Validate Kconfig Fragment (Host)
+### 1. Validate Kconfig Fragment + Modular Profile (Host)
 ```sh
-python3 deck/lab/kernel_tier1/kconfig.py --fragment deck/lab/kernel_tier1/tier1.fragment
+python3 deck/lab/kernel_tier1/kconfig.py \
+  --fragment deck/lab/kernel_tier1/tier1.fragment \
+  --profile deck/lab/kernel_tier1/profiles/usb-serial.fragment
 ```
 
 ### 2. Build on DEATHSTAR (Offline Local Checkout)
 ```sh
+# Minimal Gate 1 build with low-risk USB serial modules:
 DECK_LAB_KERNEL_TIER1=1 sh deck/lab/kernel_tier1/build_tier1.sh \
   --kernel-src /root/legend/lukaspieper-msm8953 \
-  --out-dir /root/tier1-out
+  --out-dir /root/tier1-out \
+  --module-profile usb-serial
+
+# Optional RF dongle modules (independently composable):
+DECK_LAB_KERNEL_TIER1=1 sh deck/lab/kernel_tier1/build_tier1.sh \
+  --kernel-src /root/legend/lukaspieper-msm8953 \
+  --out-dir /root/tier1-out-rf \
+  --module-profile usb-serial \
+  --module-profile rf-dongles
 ```
 
 ### 3. Verify `Image.gz-dtb` and `tbx704-msm8953-qrd.dtb`
@@ -106,13 +121,21 @@ DECK_LAB_KERNEL_TIER1=1 sh deck/lab/kernel_tier1/swap_boot_kernel.sh \
   --out /root/tier1-out/tier1-boot.img
 ```
 
-### 5. Boot Test & On-Device Audit
+### 5. Boot Test, On-Device Audit & Gate 3 `.ko` Probe
 Prefer non-destructive RAM boot if supported by the TB-X704V bootloader; otherwise
 flash during a maintenance window with the verified rollback backup ready:
 ```sh
 fastboot boot /root/tier1-out/tier1-boot.img
-# On-device post-boot audit:
+# On-device post-boot audit (Gate 2):
 DECK_LAB_KERNEL_TIER1=1 python3 /root/deck/lab/kernel_tier1/audit_probe.py
+
+# Gate 3 single-.ko vermagic preflight (dry-run default):
+DECK_LAB_KERNEL_TIER1=1 sh /root/deck/lab/kernel_tier1/gate3_module_probe.sh \
+  --ko /data/local/tmp/ftdi_sio.ko
+
+# Gate 3 live insmod/rmmod cycle:
+DECK_LAB_KERNEL_TIER1=1 sh /root/deck/lab/kernel_tier1/gate3_module_probe.sh \
+  --ko /data/local/tmp/ftdi_sio.ko --execute
 ```
 
 ### 6. One-Command Rollback

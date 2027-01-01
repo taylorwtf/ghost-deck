@@ -1,0 +1,12 @@
+# TB-X704V (MSM8953 / 3.18.140) Modular Driver Profile: rf-dongles
+# Optional RF USB dongle in-tree .ko modules (Atheros AR9271 + RTL2832U).
+# Compose independently on top of deck/lab/kernel_tier1/tier1.fragment via:
+#   build_tier1.sh --module-profile rf-dongles
+
+CONFIG_MAC80211=m
+CONFIG_ATH_COMMON=m
+CONFIG_ATH9K_HTC=m
+CONFIG_MEDIA_SUPPORT=y
+CONFIG_MEDIA_USB_SUPPORT=y
+CONFIG_DVB_USB_V2=m
+CONFIG_DVB_USB_RTL28XXU=m

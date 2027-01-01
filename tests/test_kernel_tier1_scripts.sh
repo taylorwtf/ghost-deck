@@ -138,11 +138,87 @@ case "\$TARGET" in
       printf 'drivers/net/wireless/prima/CORE/HDD/src/wlan_hdd_main.c:42:1: error: simulated gcc-14 wall\n' >&2
       exit "\${MOCK_MAKE_RC}"
     fi
-    mkdir -p "\$OUT_B/arch/arm64/boot/dts/qcom" "\$OUT_B/drivers/usb/serial" "\$OUT_B/include/config"
+    mkdir -p "\$OUT_B/arch/arm64/boot/dts/qcom" "\$OUT_B/include/config"
     cp "$VALID_IMG" "\$OUT_B/arch/arm64/boot/Image.gz-dtb"
     cp "$VALID_DTB" "\$OUT_B/arch/arm64/boot/dts/qcom/tbx704-msm8953-qrd.dtb"
-    printf 'ELF_KO_SYNTHETIC' > "\$OUT_B/drivers/usb/serial/ftdi_sio.ko"
-    printf '%s\n' "\${MOCK_KERNEL_RELEASE:-3.18.140-lineageos-gf21bb40e154a}" > "\$OUT_B/include/config/kernel.release"
+    _krel="\${MOCK_KERNEL_RELEASE:-3.18.140-lineageos-gf21bb40e154a}"
+    printf '%s\n' "\$_krel" > "\$OUT_B/include/config/kernel.release"
+    python3 - "\$OUT_B" "\$_krel" "\${MOCK_KO_VERMAGIC:-}" "\${MOCK_OMIT_SYMVERS:-0}" <<'PYEOF'
+import os, re, struct, sys
+from pathlib import Path
+
+out_b = Path(sys.argv[1])
+krel = sys.argv[2]
+vm_override = sys.argv[3]
+omit_symvers = sys.argv[4] == "1"
+
+cfg_path = out_b / ".config"
+mod_flags = {}
+if cfg_path.is_file():
+    for raw in cfg_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw.strip()
+        m_not = re.match(r"^#\s*(CONFIG_[A-Za-z0-9_]+)\s+is\s+not\s+set\s*$", line)
+        if m_not:
+            mod_flags[m_not.group(1)] = "n"
+            continue
+        m_set = re.match(r"^(CONFIG_[A-Za-z0-9_]+)=(.+)$", line)
+        if m_set:
+            mod_flags[m_set.group(1)] = m_set.group(2).strip()
+
+flag_to_ko = {
+    "CONFIG_USB_SERIAL_FTDI_SIO": "drivers/usb/serial/ftdi_sio.ko",
+    "CONFIG_USB_SERIAL_CP210X": "drivers/usb/serial/cp210x.ko",
+    "CONFIG_USB_SERIAL_PL2303": "drivers/usb/serial/pl2303.ko",
+    "CONFIG_USB_SERIAL_CH341": "drivers/usb/serial/ch341.ko",
+    "CONFIG_USB_ACM": "drivers/usb/class/cdc_acm.ko",
+    "CONFIG_MAC80211": "net/mac80211/mac80211.ko",
+    "CONFIG_ATH_COMMON": "drivers/net/wireless/ath/ath.ko",
+    "CONFIG_ATH9K_HTC": "drivers/net/wireless/ath/ath9k/ath9k_htc.ko",
+    "CONFIG_DVB_USB_V2": "drivers/media/usb/dvb-usb-v2/dvb_usb_v2.ko",
+    "CONFIG_DVB_USB_RTL28XXU": "drivers/media/usb/dvb-usb-v2/dvb-usb-rtl28xxu.ko",
+}
+
+def make_minimal_elf64_ko(vermagic_str: str) -> bytes:
+    shstrtab = b"\x00.shstrtab\x00.modinfo\x00"
+    modinfo = f"vermagic={vermagic_str}\x00license=GPL\x00".encode("utf-8")
+    shstr_off = 64
+    modinfo_off = shstr_off + len(shstrtab)
+    pad = (8 - (modinfo_off + len(modinfo)) % 8) % 8
+    shoff = modinfo_off + len(modinfo) + pad
+
+    e_ident = b"\x7fELF\x02\x01\x01" + b"\x00" * 9
+    ehdr = e_ident + struct.pack(
+        "<HHIQQQIHHHHHH",
+        1, 183, 1, 0, 0, shoff, 0, 64, 0, 0, 64, 3, 1
+    )
+    sh_null = struct.pack("<IIQQQQIIQQ", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    sh_str = struct.pack("<IIQQQQIIQQ", 1, 3, 0, 0, shstr_off, len(shstrtab), 0, 0, 1, 0)
+    sh_mod = struct.pack("<IIQQQQIIQQ", 11, 1, 0, 0, modinfo_off, len(modinfo), 0, 0, 1, 0)
+    return ehdr + shstrtab + modinfo + (b"\x00" * pad) + sh_null + sh_str + sh_mod
+
+vm_rel = vm_override if vm_override else krel
+vm_full = f"{vm_rel} SMP preempt mod_unload modversions aarch64"
+elf_blob = make_minimal_elf64_ko(vm_full)
+
+emitted = 0
+for flag, val in sorted(mod_flags.items()):
+    if val != "m":
+        continue
+    rel_ko = flag_to_ko.get(flag)
+    if rel_ko is None:
+        slug = flag.replace("CONFIG_", "").lower()
+        rel_ko = f"drivers/misc/{slug}.ko"
+    dest = out_b / rel_ko
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_bytes(elf_blob)
+    emitted += 1
+
+if emitted > 0 and not omit_symvers:
+    (out_b / "Module.symvers").write_text(
+        "0x12345678\tusb_serial_register_drivers\tdrivers/usb/serial/usbserial\tEXPORT_SYMBOL_GPL\n",
+        encoding="utf-8",
+    )
+PYEOF
     exit 0
     ;;
 esac
@@ -346,25 +422,97 @@ RC=$?
 assert_eq "build_tier1 propagates BUILD_RC=2" "2" "$RC"
 assert_contains "build_tier1 BUILD_RC=2 captures compiler diagnostic" "$OUT" "simulated gcc-14 wall"
 
-# Successful build with exact 252,059-byte DTB and .ko artifact
+# Successful build with exact 252,059-byte DTB and usb-serial .ko artifacts
 OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/build_tier1.sh" \
   --kernel-src "$KSRC" --out-dir "$TMPDIR_ROOT/bout_ok" \
+  --module-profile usb-serial \
   --git-bin "$MOCK_BIN/mock_git" --make-bin "$MOCK_BIN/mock_make" \
   --cross-compile "$MOCK_BIN/mock_aarch64-linux-gnu-")
 RC=$?
 assert_eq "build_tier1 valid build exits 0" "0" "$RC"
 assert_contains "build_tier1 valid build status PASS" "$OUT" '"status":"PASS"'
 assert_contains "build_tier1 valid build lists .ko artifact" "$OUT" 'ftdi_sio.ko'
+assert_contains "build_tier1 valid build verifies vermagic" "$OUT" '"vermagic_verified":true'
 assert_eq "build_tier1 writes build_manifest.json" "1" "$([ -f "$TMPDIR_ROOT/bout_ok/build_manifest.json" ] && echo 1 || echo 0)"
+assert_eq "build_tier1 archives Module.symvers" "1" "$([ -f "$TMPDIR_ROOT/bout_ok/Module.symvers" ] && echo 1 || echo 0)"
 assert_contains "build_tier1 manifest records kernel_release" "$OUT" '"kernel_release":"3.18.140-lineageos-gf21bb40e154a"'
 assert_contains "build_tier1 manifest records base_commit" "$OUT" '"base_commit":"f21bb40e154a1111222233334444555566667777"'
 assert_contains "build_tier1 manifest records git_dirty false" "$OUT" '"git_dirty":false'
+
+# Zero-module build without --module-profile must fail closed (ko_count == 0)
+OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/build_tier1.sh" \
+  --kernel-src "$KSRC" --out-dir "$TMPDIR_ROOT/bout_zero_ko" \
+  --git-bin "$MOCK_BIN/mock_git" --make-bin "$MOCK_BIN/mock_make" \
+  --cross-compile "$MOCK_BIN/mock_aarch64-linux-gnu-")
+RC=$?
+assert_eq "build_tier1 zero-module build fails closed" "1" "$RC"
+assert_contains "build_tier1 zero-module build status FAIL" "$OUT" '"status":"FAIL"'
+assert_contains "build_tier1 zero-module build reason ZERO_KO_MODULES" "$OUT" '"reason":"ZERO_KO_MODULES"'
+assert_contains "build_tier1 zero-module build records ko_count 0" "$OUT" '"ko_count":0'
+
+# Multi-profile build with merge_config.sh merges usb-serial + rf-dongles and archives Module.symvers
+KSRC_MERGE="$TMPDIR_ROOT/fake_kernel_src_merge"
+mkdir -p "$KSRC_MERGE/scripts/kconfig"
+MERGE_LOG="$TMPDIR_ROOT/merge_config_calls.log"
+cat > "$KSRC_MERGE/scripts/kconfig/merge_config.sh" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >> "$MERGE_LOG"
+# -m -O <build_dir> <base_cfg> <frag1> [frag2...]
+shift 3
+base_cfg="\$1"
+shift
+for f in "\$@"; do
+  printf '\n' >> "\$base_cfg"
+  cat "\$f" >> "\$base_cfg"
+done
+EOF
+chmod 755 "$KSRC_MERGE/scripts/kconfig/merge_config.sh"
+
+OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/build_tier1.sh" \
+  --kernel-src "$KSRC_MERGE" --out-dir "$TMPDIR_ROOT/bout_multi_profile" \
+  --module-profile usb-serial --module-profile rf-dongles \
+  --git-bin "$MOCK_BIN/mock_git" --make-bin "$MOCK_BIN/mock_make" \
+  --cross-compile "$MOCK_BIN/mock_aarch64-linux-gnu-")
+RC=$?
+assert_eq "build_tier1 multi-profile build exits 0" "0" "$RC"
+assert_contains "build_tier1 multi-profile status PASS" "$OUT" '"status":"PASS"'
+assert_contains "build_tier1 multi-profile includes ftdi_sio.ko" "$OUT" 'ftdi_sio.ko'
+assert_contains "build_tier1 multi-profile includes ath9k_htc.ko" "$OUT" 'ath9k_htc.ko'
+assert_contains "build_tier1 multi-profile includes dvb-usb-rtl28xxu.ko" "$OUT" 'dvb-usb-rtl28xxu.ko'
+assert_contains "build_tier1 multi-profile invokes merge_config.sh with usb-serial" "$(cat "$MERGE_LOG")" 'usb-serial.fragment'
+assert_contains "build_tier1 multi-profile invokes merge_config.sh with rf-dongles" "$(cat "$MERGE_LOG")" 'rf-dongles.fragment'
+assert_eq "build_tier1 multi-profile archives Module.symvers" "1" "$([ -f "$TMPDIR_ROOT/bout_multi_profile/Module.symvers" ] && echo 1 || echo 0)"
+
+# ELF .modinfo vermagic mismatch must fail closed
+OUT=$(DECK_LAB_KERNEL_TIER1=1 MOCK_KO_VERMAGIC="4.9.337-mismatch" sh "$LAB_DIR/build_tier1.sh" \
+  --kernel-src "$KSRC" --out-dir "$TMPDIR_ROOT/bout_bad_vermagic" \
+  --module-profile usb-serial \
+  --git-bin "$MOCK_BIN/mock_git" --make-bin "$MOCK_BIN/mock_make" \
+  --cross-compile "$MOCK_BIN/mock_aarch64-linux-gnu-")
+RC=$?
+assert_eq "build_tier1 vermagic mismatch fails closed" "1" "$RC"
+assert_contains "build_tier1 vermagic mismatch status FAIL" "$OUT" '"status":"FAIL"'
+assert_contains "build_tier1 vermagic mismatch reason VERMAGIC_MISMATCH" "$OUT" '"reason":"VERMAGIC_MISMATCH"'
+assert_contains "build_tier1 vermagic mismatch records vermagic_verified false" "$OUT" '"vermagic_verified":false'
+
+# Symlinked --module-profile must be refused
+SYM_PROFILE="$TMPDIR_ROOT/sym_profile.fragment"
+ln -s "$LAB_DIR/profiles/usb-serial.fragment" "$SYM_PROFILE"
+OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/build_tier1.sh" \
+  --kernel-src "$KSRC" --out-dir "$TMPDIR_ROOT/bout_sym_profile" \
+  --module-profile "$SYM_PROFILE" \
+  --git-bin "$MOCK_BIN/mock_git" --make-bin "$MOCK_BIN/mock_make" \
+  --cross-compile "$MOCK_BIN/mock_aarch64-linux-gnu-" 2>&1)
+RC=$?
+assert_eq "build_tier1 refuses symlinked --module-profile" "1" "$RC"
+assert_contains "build_tier1 symlinked --module-profile error" "$OUT" "refusing symlink"
 
 # Quoted multi-flag KCFLAGS and HOSTCFLAGS via --extra-make-args delivered intact to all 3 make stages
 MAKE_ARGV_LOG="$TMPDIR_ROOT/make_argv_extra.log"
 : > "$MAKE_ARGV_LOG"
 OUT=$(DECK_LAB_KERNEL_TIER1=1 MOCK_MAKE_ARGV_LOG="$MAKE_ARGV_LOG" sh "$LAB_DIR/build_tier1.sh" \
   --kernel-src "$KSRC" --out-dir "$TMPDIR_ROOT/bout_extra_args" \
+  --module-profile usb-serial \
   --git-bin "$MOCK_BIN/mock_git" --make-bin "$MOCK_BIN/mock_make" \
   --cross-compile "$MOCK_BIN/mock_aarch64-linux-gnu-" \
   --extra-make-args 'KCFLAGS="-Wno-error=incompatible-pointer-types -Wno-error=int-conversion" HOSTCFLAGS="-std=gnu11 -O2"')
@@ -406,6 +554,7 @@ MAKE_ARGV_LOG2="$TMPDIR_ROOT/make_argv_repeatable.log"
 : > "$MAKE_ARGV_LOG2"
 OUT=$(DECK_LAB_KERNEL_TIER1=1 MOCK_MAKE_ARGV_LOG="$MAKE_ARGV_LOG2" sh "$LAB_DIR/build_tier1.sh" \
   --kernel-src "$KSRC" --out-dir "$TMPDIR_ROOT/bout_make_arg" \
+  --module-profile usb-serial \
   --git-bin "$MOCK_BIN/mock_git" --make-bin "$MOCK_BIN/mock_make" \
   --cross-compile "$MOCK_BIN/mock_aarch64-linux-gnu-" \
   --make-arg 'KCFLAGS=-Wno-error=incompatible-pointer-types -Wno-error=int-conversion' \
@@ -459,6 +608,7 @@ OUT=$(DECK_LAB_KERNEL_TIER1=1 \
   MOCK_KERNEL_RELEASE="3.18.140-lineageos-g1234abcd5678" \
   sh "$LAB_DIR/build_tier1.sh" \
   --kernel-src "$KSRC" --out-dir "$TMPDIR_ROOT/bout_descendant" \
+  --module-profile usb-serial \
   --git-bin "$MOCK_BIN/mock_git" --make-bin "$MOCK_BIN/mock_make" \
   --cross-compile "$MOCK_BIN/mock_aarch64-linux-gnu-")
 RC=$?
@@ -481,6 +631,7 @@ OUT=$(DECK_LAB_KERNEL_TIER1=1 MOCK_GIT_STATUS=" M drivers/net/wireless/prima/foo
   MOCK_KERNEL_RELEASE="3.18.140-lineageos-gf21bb40e154a-dirty" \
   sh "$LAB_DIR/build_tier1.sh" \
   --kernel-src "$KSRC" --out-dir "$TMPDIR_ROOT/bout_dirty_ok" \
+  --module-profile usb-serial \
   --git-bin "$MOCK_BIN/mock_git" --make-bin "$MOCK_BIN/mock_make" \
   --cross-compile "$MOCK_BIN/mock_aarch64-linux-gnu-" --allow-dirty)
 RC=$?
@@ -507,6 +658,7 @@ HEAD_SHA=$(git -C "$REAL_GIT_SRC" rev-parse HEAD)
 OUT=$(DECK_LAB_KERNEL_TIER1=1 MOCK_KERNEL_RELEASE="3.18.140-lineageos-g$(printf '%s' "$HEAD_SHA" | cut -c1-12)" \
   sh "$LAB_DIR/build_tier1.sh" \
   --kernel-src "$REAL_GIT_SRC" --out-dir "$TMPDIR_ROOT/bout_realgit_clean" \
+  --module-profile usb-serial \
   --expected-commit "$BASE_PREFIX" --make-bin "$MOCK_BIN/mock_make" \
   --cross-compile "$MOCK_BIN/mock_aarch64-linux-gnu-")
 RC=$?
@@ -531,6 +683,7 @@ EOF
 chmod 755 "$MOCK_BIN/mock_git_hash_only"
 OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/build_tier1.sh" \
   --kernel-src "$KSRC" --out-dir "$TMPDIR_ROOT/bout_hashonly" \
+  --module-profile usb-serial \
   --git-bin "$MOCK_BIN/mock_git_hash_only" --make-bin "$MOCK_BIN/mock_make" \
   --cross-compile "$MOCK_BIN/mock_aarch64-linux-gnu-" --allow-dirty)
 RC=$?
@@ -661,6 +814,7 @@ done
 # Uppercase --expected-commit prefix matches lowercase git merge-base output
 OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/build_tier1.sh" \
   --kernel-src "$KSRC" --out-dir "$TMPDIR_ROOT/bout_upper_commit" \
+  --module-profile usb-serial \
   --expected-commit "F21BB40E154A" \
   --git-bin "$MOCK_BIN/mock_git" --make-bin "$MOCK_BIN/mock_make" \
   --cross-compile "$MOCK_BIN/mock_aarch64-linux-gnu-")
@@ -673,6 +827,7 @@ assert_contains "build_tier1 uppercase --expected-commit records base_commit" "$
 OUT=$(DECK_LAB_KERNEL_TIER1=1 MOCK_GIT_MERGE_BASE="F21BB40E154A1111222233334444555566667777" \
   sh "$LAB_DIR/build_tier1.sh" \
   --kernel-src "$KSRC" --out-dir "$TMPDIR_ROOT/bout_upper_merge_base" \
+  --module-profile usb-serial \
   --expected-commit "f21bb40e154a" \
   --git-bin "$MOCK_BIN/mock_git" --make-bin "$MOCK_BIN/mock_make" \
   --cross-compile "$MOCK_BIN/mock_aarch64-linux-gnu-")
@@ -1429,6 +1584,7 @@ NORMAL_BOUT_SLASH="$TMPDIR_ROOT/bout_trailing_slash_ok"
 mkdir -p "$NORMAL_BOUT_SLASH"
 OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/build_tier1.sh" \
   --kernel-src "$KSRC/" --out-dir "$NORMAL_BOUT_SLASH/" \
+  --module-profile usb-serial \
   --git-bin "$MOCK_BIN/mock_git" --make-bin "$MOCK_BIN/mock_make" \
   --cross-compile "$MOCK_BIN/mock_aarch64-linux-gnu-")
 RC=$?
@@ -1450,6 +1606,130 @@ OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/rollback_boot.sh" \
 RC=$?
 assert_eq "rollback_boot accepts normal --backup-dir with trailing slash" "0" "$RC"
 assert_contains "rollback_boot trailing-slash normal --backup-dir status READY" "$OUT" '"status":"READY"'
+
+# ==============================================================================
+# 4. gate3_module_probe.sh tests
+# ==============================================================================
+G3_DIR="$TMPDIR_ROOT/gate3"
+mkdir -p "$G3_DIR/pstore_clean" "$G3_DIR/pstore_dirty"
+G3_KO_OK="$TMPDIR_ROOT/bout_ok/build/drivers/usb/serial/ftdi_sio.ko"
+G3_KO_BAD="$TMPDIR_ROOT/bout_bad_vermagic/build/drivers/usb/serial/ftdi_sio.ko"
+G3_PROC_VER="$G3_DIR/proc_version"
+G3_PROC_MODS="$G3_DIR/proc_modules"
+G3_KMOD_LOG="$G3_DIR/kmod_calls.log"
+
+printf 'Linux version 3.18.140-lineageos-gf21bb40e154a (builder@deathstar) #1 SMP PREEMPT\n' > "$G3_PROC_VER"
+printf 'wlan 4194304 0 - Live 0xffffffbffc000000\n' > "$G3_PROC_MODS"
+printf 'Kernel panic - not syncing\n' > "$G3_DIR/pstore_dirty/console-ramoops-0"
+
+cat > "$MOCK_BIN/mock_insmod" <<EOF
+#!/bin/sh
+printf 'insmod %s\n' "\$1" >> "$G3_KMOD_LOG"
+_b=\$(basename -- "\$1")
+_m=\$(printf '%s' "\${_b%.ko}" | tr '-' '_')
+printf '%s 45056 0 - Live 0xffffffbffc400000\n' "\$_m" >> "$G3_PROC_MODS"
+exit 0
+EOF
+
+cat > "$MOCK_BIN/mock_rmmod" <<EOF
+#!/bin/sh
+printf 'rmmod %s\n' "\$1" >> "$G3_KMOD_LOG"
+python3 - "$G3_PROC_MODS" "\$1" <<'PYEOF'
+import sys
+from pathlib import Path
+p = Path(sys.argv[1])
+target = sys.argv[2].replace("-", "_")
+lines = [l for l in p.read_text(encoding="utf-8").splitlines() if not (l.split() and l.split()[0].replace("-", "_") == target)]
+p.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+PYEOF
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/mock_insmod" "$MOCK_BIN/mock_rmmod"
+
+# Opt-in disabled -> STANDBY
+OUT=$(sh "$LAB_DIR/gate3_module_probe.sh" --ko "$G3_KO_OK")
+RC=$?
+assert_eq "gate3_module_probe opt-in disabled exits 0" "0" "$RC"
+assert_contains "gate3_module_probe opt-in disabled reports STANDBY" "$OUT" "STANDBY_OPT_IN_DISABLED"
+
+# Missing /proc/version -> STANDBY
+OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/gate3_module_probe.sh" \
+  --ko "$G3_KO_OK" --proc-version "$G3_DIR/missing_ver" --proc-modules "$G3_PROC_MODS" --allow-standby)
+RC=$?
+assert_eq "gate3_module_probe missing /proc/version --allow-standby exits 0" "0" "$RC"
+assert_contains "gate3_module_probe missing /proc/version reports STANDBY" "$OUT" "STANDBY_PROC_VERSION_MISSING"
+
+# Missing /proc/modules -> STANDBY
+OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/gate3_module_probe.sh" \
+  --ko "$G3_KO_OK" --proc-version "$G3_PROC_VER" --proc-modules "$G3_DIR/missing_mods")
+RC=$?
+assert_eq "gate3_module_probe missing /proc/modules exits 2" "2" "$RC"
+assert_contains "gate3_module_probe missing /proc/modules reports STANDBY" "$OUT" "STANDBY_PROC_MODULES_MISSING"
+
+# Default dry-run verifies vermagic without invoking insmod/rmmod
+: > "$G3_KMOD_LOG"
+OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/gate3_module_probe.sh" \
+  --ko "$G3_KO_OK" --proc-version "$G3_PROC_VER" --proc-modules "$G3_PROC_MODS" \
+  --pstore-dir "$G3_DIR/pstore_clean" \
+  --insmod-bin "$MOCK_BIN/mock_insmod" --rmmod-bin "$MOCK_BIN/mock_rmmod")
+RC=$?
+assert_eq "gate3_module_probe default dry-run exits 0" "0" "$RC"
+assert_contains "gate3_module_probe dry-run status DRY_RUN_PASS" "$OUT" '"status":"DRY_RUN_PASS"'
+assert_contains "gate3_module_probe dry-run vermagic_match true" "$OUT" '"vermagic_match":true'
+assert_contains "gate3_module_probe dry-run executed false" "$OUT" '"executed":false'
+assert_eq "gate3_module_probe dry-run does not invoke insmod/rmmod" "" "$(cat "$G3_KMOD_LOG")"
+
+# Vermagic mismatch rejected
+OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/gate3_module_probe.sh" \
+  --ko "$G3_KO_BAD" --proc-version "$G3_PROC_VER" --proc-modules "$G3_PROC_MODS" \
+  --pstore-dir "$G3_DIR/pstore_clean" \
+  --insmod-bin "$MOCK_BIN/mock_insmod" --rmmod-bin "$MOCK_BIN/mock_rmmod" --execute)
+RC=$?
+assert_eq "gate3_module_probe vermagic mismatch exits 1" "1" "$RC"
+assert_contains "gate3_module_probe vermagic mismatch status FAIL" "$OUT" '"status":"FAIL"'
+assert_contains "gate3_module_probe vermagic mismatch reason VERMAGIC_MISMATCH" "$OUT" '"reason":"VERMAGIC_MISMATCH"'
+assert_eq "gate3_module_probe vermagic mismatch does not invoke insmod/rmmod" "" "$(cat "$G3_KMOD_LOG")"
+
+# Dirty pstore rejected
+OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/gate3_module_probe.sh" \
+  --ko "$G3_KO_OK" --proc-version "$G3_PROC_VER" --proc-modules "$G3_PROC_MODS" \
+  --pstore-dir "$G3_DIR/pstore_dirty")
+RC=$?
+assert_eq "gate3_module_probe dirty pstore exits 1" "1" "$RC"
+assert_contains "gate3_module_probe dirty pstore reason PSTORE_CRASH_ARTIFACTS" "$OUT" '"reason":"PSTORE_CRASH_ARTIFACTS"'
+
+# Missing insmod binary in --execute mode -> STANDBY
+OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/gate3_module_probe.sh" \
+  --ko "$G3_KO_OK" --proc-version "$G3_PROC_VER" --proc-modules "$G3_PROC_MODS" \
+  --pstore-dir "$G3_DIR/pstore_clean" \
+  --insmod-bin "$G3_DIR/no_insmod" --rmmod-bin "$MOCK_BIN/mock_rmmod" --execute)
+RC=$?
+assert_eq "gate3_module_probe missing insmod exits 2" "2" "$RC"
+assert_contains "gate3_module_probe missing insmod reports STANDBY" "$OUT" "STANDBY_KMOD_BIN_MISSING"
+
+# Mocked --execute insmod/rmmod cycle passes cleanly
+: > "$G3_KMOD_LOG"
+OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/gate3_module_probe.sh" \
+  --ko "$G3_KO_OK" --proc-version "$G3_PROC_VER" --proc-modules "$G3_PROC_MODS" \
+  --pstore-dir "$G3_DIR/pstore_clean" \
+  --insmod-bin "$MOCK_BIN/mock_insmod" --rmmod-bin "$MOCK_BIN/mock_rmmod" --execute)
+RC=$?
+assert_eq "gate3_module_probe --execute exits 0" "0" "$RC"
+assert_contains "gate3_module_probe --execute status PASS" "$OUT" '"status":"PASS"'
+assert_contains "gate3_module_probe --execute executed true" "$OUT" '"executed":true'
+assert_contains "gate3_module_probe --execute loaded_after_insmod true" "$OUT" '"loaded_after_insmod":true'
+assert_contains "gate3_module_probe --execute loaded_after_rmmod false" "$OUT" '"loaded_after_rmmod":false'
+assert_contains "gate3_module_probe --execute invoked insmod" "$(cat "$G3_KMOD_LOG")" "insmod $G3_KO_OK"
+assert_contains "gate3_module_probe --execute invoked rmmod" "$(cat "$G3_KMOD_LOG")" "rmmod ftdi_sio"
+
+# Symlinked --ko refused
+G3_SYM_KO="$G3_DIR/sym_ftdi.ko"
+ln -s "$G3_KO_OK" "$G3_SYM_KO"
+OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/gate3_module_probe.sh" \
+  --ko "$G3_SYM_KO" --proc-version "$G3_PROC_VER" --proc-modules "$G3_PROC_MODS" 2>&1)
+RC=$?
+assert_eq "gate3_module_probe refuses symlinked --ko" "1" "$RC"
+assert_contains "gate3_module_probe symlinked --ko error" "$OUT" "refusing symlink"
 
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
