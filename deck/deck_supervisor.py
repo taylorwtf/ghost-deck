@@ -79,6 +79,9 @@ BATTERY_CAPACITY_PATH = os.environ.get(
 BATTERY_SHED_UI_PCT = 15
 BATTERY_SHED_DAEMONS_PCT = 8
 BATTERY_RESTORE_PCT = 22
+POWER_STATE_DIR = os.environ.get(
+    "DECK_POWER_STATE_DIR", "/data/adb/edge-core/power-state"
+)
 
 INPUT_DEVICES_PATH = os.environ.get(
     "DECK_INPUT_DEVICES_PATH", "/proc/bus/input/devices"
@@ -116,6 +119,13 @@ SHED_DAEMON_REL = (
     "talk_ptt.py",
     "sensor_daemon.py",
     "lab/wifi_motion_lab.py",
+)
+
+HOST_SHED_DAEMON_REL = (
+    "lte_decode.py",
+    "modem_log.py",
+    "gnss_log.py",
+    "talk_ptt.py",
 )
 
 
@@ -968,6 +978,50 @@ def read_battery_capacity(path=None):
     return cap, ""
 
 
+def read_trusted_shed_flags(
+    power_state_dir=None,
+    expected_uid=0,
+    refusal_state=None,
+    log_fn=None,
+):
+    """Read host-managed shed_ui and shed_daemons flags after lstat/uid/mode trust checks.
+
+    Returns (shed_ui_active, shed_daemons_active). Untrusted or symlinked
+    directories or flags are ignored and logged once per state change.
+    """
+    state_dir = POWER_STATE_DIR if power_state_dir is None else power_state_dir
+    rstate = _REFUSAL_STATE if refusal_state is None else refusal_state
+    emit = _log if log_fn is None else log_fn
+
+    if not state_dir or not os.path.lexists(state_dir):
+        _clear_refusal("power_state_dir", rstate)
+        _clear_refusal("power_state_flag:shed_ui", rstate)
+        _clear_refusal("power_state_flag:shed_daemons", rstate)
+        return False, False
+
+    ok, err = verify_trusted_dir(state_dir, expected_uid=expected_uid)
+    if not ok:
+        _record_refusal("power_state_dir", state_dir, err, rstate, emit)
+        return False, False
+    _clear_refusal("power_state_dir", rstate)
+
+    active = {"shed_ui": False, "shed_daemons": False}
+    for flag_name in ("shed_ui", "shed_daemons"):
+        flag_path = os.path.join(state_dir, flag_name)
+        refusal_key = "power_state_flag:" + flag_name
+        if not os.path.lexists(flag_path):
+            _clear_refusal(refusal_key, rstate)
+            continue
+        ok, err = verify_trusted_script(flag_path, expected_uid=expected_uid)
+        if ok:
+            _clear_refusal(refusal_key, rstate)
+            active[flag_name] = True
+        else:
+            _record_refusal(refusal_key, flag_path, err, rstate, emit)
+
+    return active["shed_ui"], active["shed_daemons"]
+
+
 def snapshot_proc(proc_root="/proc"):
     """Read /proc once and return a list of (pid_str, argv_list) tuples."""
     entries = []
@@ -1240,6 +1294,7 @@ def run_cycle(
     enable_wifi_motion_lab=None,
     battery_capacity_path=None,
     shed_state=None,
+    power_state_dir=None,
     enable_sensor_daemon=None,
     input_devices_path=None,
     input_dev_dir=None,
@@ -1274,7 +1329,7 @@ def run_cycle(
 
     snapshot = snapshot_proc(proc_root)
 
-    # 0. Tiered battery load shedding (in-memory hysteresis; no on-disk flags)
+    # 0. Tiered battery load shedding (in-memory hysteresis + host power-state flags)
     battery_cap = _evaluate_battery_shedding(
         base_deck=base_deck,
         snapshot=snapshot,
@@ -1283,13 +1338,25 @@ def run_cycle(
         log_line=log_line,
         battery_capacity_path=battery_capacity_path,
     )
+    flag_shed_ui, flag_shed_daemons = read_trusted_shed_flags(
+        power_state_dir=power_state_dir,
+        expected_uid=uid,
+        refusal_state=state,
+        log_fn=log_line,
+    )
     shed_daemon_paths = {
         os.path.normpath(os.path.join(base_deck, rel)) for rel in SHED_DAEMON_REL
+    }
+    host_shed_daemon_paths = {
+        os.path.normpath(os.path.join(base_deck, rel)) for rel in HOST_SHED_DAEMON_REL
     }
 
     # 1. Core Python daemons
     for path in daemon_list:
-        if bstate.get("shed_daemons") and os.path.normpath(path) in shed_daemon_paths:
+        norm_path = os.path.normpath(path)
+        if (bstate.get("shed_daemons") and norm_path in shed_daemon_paths) or (
+            flag_shed_daemons and norm_path in host_shed_daemon_paths
+        ):
             continue
         if is_python_daemon_alive(path, snapshot):
             _clear_refusal(path, state)
@@ -1384,8 +1451,10 @@ def run_cycle(
             _record_refusal("ble_poll", ble_script, err, state, log_line)
 
     # 4. Android kiosk app (com.local.deckkiosk)
-    suppress_kiosk = bstate.get("shed_ui") or (
-        battery_cap is not None and battery_cap < BATTERY_SHED_UI_PCT
+    suppress_kiosk = (
+        bstate.get("shed_ui")
+        or flag_shed_ui
+        or (battery_cap is not None and battery_cap < BATTERY_SHED_UI_PCT)
     )
     if suppress_kiosk:
         _clear_refusal("kiosk", state)

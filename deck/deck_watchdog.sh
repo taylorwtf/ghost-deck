@@ -11,8 +11,16 @@ LOG_ROTATE_LOCK_STALE_SECS="${LOG_ROTATE_LOCK_STALE_SECS:-30}"
 LOG_ROTATE_LOCK_WAIT_SECS="${LOG_ROTATE_LOCK_WAIT_SECS:-5}"
 INPUT_DEVICES="${INPUT_DEVICES:-/proc/bus/input/devices}"
 INPUT_DEV_DIR="${INPUT_DEV_DIR:-/dev/input}"
+AM_BIN="${AM_BIN:-/system/bin/am}"
+PYTHON_BIN="${PYTHON_BIN:-/usr/bin/python3}"
+POWER_STATE_DIR="${POWER_STATE_DIR:-/data/adb/edge-core/power-state}"
+POWER_STATE_EXPECTED_UID="${POWER_STATE_EXPECTED_UID:-0}"
 FILES="deck_server rf_collector rf_watchdog lte/lte_watch lte_decode usb_pull modem_log gnss_log talk_ptt"
+SHED_DAEMONS="${SHED_DAEMONS:-lte_decode modem_log gnss_log talk_ptt}"
 TRUST_ERR=""
+_PWR_REFUSAL_DIR=""
+_PWR_REFUSAL_UI=""
+_PWR_REFUSAL_DAEMONS=""
 
 # Portable stat helpers supporting GNU coreutils, Toybox, BusyBox (-c) and BSD (-f).
 # Uses lstat semantics (does not follow symlinks). Fails closed on unexpected output.
@@ -633,6 +641,159 @@ sensor_daemon_enabled() {
   has_evdev_sensors "$_devfile" "$_devdir"
 }
 
+is_shed_daemon() {
+  _isd_name="$1"
+  for _isd_item in $SHED_DAEMONS; do
+    if [ "$_isd_name" = "$_isd_item" ]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+_record_power_refusal() {
+  _rpr_slot="$1"
+  _rpr_target="$2"
+  _rpr_reason="$3"
+  _rpr_uid="${4:-$POWER_STATE_EXPECTED_UID}"
+  case "$_rpr_slot" in
+    dir)
+      if [ "$_PWR_REFUSAL_DIR" != "$_rpr_reason" ]; then
+        _PWR_REFUSAL_DIR="$_rpr_reason"
+        log_msg "[SUP] REFUSED $_rpr_target: $_rpr_reason" "$_rpr_uid"
+      fi
+      ;;
+    shed_ui)
+      if [ "$_PWR_REFUSAL_UI" != "$_rpr_reason" ]; then
+        _PWR_REFUSAL_UI="$_rpr_reason"
+        log_msg "[SUP] REFUSED $_rpr_target: $_rpr_reason" "$_rpr_uid"
+      fi
+      ;;
+    shed_daemons)
+      if [ "$_PWR_REFUSAL_DAEMONS" != "$_rpr_reason" ]; then
+        _PWR_REFUSAL_DAEMONS="$_rpr_reason"
+        log_msg "[SUP] REFUSED $_rpr_target: $_rpr_reason" "$_rpr_uid"
+      fi
+      ;;
+  esac
+}
+
+_clear_power_refusal() {
+  case "$1" in
+    dir) _PWR_REFUSAL_DIR="" ;;
+    shed_ui) _PWR_REFUSAL_UI="" ;;
+    shed_daemons) _PWR_REFUSAL_DAEMONS="" ;;
+  esac
+}
+
+# Return 0 if the named shed flag exists and passes lstat/uid/mode trust checks.
+# Untrusted or symlinked directories/flags are ignored and logged once per state change.
+check_trusted_shed_flag() {
+  _csf_flag="$1"
+  _csf_dir="${2:-$POWER_STATE_DIR}"
+  _csf_uid="${3:-$POWER_STATE_EXPECTED_UID}"
+
+  if [ -z "$_csf_dir" ] || { [ ! -e "$_csf_dir" ] && [ ! -L "$_csf_dir" ]; }; then
+    _clear_power_refusal dir
+    _clear_power_refusal "$_csf_flag"
+    return 1
+  fi
+
+  if ! verify_trusted_dir "$_csf_dir" "$_csf_uid"; then
+    _record_power_refusal dir "$_csf_dir" "$TRUST_ERR" "$_csf_uid"
+    return 1
+  fi
+  _clear_power_refusal dir
+
+  _csf_path="$_csf_dir/$_csf_flag"
+  if [ ! -e "$_csf_path" ] && [ ! -L "$_csf_path" ]; then
+    _clear_power_refusal "$_csf_flag"
+    return 1
+  fi
+
+  if verify_trusted_script "$_csf_path" "$_csf_uid"; then
+    _clear_power_refusal "$_csf_flag"
+    return 0
+  fi
+
+  _record_power_refusal "$_csf_flag" "$_csf_path" "$TRUST_ERR" "$_csf_uid"
+  return 1
+}
+
+run_once() {
+  _ro_uid="${1:-${POWER_STATE_EXPECTED_UID:-0}}"
+  if prepare_log_dir "$_ro_uid" && verify_trusted_log "$LOG" "$_ro_uid"; then
+    rotate_log "$LOG" "$LOG_MAX_BYTES" "$LOG_MAX_BACKUPS"
+  fi
+
+  _shed_daemons_active=0
+  if check_trusted_shed_flag "shed_daemons" "$POWER_STATE_DIR" "$_ro_uid"; then
+    _shed_daemons_active=1
+  fi
+
+  _shed_ui_active=0
+  if check_trusted_shed_flag "shed_ui" "$POWER_STATE_DIR" "$_ro_uid"; then
+    _shed_ui_active=1
+  fi
+
+  for f in $FILES; do
+    if [ "$_shed_daemons_active" -eq 1 ] && is_shed_daemon "$f"; then
+      continue
+    fi
+    _script=$(resolve_daemon_script "$f" "$DECK")
+    if ! pgrep -f "$_script" >/dev/null 2>&1; then
+      if verify_trusted_script "$_script" "$_ro_uid"; then
+        if prepare_log_dir "$_ro_uid" && verify_trusted_log "$LOG" "$_ro_uid"; then
+          ( umask 077 && exec setsid "$PYTHON_BIN" -u "$_script" >> "$LOG" 2>&1 </dev/null ) &
+        else
+          setsid "$PYTHON_BIN" -u "$_script" >/dev/null 2>&1 </dev/null &
+        fi
+        log_msg "[SUP] relaunched $f pid=$!" "$_ro_uid"
+      else
+        log_msg "[SUP] REFUSED $_script: $TRUST_ERR" "$_ro_uid"
+      fi
+    fi
+  done
+
+  _sensor_script=$(resolve_daemon_script "sensor_daemon" "$DECK")
+  if sensor_daemon_enabled "$DECK" "$INPUT_DEVICES" "$_ro_uid" "$INPUT_DEV_DIR"; then
+    if ! pgrep -f "$_sensor_script" >/dev/null 2>&1; then
+      if verify_trusted_script "$_sensor_script" "$_ro_uid"; then
+        if prepare_log_dir "$_ro_uid" && verify_trusted_log "$LOG" "$_ro_uid"; then
+          ( umask 077 && exec setsid /usr/bin/python3 -u "$_sensor_script" >> "$LOG" 2>&1 </dev/null ) &
+        else
+          setsid /usr/bin/python3 -u "$_sensor_script" >/dev/null 2>&1 </dev/null &
+        fi
+        log_msg "[SUP] relaunched sensor_daemon pid=$!" "$_ro_uid"
+      else
+        log_msg "[SUP] REFUSED $_sensor_script: $TRUST_ERR" "$_ro_uid"
+      fi
+    fi
+  fi
+
+  if ! pgrep -f ble_poll.sh >/dev/null 2>&1; then
+    _ble_script="$DECK/ble_poll.sh"
+    if check_ble_poll_target "$_ble_script" "/data/local/ble_poll.sh" "$_ro_uid"; then
+      if prepare_log_dir "$_ro_uid" && verify_trusted_log "$LOG" "$_ro_uid"; then
+        ( umask 077 && exec setsid /system/bin/sh "$_ble_script" >> "$LOG" 2>&1 </dev/null ) &
+      else
+        setsid /system/bin/sh "$_ble_script" >/dev/null 2>&1 </dev/null &
+      fi
+      log_msg "[SUP] relaunched ble_poll pid=$!" "$_ro_uid"
+    else
+      log_msg "[SUP] REFUSED $_ble_script: $TRUST_ERR" "$_ro_uid"
+    fi
+  fi
+
+  if [ "$_shed_ui_active" -eq 0 ]; then
+    if ! pgrep -f com.local.deckkiosk >/dev/null 2>&1; then
+      "$AM_BIN" start -n com.local.deckkiosk/.MainActivity >/dev/null 2>&1
+      sleep 2
+      log_msg "[SUP] kiosk check relaunch pid=$(pgrep -f com.local.deckkiosk | head -1)" "$_ro_uid"
+    fi
+  fi
+}
+
 main_loop() {
   if ! prepare_log_dir; then
     kmsg_log "[SUP] WARNING: log dir $LOG_DIR untrusted: $TRUST_ERR"
@@ -640,60 +801,7 @@ main_loop() {
   fi
 
   while true; do
-    if prepare_log_dir && verify_trusted_log "$LOG" 0; then
-      rotate_log "$LOG" "$LOG_MAX_BYTES" "$LOG_MAX_BACKUPS"
-    fi
-    for f in $FILES; do
-      _script=$(resolve_daemon_script "$f" "$DECK")
-      if ! pgrep -f "$_script" >/dev/null 2>&1; then
-        if verify_trusted_script "$_script" 0; then
-          if prepare_log_dir && verify_trusted_log "$LOG" 0; then
-            ( umask 077 && exec setsid /usr/bin/python3 -u "$_script" >> "$LOG" 2>&1 </dev/null ) &
-          else
-            setsid /usr/bin/python3 -u "$_script" >/dev/null 2>&1 </dev/null &
-          fi
-          log_msg "[SUP] relaunched $f pid=$!"
-        else
-          log_msg "[SUP] REFUSED $_script: $TRUST_ERR"
-        fi
-      fi
-    done
-
-    _sensor_script=$(resolve_daemon_script "sensor_daemon" "$DECK")
-    if sensor_daemon_enabled "$DECK" "$INPUT_DEVICES" 0 "$INPUT_DEV_DIR"; then
-      if ! pgrep -f "$_sensor_script" >/dev/null 2>&1; then
-        if verify_trusted_script "$_sensor_script" 0; then
-          if prepare_log_dir && verify_trusted_log "$LOG" 0; then
-            ( umask 077 && exec setsid /usr/bin/python3 -u "$_sensor_script" >> "$LOG" 2>&1 </dev/null ) &
-          else
-            setsid /usr/bin/python3 -u "$_sensor_script" >/dev/null 2>&1 </dev/null &
-          fi
-          log_msg "[SUP] relaunched sensor_daemon pid=$!"
-        else
-          log_msg "[SUP] REFUSED $_sensor_script: $TRUST_ERR"
-        fi
-      fi
-    fi
-
-    if ! pgrep -f ble_poll.sh >/dev/null 2>&1; then
-      _ble_script="$DECK/ble_poll.sh"
-      if check_ble_poll_target "$_ble_script" "/data/local/ble_poll.sh" 0; then
-        if prepare_log_dir && verify_trusted_log "$LOG" 0; then
-          ( umask 077 && exec setsid /system/bin/sh "$_ble_script" >> "$LOG" 2>&1 </dev/null ) &
-        else
-          setsid /system/bin/sh "$_ble_script" >/dev/null 2>&1 </dev/null &
-        fi
-        log_msg "[SUP] relaunched ble_poll pid=$!"
-      else
-        log_msg "[SUP] REFUSED $_ble_script: $TRUST_ERR"
-      fi
-    fi
-
-    if ! pgrep -f com.local.deckkiosk >/dev/null 2>&1; then
-      /system/bin/am start -n com.local.deckkiosk/.MainActivity >/dev/null 2>&1
-      sleep 2
-      log_msg "[SUP] kiosk check relaunch pid=$(pgrep -f com.local.deckkiosk | head -1)"
-    fi
+    run_once "${POWER_STATE_EXPECTED_UID:-0}"
     sleep 20
   done
 }
