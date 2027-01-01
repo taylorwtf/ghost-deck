@@ -129,6 +129,7 @@ class TestSWRSnapshotCacheAndSQLite(unittest.TestCase):
             "RING_MANIFEST": deck_server.RING_MANIFEST,
             "AUTH_TOKEN": deck_server.AUTH_TOKEN,
             "S2_CACHE_TTL": deck_server.S2_CACHE_TTL,
+            "S2_CACHE_MAX_STALE": deck_server.S2_CACHE_MAX_STALE,
             "s2_db": deck_server.s2_db,
             "wr_db": deck_server.wr_db,
             "s2_bundle": deck_server.s2_bundle,
@@ -480,6 +481,120 @@ class TestSWRSnapshotCacheAndSQLite(unittest.TestCase):
         finally:
             httpd.shutdown()
             httpd.server_close()
+
+    def test_pres_sqlite_handlers_return_http_500_json_on_error(self):
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), deck_server.H)
+        port = httpd.server_address[1]
+        server_thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        server_thread.start()
+
+        def http_get(path):
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}{path}",
+                headers={"Authorization": f"Bearer {self.token}"},
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    return resp.status, resp.read()
+            except urllib.error.HTTPError as err:
+                body = err.read()
+                err.close()
+                return err.code, body
+
+        try:
+            # Missing key on /api/contact preserves HTTP 400 with key="err"
+            status, body = http_get("/api/contact")
+            self.assertEqual(status, 400)
+            self.assertEqual(json.loads(body.decode("utf-8")), {"err": "key"})
+
+            # SQLite failure returns HTTP 500 JSON instead of dropping connection
+            def failing_s2_db():
+                raise sqlite3.OperationalError("database is locked")
+
+            deck_server.s2_db = failing_s2_db
+            deck_server.invalidate_graph_snapshot_cache()
+
+            for path in (
+                "/api/contact?key=w:aa:bb:cc:dd:ee:01",
+                "/api/hists?mins=60",
+                "/api/meta",
+            ):
+                status, body = http_get(path)
+                self.assertEqual(status, 500, f"Expected HTTP 500 for {path}, got {status}")
+                self.assertEqual(
+                    json.loads(body.decode("utf-8")),
+                    {"error": "internal server error"},
+                )
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+    def test_s2_cache_expires_stale_payload_after_max_stale_on_failed_refresh(self):
+        deck_server.S2_CACHE_TTL = 0.02
+        deck_server.S2_CACHE_MAX_STALE = 0.12
+        fail_bundle = False
+        seq = 0
+        refresh_failed = threading.Event()
+
+        def controlled_s2_bundle():
+            nonlocal seq
+            if fail_bundle:
+                refresh_failed.set()
+                raise RuntimeError("simulated sqlite outage")
+            seq += 1
+            return {"ts": time.time(), "seq": seq, "wifi": [], "cells_n": seq}
+
+        deck_server.s2_bundle = controlled_s2_bundle
+
+        # Cold build succeeds with seq=1
+        p1, _ = deck_server.get_s2_snapshot()
+        self.assertEqual(json.loads(p1.decode("utf-8"))["seq"], 1)
+
+        # Mutate source and enter outage
+        fail_bundle = True
+        time.sleep(0.03)
+        with open(os.path.join(self.sent_dir, "deck_state.json"), "w", encoding="utf-8") as fh:
+            json.dump({"lte": "DIAG_LIVE_VIA_USB", "wifi": "LIVE", "lte_cells": [], "rev": 2}, fh)
+
+        # While within S2_CACHE_MAX_STALE, stale payload is served and bg refresh fails safely
+        p_stale, _ = deck_server.get_s2_snapshot()
+        self.assertEqual(json.loads(p_stale.decode("utf-8"))["seq"], 1)
+        self.assertTrue(refresh_failed.wait(timeout=1.0))
+
+        # Wait past S2_CACHE_MAX_STALE: stale payload must expire and rebuild synchronously
+        time.sleep(0.11)
+        with self.assertRaisesRegex(RuntimeError, "simulated sqlite outage"):
+            deck_server.get_s2_snapshot()
+
+        # Verify /api/stage2 surfaces HTTP 500 JSON when expired during outage
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), deck_server.H)
+        port = httpd.server_address[1]
+        server_thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        server_thread.start()
+        try:
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/stage2",
+                headers={"Authorization": f"Bearer {self.token}"},
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(req, timeout=5)
+            err = ctx.exception
+            try:
+                self.assertEqual(err.code, 500)
+                self.assertEqual(
+                    json.loads(err.read().decode("utf-8")),
+                    {"error": "internal server error"},
+                )
+            finally:
+                err.close()
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+        # Once backend recovers, synchronous rebuild repopulates fresh snapshot
+        fail_bundle = False
+        p2, _ = deck_server.get_s2_snapshot()
+        self.assertEqual(json.loads(p2.decode("utf-8"))["seq"], 2)
 
 
 if __name__ == "__main__":

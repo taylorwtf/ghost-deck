@@ -4922,6 +4922,7 @@ def s2_bundle(node_id=None):
 
 
 S2_CACHE_TTL = 2.0
+S2_CACHE_MAX_STALE = 30.0
 WS_POLL_INTERVAL = 2.0
 WS_HEARTBEAT_INTERVAL = 10.0
 _S2_CACHE_LOCK = threading.Lock()
@@ -5107,18 +5108,30 @@ def get_s2_snapshot():
     with _S2_CACHE_LOCK:
         now_mono = time.monotonic()
         if _S2_CACHE["payload_bytes"] is not None and _S2_CACHE["key"] == cache_key:
-            stale_snapshot = (_S2_CACHE["payload_bytes"], _S2_CACHE["content_hash"])
-            if (now_mono - _S2_CACHE["built_at"]) < S2_CACHE_TTL:
-                return stale_snapshot
-            if cache_key not in _S2_CACHE["refreshing"]:
-                token = object()
-                _S2_CACHE["refreshing"][cache_key] = token
-                need_stat_check = True
-                cached_fp = _S2_CACHE["fingerprint"]
-                cached_usb_until = _S2_CACHE["usb_fresh_until"]
-                cached_gen = _S2_CACHE["generation"]
-                refresh_args = (cache_key, cached_gen, token)
-        else:
+            age = now_mono - _S2_CACHE["built_at"]
+            if age < S2_CACHE_TTL:
+                return (_S2_CACHE["payload_bytes"], _S2_CACHE["content_hash"])
+            if age < S2_CACHE_MAX_STALE:
+                stale_snapshot = (_S2_CACHE["payload_bytes"], _S2_CACHE["content_hash"])
+                if cache_key not in _S2_CACHE["refreshing"]:
+                    token = object()
+                    _S2_CACHE["refreshing"][cache_key] = token
+                    need_stat_check = True
+                    cached_fp = _S2_CACHE["fingerprint"]
+                    cached_usb_until = _S2_CACHE["usb_fresh_until"]
+                    cached_gen = _S2_CACHE["generation"]
+                    refresh_args = (cache_key, cached_gen, token)
+            else:
+                _S2_CACHE["built_at"] = 0.0
+                _S2_CACHE["key"] = None
+                _S2_CACHE["payload_bytes"] = None
+                _S2_CACHE["content_hash"] = None
+                _S2_CACHE["fingerprint"] = None
+                _S2_CACHE["usb_fresh_until"] = None
+                _S2_CACHE["generation"] += 1
+                _S2_CACHE["refreshing"].pop(cache_key, None)
+
+        if stale_snapshot is None:
             flight = _S2_CACHE["inflight"].get(cache_key)
             if flight is None:
                 flight = {
@@ -7743,12 +7756,16 @@ class H(BaseHTTPRequestHandler):
                 if w: out["watch"] = True
                 out["active_days_7d"] = _count_active_days_7d(c, key)
             return out
-        payload_bytes, etag = get_graph_snapshot(
-            "contact",
-            (RFDB, key, lte_pci, lte_earfcn),
-            _build_contact,
-        )
-        self._send_cached_json(payload_bytes, etag)
+        try:
+            payload_bytes, etag = get_graph_snapshot(
+                "contact",
+                (RFDB, key, lte_pci, lte_earfcn),
+                _build_contact,
+            )
+            self._send_cached_json(payload_bytes, etag)
+        except Exception:
+            LOGGER.exception("API error on /api/contact")
+            self._send_json_error(500, "internal server error")
 
     def hists_api(self, mins=40):
         import urllib.parse
@@ -7764,12 +7781,16 @@ class H(BaseHTTPRequestHandler):
         def _build_hists():
             with contextlib.closing(s2_db()) as c:
                 return query_hists(c, mins, node_id=node_id)
-        payload_bytes, etag = get_graph_snapshot(
-            "hists",
-            (RFDB, mins, node_id),
-            _build_hists,
-        )
-        self._send_cached_json(payload_bytes, etag)
+        try:
+            payload_bytes, etag = get_graph_snapshot(
+                "hists",
+                (RFDB, mins, node_id),
+                _build_hists,
+            )
+            self._send_cached_json(payload_bytes, etag)
+        except Exception:
+            LOGGER.exception("API error on /api/hists")
+            self._send_json_error(500, "internal server error")
 
     def meta_api(self):
         def _build_meta():
@@ -7792,8 +7813,12 @@ class H(BaseHTTPRequestHandler):
                 pres = _query_presence_1h(c, time.time() - 3600)
                 hist_n = _get_hist_rows(c, db_path=RFDB)
             return {"watch": watch, "occ": occ, "presence_1h": pres, "hist_rows": hist_n}
-        payload_bytes, etag = get_graph_snapshot("meta", (RFDB,), _build_meta)
-        self._send_cached_json(payload_bytes, etag)
+        try:
+            payload_bytes, etag = get_graph_snapshot("meta", (RFDB,), _build_meta)
+            self._send_cached_json(payload_bytes, etag)
+        except Exception:
+            LOGGER.exception("API error on /api/meta")
+            self._send_json_error(500, "internal server error")
 
     def do_POST(self):
         if not self._check_origin_and_host():

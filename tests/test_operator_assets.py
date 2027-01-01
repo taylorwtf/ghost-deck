@@ -1953,6 +1953,106 @@ class TestOperatorAssets(unittest.TestCase):
         self.assertEqual(out["titleFinalAfterGen"], "OP · NOVA")
         self.assertEqual(out["statFinalAfterGen"], "SYNTH LOCKED · NOVA")
 
+    def test_op_rig_pause_and_resume_hooks_cancel_and_gate_off_tab_raf(self):
+        """drawOpRig() pause/resume hooks are ES5-safe, cancel queued rAF off-tab/hidden, and resume on HUD."""
+        with open(os.path.join(DECK_DIR, "index.html"), "r", encoding="utf-8") as fh:
+            html = fh.read()
+
+        marker = "// ================= NG12-NG15: OPERATOR RIG, GROK STUDIO & TACTILE AUDIO ================="
+        start = html.index(marker)
+        end = html.index("</script>", start)
+        iife_src = html[start:end]
+
+        self.assertIn("window.startOpRigLoop=startOpRigLoop;", iife_src)
+        self.assertIn("window.stopOpRigLoop=stopOpRigLoop;", iife_src)
+        self.assertIn('if(typeof stopOpRigLoop==="function")stopOpRigLoop();', html)
+        self.assertIn('if(typeof startOpRigLoop==="function")startOpRigLoop();', html)
+
+        node_bin = shutil.which("node")
+        self.assertIsNotNone(node_bin, "node is required for operator rig pause/resume verification")
+
+        driver = (
+            "var window = {};\n"
+            "var VIEW = 'hud';\n"
+            "var HUD_CONS = [{skey:'w:1', id:'AP1', sig:-55}];\n"
+            "var HUD_HOVER = null, DRAWK = null, DW = null;\n"
+            "var lastMsg = Date.now(), IS_CACHED = false;\n"
+            "var rafSeq = 0, rafQueue = {}, rafCalls = 0, cancelCalls = [];\n"
+            "function requestAnimationFrame(cb){ rafCalls++; var id = ++rafSeq; rafQueue[id] = cb; return id; }\n"
+            "function cancelAnimationFrame(id){ cancelCalls.push(id); delete rafQueue[id]; }\n"
+            "function toast(){}\n"
+            "function sfx(){}\n"
+            "function esc(s){ return String(s||''); }\n"
+            "function setFieldError(){}\n"
+            "function clearFieldError(){}\n"
+            "function Image(){ this.onload=null; this.onerror=null; this.src=''; }\n"
+            "var fakeCtx = {\n"
+            "  clearRect:function(){}, strokeStyle:'', lineWidth:1, beginPath:function(){}, moveTo:function(){}, lineTo:function(){}, stroke:function(){},\n"
+            "  fillStyle:'', font:'', textAlign:'left', save:function(){}, restore:function(){}, fillRect:function(){},\n"
+            "  drawImage:function(){}, fillText:function(){}\n"
+            "};\n"
+            "var els = {\n"
+            "  opCanvas: {width:276, height:316, getContext:function(){return fakeCtx;}},\n"
+            "  opPeak: {textContent:''}, opFocus: {textContent:''}, opState: {textContent:'', style:{}}\n"
+            "};\n"
+            "function $(id){ return Object.prototype.hasOwnProperty.call(els, id) ? els[id] : null; }\n"
+            "var document = { querySelectorAll: function(){ return []; }, hidden: false };\n"
+            "function fetch(){ return new Promise(function(){}); }\n"
+            + iife_src
+            + "\n"
+            "var out = {};\n"
+            "out.hasHooks = (typeof window.startOpRigLoop === 'function' && typeof window.stopOpRigLoop === 'function');\n"
+            "out.initialRafCalls = rafCalls;\n"
+            "out.initialQueued = Object.keys(rafQueue).length;\n"
+            "// 1. Leaving HUD cancels queued rAF and blocks new schedules\n"
+            "VIEW = 'wifi';\n"
+            "window.stopOpRigLoop();\n"
+            "out.cancelCountAfterStop = cancelCalls.length;\n"
+            "out.queuedAfterStop = Object.keys(rafQueue).length;\n"
+            "var callsBeforeOffTabStart = rafCalls;\n"
+            "window.startOpRigLoop();\n"
+            "out.rafDeltaOffTab = rafCalls - callsBeforeOffTabStart;\n"
+            "// 2. Returning to HUD while hidden still blocks rAF\n"
+            "VIEW = 'hud';\n"
+            "document.hidden = true;\n"
+            "var callsBeforeHiddenStart = rafCalls;\n"
+            "window.startOpRigLoop();\n"
+            "out.rafDeltaHidden = rafCalls - callsBeforeHiddenStart;\n"
+            "// 3. Becoming visible on HUD resumes rAF and renders a frame\n"
+            "document.hidden = false;\n"
+            "window.startOpRigLoop();\n"
+            "out.queuedAfterResume = Object.keys(rafQueue).length;\n"
+            "var nextId = Object.keys(rafQueue)[0];\n"
+            "var cb = rafQueue[nextId];\n"
+            "delete rafQueue[nextId];\n"
+            "cb(1000);\n"
+            "out.queuedAfterActiveFrame = Object.keys(rafQueue).length;\n"
+            "// 4. Hidden mid-flight stops loop cleanly\n"
+            "document.hidden = true;\n"
+            "window.stopOpRigLoop();\n"
+            "out.queuedAfterHideStop = Object.keys(rafQueue).length;\n"
+            "console.log(JSON.stringify(out));\n"
+        )
+
+        proc = subprocess.run(
+            [node_bin, "-e", driver],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=10,
+        )
+        out = json.loads(proc.stdout.strip())
+        self.assertTrue(out["hasHooks"])
+        self.assertEqual(out["initialRafCalls"], 1)
+        self.assertEqual(out["initialQueued"], 1)
+        self.assertEqual(out["cancelCountAfterStop"], 1)
+        self.assertEqual(out["queuedAfterStop"], 0)
+        self.assertEqual(out["rafDeltaOffTab"], 0)
+        self.assertEqual(out["rafDeltaHidden"], 0)
+        self.assertEqual(out["queuedAfterResume"], 1)
+        self.assertEqual(out["queuedAfterActiveFrame"], 1)
+        self.assertEqual(out["queuedAfterHideStop"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()
