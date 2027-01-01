@@ -39,11 +39,51 @@ Options:
 EOF
 }
 
+json_escape_sh() {
+  _JSON_IN="$1" awk 'BEGIN {
+    for (i = 1; i < 32; i++) {
+      ctrl[sprintf("%c", i)] = sprintf("\\u%04x", i)
+    }
+    ctrl["\b"] = "\\b"
+    ctrl["\f"] = "\\f"
+    ctrl["\n"] = "\\n"
+    ctrl["\r"] = "\\r"
+    ctrl["\t"] = "\\t"
+    s = ENVIRON["_JSON_IN"]
+    out = ""
+    n = length(s)
+    for (i = 1; i <= n; i++) {
+      c = substr(s, i, 1)
+      if (c == "\\") out = out "\\\\"
+      else if (c == "\"") out = out "\\\""
+      else if (c in ctrl) out = out ctrl[c]
+      else out = out c
+    }
+    printf "%s", out
+  }'
+}
+
 emit_json_status() {
   _status="$1"
   _reason="$2"
   _detail="$3"
-  printf '{"status":"%s","reason":"%s","detail":"%s"}\n' "$_status" "$_reason" "$_detail"
+  if command -v "$PYTHON_BIN" >/dev/null 2>&1; then
+    if "$PYTHON_BIN" - "$_status" "$_reason" "$_detail" <<'PYEOF'
+import json, sys
+print(json.dumps({
+    "status": sys.argv[1],
+    "reason": sys.argv[2],
+    "detail": sys.argv[3],
+}, separators=(",", ":")))
+PYEOF
+    then
+      return 0
+    fi
+  fi
+  printf '{"status":"%s","reason":"%s","detail":"%s"}\n' \
+    "$(json_escape_sh "$_status")" \
+    "$(json_escape_sh "$_reason")" \
+    "$(json_escape_sh "$_detail")"
 }
 
 die() {
@@ -89,13 +129,31 @@ resolve_executable_path() {
 
 sha256_file() {
   _f="$1"
+  _out=""
   if command -v sha256sum >/dev/null 2>&1; then
-    sha256sum "$_f" | awk '{print $1}'
+    _out=$(sha256sum < "$_f") || return 1
   elif command -v shasum >/dev/null 2>&1; then
-    shasum -a 256 "$_f" | awk '{print $1}'
+    _out=$(shasum -a 256 < "$_f") || return 1
   else
-    "$PYTHON_BIN" -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$_f"
+    _out=$("$PYTHON_BIN" -c 'import hashlib, sys
+h = hashlib.sha256()
+with open(sys.argv[1], "rb") as fh:
+    while True:
+        chunk = fh.read(1048576)
+        if not chunk:
+            break
+        h.update(chunk)
+print(h.hexdigest())' "$_f") || return 1
   fi
+  _hash="${_out%%[[:space:]]*}"
+  _hash=$(printf '%s' "$_hash" | tr 'A-F' 'a-f')
+  case "$_hash" in
+    ''|*[!0-9a-f]*)
+      return 1
+      ;;
+  esac
+  [ "${#_hash}" -eq 64 ] || return 1
+  printf '%s\n' "$_hash"
 }
 
 while [ $# -gt 0 ]; do
@@ -168,6 +226,7 @@ case "$EXPECTED_SHA256" in
     ;;
 esac
 [ "${#EXPECTED_SHA256}" -eq 64 ] || die "invalid SHA-256 length in $SHA_MANIFEST"
+EXPECTED_SHA256=$(printf '%s' "$EXPECTED_SHA256" | tr 'A-F' 'a-f')
 
 ACTUAL_SHA256=$(sha256_file "$STOCK_IMG")
 [ "$ACTUAL_SHA256" = "$EXPECTED_SHA256" ] || \
@@ -176,6 +235,7 @@ ACTUAL_SHA256=$(sha256_file "$STOCK_IMG")
 # Cross-check rollback_manifest.json if present
 if [ -f "$ROLLBACK_MANIFEST" ]; then
   MANIFEST_SHA256=$("$PYTHON_BIN" -c 'import json,sys; print(json.load(open(sys.argv[1],"r",encoding="utf-8")).get("stock_boot_sha256",""))' "$ROLLBACK_MANIFEST")
+  MANIFEST_SHA256=$(printf '%s' "$MANIFEST_SHA256" | tr 'A-F' 'a-f')
   [ "$MANIFEST_SHA256" = "$ACTUAL_SHA256" ] || \
     die "rollback_manifest.json SHA-256 mismatch ($MANIFEST_SHA256 != $ACTUAL_SHA256)"
 fi
@@ -215,9 +275,9 @@ if [ -z "$FASTBOOT_BIN_ABS" ] || [ ! -f "$FASTBOOT_BIN_ABS" ] || [ ! -x "$FASTBO
 fi
 
 if [ -n "$SERIAL" ]; then
-  "$FASTBOOT_BIN_ABS" -s "$SERIAL" flash boot "$STOCK_IMG"
+  "$FASTBOOT_BIN_ABS" -s "$SERIAL" flash boot "$STOCK_IMG" >&2
 else
-  "$FASTBOOT_BIN_ABS" flash boot "$STOCK_IMG"
+  "$FASTBOOT_BIN_ABS" flash boot "$STOCK_IMG" >&2
 fi
 
 "$PYTHON_BIN" - "$STOCK_IMG" "$ACTUAL_SHA256" "$FB_DISPLAY_CMD" <<'PYEOF'

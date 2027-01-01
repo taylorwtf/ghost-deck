@@ -81,12 +81,55 @@ Options:
 EOF
 }
 
+json_escape_sh() {
+  _JSON_IN="$1" awk 'BEGIN {
+    for (i = 1; i < 32; i++) {
+      ctrl[sprintf("%c", i)] = sprintf("\\u%04x", i)
+    }
+    ctrl["\b"] = "\\b"
+    ctrl["\f"] = "\\f"
+    ctrl["\n"] = "\\n"
+    ctrl["\r"] = "\\r"
+    ctrl["\t"] = "\\t"
+    s = ENVIRON["_JSON_IN"]
+    out = ""
+    n = length(s)
+    for (i = 1; i <= n; i++) {
+      c = substr(s, i, 1)
+      if (c == "\\") out = out "\\\\"
+      else if (c == "\"") out = out "\\\""
+      else if (c in ctrl) out = out ctrl[c]
+      else out = out c
+    }
+    printf "%s", out
+  }'
+}
+
 emit_json_status() {
   _status="$1"
   _reason="$2"
   _detail="$3"
+  if command -v "$PYTHON_BIN" >/dev/null 2>&1; then
+    if "$PYTHON_BIN" - "$_status" "$_reason" "$_detail" "$EXPECTED_COMMIT" "$DEFCONFIG" <<'PYEOF'
+import json, sys
+print(json.dumps({
+    "status": sys.argv[1],
+    "reason": sys.argv[2],
+    "detail": sys.argv[3],
+    "pinned_commit": sys.argv[4],
+    "defconfig": sys.argv[5],
+}, separators=(",", ":")))
+PYEOF
+    then
+      return 0
+    fi
+  fi
   printf '{"status":"%s","reason":"%s","detail":"%s","pinned_commit":"%s","defconfig":"%s"}\n' \
-    "$_status" "$_reason" "$_detail" "$EXPECTED_COMMIT" "$DEFCONFIG"
+    "$(json_escape_sh "$_status")" \
+    "$(json_escape_sh "$_reason")" \
+    "$(json_escape_sh "$_detail")" \
+    "$(json_escape_sh "$EXPECTED_COMMIT")" \
+    "$(json_escape_sh "$DEFCONFIG")"
 }
 
 die() {
@@ -135,13 +178,31 @@ except OSError as exc:
 
 sha256_file() {
   _f="$1"
+  _out=""
   if command -v sha256sum >/dev/null 2>&1; then
-    sha256sum "$_f" | awk '{print $1}'
+    _out=$(sha256sum < "$_f") || return 1
   elif command -v shasum >/dev/null 2>&1; then
-    shasum -a 256 "$_f" | awk '{print $1}'
+    _out=$(shasum -a 256 < "$_f") || return 1
   else
-    "$PYTHON_BIN" -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$_f"
+    _out=$("$PYTHON_BIN" -c 'import hashlib, sys
+h = hashlib.sha256()
+with open(sys.argv[1], "rb") as fh:
+    while True:
+        chunk = fh.read(1048576)
+        if not chunk:
+            break
+        h.update(chunk)
+print(h.hexdigest())' "$_f") || return 1
   fi
+  _hash="${_out%%[[:space:]]*}"
+  _hash=$(printf '%s' "$_hash" | tr 'A-F' 'a-f')
+  case "$_hash" in
+    ''|*[!0-9a-f]*)
+      return 1
+      ;;
+  esac
+  [ "${#_hash}" -eq 64 ] || return 1
+  printf '%s\n' "$_hash"
 }
 
 append_make_arg() {
@@ -427,8 +488,21 @@ run_make "$DEFCONFIG_LOG" truncate "" "$DEFCONFIG"
 DEFCONFIG_RC=$?
 set -e
 if [ "$DEFCONFIG_RC" -ne 0 ]; then
-  printf '{"status":"FAIL","reason":"DEFCONFIG_FAILED","build_rc":%d,"log":"%s"}\n' \
-    "$DEFCONFIG_RC" "$DEFCONFIG_LOG"
+  if command -v "$PYTHON_BIN" >/dev/null 2>&1 && "$PYTHON_BIN" - "$DEFCONFIG_RC" "$DEFCONFIG_LOG" <<'PYEOF'
+import json, sys
+print(json.dumps({
+    "status": "FAIL",
+    "reason": "DEFCONFIG_FAILED",
+    "build_rc": int(sys.argv[1]),
+    "log": sys.argv[2],
+}, separators=(",", ":")))
+PYEOF
+  then
+    :
+  else
+    printf '{"status":"FAIL","reason":"DEFCONFIG_FAILED","build_rc":%d,"log":"%s"}\n' \
+      "$DEFCONFIG_RC" "$(json_escape_sh "$DEFCONFIG_LOG")"
+  fi
   exit "$DEFCONFIG_RC"
 fi
 
