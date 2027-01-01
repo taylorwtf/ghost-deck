@@ -7184,7 +7184,7 @@ var BOOT_RAF=0;
   syncBootLayout();
   function tick(){
    BOOT_RAF=0;
-   if(document.hidden||!bz||!bz.parentNode||(bz.style&&bz.style.display==="none")){stopBootTick();return;}
+   if((typeof document!=="undefined"&&document.hidden)||(typeof bz!=="undefined"&&(!bz||!bz.parentNode||(bz.style&&bz.style.display==="none")))){if(typeof stopBootTick==="function")stopBootTick();return;}
    frame++;var nowMs=Date.now(),t=(nowMs-t0)*0.001;
    var mU=morphing?Math.min(1,(nowMs-morphStart)/420):0,mE=easeOut3(mU);
    if(clk&&(frame%12===1)){var d=new Date();clk.textContent=("0"+d.getHours()).slice(-2)+":"+("0"+d.getMinutes()).slice(-2)+":"+("0"+d.getSeconds()).slice(-2)+" LOCAL";}
@@ -7374,7 +7374,7 @@ var BOOT_RAF=0;
      x.fillStyle="#ffffff";x.font="700 9px 'JetBrains Mono',monospace";x.fillText(mTxt,mxB+12,pTop+35);
     }
    }
-   startBootTick();
+   if(typeof startBootTick==="function")startBootTick();else BOOT_RAF=requestAnimationFrame(tick);
   }
   bootTickFn=tick;
   startBootTick();
