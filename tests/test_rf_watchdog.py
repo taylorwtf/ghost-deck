@@ -230,19 +230,23 @@ class TestRfWatchdog(unittest.TestCase):
             conn.close()
 
     def test_evil_twin_detection(self):
-        now_ts = time.time()
+        t0 = 1_700_000_000.0
         self._insert_wifi([
-            ("aa:00:00:00:00:01", "CafeWiFi", 1, 2412, -45, "WPA2", "V", now_ts, now_ts),
-            ("aa:00:00:00:00:02", "CafeWiFi", 6, 2437, -48, "WPA2", "V", now_ts, now_ts),  # |2437-2412| == 25 -> EVIL_TWIN
-            ("bb:00:00:00:00:01", "FarWiFi", 1, 2412, -45, "WPA2", "V", now_ts, now_ts),
-            ("bb:00:00:00:00:02", "FarWiFi", 11, 2462, -48, "WPA2", "V", now_ts, now_ts),  # |2462-2412| == 50 -> no alert
-            ("cc:00:00:00:00:01", "<hidden>", 1, 2412, -50, "WPA2", "V", now_ts, now_ts),
-            ("cc:00:00:00:00:02", "<hidden>", 1, 2412, -50, "WPA2", "V", now_ts, now_ts),
+            ("aa:00:00:00:00:01", "CafeWiFi", 1, 2412, -45, "WPA2", "V", t0, t0),
+            ("aa:00:00:00:00:02", "CafeWiFi", 6, 2437, -48, "WPA2", "V", t0, t0),  # |2437-2412| == 25 -> EVIL_TWIN
+            ("bb:00:00:00:00:01", "FarWiFi", 1, 2412, -45, "WPA2", "V", t0, t0),
+            ("bb:00:00:00:00:02", "FarWiFi", 11, 2462, -48, "WPA2", "V", t0, t0),  # |2462-2412| == 50 -> no alert
+            ("cc:00:00:00:00:01", "<hidden>", 1, 2412, -50, "WPA2", "V", t0, t0),
+            ("cc:00:00:00:00:02", "<hidden>", 1, 2412, -50, "WPA2", "V", t0, t0),
         ])
+
+        pushed = []
+        rf_watchdog.ha_push = lambda entity, state, attrs: pushed.append((entity, state, attrs))
 
         expected_key = "EVIL_TWIN:CafeWiFi:aa:00:00:00:00:01:aa:00:00:00:00:02"
         base = {"bssids": {}, "ssid_bss": {}}
-        base, alerts, _ = rf_watchdog.run_cycle(base, [], dirty=False)
+        with mock.patch("rf_watchdog.time.time", return_value=t0):
+            base, alerts, _ = rf_watchdog.run_cycle(base, [], dirty=False)
 
         evil_alerts = [a for a in alerts if a.get("rule") == "EVIL_TWIN"]
         self.assertEqual(len(evil_alerts), 1)
@@ -250,6 +254,7 @@ class TestRfWatchdog(unittest.TestCase):
         self.assertEqual(evil_alerts[0]["key"], expected_key)
         self.assertIn("aa:00:00:00:00:02@2437 vs aa:00:00:00:00:01@2412", evil_alerts[0]["data"])
         self.assertNotIn("<hidden>", base["ssid_bss"])
+        self.assertEqual(len([p for p in pushed if p[0] == "sensor.rfdeck_alert" and p[1] == "EVIL_TWIN"]), 1)
 
         # Emitted EVIL_TWIN alert must be persisted to SQLite events.
         evil_events = self._fetch_events("EVIL_TWIN")
@@ -258,16 +263,40 @@ class TestRfWatchdog(unittest.TestCase):
         self.assertEqual(evil_events[0][2], "EVIL_TWIN")
         self.assertEqual(evil_events[0][3], evil_alerts[0]["data"])
 
-        # Cycle 2 evaluates the reversed BSSID pair (01 vs 02) and must not emit a duplicate.
-        base, alerts, _ = rf_watchdog.run_cycle(base, alerts, dirty=False)
+        # Cycle 2 within cooldown evaluates the reversed BSSID pair (01 vs 02) and must not emit a duplicate.
+        with mock.patch("rf_watchdog.time.time", return_value=t0 + 60.0):
+            base, alerts, _ = rf_watchdog.run_cycle(base, alerts, dirty=False)
         evil_alerts_c2 = [a for a in alerts if a.get("rule") == "EVIL_TWIN"]
         self.assertEqual(len(evil_alerts_c2), 1)
         self.assertEqual(len(self._fetch_events("EVIL_TWIN")), 1)
+        self.assertEqual(len([p for p in pushed if p[0] == "sensor.rfdeck_alert" and p[1] == "EVIL_TWIN"]), 1)
 
         # Even if alerts list is cleared within the cooldown window, fresh() must suppress the reversed pair.
-        base, alerts_after_clear, _ = rf_watchdog.run_cycle(base, [], dirty=False)
+        with mock.patch("rf_watchdog.time.time", return_value=t0 + 120.0):
+            base, alerts_after_clear, _ = rf_watchdog.run_cycle(base, [], dirty=False)
         self.assertEqual([a for a in alerts_after_clear if a.get("rule") == "EVIL_TWIN"], [])
         self.assertEqual(len(self._fetch_events("EVIL_TWIN")), 1)
+
+        # After the 900s cooldown expires, a repeat attack re-alerts even while the prior alert remains in alerts.
+        t_after = t0 + 901.0
+        self._insert_wifi([
+            ("aa:00:00:00:00:01", "CafeWiFi", 1, 2412, -45, "WPA2", "V", t0, t_after),
+            ("aa:00:00:00:00:02", "CafeWiFi", 6, 2437, -48, "WPA2", "V", t0, t_after),
+        ])
+        with mock.patch("rf_watchdog.time.time", return_value=t_after):
+            base, alerts, _ = rf_watchdog.run_cycle(base, alerts, dirty=False)
+        evil_alerts_after = [a for a in alerts if a.get("rule") == "EVIL_TWIN"]
+        self.assertEqual(len(evil_alerts_after), 2)
+        self.assertEqual(evil_alerts_after[-1]["key"], expected_key)
+        self.assertEqual(len(self._fetch_events("EVIL_TWIN")), 2)
+        self.assertEqual(len([p for p in pushed if p[0] == "sensor.rfdeck_alert" and p[1] == "EVIL_TWIN"]), 2)
+
+        # Immediately after re-alerting, cooldown suppresses duplicates again.
+        with mock.patch("rf_watchdog.time.time", return_value=t_after + 10.0):
+            base, alerts, _ = rf_watchdog.run_cycle(base, alerts, dirty=False)
+        self.assertEqual(len([a for a in alerts if a.get("rule") == "EVIL_TWIN"]), 2)
+        self.assertEqual(len(self._fetch_events("EVIL_TWIN")), 2)
+        self.assertEqual(len([p for p in pushed if p[0] == "sensor.rfdeck_alert" and p[1] == "EVIL_TWIN"]), 2)
 
     def test_unknown_ssid_skipped_for_evil_twin_and_cipher_events(self):
         now_ts = time.time()
@@ -622,36 +651,75 @@ class TestRfWatchdog(unittest.TestCase):
         self.assertIn("_pushed", hydrated[0])
         self.assertEqual(hydrated[1]["rule"], "NEW_BSSID")
         self.assertEqual(hydrated[1]["_pushed"], 1234.5)
+        # Missing _pushed on hydrated EVIL_TWIN must not fabricate a cooldown entry.
+        self.assertEqual(rf_watchdog.ALERT_T, {})
+
+        # Cooldown seeding edge cases: valid timestamps, max-of-duplicates, future clamping,
+        # and ignoring invalid _pushed values, empty keys, or non-EVIL_TWIN rules.
+        t_now = 1_700_005_000.0
+        with open(self.out_path, "w", encoding="utf-8") as f:
+            f.write(
+                '{"alerts": ['
+                '{"rule": "EVIL_TWIN", "key": "dup_key", "_pushed": 1700004100.0},'
+                '{"rule": "EVIL_TWIN", "key": "dup_key", "_pushed": 1700004800.0},'
+                '{"rule": "EVIL_TWIN", "key": "dup_key", "_pushed": 1700004500.0},'
+                '{"rule": "EVIL_TWIN", "key": "future_key", "_pushed": 1700009999.0},'
+                '{"rule": "EVIL_TWIN", "key": "bool_key", "_pushed": true},'
+                '{"rule": "EVIL_TWIN", "key": "str_key", "_pushed": "1700004900"},'
+                '{"rule": "EVIL_TWIN", "key": "zero_key", "_pushed": 0},'
+                '{"rule": "EVIL_TWIN", "key": "neg_key", "_pushed": -10.5},'
+                '{"rule": "EVIL_TWIN", "key": "nan_key", "_pushed": NaN},'
+                '{"rule": "EVIL_TWIN", "key": "inf_key", "_pushed": Infinity},'
+                '{"rule": "EVIL_TWIN", "key": "", "_pushed": 1700004900.0},'
+                '{"rule": "EVIL_TWIN", "key": "   ", "_pushed": 1700004900.0},'
+                '{"rule": "WATCHLIST_SEEN", "key": "wl_key", "_pushed": 1700004900.0}'
+                ']}'
+            )
+        custom_alert_t = {}
+        with mock.patch("rf_watchdog.time.time", return_value=t_now):
+            rf_watchdog.load_alerts(self.out_path, alert_t=custom_alert_t)
+        self.assertEqual(rf_watchdog.ALERT_T, {})
+        self.assertEqual(
+            custom_alert_t,
+            {
+                rf_watchdog._alert_cooldown_key("EVIL_TWIN", "dup_key"): 1_700_004_800.0,
+                rf_watchdog._alert_cooldown_key("EVIL_TWIN", "future_key"): t_now,
+            },
+        )
 
     def test_restart_hydration_preserves_alerts_dedupes_evil_twin_and_skips_ha_push(self):
-        now_ts = time.time()
+        t0 = 1_700_000_000.0
         self._insert_wifi([
-            ("aa:00:00:00:00:01", "CafeWiFi", 1, 2412, -45, "WPA2", "V", now_ts, now_ts),
-            ("aa:00:00:00:00:02", "CafeWiFi", 6, 2437, -48, "WPA2", "V", now_ts, now_ts),
+            ("aa:00:00:00:00:01", "CafeWiFi", 1, 2412, -45, "WPA2", "V", t0, t0),
+            ("aa:00:00:00:00:02", "CafeWiFi", 6, 2437, -48, "WPA2", "V", t0, t0),
         ])
 
         pushed = []
         rf_watchdog.ha_push = lambda entity, state, attrs: pushed.append((entity, state, attrs))
 
         # Initial run before restart: emits NEW_BSSID + EVIL_TWIN and writes BASE & OUT.
-        base, dirty = rf_watchdog.load_base(self.base_path)
-        alerts = rf_watchdog.load_alerts(self.out_path)
-        base, alerts, _ = rf_watchdog.run_cycle(base, alerts, dirty=dirty)
+        with mock.patch("rf_watchdog.time.time", return_value=t0):
+            base, dirty = rf_watchdog.load_base(self.base_path)
+            alerts = rf_watchdog.load_alerts(self.out_path)
+            base, alerts, _ = rf_watchdog.run_cycle(base, alerts, dirty=dirty)
         self.assertEqual(len([a for a in alerts if a.get("rule") == "EVIL_TWIN"]), 1)
         self.assertEqual(len([p for p in pushed if p[0] == "sensor.rfdeck_alert" and p[1] == "EVIL_TWIN"]), 1)
 
-        # Simulate daemon restart: reset in-memory ALERT_T and _hb, reload BASE and OUT.
+        # Simulate immediate daemon restart (within 900s cooldown): reset in-memory ALERT_T and _hb, reload BASE and OUT.
+        t_restart_soon = t0 + 60.0
         pushed.clear()
         rf_watchdog.ALERT_T.clear()
         rf_watchdog._hb = 0
-        restarted_base, restarted_dirty = rf_watchdog.load_base(self.base_path)
-        restarted_alerts = rf_watchdog.load_alerts(self.out_path)
+        with mock.patch("rf_watchdog.time.time", return_value=t_restart_soon):
+            restarted_base, restarted_dirty = rf_watchdog.load_base(self.base_path)
+            restarted_alerts = rf_watchdog.load_alerts(self.out_path)
         self.assertEqual(len(restarted_alerts), len(alerts))
 
-        # First cycle after restart: preserves prior alerts, emits no duplicate EVIL_TWIN, zero alert ha_push.
-        restarted_base, restarted_alerts, _ = rf_watchdog.run_cycle(
-            restarted_base, restarted_alerts, dirty=restarted_dirty
-        )
+        # First cycle after immediate restart: preserves prior alerts, emits no duplicate EVIL_TWIN, zero alert ha_push.
+        with mock.patch("rf_watchdog.time.time", return_value=t_restart_soon):
+            restarted_base, restarted_alerts, _ = rf_watchdog.run_cycle(
+                restarted_base, restarted_alerts, dirty=restarted_dirty
+            )
         evil_alerts = [a for a in restarted_alerts if a.get("rule") == "EVIL_TWIN"]
         self.assertEqual(len(evil_alerts), 1)
         self.assertEqual(len(self._fetch_events("EVIL_TWIN")), 1)
@@ -663,16 +731,39 @@ class TestRfWatchdog(unittest.TestCase):
         self.assertEqual(len([a for a in persisted["alerts"] if a.get("rule") == "EVIL_TWIN"]), 1)
         self.assertEqual(len(persisted["alerts"]), len(alerts))
 
+        # Simulate daemon restart after the 900s cooldown expires: seeded timestamp must allow re-alerting.
+        t_restart_after = t0 + 901.0
+        self._insert_wifi([
+            ("aa:00:00:00:00:01", "CafeWiFi", 1, 2412, -45, "WPA2", "V", t0, t_restart_after),
+            ("aa:00:00:00:00:02", "CafeWiFi", 6, 2437, -48, "WPA2", "V", t0, t_restart_after),
+        ])
+        pushed.clear()
+        rf_watchdog.ALERT_T.clear()
+        rf_watchdog._hb = 0
+        with mock.patch("rf_watchdog.time.time", return_value=t_restart_after):
+            restarted_base, restarted_dirty = rf_watchdog.load_base(self.base_path)
+            restarted_alerts = rf_watchdog.load_alerts(self.out_path)
+            restarted_base, restarted_alerts, _ = rf_watchdog.run_cycle(
+                restarted_base, restarted_alerts, dirty=restarted_dirty
+            )
+        evil_alerts_after = [a for a in restarted_alerts if a.get("rule") == "EVIL_TWIN"]
+        self.assertEqual(len(evil_alerts_after), 2)
+        self.assertEqual(len(self._fetch_events("EVIL_TWIN")), 2)
+        alert_pushes_after = [p for p in pushed if p[0] == "sensor.rfdeck_alert"]
+        self.assertEqual(len(alert_pushes_after), 1)
+        self.assertEqual(alert_pushes_after[0][1], "EVIL_TWIN")
+
         # WD_RESET must still clear both baseline and hydrated alerts.
         conn = sqlite3.connect(self.db_path)
         conn.execute("DELETE FROM wifi")
         conn.commit()
         conn.close()
         with open(self.wd_reset_path, "w", encoding="utf-8") as f:
-            f.write(str(time.time()))
-        restarted_base, restarted_alerts, wrote = rf_watchdog.run_cycle(
-            restarted_base, restarted_alerts, dirty=False
-        )
+            f.write(str(t_restart_after + 5.0))
+        with mock.patch("rf_watchdog.time.time", return_value=t_restart_after + 5.0):
+            restarted_base, restarted_alerts, wrote = rf_watchdog.run_cycle(
+                restarted_base, restarted_alerts, dirty=False
+            )
         self.assertTrue(wrote)
         self.assertEqual(restarted_base, {"bssids": {}, "ssid_bss": {}})
         self.assertEqual(len(restarted_alerts), 1)

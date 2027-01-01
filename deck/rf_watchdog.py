@@ -3,7 +3,7 @@
 # Wi-Fi rules (LIVE now): NEW_BSSID, EVIL_TWIN (same SSID, diff BSSID, same/adjacent chan),
 # OPEN_CIPHER on named SSID. LTE rules (armed; active when sim=READY): UNSEEN_PCI_TAC,
 # RAT_DOWNGRADE, RSRP_DROP>15dB. BLE tracker rule dormant (STANDBY_STACK_LOCKED).
-import copy, json, math, os, queue, sqlite3, sys, threading, time, urllib.request
+import copy, hashlib, json, math, os, queue, sqlite3, sys, threading, time, urllib.request
 
 _DECK_DIR = os.path.dirname(os.path.abspath(__file__))
 if _DECK_DIR and _DECK_DIR not in sys.path:
@@ -122,10 +122,15 @@ _ha_cooldown_until = 0.0
 _HA_STOP = object()
 
 ALERT_T = {}
+
+
+def _alert_cooldown_key(rule, key):
+    return rule + "|" + hashlib.sha1(str(key).encode()).hexdigest()[:12]
+
+
 def fresh(rule, key, cool=900, alert_t=None):
-    import hashlib
     target = ALERT_T if alert_t is None else alert_t
-    k = rule + "|" + hashlib.sha1(str(key).encode()).hexdigest()[:12]
+    k = _alert_cooldown_key(rule, key)
     t = time.time()
     if t - target.get(k, 0) < cool:
         return False
@@ -382,7 +387,7 @@ def load_base(path=None):
     return base, (dirty if loaded else False)
 
 
-def load_alerts(path=None):
+def load_alerts(path=None, alert_t=None):
     """Hydrate prior valid alert dicts from watchdog_state.json and mark them pushed."""
     target = OUT if path is None else path
     try:
@@ -404,10 +409,27 @@ def load_alerts(path=None):
         if not isinstance(rule, str) or not rule.strip():
             continue
         entry = dict(item)
+        raw_pushed = entry.get("_pushed")
         if "_pushed" not in entry:
             entry["_pushed"] = pushed_ts
-        hydrated.append(entry)
-    return hydrated[-200:]
+        hydrated.append((entry, raw_pushed))
+    retained = hydrated[-200:]
+    cooldowns = ALERT_T if alert_t is None else alert_t
+    for entry, raw_pushed in retained:
+        if entry.get("rule") != "EVIL_TWIN":
+            continue
+        key = entry.get("key")
+        if not isinstance(key, str) or not key.strip():
+            continue
+        seeded_ts = _finite_num(raw_pushed)
+        if seeded_ts is None or seeded_ts <= 0:
+            continue
+        seeded_ts = min(seeded_ts, pushed_ts)
+        ck = _alert_cooldown_key("EVIL_TWIN", key)
+        prev_ts = cooldowns.get(ck)
+        if prev_ts is None or seeded_ts > prev_ts:
+            cooldowns[ck] = seeded_ts
+    return [entry for entry, _ in retained]
 
 
 def _open_db(path=None):
@@ -565,12 +587,11 @@ def run_cycle(base, alerts, dirty=False):
                             continue
                         b_lo, b_hi = (bssid, b2) if bssid < b2 else (b2, bssid)
                         key = f"EVIL_TWIN:{ssid}:{b_lo}:{b_hi}"
-                        if not any(a.get("key") == key for a in next_alerts):
+                        if fresh("EVIL_TWIN", key, alert_t=next_alert_t):
                             _d = {"ts": now(), "sev": "HIGH", "rule": "EVIL_TWIN",
                                   "key": key, "data": f"{ssid}: {bssid}@{mhz} vs {b2}@{m2}"}
-                            if fresh("EVIL_TWIN", key, alert_t=next_alert_t):
-                                next_alerts.append(_d)
-                                _insert_event(db, ts, "watchdog", "EVIL_TWIN", _d["data"], has_node_id=events_has_node_id)
+                            next_alerts.append(_d)
+                            _insert_event(db, ts, "watchdog", "EVIL_TWIN", _d["data"], has_node_id=events_has_node_id)
                 if ssid_map.get(bssid) != mhz:
                     ssid_map[bssid] = mhz
                     next_dirty = True
