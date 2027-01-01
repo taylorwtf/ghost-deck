@@ -7,11 +7,11 @@ Isolated Python 3 standard-library R&D spike for restoring real offline GNSS fix
 1. **Path A — USB-C OTG Serial GNSS (`probe.py` + `nmea_capture.py`)**:
    - Hardware preflight for `/dev/ttyACM*`, `/dev/ttyUSB*`, `/dev/bus/usb`, kernel serial drivers (`cdc_acm`, `usbserial`, `ftdi_sio`, `cp210x`, `pl2303`), and OTG VBUS permissions.
    - Pure POSIX `termios` + `select` serial reader with strict NMEA-0183 checksum validation (GGA, GSV, RMC) and optional UBX `NAV-PVT` frame decoding.
-   - Atomic status snapshots (`out/status.json`), verified-only fix log (`out/gnss_lab.jsonl`), and lifecycle/recovery events (`out/events.jsonl`).
+   - Atomic status snapshots (`/data/local/lab/gnss_probe/status.json`), verified-only fix log (`/data/local/lab/gnss_probe/gnss_lab.jsonl`), and lifecycle/recovery events (`/data/local/lab/gnss_probe/events.jsonl`).
 2. **Path B — Non-Intrusive Read-Only MSM8953 Modem Audit (`modem_audit.py`)**:
    - Inspects `/dev/smdcntl*`, `qmuxd` sockets, and `/proc` holders of `/dev/diag`.
    - Never opens `/dev/diag`; skips DIAG probing safely (`STANDBY_DIAG_BUSY`) whenever `lte_watch.py` or another process holds `/dev/diag`.
-   - Records QMI LOC and DIAG GNSS log code (`0x1476`, `0x1477`, `0x1478`) maintenance-window readiness to `out/modem_audit.json`.
+   - Records QMI LOC and DIAG GNSS log code (`0x1476`, `0x1477`, `0x1478`) maintenance-window readiness to `/data/local/lab/gnss_probe/modem_audit.json`.
 
 ## Guardrails
 
@@ -33,7 +33,10 @@ DECK_LAB_GNSS_PROBE=1 python3 /root/deck/lab/gnss_probe/probe.py --capture-secon
 # 3. Standalone read-only MSM8953 modem audit
 python3 /root/deck/lab/gnss_probe/modem_audit.py --json
 
-# 4. Offline verification & graduation gate check
+# 4. Gate 2 20-minute RSS/OOM/restart soak (run in parallel with probe.py capture)
+python3 /root/deck/lab/gnss_probe/soak.py --samples 21 --interval 60 --json
+
+# 5. Offline verification & graduation gate check
 python3 /root/deck/lab/gnss_probe/verify.py
 python3 /root/deck/lab/gnss_probe/gates.py
 ```

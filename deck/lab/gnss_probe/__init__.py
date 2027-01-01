@@ -103,9 +103,11 @@ LAB_PROC_PATTERNS: Tuple[str, ...] = (
     "gnss_probe/probe.py",
     "gnss_probe/nmea_capture.py",
     "gnss_probe/modem_audit.py",
+    "gnss_probe/soak.py",
     "gnss_probe.probe",
     "gnss_probe.nmea_capture",
     "gnss_probe.modem_audit",
+    "gnss_probe.soak",
 )
 
 # Explicitly tracked unverified hardware assumptions until on-device TB-X704V execution

@@ -23,9 +23,11 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from deck.lab.gnss_probe import (
+    DEFAULT_OUT_DIR,
     DIAG_GNSS_LOG_CODES,
     DIAG_SUBSYS_GNSS_SOC,
     ENV_OPT_IN,
+    LAB_PROC_PATTERNS,
     STATE_LIVE_USB_NMEA,
     STATE_LIVE_USB_UBX,
     STATE_STANDBY_DIAG_BUSY,
@@ -35,7 +37,13 @@ from deck.lab.gnss_probe import (
     STATE_STANDBY_OPT_IN_DISABLED,
     STATE_STANDBY_USB_PERM_DENIED,
 )
-from deck.lab.gnss_probe.gates import evaluate_all_gates
+from deck.lab.gnss_probe.gates import evaluate_all_gates, evaluate_gate_2
+from deck.lab.gnss_probe.soak import (
+    build_arg_parser as build_soak_arg_parser,
+    main as soak_main,
+    run_soak,
+    sample_pipeline_rss,
+)
 from deck.lab.gnss_probe.io_utils import (
     acquire_exclusive_lock,
     append_jsonl,
@@ -1875,6 +1883,424 @@ class TestSelfHealingRecoveryAndGates(unittest.TestCase):
                         cap.backoff_history,
                         [1.0, 2.0, 4.0, 8.0, 16.0, 30.0, 1.0, 2.0],
                     )
+
+
+class TestGnssSoakRunner(unittest.TestCase):
+    @staticmethod
+    def _make_sample(
+        *,
+        prod_mb: float = 120.0,
+        lab_mb: float = 15.0,
+        avail_mb: float = 900.0,
+        tracked_pids: Optional[Dict[str, List[int]]] = None,
+    ) -> Dict[str, Any]:
+        pids = (
+            tracked_pids
+            if tracked_pids is not None
+            else {
+                "deck_server.py": [101],
+                "rf_collector.py": [102],
+                "lte_watch.py": [103],
+            }
+        )
+        return {
+            "ts": "2027-01-01T00:00:00Z",
+            "production_rss_mb": prod_mb,
+            "lab_rss_mb": lab_mb,
+            "total_rss_mb": round(prod_mb + lab_mb, 2),
+            "mem_available_mb": avail_mb,
+            "process_count": sum(len(v) for v in pids.values()) + (1 if lab_mb > 0 else 0),
+            "processes": [],
+            "tracked_pids": pids,
+        }
+
+    def test_lab_proc_patterns_include_soak_runner(self) -> None:
+        self.assertIn("gnss_probe/soak.py", LAB_PROC_PATTERNS)
+        self.assertIn("gnss_probe.soak", LAB_PROC_PATTERNS)
+
+    def test_sample_pipeline_rss_reads_proc_rss_tracked_pids_and_meminfo(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            proc_root = Path(tmp) / "proc"
+            proc_root.mkdir()
+            (proc_root / "meminfo").write_text(
+                "MemTotal:        2048000 kB\nMemAvailable:    1048576 kB\n",
+                encoding="utf-8",
+            )
+            fake_procs = [
+                (101, "python3 /root/deck/deck_server.py", 40960),
+                (102, "python3 /root/deck/rf_collector.py", 30720),
+                (103, "python3 /root/deck/lte_watch.py", 20480),
+                (201, "python3 /root/deck/lab/gnss_probe/probe.py --capture-seconds 1200", 10240),
+                (202, "python3 /root/deck/lab/gnss_probe/soak.py --samples 21", 5120),
+                (999, "/usr/bin/unrelated_daemon", 999999),
+            ]
+            for pid, cmdline, rss_kb in fake_procs:
+                pdir = proc_root / str(pid)
+                pdir.mkdir()
+                (pdir / "cmdline").write_bytes(cmdline.encode("utf-8").replace(b" ", b"\x00") + b"\x00")
+                (pdir / "status").write_text(
+                    f"Name:\tpython3\nPid:\t{pid}\nVmRSS:\t{rss_kb} kB\n",
+                    encoding="utf-8",
+                )
+
+            sample = sample_pipeline_rss(proc_root=proc_root)
+            self.assertAlmostEqual(sample["production_rss_mb"], 90.0, places=2)
+            self.assertAlmostEqual(sample["lab_rss_mb"], 15.0, places=2)
+            self.assertAlmostEqual(sample["total_rss_mb"], 105.0, places=2)
+            self.assertAlmostEqual(sample["mem_available_mb"], 1024.0, places=2)
+            self.assertEqual(sample["process_count"], 5)
+            self.assertEqual(
+                sample["tracked_pids"],
+                {
+                    "deck_server.py": [101],
+                    "rf_collector.py": [102],
+                    "lte_watch.py": [103],
+                },
+            )
+
+    def test_run_soak_pass_writes_artifacts_and_passes_gate_2(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "gnss_probe"
+            clock = [1000.0]
+
+            def _fake_sleep(sec: float) -> None:
+                clock[0] += sec
+
+            report = run_soak(
+                samples_count=21,
+                interval_sec=60.0,
+                out_dir=out_dir,
+                sample_fn=lambda: self._make_sample(prod_mb=140.5, lab_mb=18.25, avail_mb=812.5),
+                oom_fn=lambda: {"accessible": True, "oom_events": [], "oom_count": 0},
+                sleep_fn=_fake_sleep,
+                monotonic_fn=lambda: clock[0],
+            )
+
+            self.assertEqual(report["status"], "PASS")
+            self.assertEqual(report["samples_count"], 21)
+            self.assertEqual(report["duration_nominal_sec"], 1200.0)
+            self.assertEqual(report["elapsed_sec"], 1200.0)
+            self.assertAlmostEqual(report["peak_total_rss_mb"], 158.75, places=2)
+            self.assertAlmostEqual(report["peak_lab_rss_mb"], 18.25, places=2)
+            self.assertTrue(report["dmesg_accessible"])
+            self.assertEqual(report["new_oom_events"], [])
+            self.assertEqual(report["new_oom_count"], 0)
+            self.assertEqual(
+                report["production_restarts"],
+                {"deck_server.py": 0, "rf_collector.py": 0, "lte_watch.py": 0},
+            )
+            self.assertEqual(report["restarted_processes"], [])
+            self.assertEqual(report["dead_processes"], [])
+            self.assertEqual(report["absent_processes"], [])
+            self.assertEqual(report["late_started_processes"], [])
+
+            latest_path = Path(report["latest_file"])
+            soak_path = Path(report["soak_file"])
+            self.assertTrue(latest_path.is_file())
+            self.assertTrue(soak_path.is_file())
+            self.assertEqual(latest_path.name, "latest_soak.json")
+            self.assertTrue(soak_path.name.startswith("soak_"))
+            self.assertTrue(soak_path.name.endswith(".json"))
+
+            gate2 = evaluate_gate_2(out_dir)
+            self.assertEqual(gate2["status"], "PASS")
+            self.assertEqual(gate2["production_restarts"], 0)
+            self.assertAlmostEqual(gate2["peak_total_rss_mb"], 158.75, places=2)
+            self.assertEqual(gate2["duration_sec"], 1200.0)
+
+    def test_run_soak_fail_cases_and_gate_2_rejection(self) -> None:
+        base_pids = {"deck_server.py": [101], "rf_collector.py": [102], "lte_watch.py": [103]}
+        cases = [
+            (
+                "rss_at_budget",
+                [self._make_sample(prod_mb=330.0, lab_mb=20.0, tracked_pids=base_pids)] * 3,
+                [
+                    {"accessible": True, "oom_events": [], "oom_count": 0},
+                    {"accessible": True, "oom_events": [], "oom_count": 0},
+                ],
+                "budget",
+            ),
+            (
+                "non_positive_total_rss",
+                [self._make_sample(prod_mb=0.0, lab_mb=0.0, tracked_pids=base_pids)] * 3,
+                [
+                    {"accessible": True, "oom_events": [], "oom_count": 0},
+                    {"accessible": True, "oom_events": [], "oom_count": 0},
+                ],
+                "must be > 0.0 MB",
+            ),
+            (
+                "new_oom_event",
+                [self._make_sample(tracked_pids=base_pids)] * 3,
+                [
+                    {"accessible": True, "oom_events": ["Out of memory: Killed process 1"], "oom_count": 1},
+                    {
+                        "accessible": True,
+                        "oom_events": [
+                            "Out of memory: Killed process 1",
+                            "Out of memory: Killed process 1",
+                        ],
+                        "oom_count": 2,
+                    },
+                ],
+                "new OOM event",
+            ),
+            (
+                "direct_daemon_restart",
+                [
+                    self._make_sample(tracked_pids={"deck_server.py": [101], "rf_collector.py": [102], "lte_watch.py": [103]}),
+                    self._make_sample(tracked_pids={"deck_server.py": [201], "rf_collector.py": [102], "lte_watch.py": [103]}),
+                    self._make_sample(tracked_pids={"deck_server.py": [201], "rf_collector.py": [102], "lte_watch.py": [103]}),
+                ],
+                [
+                    {"accessible": True, "oom_events": [], "oom_count": 0},
+                    {"accessible": True, "oom_events": [], "oom_count": 0},
+                ],
+                "production daemon restart",
+            ),
+            (
+                "disappear_reappear_restart",
+                [
+                    self._make_sample(tracked_pids={"deck_server.py": [101], "rf_collector.py": [102], "lte_watch.py": [103]}),
+                    self._make_sample(tracked_pids={"deck_server.py": [101], "rf_collector.py": [], "lte_watch.py": [103]}),
+                    self._make_sample(tracked_pids={"deck_server.py": [101], "rf_collector.py": [202], "lte_watch.py": [103]}),
+                ],
+                [
+                    {"accessible": True, "oom_events": [], "oom_count": 0},
+                    {"accessible": True, "oom_events": [], "oom_count": 0},
+                ],
+                "production daemon restart",
+            ),
+            (
+                "dead_daemon",
+                [
+                    self._make_sample(tracked_pids={"deck_server.py": [101], "rf_collector.py": [102], "lte_watch.py": [103]}),
+                    self._make_sample(tracked_pids={"deck_server.py": [101], "rf_collector.py": [102], "lte_watch.py": []}),
+                    self._make_sample(tracked_pids={"deck_server.py": [101], "rf_collector.py": [102], "lte_watch.py": []}),
+                ],
+                [
+                    {"accessible": True, "oom_events": [], "oom_count": 0},
+                    {"accessible": True, "oom_events": [], "oom_count": 0},
+                ],
+                "died during soak",
+            ),
+            (
+                "late_started_daemon",
+                [
+                    self._make_sample(tracked_pids={"deck_server.py": [101], "rf_collector.py": [102], "lte_watch.py": []}),
+                    self._make_sample(tracked_pids={"deck_server.py": [101], "rf_collector.py": [102], "lte_watch.py": [303]}),
+                    self._make_sample(tracked_pids={"deck_server.py": [101], "rf_collector.py": [102], "lte_watch.py": [303]}),
+                ],
+                [
+                    {"accessible": True, "oom_events": [], "oom_count": 0},
+                    {"accessible": True, "oom_events": [], "oom_count": 0},
+                ],
+                "started late",
+            ),
+        ]
+
+        for label, sample_seq, oom_seq, expected_reason in cases:
+            with self.subTest(case=label):
+                with tempfile.TemporaryDirectory() as tmp:
+                    out_dir = Path(tmp) / "out"
+                    sample_iter = iter(sample_seq)
+                    oom_iter = iter(oom_seq)
+                    clock = [0.0]
+
+                    def _fake_sleep(sec: float) -> None:
+                        clock[0] += sec
+
+                    report = run_soak(
+                        samples_count=len(sample_seq),
+                        interval_sec=600.0,
+                        out_dir=out_dir,
+                        sample_fn=lambda: next(sample_iter),
+                        oom_fn=lambda: next(oom_iter),
+                        sleep_fn=_fake_sleep,
+                        monotonic_fn=lambda: clock[0],
+                    )
+                    self.assertEqual(report["status"], "FAIL")
+                    self.assertIn(expected_reason, report["reason"])
+                    gate2 = evaluate_gate_2(out_dir)
+                    self.assertEqual(gate2["status"], "FAIL")
+
+    def test_run_soak_short_elapsed_fails_gate_2(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out"
+            clock = [500.0]
+
+            def _fake_sleep(sec: float) -> None:
+                clock[0] += 1.0  # Real elapsed time only 2s despite interval=600s
+
+            report = run_soak(
+                samples_count=3,
+                interval_sec=600.0,
+                out_dir=out_dir,
+                sample_fn=lambda: self._make_sample(),
+                oom_fn=lambda: {"accessible": True, "oom_events": [], "oom_count": 0},
+                sleep_fn=_fake_sleep,
+                monotonic_fn=lambda: clock[0],
+            )
+            self.assertEqual(report["status"], "PASS")
+            self.assertEqual(report["elapsed_sec"], 2.0)
+            gate2 = evaluate_gate_2(out_dir)
+            self.assertEqual(gate2["status"], "FAIL")
+            self.assertIn("soak duration", gate2["reason"])
+
+    def test_run_soak_inconclusive_cases(self) -> None:
+        cases = [
+            (
+                "dmesg_inaccessible",
+                self._make_sample(),
+                {"accessible": False, "oom_events": [], "oom_count": 0},
+                "dmesg not accessible",
+            ),
+            (
+                "no_active_lab_process",
+                self._make_sample(prod_mb=120.0, lab_mb=0.0),
+                {"accessible": True, "oom_events": [], "oom_count": 0},
+                "no active GNSS lab process",
+            ),
+            (
+                "absent_production_daemon",
+                self._make_sample(
+                    tracked_pids={
+                        "deck_server.py": [101],
+                        "rf_collector.py": [],
+                        "lte_watch.py": [103],
+                    }
+                ),
+                {"accessible": True, "oom_events": [], "oom_count": 0},
+                "never observed during soak",
+            ),
+        ]
+        for label, sample, oom_payload, expected_reason in cases:
+            with self.subTest(case=label):
+                with tempfile.TemporaryDirectory() as tmp:
+                    out_dir = Path(tmp) / "out"
+                    clock = [0.0]
+
+                    def _fake_sleep(sec: float) -> None:
+                        clock[0] += sec
+
+                    report = run_soak(
+                        samples_count=2,
+                        interval_sec=1200.0,
+                        out_dir=out_dir,
+                        sample_fn=lambda s=sample: s,
+                        oom_fn=lambda o=oom_payload: o,
+                        sleep_fn=_fake_sleep,
+                        monotonic_fn=lambda: clock[0],
+                    )
+                    self.assertEqual(report["status"], "INCONCLUSIVE")
+                    self.assertIn(expected_reason, report["reason"])
+                    gate2 = evaluate_gate_2(out_dir)
+                    self.assertEqual(gate2["status"], "FAIL")
+                    self.assertIn("INCONCLUSIVE", gate2["reason"])
+
+    def test_soak_cli_validation_json_and_passive_lock_compatibility(self) -> None:
+        parser = build_soak_arg_parser()
+        defaults = parser.parse_args([])
+        self.assertEqual(defaults.samples, 21)
+        self.assertEqual(defaults.interval, 60.0)
+        self.assertEqual(defaults.out_dir, DEFAULT_OUT_DIR)
+        self.assertEqual(defaults.rss_budget_mb, 350.0)
+        self.assertFalse(defaults.json)
+
+        import contextlib
+        import io
+
+        for bad_argv in (
+            ["--samples", "0"],
+            ["--samples", "-2"],
+            ["--interval", "0"],
+            ["--interval", "-5"],
+            ["--interval", "nan"],
+            ["--rss-budget-mb", "0"],
+            ["--rss-budget-mb", "inf"],
+        ):
+            with self.subTest(argv=bad_argv):
+                with contextlib.redirect_stderr(io.StringIO()):
+                    with self.assertRaises(SystemExit) as ctx:
+                        parser.parse_args(bad_argv)
+                self.assertEqual(ctx.exception.code, 2)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out"
+            stdout_buf = io.StringIO()
+            with mock.patch(
+                "deck.lab.gnss_probe.soak.sample_pipeline_rss",
+                return_value=self._make_sample(),
+            ), mock.patch(
+                "deck.lab.gnss_probe.soak._check_dmesg_oom",
+                return_value={"accessible": True, "oom_events": [], "oom_count": 0},
+            ), mock.patch(
+                "deck.lab.gnss_probe.soak.time.sleep",
+                return_value=None,
+            ), contextlib.redirect_stdout(stdout_buf):
+                rc = soak_main(["--samples", "2", "--interval", "1", "--out-dir", str(out_dir), "--json"])
+            self.assertEqual(rc, 0)
+            cli_payload = json.loads(stdout_buf.getvalue())
+            self.assertEqual(cli_payload["status"], "PASS")
+            self.assertTrue((out_dir / "latest_soak.json").is_file())
+
+            # INCONCLUSIVE (e.g. dmesg inaccessible) exits with code 1
+            inc_buf = io.StringIO()
+            with mock.patch(
+                "deck.lab.gnss_probe.soak.sample_pipeline_rss",
+                return_value=self._make_sample(),
+            ), mock.patch(
+                "deck.lab.gnss_probe.soak._check_dmesg_oom",
+                return_value={"accessible": False, "oom_events": [], "oom_count": 0},
+            ), mock.patch(
+                "deck.lab.gnss_probe.soak.time.sleep",
+                return_value=None,
+            ), contextlib.redirect_stdout(inc_buf):
+                rc_inc = soak_main(["--samples", "1", "--interval", "1", "--out-dir", str(out_dir), "--json"])
+            self.assertEqual(rc_inc, 1)
+            self.assertEqual(json.loads(inc_buf.getvalue())["status"], "INCONCLUSIVE")
+
+        # Direct script invocation stays passive even while gnss_probe.lock is held
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out"
+            out_dir.mkdir()
+            lock_fd = acquire_exclusive_lock(out_dir / "gnss_probe.lock")
+            self.assertIsNotNone(lock_fd)
+            try:
+                proc = subprocess.run(
+                    [
+                        sys.executable,
+                        str(REPO_ROOT / "deck" / "lab" / "gnss_probe" / "soak.py"),
+                        "--samples",
+                        "1",
+                        "--interval",
+                        "1",
+                        "--out-dir",
+                        str(out_dir),
+                        "--json",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                    check=False,
+                )
+            finally:
+                release_exclusive_lock(lock_fd)
+
+            payload = json.loads(proc.stdout)
+            self.assertIn(payload["status"], {"PASS", "FAIL", "INCONCLUSIVE"})
+            self.assertEqual(proc.returncode, 0 if payload["status"] == "PASS" else 1)
+            self.assertTrue((out_dir / "latest_soak.json").is_file())
+
+    def test_docs_and_gates_docstring_reference_default_out_dir(self) -> None:
+        gnss_dir = REPO_ROOT / "deck" / "lab" / "gnss_probe"
+        for filename in ("README.md", "GRADUATION.md", "gates.py"):
+            text = (gnss_dir / filename).read_text(encoding="utf-8")
+            self.assertNotIn("deck/lab/gnss_probe/out/", text, msg=f"stale path in {filename}")
+            self.assertIn("/data/local/lab/gnss_probe", text, msg=f"missing DEFAULT_OUT_DIR in {filename}")
+        for filename in ("README.md", "GRADUATION.md"):
+            text = (gnss_dir / filename).read_text(encoding="utf-8")
+            self.assertIn("soak.py", text, msg=f"missing soak.py command in {filename}")
 
 
 if __name__ == "__main__":

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Graduation gate evaluator for promoting the GNSS lab probe into production.
 
-Evaluates recorded on-device artifacts in ``deck/lab/gnss_probe/out/`` against:
+Evaluates recorded on-device artifacts in ``/data/local/lab/gnss_probe`` against:
 - Gate 1: Outdoor real-signal USB-C OTG capture (>= 10 consecutive valid 3D fixes
           with non-null lat/lon/alt, sats >= 4, cn0 > 0) + unplug-replug recovery
           (LIVE_USB_NMEA -> STANDBY_NO_USB_SERIAL -> LIVE_USB_NMEA)
