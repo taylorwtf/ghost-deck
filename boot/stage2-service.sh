@@ -1122,7 +1122,19 @@ stage2_main() {
     fi
   fi
 
-  stage2_log "==== stage2 service $(date -u '+%F %T') ===="
+  _s2_suppress_banner=0
+  case "${GHOST_DECK_NO_BANNER:-0}" in
+    1|true|TRUE|yes|YES|on|ON) _s2_suppress_banner=1 ;;
+  esac
+  for _s2_arg in "$@"; do
+    case "$_s2_arg" in
+      --quiet|-q|--no-banner|--json) _s2_suppress_banner=1 ;;
+    esac
+  done
+  if [ "$_s2_suppress_banner" -eq 0 ]; then
+    _s2_banner=$(printf '[ghost-deck:stage2] stage2 service %s' "$(date -u '+%F %T')")
+    stage2_log "$_s2_banner"
+  fi
   sync 2>/dev/null || true
 
   _s2_lib_loaded=0
@@ -1457,5 +1469,5 @@ stage2_main() {
 }
 
 if [ "${DECK_STAGE2_LIB_ONLY:-0}" != "1" ]; then
-  stage2_main
+  stage2_main "$@"
 fi

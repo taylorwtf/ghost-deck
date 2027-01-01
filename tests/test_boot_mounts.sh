@@ -1615,7 +1615,7 @@ else
 fi
 assert_contains "stage2 world-writable STAGE2_LOG logs TRUST_ERR to kmsg" "TRUST_ERR=" "$KMSG_CONTENT"
 assert_contains "stage2 world-writable STAGE2_LOG mentions group/world-writable in kmsg" "group/world-writable" "$KMSG_CONTENT"
-assert_contains "stage2 world-writable STAGE2_LOG falls back to stderr/stdout" "==== stage2 service" "$S2_OUT"
+assert_contains "stage2 world-writable STAGE2_LOG falls back to stderr/stdout" "[ghost-deck:stage2] stage2 service" "$S2_OUT"
 chmod 600 "$S2_BOOT_LOG"
 teardown_case
 
@@ -1659,7 +1659,7 @@ else
 fi
 assert_contains "stage2 world-writable parent dir logs TRUST_ERR to kmsg" "TRUST_ERR=" "$KMSG_CONTENT"
 assert_contains "stage2 world-writable parent dir mentions group/world-writable in kmsg" "group/world-writable" "$KMSG_CONTENT"
-assert_contains "stage2 world-writable parent dir falls back to stderr/stdout" "==== stage2 service" "$S2_OUT"
+assert_contains "stage2 world-writable parent dir falls back to stderr/stdout" "[ghost-deck:stage2] stage2 service" "$S2_OUT"
 
 # Also verify missing log dir under a world-writable grandparent is not created
 S2_MISSING_SUBDIR="$S2_CUSTOM_DIR/new-sub"
@@ -1740,7 +1740,7 @@ else
 fi
 assert_contains "stage2 non-root STAGE2_LOG logs TRUST_ERR to kmsg" "TRUST_ERR=" "$KMSG_CONTENT"
 assert_contains "stage2 non-root STAGE2_LOG mentions wrong uid in kmsg" "owned by uid 1000" "$KMSG_CONTENT"
-assert_contains "stage2 non-root STAGE2_LOG falls back to stderr/stdout" "==== stage2 service" "$S2_OUT"
+assert_contains "stage2 non-root STAGE2_LOG falls back to stderr/stdout" "[ghost-deck:stage2] stage2 service" "$S2_OUT"
 teardown_case
 
 setup_stage2_full_case "stage2_boot_log_symlink_and_nonregular"
@@ -1781,7 +1781,7 @@ else
   fail "stage2 symlinked STAGE2_LOG does not rotate" "backup .1 was created"
 fi
 assert_contains "stage2 symlinked STAGE2_LOG logs TRUST_ERR symlink reason to kmsg" "is a symlink" "$KMSG_CONTENT"
-assert_contains "stage2 symlinked STAGE2_LOG falls back to stderr/stdout" "==== stage2 service" "$S2_OUT"
+assert_contains "stage2 symlinked STAGE2_LOG falls back to stderr/stdout" "[ghost-deck:stage2] stage2 service" "$S2_OUT"
 
 # Non-regular file target (directory at STAGE2_LOG path)
 S2_DIR_AS_LOG="$S2_EDGE/stage2-dir-target.log"
@@ -1807,7 +1807,7 @@ S2_RC=$?
 KMSG_CONTENT=$(cat "$S2_KMSG")
 assert_eq "stage2 non-regular STAGE2_LOG falls back without crashing" "0" "$S2_RC"
 assert_contains "stage2 non-regular STAGE2_LOG logs not a regular file to kmsg" "not a regular file" "$KMSG_CONTENT"
-assert_contains "stage2 non-regular STAGE2_LOG falls back to stderr/stdout" "==== stage2 service" "$S2_OUT"
+assert_contains "stage2 non-regular STAGE2_LOG falls back to stderr/stdout" "[ghost-deck:stage2] stage2 service" "$S2_OUT"
 teardown_case
 
 setup_stage2_full_case "stage2_boot_log_trusted_create_and_rotate"
@@ -1845,7 +1845,7 @@ S2_LOG_MODE=$("$REAL_STAT" -c '%a' "$S2_BOOT_LOG")
 assert_eq "stage2 trusted first-boot creates dir with mode 700" "700" "$S2_DIR_MODE"
 assert_eq "stage2 trusted first-boot creates STAGE2_LOG with mode 600" "600" "$S2_LOG_MODE"
 S2_LOG_CONTENT=$(cat "$S2_BOOT_LOG")
-assert_contains "stage2 trusted first-boot writes startup banner to STAGE2_LOG" "==== stage2 service" "$S2_LOG_CONTENT"
+assert_contains "stage2 trusted first-boot writes startup banner to STAGE2_LOG" "[ghost-deck:stage2] stage2 service" "$S2_LOG_CONTENT"
 assert_eq "stage2 trusted first-boot redirects stdout away from caller" "" "$S2_OUT"
 
 # Second boot: existing trusted log exceeds max bytes and rotates to .1
@@ -1875,7 +1875,7 @@ fi
 S2_BAK_MODE=$("$REAL_STAT" -c '%a' "${S2_BOOT_LOG}.1")
 assert_eq "stage2 trusted rotation creates .1 backup with mode 600" "600" "$S2_BAK_MODE"
 S2_LOG_AFTER=$(cat "$S2_BOOT_LOG")
-assert_contains "stage2 trusted second-boot writes new startup banner to rotated STAGE2_LOG" "==== stage2 service" "$S2_LOG_AFTER"
+assert_contains "stage2 trusted second-boot writes new startup banner to rotated STAGE2_LOG" "[ghost-deck:stage2] stage2 service" "$S2_LOG_AFTER"
 teardown_case
 
 # ==============================================================================

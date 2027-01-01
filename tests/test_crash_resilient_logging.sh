@@ -661,7 +661,7 @@ else
   fail "stage2-service.sh failed to create edge-core dir or stage2-boot.log"
 fi
 
-assert_file_contains "stage2-service.sh mirrors startup to kmsg" "$S2_KMSG" "[ghost-deck] [STAGE2] ==== stage2 service"
+assert_file_contains "stage2-service.sh mirrors startup to kmsg" "$S2_KMSG" "[ghost-deck] [STAGE2] [ghost-deck:stage2] stage2 service"
 assert_file_contains "stage2-service.sh mirrors completion to kmsg" "$S2_KMSG" "[ghost-deck] [STAGE2] stage2 service complete"
 if grep -F "99-deck:" "$S2_KMSG" >/dev/null 2>&1; then
   fail "stage2-service.sh leaked legacy 99-deck: prefix to kmsg after sourcing boot/99-deck.sh"

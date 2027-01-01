@@ -35,6 +35,20 @@ from pathlib import Path
 from typing import Any, Callable, Deque, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 try:
+    from deck.brand import (
+        add_banner_args,
+        print_banner as print_brand_banner,
+    )
+except ImportError:  # pragma: no cover - direct script execution inside chroot
+    _deck_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if _deck_dir not in sys.path:
+        sys.path.insert(0, _deck_dir)
+    from brand import (  # type: ignore
+        add_banner_args,
+        print_banner as print_brand_banner,
+    )
+
+try:
     from deck.lab.runtime import (
         DEFAULT_JSONL_BACKUPS,
         DEFAULT_MAX_JSONL_BYTES,
@@ -2632,6 +2646,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--summary", action="store_true", help="Read-only summary mode (no lock required)")
     p.add_argument("--json", action="store_true", help="Emit JSON output (with --summary, --once, or --calibrate)")
+    add_banner_args(p)
     return p
 
 
@@ -2647,6 +2662,13 @@ def main(argv: Optional[List[str]] = None) -> int:
         if args.json:
             print(json.dumps(summary, indent=2, sort_keys=True), flush=True)
         else:
+            print_brand_banner(
+                "rf-room-map",
+                "RF Room Map Summary (read-only)",
+                json_mode=args.json,
+                quiet=args.quiet,
+                no_banner=args.no_banner,
+            )
             print(format_summary(summary), flush=True)
         return 0
 
@@ -2715,6 +2737,13 @@ def main(argv: Optional[List[str]] = None) -> int:
             if args.json:
                 print(json.dumps(baseline, indent=2, sort_keys=True), flush=True)
             else:
+                print_brand_banner(
+                    "rf-room-map",
+                    "RF Room Map Calibration",
+                    json_mode=args.json,
+                    quiet=args.quiet,
+                    no_banner=args.no_banner,
+                )
                 print(
                     f"[rf_room_map] calibration status={baseline['status']} "
                     f"reason={baseline['reason']} bssids={baseline['bssid_count']}",
@@ -2727,6 +2756,13 @@ def main(argv: Optional[List[str]] = None) -> int:
             if args.json:
                 print(json.dumps(snap, indent=2, sort_keys=True), flush=True)
             else:
+                print_brand_banner(
+                    "rf-room-map",
+                    "RF Room Map",
+                    json_mode=args.json,
+                    quiet=args.quiet,
+                    no_banner=args.no_banner,
+                )
                 print(
                     f"[rf_room_map] status={snap['status']} zone={snap['occupancy_zone']} "
                     f"confidence={snap['confidence']} sectors={snap['active_sectors']}",
@@ -2734,6 +2770,13 @@ def main(argv: Optional[List[str]] = None) -> int:
                 )
             return 0
 
+        print_brand_banner(
+            "rf-room-map",
+            "RF Room Map",
+            json_mode=args.json,
+            quiet=args.quiet,
+            no_banner=args.no_banner,
+        )
         daemon.run(
             interval_s=args.interval,
             max_cycles=args.max_cycles,

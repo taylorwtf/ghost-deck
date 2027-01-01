@@ -44,6 +44,20 @@ import time
 from typing import Any, Callable, Deque, Dict, List, Mapping, Optional, Sequence, Tuple
 
 try:
+    from deck.brand import (
+        add_banner_args,
+        print_banner as print_brand_banner,
+    )
+except ImportError:  # pragma: no cover - direct script execution inside chroot
+    _deck_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if _deck_dir not in sys.path:
+        sys.path.insert(0, _deck_dir)
+    from brand import (  # type: ignore
+        add_banner_args,
+        print_banner as print_brand_banner,
+    )
+
+try:
     from deck.lab.runtime import (
         DEFAULT_MAX_JSON_READ_BYTES,
         DEFAULT_MAX_JSONL_READ_BYTES,
@@ -3488,6 +3502,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Number of recent transitions to display in --summary",
     )
     p.add_argument("--watch", action="store_true", help="Continuously refresh --summary every 1 s")
+    add_banner_args(p)
     return p
 
 
@@ -3495,6 +3510,14 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = build_arg_parser().parse_args(argv)
 
     if args.summary:
+        if not args.json:
+            print_brand_banner(
+                "wifi-motion-lab",
+                "Wi-Fi Motion Lab Summary (read-only)",
+                json_mode=args.json,
+                quiet=args.quiet,
+                no_banner=args.no_banner,
+            )
         try:
             while True:
                 summary = build_summary(
@@ -3573,6 +3596,13 @@ def main(argv: Optional[List[str]] = None) -> int:
     signal.signal(signal.SIGTERM, _handle_sig)
 
     try:
+        print_brand_banner(
+            "wifi-motion-lab",
+            "Wi-Fi Motion Lab",
+            json_mode=args.json,
+            quiet=args.quiet,
+            no_banner=args.no_banner,
+        )
         daemon.run(max_samples=args.max_samples, duration_s=args.duration_s)
     finally:
         signal.signal(signal.SIGINT, old_sigint)
