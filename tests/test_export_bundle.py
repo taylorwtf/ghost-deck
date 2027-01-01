@@ -258,15 +258,17 @@ class TestExportBundle(unittest.TestCase):
                 with urllib.request.urlopen(req_wifi, timeout=5) as resp:
                     self.assertEqual(resp.status, 200)
                     self.assertEqual(resp.headers.get("Content-Type"), "text/csv")
+                    self.assertIn("attachment;", resp.headers.get("Content-Disposition", ""))
                     wifi_body = resp.read().decode("utf-8")
                 self.assertEqual(wifi_body, deck_server.csv_export("wifi"))
-                self.assertIn("AP;0", wifi_body)
+                self.assertIn('"AP,0"', wifi_body)
                 self.assertEqual(len(wifi_body.splitlines()), 10)
 
                 req_geo = urllib.request.Request(f"http://127.0.0.1:{port}/api/export/geojson", headers=headers)
                 with urllib.request.urlopen(req_geo, timeout=5) as resp:
                     self.assertEqual(resp.status, 200)
                     self.assertEqual(resp.headers.get("Content-Type"), "application/geo+json")
+                    self.assertIn("attachment;", resp.headers.get("Content-Disposition", ""))
                     geo_body = resp.read().decode("utf-8")
                 self.assertEqual(geo_body, deck_server.geojson_export())
                 parsed = json.loads(geo_body)
@@ -279,7 +281,7 @@ class TestExportBundle(unittest.TestCase):
                 req_empty = urllib.request.Request(f"http://127.0.0.1:{port}/api/export/events", headers=headers)
                 with urllib.request.urlopen(req_empty, timeout=5) as resp:
                     self.assertEqual(resp.status, 200)
-                    self.assertEqual(resp.read().decode("utf-8"), "ts,src,kind,data")
+                    self.assertEqual(resp.read().decode("utf-8").splitlines(), ["ts,src,kind,data"])
         finally:
             httpd.shutdown()
             httpd.server_close()
