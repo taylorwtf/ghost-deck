@@ -23,6 +23,7 @@ READF_ALLOWED_FILENAMES = (
     "decode_state.json",
     "watchdog_state.json",
     "usb_pull_state.json",
+    "capture_ingest_state.json",
 )
 DECK_DIR = os.path.dirname(os.path.abspath(__file__))
 if DECK_DIR not in sys.path:
@@ -65,6 +66,22 @@ try:
     from rf_collector import freq_to_chan, is_valid_wifi_row
 except ImportError:  # pragma: no cover - package import path
     from deck.rf_collector import freq_to_chan, is_valid_wifi_row
+try:
+    from state_io import atomic_update_json as _atomic_update_json
+except ImportError:  # pragma: no cover - package import path
+    from deck.state_io import atomic_update_json as _atomic_update_json
+try:
+    from usb_pull import (
+        _is_safe_capture_name,
+        enforce_cap as _usb_enforce_cap,
+        validate_capture_file as _validate_capture_file,
+    )
+except ImportError:  # pragma: no cover - package import path
+    from deck.usb_pull import (
+        _is_safe_capture_name,
+        enforce_cap as _usb_enforce_cap,
+        validate_capture_file as _validate_capture_file,
+    )
 GUARD_SCRIPT = os.path.join(DECK_DIR, "lab", "power_profile", "battery_guard.py")
 GUARD_EXTRA_ARGS = ()
 GUARD_READY_TIMEOUT = 1.5
@@ -994,6 +1011,289 @@ def _collect_wifi_with_cached_fallback(now):
 ACKS_FILE = "/data/local/acks.json"
 _ACKS_LOCK = threading.Lock()
 MAX_POST_BYTES = 1_048_576
+CAPTURE_UPLOAD_MAX_BYTES = 50 * 1024 * 1024  # 50 MiB dedicated streaming capture limit
+CAPTURE_UPLOAD_CHUNK_SIZE = 64 * 1024  # 64 KiB streaming chunks
+CAPTURE_UPLOAD_NODE_CAP = int(os.environ.get("DECK_CAPTURE_NODE_CAP", str(250 * 1024 * 1024)))
+CAPTURE_UPLOAD_MAX_CONCURRENT = max(
+    1, int(os.environ.get("DECK_CAPTURE_UPLOAD_MAX_CONCURRENT", "2") or "2")
+)
+CAPTURE_UPLOAD_TIMEOUT = 60.0
+CAPTURE_UPLOAD_MAX_TOKENS_BYTES = 64 * 1024
+CAPTURE_UPLOAD_TOKENS_FILE = os.environ.get(
+    "DECK_CAPTURE_TOKENS_FILE",
+    f"{SENT}/capture-upload-auth/node_tokens.json",
+)
+CAPTURE_INGEST_STATE_FILE = os.environ.get(
+    "DECK_CAPTURE_INGEST_STATE_FILE",
+    f"{SENT}/capture_ingest_state.json",
+)
+CAPTURE_HEADER_NODE = "X-Capture-Node"
+CAPTURE_HEADER_FILENAME = "X-Capture-Filename"
+CAPTURE_HEADER_NONCE = "X-Capture-Nonce"
+CAPTURE_HEADER_AUTH = "X-Capture-Auth"
+_CAPTURE_NONCE_RE = re.compile(r"^[A-Za-z0-9._-]{8,128}$")
+_CAPTURE_UPLOAD_SEM = threading.BoundedSemaphore(CAPTURE_UPLOAD_MAX_CONCURRENT)
+_CAPTURE_NODE_LOCKS_GUARD = threading.Lock()
+_CAPTURE_NODE_LOCKS = {}
+
+
+def _get_capture_node_lock(node_id):
+    with _CAPTURE_NODE_LOCKS_GUARD:
+        lock = _CAPTURE_NODE_LOCKS.get(node_id)
+        if lock is None:
+            lock = threading.Lock()
+            _CAPTURE_NODE_LOCKS[node_id] = lock
+        return lock
+
+
+def is_safe_capture_node_id(raw):
+    """Return validated capture node_id or None.
+
+    Disallows reserved legacy prefix 'usb', '__' delimiter, and traversal tokens.
+    """
+    nid = validate_node_id(raw)
+    if not nid:
+        return None
+    if nid.lower() == "usb" or "__" in nid or ".." in nid:
+        return None
+    return nid
+
+
+def compute_capture_upload_hmac(secret, node_id, filename, nonce):
+    """Compute per-node HMAC-SHA256 hex digest for POST /api/ring/upload."""
+    msg = f"UPLOAD:{node_id}:{filename}:{nonce}".encode("utf-8")
+    return hmac.new(secret.encode("utf-8"), msg, hashlib.sha256).hexdigest()
+
+
+def _read_trusted_capture_tokens_file(path, require_root_owner=None):
+    path_str = os.fspath(path)
+    if not path_str:
+        return {}
+    if require_root_owner is None:
+        require_root_owner = os.geteuid() == 0
+    parent_dir = os.path.dirname(os.path.abspath(path_str))
+    parent_st = os.lstat(parent_dir)
+    if stat.S_ISLNK(parent_st.st_mode) or not stat.S_ISDIR(parent_st.st_mode):
+        raise PermissionError(f"Refusing capture tokens with non-directory or symlink parent: {parent_dir}")
+    if (parent_st.st_mode & 0o022) != 0:
+        raise PermissionError(f"Refusing capture tokens in group/world-writable directory: {parent_dir}")
+    if require_root_owner and parent_st.st_uid != 0:
+        raise PermissionError(f"Refusing capture tokens in non-root-owned directory: {parent_dir}")
+
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    if hasattr(os, "O_NONBLOCK"):
+        flags |= os.O_NONBLOCK
+    if hasattr(os, "O_CLOEXEC"):
+        flags |= os.O_CLOEXEC
+    fd = os.open(path_str, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise PermissionError(f"Refusing non-regular capture tokens file: {path_str}")
+        if require_root_owner and st.st_uid != 0:
+            raise PermissionError(f"Refusing non-root-owned capture tokens file: {path_str}")
+        if (st.st_mode & 0o077) != 0:
+            raise PermissionError(f"Refusing group/world-accessible capture tokens file: {path_str}")
+        if st.st_size > CAPTURE_UPLOAD_MAX_TOKENS_BYTES:
+            raise ValueError(f"Refusing oversized capture tokens file: {path_str}")
+        chunks = []
+        total = 0
+        limit = CAPTURE_UPLOAD_MAX_TOKENS_BYTES + 1
+        while total < limit:
+            chunk = os.read(fd, min(4096, limit - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if total > CAPTURE_UPLOAD_MAX_TOKENS_BYTES:
+            raise ValueError(f"Refusing oversized capture tokens stream: {path_str}")
+        parsed = json.loads(b"".join(chunks).decode("utf-8"))
+        if not isinstance(parsed, dict):
+            raise ValueError("Capture tokens file must contain a JSON object")
+        return parsed
+    finally:
+        os.close(fd)
+
+
+def load_capture_node_tokens(tokens_file=None, require_root_owner=None):
+    """Load per-node capture upload credential table from DECK_CAPTURE_TOKENS or root-only file.
+
+    Fails closed (returns empty dict) when missing, untrusted, or malformed.
+    """
+    parsed = None
+    if tokens_file is None:
+        raw_env = os.environ.get("DECK_CAPTURE_TOKENS", "").strip()
+        if raw_env:
+            if raw_env.startswith("{"):
+                try:
+                    parsed = json.loads(raw_env)
+                except (TypeError, ValueError):
+                    LOGGER.warning("Ignoring malformed JSON in DECK_CAPTURE_TOKENS")
+                    return {}
+            else:
+                tokens_file = raw_env
+        else:
+            tokens_file = CAPTURE_UPLOAD_TOKENS_FILE
+    if parsed is None:
+        if not tokens_file:
+            return {}
+        try:
+            parsed = _read_trusted_capture_tokens_file(
+                tokens_file, require_root_owner=require_root_owner
+            )
+        except FileNotFoundError:
+            return {}
+        except Exception as exc:
+            LOGGER.warning("Failed to load capture node tokens from %s: %s", tokens_file, exc)
+            return {}
+    if not isinstance(parsed, dict):
+        return {}
+    out = {}
+    for k, v in parsed.items():
+        nid = is_safe_capture_node_id(k)
+        if not nid:
+            continue
+        if not isinstance(v, str):
+            continue
+        secret = v.strip()
+        if not secret:
+            continue
+        out[nid] = secret
+    return out
+
+
+def verify_capture_upload_auth(headers, node_id, filename, tokens=None):
+    """Verify per-node HMAC-SHA256 headers for POST /api/ring/upload.
+
+    Returns (ok, http_status, err_code).
+    - 401 when auth headers are missing, malformed, node is unconfigured, or signature invalid.
+    - 403 when signature matches a different configured node's credential (cross-node mismatch).
+    """
+    if headers is None:
+        return False, 401, "unauthorized"
+    sig = (headers.get(CAPTURE_HEADER_AUTH) or "").strip()
+    nonce = (headers.get(CAPTURE_HEADER_NONCE) or "").strip()
+    if not sig or not nonce or not _CAPTURE_NONCE_RE.match(nonce):
+        return False, 401, "unauthorized"
+    if not sig.isascii() or len(sig) != 64:
+        return False, 401, "unauthorized"
+    sig_lower = sig.lower()
+    table = tokens if tokens is not None else load_capture_node_tokens()
+    if not table:
+        return False, 401, "unauthorized"
+
+    target_secret = table.get(node_id)
+    if target_secret is not None:
+        expected = compute_capture_upload_hmac(target_secret, node_id, filename, nonce)
+        if hmac.compare_digest(sig_lower, expected.lower()):
+            return True, 200, None
+
+    # Constant-time scan over other nodes to detect cross-node token misuse -> 403
+    cross_node_match = False
+    for other_nid, other_secret in table.items():
+        if other_nid == node_id:
+            continue
+        alt1 = compute_capture_upload_hmac(other_secret, node_id, filename, nonce)
+        alt2 = compute_capture_upload_hmac(other_secret, other_nid, filename, nonce)
+        if hmac.compare_digest(sig_lower, alt1.lower()) or hmac.compare_digest(sig_lower, alt2.lower()):
+            cross_node_match = True
+    if cross_node_match:
+        return False, 403, "cross_node_forbidden"
+    return False, 401, "unauthorized"
+
+
+def _compute_node_ring_stats(node_dir):
+    total_bytes = 0
+    file_count = 0
+    try:
+        with os.scandir(node_dir) as it:
+            for entry in it:
+                name = entry.name
+                if name.startswith(".") or name.endswith(".part") or not name.endswith(CAPTURE_EXTS):
+                    continue
+                try:
+                    st = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if stat.S_ISREG(st.st_mode):
+                    total_bytes += st.st_size
+                    file_count += 1
+    except OSError:
+        return 0, 0
+    return total_bytes, file_count
+
+
+def _update_capture_ingest_state(
+    node_id,
+    accepted,
+    filename=None,
+    sha256=None,
+    err=None,
+    ring_bytes=None,
+    ring_files=None,
+    state_path=None,
+):
+    target_path = CAPTURE_INGEST_STATE_FILE if state_path is None else state_path
+    if not target_path or not node_id:
+        return
+    now = time.time()
+
+    def _mut(prev):
+        data = dict(prev) if isinstance(prev, dict) else {}
+        nodes = dict(data.get("nodes")) if isinstance(data.get("nodes"), dict) else {}
+        cur = dict(nodes.get(node_id)) if isinstance(nodes.get(node_id), dict) else {}
+        if accepted:
+            cur["last_upload_ts"] = now
+            cur["last_filename"] = filename
+            cur["last_sha256"] = sha256
+            cur["accepted_count"] = int(cur.get("accepted_count") or 0) + 1
+            cur["rejected_count"] = int(cur.get("rejected_count") or 0)
+            cur["last_error"] = None
+        else:
+            cur["last_rejected_ts"] = now
+            cur["accepted_count"] = int(cur.get("accepted_count") or 0)
+            cur["rejected_count"] = int(cur.get("rejected_count") or 0) + 1
+            cur["last_error"] = str(err or "rejected")[:256]
+        if ring_bytes is not None:
+            cur["ring_bytes"] = int(ring_bytes)
+        if ring_files is not None:
+            cur["ring_files"] = int(ring_files)
+        nodes[node_id] = cur
+        data["updated_ts"] = now
+        data["nodes"] = nodes
+        return data
+
+    try:
+        _atomic_update_json(target_path, _mut)
+    except Exception as exc:
+        LOGGER.warning("Failed to update capture ingest state %s: %s", target_path, exc)
+
+
+def _ensure_confined_node_dir(usb_ring_dir, node_id):
+    """Ensure <usb_ring_dir>/<node_id> is a real, non-symlink directory strictly inside usb_ring_dir."""
+    if not usb_ring_dir:
+        raise ValueError("invalid_ring_dir")
+    if os.path.lexists(usb_ring_dir):
+        base_lst = os.lstat(usb_ring_dir)
+        if stat.S_ISLNK(base_lst.st_mode) or not stat.S_ISDIR(base_lst.st_mode):
+            raise PermissionError("invalid_ring_dir")
+    else:
+        os.makedirs(usb_ring_dir, mode=0o750, exist_ok=True)
+    base_real = os.path.realpath(usb_ring_dir)
+    node_dir = os.path.join(base_real, node_id)
+    if os.path.lexists(node_dir):
+        node_lst = os.lstat(node_dir)
+        if stat.S_ISLNK(node_lst.st_mode) or not stat.S_ISDIR(node_lst.st_mode):
+            raise PermissionError("invalid_node_dir")
+    else:
+        os.makedirs(node_dir, mode=0o750, exist_ok=True)
+        node_lst = os.lstat(node_dir)
+        if stat.S_ISLNK(node_lst.st_mode) or not stat.S_ISDIR(node_lst.st_mode):
+            raise PermissionError("invalid_node_dir")
+    node_real = os.path.realpath(node_dir)
+    if os.path.commonpath([base_real, node_real]) != base_real or node_real == base_real:
+        raise PermissionError("invalid_node_dir")
+    return node_real
 ACKS_MAX_BODY_BYTES = 4096
 ACKS_MAX_ID_LEN = 128
 ACKS_MAX_ENTRIES = 1000
@@ -1377,6 +1677,29 @@ def _is_valid_vault_name(name):
     return os.path.basename(name) == name
 
 
+def _resolve_confined_in_dir(base_dir, target_name):
+    if not base_dir or not os.path.isdir(base_dir):
+        return None, "missing"
+    try:
+        if stat.S_ISLNK(os.lstat(base_dir).st_mode):
+            return None, "invalid_path"
+    except OSError:
+        return None, "missing"
+    base_real = os.path.realpath(base_dir)
+    cand = os.path.join(base_real, target_name)
+    if os.path.islink(cand):
+        return None, "invalid_path"
+    cand_real = os.path.realpath(cand)
+    try:
+        if os.path.commonpath([base_real, cand_real]) != base_real:
+            return None, "invalid_path"
+    except ValueError:
+        return None, "invalid_path"
+    if os.path.isfile(cand_real):
+        return cand_real, None
+    return None, "missing"
+
+
 def _resolve_vault_path(name):
     if not _is_valid_vault_name(name):
         return None, "invalid_name"
@@ -1384,25 +1707,38 @@ def _resolve_vault_path(name):
         target_name = name[5:]
         if not _is_valid_vault_name(target_name):
             return None, "invalid_name"
-        search_dirs = (USB_RING,)
-    else:
-        target_name = name
-        search_dirs = (RING_DIR, USB_RING)
-    for d in search_dirs:
-        if not d or not os.path.isdir(d):
-            continue
-        base_real = os.path.realpath(d)
-        cand = os.path.join(base_real, target_name)
-        if os.path.islink(cand):
-            return None, "invalid_path"
-        cand_real = os.path.realpath(cand)
-        try:
-            if os.path.commonpath([base_real, cand_real]) != base_real:
+        return _resolve_confined_in_dir(USB_RING, target_name)
+    if "__" in name:
+        prefix, _, target_name = name.partition("__")
+        nid = is_safe_capture_node_id(prefix)
+        if nid and _is_valid_vault_name(target_name) and USB_RING and os.path.isdir(USB_RING):
+            try:
+                if stat.S_ISLNK(os.lstat(USB_RING).st_mode):
+                    return None, "invalid_path"
+                usb_real = os.path.realpath(USB_RING)
+                node_dir = os.path.join(usb_real, nid)
+                if os.path.lexists(node_dir):
+                    node_lst = os.lstat(node_dir)
+                    if stat.S_ISLNK(node_lst.st_mode):
+                        return None, "invalid_path"
+                    if stat.S_ISDIR(node_lst.st_mode):
+                        node_real = os.path.realpath(node_dir)
+                        if os.path.commonpath([usb_real, node_real]) != usb_real or node_real == usb_real:
+                            return None, "invalid_path"
+                        fp, err = _resolve_confined_in_dir(node_real, target_name)
+                        if fp is not None or err == "invalid_path":
+                            return fp, err
+            except (OSError, ValueError):
                 return None, "invalid_path"
-        except ValueError:
-            continue
-        if os.path.isfile(cand_real):
-            return cand_real, None
+        # Fall back to local RING_DIR for literal filenames containing '__'
+        fp, err = _resolve_confined_in_dir(RING_DIR, name)
+        if fp is not None or err == "invalid_path":
+            return fp, err
+        return None, "missing"
+    for d in (RING_DIR, USB_RING):
+        fp, err = _resolve_confined_in_dir(d, name)
+        if fp is not None or err == "invalid_path":
+            return fp, err
     return None, "missing"
 
 
@@ -4047,8 +4383,10 @@ def _scan_dir_entries(d):
                 if name.startswith(".") or not name.endswith(CAPTURE_EXTS):
                     continue
                 try:
-                    st = entry.stat()
+                    st = entry.stat(follow_symlinks=False)
                 except OSError:
+                    continue
+                if not stat.S_ISREG(st.st_mode):
                     continue
                 entries.append((name, st))
     except OSError:
@@ -4056,15 +4394,69 @@ def _scan_dir_entries(d):
     return entries
 
 
+def _scan_usb_ring_entries(d=None):
+    """Scan flat USB_RING files and per-node USB_RING/<node_id>/ capture files.
+
+    Returns list of (node_id_or_None, filename, stat_result) tuples where
+    node_id is None for legacy flat usb_ring files (prefixed with 'usb__')
+    and a validated node_id string for per-node subdirectory files.
+    """
+    target_dir = USB_RING if d is None else d
+    entries = []
+    if not target_dir or not os.path.isdir(target_dir):
+        return entries
+    try:
+        if stat.S_ISLNK(os.lstat(target_dir).st_mode):
+            return entries
+        base_real = os.path.realpath(target_dir)
+        with os.scandir(base_real) as it:
+            for entry in it:
+                name = entry.name
+                if name.startswith("."):
+                    continue
+                try:
+                    st = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if stat.S_ISLNK(st.st_mode):
+                    continue
+                if stat.S_ISREG(st.st_mode):
+                    if name.endswith(CAPTURE_EXTS):
+                        entries.append((None, name, st))
+                elif stat.S_ISDIR(st.st_mode):
+                    nid = is_safe_capture_node_id(name)
+                    if not nid:
+                        continue
+                    node_real = os.path.realpath(entry.path)
+                    try:
+                        if os.path.commonpath([base_real, node_real]) != base_real or node_real == base_real:
+                            continue
+                    except ValueError:
+                        continue
+                    for sub_name, sub_st in _scan_dir_entries(node_real):
+                        entries.append((nid, sub_name, sub_st))
+    except OSError:
+        return entries
+    return entries
+
+
 def ring_files(usb_entries=None):
     out = []
     ring_entries = _scan_dir_entries(RING_DIR)
+    for name, st in ring_entries:
+        if name.endswith(CAPTURE_EXTS):
+            out.append((st.st_mtime, name, st.st_size))
     if usb_entries is None:
-        usb_entries = _scan_dir_entries(USB_RING)
-    for entries, pre in ((ring_entries, ""), (usb_entries, "usb__")):
-        for name, st in entries:
-            if name.endswith(CAPTURE_EXTS):
-                out.append((st.st_mtime, pre + name, st.st_size))
+        usb_entries = _scan_usb_ring_entries(USB_RING)
+    for item in usb_entries:
+        if len(item) == 3:
+            nid, name, st = item
+            pre = f"{nid}__" if nid else "usb__"
+        else:
+            name, st = item
+            pre = "usb__"
+        if name.endswith(CAPTURE_EXTS):
+            out.append((st.st_mtime, pre + name, st.st_size))
     out.sort(key=lambda item: (item[0], item[1]), reverse=True)
     return [{"name": name, "size": size} for _mtime, name, size in out[:40]]
 
@@ -4384,25 +4776,45 @@ def fleet_status(usb_entries=None, state=None, conn=None, now=None):
         if state_mtime is not None:
             local_ent["last_seen"] = state_mtime
 
-    # 2. USB DIAG node (i9-com3) from USB_RING freshness
+    # 2. USB DIAG node (i9-com3) and pushed capture nodes from USB_RING freshness
     if usb_entries is None:
-        usb_entries = _scan_dir_entries(USB_RING)
+        usb_entries = _scan_usb_ring_entries(USB_RING)
     fresh_bytes = 0
     has_fresh = False
     newest_usb_mtime = None
-    for name, st in usb_entries:
+    pushed_stats = {}
+    for item in usb_entries:
+        if len(item) == 3:
+            nid, name, st = item
+        else:
+            nid = None
+            name, st = item
         if not name or name.startswith(".") or not name.endswith(CAPTURE_EXTS):
             continue
-        if newest_usb_mtime is None or st.st_mtime > newest_usb_mtime:
-            newest_usb_mtime = st.st_mtime
-        if now_ts - st.st_mtime < USB_FRESH_WINDOW:
-            has_fresh = True
-            fresh_bytes += st.st_size
+        if nid is None:
+            if newest_usb_mtime is None or st.st_mtime > newest_usb_mtime:
+                newest_usb_mtime = st.st_mtime
+            if now_ts - st.st_mtime < USB_FRESH_WINDOW:
+                has_fresh = True
+                fresh_bytes += st.st_size
+        else:
+            ps = pushed_stats.setdefault(nid, {"newest": None, "fresh": False, "bytes": 0})
+            if ps["newest"] is None or st.st_mtime > ps["newest"]:
+                ps["newest"] = st.st_mtime
+            if now_ts - st.st_mtime < USB_FRESH_WINDOW:
+                ps["fresh"] = True
+                ps["bytes"] += st.st_size
     if newest_usb_mtime is not None:
         usb_ent = _ensure_node(USB_DIAG_NODE_ID, role="usb_diag")
         usb_ent["last_seen"] = newest_usb_mtime
         usb_ent["diag_state"] = "DIAG_LIVE_VIA_USB" if has_fresh else "DIAG_STALE"
         usb_ent["diag_bytes"] = fresh_bytes
+    for nid, ps in pushed_stats.items():
+        if ps["newest"] is not None:
+            p_ent = _ensure_node(nid, role="capture_push")
+            p_ent["last_seen"] = ps["newest"]
+            p_ent["diag_state"] = "DIAG_LIVE_VIA_PUSH" if ps["fresh"] else "DIAG_STALE"
+            p_ent["diag_bytes"] = ps["bytes"]
 
     # 3. fleet_nodes table + per-table record counts from rf.db
     own = conn is None
@@ -4808,7 +5220,7 @@ def s2_bundle(node_id=None):
         except Exception:
             b[k] = None
     # honest LTE: scan USB-diag ring entries for per-node fleet status and backward-compatible state.lte
-    usb_entries = _scan_dir_entries(USB_RING)
+    usb_entries = _scan_usb_ring_entries(USB_RING)
     # HUD: merge decoded-cell cache so contacts persist across state churn
     try:
         with open(SENT + "/decoded_cells.json") as fh:
@@ -7481,15 +7893,56 @@ class H(BaseHTTPRequestHandler):
                 LOGGER.exception("API error on %s", path_only)
                 self._send_json_error(500, "internal server error")
         elif path_only.startswith("/ring/"):
-            name = os.path.basename(path_only)
-            if name.startswith("usb__"):
-                fp = os.path.join(USB_RING, name[5:])
-            else:
-                fp = os.path.join(RING_DIR, name)
-            try:
-                self._send(200, open(fp, "rb").read(), "application/octet-stream")
-            except Exception:
+            name = path_only[len("/ring/"):]
+            if not _is_valid_vault_name(name):
+                self._send(400, json.dumps({"ok": False, "err": "invalid_name"}))
+                return
+            fp, err = _resolve_vault_path(name)
+            if err == "invalid_name" or err == "invalid_path":
+                self._send(400, json.dumps({"ok": False, "err": err}))
+                return
+            if err or not fp:
                 self._send(404, b"{}")
+                return
+            try:
+                fd = os.open(fp, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            except OSError as exc:
+                if exc.errno == errno.ELOOP:
+                    self._send(400, json.dumps({"ok": False, "err": "invalid_path"}))
+                else:
+                    self._send(404, b"{}")
+                return
+            try:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode):
+                    os.close(fd)
+                    self._send(400, json.dumps({"ok": False, "err": "invalid_path"}))
+                    return
+                fobj = os.fdopen(fd, "rb")
+            except OSError:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                self._send(404, b"{}")
+                return
+
+            def _iter_ring_file(fh):
+                try:
+                    while True:
+                        chunk = fh.read(CAPTURE_UPLOAD_CHUNK_SIZE)
+                        if not chunk:
+                            break
+                        yield chunk
+                finally:
+                    fh.close()
+
+            self._send_stream(
+                200,
+                _iter_ring_file(fobj),
+                "application/octet-stream",
+                extra_headers={"Content-Length": str(st.st_size)},
+            )
         elif path_only.startswith("/api/export/"):
             node_id, ok_nid = _parse_node_id_query(self.path)
             if not ok_nid:
@@ -7795,10 +8248,276 @@ class H(BaseHTTPRequestHandler):
         payload_bytes, etag = get_graph_snapshot("meta", (RFDB,), _build_meta)
         self._send_cached_json(payload_bytes, etag)
 
+    def _stream_upload_to_part(self, fd, max_bytes, content_length, is_chunked):
+        """Stream request body in 64 KiB chunks into fd while computing SHA-256."""
+        sha256 = hashlib.sha256()
+        written = 0
+        chunk_size = max(1, int(CAPTURE_UPLOAD_CHUNK_SIZE))
+        orig_timeout = None
+        try:
+            orig_timeout = self.connection.gettimeout()
+            self.connection.settimeout(CAPTURE_UPLOAD_TIMEOUT)
+        except Exception:
+            pass
+        try:
+            if is_chunked:
+                while True:
+                    line = self.rfile.readline(1024)
+                    if not line:
+                        raise ValueError("incomplete_upload")
+                    if len(line) >= 1024 and not line.endswith(b"\n"):
+                        raise ValueError("invalid_chunk_header")
+                    size_str = line.split(b";", 1)[0].strip()
+                    try:
+                        chunk_len = int(size_str, 16)
+                    except ValueError as exc:
+                        raise ValueError("invalid_chunk_header") from exc
+                    if chunk_len < 0:
+                        raise ValueError("invalid_chunk_header")
+                    if chunk_len == 0:
+                        # Consume trailing CRLF / trailers
+                        while True:
+                            trailer = self.rfile.readline(1024)
+                            if not trailer or trailer in (b"\r\n", b"\n"):
+                                break
+                        break
+                    if written + chunk_len > max_bytes:
+                        raise OverflowError("payload_too_large")
+                    remaining = chunk_len
+                    while remaining > 0:
+                        piece = self.rfile.read(min(chunk_size, remaining))
+                        if not piece:
+                            raise ValueError("incomplete_upload")
+                        written += len(piece)
+                        if written > max_bytes:
+                            raise OverflowError("payload_too_large")
+                        os.write(fd, piece)
+                        sha256.update(piece)
+                        remaining -= len(piece)
+                    crlf = self.rfile.read(2)
+                    if crlf != b"\r\n":
+                        raise ValueError("invalid_chunk_framing")
+            else:
+                remaining = content_length
+                while remaining > 0:
+                    piece = self.rfile.read(min(chunk_size, remaining))
+                    if not piece:
+                        raise ValueError("incomplete_upload")
+                    written += len(piece)
+                    if written > max_bytes:
+                        raise OverflowError("payload_too_large")
+                    os.write(fd, piece)
+                    sha256.update(piece)
+                    remaining -= len(piece)
+            if written <= 0:
+                raise ValueError("empty_upload")
+            os.fsync(fd)
+            return written, sha256.hexdigest()
+        finally:
+            try:
+                self.connection.settimeout(orig_timeout)
+            except Exception:
+                pass
+
+    def _handle_ring_upload(self):
+        """Handle authenticated streaming POST /api/ring/upload."""
+        self.close_connection = True
+        sig_hdr = (self.headers.get(CAPTURE_HEADER_AUTH) or "").strip()
+        nonce_hdr = (self.headers.get(CAPTURE_HEADER_NONCE) or "").strip()
+        if not sig_hdr or not nonce_hdr:
+            self._send(
+                401,
+                json.dumps({"ok": False, "err": "unauthorized"}),
+                extra_headers={"WWW-Authenticate": 'Capture-HMAC realm="ghost-deck"'},
+            )
+            return
+
+        raw_node = (self.headers.get(CAPTURE_HEADER_NODE) or "").strip()
+        raw_filename = (self.headers.get(CAPTURE_HEADER_FILENAME) or "").strip()
+        node_id = is_safe_capture_node_id(raw_node)
+        if not node_id:
+            self._send(400, json.dumps({"ok": False, "err": "invalid_node_id"}))
+            return
+
+        tokens = load_capture_node_tokens()
+        ok_auth, auth_status, auth_err = verify_capture_upload_auth(
+            self.headers, node_id, raw_filename, tokens=tokens
+        )
+        if not ok_auth:
+            if node_id in tokens:
+                _update_capture_ingest_state(node_id, accepted=False, err=auth_err)
+            extra = (
+                {"WWW-Authenticate": 'Capture-HMAC realm="ghost-deck"'}
+                if auth_status == 401
+                else None
+            )
+            self._send(
+                auth_status,
+                json.dumps({"ok": False, "err": auth_err}),
+                extra_headers=extra,
+            )
+            return
+
+        if not _is_safe_capture_name(raw_filename):
+            _update_capture_ingest_state(node_id, accepted=False, err="invalid_filename")
+            self._send(400, json.dumps({"ok": False, "err": "invalid_filename"}))
+            return
+        filename = raw_filename
+
+        te_hdr = (self.headers.get("Transfer-Encoding") or "").strip().lower()
+        is_chunked = "chunked" in te_hdr
+        raw_cl = self.headers.get("Content-Length")
+        content_length = None
+        if not is_chunked:
+            if raw_cl is None:
+                _update_capture_ingest_state(node_id, accepted=False, err="missing_content_length")
+                self._send(411, json.dumps({"ok": False, "err": "missing_content_length"}))
+                return
+            try:
+                content_length = int(raw_cl)
+            except (TypeError, ValueError):
+                _update_capture_ingest_state(node_id, accepted=False, err="invalid_content_length")
+                self._send(400, json.dumps({"ok": False, "err": "invalid_content_length"}))
+                return
+            if content_length <= 0:
+                _update_capture_ingest_state(node_id, accepted=False, err="invalid_content_length")
+                self._send(400, json.dumps({"ok": False, "err": "invalid_content_length"}))
+                return
+            if content_length > CAPTURE_UPLOAD_MAX_BYTES:
+                _update_capture_ingest_state(node_id, accepted=False, err="payload_too_large")
+                self._send(413, json.dumps({"ok": False, "err": "payload_too_large"}))
+                return
+
+        if not _CAPTURE_UPLOAD_SEM.acquire(blocking=False):
+            _update_capture_ingest_state(node_id, accepted=False, err="upload_busy")
+            self._send(503, json.dumps({"ok": False, "err": "upload_busy"}))
+            return
+
+        part_path = None
+        committed = False
+        try:
+            self._touch_kiosk_liveness()
+            try:
+                node_dir = _ensure_confined_node_dir(USB_RING, node_id)
+            except (OSError, ValueError, PermissionError) as exc:
+                _update_capture_ingest_state(node_id, accepted=False, err=str(exc))
+                self._send(400, json.dumps({"ok": False, "err": "invalid_node_dir"}))
+                return
+
+            dst_path = os.path.join(node_dir, filename)
+            if os.path.islink(dst_path):
+                _update_capture_ingest_state(node_id, accepted=False, err="invalid_path")
+                self._send(400, json.dumps({"ok": False, "err": "invalid_path"}))
+                return
+            dst_real = os.path.realpath(dst_path)
+            try:
+                if os.path.commonpath([node_dir, dst_real]) != node_dir or dst_real == node_dir:
+                    _update_capture_ingest_state(node_id, accepted=False, err="invalid_path")
+                    self._send(400, json.dumps({"ok": False, "err": "invalid_path"}))
+                    return
+            except ValueError:
+                _update_capture_ingest_state(node_id, accepted=False, err="invalid_path")
+                self._send(400, json.dumps({"ok": False, "err": "invalid_path"}))
+                return
+
+            part_name = f"{filename}.{secrets.token_hex(4)}.{os.getpid()}.part"
+            part_path = os.path.join(node_dir, part_name)
+            open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+            if hasattr(os, "O_CLOEXEC"):
+                open_flags |= os.O_CLOEXEC
+            fd = os.open(part_path, open_flags, 0o600)
+            try:
+                written, sha256_hex = self._stream_upload_to_part(
+                    fd,
+                    max_bytes=CAPTURE_UPLOAD_MAX_BYTES,
+                    content_length=content_length,
+                    is_chunked=is_chunked,
+                )
+            finally:
+                os.close(fd)
+
+            if not _validate_capture_file(part_path, filename):
+                _update_capture_ingest_state(node_id, accepted=False, err="invalid_capture_format")
+                self._send(400, json.dumps({"ok": False, "err": "invalid_capture_format"}))
+                return
+
+            node_lock = _get_capture_node_lock(node_id)
+            with node_lock:
+                _kept, fits = _usb_enforce_cap(
+                    out_dir=node_dir,
+                    cap=CAPTURE_UPLOAD_NODE_CAP,
+                    reserve=written,
+                    exclude_names={part_name},
+                )
+                if not fits:
+                    _update_capture_ingest_state(node_id, accepted=False, err="ring_quota_exceeded")
+                    err_code = 413 if written > CAPTURE_UPLOAD_NODE_CAP else 507
+                    self._send(err_code, json.dumps({"ok": False, "err": "ring_quota_exceeded"}))
+                    return
+                if os.path.islink(dst_path):
+                    _update_capture_ingest_state(node_id, accepted=False, err="invalid_path")
+                    self._send(400, json.dumps({"ok": False, "err": "invalid_path"}))
+                    return
+                os.replace(part_path, dst_path)
+                committed = True
+                ring_bytes, ring_file_count = _compute_node_ring_stats(node_dir)
+
+            invalidate_s2_cache()
+            _update_capture_ingest_state(
+                node_id,
+                accepted=True,
+                filename=filename,
+                sha256=sha256_hex,
+                ring_bytes=ring_bytes,
+                ring_files=ring_file_count,
+            )
+            self._send(
+                201,
+                json.dumps(
+                    {
+                        "ok": True,
+                        "node_id": node_id,
+                        "filename": filename,
+                        "manifest_name": f"{node_id}__{filename}",
+                        "size": written,
+                        "sha256": sha256_hex,
+                    }
+                ),
+            )
+        except OverflowError:
+            _update_capture_ingest_state(node_id, accepted=False, err="payload_too_large")
+            self._send(413, json.dumps({"ok": False, "err": "payload_too_large"}))
+        except socket.timeout:
+            _update_capture_ingest_state(node_id, accepted=False, err="upload_timeout")
+            self._send(408, json.dumps({"ok": False, "err": "upload_timeout"}))
+        except (ValueError, BrokenPipeError, ConnectionResetError) as exc:
+            _update_capture_ingest_state(node_id, accepted=False, err=str(exc) or "incomplete_upload")
+            try:
+                self._send(400, json.dumps({"ok": False, "err": str(exc) or "incomplete_upload"}))
+            except OSError:
+                pass
+        except Exception:
+            LOGGER.exception("POST /api/ring/upload failed for node=%s file=%s", node_id, filename)
+            _update_capture_ingest_state(node_id, accepted=False, err="upload_failed")
+            try:
+                self._send(500, json.dumps({"ok": False, "err": "upload_failed"}))
+            except OSError:
+                pass
+        finally:
+            if part_path and not committed:
+                try:
+                    os.unlink(part_path)
+                except OSError:
+                    pass
+            _CAPTURE_UPLOAD_SEM.release()
+
     def do_POST(self):
         if not self._check_origin_and_host():
             return
         path_only = self.path.split("?", 1)[0]
+        if path_only == "/api/ring/upload":
+            self._handle_ring_upload()
+            return
         fleet_bound_node_id = None
         if path_only == "/api/fleet/ingest":
             authed_tok, fleet_bound_node_id = self._require_fleet_ingest_auth()

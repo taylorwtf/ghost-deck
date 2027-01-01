@@ -121,6 +121,20 @@ def _is_usb_ring_dir(d: Union[str, Path]) -> bool:
     )
 
 
+_SAFE_CAPTURE_NODE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+
+def _is_safe_capture_node_id(raw: Any) -> bool:
+    if not isinstance(raw, str):
+        return False
+    cleaned = raw.strip()
+    if not cleaned or cleaned != raw or not _SAFE_CAPTURE_NODE_RE.match(cleaned):
+        return False
+    if cleaned.lower() == "usb" or "__" in cleaned or ".." in cleaned:
+        return False
+    return True
+
+
 def _locate_confined_ring_file(
     name: Any,
     ring_dirs: Sequence[Union[str, Path]],
@@ -129,6 +143,7 @@ def _locate_confined_ring_file(
     if not _is_valid_vault_name(name):
         return {"ok": False, "err": "invalid_name", "name": name}
 
+    node_sub: Optional[str] = None
     if name.startswith("usb__"):
         target_name = name[5:]
         if not _is_valid_vault_name(target_name):
@@ -136,6 +151,15 @@ def _locate_confined_ring_file(
         search_dirs: Sequence[Union[str, Path]] = [
             d for d in ring_dirs if d and _is_usb_ring_dir(d)
         ]
+    elif "__" in name:
+        prefix, _, rest = name.partition("__")
+        if _is_safe_capture_node_id(prefix) and _is_valid_vault_name(rest):
+            node_sub = prefix
+            target_name = rest
+            search_dirs = [d for d in ring_dirs if d and _is_usb_ring_dir(d)]
+        else:
+            target_name = name
+            search_dirs = ring_dirs
     else:
         target_name = name
         search_dirs = ring_dirs
@@ -149,8 +173,35 @@ def _locate_confined_ring_file(
         d_str = str(d)
         if not os.path.isdir(d_str):
             continue
+        try:
+            if stat.S_ISLNK(os.lstat(d_str).st_mode):
+                return {"ok": False, "err": "invalid_path", "name": name}
+        except OSError:
+            continue
         base_real = os.path.realpath(d_str)
-        cand = os.path.join(base_real, target_name)
+        if node_sub is not None:
+            node_dir = os.path.join(base_real, node_sub)
+            try:
+                node_st = os.lstat(node_dir)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                return {"ok": False, "err": "io_error", "name": name}
+            if stat.S_ISLNK(node_st.st_mode):
+                return {"ok": False, "err": "invalid_path", "name": name}
+            if not stat.S_ISDIR(node_st.st_mode):
+                return {"ok": False, "err": "invalid_path", "name": name}
+            node_real = os.path.realpath(node_dir)
+            try:
+                if os.path.commonpath([base_real, node_real]) != base_real or node_real == base_real:
+                    return {"ok": False, "err": "invalid_path", "name": name}
+            except ValueError:
+                continue
+            confine_real = node_real
+        else:
+            confine_real = base_real
+
+        cand = os.path.join(confine_real, target_name)
         try:
             st = os.lstat(cand)
         except FileNotFoundError:
@@ -161,16 +212,47 @@ def _locate_confined_ring_file(
             return {"ok": False, "err": "invalid_path", "name": name}
         cand_real = os.path.realpath(cand)
         try:
-            if os.path.commonpath([base_real, cand_real]) != base_real:
+            if os.path.commonpath([confine_real, cand_real]) != confine_real:
                 return {"ok": False, "err": "invalid_path", "name": name}
         except ValueError:
             continue
         if not stat.S_ISREG(st.st_mode):
             return {"ok": False, "err": "invalid_path", "name": name}
         fp = cand_real
-        matched_dir = base_real
+        matched_dir = confine_real
         file_id = (st.st_dev, st.st_ino)
         break
+
+    if not fp and node_sub is not None:
+        # Fall back to local non-usb_ring directories for literal filenames containing '__'
+        for d in ring_dirs:
+            if not d or _is_usb_ring_dir(d):
+                continue
+            d_str = str(d)
+            if not os.path.isdir(d_str):
+                continue
+            base_real = os.path.realpath(d_str)
+            cand = os.path.join(base_real, name)
+            try:
+                st = os.lstat(cand)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                return {"ok": False, "err": "io_error", "name": name}
+            if stat.S_ISLNK(st.st_mode):
+                return {"ok": False, "err": "invalid_path", "name": name}
+            cand_real = os.path.realpath(cand)
+            try:
+                if os.path.commonpath([base_real, cand_real]) != base_real:
+                    return {"ok": False, "err": "invalid_path", "name": name}
+            except ValueError:
+                continue
+            if not stat.S_ISREG(st.st_mode):
+                return {"ok": False, "err": "invalid_path", "name": name}
+            fp = cand_real
+            matched_dir = base_real
+            file_id = (st.st_dev, st.st_ino)
+            break
 
     if not fp or file_id is None:
         return {"ok": False, "err": "missing", "name": name}

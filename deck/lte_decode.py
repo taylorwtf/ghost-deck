@@ -30,6 +30,7 @@ try:
         get_local_node_id,
         migrate_rfdb_node_provenance,
         table_has_column,
+        validate_node_id,
     )
 except ImportError:  # pragma: no cover - package import path
     from deck import trusted_io
@@ -39,19 +40,33 @@ except ImportError:  # pragma: no cover - package import path
         get_local_node_id,
         migrate_rfdb_node_provenance,
         table_has_column,
+        validate_node_id,
     )
 
 RINGS = ["/root/deck/lte/usb_ring", "/root/deck/lte/ring"]
 RING = RINGS[-1]
 
 
-def _ring_node_id(ring):
+def _is_safe_capture_node_id(raw):
+    nid = validate_node_id(raw)
+    if not nid:
+        return None
+    if nid.lower() == "usb" or "__" in nid or ".." in nid:
+        return None
+    return nid
+
+
+def _ring_node_id(ring, node_id=None):
+    if node_id is not None:
+        return node_id
     if os.path.basename(os.path.normpath(ring)) == "usb_ring":
         return USB_DIAG_NODE_ID
     return get_local_node_id()
 
 
-def _manifest_name(ring, path):
+def _manifest_name(ring, path, node_id=None):
+    if node_id is not None:
+        return f"{node_id}__{path}"
     if os.path.basename(os.path.normpath(ring)) == "usb_ring":
         return "usb__" + path
     return path
@@ -826,86 +841,137 @@ def _decode_once_locked():
         cells_rows = []
         ring_files = []
         for ring in RINGS:
+            if not ring:
+                continue
             try:
-                names = sorted(os.listdir(ring))
+                if stat.S_ISLNK(os.lstat(ring).st_mode):
+                    continue
+                ring_real = os.path.realpath(ring)
+                names = sorted(os.listdir(ring_real))
             except OSError:
                 continue
-            for path in names:
-                ring_files.append((ring, path))
-        ring_set = {ring + ":" + path for ring, path in ring_files}
+            is_usb_ring = os.path.basename(os.path.normpath(ring)) == "usb_ring"
+            for name in names:
+                if name.startswith("."):
+                    continue
+                cand = os.path.join(ring_real, name)
+                try:
+                    lst = os.lstat(cand)
+                except OSError:
+                    continue
+                if stat.S_ISLNK(lst.st_mode):
+                    continue
+                if stat.S_ISREG(lst.st_mode):
+                    ring_files.append((ring, None, name, cand))
+                elif is_usb_ring and stat.S_ISDIR(lst.st_mode):
+                    sub_nid = _is_safe_capture_node_id(name)
+                    if not sub_nid:
+                        continue
+                    sub_real = os.path.realpath(cand)
+                    try:
+                        if os.path.commonpath([ring_real, sub_real]) != ring_real or sub_real == ring_real:
+                            continue
+                        sub_names = sorted(os.listdir(sub_real))
+                    except (OSError, ValueError):
+                        continue
+                    for sub_name in sub_names:
+                        if sub_name.startswith("."):
+                            continue
+                        sub_cand = os.path.join(sub_real, sub_name)
+                        try:
+                            sub_lst = os.lstat(sub_cand)
+                        except OSError:
+                            continue
+                        if stat.S_ISLNK(sub_lst.st_mode) or not stat.S_ISREG(sub_lst.st_mode):
+                            continue
+                        ring_files.append((ring, sub_nid, sub_name, sub_cand))
+        ring_set = {
+            (f"{ring}:{sub_nid}/{path}" if sub_nid else f"{ring}:{path}")
+            for ring, sub_nid, path, _p in ring_files
+        }
         for k in list(_sha_cache):
             if k not in ring_set:
                 del _sha_cache[k]
-        for ring, path in ring_files:
+        for ring, sub_nid, path, p in ring_files:
             if not path.endswith(".dlf"):
                 continue
-            ring_node = _ring_node_id(ring)
-            p = os.path.join(ring, path)
-            st_stat = os.stat(p)
-            sz = st_stat.st_size
-            ino = st_stat.st_ino
-            off = st["offsets"].get(ring + ":" + path, 0)
-            if off >= sz:
+            ring_node = _ring_node_id(ring, node_id=sub_nid)
+            ring_key = f"{ring}:{sub_nid}/{path}" if sub_nid else f"{ring}:{path}"
+            try:
+                fd = os.open(p, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            except OSError:
                 continue
-            if off == 0:
-                hasher = hashlib.sha256()
-                hashed_off = 0
-            else:
-                cached = _sha_cache.get(ring + ":" + path)
-                if cached is not None and cached[0] == ino and cached[1] == off:
-                    hasher = cached[2].copy()
-                    hashed_off = off
+            try:
+                st_stat = os.fstat(fd)
+                if not stat.S_ISREG(st_stat.st_mode):
+                    os.close(fd)
+                    continue
+                sz = st_stat.st_size
+                ino = st_stat.st_ino
+                off = st["offsets"].get(ring_key, 0)
+                if off >= sz:
+                    os.close(fd)
+                    continue
+                if off == 0:
+                    hasher = hashlib.sha256()
+                    hashed_off = 0
                 else:
-                    hasher = None
-                    hashed_off = -1
-            with open(p, "rb") as f:
-                f.seek(off)
-                while True:
-                    h = f.read(12)
-                    if len(h) < 12:
-                        break
-                    if hasher is not None:
-                        hasher.update(h)
-                        hashed_off += len(h)
-                    ln, lt = struct.unpack("<HH", h[:4])
-                    if ln < 12 or ln > 65535:
-                        off += 12
-                        continue
-                    body = f.read(ln - 12)
-                    if hasher is not None:
-                        hasher.update(body)
-                        hashed_off += len(body)
-                    off += ln
-                    if lt == LOG_PHY_SERING and len(body) >= PHY_RSSI_OFF + 1:
-                        q = struct.unpack("<Q", h[4:12])[0]
-                        rssi = body[PHY_RSSI_OFF] - 256 if body[PHY_RSSI_OFF] >= 128 else body[PHY_RSSI_OFF]
-                        if -140 <= rssi <= -20:
-                            phy_samples_by_node[ring_node].append((qc_ts(q), rssi, ring_node))
-                    if lt == LOG_PCCH_V9:
-                        v = _adec("PCCH_Message", body, 2)
-                        if v:
-                            pc = page_count(v)
-                            pages += 1
-                            page_recs += pc
-                            pages_by_node[ring_node][0] += 1
-                            pages_by_node[ring_node][1] += pc
-                    if lt == LOG_RRC_OTA and len(body) == ln - 12:
-                        dispatched = dispatch_rrc_ota(body, struct.unpack("<Q", h[4:12])[0])
-                        if dispatched:
-                            if dispatched["mib"] is not None:
-                                mibs_by_node[ring_node].append((dispatched["mib"][0], dispatched["mib"][1], ring_node))
-                                last_mib_cell = (dispatched["phy"], dispatched["freq"])
-                            if dispatched["pages"]:
-                                pages += dispatched["pages"]
-                                page_recs += dispatched["page_recs"]
-                                pages_by_node[ring_node][0] += dispatched["pages"]
-                                pages_by_node[ring_node][1] += dispatched["page_recs"]
-                            if dispatched["sib1_row"] is not None:
-                                sib1_rows.append(dispatched["sib1_row"] + (ring_node,))
-                            cells[(dispatched["phy"], dispatched["freq"])] = dispatched["rec"]
-                            fresh_cells_by_node[ring_node][(dispatched["phy"], dispatched["freq"])] = dispatched["rec"]
-                            n_parsed += 1
-            ring_key = ring + ":" + path
+                    cached = _sha_cache.get(ring_key)
+                    if cached is not None and cached[0] == ino and cached[1] == off:
+                        hasher = cached[2].copy()
+                        hashed_off = off
+                    else:
+                        hasher = None
+                        hashed_off = -1
+                with os.fdopen(fd, "rb") as f:
+                    f.seek(off)
+                    while True:
+                        h = f.read(12)
+                        if len(h) < 12:
+                            break
+                        if hasher is not None:
+                            hasher.update(h)
+                            hashed_off += len(h)
+                        ln, lt = struct.unpack("<HH", h[:4])
+                        if ln < 12 or ln > 65535:
+                            off += 12
+                            continue
+                        body = f.read(ln - 12)
+                        if hasher is not None:
+                            hasher.update(body)
+                            hashed_off += len(body)
+                        off += ln
+                        if lt == LOG_PHY_SERING and len(body) >= PHY_RSSI_OFF + 1:
+                            q = struct.unpack("<Q", h[4:12])[0]
+                            rssi = body[PHY_RSSI_OFF] - 256 if body[PHY_RSSI_OFF] >= 128 else body[PHY_RSSI_OFF]
+                            if -140 <= rssi <= -20:
+                                phy_samples_by_node[ring_node].append((qc_ts(q), rssi, ring_node))
+                        if lt == LOG_PCCH_V9:
+                            v = _adec("PCCH_Message", body, 2)
+                            if v:
+                                pc = page_count(v)
+                                pages += 1
+                                page_recs += pc
+                                pages_by_node[ring_node][0] += 1
+                                pages_by_node[ring_node][1] += pc
+                        if lt == LOG_RRC_OTA and len(body) == ln - 12:
+                            dispatched = dispatch_rrc_ota(body, struct.unpack("<Q", h[4:12])[0])
+                            if dispatched:
+                                if dispatched["mib"] is not None:
+                                    mibs_by_node[ring_node].append((dispatched["mib"][0], dispatched["mib"][1], ring_node))
+                                    last_mib_cell = (dispatched["phy"], dispatched["freq"])
+                                if dispatched["pages"]:
+                                    pages += dispatched["pages"]
+                                    page_recs += dispatched["page_recs"]
+                                    pages_by_node[ring_node][0] += dispatched["pages"]
+                                    pages_by_node[ring_node][1] += dispatched["page_recs"]
+                                if dispatched["sib1_row"] is not None:
+                                    sib1_rows.append(dispatched["sib1_row"] + (ring_node,))
+                                cells[(dispatched["phy"], dispatched["freq"])] = dispatched["rec"]
+                                fresh_cells_by_node[ring_node][(dispatched["phy"], dispatched["freq"])] = dispatched["rec"]
+                                n_parsed += 1
+            except OSError:
+                continue
             if hasher is not None:
                 _sha_cache[ring_key] = (ino, hashed_off, hasher)
             else:
@@ -917,7 +983,7 @@ def _decode_once_locked():
                         hsh = hasher.copy().hexdigest()[:32]
                     else:
                         hsh = _sha256_file(p)
-                    manifest_rows.append((_manifest_name(ring, path), sz, hsh, time.time(), ring_node))
+                    manifest_rows.append((_manifest_name(ring, path, node_id=sub_nid), sz, hsh, time.time(), ring_node))
                     manifest_shas[ring_key] = sz
                 except Exception:
                     pass

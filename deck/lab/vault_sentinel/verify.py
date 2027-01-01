@@ -54,6 +54,7 @@ from deck.lab.vault_sentinel.vault_ledger import (
     CHECKPOINT_CORE_FIELDS,
     CHECKPOINT_ROW_TYPE,
     KEY_ALGORITHM,
+    _is_safe_capture_node_id,
     _is_usb_ring_dir,
     _is_valid_vault_name,
     _safe_compare_ascii_digest,
@@ -937,6 +938,34 @@ def run_tamper_detection_check(
                     candidate_overlay = tmp_path / "usb_ring"
                     candidate_overlay.mkdir(exist_ok=True)
                     candidate_dst = candidate_overlay / target_name
+                    try:
+                        copied_bytes = copy_regular_file_bounded(
+                            src,
+                            candidate_dst,
+                            max_bytes=VAULT_MAX_FILE_BYTES,
+                            chunk_size=VAULT_HASH_CHUNK_SIZE,
+                        )
+                    except (OSError, ValueError):
+                        continue
+                    if copied_bytes <= 0:
+                        try:
+                            candidate_dst.unlink()
+                        except OSError:
+                            pass
+                        continue
+                    overlay_dir = candidate_overlay
+                    first_file_dst = candidate_dst
+                    break
+            elif "__" in fname and _is_safe_capture_node_id(fname.partition("__")[0]) and _is_valid_vault_name(fname.partition("__")[2]):
+                node_sub, _, target_name = fname.partition("__")
+                for d in ring_dirs:
+                    if not d or not _is_usb_ring_dir(d):
+                        continue
+                    src = Path(d) / node_sub / target_name
+                    candidate_overlay = tmp_path / "usb_ring"
+                    node_overlay = candidate_overlay / node_sub
+                    node_overlay.mkdir(parents=True, exist_ok=True)
+                    candidate_dst = node_overlay / target_name
                     try:
                         copied_bytes = copy_regular_file_bounded(
                             src,
