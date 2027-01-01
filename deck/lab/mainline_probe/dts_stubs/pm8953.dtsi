@@ -1,0 +1,23 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Minimal Qualcomm PM8953 PMIC Device Tree stub for offline dtc validation.
+ *
+ * Scoped strictly to upstream msm8953-mainline/linux (branch barni2000/7.3/develop)
+ * symbols referenced by msm8953-lenovo-tb-x704v.dts.
+ */
+
+/ {
+	pm8953-pmic-stub {
+		compatible = "qcom,pm8953";
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		pm8953_gpios: gpio@c000 {
+			compatible = "qcom,pm8953-gpio", "qcom,spmi-gpio";
+			reg = <0xc000>;
+			gpio-controller;
+			#gpio-cells = <2>;
+			status = "disabled";
+		};
+	};
+};

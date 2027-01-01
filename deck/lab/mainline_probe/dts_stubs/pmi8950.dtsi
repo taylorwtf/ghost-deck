@@ -1,0 +1,33 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Minimal Qualcomm PMI8950 PMIC Device Tree stub for offline dtc validation.
+ *
+ * Scoped strictly to upstream msm8953-mainline/linux (branch barni2000/7.3/develop)
+ * symbols referenced by msm8953-lenovo-tb-x704v.dts.
+ */
+
+/ {
+	pmi8950-pmic-stub {
+		compatible = "qcom,pmi8950";
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		pmi8950_usbin: extcon@1300 {
+			compatible = "qcom,pmi8950-smbcharger-extcon";
+			reg = <0x1300>;
+			status = "disabled";
+		};
+
+		pmi8950_wled: leds@d800 {
+			compatible = "qcom,pmi8950-wled";
+			reg = <0xd800>;
+			status = "disabled";
+		};
+
+		pmi8950_ibb: ibb@dc00 {
+			compatible = "qcom,pmi8950-ibb";
+			reg = <0xdc00>;
+			status = "disabled";
+		};
+	};
+};

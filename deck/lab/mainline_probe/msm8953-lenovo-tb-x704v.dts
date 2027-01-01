@@ -52,6 +52,24 @@
 		#size-cells = <2>;
 		ranges;
 
+		/* UNVERIFIED: confirm MPSS modem reserved region base/size from downstream TB-X704V DTB */
+		mpss_mem: mpss@86800000 {
+			reg = <0x0 0x86800000 0x0 0x06400000>;
+			no-map;
+		};
+
+		/* UNVERIFIED: confirm WCNSS reserved region base/size from downstream TB-X704V DTB */
+		wcnss_mem: wcnss@8ee00000 {
+			reg = <0x0 0x8ee00000 0x0 0x00700000>;
+			no-map;
+		};
+
+		/* UNVERIFIED: confirm Adreno 506 ZAP shader reserved region base/size from downstream TB-X704V DTB */
+		gpu_mem: gpu@8f600000 {
+			reg = <0x0 0x8f600000 0x0 0x00200000>;
+			no-map;
+		};
+
 		/* UNVERIFIED: confirm ramoops/pstore address on TB-X704V */
 		ramoops@9ff00000 {
 			compatible = "ramoops";
@@ -88,12 +106,18 @@
 		enable-active-high;
 	};
 
+	/*
+	 * Negative LCD AVEE (-5.5V) enable placeholder.
+	 * NOTE: Linux DT regulator-*-microvolt properties are unsigned 32-bit
+	 * integers and must NOT encode a negative -5.5V rail as positive +5.5V
+	 * (<5500000>) on regulator-fixed. Omit positive microvolt bounds here
+	 * until downstream DTB audit confirms whether TB-X704V uses PMI8950 IBB
+	 * (&pmi8950_ibb) or an external I2C inverting bias IC (e.g. TPS65132).
+	 */
 	reg_lcd_vsn: regulator-lcd-vsn {
 		compatible = "regulator-fixed";
 		regulator-name = "lcd_vsn";
-		regulator-min-microvolt = <5500000>;
-		regulator-max-microvolt = <5500000>;
-		/* UNVERIFIED: placeholder GPIO from kuntao reference */
+		/* UNVERIFIED: placeholder enable GPIO from kuntao reference; -5.5V inverting rail */
 		gpio = <&tlmm 95 GPIO_ACTIVE_HIGH>;
 		enable-active-high;
 	};
@@ -139,6 +163,11 @@
  * Adreno 506 GPU + ZAP shader PIL firmware.
  * VERIFIED: a506_zap.mdt, a506_zap.b00, a506_zap.b01, a506_zap.b02 exist in
  *           /firmware/image and are integrity-checked by boot/10-a506-zap-pil.sh:L1-L27.
+ * PIL STAGING NOTE: /firmware/image stores split PIL segments (boot/10-a506-zap-pil.sh:L27),
+ *           whereas mainline Linux msm DRM zap-shader expects a single squashed .mbn image.
+ *           Operators must squash the split segments on-host or on-device using pil-squasher:
+ *             pil-squasher a506_zap.mbn /firmware/image/a506_zap.mdt
+ *           and stage the output at /lib/firmware/qcom/msm8953/a506_zap.mbn (never commit to Git).
  * UNVERIFIED: Mainline msm DRM + Adreno 506 zap-shader loading on Linux 7.3.0
  *             requires on-device RAM-boot dmesg verification.
  */
@@ -147,8 +176,20 @@
 
 	zap-shader {
 		memory-region = <&gpu_mem>;
-		firmware-name = "qcom/msm8953/a506_zap.mbn"; /* VERIFIED source: /firmware/image/a506_zap.{mdt,b00,b01,b02} */
+		firmware-name = "qcom/msm8953/a506_zap.mbn"; /* VERIFIED source: /firmware/image/a506_zap.{mdt,b00,b01,b02} squashed via pil-squasher */
 	};
+};
+
+/*
+ * Modem Peripheral Subsystem (MPSS) remoteproc for LTE QMI / QRTR parity.
+ * Required by graduation gate in deck/lab/mainline_probe/feasibility_matrix.py:L160-L166.
+ * UNVERIFIED: Confirm mpss_mem region, modem firmware staging (mba.mbn / modem.mdt via
+ *             pil-squasher or split PIL), and QRTR/QMI endpoints on-device.
+ */
+&mpss {
+	status = "okay";
+	memory-region = <&mpss_mem>;
+	firmware-name = "qcom/msm8953/mba.mbn", "qcom/msm8953/modem.mdt"; /* UNVERIFIED: confirm modem firmware staging */
 };
 
 /*
@@ -171,9 +212,10 @@
 		compatible = "lenovo,tb-x704v-nt51021b"; /* UNVERIFIED: draft compatible for generator output */
 		reg = <0>;
 
-		/* UNVERIFIED: confirm panel power rails and reset GPIO on-device */
+		/* UNVERIFIED: confirm panel power rails, backlight phandle, and reset GPIO on-device */
 		vsp-supply = <&reg_lcd_vsp>;
 		vsn-supply = <&reg_lcd_vsn>;
+		backlight = <&pmi8950_wled>; /* UNVERIFIED: confirm PMI8950 WLED vs external I2C/PWM backlight */
 		reset-gpios = <&tlmm 61 GPIO_ACTIVE_LOW>; /* UNVERIFIED: placeholder GPIO 61 */
 
 		pinctrl-0 = <&panel_reset_default>;
@@ -199,6 +241,24 @@
 };
 
 /*
+ * Display backlight (PMI8950 WLED placeholder).
+ * UNVERIFIED: confirm PMI8950 WLED string count/current limit vs external I2C/PWM backlight.
+ */
+&pmi8950_wled {
+	status = "okay";
+	qcom,current-limit-microamp = <20000>; /* UNVERIFIED: confirm LED current limit */
+	qcom,num-strings = <2>; /* UNVERIFIED: confirm WLED string count */
+};
+
+/*
+ * PMI8950 USB VBUS/ID extcon placeholder.
+ * UNVERIFIED: confirm PMI8950 smbcharger extcon binding on TB-X704V.
+ */
+&pmi8950_usbin {
+	status = "okay";
+};
+
+/*
  * Internal eMMC storage (read-only / non-destructive test during RAM boot).
  * UNVERIFIED: regulator rails and bus-width from downstream DTB.
  */
@@ -209,15 +269,34 @@
 };
 
 /*
+ * External microSD card slot (resolves aliases.mmc1 = &sdhc_2).
+ * UNVERIFIED: confirm SDHC2 regulator rails and card-detect GPIO from downstream DTB.
+ */
+&sdhc_2 {
+	status = "okay";
+	vmmc-supply = <&pm8953_l11>; /* UNVERIFIED: confirm microSD vmmc rail */
+	vqmmc-supply = <&pm8953_l12>; /* UNVERIFIED: confirm microSD vqmmc rail */
+};
+
+/*
  * USB OTG / gadget console for RAM-boot verification.
- * UNVERIFIED: PMI8950 extcon / VBUS detection wiring on TB-X704V.
+ * UNVERIFIED: PMI8950 extcon / VBUS detection wiring and USB HS PHY supplies on TB-X704V.
  */
 &usb3 {
 	status = "okay";
+	extcon = <&pmi8950_usbin>; /* UNVERIFIED: confirm PMI8950 extcon phandle */
 };
 
 &usb3_dwc3 {
 	dr_mode = "peripheral";
+	extcon = <&pmi8950_usbin>; /* UNVERIFIED: confirm extcon binding on dwc3 */
+};
+
+&usb_hs_phy {
+	status = "okay";
+	vdd-supply = <&pm8953_l3>; /* UNVERIFIED: confirm USB HS PHY core rail */
+	vdda-pll-supply = <&pm8953_l7>; /* UNVERIFIED: confirm USB HS PHY PLL rail */
+	vdda-phy-dpdm-supply = <&pm8953_l13>; /* UNVERIFIED: confirm USB HS PHY DPDM rail */
 };
 
 /*
@@ -227,6 +306,7 @@
  */
 &wcnss {
 	status = "okay";
+	memory-region = <&wcnss_mem>;
 	vddpx-supply = <&pm8953_l5>; /* UNVERIFIED: confirm WCNSS rails */
 	vddxo-supply = <&pm8953_l7>;
 	vddrf-supply = <&pm8953_l9>;
@@ -286,6 +366,21 @@
 		pm8953_l10: l10 {
 			regulator-min-microvolt = <2800000>;
 			regulator-max-microvolt = <3000000>;
+		};
+
+		pm8953_l11: l11 {
+			regulator-min-microvolt = <2950000>;
+			regulator-max-microvolt = <2950000>;
+		};
+
+		pm8953_l12: l12 {
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <2950000>;
+		};
+
+		pm8953_l13: l13 {
+			regulator-min-microvolt = <3075000>;
+			regulator-max-microvolt = <3075000>;
 		};
 
 		pm8953_l19: l19 {

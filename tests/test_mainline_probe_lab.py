@@ -22,6 +22,7 @@ if str(REPO_ROOT) not in sys.path:
 from deck.lab import mainline_probe as pkg
 from deck.lab.mainline_probe import (
     artifacts,
+    dtb_panel_extractor,
     feasibility_matrix,
     lte_parity_gate,
     probe,
@@ -29,6 +30,8 @@ from deck.lab.mainline_probe import (
 )
 from deck.lab import runtime as lab_runtime
 from deck.lab.runtime import ENV_RUNTIME_ROOT, LabInstanceLock
+
+_HAS_CPP_AND_DTC = bool(shutil.which("cpp") and shutil.which("dtc"))
 
 
 class TestMainlineProbeOptInAndRuntime(unittest.TestCase):
@@ -76,13 +79,14 @@ class TestMainlineProbeOptInAndRuntime(unittest.TestCase):
     def test_opted_in_run_writes_bounded_jsonl_log(self) -> None:
         env = {pkg.ENV_OPT_IN: "1", ENV_RUNTIME_ROOT: self.runtime_root}
         res = probe.execute_probe("validate", env=env)
-        self.assertEqual(res["status"], pkg.STATUS_OK)
+        expected_status = pkg.STATUS_OK if _HAS_CPP_AND_DTC else pkg.STATUS_STANDBY
+        self.assertEqual(res["status"], expected_status)
         log_file = Path(self.runtime_root) / pkg.MODULE_NAME / "mainline_probe.jsonl"
         self.assertTrue(log_file.is_file())
         entries = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines()]
         self.assertEqual(len(entries), 1)
         self.assertEqual(entries[0]["action"], "validate")
-        self.assertEqual(entries[0]["status"], pkg.STATUS_OK)
+        self.assertEqual(entries[0]["status"], expected_status)
 
     def test_missing_qmi_observation_returns_structured_fail_and_logs(self) -> None:
         env = {pkg.ENV_OPT_IN: "1", ENV_RUNTIME_ROOT: self.runtime_root}
@@ -152,7 +156,8 @@ class TestMainlineProbeOptInAndRuntime(unittest.TestCase):
             self.assertEqual(data["runtime_dir"], str(expected_dir))
 
             res_val = probe.execute_probe("validate", env=env)
-            self.assertEqual(res_val["status"], pkg.STATUS_OK)
+            expected_status = pkg.STATUS_OK if _HAS_CPP_AND_DTC else pkg.STATUS_STANDBY
+            self.assertEqual(res_val["status"], expected_status)
 
         log_file = expected_dir / "mainline_probe.jsonl"
         self.assertTrue(log_file.is_file())
@@ -220,7 +225,8 @@ class TestMainlineProbeOptInAndRuntime(unittest.TestCase):
             rc2 = probe.main(["validate", "--runtime-dir", str(cli_dir)], env=env)
         self.assertEqual(rc2, 0)
         data2 = json.loads(buf2.getvalue())
-        self.assertEqual(data2["status"], pkg.STATUS_OK)
+        expected_status = pkg.STATUS_OK if _HAS_CPP_AND_DTC else pkg.STATUS_STANDBY
+        self.assertEqual(data2["status"], expected_status)
 
         # State must be written inside cli_dir, never inside ENV_RUNTIME_ROOT
         self.assertFalse(os.path.exists(self.runtime_root))
@@ -253,12 +259,16 @@ class TestOfflineDtsAndManifestValidation(unittest.TestCase):
     def tearDown(self) -> None:
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 
+    @unittest.skipUnless(_HAS_CPP_AND_DTC, "requires cpp and dtc in PATH")
     def test_repo_dts_draft_passes_validation(self) -> None:
         res = artifacts.validate_dts_draft()
         self.assertTrue(res["valid"], msg=f"DTS validation errors: {res['errors']}")
+        self.assertEqual(res["status"], pkg.STATUS_OK)
+        self.assertGreater(res["metrics"]["compiled_dtb_bytes"], 0)
         self.assertGreaterEqual(res["metrics"]["unverified_markers"], 3)
         self.assertGreaterEqual(res["metrics"]["verified_markers"], 2)
 
+    @unittest.skipUnless(_HAS_CPP_AND_DTC, "requires cpp and dtc in PATH")
     def test_dts_validator_catches_syntax_and_missing_bindings(self) -> None:
         bad_dts = Path(self.tmpdir) / "bad.dts"
         bad_dts.write_text("/ { model = \"broken\";\n", encoding="utf-8")
@@ -266,9 +276,128 @@ class TestOfflineDtsAndManifestValidation(unittest.TestCase):
         self.assertFalse(res["valid"])
         joined = " ".join(res["errors"])
         self.assertIn("/dts-v1/;", joined)
-        self.assertIn("Unclosed", joined)
-        self.assertIn("a506_zap", joined)
-        self.assertIn("goodix", joined)
+        self.assertIn("dtc compilation failed", joined)
+        self.assertIn("syntax error", joined.lower())
+
+    @unittest.skipUnless(_HAS_CPP_AND_DTC, "requires cpp and dtc in PATH")
+    def test_dts_validator_catches_dangling_phandle_broken_alias_missing_subsystems_and_polarity(
+        self,
+    ) -> None:
+        base_dts = pkg.DTS_DRAFT_PATH.read_text(encoding="utf-8")
+
+        cases = [
+            (
+                "dangling_phandle",
+                base_dts.replace("memory-region = <&gpu_mem>;", "memory-region = <&missing_mem>;"),
+                "dtc compilation failed",
+            ),
+            (
+                "dangling_alias",
+                base_dts.replace("mmc1 = &sdhc_2;", "mmc1 = &missing_sdhc;"),
+                "dtc compilation failed",
+            ),
+            (
+                "disabled_sdhc2_alias",
+                base_dts.replace("&sdhc_2 {\n\tstatus = \"okay\";", "&sdhc_2 {\n\tstatus = \"disabled\";"),
+                "/aliases/mmc1",
+            ),
+            (
+                "missing_mpss",
+                base_dts.replace("&mpss {\n\tstatus = \"okay\";", "&mpss {\n\tstatus = \"disabled\";"),
+                "&mpss",
+            ),
+            (
+                "missing_panel_backlight",
+                base_dts.replace(
+                    "\t\tbacklight = <&pmi8950_wled>; /* UNVERIFIED: confirm PMI8950 WLED vs external I2C/PWM backlight */\n",
+                    "",
+                ),
+                "backlight",
+            ),
+            (
+                "missing_usb_extcon",
+                base_dts.replace(
+                    "\textcon = <&pmi8950_usbin>; /* UNVERIFIED: confirm PMI8950 extcon phandle */\n",
+                    "",
+                ),
+                "extcon",
+            ),
+            (
+                "missing_usb_hs_phy",
+                base_dts.replace("&usb_hs_phy {\n\tstatus = \"okay\";", "&usb_hs_phy {\n\tstatus = \"disabled\";"),
+                "&usb_hs_phy",
+            ),
+            (
+                "positive_vsn_regulator_polarity",
+                base_dts.replace(
+                    'regulator-name = "lcd_vsn";',
+                    'regulator-name = "lcd_vsn";\n\t\tregulator-min-microvolt = <5500000>;\n\t\tregulator-max-microvolt = <5500000>;',
+                ),
+                "Regulator polarity error",
+            ),
+        ]
+
+        for label, mutated_text, expected_token in cases:
+            with self.subTest(case=label):
+                mutated = Path(self.tmpdir) / f"{label}.dts"
+                mutated.write_text(mutated_text, encoding="utf-8")
+                res = artifacts.validate_dts_draft(mutated)
+                self.assertFalse(res["valid"], msg=f"Expected failure for {label}")
+                joined = " ".join(res["errors"])
+                self.assertIn(
+                    expected_token,
+                    joined,
+                    msg=f"Expected '{expected_token}' in errors for {label}, got: {res['errors']}",
+                )
+
+    @unittest.skipUnless(_HAS_CPP_AND_DTC, "requires cpp and dtc in PATH")
+    def test_dts_validator_supports_kernel_dts_dir_override(self) -> None:
+        custom_dir = Path(self.tmpdir) / "kernel_dts"
+        shutil.copytree(pkg.DTS_STUBS_DIR, custom_dir)
+        res_ok = artifacts.validate_dts_draft(kernel_dts_dir=custom_dir)
+        self.assertTrue(res_ok["valid"], msg=f"Unexpected errors: {res_ok['errors']}")
+
+        res_missing = artifacts.validate_dts_draft(
+            kernel_dts_dir=Path(self.tmpdir) / "nonexistent_kernel_tree"
+        )
+        self.assertFalse(res_missing["valid"])
+        self.assertTrue(any("Kernel DTS directory" in e for e in res_missing["errors"]))
+
+    def test_missing_dtc_or_cpp_never_returns_false_green(self) -> None:
+        real_which = shutil.which
+
+        def _hide_dtc(name: str, *args, **kwargs):
+            if name == "dtc":
+                return None
+            return real_which(name, *args, **kwargs) or f"/usr/bin/{name}"
+
+        def _hide_cpp(name: str, *args, **kwargs):
+            if name == "cpp":
+                return None
+            return real_which(name, *args, **kwargs) or f"/usr/bin/{name}"
+
+        with mock.patch.object(artifacts.shutil, "which", side_effect=_hide_dtc):
+            res_no_dtc = artifacts.validate_dts_draft()
+        self.assertFalse(res_no_dtc["valid"])
+        self.assertEqual(res_no_dtc["status"], pkg.STATUS_STANDBY)
+        self.assertEqual(res_no_dtc["reason"], pkg.STANDBY_DTC_MISSING)
+
+        with mock.patch.object(artifacts.shutil, "which", side_effect=_hide_cpp):
+            res_no_cpp = artifacts.validate_dts_draft()
+        self.assertFalse(res_no_cpp["valid"])
+        self.assertEqual(res_no_cpp["status"], pkg.STATUS_STANDBY)
+        self.assertEqual(res_no_cpp["reason"], pkg.STANDBY_CPP_MISSING)
+
+        # probe.execute_probe("validate") must surface STANDBY (never STATUS_OK) when dtc is missing
+        rt_dir = os.path.join(self.tmpdir, "rt_no_dtc")
+        with mock.patch.object(artifacts.shutil, "which", side_effect=_hide_dtc):
+            probe_res = probe.execute_probe(
+                "validate",
+                env={pkg.ENV_OPT_IN: "1", ENV_RUNTIME_ROOT: rt_dir},
+            )
+        self.assertEqual(probe_res["status"], pkg.STATUS_STANDBY)
+        self.assertEqual(probe_res["reason"], pkg.STANDBY_DTC_MISSING)
+        self.assertFalse(probe_res["artifacts"]["valid"])
 
     def test_repo_nt51021b_manifest_passes_validation(self) -> None:
         res = artifacts.validate_panel_manifest()
@@ -540,59 +669,150 @@ class TestOfflineDtsAndManifestValidation(unittest.TestCase):
                     msg=f"Expected '{field}' error for {label}, got {res['errors']}",
                 )
 
+    @unittest.skipUnless(_HAS_CPP_AND_DTC, "requires cpp and dtc in PATH")
     def test_dts_with_zero_unverified_and_two_verified_markers_passes(self) -> None:
         graduated_dts = Path(self.tmpdir) / "graduated.dts"
-        graduated_dts.write_text(
-            """// SPDX-License-Identifier: GPL-2.0-only
-/*
- * VERIFIED: Adreno 506 a506_zap PIL firmware segments confirmed on device.
- * VERIFIED: Goodix touchscreen, NT51021B panel, and WCN3680 bindings extracted from DTB.
- */
-/dts-v1/;
-#include "msm8953.dtsi"
-#include "pm8953.dtsi"
-#include "pmi8950.dtsi"
-
-/ {
-    model = "Lenovo Tab 4 10 Plus (TB-X704V)";
-    compatible = "lenovo,tb-x704v", "qcom,msm8953";
-    a506_zap_ref = "a506_zap";
-    touch = "goodix";
-    panel = "nt51021b";
-    wifi = "wcn3680";
-};
-""",
-            encoding="utf-8",
-        )
+        base_dts = pkg.DTS_DRAFT_PATH.read_text(encoding="utf-8")
+        graduated_text = base_dts.replace("UNVERIFIED", "CONFIRMED")
+        graduated_dts.write_text(graduated_text, encoding="utf-8")
         res = artifacts.validate_dts_draft(graduated_dts)
         self.assertTrue(res["valid"], msg=f"Unexpected DTS errors: {res['errors']}")
         self.assertEqual(res["warnings"], [])
         self.assertEqual(res["metrics"]["unverified_markers"], 0)
-        self.assertEqual(res["metrics"]["verified_markers"], 2)
+        self.assertGreaterEqual(res["metrics"]["verified_markers"], 2)
 
+    @unittest.skipUnless(_HAS_CPP_AND_DTC, "requires cpp and dtc in PATH")
     def test_dts_with_fewer_than_two_verified_markers_fails(self) -> None:
         insufficient_dts = Path(self.tmpdir) / "insufficient.dts"
+        base_dts = pkg.DTS_DRAFT_PATH.read_text(encoding="utf-8")
+        # Remove all VERIFIED occurrences except one
+        no_verified = base_dts.replace("UNVERIFIED", "PENDING").replace("VERIFIED", "PENDING")
         insufficient_dts.write_text(
-            """// SPDX-License-Identifier: GPL-2.0-only
-/* VERIFIED: only one marker present */
-/dts-v1/;
-#include "msm8953.dtsi"
-#include "pm8953.dtsi"
-#include "pmi8950.dtsi"
-
-/ {
-    compatible = "lenovo,tb-x704v", "qcom,msm8953";
-    a506_zap_ref = "a506_zap";
-    touch = "goodix";
-    panel = "nt51021b";
-    wifi = "wcn3680";
-};
-""",
+            "/* VERIFIED: only one marker present */\n" + no_verified,
             encoding="utf-8",
         )
         res = artifacts.validate_dts_draft(insufficient_dts)
         self.assertFalse(res["valid"])
         self.assertTrue(any("VERIFIED" in e for e in res["errors"]))
+
+    @unittest.skipUnless(_HAS_CPP_AND_DTC, "requires cpp and dtc in PATH")
+    def test_dtc_backed_panel_manifest_extraction_writes_verified_provenance(self) -> None:
+        downstream_dts = Path(self.tmpdir) / "downstream_panel.dts"
+        downstream_dtb = Path(self.tmpdir) / "downstream_panel.dtb"
+        out_manifest = Path(self.tmpdir) / "extracted_nt51021b.json"
+
+        downstream_dts.write_text(
+            """/dts-v1/;
+/ {
+	model = "Lenovo Tab 4 10 Plus (TB-X704V)";
+	soc {
+		qcom,mdss_dsi_nt51021b_wuxga_video {
+			qcom,mdss-pan-physical-width-dimension = <217>;
+			qcom,mdss-pan-physical-height-dimension = <136>;
+			qcom,mdss-dsi-panel-type = "dsi_video_mode";
+			qcom,mdss-dsi-traffic-mode = "burst_mode";
+			qcom,mdss-dsi-bpp = <24>;
+			qcom,mdss-dsi-lane-0-state;
+			qcom,mdss-dsi-lane-1-state;
+			qcom,mdss-dsi-lane-2-state;
+			qcom,mdss-dsi-lane-3-state;
+			qcom,mdss-dsi-h-sync-pulse = <1>;
+			qcom,mdss-dsi-eot-disable;
+			qcom,mdss-dsi-panel-width = <1920>;
+			qcom,mdss-dsi-panel-height = <1200>;
+			qcom,mdss-dsi-h-front-porch = <80>;
+			qcom,mdss-dsi-h-pulse-width = <32>;
+			qcom,mdss-dsi-h-back-porch = <48>;
+			qcom,mdss-dsi-v-front-porch = <10>;
+			qcom,mdss-dsi-v-pulse-width = <6>;
+			qcom,mdss-dsi-v-back-porch = <14>;
+			qcom,mdss-dsi-panel-framerate = <60>;
+			qcom,mdss-dsi-panel-clockrate = <154000000>;
+			qcom,mdss-dsi-on-command = [
+				05 01 00 00 78 00 02 11 00
+				05 01 00 00 14 00 02 29 00
+			];
+			qcom,mdss-dsi-off-command = [
+				05 01 00 00 14 00 02 28 00
+				05 01 00 00 78 00 02 10 00
+			];
+			qcom,mdss-dsi-reset-sequence = <1 10>, <0 10>, <1 20>;
+		};
+	};
+};
+""",
+            encoding="utf-8",
+        )
+        proc = subprocess.run(
+            ["dtc", "-I", "dts", "-O", "dtb", "-o", str(downstream_dtb), str(downstream_dts)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=f"dtc compile failed: {proc.stderr}")
+        expected_sha = hashlib.sha256(downstream_dtb.read_bytes()).hexdigest()
+
+        # Run via probe CLI extract-panel subcommand
+        runtime_root = os.path.join(self.tmpdir, "rt_extract")
+        rc, data, entries = self._run_cli(
+            [
+                "extract-panel",
+                "--dtb",
+                str(downstream_dtb),
+                "--output",
+                str(out_manifest),
+            ],
+            runtime_root,
+        )
+        self.assertEqual(rc, 0, msg=f"extract-panel failed: {data}")
+        self.assertEqual(data["status"], pkg.STATUS_OK)
+        ext = data["extraction"]
+        self.assertEqual(ext["extraction_provenance"]["source_dtb_sha256"], expected_sha)
+        self.assertTrue(ext["validation"]["valid"], msg=f"Validation errors: {ext['validation']['errors']}")
+        self.assertEqual(entries[-1]["action"], "extract-panel")
+
+        saved = json.loads(out_manifest.read_text(encoding="utf-8"))
+        self.assertTrue(saved["timings"]["verified"])
+        self.assertEqual(saved["timings"]["hfront_porch"], 80)
+        self.assertEqual(saved["timings"]["hsync_len"], 32)
+        self.assertEqual(saved["timings"]["hback_porch"], 48)
+        self.assertEqual(saved["timings"]["vfront_porch"], 10)
+        self.assertEqual(saved["timings"]["vsync_len"], 6)
+        self.assertEqual(saved["timings"]["vback_porch"], 14)
+        self.assertEqual(saved["timings"]["clock_khz"], 154000)
+        self.assertTrue(saved["init_sequence_placeholders"]["verified"])
+        self.assertEqual(len(saved["init_sequence_placeholders"]["on_commands"]), 2)
+        self.assertEqual(len(saved["init_sequence_placeholders"]["off_commands"]), 2)
+        self.assertEqual(
+            saved["init_sequence_placeholders"]["reset_sequence"],
+            ["1 10", "0 10", "1 20"],
+        )
+        self.assertEqual(saved["extraction_provenance"]["source_dtb_sha256"], expected_sha)
+
+        # Standalone validate_panel_manifest() must pass on the extracted manifest
+        val_res = artifacts.validate_panel_manifest(out_manifest)
+        self.assertTrue(val_res["valid"], msg=f"Manifest errors: {val_res['errors']}")
+
+    def test_dtb_panel_extractor_handles_missing_dtc_and_corrupt_dtb(self) -> None:
+        fake_dtb = Path(self.tmpdir) / "corrupt.dtb"
+        fake_dtb.write_bytes(b"not-a-valid-fdt-blob")
+        out_manifest = Path(self.tmpdir) / "out.json"
+
+        with mock.patch.object(dtb_panel_extractor.shutil, "which", return_value=None):
+            res_standby = dtb_panel_extractor.extract_panel_manifest_from_dtb(
+                fake_dtb, output_path=out_manifest
+            )
+        self.assertEqual(res_standby["status"], pkg.STATUS_STANDBY)
+        self.assertEqual(res_standby["reason"], pkg.STANDBY_DTC_MISSING)
+        self.assertFalse(out_manifest.exists())
+
+        if _HAS_CPP_AND_DTC:
+            res_fail = dtb_panel_extractor.extract_panel_manifest_from_dtb(
+                fake_dtb, output_path=out_manifest
+            )
+            self.assertEqual(res_fail["status"], pkg.STATUS_FAIL)
+            self.assertEqual(res_fail["reason"], "FAIL_DTC_DECOMPILE")
+            self.assertFalse(out_manifest.exists())
 
     def _run_cli(self, argv: list[str], runtime_root: str) -> tuple[int, dict, list[dict]]:
         env = {pkg.ENV_OPT_IN: "1", ENV_RUNTIME_ROOT: runtime_root}

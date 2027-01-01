@@ -39,6 +39,10 @@ if __package__ in (None, ""):  # pragma: no cover - direct script execution
         lab_runtime_dir,
     )
     from deck.lab.mainline_probe.artifacts import validate_all_offline_artifacts
+    from deck.lab.mainline_probe.dtb_panel_extractor import (
+        DEFAULT_DEVICE_MODEL,
+        extract_panel_manifest_from_dtb,
+    )
     from deck.lab.mainline_probe.feasibility_matrix import build_feasibility_matrix
     from deck.lab.mainline_probe.lte_parity_gate import (
         evaluate_lte_parity,
@@ -63,6 +67,10 @@ else:
         lab_runtime_dir,
     )
     from .artifacts import validate_all_offline_artifacts
+    from .dtb_panel_extractor import (
+        DEFAULT_DEVICE_MODEL,
+        extract_panel_manifest_from_dtb,
+    )
     from .feasibility_matrix import build_feasibility_matrix
     from .lte_parity_gate import evaluate_lte_parity, load_qmi_observation_file
     from .ram_boot import detect_fastboot_devices, run_ram_boot
@@ -151,6 +159,13 @@ def execute_probe(
     allow_qmi_only_waiver: bool = False,
     dts_path: Optional[str] = None,
     panel_manifest_path: Optional[str] = None,
+    kernel_dts_dir: Optional[str] = None,
+    dtb_path: Optional[str] = None,
+    output_manifest_path: Optional[str] = None,
+    device_model: str = DEFAULT_DEVICE_MODEL,
+    panel_node: Optional[str] = None,
+    cpp_bin: str = "cpp",
+    dtc_bin: str = "dtc",
     runner: Optional[Callable[..., Any]] = None,
 ) -> Dict[str, Any]:
     """Run one mainline_probe action with opt-in gating, flock, and bounded JSONL logging."""
@@ -186,15 +201,53 @@ def execute_probe(
             artifacts = validate_all_offline_artifacts(
                 dts_path=dts_path,
                 manifest_path=panel_manifest_path,
+                kernel_dts_dir=kernel_dts_dir,
+                cpp_bin=cpp_bin,
+                dtc_bin=dtc_bin,
             )
+            art_status = artifacts.get(
+                "status", STATUS_OK if artifacts["valid"] else STATUS_FAIL
+            )
+            art_reason = artifacts.get(
+                "reason", "OK" if artifacts["valid"] else FAIL_ARTIFACT_VALIDATION
+            )
+            if art_status == STATUS_FAIL:
+                art_reason = FAIL_ARTIFACT_VALIDATION
             payload: Dict[str, Any] = {
                 "module": MODULE_NAME,
                 "action": action,
                 "timestamp": ts,
-                "status": STATUS_OK if artifacts["valid"] else STATUS_FAIL,
-                "reason": "OK" if artifacts["valid"] else FAIL_ARTIFACT_VALIDATION,
+                "status": art_status,
+                "reason": art_reason,
                 "artifacts": artifacts,
             }
+        elif action == "extract-panel":
+            if not dtb_path:
+                payload = {
+                    "module": MODULE_NAME,
+                    "action": action,
+                    "timestamp": ts,
+                    "status": STATUS_FAIL,
+                    "reason": "FAIL_DTB_MISSING",
+                    "detail": "Missing required --dtb path for extract-panel.",
+                }
+            else:
+                ext_res = extract_panel_manifest_from_dtb(
+                    dtb_path,
+                    template_manifest_path=panel_manifest_path,
+                    output_path=output_manifest_path or panel_manifest_path,
+                    device_model=device_model,
+                    panel_node=panel_node,
+                    dtc_bin=dtc_bin,
+                )
+                payload = {
+                    "module": MODULE_NAME,
+                    "action": action,
+                    "timestamp": ts,
+                    "status": ext_res["status"],
+                    "reason": ext_res["reason"],
+                    "extraction": ext_res,
+                }
         elif action == "ram-boot":
             boot_res = run_ram_boot(
                 image_path=image_path,
@@ -259,6 +312,9 @@ def execute_probe(
             artifacts = validate_all_offline_artifacts(
                 dts_path=dts_path,
                 manifest_path=panel_manifest_path,
+                kernel_dts_dir=kernel_dts_dir,
+                cpp_bin=cpp_bin,
+                dtc_bin=dtc_bin,
             )
             fb_res = detect_fastboot_devices(
                 fastboot_bin=fastboot_bin,
@@ -290,9 +346,15 @@ def execute_probe(
                     observation=obs,
                     allow_qmi_only_waiver=allow_qmi_only_waiver,
                 )
-                if not artifacts["valid"]:
+                art_status = artifacts.get(
+                    "status", STATUS_OK if artifacts["valid"] else STATUS_FAIL
+                )
+                if art_status == STATUS_FAIL:
                     overall_status = STATUS_FAIL
                     overall_reason = FAIL_ARTIFACT_VALIDATION
+                elif art_status == STATUS_STANDBY:
+                    overall_status = STATUS_STANDBY
+                    overall_reason = str(artifacts.get("reason") or "STANDBY_DTC_MISSING")
                 elif fb_res["status"] != STATUS_OK:
                     overall_status = fb_res["status"]
                     overall_reason = fb_res["reason"]
@@ -354,11 +416,29 @@ def build_parser() -> argparse.ArgumentParser:
     p_status.add_argument("--fastboot-bin", default="fastboot")
     p_status.add_argument("--qmi-observation", default=None)
     p_status.add_argument("--allow-qmi-only-waiver", action="store_true")
+    p_status.add_argument("--kernel-dts-dir", default=None)
 
-    p_val = sub.add_parser("validate", help="Validate TB-X704V DTS draft and NT51021B manifest offline.")
+    p_val = sub.add_parser("validate", help="Validate TB-X704V DTS draft via cpp+dtc and NT51021B manifest.")
     p_val.add_argument("--runtime-dir", default=argparse.SUPPRESS, help=runtime_dir_help)
     p_val.add_argument("--dts", default=None)
     p_val.add_argument("--panel-manifest", default=None)
+    p_val.add_argument(
+        "--kernel-dts-dir",
+        default=None,
+        help="Optional Linux kernel DTS/include tree directory (defaults to vendored dts_stubs/).",
+    )
+
+    p_ext = sub.add_parser(
+        "extract-panel",
+        help="Decompile a downstream binary .dtb via dtc and update nt51021b_panel_manifest.json.",
+    )
+    p_ext.add_argument("--runtime-dir", default=argparse.SUPPRESS, help=runtime_dir_help)
+    p_ext.add_argument("--dtb", required=True, help="Path to downstream binary .dtb file.")
+    p_ext.add_argument("--panel-manifest", default=None, help="Template panel manifest JSON path.")
+    p_ext.add_argument("--output", default=None, help="Destination path for updated panel manifest JSON.")
+    p_ext.add_argument("--device-model", default=DEFAULT_DEVICE_MODEL)
+    p_ext.add_argument("--panel-node", default=None, help="Optional MDSS panel node substring filter.")
+    p_ext.add_argument("--dtc-bin", default="dtc", help="Path or binary name for dtc.")
 
     p_boot = sub.add_parser("ram-boot", help="Verify SHA-256 and RAM-boot an image via fastboot boot.")
     p_boot.add_argument("--runtime-dir", default=argparse.SUPPRESS, help=runtime_dir_help)
@@ -408,6 +488,12 @@ def main(
         allow_qmi_only_waiver=bool(getattr(args, "allow_qmi_only_waiver", False)),
         dts_path=getattr(args, "dts", None),
         panel_manifest_path=getattr(args, "panel_manifest", None),
+        kernel_dts_dir=getattr(args, "kernel_dts_dir", None),
+        dtb_path=getattr(args, "dtb", None),
+        output_manifest_path=getattr(args, "output", None),
+        device_model=getattr(args, "device_model", DEFAULT_DEVICE_MODEL),
+        panel_node=getattr(args, "panel_node", None),
+        dtc_bin=getattr(args, "dtc_bin", "dtc"),
     )
 
     print(json.dumps(result, indent=2, sort_keys=True))

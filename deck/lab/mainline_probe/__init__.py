@@ -46,6 +46,7 @@ try:
         open_regular_file_stream,
         read_regular_file_bytes_with_status,
         read_regular_file_text_with_status,
+        write_json_atomic,
     )
 except ImportError:  # pragma: no cover - direct script execution inside chroot
     _lab_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -69,6 +70,7 @@ except ImportError:  # pragma: no cover - direct script execution inside chroot
         open_regular_file_stream,
         read_regular_file_bytes_with_status,
         read_regular_file_text_with_status,
+        write_json_atomic,
     )
 
 MODULE_NAME = "mainline_probe"
@@ -76,6 +78,7 @@ ENV_OPT_IN = "DECK_LAB_MAINLINE_PROBE"
 
 PACKAGE_DIR = Path(__file__).resolve().parent
 DTS_DRAFT_PATH = PACKAGE_DIR / "msm8953-lenovo-tb-x704v.dts"
+DTS_STUBS_DIR = PACKAGE_DIR / "dts_stubs"
 PANEL_MANIFEST_PATH = PACKAGE_DIR / "nt51021b_panel_manifest.json"
 
 DEFAULT_LOG_MAX_BYTES = 2 * 1024 * 1024  # 2 MiB bounded probe log cap
@@ -93,6 +96,8 @@ STANDBY_NO_DEVICE = "STANDBY_NO_DEVICE"
 STANDBY_IMAGE_MISSING = "STANDBY_IMAGE_MISSING"
 STANDBY_CHECKSUM_MISSING = "STANDBY_CHECKSUM_MISSING"
 STANDBY_NO_LIVE_QMI_OBSERVATION = "STANDBY_NO_LIVE_QMI_OBSERVATION"
+STANDBY_CPP_MISSING = "STANDBY_CPP_MISSING"
+STANDBY_DTC_MISSING = "STANDBY_DTC_MISSING"
 
 # Explicit failure / verdict codes
 FAIL_FORBIDDEN_COMMAND = "FAIL_FORBIDDEN_COMMAND"
@@ -114,6 +119,7 @@ __all__ = [
     "DEFAULT_LOG_MAX_BYTES",
     "DEFAULT_MAX_JSON_READ_BYTES",
     "DTS_DRAFT_PATH",
+    "DTS_STUBS_DIR",
     "ENV_OPT_IN",
     "FAIL_ARTIFACT_VALIDATION",
     "FAIL_CHECKSUM_MISMATCH",
@@ -134,6 +140,8 @@ __all__ = [
     "PANEL_MANIFEST_PATH",
     "RotatingJsonlWriter",
     "STANDBY_CHECKSUM_MISSING",
+    "STANDBY_CPP_MISSING",
+    "STANDBY_DTC_MISSING",
     "STANDBY_FASTBOOT_MISSING",
     "STANDBY_IMAGE_MISSING",
     "STANDBY_LOCK_CONTENDED",
@@ -154,4 +162,5 @@ __all__ = [
     "open_regular_file_stream",
     "read_regular_file_bytes_with_status",
     "read_regular_file_text_with_status",
+    "write_json_atomic",
 ]

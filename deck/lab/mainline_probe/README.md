@@ -18,13 +18,15 @@ This package (`deck/lab/mainline_probe/`) establishes a strictly isolated, non-d
 
 ## Package Contents
 
-- `msm8953-lenovo-tb-x704v.dts`: Text-only mainline DTS draft derived from `msm8953-lenovo-kuntao.dts`, wiring verified `a506_zap` PIL firmware (`boot/10-a506-zap-pil.sh:L1-L27`) and `goodix-ts` (`deck/talk_ptt.py:L4-L28`), with explicit `UNVERIFIED:` markers on board GPIOs, regulators, `NT51021B` panel, and `wcn36xx`.
+- `msm8953-lenovo-tb-x704v.dts`: Text-only mainline DTS draft derived from `msm8953-lenovo-kuntao.dts`, wiring verified `a506_zap` PIL firmware (`boot/10-a506-zap-pil.sh:L1-L27`, squashed via `pil-squasher`), `goodix-ts` (`deck/talk_ptt.py:L4-L28`), `reserved-memory` (`gpu_mem`, `mpss_mem`, `wcnss_mem`), `&mpss` for LTE QMI parity, `panel@0` backlight (`&pmi8950_wled`), `&usb3` `extcon`, `&usb_hs_phy`, `&sdhc_2`, and explicit `UNVERIFIED:` markers.
+- `dts_stubs/`: Minimal GPL-2.0-only text-only upstream `msm8953.dtsi`, `pm8953.dtsi`, `pmi8950.dtsi`, and `dt-bindings/*` skeletons for offline `cpp` + `dtc` compilation without cloning the full Linux 7.3 tree.
 - `nt51021b_panel_manifest.json`: Text-only `NT51021B` manifest compatible with `linux-mdss-dsi-panel-driver-generator`, with empty ZERO-MOCK init command placeholders and live downstream DTB extraction steps.
-- `artifacts.py`: Offline Python 3 stdlib syntax and schema validators for the DTS draft and panel manifest.
+- `artifacts.py`: `cpp` + `dtc -I dts -O dtb` compiler-backed DTS validator (with post-compile subsystem, alias, and regulator polarity checks) and NT51021B panel manifest validator.
+- `dtb_panel_extractor.py`: `dtc -I dtb -O dts` binary downstream `.dtb` extractor that populates verified panel timings, DCS sequences, and cryptographic `extraction_provenance` into `nt51021b_panel_manifest.json`.
 - `ram_boot.py`: Non-destructive `fastboot boot` harness with forbidden-command rejection and offline SHA-256 verification.
 - `lte_parity_gate.py`: Mainline QMI vs `/dev/diag` (`0xB0C0` LTE RRC OTA, `0xB112` PHY RSSI) telemetry parity gate.
 - `feasibility_matrix.py`: Structured hardware feasibility matrix, 4-point real-signal verification plan, and graduation criteria.
-- `probe.py` / `__main__.py`: Opt-in CLI orchestrator (`status`, `validate`, `ram-boot`, `parity`, `matrix`).
+- `probe.py` / `__main__.py`: Opt-in CLI orchestrator (`status`, `validate`, `extract-panel`, `ram-boot`, `parity`, `matrix`).
 
 ## Usage
 
@@ -34,8 +36,17 @@ On Linux hosts where `/data/local` is unavailable, opted-in runs automatically f
 # Without opt-in -> STANDBY with zero side effects
 python3 -m deck.lab.mainline_probe
 
-# Offline validation of TB-X704V DTS draft and NT51021B manifest
+# Offline validation of TB-X704V DTS draft (via cpp + dtc) and NT51021B manifest
 DECK_LAB_MAINLINE_PROBE=1 python3 -m deck.lab.mainline_probe validate
+
+# Validate against a local Linux 7.3 kernel tree instead of vendored dts_stubs/
+DECK_LAB_MAINLINE_PROBE=1 python3 -m deck.lab.mainline_probe validate \
+  --kernel-dts-dir /path/to/linux/arch/arm64/boot/dts/qcom
+
+# Extract NT51021B panel timings & DCS sequences directly from a downstream .dtb
+DECK_LAB_MAINLINE_PROBE=1 python3 -m deck.lab.mainline_probe extract-panel \
+  --dtb /path/to/tb_x704v_downstream.dtb \
+  --output /tmp/nt51021b_panel_manifest.json
 
 # Override runtime state directory explicitly (works before or after subcommand)
 DECK_LAB_MAINLINE_PROBE=1 python3 -m deck.lab.mainline_probe status \
