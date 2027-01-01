@@ -19,4 +19,14 @@ You can also pass an explicit compiler override:
 make CC=/path/to/android-ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android21-clang
 ```
 
-The `Makefile` computes the SHA-256 digest of `adb_bridge.c`, embeds it into the `adb_bridge` binary as `ADB_BRIDGE_SOURCE_SHA256=<digest>`, and writes `adb_bridge.manifest.json` with both `source_sha256` and `binary_sha256`. Commit both `adb_bridge` and `adb_bridge.manifest.json` whenever `adb_bridge.c` changes so runtime and unit test freshness gates pass.
+The `Makefile` computes the SHA-256 digest of `adb_bridge.c` and its helper sources (`adb_bridge_clients.{c,h}`, `adb_bridge_diag.{c,h}`), embeds `ADB_BRIDGE_SOURCE_SHA256=<digest>` into the `adb_bridge` binary, and writes `adb_bridge.manifest.json` with `source_sha256`, `helper_sources`, and `binary_sha256`. Commit both `adb_bridge` and `adb_bridge.manifest.json` whenever any C source or header changes so runtime and unit test freshness gates pass.
+
+## Running Host C Unit Tests
+
+Pure client-table management (`adb_bridge_clients.c`) and DIAG framing/write helpers (`adb_bridge_diag.c`) can be tested on any Linux host without installing the Android NDK:
+
+```sh
+make test
+```
+
+You can override the host compiler via `HOST_CC=clang make test`.

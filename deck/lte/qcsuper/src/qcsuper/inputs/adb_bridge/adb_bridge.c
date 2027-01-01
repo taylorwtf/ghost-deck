@@ -54,6 +54,9 @@
 #include <sys/mman.h>
 #include <dlfcn.h>
 
+#include "adb_bridge_clients.h"
+#include "adb_bridge_diag.h"
+
 #define QCSUPER_TCP_PORT 43555
 
 #ifndef ADB_BRIDGE_SOURCE_SHA256
@@ -286,7 +289,7 @@ static int client_id;    // DCI client ID (allocated by diag driver)
 static int diag_fd; // file descriptor to /dev/diag
 
 struct pollfd fds[FDS_LEN] = { 0 };
-int number_fds = 0;
+struct adb_client_table client_table = { fds, FDS_LEN, 0 };
 
 pthread_mutex_t fdset_mutex = PTHREAD_MUTEX_INITIALIZER;
 
@@ -295,59 +298,48 @@ void error(char* arg) {
     exit(1);
 }
 
+static int broadcast_diag_message(const uint8_t *msg, size_t msg_len, void *ctx) {
+    struct adb_client_table *table = (struct adb_client_table *)ctx;
+    adb_diag_broadcast_clients(table->fds, 1, table->count, msg, msg_len);
+    return 0;
+}
+
 void* diag_read_thread(void* arg) {
-    char* diag_buffer = malloc(BUFFER_LEN);
+    (void)arg;
+    uint8_t* diag_buffer = malloc(BUFFER_LEN);
+    if (diag_buffer == NULL) {
+        error("malloc");
+    }
 
     while(1) {
-        int bytes_read = read(diag_fd, diag_buffer, BUFFER_LEN);
-        
-        if (bytes_read < 4) error("read");
-        
-        if(*(unsigned int*) diag_buffer != USER_SPACE_DATA_TYPE) continue;
-        
-        /*for(int i = 0; i < bytes_read; i++) {
-            printf("%02x ", diag_buffer[i]);
-        }
-        printf("\n");*/
-        
-        // Broadcast each received message
-        
-        pthread_mutex_lock(&fdset_mutex);
-        
-        unsigned int nb_msgs = *(unsigned int*)(diag_buffer + 4);
-        
-        char* send_buffer = diag_buffer + 8;
-        
-        for(int i = 0; i < nb_msgs; i++) {
-            
-            if(send_buffer < diag_buffer || send_buffer + (use_mdm ? 8 : 4) > diag_buffer + bytes_read) {
-                goto wrong_length;
-            }
-            
-            if(use_mdm && *(int*) send_buffer == -1) {
-                send_buffer += 4;
-            }
-            
-            int msg_length = *(unsigned int*) send_buffer;
-            send_buffer += 4;
-            
-            if(send_buffer + msg_length > diag_buffer + bytes_read) {
-                goto wrong_length;
-            }
-            
-            for(int j = 1; j < number_fds; j++) {
-                write(fds[j].fd, send_buffer, msg_length);
-            }
-            
-            send_buffer += msg_length;
-            continue;
+        ssize_t bytes_read = read(diag_fd, diag_buffer, BUFFER_LEN);
 
-wrong_length:
-            fprintf(stderr, "Error: wrong length received from diag\n");
-            exit(1);
+        if (bytes_read < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            error("read");
         }
-        
+        if (bytes_read < 4) {
+            error("read");
+        }
+
+        // Broadcast each received message under fdset_mutex
+        pthread_mutex_lock(&fdset_mutex);
+        int parse_rc = adb_diag_parse_and_dispatch(
+            diag_buffer,
+            (size_t)bytes_read,
+            use_mdm != 0,
+            broadcast_diag_message,
+            &client_table,
+            NULL
+        );
         pthread_mutex_unlock(&fdset_mutex);
+
+        if (parse_rc < 0) {
+            fprintf(stderr, "Error: wrong length received from diag\n");
+            continue;
+        }
     }
 }
 
@@ -566,7 +558,7 @@ enable_logging (int diag_fd, int mode)
      */
     // Testing: get device info
     char *board_pf_cmd = "su -c getprop ro.board.platform";
-    char board_name[256];
+    char board_name[256] = { 0 };
     FILE *fp;
     if ((fp = popen(board_pf_cmd, "r")) != NULL) {
         while (fgets(board_name, 256, fp) != NULL) {
@@ -576,7 +568,7 @@ enable_logging (int diag_fd, int mode)
     }
 
     char *sys_ver_cmd = "su -c getprop ro.build.version.release";
-    char system_version[256];
+    char system_version[256] = { 0 };
     if ((fp = popen(sys_ver_cmd, "r")) != NULL) {
         while (fgets(system_version, 256, fp) != NULL) {
             // printf("OUTPUT: %s\n", system_version);
@@ -732,9 +724,10 @@ next:
 
 int main(void)
 {
-    /* Set the standard output to unbuffered */
+    /* Set the standard output to unbuffered and ignore SIGPIPE */
     
     setvbuf(stdout, NULL, _IONBF, 0);
+    signal(SIGPIPE, SIG_IGN);
     
     char* diag_buffer = malloc(BUFFER_LEN);
     
@@ -785,53 +778,71 @@ int main(void)
     
     /* Accept TCP connections, and read from diag and clients, using poll() */
     
-    fds[0].fd = server;
-    fds[0].events = POLLIN;
-    number_fds = 1;
+    adb_client_table_init(&client_table, fds, FDS_LEN);
+    if (adb_client_table_add(&client_table, server, POLLIN) < 0) {
+        error("client_table");
+    }
     
     pthread_t diag_thread;
     real_pthread_create = dlsym(RTLD_NEXT, "pthread_create");
     real_pthread_create(&diag_thread, NULL, &diag_read_thread, NULL);
 
     while(1) {
-        return_value = poll(fds, number_fds, -1);
-        if (return_value < 0) error("poll");
-        
-        for(int i = 0; i < number_fds; i++) {
-            struct pollfd some_fd = fds[i];
-            
-            if(!(some_fd.revents & POLLIN)) {
+        return_value = poll(client_table.fds, client_table.count, -1);
+        if (return_value < 0) {
+            if (errno == EINTR) {
                 continue;
             }
+            error("poll");
+        }
+        
+        for(size_t i = 0; i < client_table.count; i++) {
+            struct pollfd some_fd = client_table.fds[i];
             
             if(some_fd.fd == server) {
+                if(!(some_fd.revents & POLLIN)) {
+                    continue;
+                }
+
                 struct sockaddr_in client_info = { 0 };
                 
                 socklen_t client_info_size = sizeof(client_info);
                 int client = accept(server, (struct sockaddr *) &client_info, &client_info_size);
                 
-                if (client < 0) error("read");
-                
-                if(number_fds > FDS_LEN) {
-                    fprintf(stderr, "Error: too much clients\n");
-                    exit(1);
+                if (client < 0) {
+                    if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
+                        continue;
+                    }
+                    error("accept");
                 }
         
                 pthread_mutex_lock(&fdset_mutex);
-        
-                fds[number_fds].fd = client;
-                fds[number_fds].events = POLLIN;
-                number_fds++;
-        
+                int added = adb_client_table_add(&client_table, client, POLLIN);
                 pthread_mutex_unlock(&fdset_mutex);
+
+                if (added < 0) {
+                    fprintf(stderr, "Error: too many clients (max %d)\n", FDS_LEN - 1);
+                    close(client);
+                }
             }
             else {
-                int bytes_read = read(some_fd.fd, diag_buffer + (use_mdm ? 8 : 4), BUFFER_LEN - (use_mdm ? 8 : 4));
+                if (adb_poll_should_remove_client(some_fd.revents)) {
+                    goto remove_fd;
+                }
+
+                if (!adb_poll_has_input(some_fd.revents)) {
+                    continue;
+                }
+
+                ssize_t bytes_read = read(some_fd.fd, diag_buffer + (use_mdm ? 8 : 4), BUFFER_LEN - (use_mdm ? 8 : 4));
                 if(bytes_read < 1) {
+                    if (bytes_read < 0 && errno == EINTR) {
+                        continue;
+                    }
                     goto remove_fd;
                 }
                 
-                return_value = write(diag_fd, diag_buffer, bytes_read + (use_mdm ? 8 : 4));
+                return_value = write(diag_fd, diag_buffer, (size_t)bytes_read + (use_mdm ? 8 : 4));
                 if (return_value < 0) {
                     if(errno != EFAULT) {
                         error("write");
@@ -843,30 +854,31 @@ int main(void)
                         
                         // EFAULT was received, simulate a DIAG_BAD_CMD_F
                         
-                        char bad_cmd[] = { 0x13, 0x62, 0xd2, 0x7e };
+                        uint8_t bad_cmd[] = { 0x13, 0x62, 0xd2, 0x7e };
         
                         pthread_mutex_lock(&fdset_mutex);
-                        
-                        for(int j = 1; j < number_fds; j++) {
-                            write(fds[j].fd, bad_cmd, sizeof(bad_cmd));
-                        }
-        
+                        adb_diag_broadcast_clients(
+                            client_table.fds,
+                            1,
+                            client_table.count,
+                            bad_cmd,
+                            sizeof(bad_cmd)
+                        );
                         pthread_mutex_unlock(&fdset_mutex);
                     }
                 }
                 
                 #ifdef DEBUG
-                    printf("Debug: transmitting message of size %d\n", bytes_read + (use_mdm ? 8 : 4));
+                    printf("Debug: transmitting message of size %zd\n", bytes_read + (use_mdm ? 8 : 4));
                 #endif
                 
                 continue;
 
 remove_fd:
                 pthread_mutex_lock(&fdset_mutex);
-                
-                memcpy(&fds[i], &fds[i + 1], sizeof(fds[0]) * (FDS_LEN - number_fds));
-                number_fds--;
-        
+                if (adb_client_table_remove_at(&client_table, i, close) == 0) {
+                    i--;
+                }
                 pthread_mutex_unlock(&fdset_mutex);
             }
         }

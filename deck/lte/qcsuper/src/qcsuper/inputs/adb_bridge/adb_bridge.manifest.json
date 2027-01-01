@@ -1,9 +1,15 @@
 {
   "android_api": 21,
   "binary_file": "adb_bridge",
-  "binary_sha256": "040c72a26a5f667f3672239cce62b9e13a75cfcbe0b5d1eab2aa904c11372a48",
+  "binary_sha256": "25b6c3d7a65ace5b985cd41d7f9303d05cbbdad55102910ba2cb531f7b8872c5",
   "bind_address": "127.0.0.1:43555",
+  "helper_sources": {
+    "adb_bridge_clients.c": "28e27b9d237e8105d1d39b9149e62bfa88ab9df9be77963a64079b1e25b1efed",
+    "adb_bridge_clients.h": "843d471b750fea4ed99bd885082bb17df7fa190f903224c74fdafc95ae0fafa5",
+    "adb_bridge_diag.c": "48b3adc3d391842118656fe0c368a7786160f71bd824560c5e6182714d1ab483",
+    "adb_bridge_diag.h": "6e07f1dd3c227da24993654a076b8623b0f81ea9461c9aeb88ccb7b95333198d"
+  },
   "source_file": "adb_bridge.c",
-  "source_sha256": "83ae66e1777fc7fdb81f45fd3057195353e83b73aab17d71ae9554c1ec7b6194",
+  "source_sha256": "42527b3693541349e9ec4016ab6f61bb2dc51e11b17a4c8fedae9c89e8e6069e",
   "target_arch": "aarch64"
 }
