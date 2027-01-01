@@ -636,6 +636,9 @@ def run_probe(
     validated_interface = validate_interface_name(interface)
     bounded_duration = _clamp_duration(duration_s)
     validated_max_frames = require_int(max_frames, "max_frames", min_value=1, clamp=False)
+    validated_max_history_bytes = require_int(
+        max_history_bytes, "max_history_bytes", min_value=512, clamp=False
+    )
     interface = validated_interface
 
     if not is_opt_in_enabled(source_env):
@@ -681,7 +684,13 @@ def run_probe(
 
     try:
         # Fail closed on symlinks for any inspected or written path
-        for candidate in (con_mode_path, usb_state_path, usb_functions_path, resolved_report):
+        for candidate in (
+            con_mode_path,
+            usb_state_path,
+            usb_functions_path,
+            resolved_report,
+            resolved_history,
+        ):
             if os.path.islink(os.fspath(candidate)):
                 return _base_report(
                     timestamp=timestamp,
@@ -719,10 +728,10 @@ def run_probe(
                 rep["report_write_error"] = write_err
             writer = RotatingJsonlWriter(
                 resolved_history,
-                max_total_bytes=max_history_bytes,
+                max_total_bytes=validated_max_history_bytes,
                 backup_count=2,
             )
-            writer.append(
+            append_res = writer.try_append(
                 {
                     "timestamp_utc": timestamp,
                     "status": rep["status"],
@@ -736,6 +745,8 @@ def run_probe(
                     "failures": rep["failures"],
                 }
             )
+            if not append_res.ok:
+                rep["history_write_error"] = f"{append_res.reason}:{append_res.path}"
             return rep
 
         if not con_mode_exists:

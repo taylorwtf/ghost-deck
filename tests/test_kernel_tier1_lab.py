@@ -1199,6 +1199,238 @@ class TestAuditProbeAndIsolation(unittest.TestCase):
         self.assertEqual(len(closed_fds), 1)
         self.assertFalse(Path(created_tmp[0]).exists())
 
+    def test_run_audit_rejects_invalid_max_history_bytes_before_lock_and_report(self) -> None:
+        cfg_gz, modules, version, pstore = self._create_passing_proc_tree()
+        lock_file = self.tmpdir / "invalid_budget.lock"
+        report_file = self.tmpdir / "invalid_budget_report.json"
+        history_file = self.tmpdir / "invalid_budget_history.jsonl"
+
+        for bad_budget in (100, 0, -1, 511, True, False, 512.5):
+            with self.subTest(max_history_bytes=bad_budget):
+                with self.assertRaises(ValueError):
+                    audit_probe.run_audit(
+                        env=self.env_on,
+                        config_gz_path=cfg_gz,
+                        modules_path=modules,
+                        version_path=version,
+                        pstore_dir=pstore,
+                        lock_path=lock_file,
+                        report_path=report_file,
+                        history_path=history_file,
+                        max_history_bytes=bad_budget,  # type: ignore[arg-type]
+                    )
+                self.assertFalse(lock_file.exists())
+                self.assertFalse(report_file.exists())
+                self.assertFalse(history_file.exists())
+
+    def test_symlink_history_path_returns_standby_unsafe_symlink_without_writes(self) -> None:
+        cfg_gz, modules, version, pstore = self._create_passing_proc_tree()
+        target = self.tmpdir / "real_audit_history.jsonl"
+        target.write_text("", encoding="utf-8")
+        sym_history = self.tmpdir / "symlink_audit_history.jsonl"
+        os.symlink(target, sym_history)
+        dangling_sym = self.tmpdir / "dangling_audit_history.jsonl"
+        os.symlink(self.tmpdir / "does_not_exist.jsonl", dangling_sym)
+
+        for candidate in (sym_history, dangling_sym):
+            report_file = self.tmpdir / f"report_{candidate.stem}.json"
+            with self.subTest(history_path=candidate):
+                report = audit_probe.run_audit(
+                    env=self.env_on,
+                    config_gz_path=cfg_gz,
+                    modules_path=modules,
+                    version_path=version,
+                    pstore_dir=pstore,
+                    report_path=report_file,
+                    history_path=candidate,
+                )
+                self.assertEqual(report["status"], kernel_tier1.STATE_STANDBY)
+                self.assertEqual(report["reason"], kernel_tier1.REASON_UNSAFE_SYMLINK)
+                self.assertEqual(report.get("unsafe_path"), str(candidate))
+                self.assertEqual(report["failures"], [f"UNSAFE_SYMLINK:{candidate}"])
+                self.assertFalse(report_file.exists())
+
+                buf = io.StringIO()
+                with mock.patch.dict(os.environ, self.env_on, clear=False):
+                    with contextlib.redirect_stdout(buf):
+                        rc = audit_probe.main(
+                            [
+                                "--config-gz",
+                                str(cfg_gz),
+                                "--modules",
+                                str(modules),
+                                "--version",
+                                str(version),
+                                "--pstore-dir",
+                                str(pstore),
+                                "--report-path",
+                                str(report_file),
+                                "--history-path",
+                                str(candidate),
+                                "--compact",
+                            ]
+                        )
+                self.assertEqual(rc, 0, buf.getvalue())
+                cli_payload = json.loads(buf.getvalue())
+                self.assertEqual(cli_payload["status"], kernel_tier1.STATE_STANDBY)
+                self.assertEqual(cli_payload["reason"], kernel_tier1.REASON_UNSAFE_SYMLINK)
+                self.assertFalse(report_file.exists())
+
+    def test_history_write_error_on_dir_unwritable_and_rotation_symlink_emits_stdout_json(
+        self,
+    ) -> None:
+        cfg_gz, modules, version, pstore = self._create_passing_proc_tree()
+
+        # Baseline passing run omits history_write_error
+        ok_history = self.tmpdir / "ok_audit_history.jsonl"
+        ok_report = audit_probe.run_audit(
+            env=self.env_on,
+            config_gz_path=cfg_gz,
+            modules_path=modules,
+            version_path=version,
+            pstore_dir=pstore,
+            history_path=ok_history,
+        )
+        self.assertEqual(ok_report["status"], kernel_tier1.STATE_PASS)
+        self.assertNotIn("history_write_error", ok_report)
+        self.assertTrue(ok_history.is_file())
+
+        # Case 1: Directory history_path via Python and CLI
+        dir_history = self.tmpdir / "dir_audit_history"
+        dir_history.mkdir()
+        dir_report = audit_probe.run_audit(
+            env=self.env_on,
+            config_gz_path=cfg_gz,
+            modules_path=modules,
+            version_path=version,
+            pstore_dir=pstore,
+            history_path=dir_history,
+        )
+        self.assertEqual(dir_report["status"], kernel_tier1.STATE_PASS)
+        self.assertEqual(
+            dir_report.get("history_write_error"),
+            f"{runtime.EVENT_LOG_NON_REGULAR}:{dir_history}",
+        )
+
+        buf_dir = io.StringIO()
+        with mock.patch.dict(os.environ, self.env_on, clear=False):
+            with contextlib.redirect_stdout(buf_dir):
+                rc_dir = audit_probe.main(
+                    [
+                        "--config-gz",
+                        str(cfg_gz),
+                        "--modules",
+                        str(modules),
+                        "--version",
+                        str(version),
+                        "--pstore-dir",
+                        str(pstore),
+                        "--history-path",
+                        str(dir_history),
+                        "--compact",
+                    ]
+                )
+        self.assertEqual(rc_dir, 0, buf_dir.getvalue())
+        payload_dir = json.loads(buf_dir.getvalue())
+        self.assertEqual(payload_dir["status"], kernel_tier1.STATE_PASS)
+        self.assertEqual(
+            payload_dir.get("history_write_error"),
+            f"{runtime.EVENT_LOG_NON_REGULAR}:{dir_history}",
+        )
+
+        # Case 2: Regular file blocking history parent directory creation
+        blocking_file = self.tmpdir / "blocking_audit_history_parent"
+        blocking_file.write_text("not a dir\n", encoding="utf-8")
+        blocked_history = blocking_file / "audit_history.jsonl"
+        buf_blocked = io.StringIO()
+        with mock.patch.dict(os.environ, self.env_on, clear=False):
+            with contextlib.redirect_stdout(buf_blocked):
+                rc_blocked = audit_probe.main(
+                    [
+                        "--config-gz",
+                        str(cfg_gz),
+                        "--modules",
+                        str(modules),
+                        "--version",
+                        str(version),
+                        "--pstore-dir",
+                        str(pstore),
+                        "--history-path",
+                        str(blocked_history),
+                        "--compact",
+                    ]
+                )
+        self.assertEqual(rc_blocked, 0, buf_blocked.getvalue())
+        payload_blocked = json.loads(buf_blocked.getvalue())
+        self.assertEqual(payload_blocked["status"], kernel_tier1.STATE_PASS)
+        self.assertTrue(
+            str(payload_blocked.get("history_write_error", "")).startswith(
+                runtime.EVENT_LOG_IO_ERROR_PREFIX
+            ),
+            payload_blocked,
+        )
+        self.assertTrue(
+            str(payload_blocked.get("history_write_error", "")).endswith(f":{blocked_history}"),
+            payload_blocked,
+        )
+
+        # Case 3: Read-only 0o555 parent directory when running as non-root
+        if hasattr(os, "geteuid") and os.geteuid() != 0:
+            ro_dir = self.tmpdir / "ro_audit_history_dir"
+            ro_dir.mkdir()
+            os.chmod(ro_dir, 0o555)
+            try:
+                ro_history = ro_dir / "audit_history.jsonl"
+                buf_ro = io.StringIO()
+                with mock.patch.dict(os.environ, self.env_on, clear=False):
+                    with contextlib.redirect_stdout(buf_ro):
+                        rc_ro = audit_probe.main(
+                            [
+                                "--config-gz",
+                                str(cfg_gz),
+                                "--modules",
+                                str(modules),
+                                "--version",
+                                str(version),
+                                "--pstore-dir",
+                                str(pstore),
+                                "--history-path",
+                                str(ro_history),
+                                "--compact",
+                            ]
+                        )
+            finally:
+                os.chmod(ro_dir, 0o700)
+            self.assertEqual(rc_ro, 0, buf_ro.getvalue())
+            payload_ro = json.loads(buf_ro.getvalue())
+            self.assertEqual(payload_ro["status"], kernel_tier1.STATE_PASS)
+            self.assertEqual(
+                payload_ro.get("history_write_error"),
+                f"{runtime.EVENT_LOG_IO_ERROR_PREFIX}{errno.EACCES}:{ro_history}",
+            )
+
+        # Case 4: Symlinked rotation backup (.1) caught cleanly by try_append
+        rot_history = self.tmpdir / "rot_audit_history.jsonl"
+        rot_history.write_text('{"pad":"' + ("x" * 400) + '"}\n', encoding="utf-8")
+        backup_target = self.tmpdir / "rot_audit_target.jsonl"
+        backup_target.write_text("do-not-overwrite\n", encoding="utf-8")
+        os.symlink(backup_target, Path(f"{rot_history}.1"))
+        rot_report = audit_probe.run_audit(
+            env=self.env_on,
+            config_gz_path=cfg_gz,
+            modules_path=modules,
+            version_path=version,
+            pstore_dir=pstore,
+            history_path=rot_history,
+            max_history_bytes=1024,
+        )
+        self.assertEqual(rot_report["status"], kernel_tier1.STATE_PASS)
+        self.assertEqual(
+            rot_report.get("history_write_error"),
+            f"{runtime.EVENT_LOG_UNSAFE_SYMLINK}:{rot_history}",
+        )
+        self.assertEqual(backup_target.read_text(encoding="utf-8"), "do-not-overwrite\n")
+
 
 
 class TestPrimaMonitorProbe(unittest.TestCase):
@@ -4228,6 +4460,230 @@ class TestPrimaMonitorProbe(unittest.TestCase):
         child_pid = int(pid_file.read_text(encoding="utf-8").strip())
         with self.assertRaises(ProcessLookupError):
             os.kill(child_pid, 0)
+
+    def test_run_probe_rejects_invalid_max_history_bytes_before_lock_and_side_effects(
+        self,
+    ) -> None:
+        lock_file = self.tmpdir / "invalid_prima_budget.lock"
+        report_file = self.tmpdir / "invalid_prima_budget_report.json"
+        history_file = self.tmpdir / "invalid_prima_budget_history.jsonl"
+
+        for bad_budget in (100, 0, -1, 511, True, False, 512.5):
+            with self.subTest(max_history_bytes=bad_budget):
+                with self.assertRaises(ValueError):
+                    prima_monitor_probe.run_probe(
+                        env=self.env_on,
+                        execute=True,
+                        con_mode_path=self.con_mode,
+                        usb_state_path=self.usb_state,
+                        usb_functions_path=self.usb_functions,
+                        lock_path=lock_file,
+                        report_path=report_file,
+                        history_path=history_file,
+                        max_history_bytes=bad_budget,  # type: ignore[arg-type]
+                    )
+                self.assertFalse(lock_file.exists())
+                self.assertFalse(report_file.exists())
+                self.assertFalse(history_file.exists())
+                self.assertEqual(self.con_mode.read_text(encoding="utf-8"), "0\n")
+
+    def test_symlink_history_path_returns_standby_unsafe_symlink_without_writes(self) -> None:
+        target = self.tmpdir / "real_prima_history.jsonl"
+        target.write_text("", encoding="utf-8")
+        sym_history = self.tmpdir / "symlink_prima_history.jsonl"
+        os.symlink(target, sym_history)
+        dangling_sym = self.tmpdir / "dangling_prima_history.jsonl"
+        os.symlink(self.tmpdir / "missing_prima_history.jsonl", dangling_sym)
+
+        for candidate in (sym_history, dangling_sym):
+            report_file = self.tmpdir / f"prima_report_{candidate.stem}.json"
+            with self.subTest(history_path=candidate):
+                report = prima_monitor_probe.run_probe(
+                    env=self.env_on,
+                    execute=True,
+                    con_mode_path=self.con_mode,
+                    usb_state_path=self.usb_state,
+                    usb_functions_path=self.usb_functions,
+                    report_path=report_file,
+                    history_path=candidate,
+                )
+                self.assertEqual(report["status"], kernel_tier1.STATE_STANDBY)
+                self.assertEqual(report["reason"], kernel_tier1.REASON_UNSAFE_SYMLINK)
+                self.assertEqual(report["failures"], [f"UNSAFE_SYMLINK:{candidate}"])
+                self.assertFalse(report_file.exists())
+                self.assertEqual(self.con_mode.read_text(encoding="utf-8"), "0\n")
+
+                buf = io.StringIO()
+                with mock.patch.dict(os.environ, self.env_on, clear=False):
+                    with contextlib.redirect_stdout(buf):
+                        rc = prima_monitor_probe.main(
+                            [
+                                "--con-mode-path",
+                                str(self.con_mode),
+                                "--usb-state-path",
+                                str(self.usb_state),
+                                "--usb-functions-path",
+                                str(self.usb_functions),
+                                "--report-path",
+                                str(report_file),
+                                "--history-path",
+                                str(candidate),
+                                "--compact",
+                            ]
+                        )
+                self.assertEqual(rc, 0, buf.getvalue())
+                cli_payload = json.loads(buf.getvalue())
+                self.assertEqual(cli_payload["status"], kernel_tier1.STATE_STANDBY)
+                self.assertEqual(cli_payload["reason"], kernel_tier1.REASON_UNSAFE_SYMLINK)
+                self.assertFalse(report_file.exists())
+
+    def test_history_write_error_on_dir_unwritable_and_rotation_symlink_emits_stdout_json(
+        self,
+    ) -> None:
+        # Baseline dry-run omits history_write_error
+        ok_history = self.tmpdir / "ok_prima_history.jsonl"
+        ok_report = prima_monitor_probe.run_probe(
+            env=self.env_on,
+            execute=False,
+            con_mode_path=self.con_mode,
+            usb_state_path=self.usb_state,
+            usb_functions_path=self.usb_functions,
+            history_path=ok_history,
+        )
+        self.assertEqual(ok_report["status"], kernel_tier1.STATE_STANDBY)
+        self.assertNotIn("history_write_error", ok_report)
+        self.assertTrue(ok_history.is_file())
+
+        # Case 1: Directory history_path via Python and CLI
+        dir_history = self.tmpdir / "dir_prima_history"
+        dir_history.mkdir()
+        dir_report = prima_monitor_probe.run_probe(
+            env=self.env_on,
+            execute=False,
+            con_mode_path=self.con_mode,
+            usb_state_path=self.usb_state,
+            usb_functions_path=self.usb_functions,
+            history_path=dir_history,
+        )
+        self.assertEqual(dir_report["status"], kernel_tier1.STATE_STANDBY)
+        self.assertEqual(dir_report["reason"], kernel_tier1.REASON_DRY_RUN)
+        self.assertEqual(
+            dir_report.get("history_write_error"),
+            f"{runtime.EVENT_LOG_NON_REGULAR}:{dir_history}",
+        )
+
+        buf_dir = io.StringIO()
+        with mock.patch.dict(os.environ, self.env_on, clear=False):
+            with contextlib.redirect_stdout(buf_dir):
+                rc_dir = prima_monitor_probe.main(
+                    [
+                        "--con-mode-path",
+                        str(self.con_mode),
+                        "--usb-state-path",
+                        str(self.usb_state),
+                        "--usb-functions-path",
+                        str(self.usb_functions),
+                        "--history-path",
+                        str(dir_history),
+                        "--compact",
+                    ]
+                )
+        self.assertEqual(rc_dir, 0, buf_dir.getvalue())
+        payload_dir = json.loads(buf_dir.getvalue())
+        self.assertEqual(payload_dir["status"], kernel_tier1.STATE_STANDBY)
+        self.assertEqual(
+            payload_dir.get("history_write_error"),
+            f"{runtime.EVENT_LOG_NON_REGULAR}:{dir_history}",
+        )
+
+        # Case 2: Regular file blocking history parent directory creation
+        blocking_file = self.tmpdir / "blocking_prima_history_parent"
+        blocking_file.write_text("not a dir\n", encoding="utf-8")
+        blocked_history = blocking_file / "prima_history.jsonl"
+        buf_blocked = io.StringIO()
+        with mock.patch.dict(os.environ, self.env_on, clear=False):
+            with contextlib.redirect_stdout(buf_blocked):
+                rc_blocked = prima_monitor_probe.main(
+                    [
+                        "--con-mode-path",
+                        str(self.con_mode),
+                        "--usb-state-path",
+                        str(self.usb_state),
+                        "--usb-functions-path",
+                        str(self.usb_functions),
+                        "--history-path",
+                        str(blocked_history),
+                        "--compact",
+                    ]
+                )
+        self.assertEqual(rc_blocked, 0, buf_blocked.getvalue())
+        payload_blocked = json.loads(buf_blocked.getvalue())
+        self.assertEqual(payload_blocked["status"], kernel_tier1.STATE_STANDBY)
+        self.assertTrue(
+            str(payload_blocked.get("history_write_error", "")).startswith(
+                runtime.EVENT_LOG_IO_ERROR_PREFIX
+            ),
+            payload_blocked,
+        )
+        self.assertTrue(
+            str(payload_blocked.get("history_write_error", "")).endswith(f":{blocked_history}"),
+            payload_blocked,
+        )
+
+        # Case 3: Read-only 0o555 parent directory when running as non-root
+        if hasattr(os, "geteuid") and os.geteuid() != 0:
+            ro_dir = self.tmpdir / "ro_prima_history_dir"
+            ro_dir.mkdir()
+            os.chmod(ro_dir, 0o555)
+            try:
+                ro_history = ro_dir / "prima_history.jsonl"
+                buf_ro = io.StringIO()
+                with mock.patch.dict(os.environ, self.env_on, clear=False):
+                    with contextlib.redirect_stdout(buf_ro):
+                        rc_ro = prima_monitor_probe.main(
+                            [
+                                "--con-mode-path",
+                                str(self.con_mode),
+                                "--usb-state-path",
+                                str(self.usb_state),
+                                "--usb-functions-path",
+                                str(self.usb_functions),
+                                "--history-path",
+                                str(ro_history),
+                                "--compact",
+                            ]
+                        )
+            finally:
+                os.chmod(ro_dir, 0o700)
+            self.assertEqual(rc_ro, 0, buf_ro.getvalue())
+            payload_ro = json.loads(buf_ro.getvalue())
+            self.assertEqual(payload_ro["status"], kernel_tier1.STATE_STANDBY)
+            self.assertEqual(
+                payload_ro.get("history_write_error"),
+                f"{runtime.EVENT_LOG_IO_ERROR_PREFIX}{errno.EACCES}:{ro_history}",
+            )
+
+        # Case 4: Symlinked rotation backup (.1) caught cleanly by try_append
+        rot_history = self.tmpdir / "rot_prima_history.jsonl"
+        rot_history.write_text('{"pad":"' + ("x" * 400) + '"}\n', encoding="utf-8")
+        backup_target = self.tmpdir / "rot_prima_target.jsonl"
+        backup_target.write_text("do-not-overwrite\n", encoding="utf-8")
+        os.symlink(backup_target, Path(f"{rot_history}.1"))
+        rot_report = prima_monitor_probe.run_probe(
+            env=self.env_on,
+            execute=False,
+            con_mode_path=self.con_mode,
+            usb_state_path=self.usb_state,
+            usb_functions_path=self.usb_functions,
+            history_path=rot_history,
+            max_history_bytes=1024,
+        )
+        self.assertEqual(rot_report["status"], kernel_tier1.STATE_STANDBY)
+        self.assertEqual(
+            rot_report.get("history_write_error"),
+            f"{runtime.EVENT_LOG_UNSAFE_SYMLINK}:{rot_history}",
+        )
+        self.assertEqual(backup_target.read_text(encoding="utf-8"), "do-not-overwrite\n")
 
 
 if __name__ == "__main__":
