@@ -152,6 +152,7 @@ ZONE_WHOLE_ROOM_HIGH_ACTIVITY = "WHOLE_ROOM_HIGH_ACTIVITY"
 DEFAULT_WINDOW_S = 30.0
 DEFAULT_CALIBRATION_WINDOW_S = 30.0
 DEFAULT_CALIBRATION_MIN_SAMPLES = 3
+DEFAULT_CALIBRATION_POLL_INTERVAL_S = 1.0
 DEFAULT_INTERVAL_S = 2.0
 DEFAULT_BSSID_MAX_AGE_S = 6.0
 DEFAULT_MAX_AGE_S = 60.0
@@ -2298,6 +2299,82 @@ def infer_room_occupancy(
 # ---------------------------------------------------------------------------
 
 
+_NON_LIVE_RESET_REASONS = frozenset(
+    {
+        "WIFI_MOTION_STANDBY",
+        "WIFI_MOTION_WARMUP",
+        "WIFI_MOTION_AP_ROAM_WARMUP",
+    }
+)
+
+
+def _merge_observation_buffer(
+    buffer: Dict[float, Dict[str, Any]],
+    observations: Sequence[Mapping[str, Any]],
+    *,
+    now: float,
+    window_s: float,
+) -> List[Dict[str, Any]]:
+    """Merge observations into a timestamp-keyed buffer and prune entries older than ``window_s``."""
+    cutoff = float(now) - max(1.0, float(window_s))
+    for obs in observations:
+        if not isinstance(obs, Mapping):
+            continue
+        ts = parse_ts_epoch(obs, keys=("ts", "ts_epoch"))
+        if ts is None or ts < cutoff:
+            continue
+        vecs = obs.get("bssid_vectors")
+        if not isinstance(vecs, list) or not vecs:
+            continue
+        ts_key = round(ts, 3)
+        existing = buffer.get(ts_key)
+        if existing is not None and len(existing.get("bssid_vectors") or []) >= len(vecs):
+            continue
+        copied = dict(obs)
+        copied["ts"] = ts
+        buffer[ts_key] = copied
+
+    stale_keys = [
+        k
+        for k, v in buffer.items()
+        if (parse_ts_epoch(v, keys=("ts", "ts_epoch")) or k) < cutoff
+    ]
+    for k in stale_keys:
+        del buffer[k]
+
+    merged = list(buffer.values())
+    merged.sort(key=lambda item: float(item["ts"]))
+    return merged
+
+
+def _has_sufficient_calibration_samples(
+    observations: Sequence[Mapping[str, Any]],
+    min_samples: int,
+) -> bool:
+    """Return True once at least one BSSID has ``>= min_samples`` distinct live observations."""
+    counts: Dict[str, int] = collections.defaultdict(int)
+    for obs in _slice_post_reset_live_observations(observations):
+        vecs = obs.get("bssid_vectors")
+        if not isinstance(vecs, list):
+            continue
+        seen_bssids: Set[str] = set()
+        for item in vecs:
+            if not isinstance(item, Mapping):
+                continue
+            bssid = item.get("bssid")
+            rssi = _coerce_float(item.get("rssi_dbm"))
+            if not isinstance(bssid, str) or not bssid.strip() or rssi is None:
+                continue
+            key = bssid.strip().lower()
+            if key in seen_bssids:
+                continue
+            seen_bssids.add(key)
+            counts[key] += 1
+            if counts[key] >= min_samples:
+                return True
+    return False
+
+
 class RfRoomMapDaemon:
     """Isolated lab daemon for stationary multi-BSSID room-zone occupancy."""
 
@@ -2352,6 +2429,7 @@ class RfRoomMapDaemon:
         self._wall_time = wall_time_fn
         self._sleep = sleep_fn
         self._stop = False
+        self._obs_buffer: Dict[float, Dict[str, Any]] = {}
         self._event_log_status: str = EVENT_LOG_OK
         self._event_log_error: Optional[str] = None
         self._event_log_errno: Optional[int] = None
@@ -2386,17 +2464,64 @@ class RfRoomMapDaemon:
         calibration_window_s: float = DEFAULT_CALIBRATION_WINDOW_S,
         min_samples: int = DEFAULT_CALIBRATION_MIN_SAMPLES,
         bssid_sector_map: Optional[Mapping[str, str]] = None,
+        poll_interval_s: float = DEFAULT_CALIBRATION_POLL_INTERVAL_S,
     ) -> Dict[str, Any]:
-        """Execute stationary empty-room calibration and persist room_baseline.json."""
+        """Execute stationary empty-room calibration and persist room_baseline.json.
+
+        Polls ``read_wifi_motion_observations`` repeatedly up to ``calibration_window_s``
+        when the initial read contains fewer than ``min_samples`` distinct live
+        observations per BSSID, stopping early once at least one BSSID reaches
+        ``min_samples`` or when ``request_stop()`` is signaled.
+        """
         valid_cal_window_s = require_positive_float(calibration_window_s, "calibration_window_s")
         valid_min_samples = require_int(min_samples, "min_samples", min_value=2, clamp=False)
-        now = self._wall_time()
-        observations, _reason = read_wifi_motion_observations(
-            events_path=self.motion_events_path,
-            state_path=self.motion_state_path,
-            window_s=valid_cal_window_s,
-            now=now,
-        )
+        valid_poll_interval_s = require_positive_float(poll_interval_s, "poll_interval_s")
+
+        start_now = float(self._wall_time())
+        now = start_now
+        slept_s = 0.0
+        collected: Dict[float, Dict[str, Any]] = {}
+        observations: List[Dict[str, Any]] = []
+
+        while True:
+            obs_batch, motion_reason = read_wifi_motion_observations(
+                events_path=self.motion_events_path,
+                state_path=self.motion_state_path,
+                window_s=valid_cal_window_s,
+                now=now,
+            )
+            if motion_reason == "OK" and obs_batch:
+                observations = _merge_observation_buffer(
+                    collected,
+                    obs_batch,
+                    now=now,
+                    window_s=valid_cal_window_s,
+                )
+            else:
+                if motion_reason in _NON_LIVE_RESET_REASONS:
+                    collected.clear()
+                observations = _merge_observation_buffer(
+                    collected,
+                    (),
+                    now=now,
+                    window_s=valid_cal_window_s,
+                )
+
+            if _has_sufficient_calibration_samples(observations, valid_min_samples):
+                break
+            if self._stop:
+                break
+
+            elapsed = max(max(0.0, now - start_now), slept_s)
+            remaining = valid_cal_window_s - elapsed
+            if remaining <= 0.0:
+                break
+
+            sleep_step = min(valid_poll_interval_s, remaining)
+            self._sleep(sleep_step)
+            slept_s += sleep_step
+            now = float(self._wall_time())
+
         phy_meta, _phy_status = read_wifi_phy_metadata(
             db_path=self.phy_db_path,
             jsonl_path=self.phy_jsonl_path,
@@ -2426,12 +2551,22 @@ class RfRoomMapDaemon:
         """Run one occupancy inference cycle, persist atomic state, and append JSONL event."""
         now = self._wall_time()
         baseline = load_room_baseline(self.baseline_path)
-        observations, motion_reason = read_wifi_motion_observations(
+        raw_observations, motion_reason = read_wifi_motion_observations(
             events_path=self.motion_events_path,
             state_path=self.motion_state_path,
             window_s=self.window_s,
             now=now,
         )
+        if motion_reason == "OK" and raw_observations:
+            observations = _merge_observation_buffer(
+                self._obs_buffer,
+                raw_observations,
+                now=now,
+                window_s=self.window_s,
+            )
+        else:
+            self._obs_buffer.clear()
+            observations = []
         phy_meta, phy_status = read_wifi_phy_metadata(
             db_path=self.phy_db_path,
             jsonl_path=self.phy_jsonl_path,

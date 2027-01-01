@@ -5945,5 +5945,498 @@ class TestDeltaHeadingRotationAndFiniteGuards(unittest.TestCase):
         self.assertIsNone(snap["position_3d"])
 
 
+class TestDaemonHeartbeatPollingAndSlidingBuffer(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.mkdtemp(prefix="rf_room_map_poll_")
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def _make_daemon(
+        self,
+        *,
+        motion_events: str,
+        motion_state: str,
+        baseline_file: str,
+        room_state: str,
+        room_events: str,
+        wall_time_fn,
+        sleep_fn,
+        window_s: float = 30.0,
+    ) -> rrm.RfRoomMapDaemon:
+        missing = os.path.join(self.tmpdir, "missing")
+        return rrm.RfRoomMapDaemon(
+            motion_events_path=motion_events,
+            motion_state_path=motion_state,
+            phy_db_path=missing,
+            phy_jsonl_path=missing,
+            lte_dir=missing,
+            lte_state_path=missing,
+            rtl_dir=missing,
+            sensor_state_path=missing,
+            sensor_jsonl_path=missing,
+            baseline_path=baseline_file,
+            state_path=room_state,
+            events_writer=runtime.RotatingJsonlWriter(room_events, max_total_bytes=65536),
+            window_s=window_s,
+            wall_time_fn=wall_time_fn,
+            sleep_fn=sleep_fn,
+        )
+
+    def test_run_calibration_polls_live_wifi_motion_lab_transitions_only_heartbeats(self) -> None:
+        motion_state = os.path.join(self.tmpdir, "wifi_motion_state.json")
+        motion_events = os.path.join(self.tmpdir, "wifi_motion_events.jsonl")
+        baseline_file = os.path.join(self.tmpdir, "room_baseline.json")
+        room_state = os.path.join(self.tmpdir, "room_map_state.json")
+        room_events = os.path.join(self.tmpdir, "room_map_events.jsonl")
+
+        base_wall = 1_750_060_000.0
+        clock = {"mono": 100.0, "wall": base_wall}
+        scan_idx = {"n": 0}
+        deltas = [-0.2, 0.1, 0.25, -0.15, 0.2, -0.1]
+
+        class _SteadyHeartbeatSampler:
+            def __init__(self) -> None:
+                self._last_scan_mono = None
+                self._cached = None
+
+            def sample(self):
+                now_m = clock["mono"]
+                fresh = self._last_scan_mono is None or (now_m - self._last_scan_mono) >= 3.0
+                if fresh:
+                    self._last_scan_mono = now_m
+                    d = deltas[scan_idx["n"] % len(deltas)]
+                    scan_idx["n"] += 1
+                    self._cached = [
+                        {"bssid": "aa:00:00:00:00:01", "freq": 5180, "rssi_dbm": -52.0 + d},
+                        {"bssid": "aa:00:00:00:00:02", "freq": 2437, "rssi_dbm": -58.0 + d * 0.8},
+                    ]
+                return {
+                    "source": "scan_results",
+                    "sensing_mode": "unassociated_scan",
+                    "scan_fresh": fresh,
+                    "ambient_bssids": list(self._cached),
+                }, None
+
+            def close(self):
+                pass
+
+        motion_daemon = wml.WifiMotionLabDaemon(
+            sampler=_SteadyHeartbeatSampler(),  # type: ignore[arg-type]
+            detector=wml.MotionDetector(wml.DetectorConfig(window_s=30.0, ambient_warmup_samples=3)),
+            state_path=motion_state,
+            events_writer=runtime.RotatingJsonlWriter(motion_events, max_total_bytes=65536),
+            poll_hz=2.0,
+            log_samples=False,
+            state_heartbeat_s=3.0,
+            monotonic_fn=lambda: clock["mono"],
+            wall_time_fn=lambda: clock["wall"],
+            sleep_fn=lambda _s: None,
+        )
+
+        # Complete warmup so exactly 1 live STILL state heartbeat is present before calibration starts
+        for _ in range(13):
+            motion_daemon.step()
+            clock["mono"] += 0.5
+            clock["wall"] += 0.5
+        motion_daemon.step()
+        initial_obs, initial_reason = rrm.read_wifi_motion_observations(
+            events_path=motion_events,
+            state_path=motion_state,
+            window_s=30.0,
+            now=clock["wall"],
+        )
+        self.assertEqual(initial_reason, "OK")
+        self.assertLess(len(initial_obs), 3)
+
+        cal_start = clock["wall"]
+        sleeps: list[float] = []
+
+        def _advance_and_drive(dt: float) -> None:
+            sleeps.append(dt)
+            steps = max(1, int(round(dt / 0.5)))
+            sub_dt = dt / steps
+            for _ in range(steps):
+                clock["mono"] += sub_dt
+                clock["wall"] += sub_dt
+                motion_daemon.step()
+
+        room_daemon = self._make_daemon(
+            motion_events=motion_events,
+            motion_state=motion_state,
+            baseline_file=baseline_file,
+            room_state=room_state,
+            room_events=room_events,
+            wall_time_fn=lambda: clock["wall"],
+            sleep_fn=_advance_and_drive,
+        )
+
+        baseline = room_daemon.run_calibration(calibration_window_s=30.0, min_samples=3)
+        self.assertEqual(baseline["status"], "CALIBRATED")
+        self.assertEqual(baseline["reason"], "OK")
+        self.assertEqual(baseline["bssid_count"], 2)
+        for link in baseline["links"].values():
+            self.assertGreaterEqual(link["sample_count"], 3)
+        # Stopped early before exhausting the full 30.0s window
+        self.assertGreater(len(sleeps), 0)
+        self.assertLess(clock["wall"] - cal_start, 15.0)
+        # Persisted on disk and zero per-sample JSONL writes
+        loaded = rrm.load_room_baseline(baseline_file)
+        self.assertIsNotNone(loaded)
+        assert loaded is not None
+        self.assertEqual(loaded["status"], "CALIBRATED")
+        events = wml.read_motion_events(motion_events, limit=200)
+        self.assertTrue(all(ev.get("event") == "state_transition" for ev in events))
+
+    def test_run_calibration_polls_single_snapshot_state_file_and_stops_early(self) -> None:
+        motion_state = os.path.join(self.tmpdir, "wifi_motion_state.json")
+        motion_events = os.path.join(self.tmpdir, "missing_events.jsonl")
+        baseline_file = os.path.join(self.tmpdir, "room_baseline.json")
+        room_state = os.path.join(self.tmpdir, "room_map_state.json")
+        room_events = os.path.join(self.tmpdir, "room_map_events.jsonl")
+
+        base_wall = 1_750_061_000.0
+        clock = {"wall": base_wall}
+        last_hb = {"wall": base_wall}
+        hb_idx = {"n": 0}
+        rssi_seq = [(-51.0, -59.0), (-51.4, -59.3), (-50.8, -58.8), (-51.2, -59.1)]
+
+        def _write_single_snapshot(ts: float) -> None:
+            r1, r2 = rssi_seq[hb_idx["n"] % len(rssi_seq)]
+            hb_idx["n"] += 1
+            runtime.write_json_atomic(
+                motion_state,
+                {
+                    "ts": runtime.utc_iso(ts),
+                    "ts_epoch": round(ts, 3),
+                    "state": "STILL",
+                    "reason": "OK",
+                    "warmup_complete": True,
+                    "sensing_mode": "unassociated_scan",
+                    "bssid_vectors": [
+                        {"bssid": "aa:00:00:00:00:01", "freq_mhz": 5180, "rssi_dbm": r1},
+                        {"bssid": "aa:00:00:00:00:02", "freq_mhz": 2437, "rssi_dbm": r2},
+                    ],
+                },
+            )
+
+        _write_single_snapshot(base_wall)
+        sleeps: list[float] = []
+
+        def _fake_sleep(dt: float) -> None:
+            sleeps.append(dt)
+            clock["wall"] += dt
+            if (clock["wall"] - last_hb["wall"]) >= 3.0 - 1e-9:
+                last_hb["wall"] = clock["wall"]
+                _write_single_snapshot(clock["wall"])
+
+        room_daemon = self._make_daemon(
+            motion_events=motion_events,
+            motion_state=motion_state,
+            baseline_file=baseline_file,
+            room_state=room_state,
+            room_events=room_events,
+            wall_time_fn=lambda: clock["wall"],
+            sleep_fn=_fake_sleep,
+        )
+
+        baseline = room_daemon.run_calibration(calibration_window_s=30.0, min_samples=3)
+        self.assertEqual(baseline["status"], "CALIBRATED")
+        self.assertEqual(baseline["reason"], "OK")
+        self.assertEqual(baseline["bssid_count"], 2)
+        self.assertEqual(baseline["links"]["aa:00:00:00:00:01"]["sample_count"], 3)
+        self.assertEqual(baseline["links"]["aa:00:00:00:00:02"]["sample_count"], 3)
+        # 3 heartbeats at t=0, t=3, t=6 -> stops early at 6.0s instead of waiting 30.0s
+        self.assertAlmostEqual(clock["wall"] - base_wall, 6.0, places=3)
+        self.assertEqual(len(sleeps), 6)
+
+    def test_run_calibration_does_not_double_count_unchanged_ts_epoch(self) -> None:
+        motion_state = os.path.join(self.tmpdir, "wifi_motion_state.json")
+        motion_events = os.path.join(self.tmpdir, "missing_events.jsonl")
+        baseline_file = os.path.join(self.tmpdir, "room_baseline.json")
+        room_state = os.path.join(self.tmpdir, "room_map_state.json")
+        room_events = os.path.join(self.tmpdir, "room_map_events.jsonl")
+
+        base_wall = 1_750_062_000.0
+        clock = {"wall": base_wall}
+        runtime.write_json_atomic(
+            motion_state,
+            {
+                "ts": runtime.utc_iso(base_wall),
+                "ts_epoch": round(base_wall, 3),
+                "state": "STILL",
+                "reason": "OK",
+                "warmup_complete": True,
+                "sensing_mode": "unassociated_scan",
+                "bssid_vectors": [
+                    {"bssid": "aa:00:00:00:00:01", "freq_mhz": 5180, "rssi_dbm": -52.0},
+                    {"bssid": "aa:00:00:00:00:02", "freq_mhz": 2437, "rssi_dbm": -58.0},
+                ],
+            },
+        )
+
+        sleeps: list[float] = []
+
+        def _fake_sleep(dt: float) -> None:
+            sleeps.append(dt)
+            clock["wall"] += dt
+
+        room_daemon = self._make_daemon(
+            motion_events=motion_events,
+            motion_state=motion_state,
+            baseline_file=baseline_file,
+            room_state=room_state,
+            room_events=room_events,
+            wall_time_fn=lambda: clock["wall"],
+            sleep_fn=_fake_sleep,
+        )
+
+        baseline = room_daemon.run_calibration(calibration_window_s=30.0, min_samples=3)
+        self.assertEqual(baseline["status"], "STANDBY")
+        self.assertEqual(baseline["reason"], "INSUFFICIENT_CALIBRATION_SAMPLES")
+        self.assertEqual(baseline["bssid_count"], 0)
+        self.assertEqual(baseline["links"], {})
+        self.assertAlmostEqual(clock["wall"] - base_wall, 30.0, places=3)
+        self.assertEqual(len(sleeps), 30)
+
+    def test_run_calibration_stops_early_on_request_stop(self) -> None:
+        motion_state = os.path.join(self.tmpdir, "wifi_motion_state.json")
+        motion_events = os.path.join(self.tmpdir, "missing_events.jsonl")
+        baseline_file = os.path.join(self.tmpdir, "room_baseline.json")
+        room_state = os.path.join(self.tmpdir, "room_map_state.json")
+        room_events = os.path.join(self.tmpdir, "room_map_events.jsonl")
+
+        base_wall = 1_750_063_000.0
+        clock = {"wall": base_wall}
+        sleeps: list[float] = []
+        daemon_box: list[rrm.RfRoomMapDaemon] = []
+
+        def _fake_sleep(dt: float) -> None:
+            sleeps.append(dt)
+            clock["wall"] += dt
+            if len(sleeps) >= 2:
+                daemon_box[0].request_stop()
+
+        room_daemon = self._make_daemon(
+            motion_events=motion_events,
+            motion_state=motion_state,
+            baseline_file=baseline_file,
+            room_state=room_state,
+            room_events=room_events,
+            wall_time_fn=lambda: clock["wall"],
+            sleep_fn=_fake_sleep,
+        )
+        daemon_box.append(room_daemon)
+
+        baseline = room_daemon.run_calibration(calibration_window_s=30.0, min_samples=3)
+        self.assertEqual(baseline["status"], "STANDBY")
+        self.assertEqual(baseline["reason"], "INSUFFICIENT_CALIBRATION_SAMPLES")
+        self.assertEqual(len(sleeps), 2)
+        self.assertAlmostEqual(clock["wall"] - base_wall, 2.0, places=3)
+
+    def test_run_calibration_clears_buffer_on_upstream_warmup_reset(self) -> None:
+        motion_state = os.path.join(self.tmpdir, "wifi_motion_state.json")
+        motion_events = os.path.join(self.tmpdir, "missing_events.jsonl")
+        baseline_file = os.path.join(self.tmpdir, "room_baseline.json")
+        room_state = os.path.join(self.tmpdir, "room_map_state.json")
+        room_events = os.path.join(self.tmpdir, "room_map_events.jsonl")
+
+        base_wall = 1_750_064_000.0
+        clock = {"wall": base_wall}
+        frames = [
+            ("STILL", "OK", True, -40.0),
+            ("STANDBY", "AP_ROAM_WARMUP", False, -40.0),
+            ("STILL", "OK", True, -60.0),
+            ("STILL", "OK", True, -61.0),
+            ("STILL", "OK", True, -59.0),
+        ]
+        idx = {"n": 0}
+
+        def _write_frame(ts: float, frame_i: int) -> None:
+            state, reason, warmup_done, rssi = frames[min(frame_i, len(frames) - 1)]
+            runtime.write_json_atomic(
+                motion_state,
+                {
+                    "ts": runtime.utc_iso(ts),
+                    "ts_epoch": round(ts, 3),
+                    "state": state,
+                    "reason": reason,
+                    "warmup_complete": warmup_done,
+                    "bssid_vectors": [
+                        {"bssid": "aa:00:00:00:00:01", "freq_mhz": 5180, "rssi_dbm": rssi},
+                    ],
+                },
+            )
+
+        _write_frame(base_wall, 0)
+
+        def _fake_sleep(dt: float) -> None:
+            clock["wall"] += dt
+            idx["n"] += 1
+            _write_frame(clock["wall"], idx["n"])
+
+        room_daemon = self._make_daemon(
+            motion_events=motion_events,
+            motion_state=motion_state,
+            baseline_file=baseline_file,
+            room_state=room_state,
+            room_events=room_events,
+            wall_time_fn=lambda: clock["wall"],
+            sleep_fn=_fake_sleep,
+        )
+
+        baseline = room_daemon.run_calibration(calibration_window_s=30.0, min_samples=3)
+        self.assertEqual(baseline["status"], "CALIBRATED")
+        link = baseline["links"]["aa:00:00:00:00:01"]
+        self.assertEqual(link["sample_count"], 3)
+        # Pre-reset -40.0 dBm sample must not contaminate post-reset mean (-60.0 dBm)
+        self.assertAlmostEqual(link["mean_rssi_dbm"], -60.0, places=2)
+
+    def test_step_accumulates_sliding_buffer_across_heartbeats_and_prunes_old_samples(self) -> None:
+        motion_state = os.path.join(self.tmpdir, "wifi_motion_state.json")
+        motion_events = os.path.join(self.tmpdir, "missing_events.jsonl")
+        baseline_file = os.path.join(self.tmpdir, "room_baseline.json")
+        room_state = os.path.join(self.tmpdir, "room_map_state.json")
+        room_events = os.path.join(self.tmpdir, "room_map_events.jsonl")
+
+        base_wall = 1_750_065_000.0
+        clock = {"wall": base_wall}
+
+        def _write_hb(ts: float, r1: float, r2: float) -> None:
+            runtime.write_json_atomic(
+                motion_state,
+                {
+                    "ts": runtime.utc_iso(ts),
+                    "ts_epoch": round(ts, 3),
+                    "state": "STILL",
+                    "reason": "OK",
+                    "warmup_complete": True,
+                    "sensing_mode": "unassociated_scan",
+                    "bssid_vectors": [
+                        {"bssid": "aa:00:00:00:00:01", "freq_mhz": 5180, "rssi_dbm": r1},
+                        {"bssid": "aa:00:00:00:00:02", "freq_mhz": 2437, "rssi_dbm": r2},
+                    ],
+                },
+            )
+
+        room_daemon = self._make_daemon(
+            motion_events=motion_events,
+            motion_state=motion_state,
+            baseline_file=baseline_file,
+            room_state=room_state,
+            room_events=room_events,
+            wall_time_fn=lambda: clock["wall"],
+            sleep_fn=lambda _s: None,
+            window_s=30.0,
+        )
+
+        # Heartbeat 1 at t=0.0
+        _write_hb(base_wall, -50.0, -56.0)
+        snap1 = room_daemon.step()
+        self.assertEqual(snap1["status"], "LIVE")
+        self.assertEqual(snap1["correlation_matrix"]["pairs"][0]["overlap"], 1)
+        self.assertEqual(snap1["correlation_matrix"]["pairs"][0]["corr"], 0.0)
+
+        # Repeat read at t=1.0 with unchanged ts_epoch=0.0 -> must NOT double-count
+        clock["wall"] = base_wall + 1.0
+        snap1_dup = room_daemon.step()
+        self.assertEqual(snap1_dup["correlation_matrix"]["pairs"][0]["overlap"], 1)
+        self.assertEqual(len(room_daemon._obs_buffer), 1)
+
+        # Heartbeat 2 at t=3.0
+        clock["wall"] = base_wall + 3.0
+        _write_hb(clock["wall"], -52.0, -58.0)
+        snap2 = room_daemon.step()
+        self.assertEqual(snap2["correlation_matrix"]["pairs"][0]["overlap"], 2)
+
+        # Heartbeat 3 at t=6.0 -> overlap == 3 and valid positive correlation
+        clock["wall"] = base_wall + 6.0
+        _write_hb(clock["wall"], -55.0, -61.0)
+        snap3 = room_daemon.step()
+        pair3 = snap3["correlation_matrix"]["pairs"][0]
+        self.assertEqual(pair3["overlap"], 3)
+        self.assertGreater(pair3["corr"], 0.99)
+        self.assertEqual(len(room_daemon._obs_buffer), 3)
+
+        # Advance past window_s (30.0s): t=37.0 -> cutoff=7.0 prunes t=0, 3, 6
+        clock["wall"] = base_wall + 37.0
+        _write_hb(clock["wall"], -51.0, -57.0)
+        snap_pruned = room_daemon.step()
+        self.assertEqual(len(room_daemon._obs_buffer), 1)
+        self.assertEqual(snap_pruned["correlation_matrix"]["pairs"][0]["overlap"], 1)
+
+    def test_step_clears_buffer_on_upstream_standby(self) -> None:
+        motion_state = os.path.join(self.tmpdir, "wifi_motion_state.json")
+        motion_events = os.path.join(self.tmpdir, "missing_events.jsonl")
+        baseline_file = os.path.join(self.tmpdir, "room_baseline.json")
+        room_state = os.path.join(self.tmpdir, "room_map_state.json")
+        room_events = os.path.join(self.tmpdir, "room_map_events.jsonl")
+
+        base_wall = 1_750_066_000.0
+        clock = {"wall": base_wall}
+        room_daemon = self._make_daemon(
+            motion_events=motion_events,
+            motion_state=motion_state,
+            baseline_file=baseline_file,
+            room_state=room_state,
+            room_events=room_events,
+            wall_time_fn=lambda: clock["wall"],
+            sleep_fn=lambda _s: None,
+            window_s=30.0,
+        )
+
+        for i in range(3):
+            clock["wall"] = base_wall + i * 3.0
+            runtime.write_json_atomic(
+                motion_state,
+                {
+                    "ts": runtime.utc_iso(clock["wall"]),
+                    "ts_epoch": round(clock["wall"], 3),
+                    "state": "STILL",
+                    "reason": "OK",
+                    "warmup_complete": True,
+                    "bssid_vectors": [
+                        {"bssid": "aa:00:00:00:00:01", "freq_mhz": 5180, "rssi_dbm": -50.0 - i},
+                        {"bssid": "aa:00:00:00:00:02", "freq_mhz": 2437, "rssi_dbm": -56.0 - i},
+                    ],
+                },
+            )
+            room_daemon.step()
+        self.assertEqual(len(room_daemon._obs_buffer), 3)
+
+        # Upstream enters STANDBY -> buffer must clear and step() must report STANDBY
+        clock["wall"] = base_wall + 9.0
+        runtime.write_json_atomic(
+            motion_state,
+            {
+                "ts": runtime.utc_iso(clock["wall"]),
+                "ts_epoch": round(clock["wall"], 3),
+                "state": "STANDBY",
+                "reason": "WIFI_DISCONNECTED",
+                "bssid_vectors": [],
+            },
+        )
+        standby_snap = room_daemon.step()
+        self.assertEqual(standby_snap["status"], "STANDBY")
+        self.assertEqual(standby_snap["reason"], "WIFI_MOTION_STANDBY")
+        self.assertEqual(len(room_daemon._obs_buffer), 0)
+
+    def test_run_calibration_rejects_invalid_poll_interval(self) -> None:
+        missing = os.path.join(self.tmpdir, "missing")
+        room_daemon = self._make_daemon(
+            motion_events=missing,
+            motion_state=missing,
+            baseline_file=os.path.join(self.tmpdir, "room_baseline.json"),
+            room_state=os.path.join(self.tmpdir, "room_map_state.json"),
+            room_events=os.path.join(self.tmpdir, "room_map_events.jsonl"),
+            wall_time_fn=lambda: 1_750_067_000.0,
+            sleep_fn=lambda _s: None,
+        )
+        for bad_poll in (0.0, -1.0, float("nan"), float("inf")):
+            with self.subTest(poll_interval_s=bad_poll):
+                with self.assertRaises(ValueError):
+                    room_daemon.run_calibration(poll_interval_s=bad_poll)
+
+
 if __name__ == "__main__":
     unittest.main()
