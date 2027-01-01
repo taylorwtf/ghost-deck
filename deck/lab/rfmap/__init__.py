@@ -52,6 +52,7 @@ REASON_NO_RF_INPUT = "NO_RF_INPUT"
 REASON_NO_OVERLAPPING_BSSIDS = "NO_OVERLAPPING_BSSIDS"
 REASON_OPT_IN_DISABLED = "OPT_IN_DISABLED"
 REASON_LOCK_CONTENDED = "STANDBY_LOCK_CONTENDED"
+REASON_DEVICE_ORIENTATION_SHIFTED = "DEVICE_ORIENTATION_SHIFTED"
 REASON_OK = "OK"
 
 # Memory guardrail from deck/STAGE2_REPORT.md:L15, L73-L74
@@ -75,6 +76,7 @@ LAB_PROC_PATTERNS: Tuple[str, ...] = (
     "rfmap.worker",
     "rfmap.calibrate",
     "wifi_motion_lab.py",
+    "rf_room_map.py",
 )
 
 # Explicitly tracked on-device verification items for TB-X704V

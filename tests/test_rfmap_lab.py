@@ -28,6 +28,8 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from deck.lab.rfmap import (
+    LAB_PROC_PATTERNS,
+    REASON_DEVICE_ORIENTATION_SHIFTED,
     REASON_LOCK_CONTENDED,
     REASON_NO_OVERLAPPING_BSSIDS,
     REASON_NO_RF_INPUT,
@@ -7756,6 +7758,470 @@ class TestRfmapNumericAndCliBoundaryValidation(unittest.TestCase):
                 {"bssids": {"aa:bb:cc:dd:ee:01": -58.5}},
             ],
         )
+
+
+class TestRoomMapStateBridge(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.mkdtemp(prefix="rfmap_bridge_test_")
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def test_parse_room_map_state_extracts_vectors_weights_and_adapters(self) -> None:
+        now = 1_750_000_000.0
+        payload = {
+            "ts": "2025-06-15T12:00:00Z",
+            "ts_epoch": now,
+            "status": "LIVE",
+            "reason": "OK",
+            "perturbation_vectors": [
+                {
+                    "bssid": "AA:BB:CC:DD:EE:01",
+                    "band": "5 GHz",
+                    "channel_width": "80 MHz",
+                    "rssi_dbm": -61.5,
+                    "short_var": 3.4,
+                    "weight": 1.62,
+                },
+                {
+                    "bssid": "aa:bb:cc:dd:ee:02",
+                    "band": "2.4 GHz",
+                    "channel_width": "40 MHz",
+                    "rssi_dbm": -58.0,
+                    "short_var": 0.2,
+                },
+                {"bssid": "invalid", "rssi_dbm": -55.0},
+            ],
+            "adapters": {
+                "lte_phy_tap": {
+                    "adapter": "lte_phy_tap",
+                    "status": "LIVE",
+                    "reason": "OK",
+                    "confidence_boost": 0.09,
+                },
+                "rtl_sdr": {
+                    "adapter": "rtl_sdr",
+                    "status": "LIVE",
+                    "reason": "OK",
+                    "confidence_boost": 0.07,
+                },
+                "sensor_probe": {
+                    "adapter": "sensor_probe",
+                    "status": "LIVE",
+                    "reason": "STATIONARY_CONFIRMED",
+                    "stationary": True,
+                    "tilt_delta_deg": 0.4,
+                    "confidence_boost": 0.08,
+                },
+            },
+        }
+        obs, sample_ts, weights, adapters = rfmap_worker.parse_room_map_state(payload)
+        self.assertEqual(sample_ts, now)
+        assert obs is not None and weights is not None and adapters is not None
+        self.assertEqual(
+            obs["aa:bb:cc:dd:ee:01"], {"rssi_dbm": -61.5, "variance_dbm2": 3.4}
+        )
+        self.assertEqual(
+            obs["aa:bb:cc:dd:ee:02"], {"rssi_dbm": -58.0, "variance_dbm2": 0.2}
+        )
+        self.assertNotIn("invalid", obs)
+        self.assertAlmostEqual(weights["aa:bb:cc:dd:ee:01"], 1.62, places=4)
+        # Derived fallback from 2.4 GHz (1.0) * 40 MHz (1.1)
+        self.assertAlmostEqual(weights["aa:bb:cc:dd:ee:02"], 1.1, places=4)
+        self.assertEqual(adapters["sensor_probe"]["stationary"], True)
+        self.assertEqual(adapters["lte_phy_tap"]["confidence_boost"], 0.09)
+        self.assertEqual(adapters["rtl_sdr"]["confidence_boost"], 0.07)
+
+        # Malformed / missing payloads fail closed
+        self.assertEqual(
+            rfmap_worker.parse_room_map_state(None), (None, None, None, None)
+        )
+        self.assertEqual(
+            rfmap_worker.parse_room_map_state({"status": "STANDBY", "ts_epoch": now}),
+            (None, now, None, None),
+        )
+
+        # Upstream STANDBY caused by tilt shift preserves vectors + adapters for tilt guard
+        tilted_payload = dict(payload)
+        tilted_payload["status"] = "STANDBY"
+        tilted_payload["reason"] = "DEVICE_ORIENTATION_SHIFTED"
+        tilted_payload["adapters"] = dict(payload["adapters"])
+        tilted_payload["adapters"]["sensor_probe"] = {
+            "status": "LIVE",
+            "reason": "DEVICE_ORIENTATION_SHIFTED",
+            "stationary": False,
+            "tilt_delta_deg": 24.5,
+            "confidence_boost": -0.25,
+        }
+        t_obs, t_ts, _t_w, t_ad = rfmap_worker.parse_room_map_state(tilted_payload)
+        self.assertIsNotNone(t_obs)
+        self.assertEqual(t_ts, now)
+        assert t_ad is not None
+        self.assertIs(t_ad["sensor_probe"]["stationary"], False)
+
+    def test_scorer_applies_link_weights_adapter_boosts_and_tilt_guard(self) -> None:
+        now = 1_750_000_000.0
+        fp, cal, bssids = _build_synthetic_8room_fixture(with_ap_anchors=False)
+        scorer = RoomOccupancyScorer(floorplan=fp, calibration=cal)
+
+        # Perturb living_room (index 6)
+        living_idx = [r.room_id for r in fp.rooms].index("living_room")
+        live = {
+            b: (
+                {"rssi_dbm": -66.0, "variance_dbm2": 4.0}
+                if i == living_idx
+                else (
+                    {"rssi_dbm": -59.5, "variance_dbm2": 0.16}
+                    if i == (living_idx + 1) % 8
+                    else {"rssi_dbm": -58.0, "variance_dbm2": 0.04}
+                )
+            )
+            for i, b in enumerate(bssids)
+        }
+
+        base_res = scorer.score(live, sample_ts=now - 1.0, now=now)
+        self.assertEqual(base_res["overall_state"], STATE_OCCUPIED)
+        self.assertEqual(base_res["active_room"], "living_room")
+        self.assertNotIn("adapters", base_res)
+        base_living = next(
+            r for r in base_res["rooms"] if r["room_id"] == "living_room"
+        )
+
+        # Apply 5 GHz / 80 MHz link weights + LIVE multi-radio confidence boosts
+        link_weights = {
+            b: (1.62 if i == living_idx else 1.0) for i, b in enumerate(bssids)
+        }
+        adapters = {
+            "lte_phy_tap": {
+                "status": "LIVE",
+                "reason": "OK",
+                "confidence_boost": 0.08,
+            },
+            "rtl_sdr": {
+                "status": "LIVE",
+                "reason": "OK",
+                "confidence_boost": 0.06,
+            },
+            "sensor_probe": {
+                "status": "LIVE",
+                "reason": "STATIONARY_CONFIRMED",
+                "stationary": True,
+                "tilt_delta_deg": 0.3,
+                "confidence_boost": 0.08,
+            },
+        }
+        boosted_res = scorer.score(
+            live,
+            sample_ts=now - 1.0,
+            now=now,
+            link_weights=link_weights,
+            adapter_metadata=adapters,
+        )
+        self.assertEqual(boosted_res["overall_state"], STATE_OCCUPIED)
+        self.assertEqual(boosted_res["active_room"], "living_room")
+        self.assertEqual(
+            validate_occupancy_state(boosted_res, floorplan=fp, require_active=True),
+            [],
+        )
+        boosted_living = next(
+            r for r in boosted_res["rooms"] if r["room_id"] == "living_room"
+        )
+        self.assertGreater(
+            boosted_living["volume_confidence"],
+            base_living["volume_confidence"],
+        )
+        self.assertLessEqual(boosted_living["volume_confidence"], 1.0)
+        self.assertGreater(
+            boosted_res["perturbation_energy"], base_res["perturbation_energy"]
+        )
+        self.assertIn("adapters", boosted_res)
+
+        # Tilt guard: sensor_probe stationary=False -> STANDBY across all 8 rooms
+        tilted_adapters = {
+            "sensor_probe": {
+                "status": "LIVE",
+                "reason": "DEVICE_ORIENTATION_SHIFTED",
+                "stationary": False,
+                "tilt_delta_deg": 18.0,
+                "confidence_boost": -0.25,
+            }
+        }
+        tilted_res = scorer.score(
+            live,
+            sample_ts=now - 1.0,
+            now=now,
+            link_weights=link_weights,
+            adapter_metadata=tilted_adapters,
+        )
+        self.assertEqual(tilted_res["overall_state"], STATE_STANDBY)
+        self.assertEqual(tilted_res["reason"], REASON_DEVICE_ORIENTATION_SHIFTED)
+        self.assertIsNone(tilted_res["active_room"])
+        self.assertEqual(len(tilted_res["rooms"]), 8)
+        for r in tilted_res["rooms"]:
+            self.assertEqual(r["state"], STATE_STANDBY)
+            self.assertIsNone(r["probability"])
+            self.assertIsNone(r["volume_confidence"])
+
+        # Stale timestamp still triggers STALE_RF_INPUT even when tilted
+        stale_tilted = scorer.score(
+            live,
+            sample_ts=now - 120.0,
+            now=now,
+            link_weights=link_weights,
+            adapter_metadata=tilted_adapters,
+        )
+        self.assertEqual(stale_tilted["overall_state"], STATE_STANDBY)
+        self.assertEqual(stale_tilted["reason"], REASON_STALE_RF_INPUT)
+
+    def test_worker_cli_room_map_state_fresh_stale_missing_malformed_and_tilted(
+        self,
+    ) -> None:
+        out_dir = Path(self.tmpdir) / "rfmap_out"
+        fp, cal, bssids = _build_synthetic_8room_fixture(with_ap_anchors=True)
+        RoomCalibrationStore(out_dir / "room_calibration.json").save(cal)
+
+        kitchen_idx = [r.room_id for r in fp.rooms].index("kitchen")
+        state_file = Path(self.tmpdir) / "room_map_state.json"
+
+        def _make_state(
+            *, ts_epoch: float, stationary: bool = True, status: str = "LIVE"
+        ) -> Dict[str, Any]:
+            vectors = []
+            for i, b in enumerate(bssids):
+                if i == kitchen_idx:
+                    rssi, var, weight = -66.0, 4.0, 1.62
+                elif i == (kitchen_idx + 1) % 8:
+                    rssi, var, weight = -59.5, 0.16, 1.1
+                else:
+                    rssi, var, weight = -58.0, 0.04, 1.0
+                vectors.append(
+                    {
+                        "bssid": b,
+                        "band": "5 GHz" if i == kitchen_idx else "2.4 GHz",
+                        "channel_width": "80 MHz" if i == kitchen_idx else "20 MHz",
+                        "rssi_dbm": rssi,
+                        "short_var": var,
+                        "weight": weight,
+                    }
+                )
+            return {
+                "ts": "2027-01-01T00:00:00Z",
+                "ts_epoch": ts_epoch,
+                "status": status,
+                "reason": "OK" if status == "LIVE" else "DEVICE_ORIENTATION_SHIFTED",
+                "perturbation_vectors": vectors,
+                "adapters": {
+                    "lte_phy_tap": {
+                        "status": "LIVE",
+                        "reason": "OK",
+                        "confidence_boost": 0.07,
+                    },
+                    "rtl_sdr": {
+                        "status": "STANDBY",
+                        "reason": "RTL_SDR_ABSENT",
+                        "confidence_boost": 0.0,
+                    },
+                    "sensor_probe": {
+                        "status": "LIVE",
+                        "reason": (
+                            "STATIONARY_CONFIRMED"
+                            if stationary
+                            else "DEVICE_ORIENTATION_SHIFTED"
+                        ),
+                        "stationary": stationary,
+                        "tilt_delta_deg": 0.2 if stationary else 22.0,
+                        "confidence_boost": 0.08 if stationary else -0.25,
+                    },
+                },
+            }
+
+        # 1. Fresh valid room_map_state.json -> OCCUPIED kitchen
+        write_json_atomic(state_file, _make_state(ts_epoch=time.time()))
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = rfmap_worker.main(
+                [
+                    "--out-dir",
+                    str(out_dir),
+                    "--room-map-state",
+                    str(state_file),
+                    "--once",
+                    "--json",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        res = json.loads(buf.getvalue())
+        self.assertEqual(res["overall_state"], STATE_OCCUPIED)
+        self.assertEqual(res["active_room"], "kitchen")
+        self.assertEqual(
+            validate_occupancy_state(res, floorplan=fp, require_active=True), []
+        )
+        persisted = load_json_opt(out_dir / "occupancy_state.json")
+        self.assertIsNotNone(persisted)
+        assert persisted is not None
+        self.assertEqual(persisted["active_room"], "kitchen")
+
+        # 2. Stale room_map_state.json -> STANDBY (STALE_RF_INPUT) across all 8 rooms
+        write_json_atomic(state_file, _make_state(ts_epoch=time.time() - 120.0))
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = rfmap_worker.main(
+                [
+                    "--out-dir",
+                    str(out_dir),
+                    "--room-map-state",
+                    str(state_file),
+                    "--max-stale-sec",
+                    "30",
+                    "--once",
+                    "--json",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        stale_res = json.loads(buf.getvalue())
+        self.assertEqual(stale_res["overall_state"], STATE_STANDBY)
+        self.assertEqual(stale_res["reason"], REASON_STALE_RF_INPUT)
+        self.assertEqual(len(stale_res["rooms"]), 8)
+        self.assertTrue(all(r["probability"] is None for r in stale_res["rooms"]))
+
+        # 3. Tilted sensor_probe -> STANDBY (DEVICE_ORIENTATION_SHIFTED) across all 8 rooms
+        write_json_atomic(
+            state_file,
+            _make_state(ts_epoch=time.time(), stationary=False, status="STANDBY"),
+        )
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = rfmap_worker.main(
+                [
+                    "--out-dir",
+                    str(out_dir),
+                    "--room-map-state",
+                    str(state_file),
+                    "--once",
+                    "--json",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        tilted_res = json.loads(buf.getvalue())
+        self.assertEqual(tilted_res["overall_state"], STATE_STANDBY)
+        self.assertEqual(tilted_res["reason"], REASON_DEVICE_ORIENTATION_SHIFTED)
+        self.assertEqual(len(tilted_res["rooms"]), 8)
+        self.assertTrue(all(r["probability"] is None for r in tilted_res["rooms"]))
+
+        # 4. Malformed JSON -> STANDBY (NO_RF_INPUT) across all 8 rooms
+        state_file.write_text("{not valid json", encoding="utf-8")
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = rfmap_worker.main(
+                [
+                    "--out-dir",
+                    str(out_dir),
+                    "--room-map-state",
+                    str(state_file),
+                    "--once",
+                    "--json",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        bad_res = json.loads(buf.getvalue())
+        self.assertEqual(bad_res["overall_state"], STATE_STANDBY)
+        self.assertEqual(bad_res["reason"], REASON_NO_RF_INPUT)
+        self.assertEqual(len(bad_res["rooms"]), 8)
+        self.assertTrue(all(r["probability"] is None for r in bad_res["rooms"]))
+
+        # 5. Missing file -> STANDBY (NO_RF_INPUT) across all 8 rooms
+        missing_file = Path(self.tmpdir) / "does_not_exist.json"
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = rfmap_worker.main(
+                [
+                    "--out-dir",
+                    str(out_dir),
+                    "--room-map-state",
+                    str(missing_file),
+                    "--once",
+                    "--json",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        missing_res = json.loads(buf.getvalue())
+        self.assertEqual(missing_res["overall_state"], STATE_STANDBY)
+        self.assertEqual(missing_res["reason"], REASON_NO_RF_INPUT)
+        self.assertEqual(len(missing_res["rooms"]), 8)
+        self.assertTrue(all(r["probability"] is None for r in missing_res["rooms"]))
+
+        # 6. Continuous --room-map-state polling loop with DECK_LAB_RFMAP=1
+        write_json_atomic(state_file, _make_state(ts_epoch=time.time()))
+        with (
+            mock.patch.dict(os.environ, {"DECK_LAB_RFMAP": "1"}),
+            mock.patch.object(
+                rfmap_worker.time,
+                "sleep",
+                side_effect=KeyboardInterrupt,
+            ),
+        ):
+            rc = rfmap_worker.main(
+                [
+                    "--out-dir",
+                    str(out_dir),
+                    "--room-map-state",
+                    str(state_file),
+                    "--interval-s",
+                    "0.2",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        persisted = load_json_opt(out_dir / "occupancy_state.json")
+        assert persisted is not None
+        self.assertEqual(persisted["overall_state"], STATE_OCCUPIED)
+        self.assertEqual(persisted["active_room"], "kitchen")
+
+    def test_lab_proc_patterns_includes_rf_room_map_and_soak_counts_rss(self) -> None:
+        self.assertIn("rf_room_map.py", LAB_PROC_PATTERNS)
+
+        fake_proc = Path(self.tmpdir) / "proc"
+        (fake_proc / "101").mkdir(parents=True)
+        (fake_proc / "101" / "cmdline").write_bytes(
+            b"python3\x00/root/deck/deck_server.py\x00"
+        )
+        (fake_proc / "101" / "status").write_text(
+            "Name:\tpython3\nVmRSS:\t102400 kB\n", encoding="utf-8"
+        )
+        (fake_proc / "202").mkdir(parents=True)
+        (fake_proc / "202" / "cmdline").write_bytes(
+            b"python3\x00/root/deck/lab/rf_room_map.py\x00"
+        )
+        (fake_proc / "202" / "status").write_text(
+            "Name:\tpython3\nVmRSS:\t20480 kB\n", encoding="utf-8"
+        )
+        (fake_proc / "303").mkdir(parents=True)
+        (fake_proc / "303" / "cmdline").write_bytes(
+            b"python3\x00/root/deck/lab/rfmap/worker.py\x00--room-map-state\x00/data/local/lab/rf_room_map/room_map_state.json\x00"
+        )
+        (fake_proc / "303" / "status").write_text(
+            "Name:\tpython3\nVmRSS:\t15360 kB\n", encoding="utf-8"
+        )
+        (fake_proc / "meminfo").write_text(
+            "MemTotal:\t4000000 kB\nMemAvailable:\t2048000 kB\n", encoding="utf-8"
+        )
+
+        sample = rfmap_soak.sample_pipeline_rss(proc_root=fake_proc)
+        self.assertAlmostEqual(sample["production_rss_mb"], 100.0, places=2)
+        self.assertAlmostEqual(sample["lab_rss_mb"], 35.0, places=2)
+        self.assertAlmostEqual(sample["total_rss_mb"], 135.0, places=2)
+
+    def test_graduation_md_cites_updated_deck_server_lines_and_two_daemon_soak(
+        self,
+    ) -> None:
+        grad_text = (
+            REPO_ROOT / "deck" / "lab" / "rfmap" / "GRADUATION.md"
+        ).read_text(encoding="utf-8")
+        self.assertIn("L3459", grad_text)
+        self.assertIn("L3597", grad_text)
+        self.assertNotIn("L2915", grad_text)
+        self.assertNotIn("L3059", grad_text)
+        self.assertIn("rf_room_map.py", grad_text)
+        self.assertIn("--room-map-state", grad_text)
 
 
 if __name__ == "__main__":

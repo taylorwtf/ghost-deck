@@ -65,7 +65,7 @@ python3 /root/deck/lab/rfmap/gates.py --json
   ```
 - **Pass criteria (evaluated via `deck.lab.gates.evaluate_soak_gate`):**
   - Continuous 20-minute (`>= 1200s`) soak alongside the production stack recorded at `/data/local/lab/rfmap/latest_soak.json` with `status == "PASS"`.
-  - Combined production + lab pipeline RSS remains strictly under **350 MB** (`deck/STAGE2_REPORT.md:L15`).
+  - Combined production + lab pipeline RSS remains strictly under **350 MB** (`deck/STAGE2_REPORT.md:L15`). When bridging both lab engines (`rf_room_map.py` feeding `rfmap/worker.py --room-map-state /data/local/lab/rf_room_map/room_map_state.json`), both daemons must run concurrently during the 20-minute soak and are jointly counted via `LAB_PROC_PATTERNS` inside the 350 MB budget.
   - Zero OOM events (`new_oom_events == []`) and zero restarts of `deck_server.py`, `rf_collector.py`, or `lte_watch.py`.
 
 ---
@@ -77,7 +77,7 @@ python3 /root/deck/lab/rfmap/gates.py --json
 
 Once `deck/lab/rfmap/gates.py` reports `graduation_ready: true`:
 
-1. **`deck/deck_server.py` (`L2915–L2935` `/api/stage2` and `L3059–L3067` `meta_api`)**
+1. **`deck/deck_server.py` (`L3459` `/api/stage2` and `L3597` `meta_api`)**
    - Read `/data/local/lab/rfmap/occupancy_state.json` (read-only, non-blocking, staleness-checked) and attach a `rfmap_occupancy` field to `/api/stage2` (defaulting to `{"overall_state": "STANDBY", "reason": "NO_RF_INPUT"}` when absent or stale).
 2. **`deck/amap_es56.js` (`L81–L92`)**
    - Promote the opt-in read-only occupancy overlay layer coloring the 8 room polygons by `OCCUPIED` / `QUIET` / `STANDBY` state and displaying per-room probability and 3D volume confidence (strictly offline, Chrome 56 ES5 compatible) with live `/api/rfmap` data once Gate 4 is `READY`.

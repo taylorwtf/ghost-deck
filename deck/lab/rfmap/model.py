@@ -27,6 +27,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 from deck.lab.rfmap import (
     DEFAULT_CALIBRATION_PATH,
+    REASON_DEVICE_ORIENTATION_SHIFTED,
     REASON_NO_OVERLAPPING_BSSIDS,
     REASON_NO_RF_INPUT,
     REASON_OK,
@@ -1067,6 +1068,87 @@ def validate_occupancy_state(
     return failures
 
 
+def _normalize_link_weights(
+    link_weights: Optional[Mapping[str, Any]],
+) -> Dict[str, float]:
+    """Normalize per-BSSID positive finite link weights (e.g. band/width weights)."""
+    if not isinstance(link_weights, Mapping):
+        return {}
+    normalized: Dict[str, float] = {}
+    for raw_b, raw_w in link_weights.items():
+        bssid = normalize_bssid(raw_b)
+        if not bssid or not _is_finite_number(raw_w):
+            continue
+        w = float(raw_w)
+        if w > 0.0:
+            normalized[bssid] = w
+    return normalized
+
+
+def _evaluate_adapter_metadata(
+    adapter_metadata: Optional[Mapping[str, Any]],
+) -> Tuple[bool, float, Optional[Dict[str, Dict[str, Any]]]]:
+    """Extract tilt-guard status, confidence boost, and sanitized adapter summary."""
+    if not isinstance(adapter_metadata, Mapping):
+        return False, 0.0, None
+
+    tilt_shifted = False
+    occupied_boost = 0.0
+    sanitized: Dict[str, Dict[str, Any]] = {}
+
+    for name in ("sensor_probe", "lte_phy_tap", "rtl_sdr"):
+        raw_ad = adapter_metadata.get(name)
+        if not isinstance(raw_ad, Mapping):
+            continue
+        raw_status = raw_ad.get("status")
+        status = (
+            str(raw_status).strip().upper()
+            if raw_status is not None and str(raw_status).strip()
+            else "STANDBY"
+        )
+        raw_reason = raw_ad.get("reason")
+        reason = (
+            str(raw_reason).strip()
+            if raw_reason is not None and str(raw_reason).strip()
+            else None
+        )
+        raw_boost = raw_ad.get("confidence_boost")
+        boost = (
+            max(-0.5, min(0.5, float(raw_boost)))
+            if _is_finite_number(raw_boost)
+            else 0.0
+        )
+
+        entry: Dict[str, Any] = {
+            "status": status,
+            "confidence_boost": round(boost, 4),
+        }
+        if reason is not None:
+            entry["reason"] = reason
+
+        if name == "sensor_probe":
+            stationary = raw_ad.get("stationary")
+            if isinstance(stationary, bool) or stationary is None:
+                entry["stationary"] = stationary
+            else:
+                entry["stationary"] = None
+            raw_tilt = raw_ad.get("tilt_delta_deg")
+            if _is_finite_number(raw_tilt):
+                entry["tilt_delta_deg"] = round(float(raw_tilt), 3)
+            if status == "LIVE":
+                if entry["stationary"] is False:
+                    tilt_shifted = True
+                elif entry["stationary"] is True:
+                    occupied_boost += boost
+        else:
+            if status == "LIVE":
+                occupied_boost += boost
+
+        sanitized[name] = entry
+
+    return tilt_shifted, occupied_boost, (sanitized or None)
+
+
 class RoomOccupancyScorer:
     """Stationary 3D room occupancy inference engine (Bayesian + cosine + Fresnel)."""
 
@@ -1124,16 +1206,27 @@ class RoomOccupancyScorer:
         *,
         sample_ts: Optional[float],
         now: Optional[float] = None,
+        link_weights: Optional[Mapping[str, Any]] = None,
+        adapter_metadata: Optional[Mapping[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Score all 8 apartment rooms from live per-BSSID RF observations.
 
         ``live_observations`` maps ``bssid -> {"rssi_dbm": float, "variance_dbm2": float}``
         (either field may be provided; variance defaults to 0.0 if omitted).
+        Optional ``link_weights`` supplies per-BSSID positive sensitivity weights
+        (e.g. 5 GHz / channel-width weights from ``room_map_state.json``).
+        Optional ``adapter_metadata`` supplies multi-radio adapter status
+        (``sensor_probe`` stationary tilt guard, ``lte_phy_tap`` and ``rtl_sdr``
+        confidence boosts).
         """
         raw_now = time.time() if now is None else now
         safe_now = parse_finite_timestamp(raw_now)
         ts_now = safe_now if safe_now is not None else time.time()
         safe_sample_ts = parse_finite_timestamp(sample_ts)
+        norm_link_weights = _normalize_link_weights(link_weights)
+        tilt_shifted, occupied_conf_boost, sanitized_adapters = (
+            _evaluate_adapter_metadata(adapter_metadata)
+        )
 
         # 1. Strict ZERO-MOCK: missing or stale RF inputs -> all rooms STANDBY
         if not live_observations or safe_sample_ts is None:
@@ -1149,6 +1242,7 @@ class RoomOccupancyScorer:
                 rooms_out=rooms_out,
                 active_room=None,
                 perturbation_energy=None,
+                adapters=sanitized_adapters,
             )
 
         max_stale_sec = parse_finite_timestamp(self.cfg.max_stale_sec)
@@ -1177,6 +1271,24 @@ class RoomOccupancyScorer:
                 rooms_out=rooms_out,
                 active_room=None,
                 perturbation_energy=None,
+                adapters=sanitized_adapters,
+            )
+
+        # 1b. Strict ZERO-MOCK tilt guard: non-stationary sensor_probe -> STANDBY
+        if tilt_shifted:
+            rooms_out = [
+                self._standby_room_entry(r.room_id, REASON_DEVICE_ORIENTATION_SHIFTED)
+                for r in self.floorplan.rooms
+            ]
+            return self._wrap_result(
+                overall_state=STATE_STANDBY,
+                reason=REASON_DEVICE_ORIENTATION_SHIFTED,
+                sample_ts=safe_sample_ts,
+                now=ts_now,
+                rooms_out=rooms_out,
+                active_room=None,
+                perturbation_energy=None,
+                adapters=sanitized_adapters,
             )
 
         # 2. Strict ZERO-MOCK: missing calibration or quiet baseline -> all rooms STANDBY
@@ -1195,6 +1307,7 @@ class RoomOccupancyScorer:
                 rooms_out=rooms_out,
                 active_room=None,
                 perturbation_energy=None,
+                adapters=sanitized_adapters,
             )
 
         quiet_baseline = self.calibration["quiet_baseline"]
@@ -1211,6 +1324,7 @@ class RoomOccupancyScorer:
                 rooms_out=rooms_out,
                 active_room=None,
                 perturbation_energy=None,
+                adapters=sanitized_adapters,
             )
 
         # 3. Compute live perturbation vector relative to quiet baseline
@@ -1290,13 +1404,15 @@ class RoomOccupancyScorer:
             room_sample_counts[rid] = sample_count
             room_total_profile_bssids[rid] = len(bssid_profs)
 
-            # Build per-BSSID Fresnel weights if AP anchors are configured
+            # Build per-BSSID Fresnel + external link weights (e.g. band/width weights)
             f_row = self._fresnel_matrix.get(rid) or {}
             w_map: Dict[str, float] = {}
             f_vals: List[float] = []
             for b in overlap:
                 fw = float(f_row.get(b, 0.0))
-                w_map[b] = 1.0 + self.cfg.fresnel_alpha * fw
+                w_map[b] = (1.0 + self.cfg.fresnel_alpha * fw) * norm_link_weights.get(
+                    b, 1.0
+                )
                 if b in f_row:
                     f_vals.append(fw)
             room_weights[rid] = w_map
@@ -1327,13 +1443,26 @@ class RoomOccupancyScorer:
                 rooms_out=rooms_out,
                 active_room=None,
                 perturbation_energy=0.0 if live_perturbations else None,
+                adapters=sanitized_adapters,
             )
 
         # 5. Compute perturbation energy, Bayesian posteriors, and cosine similarities
-        energy = math.sqrt(
-            sum(v * v for v in live_perturbations.values())
-            / max(1, len(live_perturbations))
-        )
+        if norm_link_weights:
+            weight_sum = sum(
+                norm_link_weights.get(b, 1.0) for b in live_perturbations
+            )
+            energy = math.sqrt(
+                sum(
+                    norm_link_weights.get(b, 1.0) * v * v
+                    for b, v in live_perturbations.items()
+                )
+                / max(1e-6, weight_sum)
+            )
+        else:
+            energy = math.sqrt(
+                sum(v * v for v in live_perturbations.values())
+                / max(1, len(live_perturbations))
+            )
         is_quiet_scene = energy < self.cfg.quiet_energy_threshold
 
         all_candidate_bssids = sorted(
@@ -1345,6 +1474,11 @@ class RoomOccupancyScorer:
 
         for rid, r_vec in room_vectors.items():
             w_map = room_weights[rid]
+            if norm_link_weights:
+                w_map = {
+                    b: w_map.get(b, norm_link_weights.get(b, 1.0))
+                    for b in all_candidate_bssids
+                }
             cosine_scores[rid] = _weighted_cosine_similarity(
                 live_perturbations, r_vec, all_candidate_bssids, w_map
             )
@@ -1359,7 +1493,9 @@ class RoomOccupancyScorer:
             log_likelihoods[rid] = ll / num_candidate_bssids
 
         # Quiet hypothesis log-likelihood on shared BSSIDs
-        quiet_weights = {b: 1.0 for b in all_candidate_bssids}
+        quiet_weights = {
+            b: norm_link_weights.get(b, 1.0) for b in all_candidate_bssids
+        }
         quiet_ll = _quiet_log_likelihood(
             live_perturbations,
             all_candidate_bssids,
@@ -1418,16 +1554,6 @@ class RoomOccupancyScorer:
             fresnel_factor = (
                 0.5 + 0.5 * fresnel_s if self.floorplan.ap_anchors else 0.75
             )
-            # 3D bounding-volume confidence combines BSSID coverage, calibration maturity,
-            # Fresnel 3D volume intersection, and posterior separation margin.
-            vol_conf = (
-                0.40 * coverage
-                + 0.25 * maturity
-                + 0.20 * fresnel_factor
-                + 0.15 * min(1.0, margin + (0.5 if is_quiet_scene else 0.0))
-            )
-            vol_conf = round(max(0.0, min(1.0, vol_conf)), 4)
-
             if not is_quiet_scene and prob >= self.cfg.occupied_prob_threshold:
                 state = STATE_OCCUPIED
                 if prob > best_occupied_prob:
@@ -1435,6 +1561,19 @@ class RoomOccupancyScorer:
                     active_room = rid
             else:
                 state = STATE_QUIET
+
+            # 3D bounding-volume confidence combines BSSID coverage, calibration maturity,
+            # Fresnel 3D volume intersection, posterior separation margin, and optional
+            # multi-radio adapter confidence boosts when Wi-Fi sees occupancy.
+            vol_conf = (
+                0.40 * coverage
+                + 0.25 * maturity
+                + 0.20 * fresnel_factor
+                + 0.15 * min(1.0, margin + (0.5 if is_quiet_scene else 0.0))
+            )
+            if state == STATE_OCCUPIED and occupied_conf_boost != 0.0:
+                vol_conf += occupied_conf_boost
+            vol_conf = round(max(0.0, min(1.0, vol_conf)), 4)
 
             rooms_out.append(
                 {
@@ -1462,6 +1601,7 @@ class RoomOccupancyScorer:
             rooms_out=rooms_out,
             active_room=active_room,
             perturbation_energy=round(energy, 4),
+            adapters=sanitized_adapters,
         )
 
     def _wrap_result(
@@ -1474,8 +1614,9 @@ class RoomOccupancyScorer:
         rooms_out: List[Dict[str, Any]],
         active_room: Optional[str],
         perturbation_energy: Optional[float],
+        adapters: Optional[Dict[str, Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
-        return {
+        result: Dict[str, Any] = {
             "schema_version": SCHEMA_VERSION,
             "ts": round(now, 3),
             "ts_utc": utc_iso(now),
@@ -1489,3 +1630,6 @@ class RoomOccupancyScorer:
             "tablet_anchor": self.floorplan.tablet_anchor.to_dict(),
             "rooms": rooms_out,
         }
+        if adapters is not None:
+            result["adapters"] = adapters
+        return result
