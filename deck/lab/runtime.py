@@ -1374,7 +1374,7 @@ class RotatingJsonlWriter:
             if _is_regular_file_nofollow(self.path):
                 try:
                     os.unlink(self.path)
-                except OSError:
+                except FileNotFoundError:
                     pass
             return
 
@@ -1397,6 +1397,7 @@ class RotatingJsonlWriter:
 
     def _enforce_total_cap(self, reserve_bytes: int = 0) -> None:
         budget = max(0, self.max_total_bytes - max(0, reserve_bytes))
+        first_err: Optional[OSError] = None
         for idx in range(self.backup_count, 0, -1):
             if self.total_bytes() <= budget:
                 return
@@ -1404,8 +1405,13 @@ class RotatingJsonlWriter:
             if _is_regular_file_nofollow(candidate):
                 try:
                     os.unlink(candidate)
-                except OSError:
+                except FileNotFoundError:
                     pass
+                except OSError as exc:
+                    if first_err is None:
+                        first_err = exc
+        if self.total_bytes() > budget and first_err is not None:
+            raise first_err
 
     def append(self, record: Any) -> int:
         """Append one compact JSON record, rotating before exceeding the cap."""
@@ -1453,6 +1459,23 @@ class RotatingJsonlWriter:
 
         if self.total_bytes() + len(line) > self.max_total_bytes:
             self._enforce_total_cap(reserve_bytes=len(line))
+
+        try:
+            post_st = os.lstat(abs_path)
+        except FileNotFoundError:
+            active_size = 0
+        else:
+            if stat.S_ISLNK(post_st.st_mode):
+                raise OSError(errno.ELOOP, "refusing symlink target", self.path)
+            if not stat.S_ISREG(post_st.st_mode):
+                raise OSError(errno.EINVAL, "not a regular file", self.path)
+            active_size = post_st.st_size
+
+        if (
+            active_size + len(line) > self.segment_cap
+            or self.total_bytes() + len(line) > self.max_total_bytes
+        ):
+            raise OSError(errno.ENOSPC, "cannot enforce JSONL byte cap", self.path)
 
         append_regular_bytes(abs_path, line, create_parent=False)
 
