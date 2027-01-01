@@ -5,6 +5,7 @@ per-writer storage caps, and talk_ptt WAV quota pruning."""
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -22,6 +23,7 @@ if DECK_DIR not in sys.path:
 import deck_server
 import deck_supervisor
 import gnss_log
+import log_rotate
 import modem_log
 import sensor_daemon
 import soak_sample
@@ -839,6 +841,293 @@ class TestTalkPttWavQuota(unittest.TestCase):
         finally:
             for k, v in orig.items():
                 setattr(talk_ptt, k, v)
+
+
+class TestLogRotateModuleAndDelegation(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix="ghost_log_rot_mod_")
+        self.addCleanup(shutil.rmtree, self.tmpdir, True)
+
+    def test_cli_rotates_with_0600_mode_o_nofollow_and_preserves_inode(self):
+        log_path = os.path.join(self.tmpdir, "deck.log")
+        b1_path = log_path + ".1"
+        b2_path = log_path + ".2"
+        with open(b1_path, "w", encoding="utf-8") as fh:
+            fh.write("PREV_BACKUP_1\n")
+        payload = "LIVE_CLI_PAYLOAD_" + ("A" * 128) + "\n"
+        with open(log_path, "w", encoding="utf-8") as fh:
+            fh.write(payload)
+        orig_ino = os.stat(log_path).st_ino
+
+        helper = os.path.join(DECK_DIR, "log_rotate.py")
+        res = subprocess.run(
+            [
+                sys.executable,
+                helper,
+                log_path,
+                "--max-bytes",
+                "64",
+                "--max-backups",
+                "3",
+                "--lock-stale-secs",
+                "30",
+                "--lock-wait-secs",
+                "2",
+            ],
+            preexec_fn=lambda: os.umask(0o000),
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(os.stat(log_path).st_ino, orig_ino)
+        self.assertEqual(os.path.getsize(log_path), 0)
+        self.assertEqual(stat.S_IMODE(os.lstat(b1_path).st_mode), 0o600)
+        with open(b1_path, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), payload)
+        with open(b2_path, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), "PREV_BACKUP_1\n")
+        self.assertFalse(os.path.exists(log_path + ".rotate.lock"))
+
+    def test_cli_below_threshold_exits_zero_without_rotating(self):
+        log_path = os.path.join(self.tmpdir, "small.log")
+        with open(log_path, "w", encoding="utf-8") as fh:
+            fh.write("tiny\n")
+        helper = os.path.join(DECK_DIR, "log_rotate.py")
+        res = subprocess.run(
+            [sys.executable, helper, log_path, "--max-bytes", "1024", "--max-backups", "3"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertFalse(os.path.exists(log_path + ".1"))
+        with open(log_path, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), "tiny\n")
+
+    def test_cli_symlinked_backup1_exits_nonzero_and_preserves_log(self):
+        log_path = os.path.join(self.tmpdir, "sym_cli.log")
+        canary = os.path.join(self.tmpdir, "canary.txt")
+        with open(canary, "w", encoding="utf-8") as fh:
+            fh.write("CANARY_INTACT\n")
+        payload = "KEEP_ON_SYM_" + ("B" * 128) + "\n"
+        with open(log_path, "w", encoding="utf-8") as fh:
+            fh.write(payload)
+        os.symlink(canary, log_path + ".1")
+
+        helper = os.path.join(DECK_DIR, "log_rotate.py")
+        res = subprocess.run(
+            [sys.executable, helper, log_path, "--max-bytes", "32", "--max-backups", "3"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(res.returncode, 1)
+        with open(log_path, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), payload)
+        with open(canary, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), "CANARY_INTACT\n")
+        self.assertFalse(os.path.exists(log_path + ".rotate.lock"))
+
+    def test_copy_file_nofollow_0600_rejects_non_regular_source_via_fstat(self):
+        fifo_path = os.path.join(self.tmpdir, "source.fifo")
+        dst_path = os.path.join(self.tmpdir, "staged.tmp")
+        os.mkfifo(fifo_path)
+        with self.assertRaises(OSError):
+            log_rotate._copy_file_nofollow_0600(fifo_path, dst_path)
+        self.assertFalse(os.path.lexists(dst_path))
+
+    def test_copy_failure_rollback_preserves_live_log_and_backups(self):
+        log_path = os.path.join(self.tmpdir, "enospc.log")
+        payload = "LIVE_PRESERVED_" + ("C" * 128) + "\n"
+        with open(log_path, "w", encoding="utf-8") as fh:
+            fh.write(payload)
+        with open(log_path + ".1", "w", encoding="utf-8") as fh:
+            fh.write("EXISTING_B1\n")
+
+        def fail_copy(_src, _dst):
+            raise OSError(28, "No space left on device")
+
+        status = log_rotate.rotate_log_result(
+            log_path, max_bytes=32, max_backups=3, copy_fn=fail_copy
+        )
+        self.assertEqual(status, "error")
+        with open(log_path, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), payload)
+        with open(log_path + ".1", "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), "EXISTING_B1\n")
+        self.assertFalse(os.path.exists(log_path + ".2"))
+        self.assertFalse(os.path.exists(log_path + ".rotate.lock"))
+
+    def _setup_fake_chroot(self, name, include_python=True, helper_mode=0o700, symlink_helper=False):
+        case_dir = os.path.join(self.tmpdir, name)
+        ch = os.path.join(case_dir, "ch")
+        deck_dir = os.path.join(ch, "root", "deck")
+        log_dir = os.path.join(deck_dir, "logs")
+        usr_bin = os.path.join(ch, "usr", "bin")
+        mock_bin = os.path.join(case_dir, "bin")
+        os.makedirs(log_dir, mode=0o700)
+        os.makedirs(usr_bin, mode=0o755)
+        os.makedirs(mock_bin, mode=0o755)
+        os.chmod(ch, 0o755)
+        os.chmod(os.path.join(ch, "root"), 0o700)
+        os.chmod(deck_dir, 0o700)
+        os.chmod(log_dir, 0o700)
+
+        helper_dst = os.path.join(deck_dir, "log_rotate.py")
+        if symlink_helper:
+            os.symlink(os.path.join(DECK_DIR, "log_rotate.py"), helper_dst)
+        else:
+            shutil.copyfile(os.path.join(DECK_DIR, "log_rotate.py"), helper_dst)
+            os.chmod(helper_dst, helper_mode)
+
+        if include_python:
+            py_stub = os.path.join(usr_bin, "python3")
+            with open(py_stub, "w", encoding="utf-8") as fh:
+                fh.write("#!/bin/sh\nexit 0\n")
+            os.chmod(py_stub, 0o755)
+
+        mounts_file = os.path.join(case_dir, "mounts")
+        with open(mounts_file, "w", encoding="utf-8") as fh:
+            fh.write(f"proc {ch}/proc proc rw 0 0\n")
+
+        chroot_calls = os.path.join(case_dir, "chroot_calls.log")
+        mock_chroot = os.path.join(mock_bin, "chroot")
+        with open(mock_chroot, "w", encoding="utf-8") as fh:
+            fh.write(
+                f"#!/bin/sh\n"
+                f"printf '%s\\n' \"$*\" >> \"{chroot_calls}\"\n"
+                f"ch_root=\"$1\"; shift\n"
+                f"_py=\"$1\"; shift\n"
+                f"_script=\"$1\"; shift\n"
+                f"_target=\"$1\"; shift\n"
+                f"exec \"{sys.executable}\" \"${{ch_root}}${{_script}}\" \"${{ch_root}}${{_target}}\" \"$@\"\n"
+            )
+        os.chmod(mock_chroot, 0o755)
+
+        host_log = os.path.join(log_dir, "deck.log")
+        with open(host_log, "w", encoding="utf-8") as fh:
+            fh.write("CHROOT_DELEGATE_PAYLOAD_" + ("D" * 128) + "\n")
+        os.chmod(host_log, 0o600)
+        return case_dir, ch, host_log, mounts_file, mock_bin, chroot_calls
+
+    def test_99deck_rotate_deck_log_delegates_to_trusted_chroot_helper(self):
+        _case_dir, ch, host_log, mounts_file, mock_bin, chroot_calls = self._setup_fake_chroot(
+            "delegate_ok", include_python=True, helper_mode=0o700
+        )
+        uid = os.getuid()
+        script_99 = os.path.join(BOOT_DIR, "99-deck.sh")
+        cmd = (
+            f'PATH="{mock_bin}:$PATH"; DECK_BOOT_LIB_ONLY=1; . "{script_99}"; '
+            f'CH="{ch}"; PROC_MOUNTS="{mounts_file}"; '
+            f'rotate_deck_log "{host_log}" 64 3 "{uid}" 30 2'
+        )
+        res = subprocess.run(["sh", "-c", cmd], capture_output=True, text=True, timeout=10)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertTrue(os.path.isfile(chroot_calls))
+        with open(chroot_calls, "r", encoding="utf-8") as fh:
+            calls = fh.read()
+        self.assertIn("/usr/bin/python3 /root/deck/log_rotate.py /root/deck/logs/deck.log", calls)
+        self.assertEqual(os.path.getsize(host_log), 0)
+        self.assertEqual(stat.S_IMODE(os.lstat(host_log + ".1").st_mode), 0o600)
+        with open(host_log + ".1", "r", encoding="utf-8") as fh:
+            self.assertIn("CHROOT_DELEGATE_PAYLOAD_", fh.read())
+
+    def test_99deck_rotate_deck_log_refuses_untrusted_helper_and_falls_back(self):
+        for case_name, kwargs in (
+            ("untrusted_mode", {"helper_mode": 0o660, "symlink_helper": False}),
+            ("untrusted_symlink", {"helper_mode": 0o700, "symlink_helper": True}),
+        ):
+            _case_dir, ch, host_log, mounts_file, mock_bin, chroot_calls = self._setup_fake_chroot(
+                case_name, include_python=True, **kwargs
+            )
+            uid = os.getuid()
+            script_99 = os.path.join(BOOT_DIR, "99-deck.sh")
+            cmd = (
+                f'PATH="{mock_bin}:$PATH"; DECK_BOOT_LIB_ONLY=1; . "{script_99}"; '
+                f'CH="{ch}"; PROC_MOUNTS="{mounts_file}"; '
+                f'rotate_deck_log "{host_log}" 64 3 "{uid}" 30 2'
+            )
+            res = subprocess.run(["sh", "-c", cmd], capture_output=True, text=True, timeout=10)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertFalse(
+                os.path.exists(chroot_calls),
+                f"{case_name} must not invoke chroot for untrusted log_rotate.py",
+            )
+            self.assertEqual(os.path.getsize(host_log), 0)
+            self.assertEqual(stat.S_IMODE(os.lstat(host_log + ".1").st_mode), 0o600)
+
+    def test_99deck_rotate_deck_log_falls_back_when_python_unavailable(self):
+        _case_dir, ch, host_log, mounts_file, mock_bin, chroot_calls = self._setup_fake_chroot(
+            "no_python", include_python=False
+        )
+        uid = os.getuid()
+        script_99 = os.path.join(BOOT_DIR, "99-deck.sh")
+        cmd = (
+            f'PATH="{mock_bin}:$PATH"; DECK_BOOT_LIB_ONLY=1; . "{script_99}"; '
+            f'CH="{ch}"; PROC_MOUNTS="{mounts_file}"; '
+            f'rotate_deck_log "{host_log}" 64 3 "{uid}" 30 2'
+        )
+        res = subprocess.run(["sh", "-c", cmd], capture_output=True, text=True, timeout=10)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertFalse(os.path.exists(chroot_calls))
+        self.assertEqual(os.path.getsize(host_log), 0)
+        self.assertEqual(stat.S_IMODE(os.lstat(host_log + ".1").st_mode), 0o600)
+
+    def test_deck_watchdog_rotate_log_delegates_to_trusted_helper_and_falls_back(self):
+        wd_dir = os.path.join(self.tmpdir, "wd_delegate")
+        log_dir = os.path.join(wd_dir, "logs")
+        os.makedirs(log_dir, mode=0o700)
+        os.chmod(wd_dir, 0o700)
+        helper_dst = os.path.join(wd_dir, "log_rotate.py")
+        shutil.copyfile(os.path.join(DECK_DIR, "log_rotate.py"), helper_dst)
+        os.chmod(helper_dst, 0o700)
+
+        py_calls = os.path.join(self.tmpdir, "wd_py_calls.log")
+        py_wrapper = os.path.join(self.tmpdir, "py_wrapper.sh")
+        with open(py_wrapper, "w", encoding="utf-8") as fh:
+            fh.write(
+                f"#!/bin/sh\n"
+                f"printf '%s\\n' \"$*\" >> \"{py_calls}\"\n"
+                f"exec \"{sys.executable}\" \"$@\"\n"
+            )
+        os.chmod(py_wrapper, 0o755)
+
+        wd_log = os.path.join(log_dir, "deck.log")
+        with open(wd_log, "w", encoding="utf-8") as fh:
+            fh.write("WD_DELEGATE_PAYLOAD_" + ("E" * 128) + "\n")
+        os.chmod(wd_log, 0o600)
+
+        uid = os.getuid()
+        wd_script = os.path.join(DECK_DIR, "deck_watchdog.sh")
+        cmd = (
+            f'DECK_WATCHDOG_LIB_ONLY=1; DECK="{wd_dir}"; '
+            f'DECK_PYTHON="{py_wrapper}"; DECK_EXPECTED_UID="{uid}"; '
+            f'. "{wd_script}"; '
+            f'rotate_log "{wd_log}" 64 3 30 2'
+        )
+        res = subprocess.run(["sh", "-c", cmd], capture_output=True, text=True, timeout=10)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertTrue(os.path.isfile(py_calls))
+        with open(py_calls, "r", encoding="utf-8") as fh:
+            self.assertIn(helper_dst, fh.read())
+        self.assertEqual(os.path.getsize(wd_log), 0)
+        self.assertEqual(stat.S_IMODE(os.lstat(wd_log + ".1").st_mode), 0o600)
+
+        # Fallback when Python binary is unavailable
+        with open(wd_log, "w", encoding="utf-8") as fh:
+            fh.write("WD_FALLBACK_PAYLOAD_" + ("F" * 128) + "\n")
+        cmd_fallback = (
+            f'DECK_WATCHDOG_LIB_ONLY=1; DECK="{wd_dir}"; '
+            f'DECK_PYTHON="/nonexistent/python3"; DECK_EXPECTED_UID="{uid}"; '
+            f'. "{wd_script}"; '
+            f'rotate_log "{wd_log}" 64 3 30 2'
+        )
+        res_fb = subprocess.run(["sh", "-c", cmd_fallback], capture_output=True, text=True, timeout=10)
+        self.assertEqual(res_fb.returncode, 0, res_fb.stderr)
+        self.assertEqual(os.path.getsize(wd_log), 0)
+        with open(wd_log + ".1", "r", encoding="utf-8") as fh:
+            self.assertIn("WD_FALLBACK_PAYLOAD_", fh.read())
 
 
 if __name__ == "__main__":

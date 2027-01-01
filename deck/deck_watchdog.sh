@@ -413,6 +413,24 @@ rotate_log() {
     return 0
   fi
 
+  _rot_py="${DECK_PYTHON:-/usr/bin/python3}"
+  _rot_helper="${DECK}/log_rotate.py"
+  _rot_uid="${DECK_EXPECTED_UID:-0}"
+  _rot_saved_trust_err="${TRUST_ERR:-}"
+  if [ -x "$_rot_py" ] && verify_trusted_script "$_rot_helper" "$_rot_uid"; then
+    TRUST_ERR="$_rot_saved_trust_err"
+    "$_rot_py" "$_rot_helper" "$_log" \
+      --max-bytes "$_max_bytes" \
+      --max-backups "$_max_backups" \
+      --lock-stale-secs "$_stale_secs" \
+      --lock-wait-secs "$_wait_secs"
+    _rot_py_rc=$?
+    if [ "$_rot_py_rc" -ne 126 ] && [ "$_rot_py_rc" -ne 127 ]; then
+      return "$_rot_py_rc"
+    fi
+  fi
+  TRUST_ERR="$_rot_saved_trust_err"
+
   _lock_dir="${_log}.rotate.lock"
   if [ -L "$_lock_dir" ]; then
     return 0

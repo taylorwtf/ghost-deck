@@ -7,6 +7,11 @@
 import json, math, os, shutil, signal, socket, stat, struct, subprocess, sys, tempfile, time
 import urllib.request
 
+try:
+    import log_rotate
+except ImportError:
+    from . import log_rotate
+
 DECK = os.environ.get("DECK_DIR", "/root/deck")
 LOG_DIR = os.environ.get("DECK_LOG_DIR", os.path.join(DECK, "logs"))
 LOG = os.environ.get("DECK_LOG_FILE", os.path.join(LOG_DIR, "deck.log"))
@@ -401,293 +406,52 @@ PROC_BOOT_ID_PATH = "/proc/sys/kernel/random/boot_id"
 PROC_ROOT = "/proc"
 
 
-def _is_valid_boot_id(val):
-    """Return True if val is a non-empty ASCII boot ID token other than '-'."""
-    return (
-        bool(val)
-        and val != "-"
-        and all(ch.isascii() and (ch.isalnum() or ch in "._-") for ch in val)
-    )
+_is_valid_boot_id = log_rotate._is_valid_boot_id
+_generate_rotate_lock_token = log_rotate._generate_rotate_lock_token
+_read_owner_parts = log_rotate._read_owner_parts
+_release_rotate_lock = log_rotate._release_rotate_lock
+_copy_file_nofollow_0600 = log_rotate._copy_file_nofollow_0600
 
 
 def _read_boot_id():
     """Read kernel boot ID from PROC_BOOT_ID_PATH; return None if unavailable."""
-    try:
-        with open(PROC_BOOT_ID_PATH, "r", encoding="utf-8", errors="replace") as fh:
-            val = fh.read(128).strip()
-        if _is_valid_boot_id(val):
-            return val
-    except OSError:
-        pass
-    return None
+    return log_rotate._read_boot_id(proc_boot_id_path=PROC_BOOT_ID_PATH)
 
 
 def _read_monotonic_uptime():
     """Read monotonic uptime seconds from /proc/uptime; fall back to time.monotonic()."""
-    try:
-        with open(PROC_UPTIME_PATH, "r", encoding="utf-8") as fh:
-            parts = fh.read().strip().split()
-        if parts:
-            val = float(parts[0])
-            if math.isfinite(val) and val >= 0.0:
-                return val
-    except (OSError, ValueError):
-        pass
-    return time.monotonic()
+    return log_rotate._read_monotonic_uptime(proc_uptime_path=PROC_UPTIME_PATH)
 
 
 def _pid_is_alive(pid):
     """Return True if pid is live and non-zombie, False if dead/zombie, None if indeterminate."""
-    if not isinstance(pid, int) or pid <= 0:
-        return None
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        pass
-    except OSError:
-        return None
-    # Check /proc/<pid>/stat to avoid treating a zombie/dead process as live
-    try:
-        with open(
-            os.path.join(PROC_ROOT, str(pid), "stat"),
-            "r",
-            encoding="utf-8",
-            errors="replace",
-        ) as fh:
-            stat_txt = fh.read()
-        rparen = stat_txt.rfind(")")
-        if rparen != -1:
-            fields = stat_txt[rparen + 1 :].split()
-            if fields and fields[0] in ("Z", "X"):
-                return False
-    except OSError:
-        pass
-    return True
-
-
-def _generate_rotate_lock_token():
-    """Return a unique whitespace-free ownership token for a lock acquisition."""
-    try:
-        return os.urandom(8).hex()
-    except OSError:
-        return "%d.%d" % (os.getpid(), time.monotonic_ns())
-
-
-def _read_owner_parts(owner_path):
-    """Read whitespace-separated fields from owner_path with O_NOFOLLOW; return None on failure."""
-    if os.path.islink(owner_path):
-        return None
-    nofollow = getattr(os, "O_NOFOLLOW", 0)
-    fd = -1
-    try:
-        fd = os.open(owner_path, os.O_RDONLY | nofollow)
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            return None
-        chunks = []
-        total = 0
-        while total < 4096:
-            data = os.read(fd, 512)
-            if not data:
-                break
-            chunks.append(data)
-            total += len(data)
-        raw = b"".join(chunks).decode("utf-8", errors="replace").strip()
-        return raw.split() if raw else []
-    except OSError:
-        return None
-    finally:
-        if fd >= 0:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
+    return log_rotate._pid_is_alive(pid, proc_root=PROC_ROOT)
 
 
 def _rotate_lock_is_stale(lock_dir, stale_secs, now=None):
     """Return True if lock_dir is from a prior boot, owner is dead/zombie, or lock age exceeds stale_secs."""
-    cur_mono = _read_monotonic_uptime() if now is None else float(now)
-    owner_path = os.path.join(lock_dir, "owner")
-    parts = _read_owner_parts(owner_path)
-    pid_alive = None
-
-    if parts:
-        # 4-field format: "<pid> <monotonic_sec> <token> <boot_id>"
-        if len(parts) >= 4 and _is_valid_boot_id(parts[3]):
-            cur_boot_id = _read_boot_id()
-            if cur_boot_id is not None and parts[3] != cur_boot_id:
-                return True
-
-        try:
-            owner_pid = int(parts[0])
-        except ValueError:
-            owner_pid = 0
-        if owner_pid > 0:
-            pid_alive = _pid_is_alive(owner_pid)
-            if pid_alive is False:
-                return True
-
-        # 3- or 4-field format: "<pid> <monotonic_sec> <token> [<boot_id>]"
-        if len(parts) >= 3:
-            try:
-                owner_mono = float(parts[1])
-                if math.isfinite(owner_mono) and owner_mono >= 0.0:
-                    if owner_mono > (cur_mono + 1.0):
-                        return True
-                    return (cur_mono - owner_mono) >= stale_secs
-            except ValueError:
-                pass
-            if pid_alive is True:
-                return False
-        elif len(parts) == 2 and pid_alive is True:
-            # Legacy 2-field "<pid> <epoch_sec>": live PID is respected; only fall back
-            # to directory age when PID liveness cannot be determined.
-            return False
-
-    # Fallback for missing/corrupt owner file or indeterminate PID liveness: directory age
-    try:
-        st = os.lstat(lock_dir)
-        if (time.time() - st.st_mtime) >= stale_secs:
-            return True
-    except OSError:
-        return False
-    return False
+    return log_rotate._rotate_lock_is_stale(
+        lock_dir,
+        stale_secs,
+        now=now,
+        proc_uptime_path=PROC_UPTIME_PATH,
+        proc_boot_id_path=PROC_BOOT_ID_PATH,
+        proc_root=PROC_ROOT,
+    )
 
 
 def _acquire_rotate_lock(log_path, stale_secs=None, wait_secs=None):
     """Acquire cross-process atomic mkdir lock beside log_path; recover stale locks safely."""
-    stale = LOG_ROTATE_LOCK_STALE_SECS if stale_secs is None else float(stale_secs)
-    wait = LOG_ROTATE_LOCK_WAIT_SECS if wait_secs is None else float(wait_secs)
-    if stale <= 0:
-        stale = 30.0
-    if wait < 0:
-        wait = 0.0
-
-    lock_dir = "%s.rotate.lock" % log_path
-    if os.path.islink(lock_dir):
-        return None
-
-    deadline = time.monotonic() + wait
-    attempt = 0
-    while True:
-        if os.path.islink(lock_dir):
-            return None
-        try:
-            os.mkdir(lock_dir, 0o700)
-            try:
-                os.chmod(lock_dir, 0o700)
-            except OSError:
-                pass
-            owner_path = os.path.join(lock_dir, "owner")
-            token = _generate_rotate_lock_token()
-            mono_sec = int(_read_monotonic_uptime())
-            boot_id = _read_boot_id() or "-"
-            try:
-                fd = os.open(
-                    owner_path,
-                    os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0),
-                    0o600,
-                )
-                try:
-                    os.fchmod(fd, 0o600)
-                    os.write(
-                        fd,
-                        ("%d %d %s %s\n" % (os.getpid(), mono_sec, token, boot_id)).encode("ascii"),
-                    )
-                finally:
-                    os.close(fd)
-            except OSError:
-                pass
-            return (lock_dir, token)
-        except FileExistsError:
-            if os.path.islink(lock_dir) or not os.path.isdir(lock_dir):
-                return None
-            if _rotate_lock_is_stale(lock_dir, stale):
-                attempt += 1
-                reclaim = "%s.reclaim.%d.%d" % (lock_dir, os.getpid(), attempt)
-                try:
-                    os.rename(lock_dir, reclaim)
-                except OSError:
-                    pass
-                else:
-                    shutil.rmtree(reclaim, ignore_errors=True)
-                    continue
-            if time.monotonic() >= deadline:
-                return None
-            time.sleep(0.05)
-        except OSError:
-            return None
-
-
-def _release_rotate_lock(lock_dir, expected_pid=None, expected_token=None):
-    """Release lock_dir only if owner file is not a symlink and matches pid + token."""
-    if not lock_dir or os.path.islink(lock_dir) or not os.path.isdir(lock_dir):
-        return False
-    if expected_pid is None:
-        expected_pid = os.getpid()
-    if not expected_token:
-        return False
-
-    owner_path = os.path.join(lock_dir, "owner")
-    parts = _read_owner_parts(owner_path)
-    if not parts or len(parts) < 3:
-        return False
-    if parts[0] != str(expected_pid) or parts[2] != str(expected_token):
-        return False
-
-    release_path = "%s.release.%s.%s" % (lock_dir, expected_pid, expected_token)
-    if os.path.islink(release_path):
-        return False
-    try:
-        os.rename(lock_dir, release_path)
-    except OSError:
-        return False
-    shutil.rmtree(release_path, ignore_errors=True)
-    return True
-
-
-def _copy_file_nofollow_0600(src_path, dst_path):
-    """Copy src_path to a new 0600 dst_path with O_NOFOLLOW; clean up dst_path on error."""
-    nofollow = getattr(os, "O_NOFOLLOW", 0)
-    src_fd = os.open(src_path, os.O_RDONLY | nofollow)
-    dst_fd = -1
-    try:
-        dst_fd = os.open(
-            dst_path,
-            os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow,
-            0o600,
-        )
-        while True:
-            chunk = os.read(src_fd, 65536)
-            if not chunk:
-                break
-            view = memoryview(chunk)
-            written = 0
-            while written < len(view):
-                n = os.write(dst_fd, view[written:])
-                if n <= 0:
-                    raise OSError("short write copying %s to %s" % (src_path, dst_path))
-                written += n
-        os.fchmod(dst_fd, 0o600)
-    except OSError:
-        if dst_fd >= 0:
-            try:
-                os.close(dst_fd)
-            except OSError:
-                pass
-            dst_fd = -1
-        try:
-            if not os.path.islink(dst_path) and os.path.lexists(dst_path):
-                os.unlink(dst_path)
-        except OSError:
-            pass
-        raise
-    finally:
-        if dst_fd >= 0:
-            os.close(dst_fd)
-        os.close(src_fd)
+    stale = LOG_ROTATE_LOCK_STALE_SECS if stale_secs is None else stale_secs
+    wait = LOG_ROTATE_LOCK_WAIT_SECS if wait_secs is None else wait_secs
+    return log_rotate._acquire_rotate_lock(
+        log_path,
+        stale_secs=stale,
+        wait_secs=wait,
+        proc_uptime_path=PROC_UPTIME_PATH,
+        proc_boot_id_path=PROC_BOOT_ID_PATH,
+        proc_root=PROC_ROOT,
+    )
 
 
 def rotate_log(
@@ -698,80 +462,21 @@ def rotate_log(
     lock_wait_secs=None,
 ):
     """Copy-truncate rotation guarded by a shared cross-process mkdir lock."""
-    path = log_path or LOG
-    limit = LOG_MAX_BYTES if max_bytes is None else max_bytes
-    backups = LOG_MAX_BACKUPS if max_backups is None else max_backups
-
-    if limit <= 0 or os.path.islink(path) or not os.path.isfile(path):
-        return False
-
-    try:
-        size = os.path.getsize(path)
-    except OSError:
-        return False
-
-    if size < limit:
-        return False
-
-    lock_handle = _acquire_rotate_lock(
-        path,
-        stale_secs=lock_stale_secs,
-        wait_secs=lock_wait_secs,
+    return log_rotate.rotate_log(
+        log_path=log_path or LOG,
+        max_bytes=LOG_MAX_BYTES if max_bytes is None else max_bytes,
+        max_backups=LOG_MAX_BACKUPS if max_backups is None else max_backups,
+        lock_stale_secs=(
+            LOG_ROTATE_LOCK_STALE_SECS if lock_stale_secs is None else lock_stale_secs
+        ),
+        lock_wait_secs=(
+            LOG_ROTATE_LOCK_WAIT_SECS if lock_wait_secs is None else lock_wait_secs
+        ),
+        copy_fn=_copy_file_nofollow_0600,
+        proc_uptime_path=PROC_UPTIME_PATH,
+        proc_boot_id_path=PROC_BOOT_ID_PATH,
+        proc_root=PROC_ROOT,
     )
-    if lock_handle is None:
-        return False
-    lock_dir, lock_token = lock_handle
-
-    try:
-        # Re-verify target and re-check size under the lock
-        if os.path.islink(path) or not os.path.isfile(path):
-            return False
-        try:
-            size = os.path.getsize(path)
-        except OSError:
-            return False
-        if size < limit:
-            return False
-
-        if backups > 0:
-            first = "%s.1" % path
-            if os.path.islink(first):
-                return False
-
-            tmp_path = "%s.1.tmp.%d.%d" % (path, os.getpid(), time.monotonic_ns())
-            try:
-                _copy_file_nofollow_0600(path, tmp_path)
-            except OSError:
-                return False
-
-            try:
-                if os.path.islink(first):
-                    os.unlink(tmp_path)
-                    return False
-
-                oldest = "%s.%d" % (path, backups)
-                if os.path.lexists(oldest) and not os.path.islink(oldest):
-                    os.unlink(oldest)
-                for i in range(backups - 1, 0, -1):
-                    src = "%s.%d" % (path, i)
-                    dst = "%s.%d" % (path, i + 1)
-                    if os.path.isfile(src) and not os.path.islink(src):
-                        if os.path.islink(dst):
-                            continue
-                        os.replace(src, dst)
-                os.replace(tmp_path, first)
-            except OSError:
-                try:
-                    if not os.path.islink(tmp_path) and os.path.lexists(tmp_path):
-                        os.unlink(tmp_path)
-                except OSError:
-                    pass
-                return False
-
-        os.truncate(path, 0)
-        return True
-    finally:
-        _release_rotate_lock(lock_dir, expected_pid=os.getpid(), expected_token=lock_token)
 
 
 def kmsg_fallback(msg, kmsg_path=None):

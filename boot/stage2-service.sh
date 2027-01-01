@@ -1323,7 +1323,11 @@ stage2_main() {
   done
 
   if _s2_prepare_deck_log; then
-    rotate_log "$STAGE2_DECK_LOG" "$LOG_MAX_BYTES" "$LOG_MAX_BACKUPS"
+    if command -v rotate_deck_log >/dev/null 2>&1; then
+      rotate_deck_log "$STAGE2_DECK_LOG" "$LOG_MAX_BYTES" "$LOG_MAX_BACKUPS" "${DECK_EXPECTED_UID:-0}"
+    else
+      rotate_log "$STAGE2_DECK_LOG" "$LOG_MAX_BYTES" "$LOG_MAX_BACKUPS"
+    fi
   else
     _s2_log "[STAGE2] WARNING: deck log untrusted (${TRUST_ERR:-untrusted log}); skipping rotation"
   fi

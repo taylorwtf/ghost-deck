@@ -572,6 +572,68 @@ rotate_log() {
   return "$_rot_rc"
 }
 
+# Rotate deck.log via the canonical chroot Python helper when chroot, mounts,
+# Python runtime, and log_rotate.py pass trust checks; fall back to the
+# early-boot shell rotate_log when pre-chroot or Python is unavailable.
+rotate_deck_log() {
+  _rdl_log="$1"
+  _rdl_max_bytes="${2:-$LOG_MAX_BYTES}"
+  _rdl_max_backups="${3:-$LOG_MAX_BACKUPS}"
+  _rdl_uid="${4:-${DECK_EXPECTED_UID:-0}}"
+  _rdl_stale="${5:-${LOG_ROTATE_LOCK_STALE_SECS:-30}}"
+  _rdl_wait="${6:-${LOG_ROTATE_LOCK_WAIT_SECS:-5}}"
+
+  [ -n "$_rdl_log" ] || return 0
+  [ ! -L "$_rdl_log" ] && [ -f "$_rdl_log" ] || return 0
+  case "$_rdl_max_bytes" in
+    ''|*[!0-9]*) return 0 ;;
+  esac
+  [ "$_rdl_max_bytes" -gt 0 ] || return 0
+  case "$_rdl_max_backups" in
+    ''|*[!0-9]*) _rdl_max_backups=3 ;;
+  esac
+  case "$_rdl_stale" in
+    ''|*[!0-9]*|0) _rdl_stale=30 ;;
+  esac
+  case "$_rdl_wait" in
+    ''|*[!0-9]*) _rdl_wait=5 ;;
+  esac
+
+  _rdl_size=$(get_size "$_rdl_log") || return 0
+  if [ "$_rdl_size" -lt "$_rdl_max_bytes" ]; then
+    return 0
+  fi
+
+  _rdl_ch="${CH%/}"
+  _rdl_helper="$_rdl_ch/root/deck/log_rotate.py"
+  _rdl_py="$_rdl_ch/usr/bin/python3"
+  _rdl_saved_trust_err="${TRUST_ERR:-}"
+  case "$_rdl_log" in
+    "$_rdl_ch"/*)
+      _rdl_rel="/${_rdl_log#"$_rdl_ch"/}"
+      if command -v chroot >/dev/null 2>&1 \
+        && [ -x "$_rdl_py" ] \
+        && is_mounted "$_rdl_ch/proc" \
+        && verify_chroot_paths "$_rdl_ch" "$_rdl_uid" \
+        && verify_trusted_script "$_rdl_helper" "$_rdl_uid"; then
+        TRUST_ERR="$_rdl_saved_trust_err"
+        chroot "$_rdl_ch" /usr/bin/python3 /root/deck/log_rotate.py "$_rdl_rel" \
+          --max-bytes "$_rdl_max_bytes" \
+          --max-backups "$_rdl_max_backups" \
+          --lock-stale-secs "$_rdl_stale" \
+          --lock-wait-secs "$_rdl_wait"
+        _rdl_rc=$?
+        if [ "$_rdl_rc" -ne 126 ] && [ "$_rdl_rc" -ne 127 ]; then
+          return "$_rdl_rc"
+        fi
+      fi
+      ;;
+  esac
+  TRUST_ERR="$_rdl_saved_trust_err"
+
+  rotate_log "$_rdl_log" "$_rdl_max_bytes" "$_rdl_max_backups" "$_rdl_stale" "$_rdl_wait"
+}
+
 prepare_host_log() {
   _phl_uid="${1:-${DECK_EXPECTED_UID:-0}}"
   verify_chroot_paths "$CH" "$_phl_uid" || return 1
@@ -603,7 +665,7 @@ boot_log() {
   _expected_uid="${2:-${DECK_EXPECTED_UID:-0}}"
   kmsg_log "$_msg"
   if prepare_host_log "$_expected_uid"; then
-    rotate_log "$HOST_LOG" "$LOG_MAX_BYTES" "$LOG_MAX_BACKUPS"
+    rotate_deck_log "$HOST_LOG" "$LOG_MAX_BYTES" "$LOG_MAX_BACKUPS" "$_expected_uid"
     ( umask 077 && printf '%s\n' "$_msg" >> "$HOST_LOG" )
   else
     kmsg_log "[BOOT] REFUSED host_log: $TRUST_ERR"
@@ -2034,7 +2096,7 @@ main_loop() {
       _ml_fail_chroot=0
 
       if prepare_host_log; then
-        rotate_log "$HOST_LOG" "$LOG_MAX_BYTES" "$LOG_MAX_BACKUPS"
+        rotate_deck_log "$HOST_LOG" "$LOG_MAX_BYTES" "$LOG_MAX_BACKUPS" "${DECK_EXPECTED_UID:-0}"
       fi
 
       if ! prep; then
