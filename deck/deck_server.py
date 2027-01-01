@@ -7,7 +7,7 @@ from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import urllib.error
 import urllib.request
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, parse_qsl, urlencode, urlparse
 
 LOGGER = logging.getLogger("deck_server")
 
@@ -117,6 +117,20 @@ HEARTBEAT_TIMEOUT = 2.0
 WEBHOOK_URL = os.environ.get("DECK_WEBHOOK_URL", "")
 HA_URL = "http://192.168.137.1:8123"  # operator-authoritative; old HA IPs are banned, do not reintroduce
 HA_MAP_PATH = "/map/?kiosk=1"
+_MAP_REDIRECT_STRIP_QUERY_KEYS = frozenset(("deck_token", "token"))
+
+
+def _build_map_redirect_location(request_path):
+    """Build a safe /map/?... redirect Location preserving non-auth query params."""
+    query = urlparse(request_path).query
+    params = [
+        (key, value)
+        for key, value in parse_qsl(query, keep_blank_values=True)
+        if key.lower() not in _MAP_REDIRECT_STRIP_QUERY_KEYS
+    ]
+    if not any(key.lower() == "kiosk" for key, _ in params):
+        params.append(("kiosk", "1"))
+    return "/map/?" + urlencode(params)
 HA_TOKEN_FILE = f"{DECK_DIR}/ha_token"
 MAP_CORE = f"{DECK_DIR}/amap_es56.js"  # apt-map core transpiled to chrome56 (esbuild); redeploy on HA core updates
 
@@ -7413,7 +7427,7 @@ class H(BaseHTTPRequestHandler):
             self.send_header("Cache-Control", "no-store")
             if authed_tok:
                 self.send_header("Set-Cookie", f"deck_token={authed_tok}; Path=/; SameSite=Strict")
-            self.send_header("Location", HA_MAP_PATH)
+            self.send_header("Location", _build_map_redirect_location(self.path))
             self.end_headers()
         elif path_only == "/api/wifi":
             node_id, ok_nid = _parse_node_id_query(self.path)
