@@ -4,6 +4,11 @@ import java.io.File;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import javax.xml.XMLConstants;
+import javax.xml.parsers.DocumentBuilderFactory;
+import org.w3c.dom.Document;
+import org.w3c.dom.Element;
+import org.w3c.dom.NodeList;
 
 /**
  * Pure-JVM unit tests and contract fixture emitter for {@link LumaDownsampler}
@@ -137,6 +142,9 @@ public final class OpticalBridgeContractTest {
 
         // 6. Hardened OpticalFrameWriter non-finite timestamp rejection
         runTimestampHardeningTests();
+
+        // 7. Manifest regression checks for .MainActivity translucent theme contract
+        runManifestRegressionTests();
     }
 
     private static void runDownsamplerHardeningTests() {
@@ -288,6 +296,78 @@ public final class OpticalBridgeContractTest {
         if (!rejectedCap) {
             throw new AssertionError("Expected IllegalArgumentException when maxDelayMs < initialDelayMs");
         }
+    }
+
+    private static void runManifestRegressionTests() throws Exception {
+        File manifestFile = resolveAndroidManifest();
+        String manifestText = new String(
+                Files.readAllBytes(manifestFile.toPath()), StandardCharsets.UTF_8);
+        if (manifestText.contains("Theme.NoDisplay")) {
+            throw new AssertionError(
+                    "AndroidManifest.xml must not use Theme.NoDisplay: " + manifestFile);
+        }
+
+        DocumentBuilderFactory dbf = DocumentBuilderFactory.newInstance();
+        dbf.setNamespaceAware(true);
+        dbf.setFeature(XMLConstants.FEATURE_SECURE_PROCESSING, true);
+        dbf.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
+        Document doc = dbf.newDocumentBuilder().parse(manifestFile);
+
+        final String androidNs = "http://schemas.android.com/apk/res/android";
+        NodeList activities = doc.getElementsByTagName("activity");
+        Element mainActivity = null;
+        for (int i = 0; i < activities.getLength(); i++) {
+            Element el = (Element) activities.item(i);
+            String name = el.getAttributeNS(androidNs, "name");
+            if (".MainActivity".equals(name)
+                    || "com.local.camera2bridge.MainActivity".equals(name)) {
+                mainActivity = el;
+                break;
+            }
+        }
+        if (mainActivity == null) {
+            throw new AssertionError(
+                    "AndroidManifest.xml is missing .MainActivity declaration: " + manifestFile);
+        }
+
+        String theme = mainActivity.getAttributeNS(androidNs, "theme");
+        if (!"@android:style/Theme.Translucent.NoTitleBar".equals(theme)) {
+            throw new AssertionError(
+                    ".MainActivity must declare android:theme=\"@android:style/Theme.Translucent.NoTitleBar\", found: "
+                            + theme);
+        }
+        if (theme.contains("Theme.NoDisplay")) {
+            throw new AssertionError(
+                    ".MainActivity must not use Theme.NoDisplay, found: " + theme);
+        }
+
+        String noHistory = mainActivity.getAttributeNS(androidNs, "noHistory");
+        if ("true".equalsIgnoreCase(noHistory.trim())) {
+            throw new AssertionError(
+                    ".MainActivity must not set android:noHistory=\"true\"");
+        }
+    }
+
+    private static File resolveAndroidManifest() {
+        File dir = new File(System.getProperty("user.dir")).getAbsoluteFile();
+        while (dir != null) {
+            File fromRepo = new File(dir, "deck/lab/optical_probe/android_helper/AndroidManifest.xml");
+            if (fromRepo.isFile()) {
+                return fromRepo;
+            }
+            if ("android_helper".equals(dir.getName())
+                    && dir.getParentFile() != null
+                    && "optical_probe".equals(dir.getParentFile().getName())) {
+                File localManifest = new File(dir, "AndroidManifest.xml");
+                if (localManifest.isFile()) {
+                    return localManifest;
+                }
+            }
+            dir = dir.getParentFile();
+        }
+        throw new AssertionError(
+                "Could not locate deck/lab/optical_probe/android_helper/AndroidManifest.xml from "
+                        + System.getProperty("user.dir"));
     }
 
     private static void assertEq(int expected, int actual, String msg) {

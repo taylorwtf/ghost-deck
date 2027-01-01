@@ -25,7 +25,9 @@ public final class MainActivity extends Activity {
         if (Build.VERSION.SDK_INT >= 23
                 && checkSelfPermission(Manifest.permission.CAMERA)
                         != PackageManager.PERMISSION_GRANTED) {
-            requestPermissions(new String[]{Manifest.permission.CAMERA}, REQ_CAMERA);
+            if (savedInstanceState == null) {
+                requestPermissions(new String[]{Manifest.permission.CAMERA}, REQ_CAMERA);
+            }
             return;
         }
         launchBridgeService();
