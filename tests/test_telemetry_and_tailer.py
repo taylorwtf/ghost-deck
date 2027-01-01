@@ -587,6 +587,88 @@ class TestTelemetryAndTailer(unittest.TestCase):
         os.unlink(self.alerts_path)
         self.assertEqual(deck_server.alerts_count(), 0)
 
+    def test_alerts_state_bounded_deque_and_single_pass_cached_export(self):
+        from collections import deque
+        from http.server import ThreadingHTTPServer
+        import urllib.request
+
+        orig_max = deck_server.ALERTS_MAX_IN_MEMORY
+        orig_token = deck_server.AUTH_TOKEN
+        token = "alerts-export-test-token-0123456789"
+        deck_server.ALERTS_MAX_IN_MEMORY = 10
+        deck_server.AUTH_TOKEN = token
+        deck_server._ALERTS_TAILER.reset()
+        try:
+            with open(self.alerts_path, "w", encoding="utf-8") as f:
+                for i in range(25):
+                    f.write(json.dumps({"ts": float(1000 + i), "id": f"a{i}"}) + "\n")
+            with open(self.acks_path, "w", encoding="utf-8") as f:
+                json.dump({"a20": "ACK"}, f)
+
+            self.assertEqual(deck_server.alerts_count(), 25)
+            self.assertIsInstance(deck_server._ALERTS_STATE["alerts"], deque)
+            self.assertEqual(deck_server._ALERTS_STATE["alerts"].maxlen, 10)
+            self.assertEqual(len(deck_server._ALERTS_STATE["alerts"]), 10)
+            self.assertEqual([a["id"] for a in deck_server._ALERTS_STATE["alerts"]], [f"a{i}" for i in range(15, 25)])
+
+            # Verify HTTP /api/alerts_export serves cached bytes in one pass per version
+            httpd = ThreadingHTTPServer(("127.0.0.1", 0), deck_server.H)
+            port = httpd.server_address[1]
+            thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+            thread.start()
+            try:
+                headers = {"Authorization": "Bearer " + token}
+                orig_dumps = deck_server.json.dumps
+                serialize_alerts_calls = []
+
+                def _spy_dumps(obj, *args, **kwargs):
+                    if isinstance(obj, dict) and "alerts" in obj:
+                        serialize_alerts_calls.append(len(obj["alerts"]))
+                    return orig_dumps(obj, *args, **kwargs)
+
+                with mock.patch.object(deck_server.json, "dumps", side_effect=_spy_dumps):
+                    req1 = urllib.request.Request(f"http://127.0.0.1:{port}/api/alerts_export", headers=headers)
+                    with urllib.request.urlopen(req1, timeout=5) as resp1:
+                        self.assertEqual(resp1.status, 200)
+                        raw1 = resp1.read()
+
+                    req2 = urllib.request.Request(f"http://127.0.0.1:{port}/api/alerts_export", headers=headers)
+                    with urllib.request.urlopen(req2, timeout=5) as resp2:
+                        self.assertEqual(resp2.status, 200)
+                        raw2 = resp2.read()
+
+                # Serialized alerts payload exactly once across both requests (cache hit on second)
+                self.assertEqual(serialize_alerts_calls, [10])
+                self.assertEqual(raw1, raw2)
+
+                parsed = json.loads(raw1.decode("utf-8"))
+                self.assertEqual(set(parsed.keys()), {"alerts", "acks", "sha256"})
+                self.assertEqual(len(parsed["alerts"]), 10)
+                self.assertEqual([a["id"] for a in parsed["alerts"]], [f"a{i}" for i in range(15, 25)])
+                self.assertEqual(parsed["acks"], {"a20": "ACK"})
+                expected_sha = hashlib.sha256(
+                    json.dumps({"alerts": parsed["alerts"], "acks": parsed["acks"]}, sort_keys=True).encode("utf-8")
+                ).hexdigest()
+                self.assertEqual(parsed["sha256"], expected_sha)
+                self.assertEqual(parsed, deck_server.alerts_export())
+
+                # Appending a new alert increments total count and invalidates cache
+                with open(self.alerts_path, "a", encoding="utf-8") as f:
+                    f.write(json.dumps({"ts": 1025.0, "id": "a25"}) + "\n")
+                self.assertEqual(deck_server.alerts_count(), 26)
+                req3 = urllib.request.Request(f"http://127.0.0.1:{port}/api/alerts_export", headers=headers)
+                with urllib.request.urlopen(req3, timeout=5) as resp3:
+                    parsed3 = json.loads(resp3.read().decode("utf-8"))
+                self.assertEqual([a["id"] for a in parsed3["alerts"]], [f"a{i}" for i in range(16, 26)])
+                self.assertNotEqual(parsed3["sha256"], parsed["sha256"])
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+        finally:
+            deck_server.ALERTS_MAX_IN_MEMORY = orig_max
+            deck_server.AUTH_TOKEN = orig_token
+            deck_server._ALERTS_TAILER.reset()
+
     def test_daemon_scan_is_cached_in_estate(self):
         deck_server.DAEMON_SCAN_TTL = 60.0
         with mock.patch.object(deck_server, "_scan_daemons", wraps=deck_server._scan_daemons) as m_scan:

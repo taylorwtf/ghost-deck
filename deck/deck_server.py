@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # deck_server.py - native-chroot telemetry server for TB-X704V deck
 # Serves /index.html on :8400 and /api/telemetry + /api/action. All values real sysfs/procfs.
-import base64, contextlib, datetime, errno, glob, hashlib, hmac, html, ipaddress, json, logging, math, os, re, secrets, select, shutil, signal, socket, sqlite3, stat, subprocess, sys, tempfile, threading, time
+import base64, contextlib, csv, datetime, errno, glob, hashlib, hmac, html, io, ipaddress, json, logging, math, os, re, secrets, select, shutil, signal, socket, sqlite3, stat, subprocess, sys, tempfile, threading, time
 from collections import OrderedDict, deque
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -1189,13 +1189,33 @@ def _gnss_line(line):
 _GNSS_TAILER = _JsonlTailer(_gnss_reset, _gnss_line)
 
 
-_ALERTS_STATE = {"line_count": 0, "alerts": []}
-_ALERTS_EXPORT_CACHE = {"version": None, "acks_json": None, "sha256": None}
+def _coerce_positive_int(val, default):
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        parsed = int(str(val).strip()) if isinstance(val, str) else int(val)
+    except (TypeError, ValueError):
+        return default
+    return parsed if parsed > 0 else default
+
+
+def _parse_positive_int_env(name, default):
+    return _coerce_positive_int(os.environ.get(name), default)
+
+
+_DEFAULT_ALERTS_MAX_IN_MEMORY = 5000
+ALERTS_MAX_IN_MEMORY = _parse_positive_int_env("DECK_ALERTS_MAX_IN_MEMORY", _DEFAULT_ALERTS_MAX_IN_MEMORY)
+_ALERTS_STATE = {"line_count": 0, "alerts": deque(maxlen=ALERTS_MAX_IN_MEMORY)}
+_ALERTS_EXPORT_CACHE = {"version": None, "acks_json": None, "sha256": None, "payload_bytes": None}
 _ALERTS_EXPORT_LOCK = threading.Lock()
 
 def _alerts_reset():
     _ALERTS_STATE["line_count"] = 0
-    _ALERTS_STATE["alerts"].clear()
+    max_alerts = _coerce_positive_int(ALERTS_MAX_IN_MEMORY, _DEFAULT_ALERTS_MAX_IN_MEMORY)
+    if isinstance(_ALERTS_STATE["alerts"], deque) and _ALERTS_STATE["alerts"].maxlen == max_alerts:
+        _ALERTS_STATE["alerts"].clear()
+    else:
+        _ALERTS_STATE["alerts"] = deque(maxlen=max_alerts)
 
 def _alerts_line(line):
     _ALERTS_STATE["line_count"] += 1
@@ -1367,6 +1387,65 @@ def vault(n=40):
 
 VAULT_VERIFY_CHUNK_SIZE = 65536
 VAULT_VERIFY_MAX_BYTES = 256 * 1024 * 1024  # 256 MiB upper cap for ring segment verification
+DOWNLOAD_CHUNK_SIZE = 65536
+
+
+def _content_disposition_attachment(filename):
+    safe = re.sub(r"[^A-Za-z0-9._-]", "_", str(filename or "download"))
+    if not safe or safe in (".", ".."):
+        safe = "download"
+    return 'attachment; filename="%s"' % safe
+
+
+def _open_confined_regular_file(root_dir, *rel_parts):
+    if not root_dir or not os.path.isdir(root_dir):
+        return None, None, "missing"
+    if not rel_parts:
+        return None, None, "invalid_path"
+    for part in rel_parts:
+        if not _is_valid_vault_name(part):
+            return None, None, "invalid_path"
+    base_real = os.path.realpath(root_dir)
+    cur = base_real
+    for part in rel_parts:
+        cur = os.path.join(cur, part)
+        if os.path.islink(cur):
+            return None, None, "invalid_path"
+        cur_real = os.path.realpath(cur)
+        try:
+            if os.path.commonpath([base_real, cur_real]) != base_real:
+                return None, None, "invalid_path"
+        except ValueError:
+            return None, None, "invalid_path"
+    cand_real = os.path.realpath(cur)
+    try:
+        if os.path.commonpath([base_real, cand_real]) != base_real:
+            return None, None, "invalid_path"
+    except ValueError:
+        return None, None, "invalid_path"
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(cand_real, flags)
+    except OSError as e:
+        if e.errno == errno.ELOOP:
+            return None, None, "invalid_path"
+        if e.errno in (errno.ENOENT, errno.ENOTDIR):
+            return None, None, "missing"
+        if e.errno == errno.EISDIR:
+            return None, None, "invalid_path"
+        return None, None, "io_error"
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            os.close(fd)
+            return None, None, "invalid_path"
+    except OSError:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        return None, None, "io_error"
+    return fd, st, None
 
 
 def _is_valid_vault_name(name):
@@ -1444,24 +1523,54 @@ def vault_verify(name, expect):
     ok = (expect == h) or (expect == h[:32]) or (expect == m)
     return {"ok": ok, "sha": h, "name": name}
 
-def alerts_export():
-    alerts, ver = _ALERTS_TAILER.sync(
-        ALERTS_JSONL,
-        lambda _exists, version: (list(_ALERTS_STATE["alerts"]), version),
-    )
+def _serialize_alerts_export_locked(version, acks, acks_json, alerts):
+    base_bytes = json.dumps({"alerts": alerts, "acks": acks}, sort_keys=True).encode("utf-8")
+    sha = hashlib.sha256(base_bytes).hexdigest()
+    payload_bytes = base_bytes[:-1] + (', "sha256": "%s"}' % sha).encode("utf-8")
+    _ALERTS_EXPORT_CACHE["version"] = version
+    _ALERTS_EXPORT_CACHE["acks_json"] = acks_json
+    _ALERTS_EXPORT_CACHE["sha256"] = sha
+    _ALERTS_EXPORT_CACHE["payload_bytes"] = payload_bytes
+    return sha, payload_bytes
+
+
+def alerts_export_bytes():
     acks = acks_get()
     acks_json = json.dumps(acks, sort_keys=True)
-    out = {"alerts": alerts, "acks": acks}
-    with _ALERTS_EXPORT_LOCK:
-        if _ALERTS_EXPORT_CACHE["version"] == ver and _ALERTS_EXPORT_CACHE["acks_json"] == acks_json:
-            sha = _ALERTS_EXPORT_CACHE["sha256"]
-        else:
-            sha = hashlib.sha256(json.dumps(out, sort_keys=True).encode()).hexdigest()
-            _ALERTS_EXPORT_CACHE["version"] = ver
-            _ALERTS_EXPORT_CACHE["acks_json"] = acks_json
-            _ALERTS_EXPORT_CACHE["sha256"] = sha
-    out["sha256"] = sha
-    return out
+
+    def _get(_exists, version):
+        with _ALERTS_EXPORT_LOCK:
+            if (
+                _ALERTS_EXPORT_CACHE["version"] == version
+                and _ALERTS_EXPORT_CACHE["acks_json"] == acks_json
+                and _ALERTS_EXPORT_CACHE["payload_bytes"] is not None
+            ):
+                return _ALERTS_EXPORT_CACHE["payload_bytes"]
+            alerts = list(_ALERTS_STATE["alerts"])
+            _, payload_bytes = _serialize_alerts_export_locked(version, acks, acks_json, alerts)
+            return payload_bytes
+
+    return _ALERTS_TAILER.sync(ALERTS_JSONL, _get)
+
+
+def alerts_export():
+    acks = acks_get()
+    acks_json = json.dumps(acks, sort_keys=True)
+
+    def _get(_exists, version):
+        alerts = list(_ALERTS_STATE["alerts"])
+        with _ALERTS_EXPORT_LOCK:
+            if (
+                _ALERTS_EXPORT_CACHE["version"] == version
+                and _ALERTS_EXPORT_CACHE["acks_json"] == acks_json
+                and _ALERTS_EXPORT_CACHE["sha256"] is not None
+            ):
+                sha = _ALERTS_EXPORT_CACHE["sha256"]
+            else:
+                sha, _ = _serialize_alerts_export_locked(version, acks, acks_json, alerts)
+        return {"alerts": alerts, "acks": acks, "sha256": sha}
+
+    return _ALERTS_TAILER.sync(ALERTS_JSONL, _get)
 
 def field_prov():
     d = _GNSS_TAILER.sync(
@@ -3548,20 +3657,6 @@ def _cleanup_stale_export_staging(base_dir, max_age_sec=_EXPORT_STAGING_MAX_AGE_
     return removed
 
 
-def _coerce_positive_int(val, default):
-    if val is None or isinstance(val, bool):
-        return default
-    try:
-        parsed = int(str(val).strip()) if isinstance(val, str) else int(val)
-    except (TypeError, ValueError):
-        return default
-    return parsed if parsed > 0 else default
-
-
-def _parse_positive_int_env(name, default):
-    return _coerce_positive_int(os.environ.get(name), default)
-
-
 EXPORT_MAX_BUNDLES = _parse_positive_int_env("DECK_EXPORT_MAX_BUNDLES", _DEFAULT_EXPORT_MAX_BUNDLES)
 EXPORT_MAX_BYTES = _parse_positive_int_env("DECK_EXPORT_MAX_BYTES", _DEFAULT_EXPORT_MAX_BYTES)
 
@@ -5209,27 +5304,25 @@ def get_s2_snapshot():
 
 def iter_csv_export(table, batch_size=None, node_id=None):
     limit = max(1, int(EXPORT_BATCH_ROWS if batch_size is None else batch_size))
-    try:
-        with contextlib.closing(s2_db()) as c:
-            has_node = table_has_column(c, table, "node_id")
-            if node_id is not None and has_node:
-                cur = c.execute("select * from %s where node_id=?" % table, (node_id,))
-            elif node_id is not None and node_id != get_local_node_id():
-                cur = c.execute("select * from %s where 1=0" % table)
-            else:
-                cur = c.execute("select * from %s" % table)
-            cols = [d[0] for d in cur.description]
-            yield ",".join(cols)
-            while True:
-                batch = cur.fetchmany(limit)
-                if not batch:
-                    break
-                yield "".join(
-                    "\n" + ",".join(str(x).replace(",", ";") for x in r)
-                    for r in batch
-                )
-    except Exception as e:
-        yield "# export unavailable: %s" % e
+    with contextlib.closing(s2_db()) as c:
+        has_node = table_has_column(c, table, "node_id")
+        if node_id is not None and has_node:
+            cur = c.execute("select * from %s where node_id=?" % table, (node_id,))
+        elif node_id is not None and node_id != get_local_node_id():
+            cur = c.execute("select * from %s where 1=0" % table)
+        else:
+            cur = c.execute("select * from %s" % table)
+        cols = [d[0] for d in cur.description]
+        hdr_buf = io.StringIO()
+        csv.writer(hdr_buf).writerow(cols)
+        yield hdr_buf.getvalue()
+        while True:
+            batch = cur.fetchmany(limit)
+            if not batch:
+                break
+            buf = io.StringIO()
+            csv.writer(buf).writerows(batch)
+            yield buf.getvalue()
 
 
 def csv_export(table, node_id=None):
@@ -5238,67 +5331,88 @@ def csv_export(table, node_id=None):
 
 def iter_geojson_export(batch_size=None, node_id=None):
     limit = max(1, int(EXPORT_BATCH_ROWS if batch_size is None else batch_size))
-    try:
-        with contextlib.closing(s2_db()) as c:
-            has_node = table_has_column(c, "gnss", "node_id")
-            local_nid = get_local_node_id()
-            if has_node:
-                if node_id is not None:
-                    cur = c.execute(
-                        "select ts,lat,lon,alt,sats,cn0,node_id from gnss where node_id=?",
-                        (node_id,),
-                    )
-                else:
-                    cur = c.execute("select ts,lat,lon,alt,sats,cn0,node_id from gnss")
-            elif node_id is not None and node_id != local_nid:
-                cur = c.execute("select ts,lat,lon,alt,sats,cn0 from gnss where 1=0")
-            else:
-                cur = c.execute("select ts,lat,lon,alt,sats,cn0 from gnss")
-
-            def _fmt_feature(row):
-                if has_node:
-                    ts, lat, lon, alt, sats, cn0, rnid = row
-                else:
-                    ts, lat, lon, alt, sats, cn0 = row
-                    rnid = local_nid
-                return json.dumps(
-                    {
-                        "type": "Feature",
-                        "geometry": {"type": "Point", "coordinates": [lon, lat]},
-                        "properties": {
-                            "ts": ts,
-                            "alt": alt,
-                            "sats": sats,
-                            "cn0": cn0,
-                            "node_id": rnid,
-                        },
-                    }
+    with contextlib.closing(s2_db()) as c:
+        has_node = table_has_column(c, "gnss", "node_id")
+        local_nid = get_local_node_id()
+        if has_node:
+            if node_id is not None:
+                cur = c.execute(
+                    "select ts,lat,lon,alt,sats,cn0,node_id from gnss where node_id=?",
+                    (node_id,),
                 )
+            else:
+                cur = c.execute("select ts,lat,lon,alt,sats,cn0,node_id from gnss")
+        elif node_id is not None and node_id != local_nid:
+            cur = c.execute("select ts,lat,lon,alt,sats,cn0 from gnss where 1=0")
+        else:
+            cur = c.execute("select ts,lat,lon,alt,sats,cn0 from gnss")
 
-            first_batch = cur.fetchmany(limit)
-            first_parts = [_fmt_feature(r) for r in first_batch]
-            yield '{"type": "FeatureCollection", "features": ['
-            first = True
-            if first_parts:
-                yield ", ".join(first_parts)
-                first = False
-            while first_batch:
-                batch = cur.fetchmany(limit)
-                if not batch:
-                    break
-                parts = []
-                for row in batch:
-                    feat = _fmt_feature(row)
-                    if first:
-                        parts.append(feat)
-                        first = False
-                    else:
-                        parts.append(", " + feat)
-                if parts:
-                    yield "".join(parts)
-            yield '], "meta": {"note": "coordinates only from live GNSS fixes; empty until fix feed exists"}}'
-    except Exception as e:
-        yield json.dumps({"type": "FeatureCollection", "features": [], "meta": {"err": str(e)}})
+        def _fmt_feature(row):
+            if has_node:
+                ts, lat, lon, alt, sats, cn0, rnid = row
+            else:
+                ts, lat, lon, alt, sats, cn0 = row
+                rnid = local_nid
+            return json.dumps(
+                {
+                    "type": "Feature",
+                    "geometry": {"type": "Point", "coordinates": [lon, lat]},
+                    "properties": {
+                        "ts": ts,
+                        "alt": alt,
+                        "sats": sats,
+                        "cn0": cn0,
+                        "node_id": rnid,
+                    },
+                }
+            )
+
+        first_batch = cur.fetchmany(limit)
+        first_parts = [_fmt_feature(r) for r in first_batch]
+        yield '{"type": "FeatureCollection", "features": ['
+        first = True
+        if first_parts:
+            yield ", ".join(first_parts)
+            first = False
+        while first_batch:
+            batch = cur.fetchmany(limit)
+            if not batch:
+                break
+            parts = []
+            for row in batch:
+                feat = _fmt_feature(row)
+                if first:
+                    parts.append(feat)
+                    first = False
+                else:
+                    parts.append(", " + feat)
+            if parts:
+                yield "".join(parts)
+        yield '], "meta": {"note": "coordinates only from live GNSS fixes; empty until fix feed exists"}}'
+
+
+def _prime_stream(gen):
+    try:
+        first = next(gen)
+    except StopIteration:
+        return iter(())
+    except Exception:
+        close_fn = getattr(gen, "close", None)
+        if callable(close_fn):
+            close_fn()
+        raise
+
+    def _chained():
+        try:
+            yield first
+            for chunk in gen:
+                yield chunk
+        finally:
+            close_fn = getattr(gen, "close", None)
+            if callable(close_fn):
+                close_fn()
+
+    return _chained()
 
 
 def geojson_export(node_id=None):
@@ -7093,6 +7207,41 @@ class H(BaseHTTPRequestHandler):
             close_fn = getattr(chunks, "close", None)
             if callable(close_fn):
                 close_fn()
+    def _send_confined_file(self, root_dirs, rel_parts, ctype, filename, err_body=b""):
+        last_err = "missing"
+        fd = None
+        st = None
+        for root_dir in root_dirs:
+            fd, st, err = _open_confined_regular_file(root_dir, *rel_parts)
+            if err is None:
+                break
+            last_err = err
+            if err == "invalid_path":
+                self._send(403, err_body)
+                return
+            if err == "io_error":
+                self._send_json_error(500, "internal server error")
+                return
+        if fd is None or st is None:
+            code = 403 if last_err == "invalid_path" else 404
+            self._send(code, err_body)
+            return
+        with os.fdopen(fd, "rb") as fh:
+            def _chunks():
+                while True:
+                    chunk = fh.read(DOWNLOAD_CHUNK_SIZE)
+                    if not chunk:
+                        break
+                    yield chunk
+            self._send_stream(
+                200,
+                _chunks(),
+                ctype,
+                extra_headers={
+                    "Content-Length": str(st.st_size),
+                    "Content-Disposition": _content_disposition_attachment(filename),
+                },
+            )
     def _send_json_error(self, code, message, key="error"):
         self._send(code, json.dumps({key: message}))
     def _send_file_range(self, fp):
@@ -7471,7 +7620,7 @@ class H(BaseHTTPRequestHandler):
         elif path_only == "/api/vault":
             self._send(200, json.dumps(vault()))
         elif path_only == "/api/alerts_export":
-            self._send(200, json.dumps(alerts_export()))
+            self._send(200, alerts_export_bytes())
         elif path_only == "/api/actlog":
             self._send(200, json.dumps(actlog_recent()))
         elif path_only == "/api/field_prov":
@@ -7481,25 +7630,71 @@ class H(BaseHTTPRequestHandler):
                 LOGGER.exception("API error on %s", path_only)
                 self._send_json_error(500, "internal server error")
         elif path_only.startswith("/ring/"):
-            name = os.path.basename(path_only)
-            if name.startswith("usb__"):
-                fp = os.path.join(USB_RING, name[5:])
-            else:
-                fp = os.path.join(RING_DIR, name)
-            try:
-                self._send(200, open(fp, "rb").read(), "application/octet-stream")
-            except Exception:
+            name = path_only[len("/ring/"):]
+            if not _is_valid_vault_name(name):
                 self._send(404, b"{}")
+                return
+            if name.startswith("usb__"):
+                target_name = name[5:]
+                if not _is_valid_vault_name(target_name):
+                    self._send(404, b"{}")
+                    return
+                search_dirs = (USB_RING,)
+            else:
+                target_name = name
+                search_dirs = (RING_DIR, USB_RING)
+            self._send_confined_file(
+                search_dirs,
+                (target_name,),
+                "application/octet-stream",
+                name,
+                err_body=b"{}",
+            )
         elif path_only.startswith("/api/export/"):
             node_id, ok_nid = _parse_node_id_query(self.path)
             if not ok_nid:
                 self._send(400, json.dumps({"ok": False, "err": "invalid_node_id"}))
                 return
             kind = path_only.split("/")[-1]
+            suffix = ("_%s" % node_id) if node_id else ""
             if kind == "geojson":
-                self._send_stream(200, iter_geojson_export(node_id=node_id), "application/geo+json")
+                try:
+                    stream = _prime_stream(iter_geojson_export(node_id=node_id))
+                except sqlite3.OperationalError:
+                    LOGGER.exception("API error on %s", path_only)
+                    self._send_json_error(503, "export unavailable")
+                    return
+                except Exception:
+                    LOGGER.exception("API error on %s", path_only)
+                    self._send_json_error(500, "internal server error")
+                    return
+                self._send_stream(
+                    200,
+                    stream,
+                    "application/geo+json",
+                    extra_headers={
+                        "Content-Disposition": _content_disposition_attachment("gnss%s.geojson" % suffix),
+                    },
+                )
             elif kind in ("wifi", "cells", "events", "gnss"):
-                self._send_stream(200, iter_csv_export(kind, node_id=node_id), "text/csv")
+                try:
+                    stream = _prime_stream(iter_csv_export(kind, node_id=node_id))
+                except sqlite3.OperationalError:
+                    LOGGER.exception("API error on %s", path_only)
+                    self._send_json_error(503, "export unavailable")
+                    return
+                except Exception:
+                    LOGGER.exception("API error on %s", path_only)
+                    self._send_json_error(500, "internal server error")
+                    return
+                self._send_stream(
+                    200,
+                    stream,
+                    "text/csv; charset=utf-8",
+                    extra_headers={
+                        "Content-Disposition": _content_disposition_attachment("%s%s.csv" % (kind, suffix)),
+                    },
+                )
             else:
                 self._send(404, b"{}")
         elif path_only.startswith("/fonts/"):
@@ -7565,20 +7760,21 @@ class H(BaseHTTPRequestHandler):
                 LOGGER.exception("API error on %s", path_only)
                 self._send_json_error(500, "internal server error")
         elif path_only.startswith("/api/exportfile"):
-            try:
-                q = parse_qs(urlparse(self.path).query)
-                d = q.get("dir", [""])[0]
-                t = q.get("table", [""])[0]
-                okd = d and all(c.isalnum() or c in "_-" for c in d)
-                okt = t and all(c.isalnum() or c in "_-" for c in t)
-                if not (okd and okt):
-                    self._send(404, b"")
-                    return
-                fp = os.path.join(EXPORT_DIR, d, "%s.csv" % t)
-                with open(fp, "rb") as fh:
-                    self._send(200, fh.read(), "text/csv; charset=utf-8")
-            except Exception:
+            q = parse_qs(urlparse(self.path).query)
+            d = q.get("dir", [""])[0]
+            t = q.get("table", [""])[0]
+            okd = d and all(c.isalnum() or c in "_-" for c in d)
+            okt = t and all(c.isalnum() or c in "_-" for c in t)
+            if not (okd and okt):
                 self._send(404, b"")
+                return
+            self._send_confined_file(
+                (EXPORT_DIR,),
+                (d, "%s.csv" % t),
+                "text/csv; charset=utf-8",
+                "%s_%s.csv" % (d, t),
+                err_body=b"",
+            )
         elif path_only.startswith("/api/contact"):
             try:
                 self.contact_api()

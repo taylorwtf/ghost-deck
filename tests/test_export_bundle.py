@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Unit and integration tests for collision-safe exports, error surfacing, atomic manifests, and supervisor retries."""
 
+import csv
 import hashlib
 import io
 import json
@@ -257,16 +258,22 @@ class TestExportBundle(unittest.TestCase):
                 req_wifi = urllib.request.Request(f"http://127.0.0.1:{port}/api/export/wifi", headers=headers)
                 with urllib.request.urlopen(req_wifi, timeout=5) as resp:
                     self.assertEqual(resp.status, 200)
-                    self.assertEqual(resp.headers.get("Content-Type"), "text/csv")
+                    self.assertEqual(resp.headers.get("Content-Type"), "text/csv; charset=utf-8")
+                    self.assertIn("attachment;", resp.headers.get("Content-Disposition", ""))
+                    self.assertIn('filename="wifi.csv"', resp.headers.get("Content-Disposition", ""))
                     wifi_body = resp.read().decode("utf-8")
                 self.assertEqual(wifi_body, deck_server.csv_export("wifi"))
-                self.assertIn("AP;0", wifi_body)
-                self.assertEqual(len(wifi_body.splitlines()), 10)
+                wifi_rows = list(csv.reader(io.StringIO(wifi_body)))
+                self.assertEqual(wifi_rows[0], ["bssid", "ssid"])
+                self.assertEqual(wifi_rows[1], ["aa:bb:cc:dd:ee:00", "AP,0"])
+                self.assertEqual(len(wifi_rows), 10)
 
                 req_geo = urllib.request.Request(f"http://127.0.0.1:{port}/api/export/geojson", headers=headers)
                 with urllib.request.urlopen(req_geo, timeout=5) as resp:
                     self.assertEqual(resp.status, 200)
                     self.assertEqual(resp.headers.get("Content-Type"), "application/geo+json")
+                    self.assertIn("attachment;", resp.headers.get("Content-Disposition", ""))
+                    self.assertIn('filename="gnss.geojson"', resp.headers.get("Content-Disposition", ""))
                     geo_body = resp.read().decode("utf-8")
                 self.assertEqual(geo_body, deck_server.geojson_export())
                 parsed = json.loads(geo_body)
@@ -279,7 +286,8 @@ class TestExportBundle(unittest.TestCase):
                 req_empty = urllib.request.Request(f"http://127.0.0.1:{port}/api/export/events", headers=headers)
                 with urllib.request.urlopen(req_empty, timeout=5) as resp:
                     self.assertEqual(resp.status, 200)
-                    self.assertEqual(resp.read().decode("utf-8"), "ts,src,kind,data")
+                    empty_rows = list(csv.reader(io.StringIO(resp.read().decode("utf-8"))))
+                    self.assertEqual(empty_rows, [["ts", "src", "kind", "data"]])
         finally:
             httpd.shutdown()
             httpd.server_close()
@@ -694,6 +702,205 @@ class TestExportBundle(unittest.TestCase):
         finally:
             httpd.shutdown()
             httpd.server_close()
+
+    def test_live_csv_export_rfc4180_quoting_and_sql_null_roundtrip(self):
+        conn = sqlite3.connect(self.db_path)
+        conn.execute("CREATE TABLE wifi (bssid TEXT, ssid TEXT, note TEXT)")
+        expected_rows = [
+            ("aa:bb:cc:dd:ee:01", "Cafe, Guest", None),
+            ("aa:bb:cc:dd:ee:02", 'Quote "AP" Name', "line1\nline2"),
+            ("aa:bb:cc:dd:ee:03", "CRLF\r\nSSID", 'a,"b"\nc'),
+        ]
+        conn.executemany("INSERT INTO wifi VALUES (?, ?, ?)", expected_rows)
+        conn.commit()
+        conn.close()
+
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), deck_server.H)
+        port = httpd.server_address[1]
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        try:
+            headers = {"Authorization": "Bearer " + self.token}
+            with mock.patch.object(deck_server, "EXPORT_BATCH_ROWS", 2):
+                req = urllib.request.Request(f"http://127.0.0.1:{port}/api/export/wifi", headers=headers)
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    self.assertEqual(resp.status, 200)
+                    self.assertEqual(resp.headers.get("Content-Type"), "text/csv; charset=utf-8")
+                    body = resp.read().decode("utf-8")
+            parsed = list(csv.reader(io.StringIO(body)))
+            self.assertEqual(parsed[0], ["bssid", "ssid", "note"])
+            self.assertEqual(
+                parsed[1:],
+                [
+                    ["aa:bb:cc:dd:ee:01", "Cafe, Guest", ""],
+                    ["aa:bb:cc:dd:ee:02", 'Quote "AP" Name', "line1\nline2"],
+                    ["aa:bb:cc:dd:ee:03", "CRLF\r\nSSID", 'a,"b"\nc'],
+                ],
+            )
+            self.assertNotIn("None", body)
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+    def test_live_export_endpoints_fail_fast_with_http_5xx_json_on_db_errors(self):
+        # Empty DB with no tables triggers sqlite3.OperationalError before HTTP 200 headers
+        _create_export_db(self.db_path, tables=())
+
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), deck_server.H)
+        port = httpd.server_address[1]
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        try:
+            headers = {"Authorization": "Bearer " + self.token}
+            for kind in ("wifi", "geojson"):
+                req = urllib.request.Request(f"http://127.0.0.1:{port}/api/export/{kind}", headers=headers)
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(req, timeout=5)
+                self.assertIn(ctx.exception.code, (500, 503))
+                err_body = json.loads(ctx.exception.read().decode("utf-8"))
+                self.assertIn("error", err_body)
+                ctx.exception.close()
+
+            with mock.patch.object(deck_server, "s2_db", side_effect=RuntimeError("db offline")):
+                for kind in ("cells", "geojson"):
+                    req = urllib.request.Request(f"http://127.0.0.1:{port}/api/export/{kind}", headers=headers)
+                    with self.assertRaises(urllib.error.HTTPError) as ctx:
+                        urllib.request.urlopen(req, timeout=5)
+                    self.assertEqual(ctx.exception.code, 500)
+                    err_body = json.loads(ctx.exception.read().decode("utf-8"))
+                    self.assertIn("error", err_body)
+                    ctx.exception.close()
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+    def test_confined_streaming_downloads_ring_and_exportfile(self):
+        ring_dir = os.path.join(self.tmpdir, "ring")
+        usb_ring = os.path.join(self.tmpdir, "usb_ring")
+        outside_dir = os.path.join(self.tmpdir, "outside")
+        os.makedirs(ring_dir, exist_ok=True)
+        os.makedirs(usb_ring, exist_ok=True)
+        os.makedirs(outside_dir, exist_ok=True)
+        os.makedirs(self.export_dir, exist_ok=True)
+
+        secret_file = os.path.join(outside_dir, "secret.txt")
+        with open(secret_file, "wb") as fh:
+            fh.write(b"TOP-SECRET-OUTSIDE-DATA")
+
+        # Multi-megabyte regular files
+        big_ring_bytes = os.urandom(1024) * 2048  # 2 MiB
+        ring_file = os.path.join(ring_dir, "big_capture.dlf")
+        with open(ring_file, "wb") as fh:
+            fh.write(big_ring_bytes)
+
+        usb_bytes = b"USB-RING-PAYLOAD" * 10000
+        usb_file = os.path.join(usb_ring, "usb_seg.dlf")
+        with open(usb_file, "wb") as fh:
+            fh.write(usb_bytes)
+
+        bundle_dir = os.path.join(self.export_dir, "20261217_120000")
+        os.makedirs(bundle_dir, exist_ok=True)
+        big_csv_bytes = (b"bssid,ssid\n" + (b"aa:bb:cc:dd:ee:ff,ghost_deck_ap\n" * 65536))  # ~2 MiB
+        with open(os.path.join(bundle_dir, "wifi.csv"), "wb") as fh:
+            fh.write(big_csv_bytes)
+
+        # Symlinks and non-regular files to reject
+        os.symlink(secret_file, os.path.join(ring_dir, "leak.dlf"))
+        os.symlink(secret_file, os.path.join(usb_ring, "usb_leak.dlf"))
+        os.symlink(secret_file, os.path.join(bundle_dir, "leak.csv"))
+        os.symlink(outside_dir, os.path.join(self.export_dir, "20261217_999999"))
+        with open(os.path.join(outside_dir, "evil.csv"), "wb") as fh:
+            fh.write(b"evil,data\n")
+        os.makedirs(os.path.join(ring_dir, "subdir.dlf"), exist_ok=True)
+        fifo_path = os.path.join(ring_dir, "pipe.dlf")
+        os.mkfifo(fifo_path)
+
+        orig_ring = deck_server.RING_DIR
+        orig_usb = deck_server.USB_RING
+        deck_server.RING_DIR = ring_dir
+        deck_server.USB_RING = usb_ring
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), deck_server.H)
+        port = httpd.server_address[1]
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        try:
+            headers = {"Authorization": "Bearer " + self.token}
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always", ResourceWarning)
+
+                # 1. Multi-MiB /ring/<name> download
+                req_ring = urllib.request.Request(f"http://127.0.0.1:{port}/ring/big_capture.dlf", headers=headers)
+                with urllib.request.urlopen(req_ring, timeout=10) as resp:
+                    self.assertEqual(resp.status, 200)
+                    self.assertEqual(resp.headers.get("Content-Length"), str(len(big_ring_bytes)))
+                    self.assertEqual(
+                        resp.headers.get("Content-Disposition"),
+                        'attachment; filename="big_capture.dlf"',
+                    )
+                    self.assertEqual(resp.read(), big_ring_bytes)
+
+                # 2. /ring/usb__<name> download
+                req_usb = urllib.request.Request(f"http://127.0.0.1:{port}/ring/usb__usb_seg.dlf", headers=headers)
+                with urllib.request.urlopen(req_usb, timeout=10) as resp:
+                    self.assertEqual(resp.status, 200)
+                    self.assertEqual(resp.headers.get("Content-Length"), str(len(usb_bytes)))
+                    self.assertEqual(
+                        resp.headers.get("Content-Disposition"),
+                        'attachment; filename="usb__usb_seg.dlf"',
+                    )
+                    self.assertEqual(resp.read(), usb_bytes)
+
+                # 3. Multi-MiB /api/exportfile download
+                req_exp = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/exportfile?dir=20261217_120000&table=wifi",
+                    headers=headers,
+                )
+                with urllib.request.urlopen(req_exp, timeout=10) as resp:
+                    self.assertEqual(resp.status, 200)
+                    self.assertEqual(resp.headers.get("Content-Type"), "text/csv; charset=utf-8")
+                    self.assertEqual(resp.headers.get("Content-Length"), str(len(big_csv_bytes)))
+                    self.assertEqual(
+                        resp.headers.get("Content-Disposition"),
+                        'attachment; filename="20261217_120000_wifi.csv"',
+                    )
+                    self.assertEqual(resp.read(), big_csv_bytes)
+
+                # 4. Symlinks & non-regular files must be rejected with 403/404 and never leak external bytes
+                for bad_path in (
+                    "/ring/leak.dlf",
+                    "/ring/usb__usb_leak.dlf",
+                    "/ring/subdir.dlf",
+                    "/ring/pipe.dlf",
+                    "/api/exportfile?dir=20261217_120000&table=leak",
+                    "/api/exportfile?dir=20261217_999999&table=evil",
+                ):
+                    req_bad = urllib.request.Request(f"http://127.0.0.1:{port}{bad_path}", headers=headers)
+                    with self.assertRaises(urllib.error.HTTPError, msg=bad_path) as ctx:
+                        urllib.request.urlopen(req_bad, timeout=5)
+                    self.assertIn(ctx.exception.code, (403, 404), bad_path)
+                    body = ctx.exception.read()
+                    self.assertNotIn(b"TOP-SECRET-OUTSIDE-DATA", body)
+                    self.assertNotIn(b"evil,data", body)
+                    ctx.exception.close()
+
+                # 5. Missing files return 404
+                for missing_path in (
+                    "/ring/does_not_exist.dlf",
+                    "/api/exportfile?dir=20261217_120000&table=missing",
+                ):
+                    req_miss = urllib.request.Request(f"http://127.0.0.1:{port}{missing_path}", headers=headers)
+                    with self.assertRaises(urllib.error.HTTPError, msg=missing_path) as ctx:
+                        urllib.request.urlopen(req_miss, timeout=5)
+                    self.assertEqual(ctx.exception.code, 404, missing_path)
+                    ctx.exception.close()
+
+            res_warnings = [w for w in caught if issubclass(w.category, ResourceWarning)]
+            self.assertEqual(res_warnings, [])
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+            deck_server.RING_DIR = orig_ring
+            deck_server.USB_RING = orig_usb
 
 
 class TestSupervisorDailyExport(unittest.TestCase):
