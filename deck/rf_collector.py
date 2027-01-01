@@ -402,16 +402,18 @@ WIFISCAN_PATHS = (
 )
 WIFISCAN_LAST = {}
 WIFISCAN_MAX_FUTURE_S = 120
+WIFISCAN_MAX_BYTES = 256 * 1024
 
 def wifiscan_poll(db, oui, st):
     # Native helper writes scan rows to its private dir; boot hook binds it at
     # /data/adb/edge-core/wifiscan/. Rows: [ssid, bssid, level, channel, frequency, capabilities]
     for path in WIFISCAN_PATHS:
         try:
-            with open(path) as fh:
-                stat = os.fstat(fh.fileno())
-                file_sig = (stat.st_mtime_ns, stat.st_size)
-                doc = json.load(fh)
+            doc, file_sig = trusted_io.read_trusted_json_with_stat(
+                path,
+                max_bytes=WIFISCAN_MAX_BYTES,
+                require_root_owner=False,
+            )
         except Exception:
             continue
         if not isinstance(doc, dict):
