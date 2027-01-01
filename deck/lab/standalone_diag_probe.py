@@ -1295,6 +1295,8 @@ class StandaloneDiagProbe:
             enabled=config.enable_iptables_guard,
         )
         self._captured_frames: Dict[str, object] = _empty_frame_stats()
+        self._bridge_log_path: Optional[str] = None
+        self._bridge_reader_thread: Optional[threading.Thread] = None
 
     def _register_child(self, proc: subprocess.Popen) -> None:
         with self._children_lock:
@@ -1308,6 +1310,10 @@ class StandaloneDiagProbe:
             self._children.clear()
         for proc in reversed(children):
             terminate_process_group(proc)
+        reader = self._bridge_reader_thread
+        if reader is not None and reader.is_alive():
+            reader.join(timeout=1.0)
+        self._bridge_reader_thread = None
 
     def request_stop(self, signum: Optional[int] = None, _frame: object = None) -> None:
         self._stop_event.set()
@@ -1341,21 +1347,61 @@ class StandaloneDiagProbe:
                 pending_input = None
 
     def _wait_for_bridge_ready(self, proc: subprocess.Popen) -> bool:
-        """Wait for adb_bridge readiness banner or loopback TCP listen."""
+        """Wait for adb_bridge readiness banner or loopback TCP listen, logging bridge output."""
         ready_event = threading.Event()
+        bridge_log_path: Optional[str] = None
+        log_cap_bytes = (
+            self.config.ring_cap_bytes
+            if self.config.ring_cap_bytes > 0
+            else 10 * 1024 * 1024
+        )
+        if not self.config.quiet:
+            log_dir = self._resolve_capture_log_dir()
+            try:
+                os.makedirs(log_dir, exist_ok=True)
+                ts = time.strftime("%Y%m%d_%H%M%S", time.gmtime())
+                candidate = os.path.join(log_dir, f"adb_bridge_{ts}.log")
+                if not os.path.islink(candidate):
+                    bridge_log_path = candidate
+            except OSError:
+                bridge_log_path = None
+        self._bridge_log_path = bridge_log_path
 
         def _drain_stdout() -> None:
             if proc.stdout is None:
                 return
+            log_fh = None
+            bytes_written = 0
+            if bridge_log_path is not None:
+                try:
+                    log_fh = open(bridge_log_path, "wb")
+                except OSError:
+                    log_fh = None
             try:
                 for raw_line in iter(proc.stdout.readline, b""):
+                    if log_fh is not None and bytes_written < log_cap_bytes:
+                        try:
+                            chunk = raw_line[: max(0, log_cap_bytes - bytes_written)]
+                            if chunk:
+                                log_fh.write(chunk)
+                                log_fh.flush()
+                                bytes_written += len(chunk)
+                        except OSError:
+                            pass
                     line = raw_line.decode("utf-8", "replace").strip()
                     if DEFAULT_BRIDGE_READY_BANNER in line:
                         ready_event.set()
             except OSError:
                 pass
+            finally:
+                if log_fh is not None:
+                    try:
+                        log_fh.close()
+                    except OSError:
+                        pass
 
         reader = threading.Thread(target=_drain_stdout, daemon=True)
+        self._bridge_reader_thread = reader
         reader.start()
 
         if self._stop_event.is_set():
@@ -1797,6 +1843,7 @@ class StandaloneDiagProbe:
                     bind_check["listening_addresses"]
                 )
             report["bridge_freshness"] = bridge_freshness
+            report["bridge_log_path"] = self._bridge_log_path
             ring_files = (
                 [
                     name

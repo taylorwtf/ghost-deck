@@ -68,6 +68,7 @@ if __package__ in (None, ""):  # pragma: no cover - direct chroot script executi
         GRADUATION_CRITERIA,
         LabInstanceLock,
         MAX_DURATION_S,
+        MAX_SOAK_DURATION_S,
         MIN_DURATION_S,
         MODULE_NAME,
         RotatingJsonlWriter,
@@ -130,6 +131,7 @@ else:
         GRADUATION_CRITERIA,
         LabInstanceLock,
         MAX_DURATION_S,
+        MAX_SOAK_DURATION_S,
         MIN_DURATION_S,
         MODULE_NAME,
         RotatingJsonlWriter,
@@ -177,16 +179,21 @@ def is_env_opt_in_enabled(env: Optional[Mapping[str, str]] = None) -> bool:
     return source.get(ENV_OPT_IN, "").strip() == "1"
 
 
-def validate_duration(duration_s: float) -> Tuple[bool, str]:
-    """Validate deadman duration is strictly within 1..300 seconds."""
+def validate_duration(
+    duration_s: float,
+    *,
+    soak_hold: bool = False,
+) -> Tuple[bool, str]:
+    """Validate deadman duration is within 1..300s (or 1..1800s in soak-hold mode)."""
     try:
         val = float(duration_s)
     except (TypeError, ValueError):
         return False, f"{STANDBY_INVALID_DURATION}:non_numeric"
-    if val < MIN_DURATION_S or val > MAX_DURATION_S:
+    max_allowed = MAX_SOAK_DURATION_S if soak_hold else MAX_DURATION_S
+    if val < MIN_DURATION_S or val > max_allowed:
         return (
             False,
-            f"{STANDBY_INVALID_DURATION}:must_be_between_{MIN_DURATION_S}_and_{MAX_DURATION_S}s",
+            f"{STANDBY_INVALID_DURATION}:must_be_between_{MIN_DURATION_S}_and_{max_allowed}s",
         )
     return True, "OK"
 
@@ -195,6 +202,7 @@ def validate_duration(duration_s: float) -> Tuple[bool, str]:
 class ProbeConfig:
     stage2_active: bool = False
     duration_s: int = DEFAULT_DURATION_S
+    soak_hold: bool = False
     wg_iface: str = DEFAULT_WG_IFACE
     wg_peer_iface: str = DEFAULT_WG_PEER_IFACE
     wg_local_cidr: str = DEFAULT_WG_LOCAL_CIDR
@@ -327,6 +335,8 @@ def run_probe(
     wg_runner: Callable[..., Dict[str, Any]] = run_wireguard_stage2,
     htb_runner: Callable[..., Dict[str, Any]] = run_htb_stage2,
     peer_server_starter: Callable[..., Dict[str, Any]] = start_peer_http_server,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    clock_fn: Callable[[], float] = time.monotonic,
 ) -> Dict[str, Any]:
     """Execute Stage 1 (always read-only) and optionally gated Stage 2."""
     paths = config.resolved_paths(env=env)
@@ -352,7 +362,10 @@ def run_probe(
 
     # Validate duration bounds and remote peer flags upfront whenever Stage 2 is requested.
     if config.stage2_active:
-        dur_ok, dur_reason = validate_duration(config.duration_s)
+        dur_ok, dur_reason = validate_duration(
+            config.duration_s,
+            soak_hold=config.soak_hold,
+        )
         if not dur_ok:
             base_report["status"] = "STANDBY"
             base_report["reason"] = dur_reason
@@ -497,9 +510,12 @@ def run_probe(
             ip_path=ip_path or "ip",
             tc_path=tc_path or "tc",
         )
+        watchdog_duration_s = (
+            float(config.duration_s) + 15.0 if config.soak_hold else float(config.duration_s)
+        )
         teardown_mgr = TeardownManager(
             teardown_plan,
-            duration_s=config.duration_s,
+            duration_s=watchdog_duration_s,
             runtime_dir=paths["runtime_dir"],
             run_cmd=run_cmd,
             install_signals=config.install_signals,
@@ -510,6 +526,8 @@ def run_probe(
         peer_server_result: Optional[Dict[str, Any]] = None
         htb_result: Optional[Dict[str, Any]] = None
         watchdog_pid: Optional[int] = None
+        soak_hold_elapsed_s: Optional[float] = None
+        stage2_start = clock_fn()
 
         try:
             watchdog_pid = teardown_mgr.arm()
@@ -601,6 +619,22 @@ def run_probe(
                     if root_kind != teardown_plan.htb_restore_kind:
                         teardown_plan.htb_restore_kind = root_kind
                         teardown_mgr.sync_plan()
+
+                # In soak-hold mode, keep the persistent WireGuard interface and
+                # HTB qdisc active until duration_s elapses so external monitors
+                # can observe Android netd route/qdisc drift before teardown.
+                if (
+                    config.soak_hold
+                    and isinstance(htb_result, dict)
+                    and htb_result.get("status") == "VERIFIED"
+                ):
+                    hold_deadline = stage2_start + float(config.duration_s)
+                    while True:
+                        remaining = hold_deadline - clock_fn()
+                        if remaining <= 0.0:
+                            break
+                        sleep_fn(min(1.0, remaining))
+                    soak_hold_elapsed_s = round(max(0.0, clock_fn() - stage2_start), 2)
             else:
                 wg_reason = (
                     str(wg_result.get("reason") or "STANDBY")
@@ -667,6 +701,8 @@ def run_probe(
             "status": s2_status,
             "reason": s2_reason,
             "executed": True,
+            "soak_hold": bool(config.soak_hold),
+            "soak_hold_elapsed_s": soak_hold_elapsed_s,
             "watchdog_pid": watchdog_pid,
             "wireguard": wg_result,
             "peer_server": peer_server_result,
@@ -710,7 +746,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=DEFAULT_DURATION_S,
         help=(
             f"Mandatory bounded deadman teardown duration in seconds "
-            f"(default: {DEFAULT_DURATION_S}, max: {MAX_DURATION_S})."
+            f"(default: {DEFAULT_DURATION_S}, max: {MAX_DURATION_S}, "
+            f"or up to {MAX_SOAK_DURATION_S} with --soak-hold)."
+        ),
+    )
+    parser.add_argument(
+        "--soak-hold",
+        action="store_true",
+        help=(
+            f"Keep persistent wg-lab0 and HTB qdisc active for --duration "
+            f"(up to {MAX_SOAK_DURATION_S}s) before teardown so netd drift can be monitored."
         ),
     )
     parser.add_argument(
@@ -809,6 +854,7 @@ def main(
     cfg = ProbeConfig(
         stage2_active=bool(args.stage2_active),
         duration_s=int(args.duration),
+        soak_hold=bool(args.soak_hold),
         wg_iface=str(args.wg_iface),
         wg_local_cidr=str(args.wg_local_cidr),
         wg_peer_cidr=str(args.wg_peer_cidr),
