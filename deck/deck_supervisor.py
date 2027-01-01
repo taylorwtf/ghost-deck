@@ -80,6 +80,25 @@ BATTERY_SHED_UI_PCT = 15
 BATTERY_SHED_DAEMONS_PCT = 8
 BATTERY_RESTORE_PCT = 22
 
+SHED_REAP_DEFAULT_GRACE = 3.0
+SHED_REAP_MAX_GRACE = 5.0
+SHED_REAP_POLL_INTERVAL = 0.25
+
+
+def _parse_reap_grace(raw, default=SHED_REAP_DEFAULT_GRACE, max_grace=SHED_REAP_MAX_GRACE):
+    grace = _parse_positive_timeout(raw, default=default)
+    return min(grace, max_grace)
+
+
+SHED_REAP_GRACE = _parse_reap_grace(
+    os.environ.get("DECK_SHED_REAP_GRACE"),
+    default=SHED_REAP_DEFAULT_GRACE,
+    max_grace=SHED_REAP_MAX_GRACE,
+)
+SHED_STATE_PATH = os.environ.get(
+    "DECK_SHED_STATE_PATH", "/run/deck/battery_shed_state.json"
+)
+
 INPUT_DEVICES_PATH = os.environ.get(
     "DECK_INPUT_DEVICES_PATH", "/proc/bus/input/devices"
 )
@@ -947,7 +966,154 @@ last_export_attempt = None
 EXPORT_RETRY_COOLDOWN = 60.0
 DAEMONS = [os.path.join(DECK, rel) for rel in CORE_DAEMON_REL]
 _REFUSAL_STATE = {}
-_BATTERY_SHED_STATE = {"shed_ui": False, "shed_daemons": False}
+_BATTERY_SHED_STATE = {}
+
+
+def verify_trusted_shed_state_file(state_path, expected_uid=0, create_parent=False):
+    """Verify the tmpfs shed-state directory and file are trusted (fail-closed)."""
+    if not state_path:
+        return False, "empty shed state path"
+    parent = os.path.dirname(state_path)
+    if not parent:
+        return False, "empty shed state directory"
+    if create_parent and not os.path.lexists(parent):
+        grandparent = os.path.dirname(parent)
+        ok, err = verify_trusted_dir(grandparent, expected_uid=expected_uid)
+        if not ok:
+            return False, "shed state grandparent %s" % err
+        try:
+            os.mkdir(parent, 0o700)
+        except FileExistsError:
+            pass
+        except OSError as exc:
+            return False, "failed to create shed state directory %s: %s" % (parent, exc)
+    ok, err = verify_trusted_dir(parent, expected_uid=expected_uid)
+    if not ok:
+        return False, "shed state parent %s" % err
+    try:
+        st = os.lstat(state_path)
+    except FileNotFoundError:
+        return True, ""
+    except OSError as exc:
+        return False, "failed to stat shed state %s: %s" % (state_path, exc)
+    if stat.S_ISLNK(st.st_mode):
+        return False, "shed state %s is a symlink" % state_path
+    if not stat.S_ISREG(st.st_mode):
+        return False, "shed state %s is not a regular file" % state_path
+    if expected_uid is not None and st.st_uid != expected_uid:
+        return False, "shed state %s owned by uid %d (expected %d)" % (
+            state_path,
+            st.st_uid,
+            expected_uid,
+        )
+    mode = stat.S_IMODE(st.st_mode)
+    if (mode & 0o022) != 0:
+        return False, "shed state %s has unsafe mode %04o (group/world-writable)" % (
+            state_path,
+            mode,
+        )
+    return True, ""
+
+
+def _load_shed_state(state_path, expected_uid=0):
+    """Load persisted shed flags from a trusted tmpfs file; fail safe to in-memory state."""
+    if not state_path:
+        return None, ""
+    ok, err = verify_trusted_shed_state_file(
+        state_path, expected_uid=expected_uid, create_parent=False
+    )
+    if not ok:
+        return None, err
+    if not os.path.lexists(state_path):
+        return None, ""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    fd = -1
+    try:
+        fd = os.open(state_path, flags)
+        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            fd = -1
+            data = json.load(fh)
+    except (OSError, ValueError, TypeError) as exc:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        return None, "failed to read shed state %s: %s" % (state_path, exc)
+    if not isinstance(data, dict):
+        return None, "invalid shed state payload in %s" % state_path
+    shed_ui = data.get("shed_ui", False)
+    shed_daemons = data.get("shed_daemons", False)
+    if not isinstance(shed_ui, bool) or not isinstance(shed_daemons, bool):
+        return None, "invalid shed state flag types in %s" % state_path
+    return {"shed_ui": shed_ui, "shed_daemons": shed_daemons}, ""
+
+
+def _save_shed_state(state_path, shed_state, expected_uid=0):
+    """Atomically persist active shed flags to a trusted tmpfs file."""
+    if not state_path:
+        return False, ""
+    ok, err = verify_trusted_shed_state_file(
+        state_path, expected_uid=expected_uid, create_parent=True
+    )
+    if not ok:
+        return False, err
+    payload = (
+        json.dumps(
+            {
+                "shed_ui": bool(shed_state.get("shed_ui")),
+                "shed_daemons": bool(shed_state.get("shed_daemons")),
+            },
+            sort_keys=True,
+        )
+        + "\n"
+    ).encode("utf-8")
+    tmp_path = "%s.tmp.%d.%d" % (state_path, os.getpid(), time.time_ns())
+    flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_EXCL
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    fd = -1
+    try:
+        fd = os.open(tmp_path, flags, 0o600)
+        os.write(fd, payload)
+        os.close(fd)
+        fd = -1
+        os.replace(tmp_path, state_path)
+        return True, ""
+    except OSError as exc:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            if not os.path.islink(tmp_path) and os.path.lexists(tmp_path):
+                os.unlink(tmp_path)
+        except OSError:
+            pass
+        return False, "failed to write shed state %s: %s" % (state_path, exc)
+
+
+def _clear_shed_state(state_path, expected_uid=0):
+    """Remove the persisted tmpfs shed state file if present and trusted."""
+    if not state_path:
+        return False, ""
+    ok, err = verify_trusted_shed_state_file(
+        state_path, expected_uid=expected_uid, create_parent=False
+    )
+    if not ok:
+        return False, err
+    try:
+        os.unlink(state_path)
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        return False, "failed to remove shed state %s: %s" % (state_path, exc)
+    return True, ""
 
 
 def read_battery_capacity(path=None):
@@ -1152,6 +1318,113 @@ def maybe_daily_export(now=None):
     return False
 
 
+def _reap_shed_daemons(
+    base_deck,
+    snapshot,
+    proc_root,
+    log_line,
+    grace=None,
+    poll_interval=SHED_REAP_POLL_INTERVAL,
+):
+    """Send SIGTERM to matching SHED_DAEMON_REL PIDs, poll /proc up to a bounded grace
+    window, and escalate to SIGKILL for any PID whose cmdline still matches."""
+    if grace is None:
+        grace_secs = min(SHED_REAP_GRACE, SHED_REAP_MAX_GRACE)
+    else:
+        grace_secs = _parse_reap_grace(grace)
+
+    pending = {}
+    targeted_rels = []
+    for rel in SHED_DAEMON_REL:
+        daemon_path = os.path.join(base_deck, rel)
+        pids = find_python_daemon_pids(daemon_path, snapshot)
+        if not pids:
+            continue
+        targeted_rels.append(rel)
+        for pid in pids:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except ProcessLookupError:
+                continue
+            except OSError as exc:
+                log_line(
+                    "[SUP] battery shed_daemons failed SIGTERM %s pid=%d: %s"
+                    % (rel, pid, exc)
+                )
+                continue
+            pending[pid] = (rel, daemon_path)
+
+    if not pending:
+        return targeted_rels
+
+    deadline = time.monotonic() + grace_secs
+    while pending:
+        current_snap = snapshot_proc(proc_root)
+        still_alive = {}
+        for pid, (rel, daemon_path) in pending.items():
+            if pid in find_python_daemon_pids(daemon_path, current_snap):
+                still_alive[pid] = (rel, daemon_path)
+        pending = still_alive
+        if not pending:
+            break
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(poll_interval, remaining))
+
+    for pid, (rel, _daemon_path) in pending.items():
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except OSError as exc:
+            log_line(
+                "[SUP] battery shed_daemons failed SIGKILL %s pid=%d: %s"
+                % (rel, pid, exc)
+            )
+        else:
+            log_line(
+                "[SUP] battery shed_daemons SIGKILL %s pid=%d after %.1fs grace"
+                % (rel, pid, grace_secs)
+            )
+
+    return targeted_rels
+
+
+def _run_shed_ui_cmds(shed_ui_cmds, proc_root, refusal_state, log_line):
+    """Run UI shedding commands and verify kiosk termination against /proc."""
+    all_ok = True
+    for cmd in shed_ui_cmds:
+        cmd_str = " ".join(cmd)
+        refusal_key = "battery_shed_ui:" + cmd_str
+        ok, _rc, err_text = _run_android_cmd(cmd)
+        if ok:
+            _clear_refusal(refusal_key, refusal_state)
+        else:
+            all_ok = False
+            _record_refusal(
+                refusal_key,
+                cmd[0],
+                "battery shed_ui command failed (%s): %s" % (cmd_str, err_text),
+                refusal_state,
+                log_line,
+            )
+    if not all_ok:
+        return False
+    post_snap = snapshot_proc(proc_root)
+    if is_kiosk_alive(KIOSK_PKG, post_snap):
+        _record_refusal(
+            "battery_shed_ui:kiosk_alive",
+            KIOSK_PKG,
+            "kiosk still alive after force-stop",
+            refusal_state,
+            log_line,
+        )
+        return False
+    _clear_refusal("battery_shed_ui:kiosk_alive", refusal_state)
+    return True
+
+
 def _evaluate_battery_shedding(
     base_deck,
     snapshot,
@@ -1159,10 +1432,24 @@ def _evaluate_battery_shedding(
     shed_state,
     log_line,
     battery_capacity_path=None,
+    proc_root="/proc",
+    expected_uid=None,
+    shed_state_path=None,
+    reap_grace=None,
 ):
-    """Evaluate tiered battery load shedding with in-memory hysteresis (<15 UI, <8 daemons, >=22 restore)."""
+    """Evaluate tiered battery load shedding with tmpfs-backed hysteresis (<15 UI, <8 daemons, >=22 restore)."""
+    uid = EXPECTED_UID if expected_uid is None else expected_uid
+    state_path = SHED_STATE_PATH if shed_state_path is None else shed_state_path
+
+    if "shed_ui" not in shed_state and "shed_daemons" not in shed_state:
+        loaded, _load_err = _load_shed_state(state_path, expected_uid=uid)
+        if loaded is not None:
+            shed_state["shed_ui"] = loaded["shed_ui"]
+            shed_state["shed_daemons"] = loaded["shed_daemons"]
     shed_state.setdefault("shed_ui", False)
     shed_state.setdefault("shed_daemons", False)
+
+    prev_flags = (bool(shed_state["shed_ui"]), bool(shed_state["shed_daemons"]))
 
     cap_path = BATTERY_CAPACITY_PATH if battery_capacity_path is None else battery_capacity_path
     cap, err = read_battery_capacity(cap_path)
@@ -1177,50 +1464,61 @@ def _evaluate_battery_shedding(
         [AM_BIN, "force-stop", KIOSK_PKG],
     )
 
-    if cap < BATTERY_SHED_UI_PCT and not shed_state["shed_ui"]:
-        all_ok = True
+    if cap >= BATTERY_RESTORE_PCT and (shed_state["shed_ui"] or shed_state["shed_daemons"]):
+        shed_state["shed_ui"] = False
+        shed_state["shed_daemons"] = False
         for cmd in shed_ui_cmds:
-            cmd_str = " ".join(cmd)
-            refusal_key = "battery_shed_ui:" + cmd_str
-            ok, _rc, err_text = _run_android_cmd(cmd)
-            if ok:
-                _clear_refusal(refusal_key, refusal_state)
-            else:
-                all_ok = False
-                _record_refusal(
-                    refusal_key,
-                    cmd[0],
-                    "battery shed_ui command failed (%s): %s" % (cmd_str, err_text),
-                    refusal_state,
-                    log_line,
-                )
-        if all_ok:
+            _clear_refusal("battery_shed_ui:" + " ".join(cmd), refusal_state)
+        _clear_refusal("battery_shed_ui:kiosk_alive", refusal_state)
+        _clear_shed_state(state_path, expected_uid=uid)
+        log_line("[SUP] battery cap=%d%% restore: resuming kiosk and non-critical daemons" % cap)
+        return cap
+
+    if cap < BATTERY_SHED_UI_PCT and not shed_state["shed_ui"]:
+        if _run_shed_ui_cmds(shed_ui_cmds, proc_root, refusal_state, log_line):
             shed_state["shed_ui"] = True
             log_line(
                 "[SUP] battery cap=%d%% shed_ui: sleep screen + force-stop %s"
                 % (cap, KIOSK_PKG)
             )
+    elif shed_state["shed_ui"] and cap < BATTERY_RESTORE_PCT:
+        if is_kiosk_alive(KIOSK_PKG, snapshot):
+            if _run_shed_ui_cmds(shed_ui_cmds, proc_root, refusal_state, log_line):
+                log_line(
+                    "[SUP] battery cap=%d%% shed_ui re-enforced: sleep screen + force-stop %s"
+                    % (cap, KIOSK_PKG)
+                )
+        else:
+            for cmd in shed_ui_cmds:
+                _clear_refusal("battery_shed_ui:" + " ".join(cmd), refusal_state)
+            _clear_refusal("battery_shed_ui:kiosk_alive", refusal_state)
     elif cap >= BATTERY_SHED_UI_PCT:
         for cmd in shed_ui_cmds:
             _clear_refusal("battery_shed_ui:" + " ".join(cmd), refusal_state)
+        _clear_refusal("battery_shed_ui:kiosk_alive", refusal_state)
 
     if cap < BATTERY_SHED_DAEMONS_PCT and not shed_state["shed_daemons"]:
         shed_state["shed_daemons"] = True
         log_line("[SUP] battery cap=%d%% shed_daemons: %s" % (cap, " ".join(SHED_DAEMON_REL)))
-        for rel in SHED_DAEMON_REL:
-            daemon_path = os.path.join(base_deck, rel)
-            for pid in find_python_daemon_pids(daemon_path, snapshot):
-                try:
-                    os.kill(pid, signal.SIGTERM)
-                except ProcessLookupError:
-                    pass
-                except OSError as exc:
-                    log_line("[SUP] battery shed_daemons failed SIGTERM %s pid=%d: %s" % (rel, pid, exc))
+        _reap_shed_daemons(
+            base_deck, snapshot, proc_root, log_line, grace=reap_grace
+        )
+    elif shed_state["shed_daemons"] and cap < BATTERY_RESTORE_PCT:
+        reaped = _reap_shed_daemons(
+            base_deck, snapshot, proc_root, log_line, grace=reap_grace
+        )
+        if reaped:
+            log_line(
+                "[SUP] battery cap=%d%% shed_daemons re-enforced: %s"
+                % (cap, " ".join(reaped))
+            )
 
-    if cap >= BATTERY_RESTORE_PCT and (shed_state["shed_ui"] or shed_state["shed_daemons"]):
-        shed_state["shed_ui"] = False
-        shed_state["shed_daemons"] = False
-        log_line("[SUP] battery cap=%d%% restore: resuming kiosk and non-critical daemons" % cap)
+    cur_flags = (bool(shed_state["shed_ui"]), bool(shed_state["shed_daemons"]))
+    if cur_flags != prev_flags:
+        if shed_state["shed_ui"] or shed_state["shed_daemons"]:
+            _save_shed_state(state_path, shed_state, expected_uid=uid)
+        else:
+            _clear_shed_state(state_path, expected_uid=uid)
 
     return cap
 
@@ -1243,6 +1541,8 @@ def run_cycle(
     enable_sensor_daemon=None,
     input_devices_path=None,
     input_dev_dir=None,
+    shed_state_path=None,
+    reap_grace=None,
 ):
     """Execute one supervision cycle using a single /proc snapshot and in-process trust checks."""
     global last_sntp
@@ -1274,7 +1574,7 @@ def run_cycle(
 
     snapshot = snapshot_proc(proc_root)
 
-    # 0. Tiered battery load shedding (in-memory hysteresis; no on-disk flags)
+    # 0. Tiered battery load shedding (volatile tmpfs-backed hysteresis; cleared on reboot)
     battery_cap = _evaluate_battery_shedding(
         base_deck=base_deck,
         snapshot=snapshot,
@@ -1282,6 +1582,10 @@ def run_cycle(
         shed_state=bstate,
         log_line=log_line,
         battery_capacity_path=battery_capacity_path,
+        proc_root=proc_root,
+        expected_uid=uid,
+        shed_state_path=shed_state_path,
+        reap_grace=reap_grace,
     )
     shed_daemon_paths = {
         os.path.normpath(os.path.join(base_deck, rel)) for rel in SHED_DAEMON_REL
