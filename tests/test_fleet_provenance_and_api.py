@@ -255,12 +255,12 @@ class TestFleetSchemaMigrationAndWriters(unittest.TestCase):
                     _dlf_packet(lte_decode.LOG_PCCH_V9, b"PCCH_1", base_q),
                     _dlf_packet(
                         lte_decode.LOG_RRC_OTA,
-                        _rrc_ota_body(201, 2100, 10, lte_decode.CH_BCCH_BCH, b"MIB_1"),
+                        _rrc_ota_body(201, 2100, 10, 1, b"MIB_1"),
                         base_q,
                     ),
                     _dlf_packet(
                         lte_decode.LOG_RRC_OTA,
-                        _rrc_ota_body(201, 2100, 11, lte_decode.CH_BCCH_DLSCH, b"SIB1_1"),
+                        _rrc_ota_body(201, 2100, 11, 2, b"SIB1_1"),
                         base_q,
                     ),
                 ]
