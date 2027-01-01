@@ -1369,6 +1369,10 @@ stage2_main() {
     _s2_refused_count=$((_s2_refused_count + 1))
     _s2_refused_targets="${_s2_refused_targets:+$_s2_refused_targets,}usb_pull"
   elif ! pgrep -f usb_pull >/dev/null; then
+    _s2_tok_path="${USB_PULL_TOKEN_FILE:-$EDGE_CORE_DIR/usb-pull-auth/usb_pull_token}"
+    if [ ! -f "$_s2_tok_path" ]; then
+      stage2_log "[STAGE2] NOTICE: usb_pull_token missing at $_s2_tok_path; provision with: python3 /root/deck/usb_pull.py --provision-token --generate (or --from-stdin)"
+    fi
     if ! _s2_launch_py "usb_pull" "/root/deck/usb_pull.py" 1; then
       _s2_refused_count=$((_s2_refused_count + 1))
       _s2_refused_targets="${_s2_refused_targets:+$_s2_refused_targets,}usb_pull"

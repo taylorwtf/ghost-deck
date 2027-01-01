@@ -20,6 +20,7 @@ Authentication protocol (mutual shared-token auth):
   verified in constant time before any response body is read.
 """
 
+import argparse
 import errno
 import fcntl
 import hashlib
@@ -64,6 +65,7 @@ MAX_TOKEN_BYTES = 4096
 MAX_EVICTED = 2000
 PART_STALE_SECONDS = 3600
 MAX_ERROR_LEN = 256
+AUTH_UNCONFIGURED_WARN_INTERVAL = 3600
 
 HEADER_NONCE = "X-USB-Pull-Nonce"
 HEADER_AUTH = "X-USB-Pull-Auth"
@@ -769,6 +771,185 @@ def _record_evicted(names, evicted, evicted_set):
 
 
 _last_sync_status = None
+_last_auth_unconfigured_warn_ts = None
+
+
+class _DynamicStderrHandler(logging.StreamHandler):
+    """StreamHandler that resolves sys.stderr dynamically on each emit."""
+
+    def __init__(self):
+        logging.Handler.__init__(self)
+
+    @property
+    def stream(self):
+        return sys.stderr
+
+    @stream.setter
+    def stream(self, _value):
+        pass
+
+
+def _configure_logging():
+    """Configure timestamped warning logging for daemon execution."""
+    if LOGGER.handlers or logging.getLogger().handlers:
+        return
+    handler = _DynamicStderrHandler()
+    handler.setFormatter(
+        logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s")
+    )
+    LOGGER.addHandler(handler)
+    LOGGER.setLevel(logging.INFO)
+
+
+def _validate_token_value(tok):
+    if not isinstance(tok, str):
+        raise ValueError("Token must be a string")
+    cleaned = tok.strip()
+    if not cleaned:
+        raise ValueError("Token must not be empty or whitespace-only")
+    encoded = cleaned.encode("utf-8")
+    if len(encoded) > MAX_TOKEN_BYTES:
+        raise ValueError(f"Token exceeds maximum length of {MAX_TOKEN_BYTES} bytes")
+    for ch in cleaned:
+        code = ord(ch)
+        if code < 0x20 or code > 0x7E:
+            raise ValueError("Token must contain printable ASCII characters only")
+    return cleaned
+
+
+def _read_token_from_stdin(stdin=None):
+    stream = sys.stdin if stdin is None else stdin
+    raw = stream.read(MAX_TOKEN_BYTES + 1)
+    if isinstance(raw, bytes):
+        if len(raw) > MAX_TOKEN_BYTES:
+            raise ValueError(
+                f"Token exceeds maximum length of {MAX_TOKEN_BYTES} bytes"
+            )
+        try:
+            raw = raw.decode("ascii")
+        except UnicodeDecodeError as exc:
+            raise ValueError("Token must contain printable ASCII characters only") from exc
+    elif len(raw.encode("utf-8")) > MAX_TOKEN_BYTES:
+        raise ValueError(f"Token exceeds maximum length of {MAX_TOKEN_BYTES} bytes")
+    return _validate_token_value(raw)
+
+
+def provision_token(
+    token_file=None,
+    *,
+    generate=False,
+    from_stdin=False,
+    stdin=None,
+    require_root=True,
+):
+    """Atomically provision or rotate the shared USB pull token file with mode 0600.
+
+    Enforces root privileges (when ``require_root`` is True), validates the parent
+    directory with ``_validate_token_parent_dir``, refuses symlinked or non-regular
+    targets, writes via ``O_CREAT | O_EXCL | O_NOFOLLOW`` with mode ``0600``, and
+    verifies the resulting file with ``load_token()``.
+    """
+    if require_root and os.geteuid() != 0:
+        raise PermissionError("Token provisioning requires root privileges (uid 0)")
+    if bool(generate) == bool(from_stdin):
+        raise ValueError("Specify exactly one of generate=True or from_stdin=True")
+
+    target_path = TOKEN_FILE if token_file is None else os.fspath(token_file)
+    if not target_path:
+        raise ValueError("Token file path must not be empty")
+
+    _validate_token_parent_dir(target_path, require_root_owner=require_root)
+
+    try:
+        target_st = os.lstat(target_path)
+    except FileNotFoundError:
+        target_st = None
+    if target_st is not None:
+        if stat.S_ISLNK(target_st.st_mode):
+            raise PermissionError(
+                f"Refusing to overwrite symlinked token file: {target_path}"
+            )
+        if not stat.S_ISREG(target_st.st_mode):
+            raise PermissionError(
+                f"Refusing to overwrite non-regular token file: {target_path}"
+            )
+
+    if generate:
+        tok = secrets.token_hex(32)
+    else:
+        tok = _read_token_from_stdin(stdin=stdin)
+
+    parent_dir = os.path.dirname(os.path.abspath(target_path))
+    tmp_name = f".{os.path.basename(target_path)}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
+    tmp_path = os.path.join(parent_dir, tmp_name)
+
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+    if hasattr(os, "O_CLOEXEC"):
+        flags |= os.O_CLOEXEC
+
+    payload = (tok + "\n").encode("ascii")
+    fd = os.open(tmp_path, flags, 0o600)
+    try:
+        try:
+            os.fchmod(fd, 0o600)
+            if require_root:
+                os.fchown(fd, 0, 0)
+            view = memoryview(payload)
+            written = 0
+            while written < len(payload):
+                n = os.write(fd, view[written:])
+                if n <= 0:
+                    raise OSError("Short write while writing token file")
+                written += n
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+        try:
+            post_st = os.lstat(target_path)
+        except FileNotFoundError:
+            post_st = None
+        if post_st is not None:
+            if stat.S_ISLNK(post_st.st_mode):
+                raise PermissionError(
+                    f"Refusing to overwrite symlinked token file: {target_path}"
+                )
+            if not stat.S_ISREG(post_st.st_mode):
+                raise PermissionError(
+                    f"Refusing to overwrite non-regular token file: {target_path}"
+                )
+
+        os.replace(tmp_path, target_path)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+    try:
+        dir_fd = os.open(parent_dir, os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    except OSError:
+        pass
+
+    disk_tok = _read_trusted_token_file(target_path, require_root_owner=require_root)
+    if not isinstance(disk_tok, str) or not hmac.compare_digest(disk_tok, tok):
+        raise RuntimeError(
+            f"Provisioned token at {target_path} failed trusted read verification"
+        )
+    loaded = load_token(token_file=target_path, require_root_owner=require_root)
+    if not loaded or (
+        not os.environ.get("USB_PULL_TOKEN", "").strip()
+        and not hmac.compare_digest(loaded, tok)
+    ):
+        raise RuntimeError(
+            f"Provisioned token at {target_path} failed load_token() verification"
+        )
+    return target_path
 
 
 def _preserved_prev_evicted(prev_dict):
@@ -780,11 +961,14 @@ def _preserved_prev_evicted(prev_dict):
     return prev_evicted_raw
 
 
-def _update_state_auth_unconfigured(state_path=None, out_dir=None, token=None):
+def _update_state_auth_unconfigured(
+    state_path=None, out_dir=None, token=None, reason="missing_or_untrusted_token"
+):
     target_state = _state_path() if state_path is None else state_path
     if not target_state:
         return
     tok = token if token is not None else load_token()
+    safe_reason = str(reason or "missing_or_untrusted_token")[:MAX_ERROR_LEN]
 
     def _mark_unconfigured(prev):
         prev_dict = prev if isinstance(prev, dict) else {}
@@ -795,6 +979,7 @@ def _update_state_auth_unconfigured(state_path=None, out_dir=None, token=None):
             "pulled": 0,
             "files": len(_ring_files(out_dir=out_dir)),
             "evicted": evicted,
+            "reason": safe_reason,
         }
         _preserve_eviction_signature(state, evicted, prev_dict)
         valid, _verified, reason = verify_eviction_signature(prev, tok)
@@ -937,7 +1122,7 @@ def _update_state_ok(
 
 
 def sync(base=None, out_dir=None, state_file=None, cap=None, token=None):
-    global _last_sync_status
+    global _last_sync_status, _last_auth_unconfigured_warn_ts
     target_out = OUT if out_dir is None else out_dir
     target_state = _state_path() if state_file is None else state_file
     target_cap = CAP if cap is None else cap
@@ -947,15 +1132,25 @@ def sync(base=None, out_dir=None, state_file=None, cap=None, token=None):
         _update_state_auth_unconfigured(
             state_path=target_state, out_dir=target_out
         )
-        if _last_sync_status != "auth_unconfigured":
-            sys.stderr.write(
-                f"usb_pull: auth_unconfigured: missing or untrusted token "
-                f"(set USB_PULL_TOKEN or provision root-only 0600 {TOKEN_FILE})\n"
+        now_mono = time.monotonic()
+        should_warn = (
+            _last_sync_status != "auth_unconfigured"
+            or _last_auth_unconfigured_warn_ts is None
+            or (now_mono - _last_auth_unconfigured_warn_ts)
+            >= AUTH_UNCONFIGURED_WARN_INTERVAL
+        )
+        if should_warn:
+            LOGGER.warning(
+                "usb_pull: auth_unconfigured: missing or untrusted token "
+                "(set USB_PULL_TOKEN or run usb_pull.py --provision-token "
+                "--generate|--from-stdin for root-only 0600 %s)",
+                TOKEN_FILE,
             )
-            sys.stderr.flush()
+            _last_auth_unconfigured_warn_ts = now_mono
         _last_sync_status = "auth_unconfigured"
         return "auth_unconfigured"
 
+    _last_auth_unconfigured_warn_ts = None
     os.makedirs(target_out, exist_ok=True)
     sweep_orphan_parts(target_out)
     files = listing(token=tok, base=base)
@@ -1070,7 +1265,62 @@ def acquire_lock(lock_path=None):
     return lf
 
 
-def main():
+def _build_arg_parser():
+    parser = argparse.ArgumentParser(
+        prog="usb_pull.py",
+        description="Authenticated, bounded USB capture puller for Ghost Deck.",
+    )
+    parser.add_argument(
+        "--provision-token",
+        action="store_true",
+        help="Provision or rotate the shared USB pull token file (root-only).",
+    )
+    mode_group = parser.add_mutually_exclusive_group()
+    mode_group.add_argument(
+        "--generate",
+        action="store_true",
+        help="Generate a new random 256-bit hex token (requires --provision-token).",
+    )
+    mode_group.add_argument(
+        "--from-stdin",
+        action="store_true",
+        help="Read the operator-supplied shared token from stdin (requires --provision-token).",
+    )
+    parser.add_argument(
+        "--token-file",
+        default=None,
+        help="Override target token file path (defaults to USB_PULL_TOKEN_FILE / TOKEN_FILE).",
+    )
+    return parser
+
+
+def main(argv=None):
+    parser = _build_arg_parser()
+    args = parser.parse_args([] if argv is None else argv)
+
+    if (args.generate or args.from_stdin or args.token_file is not None) and not args.provision_token:
+        parser.error("--generate, --from-stdin, and --token-file require --provision-token")
+
+    if args.provision_token:
+        if not (args.generate or args.from_stdin):
+            parser.error("--provision-token requires either --generate or --from-stdin")
+        try:
+            written_path = provision_token(
+                token_file=args.token_file,
+                generate=args.generate,
+                from_stdin=args.from_stdin,
+                require_root=True,
+            )
+        except Exception as exc:
+            print(f"[usb_pull] token provisioning failed: {exc}", file=sys.stderr, flush=True)
+            sys.exit(1)
+        print(
+            f"[usb_pull] provisioned token at {written_path} (mode 0600)",
+            flush=True,
+        )
+        return
+
+    _configure_logging()
     try:
         lf = acquire_lock(LOCK)
     except OSError as exc:
@@ -1094,4 +1344,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    main(sys.argv[1:])

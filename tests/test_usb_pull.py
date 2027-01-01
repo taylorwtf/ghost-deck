@@ -8,6 +8,7 @@ import json
 import os
 import shutil
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -16,7 +17,7 @@ import threading
 import tracemalloc
 import unittest
 import urllib.request
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest import mock
 
@@ -227,6 +228,7 @@ class TestUsbPull(unittest.TestCase):
         self._orig_max_evicted = usb_pull.MAX_EVICTED
         self._orig_max_files_per_sync = usb_pull.MAX_FILES_PER_SYNC
         self._orig_last_sync_status = usb_pull._last_sync_status
+        self._orig_last_warn_ts = usb_pull._last_auth_unconfigured_warn_ts
         self._orig_env_token = os.environ.get("USB_PULL_TOKEN")
 
         os.environ["USB_PULL_TOKEN"] = self.test_token
@@ -238,6 +240,7 @@ class TestUsbPull(unittest.TestCase):
         usb_pull.CAP = 250 * 1024 * 1024
         usb_pull.MAX_EVICTED = 2000
         usb_pull._last_sync_status = None
+        usb_pull._last_auth_unconfigured_warn_ts = None
 
     def tearDown(self):
         self.httpd.shutdown()
@@ -251,6 +254,7 @@ class TestUsbPull(unittest.TestCase):
         usb_pull.MAX_EVICTED = self._orig_max_evicted
         usb_pull.MAX_FILES_PER_SYNC = self._orig_max_files_per_sync
         usb_pull._last_sync_status = self._orig_last_sync_status
+        usb_pull._last_auth_unconfigured_warn_ts = self._orig_last_warn_ts
         if self._orig_env_token is None:
             os.environ.pop("USB_PULL_TOKEN", None)
         else:
@@ -1386,6 +1390,258 @@ class TestUsbPull(unittest.TestCase):
             st["eviction_sig"],
             usb_pull.compute_eviction_signature(self.test_token, ["first_old.pcap"]),
         )
+
+    def _fake_stat_with_uid(self, real_st, uid):
+        return os.stat_result(
+            (
+                real_st.st_mode,
+                real_st.st_ino,
+                real_st.st_dev,
+                real_st.st_nlink,
+                uid,
+                uid,
+                real_st.st_size,
+                real_st.st_atime,
+                real_st.st_mtime,
+                real_st.st_ctime,
+            )
+        )
+
+    def test_auth_unconfigured_reason_logger_warning_and_rate_limit(self):
+        os.environ.pop("USB_PULL_TOKEN", None)
+        fake_now = [1000.0]
+
+        with mock.patch("usb_pull.time.monotonic", side_effect=lambda: fake_now[0]):
+            with self.assertLogs("usb_pull", level="WARNING") as cm1:
+                self.assertEqual(usb_pull.sync(), "auth_unconfigured")
+            self.assertEqual(len(cm1.output), 1)
+            self.assertIn("auth_unconfigured", cm1.output[0])
+            self.assertIn("--provision-token", cm1.output[0])
+
+            with open(self.state_file, "r", encoding="utf-8") as fh:
+                st = json.load(fh)
+            self.assertEqual(st["status"], "auth_unconfigured")
+            self.assertEqual(st["pulled"], 0)
+            self.assertEqual(st["reason"], "missing_or_untrusted_token")
+
+            # Within rate-limit interval: suppressed
+            fake_now[0] += 45.0
+            err_suppressed = io.StringIO()
+            with redirect_stderr(err_suppressed):
+                self.assertEqual(usb_pull.sync(), "auth_unconfigured")
+            self.assertEqual(err_suppressed.getvalue(), "")
+
+            # After rate-limit interval passes: re-emits one warning
+            fake_now[0] += usb_pull.AUTH_UNCONFIGURED_WARN_INTERVAL + 1.0
+            with self.assertLogs("usb_pull", level="WARNING") as cm2:
+                self.assertEqual(usb_pull.sync(), "auth_unconfigured")
+            self.assertEqual(len(cm2.output), 1)
+            self.assertIn("auth_unconfigured", cm2.output[0])
+
+    def test_deck_server_readf_reports_auth_unconfigured_then_ok_and_channel_down_after_provisioning(self):
+        adb_root = os.path.join(self.tmpdir, "adb_readf")
+        edge_core = os.path.join(adb_root, "edge-core")
+        auth_dir = os.path.join(edge_core, "usb-pull-auth")
+        os.makedirs(auth_dir, mode=0o700, exist_ok=True)
+        os.chmod(auth_dir, 0o700)
+
+        state_path = os.path.join(edge_core, "usb_pull_state.json")
+        token_path = os.path.join(auth_dir, "usb_pull_token")
+        usb_pull.STATE = state_path
+        usb_pull.TOKEN_FILE = token_path
+        os.environ.pop("USB_PULL_TOKEN", None)
+
+        # Before provisioning: readf exposes auth_unconfigured
+        with self.assertLogs("usb_pull", level="WARNING"):
+            self.assertEqual(usb_pull.sync(), "auth_unconfigured")
+        res_before = deck_server._read_allowed_state_file(
+            "edge-core/usb_pull_state.json", base_dir=adb_root
+        )
+        self.assertTrue(res_before["ok"])
+        payload_before = json.loads(res_before["head"])
+        self.assertEqual(payload_before["status"], "auth_unconfigured")
+        self.assertEqual(payload_before["reason"], "missing_or_untrusted_token")
+
+        # Provision token matching test server via stdin
+        usb_pull.provision_token(
+            token_file=token_path,
+            from_stdin=True,
+            stdin=io.StringIO(self.test_token + "\n"),
+            require_root=False,
+        )
+
+        # After provisioning with server up -> ok
+        self.assertEqual(usb_pull.sync(), 0)
+        res_ok = deck_server._read_allowed_state_file(
+            "edge-core/usb_pull_state.json", base_dir=adb_root
+        )
+        self.assertTrue(res_ok["ok"])
+        self.assertEqual(json.loads(res_ok["head"])["status"], "ok")
+
+        # With server down -> channel_down
+        self.server_enabled = False
+        self.assertEqual(usb_pull.sync(), "channel_down")
+        res_down = deck_server._read_allowed_state_file(
+            "edge-core/usb_pull_state.json", base_dir=adb_root
+        )
+        self.assertTrue(res_down["ok"])
+        self.assertEqual(json.loads(res_down["head"])["status"], "channel_down")
+
+    def test_provision_token_cli_generate_and_from_stdin_root_mode_0600(self):
+        os.environ.pop("USB_PULL_TOKEN", None)
+        auth_dir = os.path.join(self.tmpdir, "root_auth")
+        os.makedirs(auth_dir, mode=0o700, exist_ok=True)
+        os.chmod(auth_dir, 0o700)
+        token_path = os.path.join(auth_dir, "usb_pull_token")
+
+        real_lstat = os.lstat
+        real_fstat = os.fstat
+        chown_calls = []
+
+        def fake_lstat(p):
+            return self._fake_stat_with_uid(real_lstat(p), 0)
+
+        def fake_fstat(fd):
+            return self._fake_stat_with_uid(real_fstat(fd), 0)
+
+        def fake_fchown(fd, uid, gid):
+            chown_calls.append((uid, gid))
+
+        # 1. --provision-token --generate
+        out1 = io.StringIO()
+        err1 = io.StringIO()
+        with mock.patch("usb_pull.os.geteuid", return_value=0), mock.patch(
+            "usb_pull.os.lstat", side_effect=fake_lstat
+        ), mock.patch("usb_pull.os.fstat", side_effect=fake_fstat), mock.patch(
+            "usb_pull.os.fchown", side_effect=fake_fchown
+        ), redirect_stdout(out1), redirect_stderr(err1):
+            usb_pull.main(["--provision-token", "--generate", "--token-file", token_path])
+
+        self.assertEqual(err1.getvalue(), "")
+        self.assertIn("mode 0600", out1.getvalue())
+        self.assertEqual(chown_calls, [(0, 0)])
+        st = os.lstat(token_path)
+        self.assertTrue(stat.S_ISREG(st.st_mode))
+        self.assertEqual(stat.S_IMODE(st.st_mode), 0o600)
+        gen_tok = usb_pull.load_token(token_file=token_path, require_root_owner=False)
+        self.assertIsNotNone(gen_tok)
+        self.assertEqual(len(gen_tok), 64)
+        self.assertNotIn(gen_tok, out1.getvalue())
+        self.assertNotIn(gen_tok, err1.getvalue())
+
+        # 2. --provision-token --from-stdin (rotates existing token)
+        host_token = "host-shared-secret-token-9876543210"
+        out2 = io.StringIO()
+        err2 = io.StringIO()
+        with mock.patch("usb_pull.os.geteuid", return_value=0), mock.patch(
+            "usb_pull.os.lstat", side_effect=fake_lstat
+        ), mock.patch("usb_pull.os.fstat", side_effect=fake_fstat), mock.patch(
+            "usb_pull.os.fchown", side_effect=fake_fchown
+        ), mock.patch("usb_pull.sys.stdin", io.StringIO(f"  {host_token}\r\n")), redirect_stdout(
+            out2
+        ), redirect_stderr(err2):
+            usb_pull.main(["--provision-token", "--from-stdin", "--token-file", token_path])
+
+        self.assertEqual(err2.getvalue(), "")
+        self.assertEqual(chown_calls, [(0, 0), (0, 0)])
+        st2 = os.lstat(token_path)
+        self.assertEqual(stat.S_IMODE(st2.st_mode), 0o600)
+        loaded_tok = usb_pull.load_token(token_file=token_path, require_root_owner=False)
+        self.assertEqual(loaded_tok, host_token)
+        self.assertNotIn(host_token, out2.getvalue())
+        self.assertNotIn(host_token, err2.getvalue())
+
+    def test_provision_token_refuses_non_root_symlinks_unsafe_parents_and_bad_input(self):
+        os.environ.pop("USB_PULL_TOKEN", None)
+        auth_dir = os.path.join(self.tmpdir, "guard_auth")
+        os.makedirs(auth_dir, mode=0o700, exist_ok=True)
+        os.chmod(auth_dir, 0o700)
+        token_path = os.path.join(auth_dir, "usb_pull_token")
+
+        # Non-root CLI refusal
+        err_nonroot = io.StringIO()
+        with mock.patch("usb_pull.os.geteuid", return_value=1001), redirect_stderr(err_nonroot):
+            with self.assertRaises(SystemExit) as cm_exit:
+                usb_pull.main(["--provision-token", "--generate", "--token-file", token_path])
+        self.assertEqual(cm_exit.exception.code, 1)
+        self.assertIn("root", err_nonroot.getvalue().lower())
+        self.assertFalse(os.path.exists(token_path))
+
+        # Symlink target refusal (target file untouched)
+        victim = os.path.join(self.tmpdir, "victim_file")
+        with open(victim, "w", encoding="utf-8") as fh:
+            fh.write("original")
+        symlink_tok = os.path.join(auth_dir, "symlink_token")
+        os.symlink(victim, symlink_tok)
+        with self.assertRaises(PermissionError):
+            usb_pull.provision_token(
+                token_file=symlink_tok, generate=True, require_root=False
+            )
+        with open(victim, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), "original")
+
+        # Group-writable parent directory refusal
+        unsafe_dir = os.path.join(self.tmpdir, "unsafe_parent")
+        os.makedirs(unsafe_dir, exist_ok=True)
+        os.chmod(unsafe_dir, 0o770)
+        with self.assertRaises(PermissionError):
+            usb_pull.provision_token(
+                token_file=os.path.join(unsafe_dir, "usb_pull_token"),
+                generate=True,
+                require_root=False,
+            )
+
+        # Symlinked parent directory refusal
+        symlink_parent = os.path.join(self.tmpdir, "symlink_parent")
+        os.symlink(auth_dir, symlink_parent)
+        with self.assertRaises(PermissionError):
+            usb_pull.provision_token(
+                token_file=os.path.join(symlink_parent, "usb_pull_token"),
+                generate=True,
+                require_root=False,
+            )
+
+        # Invalid stdin tokens refused (empty, control chars, oversized)
+        for bad_input in ("", "   \n", "bad\x00token", "bad\x07token", "A" * (usb_pull.MAX_TOKEN_BYTES + 1)):
+            with self.assertRaises(ValueError):
+                usb_pull.provision_token(
+                    token_file=token_path,
+                    from_stdin=True,
+                    stdin=io.StringIO(bad_input),
+                    require_root=False,
+                )
+        self.assertFalse(os.path.exists(token_path))
+
+        # CLI refuses passing a token value via CLI flag (prevents /proc/*/cmdline leak)
+        with redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as cm_arg:
+                usb_pull.main(["--provision-token", "--token", "secret-on-cmdline"])
+        self.assertEqual(cm_arg.exception.code, 2)
+
+        # CLI requires --generate or --from-stdin with --provision-token
+        with redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as cm_missing:
+                usb_pull.main(["--provision-token"])
+        self.assertEqual(cm_missing.exception.code, 2)
+
+    def test_configure_logging_formats_timestamps_and_respects_redirect_stderr(self):
+        orig_handlers = list(usb_pull.LOGGER.handlers)
+        orig_level = usb_pull.LOGGER.level
+        try:
+            usb_pull.LOGGER.handlers = []
+            usb_pull._configure_logging()
+            err_buf = io.StringIO()
+            with redirect_stderr(err_buf):
+                usb_pull.LOGGER.warning("auth_unconfigured test message")
+            output = err_buf.getvalue()
+            self.assertIn("WARNING", output)
+            self.assertIn("usb_pull", output)
+            self.assertIn("auth_unconfigured test message", output)
+            # Timestamp formatted like YYYY-MM-DD HH:MM:SS,mmm
+            self.assertRegex(output, r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}")
+        finally:
+            usb_pull.LOGGER.handlers = orig_handlers
+            usb_pull.LOGGER.setLevel(orig_level)
 
 
 if __name__ == "__main__":
