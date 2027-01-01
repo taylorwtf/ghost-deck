@@ -3167,7 +3167,7 @@ function connect(){
     if(typeof window!=="undefined"&&typeof window._opSchedule==="function")window._opSchedule();
     return;
    }
-   if(!d||typeof d!=="object"||!d.state||typeof d.state!=="object"){if(wasPoll&&M)render();return;}
+   if(!d||typeof d!=="object"||((!d.state||typeof d.state!=="object")&&!(!M&&typeof d.ts==="number"&&Array.isArray(d.wifi)))){if(wasPoll&&M)render();return;}
    IS_CACHED=false;M=d;
    if(!M.wifi)fetch("/api/wifi").then(function(r){return r.json()}).then(function(wf){if(!M||_wsPaused||document.hidden)return;M.wifi=wf;saveCache();render();});
    saveCache();render();}catch(e){}};
@@ -3201,7 +3201,7 @@ function _schedulePollStep(isErr){
 }
 function poll(){if(_wsPaused||document.hidden){window.pollOn=0;return;}if(_pollT){clearTimeout(_pollT);_pollT=0;}window.pollOn=1;
  fetch("/api/stage2").then(function(r){if(!r.ok)throw new Error(r.status);return typeof r.text==="function"?r.text():r.json().then(function(o){return JSON.stringify(o);});}).then(function(raw){
-  if(_wsPaused||document.hidden||!window.pollOn){window.pollOn=0;return;}var d=JSON.parse(raw);if(!d||typeof d!=="object"||!d.state||typeof d.state!=="object")throw new Error("bad_stage2");var sig=_pollPayloadSig(d,raw),nowMs=Date.now();
+  if(_wsPaused||document.hidden||!window.pollOn){window.pollOn=0;return;}var d=JSON.parse(raw);if(!d||typeof d!=="object"||((!d.state||typeof d.state!=="object")&&!(!M&&typeof d.ts==="number"&&Array.isArray(d.wifi))))throw new Error("bad_stage2");var sig=_pollPayloadSig(d,raw),nowMs=Date.now();
   var wasStale=!lastMsg||(nowMs-lastMsg)>=20000||(typeof _sleepWasStale!=="undefined"&&_sleepWasStale);
   if(_pollSig!==null&&sig===_pollSig&&!IS_CACHED&&M&&!wasStale){if(d.ts!=null)M.ts=d.ts;lastMsg=nowMs;if(typeof window!=="undefined"&&typeof window._opSchedule==="function")window._opSchedule();_schedulePollStep(false);return;} _pollSig=sig;IS_CACHED=false;if(typeof _sleepWasStale!=="undefined")_sleepWasStale=false;
   M={state:d.state,watchdog:d.watchdog,wifi:d.wifi||[],ring:d.ring||[],mib:d.mib||null,
@@ -7436,7 +7436,7 @@ var BOOT_RAF=0;
 
 
 // ================= W3 PRESENCE =================
-function loadPres(){if(!INS){fetchINS();}
+function loadPres(){
  var now=Date.now()/1000,cs=INS?INS.contacts:{},keys=Object.keys(cs),i,j;
  var here=[],rows=[];
  for(i=0;i<keys.length;i++){var k=keys[i],d=cs[k];
