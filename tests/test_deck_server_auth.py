@@ -295,9 +295,10 @@ class TestDeckServerAuth(unittest.TestCase):
     def test_mismatched_origin_on_ws_returns_403(self):
         ws_key = base64.b64encode(b"0123456789abcdef").decode("ascii")
         raw = (
-            f"GET /ws?token={self.token} HTTP/1.1\r\n"
+            f"GET /ws HTTP/1.1\r\n"
             f"Host: 127.0.0.1:{self.port}\r\n"
             f"Origin: http://evil.example\r\n"
+            f"Cookie: deck_token={self.token}\r\n"
             f"Upgrade: websocket\r\n"
             f"Connection: Upgrade\r\n"
             f"Sec-WebSocket-Key: {ws_key}\r\n"
@@ -334,17 +335,24 @@ class TestDeckServerAuth(unittest.TestCase):
 
     def test_authenticated_ws_upgrade_succeeds(self):
         ws_key = base64.b64encode(b"0123456789abcdef").decode("ascii")
-        raw = (
-            f"GET /ws?token={self.token} HTTP/1.1\r\n"
-            f"Host: 127.0.0.1:{self.port}\r\n"
-            f"Origin: http://127.0.0.1:{self.port}\r\n"
-            f"Upgrade: websocket\r\n"
-            f"Connection: Upgrade\r\n"
-            f"Sec-WebSocket-Key: {ws_key}\r\n"
-            f"Sec-WebSocket-Version: 13\r\n\r\n"
-        )
-        resp = self._raw_http(raw)
-        self.assertTrue(resp.startswith(b"HTTP/1.0 101") or resp.startswith(b"HTTP/1.1 101"), resp[:120])
+        for label, auth_hdr in (
+            ("cookie", f"Cookie: deck_token={self.token}"),
+            ("bearer", f"Authorization: Bearer {self.token}"),
+            ("x-deck-token", f"X-Deck-Token: {self.token}"),
+        ):
+            with self.subTest(auth=label):
+                raw = (
+                    f"GET /ws HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1:{self.port}\r\n"
+                    f"Origin: http://127.0.0.1:{self.port}\r\n"
+                    f"{auth_hdr}\r\n"
+                    f"Upgrade: websocket\r\n"
+                    f"Connection: Upgrade\r\n"
+                    f"Sec-WebSocket-Key: {ws_key}\r\n"
+                    f"Sec-WebSocket-Version: 13\r\n\r\n"
+                )
+                resp = self._raw_http(raw)
+                self.assertTrue(resp.startswith(b"HTTP/1.0 101") or resp.startswith(b"HTTP/1.1 101"), resp[:120])
 
     def test_do_action_direct_call_requires_token(self):
         res = deck_server.do_action({"action": "watch_add", "key": "direct-unauth"})
@@ -718,12 +726,30 @@ class TestDeckServerAuth(unittest.TestCase):
             self.assertEqual(code, 200)
             self.assertEqual(body, csv_payload)
 
-            # WebSocket upgrades must continue to accept ?token= query authentication
+            # WebSocket upgrades must reject ?token= and ?deck_token= query parameters with 401
             ws_key = base64.b64encode(b"0123456789abcdef").decode("ascii")
+            for qpath in (f"/ws?token={self.token}", f"/ws?deck_token={self.token}"):
+                raw_q = (
+                    f"GET {qpath} HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1:{self.port}\r\n"
+                    f"Origin: http://127.0.0.1:{self.port}\r\n"
+                    f"Upgrade: websocket\r\n"
+                    f"Connection: Upgrade\r\n"
+                    f"Sec-WebSocket-Key: {ws_key}\r\n"
+                    f"Sec-WebSocket-Version: 13\r\n\r\n"
+                )
+                resp_q = self._raw_http(raw_q)
+                self.assertTrue(
+                    resp_q.startswith(b"HTTP/1.0 401") or resp_q.startswith(b"HTTP/1.1 401"),
+                    f"Expected 401 for {qpath}, got {resp_q[:120]!r}",
+                )
+
+            # WebSocket upgrades must succeed with Cookie: deck_token=...
             raw = (
-                f"GET /ws?token={self.token} HTTP/1.1\r\n"
+                f"GET /ws HTTP/1.1\r\n"
                 f"Host: 127.0.0.1:{self.port}\r\n"
                 f"Origin: http://127.0.0.1:{self.port}\r\n"
+                f"Cookie: deck_token={self.token}\r\n"
                 f"Upgrade: websocket\r\n"
                 f"Connection: Upgrade\r\n"
                 f"Sec-WebSocket-Key: {ws_key}\r\n"
@@ -739,6 +765,8 @@ class TestDeckServerAuth(unittest.TestCase):
             html = fh.read()
         self.assertIn('/api/exportfile?dir=\'+encodeURIComponent(e.dir)+\'&table=\'+encodeURIComponent(t)+\'">', html)
         self.assertNotIn("&deck_token=", html)
+        self.assertNotIn('"/ws"+(_dt?"?token=', html)
+        self.assertIn('new WebSocket(_wsProto+(location.host||"127.0.0.1:8400")+"/ws")', html)
         self.assertIn('document.cookie="deck_token="+encodeURIComponent(v)+"; Path=/; SameSite=Strict";', html)
 
     def test_index_html_auth_prompt_verifies_token_against_api_version(self):
@@ -806,7 +834,7 @@ class TestDeckServerAuth(unittest.TestCase):
             length = int.from_bytes(_recv_exact(8), "big")
         return _recv_exact(length)
 
-    def _open_ws(self, path, user_agent=None, origin=None):
+    def _open_ws(self, path, user_agent=None, origin=None, cookie=None):
         ws_key = base64.b64encode(b"0123456789abcdef").decode("ascii")
         lines = [
             f"GET {path} HTTP/1.1",
@@ -817,6 +845,8 @@ class TestDeckServerAuth(unittest.TestCase):
             f"Sec-WebSocket-Key: {ws_key}",
             "Sec-WebSocket-Version: 13",
         ]
+        if cookie is not None:
+            lines.append(f"Cookie: {cookie}")
         if user_agent is not None:
             lines.append(f"User-Agent: {user_agent}")
         raw = ("\r\n".join(lines) + "\r\n\r\n").encode("utf-8")
@@ -848,7 +878,8 @@ class TestDeckServerAuth(unittest.TestCase):
 
             # Authenticated /ws with non-kiosk User-Agent must not update LAST_KIOSK_TS
             sock, hdr, _ = self._open_ws(
-                f"/ws?token={self.token}",
+                "/ws",
+                cookie=f"deck_token={self.token}",
                 user_agent="Mozilla/5.0 (X11; Linux x86_64)",
             )
             try:
@@ -863,7 +894,8 @@ class TestDeckServerAuth(unittest.TestCase):
             before_ws = time.time()
             with mock.patch.object(deck_server, "get_s2_snapshot", return_value=(b'{"snap":1}', "hash-1")):
                 sock, hdr, leftover = self._open_ws(
-                    f"/ws?token={self.token}",
+                    "/ws",
+                    cookie=f"deck_token={self.token}",
                     user_agent="Mozilla/5.0 (Linux; Android 10; wv)",
                 )
                 try:

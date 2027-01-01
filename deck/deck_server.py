@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # deck_server.py - native-chroot telemetry server for TB-X704V deck
 # Serves /index.html on :8400 and /api/telemetry + /api/action. All values real sysfs/procfs.
-import base64, contextlib, datetime, errno, glob, hashlib, hmac, html, ipaddress, json, logging, math, os, re, secrets, select, shutil, signal, socket, sqlite3, stat, subprocess, sys, tempfile, threading, time
+import base64, contextlib, datetime, errno, glob, hashlib, hmac, html, ipaddress, json, logging, math, os, re, secrets, select, shutil, signal, socket, sqlite3, stat, struct, subprocess, sys, tempfile, threading, time
 from collections import OrderedDict, deque
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -4924,6 +4924,95 @@ def s2_bundle(node_id=None):
 S2_CACHE_TTL = 2.0
 WS_POLL_INTERVAL = 2.0
 WS_HEARTBEAT_INTERVAL = 10.0
+WS_MAX_CONNECTIONS = 16
+WS_WRITE_TIMEOUT = 5.0
+WS_MAX_FRAME_BYTES = 65536
+_WS_ACTIVE_LOCK = threading.Lock()
+_WS_ACTIVE_CONNECTIONS = 0
+
+
+def _is_valid_ws_key(key):
+    if not key or len(key) != 24:
+        return False
+    try:
+        raw = base64.b64decode(key.encode("ascii"), validate=True)
+    except Exception:
+        return False
+    return len(raw) == 16 and base64.b64encode(raw).decode("ascii") == key
+
+
+def _ws_encode_frame(opcode, payload=b""):
+    b0 = 0x80 | (opcode & 0x0F)
+    n = len(payload)
+    if n < 126:
+        hdr = bytes((b0, n))
+    elif n < 65536:
+        hdr = bytes((b0, 126)) + n.to_bytes(2, "big")
+    else:
+        hdr = bytes((b0, 127)) + n.to_bytes(8, "big")
+    return hdr + payload
+
+
+def _ws_read_frame(sock, buf, max_payload=None, timeout=None):
+    if max_payload is None:
+        max_payload = WS_MAX_FRAME_BYTES
+    if timeout is None:
+        timeout = WS_WRITE_TIMEOUT
+    deadline = time.monotonic() + timeout
+
+    def _read_exact(n):
+        while len(buf) < n:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise socket.timeout("ws frame read timeout")
+            sock.settimeout(remaining)
+            chunk = sock.recv(min(4096, max(n - len(buf), 1024)))
+            if not chunk:
+                return None
+            buf.extend(chunk)
+        out = bytes(buf[:n])
+        del buf[:n]
+        return out
+
+    try:
+        hdr = _read_exact(2)
+        if hdr is None:
+            return "eof", None
+        b0, b1 = hdr[0], hdr[1]
+        fin = bool(b0 & 0x80)
+        rsv = b0 & 0x70
+        opcode = b0 & 0x0F
+        masked = bool(b1 & 0x80)
+        length = b1 & 0x7F
+        if not masked or rsv != 0:
+            return "protocol_error", 1002
+        if length == 126:
+            ext = _read_exact(2)
+            if ext is None:
+                return "eof", None
+            length = struct.unpack("!H", ext)[0]
+        elif length == 127:
+            ext = _read_exact(8)
+            if ext is None:
+                return "eof", None
+            length = struct.unpack("!Q", ext)[0]
+        if opcode >= 0x8 and (not fin or length > 125):
+            return "protocol_error", 1002
+        if length > max_payload:
+            return "protocol_error", 1009
+        mask_key = _read_exact(4)
+        if mask_key is None:
+            return "eof", None
+        raw_payload = _read_exact(length) if length else b""
+        if raw_payload is None:
+            return "eof", None
+        payload = bytes(b ^ mask_key[i & 3] for i, b in enumerate(raw_payload))
+        return "frame", (opcode, payload)
+    finally:
+        try:
+            sock.settimeout(WS_WRITE_TIMEOUT)
+        except OSError:
+            pass
 _S2_CACHE_LOCK = threading.Lock()
 _S2_CACHE = {
     "built_at": 0.0,
@@ -6967,15 +7056,36 @@ class H(BaseHTTPRequestHandler):
                     pass
 
     def _ws(self):
+        global _WS_ACTIVE_CONNECTIONS
         if not self._check_origin_and_host():
             return
-        if not self._require_auth(allow_query_token=True):
+        if not self._require_auth(allow_query_token=False):
             return
-        key = self.headers.get("Sec-WebSocket-Key")
-        if not key:
-            self._send(400, "{}"); return
+        upgrade_hdr = self.headers.get("Upgrade") or ""
+        upgrade_tokens = [tok.strip().lower() for tok in upgrade_hdr.split(",") if tok.strip()]
+        conn_hdr = self.headers.get("Connection") or ""
+        conn_tokens = [tok.strip().lower() for tok in conn_hdr.split(",") if tok.strip()]
+        if "websocket" not in upgrade_tokens or "upgrade" not in conn_tokens:
+            self._send(400, json.dumps({"ok": False, "err": "bad_websocket_upgrade"}))
+            return
+        version = (self.headers.get("Sec-WebSocket-Version") or "").strip()
+        if not version:
+            self._send(400, json.dumps({"ok": False, "err": "missing_websocket_version"}))
+            return
+        if version != "13":
+            self._send(
+                426,
+                json.dumps({"ok": False, "err": "unsupported_websocket_version"}),
+                extra_headers={"Sec-WebSocket-Version": "13"},
+            )
+            return
+        key = (self.headers.get("Sec-WebSocket-Key") or "").strip()
+        if not _is_valid_ws_key(key):
+            self._send(400, json.dumps({"ok": False, "err": "invalid_websocket_key"}))
+            return
         ws_sem = getattr(self.server, "_ws_sem", None)
         ws_acquired = False
+        ws_slot_acquired = False
         if ws_sem is not None:
             if not ws_sem.acquire(blocking=False):
                 self.close_connection = True
@@ -6986,9 +7096,24 @@ class H(BaseHTTPRequestHandler):
                 )
                 return
             ws_acquired = True
+        with _WS_ACTIVE_LOCK:
+            if _WS_ACTIVE_CONNECTIONS < WS_MAX_CONNECTIONS:
+                _WS_ACTIVE_CONNECTIONS += 1
+                ws_slot_acquired = True
+        if not ws_slot_acquired:
+            if ws_acquired:
+                ws_sem.release()
+                ws_acquired = False
+            self.close_connection = True
+            self._send(
+                503,
+                json.dumps({"ok": False, "err": "ws_busy"}),
+                extra_headers={"Connection": "close"},
+            )
+            return
         try:
             accept = base64.b64encode(hashlib.sha1(
-                (key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
+                (key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode("ascii")).digest()).decode("ascii")
             self.send_response(101)
             self.send_header("Upgrade", "websocket"); self.send_header("Connection", "Upgrade")
             self.send_header("Sec-WebSocket-Accept", accept); self.end_headers()
@@ -7003,6 +7128,11 @@ class H(BaseHTTPRequestHandler):
                 release_slot()
             sock = self.connection
             self._configure_ws_keepalive(sock)
+            try:
+                sock.settimeout(WS_WRITE_TIMEOUT)
+            except OSError:
+                return
+            recv_buf = bytearray()
             last_hash = None
             last_sent_at = 0.0
             while True:
@@ -7021,25 +7151,59 @@ class H(BaseHTTPRequestHandler):
                     msg = b"{}"
                     last_sent_at = now_mono
                 if msg is not None:
-                    n = len(msg)
-                    if n < 126: hdr = b"\x81" + bytes([n])
-                    elif n < 65536: hdr = b"\x81\x7e" + n.to_bytes(2, "big")
-                    else: hdr = b"\x81\x7f" + n.to_bytes(8, "big")
                     try:
-                        sock.sendall(hdr + msg)
+                        sock.sendall(_ws_encode_frame(0x1, msg))
                     except Exception:
                         return
                     if is_kiosk:
                         self._touch_kiosk_liveness()
                 r, _, _ = select.select([sock], [], [], WS_POLL_INTERVAL)
-                if r:
-                    try:
-                        data = sock.recv(1024)
-                    except Exception:
-                        return
-                    if not data or (len(data) >= 2 and ((data[0] & 0x0f) == 8 or (data[1] & 0x0f) == 8)):
-                        return
+                if r or recv_buf:
+                    while True:
+                        try:
+                            kind, item = _ws_read_frame(
+                                sock,
+                                recv_buf,
+                                max_payload=WS_MAX_FRAME_BYTES,
+                                timeout=WS_WRITE_TIMEOUT,
+                            )
+                        except Exception:
+                            return
+                        if kind == "eof":
+                            return
+                        if kind == "protocol_error":
+                            try:
+                                sock.sendall(_ws_encode_frame(0x8, struct.pack("!H", item)))
+                            except Exception:
+                                pass
+                            return
+                        opcode, payload = item
+                        if opcode == 0x8:
+                            close_payload = payload[:2] if len(payload) >= 2 else b""
+                            try:
+                                sock.sendall(_ws_encode_frame(0x8, close_payload))
+                            except Exception:
+                                pass
+                            return
+                        if opcode == 0x9:
+                            try:
+                                sock.sendall(_ws_encode_frame(0xA, payload))
+                            except Exception:
+                                return
+                        elif opcode in (0x0, 0x1, 0x2, 0xA):
+                            pass
+                        else:
+                            try:
+                                sock.sendall(_ws_encode_frame(0x8, struct.pack("!H", 1002)))
+                            except Exception:
+                                pass
+                            return
+                        if not recv_buf:
+                            break
         finally:
+            if ws_slot_acquired:
+                with _WS_ACTIVE_LOCK:
+                    _WS_ACTIVE_CONNECTIONS = max(0, _WS_ACTIVE_CONNECTIONS - 1)
             if ws_acquired:
                 ws_sem.release()
     def _send(self, code, body, ctype="application/json", extra_headers=None):

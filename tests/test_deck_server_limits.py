@@ -42,9 +42,10 @@ def _ws_connect(port, token):
     sock = socket.create_connection(("127.0.0.1", port), timeout=5)
     key = base64.b64encode(os.urandom(16)).decode("ascii")
     req = (
-        f"GET /ws?token={token} HTTP/1.1\r\n"
+        f"GET /ws HTTP/1.1\r\n"
         f"Host: 127.0.0.1:{port}\r\n"
         f"Origin: http://127.0.0.1:{port}\r\n"
+        f"Cookie: deck_token={token}\r\n"
         f"Upgrade: websocket\r\n"
         f"Connection: Upgrade\r\n"
         f"Sec-WebSocket-Key: {key}\r\n"
@@ -551,9 +552,10 @@ class TestDeckServerLimits(unittest.TestCase):
             with socket.create_connection(("127.0.0.1", port), timeout=2.0) as extra:
                 key = base64.b64encode(os.urandom(16)).decode("ascii")
                 req_raw = (
-                    f"GET /ws?token={self.token} HTTP/1.1\r\n"
+                    f"GET /ws HTTP/1.1\r\n"
                     f"Host: 127.0.0.1:{port}\r\n"
                     f"Origin: http://127.0.0.1:{port}\r\n"
+                    f"Cookie: deck_token={self.token}\r\n"
                     f"Upgrade: websocket\r\n"
                     f"Connection: Upgrade\r\n"
                     f"Sec-WebSocket-Key: {key}\r\n"
@@ -628,7 +630,12 @@ class TestDeckServerLimits(unittest.TestCase):
         try:
             handler = deck_server.H.__new__(deck_server.H)
             handler.server = srv
-            handler.headers = {"Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ=="}
+            handler.headers = {
+                "Upgrade": "websocket",
+                "Connection": "Upgrade",
+                "Sec-WebSocket-Version": "13",
+                "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ==",
+            }
             handler.close_connection = False
             handler._check_origin_and_host = mock.Mock(return_value=True)
             handler._require_auth = mock.Mock(return_value=True)

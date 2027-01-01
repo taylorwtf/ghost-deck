@@ -1119,10 +1119,16 @@ function clearFieldError(inputEl,errEl){
   }catch(e){}
   return tok;
  }
+ function _syncDeckCookie(v){
+  if(!v)return;
+  try{document.cookie="deck_token="+encodeURIComponent(v)+"; Path=/; SameSite=Strict";}catch(e){}
+ }
  window.deckToken=function(){
   var t=_readMetaToken()||_readQueryToken();
-  if(t){try{sessionStorage.setItem("deck_token",t);}catch(e){}return t;}
-  try{return sessionStorage.getItem("deck_token")||"";}catch(e){return "";}
+  if(t){try{sessionStorage.setItem("deck_token",t);}catch(e){}_syncDeckCookie(t);return t;}
+  try{t=sessionStorage.getItem("deck_token")||"";}catch(e){t="";}
+  if(t)_syncDeckCookie(t);
+  return t;
  };
  var _authPromptOpen=false;
  window.showDeckAuthPrompt=function(reasonMsg){
@@ -3140,10 +3146,10 @@ function connect(){
  if(_wsRetryT){clearTimeout(_wsRetryT);_wsRetryT=0;}
  if(ws&&(ws.readyState===0||ws.readyState===1))return;
  _clearWsConnectTimer();
- var _dt=window.deckToken?window.deckToken():"";
+ if(window.deckToken)window.deckToken();
  var _wsProto=(location.protocol==="https:")?"wss://":"ws://";
  var sock;
- try{sock=new WebSocket(_wsProto+(location.host||"127.0.0.1:8400")+"/ws"+(_dt?"?token="+encodeURIComponent(_dt):""));}catch(e){if(!_wsPaused&&!document.hidden){_pollTicks=0;_pollSig=null;poll();}return;}
+ try{sock=new WebSocket(_wsProto+(location.host||"127.0.0.1:8400")+"/ws");}catch(e){if(!_wsPaused&&!document.hidden){_pollTicks=0;_pollSig=null;poll();}return;}
  ws=sock;
  _wsConnectT=setTimeout(function(){
   _wsConnectT=0;
