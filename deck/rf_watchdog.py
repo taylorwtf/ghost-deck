@@ -9,6 +9,10 @@ _DECK_DIR = os.path.dirname(os.path.abspath(__file__))
 if _DECK_DIR and _DECK_DIR not in sys.path:
     sys.path.insert(0, _DECK_DIR)
 try:
+    from db_helper import open_rw
+except ImportError:  # pragma: no cover - package import path
+    from deck.db_helper import open_rw
+try:
     from rfdb_fleet import get_local_node_id, table_has_column
 except ImportError:  # pragma: no cover - package import path
     from deck.rfdb_fleet import get_local_node_id, table_has_column
@@ -412,13 +416,7 @@ def load_alerts(path=None):
 
 def _open_db(path=None):
     target = DB if path is None else path
-    conn = sqlite3.connect(target, timeout=SQLITE_TIMEOUT)
-    try:
-        conn.execute(f"PRAGMA busy_timeout={SQLITE_BUSY_TIMEOUT_MS}")
-    except Exception:
-        conn.close()
-        raise
-    return conn
+    return open_rw(target, timeout=SQLITE_TIMEOUT, busy_timeout_ms=SQLITE_BUSY_TIMEOUT_MS)
 
 
 def _insert_event(db, ts, src, kind, data, has_node_id=None):
@@ -673,6 +671,13 @@ def run_cycle(base, alerts, dirty=False):
         except Exception:
             pass
         db.commit()
+    except BaseException:
+        if getattr(db, "in_transaction", False):
+            try:
+                db.rollback()
+            except Exception:
+                pass
+        raise
     finally:
         db.close()
     # collect unpushed alerts and heartbeat, persist OUT and BASE first, then append ledger & dispatch HA pushes

@@ -45,6 +45,10 @@ import lte_decode  # production DLF walk: parse_ext, CH_NAMES, qc_ts — reused,
 from state_io import RotatingJsonlWriter, atomic_write_json
 
 from lte_bands import LTE_BANDS, band_of, earfcn_mhz as mhz_of
+try:
+    from db_helper import connect_ro, connect_rw, ensure_schema
+except ImportError:  # pragma: no cover - package import path
+    from deck.db_helper import connect_ro, connect_rw, ensure_schema
 
 def jload(p, default=None):
     try:
@@ -174,45 +178,26 @@ def db_latest(last_sib1_rowid=None, last_sib1_ts=0, last_sib1_db_id=None):
     db_id = _rfdb_id()
     if db_id is not None:
         out["sib1_db_id"] = db_id
-    c = None
     try:
-        c = sqlite3.connect("file:%s?mode=ro" % RFDB, uri=True, timeout=10)
-        try:
-            r = c.execute("select ts,rssi from phy order by ts desc limit 1").fetchone()
-            if r:
-                out["phy_last"] = {"ts": r[0], "rssi": r[1]}
-        except Exception:
-            pass
-        try:
-            max_row = c.execute("select max(rowid) from sib1").fetchone()
-            max_rowid = max_row[0] if max_row else None
-            out["sib1_max_rowid"] = max_rowid
-            db_recreated = (
-                last_sib1_db_id is not None
-                and db_id is not None
-                and list(last_sib1_db_id) != db_id
-            )
-            cursor_reset = False
-            if last_sib1_rowid is None:
-                if last_sib1_ts and last_sib1_ts > 0 and not db_recreated:
-                    rows = c.execute(
-                        "select rowid,ts,pci,earfcn,data from sib1 where ts > ? order by rowid asc",
-                        (last_sib1_ts,),
-                    ).fetchall()
-                else:
-                    rows = c.execute(
-                        "select rowid,ts,pci,earfcn,data from sib1 where rowid > 0 order by rowid asc"
-                    ).fetchall()
-            else:
-                cursor = last_sib1_rowid
-                if db_recreated:
-                    cursor_reset = True
-                    rows = c.execute(
-                        "select rowid,ts,pci,earfcn,data from sib1 where rowid > 0 order by rowid asc"
-                    ).fetchall()
-                elif max_rowid is None or cursor > max_rowid:
-                    cursor_reset = True
-                    if last_sib1_ts and last_sib1_ts > 0:
+        with connect_ro(RFDB) as c:
+            try:
+                r = c.execute("select ts,rssi from phy order by ts desc limit 1").fetchone()
+                if r:
+                    out["phy_last"] = {"ts": r[0], "rssi": r[1]}
+            except Exception:
+                pass
+            try:
+                max_row = c.execute("select max(rowid) from sib1").fetchone()
+                max_rowid = max_row[0] if max_row else None
+                out["sib1_max_rowid"] = max_rowid
+                db_recreated = (
+                    last_sib1_db_id is not None
+                    and db_id is not None
+                    and list(last_sib1_db_id) != db_id
+                )
+                cursor_reset = False
+                if last_sib1_rowid is None:
+                    if last_sib1_ts and last_sib1_ts > 0 and not db_recreated:
                         rows = c.execute(
                             "select rowid,ts,pci,earfcn,data from sib1 where ts > ? order by rowid asc",
                             (last_sib1_ts,),
@@ -222,66 +207,67 @@ def db_latest(last_sib1_rowid=None, last_sib1_ts=0, last_sib1_db_id=None):
                             "select rowid,ts,pci,earfcn,data from sib1 where rowid > 0 order by rowid asc"
                         ).fetchall()
                 else:
-                    rows = c.execute(
-                        "select rowid,ts,pci,earfcn,data from sib1 where rowid > ? order by rowid asc",
-                        (cursor,),
-                    ).fetchall()
-            sib1_new = [
-                {"rowid": r[0], "ts": r[1], "pci": r[2], "earfcn": r[3], "data": r[4]}
-                for r in rows
-            ]
-            out["sib1_new"] = sib1_new
-            out["sib1_cursor_reset"] = cursor_reset
-            out["sib1_db_recreated"] = db_recreated
-            if sib1_new:
-                out["sib1_last"] = sib1_new[-1]
-        except Exception:
-            pass
-        try:
-            r = c.execute("select ts,json from mib order by ts desc limit 1").fetchone()
-            if r:
-                out["mib_last"] = {"ts": r[0], "facts": r[1]}
-        except Exception:
-            pass
-    except Exception:
-        pass
-    finally:
-        if c is not None:
-            try:
-                c.close()
+                    cursor = last_sib1_rowid
+                    if db_recreated:
+                        cursor_reset = True
+                        rows = c.execute(
+                            "select rowid,ts,pci,earfcn,data from sib1 where rowid > 0 order by rowid asc"
+                        ).fetchall()
+                    elif max_rowid is None or cursor > max_rowid:
+                        cursor_reset = True
+                        if last_sib1_ts and last_sib1_ts > 0:
+                            rows = c.execute(
+                                "select rowid,ts,pci,earfcn,data from sib1 where ts > ? order by rowid asc",
+                                (last_sib1_ts,),
+                            ).fetchall()
+                        else:
+                            rows = c.execute(
+                                "select rowid,ts,pci,earfcn,data from sib1 where rowid > 0 order by rowid asc"
+                            ).fetchall()
+                    else:
+                        rows = c.execute(
+                            "select rowid,ts,pci,earfcn,data from sib1 where rowid > ? order by rowid asc",
+                            (cursor,),
+                        ).fetchall()
+                sib1_new = [
+                    {"rowid": r[0], "ts": r[1], "pci": r[2], "earfcn": r[3], "data": r[4]}
+                    for r in rows
+                ]
+                out["sib1_new"] = sib1_new
+                out["sib1_cursor_reset"] = cursor_reset
+                out["sib1_db_recreated"] = db_recreated
+                if sib1_new:
+                    out["sib1_last"] = sib1_new[-1]
             except Exception:
                 pass
+            try:
+                r = c.execute("select ts,json from mib order by ts desc limit 1").fetchone()
+                if r:
+                    out["mib_last"] = {"ts": r[0], "facts": r[1]}
+            except Exception:
+                pass
+    except Exception:
+        pass
     return out
 
 def evts_insert(kind, data):
-    c = None
     try:
         try:
             from rfdb_fleet import get_local_node_id, migrate_rfdb_node_provenance, table_has_column
         except ImportError:  # pragma: no cover - package import path
             from deck.rfdb_fleet import get_local_node_id, migrate_rfdb_node_provenance, table_has_column
         node_id = get_local_node_id()
-        c = sqlite3.connect(RFDB, timeout=15)
-        c.execute("PRAGMA busy_timeout=15000")
-        c.execute(
-            f"CREATE TABLE IF NOT EXISTS events(ts REAL,src TEXT,kind TEXT,data TEXT,"
-            f"node_id TEXT NOT NULL DEFAULT '{node_id}')"
-        )
-        if not table_has_column(c, "events", "node_id"):
-            migrate_rfdb_node_provenance(c, default_node_id=node_id)
-        c.execute(
-            "INSERT INTO events(ts,src,kind,data,node_id) VALUES(?,?,?,?,?)",
-            (time.time(), "modem_log", kind, json.dumps(data), node_id),
-        )
-        c.commit()
+        with connect_rw(RFDB) as c:
+            ensure_schema(c, tables=("events",), default_node_id=node_id)
+            if not table_has_column(c, "events", "node_id"):
+                migrate_rfdb_node_provenance(c, default_node_id=node_id)
+            c.execute(
+                "INSERT INTO events(ts,src,kind,data,node_id) VALUES(?,?,?,?,?)",
+                (time.time(), "modem_log", kind, json.dumps(data), node_id),
+            )
+            c.commit()
     except Exception:
         pass
-    finally:
-        if c is not None:
-            try:
-                c.close()
-            except Exception:
-                pass
 
 def open_log_writer(path=None, max_bytes=None, backup_count=None):
     return RotatingJsonlWriter(

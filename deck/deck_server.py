@@ -28,6 +28,10 @@ DECK_DIR = os.path.dirname(os.path.abspath(__file__))
 if DECK_DIR not in sys.path:
     sys.path.insert(0, DECK_DIR)
 try:
+    from db_helper import ensure_schema, open_ro, open_rw
+except ImportError:  # pragma: no cover - package import path
+    from deck.db_helper import ensure_schema, open_ro, open_rw
+try:
     from rfdb_fleet import (
         DEFAULT_NODE_ID,
         MAX_FLEET_META_BYTES,
@@ -3659,10 +3663,10 @@ def _prune_exports(base_dir, keep_dir=None, max_bundles=None, max_bytes=None):
     return {"pruned": pruned, "freed_bytes": freed_bytes, "errors": errors}
 
 def s2_db():
-    return sqlite3.connect("file:%s?mode=ro" % RFDB, uri=True)
+    return open_ro(RFDB)
 
 def wr_db():
-    return sqlite3.connect(RFDB, timeout=15)
+    return open_rw(RFDB)
 
 
 _HISTS_FULL_NODE_SQL = """
@@ -4215,50 +4219,6 @@ FLEET_MAX_CELLS_DATA_LEN = 16384
 FLEET_MAX_SIB1_DATA_LEN = 8192
 FLEET_MAX_MIB_JSON_LEN = 4096
 
-_FLEET_ENSURE_DDL = {
-    "wifi": (
-        f"CREATE TABLE IF NOT EXISTS wifi(bssid TEXT,ssid TEXT,chan INTEGER,mhz INTEGER,rssi INTEGER,"
-        f"cipher TEXT,vendor TEXT,first REAL,last REAL,node_id TEXT NOT NULL DEFAULT '{DEFAULT_NODE_ID}',"
-        f"PRIMARY KEY(node_id,bssid))"
-    ),
-    "events": (
-        f"CREATE TABLE IF NOT EXISTS events(ts REAL,src TEXT,kind TEXT,data TEXT,"
-        f"node_id TEXT NOT NULL DEFAULT '{DEFAULT_NODE_ID}')"
-    ),
-    "cells": (
-        f"CREATE TABLE IF NOT EXISTS cells(ts REAL,sim TEXT,data TEXT,"
-        f"node_id TEXT NOT NULL DEFAULT '{DEFAULT_NODE_ID}')"
-    ),
-    "rssi_hist": (
-        f"CREATE TABLE IF NOT EXISTS rssi_hist(key TEXT,ts REAL,v REAL,"
-        f"node_id TEXT NOT NULL DEFAULT '{DEFAULT_NODE_ID}')"
-    ),
-    "gnss": (
-        f"CREATE TABLE IF NOT EXISTS gnss(ts REAL,lat REAL,lon REAL,alt REAL,sats INTEGER,cn0 REAL,"
-        f"node_id TEXT NOT NULL DEFAULT '{DEFAULT_NODE_ID}')"
-    ),
-    "sib1": (
-        f"CREATE TABLE IF NOT EXISTS sib1(ts REAL,pci INTEGER,earfcn INTEGER,data TEXT,"
-        f"node_id TEXT NOT NULL DEFAULT '{DEFAULT_NODE_ID}')"
-    ),
-    "ring_manifest": (
-        f"CREATE TABLE IF NOT EXISTS ring_manifest(path TEXT,size INTEGER,sha TEXT,ts REAL,"
-        f"node_id TEXT NOT NULL DEFAULT '{DEFAULT_NODE_ID}',PRIMARY KEY(node_id,path))"
-    ),
-    "phy": (
-        f"CREATE TABLE IF NOT EXISTS phy(ts REAL,rssi INTEGER,"
-        f"node_id TEXT NOT NULL DEFAULT '{DEFAULT_NODE_ID}')"
-    ),
-    "mib": (
-        f"CREATE TABLE IF NOT EXISTS mib(ts REAL,json TEXT,"
-        f"node_id TEXT NOT NULL DEFAULT '{DEFAULT_NODE_ID}')"
-    ),
-    "paging": (
-        f"CREATE TABLE IF NOT EXISTS paging(ts REAL,n INTEGER,recs INTEGER,"
-        f"node_id TEXT NOT NULL DEFAULT '{DEFAULT_NODE_ID}')"
-    ),
-}
-
 
 def _parse_node_id_query(raw_path):
     """Parse optional ?node_id= query param. Returns (node_id_or_None, is_valid)."""
@@ -4746,8 +4706,6 @@ def fleet_ingest(payload, now=None, authenticated_node_id=None):
 
     c = wr_db()
     try:
-        c.execute("PRAGMA busy_timeout=15000")
-        c.execute("PRAGMA journal_mode=WAL")
         if MAX_FLEET_NODES > 0 and table_exists(c, "fleet_nodes"):
             exists = c.execute(
                 "SELECT 1 FROM fleet_nodes WHERE node_id=?",
@@ -4758,8 +4716,7 @@ def fleet_ingest(payload, now=None, authenticated_node_id=None):
                 if cur_count >= MAX_FLEET_NODES:
                     raise ValueError("fleet_node_limit_exceeded")
         c.execute("BEGIN IMMEDIATE")
-        for tbl in validated:
-            c.execute(_FLEET_ENSURE_DDL[tbl])
+        ensure_schema(c, tables=validated.keys())
         migrate_rfdb_node_provenance(c)
         for tbl, rows in validated.items():
             c.executemany(_INSERT_SQL[tbl], rows)

@@ -21,6 +21,7 @@ import re
 import select
 import sqlite3
 import stat
+import sys
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
@@ -542,6 +543,21 @@ def _get_local_ring_node_ids() -> Tuple[str, ...]:
             return (local, "i9-com3")
 
 
+def _connect_ro(db_path: Union[str, Path]):
+    """Open ``rf.db`` read-only via shared ``deck/db_helper.py``."""
+    try:
+        from deck.db_helper import connect_ro
+    except ImportError:
+        try:
+            from db_helper import connect_ro
+        except ImportError:
+            deck_dir = str(Path(__file__).resolve().parents[2])
+            if deck_dir not in sys.path:
+                sys.path.insert(0, deck_dir)
+            from db_helper import connect_ro
+    return connect_ro(db_path)
+
+
 def _ring_manifest_has_node_id(conn: sqlite3.Connection) -> bool:
     cols = [r[1] for r in conn.execute("PRAGMA table_info(ring_manifest)").fetchall()]
     return "node_id" in cols
@@ -560,29 +576,25 @@ def probe_ring_manifest(
     err: Optional[str] = None
 
     if db_readable:
-        conn: Optional[sqlite3.Connection] = None
         try:
-            conn = sqlite3.connect(f"file:{db_str}?mode=ro", uri=True, timeout=5)
-            cur = conn.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' AND name='ring_manifest'"
-            )
-            table_exists = cur.fetchone() is not None
-            if table_exists:
-                if _ring_manifest_has_node_id(conn):
-                    ring_nodes = _get_local_ring_node_ids()
-                    placeholders = ",".join("?" for _ in ring_nodes)
-                    row = conn.execute(
-                        f"SELECT COUNT(*) FROM ring_manifest WHERE node_id IN ({placeholders})",
-                        ring_nodes,
-                    ).fetchone()
-                else:
-                    row = conn.execute("SELECT COUNT(*) FROM ring_manifest").fetchone()
-                row_count = int(row[0]) if row else 0
+            with _connect_ro(db_str) as conn:
+                cur = conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name='ring_manifest'"
+                )
+                table_exists = cur.fetchone() is not None
+                if table_exists:
+                    if _ring_manifest_has_node_id(conn):
+                        ring_nodes = _get_local_ring_node_ids()
+                        placeholders = ",".join("?" for _ in ring_nodes)
+                        row = conn.execute(
+                            f"SELECT COUNT(*) FROM ring_manifest WHERE node_id IN ({placeholders})",
+                            ring_nodes,
+                        ).fetchone()
+                    else:
+                        row = conn.execute("SELECT COUNT(*) FROM ring_manifest").fetchone()
+                    row_count = int(row[0]) if row else 0
         except sqlite3.Error as exc:
             err = str(exc)
-        finally:
-            if conn is not None:
-                conn.close()
     elif not db_exists:
         err = "rfdb_missing"
     else:
@@ -618,8 +630,7 @@ def read_ring_manifest_rows(
     db_str = str(rfdb_path)
     if not os.path.isfile(db_str):
         return []
-    conn = sqlite3.connect(f"file:{db_str}?mode=ro", uri=True, timeout=5)
-    try:
+    with _connect_ro(db_str) as conn:
         cur = conn.execute(
             "SELECT name FROM sqlite_master WHERE type='table' AND name='ring_manifest'"
         )
@@ -637,8 +648,6 @@ def read_ring_manifest_rows(
             rows = conn.execute(
                 "SELECT path, size, sha, ts FROM ring_manifest ORDER BY ts ASC, path ASC"
             ).fetchall()
-    finally:
-        conn.close()
 
     out: List[Dict[str, Any]] = []
     for path, size, sha, ts in rows:

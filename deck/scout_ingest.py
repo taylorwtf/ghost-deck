@@ -40,6 +40,10 @@ import gnss_log
 import trusted_io
 from state_io import RotatingJsonlWriter
 try:
+    from db_helper import ensure_schema, open_rw
+except ImportError:  # pragma: no cover - package import path
+    from deck.db_helper import ensure_schema, open_rw
+try:
     from rfdb_fleet import get_local_node_id, table_has_column
 except ImportError:  # pragma: no cover - package import path
     from deck.rfdb_fleet import get_local_node_id, table_has_column
@@ -908,14 +912,23 @@ def poll_scout(target, adb_bin="adb", timeout_s=ADB_CMD_TIMEOUT_S, connect_timeo
 
 def _open_rfdb(db_path=None):
     path = RFDB if db_path is None else db_path
-    conn = sqlite3.connect(path, timeout=15)
+    return open_rw(path)
+
+
+@contextlib.contextmanager
+def _rfdb_conn(db_path=None):
+    conn = _open_rfdb(db_path)
     try:
-        conn.execute("PRAGMA busy_timeout=15000")
-        conn.execute("PRAGMA journal_mode=WAL")
-    except Exception:
-        conn.close()
+        yield conn
+    except BaseException:
+        if getattr(conn, "in_transaction", False):
+            try:
+                conn.rollback()
+            except Exception:
+                pass
         raise
-    return conn
+    finally:
+        conn.close()
 
 
 def db_insert_fix(ts, fix, db_path=None):
@@ -925,12 +938,8 @@ def db_insert_fix(ts, fix, db_path=None):
     target_db = RFDB if db_path is None else db_path
     try:
         node_id = get_local_node_id()
-        with contextlib.closing(_open_rfdb(db_path)) as conn:
-            conn.execute(
-                f"CREATE TABLE IF NOT EXISTS gnss("
-                f"ts REAL,lat REAL,lon REAL,alt REAL,sats INTEGER,cn0 REAL,"
-                f"node_id TEXT NOT NULL DEFAULT '{node_id}')"
-            )
+        with _rfdb_conn(db_path) as conn:
+            ensure_schema(conn, tables=("gnss",), default_node_id=node_id)
             if table_has_column(conn, "gnss", "node_id"):
                 conn.execute(
                     "INSERT INTO gnss(ts,lat,lon,alt,sats,cn0,node_id) VALUES(?,?,?,?,?,?,?)",
@@ -995,11 +1004,9 @@ def db_insert_cells(ts, sim, cells, db_path=None):
     try:
         node_id = get_local_node_id()
         hist_entries = _extract_lte_rssi_hist_entries(cells)
-        with contextlib.closing(_open_rfdb(db_path)) as conn:
-            conn.execute(
-                f"CREATE TABLE IF NOT EXISTS cells("
-                f"ts REAL,sim TEXT,data TEXT,node_id TEXT NOT NULL DEFAULT '{node_id}')"
-            )
+        with _rfdb_conn(db_path) as conn:
+            tables = ("cells", "rssi_hist") if hist_entries else ("cells",)
+            ensure_schema(conn, tables=tables, default_node_id=node_id)
             if table_has_column(conn, "cells", "node_id"):
                 conn.execute(
                     "INSERT INTO cells(ts,sim,data,node_id) VALUES(?,?,?,?)",
@@ -1011,10 +1018,6 @@ def db_insert_cells(ts, sim, cells, db_path=None):
                     (ts, sim or "UNKNOWN", json.dumps(cells, sort_keys=True)),
                 )
             if hist_entries:
-                conn.execute(
-                    f"CREATE TABLE IF NOT EXISTS rssi_hist("
-                    f"key TEXT,ts REAL,v REAL,node_id TEXT NOT NULL DEFAULT '{node_id}')"
-                )
                 if table_has_column(conn, "rssi_hist", "node_id"):
                     conn.executemany(
                         "INSERT INTO rssi_hist(key,ts,v,node_id) VALUES(?,?,?,?)",
@@ -1037,11 +1040,8 @@ def db_insert_event(ts, kind, data, db_path=None):
     target_db = RFDB if db_path is None else db_path
     try:
         node_id = get_local_node_id()
-        with contextlib.closing(_open_rfdb(db_path)) as conn:
-            conn.execute(
-                f"CREATE TABLE IF NOT EXISTS events("
-                f"ts REAL,src TEXT,kind TEXT,data TEXT,node_id TEXT NOT NULL DEFAULT '{node_id}')"
-            )
+        with _rfdb_conn(db_path) as conn:
+            ensure_schema(conn, tables=("events",), default_node_id=node_id)
             if table_has_column(conn, "events", "node_id"):
                 conn.execute(
                     "INSERT INTO events(ts,src,kind,data,node_id) VALUES(?,?,?,?,?)",

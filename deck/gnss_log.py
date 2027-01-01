@@ -51,6 +51,10 @@ for _p in (os.path.dirname(os.path.abspath(__file__)), "/root/deck"):
         sys.path.insert(0, _p)
 from state_io import RotatingJsonlWriter
 try:
+    from db_helper import connect_rw, ensure_schema
+except ImportError:  # pragma: no cover - package import path
+    from deck.db_helper import connect_rw, ensure_schema
+try:
     from rfdb_fleet import get_local_node_id, migrate_rfdb_node_provenance, table_has_column
 except ImportError:  # pragma: no cover - package import path
     from deck.rfdb_fleet import get_local_node_id, migrate_rfdb_node_provenance, table_has_column
@@ -155,31 +159,20 @@ def parse_fixes(text):
     return fixes
 
 def db_insert_fix(ts, f):
-    c = None
     try:
         node_id = get_local_node_id()
-        c = sqlite3.connect(RFDB, timeout=15)
-        c.execute("PRAGMA busy_timeout=15000")
-        c.execute(
-            f"CREATE TABLE IF NOT EXISTS gnss(ts REAL,lat REAL,lon REAL,alt REAL,"
-            f"sats INTEGER,cn0 REAL,node_id TEXT NOT NULL DEFAULT '{node_id}')"
-        )
-        if not table_has_column(c, "gnss", "node_id"):
-            migrate_rfdb_node_provenance(c, default_node_id=node_id)
-        c.execute(
-            "INSERT INTO gnss(ts,lat,lon,alt,sats,cn0,node_id) VALUES(?,?,?,?,?,?,?)",
-            (ts, f.get("lat"), f.get("lon"), f.get("alt_m"), None, None, node_id),
-        )
-        c.commit()
+        with connect_rw(RFDB) as c:
+            ensure_schema(c, tables=("gnss",), default_node_id=node_id)
+            if not table_has_column(c, "gnss", "node_id"):
+                migrate_rfdb_node_provenance(c, default_node_id=node_id)
+            c.execute(
+                "INSERT INTO gnss(ts,lat,lon,alt,sats,cn0,node_id) VALUES(?,?,?,?,?,?,?)",
+                (ts, f.get("lat"), f.get("lon"), f.get("alt_m"), None, None, node_id),
+            )
+            c.commit()
         return True
     except Exception:
         return False
-    finally:
-        if c is not None:
-            try:
-                c.close()
-            except Exception:
-                pass
 
 def open_log_writer(path=None, max_bytes=None, backup_count=None):
     return RotatingJsonlWriter(

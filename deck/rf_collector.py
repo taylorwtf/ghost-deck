@@ -9,6 +9,10 @@ if _DECK_DIR not in sys.path:
     sys.path.insert(0, _DECK_DIR)
 import trusted_io
 try:
+    from db_helper import COLLECTOR_TABLES, ensure_schema, open_rw
+except ImportError:  # pragma: no cover - package import path
+    from deck.db_helper import COLLECTOR_TABLES, ensure_schema, open_rw
+try:
     from rfdb_fleet import (
         ensure_rssi_hist_keys,
         get_local_node_id,
@@ -153,36 +157,16 @@ def _migrate_watch_and_notes_uniqueness(conn):
 
 def db_init():
     node_id = get_local_node_id()
-    c = sqlite3.connect(DB, timeout=15)
-    c.execute("PRAGMA busy_timeout=15000")
-    c.execute("PRAGMA auto_vacuum=INCREMENTAL")
-    c.execute("PRAGMA journal_mode=WAL")
-    c.executescript(f"""
-    CREATE TABLE IF NOT EXISTS wifi(bssid TEXT,ssid TEXT,chan INTEGER,mhz INTEGER,rssi INTEGER,
-      cipher TEXT,vendor TEXT,first REAL,last REAL,node_id TEXT NOT NULL DEFAULT '{node_id}',
-      PRIMARY KEY(node_id,bssid));
-    CREATE TABLE IF NOT EXISTS events(ts REAL,src TEXT,kind TEXT,data TEXT,
-      node_id TEXT NOT NULL DEFAULT '{node_id}');
-    CREATE TABLE IF NOT EXISTS cells(ts REAL,sim TEXT,data TEXT,
-      node_id TEXT NOT NULL DEFAULT '{node_id}');
-    CREATE TABLE IF NOT EXISTS rssi_hist(key TEXT,ts REAL,v REAL,
-      node_id TEXT NOT NULL DEFAULT '{node_id}');
-    CREATE TABLE IF NOT EXISTS watch(key TEXT,ts REAL,PRIMARY KEY(key));
-    CREATE TABLE IF NOT EXISTS notes(key TEXT,txt TEXT,PRIMARY KEY(key));
-    CREATE TABLE IF NOT EXISTS gnss(ts REAL,lat REAL,lon REAL,alt REAL,sats INTEGER,cn0 REAL,
-      node_id TEXT NOT NULL DEFAULT '{node_id}');
-    CREATE INDEX IF NOT EXISTS idx_rssi_hist_ts ON rssi_hist(ts);
-    CREATE INDEX IF NOT EXISTS idx_rssi_hist_key_ts ON rssi_hist(key, ts);
-    CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts);
-    CREATE INDEX IF NOT EXISTS idx_events_kind_data ON events(kind, data) WHERE kind='NEW_BSSID';
-    CREATE INDEX IF NOT EXISTS idx_cells_ts ON cells(ts);
-    CREATE INDEX IF NOT EXISTS idx_gnss_ts ON gnss(ts);
-    CREATE INDEX IF NOT EXISTS idx_wifi_last ON wifi(last);
-    """)
-    migrate_rfdb_node_provenance(c, default_node_id=node_id)
-    ensure_rssi_hist_keys(c)
-    _migrate_watch_and_notes_uniqueness(c)
-    c.commit()
+    c = open_rw(DB, auto_vacuum="INCREMENTAL")
+    try:
+        ensure_schema(c, tables=COLLECTOR_TABLES, default_node_id=node_id)
+        migrate_rfdb_node_provenance(c, default_node_id=node_id)
+        ensure_rssi_hist_keys(c)
+        _migrate_watch_and_notes_uniqueness(c)
+        c.commit()
+    except Exception:
+        c.close()
+        raise
     return c
 
 def load_oui():

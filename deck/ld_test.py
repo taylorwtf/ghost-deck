@@ -11,6 +11,10 @@ for p in ("/root/deck/pylibs", os.path.dirname(os.path.abspath(__file__))):
 
 import lte_decode as _lte_decode
 try:
+    from db_helper import LTE_TABLES, connect_rw, ensure_schema, open_rw
+except ImportError:  # pragma: no cover - package import path
+    from deck.db_helper import LTE_TABLES, connect_rw, ensure_schema, open_rw
+try:
     from rfdb_fleet import (
         DEFAULT_NODE_ID,
         get_local_node_id,
@@ -125,26 +129,8 @@ def save_state(st):
 _sha_cache = {}
 _sha256_file = _lte_decode._sha256_file
 
-_RFDB_SCHEMA = (
-    f"CREATE TABLE IF NOT EXISTS sib1(ts REAL,pci INTEGER,earfcn INTEGER,data TEXT,node_id TEXT NOT NULL DEFAULT '{DEFAULT_NODE_ID}')",
-    f"CREATE TABLE IF NOT EXISTS ring_manifest(path TEXT,size INTEGER,sha TEXT,ts REAL,node_id TEXT NOT NULL DEFAULT '{DEFAULT_NODE_ID}',PRIMARY KEY(node_id,path))",
-    "CREATE INDEX IF NOT EXISTS idx_ring_manifest_ts ON ring_manifest(ts)",
-    f"CREATE TABLE IF NOT EXISTS phy(ts REAL,rssi INTEGER,node_id TEXT NOT NULL DEFAULT '{DEFAULT_NODE_ID}')",
-    f"CREATE TABLE IF NOT EXISTS mib(ts REAL,json TEXT,node_id TEXT NOT NULL DEFAULT '{DEFAULT_NODE_ID}')",
-    f"CREATE TABLE IF NOT EXISTS paging(ts REAL,n INTEGER,recs INTEGER,node_id TEXT NOT NULL DEFAULT '{DEFAULT_NODE_ID}')",
-    f"CREATE TABLE IF NOT EXISTS cells(ts REAL,sim TEXT,data TEXT,node_id TEXT NOT NULL DEFAULT '{DEFAULT_NODE_ID}')",
-)
-
 def _open_rfdb():
-    c = sqlite3.connect(RFDB, timeout=15, isolation_level=None)
-    try:
-        c.execute("PRAGMA busy_timeout=15000")
-        c.execute("PRAGMA journal_mode=WAL")
-        c.execute("PRAGMA synchronous=NORMAL")
-    except Exception:
-        c.close()
-        raise
-    return c
+    return open_rw(RFDB, isolation_level=None)
 
 def _pad_node_rows(rows, expected_cols, default_node_id):
     return [
@@ -165,26 +151,15 @@ def _flush_rfdb(sib1_rows=(), manifest_rows=(), phy_rows=(),
     )
     if not any(rows for _, rows in batches):
         return False
-    c = _open_rfdb()
-    try:
+    with connect_rw(RFDB, isolation_level=None) as c:
         c.execute("BEGIN IMMEDIATE")
-        for ddl in _RFDB_SCHEMA:
-            c.execute(ddl)
+        ensure_schema(c, tables=LTE_TABLES, default_node_id=default_node_id)
         migrate_rfdb_node_provenance(c, default_node_id=default_node_id)
         for sql, rows in batches:
             if rows:
                 c.executemany(sql, rows)
         c.execute("COMMIT")
         return True
-    except Exception:
-        if c.in_transaction:
-            try:
-                c.execute("ROLLBACK")
-            except Exception:
-                pass
-        raise
-    finally:
-        c.close()
 
 def db_upsert_obs(ts, sim, data, node_id=None):
     _flush_rfdb(cells_rows=[(ts, sim, json.dumps(data), node_id or get_local_node_id())])
