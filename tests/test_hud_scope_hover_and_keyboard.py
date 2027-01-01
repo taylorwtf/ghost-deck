@@ -614,6 +614,11 @@ class TestHudScopeHoverAndKeyboardBrowser(unittest.TestCase):
             # Edge case: non-finite frequency or RSSI omits those tokens (ZERO-MOCK)
             page.evaluate(
                 """() => {
+                    window.VIEW = "paused";
+                    if (window.HUD_RAF) {
+                        cancelAnimationFrame(window.HUD_RAF);
+                        window.HUD_RAF = 0;
+                    }
                     window.HUD_PEAKS = [
                         { c: { skey: "w:nf:01", id: "NO_METRICS", mhz: NaN }, x: 100, sig: NaN, watched: false }
                     ];
@@ -1798,7 +1803,7 @@ class TestHudScopeHoverAndKeyboardBrowser(unittest.TestCase):
                         { bssid: "aa:bb:cc:52:00:02", ssid: "W2", mhz: 5785, chan: 157, rssi: -25, first: nowSec - 60, last: nowSec },
                         { bssid: "aa:bb:cc:52:00:03", ssid: "W3", mhz: 2412, chan: 1, rssi: -30, first: nowSec - 60, last: nowSec },
                         { bssid: "aa:bb:cc:52:00:04", ssid: "W4", mhz: 2462, chan: 11, rssi: -35, first: nowSec - 60, last: nowSec },
-                        { bssid: "aa:bb:cc:52:00:05", ssid: "W5", mhz: 900, chan: 1, rssi: -65, first: nowSec - 60, last: nowSec }
+                        { bssid: "aa:bb:cc:52:00:05", ssid: "W5", mhz: 2400, chan: 1, rssi: -65, first: nowSec - 60, last: nowSec }
                     ];
                     // Add dense unwatched markers across 5 GHz and upper-2.4 GHz so W2 fails slotHits
                     // while W1, W3, and W4 fit in callout boxes.
