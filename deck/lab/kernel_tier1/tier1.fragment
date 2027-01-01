@@ -1,8 +1,10 @@
-# TB-X704V (MSM8953 / 3.18.140) Tier-1 Zero-Risk Kernel Kconfig Fragment
+# TB-X704V (MSM8953 / 3.18.140) Tier-1 Built-In Base Kernel Kconfig Fragment
 # Pinned base: lukaspieper/msm8953 @ f21bb40e154a (lineageos_tbx704_defconfig)
 #
-# Scope: ONLY the six zero-porting-risk Tier-1 feature flips verified in
-# TB-X704V Kernel Opportunity Map (Sections 04 and 08, Lane A & Lane C).
+# Scope: Built-in (=y) core Tier-1 framework flags only (zero =m drivers).
+# Compose with one or more modular driver profile fragments under
+# deck/lab/kernel_tier1/profiles/ (e.g., profiles/usb-serial.fragment,
+# profiles/rf-dongles.fragment) via build_tier1.sh --module-profile.
 #
 # Explicitly excluded (rejected by kconfig.py):
 #   - KPROBES / KPROBE_EVENTS (requires arm64 arch backport from 4.8+)
@@ -22,8 +24,24 @@ CONFIG_FUNCTION_GRAPH_TRACER=y
 CONFIG_FTRACE_SYSCALLS=y
 CONFIG_STACK_TRACER=y
 
-# 3. Netfilter nf_tables policy engine
+# 3. Netfilter nf_tables policy engine and core 3.18 sub-options
 CONFIG_NF_TABLES=y
+CONFIG_NF_TABLES_INET=y
+CONFIG_NF_TABLES_IPV4=y
+CONFIG_NF_TABLES_IPV6=y
+CONFIG_NFT_META=y
+CONFIG_NFT_CT=y
+CONFIG_NFT_RBTREE=y
+CONFIG_NFT_HASH=y
+CONFIG_NFT_COUNTER=y
+CONFIG_NFT_LOG=y
+CONFIG_NFT_LIMIT=y
+CONFIG_NFT_NAT=y
+CONFIG_NFT_REJECT=y
+CONFIG_NFT_REJECT_IPV4=y
+CONFIG_NFT_REJECT_IPV6=y
+CONFIG_NFT_REJECT_INET=y
+CONFIG_NFT_COMPAT=y
 
 # 4. Virtual Ethernet pairs
 CONFIG_VETH=y
@@ -31,5 +49,16 @@ CONFIG_VETH=y
 # 5. VXLAN overlay tunneling
 CONFIG_VXLAN=y
 
-# 6. USB ConfigFS gadget framework
+# 6. USB ConfigFS gadget framework and non-forbidden function drivers
+#    (CONFIG_USB_CONFIGFS_F_HID is intentionally excluded and rejected by kconfig.py)
 CONFIG_USB_CONFIGFS=y
+CONFIG_USB_CONFIGFS_SERIAL=y
+CONFIG_USB_CONFIGFS_ACM=y
+CONFIG_USB_CONFIGFS_OBEX=y
+CONFIG_USB_CONFIGFS_NCM=y
+CONFIG_USB_CONFIGFS_ECM=y
+CONFIG_USB_CONFIGFS_ECM_SUBSET=y
+CONFIG_USB_CONFIGFS_RNDIS=y
+CONFIG_USB_CONFIGFS_EEM=y
+CONFIG_USB_CONFIGFS_MASS_STORAGE=y
+CONFIG_USB_CONFIGFS_F_FS=y

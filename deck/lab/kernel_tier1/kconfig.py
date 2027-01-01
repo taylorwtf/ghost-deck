@@ -26,7 +26,7 @@ import re
 import sys
 import zlib
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 try:
     from deck.lab.kernel_tier1 import (
@@ -156,6 +156,7 @@ def validate_kconfig_mapping(
     config: Mapping[str, str],
     *,
     malformed_lines: Optional[List[str]] = None,
+    require_modules: bool = False,
 ) -> Dict[str, Any]:
     """Validate a parsed Kconfig mapping against Tier-1 requirements and exclusions."""
     malformed = list(malformed_lines or [])
@@ -184,10 +185,18 @@ def validate_kconfig_mapping(
         if is_forbidden_flag(name) and val not in ("n", ""):
             forbidden_enabled.append({"flag": name, "value": val})
 
+    module_flags = sorted(name for name, val in config.items() if val == "m")
+    module_errors: List[str] = []
+    if require_modules and len(module_flags) == 0:
+        module_errors.append(
+            "NO_LOADABLE_MODULES: merged config must enable at least one =m driver"
+        )
+
     ok = (
         len(missing_or_disabled) == 0
         and len(forbidden_enabled) == 0
         and len(malformed) == 0
+        and len(module_errors) == 0
     )
 
     return {
@@ -198,46 +207,115 @@ def validate_kconfig_mapping(
         "missing_or_disabled": missing_or_disabled,
         "forbidden_enabled": forbidden_enabled,
         "malformed_lines": malformed,
+        "module_flags": module_flags,
+        "module_count": len(module_flags),
+        "require_modules": bool(require_modules),
+        "module_errors": module_errors,
         "total_parsed_entries": len(config),
     }
 
 
-def validate_kconfig_file(path: Path) -> Dict[str, Any]:
-    """Read and validate a Kconfig fragment, `.config`, or `/proc/config.gz`."""
-    text, err = read_kconfig_file(path)
-    if err is not None:
-        return {
-            "ok": False,
-            "status": "FAIL",
-            "path": os.fspath(path),
-            "error": err,
-            "required_flags": {},
-            "feature_groups": {},
-            "missing_or_disabled": list(REQUIRED_TIER1_FLAGS),
-            "forbidden_enabled": [],
-            "malformed_lines": [],
-            "total_parsed_entries": 0,
-        }
+def _file_error_result(
+    base_path: Path,
+    profile_paths: Sequence[Path],
+    err: str,
+    *,
+    require_modules: bool,
+) -> Dict[str, Any]:
+    return {
+        "ok": False,
+        "status": "FAIL",
+        "path": os.fspath(base_path),
+        "profiles": [os.fspath(p) for p in profile_paths],
+        "error": err,
+        "required_flags": {},
+        "feature_groups": {},
+        "missing_or_disabled": list(REQUIRED_TIER1_FLAGS),
+        "forbidden_enabled": [],
+        "malformed_lines": [],
+        "module_flags": [],
+        "module_count": 0,
+        "require_modules": bool(require_modules),
+        "module_errors": [],
+        "total_parsed_entries": 0,
+    }
 
-    parsed, malformed = parse_kconfig_text(text)
-    result = validate_kconfig_mapping(parsed, malformed_lines=malformed)
-    result["path"] = os.fspath(path)
+
+def validate_kconfig_files(
+    base_path: Path,
+    profile_paths: Sequence[Path] = (),
+    *,
+    require_modules: bool = True,
+) -> Dict[str, Any]:
+    """Read, merge, and validate a base Kconfig fragment with modular profile fragments."""
+    profiles = tuple(profile_paths)
+    base_text, err = read_kconfig_file(base_path)
+    if err is not None:
+        return _file_error_result(base_path, profiles, err, require_modules=require_modules)
+
+    merged, malformed = parse_kconfig_text(base_text)
+
+    for prof_path in profiles:
+        prof_text, prof_err = read_kconfig_file(prof_path)
+        if prof_err is not None:
+            return _file_error_result(
+                base_path, profiles, prof_err, require_modules=require_modules
+            )
+        prof_parsed, prof_malformed = parse_kconfig_text(prof_text)
+        merged.update(prof_parsed)
+        malformed.extend(f"{os.fspath(prof_path)}:{m}" for m in prof_malformed)
+
+    result = validate_kconfig_mapping(
+        merged,
+        malformed_lines=malformed,
+        require_modules=require_modules,
+    )
+    result["path"] = os.fspath(base_path)
+    result["profiles"] = [os.fspath(p) for p in profiles]
     result["error"] = None
     return result
+
+
+def validate_kconfig_file(
+    path: Path,
+    *,
+    profiles: Optional[Sequence[Path]] = None,
+    require_modules: Optional[bool] = None,
+) -> Dict[str, Any]:
+    """Read and validate a Kconfig fragment, `.config`, or `/proc/config.gz`."""
+    prof_list = tuple(profiles or ())
+    if require_modules is None:
+        req_mod = len(prof_list) > 0
+    else:
+        req_mod = require_modules
+    return validate_kconfig_files(path, prof_list, require_modules=req_mod)
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
             "Validate a TB-X704V Tier-1 Kconfig fragment, .config, or /proc/config.gz "
-            "against required Tier-1 flags and forbidden non-Tier-1 exclusions."
+            "against required Tier-1 flags, optional modular driver profiles, and "
+            "forbidden non-Tier-1 exclusions."
         )
     )
     parser.add_argument(
         "--fragment",
         type=Path,
         default=DEFAULT_FRAGMENT_PATH,
-        help=f"Path to Kconfig fragment or config.gz (default: {DEFAULT_FRAGMENT_PATH})",
+        help=f"Path to base Kconfig fragment or config.gz (default: {DEFAULT_FRAGMENT_PATH})",
+    )
+    parser.add_argument(
+        "--profile",
+        action="append",
+        type=Path,
+        default=[],
+        help="Optional modular driver profile fragment to merge with --fragment (repeatable).",
+    )
+    parser.add_argument(
+        "--require-modules",
+        action="store_true",
+        help="Fail if merged Kconfig has zero =m module flags (implied when --profile is used).",
     )
     parser.add_argument(
         "--compact",
@@ -249,7 +327,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 def main(argv: Optional[List[str]] = None) -> int:
     args = build_arg_parser().parse_args(argv)
-    result = validate_kconfig_file(args.fragment)
+    require_modules = bool(args.require_modules or args.profile)
+    result = validate_kconfig_file(
+        args.fragment,
+        profiles=args.profile or None,
+        require_modules=require_modules,
+    )
     if args.compact:
         print(json.dumps(result, separators=(",", ":"), sort_keys=True))
     else:

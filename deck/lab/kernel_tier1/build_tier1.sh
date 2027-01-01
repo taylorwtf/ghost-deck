@@ -20,11 +20,13 @@ SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 KCONFIG_PY="$SCRIPT_DIR/kconfig.py"
 DTB_VERIFY_PY="$SCRIPT_DIR/dtb_verify.py"
 FRAGMENT_PATH="$SCRIPT_DIR/tier1.fragment"
+PROFILES_DIR="$SCRIPT_DIR/profiles"
 
 KERNEL_SRC=""
 OUT_DIR=""
 DEFCONFIG="lineageos_tbx704_defconfig"
 EXPECTED_COMMIT="f21bb40e154a"
+EXPECTED_VERMAGIC=""
 CROSS_COMPILE="aarch64-linux-gnu-"
 JOBS=""
 MAKE_BIN="make"
@@ -32,10 +34,12 @@ GIT_BIN="git"
 PYTHON_BIN="python3"
 EXTRA_MAKE_ARGS=""
 MAKE_ARGS_QUOTED=""
+MODULE_PROFILES_QUOTED=""
 ALLOW_STANDBY=0
 ALLOW_DIRTY=0
 MANIFEST_TMP=""
 KO_MANIFEST_TMP=""
+SYMVERS_TMP=""
 
 cleanup() {
   if [ -n "$MANIFEST_TMP" ]; then
@@ -43,6 +47,9 @@ cleanup() {
   fi
   if [ -n "$KO_MANIFEST_TMP" ]; then
     rm -f "$KO_MANIFEST_TMP"
+  fi
+  if [ -n "$SYMVERS_TMP" ]; then
+    rm -f "$SYMVERS_TMP"
   fi
 }
 
@@ -65,7 +72,10 @@ Usage: DECK_LAB_KERNEL_TIER1=1 sh deck/lab/kernel_tier1/build_tier1.sh \
 Options:
   --kernel-src <dir>       Local checkout of lukaspieper/msm8953 (required)
   --out-dir <dir>          Output directory for build tree, logs, and manifest (required)
-  --fragment <path>        Tier-1 Kconfig fragment (default: deck/lab/kernel_tier1/tier1.fragment)
+  --fragment <path>        Tier-1 base Kconfig fragment (default: deck/lab/kernel_tier1/tier1.fragment)
+  --module-profile <spec>  Repeatable modular driver profile name (e.g. usb-serial, rf-dongles)
+                           or path to a .fragment file to merge on top of --fragment
+  --expected-vermagic <s>  Expected kernel release / ELF .modinfo vermagic (default: kernel.release)
   --defconfig <name>       Kernel defconfig (default: lineageos_tbx704_defconfig)
   --expected-commit <sha>  Pinned git commit prefix (default: f21bb40e154a)
   --cross-compile <prefix> Cross-compiler prefix (default: aarch64-linux-gnu-)
@@ -154,6 +164,16 @@ append_make_arg() {
   fi
 }
 
+append_module_profile() {
+  _escaped=$(printf '%sx' "$1" | sed "s/'/'\\\\''/g")
+  _escaped="${_escaped%x}"
+  if [ -n "$MODULE_PROFILES_QUOTED" ]; then
+    MODULE_PROFILES_QUOTED="$MODULE_PROFILES_QUOTED '$_escaped'"
+  else
+    MODULE_PROFILES_QUOTED="'$_escaped'"
+  fi
+}
+
 run_make() {
   _log_file="$1"
   _log_mode="$2"
@@ -211,6 +231,16 @@ while [ $# -gt 0 ]; do
     --fragment)
       [ $# -ge 2 ] || die "--fragment requires a file argument"
       FRAGMENT_PATH="$2"
+      shift 2
+      ;;
+    --module-profile)
+      [ $# -ge 2 ] || die "--module-profile requires a profile name or path"
+      append_module_profile "$2"
+      shift 2
+      ;;
+    --expected-vermagic)
+      [ $# -ge 2 ] || die "--expected-vermagic requires a value"
+      EXPECTED_VERMAGIC="$2"
       shift 2
       ;;
     --defconfig)
@@ -352,6 +382,52 @@ print(json.dumps(extra_tokens + direct_tokens))
 PYEOF
 ) || exit 1
 
+# Parse and resolve --module-profile entries (refusing symlinks and non-regular files)
+MODULE_PROFILES_JSON=$("$PYTHON_BIN" - "$PROFILES_DIR" "$MODULE_PROFILES_QUOTED" <<'PYEOF'
+import json, os, re, shlex, sys
+from pathlib import Path
+
+profiles_dir = Path(sys.argv[1])
+raw_quoted = sys.argv[2]
+try:
+    specs = shlex.split(raw_quoted) if raw_quoted else []
+except ValueError as exc:
+    sys.stderr.write(f"ERROR: invalid --module-profile quoting: {exc}\n")
+    sys.exit(1)
+
+resolved = []
+bare_re = re.compile(r"^[A-Za-z0-9._-]+$")
+
+for spec in specs:
+    if not spec:
+        sys.stderr.write("ERROR: empty --module-profile argument\n")
+        sys.exit(1)
+    if "/" not in spec and "\\" not in spec and ".." not in spec and bare_re.match(spec):
+        cand_name = spec if spec.endswith(".fragment") else f"{spec}.fragment"
+        candidate = profiles_dir / cand_name
+        if os.path.lexists(candidate):
+            target = candidate
+        else:
+            target = Path(spec)
+    else:
+        target = Path(spec)
+
+    t_str = os.fspath(target)
+    if os.path.islink(t_str):
+        sys.stderr.write(f"ERROR: refusing symlink for --module-profile: {t_str}\n")
+        sys.exit(1)
+    if not os.path.exists(t_str):
+        sys.stderr.write(f"ERROR: module profile fragment not found: {spec}\n")
+        sys.exit(1)
+    if not os.path.isfile(t_str):
+        sys.stderr.write(f"ERROR: refusing non-regular file for --module-profile: {t_str}\n")
+        sys.exit(1)
+    resolved.append(os.path.abspath(t_str))
+
+print(json.dumps(resolved))
+PYEOF
+) || exit 1
+
 # Step 1: Verify pinned commit ancestry f21bb40e154a and working tree cleanliness (offline local git check)
 ACTUAL_COMMIT=$("$GIT_BIN" -C "$KERNEL_SRC" rev-parse HEAD 2>/dev/null || true)
 [ -n "$ACTUAL_COMMIT" ] || die "failed to read git HEAD from $KERNEL_SRC"
@@ -382,9 +458,18 @@ if [ -n "$GIT_STATUS_OUT" ]; then
   fi
 fi
 
-# Step 2: Validate Tier-1 Kconfig fragment before touching build tree
-"$PYTHON_BIN" "$KCONFIG_PY" --fragment "$FRAGMENT_PATH" --compact >/dev/null || \
+# Step 2: Validate Tier-1 base + modular driver profile Kconfig fragments before touching build tree
+"$PYTHON_BIN" - "$PYTHON_BIN" "$KCONFIG_PY" "$FRAGMENT_PATH" "$MODULE_PROFILES_JSON" <<'PYEOF' >/dev/null || \
   die "Tier-1 Kconfig fragment validation failed: $FRAGMENT_PATH"
+import json, subprocess, sys
+py_bin, kconfig_py, frag, profiles_json = sys.argv[1:5]
+profiles = json.loads(profiles_json)
+cmd = [py_bin, kconfig_py, "--fragment", frag, "--compact"]
+for p in profiles:
+    cmd.extend(["--profile", p])
+proc = subprocess.run(cmd, check=False)
+sys.exit(proc.returncode)
+PYEOF
 
 OUT_DIR_CLEAN="$OUT_DIR"
 while [ "$OUT_DIR_CLEAN" != "/" ]; do
@@ -432,16 +517,33 @@ if [ "$DEFCONFIG_RC" -ne 0 ]; then
   exit "$DEFCONFIG_RC"
 fi
 
-# Step 4: Merge Tier-1 Kconfig fragment and run olddefconfig
+# Step 4: Merge Tier-1 base + modular profile Kconfig fragments and run olddefconfig
 if [ -x "$KERNEL_SRC_ABS/scripts/kconfig/merge_config.sh" ]; then
   set +e
-  "$KERNEL_SRC_ABS/scripts/kconfig/merge_config.sh" -m -O "$BUILD_DIR" \
-    "$BUILD_DIR/.config" "$FRAGMENT_PATH" >>"$DEFCONFIG_LOG" 2>&1
+  "$PYTHON_BIN" - "$KERNEL_SRC_ABS/scripts/kconfig/merge_config.sh" "$BUILD_DIR" \
+    "$FRAGMENT_PATH" "$MODULE_PROFILES_JSON" "$DEFCONFIG_LOG" <<'PYEOF'
+import json, subprocess, sys
+merge_sh, build_dir, base_frag, profiles_json, log_path = sys.argv[1:6]
+profiles = json.loads(profiles_json)
+cmd = [merge_sh, "-m", "-O", build_dir, f"{build_dir}/.config", base_frag] + profiles
+with open(log_path, "ab") as fh:
+    proc = subprocess.run(cmd, stdout=fh, stderr=subprocess.STDOUT, check=False)
+sys.exit(proc.returncode)
+PYEOF
   MERGE_RC=$?
   set -e
   [ "$MERGE_RC" -eq 0 ] || die "merge_config.sh failed with RC=$MERGE_RC (see $DEFCONFIG_LOG)"
 else
-  cat "$FRAGMENT_PATH" >> "$BUILD_DIR/.config"
+  "$PYTHON_BIN" - "$BUILD_DIR/.config" "$FRAGMENT_PATH" "$MODULE_PROFILES_JSON" <<'PYEOF'
+import json, sys
+from pathlib import Path
+cfg_path, base_frag, profiles_json = sys.argv[1:4]
+profiles = json.loads(profiles_json)
+with open(cfg_path, "ab") as dst:
+    for src in [base_frag] + profiles:
+        dst.write(b"\n")
+        dst.write(Path(src).read_bytes())
+PYEOF
 fi
 
 set +e
@@ -450,9 +552,18 @@ OLDDEF_RC=$?
 set -e
 [ "$OLDDEF_RC" -eq 0 ] || die "olddefconfig failed with RC=$OLDDEF_RC (see $DEFCONFIG_LOG)"
 
-# Re-validate merged .config to confirm all six Tier-1 flags survived olddefconfig
-"$PYTHON_BIN" "$KCONFIG_PY" --fragment "$BUILD_DIR/.config" --compact >/dev/null || \
+# Re-validate merged .config to confirm all Tier-1 flags (and =m drivers when profiles active) survived olddefconfig
+"$PYTHON_BIN" - "$PYTHON_BIN" "$KCONFIG_PY" "$BUILD_DIR/.config" "$MODULE_PROFILES_JSON" <<'PYEOF' >/dev/null || \
   die "merged .config failed Tier-1 Kconfig validation: $BUILD_DIR/.config"
+import json, subprocess, sys
+py_bin, kconfig_py, cfg_path, profiles_json = sys.argv[1:5]
+profiles = json.loads(profiles_json)
+cmd = [py_bin, kconfig_py, "--fragment", cfg_path, "--compact"]
+if profiles:
+    cmd.append("--require-modules")
+proc = subprocess.run(cmd, check=False)
+sys.exit(proc.returncode)
+PYEOF
 
 # Step 5: Build Image.gz-dtb and in-tree modules, capturing full diagnostics & BUILD_RC
 set +e
@@ -515,7 +626,8 @@ else
     die "DTB verification failed for $IMAGE_GZ_DTB"
 fi
 
-# Step 7: Collect built in-tree .ko artifacts
+# Step 7: Collect built in-tree .ko artifacts, enforce ko_count > 0, archive Module.symvers,
+# and verify ELF .modinfo vermagic on every .ko module
 refuse_non_regular_file "$KO_MANIFEST_PATH" "modules.manifest"
 KO_MANIFEST_TMP=$(mktemp "$OUT_DIR_ABS/.modules.manifest.tmp.XXXXXX")
 find "$BUILD_DIR" -type f -name '*.ko' | sort > "$KO_MANIFEST_TMP"
@@ -524,11 +636,13 @@ atomic_replace_file "$KO_MANIFEST_TMP" "$KO_MANIFEST_PATH" "modules.manifest"
 KO_MANIFEST_TMP=""
 IMAGE_SHA256=$(sha256_file "$IMAGE_GZ_DTB")
 
-refuse_non_regular_file "$MANIFEST_PATH" "build_manifest.json"
-MANIFEST_TMP=$(mktemp "$OUT_DIR_ABS/.build_manifest.json.tmp.XXXXXX")
-RESULT_JSON=$("$PYTHON_BIN" - "$MANIFEST_TMP" "$ACTUAL_COMMIT" "$BASE_COMMIT" "$GIT_DIRTY" "$KERNEL_RELEASE" \
-  "$DEFCONFIG" "$CROSS_COMPILE" "$IMAGE_GZ_DTB" "$IMAGE_SHA256" "$KO_MANIFEST_PATH" \
-  "$BUILD_LOG" "$DTB_JSON" <<'PYEOF'
+KO_COUNT=$(wc -l < "$KO_MANIFEST_PATH" | tr -d '[:space:]')
+if [ "${KO_COUNT:-0}" -eq 0 ]; then
+  refuse_non_regular_file "$MANIFEST_PATH" "build_manifest.json"
+  MANIFEST_TMP=$(mktemp "$OUT_DIR_ABS/.build_manifest.json.tmp.XXXXXX")
+  RESULT_JSON=$("$PYTHON_BIN" - "$MANIFEST_TMP" "$ACTUAL_COMMIT" "$BASE_COMMIT" "$GIT_DIRTY" \
+    "$KERNEL_RELEASE" "$DEFCONFIG" "$CROSS_COMPILE" "$IMAGE_GZ_DTB" "$IMAGE_SHA256" \
+    "$BUILD_LOG" "$DTB_JSON" "$MODULE_PROFILES_JSON" <<'PYEOF'
 import json, sys
 from pathlib import Path
 
@@ -542,19 +656,14 @@ from pathlib import Path
     cross_compile,
     image_path,
     image_sha256,
-    ko_manifest_path,
     build_log,
     dtb_json_str,
+    profiles_json_str,
 ) = sys.argv[1:13]
 
-ko_files = [
-    line.strip()
-    for line in Path(ko_manifest_path).read_text(encoding="utf-8").splitlines()
-    if line.strip()
-]
 payload = {
-    "status": "PASS",
-    "reason": "OK",
+    "status": "FAIL",
+    "reason": "ZERO_KO_MODULES",
     "build_rc": 0,
     "commit": commit,
     "base_commit": base_commit,
@@ -565,15 +674,220 @@ payload = {
     "image_gz_dtb": image_path,
     "image_gz_dtb_sha256": image_sha256,
     "dtb_verification": json.loads(dtb_json_str),
-    "ko_count": len(ko_files),
-    "ko_artifacts": ko_files,
+    "module_profiles": json.loads(profiles_json_str),
+    "ko_count": 0,
+    "ko_artifacts": [],
     "build_log": build_log,
 }
 Path(manifest_tmp_path).write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 print(json.dumps(payload, separators=(",", ":"), sort_keys=True))
 PYEOF
+  )
+  refuse_non_regular_file "$MANIFEST_PATH" "build_manifest.json"
+  atomic_replace_file "$MANIFEST_TMP" "$MANIFEST_PATH" "build_manifest.json"
+  MANIFEST_TMP=""
+  printf '%s\n' "$RESULT_JSON"
+  exit 1
+fi
+
+# Archive Module.symvers atomically
+BUILD_SYMVERS="$BUILD_DIR/Module.symvers"
+OUT_SYMVERS="$OUT_DIR_ABS/Module.symvers"
+refuse_non_regular_file "$BUILD_SYMVERS" "build Module.symvers"
+[ -f "$BUILD_SYMVERS" ] || die "BUILD_RC=0 and ko_count=$KO_COUNT but Module.symvers missing: $BUILD_SYMVERS"
+refuse_non_regular_file "$OUT_SYMVERS" "Module.symvers"
+SYMVERS_TMP=$(mktemp "$OUT_DIR_ABS/.Module.symvers.tmp.XXXXXX")
+cp "$BUILD_SYMVERS" "$SYMVERS_TMP"
+refuse_non_regular_file "$OUT_SYMVERS" "Module.symvers"
+atomic_replace_file "$SYMVERS_TMP" "$OUT_SYMVERS" "Module.symvers"
+SYMVERS_TMP=""
+SYMVERS_SHA256=$(sha256_file "$OUT_SYMVERS")
+
+TARGET_VERMAGIC="${EXPECTED_VERMAGIC:-$KERNEL_RELEASE}"
+
+refuse_non_regular_file "$MANIFEST_PATH" "build_manifest.json"
+MANIFEST_TMP=$(mktemp "$OUT_DIR_ABS/.build_manifest.json.tmp.XXXXXX")
+set +e
+RESULT_JSON=$("$PYTHON_BIN" - "$MANIFEST_TMP" "$ACTUAL_COMMIT" "$BASE_COMMIT" "$GIT_DIRTY" "$KERNEL_RELEASE" \
+  "$TARGET_VERMAGIC" "$DEFCONFIG" "$CROSS_COMPILE" "$IMAGE_GZ_DTB" "$IMAGE_SHA256" "$KO_MANIFEST_PATH" \
+  "$OUT_SYMVERS" "$SYMVERS_SHA256" "$BUILD_LOG" "$DTB_JSON" "$MODULE_PROFILES_JSON" <<'PYEOF'
+import hashlib, json, os, struct, sys
+from pathlib import Path
+
+(
+    manifest_tmp_path,
+    commit,
+    base_commit,
+    git_dirty_s,
+    kernel_release,
+    expected_vermagic,
+    defconfig,
+    cross_compile,
+    image_path,
+    image_sha256,
+    ko_manifest_path,
+    symvers_path,
+    symvers_sha256,
+    build_log,
+    dtb_json_str,
+    profiles_json_str,
+) = sys.argv[1:17]
+
+
+def read_elf_modinfo_vermagic(path_str: str):
+    if os.path.islink(path_str):
+        return None, f"UNSAFE_SYMLINK:{path_str}"
+    if not os.path.isfile(path_str):
+        return None, f"NOT_REGULAR_FILE:{path_str}"
+    try:
+        data = Path(path_str).read_bytes()
+    except OSError as exc:
+        return None, f"READ_ERROR:{exc}:{path_str}"
+    if len(data) < 52 or data[:4] != b"\x7fELF":
+        return None, f"INVALID_ELF_MAGIC:{path_str}"
+    ei_class = data[4]
+    ei_data = data[5]
+    if ei_data == 1:
+        endian = "<"
+    elif ei_data == 2:
+        endian = ">"
+    else:
+        return None, f"INVALID_ELF_ENDIAN:{path_str}"
+
+    if ei_class == 2:
+        if len(data) < 64:
+            return None, f"TRUNCATED_ELF64_HEADER:{path_str}"
+        e_shoff = struct.unpack_from(endian + "Q", data, 40)[0]
+        e_shentsize, e_shnum, e_shstrndx = struct.unpack_from(endian + "HHH", data, 58)
+        sh_fmt = endian + "IIQQQQIIQQ"
+        sh_min_size = 64
+    elif ei_class == 1:
+        e_shoff = struct.unpack_from(endian + "I", data, 32)[0]
+        e_shentsize, e_shnum, e_shstrndx = struct.unpack_from(endian + "HHH", data, 46)
+        sh_fmt = endian + "IIIIIIIIII"
+        sh_min_size = 40
+    else:
+        return None, f"UNSUPPORTED_ELF_CLASS:{ei_class}:{path_str}"
+
+    if e_shoff == 0 or e_shnum == 0 or e_shentsize < sh_min_size or e_shstrndx >= e_shnum:
+        return None, f"MISSING_SECTION_HEADERS:{path_str}"
+
+    def parse_shdr(idx: int):
+        off = e_shoff + idx * e_shentsize
+        if off + sh_min_size > len(data):
+            return None
+        fields = struct.unpack_from(sh_fmt, data, off)
+        return fields[0], fields[4], fields[5]  # sh_name, sh_offset, sh_size
+
+    str_shdr = parse_shdr(e_shstrndx)
+    if str_shdr is None:
+        return None, f"INVALID_SHSTRTAB:{path_str}"
+    _, str_off, str_size = str_shdr
+    if str_off + str_size > len(data):
+        return None, f"TRUNCATED_SHSTRTAB:{path_str}"
+    shstrtab = data[str_off : str_off + str_size]
+
+    modinfo_bytes = None
+    for idx in range(e_shnum):
+        shdr = parse_shdr(idx)
+        if shdr is None:
+            return None, f"TRUNCATED_SHDR:{idx}:{path_str}"
+        sh_name, sh_off, sh_size = shdr
+        if sh_name >= len(shstrtab):
+            continue
+        end = shstrtab.find(b"\x00", sh_name)
+        name = shstrtab[sh_name:end] if end != -1 else shstrtab[sh_name:]
+        if name == b".modinfo":
+            if sh_off + sh_size > len(data):
+                return None, f"TRUNCATED_MODINFO:{path_str}"
+            modinfo_bytes = data[sh_off : sh_off + sh_size]
+            break
+
+    if modinfo_bytes is None:
+        return None, f"MISSING_MODINFO_SECTION:{path_str}"
+
+    for entry in modinfo_bytes.split(b"\x00"):
+        if entry.startswith(b"vermagic="):
+            val = entry[len(b"vermagic="):].decode("utf-8", errors="replace").strip()
+            if val:
+                return val, None
+    return None, f"MISSING_VERMAGIC:{path_str}"
+
+
+ko_files = [
+    line.strip()
+    for line in Path(ko_manifest_path).read_text(encoding="utf-8").splitlines()
+    if line.strip()
+]
+
+vermagic_errors = []
+ko_details = []
+if kernel_release != expected_vermagic:
+    vermagic_errors.append(
+        f"KERNEL_RELEASE_MISMATCH:expected={expected_vermagic}:actual={kernel_release}"
+    )
+
+for ko_path in ko_files:
+    vm_val, err = read_elf_modinfo_vermagic(ko_path)
+    vm_release = vm_val.split()[0] if vm_val else None
+    sha256_hex = None
+    try:
+        sha256_hex = hashlib.sha256(Path(ko_path).read_bytes()).hexdigest()
+    except OSError:
+        pass
+    matched = err is None and vm_release == expected_vermagic
+    if not matched:
+        if err is not None:
+            vermagic_errors.append(err)
+        else:
+            vermagic_errors.append(
+                f"VERMAGIC_MISMATCH:{ko_path}:expected={expected_vermagic}:actual={vm_release}"
+            )
+    ko_details.append(
+        {
+            "path": ko_path,
+            "sha256": sha256_hex,
+            "vermagic": vm_val,
+            "vermagic_release": vm_release,
+            "vermagic_match": matched,
+            "error": err,
+        }
+    )
+
+ok = len(vermagic_errors) == 0
+payload = {
+    "status": "PASS" if ok else "FAIL",
+    "reason": "OK" if ok else "VERMAGIC_MISMATCH",
+    "build_rc": 0,
+    "commit": commit,
+    "base_commit": base_commit,
+    "git_dirty": git_dirty_s == "1",
+    "kernel_release": kernel_release,
+    "expected_vermagic": expected_vermagic,
+    "vermagic_verified": ok,
+    "vermagic_errors": vermagic_errors,
+    "defconfig": defconfig,
+    "cross_compile": cross_compile,
+    "image_gz_dtb": image_path,
+    "image_gz_dtb_sha256": image_sha256,
+    "dtb_verification": json.loads(dtb_json_str),
+    "module_profiles": json.loads(profiles_json_str),
+    "module_symvers": symvers_path,
+    "module_symvers_sha256": symvers_sha256,
+    "ko_count": len(ko_files),
+    "ko_artifacts": ko_files,
+    "ko_details": ko_details,
+    "build_log": build_log,
+}
+Path(manifest_tmp_path).write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+print(json.dumps(payload, separators=(",", ":"), sort_keys=True))
+sys.exit(0 if ok else 1)
+PYEOF
 )
+VERMAGIC_RC=$?
+set -e
 refuse_non_regular_file "$MANIFEST_PATH" "build_manifest.json"
 atomic_replace_file "$MANIFEST_TMP" "$MANIFEST_PATH" "build_manifest.json"
 MANIFEST_TMP=""
 printf '%s\n' "$RESULT_JSON"
+exit "$VERMAGIC_RC"
