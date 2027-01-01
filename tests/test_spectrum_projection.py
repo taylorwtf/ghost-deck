@@ -549,6 +549,21 @@ class TestSpectrumProjectionStaticAndNode(unittest.TestCase):
         self.assertEqual(m["b117"], 5885)
         self.assertEqual(m["b119"], 5885)
 
+    def test_is_guard_bin_classifies_padded_margins_and_active_spans(self):
+        script = """
+        var out = {};
+        var bins = [0, 1, 2, 15, 28, 29, 30, 31, 32, 48, 68, 69, 70, 71, 72, 95, 116, 117, 118, 119];
+        for (var i = 0; i < bins.length; i++) {
+            out[bins[i]] = SPEC_PROJ.isGuardBin(bins[i]);
+        }
+        console.log(JSON.stringify(out));
+        """
+        res = self._run_node(script)
+        for gb in (0, 1, 29, 30, 31, 69, 70, 71, 117, 118, 119):
+            self.assertTrue(res[str(gb)], f"Expected bin {gb} to be a guard margin bin")
+        for ab in (2, 15, 28, 32, 48, 68, 72, 95, 116):
+            self.assertFalse(res[str(ab)], f"Expected bin {ab} to be inside active band span")
+
     def test_callout_tag_deduplication_is_radio_aware(self):
         script = """
         console.log(JSON.stringify({
@@ -1308,6 +1323,233 @@ class TestSpectrumProjectionBrowser(unittest.TestCase):
             int_cur = hud_results["interior2437"]["cur"]
             self.assertAlmostEqual(int_cur[48], 70.0, places=2)
             self.assertAlmostEqual(int_cur[46], int_cur[50], places=2)
+        finally:
+            ctx.close()
+
+    def test_browser_interactive_hud_cursor_readout_guard_ticks_and_peak_interaction(self):
+        ctx = self.browser.new_context(viewport={"width": 1440, "height": 900})
+        page = ctx.new_page()
+        errors = []
+        page.on("pageerror", lambda err: errors.append(str(err)))
+
+        now_ts = int(time.time())
+        field_data = _make_field_payload()
+        stage2_data = {
+            "state": {
+                "wifi": "LIVE",
+                "lte": "LIVE",
+                "ble": "STANDBY",
+                "gnss": "LIVE",
+                "rtl_sdr": "STANDBY",
+                "sdcard": "LIVE",
+                "wifi_networks": 2,
+                "lte_cells": [
+                    {"pci": 701, "earfcn": 3100, "rsrp": -60, "t": now_ts},  # B7 2655 MHz -> Band A
+                ],
+            },
+            "watchdog": {},
+            "wifi": [
+                {"bssid": "aa:bb:cc:dd:ee:01", "ssid": "CORP-24G", "rssi": -46, "mhz": 2437, "chan": 6, "first": now_ts - 60, "last": now_ts},
+                {"bssid": "aa:bb:cc:dd:ee:02", "ssid": "LAB-5G", "rssi": -50, "mhz": 5500, "chan": 100, "first": now_ts - 60, "last": now_ts},
+            ],
+            "ring": ["ring_001.bin"],
+            "mib": None,
+            "paging": None,
+            "phy": None,
+            "ha_ts": None,
+            "cells_n": 1,
+            "gnss_n": 1,
+        }
+
+        def handle_route(route):
+            url = route.request.url
+            if "/api/stage2" in url:
+                route.fulfill(status=200, content_type="application/json", body=json.dumps(stage2_data))
+            elif "/api/field" in url:
+                route.fulfill(status=200, content_type="application/json", body=json.dumps(field_data))
+            elif "/api/contact" in url:
+                route.fulfill(
+                    status=200,
+                    content_type="application/json",
+                    body=json.dumps({
+                        "key": "w:aa:bb:cc:dd:ee:01",
+                        "label": "CORP-24G",
+                        "kind": "wifi",
+                        "hist": [],
+                        "note": "",
+                    }),
+                )
+            elif "/api/" in url:
+                route.fulfill(status=200, content_type="application/json", body="{}")
+            else:
+                route.continue_()
+
+        page.route("**/*", handle_route)
+        try:
+            page.goto(f"{self.base_url}?boot=0", wait_until="load")
+            page.wait_for_timeout(400)
+            page.evaluate(
+                """(s2) => {
+                    window.VIEW = "hud";
+                    window.M = s2;
+                    window.render();
+                    window.HUD_BG_DIRTY = true;
+                    window.hudScopeLoop();
+                }""",
+                stage2_data,
+            )
+
+            # 1) Verify guard-margin top-ruler ticks are drawn on HUD_BG at bins 2, 28, 32, 68, 72, 116
+            tick_check = page.evaluate(
+                """() => {
+                    var bg = window.HUD_BG;
+                    var bx = bg.getContext("2d");
+                    var dpr = (typeof bg._dpr === "number" && bg._dpr > 0) ? bg._dpr : 1;
+                    var pL = window.HUD_SCOPE_PLOT.pL, pR = window.HUD_SCOPE_PLOT.pR, pW = pR - pL;
+                    var invBins = 1 / (window.HUD_BINS - 1);
+                    var edgeBins = [2, 28, 32, 68, 72, 116];
+                    var out = {};
+                    for (var i = 0; i < edgeBins.length; i++) {
+                        var b = edgeBins[i];
+                        var tx = Math.round(pL + (b * invBins) * pW);
+                        // Tick extends to y=9 (below regular 7px ticks), so sample y=8
+                        var px = Math.max(0, Math.min(bg.width - 1, Math.floor((tx + 0.5) * dpr)));
+                        var py = Math.max(0, Math.min(bg.height - 1, Math.floor(8 * dpr)));
+                        var d = bx.getImageData(px, py, 1, 1).data;
+                        out[b] = [d[0], d[1], d[2]];
+                    }
+                    return out;
+                }"""
+            )
+            for edge_bin in (2, 28, 32, 68, 72, 116):
+                rgb = tick_check[str(edge_bin)]
+                self.assertGreater(rgb[1], 40, f"Missing cyan guard-margin tick at bin {edge_bin}: {rgb}")
+                self.assertGreater(rgb[2], 40, f"Missing cyan guard-margin tick at bin {edge_bin}: {rgb}")
+
+            # 2) Move pointer to calibrated bins across Bands A, B, C and a guard margin bin
+            probe = page.evaluate(
+                """() => {
+                    var sc = document.getElementById("hudScopeC");
+                    var sctx = sc.getContext("2d");
+                    var rect = sc.getBoundingClientRect();
+                    var logW = window.HUD_SCOPE_PLOT.W, logH = window.HUD_SCOPE_PLOT.H;
+                    var pL = window.HUD_SCOPE_PLOT.pL, pR = window.HUD_SCOPE_PLOT.pR, pW = pR - pL;
+                    var invBins = 1 / (window.HUD_BINS - 1);
+
+                    function captureAt(logicalX, logicalY) {
+                        var clientX = rect.left + (logicalX / logW) * rect.width;
+                        var clientY = rect.top + (logicalY / logH) * rect.height;
+                        sc.onmousemove({ clientX: clientX, clientY: clientY });
+                        var chipText = null;
+                        var chipBox = null;
+                        var origFillText = sctx.fillText;
+                        var origFillRect = sctx.fillRect;
+                        sctx.fillRect = function(x, y, w, h) {
+                            if (String(this.fillStyle).toLowerCase() === "#0b1120" && y === 10 && w === 84 && h === 15) {
+                                chipBox = { x: x, y: y, w: w, h: h };
+                            }
+                            return origFillRect.apply(this, arguments);
+                        };
+                        sctx.fillText = function(txt, x, y) {
+                            if (y === 20) chipText = String(txt);
+                            return origFillText.apply(this, arguments);
+                        };
+                        try {
+                            window.hudScopeLoop();
+                        } finally {
+                            sctx.fillText = origFillText;
+                            sctx.fillRect = origFillRect;
+                        }
+                        return {
+                            ptrU: window.HUD_PTR_U,
+                            hover: window.HUD_HOVER,
+                            chipText: chipText,
+                            chipBox: chipBox
+                        };
+                    }
+
+                    var lteBin = window.SPEC_PROJ.mapBin(2655, "lte");
+                    var wifi24Bin = window.SPEC_PROJ.mapBin(2437, "wifi");
+                    var wifi5Bin = window.SPEC_PROJ.mapBin(5500, "wifi");
+                    var guardBin = 30;
+
+                    var resLte = captureAt(pL + (lteBin * invBins) * pW, 140);
+                    var res24 = captureAt(pL + (wifi24Bin * invBins) * pW, 140);
+                    var res5 = captureAt(pL + (wifi5Bin * invBins) * pW, 140);
+                    var resGuard = captureAt(pL + (guardBin * invBins) * pW, 140);
+                    var resWaterfall = captureAt(pL + (wifi24Bin * invBins) * pW, window.HUD_SCOPE_PLOT.SH + 20);
+
+                    // Hover back over CORP-24G peak to check row highlight and click-to-open-drawer
+                    var resPeakHover = captureAt(pL + (wifi24Bin * invBins) * pW, 140);
+                    var hiRows = [];
+                    var rows = document.querySelectorAll("#cb .row.hi");
+                    for (var i = 0; i < rows.length; i++) hiRows.push(rows[i].getAttribute("data-k"));
+
+                    var clickClientX = rect.left + ((pL + (wifi24Bin * invBins) * pW) / logW) * rect.width;
+                    var clickClientY = rect.top + (140 / logH) * rect.height;
+                    sc.onclick({ clientX: clickClientX, clientY: clickClientY });
+
+                    return {
+                        lte: resLte,
+                        w24: res24,
+                        w5: res5,
+                        guard: resGuard,
+                        waterfall: resWaterfall,
+                        peakHover: resPeakHover,
+                        hiRows: hiRows
+                    };
+                }"""
+            )
+            page.wait_for_timeout(150)
+            post_click = page.evaluate(
+                """() => {
+                    var drawerOpen = window.getComputedStyle(document.getElementById("drawer")).display !== "none";
+                    var drawk = window.DRAWK;
+                    window.closeDrawer();
+                    var sc = document.getElementById("hudScopeC");
+                    sc.onmouseleave();
+                    return {
+                        drawerOpen: drawerOpen,
+                        drawk: drawk,
+                        ptrAfterLeave: window.HUD_PTR_U,
+                        hoverAfterLeave: window.HUD_HOVER
+                    };
+                }"""
+            )
+            self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
+
+            # Band A LTE 2655 MHz readout within half of one Band A bin width (~38.3 MHz)
+            self.assertIsNotNone(probe["lte"]["ptrU"])
+            self.assertTrue(probe["lte"]["chipText"].endswith(" MHz"), probe["lte"])
+            lte_mhz = int(probe["lte"]["chipText"].replace(" MHz", ""))
+            self.assertLessEqual(abs(lte_mhz - 2655), 0.5 * (1990.0 / 26.0) + 1.0)
+
+            # Band B Wi-Fi 2437 MHz readout within half of one Band B bin width (~1.2 MHz)
+            self.assertTrue(probe["w24"]["chipText"].endswith(" MHz"), probe["w24"])
+            w24_mhz = int(probe["w24"]["chipText"].replace(" MHz", ""))
+            self.assertLessEqual(abs(w24_mhz - 2437), 0.5 * (85.0 / 36.0) + 1.0)
+
+            # Band C Wi-Fi 5500 MHz readout within half of one Band C bin width (~8.4 MHz)
+            self.assertTrue(probe["w5"]["chipText"].endswith(" GHz"), probe["w5"])
+            w5_mhz = float(probe["w5"]["chipText"].replace(" GHz", "")) * 1000.0
+            self.assertLessEqual(abs(w5_mhz - 5500), 0.5 * (735.0 / 44.0) + 10.0)
+
+            # Guard margin bin 30 displays GUARD
+            self.assertEqual(probe["guard"]["chipText"], "GUARD")
+            self.assertIsNotNone(probe["guard"]["chipBox"])
+
+            # Moving into waterfall clears pointer lock
+            self.assertIsNone(probe["waterfall"]["ptrU"])
+
+            # Peak hover highlight and click-to-open-drawer remain intact
+            self.assertEqual(probe["peakHover"]["hover"], "w:aa:bb:cc:dd:ee:01")
+            self.assertEqual(probe["hiRows"], ["w:aa:bb:cc:dd:ee:01"])
+            self.assertTrue(post_click["drawerOpen"])
+            self.assertEqual(post_click["drawk"], "w:aa:bb:cc:dd:ee:01")
+
+            # mouseleave clears pointer lock and peak hover
+            self.assertIsNone(post_click["ptrAfterLeave"])
+            self.assertIsNone(post_click["hoverAfterLeave"])
         finally:
             ctx.close()
 
