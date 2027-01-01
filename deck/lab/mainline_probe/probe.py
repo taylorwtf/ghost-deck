@@ -41,6 +41,9 @@ if __package__ in (None, ""):  # pragma: no cover - direct script execution
     from deck.lab.mainline_probe.artifacts import validate_all_offline_artifacts
     from deck.lab.mainline_probe.feasibility_matrix import build_feasibility_matrix
     from deck.lab.mainline_probe.lte_parity_gate import (
+        DEFAULT_DIAG_COLLECTOR_BIN,
+        DEFAULT_QMICLI_BIN,
+        collect_live_lte_observation,
         evaluate_lte_parity,
         load_qmi_observation_file,
     )
@@ -64,7 +67,13 @@ else:
     )
     from .artifacts import validate_all_offline_artifacts
     from .feasibility_matrix import build_feasibility_matrix
-    from .lte_parity_gate import evaluate_lte_parity, load_qmi_observation_file
+    from .lte_parity_gate import (
+        DEFAULT_DIAG_COLLECTOR_BIN,
+        DEFAULT_QMICLI_BIN,
+        collect_live_lte_observation,
+        evaluate_lte_parity,
+        load_qmi_observation_file,
+    )
     from .ram_boot import detect_fastboot_devices, run_ram_boot
     from ..runtime import ENV_RUNTIME_ROOT
 
@@ -149,6 +158,9 @@ def execute_probe(
     dry_run: bool = False,
     qmi_observation_path: Optional[str] = None,
     allow_qmi_only_waiver: bool = False,
+    collect_live: bool = False,
+    qmicli_bin: str = DEFAULT_QMICLI_BIN,
+    diag_collector_bin: str = DEFAULT_DIAG_COLLECTOR_BIN,
     dts_path: Optional[str] = None,
     panel_manifest_path: Optional[str] = None,
     runner: Optional[Callable[..., Any]] = None,
@@ -216,11 +228,20 @@ def execute_probe(
         elif action == "parity":
             obs = None
             obs_error: Optional[str] = None
+            live_res: Optional[Dict[str, Any]] = None
             if qmi_observation_path:
                 try:
                     obs = load_qmi_observation_file(Path(qmi_observation_path))
                 except (OSError, ValueError, json.JSONDecodeError) as exc:
                     obs_error = str(exc)
+            elif collect_live:
+                live_res = collect_live_lte_observation(
+                    qmicli_bin=qmicli_bin,
+                    diag_collector_bin=diag_collector_bin,
+                    runner=runner,
+                )
+                if live_res["status"] == STATUS_OK:
+                    obs = live_res["observation"]
             if obs_error is not None:
                 payload = {
                     "module": MODULE_NAME,
@@ -232,11 +253,33 @@ def execute_probe(
                     "error": obs_error,
                     "qmi_observation_path": str(qmi_observation_path),
                 }
+            elif live_res is not None and live_res["status"] != STATUS_OK:
+                parity_res = {
+                    "status": live_res["status"],
+                    "verdict": live_res["reason"],
+                    "reason": live_res["reason"],
+                    "graduation_allowed": False,
+                    "endpoints": live_res["endpoints"],
+                    "live_collection": live_res,
+                    "detail": live_res["detail"],
+                }
+                payload = {
+                    "module": MODULE_NAME,
+                    "action": action,
+                    "timestamp": ts,
+                    "status": live_res["status"],
+                    "reason": live_res["reason"],
+                    "detail": live_res["detail"],
+                    "parity": parity_res,
+                }
             else:
                 parity_res = evaluate_lte_parity(
                     observation=obs,
                     allow_qmi_only_waiver=allow_qmi_only_waiver,
+                    endpoint_scan=live_res["endpoints"] if live_res is not None else None,
                 )
+                if live_res is not None:
+                    parity_res["live_collection"] = live_res
                 payload = {
                     "module": MODULE_NAME,
                     "action": action,
@@ -266,11 +309,20 @@ def execute_probe(
             )
             obs = None
             obs_error = None
+            live_res = None
             if qmi_observation_path:
                 try:
                     obs = load_qmi_observation_file(Path(qmi_observation_path))
                 except (OSError, ValueError, json.JSONDecodeError) as exc:
                     obs_error = str(exc)
+            elif collect_live:
+                live_res = collect_live_lte_observation(
+                    qmicli_bin=qmicli_bin,
+                    diag_collector_bin=diag_collector_bin,
+                    runner=runner,
+                )
+                if live_res["status"] == STATUS_OK:
+                    obs = live_res["observation"]
             if obs_error is not None:
                 payload = {
                     "module": MODULE_NAME,
@@ -286,13 +338,33 @@ def execute_probe(
                     "fastboot": fb_res,
                 }
             else:
-                parity_res = evaluate_lte_parity(
-                    observation=obs,
-                    allow_qmi_only_waiver=allow_qmi_only_waiver,
-                )
+                if live_res is not None and live_res["status"] != STATUS_OK:
+                    parity_res = {
+                        "status": live_res["status"],
+                        "verdict": live_res["reason"],
+                        "reason": live_res["reason"],
+                        "graduation_allowed": False,
+                        "endpoints": live_res["endpoints"],
+                        "live_collection": live_res,
+                        "detail": live_res["detail"],
+                    }
+                else:
+                    parity_res = evaluate_lte_parity(
+                        observation=obs,
+                        allow_qmi_only_waiver=allow_qmi_only_waiver,
+                        endpoint_scan=live_res["endpoints"] if live_res is not None else None,
+                    )
+                    if live_res is not None:
+                        parity_res["live_collection"] = live_res
                 if not artifacts["valid"]:
                     overall_status = STATUS_FAIL
                     overall_reason = FAIL_ARTIFACT_VALIDATION
+                elif fb_res["status"] == STATUS_FAIL:
+                    overall_status = STATUS_FAIL
+                    overall_reason = fb_res["reason"]
+                elif parity_res["status"] == STATUS_FAIL:
+                    overall_status = STATUS_FAIL
+                    overall_reason = parity_res["reason"]
                 elif fb_res["status"] != STATUS_OK:
                     overall_status = fb_res["status"]
                     overall_reason = fb_res["reason"]
@@ -354,6 +426,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_status.add_argument("--fastboot-bin", default="fastboot")
     p_status.add_argument("--qmi-observation", default=None)
     p_status.add_argument("--allow-qmi-only-waiver", action="store_true")
+    p_status.add_argument(
+        "--collect-live",
+        action="store_true",
+        help="Invoke live qmicli and optional DIAG collector when no --qmi-observation is given.",
+    )
+    p_status.add_argument("--qmicli-bin", default=DEFAULT_QMICLI_BIN)
+    p_status.add_argument("--diag-collector-bin", default=DEFAULT_DIAG_COLLECTOR_BIN)
 
     p_val = sub.add_parser("validate", help="Validate TB-X704V DTS draft and NT51021B manifest offline.")
     p_val.add_argument("--runtime-dir", default=argparse.SUPPRESS, help=runtime_dir_help)
@@ -377,6 +456,13 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Explicit operator sign-off waiving 0xB0C0/0xB112 /dev/diag gap.",
     )
+    p_parity.add_argument(
+        "--collect-live",
+        action="store_true",
+        help="Invoke live qmicli and optional DIAG collector when no --qmi-observation is given.",
+    )
+    p_parity.add_argument("--qmicli-bin", default=DEFAULT_QMICLI_BIN)
+    p_parity.add_argument("--diag-collector-bin", default=DEFAULT_DIAG_COLLECTOR_BIN)
 
     p_matrix = sub.add_parser(
         "matrix", help="Print structured hardware feasibility matrix and graduation criteria."
@@ -406,6 +492,9 @@ def main(
         dry_run=bool(getattr(args, "dry_run", False)),
         qmi_observation_path=getattr(args, "qmi_observation", None),
         allow_qmi_only_waiver=bool(getattr(args, "allow_qmi_only_waiver", False)),
+        collect_live=bool(getattr(args, "collect_live", False)),
+        qmicli_bin=getattr(args, "qmicli_bin", DEFAULT_QMICLI_BIN),
+        diag_collector_bin=getattr(args, "diag_collector_bin", DEFAULT_DIAG_COLLECTOR_BIN),
         dts_path=getattr(args, "dts", None),
         panel_manifest_path=getattr(args, "panel_manifest", None),
     )

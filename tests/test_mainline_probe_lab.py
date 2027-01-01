@@ -1942,6 +1942,460 @@ class TestLteParityGate(unittest.TestCase):
         finally:
             shutil.rmtree(tmpdir, ignore_errors=True)
 
+    def test_status_mode_fails_closed_on_parity_failure(self) -> None:
+        tmpdir = tempfile.mkdtemp(prefix="mainline_status_fail_closed_")
+        try:
+            diag_gap_obs = Path(tmpdir) / "diag_gap.json"
+            diag_gap_obs.write_text(
+                json.dumps(
+                    {
+                        "qmi_fields": {
+                            "pci": 208,
+                            "earfcn": 2000,
+                            "tac": 12345,
+                            "band": "B7",
+                            "rsrp": -95,
+                            "rsrq": -10,
+                            "rssi": -68,
+                        },
+                        "diag_frames": {},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            incomplete_obs = Path(tmpdir) / "incomplete.json"
+            incomplete_obs.write_text(
+                json.dumps(
+                    {
+                        "qmi_fields": {"pci": 208, "earfcn": 2000},
+                        "diag_frames": {"0xB0C0": 5, "0xB112": 10},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            passing_obs = Path(tmpdir) / "passing.json"
+            passing_obs.write_text(
+                json.dumps(
+                    {
+                        "qmi_fields": {
+                            "pci": 208,
+                            "earfcn": 2000,
+                            "tac": 12345,
+                            "band": "B7",
+                            "rsrp": -95,
+                            "rsrq": -10,
+                            "rssi": -68,
+                        },
+                        "diag_frames": {"0xB0C0": 5, "0xB112": 10},
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            fake_fb_ok = Path(tmpdir) / "fake_fastboot_ok.sh"
+            fake_fb_ok.write_text("#!/bin/sh\necho 'TBX704V001\tfastboot'\nexit 0\n", encoding="utf-8")
+            os.chmod(fake_fb_ok, 0o755)
+
+            runtime_root = os.path.join(tmpdir, "rt_status_fc")
+            env = {pkg.ENV_OPT_IN: "1", ENV_RUNTIME_ROOT: runtime_root}
+
+            # 1) Failing DIAG gap with attached fastboot device -> FAIL + exit code 1
+            buf1 = io.StringIO()
+            with redirect_stdout(buf1):
+                rc1 = probe.main(
+                    [
+                        "status",
+                        "--fastboot-bin",
+                        str(fake_fb_ok),
+                        "--qmi-observation",
+                        str(diag_gap_obs),
+                    ],
+                    env=env,
+                )
+            self.assertEqual(rc1, 1)
+            data1 = json.loads(buf1.getvalue())
+            self.assertEqual(data1["status"], pkg.STATUS_FAIL)
+            self.assertEqual(data1["reason"], pkg.VERDICT_FAIL_DIAG_GAP_BLOCKING)
+            self.assertEqual(data1["parity"]["verdict"], pkg.VERDICT_FAIL_DIAG_GAP_BLOCKING)
+
+            # 2) Failing incomplete QMI fields offline (no fastboot binary) -> FAIL + exit code 1
+            buf2 = io.StringIO()
+            with redirect_stdout(buf2):
+                rc2 = probe.main(
+                    [
+                        "status",
+                        "--fastboot-bin",
+                        str(Path(tmpdir) / "missing_fastboot"),
+                        "--qmi-observation",
+                        str(incomplete_obs),
+                    ],
+                    env=env,
+                )
+            self.assertEqual(rc2, 1)
+            data2 = json.loads(buf2.getvalue())
+            self.assertEqual(data2["status"], pkg.STATUS_FAIL)
+            self.assertEqual(data2["reason"], pkg.VERDICT_FAIL_QMI_FIELDS_INCOMPLETE)
+
+            # 3) Passing observation + attached fastboot device -> OK + exit code 0
+            buf3 = io.StringIO()
+            with redirect_stdout(buf3):
+                rc3 = probe.main(
+                    [
+                        "status",
+                        "--fastboot-bin",
+                        str(fake_fb_ok),
+                        "--qmi-observation",
+                        str(passing_obs),
+                    ],
+                    env=env,
+                )
+            self.assertEqual(rc3, 0)
+            data3 = json.loads(buf3.getvalue())
+            self.assertEqual(data3["status"], pkg.STATUS_OK)
+            self.assertEqual(data3["reason"], "OK")
+        finally:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+
+    def test_scan_local_lte_endpoints_discovers_qrtr_rpmsg_and_remoteproc(self) -> None:
+        tmpdir = tempfile.mkdtemp(prefix="mainline_qrtr_scan_")
+        try:
+            rpmsg_dir = Path(tmpdir) / "rpmsg"
+            rproc_dir = Path(tmpdir) / "remoteproc"
+            dev_dir = Path(tmpdir) / "dev"
+            rpmsg_dir.mkdir()
+            rproc_dir.mkdir()
+            dev_dir.mkdir()
+
+            ipcrtr_node = rpmsg_dir / "4080000.remoteproc:smd-edge.IPCRTR.-1.-1"
+            ipcrtr_node.write_text("", encoding="utf-8")
+            rproc_node = rproc_dir / "remoteproc0"
+            rproc_node.write_text("", encoding="utf-8")
+            cdc_node = dev_dir / "cdc-wdm0"
+            cdc_node.write_text("", encoding="utf-8")
+
+            scan_ok = lte_parity_gate.scan_local_lte_endpoints(
+                qmi_globs=(str(dev_dir / "cdc-wdm*"), str(rpmsg_dir / "*IPCRTR*")),
+                rpmsg_ipcrtr_globs=(str(rpmsg_dir / "*IPCRTR*"),),
+                remoteproc_globs=(str(rproc_dir / "remoteproc*"),),
+                diag_path=str(dev_dir / "diag"),
+                qrtr_probe=lambda: True,
+            )
+            self.assertTrue(scan_ok["qrtr_available"])
+            self.assertEqual(scan_ok["rpmsg_ipcrtr_endpoints"], [str(ipcrtr_node)])
+            self.assertEqual(scan_ok["remoteproc_nodes"], [str(rproc_node)])
+            self.assertIn(str(cdc_node), scan_ok["qmi_endpoints"])
+            self.assertIn(str(ipcrtr_node), scan_ok["qmi_endpoints"])
+            self.assertFalse(scan_ok["diag_present"])
+
+            # Verify AF_QIPCRTR socket probe catches OSError cleanly on unsupported hosts
+            with mock.patch("socket.socket", side_effect=OSError("Address family not supported")):
+                scan_no_qrtr = lte_parity_gate.scan_local_lte_endpoints(
+                    qmi_globs=(str(dev_dir / "none*"),),
+                    rpmsg_ipcrtr_globs=(str(rpmsg_dir / "none*"),),
+                    remoteproc_globs=(str(rproc_dir / "none*"),),
+                    diag_path=str(dev_dir / "diag"),
+                )
+            self.assertFalse(scan_no_qrtr["qrtr_available"])
+            self.assertEqual(scan_no_qrtr["rpmsg_ipcrtr_endpoints"], [])
+            self.assertEqual(scan_no_qrtr["remoteproc_nodes"], [])
+
+            # Verify AF_QIPCRTR socket probe returns True and closes socket when supported
+            fake_sock = mock.MagicMock()
+            with mock.patch("socket.socket", return_value=fake_sock):
+                self.assertTrue(lte_parity_gate._check_af_qipcrtr_available())
+            fake_sock.close.assert_called_once()
+        finally:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+
+    def test_live_qmi_and_diag_collectors_parse_and_handle_errors(self) -> None:
+        qrtr_scan = {
+            "qmi_endpoints": ["/sys/bus/rpmsg/devices/4080000.remoteproc:smd-edge.IPCRTR.-1.-1"],
+            "rpmsg_ipcrtr_endpoints": ["/sys/bus/rpmsg/devices/4080000.remoteproc:smd-edge.IPCRTR.-1.-1"],
+            "remoteproc_nodes": ["/sys/class/remoteproc/remoteproc0"],
+            "qrtr_available": True,
+            "diag_present": True,
+            "diag_path": "/dev/diag",
+        }
+        empty_scan = {
+            "qmi_endpoints": [],
+            "rpmsg_ipcrtr_endpoints": [],
+            "remoteproc_nodes": [],
+            "qrtr_available": False,
+            "diag_present": False,
+            "diag_path": "/dev/diag",
+        }
+
+        cell_stdout = (
+            "[qrtr://0] Successfully got cell location info\n"
+            "Intrafrequency LTE Info\n"
+            "\tTracking Area Code: '12345'\n"
+            "\tGlobal Cell ID: '25600123'\n"
+            "\tEUTRA Absolute RF Channel Number: '2000' (E-UTRA band 4: AWS-1)\n"
+            "\tServing Cell ID: '208'\n"
+            "\tCell [0]:\n"
+            "\t\tPhysical Cell ID: '208'\n"
+            "\t\tRSRQ: '-10.0 dB'\n"
+            "\t\tRSRP: '-95.0 dBm'\n"
+            "\t\tRSSI: '-68.0 dBm'\n"
+        )
+        signal_stdout = (
+            "[qrtr://0] Successfully got signal info\n"
+            "LTE:\n"
+            "\tRSSI: '-68 dBm'\n"
+            "\tRSRQ: '-10 dB'\n"
+            "\tRSRP: '-95 dBm'\n"
+        )
+        band_stdout = (
+            "[qrtr://0] Successfully got RF band info\n"
+            "Band Information:\n"
+            "\tRadio Interface: 'lte'\n"
+            "\tActive Band Class: 'eutran-7'\n"
+            "\tActive Channel: '2000'\n"
+        )
+
+        # 1) Missing qmicli binary -> STANDBY
+        with mock.patch("shutil.which", return_value=None):
+            res_no_bin = lte_parity_gate.collect_live_qmi_observation(endpoint_scan=qrtr_scan)
+        self.assertEqual(res_no_bin["status"], pkg.STATUS_STANDBY)
+        self.assertEqual(res_no_bin["reason"], pkg.STANDBY_QMICLI_MISSING)
+        self.assertEqual(res_no_bin["qmi_fields"], {})
+
+        # 2) Missing QMI/QRTR endpoints -> STANDBY
+        with mock.patch("shutil.which", return_value="/usr/bin/qmicli"):
+            res_no_ep = lte_parity_gate.collect_live_qmi_observation(endpoint_scan=empty_scan)
+        self.assertEqual(res_no_ep["status"], pkg.STATUS_STANDBY)
+        self.assertEqual(res_no_ep["reason"], pkg.STANDBY_NO_QMI_ENDPOINT)
+        self.assertEqual(res_no_ep["qmi_fields"], {})
+
+        # 3) Complete QMI + DIAG live collection -> PASS_QMI_AND_DIAG_PARITY
+        seen_cmds: list[list[str]] = []
+
+        def fake_runner_ok(argv, **_kwargs):
+            seen_cmds.append(list(argv))
+            if "--nas-get-cell-location-info" in argv:
+                return subprocess.CompletedProcess(argv, 0, stdout=cell_stdout, stderr="")
+            if "--nas-get-signal-info" in argv:
+                return subprocess.CompletedProcess(argv, 0, stdout=signal_stdout, stderr="")
+            if "--nas-get-rf-band-info" in argv:
+                return subprocess.CompletedProcess(argv, 0, stdout=band_stdout, stderr="")
+            return subprocess.CompletedProcess(
+                argv,
+                0,
+                stdout="0xB0C0: 12\n0xB112: 34\n",
+                stderr="",
+            )
+
+        with mock.patch("shutil.which", side_effect=lambda b: f"/usr/bin/{b}"):
+            live_ok = lte_parity_gate.collect_live_lte_observation(
+                endpoint_scan=qrtr_scan,
+                runner=fake_runner_ok,
+            )
+        self.assertEqual(live_ok["status"], pkg.STATUS_OK)
+        self.assertEqual(live_ok["qmi_collection"]["device"], "qrtr://0")
+        self.assertEqual(live_ok["observation"]["qmi_fields"]["pci"], 208)
+        self.assertEqual(live_ok["observation"]["qmi_fields"]["earfcn"], 2000)
+        self.assertEqual(live_ok["observation"]["qmi_fields"]["tac"], 12345)
+        self.assertEqual(live_ok["observation"]["qmi_fields"]["cell_id"], 25600123)
+        self.assertEqual(live_ok["observation"]["qmi_fields"]["band"], "B4")
+        self.assertEqual(live_ok["observation"]["qmi_fields"]["rsrp"], -95.0)
+        self.assertEqual(live_ok["observation"]["diag_frames"], {"0xB0C0": 12, "0xB112": 34})
+        self.assertTrue(any("qrtr://0" in cmd for cmd in seen_cmds))
+
+        parity_ok = lte_parity_gate.evaluate_lte_parity(
+            observation=live_ok["observation"],
+            endpoint_scan=live_ok["endpoints"],
+        )
+        self.assertEqual(parity_ok["status"], pkg.STATUS_OK)
+        self.assertEqual(parity_ok["verdict"], pkg.VERDICT_PASS_QMI_AND_DIAG_PARITY)
+
+        # 4) Incomplete QMI stdout -> no fabricated fields -> VERDICT_FAIL_QMI_FIELDS_INCOMPLETE
+        def fake_runner_partial(argv, **_kwargs):
+            if "--nas-get-cell-location-info" in argv:
+                return subprocess.CompletedProcess(
+                    argv, 0, stdout="Physical Cell ID: '208'\n", stderr=""
+                )
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+        with mock.patch("shutil.which", side_effect=lambda b: f"/usr/bin/{b}"):
+            live_partial = lte_parity_gate.collect_live_lte_observation(
+                endpoint_scan={**qrtr_scan, "diag_present": False},
+                runner=fake_runner_partial,
+            )
+        self.assertEqual(live_partial["status"], pkg.STATUS_OK)
+        self.assertEqual(live_partial["observation"]["qmi_fields"], {"pci": 208})
+        self.assertEqual(live_partial["diag_collection"]["status"], pkg.STATUS_STANDBY)
+        self.assertEqual(live_partial["diag_collection"]["reason"], pkg.STANDBY_DIAG_DEVICE_MISSING)
+        parity_partial = lte_parity_gate.evaluate_lte_parity(
+            observation=live_partial["observation"],
+            endpoint_scan=live_partial["endpoints"],
+        )
+        self.assertEqual(parity_partial["status"], pkg.STATUS_FAIL)
+        self.assertEqual(parity_partial["verdict"], pkg.VERDICT_FAIL_QMI_FIELDS_INCOMPLETE)
+
+        # 5) Subprocess timeout and non-zero exit -> STATUS_FAIL
+        def fake_timeout(argv, **_kwargs):
+            raise subprocess.TimeoutExpired(argv, timeout=10.0)
+
+        def fake_nonzero(argv, **_kwargs):
+            return subprocess.CompletedProcess(argv, 1, stdout="", stderr="endpoint unavailable")
+
+        with mock.patch("shutil.which", side_effect=lambda b: f"/usr/bin/{b}"):
+            res_timeout = lte_parity_gate.collect_live_qmi_observation(
+                endpoint_scan=qrtr_scan,
+                runner=fake_timeout,
+            )
+            res_nonzero = lte_parity_gate.collect_live_qmi_observation(
+                endpoint_scan=qrtr_scan,
+                runner=fake_nonzero,
+            )
+            diag_timeout = lte_parity_gate.collect_live_diag_observation(
+                endpoint_scan=qrtr_scan,
+                runner=fake_timeout,
+            )
+            diag_nonzero = lte_parity_gate.collect_live_diag_observation(
+                endpoint_scan=qrtr_scan,
+                runner=fake_nonzero,
+            )
+        self.assertEqual(res_timeout["status"], pkg.STATUS_FAIL)
+        self.assertEqual(res_timeout["reason"], pkg.FAIL_QMICLI_ERROR)
+        self.assertEqual(res_nonzero["status"], pkg.STATUS_FAIL)
+        self.assertEqual(res_nonzero["reason"], pkg.FAIL_QMICLI_ERROR)
+        self.assertEqual(res_nonzero["returncode"], 1)
+        self.assertEqual(diag_timeout["status"], pkg.STATUS_FAIL)
+        self.assertEqual(diag_timeout["reason"], pkg.FAIL_DIAG_COLLECTOR_ERROR)
+        self.assertEqual(diag_nonzero["status"], pkg.STATUS_FAIL)
+        self.assertEqual(diag_nonzero["reason"], pkg.FAIL_DIAG_COLLECTOR_ERROR)
+
+        # 6) Missing DIAG collector binary when /dev/diag present -> STANDBY
+        with mock.patch("shutil.which", return_value=None):
+            diag_no_bin = lte_parity_gate.collect_live_diag_observation(endpoint_scan=qrtr_scan)
+        self.assertEqual(diag_no_bin["status"], pkg.STATUS_STANDBY)
+        self.assertEqual(diag_no_bin["reason"], pkg.STANDBY_DIAG_COLLECTOR_MISSING)
+
+        # 7) JSON and per-frame DIAG output parsing
+        self.assertEqual(
+            lte_parity_gate.parse_diag_collector_output('{"diag_frames": {"0xB0C0": 4, "0xB112": 9}}'),
+            {"0xB0C0": 4, "0xB112": 9},
+        )
+        self.assertEqual(
+            lte_parity_gate.parse_diag_collector_output("frame 0xB0C0\nframe 0xB0C0\nframe 0xb112\n"),
+            {"0xB0C0": 2, "0xB112": 1},
+        )
+        self.assertEqual(
+            lte_parity_gate.parse_diag_collector_output("0xB0C0: 0\n0xB112: 0\n"),
+            {},
+        )
+
+    def test_cli_collect_live_flags_in_parity_and_status(self) -> None:
+        tmpdir = tempfile.mkdtemp(prefix="mainline_cli_live_")
+        try:
+            runtime_root = os.path.join(tmpdir, "rt_live")
+            env = {pkg.ENV_OPT_IN: "1", ENV_RUNTIME_ROOT: runtime_root}
+
+            # Missing qmicli binary -> STANDBY, exit code 0
+            buf_standby = io.StringIO()
+            with redirect_stdout(buf_standby):
+                rc_standby = probe.main(
+                    [
+                        "parity",
+                        "--collect-live",
+                        "--qmicli-bin",
+                        str(Path(tmpdir) / "missing_qmicli"),
+                        "--diag-collector-bin",
+                        str(Path(tmpdir) / "missing_qcsuper"),
+                    ],
+                    env=env,
+                )
+            self.assertEqual(rc_standby, 0)
+            data_standby = json.loads(buf_standby.getvalue())
+            self.assertEqual(data_standby["status"], pkg.STATUS_STANDBY)
+            self.assertEqual(data_standby["reason"], pkg.STANDBY_QMICLI_MISSING)
+
+            # Executable fake qmicli + fake qcsuper with patched QRTR endpoint scan
+            fake_qmicli = Path(tmpdir) / "fake_qmicli.sh"
+            fake_qmicli.write_text(
+                "#!/bin/sh\n"
+                "echo \"Physical Cell ID: '208'\"\n"
+                "echo \"EUTRA Absolute RF Channel Number: '2000'\"\n"
+                "echo \"Tracking Area Code: '12345'\"\n"
+                "echo \"Active Band Class: 'eutran-7'\"\n"
+                "echo \"RSRP: '-95 dBm'\"\n"
+                "echo \"RSRQ: '-10 dB'\"\n"
+                "echo \"RSSI: '-68 dBm'\"\n"
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            os.chmod(fake_qmicli, 0o755)
+
+            fake_diag = Path(tmpdir) / "fake_qcsuper.sh"
+            fake_diag.write_text(
+                "#!/bin/sh\necho '{\"0xB0C0\": 3, \"0xB112\": 7}'\nexit 0\n",
+                encoding="utf-8",
+            )
+            os.chmod(fake_diag, 0o755)
+
+            qrtr_no_diag_scan = {
+                "qmi_endpoints": ["/sys/bus/rpmsg/devices/4080000.remoteproc:smd-edge.IPCRTR.-1.-1"],
+                "rpmsg_ipcrtr_endpoints": ["/sys/bus/rpmsg/devices/4080000.remoteproc:smd-edge.IPCRTR.-1.-1"],
+                "remoteproc_nodes": ["/sys/class/remoteproc/remoteproc0"],
+                "qrtr_available": True,
+                "diag_present": False,
+                "diag_path": "/dev/diag",
+            }
+            with mock.patch.object(
+                lte_parity_gate, "scan_local_lte_endpoints", return_value=qrtr_no_diag_scan
+            ):
+                buf_gap = io.StringIO()
+                with redirect_stdout(buf_gap):
+                    rc_gap = probe.main(
+                        [
+                            "status",
+                            "--collect-live",
+                            "--qmicli-bin",
+                            str(fake_qmicli),
+                            "--diag-collector-bin",
+                            str(fake_diag),
+                        ],
+                        env=env,
+                    )
+            self.assertEqual(rc_gap, 1)
+            data_gap = json.loads(buf_gap.getvalue())
+            self.assertEqual(data_gap["status"], pkg.STATUS_FAIL)
+            self.assertEqual(data_gap["reason"], pkg.VERDICT_FAIL_DIAG_GAP_BLOCKING)
+
+            qrtr_with_diag_scan = dict(qrtr_no_diag_scan, diag_present=True)
+            with mock.patch.object(
+                lte_parity_gate, "scan_local_lte_endpoints", return_value=qrtr_with_diag_scan
+            ):
+                buf_pass = io.StringIO()
+                with redirect_stdout(buf_pass):
+                    rc_pass = probe.main(
+                        [
+                            "parity",
+                            "--collect-live",
+                            "--qmicli-bin",
+                            str(fake_qmicli),
+                            "--diag-collector-bin",
+                            str(fake_diag),
+                        ],
+                        env=env,
+                    )
+            self.assertEqual(rc_pass, 0)
+            data_pass = json.loads(buf_pass.getvalue())
+            self.assertEqual(data_pass["status"], pkg.STATUS_OK)
+            self.assertEqual(data_pass["reason"], pkg.VERDICT_PASS_QMI_AND_DIAG_PARITY)
+        finally:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+
+    def test_dts_draft_includes_unverified_mpss_and_mpss_mem_placeholders(self) -> None:
+        res = artifacts.validate_dts_draft()
+        self.assertTrue(res["valid"], msg=f"DTS validation errors: {res['errors']}")
+        dts_text = pkg.DTS_DRAFT_PATH.read_text(encoding="utf-8")
+        self.assertIn("mpss_mem:", dts_text)
+        self.assertIn("&mpss {", dts_text)
+        self.assertIn("/firmware/image/modem.mdt", dts_text)
+        self.assertIn("UNVERIFIED:", dts_text)
+
 
 class TestFeasibilityMatrixAndIsolation(unittest.TestCase):
     def test_matrix_separates_verified_and_unverified_and_has_4_checks(self) -> None:

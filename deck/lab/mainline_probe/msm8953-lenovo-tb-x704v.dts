@@ -61,6 +61,15 @@
 			ftrace-size = <0x00020000>;
 			pmsg-size = <0x00020000>;
 		};
+
+		/*
+		 * UNVERIFIED: confirm mpss_mem base address and size from downstream
+		 * TB-X704V DTB (/proc/device-tree/reserved-memory) before enabling &mpss.
+		 */
+		mpss_mem: mpss@86800000 {
+			reg = <0x0 0x86800000 0x0 0x05500000>;
+			no-map;
+		};
 	};
 
 	gpio-keys {
@@ -235,6 +244,20 @@
 
 &wcnss_iris {
 	compatible = "qcom,wcn3680"; /* UNVERIFIED: confirm WCN3680B vs WCN3660B on TB-X704V */
+};
+
+/*
+ * Modem subsystem (MPSS remoteproc) for MSM8953 QRTR / QMI LTE telemetry.
+ * UNVERIFIED: Confirm mpss_mem reserved-memory region, regulator rails, and
+ *             on-device /firmware/image/modem.{mdt,b00,...} PIL segments from
+ *             the downstream TB-X704V DTB before enabling on Linux 7.3.0.
+ * NO PROPRIETARY BLOBS: Firmware paths reference on-device /firmware/image only;
+ *                       never commit modem .mbn/.mdt/.b00/.b01/.b02 blobs.
+ */
+&mpss {
+	status = "disabled"; /* UNVERIFIED: enable only after confirming mpss_mem and /firmware/image/modem.mdt on-device */
+	memory-region = <&mpss_mem>;
+	firmware-name = "/firmware/image/modem.mdt"; /* UNVERIFIED: confirm on-device /firmware/image modem PIL path */
 };
 
 /*
