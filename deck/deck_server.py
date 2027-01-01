@@ -352,6 +352,7 @@ DECK_TOKEN_FILE = os.environ.get("DECK_TOKEN_FILE", os.path.join(DECK_DIR, "deck
 AUTH_TOKEN = None
 _AUTH_LOCK = threading.Lock()
 _DECODE_LOCK = threading.Lock()
+_SYNC_CAPTURES_LOCK = threading.Lock()
 
 ALLOWED_OP_IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp")
 ALLOWED_OP_VIDEO_EXTS = (".mp4", ".webm")
@@ -3411,19 +3412,35 @@ def do_action(p, auth_token=None):
         except Exception as e:
             return {"ok": False, "err": str(e)}
     if a == "selfpull":
-        out = []
-        for name in ("lte_decode.py", "deck_server.py", "usb_pull.py",
-                     "rf_collector.py", "rf_watchdog.py", "lte_watch.py",
-                     "index.html"):
+        evt("CTRL", "selfpull blocked: deprecated; deploy code via ADB push or SSH")
+        return {
+            "ok": False,
+            "err": (
+                "selfpull is deprecated and disabled; deploy code via ADB push "
+                "or SSH, or use sync_captures for LTE captures"
+            ),
+        }
+    if a == "sync_captures":
+        if not _SYNC_CAPTURES_LOCK.acquire(blocking=False):
+            evt("LTE", "sync_captures skipped: already in progress")
+            return {"ok": False, "busy": True, "err": "capture sync already in progress"}
+        try:
             try:
-                d = urllib.request.urlopen(
-                    "http://127.0.0.1:8099/" + name, timeout=20).read()
-                open("/root/deck/" + name, "wb").write(d)
-                out.append([name, len(d)])
-            except Exception as e:
-                out.append([name, str(e)[:80]])
-        evt("CTRL", "selfpull: " + str(out)[:180])
-        return {"ok": True, "pulled": out}
+                import usb_pull as _usb_pull
+            except ImportError:  # pragma: no cover - package import path
+                from deck import usb_pull as _usb_pull
+            res = _usb_pull.sync_detailed()
+            if not isinstance(res, dict):
+                res = {"ok": False, "err": "invalid capture sync result"}
+            summary = res.get("msg") or res.get("err") or res.get("status") or "done"
+            evt("LTE", ("sync_captures: " + str(summary))[:180])
+            return res
+        except Exception as e:
+            err_msg = str(e)[:200] or type(e).__name__
+            evt("LTE", ("sync_captures error: " + err_msg)[:180])
+            return {"ok": False, "err": err_msg}
+        finally:
+            _SYNC_CAPTURES_LOCK.release()
     if a == "readf":
         # diagnostics: return first 900 chars of a whitelisted state file
         return _read_allowed_state_file(p.get("file"))
