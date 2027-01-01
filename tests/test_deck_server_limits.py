@@ -663,11 +663,11 @@ class TestDeckServerLimits(unittest.TestCase):
         with open(index_path, "r", encoding="utf-8") as fh:
             html = fh.read()
         self.assertIn(
-            'function fetchINS(){_LAST_FETCH.ins=Date.now();var u="/api/insights";_etagFetch(u,!!(INS&&INS.contacts)).then(function(r){var et=_etagRead(r);if(r.status===304){_etagStore(u,et);return null;}if(!r.ok)throw new Error(r.status);return r.json()',
+            'function fetchINS(){var u="/api/insights";_etagFetch(u,!!(INS&&INS.contacts)).then(function(r){var et=_etagRead(r);if(r.status===304){_etagStore(u,et);_LAST_FETCH.ins=Date.now();return null;}if(!r.ok)throw new Error(r.status);return r.json()',
             html,
         )
         self.assertIn(
-            'function fetchEST(){_LAST_FETCH.est=Date.now();fetch("/api/estate").then(function(r){if(!r.ok)throw new Error(r.status);return r.json();}).then(function(d){\n if(!d||d.ok===false||d.err)return;',
+            'function fetchEST(){fetch("/api/estate").then(function(r){if(!r.ok)throw new Error(r.status);return r.json();}).then(function(d){\n if(!d||d.ok===false||d.err)return;',
             html,
         )
 
