@@ -34,10 +34,12 @@ from . import (
     EXPECTED_RNDIS_IFACE,
     EXPECTED_SSH_PORT,
     FORBIDDEN_QDISC_PREFIXES,
+    GRADUATION_CRITERIA,
     STANDBY_BENCHMARK_ROUTE_MISMATCH,
     STANDBY_BENCHMARK_TARGET_UNREACHABLE,
     STANDBY_BINARY_MISSING,
     STANDBY_HTB_COUNTERS_ZERO,
+    STANDBY_HTB_P95_EXCEEDED,
     STANDBY_HTB_SETUP_FAILED,
     STANDBY_INTERFACE_PROTECTED,
     STANDBY_PERMISSION_DENIED,
@@ -47,6 +49,9 @@ from .capabilities import CommandRunner, default_run_command, parse_tc_qdiscs
 # IP_TOS value used by control-plane probes so u32 filter separates :8400
 # control requests from unprioritized bulk /ring/ or /api/export/ transfers.
 CONTROL_IP_TOS = 0x10  # IPTOS_LOWDELAY
+DEFAULT_MAX_CONTROL_P95_MS = float(
+    GRADUATION_CRITERIA["max_control_api_p95_ms_under_bulk_load"]
+)
 
 _CLASS_HDR_RE = re.compile(r"^class\s+(\S+)\s+(\S+)\b(?:.*?\bdev\s+(\S+))?")
 _SENT_RE = re.compile(
@@ -804,6 +809,7 @@ def run_htb_stage2(
     run_cmd: CommandRunner = default_run_command,
     phase_runner: Callable[..., Dict[str, Any]] = measure_control_and_bulk_phase,
     on_pre_qdisc: Optional[Callable[[Dict[str, Any]], None]] = None,
+    max_p95_ms: Optional[float] = DEFAULT_MAX_CONTROL_P95_MS,
 ) -> Dict[str, Any]:
     """Attach temporary HTB hierarchy on ``target_iface`` (and optional loopback
     ``peer_iface`` inside ``peer_netns``) and run real latency benchmark.
@@ -1045,9 +1051,28 @@ def run_htb_stage2(
             verify_htb_class_counters(peer_class_stats, min_bulk_bytes=min_bulk_bytes)
         )
 
+    p95_ok = True
+    if (
+        max_p95_ms is not None
+        and isinstance(shaped, dict)
+        and isinstance(shaped.get("rtt_ms"), dict)
+    ):
+        raw_p95 = shaped["rtt_ms"].get("p95")
+        if (
+            isinstance(raw_p95, bool)
+            or not isinstance(raw_p95, (int, float))
+            or not math.isfinite(float(raw_p95))
+        ):
+            p95_ok = False
+        else:
+            p95_ok = float(raw_p95) < float(max_p95_ms)
+
     if shaped.get("status") != "OK":
         overall_status = "STANDBY"
         overall_reason = shaped.get("reason", "STANDBY")
+    elif not p95_ok:
+        overall_status = "STANDBY"
+        overall_reason = STANDBY_HTB_P95_EXCEEDED
     elif not counters_ok:
         overall_status = "STANDBY"
         overall_reason = counters_reason
@@ -1067,6 +1092,8 @@ def run_htb_stage2(
         "route_validation": route_validation,
         "unshaped": unshaped,
         "shaped": shaped,
+        "p95_threshold_ms": max_p95_ms,
+        "p95_check_passed": p95_ok,
         "tc_class_stats": class_stats,
         "class_counter_verification": counter_summary,
         "peer_tc_class_stats": peer_class_stats,
