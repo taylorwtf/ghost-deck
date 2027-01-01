@@ -801,22 +801,26 @@ def run_probe(
         radiotap_frames_observed: Optional[int] = None
         wifi_recovered: bool = False
 
+        iface_type_path = sysfs_iface_type_path(sys_net_root, interface)
+        iface_type_observed = False
+
         in_main_thread = threading.current_thread() is threading.main_thread()
-        prev_sigint = None
-        prev_sigterm = None
+        prev_sigint = signal.getsignal(signal.SIGINT) if in_main_thread else None
+        prev_sigterm = signal.getsignal(signal.SIGTERM) if in_main_thread else None
 
         def _handle_signal(signum: int, _frame: Any) -> None:
             raise _ProbeInterrupted(signum)
 
-        if in_main_thread:
-            prev_sigint = signal.getsignal(signal.SIGINT)
-            prev_sigterm = signal.getsignal(signal.SIGTERM)
-            signal.signal(signal.SIGINT, _handle_signal)
-            signal.signal(signal.SIGTERM, _handle_signal)
-
-        iface_type_path = sysfs_iface_type_path(sys_net_root, interface)
-
         try:
+            if in_main_thread:
+                signal.signal(signal.SIGINT, _handle_signal)
+                signal.signal(signal.SIGTERM, _handle_signal)
+
+            if capture_fn is None:
+                pre_type_raw, pre_type_err = _read_text_no_symlink(iface_type_path)
+                if pre_type_err is None and pre_type_raw is not None:
+                    iface_type_observed = True
+
             write_err = write_con_mode(con_mode_path, MONITOR_CON_MODE)
             if write_err is not None:
                 failures.append(f"CON_MODE_SET_WRITE_ERROR:{write_err}")
@@ -834,6 +838,10 @@ def run_probe(
                             settle_timeout_s=settle_timeout_s,
                             settle_poll_s=settle_poll_s,
                         )
+                        if settle_err is None or settle_err.startswith(
+                            ("AF_PACKET_NOT_RADIOTAP:", "AF_PACKET_IFACE_TYPE_INVALID:")
+                        ):
+                            iface_type_observed = True
                     if settle_err is not None:
                         failures.append(f"MONITOR_SETTLE_FAILED:{settle_err}")
                     else:
@@ -898,7 +906,7 @@ def run_probe(
                         settle_timeout_s=settle_timeout_s,
                         settle_poll_s=settle_poll_s,
                         error_prefix="RESTORE",
-                        allow_unobserved_missing=True,
+                        allow_unobserved_missing=not iface_type_observed,
                     )
                     if restore_settle_err is not None:
                         failures.append(restore_settle_err)

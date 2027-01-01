@@ -3504,6 +3504,143 @@ class TestPrimaMonitorProbe(unittest.TestCase):
         self.assertEqual(report["con_mode_after"], 0)
         self.assertEqual(ip_calls, [(["ip", "link", "set", "dev", "wlan0", "up"], "0")])
 
+    def test_sta_settle_vanished_immediately_on_con_mode_zero_fails_closed(self) -> None:
+        sys_net = self.tmpdir / "sys_net_sta_vanished_immediately"
+        iface_dir = sys_net / "wlan0"
+        iface_dir.mkdir(parents=True)
+        type_file = iface_dir / "type"
+        type_file.write_text("1\n", encoding="utf-8")
+
+        orig_write_con_mode = prima_monitor_probe.write_con_mode
+        sta_ip_calls: list[list[str]] = []
+
+        def toggle_and_unlink_on_sta_write(path: Path, mode: int) -> str | None:
+            err = orig_write_con_mode(path, mode)
+            if err is None:
+                if mode == prima_monitor_probe.MONITOR_CON_MODE:
+                    type_file.write_text("803\n", encoding="utf-8")
+                elif mode == prima_monitor_probe.STA_CON_MODE and type_file.exists():
+                    type_file.unlink()
+            return err
+
+        def fake_runner(cmd: list[str], _t: float) -> prima_monitor_probe.CommandResult:
+            if cmd[:3] == ["ip", "link", "set"]:
+                if self.con_mode.read_text(encoding="utf-8").strip() == "0":
+                    sta_ip_calls.append(list(cmd))
+                return prima_monitor_probe.CommandResult(returncode=0)
+            if cmd[0] == "/usr/sbin/tcpdump":
+                return prima_monitor_probe.CommandResult(
+                    returncode=0,
+                    stderr="2 packets captured\n",
+                    timed_out=True,
+                )
+            return prima_monitor_probe.CommandResult(returncode=1)
+
+        with mock.patch.object(
+            prima_monitor_probe, "write_con_mode", side_effect=toggle_and_unlink_on_sta_write
+        ):
+            report = prima_monitor_probe.run_probe(
+                env=self.env_on,
+                execute=True,
+                duration_s=0.5,
+                con_mode_path=self.con_mode,
+                usb_state_path=self.usb_state,
+                usb_functions_path=self.usb_functions,
+                sys_net_root=sys_net,
+                settle_timeout_s=0.03,
+                settle_poll_s=0.005,
+                command_runner=fake_runner,
+                which_fn=lambda name: "/usr/sbin/tcpdump" if name == "tcpdump" else None,
+            )
+
+        self.assertEqual(report["status"], "FAIL")
+        self.assertTrue(
+            any("RESTORE_IFACE_TYPE_ERROR:MISSING_FILE:" in f for f in report["failures"]),
+            report["failures"],
+        )
+        self.assertFalse(report["wifi_recovered"])
+        self.assertEqual(report["con_mode_after"], 0)
+        self.assertEqual(sta_ip_calls, [])
+
+    def test_sta_settle_observed_only_during_monitor_settle_then_vanished_fails_closed(self) -> None:
+        sys_net = self.tmpdir / "sys_net_late_appear_then_vanish"
+        iface_dir = sys_net / "wlan0"
+        type_file = iface_dir / "type"
+
+        orig_write_con_mode = prima_monitor_probe.write_con_mode
+        sta_ip_calls: list[list[str]] = []
+
+        def appear_on_monitor_unlink_on_sta(path: Path, mode: int) -> str | None:
+            err = orig_write_con_mode(path, mode)
+            if err is None:
+                if mode == prima_monitor_probe.MONITOR_CON_MODE:
+                    iface_dir.mkdir(parents=True, exist_ok=True)
+                    type_file.write_text("803\n", encoding="utf-8")
+                elif mode == prima_monitor_probe.STA_CON_MODE and type_file.exists():
+                    type_file.unlink()
+            return err
+
+        def fake_runner(cmd: list[str], _t: float) -> prima_monitor_probe.CommandResult:
+            if cmd[:3] == ["ip", "link", "set"]:
+                if self.con_mode.read_text(encoding="utf-8").strip() == "0":
+                    sta_ip_calls.append(list(cmd))
+                return prima_monitor_probe.CommandResult(returncode=0)
+            if cmd[0] == "/usr/sbin/tcpdump":
+                return prima_monitor_probe.CommandResult(
+                    returncode=0,
+                    stderr="2 packets captured\n",
+                    timed_out=True,
+                )
+            return prima_monitor_probe.CommandResult(returncode=1)
+
+        with mock.patch.object(
+            prima_monitor_probe, "write_con_mode", side_effect=appear_on_monitor_unlink_on_sta
+        ):
+            report = prima_monitor_probe.run_probe(
+                env=self.env_on,
+                execute=True,
+                duration_s=0.5,
+                con_mode_path=self.con_mode,
+                usb_state_path=self.usb_state,
+                usb_functions_path=self.usb_functions,
+                sys_net_root=sys_net,
+                settle_timeout_s=0.03,
+                settle_poll_s=0.005,
+                command_runner=fake_runner,
+                which_fn=lambda name: "/usr/sbin/tcpdump" if name == "tcpdump" else None,
+            )
+
+        self.assertEqual(report["status"], "FAIL")
+        self.assertTrue(
+            any("RESTORE_IFACE_TYPE_ERROR:MISSING_FILE:" in f for f in report["failures"]),
+            report["failures"],
+        )
+        self.assertFalse(report["wifi_recovered"])
+        self.assertEqual(report["con_mode_after"], 0)
+        self.assertEqual(sta_ip_calls, [])
+
+    def test_invalid_sys_net_root_does_not_leak_signal_handlers(self) -> None:
+        orig_sigint = signal.getsignal(signal.SIGINT)
+        orig_sigterm = signal.getsignal(signal.SIGTERM)
+        try:
+            with self.assertRaises(ValueError):
+                prima_monitor_probe.run_probe(
+                    env=self.env_on,
+                    execute=True,
+                    duration_s=0.5,
+                    con_mode_path=self.con_mode,
+                    usb_state_path=self.usb_state,
+                    usb_functions_path=self.usb_functions,
+                    sys_net_root=Path("\x00invalid"),
+                    settle_timeout_s=0.02,
+                    settle_poll_s=0.005,
+                )
+            self.assertEqual(signal.getsignal(signal.SIGINT), orig_sigint)
+            self.assertEqual(signal.getsignal(signal.SIGTERM), orig_sigterm)
+        finally:
+            signal.signal(signal.SIGINT, orig_sigint)
+            signal.signal(signal.SIGTERM, orig_sigterm)
+
     def test_report_write_error_on_readonly_dir_and_file_parent_emits_stdout_json(self) -> None:
         # Case 1: PermissionError during tempfile.mkstemp (works even under UID 0)
         ro_dir = self.tmpdir / "ro_prima_dir"
