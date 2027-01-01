@@ -6325,14 +6325,14 @@ RFMAP_CACHE_TTL_S = 5.0
 RFMAP_MAX_STATE_BYTES = 512 * 1024
 
 _RFMAP_DEFAULT_ROOMS = (
-    ("closet", "Closet"),
-    ("bathroom", "Bathroom"),
-    ("kitchen", "Kitchen"),
-    ("dining_room", "Dining Room"),
-    ("hallway", "Hallway"),
-    ("bedroom", "Bedroom"),
-    ("living_room", "Living Room"),
-    ("patio", "Enclosed Patio"),
+    ("closet", "Closet", ((250.0, 0.0), (400.0, 0.0), (400.0, 200.0), (250.0, 200.0))),
+    ("bathroom", "Bathroom", ((400.0, 0.0), (700.0, 0.0), (700.0, 250.0), (400.0, 250.0))),
+    ("kitchen", "Kitchen", ((700.0, 0.0), (1000.0, 0.0), (1000.0, 250.0), (700.0, 250.0))),
+    ("dining_room", "Dining Room", ((1000.0, 0.0), (1350.0, 0.0), (1350.0, 400.0), (1000.0, 400.0))),
+    ("hallway", "Hallway", ((400.0, 250.0), (1000.0, 250.0), (1000.0, 400.0), (400.0, 400.0))),
+    ("bedroom", "Bedroom", ((250.0, 200.0), (400.0, 200.0), (400.0, 400.0), (700.0, 400.0), (700.0, 800.0), (250.0, 800.0))),
+    ("living_room", "Living Room", ((700.0, 400.0), (1350.0, 400.0), (1350.0, 800.0), (700.0, 800.0))),
+    ("patio", "Enclosed Patio", ((0.0, 350.0), (250.0, 350.0), (250.0, 800.0), (0.0, 800.0))),
 )
 
 _RFMAP_CACHE_LOCK = threading.Lock()
@@ -6342,6 +6342,8 @@ _RFMAP_CACHE = {
     "gate_report": None,
     "state_raw": None,
     "state_err": None,
+    "canonical_rooms": None,
+    "floorplan_meta": None,
 }
 
 
@@ -6352,16 +6354,19 @@ def invalidate_rfmap_cache():
         _RFMAP_CACHE["gate_report"] = None
         _RFMAP_CACHE["state_raw"] = None
         _RFMAP_CACHE["state_err"] = None
+        _RFMAP_CACHE["canonical_rooms"] = None
+        _RFMAP_CACHE["floorplan_meta"] = None
 
 
 def _rfmap_import_modules():
-    """Import rfmap gates and floorplan modules offline using stdlib-only paths."""
+    """Import rfmap gates, floorplan, and model modules offline using stdlib-only paths."""
     repo_root = os.path.dirname(DECK_DIR)
     if repo_root not in sys.path:
         sys.path.insert(0, repo_root)
     from deck.lab.rfmap import gates as rfmap_gates
     from deck.lab.rfmap import floorplan as rfmap_floorplan
-    return rfmap_gates, rfmap_floorplan
+    from deck.lab.rfmap import model as rfmap_model
+    return rfmap_gates, rfmap_floorplan, rfmap_model
 
 
 def _rfmap_resolve_out_dir():
@@ -6377,13 +6382,13 @@ def _rfmap_resolve_out_dir():
 def _rfmap_stat_sig(path):
     try:
         st = os.lstat(str(path))
-        return (st.st_mode, st.st_mtime_ns, st.st_size)
+        return (st.st_mode, st.st_ino, st.st_mtime_ns, st.st_size)
     except OSError:
         return None
 
 
 def _rfmap_read_state_file(path):
-    """Read and parse occupancy_state.json safely (non-symlink, bounded bytes)."""
+    """Read and parse a bounded RFMap JSON file safely (non-symlink, bounded bytes)."""
     try:
         st = os.lstat(str(path))
     except FileNotFoundError:
@@ -6413,17 +6418,72 @@ def _rfmap_finite_float(value):
     return v if math.isfinite(v) else None
 
 
+def _rfmap_sanitize_standby_reason(raw_reason, default="UNCALIBRATED"):
+    reason = str(raw_reason or "").strip()
+    if not reason or reason.upper() == "OK":
+        return default
+    return reason
+
+
+def _rfmap_poly_list(poly):
+    return [[float(pt[0]), float(pt[1])] for pt in poly]
+
+
+def _rfmap_default_rooms_from_floorplan(rfmap_floorplan):
+    return tuple(
+        (
+            str(r["id"]),
+            str(r["name"]),
+            tuple((float(pt[0]), float(pt[1])) for pt in r["p"]),
+        )
+        for r in rfmap_floorplan.DEFAULT_AMAP_ROOMS
+    )
+
+
+def _rfmap_floorplan_meta(fp):
+    return {
+        "name": str(fp.name),
+        "plan_rev": int(fp.plan_rev),
+        "grid": int(fp.grid),
+        "units_per_meter": float(fp.units_per_meter),
+        "ceiling_z_m": float(fp.ceiling_z_m),
+    }
+
+
+def _rfmap_resolve_floorplan(cal_path, rfmap_floorplan, rfmap_model):
+    """Resolve canonical rooms and floorplan metadata from room_calibration.json."""
+    default_rooms = _rfmap_default_rooms_from_floorplan(rfmap_floorplan)
+    default_meta = _rfmap_floorplan_meta(rfmap_floorplan.FloorplanConfig.default())
+    cal_raw, cal_err = _rfmap_read_state_file(cal_path)
+    if cal_err is not None or not isinstance(cal_raw, dict):
+        return default_rooms, default_meta
+    fp, fp_valid = rfmap_model.resolve_calibration_floorplan(cal_raw)
+    if not fp_valid or not getattr(fp, "rooms", None):
+        return default_rooms, default_meta
+    resolved_rooms = tuple(
+        (
+            str(room.room_id),
+            str(room.name),
+            tuple((float(pt[0]), float(pt[1])) for pt in room.polygon_plan),
+        )
+        for room in fp.rooms
+    )
+    return resolved_rooms, _rfmap_floorplan_meta(fp)
+
+
 def _rfmap_standby_rooms(canonical_rooms, reason):
+    safe_reason = _rfmap_sanitize_standby_reason(reason)
     out = []
-    for rid, name in canonical_rooms:
+    for rid, name, poly in canonical_rooms:
         out.append(
             {
                 "room_id": rid,
                 "name": name,
                 "state": "STANDBY",
-                "reason": reason,
+                "reason": safe_reason,
                 "probability": None,
                 "volume_confidence": None,
+                "p": _rfmap_poly_list(poly),
             }
         )
     return out
@@ -6453,6 +6513,7 @@ def get_rfmap_snapshot(now=None, out_dir=None, max_stale_s=None):
     )
 
     canonical_rooms = _RFMAP_DEFAULT_ROOMS
+    floorplan_meta = None
     gate_report = None
     state_raw = None
     state_err = None
@@ -6461,20 +6522,24 @@ def get_rfmap_snapshot(now=None, out_dir=None, max_stale_s=None):
         cache_hit = (
             _RFMAP_CACHE["key"] == sig
             and _RFMAP_CACHE["gate_report"] is not None
+            and _RFMAP_CACHE["canonical_rooms"] is not None
             and abs(ts_now - _RFMAP_CACHE["built_at"]) < RFMAP_CACHE_TTL_S
         )
         if cache_hit:
             gate_report = _RFMAP_CACHE["gate_report"]
             state_raw = _RFMAP_CACHE["state_raw"]
             state_err = _RFMAP_CACHE["state_err"]
+            canonical_rooms = _RFMAP_CACHE["canonical_rooms"]
+            floorplan_meta = _RFMAP_CACHE["floorplan_meta"]
 
     if gate_report is None:
         state_raw, state_err = _rfmap_read_state_file(state_path)
         try:
-            rfmap_gates, rfmap_floorplan = _rfmap_import_modules()
-            canonical_rooms = tuple(
-                (str(r["id"]), str(r["name"]))
-                for r in rfmap_floorplan.DEFAULT_AMAP_ROOMS
+            rfmap_gates, rfmap_floorplan, rfmap_model = _rfmap_import_modules()
+            canonical_rooms, floorplan_meta = _rfmap_resolve_floorplan(
+                cal_path,
+                rfmap_floorplan,
+                rfmap_model,
             )
             gate_report = rfmap_gates.evaluate_all_gates(
                 resolved_dir,
@@ -6483,6 +6548,8 @@ def get_rfmap_snapshot(now=None, out_dir=None, max_stale_s=None):
             )
         except Exception:
             LOGGER.exception("rfmap gate evaluation failed; falling back to STANDBY")
+            canonical_rooms = _RFMAP_DEFAULT_ROOMS
+            floorplan_meta = None
             gate_report = {
                 "graduation_ready": False,
                 "gates": [
@@ -6498,6 +6565,8 @@ def get_rfmap_snapshot(now=None, out_dir=None, max_stale_s=None):
             _RFMAP_CACHE["gate_report"] = gate_report
             _RFMAP_CACHE["state_raw"] = state_raw
             _RFMAP_CACHE["state_err"] = state_err
+            _RFMAP_CACHE["canonical_rooms"] = canonical_rooms
+            _RFMAP_CACHE["floorplan_meta"] = floorplan_meta
 
     graduation_ready = bool(gate_report.get("graduation_ready", False))
     raw_gates = gate_report.get("gates") if isinstance(gate_report.get("gates"), list) else []
@@ -6609,7 +6678,8 @@ def get_rfmap_snapshot(now=None, out_dir=None, max_stale_s=None):
     occupied_best_prob = -1.0
     any_quiet = False
 
-    for rid, name in canonical_rooms:
+    for rid, name, poly in canonical_rooms:
+        poly_list = _rfmap_poly_list(poly)
         src = by_id.get(rid)
         if not isinstance(src, dict):
             rooms_out.append(
@@ -6620,6 +6690,7 @@ def get_rfmap_snapshot(now=None, out_dir=None, max_stale_s=None):
                     "reason": "UNCALIBRATED",
                     "probability": None,
                     "volume_confidence": None,
+                    "p": poly_list,
                 }
             )
             continue
@@ -6641,6 +6712,7 @@ def get_rfmap_snapshot(now=None, out_dir=None, max_stale_s=None):
                     "reason": str(src.get("reason") or "OK"),
                     "probability": safe_prob,
                     "volume_confidence": safe_vc,
+                    "p": poly_list,
                 }
             )
             if r_state == "OCCUPIED":
@@ -6650,7 +6722,7 @@ def get_rfmap_snapshot(now=None, out_dir=None, max_stale_s=None):
             else:
                 any_quiet = True
         else:
-            r_reason = str(src.get("reason") or "UNCALIBRATED")
+            r_reason = _rfmap_sanitize_standby_reason(src.get("reason"))
             rooms_out.append(
                 {
                     "room_id": rid,
@@ -6659,6 +6731,7 @@ def get_rfmap_snapshot(now=None, out_dir=None, max_stale_s=None):
                     "reason": r_reason,
                     "probability": None,
                     "volume_confidence": None,
+                    "p": poly_list,
                 }
             )
 
@@ -6672,7 +6745,7 @@ def get_rfmap_snapshot(now=None, out_dir=None, max_stale_s=None):
         active_room = None
     else:
         overall_state = "STANDBY"
-        overall_reason = str(state_raw.get("reason") or "UNCALIBRATED")
+        overall_reason = _rfmap_sanitize_standby_reason(state_raw.get("reason"))
         active_room = None
 
     return {

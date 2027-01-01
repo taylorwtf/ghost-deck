@@ -4691,7 +4691,15 @@ class MapCore {
       });
   }
   _rfmapRoomName(roomId) {
-    var i;
+    var i, item;
+    if (this._rfmapData && Array.isArray(this._rfmapData.rooms)) {
+      for (i = 0; i < this._rfmapData.rooms.length; i++) {
+        item = this._rfmapData.rooms[i];
+        if (item && item.room_id === roomId && typeof item.name === "string" && item.name) {
+          return item.name;
+        }
+      }
+    }
     if (this.L && Array.isArray(this.L.rooms)) {
       for (i = 0; i < this.L.rooms.length; i++) {
         if (this.L.rooms[i] && this.L.rooms[i].id === roomId) {
@@ -4700,6 +4708,38 @@ class MapCore {
       }
     }
     return String(roomId || "").replace(/_/g, " ");
+  }
+  _rfmapValidPoly(p) {
+    var i, pt;
+    if (!Array.isArray(p) || p.length < 3) return false;
+    for (i = 0; i < p.length; i++) {
+      pt = p[i];
+      if (!Array.isArray(pt) || pt.length !== 2) return false;
+      if (typeof pt[0] !== "number" || !isFinite(pt[0])) return false;
+      if (typeof pt[1] !== "number" || !isFinite(pt[1])) return false;
+    }
+    return true;
+  }
+  _rfmapHasLayoutMismatch() {
+    var srvRooms = this._rfmapData && Array.isArray(this._rfmapData.rooms) ? this._rfmapData.rooms : null;
+    if (!srvRooms || !srvRooms.length) return false;
+    if (!this.L || !Array.isArray(this.L.rooms)) return true;
+    var localIds = {};
+    var i, r, srvCount = 0;
+    for (i = 0; i < this.L.rooms.length; i++) {
+      r = this.L.rooms[i];
+      if (r && typeof r.id === "string") {
+        localIds[r.id] = true;
+      }
+    }
+    for (i = 0; i < srvRooms.length; i++) {
+      r = srvRooms[i];
+      if (!r || typeof r.room_id !== "string") continue;
+      srvCount += 1;
+      if (!localIds[r.room_id]) return true;
+    }
+    if (srvCount !== this.L.rooms.length) return true;
+    return false;
   }
   _rfmapRender() {
     if (!this._rfmapOn) return;
@@ -4798,9 +4838,13 @@ class MapCore {
 
     var note = document.createElement("p");
     note.className = "rfmap-note";
-    note.textContent = this._rfmapErr
-      ? "RFMap poll error (" + this._rfmapErr + ") \u2014 STANDBY"
-      : "Uncalibrated rooms stay in STANDBY";
+    if (this._rfmapErr) {
+      note.textContent = "RFMap poll error (" + this._rfmapErr + ") \u2014 STANDBY";
+    } else if (this._rfmapHasLayoutMismatch()) {
+      note.textContent = "Calibrated RF floorplan differs from loaded map layout; showing calibrated overlay polygons.";
+    } else {
+      note.textContent = "Uncalibrated rooms stay in STANDBY";
+    }
     panel.appendChild(note);
   }
   _rfmapRenderSvg() {
@@ -4809,21 +4853,63 @@ class MapCore {
     g.innerHTML = "";
     g.removeAttribute("display");
     var byId = {};
-    var i, item;
-    if (this._rfmapData && Array.isArray(this._rfmapData.rooms)) {
-      for (i = 0; i < this._rfmapData.rooms.length; i++) {
-        item = this._rfmapData.rooms[i];
-        if (item && typeof item.room_id === "string") {
-          byId[item.room_id] = item;
+    var localById = {};
+    var srvRooms = this._rfmapData && Array.isArray(this._rfmapData.rooms) ? this._rfmapData.rooms : [];
+    var i, item, hasServerPolys = false;
+    for (i = 0; i < this.L.rooms.length; i++) {
+      item = this.L.rooms[i];
+      if (item && typeof item.id === "string") {
+        localById[item.id] = item;
+      }
+    }
+    for (i = 0; i < srvRooms.length; i++) {
+      item = srvRooms[i];
+      if (item && typeof item.room_id === "string") {
+        byId[item.room_id] = item;
+        if (this._rfmapValidPoly(item.p)) {
+          hasServerPolys = true;
         }
       }
     }
+
+    var useServerRooms = this._rfmapHasLayoutMismatch() && hasServerPolys;
+    var entries = [];
+    if (useServerRooms) {
+      for (i = 0; i < srvRooms.length; i++) {
+        item = srvRooms[i];
+        if (!item || typeof item.room_id !== "string") continue;
+        var matchedLocal = localById[item.room_id] || null;
+        var usePoly = matchedLocal && this._rfmapValidPoly(matchedLocal.p)
+          ? matchedLocal.p
+          : (this._rfmapValidPoly(item.p) ? item.p : null);
+        if (!usePoly) continue;
+        entries.push({
+          id: item.room_id,
+          name: typeof item.name === "string" && item.name ? item.name : item.room_id,
+          p: usePoly,
+          rf: item,
+          isLocalMatch: Boolean(matchedLocal)
+        });
+      }
+    } else {
+      for (i = 0; i < this.L.rooms.length; i++) {
+        item = this.L.rooms[i];
+        if (!item || !Array.isArray(item.p)) continue;
+        entries.push({
+          id: item.id,
+          name: item.name || item.id,
+          p: item.p,
+          rf: byId[item.id] || null,
+          isLocalMatch: true
+        });
+      }
+    }
+
     var scale = this.rootTextScale();
-    var r, els, rf, rState, stCls, pts, j, poly, statY, lblY, txt, prob, vc, rReason, lbl;
-    for (i = 0; i < this.L.rooms.length; i++) {
-      r = this.L.rooms[i];
-      if (!r || !Array.isArray(r.p)) continue;
-      rf = byId[r.id] || null;
+    var r, els, rf, rState, stCls, pts, j, poly, c, maxW, statY, lblY, txt, prob, vc, rReason, lbl, nameLbl;
+    for (i = 0; i < entries.length; i++) {
+      r = entries[i];
+      rf = r.rf;
       rState = rf && typeof rf.state === "string" ? rf.state.toUpperCase() : "STANDBY";
       if (rState !== "OCCUPIED" && rState !== "QUIET") rState = "STANDBY";
       stCls = rState === "OCCUPIED" ? "st-occupied" : (rState === "QUIET" ? "st-quiet" : "st-standby");
@@ -4840,12 +4926,9 @@ class MapCore {
       });
       g.appendChild(poly);
 
-      els = this._roomEls ? this._roomEls[r.id] : null;
-      var c = els && els.centroid ? els.centroid : this.centroid(r.p);
-      var maxW = els && els.maxW ? els.maxW : this.roomLabelMaxWidth(r.p, c);
-      statY = els && els.stat ? parseFloat(els.stat.getAttribute("y")) : NaN;
-      if (!isFinite(statY)) statY = c.y + 18 * scale;
-      lblY = statY + 18 * scale;
+      els = r.isLocalMatch && this._roomEls ? this._roomEls[r.id] : null;
+      c = els && els.centroid ? els.centroid : this.centroid(r.p);
+      maxW = els && els.maxW ? els.maxW : this.roomLabelMaxWidth(r.p, c);
 
       prob = rf && typeof rf.probability === "number" && isFinite(rf.probability) ? rf.probability : null;
       vc = rf && typeof rf.volume_confidence === "number" && isFinite(rf.volume_confidence) ? rf.volume_confidence : null;
@@ -4859,6 +4942,24 @@ class MapCore {
         if (vc !== null) txt += " \xB7 3D " + vc.toFixed(2);
       } else {
         txt = "STANDBY \xB7 " + rReason;
+      }
+
+      if (r.isLocalMatch) {
+        statY = els && els.stat ? parseFloat(els.stat.getAttribute("y")) : NaN;
+        if (!isFinite(statY)) statY = c.y + 18 * scale;
+        lblY = statY + 18 * scale;
+      } else {
+        nameLbl = this.el0("text", {
+          x: c.x,
+          y: c.y - 4 * scale,
+          class: "rfmap-lbl " + stCls,
+          "text-anchor": "middle",
+          "data-rf-name": r.id
+        });
+        nameLbl.textContent = String(r.name || r.id).toUpperCase();
+        g.appendChild(nameLbl);
+        this._fitRoomLabelEl(nameLbl, maxW);
+        lblY = c.y + 14 * scale;
       }
 
       lbl = this.el0("text", {
