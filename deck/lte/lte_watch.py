@@ -22,6 +22,7 @@ SIDE = "/data/adb/edge-core/rf_state.json"   # root-only telephony sidecar (abse
 QCS = "/root/deck/lte/qcsuper"
 CAP_BYTES = 250 * 1024 * 1024    # no microSD => 250 MB hard cap (rf_capabilities)
 ROTATE_S = 600
+TRIM_INTERVAL_S = 30
 SOCK_DIR = "/run/lte_watch"
 SOCK_PATH = os.path.join(SOCK_DIR, "diag.sock")
 ALLOWED_UID = 0
@@ -608,23 +609,134 @@ def serve_diag(fd, st, sock_path=None, allowed_uid=None, stop_event=None, ready_
             if exit_event is not None:
                 exit_event.set()
 
+_active_capture_lock = threading.Lock()
+_active_capture_pid = None
+
+
+def _get_active_capture_pid():
+    with _active_capture_lock:
+        return _active_capture_pid
+
+
+def _set_active_capture_pid(pid):
+    global _active_capture_pid
+    with _active_capture_lock:
+        _active_capture_pid = pid
+
+
+def _clear_active_capture_pid(pid):
+    global _active_capture_pid
+    with _active_capture_lock:
+        if _active_capture_pid == pid:
+            _active_capture_pid = None
+
+
+def _open_ring_files(proc_pid, ring_dir=None):
+    if proc_pid is None:
+        return set()
+    ring_path = RING if ring_dir is None else ring_dir
+    if not ring_path or not os.path.isdir(ring_path):
+        return set()
+    ring_real = os.path.realpath(ring_path)
+    prefix = ring_real + os.sep
+    fd_dir = "/proc/%d/fd" % int(proc_pid)
+    active = set()
+    try:
+        entries = os.listdir(fd_dir)
+    except OSError:
+        return active
+    for entry in entries:
+        try:
+            target = os.readlink(os.path.join(fd_dir, entry))
+        except OSError:
+            continue
+        if not target.startswith("/"):
+            continue
+        resolved = os.path.realpath(target)
+        if resolved.startswith(prefix):
+            active.add(resolved)
+    return active
+
+
 def ring_bytes():
+    if not os.path.isdir(RING):
+        return 0
     tot = 0
     for f in sorted(os.listdir(RING)):
+        path = os.path.join(RING, f)
+        if os.path.islink(path) or not os.path.isfile(path):
+            continue
         try:
-            tot += os.path.getsize(os.path.join(RING, f))
+            tot += os.path.getsize(path)
         except OSError:
             pass
     return tot
 
-def trim_ring(st, state_lock=None):
+
+def trim_ring(st, state_lock=None, exclude_paths=None, proc_pid=None):
+    if not os.path.isdir(RING):
+        return 0
+    removed = 0
     while ring_bytes() > CAP_BYTES:
-        files = sorted(os.listdir(RING))
-        if not files:
+        protected = set()
+        if exclude_paths is not None:
+            for p in exclude_paths:
+                if p:
+                    protected.add(os.path.realpath(p))
+        if proc_pid is not None:
+            protected.update(_open_ring_files(proc_pid, RING))
+
+        candidates = []
+        for f in sorted(os.listdir(RING)):
+            path = os.path.join(RING, f)
+            if os.path.islink(path) or not os.path.isfile(path):
+                continue
+            if protected and os.path.realpath(path) in protected:
+                continue
+            candidates.append(path)
+        if not candidates:
             break
-        os.unlink(os.path.join(RING, files[0]))
-        with _lock_ctx(state_lock):
-            st["ring_trimmed"] = st.get("ring_trimmed", 0) + 1
+        try:
+            os.unlink(candidates[0])
+            removed += 1
+            with _lock_ctx(state_lock):
+                st["ring_trimmed"] = st.get("ring_trimmed", 0) + 1
+        except FileNotFoundError:
+            continue
+        except OSError:
+            break
+    return removed
+
+
+def _newest_ring_label():
+    if not os.path.isdir(RING):
+        return None
+    caps = sorted(
+        f for f in os.listdir(RING)
+        if f.startswith("cap_") and f.endswith(".pcap")
+    )
+    if not caps:
+        return None
+    stem = caps[-1][len("cap_"):-len(".pcap")]
+    return stem
+
+
+def _refresh_ring_state(st, state_lock=None, proc_pid=None):
+    trim_ring(st, state_lock=state_lock, proc_pid=proc_pid)
+    if not os.path.isdir(RING):
+        n_files = 0
+        n_bytes = 0
+        newest = None
+    else:
+        n_files = len(os.listdir(RING))
+        n_bytes = ring_bytes()
+        newest = _newest_ring_label()
+    with _lock_ctx(state_lock):
+        st["ring_files"] = n_files
+        st["ring_bytes"] = n_bytes
+        if newest:
+            st["last_rotation"] = newest
+
 
 def _terminate_proc(proc):
     if proc.poll() is None:
@@ -635,12 +747,27 @@ def _terminate_proc(proc):
             proc.kill()
             proc.wait()
 
-def _run_capture_window(cmd, timeout_s, cwd=None, stop_event=None):
+
+def _run_capture_window(cmd, timeout_s=None, cwd=None, stop_event=None):
     proc = subprocess.Popen(
         cmd, cwd=QCS if cwd is None else cwd,
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
+    _set_active_capture_pid(proc.pid)
     try:
+        if timeout_s is None:
+            if stop_event is None:
+                proc.wait()
+                return False
+            while True:
+                if stop_event.is_set():
+                    _terminate_proc(proc)
+                    return False
+                try:
+                    proc.wait(timeout=0.2)
+                    return False
+                except subprocess.TimeoutExpired:
+                    continue
         if stop_event is None:
             proc.wait(timeout=timeout_s)
             return False
@@ -664,45 +791,66 @@ def _run_capture_window(cmd, timeout_s, cwd=None, stop_event=None):
     except Exception:
         _terminate_proc(proc)
         raise
+    finally:
+        _clear_active_capture_pid(proc.pid)
+
 
 def capture_loop(fd, st, stop_event=None, state_lock=None):
     os.makedirs(RING, exist_ok=True)
-    seq = 0
-    while stop_event is None or not stop_event.is_set():
-        seq += 1
-        ts = time.strftime("%Y%m%d_%H%M%S")
-        pcap = os.path.join(RING, "cap_%s.pcap" % ts)
-        cmd = [sys.executable, "qcsuper.py", "--tcp", "unix:" + SOCK_PATH,
-               "--pcap-dump", pcap, "--dlf-dump", pcap + ".dlf"]
-        with _lock_ctx(state_lock):
-            st["capture_cmd"] = " ".join(cmd)
-        t0 = time.time()
-        try:
-            rotated = _run_capture_window(cmd, ROTATE_S, stop_event=stop_event)
+    trim_stop = threading.Event()
+
+    def _periodic_trim_loop():
+        while not trim_stop.is_set() and (stop_event is None or not stop_event.is_set()):
+            if trim_stop.wait(timeout=TRIM_INTERVAL_S):
+                break
+            if stop_event is not None and stop_event.is_set():
+                break
+            try:
+                _refresh_ring_state(
+                    st, state_lock=state_lock, proc_pid=_get_active_capture_pid()
+                )
+            except Exception as e:
+                log("periodic trim_ring error:", e)
+
+    trim_thread = threading.Thread(target=_periodic_trim_loop, daemon=True)
+    trim_thread.start()
+
+    try:
+        while stop_event is None or not stop_event.is_set():
+            pcap_tpl = os.path.join(RING, "cap_%Y%m%d_%H%M%S.pcap")
+            cmd = [
+                sys.executable, "qcsuper.py",
+                "--tcp", "unix:" + SOCK_PATH,
+                "--pcap-dump", pcap_tpl,
+                "--dlf-dump", pcap_tpl + ".dlf",
+                "--rotate-interval", str(ROTATE_S),
+            ]
             with _lock_ctx(state_lock):
-                st["last_rotation"] = ts + " (rotated)" if rotated else ts
-        except Exception as e:
-            with _lock_ctx(state_lock):
-                st["capture_error"] = str(e)
-            if stop_event is not None:
-                if stop_event.wait(timeout=10):
-                    break
-            else:
-                time.sleep(10)
-        if stop_event is not None and stop_event.is_set():
-            break
-        if time.time() - t0 < 30:   # bridge dead or diag starved: back off, don't spin
-            if stop_event is not None:
-                if stop_event.wait(timeout=20):
-                    break
-            else:
-                time.sleep(20)
-        n_files = len(os.listdir(RING))
-        n_bytes = ring_bytes()
-        with _lock_ctx(state_lock):
-            st["ring_files"] = n_files
-            st["ring_bytes"] = n_bytes
-        trim_ring(st, state_lock=state_lock)
+                st["capture_cmd"] = " ".join(cmd)
+            t0 = time.monotonic()
+            try:
+                _run_capture_window(cmd, None, stop_event=stop_event)
+            except Exception as e:
+                with _lock_ctx(state_lock):
+                    st["capture_error"] = str(e)
+                if stop_event is not None:
+                    if stop_event.wait(timeout=10):
+                        break
+                else:
+                    time.sleep(10)
+            _refresh_ring_state(st, state_lock=state_lock, proc_pid=None)
+            if stop_event is not None and stop_event.is_set():
+                break
+            if time.monotonic() - t0 < 30:   # bridge dead or diag starved: back off, don't spin
+                if stop_event is not None:
+                    if stop_event.wait(timeout=20):
+                        break
+                else:
+                    time.sleep(20)
+    finally:
+        trim_stop.set()
+        trim_thread.join(timeout=2.0)
+
 
 def main():
     os.makedirs(RING, exist_ok=True)
@@ -724,9 +872,30 @@ def main():
         st["note"] = "modem up, no SIM => no serving cell; DIAG logging active, ring recording; re-arm on sidecar sim=READY"
 
     bridge_exit = threading.Event()
+    bridge_stop = threading.Event()
+    capture_stop = threading.Event()
+    shutdown_requested = threading.Event()
+
+    prev_sigterm = None
+    prev_sigint = None
+    installed_signals = False
+    if threading.current_thread() is threading.main_thread():
+        def _handle_shutdown(signum, frame):
+            shutdown_requested.set()
+            capture_stop.set()
+
+        prev_sigterm = signal.signal(signal.SIGTERM, _handle_shutdown)
+        prev_sigint = signal.signal(signal.SIGINT, _handle_shutdown)
+        installed_signals = True
+
     def _run_bridge():
         try:
-            serve_diag(fd, st, exit_event=bridge_exit, state_lock=state_lock)
+            serve_diag(
+                fd, st,
+                stop_event=bridge_stop,
+                exit_event=bridge_exit,
+                state_lock=state_lock,
+            )
         except Exception as e:
             with state_lock:
                 st["diag_open"] = False
@@ -734,26 +903,34 @@ def main():
             log("serve_diag terminated with error:", e)
         finally:
             bridge_exit.set()
+            capture_stop.set()
 
-    state_thread = threading.Thread(
-        target=write_state_loop, args=(st, bridge_exit), kwargs={"state_lock": state_lock}, daemon=True
-    )
-    state_thread.start()
-    bridge_thread = threading.Thread(target=_run_bridge, daemon=True)
-    bridge_thread.start()
-    capture_loop(fd, st, stop_event=bridge_exit, state_lock=state_lock)
-    bridge_thread.join(timeout=2.0)
-    state_thread.join(timeout=1.0)
-    with state_lock:
-        st["diag_open"] = False
-        st["status"] = "DIAG_FAILED"
-        st["ts"] = time.strftime("%FT%T%z")
     try:
-        os.close(fd)
-    except OSError:
-        pass
-    write_state(st, state_lock=state_lock)
-    sys.exit(1)
+        state_thread = threading.Thread(
+            target=write_state_loop, args=(st, capture_stop), kwargs={"state_lock": state_lock}, daemon=True
+        )
+        state_thread.start()
+        bridge_thread = threading.Thread(target=_run_bridge, daemon=True)
+        bridge_thread.start()
+        capture_loop(fd, st, stop_event=capture_stop, state_lock=state_lock)
+        bridge_stop.set()
+        bridge_thread.join(timeout=2.0)
+        state_thread.join(timeout=1.0)
+        clean_shutdown = shutdown_requested.is_set() and not st.get("diag_error")
+        with state_lock:
+            st["diag_open"] = False
+            st["status"] = "STOPPED" if clean_shutdown else "DIAG_FAILED"
+            st["ts"] = time.strftime("%FT%T%z")
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        write_state(st, state_lock=state_lock)
+        sys.exit(0 if clean_shutdown else 1)
+    finally:
+        if installed_signals:
+            signal.signal(signal.SIGTERM, prev_sigterm)
+            signal.signal(signal.SIGINT, prev_sigint)
 
 def write_state_loop(st, stop_event=None, state_lock=None):
     while stop_event is None or not stop_event.is_set():

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- encoding: Utf-8 -*-
-from os.path import exists, getsize, isdir, expanduser
+from os.path import exists, getsize, isdir, expanduser, splitext
 from os import kill, getpid, dup, dup2, fdopen
 from sys import argv, stdin, stdout, stderr
 from traceback import print_exc
@@ -9,6 +9,7 @@ from shlex import split
 from io import BytesIO
 from glob import glob
 import gzip
+import time
 
 try:
     from signal import CTRL_C_EVENT as SIGINT
@@ -96,3 +97,41 @@ class FileOrHexStringType(FileType):
 
         else:
             return super().__call__(path)
+
+
+_ROTATE_COMPOUND_EXTS = (
+    '.pcap.dlf.gz',
+    '.pcap.dlf',
+    '.pcap.gz',
+    '.dlf.gz',
+    '.pcap',
+    '.dlf',
+    '.gz',
+)
+
+
+def is_rotatable_path(path):
+    return bool(path) and isinstance(path, str) and path not in ('-', '/dev/stdout')
+
+
+def _split_capture_ext(path):
+    lower = path.lower()
+    for ext in _ROTATE_COMPOUND_EXTS:
+        if lower.endswith(ext):
+            return path[: -len(ext)], path[-len(ext) :]
+    return splitext(path)
+
+
+def format_rotated_path(path_template, tm=None, suffix=0):
+    expanded = expanduser(path_template)
+    tm = time.localtime() if tm is None else tm
+    if '%' in expanded:
+        rendered = time.strftime(expanded, tm)
+    else:
+        stem, ext = _split_capture_ext(expanded)
+        rendered = '%s_%s%s' % (stem, time.strftime('%Y%m%d_%H%M%S', tm), ext)
+    if suffix and suffix > 0:
+        stem, ext = _split_capture_ext(rendered)
+        rendered = '%s_%d%s' % (stem, suffix, ext)
+    return rendered
+
