@@ -78,6 +78,7 @@ TABLE_RETENTION_S = {
 TABLE_TS_COL = {
     "wifi": "last",
 }
+SIZE_CAP_EXCLUDE_TABLES = frozenset({"wifi", "ring_manifest"})
 WIFI_MIN_RECENCY_S = 24 * 3600
 TABLE_SIZE_CAP_TIER = {
     "rssi_hist": 0,
@@ -788,6 +789,7 @@ def prune_db(
             min_valid_epoch=MIN_SYNCED_EPOCH_S,
             skip_missing_tables=True,
             always_checkpoint=True,
+            size_cap_exclude_tables=SIZE_CAP_EXCLUDE_TABLES,
             table_tiers=table_tiers,
             table_min_recency_s=TABLE_MIN_RECENCY_S,
         )

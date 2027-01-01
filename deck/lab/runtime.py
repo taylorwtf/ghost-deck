@@ -38,6 +38,7 @@ from typing import (
     Any,
     BinaryIO,
     Dict,
+    Iterable,
     Iterator,
     List,
     Mapping,
@@ -1641,6 +1642,51 @@ def _try_incremental_vacuum(conn: sqlite3.Connection) -> bool:
         return False
 
 
+def _allocate_proportional_batches(
+    table_counts: Sequence[Tuple[str, str, int]],
+    budget: int,
+) -> List[Tuple[str, str, int]]:
+    """Allocate up to ``budget`` deletions proportionally by table row count.
+
+    Uses largest-remainder rounding so the sum of allocations equals
+    ``min(budget, total_rows)`` and no table is allocated more rows than it
+    currently has. Returned entries are ordered by descending allocation (then
+    descending row count) with zero-allocation tables omitted so the largest
+    contributors absorb deletions first.
+    """
+    non_empty = [(tbl, col, cnt) for tbl, col, cnt in table_counts if cnt > 0]
+    if not non_empty or budget <= 0:
+        return []
+    total_rows = sum(cnt for _, _, cnt in non_empty)
+    round_budget = min(budget, total_rows)
+    if len(non_empty) == 1:
+        tbl, col, _ = non_empty[0]
+        return [(tbl, col, round_budget)]
+
+    allocs: List[int] = []
+    remainders: List[Tuple[int, int, int]] = []  # (-rem, -cnt, idx)
+    for idx, (_tbl, _col, cnt) in enumerate(non_empty):
+        num = round_budget * cnt
+        alloc = num // total_rows
+        rem = num % total_rows
+        allocs.append(alloc)
+        remainders.append((-rem, -cnt, idx))
+
+    leftover = round_budget - sum(allocs)
+    if leftover > 0:
+        remainders.sort()
+        for _, _, idx in remainders[:leftover]:
+            allocs[idx] += 1
+
+    plan = [
+        (non_empty[idx][0], non_empty[idx][1], allocs[idx], non_empty[idx][2])
+        for idx in range(len(non_empty))
+        if allocs[idx] > 0
+    ]
+    plan.sort(key=lambda item: (-item[2], -item[3]))
+    return [(tbl, col, alloc) for tbl, col, alloc, _ in plan]
+
+
 def prune_sqlite_tables(
     conn: sqlite3.Connection,
     tables: Sequence[Union[str, Tuple[str, str], Tuple[str, str, float]]],
@@ -1655,6 +1701,7 @@ def prune_sqlite_tables(
     min_valid_epoch: float = MIN_SYNCED_EPOCH_S,
     skip_missing_tables: bool = False,
     always_checkpoint: bool = False,
+    size_cap_exclude_tables: Optional[Iterable[str]] = None,
     table_tiers: Optional[Mapping[str, int]] = None,
     table_min_recency_s: Optional[Mapping[str, float]] = None,
 ) -> Dict[str, Any]:
@@ -1664,6 +1711,9 @@ def prune_sqlite_tables(
     ``(table_name, ts_col)``, or ``(table_name, ts_col, per_table_retention_s)``.
     Optional ``table_retention_s`` also maps table names to per-table retention
     windows when not specified inline in a 3-tuple.
+    Optional ``size_cap_exclude_tables`` specifies table names that participate
+    in time-based retention (Step 2) but are excluded from size-cap eviction
+    (Step 4).
     Optional ``table_tiers`` maps table names to integer size-cap eviction tiers
     (lower tier pruned first; defaults to ``0``).
     Optional ``table_min_recency_s`` maps table names to a minimum recency floor
@@ -1674,9 +1724,10 @@ def prune_sqlite_tables(
     1. Skip pruning if ``now`` is before clock sync (``now < max(max_retention_s, min_valid_epoch)``).
     2. Delete expired rows (``<ts_col> < now - table_retention``) in bounded batches per table.
     3. Run ``PRAGMA wal_checkpoint(TRUNCATE)`` when rows were deleted (or ``always_checkpoint``).
-    4. If ``max_db_bytes`` is set and total DB bytes exceed the ceiling, delete
-       oldest eligible rows in bounded batches by ascending eviction tier (stopping
-       as soon as estimated live bytes fall at or below the ceiling), checkpoint WAL,
+    4. If ``max_db_bytes`` is set and total DB bytes exceed the ceiling, allocate
+       each size-cap round proportionally by current eligible row count across
+       non-excluded tables per ascending eviction tier (stopping as soon as
+       estimated live bytes fall at or below the ceiling), checkpoint WAL,
        prefer ``PRAGMA incremental_vacuum``, and fall back to ``VACUUM`` only if
        disk usage still exceeds the ceiling.
     """
@@ -1699,6 +1750,25 @@ def prune_sqlite_tables(
             validated_table_retention[tbl_key] = require_non_negative_float(
                 win_val, f"table_retention_s[{tbl_key!r}]"
             )
+
+    validated_size_cap_exclude: set[str] = set()
+    if size_cap_exclude_tables is not None:
+        if isinstance(size_cap_exclude_tables, (str, bytes)):
+            raise ValueError(
+                "size_cap_exclude_tables must be a collection of table names, not str/bytes"
+            )
+        try:
+            exclude_iter = iter(size_cap_exclude_tables)
+        except TypeError as exc:
+            raise ValueError(
+                f"size_cap_exclude_tables must be an iterable of table names, got {size_cap_exclude_tables!r}"
+            ) from exc
+        for tbl_key in exclude_iter:
+            if not isinstance(tbl_key, str):
+                raise ValueError(
+                    f"size_cap_exclude_tables entries must be str, got {tbl_key!r}"
+                )
+            validated_size_cap_exclude.add(_validate_identifier(tbl_key, "table"))
 
     validated_table_tiers: Dict[str, int] = {}
     if table_tiers is not None:
@@ -1798,8 +1868,11 @@ def prune_sqlite_tables(
             except sqlite3.OperationalError:
                 pass
         if sqlite_db_bytes(resolved_path) > ceiling:
+            size_cap_active = [
+                item for item in active if item[0] not in validated_size_cap_exclude
+            ]
             tier_groups: Dict[int, List[Tuple[str, str, float]]] = {}
-            for item in active:
+            for item in size_cap_active:
                 tbl = item[0]
                 tier = validated_table_tiers.get(tbl, 0)
                 tier_groups.setdefault(tier, []).append(item)
@@ -1811,8 +1884,28 @@ def prune_sqlite_tables(
                     break
                 tier_tables = tier_groups[tier]
                 while rounds_used < rounds_lim and not ceiling_reached:
-                    round_deleted = 0
+                    if _sqlite_live_bytes(conn, resolved_path) <= ceiling:
+                        ceiling_reached = True
+                        break
+                    table_counts: List[Tuple[str, str, int]] = []
                     for tbl, col, _ in tier_tables:
+                        min_rec = validated_table_min_recency.get(tbl, 0.0)
+                        if min_rec > 0.0:
+                            cnt_row = conn.execute(
+                                f"SELECT COUNT(*) FROM {tbl} WHERE {col} < ?",
+                                (ts_now - min_rec,),
+                            ).fetchone()
+                        else:
+                            cnt_row = conn.execute(
+                                f"SELECT COUNT(*) FROM {tbl}"
+                            ).fetchone()
+                        cnt = int(cnt_row[0]) if cnt_row and cnt_row[0] else 0
+                        table_counts.append((tbl, col, cnt))
+                    round_plan = _allocate_proportional_batches(table_counts, batch_lim)
+                    if not round_plan:
+                        break
+                    round_deleted = 0
+                    for tbl, col, tbl_limit in round_plan:
                         if _sqlite_live_bytes(conn, resolved_path) <= ceiling:
                             ceiling_reached = True
                             break
@@ -1823,14 +1916,14 @@ def prune_sqlite_tables(
                                 f"SELECT rowid FROM {tbl} WHERE {col} < ? "
                                 f"ORDER BY {col} ASC, rowid ASC LIMIT ?"
                                 f")",
-                                (ts_now - min_rec, batch_lim),
+                                (ts_now - min_rec, tbl_limit),
                             )
                         else:
                             cur = conn.execute(
                                 f"DELETE FROM {tbl} WHERE rowid IN ("
                                 f"SELECT rowid FROM {tbl} ORDER BY {col} ASC, rowid ASC LIMIT ?"
                                 f")",
-                                (batch_lim,),
+                                (tbl_limit,),
                             )
                         deleted = cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
                         conn.commit()
