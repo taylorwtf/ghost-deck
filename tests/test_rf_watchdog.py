@@ -1436,6 +1436,197 @@ class TestRfWatchdog(unittest.TestCase):
         self.assertAlmostEqual(base["watch_state"]["L:101:1950"]["last"], t0 - 10, places=3)
         self.assertAlmostEqual(base["watch_state"]["c:202"]["last"], t0 - 12, places=3)
 
+    def test_ledger_lock_contention_retries_next_cycle_without_duplicate_ha_push(self):
+        import fcntl
+        import io
+
+        alerts_path = os.path.join(self.tmpdir, "alerts.jsonl")
+        lock_path = alerts_path + ".lock"
+        now_ts = time.time()
+        self._insert_wifi([
+            ("aa:bb:cc:dd:ee:11", "ContendedNet", 1, 2412, -50, "WPA2", "Vendor", now_ts, now_ts),
+        ])
+
+        pushed = []
+        rf_watchdog.ha_push = lambda entity, state, attrs: pushed.append((entity, state, attrs))
+        stderr_buf = io.StringIO()
+
+        # Cycle 1: hold alerts.jsonl.lock so ledger write times out without crashing run_cycle.
+        with open(lock_path, "a+", encoding="utf-8") as lk:
+            fcntl.flock(lk.fileno(), fcntl.LOCK_EX)
+            try:
+                with mock.patch.object(rf_watchdog, "ALERTS_JSONL", alerts_path), \
+                     mock.patch.object(rf_watchdog, "ALERTS_LOCK_TIMEOUT", 0.02), \
+                     mock.patch("sys.stderr", stderr_buf):
+                    base, alerts, wrote = rf_watchdog.run_cycle({"bssids": {}, "ssid_bss": {}}, [], dirty=False)
+            finally:
+                fcntl.flock(lk.fileno(), fcntl.LOCK_UN)
+
+        self.assertTrue(wrote)
+        self.assertTrue(os.path.exists(self.base_path))
+        self.assertTrue(os.path.exists(self.out_path))
+        self.assertIn("alerts ledger write failed", stderr_buf.getvalue())
+        self.assertEqual(len(alerts), 1)
+        self.assertIn("_pushed", alerts[0])
+        self.assertFalse(alerts[0].get("_ledger_written"))
+        self.assertEqual([p[1] for p in pushed if p[0] == "sensor.rfdeck_alert"], ["NEW_BSSID"])
+
+        # watchdog_state.json must persist _ledger_written=False
+        with open(self.out_path, "r", encoding="utf-8") as f:
+            persisted = json.load(f)
+        self.assertEqual(len(persisted["alerts"]), 1)
+        self.assertIs(persisted["alerts"][0]["_ledger_written"], False)
+
+        # alerts.jsonl should have no records written yet
+        if os.path.exists(alerts_path):
+            with open(alerts_path, "r", encoding="utf-8") as f:
+                self.assertEqual([ln for ln in f if ln.strip()], [])
+
+        # Cycle 2: lock released -> ledger retries and succeeds with zero duplicate HA pushes
+        pushed.clear()
+        with mock.patch.object(rf_watchdog, "ALERTS_JSONL", alerts_path), \
+             mock.patch.object(rf_watchdog, "ALERTS_LOCK_TIMEOUT", 0.5):
+            base, alerts, wrote = rf_watchdog.run_cycle(base, alerts, dirty=False)
+
+        self.assertFalse(wrote)
+        self.assertIs(alerts[0].get("_ledger_written"), True)
+        self.assertEqual([p for p in pushed if p[0] == "sensor.rfdeck_alert"], [])
+        with open(alerts_path, "r", encoding="utf-8") as f:
+            records = [json.loads(line) for line in f if line.strip()]
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]["rule"], "NEW_BSSID")
+        self.assertIn("ContendedNet", records[0]["text"])
+
+        with open(self.out_path, "r", encoding="utf-8") as f:
+            persisted = json.load(f)
+        self.assertIs(persisted["alerts"][0]["_ledger_written"], True)
+
+        # Cycle 3: already written -> no duplicate ledger write or HA push
+        with mock.patch.object(rf_watchdog, "ALERTS_JSONL", alerts_path):
+            base, alerts, _ = rf_watchdog.run_cycle(base, alerts, dirty=False)
+        with open(alerts_path, "r", encoding="utf-8") as f:
+            self.assertEqual(len([line for line in f if line.strip()]), 1)
+
+    def test_ledger_unwritten_alerts_preserved_across_restart_and_legacy_defaults_true(self):
+        import fcntl
+        import io
+
+        # Verify load_alerts preserves explicit _ledger_written=False and defaults missing to True
+        with open(self.out_path, "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "ts": "2026-01-01T00:00:00+0000",
+                    "alerts": [
+                        {"ts": "t1", "sev": "INFO", "rule": "NEW_BSSID", "data": "legacy", "_pushed": 10.0},
+                        {"ts": "t2", "sev": "HIGH", "rule": "EVIL_TWIN", "data": "unwritten", "_pushed": 20.0, "_ledger_written": False},
+                        {"ts": "t3", "sev": "INFO", "rule": "NEW_BSSID", "data": "written", "_pushed": 30.0, "_ledger_written": True},
+                    ],
+                },
+                f,
+            )
+        hydrated = rf_watchdog.load_alerts(self.out_path)
+        self.assertEqual(len(hydrated), 3)
+        self.assertIs(hydrated[0]["_ledger_written"], True)
+        self.assertIs(hydrated[1]["_ledger_written"], False)
+        self.assertIs(hydrated[2]["_ledger_written"], True)
+
+        # End-to-end restart flow after lock contention
+        alerts_path = os.path.join(self.tmpdir, "alerts.jsonl")
+        lock_path = alerts_path + ".lock"
+        now_ts = time.time()
+        self._insert_wifi([
+            ("aa:bb:cc:dd:ee:22", "RestartNet", 6, 2437, -52, "WPA2", "Vendor", now_ts, now_ts),
+        ])
+
+        pushed = []
+        rf_watchdog.ha_push = lambda entity, state, attrs: pushed.append((entity, state, attrs))
+
+        with open(lock_path, "a+", encoding="utf-8") as lk:
+            fcntl.flock(lk.fileno(), fcntl.LOCK_EX)
+            try:
+                with mock.patch.object(rf_watchdog, "ALERTS_JSONL", alerts_path), \
+                     mock.patch.object(rf_watchdog, "ALERTS_LOCK_TIMEOUT", 0.02), \
+                     mock.patch("sys.stderr", io.StringIO()):
+                    rf_watchdog.run_cycle({"bssids": {}, "ssid_bss": {}}, [], dirty=False)
+            finally:
+                fcntl.flock(lk.fileno(), fcntl.LOCK_UN)
+
+        self.assertEqual([p[1] for p in pushed if p[0] == "sensor.rfdeck_alert"], ["NEW_BSSID"])
+
+        # Simulate daemon restart
+        pushed.clear()
+        rf_watchdog.ALERT_T.clear()
+        rf_watchdog._hb = 0
+        restarted_base, restarted_dirty = rf_watchdog.load_base(self.base_path)
+        restarted_alerts = rf_watchdog.load_alerts(self.out_path)
+        self.assertEqual(len(restarted_alerts), 1)
+        self.assertIs(restarted_alerts[0]["_ledger_written"], False)
+
+        # First cycle after restart writes pending alert with zero duplicate HA pushes
+        with mock.patch.object(rf_watchdog, "ALERTS_JSONL", alerts_path), \
+             mock.patch.object(rf_watchdog, "ALERTS_LOCK_TIMEOUT", 0.5):
+            restarted_base, restarted_alerts, _ = rf_watchdog.run_cycle(
+                restarted_base, restarted_alerts, dirty=restarted_dirty
+            )
+
+        self.assertIs(restarted_alerts[0]["_ledger_written"], True)
+        self.assertEqual([p for p in pushed if p[0] == "sensor.rfdeck_alert"], [])
+        with open(alerts_path, "r", encoding="utf-8") as f:
+            records = [json.loads(line) for line in f if line.strip()]
+        self.assertEqual(len(records), 1)
+        self.assertIn("RestartNet", records[0]["text"])
+
+    def test_append_alerts_jsonl_single_lock_batch_write_and_rotation(self):
+        import fcntl
+        from state_io import RotatingJsonlWriter
+
+        alerts_path = os.path.join(self.tmpdir, "alerts.jsonl")
+        records = [
+            rf_watchdog.format_ledger_alert({"ts": f"t{i}", "sev": "INFO", "rule": "NEW_BSSID", "data": f"rec-{i}"})
+            for i in range(5)
+        ]
+
+        orig_flock = fcntl.flock
+        lock_ex_calls = []
+
+        def counting_flock(fd, op):
+            if op & fcntl.LOCK_EX:
+                lock_ex_calls.append(op)
+            return orig_flock(fd, op)
+
+        with mock.patch("state_io.fcntl.flock", side_effect=counting_flock):
+            ok = rf_watchdog.append_alerts_jsonl(records, path=alerts_path, lock_timeout=1.0)
+
+        self.assertTrue(ok)
+        self.assertEqual(len(lock_ex_calls), 1, "Batch write must acquire file lock once")
+        with open(alerts_path, "r", encoding="utf-8") as f:
+            written = [json.loads(line) for line in f if line.strip()]
+        self.assertEqual(len(written), 5)
+        self.assertEqual([r["data"] for r in written], [f"rec-{i}" for i in range(5)])
+
+        # Verify write_records handles rotation, max_total_bytes cap, keep_open=True/False, and empty input
+        for keep_open in (False, True):
+            rot_path = os.path.join(self.tmpdir, f"rot_{keep_open}.jsonl")
+            writer = RotatingJsonlWriter(
+                rot_path,
+                max_file_bytes=200,
+                max_total_bytes=450,
+                backup_count=3,
+                keep_open=keep_open,
+                file_lock=True,
+                lock_timeout=1.0,
+            )
+            try:
+                self.assertEqual(writer.write_records([]), 0)
+                batch = [{"idx": i, "payload": "x" * 70} for i in range(10)]
+                count = writer.write_records(batch)
+                self.assertEqual(count, 10)
+                self.assertLessEqual(writer.total_bytes(), 450)
+                self.assertTrue(os.path.isfile(rot_path))
+                self.assertTrue(os.path.isfile(rot_path + ".1"))
+            finally:
+                writer.close()
+
 
 class TestRfWatchdogHaPush(unittest.TestCase):
     def setUp(self):

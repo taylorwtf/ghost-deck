@@ -189,9 +189,8 @@ def append_alerts_jsonl(records, path=None, max_bytes=None, backup_count=None, l
             file_lock=True,
             lock_timeout=timeout,
         )
-        for rec in items:
-            writer.write_record(rec)
-        return True
+        written = writer.write_records(items)
+        return written == len(items)
     except OSError as exc:
         try:
             sys.stderr.write(f"rf_watchdog: alerts ledger write failed ({target}): {exc}\n")
@@ -406,6 +405,10 @@ def load_alerts(path=None):
         entry = dict(item)
         if "_pushed" not in entry:
             entry["_pushed"] = pushed_ts
+        if "_ledger_written" not in entry:
+            entry["_ledger_written"] = True
+        else:
+            entry["_ledger_written"] = bool(entry["_ledger_written"])
         hydrated.append(entry)
     return hydrated[-200:]
 
@@ -675,19 +678,25 @@ def run_cycle(base, alerts, dirty=False):
         db.commit()
     finally:
         db.close()
-    # collect unpushed alerts and heartbeat, persist OUT and BASE first, then append ledger & dispatch HA pushes
+    # collect unpushed alerts, unwritten ledger alerts, and heartbeat;
+    # append ledger before persisting OUT/BASE, then dispatch HA pushes
     pending_pushes = []
-    new_ledger_alerts = []
+    pending_ledger = []
     for a in next_alerts:
         if "_pushed" not in a:
             a["_pushed"] = ts
-            new_ledger_alerts.append(format_ledger_alert(a))
             pending_pushes.append((
                 "sensor.rfdeck_alert",
                 a.get("rule"),
                 {"sev": a.get("sev"), "data": a.get("data"),
                  "key": a.get("key", ""), "ts": a.get("ts")},
             ))
+        if not a.get("_ledger_written"):
+            pending_ledger.append(a)
+    if pending_ledger:
+        ledger_ok = append_alerts_jsonl([format_ledger_alert(a) for a in pending_ledger])
+        for a in pending_ledger:
+            a["_ledger_written"] = bool(ledger_ok)
     global _hb
     next_hb = _hb + 1
     if next_hb % 6 == 1:
@@ -715,8 +724,6 @@ def run_cycle(base, alerts, dirty=False):
     ALERT_T.clear()
     ALERT_T.update(next_alert_t)
     _hb = next_hb
-    if new_ledger_alerts:
-        append_alerts_jsonl(new_ledger_alerts)
     for entity, state, attrs in pending_pushes:
         ha_push(entity, state, attrs)
     return next_base, next_alerts, next_dirty
