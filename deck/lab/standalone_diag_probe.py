@@ -475,6 +475,26 @@ def verify_adb_bridge_freshness(
             f"Rebuild with: {ADB_BRIDGE_NDK_REBUILD_CMD}"
         )
 
+    helper_sources = manifest.get("helper_sources")
+    if isinstance(helper_sources, dict):
+        source_dir = os.path.dirname(os.path.abspath(source_file))
+        for rel_name, expected_helper_sha in sorted(helper_sources.items()):
+            if not isinstance(expected_helper_sha, str) or not _SHA256_HEX_RE.match(expected_helper_sha):
+                raise BridgeFreshnessError(
+                    f"adb_bridge manifest has invalid digest for helper {rel_name} ({manifest_file}). "
+                    f"Rebuild with: {ADB_BRIDGE_NDK_REBUILD_CMD}"
+                )
+            helper_path = os.path.join(source_dir, rel_name)
+            if os.path.isfile(helper_path):
+                actual_helper_sha = _sha256_file(helper_path)
+                if actual_helper_sha != expected_helper_sha:
+                    raise BridgeFreshnessError(
+                        f"adb_bridge binary is stale: {helper_path} digest "
+                        f"(actual={actual_helper_sha}) does not match manifest "
+                        f"(expected={expected_helper_sha}). "
+                        f"Rebuild with: {ADB_BRIDGE_NDK_REBUILD_CMD}"
+                    )
+
     return {
         "verified": True,
         "source_sha256": actual_source_sha,
