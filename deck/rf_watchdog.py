@@ -20,6 +20,8 @@ except ImportError:  # pragma: no cover - package import path
 DB = "/root/deck/rf.db"
 STATE = "/data/adb/edge-core/deck_state.json"
 BASE = "/root/deck/watchdog.json"
+OUTBOX = None
+OUTBOX_MAX = 1000
 OUT = "/data/adb/edge-core/watchdog_state.json"
 ALERTS_JSONL = "/data/local/alerts.jsonl"
 ALERTS_LOG_MAX_BYTES = int(os.environ.get("ALERTS_LOG_MAX_BYTES", str(5 * 1024 * 1024)))
@@ -421,6 +423,88 @@ def _open_db(path=None):
     return conn
 
 
+def _outbox_path(path=None):
+    if path is not None:
+        return path
+    if OUTBOX is not None:
+        return OUTBOX
+    base_dir = os.path.dirname(BASE) or "."
+    return os.path.join(base_dir, "watchdog_outbox.json")
+
+
+def _bound_outbox(events):
+    try:
+        cap = max(0, int(OUTBOX_MAX))
+    except (TypeError, ValueError):
+        cap = 1000
+    if cap == 0:
+        return [], len(events)
+    if len(events) > cap:
+        dropped = len(events) - cap
+        return events[-cap:], dropped
+    return list(events), 0
+
+
+def load_outbox(path=None):
+    """Load and validate queued SQLite event tuples from the durable outbox file."""
+    target = _outbox_path(path)
+    try:
+        with open(target, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+    except Exception:
+        return []
+    if not isinstance(raw, list):
+        return []
+    valid = []
+    for item in raw:
+        if not isinstance(item, (list, tuple)) or len(item) != 4:
+            continue
+        ev_ts, src, kind, data = item
+        ts_num = _finite_num(ev_ts)
+        if ts_num is None or not isinstance(src, str) or not isinstance(kind, str):
+            continue
+        valid.append((ts_num, src, kind, "" if data is None else str(data)))
+    bounded, _ = _bound_outbox(valid)
+    return bounded
+
+
+def _save_outbox(events, path=None):
+    """Atomically persist the bounded event outbox to disk via os.replace."""
+    target = _outbox_path(path)
+    bounded, _ = _bound_outbox(events)
+    tmp = target + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump([[ev_ts, src, kind, data] for ev_ts, src, kind, data in bounded], f)
+    os.replace(tmp, target)
+    return bounded
+
+
+def _flush_outbox(db, events, has_node_id=None):
+    """Flush queued events into rf.db in a single transaction (executemany + commit).
+
+    Delivery semantics: at-least-once. The outbox is durably persisted before
+    db.commit() and truncated atomically only after db.commit() succeeds. A
+    crash between db.commit() and outbox truncation will replay those events on
+    restart rather than drop them, without altering the events table schema.
+    """
+    if not events:
+        return
+    if has_node_id is None:
+        has_node_id = table_has_column(db, "events", "node_id")
+    if has_node_id:
+        node_id = get_local_node_id()
+        db.executemany(
+            "INSERT INTO events(ts,src,kind,data,node_id) VALUES(?,?,?,?,?)",
+            [(ev_ts, src, kind, data, node_id) for ev_ts, src, kind, data in events],
+        )
+    else:
+        db.executemany(
+            "INSERT INTO events(ts,src,kind,data) VALUES(?,?,?,?)",
+            events,
+        )
+    db.commit()
+
+
 def _insert_event(db, ts, src, kind, data, has_node_id=None):
     if has_node_id is None:
         has_node_id = table_has_column(db, "events", "node_id")
@@ -464,11 +548,25 @@ def run_cycle(base, alerts, dirty=False):
         st["cells"] = []
     db = _open_db()
     try:
+        # Phase 1: read-only SQLite queries (WAL-compatible; never mutates caller inputs on failure)
         events_has_node_id = table_has_column(db, "events", "node_id")
         rows = _dedupe_wifi_rows(
             db.execute("select bssid,ssid,mhz,rssi,cipher,last from wifi").fetchall()
         )
+        watch_keys = None
+        try:
+            watch_keys = set(
+                r[0] for r in db.execute("SELECT key FROM watch")
+                if isinstance(r[0], str) and r[0].startswith(("w:", "L:", "c:"))
+            )
+        except sqlite3.OperationalError:
+            raise
+        except Exception:
+            watch_keys = None
+
+        # Phase 2: pure in-memory rule evaluation on staged copies; collect emitted SQLite events
         ts = time.time()
+        pending_events = []
         wifi_last = {bssid: last for bssid, _, _, _, _, last in rows}
         cells = st.get("cells") or []
         lte_exact_last = {}
@@ -497,48 +595,43 @@ def run_cycle(base, alerts, dirty=False):
                 if prev_ct is None or cell_t > prev_ct:
                     lte_pci_last[ck] = cell_t
         # watchlist rule: watched contact reappearing after >=30m gap -> HIGH
-        try:
-            wk = set(
-                r[0] for r in db.execute("SELECT key FROM watch")
-                if isinstance(r[0], str) and r[0].startswith(("w:", "L:", "c:"))
-            )
-            wl = next_base.get("watch_state")
-            if not isinstance(wl, dict):
-                wl = {}
-            for k in wk:
-                evt_data = k
-                if k.startswith("w:"):
-                    last_seen = wifi_last.get(k[2:])
-                elif k.startswith("L:"):
-                    last_seen = lte_exact_last.get(k)
-                else:
-                    last_seen = lte_pci_last.get(k)
-                    e_set = lte_pci_earfcns.get(k)
-                    if e_set and len(e_set) == 1:
-                        evt_data = "L:%s:%s" % (k[2:], next(iter(e_set)))
-                if last_seen is None:
-                    continue
-                prev = wl.get(k, {}).get("last", 0)
-                if prev and (last_seen - prev) > 1800 and (ts - last_seen) < 300:
-                    _d = {"ts": now(), "sev": "HIGH", "rule": "WATCHLIST_SEEN",
-                          "key": "WATCH:" + k,
-                          "data": k + " back after %dm offline" % int((last_seen - prev) / 60)}
-                    if fresh("WATCHLIST_SEEN", k, alert_t=next_alert_t):
-                        next_alerts.append(_d)
-                        _insert_event(db, ts, "watch", "WATCHLIST_SEEN", evt_data, has_node_id=events_has_node_id)
-                new_entry = {"last": last_seen}
-                if wl.get(k) != new_entry:
-                    wl[k] = new_entry
-                    next_base["watch_state"] = wl
-                    next_dirty = True
-            for k in list(wl):
-                if k not in wk:
-                    del wl[k]
-                    next_dirty = True
-        except sqlite3.OperationalError:
-            raise
-        except Exception:
-            pass
+        if watch_keys is not None:
+            try:
+                wl = next_base.get("watch_state")
+                if not isinstance(wl, dict):
+                    wl = {}
+                for k in watch_keys:
+                    evt_data = k
+                    if k.startswith("w:"):
+                        last_seen = wifi_last.get(k[2:])
+                    elif k.startswith("L:"):
+                        last_seen = lte_exact_last.get(k)
+                    else:
+                        last_seen = lte_pci_last.get(k)
+                        e_set = lte_pci_earfcns.get(k)
+                        if e_set and len(e_set) == 1:
+                            evt_data = "L:%s:%s" % (k[2:], next(iter(e_set)))
+                    if last_seen is None:
+                        continue
+                    prev = wl.get(k, {}).get("last", 0)
+                    if prev and (last_seen - prev) > 1800 and (ts - last_seen) < 300:
+                        _d = {"ts": now(), "sev": "HIGH", "rule": "WATCHLIST_SEEN",
+                              "key": "WATCH:" + k,
+                              "data": k + " back after %dm offline" % int((last_seen - prev) / 60)}
+                        if fresh("WATCHLIST_SEEN", k, alert_t=next_alert_t):
+                            next_alerts.append(_d)
+                            pending_events.append((ts, "watch", "WATCHLIST_SEEN", evt_data))
+                    new_entry = {"last": last_seen}
+                    if wl.get(k) != new_entry:
+                        wl[k] = new_entry
+                        next_base["watch_state"] = wl
+                        next_dirty = True
+                for k in list(wl):
+                    if k not in watch_keys:
+                        del wl[k]
+                        next_dirty = True
+            except Exception:
+                pass
 
         for bssid, ssid, mhz, rssi, cipher, last in rows:
             if bssid not in next_base["bssids"]:
@@ -549,7 +642,7 @@ def run_cycle(base, alerts, dirty=False):
                 if n_nb < 10:
                     next_alerts.append({"ts": now(), "sev": "INFO", "rule": "NEW_BSSID",
                                         "data": f"{ssid} {bssid} ch{mhz}"})
-                _insert_event(db, ts, "wifi", "NEW_BSSID", bssid, has_node_id=events_has_node_id)
+                pending_events.append((ts, "wifi", "NEW_BSSID", bssid))
             if _is_named_ssid(ssid):
                 ssid_map = next_base["ssid_bss"].get(ssid)
                 if not isinstance(ssid_map, dict):
@@ -570,7 +663,7 @@ def run_cycle(base, alerts, dirty=False):
                                   "key": key, "data": f"{ssid}: {bssid}@{mhz} vs {b2}@{m2}"}
                             if fresh("EVIL_TWIN", key, alert_t=next_alert_t):
                                 next_alerts.append(_d)
-                                _insert_event(db, ts, "watchdog", "EVIL_TWIN", _d["data"], has_node_id=events_has_node_id)
+                                pending_events.append((ts, "watchdog", "EVIL_TWIN", _d["data"]))
                 if ssid_map.get(bssid) != mhz:
                     ssid_map[bssid] = mhz
                     next_dirty = True
@@ -580,7 +673,7 @@ def run_cycle(base, alerts, dirty=False):
                 if not isinstance(_ce, dict) or _ce.get(bssid + "|" + cipher) != _day:
                     next_base.setdefault("cipher_evt", {})[bssid + "|" + cipher] = _day
                     next_dirty = True
-                    _insert_event(db, ts, "watchdog", "CIPHER_" + cipher, f"{ssid} {bssid}", has_node_id=events_has_node_id)
+                    pending_events.append((ts, "watchdog", "CIPHER_" + cipher, f"{ssid} {bssid}"))
         if cells:
             for c in cells:
                 pci = c.get("pci")
@@ -597,7 +690,7 @@ def run_cycle(base, alerts, dirty=False):
                                             pci, tac or "unknown", c.get("earfcn"))})
                     e_val = _valid_earfcn(c.get("earfcn"))
                     evt_cell = "L:%s:%s" % (pci, e_val) if e_val is not None else key_id
-                    _insert_event(db, ts, "watchdog", "NEW_CELL", evt_cell, has_node_id=events_has_node_id)
+                    pending_events.append((ts, "watchdog", "NEW_CELL", evt_cell))
         # --- MIB fingerprint: CELL_RECONFIG / FAKE_STATION (LTE identity layer)
         mob = None
         try:
@@ -653,7 +746,7 @@ def run_cycle(base, alerts, dirty=False):
                     reconfig_payload["pci"] = rc_pci
                 if rc_earfcn is not None and _valid_earfcn(reconfig_payload.get("earfcn")) is None:
                     reconfig_payload["earfcn"] = rc_earfcn
-                _insert_event(db, ts, "watchdog", "CELL_RECONFIG", json.dumps(reconfig_payload), has_node_id=events_has_node_id)
+                pending_events.append((ts, "watchdog", "CELL_RECONFIG", json.dumps(reconfig_payload)))
                 next_base["mib"] = fp
                 next_dirty = True
         # --- paging volume: attach/paging traffic evidence per window
@@ -672,53 +765,103 @@ def run_cycle(base, alerts, dirty=False):
                 next_dirty = True
         except Exception:
             pass
-        db.commit()
+
+        # Phase 3: merge durable outbox, enforce capacity, persist OUT/BASE/OUTBOX atomically
+        outbox_events = load_outbox()
+        outbox_dirty = False
+        if pending_events:
+            outbox_events.extend(pending_events)
+            outbox_dirty = True
+        outbox_events, dropped = _bound_outbox(outbox_events)
+        if dropped > 0:
+            outbox_dirty = True
+            try:
+                sys.stderr.write(
+                    f"{now()} rf_watchdog: outbox cap ({OUTBOX_MAX}) exceeded; "
+                    f"dropped {dropped} oldest queued event(s)\n"
+                )
+                sys.stderr.flush()
+            except Exception:
+                pass
+
+        pending_pushes = []
+        new_ledger_alerts = []
+        for a in next_alerts:
+            if "_pushed" not in a:
+                a["_pushed"] = ts
+                new_ledger_alerts.append(format_ledger_alert(a))
+                pending_pushes.append((
+                    "sensor.rfdeck_alert",
+                    a.get("rule"),
+                    {"sev": a.get("sev"), "data": a.get("data"),
+                     "key": a.get("key", ""), "ts": a.get("ts")},
+                ))
+        global _hb
+        next_hb = _hb + 1
+        if next_hb % 6 == 1:
+            pending_pushes.append(("sensor.rfdeck_link", "LIVE", {"deck": "tb-x704v", "cycle": ts}))
+        next_alerts = next_alerts[-200:]
+        tmp = OUT + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump({"ts": now(), "watch": "LIVE", "rules_active":
+                       ["NEW_BSSID", "EVIL_TWIN", "OPEN_CIPHER",
+                        "LTE:CELLWATCH_ACTIVE" if cells else "LTE:ARMED_NO_SIM"],
+                       "alerts": next_alerts[-50:], "baseline_bssids": len(next_base["bssids"])}, f)
+        os.replace(tmp, OUT)
+        if next_dirty:
+            tmp = BASE + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump(next_base, f)
+            os.replace(tmp, BASE)
+        if outbox_dirty:
+            _save_outbox(outbox_events)
+
+        # Phase 4: unlink WD_RESET, commit in-memory state, append ledger & dispatch HA pushes
+        if reset_stat is not None:
+            try:
+                cur_stat = os.stat(WD_RESET)
+                if _same_file_stat(reset_stat, cur_stat):
+                    os.unlink(WD_RESET)
+            except FileNotFoundError:
+                pass
+        ALERT_T.clear()
+        ALERT_T.update(next_alert_t)
+        _hb = next_hb
+        if new_ledger_alerts:
+            append_alerts_jsonl(new_ledger_alerts)
+        for entity, state, attrs in pending_pushes:
+            ha_push(entity, state, attrs)
+
+        # Phase 5: flush queued outbox events into rf.db in a single transaction
+        if outbox_events:
+            try:
+                _flush_outbox(db, outbox_events, has_node_id=events_has_node_id)
+            except sqlite3.OperationalError as exc:
+                try:
+                    db.rollback()
+                except Exception:
+                    pass
+                try:
+                    sys.stderr.write(
+                        f"{now()} rf_watchdog: sqlite event flush failed ({exc}); "
+                        f"retaining {len(outbox_events)} queued event(s) in outbox\n"
+                    )
+                    sys.stderr.flush()
+                except Exception:
+                    pass
+            else:
+                try:
+                    _save_outbox([])
+                except OSError as exc:
+                    try:
+                        sys.stderr.write(
+                            f"{now()} rf_watchdog: outbox clear failed after sqlite commit ({exc})\n"
+                        )
+                        sys.stderr.flush()
+                    except Exception:
+                        pass
     finally:
         db.close()
-    # collect unpushed alerts and heartbeat, persist OUT and BASE first, then append ledger & dispatch HA pushes
-    pending_pushes = []
-    new_ledger_alerts = []
-    for a in next_alerts:
-        if "_pushed" not in a:
-            a["_pushed"] = ts
-            new_ledger_alerts.append(format_ledger_alert(a))
-            pending_pushes.append((
-                "sensor.rfdeck_alert",
-                a.get("rule"),
-                {"sev": a.get("sev"), "data": a.get("data"),
-                 "key": a.get("key", ""), "ts": a.get("ts")},
-            ))
-    global _hb
-    next_hb = _hb + 1
-    if next_hb % 6 == 1:
-        pending_pushes.append(("sensor.rfdeck_link", "LIVE", {"deck": "tb-x704v", "cycle": ts}))
-    next_alerts = next_alerts[-200:]
-    tmp = OUT + ".tmp"
-    with open(tmp, "w") as f:
-        json.dump({"ts": now(), "watch": "LIVE", "rules_active":
-                   ["NEW_BSSID", "EVIL_TWIN", "OPEN_CIPHER",
-                    "LTE:CELLWATCH_ACTIVE" if cells else "LTE:ARMED_NO_SIM"],
-                   "alerts": next_alerts[-50:], "baseline_bssids": len(next_base["bssids"])}, f)
-    os.replace(tmp, OUT)
-    if next_dirty:
-        tmp = BASE + ".tmp"
-        with open(tmp, "w") as f:
-            json.dump(next_base, f)
-        os.replace(tmp, BASE)
-    if reset_stat is not None:
-        try:
-            cur_stat = os.stat(WD_RESET)
-            if _same_file_stat(reset_stat, cur_stat):
-                os.unlink(WD_RESET)
-        except FileNotFoundError:
-            pass
-    ALERT_T.clear()
-    ALERT_T.update(next_alert_t)
-    _hb = next_hb
-    if new_ledger_alerts:
-        append_alerts_jsonl(new_ledger_alerts)
-    for entity, state, attrs in pending_pushes:
-        ha_push(entity, state, attrs)
     return next_base, next_alerts, next_dirty
 
 
