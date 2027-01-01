@@ -65,6 +65,10 @@ try:
     from rf_collector import freq_to_chan, is_valid_wifi_row
 except ImportError:  # pragma: no cover - package import path
     from deck.rf_collector import freq_to_chan, is_valid_wifi_row
+try:
+    from watch_keys import parse_watch_key, validate_watch_key
+except ImportError:  # pragma: no cover - package import path
+    from deck.watch_keys import parse_watch_key, validate_watch_key
 GUARD_SCRIPT = os.path.join(DECK_DIR, "lab", "power_profile", "battery_guard.py")
 GUARD_EXTRA_ARGS = ()
 GUARD_READY_TIMEOUT = 1.5
@@ -3060,9 +3064,15 @@ def _parse_lte_contact_key(key):
             if pci is not None:
                 return (pci, _parse_lte_earfcn(parts[2].strip()))
     elif k.startswith("c:"):
-        pci = _parse_lte_pci(k[2:].strip())
-        if pci is not None:
-            return (pci, None)
+        parts = k.split(":")
+        if len(parts) == 2:
+            pci = _parse_lte_pci(parts[1].strip())
+            if pci is not None:
+                return (pci, None)
+        elif len(parts) == 3 and parts[2].strip():
+            pci = _parse_lte_pci(parts[1].strip())
+            if pci is not None:
+                return (pci, _parse_lte_earfcn(parts[2].strip()))
     return (None, None)
 
 
@@ -3079,13 +3089,24 @@ def _norm_contact_key(key):
             if pci is not None:
                 return f"c:{pci}"
     elif k.startswith("c:"):
-        pci = _parse_lte_pci(k[2:].strip())
-        if pci is not None:
-            return f"c:{pci}"
+        parts = k.split(":")
+        if len(parts) == 2:
+            pci = _parse_lte_pci(parts[1].strip())
+            if pci is not None:
+                return f"c:{pci}"
+        elif len(parts) == 3 and parts[2].strip():
+            pci = _parse_lte_pci(parts[1].strip())
+            if pci is not None:
+                return f"c:{pci}"
     return k
 
 
 def _norm_watch_key(key):
+    parsed = parse_watch_key(key)
+    if parsed is not None:
+        if parsed["kind"] == "lte_track":
+            return f"c:{parsed['pci']}"
+        return parsed["canonical"]
     return _norm_contact_key(key)
 
 
@@ -3097,20 +3118,27 @@ _WIFI_KEY_NORM_SQL_PREDICATE = (
 def do_action(p, auth_token=None):
     if not verify_auth_token(auth_token):
         return {"ok": False, "err": "unauthorized"}
-    if p.get("action") == "watch_add" and p.get("key"):
-        raw_key = str(p["key"])
-        wkey = _norm_watch_key(raw_key)
-        if not wkey:
-            return {"ok": False}
-        lte_pci = _lte_pci_from_canonical_key(wkey)
+    if p.get("action") == "watch_add":
+        raw_val = p.get("key")
+        parsed, err = validate_watch_key(raw_val)
+        if err is not None:
+            return {"ok": False, "err": err}
+        raw_key = str(raw_val)
+        wkey = f"c:{parsed['pci']}" if parsed["kind"] == "lte_track" else parsed["canonical"]
         with contextlib.closing(wr_db()) as c:
-            if lte_pci is not None:
+            if parsed["kind"] == "lte_exact":
+                c.execute(
+                    "DELETE FROM watch WHERE key=? OR TRIM(key)=?",
+                    (raw_key, wkey),
+                )
+            elif parsed["kind"] in ("lte_pci", "lte_track"):
+                lte_pci = parsed["pci"]
                 c.execute(
                     "DELETE FROM watch WHERE key=? OR TRIM(key)=? "
                     "OR (TRIM(key) GLOB ? AND TRIM(key) NOT GLOB ?)",
                     (raw_key, wkey, f"L:{lte_pci}:*", f"L:{lte_pci}:*:*"),
                 )
-            elif wkey.startswith("w:"):
+            elif parsed["kind"] == "wifi":
                 c.execute(
                     f"DELETE FROM watch WHERE key=? OR key=? OR {_WIFI_KEY_NORM_SQL_PREDICATE}",
                     (wkey, raw_key, wkey),
@@ -3122,10 +3150,22 @@ def do_action(p, auth_token=None):
         evt("CTRL", "watch " + wkey); return {"ok": True}
     if p.get("action") == "watch_del" and p.get("key"):
         raw_key = str(p["key"])
+        parsed = parse_watch_key(raw_key)
         wkey = _norm_watch_key(raw_key)
         lte_pci = _lte_pci_from_canonical_key(wkey)
         with contextlib.closing(wr_db()) as c:
-            if wkey.startswith("w:"):
+            if parsed and parsed["kind"] == "lte_exact":
+                cur = c.execute(
+                    "DELETE FROM watch WHERE key=? OR TRIM(key)=?",
+                    (raw_key, wkey),
+                )
+                if cur.rowcount == 0:
+                    legacy_key = f"c:{parsed['pci']}"
+                    c.execute(
+                        "DELETE FROM watch WHERE key=? OR TRIM(key)=?",
+                        (legacy_key, legacy_key),
+                    )
+            elif wkey.startswith("w:"):
                 c.execute(
                     f"DELETE FROM watch WHERE key=? OR key=? OR {_WIFI_KEY_NORM_SQL_PREDICATE}",
                     (wkey, raw_key, wkey),
@@ -7674,11 +7714,15 @@ class H(BaseHTTPRequestHandler):
         if not raw_key:
             self._send_json_error(400, "key", key="err"); return
         key = _norm_contact_key(raw_key)
+        parsed_raw = parse_watch_key(raw_key)
+        watch_key = parsed_raw["canonical"] if (parsed_raw and parsed_raw["kind"] == "lte_exact") else None
         lte_pci, lte_earfcn = _parse_lte_contact_key(raw_key)
         if lte_pci is None:
             lte_pci = _lte_pci_from_canonical_key(key)
         def _build_contact():
             out = {"key": key, "hist": [], "facts": None, "note": "", "watch": False}
+            if watch_key is not None:
+                out["watch_key"] = watch_key
             with contextlib.closing(s2_db()) as c:
                 if key.startswith("w:"):
                     r = c.execute(
@@ -7717,12 +7761,20 @@ class H(BaseHTTPRequestHandler):
                         "ORDER BY CASE WHEN key=? THEN 0 ELSE 1 END, rowid DESC LIMIT 1",
                         (key, key, f"L:{lte_pci}:*", f"L:{lte_pci}:*:*", key),
                     ).fetchone()
-                    w = c.execute(
-                        "SELECT ts FROM watch "
-                        "WHERE key=? OR TRIM(key)=? OR (TRIM(key) GLOB ? AND TRIM(key) NOT GLOB ?) "
-                        "LIMIT 1",
-                        (key, key, f"L:{lte_pci}:*", f"L:{lte_pci}:*:*"),
-                    ).fetchone()
+                    if watch_key is not None:
+                        w = c.execute(
+                            "SELECT ts FROM watch "
+                            "WHERE key=? OR TRIM(key)=? OR key=? OR TRIM(key)=? "
+                            "LIMIT 1",
+                            (watch_key, watch_key, key, key),
+                        ).fetchone()
+                    else:
+                        w = c.execute(
+                            "SELECT ts FROM watch "
+                            "WHERE key=? OR TRIM(key)=? OR (TRIM(key) GLOB ? AND TRIM(key) NOT GLOB ?) "
+                            "LIMIT 1",
+                            (key, key, f"L:{lte_pci}:*", f"L:{lte_pci}:*:*"),
+                        ).fetchone()
                 elif key.startswith("w:"):
                     n = c.execute(
                         f"SELECT txt FROM notes "
@@ -7745,7 +7797,7 @@ class H(BaseHTTPRequestHandler):
             return out
         payload_bytes, etag = get_graph_snapshot(
             "contact",
-            (RFDB, key, lte_pci, lte_earfcn),
+            (RFDB, key, watch_key, lte_pci, lte_earfcn),
             _build_contact,
         )
         self._send_cached_json(payload_bytes, etag)

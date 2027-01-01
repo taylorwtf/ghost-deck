@@ -16,6 +16,10 @@ try:
     from state_io import RotatingJsonlWriter
 except ImportError:  # pragma: no cover - package import path
     from deck.state_io import RotatingJsonlWriter
+try:
+    from watch_keys import parse_lte_earfcn, parse_lte_pci, parse_watch_key
+except ImportError:  # pragma: no cover - package import path
+    from deck.watch_keys import parse_lte_earfcn, parse_lte_pci, parse_watch_key
 
 DB = "/root/deck/rf.db"
 STATE = "/data/adb/edge-core/deck_state.json"
@@ -365,6 +369,22 @@ def normalize_base(base):
                         migrated[item[0]] = item[1]
             ssid_bss[ssid] = migrated
             dirty = True
+    if "watch_state" in base:
+        ws = base.get("watch_state")
+        if not isinstance(ws, dict):
+            base["watch_state"] = {}
+            dirty = True
+        else:
+            for k, v in list(ws.items()):
+                if (
+                    not isinstance(k, str)
+                    or not k
+                    or not isinstance(v, dict)
+                    or "last" not in v
+                    or _finite_num(v.get("last")) is None
+                ):
+                    del ws[k]
+                    dirty = True
     return base, dirty
 
 
@@ -470,6 +490,11 @@ def run_cycle(base, alerts, dirty=False):
         )
         ts = time.time()
         wifi_last = {bssid: last for bssid, _, _, _, _, last in rows}
+        wifi_last_lower = {
+            str(bssid).strip().lower(): last
+            for bssid, _, _, _, _, last in rows
+            if isinstance(bssid, str) and bssid.strip()
+        }
         cells = st.get("cells") or []
         lte_exact_last = {}
         lte_pci_last = {}
@@ -477,48 +502,77 @@ def run_cycle(base, alerts, dirty=False):
         for c in cells:
             if not isinstance(c, dict):
                 continue
-            pci = c.get("pci")
+            pci = parse_lte_pci(c.get("pci"))
             if pci is None:
                 continue
-            cell_t = c.get("t")
-            if isinstance(cell_t, bool) or not isinstance(cell_t, (int, float)):
-                cell_t = None
-            e_val = _valid_earfcn(c.get("earfcn"))
+            cell_t = _finite_num(c.get("t"))
+            e_val = parse_lte_earfcn(c.get("earfcn"))
             if e_val is not None:
-                lk = "L:%s:%s" % (pci, e_val)
+                ek = (pci, e_val)
                 if cell_t is not None:
-                    prev_t = lte_exact_last.get(lk)
+                    prev_t = lte_exact_last.get(ek)
                     if prev_t is None or cell_t > prev_t:
-                        lte_exact_last[lk] = cell_t
-                lte_pci_earfcns.setdefault("c:%s" % pci, set()).add(e_val)
+                        lte_exact_last[ek] = cell_t
+                lte_pci_earfcns.setdefault(pci, set()).add(e_val)
             if cell_t is not None:
-                ck = "c:%s" % pci
-                prev_ct = lte_pci_last.get(ck)
+                prev_ct = lte_pci_last.get(pci)
                 if prev_ct is None or cell_t > prev_ct:
-                    lte_pci_last[ck] = cell_t
+                    lte_pci_last[pci] = cell_t
         # watchlist rule: watched contact reappearing after >=30m gap -> HIGH
-        try:
-            wk = set(
-                r[0] for r in db.execute("SELECT key FROM watch")
-                if isinstance(r[0], str) and r[0].startswith(("w:", "L:", "c:"))
+        wk_map = {}
+        for r in db.execute("SELECT key FROM watch"):
+            raw_k = r[0]
+            if not isinstance(raw_k, str):
+                continue
+            parsed_k = parse_watch_key(raw_k)
+            if parsed_k is not None:
+                wk_map[raw_k] = parsed_k
+        wl = next_base.get("watch_state")
+        if wl is None:
+            wl = {}
+        elif not isinstance(wl, dict):
+            print(
+                f"{now()} rf_watchdog malformed watch_state ({type(wl).__name__}); resetting",
+                file=sys.stderr,
+                flush=True,
             )
-            wl = next_base.get("watch_state")
-            if not isinstance(wl, dict):
-                wl = {}
-            for k in wk:
+            wl = {}
+            next_base["watch_state"] = wl
+            next_dirty = True
+        for k, parsed_k in wk_map.items():
+            try:
                 evt_data = k
-                if k.startswith("w:"):
-                    last_seen = wifi_last.get(k[2:])
-                elif k.startswith("L:"):
-                    last_seen = lte_exact_last.get(k)
+                kind = parsed_k["kind"]
+                if kind == "wifi":
+                    bssid = parsed_k["bssid"]
+                    last_seen = wifi_last.get(bssid)
+                    if last_seen is None:
+                        last_seen = wifi_last_lower.get(bssid)
+                elif kind in ("lte_exact", "lte_track"):
+                    pci_v = parsed_k["pci"]
+                    earfcn_v = parsed_k["earfcn"]
+                    last_seen = lte_exact_last.get((pci_v, earfcn_v))
+                    evt_data = "L:%d:%d" % (pci_v, earfcn_v)
                 else:
-                    last_seen = lte_pci_last.get(k)
-                    e_set = lte_pci_earfcns.get(k)
+                    pci_v = parsed_k["pci"]
+                    last_seen = lte_pci_last.get(pci_v)
+                    e_set = lte_pci_earfcns.get(pci_v)
                     if e_set and len(e_set) == 1:
-                        evt_data = "L:%s:%s" % (k[2:], next(iter(e_set)))
+                        evt_data = "L:%d:%d" % (pci_v, next(iter(e_set)))
                 if last_seen is None:
                     continue
-                prev = wl.get(k, {}).get("last", 0)
+                entry = wl.get(k)
+                if entry is None:
+                    prev = 0
+                elif not isinstance(entry, dict):
+                    raise TypeError(
+                        f"expected dict for watch_state[{k!r}], got {type(entry).__name__}"
+                    )
+                else:
+                    raw_prev = entry.get("last", 0)
+                    prev = _finite_num(raw_prev)
+                    if prev is None:
+                        raise ValueError(f"invalid watch_state[{k!r}].last: {raw_prev!r}")
                 if prev and (last_seen - prev) > 1800 and (ts - last_seen) < 300:
                     _d = {"ts": now(), "sev": "HIGH", "rule": "WATCHLIST_SEEN",
                           "key": "WATCH:" + k,
@@ -531,14 +585,18 @@ def run_cycle(base, alerts, dirty=False):
                     wl[k] = new_entry
                     next_base["watch_state"] = wl
                     next_dirty = True
-            for k in list(wl):
-                if k not in wk:
-                    del wl[k]
-                    next_dirty = True
-        except sqlite3.OperationalError:
-            raise
-        except Exception:
-            pass
+            except sqlite3.OperationalError:
+                raise
+            except Exception as exc:
+                print(
+                    f"{now()} rf_watchdog watch_state error for {k!r} ({type(exc).__name__}): {exc}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+        for k in list(wl):
+            if k not in wk_map:
+                del wl[k]
+                next_dirty = True
 
         for bssid, ssid, mhz, rssi, cipher, last in rows:
             if bssid not in next_base["bssids"]:

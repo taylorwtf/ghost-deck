@@ -1178,7 +1178,7 @@ class TestHudScopeCalloutStackingBrowser(unittest.TestCase):
             ]
             # Make all top-row peaks watched EXCEPT AP_01 (2437 MHz, -10 dBm), which is hovered & unwatched
             watch_keys = [
-                "c:101", "c:201",
+                "c:101:500", "c:201:5110",
                 "w:aa:bb:cc:bb:00:00",
                 "w:aa:bb:cc:bb:00:02",
                 "w:aa:bb:cc:bb:00:03",
@@ -1241,7 +1241,7 @@ class TestHudScopeCalloutStackingBrowser(unittest.TestCase):
                 ])
             ]
             watch_keys = [
-                "c:101", "c:201",
+                "c:101:500", "c:201:5110",
                 "w:aa:bb:cc:cc:00:00",
                 "w:aa:bb:cc:cc:00:01",
                 "w:aa:bb:cc:cc:00:02",
@@ -1347,9 +1347,9 @@ class TestHudScopeCalloutStackingBrowser(unittest.TestCase):
                         self.assertNotIn(tag, pin_texts, f"Unwatched tag {tag} must not claim a slot after pin at {width}x{height}")
 
                     # 3. Hovering an unwatched emitter (PCI 100) still renders its focused [LOCK] callout
-                    trace_hover = self._trace_frame(page, wifi_13, lte_13, watch_keys_8, hover_key="c:100")
+                    trace_hover = self._trace_frame(page, wifi_13, lte_13, watch_keys_8, hover_key="c:100:500")
                     self.assertEqual(errors, [], f"Unexpected page errors on unwatched hover at {width}x{height}: {errors}")
-                    hovered_pk = next(p for p in trace_hover["peaks"] if p["skey"] == "c:100")
+                    hovered_pk = next(p for p in trace_hover["peaks"] if p["skey"] == "c:100:500")
                     self.assertTrue(hovered_pk["hot"] and hovered_pk["hovered"] and not hovered_pk["watched"])
                     self.assertTrue(
                         any("[LOCK] PCI 100" in t["text"] for t in trace_hover["texts"]),

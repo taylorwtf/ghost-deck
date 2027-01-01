@@ -932,5 +932,214 @@ class TestDoPostSafety(unittest.TestCase):
         self.assertTrue(recs[1]["result"]["busy"])
 
 
+class TestWatchKeyValidationAndCompositeLte(unittest.TestCase):
+    def setUp(self):
+        import sqlite3
+        self.tmpdir = tempfile.mkdtemp(prefix="ghost_deck_watch_keys_")
+        self.db_path = os.path.join(self.tmpdir, "rf.db")
+        conn = sqlite3.connect(self.db_path)
+        conn.execute("CREATE TABLE watch (key TEXT PRIMARY KEY, ts REAL)")
+        conn.execute("CREATE TABLE notes (key TEXT PRIMARY KEY, txt TEXT)")
+        conn.execute(
+            "CREATE TABLE wifi "
+            "(bssid TEXT PRIMARY KEY, ssid TEXT, chan INT, mhz REAL, rssi INT, "
+            "cipher TEXT, vendor TEXT, first REAL, last REAL)"
+        )
+        conn.execute("CREATE TABLE rssi_hist (key TEXT, ts REAL, v REAL)")
+        conn.execute("CREATE TABLE cells (ts REAL, sim TEXT, data TEXT)")
+        conn.execute("CREATE TABLE gnss (ts REAL, lat REAL, lon REAL, alt REAL, sats INT, cn0 REAL)")
+        conn.execute("CREATE TABLE events (ts REAL, src TEXT, kind TEXT, data TEXT)")
+        conn.execute("CREATE TABLE phy (ts REAL, rssi REAL)")
+        conn.execute("CREATE TABLE mib (ts REAL, json TEXT)")
+        conn.execute("CREATE TABLE sib1 (ts REAL, pci INT, earfcn INT, data TEXT)")
+        conn.execute("CREATE TABLE ring_manifest (path TEXT, size INT, sha TEXT, ts REAL)")
+        conn.commit()
+        conn.close()
+
+        self.token = "watch-key-test-token-0123456789abcdef"
+        self._orig_rfdb = deck_server.RFDB
+        self._orig_token = deck_server.AUTH_TOKEN
+        deck_server.RFDB = self.db_path
+        deck_server.AUTH_TOKEN = self.token
+
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), deck_server.H)
+        self.port = self.httpd.server_address[1]
+        self.base_url = f"http://127.0.0.1:{self.port}"
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+
+    def tearDown(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        deck_server.RFDB = self._orig_rfdb
+        deck_server.AUTH_TOKEN = self._orig_token
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def _get_json(self, path):
+        req = urllib.request.Request(
+            self.base_url + path,
+            headers={"Authorization": f"Bearer {self.token}"},
+            method="GET",
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            self.assertEqual(resp.status, 200)
+            return json.loads(resp.read().decode("utf-8"))
+
+    def _post_action(self, payload):
+        req = urllib.request.Request(
+            self.base_url + "/api/action",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={
+                "Authorization": f"Bearer {self.token}",
+                "Content-Type": "application/json",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            self.assertEqual(resp.status, 200)
+            return json.loads(resp.read().decode("utf-8"))
+
+    def test_watch_add_accepts_valid_keys_and_rejects_malformed_or_unknown_prefixes(self):
+        import sqlite3
+
+        # Valid formats accepted
+        self.assertEqual(
+            self._post_action({"action": "watch_add", "key": "w:AA:BB:CC:DD:EE:FF"}),
+            {"ok": True},
+        )
+        self.assertEqual(
+            self._post_action({"action": "watch_add", "key": "c:202:1950"}),
+            {"ok": True},
+        )
+        self.assertEqual(
+            self._post_action({"action": "watch_add", "key": "c:101"}),
+            {"ok": True},
+        )
+
+        # Invalid formats rejected with structured {"ok": False, "err": ...}
+        for bad_key in (
+            "c:?",
+            "c:?:1950",
+            "c:202:?",
+            "c:504",
+            "c:-1",
+            "c:202:-5",
+            "c:abc",
+            "c:202:1950:extra",
+            "w:",
+            "w:?",
+            "w:aa bb",
+            "b:aa:bb:cc:dd:ee:ff",
+            "unknown-key",
+            "",
+            None,
+        ):
+            payload = {"action": "watch_add"} if bad_key is None else {"action": "watch_add", "key": bad_key}
+            res = self._post_action(payload)
+            self.assertFalse(res.get("ok"), f"Expected watch_add to reject {bad_key!r}")
+            self.assertIsInstance(res.get("err"), str)
+            self.assertTrue(res["err"].strip(), f"Expected non-empty err for {bad_key!r}")
+
+        with sqlite3.connect(self.db_path) as check:
+            keys = sorted(r[0] for r in check.execute("SELECT key FROM watch"))
+        self.assertEqual(keys, ["c:101", "c:202:1950", "w:aa:bb:cc:dd:ee:ff"])
+
+        # /api/meta and field_bundle preserve composite c:202:1950
+        meta = self._get_json("/api/meta")
+        self.assertIn("c:202:1950", meta["watch"])
+        self.assertIn("c:101", meta["watch"])
+        self.assertIn("w:aa:bb:cc:dd:ee:ff", meta["watch"])
+        bundle = deck_server.field_bundle()
+        self.assertIn("c:202:1950", bundle["watch"])
+
+    def test_composite_lte_watch_scoping_in_contact_api_and_watch_del(self):
+        import sqlite3
+        import time as _time
+
+        now = float(int(_time.time()))
+        conn = sqlite3.connect(self.db_path)
+        conn.execute(
+            "INSERT INTO cells (ts, sim, data) VALUES (?, ?, ?)",
+            (
+                now - 60,
+                "READY",
+                json.dumps([
+                    {"pci": 202, "earfcn": 1950, "rsrp": -88},
+                    {"pci": 202, "earfcn": 5110, "rsrp": -94},
+                ]),
+            ),
+        )
+        conn.execute("INSERT INTO rssi_hist (key, ts, v) VALUES (?, ?, ?)", ("c:202", now - 60, -88.0))
+        conn.execute("INSERT INTO notes (key, txt) VALUES (?, ?)", ("c:202", "Existing PCI 202 note"))
+        conn.commit()
+        conn.close()
+
+        # Watch only c:202:1950
+        self.assertEqual(self._post_action({"action": "watch_add", "key": "c:202:1950"}), {"ok": True})
+
+        c_1950 = self._get_json("/api/contact?key=c:202:1950")
+        c_5110 = self._get_json("/api/contact?key=c:202:5110")
+        self.assertEqual(c_1950["key"], "c:202")
+        self.assertEqual(c_1950["watch_key"], "c:202:1950")
+        self.assertTrue(c_1950["watch"])
+        self.assertEqual(c_1950["note"], "Existing PCI 202 note")
+        self.assertEqual(len(c_1950["hist"]), 1)
+        self.assertEqual(c_1950["facts"]["earfcn"], 1950)
+
+        self.assertEqual(c_5110["key"], "c:202")
+        self.assertEqual(c_5110["watch_key"], "c:202:5110")
+        self.assertFalse(c_5110["watch"])
+        self.assertEqual(c_5110["facts"]["earfcn"], 5110)
+
+        # Adding c:202:5110 then deleting c:202:1950 must leave c:202:5110 watched
+        self.assertEqual(self._post_action({"action": "watch_add", "key": "c:202:5110"}), {"ok": True})
+        self.assertEqual(self._post_action({"action": "watch_del", "key": "c:202:1950"}), {"ok": True})
+        with sqlite3.connect(self.db_path) as check:
+            keys = [r[0] for r in check.execute("SELECT key FROM watch")]
+        self.assertEqual(keys, ["c:202:5110"])
+
+        # Legacy c:202 watch row makes both composite EARFCNs show watch=True,
+        # and watch_del on c:202:1950 removes legacy c:202 cleanly.
+        self.assertEqual(self._post_action({"action": "watch_del", "key": "c:202:5110"}), {"ok": True})
+        self.assertEqual(self._post_action({"action": "watch_add", "key": "c:202"}), {"ok": True})
+        self.assertTrue(self._get_json("/api/contact?key=c:202:1950")["watch"])
+        self.assertTrue(self._get_json("/api/contact?key=c:202:5110")["watch"])
+        self.assertEqual(self._post_action({"action": "watch_del", "key": "c:202:1950"}), {"ok": True})
+        with sqlite3.connect(self.db_path) as check:
+            self.assertEqual(check.execute("SELECT key FROM watch").fetchall(), [])
+
+    def test_norm_contacts_emits_composite_lte_watch_key_in_index_html(self):
+        import re
+
+        with open(os.path.join(DECK_DIR, "index.html"), "r", encoding="utf-8") as fh:
+            html = fh.read()
+        start = html.index("function bandOf(")
+        end = html.index("var TM_HISTS=null;", start)
+        snippet = html[start:end]
+        script = (
+            "var NOW = 1700000000000;\n"
+            "var M = {state: {lte_cells: [\n"
+            "  {pci: 202, earfcn: 1950, rsrp: -85, t: 1700000000},\n"
+            "  {pci: 202, earfcn: 5110, rsrp: -92, t: 1700000000},\n"
+            "  {pci: 303, earfcn: null, rsrp: -95, t: 1700000000},\n"
+            "  {pci: null, earfcn: 1950, rsrp: -99, t: 1700000000}\n"
+            "]}, wifi: []};\n"
+            + snippet
+            + "\nconsole.log(JSON.stringify(normContacts().map(function(c){return {key:c.key, skey:c.skey};})));\n"
+        )
+        proc = subprocess.run(
+            ["node"],
+            input=script.encode("utf-8"),
+            capture_output=True,
+            timeout=10,
+            check=True,
+        )
+        out = json.loads(proc.stdout.decode("utf-8"))
+        self.assertEqual(
+            [c["skey"] for c in out],
+            ["c:202:1950", "c:202:5110", "c:303", "c:?"],
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

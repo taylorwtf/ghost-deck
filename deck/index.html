@@ -1656,6 +1656,21 @@ function bandOf(e){if(typeof e!=="number"||!isFinite(e)||Math.floor(e)!==e)retur
 function bandFreq(band,e){var t={B1:[0,2110,190],B2:[600,1930,80],B3:[1200,1805,95],B4:[1950,2110,400],B5:[2400,869,45],B7:[2750,2620,120],B8:[3450,925,45],B12:[5010,729,30],B13:[5180,746,-31],B14:[5280,758,-30],B17:[5730,734,30],B20:[6150,791,-41],B25:[8040,1930,80],B26:[8690,859,45],B28:[9210,758,55],B30:[9770,2350,45],B38:[37750,2570,0],B41:[39650,2496,0],B42:[41590,3400,0],B43:[43590,3600,0],B48:[55240,3550,0],B66:[66436,2110,400],B71:[68586,617,-46]};
  var v=t[band];if(!v||typeof e!=="number"||!isFinite(e)||Math.floor(e)!==e)return null;
  var fd=v[1]+0.1*(e-v[0]);return {dl:fd.toFixed(1),ul:(fd-v[2]).toFixed(1)};}
+function legacyLteKey(k){
+ if(typeof k!=="string")return "";
+ var t=k.trim();
+ if(t.indexOf("c:")===0){
+  var p=t.split(":");
+  if(p.length===3&&/^\d+$/.test(p[1])&&/^\d+$/.test(p[2]))return "c:"+parseInt(p[1],10);
+ }
+ return "";
+}
+function isKeyWatched(k){
+ if(!k||typeof WATCH!=="object"||!WATCH)return false;
+ if(WATCH[k])return true;
+ var lk=legacyLteKey(k);
+ return !!(lk&&WATCH[lk]);
+}
 function normContacts(){if(!M)return [];var out=[],i,s=M.state||{};
  var cells=s.lte_cells||[];
  for(i=0;i<cells.length;i++){var c=cells[i];if(!c)continue;
@@ -1664,7 +1679,14 @@ function normContacts(){if(!M)return [];var out=[],i,s=M.state||{};
   var bd0=hasEarfcn?bandOf(earfcn):"?",fr0=hasEarfcn?bandFreq(bd0,earfcn):null;
   var lmhz=fr0?parseFloat(fr0.dl):NaN;
   if(!isFinite(lmhz))lmhz=null;
-  out.push({key:key,type:"LTE CELL",skey:"c:"+(c.pci!=null?c.pci:"?"),id:"PCI "+(c.pci!=null?c.pci:"?"),
+  var pciNum=null;
+  if(typeof c.pci==="number"&&isFinite(c.pci)&&Math.floor(c.pci)===c.pci&&c.pci>=0&&c.pci<=503){pciNum=c.pci;}
+  else if(typeof c.pci==="string"&&/^\d+$/.test(c.pci.trim())){var _p=parseInt(c.pci.trim(),10);if(_p>=0&&_p<=503)pciNum=_p;}
+  var earfcnNum=null;
+  if(typeof earfcn==="number"&&isFinite(earfcn)&&Math.floor(earfcn)===earfcn&&earfcn>=0){earfcnNum=earfcn;}
+  else if(typeof earfcn==="string"&&/^\d+$/.test(earfcn.trim())){earfcnNum=parseInt(earfcn.trim(),10);}
+  var lteSkey=(pciNum!==null)?("c:"+pciNum+(earfcnNum!==null?(":"+earfcnNum):"")):("c:"+(c.pci!=null?c.pci:"?"));
+  out.push({key:key,type:"LTE CELL",skey:lteSkey,id:"PCI "+(c.pci!=null?c.pci:"?"),
    id2:(c.mib?("MIB "+c.mib.dl_bw+" "+(c.mib.phich||"")):""),
    freq:(c.earfcn!=null?(bd0+(fr0?" "+fr0.dl+"/"+fr0.ul+" MHz":" / "+c.earfcn)):"-"),
    mhz:lmhz,sig:(c.rsrp!=null?c.rsrp:null),first:(c.t!=null?c.t:NOW/1000),last:(c.t!=null?c.t:NOW/1000),
@@ -1737,7 +1759,7 @@ if($("tmClose"))$("tmClose").onclick=function(){tmClose(true);if(typeof sfx==="f
 if($("tmBtn")){$("tmBtn").onclick=function(){if(tmIsOpen())tmClose(false);else tmOpen();if(typeof sfx==="function")sfx("detent");};syncTmBtn();}
 syncTmPlayBtn();
 function tmCons(cons){var src=TM_HISTS||HISTS;if(!TM.on||!src)return cons;var t=TM.t,out=[];
- for(var i=0;i<cons.length;i++){var c=cons[i],pts=src[c.skey||c.key]||[],best=null,bd=1e9;
+ for(var i=0;i<cons.length;i++){var c=cons[i],_sk=c.skey||c.key,_lk=(typeof legacyLteKey==="function")?legacyLteKey(_sk):"",pts=src[_sk]||(_lk?src[_lk]:null)||[],best=null,bd=1e9;
   for(var j=0;j<pts.length;j++){var p=pts[j];if(!p||typeof p[0]!=="number"||!isFinite(p[0])||p[0]>t)continue;var d=t-p[0];if(d<bd){bd=d;best=p;}}
   if(best&&bd<=300){var cc={};for(var kk in c)cc[kk]=c[kk];cc.sig=best[1];cc.last=best[0];cc._age=bd;out.push(cc);}}
  out.sort(function(a,b){return a._age-b._age;});return out;}
@@ -1851,7 +1873,8 @@ function updateSparkNode(row,skey){
  var tmActive=!!(typeof TM==="object"&&TM&&TM.on);
  var hasTmCutoff=tmActive&&typeof TM.t==="number"&&isFinite(TM.t);
  var src=(tmActive&&TM_HISTS)?TM_HISTS:HISTS;
- var rawPts=(src&&Array.isArray(src[skey]))?src[skey]:null;
+ var _spLk=(typeof legacyLteKey==="function")?legacyLteKey(skey):"";
+ var rawPts=(src&&Array.isArray(src[skey]))?src[skey]:((src&&_spLk&&Array.isArray(src[_spLk]))?src[_spLk]:null);
  var pts=rawPts||[];
  var n=pts.length;
  var rev=tmActive?(HISTS_REV+":"+(TM_HISTS?1:0)+":"+(hasTmCutoff?TM.t:"invalid")):HISTS_REV;
@@ -2018,7 +2041,7 @@ function updateCbRow(row,c,nowS){
  }
  var typeTxt=c.type||"";
  if(typeTxt!==row.type){row.type=typeTxt;row.rtTxt.nodeValue=typeTxt;}
- var isWatch=!!(c.skey&&WATCH[c.skey]);
+ var isWatch=(typeof isKeyWatched==="function")?isKeyWatched(c.skey):!!(c.skey&&WATCH[c.skey]);
  if(isWatch!==row.isWatch){row.isWatch=isWatch;row.wk.style.display=isWatch?"":"none";}
  var isHidden=(c.id==="<hidden>");
  var idTxt=isHidden?"<hidden>":String(c.id==null?"-":c.id);
@@ -2048,7 +2071,7 @@ function updateCbRow(row,c,nowS){
  }
  if(sigTxt!==row.sigTxt){row.sigTxt=sigTxt;row.svTxt.nodeValue=sigTxt;}
  updateSparkNode(row,c.skey);
- var tk=c.skey||c.key,td=(INS&&INS.contacts)?INS.contacts[tk]:null;
+ var tk=c.skey||c.key,_tkLk=(typeof legacyLteKey==="function")?legacyLteKey(tk):"",td=(INS&&INS.contacts)?(INS.contacts[tk]||(_tkLk?INS.contacts[_tkLk]:null)):null;
  var tb=td?trendBadge(td.slope):null;
  var trShow=!!tb,trCls=tb?tb.cls:"tr",trTxt=tb?tb.txt:"";
  if(trShow!==row.trShow){row.trShow=trShow;row.tr.style.display=trShow?"":"none";}
@@ -4092,7 +4115,7 @@ function hudHasContact(k){
  return false;
 }
 function hudIsWatchedContact(k){
- return !!(k&&hudHasContact(k)&&typeof WATCH!=="undefined"&&WATCH&&WATCH[k]);
+ return !!(k&&hudHasContact(k)&&((typeof isKeyWatched==="function")?isKeyWatched(k):(typeof WATCH!=="undefined"&&WATCH&&WATCH[k])));
 }
 function hudActiveFocus(){
  if(typeof HUD_HOVER!=="undefined"&&HUD_HOVER)return HUD_HOVER;
@@ -4366,7 +4389,7 @@ function hudScopeLoop(){if(VIEW!=="hud"||document.hidden){HUD_LAST_TS=0;HUD_RIDG
   for(var dk=-5;dk<=5;dk++){var idx=bn+dk;if(idx>=bStart&&idx<bEnd){HUD_CUR[idx]=Math.max(HUD_CUR[idx],amp*Math.exp(-(dk*dk)/5.2));}}
   var px=pL+(bn/(HUD_BINS-1))*pW,py=baseNear-(amp*peakH/100);
   var pinnedLock=(typeof HUD_PINNED_LOCK!=="undefined"&&HUD_PINNED_LOCK)?HUD_PINNED_LOCK:null;
-  var watched=!!WATCH[c0.skey],hovered=(HUD_HOVER===c0.skey),pinned=!!(pinnedLock&&pinnedLock===c0.skey),focused=(hovered||pinned),hot=(watched||focused);
+  var watched=(typeof isKeyWatched==="function")?isKeyWatched(c0.skey):!!WATCH[c0.skey],hovered=(HUD_HOVER===c0.skey),pinned=!!(pinnedLock&&pinnedLock===c0.skey),focused=(hovered||pinned),hot=(watched||focused);
   peaks.push({c:c0,x:px,y:py,bn:bn,bw:16,watched:watched,hovered:hovered,pinned:pinned,focused:focused,hot:hot,sig:c0.sig});}
  peaks.sort(function(a,b){return b.sig-a.sig;});
  HUD_PEAKS=peaks;
@@ -5005,7 +5028,7 @@ function hudScopeLoop(){if(VIEW!=="hud"||document.hidden){HUD_LAST_TS=0;HUD_RIDG
   parts.push(pk.c.id||pk.c.skey);
   if(typeof pk.c.mhz==="number"&&isFinite(pk.c.mhz))parts.push(Math.round(pk.c.mhz)+" MHz");
   if(typeof pk.sig==="number"&&isFinite(pk.sig))parts.push(Math.round(pk.sig)+" dBm");
-  var watched=(typeof WATCH!=="undefined"&&WATCH)?!!WATCH[pk.c.skey]:!!pk.watched;
+  var watched=(typeof WATCH!=="undefined"&&WATCH)?((typeof isKeyWatched==="function")?isKeyWatched(pk.c.skey):!!WATCH[pk.c.skey]):!!pk.watched;
   parts.push(watched?"watched":"unwatched");
   announceCanvasStatus("HUD Scope peak: "+parts.join(", ")+" ("+(idx+1)+" of "+total+")");
  }
@@ -5424,7 +5447,7 @@ function closeDrawer(){var dwEl=$("drawer"),wasOpen=!!(dwEl&&dwEl.style&&dwEl.st
 $("dwX").onclick=closeDrawer;
 if($("dwN"))$("dwN").addEventListener("input",function(){DW_NOTE_DIRTY=true;clearFieldError($("dwN"),$("dwNErr"));});
 $("dwS").onclick=function(){if(!DW)return;
- var targetKey=DW.key,nextWatch=!DW.watch,inp=$("dwN"),errEl=$("dwNErr");
+ var targetKey=DW.watch_key||DW.key,nextWatch=!DW.watch,inp=$("dwN"),errEl=$("dwNErr");
  clearFieldError(inp,errEl);
  fetch("/api/action",{method:"POST",headers:{"Content-Type":"application/json"},
   body:JSON.stringify({action:nextWatch?"watch_add":"watch_del",key:targetKey})})
@@ -5433,7 +5456,7 @@ $("dwS").onclick=function(){if(!DW)return;
  })
  .then(function(res){
   if(res.ok&&res.data&&res.data.ok){
-   if(DW&&DW.key===targetKey){
+   if(DW&&(DW.watch_key||DW.key)===targetKey){
     DW.watch=nextWatch;
     $("dwS").textContent=nextWatch?"UNWATCH":"WATCH *";
     clearFieldError(inp,errEl);
@@ -5447,14 +5470,17 @@ $("dwS").onclick=function(){if(!DW)return;
    }
    WATCH_SYNCED=true;
    var normTk=(typeof normFieldKey==="function")?normFieldKey(targetKey):targetKey;
+   var legTk=(typeof legacyLteKey==="function")?legacyLteKey(targetKey):"";
    if(nextWatch){
     if(targetKey)WATCH[targetKey]=1;
    }else{
+    var removedExact=false;
     for(var wk0 in WATCH){
      if(!Object.prototype.hasOwnProperty.call(WATCH,wk0))continue;
      var nw0=(typeof normFieldKey==="function")?normFieldKey(wk0):wk0;
-     if(wk0===targetKey||(normTk&&nw0===normTk))delete WATCH[wk0];
+     if(wk0===targetKey||(normTk&&nw0===normTk)){delete WATCH[wk0];removedExact=true;}
     }
+    if(!removedExact&&legTk&&WATCH[legTk])delete WATCH[legTk];
    }
    if(typeof F==="object"&&F){
     if(Array.isArray(F.watch)){
@@ -5632,7 +5658,8 @@ function eyeTick(){
  for(i=0;i<cons.length;i++){
   var c=cons[i];
   if(!c||!c.skey||(typeof isEyeCoolingDown==="function"&&isEyeCoolingDown(c.skey,nowMs)))continue;
-  var pts=HISTS[c.skey]||[];
+  var _eLk=(typeof legacyLteKey==="function")?legacyLteKey(c.skey):"";
+  var pts=HISTS[c.skey]||(_eLk?HISTS[_eLk]:null)||[];
   if(pts.length<4)continue;
   var lo=1e9,hi=-1e9,cnt=0;
   for(var j=0;j<pts.length;j++){
@@ -6302,7 +6329,8 @@ function buildField(){F_KB_TGT=null;if(!F||FW<1||FH<1)return;
  for(var k=0;k<F.keys.length;k++){var ke=F.keys[k];
   if(ke.kind==="wifi"&&!FL.wifi)continue;if(ke.kind==="lte"&&!FL.lte)continue;
   var w=Math.max(7,fX(ke.mhz+11)-fX(ke.mhz-11)),pxm=fX(ke.mhz)-w/2;
-  if(watchSet[ke.ck||normFieldKey(ke.k)]||watchSet[ke.k]){
+  var keComp=(ke.k&&ke.k.indexOf("L:")===0)?("c:"+ke.k.slice(2)):"";
+  if(watchSet[ke.ck||normFieldKey(ke.k)]||watchSet[ke.k]||(keComp&&watchSet[keComp])){
    var wRow=ke.row||"",wLen=wRow.length,prevMi=new Int16Array(wLen),wLast=-1;
    for(var wi=0;wi<wLen;wi++){if(wRow.charCodeAt(wi)!==32)wLast=wi;prevMi[wi]=wLast;}
    F_WATCH_PTS.push({x:fX(ke.mhz),y:Math.min(hF-10,fY(lastMi(wRow))),hw:Math.max(12,w/2+4),prevMi:prevMi,label:String(ke.label||"").slice(0,18),tw:0});}

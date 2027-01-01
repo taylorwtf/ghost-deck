@@ -320,13 +320,13 @@ class TestDeckServerAuth(unittest.TestCase):
             "Authorization": f"Bearer {self.token}",
             "Origin": f"http://127.0.0.1:{self.port}",
         }
-        code, body, _ = self._request("POST", "/api/action", body={"action": "watch_add", "key": "legit-key"}, headers=hdrs)
+        code, body, _ = self._request("POST", "/api/action", body={"action": "watch_add", "key": "w:aa:bb:cc:dd:ee:01"}, headers=hdrs)
         self.assertEqual(code, 200)
         self.assertTrue(json.loads(body)["ok"])
 
         code, body, _ = self._request("GET", "/api/meta", headers={"Authorization": f"Bearer {self.token}"})
         self.assertEqual(code, 200)
-        self.assertIn("legit-key", json.loads(body)["watch"])
+        self.assertIn("w:aa:bb:cc:dd:ee:01", json.loads(body)["watch"])
 
         code, body, _ = self._request("GET", "/ring/sample.pcap", headers={"X-Deck-Token": self.token})
         self.assertEqual(code, 200)
@@ -350,7 +350,7 @@ class TestDeckServerAuth(unittest.TestCase):
         res = deck_server.do_action({"action": "watch_add", "key": "direct-unauth"})
         self.assertFalse(res.get("ok"))
         self.assertEqual(res.get("err"), "unauthorized")
-        res_ok = deck_server.do_action({"action": "watch_add", "key": "direct-auth"}, auth_token=self.token)
+        res_ok = deck_server.do_action({"action": "watch_add", "key": "w:aa:bb:cc:dd:ee:02"}, auth_token=self.token)
         self.assertTrue(res_ok.get("ok"))
 
     def test_loopback_index_injects_token_for_kiosk(self):
