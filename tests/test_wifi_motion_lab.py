@@ -4380,5 +4380,529 @@ class TestWifiMotionLabNumericValidation(unittest.TestCase):
         self.assertIn("--ewma-alpha", proc.stdout)
 
 
+class TestPerBssidFreshnessAndPeakScoring(unittest.TestCase):
+    def test_parse_bss_info_valid_zero_padded_tsf_hex_and_missing_fields(self):
+        raw = (
+            "id=0\n"
+            "bssid=AA:BB:CC:DD:EE:01\n"
+            "freq=5180\n"
+            "level=-54\n"
+            "tsf=0000000000123456\n"
+            "age=2\n"
+            "ssid=LabAP\n"
+        )
+        parsed = wml.parse_bss_info(raw)
+        self.assertEqual(parsed["bssid"], "aa:bb:cc:dd:ee:01")
+        self.assertEqual(parsed["age"], 2.0)
+        self.assertEqual(parsed["tsf"], 123456)
+
+        # Zero boundary values (age=0, tsf=0) are valid and preserved
+        parsed_zero = wml.parse_bss_info("bssid=aa:bb:cc:dd:ee:02\nage=0\ntsf=0000000000000000\n")
+        self.assertEqual(parsed_zero["age"], 0.0)
+        self.assertEqual(parsed_zero["tsf"], 0)
+
+        # Hex TSF supported
+        parsed_hex = wml.parse_bss_info("bssid=aa:bb:cc:dd:ee:03\ntsf=0x1000\nage=1.5\n")
+        self.assertEqual(parsed_hex["tsf"], 4096)
+        self.assertEqual(parsed_hex["age"], 1.5)
+
+        # Fallback when prima omits age and tsf (never fabricates timestamps)
+        parsed_prima = wml.parse_bss_info("bssid=aa:bb:cc:dd:ee:04\nfreq=2437\nlevel=-60\n")
+        self.assertEqual(parsed_prima, {"bssid": "aa:bb:cc:dd:ee:04"})
+        self.assertNotIn("age", parsed_prima)
+        self.assertNotIn("tsf", parsed_prima)
+
+        # Malformed/negative/non-finite fields omitted; error replies return empty dict
+        parsed_bad = wml.parse_bss_info("bssid=aa:bb:cc:dd:ee:05\nage=-1\ntsf=-5\n")
+        self.assertEqual(parsed_bad, {"bssid": "aa:bb:cc:dd:ee:05"})
+        parsed_nan = wml.parse_bss_info("age=nan\ntsf=not_an_int\n")
+        self.assertEqual(parsed_nan, {})
+        for err_raw in ("", "FAIL\n", "UNKNOWN COMMAND\n", "ERR timeout\n"):
+            self.assertEqual(wml.parse_bss_info(err_raw), {})
+
+    def test_query_bss_over_unix_socket_and_invalid_bssid(self):
+        td = tempfile.mkdtemp(prefix="mlab_bss_query_")
+        self.addCleanup(shutil.rmtree, td, True)
+        sock_path = os.path.join(td, "wlan0")
+
+        def handle_cmd(cmd: str):
+            if cmd == "BSS aa:bb:cc:dd:ee:01":
+                return "bssid=aa:bb:cc:dd:ee:01\nage=1\ntsf=0000000000999000\n"
+            return "FAIL\n"
+
+        server = FakeWpaServer(sock_path, handle_cmd)
+        server.start()
+        self.addCleanup(server.close)
+
+        client = wml.WpaSignalClient(sock_path=sock_path, timeout_s=0.2, client_dir=td)
+        self.addCleanup(client.close)
+
+        info, err = client.query_bss("AA:BB:CC:DD:EE:01")
+        self.assertIsNone(err)
+        self.assertEqual(info, {"bssid": "aa:bb:cc:dd:ee:01", "age": 1.0, "tsf": 999000})
+
+        # Invalid or whitespace-injected BSSIDs rejected locally without sending to socket
+        cmds_before = len(server.received_cmds)
+        for bad in ("", "not-a-bssid", "aa:bb:cc:dd:ee:01\nSTATUS", "aa:bb:cc:dd:ee:01 EXTRA"):
+            info_bad, err_bad = client.query_bss(bad)
+            self.assertIsNone(info_bad)
+            self.assertEqual(err_bad, "INVALID_BSSID")
+        self.assertEqual(len(server.received_cmds), cmds_before)
+
+    def test_rssi_sampler_limits_bss_queries_to_top_k_and_falls_back_on_missing_fields(self):
+        td = tempfile.mkdtemp(prefix="mlab_bss_topk_")
+        self.addCleanup(shutil.rmtree, td, True)
+        sock_path = os.path.join(td, "wlan0")
+        missing_proc = os.path.join(td, "no_proc_wireless")
+
+        # 8 APs in SCAN_RESULTS (unsorted); default top_k=5 must query only top 5 strongest
+        scan_lines = ["bssid / frequency / signal level / flags / ssid"]
+        bssids_with_rssi = [
+            ("aa:bb:cc:dd:ee:08", -82),
+            ("aa:bb:cc:dd:ee:01", -48),
+            ("aa:bb:cc:dd:ee:06", -74),
+            ("aa:bb:cc:dd:ee:03", -58),
+            ("aa:bb:cc:dd:ee:07", -79),
+            ("aa:bb:cc:dd:ee:02", -52),
+            ("aa:bb:cc:dd:ee:05", -66),
+            ("aa:bb:cc:dd:ee:04", -62),
+        ]
+        for bssid, rssi in bssids_with_rssi:
+            scan_lines.append(f"{bssid}\t5180\t{rssi}\t[WPA2-PSK-CCMP][ESS]\tAP")
+        scan_payload = "\n".join(scan_lines) + "\n"
+
+        def handle_cmd(cmd: str):
+            if cmd == "SIGNAL_POLL":
+                return "RSSI=-9999\nLINKSPEED=0\n"
+            if cmd == "SCAN":
+                return "OK\n"
+            if cmd == "SCAN_RESULTS":
+                return scan_payload
+            if cmd.startswith("BSS "):
+                bssid = cmd.split(" ", 1)[1]
+                # Simulate prima omitting age/tsf on ee:05, FAIL on ee:04, full fields on ee:01..03
+                if bssid == "aa:bb:cc:dd:ee:05":
+                    return f"bssid={bssid}\nfreq=5180\nlevel=-66\n"
+                if bssid == "aa:bb:cc:dd:ee:04":
+                    return "FAIL\n"
+                return f"bssid={bssid}\nage=1\ntsf=0000000000500000\n"
+            return "FAIL\n"
+
+        server = FakeWpaServer(sock_path, handle_cmd)
+        server.start()
+        self.addCleanup(server.close)
+
+        clock = {"t": 10.0}
+        client = wml.WpaSignalClient(sock_path=sock_path, timeout_s=0.2, client_dir=td)
+        sampler = wml.RssiSampler(
+            wpa_client=client,
+            proc_wireless_path=missing_proc,
+            unassociated_scan_mode=True,
+            scan_interval_s=5.0,
+            monotonic_fn=lambda: clock["t"],
+        )
+        self.addCleanup(sampler.close)
+
+        reading, err = sampler.sample()
+        self.assertIsNone(err)
+        self.assertIsNotNone(reading)
+        self.assertTrue(reading["scan_fresh"])
+        self.assertEqual(reading["scan_interval_s"], 5.0)
+        self.assertEqual(len(reading["ambient_bssids"]), 8)
+
+        bss_cmds = [c for c in server.received_cmds if c.startswith("BSS ")]
+        self.assertEqual(len(bss_cmds), 5)
+        self.assertEqual(
+            bss_cmds,
+            [
+                "BSS aa:bb:cc:dd:ee:01",
+                "BSS aa:bb:cc:dd:ee:02",
+                "BSS aa:bb:cc:dd:ee:03",
+                "BSS aa:bb:cc:dd:ee:04",
+                "BSS aa:bb:cc:dd:ee:05",
+            ],
+        )
+
+        by_bssid = {r["bssid"]: r for r in reading["ambient_bssids"]}
+        self.assertEqual(by_bssid["aa:bb:cc:dd:ee:01"]["age"], 1.0)
+        self.assertEqual(by_bssid["aa:bb:cc:dd:ee:01"]["tsf"], 500000)
+        # Fallback rows must not have fabricated age/tsf
+        self.assertNotIn("age", by_bssid["aa:bb:cc:dd:ee:04"])
+        self.assertNotIn("tsf", by_bssid["aa:bb:cc:dd:ee:04"])
+        self.assertNotIn("age", by_bssid["aa:bb:cc:dd:ee:05"])
+        self.assertNotIn("tsf", by_bssid["aa:bb:cc:dd:ee:05"])
+        # Non-top-K APs were never queried
+        self.assertNotIn("age", by_bssid["aa:bb:cc:dd:ee:06"])
+        self.assertNotIn("tsf", by_bssid["aa:bb:cc:dd:ee:06"])
+
+        # Sub-interval poll must NOT issue additional BSS queries
+        clock["t"] = 11.0
+        reading2, err2 = sampler.sample()
+        self.assertIsNone(err2)
+        self.assertFalse(reading2["scan_fresh"])
+        self.assertEqual(len([c for c in server.received_cmds if c.startswith("BSS ")]), 5)
+
+    def test_detector_skips_high_age_and_unchanged_tsf_in_partial_scan(self):
+        cfg = wml.DetectorConfig(
+            window_s=60.0,
+            short_window_s=10.0,
+            ambient_short_window_s=20.0,
+            ambient_warmup_samples=3,
+            ambient_top_k=5,
+            scan_interval_s=5.0,
+            variance_threshold=1.5,
+            z_threshold=2.5,
+        )
+        det = wml.MotionDetector(cfg)
+
+        # 1. All-stale scan before any baseline -> STANDBY / STALE_SCAN_WITHOUT_BASELINE
+        res_pre = det.update(
+            5.0,
+            {
+                "source": "scan_results",
+                "sensing_mode": "unassociated_scan",
+                "scan_fresh": True,
+                "scan_interval_s": 5.0,
+                "ambient_bssids": [
+                    {"bssid": "aa:00:00:00:00:01", "rssi_dbm": -55.0, "age": 12.0, "tsf": 1000},
+                    {"bssid": "aa:00:00:00:00:02", "rssi_dbm": -60.0, "age": 9.0, "tsf": 2000},
+                ],
+            },
+        )
+        self.assertEqual(res_pre["state"], "STANDBY")
+        self.assertEqual(res_pre["link_status"], "STANDBY")
+        self.assertEqual(res_pre["reason"], "STALE_SCAN_WITHOUT_BASELINE")
+        self.assertEqual(det._ambient_windows, {})
+
+        # 2. Warm up 5 APs with fresh age <= 5.0 and advancing TSF -> STILL
+        base_aps = [
+            ("aa:00:00:00:00:01", -55.0),
+            ("aa:00:00:00:00:02", -60.0),
+            ("aa:00:00:00:00:03", -65.0),
+            ("aa:00:00:00:00:04", -70.0),
+            ("aa:00:00:00:00:05", -75.0),
+        ]
+        for idx in range(3):
+            tsf_val = 100000 + idx * 5000000
+            res = det.update(
+                20.0 + idx * 5.0,
+                {
+                    "source": "scan_results",
+                    "sensing_mode": "unassociated_scan",
+                    "scan_fresh": True,
+                    "scan_interval_s": 5.0,
+                    "ambient_bssids": [
+                        {"bssid": b, "rssi_dbm": r, "age": 1.0, "tsf": tsf_val}
+                        for b, r in base_aps
+                    ],
+                },
+            )
+        self.assertEqual(res["state"], "STILL")
+        self.assertTrue(res["warmup_complete"])
+        last_tsf = 100000 + 2 * 5000000
+        for b, _ in base_aps:
+            self.assertEqual(len(det._ambient_windows[b]), 3)
+
+        # 3. Partial scan: AP1 & AP2 are fresh and calm; AP3 (high age), AP4 (unchanged tsf),
+        #    and AP5 (both) carry huge stale RSSI jumps that MUST be ignored.
+        res_partial = det.update(
+            35.0,
+            {
+                "source": "scan_results",
+                "sensing_mode": "unassociated_scan",
+                "scan_fresh": True,
+                "scan_interval_s": 5.0,
+                "ambient_bssids": [
+                    {"bssid": "aa:00:00:00:00:01", "rssi_dbm": -55.0, "age": 1.0, "tsf": last_tsf + 5000000},
+                    {"bssid": "aa:00:00:00:00:02", "rssi_dbm": -60.0, "age": 2.0, "tsf": last_tsf + 5000000},
+                    {"bssid": "aa:00:00:00:00:03", "rssi_dbm": -40.0, "age": 8.0, "tsf": last_tsf + 5000000},
+                    {"bssid": "aa:00:00:00:00:04", "rssi_dbm": -42.0, "age": 1.0, "tsf": last_tsf},
+                    {"bssid": "aa:00:00:00:00:05", "rssi_dbm": -45.0, "age": 15.0, "tsf": last_tsf},
+                ],
+            },
+        )
+        self.assertEqual(res_partial["state"], "STILL")
+        self.assertEqual(res_partial["variance"], 0.0)
+        self.assertEqual(
+            [v["bssid"] for v in res_partial["bssid_vectors"]],
+            ["aa:00:00:00:00:01", "aa:00:00:00:00:02"],
+        )
+        # Fresh APs advanced to 4 samples; stale APs remained at 3 samples
+        self.assertEqual(len(det._ambient_windows["aa:00:00:00:00:01"]), 4)
+        self.assertEqual(len(det._ambient_windows["aa:00:00:00:00:02"]), 4)
+        self.assertEqual(len(det._ambient_windows["aa:00:00:00:00:03"]), 3)
+        self.assertEqual(len(det._ambient_windows["aa:00:00:00:00:04"]), 3)
+        self.assertEqual(len(det._ambient_windows["aa:00:00:00:00:05"]), 3)
+
+        # 4. All-stale scan after warmup holds prior STILL state without ingesting stale samples
+        res_all_stale = det.update(
+            40.0,
+            {
+                "source": "scan_results",
+                "sensing_mode": "unassociated_scan",
+                "scan_fresh": True,
+                "scan_interval_s": 5.0,
+                "ambient_bssids": [
+                    {"bssid": b, "rssi_dbm": -35.0, "age": 11.0, "tsf": last_tsf}
+                    for b, _ in base_aps
+                ],
+            },
+        )
+        self.assertEqual(res_all_stale["state"], "STILL")
+        self.assertFalse(res_all_stale["state_changed"])
+        self.assertEqual(len(det._ambient_windows["aa:00:00:00:00:01"]), 4)
+
+    def test_peak_scoring_detects_localized_1_of_5_ap_motion_without_dilution(self):
+        cfg = wml.DetectorConfig(
+            window_s=60.0,
+            short_window_s=10.0,
+            ambient_short_window_s=20.0,
+            ambient_warmup_samples=3,
+            ambient_top_k=5,
+            scan_interval_s=5.0,
+            variance_threshold=1.5,
+            z_threshold=2.5,
+        )
+        det = wml.MotionDetector(cfg)
+
+        base_aps = [
+            ("aa:11:00:00:00:01", -55.0),
+            ("aa:11:00:00:00:02", -60.0),
+            ("aa:11:00:00:00:03", -65.0),
+            ("aa:11:00:00:00:04", -70.0),
+            ("aa:11:00:00:00:05", -75.0),
+        ]
+        # 3 stationary warmup scans across all 5 APs
+        for idx in range(3):
+            res = det.update(
+                10.0 + idx * 5.0,
+                {
+                    "source": "scan_results",
+                    "sensing_mode": "unassociated_scan",
+                    "scan_fresh": True,
+                    "scan_interval_s": 5.0,
+                    "ambient_bssids": [
+                        {"bssid": b, "rssi_dbm": r, "age": 1.0, "tsf": 1000 + idx * 5000000}
+                        for b, r in base_aps
+                    ],
+                },
+            )
+        self.assertEqual(res["state"], "STILL")
+
+        # 4th scan: only AP1 moves (-55 -> -60.164 -> sample var = 6.6667 dB^2 over 4 samples);
+        # AP2..AP5 remain completely stationary (0.0 dB^2).
+        # Old 5-AP average diluted 6.6667 / 5 = 1.3333 (< 1.5, STILL); peak scoring keeps 6.6667 -> MOTION.
+        perturbed_aps = [
+            ("aa:11:00:00:00:01", -60.164),
+            ("aa:11:00:00:00:02", -60.0),
+            ("aa:11:00:00:00:03", -65.0),
+            ("aa:11:00:00:00:04", -70.0),
+            ("aa:11:00:00:00:05", -75.0),
+        ]
+        res_motion = det.update(
+            25.0,
+            {
+                "source": "scan_results",
+                "sensing_mode": "unassociated_scan",
+                "scan_fresh": True,
+                "scan_interval_s": 5.0,
+                "ambient_bssids": [
+                    {"bssid": b, "rssi_dbm": r, "age": 1.0, "tsf": 1000 + 3 * 5000000}
+                    for b, r in perturbed_aps
+                ],
+            },
+        )
+        self.assertEqual(res_motion["state"], "MOTION")
+        self.assertEqual(res_motion["reason"], "VARIANCE_EXCEEDED")
+        self.assertGreater(res_motion["variance"], 6.0)
+
+    def test_end_to_end_daemon_bss_freshness_and_prima_fallback(self):
+        # Part A: BSS provides age/tsf -> stale rows skipped, fresh localized motion triggers MOTION
+        td = tempfile.mkdtemp(prefix="mlab_bss_e2e_")
+        self.addCleanup(shutil.rmtree, td, True)
+        sock_path = os.path.join(td, "wlan0")
+        missing_proc = os.path.join(td, "no_proc_wireless")
+        state_file = os.path.join(td, "wifi_motion_state.json")
+        events_file = os.path.join(td, "wifi_motion_events.jsonl")
+
+        aps = [
+            "aa:22:00:00:00:01",
+            "aa:22:00:00:00:02",
+            "aa:22:00:00:00:03",
+            "aa:22:00:00:00:04",
+            "aa:22:00:00:00:05",
+        ]
+        # Each frame: (rssis_dict, bss_meta_dict)
+        frames = [
+            ({a: -55 - i * 4 for i, a in enumerate(aps)}, {a: (1, 1000000) for a in aps}),
+            ({a: -55 - i * 4 for i, a in enumerate(aps)}, {a: (1, 6000000) for a in aps}),
+            ({a: -55 - i * 4 for i, a in enumerate(aps)}, {a: (1, 11000000) for a in aps}),
+            # Frame 3: All 5 APs stale (unchanged tsf=11000000, high age) with fake huge RSSI swings
+            ({a: -35 for a in aps}, {a: (12, 11000000) for a in aps}),
+            # Frame 4: Partial refresh (only AP1 & AP2 fresh; AP1 has localized -61 dBm perturbation)
+            (
+                {
+                    aps[0]: -61,
+                    aps[1]: -59,
+                    aps[2]: -63,
+                    aps[3]: -67,
+                    aps[4]: -71,
+                },
+                {
+                    aps[0]: (1, 16000000),
+                    aps[1]: (1, 16000000),
+                    aps[2]: (17, 11000000),
+                    aps[3]: (17, 11000000),
+                    aps[4]: (17, 11000000),
+                },
+            ),
+        ]
+        frame_idx = {"i": 0}
+
+        def handle_cmd(cmd: str):
+            idx = min(frame_idx["i"], len(frames) - 1)
+            rssis, meta = frames[idx]
+            if cmd == "SIGNAL_POLL":
+                return "RSSI=-9999\nLINKSPEED=0\n"
+            if cmd == "SCAN":
+                return "OK\n"
+            if cmd == "SCAN_RESULTS":
+                lines = ["bssid / frequency / signal level / flags / ssid"]
+                for a in aps:
+                    lines.append(f"{a}\t5180\t{rssis[a]}\t[WPA2-PSK-CCMP][ESS]\tAP")
+                return "\n".join(lines) + "\n"
+            if cmd.startswith("BSS "):
+                bssid = cmd.split(" ", 1)[1]
+                if bssid in meta:
+                    age_v, tsf_v = meta[bssid]
+                    return f"bssid={bssid}\nage={age_v}\ntsf={tsf_v:016d}\n"
+            return "FAIL\n"
+
+        server = FakeWpaServer(sock_path, handle_cmd)
+        server.start()
+        self.addCleanup(server.close)
+
+        clock = {"t": 100.0}
+        client = wml.WpaSignalClient(sock_path=sock_path, timeout_s=0.2, client_dir=td)
+        sampler = wml.RssiSampler(
+            wpa_client=client,
+            proc_wireless_path=missing_proc,
+            unassociated_scan_mode=True,
+            scan_interval_s=5.0,
+            monotonic_fn=lambda: clock["t"],
+            ambient_top_k=5,
+        )
+        detector = wml.MotionDetector(
+            wml.DetectorConfig(
+                ambient_warmup_samples=3,
+                ambient_short_window_s=25.0,
+                ambient_top_k=5,
+                scan_interval_s=5.0,
+            )
+        )
+        writer = wml.RotatingJsonlWriter(events_file, max_total_bytes=16384, backup_count=1)
+        daemon = wml.WifiMotionLabDaemon(
+            sampler=sampler,
+            detector=detector,
+            state_path=state_file,
+            events_writer=writer,
+            poll_hz=2.0,
+            monotonic_fn=lambda: clock["t"],
+        )
+        self.addCleanup(sampler.close)
+
+        for i in range(3):
+            frame_idx["i"] = i
+            doc = daemon.step()
+            clock["t"] += 5.0
+        self.assertEqual(doc["state"], "STILL")
+
+        # Frame 3: all stale -> stays STILL
+        frame_idx["i"] = 3
+        doc_stale = daemon.step()
+        self.assertEqual(doc_stale["state"], "STILL")
+        clock["t"] += 5.0
+
+        # Frame 4: partial fresh refresh with localized motion on AP1 -> MOTION
+        frame_idx["i"] = 4
+        doc_motion = daemon.step()
+        self.assertEqual(doc_motion["state"], "MOTION")
+        self.assertEqual(
+            [v["bssid"] for v in doc_motion["bssid_vectors"]],
+            [aps[1], aps[0]],
+        )
+
+        # Part B: Fallback path when BSS omits age and tsf (prima 3.18.140)
+        td_fb = tempfile.mkdtemp(prefix="mlab_bss_fb_")
+        self.addCleanup(shutil.rmtree, td_fb, True)
+        sock_fb = os.path.join(td_fb, "wlan0")
+        fb_step = {"i": 0}
+
+        def handle_prima_fallback(cmd: str):
+            if cmd == "SIGNAL_POLL":
+                return "RSSI=-9999\nLINKSPEED=0\n"
+            if cmd == "SCAN":
+                return "OK\n"
+            if cmd == "SCAN_RESULTS":
+                r0 = -62 if fb_step["i"] >= 3 else -55
+                lines = [
+                    "bssid / frequency / signal level / flags / ssid",
+                    f"{aps[0]}\t5180\t{r0}\t[WPA2-PSK-CCMP][ESS]\tAP1",
+                    f"{aps[1]}\t5180\t-60\t[WPA2-PSK-CCMP][ESS]\tAP2",
+                    f"{aps[2]}\t5180\t-65\t[WPA2-PSK-CCMP][ESS]\tAP3",
+                    f"{aps[3]}\t5180\t-70\t[WPA2-PSK-CCMP][ESS]\tAP4",
+                    f"{aps[4]}\t5180\t-75\t[WPA2-PSK-CCMP][ESS]\tAP5",
+                ]
+                return "\n".join(lines) + "\n"
+            if cmd.startswith("BSS "):
+                bssid = cmd.split(" ", 1)[1]
+                # No age or tsf lines at all
+                return f"bssid={bssid}\nfreq=5180\nlevel=-60\n"
+            return "FAIL\n"
+
+        srv_fb = FakeWpaServer(sock_fb, handle_prima_fallback)
+        srv_fb.start()
+        self.addCleanup(srv_fb.close)
+
+        clock_fb = {"t": 200.0}
+        client_fb = wml.WpaSignalClient(sock_path=sock_fb, timeout_s=0.2, client_dir=td_fb)
+        sampler_fb = wml.RssiSampler(
+            wpa_client=client_fb,
+            proc_wireless_path=missing_proc,
+            unassociated_scan_mode=True,
+            scan_interval_s=5.0,
+            monotonic_fn=lambda: clock_fb["t"],
+            ambient_top_k=5,
+        )
+        det_fb = wml.MotionDetector(
+            wml.DetectorConfig(
+                ambient_warmup_samples=3,
+                ambient_short_window_s=25.0,
+                ambient_top_k=5,
+                scan_interval_s=5.0,
+            )
+        )
+        daemon_fb = wml.WifiMotionLabDaemon(
+            sampler=sampler_fb,
+            detector=det_fb,
+            state_path=os.path.join(td_fb, "state.json"),
+            events_writer=wml.RotatingJsonlWriter(os.path.join(td_fb, "events.jsonl"), max_total_bytes=16384),
+            poll_hz=2.0,
+            monotonic_fn=lambda: clock_fb["t"],
+        )
+        self.addCleanup(sampler_fb.close)
+
+        for i in range(3):
+            fb_step["i"] = i
+            doc_fb = daemon_fb.step()
+            clock_fb["t"] += 5.0
+        self.assertEqual(doc_fb["state"], "STILL")
+        self.assertEqual(len(doc_fb["bssid_vectors"]), 5)
+
+        fb_step["i"] = 3
+        doc_fb_motion = daemon_fb.step()
+        self.assertEqual(doc_fb_motion["state"], "MOTION")
+
+
 if __name__ == "__main__":
     unittest.main()

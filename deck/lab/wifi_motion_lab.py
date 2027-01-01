@@ -189,6 +189,37 @@ def _coerce_freq_mhz(value: Any) -> Optional[int]:
     return freq if freq > 0 else None
 
 
+def _coerce_non_negative_float(value: Any) -> Optional[float]:
+    """Return non-negative finite float if valid, else None."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        raw = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(raw) or raw < 0.0:
+        return None
+    return raw
+
+
+def _coerce_non_negative_int(value: Any) -> Optional[int]:
+    """Return non-negative integer if valid (supports zero-padded decimal and 0x hex), else None."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value >= 0 else None
+    if isinstance(value, float):
+        return None
+    s = str(value).strip()
+    if not s:
+        return None
+    try:
+        parsed = int(s, 16) if s.lower().startswith("0x") else int(s, 10)
+    except ValueError:
+        return None
+    return parsed if parsed >= 0 else None
+
+
 def parse_signal_poll(raw: str) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
     """Parse wpa_supplicant SIGNAL_POLL output into a measured reading dict.
 
@@ -261,6 +292,37 @@ def parse_wpa_status(raw: str) -> Dict[str, Any]:
             out["bssid"] = v.lower()
         elif k == "wpa_state" and v:
             out["wpa_state"] = v.upper()
+    return out
+
+
+def parse_bss_info(raw: str) -> Dict[str, Any]:
+    """Parse wpa_supplicant BSS <bssid> output for age (seconds) and tsf (microseconds).
+
+    Never fabricates timestamps: missing, malformed, or negative fields are omitted.
+    """
+    if not raw or not raw.strip():
+        return {}
+    stripped = raw.strip()
+    if stripped.startswith(("ERR ", "FAIL", "UNKNOWN COMMAND")):
+        return {}
+
+    out: Dict[str, Any] = {}
+    for line in stripped.splitlines():
+        if "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        k = k.strip().lower()
+        v = v.strip()
+        if k == "bssid" and v and ":" in v and v.lower() != "00:00:00:00:00:00":
+            out["bssid"] = v.lower()
+        elif k == "age" and v:
+            age_val = _coerce_non_negative_float(v)
+            if age_val is not None:
+                out["age"] = age_val
+        elif k == "tsf" and v:
+            tsf_val = _coerce_non_negative_int(v)
+            if tsf_val is not None:
+                out["tsf"] = tsf_val
     return out
 
 
@@ -600,6 +662,18 @@ class WpaSignalClient:
             return None, err
         return parse_scan_results(raw), None
 
+    def query_bss(self, bssid: str) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+        """Query wpa_supplicant BSS <bssid> and parse age/tsf metadata."""
+        if not isinstance(bssid, str):
+            return None, "INVALID_BSSID"
+        norm_bssid = bssid.strip().lower()
+        if not norm_bssid or ":" not in norm_bssid or any(ch.isspace() for ch in norm_bssid):
+            return None, "INVALID_BSSID"
+        raw, err = self._send_command(f"BSS {norm_bssid}".encode("utf-8"), bufsize=65535)
+        if err is not None or raw is None:
+            return None, err
+        return parse_bss_info(raw), None
+
 
 class RssiSampler:
     """Polls SIGNAL_POLL + STATUS first, falls back to /proc/net/wireless,
@@ -614,13 +688,16 @@ class RssiSampler:
         unassociated_scan_mode: bool = False,
         scan_interval_s: float = DEFAULT_SCAN_INTERVAL_S,
         monotonic_fn: Callable[[], float] = time.monotonic,
+        ambient_top_k: int = DEFAULT_AMBIENT_TOP_K,
     ) -> None:
         validated_scan_interval_s = require_positive_float(scan_interval_s, "scan_interval_s")
+        validated_ambient_top_k = require_int(ambient_top_k, "ambient_top_k", min_value=1)
         self.wpa_client = wpa_client if wpa_client is not None else WpaSignalClient()
         self.proc_wireless_path = proc_wireless_path
         self.iface = iface
         self.unassociated_scan_mode = bool(unassociated_scan_mode)
         self.scan_interval_s = validated_scan_interval_s
+        self.ambient_top_k = validated_ambient_top_k
         self._monotonic = monotonic_fn
         self._last_scan_mono: Optional[float] = None
         self._last_ambient_rows: Optional[List[Dict[str, Any]]] = None
@@ -628,6 +705,50 @@ class RssiSampler:
     def close(self) -> None:
         if self.wpa_client is not None:
             self.wpa_client.close()
+
+    def _enrich_top_k_bss_freshness(
+        self,
+        rows: List[Dict[str, Any]],
+    ) -> List[Dict[str, Any]]:
+        """Query BSS <bssid> for at most ambient_top_k strongest rows to attach age and tsf.
+
+        Gracefully degrades when wpa_client lacks query_bss, when BSS returns FAIL,
+        or when prima omits age/tsf (never fabricates timestamps).
+        """
+        copied = [dict(r) if isinstance(r, dict) else r for r in rows]
+        query_bss_fn = getattr(self.wpa_client, "query_bss", None)
+        if not callable(query_bss_fn) or not copied:
+            return copied
+
+        def _row_rssi_key(item: Any) -> float:
+            if not isinstance(item, dict):
+                return -999.0
+            val = item.get("rssi_dbm")
+            if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val):
+                return float(val)
+            return -999.0
+
+        copied.sort(key=_row_rssi_key, reverse=True)
+        top_k_limit = min(max(1, self.ambient_top_k), MAX_BSSID_VECTORS)
+        queried = 0
+        for row in copied:
+            if queried >= top_k_limit:
+                break
+            if not isinstance(row, dict):
+                continue
+            bssid = row.get("bssid")
+            if not isinstance(bssid, str) or ":" not in bssid:
+                continue
+            queried += 1
+            bss_info, bss_err = query_bss_fn(bssid)
+            if bss_err in ("WPA_SOCKET_MOUNT_MISSING", "WPA_CTRL_UNRESPONSIVE"):
+                break
+            if isinstance(bss_info, dict):
+                if "age" in bss_info and bss_info["age"] is not None:
+                    row["age"] = bss_info["age"]
+                if "tsf" in bss_info and bss_info["tsf"] is not None:
+                    row["tsf"] = bss_info["tsf"]
+        return copied
 
     def _sample_unassociated_scan(self) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
         if self.wpa_client is None:
@@ -643,6 +764,7 @@ class RssiSampler:
                     "sensing_mode": "unassociated_scan",
                     "ambient_bssids": list(self._last_ambient_rows),
                     "scan_fresh": False,
+                    "scan_interval_s": self.scan_interval_s,
                 }, None
             return None, "SCAN_INTERVAL_WAIT"
 
@@ -658,12 +780,14 @@ class RssiSampler:
             self._last_ambient_rows = None
             return None, res_err or "WPA_SCAN_RESULTS_UNAVAILABLE"
 
-        self._last_ambient_rows = rows
+        enriched_rows = self._enrich_top_k_bss_freshness(rows)
+        self._last_ambient_rows = enriched_rows
         return {
             "source": "scan_results",
             "sensing_mode": "unassociated_scan",
-            "ambient_bssids": rows,
+            "ambient_bssids": enriched_rows,
             "scan_fresh": True,
+            "scan_interval_s": self.scan_interval_s,
         }, None
 
     def sample(self) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
@@ -788,6 +912,7 @@ class DetectorConfig:
     ambient_top_k: int = DEFAULT_AMBIENT_TOP_K
     ambient_warmup_samples: int = DEFAULT_AMBIENT_WARMUP_SAMPLES
     ambient_short_window_s: float = DEFAULT_AMBIENT_SHORT_WINDOW_S
+    scan_interval_s: float = DEFAULT_SCAN_INTERVAL_S
 
     def __post_init__(self) -> None:
         self.window_s = require_positive_float(self.window_s, "window_s")
@@ -809,6 +934,7 @@ class DetectorConfig:
         self.ambient_short_window_s = require_positive_float(
             self.ambient_short_window_s, "ambient_short_window_s"
         )
+        self.scan_interval_s = require_positive_float(self.scan_interval_s, "scan_interval_s")
 
 
 class MotionDetector:
@@ -842,6 +968,7 @@ class MotionDetector:
         self._last_roam_guard_active: Optional[bool] = None
         self._ambient_windows: Dict[str, Deque[Tuple[float, float]]] = {}
         self._ambient_ewmas: Dict[str, float] = {}
+        self._ambient_last_tsf: Dict[str, int] = {}
         self._last_ambient_result: Optional[Dict[str, Any]] = None
         self._ambient_warmup_latched: bool = False
 
@@ -855,6 +982,7 @@ class MotionDetector:
     def reset_ambient_windows(self) -> None:
         self._ambient_windows.clear()
         self._ambient_ewmas.clear()
+        self._ambient_last_tsf.clear()
         self._last_ambient_result = None
         self._ambient_warmup_latched = False
 
@@ -901,15 +1029,24 @@ class MotionDetector:
                 if "freq_mhz" in entry
                 else (entry.get("frequency_mhz") if "frequency_mhz" in entry else entry.get("freq"))
             )
+            age = _coerce_non_negative_float(entry.get("age"))
+            tsf = _coerce_non_negative_int(entry.get("tsf"))
             prev = valid_by_bssid.get(norm_bssid)
             if prev is None or rssi > prev["rssi_dbm"]:
                 valid_by_bssid[norm_bssid] = {
                     "bssid": norm_bssid,
                     "freq_mhz": freq_mhz,
                     "rssi_dbm": rssi,
+                    "age": age,
+                    "tsf": tsf,
                 }
-            elif rssi == prev["rssi_dbm"] and prev["freq_mhz"] is None and freq_mhz is not None:
-                prev["freq_mhz"] = freq_mhz
+            elif rssi == prev["rssi_dbm"]:
+                if prev["freq_mhz"] is None and freq_mhz is not None:
+                    prev["freq_mhz"] = freq_mhz
+                if prev["age"] is None and age is not None:
+                    prev["age"] = age
+                if prev["tsf"] is None and tsf is not None:
+                    prev["tsf"] = tsf
 
         valid_entries: List[Dict[str, Any]] = list(valid_by_bssid.values())
 
@@ -980,6 +1117,82 @@ class MotionDetector:
                 "reconnect_count": self._reconnect_count,
             }
 
+        # Sort strongest first and track up to K strongest ambient APs (bounded)
+        valid_entries.sort(key=lambda item: item["rssi_dbm"], reverse=True)
+        limit_k = min(max(MIN_AMBIENT_BSSIDS, int(self.cfg.ambient_top_k)), MAX_BSSID_VECTORS)
+        top_k = valid_entries[:limit_k]
+
+        # Filter out stale cached BSSID rows using BSS age (> scan_interval_s) or unchanged tsf.
+        # Falls back cleanly when prima omits age/tsf (neither field present -> row retained).
+        raw_scan_interval = reading.get("scan_interval_s")
+        max_age_s = self.cfg.scan_interval_s
+        if (
+            isinstance(raw_scan_interval, (int, float))
+            and not isinstance(raw_scan_interval, bool)
+            and math.isfinite(raw_scan_interval)
+            and raw_scan_interval > 0.0
+        ):
+            max_age_s = float(raw_scan_interval)
+
+        fresh_top_k: List[Dict[str, Any]] = []
+        stale_bssid_count = 0
+        for item in top_k:
+            bssid = item["bssid"]
+            age = item.get("age")
+            tsf = item.get("tsf")
+            is_stale = False
+            if age is not None and age > max_age_s:
+                is_stale = True
+            prev_tsf = self._ambient_last_tsf.get(bssid)
+            if tsf is not None:
+                if prev_tsf is not None and tsf <= prev_tsf:
+                    is_stale = True
+                elif prev_tsf is None or tsf > prev_tsf:
+                    # Keep bounded LRU of last observed TSF per BSSID
+                    self._ambient_last_tsf.pop(bssid, None)
+                    self._ambient_last_tsf[bssid] = tsf
+                    if len(self._ambient_last_tsf) > MAX_BSSID_VECTORS * 8:
+                        self._ambient_last_tsf.pop(next(iter(self._ambient_last_tsf)))
+            if is_stale:
+                stale_bssid_count += 1
+                continue
+            fresh_top_k.append(item)
+
+        if not fresh_top_k:
+            if self._last_ambient_result is not None:
+                held = dict(self._last_ambient_result)
+                held["prev_state"] = prev_state
+                held["state_changed"] = False
+                held["ambient_bssid_count"] = ambient_count
+                if isinstance(held.get("bssid_vectors"), list):
+                    held["bssid_vectors"] = [dict(v) for v in held["bssid_vectors"]]
+                return held
+            self._link_status = "STANDBY"
+            self._state = "STANDBY"
+            self._reason = "STALE_SCAN_WITHOUT_BASELINE"
+            return {
+                "state": self._state,
+                "prev_state": prev_state,
+                "state_changed": (self._state != prev_state or self._link_status != prev_link),
+                "link_status": self._link_status,
+                "reason": self._reason,
+                "source": "scan_results",
+                "sensing_mode": "unassociated_scan",
+                "bssid": None,
+                "roam_count": self.roam_count,
+                "ambient_bssid_count": ambient_count,
+                "rssi_dbm": None,
+                "ewma_dbm": None,
+                "variance": None,
+                "std_dbm": None,
+                "z_score": None,
+                "bssid_vectors": [],
+                "window_samples": 0,
+                "short_window_samples": 0,
+                "warmup_complete": False,
+                "reconnect_count": self._reconnect_count,
+            }
+
         reconnected = prev_link == "STANDBY"
         if reconnected:
             if self._had_live_before:
@@ -987,11 +1200,6 @@ class MotionDetector:
             self._had_live_before = True
 
         self._link_status = "LIVE"
-
-        # Sort strongest first and track up to K strongest ambient APs (bounded)
-        valid_entries.sort(key=lambda item: item["rssi_dbm"], reverse=True)
-        limit_k = min(max(MIN_AMBIENT_BSSIDS, int(self.cfg.ambient_top_k)), MAX_BSSID_VECTORS)
-        top_k = valid_entries[:limit_k]
 
         # Prune stale samples across all tracked ambient BSSIDs before capturing prior baselines
         cutoff = mono_ts - self.cfg.window_s
@@ -1007,7 +1215,7 @@ class MotionDetector:
 
         prev_ewmas: Dict[str, Optional[float]] = {}
         prior_vals_by_bssid: Dict[str, List[float]] = {}
-        for item in top_k:
+        for item in fresh_top_k:
             bssid = item["bssid"]
             rssi = item["rssi_dbm"]
             win = self._ambient_windows.setdefault(bssid, collections.deque())
@@ -1039,7 +1247,7 @@ class MotionDetector:
         total_full_samples = 0
         total_short_samples = 0
 
-        for item in top_k:
+        for item in fresh_top_k:
             bssid = item["bssid"]
             rssi = item["rssi_dbm"]
             freq_mhz = item.get("freq_mhz")
@@ -1102,7 +1310,7 @@ class MotionDetector:
                 }
             )
 
-        strongest = top_k[0]
+        strongest = fresh_top_k[0]
         strongest_rssi = strongest["rssi_dbm"]
         strongest_ewma = self._ambient_ewmas[strongest["bssid"]]
 
@@ -1134,7 +1342,8 @@ class MotionDetector:
             self._last_ambient_result = dict(out)
             return out
 
-        if len(per_bssid_vars) < MIN_AMBIENT_BSSIDS:
+        min_scored_bssids = 1 if stale_bssid_count > 0 else MIN_AMBIENT_BSSIDS
+        if len(per_bssid_vars) < min_scored_bssids:
             # Severe post-warmup stall: hold prior live state without reverting to WARMUP
             prior = self._last_ambient_result or {}
             out = {
@@ -1162,9 +1371,10 @@ class MotionDetector:
             self._last_ambient_result = dict(out)
             return out
 
-        agg_var = sum(per_bssid_vars) / len(per_bssid_vars)
+        # Peak perturbation scoring across fresh BSSIDs avoids diluting localized single-AP motion
+        agg_var = max(per_bssid_vars)
         agg_std = math.sqrt(agg_var)
-        agg_z = sum(per_bssid_abs_z) / len(per_bssid_abs_z)
+        agg_z = max(per_bssid_abs_z)
 
         enter_motion = (
             agg_var >= self.cfg.variance_threshold
@@ -2335,6 +2545,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         warmup_samples=args.warmup_samples,
         variance_threshold=args.variance_threshold,
         z_threshold=args.z_threshold,
+        scan_interval_s=args.scan_interval_s,
     )
     wpa_client = WpaSignalClient(sock_path=args.sock)
     sampler = RssiSampler(
@@ -2343,6 +2554,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         iface=args.iface,
         unassociated_scan_mode=args.unassociated_scan_mode,
         scan_interval_s=args.scan_interval_s,
+        ambient_top_k=cfg.ambient_top_k,
     )
     detector = MotionDetector(cfg)
     writer = RotatingJsonlWriter(
