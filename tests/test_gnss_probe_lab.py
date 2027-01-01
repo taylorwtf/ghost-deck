@@ -44,6 +44,7 @@ from deck.lab.gnss_probe.io_utils import (
 )
 from deck.lab.gnss_probe.modem_audit import find_diag_conflicts, run_modem_audit
 from deck.lab.gnss_probe.nmea_capture import (
+    DEFAULT_GSV_TTL_S,
     GnssFixAggregator,
     PosixSerialReader,
     SelfHealingGnssCapture,
@@ -53,6 +54,7 @@ from deck.lab.gnss_probe.nmea_capture import (
     UBX_ID_NAV_SAT,
     UBX_ID_NAV_SVINFO,
     UBX_NAV_PVT_LEN,
+    _utc_hms_to_seconds,
     build_ubx_frame,
     compute_nmea_checksum,
     demux_gnss_stream,
@@ -423,6 +425,136 @@ class TestNmeaAndUbxParsing(unittest.TestCase):
             # 3rd fix: UBX NAV-PVT with NAV-SVINFO mean (37+41)/2 = 39.0
             self.assertEqual(emitted[2]["state"], STATE_LIVE_USB_UBX)
             self.assertAlmostEqual(emitted[2]["cn0"], 39.0, places=2)
+
+    def test_gsv_ttl_pruning_expires_stale_talkers_and_preserves_ubx_cn0(self) -> None:
+        glgsv = make_nmea("GLGSV,1,1,01,65,45,120,42")
+        gpgsv_a = make_nmea("GPGSV,1,1,01,02,55,070,36")
+        gpgsv_b = make_nmea("GPGSV,1,1,01,02,55,070,34")
+        gga = make_nmea("GPGGA,123520,3746.4940,N,12225.1640,W,1,08,0.9,15.4,M,-30.0,M,,")
+
+        agg = GnssFixAggregator(device="/dev/ttyACM0")
+        self.assertEqual(agg.gsv_ttl_s, DEFAULT_GSV_TTL_S)
+        agg.feed_nmea_line(glgsv, now_ts=1000.0)
+        self.assertAlmostEqual(agg.cn0_mean, 42.0, places=2)
+        self.assertEqual(agg.cn0_sv_count, 1)
+
+        # At exact TTL boundary (delta == gsv_ttl_s), bucket is still valid
+        rec_boundary = agg.feed_nmea_line(gga, now_ts=1000.0 + DEFAULT_GSV_TTL_S)
+        self.assertIsNotNone(rec_boundary)
+        self.assertAlmostEqual(rec_boundary["cn0"], 42.0, places=2)
+        self.assertEqual(rec_boundary["cn0_sv_count"], 1)
+
+        # Past TTL, GLGSV expires and resets C/N0 to None / 0 (ZERO-MOCK)
+        rec_expired = agg.feed_nmea_line(gga, now_ts=1000.0 + DEFAULT_GSV_TTL_S + 1.0)
+        self.assertIsNotNone(rec_expired)
+        self.assertIsNone(rec_expired["cn0"])
+        self.assertEqual(rec_expired["cn0_sv_count"], 0)
+        self.assertEqual(agg._gsv_cn0_by_talker, {})
+        self.assertEqual(agg._gsv_ts_by_talker, {})
+        self.assertEqual(agg._gsv_partial, {})
+
+        # Multi-talker: GLGSV expires when GPGSV updates later
+        agg.feed_nmea_line(glgsv, now_ts=2000.0)
+        agg.feed_nmea_line(gpgsv_a, now_ts=2010.0)
+        self.assertAlmostEqual(agg.cn0_mean, 39.0, places=2)
+        self.assertEqual(agg.cn0_sv_count, 2)
+        agg.feed_nmea_line(gpgsv_b, now_ts=2016.0)
+        self.assertAlmostEqual(agg.cn0_mean, 34.0, places=2)
+        self.assertEqual(agg.cn0_sv_count, 1)
+        self.assertNotIn("GL", agg._gsv_cn0_by_talker)
+
+        # Signed TTL comparison does not expire fresh GSV on backward clock step
+        rec_backward = agg.feed_nmea_line(gga, now_ts=1900.0)
+        self.assertIsNotNone(rec_backward)
+        self.assertAlmostEqual(rec_backward["cn0"], 34.0, places=2)
+        self.assertEqual(rec_backward["cn0_sv_count"], 1)
+
+        # Empty GSV cache does not overwrite UBX C/N0 on GGA
+        ubx_agg = GnssFixAggregator(device="/dev/ttyACM0")
+        sat_parsed = parse_ubx_nav_sat(make_ubx_nav_sat_bytes([40, 44]))
+        self.assertIsNotNone(sat_parsed)
+        ubx_agg.feed_ubx_nav_sat(sat_parsed)
+        rec_ubx = ubx_agg.feed_nmea_line(gga, now_ts=5000.0)
+        self.assertIsNotNone(rec_ubx)
+        self.assertAlmostEqual(rec_ubx["cn0"], 42.0, places=2)
+        self.assertEqual(rec_ubx["cn0_sv_count"], 2)
+
+    def test_rmc_void_suppression_correlates_utc_epochs_and_midnight_rollover(self) -> None:
+        # Helper unit checks including leap second clamping
+        self.assertEqual(_utc_hms_to_seconds("00:00:00"), 0)
+        self.assertEqual(_utc_hms_to_seconds("23:59:59"), 86399)
+        self.assertEqual(_utc_hms_to_seconds("23:59:60"), 86399)
+        self.assertIsNone(_utc_hms_to_seconds(None))
+        self.assertIsNone(_utc_hms_to_seconds(""))
+        self.assertIsNone(_utc_hms_to_seconds("24:00:00"))
+        self.assertIsNone(_utc_hms_to_seconds("bad"))
+
+        # Void GPRMC at 12:35:19 does NOT suppress valid GPGGA at 12:35:20
+        agg = GnssFixAggregator(device="/dev/ttyACM0")
+        rmc_void_19 = make_nmea("GPRMC,123519,V,,,,,,,181226,,,N")
+        gga_valid_20 = make_nmea("GPGGA,123520,3746.4940,N,12225.1640,W,1,08,0.9,15.4,M,-30.0,M,,")
+        agg.feed_nmea_line(rmc_void_19, now_ts=1700000000.0)
+        rec_live = agg.feed_nmea_line(gga_valid_20, now_ts=1700000001.0)
+        self.assertIsNotNone(rec_live)
+        self.assertEqual(rec_live["state"], STATE_LIVE_USB_NMEA)
+        self.assertTrue(rec_live["fix_valid"])
+        self.assertAlmostEqual(rec_live["lat"], 37.7749, places=4)
+
+        # Void GPRMC at 12:35:20 (same epoch) DOES suppress GPGGA at 12:35:20
+        rmc_void_20 = make_nmea("GPRMC,123520,V,,,,,,,181226,,,N")
+        agg.feed_nmea_line(rmc_void_20, now_ts=1700000001.0)
+        rec_same = agg.feed_nmea_line(gga_valid_20, now_ts=1700000001.5)
+        self.assertIsNotNone(rec_same)
+        self.assertEqual(rec_same["state"], STATE_STANDBY_NO_FIX)
+        self.assertFalse(rec_same["fix_valid"])
+        self.assertIsNone(rec_same["lat"])
+        self.assertIsNone(rec_same["lon"])
+        self.assertIsNone(rec_same["alt"])
+
+        # Void GPRMC at 12:35:21 (newer epoch) DOES suppress GPGGA at 12:35:20
+        rmc_void_21 = make_nmea("GPRMC,123521,V,,,,,,,181226,,,N")
+        agg.feed_nmea_line(rmc_void_21, now_ts=1700000002.0)
+        rec_newer = agg.feed_nmea_line(gga_valid_20, now_ts=1700000002.1)
+        self.assertIsNotNone(rec_newer)
+        self.assertEqual(rec_newer["state"], STATE_STANDBY_NO_FIX)
+        self.assertFalse(rec_newer["fix_valid"])
+
+        # Midnight rollover: void RMC at 23:59:59 does NOT suppress valid GGA at 00:00:00
+        rmc_void_pre_midnight = make_nmea("GPRMC,235959,V,,,,,,,181226,,,N")
+        gga_valid_midnight = make_nmea(
+            "GPGGA,000000,3746.4940,N,12225.1640,W,1,08,0.9,15.4,M,-30.0,M,,"
+        )
+        agg.feed_nmea_line(rmc_void_pre_midnight, now_ts=1700000010.0)
+        rec_midnight = agg.feed_nmea_line(gga_valid_midnight, now_ts=1700000011.0)
+        self.assertIsNotNone(rec_midnight)
+        self.assertEqual(rec_midnight["state"], STATE_LIVE_USB_NMEA)
+        self.assertTrue(rec_midnight["fix_valid"])
+
+        # Reverse midnight rollover: void RMC at 00:00:00 DOES suppress GGA at 23:59:59
+        rmc_void_midnight = make_nmea("GPRMC,000000,V,,,,,,,191226,,,N")
+        gga_valid_pre_midnight = make_nmea(
+            "GPGGA,235959,3746.4940,N,12225.1640,W,1,08,0.9,15.4,M,-30.0,M,,"
+        )
+        agg.feed_nmea_line(rmc_void_midnight, now_ts=1700000012.0)
+        rec_pre_midnight = agg.feed_nmea_line(gga_valid_pre_midnight, now_ts=1700000012.1)
+        self.assertIsNotNone(rec_pre_midnight)
+        self.assertEqual(rec_pre_midnight["state"], STATE_STANDBY_NO_FIX)
+        self.assertFalse(rec_pre_midnight["fix_valid"])
+
+        # Untimestamped cold-start void RMC does NOT suppress timestamped valid GGA
+        rmc_cold_void = make_nmea("GPRMC,,V,,,,,,,,,,N")
+        agg.feed_nmea_line(rmc_cold_void, now_ts=1700000020.0)
+        rec_after_cold = agg.feed_nmea_line(gga_valid_20, now_ts=1700000021.0)
+        self.assertIsNotNone(rec_after_cold)
+        self.assertEqual(rec_after_cold["state"], STATE_LIVE_USB_NMEA)
+        self.assertTrue(rec_after_cold["fix_valid"])
+
+        # Void RMC suppresses a valid GGA lacking utc_hms
+        gga_no_time = make_nmea("GPGGA,,3746.4940,N,12225.1640,W,1,08,0.9,15.4,M,-30.0,M,,")
+        rec_no_time = agg.feed_nmea_line(gga_no_time, now_ts=1700000022.0)
+        self.assertIsNotNone(rec_no_time)
+        self.assertEqual(rec_no_time["state"], STATE_STANDBY_NO_FIX)
+        self.assertFalse(rec_no_time["fix_valid"])
 
 
 class TestOptInLockAndPreflight(unittest.TestCase):

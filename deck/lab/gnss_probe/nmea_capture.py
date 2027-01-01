@@ -638,15 +638,39 @@ def demux_gnss_stream(buf: bytearray) -> List[Tuple[str, Any]]:
 # ---------------------------------------------------------------------------
 
 
+DEFAULT_GSV_TTL_S = 15.0
+
+
+def _utc_hms_to_seconds(utc_hms: Optional[str]) -> Optional[int]:
+    """Convert normalized ``HH:MM:SS`` UTC time to seconds since midnight (0..86399)."""
+    if not utc_hms:
+        return None
+    parts = utc_hms.split(":")
+    if len(parts) != 3:
+        return None
+    try:
+        hh, mm, ss = int(parts[0]), int(parts[1]), int(parts[2])
+    except ValueError:
+        return None
+    if not (0 <= hh <= 23 and 0 <= mm <= 59 and 0 <= ss <= 60):
+        return None
+    if ss == 60:
+        ss = 59
+    return hh * 3600 + mm * 60 + ss
+
+
 @dataclass
 class GnssFixAggregator:
     """Combines NMEA GGA/GSV/RMC and UBX NAV-PVT into verified fix records."""
 
     device: Optional[str] = None
+    gsv_ttl_s: float = DEFAULT_GSV_TTL_S
     _gsv_partial: Dict[str, List[int]] = field(default_factory=dict)
     _gsv_cn0_by_talker: Dict[str, List[int]] = field(default_factory=dict)
+    _gsv_ts_by_talker: Dict[str, float] = field(default_factory=dict)
     _last_rmc_date: Optional[str] = None
     _last_rmc_valid: Optional[bool] = None
+    _last_rmc_utc_hms: Optional[str] = None
     _last_rmc_utc_time: Optional[str] = None
     _last_cn0_mean: Optional[float] = None
     _last_cn0_sv_count: int = 0
@@ -663,6 +687,23 @@ class GnssFixAggregator:
         else:
             self._last_cn0_mean = None
             self._last_cn0_sv_count = 0
+
+    def _prune_stale_gsv(self, now_ts: float) -> None:
+        """Drop expired per-talker GSV buckets and recompute C/N0 only if any expired."""
+        if not self._gsv_ts_by_talker:
+            return
+        expired = [
+            talker
+            for talker, updated_ts in self._gsv_ts_by_talker.items()
+            if (now_ts - updated_ts) > self.gsv_ttl_s
+        ]
+        if not expired:
+            return
+        for talker in expired:
+            self._gsv_cn0_by_talker.pop(talker, None)
+            self._gsv_ts_by_talker.pop(talker, None)
+            self._gsv_partial.pop(talker, None)
+        self._recompute_cn0()
 
     @property
     def cn0_mean(self) -> Optional[float]:
@@ -698,7 +739,10 @@ class GnssFixAggregator:
                 if c is not None and c > 0:
                     bucket.append(int(c))
             if parsed["msg_num"] >= parsed["total_msgs"]:
+                ts = time.time() if now_ts is None else now_ts
                 self._gsv_cn0_by_talker[talker] = list(bucket)
+                self._gsv_ts_by_talker[talker] = ts
+                self._prune_stale_gsv(ts)
                 self._recompute_cn0()
             return None
 
@@ -707,6 +751,7 @@ class GnssFixAggregator:
             if parsed is None:
                 return None
             self._last_rmc_valid = bool(parsed["fix_valid"])
+            self._last_rmc_utc_hms = parsed["utc_hms"]
             if parsed["utc_date"]:
                 self._last_rmc_date = parsed["utc_date"]
             if parsed["utc_time"]:
@@ -718,6 +763,7 @@ class GnssFixAggregator:
             if parsed is None:
                 return None
             ts = time.time() if now_ts is None else now_ts
+            self._prune_stale_gsv(ts)
             utc_time: Optional[str] = None
             if self._last_rmc_date and parsed["utc_hms"]:
                 utc_time = f"{self._last_rmc_date}T{parsed['utc_hms']}Z"
@@ -725,9 +771,18 @@ class GnssFixAggregator:
                 utc_time = self._last_rmc_utc_time
 
             fix_valid = bool(parsed["fix_valid"])
-            if self._last_rmc_valid is False:
-                # RMC explicitly reports void ('V') — do not emit a live fix
-                fix_valid = False
+            if fix_valid and self._last_rmc_valid is False:
+                # RMC explicitly reports void ('V') — suppress only if same-epoch
+                # or newer than GGA, or when GGA lacks a UTC timestamp.
+                gga_sec = _utc_hms_to_seconds(parsed["utc_hms"])
+                if gga_sec is None:
+                    fix_valid = False
+                else:
+                    rmc_sec = _utc_hms_to_seconds(self._last_rmc_utc_hms)
+                    if rmc_sec is not None:
+                        delta = (rmc_sec - gga_sec + 43200) % 86400 - 43200
+                        if delta >= 0:
+                            fix_valid = False
 
             if fix_valid:
                 return {
