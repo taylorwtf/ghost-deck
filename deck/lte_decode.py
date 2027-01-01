@@ -242,19 +242,19 @@ def qc_ts(q, leap_seconds=None):
     return (q >> 20) / 50.0 + QC_EPOCH - leap + (q & 0xFFFFF) / (0x100000 * 50.0)
 
 CH_BCCH_BCH, CH_BCCH_DLSCH, CH_PCCH, CH_CCCH, CH_DL_DCCH = 0x2d, 0x2e, 0x2f, 0x30, 0x31
-CH_NAMES = {CH_BCCH_BCH: "BCCH_BCH", CH_BCCH_DLSCH: "BCCH_DL_SCH",
-            CH_PCCH: "PCCH", CH_CCCH: "DL_CCCH", CH_DL_DCCH: "DL_DCCH"}
+CH_NAMES = {CH_BCCH_BCH: "BCCH_BCH_NB", CH_BCCH_DLSCH: "BCCH_DL_SCH_NB",
+            CH_PCCH: "PCCH_NB", CH_CCCH: "DL_CCCH_NB", CH_DL_DCCH: "DL_DCCH_NB"}
 
 # Qualcomm 0xB0C0 LTE RRC OTA channel tables matching qcsuper
 # (deck/lte/qcsuper/src/qcsuper/protocol/log_types.py & modules/pcap_dump.py)
 _LTE_CH_NB = {
-    45: "BCCH_BCH",
-    46: "BCCH_DL_SCH",
-    47: "PCCH",
-    48: "DL_CCCH",
-    49: "DL_DCCH",
-    50: "UL_CCCH",
-    52: "UL_DCCH",
+    45: "BCCH_BCH_NB",
+    46: "BCCH_DL_SCH_NB",
+    47: "PCCH_NB",
+    48: "DL_CCCH_NB",
+    49: "DL_DCCH_NB",
+    50: "UL_CCCH_NB",
+    52: "UL_DCCH_NB",
 }
 _LTE_CH_V9 = {
     8: "BCCH_BCH",
@@ -349,9 +349,18 @@ def _exit_code_for_result(res):
 
 import copy
 _rspec = None
+_nbiot_rspec = None
 _rrc_cache = {}
-def _rrc_spec():
-    global _rspec
+def _rrc_spec(nbiot=False):
+    global _rspec, _nbiot_rspec
+    if nbiot:
+        if _nbiot_rspec is None:
+            try:
+                from pycrate_asn1dir import RRCLTE as _R
+                _nbiot_rspec = _R.NBIOT_RRC_Definitions()
+            except Exception:
+                _nbiot_rspec = False
+        return _nbiot_rspec
     if _rspec is None:
         try:
             from pycrate_asn1dir import RRCLTE as _R
@@ -360,20 +369,23 @@ def _rrc_spec():
             _rspec = False
     return _rspec
 
-def _adec(cls_name, b, maxoff=3):
-    sp = _rrc_spec()
+def _adec(cls_name, b, maxoff=1, nbiot=None):
+    if nbiot is None:
+        nbiot = cls_name.endswith("_NB")
+    sp = _rrc_spec(nbiot=nbiot)
     if not sp:
         return None
-    v = _rrc_cache.get(cls_name)
+    cache_key = ("nb", cls_name) if nbiot else cls_name
+    v = _rrc_cache.get(cache_key)
     if v is None:
         cls = getattr(sp, cls_name, None)
         if cls is None:
             return None
         v = copy.deepcopy(cls)
-        _rrc_cache[cls_name] = v
+        _rrc_cache[cache_key] = v
     for o in range(0, maxoff):
         bb = b[o:]
-        if len(bb) < 3:
+        if not bb:
             continue
         try:
             v.reset_val()
@@ -403,6 +415,33 @@ def mib_facts(val):
             "siunchanged": m.get("systemInfoUnchanged-BR-r15"),
             "part_earfcn": str(pe_s)}
 
+def mib_nb_facts(val):
+    if not isinstance(val, dict):
+        return None
+    m = val.get("message")
+    if not isinstance(m, dict):
+        return None
+    op = m.get("operationModeInfo-r13")
+    if isinstance(op, tuple) and op:
+        op_mode = op[0]
+    elif isinstance(op, str):
+        op_mode = op
+    elif isinstance(op, dict) and op:
+        op_mode = next(iter(op))
+    else:
+        op_mode = None
+    pe = m.get("partEARFCN-r17")
+    pe_s = pe[1] if isinstance(pe, tuple) and len(pe) >= 2 else pe
+    pe_s = _bitstr_val(pe_s)
+    return {
+        "rat": "NB-IoT",
+        "sched_sib1": m.get("schedulingInfoSIB1-r13"),
+        "si_value_tag": m.get("systemInfoValueTag-r13"),
+        "op_mode": op_mode,
+        "ab_enabled": m.get("ab-Enabled-r13"),
+        "part_earfcn": None if pe_s is None else str(pe_s),
+    }
+
 def page_count(val):
     if not isinstance(val, dict):
         return 0
@@ -411,6 +450,16 @@ def page_count(val):
     if not isinstance(p, dict):
         return 0
     recs = p.get("pagingRecordList")
+    return len(recs) if isinstance(recs, list) else 0
+
+def page_nb_count(val):
+    if not isinstance(val, dict):
+        return 0
+    c1 = _choice_get(val.get("message"), "c1")
+    p = _choice_get(c1, "paging-r13")
+    if not isinstance(p, dict):
+        return 0
+    recs = p.get("pagingRecordList-r13")
     return len(recs) if isinstance(recs, list) else 0
 
 def parse_ext(payload):
@@ -452,8 +501,8 @@ def parse_ext(payload):
     return phy, freq, sfn, chtype, body, ev
 
 
-def dispatch_rrc_ota(body, qc_ts_raw, now=None, adec_fn=None, dl_sch_fn=None):
-    """Parse and strictly dispatch a 0xB0C0 LTE RRC OTA frame by resolved logical channel."""
+def dispatch_rrc_ota(body, qc_ts_raw, now=None, adec_fn=None, dl_sch_fn=None, dl_sch_nb_fn=None):
+    """Parse and strictly dispatch a 0xB0C0 LTE/NB-IoT RRC OTA frame by resolved logical channel."""
     pr = parse_ext(body)
     if not pr:
         return None
@@ -463,29 +512,57 @@ def dispatch_rrc_ota(body, qc_ts_raw, now=None, adec_fn=None, dl_sch_fn=None):
         return None
     if now is None:
         now = time.time()
-    if adec_fn is None:
-        adec_fn = _adec
-    if dl_sch_fn is None:
-        dl_sch_fn = dl_sch_facts
+    use_adec = _adec if adec_fn is None else adec_fn
+    is_nb = ch_name.endswith("_NB")
+    rat = "NB-IoT" if is_nb else "E-UTRA"
     rec = {"pci": phy, "earfcn": freq, "src": "diag", "ch": ch_name, "t": now}
+    if is_nb:
+        rec["rat"] = "NB-IoT"
     mib_obs = None
     pages = 0
     page_recs = 0
     sib1_row = None
     if msg:
         if ch_name == "BCCH_BCH":
-            v = adec_fn("BCCH_BCH_Message", msg, 2)
+            v = use_adec("BCCH_BCH_Message", msg, 1)
             if v:
                 mfp = mib_facts(v)
                 if mfp:
                     mib_obs = (qc_ts(qc_ts_raw), mfp)
         elif ch_name == "PCCH":
-            v = adec_fn("PCCH_Message", msg, 2)
+            v = use_adec("PCCH_Message", msg, 1)
             if v:
                 pages = 1
                 page_recs = page_count(v)
         elif ch_name == "BCCH_DL_SCH":
-            f2 = dl_sch_fn(msg)
+            if dl_sch_fn is not None:
+                f2 = dl_sch_fn(msg)
+            elif dl_sch_facts is _default_dl_sch_facts and use_adec is not _adec:
+                f2 = dl_sch_facts(msg, adec_fn=use_adec)
+            else:
+                f2 = dl_sch_facts(msg)
+            if f2:
+                rec.update(f2)
+                if f2.get("cell_id") is not None:
+                    sib1_row = (now, phy, freq, json.dumps(f2))
+        elif ch_name == "BCCH_BCH_NB":
+            v = use_adec("BCCH_BCH_Message_NB", msg, 1)
+            if v:
+                mfp = mib_nb_facts(v)
+                if mfp:
+                    mib_obs = (qc_ts(qc_ts_raw), mfp)
+        elif ch_name == "PCCH_NB":
+            v = use_adec("PCCH_Message_NB", msg, 1)
+            if v:
+                pages = 1
+                page_recs = page_nb_count(v)
+        elif ch_name == "BCCH_DL_SCH_NB":
+            if dl_sch_nb_fn is not None:
+                f2 = dl_sch_nb_fn(msg)
+            elif dl_sch_nb_facts is _default_dl_sch_nb_facts and use_adec is not _adec:
+                f2 = dl_sch_nb_facts(msg, adec_fn=use_adec)
+            else:
+                f2 = dl_sch_nb_facts(msg)
             if f2:
                 rec.update(f2)
                 if f2.get("cell_id") is not None:
@@ -497,6 +574,7 @@ def dispatch_rrc_ota(body, qc_ts_raw, now=None, adec_fn=None, dl_sch_fn=None):
         "ev": ev,
         "chtype": chtype,
         "ch": ch_name,
+        "rat": rat,
         "rec": rec,
         "mib": mib_obs,
         "pages": pages,
@@ -586,15 +664,112 @@ def _dl_sch_facts_from_val(v):
         pass
     return None
 
-def dl_sch_facts(msg):
-    # strict UPER BCCH_DL_SCH -> SIB1 / SI identity facts, else None
+def dl_sch_facts(msg, adec_fn=None):
+    # strict offset-0 UPER BCCH_DL_SCH -> SIB1 / SI identity facts, else None
     try:
-        v = _adec("BCCH_DL_SCH_Message", msg, 2)
+        v = (_adec if adec_fn is None else adec_fn)("BCCH_DL_SCH_Message", msg, 1)
         if not v:
             return None
         return _dl_sch_facts_from_val(v)
     except Exception:
         return None
+
+
+_default_dl_sch_facts = dl_sch_facts
+
+
+def _extract_sib1_nb_fields(s1):
+    if not isinstance(s1, dict):
+        return None
+    cari = s1.get("cellAccessRelatedInfo-r13")
+    if not isinstance(cari, dict):
+        cari = {}
+    cell_id = _bitstr_val(cari.get("cellIdentity-r13"))
+    tac = _bitstr_val(cari.get("trackingAreaCode-r13"))
+    plmn_list = cari.get("plmn-IdentityList-r13")
+    pl = {}
+    if isinstance(plmn_list, list) and plmn_list:
+        first = plmn_list[0]
+        if isinstance(first, dict):
+            inner = first.get("plmn-Identity-r13")
+            if not isinstance(inner, dict):
+                inner = first.get("plmn-Identity")
+            pl = inner if isinstance(inner, dict) else first
+    out = {
+        "cell_id": cell_id,
+        "tac": tac,
+        "mcc": pl.get("mcc"),
+        "mnc": pl.get("mnc"),
+    }
+    if any(v is not None for v in out.values()):
+        out["rat"] = "NB-IoT"
+        return out
+    return None
+
+
+def _si_nb_items_from_c1(c1):
+    si = _choice_get(c1, "systemInformation-r13")
+    if not isinstance(si, dict):
+        return []
+    ce = si.get("criticalExtensions")
+    r13 = _choice_get(ce, "systemInformation-r13")
+    if r13 is None:
+        r13 = _choice_get(_choice_get(ce, "c1"), "systemInformation-r13")
+    if not isinstance(r13, dict):
+        return []
+    items = r13.get("sib-TypeAndInfo-r13")
+    return items if isinstance(items, list) else []
+
+
+def sib1_nb_facts(top):
+    if not isinstance(top, dict):
+        return None
+    try:
+        c1 = _choice_get(top.get("message"), "c1")
+        s1 = _choice_get(c1, "systemInformationBlockType1-r13")
+        out = _extract_sib1_nb_fields(s1)
+        if out:
+            return out
+    except Exception:
+        pass
+    return None
+
+
+def _dl_sch_nb_facts_from_val(v):
+    if not isinstance(v, dict):
+        return None
+    f = sib1_nb_facts(v)
+    if f is not None:
+        return f
+    try:
+        c1 = _choice_get(v.get("message"), "c1")
+        items = _si_nb_items_from_c1(c1)
+        si_types = []
+        for item in items:
+            if isinstance(item, tuple) and len(item) == 2 and isinstance(item[0], str):
+                if item[0].lower().startswith("sib"):
+                    si_types.append(item[0])
+            elif isinstance(item, dict):
+                si_types.extend(k for k in item if isinstance(k, str) and k.lower().startswith("sib"))
+        if si_types:
+            return {"rat": "NB-IoT", "si_types": sorted(set(si_types))}
+    except Exception:
+        pass
+    return None
+
+
+def dl_sch_nb_facts(msg, adec_fn=None):
+    # strict offset-0 UPER BCCH_DL_SCH_NB -> SIB1-NB / SI-NB identity facts, else None
+    try:
+        v = (_adec if adec_fn is None else adec_fn)("BCCH_DL_SCH_Message_NB", msg, 1)
+        if not v:
+            return None
+        return _dl_sch_nb_facts_from_val(v)
+    except Exception:
+        return None
+
+
+_default_dl_sch_nb_facts = dl_sch_nb_facts
 
 def sib1_facts(top):
     if not isinstance(top, dict):
@@ -813,8 +988,13 @@ def _decode_once_locked():
         mibs_by_node = collections.defaultdict(list)
         mib_total = 0
         last_mib_cell = None
+        last_nb_mib_cell = None
         pages = 0
         page_recs = 0
+        eutra_pages = 0
+        eutra_page_recs = 0
+        nb_pages = 0
+        nb_page_recs = 0
         pages_by_node = collections.defaultdict(lambda: [0, 0])
         sib1_rows = []
         manifest_rows = []
@@ -882,22 +1062,34 @@ def _decode_once_locked():
                         if -140 <= rssi <= -20:
                             phy_samples_by_node[ring_node].append((qc_ts(q), rssi, ring_node))
                     if lt == LOG_PCCH_V9:
-                        v = _adec("PCCH_Message", body, 2)
+                        v = _adec("PCCH_Message", body, 1)
                         if v:
                             pc = page_count(v)
                             pages += 1
                             page_recs += pc
+                            eutra_pages += 1
+                            eutra_page_recs += pc
                             pages_by_node[ring_node][0] += 1
                             pages_by_node[ring_node][1] += pc
                     if lt == LOG_RRC_OTA and len(body) == ln - 12:
                         dispatched = dispatch_rrc_ota(body, struct.unpack("<Q", h[4:12])[0])
                         if dispatched:
                             if dispatched["mib"] is not None:
-                                mibs_by_node[ring_node].append((dispatched["mib"][0], dispatched["mib"][1], ring_node))
-                                last_mib_cell = (dispatched["phy"], dispatched["freq"])
+                                mib_ts, mib_fp = dispatched["mib"]
+                                mibs_by_node[ring_node].append((mib_ts, mib_fp, ring_node))
+                                if mib_fp.get("rat") == "NB-IoT":
+                                    last_nb_mib_cell = (dispatched["phy"], dispatched["freq"])
+                                else:
+                                    last_mib_cell = (dispatched["phy"], dispatched["freq"])
                             if dispatched["pages"]:
                                 pages += dispatched["pages"]
                                 page_recs += dispatched["page_recs"]
+                                if dispatched.get("rat") == "NB-IoT":
+                                    nb_pages += dispatched["pages"]
+                                    nb_page_recs += dispatched["page_recs"]
+                                else:
+                                    eutra_pages += dispatched["pages"]
+                                    eutra_page_recs += dispatched["page_recs"]
                                 pages_by_node[ring_node][0] += dispatched["pages"]
                                 pages_by_node[ring_node][1] += dispatched["page_recs"]
                             if dispatched["sib1_row"] is not None:
@@ -960,16 +1152,32 @@ def _decode_once_locked():
             for node_mibs in mibs_by_node.values():
                 mib_rows.extend((t, json.dumps(f), nid) for t, f, nid in node_mibs[-40:])
                 all_mibs.extend(node_mibs)
-            fp = all_mibs[-1][1]
-            mib_payload = {"ts": time.time(), "last": fp,
-                           "fps": [f for _, f, _ in all_mibs][-20:]}
-            if last_mib_cell is not None:
-                mib_payload["pci"] = last_mib_cell[0]
-                mib_payload["earfcn"] = last_mib_cell[1]
+            eutra_mibs = [m for m in all_mibs if m[1].get("rat") != "NB-IoT"]
+            nb_mibs = [m for m in all_mibs if m[1].get("rat") == "NB-IoT"]
+            mib_payload = {"ts": time.time()}
+            if eutra_mibs:
+                fp = eutra_mibs[-1][1]
+                mib_payload["last"] = fp
+                mib_payload["fps"] = [f for _, f, _ in eutra_mibs][-20:]
+                if last_mib_cell is not None:
+                    mib_payload["pci"] = last_mib_cell[0]
+                    mib_payload["earfcn"] = last_mib_cell[1]
+            if nb_mibs:
+                fp_nb = nb_mibs[-1][1]
+                mib_payload["last_nb"] = fp_nb
+                mib_payload["fps_nb"] = [f for _, f, _ in nb_mibs][-20:]
+                if last_nb_mib_cell is not None:
+                    mib_payload["pci_nb"] = last_nb_mib_cell[0]
+                    mib_payload["earfcn_nb"] = last_nb_mib_cell[1]
             atomic_write_json(MIB_F, mib_payload)
             for r in known.values():
-                r["mib"] = fp
-                r["mib_t"] = all_mibs[-1][0]
+                if r.get("rat") == "NB-IoT":
+                    if nb_mibs:
+                        r["mib"] = nb_mibs[-1][1]
+                        r["mib_t"] = nb_mibs[-1][0]
+                elif eutra_mibs:
+                    r["mib"] = eutra_mibs[-1][1]
+                    r["mib_t"] = eutra_mibs[-1][0]
         if pages:
             now_page = time.time()
             paging_rows = [
@@ -977,10 +1185,19 @@ def _decode_once_locked():
                 for nid, (n_p, n_r) in pages_by_node.items()
                 if n_p
             ]
-            atomic_write_json(PAGE_F, {"ts": now_page, "pages": pages, "recs": page_recs})
+            page_payload = {"ts": now_page, "pages": pages, "recs": page_recs}
+            if nb_pages:
+                page_payload["nb_pages"] = nb_pages
+                page_payload["nb_recs"] = nb_page_recs
+            atomic_write_json(PAGE_F, page_payload)
             for r in known.values():
-                r["paging_win"] = pages
-                r["paging_recs"] = page_recs
+                if r.get("rat") == "NB-IoT":
+                    if nb_pages:
+                        r["paging_win"] = nb_pages
+                        r["paging_recs"] = nb_page_recs
+                elif eutra_pages:
+                    r["paging_win"] = eutra_pages
+                    r["paging_recs"] = eutra_page_recs
         if n_parsed > 0 or mib_total or pages or not os.path.exists(CELLS_F):
             try:
                 atomic_write_json(CELLS_F, list(known.values())[-200:])

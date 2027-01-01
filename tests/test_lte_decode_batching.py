@@ -149,12 +149,12 @@ class TestLteDecodeBatching(unittest.TestCase):
             _dlf_packet(lte_decode.LOG_PCCH_V9, b"PCCH_V9", q_ts=self._phy_qs[1]),
             _dlf_packet(
                 lte_decode.LOG_RRC_OTA,
-                _rrc_ota_body(101, 2100, 10, lte_decode.CH_BCCH_BCH, b"MIB_1"),
+                _rrc_ota_body(101, 2100, 10, 1, b"MIB_1"),
                 q_ts=self._phy_qs[1],
             ),
             _dlf_packet(
                 lte_decode.LOG_RRC_OTA,
-                _rrc_ota_body(101, 2100, 11, lte_decode.CH_BCCH_DLSCH, b"SIB1_1"),
+                _rrc_ota_body(101, 2100, 11, 2, b"SIB1_1"),
                 q_ts=self._phy_qs[1],
             ),
         ])
@@ -162,17 +162,17 @@ class TestLteDecodeBatching(unittest.TestCase):
             _dlf_packet(lte_decode.LOG_PHY_SERING, _phy_body(-82), q_ts=self._phy_qs[2]),
             _dlf_packet(
                 lte_decode.LOG_RRC_OTA,
-                _rrc_ota_body(102, 2200, 12, lte_decode.CH_BCCH_BCH, b"MIB_2"),
+                _rrc_ota_body(102, 2200, 12, 1, b"MIB_2"),
                 q_ts=self._phy_qs[2],
             ),
             _dlf_packet(
                 lte_decode.LOG_RRC_OTA,
-                _rrc_ota_body(102, 2200, 13, lte_decode.CH_PCCH, b"PCCH_2"),
+                _rrc_ota_body(102, 2200, 13, 4, b"PCCH_2"),
                 q_ts=self._phy_qs[2],
             ),
             _dlf_packet(
                 lte_decode.LOG_RRC_OTA,
-                _rrc_ota_body(102, 2200, 14, lte_decode.CH_BCCH_DLSCH, b"SIB1_2"),
+                _rrc_ota_body(102, 2200, 14, 2, b"SIB1_2"),
                 q_ts=self._phy_qs[2],
             ),
         ])
@@ -589,17 +589,17 @@ class TestLteDecodeBatching(unittest.TestCase):
                     pkt = b"".join([
                         _dlf_packet(
                             lte_decode.LOG_RRC_OTA,
-                            _rrc_ota_body(201, 2100, 10, lte_decode.CH_BCCH_BCH, b"MIB_1"),
+                            _rrc_ota_body(201, 2100, 10, 1, b"MIB_1"),
                             q_ts=base_q,
                         ),
                         _dlf_packet(
                             lte_decode.LOG_RRC_OTA,
-                            _rrc_ota_body(201, 2100, 11, lte_decode.CH_PCCH, b"PCCH_1"),
+                            _rrc_ota_body(201, 2100, 11, 4, b"PCCH_1"),
                             q_ts=base_q + (1 << 16),
                         ),
                         _dlf_packet(
                             lte_decode.LOG_RRC_OTA,
-                            _rrc_ota_body(201, 2100, 12, lte_decode.CH_BCCH_DLSCH, b"SIB1_1"),
+                            _rrc_ota_body(201, 2100, 12, 2, b"SIB1_1"),
                             q_ts=base_q + (2 << 16),
                         ),
                     ])

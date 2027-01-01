@@ -210,7 +210,7 @@ class TestDecodeOnceOptimizations(unittest.TestCase):
                 pci = 100 + i
                 earfcn = 5110 + i
                 msg = f"SIB1:{i:02d}".encode("ascii")
-                payload = _pack_rrc_ota_ext(pci, earfcn, i, lte_decode.CH_BCCH_DLSCH, msg)
+                payload = _pack_rrc_ota_ext(pci, earfcn, i, 2, msg)
                 fh.write(_pack_dlf_record(lte_decode.LOG_RRC_OTA, payload))
                 expected_rows.append((pci, earfcn, {
                     "cell_id": 1000 + i,
@@ -284,7 +284,7 @@ class TestDecodeOnceOptimizations(unittest.TestCase):
         dlf_path = os.path.join(self.ring_dir, "0001.dlf")
         with open(dlf_path, "wb") as fh:
             for i in range(3):
-                payload = _pack_rrc_ota_ext(10 + i, 5110, i, lte_decode.CH_BCCH_DLSCH, f"SIB1:{i}".encode())
+                payload = _pack_rrc_ota_ext(10 + i, 5110, i, 2, f"SIB1:{i}".encode())
                 fh.write(_pack_dlf_record(lte_decode.LOG_RRC_OTA, payload))
 
         calls = {"n": 0}
@@ -487,11 +487,11 @@ class TestDecodeOnceOptimizations(unittest.TestCase):
         chunk2 = (
             _pack_dlf_record(
                 lte_decode.LOG_RRC_OTA,
-                _pack_rrc_ota_ext(10, 5110, 1, lte_decode.CH_BCCH_DLSCH, b"SIB1:1"),
+                _pack_rrc_ota_ext(10, 5110, 1, 2, b"SIB1:1"),
             )
             + _pack_dlf_record(
                 lte_decode.LOG_RRC_OTA,
-                _pack_rrc_ota_ext(11, 5110, 2, lte_decode.CH_BCCH_DLSCH, b"SIB1:2"),
+                _pack_rrc_ota_ext(11, 5110, 2, 2, b"SIB1:2"),
             )
         )
 
@@ -623,11 +623,11 @@ class TestDecodeOnceOptimizations(unittest.TestCase):
     def test_rrc_channel_dispatch_all_five_channels(self):
         dlf_path = os.path.join(self.ring_dir, "channels.dlf")
         records = [
-            _pack_rrc_ota_ext(101, 2100, 1, lte_decode.CH_BCCH_BCH, b"MIB_PKT", ev=2),
-            _pack_rrc_ota_ext(102, 2100, 2, lte_decode.CH_PCCH, b"PCCH_PKT", ev=2),
-            _pack_rrc_ota_ext(103, 2100, 3, lte_decode.CH_BCCH_DLSCH, b"SIB1_PKT", ev=2),
-            _pack_rrc_ota_ext(104, 2100, 4, lte_decode.CH_CCCH, b"CCCH_PKT", ev=2),
-            _pack_rrc_ota_ext(105, 2100, 5, lte_decode.CH_DL_DCCH, b"DCCH_PKT", ev=2),
+            _pack_rrc_ota_ext(101, 2100, 1, 1, b"MIB_PKT", ev=2),
+            _pack_rrc_ota_ext(102, 2100, 2, 4, b"PCCH_PKT", ev=2),
+            _pack_rrc_ota_ext(103, 2100, 3, 2, b"SIB1_PKT", ev=2),
+            _pack_rrc_ota_ext(104, 2100, 4, 5, b"CCCH_PKT", ev=2),
+            _pack_rrc_ota_ext(105, 2100, 5, 6, b"DCCH_PKT", ev=2),
         ]
         with open(dlf_path, "wb") as fh:
             for payload in records:
@@ -937,7 +937,7 @@ class TestDecodeOnceOptimizations(unittest.TestCase):
 
     def _write_sib1_dlf(self, name="sim_cell.dlf", pci=401):
         dlf_path = os.path.join(self.ring_dir, name)
-        payload = _pack_rrc_ota_ext(pci, 2100, 1, lte_decode.CH_BCCH_DLSCH, b"SIB1_PKT", ev=2)
+        payload = _pack_rrc_ota_ext(pci, 2100, 1, 2, b"SIB1_PKT", ev=2)
         with open(dlf_path, "wb") as fh:
             fh.write(_pack_dlf_record(lte_decode.LOG_RRC_OTA, payload))
         lte_decode._rspec = self._make_channel_spec()
@@ -1046,7 +1046,7 @@ class TestDecodeOnceOptimizations(unittest.TestCase):
             )
         for i in range(8):
             payload = _pack_rrc_ota_ext(
-                400 + i, 2100, i, lte_decode.CH_BCCH_BCH, f"MIB:usb:{i}".encode("ascii"), ev=2
+                400 + i, 2100, i, 1, f"MIB:usb:{i}".encode("ascii"), ev=2
             )
             usb_buf.extend(
                 _pack_dlf_record(lte_decode.LOG_RRC_OTA, payload, qc_time=usb_base_q + ((20 + i) << 16))
@@ -1067,7 +1067,7 @@ class TestDecodeOnceOptimizations(unittest.TestCase):
             )
         for i in range(55):
             payload = _pack_rrc_ota_ext(
-                500 + i, 5110, i, lte_decode.CH_BCCH_BCH, f"MIB:loc:{i}".encode("ascii"), ev=2
+                500 + i, 5110, i, 1, f"MIB:loc:{i}".encode("ascii"), ev=2
             )
             loc_buf.extend(
                 _pack_dlf_record(lte_decode.LOG_RRC_OTA, payload, qc_time=loc_base_q + ((7000 + i) << 16))
@@ -1598,24 +1598,24 @@ class TestLteChannelMappingAndLdTestParity(unittest.TestCase):
 
         # NB-IoT (45..52) and shifted NB-IoT range (53..61 -> subtract 9)
         for ev in (0, 9, 14, 19, 26):
-            self.assertEqual(lte_decode.resolve_lte_channel(ev, 45), "BCCH_BCH")
-            self.assertEqual(lte_decode.resolve_lte_channel(ev, 46), "BCCH_DL_SCH")
-            self.assertEqual(lte_decode.resolve_lte_channel(ev, 47), "PCCH")
-            self.assertEqual(lte_decode.resolve_lte_channel(ev, 48), "DL_CCCH")
-            self.assertEqual(lte_decode.resolve_lte_channel(ev, 49), "DL_DCCH")
-            self.assertEqual(lte_decode.resolve_lte_channel(ev, 50), "UL_CCCH")
+            self.assertEqual(lte_decode.resolve_lte_channel(ev, 45), "BCCH_BCH_NB")
+            self.assertEqual(lte_decode.resolve_lte_channel(ev, 46), "BCCH_DL_SCH_NB")
+            self.assertEqual(lte_decode.resolve_lte_channel(ev, 47), "PCCH_NB")
+            self.assertEqual(lte_decode.resolve_lte_channel(ev, 48), "DL_CCCH_NB")
+            self.assertEqual(lte_decode.resolve_lte_channel(ev, 49), "DL_DCCH_NB")
+            self.assertEqual(lte_decode.resolve_lte_channel(ev, 50), "UL_CCCH_NB")
             self.assertIsNone(lte_decode.resolve_lte_channel(ev, 51))
-            self.assertEqual(lte_decode.resolve_lte_channel(ev, 52), "UL_DCCH")
+            self.assertEqual(lte_decode.resolve_lte_channel(ev, 52), "UL_DCCH_NB")
             # Shifted NB-IoT 53..61 (-9 => 44..52)
             self.assertIsNone(lte_decode.resolve_lte_channel(ev, 53))
-            self.assertEqual(lte_decode.resolve_lte_channel(ev, 54), "BCCH_BCH")
-            self.assertEqual(lte_decode.resolve_lte_channel(ev, 55), "BCCH_DL_SCH")
-            self.assertEqual(lte_decode.resolve_lte_channel(ev, 56), "PCCH")
-            self.assertEqual(lte_decode.resolve_lte_channel(ev, 57), "DL_CCCH")
-            self.assertEqual(lte_decode.resolve_lte_channel(ev, 58), "DL_DCCH")
-            self.assertEqual(lte_decode.resolve_lte_channel(ev, 59), "UL_CCCH")
+            self.assertEqual(lte_decode.resolve_lte_channel(ev, 54), "BCCH_BCH_NB")
+            self.assertEqual(lte_decode.resolve_lte_channel(ev, 55), "BCCH_DL_SCH_NB")
+            self.assertEqual(lte_decode.resolve_lte_channel(ev, 56), "PCCH_NB")
+            self.assertEqual(lte_decode.resolve_lte_channel(ev, 57), "DL_CCCH_NB")
+            self.assertEqual(lte_decode.resolve_lte_channel(ev, 58), "DL_DCCH_NB")
+            self.assertEqual(lte_decode.resolve_lte_channel(ev, 59), "UL_CCCH_NB")
             self.assertIsNone(lte_decode.resolve_lte_channel(ev, 60))
-            self.assertEqual(lte_decode.resolve_lte_channel(ev, 61), "UL_DCCH")
+            self.assertEqual(lte_decode.resolve_lte_channel(ev, 61), "UL_DCCH_NB")
             self.assertIsNone(lte_decode.resolve_lte_channel(ev, 62))
 
     def test_non_v9_bled_pdu_ids_return_none_and_skip_asn1_decoders(self):
@@ -1764,20 +1764,26 @@ class TestLteChannelMappingAndLdTestParity(unittest.TestCase):
         self.assertIs(ld_test.resolve_lte_channel, lte_decode.resolve_lte_channel)
         self.assertIs(ld_test.dispatch_rrc_ota, lte_decode.dispatch_rrc_ota)
         self.assertIs(ld_test.parse_ext, lte_decode.parse_ext)
+        self.assertIs(ld_test._rrc_spec, lte_decode._rrc_spec)
+        self.assertIs(ld_test._adec, lte_decode._adec)
+        self.assertIs(ld_test.dl_sch_facts, lte_decode.dl_sch_facts)
+        self.assertIs(ld_test.dl_sch_nb_facts, lte_decode.dl_sch_nb_facts)
+        self.assertIs(ld_test.mib_nb_facts, lte_decode.mib_nb_facts)
+        self.assertIs(ld_test.page_nb_count, lte_decode.page_nb_count)
+        self.assertIs(ld_test.sib1_nb_facts, lte_decode.sib1_nb_facts)
 
-        def fake_adec(cls_name, raw, maxoff=3):
-            if cls_name == "BCCH_BCH_Message":
+        def fake_adec(cls_name, raw, maxoff=1):
+            if cls_name == "BCCH_BCH_Message_NB":
                 return {
                     "message": {
-                        "dl-Bandwidth": "n50",
-                        "phich-Config": {"phich-Resource": "one"},
-                        "schedulingInfoSIB1-BR-r13": 0,
-                        "systemInfoUnchanged-BR-r15": False,
-                        "partEARFCN-r17": ("n0", 0),
+                        "schedulingInfoSIB1-r13": 4,
+                        "systemInfoValueTag-r13": 7,
+                        "ab-Enabled-r13": False,
+                        "operationModeInfo-r13": ("standalone-r13", {}),
                     }
                 }
             if cls_name == "PCCH_Message" and raw.startswith(b"PCCH"):
-                return {"message": {"c1": ("paging", {"paging-RecordList": [{"ue": 1}]})}}
+                return {"message": ("c1", ("paging", {"pagingRecordList": [{"ue": 1}]}))}
             if cls_name == "BCCH_DL_SCH_Message" and raw.startswith(b"SIB1"):
                 return {
                     "message": (
@@ -1832,7 +1838,8 @@ class TestLteChannelMappingAndLdTestParity(unittest.TestCase):
                 with mock.patch.multiple(mod, **paths), \
                      mock.patch.object(mod, "_adec", side_effect=fake_adec) as spy_adec:
                     mod.decode_once()
-                    bch_calls = [c for c in spy_adec.call_args_list if c.args[0] == "BCCH_BCH_Message"]
+                    bch_eutra_calls = [c for c in spy_adec.call_args_list if c.args[0] == "BCCH_BCH_Message"]
+                    bch_nb_calls = [c for c in spy_adec.call_args_list if c.args[0] == "BCCH_BCH_Message_NB"]
 
                 with open(paths["LTE_STATE"]) as fh:
                     st = json.load(fh)
@@ -1847,19 +1854,484 @@ class TestLteChannelMappingAndLdTestParity(unittest.TestCase):
                     "paging_win": st["paging_win"],
                     "cells": cells,
                     "sib1_pcis": sib1_pcis,
-                    "bch_call_count": len(bch_calls),
+                    "bch_eutra_call_count": len(bch_eutra_calls),
+                    "bch_nb_call_count": len(bch_nb_calls),
                 }
 
         expected = {
             "rrc_logs_total": 4,
             "mib_obs": 1,
             "paging_win": 1,
-            "cells": {10: "BCCH_DL_SCH", 11: "PCCH", 12: "BCCH_BCH", 15: "DL_CCCH"},
+            "cells": {10: "BCCH_DL_SCH", 11: "PCCH", 12: "BCCH_BCH_NB", 15: "DL_CCCH"},
             "sib1_pcis": [10],
-            "bch_call_count": 1,
+            "bch_eutra_call_count": 0,
+            "bch_nb_call_count": 1,
         }
         self.assertEqual(results["lte_decode"], expected)
         self.assertEqual(results["ld_test"], expected)
+
+
+class TestNbIotAndStrictUperDecoding(unittest.TestCase):
+    def setUp(self):
+        self._orig_rspec = lte_decode._rspec
+        self._orig_nbiot_rspec = lte_decode._nbiot_rspec
+        self._orig_cache = dict(lte_decode._rrc_cache)
+        lte_decode._rrc_cache.clear()
+
+    def tearDown(self):
+        lte_decode._rspec = self._orig_rspec
+        lte_decode._nbiot_rspec = self._orig_nbiot_rspec
+        lte_decode._rrc_cache.clear()
+        lte_decode._rrc_cache.update(self._orig_cache)
+
+    def test_rrc_spec_loads_eutra_and_nbiot_definitions_separately(self):
+        import types
+        fake_pkg = types.ModuleType("pycrate_asn1dir")
+        fake_rrclte = types.ModuleType("pycrate_asn1dir.RRCLTE")
+        eutra_sentinel = object()
+        nbiot_sentinel = object()
+        fake_rrclte.EUTRA_RRC_Definitions = mock.Mock(return_value=eutra_sentinel)
+        fake_rrclte.NBIOT_RRC_Definitions = mock.Mock(return_value=nbiot_sentinel)
+        fake_pkg.RRCLTE = fake_rrclte
+
+        lte_decode._rspec = None
+        lte_decode._nbiot_rspec = None
+        with mock.patch.dict(sys.modules, {
+            "pycrate_asn1dir": fake_pkg,
+            "pycrate_asn1dir.RRCLTE": fake_rrclte,
+        }):
+            self.assertIs(lte_decode._rrc_spec(nbiot=False), eutra_sentinel)
+            self.assertIs(lte_decode._rrc_spec(nbiot=True), nbiot_sentinel)
+            fake_rrclte.EUTRA_RRC_Definitions.assert_called_once()
+            fake_rrclte.NBIOT_RRC_Definitions.assert_called_once()
+
+    def test_nbiot_channels_decode_with_nbiot_grammar_only_and_never_fabricate_eutra_fields(self):
+        def forbid_eutra(obj, raw):
+            raise AssertionError(f"E-UTRA grammar {obj.name} must not be invoked for NB-IoT")
+
+        def dec_mib_nb(obj, raw):
+            if raw == b"NB_MIB":
+                obj._val = {
+                    "message": {
+                        "systemFrameNumber-MSB-r13": (5, 4),
+                        "hyperSFN-LSB-r13": (1, 2),
+                        "schedulingInfoSIB1-r13": 6,
+                        "systemInfoValueTag-r13": 19,
+                        "ab-Enabled-r13": True,
+                        "operationModeInfo-r13": ("inband-SamePCI-r13", {"eutra-CRS-SequenceInfo-r13": 12}),
+                        "partEARFCN-r17": ("earfcn-LSB", (2, 2)),
+                    }
+                }
+            else:
+                raise ValueError("bad NB MIB")
+
+        def dec_dlsch_nb(obj, raw):
+            if raw == b"NB_SIB1":
+                obj._val = {
+                    "message": (
+                        "c1",
+                        (
+                            "systemInformationBlockType1-r13",
+                            {
+                                "hyperSFN-MSB-r13": (0x12, 8),
+                                "cellAccessRelatedInfo-r13": {
+                                    "plmn-IdentityList-r13": [
+                                        {
+                                            "plmn-Identity-r13": {"mcc": [3, 1, 0], "mnc": [4, 1, 0]},
+                                            "cellReservedForOperatorUse-r13": "notReserved",
+                                        }
+                                    ],
+                                    "trackingAreaCode-r13": (0x04D2, 16),
+                                    "cellIdentity-r13": (0x0ABCDEF, 28),
+                                },
+                            },
+                        ),
+                    )
+                }
+            elif raw == b"NB_SI":
+                obj._val = {
+                    "message": (
+                        "c1",
+                        (
+                            "systemInformation-r13",
+                            {
+                                "criticalExtensions": (
+                                    "systemInformation-r13",
+                                    {
+                                        "sib-TypeAndInfo-r13": [
+                                            ("sib3-r13", {}),
+                                            ("sib2-r13", {}),
+                                        ]
+                                    },
+                                )
+                            },
+                        ),
+                    )
+                }
+            else:
+                raise ValueError("bad NB DL-SCH")
+
+        def dec_pcch_nb(obj, raw):
+            if raw == b"NB_PCCH":
+                obj._val = {
+                    "message": (
+                        "c1",
+                        (
+                            "paging-r13",
+                            {
+                                "pagingRecordList-r13": [
+                                    {"ue-Identity-r13": ("s-TMSI", {"mmec": (1, 8), "m-TMSI": (2, 32)})},
+                                    {"ue-Identity-r13": ("s-TMSI", {"mmec": (3, 8), "m-TMSI": (4, 32)})},
+                                ]
+                            },
+                        ),
+                    )
+                }
+            else:
+                raise ValueError("bad NB PCCH")
+
+        lte_decode._rspec = _FakeRRCSpec({
+            "BCCH_BCH_Message": _FakeASN1Obj("BCCH_BCH_Message", forbid_eutra),
+            "BCCH_DL_SCH_Message": _FakeASN1Obj("BCCH_DL_SCH_Message", forbid_eutra),
+            "PCCH_Message": _FakeASN1Obj("PCCH_Message", forbid_eutra),
+        })
+        lte_decode._nbiot_rspec = _FakeRRCSpec({
+            "BCCH_BCH_Message_NB": _FakeASN1Obj("BCCH_BCH_Message_NB", dec_mib_nb),
+            "BCCH_DL_SCH_Message_NB": _FakeASN1Obj("BCCH_DL_SCH_Message_NB", dec_dlsch_nb),
+            "PCCH_Message_NB": _FakeASN1Obj("PCCH_Message_NB", dec_pcch_nb),
+        })
+
+        # Direct NB-IoT IDs (45, 46, 47) and shifted IDs (54, 55, 56)
+        for mib_ch, dlsch_ch, pcch_ch in ((45, 46, 47), (54, 55, 56)):
+            mib_res = lte_decode.dispatch_rrc_ota(
+                _pack_rrc_ota_ext(201, 5110, 1, mib_ch, b"NB_MIB", ev=19),
+                0x1000000000,
+                now=1700000000.0,
+            )
+            self.assertEqual(mib_res["ch"], "BCCH_BCH_NB")
+            self.assertEqual(mib_res["rat"], "NB-IoT")
+            self.assertEqual(mib_res["rec"]["rat"], "NB-IoT")
+            self.assertIsNotNone(mib_res["mib"])
+            mfp = mib_res["mib"][1]
+            self.assertEqual(
+                mfp,
+                {
+                    "rat": "NB-IoT",
+                    "sched_sib1": 6,
+                    "si_value_tag": 19,
+                    "op_mode": "inband-SamePCI-r13",
+                    "ab_enabled": True,
+                    "part_earfcn": "2",
+                },
+            )
+            self.assertNotIn("dl_bw", mfp)
+            self.assertNotIn("phich", mfp)
+
+            sib1_res = lte_decode.dispatch_rrc_ota(
+                _pack_rrc_ota_ext(202, 5110, 2, dlsch_ch, b"NB_SIB1", ev=19),
+                0x1000000000,
+                now=1700000000.0,
+            )
+            self.assertEqual(sib1_res["ch"], "BCCH_DL_SCH_NB")
+            self.assertEqual(sib1_res["rat"], "NB-IoT")
+            self.assertEqual(sib1_res["rec"]["rat"], "NB-IoT")
+            self.assertEqual(sib1_res["rec"]["cell_id"], 0x0ABCDEF)
+            self.assertEqual(sib1_res["rec"]["tac"], 0x04D2)
+            self.assertEqual(sib1_res["rec"]["mcc"], [3, 1, 0])
+            self.assertEqual(sib1_res["rec"]["mnc"], [4, 1, 0])
+            self.assertIsNotNone(sib1_res["sib1_row"])
+            self.assertEqual(json.loads(sib1_res["sib1_row"][3])["rat"], "NB-IoT")
+
+            si_res = lte_decode.dispatch_rrc_ota(
+                _pack_rrc_ota_ext(203, 5110, 3, dlsch_ch, b"NB_SI", ev=19),
+                0x1000000000,
+                now=1700000000.0,
+            )
+            self.assertEqual(si_res["rec"]["si_types"], ["sib2-r13", "sib3-r13"])
+            self.assertEqual(si_res["rec"]["rat"], "NB-IoT")
+
+            pcch_res = lte_decode.dispatch_rrc_ota(
+                _pack_rrc_ota_ext(204, 5110, 4, pcch_ch, b"NB_PCCH", ev=19),
+                0x1000000000,
+                now=1700000000.0,
+            )
+            self.assertEqual(pcch_res["ch"], "PCCH_NB")
+            self.assertEqual(pcch_res["rat"], "NB-IoT")
+            self.assertEqual(pcch_res["pages"], 1)
+            self.assertEqual(pcch_res["page_recs"], 2)
+
+    def test_strict_offset_zero_rejects_shifted_eutra_and_nbiot_payloads(self):
+        def only_exact(tag, val):
+            def _dec(obj, raw):
+                if raw == tag:
+                    obj._val = val
+                else:
+                    raise ValueError("offset mismatch")
+            return _dec
+
+        eutra_mib = {"message": {"dl-Bandwidth": "n50", "phich-Config": {"phich-Resource": "one"}}}
+        eutra_pcch = {"message": ("c1", ("paging", {"pagingRecordList": [{"ue": 1}]}))}
+        eutra_sib1 = {
+            "message": (
+                "c1",
+                (
+                    "systemInformationBlockType1",
+                    {"cellAccessRelatedInfo": {"cellIdentity": (111, 28), "trackingAreaCode": (22, 16)}},
+                ),
+            )
+        }
+        nb_mib = {"message": {"schedulingInfoSIB1-r13": 1, "systemInfoValueTag-r13": 2, "ab-Enabled-r13": False, "operationModeInfo-r13": ("standalone-r13", {})}}
+        nb_pcch = {"message": ("c1", ("paging-r13", {"pagingRecordList-r13": [{"ue": 1}]}))}
+        nb_sib1 = {
+            "message": (
+                "c1",
+                (
+                    "systemInformationBlockType1-r13",
+                    {"cellAccessRelatedInfo-r13": {"cellIdentity-r13": (333, 28), "trackingAreaCode-r13": (44, 16)}},
+                ),
+            )
+        }
+
+        lte_decode._rspec = _FakeRRCSpec({
+            "BCCH_BCH_Message": _FakeASN1Obj("BCCH_BCH_Message", only_exact(b"GOOD_MIB", eutra_mib)),
+            "PCCH_Message": _FakeASN1Obj("PCCH_Message", only_exact(b"GOOD_PCCH", eutra_pcch)),
+            "BCCH_DL_SCH_Message": _FakeASN1Obj("BCCH_DL_SCH_Message", only_exact(b"GOOD_SIB1", eutra_sib1)),
+        })
+        lte_decode._nbiot_rspec = _FakeRRCSpec({
+            "BCCH_BCH_Message_NB": _FakeASN1Obj("BCCH_BCH_Message_NB", only_exact(b"GOOD_NB_MIB", nb_mib)),
+            "PCCH_Message_NB": _FakeASN1Obj("PCCH_Message_NB", only_exact(b"GOOD_NB_PCCH", nb_pcch)),
+            "BCCH_DL_SCH_Message_NB": _FakeASN1Obj("BCCH_DL_SCH_Message_NB", only_exact(b"GOOD_NB_SIB1", nb_sib1)),
+        })
+
+        # Shifted by 1 leading corrupt byte: must fail at offset 0 and never retry offset 1
+        self.assertIsNone(lte_decode._adec("BCCH_BCH_Message", b"\xffGOOD_MIB"))
+        self.assertIsNone(lte_decode.dl_sch_facts(b"\xffGOOD_SIB1"))
+        self.assertIsNone(lte_decode.dl_sch_nb_facts(b"\xffGOOD_NB_SIB1"))
+
+        cases = [
+            (1, b"\xffGOOD_MIB", "mib", None),
+            (4, b"\xffGOOD_PCCH", "pages", 0),
+            (2, b"\xffGOOD_SIB1", "sib1_row", None),
+            (45, b"\xffGOOD_NB_MIB", "mib", None),
+            (47, b"\xffGOOD_NB_PCCH", "pages", 0),
+            (46, b"\xffGOOD_NB_SIB1", "sib1_row", None),
+        ]
+        for chtype, raw, field, expected in cases:
+            res = lte_decode.dispatch_rrc_ota(
+                _pack_rrc_ota_ext(300, 1850, 1, chtype, raw, ev=2),
+                0x1000000000,
+                now=1700000000.0,
+            )
+            self.assertEqual(res[field], expected, f"chtype={chtype}")
+
+        # Verify each cached decoder was only attempted once per call (no offset-1 retries)
+        self.assertEqual(lte_decode._rrc_cache["BCCH_BCH_Message"].from_uper_calls, 2)
+        self.assertEqual(lte_decode._rrc_cache["PCCH_Message"].from_uper_calls, 1)
+        self.assertEqual(lte_decode._rrc_cache["BCCH_DL_SCH_Message"].from_uper_calls, 2)
+        self.assertEqual(lte_decode._rrc_cache[("nb", "BCCH_BCH_Message_NB")].from_uper_calls, 1)
+        self.assertEqual(lte_decode._rrc_cache[("nb", "PCCH_Message_NB")].from_uper_calls, 1)
+        self.assertEqual(lte_decode._rrc_cache[("nb", "BCCH_DL_SCH_Message_NB")].from_uper_calls, 2)
+
+    def test_one_byte_and_two_byte_eutra_pcch_frames_decode_with_pages_1(self):
+        def dec_short_pcch(obj, raw):
+            if raw == b"\x00":
+                obj._val = {"message": ("c1", ("paging", {"systemInfoModification": "true"}))}
+            elif raw == b"\x00\x01":
+                obj._val = {"message": ("c1", ("paging", {"pagingRecordList": [{"ue": 1}]}))}
+            else:
+                raise ValueError("unexpected payload")
+
+        lte_decode._rspec = _FakeRRCSpec({
+            "PCCH_Message": _FakeASN1Obj("PCCH_Message", dec_short_pcch),
+        })
+
+        # Empty buffer must return None without invoking from_uper
+        self.assertIsNone(lte_decode._adec("PCCH_Message", b""))
+        self.assertEqual(lte_decode._rrc_cache["PCCH_Message"].from_uper_calls, 0)
+
+        # 1-byte E-UTRA PCCH frame
+        pkt1 = _pack_rrc_ota_ext(401, 1850, 10, 5, b"\x00", ev=14)
+        self.assertEqual(lte_decode.parse_ext(pkt1)[4], b"\x00")
+        res1 = lte_decode.dispatch_rrc_ota(pkt1, 0x1000000000, now=1700000000.0)
+        self.assertEqual(res1["ch"], "PCCH")
+        self.assertEqual(res1["pages"], 1)
+        self.assertEqual(res1["page_recs"], 0)
+
+        # 2-byte E-UTRA PCCH frame
+        pkt2 = _pack_rrc_ota_ext(402, 1850, 11, 5, b"\x00\x01", ev=14)
+        self.assertEqual(lte_decode.parse_ext(pkt2)[4], b"\x00\x01")
+        res2 = lte_decode.dispatch_rrc_ota(pkt2, 0x1000000000, now=1700000000.0)
+        self.assertEqual(res2["ch"], "PCCH")
+        self.assertEqual(res2["pages"], 1)
+        self.assertEqual(res2["page_recs"], 1)
+
+    def test_mixed_eutra_and_nbiot_decode_once_keeps_sidecars_compatible_and_separated(self):
+        def dec_eutra_mib(obj, raw):
+            if raw == b"E_MIB":
+                obj._val = {
+                    "message": {
+                        "dl-Bandwidth": "n50",
+                        "phich-Config": {"phich-Resource": "one"},
+                        "schedulingInfoSIB1-BR-r13": 0,
+                        "systemInfoUnchanged-BR-r15": False,
+                        "partEARFCN-r17": ("n0", 0),
+                    }
+                }
+            else:
+                raise ValueError("not eutra mib")
+
+        def dec_eutra_sib1(obj, raw):
+            if raw == b"E_SIB1":
+                obj._val = {
+                    "message": (
+                        "c1",
+                        (
+                            "systemInformationBlockType1",
+                            {
+                                "cellAccessRelatedInfo": {
+                                    "cellIdentity": (1111, 28),
+                                    "trackingAreaCode": (11, 16),
+                                    "plmn-IdentityList": [{"plmn-Identity": {"mcc": [3, 1, 0], "mnc": [4, 1, 0]}}],
+                                }
+                            },
+                        ),
+                    )
+                }
+            else:
+                raise ValueError("not eutra sib1")
+
+        def dec_eutra_pcch(obj, raw):
+            if raw == b"E_PCCH":
+                obj._val = {"message": ("c1", ("paging", {"pagingRecordList": [{"ue": 1}]}))}
+            else:
+                raise ValueError("not eutra pcch")
+
+        def dec_nb_mib(obj, raw):
+            if raw == b"N_MIB":
+                obj._val = {
+                    "message": {
+                        "schedulingInfoSIB1-r13": 3,
+                        "systemInfoValueTag-r13": 9,
+                        "ab-Enabled-r13": False,
+                        "operationModeInfo-r13": ("guardband-r13", {}),
+                    }
+                }
+            else:
+                raise ValueError("not nb mib")
+
+        def dec_nb_sib1(obj, raw):
+            if raw == b"N_SIB1":
+                obj._val = {
+                    "message": (
+                        "c1",
+                        (
+                            "systemInformationBlockType1-r13",
+                            {
+                                "cellAccessRelatedInfo-r13": {
+                                    "cellIdentity-r13": (2222, 28),
+                                    "trackingAreaCode-r13": (22, 16),
+                                    "plmn-IdentityList-r13": [{"plmn-Identity-r13": {"mcc": [3, 1, 0], "mnc": [2, 6, 0]}}],
+                                }
+                            },
+                        ),
+                    )
+                }
+            else:
+                raise ValueError("not nb sib1")
+
+        def dec_nb_pcch(obj, raw):
+            if raw == b"N_PCCH":
+                obj._val = {"message": ("c1", ("paging-r13", {"pagingRecordList-r13": [{"ue": 1}, {"ue": 2}]}))}
+            else:
+                raise ValueError("not nb pcch")
+
+        lte_decode._rspec = _FakeRRCSpec({
+            "BCCH_BCH_Message": _FakeASN1Obj("BCCH_BCH_Message", dec_eutra_mib),
+            "BCCH_DL_SCH_Message": _FakeASN1Obj("BCCH_DL_SCH_Message", dec_eutra_sib1),
+            "PCCH_Message": _FakeASN1Obj("PCCH_Message", dec_eutra_pcch),
+        })
+        lte_decode._nbiot_rspec = _FakeRRCSpec({
+            "BCCH_BCH_Message_NB": _FakeASN1Obj("BCCH_BCH_Message_NB", dec_nb_mib),
+            "BCCH_DL_SCH_Message_NB": _FakeASN1Obj("BCCH_DL_SCH_Message_NB", dec_nb_sib1),
+            "PCCH_Message_NB": _FakeASN1Obj("PCCH_Message_NB", dec_nb_pcch),
+        })
+
+        with tempfile.TemporaryDirectory() as td:
+            ring_dir = os.path.join(td, "ring")
+            os.makedirs(ring_dir, exist_ok=True)
+            frames = b"".join([
+                _pack_dlf_record(lte_decode.LOG_RRC_OTA, _pack_rrc_ota_ext(10, 1850, 1, 1, b"E_MIB", ev=14)),
+                _pack_dlf_record(lte_decode.LOG_RRC_OTA, _pack_rrc_ota_ext(10, 1850, 2, 2, b"E_SIB1", ev=14)),
+                _pack_dlf_record(lte_decode.LOG_RRC_OTA, _pack_rrc_ota_ext(10, 1850, 3, 5, b"E_PCCH", ev=14)),
+                _pack_dlf_record(lte_decode.LOG_RRC_OTA, _pack_rrc_ota_ext(20, 5110, 4, 45, b"N_MIB", ev=14)),
+                _pack_dlf_record(lte_decode.LOG_RRC_OTA, _pack_rrc_ota_ext(20, 5110, 5, 46, b"N_SIB1", ev=14)),
+                _pack_dlf_record(lte_decode.LOG_RRC_OTA, _pack_rrc_ota_ext(20, 5110, 6, 47, b"N_PCCH", ev=14)),
+                # Shifted LOG_PCCH_V9 must be rejected (offset-0 strict)
+                _pack_dlf_record(lte_decode.LOG_PCCH_V9, b"\xffE_PCCH"),
+            ])
+            with open(os.path.join(ring_dir, "mixed.dlf"), "wb") as fh:
+                fh.write(frames)
+
+            paths = {
+                "RING": ring_dir,
+                "RINGS": [ring_dir],
+                "RFDB": os.path.join(td, "rf.db"),
+                "LTE_STATE": os.path.join(td, "lte_state.json"),
+                "STATE_F": os.path.join(td, "decode_state.json"),
+                "CELLS_F": os.path.join(td, "decoded_cells.json"),
+                "MIB_F": os.path.join(td, "mib_obs.json"),
+                "PAGE_F": os.path.join(td, "paging_obs.json"),
+                "PHY_F": os.path.join(td, "phy_rssi.json"),
+            }
+            with mock.patch.multiple(lte_decode, **paths):
+                res = lte_decode.decode_once()
+
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["mibs"], 2)
+            self.assertEqual(res["pages"], 2)
+
+            with open(paths["MIB_F"]) as fh:
+                mib_obs = json.load(fh)
+            self.assertEqual(mib_obs["last"]["dl_bw"], "n50")
+            self.assertEqual(mib_obs["last_nb"]["rat"], "NB-IoT")
+            self.assertEqual(mib_obs["last_nb"]["op_mode"], "guardband-r13")
+            self.assertNotIn("dl_bw", mib_obs["last_nb"])
+            self.assertNotIn("phich", mib_obs["last_nb"])
+
+            with open(paths["PAGE_F"]) as fh:
+                page_obs = json.load(fh)
+            self.assertEqual(page_obs["pages"], 2)
+            self.assertEqual(page_obs["recs"], 3)
+            self.assertEqual(page_obs["nb_pages"], 1)
+            self.assertEqual(page_obs["nb_recs"], 2)
+
+            with open(paths["CELLS_F"]) as fh:
+                by_pci = {c["pci"]: c for c in json.load(fh)}
+            # E-UTRA cell retains E-UTRA MIB and is not overwritten by NB-IoT MIB
+            self.assertNotIn("rat", by_pci[10])
+            self.assertEqual(by_pci[10]["mib"]["dl_bw"], "n50")
+            self.assertEqual(by_pci[10]["paging_win"], 1)
+            self.assertEqual(by_pci[10]["paging_recs"], 1)
+            # NB-IoT cell carries rat="NB-IoT" and NB-IoT MIB without E-UTRA fields
+            self.assertEqual(by_pci[20]["rat"], "NB-IoT")
+            self.assertEqual(by_pci[20]["mib"]["op_mode"], "guardband-r13")
+            self.assertNotIn("dl_bw", by_pci[20]["mib"])
+            self.assertEqual(by_pci[20]["paging_win"], 1)
+            self.assertEqual(by_pci[20]["paging_recs"], 2)
+
+            conn = sqlite3.connect(paths["RFDB"])
+            try:
+                sib1_rows = [json.loads(r[0]) for r in conn.execute("SELECT data FROM sib1 ORDER BY pci").fetchall()]
+                mib_rows = [json.loads(r[0]) for r in conn.execute("SELECT json FROM mib ORDER BY rowid").fetchall()]
+            finally:
+                conn.close()
+            self.assertEqual(len(sib1_rows), 2)
+            self.assertNotIn("rat", sib1_rows[0])
+            self.assertEqual(sib1_rows[1]["rat"], "NB-IoT")
+            self.assertEqual(len(mib_rows), 2)
+            self.assertEqual(mib_rows[0]["dl_bw"], "n50")
+            self.assertEqual(mib_rows[1]["rat"], "NB-IoT")
+            self.assertNotIn("dl_bw", mib_rows[1])
 
 
 class TestEnsurePycrate(unittest.TestCase):

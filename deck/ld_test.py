@@ -53,61 +53,20 @@ MIB_F = "/data/adb/edge-core/mib_obs.json"
 PAGE_F = "/data/adb/edge-core/paging_obs.json"
 LOG_PCCH_V9 = 0xB0CB
 
-import copy
-_rspec = None
-_rrc_cache = {}
-def _rrc_spec():
-    global _rspec
-    if _rspec is None:
-        try:
-            from pycrate_asn1dir import RRCLTE as _R
-            _rspec = _R.EUTRA_RRC_Definitions()
-        except Exception:
-            _rspec = False
-    return _rspec
-
-def _adec(cls_name, b, maxoff=3):
-    sp = _rrc_spec()
-    if not sp:
-        return None
-    v = _rrc_cache.get(cls_name)
-    if v is None:
-        cls = getattr(sp, cls_name, None)
-        if cls is None:
-            return None
-        v = copy.deepcopy(cls)
-        _rrc_cache[cls_name] = v
-    for o in range(0, maxoff):
-        bb = b[o:]
-        if len(bb) < 3:
-            continue
-        try:
-            v.reset_val()
-            v.from_uper(bytes(bb))
-            val = v.get_val()
-            if isinstance(val, dict) and val:
-                return val
-        except Exception:
-            pass
-        finally:
-            v.reset_val()
-    return None
+_rrc_spec = _lte_decode._rrc_spec
+_adec = _lte_decode._adec
 
 mib_facts = _lte_decode.mib_facts
+mib_nb_facts = _lte_decode.mib_nb_facts
 page_count = _lte_decode.page_count
+page_nb_count = _lte_decode.page_nb_count
 parse_ext = _lte_decode.parse_ext
 sib1_facts = _lte_decode.sib1_facts
+sib1_nb_facts = _lte_decode.sib1_nb_facts
 _dl_sch_facts_from_val = _lte_decode._dl_sch_facts_from_val
-
-def dl_sch_facts(msg):
-    # strict UPER BCCH_DL_SCH -> SIB1 / SI identity facts, else None
-    try:
-        v = _adec("BCCH_DL_SCH_Message", msg, 2)
-        if not v:
-            return None
-        return _dl_sch_facts_from_val(v)
-    except Exception:
-        return None
+_dl_sch_nb_facts_from_val = _lte_decode._dl_sch_nb_facts_from_val
+dl_sch_facts = _lte_decode.dl_sch_facts
+dl_sch_nb_facts = _lte_decode.dl_sch_nb_facts
 
 def load_state():
     try:
@@ -206,6 +165,10 @@ def decode_once():
         mibs = []
         pages = 0
         page_recs = 0
+        eutra_pages = 0
+        eutra_page_recs = 0
+        nb_pages = 0
+        nb_page_recs = 0
         sib1_rows = []
         manifest_rows = []
         manifest_shas = {}
@@ -264,22 +227,31 @@ def decode_once():
                         if -140 <= rssi <= -20:
                             phy_samples.append((qc_ts(q), rssi))
                     if lt == LOG_PCCH_V9:
-                        v = _adec("PCCH_Message", body, 2)
+                        v = _adec("PCCH_Message", body, 1)
                         if v:
+                            pc = page_count(v)
                             pages += 1
-                            page_recs += page_count(v)
+                            page_recs += pc
+                            eutra_pages += 1
+                            eutra_page_recs += pc
                     if lt == LOG_RRC_OTA and len(body) == ln - 12:
                         dispatched = dispatch_rrc_ota(
                             body,
                             struct.unpack("<Q", h[4:12])[0],
                             adec_fn=_adec,
-                            dl_sch_fn=dl_sch_facts,
                         )
                         if dispatched:
                             if dispatched["mib"] is not None:
                                 mibs.append(dispatched["mib"])
-                            pages += dispatched["pages"]
-                            page_recs += dispatched["page_recs"]
+                            if dispatched["pages"]:
+                                pages += dispatched["pages"]
+                                page_recs += dispatched["page_recs"]
+                                if dispatched.get("rat") == "NB-IoT":
+                                    nb_pages += dispatched["pages"]
+                                    nb_page_recs += dispatched["page_recs"]
+                                else:
+                                    eutra_pages += dispatched["pages"]
+                                    eutra_page_recs += dispatched["page_recs"]
                             if dispatched["sib1_row"] is not None:
                                 sib1_rows.append(dispatched["sib1_row"])
                             cells[(dispatched["phy"], dispatched["freq"])] = dispatched["rec"]
@@ -328,25 +300,45 @@ def decode_once():
                 pass
         if mibs:
             mib_rows = [(t, json.dumps(f)) for t, f in mibs[-40:]]
-            fp = mibs[-1][1]
+            eutra_mibs = [m for m in mibs if m[1].get("rat") != "NB-IoT"]
+            nb_mibs = [m for m in mibs if m[1].get("rat") == "NB-IoT"]
+            mib_payload = {"ts": time.time()}
+            if eutra_mibs:
+                mib_payload["last"] = eutra_mibs[-1][1]
+                mib_payload["fps"] = [f for _, f in eutra_mibs][-20:]
+            if nb_mibs:
+                mib_payload["last_nb"] = nb_mibs[-1][1]
+                mib_payload["fps_nb"] = [f for _, f in nb_mibs][-20:]
             tmp = MIB_F + ".tmp"
             with open(tmp, "w") as out_f:
-                json.dump({"ts": time.time(), "last": fp,
-                           "fps": [f for _, f in mibs][-20:]}, out_f)
+                json.dump(mib_payload, out_f)
             os.replace(tmp, MIB_F)
             for r in known.values():
-                r["mib"] = fp
-                r["mib_t"] = mibs[-1][0]
+                if r.get("rat") == "NB-IoT":
+                    if nb_mibs:
+                        r["mib"] = nb_mibs[-1][1]
+                        r["mib_t"] = nb_mibs[-1][0]
+                elif eutra_mibs:
+                    r["mib"] = eutra_mibs[-1][1]
+                    r["mib_t"] = eutra_mibs[-1][0]
         if pages:
             paging_rows = [(time.time(), pages, page_recs)]
+            page_payload = {"ts": time.time(), "pages": pages, "recs": page_recs}
+            if nb_pages:
+                page_payload["nb_pages"] = nb_pages
+                page_payload["nb_recs"] = nb_page_recs
             tmp = PAGE_F + ".tmp"
             with open(tmp, "w") as out_f:
-                json.dump({"ts": time.time(), "pages": pages, "recs": page_recs},
-                          out_f)
+                json.dump(page_payload, out_f)
             os.replace(tmp, PAGE_F)
             for r in known.values():
-                r["paging_win"] = pages
-                r["paging_recs"] = page_recs
+                if r.get("rat") == "NB-IoT":
+                    if nb_pages:
+                        r["paging_win"] = nb_pages
+                        r["paging_recs"] = nb_page_recs
+                elif eutra_pages:
+                    r["paging_win"] = eutra_pages
+                    r["paging_recs"] = eutra_page_recs
         if n_parsed > 0 or mibs or pages or not os.path.exists(CELLS_F):
             try:
                 tmp = CELLS_F + ".tmp"
