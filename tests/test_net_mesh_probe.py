@@ -3449,6 +3449,519 @@ class TestNonInterferenceAndLocalHttpBenchmark(unittest.TestCase):
         self.assertIn("--stage2-active", proc.stdout)
         self.assertIn("--allow-rndis-qdisc", proc.stdout)
         self.assertIn("--wg-private-key-file", proc.stdout)
+        self.assertIn("--wg-handshake-timeout", proc.stdout)
+
+    def test_resolve_handshake_timeout_and_clamping(self) -> None:
+        self.assertEqual(net_mesh_probe.DEFAULT_WG_HANDSHAKE_TIMEOUT_S, 8.0)
+        self.assertEqual(net_mesh_probe.DEFAULT_WG_REMOTE_HANDSHAKE_TIMEOUT_S, 15.0)
+
+        # Default caps: 8.0s for local_loopback, 15.0s for remote_peer.
+        self.assertEqual(
+            probe.resolve_handshake_timeout_s(probe.ProbeConfig(duration_s=60), loopback_mode=True),
+            8.0,
+        )
+        self.assertEqual(
+            probe.resolve_handshake_timeout_s(probe.ProbeConfig(duration_s=60), loopback_mode=False),
+            15.0,
+        )
+
+        # Clamped to duration_s when deadman window is shorter than default.
+        self.assertEqual(
+            probe.resolve_handshake_timeout_s(probe.ProbeConfig(duration_s=5), loopback_mode=True),
+            5.0,
+        )
+        self.assertEqual(
+            probe.resolve_handshake_timeout_s(probe.ProbeConfig(duration_s=8), loopback_mode=False),
+            8.0,
+        )
+
+        # Explicit --wg-handshake-timeout override clamped to 1..duration_s.
+        self.assertEqual(
+            probe.resolve_handshake_timeout_s(
+                probe.ProbeConfig(duration_s=60, wg_handshake_timeout_s=22.5),
+                loopback_mode=False,
+            ),
+            22.5,
+        )
+        self.assertEqual(
+            probe.resolve_handshake_timeout_s(
+                probe.ProbeConfig(duration_s=12, wg_handshake_timeout_s=25.0),
+                loopback_mode=False,
+            ),
+            12.0,
+        )
+        self.assertEqual(
+            probe.resolve_handshake_timeout_s(
+                probe.ProbeConfig(duration_s=12, wg_handshake_timeout_s=0.2),
+                loopback_mode=False,
+            ),
+            1.0,
+        )
+        self.assertEqual(
+            probe.resolve_handshake_timeout_s(
+                probe.ProbeConfig(duration_s=60, wg_handshake_timeout_s=float("nan")),
+                loopback_mode=False,
+            ),
+            15.0,
+        )
+
+        parsed = probe.build_arg_parser().parse_args(["--wg-handshake-timeout", "18.5"])
+        self.assertEqual(parsed.wg_handshake_timeout, 18.5)
+
+    def test_resolve_tunnel_tcp_probe_target(self) -> None:
+        # Default control URL targets peer tunnel IP on deck_port when htb_iface is wg-lab0.
+        self.assertEqual(
+            probe.resolve_tunnel_tcp_probe_target(probe.ProbeConfig()),
+            ("10.99.77.2", 8400),
+        )
+        self.assertEqual(
+            probe.resolve_tunnel_tcp_probe_target(
+                probe.ProbeConfig(control_url="http://10.99.77.2:9443/api/meta")
+            ),
+            ("10.99.77.2", 9443),
+        )
+        self.assertEqual(
+            probe.resolve_tunnel_tcp_probe_target(
+                probe.ProbeConfig(control_url="http://10.99.77.2/api/meta")
+            ),
+            ("10.99.77.2", 80),
+        )
+        self.assertEqual(
+            probe.resolve_tunnel_tcp_probe_target(
+                probe.ProbeConfig(control_url="https://10.99.77.2/api/meta")
+            ),
+            ("10.99.77.2", 443),
+        )
+        # Non-matching hosts or non-wg HTB targets must not be probed.
+        self.assertIsNone(
+            probe.resolve_tunnel_tcp_probe_target(
+                probe.ProbeConfig(control_url="http://127.0.0.1:8400/api/meta")
+            )
+        )
+        self.assertIsNone(
+            probe.resolve_tunnel_tcp_probe_target(
+                probe.ProbeConfig(htb_iface="rndis0")
+            )
+        )
+        self.assertIsNone(
+            probe.resolve_tunnel_tcp_probe_target(
+                probe.ProbeConfig(control_url="http://10.99.77.2:99999/api/meta")
+            )
+        )
+
+    def test_wireguard_stage2_firewalled_remote_peer_verifies_after_keepalive_and_runs_stage2b(
+        self,
+    ) -> None:
+        key_dir = os.path.join(self.tmpdir, "net_mesh_probe", "keys_fw_ok")
+        os.makedirs(key_dir, mode=0o700, exist_ok=True)
+        user_key_path = os.path.join(key_dir, "wg-lab0.key")
+        user_priv = "ZmlyZXdhbGxlZHRlc3Rwcml2YXRla2V5MTIzNDU2Nzg="
+        derived_pub = "ZmlyZXdhbGxlZHRlc3RwdWJsaWNrZXkxMjM0NTY3ODk="
+        peer_pub = "ZmlyZXdhbGxlZHBlZXJwdWJsaWNrZXkxMjM0NTY3ODk="
+        with open(user_key_path, "w", encoding="utf-8") as fh:
+            fh.write(user_priv + "\n")
+        os.chmod(user_key_path, 0o600)
+
+        fake_diag = os.path.join(self.tmpdir, "diag_fw_ok")
+        with open(fake_diag, "w", encoding="utf-8") as fh:
+            fh.write("diag")
+
+        clock = {"now": 100.0}
+        udp_probes: List[Tuple[str, int]] = []
+        tcp_probes: List[Tuple[str, int, float]] = []
+        seen_wg_kwargs: Dict[str, Any] = {}
+        htb_called = False
+
+        def fake_monotonic() -> float:
+            return clock["now"]
+
+        def fake_sleep(dt: float) -> None:
+            clock["now"] += float(dt)
+
+        def fake_which(name: str) -> Optional[str]:
+            return f"/usr/bin/{name}" if name in ("ip", "tc", "wg", "bridge") else None
+
+        def fake_run(cmd: Sequence[str], _timeout: float) -> Tuple[int, str, str]:
+            if cmd[1:] == ["-V"]:
+                return 0, "ip utility", ""
+            if cmd[1:4] == ["show", "wg-lab0", "dump"]:
+                elapsed = clock["now"] - 100.0
+                # Firewalled peer: handshake + TX immediately, RX stays 0 until 10s passive keepalive.
+                rx_bytes = 0 if elapsed < 10.2 else 148
+                tx_bytes = 296 if elapsed < 10.2 else 444
+                return (
+                    0,
+                    f"priv\t{derived_pub}\t51820\toff\n"
+                    f"{peer_pub}\t(none)\t192.168.1.50:51820\t10.99.77.2/32\t1734567900\t{rx_bytes}\t{tx_bytes}\toff\n",
+                    "",
+                )
+            if cmd[1:4] == ["addr", "show", "dev"]:
+                return 0, "inet 10.77.77.2/24 brd 10.77.77.255 scope global rndis0\n", ""
+            if cmd[1:3] == ["link", "show"]:
+                return 1, "", "does not exist"
+            if cmd[1:3] == ["netns", "list"]:
+                return 0, "", ""
+            return 0, "", ""
+
+        def fake_wg_runner(**kwargs: Any) -> Dict[str, Any]:
+            seen_wg_kwargs.update(kwargs)
+            with (
+                mock.patch.object(wireguard.time, "monotonic", side_effect=fake_monotonic),
+                mock.patch.object(wireguard.time, "sleep", side_effect=fake_sleep),
+            ):
+                return wireguard.run_wireguard_stage2(
+                    **kwargs,
+                    pubkey_runner=lambda _wg, _priv: (0, derived_pub + "\n", ""),
+                    udp_probe_fn=lambda ip, port, _payload: udp_probes.append((ip, port)),
+                    tcp_probe_fn=lambda ip, port, timeout_s: tcp_probes.append((ip, port, timeout_s)),
+                )
+
+        def fake_htb(**_kwargs: Any) -> Dict[str, Any]:
+            nonlocal htb_called
+            htb_called = True
+            return {"status": "VERIFIED", "reason": "OK"}
+
+        env = {
+            runtime.ENV_RUNTIME_ROOT: self.tmpdir,
+            net_mesh_probe.ENV_OPT_IN: "1",
+        }
+        cfg = probe.ProbeConfig(
+            stage2_active=True,
+            duration_s=30,
+            peer_endpoint="192.168.1.50:51820",
+            peer_public_key=peer_pub,
+            wg_private_key_file=user_key_path,
+            key_dir=key_dir,
+            diag_path=fake_diag,
+            install_signals=False,
+            enable_watchdog=False,
+        )
+        report = probe.run_probe(
+            cfg,
+            env=env,
+            which_fn=fake_which,
+            run_cmd=fake_run,
+            netlink_probe_fn=lambda: {
+                "available": True,
+                "status": "OK",
+                "reason": "OK",
+                "family_id": 29,
+                "family_name": "wireguard",
+                "detail": "ok",
+            },
+            deck_probe_fn=lambda **_kw: {"healthy": True, "http_status": 200},
+            wg_runner=fake_wg_runner,
+            htb_runner=fake_htb,
+        )
+
+        self.assertEqual(seen_wg_kwargs["handshake_timeout_s"], 15.0)
+        self.assertEqual(seen_wg_kwargs["tcp_probe_target"], ("10.99.77.2", 8400))
+        self.assertGreater(len(udp_probes), 10)
+        self.assertGreater(len(tcp_probes), 10)
+        self.assertTrue(all(ip == "10.99.77.2" and port == 8400 for ip, port, _ in tcp_probes))
+        self.assertEqual(report["status"], "VERIFIED")
+        self.assertEqual(report["stage2"]["wireguard"]["status"], "VERIFIED")
+        self.assertEqual(report["stage2"]["wireguard"]["rx_bytes"], 148)
+        self.assertEqual(report["stage2"]["wireguard"]["tx_bytes"], 444)
+        self.assertTrue(htb_called)
+
+    def test_wireguard_stage2_firewalled_remote_peer_short_duration_clamps_and_reports_zero_rx(
+        self,
+    ) -> None:
+        key_dir = os.path.join(self.tmpdir, "net_mesh_probe", "keys_fw_timeout")
+        os.makedirs(key_dir, mode=0o700, exist_ok=True)
+        user_key_path = os.path.join(key_dir, "wg-lab0.key")
+        user_priv = "c2hvcnRkdXJhdGlvbnByaXZhdGVrZXkxMjM0NTY3ODk="
+        derived_pub = "c2hvcnRkdXJhdGlvbnB1YmxpY2tleTEyMzQ1Njc4OTA="
+        peer_pub = "c2hvcnRkdXJhdGlvbnBlZXJwdWJsaWNrZXkxMjM0NTY="
+        with open(user_key_path, "w", encoding="utf-8") as fh:
+            fh.write(user_priv + "\n")
+        os.chmod(user_key_path, 0o600)
+
+        fake_diag = os.path.join(self.tmpdir, "diag_fw_timeout")
+        with open(fake_diag, "w", encoding="utf-8") as fh:
+            fh.write("diag")
+
+        clock = {"now": 500.0}
+        seen_wg_kwargs: Dict[str, Any] = {}
+        htb_called = False
+
+        def fake_monotonic() -> float:
+            return clock["now"]
+
+        def fake_sleep(dt: float) -> None:
+            clock["now"] += float(dt)
+
+        def fake_which(name: str) -> Optional[str]:
+            return f"/usr/bin/{name}" if name in ("ip", "tc", "wg", "bridge") else None
+
+        def fake_run(cmd: Sequence[str], _timeout: float) -> Tuple[int, str, str]:
+            if cmd[1:] == ["-V"]:
+                return 0, "ip utility", ""
+            if cmd[1:4] == ["show", "wg-lab0", "dump"]:
+                return (
+                    0,
+                    f"priv\t{derived_pub}\t51820\toff\n"
+                    f"{peer_pub}\t(none)\t192.168.1.50:51820\t10.99.77.2/32\t1734567901\t0\t296\toff\n",
+                    "",
+                )
+            if cmd[1:4] == ["addr", "show", "dev"]:
+                return 0, "inet 10.77.77.2/24 brd 10.77.77.255 scope global rndis0\n", ""
+            if cmd[1:3] == ["link", "show"]:
+                return 1, "", "does not exist"
+            if cmd[1:3] == ["netns", "list"]:
+                return 0, "", ""
+            return 0, "", ""
+
+        def fake_wg_runner(**kwargs: Any) -> Dict[str, Any]:
+            seen_wg_kwargs.update(kwargs)
+            with (
+                mock.patch.object(wireguard.time, "monotonic", side_effect=fake_monotonic),
+                mock.patch.object(wireguard.time, "sleep", side_effect=fake_sleep),
+            ):
+                return wireguard.run_wireguard_stage2(
+                    **kwargs,
+                    pubkey_runner=lambda _wg, _priv: (0, derived_pub + "\n", ""),
+                    udp_probe_fn=lambda _ip, _port, _payload: None,
+                    tcp_probe_fn=lambda _ip, _port, _timeout_s: None,
+                )
+
+        def fake_htb(**_kwargs: Any) -> Dict[str, Any]:
+            nonlocal htb_called
+            htb_called = True
+            return {"status": "VERIFIED", "reason": "OK"}
+
+        env = {
+            runtime.ENV_RUNTIME_ROOT: self.tmpdir,
+            net_mesh_probe.ENV_OPT_IN: "1",
+        }
+        cfg = probe.ProbeConfig(
+            stage2_active=True,
+            duration_s=8,
+            peer_endpoint="192.168.1.50:51820",
+            peer_public_key=peer_pub,
+            wg_private_key_file=user_key_path,
+            key_dir=key_dir,
+            diag_path=fake_diag,
+            install_signals=False,
+            enable_watchdog=False,
+        )
+        report = probe.run_probe(
+            cfg,
+            env=env,
+            which_fn=fake_which,
+            run_cmd=fake_run,
+            netlink_probe_fn=lambda: {
+                "available": True,
+                "status": "OK",
+                "reason": "OK",
+                "family_id": 29,
+                "family_name": "wireguard",
+                "detail": "ok",
+            },
+            deck_probe_fn=lambda **_kw: {"healthy": True, "http_status": 200},
+            wg_runner=fake_wg_runner,
+            htb_runner=fake_htb,
+        )
+
+        self.assertEqual(seen_wg_kwargs["handshake_timeout_s"], 8.0)
+        self.assertLessEqual(clock["now"] - 500.0, 8.0 + 1e-6)
+        self.assertEqual(report["status"], "STANDBY")
+        self.assertEqual(report["reason"], net_mesh_probe.STANDBY_HANDSHAKE_TIMEOUT)
+        wg_res = report["stage2"]["wireguard"]
+        self.assertEqual(wg_res["status"], "STANDBY")
+        self.assertEqual(wg_res["reason"], net_mesh_probe.STANDBY_HANDSHAKE_TIMEOUT)
+        self.assertEqual(wg_res["latest_handshake_epoch"], 1734567901)
+        self.assertEqual(wg_res["rx_bytes"], 0)
+        self.assertEqual(wg_res["tx_bytes"], 296)
+        self.assertIn("rx_bytes=0", wg_res["detail"])
+        self.assertIn("keepalive", wg_res["detail"].lower())
+        self.assertFalse(htb_called)
+        self.assertTrue(report["stage2"]["htb_qos"]["skipped"])
+
+    def test_wireguard_stage2_active_tcp_probe_and_real_socket_behavior(self) -> None:
+        # 1. Verify _send_tcp_probe connects cleanly to a real local TCP listener.
+        connected = threading.Event()
+
+        def responder(_req: bytes) -> bytes:
+            connected.set()
+            return b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK"
+
+        with _RawTcpServer(responder) as srv:
+            wireguard._send_tcp_probe("127.0.0.1", srv.port, timeout_s=0.2)
+            # Triggering connect may close before sending HTTP bytes; accept loop still runs.
+            time.sleep(0.05)
+
+        # Find an unused loopback port and ensure _send_tcp_probe handles connection refused cleanly.
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            unused_port = s.getsockname()[1]
+        t0 = time.monotonic()
+        wireguard._send_tcp_probe("127.0.0.1", unused_port, timeout_s=0.2)
+        self.assertLess(time.monotonic() - t0, 1.0)
+
+        # 2. Verify active TCP probe triggers immediate RX in remote_peer mode and is skipped in local_loopback.
+        key_dir = os.path.join(self.tmpdir, "keys_tcp_probe")
+        os.makedirs(key_dir, mode=0o700, exist_ok=True)
+        user_key_path = os.path.join(key_dir, "wg-lab0.key")
+        with open(user_key_path, "w", encoding="utf-8") as fh:
+            fh.write("dGNwcHJvYmVwcml2YXRla2V5MTIzNDU2Nzg5MDEyMzQ=\n")
+        os.chmod(user_key_path, 0o600)
+
+        tcp_triggered = {"done": False}
+        udp_calls: List[Tuple[str, int]] = []
+        tcp_calls: List[Tuple[str, int, float]] = []
+
+        def fake_which(name: str) -> Optional[str]:
+            return f"/usr/bin/{name}" if name in ("ip", "wg") else None
+
+        def fake_run(cmd: Sequence[str], _timeout: float) -> Tuple[int, str, str]:
+            if cmd[1:] == ["genkey"]:
+                return 0, "cHJpdmF0ZWtleWJhc2U2NGZvcnRlc3Rpbmdvbmx5MTIz=\n", ""
+            if cmd[1:4] == ["show", "wg-lab0", "dump"]:
+                rx = 180 if tcp_triggered["done"] else 0
+                return (
+                    0,
+                    "priv\tlocalpub\t51820\toff\n"
+                    f"peerpub\t(none)\t192.168.1.50:51820\t10.99.77.2/32\t1734567905\t{rx}\t240\toff\n",
+                    "",
+                )
+            return 0, "", ""
+
+        def fake_tcp_probe(ip: str, port: int, timeout_s: float) -> None:
+            tcp_calls.append((ip, port, timeout_s))
+            tcp_triggered["done"] = True
+
+        res_remote = wireguard.run_wireguard_stage2(
+            peer_endpoint="192.168.1.50:51820",
+            peer_public_key="peerpub",
+            local_private_key_file=user_key_path,
+            key_dir=key_dir,
+            handshake_timeout_s=2.0,
+            tcp_probe_target=("10.99.77.2", 8400),
+            which_fn=fake_which,
+            run_cmd=fake_run,
+            pubkey_runner=lambda _wg, _priv: (0, "localpub\n", ""),
+            udp_probe_fn=lambda ip, port, _payload: udp_calls.append((ip, port)),
+            tcp_probe_fn=fake_tcp_probe,
+        )
+        self.assertEqual(res_remote["status"], "VERIFIED")
+        self.assertEqual(len(udp_calls), 1)
+        self.assertEqual(len(tcp_calls), 1)
+        self.assertEqual(tcp_calls[0][:2], ("10.99.77.2", 8400))
+
+        # In local_loopback mode, tcp_probe_fn must never be invoked even if tcp_probe_target is set.
+        loopback_tcp_calls: List[Tuple[str, int, float]] = []
+        tcp_triggered["done"] = True
+        res_loopback = wireguard.run_wireguard_stage2(
+            key_dir=key_dir,
+            handshake_timeout_s=1.0,
+            tcp_probe_target=("10.99.77.2", 8400),
+            which_fn=fake_which,
+            run_cmd=fake_run,
+            pubkey_runner=lambda _wg, _priv: (0, "localpub\n", ""),
+            udp_probe_fn=lambda _ip, _port, _payload: None,
+            tcp_probe_fn=lambda ip, port, t: loopback_tcp_calls.append((ip, port, t)),
+        )
+        self.assertEqual(res_loopback["status"], "VERIFIED")
+        self.assertEqual(loopback_tcp_calls, [])
+
+    def test_run_probe_omits_tcp_probe_target_for_legacy_wg_runner(self) -> None:
+        key_dir = os.path.join(self.tmpdir, "net_mesh_probe", "keys_legacy")
+        os.makedirs(key_dir, mode=0o700, exist_ok=True)
+        user_key_path = os.path.join(key_dir, "wg-lab0.key")
+        with open(user_key_path, "w", encoding="utf-8") as fh:
+            fh.write("bGVnYWN5cnVubmVycHJpdmF0ZWtleTEyMzQ1Njc4OTA=\n")
+        os.chmod(user_key_path, 0o600)
+
+        fake_diag = os.path.join(self.tmpdir, "diag_legacy")
+        with open(fake_diag, "w", encoding="utf-8") as fh:
+            fh.write("diag")
+
+        captured_timeout: List[float] = []
+
+        def legacy_wg_runner(
+            *,
+            wg_iface: str,
+            peer_iface: str,
+            local_cidr: str,
+            peer_cidr: str,
+            local_port: int,
+            peer_port: int,
+            peer_endpoint: Optional[str],
+            peer_public_key: Optional[str],
+            peer_netns: Optional[str],
+            key_dir: str,
+            handshake_timeout_s: float,
+            which_fn: Any,
+            run_cmd: Any,
+            registered_interfaces: Any,
+            registered_netns: Any,
+            registered_files: Any,
+        ) -> Dict[str, Any]:
+            captured_timeout.append(handshake_timeout_s)
+            return {
+                "status": "VERIFIED",
+                "reason": "OK",
+                "interface": wg_iface,
+                "mode": "remote_peer",
+                "handshake_verified": True,
+                "latest_handshake_epoch": 1734567910,
+                "rx_bytes": 128,
+                "tx_bytes": 256,
+                "created_interfaces": [wg_iface],
+                "created_netns": [],
+                "key_files": [],
+            }
+
+        def fake_which(name: str) -> Optional[str]:
+            return f"/usr/bin/{name}" if name in ("ip", "tc", "wg", "bridge") else None
+
+        def fake_run(cmd: Sequence[str], _timeout: float) -> Tuple[int, str, str]:
+            if cmd[1:] == ["-V"]:
+                return 0, "ip utility", ""
+            if cmd[1:4] == ["addr", "show", "dev"]:
+                return 0, "inet 10.77.77.2/24 brd 10.77.77.255 scope global rndis0\n", ""
+            if cmd[1:3] == ["link", "show"]:
+                return 1, "", "does not exist"
+            if cmd[1:3] == ["netns", "list"]:
+                return 0, "", ""
+            return 0, "", ""
+
+        env = {
+            runtime.ENV_RUNTIME_ROOT: self.tmpdir,
+            net_mesh_probe.ENV_OPT_IN: "1",
+        }
+        cfg = probe.ProbeConfig(
+            stage2_active=True,
+            duration_s=30,
+            peer_endpoint="192.168.1.50:51820",
+            peer_public_key="peerpub",
+            wg_private_key_file=user_key_path,
+            key_dir=key_dir,
+            diag_path=fake_diag,
+            install_signals=False,
+            enable_watchdog=False,
+        )
+        report = probe.run_probe(
+            cfg,
+            env=env,
+            which_fn=fake_which,
+            run_cmd=fake_run,
+            netlink_probe_fn=lambda: {
+                "available": True,
+                "status": "OK",
+                "reason": "OK",
+                "family_id": 29,
+                "family_name": "wireguard",
+                "detail": "ok",
+            },
+            deck_probe_fn=lambda **_kw: {"healthy": True, "http_status": 200},
+            wg_runner=legacy_wg_runner,
+            htb_runner=lambda **_kw: {"status": "VERIFIED", "reason": "OK"},
+        )
+        self.assertEqual(report["status"], "VERIFIED")
+        self.assertEqual(captured_timeout, [15.0])
 
 
 if __name__ == "__main__":
