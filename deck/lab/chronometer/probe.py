@@ -191,6 +191,7 @@ def run_chronometer(
         )
         return snap
 
+    discipliner: Optional[ClockDiscipliner] = None
     ntp_server: Optional[LanNtpServer] = None
     stopper = stop_event or threading.Event()
     last_snapshot: Dict[str, Any] = {}
@@ -279,6 +280,8 @@ def run_chronometer(
 
         return last_snapshot
     finally:
+        if discipliner is not None:
+            discipliner.disarm()
         if ntp_server is not None:
             ntp_server.stop()
         release_exclusive_lock(lock_fd)
