@@ -1345,7 +1345,7 @@ function updateLinkState(ev,opts){
  var skipSync=!!(opts&&opts.skipSync);
  if(!skipSync&&!document.hidden&&(changed||(opts&&opts.forceSync)||ev==="offline"||ev==="ws_close"||ev==="poll_err"||ev==="ws_open")){
   if(typeof syncLiveLinkChrome==="function")syncLiveLinkChrome(nowMs/1000);
-  if(changed||ev==="offline"||ev==="ws_close"||ev==="poll_err"){
+  if(ev!=="tick"&&(changed||ev==="offline"||ev==="ws_close"||ev==="poll_err")){
    if(typeof scheduleHudScope==="function")scheduleHudScope();
    if(typeof window!=="undefined"&&typeof window._opSchedule==="function")window._opSchedule();
   }
