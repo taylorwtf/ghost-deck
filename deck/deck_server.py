@@ -28,6 +28,10 @@ DECK_DIR = os.path.dirname(os.path.abspath(__file__))
 if DECK_DIR not in sys.path:
     sys.path.insert(0, DECK_DIR)
 try:
+    from brand import add_banner_args, print_banner
+except ImportError:  # pragma: no cover - package import path
+    from deck.brand import add_banner_args, print_banner
+try:
     from rfdb_fleet import (
         DEFAULT_NODE_ID,
         MAX_FLEET_META_BYTES,
@@ -8296,8 +8300,44 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
             self.release_http_slot()
 
 
+def build_arg_parser():
+    import argparse
+    parser = argparse.ArgumentParser(
+        description="Ghost Deck native-chroot telemetry server."
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Suppress interactive banner output (machine-readable mode).",
+    )
+    add_banner_args(parser)
+    return parser
+
+
+def emit_startup_banner(
+    bind_host,
+    bind_port,
+    *,
+    json_mode=False,
+    quiet=False,
+    no_banner=False,
+    stream=None,
+):
+    print_banner(
+        "deck-server",
+        f"listening on {bind_host}:{bind_port}",
+        stream=stream,
+        json_mode=json_mode,
+        quiet=quiet,
+        no_banner=no_banner,
+    )
+    if not quiet:
+        target = sys.stdout if stream is None else stream
+        print(f"DECK SERVER LISTENING ON {bind_host}:{bind_port}", file=target, flush=True)
+
+
 if __name__ == "__main__":
-    import sys
+    args = build_arg_parser().parse_args()
     try:
         with open("/proc/self/oom_score_adj", "w") as f: f.write("-16")
     except Exception: pass
@@ -8312,5 +8352,11 @@ if __name__ == "__main__":
     if HEARTBEAT_TARGET is not None:
         threading.Thread(target=heartbeat_loop, daemon=True).start()
     threading.Thread(target=kiosk_watch_loop, daemon=True).start()
-    print(f"DECK SERVER LISTENING ON {bind_host}:{bind_port}", flush=True)
+    emit_startup_banner(
+        bind_host,
+        bind_port,
+        json_mode=args.json,
+        quiet=args.quiet,
+        no_banner=args.no_banner,
+    )
     BoundedThreadingHTTPServer((bind_host, bind_port), H).serve_forever()

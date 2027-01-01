@@ -17,6 +17,20 @@ from typing import Any, Dict, List, Optional
 if __package__ in (None, ""):
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))))
 
+try:
+    from deck.brand import (
+        add_banner_args,
+        print_banner as print_brand_banner,
+    )
+except ImportError:  # pragma: no cover - direct script execution inside chroot
+    _deck_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    if _deck_dir not in sys.path:
+        sys.path.insert(0, _deck_dir)
+    from brand import (  # type: ignore
+        add_banner_args,
+        print_banner as print_brand_banner,
+    )
+
 from deck.lab.sensor_probe import (
     DEFAULT_BRIDGE_STALE_SEC,
     SENSOR_TYPES,
@@ -269,6 +283,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional path to atomically write JSON inventory report.",
     )
+    add_banner_args(parser)
     return parser
 
 
@@ -288,6 +303,13 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.json:
         print(json.dumps(report, indent=2, sort_keys=True))
     else:
+        print_brand_banner(
+            "sensor-probe",
+            "9-DOF & Barometer Hardware Feasibility Probe",
+            json_mode=args.json,
+            quiet=args.quiet,
+            no_banner=args.no_banner,
+        )
         print(format_inventory_table(report))
     return 0
 
