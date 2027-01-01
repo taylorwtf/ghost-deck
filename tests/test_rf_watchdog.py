@@ -1436,6 +1436,142 @@ class TestRfWatchdog(unittest.TestCase):
         self.assertAlmostEqual(base["watch_state"]["L:101:1950"]["last"], t0 - 10, places=3)
         self.assertAlmostEqual(base["watch_state"]["c:202"]["last"], t0 - 12, places=3)
 
+    def test_classify_weak_cipher(self):
+        # Bracketed weak flags
+        self.assertEqual(rf_watchdog.classify_weak_cipher("[ESS]"), "OPEN")
+        self.assertEqual(rf_watchdog.classify_weak_cipher("[WPS][ESS]"), "OPEN")
+        self.assertEqual(rf_watchdog.classify_weak_cipher("[ess]"), "OPEN")
+        self.assertEqual(rf_watchdog.classify_weak_cipher("[WEP][ESS]"), "WEP")
+        self.assertEqual(rf_watchdog.classify_weak_cipher("[wep][ess]"), "WEP")
+        self.assertEqual(rf_watchdog.classify_weak_cipher("[WPA-PSK-TKIP][ESS]"), "WPA-PSK")
+        self.assertEqual(rf_watchdog.classify_weak_cipher("[wpa-psk-tkip][ess]"), "WPA-PSK")
+
+        # Bracketed strong / mixed transition flags
+        self.assertIsNone(rf_watchdog.classify_weak_cipher("[WPA-PSK-TKIP][WPA2-PSK-CCMP][ESS]"))
+        self.assertIsNone(rf_watchdog.classify_weak_cipher("[WPA2-PSK-CCMP][ESS]"))
+        self.assertIsNone(rf_watchdog.classify_weak_cipher("[RSN-SAE-CCMP][ESS]"))
+        self.assertIsNone(rf_watchdog.classify_weak_cipher("[RSN-OWE-CCMP][ESS]"))
+        self.assertIsNone(rf_watchdog.classify_weak_cipher("[WPA3-SAE-CCMP][ESS]"))
+
+        # Legacy unbracketed values
+        self.assertEqual(rf_watchdog.classify_weak_cipher("OPEN"), "OPEN")
+        self.assertEqual(rf_watchdog.classify_weak_cipher("NONE"), "OPEN")
+        self.assertEqual(rf_watchdog.classify_weak_cipher("open"), "OPEN")
+        self.assertEqual(rf_watchdog.classify_weak_cipher("WEP"), "WEP")
+        self.assertEqual(rf_watchdog.classify_weak_cipher("WPA"), "WPA-PSK")
+        self.assertEqual(rf_watchdog.classify_weak_cipher("WPA-PSK"), "WPA-PSK")
+        for strong in ("WPA2", "WPA3", "RSN", "OWE", "SAE"):
+            self.assertIsNone(rf_watchdog.classify_weak_cipher(strong))
+
+        # Unknown, empty, and non-string values
+        for unknown in ("?", " ? ", "", "   ", None, "[]", 123):
+            self.assertIsNone(rf_watchdog.classify_weak_cipher(unknown))
+
+    def test_open_cipher_alerts_and_events_daily_dedupe_and_dirty_gating(self):
+        t0 = 1_700_000_000.0
+        self._insert_wifi([
+            # Weak ciphers -> should emit OPEN_CIPHER alert + CIPHER_<class> event
+            ("aa:01:00:00:00:01", "OpenEss", 1, 2412, -50, "[ESS]", "V", t0, t0),
+            ("aa:01:00:00:00:02", "OpenWps", 6, 2437, -52, "[WPS][ESS]", "V", t0, t0),
+            ("aa:01:00:00:00:03", "LegacyWep", 11, 2462, -55, "[WEP][ESS]", "V", t0, t0),
+            ("aa:01:00:00:00:04", "LegacyWpa", 1, 2412, -58, "[WPA-PSK-TKIP][ESS]", "V", t0, t0),
+            ("aa:01:00:00:00:05", "LiteralOpen", 6, 2437, -60, "OPEN", "V", t0, t0),
+            # Strong, mixed, unknown, and hidden -> should emit neither alert nor event
+            ("bb:01:00:00:00:01", "MixedWpa2", 1, 2412, -50, "[WPA-PSK-TKIP][WPA2-PSK-CCMP][ESS]", "V", t0, t0),
+            ("bb:01:00:00:00:02", "StrongWpa2", 6, 2437, -50, "[WPA2-PSK-CCMP][ESS]", "V", t0, t0),
+            ("bb:01:00:00:00:03", "StrongWpa3", 11, 2462, -50, "[RSN-SAE-CCMP][ESS]", "V", t0, t0),
+            ("bb:01:00:00:00:04", "StrongOwe", 1, 2412, -50, "[RSN-OWE-CCMP][ESS]", "V", t0, t0),
+            ("bb:01:00:00:00:05", "DumpsysRow", 6, 2437, -50, "?", "V", t0, t0),
+            ("bb:01:00:00:00:06", "NullCipher", 11, 2462, -50, None, "V", t0, t0),
+            ("bb:01:00:00:00:07", "<hidden>", 1, 2412, -50, "[ESS]", "V", t0, t0),
+        ])
+
+        replaces = []
+        orig_replace = os.replace
+
+        def tracked_replace(src, dst):
+            replaces.append(dst)
+            return orig_replace(src, dst)
+
+        with mock.patch("rf_watchdog.time.time", return_value=t0), \
+             mock.patch("rf_watchdog.os.replace", side_effect=tracked_replace):
+            base, alerts, wrote = rf_watchdog.run_cycle({"bssids": {}, "ssid_bss": {}}, [], dirty=False)
+
+        self.assertTrue(wrote)
+        self.assertIn(self.base_path, replaces)
+
+        open_alerts = [a for a in alerts if a.get("rule") == "OPEN_CIPHER"]
+        self.assertEqual(len(open_alerts), 5)
+        by_key = {a["key"]: a for a in open_alerts}
+        expected = {
+            "OPEN_CIPHER:aa:01:00:00:00:01:OPEN": "OpenEss aa:01:00:00:00:01 OPEN ([ESS])",
+            "OPEN_CIPHER:aa:01:00:00:00:02:OPEN": "OpenWps aa:01:00:00:00:02 OPEN ([WPS][ESS])",
+            "OPEN_CIPHER:aa:01:00:00:00:03:WEP": "LegacyWep aa:01:00:00:00:03 WEP ([WEP][ESS])",
+            "OPEN_CIPHER:aa:01:00:00:00:04:WPA-PSK": "LegacyWpa aa:01:00:00:00:04 WPA-PSK ([WPA-PSK-TKIP][ESS])",
+            "OPEN_CIPHER:aa:01:00:00:00:05:OPEN": "LiteralOpen aa:01:00:00:00:05 OPEN (OPEN)",
+        }
+        self.assertEqual(set(by_key.keys()), set(expected.keys()))
+        for key, expected_data in expected.items():
+            self.assertEqual(by_key[key]["sev"], "INFO")
+            self.assertEqual(by_key[key]["rule"], "OPEN_CIPHER")
+            self.assertEqual(by_key[key]["data"], expected_data)
+
+        # Verify DB events: 3 CIPHER_OPEN, 1 CIPHER_WEP, 1 CIPHER_WPA-PSK, 0 CIPHER_?
+        cipher_events = [e for e in self._fetch_events() if e[2].startswith("CIPHER_")]
+        self.assertEqual(len(cipher_events), 5)
+        self.assertEqual(len(self._fetch_events("CIPHER_OPEN")), 3)
+        self.assertEqual(len(self._fetch_events("CIPHER_WEP")), 1)
+        self.assertEqual(len(self._fetch_events("CIPHER_WPA-PSK")), 1)
+        self.assertEqual(self._fetch_events("CIPHER_?"), [])
+
+        # Same UTC day (even beyond 900s cooldown): no duplicate alerts/events and no watchdog.json rewrite.
+        t_same_day = t0 + 1800.0
+        replaces.clear()
+        with mock.patch("rf_watchdog.time.time", return_value=t_same_day), \
+             mock.patch("rf_watchdog.os.replace", side_effect=tracked_replace):
+            base, alerts, wrote2 = rf_watchdog.run_cycle(base, alerts, dirty=False)
+        self.assertFalse(wrote2)
+        self.assertEqual(replaces, [self.out_path])
+        self.assertEqual(len([a for a in alerts if a.get("rule") == "OPEN_CIPHER"]), 5)
+        self.assertEqual(len([e for e in self._fetch_events() if e[2].startswith("CIPHER_")]), 5)
+
+        # Next UTC day: re-emits weak cipher events and alerts once more.
+        t_next_day = t0 + 86400.0
+        replaces.clear()
+        with mock.patch("rf_watchdog.time.time", return_value=t_next_day), \
+             mock.patch("rf_watchdog.os.replace", side_effect=tracked_replace):
+            base, alerts, wrote3 = rf_watchdog.run_cycle(base, alerts, dirty=False)
+        self.assertTrue(wrote3)
+        self.assertIn(self.base_path, replaces)
+        self.assertEqual(len([a for a in alerts if a.get("rule") == "OPEN_CIPHER"]), 10)
+        self.assertEqual(len([e for e in self._fetch_events() if e[2].startswith("CIPHER_")]), 10)
+
+    def test_unknown_and_strong_ciphers_do_not_dirty_baseline(self):
+        t0 = 1_700_000_000.0
+        self._insert_wifi([
+            ("cc:01:00:00:00:01", "DumpsysOnly", 1, 2412, -55, "?", "V", t0, t0),
+            ("cc:01:00:00:00:02", "Wpa2Only", 6, 2437, -55, "[WPA2-PSK-CCMP][ESS]", "V", t0, t0),
+            ("cc:01:00:00:00:03", "Wpa3Only", 11, 2462, -55, "[RSN-SAE-CCMP][ESS]", "V", t0, t0),
+        ])
+        base = {
+            "bssids": {
+                "cc:01:00:00:00:01": {"ssid": "DumpsysOnly", "first": t0},
+                "cc:01:00:00:00:02": {"ssid": "Wpa2Only", "first": t0},
+                "cc:01:00:00:00:03": {"ssid": "Wpa3Only", "first": t0},
+            },
+            "ssid_bss": {
+                "DumpsysOnly": {"cc:01:00:00:00:01": 2412},
+                "Wpa2Only": {"cc:01:00:00:00:02": 2437},
+                "Wpa3Only": {"cc:01:00:00:00:03": 2462},
+            },
+        }
+        with mock.patch("rf_watchdog.time.time", return_value=t0):
+            base, alerts, wrote = rf_watchdog.run_cycle(base, [], dirty=False)
+        self.assertFalse(wrote)
+        self.assertEqual([a for a in alerts if a.get("rule") == "OPEN_CIPHER"], [])
+        self.assertEqual([e for e in self._fetch_events() if e[2].startswith("CIPHER_")], [])
+        self.assertNotIn("cipher_evt", base)
+
 
 class TestRfWatchdogHaPush(unittest.TestCase):
     def setUp(self):
