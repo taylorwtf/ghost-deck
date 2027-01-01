@@ -179,6 +179,18 @@ EOF
 
 teardown_case() {
   PATH="$ORIG_PATH"
+  WIFI_SOCKETS_SRC=""
+  WIFI_SOCKETS_DST=""
+  WIFI_SOCKETS_VENDOR_DST=""
+  WIFI_SOCKETS_VENDOR_SRC="/data/vendor/wifi/wpa/sockets"
+  WIFI_SOCKETS_LEGACY_SRC="/data/misc/wifi/sockets"
+  BATTERY_SYSFS_SRC="/sys/class/power_supply/battery"
+  BATTERY_SYSFS_DST=""
+  SYSTEM_SRC="/system"
+  APEX_RUNTIME_SRC="/apex/com.android.runtime"
+  WIFISCAN_PKG_DIR="/data/data/com.local.wifiscan"
+  WIFISCAN_SRC=""
+  WIFISCAN_DST=""
   unset EDGE_CORE_DIR
 }
 
@@ -310,6 +322,9 @@ teardown_case
 # 6. Optional wifi/sockets degradation: prep() returns 0 and logs warning
 # ==============================================================================
 setup_case "optional_wifi_degraded"
+WIFI_SRC_REAL="$CASE_DIR/host_wifi_sockets"
+mkdir -p "$WIFI_SRC_REAL"
+WIFI_SOCKETS_SRC="$WIFI_SRC_REAL"
 cat > "$MOCK_BIN/mount" <<EOF
 #!/bin/sh
 for _arg in "\$@"; do _tgt="\$_arg"; done
@@ -340,11 +355,18 @@ teardown_case
 # 7. Idempotency: repeated prep() skips already-mounted targets (0 mounts, 0 sleeps)
 # ==============================================================================
 setup_case "idempotent_prep"
+WIFI_SOCKETS_VENDOR_SRC="$CASE_DIR/absent_vendor_wifi"
+WIFI_SOCKETS_LEGACY_SRC="$CASE_DIR/absent_legacy_wifi"
+SYSTEM_SRC="$CASE_DIR/absent_system"
+APEX_RUNTIME_SRC="$CASE_DIR/absent_apex"
+WIFISCAN_PKG_DIR="$CASE_DIR/absent_wifiscan"
+BATTERY_SYSFS_SRC="$CASE_DIR/absent_battery"
 cat > "$PROC_MOUNTS" <<EOF
 proc $CH/proc proc rw 0 0
 tmpfs $CH/dev tmpfs rw 0 0
 devpts $CH/dev/pts devpts rw 0 0
 tmpfs $CH/data/misc/wifi/sockets tmpfs rw 0 0
+sysfs $CH/sys sysfs rw 0 0
 EOF
 cat > "$MOCK_BIN/mount" <<EOF
 #!/bin/sh
@@ -1970,6 +1992,9 @@ if prep; then
 else
   fail "99-deck.sh prep() stays healthy when neither vendor nor legacy dir exists" "returned non-zero: $MOUNT_ERR"
 fi
+MOUNT_LOG_CONTENT=$(cat "$STATE_DIR/mount.log")
+assert_not_contains "99-deck.sh skips wifi mount when neither vendor nor legacy dir exists" "$CH/data/misc/wifi/sockets" "$MOUNT_LOG_CONTENT"
+assert_eq "99-deck.sh invokes sleep 0 times when neither wifi dir exists" "0" "$(wc -l < "$STATE_DIR/sleep.log" | tr -d ' ')"
 WIFI_SOCKETS_VENDOR_SRC="/data/vendor/wifi/wpa/sockets"
 WIFI_SOCKETS_LEGACY_SRC="/data/misc/wifi/sockets"
 teardown_case
@@ -2245,8 +2270,9 @@ teardown_case
 
 # 14c. Optional full sysfs + battery fallback failure both degrade gracefully (prep() returns 0)
 setup_case "battery_sysfs_optional_degraded"
-BAT_SRC="$CASE_DIR/missing_battery_sysfs"
+BAT_SRC="$CASE_DIR/host_battery_sysfs_fail"
 BAT_DST="$CH/sys/class/power_supply/battery"
+mkdir -p "$BAT_SRC"
 BATTERY_SYSFS_SRC="$BAT_SRC"
 BATTERY_SYSFS_DST="$BAT_DST"
 cat > "$MOCK_BIN/mount" <<EOF
@@ -3283,6 +3309,264 @@ assert_not_contains "write error does not discard stderr" "no stderr" "$LOG_CONT
 chmod 644 "$USB_SRC/input_current_max"
 USB_SYSFS_SRC="/sys/class/power_supply/usb"
 USB_INPUT_CURRENT_MAX_UA=""
+teardown_case
+
+# ==============================================================================
+# 18. Optional mount source gating & /system + /apex symlink refusal
+# ==============================================================================
+
+# 18a. Absent optional host sources perform 0 mount calls, 0 sleeps, and create no target dirs
+setup_case "optional_mounts_absent_sources"
+WIFI_SOCKETS_VENDOR_SRC="$CASE_DIR/absent_vendor_wifi"
+WIFI_SOCKETS_LEGACY_SRC="$CASE_DIR/absent_legacy_wifi"
+SYSTEM_SRC="$CASE_DIR/absent_system"
+APEX_RUNTIME_SRC="$CASE_DIR/absent_apex"
+WIFISCAN_PKG_DIR="$CASE_DIR/absent_wifiscan"
+BATTERY_SYSFS_SRC="$CASE_DIR/absent_battery"
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+for _arg in "\$@"; do _tgt="\$_arg"; done
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/mount"
+
+if prep; then
+  pass "prep() returns 0 when all optional host directories are absent"
+else
+  fail "prep() returns 0 when all optional host directories are absent" "returned non-zero: $MOUNT_ERR"
+fi
+MOUNT_LOG_CONTENT=$(cat "$STATE_DIR/mount.log")
+assert_not_contains "absent wifi source performs 0 mount attempts" "$CH/data/misc/wifi/sockets" "$MOUNT_LOG_CONTENT"
+assert_not_contains "absent vendor wifi source performs 0 mount attempts" "$CH/data/vendor/wifi/wpa/sockets" "$MOUNT_LOG_CONTENT"
+assert_not_contains "absent /system source performs 0 mount attempts" "$CH/system" "$MOUNT_LOG_CONTENT"
+assert_not_contains "absent /apex source performs 0 mount attempts" "$CH/apex/com.android.runtime" "$MOUNT_LOG_CONTENT"
+assert_not_contains "absent wifiscan source performs 0 mount attempts" "$CH/data/adb/edge-core/wifiscan" "$MOUNT_LOG_CONTENT"
+assert_not_contains "absent battery source performs 0 mount attempts" "$CH/sys/class/power_supply/battery" "$MOUNT_LOG_CONTENT"
+assert_eq "absent optional sources perform 0 backoff sleeps" "0" "$(wc -l < "$STATE_DIR/sleep.log" | tr -d ' ')"
+if [ ! -e "$CH/system" ] && [ ! -e "$CH/apex/com.android.runtime" ] && [ ! -e "$CH/data/misc/wifi/sockets" ]; then
+  pass "absent optional sources do not create chroot mount target directories"
+else
+  fail "absent optional sources do not create chroot mount target directories" "unexpected target dir created"
+fi
+teardown_case
+
+# 18b. Present SYSTEM_SRC and APEX_RUNTIME_SRC mount, stay idempotent, and degrade on mount failure
+setup_case "system_and_apex_present_and_degraded"
+SYS_HOST="$CASE_DIR/host_system"
+APEX_HOST="$CASE_DIR/host_apex_runtime"
+mkdir -p "$SYS_HOST" "$APEX_HOST"
+SYSTEM_SRC="$SYS_HOST"
+APEX_RUNTIME_SRC="$APEX_HOST"
+WIFI_SOCKETS_VENDOR_SRC="$CASE_DIR/absent_vendor_wifi"
+WIFI_SOCKETS_LEGACY_SRC="$CASE_DIR/absent_legacy_wifi"
+WIFISCAN_PKG_DIR="$CASE_DIR/absent_wifiscan"
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+for _arg in "\$@"; do _tgt="\$_arg"; done
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/mount"
+
+if prep; then
+  pass "prep() succeeds when SYSTEM_SRC and APEX_RUNTIME_SRC exist"
+else
+  fail "prep() succeeds when SYSTEM_SRC and APEX_RUNTIME_SRC exist" "returned non-zero: $MOUNT_ERR"
+fi
+MOUNT_LOG_CONTENT=$(cat "$STATE_DIR/mount.log")
+assert_contains "prep() bind-mounts SYSTEM_SRC to \$CH/system" "-o bind $SYS_HOST $CH/system" "$MOUNT_LOG_CONTENT"
+assert_contains "prep() bind-mounts APEX_RUNTIME_SRC to \$CH/apex/com.android.runtime" "-o bind $APEX_HOST $CH/apex/com.android.runtime" "$MOUNT_LOG_CONTENT"
+
+: > "$STATE_DIR/mount.log"
+if prep; then
+  pass "second prep() is idempotent with /system and /apex mounted"
+else
+  fail "second prep() is idempotent with /system and /apex mounted" "returned non-zero: $MOUNT_ERR"
+fi
+assert_eq "second prep() with /system and /apex invokes mount 0 times" "0" "$(wc -l < "$STATE_DIR/mount.log" | tr -d ' ')"
+teardown_case
+
+setup_case "system_mount_failure_degrades_with_backoff"
+SYS_HOST="$CASE_DIR/host_system"
+mkdir -p "$SYS_HOST"
+SYSTEM_SRC="$SYS_HOST"
+APEX_RUNTIME_SRC="$CASE_DIR/absent_apex"
+WIFI_SOCKETS_VENDOR_SRC="$CASE_DIR/absent_vendor_wifi"
+WIFI_SOCKETS_LEGACY_SRC="$CASE_DIR/absent_legacy_wifi"
+WIFISCAN_PKG_DIR="$CASE_DIR/absent_wifiscan"
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+for _arg in "\$@"; do _tgt="\$_arg"; done
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+if [ "\$_tgt" = "$CH/system" ]; then
+  printf 'EBUSY: system bind failed\n' >&2
+  exit 32
+fi
+printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/mount"
+
+if prep; then
+  pass "prep() returns 0 when existing SYSTEM_SRC fails to mount"
+else
+  fail "prep() returns 0 when existing SYSTEM_SRC fails to mount" "returned non-zero: $MOUNT_ERR"
+fi
+LOG_CONTENT=$(cat "$HOST_LOG")
+assert_contains "system mount failure logs degraded warning" "WARN optional mount degraded" "$LOG_CONTENT"
+assert_contains "system mount failure logs stderr" "system bind failed" "$LOG_CONTENT"
+SLEEP_SEQ=$(tr '\n' ' ' < "$STATE_DIR/sleep.log" | sed 's/ $//')
+assert_eq "system mount failure retries with bounded backoff (1 2 4)" "1 2 4" "$SLEEP_SEQ"
+teardown_case
+
+# 18c. Target symlink refusal for $CH/system, $CH/apex/com.android.runtime, and intermediate $CH/apex
+setup_case "system_and_apex_target_symlinks_refused"
+SYS_HOST="$CASE_DIR/host_system"
+APEX_HOST="$CASE_DIR/host_apex_runtime"
+ESCAPE_SYS="$CASE_DIR/escape_system"
+ESCAPE_APEX="$CASE_DIR/escape_apex"
+mkdir -p "$SYS_HOST" "$APEX_HOST" "$ESCAPE_SYS" "$ESCAPE_APEX" "$CH/apex"
+ln -s "$ESCAPE_SYS" "$CH/system"
+ln -s "$ESCAPE_APEX" "$CH/apex/com.android.runtime"
+SYSTEM_SRC="$SYS_HOST"
+APEX_RUNTIME_SRC="$APEX_HOST"
+WIFI_SOCKETS_VENDOR_SRC="$CASE_DIR/absent_vendor_wifi"
+WIFI_SOCKETS_LEGACY_SRC="$CASE_DIR/absent_legacy_wifi"
+WIFISCAN_PKG_DIR="$CASE_DIR/absent_wifiscan"
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+for _arg in "\$@"; do _tgt="\$_arg"; done
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/mount"
+
+if prep; then
+  pass "prep() stays healthy when \$CH/system and \$CH/apex/com.android.runtime are symlinks"
+else
+  fail "prep() stays healthy when \$CH/system and \$CH/apex/com.android.runtime are symlinks" "returned non-zero: $MOUNT_ERR"
+fi
+MOUNT_LOG_CONTENT=$(cat "$STATE_DIR/mount.log")
+LOG_CONTENT=$(cat "$HOST_LOG")
+assert_not_contains "prep() does not mount over symlink \$CH/system" "$CH/system" "$MOUNT_LOG_CONTENT"
+assert_not_contains "prep() does not mount over symlink \$CH/apex/com.android.runtime" "$CH/apex/com.android.runtime" "$MOUNT_LOG_CONTENT"
+assert_contains "prep() logs refusal for symlink \$CH/system" "optional mount refused: system target $CH/system" "$LOG_CONTENT"
+assert_contains "prep() logs refusal for symlink \$CH/apex/com.android.runtime" "optional mount refused: apex runtime target $CH/apex/com.android.runtime" "$LOG_CONTENT"
+teardown_case
+
+setup_case "apex_parent_symlink_refused"
+APEX_HOST="$CASE_DIR/host_apex_runtime"
+ESCAPE_APEX_PARENT="$CASE_DIR/escape_apex_parent"
+mkdir -p "$APEX_HOST" "$ESCAPE_APEX_PARENT"
+ln -s "$ESCAPE_APEX_PARENT" "$CH/apex"
+SYSTEM_SRC="$CASE_DIR/absent_system"
+APEX_RUNTIME_SRC="$APEX_HOST"
+WIFI_SOCKETS_VENDOR_SRC="$CASE_DIR/absent_vendor_wifi"
+WIFI_SOCKETS_LEGACY_SRC="$CASE_DIR/absent_legacy_wifi"
+WIFISCAN_PKG_DIR="$CASE_DIR/absent_wifiscan"
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+for _arg in "\$@"; do _tgt="\$_arg"; done
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/mount"
+
+if prep; then
+  pass "prep() stays healthy when \$CH/apex parent is a symlink"
+else
+  fail "prep() stays healthy when \$CH/apex parent is a symlink" "returned non-zero: $MOUNT_ERR"
+fi
+assert_not_contains "prep() does not mount through symlinked \$CH/apex" "$CH/apex/com.android.runtime" "$(cat "$STATE_DIR/mount.log")"
+assert_contains "prep() logs refusal for symlinked \$CH/apex parent" "optional mount refused: apex runtime target" "$(cat "$HOST_LOG")"
+if [ ! -e "$ESCAPE_APEX_PARENT/com.android.runtime" ]; then
+  pass "prep() does not mkdir inside symlinked \$CH/apex target"
+else
+  fail "prep() does not mkdir inside symlinked \$CH/apex target" "directory created inside symlink target"
+fi
+teardown_case
+
+# 18d. Source symlink refusal for SYSTEM_SRC and APEX_RUNTIME_SRC before mkdir
+setup_case "system_and_apex_source_symlinks_refused"
+REAL_SYS="$CASE_DIR/real_system"
+REAL_APEX="$CASE_DIR/real_apex"
+SYM_SYS="$CASE_DIR/sym_system"
+SYM_APEX="$CASE_DIR/sym_apex"
+mkdir -p "$REAL_SYS" "$REAL_APEX"
+ln -s "$REAL_SYS" "$SYM_SYS"
+ln -s "$REAL_APEX" "$SYM_APEX"
+SYSTEM_SRC="$SYM_SYS"
+APEX_RUNTIME_SRC="$SYM_APEX"
+WIFI_SOCKETS_VENDOR_SRC="$CASE_DIR/absent_vendor_wifi"
+WIFI_SOCKETS_LEGACY_SRC="$CASE_DIR/absent_legacy_wifi"
+WIFISCAN_PKG_DIR="$CASE_DIR/absent_wifiscan"
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+for _arg in "\$@"; do _tgt="\$_arg"; done
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/mount"
+
+if prep; then
+  pass "prep() stays healthy when SYSTEM_SRC and APEX_RUNTIME_SRC are symlinks"
+else
+  fail "prep() stays healthy when SYSTEM_SRC and APEX_RUNTIME_SRC are symlinks" "returned non-zero: $MOUNT_ERR"
+fi
+MOUNT_LOG_CONTENT=$(cat "$STATE_DIR/mount.log")
+LOG_CONTENT=$(cat "$HOST_LOG")
+assert_not_contains "prep() does not mount symlink SYSTEM_SRC" "$CH/system" "$MOUNT_LOG_CONTENT"
+assert_not_contains "prep() does not mount symlink APEX_RUNTIME_SRC" "$CH/apex/com.android.runtime" "$MOUNT_LOG_CONTENT"
+assert_contains "prep() logs refusal for symlink SYSTEM_SRC" "optional mount refused: system source $SYM_SYS is a symlink" "$LOG_CONTENT"
+assert_contains "prep() logs refusal for symlink APEX_RUNTIME_SRC" "optional mount refused: apex runtime source $SYM_APEX is a symlink" "$LOG_CONTENT"
+if [ ! -e "$CH/system" ] && [ ! -e "$CH/apex" ]; then
+  pass "symlinked SYSTEM_SRC and APEX_RUNTIME_SRC do not create chroot target dirs"
+else
+  fail "symlinked SYSTEM_SRC and APEX_RUNTIME_SRC do not create chroot target dirs" "target dir was created"
+fi
+teardown_case
+
+# 18e. Absent BATTERY_SYSFS_SRC skips fallback with 0 mount attempts when full sysfs fails
+setup_case "battery_sysfs_absent_skips_fallback"
+BAT_SRC="$CASE_DIR/absent_battery_sysfs"
+BAT_DST="$CH/sys/class/power_supply/battery"
+BATTERY_SYSFS_SRC="$BAT_SRC"
+BATTERY_SYSFS_DST="$BAT_DST"
+SYSTEM_SRC="$CASE_DIR/absent_system"
+APEX_RUNTIME_SRC="$CASE_DIR/absent_apex"
+WIFI_SOCKETS_VENDOR_SRC="$CASE_DIR/absent_vendor_wifi"
+WIFI_SOCKETS_LEGACY_SRC="$CASE_DIR/absent_legacy_wifi"
+WIFISCAN_PKG_DIR="$CASE_DIR/absent_wifiscan"
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+for _arg in "\$@"; do _tgt="\$_arg"; done
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+if [ "\$_tgt" = "$CH/sys" ]; then
+  printf 'EPERM: sysfs blocked\n' >&2
+  exit 32
+fi
+printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/mount"
+
+if prep; then
+  pass "prep() returns 0 when full sysfs fails and BATTERY_SYSFS_SRC is absent"
+else
+  fail "prep() returns 0 when full sysfs fails and BATTERY_SYSFS_SRC is absent" "returned non-zero: $MOUNT_ERR"
+fi
+assert_not_contains "absent BATTERY_SYSFS_SRC performs 0 mount attempts" "$BAT_DST" "$(cat "$STATE_DIR/mount.log")"
+if [ ! -e "$BAT_DST" ]; then
+  pass "absent BATTERY_SYSFS_SRC does not create battery target dir"
+else
+  fail "absent BATTERY_SYSFS_SRC does not create battery target dir" "target dir was created"
+fi
 teardown_case
 
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"

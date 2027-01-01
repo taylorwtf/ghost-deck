@@ -43,6 +43,8 @@ WIFI_SOCKETS_DST="${WIFI_SOCKETS_DST:-}"
 WIFI_SOCKETS_VENDOR_DST="${WIFI_SOCKETS_VENDOR_DST:-}"
 BATTERY_SYSFS_SRC="${BATTERY_SYSFS_SRC:-/sys/class/power_supply/battery}"
 BATTERY_SYSFS_DST="${BATTERY_SYSFS_DST:-}"
+SYSTEM_SRC="${SYSTEM_SRC:-/system}"
+APEX_RUNTIME_SRC="${APEX_RUNTIME_SRC:-/apex/com.android.runtime}"
 USB_SYSFS_SRC="${USB_SYSFS_SRC:-/sys/class/power_supply/usb}"
 USB_INPUT_CURRENT_MAX_UA="${USB_INPUT_CURRENT_MAX_UA:-}"
 WIFISCAN_PKG_DIR="${WIFISCAN_PKG_DIR:-/data/data/com.local.wifiscan}"
@@ -1657,6 +1659,8 @@ prep() {
     boot_log "[BOOT] WARN optional mount refused: wifi sockets source $_wifi_src is a symlink"
   elif ! _check_mount_target_not_symlink "$CH" "$_wifi_dst"; then
     boot_log "[BOOT] WARN optional mount refused: wifi sockets target $_wifi_dst ($TRUST_ERR)"
+  elif [ ! -d "$_wifi_src" ]; then
+    : # host wifi sockets dir absent; skip optional mount cleanly
   elif ! is_mounted "$_wifi_dst"; then
     _prep_mkdir_err=$(mkdir -p "$_wifi_dst" 2>&1)
     _prep_mkdir_rc=$?
@@ -1685,15 +1689,41 @@ prep() {
   fi
 
   # 5. /system bind (optional; rf_collector dumpsys fallback needs it)
-  if ! is_mounted "$CH/system"; then
-    mkdir -p "$CH/system" 2>/dev/null
-    mount_with_retry "$CH/system" optional -o bind /system "$CH/system" || true
+  _system_src="${SYSTEM_SRC:-/system}"
+  if [ -L "$_system_src" ]; then
+    boot_log "[BOOT] WARN optional mount refused: system source $_system_src is a symlink"
+  elif ! _check_mount_target_not_symlink "$CH" "$CH/system"; then
+    boot_log "[BOOT] WARN optional mount refused: system target $CH/system ($TRUST_ERR)"
+  elif [ ! -d "$_system_src" ]; then
+    : # host /system absent; skip optional mount cleanly
+  elif ! is_mounted "$CH/system"; then
+    _prep_mkdir_err=$(mkdir -p "$CH/system" 2>&1)
+    _prep_mkdir_rc=$?
+    if [ "$_prep_mkdir_rc" -ne 0 ]; then
+      _prep_mkdir_err=$(printf '%s' "$_prep_mkdir_err" | tr '\r\n' '  ')
+      boot_log "[BOOT] WARN optional mount degraded: failed to create $CH/system (rc=$_prep_mkdir_rc: ${_prep_mkdir_err:-no stderr})"
+    else
+      mount_with_retry "$CH/system" optional -o bind "$_system_src" "$CH/system" || true
+    fi
   fi
 
   # 6. /apex runtime bind (optional; /system/bin/linker64 resolves via /apex)
-  if ! is_mounted "$CH/apex/com.android.runtime"; then
-    mkdir -p "$CH/apex/com.android.runtime" 2>/dev/null
-    mount_with_retry "$CH/apex/com.android.runtime" optional -o bind /apex/com.android.runtime "$CH/apex/com.android.runtime" || true
+  _apex_src="${APEX_RUNTIME_SRC:-/apex/com.android.runtime}"
+  if [ -L "$_apex_src" ]; then
+    boot_log "[BOOT] WARN optional mount refused: apex runtime source $_apex_src is a symlink"
+  elif ! _check_mount_target_not_symlink "$CH" "$CH/apex/com.android.runtime"; then
+    boot_log "[BOOT] WARN optional mount refused: apex runtime target $CH/apex/com.android.runtime ($TRUST_ERR)"
+  elif [ ! -d "$_apex_src" ]; then
+    : # host /apex/com.android.runtime absent; skip optional mount cleanly
+  elif ! is_mounted "$CH/apex/com.android.runtime"; then
+    _prep_mkdir_err=$(mkdir -p "$CH/apex/com.android.runtime" 2>&1)
+    _prep_mkdir_rc=$?
+    if [ "$_prep_mkdir_rc" -ne 0 ]; then
+      _prep_mkdir_err=$(printf '%s' "$_prep_mkdir_err" | tr '\r\n' '  ')
+      boot_log "[BOOT] WARN optional mount degraded: failed to create $CH/apex/com.android.runtime (rc=$_prep_mkdir_rc: ${_prep_mkdir_err:-no stderr})"
+    else
+      mount_with_retry "$CH/apex/com.android.runtime" optional -o bind "$_apex_src" "$CH/apex/com.android.runtime" || true
+    fi
   fi
 
   # 7. Wi-Fi scan helper output (optional; app writes its private dir, chroot reads via bind)
@@ -1795,8 +1825,11 @@ prep() {
   if [ "$_sysfs_mounted" -eq 0 ] && [ ! -L "$CH/sys" ]; then
     _bat_src="${BATTERY_SYSFS_SRC:-/sys/class/power_supply/battery}"
     _bat_dst="${BATTERY_SYSFS_DST:-$CH/sys/class/power_supply/battery}"
-    if [ -L "$_bat_dst" ]; then
-      boot_log "[BOOT] WARN optional mount refused: battery sysfs target $_bat_dst is a symlink"
+    # /sys/class/power_supply/* entries are kernel sysfs symlinks to ../../devices/..., so check -d (not -L).
+    if ! _check_mount_target_not_symlink "$CH" "$_bat_dst"; then
+      boot_log "[BOOT] WARN optional mount refused: battery sysfs target $_bat_dst ($TRUST_ERR)"
+    elif [ ! -d "$_bat_src" ]; then
+      : # host battery sysfs absent; skip optional mount cleanly
     elif ! is_mounted "$_bat_dst"; then
       _prep_mkdir_err=$(mkdir -p "$_bat_dst" 2>&1)
       _prep_mkdir_rc=$?
