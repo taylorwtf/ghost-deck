@@ -178,6 +178,7 @@ class TestHudScopeHoverAndKeyboardBrowser(unittest.TestCase):
             else None,
         )
         _install_api_stubs(page)
+        page.route("**/api/acks*", lambda route: route.fulfill(status=204, body=""))
         page.goto(f"{self.base_url}?boot=0", wait_until="domcontentloaded")
         page.wait_for_timeout(350)
         return ctx, page, errors
@@ -396,6 +397,7 @@ class TestHudScopeHoverAndKeyboardBrowser(unittest.TestCase):
                         cells: []
                     };
                     window.render();
+                    if (window.HUD_RAF && window.HUD_RAF > 0) { cancelAnimationFrame(window.HUD_RAF); window.HUD_RAF = 0; }
                     window.hudScopeLoop();
 
                     var sc = document.getElementById("hudScopeC");
@@ -614,6 +616,8 @@ class TestHudScopeHoverAndKeyboardBrowser(unittest.TestCase):
             # Edge case: non-finite frequency or RSSI omits those tokens (ZERO-MOCK)
             page.evaluate(
                 """() => {
+                    if (window.HUD_RAF && window.HUD_RAF > 0) cancelAnimationFrame(window.HUD_RAF);
+                    window.HUD_RAF = -1;
                     window.HUD_PEAKS = [
                         { c: { skey: "w:nf:01", id: "NO_METRICS", mhz: NaN }, x: 100, sig: NaN, watched: false }
                     ];
@@ -623,6 +627,7 @@ class TestHudScopeHoverAndKeyboardBrowser(unittest.TestCase):
             )
             page.keyboard.press("ArrowRight")
             st_nf = read_hover_and_hi()
+            page.evaluate("() => { window.HUD_RAF = 0; }")
             self.assertEqual(st_nf["hover"], "w:nf:01")
             self.assertIn("NO_METRICS", st_nf["live"])
             self.assertIn("unwatched", st_nf["live"])
