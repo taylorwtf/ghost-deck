@@ -1451,5 +1451,201 @@ RC=$?
 assert_eq "rollback_boot accepts normal --backup-dir with trailing slash" "0" "$RC"
 assert_contains "rollback_boot trailing-slash normal --backup-dir status READY" "$OUT" '"status":"READY"'
 
+# ==============================================================================
+# 4. build_prima_ko.sh tests (Stage 2 out-of-tree prima .ko Kbuild wrapper)
+# ==============================================================================
+OUT=$(sh "$LAB_DIR/build_prima_ko.sh" --kernel-src "$TMPDIR_ROOT/ksrc" --build-dir "$TMPDIR_ROOT/bdir")
+RC=$?
+assert_eq "build_prima_ko opt-in disabled exits 0" "0" "$RC"
+assert_contains "build_prima_ko opt-in disabled reports STANDBY" "$OUT" "STANDBY_OPT_IN_DISABLED"
+
+# Omitted --kernel-src defaults to STANDBY with exit 0
+OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/build_prima_ko.sh")
+RC=$?
+assert_eq "build_prima_ko omitted --kernel-src exits 0" "0" "$RC"
+assert_contains "build_prima_ko omitted --kernel-src reports STANDBY" "$OUT" "STANDBY_KERNEL_SRC_MISSING"
+
+# Non-existent --kernel-src reports STANDBY
+OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/build_prima_ko.sh" \
+  --kernel-src "$TMPDIR_ROOT/no_such_prima_ksrc" --build-dir "$TMPDIR_ROOT/no_such_bdir" --allow-standby)
+RC=$?
+assert_eq "build_prima_ko missing --kernel-src with --allow-standby exits 0" "0" "$RC"
+assert_contains "build_prima_ko missing --kernel-src reports STANDBY" "$OUT" "STANDBY_KERNEL_SRC_MISSING"
+
+# Set up fake kernel src with drivers/staging/prima and Tier-1 O= build dir
+PRIMA_KSRC="$TMPDIR_ROOT/prima_ksrc"
+PRIMA_BDIR="$TMPDIR_ROOT/prima_t1_build"
+mkdir -p "$PRIMA_KSRC/drivers/staging/prima/CORE/HDD/src" "$PRIMA_BDIR"
+cat > "$PRIMA_KSRC/drivers/staging/prima/CORE/HDD/src/wlan_hdd_cfg80211.c" <<'EOF'
+/* stock prima cfg80211 */
+int hdd_monitor_mode_supported(void)
+{
+    return 0;
+}
+EOF
+cat > "$PRIMA_BDIR/.config" <<'EOF'
+CONFIG_MODULES=y
+CONFIG_MODULE_UNLOAD=y
+CONFIG_MODVERSIONS=y
+EOF
+cat > "$PRIMA_BDIR/Module.symvers" <<'EOF'
+0x12345678	module_layout	vmlinux	EXPORT_SYMBOL
+0xabcdef01	printk	vmlinux	EXPORT_SYMBOL
+EOF
+
+# Fake make for prima out-of-tree M= builds
+cat > "$MOCK_BIN/mock_prima_make" <<'EOF'
+#!/bin/sh
+M_DIR=""
+for arg in "$@"; do
+  case "$arg" in
+    M=*) M_DIR="${arg#M=}" ;;
+  esac
+done
+if [ "${MOCK_PRIMA_MAKE_RC:-0}" -ne 0 ]; then
+  printf 'CORE/HDD/src/wlan_hdd_cfg80211.c:4:5: error: simulated prima ko build failure\n' >&2
+  exit "${MOCK_PRIMA_MAKE_RC}"
+fi
+if [ -n "$M_DIR" ] && [ -d "$M_DIR" ]; then
+  if grep -q 'return 1;' "$M_DIR/CORE/HDD/src/wlan_hdd_cfg80211.c" 2>/dev/null; then
+    printf 'ELF_PATCHED_WLAN_KO' > "$M_DIR/wlan.ko"
+  else
+    printf 'ELF_STOCK_WLAN_KO' > "$M_DIR/wlan.ko"
+  fi
+fi
+exit 0
+EOF
+
+# Fake modinfo supporting MOCK_MODINFO_VERMAGIC override
+cat > "$MOCK_BIN/mock_modinfo" <<'EOF'
+#!/bin/sh
+ko_path="$1"
+vm="${MOCK_MODINFO_VERMAGIC:-3.18.140-lineageos-gf21bb40e154a SMP preempt mod_unload modversions aarch64}"
+printf 'filename:       %s\n' "$ko_path"
+printf 'license:        Dual BSD/GPL\n'
+printf 'vermagic:       %s\n' "$vm"
+exit "${MOCK_MODINFO_RC:-0}"
+EOF
+chmod 755 "$MOCK_BIN/mock_prima_make" "$MOCK_BIN/mock_modinfo"
+
+# Missing --build-dir -> STANDBY_BUILD_DIR_MISSING
+OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/build_prima_ko.sh" \
+  --kernel-src "$PRIMA_KSRC" --build-dir "$TMPDIR_ROOT/no_such_bdir" --allow-standby)
+RC=$?
+assert_eq "build_prima_ko missing --build-dir with --allow-standby exits 0" "0" "$RC"
+assert_contains "build_prima_ko missing --build-dir reports STANDBY" "$OUT" "STANDBY_BUILD_DIR_MISSING"
+
+# Missing modinfo -> STANDBY_MODINFO_MISSING
+OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/build_prima_ko.sh" \
+  --kernel-src "$PRIMA_KSRC" --build-dir "$PRIMA_BDIR" \
+  --make-bin "$MOCK_BIN/mock_prima_make" \
+  --cross-compile "$MOCK_BIN/mock_aarch64-linux-gnu-" \
+  --modinfo-bin "$TMPDIR_ROOT/no_such_modinfo" --allow-standby)
+RC=$?
+assert_eq "build_prima_ko missing modinfo with --allow-standby exits 0" "0" "$RC"
+assert_contains "build_prima_ko missing modinfo reports STANDBY_MODINFO_MISSING" "$OUT" "STANDBY_MODINFO_MISSING"
+
+# Missing CONFIG_MODVERSIONS=y in build-dir .config fails closed
+BAD_BDIR="$TMPDIR_ROOT/prima_bad_bdir"
+mkdir -p "$BAD_BDIR"
+printf 'CONFIG_MODULES=y\n' > "$BAD_BDIR/.config"
+printf '0x12345678\tmodule_layout\tvmlinux\tEXPORT_SYMBOL\n' > "$BAD_BDIR/Module.symvers"
+OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/build_prima_ko.sh" \
+  --kernel-src "$PRIMA_KSRC" --build-dir "$BAD_BDIR" \
+  --out-dir "$TMPDIR_ROOT/prima_out_badcfg" \
+  --make-bin "$MOCK_BIN/mock_prima_make" \
+  --cross-compile "$MOCK_BIN/mock_aarch64-linux-gnu-" \
+  --modinfo-bin "$MOCK_BIN/mock_modinfo" 2>&1)
+RC=$?
+assert_eq "build_prima_ko missing CONFIG_MODVERSIONS fails closed" "1" "$RC"
+assert_contains "build_prima_ko missing CONFIG_MODVERSIONS error" "$OUT" "CONFIG_MODVERSIONS=y"
+
+# Clean build without patch succeeds and validates vermagic + modversions
+PRIMA_OUT_OK="$TMPDIR_ROOT/prima_out_ok"
+OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/build_prima_ko.sh" \
+  --kernel-src "$PRIMA_KSRC" --build-dir "$PRIMA_BDIR" --out-dir "$PRIMA_OUT_OK" \
+  --make-bin "$MOCK_BIN/mock_prima_make" \
+  --cross-compile "$MOCK_BIN/mock_aarch64-linux-gnu-" \
+  --modinfo-bin "$MOCK_BIN/mock_modinfo")
+RC=$?
+assert_eq "build_prima_ko clean build exits 0" "0" "$RC"
+assert_contains "build_prima_ko clean build status PASS" "$OUT" '"status":"PASS"'
+assert_contains "build_prima_ko clean build modversions verified" "$OUT" '"modversions_verified":true'
+assert_contains "build_prima_ko clean build records vermagic" "$OUT" '3.18.140-lineageos-gf21bb40e154a'
+assert_eq "build_prima_ko writes wlan.ko" "1" "$([ -f "$PRIMA_OUT_OK/wlan.ko" ] && echo 1 || echo 0)"
+assert_eq "build_prima_ko writes prima_ko_manifest.json" "1" "$([ -f "$PRIMA_OUT_OK/prima_ko_manifest.json" ] && echo 1 || echo 0)"
+
+# Patched build applies diff to staged copy without mutating --kernel-src
+PRIMA_PATCH="$TMPDIR_ROOT/enable_monitor.patch"
+cat > "$PRIMA_PATCH" <<'EOF'
+--- a/CORE/HDD/src/wlan_hdd_cfg80211.c
++++ b/CORE/HDD/src/wlan_hdd_cfg80211.c
+@@ -1,5 +1,5 @@
+ /* stock prima cfg80211 */
+ int hdd_monitor_mode_supported(void)
+ {
+-    return 0;
++    return 1;
+ }
+EOF
+PRIMA_OUT_PATCH="$TMPDIR_ROOT/prima_out_patch"
+OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/build_prima_ko.sh" \
+  --kernel-src "$PRIMA_KSRC" --build-dir "$PRIMA_BDIR" --out-dir "$PRIMA_OUT_PATCH" \
+  --patch "$PRIMA_PATCH" \
+  --make-bin "$MOCK_BIN/mock_prima_make" \
+  --cross-compile "$MOCK_BIN/mock_aarch64-linux-gnu-" \
+  --modinfo-bin "$MOCK_BIN/mock_modinfo")
+RC=$?
+assert_eq "build_prima_ko patched build exits 0" "0" "$RC"
+assert_contains "build_prima_ko patched build records patch_applied true" "$OUT" '"patch_applied":true'
+assert_eq "build_prima_ko patched build compiles patched source" "ELF_PATCHED_WLAN_KO" "$(cat "$PRIMA_OUT_PATCH/wlan.ko")"
+assert_contains "build_prima_ko patched build leaves kernel-src untouched" "$(cat "$PRIMA_KSRC/drivers/staging/prima/CORE/HDD/src/wlan_hdd_cfg80211.c")" "return 0;"
+
+# Vermagic mismatch fails closed
+OUT=$(DECK_LAB_KERNEL_TIER1=1 MOCK_MODINFO_VERMAGIC="4.9.337-other SMP preempt mod_unload modversions aarch64" \
+  sh "$LAB_DIR/build_prima_ko.sh" \
+  --kernel-src "$PRIMA_KSRC" --build-dir "$PRIMA_BDIR" --out-dir "$TMPDIR_ROOT/prima_out_badvm" \
+  --make-bin "$MOCK_BIN/mock_prima_make" \
+  --cross-compile "$MOCK_BIN/mock_aarch64-linux-gnu-" \
+  --modinfo-bin "$MOCK_BIN/mock_modinfo" 2>&1)
+RC=$?
+assert_eq "build_prima_ko vermagic mismatch fails closed" "1" "$RC"
+assert_contains "build_prima_ko vermagic mismatch error" "$OUT" "vermagic mismatch"
+
+# Missing modversions token in vermagic fails closed
+OUT=$(DECK_LAB_KERNEL_TIER1=1 MOCK_MODINFO_VERMAGIC="3.18.140-lineageos-gf21bb40e154a SMP preempt mod_unload aarch64" \
+  sh "$LAB_DIR/build_prima_ko.sh" \
+  --kernel-src "$PRIMA_KSRC" --build-dir "$PRIMA_BDIR" --out-dir "$TMPDIR_ROOT/prima_out_nomodver" \
+  --make-bin "$MOCK_BIN/mock_prima_make" \
+  --cross-compile "$MOCK_BIN/mock_aarch64-linux-gnu-" \
+  --modinfo-bin "$MOCK_BIN/mock_modinfo" 2>&1)
+RC=$?
+assert_eq "build_prima_ko missing modversions token fails closed" "1" "$RC"
+assert_contains "build_prima_ko missing modversions error" "$OUT" "CONFIG_MODVERSIONS"
+
+# BUILD_RC=2 propagates exit code and captures diagnostic tail
+OUT=$(DECK_LAB_KERNEL_TIER1=1 MOCK_PRIMA_MAKE_RC=2 \
+  sh "$LAB_DIR/build_prima_ko.sh" \
+  --kernel-src "$PRIMA_KSRC" --build-dir "$PRIMA_BDIR" --out-dir "$TMPDIR_ROOT/prima_out_rc2" \
+  --make-bin "$MOCK_BIN/mock_prima_make" \
+  --cross-compile "$MOCK_BIN/mock_aarch64-linux-gnu-" \
+  --modinfo-bin "$MOCK_BIN/mock_modinfo" 2>&1)
+RC=$?
+assert_eq "build_prima_ko propagates BUILD_RC=2" "2" "$RC"
+assert_contains "build_prima_ko BUILD_RC=2 captures diagnostic" "$OUT" "simulated prima ko build failure"
+
+# Symlinked --kernel-src or --patch refused
+SYM_PRIMA_PATCH="$TMPDIR_ROOT/sym_prima.patch"
+ln -s "$PRIMA_PATCH" "$SYM_PRIMA_PATCH"
+OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/build_prima_ko.sh" \
+  --kernel-src "$PRIMA_KSRC" --build-dir "$PRIMA_BDIR" --out-dir "$TMPDIR_ROOT/prima_out_sym" \
+  --patch "$SYM_PRIMA_PATCH" \
+  --make-bin "$MOCK_BIN/mock_prima_make" \
+  --cross-compile "$MOCK_BIN/mock_aarch64-linux-gnu-" \
+  --modinfo-bin "$MOCK_BIN/mock_modinfo" 2>&1)
+RC=$?
+assert_eq "build_prima_ko refuses symlinked --patch" "1" "$RC"
+assert_contains "build_prima_ko symlinked --patch error" "$OUT" "refusing symlink"
+
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

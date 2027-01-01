@@ -48,14 +48,21 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 try:
     from deck.lab.kernel_tier1 import (
         DEFAULT_CON_MODE_PATH,
+        DEFAULT_PRIMA_MODULE_NAME,
+        DEFAULT_PROC_MODULES,
+        DEFAULT_STOCK_WLAN_KO_PATHS,
         DEFAULT_USB_FUNCTIONS_PATH,
         DEFAULT_USB_STATE_PATH,
         DEFAULT_WIFI_INTERFACE,
         ENV_OPT_IN,
+        EXPECTED_KERNEL_RELEASE,
         LAB_MODULE_NAME,
         REASON_CON_MODE_MISSING,
         REASON_DRY_RUN,
+        REASON_MODULE_KO_MISSING,
         REASON_OPT_IN_DISABLED,
+        REASON_PROC_MODULES_MISSING,
+        REASON_STOCK_MODULE_KO_MISSING,
         REASON_UNSAFE_SYMLINK,
         REASON_USB_ADB_UNVERIFIED,
         REASON_WIFI_TRANSPORT_REFUSED,
@@ -100,14 +107,21 @@ except ImportError:  # pragma: no cover - direct execution fallback
         sys.path.insert(0, _repo_root)
     from deck.lab.kernel_tier1 import (
         DEFAULT_CON_MODE_PATH,
+        DEFAULT_PRIMA_MODULE_NAME,
+        DEFAULT_PROC_MODULES,
+        DEFAULT_STOCK_WLAN_KO_PATHS,
         DEFAULT_USB_FUNCTIONS_PATH,
         DEFAULT_USB_STATE_PATH,
         DEFAULT_WIFI_INTERFACE,
         ENV_OPT_IN,
+        EXPECTED_KERNEL_RELEASE,
         LAB_MODULE_NAME,
         REASON_CON_MODE_MISSING,
         REASON_DRY_RUN,
+        REASON_MODULE_KO_MISSING,
         REASON_OPT_IN_DISABLED,
+        REASON_PROC_MODULES_MISSING,
+        REASON_STOCK_MODULE_KO_MISSING,
         REASON_UNSAFE_SYMLINK,
         REASON_USB_ADB_UNVERIFIED,
         REASON_WIFI_TRANSPORT_REFUSED,
@@ -164,6 +178,11 @@ DEFAULT_MONITOR_SETTLE_POLL_S = 0.05
 DEFAULT_TCPDUMP_SIGINT_GRACE_S = 1.0
 
 _TCPDUMP_CAPTURED_RE = re.compile(r"(\d+)\s+packets?\s+captured", re.IGNORECASE)
+_MODULE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+_DMESG_OOPS_RE = re.compile(
+    r"(?:\bOops\b|BUG:|Kernel panic|Unable to handle kernel|Call Trace:|Internal error:|segfault at)",
+    re.IGNORECASE,
+)
 
 PRIMA_MONITOR_UNVERIFIED_ASSUMPTIONS: Tuple[str, ...] = (
     *UNVERIFIED_HARDWARE_ASSUMPTIONS,
@@ -554,6 +573,190 @@ def _capture_with_af_packet(
                 pass
 
 
+def validate_module_name(name: Any) -> str:
+    """Validate a Linux kernel module name against option/path injection."""
+    if not isinstance(name, str) or not _MODULE_NAME_RE.match(name):
+        raise ValueError(f"Invalid module_name: {name!r}")
+    return name
+
+
+def _parse_proc_modules(raw: str) -> List[str]:
+    loaded: List[str] = []
+    for raw_line in raw.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        parts = line.split()
+        if parts:
+            loaded.append(parts[0])
+    return loaded
+
+
+def _inspect_ko_modinfo(
+    ko_path: Path,
+    expected_vermagic: str,
+    command_runner: CommandRunner,
+) -> Dict[str, Any]:
+    """Inspect a candidate ``.ko`` via ``modinfo`` (if installed) to verify vermagic."""
+    res = command_runner(["modinfo", os.fspath(ko_path)], 5.0)
+    if res.returncode == 127:
+        return {
+            "available": False,
+            "checked": False,
+            "vermagic": None,
+            "release": None,
+            "vermagic_match": None,
+            "modversions": None,
+            "mod_unload": None,
+            "error": None,
+        }
+    if res.timed_out:
+        return {
+            "available": True,
+            "checked": True,
+            "vermagic": None,
+            "release": None,
+            "vermagic_match": False,
+            "modversions": None,
+            "mod_unload": None,
+            "error": "MODINFO_TIMEOUT",
+        }
+    if res.returncode != 0:
+        return {
+            "available": True,
+            "checked": True,
+            "vermagic": None,
+            "release": None,
+            "vermagic_match": False,
+            "modversions": None,
+            "mod_unload": None,
+            "error": f"MODINFO_ERROR:rc={res.returncode}",
+        }
+
+    vermagic = ""
+    for raw_line in res.stdout.splitlines():
+        line = raw_line.strip()
+        if line.lower().startswith("vermagic:"):
+            vermagic = line.split(":", 1)[1].strip()
+            break
+    if not vermagic:
+        return {
+            "available": True,
+            "checked": True,
+            "vermagic": None,
+            "release": None,
+            "vermagic_match": False,
+            "modversions": False,
+            "mod_unload": False,
+            "error": "MODINFO_VERMAGIC_MISSING",
+        }
+
+    tokens = vermagic.split()
+    release = tokens[0] if tokens else ""
+    vermagic_match = release == expected_vermagic
+    has_modversions = "modversions" in tokens
+    has_mod_unload = "mod_unload" in tokens
+    err: Optional[str] = None
+    if not vermagic_match:
+        err = f"MODULE_VERMAGIC_MISMATCH:got={release}:expected={expected_vermagic}"
+    return {
+        "available": True,
+        "checked": True,
+        "vermagic": vermagic,
+        "release": release,
+        "vermagic_match": vermagic_match,
+        "modversions": has_modversions,
+        "mod_unload": has_mod_unload,
+        "error": err,
+    }
+
+
+def _resolve_stock_module_ko(
+    stock_module_ko: Optional[Path],
+    default_paths: Sequence[str] = DEFAULT_STOCK_WLAN_KO_PATHS,
+) -> Tuple[Optional[Path], Optional[str]]:
+    """Resolve and validate the stock ``wlan.ko`` path used for automatic rollback."""
+    if stock_module_ko is not None:
+        p_str = os.fspath(stock_module_ko)
+        if os.path.islink(p_str):
+            return None, f"UNSAFE_SYMLINK:{p_str}"
+        if not os.path.exists(p_str):
+            return None, f"MISSING_FILE:{p_str}"
+        if not os.path.isfile(p_str):
+            return None, f"NOT_REGULAR_FILE:{p_str}"
+        return stock_module_ko, None
+
+    for candidate_str in default_paths:
+        if os.path.islink(candidate_str):
+            continue
+        if os.path.isfile(candidate_str):
+            return Path(candidate_str), None
+    return None, REASON_STOCK_MODULE_KO_MISSING
+
+
+def _capture_dmesg_lines(command_runner: CommandRunner) -> Tuple[Optional[List[str]], Optional[str]]:
+    res = command_runner(["dmesg"], 5.0)
+    if res.timed_out:
+        return None, "DMESG_TIMEOUT"
+    if res.returncode != 0:
+        return None, f"DMESG_UNAVAILABLE:rc={res.returncode}"
+    return res.stdout.splitlines(), None
+
+
+def _detect_dmesg_oops(
+    before_lines: Optional[List[str]],
+    after_lines: Optional[List[str]],
+) -> List[str]:
+    """Return any newly appended kernel log lines matching oops/panic/BUG patterns."""
+    if after_lines is None:
+        return []
+    if before_lines is None:
+        delta = after_lines
+    elif len(after_lines) >= len(before_lines) and after_lines[: len(before_lines)] == before_lines:
+        delta = after_lines[len(before_lines) :]
+    else:
+        before_set = set(before_lines)
+        delta = [line for line in after_lines if line not in before_set]
+    return [line.strip() for line in delta if _DMESG_OOPS_RE.search(line)]
+
+
+def _wait_for_con_mode_ready(
+    con_mode_path: Path,
+    *,
+    settle_timeout_s: float = DEFAULT_MONITOR_SETTLE_TIMEOUT_S,
+    settle_poll_s: float = DEFAULT_MONITOR_SETTLE_POLL_S,
+) -> Tuple[Optional[int], Optional[str]]:
+    """Poll ``con_mode_path`` until readable after ``insmod``, or time out."""
+    deadline = time.monotonic() + max(0.0, float(settle_timeout_s))
+    poll_s = max(0.001, float(settle_poll_s))
+    last_err: Optional[str] = f"MISSING_FILE:{con_mode_path}"
+
+    while True:
+        val, err = read_con_mode(con_mode_path)
+        if err is None:
+            return val, None
+        if err.startswith("UNSAFE_SYMLINK:"):
+            return None, err
+        last_err = err
+        transient = err.startswith("MISSING_FILE:")
+        if not transient:
+            for prefix in ("OPEN_ERROR:", "READ_ERROR:"):
+                if err.startswith(prefix):
+                    try:
+                        err_no = int(err[len(prefix) :].split(":", 1)[0])
+                    except ValueError:
+                        err_no = None
+                    if err_no in (errno.ENOENT, errno.ENODEV, errno.EAGAIN):
+                        transient = True
+                    break
+        if not transient:
+            return None, err
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            return None, last_err
+        time.sleep(min(poll_s, remaining))
+
+
 def _clamp_duration(duration_s: float) -> float:
     valid_duration = require_positive_float(duration_s, "duration_s")
     return require_bounded_float(
@@ -582,6 +785,7 @@ def _base_report(
     preflight: Optional[Dict[str, Any]] = None,
     failures: Optional[List[str]] = None,
     lock: Optional[Dict[str, Any]] = None,
+    module_swap: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     report: Dict[str, Any] = {
         "timestamp_utc": timestamp,
@@ -606,6 +810,8 @@ def _base_report(
         report["preflight"] = preflight
     if lock is not None:
         report["lock"] = lock
+    if module_swap is not None:
+        report["module_swap"] = module_swap
     return report
 
 
@@ -629,14 +835,23 @@ def run_probe(
     report_path: Optional[Path] = None,
     history_path: Optional[Path] = None,
     max_history_bytes: int = 2 * 1024 * 1024,
+    module_ko: Optional[Path] = None,
+    stock_module_ko: Optional[Path] = None,
+    module_name: str = DEFAULT_PRIMA_MODULE_NAME,
+    proc_modules_path: Path = Path(DEFAULT_PROC_MODULES),
+    expected_vermagic: str = EXPECTED_KERNEL_RELEASE,
+    stock_module_search_paths: Sequence[str] = DEFAULT_STOCK_WLAN_KO_PATHS,
 ) -> Dict[str, Any]:
-    """Run the opt-in ADB-safe prima ``con_mode=4`` monitor-mode probe."""
+    """Run the opt-in ADB-safe prima ``con_mode=4`` (Stage 1) or ``.ko`` swap (Stage 2) probe."""
     timestamp = _utc_now_iso()
     source_env = os.environ if env is None else env
     validated_interface = validate_interface_name(interface)
+    validated_module_name = validate_module_name(module_name)
     bounded_duration = _clamp_duration(duration_s)
     validated_max_frames = require_int(max_frames, "max_frames", min_value=1, clamp=False)
     interface = validated_interface
+    module_name = validated_module_name
+    stage2_enabled = module_ko is not None
 
     if not is_opt_in_enabled(source_env):
         return _base_report(
@@ -681,7 +896,19 @@ def run_probe(
 
     try:
         # Fail closed on symlinks for any inspected or written path
-        for candidate in (con_mode_path, usb_state_path, usb_functions_path, resolved_report):
+        symlink_candidates: List[Path] = [
+            con_mode_path,
+            usb_state_path,
+            usb_functions_path,
+            resolved_report,
+        ]
+        if stage2_enabled:
+            assert module_ko is not None
+            symlink_candidates.extend([module_ko, proc_modules_path])
+            if stock_module_ko is not None:
+                symlink_candidates.append(stock_module_ko)
+
+        for candidate in symlink_candidates:
             if os.path.islink(os.fspath(candidate)):
                 return _base_report(
                     timestamp=timestamp,
@@ -722,23 +949,140 @@ def run_probe(
                 max_total_bytes=max_history_bytes,
                 backup_count=2,
             )
-            writer.append(
-                {
-                    "timestamp_utc": timestamp,
-                    "status": rep["status"],
-                    "reason": rep["reason"],
-                    "execute": execute,
-                    "con_mode_before": rep["con_mode_before"],
-                    "con_mode_during": rep["con_mode_during"],
-                    "con_mode_after": rep["con_mode_after"],
-                    "radiotap_frames_observed": rep["radiotap_frames_observed"],
-                    "wifi_recovered": rep["wifi_recovered"],
-                    "failures": rep["failures"],
+            history_entry: Dict[str, Any] = {
+                "timestamp_utc": timestamp,
+                "status": rep["status"],
+                "reason": rep["reason"],
+                "execute": execute,
+                "con_mode_before": rep["con_mode_before"],
+                "con_mode_during": rep["con_mode_during"],
+                "con_mode_after": rep["con_mode_after"],
+                "radiotap_frames_observed": rep["radiotap_frames_observed"],
+                "wifi_recovered": rep["wifi_recovered"],
+                "failures": rep["failures"],
+            }
+            if "module_swap" in rep:
+                history_entry["module_swap"] = {
+                    "module_name": rep["module_swap"].get("module_name"),
+                    "test_module_ko": rep["module_swap"].get("test_module_ko"),
+                    "dmesg_oops_detected": rep["module_swap"].get("dmesg_oops_detected"),
+                    "rollback_ok": rep["module_swap"].get("rollback_ok"),
                 }
-            )
+            writer.append(history_entry)
             return rep
 
-        if not con_mode_exists:
+        # Stage 2 (--module-ko) preflight: verify /proc/modules, candidate .ko, modinfo, stock .ko
+        was_originally_loaded = False
+        resolved_stock_ko: Optional[Path] = None
+        stock_ko_err: Optional[str] = None
+        modinfo_info: Optional[Dict[str, Any]] = None
+        stage2_preflight: Optional[Dict[str, Any]] = None
+
+        if stage2_enabled:
+            assert module_ko is not None
+            proc_raw, proc_err = _read_text_no_symlink(proc_modules_path)
+            if proc_err is not None:
+                if proc_err.startswith("MISSING_FILE:"):
+                    preflight["module_swap"] = {
+                        "proc_modules_present": False,
+                        "proc_modules_path": os.fspath(proc_modules_path),
+                        "test_module_ko": os.fspath(module_ko),
+                    }
+                    return _persist(
+                        _base_report(
+                            timestamp=timestamp,
+                            status=STATE_STANDBY,
+                            reason=REASON_PROC_MODULES_MISSING,
+                            execute=execute,
+                            interface=interface,
+                            duration_s=bounded_duration,
+                            con_mode_path=con_mode_path,
+                            con_mode_before=con_mode_before,
+                            preflight=preflight,
+                            lock=lock_res.to_dict(),
+                        )
+                    )
+                err_code = f"PROC_MODULES_READ_ERROR:{proc_err}"
+                return _persist(
+                    _base_report(
+                        timestamp=timestamp,
+                        status=STATE_FAIL,
+                        reason=err_code,
+                        execute=execute,
+                        interface=interface,
+                        duration_s=bounded_duration,
+                        con_mode_path=con_mode_path,
+                        con_mode_before=con_mode_before,
+                        preflight=preflight,
+                        failures=[err_code],
+                        lock=lock_res.to_dict(),
+                    )
+                )
+
+            loaded_modules = _parse_proc_modules(proc_raw or "")
+            was_originally_loaded = module_name in loaded_modules
+
+            ko_str = os.fspath(module_ko)
+            if not os.path.exists(ko_str):
+                preflight["module_swap"] = {
+                    "proc_modules_present": True,
+                    "module_name": module_name,
+                    "was_originally_loaded": was_originally_loaded,
+                    "test_module_ko": ko_str,
+                    "test_module_exists": False,
+                }
+                return _persist(
+                    _base_report(
+                        timestamp=timestamp,
+                        status=STATE_STANDBY,
+                        reason=REASON_MODULE_KO_MISSING,
+                        execute=execute,
+                        interface=interface,
+                        duration_s=bounded_duration,
+                        con_mode_path=con_mode_path,
+                        con_mode_before=con_mode_before,
+                        preflight=preflight,
+                        lock=lock_res.to_dict(),
+                    )
+                )
+            if not os.path.isfile(ko_str):
+                err_code = f"NOT_REGULAR_FILE:{ko_str}"
+                return _persist(
+                    _base_report(
+                        timestamp=timestamp,
+                        status=STATE_FAIL,
+                        reason=err_code,
+                        execute=execute,
+                        interface=interface,
+                        duration_s=bounded_duration,
+                        con_mode_path=con_mode_path,
+                        con_mode_before=con_mode_before,
+                        preflight=preflight,
+                        failures=[err_code],
+                        lock=lock_res.to_dict(),
+                    )
+                )
+
+            modinfo_info = _inspect_ko_modinfo(module_ko, expected_vermagic, command_runner)
+            resolved_stock_ko, stock_ko_err = _resolve_stock_module_ko(
+                stock_module_ko,
+                default_paths=stock_module_search_paths,
+            )
+            stage2_preflight = {
+                "proc_modules_present": True,
+                "proc_modules_path": os.fspath(proc_modules_path),
+                "module_name": module_name,
+                "was_originally_loaded": was_originally_loaded,
+                "test_module_ko": ko_str,
+                "test_module_exists": True,
+                "stock_module_ko": os.fspath(resolved_stock_ko) if resolved_stock_ko else None,
+                "stock_module_error": stock_ko_err,
+                "expected_vermagic": expected_vermagic,
+                "modinfo": modinfo_info,
+            }
+            preflight["module_swap"] = stage2_preflight
+
+        if not stage2_enabled and not con_mode_exists:
             return _persist(
                 _base_report(
                     timestamp=timestamp,
@@ -794,12 +1138,86 @@ def run_probe(
                 )
             )
 
-        # Execute mode: toggle con_mode=4, capture, and ALWAYS restore con_mode=0
+        # Stage 2 pre-swap fail-closed guards (before touching rmmod/insmod)
+        if stage2_enabled:
+            assert module_ko is not None and modinfo_info is not None
+            if modinfo_info["checked"] and not modinfo_info["vermagic_match"]:
+                fail_reason = str(modinfo_info["error"] or "MODULE_VERMAGIC_MISMATCH")
+                return _persist(
+                    _base_report(
+                        timestamp=timestamp,
+                        status=STATE_FAIL,
+                        reason=fail_reason,
+                        execute=True,
+                        interface=interface,
+                        duration_s=bounded_duration,
+                        con_mode_path=con_mode_path,
+                        con_mode_before=con_mode_before,
+                        con_mode_after=con_mode_before,
+                        preflight=preflight,
+                        failures=[fail_reason],
+                        lock=lock_res.to_dict(),
+                        module_swap={
+                            "enabled": True,
+                            "module_name": module_name,
+                            "test_module_ko": os.fspath(module_ko),
+                            "stock_module_ko": os.fspath(resolved_stock_ko) if resolved_stock_ko else None,
+                            "was_originally_loaded": was_originally_loaded,
+                            "test_module_loaded": False,
+                            "dmesg_oops_detected": False,
+                            "dmesg_oops_lines": [],
+                            "rollback_attempted": False,
+                            "rollback_ok": True,
+                        },
+                    )
+                )
+            if was_originally_loaded and resolved_stock_ko is None:
+                fail_reason = str(stock_ko_err or REASON_STOCK_MODULE_KO_MISSING)
+                return _persist(
+                    _base_report(
+                        timestamp=timestamp,
+                        status=STATE_FAIL,
+                        reason=fail_reason,
+                        execute=True,
+                        interface=interface,
+                        duration_s=bounded_duration,
+                        con_mode_path=con_mode_path,
+                        con_mode_before=con_mode_before,
+                        con_mode_after=con_mode_before,
+                        preflight=preflight,
+                        failures=[fail_reason],
+                        lock=lock_res.to_dict(),
+                        module_swap={
+                            "enabled": True,
+                            "module_name": module_name,
+                            "test_module_ko": os.fspath(module_ko),
+                            "stock_module_ko": None,
+                            "was_originally_loaded": True,
+                            "test_module_loaded": False,
+                            "dmesg_oops_detected": False,
+                            "dmesg_oops_lines": [],
+                            "rollback_attempted": False,
+                            "rollback_ok": True,
+                        },
+                    )
+                )
+
+        # Execute mode: toggle con_mode=4 (and swap .ko in Stage 2), capture, and ALWAYS restore
         failures: List[str] = []
         con_mode_during: Optional[int] = None
         con_mode_after: Optional[int] = None
         radiotap_frames_observed: Optional[int] = None
         wifi_recovered: bool = False
+
+        stock_module_unloaded = False
+        test_module_loaded = False
+        dmesg_baseline: Optional[List[str]] = None
+        dmesg_oops_lines: List[str] = []
+        rollback_attempted = False
+        rollback_ok: Optional[bool] = None
+
+        if stage2_enabled:
+            dmesg_baseline, _ = _capture_dmesg_lines(command_runner)
 
         in_main_thread = threading.current_thread() is threading.main_thread()
         prev_sigint = None
@@ -817,116 +1235,273 @@ def run_probe(
         iface_type_path = sysfs_iface_type_path(sys_net_root, interface)
 
         try:
-            write_err = write_con_mode(con_mode_path, MONITOR_CON_MODE)
-            if write_err is not None:
-                failures.append(f"CON_MODE_SET_WRITE_ERROR:{write_err}")
-            else:
-                con_mode_during, during_err = read_con_mode(con_mode_path)
-                if during_err is not None:
-                    failures.append(f"CON_MODE_READBACK_ERROR:{during_err}")
-                elif con_mode_during != MONITOR_CON_MODE:
-                    failures.append(f"CON_MODE_SET_FAILED:got={con_mode_during}")
-                else:
-                    settle_err: Optional[str] = None
-                    if capture_fn is None:
-                        settle_err = _wait_for_radiotap_iface(
-                            iface_type_path,
-                            settle_timeout_s=settle_timeout_s,
-                            settle_poll_s=settle_poll_s,
-                        )
-                    if settle_err is not None:
-                        failures.append(f"MONITOR_SETTLE_FAILED:{settle_err}")
+            proceed_to_con_mode = True
+
+            if stage2_enabled:
+                assert module_ko is not None
+                if was_originally_loaded:
+                    command_runner(["ip", "link", "set", "dev", interface, "down"], 5.0)
+                    rm_res = command_runner(["rmmod", module_name], 10.0)
+                    if rm_res.timed_out or rm_res.returncode != 0:
+                        failures.append(f"RMMOD_STOCK_FAILED:rc={rm_res.returncode}")
+                        proceed_to_con_mode = False
                     else:
-                        up_ok, up_err = bring_interface_up(
-                            interface,
-                            command_runner=command_runner,
-                            retry_timeout_s=settle_timeout_s,
-                            retry_poll_s=settle_poll_s,
-                        )
-                        if not up_ok:
-                            failures.append(f"IFACE_UP_MONITOR_FAILED:{up_err}")
+                        stock_module_unloaded = True
+
+                if proceed_to_con_mode:
+                    ins_res = command_runner(["insmod", os.fspath(module_ko)], 10.0)
+                    if ins_res.timed_out or ins_res.returncode != 0:
+                        failures.append(f"INSMOD_TEST_FAILED:rc={ins_res.returncode}")
+                        proceed_to_con_mode = False
+                    else:
+                        test_module_loaded = True
+
+                if proceed_to_con_mode:
+                    dmesg_after_ins, _ = _capture_dmesg_lines(command_runner)
+                    oops_hits = _detect_dmesg_oops(dmesg_baseline, dmesg_after_ins)
+                    if oops_hits:
+                        dmesg_oops_lines.extend(oops_hits)
+                        failures.append("DMESG_OOPS_DETECTED")
+                        proceed_to_con_mode = False
+
+                if proceed_to_con_mode:
+                    _, init_err = _wait_for_con_mode_ready(
+                        con_mode_path,
+                        settle_timeout_s=settle_timeout_s,
+                        settle_poll_s=settle_poll_s,
+                    )
+                    if init_err is not None:
+                        failures.append(f"MODULE_INIT_FAILED:{init_err}")
+                        proceed_to_con_mode = False
+
+            if proceed_to_con_mode:
+                write_err = write_con_mode(con_mode_path, MONITOR_CON_MODE)
+                if write_err is not None:
+                    failures.append(f"CON_MODE_SET_WRITE_ERROR:{write_err}")
+                else:
+                    con_mode_during, during_err = read_con_mode(con_mode_path)
+                    if during_err is not None:
+                        failures.append(f"CON_MODE_READBACK_ERROR:{during_err}")
+                    elif con_mode_during != MONITOR_CON_MODE:
+                        failures.append(f"CON_MODE_SET_FAILED:got={con_mode_during}")
+                    else:
+                        settle_err: Optional[str] = None
+                        if capture_fn is None:
+                            settle_err = _wait_for_radiotap_iface(
+                                iface_type_path,
+                                settle_timeout_s=settle_timeout_s,
+                                settle_poll_s=settle_poll_s,
+                            )
+                        if settle_err is not None:
+                            failures.append(f"MONITOR_SETTLE_FAILED:{settle_err}")
                         else:
-                            if capture_fn is not None:
-                                frames, cap_err = capture_fn(
-                                    interface, bounded_duration, validated_max_frames
-                                )
-                            elif capture_tools["tcpdump_available"] and capture_tools["tcpdump_path"]:
-                                frames, cap_err = _capture_with_tcpdump(
-                                    interface,
-                                    bounded_duration,
-                                    validated_max_frames,
-                                    tcpdump_path=capture_tools["tcpdump_path"],
-                                    command_runner=command_runner,
-                                    sys_net_root=sys_net_root,
-                                    settle_timeout_s=settle_timeout_s,
-                                    settle_poll_s=settle_poll_s,
-                                )
-                            elif capture_tools["af_packet_supported"]:
-                                frames, cap_err = _capture_with_af_packet(
-                                    interface,
-                                    bounded_duration,
-                                    validated_max_frames,
-                                    sys_net_root=sys_net_root,
-                                    settle_timeout_s=settle_timeout_s,
-                                    settle_poll_s=settle_poll_s,
-                                )
+                            up_ok, up_err = bring_interface_up(
+                                interface,
+                                command_runner=command_runner,
+                                retry_timeout_s=settle_timeout_s,
+                                retry_poll_s=settle_poll_s,
+                            )
+                            if not up_ok:
+                                failures.append(f"IFACE_UP_MONITOR_FAILED:{up_err}")
                             else:
-                                frames, cap_err = None, "NO_CAPTURE_TOOL_AVAILABLE"
-                            radiotap_frames_observed = frames
-                            if cap_err is not None:
-                                failures.append(f"CAPTURE_ERROR:{cap_err}")
-                            elif frames is None or frames <= 0:
-                                failures.append("NO_RADIOTAP_FRAMES_OBSERVED")
+                                if capture_fn is not None:
+                                    frames, cap_err = capture_fn(
+                                        interface, bounded_duration, validated_max_frames
+                                    )
+                                elif capture_tools["tcpdump_available"] and capture_tools["tcpdump_path"]:
+                                    frames, cap_err = _capture_with_tcpdump(
+                                        interface,
+                                        bounded_duration,
+                                        validated_max_frames,
+                                        tcpdump_path=capture_tools["tcpdump_path"],
+                                        command_runner=command_runner,
+                                        sys_net_root=sys_net_root,
+                                        settle_timeout_s=settle_timeout_s,
+                                        settle_poll_s=settle_poll_s,
+                                    )
+                                elif capture_tools["af_packet_supported"]:
+                                    frames, cap_err = _capture_with_af_packet(
+                                        interface,
+                                        bounded_duration,
+                                        validated_max_frames,
+                                        sys_net_root=sys_net_root,
+                                        settle_timeout_s=settle_timeout_s,
+                                        settle_poll_s=settle_poll_s,
+                                    )
+                                else:
+                                    frames, cap_err = None, "NO_CAPTURE_TOOL_AVAILABLE"
+                                radiotap_frames_observed = frames
+                                if cap_err is not None:
+                                    failures.append(f"CAPTURE_ERROR:{cap_err}")
+                                elif frames is None or frames <= 0:
+                                    failures.append("NO_RADIOTAP_FRAMES_OBSERVED")
+
+                if stage2_enabled:
+                    dmesg_post_cap, _ = _capture_dmesg_lines(command_runner)
+                    post_oops = _detect_dmesg_oops(dmesg_baseline, dmesg_post_cap)
+                    new_oops = [line for line in post_oops if line not in dmesg_oops_lines]
+                    if new_oops:
+                        dmesg_oops_lines.extend(new_oops)
+                        if "DMESG_OOPS_DETECTED" not in failures:
+                            failures.append("DMESG_OOPS_DETECTED")
         except _ProbeInterrupted as exc:
             failures.append(f"SIGNAL_INTERRUPTED:{exc.signum}")
-        except Exception as exc:  # noqa: BLE001 - must always restore con_mode=0
+        except Exception as exc:  # noqa: BLE001 - must always restore con_mode=0 / stock module
             failures.append(f"CAPTURE_EXCEPTION:{type(exc).__name__}:{exc}")
         finally:
             if in_main_thread:
                 signal.signal(signal.SIGINT, signal.SIG_IGN)
                 signal.signal(signal.SIGTERM, signal.SIG_IGN)
             try:
-                restore_write_err = write_con_mode(con_mode_path, STA_CON_MODE)
-                if restore_write_err is not None:
-                    failures.append(f"RESTORE_CON_MODE_WRITE_ERROR:{restore_write_err}")
+                if stage2_enabled:
+                    # Best-effort con_mode=0 before unloading test module
+                    if os.path.exists(os.fspath(con_mode_path)):
+                        write_con_mode(con_mode_path, STA_CON_MODE)
 
-                restore_settle_err: Optional[str] = None
-                if capture_fn is None:
-                    restore_settle_err = _wait_for_iface_type(
-                        iface_type_path,
-                        ARPHRD_ETHER,
-                        settle_timeout_s=settle_timeout_s,
-                        settle_poll_s=settle_poll_s,
-                        error_prefix="RESTORE",
-                        allow_unobserved_missing=True,
-                    )
-                    if restore_settle_err is not None:
-                        failures.append(restore_settle_err)
+                    rollback_errors: List[str] = []
+                    if test_module_loaded:
+                        rollback_attempted = True
+                        command_runner(["ip", "link", "set", "dev", interface, "down"], 5.0)
+                        rm_test = command_runner(["rmmod", module_name], 10.0)
+                        if rm_test.timed_out or rm_test.returncode != 0:
+                            err_msg = f"ROLLBACK_RMMOD_FAILED:rc={rm_test.returncode}"
+                            rollback_errors.append(err_msg)
+                            failures.append(err_msg)
+                        else:
+                            test_module_loaded = False
 
-                if restore_settle_err is None:
-                    restore_up_ok, restore_up_err = bring_interface_up(
-                        interface,
-                        command_runner=command_runner,
-                        retry_timeout_s=settle_timeout_s,
-                        retry_poll_s=settle_poll_s,
-                    )
-                    if not restore_up_ok:
-                        failures.append(f"RESTORE_IFACE_UP_FAILED:{restore_up_err}")
+                    stock_reloaded = False
+                    if was_originally_loaded and stock_module_unloaded:
+                        rollback_attempted = True
+                        if resolved_stock_ko is None:
+                            err_msg = REASON_STOCK_MODULE_KO_MISSING
+                            rollback_errors.append(err_msg)
+                            failures.append(err_msg)
+                        else:
+                            ins_stock = command_runner(
+                                ["insmod", os.fspath(resolved_stock_ko)], 10.0
+                            )
+                            if ins_stock.timed_out or ins_stock.returncode != 0:
+                                err_msg = f"ROLLBACK_INSMOD_STOCK_FAILED:rc={ins_stock.returncode}"
+                                rollback_errors.append(err_msg)
+                                failures.append(err_msg)
+                            else:
+                                stock_reloaded = True
+
+                    if was_originally_loaded and (stock_reloaded or not stock_module_unloaded):
+                        _, ready_err = _wait_for_con_mode_ready(
+                            con_mode_path,
+                            settle_timeout_s=settle_timeout_s,
+                            settle_poll_s=settle_poll_s,
+                        )
+                        restore_write_err: Optional[str] = None
+                        if ready_err is None:
+                            restore_write_err = write_con_mode(con_mode_path, STA_CON_MODE)
+                            if restore_write_err is not None:
+                                rollback_errors.append(
+                                    f"RESTORE_CON_MODE_WRITE_ERROR:{restore_write_err}"
+                                )
+                                failures.append(
+                                    f"RESTORE_CON_MODE_WRITE_ERROR:{restore_write_err}"
+                                )
+                        else:
+                            rollback_errors.append(f"ROLLBACK_CON_MODE_MISSING:{ready_err}")
+                            failures.append(f"ROLLBACK_CON_MODE_MISSING:{ready_err}")
+
+                        restore_settle_err: Optional[str] = None
+                        if capture_fn is None and ready_err is None:
+                            restore_settle_err = _wait_for_iface_type(
+                                iface_type_path,
+                                ARPHRD_ETHER,
+                                settle_timeout_s=settle_timeout_s,
+                                settle_poll_s=settle_poll_s,
+                                error_prefix="RESTORE",
+                                allow_unobserved_missing=True,
+                            )
+                            if restore_settle_err is not None:
+                                rollback_errors.append(restore_settle_err)
+                                failures.append(restore_settle_err)
+
+                        if ready_err is None and restore_settle_err is None:
+                            restore_up_ok, restore_up_err = bring_interface_up(
+                                interface,
+                                command_runner=command_runner,
+                                retry_timeout_s=settle_timeout_s,
+                                retry_poll_s=settle_poll_s,
+                            )
+                            if not restore_up_ok:
+                                rollback_errors.append(f"RESTORE_IFACE_UP_FAILED:{restore_up_err}")
+                                failures.append(f"RESTORE_IFACE_UP_FAILED:{restore_up_err}")
+                        else:
+                            restore_up_ok = False
+
+                        if ready_err is None:
+                            con_mode_after, after_err = read_con_mode(con_mode_path)
+                            if after_err is not None:
+                                rollback_errors.append(
+                                    f"RESTORE_CON_MODE_READBACK_ERROR:{after_err}"
+                                )
+                                failures.append(f"RESTORE_CON_MODE_READBACK_ERROR:{after_err}")
+                            elif con_mode_after != STA_CON_MODE:
+                                rollback_errors.append(
+                                    f"RESTORE_CON_MODE_MISMATCH:got={con_mode_after}"
+                                )
+                                failures.append(f"RESTORE_CON_MODE_MISMATCH:got={con_mode_after}")
+
+                        wifi_recovered = (
+                            ready_err is None
+                            and restore_write_err is None
+                            and restore_settle_err is None
+                            and con_mode_after == STA_CON_MODE
+                            and restore_up_ok
+                            and not rollback_errors
+                        )
+                        rollback_ok = not rollback_errors and wifi_recovered
+                    else:
+                        rollback_ok = not rollback_errors and not test_module_loaded
+                        wifi_recovered = rollback_ok
                 else:
-                    restore_up_ok = False
+                    restore_write_err = write_con_mode(con_mode_path, STA_CON_MODE)
+                    if restore_write_err is not None:
+                        failures.append(f"RESTORE_CON_MODE_WRITE_ERROR:{restore_write_err}")
 
-                con_mode_after, after_err = read_con_mode(con_mode_path)
-                if after_err is not None:
-                    failures.append(f"RESTORE_CON_MODE_READBACK_ERROR:{after_err}")
-                elif con_mode_after != STA_CON_MODE:
-                    failures.append(f"RESTORE_CON_MODE_MISMATCH:got={con_mode_after}")
+                    restore_settle_err = None
+                    if capture_fn is None:
+                        restore_settle_err = _wait_for_iface_type(
+                            iface_type_path,
+                            ARPHRD_ETHER,
+                            settle_timeout_s=settle_timeout_s,
+                            settle_poll_s=settle_poll_s,
+                            error_prefix="RESTORE",
+                            allow_unobserved_missing=True,
+                        )
+                        if restore_settle_err is not None:
+                            failures.append(restore_settle_err)
 
-                wifi_recovered = (
-                    restore_write_err is None
-                    and restore_settle_err is None
-                    and con_mode_after == STA_CON_MODE
-                    and restore_up_ok
-                )
+                    if restore_settle_err is None:
+                        restore_up_ok, restore_up_err = bring_interface_up(
+                            interface,
+                            command_runner=command_runner,
+                            retry_timeout_s=settle_timeout_s,
+                            retry_poll_s=settle_poll_s,
+                        )
+                        if not restore_up_ok:
+                            failures.append(f"RESTORE_IFACE_UP_FAILED:{restore_up_err}")
+                    else:
+                        restore_up_ok = False
+
+                    con_mode_after, after_err = read_con_mode(con_mode_path)
+                    if after_err is not None:
+                        failures.append(f"RESTORE_CON_MODE_READBACK_ERROR:{after_err}")
+                    elif con_mode_after != STA_CON_MODE:
+                        failures.append(f"RESTORE_CON_MODE_MISMATCH:got={con_mode_after}")
+
+                    wifi_recovered = (
+                        restore_write_err is None
+                        and restore_settle_err is None
+                        and con_mode_after == STA_CON_MODE
+                        and restore_up_ok
+                    )
             finally:
                 if in_main_thread:
                     if prev_sigint is not None:
@@ -936,6 +1511,22 @@ def run_probe(
 
         status = STATE_FAIL if failures else STATE_PASS
         reason = failures[0] if failures else "OK"
+
+        module_swap_report: Optional[Dict[str, Any]] = None
+        if stage2_enabled:
+            assert module_ko is not None
+            module_swap_report = {
+                "enabled": True,
+                "module_name": module_name,
+                "test_module_ko": os.fspath(module_ko),
+                "stock_module_ko": os.fspath(resolved_stock_ko) if resolved_stock_ko else None,
+                "was_originally_loaded": was_originally_loaded,
+                "test_module_loaded": test_module_loaded,
+                "dmesg_oops_detected": bool(dmesg_oops_lines),
+                "dmesg_oops_lines": dmesg_oops_lines,
+                "rollback_attempted": rollback_attempted,
+                "rollback_ok": rollback_ok,
+            }
 
         return _persist(
             _base_report(
@@ -954,6 +1545,7 @@ def run_probe(
                 preflight=preflight,
                 failures=failures,
                 lock=lock_res.to_dict(),
+                module_swap=module_swap_report,
             )
         )
     finally:
@@ -968,17 +1560,54 @@ def _argparse_positive_int(raw: str) -> int:
         raise argparse.ArgumentTypeError(str(exc)) from exc
 
 
+def _argparse_module_name(raw: str) -> str:
+    """argparse ``type=`` converter enforcing ``validate_module_name``."""
+    try:
+        return validate_module_name(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
-            "ADB-safe zero-rebuild con_mode=4 monitor-mode probe for TB-X704V prima 3.18.140. "
-            f"Requires {ENV_OPT_IN}=1 (and --execute to mutate con_mode)."
+            "ADB-safe Stage 1 con_mode=4 and Stage 2 prima .ko swap monitor-mode probe "
+            f"for TB-X704V prima 3.18.140. Requires {ENV_OPT_IN}=1 (and --execute to mutate)."
         )
     )
     parser.add_argument(
         "--execute",
         action="store_true",
-        help="Actually toggle con_mode=4, capture radiotap frames, and restore con_mode=0.",
+        help="Actually toggle con_mode=4 (and swap --module-ko if provided), capture, and restore.",
+    )
+    parser.add_argument(
+        "--module-ko",
+        type=Path,
+        default=None,
+        help="Stage 2: path to candidate prima wlan.ko module to swap in via rmmod/insmod.",
+    )
+    parser.add_argument(
+        "--stock-module-ko",
+        type=Path,
+        default=None,
+        help="Stage 2: path to stock wlan.ko for automatic rollback (auto-detected if omitted).",
+    )
+    parser.add_argument(
+        "--module-name",
+        type=_argparse_module_name,
+        default=DEFAULT_PRIMA_MODULE_NAME,
+        help=f"Stage 2: kernel module name for rmmod (default: {DEFAULT_PRIMA_MODULE_NAME}).",
+    )
+    parser.add_argument(
+        "--proc-modules-path",
+        type=Path,
+        default=Path(DEFAULT_PROC_MODULES),
+        help=f"Stage 2: path to /proc/modules (default: {DEFAULT_PROC_MODULES}).",
+    )
+    parser.add_argument(
+        "--expected-vermagic",
+        default=EXPECTED_KERNEL_RELEASE,
+        help=f"Stage 2: expected modinfo vermagic prefix (default: {EXPECTED_KERNEL_RELEASE}).",
     )
     parser.add_argument(
         "--duration-s",
@@ -1058,6 +1687,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         lock_path=args.lock_file,
         report_path=args.report_path,
         history_path=args.history_path,
+        module_ko=args.module_ko,
+        stock_module_ko=args.stock_module_ko,
+        module_name=args.module_name,
+        proc_modules_path=args.proc_modules_path,
+        expected_vermagic=args.expected_vermagic,
     )
     if args.compact:
         print(json.dumps(report, separators=(",", ":"), sort_keys=True))

@@ -4230,5 +4230,357 @@ class TestPrimaMonitorProbe(unittest.TestCase):
             os.kill(child_pid, 0)
 
 
+class TestPrimaMonitorProbeModuleSwap(unittest.TestCase):
+    """Stage 2 (--module-ko) prima .ko swap, dmesg oops guard, and rollback tests."""
+
+    def setUp(self) -> None:
+        self.tmpdir = Path(tempfile.mkdtemp(prefix="kt1_prima_ko_test_"))
+        self.runtime_root = self.tmpdir / "lab_runtime"
+        self.env_on = {
+            kernel_tier1.ENV_OPT_IN: "1",
+            runtime.ENV_RUNTIME_ROOT: str(self.runtime_root),
+        }
+        self.con_mode = self.tmpdir / "con_mode"
+        self.con_mode.write_text("0\n", encoding="utf-8")
+        self.usb_state = self.tmpdir / "usb_state"
+        self.usb_state.write_text("CONFIGURED\n", encoding="utf-8")
+        self.usb_functions = self.tmpdir / "usb_functions"
+        self.usb_functions.write_text("diag,adb\n", encoding="utf-8")
+        self.proc_modules = self.tmpdir / "proc_modules"
+        self.proc_modules.write_text(
+            "wlan 4194304 0 - Live 0xffffffbffc000000\n"
+            "ftdi_sio 45056 0 - Live 0xffffffbffc400000\n",
+            encoding="utf-8",
+        )
+        self.test_ko = self.tmpdir / "patched_wlan.ko"
+        self.test_ko.write_bytes(b"\x7fELF_PATCHED_PRIMA_KO")
+        self.stock_ko = self.tmpdir / "stock_wlan.ko"
+        self.stock_ko.write_bytes(b"\x7fELF_STOCK_PRIMA_KO")
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def _make_runner(
+        self,
+        *,
+        vermagic: str = f"{kernel_tier1.EXPECTED_KERNEL_RELEASE} SMP preempt mod_unload modversions aarch64",
+        dmesg_after_insmod: Optional[str] = None,
+        dmesg_after_capture: Optional[str] = None,
+        unlink_con_mode_on_test_insmod: bool = False,
+        rmmod_rc: int = 0,
+        insmod_test_rc: int = 0,
+    ) -> tuple[list[list[str]], prima_con_mode.CommandRunner]:
+        calls: list[list[str]] = []
+        dmesg_calls = 0
+
+        def runner(cmd: list[str] | tuple[str, ...], _timeout: float) -> prima_con_mode.CommandResult:
+            nonlocal dmesg_calls
+            cmd_list = list(cmd)
+            calls.append(cmd_list)
+            if cmd_list[0] == "getprop":
+                return prima_con_mode.CommandResult(returncode=0, stdout="")
+            if cmd_list[0] == "modinfo":
+                return prima_con_mode.CommandResult(
+                    returncode=0,
+                    stdout=f"filename: {cmd_list[1]}\nvermagic: {vermagic}\n",
+                )
+            if cmd_list[0] == "dmesg":
+                dmesg_calls += 1
+                base = "[  10.000000] wlan: loaded stock driver\n"
+                if dmesg_calls == 1:
+                    return prima_con_mode.CommandResult(returncode=0, stdout=base)
+                if dmesg_calls == 2:
+                    extra = dmesg_after_insmod or "[  12.000000] wlan: patched driver ready\n"
+                    return prima_con_mode.CommandResult(returncode=0, stdout=base + extra)
+                extra2 = dmesg_after_capture or "[  14.000000] wlan: monitor capture done\n"
+                return prima_con_mode.CommandResult(
+                    returncode=0,
+                    stdout=base + (dmesg_after_insmod or "") + extra2,
+                )
+            if cmd_list[0] == "rmmod":
+                if rmmod_rc == 0 and self.con_mode.exists():
+                    self.con_mode.unlink()
+                return prima_con_mode.CommandResult(returncode=rmmod_rc, stdout="")
+            if cmd_list[0] == "insmod":
+                if cmd_list[1] == str(self.test_ko):
+                    if insmod_test_rc != 0:
+                        return prima_con_mode.CommandResult(
+                            returncode=insmod_test_rc, stderr="insmod: invalid module format"
+                        )
+                    if not unlink_con_mode_on_test_insmod:
+                        self.con_mode.write_text("0\n", encoding="utf-8")
+                    return prima_con_mode.CommandResult(returncode=0, stdout="")
+                if cmd_list[1] == str(self.stock_ko):
+                    self.con_mode.write_text("0\n", encoding="utf-8")
+                    return prima_con_mode.CommandResult(returncode=0, stdout="")
+            if cmd_list[:2] == ["ip", "link"]:
+                return prima_con_mode.CommandResult(returncode=0, stdout="")
+            return prima_con_mode.CommandResult(returncode=0, stdout="")
+
+        return calls, runner
+
+    def test_stage2_opt_in_disabled_returns_standby(self) -> None:
+        calls, runner = self._make_runner()
+        report = prima_monitor_probe.run_probe(
+            env={},
+            execute=True,
+            con_mode_path=self.con_mode,
+            usb_state_path=self.usb_state,
+            usb_functions_path=self.usb_functions,
+            module_ko=self.test_ko,
+            stock_module_ko=self.stock_ko,
+            proc_modules_path=self.proc_modules,
+            command_runner=runner,
+        )
+        self.assertEqual(report["status"], "STANDBY")
+        self.assertEqual(report["reason"], kernel_tier1.REASON_OPT_IN_DISABLED)
+        self.assertEqual(calls, [])
+
+    def test_stage2_missing_proc_modules_returns_standby(self) -> None:
+        calls, runner = self._make_runner()
+        report = prima_monitor_probe.run_probe(
+            env=self.env_on,
+            execute=True,
+            con_mode_path=self.con_mode,
+            usb_state_path=self.usb_state,
+            usb_functions_path=self.usb_functions,
+            module_ko=self.test_ko,
+            stock_module_ko=self.stock_ko,
+            proc_modules_path=self.tmpdir / "no_proc_modules",
+            command_runner=runner,
+        )
+        self.assertEqual(report["status"], "STANDBY")
+        self.assertEqual(report["reason"], kernel_tier1.REASON_PROC_MODULES_MISSING)
+        self.assertFalse(any(c[0] in ("rmmod", "insmod") for c in calls))
+
+    def test_stage2_missing_module_ko_returns_standby(self) -> None:
+        calls, runner = self._make_runner()
+        report = prima_monitor_probe.run_probe(
+            env=self.env_on,
+            execute=True,
+            con_mode_path=self.con_mode,
+            usb_state_path=self.usb_state,
+            usb_functions_path=self.usb_functions,
+            module_ko=self.tmpdir / "missing_wlan.ko",
+            stock_module_ko=self.stock_ko,
+            proc_modules_path=self.proc_modules,
+            command_runner=runner,
+        )
+        self.assertEqual(report["status"], "STANDBY")
+        self.assertEqual(report["reason"], kernel_tier1.REASON_MODULE_KO_MISSING)
+        self.assertFalse(any(c[0] in ("rmmod", "insmod") for c in calls))
+
+    def test_stage2_dry_run_does_not_swap_modules(self) -> None:
+        calls, runner = self._make_runner()
+        report = prima_monitor_probe.run_probe(
+            env=self.env_on,
+            execute=False,
+            con_mode_path=self.con_mode,
+            usb_state_path=self.usb_state,
+            usb_functions_path=self.usb_functions,
+            module_ko=self.test_ko,
+            stock_module_ko=self.stock_ko,
+            proc_modules_path=self.proc_modules,
+            command_runner=runner,
+        )
+        self.assertEqual(report["status"], "STANDBY")
+        self.assertEqual(report["reason"], kernel_tier1.REASON_DRY_RUN)
+        self.assertTrue(report["preflight"]["module_swap"]["was_originally_loaded"])
+        self.assertTrue(report["preflight"]["module_swap"]["modinfo"]["vermagic_match"])
+        self.assertFalse(any(c[0] in ("rmmod", "insmod") for c in calls))
+
+    def test_stage2_symlink_module_ko_refused(self) -> None:
+        sym_ko = self.tmpdir / "sym_wlan.ko"
+        os.symlink(self.test_ko, sym_ko)
+        calls, runner = self._make_runner()
+        report = prima_monitor_probe.run_probe(
+            env=self.env_on,
+            execute=True,
+            con_mode_path=self.con_mode,
+            usb_state_path=self.usb_state,
+            usb_functions_path=self.usb_functions,
+            module_ko=sym_ko,
+            stock_module_ko=self.stock_ko,
+            proc_modules_path=self.proc_modules,
+            command_runner=runner,
+        )
+        self.assertEqual(report["status"], "STANDBY")
+        self.assertEqual(report["reason"], kernel_tier1.REASON_UNSAFE_SYMLINK)
+        self.assertFalse(any(c[0] in ("rmmod", "insmod") for c in calls))
+
+    def test_stage2_vermagic_mismatch_fails_closed_before_rmmod(self) -> None:
+        calls, runner = self._make_runner(
+            vermagic="4.9.337-other SMP preempt mod_unload modversions aarch64"
+        )
+        report = prima_monitor_probe.run_probe(
+            env=self.env_on,
+            execute=True,
+            con_mode_path=self.con_mode,
+            usb_state_path=self.usb_state,
+            usb_functions_path=self.usb_functions,
+            module_ko=self.test_ko,
+            stock_module_ko=self.stock_ko,
+            proc_modules_path=self.proc_modules,
+            command_runner=runner,
+        )
+        self.assertEqual(report["status"], "FAIL")
+        self.assertIn("MODULE_VERMAGIC_MISMATCH", report["reason"])
+        self.assertFalse(any(c[0] in ("rmmod", "insmod") for c in calls))
+
+    def test_stage2_missing_stock_ko_when_loaded_fails_closed_before_rmmod(self) -> None:
+        calls, runner = self._make_runner()
+        report = prima_monitor_probe.run_probe(
+            env=self.env_on,
+            execute=True,
+            con_mode_path=self.con_mode,
+            usb_state_path=self.usb_state,
+            usb_functions_path=self.usb_functions,
+            module_ko=self.test_ko,
+            stock_module_ko=None,
+            stock_module_search_paths=(),
+            proc_modules_path=self.proc_modules,
+            command_runner=runner,
+        )
+        self.assertEqual(report["status"], "FAIL")
+        self.assertEqual(report["reason"], kernel_tier1.REASON_STOCK_MODULE_KO_MISSING)
+        self.assertFalse(any(c[0] in ("rmmod", "insmod") for c in calls))
+
+    def test_stage2_happy_path_swaps_captures_and_reloads_stock_module(self) -> None:
+        calls, runner = self._make_runner()
+        report = prima_monitor_probe.run_probe(
+            env=self.env_on,
+            execute=True,
+            duration_s=0.2,
+            con_mode_path=self.con_mode,
+            usb_state_path=self.usb_state,
+            usb_functions_path=self.usb_functions,
+            module_ko=self.test_ko,
+            stock_module_ko=self.stock_ko,
+            proc_modules_path=self.proc_modules,
+            command_runner=runner,
+            capture_fn=lambda _iface, _dur, _max: (12, None),
+        )
+        self.assertEqual(report["status"], "PASS", report)
+        self.assertEqual(report["radiotap_frames_observed"], 12)
+        self.assertEqual(report["con_mode_during"], 4)
+        self.assertEqual(report["con_mode_after"], 0)
+        self.assertTrue(report["wifi_recovered"])
+        self.assertTrue(report["module_swap"]["rollback_attempted"])
+        self.assertTrue(report["module_swap"]["rollback_ok"])
+        self.assertFalse(report["module_swap"]["dmesg_oops_detected"])
+        self.assertEqual(
+            [c for c in calls if c[0] in ("rmmod", "insmod")],
+            [
+                ["rmmod", "wlan"],
+                ["insmod", str(self.test_ko)],
+                ["rmmod", "wlan"],
+                ["insmod", str(self.stock_ko)],
+            ],
+        )
+
+    def test_stage2_dmesg_oops_triggers_automatic_rollback(self) -> None:
+        calls, runner = self._make_runner(
+            dmesg_after_insmod=(
+                "[  12.100000] Unable to handle kernel NULL pointer dereference at virtual address 00000008\n"
+                "[  12.100100] Internal error: Oops: 96000005 [#1] PREEMPT SMP\n"
+            )
+        )
+        capture_called = False
+
+        def fake_capture(_iface: str, _dur: float, _max: int) -> tuple[int, None]:
+            nonlocal capture_called
+            capture_called = True
+            return 5, None
+
+        report = prima_monitor_probe.run_probe(
+            env=self.env_on,
+            execute=True,
+            duration_s=0.2,
+            con_mode_path=self.con_mode,
+            usb_state_path=self.usb_state,
+            usb_functions_path=self.usb_functions,
+            module_ko=self.test_ko,
+            stock_module_ko=self.stock_ko,
+            proc_modules_path=self.proc_modules,
+            command_runner=runner,
+            capture_fn=fake_capture,
+        )
+        self.assertEqual(report["status"], "FAIL")
+        self.assertEqual(report["reason"], "DMESG_OOPS_DETECTED")
+        self.assertFalse(capture_called)
+        self.assertTrue(report["module_swap"]["dmesg_oops_detected"])
+        self.assertGreaterEqual(len(report["module_swap"]["dmesg_oops_lines"]), 1)
+        self.assertTrue(report["module_swap"]["rollback_attempted"])
+        self.assertTrue(report["module_swap"]["rollback_ok"])
+        self.assertTrue(report["wifi_recovered"])
+        self.assertEqual(self.con_mode.read_text(encoding="utf-8").strip(), "0")
+        self.assertEqual(
+            [c for c in calls if c[0] in ("rmmod", "insmod")],
+            [
+                ["rmmod", "wlan"],
+                ["insmod", str(self.test_ko)],
+                ["rmmod", "wlan"],
+                ["insmod", str(self.stock_ko)],
+            ],
+        )
+
+    def test_stage2_interface_init_failure_triggers_automatic_rollback(self) -> None:
+        calls, runner = self._make_runner(unlink_con_mode_on_test_insmod=True)
+        report = prima_monitor_probe.run_probe(
+            env=self.env_on,
+            execute=True,
+            duration_s=0.2,
+            settle_timeout_s=0.05,
+            settle_poll_s=0.01,
+            con_mode_path=self.con_mode,
+            usb_state_path=self.usb_state,
+            usb_functions_path=self.usb_functions,
+            module_ko=self.test_ko,
+            stock_module_ko=self.stock_ko,
+            proc_modules_path=self.proc_modules,
+            command_runner=runner,
+            capture_fn=lambda _iface, _dur, _max: (5, None),
+        )
+        self.assertEqual(report["status"], "FAIL")
+        self.assertTrue(report["reason"].startswith("MODULE_INIT_FAILED:"), report["reason"])
+        self.assertTrue(report["module_swap"]["rollback_attempted"])
+        self.assertTrue(report["module_swap"]["rollback_ok"])
+        self.assertTrue(report["wifi_recovered"])
+        self.assertEqual(self.con_mode.read_text(encoding="utf-8").strip(), "0")
+        self.assertEqual(
+            [c for c in calls if c[0] in ("rmmod", "insmod")],
+            [
+                ["rmmod", "wlan"],
+                ["insmod", str(self.test_ko)],
+                ["rmmod", "wlan"],
+                ["insmod", str(self.stock_ko)],
+            ],
+        )
+
+    def test_stage2_cli_parser_accepts_module_flags_and_rejects_bad_module_name(self) -> None:
+        parser = prima_monitor_probe.build_arg_parser()
+        args = parser.parse_args(
+            [
+                "--module-ko",
+                str(self.test_ko),
+                "--stock-module-ko",
+                str(self.stock_ko),
+                "--module-name",
+                "wlan_custom",
+                "--proc-modules-path",
+                str(self.proc_modules),
+                "--expected-vermagic",
+                kernel_tier1.EXPECTED_KERNEL_RELEASE,
+            ]
+        )
+        self.assertEqual(args.module_ko, self.test_ko)
+        self.assertEqual(args.stock_module_ko, self.stock_ko)
+        self.assertEqual(args.module_name, "wlan_custom")
+
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                parser.parse_args(["--module-name", "../evil"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -30,9 +30,17 @@ end-to-end harness to:
    `/sys/fs/pstore`.
 6. **Roll back** in one command (`rollback_boot.sh`) with verified SHA-256
    checksums before touching `fastboot`.
-7. **Probe zero-rebuild `con_mode=4` monitor mode** (`prima_monitor_probe.py`)
-   on the stock `prima` 3.18.140 driver over a verified USB ADB session, with
-   bounded radiotap capture and guaranteed `con_mode=0` restoration.
+7. **Dual-stage `prima` monitor-mode harness** (`prima_monitor_probe.py` +
+   `build_prima_ko.sh`):
+   - **Stage 1 (zero-rebuild):** Probes `con_mode=4` on the stock `prima`
+     3.18.140 driver over a verified USB ADB session, with bounded radiotap
+     capture and guaranteed `con_mode=0` restoration.
+   - **Stage 2 (Tier-1 `.ko` iteration):** Compiles patched `prima` `wlan.ko`
+     against the Tier-1 `O=` build tree (`build_prima_ko.sh`), validates
+     `modinfo` `vermagic` and `CONFIG_MODVERSIONS`, and runs safe
+     `rmmod`/`insmod` swap + bounded monitor capture + automatic rollback to
+     stock `wlan.ko` (`prima_monitor_probe.py --module-ko`) if `dmesg` shows an
+     oops or interface init fails.
 
 ## Safety & Guardrails
 
@@ -126,7 +134,7 @@ DECK_LAB_KERNEL_TIER1=1 sh deck/lab/kernel_tier1/rollback_boot.sh \
   --backup-dir /root/tier1-backup --execute
 ```
 
-### 7. Zero-Rebuild `prima` Monitor-Mode Probe (`con_mode=4`)
+### 7. Stage 1: Zero-Rebuild `prima` Monitor-Mode Probe (`con_mode=4`)
 Tests whether the stock TB-X704V `prima` 3.18.140 driver accepts `con_mode=4`
 via `/sys/module/wlan/parameters/con_mode` without rebuilding or flashing the
 kernel.
@@ -153,6 +161,43 @@ DECK_LAB_KERNEL_TIER1=1 python3 deck/lab/kernel_tier1/prima_monitor_probe.py
 DECK_LAB_KERNEL_TIER1=1 python3 deck/lab/kernel_tier1/prima_monitor_probe.py \
   --execute --duration-s 5
 ```
+
+### 8. Stage 2: Out-of-Tree `prima` `.ko` Patch Build & Safe Module Swap
+If Stage 1 stock `con_mode=4` fails to emit radiotap frames or hangs once
+Tier-1 `CONFIG_MODULES=y` + `CONFIG_MODVERSIONS=y` is active on TB-X704V:
+
+1. **Build `wlan.ko` on DEATHSTAR against the Tier-1 `O=` tree** (optionally
+   applying a unified diff patch to an isolated staged copy without mutating
+   `--kernel-src`):
+   ```sh
+   DECK_LAB_KERNEL_TIER1=1 sh deck/lab/kernel_tier1/build_prima_ko.sh \
+     --kernel-src /root/legend/lukaspieper-msm8953 \
+     --build-dir /root/tier1-out/build \
+     --out-dir /root/tier1-out/prima_ko \
+     --patch /path/to/prima_monitor.patch
+   ```
+   Verifies `CONFIG_MODULES=y`, `CONFIG_MODVERSIONS=y`, `Module.symvers`, and
+   `modinfo` `vermagic` (`3.18.140-lineageos-gf21bb40e154a`, `modversions`,
+   `mod_unload`). Defaults to `STANDBY` when `DECK_LAB_KERNEL_TIER1=1` is unset
+   or `--kernel-src` is absent.
+
+2. **Swap and test `wlan.ko` over verified USB ADB** (dry-run first):
+   ```sh
+   # Dry-run preflight (verifies /proc/modules, vermagic, and stock wlan.ko):
+   DECK_LAB_KERNEL_TIER1=1 python3 /root/deck/lab/kernel_tier1/prima_monitor_probe.py \
+     --module-ko /data/local/tmp/wlan.ko \
+     --stock-module-ko /vendor/lib/modules/wlan.ko
+
+   # Live bounded swap + monitor capture + automatic rollback to stock wlan.ko:
+   DECK_LAB_KERNEL_TIER1=1 python3 /root/deck/lab/kernel_tier1/prima_monitor_probe.py \
+     --execute \
+     --module-ko /data/local/tmp/wlan.ko \
+     --stock-module-ko /vendor/lib/modules/wlan.ko \
+     --duration-s 5
+   ```
+   Automatically rolls back to stock `wlan.ko` and restores `con_mode=0` on
+   normal exit, `dmesg` oops detection, interface init failure, or signal
+   interruption.
 
 ## Unverified Hardware Assumptions
 

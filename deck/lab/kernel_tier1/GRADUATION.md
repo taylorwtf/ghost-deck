@@ -45,6 +45,18 @@ until all physical-hardware gates below pass with recorded artifacts.
   - At least one in-tree `.ko` module (e.g., USB serial `ftdi_sio`/`cp210x`/`pl2303`/`cdc_acm`
     or `prima` Wi-Fi) loads via `insmod` and unloads cleanly via `rmmod` with
     matching `vermagic` under `CONFIG_MODVERSIONS=y`.
+  - **Stage 1 (`con_mode=4` stock probe):** Over verified USB ADB,
+    `DECK_LAB_KERNEL_TIER1=1 python3 deck/lab/kernel_tier1/prima_monitor_probe.py --execute --duration-s 5`
+    records measured radiotap frame counts (or explicitly documents stock
+    firmware refusal) and restores `con_mode=0` with `wifi_recovered == true`.
+  - **Stage 2 (`prima` `.ko` iteration, if Stage 1 yields 0 frames or hangs):**
+    - `DECK_LAB_KERNEL_TIER1=1 sh deck/lab/kernel_tier1/build_prima_ko.sh --kernel-src <dir> --build-dir <tier1-out/build> [--patch <file>]`
+      exits `0` with `vermagic` matching `3.18.140-lineageos-gf21bb40e154a`,
+      `modversions_verified == true`, and `mod_unload_verified == true`.
+    - `DECK_LAB_KERNEL_TIER1=1 python3 deck/lab/kernel_tier1/prima_monitor_probe.py --execute --module-ko <wlan.ko> --stock-module-ko <stock-wlan.ko> --duration-s 5`
+      swaps in the candidate module with zero `dmesg` oops, captures radiotap
+      frames, and cleanly rolls back to stock `wlan.ko` with `con_mode=0` and
+      `rollback_ok == true`.
 
 ---
 
