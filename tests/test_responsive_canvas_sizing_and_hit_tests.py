@@ -233,7 +233,7 @@ class TestResponsiveCanvasStaticGuardrails(unittest.TestCase):
         self.assertIn("addEventListener(\"resize\",onCanvasResize)", helper_js)
         self.assertIn("addEventListener(\"orientationchange\",onCanvasResize)", helper_js)
         self.assertIn("Math.min(2,", helper_js)
-        for cid in ("spk:", "phyBig:", "dwC:"):
+        for cid in ("spk:", "phyBig:", "dwC:", "opCanvas:"):
             self.assertIn(cid, helper_js, f"{cid} must be registered in CANVAS_CFG")
 
         node = shutil.which("node")
@@ -780,7 +780,7 @@ class TestResponsiveCanvasSizingAndHitTests(unittest.TestCase):
                         hud_m = page.evaluate(
                             """() => {
                                 if (typeof hudScopeLoop === 'function') hudScopeLoop();
-                                var ids = ['hudScopeC', 'spk'];
+                                var ids = ['hudScopeC', 'spk', 'opCanvas'];
                                 var out = {};
                                 for (var i = 0; i < ids.length; i++) {
                                     var cv = document.getElementById(ids[i]);
@@ -806,7 +806,7 @@ class TestResponsiveCanvasSizingAndHitTests(unittest.TestCase):
                                 return out;
                             }"""
                         )
-                        for cid in ("hudScopeC", "spk"):
+                        for cid in ("hudScopeC", "spk", "opCanvas"):
                             m = hud_m[cid]
                             self.assertEqual(m["dprUsed"], expected_ratio, f"#{cid} dprUsed at {vw}x{vh}@dpr{dpr}: {m}")
                             self.assertAlmostEqual(m["logW"] / m["cssW"], 1.0, delta=0.02, msg=f"#{cid} logW/cssW: {m}")
