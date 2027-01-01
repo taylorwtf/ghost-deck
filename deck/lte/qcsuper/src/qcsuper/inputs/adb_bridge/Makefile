@@ -10,6 +10,12 @@ ifeq ($(origin CC),default)
   endif
 endif
 
+DETERMINISTIC_CFLAGS := -ffile-prefix-map=$(CURDIR)=.
+ifneq ($(strip $(NDK_ROOT)),)
+  DETERMINISTIC_CFLAGS += -ffile-prefix-map=$(NDK_ROOT)=/android-ndk
+endif
+DETERMINISTIC_LDFLAGS := -Wl,--build-id=none
+
 SOURCE := adb_bridge.c
 TARGET := adb_bridge
 MANIFEST := adb_bridge.manifest.json
@@ -30,6 +36,7 @@ $(TARGET): $(SOURCE)
 	@set -eu; \
 	SRC_SHA256="$$(sha256sum "$(SOURCE)" | awk '{print $$1}')"; \
 	"$(CC)" "$(SOURCE)" -std=c99 -Werror -fPIE -pie \
+		$(DETERMINISTIC_CFLAGS) $(DETERMINISTIC_LDFLAGS) \
 		-DADB_BRIDGE_SOURCE_SHA256="\"$$SRC_SHA256\"" \
 		-o "$(TARGET)"; \
 	BIN_SHA256="$$(sha256sum "$(TARGET)" | awk '{print $$1}')"; \

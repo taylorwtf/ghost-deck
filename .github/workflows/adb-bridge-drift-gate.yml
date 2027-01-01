@@ -1,0 +1,127 @@
+name: adb-bridge-drift-gate
+
+on:
+  pull_request:
+    paths:
+      - 'deck/lte/qcsuper/src/qcsuper/inputs/adb_bridge/**'
+      - 'deck/lab/standalone_diag_probe.py'
+      - '.github/workflows/adb-bridge-drift-gate.yml'
+  push:
+    paths:
+      - 'deck/lte/qcsuper/src/qcsuper/inputs/adb_bridge/**'
+      - 'deck/lab/standalone_diag_probe.py'
+      - '.github/workflows/adb-bridge-drift-gate.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: adb-bridge-drift-gate-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  ANDROID_NDK_VERSION: r28b
+  ANDROID_NDK_ZIP: android-ndk-r28b-linux.zip
+  ANDROID_NDK_URL: https://dl.google.com/android/repository/android-ndk-r28b-linux.zip
+  ANDROID_NDK_SHA256: e9f2759862cecfd48c20bbb7d8cfedbb020f4d91b5f78d9a2fc106f7db3c27ed
+  ADB_BRIDGE_DIR: deck/lte/qcsuper/src/qcsuper/inputs/adb_bridge
+
+jobs:
+  adb-bridge-drift-gate:
+    name: adb_bridge NDK r28b drift gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache pinned Android NDK archive
+        id: ndk_cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/ndk-cache/${{ env.ANDROID_NDK_ZIP }}
+          key: ${{ runner.os }}-android-ndk-${{ env.ANDROID_NDK_VERSION }}-${{ env.ANDROID_NDK_SHA256 }}
+
+      - name: Download, verify checksum, and extract Android NDK ${{ env.ANDROID_NDK_VERSION }}
+        run: |
+          set -euo pipefail
+          CACHE_DIR="${RUNNER_TEMP}/ndk-cache"
+          ZIP_PATH="${CACHE_DIR}/${ANDROID_NDK_ZIP}"
+          EXTRACT_DIR="${RUNNER_TEMP}/android-ndk"
+          mkdir -p "${CACHE_DIR}" "${EXTRACT_DIR}"
+
+          if [ ! -f "${ZIP_PATH}" ]; then
+            curl -fSL --retry 3 -o "${ZIP_PATH}" "${ANDROID_NDK_URL}"
+          fi
+
+          echo "${ANDROID_NDK_SHA256}  ${ZIP_PATH}" | sha256sum -c -
+          unzip -q -o "${ZIP_PATH}" -d "${EXTRACT_DIR}"
+
+          NDK_HOME="${EXTRACT_DIR}/android-ndk-${ANDROID_NDK_VERSION}"
+          test -x "${NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android21-clang"
+          echo "ANDROID_NDK_HOME=${NDK_HOME}" >> "${GITHUB_ENV}"
+
+      - name: Build adb_bridge for aarch64-linux-android21 and check for drift
+        id: drift_check
+        run: |
+          set -euo pipefail
+          BUILD_DIR="${RUNNER_TEMP}/adb_bridge_build"
+          ARTIFACT_DIR="${RUNNER_TEMP}/adb_bridge_artifact"
+          rm -rf "${BUILD_DIR}" "${ARTIFACT_DIR}"
+          mkdir -p "${BUILD_DIR}"
+
+          cp "${ADB_BRIDGE_DIR}/Makefile" "${ADB_BRIDGE_DIR}/adb_bridge.c" "${BUILD_DIR}/"
+          make -C "${BUILD_DIR}" ANDROID_API=21 all
+
+          COMMITTED_BIN="${ADB_BRIDGE_DIR}/adb_bridge"
+          COMMITTED_MANIFEST="${ADB_BRIDGE_DIR}/adb_bridge.manifest.json"
+          BUILT_BIN="${BUILD_DIR}/adb_bridge"
+          BUILT_MANIFEST="${BUILD_DIR}/adb_bridge.manifest.json"
+
+          DRIFT=false
+          if ! cmp -s "${COMMITTED_BIN}" "${BUILT_BIN}"; then
+            echo "::error::Committed ${COMMITTED_BIN} differs from deterministic NDK ${ANDROID_NDK_VERSION} build output."
+            echo "Committed binary SHA-256: $(sha256sum "${COMMITTED_BIN}" | awk '{print $1}')"
+            echo "Rebuilt   binary SHA-256: $(sha256sum "${BUILT_BIN}" | awk '{print $1}')"
+            DRIFT=true
+          fi
+
+          if ! cmp -s "${COMMITTED_MANIFEST}" "${BUILT_MANIFEST}"; then
+            echo "::error::Committed ${COMMITTED_MANIFEST} differs from deterministic NDK ${ANDROID_NDK_VERSION} build output."
+            echo "Committed manifest SHA-256: $(sha256sum "${COMMITTED_MANIFEST}" | awk '{print $1}')"
+            echo "Rebuilt   manifest SHA-256: $(sha256sum "${BUILT_MANIFEST}" | awk '{print $1}')"
+            DRIFT=true
+          fi
+
+          if [ "${DRIFT}" = "true" ]; then
+            mkdir -p "${ARTIFACT_DIR}"
+            cp "${BUILT_BIN}" "${BUILT_MANIFEST}" "${ARTIFACT_DIR}/"
+            echo "drift=true" >> "${GITHUB_OUTPUT}"
+            echo "Prepared rebuilt artifact in ${ARTIFACT_DIR} for upload."
+          else
+            echo "drift=false" >> "${GITHUB_OUTPUT}"
+            echo "OK: ${COMMITTED_BIN} and ${COMMITTED_MANIFEST} match deterministic NDK ${ANDROID_NDK_VERSION} build byte-for-byte."
+          fi
+
+      - name: Upload rebuilt ARM64 adb_bridge artifact on drift
+        if: steps.drift_check.outputs.drift == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: adb_bridge-arm64-rebuilt
+          path: ${{ runner.temp }}/adb_bridge_artifact
+          if-no-files-found: error
+
+      - name: Fail on source-to-binary drift
+        if: steps.drift_check.outputs.drift == 'true'
+        run: |
+          echo "adb_bridge binary or manifest drift detected."
+          echo "Download the 'adb_bridge-arm64-rebuilt' workflow artifact and commit both adb_bridge and adb_bridge.manifest.json under ${ADB_BRIDGE_DIR}/."
+          exit 1
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Verify adb_bridge unit and payload tests
+        run: |
+          python3 -m unittest tests/test_lab_standalone_diag_probe.py tests/test_deck_payload.py

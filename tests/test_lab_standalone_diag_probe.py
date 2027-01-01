@@ -4,6 +4,7 @@
 import fcntl
 import json
 import os
+import re
 import shutil
 import signal
 import stat
@@ -2121,6 +2122,48 @@ class TestStandaloneDiagProbe(unittest.TestCase):
         self.assertEqual(report["status"], "FAIL")
         self.assertEqual(report["reason"], "STALE_ADB_BRIDGE")
         self.assertIn("manifest missing", report["bridge_freshness"]["error"])
+
+    def test_adb_bridge_makefile_and_ci_drift_gate_contract(self):
+        adb_bridge_dir = os.path.join(
+            REPO_ROOT,
+            "deck",
+            "lte",
+            "qcsuper",
+            "src",
+            "qcsuper",
+            "inputs",
+            "adb_bridge",
+        )
+        makefile_path = os.path.join(adb_bridge_dir, "Makefile")
+        with open(makefile_path, "r", encoding="utf-8") as fh:
+            makefile = fh.read()
+        self.assertIn("ANDROID_NDK_HOME", makefile)
+        self.assertIn("CC", makefile)
+        self.assertIn("-ffile-prefix-map=", makefile)
+        self.assertIn("-Wl,--build-id=none", makefile)
+        self.assertNotIn("~/Documents/android-ndk", makefile)
+
+        workflow_path = os.path.join(
+            REPO_ROOT, ".github", "workflows", "adb-bridge-drift-gate.yml"
+        )
+        self.assertTrue(
+            os.path.isfile(workflow_path),
+            f"Expected CI drift gate workflow at {workflow_path}",
+        )
+        with open(workflow_path, "r", encoding="utf-8") as fh:
+            workflow = fh.read()
+        self.assertIn("pull_request:", workflow)
+        self.assertIn("push:", workflow)
+        self.assertIn("deck/lte/qcsuper/src/qcsuper/inputs/adb_bridge/**", workflow)
+        self.assertIn("deck/lab/standalone_diag_probe.py", workflow)
+        self.assertIn("runs-on: ubuntu-latest", workflow)
+        self.assertIn("contents: read", workflow)
+        self.assertNotIn("contents: write", workflow)
+        self.assertIn("ANDROID_NDK_VERSION: r28b", workflow)
+        self.assertRegex(workflow, r"ANDROID_NDK_SHA256:\s+[0-9a-f]{64}")
+        self.assertIn("sha256sum -c -", workflow)
+        self.assertIn("aarch64-linux-android21-clang", workflow)
+        self.assertIn("actions/upload-artifact@v4", workflow)
 
 
 if __name__ == "__main__":
