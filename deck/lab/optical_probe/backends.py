@@ -41,6 +41,7 @@ from deck.lab.optical_probe.metrics import (
     extract_luma_grid_from_buffer,
 )
 from deck.lab.optical_probe.probe import VIDIOC_QUERYCAP, _parse_v4l2_capability
+from deck.lab.validation import require_bounded_float
 
 # Linux V4L2 format ioctl helpers
 V4L2_BUF_TYPE_VIDEO_CAPTURE = 1
@@ -52,6 +53,7 @@ VIDIOC_G_FMT = (3 << 30) | (_V4L2_FMT_SIZE << 16) | (ord("V") << 8) | 4
 
 MAX_BRIDGE_FILE_BYTES = 512 * 1024  # 512 KiB safety ceiling for bridge JSON
 DEFAULT_BRIDGE_STALE_SEC = 30.0
+DEFAULT_BRIDGE_MAX_FUTURE_SKEW_SEC = 5.0
 DEFAULT_MAX_FRAME_GAP_SEC = DEFAULT_BRIDGE_STALE_SEC
 DEFAULT_V4L2_READ_TIMEOUT_SEC = 1.5
 DEFAULT_V4L2_RETRY_COOLDOWN_SEC = 60.0
@@ -370,12 +372,16 @@ class Camera2BridgeBackend(BaseOpticalBackend):
         *,
         filename: str = DEFAULT_BRIDGE_FILENAME,
         stale_sec: float = DEFAULT_BRIDGE_STALE_SEC,
+        max_future_skew_sec: float = DEFAULT_BRIDGE_MAX_FUTURE_SKEW_SEC,
         max_file_bytes: int = MAX_BRIDGE_FILE_BYTES,
         max_frame_gap_s: Optional[float] = None,
     ) -> None:
         self.bridge_dir = bridge_dir
         self.filename = filename
         self.stale_sec = max(1.0, float(stale_sec))
+        self.max_future_skew_sec = require_bounded_float(
+            max_future_skew_sec, "max_future_skew_sec", min_value=0.0, clamp=True
+        )
         self.max_file_bytes = max(1024, int(max_file_bytes))
         self.max_frame_gap_s = (
             self.stale_sec
@@ -488,7 +494,7 @@ class Camera2BridgeBackend(BaseOpticalBackend):
 
         try:
             doc = json.loads(raw_bytes.decode("utf-8"))
-        except (json.JSONDecodeError, UnicodeDecodeError):
+        except (json.JSONDecodeError, UnicodeDecodeError, ValueError):
             self._reset_motion_history()
             return OpticalSample(
                 ts=ts_now,
@@ -519,7 +525,17 @@ class Camera2BridgeBackend(BaseOpticalBackend):
                 backend=self.name,
                 source=chosen,
             )
-        frame_ts = float(raw_ts)
+        try:
+            frame_ts = float(raw_ts)
+        except (OverflowError, ValueError, TypeError):
+            self._reset_motion_history()
+            return OpticalSample(
+                ts=ts_now,
+                status=STATUS_STANDBY,
+                reason=f"{REASON_BRIDGE_INVALID}:invalid_ts",
+                backend=self.name,
+                source=chosen,
+            )
         if not math.isfinite(frame_ts) or frame_ts < 0.0:
             self._reset_motion_history()
             return OpticalSample(
@@ -535,6 +551,15 @@ class Camera2BridgeBackend(BaseOpticalBackend):
                 ts=ts_now,
                 status=STATUS_STANDBY,
                 reason=REASON_BRIDGE_STALE,
+                backend=self.name,
+                source=chosen,
+            )
+        if frame_ts - ts_now > self.max_future_skew_sec:
+            self._reset_motion_history()
+            return OpticalSample(
+                ts=ts_now,
+                status=STATUS_STANDBY,
+                reason=f"{REASON_BRIDGE_INVALID}:future_ts",
                 backend=self.name,
                 source=chosen,
             )
@@ -660,7 +685,17 @@ class Camera2BridgeBackend(BaseOpticalBackend):
                 backend=self.name,
                 source=chosen,
             )
-        mean_luma_f = float(mean_luma)
+        try:
+            mean_luma_f = float(mean_luma)
+        except (OverflowError, ValueError, TypeError):
+            self._reset_motion_history()
+            return OpticalSample(
+                ts=ts_now,
+                status=STATUS_STANDBY,
+                reason=f"{REASON_BRIDGE_INVALID}:luma_out_of_range",
+                backend=self.name,
+                source=chosen,
+            )
         if not math.isfinite(mean_luma_f) or not (0.0 <= mean_luma_f <= 255.0):
             self._reset_motion_history()
             return OpticalSample(
@@ -671,16 +706,25 @@ class Camera2BridgeBackend(BaseOpticalBackend):
                 source=chosen,
             )
 
+        scalar_overflow = False
+
         def _opt_float(
             key: str,
             *,
             min_val: Optional[float] = None,
             max_val: Optional[float] = None,
         ) -> Optional[float]:
+            nonlocal scalar_overflow
             v = doc.get(key)
             if isinstance(v, bool) or not isinstance(v, (int, float)):
                 return None
-            fv = float(v)
+            try:
+                fv = float(v)
+            except OverflowError:
+                scalar_overflow = True
+                return None
+            except (ValueError, TypeError):
+                return None
             if not math.isfinite(fv):
                 return None
             if min_val is not None and fv < min_val:
@@ -688,6 +732,22 @@ class Camera2BridgeBackend(BaseOpticalBackend):
             if max_val is not None and fv > max_val:
                 return None
             return round(fv, 4)
+
+        min_luma = _opt_float("min_luma", min_val=0.0, max_val=255.0)
+        max_luma = _opt_float("max_luma", min_val=0.0, max_val=255.0)
+        luma_std = _opt_float("luma_std", min_val=0.0)
+        motion_energy = _opt_float("motion_energy", min_val=0.0)
+        max_pixel_delta = _opt_float("max_pixel_delta", min_val=0.0, max_val=255.0)
+        changed_fraction = _opt_float("changed_fraction", min_val=0.0, max_val=1.0)
+        if scalar_overflow:
+            self._reset_motion_history()
+            return OpticalSample(
+                ts=ts_now,
+                status=STATUS_STANDBY,
+                reason=f"{REASON_BRIDGE_INVALID}:scalar_overflow",
+                backend=self.name,
+                source=chosen,
+            )
 
         is_duplicate = (
             self._last_frame_ts is not None
@@ -704,12 +764,12 @@ class Camera2BridgeBackend(BaseOpticalBackend):
             backend=self.name,
             source=chosen,
             mean_luma=round(mean_luma_f, 4),
-            min_luma=_opt_float("min_luma", min_val=0.0, max_val=255.0),
-            max_luma=_opt_float("max_luma", min_val=0.0, max_val=255.0),
-            luma_std=_opt_float("luma_std", min_val=0.0),
-            motion_energy=_opt_float("motion_energy", min_val=0.0),
-            max_pixel_delta=_opt_float("max_pixel_delta", min_val=0.0, max_val=255.0),
-            changed_fraction=_opt_float("changed_fraction", min_val=0.0, max_val=1.0),
+            min_luma=min_luma,
+            max_luma=max_luma,
+            luma_std=luma_std,
+            motion_energy=motion_energy,
+            max_pixel_delta=max_pixel_delta,
+            changed_fraction=changed_fraction,
             frame_width=width,
             frame_height=height,
             pixel_format=pixfmt,
@@ -730,10 +790,15 @@ class AutoOpticalBackend(BaseOpticalBackend):
         dev_root: str = "/dev",
         bridge_dir: str = DEFAULT_BRIDGE_DIR,
         stale_sec: float = DEFAULT_BRIDGE_STALE_SEC,
+        max_future_skew_sec: float = DEFAULT_BRIDGE_MAX_FUTURE_SKEW_SEC,
         v4l2_retry_cooldown_s: float = DEFAULT_V4L2_RETRY_COOLDOWN_SEC,
     ) -> None:
         self.v4l2 = V4L2Backend(device_path=device_path, dev_root=dev_root)
-        self.bridge = Camera2BridgeBackend(bridge_dir=bridge_dir, stale_sec=stale_sec)
+        self.bridge = Camera2BridgeBackend(
+            bridge_dir=bridge_dir,
+            stale_sec=stale_sec,
+            max_future_skew_sec=max_future_skew_sec,
+        )
         self.v4l2_retry_cooldown_s = max(0.0, float(v4l2_retry_cooldown_s))
         self._latched_to_bridge: bool = False
         self._v4l2_failed_at: Optional[float] = None
@@ -813,17 +878,23 @@ def create_backend(
     dev_root: str = "/dev",
     bridge_dir: str = DEFAULT_BRIDGE_DIR,
     stale_sec: float = DEFAULT_BRIDGE_STALE_SEC,
+    max_future_skew_sec: float = DEFAULT_BRIDGE_MAX_FUTURE_SKEW_SEC,
 ) -> BaseOpticalBackend:
     mode = (backend_mode or "auto").strip().lower()
     if mode == "v4l2":
         return V4L2Backend(device_path=device_path, dev_root=dev_root)
     if mode == "camera2_bridge":
-        return Camera2BridgeBackend(bridge_dir=bridge_dir, stale_sec=stale_sec)
+        return Camera2BridgeBackend(
+            bridge_dir=bridge_dir,
+            stale_sec=stale_sec,
+            max_future_skew_sec=max_future_skew_sec,
+        )
     if mode == "auto":
         return AutoOpticalBackend(
             device_path=device_path,
             dev_root=dev_root,
             bridge_dir=bridge_dir,
             stale_sec=stale_sec,
+            max_future_skew_sec=max_future_skew_sec,
         )
     raise ValueError(f"Unsupported backend mode: {backend_mode!r}")

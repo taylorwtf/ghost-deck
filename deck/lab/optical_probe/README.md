@@ -61,7 +61,7 @@ Mirrors the `com.local.wifiscan` bind-mount pattern in `boot/99-deck.sh:L627-L63
 }
 ```
 
-Alternatively, the helper may provide pre-computed scalar `mean_luma` (and optional `motion_energy`). Stale (`> 30s` by default), missing, or malformed files transition Stage B cleanly to `STANDBY_BRIDGE_STALE`, `STANDBY_BRIDGE_MISSING`, or `STANDBY_BRIDGE_INVALID`.
+Alternatively, the helper may provide pre-computed scalar `mean_luma` (and optional `motion_energy`). Stale (`> 30s` behind wall clock by default), future-skewed (`> 5s` ahead of wall clock by default, configurable via `--max-future-skew-sec` / `max_future_skew_sec`, including millisecond-epoch timestamps), missing, or malformed files (including oversized numeric fields) transition Stage B cleanly to `STANDBY_BRIDGE_STALE`, `STANDBY_BRIDGE_MISSING`, or `STANDBY_BRIDGE_INVALID` (`STANDBY_BRIDGE_INVALID:future_ts` for forward skew).
 
 ### Android Camera2 Bridge Helper (`android_helper/`)
 

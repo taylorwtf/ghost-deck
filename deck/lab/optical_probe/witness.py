@@ -50,6 +50,7 @@ from deck.lab.optical_probe import (
     is_opt_in_enabled,
 )
 from deck.lab.optical_probe.backends import (
+    DEFAULT_BRIDGE_MAX_FUTURE_SKEW_SEC,
     DEFAULT_BRIDGE_STALE_SEC,
     BaseOpticalBackend,
     create_backend,
@@ -73,6 +74,7 @@ from deck.lab.runtime import (
 )
 from deck.lab.validation import (
     argparse_int,
+    argparse_non_negative_float,
     argparse_positive_float,
     require_bounded_float,
 )
@@ -99,6 +101,7 @@ class OpticalWitnessWorker:
         dev_root: str = "/dev",
         bridge_dir: Optional[str] = None,
         stale_sec: float = DEFAULT_BRIDGE_STALE_SEC,
+        max_future_skew_sec: float = DEFAULT_BRIDGE_MAX_FUTURE_SKEW_SEC,
         window_sec: float = DEFAULT_CORRELATION_WINDOW_SEC,
         interval_sec: float = 1.0,
         max_total_bytes: int = DEFAULT_MAX_JSONL_BYTES,
@@ -140,6 +143,9 @@ class OpticalWitnessWorker:
         )
         self.stale_sec = require_bounded_float(
             stale_sec, "stale_sec", min_value=1.0, clamp=True
+        )
+        self.max_future_skew_sec = require_bounded_float(
+            max_future_skew_sec, "max_future_skew_sec", min_value=0.0, clamp=True
         )
         self.window_sec = require_bounded_float(
             window_sec, "window_sec", min_value=1.0, clamp=True
@@ -321,6 +327,7 @@ class OpticalWitnessWorker:
                     dev_root=self.dev_root,
                     bridge_dir=self.bridge_dir,
                     stale_sec=self.stale_sec,
+                    max_future_skew_sec=self.max_future_skew_sec,
                 )
             )
             tailer = WatchdogAlertTailer(self.watchdog_state_path)
@@ -488,6 +495,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Maximum age in seconds for Camera2 bridge JSON (default: 30).",
     )
     parser.add_argument(
+        "--max-future-skew-sec",
+        type=argparse_non_negative_float,
+        default=DEFAULT_BRIDGE_MAX_FUTURE_SKEW_SEC,
+        help=(
+            "Maximum allowed forward clock skew in seconds for Camera2 bridge JSON "
+            f"(default: {DEFAULT_BRIDGE_MAX_FUTURE_SKEW_SEC:g})."
+        ),
+    )
+    parser.add_argument(
         "--watchdog-state",
         default=DEFAULT_WATCHDOG_STATE,
         help=f"Read-only path to watchdog_state.json (default: {DEFAULT_WATCHDOG_STATE}).",
@@ -553,6 +569,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         dev_root=args.dev_root,
         bridge_dir=args.bridge_dir,
         stale_sec=args.stale_sec,
+        max_future_skew_sec=args.max_future_skew_sec,
         window_sec=args.window_sec,
         interval_sec=args.interval,
         max_total_bytes=args.max_bytes,
