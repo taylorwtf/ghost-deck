@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import io
 import json
@@ -244,6 +245,145 @@ class TestMainlineProbeOptInAndRuntime(unittest.TestCase):
         data = json.loads(proc.stdout)
         self.assertEqual(data["status"], pkg.STATUS_STANDBY)
         self.assertEqual(data["reason"], pkg.STANDBY_OPT_IN_REQUIRED)
+
+    def test_event_log_exports_and_healthy_health_payload(self) -> None:
+        for symbol in ("EVENT_LOG_OK", "EVENT_LOG_DEGRADED", "JsonlAppendResult"):
+            self.assertIn(symbol, pkg.__all__)
+            self.assertIs(getattr(pkg, symbol), getattr(lab_runtime, symbol))
+
+        # Standby and lock-contention early returns must not attach event_log
+        standby_res = probe.execute_probe("status", env={ENV_RUNTIME_ROOT: self.runtime_root})
+        self.assertNotIn("event_log", standby_res)
+
+        env = {pkg.ENV_OPT_IN: "1", ENV_RUNTIME_ROOT: self.runtime_root}
+        res = probe.execute_probe("validate", env=env)
+        log_file = Path(self.runtime_root) / pkg.MODULE_NAME / "mainline_probe.jsonl"
+        self.assertEqual(res["status"], pkg.STATUS_OK)
+        self.assertEqual(
+            res["event_log"],
+            {
+                "status": pkg.EVENT_LOG_OK,
+                "reason": pkg.EVENT_LOG_OK,
+                "errno": None,
+                "dropped_count": 0,
+                "path": str(log_file),
+            },
+        )
+
+    def test_event_log_degrades_cleanly_on_symlink_directory_and_readonly(self) -> None:
+        # 1. Symlinked mainline_probe.jsonl -> EVENT_LOG_UNSAFE_SYMLINK (ELOOP)
+        sym_rt = Path(self.tmpdir) / "rt_symlink"
+        sym_dir = sym_rt / pkg.MODULE_NAME
+        sym_dir.mkdir(parents=True)
+        target_file = Path(self.tmpdir) / "symlink_target.jsonl"
+        target_file.write_text("", encoding="utf-8")
+        sym_log = sym_dir / "mainline_probe.jsonl"
+        os.symlink(target_file, sym_log)
+        sym_env = {pkg.ENV_OPT_IN: "1", ENV_RUNTIME_ROOT: str(sym_rt)}
+
+        res_sym = probe.execute_probe("validate", env=sym_env)
+        self.assertEqual(res_sym["status"], pkg.STATUS_OK)
+        self.assertEqual(res_sym["reason"], "OK")
+        self.assertEqual(
+            res_sym["event_log"],
+            {
+                "status": pkg.EVENT_LOG_DEGRADED,
+                "reason": lab_runtime.EVENT_LOG_UNSAFE_SYMLINK,
+                "errno": errno.ELOOP,
+                "dropped_count": 1,
+                "path": str(sym_log),
+            },
+        )
+
+        # CLI main preserves exit code 0 on OK and exit code 1 on FAIL even when log degrades
+        buf_sym = io.StringIO()
+        with redirect_stdout(buf_sym):
+            rc_sym = probe.main(["validate"], env=sym_env)
+        self.assertEqual(rc_sym, 0)
+        cli_sym = json.loads(buf_sym.getvalue())
+        self.assertEqual(cli_sym["status"], pkg.STATUS_OK)
+        self.assertEqual(cli_sym["event_log"]["status"], pkg.EVENT_LOG_DEGRADED)
+        self.assertEqual(cli_sym["event_log"]["reason"], lab_runtime.EVENT_LOG_UNSAFE_SYMLINK)
+
+        missing_qmi = str(Path(self.tmpdir) / "missing_qmi.json")
+        buf_fail = io.StringIO()
+        with redirect_stdout(buf_fail):
+            rc_fail = probe.main(["parity", "--qmi-observation", missing_qmi], env=sym_env)
+        self.assertEqual(rc_fail, 1)
+        cli_fail = json.loads(buf_fail.getvalue())
+        self.assertEqual(cli_fail["status"], pkg.STATUS_FAIL)
+        self.assertEqual(cli_fail["reason"], pkg.FAIL_QMI_OBSERVATION_INVALID)
+        self.assertEqual(cli_fail["event_log"]["status"], pkg.EVENT_LOG_DEGRADED)
+        self.assertEqual(cli_fail["event_log"]["reason"], lab_runtime.EVENT_LOG_UNSAFE_SYMLINK)
+
+        # 2. Directory at mainline_probe.jsonl -> EVENT_LOG_NON_REGULAR (EINVAL)
+        dir_rt = Path(self.tmpdir) / "rt_dir"
+        dir_log = dir_rt / pkg.MODULE_NAME / "mainline_probe.jsonl"
+        dir_log.mkdir(parents=True)
+        dir_env = {pkg.ENV_OPT_IN: "1", ENV_RUNTIME_ROOT: str(dir_rt)}
+
+        buf_dir = io.StringIO()
+        with redirect_stdout(buf_dir):
+            rc_dir = probe.main(["matrix"], env=dir_env)
+        self.assertEqual(rc_dir, 0)
+        cli_dir = json.loads(buf_dir.getvalue())
+        self.assertEqual(cli_dir["status"], pkg.STATUS_OK)
+        self.assertEqual(cli_dir["reason"], "OK")
+        self.assertEqual(
+            cli_dir["event_log"],
+            {
+                "status": pkg.EVENT_LOG_DEGRADED,
+                "reason": lab_runtime.EVENT_LOG_NON_REGULAR,
+                "errno": errno.EINVAL,
+                "dropped_count": 1,
+                "path": str(dir_log),
+            },
+        )
+
+        # 3. Read-only / unwritable mainline_probe.jsonl -> EVENT_LOG_IO_ERROR:<errno>
+        ro_rt = Path(self.tmpdir) / "rt_readonly"
+        ro_dir = ro_rt / pkg.MODULE_NAME
+        ro_dir.mkdir(parents=True)
+        ro_log = ro_dir / "mainline_probe.jsonl"
+        ro_log.write_text("", encoding="utf-8")
+        ro_env = {pkg.ENV_OPT_IN: "1", ENV_RUNTIME_ROOT: str(ro_rt)}
+
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            real_open = os.open
+
+            def _deny_ro_log(p, *args, **kwargs):
+                if os.fspath(p) == str(ro_log):
+                    raise OSError(errno.EROFS, "Read-only file system", p)
+                return real_open(p, *args, **kwargs)
+
+            with mock.patch.object(lab_runtime.os, "open", side_effect=_deny_ro_log):
+                buf_ro = io.StringIO()
+                with redirect_stdout(buf_ro):
+                    rc_ro = probe.main(["validate"], env=ro_env)
+        else:
+            os.chmod(ro_log, 0o444)
+            try:
+                buf_ro = io.StringIO()
+                with redirect_stdout(buf_ro):
+                    rc_ro = probe.main(["validate"], env=ro_env)
+            finally:
+                os.chmod(ro_log, 0o644)
+
+        self.assertEqual(rc_ro, 0)
+        cli_ro = json.loads(buf_ro.getvalue())
+        self.assertEqual(cli_ro["status"], pkg.STATUS_OK)
+        self.assertEqual(cli_ro["event_log"]["status"], pkg.EVENT_LOG_DEGRADED)
+        self.assertTrue(
+            cli_ro["event_log"]["reason"].startswith(lab_runtime.EVENT_LOG_IO_ERROR_PREFIX),
+            msg=f"Expected EVENT_LOG_IO_ERROR prefix, got {cli_ro['event_log']!r}",
+        )
+        self.assertEqual(cli_ro["event_log"]["dropped_count"], 1)
+        self.assertEqual(cli_ro["event_log"]["path"], str(ro_log))
+
+        # Verify lock was released after degraded run so a subsequent call succeeds
+        res_after = probe.execute_probe("validate", env=ro_env)
+        self.assertEqual(res_after["status"], pkg.STATUS_OK)
+        self.assertEqual(res_after["event_log"]["status"], pkg.EVENT_LOG_OK)
 
 
 class TestOfflineDtsAndManifestValidation(unittest.TestCase):

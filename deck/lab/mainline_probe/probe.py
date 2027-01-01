@@ -27,8 +27,11 @@ if __package__ in (None, ""):  # pragma: no cover - direct script execution
         DEFAULT_LOG_BACKUPS,
         DEFAULT_LOG_MAX_BYTES,
         ENV_OPT_IN,
+        EVENT_LOG_DEGRADED,
+        EVENT_LOG_OK,
         FAIL_ARTIFACT_VALIDATION,
         FAIL_QMI_OBSERVATION_INVALID,
+        JsonlAppendResult,
         LabInstanceLock,
         MODULE_NAME,
         RotatingJsonlWriter,
@@ -51,8 +54,11 @@ else:
         DEFAULT_LOG_BACKUPS,
         DEFAULT_LOG_MAX_BYTES,
         ENV_OPT_IN,
+        EVENT_LOG_DEGRADED,
+        EVENT_LOG_OK,
         FAIL_ARTIFACT_VALIDATION,
         FAIL_QMI_OBSERVATION_INVALID,
+        JsonlAppendResult,
         LabInstanceLock,
         MODULE_NAME,
         RotatingJsonlWriter,
@@ -90,6 +96,24 @@ def _standby_opt_in_payload(action: str) -> Dict[str, Any]:
             f"Opt-in required: set {ENV_OPT_IN}=1 to run mainline_probe "
             "(exiting cleanly with zero side effects)."
         ),
+    }
+
+
+def _event_log_health_from_result(append_res: JsonlAppendResult) -> Dict[str, Any]:
+    if append_res.ok:
+        return {
+            "status": EVENT_LOG_OK,
+            "reason": EVENT_LOG_OK,
+            "errno": None,
+            "dropped_count": 0,
+            "path": append_res.path,
+        }
+    return {
+        "status": EVENT_LOG_DEGRADED,
+        "reason": append_res.reason,
+        "errno": append_res.errno,
+        "dropped_count": 1,
+        "path": append_res.path,
     }
 
 
@@ -321,7 +345,7 @@ def execute_probe(
                     },
                 }
 
-        writer.append(
+        append_res = writer.try_append(
             {
                 "timestamp": payload["timestamp"],
                 "action": payload["action"],
@@ -329,6 +353,7 @@ def execute_probe(
                 "reason": payload["reason"],
             }
         )
+        payload["event_log"] = _event_log_health_from_result(append_res)
         return payload
     finally:
         lock.release()
