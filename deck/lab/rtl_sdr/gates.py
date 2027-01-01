@@ -37,7 +37,11 @@ from deck.lab.rtl_sdr import (
     DEFAULT_OUT_DIR,
     RSS_BUDGET_MB,
 )
-from deck.lab.runtime import load_json_opt as _load_json_opt
+from deck.lab.runtime import (
+    JSON_LOAD_MISSING,
+    JSON_LOAD_OK,
+    load_json_with_status,
+)
 
 
 MIN_PROBE_DURATION_SEC = 60.0
@@ -148,14 +152,22 @@ def _as_non_negative_int(value: Any) -> Optional[int]:
 def evaluate_gate_1(out_dir: Path) -> Dict[str, Any]:
     """Gate 1: rtl_test sustains >= 60s with acceptable sample loss & zero brownouts."""
     probe_path = out_dir / "latest_probe.json"
-    probe = _load_json_opt(probe_path)
-    if not probe:
+    load_res = load_json_with_status(probe_path)
+    if load_res.status == JSON_LOAD_MISSING:
         return {
             "gate": 1,
             "name": "rtl_test_60s_stability",
             "status": "PENDING",
             "reason": f"no probe report found at {probe_path}",
         }
+    if load_res.status != JSON_LOAD_OK or load_res.data is None:
+        return {
+            "gate": 1,
+            "name": "rtl_test_60s_stability",
+            "status": "FAIL",
+            "reason": load_res.reason or f"invalid probe report at {probe_path}",
+        }
+    probe = load_res.data
 
     overall_status = probe.get("overall_status")
     raw_checks = probe.get("checks")
@@ -411,7 +423,7 @@ def evaluate_gate_3(out_dir: Path) -> Dict[str, Any]:
         soak_filename="latest_soak.json",
         min_duration_sec=MIN_SOAK_DURATION_SEC,
         rss_budget_mb=RSS_BUDGET_MB,
-        use_nominal_duration=True,
+        use_nominal_duration=False,
         max_production_restarts=0,
     )
 

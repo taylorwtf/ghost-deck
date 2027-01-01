@@ -190,7 +190,7 @@ def evaluate_soak_gate(
     soak_filename: str = "latest_soak.json",
     min_duration_sec: float = DEFAULT_MIN_SOAK_DURATION_SEC,
     rss_budget_mb: float = DEFAULT_RSS_BUDGET_MB,
-    use_nominal_duration: bool = True,
+    use_nominal_duration: bool = False,
     max_cpu_pct: Optional[float] = None,
     require_zero_tracepoints: bool = False,
     require_positive_rss: bool = False,
