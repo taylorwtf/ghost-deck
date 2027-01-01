@@ -39,6 +39,7 @@ from deck.lab.optical_probe.metrics import (
     compute_motion_energy,
     decode_luma_grid_payload,
     extract_luma_grid_from_buffer,
+    is_supported_pixel_format,
 )
 from deck.lab.optical_probe.probe import VIDIOC_QUERYCAP, _parse_v4l2_capability
 
@@ -210,6 +211,13 @@ class V4L2Backend(BaseOpticalBackend):
             if width <= 0 or height <= 0:
                 os.close(fd)
                 return None, None, f"{REASON_V4L2_UNAVAILABLE}:invalid_dimensions"
+            if not is_supported_pixel_format(fourcc):
+                os.close(fd)
+                return (
+                    None,
+                    None,
+                    f"{REASON_V4L2_UNAVAILABLE}:unsupported_pixel_format:{fourcc}",
+                )
             strided_size = bytesperline * height if bytesperline > 0 else 0
             read_size = min(
                 MAX_V4L2_FRAME_BYTES,
@@ -263,7 +271,7 @@ class V4L2Backend(BaseOpticalBackend):
         try:
             ready, _, _ = select.select([self._fd], [], [], self.read_timeout_s)
             if not ready:
-                self._reset_motion_history()
+                self.close()
                 return OpticalSample(
                     ts=ts,
                     status=STATUS_STANDBY,
@@ -295,7 +303,7 @@ class V4L2Backend(BaseOpticalBackend):
             raw, width, height, fourcc, bytesperline=bytesperline
         )
         if extracted is None:
-            self._reset_motion_history()
+            self.close()
             return OpticalSample(
                 ts=ts,
                 status=STATUS_STANDBY,
@@ -760,6 +768,7 @@ class AutoOpticalBackend(BaseOpticalBackend):
                 if v_sample.status == STATUS_LIVE:
                     self._v4l2_failed_at = None
                     return v_sample
+                self.v4l2.close()
                 self._v4l2_failed_at = ts_now
                 self._last_v4l2_reason = v_sample.reason
                 self._last_v4l2_source = v_sample.source
@@ -783,6 +792,7 @@ class AutoOpticalBackend(BaseOpticalBackend):
             if v_sample.status == STATUS_LIVE:
                 self._v4l2_failed_at = None
                 return v_sample
+            self.v4l2.close()
             self._v4l2_failed_at = ts_now
             self._last_v4l2_reason = v_sample.reason
             self._last_v4l2_source = v_sample.source
