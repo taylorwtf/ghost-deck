@@ -9,6 +9,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -169,7 +170,7 @@ def _build_synthetic_sysfs(
 
     tz4 = root / "class" / "thermal" / "thermal_zone4"
     _write_node(tz4 / "type", "pm8953_tz\n", 0o444)
-    _write_node(tz4 / "temp", "95000\n", 0o444)  # >= 90 -> must be filtered out
+    _write_node(tz4 / "temp", "95000\n", 0o444)  # 95.0 C -> preserved with critical=True
 
     # zram0/mm_stat
     zram = root / "block" / "zram0"
@@ -317,18 +318,29 @@ class TestStage1ProbeAndSysfsDetection(unittest.TestCase):
                 VERIFY_MISSING,
             )
 
-            # Thermal zone scaling parity with deck/deck_server.py:L309-L327
-            zones = {z["zone"]: z["c"] for z in read_thermal_zones(str(sys_root))}
+            # Thermal zone scaling parity with deck/deck_server.py
+            raw_zones = read_thermal_zones(str(sys_root))
+            zones = {z["zone"]: z["c"] for z in raw_zones}
+            critical_flags = {z["zone"]: z["critical"] for z in raw_zones}
             self.assertEqual(
                 zones,
                 {
                     "tsens_tz_sensor0": 41.5,
                     "xo_therm": 34.0,
                     "bms": 32.5,
+                    "pm8953_tz": 95.0,
+                },
+            )
+            self.assertEqual(
+                critical_flags,
+                {
+                    "tsens_tz_sensor0": False,
+                    "xo_therm": False,
+                    "bms": False,
+                    "pm8953_tz": True,
                 },
             )
             self.assertNotIn("pa_therm0", zones)
-            self.assertNotIn("pm8953_tz", zones)
 
             # zram0/mm_stat parity with deck/deck_server.py:L329-L334
             zram = read_zram_stats(str(sys_root))
@@ -400,6 +412,59 @@ class TestStage1ProbeAndSysfsDetection(unittest.TestCase):
             )
             self.assertEqual(bench2["valid_mw_samples"], 0)
             self.assertIsNone(bench2["mw_stats"]["mean"])
+
+    def test_thermal_zones_90c_to_125c_critical_flag_parity(self) -> None:
+        deck_dir = str(REPO_ROOT / "deck")
+        if deck_dir not in sys.path:
+            sys.path.insert(0, deck_dir)
+        import deck_server
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sys_root = Path(tmp) / "sys"
+            tz_root = sys_root / "class" / "thermal"
+            cases = [
+                ("thermal_zone0", "tsens_tz_sensor0", "450"),      # 45.0 C -> critical=False
+                ("thermal_zone1", "tsens_tz_sensor1", "950"),      # 95.0 C -> critical=True
+                ("thermal_zone2", "pm8953_tz", "105000"),          # 105.0 C -> critical=True
+                ("thermal_zone3", "xo_therm", "0"),                # 0.0 C -> filtered out
+                ("thermal_zone4", "case_therm", "-10"),            # -10.0 C -> filtered out
+                ("thermal_zone5", "bms", "125000"),                # 125.0 C -> filtered out
+                ("thermal_zone6", "tsens_tz_sensor2", "900"),      # 90.0 C -> critical=True
+                ("thermal_zone7", "tsens_tz_sensor3", "1249"),     # 124.9 C -> critical=True
+            ]
+            for name, typ, raw_temp in cases:
+                _write_node(tz_root / name / "type", f"{typ}\n", 0o444)
+                _write_node(tz_root / name / "temp", f"{raw_temp}\n", 0o444)
+
+            expected = {
+                "tsens_tz_sensor0": (45.0, False),
+                "tsens_tz_sensor1": (95.0, True),
+                "pm8953_tz": (105.0, True),
+                "tsens_tz_sensor2": (90.0, True),
+                "tsens_tz_sensor3": (124.9, True),
+            }
+
+            probe_zones = read_thermal_zones(str(sys_root))
+            self.assertEqual(
+                {z["zone"]: (z["c"], z["critical"]) for z in probe_zones},
+                expected,
+            )
+
+            real_glob = deck_server.glob.glob
+            synthetic_pattern = str(tz_root / "thermal_zone*")
+            with mock.patch.object(
+                deck_server.glob,
+                "glob",
+                side_effect=lambda _pat: real_glob(synthetic_pattern),
+            ):
+                server_zones = deck_server.thermal_zones()
+
+            self.assertEqual(
+                {z["zone"]: (z["c"], z["critical"]) for z in server_zones},
+                expected,
+            )
+            for z in server_zones:
+                self.assertEqual(set(z.keys()), {"zone", "c", "critical"})
 
 
 class TestStage2PowerProfiles(unittest.TestCase):
@@ -1913,6 +1978,227 @@ class TestStage2PowerProfiles(unittest.TestCase):
             self.assertEqual(
                 gpu_gov.read_text(encoding="utf-8").strip(), "msm-adreno-tz"
             )
+
+    def test_plan_profile_writes_lowers_min_before_max_on_boosted_kernel(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sys_root = _build_synthetic_sysfs(Path(tmp) / "sys")
+            for cpu in ("cpu0", "cpu4"):
+                _write_node(
+                    sys_root / "devices/system/cpu" / cpu / "cpufreq/scaling_min_freq",
+                    "1689600\n",
+                    0o644,
+                )
+            _write_node(
+                sys_root / "class/devfreq/1c00000.qcom,kgsl-3d0/min_freq",
+                "510000000\n",
+                0o644,
+            )
+
+            manifest = run_capability_probe(
+                sys_root=str(sys_root), env={ENV_OPT_IN: "1"}
+            )
+            planned = plan_profile_writes("recon_low_heat", manifest)
+
+            def _index_of(device: str, attr: str) -> int:
+                for idx, item in enumerate(planned):
+                    if item["device"] == device and item["attribute"] == attr:
+                        return idx
+                self.fail(f"Missing planned write for {device}/{attr}: {planned}")
+
+            for cpu in ("cpu0", "cpu4"):
+                min_idx = _index_of(cpu, "scaling_min_freq")
+                max_idx = _index_of(cpu, "scaling_max_freq")
+                self.assertLess(min_idx, max_idx)
+                self.assertEqual(planned[min_idx]["value"], "1401600")
+                self.assertEqual(planned[max_idx]["value"], "1401600")
+
+            gpu_dev = "1c00000.qcom,kgsl-3d0"
+            gpu_min_idx = _index_of(gpu_dev, "min_freq")
+            gpu_max_idx = _index_of(gpu_dev, "max_freq")
+            self.assertLess(gpu_min_idx, gpu_max_idx)
+            self.assertEqual(planned[gpu_min_idx]["value"], "320000000")
+            self.assertEqual(planned[gpu_max_idx]["value"], "320000000")
+
+            # Enforce kernel max >= min invariant end-to-end across apply and restore
+            def strict_kernel_write(path: str, value: str):
+                p = Path(path)
+                name = p.name
+                if name in ("scaling_max_freq", "max_freq"):
+                    sibling = "scaling_min_freq" if name == "scaling_max_freq" else "min_freq"
+                    cur_min = int((p.parent / sibling).read_text(encoding="utf-8").strip())
+                    if int(value) < cur_min:
+                        return False, "OSError: [Errno 22] Invalid argument"
+                elif name in ("scaling_min_freq", "min_freq"):
+                    sibling = "scaling_max_freq" if name == "scaling_min_freq" else "max_freq"
+                    cur_max = int((p.parent / sibling).read_text(encoding="utf-8").strip())
+                    if int(value) > cur_max:
+                        return False, "OSError: [Errno 22] Invalid argument"
+                p.write_text(f"{value}\n", encoding="utf-8")
+                return True, None
+
+            session = PowerProfileSession(
+                profile="recon_low_heat",
+                deadman_seconds=5.0,
+                interval_seconds=0.05,
+                sys_root=str(sys_root),
+                lock_path=os.path.join(tmp, "lock"),
+                snapshot_path=os.path.join(tmp, "snap.json"),
+                log_path=os.path.join(tmp, "log.jsonl"),
+                env={ENV_OPT_IN: "1"},
+                write_fn=strict_kernel_write,
+                install_signals=False,
+            )
+            res = session.run(duration_seconds=0.05)
+            self.assertEqual(res["status"], STATUS_OK)
+            self.assertEqual(res["restore"]["error_count"], 0)
+            self.assertEqual(
+                (sys_root / "devices/system/cpu/cpu0/cpufreq/scaling_min_freq")
+                .read_text(encoding="utf-8")
+                .strip(),
+                "1689600",
+            )
+            self.assertEqual(
+                (sys_root / "devices/system/cpu/cpu0/cpufreq/scaling_max_freq")
+                .read_text(encoding="utf-8")
+                .strip(),
+                "2016000",
+            )
+            self.assertEqual(
+                (sys_root / "class/devfreq/1c00000.qcom,kgsl-3d0/min_freq")
+                .read_text(encoding="utf-8")
+                .strip(),
+                "510000000",
+            )
+            self.assertEqual(
+                (sys_root / "class/devfreq/1c00000.qcom,kgsl-3d0/max_freq")
+                .read_text(encoding="utf-8")
+                .strip(),
+                "650000000",
+            )
+
+    def test_plan_profile_writes_clamps_max_to_readonly_min(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sys_root = _build_synthetic_sysfs(Path(tmp) / "sys")
+            _write_node(
+                sys_root / "devices/system/cpu/cpu0/cpufreq/scaling_min_freq",
+                "1689600\n",
+                0o444,
+            )
+            _write_node(
+                sys_root / "class/devfreq/1c00000.qcom,kgsl-3d0/min_freq",
+                "510000000\n",
+                0o444,
+            )
+
+            manifest = run_capability_probe(
+                sys_root=str(sys_root), env={ENV_OPT_IN: "1"}
+            )
+            planned = plan_profile_writes("recon_low_heat", manifest)
+            planned_map = {
+                (item["device"], item["attribute"]): item["value"] for item in planned
+            }
+
+            self.assertNotIn(("cpu0", "scaling_min_freq"), planned_map)
+            self.assertEqual(planned_map[("cpu0", "scaling_max_freq")], "1689600")
+            self.assertNotIn(("1c00000.qcom,kgsl-3d0", "min_freq"), planned_map)
+            self.assertEqual(
+                planned_map[("1c00000.qcom,kgsl-3d0", "max_freq")], "510000000"
+            )
+
+    def test_deadman_during_apply_loop_serializes_and_aborts_remaining_writes(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sys_root = _build_synthetic_sysfs(Path(tmp) / "sys")
+            log_path = os.path.join(tmp, "log.jsonl")
+            apply_writes: list[tuple[str, str]] = []
+            deadman_thread: list[threading.Thread] = []
+            session_holder: list[PowerProfileSession] = []
+
+            def racing_write(path: str, value: str):
+                # Record writes that occur before restoration finishes
+                if not session_holder[0]._restored:
+                    apply_writes.append((path, value))
+                Path(path).write_text(f"{value}\n", encoding="utf-8")
+                if len(apply_writes) == 1 and not deadman_thread:
+                    t = threading.Thread(
+                        target=session_holder[0]._on_deadman, daemon=True
+                    )
+                    deadman_thread.append(t)
+                    t.start()
+                    # Wait until _on_deadman sets _stop_event and contends on _restore_lock
+                    session_holder[0]._stop_event.wait(timeout=2.0)
+                return True, None
+
+            session = PowerProfileSession(
+                profile="recon_low_heat",
+                deadman_seconds=30.0,
+                interval_seconds=0.05,
+                sys_root=str(sys_root),
+                lock_path=os.path.join(tmp, "lock"),
+                snapshot_path=os.path.join(tmp, "snap.json"),
+                log_path=log_path,
+                env={ENV_OPT_IN: "1"},
+                write_fn=racing_write,
+                install_signals=False,
+            )
+            session_holder.append(session)
+
+            restore_calls = 0
+            orig_restore_snapshot = restore_snapshot
+
+            def counting_restore_snapshot(*args, **kwargs):
+                nonlocal restore_calls
+                restore_calls += 1
+                return orig_restore_snapshot(*args, **kwargs)
+
+            with mock.patch(
+                "deck.lab.power_profile.profiles.restore_snapshot",
+                side_effect=counting_restore_snapshot,
+            ):
+                res = session.run(duration_seconds=5.0)
+                if deadman_thread:
+                    deadman_thread[0].join(timeout=2.0)
+
+            self.assertEqual(res["status"], STATUS_OK)
+            self.assertEqual(res["reason"], "deadman_timeout")
+            self.assertEqual(restore_calls, 1)
+            self.assertEqual(len(apply_writes), 1)
+            self.assertEqual(res["applied_count"], 1)
+
+            # All sysfs controls must be intact at their baseline values
+            self.assertEqual(
+                (sys_root / "devices/system/cpu/cpu0/cpufreq/scaling_governor")
+                .read_text(encoding="utf-8")
+                .strip(),
+                "interactive",
+            )
+            self.assertEqual(
+                (sys_root / "devices/system/cpu/cpu0/cpufreq/scaling_max_freq")
+                .read_text(encoding="utf-8")
+                .strip(),
+                "2016000",
+            )
+            self.assertEqual(
+                (sys_root / "devices/system/cpu/cpu4/cpufreq/scaling_governor")
+                .read_text(encoding="utf-8")
+                .strip(),
+                "interactive",
+            )
+            self.assertEqual(
+                (sys_root / "class/devfreq/1c00000.qcom,kgsl-3d0/governor")
+                .read_text(encoding="utf-8")
+                .strip(),
+                "msm-adreno-tz",
+            )
+
+            events = [
+                json.loads(line)["event"]
+                for line in Path(log_path).read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            self.assertEqual(events.count("baseline_restored"), 1)
+            self.assertNotIn("profile_applied", events)
 
 
 class TestBatteryGuard(unittest.TestCase):

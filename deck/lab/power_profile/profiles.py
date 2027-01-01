@@ -97,6 +97,18 @@ def _parse_tokens(raw: Optional[str]) -> List[str]:
     return [tok for tok in raw.split() if tok]
 
 
+def _parse_int(raw: Any) -> Optional[int]:
+    if not isinstance(raw, str):
+        return None
+    stripped = raw.strip()
+    if not stripped:
+        return None
+    try:
+        return int(stripped)
+    except ValueError:
+        return None
+
+
 def _parse_sorted_ints(raw: Optional[str]) -> List[int]:
     vals: List[int] = []
     for tok in _parse_tokens(raw):
@@ -399,6 +411,30 @@ def plan_profile_writes(
                 attrs.get("cpuinfo_max_freq", {}).get("value"),
             )
             if target_max:
+                min_node = attrs.get("scaling_min_freq", {})
+                target_max_int = _parse_int(target_max)
+                current_min_int = (
+                    _parse_int(min_node.get("value"))
+                    if isinstance(min_node, Mapping)
+                    else None
+                )
+                if (
+                    target_max_int is not None
+                    and current_min_int is not None
+                    and target_max_int < current_min_int
+                ):
+                    if _has_writable_baseline(min_node):
+                        writes.append(
+                            {
+                                "domain": "cpufreq",
+                                "device": cpu_name,
+                                "attribute": "scaling_min_freq",
+                                "path": min_node["path"],
+                                "value": target_max,
+                            }
+                        )
+                    else:
+                        target_max = str(current_min_int)
                 writes.append(
                     {
                         "domain": "cpufreq",
@@ -432,6 +468,30 @@ def plan_profile_writes(
                 attrs.get("available_frequencies", {}).get("value"),
             )
             if target_max:
+                min_node = attrs.get("min_freq", {})
+                target_max_int = _parse_int(target_max)
+                current_min_int = (
+                    _parse_int(min_node.get("value"))
+                    if isinstance(min_node, Mapping)
+                    else None
+                )
+                if (
+                    target_max_int is not None
+                    and current_min_int is not None
+                    and target_max_int < current_min_int
+                ):
+                    if _has_writable_baseline(min_node):
+                        writes.append(
+                            {
+                                "domain": "devfreq",
+                                "device": dev_name,
+                                "attribute": "min_freq",
+                                "path": min_node["path"],
+                                "value": target_max,
+                            }
+                        )
+                    else:
+                        target_max = str(current_min_int)
                 writes.append(
                     {
                         "domain": "devfreq",
@@ -870,8 +930,13 @@ class PowerProfileSession:
 
             applied: List[Dict[str, str]] = []
             write_errors: List[Dict[str, str]] = []
+            aborted_during_apply = False
             for item in planned_writes:
-                ok, err = self.write_fn(item["path"], item["value"])
+                with self._restore_lock:
+                    if self._restored or self._stop_event.is_set():
+                        aborted_during_apply = True
+                        break
+                    ok, err = self.write_fn(item["path"], item["value"])
                 if ok:
                     applied.append(item)
                 else:
@@ -892,21 +957,22 @@ class PowerProfileSession:
                     "restore": restore_res,
                 }
 
-            try:
-                append_jsonl(
-                    self.log_path,
-                    {
-                        "event": "profile_applied",
-                        "profile": self.profile,
-                        "deadman_seconds": self.deadman_seconds,
-                        "applied_count": len(applied),
-                        "baseline_mW": baseline_telemetry["mW"],
-                        "baseline_max_temp_c": baseline_telemetry["max_temp_c"],
-                        "utc": utc_iso(),
-                    },
-                )
-            except OSError:
-                pass
+            if not aborted_during_apply:
+                try:
+                    append_jsonl(
+                        self.log_path,
+                        {
+                            "event": "profile_applied",
+                            "profile": self.profile,
+                            "deadman_seconds": self.deadman_seconds,
+                            "applied_count": len(applied),
+                            "baseline_mW": baseline_telemetry["mW"],
+                            "baseline_max_temp_c": baseline_telemetry["max_temp_c"],
+                            "utc": utc_iso(),
+                        },
+                    )
+                except OSError:
+                    pass
 
             # Hold session until duration elapses, signal arrives, or deadman fires
             hold_seconds = (
