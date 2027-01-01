@@ -795,14 +795,16 @@ function makeEnv(metaToken, fetchImpl) {
   assert.strictEqual(calls1[7].init, undefined, "Non-deck URL without init must stay undefined");
 
   // 2. Without initial token: fetch wrapper is still installed, 401 opens auth prompt,
-  //    mistyped token is rejected inline without reload, valid token validates + sets cookie + reloads.
+  //    mistyped token is rejected inline without reload, valid base64 token posts to
+  //    /api/auth/session with credentials:'same-origin' without writing document.cookie.
+  const b64Tok = "good+Token/999==";
   const origCalls2 = [];
   const baseFetch2 = (input, init) => {
     origCalls2.push({ input, init });
     const hdrs = (init && init.headers) || {};
-    const tok = hdrs["X-Deck-Token"] || "";
-    if (tok === "good-token-999") {
-      return Promise.resolve({ ok: true, status: 200, text: () => Promise.resolve("// ok") });
+    const auth = hdrs["Authorization"] || "";
+    if (input === "/api/auth/session" && init && init.method === "POST" && auth === "Bearer " + b64Tok) {
+      return Promise.resolve({ ok: true, status: 200, text: () => Promise.resolve('{"ok":true}') });
     }
     return Promise.resolve({ ok: false, status: 401, text: () => Promise.resolve('{"ok":false}') });
   };
@@ -822,16 +824,20 @@ function makeEnv(metaToken, fetchImpl) {
   await new Promise((r) => setImmediate(r));
   assert.strictEqual(env2.getReloads(), 0, "Mistyped token must not reload");
   assert(env2.elements["deckAuthErr"].textContent.includes("401"), "Mistyped token must show inline 401 error");
-  assert.strictEqual(env2.document.cookie, "", "Mistyped token must not set cookie");
+  assert.strictEqual(env2.document.cookie, "", "Mistyped token must not write document.cookie");
 
-  // Submit valid token -> validated against server, sets cookie, reloads
-  env2.elements["deckAuthInput"].value = "good-token-999";
+  // Submit valid base64 token -> POST /api/auth/session, stores raw token in sessionStorage, does not write document.cookie, reloads
+  env2.elements["deckAuthInput"].value = b64Tok;
   env2.elements["deckAuthBtn"].onclick();
   await new Promise((r) => setImmediate(r));
+  const mapSessionCall = origCalls2.find((c) => c.input === "/api/auth/session" && c.init && c.init.headers && c.init.headers["Authorization"] === "Bearer " + b64Tok);
+  assert(mapSessionCall, "Map auth prompt must POST to /api/auth/session with Authorization Bearer token");
+  assert.strictEqual(mapSessionCall.init.method, "POST", "Map auth prompt must use POST");
+  assert.strictEqual(mapSessionCall.init.cache, "no-store", "Map auth prompt must set cache:'no-store'");
+  assert.strictEqual(mapSessionCall.init.credentials, "same-origin", "Map auth prompt must set credentials:'same-origin'");
   assert.strictEqual(env2.getReloads(), 1, "Valid token must reload after server verification");
-  assert(env2.document.cookie.includes("deck_token=good-token-999"), "Must set deck_token cookie");
-  assert(env2.document.cookie.includes("SameSite=Strict"), "Cookie must include SameSite=Strict");
-  assert.strictEqual(env2.ss["deck_token"], "good-token-999", "Must store token in sessionStorage");
+  assert.strictEqual(env2.document.cookie, "", "Map auth prompt must not write document.cookie directly");
+  assert.strictEqual(env2.ss["deck_token"], b64Tok, "Must store raw base64 token in sessionStorage");
 
   const flushMicrotasks = async () => {
     for (let i = 0; i < 6; i++) {
@@ -1371,12 +1377,17 @@ function makeIndexEnv(fetchImpl, metaToken) {
   assert(idxEnv.elements["deckAuthOverlay"], "index.html: 401 with realm=\"ghost-deck\" on Request object must open overlay");
 
   // Cookie-only mode (no meta/query/sessionStorage token): credentials default to same-origin, no Authorization header,
-  // and showDeckAuthPrompt verifies token with cache:'no-store' and credentials:'same-origin'.
+  // and showDeckAuthPrompt posts to /api/auth/session with cache:'no-store' and credentials:'same-origin' without writing document.cookie.
+  const b64IdxTok = "verified+Tok/456==";
   const cookieCalls = [];
   const cookieEnv = makeIndexEnv((input, init) => {
     cookieCalls.push({ input, init });
-    if (input === "/api/version") {
-      return Promise.resolve({ ok: true, status: 200, headers: new Headers() });
+    if (input === "/api/auth/session" && init && init.method === "POST") {
+      const auth = (init.headers && init.headers["Authorization"]) || "";
+      if (auth === "Bearer " + b64IdxTok) {
+        return Promise.resolve({ ok: true, status: 200, headers: new Headers() });
+      }
+      return Promise.resolve({ ok: false, status: 401, headers: new Headers({ "WWW-Authenticate": 'Bearer realm="ghost-deck"' }) });
     }
     return Promise.resolve({ ok: false, status: 401, headers: new Headers({ "WWW-Authenticate": 'Bearer realm="ghost-deck"' }) });
   }, "");
@@ -1386,17 +1397,18 @@ function makeIndexEnv(fetchImpl, metaToken) {
   assert.strictEqual(cookieCalls[0].init.headers["Authorization"], undefined, "Cookie-only fetch must not inject Authorization header");
   assert(cookieEnv.elements["deckAuthOverlay"], "Cookie-only 401 with realm=\"ghost-deck\" must open overlay");
 
-  cookieEnv.elements["deckAuthInput"].value = "verified-tok-456";
+  cookieEnv.elements["deckAuthInput"].value = b64IdxTok;
   cookieEnv.elements["deckAuthBtn"].onclick();
   await new Promise((r) => setImmediate(r));
-  const verifyCall = cookieCalls.find((c) => c.input === "/api/version");
-  assert(verifyCall, "showDeckAuthPrompt must verify token against /api/version");
-  assert.strictEqual(verifyCall.init.method, "GET");
-  assert.strictEqual(verifyCall.init.cache, "no-store", "showDeckAuthPrompt /api/version fetch must set cache:'no-store'");
-  assert.strictEqual(verifyCall.init.credentials, "same-origin", "showDeckAuthPrompt /api/version fetch must set credentials:'same-origin'");
-  assert.strictEqual(verifyCall.init.headers["Authorization"], "Bearer verified-tok-456");
+  const verifyCall = cookieCalls.find((c) => c.input === "/api/auth/session");
+  assert(verifyCall, "showDeckAuthPrompt must verify token against /api/auth/session");
+  assert.strictEqual(verifyCall.init.method, "POST");
+  assert.strictEqual(verifyCall.init.cache, "no-store", "showDeckAuthPrompt /api/auth/session fetch must set cache:'no-store'");
+  assert.strictEqual(verifyCall.init.credentials, "same-origin", "showDeckAuthPrompt /api/auth/session fetch must set credentials:'same-origin'");
+  assert.strictEqual(verifyCall.init.headers["Authorization"], "Bearer " + b64IdxTok);
   assert.strictEqual(cookieEnv.getReloads(), 1, "Valid token verification must reload");
-  assert(cookieEnv.document.cookie.includes("deck_token=verified-tok-456"), "Valid token verification must set deck_token cookie");
+  assert.strictEqual(cookieEnv.document.cookie, "", "showDeckAuthPrompt must not write document.cookie directly");
+  assert.strictEqual(cookieEnv.ss["deck_token"], b64IdxTok, "showDeckAuthPrompt must store raw base64 token in sessionStorage");
 })().catch((err) => {
   console.error(err);
   process.exit(1);

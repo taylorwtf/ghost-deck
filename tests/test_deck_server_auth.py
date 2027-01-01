@@ -734,24 +734,170 @@ class TestDeckServerAuth(unittest.TestCase):
         finally:
             deck_server.EXPORT_DIR = orig_export_dir
 
-    def test_index_html_export_links_omit_query_token_and_signin_sets_cookie(self):
+    def test_index_html_export_links_omit_query_token_and_signin_omits_document_cookie(self):
         with open(os.path.join(DECK_DIR, "index.html"), "r", encoding="utf-8") as fh:
             html = fh.read()
         self.assertIn('/api/exportfile?dir=\'+encodeURIComponent(e.dir)+\'&table=\'+encodeURIComponent(t)+\'">', html)
         self.assertNotIn("&deck_token=", html)
-        self.assertIn('document.cookie="deck_token="+encodeURIComponent(v)+"; Path=/; SameSite=Strict";', html)
+        self.assertNotIn("document.cookie", html)
 
-    def test_index_html_auth_prompt_verifies_token_against_api_version(self):
+        with open(os.path.join(DECK_DIR, "map_es56.html"), "r", encoding="utf-8") as fh:
+            map_html = fh.read()
+        self.assertNotIn("document.cookie", map_html)
+
+    def test_index_html_auth_prompt_verifies_token_against_api_auth_session(self):
         with open(os.path.join(DECK_DIR, "index.html"), "r", encoding="utf-8") as fh:
             html = fh.read()
         self.assertIn(
-            '_origFetch.call(window,"/api/version",{method:"GET",cache:"no-store",credentials:"same-origin",headers:{"Authorization":"Bearer "+v}})',
+            '_origFetch.call(window,"/api/auth/session",{method:"POST",cache:"no-store",credentials:"same-origin",headers:{"Authorization":"Bearer "+v}})',
             html,
         )
         self.assertNotIn(
             '_origFetch.call(window,"/api/meta",',
             html,
         )
+        self.assertNotIn(
+            '_origFetch.call(window,"/api/version",',
+            html,
+        )
+
+    def test_post_auth_session_issues_httponly_base64_cookie_and_enforces_auth_and_origin(self):
+        from urllib.parse import quote
+
+        b64_token = "opToken+With/Base64==Symbols"
+        encoded_tok = quote(b64_token, safe="")
+        expected_cookie_hdr = f"deck_token={encoded_tok}; Path=/; SameSite=Strict; HttpOnly"
+
+        orig_token = deck_server.AUTH_TOKEN
+        orig_export_dir = deck_server.EXPORT_DIR
+        export_dir = os.path.join(self.tmpdir, "export_b64")
+        bundle_dir = os.path.join(export_dir, "20261221_120000")
+        os.makedirs(bundle_dir, exist_ok=True)
+        csv_payload = b"bssid,ssid\n11:22:33:44:55:66,b64net\n"
+        with open(os.path.join(bundle_dir, "wifi.csv"), "wb") as fh:
+            fh.write(csv_payload)
+        with open(os.path.join(bundle_dir, "manifest.json"), "w", encoding="utf-8") as fh:
+            json.dump({"wifi": [1, "0" * 32]}, fh)
+
+        deck_server.AUTH_TOKEN = b64_token
+        deck_server.EXPORT_DIR = export_dir
+        try:
+            origin = f"http://127.0.0.1:{self.port}"
+
+            # 1. Valid base64 Bearer token + same-origin Origin -> 200 + percent-encoded HttpOnly Set-Cookie
+            code, body, hdrs = self._request(
+                "POST",
+                "/api/auth/session",
+                headers={
+                    "Authorization": f"Bearer {b64_token}",
+                    "Origin": origin,
+                },
+            )
+            self.assertEqual(code, 200, body)
+            self.assertEqual(json.loads(body), {"ok": True})
+            set_cookie = hdrs.get("Set-Cookie") or hdrs.get("set-cookie") or ""
+            self.assertEqual(set_cookie, expected_cookie_hdr)
+
+            # 2. Invalid token -> 401 and no Set-Cookie
+            code_bad, _, hdrs_bad = self._request(
+                "POST",
+                "/api/auth/session",
+                headers={
+                    "Authorization": "Bearer wrong-token",
+                    "Origin": origin,
+                },
+            )
+            self.assertEqual(code_bad, 401)
+            self.assertIsNone(hdrs_bad.get("Set-Cookie"))
+            self.assertIsNone(hdrs_bad.get("set-cookie"))
+
+            # 3. Query-string deck_token -> 401 and no Set-Cookie
+            code_qs, _, hdrs_qs = self._request(
+                "POST",
+                f"/api/auth/session?deck_token={encoded_tok}",
+                headers={"Origin": origin},
+            )
+            self.assertEqual(code_qs, 401)
+            self.assertIsNone(hdrs_qs.get("Set-Cookie"))
+
+            # 4. Cross-origin Origin -> 403 and no Set-Cookie
+            code_xorig, _, hdrs_xorig = self._request(
+                "POST",
+                "/api/auth/session",
+                headers={
+                    "Authorization": f"Bearer {b64_token}",
+                    "Origin": "http://evil.example",
+                },
+            )
+            self.assertEqual(code_xorig, 403)
+            self.assertIsNone(hdrs_xorig.get("Set-Cookie"))
+
+            # 5. Cross-site Sec-Fetch-Site -> 403 and no Set-Cookie
+            code_xsite, _, hdrs_xsite = self._request(
+                "POST",
+                "/api/auth/session",
+                headers={
+                    "Authorization": f"Bearer {b64_token}",
+                    "Sec-Fetch-Site": "cross-site",
+                },
+            )
+            self.assertEqual(code_xsite, 403)
+            self.assertIsNone(hdrs_xsite.get("Set-Cookie"))
+
+            # 6. Subsequent remote (non-loopback) requests with the server-issued cookie succeed
+            cookie_pair = set_cookie.split(";", 1)[0]
+            with mock.patch.object(deck_server.H, "_client_is_loopback", return_value=False):
+                # GET /
+                code_idx, body_idx, hdrs_idx = self._request(
+                    "GET",
+                    "/",
+                    headers={"Cookie": cookie_pair},
+                )
+                self.assertEqual(code_idx, 200)
+                self.assertIn(f'<meta name="deck-token" content="{b64_token}">'.encode("utf-8"), body_idx)
+                self.assertEqual(hdrs_idx.get("Set-Cookie"), expected_cookie_hdr)
+
+                # GET /map (302 without following redirect)
+                conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+                try:
+                    conn.request("GET", "/map", headers={"Cookie": cookie_pair})
+                    resp_map = conn.getresponse()
+                    resp_map.read()
+                    self.assertEqual(resp_map.status, 302)
+                    self.assertEqual(resp_map.getheader("Set-Cookie"), expected_cookie_hdr)
+                finally:
+                    conn.close()
+
+                # GET /map/
+                code_map_dir, body_map_dir, hdrs_map_dir = self._request(
+                    "GET",
+                    "/map/",
+                    headers={"Cookie": cookie_pair},
+                )
+                self.assertEqual(code_map_dir, 200)
+                self.assertIn(f'<meta name="deck-token" content="{b64_token}">'.encode("utf-8"), body_map_dir)
+                self.assertEqual(hdrs_map_dir.get("Set-Cookie"), expected_cookie_hdr)
+
+                # GET /api/exportfile
+                code_exp, body_exp, _ = self._request(
+                    "GET",
+                    "/api/exportfile?dir=20261221_120000&table=wifi",
+                    headers={"Cookie": cookie_pair},
+                )
+                self.assertEqual(code_exp, 200)
+                self.assertEqual(body_exp, csv_payload)
+
+                # 7. Raw unencoded base64 deck_token cookie from external scripts still authenticates
+                code_raw, body_raw, _ = self._request(
+                    "GET",
+                    "/api/exportfile?dir=20261221_120000&table=wifi",
+                    headers={"Cookie": f"deck_token={b64_token}"},
+                )
+                self.assertEqual(code_raw, 200)
+                self.assertEqual(body_raw, csv_payload)
+        finally:
+            deck_server.AUTH_TOKEN = orig_token
+            deck_server.EXPORT_DIR = orig_export_dir
 
     def test_api_version_auth_succeeds_and_rejects_when_rfdb_missing_or_empty(self):
         missing_db = os.path.join(self.tmpdir, "missing_rf.db")
