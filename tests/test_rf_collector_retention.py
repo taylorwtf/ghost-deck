@@ -65,6 +65,7 @@ class TestRfCollectorRetention(unittest.TestCase):
         self.assertIn("idx_rssi_hist_ts", indexes)
         self.assertIn("idx_events_ts", indexes)
         self.assertIn("idx_cells_ts", indexes)
+        self.assertIn("idx_sidecar_state_ts", indexes)
         self.assertIn("idx_gnss_ts", indexes)
         self.assertIn("idx_wifi_last", indexes)
 
@@ -78,6 +79,9 @@ class TestRfCollectorRetention(unittest.TestCase):
 
         self.db.execute("INSERT INTO cells(ts,sim,data) VALUES(?, ?, ?)", (now - 8 * DAY, "sim0", "[]"))
         self.db.execute("INSERT INTO cells(ts,sim,data) VALUES(?, ?, ?)", (now - 6 * DAY, "sim0", "[]"))
+
+        self.db.execute("INSERT INTO sidecar_state(ts,sim,data) VALUES(?, ?, ?)", (now - 8 * DAY, "READY", '{"sim":"READY"}'))
+        self.db.execute("INSERT INTO sidecar_state(ts,sim,data) VALUES(?, ?, ?)", (now - 6 * DAY, "READY", '{"sim":"READY"}'))
 
         self.db.execute("INSERT INTO phy VALUES(?, ?)", (now - 8 * DAY, -80))
         self.db.execute("INSERT INTO phy VALUES(?, ?)", (now - 6 * DAY, -75))
@@ -120,7 +124,7 @@ class TestRfCollectorRetention(unittest.TestCase):
         ok = rf_collector.prune_db(self.db, now)
         self.assertTrue(ok)
 
-        for table in ("rssi_hist", "cells", "phy", "sib1", "mib", "paging", "gnss"):
+        for table in ("rssi_hist", "cells", "sidecar_state", "phy", "sib1", "mib", "paging", "gnss"):
             rows = self.db.execute(f"SELECT ts FROM {table}").fetchall()
             self.assertEqual(len(rows), 1, f"expected 1 remaining row in {table}")
             self.assertAlmostEqual(rows[0][0], now - 6 * DAY)
@@ -239,7 +243,7 @@ class TestRfCollectorRetention(unittest.TestCase):
         ok = rf_collector.prune_db(self.db, now=now)
         self.assertTrue(ok)
 
-        self.assertEqual(len(rf_collector.TABLE_RETENTION_S), 10)
+        self.assertEqual(len(rf_collector.TABLE_RETENTION_S), 11)
         for tbl in rf_collector.TABLE_RETENTION_S:
             col = rf_collector.TABLE_TS_COL.get(tbl, "ts")
             ret_plan = " ".join(
@@ -574,7 +578,7 @@ class TestRfCollectorRetention(unittest.TestCase):
         self.db.commit()
         self.db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
 
-        ceiling = 163840
+        ceiling = 172032
         self.assertGreater(lab_runtime.sqlite_db_bytes(self.db_path), ceiling * 2)
 
         traced_sql = []

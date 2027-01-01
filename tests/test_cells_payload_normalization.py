@@ -405,5 +405,205 @@ class TestLoopbackChartEndpointsMixedCells(unittest.TestCase):
                 deck_server.field_bundle()
 
 
+class TestSidecarStateTableAndReaders(unittest.TestCase):
+    """Tests for sidecar_state persistence, SIM fallback, and live mixed-table endpoints."""
+
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix="deck_sidecar_state_")
+        os.chmod(self.tmpdir, 0o700)
+        self.db_path = os.path.join(self.tmpdir, "rf.db")
+        self.side_path = os.path.join(self.tmpdir, "rf_state.json")
+        self.lte_state_path = os.path.join(self.tmpdir, "lte_state.json")
+        self.token = "test-sidecar-state-token-0123456789abcdef"
+
+        self._orig_rfdb = deck_server.RFDB
+        self._orig_token = deck_server.AUTH_TOKEN
+        self._orig_collector_db = rf_collector.DB
+        self._orig_side = rf_collector.SIDE
+        self._orig_lte_state = rf_collector.LTE_STATE
+
+        deck_server.RFDB = self.db_path
+        deck_server.AUTH_TOKEN = self.token
+        rf_collector.DB = self.db_path
+        rf_collector.SIDE = self.side_path
+        rf_collector.LTE_STATE = self.lte_state_path
+
+    def tearDown(self):
+        deck_server.RFDB = self._orig_rfdb
+        deck_server.AUTH_TOKEN = self._orig_token
+        rf_collector.DB = self._orig_collector_db
+        rf_collector.SIDE = self._orig_side
+        rf_collector.LTE_STATE = self._orig_lte_state
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def _write_sidecar(self, obj):
+        with open(self.side_path, "w", encoding="utf-8") as fh:
+            json.dump(obj, fh)
+        os.chmod(self.side_path, 0o600)
+
+    def test_db_init_creates_sidecar_state_table_and_index(self):
+        db = rf_collector.db_init()
+        try:
+            cols = [r[1] for r in db.execute("PRAGMA table_info(sidecar_state)").fetchall()]
+            self.assertEqual(cols, ["ts", "sim", "data"])
+            indexes = {
+                r[0]
+                for r in db.execute(
+                    "SELECT name FROM sqlite_master WHERE type='index'"
+                ).fetchall()
+            }
+            self.assertIn("idx_sidecar_state_ts", indexes)
+            self.assertIn("sidecar_state", rf_collector.TABLE_RETENTION_S)
+        finally:
+            db.close()
+
+    def test_lte_poll_stores_raw_sidecar_losslessly_and_filters_cells(self):
+        db = rf_collector.db_init()
+        try:
+            # 1) GNSS/BLE-only sidecar (no cells): saved in sidecar_state, not in cells
+            gnss_payload = {
+                "sim": "READY",
+                "gnss": {"lat": 37.7749, "lon": -122.4194, "sats": 11},
+                "ble": [{"addr": "aa:bb:cc:dd:ee:ff", "rssi": -61}],
+            }
+            self._write_sidecar(gnss_payload)
+            rf_collector.lte_poll(db, {})
+
+            sc_rows = db.execute("SELECT sim, data FROM sidecar_state").fetchall()
+            self.assertEqual(len(sc_rows), 1)
+            self.assertEqual(sc_rows[0][0], "READY")
+            self.assertEqual(json.loads(sc_rows[0][1]), gnss_payload)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM cells").fetchone()[0], 0)
+
+            # 2) Full sidecar with GNSS + cells: raw saved in sidecar_state, list in cells
+            full_payload = {
+                "sim": "NOT_READY",
+                "gnss": {"lat": 37.78, "lon": -122.42},
+                "cells": [{"pci": 155, "earfcn": 5180, "extra": "kept_in_sidecar"}],
+            }
+            self._write_sidecar(full_payload)
+            rf_collector.lte_poll(db, {})
+
+            sc_rows = db.execute("SELECT sim, data FROM sidecar_state ORDER BY ts").fetchall()
+            self.assertEqual(len(sc_rows), 2)
+            self.assertEqual(sc_rows[1][0], "NOT_READY")
+            self.assertEqual(json.loads(sc_rows[1][1]), full_payload)
+
+            cell_rows = db.execute("SELECT sim, data FROM cells").fetchall()
+            self.assertEqual(len(cell_rows), 1)
+            self.assertEqual(cell_rows[0][0], "NOT_READY")
+            self.assertEqual(json.loads(cell_rows[0][1]), [{"pci": 155, "earfcn": 5180}])
+
+            # 3) Non-allowlisted SIM is rejected from both tables
+            self._write_sidecar({"sim": "INVALID_SIM", "gnss": {"lat": 1.0}})
+            rf_collector.lte_poll(db, {})
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM sidecar_state").fetchone()[0], 2)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM cells").fetchone()[0], 1)
+        finally:
+            db.close()
+
+    def test_lte_truth_reads_sim_from_sidecar_state_with_cells_fallback(self):
+        # Case A: sidecar_state absent -> falls back cleanly to cells.sim without OperationalError
+        conn = _init_full_rfdb(self.db_path)
+        now = time.time()
+        conn.execute(
+            "INSERT INTO cells VALUES(?,?,?)",
+            (now - 60, "PIN_REQUIRED", json.dumps([{"pci": 101, "earfcn": 5180}])),
+        )
+        conn.commit()
+        conn.close()
+
+        truth_no_sc = deck_server.lte_truth(hours=24)
+        self.assertEqual(truth_no_sc["sim"], "PIN_REQUIRED")
+        self.assertIsNotNone(truth_no_sc["sim_ts"])
+        self.assertEqual(len(truth_no_sc["cells"]), 1)
+
+        # Case B: sidecar_state exists but empty -> still falls back to cells.sim
+        conn = sqlite3.connect(self.db_path)
+        conn.execute("CREATE TABLE sidecar_state(ts REAL, sim TEXT, data TEXT)")
+        conn.commit()
+        conn.close()
+
+        truth_empty_sc = deck_server.lte_truth(hours=24)
+        self.assertEqual(truth_empty_sc["sim"], "PIN_REQUIRED")
+
+        # Case C: sidecar_state has live snapshots -> latest sidecar_state.sim wins
+        conn = sqlite3.connect(self.db_path)
+        conn.execute(
+            "INSERT INTO sidecar_state VALUES(?,?,?)",
+            (now - 30, "ABSENT", json.dumps({"sim": "ABSENT"})),
+        )
+        conn.execute(
+            "INSERT INTO sidecar_state VALUES(?,?,?)",
+            (now - 10, "READY", json.dumps({"sim": "READY", "gnss": {"sats": 9}})),
+        )
+        conn.commit()
+        conn.close()
+
+        truth_with_sc = deck_server.lte_truth(hours=24)
+        self.assertEqual(truth_with_sc["sim"], "READY")
+        self.assertAlmostEqual(truth_with_sc["sim_ts"], now - 10, places=3)
+        self.assertEqual(len(truth_with_sc["cells"]), 1)
+
+    def test_live_sidecar_and_cells_endpoints_return_200(self):
+        db = rf_collector.db_init()
+        now = time.time()
+        try:
+            db.execute("CREATE TABLE IF NOT EXISTS phy(ts REAL, rssi INTEGER)")
+            db.execute("CREATE TABLE IF NOT EXISTS mib(ts REAL, json TEXT)")
+            # Legacy dict row in cells + valid DIAG list rows spanning >= 3 minutes
+            db.execute(
+                "INSERT INTO cells(ts,sim,data) VALUES(?,?,?)",
+                (now - 500, "ABSENT", json.dumps({"sim": "ABSENT", "gnss": {"lat": 37.0}})),
+            )
+            for offset in (420, 300, 180):
+                db.execute(
+                    "INSERT INTO cells(ts,sim,data) VALUES(?,?,?)",
+                    (now - offset, "ABSENT", json.dumps([{"pci": 222, "earfcn": 5180}])),
+                )
+            db.execute("INSERT INTO phy VALUES(?,?)", (now - 120, -75))
+            db.execute("INSERT INTO mib VALUES(?,?)", (now - 120, json.dumps({"bw": 20})))
+            db.execute(
+                "INSERT INTO events(ts,src,kind,data) VALUES(?,?,?,?)",
+                (now - 120, "lte", "NEW_CELL", "pci=222 earfcn=5180"),
+            )
+            db.commit()
+
+            # Live sidecar snapshot via lte_poll
+            self._write_sidecar(
+                {"sim": "READY", "gnss": {"lat": 37.7, "lon": -122.4}, "cells": [{"pci": 333, "earfcn": 1950}]}
+            )
+            rf_collector.lte_poll(db, {})
+        finally:
+            db.close()
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), deck_server.H)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            headers = {"Authorization": f"Bearer {self.token}"}
+            for path in ("/api/field", "/api/lte_truth", "/api/hist"):
+                req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", headers=headers)
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    self.assertEqual(resp.status, 200)
+                    body = json.loads(resp.read().decode("utf-8"))
+                if path == "/api/field":
+                    lte_keys = {k["k"] for k in body["keys"] if k["kind"] == "lte"}
+                    self.assertIn("L:222:5180", lte_keys)
+                    self.assertTrue(any(e["rule"] == "NEW_CELL" for e in body["evts"]))
+                elif path == "/api/lte_truth":
+                    self.assertEqual(body["sim"], "READY")
+                    pcis = {c["pci"] for c in body["cells"]}
+                    self.assertTrue({222, 333}.issubset(pcis))
+                elif path == "/api/hist":
+                    self.assertGreaterEqual(len(body["cellcounts"]), 1)
+                    self.assertIn("events", body)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -13,6 +13,7 @@ try:
         ensure_rssi_hist_keys,
         get_local_node_id,
         migrate_rfdb_node_provenance,
+        table_exists,
         table_has_column,
     )
 except ImportError:  # pragma: no cover - package import path
@@ -20,6 +21,7 @@ except ImportError:  # pragma: no cover - package import path
         ensure_rssi_hist_keys,
         get_local_node_id,
         migrate_rfdb_node_provenance,
+        table_exists,
         table_has_column,
     )
 try:
@@ -67,6 +69,7 @@ TABLE_RETENTION_S = {
     "rssi_hist": RETENTION_S,
     "events": 30 * 86400,
     "cells": RETENTION_S,
+    "sidecar_state": RETENTION_S,
     "phy": RETENTION_S,
     "sib1": RETENTION_S,
     "mib": RETENTION_S,
@@ -83,6 +86,7 @@ TABLE_SIZE_CAP_TIER = {
     "rssi_hist": 0,
     "events": 0,
     "cells": 0,
+    "sidecar_state": 0,
     "phy": 0,
     "sib1": 0,
     "mib": 0,
@@ -165,6 +169,7 @@ def db_init():
       node_id TEXT NOT NULL DEFAULT '{node_id}');
     CREATE TABLE IF NOT EXISTS cells(ts REAL,sim TEXT,data TEXT,
       node_id TEXT NOT NULL DEFAULT '{node_id}');
+    CREATE TABLE IF NOT EXISTS sidecar_state(ts REAL,sim TEXT,data TEXT);
     CREATE TABLE IF NOT EXISTS rssi_hist(key TEXT,ts REAL,v REAL,
       node_id TEXT NOT NULL DEFAULT '{node_id}');
     CREATE TABLE IF NOT EXISTS watch(key TEXT,ts REAL,PRIMARY KEY(key));
@@ -176,6 +181,7 @@ def db_init():
     CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts);
     CREATE INDEX IF NOT EXISTS idx_events_kind_data ON events(kind, data) WHERE kind='NEW_BSSID';
     CREATE INDEX IF NOT EXISTS idx_cells_ts ON cells(ts);
+    CREATE INDEX IF NOT EXISTS idx_sidecar_state_ts ON sidecar_state(ts);
     CREATE INDEX IF NOT EXISTS idx_gnss_ts ON gnss(ts);
     CREATE INDEX IF NOT EXISTS idx_wifi_last ON wifi(last);
     """)
@@ -708,20 +714,40 @@ def lte_poll(db, st):
         st["lte_cells"] = []
     side_cells = []
     try:
-        sim, side_cells = trusted_io.read_rf_state(SIDE)
-        side_cells = _normalize_sidecar_cells(side_cells)
-        if side_cells:
-            if table_has_column(db, "cells", "node_id"):
-                db.execute(
-                    "INSERT INTO cells(ts,sim,data,node_id) VALUES(?,?,?,?)",
-                    (time.time(), sim, json.dumps(side_cells), get_local_node_id()),
-                )
-            else:
-                db.execute(
-                    "INSERT INTO cells(ts,sim,data) VALUES(?,?,?)",
-                    (time.time(), sim, json.dumps(side_cells)),
-                )
-            db.commit()
+        raw_side = trusted_io.read_trusted_json(SIDE)
+        if isinstance(raw_side, dict):
+            sim = raw_side.get("sim")
+            if isinstance(sim, str) and sim in trusted_io.ALLOWED_SIM_STATES:
+                now_side = time.time()
+                wrote_side = False
+                if db is not None and table_exists(db, "sidecar_state"):
+                    db.execute(
+                        "INSERT INTO sidecar_state(ts,sim,data) VALUES(?,?,?)",
+                        (now_side, sim, json.dumps(raw_side)),
+                    )
+                    wrote_side = True
+                raw_cells = raw_side.get("cells")
+                if isinstance(raw_cells, list) and raw_cells:
+                    try:
+                        side_cells = _normalize_sidecar_cells(
+                            trusted_io.validate_cells(raw_cells)
+                        )
+                    except ValueError:
+                        side_cells = []
+                if side_cells and db is not None:
+                    if table_has_column(db, "cells", "node_id"):
+                        db.execute(
+                            "INSERT INTO cells(ts,sim,data,node_id) VALUES(?,?,?,?)",
+                            (now_side, sim, json.dumps(side_cells), get_local_node_id()),
+                        )
+                    else:
+                        db.execute(
+                            "INSERT INTO cells(ts,sim,data) VALUES(?,?,?)",
+                            (now_side, sim, json.dumps(side_cells)),
+                        )
+                    wrote_side = True
+                if wrote_side:
+                    db.commit()
     except Exception:
         pass
     try:

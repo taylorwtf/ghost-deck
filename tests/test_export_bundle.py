@@ -898,5 +898,62 @@ class TestSupervisorDailyExport(unittest.TestCase):
             self.assertEqual(m_open.call_count, 2)
 
 
+class TestExportBundleOptionalSidecarState(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix="ghost_deck_export_sidecar_")
+        self.db_path = os.path.join(self.tmpdir, "rf.db")
+        self.export_dir = os.path.join(self.tmpdir, "export")
+        self.token = "test-export-sidecar-token-0123456789abcdef"
+
+        self._orig_rfdb = deck_server.RFDB
+        self._orig_export_dir = deck_server.EXPORT_DIR
+        self._orig_token = deck_server.AUTH_TOKEN
+        deck_server.RFDB = self.db_path
+        deck_server.EXPORT_DIR = self.export_dir
+        deck_server.AUTH_TOKEN = self.token
+
+    def tearDown(self):
+        deck_server.RFDB = self._orig_rfdb
+        deck_server.EXPORT_DIR = self._orig_export_dir
+        deck_server.AUTH_TOKEN = self._orig_token
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def test_export_includes_sidecar_state_when_present_and_omits_when_absent(self):
+        _create_export_db(self.db_path)
+        res_without = deck_server.do_action({"action": "export"}, auth_token=self.token)
+        self.assertTrue(res_without["ok"])
+        self.assertTrue(res_without["complete"])
+        self.assertEqual(res_without["tables"], 7)
+        self.assertEqual(res_without["errors"], {})
+        self.assertFalse(os.path.exists(os.path.join(res_without["dir"], "sidecar_state.csv")))
+
+        conn = sqlite3.connect(self.db_path)
+        conn.execute("CREATE TABLE sidecar_state (ts REAL, sim TEXT, data TEXT)")
+        conn.execute(
+            "INSERT INTO sidecar_state VALUES (?, ?, ?)",
+            (1700000001.0, "READY", json.dumps({"sim": "READY", "gnss": {"sats": 10}})),
+        )
+        conn.commit()
+        conn.close()
+
+        res_with = deck_server.do_action({"action": "export"}, auth_token=self.token)
+        self.assertTrue(res_with["ok"])
+        self.assertTrue(res_with["complete"])
+        self.assertEqual(res_with["tables"], 8)
+        self.assertEqual(res_with["errors"], {})
+
+        sc_csv = os.path.join(res_with["dir"], "sidecar_state.csv")
+        self.assertTrue(os.path.exists(sc_csv))
+        with open(sc_csv, "r", encoding="utf-8") as fh:
+            body = fh.read()
+        self.assertIn("ts,sim,data", body)
+        self.assertIn("READY", body)
+
+        with open(os.path.join(res_with["dir"], "manifest.json"), "r", encoding="utf-8") as fh:
+            manifest = json.load(fh)
+        self.assertIn("sidecar_state", manifest)
+        self.assertEqual(manifest["sidecar_state"][0], 1)
+
+
 if __name__ == "__main__":
     unittest.main()

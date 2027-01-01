@@ -2365,6 +2365,14 @@ def lte_truth(hours=24):
                     "bucket_runs": runs,
                     "active_buckets": len(e["buckets"]),
                 })
+            if table_exists(c, "sidecar_state"):
+                sc_row = c.execute(
+                    "select ts,sim from sidecar_state where sim is not null and sim != '' "
+                    "order by ts desc limit 1"
+                ).fetchone()
+                if sc_row:
+                    sim = sc_row[1]
+                    sim_ts = float(sc_row[0]) if sc_row[0] is not None else None
             out["cells"] = cells
             out["total_cells"] = len(per)
             out["sim"] = sim
@@ -3290,7 +3298,13 @@ def do_action(p, auth_token=None):
                 pass
             man = {}
             with contextlib.closing(s2_db()) as c:
-                for t in ("cells", "phy", "mib", "paging", "events", "wifi", "gnss"):
+                export_tables = ["cells", "phy", "mib", "paging", "events", "wifi", "gnss"]
+                try:
+                    if [r[1] for r in c.execute("PRAGMA table_info(sidecar_state)")]:
+                        export_tables.append("sidecar_state")
+                except Exception:
+                    pass
+                for t in export_tables:
                     fp = os.path.join(stage_dir, t + ".csv")
                     try:
                         cols = [r[1] for r in c.execute("PRAGMA table_info(%s)" % t)]
