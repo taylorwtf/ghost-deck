@@ -64,8 +64,7 @@ public final class Camera2LumaProducer {
             if (!running) {
                 return;
             }
-            triggerSingleCapture();
-            if (running && workerHandler != null) {
+            if (triggerSingleCapture() && running && workerHandler != null) {
                 workerHandler.postDelayed(this, intervalMs);
             }
         }
@@ -260,7 +259,6 @@ public final class Camera2LumaProducer {
                         return;
                     }
                     cameraDevice = camera;
-                    reconnectBackoff.reset();
                     createCaptureSession(camera);
                 }
 
@@ -348,9 +346,9 @@ public final class Camera2LumaProducer {
         }
     }
 
-    private void triggerSingleCapture() {
+    private boolean triggerSingleCapture() {
         if (!running || cameraDevice == null || captureSession == null || imageReader == null) {
-            return;
+            return false;
         }
         try {
             CaptureRequest.Builder req =
@@ -359,11 +357,13 @@ public final class Camera2LumaProducer {
             req.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO);
             req.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON);
             captureSession.capture(req.build(), null, workerHandler);
+            return true;
         } catch (CameraAccessException | IllegalStateException e) {
             Log.w(TAG, "Single capture failed; scheduling reconnect", e);
             emitStandby("STANDBY_CAMERA_BUSY", activeCameraId);
             closeCameraResources();
             scheduleReconnect();
+            return false;
         }
     }
 
