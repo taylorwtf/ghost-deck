@@ -1085,10 +1085,8 @@ class TestStageBBackendsAndCorrelator(unittest.TestCase):
                 if path == nodes["video0"]:
                     raise OSError(errno.ENOTTY, "Inappropriate ioctl for device")
                 if path == nodes["video1"]:
-                    # Capture capable, but NO V4L2_CAP_READWRITE -> must skip
-                    buf[:104] = pack_caps(
-                        probe.V4L2_CAP_VIDEO_CAPTURE | probe.V4L2_CAP_STREAMING
-                    )
+                    # Capture capable, but neither READWRITE nor STREAMING -> must skip
+                    buf[:104] = pack_caps(probe.V4L2_CAP_VIDEO_CAPTURE)
                     return 0
                 if path == nodes["video2"]:
                     buf[:104] = pack_caps(
@@ -1187,6 +1185,398 @@ class TestStageBBackendsAndCorrelator(unittest.TestCase):
         self.assertEqual(
             sample.reason, f"{optical_probe.REASON_V4L2_UNAVAILABLE}:mplane_only"
         )
+
+    def test_v4l2_backend_mmap_streaming_capture_motion_and_teardown(self) -> None:
+        dev_root = os.path.join(self.tmpdir, "dev_mmap")
+        os.makedirs(dev_root, exist_ok=True)
+        node_path = os.path.join(dev_root, "video0")
+        open(node_path, "wb").close()
+
+        fourcc_yuyv = (
+            ord("Y") | (ord("U") << 8) | (ord("Y") << 16) | (ord("V") << 24)
+        )
+        # 4x2 YUYV with bytesperline=16 (8 bytes pixel data + 8 bytes 0xFF padding)
+        frame0 = (
+            bytes([60, 128, 60, 128, 60, 128, 60, 128] + [255] * 8)
+            + bytes([80, 128, 80, 128, 80, 128, 80, 128] + [255] * 8)
+        )
+        frame1 = (
+            bytes([120, 128, 120, 128, 120, 128, 120, 128] + [255] * 8)
+            + bytes([140, 128, 140, 128, 140, 128, 140, 128] + [255] * 8)
+        )
+
+        class _FakeMmap:
+            def __init__(self, data: bytes, offset: int, length: int) -> None:
+                self._data = data
+                self.offset = offset
+                self.length = length
+                self.closed = False
+
+            def __getitem__(self, item):
+                if self.closed:
+                    raise ValueError("mmap closed")
+                return self._data[item]
+
+            def close(self) -> None:
+                self.closed = True
+
+        events = []
+        opened_fds = []
+        closed_fds = []
+        created_mmaps: list[_FakeMmap] = []
+        dq_sequence = [(0, len(frame0)), (1, len(frame1))]
+        dq_pos = [0]
+
+        def fake_open(path, flags):
+            opened_fds.append((path, flags))
+            return 301
+
+        def fake_close(fd):
+            closed_fds.append(fd)
+
+        def fake_mmap(fd, length, flags=0, prot=0, offset=0):
+            events.append(("mmap", fd, length, flags, prot, offset))
+            payload = frame0 if offset == 0 else frame1
+            mm = _FakeMmap(payload + b"\x00" * max(0, length - len(payload)), offset, length)
+            created_mmaps.append(mm)
+            return mm
+
+        def fake_ioctl(fd, req, buf, mutate=False):
+            if req == probe.VIDIOC_QUERYCAP:
+                events.append(("QUERYCAP", fd))
+                caps_flags = (
+                    probe.V4L2_CAP_VIDEO_CAPTURE | probe.V4L2_CAP_STREAMING
+                )
+                struct.pack_into(
+                    "<16s32s32sIII",
+                    buf,
+                    0,
+                    b"uvcvideo",
+                    b"USB Cam",
+                    b"usb-0",
+                    0x00010000,
+                    caps_flags | probe.V4L2_CAP_DEVICE_CAPS,
+                    caps_flags,
+                )
+                return 0
+            if req == backends.VIDIOC_G_FMT:
+                events.append(("G_FMT", fd))
+                struct.pack_into(
+                    "<IIIIII",
+                    buf,
+                    backends._V4L2_FMT_UNION_OFFSET,
+                    4,
+                    2,
+                    fourcc_yuyv,
+                    0,
+                    16,
+                    len(frame0),
+                )
+                return 0
+            if req == backends.VIDIOC_REQBUFS:
+                count, btype, mem = struct.unpack_from("<III", buf, 0)
+                self.assertEqual(btype, backends.V4L2_BUF_TYPE_VIDEO_CAPTURE)
+                self.assertEqual(mem, backends.V4L2_MEMORY_MMAP)
+                events.append(("REQBUFS", count))
+                struct.pack_into("<I", buf, 0, count)
+                return 0
+            if req == backends.VIDIOC_QUERYBUF:
+                idx = struct.unpack_from("<I", buf, 0)[0]
+                events.append(("QUERYBUF", idx))
+                struct.pack_into("<I", buf, backends._V4L2_BUF_M_OFFSET, idx * 4096)
+                struct.pack_into("<I", buf, backends._V4L2_BUF_LENGTH_OFFSET, 4096)
+                return 0
+            if req == backends.VIDIOC_QBUF:
+                idx = struct.unpack_from("<I", buf, 0)[0]
+                events.append(("QBUF", idx))
+                return 0
+            if req == backends.VIDIOC_STREAMON:
+                btype = struct.unpack_from("<I", buf, 0)[0]
+                self.assertEqual(btype, backends.V4L2_BUF_TYPE_VIDEO_CAPTURE)
+                events.append(("STREAMON", btype))
+                return 0
+            if req == backends.VIDIOC_DQBUF:
+                idx, used = dq_sequence[dq_pos[0]]
+                dq_pos[0] += 1
+                events.append(("DQBUF", idx))
+                struct.pack_into("<I", buf, 0, idx)
+                struct.pack_into("<I", buf, 8, used)
+                return 0
+            if req == backends.VIDIOC_STREAMOFF:
+                btype = struct.unpack_from("<I", buf, 0)[0]
+                self.assertEqual(btype, backends.V4L2_BUF_TYPE_VIDEO_CAPTURE)
+                events.append(("STREAMOFF", btype))
+                return 0
+            raise AssertionError(f"Unexpected ioctl {req:#x}")
+
+        v = backends.V4L2Backend(device_path=node_path)
+        t0 = 1_766_198_400.0
+        with mock.patch("deck.lab.optical_probe.backends.os.open", side_effect=fake_open), \
+             mock.patch("deck.lab.optical_probe.backends.os.close", side_effect=fake_close), \
+             mock.patch("deck.lab.optical_probe.backends.fcntl.ioctl", side_effect=fake_ioctl), \
+             mock.patch("deck.lab.optical_probe.backends.mmap.mmap", side_effect=fake_mmap), \
+             mock.patch("deck.lab.optical_probe.backends.select.select", return_value=([301], [], [])), \
+             mock.patch("deck.lab.optical_probe.backends.os.read", side_effect=AssertionError("os.read must not be called in MMAP mode")):
+            s0 = v.read_sample(now=t0)
+            s1 = v.read_sample(now=t0 + 1.0)
+            v.close()
+            # Second close() must be a safe no-op
+            v.close()
+
+        self.assertEqual(s0.status, STATUS_LIVE)
+        self.assertEqual(s0.pixel_format, "YUYV")
+        self.assertAlmostEqual(s0.mean_luma, 70.0, places=3)
+        self.assertIsNone(s0.motion_energy)
+
+        self.assertEqual(s1.status, STATUS_LIVE)
+        self.assertAlmostEqual(s1.mean_luma, 130.0, places=3)
+        self.assertAlmostEqual(s1.motion_energy, 60.0, places=3)
+        self.assertAlmostEqual(s1.changed_fraction, 1.0, places=3)
+
+        self.assertEqual(len(created_mmaps), 2)
+        self.assertTrue(all(mm.closed for mm in created_mmaps))
+        self.assertEqual(closed_fds, [301])
+
+        ioctl_names = [e[0] for e in events if e[0] != "mmap"]
+        self.assertEqual(
+            ioctl_names,
+            [
+                "QUERYCAP",
+                "G_FMT",
+                "REQBUFS",
+                "QUERYBUF",
+                "QUERYBUF",
+                "QBUF",
+                "QBUF",
+                "STREAMON",
+                "DQBUF",
+                "QBUF",
+                "DQBUF",
+                "QBUF",
+                "STREAMOFF",
+                "REQBUFS",
+            ],
+        )
+        # Verify final REQBUFS releases buffers with count=0
+        self.assertEqual(events[-1], ("REQBUFS", 0))
+
+    def test_v4l2_backend_mmap_setup_failure_and_ebusy_cleanup(self) -> None:
+        dev_root = os.path.join(self.tmpdir, "dev_mmap_fail")
+        os.makedirs(dev_root, exist_ok=True)
+        node_path = os.path.join(dev_root, "video0")
+        open(node_path, "wb").close()
+
+        fourcc_yuyv = (
+            ord("Y") | (ord("U") << 8) | (ord("Y") << 16) | (ord("V") << 24)
+        )
+
+        class _TrackMmap:
+            def __init__(self) -> None:
+                self.closed = False
+
+            def close(self) -> None:
+                self.closed = True
+
+        # Case 1: VIDIOC_STREAMON raises EBUSY (mm-qcamera-daemon holds node)
+        mmaps_1: list[_TrackMmap] = []
+        closed_1: list[int] = []
+        reqbufs_counts_1: list[int] = []
+
+        def fake_ioctl_streamon_ebusy(_fd, req, buf, mutate=False):
+            if req == probe.VIDIOC_QUERYCAP:
+                caps = probe.V4L2_CAP_VIDEO_CAPTURE | probe.V4L2_CAP_STREAMING
+                struct.pack_into(
+                    "<16s32s32sIII", buf, 0, b"msm_cam", b"cam0", b"bus", 1,
+                    caps | probe.V4L2_CAP_DEVICE_CAPS, caps,
+                )
+                return 0
+            if req == backends.VIDIOC_G_FMT:
+                struct.pack_into(
+                    "<IIIIII", buf, backends._V4L2_FMT_UNION_OFFSET,
+                    4, 2, fourcc_yuyv, 0, 8, 16,
+                )
+                return 0
+            if req == backends.VIDIOC_REQBUFS:
+                cnt = struct.unpack_from("<I", buf, 0)[0]
+                reqbufs_counts_1.append(cnt)
+                struct.pack_into("<I", buf, 0, cnt)
+                return 0
+            if req == backends.VIDIOC_QUERYBUF:
+                idx = struct.unpack_from("<I", buf, 0)[0]
+                struct.pack_into("<I", buf, backends._V4L2_BUF_M_OFFSET, idx * 4096)
+                struct.pack_into("<I", buf, backends._V4L2_BUF_LENGTH_OFFSET, 4096)
+                return 0
+            if req == backends.VIDIOC_QBUF:
+                return 0
+            if req == backends.VIDIOC_STREAMON:
+                raise OSError(errno.EBUSY, "Device or resource busy")
+            raise AssertionError(f"Unexpected ioctl {req:#x}")
+
+        def fake_mmap_1(*_a, **_kw):
+            mm = _TrackMmap()
+            mmaps_1.append(mm)
+            return mm
+
+        v1 = backends.V4L2Backend(device_path=node_path)
+        with mock.patch("deck.lab.optical_probe.backends.os.open", return_value=401), \
+             mock.patch("deck.lab.optical_probe.backends.os.close", side_effect=closed_1.append), \
+             mock.patch("deck.lab.optical_probe.backends.fcntl.ioctl", side_effect=fake_ioctl_streamon_ebusy), \
+             mock.patch("deck.lab.optical_probe.backends.mmap.mmap", side_effect=fake_mmap_1):
+            s1 = v1.read_sample(now=1_766_198_400.0)
+        self.assertEqual(s1.status, STATUS_STANDBY)
+        self.assertEqual(s1.reason, optical_probe.REASON_CAMERA_BUSY)
+        self.assertEqual(len(mmaps_1), 2)
+        self.assertTrue(all(mm.closed for mm in mmaps_1))
+        self.assertEqual(reqbufs_counts_1, [2, 0])
+        self.assertEqual(closed_1, [401])
+
+        # Case 2: Second mmap.mmap raises ENOMEM -> first mmap unmapped + fd closed
+        mmaps_2: list[_TrackMmap] = []
+        closed_2: list[int] = []
+
+        def fake_mmap_2(*_a, **_kw):
+            if len(mmaps_2) == 1:
+                raise OSError(errno.ENOMEM, "Cannot allocate memory")
+            mm = _TrackMmap()
+            mmaps_2.append(mm)
+            return mm
+
+        v2 = backends.V4L2Backend(device_path=node_path)
+        with mock.patch("deck.lab.optical_probe.backends.os.open", return_value=402), \
+             mock.patch("deck.lab.optical_probe.backends.os.close", side_effect=closed_2.append), \
+             mock.patch("deck.lab.optical_probe.backends.fcntl.ioctl", side_effect=fake_ioctl_streamon_ebusy), \
+             mock.patch("deck.lab.optical_probe.backends.mmap.mmap", side_effect=fake_mmap_2):
+            s2 = v2.read_sample(now=1_766_198_400.0)
+        self.assertEqual(s2.status, STATUS_STANDBY)
+        self.assertEqual(s2.reason, f"{optical_probe.REASON_V4L2_UNAVAILABLE}:ENOMEM")
+        self.assertEqual(len(mmaps_2), 1)
+        self.assertTrue(mmaps_2[0].closed)
+        self.assertEqual(closed_2, [402])
+
+    def test_v4l2_backend_mmap_runtime_eagain_ebusy_and_readwrite_precedence(self) -> None:
+        dev_root = os.path.join(self.tmpdir, "dev_mmap_rt")
+        os.makedirs(dev_root, exist_ok=True)
+        node_path = os.path.join(dev_root, "video0")
+        open(node_path, "wb").close()
+
+        fourcc_yuyv = (
+            ord("Y") | (ord("U") << 8) | (ord("Y") << 16) | (ord("V") << 24)
+        )
+        frame = bytes([100, 128] * 8)
+
+        class _FakeMmap:
+            def __init__(self, data: bytes) -> None:
+                self._data = data
+                self.closed = False
+
+            def __getitem__(self, item):
+                return self._data[item]
+
+            def close(self) -> None:
+                self.closed = True
+
+        # Part A: EAGAIN keeps stream open, then EBUSY tears down cleanly
+        state = {"dq_err": None, "streamoff_calls": 0, "closed_fds": [], "mmaps": []}
+
+        def fake_ioctl_rt(_fd, req, buf, mutate=False):
+            if req == probe.VIDIOC_QUERYCAP:
+                caps = probe.V4L2_CAP_VIDEO_CAPTURE | probe.V4L2_CAP_STREAMING
+                struct.pack_into(
+                    "<16s32s32sIII", buf, 0, b"uvc", b"cam", b"bus", 1,
+                    caps | probe.V4L2_CAP_DEVICE_CAPS, caps,
+                )
+                return 0
+            if req == backends.VIDIOC_G_FMT:
+                struct.pack_into(
+                    "<IIIIII", buf, backends._V4L2_FMT_UNION_OFFSET,
+                    4, 2, fourcc_yuyv, 0, 8, len(frame),
+                )
+                return 0
+            if req == backends.VIDIOC_REQBUFS:
+                cnt = struct.unpack_from("<I", buf, 0)[0]
+                struct.pack_into("<I", buf, 0, cnt)
+                return 0
+            if req == backends.VIDIOC_QUERYBUF:
+                idx = struct.unpack_from("<I", buf, 0)[0]
+                struct.pack_into("<I", buf, backends._V4L2_BUF_M_OFFSET, idx * 4096)
+                struct.pack_into("<I", buf, backends._V4L2_BUF_LENGTH_OFFSET, 4096)
+                return 0
+            if req in (backends.VIDIOC_QBUF, backends.VIDIOC_STREAMON):
+                return 0
+            if req == backends.VIDIOC_DQBUF:
+                if state["dq_err"] is not None:
+                    raise state["dq_err"]
+                struct.pack_into("<I", buf, 0, 0)
+                struct.pack_into("<I", buf, 8, len(frame))
+                return 0
+            if req == backends.VIDIOC_STREAMOFF:
+                state["streamoff_calls"] += 1
+                return 0
+            raise AssertionError(f"Unexpected ioctl {req:#x}")
+
+        def fake_mmap_rt(*_a, **_kw):
+            mm = _FakeMmap(frame)
+            state["mmaps"].append(mm)
+            return mm
+
+        v = backends.V4L2Backend(device_path=node_path)
+        t0 = 1_766_198_400.0
+        with mock.patch("deck.lab.optical_probe.backends.os.open", return_value=501), \
+             mock.patch("deck.lab.optical_probe.backends.os.close", side_effect=state["closed_fds"].append), \
+             mock.patch("deck.lab.optical_probe.backends.fcntl.ioctl", side_effect=fake_ioctl_rt), \
+             mock.patch("deck.lab.optical_probe.backends.mmap.mmap", side_effect=fake_mmap_rt), \
+             mock.patch("deck.lab.optical_probe.backends.select.select", return_value=([501], [], [])):
+            s0 = v.read_sample(now=t0)
+            self.assertEqual(s0.status, STATUS_LIVE)
+
+            # EAGAIN -> read_timeout, stream remains open
+            state["dq_err"] = OSError(errno.EAGAIN, "Resource temporarily unavailable")
+            s_eagain = v.read_sample(now=t0 + 1.0)
+            self.assertEqual(s_eagain.status, STATUS_STANDBY)
+            self.assertIn("read_timeout", s_eagain.reason)
+            self.assertEqual(state["streamoff_calls"], 0)
+            self.assertEqual(state["closed_fds"], [])
+
+            # EBUSY -> full teardown (STREAMOFF + unmap + close)
+            state["dq_err"] = OSError(errno.EBUSY, "Device busy")
+            s_ebusy = v.read_sample(now=t0 + 2.0)
+            self.assertEqual(s_ebusy.status, STATUS_STANDBY)
+            self.assertEqual(s_ebusy.reason, optical_probe.REASON_CAMERA_BUSY)
+            self.assertEqual(state["streamoff_calls"], 1)
+            self.assertTrue(all(mm.closed for mm in state["mmaps"]))
+            self.assertEqual(state["closed_fds"], [501])
+
+        # Part B: When both READWRITE and STREAMING are advertised, prefer READWRITE
+        def fake_ioctl_both(_fd, req, buf, mutate=False):
+            if req == probe.VIDIOC_QUERYCAP:
+                caps = (
+                    probe.V4L2_CAP_VIDEO_CAPTURE
+                    | probe.V4L2_CAP_READWRITE
+                    | probe.V4L2_CAP_STREAMING
+                )
+                struct.pack_into(
+                    "<16s32s32sIII", buf, 0, b"both", b"cam", b"bus", 1,
+                    caps | probe.V4L2_CAP_DEVICE_CAPS, caps,
+                )
+                return 0
+            if req == backends.VIDIOC_G_FMT:
+                struct.pack_into(
+                    "<IIIIII", buf, backends._V4L2_FMT_UNION_OFFSET,
+                    4, 2, fourcc_yuyv, 0, 8, len(frame),
+                )
+                return 0
+            raise AssertionError(f"REQBUFS/streaming must not be used when READWRITE is present: {req:#x}")
+
+        v_both = backends.V4L2Backend(device_path=node_path)
+        with mock.patch("deck.lab.optical_probe.backends.os.open", return_value=502), \
+             mock.patch("deck.lab.optical_probe.backends.os.close"), \
+             mock.patch("deck.lab.optical_probe.backends.fcntl.ioctl", side_effect=fake_ioctl_both), \
+             mock.patch("deck.lab.optical_probe.backends.select.select", return_value=([502], [], [])), \
+             mock.patch("deck.lab.optical_probe.backends.os.read", return_value=frame):
+            s_rw = v_both.read_sample(now=t0)
+            v_both.close()
+        self.assertEqual(s_rw.status, STATUS_LIVE)
+        self.assertAlmostEqual(s_rw.mean_luma, 100.0, places=3)
 
     def test_auto_backend_sticky_latch_and_cooldown_reprobe(self) -> None:
         empty_dev = os.path.join(self.tmpdir, "empty_dev")

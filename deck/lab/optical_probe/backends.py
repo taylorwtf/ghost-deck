@@ -13,6 +13,7 @@ import fcntl
 import glob
 import json
 import math
+import mmap
 import os
 import select
 import stat
@@ -42,13 +43,33 @@ from deck.lab.optical_probe.metrics import (
 )
 from deck.lab.optical_probe.probe import VIDIOC_QUERYCAP, _parse_v4l2_capability
 
-# Linux V4L2 format ioctl helpers
+# Linux V4L2 format & MMAP streaming ioctl helpers
 V4L2_BUF_TYPE_VIDEO_CAPTURE = 1
+V4L2_MEMORY_MMAP = 1
+DEFAULT_V4L2_MMAP_BUFFERS = 2
+MAX_V4L2_MMAP_BUFFERS = 16
+
+_IS_64BIT = struct.calcsize("P") == 8
 # sizeof(struct v4l2_format) is 208 on 64-bit Linux (4-byte type + 4-byte pad + 200-byte union)
 # and 204 on 32-bit Linux.
-_V4L2_FMT_SIZE = 208 if struct.calcsize("P") == 8 else 204
-_V4L2_FMT_UNION_OFFSET = 8 if struct.calcsize("P") == 8 else 4
+_V4L2_FMT_SIZE = 208 if _IS_64BIT else 204
+_V4L2_FMT_UNION_OFFSET = 8 if _IS_64BIT else 4
 VIDIOC_G_FMT = (3 << 30) | (_V4L2_FMT_SIZE << 16) | (ord("V") << 8) | 4
+
+# sizeof(struct v4l2_requestbuffers) is 20 bytes on both 32-bit and 64-bit Linux.
+_V4L2_REQBUFS_SIZE = 20
+VIDIOC_REQBUFS = (3 << 30) | (_V4L2_REQBUFS_SIZE << 16) | (ord("V") << 8) | 8
+
+# sizeof(struct v4l2_buffer) is 88 bytes on 64-bit Linux and 68 bytes on 32-bit Linux.
+_V4L2_BUFFER_SIZE = 88 if _IS_64BIT else 68
+_V4L2_BUF_MEMORY_OFFSET = 60 if _IS_64BIT else 48
+_V4L2_BUF_M_OFFSET = 64 if _IS_64BIT else 52
+_V4L2_BUF_LENGTH_OFFSET = 72 if _IS_64BIT else 56
+VIDIOC_QUERYBUF = (3 << 30) | (_V4L2_BUFFER_SIZE << 16) | (ord("V") << 8) | 9
+VIDIOC_QBUF = (3 << 30) | (_V4L2_BUFFER_SIZE << 16) | (ord("V") << 8) | 15
+VIDIOC_DQBUF = (3 << 30) | (_V4L2_BUFFER_SIZE << 16) | (ord("V") << 8) | 17
+VIDIOC_STREAMON = (1 << 30) | (4 << 16) | (ord("V") << 8) | 18
+VIDIOC_STREAMOFF = (1 << 30) | (4 << 16) | (ord("V") << 8) | 19
 
 MAX_BRIDGE_FILE_BYTES = 512 * 1024  # 512 KiB safety ceiling for bridge JSON
 DEFAULT_BRIDGE_STALE_SEC = 30.0
@@ -117,6 +138,21 @@ def _video_node_sort_key(path: str) -> Tuple[int, int, str]:
     return (1, 0, path)
 
 
+def _pack_v4l2_buffer(index: int = 0) -> bytearray:
+    buf = bytearray(_V4L2_BUFFER_SIZE)
+    struct.pack_into("<II", buf, 0, index, V4L2_BUF_TYPE_VIDEO_CAPTURE)
+    struct.pack_into("<I", buf, _V4L2_BUF_MEMORY_OFFSET, V4L2_MEMORY_MMAP)
+    return buf
+
+
+def _unpack_v4l2_buffer(buf: bytes) -> Tuple[int, int, int, int]:
+    index = struct.unpack_from("<I", buf, 0)[0]
+    bytesused = struct.unpack_from("<I", buf, 8)[0]
+    offset = struct.unpack_from("<I", buf, _V4L2_BUF_M_OFFSET)[0]
+    length = struct.unpack_from("<I", buf, _V4L2_BUF_LENGTH_OFFSET)[0]
+    return index, bytesused, offset, length
+
+
 class BaseOpticalBackend:
     name: str = "none"
 
@@ -128,7 +164,7 @@ class BaseOpticalBackend:
 
 
 class V4L2Backend(BaseOpticalBackend):
-    """Direct V4L2 low-rate frame reader using stdlib ``fcntl.ioctl`` + ``os.read``."""
+    """Direct V4L2 low-rate frame reader using stdlib ``fcntl.ioctl`` + ``os.read`` or MMAP."""
 
     name = "v4l2"
 
@@ -147,6 +183,9 @@ class V4L2Backend(BaseOpticalBackend):
         self._fd: Optional[int] = None
         self._active_path: Optional[str] = None
         self._fmt_info: Optional[Tuple[int, int, str, int, int]] = None
+        self._io_mode: Optional[str] = None
+        self._mmap_buffers: List[Tuple[Any, int]] = []
+        self._streaming: bool = False
         self._prev_luma: Optional[List[float]] = None
         self._prev_frame_ts: Optional[float] = None
         self._prev_source: Optional[str] = None
@@ -168,37 +207,156 @@ class V4L2Backend(BaseOpticalBackend):
         candidates = self._candidate_device_paths()
         return candidates[0] if candidates else None
 
+    @staticmethod
+    def _cleanup_mmap_resources(
+        fd: Optional[int],
+        mapped: List[Tuple[Any, int]],
+        *,
+        streaming: bool = False,
+        release_reqbufs: bool = False,
+    ) -> None:
+        if fd is not None and streaming:
+            try:
+                stream_buf = bytearray(struct.pack("<I", V4L2_BUF_TYPE_VIDEO_CAPTURE))
+                fcntl.ioctl(fd, VIDIOC_STREAMOFF, stream_buf, True)
+            except OSError:
+                pass
+        for mm, _length in mapped:
+            try:
+                mm.close()
+            except (OSError, BufferError, ValueError):
+                pass
+        mapped.clear()
+        if fd is not None and release_reqbufs:
+            try:
+                req_buf = bytearray(_V4L2_REQBUFS_SIZE)
+                struct.pack_into(
+                    "<III", req_buf, 0, 0, V4L2_BUF_TYPE_VIDEO_CAPTURE, V4L2_MEMORY_MMAP
+                )
+                fcntl.ioctl(fd, VIDIOC_REQBUFS, req_buf, True)
+            except OSError:
+                pass
+
+    def _setup_mmap_stream(
+        self, fd: int
+    ) -> Tuple[Optional[List[Tuple[Any, int]]], str]:
+        mapped: List[Tuple[Any, int]] = []
+        reqbufs_done = False
+        streaming = False
+        try:
+            req_buf = bytearray(_V4L2_REQBUFS_SIZE)
+            struct.pack_into(
+                "<III",
+                req_buf,
+                0,
+                DEFAULT_V4L2_MMAP_BUFFERS,
+                V4L2_BUF_TYPE_VIDEO_CAPTURE,
+                V4L2_MEMORY_MMAP,
+            )
+            fcntl.ioctl(fd, VIDIOC_REQBUFS, req_buf, True)
+            reqbufs_done = True
+            actual_count = struct.unpack_from("<I", req_buf, 0)[0]
+            if actual_count < 1:
+                self._cleanup_mmap_resources(
+                    fd, mapped, streaming=False, release_reqbufs=False
+                )
+                return None, f"{REASON_V4L2_UNAVAILABLE}:mmap_no_buffers"
+            if actual_count > MAX_V4L2_MMAP_BUFFERS:
+                self._cleanup_mmap_resources(
+                    fd, mapped, streaming=False, release_reqbufs=True
+                )
+                return None, f"{REASON_V4L2_UNAVAILABLE}:mmap_too_many_buffers"
+
+            for idx in range(actual_count):
+                qbuf = _pack_v4l2_buffer(idx)
+                fcntl.ioctl(fd, VIDIOC_QUERYBUF, qbuf, True)
+                _, _, offset, length = _unpack_v4l2_buffer(qbuf)
+                if length <= 0 or length > MAX_V4L2_FRAME_BYTES:
+                    self._cleanup_mmap_resources(
+                        fd, mapped, streaming=False, release_reqbufs=True
+                    )
+                    return None, f"{REASON_V4L2_UNAVAILABLE}:mmap_invalid_buffer"
+                mm = mmap.mmap(
+                    fd,
+                    length,
+                    flags=mmap.MAP_SHARED,
+                    prot=mmap.PROT_READ,
+                    offset=offset,
+                )
+                mapped.append((mm, length))
+
+            for idx in range(actual_count):
+                qbuf = _pack_v4l2_buffer(idx)
+                fcntl.ioctl(fd, VIDIOC_QBUF, qbuf, True)
+
+            stream_buf = bytearray(struct.pack("<I", V4L2_BUF_TYPE_VIDEO_CAPTURE))
+            fcntl.ioctl(fd, VIDIOC_STREAMON, stream_buf, True)
+            streaming = True
+            return mapped, "OK"
+        except OSError as exc:
+            self._cleanup_mmap_resources(
+                fd, mapped, streaming=streaming, release_reqbufs=reqbufs_done
+            )
+            if exc.errno == errno.EBUSY:
+                return None, REASON_CAMERA_BUSY
+            err_name = errno.errorcode.get(exc.errno or 0, str(exc.errno))
+            return None, f"{REASON_V4L2_UNAVAILABLE}:{err_name}"
+        except ValueError:
+            self._cleanup_mmap_resources(
+                fd, mapped, streaming=streaming, release_reqbufs=reqbufs_done
+            )
+            return None, f"{REASON_V4L2_UNAVAILABLE}:mmap_failed"
+
     def _try_open_node(
         self, target: str
-    ) -> Tuple[Optional[int], Optional[Tuple[int, int, str, int, int]], str]:
+    ) -> Tuple[
+        Optional[int],
+        Optional[Tuple[int, int, str, int, int]],
+        Optional[str],
+        List[Tuple[Any, int]],
+        bool,
+        str,
+    ]:
         if not target or not os.path.exists(target):
-            return None, None, REASON_NO_CAMERA_NODES
+            return None, None, None, [], False, REASON_NO_CAMERA_NODES
 
+        fd: Optional[int] = None
         try:
-            fd = os.open(target, os.O_RDONLY | os.O_NONBLOCK)
+            fd = os.open(target, os.O_RDWR | os.O_NONBLOCK)
         except OSError as exc:
             if exc.errno in (errno.EACCES, errno.EPERM):
-                return None, None, REASON_PERMISSION_DENIED
-            if exc.errno == errno.EBUSY:
-                return None, None, REASON_CAMERA_BUSY
-            if exc.errno == errno.ENOENT:
-                return None, None, REASON_NO_CAMERA_NODES
-            return None, None, f"{REASON_V4L2_UNAVAILABLE}:{exc.errno}"
+                try:
+                    fd = os.open(target, os.O_RDONLY | os.O_NONBLOCK)
+                except OSError as exc2:
+                    exc = exc2
+                    fd = None
+            if fd is None:
+                if exc.errno in (errno.EACCES, errno.EPERM):
+                    return None, None, None, [], False, REASON_PERMISSION_DENIED
+                if exc.errno == errno.EBUSY:
+                    return None, None, None, [], False, REASON_CAMERA_BUSY
+                if exc.errno == errno.ENOENT:
+                    return None, None, None, [], False, REASON_NO_CAMERA_NODES
+                return None, None, None, [], False, f"{REASON_V4L2_UNAVAILABLE}:{exc.errno}"
 
-        # Verify V4L2 capture + read/write capabilities and query current pixel format
+        # Verify V4L2 capture + read/write or streaming capabilities and query pixel format
         cap_buf = bytearray(104)
         try:
             fcntl.ioctl(fd, VIDIOC_QUERYCAP, cap_buf, True)
             caps = _parse_v4l2_capability(bytes(cap_buf))
             if not caps or not caps.get("supports_video_capture"):
                 os.close(fd)
-                return None, None, f"{REASON_V4L2_UNAVAILABLE}:not_capture_device"
+                return None, None, None, [], False, f"{REASON_V4L2_UNAVAILABLE}:not_capture_device"
             if not caps.get("supports_single_plane_capture"):
                 os.close(fd)
-                return None, None, f"{REASON_V4L2_UNAVAILABLE}:mplane_only"
-            if not caps.get("supports_readwrite"):
+                return None, None, None, [], False, f"{REASON_V4L2_UNAVAILABLE}:mplane_only"
+            if caps.get("supports_readwrite"):
+                io_mode = "readwrite"
+            elif caps.get("supports_streaming"):
+                io_mode = "mmap"
+            else:
                 os.close(fd)
-                return None, None, f"{REASON_V4L2_UNAVAILABLE}:no_readwrite"
+                return None, None, None, [], False, f"{REASON_V4L2_UNAVAILABLE}:no_readwrite_or_streaming"
 
             fmt_buf = bytearray(_V4L2_FMT_SIZE)
             struct.pack_into("<I", fmt_buf, 0, V4L2_BUF_TYPE_VIDEO_CAPTURE)
@@ -209,7 +367,7 @@ class V4L2Backend(BaseOpticalBackend):
             fourcc = _fourcc_to_str(pixfmt)
             if width <= 0 or height <= 0:
                 os.close(fd)
-                return None, None, f"{REASON_V4L2_UNAVAILABLE}:invalid_dimensions"
+                return None, None, None, [], False, f"{REASON_V4L2_UNAVAILABLE}:invalid_dimensions"
             strided_size = bytesperline * height if bytesperline > 0 else 0
             read_size = min(
                 MAX_V4L2_FRAME_BYTES,
@@ -221,11 +379,21 @@ class V4L2Backend(BaseOpticalBackend):
             except OSError:
                 pass
             if exc.errno == errno.EBUSY:
-                return None, None, REASON_CAMERA_BUSY
+                return None, None, None, [], False, REASON_CAMERA_BUSY
             err_name = errno.errorcode.get(exc.errno or 0, str(exc.errno))
-            return None, None, f"{REASON_V4L2_UNAVAILABLE}:{err_name}"
+            return None, None, None, [], False, f"{REASON_V4L2_UNAVAILABLE}:{err_name}"
 
-        return fd, (width, height, fourcc, read_size, bytesperline), "OK"
+        if io_mode == "mmap":
+            mapped, mmap_reason = self._setup_mmap_stream(fd)
+            if mapped is None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                return None, None, None, [], False, mmap_reason
+            return fd, (width, height, fourcc, read_size, bytesperline), "mmap", mapped, True, "OK"
+
+        return fd, (width, height, fourcc, read_size, bytesperline), "readwrite", [], False, "OK"
 
     def _open_if_needed(self) -> Tuple[bool, str]:
         if self._fd is not None:
@@ -236,15 +404,35 @@ class V4L2Backend(BaseOpticalBackend):
 
         last_reason = REASON_NO_CAMERA_NODES
         for target in candidates:
-            fd, fmt_info, reason = self._try_open_node(target)
+            fd, fmt_info, io_mode, mapped, streaming, reason = self._try_open_node(target)
             if fd is not None and fmt_info is not None:
                 self._fd = fd
                 self._active_path = target
                 self._fmt_info = fmt_info
+                self._io_mode = io_mode
+                self._mmap_buffers = mapped
+                self._streaming = streaming
                 return True, "OK"
             last_reason = reason
 
         return False, last_reason
+
+    def _read_mmap_frame(self) -> bytes:
+        assert self._fd is not None
+        dq_buf = _pack_v4l2_buffer(0)
+        fcntl.ioctl(self._fd, VIDIOC_DQBUF, dq_buf, True)
+        buf_idx, bytesused, _offset, _buf_len = _unpack_v4l2_buffer(dq_buf)
+        if buf_idx >= len(self._mmap_buffers):
+            raise OSError(errno.EINVAL, "V4L2 DQBUF returned invalid buffer index")
+        mm, mapped_len = self._mmap_buffers[buf_idx]
+        if bytesused <= 0:
+            raw = b""
+        else:
+            copy_len = min(bytesused, mapped_len, MAX_V4L2_FRAME_BYTES)
+            raw = bytes(mm[:copy_len])
+        q_buf = _pack_v4l2_buffer(buf_idx)
+        fcntl.ioctl(self._fd, VIDIOC_QBUF, q_buf, True)
+        return raw
 
     def read_sample(self, now: Optional[float] = None) -> OpticalSample:
         ts = time.time() if now is None else float(now)
@@ -271,8 +459,20 @@ class V4L2Backend(BaseOpticalBackend):
                     backend=self.name,
                     source=self._active_path,
                 )
-            raw = os.read(self._fd, read_size)
+            if self._io_mode == "mmap":
+                raw = self._read_mmap_frame()
+            else:
+                raw = os.read(self._fd, read_size)
         except OSError as exc:
+            if self._io_mode == "mmap" and exc.errno == errno.EAGAIN:
+                self._reset_motion_history()
+                return OpticalSample(
+                    ts=ts,
+                    status=STATUS_STANDBY,
+                    reason=f"{REASON_V4L2_UNAVAILABLE}:read_timeout",
+                    backend=self.name,
+                    source=self._active_path,
+                )
             self.close()
             if exc.errno == errno.EBUSY:
                 return OpticalSample(
@@ -341,12 +541,22 @@ class V4L2Backend(BaseOpticalBackend):
         )
 
     def close(self) -> None:
-        if self._fd is not None:
+        fd = self._fd
+        had_mmap = bool(self._mmap_buffers) or self._streaming
+        self._cleanup_mmap_resources(
+            fd,
+            self._mmap_buffers,
+            streaming=self._streaming,
+            release_reqbufs=had_mmap,
+        )
+        self._streaming = False
+        if fd is not None:
             try:
-                os.close(self._fd)
+                os.close(fd)
             except OSError:
                 pass
             self._fd = None
+        self._io_mode = None
         self._fmt_info = None
         self._reset_motion_history()
 
