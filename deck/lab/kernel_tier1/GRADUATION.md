@@ -23,17 +23,43 @@ until all physical-hardware gates below pass with recorded artifacts.
 ## Gate 2 — Post-Boot Audit & Production Guard Integrity
 - Boot the repacked image on TB-X704V (via `fastboot boot` if supported,
   otherwise during a maintenance window with verified `stock_boot.img` backup).
-- Run `DECK_LAB_KERNEL_TIER1=1 python3 /root/deck/lab/kernel_tier1/audit_probe.py`.
+- Default production boots (`DECK_MOUNT_TIER1_FS=0`) mount full `sysfs` and
+  read-only `/sys/fs/pstore` into the chroot while keeping `debugfs`,
+  `tracefs`, `configfs`, and `/lib/modules` unmounted.
+- During a Tier-1 graduation window, enable opt-in chroot lab mounts by setting
+  `DECK_MOUNT_TIER1_FS=1` before running `boot/99-deck.sh` (or `prep()`), then
+  run the host-side Gate 2 wrapper from the Android root shell:
+  ```sh
+  DECK_LAB_KERNEL_TIER1=1 sh deck/lab/kernel_tier1/gate2_host_audit.sh
+  ```
 - **Pass criteria:**
-  - `audit_probe.py` reports `status == "PASS"`:
-    - All six Tier-1 Kconfig feature groups are `=y` in `/proc/config.gz` with
-      zero forbidden non-Tier-1 flags.
-    - `/proc/modules` is readable.
-    - `/proc/version` matches `vermagic` (`3.18.140-lineageos-gf21bb40e154a`).
-    - `/sys/fs/pstore` has zero new `console-ramoops*` / `dmesg-ramoops*` files.
-  - `a506_zap` GPU PIL status remains `OK_HEALTHY` (`boot/10-a506-zap-pil.sh:L711-L715`).
-  - `misc` BCB remains clean (`boot/bcb_hygiene.sh:L615-L620`).
-  - `deck_watchdog.sh`, `/dev/diag`, and `:8400` remain healthy.
+  - `gate2_host_audit.sh` exits `0` and emits `"status":"PASS"` only when both
+    stages pass:
+    - **Stage 1 (Android host guards):**
+      - `a506_zap` GPU PIL status in `/data/adb/a506_zap/pil_status` remains
+        `OK_HEALTHY` (`boot/10-a506-zap-pil.sh`).
+      - `misc` BCB 32-byte command field remains all-zero / clean
+        (`boot/bcb_hygiene.sh` read-only rules).
+      - Host `/sys/fs/pstore` is actively mounted as `pstore` with zero
+        `console-ramoops*` / `dmesg-ramoops*` crash files.
+    - **Stage 2 (Chroot `audit_probe.py`):**
+      - `DECK_LAB_KERNEL_TIER1=1 python3 /root/deck/lab/kernel_tier1/audit_probe.py`
+        exits `0` and reports `status == "PASS"`:
+        - All six Tier-1 Kconfig feature groups are `=y` in `/proc/config.gz`
+          with zero forbidden non-Tier-1 flags (stock kernels fail closed with
+          `STATE_FAIL` and exit `1`).
+        - `/proc/modules` is readable.
+        - `/proc/version` matches `vermagic` (`3.18.140-lineageos-gf21bb40e154a`).
+        - `/sys/fs/pstore` is actively mounted as `pstore` in `/proc/mounts`
+          (unmounted `pstore` fails closed with `PSTORE_NOT_MOUNTED` and exit `1`)
+          with zero `console-ramoops*` / `dmesg-ramoops*` files.
+        - Live Tier-1 interfaces are available: ftrace tracing directory,
+          `configfs`, `nf_tables`, and `/lib/modules`.
+        - Chroot-local production guards remain healthy: `deck_watchdog.sh` /
+          `deck_supervisor.py`, `/dev/diag`, and `:8400`.
+  - Note: Running `audit_probe.py` alone inside the chroot does not inspect
+    host-only `/data/adb/a506_zap/pil_status` or raw `misc` BCB unless those
+    paths are explicitly supplied via `--pil-status-file` / `--misc-device`.
 
 ---
 

@@ -179,6 +179,8 @@ EOF
 
 teardown_case() {
   PATH="$ORIG_PATH"
+  DECK_MOUNT_TIER1_FS=0
+  HOST_LIB_MODULES_SRC="/lib/modules"
   unset EDGE_CORE_DIR
 }
 
@@ -345,6 +347,10 @@ proc $CH/proc proc rw 0 0
 tmpfs $CH/dev tmpfs rw 0 0
 devpts $CH/dev/pts devpts rw 0 0
 tmpfs $CH/data/misc/wifi/sockets tmpfs rw 0 0
+/dev/block/system $CH/system ext4 ro 0 0
+tmpfs $CH/apex/com.android.runtime tmpfs ro 0 0
+sysfs $CH/sys sysfs rw,relatime 0 0
+pstore $CH/sys/fs/pstore pstore ro,relatime 0 0
 EOF
 cat > "$MOCK_BIN/mount" <<EOF
 #!/bin/sh
@@ -3283,6 +3289,161 @@ assert_not_contains "write error does not discard stderr" "no stderr" "$LOG_CONT
 chmod 644 "$USB_SRC/input_current_max"
 USB_SYSFS_SRC="/sys/class/power_supply/usb"
 USB_INPUT_CURRENT_MAX_UA=""
+teardown_case
+
+# ==============================================================================
+# 18. Read-only pstore & opt-in DECK_MOUNT_TIER1_FS=1 mounts in prep()
+# ==============================================================================
+# 18a. Default (DECK_MOUNT_TIER1_FS=0) mounts read-only pstore and skips Tier-1 lab mounts
+setup_case "pstore_ro_default_no_tier1"
+DECK_MOUNT_TIER1_FS=0
+HOST_MOD_SRC="$CASE_DIR/host_lib_modules"
+mkdir -p "$HOST_MOD_SRC"
+HOST_LIB_MODULES_SRC="$HOST_MOD_SRC"
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+for _arg in "\$@"; do _tgt="\$_arg"; done
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+case "\$_tgt" in
+  "$CH/sys") printf 'sysfs %s sysfs rw,relatime 0 0\n' "\$_tgt" >> "$PROC_MOUNTS" ;;
+  "$CH/sys/fs/pstore") printf 'pstore %s pstore ro,relatime 0 0\n' "\$_tgt" >> "$PROC_MOUNTS" ;;
+  *) printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS" ;;
+esac
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/mount"
+
+if prep; then
+  pass "prep() with DECK_MOUNT_TIER1_FS=0 succeeds"
+else
+  fail "prep() with DECK_MOUNT_TIER1_FS=0 succeeds" "returned non-zero: $MOUNT_ERR"
+fi
+MOUNT_LOG_CONTENT=$(cat "$STATE_DIR/mount.log")
+assert_contains "DECK_MOUNT_TIER1_FS=0 mounts pstore read-only" "-t pstore -o ro pstore $CH/sys/fs/pstore" "$MOUNT_LOG_CONTENT"
+assert_not_contains "DECK_MOUNT_TIER1_FS=0 skips debugfs" "$CH/sys/kernel/debug" "$MOUNT_LOG_CONTENT"
+assert_not_contains "DECK_MOUNT_TIER1_FS=0 skips tracefs" "$CH/sys/kernel/tracing" "$MOUNT_LOG_CONTENT"
+assert_not_contains "DECK_MOUNT_TIER1_FS=0 skips configfs" "$CH/sys/kernel/config" "$MOUNT_LOG_CONTENT"
+assert_not_contains "DECK_MOUNT_TIER1_FS=0 skips /lib/modules" "$CH/lib/modules" "$MOUNT_LOG_CONTENT"
+
+: > "$STATE_DIR/mount.log"
+if prep; then
+  pass "second prep() with DECK_MOUNT_TIER1_FS=0 is idempotent"
+else
+  fail "second prep() with DECK_MOUNT_TIER1_FS=0 is idempotent" "returned non-zero: $MOUNT_ERR"
+fi
+assert_eq "second prep() with DECK_MOUNT_TIER1_FS=0 invokes mount 0 times" "0" "$(wc -l < "$STATE_DIR/mount.log" | tr -d ' ')"
+teardown_case
+
+# 18b. Opt-in (DECK_MOUNT_TIER1_FS=1) mounts pstore (ro) + debugfs, tracefs, configfs, /lib/modules idempotently
+setup_case "tier1_opt_in_mounts_and_idempotent"
+DECK_MOUNT_TIER1_FS=1
+HOST_MOD_SRC="$CASE_DIR/host_lib_modules"
+mkdir -p "$HOST_MOD_SRC/3.18.140-lineageos-gf21bb40e154a"
+HOST_LIB_MODULES_SRC="$HOST_MOD_SRC"
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+for _arg in "\$@"; do _tgt="\$_arg"; done
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+case "\$_tgt" in
+  "$CH/sys") printf 'sysfs %s sysfs rw,relatime 0 0\n' "\$_tgt" >> "$PROC_MOUNTS" ;;
+  "$CH/sys/fs/pstore") printf 'pstore %s pstore ro,relatime 0 0\n' "\$_tgt" >> "$PROC_MOUNTS" ;;
+  "$CH/sys/kernel/debug") printf 'debugfs %s debugfs rw,relatime 0 0\n' "\$_tgt" >> "$PROC_MOUNTS" ;;
+  "$CH/sys/kernel/tracing") printf 'tracefs %s tracefs rw,relatime 0 0\n' "\$_tgt" >> "$PROC_MOUNTS" ;;
+  "$CH/sys/kernel/config") printf 'configfs %s configfs rw,relatime 0 0\n' "\$_tgt" >> "$PROC_MOUNTS" ;;
+  *) printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS" ;;
+esac
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/mount"
+
+if prep; then
+  pass "prep() with DECK_MOUNT_TIER1_FS=1 succeeds"
+else
+  fail "prep() with DECK_MOUNT_TIER1_FS=1 succeeds" "returned non-zero: $MOUNT_ERR"
+fi
+MOUNT_LOG_CONTENT=$(cat "$STATE_DIR/mount.log")
+assert_contains "DECK_MOUNT_TIER1_FS=1 mounts pstore read-only" "-t pstore -o ro pstore $CH/sys/fs/pstore" "$MOUNT_LOG_CONTENT"
+assert_contains "DECK_MOUNT_TIER1_FS=1 mounts debugfs" "-t debugfs debugfs $CH/sys/kernel/debug" "$MOUNT_LOG_CONTENT"
+assert_contains "DECK_MOUNT_TIER1_FS=1 mounts tracefs" "-t tracefs tracefs $CH/sys/kernel/tracing" "$MOUNT_LOG_CONTENT"
+assert_contains "DECK_MOUNT_TIER1_FS=1 mounts configfs" "-t configfs configfs $CH/sys/kernel/config" "$MOUNT_LOG_CONTENT"
+assert_contains "DECK_MOUNT_TIER1_FS=1 bind-mounts /lib/modules" "-o bind $HOST_MOD_SRC $CH/lib/modules" "$MOUNT_LOG_CONTENT"
+
+: > "$STATE_DIR/mount.log"
+if prep; then
+  pass "second prep() with DECK_MOUNT_TIER1_FS=1 is idempotent"
+else
+  fail "second prep() with DECK_MOUNT_TIER1_FS=1 is idempotent" "returned non-zero: $MOUNT_ERR"
+fi
+assert_eq "second prep() with DECK_MOUNT_TIER1_FS=1 invokes mount 0 times" "0" "$(wc -l < "$STATE_DIR/mount.log" | tr -d ' ')"
+teardown_case
+
+# 18c. Symlinked pstore and Tier-1 lab mount targets are refused without failing prep()
+setup_case "tier1_symlink_targets_refused"
+DECK_MOUNT_TIER1_FS=1
+HOST_MOD_SRC="$CASE_DIR/host_lib_modules"
+DECOY_DIR="$CASE_DIR/decoy_dir"
+mkdir -p "$HOST_MOD_SRC" "$DECOY_DIR" "$CH/sys/fs" "$CH/sys/kernel" "$CH/lib"
+ln -s "$DECOY_DIR" "$CH/sys/fs/pstore"
+ln -s "$DECOY_DIR" "$CH/sys/kernel/debug"
+ln -s "$DECOY_DIR" "$CH/sys/kernel/tracing"
+ln -s "$DECOY_DIR" "$CH/sys/kernel/config"
+ln -s "$DECOY_DIR" "$CH/lib/modules"
+HOST_LIB_MODULES_SRC="$HOST_MOD_SRC"
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+for _arg in "\$@"; do _tgt="\$_arg"; done
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/mount"
+
+if prep; then
+  pass "prep() stays healthy when pstore and Tier-1 targets are symlinks"
+else
+  fail "prep() stays healthy when pstore and Tier-1 targets are symlinks" "returned non-zero: $MOUNT_ERR"
+fi
+MOUNT_LOG_CONTENT=$(cat "$STATE_DIR/mount.log")
+LOG_CONTENT=$(cat "$HOST_LOG")
+assert_not_contains "symlink pstore target not mounted" "$CH/sys/fs/pstore" "$MOUNT_LOG_CONTENT"
+assert_not_contains "symlink debugfs target not mounted" "$CH/sys/kernel/debug" "$MOUNT_LOG_CONTENT"
+assert_not_contains "symlink tracefs target not mounted" "$CH/sys/kernel/tracing" "$MOUNT_LOG_CONTENT"
+assert_not_contains "symlink configfs target not mounted" "$CH/sys/kernel/config" "$MOUNT_LOG_CONTENT"
+assert_not_contains "symlink /lib/modules target not mounted" "$CH/lib/modules" "$MOUNT_LOG_CONTENT"
+assert_contains "symlink pstore refusal logged" "WARN optional mount refused: pstore target $CH/sys/fs/pstore" "$LOG_CONTENT"
+assert_contains "symlink debugfs refusal logged" "WARN optional mount refused: debugfs target $CH/sys/kernel/debug" "$LOG_CONTENT"
+assert_contains "symlink /lib/modules refusal logged" "WARN optional mount refused: lib/modules target $CH/lib/modules" "$LOG_CONTENT"
+teardown_case
+
+# 18d. Optional Tier-1 mount failures degrade gracefully without blocking prep()
+setup_case "tier1_optional_failures_degrade"
+DECK_MOUNT_TIER1_FS=1
+MOUNT_MAX_ATTEMPTS=2
+HOST_MOD_SRC="$CASE_DIR/host_lib_modules"
+mkdir -p "$HOST_MOD_SRC"
+HOST_LIB_MODULES_SRC="$HOST_MOD_SRC"
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+for _arg in "\$@"; do _tgt="\$_arg"; done
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+case "\$_tgt" in
+  "$CH/sys/fs/pstore"|"$CH/sys/kernel/debug"|"$CH/sys/kernel/tracing"|"$CH/sys/kernel/config"|"$CH/lib/modules")
+    printf 'ENODEV: filesystem unavailable\n' >&2
+    exit 19
+    ;;
+esac
+printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/mount"
+
+if prep; then
+  pass "prep() returns 0 when optional pstore and Tier-1 lab mounts fail"
+else
+  fail "prep() returns 0 when optional pstore and Tier-1 lab mounts fail" "returned non-zero: $MOUNT_ERR"
+fi
+LOG_CONTENT=$(cat "$HOST_LOG")
+assert_contains "failed optional Tier-1 mount logs degraded warning" "WARN optional mount degraded" "$LOG_CONTENT"
 teardown_case
 
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"

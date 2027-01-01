@@ -1451,5 +1451,110 @@ RC=$?
 assert_eq "rollback_boot accepts normal --backup-dir with trailing slash" "0" "$RC"
 assert_contains "rollback_boot trailing-slash normal --backup-dir status READY" "$OUT" '"status":"READY"'
 
+# ==============================================================================
+# 4. gate2_host_audit.sh tests
+# ==============================================================================
+G2_DIR="$TMPDIR_ROOT/gate2_host"
+G2_CHROOT="$G2_DIR/chroot"
+G2_PSTORE="$G2_DIR/host_pstore"
+G2_MOUNTS="$G2_DIR/proc_mounts"
+G2_PIL="$G2_DIR/pil_status"
+G2_MISC_CLEAN="$G2_DIR/misc_clean.bin"
+G2_MISC_DIRTY="$G2_DIR/misc_dirty.bin"
+mkdir -p "$G2_CHROOT" "$G2_PSTORE"
+
+printf 'status=OK_HEALTHY detail=/firmware/image\n' > "$G2_PIL"
+printf 'pstore %s pstore ro,relatime 0 0\n' "$G2_PSTORE" > "$G2_MOUNTS"
+dd if=/dev/zero of="$G2_MISC_CLEAN" bs=2048 count=1 2>/dev/null
+dd if=/dev/zero of="$G2_MISC_DIRTY" bs=2048 count=1 2>/dev/null
+printf 'boot-recovery' | dd of="$G2_MISC_DIRTY" bs=1 conv=notrunc 2>/dev/null
+
+cat > "$MOCK_BIN/mock_chroot_pass" <<'EOF'
+#!/bin/sh
+printf '{"status":"PASS","reason":"OK"}\n'
+exit 0
+EOF
+cat > "$MOCK_BIN/mock_chroot_fail" <<'EOF'
+#!/bin/sh
+printf '{"status":"FAIL","reason":"KCONFIG_TIER1_VALIDATION_FAILED"}\n'
+exit 1
+EOF
+chmod 755 "$MOCK_BIN/mock_chroot_pass" "$MOCK_BIN/mock_chroot_fail"
+
+# 4a. Opt-in disabled -> STANDBY exit 0
+OUT=$(sh "$LAB_DIR/gate2_host_audit.sh" \
+  --chroot-dir "$G2_CHROOT" --chroot-bin "$MOCK_BIN/mock_chroot_pass" \
+  --pil-status "$G2_PIL" --misc-device "$G2_MISC_CLEAN" \
+  --host-pstore-dir "$G2_PSTORE" --proc-mounts "$G2_MOUNTS")
+RC=$?
+assert_eq "gate2_host_audit opt-in disabled exits 0" "0" "$RC"
+assert_contains "gate2_host_audit opt-in disabled reports STANDBY" "$OUT" "STANDBY_OPT_IN_DISABLED"
+
+# 4b. Full PASS when host PIL, misc BCB, host pstore, and chroot audit_probe all PASS
+OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/gate2_host_audit.sh" \
+  --chroot-dir "$G2_CHROOT" --chroot-bin "$MOCK_BIN/mock_chroot_pass" \
+  --pil-status "$G2_PIL" --misc-device "$G2_MISC_CLEAN" \
+  --host-pstore-dir "$G2_PSTORE" --proc-mounts "$G2_MOUNTS")
+RC=$?
+assert_eq "gate2_host_audit full PASS exits 0" "0" "$RC"
+assert_contains "gate2_host_audit full PASS overall status" "$OUT" '"status":"PASS"'
+assert_contains "gate2_host_audit full PASS host_pil PASS" "$OUT" '"host_pil":{"status":"PASS"'
+assert_contains "gate2_host_audit full PASS host_misc_bcb PASS" "$OUT" '"host_misc_bcb":{"status":"PASS"'
+assert_contains "gate2_host_audit full PASS host_pstore PASS" "$OUT" '"host_pstore":{"status":"PASS"'
+assert_contains "gate2_host_audit full PASS chroot_audit PASS" "$OUT" '"chroot_audit":{"status":"PASS"'
+
+# 4c. Unhealthy PIL fails closed
+G2_PIL_BAD="$G2_DIR/pil_bad"
+printf 'status=FAIL_RESTORE detail=mismatch\n' > "$G2_PIL_BAD"
+OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/gate2_host_audit.sh" \
+  --chroot-dir "$G2_CHROOT" --chroot-bin "$MOCK_BIN/mock_chroot_pass" \
+  --pil-status "$G2_PIL_BAD" --misc-device "$G2_MISC_CLEAN" \
+  --host-pstore-dir "$G2_PSTORE" --proc-mounts "$G2_MOUNTS")
+RC=$?
+assert_eq "gate2_host_audit unhealthy PIL fails closed" "1" "$RC"
+assert_contains "gate2_host_audit unhealthy PIL reports FAIL" "$OUT" '"status":"FAIL"'
+assert_contains "gate2_host_audit unhealthy PIL detail" "$OUT" "PIL_STATUS_UNHEALTHY"
+
+# 4d. Dirty misc BCB (boot-recovery) fails closed
+OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/gate2_host_audit.sh" \
+  --chroot-dir "$G2_CHROOT" --chroot-bin "$MOCK_BIN/mock_chroot_pass" \
+  --pil-status "$G2_PIL" --misc-device "$G2_MISC_DIRTY" \
+  --host-pstore-dir "$G2_PSTORE" --proc-mounts "$G2_MOUNTS")
+RC=$?
+assert_eq "gate2_host_audit dirty misc BCB fails closed" "1" "$RC"
+assert_contains "gate2_host_audit dirty misc BCB detail" "$OUT" "BCB_COMMAND_NONZERO"
+
+# 4e. Unmounted host pstore fails closed
+G2_MOUNTS_EMPTY="$G2_DIR/proc_mounts_empty"
+: > "$G2_MOUNTS_EMPTY"
+OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/gate2_host_audit.sh" \
+  --chroot-dir "$G2_CHROOT" --chroot-bin "$MOCK_BIN/mock_chroot_pass" \
+  --pil-status "$G2_PIL" --misc-device "$G2_MISC_CLEAN" \
+  --host-pstore-dir "$G2_PSTORE" --proc-mounts "$G2_MOUNTS_EMPTY")
+RC=$?
+assert_eq "gate2_host_audit unmounted host pstore fails closed" "1" "$RC"
+assert_contains "gate2_host_audit unmounted host pstore detail" "$OUT" "PSTORE_NOT_MOUNTED"
+
+# 4f. Host pstore with ramoops artifact fails closed
+printf 'panic log\n' > "$G2_PSTORE/console-ramoops-0"
+OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/gate2_host_audit.sh" \
+  --chroot-dir "$G2_CHROOT" --chroot-bin "$MOCK_BIN/mock_chroot_pass" \
+  --pil-status "$G2_PIL" --misc-device "$G2_MISC_CLEAN" \
+  --host-pstore-dir "$G2_PSTORE" --proc-mounts "$G2_MOUNTS")
+RC=$?
+rm -f "$G2_PSTORE/console-ramoops-0"
+assert_eq "gate2_host_audit host pstore crash artifact fails closed" "1" "$RC"
+assert_contains "gate2_host_audit host pstore crash artifact detail" "$OUT" "PSTORE_CRASH_ARTIFACTS:1"
+
+# 4g. Chroot audit_probe failure fails closed even when all host guards PASS
+OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/gate2_host_audit.sh" \
+  --chroot-dir "$G2_CHROOT" --chroot-bin "$MOCK_BIN/mock_chroot_fail" \
+  --pil-status "$G2_PIL" --misc-device "$G2_MISC_CLEAN" \
+  --host-pstore-dir "$G2_PSTORE" --proc-mounts "$G2_MOUNTS")
+RC=$?
+assert_eq "gate2_host_audit chroot failure fails closed" "1" "$RC"
+assert_contains "gate2_host_audit chroot failure reports FAIL" "$OUT" '"status":"FAIL"'
+assert_contains "gate2_host_audit chroot failure detail" "$OUT" "CHROOT_AUDIT_EXIT_1"
+
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

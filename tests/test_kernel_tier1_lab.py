@@ -11,6 +11,7 @@ import json
 import os
 import shutil
 import signal
+import socket
 import struct
 import subprocess
 import sys
@@ -432,11 +433,19 @@ class TestAuditProbeAndIsolation(unittest.TestCase):
             kernel_tier1.ENV_OPT_IN: "1",
             runtime.ENV_RUNTIME_ROOT: str(self.runtime_root),
         }
+        self._deck_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._deck_sock.bind(("127.0.0.1", 0))
+        self._deck_sock.listen(64)
+        self._deck_port = self._deck_sock.getsockname()[1]
 
     def tearDown(self) -> None:
+        try:
+            self._deck_sock.close()
+        except OSError:
+            pass
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 
-    def _create_passing_proc_tree(self) -> tuple[Path, Path, Path, Path]:
+    def _create_passing_audit_kwargs(self) -> dict[str, object]:
         cfg_gz = self.tmpdir / "config.gz"
         frag_text = kernel_tier1.DEFAULT_FRAGMENT_PATH.read_text(encoding="utf-8")
         cfg_gz.write_bytes(gzip.compress(frag_text.encode("utf-8")))
@@ -456,8 +465,77 @@ class TestAuditProbeAndIsolation(unittest.TestCase):
         )
 
         pstore = self.tmpdir / "pstore"
-        pstore.mkdir()
-        return cfg_gz, modules, version, pstore
+        pstore.mkdir(exist_ok=True)
+
+        tracing = self.tmpdir / "tracing"
+        (tracing / "events").mkdir(parents=True, exist_ok=True)
+        (tracing / "available_tracers").write_text("function function_graph nop\n", encoding="utf-8")
+
+        configfs = self.tmpdir / "configfs"
+        configfs.mkdir(exist_ok=True)
+
+        lib_modules = self.tmpdir / "lib_modules"
+        (lib_modules / "3.18.140-lineageos-gf21bb40e154a").mkdir(parents=True, exist_ok=True)
+
+        nf_tables = self.tmpdir / "nf_tables"
+        nf_tables.mkdir(exist_ok=True)
+
+        proc_root = self.tmpdir / "proc_root"
+        (proc_root / "1234").mkdir(parents=True, exist_ok=True)
+        (proc_root / "1234" / "cmdline").write_bytes(b"/bin/sh\x00/root/deck/deck_watchdog.sh\x00")
+
+        diag_dev = self.tmpdir / "diag_dev"
+        diag_dev.write_bytes(b"")
+
+        proc_mounts = self.tmpdir / "proc_mounts"
+        proc_mounts.write_text(
+            f"pstore {pstore} pstore ro,relatime 0 0\n"
+            f"tracefs {tracing} tracefs rw,relatime 0 0\n"
+            f"configfs {configfs} configfs rw,relatime 0 0\n",
+            encoding="utf-8",
+        )
+
+        return {
+            "config_gz_path": cfg_gz,
+            "modules_path": modules,
+            "version_path": version,
+            "pstore_dir": pstore,
+            "proc_mounts_path": proc_mounts,
+            "tracing_dir": tracing,
+            "configfs_dir": configfs,
+            "lib_modules_dir": lib_modules,
+            "nf_tables_path": nf_tables,
+            "proc_root": proc_root,
+            "diag_device_path": diag_dev,
+            "deck_host": "127.0.0.1",
+            "deck_port": self._deck_port,
+        }
+
+    def _audit_cli_args(self, kwargs: dict[str, object]) -> list[str]:
+        return [
+            "--config-gz", str(kwargs["config_gz_path"]),
+            "--modules", str(kwargs["modules_path"]),
+            "--version", str(kwargs["version_path"]),
+            "--pstore-dir", str(kwargs["pstore_dir"]),
+            "--proc-mounts", str(kwargs["proc_mounts_path"]),
+            "--tracing-dir", str(kwargs["tracing_dir"]),
+            "--configfs-dir", str(kwargs["configfs_dir"]),
+            "--lib-modules-dir", str(kwargs["lib_modules_dir"]),
+            "--nf-tables-path", str(kwargs["nf_tables_path"]),
+            "--proc-root", str(kwargs["proc_root"]),
+            "--diag-device", str(kwargs["diag_device_path"]),
+            "--deck-host", str(kwargs["deck_host"]),
+            "--deck-port", str(kwargs["deck_port"]),
+        ]
+
+    def _create_passing_proc_tree(self) -> tuple[Path, Path, Path, Path]:
+        kw = self._create_passing_audit_kwargs()
+        return (
+            kw["config_gz_path"],  # type: ignore[return-value]
+            kw["modules_path"],  # type: ignore[return-value]
+            kw["version_path"],  # type: ignore[return-value]
+            kw["pstore_dir"],  # type: ignore[return-value]
+        )
 
     def test_opt_in_disabled_returns_standby(self) -> None:
         report = audit_probe.run_audit(env={})
@@ -640,20 +718,19 @@ class TestAuditProbeAndIsolation(unittest.TestCase):
         )
 
     def test_full_passing_audit_writes_report_and_rotating_jsonl(self) -> None:
-        cfg_gz, modules, version, pstore = self._create_passing_proc_tree()
-        report = audit_probe.run_audit(
-            env=self.env_on,
-            config_gz_path=cfg_gz,
-            modules_path=modules,
-            version_path=version,
-            pstore_dir=pstore,
-        )
+        kw = self._create_passing_audit_kwargs()
+        report = audit_probe.run_audit(env=self.env_on, **kw)  # type: ignore[arg-type]
         self.assertEqual(report["status"], "PASS", report)
         self.assertEqual(report["reason"], "OK")
         self.assertTrue(report["kconfig"]["ok"])
         self.assertEqual(report["modules"]["module_count"], 2)
         self.assertTrue(report["version"]["vermagic_match"])
+        self.assertTrue(report["pstore"]["mounted"])
         self.assertTrue(report["pstore"]["clean"])
+        self.assertTrue(report["tier1_interfaces"]["ok"])
+        self.assertTrue(report["production_guards"]["ok"])
+        self.assertNotIn("pil_status", report["production_guards"])
+        self.assertNotIn("misc_bcb", report["production_guards"])
 
         latest = self.runtime_root / "kernel_tier1" / "latest_audit.json"
         history = self.runtime_root / "kernel_tier1" / "audit_history.jsonl"
@@ -662,9 +739,12 @@ class TestAuditProbeAndIsolation(unittest.TestCase):
         lines = [json.loads(l) for l in history.read_text(encoding="utf-8").splitlines() if l.strip()]
         self.assertEqual(len(lines), 1)
         self.assertEqual(lines[0]["status"], "PASS")
+        self.assertTrue(lines[0]["pstore_mounted"])
 
     def test_audit_probe_fails_when_module_unload_missing(self) -> None:
-        cfg_gz, modules, version, pstore = self._create_passing_proc_tree()
+        kw = self._create_passing_audit_kwargs()
+        cfg_gz = kw["config_gz_path"]
+        assert isinstance(cfg_gz, Path)
         frag_text = kernel_tier1.DEFAULT_FRAGMENT_PATH.read_text(encoding="utf-8")
         cfg_gz.write_bytes(
             gzip.compress(
@@ -673,35 +753,28 @@ class TestAuditProbeAndIsolation(unittest.TestCase):
                 ).encode("utf-8")
             )
         )
-        report = audit_probe.run_audit(
-            env=self.env_on,
-            config_gz_path=cfg_gz,
-            modules_path=modules,
-            version_path=version,
-            pstore_dir=pstore,
-        )
+        report = audit_probe.run_audit(env=self.env_on, **kw)  # type: ignore[arg-type]
         self.assertEqual(report["status"], "FAIL")
         self.assertIn("KCONFIG_TIER1_VALIDATION_FAILED", report["failures"])
         self.assertIn("CONFIG_MODULE_UNLOAD=n", report["kconfig"]["missing_or_disabled"])
 
     def test_pstore_crash_artifact_and_vermagic_mismatch_fail(self) -> None:
-        cfg_gz, modules, version, pstore = self._create_passing_proc_tree()
+        kw = self._create_passing_audit_kwargs()
+        pstore = kw["pstore_dir"]
+        version = kw["version_path"]
+        assert isinstance(pstore, Path) and isinstance(version, Path)
         (pstore / "console-ramoops-0").write_text("Kernel panic - not syncing\n", encoding="utf-8")
         version.write_text("Linux version 4.9.337-other (gcc) #1 SMP\n", encoding="utf-8")
 
-        report = audit_probe.run_audit(
-            env=self.env_on,
-            config_gz_path=cfg_gz,
-            modules_path=modules,
-            version_path=version,
-            pstore_dir=pstore,
-        )
+        report = audit_probe.run_audit(env=self.env_on, **kw)  # type: ignore[arg-type]
         self.assertEqual(report["status"], "FAIL")
         self.assertIn("VERMAGIC_MISMATCH", report["failures"])
         self.assertIn("PSTORE_CRASH_ARTIFACTS:1", report["failures"])
 
     def test_build_manifest_vermagic_parity_pass_and_mismatch(self) -> None:
-        cfg_gz, modules, version, pstore = self._create_passing_proc_tree()
+        kw = self._create_passing_audit_kwargs()
+        version = kw["version_path"]
+        assert isinstance(version, Path)
         custom_release = "3.18.140-lineageos-g1234abcd5678"
         manifest = self.tmpdir / "build_manifest.json"
         manifest.write_text(
@@ -723,11 +796,8 @@ class TestAuditProbeAndIsolation(unittest.TestCase):
 
         report = audit_probe.run_audit(
             env=self.env_on,
-            config_gz_path=cfg_gz,
-            modules_path=modules,
-            version_path=version,
-            pstore_dir=pstore,
             build_manifest_path=manifest,
+            **kw,  # type: ignore[arg-type]
         )
         self.assertEqual(report["status"], "PASS", report)
         self.assertTrue(report["version"]["vermagic_match"])
@@ -741,11 +811,8 @@ class TestAuditProbeAndIsolation(unittest.TestCase):
         )
         report_mismatch = audit_probe.run_audit(
             env=self.env_on,
-            config_gz_path=cfg_gz,
-            modules_path=modules,
-            version_path=version,
-            pstore_dir=pstore,
             build_manifest_path=manifest,
+            **kw,  # type: ignore[arg-type]
         )
         self.assertEqual(report_mismatch["status"], "FAIL")
         self.assertIn("VERMAGIC_MISMATCH", report_mismatch["failures"])
@@ -882,19 +949,12 @@ class TestAuditProbeAndIsolation(unittest.TestCase):
         self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
 
     def test_cli_defaults_to_expected_kernel_release_without_manifest(self) -> None:
-        cfg_gz, modules, version, pstore = self._create_passing_proc_tree()
+        kw = self._create_passing_audit_kwargs()
         proc = subprocess.run(
             [
                 sys.executable,
                 str(REPO_ROOT / "deck" / "lab" / "kernel_tier1" / "audit_probe.py"),
-                "--config-gz",
-                str(cfg_gz),
-                "--modules",
-                str(modules),
-                "--version",
-                str(version),
-                "--pstore-dir",
-                str(pstore),
+                *self._audit_cli_args(kw),
                 "--compact",
             ],
             capture_output=True,
@@ -926,7 +986,7 @@ class TestAuditProbeAndIsolation(unittest.TestCase):
         self.assertEqual(report["reason"], runtime.STANDBY_LOCK_CONTENDED)
 
     def test_fifo_inputs_fail_fast_and_release_audit_lock(self) -> None:
-        cfg_gz, modules, version, pstore = self._create_passing_proc_tree()
+        base_kw = self._create_passing_audit_kwargs()
         fifo = self.tmpdir / "audit_input.fifo"
         os.mkfifo(fifo)
 
@@ -938,13 +998,7 @@ class TestAuditProbeAndIsolation(unittest.TestCase):
         ]
         for label, override, extract_err in cases:
             with self.subTest(target=label):
-                kwargs: dict[str, object] = {
-                    "env": self.env_on,
-                    "config_gz_path": cfg_gz,
-                    "modules_path": modules,
-                    "version_path": version,
-                    "pstore_dir": pstore,
-                }
+                kwargs: dict[str, object] = {"env": self.env_on, **base_kw}
                 kwargs.update(override)
                 t0 = time.monotonic()
                 report = audit_probe.run_audit(**kwargs)  # type: ignore[arg-type]
@@ -954,17 +1008,11 @@ class TestAuditProbeAndIsolation(unittest.TestCase):
                 self.assertLess(elapsed, 0.1)
 
                 # Confirm LabInstanceLock was released cleanly (subsequent run passes)
-                followup = audit_probe.run_audit(
-                    env=self.env_on,
-                    config_gz_path=cfg_gz,
-                    modules_path=modules,
-                    version_path=version,
-                    pstore_dir=pstore,
-                )
+                followup = audit_probe.run_audit(env=self.env_on, **base_kw)  # type: ignore[arg-type]
                 self.assertEqual(followup["status"], "PASS", followup)
 
     def test_oversized_audit_inputs_return_file_too_large_and_release_lock(self) -> None:
-        cfg_gz, modules, version, pstore = self._create_passing_proc_tree()
+        base_kw = self._create_passing_audit_kwargs()
         oversized = self.tmpdir / "oversized.txt"
         oversized.write_bytes(b"")
         os.truncate(oversized, audit_probe.MAX_PROC_TEXT_BYTES + 1)
@@ -976,29 +1024,17 @@ class TestAuditProbeAndIsolation(unittest.TestCase):
         ]
         for label, override, extract_err in cases:
             with self.subTest(target=label):
-                kwargs: dict[str, object] = {
-                    "env": self.env_on,
-                    "config_gz_path": cfg_gz,
-                    "modules_path": modules,
-                    "version_path": version,
-                    "pstore_dir": pstore,
-                }
+                kwargs: dict[str, object] = {"env": self.env_on, **base_kw}
                 kwargs.update(override)
                 report = audit_probe.run_audit(**kwargs)  # type: ignore[arg-type]
                 self.assertEqual(report["status"], "FAIL", report)
                 self.assertTrue(str(extract_err(report)).startswith("FILE_TOO_LARGE:"), report)
 
-                followup = audit_probe.run_audit(
-                    env=self.env_on,
-                    config_gz_path=cfg_gz,
-                    modules_path=modules,
-                    version_path=version,
-                    pstore_dir=pstore,
-                )
+                followup = audit_probe.run_audit(env=self.env_on, **base_kw)  # type: ignore[arg-type]
                 self.assertEqual(followup["status"], "PASS", followup)
 
     def test_procfs_zero_size_files_succeed_in_audit_probe(self) -> None:
-        cfg_gz, modules, version, pstore = self._create_passing_proc_tree()
+        kw = self._create_passing_audit_kwargs()
         real_fstat = os.fstat
 
         def _fake_procfs_fstat(fd: int) -> object:
@@ -1008,13 +1044,7 @@ class TestAuditProbeAndIsolation(unittest.TestCase):
             )
 
         with mock.patch.object(runtime.os, "fstat", side_effect=_fake_procfs_fstat):
-            report = audit_probe.run_audit(
-                env=self.env_on,
-                config_gz_path=cfg_gz,
-                modules_path=modules,
-                version_path=version,
-                pstore_dir=pstore,
-            )
+            report = audit_probe.run_audit(env=self.env_on, **kw)  # type: ignore[arg-type]
         self.assertEqual(report["status"], "PASS", report)
         self.assertTrue(report["kconfig"]["ok"])
         self.assertEqual(report["modules"]["module_count"], 2)
@@ -1025,6 +1055,125 @@ class TestAuditProbeAndIsolation(unittest.TestCase):
             self.assertTrue(real_ver["present"], real_ver)
             self.assertIsNone(real_ver["error"], real_ver)
             self.assertIsNotNone(real_ver["detected_release"], real_ver)
+
+    def test_unmounted_pstore_fails_closed_with_pstore_not_mounted(self) -> None:
+        kw = self._create_passing_audit_kwargs()
+        empty_mounts = self.tmpdir / "empty_mounts"
+        empty_mounts.write_text(
+            f"tracefs {kw['tracing_dir']} tracefs rw,relatime 0 0\n"
+            f"configfs {kw['configfs_dir']} configfs rw,relatime 0 0\n",
+            encoding="utf-8",
+        )
+        kw["proc_mounts_path"] = empty_mounts
+        report = audit_probe.run_audit(env=self.env_on, **kw)  # type: ignore[arg-type]
+        self.assertEqual(report["status"], "FAIL", report)
+        self.assertFalse(report["pstore"]["mounted"])
+        self.assertFalse(report["pstore"]["clean"])
+        self.assertEqual(report["pstore"]["error"], "PSTORE_NOT_MOUNTED")
+        self.assertIn("PSTORE_NOT_MOUNTED", report["failures"])
+
+        buf = io.StringIO()
+        with mock.patch.dict(os.environ, self.env_on, clear=False):
+            with contextlib.redirect_stdout(buf):
+                rc = audit_probe.main([*self._audit_cli_args(kw), "--compact"])
+        self.assertEqual(rc, 1, buf.getvalue())
+        self.assertEqual(json.loads(buf.getvalue())["status"], "FAIL")
+
+    def test_stock_kernel_fails_closed_even_when_proc_modules_missing(self) -> None:
+        kw = self._create_passing_audit_kwargs()
+        stock_cfg = self.tmpdir / "stock_config.gz"
+        stock_cfg.write_bytes(
+            gzip.compress(
+                b"# CONFIG_MODULES is not set\n"
+                b"# CONFIG_FUNCTION_TRACER is not set\n"
+                b"# CONFIG_NF_TABLES is not set\n"
+                b"# CONFIG_USB_CONFIGFS is not set\n"
+            )
+        )
+        kw["config_gz_path"] = stock_cfg
+        kw["modules_path"] = self.tmpdir / "missing_proc_modules"
+
+        report = audit_probe.run_audit(env=self.env_on, **kw)  # type: ignore[arg-type]
+        self.assertEqual(report["status"], "FAIL", report)
+        self.assertEqual(report["reason"], "KCONFIG_TIER1_VALIDATION_FAILED")
+        self.assertIn("KCONFIG_TIER1_VALIDATION_FAILED", report["failures"])
+
+        buf = io.StringIO()
+        with mock.patch.dict(os.environ, self.env_on, clear=False):
+            with contextlib.redirect_stdout(buf):
+                rc = audit_probe.main([*self._audit_cli_args(kw), "--compact"])
+        self.assertEqual(rc, 1, buf.getvalue())
+        self.assertEqual(json.loads(buf.getvalue())["status"], "FAIL")
+
+    def test_missing_tier1_interfaces_fail_closed(self) -> None:
+        cases = [
+            ("ftrace", {"tracing_dir": self.tmpdir / "missing_tracing"}, "TIER1_INTERFACE_FTRACE_MISSING"),
+            ("configfs", {"configfs_dir": self.tmpdir / "missing_configfs"}, "TIER1_INTERFACE_CONFIGFS_MISSING"),
+            ("nf_tables", {"nf_tables_path": self.tmpdir / "missing_nf_tables"}, "TIER1_INTERFACE_NF_TABLES_MISSING"),
+            ("lib_modules", {"lib_modules_dir": self.tmpdir / "missing_lib_modules"}, "TIER1_INTERFACE_LIB_MODULES_MISSING"),
+        ]
+        for label, override, expected_failure in cases:
+            with self.subTest(interface=label):
+                kw = self._create_passing_audit_kwargs()
+                kw.update(override)
+                report = audit_probe.run_audit(env=self.env_on, **kw)  # type: ignore[arg-type]
+                self.assertEqual(report["status"], "FAIL", report)
+                self.assertFalse(report["tier1_interfaces"]["ok"])
+                self.assertIn(expected_failure, report["failures"])
+
+    def test_failing_production_guards_fail_closed(self) -> None:
+        empty_proc = self.tmpdir / "empty_proc"
+        empty_proc.mkdir(exist_ok=True)
+        # Find an unbound ephemeral port
+        closed_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        closed_sock.bind(("127.0.0.1", 0))
+        closed_port = closed_sock.getsockname()[1]
+        closed_sock.close()
+
+        cases = [
+            ("watchdog", {"proc_root": empty_proc}, "PROD_GUARD_WATCHDOG_FAILED"),
+            ("diag", {"diag_device_path": self.tmpdir / "missing_diag"}, "PROD_GUARD_DIAG_FAILED"),
+            ("port_8400", {"deck_port": closed_port}, "PROD_GUARD_PORT_8400_FAILED"),
+        ]
+        for label, override, expected_failure in cases:
+            with self.subTest(guard=label):
+                kw = self._create_passing_audit_kwargs()
+                kw.update(override)
+                report = audit_probe.run_audit(env=self.env_on, **kw)  # type: ignore[arg-type]
+                self.assertEqual(report["status"], "FAIL", report)
+                self.assertFalse(report["production_guards"]["ok"])
+                self.assertIn(expected_failure, report["failures"])
+
+    def test_optional_host_guards_only_checked_when_explicitly_passed(self) -> None:
+        kw = self._create_passing_audit_kwargs()
+        pil_ok = self.tmpdir / "pil_ok"
+        pil_ok.write_text("status=OK_HEALTHY detail=/firmware/image\n", encoding="utf-8")
+        misc_ok = self.tmpdir / "misc_ok"
+        misc_ok.write_bytes(b"\x00" * 2048)
+
+        report_ok = audit_probe.run_audit(
+            env=self.env_on,
+            pil_status_path=pil_ok,
+            misc_device_path=misc_ok,
+            **kw,  # type: ignore[arg-type]
+        )
+        self.assertEqual(report_ok["status"], "PASS", report_ok)
+        self.assertTrue(report_ok["production_guards"]["pil_status"]["ok"])
+        self.assertTrue(report_ok["production_guards"]["misc_bcb"]["ok"])
+
+        pil_bad = self.tmpdir / "pil_bad"
+        pil_bad.write_text("status=FAIL_RESTORE detail=bad\n", encoding="utf-8")
+        misc_bad = self.tmpdir / "misc_bad"
+        misc_bad.write_bytes(b"boot-recovery\x00" + b"\x00" * (2048 - 14))
+        report_bad = audit_probe.run_audit(
+            env=self.env_on,
+            pil_status_path=pil_bad,
+            misc_device_path=misc_bad,
+            **kw,  # type: ignore[arg-type]
+        )
+        self.assertEqual(report_bad["status"], "FAIL", report_bad)
+        self.assertIn("PROD_GUARD_PIL_STATUS_FAILED", report_bad["failures"])
+        self.assertIn("PROD_GUARD_MISC_BCB_FAILED", report_bad["failures"])
 
     def test_default_runtime_paths_under_data_local_lab(self) -> None:
         for path_val in (
@@ -1059,7 +1208,8 @@ class TestAuditProbeAndIsolation(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, f"{script}: {proc.stderr}")
 
     def test_report_write_error_on_readonly_dir_and_file_parent_emits_stdout_json(self) -> None:
-        cfg_gz, modules, version, pstore = self._create_passing_proc_tree()
+        kw = self._create_passing_audit_kwargs()
+        cli_base = self._audit_cli_args(kw)
 
         # Case 1: PermissionError during tempfile.mkstemp (works even under UID 0)
         ro_dir = self.tmpdir / "ro_audit_dir"
@@ -1075,14 +1225,7 @@ class TestAuditProbeAndIsolation(unittest.TestCase):
                 with contextlib.redirect_stdout(buf):
                     rc = audit_probe.main(
                         [
-                            "--config-gz",
-                            str(cfg_gz),
-                            "--modules",
-                            str(modules),
-                            "--version",
-                            str(version),
-                            "--pstore-dir",
-                            str(pstore),
+                            *cli_base,
                             "--report-path",
                             str(ro_report),
                             "--compact",
@@ -1108,14 +1251,7 @@ class TestAuditProbeAndIsolation(unittest.TestCase):
                     with contextlib.redirect_stdout(buf_ro):
                         rc_ro = audit_probe.main(
                             [
-                                "--config-gz",
-                                str(cfg_gz),
-                                "--modules",
-                                str(modules),
-                                "--version",
-                                str(version),
-                                "--pstore-dir",
-                                str(pstore),
+                                *cli_base,
                                 "--report-path",
                                 str(real_ro_report),
                                 "--compact",
@@ -1140,14 +1276,7 @@ class TestAuditProbeAndIsolation(unittest.TestCase):
             with contextlib.redirect_stdout(buf_blocked):
                 rc_blocked = audit_probe.main(
                     [
-                        "--config-gz",
-                        str(cfg_gz),
-                        "--modules",
-                        str(modules),
-                        "--version",
-                        str(version),
-                        "--pstore-dir",
-                        str(pstore),
+                        *cli_base,
                         "--report-path",
                         str(blocked_report),
                         "--compact",

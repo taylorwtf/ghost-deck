@@ -48,6 +48,8 @@ USB_INPUT_CURRENT_MAX_UA="${USB_INPUT_CURRENT_MAX_UA:-}"
 WIFISCAN_PKG_DIR="${WIFISCAN_PKG_DIR:-/data/data/com.local.wifiscan}"
 WIFISCAN_SRC="${WIFISCAN_SRC:-}"
 WIFISCAN_DST="${WIFISCAN_DST:-}"
+DECK_MOUNT_TIER1_FS="${DECK_MOUNT_TIER1_FS:-0}"
+HOST_LIB_MODULES_SRC="${HOST_LIB_MODULES_SRC:-/lib/modules}"
 TRUST_ERR=""
 MOUNT_ERR=""
 
@@ -1805,6 +1807,68 @@ prep() {
         boot_log "[BOOT] WARN optional mount degraded: failed to create $_bat_dst (rc=$_prep_mkdir_rc: ${_prep_mkdir_err:-no stderr})"
       else
         mount_with_retry "$_bat_dst" optional -o bind "$_bat_src" "$_bat_dst" || true
+      fi
+    fi
+  fi
+
+  # 8c. Read-only pstore mount (optional; unconditional whenever full sysfs is mounted)
+  if [ "$_sysfs_mounted" -eq 1 ]; then
+    _pstore_dst="$CH/sys/fs/pstore"
+    if ! _check_mount_target_not_symlink "$CH" "$_pstore_dst"; then
+      boot_log "[BOOT] WARN optional mount refused: pstore target $_pstore_dst ($TRUST_ERR)"
+    elif ! is_mounted "$_pstore_dst"; then
+      _prep_mkdir_err=$(mkdir -p "$_pstore_dst" 2>&1)
+      _prep_mkdir_rc=$?
+      if [ "$_prep_mkdir_rc" -ne 0 ]; then
+        _prep_mkdir_err=$(printf '%s' "$_prep_mkdir_err" | tr '\r\n' '  ')
+        boot_log "[BOOT] WARN optional mount degraded: failed to create $_pstore_dst (rc=$_prep_mkdir_rc: ${_prep_mkdir_err:-no stderr})"
+      else
+        mount_with_retry "$_pstore_dst" optional -t pstore -o ro pstore "$_pstore_dst" || true
+      fi
+    fi
+  fi
+
+  # 8d. Opt-in Tier-1 lab filesystems (debugfs, tracefs, configfs, /lib/modules)
+  # Disabled by default (DECK_MOUNT_TIER1_FS=0) to keep default production chroot mount surface minimal.
+  if [ "${DECK_MOUNT_TIER1_FS:-0}" = "1" ]; then
+    if [ "$_sysfs_mounted" -eq 1 ]; then
+      for _t1_spec in \
+        "debugfs:$CH/sys/kernel/debug" \
+        "tracefs:$CH/sys/kernel/tracing" \
+        "configfs:$CH/sys/kernel/config"; do
+        _t1_fstype="${_t1_spec%%:*}"
+        _t1_dst="${_t1_spec#*:}"
+        if ! _check_mount_target_not_symlink "$CH" "$_t1_dst"; then
+          boot_log "[BOOT] WARN optional mount refused: ${_t1_fstype} target $_t1_dst ($TRUST_ERR)"
+        elif ! is_mounted "$_t1_dst"; then
+          _prep_mkdir_err=$(mkdir -p "$_t1_dst" 2>&1)
+          _prep_mkdir_rc=$?
+          if [ "$_prep_mkdir_rc" -ne 0 ]; then
+            _prep_mkdir_err=$(printf '%s' "$_prep_mkdir_err" | tr '\r\n' '  ')
+            boot_log "[BOOT] WARN optional mount degraded: failed to create $_t1_dst (rc=$_prep_mkdir_rc: ${_prep_mkdir_err:-no stderr})"
+          else
+            mount_with_retry "$_t1_dst" optional -t "$_t1_fstype" "$_t1_fstype" "$_t1_dst" || true
+          fi
+        fi
+      done
+    fi
+
+    _mod_src="${HOST_LIB_MODULES_SRC:-/lib/modules}"
+    _mod_dst="$CH/lib/modules"
+    if [ -L "$_mod_src" ]; then
+      boot_log "[BOOT] WARN optional mount refused: lib/modules source $_mod_src is a symlink"
+    elif [ ! -d "$_mod_src" ]; then
+      boot_log "[BOOT] WARN optional mount skipped: lib/modules source $_mod_src does not exist"
+    elif ! _check_mount_target_not_symlink "$CH" "$_mod_dst"; then
+      boot_log "[BOOT] WARN optional mount refused: lib/modules target $_mod_dst ($TRUST_ERR)"
+    elif ! is_mounted "$_mod_dst"; then
+      _prep_mkdir_err=$(mkdir -p "$_mod_dst" 2>&1)
+      _prep_mkdir_rc=$?
+      if [ "$_prep_mkdir_rc" -ne 0 ]; then
+        _prep_mkdir_err=$(printf '%s' "$_prep_mkdir_err" | tr '\r\n' '  ')
+        boot_log "[BOOT] WARN optional mount degraded: failed to create $_mod_dst (rc=$_prep_mkdir_rc: ${_prep_mkdir_err:-no stderr})"
+      else
+        mount_with_retry "$_mod_dst" optional -o bind "$_mod_src" "$_mod_dst" || true
       fi
     fi
   fi
