@@ -37,6 +37,7 @@ except ImportError:  # pragma: no cover - direct script execution fallback
 LAB_MODULE_NAME = "kernel_tier1"
 LAB_DIR = Path(__file__).resolve().parent
 DEFAULT_FRAGMENT_PATH = LAB_DIR / "tier1.fragment"
+DEFAULT_PROFILES_DIR = LAB_DIR / "profiles"
 
 # Explicit opt-in environment variable
 ENV_OPT_IN = "DECK_LAB_KERNEL_TIER1"

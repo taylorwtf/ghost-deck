@@ -290,6 +290,109 @@ class TestKconfigValidation(unittest.TestCase):
         self.assertEqual(text_p, "")
         self.assertTrue(str(err_p).startswith("FILE_TOO_LARGE:"), err_p)
 
+    def test_shipped_base_fragment_includes_nftables_and_usb_configfs_suboptions(self) -> None:
+        text, err = kconfig.read_kconfig_file(kernel_tier1.DEFAULT_FRAGMENT_PATH)
+        self.assertIsNone(err)
+        parsed, malformed = kconfig.parse_kconfig_text(text)
+        self.assertEqual(malformed, [])
+        for flag in (
+            "CONFIG_NF_TABLES_INET",
+            "CONFIG_NF_TABLES_IPV4",
+            "CONFIG_NF_TABLES_IPV6",
+            "CONFIG_NFT_META",
+            "CONFIG_NFT_CT",
+            "CONFIG_NFT_COUNTER",
+            "CONFIG_NFT_NAT",
+            "CONFIG_USB_CONFIGFS_SERIAL",
+            "CONFIG_USB_CONFIGFS_ACM",
+            "CONFIG_USB_CONFIGFS_RNDIS",
+            "CONFIG_USB_CONFIGFS_MASS_STORAGE",
+            "CONFIG_USB_CONFIGFS_F_FS",
+        ):
+            self.assertEqual(parsed.get(flag), "y", f"Expected {flag}=y in tier1.fragment")
+        # Base fragment must have zero =m drivers and zero forbidden flags
+        self.assertEqual([k for k, v in parsed.items() if v == "m"], [])
+        self.assertNotIn("CONFIG_USB_CONFIGFS_F_HID", parsed)
+
+    def test_layered_profiles_merge_and_require_modules(self) -> None:
+        usb_serial = kernel_tier1.DEFAULT_PROFILES_DIR / "usb-serial.fragment"
+        rf_dongles = kernel_tier1.DEFAULT_PROFILES_DIR / "rf-dongles.fragment"
+        self.assertTrue(usb_serial.is_file())
+        self.assertTrue(rf_dongles.is_file())
+
+        # Base + usb-serial passes and reports 5 =m drivers
+        res_usb = kconfig.validate_kconfig_files(
+            kernel_tier1.DEFAULT_FRAGMENT_PATH,
+            [usb_serial],
+            require_modules=True,
+        )
+        self.assertTrue(res_usb["ok"], res_usb)
+        self.assertEqual(res_usb["status"], "PASS")
+        self.assertGreaterEqual(res_usb["module_count"], 5)
+        for mod_flag in (
+            "CONFIG_USB_SERIAL_FTDI_SIO",
+            "CONFIG_USB_SERIAL_CP210X",
+            "CONFIG_USB_SERIAL_PL2303",
+            "CONFIG_USB_SERIAL_CH341",
+            "CONFIG_USB_ACM",
+        ):
+            self.assertIn(mod_flag, res_usb["module_flags"])
+
+        # Base + usb-serial + rf-dongles passes and includes ATH9K_HTC and RTL28XXU
+        res_both = kconfig.validate_kconfig_files(
+            kernel_tier1.DEFAULT_FRAGMENT_PATH,
+            [usb_serial, rf_dongles],
+            require_modules=True,
+        )
+        self.assertTrue(res_both["ok"], res_both)
+        self.assertIn("CONFIG_ATH9K_HTC", res_both["module_flags"])
+        self.assertIn("CONFIG_DVB_USB_RTL28XXU", res_both["module_flags"])
+
+        # Base alone with require_modules=True fails closed (zero =m)
+        res_zero = kconfig.validate_kconfig_files(
+            kernel_tier1.DEFAULT_FRAGMENT_PATH,
+            [],
+            require_modules=True,
+        )
+        self.assertFalse(res_zero["ok"])
+        self.assertEqual(res_zero["status"], "FAIL")
+        self.assertEqual(res_zero["module_count"], 0)
+        self.assertTrue(any("NO_LOADABLE_MODULES" in e for e in res_zero["module_errors"]))
+
+        # Empty profile fragment with CLI --profile fails closed (zero =m)
+        empty_prof = self.tmpdir / "empty.fragment"
+        empty_prof.write_text("# no modules here\nCONFIG_VETH=y\n", encoding="utf-8")
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = kconfig.main(
+                [
+                    "--fragment",
+                    str(kernel_tier1.DEFAULT_FRAGMENT_PATH),
+                    "--profile",
+                    str(empty_prof),
+                    "--compact",
+                ]
+            )
+        self.assertEqual(rc, 1)
+        payload = json.loads(buf.getvalue())
+        self.assertEqual(payload["status"], "FAIL")
+        self.assertEqual(payload["module_count"], 0)
+
+        # Forbidden flag inside profile fragment is rejected
+        bad_prof = self.tmpdir / "forbidden.fragment"
+        bad_prof.write_text(
+            "CONFIG_USB_SERIAL_FTDI_SIO=m\nCONFIG_USB_CONFIGFS_F_HID=y\n",
+            encoding="utf-8",
+        )
+        res_bad = kconfig.validate_kconfig_files(
+            kernel_tier1.DEFAULT_FRAGMENT_PATH,
+            [bad_prof],
+            require_modules=True,
+        )
+        self.assertFalse(res_bad["ok"])
+        self.assertEqual(len(res_bad["forbidden_enabled"]), 1)
+        self.assertEqual(res_bad["forbidden_enabled"][0]["flag"], "CONFIG_USB_CONFIGFS_F_HID")
+
 
 class TestDtbVerifier(unittest.TestCase):
     def setUp(self) -> None:

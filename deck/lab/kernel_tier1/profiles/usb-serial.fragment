@@ -1,0 +1,11 @@
+# TB-X704V (MSM8953 / 3.18.140) Modular Driver Profile: usb-serial
+# Low-risk USB serial and CDC-ACM in-tree .ko modules for Gate 1 & Gate 3.
+# Compose on top of deck/lab/kernel_tier1/tier1.fragment via:
+#   build_tier1.sh --module-profile usb-serial
+
+CONFIG_USB_SERIAL=y
+CONFIG_USB_SERIAL_FTDI_SIO=m
+CONFIG_USB_SERIAL_CP210X=m
+CONFIG_USB_SERIAL_PL2303=m
+CONFIG_USB_SERIAL_CH341=m
+CONFIG_USB_ACM=m
