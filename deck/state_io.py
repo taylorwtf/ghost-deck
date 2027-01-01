@@ -280,12 +280,63 @@ class RotatingJsonlWriter:
                     self._enforce_total_cap_unlocked()
                 return len(text)
 
-    def write_record(self, rec):
+    def _serialize_record(self, rec):
         if self.compact:
-            line = json.dumps(rec, separators=(",", ":"), sort_keys=True) + "\n"
-        else:
-            line = json.dumps(rec, sort_keys=True) + "\n"
-        return self.write(line)
+            return json.dumps(rec, separators=(",", ":"), sort_keys=True) + "\n"
+        return json.dumps(rec, sort_keys=True) + "\n"
+
+    def write_record(self, rec):
+        return self.write(self._serialize_record(rec))
+
+    def write_records(self, records):
+        """Serialize and append a batch of JSON records under a single lock acquisition."""
+        lines = []
+        for rec in records:
+            line = self._serialize_record(rec)
+            lines.append((line, len(line.encode("utf-8"))))
+        if not lines:
+            return 0
+        written = 0
+        with self._lock:
+            with self._file_lock_ctx():
+                if self.keep_open:
+                    self._ensure_open_unlocked()
+                    cur_size = self._current_size_unlocked()
+                    for line, encoded_len in lines:
+                        if cur_size > 0 and cur_size + encoded_len > self.segment_cap:
+                            self._rotate_unlocked()
+                            self._ensure_open_unlocked()
+                            cur_size = self._current_size_unlocked()
+                        self._fh.write(line)
+                        cur_size += encoded_len
+                        written += 1
+                    self._fh.flush()
+                else:
+                    self._ensure_parent()
+                    cur_size = self._current_size_unlocked()
+                    fh = None
+                    try:
+                        for line, encoded_len in lines:
+                            if cur_size > 0 and cur_size + encoded_len > self.segment_cap:
+                                if fh is not None:
+                                    fh.flush()
+                                    fh.close()
+                                    fh = None
+                                self._rotate_unlocked()
+                                cur_size = self._current_size_unlocked()
+                            if fh is None:
+                                fh = open(self.path, "a", encoding="utf-8")
+                            fh.write(line)
+                            cur_size += encoded_len
+                            written += 1
+                        if fh is not None:
+                            fh.flush()
+                    finally:
+                        if fh is not None:
+                            fh.close()
+                if self._total_bytes_unlocked() > self.max_total_bytes:
+                    self._enforce_total_cap_unlocked()
+        return written
 
     def append(self, rec):
         """Append one JSON record, rotating before exceeding the cap."""
