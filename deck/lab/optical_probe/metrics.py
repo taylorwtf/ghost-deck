@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import base64
 import math
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Tuple
 
 from deck.lab.validation import (
     parse_finite_float,
@@ -21,6 +21,29 @@ from deck.lab.validation import (
 DEFAULT_MAX_GRID_W = 32
 DEFAULT_MAX_GRID_H = 24
 DEFAULT_MOTION_PIXEL_THRESHOLD = 8.0
+
+_LUMA_DIRECT_FORMATS: FrozenSet[str] = frozenset(
+    ("GREY", "Y800", "Y8", "NV12", "NV21", "YU12", "YV12", "I420")
+)
+_YUYV_FORMATS: FrozenSet[str] = frozenset(("YUYV", "YUY2"))
+_UYVY_FORMATS: FrozenSet[str] = frozenset(("UYVY",))
+_RGB24_FORMATS: FrozenSet[str] = frozenset(("RGB3", "RGB24"))
+_BGR24_FORMATS: FrozenSet[str] = frozenset(("BGR3", "BGR24"))
+
+SUPPORTED_PIXEL_FORMATS: FrozenSet[str] = (
+    _LUMA_DIRECT_FORMATS
+    | _YUYV_FORMATS
+    | _UYVY_FORMATS
+    | _RGB24_FORMATS
+    | _BGR24_FORMATS
+)
+
+
+def is_supported_pixel_format(pixel_format: Optional[str]) -> bool:
+    """Return True if ``pixel_format`` is decoded by ``extract_luma_grid_from_buffer``."""
+    if not isinstance(pixel_format, str):
+        return False
+    return pixel_format.strip().upper() in SUPPORTED_PIXEL_FORMATS
 
 
 def extract_luma_grid_from_buffer(
@@ -67,7 +90,7 @@ def extract_luma_grid_from_buffer(
     grid_h = len(ys)
     luma: List[int] = []
 
-    if fmt in ("GREY", "Y800", "Y8", "NV12", "NV21", "YU12", "YV12", "I420"):
+    if fmt in _LUMA_DIRECT_FORMATS:
         min_row_bytes = width
         stride = bpl if bpl >= min_row_bytes else min_row_bytes
         needed = stride * height
@@ -79,7 +102,7 @@ def extract_luma_grid_from_buffer(
                 luma.append(raw[row_off + x])
         return grid_w, grid_h, luma
 
-    if fmt in ("YUYV", "YUY2"):
+    if fmt in _YUYV_FORMATS:
         min_row_bytes = width * 2
         stride = bpl if bpl >= min_row_bytes else min_row_bytes
         needed = stride * height
@@ -91,7 +114,7 @@ def extract_luma_grid_from_buffer(
                 luma.append(raw[row_off + x * 2])
         return grid_w, grid_h, luma
 
-    if fmt == "UYVY":
+    if fmt in _UYVY_FORMATS:
         min_row_bytes = width * 2
         stride = bpl if bpl >= min_row_bytes else min_row_bytes
         needed = stride * height
@@ -103,7 +126,7 @@ def extract_luma_grid_from_buffer(
                 luma.append(raw[row_off + x * 2 + 1])
         return grid_w, grid_h, luma
 
-    if fmt in ("RGB3", "RGB24"):
+    if fmt in _RGB24_FORMATS:
         min_row_bytes = width * 3
         stride = bpl if bpl >= min_row_bytes else min_row_bytes
         needed = stride * height
@@ -118,7 +141,7 @@ def extract_luma_grid_from_buffer(
                 luma.append(max(0, min(255, y_val)))
         return grid_w, grid_h, luma
 
-    if fmt in ("BGR3", "BGR24"):
+    if fmt in _BGR24_FORMATS:
         min_row_bytes = width * 3
         stride = bpl if bpl >= min_row_bytes else min_row_bytes
         needed = stride * height
