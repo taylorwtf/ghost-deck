@@ -1732,6 +1732,50 @@ class TestRfCollectorWpaSocketResolution(unittest.TestCase):
             state = json.load(fh)
         self.assertTrue(state["wifi"].startswith("STANDBY_CTRL_ERR"))
 
+    def test_canonical_deck_wifi_sockets_and_lab_shim_reexports(self):
+        import deck.wifi_sockets as canonical_ws
+        import deck.lab.wifi_sockets as lab_ws
+
+        for symbol in (
+            "DEFAULT_VENDOR_WPA_SOCK",
+            "DEFAULT_LEGACY_WPA_SOCK",
+            "DEFAULT_WPA_SOCK_CANDIDATES",
+            "is_unix_socket",
+            "candidate_wpa_sockets",
+            "resolve_wpa_socket",
+            "wpa_client_socket_dir",
+        ):
+            self.assertTrue(
+                hasattr(canonical_ws, symbol),
+                f"deck.wifi_sockets missing {symbol}",
+            )
+            self.assertTrue(
+                hasattr(lab_ws, symbol),
+                f"deck.lab.wifi_sockets shim missing {symbol}",
+            )
+            self.assertIs(
+                getattr(lab_ws, symbol),
+                getattr(canonical_ws, symbol),
+                f"deck.lab.wifi_sockets.{symbol} must re-export deck.wifi_sockets.{symbol}",
+            )
+
+        self.assertEqual(
+            canonical_ws.wpa_client_socket_dir("/data/vendor/wifi/wpa/sockets/wlan0"),
+            "/data/vendor/wifi/wpa/sockets",
+        )
+        self.assertEqual(
+            canonical_ws.wpa_client_socket_dir("wlan0"),
+            "/tmp",
+        )
+        self.assertIs(rf_collector.resolve_wpa_socket, canonical_ws.resolve_wpa_socket)
+        self.assertIs(rf_collector.wpa_client_socket_dir, canonical_ws.wpa_client_socket_dir)
+
+        src_path = os.path.join(DECK_DIR, "rf_collector.py")
+        with open(src_path, "r", encoding="utf-8") as fh:
+            src = fh.read()
+        self.assertIn("from deck.wifi_sockets import", src)
+        self.assertNotIn("lab.wifi_sockets", src)
+
 
 class TestFreqToChanAndMultiBandChannels(unittest.TestCase):
     def setUp(self):

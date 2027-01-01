@@ -1910,6 +1910,9 @@ MOUNT_LOG_CONTENT=$(cat "$STATE_DIR/mount.log")
 assert_contains "99-deck.sh binds vendor sockets into canonical /data/misc/wifi/sockets" "-o bind $VENDOR_SRC $CH/data/misc/wifi/sockets" "$MOUNT_LOG_CONTENT"
 assert_contains "99-deck.sh mirrors vendor sockets into /data/vendor/wifi/wpa/sockets" "-o bind $VENDOR_SRC $CH/data/vendor/wifi/wpa/sockets" "$MOUNT_LOG_CONTENT"
 assert_not_contains "99-deck.sh does not bind legacy sockets when vendor dir exists" "$LEGACY_SRC" "$MOUNT_LOG_CONTENT"
+HOST_LOG_CONTENT=$(cat "$HOST_LOG" 2>/dev/null || true)
+assert_contains "99-deck.sh logs wifi_sockets_mount status=OK when vendor mount succeeds" "wifi_sockets_mount status=OK" "$HOST_LOG_CONTENT"
+assert_not_contains "99-deck.sh does not warn missing wifi sockets when vendor mount succeeds" "wifi_sockets_mount status=MISSING" "$HOST_LOG_CONTENT"
 WIFI_SOCKETS_VENDOR_SRC="/data/vendor/wifi/wpa/sockets"
 WIFI_SOCKETS_LEGACY_SRC="/data/misc/wifi/sockets"
 teardown_case
@@ -1941,6 +1944,9 @@ fi
 MOUNT_LOG_CONTENT=$(cat "$STATE_DIR/mount.log")
 assert_contains "99-deck.sh binds legacy sockets into canonical target when vendor absent" "-o bind $LEGACY_SRC $CH/data/misc/wifi/sockets" "$MOUNT_LOG_CONTENT"
 assert_not_contains "99-deck.sh skips vendor mirror when vendor dir absent" "$CH/data/vendor/wifi/wpa/sockets" "$MOUNT_LOG_CONTENT"
+HOST_LOG_CONTENT=$(cat "$HOST_LOG" 2>/dev/null || true)
+assert_contains "99-deck.sh logs wifi_sockets_mount status=OK when legacy mount succeeds" "wifi_sockets_mount status=OK" "$HOST_LOG_CONTENT"
+assert_not_contains "99-deck.sh does not warn missing wifi sockets when legacy mount succeeds" "wifi_sockets_mount status=MISSING" "$HOST_LOG_CONTENT"
 WIFI_SOCKETS_VENDOR_SRC="/data/vendor/wifi/wpa/sockets"
 WIFI_SOCKETS_LEGACY_SRC="/data/misc/wifi/sockets"
 teardown_case
@@ -1970,6 +1976,8 @@ if prep; then
 else
   fail "99-deck.sh prep() stays healthy when neither vendor nor legacy dir exists" "returned non-zero: $MOUNT_ERR"
 fi
+HOST_LOG_CONTENT=$(cat "$HOST_LOG" 2>/dev/null || true)
+assert_contains "99-deck.sh logs WARN wifi_sockets_mount status=MISSING when both socket mounts are absent" "[BOOT] WARN wifi_sockets_mount status=MISSING" "$HOST_LOG_CONTENT"
 WIFI_SOCKETS_VENDOR_SRC="/data/vendor/wifi/wpa/sockets"
 WIFI_SOCKETS_LEGACY_SRC="/data/misc/wifi/sockets"
 teardown_case
@@ -2007,6 +2015,8 @@ MOUNT_LOG_CONTENT=$(cat "$STATE_DIR/mount.log")
 assert_contains "stage2-service.sh binds vendor src to canonical /data/misc/wifi/sockets" "-o bind $VENDOR_SRC $CH/data/misc/wifi/sockets" "$MOUNT_LOG_CONTENT"
 assert_contains "stage2-service.sh mirrors vendor src to /data/vendor/wifi/wpa/sockets" "-o bind $VENDOR_SRC $CH/data/vendor/wifi/wpa/sockets" "$MOUNT_LOG_CONTENT"
 assert_not_contains "stage2-service.sh ignores legacy src when vendor dir exists" "$LEGACY_SRC" "$MOUNT_LOG_CONTENT"
+assert_contains "stage2-service.sh logs wifi_sockets_mount status=OK when vendor mount succeeds" "wifi_sockets_mount status=OK" "$S2_OUT"
+assert_not_contains "stage2-service.sh does not warn missing wifi sockets when vendor mount succeeds" "wifi_sockets_mount status=MISSING" "$S2_OUT"
 teardown_case
 
 setup_case "stage2_legacy_wifi_fallback"
@@ -2040,6 +2050,42 @@ assert_eq "stage2-service.sh legacy fallback exits 0" "0" "$S2_RC"
 MOUNT_LOG_CONTENT=$(cat "$STATE_DIR/mount.log")
 assert_contains "stage2-service.sh binds legacy src when vendor dir absent" "-o bind $LEGACY_SRC $CH/data/misc/wifi/sockets" "$MOUNT_LOG_CONTENT"
 assert_not_contains "stage2-service.sh skips vendor mirror when vendor dir absent" "$CH/data/vendor/wifi/wpa/sockets" "$MOUNT_LOG_CONTENT"
+assert_contains "stage2-service.sh logs wifi_sockets_mount status=OK when legacy mount succeeds" "wifi_sockets_mount status=OK" "$S2_OUT"
+assert_not_contains "stage2-service.sh does not warn missing wifi sockets when legacy mount succeeds" "wifi_sockets_mount status=MISSING" "$S2_OUT"
+teardown_case
+
+setup_case "stage2_neither_wifi_dir_logs_warning_and_succeeds"
+VENDOR_SRC="$CASE_DIR/missing_vendor_sockets"
+LEGACY_SRC="$CASE_DIR/missing_legacy_sockets"
+cat > "$MOCK_BIN/mount" <<EOF
+#!/bin/sh
+for _arg in "\$@"; do _tgt="\$_arg"; done
+printf '%s\n' "\$*" >> "$STATE_DIR/mount.log"
+if [ "\$_tgt" = "$CH/data/misc/wifi/sockets" ] || [ "\$_tgt" = "$CH/data/vendor/wifi/wpa/sockets" ]; then
+  printf 'ENOENT: no wifi sockets dir\n' >&2
+  exit 2
+fi
+printf 'mock %s mock rw 0 0\n' "\$_tgt" >> "$PROC_MOUNTS"
+exit 0
+EOF
+chmod 755 "$MOCK_BIN/mount"
+
+S2_OUT=$(
+  STAGE2_NO_EXEC_LOG=1 \
+  STAGE2_MOUNT_ONLY=1 \
+  DECK_BOOT_LIB="$REPO_ROOT/boot/99-deck.sh" \
+  CH="$CH" \
+  DECK_DIR="$DECK_DIR" \
+  LOG_DIR="$LOG_DIR" \
+  HOST_LOG="$HOST_LOG" \
+  PROC_MOUNTS="$PROC_MOUNTS" \
+  WIFI_SOCKETS_VENDOR_SRC="$VENDOR_SRC" \
+  WIFI_SOCKETS_LEGACY_SRC="$LEGACY_SRC" \
+  sh "$REPO_ROOT/boot/stage2-service.sh" 2>&1
+)
+S2_RC=$?
+assert_eq "stage2-service.sh does not block startup when both wifi socket mounts are absent" "0" "$S2_RC"
+assert_contains "stage2-service.sh logs WARN wifi_sockets_mount status=MISSING when both socket mounts are absent" "[STAGE2] WARN: wifi_sockets_mount status=MISSING" "$S2_OUT"
 teardown_case
 
 setup_case "stage2_rejects_symlink_wifi_src_and_dst"
