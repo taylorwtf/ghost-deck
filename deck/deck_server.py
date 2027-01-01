@@ -6948,6 +6948,22 @@ class H(BaseHTTPRequestHandler):
         except Exception:
             return False
 
+    def _handle_kiosk_ws_text(self, payload):
+        try:
+            msg = json.loads(payload.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            return False
+        if not isinstance(msg, dict):
+            return False
+        updated = False
+        if "hidden" in msg and isinstance(msg["hidden"], bool):
+            set_kiosk_hidden(msg["hidden"])
+            updated = True
+        if msg.get("hb_ack") or msg.get("hb") or msg.get("vis") or updated:
+            self._touch_kiosk_liveness()
+            return True
+        return False
+
     def _configure_ws_keepalive(self, sock):
         try:
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
@@ -7005,6 +7021,7 @@ class H(BaseHTTPRequestHandler):
             self._configure_ws_keepalive(sock)
             last_hash = None
             last_sent_at = 0.0
+            ws_buf = bytearray()
             while True:
                 now_mono = time.monotonic()
                 msg = None
@@ -7029,15 +7046,29 @@ class H(BaseHTTPRequestHandler):
                         sock.sendall(hdr + msg)
                     except Exception:
                         return
-                    if is_kiosk:
-                        self._touch_kiosk_liveness()
                 r, _, _ = select.select([sock], [], [], WS_POLL_INTERVAL)
                 if r:
                     try:
-                        data = sock.recv(1024)
+                        data = sock.recv(min(4096, WS_MAX_CLIENT_FRAME_BYTES + 14))
                     except Exception:
                         return
-                    if not data or (len(data) >= 2 and ((data[0] & 0x0f) == 8 or (data[1] & 0x0f) == 8)):
+                    if not data:
+                        return
+                    ws_buf.extend(data)
+                    frames, should_close = _parse_ws_client_frames(
+                        ws_buf, max_payload=WS_MAX_CLIENT_FRAME_BYTES
+                    )
+                    for opcode, payload in frames:
+                        if opcode == 0x09:
+                            try:
+                                pn = len(payload)
+                                if pn < 126:
+                                    sock.sendall(b"\x8a" + bytes([pn]) + payload)
+                            except Exception:
+                                return
+                        elif opcode == 0x01 and is_kiosk:
+                            self._handle_kiosk_ws_text(payload)
+                    if should_close:
                         return
         finally:
             if ws_acquired:
@@ -7965,6 +7996,24 @@ class H(BaseHTTPRequestHandler):
             except Exception as e:
                 self._send(400, json.dumps({'ok': False, 'err': str(e)}))
             return
+        if path_only == "/api/kiosk/heartbeat":
+            if n > WS_MAX_CLIENT_FRAME_BYTES:
+                self._send(413, json.dumps({"ok": False, "err": "payload_too_large"}))
+                return
+            try:
+                raw = self.rfile.read(n) if n else b"{}"
+                p = json.loads(raw)
+            except (ValueError, UnicodeDecodeError):
+                self._send(400, json.dumps({"ok": False, "err": "invalid_json"}))
+                return
+            if not isinstance(p, dict):
+                self._send(400, json.dumps({"ok": False, "err": "invalid_payload"}))
+                return
+            if is_kiosk_user_agent(self.headers.get("User-Agent", "")):
+                if "hidden" in p and isinstance(p["hidden"], bool):
+                    set_kiosk_hidden(p["hidden"])
+            self._send(200, json.dumps({"ok": True, "hidden": is_kiosk_hidden()}))
+            return
         if path_only == "/api/action":
             try:
                 p = json.loads(self.rfile.read(n) if n else b"{}")
@@ -7987,11 +8036,80 @@ class H(BaseHTTPRequestHandler):
 
 LAST_KIOSK_TS = [0.0]
 LAST_KIOSK_MONO = [0.0]
+KIOSK_HIDDEN = [False]
+WS_MAX_CLIENT_FRAME_BYTES = 4096
 KIOSK_SILENCE_TIMEOUT = 300
 KIOSK_WAKE_GRACE_TIMEOUT = 60
 KIOSK_WAKE_GRACE_SECONDS = KIOSK_WAKE_GRACE_TIMEOUT
 KIOSK_CMD_TIMEOUT = 10
 BACKLIGHT_BRIGHTNESS_PATH = "/sys/class/leds/lcd-backlight/brightness"
+
+
+def set_kiosk_hidden(hidden):
+    KIOSK_HIDDEN[0] = bool(hidden)
+    return KIOSK_HIDDEN[0]
+
+
+def is_kiosk_hidden():
+    return bool(KIOSK_HIDDEN[0])
+
+
+def _parse_ws_client_frames(buf, max_payload=WS_MAX_CLIENT_FRAME_BYTES):
+    """Parse and unmask complete RFC 6455 client frames from bytearray `buf` in place.
+
+    Returns (frames, should_close) where frames is a list of (opcode, payload_bytes).
+    Enforces `max_payload` strictly before reading or allocating frame payloads.
+    """
+    frames = []
+    max_buf = max_payload + 14  # max RFC 6455 header (2 + 8 + 4)
+    while len(buf) >= 2:
+        b0 = buf[0]
+        b1 = buf[1]
+        fin = (b0 & 0x80) != 0
+        opcode = b0 & 0x0F
+        masked = (b1 & 0x80) != 0
+        length = b1 & 0x7F
+        pos = 2
+        if length == 126:
+            if len(buf) < 4:
+                break
+            length = (buf[2] << 8) | buf[3]
+            pos = 4
+        elif length == 127:
+            if len(buf) < 10:
+                break
+            length = int.from_bytes(buf[2:10], "big")
+            pos = 10
+
+        if length > max_payload:
+            buf.clear()
+            return frames, True
+
+        if opcode == 0x08:
+            buf.clear()
+            return frames, True
+
+        if not masked:
+            buf.clear()
+            return frames, True
+
+        header_len = pos + 4
+        total_len = header_len + length
+        if len(buf) < total_len:
+            break
+
+        mask_key = buf[pos:header_len]
+        raw_payload = buf[header_len:total_len]
+        del buf[:total_len]
+
+        unmasked = bytes(b ^ mask_key[i & 3] for i, b in enumerate(raw_payload))
+        if fin and opcode in (0x01, 0x09, 0x0A):
+            frames.append((opcode, unmasked))
+
+    if len(buf) > max_buf:
+        buf.clear()
+        return frames, True
+    return frames, False
 
 
 def new_kiosk_watch_state():
@@ -8128,10 +8246,12 @@ def kiosk_watch_step(
             cur_now = now
             kiosk_ts = LAST_KIOSK_TS[0]
         elapsed = (cur_now - kiosk_ts) if kiosk_ts else 0.0
-        silent = bool(kiosk_ts and elapsed > KIOSK_SILENCE_TIMEOUT)
+        kiosk_hidden = is_kiosk_hidden()
+        silent = bool(kiosk_ts and elapsed > KIOSK_SILENCE_TIMEOUT and not kiosk_hidden)
         effective_grace = grace_timeout if (grace_timeout and grace_timeout > 0) else 0
         near_silence = bool(
             not legacy_watch_state
+            and not kiosk_hidden
             and kiosk_ts
             and elapsed >= max(0, KIOSK_SILENCE_TIMEOUT - effective_grace)
         )
@@ -8198,6 +8318,7 @@ def kiosk_watch_step(
             _run_kiosk_cmd(["/system/bin/am", "force-stop", "com.local.deckkiosk"], env=env)
             LAST_KIOSK_TS[0] = time.time() if now is None else now
             LAST_KIOSK_MONO[0] = time.monotonic()
+            KIOSK_HIDDEN[0] = False
             state["asleep"] = False
             state["wake_grace_until"] = clear_grace_val
             state["wake_grace_base_ts"] = None

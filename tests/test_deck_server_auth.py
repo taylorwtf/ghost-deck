@@ -832,8 +832,27 @@ class TestDeckServerAuth(unittest.TestCase):
         header_part, leftover = resp.split(b"\r\n\r\n", 1) if b"\r\n\r\n" in resp else (resp, b"")
         return sock, header_part, leftover
 
+    @staticmethod
+    def _encode_ws_client_frame(payload, opcode=0x01, masked=True, mask_key=b"\x37\xfa\x21\x3d"):
+        if isinstance(payload, str):
+            payload = payload.encode("utf-8")
+        b0 = 0x80 | (opcode & 0x0F)
+        n = len(payload)
+        mask_bit = 0x80 if masked else 0x00
+        if n < 126:
+            hdr = bytes([b0, mask_bit | n])
+        elif n < 65536:
+            hdr = bytes([b0, mask_bit | 126]) + n.to_bytes(2, "big")
+        else:
+            hdr = bytes([b0, mask_bit | 127]) + n.to_bytes(8, "big")
+        if masked:
+            masked_payload = bytes(b ^ mask_key[i & 3] for i, b in enumerate(payload))
+            return hdr + mask_key + masked_payload
+        return hdr + payload
+
     def test_kiosk_ws_upgrade_and_heartbeat_update_last_kiosk_ts(self):
         orig_ts = deck_server.LAST_KIOSK_TS[0]
+        orig_hidden = deck_server.KIOSK_HIDDEN[0]
         orig_poll = deck_server.WS_POLL_INTERVAL
         orig_hb = deck_server.WS_HEARTBEAT_INTERVAL
         deck_server.WS_POLL_INTERVAL = 0.05
@@ -841,25 +860,29 @@ class TestDeckServerAuth(unittest.TestCase):
         try:
             # Unauthenticated /ws with kiosk User-Agent must not update LAST_KIOSK_TS
             deck_server.LAST_KIOSK_TS[0] = 0.0
+            deck_server.KIOSK_HIDDEN[0] = False
             sock, hdr, _ = self._open_ws("/ws", user_agent="Mozilla/5.0 (Linux; Android 10; wv)")
             sock.close()
             self.assertTrue(hdr.startswith(b"HTTP/1.0 401") or hdr.startswith(b"HTTP/1.1 401"), hdr[:80])
             self.assertEqual(deck_server.LAST_KIOSK_TS[0], 0.0)
 
-            # Authenticated /ws with non-kiosk User-Agent must not update LAST_KIOSK_TS
+            # Authenticated /ws with non-kiosk User-Agent must not update LAST_KIOSK_TS or KIOSK_HIDDEN
             sock, hdr, _ = self._open_ws(
                 f"/ws?token={self.token}",
                 user_agent="Mozilla/5.0 (X11; Linux x86_64)",
             )
             try:
                 self.assertTrue(hdr.startswith(b"HTTP/1.0 101") or hdr.startswith(b"HTTP/1.1 101"), hdr[:80])
+                sock.sendall(self._encode_ws_client_frame(json.dumps({"hb_ack": True, "hidden": True})))
                 time.sleep(0.2)
                 self.assertEqual(deck_server.LAST_KIOSK_TS[0], 0.0)
+                self.assertFalse(deck_server.KIOSK_HIDDEN[0])
             finally:
                 sock.close()
 
-            # Authenticated /ws with kiosk User-Agent updates LAST_KIOSK_TS on handshake and heartbeat
+            # Authenticated /ws with kiosk User-Agent updates LAST_KIOSK_TS on handshake and client hb_ack (not unacked server hb)
             deck_server.LAST_KIOSK_TS[0] = 0.0
+            deck_server.KIOSK_HIDDEN[0] = False
             before_ws = time.time()
             with mock.patch.object(deck_server, "get_s2_snapshot", return_value=(b'{"snap":1}', "hash-1")):
                 sock, hdr, leftover = self._open_ws(
@@ -871,22 +894,39 @@ class TestDeckServerAuth(unittest.TestCase):
                     if not leftover:
                         first_payload = self._recv_ws_frame(sock)
                         self.assertEqual(first_payload, b'{"snap":1}')
-                    ts_after_snapshot = deck_server.LAST_KIOSK_TS[0]
-                    self.assertGreaterEqual(ts_after_snapshot, before_ws)
+                    ts_after_handshake = deck_server.LAST_KIOSK_TS[0]
+                    self.assertGreaterEqual(ts_after_handshake, before_ws)
 
-                    # Wait for a heartbeat frame and verify LAST_KIOSK_TS advances
+                    # Receive a server heartbeat frame WITHOUT acknowledging: LAST_KIOSK_TS must NOT advance
                     hb_payload = self._recv_ws_frame(sock, timeout=3.0)
                     hb_data = json.loads(hb_payload.decode("utf-8"))
                     self.assertTrue(hb_data.get("hb"))
-                    # Brief yield so handler thread completes post-sendall timestamp refresh
+                    time.sleep(0.1)
+                    self.assertEqual(deck_server.LAST_KIOSK_TS[0], ts_after_handshake)
+
+                    # Send a masked client heartbeat ack: LAST_KIOSK_TS MUST advance and KIOSK_HIDDEN updates
+                    time.sleep(0.02)
+                    sock.sendall(self._encode_ws_client_frame(json.dumps({"hb_ack": True, "hidden": False})))
                     deadline = time.time() + 1.0
-                    while deck_server.LAST_KIOSK_TS[0] <= ts_after_snapshot and time.time() < deadline:
+                    while deck_server.LAST_KIOSK_TS[0] <= ts_after_handshake and time.time() < deadline:
                         time.sleep(0.01)
-                    self.assertGreater(deck_server.LAST_KIOSK_TS[0], ts_after_snapshot)
+                    self.assertGreater(deck_server.LAST_KIOSK_TS[0], ts_after_handshake)
+                    self.assertFalse(deck_server.KIOSK_HIDDEN[0])
+
+                    # Send a masked visibility frame reporting hidden=True
+                    ts_before_hidden = deck_server.LAST_KIOSK_TS[0]
+                    time.sleep(0.02)
+                    sock.sendall(self._encode_ws_client_frame(json.dumps({"vis": True, "hidden": True})))
+                    deadline = time.time() + 1.0
+                    while not deck_server.KIOSK_HIDDEN[0] and time.time() < deadline:
+                        time.sleep(0.01)
+                    self.assertTrue(deck_server.KIOSK_HIDDEN[0])
+                    self.assertGreater(deck_server.LAST_KIOSK_TS[0], ts_before_hidden)
                 finally:
                     sock.close()
         finally:
             deck_server.LAST_KIOSK_TS[0] = orig_ts
+            deck_server.KIOSK_HIDDEN[0] = orig_hidden
             deck_server.WS_POLL_INTERVAL = orig_poll
             deck_server.WS_HEARTBEAT_INTERVAL = orig_hb
 
@@ -1680,6 +1720,184 @@ class TestDeckServerAuth(unittest.TestCase):
             ):
                 status, _, _ = self._request(method, path, body=payload, headers=headers)
                 self.assertEqual(status, 401, f"expected 401 for shared fleet token on {method} {path}")
+
+    def test_ws_client_frame_parser_bounds_and_coalesced_frames(self):
+        # Coalesced masked text frame + close frame must yield the text frame AND signal close
+        buf = bytearray()
+        buf.extend(self._encode_ws_client_frame(json.dumps({"vis": True, "hidden": True})))
+        buf.extend(self._encode_ws_client_frame(b"", opcode=0x08))
+        frames, should_close = deck_server._parse_ws_client_frames(buf, max_payload=256)
+        self.assertTrue(should_close)
+        self.assertEqual(len(frames), 1)
+        self.assertEqual(frames[0][0], 0x01)
+        self.assertEqual(json.loads(frames[0][1].decode("utf-8")), {"vis": True, "hidden": True})
+
+        # Oversized frame header (length > max_payload) must close immediately without waiting for payload
+        oversize_hdr = bytearray(b"\x81\xfe" + (5000).to_bytes(2, "big") + b"\x01\x02\x03\x04")
+        frames, should_close = deck_server._parse_ws_client_frames(oversize_hdr, max_payload=4096)
+        self.assertEqual(frames, [])
+        self.assertTrue(should_close)
+        self.assertEqual(len(oversize_hdr), 0)
+
+        # Unmasked client text frame must be rejected per RFC 6455
+        unmasked = bytearray(self._encode_ws_client_frame(b'{"hb_ack":true}', masked=False))
+        frames, should_close = deck_server._parse_ws_client_frames(unmasked, max_payload=256)
+        self.assertEqual(frames, [])
+        self.assertTrue(should_close)
+
+        # Fragmented single frame across two chunks parses cleanly once complete
+        full = self._encode_ws_client_frame(json.dumps({"hb_ack": True, "hidden": False}))
+        part_buf = bytearray(full[:5])
+        frames, should_close = deck_server._parse_ws_client_frames(part_buf, max_payload=256)
+        self.assertEqual(frames, [])
+        self.assertFalse(should_close)
+        part_buf.extend(full[5:])
+        frames, should_close = deck_server._parse_ws_client_frames(part_buf, max_payload=256)
+        self.assertFalse(should_close)
+        self.assertEqual(len(frames), 1)
+        self.assertEqual(json.loads(frames[0][1].decode("utf-8")), {"hb_ack": True, "hidden": False})
+
+    def test_kiosk_hidden_state_pauses_and_resumes_silence_restarts_and_post_heartbeat(self):
+        orig_ts = deck_server.LAST_KIOSK_TS[0]
+        orig_hidden = deck_server.KIOSK_HIDDEN[0]
+        origin = f"http://127.0.0.1:{self.port}"
+        idx_path = os.path.join(self.tmpdir, "index.html")
+        with open(idx_path, "w", encoding="utf-8") as fh:
+            fh.write("<html></html>")
+        mtime = os.path.getmtime(idx_path)
+        try:
+            deck_server.LAST_KIOSK_TS[0] = 0.0
+            deck_server.KIOSK_HIDDEN[0] = False
+
+            # Unauthenticated POST /api/kiosk/heartbeat is rejected with 401
+            code, _, _ = self._request(
+                "POST",
+                "/api/kiosk/heartbeat",
+                body={"vis": True, "hidden": True},
+                headers={"Origin": origin, "User-Agent": "deckkiosk/1.0"},
+            )
+            self.assertEqual(code, 401)
+            self.assertFalse(deck_server.KIOSK_HIDDEN[0])
+
+            # Authenticated non-kiosk POST /api/kiosk/heartbeat does not mutate kiosk state
+            code, body, _ = self._request(
+                "POST",
+                "/api/kiosk/heartbeat",
+                body={"vis": True, "hidden": True},
+                headers={
+                    "Origin": origin,
+                    "Authorization": f"Bearer {self.token}",
+                    "User-Agent": "Mozilla/5.0 (X11; Linux x86_64)",
+                },
+            )
+            self.assertEqual(code, 200)
+            self.assertFalse(deck_server.KIOSK_HIDDEN[0])
+            self.assertEqual(deck_server.LAST_KIOSK_TS[0], 0.0)
+
+            # Authenticated kiosk POST /api/kiosk/heartbeat sets hidden=True and refreshes LAST_KIOSK_TS
+            before_post = time.time()
+            code, body, _ = self._request(
+                "POST",
+                "/api/kiosk/heartbeat",
+                body={"vis": True, "hidden": True},
+                headers={
+                    "Origin": origin,
+                    "Authorization": f"Bearer {self.token}",
+                    "User-Agent": "Mozilla/5.0 (Linux; Android 10; wv)",
+                },
+            )
+            self.assertEqual(code, 200)
+            self.assertTrue(json.loads(body)["hidden"])
+            self.assertTrue(deck_server.KIOSK_HIDDEN[0])
+            self.assertGreaterEqual(deck_server.LAST_KIOSK_TS[0], before_post)
+
+            # While hidden=True, silence > 300s must NOT trigger silence restart even if display reports awake
+            now = 50000.0
+            deck_server.LAST_KIOSK_TS[0] = now - 400.0
+            awake_res = subprocess.CompletedProcess(
+                args=["/system/bin/dumpsys", "power"],
+                returncode=0,
+                stdout="  mWakefulness=Awake\n  Display Power: state=ON\n",
+                stderr="",
+            )
+            state = deck_server.new_kiosk_watch_state()
+            with mock.patch.object(deck_server.subprocess, "run", return_value=awake_res) as mock_run:
+                deck_server.kiosk_watch_step(
+                    mtime, env={}, idx_path=idx_path, now=now, sleep_fn=lambda _: None, state=state
+                )
+            self.assertEqual(mock_run.call_count, 0)
+            self.assertEqual(deck_server.LAST_KIOSK_TS[0], now - 400.0)
+
+            # Kiosk reports hidden=False via POST heartbeat -> resumes liveness checks
+            code, body, _ = self._request(
+                "POST",
+                "/api/kiosk/heartbeat",
+                body={"vis": True, "hidden": False},
+                headers={
+                    "Origin": origin,
+                    "Authorization": f"Bearer {self.token}",
+                    "User-Agent": "deckkiosk/1.0",
+                },
+            )
+            self.assertEqual(code, 200)
+            self.assertFalse(json.loads(body)["hidden"])
+            self.assertFalse(deck_server.KIOSK_HIDDEN[0])
+
+            # After 300s of silence while visible, watchdog triggers bounded-timeout silence restart
+            deck_server.LAST_KIOSK_TS[0] = now - 360.0
+            calls = []
+
+            def fake_run(cmd, **kwargs):
+                calls.append((cmd, kwargs))
+                if cmd == ["/system/bin/dumpsys", "power"]:
+                    return awake_res
+                return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+            with mock.patch.object(deck_server.subprocess, "run", side_effect=fake_run):
+                deck_server.kiosk_watch_step(
+                    mtime, env={}, idx_path=idx_path, now=now, sleep_fn=lambda _: None, state=state
+                )
+            cmds = [c[0] for c in calls]
+            self.assertEqual(
+                cmds,
+                [
+                    ["/system/bin/dumpsys", "power"],
+                    ["/system/bin/am", "force-stop", "com.local.deckkiosk"],
+                    ["/system/bin/input", "keyevent", "224"],
+                    ["/system/bin/wm", "dismiss-keyguard"],
+                    ["/system/bin/am", "start", "-n", "com.local.deckkiosk/.MainActivity"],
+                ],
+            )
+            for cmd, kwargs in calls:
+                self.assertEqual(kwargs.get("timeout"), deck_server.KIOSK_CMD_TIMEOUT, f"missing timeout for {cmd}")
+        finally:
+            deck_server.LAST_KIOSK_TS[0] = orig_ts
+            deck_server.KIOSK_HIDDEN[0] = orig_hidden
+
+    def test_index_html_ws_heartbeat_and_visibility_es5(self):
+        with open(os.path.join(DECK_DIR, "index.html"), "r", encoding="utf-8") as fh:
+            html = fh.read()
+        self.assertIn("_sendKioskState(true)", html)
+        self.assertIn("_sendKioskState(false)", html)
+        self.assertIn("/api/kiosk/heartbeat", html)
+        self.assertIn("if(ws&&ws.readyState===1)", html)
+
+        import re
+        import shutil
+        acorn_bin = shutil.which("acorn") or "/opt/npm-tools/node_modules/.bin/acorn"
+        if os.path.exists(acorn_bin):
+            scripts = re.findall(r"<script(?:\s[^>]*)?>(.*?)</script>", html, re.DOTALL)
+            for idx, script in enumerate(scripts):
+                if not script.strip():
+                    continue
+                proc = subprocess.run(
+                    [acorn_bin, "--ecma5", "--silent"],
+                    input=script,
+                    text=True,
+                    capture_output=True,
+                    timeout=15,
+                )
+                self.assertEqual(proc.returncode, 0, f"Inline script #{idx} failed acorn --ecma5:\n{proc.stderr}")
 
 
 if __name__ == "__main__":
