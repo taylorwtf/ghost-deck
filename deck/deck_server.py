@@ -2174,6 +2174,9 @@ _LTE_CONTACT_CELLS_WINDOW_S = 86400
 _LTE_CONTACT_CELLS_SCAN_LIMIT = 50000
 _LTE_CONTACT_CELLS_BACKFILL_MATCH_LIMIT = 20
 _LTE_CONTACT_CELLS_BACKFILL_ROW_LIMIT = 200
+_LTE_HIST_CELLS_WINDOW_S = 7 * 86400
+_LTE_HIST_CELLS_SCAN_LIMIT = 50000
+_LTE_HIST_DAY_PROBE_LIMIT = 200
 
 def _valid_finite_ts(ts):
     return isinstance(ts, (int, float)) and not isinstance(ts, bool) and math.isfinite(ts)
@@ -2466,6 +2469,45 @@ def _lookup_lte_contact_facts(conn, pci, earfcn=None):
                 _note_ts(bounds[0])
                 _note_ts(bounds[1])
     except sqlite3.OperationalError:
+        pass
+
+    try:
+        with open(SENT + "/decoded_cells.json") as fh:
+            dec_cells = json.load(fh)
+        if isinstance(dec_cells, list):
+            for entry in dec_cells:
+                if not isinstance(entry, dict):
+                    continue
+                if _parse_lte_pci(entry.get("pci")) != pci:
+                    continue
+                ce = _parse_lte_earfcn(entry.get("earfcn"))
+                if target_earfcn is not None:
+                    if ce != target_earfcn:
+                        continue
+                elif ce is not None:
+                    target_earfcn = ce
+                found = True
+                for tk in ("ts", "mib_t", "first", "last"):
+                    if _valid_finite_ts(entry.get(tk)):
+                        _note_ts(entry.get(tk))
+                if fields["earfcn"] is None and ce is not None:
+                    fields["earfcn"] = ce
+                if rsrp is None:
+                    c_rsrp = _parse_lte_dbm(entry.get("rsrp"))
+                    if c_rsrp is not None:
+                        rsrp = c_rsrp
+                if rssi is None:
+                    c_rssi = _parse_lte_dbm(entry.get("rssi"))
+                    if c_rssi is not None:
+                        rssi = c_rssi
+                if fields["cell_id"] is None:
+                    c_cid = entry.get("cell_id") if entry.get("cell_id") is not None else entry.get("ci")
+                    if c_cid is not None:
+                        fields["cell_id"] = c_cid
+                for fk in ("tac", "mcc", "mnc"):
+                    if fields[fk] is None and entry.get(fk) is not None:
+                        fields[fk] = entry.get(fk)
+    except Exception:
         pass
 
     if not found:
@@ -4226,6 +4268,90 @@ def _local_day_windows_7d(now=None):
         for day in (start_day + datetime.timedelta(days=offset) for offset in range(8))
     ]
     return [(midnights[i], midnights[i + 1], False) for i in range(7)]
+
+
+def _synthesize_lte_cells_history(conn, pci, now=None, limit=720):
+    """Synthesize chronological [round(ts), dBm] history from cells within 7 days."""
+    if now is None:
+        now = time.time()
+    min_ts = now - _LTE_HIST_CELLS_WINDOW_S
+    hist = []
+    matched_ts = []
+    try:
+        cur = conn.execute(
+            "SELECT ts, data FROM cells "
+            "WHERE ts >= ? AND data LIKE ? "
+            "ORDER BY ts DESC LIMIT ?",
+            (min_ts, f"%{pci}%", _LTE_HIST_CELLS_SCAN_LIMIT),
+        )
+        try:
+            for ts, data in cur:
+                if not _valid_finite_ts(ts):
+                    continue
+                row_matched = False
+                best_sig = None
+                for cell in _parse_cells_payload(data):
+                    if _parse_lte_pci(cell.get("pci")) != pci:
+                        continue
+                    row_matched = True
+                    sig = _parse_lte_dbm(cell.get("rsrp"))
+                    if sig is None:
+                        sig = _parse_lte_dbm(cell.get("rssi"))
+                    if sig is not None and (best_sig is None or sig > best_sig):
+                        best_sig = sig
+                if row_matched:
+                    matched_ts.append(ts)
+                    if best_sig is not None:
+                        hist.append([round(ts), best_sig])
+                        if len(hist) >= limit:
+                            break
+        finally:
+            cur.close()
+    except sqlite3.OperationalError:
+        pass
+    hist.reverse()
+    return hist, matched_ts
+
+
+def _count_lte_cells_active_days_7d(conn, pci, now=None, known_ts=None):
+    """Count distinct local calendar days with matching cells rows over the last 7 days."""
+    windows = _local_day_windows_7d(now=now)
+    known = known_ts or ()
+    active = 0
+    for lo, hi, strict_lo in windows:
+        if any((ts > lo if strict_lo else ts >= lo) and ts < hi for ts in known):
+            active += 1
+            continue
+        try:
+            if strict_lo:
+                sql = (
+                    "SELECT data FROM cells "
+                    "WHERE ts > ? AND ts < ? AND data LIKE ? "
+                    "ORDER BY ts DESC LIMIT ?"
+                )
+            else:
+                sql = (
+                    "SELECT data FROM cells "
+                    "WHERE ts >= ? AND ts < ? AND data LIKE ? "
+                    "ORDER BY ts DESC LIMIT ?"
+                )
+            cur = conn.execute(sql, (lo, hi, f"%{pci}%", _LTE_HIST_DAY_PROBE_LIMIT))
+            try:
+                day_hit = False
+                for (data,) in cur:
+                    for cell in _parse_cells_payload(data):
+                        if _parse_lte_pci(cell.get("pci")) == pci:
+                            day_hit = True
+                            break
+                    if day_hit:
+                        break
+                if day_hit:
+                    active += 1
+            finally:
+                cur.close()
+        except sqlite3.OperationalError:
+            pass
+    return active
 
 
 def _count_active_days_7d(conn, key, now=None):
@@ -6251,6 +6377,12 @@ def field_bundle():
         if k in ck_map:
             entry["ck"] = ck_map[k]
         keys_out.append(entry)
+    for entry in keys_out:
+        ek = entry["k"]
+        ck = entry.get("ck")
+        if ek.startswith("L:") and ck in seen_watch and ek not in seen_watch:
+            seen_watch.add(ek)
+            watch.append(ek)
     evts.sort(key=lambda x: x["t"])
     dedup = []
     seen_sig = {}
@@ -8628,6 +8760,10 @@ class H(BaseHTTPRequestHandler):
                 for ts, v in c.execute("SELECT ts,v FROM rssi_hist WHERE key=? ORDER BY ts DESC LIMIT 720", (key,)):
                     out["hist"].append([round(ts), v])
                 out["hist"].reverse()
+                now_ts = time.time()
+                lte_cell_ts = None
+                if lte_pci is not None and not out["hist"]:
+                    out["hist"], lte_cell_ts = _synthesize_lte_cells_history(c, lte_pci, now=now_ts, limit=720)
                 if lte_pci is not None:
                     n = c.execute(
                         "SELECT txt FROM notes "
@@ -8659,11 +8795,15 @@ class H(BaseHTTPRequestHandler):
                     w = c.execute("SELECT ts FROM watch WHERE key=?", (key,)).fetchone()
                 if n: out["note"] = n[0]
                 if w: out["watch"] = True
-                out["active_days_7d"] = _count_active_days_7d(c, key)
+                active_days = _count_active_days_7d(c, key, now=now_ts)
+                if lte_pci is not None and active_days == 0:
+                    active_days = _count_lte_cells_active_days_7d(c, lte_pci, now=now_ts, known_ts=lte_cell_ts)
+                out["active_days_7d"] = active_days
             return out
+        dec_sig = _stat_sig(f"{SENT}/decoded_cells.json") if lte_pci is not None else None
         payload_bytes, etag = get_graph_snapshot(
             "contact",
-            (RFDB, key, lte_pci, lte_earfcn),
+            (RFDB, key, lte_pci, lte_earfcn, dec_sig),
             _build_contact,
         )
         self._send_cached_json(payload_bytes, etag)
