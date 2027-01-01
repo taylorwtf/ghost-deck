@@ -62,6 +62,7 @@ FORBIDDEN_FASTBOOT_TOKENS = frozenset(
         "-w",
     }
 )
+FORBIDDEN_FASTBOOT_SUBCOMMANDS = FORBIDDEN_FASTBOOT_TOKENS
 
 # Protected flash partitions that must never be written or erased by this harness.
 PROTECTED_PARTITIONS = frozenset(

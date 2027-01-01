@@ -44,6 +44,13 @@ if __package__ in (None, ""):  # pragma: no cover - direct script execution
         evaluate_lte_parity,
         load_qmi_observation_file,
     )
+    from deck.lab.mainline_probe.live_capture import (
+        DEFAULT_COMMAND_TIMEOUT_S,
+        DEFAULT_POLL_INTERVAL_S,
+        DEFAULT_SSH_TARGET,
+        DEFAULT_STAGE_TIMEOUT_S,
+        run_live_capture,
+    )
     from deck.lab.mainline_probe.ram_boot import detect_fastboot_devices, run_ram_boot
     from deck.lab.runtime import ENV_RUNTIME_ROOT
 else:
@@ -64,6 +71,13 @@ else:
     )
     from .artifacts import validate_all_offline_artifacts
     from .feasibility_matrix import build_feasibility_matrix
+    from .live_capture import (
+        DEFAULT_COMMAND_TIMEOUT_S,
+        DEFAULT_POLL_INTERVAL_S,
+        DEFAULT_SSH_TARGET,
+        DEFAULT_STAGE_TIMEOUT_S,
+        run_live_capture,
+    )
     from .lte_parity_gate import evaluate_lte_parity, load_qmi_observation_file
     from .ram_boot import detect_fastboot_devices, run_ram_boot
     from ..runtime import ENV_RUNTIME_ROOT
@@ -151,6 +165,21 @@ def execute_probe(
     allow_qmi_only_waiver: bool = False,
     dts_path: Optional[str] = None,
     panel_manifest_path: Optional[str] = None,
+    execute: bool = False,
+    resume: bool = False,
+    artifacts_dir: Optional[Union[str, os.PathLike[str]]] = None,
+    lk2nd_image: Optional[str] = None,
+    lk2nd_sha256: Optional[str] = None,
+    lk2nd_sha256_manifest: Optional[str] = None,
+    kernel_image: Optional[str] = None,
+    kernel_sha256: Optional[str] = None,
+    kernel_sha256_manifest: Optional[str] = None,
+    adb_bin: str = "adb",
+    ssh_bin: str = "ssh",
+    ssh_target: str = DEFAULT_SSH_TARGET,
+    stage_timeout_s: float = DEFAULT_STAGE_TIMEOUT_S,
+    command_timeout_s: float = DEFAULT_COMMAND_TIMEOUT_S,
+    poll_interval_s: float = DEFAULT_POLL_INTERVAL_S,
     runner: Optional[Callable[..., Any]] = None,
 ) -> Dict[str, Any]:
     """Run one mainline_probe action with opt-in gating, flock, and bounded JSONL logging."""
@@ -253,6 +282,42 @@ def execute_probe(
                 "status": STATUS_OK,
                 "reason": "OK",
                 "matrix": build_feasibility_matrix(),
+            }
+        elif action == "capture-all":
+            resolved_artifacts_dir = (
+                Path(artifacts_dir)
+                if artifacts_dir is not None and str(artifacts_dir).strip()
+                else resolved_runtime_dir / "live_capture"
+            )
+            capture_res = run_live_capture(
+                execute=execute,
+                resume=resume,
+                env=env,
+                require_opt_in=False,  # Already verified above
+                artifacts_dir=resolved_artifacts_dir,
+                lk2nd_image=lk2nd_image,
+                lk2nd_sha256=lk2nd_sha256,
+                lk2nd_sha256_manifest=lk2nd_sha256_manifest,
+                kernel_image=kernel_image,
+                kernel_sha256=kernel_sha256,
+                kernel_sha256_manifest=kernel_sha256_manifest,
+                serial=serial,
+                adb_bin=adb_bin,
+                fastboot_bin=fastboot_bin,
+                ssh_bin=ssh_bin,
+                ssh_target=ssh_target,
+                stage_timeout_s=stage_timeout_s,
+                command_timeout_s=command_timeout_s,
+                poll_interval_s=poll_interval_s,
+                runner=runner,
+            )
+            payload = {
+                "module": MODULE_NAME,
+                "action": action,
+                "timestamp": ts,
+                "status": capture_res["status"],
+                "reason": capture_res["reason"],
+                "capture": capture_res,
             }
         else:
             # Default "status": offline artifact validation + fastboot/device readiness + parity readiness
@@ -382,6 +447,44 @@ def build_parser() -> argparse.ArgumentParser:
         "matrix", help="Print structured hardware feasibility matrix and graduation criteria."
     )
     p_matrix.add_argument("--runtime-dir", default=argparse.SUPPRESS, help=runtime_dir_help)
+
+    p_cap = sub.add_parser(
+        "capture-all",
+        help=(
+            "Run opt-in 4-stage live ADB/fastboot capture (DTB dump, lk2nd RAM boot, "
+            "Linux 7.3.0 dmesg, LineageOS recovery). Requires --execute."
+        ),
+    )
+    p_cap.add_argument("--runtime-dir", default=argparse.SUPPRESS, help=runtime_dir_help)
+    p_cap.add_argument(
+        "--execute",
+        action="store_true",
+        help="Required maintenance-window flag to invoke live adb/fastboot/ssh commands.",
+    )
+    p_cap.add_argument(
+        "--resume",
+        action="store_true",
+        help="Resume from prior stage checkpoints in --artifacts-dir.",
+    )
+    p_cap.add_argument(
+        "--artifacts-dir",
+        default=None,
+        help="Isolated output directory for raw logs, pulled DTS, and stage checkpoints.",
+    )
+    p_cap.add_argument("--lk2nd-image", default=None, help="Path to local lk2nd-msm8953.img.")
+    p_cap.add_argument("--lk2nd-sha256", default=None, help="Expected 64-hex SHA-256 for lk2nd.")
+    p_cap.add_argument("--lk2nd-sha256-manifest", default=None, help="Local .sha256 manifest for lk2nd.")
+    p_cap.add_argument("--kernel-image", default=None, help="Path to local Linux 7.3.0 boot image.")
+    p_cap.add_argument("--kernel-sha256", default=None, help="Expected 64-hex SHA-256 for kernel.")
+    p_cap.add_argument("--kernel-sha256-manifest", default=None, help="Local .sha256 manifest for kernel.")
+    p_cap.add_argument("--serial", default=None, help="Optional USB ADB/fastboot device serial.")
+    p_cap.add_argument("--adb-bin", default="adb")
+    p_cap.add_argument("--fastboot-bin", default="fastboot")
+    p_cap.add_argument("--ssh-bin", default="ssh")
+    p_cap.add_argument("--ssh-target", default=DEFAULT_SSH_TARGET)
+    p_cap.add_argument("--stage-timeout", type=float, default=DEFAULT_STAGE_TIMEOUT_S)
+    p_cap.add_argument("--command-timeout", type=float, default=DEFAULT_COMMAND_TIMEOUT_S)
+    p_cap.add_argument("--poll-interval", type=float, default=DEFAULT_POLL_INTERVAL_S)
     return parser
 
 
@@ -408,6 +511,21 @@ def main(
         allow_qmi_only_waiver=bool(getattr(args, "allow_qmi_only_waiver", False)),
         dts_path=getattr(args, "dts", None),
         panel_manifest_path=getattr(args, "panel_manifest", None),
+        execute=bool(getattr(args, "execute", False)),
+        resume=bool(getattr(args, "resume", False)),
+        artifacts_dir=getattr(args, "artifacts_dir", None),
+        lk2nd_image=getattr(args, "lk2nd_image", None),
+        lk2nd_sha256=getattr(args, "lk2nd_sha256", None),
+        lk2nd_sha256_manifest=getattr(args, "lk2nd_sha256_manifest", None),
+        kernel_image=getattr(args, "kernel_image", None),
+        kernel_sha256=getattr(args, "kernel_sha256", None),
+        kernel_sha256_manifest=getattr(args, "kernel_sha256_manifest", None),
+        adb_bin=getattr(args, "adb_bin", "adb"),
+        ssh_bin=getattr(args, "ssh_bin", "ssh"),
+        ssh_target=getattr(args, "ssh_target", DEFAULT_SSH_TARGET),
+        stage_timeout_s=float(getattr(args, "stage_timeout", DEFAULT_STAGE_TIMEOUT_S)),
+        command_timeout_s=float(getattr(args, "command_timeout", DEFAULT_COMMAND_TIMEOUT_S)),
+        poll_interval_s=float(getattr(args, "poll_interval", DEFAULT_POLL_INTERVAL_S)),
     )
 
     print(json.dumps(result, indent=2, sort_keys=True))

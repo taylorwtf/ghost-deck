@@ -21,10 +21,13 @@ This package (`deck/lab/mainline_probe/`) establishes a strictly isolated, non-d
 - `msm8953-lenovo-tb-x704v.dts`: Text-only mainline DTS draft derived from `msm8953-lenovo-kuntao.dts`, wiring verified `a506_zap` PIL firmware (`boot/10-a506-zap-pil.sh:L1-L27`) and `goodix-ts` (`deck/talk_ptt.py:L4-L28`), with explicit `UNVERIFIED:` markers on board GPIOs, regulators, `NT51021B` panel, and `wcn36xx`.
 - `nt51021b_panel_manifest.json`: Text-only `NT51021B` manifest compatible with `linux-mdss-dsi-panel-driver-generator`, with empty ZERO-MOCK init command placeholders and live downstream DTB extraction steps.
 - `artifacts.py`: Offline Python 3 stdlib syntax and schema validators for the DTS draft and panel manifest.
+- `dtb_ingest.py`: Offline Qualcomm MDSS DSI DTS parser extracting NT51021B timings, DCS command arrays, reset sequence, GPIOs, and regulators with SHA-256 provenance.
+- `boot_verify.py`: Offline parsers for `lk2nd` `fastboot getvar` banners, Linux `7.3.0` `uname -r`/`dmesg` driver probes (`pm8953`, `goodix`, `msm` DRM, `wcn36xx`), and LineageOS 18.1 cold-reboot recovery audits.
 - `ram_boot.py`: Non-destructive `fastboot boot` harness with forbidden-command rejection and offline SHA-256 verification.
+- `live_capture.py`: Double-gated (`DECK_LAB_MAINLINE_PROBE=1` + `--execute`) four-stage host-side ADB/fastboot capture orchestrator with resumable per-stage checkpoints.
 - `lte_parity_gate.py`: Mainline QMI vs `/dev/diag` (`0xB0C0` LTE RRC OTA, `0xB112` PHY RSSI) telemetry parity gate.
 - `feasibility_matrix.py`: Structured hardware feasibility matrix, 4-point real-signal verification plan, and graduation criteria.
-- `probe.py` / `__main__.py`: Opt-in CLI orchestrator (`status`, `validate`, `ram-boot`, `parity`, `matrix`).
+- `probe.py` / `__main__.py`: Opt-in CLI orchestrator (`status`, `validate`, `ram-boot`, `parity`, `matrix`, `capture-all`).
 
 ## Usage
 
@@ -58,6 +61,18 @@ DECK_LAB_MAINLINE_PROBE=1 python3 -m deck.lab.mainline_probe parity \
 
 # Print structured hardware feasibility matrix
 DECK_LAB_MAINLINE_PROBE=1 python3 -m deck.lab.mainline_probe matrix
+
+# Live 4-stage capture defaults to STANDBY without --execute
+DECK_LAB_MAINLINE_PROBE=1 python3 -m deck.lab.mainline_probe capture-all
+
+# Execute full 4-stage capture during a maintenance window (resumable with --resume)
+DECK_LAB_MAINLINE_PROBE=1 python3 -m deck.lab.mainline_probe capture-all \
+  --execute \
+  --artifacts-dir /tmp/tb_x704v_capture \
+  --lk2nd-image /path/to/lk2nd-msm8953.img \
+  --lk2nd-sha256 <64-hex-sha256> \
+  --kernel-image /path/to/linux-7.3.0-tb-x704v.img \
+  --kernel-sha256 <64-hex-sha256>
 ```
 
 ## Hardware Feasibility Matrix

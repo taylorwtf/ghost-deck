@@ -22,7 +22,10 @@ if str(REPO_ROOT) not in sys.path:
 from deck.lab import mainline_probe as pkg
 from deck.lab.mainline_probe import (
     artifacts,
+    boot_verify,
+    dtb_ingest,
     feasibility_matrix,
+    live_capture,
     lte_parity_gate,
     probe,
     ram_boot,
@@ -1977,6 +1980,545 @@ class TestFeasibilityMatrixAndIsolation(unittest.TestCase):
                     forbidden_exts,
                     msg=f"Proprietary/binary artifact must never be committed: {path}",
                 )
+
+
+SAMPLE_DOWNSTREAM_NT51021B_DTS = """/dts-v1/;
+
+/ {
+    model = "Lenovo Tab 4 10 Plus (TB-X704V)";
+    soc {
+        qcom,mdss_dsi_nt51021b_wuxga_video {
+            compatible = "qcom,mdss-dsi-panel";
+            qcom,mdss-dsi-panel-name = "nt51021b wuxga video mode dsi panel";
+            qcom,mdss-dsi-panel-type = "dsi_video_mode";
+            qcom,mdss-dsi-panel-framerate = <60>;
+            qcom,mdss-dsi-panel-width = <1920>;
+            qcom,mdss-dsi-panel-height = <1200>;
+            qcom,mdss-dsi-h-front-porch = <80>;
+            qcom,mdss-dsi-h-back-porch = <48>;
+            qcom,mdss-dsi-h-pulse-width = <32>;
+            qcom,mdss-dsi-v-front-porch = <10>;
+            qcom,mdss-dsi-v-back-porch = <14>;
+            qcom,mdss-dsi-v-pulse-width = <6>;
+            qcom,mdss-dsi-panel-clockrate = <154000000>;
+            qcom,mdss-pan-physical-width-dimension = <217>;
+            qcom,mdss-pan-physical-height-dimension = <136>;
+            qcom,mdss-dsi-bpp = <24>;
+            qcom,mdss-dsi-traffic-mode = "burst_mode";
+            qcom,mdss-dsi-lane-0-state;
+            qcom,mdss-dsi-lane-1-state;
+            qcom,mdss-dsi-lane-2-state;
+            qcom,mdss-dsi-lane-3-state;
+            qcom,mdss-dsi-on-command = [
+                15 01 00 00 00 00 02 83 00
+                05 01 00 00 78 00 02 11 00
+                05 01 00 00 14 00 02 29 00
+            ];
+            qcom,mdss-dsi-off-command = [
+                05 01 00 00 14 00 02 28 00
+                05 01 00 00 78 00 02 10 00
+            ];
+            qcom,mdss-dsi-reset-sequence = <1 10>, <0 10>, <1 20>;
+            qcom,platform-reset-gpio = <&tlmm 61 0>;
+            qcom,platform-bklight-en-gpio = <&tlmm 93 0>;
+            qcom,platform-vsp-gpio = <&tlmm 94 0>;
+            qcom,platform-vsn-gpio = <&tlmm 95 0>;
+            vddio-supply = <&pm8953_l6>;
+            vsp-supply = <&reg_lcd_vsp>;
+        };
+    };
+};
+"""
+
+
+class TestDtbIngestParser(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.mkdtemp(prefix="mainline_dtb_ingest_test_")
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def test_parses_full_downstream_nt51021b_dts_with_provenance(self) -> None:
+        dts_file = Path(self.tmpdir) / "tb_x704v_downstream.dts"
+        dts_file.write_text(SAMPLE_DOWNSTREAM_NT51021B_DTS, encoding="utf-8")
+        expected_sha = hashlib.sha256(
+            SAMPLE_DOWNSTREAM_NT51021B_DTS.encode("utf-8")
+        ).hexdigest()
+
+        res = dtb_ingest.parse_downstream_dts_file(dts_file)
+        self.assertEqual(res["status"], pkg.STATUS_OK)
+        self.assertTrue(res["panel_found"])
+        self.assertTrue(res["complete"])
+        self.assertEqual(res["missing_fields"], [])
+        self.assertEqual(res["panel_node"], "qcom,mdss_dsi_nt51021b_wuxga_video")
+        self.assertEqual(res["physical"], {"width_mm": 217, "height_mm": 136})
+        self.assertEqual(res["dsi"]["lanes"], 4)
+        self.assertEqual(res["dsi"]["bpp"], 24)
+        self.assertEqual(res["timings"]["hactive"], 1920)
+        self.assertEqual(res["timings"]["vactive"], 1200)
+        self.assertEqual(res["timings"]["hfront_porch"], 80)
+        self.assertEqual(res["timings"]["hsync_len"], 32)
+        self.assertEqual(res["timings"]["hback_porch"], 48)
+        self.assertEqual(res["timings"]["vfront_porch"], 10)
+        self.assertEqual(res["timings"]["vsync_len"], 6)
+        self.assertEqual(res["timings"]["vback_porch"], 14)
+        self.assertEqual(res["timings"]["clock_khz"], 154000)
+        self.assertEqual(len(res["init_sequence"]["on_commands"]), 3)
+        self.assertEqual(len(res["init_sequence"]["off_commands"]), 2)
+        self.assertEqual(res["init_sequence"]["reset_sequence"], ["1 10", "0 10", "1 20"])
+        self.assertEqual(res["gpios"]["reset"], "<&tlmm 61 0>")
+        self.assertEqual(res["gpios"]["vsp_enable"], "<&tlmm 94 0>")
+        self.assertEqual(res["gpios"]["vsn_enable"], "<&tlmm 95 0>")
+        self.assertEqual(res["extraction_provenance"]["source_dtb_sha256"], expected_sha)
+
+    def test_partial_dts_reports_missing_fields_without_fabricating_values(self) -> None:
+        partial_dts = """/dts-v1/;
+/ {
+    qcom,mdss_dsi_nt51021b {
+        qcom,mdss-dsi-panel-width = <1920>;
+        qcom,mdss-dsi-panel-height = <1200>;
+    };
+};
+"""
+        res = dtb_ingest.parse_downstream_dts(partial_dts)
+        self.assertEqual(res["status"], pkg.STATUS_OK)
+        self.assertTrue(res["panel_found"])
+        self.assertFalse(res["complete"])
+        self.assertIsNone(res["timings"]["hfront_porch"])
+        self.assertEqual(res["init_sequence"]["on_commands"], [])
+        self.assertIn("timings.hfront_porch", res["missing_fields"])
+        self.assertIn("init_sequence.on_commands", res["missing_fields"])
+        self.assertIn("gpios.reset", res["missing_fields"])
+
+    def test_missing_panel_node_and_unsafe_paths_fail_closed(self) -> None:
+        res_empty = dtb_ingest.parse_downstream_dts("/dts-v1/; / { model = \"x\"; };")
+        self.assertEqual(res_empty["status"], pkg.STATUS_FAIL)
+        self.assertEqual(res_empty["reason"], pkg.FAIL_DTB_PARSE_ERROR)
+        self.assertFalse(res_empty["panel_found"])
+
+        real_dts = Path(self.tmpdir) / "real.dts"
+        real_dts.write_text(SAMPLE_DOWNSTREAM_NT51021B_DTS, encoding="utf-8")
+        sym_dts = Path(self.tmpdir) / "sym.dts"
+        os.symlink(real_dts, sym_dts)
+        res_sym = dtb_ingest.parse_downstream_dts_file(sym_dts)
+        self.assertEqual(res_sym["status"], pkg.STATUS_FAIL)
+        self.assertEqual(res_sym["reason"], pkg.FAIL_DTB_PARSE_ERROR)
+
+
+class TestBootVerifyParsers(unittest.TestCase):
+    def test_parse_lk2nd_banner_detects_valid_and_rejects_stock(self) -> None:
+        lk2nd_out = """(bootloader) version-bootloader: lk2nd-23.1-msm8953
+(bootloader) product: lenovo-tb-x704v
+(bootloader) lk2nd:device: lenovo-tb-x704v
+(bootloader) serialno: X704V1234
+all: Done!!
+"""
+        ok_res = boot_verify.parse_lk2nd_banner(lk2nd_out)
+        self.assertEqual(ok_res["status"], pkg.STATUS_OK)
+        self.assertTrue(ok_res["verified"])
+        self.assertTrue(ok_res["lk2nd_detected"])
+        self.assertEqual(ok_res["version_bootloader"], "lk2nd-23.1-msm8953")
+        self.assertEqual(ok_res["product"], "lenovo-tb-x704v")
+
+        stock_out = """(bootloader) version-bootloader: TA-X704V-S000042
+(bootloader) product: msm8953
+"""
+        fail_res = boot_verify.parse_lk2nd_banner(stock_out)
+        self.assertEqual(fail_res["status"], pkg.STATUS_FAIL)
+        self.assertEqual(fail_res["reason"], pkg.FAIL_STAGE_VERIFICATION)
+        self.assertFalse(fail_res["verified"])
+        self.assertIn("lk2nd_banner", fail_res["missing_signals"])
+
+    def test_parse_mainline_dmesg_verifies_all_four_subsystems_and_catches_errors(self) -> None:
+        good_dmesg = """[    0.412345] qcom-spmi-pmic 200f000.spmi: pm8953 regulators registered
+[    1.120000] Goodix-TS 3-005d: ID 911, version: 1060
+[    1.450000] [drm] Initialized msm 1.12.0 for 1a00000.display-subsystem on minor 0
+[    2.310000] wcn36xx a204000.remoteproc:smd-edge:wcnss:wifi: firmware WLAN version 'CNSS-PR-2-0-1-2'
+"""
+        ok_res = boot_verify.parse_mainline_dmesg("7.3.0-msm8953-mainline", good_dmesg)
+        self.assertEqual(ok_res["status"], pkg.STATUS_OK)
+        self.assertTrue(ok_res["verified"])
+        self.assertTrue(ok_res["kernel_version_matched"])
+        self.assertEqual(ok_res["missing_subsystems"], [])
+        self.assertEqual(ok_res["errors"], [])
+
+        # Wrong kernel version fails
+        bad_ver = boot_verify.parse_mainline_dmesg("3.18.140-lineageos", good_dmesg)
+        self.assertEqual(bad_ver["status"], pkg.STATUS_FAIL)
+        self.assertFalse(bad_ver["kernel_version_matched"])
+
+        # Missing wcn36xx + probe error on goodix fails
+        broken_dmesg = """[    0.412345] pm8953 regulators registered
+[    1.120000] goodix-ts: probe of 3-005d failed with error -110
+[    1.450000] [drm] Initialized msm 1.12.0
+"""
+        bad_res = boot_verify.parse_mainline_dmesg("7.3.0", broken_dmesg)
+        self.assertEqual(bad_res["status"], pkg.STATUS_FAIL)
+        self.assertEqual(bad_res["missing_subsystems"], ["wcn36xx"])
+        self.assertFalse(bad_res["subsystems"]["goodix"]["healthy"])
+        self.assertTrue(len(bad_res["subsystems"]["goodix"]["probe_errors"]) == 1)
+
+    def test_parse_recovery_audit_verifies_lineageos_watchdog_diag_and_port_8400(self) -> None:
+        healthy_out = """LINEAGE_VERSION=18.1-20261201-UNOFFICIAL-X704V
+UNAME=3.18.140-lineageos-gf21bb40e154a
+DECK_WATCHDOG=1
+DEV_DIAG=1
+PORT_8400=1
+"""
+        ok_res = boot_verify.parse_recovery_audit(healthy_out)
+        self.assertEqual(ok_res["status"], pkg.STATUS_OK)
+        self.assertTrue(ok_res["verified"])
+        self.assertEqual(ok_res["missing_checks"], [])
+
+        degraded_out = """LINEAGE_VERSION=18.1-20261201-UNOFFICIAL-X704V
+UNAME=3.18.140-lineageos-gf21bb40e154a
+DECK_WATCHDOG=1
+DEV_DIAG=0
+PORT_8400=0
+"""
+        fail_res = boot_verify.parse_recovery_audit(degraded_out)
+        self.assertEqual(fail_res["status"], pkg.STATUS_FAIL)
+        self.assertFalse(fail_res["verified"])
+        self.assertEqual(sorted(fail_res["missing_checks"]), ["dev_diag", "port_8400"])
+
+
+class TestLiveCaptureOrchestrator(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.mkdtemp(prefix="mainline_live_capture_test_")
+        self.runtime_root = os.path.join(self.tmpdir, "lab_runtime")
+        self.artifacts_dir = Path(self.tmpdir) / "capture_artifacts"
+
+        self.lk2nd_img = Path(self.tmpdir) / "lk2nd-msm8953.img"
+        self.lk2nd_bytes = b"ANDROID!lk2nd-msm8953-test-image"
+        self.lk2nd_img.write_bytes(self.lk2nd_bytes)
+        self.lk2nd_sha = hashlib.sha256(self.lk2nd_bytes).hexdigest()
+
+        self.kernel_img = Path(self.tmpdir) / "linux-7.3.0-tb-x704v.img"
+        self.kernel_bytes = b"ANDROID!linux-7.3.0-mainline-test-image"
+        self.kernel_img.write_bytes(self.kernel_bytes)
+        self.kernel_sha = hashlib.sha256(self.kernel_bytes).hexdigest()
+
+        # Executable stub binaries so _resolve_binary and ram_boot.detect_fastboot_devices resolve
+        self.fake_adb = Path(self.tmpdir) / "fake_adb"
+        self.fake_fastboot = Path(self.tmpdir) / "fake_fastboot"
+        self.fake_ssh = Path(self.tmpdir) / "fake_ssh"
+        for stub in (self.fake_adb, self.fake_fastboot, self.fake_ssh):
+            stub.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            os.chmod(stub, 0o755)
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def test_capture_all_defaults_to_standby_without_opt_in_or_execute(self) -> None:
+        # 1. Without DECK_LAB_MAINLINE_PROBE=1 -> STANDBY_OPT_IN_REQUIRED, zero side effects
+        buf_no_opt = io.StringIO()
+        with redirect_stdout(buf_no_opt):
+            rc_no_opt = probe.main(
+                ["capture-all"],
+                env={ENV_RUNTIME_ROOT: self.runtime_root},
+            )
+        self.assertEqual(rc_no_opt, 0)
+        data_no_opt = json.loads(buf_no_opt.getvalue())
+        self.assertEqual(data_no_opt["status"], pkg.STATUS_STANDBY)
+        self.assertEqual(data_no_opt["reason"], pkg.STANDBY_OPT_IN_REQUIRED)
+        self.assertFalse(os.path.exists(self.runtime_root))
+
+        # 2. With DECK_LAB_MAINLINE_PROBE=1 but WITHOUT --execute -> STANDBY_EXECUTE_FLAG_REQUIRED
+        invoked: list[list[str]] = []
+
+        def _fail_if_called(argv, **kwargs):
+            invoked.append(list(argv))
+            raise AssertionError("Subprocess must never be called without --execute")
+
+        res_no_exec = probe.execute_probe(
+            "capture-all",
+            env={pkg.ENV_OPT_IN: "1", ENV_RUNTIME_ROOT: self.runtime_root},
+            artifacts_dir=self.artifacts_dir,
+            runner=_fail_if_called,
+        )
+        self.assertEqual(res_no_exec["status"], pkg.STATUS_STANDBY)
+        self.assertEqual(res_no_exec["reason"], pkg.STANDBY_EXECUTE_FLAG_REQUIRED)
+        self.assertFalse(res_no_exec["capture"]["executed"])
+        self.assertEqual(res_no_exec["capture"]["planned_stages"], list(live_capture.STAGE_NAMES))
+        self.assertEqual(invoked, [])
+        self.assertFalse(self.artifacts_dir.exists())
+
+        # Also verify via CLI main() without --execute
+        buf_cli = io.StringIO()
+        with redirect_stdout(buf_cli):
+            rc_cli = probe.main(
+                ["capture-all"],
+                env={pkg.ENV_OPT_IN: "1", ENV_RUNTIME_ROOT: self.runtime_root},
+            )
+        self.assertEqual(rc_cli, 0)
+        data_cli = json.loads(buf_cli.getvalue())
+        self.assertEqual(data_cli["status"], pkg.STATUS_STANDBY)
+        self.assertEqual(data_cli["reason"], pkg.STANDBY_EXECUTE_FLAG_REQUIRED)
+
+    def test_forbidden_fastboot_subcommands_are_blocked_before_runner(self) -> None:
+        called: list[list[str]] = []
+
+        def _guard_runner(argv, **kwargs):
+            called.append(list(argv))
+            raise AssertionError(f"Forbidden command should never reach runner: {argv}")
+
+        for subcmd in ("flash", "erase", "format", "oem", "flashing"):
+            res = live_capture.run_checked_fastboot(
+                [str(self.fake_fastboot), subcmd, "boot"],
+                runner=_guard_runner,
+            )
+            self.assertEqual(res["status"], pkg.STATUS_FAIL)
+            self.assertEqual(res["reason"], pkg.FAIL_FORBIDDEN_COMMAND)
+            self.assertFalse(res["executed"])
+        self.assertEqual(called, [])
+
+    def _make_happy_runner(self, recorded: list[list[str]], *, fail_stage3_timeout: bool = False):
+        ssh_poll_count = {"n": 0}
+        adb_recovery_count = {"n": 0}
+        in_stage4 = {"active": False}
+
+        def _runner(argv, **kwargs):
+            cmd = [str(a) for a in argv]
+            recorded.append(cmd)
+            exe = os.path.basename(cmd[0])
+
+            # Ensure no forbidden fastboot command is ever emitted
+            if exe == "fake_fastboot":
+                for tok in cmd[1:]:
+                    self.assertNotIn(tok.lower(), ram_boot.FORBIDDEN_FASTBOOT_SUBCOMMANDS)
+
+            if exe == "fake_adb":
+                if cmd[1:] == ["devices"]:
+                    if in_stage4["active"] and adb_recovery_count["n"] == 0:
+                        adb_recovery_count["n"] += 1
+                        return subprocess.CompletedProcess(
+                            cmd, 0, stdout="List of devices attached\n\n", stderr=""
+                        )
+                    return subprocess.CompletedProcess(
+                        cmd, 0, stdout="List of devices attached\nX704V1234\tdevice\n", stderr=""
+                    )
+                if "shell" in cmd and "dtc -I fs -O dts" in cmd[-1]:
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                if "pull" in cmd:
+                    dest = Path(cmd[-1])
+                    dest.write_text(SAMPLE_DOWNSTREAM_NT51021B_DTS, encoding="utf-8")
+                    return subprocess.CompletedProcess(cmd, 0, stdout="1 file pulled.\n", stderr="")
+                if "reboot" in cmd and "bootloader" in cmd:
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                if "shell" in cmd and "LINEAGE_VERSION=" in cmd[-1]:
+                    out = (
+                        "LINEAGE_VERSION=18.1-20261201-UNOFFICIAL-X704V\n"
+                        "UNAME=3.18.140-lineageos-gf21bb40e154a\n"
+                        "DECK_WATCHDOG=1\n"
+                        "DEV_DIAG=1\n"
+                        "PORT_8400=1\n"
+                    )
+                    return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
+
+            if exe == "fake_fastboot":
+                if "devices" in cmd:
+                    return subprocess.CompletedProcess(
+                        cmd, 0, stdout="X704V1234\tfastboot\n", stderr=""
+                    )
+                if "boot" in cmd:
+                    return subprocess.CompletedProcess(
+                        cmd, 0, stdout="", stderr="Sending 'boot.img'... OKAY\nBooting... OKAY\n"
+                    )
+                if "getvar" in cmd:
+                    banner = (
+                        "(bootloader) version-bootloader: lk2nd-23.1-msm8953\n"
+                        "(bootloader) product: lenovo-tb-x704v\n"
+                        "(bootloader) lk2nd:device: lenovo-tb-x704v\n"
+                    )
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr=banner)
+
+            if exe == "fake_ssh":
+                remote = cmd[-1]
+                if remote == "reboot":
+                    in_stage4["active"] = True
+                    # SSH returns 255 when remote drops connection on reboot
+                    return subprocess.CompletedProcess(
+                        cmd, 255, stdout="", stderr="Connection closed by remote host.\n"
+                    )
+                if "uname -r" in remote:
+                    if fail_stage3_timeout:
+                        raise subprocess.TimeoutExpired(cmd=cmd, timeout=kwargs.get("timeout", 1.0))
+                    ssh_poll_count["n"] += 1
+                    if ssh_poll_count["n"] == 1:
+                        return subprocess.CompletedProcess(
+                            cmd, 255, stdout="", stderr="ssh: connect to host timed out\n"
+                        )
+                    payload = (
+                        f"7.3.0-msm8953-mainline\n{live_capture.DMESG_BOUNDARY}\n"
+                        "[    0.40] pm8953 regulators registered\n"
+                        "[    1.10] Goodix-TS 3-005d: ID 911\n"
+                        "[    1.50] [drm] Initialized msm 1.12.0\n"
+                        "[    2.20] wcn36xx wifi initialized\n"
+                    )
+                    return subprocess.CompletedProcess(cmd, 0, stdout=payload, stderr="")
+
+            raise AssertionError(f"Unexpected command in mock runner: {cmd}")
+
+        return _runner
+
+    def test_full_four_stage_live_capture_happy_path_and_checkpoints(self) -> None:
+        recorded: list[list[str]] = []
+        clock = {"t": 0.0}
+
+        def _mono() -> float:
+            return clock["t"]
+
+        def _sleep(sec: float) -> None:
+            clock["t"] += max(sec, 0.1)
+
+        res = live_capture.run_live_capture(
+            execute=True,
+            env={pkg.ENV_OPT_IN: "1"},
+            artifacts_dir=self.artifacts_dir,
+            lk2nd_image=str(self.lk2nd_img),
+            lk2nd_sha256=self.lk2nd_sha,
+            kernel_image=str(self.kernel_img),
+            kernel_sha256=self.kernel_sha,
+            adb_bin=str(self.fake_adb),
+            fastboot_bin=str(self.fake_fastboot),
+            ssh_bin=str(self.fake_ssh),
+            stage_timeout_s=10.0,
+            command_timeout_s=5.0,
+            poll_interval_s=0.5,
+            runner=self._make_happy_runner(recorded),
+            monotonic_fn=_mono,
+            sleep_fn=_sleep,
+        )
+
+        self.assertEqual(res["status"], pkg.STATUS_OK, msg=f"Unexpected failure: {res}")
+        self.assertTrue(res["executed"])
+        self.assertIsNone(res["failed_stage"])
+        self.assertEqual(res["completed_stages"], list(live_capture.STAGE_NAMES))
+
+        # Verify every stage wrote its raw log and parsed JSON plus overall checkpoint.json
+        for stage_name in live_capture.STAGE_NAMES:
+            self.assertTrue((self.artifacts_dir / f"{stage_name}.log").is_file())
+            self.assertTrue((self.artifacts_dir / f"{stage_name}.json").is_file())
+            self.assertEqual(res["stages"][stage_name]["status"], pkg.STATUS_OK)
+        self.assertTrue((self.artifacts_dir / live_capture.CHECKPOINT_FILENAME).is_file())
+        self.assertTrue((self.artifacts_dir / live_capture.LOCAL_DTS_FILENAME).is_file())
+
+    def test_stage3_timeout_preserves_stage1_and_stage2_and_resumes_cleanly(self) -> None:
+        recorded_run1: list[list[str]] = []
+        clock1 = {"t": 0.0}
+
+        def _mono1() -> float:
+            return clock1["t"]
+
+        def _sleep1(sec: float) -> None:
+            clock1["t"] += max(sec, 1.0)
+
+        res1 = live_capture.run_live_capture(
+            execute=True,
+            env={pkg.ENV_OPT_IN: "1"},
+            artifacts_dir=self.artifacts_dir,
+            lk2nd_image=str(self.lk2nd_img),
+            lk2nd_sha256=self.lk2nd_sha,
+            kernel_image=str(self.kernel_img),
+            kernel_sha256=self.kernel_sha,
+            adb_bin=str(self.fake_adb),
+            fastboot_bin=str(self.fake_fastboot),
+            ssh_bin=str(self.fake_ssh),
+            stage_timeout_s=2.0,
+            command_timeout_s=1.0,
+            poll_interval_s=1.0,
+            runner=self._make_happy_runner(recorded_run1, fail_stage3_timeout=True),
+            monotonic_fn=_mono1,
+            sleep_fn=_sleep1,
+        )
+
+        self.assertEqual(res1["status"], pkg.STATUS_FAIL)
+        self.assertEqual(res1["reason"], pkg.FAIL_STAGE_TIMEOUT)
+        self.assertEqual(res1["failed_stage"], live_capture.STAGE_MAINLINE_KERNEL_BOOT)
+        self.assertEqual(
+            res1["completed_stages"],
+            [live_capture.STAGE_DTB_DUMP, live_capture.STAGE_LK2ND_RAM_BOOT],
+        )
+        # Stage 1 & 2 artifacts must be preserved on disk
+        self.assertTrue((self.artifacts_dir / live_capture.LOCAL_DTS_FILENAME).is_file())
+        self.assertTrue((self.artifacts_dir / f"{live_capture.STAGE_DTB_DUMP}.json").is_file())
+        self.assertTrue((self.artifacts_dir / f"{live_capture.STAGE_LK2ND_RAM_BOOT}.json").is_file())
+        self.assertTrue(
+            (self.artifacts_dir / f"{live_capture.STAGE_MAINLINE_KERNEL_BOOT}.json").is_file()
+        )
+
+        # Resume on the same artifacts_dir: Stages 1 & 2 must be skipped, Stages 3 & 4 complete
+        recorded_run2: list[list[str]] = []
+        clock2 = {"t": 0.0}
+
+        res2 = live_capture.run_live_capture(
+            execute=True,
+            resume=True,
+            env={pkg.ENV_OPT_IN: "1"},
+            artifacts_dir=self.artifacts_dir,
+            lk2nd_image=str(self.lk2nd_img),
+            lk2nd_sha256=self.lk2nd_sha,
+            kernel_image=str(self.kernel_img),
+            kernel_sha256=self.kernel_sha,
+            adb_bin=str(self.fake_adb),
+            fastboot_bin=str(self.fake_fastboot),
+            ssh_bin=str(self.fake_ssh),
+            stage_timeout_s=10.0,
+            command_timeout_s=5.0,
+            poll_interval_s=0.5,
+            runner=self._make_happy_runner(recorded_run2, fail_stage3_timeout=False),
+            monotonic_fn=lambda: clock2["t"],
+            sleep_fn=lambda s: clock2.__setitem__("t", clock2["t"] + max(s, 0.1)),
+        )
+
+        self.assertEqual(res2["status"], pkg.STATUS_OK, msg=f"Resume failed: {res2}")
+        self.assertTrue(res2["resumed"])
+        self.assertEqual(
+            res2["skipped_stages"],
+            [live_capture.STAGE_DTB_DUMP, live_capture.STAGE_LK2ND_RAM_BOOT],
+        )
+        self.assertEqual(res2["completed_stages"], list(live_capture.STAGE_NAMES))
+        # Confirm Stage 1 dtc and Stage 2 lk2nd boot were NOT re-invoked during resume
+        joined_run2 = "\n".join(" ".join(c) for c in recorded_run2)
+        self.assertNotIn("dtc -I fs -O dts", joined_run2)
+        self.assertNotIn(str(self.lk2nd_img), joined_run2)
+
+    def test_missing_adb_or_checksum_mismatch_halts_safely(self) -> None:
+        # Missing adb binary -> STANDBY_ADB_MISSING
+        res_missing_adb = live_capture.run_live_capture(
+            execute=True,
+            env={pkg.ENV_OPT_IN: "1"},
+            artifacts_dir=self.artifacts_dir / "no_adb",
+            adb_bin="/nonexistent/adb",
+            which_fn=lambda _name: None,
+        )
+        self.assertEqual(res_missing_adb["status"], pkg.STATUS_STANDBY)
+        self.assertEqual(res_missing_adb["reason"], pkg.STANDBY_ADB_MISSING)
+        self.assertEqual(res_missing_adb["failed_stage"], live_capture.STAGE_DTB_DUMP)
+
+        # Bad lk2nd SHA-256 -> FAIL_CHECKSUM_MISMATCH before fastboot boot is ever invoked
+        recorded: list[list[str]] = []
+        clock = {"t": 0.0}
+        res_bad_sha = live_capture.run_live_capture(
+            execute=True,
+            env={pkg.ENV_OPT_IN: "1"},
+            artifacts_dir=self.artifacts_dir / "bad_sha",
+            lk2nd_image=str(self.lk2nd_img),
+            lk2nd_sha256="0" * 64,
+            adb_bin=str(self.fake_adb),
+            fastboot_bin=str(self.fake_fastboot),
+            ssh_bin=str(self.fake_ssh),
+            stage_timeout_s=5.0,
+            command_timeout_s=5.0,
+            poll_interval_s=0.1,
+            runner=self._make_happy_runner(recorded),
+            monotonic_fn=lambda: clock["t"],
+            sleep_fn=lambda s: clock.__setitem__("t", clock["t"] + max(s, 0.1)),
+        )
+        self.assertEqual(res_bad_sha["status"], pkg.STATUS_FAIL)
+        self.assertEqual(res_bad_sha["reason"], pkg.FAIL_CHECKSUM_MISMATCH)
+        self.assertEqual(res_bad_sha["failed_stage"], live_capture.STAGE_LK2ND_RAM_BOOT)
+        self.assertFalse(any("boot" in c and str(self.lk2nd_img) in c for c in recorded))
 
 
 if __name__ == "__main__":

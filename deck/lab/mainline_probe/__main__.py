@@ -1,4 +1,8 @@
-"""CLI module entrypoint for ``python3 -m deck.lab.mainline_probe``."""
+"""CLI module entrypoint for ``python3 -m deck.lab.mainline_probe``.
+
+Supports ``status``, ``validate``, ``ram-boot``, ``parity``, ``matrix``, and
+the double-gated ``capture-all`` live ADB/fastboot orchestrator.
+"""
 
 from __future__ import annotations
 
