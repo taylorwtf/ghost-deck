@@ -423,6 +423,128 @@ class TestDtbVerifier(unittest.TestCase):
         self.assertEqual(res_boot["status"], "FAIL")
         self.assertTrue(str(res_boot["error"]).startswith("FILE_TOO_LARGE:"), res_boot)
 
+    def test_corrupt_and_truncated_gzip_prefix_fails_closed(self) -> None:
+        dtb = make_synthetic_fdt()
+        valid_gz = gzip.compress(b"TBX704_SYNTHETIC_KERNEL_" * 64)
+        bad_crc = bytearray(valid_gz)
+        bad_crc[-8] ^= 0xFF  # corrupt CRC32 field in gzip trailer
+
+        cases = [
+            (
+                "corrupt_deflate",
+                b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03\xff\xff\xff\xff\xff\xff\xff\xff",
+                "IMAGE_GZ_CORRUPT_GZIP_STREAM:",
+            ),
+            (
+                "bad_crc32",
+                bytes(bad_crc),
+                "IMAGE_GZ_CORRUPT_GZIP_STREAM:",
+            ),
+            (
+                "truncated_gzip",
+                valid_gz[:-4],
+                "IMAGE_GZ_TRUNCATED_GZIP_STREAM",
+            ),
+        ]
+        for name, gz_prefix, expected_prefix in cases:
+            with self.subTest(case=name):
+                img_path = self.tmpdir / f"{name}_Image.gz-dtb"
+                img_path.write_bytes(gz_prefix + dtb)
+
+                res = dtb_verify.verify_image_gz_dtb(img_path)
+                self.assertFalse(res["ok"], res)
+                self.assertEqual(res["status"], "FAIL")
+                self.assertTrue(res["has_gzip_magic"])
+                self.assertEqual(res["fdt_offset"], len(gz_prefix))
+                self.assertTrue(
+                    any(e.startswith(expected_prefix) for e in res["errors"]),
+                    res["errors"],
+                )
+
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    rc = dtb_verify.main(["--image", str(img_path), "--compact"])
+                self.assertEqual(rc, 1)
+                cli_payload = json.loads(buf.getvalue())
+                self.assertFalse(cli_payload["ok"])
+                self.assertEqual(cli_payload["status"], "FAIL")
+
+    def test_multi_dtb_concatenation_and_padding_before_fdt_fail_closed(self) -> None:
+        gz_prefix = gzip.compress(b"TBX704_SYNTHETIC_KERNEL_" * 64)
+        dtb1 = make_synthetic_fdt()
+        dtb2 = make_synthetic_fdt()
+
+        # Multi-DTB concatenation: gz + dtb1 + dtb2
+        multi_path = self.tmpdir / "multi_dtb_Image.gz-dtb"
+        multi_path.write_bytes(gz_prefix + dtb1 + dtb2)
+        res_multi = dtb_verify.verify_image_gz_dtb(multi_path)
+        self.assertFalse(res_multi["ok"], res_multi)
+        self.assertEqual(res_multi["status"], "FAIL")
+        self.assertIn(
+            f"IMAGE_GZ_TRAILING_BYTES_BEFORE_FDT:bytes={len(dtb1)}",
+            res_multi["errors"],
+        )
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = dtb_verify.main(["--image", str(multi_path), "--compact"])
+        self.assertEqual(rc, 1)
+        self.assertEqual(json.loads(buf.getvalue())["status"], "FAIL")
+
+        # Extra padding bytes between gzip trailer and FDT
+        padding = b"\x00" * 16
+        padded_path = self.tmpdir / "padded_Image.gz-dtb"
+        padded_path.write_bytes(gz_prefix + padding + dtb1)
+        res_padded = dtb_verify.verify_image_gz_dtb(padded_path)
+        self.assertFalse(res_padded["ok"], res_padded)
+        self.assertEqual(res_padded["status"], "FAIL")
+        self.assertIn(
+            f"IMAGE_GZ_TRAILING_BYTES_BEFORE_FDT:bytes={len(padding)}",
+            res_padded["errors"],
+        )
+
+    def test_gzip_bomb_aborts_at_decompressed_cap(self) -> None:
+        dtb = make_synthetic_fdt()
+
+        # Exact boundary test with a custom cap
+        cap = 128 * 1024
+        exact_path = self.tmpdir / "exact_cap_Image.gz-dtb"
+        exact_path.write_bytes(gzip.compress(b"A" * cap) + dtb)
+        res_exact = dtb_verify.verify_image_gz_dtb(exact_path, max_decompressed_bytes=cap)
+        self.assertTrue(res_exact["ok"], res_exact)
+
+        over_by_one_path = self.tmpdir / "over_cap_Image.gz-dtb"
+        over_by_one_path.write_bytes(gzip.compress(b"A" * (cap + 1)) + dtb)
+        res_over = dtb_verify.verify_image_gz_dtb(over_by_one_path, max_decompressed_bytes=cap)
+        self.assertFalse(res_over["ok"], res_over)
+        self.assertIn(
+            f"IMAGE_GZ_DECOMPRESSED_SIZE_EXCEEDED:max_bytes={cap}",
+            res_over["errors"],
+        )
+
+        # Real gzip bomb exceeding default MAX_KERNEL_DECOMPRESSED_BYTES (128 MiB)
+        bomb_gz = gzip.compress(
+            b"\x00" * (dtb_verify.MAX_KERNEL_DECOMPRESSED_BYTES + 2 * 1024 * 1024),
+            compresslevel=9,
+        )
+        self.assertLess(len(bomb_gz), 512 * 1024)
+        bomb_path = self.tmpdir / "bomb_Image.gz-dtb"
+        bomb_path.write_bytes(bomb_gz + dtb)
+
+        res_bomb = dtb_verify.verify_image_gz_dtb(bomb_path)
+        self.assertFalse(res_bomb["ok"], res_bomb)
+        self.assertEqual(res_bomb["status"], "FAIL")
+        self.assertIn(
+            f"IMAGE_GZ_DECOMPRESSED_SIZE_EXCEEDED:max_bytes={dtb_verify.MAX_KERNEL_DECOMPRESSED_BYTES}",
+            res_bomb["errors"],
+        )
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = dtb_verify.main(["--image", str(bomb_path), "--compact"])
+        self.assertEqual(rc, 1)
+        self.assertEqual(json.loads(buf.getvalue())["status"], "FAIL")
+
 
 class TestAuditProbeAndIsolation(unittest.TestCase):
     def setUp(self) -> None:

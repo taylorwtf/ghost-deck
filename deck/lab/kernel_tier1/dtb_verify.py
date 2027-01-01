@@ -29,8 +29,9 @@ import json
 import os
 import struct
 import sys
+import zlib
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 try:
     from deck.lab.kernel_tier1 import (
@@ -64,6 +65,9 @@ FDT_MAGIC_BYTES = struct.pack(">I", FDT_MAGIC)
 GZIP_MAGIC_BYTES = b"\x1f\x8b"
 MAX_STANDALONE_DTB_BYTES = 4 * 1024 * 1024
 MAX_IMAGE_OR_BOOT_IMG_BYTES = 64 * 1024 * 1024
+MAX_KERNEL_DECOMPRESSED_BYTES = 128 * 1024 * 1024
+_GZIP_INPUT_CHUNK_BYTES = 65536
+_GZIP_OUTPUT_CHUNK_BYTES = 65536
 
 
 @dataclasses.dataclass(frozen=True)
@@ -222,11 +226,77 @@ def locate_trailing_fdt(buf: bytes) -> Tuple[Optional[int], Optional[FdtHeader],
     return None, None, "FDT_MAGIC_NOT_FOUND"
 
 
+def validate_gzip_prefix(
+    prefix: Union[bytes, bytearray, memoryview],
+    *,
+    max_decompressed_bytes: int = MAX_KERNEL_DECOMPRESSED_BYTES,
+) -> Optional[str]:
+    """Validate that ``prefix`` is a complete, uncorrupted gzip stream ending at EOF.
+
+    Streams ``prefix`` through ``zlib.decompressobj(16 + zlib.MAX_WBITS)`` in
+    bounded chunks, discarding decompressed output while counting total bytes so
+    a crafted gzip bomb aborts immediately upon crossing ``max_decompressed_bytes``.
+    Returns ``None`` on success or a structured error string on failure.
+    """
+    if (
+        isinstance(max_decompressed_bytes, bool)
+        or not isinstance(max_decompressed_bytes, int)
+        or max_decompressed_bytes < 0
+    ):
+        raise ValueError(
+            f"max_decompressed_bytes must be a non-negative integer, got {max_decompressed_bytes!r}"
+        )
+
+    view = memoryview(prefix)
+    decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    total = 0
+    pos = 0
+
+    try:
+        while pos < len(view) and not decomp.eof:
+            chunk = view[pos : pos + _GZIP_INPUT_CHUNK_BYTES]
+            pos += len(chunk)
+            pending: Union[bytes, memoryview] = chunk
+            while pending and not decomp.eof:
+                remaining = max_decompressed_bytes - total
+                limit = min(_GZIP_OUTPUT_CHUNK_BYTES, remaining + 1)
+                out = decomp.decompress(pending, limit)
+                total += len(out)
+                if total > max_decompressed_bytes:
+                    return (
+                        f"IMAGE_GZ_DECOMPRESSED_SIZE_EXCEEDED:max_bytes={max_decompressed_bytes}"
+                    )
+                pending = decomp.unconsumed_tail
+
+        if not decomp.eof:
+            remaining = max_decompressed_bytes - total
+            limit = min(_GZIP_OUTPUT_CHUNK_BYTES, remaining + 1)
+            flushed = decomp.flush(limit)
+            total += len(flushed)
+            if total > max_decompressed_bytes:
+                return (
+                    f"IMAGE_GZ_DECOMPRESSED_SIZE_EXCEEDED:max_bytes={max_decompressed_bytes}"
+                )
+    except zlib.error as exc:
+        return f"IMAGE_GZ_CORRUPT_GZIP_STREAM:{exc}"
+
+    if not decomp.eof:
+        return "IMAGE_GZ_TRUNCATED_GZIP_STREAM"
+
+    unfed_bytes = len(view) - pos
+    trailing_bytes = len(decomp.unused_data) + unfed_bytes
+    if trailing_bytes > 0:
+        return f"IMAGE_GZ_TRAILING_BYTES_BEFORE_FDT:bytes={trailing_bytes}"
+
+    return None
+
+
 def verify_image_gz_dtb(
     image_path: Path,
     *,
     standalone_dtb_path: Optional[Path] = None,
     expected_totalsize: int = EXPECTED_DTB_TOTALSIZE,
+    max_decompressed_bytes: int = MAX_KERNEL_DECOMPRESSED_BYTES,
 ) -> Dict[str, Any]:
     """Verify ``Image.gz-dtb`` gzip prefix, trailing FDT totalsize, and optional DTB byte match."""
     data, err = _read_regular_file_bytes(image_path, max_bytes=MAX_IMAGE_OR_BOOT_IMG_BYTES)
@@ -259,6 +329,13 @@ def verify_image_gz_dtb(
         remaining_bytes = len(data) - fdt_offset
         if fdt_offset == 0:
             errors.append("IMAGE_GZ_EMPTY_KERNEL_PREFIX")
+        elif has_gzip_magic:
+            gzip_err = validate_gzip_prefix(
+                memoryview(data)[:fdt_offset],
+                max_decompressed_bytes=max_decompressed_bytes,
+            )
+            if gzip_err is not None:
+                errors.append(gzip_err)
         if hdr.totalsize != expected_totalsize:
             errors.append(
                 f"DTB_TOTALSIZE_MISMATCH:actual={hdr.totalsize},expected={expected_totalsize}"
