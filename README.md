@@ -101,7 +101,7 @@ things — never bare `kill` / `pgrep`.
 | `gnss_log.py` | Continuous GNSS position logger. |
 | `sensor_daemon.py` | Capability-gated presence/motion/light logger. Reads `/dev/input/event*` and writes 1 Hz JSONL ticks to `/data/local/sensors.jsonl` (`flock`-guarded). |
 | `scout_ingest.py` | Pull-based wireless ADB Scout collector. Polls `dumpsys telephony.registry` and `dumpsys location` into `rf.db` (`cells`, `gnss`, `events`) and rotating `scout.jsonl`. |
-| `rndis_keep.py` / `rndis_keep.sh` | USB RNDIS (`rndis0`) link and IPv4 (`10.77.77.2/24`) keepalive across USB re-enumeration storms (`flock`-guarded). |
+| `rndis_keep.py` | Event-driven netlink USB RNDIS (`rndis0`) link and IPv4 (`10.77.77.2/24`) manager across USB re-enumeration storms (`flock`-guarded). |
 | `talk_ptt.py` | Push-to-talk. |
 | `usb_pull.py` | Pulls ring captures off a tethered host into the deck. |
 | `deck_supervisor.py` / `deck_cycle.py` | Lifecycle management and tiered battery load shedding (`<15%` sleeps screen & force-stops `com.local.deckkiosk`; `<8%` stops `lte_decode.py`, `modem_log.py`, `gnss_log.py`, `talk_ptt.py`; `>=22%` restores both). Shed state lives strictly in memory so reboots re-evaluate live battery capacity from `/sys/class/power_supply/battery/capacity` (bind-mounted by `boot/99-deck.sh`, configurable via `DECK_BATTERY_CAPACITY_PATH`). |
@@ -277,7 +277,7 @@ ls -la /root/deck/logs/pstore/
 │   ├── rf_watchdog.py                # alert engine
 │   ├── sensor_daemon.py              # evdev motion/light -> sensors.jsonl
 │   ├── scout_ingest.py               # wireless ADB Scout cellular/GNSS ingest
-│   ├── rndis_keep.py · rndis_keep.sh # USB RNDIS link + IPv4 keepalive
+│   ├── rndis_keep.py                 # USB RNDIS link + IPv4 manager
 │   ├── lte/
 │   │   ├── lte_watch.py              # diag supervisor
 │   │   └── qcsuper/                  # vendored capture tool (ADB stripped)
