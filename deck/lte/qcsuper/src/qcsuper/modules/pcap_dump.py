@@ -17,6 +17,7 @@ from ..modules._enable_log_mixin import (
     TYPES_FOR_RAW_PACKET_LOGGING,
     TYPES_FOR_IP_TRAFFIC_LOGGING,
 )
+from ..modules._utils import FileType, format_rotated_path, is_rotatable_path
 from ..modules.decoded_sibs_dump import DecodedSibsDumper
 
 MODULES_DIR = realpath(dirname(__file__))
@@ -69,6 +70,8 @@ class PcapDumper(DecodedSibsDumper):
         reassemble_sibs,
         decrypt_nas,
         include_ip_traffic,
+        path_template=None,
+        current_path=None,
     ):
 
         self._file_lock = Lock()
@@ -77,6 +80,10 @@ class PcapDumper(DecodedSibsDumper):
         self._last_flush = 0.0
 
         self.pcap_file = pcap_file
+        self.path_template = (
+            path_template if is_rotatable_path(path_template) else None
+        )
+        self.current_path = current_path
 
         """
             Write a PCAP file header - https://wiki.wireshark.org/Development/LibpcapFileFormat#File_Format
@@ -84,21 +91,7 @@ class PcapDumper(DecodedSibsDumper):
 
         if not self.pcap_file.appending_to_file:
             with self._file_lock:
-                self.pcap_file.write(
-                    pack(
-                        '<IHHi4xII',
-                        0xA1B2C3D4,  # PCAP Magic
-                        2,
-                        4,  # Version
-                        0,  # Timezone
-                        self.SNAPLEN,  # Max packet length
-                        101,  # LINKTYPE_RAW (IPv4/IPv6 auto-detect)
-                    )
-                )
-                self._flush_locked()
-                # Keep _last_flush at 0.0 so the first captured packet also
-                # flushes promptly.
-                self._last_flush = 0.0
+                self._write_pcap_header_locked()
 
         self.diag_input = diag_input
 
@@ -875,6 +868,61 @@ class PcapDumper(DecodedSibsDumper):
         except ValueError as exc:
             warning('Skipping oversized NR RRC payload: %s' % exc)
             return None
+
+    def _write_pcap_header_locked(self):
+        self.pcap_file.write(
+            pack(
+                '<IHHi4xII',
+                0xA1B2C3D4,  # PCAP Magic
+                2,
+                4,  # Version
+                0,  # Timezone
+                self.SNAPLEN,  # Max packet length
+                101,  # LINKTYPE_RAW (IPv4/IPv6 auto-detect)
+            )
+        )
+        self._flush_locked()
+        # Keep _last_flush at 0.0 so the first captured packet also
+        # flushes promptly.
+        self._last_flush = 0.0
+
+    def can_rotate(self):
+        return self.path_template is not None and not self._closed
+
+    def next_rotation_path(self, tm=None, suffix=0):
+        if self.path_template is None:
+            return None
+        return format_rotated_path(self.path_template, tm=tm, suffix=suffix)
+
+    def rotate(self, new_path):
+        with self._file_lock:
+            if self._closed:
+                return None
+            old_file = getattr(self, 'pcap_file', None)
+            if old_file is not None and not getattr(old_file, 'closed', False):
+                try:
+                    if hasattr(old_file, 'flush'):
+                        old_file.flush()
+                except BrokenPipeError:
+                    pass
+                finally:
+                    try:
+                        old_file.close()
+                    except BrokenPipeError:
+                        pass
+            try:
+                new_file = FileType('ab')(new_path)
+            except Exception:
+                self._closed = True
+                self.pcap_file = None
+                raise
+            self.pcap_file = new_file
+            self.current_path = new_path
+            self._records_since_flush = 0
+            self._last_flush = 0.0
+            if not self.pcap_file.appending_to_file:
+                self._write_pcap_header_locked()
+            return new_path
 
     def _flush_locked(self, now=None):
         pcap_file = getattr(self, 'pcap_file', None)

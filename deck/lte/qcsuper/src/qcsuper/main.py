@@ -4,16 +4,17 @@
 from logging import DEBUG, INFO, basicConfig, error, info, debug, warning
 from argparse import RawTextHelpFormatter
 from argparse import ArgumentParser
-from os.path import expanduser
+from os.path import exists, expanduser
 from pathlib import Path
 from sys import stderr
+import time
 
 from .modules.json_geo_dump import JsonGeoDumper
 from .modules.memory_dump import MemoryDumper
 from .modules.cli import CommandLineInterface
 from .modules.dlf_dump import DlfDumper
 from .modules.info import InfoRetriever
-from .modules._utils import FileType
+from .modules._utils import FileType, format_rotated_path, is_rotatable_path
 
 from .inputs.json_geo_read import JsonGeoReader
 from .inputs.usb_modem_pyserial import UsbModemPyserialConnector
@@ -127,7 +128,6 @@ def main():
     modules.add_argument(
         '--pcap-dump',
         metavar='PCAP_FILE',
-        type=FileType('ab'),
         help='Generate a PCAP file containing GSMTAP frames for 2G/3G/4G, to be loaded using Wireshark.',
     )
     modules.add_argument(
@@ -144,8 +144,14 @@ def main():
     modules.add_argument(
         '--dlf-dump',
         metavar='DLF_FILE',
-        type=FileType('ab'),
         help='Generate a DLF file to be loaded using QCSuper or QXDM, with network protocols logging.',
+    )
+    modules.add_argument(
+        '--rotate-interval',
+        metavar='SECONDS',
+        type=float,
+        default=None,
+        help='Rotate --pcap-dump and --dlf-dump files every SECONDS seconds (and on SIGHUP).',
     )
     modules.add_argument(
         '--json-geo-dump',
@@ -200,6 +206,9 @@ def main():
     )
 
     args = parser.parse_args()
+
+    if args.rotate_interval is not None and args.rotate_interval <= 0:
+        parser.error('--rotate-interval must be positive')
 
     basicConfig(
         stream=stderr,
@@ -273,7 +282,44 @@ def main():
         The classes implementing the modules are instancied below.
     """
 
+    diag_input.rotate_interval = args.rotate_interval
+
+    def _resolve_initial_capture_paths(pcap_arg, dlf_arg, rotate_interval):
+        use_template = (
+            rotate_interval is not None
+            or (isinstance(pcap_arg, str) and '%' in pcap_arg)
+            or (isinstance(dlf_arg, str) and '%' in dlf_arg)
+        )
+        if not use_template:
+            pcap_path = expanduser(pcap_arg) if is_rotatable_path(pcap_arg) else pcap_arg
+            dlf_path = expanduser(dlf_arg) if is_rotatable_path(dlf_arg) else dlf_arg
+            return pcap_path, dlf_path
+
+        tm = time.localtime()
+        suffix = 0
+        while True:
+            pcap_path = (
+                format_rotated_path(pcap_arg, tm=tm, suffix=suffix)
+                if is_rotatable_path(pcap_arg)
+                else pcap_arg
+            )
+            dlf_path = (
+                format_rotated_path(dlf_arg, tm=tm, suffix=suffix)
+                if is_rotatable_path(dlf_arg)
+                else dlf_arg
+            )
+            collision = (
+                (is_rotatable_path(pcap_arg) and exists(pcap_path))
+                or (is_rotatable_path(dlf_arg) and exists(dlf_path))
+            )
+            if not collision:
+                return pcap_path, dlf_path
+            suffix += 1
+
     def parse_modules_args(args):
+        pcap_open_path, dlf_open_path = _resolve_initial_capture_paths(
+            args.pcap_dump, args.dlf_dump, args.rotate_interval
+        )
 
         if args.memory_dump:
             diag_input.add_module(
@@ -287,13 +333,20 @@ def main():
         if args.pcap_dump:
             from .modules.pcap_dump import PcapDumper
 
+            pcap_file = FileType('ab')(pcap_open_path)
             diag_input.add_module(
                 PcapDumper(
                     diag_input,
-                    args.pcap_dump,
+                    pcap_file,
                     args.reassemble_sibs,
                     args.decrypt_nas,
                     args.include_ip_traffic,
+                    path_template=args.pcap_dump
+                    if is_rotatable_path(args.pcap_dump)
+                    else None,
+                    current_path=pcap_open_path
+                    if is_rotatable_path(args.pcap_dump)
+                    else None,
                 )
             )
         if args.wireshark_live:
@@ -318,7 +371,19 @@ def main():
         if args.info:
             diag_input.add_module(InfoRetriever(diag_input))
         if args.dlf_dump:
-            diag_input.add_module(DlfDumper(diag_input, args.dlf_dump))
+            dlf_file = FileType('ab')(dlf_open_path)
+            diag_input.add_module(
+                DlfDumper(
+                    diag_input,
+                    dlf_file,
+                    path_template=args.dlf_dump
+                    if is_rotatable_path(args.dlf_dump)
+                    else None,
+                    current_path=dlf_open_path
+                    if is_rotatable_path(args.dlf_dump)
+                    else None,
+                )
+            )
 
     # if args.efs_dump:
     #     raise NotImplementedError
