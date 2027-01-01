@@ -64,6 +64,17 @@ jobs:
           fi
           timeout 120 sh tests/test_watchdog_trust.sh >/tmp/gate_trust.out 2>&1 \
             || { echo "GATE RED: watchdog trust failed."; exit 1; }
+          timeout 120 bash tests/test_watchdog_trust.sh >/tmp/gate_trust_bash.out 2>&1 \
+            || { echo "GATE RED: watchdog trust (bash) failed."; exit 1; }
+          if ! command -v mksh >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1; then
+            sudo apt-get update -qq >/dev/null 2>&1 && sudo apt-get install -y -qq mksh >/dev/null 2>&1 || true
+          fi
+          if command -v mksh >/dev/null 2>&1; then
+            timeout 120 mksh tests/test_watchdog_trust.sh >/tmp/gate_trust_mksh.out 2>&1 \
+              || { echo "GATE RED: watchdog trust (mksh) failed."; exit 1; }
+          else
+            echo "mksh not available; skipping mksh watchdog trust run." > /tmp/gate_trust_mksh.out
+          fi
           timeout 180 sh tests/test_kernel_tier1_scripts.sh >/tmp/gate_tier1.out 2>&1 \
             || { echo "GATE RED: kernel tier1 scripts failed."; exit 1; }
           echo "GATE GREEN"
@@ -80,6 +91,10 @@ jobs:
           tail -30 /tmp/gate_full.out 2>/dev/null
           echo "=== trust ==="
           tail -10 /tmp/gate_trust.out 2>/dev/null
+          echo "=== trust (bash) ==="
+          tail -10 /tmp/gate_trust_bash.out 2>/dev/null
+          echo "=== trust (mksh) ==="
+          tail -10 /tmp/gate_trust_mksh.out 2>/dev/null
           echo "=== kernel tier1 ==="
           grep -E '^FAIL: ' /tmp/gate_tier1.out 2>/dev/null | head -40
           tail -10 /tmp/gate_tier1.out 2>/dev/null

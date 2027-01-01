@@ -1,5 +1,6 @@
 #!/system/bin/sh
 # 99-deck.sh - Magisk service.d boot hook: prepare chroot mounts, then supervise deck watchdog.
+command set -o posix 2>/dev/null || true
 
 CH="${CH:-/data/local/linux}"
 DECK_DIR="${DECK_DIR:-$CH/root/deck}"

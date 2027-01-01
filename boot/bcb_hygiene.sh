@@ -6,6 +6,7 @@
 # the verified canonical `misc` block device, backs up the header into a
 # root-owned directory, and zeros ONLY those 2048 bytes when the 32-byte
 # `command` field is a stale `boot-recovery` or `bootonce-bootloader`.
+command set -o posix 2>/dev/null || true
 
 BCB_HEADER_BYTES=2048
 BCB_EMPTY_SHA256="e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"

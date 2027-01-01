@@ -1,5 +1,6 @@
 #!/system/bin/sh
 # Stage2 boot hook: wait for chroot deck, evict factory diag holder, start lte_watch
+command set -o posix 2>/dev/null || true
 
 EDGE_CORE_DIR="${EDGE_CORE_DIR:-/data/adb/edge-core}"
 STAGE2_LOG="${STAGE2_LOG:-$EDGE_CORE_DIR/stage2-boot.log}"

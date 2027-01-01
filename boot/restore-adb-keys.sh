@@ -5,6 +5,7 @@
 # Strict POSIX /system/bin/sh compatible with Android toybox utilities.
 # Fails closed on symlinks or untrusted ownership/permissions and exits cleanly
 # when executed directly so Android boot and adbd startup are never blocked.
+command set -o posix 2>/dev/null || true
 
 ADB_KEYS_SRC="${ADB_KEYS_SRC:-/sbin/deck_adb_keys}"
 ADB_KEYS_DIR="${ADB_KEYS_DIR:-/data/misc/adb}"
