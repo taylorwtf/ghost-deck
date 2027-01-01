@@ -9,6 +9,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -972,6 +973,201 @@ function makeEnv(metaToken, fetchImpl) {
             timeout=10,
         )
         self.assertEqual(proc.returncode, 0, f"Node map_es56 test failed:\n{proc.stdout}\n{proc.stderr}")
+
+    def test_map_es56_auth_prompt_base64_token_cookie_authenticates_server(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not available")
+
+        b64_token = "MapOp+42/Base64=="
+        expected_encoded = urllib.parse.quote(b64_token, safe="")
+        expected_set_cookie = f"deck_token={expected_encoded}; Path=/; SameSite=Strict"
+
+        js_test = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+const htmlSrc = fs.readFileSync(process.argv[1], "utf8");
+const targetToken = process.argv[2];
+const m = htmlSrc.match(/<script>([\s\S]*?)<\/script>/);
+assert(m, "Could not locate <script> in map_es56.html");
+const scriptSrc = m[1];
+
+const ss = {};
+const elements = {};
+let reloads = 0;
+
+function makeEl(tag) {
+  const el = {
+    tagName: String(tag).toUpperCase(),
+    id: "",
+    style: { cssText: "" },
+    children: [],
+    value: "",
+    textContent: "",
+    disabled: false,
+    onclick: null,
+    onkeydown: null,
+    setAttribute(k, v) { this[k] = v; },
+    appendChild(child) {
+      this.children.push(child);
+      if (child && child.id) elements[child.id] = child;
+      return child;
+    },
+    focus() {},
+    select() {},
+    remove() {
+      if (this.id && elements[this.id] === this) delete elements[this.id];
+    },
+    set innerHTML(html) {
+      this._innerHTML = html;
+      if (html.indexOf("deckAuthInput") !== -1) {
+        elements["deckAuthInput"] = makeEl("input");
+        elements["deckAuthInput"].id = "deckAuthInput";
+      }
+      if (html.indexOf("deckAuthBtn") !== -1) {
+        elements["deckAuthBtn"] = makeEl("button");
+        elements["deckAuthBtn"].id = "deckAuthBtn";
+      }
+      if (html.indexOf("deckAuthErr") !== -1) {
+        elements["deckAuthErr"] = makeEl("div");
+        elements["deckAuthErr"].id = "deckAuthErr";
+      }
+    },
+    get innerHTML() { return this._innerHTML || ""; },
+  };
+  return el;
+}
+
+const document = {
+  cookie: "",
+  head: makeEl("head"),
+  body: makeEl("body"),
+  querySelector() { return null; },
+  getElementById(id) { return elements[id] || null; },
+  createElement(tag) { return makeEl(tag); },
+};
+
+const sandbox = {
+  console,
+  encodeURIComponent,
+  Promise,
+  Headers,
+  document,
+  sessionStorage: {
+    getItem(k) { return Object.prototype.hasOwnProperty.call(ss, k) ? ss[k] : null; },
+    setItem(k, v) { ss[k] = String(v); },
+    removeItem(k) { delete ss[k]; },
+  },
+  localStorage: {
+    getItem() { return null; },
+    setItem() {},
+    removeItem() {},
+  },
+  location: {
+    origin: "http://127.0.0.1:8400",
+    href: "http://127.0.0.1:8400/map/",
+    search: "",
+    pathname: "/map/",
+    reload() { reloads += 1; },
+  },
+  history: { replaceState() {} },
+  Blob: function Blob() {},
+  URL: { createObjectURL() { return "blob:mock"; } },
+  setTimeout(fn) { return 1; },
+  clearTimeout() {},
+  fetch(input, init) {
+    const hdrs = (init && init.headers) || {};
+    const tok = hdrs["X-Deck-Token"] || "";
+    if (tok === targetToken) {
+      return Promise.resolve({ ok: true, status: 200, text: () => Promise.resolve("// ok") });
+    }
+    return Promise.resolve({ ok: false, status: 401, text: () => Promise.resolve('{"ok":false}') });
+  },
+};
+sandbox.window = sandbox;
+vm.runInNewContext(scriptSrc, sandbox);
+
+(async () => {
+  await new Promise((r) => setImmediate(r));
+  assert(elements["deckAuthOverlay"], "401 response must open deckAuthOverlay");
+  elements["deckAuthInput"].value = targetToken;
+  elements["deckAuthBtn"].onclick();
+  await new Promise((r) => setImmediate(r));
+  assert.strictEqual(reloads, 1, "Valid base64 token must reload after server verification");
+  assert.strictEqual(ss["deck_token"], targetToken, "sessionStorage must store raw base64 token");
+  assert(
+    document.cookie.includes("deck_token=" + encodeURIComponent(targetToken)),
+    "document.cookie must percent-encode base64 token"
+  );
+  assert(document.cookie.includes("Path=/"), "Cookie must include Path=/");
+  assert(document.cookie.includes("SameSite=Strict"), "Cookie must include SameSite=Strict");
+  process.stdout.write(JSON.stringify({ cookie: document.cookie }));
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+        proc = subprocess.run(
+            [node, "-e", js_test, os.path.join(DECK_DIR, "map_es56.html"), b64_token],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(proc.returncode, 0, f"Node map_es56 base64 test failed:\n{proc.stdout}\n{proc.stderr}")
+        cookie_str = json.loads(proc.stdout)["cookie"]
+        cookie_pair = cookie_str.split(";", 1)[0].strip()
+        self.assertEqual(cookie_pair, f"deck_token={expected_encoded}")
+
+        orig_token = deck_server.AUTH_TOKEN
+        deck_server.AUTH_TOKEN = b64_token
+        try:
+            # Encoded cookie from map_es56.html must authenticate against non-loopback RemoteClientH
+            status, headers, _ = self._request(
+                self.remote_srv.server_port,
+                "GET",
+                "/map",
+                headers={"Cookie": cookie_pair},
+                auth=False,
+            )
+            self.assertEqual(status, 302)
+            self.assertEqual(headers.get("Location"), "/map/?kiosk=1")
+            self.assertEqual(headers.get("Set-Cookie"), expected_set_cookie)
+
+            status, headers, body = self._request(
+                self.remote_srv.server_port,
+                "GET",
+                "/map/",
+                headers={"Cookie": cookie_pair},
+                auth=False,
+            )
+            self.assertEqual(status, 200)
+            self.assertEqual(headers.get("Set-Cookie"), expected_set_cookie)
+            self.assertIn(f'<meta name="deck-token" content="{b64_token}">'.encode("utf-8"), body)
+
+            status, _, _ = self._request(
+                self.remote_srv.server_port,
+                "GET",
+                "/map/apartment-map.js",
+                headers={"Cookie": cookie_pair},
+                auth=False,
+            )
+            self.assertEqual(status, 200)
+
+            # Tampered percent-encoded cookie must return 401
+            tampered_cookie = f"deck_token={expected_encoded}X"
+            for path in ("/map", "/map/", "/map/apartment-map.js"):
+                status, _, _ = self._request(
+                    self.remote_srv.server_port,
+                    "GET",
+                    path,
+                    headers={"Cookie": tampered_cookie},
+                    auth=False,
+                )
+                self.assertEqual(status, 401)
+        finally:
+            deck_server.AUTH_TOKEN = orig_token
 
     def test_rest_bridge_proxy_mode_clears_stale_token_and_omits_auth_header(self):
         node = shutil.which("node")

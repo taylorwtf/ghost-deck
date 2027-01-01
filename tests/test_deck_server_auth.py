@@ -18,6 +18,7 @@ import time
 import unittest
 from unittest import mock
 import urllib.error
+import urllib.parse
 import urllib.request
 from http.server import ThreadingHTTPServer
 
@@ -732,6 +733,110 @@ class TestDeckServerAuth(unittest.TestCase):
             resp = self._raw_http(raw)
             self.assertTrue(resp.startswith(b"HTTP/1.0 101") or resp.startswith(b"HTTP/1.1 101"), resp[:120])
         finally:
+            deck_server.EXPORT_DIR = orig_export_dir
+
+    def test_base64_cookie_token_raw_and_percent_encoded_auth(self):
+        b64_token = "AbC+123/xyz==+"
+        encoded_token = urllib.parse.quote(b64_token, safe="")
+        self.assertEqual(encoded_token, "AbC%2B123%2Fxyz%3D%3D%2B")
+        expected_set_cookie = f"deck_token={encoded_token}; Path=/; SameSite=Strict"
+        expected_meta = f'<meta name="deck-token" content="{b64_token}">'.encode("utf-8")
+
+        orig_export_dir = deck_server.EXPORT_DIR
+        orig_token = deck_server.AUTH_TOKEN
+        orig_loopback = deck_server.H._client_is_loopback
+        export_dir = os.path.join(self.tmpdir, "export_b64")
+        bundle_dir = os.path.join(export_dir, "20261220_120000")
+        os.makedirs(bundle_dir, exist_ok=True)
+        csv_payload = b"bssid,ssid\naa:bb:cc:dd:ee:ff,ghost-b64\n"
+        with open(os.path.join(bundle_dir, "wifi.csv"), "wb") as fh:
+            fh.write(csv_payload)
+        with open(os.path.join(bundle_dir, "manifest.json"), "w", encoding="utf-8") as fh:
+            json.dump({"wifi": [1, "0" * 32]}, fh)
+
+        deck_server.EXPORT_DIR = export_dir
+        deck_server.AUTH_TOKEN = b64_token
+        deck_server.H._client_is_loopback = lambda self: False
+        try:
+            for cookie_val in (b64_token, encoded_token):
+                cookie_hdr = {"Cookie": f"deck_token={cookie_val}"}
+
+                code, body, hdrs = self._request("GET", "/", headers=cookie_hdr)
+                self.assertEqual(code, 200)
+                self.assertIn(expected_meta, body)
+                self.assertEqual(hdrs.get("Set-Cookie"), expected_set_cookie)
+
+                conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+                try:
+                    conn.request("GET", "/map", headers=cookie_hdr)
+                    resp = conn.getresponse()
+                    resp.read()
+                    map_hdrs = dict(resp.getheaders())
+                    self.assertEqual(resp.status, 302)
+                    self.assertEqual(map_hdrs.get("Location"), "/map/?kiosk=1")
+                    self.assertEqual(map_hdrs.get("Set-Cookie"), expected_set_cookie)
+                finally:
+                    conn.close()
+
+                code, body, hdrs = self._request("GET", "/map/", headers=cookie_hdr)
+                self.assertEqual(code, 200)
+                self.assertIn(expected_meta, body)
+                self.assertEqual(hdrs.get("Set-Cookie"), expected_set_cookie)
+
+                code, body, _ = self._request(
+                    "GET",
+                    "/api/exportfile?dir=20261220_120000&table=wifi",
+                    headers=cookie_hdr,
+                )
+                self.assertEqual(code, 200)
+                self.assertEqual(body, csv_payload)
+
+            # Invalid or tampered percent-encoded cookies must still be rejected
+            for bad_cookie in (
+                f"{encoded_token}X",
+                f"%20{encoded_token}",
+                encoded_token.replace("%2B", "%252B"),
+                "wrong%2Btoken%2Fval%3D",
+            ):
+                bad_hdr = {"Cookie": f"deck_token={bad_cookie}"}
+
+                conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+                try:
+                    conn.request("GET", "/map", headers=bad_hdr)
+                    resp = conn.getresponse()
+                    resp.read()
+                    self.assertEqual(resp.status, 401)
+                    self.assertNotIn("Set-Cookie", dict(resp.getheaders()))
+                finally:
+                    conn.close()
+
+                code, _, hdrs = self._request("GET", "/map/", headers=bad_hdr)
+                self.assertEqual(code, 401)
+                self.assertNotIn("Set-Cookie", hdrs)
+
+                code, _, _ = self._request(
+                    "GET",
+                    "/api/exportfile?dir=20261220_120000&table=wifi",
+                    headers=bad_hdr,
+                )
+                self.assertEqual(code, 401)
+
+                code, body, hdrs = self._request("GET", "/", headers=bad_hdr)
+                self.assertEqual(code, 200)
+                self.assertNotIn(b'<meta name="deck-token"', body)
+                self.assertNotIn("deck_token=", hdrs.get("Set-Cookie", ""))
+
+            # Query-string deck_token must remain rejected on HTTP routes
+            code, _, _ = self._request(
+                "GET",
+                f"/api/exportfile?dir=20261220_120000&table=wifi&deck_token={encoded_token}",
+            )
+            self.assertEqual(code, 401)
+            code, _, _ = self._request("GET", f"/map/?deck_token={encoded_token}")
+            self.assertEqual(code, 401)
+        finally:
+            deck_server.H._client_is_loopback = orig_loopback
+            deck_server.AUTH_TOKEN = orig_token
             deck_server.EXPORT_DIR = orig_export_dir
 
     def test_index_html_export_links_omit_query_token_and_signin_sets_cookie(self):
