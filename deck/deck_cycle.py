@@ -4,8 +4,11 @@
 import os
 import signal
 import sys
+import time
 
 PYTHON_BIN = "/usr/bin/python3"
+DEFAULT_GRACE_TIMEOUT = 5.0
+DEFAULT_POLL_INTERVAL = 0.05
 
 
 def _read_proc_argv(cmdline_path):
@@ -18,28 +21,113 @@ def _read_proc_argv(cmdline_path):
     return [part.decode("utf-8", "replace") for part in stripped.split(b"\0")]
 
 
+def _read_proc_stat_state_pgrp(stat_path):
+    """Read (state, pgrp) from a /proc/<pid>/stat file, or return None."""
+    try:
+        with open(stat_path, "r", encoding="utf-8", errors="replace") as fh:
+            raw = fh.read()
+    except OSError:
+        return None
+    rparen = raw.rfind(")")
+    if rparen == -1:
+        return None
+    fields = raw[rparen + 1 :].split()
+    if len(fields) < 3:
+        return None
+    try:
+        return fields[0], int(fields[2])
+    except ValueError:
+        return None
+
+
+def _pgid_has_live_processes(pgid, proc_root="/proc", killpg_fn=None):
+    """Return True if any non-zombie process remains in process group pgid."""
+    saw_stat = False
+    try:
+        entries = os.listdir(proc_root)
+    except OSError:
+        entries = []
+
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+        parsed = _read_proc_stat_state_pgrp(os.path.join(proc_root, entry, "stat"))
+        if parsed is None:
+            continue
+        saw_stat = True
+        state, pgrp = parsed
+        if pgrp == pgid and state not in ("Z", "X"):
+            return True
+
+    if saw_stat:
+        return False
+
+    if killpg_fn is not None:
+        try:
+            killpg_fn(pgid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        except OSError:
+            return False
+    return False
+
+
 def cycle_daemon(
     path,
     proc_root="/proc",
     self_pid=None,
     kill_fn=None,
+    killpg_fn=None,
+    getpgid_fn=None,
+    grace_timeout=DEFAULT_GRACE_TIMEOUT,
+    poll_interval=DEFAULT_POLL_INTERVAL,
+    sleep_fn=None,
+    monotonic_fn=None,
+    pgid_alive_fn=None,
     stdout=None,
     stderr=None,
 ):
-    """Send SIGTERM to matching /usr/bin/python3 -u <path> processes.
+    """Stop matching /usr/bin/python3 -u <path> daemon processes.
+
+    When a matched PID leads its own process group (os.getpgid(pid) == pid),
+    sends SIGTERM to the entire process group via os.killpg, waits up to
+    grace_timeout for live processes in the group to exit, and escalates to
+    os.killpg(pid, SIGKILL) if any linger. Non-leader PIDs fall back to
+    single-PID SIGTERM so caller shell sessions are never signaled.
 
     Returns the list of PIDs (as ints) that were successfully signaled.
     """
     if self_pid is None:
         self_pid = os.getpid()
+    using_default_kill = kill_fn is None
     if kill_fn is None:
         kill_fn = os.kill
+    if killpg_fn is None and using_default_kill:
+        killpg_fn = os.killpg
+    if getpgid_fn is None and killpg_fn is not None:
+        if proc_root == "/proc" or not using_default_kill:
+            getpgid_fn = os.getpgid
+    if sleep_fn is None:
+        sleep_fn = time.sleep
+    if monotonic_fn is None:
+        monotonic_fn = time.monotonic
     if stdout is None:
         stdout = sys.stdout
     if stderr is None:
         stderr = sys.stderr
 
+    self_pgid = None
+    if getpgid_fn is not None:
+        try:
+            self_pgid = getpgid_fn(self_pid)
+        except OSError:
+            self_pgid = None
+
     stopped = []
+    pgid_targets = []
     try:
         entries = os.listdir(proc_root)
     except OSError as exc:
@@ -71,8 +159,22 @@ def cycle_daemon(
             and argv[1] == "-u"
             and argv[2] == path
         ):
+            use_pgid = False
+            if killpg_fn is not None and getpgid_fn is not None:
+                try:
+                    pgid = getpgid_fn(pid)
+                except ProcessLookupError:
+                    continue
+                except OSError:
+                    pgid = None
+                if pgid == pid and (self_pgid is None or pgid != self_pgid):
+                    use_pgid = True
+
             try:
-                kill_fn(pid, signal.SIGTERM)
+                if use_pgid:
+                    killpg_fn(pid, signal.SIGTERM)
+                else:
+                    kill_fn(pid, signal.SIGTERM)
             except ProcessLookupError:
                 continue
             except OSError as exc:
@@ -80,6 +182,36 @@ def cycle_daemon(
                 continue
             stdout.write("STOPPED %s pid=%d\n" % (path, pid))
             stopped.append(pid)
+            if use_pgid:
+                pgid_targets.append(pid)
+
+    if pgid_targets and killpg_fn is not None:
+        check_alive = (
+            pgid_alive_fn
+            if pgid_alive_fn is not None
+            else (lambda pgid: _pgid_has_live_processes(pgid, proc_root=proc_root, killpg_fn=killpg_fn))
+        )
+        remaining = list(pgid_targets)
+        deadline = monotonic_fn() + max(0.0, float(grace_timeout))
+        poll_step = max(0.001, float(poll_interval))
+        while remaining:
+            remaining = [pgid for pgid in remaining if check_alive(pgid)]
+            if not remaining:
+                break
+            now = monotonic_fn()
+            if now >= deadline:
+                break
+            sleep_fn(min(poll_step, max(0.0, deadline - now)))
+
+        for pgid in remaining:
+            try:
+                killpg_fn(pgid, signal.SIGKILL)
+            except ProcessLookupError:
+                continue
+            except OSError as exc:
+                stderr.write("FAILED to SIGKILL %s pgid=%d: %s\n" % (path, pgid, exc))
+                continue
+            stdout.write("KILLED %s pgid=%d\n" % (path, pgid))
 
     return stopped
 

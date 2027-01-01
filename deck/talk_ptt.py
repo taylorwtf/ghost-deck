@@ -44,6 +44,7 @@ for _p in (os.path.dirname(os.path.abspath(__file__)), "/root/deck"):
     if _p and _p not in sys.path:
         sys.path.insert(0, _p)
 from state_io import RotatingJsonlWriter
+import pdeathsig
 
 EVT = struct.Struct("<qqHHi")
 
@@ -290,7 +291,10 @@ def start_rec(now):
     try:
         rec_proc = subprocess.Popen(
             [TINYCAP, rec_path, "-D", "0", "-d", "8", "-c", "1", "-b", "16", "-r", "16000"],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            preexec_fn=pdeathsig.make_preexec(signal.SIGINT),
+        )
     except Exception:
         rec_proc = None
         rec_start = None

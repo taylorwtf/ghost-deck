@@ -11,6 +11,7 @@ _DECK_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _DECK_DIR not in sys.path:
     sys.path.insert(0, _DECK_DIR)
 from state_io import atomic_update_json
+import pdeathsig
 import trusted_io
 
 DIAG = "/dev/diag"
@@ -636,8 +637,10 @@ def _terminate_proc(proc):
             proc.wait()
 
 def _run_capture_window(cmd, timeout_s, cwd=None, stop_event=None):
+    target_cwd = QCS if cwd is None else cwd
+    spawn_cmd = pdeathsig.wrap_command(cmd, signal.SIGTERM, cwd=target_cwd)
     proc = subprocess.Popen(
-        cmd, cwd=QCS if cwd is None else cwd,
+        spawn_cmd, cwd=target_cwd,
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
     try:
