@@ -923,6 +923,7 @@ class MapCore {
     this._voiceInited = false;
     this._rfmapOn = false;
     this._rfmapTimer = null;
+    this._rfmapWatchdog = null;
     this._rfmapPollGen = 0;
     this._rfmapInFlight = false;
     this._rfmapData = null;
@@ -4609,11 +4610,17 @@ class MapCore {
       clearTimeout(this._rfmapTimer);
       this._rfmapTimer = null;
     }
+    if (this._rfmapWatchdog !== null) {
+      clearTimeout(this._rfmapWatchdog);
+      this._rfmapWatchdog = null;
+    }
   }
   _rfmapDestroy() {
     this._rfmapOn = false;
     this._rfmapPollGen += 1;
     this._rfmapInFlight = false;
+    this._rfmapData = null;
+    this._rfmapErr = "";
     this._rfmapClearTimer();
   }
   toggleRfmap(forceState) {
@@ -4633,6 +4640,8 @@ class MapCore {
     if (!next) {
       this._rfmapPollGen += 1;
       this._rfmapInFlight = false;
+      this._rfmapData = null;
+      this._rfmapErr = "";
       this._rfmapClearTimer();
       if (panel) panel.classList.add("hide");
       if (this.gRfmap) {
@@ -4660,15 +4669,28 @@ class MapCore {
     if (!this._rfmapOn || this._destroyed) return;
     if (this._rfmapInFlight) return;
     if (typeof fetch !== "function") {
+      this._rfmapData = null;
       this._rfmapErr = "fetch unavailable";
       this._rfmapRender();
       return;
     }
+    this._rfmapClearTimer();
     this._rfmapInFlight = true;
     this._rfmapPollGen += 1;
     var gen = this._rfmapPollGen;
+    this._rfmapWatchdog = setTimeout(function () {
+      if (self._destroyed || !self._rfmapOn || gen !== self._rfmapPollGen) return;
+      self._rfmapWatchdog = null;
+      self._rfmapPollGen += 1;
+      self._rfmapInFlight = false;
+      self._rfmapData = null;
+      self._rfmapErr = "timeout";
+      self._rfmapRender();
+      self._rfmapSchedule();
+    }, 5000);
     fetch("/api/rfmap", { cache: "no-store", credentials: "same-origin" })
       .then(function (resp) {
+        if (self._destroyed || !self._rfmapOn || gen !== self._rfmapPollGen) return null;
         if (!resp || !resp.ok) {
           throw new Error("HTTP " + (resp ? resp.status : "error"));
         }
@@ -4676,6 +4698,10 @@ class MapCore {
       })
       .then(function (data) {
         if (self._destroyed || !self._rfmapOn || gen !== self._rfmapPollGen) return;
+        if (self._rfmapWatchdog !== null) {
+          clearTimeout(self._rfmapWatchdog);
+          self._rfmapWatchdog = null;
+        }
         self._rfmapInFlight = false;
         self._rfmapErr = "";
         self._rfmapData = data && typeof data === "object" ? data : null;
@@ -4684,7 +4710,12 @@ class MapCore {
       })
       .catch(function (err) {
         if (self._destroyed || !self._rfmapOn || gen !== self._rfmapPollGen) return;
+        if (self._rfmapWatchdog !== null) {
+          clearTimeout(self._rfmapWatchdog);
+          self._rfmapWatchdog = null;
+        }
         self._rfmapInFlight = false;
+        self._rfmapData = null;
         self._rfmapErr = err && err.message ? String(err.message) : "poll failed";
         self._rfmapRender();
         self._rfmapSchedule();
@@ -4712,7 +4743,7 @@ class MapCore {
     while (panel.firstChild) {
       panel.removeChild(panel.firstChild);
     }
-    var d = this._rfmapData;
+    var d = this._rfmapErr ? null : this._rfmapData;
     var overall = d && typeof d.overall_state === "string" ? d.overall_state.toUpperCase() : "STANDBY";
     if (overall !== "OCCUPIED" && overall !== "QUIET") overall = "STANDBY";
     var reason = d && typeof d.reason === "string" && d.reason ? d.reason : (this._rfmapErr ? "POLL_ERROR" : "LOADING");
@@ -4728,14 +4759,14 @@ class MapCore {
     var ageEl = document.createElement("span");
     var ageText = "NO DATA";
     var ageStale = false;
-    if (reason === "STALE_RF_INPUT") {
+    if (this._rfmapErr) {
+      ageText = "ERR";
+      ageStale = true;
+    } else if (reason === "STALE_RF_INPUT") {
       ageText = ageVal !== null ? "STALE " + ageVal.toFixed(1) + "s" : "STALE";
       ageStale = true;
     } else if (ageVal !== null) {
       ageText = "AGE " + ageVal.toFixed(1) + "s";
-    } else if (this._rfmapErr) {
-      ageText = "ERR";
-      ageStale = true;
     }
     ageEl.className = "rfmap-age" + (ageStale ? " stale" : "");
     ageEl.textContent = ageText;
@@ -4810,7 +4841,7 @@ class MapCore {
     g.removeAttribute("display");
     var byId = {};
     var i, item;
-    if (this._rfmapData && Array.isArray(this._rfmapData.rooms)) {
+    if (!this._rfmapErr && this._rfmapData && Array.isArray(this._rfmapData.rooms)) {
       for (i = 0; i < this._rfmapData.rooms.length; i++) {
         item = this._rfmapData.rooms[i];
         if (item && typeof item.room_id === "string") {
