@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
 """Unit and concurrency tests for deck/state_io.py, deck/lte/lte_watch.py, and deck/lte_decode.py."""
 
+import errno
 import json
 import os
 import shutil
+import stat
 import sys
 import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DECK_DIR = os.path.join(REPO_ROOT, "deck")
@@ -32,11 +35,98 @@ class TestStateIoAndLte(unittest.TestCase):
     def test_atomic_write_json_commits_and_leaves_no_tmp(self):
         target = os.path.join(self.tmpdir, "state.json")
         payload = {"status": "ok", "count": 42, "nested": {"a": [1, 2, 3]}}
-        state_io.atomic_write_json(target, payload)
+        events = []
+        orig_fsync = os.fsync
+        orig_replace = os.replace
+
+        def tracked_fsync(fd):
+            st = os.fstat(fd)
+            events.append("fsync:dir" if stat.S_ISDIR(st.st_mode) else "fsync:file")
+            return orig_fsync(fd)
+
+        def tracked_replace(src, dst):
+            events.append("replace")
+            return orig_replace(src, dst)
+
+        with mock.patch("state_io.os.fsync", side_effect=tracked_fsync), \
+             mock.patch("state_io.os.replace", side_effect=tracked_replace):
+            state_io.atomic_write_json(target, payload)
         with open(target, "r", encoding="utf-8") as fh:
             self.assertEqual(json.load(fh), payload)
         leftovers = [f for f in os.listdir(self.tmpdir) if f.endswith(".tmp")]
         self.assertEqual(leftovers, [])
+        self.assertEqual(events, ["fsync:file", "replace", "fsync:dir"])
+
+    def test_atomic_write_text_commits_fsyncs_and_cleans_up_on_error(self):
+        target = os.path.join(self.tmpdir, "wd_reset")
+        events = []
+        orig_fsync = os.fsync
+        orig_replace = os.replace
+
+        def tracked_fsync(fd):
+            st = os.fstat(fd)
+            events.append("fsync:dir" if stat.S_ISDIR(st.st_mode) else "fsync:file")
+            return orig_fsync(fd)
+
+        def tracked_replace(src, dst):
+            events.append("replace")
+            return orig_replace(src, dst)
+
+        with mock.patch("state_io.os.fsync", side_effect=tracked_fsync), \
+             mock.patch("state_io.os.replace", side_effect=tracked_replace):
+            state_io.atomic_write_text(target, "1700000000.5")
+
+        with open(target, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), "1700000000.5")
+        self.assertEqual(events, ["fsync:file", "replace", "fsync:dir"])
+        self.assertEqual([f for f in os.listdir(self.tmpdir) if f.endswith(".tmp")], [])
+
+        with mock.patch("state_io.os.replace", side_effect=OSError(errno.EIO, "replace failed")):
+            with self.assertRaises(OSError):
+                state_io.atomic_write_text(target, "should-not-persist")
+        self.assertEqual([f for f in os.listdir(self.tmpdir) if f.endswith(".tmp")], [])
+        with open(target, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), "1700000000.5")
+
+    def test_fsync_dir_ignores_unsupported_errnos_and_propagates_eio(self):
+        for err_no in (errno.EINVAL, errno.EBADF):
+            with mock.patch("state_io.os.fsync", side_effect=OSError(err_no, "unsupported")):
+                state_io.fsync_dir(self.tmpdir)
+        with mock.patch("state_io.os.fsync", side_effect=OSError(errno.EIO, "io error")):
+            with self.assertRaises(OSError) as ctx:
+                state_io.fsync_dir(self.tmpdir)
+            self.assertEqual(ctx.exception.errno, errno.EIO)
+
+    def test_deck_server_baseline_action_uses_synced_atomic_write_text(self):
+        import deck_server
+
+        events = []
+        orig_fsync = os.fsync
+        orig_replace = os.replace
+
+        def tracked_fsync(fd):
+            st = os.fstat(fd)
+            events.append("fsync:dir" if stat.S_ISDIR(st.st_mode) else "fsync:file")
+            return orig_fsync(fd)
+
+        def tracked_replace(src, dst):
+            events.append(("replace", dst))
+            return orig_replace(src, dst)
+
+        wd_reset_path = os.path.join(self.tmpdir, "wd_reset")
+        with mock.patch.object(deck_server, "SENT", self.tmpdir), \
+             mock.patch.object(deck_server, "verify_auth_token", return_value=True), \
+             mock.patch.object(deck_server, "evt"), \
+             mock.patch("state_io.os.fsync", side_effect=tracked_fsync), \
+             mock.patch("state_io.os.replace", side_effect=tracked_replace):
+            res = deck_server.do_action({"action": "baseline"})
+
+        self.assertEqual(res, {"ok": True})
+        self.assertTrue(os.path.isfile(wd_reset_path))
+        with open(wd_reset_path, "r", encoding="utf-8") as fh:
+            float(fh.read().strip())
+        self.assertEqual(events, ["fsync:file", ("replace", wd_reset_path), "fsync:dir"])
+        self.assertEqual([f for f in os.listdir(self.tmpdir) if f.endswith(".tmp")], [])
 
     def test_atomic_update_json_concurrent_increments(self):
         target = os.path.join(self.tmpdir, "counter.json")

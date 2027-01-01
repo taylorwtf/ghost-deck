@@ -2083,5 +2083,252 @@ class TestRfWatchdogMultiNode(unittest.TestCase):
         self.assertEqual(deduped_rev, expected)
 
 
+class TestRfWatchdogDurabilityAndQuarantine(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix="rf_watchdog_durability_test_")
+        self.db_path = os.path.join(self.tmpdir, "rf.db")
+        self.state_path = os.path.join(self.tmpdir, "deck_state.json")
+        self.base_path = os.path.join(self.tmpdir, "watchdog.json")
+        self.out_path = os.path.join(self.tmpdir, "watchdog_state.json")
+        self.wd_reset_path = os.path.join(self.tmpdir, "wd_reset")
+        self.lte_state_path = os.path.join(self.tmpdir, "lte_state.json")
+        self.mib_obs_path = os.path.join(self.tmpdir, "mib_obs.json")
+        self.paging_obs_path = os.path.join(self.tmpdir, "paging_obs.json")
+
+        _init_watchdog_db(self.db_path)
+        with open(self.state_path, "w", encoding="utf-8") as f:
+            json.dump({}, f)
+
+        self._orig_attrs = {
+            "DB": rf_watchdog.DB,
+            "STATE": rf_watchdog.STATE,
+            "BASE": rf_watchdog.BASE,
+            "OUT": rf_watchdog.OUT,
+            "ALERTS_JSONL": rf_watchdog.ALERTS_JSONL,
+            "WD_RESET": rf_watchdog.WD_RESET,
+            "LTE_STATE": rf_watchdog.LTE_STATE,
+            "MIB_OBS": rf_watchdog.MIB_OBS,
+            "PAGING_OBS": rf_watchdog.PAGING_OBS,
+            "ha_push": rf_watchdog.ha_push,
+            "_hb": rf_watchdog._hb,
+        }
+        self._orig_alert_t = dict(rf_watchdog.ALERT_T)
+        self._orig_pending_alerts = list(rf_watchdog._PENDING_ALERTS)
+
+        rf_watchdog.DB = self.db_path
+        rf_watchdog.STATE = self.state_path
+        rf_watchdog.BASE = self.base_path
+        rf_watchdog.OUT = self.out_path
+        rf_watchdog.ALERTS_JSONL = os.path.join(self.tmpdir, "alerts.jsonl")
+        rf_watchdog.WD_RESET = self.wd_reset_path
+        rf_watchdog.LTE_STATE = self.lte_state_path
+        rf_watchdog.MIB_OBS = self.mib_obs_path
+        rf_watchdog.PAGING_OBS = self.paging_obs_path
+        rf_watchdog.ha_push = lambda *args, **kwargs: None
+        rf_watchdog._hb = 0
+        rf_watchdog.ALERT_T.clear()
+        rf_watchdog._PENDING_ALERTS.clear()
+
+    def tearDown(self):
+        for k, v in self._orig_attrs.items():
+            setattr(rf_watchdog, k, v)
+        rf_watchdog.ALERT_T.clear()
+        rf_watchdog.ALERT_T.update(self._orig_alert_t)
+        rf_watchdog._PENDING_ALERTS[:] = self._orig_pending_alerts
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def _insert_wifi(self, rows):
+        conn = sqlite3.connect(self.db_path)
+        conn.executemany(
+            "INSERT OR REPLACE INTO wifi(bssid,ssid,chan,mhz,rssi,cipher,vendor,first,last) "
+            "VALUES (?,?,?,?,?,?,?,?,?)",
+            rows,
+        )
+        conn.commit()
+        conn.close()
+
+    def test_run_cycle_fsyncs_out_base_and_wd_reset_unlink_parent_dir(self):
+        import stat
+
+        now_ts = time.time()
+        self._insert_wifi([
+            ("aa:bb:cc:dd:ee:01", "SyncNet", 1, 2412, -50, "WPA2", "Vendor", now_ts, now_ts),
+        ])
+        with open(self.wd_reset_path, "w", encoding="utf-8") as f:
+            f.write(str(now_ts))
+
+        events = []
+        orig_fsync = os.fsync
+        orig_replace = os.replace
+        orig_unlink = os.unlink
+
+        def tracked_fsync(fd):
+            st = os.fstat(fd)
+            events.append("fsync:dir" if stat.S_ISDIR(st.st_mode) else "fsync:file")
+            return orig_fsync(fd)
+
+        def tracked_replace(src, dst):
+            events.append(("replace", dst))
+            return orig_replace(src, dst)
+
+        def tracked_unlink(path):
+            events.append(("unlink", path))
+            return orig_unlink(path)
+
+        with mock.patch("rf_watchdog.os.fsync", side_effect=tracked_fsync), \
+             mock.patch("rf_watchdog.os.replace", side_effect=tracked_replace), \
+             mock.patch("rf_watchdog.os.unlink", side_effect=tracked_unlink):
+            _, _, wrote = rf_watchdog.run_cycle({"bssids": {}, "ssid_bss": {}}, [], dirty=False)
+
+        self.assertTrue(wrote)
+        self.assertFalse(os.path.exists(self.wd_reset_path))
+        self.assertEqual(
+            events,
+            [
+                "fsync:file",
+                ("replace", self.out_path),
+                "fsync:dir",
+                "fsync:file",
+                ("replace", self.base_path),
+                "fsync:dir",
+                ("unlink", self.wd_reset_path),
+                "fsync:dir",
+            ],
+        )
+        leftovers = [f for f in os.listdir(self.tmpdir) if f.endswith(".tmp")]
+        self.assertEqual(leftovers, [])
+
+    def test_load_base_missing_file_is_quiet_with_no_alert(self):
+        import io
+
+        stderr_buf = io.StringIO()
+        with mock.patch("sys.stderr", stderr_buf):
+            base, dirty = rf_watchdog.load_base(self.base_path)
+
+        self.assertEqual(base, {"bssids": {}, "ssid_bss": {}})
+        self.assertFalse(dirty)
+        self.assertEqual(stderr_buf.getvalue(), "")
+        self.assertEqual(rf_watchdog._PENDING_ALERTS, [])
+        corrupt_files = [f for f in os.listdir(self.tmpdir) if ".corrupt." in f]
+        self.assertEqual(corrupt_files, [])
+
+    def test_load_base_corrupt_json_quarantines_and_alerts_through_main(self):
+        import io
+        import stat
+
+        raw_corrupt = "{not valid json"
+        with open(self.base_path, "w", encoding="utf-8") as f:
+            f.write(raw_corrupt)
+
+        fsync_kinds = []
+        orig_fsync = os.fsync
+
+        def tracked_fsync(fd):
+            st = os.fstat(fd)
+            fsync_kinds.append("dir" if stat.S_ISDIR(st.st_mode) else "file")
+            return orig_fsync(fd)
+
+        pushed = []
+        rf_watchdog.ha_push = lambda entity, state, attrs: pushed.append((entity, state, attrs))
+
+        class StopLoop(Exception):
+            pass
+
+        stderr_buf = io.StringIO()
+        with mock.patch("sys.stderr", stderr_buf), \
+             mock.patch("rf_watchdog.os.fsync", side_effect=tracked_fsync), \
+             mock.patch("rf_watchdog.time.sleep", side_effect=StopLoop()):
+            with self.assertRaises(StopLoop):
+                rf_watchdog.main()
+
+        corrupt_files = [f for f in os.listdir(self.tmpdir) if f.startswith("watchdog.json.corrupt.")]
+        self.assertEqual(len(corrupt_files), 1)
+        backup_path = os.path.join(self.tmpdir, corrupt_files[0])
+        with open(backup_path, "r", encoding="utf-8") as f:
+            self.assertEqual(f.read(), raw_corrupt)
+        self.assertIn("dir", fsync_kinds)
+        self.assertIn(backup_path, stderr_buf.getvalue())
+        self.assertEqual(rf_watchdog._PENDING_ALERTS, [])
+
+        with open(self.out_path, "r", encoding="utf-8") as f:
+            out_data = json.load(f)
+        corrupt_alerts = [a for a in out_data["alerts"] if a.get("rule") == "BASELINE_CORRUPT"]
+        self.assertEqual(len(corrupt_alerts), 1)
+        self.assertEqual(corrupt_alerts[0]["sev"], "HIGH")
+        self.assertIn(backup_path, corrupt_alerts[0]["data"])
+
+        alert_pushes = [p for p in pushed if p[0] == "sensor.rfdeck_alert" and p[1] == "BASELINE_CORRUPT"]
+        self.assertEqual(len(alert_pushes), 1)
+        self.assertEqual(alert_pushes[0][2]["sev"], "HIGH")
+        self.assertIn(backup_path, alert_pushes[0][2]["data"])
+
+    def test_load_base_invalid_utf8_and_non_dict_root_quarantines(self):
+        import io
+
+        # Invalid UTF-8
+        with open(self.base_path, "wb") as f:
+            f.write(b"\xff\xfe\x00invalid")
+        stderr_buf = io.StringIO()
+        with mock.patch("sys.stderr", stderr_buf):
+            base, dirty = rf_watchdog.load_base(self.base_path)
+        self.assertEqual(base, {"bssids": {}, "ssid_bss": {}})
+        self.assertFalse(dirty)
+        self.assertEqual(len(rf_watchdog._PENDING_ALERTS), 1)
+        self.assertEqual(rf_watchdog._PENDING_ALERTS[0]["rule"], "BASELINE_CORRUPT")
+        self.assertEqual(rf_watchdog._PENDING_ALERTS[0]["sev"], "HIGH")
+        self.assertIn("UnicodeDecodeError", stderr_buf.getvalue())
+        rf_watchdog._PENDING_ALERTS.clear()
+
+        # Non-dict JSON root
+        with open(self.base_path, "w", encoding="utf-8") as f:
+            json.dump(["not", "a", "dict"], f)
+        stderr_buf = io.StringIO()
+        with mock.patch("sys.stderr", stderr_buf):
+            base, dirty = rf_watchdog.load_base(self.base_path)
+        self.assertEqual(base, {"bssids": {}, "ssid_bss": {}})
+        self.assertFalse(dirty)
+        self.assertEqual(len(rf_watchdog._PENDING_ALERTS), 1)
+        self.assertEqual(rf_watchdog._PENDING_ALERTS[0]["rule"], "BASELINE_CORRUPT")
+        self.assertIn("expected JSON object", stderr_buf.getvalue())
+        corrupt_files = [f for f in os.listdir(self.tmpdir) if f.startswith("watchdog.json.corrupt.")]
+        self.assertEqual(len(corrupt_files), 2)
+
+    def test_load_base_quarantine_rename_failure_still_logs_and_alerts(self):
+        import errno
+        import io
+
+        with open(self.base_path, "w", encoding="utf-8") as f:
+            f.write("{broken")
+
+        stderr_buf = io.StringIO()
+        with mock.patch("sys.stderr", stderr_buf), \
+             mock.patch("rf_watchdog.os.replace", side_effect=OSError(errno.EROFS, "read-only fs")):
+            base, dirty = rf_watchdog.load_base(self.base_path)
+
+        self.assertEqual(base, {"bssids": {}, "ssid_bss": {}})
+        self.assertFalse(dirty)
+        self.assertIn("failed", stderr_buf.getvalue())
+        self.assertEqual(len(rf_watchdog._PENDING_ALERTS), 1)
+        self.assertEqual(rf_watchdog._PENDING_ALERTS[0]["rule"], "BASELINE_CORRUPT")
+        self.assertEqual(rf_watchdog._PENDING_ALERTS[0]["sev"], "HIGH")
+
+    def test_load_base_propagates_transient_os_error(self):
+        import errno
+        import io
+
+        with open(self.base_path, "w", encoding="utf-8") as f:
+            json.dump({"bssids": {}, "ssid_bss": {}}, f)
+
+        stderr_buf = io.StringIO()
+        with mock.patch("sys.stderr", stderr_buf), \
+             mock.patch("builtins.open", side_effect=OSError(errno.EIO, "disk read error")):
+            with self.assertRaises(OSError) as ctx:
+                rf_watchdog.load_base(self.base_path)
+
+        self.assertEqual(ctx.exception.errno, errno.EIO)
+        self.assertIn("failed to read baseline", stderr_buf.getvalue())
+        self.assertEqual(rf_watchdog._PENDING_ALERTS, [])
+
+
 if __name__ == "__main__":
     unittest.main()
