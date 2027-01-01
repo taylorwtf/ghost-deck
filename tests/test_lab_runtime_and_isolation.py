@@ -6,6 +6,7 @@ from __future__ import annotations
 import ast
 import contextlib
 import errno
+import importlib
 import io
 import json
 import os
@@ -1801,42 +1802,153 @@ class TestDuplicateInstanceStandbyGuards(unittest.TestCase):
 
 
 class TestLabPathAuditAndDirectExecution(unittest.TestCase):
-    def test_all_nine_lab_modules_default_under_data_local_lab(self) -> None:
-        audited_paths = {
-            "wifi_phy_probe.DEFAULT_DB": wifi_phy_probe.DEFAULT_DB,
-            "wifi_phy_probe.DEFAULT_LOCKFILE": wifi_phy_probe.DEFAULT_LOCKFILE,
-            "wifi_motion_lab.DEFAULT_STATE_FILE": wifi_motion_lab.DEFAULT_STATE_FILE,
-            "wifi_motion_lab.DEFAULT_EVENTS_FILE": wifi_motion_lab.DEFAULT_EVENTS_FILE,
-            "wifi_motion_lab.DEFAULT_LOCKFILE": wifi_motion_lab.DEFAULT_LOCKFILE,
-            "lte_phy_tap.DEFAULT_OUT_DIR": lte_phy_tap.DEFAULT_OUT_DIR,
-            "lte_phy_tap.DEFAULT_STATE_FILE": lte_phy_tap.DEFAULT_STATE_FILE,
-            "lte_phy_tap.DEFAULT_LOCKFILE": lte_phy_tap.DEFAULT_LOCKFILE,
-            "standalone_diag_probe.DEFAULT_LOCKFILE": standalone_diag_probe.DEFAULT_LOCKFILE,
-            "standalone_diag_probe.DEFAULT_REPORT_PATH": standalone_diag_probe.DEFAULT_REPORT_PATH,
-            "standalone_diag_probe.DEFAULT_RING_DIR": standalone_diag_probe.DEFAULT_RING_DIR,
-            "modem_ctrl_probe.DEFAULT_LOCKFILE": modem_ctrl_probe.DEFAULT_LOCKFILE,
-            "modem_ctrl_probe.DEFAULT_REPORT_PATH": modem_ctrl_probe.DEFAULT_REPORT_PATH,
-            "sensor_probe.DEFAULT_LAB_DIR": sensor_probe.DEFAULT_LAB_DIR,
-            "sensor_probe.DEFAULT_STATE_FILE": sensor_probe.DEFAULT_STATE_FILE,
-            "sensor_probe.DEFAULT_JSONL_FILE": sensor_probe.DEFAULT_JSONL_FILE,
-            "sensor_probe.DEFAULT_LOCK_FILE": sensor_probe.DEFAULT_LOCK_FILE,
-            "gnss_probe.DEFAULT_OUT_DIR": str(gnss_probe.DEFAULT_OUT_DIR),
-            "gnss_probe.DEFAULT_LOCK_PATH": str(gnss_probe.DEFAULT_LOCK_PATH),
-            "rtl_sdr.DEFAULT_OUT_DIR": str(rtl_sdr.DEFAULT_OUT_DIR),
-            "rtl_sdr.DEFAULT_LOCK_FILE": str(rtl_sdr.DEFAULT_LOCK_FILE),
-            "acoustic_probe.OUT_PATH": acoustic_probe.OUT_PATH,
+    def test_all_lab_modules_default_under_data_local_lab(self) -> None:
+        """Dynamically audit all packages and standalone modules under deck/lab/."""
+        lab_root = REPO_ROOT / "deck" / "lab"
+        repo_root_str = str(REPO_ROOT.resolve())
+
+        # Explicit allowlist of read-only external/production/system/source paths
+        # that are intentionally NOT lab runtime output directories.
+        non_output_allowlist = {
+            "chronometer.DEFAULT_DECODE_STATE_PATH",
+            "chronometer.DEFAULT_RTC_PATH",
+            "kernel_tier1.DEFAULT_CON_MODE_PATH",
+            "kernel_tier1.DEFAULT_FRAGMENT_PATH",
+            "kernel_tier1.DEFAULT_PSTORE_DIR",
+            "kernel_tier1.DEFAULT_USB_FUNCTIONS_PATH",
+            "kernel_tier1.DEFAULT_USB_STATE_PATH",
+            "lte_phy_tap.DEFAULT_SIDECAR_FILE",
+            "net_mesh_probe.DEFAULT_TUN_PATH",
+            "optical_probe.DEFAULT_BRIDGE_DIR",
+            "power_profile.DEFAULT_GUARD_STATE_PATH",
+            "prima_con_mode.DEFAULT_CON_MODE_PATH",
+            "prima_con_mode.DEFAULT_USB_FUNCTIONS_PATH",
+            "prima_con_mode.DEFAULT_USB_STATE_PATH",
+            "runtime.DEFAULT_RUNTIME_ROOT",
+            "sensor_probe.DEFAULT_BRIDGE_DIR",
+            "standalone_diag_probe.DEFAULT_BRIDGE_DIR",
+            "standalone_diag_probe.DEFAULT_DIAG_PATH",
+            "vault_sentinel.DEFAULT_DEBUGFS_TRACING_DIR",
+            "vault_sentinel.DEFAULT_HWRNG_PATH",
+            "vault_sentinel.DEFAULT_RFDB_PATH",
+            "vault_sentinel.DEFAULT_RING_DIR",
+            "vault_sentinel.DEFAULT_TRACEFS_TRACING_DIR",
+            "vault_sentinel.DEFAULT_USB_EVICTION_KEY_PATH",
+            "vault_sentinel.DEFAULT_USB_RING_DIR",
+            "vault_sentinel.DEFAULT_USB_STATE_PATH",
+            "wifi_monitor_probe.DEFAULT_CON_MODE_PATH",
+            "wifi_monitor_probe.DEFAULT_SYS_NET_DIR",
+            "wifi_monitor_probe.DEFAULT_USB_FUNCTIONS_PATH",
+            "wifi_monitor_probe.DEFAULT_USB_STATE_PATH",
         }
+        # Shared hardware arbitration locks that must remain at /root/deck/
+        shared_hw_locks = {
+            "acoustic_probe.ALSA_LOCK": "/root/deck/alsa_pcm0c8.lock",
+            "ultrasonic_modem.ALSA_LOCK": "/root/deck/alsa_pcm0c8.lock",
+        }
+        # Static package source/manifest directory constants (never written to)
+        source_path_attrs = {
+            "LAB_DIR",
+            "PACKAGE_DIR",
+            "DTS_DRAFT_PATH",
+            "PANEL_MANIFEST_PATH",
+            "EXPECTED_DIAG_PATH",
+        }
+        path_name_tokens = ("DIR", "PATH", "FILE", "DB", "LOCK")
+
+        discovered_packages: list[str] = []
+        discovered_modules: list[str] = []
+        audited_paths: dict[str, str] = {}
+
+        for entry in sorted(lab_root.iterdir()):
+            if entry.name.startswith("_") or entry.name.startswith("."):
+                continue
+            if entry.is_dir() and (entry / "__init__.py").is_file():
+                mod_short = entry.name
+                discovered_packages.append(mod_short)
+            elif entry.is_file() and entry.suffix == ".py":
+                mod_short = entry.stem
+                discovered_modules.append(mod_short)
+            else:
+                continue
+
+            mod = importlib.import_module(f"deck.lab.{mod_short}")
+            for attr in sorted(dir(mod)):
+                if attr.startswith("_") or attr in source_path_attrs:
+                    continue
+                if not any(tok in attr for tok in path_name_tokens):
+                    continue
+                val = getattr(mod, attr)
+                if not isinstance(val, (str, Path)):
+                    continue
+                val_str = str(val)
+                if not val_str.startswith("/"):
+                    continue
+                label = f"{mod_short}.{attr}"
+                if label in shared_hw_locks:
+                    self.assertEqual(val_str, shared_hw_locks[label])
+                    continue
+                if label in non_output_allowlist:
+                    continue
+                audited_paths[label] = val_str
+
+        # Confirm all 13 lab packages (including chronometer, vault_sentinel,
+        # power_profile, rfmap) were dynamically discovered.
+        self.assertGreaterEqual(len(discovered_packages), 13)
+        for pkg in (
+            "chronometer",
+            "gnss_probe",
+            "power_profile",
+            "rfmap",
+            "rtl_sdr",
+            "vault_sentinel",
+        ):
+            self.assertIn(pkg, discovered_packages)
+        self.assertGreaterEqual(len(audited_paths), 40)
 
         for label, path_val in audited_paths.items():
             self.assertTrue(
                 path_val.startswith("/data/local/lab/"),
                 f"{label} expected under /data/local/lab/, got {path_val!r}",
             )
+            self.assertFalse(
+                path_val == repo_root_str or path_val.startswith(repo_root_str + "/"),
+                f"{label} defaults inside repository tree: {path_val!r}",
+            )
             self.assertNotIn("/root/deck/lab", path_val, f"{label} leaked into /root/deck/lab")
             self.assertNotIn("/data/adb/edge-core", path_val, f"{label} leaked into /data/adb/edge-core")
 
+        # Explicit cross-module and migrated package assertions
+        chronometer = importlib.import_module("deck.lab.chronometer")
+        vault_sentinel = importlib.import_module("deck.lab.vault_sentinel")
+        self.assertEqual(chronometer.DEFAULT_OUT_DIR, Path("/data/local/lab/chronometer"))
+        self.assertEqual(vault_sentinel.DEFAULT_OUT_DIR, Path("/data/local/lab/vault_sentinel"))
+        self.assertEqual(chronometer.DEFAULT_GNSS_OUT_DIR, gnss_probe.DEFAULT_OUT_DIR)
+        self.assertEqual(chronometer.DEFAULT_GNSS_OUT_DIR, Path("/data/local/lab/gnss_probe"))
+
         # Shared hardware ALSA arbitration lock must remain untouched for talk_ptt.py coordination
         self.assertEqual(acoustic_probe.ALSA_LOCK, "/root/deck/alsa_pcm0c8.lock")
+
+    def test_no_pytest_imports_in_tests(self) -> None:
+        """All tests/ modules must run under stdlib unittest without importing pytest."""
+        tests_dir = REPO_ROOT / "tests"
+        offenders: list[str] = []
+        for test_file in sorted(tests_dir.glob("test_*.py")):
+            tree = ast.parse(test_file.read_text(encoding="utf-8"), filename=str(test_file))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        if alias.name == "pytest" or alias.name.startswith("pytest."):
+                            offenders.append(f"{test_file.name}:{node.lineno}: import {alias.name}")
+                elif isinstance(node, ast.ImportFrom):
+                    mod = node.module or ""
+                    if mod == "pytest" or mod.startswith("pytest."):
+                        offenders.append(f"{test_file.name}:{node.lineno}: from {mod} import ...")
+        self.assertEqual(
+            offenders,
+            [],
+            f"Found forbidden pytest imports in tests/: {offenders}",
+        )
 
     def test_direct_script_execution_chroot_style(self) -> None:
         scripts = [
@@ -1845,10 +1957,12 @@ class TestLabPathAuditAndDirectExecution(unittest.TestCase):
             REPO_ROOT / "deck" / "lab" / "lte_phy_tap.py",
             REPO_ROOT / "deck" / "lab" / "standalone_diag_probe.py",
             REPO_ROOT / "deck" / "lab" / "acoustic_probe.py",
+            REPO_ROOT / "deck" / "lab" / "chronometer" / "probe.py",
             REPO_ROOT / "deck" / "lab" / "sensor_probe" / "fusion_daemon.py",
             REPO_ROOT / "deck" / "lab" / "rtl_sdr" / "capture.py",
             REPO_ROOT / "deck" / "lab" / "gnss_probe" / "gates.py",
             REPO_ROOT / "deck" / "lab" / "rtl_sdr" / "gates.py",
+            REPO_ROOT / "deck" / "lab" / "vault_sentinel" / "probe.py",
             REPO_ROOT / "deck" / "lab" / "vault_sentinel" / "gates.py",
         ]
         env = dict(os.environ)
@@ -2442,6 +2556,7 @@ class TestExpandedRuntimeAndGates(unittest.TestCase):
             {
                 "status": "PASS",
                 "duration_nominal_sec": 1200.0,
+                "elapsed_sec": 1200.0,
                 "peak_total_rss_mb": 180.0,
                 "new_oom_events": [],
             },
@@ -2524,6 +2639,7 @@ class TestExpandedRuntimeAndGates(unittest.TestCase):
             {
                 "status": "PASS",
                 "duration_nominal_sec": 1200.0,
+                "elapsed_sec": 1200.0,
                 "peak_total_rss_mb": 150.0,
                 "new_oom_events": [],
             },
@@ -2597,13 +2713,14 @@ class TestExpandedRuntimeAndGates(unittest.TestCase):
         out_dir = Path(self.tmpdir) / "soak_strict"
         out_dir.mkdir()
 
-        # Default behavior remains backward-compatible for 0.0 MB RSS and omitted restarts
+        # Default behavior enforces actual elapsed_sec while remaining
+        # backward-compatible for 0.0 MB RSS and omitted restarts
         runtime.write_json_atomic(
             out_dir / "latest_soak.json",
             {
                 "status": "PASS",
                 "duration_nominal_sec": 1200.0,
-                "elapsed_sec": 1.0,
+                "elapsed_sec": 1200.0,
                 "peak_total_rss_mb": 0.0,
                 "new_oom_events": [],
             },
@@ -2681,6 +2798,115 @@ class TestExpandedRuntimeAndGates(unittest.TestCase):
         )
         self.assertEqual(strict_pass["status"], "PASS")
         self.assertEqual(strict_pass["production_restarts"], 0)
+
+    def test_evaluate_soak_gate_rejects_aborted_soak_and_missing_metrics(self) -> None:
+        out_dir = Path(self.tmpdir) / "soak_fail_closed"
+        out_dir.mkdir()
+
+        # 1. Aborted 0.5s soak with duration_nominal_sec=1200 must FAIL by default
+        runtime.write_json_atomic(
+            out_dir / "latest_soak.json",
+            {
+                "status": "PASS",
+                "duration_nominal_sec": 1200.0,
+                "elapsed_sec": 0.5,
+                "peak_total_rss_mb": 140.0,
+                "new_oom_events": [],
+            },
+        )
+        aborted = lab_gates.evaluate_soak_gate(
+            out_dir, gate_number=3, gate_name="soak_aborted"
+        )
+        self.assertEqual(aborted["status"], "FAIL")
+        self.assertIn("0.5", aborted["reason"])
+
+        # 2. Missing/invalid elapsed_sec must FAIL with elapsed_sec named in reason
+        for bad_elapsed in (None, True, "1200"):
+            payload: dict[str, object] = {
+                "status": "PASS",
+                "duration_nominal_sec": 1200.0,
+                "peak_total_rss_mb": 140.0,
+                "new_oom_events": [],
+            }
+            if bad_elapsed is not None:
+                payload["elapsed_sec"] = bad_elapsed
+            runtime.write_json_atomic(out_dir / "latest_soak.json", payload)
+            res = lab_gates.evaluate_soak_gate(
+                out_dir, gate_number=3, gate_name="soak_bad_elapsed"
+            )
+            self.assertEqual(res["status"], "FAIL")
+            self.assertIn("elapsed_sec", res["reason"])
+
+        # 3. Missing/null/bool/non-numeric peak_total_rss_mb must FAIL
+        for label, bad_rss in (
+            ("missing", ...),
+            ("null", None),
+            ("bool", False),
+            ("str", "120.0"),
+        ):
+            payload = {
+                "status": "PASS",
+                "elapsed_sec": 1205.0,
+                "new_oom_events": [],
+            }
+            if bad_rss is not ...:
+                payload["peak_total_rss_mb"] = bad_rss
+            runtime.write_json_atomic(out_dir / "latest_soak.json", payload)
+            res = lab_gates.evaluate_soak_gate(
+                out_dir, gate_number=3, gate_name=f"soak_rss_{label}"
+            )
+            self.assertEqual(res["status"], "FAIL", f"expected FAIL for rss={label}")
+            self.assertIn("peak_total_rss_mb", res["reason"])
+
+        # 4. Missing/null/bool/non-numeric lab_cpu_pct when max_cpu_pct is set must FAIL
+        for label, bad_cpu in (
+            ("missing", ...),
+            ("null", None),
+            ("bool", False),
+            ("str", "1.0"),
+        ):
+            payload = {
+                "status": "PASS",
+                "elapsed_sec": 1205.0,
+                "peak_total_rss_mb": 140.0,
+                "new_oom_events": [],
+            }
+            if bad_cpu is not ...:
+                payload["lab_cpu_pct"] = bad_cpu
+            runtime.write_json_atomic(out_dir / "latest_soak.json", payload)
+            res = lab_gates.evaluate_soak_gate(
+                out_dir,
+                gate_number=2,
+                gate_name=f"soak_cpu_{label}",
+                max_cpu_pct=2.0,
+            )
+            self.assertEqual(res["status"], "FAIL", f"expected FAIL for cpu={label}")
+            self.assertIn("lab_cpu_pct", res["reason"])
+
+        # 5. Missing/null/bool/non-numeric enabled_after_teardown when required must FAIL
+        for label, bad_tp in (
+            ("missing", ...),
+            ("null", None),
+            ("bool", False),
+            ("str", "0"),
+        ):
+            payload = {
+                "status": "PASS",
+                "elapsed_sec": 1205.0,
+                "peak_total_rss_mb": 140.0,
+                "new_oom_events": [],
+            }
+            if bad_tp is not ...:
+                payload["enabled_after_teardown"] = bad_tp
+            runtime.write_json_atomic(out_dir / "latest_soak.json", payload)
+            res = lab_gates.evaluate_soak_gate(
+                out_dir,
+                gate_number=2,
+                gate_name=f"soak_tp_{label}",
+                require_zero_tracepoints=True,
+            )
+            self.assertEqual(res["status"], "FAIL", f"expected FAIL for tp={label}")
+            self.assertIn("enabled_after_teardown", res["reason"])
 
     def test_shared_strict_numeric_and_boolean_validators(self) -> None:
         for exported in (
