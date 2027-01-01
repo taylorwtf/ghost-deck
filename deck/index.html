@@ -3109,7 +3109,7 @@ function refreshStaleEndpoints(v){
  if(document.hidden)return;
  if(v==="hud"){
   if(_isStale("est",10000))fetchEST();
-  if((typeof SCENE==="undefined"||SCENE!=="sleep")&&_isStale("telemetry",typeof TELEMETRY_POLL_MS==="number"?TELEMETRY_POLL_MS:20000))fetchTelemetry();
+  if(typeof fetchTelemetry==="function"&&(typeof SCENE==="undefined"||SCENE!=="sleep")&&_isStale("telemetry",typeof TELEMETRY_POLL_MS==="number"?TELEMETRY_POLL_MS:20000))fetchTelemetry();
   if(_isStale("ins",60000))fetchINS();
   if(_isStale("fm",30000))fm();
   if(_isStale("hist",60000))fetchHist();
