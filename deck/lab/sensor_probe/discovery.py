@@ -18,6 +18,7 @@ import json
 import math
 import os
 import re
+import socket
 import stat
 import sys
 import time
@@ -45,7 +46,10 @@ from . import (
     DEFAULT_BRIDGE_COORDINATE_FRAME,
     DEFAULT_BRIDGE_FILENAME,
     DEFAULT_BRIDGE_FUTURE_SKEW_SEC,
+    DEFAULT_BRIDGE_SOCKET_TIMEOUT_SEC,
     DEFAULT_BRIDGE_STALE_SEC,
+    ENV_BRIDGE_DIR,
+    ENV_BRIDGE_SOCKET,
     MAX_BRIDGE_FILE_BYTES,
     SENSOR_TYPES,
     STATUS_LIVE,
@@ -56,7 +60,8 @@ from . import (
     STATUS_STANDBY_NO_HARDWARE,
     STATUS_STANDBY_SYSFS_UNAVAILABLE,
     VALID_COORDINATE_FRAMES,
-    get_bridge_dir,
+    get_bridge_socket,
+    normalize_bridge_socket,
 )
 
 # Unit targets per sensor type
@@ -519,11 +524,13 @@ class BridgeSnapshot:
 
 
 class SensorBridgeBackend:
-    """Read-only chroot reader for Android SensorManager bind-mount snapshots.
+    """Read-only chroot reader for Android SensorManager bridge snapshots.
 
-    Mirrors the ``com.local.wifiscan`` / ``camera2_bridge`` bind-mount pattern:
-    reads ``<bridge_dir>/sensor_bridge.json`` with ``O_NOFOLLOW``, regular-file
-    checks, a 64 KiB byte ceiling, and strict staleness/schema validation.
+    Connects by default to the Android ``LocalServerSocket`` abstract Unix domain
+    socket (``AF_UNIX`` with leading NUL byte, e.g. ``@ghostdeck.sensorbridge.v1``)
+    using bounded non-blocking timeouts and a strict 64 KiB payload ceiling.
+    Also supports explicit regular-file reads (``bridge_dir``) with ``O_NOFOLLOW``,
+    ``lstat``/``fstat`` checks, and the same 64 KiB ceiling and staleness validation.
     Never fabricates sensor values on missing, stale, or malformed snapshots.
     """
 
@@ -531,12 +538,37 @@ class SensorBridgeBackend:
         self,
         bridge_dir: Optional[str] = None,
         *,
+        bridge_socket: Optional[str] = None,
         filename: str = DEFAULT_BRIDGE_FILENAME,
         stale_sec: float = DEFAULT_BRIDGE_STALE_SEC,
         future_skew_sec: float = DEFAULT_BRIDGE_FUTURE_SKEW_SEC,
         max_file_bytes: int = MAX_BRIDGE_FILE_BYTES,
+        socket_timeout_sec: float = DEFAULT_BRIDGE_SOCKET_TIMEOUT_SEC,
     ) -> None:
-        self.bridge_dir = bridge_dir if bridge_dir is not None else get_bridge_dir()
+        if bridge_socket is not None:
+            self.transport = "unix_abstract"
+            self.bridge_socket: Optional[str] = normalize_bridge_socket(bridge_socket)
+            self.bridge_dir = bridge_dir if bridge_dir is not None else ""
+        elif bridge_dir is not None:
+            self.transport = "file"
+            self.bridge_socket = None
+            self.bridge_dir = bridge_dir
+        else:
+            env_sock = os.environ.get(ENV_BRIDGE_SOCKET, "").strip()
+            env_dir = os.environ.get(ENV_BRIDGE_DIR, "").strip()
+            if env_sock:
+                self.transport = "unix_abstract"
+                self.bridge_socket = normalize_bridge_socket(env_sock)
+                self.bridge_dir = ""
+            elif env_dir:
+                self.transport = "file"
+                self.bridge_socket = None
+                self.bridge_dir = env_dir
+            else:
+                self.transport = "unix_abstract"
+                self.bridge_socket = get_bridge_socket()
+                self.bridge_dir = ""
+
         self.filename = filename
         self.stale_sec = require_bounded_float(
             stale_sec, "stale_sec", min_value=0.1, clamp=True
@@ -551,9 +583,18 @@ class SensorBridgeBackend:
             max_value=MAX_BRIDGE_FILE_BYTES,
             clamp=True,
         )
+        self.socket_timeout_sec = require_bounded_float(
+            socket_timeout_sec,
+            "socket_timeout_sec",
+            min_value=0.01,
+            max_value=10.0,
+            clamp=True,
+        )
 
     @property
     def bridge_path(self) -> str:
+        if self.transport == "unix_abstract" and self.bridge_socket:
+            return f"@{self.bridge_socket}"
         return os.path.join(self.bridge_dir, self.filename)
 
     def _empty_snapshot(
@@ -592,6 +633,74 @@ class SensorBridgeBackend:
             error=error,
             sensors=sensors,
         )
+
+    def _read_bounded_unix_socket(
+        self,
+    ) -> Tuple[Optional[bytes], Optional[str], Optional[str]]:
+        """Connect to the abstract Unix domain socket and read one bounded JSON frame."""
+        if not self.bridge_socket:
+            return (None, STATUS_STANDBY_BRIDGE_INVALID, "bridge_socket_unset")
+        af_unix = getattr(socket, "AF_UNIX", None)
+        if af_unix is None:
+            return (None, STATUS_STANDBY_BRIDGE_INVALID, "af_unix_unsupported")
+
+        addr = "\0" + self.bridge_socket
+        deadline = time.monotonic() + self.socket_timeout_sec
+        sock: Optional[socket.socket] = None
+        try:
+            sock = socket.socket(af_unix, socket.SOCK_STREAM)
+            sock.settimeout(self.socket_timeout_sec)
+            sock.connect(addr)
+
+            chunks: List[bytes] = []
+            total = 0
+            limit = self.max_file_bytes + 1
+            while total < limit:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    return (
+                        None,
+                        STATUS_STANDBY_BRIDGE_STALE,
+                        "bridge_socket_timeout",
+                    )
+                sock.settimeout(remaining)
+                chunk = sock.recv(min(8192, limit - total))
+                if not chunk:
+                    break
+                nl_idx = chunk.find(b"\n")
+                if nl_idx >= 0:
+                    frame_part = chunk[: nl_idx + 1]
+                    chunks.append(frame_part)
+                    total += len(frame_part)
+                    break
+                chunks.append(chunk)
+                total += len(chunk)
+
+            if total == 0:
+                return (None, STATUS_STANDBY_BRIDGE_INVALID, "bridge_socket_empty")
+            if total > self.max_file_bytes:
+                return (
+                    None,
+                    STATUS_STANDBY_BRIDGE_INVALID,
+                    f"bridge_socket_too_large:{total}",
+                )
+            return (b"".join(chunks), None, None)
+        except (ConnectionRefusedError, FileNotFoundError):
+            return (None, STATUS_STANDBY_BRIDGE_MISSING, "bridge_socket_missing")
+        except (socket.timeout, TimeoutError):
+            return (None, STATUS_STANDBY_BRIDGE_STALE, "bridge_socket_timeout")
+        except OSError as exc:
+            if exc.errno in (errno.ECONNREFUSED, errno.ENOENT):
+                return (None, STATUS_STANDBY_BRIDGE_MISSING, "bridge_socket_missing")
+            if exc.errno in (errno.ETIMEDOUT, errno.EAGAIN, errno.EWOULDBLOCK):
+                return (None, STATUS_STANDBY_BRIDGE_STALE, "bridge_socket_timeout")
+            return (None, STATUS_STANDBY_BRIDGE_INVALID, f"bridge_socket_error:{exc}")
+        finally:
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
 
     def _read_bounded_regular_file(
         self,
@@ -896,7 +1005,10 @@ class SensorBridgeBackend:
             if now is None
             else require_finite_float(now, "now")
         )
-        raw_bytes, err_status, err_msg = self._read_bounded_regular_file()
+        if self.transport == "unix_abstract":
+            raw_bytes, err_status, err_msg = self._read_bounded_unix_socket()
+        else:
+            raw_bytes, err_status, err_msg = self._read_bounded_regular_file()
         if raw_bytes is None:
             return self._empty_snapshot(
                 err_status or STATUS_STANDBY_BRIDGE_INVALID,
@@ -1177,6 +1289,8 @@ def probe_hardware(
     scale_overrides: Optional[Dict[str, float]] = None,
     *,
     bridge_dir: Optional[str] = None,
+    bridge_socket: Optional[str] = None,
+    bridge_socket_timeout_sec: float = DEFAULT_BRIDGE_SOCKET_TIMEOUT_SEC,
     bridge_stale_sec: float = DEFAULT_BRIDGE_STALE_SEC,
     backend_mode: str = "auto",
     now: Optional[float] = None,
@@ -1208,7 +1322,9 @@ def probe_hardware(
     if mode in ("auto", "bridge"):
         bridge_snap = SensorBridgeBackend(
             bridge_dir=bridge_dir,
+            bridge_socket=bridge_socket,
             stale_sec=validated_bridge_stale_sec,
+            socket_timeout_sec=bridge_socket_timeout_sec,
         ).read_snapshot(now=validated_now)
 
     evdev_by_type: Dict[str, InputDeviceEntry] = {}

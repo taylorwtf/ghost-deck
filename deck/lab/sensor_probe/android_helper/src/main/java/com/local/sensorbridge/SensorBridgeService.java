@@ -10,32 +10,32 @@ import android.hardware.Sensor;
 import android.hardware.SensorEvent;
 import android.hardware.SensorEventListener;
 import android.hardware.SensorManager;
+import android.net.LocalServerSocket;
+import android.net.LocalSocket;
 import android.os.Build;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.IBinder;
 import android.os.SystemClock;
-import android.system.ErrnoException;
-import android.system.Os;
 import android.util.Log;
 
 import org.json.JSONException;
 import org.json.JSONObject;
 
-import java.io.File;
-import java.io.FileOutputStream;
 import java.io.IOException;
+import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 
 /**
  * Isolated Android SensorManager bridge service for Ghost Deck lab sensor_probe.
  *
- * Mirrors the com.local.wifiscan bind-mount bridge pattern:
+ * Serves bounded UTF-8 JSON snapshots (<= 64 KiB) over an Android LocalServerSocket
+ * bound to the Linux abstract Unix domain socket namespace ("ghostdeck.sensorbridge.v1"):
  * - Reads live SI-unit accelerometer (m/s^2), gyroscope (rad/s), magnetometer (uT),
  *   and optional barometer (hPa) events via Android SensorManager (SLPI/QMI userspace).
- * - Atomically writes bounded JSON (<= 64 KiB) to
- *   /data/data/com.local.sensorbridge/files/sensor_bridge.json
- *   (bind-mounted into the Ubuntu chroot at /data/adb/edge-core/sensor_bridge/).
+ * - Derives monotonic delta-safe sensor timestamps from event.timestamp anchored to
+ *   wall-clock time via EventTimeAnchor so NTP adjustments do not corrupt gyro integration.
+ * - Zero disk writes to /data/data/com.local.sensorbridge/files and no INTERNET permission.
  * - ZERO-MOCK: absent or unreceived sensors are emitted as JSON null; never invents values.
  */
 public final class SensorBridgeService extends Service implements SensorEventListener {
@@ -43,12 +43,11 @@ public final class SensorBridgeService extends Service implements SensorEventLis
     private static final String CHANNEL_ID = "sensor_bridge";
     private static final int NOTIFICATION_ID = 7041;
 
-    private static final String SNAPSHOT_FILENAME = "sensor_bridge.json";
-    private static final String TEMP_PREFIX = "sensor_bridge_";
-    private static final String TEMP_SUFFIX = ".tmp";
-    private static final String LEGACY_TEMP_FILENAME = "sensor_bridge.json.tmp";
+    public static final String SOCKET_NAME = "ghostdeck.sensorbridge.v1";
     private static final int MAX_SNAPSHOT_BYTES = 64 * 1024;
-    private static final long WRITE_INTERVAL_MS = 50L; // 20 Hz bounded snapshot cadence
+    private static final int CLIENT_SO_TIMEOUT_MS = 500;
+    private static final long BIND_RETRY_DELAY_MS = 500L;
+    private static final long SERVER_JOIN_TIMEOUT_MS = 1000L;
     private static final long LOG_WARN_INTERVAL_MS = 10_000L;
     private static final double DEFAULT_STALE_AFTER_S = 5.0;
     private static final double CLOCK_STEP_REANCHOR_THRESHOLD_S = 0.5;
@@ -85,24 +84,20 @@ public final class SensorBridgeService extends Service implements SensorEventLis
     private SensorManager sensorManager;
     private HandlerThread workerThread;
     private Handler workerHandler;
+    private Thread serverThread;
+    private volatile LocalServerSocket serverSocket;
     private volatile boolean running;
 
     private final EventTimeAnchor timeAnchor = new EventTimeAnchor(
             CLOCK_STEP_REANCHOR_THRESHOLD_S,
             EVENT_DRIFT_REANCHOR_THRESHOLD_S
     );
-    private long lastWriteWarnMonoMs;
+    private long lastTransportWarnMonoMs;
 
-    private final Runnable writerTask = new Runnable() {
+    private final Runnable serverLoop = new Runnable() {
         @Override
         public void run() {
-            if (!running) {
-                return;
-            }
-            writeAtomicSnapshot();
-            if (running && workerHandler != null) {
-                workerHandler.postDelayed(this, WRITE_INTERVAL_MS);
-            }
+            runSocketServer();
         }
     };
 
@@ -111,16 +106,16 @@ public final class SensorBridgeService extends Service implements SensorEventLis
         super.onCreate();
         startForegroundIfSupported();
         sensorManager = (SensorManager) getSystemService(Context.SENSOR_SERVICE);
-        workerThread = new HandlerThread("SensorBridgeWriter");
+        workerThread = new HandlerThread("SensorBridgeSensors");
         workerThread.start();
         workerHandler = new Handler(workerThread.getLooper());
         synchronized (lock) {
             ensureTimeAnchorLocked(SystemClock.elapsedRealtimeNanos());
         }
         registerSensors();
-        cleanupStaleTempFiles();
         running = true;
-        workerHandler.post(writerTask);
+        serverThread = new Thread(serverLoop, "SensorBridgeSocket");
+        serverThread.start();
     }
 
     @Override
@@ -137,6 +132,24 @@ public final class SensorBridgeService extends Service implements SensorEventLis
     @Override
     public void onDestroy() {
         running = false;
+        LocalServerSocket socket = serverSocket;
+        serverSocket = null;
+        if (socket != null) {
+            try {
+                socket.close();
+            } catch (IOException exc) {
+                Log.w(TAG, "Failed closing LocalServerSocket @" + SOCKET_NAME, exc);
+            }
+        }
+        if (serverThread != null) {
+            serverThread.interrupt();
+            try {
+                serverThread.join(SERVER_JOIN_TIMEOUT_MS);
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+            }
+            serverThread = null;
+        }
         if (workerHandler != null) {
             workerHandler.removeCallbacksAndMessages(null);
         }
@@ -163,7 +176,7 @@ public final class SensorBridgeService extends Service implements SensorEventLis
             }
             Notification notification = new Notification.Builder(this, CHANNEL_ID)
                     .setContentTitle("Ghost Deck Sensor Bridge")
-                    .setContentText("Publishing bounded SensorManager snapshots")
+                    .setContentText("Serving SensorManager snapshots over @" + SOCKET_NAME)
                     .setSmallIcon(android.R.drawable.ic_menu_compass)
                     .build();
             startForeground(NOTIFICATION_ID, notification);
@@ -238,15 +251,19 @@ public final class SensorBridgeService extends Service implements SensorEventLis
         return timeAnchor.eventTimestampToWallSec(slot.key, eventTimestampNs, nowMonoNs, liveWallSec);
     }
 
-    private void logWriteWarningRateLimited(String message, Throwable exc) {
+    private void logTransportWarningRateLimited(String message, Throwable exc) {
         long nowMonoMs = SystemClock.elapsedRealtime();
-        if (lastWriteWarnMonoMs == 0L || (nowMonoMs - lastWriteWarnMonoMs) >= LOG_WARN_INTERVAL_MS) {
-            lastWriteWarnMonoMs = nowMonoMs;
-            if (exc != null) {
-                Log.w(TAG, message, exc);
-            } else {
-                Log.w(TAG, message);
+        synchronized (lock) {
+            if (lastTransportWarnMonoMs != 0L
+                    && (nowMonoMs - lastTransportWarnMonoMs) < LOG_WARN_INTERVAL_MS) {
+                return;
             }
+            lastTransportWarnMonoMs = nowMonoMs;
+        }
+        if (exc != null) {
+            Log.w(TAG, message, exc);
+        } else {
+            Log.w(TAG, message);
         }
     }
 
@@ -328,33 +345,7 @@ public final class SensorBridgeService extends Service implements SensorEventLis
         return obj;
     }
 
-    private void cleanupStaleTempFiles() {
-        File dir = getFilesDir();
-        if (dir == null) {
-            return;
-        }
-        File[] entries = dir.listFiles();
-        if (entries == null) {
-            return;
-        }
-        for (File entry : entries) {
-            if (entry == null || entry.isDirectory()) {
-                continue;
-            }
-            String name = entry.getName();
-            boolean isStaleTemp = (name.startsWith(TEMP_PREFIX) && name.endsWith(TEMP_SUFFIX))
-                    || LEGACY_TEMP_FILENAME.equals(name);
-            if (isStaleTemp && !entry.delete() && entry.exists()) {
-                logWriteWarningRateLimited(
-                        "Failed to remove stale temporary file " + entry,
-                        null
-                );
-            }
-        }
-    }
-
-    private void writeAtomicSnapshot() {
-        byte[] payload;
+    private byte[] buildSnapshotPayload() {
         try {
             JSONObject root = new JSONObject();
             root.put("schema_version", 1);
@@ -372,61 +363,88 @@ public final class SensorBridgeService extends Service implements SensorEventLis
                 putNullable(root, magSlot.key, serializeSlot(magSlot, nowMonoNs));
                 putNullable(root, baroSlot.key, serializeSlot(baroSlot, nowMonoNs));
             }
-            payload = (root.toString() + "\n").getBytes(StandardCharsets.UTF_8);
-        } catch (JSONException exc) {
-            logWriteWarningRateLimited("Failed serializing sensor bridge snapshot", exc);
-            return;
-        }
-
-        if (payload.length == 0 || payload.length > MAX_SNAPSHOT_BYTES) {
-            return;
-        }
-
-        File dir = getFilesDir();
-        if (dir == null) {
-            return;
-        }
-        File targetFile = new File(dir, SNAPSHOT_FILENAME);
-        File tmpFile = null;
-        FileOutputStream fos = null;
-        boolean renamed = false;
-        try {
-            tmpFile = File.createTempFile(TEMP_PREFIX, TEMP_SUFFIX, dir);
-            // Owner-only 0600 permissions; chroot SensorBridgeBackend reads as root.
-            Os.chmod(tmpFile.getPath(), 0600);
-            fos = new FileOutputStream(tmpFile, false);
-            fos.write(payload);
-            fos.flush();
-            fos.close();
-            fos = null;
-            // Intentionally omit fsync at 20 Hz to protect TB-X704V eMMC wear;
-            // SensorBridgeBackend fails closed (STANDBY_BRIDGE_INVALID) on truncated files.
-            if (!tmpFile.renameTo(targetFile)) {
-                logWriteWarningRateLimited(
-                        "Failed to atomically rename " + tmpFile + " -> " + targetFile,
+            byte[] payload = (root.toString() + "\n").getBytes(StandardCharsets.UTF_8);
+            if (payload.length == 0 || payload.length > MAX_SNAPSHOT_BYTES) {
+                logTransportWarningRateLimited(
+                        "Sensor bridge snapshot exceeded size cap: " + payload.length + " bytes",
                         null
                 );
-            } else {
-                renamed = true;
+                return null;
             }
-        } catch (IOException | ErrnoException exc) {
-            logWriteWarningRateLimited(
-                    "Failed writing sensor bridge snapshot to " + targetFile,
-                    exc
-            );
-        } finally {
-            if (fos != null) {
-                try {
-                    fos.close();
-                } catch (IOException ignored) {
-                    // Best-effort close
+            return payload;
+        } catch (JSONException exc) {
+            logTransportWarningRateLimited("Failed serializing sensor bridge snapshot", exc);
+            return null;
+        }
+    }
+
+    private void runSocketServer() {
+        while (running) {
+            LocalServerSocket server = null;
+            try {
+                server = new LocalServerSocket(SOCKET_NAME);
+                serverSocket = server;
+                Log.i(TAG, "Listening on abstract Unix socket @" + SOCKET_NAME);
+                while (running) {
+                    LocalSocket client = server.accept();
+                    serveClient(client);
+                }
+            } catch (IOException exc) {
+                if (running) {
+                    logTransportWarningRateLimited(
+                            "LocalServerSocket error on @" + SOCKET_NAME,
+                            exc
+                    );
+                }
+            } finally {
+                if (server != null) {
+                    if (serverSocket == server) {
+                        serverSocket = null;
+                    }
+                    try {
+                        server.close();
+                    } catch (IOException ignored) {
+                        // Best-effort close on exit or retry
+                    }
                 }
             }
-            if (!renamed && tmpFile != null && !tmpFile.delete() && tmpFile.exists()) {
-                logWriteWarningRateLimited(
-                        "Failed to delete temporary sensor bridge snapshot " + tmpFile,
-                        null
+            if (running) {
+                try {
+                    Thread.sleep(BIND_RETRY_DELAY_MS);
+                } catch (InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+            }
+        }
+    }
+
+    private void serveClient(LocalSocket client) {
+        if (client == null) {
+            return;
+        }
+        try {
+            client.setSoTimeout(CLIENT_SO_TIMEOUT_MS);
+            byte[] payload = buildSnapshotPayload();
+            if (payload == null) {
+                return;
+            }
+            OutputStream out = client.getOutputStream();
+            out.write(payload);
+            out.flush();
+            client.shutdownOutput();
+        } catch (IOException exc) {
+            if (running) {
+                logTransportWarningRateLimited(
+                        "Failed writing sensor bridge snapshot to @" + SOCKET_NAME + " client",
+                        exc
                 );
+            }
+        } finally {
+            try {
+                client.close();
+            } catch (IOException ignored) {
+                // Best-effort close
             }
         }
     }

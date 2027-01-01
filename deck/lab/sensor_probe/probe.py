@@ -18,11 +18,12 @@ if __package__ in (None, ""):
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))))
 
 from deck.lab.sensor_probe import (
+    DEFAULT_BRIDGE_SOCKET,
+    DEFAULT_BRIDGE_SOCKET_TIMEOUT_SEC,
     DEFAULT_BRIDGE_STALE_SEC,
     SENSOR_TYPES,
     STATUS_READY,
     STATUS_STANDBY_ENABLE_FAILED,
-    get_bridge_dir,
 )
 from deck.lab.sensor_probe.discovery import SensorActivator, probe_hardware
 from deck.lab.sensor_probe.io_utils import atomic_write_json
@@ -177,6 +178,8 @@ def run_probe(
     test_enable: bool = False,
     *,
     bridge_dir: Optional[str] = None,
+    bridge_socket: Optional[str] = None,
+    bridge_socket_timeout_sec: float = DEFAULT_BRIDGE_SOCKET_TIMEOUT_SEC,
     bridge_stale_sec: float = DEFAULT_BRIDGE_STALE_SEC,
     backend_mode: str = "auto",
     now: Optional[float] = None,
@@ -190,6 +193,8 @@ def run_probe(
         proc_root=proc_root,
         dev_root=dev_root,
         bridge_dir=bridge_dir,
+        bridge_socket=bridge_socket,
+        bridge_socket_timeout_sec=bridge_socket_timeout_sec,
         bridge_stale_sec=validated_bridge_stale_sec,
         backend_mode=backend_mode,
         now=validated_now,
@@ -238,9 +243,23 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--proc-root", default="/proc", help="Path to procfs root (default: /proc)")
     parser.add_argument("--dev-root", default="/dev", help="Path to devfs root (default: /dev)")
     parser.add_argument(
+        "--bridge-socket",
+        default=None,
+        help=(
+            "Android SensorManager abstract Unix socket name "
+            f"(default: @{DEFAULT_BRIDGE_SOCKET}, or env DECK_LAB_SENSOR_BRIDGE_SOCKET)."
+        ),
+    )
+    parser.add_argument(
+        "--bridge-socket-timeout-sec",
+        type=argparse_finite_float,
+        default=DEFAULT_BRIDGE_SOCKET_TIMEOUT_SEC,
+        help="Non-blocking socket connect/read timeout in seconds.",
+    )
+    parser.add_argument(
         "--bridge-dir",
-        default=get_bridge_dir(),
-        help="Path to Android SensorManager bind-mount bridge directory.",
+        default=None,
+        help="Optional legacy file-bridge directory override (disables socket transport unless --bridge-socket is set).",
     )
     parser.add_argument(
         "--bridge-stale-sec",
@@ -280,6 +299,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         dev_root=args.dev_root,
         test_enable=args.test_enable,
         bridge_dir=args.bridge_dir,
+        bridge_socket=args.bridge_socket,
+        bridge_socket_timeout_sec=args.bridge_socket_timeout_sec,
         bridge_stale_sec=args.bridge_stale_sec,
         backend_mode=args.backend,
     )

@@ -8,15 +8,17 @@ Isolated R&D lab under `deck/lab/sensor_probe/` for verifying 9-DOF inertial ori
 - **OFFLINE-FIRST**: Pure Python 3 standard library only (zero third-party packages).
 - **SELF-HEALING**: Single-instance `flock` (`/data/local/lab/sensor_probe/sensor_probe.lock`), atomic JSON state snapshots (`/data/local/lab/sensor_probe/sensor_state.json`), clean sensor disable on `SIGINT`/`SIGTERM`, and FD-safe re-scan on transient read errors.
 
-## Android SensorManager Bind-Mount Bridge
+## Android SensorManager Local Unix Socket Bridge
 
-On TB-X704V (`MSM8953`, kernel `3.18.140`), kernel IIO is disabled (`CONFIG_IIO=n`) and inertial sensors run through SLPI/QMI userspace services, while `/sys` is unmounted inside the default chroot. To expose live accelerometer, gyroscope, magnetometer, and optional barometer samples without modifying the kernel or production daemons (`boot/99-deck.sh`, `deck_watchdog.sh`, `:8400`, `/dev/diag`), `deck/lab/sensor_probe/android_helper/` provides an isolated Android `SensorManager` helper (`com.local.sensorbridge`) mirroring the `com.local.wifiscan` bind-mount pattern:
+On TB-X704V (`MSM8953`, kernel `3.18.140`), kernel IIO is disabled (`CONFIG_IIO=n`) and inertial sensors run through SLPI/QMI userspace services. Because the Ubuntu chroot shares the host network namespace via `chroot`, `deck/lab/sensor_probe/android_helper/` provides an isolated Android `SensorManager` helper (`com.local.sensorbridge`) that streams bounded snapshots over a local abstract Unix domain socket without modifying the kernel or production daemons (`boot/99-deck.sh`, `deck_watchdog.sh`, `:8400`, `/dev/diag`) and without requiring `INTERNET` permission or `/data/data` bind mounts:
 
-- Android helper writes bounded JSON (`<= 64 KiB`) atomically via unique `0600` temporary files (`tmp` + `renameTo`, intentionally omitting `fsync` at 20 Hz to protect TB-X704V eMMC wear) to `/data/data/com.local.sensorbridge/files/sensor_bridge.json`; on sudden power loss, `SensorBridgeBackend` detects any empty or truncated snapshot and fails closed with `STANDBY_BRIDGE_INVALID`.
-- `android_helper/sensor_bridge_ctl.sh` bind-mounts that directory into the chroot at `/data/adb/edge-core/sensor_bridge/` (overridable via `--bridge-dir` or `DECK_LAB_SENSOR_BRIDGE_DIR`).
-- `SensorBridgeBackend` reads `sensor_bridge.json` with `lstat` directory checks, `O_NOFOLLOW | O_NONBLOCK`, `fstat` regular-file verification, strict 64 KiB size caps, SI unit validation, and staleness detection (`STANDBY_BRIDGE_MISSING`, `STANDBY_BRIDGE_STALE`, `STANDBY_BRIDGE_INVALID`).
+- Build offline with `bash deck/lab/sensor_probe/android_helper/build.sh` (`aapt2`, `javac`, `d8`, `zipalign`, `apksigner`, zero network downloads) to produce `build/sensor-bridge-debug.apk`.
+- `SensorBridgeService` binds an Android `LocalServerSocket` to abstract namespace name `ghostdeck.sensorbridge.v1` (`@ghostdeck.sensorbridge.v1`) and serves bounded UTF-8 JSON snapshots (`<= 64 KiB`, `schema_version: 1`) on demand with zero disk writes to `/data/data/com.local.sensorbridge/files`.
+- Sensor timestamps are derived from monotonic `event.timestamp` anchored to wall-clock time via `EventTimeAnchor` so NTP clock steps do not corrupt gyroscope integration.
+- `android_helper/sensor_bridge_ctl.sh` starts, stops, and probes the service (`start`, `stop`, `status`, `probe`) without creating or bind-mounting `/data/data/com.local.sensorbridge/files`. Verify SELinux policy on TB-X704V permits chroot processes to connect to an app-owned `LocalServerSocket` before rolling out.
+- `SensorBridgeBackend` connects to `AF_UNIX` `\0ghostdeck.sensorbridge.v1` by default (overridable via `--bridge-socket` or `DECK_LAB_SENSOR_BRIDGE_SOCKET`) with non-blocking timeouts, strict 64 KiB payload caps, SI unit validation, and staleness detection (`STANDBY_BRIDGE_MISSING`, `STANDBY_BRIDGE_STALE`, `STANDBY_BRIDGE_INVALID`). An explicit `--bridge-dir` (or `DECK_LAB_SENSOR_BRIDGE_DIR`) remains supported for legacy file-snapshot testing.
 
-### Bounded JSON Schema (`sensor_bridge.json`, max 64 KiB)
+### Bounded JSON Schema (`@ghostdeck.sensorbridge.v1`, max 64 KiB)
 
 ```json
 {
@@ -64,10 +66,10 @@ On TB-X704V (`MSM8953`, kernel `3.18.140`), kernel IIO is disabled (`CONFIG_IIO=
 ### 1. Hardware feasibility probe (read-only)
 
 ```sh
-# Auto-detects both sysfs/evdev/IIO and Android SensorManager bridge
+# Auto-detects both sysfs/evdev/IIO and Android SensorManager Unix socket bridge
 python3 /root/deck/lab/sensor_probe/probe.py --json
-# Explicit bridge directory override
-python3 /root/deck/lab/sensor_probe/probe.py --json --bridge-dir /data/adb/edge-core/sensor_bridge
+# Explicit abstract Unix socket override
+python3 /root/deck/lab/sensor_probe/probe.py --json --bridge-socket ghostdeck.sensorbridge.v1
 # Optional: test enabling/disabling sysfs sensor nodes safely
 python3 /root/deck/lab/sensor_probe/probe.py --test-enable --json
 ```
@@ -77,10 +79,10 @@ If `/sys` is not mounted inside the chroot (default in `boot/99-deck.sh`) and th
 ### 2. Run the isolated 9-DOF fusion daemon
 
 ```sh
-# Auto-selects sysfs/evdev/IIO or Android SensorManager bridge
+# Auto-selects sysfs/evdev/IIO or Android SensorManager Unix socket bridge
 python3 /root/deck/lab/sensor_probe/fusion_daemon.py
-# Or explicitly force the Android SensorManager bridge backend
-python3 /root/deck/lab/sensor_probe/fusion_daemon.py --backend bridge --bridge-dir /data/adb/edge-core/sensor_bridge
+# Or explicitly force the Android SensorManager Unix socket bridge backend
+python3 /root/deck/lab/sensor_probe/fusion_daemon.py --backend bridge --bridge-socket ghostdeck.sensorbridge.v1
 ```
 
 Outputs:

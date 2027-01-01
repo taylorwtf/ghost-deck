@@ -11,12 +11,14 @@ import math
 import os
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 import unittest
+import uuid
 from unittest import mock
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -26,7 +28,9 @@ if REPO_ROOT not in sys.path:
 from deck.lab.sensor_probe import (  # noqa: E402
     COORDINATE_FRAME_ANDROID_SENSOR_MANAGER,
     COORDINATE_FRAME_BODY_FLU,
+    DEFAULT_BRIDGE_SOCKET,
     DEFAULT_MOUNT_ORIENTATION,
+    ENV_BRIDGE_SOCKET,
     ENV_MOUNT_ORIENTATION,
     MAX_BRIDGE_FILE_BYTES,
     STATUS_LIVE,
@@ -39,7 +43,9 @@ from deck.lab.sensor_probe import (  # noqa: E402
     STATUS_STANDBY_SYSFS_UNAVAILABLE,
     STATUS_STOPPED,
     VALID_MOUNT_ORIENTATIONS,
+    get_bridge_socket,
     get_mount_orientation,
+    normalize_bridge_socket,
 )
 from deck.lab.sensor_probe.discovery import (  # noqa: E402
     SensorActivator,
@@ -2724,9 +2730,9 @@ class TestAndroidSensorBridge(unittest.TestCase):
         self.assertEqual(sh_check.returncode, 0, sh_check.stderr)
 
         # Verify Java hardening requirements:
-        # 1) unique temporary file + owner-only 0600 permissions before renameTo, startup temp cleanup
-        # 2) no 20 Hz fsync (getFD().sync())
-        # 3) rate-limited Log.w on IOException
+        # 1) LocalServerSocket abstract namespace transport with zero disk writes to files/
+        # 2) no 20 Hz fsync or FileOutputStream/createTempFile/getFilesDir/renameTo
+        # 3) rate-limited Log.w on transport IOException
         # 4) monotonic event.timestamp anchored via SystemClock.elapsedRealtimeNanos()
         # 5) onStartCommand() calls startForegroundIfSupported()
         # 6) wall-clock step & per-slot event drift re-anchoring (>0.5s), monotonic slot staleness, elapsed_realtime_ns
@@ -2734,16 +2740,17 @@ class TestAndroidSensorBridge(unittest.TestCase):
             java_src = fh.read()
         with open(anchor_java_path, "r", encoding="utf-8") as fh:
             anchor_java_src = fh.read()
+        self.assertIn("android.net.LocalServerSocket", java_src)
+        self.assertIn("android.net.LocalSocket", java_src)
+        self.assertIn('SOCKET_NAME = "ghostdeck.sensorbridge.v1"', java_src)
+        self.assertIn("new LocalServerSocket(SOCKET_NAME)", java_src)
+        self.assertIn("MAX_SNAPSHOT_BYTES = 64 * 1024", java_src)
+        self.assertIn('root.put("schema_version", 1)', java_src)
+        self.assertNotIn("FileOutputStream", java_src)
+        self.assertNotIn("createTempFile", java_src)
+        self.assertNotIn("getFilesDir", java_src)
+        self.assertNotIn("renameTo(", java_src)
         self.assertNotIn("setReadable(true, false)", java_src)
-        self.assertNotIn("String TEMP_FILENAME", java_src)
-        self.assertNotIn("new File(dir, TEMP_FILENAME)", java_src)
-        self.assertIn("File.createTempFile(", java_src)
-        self.assertIn("Os.chmod(tmpFile.getPath(), 0600)", java_src)
-        self.assertLess(
-            java_src.index("Os.chmod(tmpFile.getPath(), 0600)"),
-            java_src.index("tmpFile.renameTo(targetFile)"),
-        )
-        self.assertIn("cleanupStaleTempFiles()", java_src)
         self.assertNotIn("getFD().sync()", java_src)
         self.assertIn("android.util.Log", java_src)
         self.assertIn("Log.w(", java_src)
@@ -3102,7 +3109,7 @@ public final class EventTimeAnchorHarness {
         self.assertEqual(snap_all_halted.status, STATUS_STANDBY_BRIDGE_STALE)
         self.assertEqual(snap_all_halted.error, "all_bridge_sensors_stale")
 
-    def test_sensor_bridge_ctl_mount_ownership_and_symlink_guards(self) -> None:
+    def test_sensor_bridge_ctl_socket_lifecycle_and_no_bind_mounts(self) -> None:
         ctl_sh_path = os.path.join(
             REPO_ROOT,
             "deck",
@@ -3111,72 +3118,46 @@ public final class EventTimeAnchorHarness {
             "android_helper",
             "sensor_bridge_ctl.sh",
         )
+        with open(ctl_sh_path, "r", encoding="utf-8") as fh:
+            ctl_src = fh.read()
+        # Must not create or bind-mount /data/data/com.local.sensorbridge/files
+        self.assertNotIn("mount -o bind", ctl_src)
+        self.assertNotIn("umount", ctl_src)
+        self.assertNotIn("chown", ctl_src)
+        self.assertNotIn("mkdir", ctl_src)
+        self.assertNotIn("/data/data/", ctl_src)
+        self.assertIn("ghostdeck.sensorbridge.v1", ctl_src)
+
         mock_bin = os.path.join(self.tmpdir, "mock_bin")
         os.makedirs(mock_bin, exist_ok=True)
         call_log = os.path.join(self.tmpdir, "calls.log")
-        uid_map = os.path.join(self.tmpdir, "uid_map.txt")
-        proc_mounts = os.path.join(self.tmpdir, "proc_mounts")
-        _write_file(proc_mounts, "")
+        proc_net_unix = os.path.join(self.tmpdir, "proc_net_unix")
 
-        # Mock stat: reads "<path> <uid> <gid>" lines from UID_MAP
-        stat_mock = os.path.join(mock_bin, "stat")
+        am_mock = os.path.join(mock_bin, "am")
         _write_file(
-            stat_mock,
+            am_mock,
             "#!/bin/sh\n"
-            'fmt="$2"\n'
-            'path="$3"\n'
-            'while read -r p u g; do\n'
-            '  if [ "$p" = "$path" ]; then\n'
-            '    if [ "$fmt" = "%u" ]; then printf "%s\\n" "$u"; exit 0; fi\n'
-            '    if [ "$fmt" = "%g" ]; then printf "%s\\n" "$g"; exit 0; fi\n'
-            '  fi\n'
-            'done < "$UID_MAP"\n'
-            'exit 1\n',
-        )
-        os.chmod(stat_mock, 0o755)
-
-        chown_mock = os.path.join(mock_bin, "chown")
-        _write_file(
-            chown_mock,
-            "#!/bin/sh\n"
-            'printf "chown %s\\n" "$*" >> "$CALL_LOG"\n'
+            'printf "am %s\\n" "$*" >> "$CALL_LOG"\n'
+            'if [ "${AM_FAIL_FGS:-0}" = "1" ] && [ "$1" = "start-foreground-service" ]; then exit 1; fi\n'
             "exit 0\n",
         )
-        os.chmod(chown_mock, 0o755)
-
-        mount_mock = os.path.join(mock_bin, "mount")
-        _write_file(
-            mount_mock,
-            "#!/bin/sh\n"
-            'printf "mount %s\\n" "$*" >> "$CALL_LOG"\n'
-            "exit 0\n",
-        )
-        os.chmod(mount_mock, 0o755)
+        os.chmod(am_mock, 0o755)
 
         def run_ctl(
-            pkg_dir: str,
-            dst_dir: str,
-            src_dir: str | None = None,
-            uid_entries: list[tuple[str, int, int]] | None = None,
+            cmd: str,
+            unix_table: str = "",
+            extra_env: dict[str, str] | None = None,
         ) -> tuple[subprocess.CompletedProcess[str], list[str]]:
             _write_file(call_log, "")
-            _write_file(
-                uid_map,
-                "".join(f"{p} {u} {g}\n" for p, u, g in (uid_entries or [])),
-            )
+            _write_file(proc_net_unix, unix_table)
             env = os.environ.copy()
             env["PATH"] = f"{mock_bin}:{env.get('PATH', '/usr/bin:/bin')}"
             env["CALL_LOG"] = call_log
-            env["UID_MAP"] = uid_map
-            env["BRIDGE_PKG_DIR"] = pkg_dir
-            env["BRIDGE_DST"] = dst_dir
-            env["PROC_MOUNTS"] = proc_mounts
-            if src_dir is not None:
-                env["BRIDGE_SRC"] = src_dir
-            else:
-                env.pop("BRIDGE_SRC", None)
+            env["PROC_NET_UNIX"] = proc_net_unix
+            if extra_env:
+                env.update(extra_env)
             proc = subprocess.run(
-                ["sh", ctl_sh_path, "mount"],
+                ["sh", ctl_sh_path, cmd],
                 capture_output=True,
                 text=True,
                 env=env,
@@ -3187,69 +3168,311 @@ public final class EventTimeAnchorHarness {
                 calls = [line.strip() for line in fh if line.strip()]
             return proc, calls
 
-        dst_dir = os.path.join(self.tmpdir, "chroot_dst")
-
-        # 1) Missing package dir -> refused
-        missing_pkg = os.path.join(self.tmpdir, "missing_pkg")
-        proc, calls = run_ctl(missing_pkg, dst_dir)
-        self.assertNotEqual(proc.returncode, 0)
-        self.assertIn("does not exist", proc.stderr)
-        self.assertEqual(calls, [])
-
-        # 2) Symlink package dir -> refused
-        real_pkg = os.path.join(self.tmpdir, "real_pkg")
-        os.makedirs(real_pkg, exist_ok=True)
-        sym_pkg = os.path.join(self.tmpdir, "sym_pkg")
-        os.symlink(real_pkg, sym_pkg)
-        proc, calls = run_ctl(sym_pkg, dst_dir, uid_entries=[(sym_pkg, 10123, 10123)])
-        self.assertNotEqual(proc.returncode, 0)
-        self.assertIn("symlink", proc.stderr)
-        self.assertEqual(calls, [])
-
-        # 3) Root-owned (uid 0) package dir -> refused without creating files/ or mounting
-        root_pkg = os.path.join(self.tmpdir, "root_pkg")
-        os.makedirs(root_pkg, exist_ok=True)
-        proc, calls = run_ctl(root_pkg, dst_dir, uid_entries=[(root_pkg, 0, 0)])
-        self.assertNotEqual(proc.returncode, 0)
-        self.assertIn("uid 0", proc.stderr)
-        self.assertFalse(os.path.exists(os.path.join(root_pkg, "files")))
-        self.assertEqual(calls, [])
-
-        # 4) Fresh install (non-zero package UID/GID, files/ does not exist yet)
-        fresh_pkg = os.path.join(self.tmpdir, "fresh_pkg")
-        os.makedirs(fresh_pkg, exist_ok=True)
-        fresh_files = os.path.join(fresh_pkg, "files")
-        proc, calls = run_ctl(fresh_pkg, dst_dir, uid_entries=[(fresh_pkg, 10123, 10123)])
+        # 1) start invokes am start-foreground-service without any mount/mkdir/chown
+        proc, calls = run_ctl("start")
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertTrue(os.path.isdir(fresh_files))
-        self.assertEqual(os.stat(fresh_files).st_mode & 0o777, 0o700)
+        self.assertEqual(
+            calls,
+            ["am start-foreground-service -n com.local.sensorbridge/.SensorBridgeService"],
+        )
+
+        # 2) start falls back to am startservice when start-foreground-service fails
+        proc, calls = run_ctl("start", extra_env={"AM_FAIL_FGS": "1"})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(
             calls,
             [
-                f"chown -h 10123:10123 {fresh_files}",
-                f"mount -o bind {fresh_files} {dst_dir}",
+                "am start-foreground-service -n com.local.sensorbridge/.SensorBridgeService",
+                "am startservice -n com.local.sensorbridge/.SensorBridgeService",
             ],
         )
 
-        # 5) Existing root-owned 0755 files/ -> repaired via chown -h before chmod 700 and bind-mount
-        repair_pkg = os.path.join(self.tmpdir, "repair_pkg")
-        repair_files = os.path.join(repair_pkg, "files")
-        os.makedirs(repair_files, exist_ok=True)
-        os.chmod(repair_files, 0o755)
-        proc, calls = run_ctl(
-            repair_pkg,
-            dst_dir,
-            uid_entries=[(repair_pkg, 10200, 10200), (repair_files, 0, 0)],
-        )
+        # 3) stop invokes am stopservice
+        proc, calls = run_ctl("stop")
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertEqual(os.stat(repair_files).st_mode & 0o777, 0o700)
         self.assertEqual(
             calls,
-            [
-                f"chown -h 10200:10200 {repair_files}",
-                f"mount -o bind {repair_files} {dst_dir}",
-            ],
+            ["am stopservice -n com.local.sensorbridge/.SensorBridgeService"],
         )
+
+        # 4) status and probe detect absent vs listening abstract socket
+        unix_absent = (
+            "Num       RefCount Protocol Flags    Type St Inode Path\n"
+            "00000000: 00000002 00000000 00010000 0001 01 12345 @other.socket\n"
+        )
+        proc, _ = run_ctl("status", unix_table=unix_absent)
+        self.assertEqual(proc.returncode, 0)
+        self.assertIn("ABSENT (@ghostdeck.sensorbridge.v1)", proc.stdout)
+
+        proc, _ = run_ctl("probe", unix_table=unix_absent)
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("ABSENT (@ghostdeck.sensorbridge.v1)", proc.stdout)
+
+        unix_listening = (
+            "Num       RefCount Protocol Flags    Type St Inode Path\n"
+            "00000000: 00000002 00000000 00010000 0001 01 12346 @ghostdeck.sensorbridge.v1\n"
+        )
+        proc, _ = run_ctl("status", unix_table=unix_listening)
+        self.assertEqual(proc.returncode, 0)
+        self.assertIn("LISTENING (@ghostdeck.sensorbridge.v1)", proc.stdout)
+
+        proc, _ = run_ctl("probe", unix_table=unix_listening)
+        self.assertEqual(proc.returncode, 0)
+        self.assertIn("LISTENING (@ghostdeck.sensorbridge.v1)", proc.stdout)
+
+        # 5) unknown command exits 2
+        proc, _ = run_ctl("mount")
+        self.assertEqual(proc.returncode, 2)
+
+    @contextlib.contextmanager
+    def _abstract_unix_bridge_server(
+        self,
+        handler: Any,
+    ):
+        """Start a local abstract AF_UNIX server thread and yield its socket name."""
+        sock_name = f"ghostdeck.test.{os.getpid()}.{uuid.uuid4().hex[:12]}"
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind("\0" + sock_name)
+        srv.listen(8)
+        srv.settimeout(0.05)
+        stop_ev = threading.Event()
+
+        def serve_loop() -> None:
+            while not stop_ev.is_set():
+                try:
+                    conn, _ = srv.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                try:
+                    handler(conn)
+                except OSError:
+                    pass
+                finally:
+                    try:
+                        conn.close()
+                    except OSError:
+                        pass
+
+        thread = threading.Thread(target=serve_loop, daemon=True)
+        thread.start()
+        try:
+            yield sock_name
+        finally:
+            stop_ev.set()
+            try:
+                srv.close()
+            except OSError:
+                pass
+            thread.join(timeout=2.0)
+
+    def test_unix_socket_bridge_live_missing_stale_oversized_and_malformed(self) -> None:
+        # 1) Missing abstract socket -> STANDBY_BRIDGE_MISSING
+        missing_name = f"ghostdeck.missing.{os.getpid()}.{uuid.uuid4().hex[:12]}"
+        backend_missing = SensorBridgeBackend(
+            bridge_socket=missing_name, stale_sec=5.0, socket_timeout_sec=0.1
+        )
+        self.assertEqual(backend_missing.transport, "unix_abstract")
+        self.assertEqual(backend_missing.bridge_path, f"@{missing_name}")
+        snap_missing = backend_missing.read_snapshot(now=time.time())
+        self.assertEqual(snap_missing.status, STATUS_STANDBY_BRIDGE_MISSING)
+        self.assertEqual(snap_missing.error, "bridge_socket_missing")
+
+        # 2) Valid schema_version 1 snapshot over abstract Unix socket (with and without baro)
+        t0 = 1766198400.5
+        current_payload: dict[str, Any] = self._valid_payload(t0, baro_hpa=1012.75)
+
+        def send_current(conn: socket.socket) -> None:
+            data = (json.dumps(current_payload) + "\n").encode("utf-8")
+            conn.sendall(data)
+
+        with self._abstract_unix_bridge_server(send_current) as sock_name:
+            backend = SensorBridgeBackend(
+                bridge_socket="@" + sock_name, stale_sec=5.0, socket_timeout_sec=0.25
+            )
+            self.assertEqual(backend.bridge_path, f"@{sock_name}")
+            snap = backend.read_snapshot(now=t0 + 0.05)
+            self.assertEqual(snap.status, STATUS_LIVE)
+            self.assertEqual(snap.sensors["accel"].status, STATUS_LIVE)
+            self.assertEqual(snap.sensors["gyro"].status, STATUS_LIVE)
+            self.assertEqual(snap.sensors["mag"].status, STATUS_LIVE)
+            self.assertEqual(snap.sensors["baro"].status, STATUS_LIVE)
+            self.assertAlmostEqual(
+                snap.sensors["baro"].values["pressure_hpa"], 1012.75, places=3
+            )
+
+            # Without baro -> baro reports STANDBY_NO_HARDWARE while 9-DOF stays LIVE
+            current_payload = self._valid_payload(t0, baro_hpa=None)
+            snap_no_baro = backend.read_snapshot(now=t0 + 0.05)
+            self.assertEqual(snap_no_baro.status, STATUS_LIVE)
+            self.assertEqual(
+                snap_no_baro.sensors["baro"].status, STATUS_STANDBY_NO_HARDWARE
+            )
+
+            # Stale timestamp -> STANDBY_BRIDGE_STALE
+            snap_stale = backend.read_snapshot(now=t0 + 10.0)
+            self.assertEqual(snap_stale.status, STATUS_STANDBY_BRIDGE_STALE)
+
+        # 3) Stalled socket (accepts connection, never sends bytes before timeout) -> STANDBY_BRIDGE_STALE
+        release_stall = threading.Event()
+
+        def stall_handler(conn: socket.socket) -> None:
+            release_stall.wait(timeout=1.0)
+
+        with self._abstract_unix_bridge_server(stall_handler) as stall_sock:
+            backend_stall = SensorBridgeBackend(
+                bridge_socket=stall_sock, stale_sec=5.0, socket_timeout_sec=0.05
+            )
+            snap_stall = backend_stall.read_snapshot(now=t0)
+            release_stall.set()
+            self.assertEqual(snap_stall.status, STATUS_STANDBY_BRIDGE_STALE)
+            self.assertEqual(snap_stall.error, "bridge_socket_timeout")
+
+        # 4) Oversized (> 64 KiB) socket payload -> STANDBY_BRIDGE_INVALID
+        def oversized_handler(conn: socket.socket) -> None:
+            conn.sendall(b"{" + b" " * (MAX_BRIDGE_FILE_BYTES + 128) + b"}\n")
+
+        with self._abstract_unix_bridge_server(oversized_handler) as big_sock:
+            backend_big = SensorBridgeBackend(
+                bridge_socket=big_sock, stale_sec=5.0, socket_timeout_sec=0.25
+            )
+            snap_big = backend_big.read_snapshot(now=t0)
+            self.assertEqual(snap_big.status, STATUS_STANDBY_BRIDGE_INVALID)
+            self.assertTrue((snap_big.error or "").startswith("bridge_socket_too_large:"))
+
+        # 5) Empty payload (immediate EOF) -> STANDBY_BRIDGE_INVALID
+        def empty_handler(conn: socket.socket) -> None:
+            return
+
+        with self._abstract_unix_bridge_server(empty_handler) as empty_sock:
+            backend_empty = SensorBridgeBackend(
+                bridge_socket=empty_sock, stale_sec=5.0, socket_timeout_sec=0.25
+            )
+            snap_empty = backend_empty.read_snapshot(now=t0)
+            self.assertEqual(snap_empty.status, STATUS_STANDBY_BRIDGE_INVALID)
+            self.assertEqual(snap_empty.error, "bridge_socket_empty")
+
+        # 6) Malformed JSON -> STANDBY_BRIDGE_INVALID
+        def bad_json_handler(conn: socket.socket) -> None:
+            conn.sendall(b"{not-valid-json\n")
+
+        with self._abstract_unix_bridge_server(bad_json_handler) as bad_sock:
+            backend_bad = SensorBridgeBackend(
+                bridge_socket=bad_sock, stale_sec=5.0, socket_timeout_sec=0.25
+            )
+            snap_bad = backend_bad.read_snapshot(now=t0)
+            self.assertEqual(snap_bad.status, STATUS_STANDBY_BRIDGE_INVALID)
+            self.assertTrue((snap_bad.error or "").startswith("invalid_json:"))
+
+    def test_unix_socket_staggered_startup_race_auto_mode_with_sysfs_mounted(self) -> None:
+        # Simulate TB-X704V chroot with /sys mounted and CONFIG_IIO=n using abstract Unix socket
+        os.makedirs(os.path.join(self.sys_root, "class", "sensors"), exist_ok=True)
+        _write_file(
+            os.path.join(self.proc_root, "mounts"),
+            f"sysfs {self.sys_root} sysfs rw 0 0\n",
+        )
+
+        state_lock = threading.Lock()
+        staggered_ready = {"all_live": False}
+
+        def serve_staggered(conn: socket.socket) -> None:
+            now_s = time.time()
+            with state_lock:
+                all_live = staggered_ready["all_live"]
+            if all_live:
+                payload = self._valid_payload(
+                    now_s,
+                    accel=(0.0, 0.0, 9.81),
+                    gyro=(0.01, -0.02, 0.03),
+                    mag=(25.0, 0.0, -40.0),
+                    baro_hpa=1013.25,
+                )
+            else:
+                payload = self._valid_payload(now_s, baro_hpa=None)
+                payload["gyro"] = None
+                payload["mag"] = None
+            conn.sendall((json.dumps(payload) + "\n").encode("utf-8"))
+
+        with self._abstract_unix_bridge_server(serve_staggered) as sock_name:
+            inv = probe_hardware(
+                sys_root=self.sys_root,
+                proc_root=self.proc_root,
+                dev_root=self.dev_root,
+                bridge_socket=sock_name,
+                backend_mode="auto",
+            )
+            self.assertTrue(inv.sysfs.mounted)
+            self.assertEqual(inv.sensors["accel"].source_kind, "android_bridge")
+            self.assertEqual(inv.sensors["accel"].status, STATUS_READY)
+            self.assertEqual(inv.sensors["accel"].bridge_path, f"@{sock_name}")
+            for stype in ("gyro", "mag", "baro"):
+                self.assertEqual(inv.sensors[stype].source_kind, "android_bridge")
+                self.assertEqual(inv.sensors[stype].status, STATUS_STANDBY_NO_HARDWARE)
+
+            state_file = os.path.join(self.lab_dir, "sensor_state_sock.json")
+            daemon = LabFusionDaemon(
+                sys_root=self.sys_root,
+                proc_root=self.proc_root,
+                dev_root=self.dev_root,
+                state_file=state_file,
+                jsonl_file=os.path.join(self.lab_dir, "sensor_fusion_sock.jsonl"),
+                lock_file=os.path.join(self.lab_dir, "sensor_probe_sock.lock"),
+                bridge_socket=sock_name,
+                bridge_stale_sec=5.0,
+                backend_mode="auto",
+                poll_interval_s=0.01,
+                emit_interval_s=0.02,
+                rescan_interval_s=0.5,
+            )
+
+            def promote_sensors_after_50ms() -> None:
+                time.sleep(0.05)
+                with state_lock:
+                    staggered_ready["all_live"] = True
+
+            t = threading.Thread(target=promote_sensors_after_50ms, daemon=True)
+            t.start()
+            rc = daemon.run(duration_s=0.3, install_signals=False)
+            t.join(timeout=2.0)
+            self.assertEqual(rc, 0)
+
+            for stype in ("accel", "gyro", "mag", "baro"):
+                self.assertEqual(daemon.handles[stype].desc.source_kind, "android_bridge")
+                self.assertEqual(daemon.handles[stype].status, STATUS_LIVE)
+                self.assertGreaterEqual(daemon.handles[stype].sample_count, 1)
+
+            with open(state_file, "r", encoding="utf-8") as fh:
+                final_state = json.load(fh)
+            self.assertEqual(final_state["android_bridge"]["bridge_path"], f"@{sock_name}")
+            self.assertIsNotNone(final_state["orientation"]["heading_deg"])
+            self.assertAlmostEqual(
+                final_state["barometer"]["pressure_hpa"], 1013.25, places=2
+            )
+
+    def test_bridge_socket_name_normalization_and_env_override(self) -> None:
+        self.assertEqual(
+            normalize_bridge_socket("@ghostdeck.sensorbridge.v1"),
+            DEFAULT_BRIDGE_SOCKET,
+        )
+        self.assertEqual(
+            normalize_bridge_socket("\0ghostdeck.sensorbridge.v1"),
+            DEFAULT_BRIDGE_SOCKET,
+        )
+        self.assertEqual(
+            get_bridge_socket({ENV_BRIDGE_SOCKET: "  @custom.sensor.sock  "}),
+            "custom.sensor.sock",
+        )
+        self.assertEqual(get_bridge_socket({}), DEFAULT_BRIDGE_SOCKET)
+        for bad in ("", "   ", "@", "bad\0name", "x" * 108):
+            with self.assertRaises(ValueError):
+                normalize_bridge_socket(bad)
+        for bad_timeout in (float("nan"), float("inf"), True):
+            with self.assertRaises(ValueError):
+                SensorBridgeBackend(
+                    bridge_socket="ghostdeck.test.timeout",
+                    socket_timeout_sec=bad_timeout,  # type: ignore[arg-type]
+                )
 
     def test_staggered_bridge_startup_race_auto_mode_with_sysfs_mounted(self) -> None:
         # Simulate TB-X704V chroot with /sys mounted (boot/99-deck.sh) and CONFIG_IIO=n

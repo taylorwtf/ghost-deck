@@ -25,6 +25,8 @@ if __package__ in (None, ""):
 
 from deck.lab.sensor_probe import (
     DEFAULT_BRIDGE_COORDINATE_FRAME,
+    DEFAULT_BRIDGE_SOCKET,
+    DEFAULT_BRIDGE_SOCKET_TIMEOUT_SEC,
     DEFAULT_BRIDGE_STALE_SEC,
     DEFAULT_JSONL_BACKUPS,
     DEFAULT_JSONL_FILE,
@@ -46,7 +48,6 @@ from deck.lab.sensor_probe import (
     STATUS_STANDBY_SYSFS_UNAVAILABLE,
     STATUS_STOPPED,
     VALID_MOUNT_ORIENTATIONS,
-    get_bridge_dir,
     get_mount_orientation,
     normalize_mount_orientation,
 )
@@ -171,6 +172,8 @@ class LabFusionDaemon:
         jsonl_max_bytes: int = DEFAULT_JSONL_MAX_BYTES,
         jsonl_backups: int = DEFAULT_JSONL_BACKUPS,
         bridge_dir: Optional[str] = None,
+        bridge_socket: Optional[str] = None,
+        bridge_socket_timeout_sec: float = DEFAULT_BRIDGE_SOCKET_TIMEOUT_SEC,
         bridge_stale_sec: float = DEFAULT_BRIDGE_STALE_SEC,
         backend_mode: str = "auto",
         mount_orientation: Optional[str] = None,
@@ -187,7 +190,15 @@ class LabFusionDaemon:
         self.sys_root = sys_root
         self.proc_root = proc_root
         self.dev_root = dev_root
-        self.bridge_dir = bridge_dir if bridge_dir is not None else get_bridge_dir()
+        self.bridge_dir = bridge_dir
+        self.bridge_socket = bridge_socket
+        self.bridge_socket_timeout_sec = require_bounded_float(
+            bridge_socket_timeout_sec,
+            "bridge_socket_timeout_sec",
+            min_value=0.01,
+            max_value=10.0,
+            clamp=True,
+        )
         self.bridge_stale_sec = require_bounded_float(
             bridge_stale_sec, "bridge_stale_sec", min_value=0.1, clamp=True
         )
@@ -219,7 +230,9 @@ class LabFusionDaemon:
 
         self.bridge_backend = SensorBridgeBackend(
             bridge_dir=self.bridge_dir,
+            bridge_socket=self.bridge_socket,
             stale_sec=self.bridge_stale_sec,
+            socket_timeout_sec=self.bridge_socket_timeout_sec,
         )
         self.last_bridge_snapshot: Optional[BridgeSnapshot] = None
         self.state_file = state_file
@@ -307,6 +320,8 @@ class LabFusionDaemon:
             dev_root=self.dev_root,
             scale_overrides=self.scale_overrides,
             bridge_dir=self.bridge_dir,
+            bridge_socket=self.bridge_socket,
+            bridge_socket_timeout_sec=self.bridge_socket_timeout_sec,
             bridge_stale_sec=self.bridge_stale_sec,
             backend_mode=self.backend_mode,
         )
@@ -767,7 +782,25 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--sys-root", default="/sys")
     parser.add_argument("--proc-root", default="/proc")
     parser.add_argument("--dev-root", default="/dev")
-    parser.add_argument("--bridge-dir", default=get_bridge_dir())
+    parser.add_argument(
+        "--bridge-socket",
+        default=None,
+        help=(
+            "Android SensorManager abstract Unix socket name "
+            f"(default: @{DEFAULT_BRIDGE_SOCKET}, or env DECK_LAB_SENSOR_BRIDGE_SOCKET)."
+        ),
+    )
+    parser.add_argument(
+        "--bridge-socket-timeout-sec",
+        type=argparse_finite_float,
+        default=DEFAULT_BRIDGE_SOCKET_TIMEOUT_SEC,
+        help="Non-blocking socket connect/read timeout in seconds.",
+    )
+    parser.add_argument(
+        "--bridge-dir",
+        default=None,
+        help="Optional legacy file-bridge directory override (disables socket transport unless --bridge-socket is set).",
+    )
     parser.add_argument(
         "--bridge-stale-sec",
         type=argparse_finite_float,
@@ -838,6 +871,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         jsonl_max_bytes=args.jsonl_max_bytes,
         jsonl_backups=args.jsonl_backups,
         bridge_dir=args.bridge_dir,
+        bridge_socket=args.bridge_socket,
+        bridge_socket_timeout_sec=args.bridge_socket_timeout_sec,
         bridge_stale_sec=args.bridge_stale_sec,
         backend_mode=args.backend,
         mount_orientation=mount_orientation,
