@@ -1158,7 +1158,7 @@ function clearFieldError(inputEl,errEl){
    clearFieldError(inp,errEl);
    if(!_origFetch){
     try{sessionStorage.setItem("deck_token",v);}catch(e){}
-    document.cookie="deck_token="+encodeURIComponent(v)+"; Path=/; SameSite=Strict";
+    document.cookie="deck_token="+encodeURIComponent(v)+"; Path=/; SameSite=Strict"+(location.protocol==="https:"?"; Secure":"");
     location.reload();
     return;
    }
@@ -1172,7 +1172,7 @@ function clearFieldError(inputEl,errEl){
      btn.textContent="AUTHENTICATE";
      if(resp&&resp.ok){
       try{sessionStorage.setItem("deck_token",v);}catch(e){}
-      document.cookie="deck_token="+encodeURIComponent(v)+"; Path=/; SameSite=Strict";
+      document.cookie="deck_token="+encodeURIComponent(v)+"; Path=/; SameSite=Strict"+(location.protocol==="https:"?"; Secure":"");
       location.reload();
      }else if(resp&&resp.status===401){
       setFieldError(inp,errEl,"Invalid bearer token (HTTP 401). Check /root/deck/deck_token.");

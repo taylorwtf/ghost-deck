@@ -7,8 +7,10 @@ import http.client
 import io
 import json
 import os
+import re
 import socket
 import sqlite3
+import ssl
 import stat
 import subprocess
 import sys
@@ -739,7 +741,10 @@ class TestDeckServerAuth(unittest.TestCase):
             html = fh.read()
         self.assertIn('/api/exportfile?dir=\'+encodeURIComponent(e.dir)+\'&table=\'+encodeURIComponent(t)+\'">', html)
         self.assertNotIn("&deck_token=", html)
-        self.assertIn('document.cookie="deck_token="+encodeURIComponent(v)+"; Path=/; SameSite=Strict";', html)
+        self.assertIn(
+            'document.cookie="deck_token="+encodeURIComponent(v)+"; Path=/; SameSite=Strict"+(location.protocol==="https:"?"; Secure":"");',
+            html,
+        )
 
     def test_index_html_auth_prompt_verifies_token_against_api_version(self):
         with open(os.path.join(DECK_DIR, "index.html"), "r", encoding="utf-8") as fh:
@@ -1680,6 +1685,187 @@ class TestDeckServerAuth(unittest.TestCase):
             ):
                 status, _, _ = self._request(method, path, body=payload, headers=headers)
                 self.assertEqual(status, 401, f"expected 401 for shared fleet token on {method} {path}")
+
+    def _generate_test_cert(self, out_dir, ip="127.0.0.1", host="ghost-deck"):
+        script = os.path.join(DECK_DIR, "gen_tls_cert.sh")
+        proc = subprocess.run(
+            ["sh", script, "--ip", ip, "--host", host, "--out-dir", out_dir, "--days", "7"],
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=True,
+        )
+        cert_path = os.path.join(out_dir, "deck.crt")
+        key_path = os.path.join(out_dir, "deck.key")
+        self.assertTrue(os.path.isfile(cert_path), proc.stdout + proc.stderr)
+        self.assertTrue(os.path.isfile(key_path), proc.stdout + proc.stderr)
+        return cert_path, key_path
+
+    def test_gen_tls_cert_helper_creates_0600_key_and_sans(self):
+        tls_dir = os.path.join(self.tmpdir, "tls_gen")
+        cert_path, key_path = self._generate_test_cert(tls_dir, ip="192.168.42.10", host="tablet-node")
+        key_mode = stat.S_IMODE(os.stat(key_path).st_mode)
+        self.assertEqual(key_mode, 0o600)
+        out = subprocess.run(
+            ["openssl", "x509", "-in", cert_path, "-noout", "-text"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=True,
+        ).stdout
+        self.assertIn("DNS:localhost", out)
+        self.assertIn("DNS:tablet-node", out)
+        self.assertIn("IP Address:127.0.0.1", out)
+        self.assertIn("IP Address:192.168.42.10", out)
+
+    def test_init_tls_context_fail_closed_and_overrides(self):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("DECK_TLS_CERT", None)
+            os.environ.pop("DECK_TLS_KEY", None)
+            os.environ.pop("DECK_ALLOW_INSECURE_HTTP", None)
+
+            # Loopback without TLS returns None (HTTP allowed for local kiosk)
+            self.assertIsNone(deck_server.init_tls_context(bind_host="127.0.0.1"))
+
+            # Non-loopback without TLS fails closed with actionable message
+            with self.assertRaises(RuntimeError) as ctx:
+                deck_server.init_tls_context(bind_host="0.0.0.0")
+            msg = str(ctx.exception)
+            self.assertIn("DECK_TLS_CERT", msg)
+            self.assertIn("DECK_TLS_KEY", msg)
+            self.assertIn("DECK_ALLOW_INSECURE_HTTP=1", msg)
+
+            # Explicit insecure override allows non-loopback HTTP
+            self.assertIsNone(deck_server.init_tls_context(bind_host="0.0.0.0", allow_insecure_http=True))
+
+            # Partial cert/key configuration fails closed even on loopback
+            with self.assertRaises(RuntimeError):
+                deck_server.init_tls_context(bind_host="127.0.0.1", cert_file="/tmp/only.crt", key_file="")
+
+    def test_subprocess_refuses_non_loopback_without_tls_unless_override(self):
+        env = dict(os.environ)
+        env["DECK_AUTH_TOKEN"] = self.token
+        env["DECK_BIND_HOST"] = "0.0.0.0"
+        env["DECK_PORT"] = "0"
+        env.pop("DECK_TLS_CERT", None)
+        env.pop("DECK_TLS_KEY", None)
+        env.pop("DECK_ALLOW_INSECURE_HTTP", None)
+        proc = subprocess.run(
+            [sys.executable, os.path.join(DECK_DIR, "deck_server.py")],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("TLS INIT FAILED", proc.stderr)
+        self.assertIn("DECK_TLS_CERT", proc.stderr)
+        self.assertIn("DECK_ALLOW_INSECURE_HTTP=1", proc.stderr)
+
+    def test_http_html_routes_emit_unique_nonce_csp_and_omit_hsts_and_secure_cookie(self):
+        nonces = []
+        for path in ("/", "/index.html"):
+            code, body, hdrs = self._request("GET", path)
+            self.assertEqual(code, 200)
+            csp = hdrs.get("Content-Security-Policy", "")
+            self.assertIn("default-src 'self'", csp)
+            self.assertIn("object-src 'none'", csp)
+            self.assertIn("frame-ancestors 'self'", csp)
+            self.assertIn("connect-src 'self' ws: wss:", csp)
+            self.assertNotIn("blob:", csp.split("script-src ", 1)[1].split(";", 1)[0])
+            m = re.search(r"script-src 'self' 'nonce-([A-Za-z0-9_-]+)'", csp)
+            self.assertIsNotNone(m, f"Missing nonce in CSP for {path}: {csp}")
+            nonce = m.group(1)
+            nonces.append(nonce)
+            self.assertIn(f'<script nonce="{nonce}">'.encode("ascii"), body)
+            self.assertNotIn("Strict-Transport-Security", hdrs)
+            cookie = hdrs.get("Set-Cookie", "")
+            self.assertIn("SameSite=Strict", cookie)
+            self.assertNotIn("Secure", cookie)
+
+        self.assertNotEqual(nonces[0], nonces[1], "CSP nonce must be unique per request")
+
+        code_map, body_map, hdrs_map = self._request("GET", "/map/")
+        self.assertEqual(code_map, 200)
+        csp_map = hdrs_map.get("Content-Security-Policy", "")
+        m_map = re.search(r"script-src 'self' 'nonce-([A-Za-z0-9_-]+)' blob:", csp_map)
+        self.assertIsNotNone(m_map, f"Expected blob: and nonce in /map/ CSP: {csp_map}")
+        self.assertIn(f'<script nonce="{m_map.group(1)}">'.encode("ascii"), body_map)
+        self.assertNotIn("Strict-Transport-Security", hdrs_map)
+
+    def test_https_server_tls12_secure_cookies_hsts_and_csp(self):
+        tls_dir = os.path.join(self.tmpdir, "tls_srv")
+        cert_path, key_path = self._generate_test_cert(tls_dir, ip="127.0.0.1", host="localhost")
+        ssl_ctx = deck_server.init_tls_context(bind_host="127.0.0.1", cert_file=cert_path, key_file=key_path)
+        self.assertIsNotNone(ssl_ctx)
+        self.assertEqual(ssl_ctx.minimum_version, ssl.TLSVersion.TLSv1_2)
+
+        tls_httpd = deck_server.BoundedThreadingHTTPServer(
+            ("127.0.0.1", 0), deck_server.H, ssl_context=ssl_ctx
+        )
+        tls_port = tls_httpd.server_address[1]
+        t = threading.Thread(target=tls_httpd.serve_forever, daemon=True)
+        t.start()
+
+        client_ctx = ssl.create_default_context(cafile=cert_path)
+        try:
+            # Verify negotiated TLS version >= TLSv1.2
+            with socket.create_connection(("127.0.0.1", tls_port), timeout=5) as raw_sock:
+                with client_ctx.wrap_socket(raw_sock, server_hostname="localhost") as tls_sock:
+                    self.assertIn(tls_sock.version(), ("TLSv1.2", "TLSv1.3"))
+
+            def https_get(path, headers=None):
+                conn = http.client.HTTPSConnection("127.0.0.1", tls_port, timeout=5, context=client_ctx)
+                try:
+                    conn.request("GET", path, headers=headers or {})
+                    resp = conn.getresponse()
+                    data = resp.read()
+                    return resp.status, data, dict(resp.getheaders())
+                finally:
+                    conn.close()
+
+            # /, /index.html, and /map/ must emit Secure + SameSite=Strict cookies, HSTS, and nonce CSP
+            for path, expect_blob in (("/", False), ("/index.html", False), ("/map/", True)):
+                status, body, hdrs = https_get(path, headers={"Authorization": f"Bearer {self.token}"})
+                self.assertEqual(status, 200, path)
+                cookie = hdrs.get("Set-Cookie", "")
+                self.assertIn(f"deck_token={self.token}", cookie)
+                self.assertIn("SameSite=Strict", cookie)
+                self.assertIn("Secure", cookie)
+                self.assertIn("max-age=", hdrs.get("Strict-Transport-Security", ""))
+                csp = hdrs.get("Content-Security-Policy", "")
+                self.assertIn("connect-src 'self' wss:", csp)
+                if expect_blob:
+                    m = re.search(r"script-src 'self' 'nonce-([A-Za-z0-9_-]+)' blob:", csp)
+                else:
+                    m = re.search(r"script-src 'self' 'nonce-([A-Za-z0-9_-]+)'", csp)
+                self.assertIsNotNone(m, f"Missing CSP nonce for {path}: {csp}")
+                self.assertIn(f'<script nonce="{m.group(1)}">'.encode("ascii"), body)
+
+            # /map 302 redirect must also emit Secure + SameSite=Strict cookie and HSTS
+            status, _, hdrs = https_get("/map", headers={"Authorization": f"Bearer {self.token}"})
+            self.assertEqual(status, 302)
+            cookie = hdrs.get("Set-Cookie", "")
+            self.assertIn(f"deck_token={self.token}", cookie)
+            self.assertIn("SameSite=Strict", cookie)
+            self.assertIn("Secure", cookie)
+            self.assertIn("max-age=", hdrs.get("Strict-Transport-Security", ""))
+
+            # JSON API response over HTTPS must emit HSTS
+            status, _, hdrs = https_get("/api/version", headers={"Authorization": f"Bearer {self.token}"})
+            self.assertEqual(status, 200)
+            self.assertIn("max-age=", hdrs.get("Strict-Transport-Security", ""))
+        finally:
+            tls_httpd.shutdown()
+            tls_httpd.server_close()
+
+    def test_map_es56_html_sets_secure_cookie_on_https_origin(self):
+        with open(os.path.join(DECK_DIR, "map_es56.html"), "r", encoding="utf-8") as fh:
+            html = fh.read()
+        self.assertIn(
+            'document.cookie = "deck_token=" + encodeURIComponent(v) + "; Path=/; SameSite=Strict" + (location.protocol === "https:" ? "; Secure" : "");',
+            html,
+        )
 
 
 if __name__ == "__main__":

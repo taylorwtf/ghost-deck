@@ -115,8 +115,9 @@ things — never bare `kill` / `pgrep`.
 
 ## The deck UI
 
-A single-file offline web app (`deck/index.html`) served at `http://<tablet>:8400/`, built to a
-strict **Chrome 56 ES5/CSS baseline** (strict ES5 JavaScript, flexbox layout without CSS `gap` or
+A single-file offline web app (`deck/index.html`) served over HTTPS to LAN clients at
+`https://<tablet>:8400/` (and over loopback HTTP at `http://127.0.0.1:8400/` for the on-device
+kiosk WebView), built to a strict **Chrome 56 ES5/CSS baseline** (strict ES5 JavaScript, flexbox layout without CSS `gap` or
 grid, zero gradients, and local JetBrains Mono `woff2` assets) so it renders identically on the
 kiosk WebView with the WAN down.
 
@@ -220,11 +221,33 @@ init (restoring `a506_zap` idempotently only if missing or mismatched), and the 
 hook prepares every chroot mount, logs PIL guard status, and relaunches every daemon with no manual
 steps.
 
+### LAN TLS setup (offline self-signed cert)
+
+Non-loopback binds (`DECK_BIND_HOST` set to a LAN IP or `0.0.0.0`) fail closed unless TLS is
+configured via `DECK_TLS_CERT` and `DECK_TLS_KEY` (or explicitly bypassed for debugging with
+`DECK_ALLOW_INSECURE_HTTP=1`). Provision an offline self-signed certificate with SANs inside the
+chroot:
+
+```sh
+# generate /root/deck/tls/deck.crt and 0600 deck.key (offline, no external CA)
+sh /root/deck/gen_tls_cert.sh --ip <tablet-ip> --host ghost-deck
+
+# export paths before starting deck_server.py on a LAN interface
+export DECK_BIND_HOST=0.0.0.0
+export DECK_TLS_CERT=/root/deck/tls/deck.crt
+export DECK_TLS_KEY=/root/deck/tls/deck.key
+```
+
+Default loopback startup (`127.0.0.1:8400`) continues to serve HTTP for the on-device Chrome 56
+kiosk WebView (`com.local.deckkiosk`) while still enforcing nonce-based `Content-Security-Policy`
+headers on HTML pages.
+
 ### Verify
 
 ```sh
-# from any machine on the LAN
-curl http://<tablet-ip>:8400/api/stage2
+# from any machine on the LAN (trust or pin /root/deck/tls/deck.crt)
+curl --cacert deck.crt -H "Authorization: Bearer <token>" \
+  https://<tablet-ip>:8400/api/stage2
 
 # shell access into the deck
 ssh -p 2222 root@<tablet-ip>

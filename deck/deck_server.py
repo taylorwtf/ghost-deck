@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # deck_server.py - native-chroot telemetry server for TB-X704V deck
 # Serves /index.html on :8400 and /api/telemetry + /api/action. All values real sysfs/procfs.
-import base64, contextlib, datetime, errno, glob, hashlib, hmac, html, ipaddress, json, logging, math, os, re, secrets, select, shutil, signal, socket, sqlite3, stat, subprocess, sys, tempfile, threading, time
+import base64, contextlib, datetime, errno, glob, hashlib, hmac, html, ipaddress, json, logging, math, os, re, secrets, select, shutil, signal, socket, sqlite3, ssl, stat, subprocess, sys, tempfile, threading, time
 from collections import OrderedDict, deque
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -783,6 +783,40 @@ def verify_fleet_ingest_token(candidate):
     return False, None
 
 
+def init_tls_context(bind_host=None, cert_file=None, key_file=None, allow_insecure_http=None):
+    """Build TLS 1.2+ SSLContext when configured, or fail closed on non-loopback binds."""
+    host = bind_host if bind_host is not None else get_bind_host()
+    cert = (cert_file if cert_file is not None else os.environ.get("DECK_TLS_CERT", "")).strip()
+    key = (key_file if key_file is not None else os.environ.get("DECK_TLS_KEY", "")).strip()
+    if allow_insecure_http is None:
+        allow_insecure = os.environ.get("DECK_ALLOW_INSECURE_HTTP", "").strip() == "1"
+    else:
+        allow_insecure = bool(allow_insecure_http)
+
+    if cert or key:
+        if not cert or not key:
+            raise RuntimeError(
+                "Both DECK_TLS_CERT and DECK_TLS_KEY must be configured to enable TLS "
+                f"(got DECK_TLS_CERT={cert!r}, DECK_TLS_KEY={key!r})"
+            )
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        try:
+            ctx.load_cert_chain(certfile=cert, keyfile=key)
+        except (OSError, ssl.SSLError) as exc:
+            raise RuntimeError(
+                f"Failed to load TLS certificate/key (DECK_TLS_CERT={cert!r}, DECK_TLS_KEY={key!r}): {exc}"
+            ) from exc
+        return ctx
+
+    if not is_loopback_host(host) and not allow_insecure:
+        raise RuntimeError(
+            f"Refusing to bind non-loopback host {host!r} over plaintext HTTP without "
+            "DECK_TLS_CERT and DECK_TLS_KEY (set DECK_ALLOW_INSECURE_HTTP=1 to override for debugging)"
+        )
+    return None
+
+
 def _inject_deck_token_meta(raw_html, token):
     if not token:
         return raw_html
@@ -791,6 +825,38 @@ def _inject_deck_token_meta(raw_html, token):
     if idx != -1:
         return raw_html[:idx] + meta + b"\n" + raw_html[idx:]
     return meta + b"\n" + raw_html
+
+
+HSTS_HEADER_VALUE = "max-age=31536000"
+_INLINE_SCRIPT_TAG_RE = re.compile(rb"<script(?=\s|>)(?![^>]*\bnonce\s*=)", re.IGNORECASE)
+
+
+def _inject_csp_nonce(raw_html, nonce):
+    if not nonce:
+        return raw_html
+    nonce_attr = ('<script nonce="' + nonce + '"').encode("ascii")
+    return _INLINE_SCRIPT_TAG_RE.sub(nonce_attr, raw_html)
+
+
+def _build_html_csp(nonce, is_tls=False, allow_blob_script=False):
+    script_src = f"'self' 'nonce-{nonce}'" + (" blob:" if allow_blob_script else "")
+    connect_src = "'self' wss:" if is_tls else "'self' ws: wss:"
+    return "; ".join(
+        (
+            "default-src 'self'",
+            f"script-src {script_src}",
+            "style-src 'self' 'unsafe-inline'",
+            "img-src 'self' data: blob:",
+            "font-src 'self'",
+            "media-src 'self' blob:",
+            f"connect-src {connect_src}",
+            "frame-src 'self'",
+            "frame-ancestors 'self'",
+            "object-src 'none'",
+            "base-uri 'self'",
+            "form-action 'self'",
+        )
+    )
 
 STATE = {"gov": "interactive", "guard": "unknown", "hb_ms": None, "hb_ok": False,
          "last_evt": deque(maxlen=12)}
@@ -6797,7 +6863,8 @@ class H(BaseHTTPRequestHandler):
                 return False
             parsed = urlparse(o)
             host_hdr = (self.headers.get("Host") or "").strip().lower()
-            if parsed.scheme.lower() not in ("http", "https") or parsed.netloc.lower() != host_hdr:
+            allowed_schemes = ("https",) if self._is_tls() else ("http", "https")
+            if parsed.scheme.lower() not in allowed_schemes or parsed.netloc.lower() != host_hdr:
                 self._send(403, json.dumps({"ok": False, "err": "forbidden origin"}))
                 return False
         return True
@@ -7031,10 +7098,16 @@ class H(BaseHTTPRequestHandler):
                         return
                     if is_kiosk:
                         self._touch_kiosk_liveness()
-                r, _, _ = select.select([sock], [], [], WS_POLL_INTERVAL)
+                pending_fn = getattr(sock, "pending", None)
+                if callable(pending_fn) and pending_fn() > 0:
+                    r = [sock]
+                else:
+                    r, _, _ = select.select([sock], [], [], WS_POLL_INTERVAL)
                 if r:
                     try:
                         data = sock.recv(1024)
+                    except ssl.SSLWantReadError:
+                        continue
                     except Exception:
                         return
                     if not data or (len(data) >= 2 and ((data[0] & 0x0f) == 8 or (data[1] & 0x0f) == 8)):
@@ -7042,6 +7115,15 @@ class H(BaseHTTPRequestHandler):
         finally:
             if ws_acquired:
                 ws_sem.release()
+    def _is_tls(self):
+        return isinstance(getattr(self, "connection", None), ssl.SSLSocket) or bool(
+            getattr(getattr(self, "server", None), "is_tls", False)
+        )
+    def _cookie_header_value(self, token):
+        val = f"deck_token={token}; Path=/; SameSite=Strict"
+        if self._is_tls():
+            val += "; Secure"
+        return val
     def _send(self, code, body, ctype="application/json", extra_headers=None):
         b = body.encode() if isinstance(body, str) else body
         self.send_response(code)
@@ -7052,6 +7134,8 @@ class H(BaseHTTPRequestHandler):
             self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "SAMEORIGIN")
+        if self._is_tls():
+            self.send_header("Strict-Transport-Security", HSTS_HEADER_VALUE)
         if extra_headers:
             for k, v in extra_headers.items():
                 self.send_header(k, v)
@@ -7075,6 +7159,8 @@ class H(BaseHTTPRequestHandler):
             self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "SAMEORIGIN")
+        if self._is_tls():
+            self.send_header("Strict-Transport-Security", HSTS_HEADER_VALUE)
         self.send_header("Connection", "close")
         if extra_headers:
             for k, v in extra_headers.items():
@@ -7110,6 +7196,8 @@ class H(BaseHTTPRequestHandler):
             self.send_header('ETag', etag)
             self.send_header('Cache-Control', 'public, max-age=86400')
             self.send_header('X-Content-Type-Options', 'nosniff')
+            if self._is_tls():
+                self.send_header('Strict-Transport-Security', HSTS_HEADER_VALUE)
             self.end_headers()
             return
         start, end = 0, sz - 1
@@ -7130,6 +7218,8 @@ class H(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header('Content-Type', ctype)
         self.send_header('X-Content-Type-Options', 'nosniff')
+        if self._is_tls():
+            self.send_header('Strict-Transport-Security', HSTS_HEADER_VALUE)
         self.send_header('ETag', etag)
         self.send_header('Accept-Ranges', 'bytes')
         self.send_header('Cache-Control', 'public, max-age=86400')
@@ -7384,14 +7474,21 @@ class H(BaseHTTPRequestHandler):
         self._touch_kiosk_liveness()
         if path_only in ("/", "/index.html"):
             try:
-                body = open(f"{DECK_DIR}/index.html", "rb").read()
-                extra = {}
+                with open(f"{DECK_DIR}/index.html", "rb") as fh:
+                    body = fh.read()
+                nonce = secrets.token_urlsafe(16)
+                body = _inject_csp_nonce(body, nonce)
+                extra = {
+                    "Content-Security-Policy": _build_html_csp(
+                        nonce, is_tls=self._is_tls(), allow_blob_script=False
+                    )
+                }
                 tok = self._extract_auth_token(allow_query_token=False)
                 if not tok and self._client_is_loopback():
                     tok = get_active_auth_token()
                 if tok:
                     body = _inject_deck_token_meta(body, tok)
-                    extra["Set-Cookie"] = f"deck_token={tok}; Path=/; SameSite=Strict"
+                    extra["Set-Cookie"] = self._cookie_header_value(tok)
                 self._send(200, body, "text/html", extra_headers=extra)
             except Exception: self._send(500, b"index.html missing")
         elif path_only == "/api/telemetry":
@@ -7411,8 +7508,12 @@ class H(BaseHTTPRequestHandler):
                 return
             self.send_response(302)
             self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "SAMEORIGIN")
+            if self._is_tls():
+                self.send_header("Strict-Transport-Security", HSTS_HEADER_VALUE)
             if authed_tok:
-                self.send_header("Set-Cookie", f"deck_token={authed_tok}; Path=/; SameSite=Strict")
+                self.send_header("Set-Cookie", self._cookie_header_value(authed_tok))
             self.send_header("Location", HA_MAP_PATH)
             self.end_headers()
         elif path_only == "/api/wifi":
@@ -7656,9 +7757,18 @@ class H(BaseHTTPRequestHandler):
                     self._send(200, body, "text/javascript; charset=utf-8")
             else:
                 try:
-                    body = open(f"{DECK_DIR}/map_es56.html", "rb").read()
+                    with open(f"{DECK_DIR}/map_es56.html", "rb") as fh:
+                        body = fh.read()
+                    nonce = secrets.token_urlsafe(16)
+                    body = _inject_csp_nonce(body, nonce)
                     body = _inject_deck_token_meta(body, authed_tok)
-                    extra = {"Set-Cookie": f"deck_token={authed_tok}; Path=/; SameSite=Strict"} if authed_tok else None
+                    extra = {
+                        "Content-Security-Policy": _build_html_csp(
+                            nonce, is_tls=self._is_tls(), allow_blob_script=True
+                        )
+                    }
+                    if authed_tok:
+                        extra["Set-Cookie"] = self._cookie_header_value(authed_tok)
                     self._send(200, body, "text/html", extra_headers=extra)
                 except Exception: self._send(500, b"map_es56.html missing")
         elif path_only.startswith("/ham/"):
@@ -8249,7 +8359,7 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
         + _OVERLOAD_BODY
     )
 
-    def __init__(self, server_address, RequestHandlerClass, bind_and_activate=True, max_workers=None, max_ws_clients=None):
+    def __init__(self, server_address, RequestHandlerClass, bind_and_activate=True, max_workers=None, max_ws_clients=None, ssl_context=None):
         if max_workers is None:
             max_workers = get_max_concurrent_requests()
         elif not isinstance(max_workers, int) or isinstance(max_workers, bool) or max_workers <= 0:
@@ -8260,10 +8370,14 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
             raise ValueError("max_ws_clients must be a positive integer")
         self.max_workers = max_workers
         self.max_ws_clients = max_ws_clients
+        self.ssl_context = ssl_context
+        self.is_tls = ssl_context is not None
         self._sem = threading.BoundedSemaphore(max_workers)
         self._ws_sem = threading.BoundedSemaphore(max_ws_clients)
         self._thread_local = threading.local()
         super().__init__(server_address, RequestHandlerClass, bind_and_activate=bind_and_activate)
+        if ssl_context is not None and bind_and_activate:
+            self.socket = ssl_context.wrap_socket(self.socket, server_side=True)
 
     def release_http_slot(self):
         if getattr(self._thread_local, "holds_http_slot", False):
@@ -8308,9 +8422,15 @@ if __name__ == "__main__":
     except Exception as e:
         print(f"DECK SERVER AUTH INIT FAILED: {e}", file=sys.stderr, flush=True)
         sys.exit(1)
+    try:
+        tls_ctx = init_tls_context(bind_host=bind_host)
+    except Exception as e:
+        print(f"DECK SERVER TLS INIT FAILED: {e}", file=sys.stderr, flush=True)
+        sys.exit(1)
     threading.Thread(target=telemetry_loop, daemon=True).start()
     if HEARTBEAT_TARGET is not None:
         threading.Thread(target=heartbeat_loop, daemon=True).start()
     threading.Thread(target=kiosk_watch_loop, daemon=True).start()
-    print(f"DECK SERVER LISTENING ON {bind_host}:{bind_port}", flush=True)
-    BoundedThreadingHTTPServer((bind_host, bind_port), H).serve_forever()
+    tls_label = " (TLS)" if tls_ctx is not None else ""
+    print(f"DECK SERVER LISTENING ON {bind_host}:{bind_port}{tls_label}", flush=True)
+    BoundedThreadingHTTPServer((bind_host, bind_port), H, ssl_context=tls_ctx).serve_forever()
