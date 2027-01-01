@@ -44,6 +44,7 @@ from deck.lab.vault_sentinel import (
     CPU_OVERHEAD_BUDGET_PCT,
     DEFAULT_KEY_PATH,
     DEFAULT_LEDGER_PATH,
+    DEFAULT_LEGACY_LEDGER_PATH,
     DEFAULT_OUT_DIR,
     DEFAULT_PROBE_REPORT_PATH,
     DEFAULT_RING_DIR,
@@ -57,6 +58,10 @@ from deck.lab.vault_sentinel import (
     RSS_BUDGET_MB,
 )
 from deck.lab.vault_sentinel.io_utils import load_json_opt
+from deck.lab.vault_sentinel.vault_ledger import (
+    is_sqlite_ledger_path,
+    sqlite_sidecar_paths,
+)
 from deck.lab.vault_sentinel.verify import (
     _load_trusted_eviction_key,
     verify_ledger_and_files,
@@ -270,7 +275,32 @@ def evaluate_gate_3(
 ) -> Dict[str, Any]:
     """Gate 3: Offline chain, signature, and ring-file verification."""
     ledger_path = out_dir / DEFAULT_LEDGER_PATH.name
+    legacy_ledger_path = out_dir / DEFAULT_LEGACY_LEDGER_PATH.name
     key_path = out_dir / DEFAULT_KEY_PATH.name
+
+    # Fall back to legacy vault_ledger.jsonl only if vault_ledger.db and its
+    # sidecars are all completely absent (not even as symlinks/special files).
+    db_or_sidecar_present = False
+    for probe_path in (ledger_path, *sqlite_sidecar_paths(ledger_path)):
+        try:
+            os.lstat(probe_path)
+            db_or_sidecar_present = True
+            break
+        except FileNotFoundError:
+            continue
+        except OSError:
+            db_or_sidecar_present = True
+            break
+
+    if not db_or_sidecar_present:
+        try:
+            os.lstat(legacy_ledger_path)
+            ledger_path = legacy_ledger_path
+        except FileNotFoundError:
+            pass
+        except OSError:
+            ledger_path = legacy_ledger_path
+
     has_missing = False
     has_non_regular = False
     for artifact_path in (ledger_path, key_path):
@@ -284,13 +314,40 @@ def evaluate_gate_3(
             if not stat.S_ISREG(st.st_mode):
                 has_non_regular = True
 
-    if has_missing and not has_non_regular:
+    if is_sqlite_ledger_path(ledger_path):
+        for sidecar_path in sqlite_sidecar_paths(ledger_path):
+            try:
+                st = os.lstat(sidecar_path)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                has_non_regular = True
+            else:
+                if not stat.S_ISREG(st.st_mode):
+                    has_non_regular = True
+
+    if has_missing and not has_non_regular and not db_or_sidecar_present:
         return {
             "gate": 3,
             "name": "offline_vault_verification",
             "status": "PENDING",
             "reason": f"ledger or key missing under {out_dir}",
         }
+    if has_missing and not has_non_regular and db_or_sidecar_present:
+        # Either key_path is missing (with a valid regular DB -> PENDING),
+        # or vault_ledger.db itself is missing while sidecar(s) remain (FAIL).
+        try:
+            os.lstat(ledger_path)
+            db_exists = True
+        except OSError:
+            db_exists = False
+        if db_exists:
+            return {
+                "gate": 3,
+                "name": "offline_vault_verification",
+                "status": "PENDING",
+                "reason": f"ledger or key missing under {out_dir}",
+            }
 
     effective_rings = (
         tuple(ring_dirs)

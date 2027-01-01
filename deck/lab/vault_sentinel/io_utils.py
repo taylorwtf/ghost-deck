@@ -66,6 +66,10 @@ except ImportError:  # pragma: no cover - direct script execution inside chroot
 # by rotating log caps.
 PROTECTED_OUT_FILES = frozenset(
     {
+        "vault_ledger.db",
+        "vault_ledger.db-wal",
+        "vault_ledger.db-shm",
+        "vault_ledger.db-journal",
         "vault_ledger.jsonl",
         "vault_ledger.rollover.staging.jsonl",
         "vault_key.json",
@@ -102,6 +106,61 @@ def write_json_atomic(
 ) -> None:
     """Atomically write JSON to ``path`` via sibling temp file + ``os.fsync`` + ``os.replace``."""
     _runtime_write_json_atomic(path, payload, mode=mode)
+
+
+def validate_regular_file_nofollow(
+    path: Union[str, Path],
+    *,
+    allow_missing: bool = False,
+) -> bool:
+    """Validate that ``path`` is a regular non-symlink file using ``lstat`` + ``O_NOFOLLOW``.
+
+    Returns ``True`` if the file exists and is a regular file, or ``False`` if
+    ``allow_missing=True`` and the file does not exist.
+
+    Raises ``OSError(errno.ELOOP, ...)`` for symlinks (including dangling
+    symlinks), ``FileNotFoundError`` when missing and ``allow_missing=False``,
+    and ``OSError(errno.EINVAL, ...)`` for non-regular files (directories,
+    FIFOs, sockets, devices).
+    """
+    target_str = os.fspath(path)
+    try:
+        pre_st = os.lstat(target_str)
+    except FileNotFoundError:
+        if allow_missing:
+            return False
+        raise
+    if stat.S_ISLNK(pre_st.st_mode):
+        raise OSError(errno.ELOOP, "refusing symlink file", target_str)
+    if not stat.S_ISREG(pre_st.st_mode):
+        raise OSError(errno.EINVAL, "not a regular file", target_str)
+
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
+    try:
+        fd = os.open(target_str, flags)
+    except FileNotFoundError:
+        if allow_missing:
+            return False
+        raise
+    except OSError as exc:
+        if exc.errno in (errno.EISDIR, errno.ENXIO):
+            raise OSError(errno.EINVAL, "not a regular file", target_str) from exc
+        raise
+
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, "not a regular file", target_str)
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+    return True
 
 
 def open_regular_readonly(
@@ -499,6 +558,7 @@ __all__ = [
     "process_cpu_seconds",
     "release_exclusive_lock",
     "utc_iso",
+    "validate_regular_file_nofollow",
     "write_json_atomic",
     "write_jsonl_durable_new",
 ]

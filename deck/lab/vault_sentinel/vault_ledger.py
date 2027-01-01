@@ -24,11 +24,13 @@ import stat
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
+from urllib.parse import quote as _url_quote
 
 from . import (
     DEFAULT_HWRNG_PATH,
     DEFAULT_KEY_PATH,
     DEFAULT_LEDGER_PATH,
+    DEFAULT_LEGACY_LEDGER_PATH,
     DEFAULT_LOCK_PATH,
     DEFAULT_OUT_DIR,
     DEFAULT_RFDB_PATH,
@@ -51,12 +53,18 @@ from .io_utils import (
     open_regular_readonly,
     release_exclusive_lock,
     utc_iso,
+    validate_regular_file_nofollow,
     write_json_atomic,
     write_jsonl_durable_new,
 )
 
 KEY_ALGORITHM = "HMAC-SHA256"
 CHECKPOINT_ROW_TYPE = "checkpoint"
+SEGMENT_ROW_TYPE = "segment"
+SQLITE_MAGIC_HEADER = b"SQLite format 3\x00"
+SQLITE_EXTENSIONS = frozenset({".db", ".sqlite", ".sqlite3"})
+SQLITE_SIDECAR_SUFFIXES: Tuple[str, ...] = ("-wal", "-shm", "-journal")
+SQLITE_BUSY_TIMEOUT_MS = 5000
 SEGMENT_CORE_FIELDS = (
     "seq",
     "file_name",
@@ -1227,6 +1235,714 @@ def _recover_incomplete_rollover(
     return ckpt_seq, ckpt_chain_hash
 
 
+def sqlite_sidecar_paths(db_path: Union[str, Path]) -> Tuple[Path, ...]:
+    """Return SQLite WAL/SHM/journal sidecar paths adjacent to ``db_path``."""
+    base = os.fspath(db_path)
+    return tuple(Path(f"{base}{suffix}") for suffix in SQLITE_SIDECAR_SUFFIXES)
+
+
+def validate_sqlite_ledger_files(
+    db_path: Union[str, Path],
+    *,
+    allow_missing_db: bool = False,
+) -> bool:
+    """Validate that ``db_path`` and any present WAL/SHM/journal sidecars are regular non-symlinks.
+
+    Returns ``True`` if ``db_path`` exists, or ``False`` if ``allow_missing_db=True``
+    and ``db_path`` is absent. Raises ``LedgerCorruptionError`` on any symlink or
+    non-regular file.
+    """
+    target = Path(db_path)
+    try:
+        db_exists = validate_regular_file_nofollow(
+            target, allow_missing=allow_missing_db
+        )
+    except FileNotFoundError:
+        raise
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise LedgerCorruptionError(
+                f"refusing symlink ledger database: {target}",
+                err="symlink_rejected",
+                file_name=target.name,
+                line=0,
+            ) from exc
+        raise LedgerCorruptionError(
+            f"unreadable or non-regular ledger database {target.name}: {exc}",
+            err="invalid_ledger_file",
+            file_name=target.name,
+            line=0,
+        ) from exc
+
+    for sidecar in sqlite_sidecar_paths(target):
+        try:
+            validate_regular_file_nofollow(sidecar, allow_missing=True)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise LedgerCorruptionError(
+                    f"refusing symlink SQLite sidecar: {sidecar}",
+                    err="symlink_rejected",
+                    file_name=sidecar.name,
+                    line=0,
+                ) from exc
+            raise LedgerCorruptionError(
+                f"unreadable or non-regular SQLite sidecar {sidecar.name}: {exc}",
+                err="invalid_ledger_file",
+                file_name=sidecar.name,
+                line=0,
+            ) from exc
+
+    return db_exists
+
+
+def is_sqlite_ledger_path(path: Union[str, Path]) -> bool:
+    """Return True if ``path`` refers to a SQLite ledger database (by suffix or file magic)."""
+    target = Path(path)
+    if target.suffix.lower() in SQLITE_EXTENSIONS:
+        return True
+    try:
+        with open_regular_readonly(target, binary=True) as fh:
+            header = fh.read(len(SQLITE_MAGIC_HEADER))
+        return header == SQLITE_MAGIC_HEADER
+    except OSError:
+        return False
+
+
+def _sqlite_uri(db_path: Path, *, mode: str) -> str:
+    abs_path = os.path.abspath(os.fspath(db_path))
+    return f"file:{_url_quote(abs_path, safe='/:')}?mode={mode}"
+
+
+def _init_sqlite_schema(conn: sqlite3.Connection) -> None:
+    """Initialize SQLite WAL vault ledger schema idempotently inside a write transaction."""
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS ledger_meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS ledger_rows (
+                seq INTEGER PRIMARY KEY,
+                epoch_id INTEGER NOT NULL,
+                epoch_row_idx INTEGER NOT NULL,
+                row_type TEXT NOT NULL,
+                file_name TEXT,
+                size INTEGER,
+                sha256 TEXT,
+                prev_epoch_file TEXT,
+                prev_epoch_seq INTEGER,
+                prev_chain_hash TEXT NOT NULL,
+                ts TEXT NOT NULL,
+                hwrng_nonce TEXT NOT NULL,
+                key_id TEXT NOT NULL,
+                algorithm TEXT NOT NULL,
+                chain_hash TEXT NOT NULL,
+                signature TEXT NOT NULL,
+                UNIQUE(epoch_id, epoch_row_idx)
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_ledger_rows_file_name
+                ON ledger_rows(file_name) WHERE file_name IS NOT NULL
+            """
+        )
+        conn.execute(
+            "INSERT OR IGNORE INTO ledger_meta(key, value) VALUES ('schema_version', '1')"
+        )
+        conn.execute("COMMIT")
+    except BaseException:
+        try:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass
+        raise
+
+
+def _connect_sqlite_ro(db_path: Path) -> sqlite3.Connection:
+    """Open an existing SQLite ledger database read-only after O_NOFOLLOW validation."""
+    validate_sqlite_ledger_files(db_path, allow_missing_db=False)
+    conn = sqlite3.connect(
+        _sqlite_uri(db_path, mode="ro"),
+        uri=True,
+        timeout=SQLITE_BUSY_TIMEOUT_MS / 1000.0,
+    )
+    try:
+        conn.execute(f"PRAGMA busy_timeout={SQLITE_BUSY_TIMEOUT_MS}")
+    except BaseException:
+        conn.close()
+        raise
+    return conn
+
+
+def _connect_sqlite_rw(db_path: Path) -> sqlite3.Connection:
+    """Open or create a SQLite WAL ledger database with synchronous=FULL."""
+    validate_sqlite_ledger_files(db_path, allow_missing_db=True)
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.lstat(db_path)
+        existed = True
+    except FileNotFoundError:
+        existed = False
+
+    if not existed:
+        # Initialize schema + WAL mode in a private sibling temp file and
+        # atomically link into place (never overwriting an existing DB) so
+        # concurrent readers/writers never observe a 0-byte/schema-less DB.
+        tmp_path = db_path.parent / (
+            f".{db_path.name}.init.{os.getpid()}.{os.urandom(4).hex()}.tmp"
+        )
+        try:
+            init_conn = sqlite3.connect(
+                os.fspath(tmp_path),
+                timeout=SQLITE_BUSY_TIMEOUT_MS / 1000.0,
+                isolation_level=None,
+            )
+            try:
+                init_conn.execute(f"PRAGMA busy_timeout={SQLITE_BUSY_TIMEOUT_MS}")
+                init_conn.execute("PRAGMA journal_mode=WAL")
+                init_conn.execute("PRAGMA synchronous=FULL")
+                init_conn.execute("PRAGMA foreign_keys=ON")
+                _init_sqlite_schema(init_conn)
+            finally:
+                init_conn.close()
+            try:
+                os.link(os.fspath(tmp_path), os.fspath(db_path))
+                _fsync_dir(db_path.parent)
+            except FileExistsError:
+                pass
+        finally:
+            for p in (tmp_path, *sqlite_sidecar_paths(tmp_path)):
+                try:
+                    os.unlink(p)
+                except FileNotFoundError:
+                    pass
+        validate_sqlite_ledger_files(db_path, allow_missing_db=False)
+
+    conn = sqlite3.connect(
+        os.fspath(db_path),
+        timeout=SQLITE_BUSY_TIMEOUT_MS / 1000.0,
+        isolation_level=None,
+    )
+    try:
+        conn.execute(f"PRAGMA busy_timeout={SQLITE_BUSY_TIMEOUT_MS}")
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=FULL")
+        conn.execute("PRAGMA foreign_keys=ON")
+        _init_sqlite_schema(conn)
+    except BaseException:
+        conn.close()
+        raise
+    return conn
+
+
+def _sqlite_row_to_dict(raw_row: Tuple[Any, ...]) -> Dict[str, Any]:
+    (
+        seq,
+        _epoch_id,
+        _epoch_row_idx,
+        row_type,
+        file_name,
+        size,
+        sha256,
+        prev_epoch_file,
+        prev_epoch_seq,
+        prev_chain_hash,
+        ts,
+        hwrng_nonce,
+        key_id,
+        algorithm,
+        chain_hash,
+        signature,
+    ) = raw_row
+    if row_type == CHECKPOINT_ROW_TYPE:
+        return {
+            "row_type": CHECKPOINT_ROW_TYPE,
+            "seq": seq,
+            "prev_epoch_file": prev_epoch_file,
+            "prev_epoch_seq": prev_epoch_seq,
+            "prev_chain_hash": prev_chain_hash,
+            "ts": ts,
+            "hwrng_nonce": hwrng_nonce,
+            "key_id": key_id,
+            "algorithm": algorithm,
+            "chain_hash": chain_hash,
+            "signature": signature,
+        }
+    row_dict: Dict[str, Any] = {
+        "seq": seq,
+        "file_name": file_name,
+        "size": size,
+        "sha256": sha256,
+        "prev_chain_hash": prev_chain_hash,
+        "ts": ts,
+        "hwrng_nonce": hwrng_nonce,
+        "key_id": key_id,
+        "algorithm": algorithm,
+        "chain_hash": chain_hash,
+        "signature": signature,
+    }
+    if row_type != SEGMENT_ROW_TYPE:
+        row_dict["row_type"] = row_type
+    return row_dict
+
+
+def _insert_sqlite_row(
+    conn: sqlite3.Connection,
+    *,
+    epoch_id: int,
+    epoch_row_idx: int,
+    entry: Dict[str, Any],
+) -> None:
+    is_checkpoint = entry.get("row_type") == CHECKPOINT_ROW_TYPE
+    conn.execute(
+        """
+        INSERT INTO ledger_rows (
+            seq, epoch_id, epoch_row_idx, row_type,
+            file_name, size, sha256,
+            prev_epoch_file, prev_epoch_seq,
+            prev_chain_hash, ts, hwrng_nonce,
+            key_id, algorithm, chain_hash, signature
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            entry["seq"],
+            epoch_id,
+            epoch_row_idx,
+            CHECKPOINT_ROW_TYPE if is_checkpoint else SEGMENT_ROW_TYPE,
+            None if is_checkpoint else entry["file_name"],
+            None if is_checkpoint else entry["size"],
+            None if is_checkpoint else entry["sha256"],
+            entry["prev_epoch_file"] if is_checkpoint else None,
+            entry["prev_epoch_seq"] if is_checkpoint else None,
+            entry["prev_chain_hash"],
+            entry["ts"],
+            entry["hwrng_nonce"],
+            entry["key_id"],
+            entry["algorithm"],
+            entry["chain_hash"],
+            entry["signature"],
+        ),
+    )
+
+
+def _estimate_entry_jsonl_bytes(entry: Dict[str, Any]) -> int:
+    return len(
+        (json.dumps(entry, sort_keys=True, separators=(",", ":")) + "\n").encode(
+            "utf-8"
+        )
+    )
+
+
+def _logical_epoch_path(db_path: Path, epoch_id: int, is_final: bool) -> Path:
+    if is_final:
+        return db_path
+    return db_path.parent / f"{db_path.stem}.{epoch_id:06d}.jsonl"
+
+
+def _load_sqlite_ledger_epochs(
+    db_path: Path,
+) -> Tuple[
+    List[Tuple[Path, List[Tuple[int, Dict[str, Any]]]]],
+    List[Dict[str, Any]],
+    int,
+    str,
+]:
+    """Load existing SQLite WAL ledger rows grouped by epoch_id."""
+    db_exists = validate_sqlite_ledger_files(db_path, allow_missing_db=True)
+    if not db_exists:
+        return [], [], 0, LEDGER_GENESIS_HASH
+
+    conn: Optional[sqlite3.Connection] = None
+    try:
+        conn = _connect_sqlite_ro(db_path)
+        qc = conn.execute("PRAGMA quick_check").fetchall()
+        if qc != [("ok",)]:
+            detail = "; ".join(str(r[0]) for r in qc) if qc else "quick_check failed"
+            raise LedgerCorruptionError(
+                f"SQLite integrity check failed for {db_path.name}: {detail}",
+                err="database_corrupt",
+                file_name=db_path.name,
+                line=0,
+            )
+        raw_rows = conn.execute(
+            """
+            SELECT
+                seq, epoch_id, epoch_row_idx, row_type,
+                file_name, size, sha256,
+                prev_epoch_file, prev_epoch_seq,
+                prev_chain_hash, ts, hwrng_nonce,
+                key_id, algorithm, chain_hash, signature
+            FROM ledger_rows
+            ORDER BY epoch_id ASC, epoch_row_idx ASC, seq ASC
+            """
+        ).fetchall()
+    except sqlite3.DatabaseError as exc:
+        raise LedgerCorruptionError(
+            f"SQLite ledger database error in {db_path.name}: {exc}",
+            err="database_corrupt",
+            file_name=db_path.name,
+            line=0,
+        ) from exc
+    finally:
+        if conn is not None:
+            conn.close()
+
+    if not raw_rows:
+        return [], [], 0, LEDGER_GENESIS_HASH
+
+    grouped: Dict[int, List[Tuple[int, Dict[str, Any]]]] = {}
+    all_rows: List[Dict[str, Any]] = []
+    for raw_row in raw_rows:
+        epoch_id = raw_row[1]
+        if isinstance(epoch_id, bool) or not isinstance(epoch_id, int) or epoch_id < 1:
+            raise LedgerCorruptionError(
+                f"SQLite ledger {db_path.name} has invalid epoch_id: {epoch_id!r}",
+                err="malformed_row",
+                file_name=db_path.name,
+                line=int(raw_row[0]) if isinstance(raw_row[0], int) else 0,
+            )
+        row_dict = _sqlite_row_to_dict(raw_row)
+        seq_val = row_dict.get("seq")
+        line_no = seq_val if (isinstance(seq_val, int) and not isinstance(seq_val, bool)) else 0
+        grouped.setdefault(epoch_id, []).append((line_no, row_dict))
+        all_rows.append(row_dict)
+
+    sorted_epoch_ids = sorted(grouped.keys())
+    loaded_epochs: List[Tuple[Path, List[Tuple[int, Dict[str, Any]]]]] = []
+    for idx, epoch_id in enumerate(sorted_epoch_ids):
+        is_final = idx == (len(sorted_epoch_ids) - 1)
+        loaded_epochs.append(
+            (_logical_epoch_path(db_path, epoch_id, is_final), grouped[epoch_id])
+        )
+
+    last = all_rows[-1]
+    if isinstance(last.get("seq"), bool) or not isinstance(last.get("seq"), int):
+        raise LedgerCorruptionError(
+            f"SQLite ledger {db_path.name} has invalid last seq",
+            err="malformed_row",
+            file_name=db_path.name,
+            line=0,
+        )
+    if not isinstance(last.get("chain_hash"), str) or not last.get("chain_hash"):
+        raise LedgerCorruptionError(
+            f"SQLite ledger {db_path.name} has invalid last chain_hash",
+            err="malformed_row",
+            file_name=db_path.name,
+            line=0,
+        )
+    return loaded_epochs, all_rows, int(last["seq"]), str(last["chain_hash"])
+
+
+def _current_sqlite_epoch_state(
+    conn: sqlite3.Connection,
+) -> Tuple[int, str, int, int, int]:
+    """Return ``(last_seq, prev_chain_hash, epoch_id, epoch_row_idx, epoch_bytes)`` inside a tx."""
+    last = conn.execute(
+        """
+        SELECT seq, chain_hash, epoch_id, epoch_row_idx
+        FROM ledger_rows
+        ORDER BY seq DESC
+        LIMIT 1
+        """
+    ).fetchone()
+    if last is None:
+        return 0, LEDGER_GENESIS_HASH, 1, 0, 0
+    last_seq, prev_chain_hash, epoch_id, epoch_row_idx = last
+    epoch_raw_rows = conn.execute(
+        """
+        SELECT
+            seq, epoch_id, epoch_row_idx, row_type,
+            file_name, size, sha256,
+            prev_epoch_file, prev_epoch_seq,
+            prev_chain_hash, ts, hwrng_nonce,
+            key_id, algorithm, chain_hash, signature
+        FROM ledger_rows
+        WHERE epoch_id = ?
+        ORDER BY epoch_row_idx ASC, seq ASC
+        """,
+        (epoch_id,),
+    ).fetchall()
+    epoch_bytes = sum(
+        _estimate_entry_jsonl_bytes(_sqlite_row_to_dict(r)) for r in epoch_raw_rows
+    )
+    return int(last_seq), str(prev_chain_hash), int(epoch_id), int(epoch_row_idx), epoch_bytes
+
+
+def migrate_jsonl_to_sqlite(
+    jsonl_path: Union[str, Path],
+    db_path: Union[str, Path],
+    *,
+    key_path: Optional[Union[str, Path]] = None,
+) -> Dict[str, Any]:
+    """Atomically migrate a legacy JSONL ledger (including archived epochs) into SQLite WAL."""
+    src_jsonl = Path(jsonl_path)
+    dst_db = Path(db_path)
+
+    loaded_epochs, rows, _last_seq, _last_hash = _load_existing_ledger_epochs(src_jsonl)
+    if key_path is not None and rows:
+        key_bytes, key_meta = anchor_or_load_signing_key(
+            key_path=key_path,
+            allow_create=False,
+        )
+        _verify_loaded_ledger_epochs(
+            loaded_epochs,
+            ledger_path=src_jsonl,
+            key_bytes=key_bytes,
+            key_id=str(key_meta["key_id"]),
+        )
+
+    conn = _connect_sqlite_rw(dst_db)
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            existing_count = conn.execute("SELECT COUNT(*) FROM ledger_rows").fetchone()[0]
+            if existing_count > 0:
+                raise LedgerCorruptionError(
+                    f"destination SQLite ledger {dst_db.name} is not empty ({existing_count} rows)",
+                    err="migration_target_nonempty",
+                    file_name=dst_db.name,
+                    line=0,
+                )
+            for epoch_id, (_epoch_path, epoch_rows) in enumerate(loaded_epochs, start=1):
+                for epoch_row_idx, (_line_no, row) in enumerate(epoch_rows, start=1):
+                    _insert_sqlite_row(
+                        conn,
+                        epoch_id=epoch_id,
+                        epoch_row_idx=epoch_row_idx,
+                        entry=row,
+                    )
+            conn.execute("COMMIT")
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+    except sqlite3.DatabaseError as exc:
+        raise LedgerCorruptionError(
+            f"SQLite migration failed for {dst_db.name}: {exc}",
+            err="database_corrupt",
+            file_name=dst_db.name,
+            line=0,
+        ) from exc
+    finally:
+        conn.close()
+
+    return {
+        "migrated_rows": len(rows),
+        "epochs": len(loaded_epochs),
+        "source_path": str(src_jsonl),
+        "db_path": str(dst_db),
+    }
+
+
+def _write_jsonl_rows_durable(target: Path, rows: Sequence[Dict[str, Any]]) -> None:
+    """Write ``rows`` as compact JSONL to ``target`` refusing symlinks and special files."""
+    target_str = os.fspath(target)
+    if os.path.islink(target_str):
+        raise OSError(errno.ELOOP, "refusing symlink target", target_str)
+    try:
+        pre_st = os.lstat(target_str)
+    except FileNotFoundError:
+        pre_st = None
+    if pre_st is not None:
+        if stat.S_ISLNK(pre_st.st_mode):
+            raise OSError(errno.ELOOP, "refusing symlink target", target_str)
+        if not stat.S_ISREG(pre_st.st_mode):
+            raise OSError(errno.EINVAL, "not a regular file", target_str)
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    payload = "".join(
+        json.dumps(r, sort_keys=True, separators=(",", ":")) + "\n" for r in rows
+    ).encode("utf-8")
+    flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_TRUNC
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
+    fd = os.open(target_str, flags, 0o644)
+    fd_owned = True
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, "not a regular file", target_str)
+        fh = os.fdopen(fd, "wb")
+        fd_owned = False
+        with fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+    except BaseException:
+        if fd_owned:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        raise
+
+
+def export_ledger_to_jsonl(
+    db_path: Union[str, Path],
+    out_jsonl_path: Union[str, Path],
+    *,
+    multi_epoch: bool = False,
+) -> Dict[str, Any]:
+    """Export a SQLite WAL vault ledger to plain-text JSONL snapshot file(s) offline."""
+    src_db = Path(db_path)
+    dst_jsonl = Path(out_jsonl_path)
+    loaded_epochs, all_rows, _last_seq, _last_hash = _load_sqlite_ledger_epochs(src_db)
+
+    output_paths: List[str] = []
+    if multi_epoch and len(loaded_epochs) > 1:
+        for idx, (_epoch_path, epoch_rows) in enumerate(loaded_epochs, start=1):
+            is_final = idx == len(loaded_epochs)
+            out_file = (
+                dst_jsonl
+                if is_final
+                else (dst_jsonl.parent / f"{dst_jsonl.stem}.{idx:06d}{dst_jsonl.suffix}")
+            )
+            _write_jsonl_rows_durable(out_file, [row for _line, row in epoch_rows])
+            output_paths.append(str(out_file))
+    else:
+        _write_jsonl_rows_durable(dst_jsonl, all_rows)
+        output_paths.append(str(dst_jsonl))
+
+    return {
+        "exported_rows": len(all_rows),
+        "epochs": len(loaded_epochs),
+        "db_path": str(src_db),
+        "output_paths": output_paths,
+    }
+
+
+def _seal_sqlite_segment_atomic(
+    conn: sqlite3.Connection,
+    *,
+    ledger_path: Path,
+    fname: str,
+    file_size: int,
+    file_sha256: str,
+    nonce_hex: str,
+    key_bytes: bytes,
+    key_id: str,
+    hwrng_path: Union[str, Path],
+    hwrng_timeout_sec: float,
+    max_epoch_bytes: Optional[int],
+) -> Optional[Tuple[int, str]]:
+    """Atomically seal one segment (plus optional epoch rollover checkpoint) in SQLite WAL.
+
+    Returns ``(seq, chain_hash)`` if committed, or ``None`` if a concurrent
+    writer already sealed ``fname``.
+    """
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        dup = conn.execute(
+            "SELECT 1 FROM ledger_rows WHERE file_name = ? LIMIT 1",
+            (fname,),
+        ).fetchone()
+        if dup is not None:
+            conn.execute("ROLLBACK")
+            return None
+
+        last_seq, prev_chain_hash, epoch_id, epoch_row_idx, epoch_bytes = (
+            _current_sqlite_epoch_state(conn)
+        )
+        ts_now = utc_iso()
+        seq = last_seq + 1
+        entry_core: Dict[str, Any] = {
+            "seq": seq,
+            "file_name": fname,
+            "size": file_size,
+            "sha256": file_sha256,
+            "prev_chain_hash": prev_chain_hash,
+            "ts": ts_now,
+            "hwrng_nonce": nonce_hex,
+            "key_id": key_id,
+            "algorithm": KEY_ALGORITHM,
+        }
+        chain_hash = compute_chain_hash(entry_core)
+        signature = compute_entry_signature(key_bytes, entry_core, chain_hash)
+        full_entry = dict(entry_core)
+        full_entry["chain_hash"] = chain_hash
+        full_entry["signature"] = signature
+
+        probe_len = _estimate_entry_jsonl_bytes(full_entry)
+        if (
+            max_epoch_bytes is not None
+            and max_epoch_bytes > 0
+            and epoch_bytes > 0
+            and (epoch_bytes + probe_len) > max_epoch_bytes
+        ):
+            prev_epoch_name = f"{ledger_path.stem}.{epoch_id:06d}.jsonl"
+            ckpt_entry, ckpt_seq, ckpt_chain_hash = _build_checkpoint_entry(
+                prev_epoch_file=prev_epoch_name,
+                prev_epoch_seq=last_seq,
+                prev_chain_hash=prev_chain_hash,
+                key_bytes=key_bytes,
+                key_id=key_id,
+                hwrng_path=hwrng_path,
+                hwrng_timeout_sec=hwrng_timeout_sec,
+            )
+            new_epoch_id = epoch_id + 1
+            _insert_sqlite_row(
+                conn,
+                epoch_id=new_epoch_id,
+                epoch_row_idx=1,
+                entry=ckpt_entry,
+            )
+
+            seq = ckpt_seq + 1
+            entry_core = {
+                "seq": seq,
+                "file_name": fname,
+                "size": file_size,
+                "sha256": file_sha256,
+                "prev_chain_hash": ckpt_chain_hash,
+                "ts": ts_now,
+                "hwrng_nonce": nonce_hex,
+                "key_id": key_id,
+                "algorithm": KEY_ALGORITHM,
+            }
+            chain_hash = compute_chain_hash(entry_core)
+            signature = compute_entry_signature(key_bytes, entry_core, chain_hash)
+            full_entry = dict(entry_core)
+            full_entry["chain_hash"] = chain_hash
+            full_entry["signature"] = signature
+
+            _insert_sqlite_row(
+                conn,
+                epoch_id=new_epoch_id,
+                epoch_row_idx=2,
+                entry=full_entry,
+            )
+        else:
+            _insert_sqlite_row(
+                conn,
+                epoch_id=epoch_id,
+                epoch_row_idx=epoch_row_idx + 1,
+                entry=full_entry,
+            )
+
+        conn.execute("COMMIT")
+        return seq, chain_hash
+    except BaseException:
+        try:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass
+        raise
+
+
 def seal_ring_manifest(
     out_dir: Union[str, Path] = DEFAULT_OUT_DIR,
     rfdb_path: Union[str, Path] = DEFAULT_RFDB_PATH,
@@ -1238,17 +1954,44 @@ def seal_ring_manifest(
     lock_path: Optional[Union[str, Path]] = None,
     lock_held: bool = False,
 ) -> Dict[str, Any]:
-    """Seal newly completed ``ring_manifest`` segments into the signed hash-chained ledger.
+    """Seal newly completed ``ring_manifest`` segments into the SQLite WAL hash-chained ledger.
 
     ZERO-MOCK: if ``/dev/hwrng`` is unavailable when anchoring a key or sealing a
     segment, returns ``STANDBY_NO_HWRNG`` and writes zero synthetic entries.
     """
     out_path = Path(out_dir)
     ledger_path = out_path / DEFAULT_LEDGER_PATH.name
+    legacy_jsonl_path = out_path / DEFAULT_LEGACY_LEDGER_PATH.name
     key_path = out_path / DEFAULT_KEY_PATH.name
     effective_lock = (
         Path(lock_path) if lock_path is not None else (out_path / DEFAULT_LOCK_PATH.name)
     )
+
+    def _corrupt_response(
+        exc: LedgerCorruptionError,
+        *,
+        sealed_new_cnt: int = 0,
+        total_sealed_cnt: int = 0,
+        skipped_list: Optional[List[Dict[str, Any]]] = None,
+        kid: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        return {
+            "ts": utc_iso(),
+            "state": STATE_DEGRADED_LEDGER_CORRUPT,
+            "reason": str(exc),
+            "error": {
+                "err": exc.err,
+                "file": exc.file_name,
+                "line": exc.line,
+                "detail": str(exc),
+            },
+            "sealed_new": sealed_new_cnt,
+            "total_sealed": total_sealed_cnt,
+            "skipped": skipped_list if skipped_list is not None else [],
+            "key_id": kid,
+            "ledger_path": str(ledger_path),
+            "synthetic_records": 0,
+        }
 
     acquired_fd: Optional[int] = None
     if not lock_held:
@@ -1266,30 +2009,44 @@ def seal_ring_manifest(
                 "synthetic_records": 0,
             }
 
+    conn: Optional[sqlite3.Connection] = None
     try:
         manifest_rows = read_ring_manifest_rows(rfdb_path=rfdb_path)
+        needs_legacy_migration = False
+        active_verify_path = ledger_path
         try:
-            loaded_epochs, existing_rows, last_seq, prev_chain_hash = (
-                _load_existing_ledger_epochs(ledger_path)
-            )
+            db_exists = validate_sqlite_ledger_files(ledger_path, allow_missing_db=True)
+            if db_exists:
+                loaded_epochs, existing_rows, last_seq, prev_chain_hash = (
+                    _load_sqlite_ledger_epochs(ledger_path)
+                )
+            else:
+                legacy_epochs, legacy_symlinks = discover_ledger_epochs_strict(
+                    legacy_jsonl_path
+                )
+                if legacy_symlinks:
+                    sym = legacy_symlinks[0]
+                    raise LedgerCorruptionError(
+                        f"refusing symlink ledger epoch: {sym}",
+                        err="symlink_rejected",
+                        file_name=sym.name,
+                        line=0,
+                    )
+                if legacy_epochs:
+                    loaded_epochs, existing_rows, last_seq, prev_chain_hash = (
+                        _load_existing_ledger_epochs(legacy_jsonl_path)
+                    )
+                    needs_legacy_migration = True
+                    active_verify_path = legacy_jsonl_path
+                else:
+                    loaded_epochs, existing_rows, last_seq, prev_chain_hash = (
+                        [],
+                        [],
+                        0,
+                        LEDGER_GENESIS_HASH,
+                    )
         except LedgerCorruptionError as exc:
-            return {
-                "ts": utc_iso(),
-                "state": STATE_DEGRADED_LEDGER_CORRUPT,
-                "reason": str(exc),
-                "error": {
-                    "err": exc.err,
-                    "file": exc.file_name,
-                    "line": exc.line,
-                    "detail": str(exc),
-                },
-                "sealed_new": 0,
-                "total_sealed": 0,
-                "skipped": [],
-                "key_id": None,
-                "ledger_path": str(ledger_path),
-                "synthetic_records": 0,
-            }
+            return _corrupt_response(exc)
 
         existing_segment_rows = [
             r for r in existing_rows if r.get("row_type") != CHECKPOINT_ROW_TYPE
@@ -1335,42 +2092,32 @@ def seal_ring_manifest(
                     "synthetic_records": 0,
                 }
             except LedgerCorruptionError as exc:
-                return {
-                    "ts": utc_iso(),
-                    "state": STATE_DEGRADED_LEDGER_CORRUPT,
-                    "reason": str(exc),
-                    "error": {
-                        "err": exc.err,
-                        "file": exc.file_name,
-                        "line": exc.line,
-                        "detail": str(exc),
-                    },
-                    "sealed_new": 0,
-                    "total_sealed": existing_sealed_count,
-                    "skipped": [],
-                    "key_id": None,
-                    "ledger_path": str(ledger_path),
-                    "synthetic_records": 0,
-                }
+                return _corrupt_response(exc, total_sealed_cnt=existing_sealed_count)
 
             key_id = str(key_meta["key_id"])
 
             try:
                 _verify_loaded_ledger_epochs(
                     loaded_epochs,
-                    ledger_path=ledger_path,
+                    ledger_path=active_verify_path,
                     key_bytes=key_bytes,
                     key_id=key_id,
                 )
-                last_seq, prev_chain_hash = _recover_incomplete_rollover(
-                    ledger_path=ledger_path,
-                    last_seq=last_seq,
-                    prev_chain_hash=prev_chain_hash,
-                    key_bytes=key_bytes,
-                    key_id=key_id,
-                    hwrng_path=hwrng_path,
-                    hwrng_timeout_sec=hwrng_timeout_sec,
-                )
+                if needs_legacy_migration:
+                    last_seq, prev_chain_hash = _recover_incomplete_rollover(
+                        ledger_path=legacy_jsonl_path,
+                        last_seq=last_seq,
+                        prev_chain_hash=prev_chain_hash,
+                        key_bytes=key_bytes,
+                        key_id=key_id,
+                        hwrng_path=hwrng_path,
+                        hwrng_timeout_sec=hwrng_timeout_sec,
+                    )
+                    migrate_jsonl_to_sqlite(
+                        legacy_jsonl_path,
+                        ledger_path,
+                        key_path=key_path,
+                    )
             except HwrngUnavailableError as exc:
                 return {
                     "ts": utc_iso(),
@@ -1384,23 +2131,11 @@ def seal_ring_manifest(
                     "synthetic_records": 0,
                 }
             except LedgerCorruptionError as exc:
-                return {
-                    "ts": utc_iso(),
-                    "state": STATE_DEGRADED_LEDGER_CORRUPT,
-                    "reason": str(exc),
-                    "error": {
-                        "err": exc.err,
-                        "file": exc.file_name,
-                        "line": exc.line,
-                        "detail": str(exc),
-                    },
-                    "sealed_new": 0,
-                    "total_sealed": existing_sealed_count,
-                    "skipped": [],
-                    "key_id": key_id,
-                    "ledger_path": str(ledger_path),
-                    "synthetic_records": 0,
-                }
+                return _corrupt_response(
+                    exc,
+                    total_sealed_cnt=existing_sealed_count,
+                    kid=key_id,
+                )
 
         already_sealed_paths: Set[str] = set()
         already_sealed_file_ids: Set[Tuple[int, int]] = set()
@@ -1500,133 +2235,89 @@ def seal_ring_manifest(
                         "synthetic_records": 0,
                     }
                 except LedgerCorruptionError as exc:
-                    return {
-                        "ts": utc_iso(),
-                        "state": STATE_DEGRADED_LEDGER_CORRUPT,
-                        "reason": str(exc),
-                        "error": {
-                            "err": exc.err,
-                            "file": exc.file_name,
-                            "line": exc.line,
-                            "detail": str(exc),
-                        },
-                        "sealed_new": sealed_new,
-                        "total_sealed": existing_sealed_count + sealed_new,
-                        "skipped": skipped,
-                        "key_id": None,
-                        "ledger_path": str(ledger_path),
-                        "synthetic_records": 0,
-                    }
+                    return _corrupt_response(
+                        exc,
+                        sealed_new_cnt=sealed_new,
+                        total_sealed_cnt=existing_sealed_count + sealed_new,
+                        skipped_list=skipped,
+                        kid=None,
+                    )
                 key_id = str(key_meta["key_id"])
 
-            ts_now = utc_iso()
-            seq = last_seq + 1
-            entry_core: Dict[str, Any] = {
-                "seq": seq,
-                "file_name": fname,
-                "size": int(hashed["size"]),
-                "sha256": str(hashed["sha256"]),
-                "prev_chain_hash": prev_chain_hash,
-                "ts": ts_now,
-                "hwrng_nonce": nonce.hex(),
-                "key_id": key_id,
-                "algorithm": KEY_ALGORITHM,
-            }
-            chain_hash = compute_chain_hash(entry_core)
-            signature = compute_entry_signature(key_bytes, entry_core, chain_hash)
-            full_entry = dict(entry_core)
-            full_entry["chain_hash"] = chain_hash
-            full_entry["signature"] = signature
-
-            if max_epoch_bytes is not None and max_epoch_bytes > 0 and ledger_path.is_file():
-                try:
-                    cur_size = ledger_path.stat().st_size
-                except OSError:
-                    cur_size = 0
-                probe_len = len(
-                    (
-                        json.dumps(full_entry, sort_keys=True, separators=(",", ":"))
-                        + "\n"
-                    ).encode("utf-8")
+            try:
+                if conn is None:
+                    conn = _connect_sqlite_rw(ledger_path)
+                committed = _seal_sqlite_segment_atomic(
+                    conn,
+                    ledger_path=ledger_path,
+                    fname=fname,
+                    file_size=int(hashed["size"]),
+                    file_sha256=str(hashed["sha256"]),
+                    nonce_hex=nonce.hex(),
+                    key_bytes=key_bytes,
+                    key_id=key_id,
+                    hwrng_path=hwrng_path,
+                    hwrng_timeout_sec=hwrng_timeout_sec,
+                    max_epoch_bytes=max_epoch_bytes,
                 )
-                if cur_size > 0 and (cur_size + probe_len) > max_epoch_bytes:
-                    archive_path = _next_epoch_archive_path(ledger_path)
-                    staging_path = _rollover_staging_path(ledger_path)
-                    try:
-                        ckpt_entry, ckpt_seq, ckpt_chain_hash = _build_checkpoint_entry(
-                            prev_epoch_file=archive_path.name,
-                            prev_epoch_seq=last_seq,
-                            prev_chain_hash=prev_chain_hash,
-                            key_bytes=key_bytes,
-                            key_id=key_id,
-                            hwrng_path=hwrng_path,
-                            hwrng_timeout_sec=hwrng_timeout_sec,
-                        )
-                    except HwrngUnavailableError as exc:
-                        return {
-                            "ts": utc_iso(),
-                            "state": STATE_STANDBY_NO_HWRNG,
-                            "reason": str(exc),
-                            "sealed_new": sealed_new,
-                            "total_sealed": existing_sealed_count + sealed_new,
-                            "skipped": skipped,
-                            "key_id": key_id,
-                            "ledger_path": str(ledger_path),
-                            "synthetic_records": 0,
-                        }
+            except HwrngUnavailableError as exc:
+                return {
+                    "ts": utc_iso(),
+                    "state": STATE_STANDBY_NO_HWRNG,
+                    "reason": str(exc),
+                    "sealed_new": sealed_new,
+                    "total_sealed": existing_sealed_count + sealed_new,
+                    "skipped": skipped,
+                    "key_id": key_id,
+                    "ledger_path": str(ledger_path),
+                    "synthetic_records": 0,
+                }
+            except LedgerCorruptionError as exc:
+                return _corrupt_response(
+                    exc,
+                    sealed_new_cnt=sealed_new,
+                    total_sealed_cnt=existing_sealed_count + sealed_new,
+                    skipped_list=skipped,
+                    kid=key_id,
+                )
+            except sqlite3.DatabaseError as exc:
+                return _corrupt_response(
+                    LedgerCorruptionError(
+                        f"SQLite ledger write error in {ledger_path.name}: {exc}",
+                        err="database_corrupt",
+                        file_name=ledger_path.name,
+                        line=0,
+                    ),
+                    sealed_new_cnt=sealed_new,
+                    total_sealed_cnt=existing_sealed_count + sealed_new,
+                    skipped_list=skipped,
+                    kid=key_id,
+                )
 
-                    # Stage and fsync the signed checkpoint BEFORE archiving active ledger
-                    try:
-                        write_jsonl_durable_new(staging_path, ckpt_entry)
-                        _fsync_dir(ledger_path.parent)
-                    except OSError:
-                        try:
-                            staging_path.unlink()
-                        except OSError:
-                            pass
-                        raise
-
-                    # Archive active ledger, then atomically promote staged checkpoint
-                    os.replace(str(ledger_path), str(archive_path))
-                    _fsync_dir(ledger_path.parent)
-                    os.replace(str(staging_path), str(ledger_path))
-                    _fsync_dir(ledger_path.parent)
-
-                    last_seq = ckpt_seq
-                    prev_chain_hash = ckpt_chain_hash
-
-                    # Recompute segment row linked to the new checkpoint
-                    seq = last_seq + 1
-                    entry_core = {
-                        "seq": seq,
-                        "file_name": fname,
-                        "size": int(hashed["size"]),
-                        "sha256": str(hashed["sha256"]),
-                        "prev_chain_hash": prev_chain_hash,
-                        "ts": ts_now,
-                        "hwrng_nonce": nonce.hex(),
-                        "key_id": key_id,
-                        "algorithm": KEY_ALGORITHM,
-                    }
-                    chain_hash = compute_chain_hash(entry_core)
-                    signature = compute_entry_signature(
-                        key_bytes, entry_core, chain_hash
-                    )
-                    full_entry = dict(entry_core)
-                    full_entry["chain_hash"] = chain_hash
-                    full_entry["signature"] = signature
-
-            append_jsonl_durable(ledger_path, full_entry)
             already_sealed.add(fname)
             if isinstance(resolved_path, str):
                 already_sealed_paths.add(resolved_path)
             if isinstance(file_id, tuple) and len(file_id) == 2:
                 already_sealed_file_ids.add(file_id)
-            last_seq = seq
-            prev_chain_hash = chain_hash
-            sealed_new += 1
+            if committed is not None:
+                last_seq, prev_chain_hash = committed
+                sealed_new += 1
 
         total_sealed = existing_sealed_count + sealed_new
+        if conn is not None:
+            try:
+                cnt_row = conn.execute(
+                    "SELECT COUNT(*) FROM ledger_rows WHERE row_type = 'segment'"
+                ).fetchone()
+                if cnt_row is not None:
+                    total_sealed = int(cnt_row[0])
+                head_row = conn.execute(
+                    "SELECT chain_hash FROM ledger_rows ORDER BY seq DESC LIMIT 1"
+                ).fetchone()
+                if head_row is not None and isinstance(head_row[0], str):
+                    prev_chain_hash = head_row[0]
+            except sqlite3.DatabaseError:
+                pass
         if total_sealed > 0:
             state = STATE_LIVE_VAULT_SEALED
             reason = f"sealed {sealed_new} new segment(s) ({total_sealed} total)"
@@ -1652,4 +2343,9 @@ def seal_ring_manifest(
             "synthetic_records": 0,
         }
     finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
         release_exclusive_lock(acquired_fd)
