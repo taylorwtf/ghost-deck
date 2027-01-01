@@ -3661,6 +3661,12 @@ def _prune_exports(base_dir, keep_dir=None, max_bundles=None, max_bytes=None):
 def s2_db():
     return sqlite3.connect("file:%s?mode=ro" % RFDB, uri=True)
 
+def _is_missing_rfdb_error(exc):
+    return not os.path.exists(RFDB) or (
+        isinstance(exc, sqlite3.OperationalError)
+        and "no such table" in str(exc).lower()
+    )
+
 def wr_db():
     return sqlite3.connect(RFDB, timeout=15)
 
@@ -5390,6 +5396,21 @@ def insights_bundle():
     now = time.time()
     cur_h = int(now // 3600)
     t24 = (cur_h - 23) * 3600
+    try:
+        return _build_insights_bundle(now, cur_h, t24)
+    except sqlite3.DatabaseError as exc:
+        if _is_missing_rfdb_error(exc):
+            return {
+                "now": now,
+                "contacts": {},
+                "arrivals": [],
+                "approaching": [],
+                "receding": [],
+            }
+        raise
+
+
+def _build_insights_bundle(now, cur_h, t24):
     with contextlib.closing(s2_db()) as c:
         sql, params = _insights_agg_query_spec(now, cur_h)
         try:
@@ -7582,12 +7603,18 @@ class H(BaseHTTPRequestHandler):
         elif path_only.startswith("/api/contact"):
             try:
                 self.contact_api()
+            except sqlite3.DatabaseError as exc:
+                LOGGER.warning("Database error on %s: %s", path_only, exc)
+                self._send_json_error(503, "contact database temporarily unavailable")
             except Exception:
                 LOGGER.exception("API error on %s", path_only)
                 self._send_json_error(500, "internal server error")
         elif path_only.startswith("/api/hists"):
             try:
                 self.hists_api()
+            except sqlite3.DatabaseError as exc:
+                LOGGER.warning("Database error on %s: %s", path_only, exc)
+                self._send_json_error(503, "history database temporarily unavailable")
             except Exception:
                 LOGGER.exception("API error on %s", path_only)
                 self._send_json_error(500, "internal server error")
@@ -7610,12 +7637,18 @@ class H(BaseHTTPRequestHandler):
             try:
                 payload_bytes, etag = get_graph_snapshot("insights", (RFDB,), insights_bundle)
                 self._send_cached_json(payload_bytes, etag)
+            except sqlite3.DatabaseError as exc:
+                LOGGER.warning("Database error on %s: %s", path_only, exc)
+                self._send_json_error(503, "insights database temporarily unavailable")
             except Exception:
                 LOGGER.exception("API error on %s", path_only)
                 self._send_json_error(500, "internal server error")
         elif path_only == "/api/meta":
             try:
                 self.meta_api()
+            except sqlite3.DatabaseError as exc:
+                LOGGER.warning("Database error on %s: %s", path_only, exc)
+                self._send_json_error(503, "metadata database temporarily unavailable")
             except Exception:
                 LOGGER.exception("API error on %s", path_only)
                 self._send_json_error(500, "internal server error")
@@ -7678,70 +7711,89 @@ class H(BaseHTTPRequestHandler):
         if lte_pci is None:
             lte_pci = _lte_pci_from_canonical_key(key)
         def _build_contact():
-            out = {"key": key, "hist": [], "facts": None, "note": "", "watch": False}
-            with contextlib.closing(s2_db()) as c:
-                if key.startswith("w:"):
-                    r = c.execute(
-                        """
-                        SELECT
-                            bssid, ssid, chan, mhz, rssi, cipher, vendor,
-                            COALESCE(min_pos_first, min_first) AS first,
-                            max_last AS last
-                        FROM (
+            out = {
+                "key": key,
+                "hist": [],
+                "facts": None,
+                "note": "",
+                "watch": False,
+                "active_days_7d": 0,
+            }
+            try:
+                with contextlib.closing(s2_db()) as c:
+                    if key.startswith("w:"):
+                        r = c.execute(
+                            """
                             SELECT
                                 bssid, ssid, chan, mhz, rssi, cipher, vendor,
-                                MIN(CASE WHEN first > 0 THEN first END) OVER () AS min_pos_first,
-                                MIN(first) OVER () AS min_first,
-                                MAX(last) OVER () AS max_last,
-                                ROW_NUMBER() OVER (
-                                    ORDER BY COALESCE(last, 0) DESC, bssid DESC
-                                ) AS rn
-                            FROM wifi
-                            WHERE LOWER(bssid) = ?
-                        )
-                        WHERE rn = 1
-                        """,
-                        (key[2:].lower(),),
-                    ).fetchone()
-                    if r:
-                        out["facts"] = dict(zip(("bssid", "ssid", "chan", "mhz", "rssi", "cipher", "vendor", "first", "last"), r))
-                elif lte_pci is not None:
-                    out["facts"] = _lookup_lte_contact_facts(c, lte_pci, earfcn=lte_earfcn)
-                for ts, v in c.execute("SELECT ts,v FROM rssi_hist WHERE key=? ORDER BY ts DESC LIMIT 720", (key,)):
-                    out["hist"].append([round(ts), v])
-                out["hist"].reverse()
-                if lte_pci is not None:
-                    n = c.execute(
-                        "SELECT txt FROM notes "
-                        "WHERE key=? OR TRIM(key)=? OR (TRIM(key) GLOB ? AND TRIM(key) NOT GLOB ?) "
-                        "ORDER BY CASE WHEN key=? THEN 0 ELSE 1 END, rowid DESC LIMIT 1",
-                        (key, key, f"L:{lte_pci}:*", f"L:{lte_pci}:*:*", key),
-                    ).fetchone()
-                    w = c.execute(
-                        "SELECT ts FROM watch "
-                        "WHERE key=? OR TRIM(key)=? OR (TRIM(key) GLOB ? AND TRIM(key) NOT GLOB ?) "
-                        "LIMIT 1",
-                        (key, key, f"L:{lte_pci}:*", f"L:{lte_pci}:*:*"),
-                    ).fetchone()
-                elif key.startswith("w:"):
-                    n = c.execute(
-                        f"SELECT txt FROM notes "
-                        f"WHERE key=? OR {_WIFI_KEY_NORM_SQL_PREDICATE} "
-                        "ORDER BY CASE WHEN key=? THEN 0 ELSE 1 END, rowid DESC LIMIT 1",
-                        (key, key, key),
-                    ).fetchone()
-                    w = c.execute(
-                        f"SELECT ts FROM watch "
-                        f"WHERE key=? OR {_WIFI_KEY_NORM_SQL_PREDICATE} "
-                        "LIMIT 1",
-                        (key, key),
-                    ).fetchone()
-                else:
-                    n = c.execute("SELECT txt FROM notes WHERE key=?", (key,)).fetchone()
-                    w = c.execute("SELECT ts FROM watch WHERE key=?", (key,)).fetchone()
-                if n: out["note"] = n[0]
-                if w: out["watch"] = True
-                out["active_days_7d"] = _count_active_days_7d(c, key)
+                                COALESCE(min_pos_first, min_first) AS first,
+                                max_last AS last
+                            FROM (
+                                SELECT
+                                    bssid, ssid, chan, mhz, rssi, cipher, vendor,
+                                    MIN(CASE WHEN first > 0 THEN first END) OVER () AS min_pos_first,
+                                    MIN(first) OVER () AS min_first,
+                                    MAX(last) OVER () AS max_last,
+                                    ROW_NUMBER() OVER (
+                                        ORDER BY COALESCE(last, 0) DESC, bssid DESC
+                                    ) AS rn
+                                FROM wifi
+                                WHERE LOWER(bssid) = ?
+                            )
+                            WHERE rn = 1
+                            """,
+                            (key[2:].lower(),),
+                        ).fetchone()
+                        if r:
+                            out["facts"] = dict(zip(("bssid", "ssid", "chan", "mhz", "rssi", "cipher", "vendor", "first", "last"), r))
+                    elif lte_pci is not None:
+                        out["facts"] = _lookup_lte_contact_facts(c, lte_pci, earfcn=lte_earfcn)
+                    for ts, v in c.execute("SELECT ts,v FROM rssi_hist WHERE key=? ORDER BY ts DESC LIMIT 720", (key,)):
+                        out["hist"].append([round(ts), v])
+                    out["hist"].reverse()
+                    if lte_pci is not None:
+                        n = c.execute(
+                            "SELECT txt FROM notes "
+                            "WHERE key=? OR TRIM(key)=? OR (TRIM(key) GLOB ? AND TRIM(key) NOT GLOB ?) "
+                            "ORDER BY CASE WHEN key=? THEN 0 ELSE 1 END, rowid DESC LIMIT 1",
+                            (key, key, f"L:{lte_pci}:*", f"L:{lte_pci}:*:*", key),
+                        ).fetchone()
+                        w = c.execute(
+                            "SELECT ts FROM watch "
+                            "WHERE key=? OR TRIM(key)=? OR (TRIM(key) GLOB ? AND TRIM(key) NOT GLOB ?) "
+                            "LIMIT 1",
+                            (key, key, f"L:{lte_pci}:*", f"L:{lte_pci}:*:*"),
+                        ).fetchone()
+                    elif key.startswith("w:"):
+                        n = c.execute(
+                            f"SELECT txt FROM notes "
+                            f"WHERE key=? OR {_WIFI_KEY_NORM_SQL_PREDICATE} "
+                            "ORDER BY CASE WHEN key=? THEN 0 ELSE 1 END, rowid DESC LIMIT 1",
+                            (key, key, key),
+                        ).fetchone()
+                        w = c.execute(
+                            f"SELECT ts FROM watch "
+                            f"WHERE key=? OR {_WIFI_KEY_NORM_SQL_PREDICATE} "
+                            "LIMIT 1",
+                            (key, key),
+                        ).fetchone()
+                    else:
+                        n = c.execute("SELECT txt FROM notes WHERE key=?", (key,)).fetchone()
+                        w = c.execute("SELECT ts FROM watch WHERE key=?", (key,)).fetchone()
+                    if n: out["note"] = n[0]
+                    if w: out["watch"] = True
+                    out["active_days_7d"] = _count_active_days_7d(c, key)
+            except sqlite3.DatabaseError as exc:
+                if _is_missing_rfdb_error(exc):
+                    return {
+                        "key": key,
+                        "hist": [],
+                        "facts": None,
+                        "note": "",
+                        "watch": False,
+                        "active_days_7d": 0,
+                    }
+                raise
             return out
         payload_bytes, etag = get_graph_snapshot(
             "contact",
@@ -7762,8 +7814,13 @@ class H(BaseHTTPRequestHandler):
         except Exception:
             mins = 40
         def _build_hists():
-            with contextlib.closing(s2_db()) as c:
-                return query_hists(c, mins, node_id=node_id)
+            try:
+                with contextlib.closing(s2_db()) as c:
+                    return query_hists(c, mins, node_id=node_id)
+            except sqlite3.DatabaseError as exc:
+                if _is_missing_rfdb_error(exc):
+                    return {}
+                raise
         payload_bytes, etag = get_graph_snapshot(
             "hists",
             (RFDB, mins, node_id),
@@ -7773,25 +7830,30 @@ class H(BaseHTTPRequestHandler):
 
     def meta_api(self):
         def _build_meta():
-            with contextlib.closing(s2_db()) as c:
-                watch = []
-                seen_watch = set()
-                for r in c.execute("SELECT key FROM watch"):
-                    wk = _norm_watch_key(r[0])
-                    if wk and wk not in seen_watch:
-                        seen_watch.add(wk)
-                        watch.append(wk)
-                occ = {}
-                for b, nn in c.execute(
-                    "SELECT CASE WHEN CAST(mhz AS INTEGER) > 4900 THEN '5G' "
-                    "WHEN CAST(mhz AS INTEGER) > 2485 THEN 'SUB5' ELSE '2.4G' END, "
-                    "COUNT(DISTINCT LOWER(bssid)) FROM wifi "
-                    "WHERE mhz IS NOT NULL AND CAST(mhz AS INTEGER) > 0 GROUP BY 1"
-                ):
-                    occ[b] = nn
-                pres = _query_presence_1h(c, time.time() - 3600)
-                hist_n = _get_hist_rows(c, db_path=RFDB)
-            return {"watch": watch, "occ": occ, "presence_1h": pres, "hist_rows": hist_n}
+            try:
+                with contextlib.closing(s2_db()) as c:
+                    watch = []
+                    seen_watch = set()
+                    for r in c.execute("SELECT key FROM watch"):
+                        wk = _norm_watch_key(r[0])
+                        if wk and wk not in seen_watch:
+                            seen_watch.add(wk)
+                            watch.append(wk)
+                    occ = {}
+                    for b, nn in c.execute(
+                        "SELECT CASE WHEN CAST(mhz AS INTEGER) > 4900 THEN '5G' "
+                        "WHEN CAST(mhz AS INTEGER) > 2485 THEN 'SUB5' ELSE '2.4G' END, "
+                        "COUNT(DISTINCT LOWER(bssid)) FROM wifi "
+                        "WHERE mhz IS NOT NULL AND CAST(mhz AS INTEGER) > 0 GROUP BY 1"
+                    ):
+                        occ[b] = nn
+                    pres = _query_presence_1h(c, time.time() - 3600)
+                    hist_n = _get_hist_rows(c, db_path=RFDB)
+                return {"watch": watch, "occ": occ, "presence_1h": pres, "hist_rows": hist_n}
+            except sqlite3.DatabaseError as exc:
+                if _is_missing_rfdb_error(exc):
+                    return {"watch": [], "occ": {}, "presence_1h": 0, "hist_rows": 0}
+                raise
         payload_bytes, etag = get_graph_snapshot("meta", (RFDB,), _build_meta)
         self._send_cached_json(payload_bytes, etag)
 

@@ -345,6 +345,154 @@ class TestGraphEtagSnapshotCacheServer(unittest.TestCase):
             result = deck_server.hist_bundle()
         self.assertEqual(result, {"phy": [], "cellcounts": [], "events": []})
 
+    def _assert_empty_field_endpoints(self):
+        # 1. /api/contact
+        st_c, body_c, hdrs_c = self._get("/api/contact?key=w:aa:bb:cc:dd:ee:01")
+        self.assertEqual(st_c, 200)
+        self.assertEqual(hdrs_c.get("cache-control"), "no-cache")
+        self.assertRegex(hdrs_c.get("etag", ""), r'^"[0-9a-f]{64}"$')
+        self.assertEqual(
+            json.loads(body_c.decode("utf-8")),
+            {
+                "key": "w:aa:bb:cc:dd:ee:01",
+                "hist": [],
+                "facts": None,
+                "note": "",
+                "watch": False,
+                "active_days_7d": 0,
+            },
+        )
+
+        # 2. /api/hists
+        st_h, body_h, hdrs_h = self._get("/api/hists?mins=1440")
+        self.assertEqual(st_h, 200)
+        self.assertEqual(hdrs_h.get("cache-control"), "no-cache")
+        self.assertRegex(hdrs_h.get("etag", ""), r'^"[0-9a-f]{64}"$')
+        self.assertEqual(json.loads(body_h.decode("utf-8")), {})
+
+        # 3. /api/meta
+        st_m, body_m, hdrs_m = self._get("/api/meta")
+        self.assertEqual(st_m, 200)
+        self.assertEqual(hdrs_m.get("cache-control"), "no-cache")
+        self.assertRegex(hdrs_m.get("etag", ""), r'^"[0-9a-f]{64}"$')
+        self.assertEqual(
+            json.loads(body_m.decode("utf-8")),
+            {"watch": [], "occ": {}, "presence_1h": 0, "hist_rows": 0},
+        )
+
+        # 4. /api/insights
+        st_i, body_i, hdrs_i = self._get("/api/insights")
+        self.assertEqual(st_i, 200)
+        self.assertEqual(hdrs_i.get("cache-control"), "no-cache")
+        self.assertRegex(hdrs_i.get("etag", ""), r'^"[0-9a-f]{64}"$')
+        parsed_i = json.loads(body_i.decode("utf-8"))
+        self.assertIsInstance(parsed_i.get("now"), (int, float))
+        self.assertEqual(parsed_i.get("contacts"), {})
+        self.assertEqual(parsed_i.get("arrivals"), [])
+        self.assertEqual(parsed_i.get("approaching"), [])
+        self.assertEqual(parsed_i.get("receding"), [])
+
+    def test_field_endpoints_missing_rfdb_return_200_empty_payloads(self):
+        deck_server.RFDB = os.path.join(self.tmpdir, "does_not_exist_rf.db")
+        deck_server.invalidate_graph_snapshot_cache()
+        self._assert_empty_field_endpoints()
+
+    def test_field_endpoints_uninitialized_rfdb_return_200_empty_payloads(self):
+        empty_db = os.path.join(self.tmpdir, "empty_field_rf.db")
+        sqlite3.connect(empty_db).close()
+        deck_server.RFDB = empty_db
+        deck_server.invalidate_graph_snapshot_cache()
+        self._assert_empty_field_endpoints()
+
+    def test_field_endpoints_transient_lock_returns_503_and_recovers(self):
+        cases = [
+            (
+                "/api/contact?key=w:aa:bb:cc:dd:ee:01",
+                "/api/contact",
+                "contact",
+                "contact database temporarily unavailable",
+                lambda d: d["facts"]["ssid"] == "CORP_AP" and len(d["hist"]) == 12,
+            ),
+            (
+                "/api/hists?mins=1440",
+                "/api/hists",
+                "hists",
+                "history database temporarily unavailable",
+                lambda d: "w:aa:bb:cc:dd:ee:01" in d,
+            ),
+            (
+                "/api/meta",
+                "/api/meta",
+                "meta",
+                "metadata database temporarily unavailable",
+                lambda d: "w:aa:bb:cc:dd:ee:01" in d["watch"] and d["hist_rows"] > 0,
+            ),
+            (
+                "/api/insights",
+                "/api/insights",
+                "insights",
+                "insights database temporarily unavailable",
+                lambda d: "w:aa:bb:cc:dd:ee:01" in d["contacts"],
+            ),
+        ]
+        for path, path_only, cache_ep, err_msg, check_recovered in cases:
+            with self.subTest(path=path):
+                deck_server.invalidate_graph_snapshot_cache()
+                with mock.patch.object(
+                    deck_server,
+                    "s2_db",
+                    side_effect=sqlite3.OperationalError("database is locked"),
+                ):
+                    with self.assertLogs("deck_server", level="WARNING") as cm:
+                        st1, body1, hdrs1 = self._get(path)
+
+                self.assertEqual(st1, 503)
+                self.assertEqual(hdrs1.get("cache-control"), "no-store")
+                self.assertEqual(json.loads(body1.decode("utf-8")), {"error": err_msg})
+                self.assertTrue(any(path_only in msg for msg in cm.output))
+                self.assertEqual(deck_server._GRAPH_SNAPSHOT_CACHE.stats(cache_ep), 0)
+
+                # Once the lock clears, endpoint recovers immediately with real data
+                st2, body2, hdrs2 = self._get(path)
+                self.assertEqual(st2, 200)
+                self.assertEqual(hdrs2.get("cache-control"), "no-cache")
+                parsed2 = json.loads(body2.decode("utf-8"))
+                self.assertTrue(check_recovered(parsed2), f"Unexpected recovery payload for {path}: {parsed2}")
+                self.assertEqual(deck_server._GRAPH_SNAPSHOT_CACHE.stats(cache_ep), 1)
+
+    def test_field_endpoints_corrupt_rfdb_returns_503_and_recovers(self):
+        corrupt_db = os.path.join(self.tmpdir, "corrupt_rf.db")
+        with open(corrupt_db, "wb") as fh:
+            fh.write(b"not a valid sqlite database file")
+
+        cases = [
+            ("/api/contact?key=w:aa:bb:cc:dd:ee:01", "/api/contact", "contact", "contact database temporarily unavailable"),
+            ("/api/hists?mins=1440", "/api/hists", "hists", "history database temporarily unavailable"),
+            ("/api/meta", "/api/meta", "meta", "metadata database temporarily unavailable"),
+            ("/api/insights", "/api/insights", "insights", "insights database temporarily unavailable"),
+        ]
+        deck_server.RFDB = corrupt_db
+        deck_server.invalidate_graph_snapshot_cache()
+        for path, path_only, cache_ep, err_msg in cases:
+            with self.subTest(phase="corrupt", path=path):
+                with self.assertLogs("deck_server", level="WARNING") as cm:
+                    st, body, hdrs = self._get(path)
+                self.assertEqual(st, 503)
+                self.assertEqual(hdrs.get("cache-control"), "no-store")
+                self.assertEqual(json.loads(body.decode("utf-8")), {"error": err_msg})
+                self.assertTrue(any(path_only in msg for msg in cm.output))
+                self.assertEqual(deck_server._GRAPH_SNAPSHOT_CACHE.stats(cache_ep), 0)
+
+        # Restoring valid RFDB recovers immediately without stale/poisoned cache entries
+        deck_server.RFDB = self.db_path
+        for path, _, cache_ep, _ in cases:
+            with self.subTest(phase="recovered", path=path):
+                st, body, hdrs = self._get(path)
+                self.assertEqual(st, 200)
+                self.assertEqual(hdrs.get("cache-control"), "no-cache")
+                self.assertGreater(len(body), 2)
+                self.assertEqual(deck_server._GRAPH_SNAPSHOT_CACHE.stats(cache_ep), 1)
+
 
 class TestGraphSnapshotCacheLRUAndConcurrency(unittest.TestCase):
     def setUp(self):
