@@ -259,6 +259,11 @@ def _is_finite_number(value: Any) -> bool:
     return math.isfinite(float(value))
 
 
+def _is_valid_schema_version(value: Any) -> bool:
+    """Return True only when ``value`` is an exact Python int equal to ``SCHEMA_VERSION``."""
+    return type(value) is int and value == SCHEMA_VERSION
+
+
 def _is_finite_nonneg_number(value: Any) -> bool:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return False
@@ -295,9 +300,9 @@ def _parse_quiet_baseline_entry(
 
 def _parse_room_bssid_perturbation(entry: Any) -> Optional[float]:
     """Parse a room bssid_profiles entry into a finite non-negative perturbation or None."""
-    if not isinstance(entry, Mapping):
+    if not isinstance(entry, Mapping) or "perturbation_score" not in entry:
         return None
-    raw_pert = entry.get("perturbation_score", 0.0)
+    raw_pert = entry["perturbation_score"]
     if not _is_finite_nonneg_number(raw_pert):
         return None
     return float(raw_pert)
@@ -565,7 +570,7 @@ class RoomCalibrationStore:
 
     def load(self) -> Optional[Dict[str, Any]]:
         data = load_json_opt(self.path)
-        if not data or data.get("schema_version") != SCHEMA_VERSION:
+        if not data or not _is_valid_schema_version(data.get("schema_version")):
             return None
         return data
 
@@ -755,7 +760,7 @@ def validate_occupancy_state(
     failures: List[str] = []
 
     state_ver = state.get("schema_version")
-    if isinstance(state_ver, bool) or state_ver != SCHEMA_VERSION:
+    if not _is_valid_schema_version(state_ver):
         failures.append(f"unexpected occupancy_state schema_version={state_ver}")
 
     overall_state = state.get("overall_state")

@@ -59,6 +59,7 @@ from deck.lab.rfmap.model import (
     DEFAULT_MAX_STALE_SEC,
     RoomOccupancyScorer,
     SCHEMA_VERSION,
+    _is_valid_schema_version,
     build_quiet_baseline,
     build_room_profile,
     is_room_calibrated,
@@ -520,7 +521,7 @@ def evaluate_gate_2(
 
     failures: List[str] = []
     cal_ver = cal.get("schema_version")
-    if isinstance(cal_ver, bool) or cal_ver != SCHEMA_VERSION:
+    if not _is_valid_schema_version(cal_ver):
         failures.append(f"unexpected calibration schema_version={cal_ver}")
     quiet = cal.get("quiet_baseline")
     if not isinstance(quiet, dict) or not quiet:

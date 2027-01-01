@@ -65,6 +65,8 @@ from deck.lab.rfmap.model import (
     RoomOccupancyScorer,
     SCHEMA_VERSION,
     ScorerConfig,
+    _is_valid_schema_version,
+    _parse_room_bssid_perturbation,
     _room_log_likelihood,
     _weighted_cosine_similarity,
     build_quiet_baseline,
@@ -1138,11 +1140,21 @@ class TestCalibrateWorkerAndGates(unittest.TestCase):
         self.assertEqual(g2["status"], "PASS", g2)
         self.assertEqual(g2["calibrated_rooms"], 1)
 
-        # Omitted optional fields (variance_dbm2, std_dbm, perturbation_score) keep defaults
+        # Omitted perturbation_score must fail validation (ZERO-MOCK), while minimal
+        # quiet baselines (omitting optional variance_dbm2/std_dbm) with explicit
+        # perturbation_score remain valid.
         minimal_quiet = {"aa:bb:cc:dd:ee:01": {"mean_rssi_dbm": -60.0}}
+        for missing_pert_entry in ({}, {"sample_count": 3}):
+            missing_pert_prof = dict(
+                valid_prof,
+                bssid_profiles={"aa:bb:cc:dd:ee:01": missing_pert_entry},
+            )
+            self.assertFalse(is_room_calibrated(missing_pert_prof, minimal_quiet))
         minimal_prof = dict(
             valid_prof,
-            bssid_profiles={"aa:bb:cc:dd:ee:01": {"sample_count": 3}},
+            bssid_profiles={
+                "aa:bb:cc:dd:ee:01": {"perturbation_score": 0.0, "sample_count": 3}
+            },
         )
         self.assertTrue(is_room_calibrated(minimal_prof, minimal_quiet))
 
@@ -1395,6 +1407,216 @@ class TestCalibrateWorkerAndGates(unittest.TestCase):
         g2_all_corrupt = rfmap_gates.evaluate_gate_2(all_corrupt_dir, now=now)
         self.assertEqual(g2_all_corrupt["status"], "FAIL", g2_all_corrupt)
         self.assertEqual(g2_all_corrupt["calibrated_rooms"], 0)
+
+    def test_empty_bssid_profiles_rejected_across_parser_scorer_and_gate2(
+        self,
+    ) -> None:
+        # 1. Direct parser checks: missing or invalid perturbation_score -> None
+        self.assertIsNone(_parse_room_bssid_perturbation({}))
+        self.assertIsNone(_parse_room_bssid_perturbation({"sample_count": 3}))
+        for bad_entry in (
+            None,
+            [],
+            "bad",
+            {"perturbation_score": None},
+            {"perturbation_score": True},
+            {"perturbation_score": False},
+            {"perturbation_score": -0.01},
+            {"perturbation_score": float("nan")},
+            {"perturbation_score": float("inf")},
+            {"perturbation_score": "0.0"},
+        ):
+            self.assertIsNone(_parse_room_bssid_perturbation(bad_entry))
+        self.assertEqual(_parse_room_bssid_perturbation({"perturbation_score": 0}), 0.0)
+        self.assertEqual(
+            _parse_room_bssid_perturbation({"perturbation_score": 0.0}), 0.0
+        )
+        self.assertEqual(
+            _parse_room_bssid_perturbation({"perturbation_score": 1.25}), 1.25
+        )
+
+        # 2. Two rooms with empty {} BSSID profiles fail is_room_calibrated,
+        # score as STANDBY/UNCALIBRATED with null probability/confidence, and fail Gate 2.
+        fp = FloorplanConfig.default()
+        b1 = "aa:bb:cc:dd:ee:01"
+        quiet = {
+            b1: {
+                "mean_rssi_dbm": -60.0,
+                "variance_dbm2": 0.04,
+                "std_dbm": 0.2,
+                "sample_count": 5,
+            }
+        }
+        empty_rooms = {
+            rid: {
+                "room_id": rid,
+                "calibrated": True,
+                "sample_count": 5,
+                "recorded_utc": "2026-01-01T00:00:00Z",
+                "tablet_anchor": fp.tablet_anchor.to_dict(),
+                "ceiling_z_m": fp.ceiling_z_m,
+                "bssid_profiles": {b1: {}},
+            }
+            for rid in ("kitchen", "bedroom")
+        }
+        for rid, prof in empty_rooms.items():
+            self.assertFalse(is_room_calibrated(prof, quiet), rid)
+
+        empty_cal = {
+            "schema_version": SCHEMA_VERSION,
+            "floorplan": fp.to_dict(),
+            "quiet_baseline": quiet,
+            "rooms": empty_rooms,
+        }
+        now = 1_750_000_000.0
+        scorer = RoomOccupancyScorer(floorplan=fp, calibration=empty_cal)
+        state = scorer.score(
+            {b1: {"rssi_dbm": -60.0, "variance_dbm2": 0.04}},
+            sample_ts=now,
+            now=now,
+        )
+        self.assertEqual(state["overall_state"], STATE_STANDBY)
+        self.assertEqual(state["reason"], REASON_UNCALIBRATED)
+        by_id = {r["room_id"]: r for r in state["rooms"]}
+        for rid in ("kitchen", "bedroom"):
+            self.assertEqual(by_id[rid]["state"], STATE_STANDBY)
+            self.assertEqual(by_id[rid]["reason"], REASON_UNCALIBRATED)
+            self.assertIsNone(by_id[rid]["probability"])
+            self.assertIsNone(by_id[rid]["volume_confidence"])
+
+        out_dir = self.tmpdir / "empty_bssid_profiles_gate2"
+        out_dir.mkdir()
+        write_json_atomic(out_dir / "room_calibration.json", empty_cal)
+        write_json_atomic(out_dir / "occupancy_state.json", state)
+        g2 = rfmap_gates.evaluate_gate_2(out_dir, now=now)
+        self.assertEqual(g2["status"], "FAIL", g2)
+        self.assertEqual(g2["calibrated_rooms"], 0)
+
+        # 3. Minimal profile with explicit perturbation_score (no raw RSSI/var fields)
+        # still passes is_room_calibrated, scorer, and Gate 2.
+        explicit_room = {
+            "room_id": "kitchen",
+            "calibrated": True,
+            "sample_count": 5,
+            "recorded_utc": "2026-01-01T00:00:00Z",
+            "tablet_anchor": fp.tablet_anchor.to_dict(),
+            "ceiling_z_m": fp.ceiling_z_m,
+            "bssid_profiles": {b1: {"perturbation_score": 2.5, "sample_count": 5}},
+        }
+        self.assertTrue(is_room_calibrated(explicit_room, quiet))
+        explicit_cal = {
+            "schema_version": SCHEMA_VERSION,
+            "floorplan": fp.to_dict(),
+            "quiet_baseline": quiet,
+            "rooms": {"kitchen": explicit_room},
+        }
+        explicit_dir = self.tmpdir / "explicit_pert_minimal_gate2"
+        explicit_dir.mkdir()
+        write_json_atomic(explicit_dir / "room_calibration.json", explicit_cal)
+        worker = rfmap_worker.RfmapInferenceWorker(out_dir=explicit_dir)
+        explicit_state = worker.run_once(
+            {b1: {"rssi_dbm": -60.0, "variance_dbm2": 0.04}},
+            sample_ts=now,
+            now=now,
+        )
+        self.assertEqual(explicit_state["overall_state"], STATE_QUIET)
+        g2_ok = rfmap_gates.evaluate_gate_2(explicit_dir, now=now)
+        self.assertEqual(g2_ok["status"], "PASS", g2_ok)
+        self.assertEqual(g2_ok["calibrated_rooms"], 1)
+
+    def test_schema_version_requires_exact_integer(self) -> None:
+        # 1. Shared helper rejects bool and float representations of 1
+        self.assertTrue(_is_valid_schema_version(SCHEMA_VERSION))
+        for bad_ver in (True, False, 1.0, 0, 2, "1", None):
+            self.assertFalse(_is_valid_schema_version(bad_ver), repr(bad_ver))
+
+        fp = FloorplanConfig.default()
+        b1 = "aa:bb:cc:dd:ee:01"
+        now = 1_750_000_000.0
+        base_cal = {
+            "schema_version": SCHEMA_VERSION,
+            "floorplan": fp.to_dict(),
+            "quiet_baseline": {
+                b1: {
+                    "mean_rssi_dbm": -60.0,
+                    "variance_dbm2": 0.04,
+                    "std_dbm": 0.2,
+                    "sample_count": 5,
+                }
+            },
+            "rooms": {
+                "kitchen": {
+                    "room_id": "kitchen",
+                    "calibrated": True,
+                    "sample_count": 5,
+                    "recorded_utc": "2026-01-01T00:00:00Z",
+                    "tablet_anchor": fp.tablet_anchor.to_dict(),
+                    "ceiling_z_m": fp.ceiling_z_m,
+                    "bssid_profiles": {
+                        b1: {"perturbation_score": 2.0, "sample_count": 5}
+                    },
+                }
+            },
+        }
+
+        # Valid integer schema_version=1 loads, validates, and passes Gate 2
+        ok_dir = self.tmpdir / "schema_ver_ok"
+        ok_dir.mkdir()
+        write_json_atomic(ok_dir / "room_calibration.json", base_cal)
+        self.assertIsNotNone(
+            RoomCalibrationStore(ok_dir / "room_calibration.json").load()
+        )
+        worker = rfmap_worker.RfmapInferenceWorker(out_dir=ok_dir)
+        valid_state = worker.run_once(
+            {b1: {"rssi_dbm": -60.0, "variance_dbm2": 0.04}},
+            sample_ts=now,
+            now=now,
+        )
+        self.assertEqual(
+            validate_occupancy_state(
+                valid_state, floorplan=fp, calibrated_room_ids=["kitchen"]
+            ),
+            [],
+        )
+        g2_ok = rfmap_gates.evaluate_gate_2(ok_dir, now=now)
+        self.assertEqual(g2_ok["status"], "PASS", g2_ok)
+
+        # bool (True, False) and float (1.0) must be rejected everywhere
+        for idx, bad_ver in enumerate((True, False, 1.0)):
+            with self.subTest(schema_version=bad_ver):
+                bad_dir = self.tmpdir / f"schema_ver_bad_{idx}"
+                bad_dir.mkdir()
+
+                # RoomCalibrationStore.load rejects non-int schema_version
+                bad_cal = dict(base_cal, schema_version=bad_ver)
+                cal_path = bad_dir / "room_calibration.json"
+                write_json_atomic(cal_path, bad_cal)
+                self.assertIsNone(RoomCalibrationStore(cal_path).load())
+
+                # validate_occupancy_state rejects non-int schema_version
+                bad_state = dict(valid_state, schema_version=bad_ver)
+                state_failures = validate_occupancy_state(
+                    bad_state, floorplan=fp, calibrated_room_ids=["kitchen"]
+                )
+                self.assertTrue(
+                    any("schema_version" in f for f in state_failures),
+                    state_failures,
+                )
+
+                # evaluate_gate_2 rejects non-int schema_version in calibration
+                write_json_atomic(bad_dir / "occupancy_state.json", valid_state)
+                g2_bad_cal = rfmap_gates.evaluate_gate_2(bad_dir, now=now)
+                self.assertEqual(g2_bad_cal["status"], "FAIL", g2_bad_cal)
+                self.assertIn("schema_version", g2_bad_cal["reason"])
+
+                # evaluate_gate_2 rejects non-int schema_version in occupancy_state
+                bad_state_dir = self.tmpdir / f"schema_ver_bad_state_{idx}"
+                bad_state_dir.mkdir()
+                write_json_atomic(bad_state_dir / "room_calibration.json", base_cal)
+                write_json_atomic(bad_state_dir / "occupancy_state.json", bad_state)
+                g2_bad_state = rfmap_gates.evaluate_gate_2(bad_state_dir, now=now)
+                self.assertEqual(g2_bad_state["status"], "FAIL", g2_bad_state)
+                self.assertIn("schema_version", g2_bad_state["reason"])
 
     def test_gate_2_accepts_genuine_no_overlapping_bssids_standby_and_rejects_invalid_or_all_standby(
         self,
