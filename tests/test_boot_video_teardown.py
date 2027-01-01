@@ -331,6 +331,203 @@ class TestBootVideoTeardownBrowser(unittest.TestCase):
         finally:
             ctx.close()
 
+    def test_default_startup_avoids_duplicate_splash_video_reload(self):
+        splash_requests = []
+        op_list_resolved = []
+
+        def stub_default_operator(page):
+            page.on(
+                "request",
+                lambda req: splash_requests.append(req.url)
+                if "operator_splash.mp4" in req.url
+                else None,
+            )
+
+            def handle_op_list(route):
+                op_list_resolved.append(True)
+                route.fulfill(
+                    status=200,
+                    content_type="application/json",
+                    body=json.dumps(
+                        {
+                            "active": {
+                                "id": "default",
+                                "name": "RECON01",
+                                "video": "/assets/operator_splash.mp4",
+                                "portrait": "/assets/operator_hud.webp",
+                                "source": "local",
+                            },
+                            "items": [
+                                {
+                                    "id": "default",
+                                    "name": "RECON01",
+                                    "video": "/assets/operator_splash.mp4",
+                                    "portrait": "/assets/operator_hud.webp",
+                                    "source": "local",
+                                }
+                            ],
+                            "grok_ready": False,
+                        }
+                    ),
+                )
+
+            page.route("**/api/operator/list**", handle_op_list)
+
+        ctx, page, errors = self._open_boot_page(custom_routes=stub_default_operator)
+        try:
+            page.wait_for_timeout(150)
+            self.assertGreaterEqual(len(op_list_resolved), 1)
+            state = page.evaluate(
+                """() => {
+                    var bv = window.__bootVidRef;
+                    return {
+                        srcAttr: bv.getAttribute('src'),
+                        setSrc: window.__vidEvents.setSrc,
+                        loadCalls: window.__vidEvents.load
+                    };
+                }"""
+            )
+            self.assertEqual(state["srcAttr"], "/assets/operator_splash.mp4")
+            self.assertEqual(state["setSrc"], [])
+            self.assertEqual(state["loadCalls"], 0)
+            self.assertTrue(splash_requests, "Expected initial splash video request")
+            for url in splash_requests:
+                self.assertNotIn("?v=", url, f"Unexpected query string on splash request: {url}")
+            self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
+        finally:
+            ctx.close()
+
+    def test_visibilitychange_pauses_and_resumes_boot_vid_safely(self):
+        ctx, page, errors = self._open_boot_page()
+        try:
+            self._assert_playing_before_dismiss(page)
+
+            # 1) Hide tab -> #bootVid pauses
+            hidden_state = page.evaluate(
+                """() => {
+                    window.__mockHidden = true;
+                    Object.defineProperty(document, 'hidden', {
+                        configurable: true,
+                        get: function() { return window.__mockHidden; }
+                    });
+                    window.__vidEvents.pause = 0;
+                    window.__vidEvents.play = 0;
+                    document.dispatchEvent(new Event('visibilitychange'));
+                    return {
+                        paused: window.__bootVidRef.paused,
+                        pauseCalls: window.__vidEvents.pause
+                    };
+                }"""
+            )
+            self.assertTrue(hidden_state["paused"])
+            self.assertGreaterEqual(hidden_state["pauseCalls"], 1)
+
+            # 2) Return to visible while #bootz active -> #bootVid resumes
+            visible_state = page.evaluate(
+                """() => {
+                    window.__mockHidden = false;
+                    document.dispatchEvent(new Event('visibilitychange'));
+                    return {
+                        playCalls: window.__vidEvents.play,
+                        paused: window.__bootVidRef.paused
+                    };
+                }"""
+            )
+            self.assertGreaterEqual(visible_state["playCalls"], 1)
+            self.assertFalse(visible_state["paused"])
+
+            # 3) Non-video operator hides #bootVid (display: none) -> visible must NOT resume it
+            non_vid_state = page.evaluate(
+                """() => {
+                    var bv = window.__bootVidRef;
+                    bv.pause();
+                    bv.style.display = 'none';
+                    window.__vidEvents.play = 0;
+                    window.__mockHidden = true;
+                    document.dispatchEvent(new Event('visibilitychange'));
+                    window.__mockHidden = false;
+                    document.dispatchEvent(new Event('visibilitychange'));
+                    return {
+                        playCalls: window.__vidEvents.play,
+                        paused: bv.paused
+                    };
+                }"""
+            )
+            self.assertEqual(non_vid_state["playCalls"], 0)
+            self.assertTrue(non_vid_state["paused"])
+
+            # 4) Dismiss #bootz -> visible must NOT resume #bootVid during morph or after removal
+            page.evaluate("window.__bootVidRef.style.display = 'block';")
+            page.locator("#enterB").click()
+            page.wait_for_selector("#bootz.morph", timeout=3000)
+            morph_vis = page.evaluate(
+                """() => {
+                    window.__vidEvents.play = 0;
+                    window.__mockHidden = false;
+                    document.dispatchEvent(new Event('visibilitychange'));
+                    return {
+                        playCalls: window.__vidEvents.play,
+                        paused: window.__bootVidRef.paused
+                    };
+                }"""
+            )
+            self.assertEqual(morph_vis["playCalls"], 0)
+            self.assertTrue(morph_vis["paused"])
+
+            self._assert_morph_and_post_removal_teardown(page, errors)
+        finally:
+            ctx.close()
+
+    def test_apply_operator_while_hidden_does_not_play_boot_vid(self):
+        pending_routes = []
+
+        def hold_operator_list(page):
+            page.route("**/api/operator/list**", lambda route: pending_routes.append(route))
+
+        ctx, page, errors = self._open_boot_page(custom_routes=hold_operator_list)
+        try:
+            page.evaluate(
+                """() => {
+                    window.__mockHidden = true;
+                    Object.defineProperty(document, 'hidden', {
+                        configurable: true,
+                        get: function() { return window.__mockHidden; }
+                    });
+                    document.dispatchEvent(new Event('visibilitychange'));
+                    window.__vidEvents.play = 0;
+                }"""
+            )
+            self.assertGreaterEqual(len(pending_routes), 1)
+            payload = json.dumps(
+                {
+                    "active": {
+                        "id": "default",
+                        "name": "RECON01",
+                        "video": "/assets/operator_splash.mp4",
+                        "portrait": "/assets/operator_hud.webp",
+                        "source": "local",
+                    },
+                    "items": [],
+                    "grok_ready": False,
+                }
+            )
+            while pending_routes:
+                pending_routes.pop(0).fulfill(
+                    status=200, content_type="application/json", body=payload
+                )
+            page.wait_for_timeout(120)
+            state = page.evaluate(
+                """() => ({
+                    playCalls: window.__vidEvents.play,
+                    paused: window.__bootVidRef.paused
+                })"""
+            )
+            self.assertEqual(state["playCalls"], 0)
+            self.assertTrue(state["paused"])
+            self.assertEqual(errors, [], f"Unexpected page errors: {errors}")
+        finally:
+            ctx.close()
+
 
 if __name__ == "__main__":
     unittest.main()

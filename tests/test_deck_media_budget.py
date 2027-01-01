@@ -91,6 +91,74 @@ class TestDeckMediaBudget(unittest.TestCase):
             f"Expected moov atom before mdat for faststart, got box order: {boxes}",
         )
 
+    def test_boot_vid_uses_canonical_splash_url_without_query(self):
+        with open(os.path.join(DECK_DIR, "index.html"), "r", encoding="utf-8") as fh:
+            html = fh.read()
+        self.assertIn(
+            '<video id="bootVid" src="/assets/operator_splash.mp4"',
+            html,
+            "#bootVid must use canonical /assets/operator_splash.mp4 without query string",
+        )
+        self.assertNotIn(
+            "/assets/operator_splash.mp4?",
+            html,
+            "deck/index.html must not append a query string to /assets/operator_splash.mp4",
+        )
+
+    def test_boot_vid_lifecycle_pause_and_visibility_gating(self):
+        with open(os.path.join(DECK_DIR, "index.html"), "r", encoding="utf-8") as fh:
+            html = fh.read()
+
+        def _extract_fn(sig):
+            start = html.index(sig)
+            brace_start = html.index("{", start)
+            depth = 0
+            for idx in range(brace_start, len(html)):
+                ch = html[idx]
+                if ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    if depth == 0:
+                        return html[brace_start : idx + 1]
+            self.fail(f"Unbalanced braces for {sig}")
+
+        teardown_body = _extract_fn("function teardownBootVid(release)")
+        done_body = _extract_fn("function done()")
+        apply_op_body = _extract_fn("function applyOperator(op)")
+
+        self.assertIn("bv.pause()", teardown_body)
+        self.assertIn("teardownBootVid(false)", done_body)
+        self.assertIn('eb.addEventListener("click",function(){sfx("lock");});', html)
+
+        vis_match = re.search(
+            r'document\.addEventListener\("visibilitychange",[^\n]+\);',
+            html,
+        )
+        self.assertIsNotNone(vis_match, "visibilitychange listener not found")
+        vis_js = vis_match.group(0)
+        self.assertIn('var bv=$("bootVid")', vis_js)
+        self.assertIn("bv.pause()", vis_js)
+        self.assertIn('var bz=$("bootz")', vis_js)
+        self.assertIn('indexOf(" morph ")<0', vis_js)
+        self.assertIn('bv.style.display!=="none"', vis_js)
+        self.assertIn('bv.getAttribute("src")', vis_js)
+        self.assertIn("bv.play()", vis_js)
+
+        self.assertIn("bootActive", apply_op_body)
+        self.assertIn("if(!document.hidden)", apply_op_body)
+        self.assertIn("bv.play()", apply_op_body)
+        self.assertIn("bv.pause()", apply_op_body)
+
+        for name, snippet in (
+            ("visibilitychange", vis_js),
+            ("applyOperator", apply_op_body),
+            ("done", done_body),
+        ):
+            self.assertNotRegex(snippet, r"\b(?:let|const)\s+", f"ES6 declaration in {name}")
+            self.assertNotIn("=>", snippet, f"Arrow function in {name}")
+            self.assertNotIn("`", snippet, f"Template literal in {name}")
+
 
 class TestDeckAssetServingAndOperatorFallback(unittest.TestCase):
     def setUp(self):

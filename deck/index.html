@@ -1024,7 +1024,7 @@ input:focus,textarea:focus,select:focus,.ui-ctrl:focus,.tb:focus,.btn:focus,.tmb
  </div>
  <div id="bootz">
   <div id="bootOpStage">
-   <video id="bootVid" src="/assets/operator_splash.mp4?v=mindelta1" poster="/assets/operator_rig.webp?v=rig2" autoplay loop muted playsinline></video>
+   <video id="bootVid" src="/assets/operator_splash.mp4" poster="/assets/operator_rig.webp?v=rig2" autoplay loop muted playsinline></video>
    <img id="bootOpImg" src="/assets/operator_rig.webp?v=rig2" alt="Operator portrait" style="display:none"/>
    <div class="op-tag-tl" id="bootOpTag">OP // RECON01</div>
    <div class="op-tag-br" id="bootOpStat">OPTICAL SYNC &middot; 24FPS</div>
@@ -6175,7 +6175,7 @@ function tickClock(){var d=new Date(),c=$("clock"),dt=$("date");
  _sleepWasStale=isFeedStale;}
 hydrateSavedScene();
 tickClock();setInterval(function(){if(!document.hidden)tickClock();},1000);
-document.addEventListener("visibilitychange",function(){if(document.hidden){HUD_WF_TS=0;HUD_WF_DIRTY=false;HUD_LAST_TS=0;HUD_RIDGE_ACC=0;if(typeof markHudScopeAbsent==="function")markHudScopeAbsent(true);saveCache(true);pauseLiveLink();if(typeof stopFieldLoop==="function")stopFieldLoop();}else{tickClock();resumeLiveLink();render();refreshStaleEndpoints(VIEW);if(VIEW==="hud"){scheduleHudScope();if(typeof window!=="undefined"&&typeof window._opSchedule==="function")window._opSchedule();}if(VIEW==="field"&&typeof startFieldLoop==="function")startFieldLoop();}});
+document.addEventListener("visibilitychange",function(){var bv=$("bootVid");if(document.hidden){if(bv){try{bv.pause();}catch(e){}}HUD_WF_TS=0;HUD_WF_DIRTY=false;HUD_LAST_TS=0;HUD_RIDGE_ACC=0;if(typeof markHudScopeAbsent==="function")markHudScopeAbsent(true);saveCache(true);pauseLiveLink();if(typeof stopFieldLoop==="function")stopFieldLoop();}else{var bz=$("bootz");if(bv&&bz&&bz.parentNode&&(" "+bz.className+" ").indexOf(" morph ")<0&&bv.style.display!=="none"&&bv.getAttribute("src")){try{var bvp=bv.play();if(bvp&&bvp.catch)bvp.catch(function(){});}catch(e){}}tickClock();resumeLiveLink();render();refreshStaleEndpoints(VIEW);if(VIEW==="hud"){scheduleHudScope();if(typeof window!=="undefined"&&typeof window._opSchedule==="function")window._opSchedule();}if(VIEW==="field"&&typeof startFieldLoop==="function")startFieldLoop();}});
 window.addEventListener("pagehide",function(){saveCache(true);});
 if(typeof syncViewCanvases==="function")syncViewCanvases(VIEW,false);
 if(loadCache()){render();if(INS)narr();}
@@ -8091,7 +8091,11 @@ $("repCopy").onclick=function(){var t=document.createRange();t.selectNodeContent
    if(bv&&bootActive){
     bv.style.display="block";
     if(bv.getAttribute("src")!==op.video){bv.setAttribute("src",op.video);try{bv.load();}catch(e){}}
-    try{var vp=bv.play();if(vp&&vp.catch)vp.catch(function(){});}catch(e){}
+    if(!document.hidden){
+     try{var vp=bv.play();if(vp&&vp.catch)vp.catch(function(){});}catch(e){}
+    }else{
+     try{bv.pause();}catch(e){}
+    }
    }
   }else{
    if(bv){
