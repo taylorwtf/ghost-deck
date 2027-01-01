@@ -13,6 +13,8 @@ import sys
 import tempfile
 import time
 import unittest
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
 from unittest import mock
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -2121,6 +2123,213 @@ class TestStandaloneDiagProbe(unittest.TestCase):
         self.assertEqual(report["status"], "FAIL")
         self.assertEqual(report["reason"], "STALE_ADB_BRIDGE")
         self.assertIn("manifest missing", report["bridge_freshness"]["error"])
+
+
+class TestStandaloneDiagSoakAndGates(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.mkdtemp(prefix="standalone_diag_soak_test_")
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def _build_stub_scripts(
+        self,
+        *,
+        bridge_extra_line: str = "",
+        qcsuper_extra_line: str = "",
+    ) -> Tuple[str, str, str]:
+        diag_path = os.path.join(self.tmpdir, "fake_diag")
+        Path(diag_path).write_text("diag", encoding="utf-8")
+
+        bridge_script = os.path.join(self.tmpdir, "fake_bridge.py")
+        Path(bridge_script).write_text(
+            "import sys, time\n"
+            f"print({probe_mod.DEFAULT_BRIDGE_READY_BANNER!r}, flush=True)\n"
+            + (f"print({bridge_extra_line!r}, flush=True)\n" if bridge_extra_line else "")
+            + "time.sleep(30)\n",
+            encoding="utf-8",
+        )
+        os.chmod(bridge_script, 0o700)
+
+        # Build a valid DLF with 1 RRC MIB (0xB0C0) + 1 PHY RSSI (0xB112)
+        rrc_body = b"\x01\x02\x03\x04"
+        rrc_rec = struct.pack("<HHQ", 12 + len(rrc_body), probe_mod.LOG_LTE_RRC_OTA, 0) + rrc_body
+        phy_body = bytearray(20)
+        phy_body[probe_mod.PHY_RSSI_OFFSET] = (-85) & 0xFF
+        phy_rec = struct.pack("<HHQ", 12 + len(phy_body), probe_mod.LOG_PHY_SERVING_RSSI, 0) + bytes(phy_body)
+        dlf_bytes = rrc_rec + phy_rec
+
+        qcsuper_script = os.path.join(self.tmpdir, "fake_qcsuper.py")
+        Path(qcsuper_script).write_text(
+            "import sys\n"
+            "args = sys.argv[1:]\n"
+            "if '--info' in args:\n"
+            "    print('MSM8953 MPSS.TA.2.3.c1', flush=True)\n"
+            "    sys.exit(0)\n"
+            "if '--dlf-dump' in args:\n"
+            "    dlf = args[args.index('--dlf-dump') + 1]\n"
+            f"    open(dlf, 'wb').write({dlf_bytes!r})\n"
+            + (f"    print({qcsuper_extra_line!r}, flush=True)\n" if qcsuper_extra_line else "")
+            + "    sys.exit(0)\n",
+            encoding="utf-8",
+        )
+        return diag_path, bridge_script, qcsuper_script
+
+    def test_eio_einval_rss_oom_and_soak_duration_gate_pass_status(self) -> None:
+        out_dir = Path(self.tmpdir) / "out"
+        out_dir.mkdir()
+
+        def _run_probe_case(
+            *,
+            bridge_line: str = "",
+            qcsuper_line: str = "",
+            rss_mb: float = 120.0,
+            oom_events: Optional[List[str]] = None,
+            soak_mode: bool = False,
+            elapsed_sec: float = 1805.0,
+        ) -> Tuple[int, Dict[str, object]]:
+            diag_path, bridge_script, qcsuper_script = self._build_stub_scripts(
+                bridge_extra_line=bridge_line,
+                qcsuper_extra_line=qcsuper_line,
+            )
+            oom_seq = iter(
+                [
+                    {"accessible": True, "oom_events": [], "oom_count": 0},
+                    {
+                        "accessible": True,
+                        "oom_events": list(oom_events or []),
+                        "oom_count": len(oom_events or []),
+                    },
+                ]
+            )
+            clock_seq = iter([0.0, elapsed_sec])
+            cfg = probe_mod.ProbeConfig(
+                diag_path=diag_path,
+                lockfile=str(out_dir / "diag_lab.lock"),
+                report_path=str(out_dir / "diag_lab_report.json"),
+                soak_report_path=str(out_dir / "latest_soak.json"),
+                bridge_src=bridge_script,
+                bridge_dst=str(out_dir / "staged_bridge.py"),
+                qcsuper_script=qcsuper_script,
+                ring_dir=str(out_dir / "ring"),
+                capture_seconds=0.5,
+                bridge_cmd_prefix=(sys.executable,),
+                enable_iptables_guard=False,
+                verify_bridge_freshness=False,
+                soak_mode=soak_mode,
+                cold_reboot_soak_verified=True,
+            )
+            runner = probe_mod.StandaloneDiagProbe(
+                cfg,
+                env={probe_mod.ENV_OPT_IN: "1"},
+                rss_fn=lambda: (rss_mb, {"self": rss_mb}),
+                oom_fn=lambda: next(oom_seq),
+                clock_fn=lambda: next(clock_seq),
+            )
+            return runner.run()
+
+        # 1. Clean 30-min soak passes and writes latest_soak.json
+        code, rep = _run_probe_case(soak_mode=True, elapsed_sec=1805.0)
+        self.assertEqual(code, 0)
+        self.assertEqual(rep["status"], "PASS")
+        self.assertTrue((out_dir / "latest_soak.json").is_file())
+        soak_data = json.loads((out_dir / "latest_soak.json").read_text(encoding="utf-8"))
+        self.assertEqual(soak_data["eio_einval_errors"], 0)
+        self.assertEqual(soak_data["peak_total_rss_mb"], 120.0)
+
+        # 2. adb_bridge EIO error fails
+        code_b, rep_b = _run_probe_case(bridge_line="read /dev/diag failed: EIO (Input/output error)")
+        self.assertEqual(code_b, 1)
+        self.assertEqual(rep_b["status"], "FAIL")
+        self.assertEqual(rep_b["reason"], "EIO_EINVAL_ERRORS_DETECTED")
+        self.assertGreater(rep_b["eio_einval"]["adb_bridge"], 0)
+
+        # 3. QCSuper EINVAL log error fails
+        code_q, rep_q = _run_probe_case(qcsuper_line="OSError: [Errno 22] Invalid argument (EINVAL)")
+        self.assertEqual(code_q, 1)
+        self.assertEqual(rep_q["status"], "FAIL")
+        self.assertEqual(rep_q["reason"], "EIO_EINVAL_ERRORS_DETECTED")
+        self.assertGreater(rep_q["eio_einval"]["qcsuper"], 0)
+
+        # 4. Peak RSS >= 350 MB fails
+        code_r, rep_r = _run_probe_case(rss_mb=355.0)
+        self.assertEqual(code_r, 1)
+        self.assertEqual(rep_r["status"], "FAIL")
+        self.assertEqual(rep_r["reason"], "RSS_BUDGET_EXCEEDED")
+
+        # 5. OOM event fails
+        code_o, rep_o = _run_probe_case(oom_events=["Out of memory: Killed process 888"])
+        self.assertEqual(code_o, 1)
+        self.assertEqual(rep_o["status"], "FAIL")
+        self.assertEqual(rep_o["reason"], "OOM_EVENTS_DETECTED")
+
+        # 6. Short soak duration fails in soak mode
+        code_s, rep_s = _run_probe_case(soak_mode=True, elapsed_sec=600.0)
+        self.assertEqual(code_s, 1)
+        self.assertEqual(rep_s["status"], "FAIL")
+        self.assertEqual(rep_s["reason"], "SOAK_DURATION_SHORT")
+
+    def test_evaluate_gates_cli_exit_codes(self) -> None:
+        out_dir = Path(self.tmpdir) / "gates_out"
+        out_dir.mkdir()
+
+        # Missing artifacts -> exit 1
+        self.assertEqual(
+            probe_mod.main(["--evaluate-gates", "--out-dir", str(out_dir), "--json"]),
+            1,
+        )
+
+        # All gates passing -> exit 0
+        probe_mod.write_report(
+            {
+                "status": "PASS",
+                "dms_info": {"verified": True},
+                "frames": {"rrc_mib_0xb0c0": 5, "phy_rssi_0xb112": 10},
+                "bridge_freshness": {"verified": True},
+                "eio_einval": {"total": 0},
+            },
+            str(out_dir / "diag_lab_report.json"),
+        )
+        probe_mod.write_report(
+            {
+                "status": "PASS",
+                "elapsed_sec": 1805.0,
+                "peak_total_rss_mb": 140.0,
+                "new_oom_events": [],
+                "eio_einval_errors": 0,
+                "dms_verified": True,
+                "rrc_mib_0xb0c0": 5,
+                "phy_rssi_0xb112": 10,
+                "loopback_bind_verified": True,
+                "cold_reboot_soak_verified": True,
+            },
+            str(out_dir / "latest_soak.json"),
+        )
+        self.assertEqual(
+            probe_mod.main(["--evaluate-gates", "--out-dir", str(out_dir), "--json"]),
+            0,
+        )
+
+        # Non-zero EIO/EINVAL in latest_soak.json -> exit 1
+        probe_mod.write_report(
+            {
+                "status": "PASS",
+                "elapsed_sec": 1805.0,
+                "peak_total_rss_mb": 140.0,
+                "new_oom_events": [],
+                "eio_einval_errors": 2,
+                "dms_verified": True,
+                "rrc_mib_0xb0c0": 5,
+                "phy_rssi_0xb112": 10,
+                "loopback_bind_verified": True,
+                "cold_reboot_soak_verified": True,
+            },
+            str(out_dir / "latest_soak.json"),
+        )
+        self.assertEqual(
+            probe_mod.main(["--evaluate-gates", "--out-dir", str(out_dir), "--json"]),
+            1,
+        )
 
 
 if __name__ == "__main__":

@@ -3451,5 +3451,229 @@ class TestNonInterferenceAndLocalHttpBenchmark(unittest.TestCase):
         self.assertIn("--wg-private-key-file", proc.stdout)
 
 
+class TestNetMeshSoakAndGates(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.mkdtemp(prefix="net_mesh_soak_test_")
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def test_htb_stage2_enforces_shaped_control_p95_under_100ms(self) -> None:
+        stats_both = (
+            "class htb 1:1 root rate 100Mbit ceil 100Mbit\n"
+            " Sent 4096 bytes 20 pkt (dropped 0, overlimits 0 requeues 0)\n"
+            "class htb 1:10 parent 1:1 prio 0 rate 10Mbit ceil 100Mbit\n"
+            " Sent 1024 bytes 10 pkt (dropped 0, overlimits 0 requeues 0)\n"
+            "class htb 1:20 parent 1:1 prio 1 rate 10Mbit ceil 100Mbit\n"
+            " Sent 3072 bytes 10 pkt (dropped 0, overlimits 0 requeues 0)\n"
+        )
+
+        def fake_run(cmd: Sequence[str], _t: float) -> Tuple[int, str, str]:
+            if cmd[1:3] == ["route", "get"]:
+                return 0, "10.99.77.2 dev wg-lab0 src 10.99.77.1\n", ""
+            if cmd[1:3] == ["qdisc", "show"]:
+                return 0, "qdisc noqueue 0: root refcnt 2\n", ""
+            if cmd[1:4] == ["-s", "class", "show"]:
+                return 0, stats_both, ""
+            return 0, "", ""
+
+        for p95_val, expected_status in (
+            (99.9, "VERIFIED"),
+            (100.0, "FAIL"),
+            (142.5, "FAIL"),
+            (None, "FAIL"),
+        ):
+            with self.subTest(p95=p95_val):
+                res = htb_qos.run_htb_stage2(
+                    target_iface="wg-lab0",
+                    control_url="http://10.99.77.2:8400/api/meta",
+                    bulk_url="http://10.99.77.2:8400/ring/bench.bin",
+                    which_fn=lambda n: f"/sbin/{n}" if n in ("ip", "tc") else None,
+                    run_cmd=fake_run,
+                    phase_runner=lambda **_kw: {
+                        "status": "OK",
+                        "reason": "OK",
+                        "rtt_ms": {"min": 1.0, "p50": 5.0, "p95": p95_val, "max": p95_val},
+                        "bulk": {"bytes_transferred": 1024},
+                    },
+                )
+                self.assertEqual(res["status"], expected_status)
+                if expected_status == "FAIL":
+                    self.assertIn(net_mesh_probe.STANDBY_HTB_P95_EXCEEDED, res["reason"])
+                    self.assertFalse(res["p95_verification"]["passed"])
+                else:
+                    self.assertTrue(res["p95_verification"]["passed"])
+
+    def test_standard_probe_keeps_300s_cap_while_soak_allows_1800s(self) -> None:
+        from deck.lab.net_mesh_probe import soak as mesh_soak
+
+        self.assertEqual(net_mesh_probe.MAX_DURATION_S, 300)
+        ok_std, reason_std = probe.validate_duration(1800)
+        self.assertFalse(ok_std)
+        self.assertIn(net_mesh_probe.STANDBY_INVALID_DURATION, reason_std)
+
+        ok_soak, _ = probe.validate_duration(
+            1800, max_duration_s=net_mesh_probe.MAX_SOAK_DURATION_S
+        )
+        self.assertTrue(ok_soak)
+
+        # Soak rejects > 1800s
+        rep_over = mesh_soak.run_soak(
+            probe.ProbeConfig(stage2_active=True, duration_s=1801, enable_watchdog=False, install_signals=False),
+            env={runtime.ENV_RUNTIME_ROOT: self.tmpdir, net_mesh_probe.ENV_OPT_IN: "1"},
+        )
+        self.assertEqual(rep_over["status"], "STANDBY")
+        self.assertIn(net_mesh_probe.STANDBY_INVALID_DURATION, rep_over["reason"])
+
+    def test_net_mesh_soak_pass_and_failure_modes(self) -> None:
+        from deck.lab.net_mesh_probe import gates as mesh_gates
+        from deck.lab.net_mesh_probe import soak as mesh_soak
+
+        fake_diag = os.path.join(self.tmpdir, "diag")
+        Path(fake_diag).write_text("diag", encoding="utf-8")
+        out_dir = Path(self.tmpdir) / "out"
+        env = {runtime.ENV_RUNTIME_ROOT: self.tmpdir, net_mesh_probe.ENV_OPT_IN: "1"}
+
+        def fake_which(name: str) -> Optional[str]:
+            return f"/sbin/{name}" if name in ("ip", "tc", "wg", "bridge") else None
+
+        def _make_cmd_runner(trigger_route_reset: bool = False, trigger_qdisc_reset: bool = False):
+            route_calls = [0]
+            qdisc_calls = [0]
+
+            def fake_run(cmd: Sequence[str], _t: float) -> Tuple[int, str, str]:
+                if cmd[1:4] == ["addr", "show", "dev"]:
+                    return 0, "inet 10.77.77.2/24 scope global rndis0\n", ""
+                if cmd[1:4] == ["route", "show", "dev"]:
+                    route_calls[0] += 1
+                    if trigger_route_reset and route_calls[0] >= 3:
+                        return 0, "", ""
+                    return 0, "10.99.77.0/30 proto kernel scope link src 10.99.77.1\n", ""
+                if cmd[1:4] == ["qdisc", "show", "dev"]:
+                    qdisc_calls[0] += 1
+                    if trigger_qdisc_reset and qdisc_calls[0] >= 3:
+                        return 0, "qdisc noqueue 0: root refcnt 2\n", ""
+                    return 0, "qdisc htb 1: root refcnt 2 r2q 10 default 20\n", ""
+                if cmd[1:3] == ["link", "show"]:
+                    return 1, "", "does not exist"
+                if cmd[1:3] == ["netns", "list"]:
+                    return 0, "", ""
+                return 0, "", ""
+
+            return fake_run
+
+        def _run_case(
+            *,
+            rss_mb: float = 130.0,
+            p95_ms: float = 18.5,
+            oom_events: Optional[List[str]] = None,
+            route_reset: bool = False,
+            qdisc_reset: bool = False,
+            cold_reboot: bool = True,
+        ) -> Dict[str, Any]:
+            oom_seq = iter(
+                [
+                    {"accessible": True, "oom_events": [], "oom_count": 0},
+                    {
+                        "accessible": True,
+                        "oom_events": list(oom_events or []),
+                        "oom_count": len(oom_events or []),
+                    },
+                ]
+            )
+            clock_seq = iter([0.0, 1805.0])
+            cfg = probe.ProbeConfig(
+                stage2_active=True,
+                duration_s=1800,
+                diag_path=fake_diag,
+                install_signals=False,
+                enable_watchdog=False,
+            )
+            return mesh_soak.run_soak(
+                cfg,
+                interval_sec=900.0,
+                out_dir=out_dir,
+                cold_reboot_verified=cold_reboot,
+                env=env,
+                which_fn=fake_which,
+                run_cmd=_make_cmd_runner(route_reset, qdisc_reset),
+                netlink_probe_fn=lambda: {"available": True, "status": "OK", "reason": "OK"},
+                deck_probe_fn=lambda **_kw: {"status": "OK", "reachable": True, "healthy": True},
+                wg_runner=lambda **_kw: {"status": "VERIFIED", "reason": "OK"},
+                htb_runner=lambda **_kw: {
+                    "status": "VERIFIED",
+                    "reason": "OK",
+                    "shaped": {"status": "OK", "rtt_ms": {"p95": p95_ms}},
+                },
+                htb_phase_runner=lambda **_kw: {
+                    "status": "OK",
+                    "reason": "OK",
+                    "rtt_ms": {"min": 1.0, "p50": 5.0, "p95": p95_ms, "max": p95_ms},
+                },
+                rss_fn=lambda: {
+                    "ts": "2027-01-01T00:00:00Z",
+                    "total_rss_mb": rss_mb,
+                    "tracked_pids": {
+                        "deck_server.py": [11],
+                        "rf_collector.py": [12],
+                        "lte_watch.py": [13],
+                    },
+                },
+                oom_fn=lambda: next(oom_seq),
+                sleep_fn=lambda _s: None,
+                clock_fn=lambda: next(clock_seq),
+            )
+
+        # 1. Passing 1800s soak
+        rep_ok = _run_case()
+        self.assertEqual(rep_ok["status"], "PASS")
+        self.assertTrue((out_dir / "latest_soak.json").is_file())
+        self.assertEqual(mesh_gates.evaluate_gate_2(out_dir)["status"], "PASS")
+
+        # Write passing Gate 1 probe report -> CLI exits 0
+        runtime.write_json_atomic(
+            out_dir / "net_mesh_probe_report.json",
+            {
+                "status": "VERIFIED",
+                "stage2": {
+                    "wireguard": {"status": "VERIFIED"},
+                    "htb_qos": {
+                        "status": "VERIFIED",
+                        "shaped": {"rtt_ms": {"p95": 19.0}},
+                    },
+                },
+                "teardown": {"verification": {"clean": True}},
+                "non_interference": {"interference_detected": False},
+            },
+        )
+        self.assertEqual(mesh_gates.main(["--out-dir", str(out_dir), "--json"]), 0)
+
+        # 2. Android netd route reset -> FAIL & gates CLI exits 1
+        rep_route = _run_case(route_reset=True)
+        self.assertEqual(rep_route["status"], "FAIL")
+        self.assertGreater(rep_route["netd_route_resets"], 0)
+        self.assertEqual(mesh_gates.main(["--out-dir", str(out_dir), "--json"]), 1)
+
+        # 3. Android netd qdisc reset -> FAIL
+        rep_qdisc = _run_case(qdisc_reset=True)
+        self.assertEqual(rep_qdisc["status"], "FAIL")
+        self.assertGreater(rep_qdisc["netd_qdisc_resets"], 0)
+
+        # 4. Shaped p95 >= 100.0 ms -> FAIL
+        rep_p95 = _run_case(p95_ms=105.0)
+        self.assertEqual(rep_p95["status"], "FAIL")
+        self.assertIn("p95", rep_p95["reason"])
+
+        # 5. RSS >= 350 MB -> FAIL
+        rep_rss = _run_case(rss_mb=355.0)
+        self.assertEqual(rep_rss["status"], "FAIL")
+        self.assertIn("RSS", rep_rss["reason"])
+
+        # 6. OOM detected -> FAIL
+        rep_oom = _run_case(oom_events=["Out of memory: Killed process 42"])
+        self.assertEqual(rep_oom["status"], "FAIL")
+        self.assertEqual(rep_oom["new_oom_count"], 1)
+
+
 if __name__ == "__main__":
     unittest.main()

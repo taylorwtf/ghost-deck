@@ -34,10 +34,12 @@ from . import (
     EXPECTED_RNDIS_IFACE,
     EXPECTED_SSH_PORT,
     FORBIDDEN_QDISC_PREFIXES,
+    GRADUATION_CRITERIA,
     STANDBY_BENCHMARK_ROUTE_MISMATCH,
     STANDBY_BENCHMARK_TARGET_UNREACHABLE,
     STANDBY_BINARY_MISSING,
     STANDBY_HTB_COUNTERS_ZERO,
+    STANDBY_HTB_P95_EXCEEDED,
     STANDBY_HTB_SETUP_FAILED,
     STANDBY_INTERFACE_PROTECTED,
     STANDBY_PERMISSION_DENIED,
@@ -798,6 +800,9 @@ def run_htb_stage2(
     control_url: str = f"http://{_DEFAULT_WG_PEER_IP}:{EXPECTED_DECK_PORT}/api/meta",
     bulk_url: Optional[str] = None,
     samples: int = 10,
+    max_control_p95_ms: float = float(
+        GRADUATION_CRITERIA["max_control_api_p95_ms_under_bulk_load"]
+    ),
     peer_iface: Optional[str] = None,
     peer_netns: Optional[str] = None,
     which_fn: Callable[[str], Optional[str]] = shutil.which,
@@ -1045,6 +1050,28 @@ def run_htb_stage2(
             verify_htb_class_counters(peer_class_stats, min_bulk_bytes=min_bulk_bytes)
         )
 
+    # Verify shaped control-plane p95 latency stays strictly below max_control_p95_ms (100.0 ms).
+    p95_ok = True
+    shaped_p95_ms: Optional[float] = None
+    if isinstance(shaped, dict) and "rtt_ms" in shaped:
+        raw_rtt = shaped.get("rtt_ms")
+        raw_p95 = raw_rtt.get("p95") if isinstance(raw_rtt, dict) else None
+        if (
+            isinstance(raw_p95, (int, float))
+            and not isinstance(raw_p95, bool)
+            and math.isfinite(float(raw_p95))
+        ):
+            shaped_p95_ms = float(raw_p95)
+            p95_ok = shaped_p95_ms < max_control_p95_ms
+        else:
+            p95_ok = False
+
+    p95_verification = {
+        "passed": p95_ok,
+        "shaped_p95_ms": shaped_p95_ms,
+        "max_control_p95_ms": max_control_p95_ms,
+    }
+
     if shaped.get("status") != "OK":
         overall_status = "STANDBY"
         overall_reason = shaped.get("reason", "STANDBY")
@@ -1054,6 +1081,12 @@ def run_htb_stage2(
     elif peer_iface is not None and not peer_counters_ok:
         overall_status = "STANDBY"
         overall_reason = peer_counters_reason
+    elif not p95_ok:
+        overall_status = "FAIL"
+        overall_reason = (
+            f"{STANDBY_HTB_P95_EXCEEDED}:"
+            f"{shaped_p95_ms}ms_ge_{max_control_p95_ms}ms"
+        )
     else:
         overall_status = "VERIFIED"
         overall_reason = "OK"
@@ -1067,6 +1100,7 @@ def run_htb_stage2(
         "route_validation": route_validation,
         "unshaped": unshaped,
         "shaped": shaped,
+        "p95_verification": p95_verification,
         "tc_class_stats": class_stats,
         "class_counter_verification": counter_summary,
         "peer_tc_class_stats": peer_class_stats,

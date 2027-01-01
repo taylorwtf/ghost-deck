@@ -1877,5 +1877,291 @@ class TestSelfHealingRecoveryAndGates(unittest.TestCase):
                     )
 
 
+class TestGnssSoakAndGates(unittest.TestCase):
+    def _make_fake_capture_factory(
+        self,
+        *,
+        state: str = STATE_LIVE_USB_NMEA,
+        fix_count: int = 25,
+    ):
+        class _FakeCapture:
+            def __init__(self, **_kw: Any) -> None:
+                self.last_state = state
+                self.fix_count = fix_count
+
+            def request_stop(self) -> None:
+                pass
+
+            def run(
+                self,
+                duration_seconds: Optional[float] = None,
+                install_signals: bool = False,
+            ) -> Dict[str, Any]:
+                return {"state": self.last_state, "fix_count": self.fix_count}
+
+        return lambda **kw: _FakeCapture(**kw)
+
+    def _stable_sample(self, rss_mb: float = 120.5) -> Dict[str, Any]:
+        return {
+            "ts": "2027-01-01T00:00:00Z",
+            "total_rss_mb": rss_mb,
+            "lab_rss_mb": 14.0,
+            "process_count": 4,
+            "tracked_pids": {
+                "deck_server.py": [101],
+                "rf_collector.py": [102],
+                "lte_watch.py": [103],
+            },
+        }
+
+    def test_gnss_soak_opt_in_and_lock_guards(self) -> None:
+        from deck.lab.gnss_probe import soak as gnss_soak
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out"
+            rep_no_opt = gnss_soak.run_soak(
+                duration_sec=1200.0,
+                interval_sec=0.0,
+                out_dir=out_dir,
+                env={},
+                install_signals=False,
+            )
+            self.assertEqual(rep_no_opt["status"], STATE_STANDBY_OPT_IN_DISABLED)
+            self.assertFalse((out_dir / "latest_soak.json").exists())
+
+            lock_path = out_dir / "gnss_probe.lock"
+            fd = acquire_exclusive_lock(lock_path)
+            self.assertIsNotNone(fd)
+            try:
+                rep_locked = gnss_soak.run_soak(
+                    duration_sec=1200.0,
+                    interval_sec=0.0,
+                    out_dir=out_dir,
+                    env={ENV_OPT_IN: "1"},
+                    install_signals=False,
+                )
+                self.assertEqual(rep_locked["status"], STATE_STANDBY_LOCK_CONTENTION)
+            finally:
+                release_exclusive_lock(fd)
+
+    def test_gnss_soak_pass_duration_rss_oom_restarts_and_zero_mock(self) -> None:
+        from deck.lab.gnss_probe import gates as gnss_gates
+        from deck.lab.gnss_probe import soak as gnss_soak
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out"
+            ticks = iter([0.0, 1205.0])
+            rep = gnss_soak.run_soak(
+                duration_sec=1200.0,
+                interval_sec=0.0,
+                out_dir=out_dir,
+                env={ENV_OPT_IN: "1"},
+                capture_factory=self._make_fake_capture_factory(),
+                sample_fn=lambda: self._stable_sample(140.0),
+                oom_fn=lambda: {"accessible": True, "oom_events": [], "oom_count": 0},
+                sleep_fn=lambda _s: None,
+                clock_fn=lambda: next(ticks),
+                install_signals=False,
+            )
+            self.assertEqual(rep["status"], "PASS")
+            self.assertTrue((out_dir / "latest_soak.json").is_file())
+            g2 = gnss_gates.evaluate_gate_2(out_dir)
+            self.assertEqual(g2["status"], "PASS")
+
+            # Short soak duration fails both soak and Gate 2.
+            ticks_short = iter([0.0, 300.0])
+            rep_short = gnss_soak.run_soak(
+                duration_sec=1200.0,
+                interval_sec=0.0,
+                out_dir=out_dir,
+                env={ENV_OPT_IN: "1"},
+                capture_factory=self._make_fake_capture_factory(),
+                sample_fn=lambda: self._stable_sample(140.0),
+                oom_fn=lambda: {"accessible": True, "oom_events": [], "oom_count": 0},
+                sleep_fn=lambda _s: None,
+                clock_fn=lambda: next(ticks_short),
+                install_signals=False,
+            )
+            self.assertEqual(rep_short["status"], "FAIL")
+            self.assertEqual(gnss_gates.evaluate_gate_2(out_dir)["status"], "FAIL")
+
+            # Peak RSS >= 350 MB fails.
+            ticks_rss = iter([0.0, 1205.0])
+            rep_rss = gnss_soak.run_soak(
+                duration_sec=1200.0,
+                interval_sec=0.0,
+                out_dir=out_dir,
+                env={ENV_OPT_IN: "1"},
+                capture_factory=self._make_fake_capture_factory(),
+                sample_fn=lambda: self._stable_sample(360.0),
+                oom_fn=lambda: {"accessible": True, "oom_events": [], "oom_count": 0},
+                sleep_fn=lambda _s: None,
+                clock_fn=lambda: next(ticks_rss),
+                install_signals=False,
+            )
+            self.assertEqual(rep_rss["status"], "FAIL")
+            self.assertIn("RSS", rep_rss["reason"])
+
+            # OOM event detected fails.
+            oom_seq = iter(
+                [
+                    {"accessible": True, "oom_events": [], "oom_count": 0},
+                    {
+                        "accessible": True,
+                        "oom_events": ["Out of memory: Killed process 999 (python3)"],
+                        "oom_count": 1,
+                    },
+                ]
+            )
+            ticks_oom = iter([0.0, 1205.0])
+            rep_oom = gnss_soak.run_soak(
+                duration_sec=1200.0,
+                interval_sec=0.0,
+                out_dir=out_dir,
+                env={ENV_OPT_IN: "1"},
+                capture_factory=self._make_fake_capture_factory(),
+                sample_fn=lambda: self._stable_sample(140.0),
+                oom_fn=lambda: next(oom_seq),
+                sleep_fn=lambda _s: None,
+                clock_fn=lambda: next(ticks_oom),
+                install_signals=False,
+            )
+            self.assertEqual(rep_oom["status"], "FAIL")
+            self.assertEqual(rep_oom["new_oom_count"], 1)
+
+            # Production daemon restart fails.
+            sample_seq = iter(
+                [
+                    self._stable_sample(140.0),
+                    {
+                        "ts": "2027-01-01T00:05:00Z",
+                        "total_rss_mb": 141.0,
+                        "lab_rss_mb": 14.0,
+                        "process_count": 4,
+                        "tracked_pids": {
+                            "deck_server.py": [999],
+                            "rf_collector.py": [102],
+                            "lte_watch.py": [103],
+                        },
+                    },
+                ]
+            )
+            ticks_rst = iter([0.0, 1205.0])
+            rep_rst = gnss_soak.run_soak(
+                duration_sec=1200.0,
+                interval_sec=0.0,
+                out_dir=out_dir,
+                env={ENV_OPT_IN: "1"},
+                capture_factory=self._make_fake_capture_factory(),
+                sample_fn=lambda: next(sample_seq),
+                oom_fn=lambda: {"accessible": True, "oom_events": [], "oom_count": 0},
+                sleep_fn=lambda _s: None,
+                clock_fn=lambda: next(ticks_rst),
+                install_signals=False,
+            )
+            self.assertEqual(rep_rst["status"], "FAIL")
+            self.assertEqual(rep_rst["production_restarts"]["deck_server.py"], 1)
+
+            # Hardware absent (ZERO-MOCK) never passes.
+            ticks_hw = iter([0.0, 1205.0])
+            rep_hw = gnss_soak.run_soak(
+                duration_sec=1200.0,
+                interval_sec=0.0,
+                out_dir=out_dir,
+                env={ENV_OPT_IN: "1"},
+                capture_factory=self._make_fake_capture_factory(
+                    state=STATE_STANDBY_NO_USB_SERIAL, fix_count=0
+                ),
+                sample_fn=lambda: self._stable_sample(140.0),
+                oom_fn=lambda: {"accessible": True, "oom_events": [], "oom_count": 0},
+                sleep_fn=lambda _s: None,
+                clock_fn=lambda: next(ticks_hw),
+                install_signals=False,
+            )
+            self.assertEqual(rep_hw["status"], "INCONCLUSIVE")
+
+    def test_gnss_gates_cli_exit_codes(self) -> None:
+        from deck.lab.gnss_probe import gates as gnss_gates
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out"
+            out_dir.mkdir()
+            # Empty dir -> exit 1
+            self.assertEqual(gnss_gates.main(["--out-dir", str(out_dir), "--json"]), 1)
+
+            # Populate passing Gate 1, Gate 2, Gate 3 artifacts -> exit 0
+            records = [
+                {
+                    "ts": 1700000000.0 + i,
+                    "utc_time": f"2027-01-01T00:00:{i:02d}Z",
+                    "state": STATE_LIVE_USB_NMEA,
+                    "fix_valid": True,
+                    "fix_quality": 1,
+                    "lat": 37.7749,
+                    "lon": -122.4194,
+                    "alt": 15.0,
+                    "sats": 8,
+                    "cn0": 35.0,
+                    "synthetic": False,
+                }
+                for i in range(12)
+            ]
+            (out_dir / "gnss_lab.jsonl").write_text(
+                "\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8"
+            )
+            events = [
+                {"event": "state_transition", "state": STATE_LIVE_USB_NMEA},
+                {"event": "state_transition", "state": STATE_STANDBY_NO_USB_SERIAL},
+                {"event": "state_transition", "state": STATE_LIVE_USB_NMEA},
+            ]
+            (out_dir / "events.jsonl").write_text(
+                "\n".join(json.dumps(e) for e in events) + "\n", encoding="utf-8"
+            )
+            write_json_atomic(
+                out_dir / "status.json",
+                {
+                    "state": STATE_LIVE_USB_NMEA,
+                    "synthetic_rows": 0,
+                    "lat": 37.7749,
+                    "lon": -122.4194,
+                    "alt": 15.0,
+                },
+            )
+            write_json_atomic(
+                out_dir / "modem_audit.json",
+                {
+                    "audit_mode": "READ_ONLY",
+                    "diag_opened": False,
+                    "synthetic_rows": 0,
+                    "qmi_loc": {"readiness": "STANDBY"},
+                    "diag_gnss": {
+                        "state": "STANDBY",
+                        "diag_busy": False,
+                        "probe_allowed_now": False,
+                        "log_codes": [
+                            {"code_int": 0x1476},
+                            {"code_int": 0x1477},
+                            {"code_int": 0x1478},
+                        ],
+                    },
+                },
+            )
+            write_json_atomic(
+                out_dir / "latest_soak.json",
+                {
+                    "status": "PASS",
+                    "elapsed_sec": 1205.0,
+                    "peak_total_rss_mb": 140.0,
+                    "new_oom_events": [],
+                    "production_restarts": {
+                        "deck_server.py": 0,
+                        "rf_collector.py": 0,
+                        "lte_watch.py": 0,
+                    },
+                },
+            )
+            self.assertEqual(gnss_gates.main(["--out-dir", str(out_dir), "--json"]), 0)
+
+
 if __name__ == "__main__":
     unittest.main()

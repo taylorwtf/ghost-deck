@@ -17,6 +17,7 @@ import threading
 import time
 import tty
 import unittest
+from pathlib import Path
 from unittest import mock
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -1450,6 +1451,149 @@ class TestModemCtrlProbe(unittest.TestCase):
         )
         with self.assertRaises(TimeoutError):
             timeout_session.query_dms_operating_mode(active_cid)
+
+
+class TestModemCtrlSoakAndGates(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.mkdtemp(prefix="modem_ctrl_soak_test_")
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def test_modem_ctrl_soak_pass_failure_counters_and_gates_cli(self) -> None:
+        from deck.lab.modem_ctrl_probe import gates as modem_gates
+        from deck.lab.modem_ctrl_probe import soak as modem_soak
+        from deck.lab.runtime import write_json_atomic
+
+        out_dir = Path(self.tmpdir) / "out"
+        out_dir.mkdir()
+        env = {pkg.ENV_OPT_IN: "1"}
+
+        # Opt-in disabled -> STANDBY_OPT_IN_REQUIRED
+        rep_no_opt = modem_soak.run_soak(
+            duration_sec=1800.0,
+            interval_sec=900.0,
+            out_dir=out_dir,
+            env={},
+            install_signals=False,
+        )
+        self.assertEqual(rep_no_opt["status"], pkg.STANDBY_OPT_IN_REQUIRED)
+
+        def _run_case(
+            *,
+            rss_mb: float = 125.0,
+            rild_pid_seq: Sequence[int] = (501, 501, 501),
+            qmuxd_pid_seq: Sequence[int] = (502, 502, 502),
+            diag_holder_seq: Sequence[List[Dict[str, object]]] = (
+                [{"pid": 700, "comm": "lte_watch.py"}],
+                [{"pid": 700, "comm": "lte_watch.py"}],
+                [{"pid": 700, "comm": "lte_watch.py"}],
+            ),
+            oom_events: Optional[List[str]] = None,
+            verified: bool = True,
+            duration_sec: float = 1800.0,
+            cold_reboot: bool = True,
+        ) -> Dict[str, Any]:
+            idx = [0]
+            oom_seq = iter(
+                [
+                    {"accessible": True, "oom_events": [], "oom_count": 0},
+                    {
+                        "accessible": True,
+                        "oom_events": list(oom_events or []),
+                        "oom_count": len(oom_events or []),
+                    },
+                ]
+            )
+            clock_seq = iter([0.0, duration_sec + 2.0])
+
+            def _rss():
+                i = min(idx[0], len(rild_pid_seq) - 1)
+                return {
+                    "ts": "2027-01-01T00:00:00Z",
+                    "total_rss_mb": rss_mb,
+                    "modem_pids": {"rild": [rild_pid_seq[i]], "qmuxd": [qmuxd_pid_seq[i]]},
+                    "tracked_pids": {
+                        "deck_server.py": [101],
+                        "rf_collector.py": [102],
+                        "lte_watch.py": [700],
+                    },
+                }
+
+            def _diag():
+                i = min(idx[0], len(diag_holder_seq) - 1)
+                idx[0] += 1
+                return list(diag_holder_seq[i])
+
+            return modem_soak.run_soak(
+                probe.ProbeConfig(
+                    lockfile=str(out_dir / "modem_ctrl_lab.lock"),
+                    report_path=str(out_dir / "modem_ctrl_lab_report.json"),
+                ),
+                duration_sec=duration_sec,
+                interval_sec=900.0,
+                out_dir=out_dir,
+                cold_reboot_soak_verified=cold_reboot,
+                env=env,
+                probe_runner=lambda _c: (
+                    0,
+                    {
+                        "status": "PASS" if verified else pkg.STANDBY_NODE_ABSENT,
+                        "verified_channels": ["/dev/smdcntl0"] if verified else [],
+                    },
+                ),
+                rss_fn=_rss,
+                diag_holder_fn=_diag,
+                oom_fn=lambda: next(oom_seq),
+                sleep_fn=lambda _s: None,
+                clock_fn=lambda: next(clock_seq),
+                install_signals=False,
+            )
+
+        # 1. Passing 30-min soak + Gate 1 report -> gates CLI exits 0
+        rep_ok = _run_case()
+        self.assertEqual(rep_ok["status"], "PASS")
+        self.assertTrue((out_dir / "latest_soak.json").is_file())
+        write_json_atomic(
+            out_dir / "modem_ctrl_lab_report.json",
+            {
+                "status": "PASS",
+                "verified_channels": ["/dev/smdcntl0"],
+                "synthetic_values": 0,
+            },
+        )
+        self.assertEqual(modem_gates.main(["--out-dir", str(out_dir), "--json"]), 0)
+
+        # 2. rild restart detected -> FAIL & gates CLI exits 1
+        rep_rild = _run_case(rild_pid_seq=(501, 501, 888))
+        self.assertEqual(rep_rild["status"], "FAIL")
+        self.assertEqual(rep_rild["rild_qmuxd_restarts"], 1)
+        self.assertEqual(modem_gates.main(["--out-dir", str(out_dir), "--json"]), 1)
+
+        # 3. /dev/diag holder disturbed -> FAIL
+        rep_diag = _run_case(
+            diag_holder_seq=(
+                [{"pid": 700, "comm": "lte_watch.py"}],
+                [],
+                [{"pid": 701, "comm": "lte_watch.py"}],
+            )
+        )
+        self.assertEqual(rep_diag["status"], "FAIL")
+        self.assertGreater(rep_diag["diag_interference_events"], 0)
+
+        # 4. Peak RSS >= 350 MB -> FAIL
+        rep_rss = _run_case(rss_mb=351.0)
+        self.assertEqual(rep_rss["status"], "FAIL")
+        self.assertIn("RSS", rep_rss["reason"])
+
+        # 5. OOM event -> FAIL
+        rep_oom = _run_case(oom_events=["Out of memory: Killed process 501 (rild)"])
+        self.assertEqual(rep_oom["status"], "FAIL")
+        self.assertEqual(rep_oom["new_oom_count"], 1)
+
+        # 6. Short duration fails Gate 2
+        _run_case(duration_sec=600.0)
+        self.assertEqual(modem_gates.evaluate_gate_2(out_dir)["status"], "FAIL")
 
 
 if __name__ == "__main__":

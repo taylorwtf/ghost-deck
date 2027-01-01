@@ -21,19 +21,24 @@ import sys
 from typing import Dict, Tuple
 
 try:
-    from deck.lab.runtime import lab_runtime_path
+    from deck.lab.runtime import lab_runtime_dir, lab_runtime_path
 except ImportError:  # pragma: no cover - direct script execution inside chroot
     _lab_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     if _lab_dir not in sys.path:
         sys.path.append(_lab_dir)
-    from runtime import lab_runtime_path  # type: ignore
+    from runtime import lab_runtime_dir, lab_runtime_path  # type: ignore
 
 # Opt-in environment variable gating Stage 2 active I/O.
 ENV_OPT_IN = "DECK_LAB_MODEM_PROBE"
 
 # Default TB-X704V Ghost Deck lab paths.
+DEFAULT_OUT_DIR = str(lab_runtime_dir("modem_ctrl_probe"))
 DEFAULT_LOCKFILE = str(lab_runtime_path("modem_ctrl_probe", "modem_ctrl_lab.lock"))
+DEFAULT_SOAK_LOCKFILE = str(lab_runtime_path("modem_ctrl_probe", "modem_ctrl_soak.lock"))
 DEFAULT_REPORT_PATH = str(lab_runtime_path("modem_ctrl_probe", "modem_ctrl_lab_report.json"))
+DEFAULT_SOAK_REPORT_PATH = str(lab_runtime_path("modem_ctrl_probe", "latest_soak.json"))
+RSS_BUDGET_MB = 350.0
+SOAK_DURATION_S = 30 * 60  # 1800 seconds
 
 # Default Stage 1 passive inventory glob patterns.
 DEFAULT_SMD_GLOBS: Tuple[str, ...] = (
@@ -109,16 +114,21 @@ GRADUATION_CRITERIA: Dict[str, object] = {
 __all__ = [
     "DEFAULT_AT_TIMEOUT",
     "DEFAULT_LOCKFILE",
+    "DEFAULT_OUT_DIR",
     "DEFAULT_QMI_TIMEOUT",
     "DEFAULT_QMUX_SOCKET_GLOBS",
     "DEFAULT_REPORT_PATH",
     "DEFAULT_SMD_AT_PORTS",
     "DEFAULT_SMD_GLOBS",
+    "DEFAULT_SOAK_LOCKFILE",
+    "DEFAULT_SOAK_REPORT_PATH",
     "ENV_OPT_IN",
     "GRADUATION_CRITERIA",
     "PROTECTED_HOLDER_NAMES",
     "READONLY_AT_ALLOWLIST",
     "READONLY_AT_COMMANDS",
+    "RSS_BUDGET_MB",
+    "SOAK_DURATION_S",
     "STANDBY_LOCK_CONTENDED",
     "STANDBY_NODE_ABSENT",
     "STANDBY_NODE_BUSY",

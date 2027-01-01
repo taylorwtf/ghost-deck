@@ -175,16 +175,20 @@ def is_env_opt_in_enabled(env: Optional[Mapping[str, str]] = None) -> bool:
     return source.get(ENV_OPT_IN, "").strip() == "1"
 
 
-def validate_duration(duration_s: float) -> Tuple[bool, str]:
-    """Validate deadman duration is strictly within 1..300 seconds."""
+def validate_duration(
+    duration_s: float,
+    *,
+    max_duration_s: float = MAX_DURATION_S,
+) -> Tuple[bool, str]:
+    """Validate deadman duration is strictly within ``MIN_DURATION_S..max_duration_s``."""
     try:
         val = float(duration_s)
     except (TypeError, ValueError):
         return False, f"{STANDBY_INVALID_DURATION}:non_numeric"
-    if val < MIN_DURATION_S or val > MAX_DURATION_S:
+    if val < MIN_DURATION_S or val > max_duration_s:
         return (
             False,
-            f"{STANDBY_INVALID_DURATION}:must_be_between_{MIN_DURATION_S}_and_{MAX_DURATION_S}s",
+            f"{STANDBY_INVALID_DURATION}:must_be_between_{MIN_DURATION_S}_and_{int(max_duration_s)}s",
         )
     return True, "OK"
 

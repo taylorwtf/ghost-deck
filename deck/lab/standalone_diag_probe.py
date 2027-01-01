@@ -38,13 +38,26 @@ import sys
 import tempfile
 import threading
 import time
-from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from collections import Counter
+from pathlib import Path
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
 try:
+    from deck.lab.gates import (
+        as_non_negative_int as _as_non_negative_int,
+        assemble_gate_report as _assemble_gate_report,
+        evaluate_soak_gate as _evaluate_soak_gate,
+        is_strict_true as _is_strict_true,
+    )
     from deck.lab.runtime import (
+        JSON_LOAD_MISSING as _JSON_LOAD_MISSING,
+        JSON_LOAD_OK as _JSON_LOAD_OK,
         acquire_exclusive_lock,
         is_opt_in_enabled as _runtime_is_opt_in_enabled,
+        lab_runtime_dir,
         lab_runtime_path,
+        load_json_with_status as _load_json_with_status,
+        measure_pipeline_rss_mb as _runtime_measure_pipeline_rss_mb,
         release_exclusive_lock,
         write_json_atomic as _runtime_write_json_atomic,
     )
@@ -52,10 +65,21 @@ except ImportError:  # pragma: no cover - direct script execution inside chroot
     _lab_dir = os.path.dirname(os.path.abspath(__file__))
     if _lab_dir not in sys.path:
         sys.path.insert(0, _lab_dir)
+    from gates import (  # type: ignore
+        as_non_negative_int as _as_non_negative_int,
+        assemble_gate_report as _assemble_gate_report,
+        evaluate_soak_gate as _evaluate_soak_gate,
+        is_strict_true as _is_strict_true,
+    )
     from runtime import (  # type: ignore
+        JSON_LOAD_MISSING as _JSON_LOAD_MISSING,
+        JSON_LOAD_OK as _JSON_LOAD_OK,
         acquire_exclusive_lock,
         is_opt_in_enabled as _runtime_is_opt_in_enabled,
+        lab_runtime_dir,
         lab_runtime_path,
+        load_json_with_status as _load_json_with_status,
+        measure_pipeline_rss_mb as _runtime_measure_pipeline_rss_mb,
         release_exclusive_lock,
         write_json_atomic as _runtime_write_json_atomic,
     )
@@ -63,8 +87,10 @@ except ImportError:  # pragma: no cover - direct script execution inside chroot
 # Default paths and constants matching the TB-X704V Ghost Deck layout.
 ENV_OPT_IN = "DECK_LAB_STANDALONE_DIAG"
 DEFAULT_DIAG_PATH = "/dev/diag"
+DEFAULT_OUT_DIR = str(lab_runtime_dir("standalone_diag_probe"))
 DEFAULT_LOCKFILE = str(lab_runtime_path("standalone_diag_probe", "diag_lab.lock"))
 DEFAULT_REPORT_PATH = str(lab_runtime_path("standalone_diag_probe", "diag_lab_report.json"))
+DEFAULT_SOAK_REPORT_PATH = str(lab_runtime_path("standalone_diag_probe", "latest_soak.json"))
 DEFAULT_BRIDGE_DST = "/data/adb/edge-core/run/adb_bridge_lab"
 DEFAULT_RING_DIR = str(lab_runtime_path("standalone_diag_probe", "ring"))
 DEFAULT_RING_CAP_BYTES = 50 * 1024 * 1024  # 50 MB hard cap
@@ -123,6 +149,29 @@ GRADUATION_CRITERIA: Dict[str, object] = {
     ],
 }
 
+MIN_SOAK_DURATION_SEC = float(GRADUATION_CRITERIA["min_untethered_capture_minutes"]) * 60.0
+MAX_EIO_EINVAL_ERRORS = int(GRADUATION_CRITERIA["max_eio_einval_errors"])
+RSS_BUDGET_MB = float(GRADUATION_CRITERIA["max_rss_mb"])
+
+_EIO_EINVAL_RE = re.compile(
+    r"\b(?:EIO|EINVAL)\b|Input/output error|Invalid argument|errno\s*[:=]\s*(?:5|22)\b",
+    re.IGNORECASE,
+)
+_OOM_RE = re.compile(r"(out of memory|oom-killer|killed process)", re.IGNORECASE)
+_MAX_EIO_EXCERPTS = 20
+_MAX_OOM_EVENTS = 20
+_MAX_RSS_SAMPLES = 240
+_DIAG_RSS_PATTERNS: Tuple[str, ...] = (
+    "deck_server",
+    "rf_collector",
+    "rf_watchdog",
+    "lte_watch",
+    "lte_decode",
+    "qcsuper",
+    "adb_bridge",
+    "standalone_diag_probe",
+)
+
 _THIS_DIR = os.path.dirname(os.path.abspath(__file__))
 _DECK_DIR = os.path.dirname(_THIS_DIR)
 DEFAULT_BRIDGE_SRC = os.path.join(
@@ -173,10 +222,103 @@ class ProbeConfig:
     python_executable: str = sys.executable
     quiet: bool = False
     log_dir: Optional[str] = None
+    soak_mode: bool = False
+    soak_report_path: Optional[str] = None
+    rss_sample_interval_s: float = 5.0
+    cold_reboot_soak_verified: bool = False
 
 
 def _utc_iso() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def scan_text_for_eio_einval(
+    lines: Iterable[str],
+    max_excerpts: int = _MAX_EIO_EXCERPTS,
+) -> Tuple[int, List[str]]:
+    """Count EIO/EINVAL error lines and retain bounded excerpts."""
+    count = 0
+    excerpts: List[str] = []
+    for raw in lines:
+        text = raw.strip()
+        if not text:
+            continue
+        if _EIO_EINVAL_RE.search(text):
+            count += 1
+            if len(excerpts) < max_excerpts:
+                excerpts.append(text[:256])
+    return count, excerpts
+
+
+def scan_log_file_for_eio_einval(
+    log_path: str,
+    max_bytes: int = 20 * 1024 * 1024,
+) -> Tuple[int, List[str]]:
+    """Scan a QCSuper capture log file for EIO/EINVAL errors with a byte ceiling."""
+    if not log_path or os.path.islink(log_path) or not os.path.isfile(log_path):
+        return 0, []
+    count = 0
+    excerpts: List[str] = []
+    bytes_read = 0
+    try:
+        with open(log_path, "rb") as fh:
+            while bytes_read < max_bytes:
+                chunk = fh.readline(min(65536, max_bytes - bytes_read))
+                if not chunk:
+                    break
+                bytes_read += len(chunk)
+                line = chunk.decode("utf-8", "replace").strip()
+                if line and _EIO_EINVAL_RE.search(line):
+                    count += 1
+                    if len(excerpts) < _MAX_EIO_EXCERPTS:
+                        excerpts.append(line[:256])
+    except OSError:
+        pass
+    return count, excerpts
+
+
+def _check_dmesg_oom() -> Dict[str, Any]:
+    """Inspect kernel dmesg for OOM-killer events if accessible."""
+    try:
+        proc = subprocess.run(
+            ["dmesg"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return {"accessible": False, "oom_events": [], "oom_count": 0}
+        hits = [line.strip() for line in proc.stdout.splitlines() if _OOM_RE.search(line)]
+        return {"accessible": True, "oom_events": hits, "oom_count": len(hits)}
+    except (OSError, subprocess.SubprocessError):
+        return {"accessible": False, "oom_events": [], "oom_count": 0}
+
+
+def _compute_new_oom(
+    oom_pre: Mapping[str, Any],
+    oom_post: Mapping[str, Any],
+) -> Tuple[bool, int, List[str]]:
+    accessible = bool(oom_pre.get("accessible")) and bool(oom_post.get("accessible"))
+    if not accessible:
+        return False, 0, []
+    pre_events = list(oom_pre.get("oom_events") or [])
+    post_events = list(oom_post.get("oom_events") or [])
+    pre_count = (
+        int(oom_pre["oom_count"]) if oom_pre.get("oom_count") is not None else len(pre_events)
+    )
+    post_count = (
+        int(oom_post["oom_count"]) if oom_post.get("oom_count") is not None else len(post_events)
+    )
+    remaining = Counter(pre_events)
+    new_all: List[str] = []
+    for ev in post_events:
+        if remaining[ev] > 0:
+            remaining[ev] -= 1
+        else:
+            new_all.append(ev)
+    new_count = max(len(new_all), max(0, post_count - pre_count))
+    return True, new_count, new_all[-_MAX_OOM_EVENTS:]
 
 
 def _base_report(
@@ -1167,6 +1309,10 @@ class StandaloneDiagProbe:
         self,
         config: ProbeConfig,
         env: Optional[Dict[str, str]] = None,
+        *,
+        rss_fn: Optional[Callable[[], Tuple[float, Dict[str, float]]]] = None,
+        oom_fn: Callable[[], Dict[str, Any]] = _check_dmesg_oom,
+        clock_fn: Callable[[], float] = time.monotonic,
     ) -> None:
         self.config = config
         self.env = os.environ if env is None else env
@@ -1179,6 +1325,70 @@ class StandaloneDiagProbe:
             enabled=config.enable_iptables_guard,
         )
         self._captured_frames: Dict[str, object] = _empty_frame_stats()
+        self._rss_fn = rss_fn or (
+            lambda: _runtime_measure_pipeline_rss_mb(
+                proc_root=self.config.proc_root,
+                patterns=_DIAG_RSS_PATTERNS,
+            )
+        )
+        self._oom_fn = oom_fn
+        self._clock_fn = clock_fn
+        self._eio_lock = threading.Lock()
+        self._bridge_eio_einval_count: int = 0
+        self._bridge_eio_einval_lines: List[str] = []
+        self._qcsuper_eio_einval_count: int = 0
+        self._qcsuper_eio_einval_lines: List[str] = []
+        self._peak_total_rss_mb: float = 0.0
+        self._rss_samples: List[Dict[str, object]] = []
+
+    def _sample_rss(self) -> float:
+        try:
+            total_mb, per_proc = self._rss_fn()
+        except OSError:
+            return self._peak_total_rss_mb
+        val = round(float(total_mb), 2)
+        if val > self._peak_total_rss_mb:
+            self._peak_total_rss_mb = val
+        if len(self._rss_samples) < _MAX_RSS_SAMPLES:
+            self._rss_samples.append(
+                {
+                    "ts": _utc_iso(),
+                    "total_rss_mb": val,
+                    "process_count": len(per_proc),
+                }
+            )
+        return val
+
+    def _record_bridge_line(self, line: str) -> None:
+        if line and _EIO_EINVAL_RE.search(line):
+            with self._eio_lock:
+                self._bridge_eio_einval_count += 1
+                if len(self._bridge_eio_einval_lines) < _MAX_EIO_EXCERPTS:
+                    self._bridge_eio_einval_lines.append(line[:256])
+
+    def _eio_einval_summary(self) -> Dict[str, object]:
+        with self._eio_lock:
+            bridge_count = self._bridge_eio_einval_count
+            bridge_lines = list(self._bridge_eio_einval_lines)
+        qcsuper_count = self._qcsuper_eio_einval_count
+        qcsuper_lines = list(self._qcsuper_eio_einval_lines)
+        return {
+            "total": bridge_count + qcsuper_count,
+            "adb_bridge": bridge_count,
+            "qcsuper": qcsuper_count,
+            "adb_bridge_excerpts": bridge_lines,
+            "qcsuper_excerpts": qcsuper_lines,
+        }
+
+    def _resolve_soak_report_path(self) -> Optional[str]:
+        if self.config.soak_report_path:
+            return self.config.soak_report_path
+        if self.config.report_path:
+            return os.path.join(
+                os.path.dirname(os.path.abspath(self.config.report_path)),
+                os.path.basename(DEFAULT_SOAK_REPORT_PATH),
+            )
+        return DEFAULT_SOAK_REPORT_PATH
 
     def _register_child(self, proc: subprocess.Popen) -> None:
         with self._children_lock:
@@ -1234,6 +1444,7 @@ class StandaloneDiagProbe:
             try:
                 for raw_line in iter(proc.stdout.readline, b""):
                     line = raw_line.decode("utf-8", "replace").strip()
+                    self._record_bridge_line(line)
                     if DEFAULT_BRIDGE_READY_BANNER in line:
                         ready_event.set()
             except OSError:
@@ -1316,6 +1527,8 @@ class StandaloneDiagProbe:
         )
 
         self._captured_frames = _empty_frame_stats()
+        self._sample_rss()
+        last_rss_sample = time.monotonic()
         cwd = os.path.dirname(os.path.abspath(self.config.qcsuper_script))
         trimmed = 0
         deadline = time.monotonic() + self.config.capture_seconds
@@ -1393,6 +1606,12 @@ class StandaloneDiagProbe:
                         exclude_paths=active_paths,
                     )
                 if (
+                    self.config.rss_sample_interval_s >= 0
+                    and (time.monotonic() - last_rss_sample) >= self.config.rss_sample_interval_s
+                ):
+                    self._sample_rss()
+                    last_rss_sample = time.monotonic()
+                if (
                     self.config.ring_cap_bytes >= 0
                     and _paths_size_bytes(active_paths) > self.config.ring_cap_bytes
                 ):
@@ -1401,6 +1620,13 @@ class StandaloneDiagProbe:
                 time.sleep(0.2)
 
             terminate_process_group(proc)
+            self._sample_rss()
+            if log_path is not None:
+                log_eio_count, log_eio_lines = scan_log_file_for_eio_einval(log_path)
+                self._qcsuper_eio_einval_count += log_eio_count
+                for excerpt in log_eio_lines:
+                    if len(self._qcsuper_eio_einval_lines) < _MAX_EIO_EXCERPTS:
+                        self._qcsuper_eio_einval_lines.append(excerpt)
             self._captured_frames = merge_frame_stats(
                 self._captured_frames,
                 inspect_dlf_file(dlf_path),
@@ -1484,6 +1710,16 @@ class StandaloneDiagProbe:
             installed_signals = True
 
         try:
+            ts_start = _utc_iso()
+            t0 = self._clock_fn()
+            with self._eio_lock:
+                self._bridge_eio_einval_count = 0
+                self._bridge_eio_einval_lines = []
+            self._qcsuper_eio_einval_count = 0
+            self._qcsuper_eio_einval_lines = []
+            self._peak_total_rss_mb = 0.0
+            self._rss_samples = []
+
             # 3. Check for /dev/diag availability and production lte_watch.py contention.
             lte_pids, diag_pids = find_diag_conflicts(
                 diag_path=self.config.diag_path,
@@ -1569,6 +1805,7 @@ class StandaloneDiagProbe:
                 write_report(report, self.config.report_path)
                 return 0, report
 
+            oom_pre = self._oom_fn()
             bridge_cmd = list(self.config.bridge_cmd_prefix) + [staged_bin]
             bridge_proc = subprocess.Popen(
                 bridge_cmd,
@@ -1612,6 +1849,16 @@ class StandaloneDiagProbe:
             if self.config.efs_probe and not self._stop_event.is_set():
                 efs_result = self._run_readonly_efs_probe()
 
+            self._sample_rss()
+            oom_post = self._oom_fn()
+            dmesg_accessible, new_oom_count, new_oom_events = _compute_new_oom(
+                oom_pre, oom_post
+            )
+            elapsed_sec = round(max(0.0, self._clock_fn() - t0), 2)
+            eio_summary = self._eio_einval_summary()
+            eio_total = int(eio_summary["total"])
+            peak_rss_mb = round(self._peak_total_rss_mb, 2)
+
             if self._stop_event.is_set():
                 status = "STOPPED"
                 reason = "TERMINATED"
@@ -1622,9 +1869,34 @@ class StandaloneDiagProbe:
                     and int(frames["rrc_mib_0xb0c0"]) > 0
                     and int(frames["phy_rssi_0xb112"]) > 0
                 )
-                status = "PASS" if real_signal_ok else "FAIL"
-                reason = "REAL_SIGNAL_VERIFIED" if real_signal_ok else "MISSING_REAL_SIGNAL"
-                exit_code = 0 if real_signal_ok else 1
+                if not real_signal_ok:
+                    status = "FAIL"
+                    reason = "MISSING_REAL_SIGNAL"
+                    exit_code = 1
+                elif eio_total > MAX_EIO_EINVAL_ERRORS:
+                    status = "FAIL"
+                    reason = "EIO_EINVAL_ERRORS_DETECTED"
+                    exit_code = 1
+                elif peak_rss_mb >= RSS_BUDGET_MB:
+                    status = "FAIL"
+                    reason = "RSS_BUDGET_EXCEEDED"
+                    exit_code = 1
+                elif new_oom_count > 0:
+                    status = "FAIL"
+                    reason = "OOM_EVENTS_DETECTED"
+                    exit_code = 1
+                elif self.config.soak_mode and elapsed_sec < MIN_SOAK_DURATION_SEC:
+                    status = "FAIL"
+                    reason = "SOAK_DURATION_SHORT"
+                    exit_code = 1
+                elif self.config.soak_mode and not dmesg_accessible:
+                    status = "INCONCLUSIVE"
+                    reason = "DMESG_INACCESSIBLE"
+                    exit_code = 1
+                else:
+                    status = "PASS"
+                    reason = "REAL_SIGNAL_VERIFIED"
+                    exit_code = 0
 
             report = _base_report(status, reason, self.config)
             report["dms_info"] = dms_info
@@ -1632,6 +1904,20 @@ class StandaloneDiagProbe:
             report["efs_probe"] = efs_result
             report["exposure_guard"]["iptables_guard_active"] = guard_active
             report["bridge_freshness"] = bridge_freshness
+            report["elapsed_sec"] = elapsed_sec
+            report["soak_mode"] = self.config.soak_mode
+            report["eio_einval"] = eio_summary
+            report["rss"] = {
+                "peak_total_rss_mb": peak_rss_mb,
+                "budget_mb": RSS_BUDGET_MB,
+                "within_budget": peak_rss_mb < RSS_BUDGET_MB,
+                "samples_count": len(self._rss_samples),
+            }
+            report["oom"] = {
+                "dmesg_accessible": dmesg_accessible,
+                "new_oom_count": new_oom_count,
+                "new_oom_events": new_oom_events,
+            }
             ring_files = (
                 [
                     name
@@ -1649,6 +1935,34 @@ class StandaloneDiagProbe:
                 "trimmed": trimmed,
             }
             write_report(report, self.config.report_path)
+
+            soak_payload: Dict[str, object] = {
+                "schema_version": 1,
+                "ts_start": ts_start,
+                "ts_end": _utc_iso(),
+                "status": status,
+                "reason": reason,
+                "soak_mode": self.config.soak_mode,
+                "synthetic_frames": 0,
+                "rss_budget_mb": RSS_BUDGET_MB,
+                "peak_total_rss_mb": peak_rss_mb,
+                "duration_nominal_sec": round(float(self.config.capture_seconds), 2),
+                "elapsed_sec": elapsed_sec,
+                "dmesg_accessible": dmesg_accessible,
+                "new_oom_count": new_oom_count,
+                "new_oom_events": new_oom_events,
+                "eio_einval_errors": eio_total,
+                "eio_einval": eio_summary,
+                "dms_verified": bool(dms_info["verified"]),
+                "rrc_mib_0xb0c0": int(frames["rrc_mib_0xb0c0"]),
+                "phy_rssi_0xb112": int(frames["phy_rssi_0xb112"]),
+                "loopback_bind_verified": bool(bridge_freshness.get("verified")),
+                "cold_reboot_soak_verified": bool(self.config.cold_reboot_soak_verified),
+                "samples_count": len(self._rss_samples),
+                "samples": list(self._rss_samples),
+            }
+            soak_path = self._resolve_soak_report_path()
+            write_report(soak_payload, soak_path)
             return exit_code, report
         finally:
             self._cleanup_children()
@@ -1727,18 +2041,257 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Directory for per-window QCSuper capture logs (defaults to ring dir).",
     )
+    parser.add_argument(
+        "--soak",
+        action="store_true",
+        help=(
+            "Run in 30-minute soak mode enforcing GRADUATION_CRITERIA "
+            "(defaults --capture-seconds to 1800)."
+        ),
+    )
+    parser.add_argument(
+        "--soak-report-path",
+        default=None,
+        help=f"Override latest_soak.json path (default: {DEFAULT_SOAK_REPORT_PATH}).",
+    )
+    parser.add_argument(
+        "--cold-reboot-soak-verified",
+        action="store_true",
+        help="Record that cold reboot soak verification succeeded.",
+    )
+    parser.add_argument(
+        "--evaluate-gates",
+        action="store_true",
+        help="Evaluate standalone_diag_probe graduation gates using deck/lab/gates.py.",
+    )
+    parser.add_argument(
+        "--out-dir",
+        type=Path,
+        default=Path(DEFAULT_OUT_DIR),
+        help="Lab output directory to inspect when --evaluate-gates is set.",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit JSON gate report when --evaluate-gates is set.",
+    )
     return parser
+
+
+def evaluate_gate_1(out_dir: Path) -> Dict[str, Any]:
+    """Gate 1: Untethered DMS + LTE RRC/PHY real signal & loopback adb_bridge freshness."""
+    report_path = out_dir / os.path.basename(DEFAULT_REPORT_PATH)
+    load_res = _load_json_with_status(report_path)
+    if load_res.status == _JSON_LOAD_MISSING:
+        return {
+            "gate": 1,
+            "name": "untethered_real_signal_and_bridge_freshness",
+            "status": "PENDING",
+            "reason": f"no probe report found at {report_path}",
+        }
+    if load_res.status != _JSON_LOAD_OK or load_res.data is None:
+        return {
+            "gate": 1,
+            "name": "untethered_real_signal_and_bridge_freshness",
+            "status": "FAIL",
+            "reason": load_res.reason or f"invalid probe report at {report_path}",
+        }
+
+    report = load_res.data
+    dms = report.get("dms_info") if isinstance(report.get("dms_info"), dict) else {}
+    frames = report.get("frames") if isinstance(report.get("frames"), dict) else {}
+    freshness = (
+        report.get("bridge_freshness")
+        if isinstance(report.get("bridge_freshness"), dict)
+        else {}
+    )
+    eio = report.get("eio_einval") if isinstance(report.get("eio_einval"), dict) else {}
+
+    failures: List[str] = []
+    if report.get("status") != "PASS":
+        failures.append(f"probe status={report.get('status')!r} (expected 'PASS')")
+    if not _is_strict_true(dms.get("verified")):
+        failures.append("dms_info.verified is not True")
+    rrc = _as_non_negative_int(frames.get("rrc_mib_0xb0c0"))
+    phy = _as_non_negative_int(frames.get("phy_rssi_0xb112"))
+    if rrc is None or rrc <= 0:
+        failures.append(f"rrc_mib_0xb0c0={frames.get('rrc_mib_0xb0c0')!r} must be > 0")
+    if phy is None or phy <= 0:
+        failures.append(f"phy_rssi_0xb112={frames.get('phy_rssi_0xb112')!r} must be > 0")
+    if GRADUATION_CRITERIA.get("require_loopback_bind_patch") and not _is_strict_true(
+        freshness.get("verified")
+    ):
+        failures.append("bridge_freshness.verified is not True (loopback bind patch required)")
+    eio_total = _as_non_negative_int(eio.get("total"))
+    if eio_total is not None and eio_total > MAX_EIO_EINVAL_ERRORS:
+        failures.append(f"eio_einval.total={eio_total} > allowed {MAX_EIO_EINVAL_ERRORS}")
+
+    if failures:
+        return {
+            "gate": 1,
+            "name": "untethered_real_signal_and_bridge_freshness",
+            "status": "FAIL",
+            "reason": "; ".join(failures),
+        }
+
+    return {
+        "gate": 1,
+        "name": "untethered_real_signal_and_bridge_freshness",
+        "status": "PASS",
+        "reason": (
+            f"verified DMS + LTE frames (0xB0C0={rrc}, 0xB112={phy}), "
+            "loopback adb_bridge freshness, and 0 EIO/EINVAL errors"
+        ),
+    }
+
+
+def evaluate_gate_2(out_dir: Path) -> Dict[str, Any]:
+    """Gate 2: 30-min untethered soak (< 350 MB RSS, 0 OOM, 0 EIO/EINVAL errors)."""
+    soak_name = os.path.basename(DEFAULT_SOAK_REPORT_PATH)
+    base = _evaluate_soak_gate(
+        out_dir,
+        gate_number=2,
+        gate_name="soak_30m_rss_and_eio_einval_free",
+        soak_filename=soak_name,
+        min_duration_sec=MIN_SOAK_DURATION_SEC,
+        rss_budget_mb=RSS_BUDGET_MB,
+        use_nominal_duration=False,
+    )
+    if base["status"] == "PENDING":
+        return base
+
+    load_res = _load_json_with_status(out_dir / soak_name)
+    if load_res.status != _JSON_LOAD_OK or load_res.data is None:
+        return base
+    soak = load_res.data
+
+    domain_failures: List[str] = []
+    if base["status"] != "PASS":
+        domain_failures.append(str(base.get("reason") or "base soak gate failed"))
+
+    eio_errors = _as_non_negative_int(soak.get("eio_einval_errors"))
+    if eio_errors is None:
+        domain_failures.append("eio_einval_errors is missing or invalid in soak report")
+    elif eio_errors > MAX_EIO_EINVAL_ERRORS:
+        domain_failures.append(
+            f"eio_einval_errors {eio_errors} > allowed {MAX_EIO_EINVAL_ERRORS}"
+        )
+
+    if not _is_strict_true(soak.get("dms_verified")):
+        domain_failures.append("dms_verified is not True in soak report")
+    rrc = _as_non_negative_int(soak.get("rrc_mib_0xb0c0"))
+    phy = _as_non_negative_int(soak.get("phy_rssi_0xb112"))
+    if rrc is None or rrc <= 0:
+        domain_failures.append("rrc_mib_0xb0c0 must be > 0 in soak report")
+    if phy is None or phy <= 0:
+        domain_failures.append("phy_rssi_0xb112 must be > 0 in soak report")
+    if GRADUATION_CRITERIA.get("require_loopback_bind_patch") and not _is_strict_true(
+        soak.get("loopback_bind_verified")
+    ):
+        domain_failures.append("loopback_bind_verified is not True in soak report")
+
+    result = dict(base)
+    result["eio_einval_errors"] = eio_errors
+    if domain_failures:
+        result["status"] = "FAIL"
+        result["reason"] = "; ".join(domain_failures)
+    else:
+        result["status"] = "PASS"
+        result["reason"] = f"{base['reason']}; 0 EIO/EINVAL errors; loopback bind verified"
+    return result
+
+
+def evaluate_gate_3(out_dir: Path) -> Dict[str, Any]:
+    """Gate 3: Cold reboot soak test verified."""
+    if not GRADUATION_CRITERIA.get("require_cold_reboot_soak_test"):
+        return {
+            "gate": 3,
+            "name": "cold_reboot_soak_test",
+            "status": "PASS",
+            "reason": "cold reboot soak test not required by criteria",
+        }
+
+    soak_res = _load_json_with_status(out_dir / os.path.basename(DEFAULT_SOAK_REPORT_PATH))
+    if soak_res.status == _JSON_LOAD_OK and soak_res.data is not None:
+        if _is_strict_true(soak_res.data.get("cold_reboot_soak_verified")):
+            return {
+                "gate": 3,
+                "name": "cold_reboot_soak_test",
+                "status": "PASS",
+                "reason": "cold reboot soak verified in latest_soak.json",
+            }
+
+    reboot_path = out_dir / "cold_reboot_soak.json"
+    reboot_res = _load_json_with_status(reboot_path)
+    if reboot_res.status == _JSON_LOAD_MISSING:
+        return {
+            "gate": 3,
+            "name": "cold_reboot_soak_test",
+            "status": "PENDING",
+            "reason": f"cold reboot soak not verified (no {reboot_path})",
+        }
+    if reboot_res.status != _JSON_LOAD_OK or reboot_res.data is None:
+        return {
+            "gate": 3,
+            "name": "cold_reboot_soak_test",
+            "status": "FAIL",
+            "reason": reboot_res.reason or f"invalid {reboot_path}",
+        }
+    if reboot_res.data.get("status") == "PASS":
+        return {
+            "gate": 3,
+            "name": "cold_reboot_soak_test",
+            "status": "PASS",
+            "reason": f"cold reboot soak verified in {reboot_path.name}",
+        }
+    return {
+        "gate": 3,
+        "name": "cold_reboot_soak_test",
+        "status": "FAIL",
+        "reason": f"cold reboot soak artifact failed ({reboot_res.data.get('status')!r})",
+    }
+
+
+def evaluate_all_gates(out_dir: Path = Path(DEFAULT_OUT_DIR)) -> Dict[str, Any]:
+    g1 = evaluate_gate_1(out_dir)
+    g2 = evaluate_gate_2(out_dir)
+    g3 = evaluate_gate_3(out_dir)
+    targets = list(GRADUATION_CRITERIA["target_production_files"])  # type: ignore[arg-type]
+    return _assemble_gate_report(
+        out_dir,
+        [g1, g2, g3],
+        gate4_name="production_promotion",
+        ready_reason=(
+            "Gates 1-3 passed; eligible for production promotion into "
+            + ", ".join(targets)
+        ),
+        targets=targets,
+    )
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
+    if args.evaluate_gates:
+        result = evaluate_all_gates(args.out_dir)
+        if args.json:
+            print(json.dumps(result, indent=2, sort_keys=True))
+        else:
+            print(f"[STANDALONE-DIAG GATES] graduation_ready={result['graduation_ready']}")
+            for g in result["gates"]:
+                print(f"  Gate {g['gate']} ({g['name']}): {g['status']} — {g['reason']}")
+        return 0 if result["graduation_ready"] else 1
+
     efs_commands = (
         tuple(args.efs_commands)
         if args.efs_commands
         else ("device_info", "ls /")
     )
     prefix = tuple(shlex.split(args.bridge_cmd_prefix)) if args.bridge_cmd_prefix else ()
+    capture_seconds = args.capture_seconds
+    if args.soak and capture_seconds == DEFAULT_CAPTURE_SECONDS:
+        capture_seconds = MIN_SOAK_DURATION_SEC
+
     config = ProbeConfig(
         diag_path=args.diag_path,
         lockfile=args.lockfile,
@@ -1750,7 +2303,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         ring_cap_bytes=args.ring_cap_bytes,
         tcp_host=args.tcp_host,
         tcp_port=args.tcp_port,
-        capture_seconds=args.capture_seconds,
+        capture_seconds=capture_seconds,
         bridge_ready_timeout=args.bridge_ready_timeout,
         info_timeout=args.info_timeout,
         efs_timeout=args.efs_timeout,
@@ -1761,6 +2314,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         verify_bridge_freshness=not args.skip_bridge_freshness_check,
         quiet=args.quiet,
         log_dir=args.log_dir,
+        soak_mode=bool(args.soak),
+        soak_report_path=args.soak_report_path,
+        cold_reboot_soak_verified=bool(args.cold_reboot_soak_verified),
     )
     probe = StandaloneDiagProbe(config)
     code, report = probe.run()
