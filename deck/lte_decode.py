@@ -323,6 +323,7 @@ LTE_STATE = "/data/adb/edge-core/lte_state.json"
 RF_STATE = trusted_io.DEFAULT_RF_STATE_PATH
 STATE_F = "/data/adb/edge-core/decode_state.json"
 LOCK_F = None
+LOCK_PATH = "/root/deck/run/lte_decode.lock"
 CELLS_F = "/data/adb/edge-core/decoded_cells.json"
 MIB_F = "/data/adb/edge-core/mib_obs.json"
 PAGE_F = "/data/adb/edge-core/paging_obs.json"
@@ -1055,14 +1056,65 @@ def _decode_once_locked():
         "pages": pages,
     }
 
-def loop():
-    print("pycrate_ready:", ensure_pycrate(), flush=True)
-    while True:
+def acquire_lock(lock_path=None):
+    """Acquire a non-blocking kernel flock on lock_path and write the current PID."""
+    path = lock_path or os.environ.get("LTE_DECODE_LOCK_PATH", LOCK_PATH)
+    lock_dir = os.path.dirname(path)
+    if lock_dir:
+        if os.path.islink(lock_dir):
+            raise OSError(errno.ELOOP, "Refusing symlink lock directory", lock_dir)
+        os.makedirs(lock_dir, mode=0o700, exist_ok=True)
+        if os.path.islink(lock_dir):
+            raise OSError(errno.ELOOP, "Refusing symlink lock directory", lock_dir)
+        os.chmod(lock_dir, 0o700)
+
+    fd = os.open(path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, "Refusing non-regular lockfile", path)
+        os.fchmod(fd, 0o600)
         try:
-            decode_once()
-        except Exception as e:
-            print("loop_err", e, file=sys.stderr, flush=True)
-        time.sleep(120)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            if exc.errno in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
+                os.close(fd)
+                return None
+            raise
+
+        os.ftruncate(fd, 0)
+        os.lseek(fd, 0, os.SEEK_SET)
+        os.write(fd, ("%d\n" % os.getpid()).encode("ascii"))
+        return fd
+    except Exception:
+        os.close(fd)
+        raise
+
+
+def loop(lock_path=None):
+    target_lock = lock_path or os.environ.get("LTE_DECODE_LOCK_PATH", LOCK_PATH)
+    try:
+        lock_fd = acquire_lock(target_lock)
+    except OSError as exc:
+        print(
+            "[lte_decode] failed to open lockfile %s: %s" % (target_lock, exc),
+            file=sys.stderr,
+            flush=True,
+        )
+        sys.exit(1)
+    if lock_fd is None:
+        print("[lte_decode] another instance holds %s — exiting" % target_lock, flush=True)
+        sys.exit(0)
+    try:
+        print("pycrate_ready:", ensure_pycrate(), flush=True)
+        while True:
+            try:
+                decode_once()
+            except Exception as e:
+                print("loop_err", e, file=sys.stderr, flush=True)
+            time.sleep(120)
+    finally:
+        os.close(lock_fd)
 
 if __name__ == "__main__":
     if "--once" in sys.argv:

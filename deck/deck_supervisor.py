@@ -4,10 +4,11 @@
 # trust checks (zero steady-state shell forks).
 # Verifies REAL interpreter processes via /proc/*/cmdline so boot sh -c
 # wrappers can never mask a dead daemon (v1 sh bug, live-verified 2026-11-28).
-import json, math, os, shutil, signal, socket, stat, struct, subprocess, sys, tempfile, time
+import errno, fcntl, json, math, os, shutil, signal, socket, stat, struct, subprocess, sys, tempfile, time
 import urllib.request
 
 DECK = os.environ.get("DECK_DIR", "/root/deck")
+LOCK_PATH = "/root/deck/run/deck_supervisor.lock"
 LOG_DIR = os.environ.get("DECK_LOG_DIR", os.path.join(DECK, "logs"))
 LOG = os.environ.get("DECK_LOG_FILE", os.path.join(LOG_DIR, "deck.log"))
 KMSG = os.environ.get("DECK_KMSG", "/dev/kmsg")
@@ -1122,6 +1123,81 @@ def _run_android_cmd(cmd, timeout=None, env=None, max_stderr=ANDROID_CMD_MAX_STD
                 pass
 
 
+def acquire_lock(lock_path=None):
+    """Acquire a non-blocking kernel flock on lock_path and write the current PID.
+
+    Creates the lock directory with mode 0700 and the lockfile with mode 0600,
+    refusing symlinks on both the directory and lockfile. Returns the open fd
+    (to remain open for the process lifetime) or None if already held.
+    """
+    path = lock_path or os.environ.get("DECK_SUPERVISOR_LOCK_PATH", LOCK_PATH)
+    lock_dir = os.path.dirname(path)
+    if lock_dir:
+        if os.path.islink(lock_dir):
+            raise OSError(errno.ELOOP, "Refusing symlink lock directory", lock_dir)
+        os.makedirs(lock_dir, mode=0o700, exist_ok=True)
+        if os.path.islink(lock_dir):
+            raise OSError(errno.ELOOP, "Refusing symlink lock directory", lock_dir)
+        os.chmod(lock_dir, 0o700)
+
+    fd = os.open(path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, "Refusing non-regular lockfile", path)
+        os.fchmod(fd, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            if exc.errno in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
+                os.close(fd)
+                return None
+            raise
+
+        os.ftruncate(fd, 0)
+        os.lseek(fd, 0, os.SEEK_SET)
+        os.write(fd, ("%d\n" % os.getpid()).encode("ascii"))
+        return fd
+    except Exception:
+        os.close(fd)
+        raise
+
+
+def find_hq_ftm_pids(snapshot):
+    """Return all PIDs (as ints, excluding self) whose cmdline mentions hq_ftm."""
+    self_pid = os.getpid()
+    pids = []
+    for pid_str, argv in snapshot:
+        if not argv:
+            continue
+        if "hq_ftm" in " ".join(argv):
+            try:
+                pid = int(pid_str)
+            except ValueError:
+                continue
+            if pid > 0 and pid != self_pid:
+                pids.append(pid)
+    return pids
+
+
+def evict_hq_ftm(snapshot=None, proc_root="/proc", log_fn=None):
+    """Evict factory hq_ftm diag holder via SIGTERM before launching lte_watch.py."""
+    snap = snapshot_proc(proc_root) if snapshot is None else snapshot
+    evicted = []
+    for pid in find_hq_ftm_pids(snap):
+        try:
+            os.kill(pid, signal.SIGTERM)
+            evicted.append(pid)
+        except ProcessLookupError:
+            pass
+        except OSError as exc:
+            if log_fn is not None:
+                log_fn("[SUP] failed to evict hq_ftm pid=%d: %s" % (pid, exc))
+    if evicted and log_fn is not None:
+        log_fn("[SUP] evicted hq_ftm pids=%s" % ",".join(str(p) for p in evicted))
+    return evicted
+
+
 def _spawn_daemon(cmd, log_path, kmsg_path, expected_uid):
     lf = open_daemon_log(log_path=log_path, kmsg_path=kmsg_path, expected_uid=expected_uid)
     try:
@@ -1288,6 +1364,7 @@ def run_cycle(
     }
 
     # 1. Core Python daemons
+    lte_watch_norm = os.path.normpath(os.path.join(base_deck, "lte", "lte_watch.py"))
     for path in daemon_list:
         if bstate.get("shed_daemons") and os.path.normpath(path) in shed_daemon_paths:
             continue
@@ -1298,6 +1375,8 @@ def run_cycle(
         if not ok:
             _record_refusal(path, path, err, state, log_line)
             continue
+        if os.path.normpath(path) == lte_watch_norm or os.path.basename(path) == "lte_watch.py":
+            evict_hq_ftm(snapshot=snapshot, proc_root=proc_root, log_fn=log_line)
         try:
             p = _spawn_daemon([PYTHON_BIN, "-u", path], target_log, kmsg_path, uid)
         except OSError as exc:
@@ -1417,10 +1496,22 @@ def run_cycle(
         maybe_daily_export(ts)
 
 
-def main():
-    while True:
-        run_cycle()
-        time.sleep(20)
+def main(lock_path=None):
+    target_lock = lock_path or os.environ.get("DECK_SUPERVISOR_LOCK_PATH", LOCK_PATH)
+    try:
+        lock_fd = acquire_lock(target_lock)
+    except OSError as exc:
+        _log("failed to open lockfile %s: %s" % (target_lock, exc))
+        sys.exit(1)
+    if lock_fd is None:
+        _log("another instance holds %s — exiting" % target_lock)
+        sys.exit(0)
+    try:
+        while True:
+            run_cycle()
+            time.sleep(20)
+    finally:
+        os.close(lock_fd)
 
 
 if __name__ == "__main__":

@@ -2,12 +2,16 @@
 # rf_collector.py - STAGE2 fusion collector (TB-X704V). Live sensors only; STANDBY when absent.
 # Sources: wpa_supplicant ctrl (Wi-Fi BSS), lte_watch state (DIAG/LTE), /sys polls (USB RTL-SDR,
 # microSD), rf_state.json sidecar if a future Android feeder appears (GNSS/BLE/cells).
-import glob, json, math, os, re, socket, sqlite3, subprocess, sys, threading, time
+import errno, fcntl, glob, json, math, os, re, socket, sqlite3, stat, subprocess, sys, threading, time
 
 _DECK_DIR = os.path.dirname(os.path.abspath(__file__))
 if _DECK_DIR not in sys.path:
     sys.path.insert(0, _DECK_DIR)
 import trusted_io
+try:
+    from state_io import atomic_write_json
+except ImportError:  # pragma: no cover - package import path
+    from deck.state_io import atomic_write_json
 try:
     from rfdb_fleet import (
         ensure_rssi_hist_keys,
@@ -38,6 +42,7 @@ except ImportError:  # pragma: no cover - package import path
     from deck.lab.runtime import MIN_SYNCED_EPOCH_S, prune_sqlite_tables
 
 SOCK_CANDIDATES = DEFAULT_WPA_SOCK_CANDIDATES
+LOCK_PATH = "/root/deck/run/rf_collector.lock"
 DB = "/root/deck/rf.db"
 LTE_STATE = "/data/adb/edge-core/lte_state.json"
 SIDE = "/data/adb/edge-core/rf_state.json"
@@ -800,39 +805,83 @@ def prune_db(
         log("prune_db error:", e)
         return False
 
-def main():
-    db = db_init()
-    oui = load_oui()
-    st = {"ts": None, "sources": {}}
-    threading.Thread(target=lambda: wpa("SCAN"), daemon=True).start()
-    last_prune = None
-    while True:
-        t0 = time.monotonic()
+def acquire_lock(lock_path=None):
+    """Acquire a non-blocking kernel flock on lock_path and write the current PID."""
+    path = lock_path or os.environ.get("RF_COLLECTOR_LOCK_PATH", LOCK_PATH)
+    lock_dir = os.path.dirname(path)
+    if lock_dir:
+        if os.path.islink(lock_dir):
+            raise OSError(errno.ELOOP, "Refusing symlink lock directory", lock_dir)
+        os.makedirs(lock_dir, mode=0o700, exist_ok=True)
+        if os.path.islink(lock_dir):
+            raise OSError(errno.ELOOP, "Refusing symlink lock directory", lock_dir)
+        os.chmod(lock_dir, 0o700)
+
+    fd = os.open(path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, "Refusing non-regular lockfile", path)
+        os.fchmod(fd, 0o600)
         try:
-            st = {"ts": time.strftime("%FT%T%z")}
-            wifi_poll(db, oui, st)
-            usb_poll(db, st)
-            lte_poll(db, st)
-            now_mono = time.monotonic()
-            if last_prune is None or now_mono - last_prune >= PRUNE_INTERVAL_S:
-                if prune_db(db, time.time()):
-                    last_prune = time.monotonic()
-            st["ble"] = "STANDBY_STACK_LOCKED"   # A7 adapter not root-enableable; enable-vault route in report
-            st["gnss"] = "STANDBY_NO_CLIENT_PATH" # feed path: kiosk WebView geolocation (phase 5)
-            tmp = OUT + ".tmp"
-            with open(tmp, "w") as f:
-                json.dump(st, f)
-            os.replace(tmp, OUT)
-            wpa("SCAN")
-        except Exception as e:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            if exc.errno in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
+                os.close(fd)
+                return None
+            raise
+
+        os.ftruncate(fd, 0)
+        os.lseek(fd, 0, os.SEEK_SET)
+        os.write(fd, ("%d\n" % os.getpid()).encode("ascii"))
+        return fd
+    except Exception:
+        os.close(fd)
+        raise
+
+
+def main(lock_path=None):
+    target_lock = lock_path or os.environ.get("RF_COLLECTOR_LOCK_PATH", LOCK_PATH)
+    try:
+        lock_fd = acquire_lock(target_lock)
+    except OSError as exc:
+        log("failed to open lockfile %s: %s" % (target_lock, exc))
+        sys.exit(1)
+    if lock_fd is None:
+        log("another instance holds %s — exiting" % target_lock)
+        sys.exit(0)
+    try:
+        db = db_init()
+        oui = load_oui()
+        st = {"ts": None, "sources": {}}
+        threading.Thread(target=lambda: wpa("SCAN"), daemon=True).start()
+        last_prune = None
+        while True:
+            t0 = time.monotonic()
             try:
-                db.rollback()
-            except Exception:
-                pass
-            log("loop error:", e)
-        finally:
-            elapsed = time.monotonic() - t0
-            time.sleep(min(SCAN_S, max(1, SCAN_S - elapsed)))
+                st = {"ts": time.strftime("%FT%T%z")}
+                wifi_poll(db, oui, st)
+                usb_poll(db, st)
+                lte_poll(db, st)
+                now_mono = time.monotonic()
+                if last_prune is None or now_mono - last_prune >= PRUNE_INTERVAL_S:
+                    if prune_db(db, time.time()):
+                        last_prune = time.monotonic()
+                st["ble"] = "STANDBY_STACK_LOCKED"   # A7 adapter not root-enableable; enable-vault route in report
+                st["gnss"] = "STANDBY_NO_CLIENT_PATH" # feed path: kiosk WebView geolocation (phase 5)
+                atomic_write_json(OUT, st)
+                wpa("SCAN")
+            except Exception as e:
+                try:
+                    db.rollback()
+                except Exception:
+                    pass
+                log("loop error:", e)
+            finally:
+                elapsed = time.monotonic() - t0
+                time.sleep(min(SCAN_S, max(1, SCAN_S - elapsed)))
+    finally:
+        os.close(lock_fd)
 
 if __name__ == "__main__":
     main()

@@ -307,7 +307,7 @@ class TestLteWatchUnixSocket(unittest.TestCase):
         script_path = os.path.join(REPO_ROOT, "boot", "stage2-service.sh")
         with open(script_path, "r", encoding="utf-8") as f:
             content = f.read()
-        self.assertIn("pgrep -f lte_watch.py >/dev/null", content)
+        self.assertNotIn("lte_watch.py", content)
         self.assertNotIn(":9999", content)
 
 

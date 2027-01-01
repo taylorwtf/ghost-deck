@@ -686,7 +686,11 @@ fi
 
 S2_DECK_LOG="$S2_CH/root/deck/logs/deck.log"
 for _daemon in lte/lte_watch.py rf_collector.py rf_watchdog.py usb_pull.py lte_decode.py; do
-  assert_file_contains "stage2-service.sh redirects $_daemon to unified deck.log" "$S2_DECK_LOG" "$_daemon"
+  if [ -f "$S2_DECK_LOG" ] && grep -F "$_daemon" "$S2_DECK_LOG" >/dev/null 2>&1; then
+    fail "stage2-service.sh must not launch $_daemon (owned by deck_supervisor.py)"
+  else
+    pass "stage2-service.sh does not launch $_daemon (owned by deck_supervisor.py)"
+  fi
 done
 
 # Run stage2-service.sh a second time to verify stage2-boot.log copy-truncate rotation on startup
