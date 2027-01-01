@@ -824,6 +824,137 @@ class TestRfWatchdog(unittest.TestCase):
                 rf_watchdog.run_cycle(base, alerts, dirty=False)
         self.assertEqual(closed["count"], 1)
 
+    def test_combined_new_bssid_and_mib_change_in_delete_and_wal_modes(self):
+        for journal_mode in ("delete", "wal"):
+            with self.subTest(journal_mode=journal_mode):
+                sub_dir = tempfile.mkdtemp(prefix=f"rf_wd_{journal_mode}_", dir=self.tmpdir)
+                sub_db = os.path.join(sub_dir, "rf.db")
+                sub_base = os.path.join(sub_dir, "watchdog.json")
+                sub_out = os.path.join(sub_dir, "watchdog_state.json")
+                sub_mib = os.path.join(sub_dir, "mib_obs.json")
+                sub_alerts = os.path.join(sub_dir, "alerts.jsonl")
+
+                _init_watchdog_db(sub_db)
+                conn = sqlite3.connect(sub_db)
+                actual_mode = conn.execute(f"PRAGMA journal_mode={journal_mode.upper()}").fetchone()[0]
+                now_ts = time.time()
+                conn.execute(
+                    "INSERT OR REPLACE INTO wifi(bssid,ssid,chan,mhz,rssi,cipher,vendor,first,last) "
+                    "VALUES (?,?,?,?,?,?,?,?,?)",
+                    ("aa:bb:cc:dd:ef:01", f"ModeNet_{journal_mode}", 6, 2437, -50, "WPA2", "Vendor", now_ts, now_ts),
+                )
+                conn.commit()
+                conn.close()
+                self.assertEqual(actual_mode.lower(), journal_mode)
+
+                old_fp = {"dl_bw": 50, "phich": 1, "part_earfcn": 1950}
+                new_fp = {"dl_bw": 100, "phich": 2, "part_earfcn": 1950}
+                with open(sub_mib, "w", encoding="utf-8") as f:
+                    json.dump({"last": new_fp}, f)
+
+                connect_calls = []
+                executed_sql = []
+                orig_connect = sqlite3.connect
+
+                def tracked_connect(*args, **kwargs):
+                    connect_calls.append((args, kwargs))
+                    c = orig_connect(*args, **kwargs)
+                    c.set_trace_callback(executed_sql.append)
+                    return c
+
+                rf_watchdog.ALERT_T.clear()
+                with mock.patch.object(rf_watchdog, "DB", sub_db), \
+                     mock.patch.object(rf_watchdog, "BASE", sub_base), \
+                     mock.patch.object(rf_watchdog, "OUT", sub_out), \
+                     mock.patch.object(rf_watchdog, "MIB_OBS", sub_mib), \
+                     mock.patch.object(rf_watchdog, "ALERTS_JSONL", sub_alerts), \
+                     mock.patch("rf_watchdog.sqlite3.connect", side_effect=tracked_connect):
+                    t0 = time.monotonic()
+                    base, alerts, wrote = rf_watchdog.run_cycle(
+                        {"bssids": {}, "ssid_bss": {}, "mib": dict(old_fp)}, [], dirty=False
+                    )
+                    elapsed = time.monotonic() - t0
+
+                self.assertLess(elapsed, 2.0, f"run_cycle stalled in {journal_mode} mode ({elapsed:.3f}s)")
+                self.assertEqual(len(connect_calls), 1, f"expected single sqlite3.connect in {journal_mode} mode")
+                self.assertEqual(connect_calls[0][0], (sub_db,))
+                self.assertEqual(connect_calls[0][1].get("timeout"), 15)
+                self.assertTrue(
+                    any("PRAGMA busy_timeout=15000" in q for q in executed_sql),
+                    f"expected PRAGMA busy_timeout=15000 in {journal_mode} mode",
+                )
+
+                self.assertTrue(wrote)
+                self.assertEqual(base["mib"], new_fp)
+                self.assertTrue(any(a.get("rule") == "NEW_BSSID" for a in alerts))
+                self.assertTrue(any(a.get("rule") == "CELL_RECONFIG" for a in alerts))
+
+                conn = sqlite3.connect(sub_db)
+                try:
+                    new_bssid_rows = conn.execute(
+                        "SELECT src, kind, data FROM events WHERE kind = 'NEW_BSSID'"
+                    ).fetchall()
+                    reconfig_rows = conn.execute(
+                        "SELECT src, kind, data FROM events WHERE kind = 'CELL_RECONFIG'"
+                    ).fetchall()
+                finally:
+                    conn.close()
+                self.assertEqual(len(new_bssid_rows), 1)
+                self.assertEqual(len(reconfig_rows), 1)
+                self.assertEqual(reconfig_rows[0][0], "watchdog")
+                self.assertEqual(json.loads(reconfig_rows[0][2]), new_fp)
+
+                with open(sub_base, "r", encoding="utf-8") as f:
+                    persisted = json.load(f)
+                self.assertEqual(persisted["mib"], new_fp)
+
+    def test_mib_obs_missing_quiet_and_malformed_or_oserror_logs_to_stderr(self):
+        import io
+
+        old_fp = {"dl_bw": 50, "phich": 1, "part_earfcn": 1950}
+        base = {"bssids": {}, "ssid_bss": {}, "mib": dict(old_fp)}
+
+        # Missing MIB_OBS file should succeed quietly with no stderr output.
+        stderr_missing = io.StringIO()
+        with mock.patch("sys.stderr", stderr_missing):
+            base, alerts, wrote = rf_watchdog.run_cycle(base, [], dirty=False)
+        self.assertFalse(wrote)
+        self.assertEqual(base["mib"], old_fp)
+        self.assertEqual(stderr_missing.getvalue(), "")
+
+        # Malformed JSON in MIB_OBS should log to sys.stderr without crashing.
+        with open(self.mib_obs_path, "w", encoding="utf-8") as f:
+            f.write("{not valid json")
+        stderr_malformed = io.StringIO()
+        with mock.patch("sys.stderr", stderr_malformed):
+            base, alerts, wrote = rf_watchdog.run_cycle(base, alerts, dirty=False)
+        self.assertFalse(wrote)
+        self.assertEqual(base["mib"], old_fp)
+        self.assertIn("MIB_OBS", stderr_malformed.getvalue())
+        self.assertIn("JSONDecodeError", stderr_malformed.getvalue())
+
+        # Non-FileNotFoundError OSError (e.g., directory at MIB_OBS path) should log to sys.stderr.
+        os.unlink(self.mib_obs_path)
+        os.mkdir(self.mib_obs_path)
+        stderr_oserror = io.StringIO()
+        with mock.patch("sys.stderr", stderr_oserror):
+            base, alerts, wrote = rf_watchdog.run_cycle(base, alerts, dirty=False)
+        self.assertFalse(wrote)
+        self.assertEqual(base["mib"], old_fp)
+        self.assertIn("MIB_OBS", stderr_oserror.getvalue())
+        self.assertIn("IsADirectoryError", stderr_oserror.getvalue())
+
+        # Non-dict JSON in MIB_OBS should skip MIB processing quietly without crashing.
+        os.rmdir(self.mib_obs_path)
+        with open(self.mib_obs_path, "w", encoding="utf-8") as f:
+            json.dump(["not", "a", "dict"], f)
+        stderr_nondict = io.StringIO()
+        with mock.patch("sys.stderr", stderr_nondict):
+            base, alerts, wrote = rf_watchdog.run_cycle(base, alerts, dirty=False)
+        self.assertFalse(wrote)
+        self.assertEqual(base["mib"], old_fp)
+        self.assertEqual(stderr_nondict.getvalue(), "")
+
     def test_main_recovers_from_sqlite_operational_error_preserving_state(self):
         import io
 

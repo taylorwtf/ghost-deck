@@ -603,8 +603,14 @@ def run_cycle(base, alerts, dirty=False):
         try:
             with open(MIB_OBS) as f:
                 mob = json.load(f)
-        except (OSError, ValueError):
+        except FileNotFoundError:
             pass
+        except (OSError, ValueError) as exc:
+            print(
+                f"{now()} rf_watchdog MIB_OBS read error ({type(exc).__name__}): {exc}",
+                file=sys.stderr,
+                flush=True,
+            )
         fp = mob.get("last") if isinstance(mob, dict) else None
         if isinstance(fp, dict) and fp:
             prev = next_base.get("mib")
