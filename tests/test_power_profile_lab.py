@@ -244,37 +244,55 @@ class TestStage1ProbeAndSysfsDetection(unittest.TestCase):
             self.assertEqual(res_empty["status"], STATUS_STANDBY)
             self.assertEqual(res_empty["reason"], STANDBY_SYSFS_UNAVAILABLE)
 
-            # 3. Populated dir but /proc/mounts omits sysfs mount
+            # 3. Populated dir but /proc/mounts omits sysfs mount (including prefix decoy)
             pop_sys = _build_synthetic_sysfs(Path(tmp) / "pop_sys")
             proc_dir = Path(tmp) / "proc"
             proc_dir.mkdir()
             (proc_dir / "mounts").write_text(
-                "proc /proc proc rw,relatime 0 0\n", encoding="utf-8"
+                f"proc /proc proc rw,relatime 0 0\n"
+                f"sysfs {pop_sys}_decoy sysfs rw,relatime 0 0\n"
+                f"tmpfs {pop_sys}/class/power_supply/battery tmpfs rw,relatime 0 0\n",
+                encoding="utf-8",
             )
             status = check_sysfs_available(
                 sys_root=str(pop_sys), proc_root=str(proc_dir)
             )
             self.assertFalse(status["available"])
+            self.assertFalse(status["proc_mounts_sysfs"])
+            self.assertFalse(status["full_mount"])
             self.assertEqual(status["reason"], "sysfs_not_in_proc_mounts")
+            self.assertEqual(status["sysfs_mounts"], [])
             self.assertEqual(status["partial_mounts"], [])
 
-            # 4. Partial fallback mount (battery-only bind mount) -> rejected with clear diagnostic
+            # 4. Subpath sysfs bind-mounts only -> available=True, full_mount=False, lists mounted subpaths
             bat_subpath = f"{pop_sys}/class/power_supply/battery"
+            usb_subpath = f"{pop_sys}/class/power_supply/usb"
+            cpu_subpath = f"{pop_sys}/devices/system/cpu/cpu0/cpufreq"
             (proc_dir / "mounts").write_text(
                 f"proc /proc proc rw,relatime 0 0\n"
-                f"sysfs {bat_subpath} sysfs rw,relatime 0 0\n",
+                f"sysfs {bat_subpath} sysfs rw,relatime 0 0\n"
+                f"sysfs {usb_subpath} sysfs rw,relatime 0 0\n"
+                f"sysfs {cpu_subpath} sysfs rw,relatime 0 0\n",
                 encoding="utf-8",
             )
             partial_status = check_sysfs_available(
                 sys_root=str(pop_sys), proc_root=str(proc_dir)
             )
-            self.assertFalse(partial_status["available"])
-            self.assertFalse(partial_status["proc_mounts_sysfs"])
-            self.assertEqual(partial_status["reason"], "sysfs_partial_mount_only")
-            self.assertEqual(partial_status["partial_mounts"], [bat_subpath])
+            self.assertTrue(partial_status["available"])
+            self.assertTrue(partial_status["proc_mounts_sysfs"])
+            self.assertFalse(partial_status["full_mount"])
+            self.assertEqual(partial_status["reason"], "ok")
+            self.assertEqual(
+                partial_status["sysfs_mounts"],
+                [bat_subpath, usb_subpath, cpu_subpath],
+            )
+            self.assertEqual(
+                partial_status["partial_mounts"],
+                [bat_subpath, usb_subpath, cpu_subpath],
+            )
             self.assertIn(bat_subpath, partial_status["diagnostic"])
 
-            # 5. Full sysfs entry at exact sys_root -> available=True, reason="ok"
+            # 5. Full sysfs entry at exact sys_root -> available=True, full_mount=True, reason="ok"
             (proc_dir / "mounts").write_text(
                 f"proc /proc proc rw,relatime 0 0\n"
                 f"sysfs {pop_sys} sysfs rw,relatime 0 0\n",
@@ -285,6 +303,9 @@ class TestStage1ProbeAndSysfsDetection(unittest.TestCase):
             )
             self.assertTrue(full_status["available"])
             self.assertTrue(full_status["proc_mounts_sysfs"])
+            self.assertTrue(full_status["full_mount"])
+            self.assertEqual(full_status["sysfs_mounts"], [str(pop_sys)])
+            self.assertEqual(full_status["partial_mounts"], [])
             self.assertEqual(full_status["reason"], "ok")
 
     def test_capability_probe_inventory_and_deck_server_scaling_parity(self) -> None:
