@@ -270,13 +270,17 @@ class TestPres24hRhythmAndOnDemandHistsFrontend(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, f"JS syntax error: {proc.stderr}")
 
         m_fm = re.search(r"function fm\(\)\{[\s\S]*?\nsetTimeout\(function\(\)\{if\(!document\.hidden", html)
+        m_fx = re.search(r"function fetchFxData\(\)\{[\s\S]*?\n\}", html)
+        m_fx2 = re.search(r"function drawFx2\(\)\{[\s\S]*?\nvar _WF_META=", html)
         m_pres = re.search(r"function loadPres\(\)\{[\s\S]*?\n// ================= W4", html)
         m_ref = re.search(r"function refreshStaleEndpoints\(v\)\{[\s\S]*?\n\}", html)
         self.assertIsNotNone(m_fm)
+        self.assertIsNotNone(m_fx)
+        self.assertIsNotNone(m_fx2)
         self.assertIsNotNone(m_pres)
         self.assertIsNotNone(m_ref)
 
-        combined = "\n".join([m_fm.group(0), m_pres.group(0), m_ref.group(0)])
+        combined = "\n".join([m_fm.group(0), m_fx.group(0), m_fx2.group(0), m_pres.group(0), m_ref.group(0)])
         stripped = re.sub(
             r"//[^\n]*|/\*[\s\S]*?\*/|'(?:\\.|[^'\\])*'|\"(?:\\.|[^\"\\])*\"",
             " ",
@@ -298,6 +302,7 @@ class TestPres24hRhythmAndOnDemandHistsFrontend(unittest.TestCase):
     def test_pres_renders_24h_from_insights_and_fx_graph_fetch_1440_while_hud_stays_40m(self):
         now = time.time()
         hists_urls = []
+        fx_heat_urls = []
 
         # 24h hours array with detections across many hours (well beyond 40m)
         hours_ap1 = [0] * 24
@@ -318,7 +323,25 @@ class TestPres24hRhythmAndOnDemandHistsFrontend(unittest.TestCase):
             "w:aa:bb:cc:dd:ee:01": [[round(now - 600), -56], [round(now - 300), -54], [round(now - 30), -52]],
             "w:aa:bb:cc:dd:ee:02": [[round(now - 900), -68], [round(now - 300), -66], [round(now - 60), -65]],
         }
-        # 24-hour hists (rich samples spanning 24h for FX heat + graph co-occurrence)
+        # 60-minute hists (1-minute resolution for Forensics #wf)
+        hists_60 = {
+            "w:aa:bb:cc:dd:ee:01": [
+                [round(now - m * 60 - 5), -54 - (m % 12)]
+                for m in range(59, -1, -1)
+            ],
+            "w:aa:bb:cc:dd:ee:02": [
+                [round(now - m * 60 - 5), -66 - (m % 8)]
+                for m in range(59, -1, -1)
+            ],
+        }
+        # 7-day hourly counts for Forensics #heat (one bucket per local calendar day TODAY..-6D)
+        now_lt = time.localtime(now)
+        fx_heat_hours = []
+        for dd in range(7):
+            hr_ts = int(time.mktime((now_lt.tm_year, now_lt.tm_mon, now_lt.tm_mday - dd, 10, 0, 0, 0, 0, -1)))
+            fx_heat_hours.append([hr_ts, dd + 2])
+        fx_heat_payload = {"days": 7, "hours": fx_heat_hours}
+        # 24-hour hists (rich samples spanning 24h for graph co-occurrence)
         hists_1440 = {
             "w:aa:bb:cc:dd:ee:01": [
                 [round(now - h * 3600 - m * 300), -58 - (h % 5)]
@@ -410,7 +433,15 @@ class TestPres24hRhythmAndOnDemandHistsFrontend(unittest.TestCase):
             url = route.request.url
             if "/api/hists" in url:
                 hists_urls.append(url)
-                body = hists_1440 if "mins=1440" in url else hists_40
+                if "mins=1440" in url:
+                    body = hists_1440
+                elif "mins=60" in url:
+                    body = hists_60
+                else:
+                    body = hists_40
+            elif "/api/fx_heat" in url:
+                fx_heat_urls.append(url)
+                body = fx_heat_payload
             elif "/api/insights" in url:
                 body = insights_payload
             elif "/api/stage2" in url:
@@ -493,12 +524,16 @@ class TestPres24hRhythmAndOnDemandHistsFrontend(unittest.TestCase):
             )
             self.assertEqual(legacy_hits, 2)
 
-            # 4) Switch from HUD (40m) to FX -> immediately triggers /api/hists?mins=1440 even when fm() is not stale
+            # 4) Switch from HUD (40m) to FX -> fetches /api/hists?mins=60 and /api/fx_heat?days=7
+            #    without overwriting HISTS or HISTS_MINS, populating 60 waterfall columns and 7 heatmap rows
             page.evaluate(
                 """
                 () => {
                     HISTS_MINS = 40;
                     _LAST_FETCH.fm = Date.now();
+                    FX_WF_HISTS = null;
+                    FX_HEAT = null;
+                    PRES_HEAT = null;
                     window._fxDraws = 0;
                     var origFx = drawFx2;
                     drawFx2 = function() { window._fxDraws++; return origFx.apply(this, arguments); };
@@ -506,13 +541,96 @@ class TestPres24hRhythmAndOnDemandHistsFrontend(unittest.TestCase):
                 }
                 """
             )
-            page.wait_for_function("() => HISTS_MINS === 1440")
-            self.assertTrue(any("mins=1440" in u for u in hists_urls))
+            page.wait_for_function("() => FX_WF_HISTS && FX_HEAT && Array.isArray(FX_HEAT.hours) && FX_HEAT.hours.length === 7")
+            self.assertTrue(any("mins=60" in u for u in hists_urls), f"Expected mins=60 fetch: {hists_urls}")
+            self.assertFalse(any("mins=1440" in u for u in hists_urls), f"FX should not fetch mins=1440: {hists_urls}")
+            self.assertTrue(any("days=7" in u for u in fx_heat_urls), f"Expected /api/fx_heat?days=7 fetch: {fx_heat_urls}")
             fx_res = page.evaluate(
-                "() => ({ fxDraws: window._fxDraws, histsLen: (HISTS['w:aa:bb:cc:dd:ee:01'] || []).length })"
+                """
+                () => {
+                    var row0 = (_WF_META && _WF_META.rows && _WF_META.rows.length) ? _WF_META.rows[0] : null;
+                    var buckKeys = row0 ? Object.keys(row0.buck) : [];
+                    var heatCanvas = document.getElementById('heat');
+                    var heatFallback = heatCanvas ? heatCanvas.textContent : '';
+                    return {
+                        fxDraws: window._fxDraws,
+                        histsMins: HISTS_MINS,
+                        wfCols: buckKeys.length,
+                        heatFallback: heatFallback
+                    };
+                }
+                """
             )
-            self.assertGreaterEqual(fx_res["fxDraws"], 2)  # initial + after 24h arrival
-            self.assertEqual(fx_res["histsLen"], 30)
+            self.assertGreaterEqual(fx_res["fxDraws"], 2)
+            self.assertEqual(fx_res["histsMins"], 40)
+            self.assertEqual(fx_res["wfCols"], 60)
+            self.assertIn("7 active hour buckets", fx_res["heatFallback"])
+            self.assertIn("35 detections", fx_res["heatFallback"])
+
+            # 4b) Verify local calendar-day placement: at 20:00 local time, a sample at 02:00 local
+            #     (18 hours earlier, same local calendar day) lands on TODAY (dd=0), not -1D,
+            #     and samples on -1D..-6D land on their exact local calendar-day rows.
+            local_day_res = page.evaluate(
+                """
+                () => {
+                    var origNow = NOW;
+                    var origFxHeat = FX_HEAT;
+                    var refDt = new Date(2026, 5, 15, 20, 30, 0);
+                    NOW = refDt.getTime();
+                    var sameDayEarly = Math.floor(new Date(2026, 5, 15, 2, 0, 0).getTime() / 1000);
+                    var prevDayLate = Math.floor(new Date(2026, 5, 14, 23, 0, 0).getTime() / 1000);
+                    var sixDaysAgo = Math.floor(new Date(2026, 5, 9, 5, 0, 0).getTime() / 1000);
+                    var sevenDaysAgo = Math.floor(new Date(2026, 5, 8, 23, 0, 0).getTime() / 1000);
+                    FX_HEAT = {
+                        days: 7,
+                        hours: [
+                            [sameDayEarly, 11],
+                            [prevDayLate, 7],
+                            [sixDaysAgo, 3],
+                            [sevenDaysAgo, 99]
+                        ]
+                    };
+                    var heatCanvas = document.getElementById('heat');
+                    var ctx = heatCanvas.getContext('2d');
+                    var origFillText = ctx.fillText;
+                    var drawn = [];
+                    ctx.fillText = function(txt, x, y) {
+                        drawn.push({ txt: String(txt), x: x, y: y });
+                        return origFillText.apply(this, arguments);
+                    };
+                    try {
+                        drawFx2();
+                    } finally {
+                        ctx.fillText = origFillText;
+                        NOW = origNow;
+                        FX_HEAT = origFxHeat;
+                    }
+                    var rowY = {};
+                    var cellMap = {};
+                    for (var i = 0; i < drawn.length; i++) {
+                        var d = drawn[i];
+                        if (d.txt === 'TODAY' || /^-[1-6]D$/.test(d.txt)) rowY[d.txt] = d.y;
+                    }
+                    for (var j = 0; j < drawn.length; j++) {
+                        var c = drawn[j];
+                        if (/^(11|7|3|99)$/.test(c.txt) && c.y > 18) {
+                            var bestRow = null, bestDist = 1e9;
+                            for (var rk in rowY) {
+                                var dist = Math.abs(c.y - rowY[rk]);
+                                if (dist < bestDist) { bestDist = dist; bestRow = rk; }
+                            }
+                            cellMap[c.txt] = bestRow;
+                        }
+                    }
+                    return { cellMap: cellMap, fallback: heatCanvas.textContent };
+                }
+                """
+            )
+            self.assertEqual(local_day_res["cellMap"].get("11"), "TODAY")
+            self.assertEqual(local_day_res["cellMap"].get("7"), "-1D")
+            self.assertEqual(local_day_res["cellMap"].get("3"), "-6D")
+            self.assertNotIn("99", local_day_res["cellMap"])
+            self.assertIn("21 detections across 3 active hour buckets", local_day_res["fallback"])
 
             # 5) Switch to GRAPH when HISTS_MINS < 1440 -> triggers /api/hists?mins=1440 and calls loadGraph() + drawSigLab()
             before_1440_cnt = sum(1 for u in hists_urls if "mins=1440" in u)

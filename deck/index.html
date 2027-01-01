@@ -3102,8 +3102,7 @@ function refreshStaleEndpoints(v){
   if(_isStale("lteTruth",60000))drawLTETruth();
   if(_isStale("hist",60000))fetchHist();
  }else if(v==="fx"){
-  if(HISTS_MINS<1440||_isStale("fm",30000))fm(v);
-  else if(!PRES_HEAT||_isStale("presHeat",30000))fetchPresenceHeat();
+  if(!FX_WF_HISTS||!FX_HEAT||_isStale("fx",30000))fetchFxData();
  }else if(v==="field"){
   if(_isStale("fpProv",60000))drawFPProv();
   if(!F||Date.now()-FNEXT>=60000)loadField();
@@ -3483,7 +3482,7 @@ document.addEventListener("touchend",function(e){
  setView(order[(ix+(dx<0?1:order.length-1))%order.length]);
 },{passive:true});
 // ===== Stage3 pro layer =====
-var WATCH={},WATCH_SYNCED=false,OCC={},PRES=0,HISTS={},HISTS_REV=0,HISTS_MINS=0,HISTS_REQ_ID=0,PRES_HEAT=null,PRES_HEAT_REQ_ID=0,SND=true,EYE=false,EYE_PAUSED=false,NIGHT=false,DRAWK=null,DRAW_EVT=null,DRAW_OPENED_BY_EYE=false,ALKNOWN={},DW=null,DRAW_REQ_ID=0,DRAW_PENDING=false,DW_NOTE_DIRTY=false,DRAW_RETURN_FOCUS=null,EYE_WINDOW_S=300,EYE_COOLDOWN_MS=300000,EYE_COOLDOWN={};
+var WATCH={},WATCH_SYNCED=false,OCC={},PRES=0,HISTS={},HISTS_REV=0,HISTS_MINS=0,HISTS_REQ_ID=0,FX_WF_HISTS=null,FX_HEAT=null,FX_REQ_ID=0,PRES_HEAT=null,PRES_HEAT_REQ_ID=0,SND=true,EYE=false,EYE_PAUSED=false,NIGHT=false,DRAWK=null,DRAW_EVT=null,DRAW_OPENED_BY_EYE=false,ALKNOWN={},DW=null,DRAW_REQ_ID=0,DRAW_PENDING=false,DW_NOTE_DIRTY=false,DRAW_RETURN_FOCUS=null,EYE_WINDOW_S=300,EYE_COOLDOWN_MS=300000,EYE_COOLDOWN={};
 var _API_ETAGS={},_API_ETAG_N=0;
 function _etagRead(r){return (r&&r.headers&&typeof r.headers.get==="function")?(r.headers.get("ETag")||r.headers.get("etag")||""):"";}
 function _etagStore(u,et){if(!et)return;if(!_API_ETAGS)_API_ETAGS={};if(!Object.prototype.hasOwnProperty.call(_API_ETAGS,u)){if(_API_ETAG_N>=128){_API_ETAGS={};_API_ETAG_N=0;}_API_ETAG_N++;}_API_ETAGS[u]=et;}
@@ -3535,14 +3534,29 @@ function fetchPresenceHeat(){
   PRES_HEAT=d;
   if(VIEW==="fx")drawFx2();
  }).catch(function(){});}
+function fetchFxData(){
+ _LAST_FETCH.fx=Date.now();
+ FX_REQ_ID=(typeof FX_REQ_ID==="number"?FX_REQ_ID:0)+1;
+ var reqId=FX_REQ_ID;
+ fetch("/api/hists?mins=60").then(function(r){if(!r.ok)throw new Error(r.status);return r.json();}).then(function(h){
+  if(reqId!==FX_REQ_ID)return;
+  if(!h||typeof h!=="object"||Array.isArray(h)||h.err||h.error)return;
+  FX_WF_HISTS=h;
+  if(VIEW==="fx")drawFx2();
+ }).catch(function(){});
+ fetch("/api/fx_heat?days=7").then(function(r){if(!r.ok)throw new Error(r.status);return r.json();}).then(function(d){
+  if(reqId!==FX_REQ_ID)return;
+  if(!d||typeof d!=="object"||!Array.isArray(d.hours))return;
+  FX_HEAT=d;
+  if(VIEW==="fx")drawFx2();
+ }).catch(function(){});
+}
 function fm(){_LAST_FETCH.fm=Date.now();
  var v=(arguments.length&&arguments[0])?arguments[0]:VIEW;
- var deep=(v==="fx"||v==="graph"),reqMins=deep?1440:40,hUrl=deep?"/api/hists?mins=1440":"/api/hists",mUrl="/api/meta";
+ var deep=(v==="graph"),reqMins=deep?1440:40,hUrl=deep?"/api/hists?mins=1440":"/api/hists",mUrl="/api/meta";
  var _ef=typeof _etagFetch==="function"?_etagFetch:function(u){return fetch(u);};
  var _er=typeof _etagRead==="function"?_etagRead:function(){return "";};
  var _es=typeof _etagStore==="function"?_etagStore:function(){};
- HISTS_REQ_ID=(typeof HISTS_REQ_ID==="number"?HISTS_REQ_ID:0)+1;
- var reqId=HISTS_REQ_ID;
  _ef(mUrl,true).then(function(r){var et=_er(r);if(r.status===304){_es(mUrl,et);return {notModified:true};}if(!r.ok)throw new Error(r.status);return r.json().then(function(d){return {d:d,et:et};});}).then(function(res){
   if(!res)return;
   if(res.notModified){if(DRAWK&&!DRAW_PENDING&&$("drawer")&&$("drawer").style.display==="block")openDrawer(DRAWK,{refresh:true});return;}
@@ -3560,6 +3574,9 @@ function fm(){_LAST_FETCH.fm=Date.now();
   }
   if(DRAWK&&!DRAW_PENDING&&$("drawer")&&$("drawer").style.display==="block")openDrawer(DRAWK,{refresh:true});
   if(M)render();}).catch(function(){});
+ if(v==="fx"){fetchFxData();return;}
+ HISTS_REQ_ID=(typeof HISTS_REQ_ID==="number"?HISTS_REQ_ID:0)+1;
+ var reqId=HISTS_REQ_ID;
  var _hEt=(typeof HISTS_MINS==="number"&&HISTS_MINS===reqMins&&typeof _API_ETAGS==="object"&&_API_ETAGS&&Object.prototype.hasOwnProperty.call(_API_ETAGS,hUrl))?_API_ETAGS[hUrl]:"";
  (_hEt?fetch(hUrl,{headers:{"If-None-Match":_hEt}}):fetch(hUrl)).then(function(r){var et=_er(r);if(r.status===304){_es(hUrl,et);return null;}if(!r.ok)throw new Error(r.status);return r.json().then(function(h){return {h:h,et:et};});}).then(function(res){
   if(reqId!==HISTS_REQ_ID||!res)return;
@@ -3569,8 +3586,7 @@ function fm(){_LAST_FETCH.fm=Date.now();
   HISTS=h;HISTS_MINS=reqMins;HISTS_REV++;
   if(VIEW==="fx")drawFx2();
   if(VIEW==="graph"){if(typeof loadGraph==="function")loadGraph();drawSigLab(false);}
-  if(M)render();}).catch(function(){});
- if(v==="fx")fetchPresenceHeat();}
+  if(M)render();}).catch(function(){});}
 setTimeout(function(){if(!document.hidden&&(VIEW==="hud"||VIEW==="pres"))fetchINS();},2200);
 function fetchEST(){_LAST_FETCH.est=Date.now();fetch("/api/estate").then(function(r){if(!r.ok)throw new Error(r.status);return r.json();}).then(function(d){
  if(!d||d.ok===false||d.err)return;
@@ -5659,7 +5675,9 @@ function drawFx2(){
  if(typeof refS!=="number"||!isFinite(refS))refS=NOW/1000;
  var refDt=new Date(refS*1000);
  var hsrc=(tmOn&&typeof TM_HISTS==="object"&&TM_HISTS)?TM_HISTS:((typeof HISTS==="object"&&HISTS)?HISTS:{});
- var ph=(!tmOn&&typeof PRES_HEAT==="object"&&PRES_HEAT&&Array.isArray(PRES_HEAT.days)&&PRES_HEAT.days.length===7)?PRES_HEAT:null;
+ var wfSrc=(tmOn&&typeof TM_HISTS==="object"&&TM_HISTS)?TM_HISTS:((!tmOn&&typeof FX_WF_HISTS==="object"&&FX_WF_HISTS)?FX_WF_HISTS:hsrc);
+ var fxHeat=(!tmOn&&typeof FX_HEAT==="object"&&FX_HEAT&&Array.isArray(FX_HEAT.hours))?FX_HEAT:null;
+ var ph=(!tmOn&&!fxHeat&&typeof PRES_HEAT==="object"&&PRES_HEAT&&Array.isArray(PRES_HEAT.days)&&PRES_HEAT.days.length===7)?PRES_HEAT:null;
  var wifiMeta={};
  if(M&&Array.isArray(M.wifi)){
   for(var wi=0;wi<M.wifi.length;wi++){
@@ -5746,7 +5764,7 @@ function drawFx2(){
    var r=rows[i];if(!r)continue;
    var bssidRaw=(typeof r.bssid==="string")?r.bssid:"";
    var bssidLo=bssidRaw.trim().toLowerCase();
-   var pts=(tmOn&&Array.isArray(r._pts))?r._pts:((bssidLo&&hsrc["w:"+bssidLo])?hsrc["w:"+bssidLo]:[]);
+   var pts=(tmOn&&Array.isArray(r._pts))?r._pts:((bssidLo&&wfSrc["w:"+bssidLo])?wfSrc["w:"+bssidLo]:[]);
    var buck={},k;
    for(k=0;k<pts.length;k++){var ptW=pts[k];
     if(!ptW||typeof ptW[0]!=="number"||!isFinite(ptW[0])||ptW[0]>refS)continue;
@@ -5826,7 +5844,24 @@ function drawFx2(){
  if(x2.setTransform)x2.setTransform(sz2.dpr,0,0,sz2.dpr,0,0);
  x2.fillStyle="#000000";x2.fillRect(0,0,W2,H2);
  var days={},m3=1,totalCnt=0;
- if(ph){
+ if(fxHeat){
+  var todayStart=new Date(refDt.getFullYear(),refDt.getMonth(),refDt.getDate()).getTime();
+  for(var fhi=0;fhi<fxHeat.hours.length;fhi++){
+   var fhe=fxHeat.hours[fhi];
+   if(!fhe||typeof fhe[0]!=="number"||!isFinite(fhe[0]))continue;
+   var fcnt=Number(fhe[1]);
+   if(!isFinite(fcnt)||fcnt<=0)continue;
+   fcnt=Math.round(fcnt);
+   var fhdt=new Date(fhe[0]*1000);
+   var fSampleDay=new Date(fhdt.getFullYear(),fhdt.getMonth(),fhdt.getDate()).getTime();
+   var fdd=Math.round((todayStart-fSampleDay)/86400000);
+   if(fdd<0||fdd>6)continue;
+   var fbk=fdd+"_"+fhdt.getHours();
+   days[fbk]=(days[fbk]||0)+fcnt;
+   totalCnt+=fcnt;
+   if(days[fbk]>m3)m3=days[fbk];
+  }
+ }else if(ph){
   for(var pd=0;pd<7;pd++){
    var prow=ph.days[pd];
    if(!Array.isArray(prow))continue;
@@ -5840,14 +5875,14 @@ function drawFx2(){
    }
   }
  }else{
-  var todayUtc=Date.UTC(refDt.getFullYear(),refDt.getMonth(),refDt.getDate());
+  var todayStart2=new Date(refDt.getFullYear(),refDt.getMonth(),refDt.getDate()).getTime();
   var heatSrc=M?hsrc:{};
   var k2;for(k2 in heatSrc){if(!Object.prototype.hasOwnProperty.call(heatSrc,k2))continue;var hp=heatSrc[k2];if(!hp)continue;
    for(var q=0;q<hp.length;q++){var pt=hp[q];if(!pt)continue;var ts=pt[0];
     if(typeof ts!=="number"||!isFinite(ts)||ts>refS)continue;
     var dt=new Date(ts*1000);
-    var dayUtc=Date.UTC(dt.getFullYear(),dt.getMonth(),dt.getDate());
-    var dd=Math.round((todayUtc-dayUtc)/86400000);if(dd>6||dd<0)continue;
+    var sampleDay2=new Date(dt.getFullYear(),dt.getMonth(),dt.getDate()).getTime();
+    var dd=Math.round((todayStart2-sampleDay2)/86400000);if(dd>6||dd<0)continue;
     var bk=dd+"_"+dt.getHours();days[bk]=(days[bk]||0)+1;totalCnt++;if(days[bk]>m3)m3=days[bk];}}
  }
  A11Y.renderHeatLegend(m3);

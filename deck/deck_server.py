@@ -3838,6 +3838,56 @@ def query_hists(conn, mins=40, now=None, node_id=None):
     return out
 
 
+_FX_HEAT_SQL = """
+SELECT CAST(ts / 3600 AS INTEGER) * 3600 AS hr, COUNT(*) AS cnt
+FROM rssi_hist
+WHERE ts >= ? AND ts <= ?
+GROUP BY hr
+ORDER BY hr
+"""
+
+_FX_HEAT_NODE_SQL = """
+SELECT CAST(ts / 3600 AS INTEGER) * 3600 AS hr, COUNT(*) AS cnt
+FROM rssi_hist
+WHERE node_id = ? AND ts >= ? AND ts <= ?
+GROUP BY hr
+ORDER BY hr
+"""
+
+
+def _fx_heat_query_spec(days, now_ts, *, has_node=False, node_id=None):
+    """Return (sql, params) for a single indexed hourly count query over `days` days."""
+    clamped_days = max(1, min(7, int(days)))
+    now_f = float(now_ts)
+    t0_f = now_f - clamped_days * 86400.0
+    if has_node and node_id is not None:
+        return _FX_HEAT_NODE_SQL, (node_id, t0_f, now_f)
+    return _FX_HEAT_SQL, (t0_f, now_f)
+
+
+def query_fx_heat(conn, days=7, now=None, node_id=None):
+    """Aggregate rssi_hist counts into UTC-hour buckets over the last 1..7 days in one indexed query."""
+    clamped_days = max(1, min(7, int(days)))
+    now_ts = time.time() if now is None else float(now)
+    effective_node = node_id
+    has_node = False
+    if node_id is not None:
+        has_node = table_has_column(conn, "rssi_hist", "node_id")
+        if not has_node:
+            if node_id != get_local_node_id():
+                return {"days": clamped_days, "hours": []}
+            effective_node = None
+    sql, params = _fx_heat_query_spec(
+        clamped_days, now_ts, has_node=has_node, node_id=effective_node
+    )
+    hours = [
+        [int(hr), int(cnt)]
+        for hr, cnt in conn.execute(sql, params)
+        if hr is not None
+    ]
+    return {"days": clamped_days, "hours": hours}
+
+
 HIST_ROWS_CACHE_TTL = 300.0
 _HIST_ROWS_CACHE_LOCK = threading.Lock()
 _HIST_ROWS_CACHE = {}
@@ -7591,6 +7641,12 @@ class H(BaseHTTPRequestHandler):
             except Exception:
                 LOGGER.exception("API error on %s", path_only)
                 self._send_json_error(500, "internal server error")
+        elif path_only == "/api/fx_heat":
+            try:
+                self.fx_heat_api()
+            except Exception:
+                LOGGER.exception("API error on %s", path_only)
+                self._send_json_error(500, "internal server error")
         elif path_only == "/api/field":
             try:
                 inm = self.headers.get("If-None-Match")
@@ -7768,6 +7824,27 @@ class H(BaseHTTPRequestHandler):
             "hists",
             (RFDB, mins, node_id),
             _build_hists,
+        )
+        self._send_cached_json(payload_bytes, etag)
+
+    def fx_heat_api(self, days=7):
+        import urllib.parse
+        node_id, ok_nid = _parse_node_id_query(self.path)
+        if not ok_nid:
+            self._send(400, json.dumps({"ok": False, "err": "invalid_node_id"}))
+            return
+        q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+        try:
+            days = max(1, min(7, int((q.get("days") or [7])[0])))
+        except Exception:
+            days = 7
+        def _build_fx_heat():
+            with contextlib.closing(s2_db()) as c:
+                return query_fx_heat(c, days=days, node_id=node_id)
+        payload_bytes, etag = get_graph_snapshot(
+            "fx_heat",
+            (RFDB, days, node_id),
+            _build_fx_heat,
         )
         self._send_cached_json(payload_bytes, etag)
 
