@@ -67,6 +67,7 @@ from deck.lab.power_profile.probe import (
     run_capability_probe,
     sample_telemetry,
 )
+from deck.lab.power_profile.state_contract import write_profile_status
 
 # Profile preference tables (first available governor in kernel list wins)
 PROFILE_SPECS: Dict[str, Dict[str, Any]] = {
@@ -647,6 +648,28 @@ class PowerProfileSession:
         self._prev_sigterm: Any = None
         self._prev_sighup: Any = None
 
+    def _write_profile_status_best_effort(
+        self,
+        *,
+        status: str,
+        active_profile: Optional[str],
+        baseline_restored: bool,
+        reason: str,
+    ) -> None:
+        source_env = os.environ if self.env is None else self.env
+        exec_ctx = str(source_env.get("DECK_POWER_EXECUTION_CONTEXT", "")).strip() or "chroot"
+        try:
+            write_profile_status(
+                self.out_dir,
+                status=status,
+                active_profile=active_profile,
+                baseline_restored=baseline_restored,
+                reason=reason,
+                execution_context=exec_ctx,
+            )
+        except (OSError, PermissionError):
+            pass
+
     def restore_baseline(self, trigger: str = "exit") -> Optional[Dict[str, Any]]:
         """Idempotently restore baseline governors and frequency limits."""
         with self._restore_lock:
@@ -660,6 +683,12 @@ class PowerProfileSession:
             res["utc"] = utc_iso()
             if res["error_count"] == 0:
                 _unlink_snapshot(self.snapshot_path)
+            self._write_profile_status_best_effort(
+                status=STATUS_OK if res["error_count"] == 0 else STATUS_STANDBY,
+                active_profile=None,
+                baseline_restored=res["error_count"] == 0,
+                reason=trigger,
+            )
             self._restore_result = res
             try:
                 append_jsonl(
@@ -892,6 +921,12 @@ class PowerProfileSession:
                     "restore": restore_res,
                 }
 
+            self._write_profile_status_best_effort(
+                status=STATUS_OK,
+                active_profile=self.profile,
+                baseline_restored=False,
+                reason="profile_applied",
+            )
             try:
                 append_jsonl(
                     self.log_path,

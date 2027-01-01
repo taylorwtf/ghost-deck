@@ -57,6 +57,11 @@ DEFAULT_SNAPSHOT_PATH = os.path.join(DEFAULT_OUT_DIR, "baseline_snapshot.json")
 DEFAULT_PROFILE_LOG_PATH = os.path.join(DEFAULT_OUT_DIR, "profile_session.jsonl")
 DEFAULT_GUARD_LOG_PATH = os.path.join(DEFAULT_OUT_DIR, "battery_guard.jsonl")
 DEFAULT_GUARD_STATE_PATH = "/var/log/sentinel/guard.state"
+DEFAULT_SHARED_GUARD_STATE_PATH = os.path.join(DEFAULT_OUT_DIR, "guard.state")
+DEFAULT_GUARD_STATUS_PATH = os.path.join(DEFAULT_OUT_DIR, "guard_status.json")
+DEFAULT_PROFILE_STATUS_PATH = os.path.join(DEFAULT_OUT_DIR, "profile_status.json")
+DEFAULT_SOAK_REPORT_PATH = os.path.join(DEFAULT_OUT_DIR, "latest_soak.json")
+RSS_BUDGET_MB = 350.0
 
 # Target sysfs attribute groups
 PMIC_CONTROL_ATTRS = (
