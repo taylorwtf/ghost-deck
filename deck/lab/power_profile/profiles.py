@@ -892,6 +892,16 @@ class PowerProfileSession:
                     "restore": restore_res,
                 }
 
+            baseline_bat = baseline_telemetry.get("battery") or {}
+            baseline_usb = baseline_telemetry.get("usb")
+            baseline_charge_path = baseline_telemetry.get("charge_path") or {}
+            baseline_bat_details = {
+                "voltage_now": baseline_bat.get("voltage_now"),
+                "current_now": baseline_bat.get("current_now"),
+                "temp": baseline_bat.get("temp"),
+                "status": baseline_bat.get("status"),
+                "capacity_pct": baseline_bat.get("capacity_pct"),
+            }
             try:
                 append_jsonl(
                     self.log_path,
@@ -902,6 +912,11 @@ class PowerProfileSession:
                         "applied_count": len(applied),
                         "baseline_mW": baseline_telemetry["mW"],
                         "baseline_max_temp_c": baseline_telemetry["max_temp_c"],
+                        "baseline_usb_mW": baseline_charge_path.get("usb_mW"),
+                        "baseline_net_system_mW": baseline_charge_path.get("net_system_mW"),
+                        "battery": baseline_bat_details,
+                        "usb": baseline_usb,
+                        "charge_path": baseline_charge_path,
                         "utc": utc_iso(),
                     },
                 )
@@ -921,6 +936,7 @@ class PowerProfileSession:
 
             while not self._stop_event.is_set():
                 snap = sample_telemetry(sys_root=self.sys_root)
+                snap_bat = snap.get("battery") or {}
                 delta_mw = _compute_delta(snap["mW"], baseline_telemetry["mW"])
                 delta_temp = _compute_delta(
                     snap["max_temp_c"], baseline_telemetry["max_temp_c"]
@@ -940,6 +956,15 @@ class PowerProfileSession:
                             "delta_mW": delta_mw,
                             "max_temp_c": snap["max_temp_c"],
                             "delta_max_temp_c": delta_temp,
+                            "battery": {
+                                "voltage_now": snap_bat.get("voltage_now"),
+                                "current_now": snap_bat.get("current_now"),
+                                "temp": snap_bat.get("temp"),
+                                "status": snap_bat.get("status"),
+                                "capacity_pct": snap_bat.get("capacity_pct"),
+                            },
+                            "usb": snap.get("usb"),
+                            "charge_path": snap.get("charge_path"),
                             "cpu_governors": snap["cpu_governors"],
                             "devfreq_governors": snap["devfreq_governors"],
                             "utc": snap["utc"],
@@ -972,6 +997,10 @@ class PowerProfileSession:
                 "samples": sample_count,
                 "baseline_mW": baseline_telemetry["mW"],
                 "baseline_max_temp_c": baseline_telemetry["max_temp_c"],
+                "baseline_usb": baseline_usb,
+                "baseline_charge_path": baseline_charge_path,
+                "baseline_usb_mW": baseline_charge_path.get("usb_mW"),
+                "baseline_net_system_mW": baseline_charge_path.get("net_system_mW"),
                 "mean_delta_mW": (
                     round(sum(mw_deltas) / len(mw_deltas), 2) if mw_deltas else None
                 ),

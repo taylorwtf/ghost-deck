@@ -148,6 +148,153 @@ def read_battery_telemetry(sys_root: str = "/sys") -> Dict[str, Any]:
     return data
 
 
+def _parse_optional_int(raw: Optional[str]) -> Optional[int]:
+    """Parse a sysfs integer string, returning None if missing or non-numeric."""
+    if raw is None or raw == "":
+        return None
+    try:
+        return int(raw)
+    except ValueError:
+        return None
+
+
+def _parse_optional_bool(raw: Optional[str]) -> Optional[bool]:
+    """Parse a 0/1 sysfs flag into an optional boolean, returning None otherwise."""
+    val = _parse_optional_int(raw)
+    if val in (0, 1):
+        return bool(val)
+    return None
+
+
+def _summarize_numeric(values: Sequence[float | int]) -> Dict[str, Any]:
+    """Return min/max/mean summary stats or None fields when values is empty."""
+    if not values:
+        return {"min": None, "max": None, "mean": None}
+    return {
+        "min": min(values),
+        "max": max(values),
+        "mean": round(sum(values) / len(values), 2),
+    }
+
+
+def read_usb_telemetry(sys_root: str = "/sys") -> Dict[str, Any]:
+    """Read real USB power-supply telemetry from ``/sys/class/power_supply/usb/*``.
+
+    Reads all attributes in ``USB_TELEMETRY_ATTRS`` using ``safe_read_text``,
+    parses ``online``/``present`` into optional booleans and numeric attributes
+    into optional integers, and computes ``mW`` only when both ``voltage_now``
+    and ``current_now`` are valid integers. Missing, unreadable, or non-numeric
+    fields are reported as ``None`` (ZERO-MOCK, SELF-HEALING).
+    """
+    usb_dir = os.path.join(sys_root, "class", "power_supply", "usb")
+    raw_values: Dict[str, Optional[str]] = {}
+    for attr in USB_TELEMETRY_ATTRS:
+        try:
+            raw_values[attr] = safe_read_text(os.path.join(usb_dir, attr))
+        except OSError:
+            raw_values[attr] = None
+
+    data: Dict[str, Any] = {}
+    for attr in USB_TELEMETRY_ATTRS:
+        raw = raw_values.get(attr)
+        if attr in ("online", "present"):
+            data[attr] = _parse_optional_bool(raw)
+        elif attr == "type":
+            data[attr] = raw if raw else None
+        else:
+            data[attr] = _parse_optional_int(raw)
+
+    voltage_now = data.get("voltage_now")
+    current_now = data.get("current_now")
+    if (
+        isinstance(voltage_now, int)
+        and not isinstance(voltage_now, bool)
+        and isinstance(current_now, int)
+        and not isinstance(current_now, bool)
+    ):
+        data["mW"] = int(int(current_now) * int(voltage_now) / 1e9)
+    else:
+        data["mW"] = None
+    return data
+
+
+def compute_charge_path_metrics(
+    battery: Optional[Mapping[str, Any]],
+    usb: Optional[Mapping[str, Any]],
+) -> Dict[str, Any]:
+    """Derive charge-path metrics from real battery and USB telemetry readings.
+
+    Uses ``battery["status"]`` to normalize charge vs. discharge polarity across
+    kernel conventions (e.g., Qualcomm negative-when-charging vs. standard
+    positive-when-charging). Returns ``None`` for derived metrics whenever
+    required inputs are missing, USB is offline, or USB input power is <= 0.
+    """
+    bat_map = battery if isinstance(battery, Mapping) else {}
+    usb_map = usb if isinstance(usb, Mapping) else {}
+
+    raw_online = usb_map.get("online")
+    usb_online: Optional[bool]
+    if isinstance(raw_online, bool):
+        usb_online = raw_online
+    elif isinstance(raw_online, int) and raw_online in (0, 1):
+        usb_online = bool(raw_online)
+    elif isinstance(raw_online, str):
+        usb_online = _parse_optional_bool(raw_online.strip())
+    else:
+        usb_online = None
+
+    raw_usb_mw = usb_map.get("mW")
+    usb_mw = (
+        raw_usb_mw
+        if isinstance(raw_usb_mw, int) and not isinstance(raw_usb_mw, bool)
+        else None
+    )
+
+    raw_bat_mw = bat_map.get("mW")
+    bat_mw = (
+        raw_bat_mw
+        if isinstance(raw_bat_mw, int) and not isinstance(raw_bat_mw, bool)
+        else None
+    )
+
+    net_system_mw: Optional[int] = None
+    charge_efficiency_pct: Optional[float] = None
+
+    raw_status = bat_map.get("status")
+    status_norm = (
+        raw_status.strip().lower()
+        if isinstance(raw_status, str) and raw_status.strip()
+        else None
+    )
+
+    if (
+        usb_online is True
+        and usb_mw is not None
+        and usb_mw > 0
+        and bat_mw is not None
+        and status_norm is not None
+    ):
+        if status_norm == "charging":
+            bat_charge_mw = abs(bat_mw)
+            net_system_mw = usb_mw - bat_charge_mw
+            charge_efficiency_pct = round((bat_charge_mw / usb_mw) * 100.0, 2)
+        elif status_norm == "discharging":
+            net_system_mw = usb_mw + abs(bat_mw)
+        elif status_norm == "not charging":
+            net_system_mw = usb_mw if bat_mw == 0 else usb_mw + abs(bat_mw)
+        elif status_norm == "full":
+            if bat_mw == 0:
+                net_system_mw = usb_mw
+
+    return {
+        "usb_online": usb_online,
+        "usb_mW": usb_mw,
+        "battery_mW": bat_mw,
+        "net_system_mW": net_system_mw,
+        "charge_efficiency_pct": charge_efficiency_pct,
+    }
+
+
 def probe_cpufreq(
     sys_root: str = "/sys",
     access_fn: Callable[[str, int], bool] = os.access,
@@ -315,6 +462,8 @@ def sample_telemetry(sys_root: str = "/sys") -> Dict[str, Any]:
     """
     ts = time.time()
     bat = read_battery_telemetry(sys_root=sys_root)
+    usb = read_usb_telemetry(sys_root=sys_root)
+    charge_path = compute_charge_path_metrics(bat, usb)
     thermals = read_thermal_zones(sys_root=sys_root)
     zram = read_zram_stats(sys_root=sys_root)
     max_temp_c = max((z["c"] for z in thermals), default=None)
@@ -343,6 +492,8 @@ def sample_telemetry(sys_root: str = "/sys") -> Dict[str, Any]:
         "ts": round(ts, 3),
         "utc": utc_iso(ts),
         "battery": bat,
+        "usb": usb,
+        "charge_path": charge_path,
         "mW": bat["mW"],
         "thermal_zones": thermals,
         "max_temp_c": max_temp_c,
@@ -444,6 +595,20 @@ def run_capability_probe(
             "zram_present": telemetry["zram"] is not None,
             "mW": telemetry["mW"],
             "max_temp_c": telemetry["max_temp_c"],
+            "usb_online": telemetry["charge_path"]["usb_online"],
+            "usb_mW": telemetry["charge_path"]["usb_mW"],
+            "net_system_mW": telemetry["charge_path"]["net_system_mW"],
+            "charge_efficiency_pct": telemetry["charge_path"]["charge_efficiency_pct"],
+            "usb_mw_stats": _summarize_numeric(
+                [telemetry["charge_path"]["usb_mW"]]
+                if telemetry["charge_path"]["usb_mW"] is not None
+                else []
+            ),
+            "net_system_mw_stats": _summarize_numeric(
+                [telemetry["charge_path"]["net_system_mW"]]
+                if telemetry["charge_path"]["net_system_mW"] is not None
+                else []
+            ),
         },
         "unverified_hardware_assumptions": list(UNVERIFIED_HARDWARE_ASSUMPTIONS),
     }
@@ -506,6 +671,8 @@ def run_benchmark(
     samples = 0
     mw_values: List[int] = []
     temp_values: List[float] = []
+    usb_mw_values: List[int] = []
+    net_system_mw_values: List[int] = []
     write_errors: List[str] = []
 
     while True:
@@ -525,6 +692,11 @@ def run_benchmark(
             mw_values.append(int(snap["mW"]))
         if snap["max_temp_c"] is not None:
             temp_values.append(float(snap["max_temp_c"]))
+        cp = snap.get("charge_path") or {}
+        if cp.get("usb_mW") is not None:
+            usb_mw_values.append(int(cp["usb_mW"]))
+        if cp.get("net_system_mW") is not None:
+            net_system_mw_values.append(int(cp["net_system_mW"]))
 
         if max_samples is not None and samples >= max_samples:
             break
@@ -543,16 +715,12 @@ def run_benchmark(
         "duration_seconds": round(monotonic_fn() - start, 3),
         "samples": samples,
         "valid_mw_samples": len(mw_values),
-        "mw_stats": {
-            "min": min(mw_values) if mw_values else None,
-            "max": max(mw_values) if mw_values else None,
-            "mean": round(sum(mw_values) / len(mw_values), 2) if mw_values else None,
-        },
-        "max_temp_c_stats": {
-            "min": min(temp_values) if temp_values else None,
-            "max": max(temp_values) if temp_values else None,
-            "mean": round(sum(temp_values) / len(temp_values), 2) if temp_values else None,
-        },
+        "mw_stats": _summarize_numeric(mw_values),
+        "max_temp_c_stats": _summarize_numeric(temp_values),
+        "valid_usb_mw_samples": len(usb_mw_values),
+        "usb_mw_stats": _summarize_numeric(usb_mw_values),
+        "valid_net_system_mw_samples": len(net_system_mw_values),
+        "net_system_mw_stats": _summarize_numeric(net_system_mw_values),
         "write_errors": write_errors,
     }
 
