@@ -1428,16 +1428,16 @@ function makeHarness(opts) {
     bridge._layoutPulled = true;
     await flushMicrotasks();
 
-    // Clear poll timer so we only observe WS timers
+    // Clear poll timer so we only observe WS timers (10000ms handshake watchdog is active before auth)
     bridge.clearPollTimer();
-    assert.strictEqual(h.timers.size, 0);
+    assert.strictEqual(h.timers.size, 1, "10000ms WS handshake watchdog should be active before auth");
 
     const ws = h.sockets[0];
     ws.readyState = 1;
     ws.onopen();
-    // Queue a callWS before auth_ok (registers 1200ms delayed-send timer)
+    // Queue a callWS before auth_ok (registers 1200ms delayed-send timer alongside 10000ms watchdog)
     const pendingBeforeAuth = bridge.callWS("lovelace/config", { url_path: "amap-layout" });
-    assert.strictEqual(h.timers.size, 1, "Delayed callWS timer should be tracked");
+    assert.strictEqual(h.timers.size, 2, "Delayed callWS timer and WS watchdog should both be tracked");
 
     ws.onmessage({ data: JSON.stringify({ type: "auth_invalid", message: "Invalid access token" }) });
     assert.strictEqual(ws.closedCount, 1, "auth_invalid must close socket");
@@ -1472,9 +1472,9 @@ function makeHarness(opts) {
     ws.readyState = 1;
     ws.onopen();
 
-    // Call before auth_ok -> waits in _wsCallTimers, then flushes on auth_ok
+    // Call before auth_ok -> waits in _wsCallTimers (alongside 10000ms WS watchdog), then flushes on auth_ok
     const p1 = bridge.callWS("lovelace/config", { url_path: "amap-layout" });
-    assert.strictEqual(h.timers.size, 1, "1200ms wait timer scheduled");
+    assert.strictEqual(h.timers.size, 2, "1200ms wait timer and 10000ms WS watchdog scheduled");
     ws.onmessage({ data: JSON.stringify({ type: "auth_ok" }) });
     // Now flushed -> 1200ms timer cleared, 9000ms request timer active
     assert.strictEqual(h.timers.size, 1, "9000ms request timer should be active");
@@ -2767,6 +2767,428 @@ function makeHarness(opts) {
             proc.returncode,
             0,
             f"RestBridge poll watchdog Node.js test failed:\n{proc.stdout}\n{proc.stderr}",
+        )
+
+    def test_ws_handshake_watchdog_timeout_cancellation_and_generation_guard(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not available")
+
+        js_test = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+const src = fs.readFileSync(process.argv[1], "utf8");
+const rbStart = src.indexOf("class RestBridge {");
+const rbEnd = src.indexOf("class HassBridge {");
+assert(rbStart > 0 && rbEnd > rbStart, "Could not locate RestBridge class");
+const restBridgeCode = src.slice(rbStart, rbEnd) + "\nmodule.exports = RestBridge;";
+
+function flushMicrotasks() {
+  return new Promise((r) => setImmediate(r))
+    .then(() => new Promise((r) => setImmediate(r)))
+    .then(() => new Promise((r) => setImmediate(r)));
+}
+
+function makeHarness(opts) {
+  opts = opts || {};
+  const store = Object.assign(
+    {
+      amap_origin: "http://ha.local:8123",
+      hassTokens: JSON.stringify({ access_token: "direct-token-wd" }),
+    },
+    opts.store || {}
+  );
+  const localStorage = {
+    getItem: (k) => (Object.prototype.hasOwnProperty.call(store, k) ? store[k] : null),
+    setItem: (k, v) => { store[k] = String(v); },
+    removeItem: (k) => { delete store[k]; },
+  };
+
+  const listeners = {};
+  const doc = {
+    hidden: !!opts.initialHidden,
+    addEventListener: (ev, fn) => {
+      (listeners[ev] = listeners[ev] || []).push(fn);
+    },
+    removeEventListener: (ev, fn) => {
+      if (!listeners[ev]) return;
+      listeners[ev] = listeners[ev].filter((f) => f !== fn);
+    },
+  };
+
+  let nextTimerId = 1;
+  const timers = new Map();
+  const scheduled = [];
+  const setTimeoutMock = (fn, delay) => {
+    const id = nextTimerId++;
+    timers.set(id, { fn, delay });
+    scheduled.push({ id, delay });
+    return id;
+  };
+  const clearTimeoutMock = (id) => {
+    timers.delete(id);
+  };
+
+  const sockets = [];
+  const triggerOnCloseSync = !!opts.triggerOnCloseSync;
+  class FakeWebSocket {
+    constructor(url) {
+      this.url = url;
+      this.readyState = 0;
+      this.sent = [];
+      this.closedCount = 0;
+      this.onopen = null;
+      this.onmessage = null;
+      this.onerror = null;
+      this.onclose = null;
+      sockets.push(this);
+    }
+    send(data) {
+      this.sent.push(JSON.parse(data));
+    }
+    close() {
+      this.closedCount += 1;
+      this.readyState = 3;
+      if (triggerOnCloseSync && typeof this.onclose === "function") {
+        this.onclose();
+      }
+    }
+  }
+
+  let fetchHandler = opts.fetchHandler || (() => Promise.resolve({
+    ok: true,
+    status: 200,
+    headers: { get: (k) => (k.toLowerCase() === "etag" ? '"etag-wd"' : null) },
+    json: () => Promise.resolve([
+      { entity_id: "light.kitchen_ki1", state: "on", attributes: { brightness: 180 } },
+    ]),
+  }));
+
+  const sandbox = {
+    localStorage,
+    document: doc,
+    location: { origin: "http://127.0.0.1:8400", search: "?kiosk=1" },
+    URLSearchParams,
+    fetch: (url, init) => fetchHandler(url, init),
+    WebSocket: FakeWebSocket,
+    setTimeout: setTimeoutMock,
+    clearTimeout: clearTimeoutMock,
+    setInterval: () => { throw new Error("setInterval not allowed"); },
+    clearInterval: () => {},
+    module: { exports: null },
+  };
+
+  vm.runInNewContext(restBridgeCode, sandbox);
+  const RestBridge = sandbox.module.exports;
+
+  const connCalls = [];
+  const core = {
+    states: {},
+    setBridge: () => {},
+    setConn: (label, warn) => connCalls.push({ label, warn: !!warn }),
+    setStates: (m) => { core.states = m; },
+    L: { rooms: [], lights: [] },
+    paint: () => {},
+    toast: () => {},
+  };
+
+  function fireTimersByDelay(targetDelay) {
+    let fired = 0;
+    for (const [id, entry] of Array.from(timers.entries())) {
+      if (entry.delay === targetDelay) {
+        timers.delete(id);
+        entry.fn();
+        fired += 1;
+      }
+    }
+    return fired;
+  }
+
+  function fireTimerById(id) {
+    const entry = timers.get(id);
+    assert.ok(entry, "Expected timer id " + id + " to exist");
+    timers.delete(id);
+    entry.fn();
+    return entry.delay;
+  }
+
+  return {
+    RestBridge,
+    core,
+    doc,
+    listeners,
+    timers,
+    scheduled,
+    sockets,
+    connCalls,
+    fireTimersByDelay,
+    fireTimerById,
+  };
+}
+
+(async () => {
+  // 1. CONNECTING (readyState === 0) stall: 10s watchdog closes socket, rejects callWS, sets degraded chip, schedules backoff and reconnects
+  {
+    const h = makeHarness();
+    const bridge = new h.RestBridge(h.core);
+    bridge._layoutPulled = true;
+    await flushMicrotasks();
+    bridge.clearPollTimer();
+
+    assert.strictEqual(h.sockets.length, 1);
+    const ws1 = h.sockets[0];
+    assert.strictEqual(ws1.readyState, 0);
+    assert.ok(bridge._wsWatchdog !== null, "wsConnect must arm 10000ms _wsWatchdog");
+    assert.strictEqual(h.timers.get(bridge._wsWatchdog).delay, 10000);
+
+    // Queue a callWS while stalled in CONNECTING
+    const pendingCall = bridge.callWS("lovelace/config", { url_path: "amap-layout" });
+
+    // Fire 10000ms handshake watchdog
+    assert.strictEqual(h.fireTimersByDelay(10000), 1);
+    assert.strictEqual(ws1.closedCount, 1, "Watchdog must close stalled CONNECTING socket");
+    assert.strictEqual(ws1.readyState, 3);
+    assert.strictEqual(bridge.ws, null, "Watchdog must clear bridge.ws");
+    assert.strictEqual(bridge._wsWatchdog, null);
+    assert.strictEqual(bridge._wsAuthed, false);
+    assert.strictEqual(bridge.wsRetry, 1, "Watchdog must increment wsRetry");
+
+    const lastConn = h.connCalls[h.connCalls.length - 1];
+    assert.deepStrictEqual(lastConn, { label: "live (websocket down, polling)", warn: true });
+
+    let callErr = null;
+    try {
+      await pendingCall;
+    } catch (e) {
+      callErr = e;
+    }
+    assert.ok(callErr && callErr.message === "websocket handshake timeout", "Pending callWS must reject with handshake timeout, got: " + (callErr && callErr.message));
+
+    // Verify exponential backoff timer is scheduled (800..1700ms for n=0)
+    assert.ok(bridge._wsTimer !== null, "Watchdog must schedule _wsTimer reconnect");
+    const retryDelay = h.timers.get(bridge._wsTimer).delay;
+    assert.ok(retryDelay >= 800 && retryDelay < 1700, "Expected 1st retry backoff in [800, 1700), got: " + retryDelay);
+
+    // Firing backoff timer opens a new socket and arms a new 10000ms watchdog
+    h.fireTimerById(bridge._wsTimer);
+    assert.strictEqual(h.sockets.length, 2, "Backoff timer must reconnect WS");
+    assert.strictEqual(bridge.ws, h.sockets[1]);
+    assert.ok(bridge._wsWatchdog !== null);
+  }
+
+  // 2. OPEN (readyState === 1) pre-auth_ok stall: watchdog closes socket after onopen sent auth frame; disconnected bridge does not set live chip
+  {
+    const h = makeHarness();
+    const bridge = new h.RestBridge(h.core);
+    bridge._layoutPulled = true;
+    await flushMicrotasks();
+    bridge.clearPollTimer();
+
+    const ws1 = h.sockets[0];
+    ws1.readyState = 1;
+    ws1.onopen();
+    assert.deepStrictEqual(ws1.sent[0], { type: "auth", access_token: "direct-token-wd" });
+    assert.ok(bridge._wsWatchdog !== null, "Watchdog must remain armed until auth_ok");
+
+    const pendingCall = bridge.callWS("ping", {});
+    assert.strictEqual(h.fireTimersByDelay(10000), 1);
+
+    assert.strictEqual(ws1.closedCount, 1, "Watchdog must close OPEN unauthenticated socket");
+    assert.strictEqual(bridge.ws, null);
+    assert.strictEqual(bridge.wsRetry, 1);
+    assert.deepStrictEqual(h.connCalls[h.connCalls.length - 1], { label: "live (websocket down, polling)", warn: true });
+
+    let err = null;
+    try {
+      await pendingCall;
+    } catch (e) {
+      err = e;
+    }
+    assert.ok(err && err.message === "websocket handshake timeout");
+
+    // 2nd stall while disconnected must increment wsRetry (n=1 -> 1600..2500ms) and NOT overwrite offline chip
+    h.fireTimerById(bridge._wsTimer);
+    const ws2 = h.sockets[1];
+    ws2.readyState = 1;
+    ws2.onopen();
+    bridge.connected = false;
+    h.core.setConn("Home Assistant offline (HTTP 502)", true);
+    const connLenBefore = h.connCalls.length;
+
+    assert.strictEqual(h.fireTimersByDelay(10000), 1);
+    assert.strictEqual(ws2.closedCount, 1);
+    assert.strictEqual(bridge.wsRetry, 2);
+    assert.strictEqual(h.connCalls.length, connLenBefore, "Disconnected bridge must not set live (websocket down, polling)");
+    const secondRetryDelay = h.timers.get(bridge._wsTimer).delay;
+    assert.ok(secondRetryDelay >= 1600 && secondRetryDelay < 2500, "Expected 2nd retry backoff in [1600, 2500), got: " + secondRetryDelay);
+  }
+
+  // 3. Stale-generation non-interference when ws.close() triggers onclose synchronously and asynchronously
+  {
+    const h = makeHarness({ triggerOnCloseSync: true });
+    const bridge = new h.RestBridge(h.core);
+    bridge._layoutPulled = true;
+    await flushMicrotasks();
+    bridge.clearPollTimer();
+
+    const ws1 = h.sockets[0];
+    const savedOnClose = ws1.onclose;
+    const timersBefore = h.timers.size;
+    assert.strictEqual(timersBefore, 1);
+
+    // Watchdog fires -> advances _wsGen and nulls this.ws BEFORE ws.close() synchronously calls ws1.onclose()
+    assert.strictEqual(h.fireTimersByDelay(10000), 1);
+    assert.strictEqual(ws1.closedCount, 1);
+    assert.strictEqual(bridge.wsRetry, 1, "Synchronous onclose inside ws.close() must not double-increment wsRetry");
+    assert.strictEqual(h.timers.size, 1, "Exactly one reconnect timer must be scheduled");
+    assert.ok(bridge._wsTimer !== null);
+
+    // Delayed/duplicate onclose after reconnect must not touch new socket or wsRetry
+    h.fireTimerById(bridge._wsTimer);
+    const ws2 = h.sockets[1];
+    assert.strictEqual(bridge.ws, ws2);
+    savedOnClose();
+    assert.strictEqual(bridge.ws, ws2, "Late onclose from timed-out socket must not null new ws");
+    assert.strictEqual(bridge.wsRetry, 1, "Late onclose from timed-out socket must not increment wsRetry");
+  }
+
+  // 4. Watchdog cancellation on auth_ok, auth_not_required, auth_invalid, onclose, onerror, visibility hide, connect(), and destroy()
+  {
+    // 4a. auth_ok cancels watchdog and late invocation is a no-op
+    const h = makeHarness();
+    const bridge = new h.RestBridge(h.core);
+    bridge._layoutPulled = true;
+    await flushMicrotasks();
+    bridge.clearPollTimer();
+
+    const ws = h.sockets[0];
+    const savedWatchdogFn = h.timers.get(bridge._wsWatchdog).fn;
+    ws.readyState = 1;
+    ws.onopen();
+    ws.onmessage({ data: JSON.stringify({ type: "auth_ok" }) });
+    assert.strictEqual(bridge._wsWatchdog, null, "auth_ok must clear _wsWatchdog");
+    assert.strictEqual(h.timers.size, 0, "No WS timers should remain after auth_ok");
+
+    // Even if an old watchdog callback somehow ran late, _wsAuthed guard prevents closing
+    savedWatchdogFn();
+    assert.strictEqual(ws.closedCount, 0, "Authenticated socket must not be closed by stale watchdog");
+    assert.strictEqual(bridge.ws, ws);
+  }
+
+  {
+    // 4b. auth_not_required cancels watchdog
+    const h = makeHarness();
+    const bridge = new h.RestBridge(h.core);
+    bridge._layoutPulled = true;
+    await flushMicrotasks();
+    bridge.clearPollTimer();
+
+    const ws = h.sockets[0];
+    ws.readyState = 1;
+    ws.onopen();
+    ws.onmessage({ data: JSON.stringify({ type: "auth_not_required" }) });
+    assert.strictEqual(bridge._wsWatchdog, null, "auth_not_required must clear _wsWatchdog");
+    assert.strictEqual(h.timers.size, 0);
+  }
+
+  {
+    // 4c. auth_invalid cancels watchdog and leaves 0 timers
+    const h = makeHarness();
+    const bridge = new h.RestBridge(h.core);
+    bridge._layoutPulled = true;
+    await flushMicrotasks();
+    bridge.clearPollTimer();
+
+    const ws = h.sockets[0];
+    ws.readyState = 1;
+    ws.onopen();
+    ws.onmessage({ data: JSON.stringify({ type: "auth_invalid", message: "bad token" }) });
+    assert.strictEqual(bridge._wsWatchdog, null, "auth_invalid must clear _wsWatchdog");
+    assert.strictEqual(h.timers.size, 0);
+  }
+
+  {
+    // 4d. ws.onclose cancels watchdog
+    const h = makeHarness();
+    const bridge = new h.RestBridge(h.core);
+    bridge._layoutPulled = true;
+    await flushMicrotasks();
+    bridge.clearPollTimer();
+
+    const ws = h.sockets[0];
+    assert.ok(bridge._wsWatchdog !== null);
+    ws.onclose();
+    assert.strictEqual(bridge._wsWatchdog, null, "ws.onclose must clear _wsWatchdog");
+    assert.strictEqual(h.fireTimersByDelay(10000), 0, "Cleared watchdog must not fire");
+  }
+
+  {
+    // 4e. ws.onerror cancels watchdog AND closes socket still in readyState 0 or 1 so recovery is not wedged
+    const h = makeHarness();
+    const bridge = new h.RestBridge(h.core);
+    bridge._layoutPulled = true;
+    await flushMicrotasks();
+    bridge.clearPollTimer();
+
+    const ws1 = h.sockets[0];
+    assert.strictEqual(ws1.readyState, 0);
+    assert.ok(bridge._wsWatchdog !== null);
+    ws1.onerror();
+    assert.strictEqual(bridge._wsWatchdog, null, "ws.onerror must clear _wsWatchdog");
+    assert.strictEqual(ws1.closedCount, 1, "ws.onerror must close socket stuck in readyState 0");
+    assert.strictEqual(ws1.readyState, 3);
+    assert.strictEqual(h.timers.size, 0);
+
+    // Because readyState is now 3, a subsequent wsConnect() (e.g. from _onStatesSuccess) is NOT blocked
+    bridge.wsConnect();
+    assert.strictEqual(h.sockets.length, 2, "Recovery after ws.onerror without onclose must open a new socket");
+    const ws2 = h.sockets[1];
+    ws2.readyState = 1;
+    ws2.onerror();
+    assert.strictEqual(bridge._wsWatchdog, null, "ws.onerror in state 1 must clear _wsWatchdog");
+    assert.strictEqual(ws2.closedCount, 1, "ws.onerror must close socket stuck in readyState 1");
+    assert.strictEqual(ws2.readyState, 3);
+  }
+
+  {
+    // 4f. destroy() and visibility hide cancel watchdog and leave 0 timers
+    const h = makeHarness();
+    const bridge = new h.RestBridge(h.core);
+    bridge._layoutPulled = true;
+    await flushMicrotasks();
+
+    assert.ok(bridge._wsWatchdog !== null);
+    h.doc.hidden = true;
+    h.listeners.visibilitychange[0]();
+    assert.strictEqual(bridge._wsWatchdog, null, "Visibility hide must clear _wsWatchdog");
+    assert.strictEqual(h.timers.size, 0);
+
+    h.doc.hidden = false;
+    h.listeners.visibilitychange[0]();
+    await flushMicrotasks();
+    assert.ok(bridge._wsWatchdog !== null, "Visibility resume must arm new _wsWatchdog");
+
+    bridge.destroy();
+    assert.strictEqual(bridge._wsWatchdog, null, "destroy() must clear _wsWatchdog");
+    assert.strictEqual(h.timers.size, 0, "destroy() must leave 0 pending timers");
+  }
+})().catch((e) => {
+  console.error(e);
+  process.exit(1);
+});
+"""
+        proc = subprocess.run(
+            [node, "-e", js_test, AMAP_JS],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(
+            proc.returncode,
+            0,
+            f"RestBridge WS handshake watchdog Node.js test failed:\n{proc.stdout}\n{proc.stderr}",
         )
 
 

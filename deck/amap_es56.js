@@ -5304,6 +5304,7 @@ class RestBridge {
     this.wsRetry = 0;
     this._wsGen = 0;
     this._wsTimer = null;
+    this._wsWatchdog = null;
     this._wsAuthed = false;
     this._wsAuthFailed = false;
     this._wsCallTimers = [];
@@ -5410,6 +5411,12 @@ class RestBridge {
       this._wsTimer = null;
     }
   }
+  clearWsWatchdog() {
+    if (this._wsWatchdog) {
+      clearTimeout(this._wsWatchdog);
+      this._wsWatchdog = null;
+    }
+  }
   _flushWsCallTimers() {
     const list = this._wsCallTimers;
     if (!list || !list.length) return;
@@ -5447,6 +5454,7 @@ class RestBridge {
   closeWS(reason) {
     this._wsGen = (this._wsGen || 0) + 1;
     this.clearWsTimer();
+    this.clearWsWatchdog();
     this._wsAuthed = false;
     const ws = this.ws;
     this.ws = null;
@@ -5741,6 +5749,7 @@ class RestBridge {
     }
   }
   _onWsAuthed(ws) {
+    this.clearWsWatchdog();
     this.wsRetry = 0;
     this._wsAuthed = true;
     this._wsAuthFailed = false;
@@ -5759,7 +5768,9 @@ class RestBridge {
     if (this.isProxyBase() || !this.token) return;
     if (typeof document !== "undefined" && document.hidden) return;
     if (this.ws && (this.ws.readyState === 0 || this.ws.readyState === 1)) return;
+    var self = this;
     this.clearWsTimer();
+    this.clearWsWatchdog();
     const gen = (this._wsGen || 0) + 1;
     this._wsGen = gen;
     this._wsAuthed = false;
@@ -5769,6 +5780,32 @@ class RestBridge {
       const ws = new WebSocket(u);
       this.ws = ws;
       const isStale = () => this._destroyed || this.ws !== ws || this._wsGen !== gen;
+      this._wsWatchdog = setTimeout(function() {
+        if (self._destroyed || self.ws !== ws || self._wsGen !== gen || self._wsAuthed) return;
+        self._wsWatchdog = null;
+        self._wsGen = (self._wsGen || 0) + 1;
+        self.ws = null;
+        self._wsAuthed = false;
+        try {
+          if (typeof ws.close === "function") ws.close();
+        } catch (e) {
+        }
+        self._rejectPendingWS(new Error("websocket handshake timeout"));
+        if (self._destroyed || self._wsAuthFailed) return;
+        if (typeof document !== "undefined" && document.hidden) return;
+        if (self.isProxyBase() || !self.token) return;
+        var n = self.wsRetry++;
+        if (self.connected) self.core.setConn("live (websocket down, polling)", true);
+        var dl = Math.min(3e4, 800 * Math.pow(2, Math.min(n, 6))) + Math.random() * 900;
+        var retryGen = self._wsGen;
+        self.clearWsTimer();
+        self._wsTimer = setTimeout(function() {
+          self._wsTimer = null;
+          if (self._wsGen === retryGen && !self._destroyed && !self._wsAuthFailed) {
+            self.wsConnect();
+          }
+        }, dl);
+      }, 10000);
       ws.onopen = () => {
         if (isStale()) return;
         try {
@@ -5820,6 +5857,7 @@ class RestBridge {
       };
       ws.onclose = () => {
         if (isStale()) return;
+        this.clearWsWatchdog();
         this.ws = null;
         this._wsAuthed = false;
         this._rejectPendingWS(new Error("websocket closed"));
@@ -5839,10 +5877,20 @@ class RestBridge {
       };
       ws.onerror = () => {
         if (isStale()) return;
+        this.clearWsWatchdog();
+        if (ws.readyState === 0 || ws.readyState === 1) {
+          try {
+            if (typeof ws.close === "function") ws.close();
+          } catch (e) {
+          }
+        }
       };
     } catch (e) {
-      this.ws = null;
-      this._wsAuthed = false;
+      if (this._wsGen === gen) {
+        this.clearWsWatchdog();
+        this.ws = null;
+        this._wsAuthed = false;
+      }
       if (this.connected) this.core.setConn("live (websocket unavailable)", true);
     }
   }
