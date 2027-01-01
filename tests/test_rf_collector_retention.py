@@ -218,7 +218,7 @@ class TestRfCollectorRetention(unittest.TestCase):
 
         from lab import runtime as lab_runtime
 
-        ceiling = 163840
+        ceiling = 180224
         before = lab_runtime.sqlite_db_bytes(self.db_path)
         self.assertGreater(before, ceiling)
 
@@ -574,7 +574,7 @@ class TestRfCollectorRetention(unittest.TestCase):
         self.db.commit()
         self.db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
 
-        ceiling = 163840
+        ceiling = 180224
         self.assertGreater(lab_runtime.sqlite_db_bytes(self.db_path), ceiling * 2)
 
         traced_sql = []
@@ -677,7 +677,7 @@ class TestRfCollectorRetention(unittest.TestCase):
         self.db.commit()
         self.db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
 
-        ceiling = 163840
+        ceiling = 180224
         self.assertGreater(lab_runtime.sqlite_db_bytes(self.db_path), ceiling * 2)
 
         ok = rf_collector.prune_db(
