@@ -359,13 +359,31 @@ class TestRfmapHttpAndIsolation(unittest.TestCase):
         self.assertNotIn("`", rfmap_block)
         self.assertNotIn("ResizeObserver", rfmap_block)
 
-        css_m = re.search(r"\.amap button\.rfmap-btn\{.*?\.amap \.rfmap-note\{[^}]*\}", js, re.DOTALL)
-        self.assertIsNotNone(css_m, "Expected RFMap CSS rules in deck/amap_es56.js")
+        css_m = re.search(
+            r"\.amap button\.rfmap-btn\{.*?\.amap \.rfmap-note\{[^\n]*\n\.amap \.sr-only\{[^}]*\}",
+            js,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(css_m, "Expected RFMap CSS rules and .amap .sr-only in deck/amap_es56.js")
         rfmap_css = css_m.group(0)
         self.assertIsNone(re.search(r"(?<![a-zA-Z-])gap\s*:", rfmap_css))
         self.assertNotIn("display:grid", rfmap_css.replace(" ", ""))
         self.assertNotIn("inset:", rfmap_css)
         self.assertNotIn(":focus-visible", rfmap_css)
+
+        panel_m = re.search(r'<section\s+id="rfmapPanel"[^>]*>', js)
+        self.assertIsNotNone(panel_m, "Expected #rfmapPanel markup in deck/amap_es56.js")
+        self.assertNotIn("aria-live", panel_m.group(0))
+
+        stage_m = re.search(r'<div id="stage">.*?</div>\s*<aside id="aside">', js, re.DOTALL)
+        self.assertIsNotNone(stage_m, "Expected #stage markup before #aside in deck/amap_es56.js")
+        live_m = re.search(r'<div\s+id="rfmapLive"[^>]*>', stage_m.group(0))
+        self.assertIsNotNone(live_m, "Expected #rfmapLive inside #stage in deck/amap_es56.js")
+        live_tag = live_m.group(0)
+        self.assertIn('class="sr-only"', live_tag)
+        self.assertIn('role="status"', live_tag)
+        self.assertIn('aria-live="polite"', live_tag)
+        self.assertIn('aria-atomic="true"', live_tag)
 
 
 @unittest.skipUnless(sync_playwright is not None, "playwright is not installed")
@@ -485,6 +503,168 @@ class TestRfmapOverlayBrowser(unittest.TestCase):
             browser.close()
 
         self.assertEqual(console_errors, [], f"Unexpected console errors: {console_errors}")
+        self.assertEqual(page_errors, [], f"Unexpected page errors: {page_errors}")
+
+    def test_rfmap_live_region_announces_transitions_only(self) -> None:
+        console_errors = []
+        page_errors = []
+        state_ctrl = {"phase": "tick", "tick_idx": 0}
+        tick_ages = [1.2, 5.2, 9.2]
+
+        base_gates = [
+            {"gate": 1, "status": "PASS"},
+            {"gate": 2, "status": "PASS"},
+            {"gate": 3, "status": "PASS"},
+            {"gate": 4, "status": "READY"},
+        ]
+
+        def _make_payload(overall: str, active_room, reason: str, age_s: float) -> dict:
+            return {
+                "overall_state": overall,
+                "active_room": active_room,
+                "reason": reason,
+                "calibrated_rooms": 5,
+                "total_rooms": 8,
+                "sample_age_s": age_s,
+                "gates": base_gates,
+                "rooms": [],
+            }
+
+        def _handle_rfmap(route) -> None:
+            phase = state_ctrl["phase"]
+            if phase == "tick":
+                idx = min(state_ctrl["tick_idx"], len(tick_ages) - 1)
+                state_ctrl["tick_idx"] += 1
+                payload = _make_payload("OCCUPIED", "living_room", "OK", tick_ages[idx])
+            elif phase == "room_change":
+                payload = _make_payload("OCCUPIED", "kitchen", "OK", 1.1)
+            elif phase == "quiet":
+                payload = _make_payload("QUIET", None, "OK", 1.3)
+            elif phase == "stale":
+                payload = _make_payload("STANDBY", None, "STALE_RF_INPUT", 18.5)
+            elif phase == "error":
+                route.fulfill(status=503, content_type="application/json", body='{"error":"unavailable"}')
+                return
+            else:
+                payload = _make_payload("STANDBY", None, "UNCALIBRATED", 0.0)
+            route.fulfill(
+                status=200,
+                content_type="application/json",
+                body=json.dumps(payload),
+            )
+
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            context = browser.new_context(viewport={"width": 1280, "height": 800})
+            context.add_init_script(
+                """
+                (function () {
+                  var origSetTimeout = window.setTimeout;
+                  window.setTimeout = function (fn, delay) {
+                    var args = Array.prototype.slice.call(arguments, 2);
+                    var adjusted = delay === 4000 ? 100 : delay;
+                    return origSetTimeout.apply(window, [fn, adjusted].concat(args));
+                  };
+                })();
+                """
+            )
+            page = context.new_page()
+            page.on("console", lambda msg: console_errors.append(msg.text) if msg.type == "error" else None)
+            page.on("pageerror", lambda err: page_errors.append(str(err)))
+            page.route("**/api/rfmap", _handle_rfmap)
+
+            page.goto(f"http://127.0.0.1:{self.port}/map/?kiosk=1", wait_until="domcontentloaded")
+            page.wait_for_selector("#bRfmap", timeout=10000)
+
+            self.assertIsNone(page.get_attribute("#rfmapPanel", "aria-live"))
+            self.assertEqual(page.get_attribute("#rfmapLive", "role"), "status")
+            self.assertEqual(page.get_attribute("#rfmapLive", "aria-live"), "polite")
+            self.assertEqual(page.get_attribute("#rfmapLive", "aria-atomic"), "true")
+            self.assertTrue(
+                page.evaluate("() => Boolean(document.querySelector('#stage #rfmapLive'))")
+            )
+
+            # Observe #rfmapLive mutations before toggling RF MAP on
+            page.evaluate(
+                """
+                () => {
+                  window.__rfmapLiveMutations = [];
+                  var live = document.querySelector('#rfmapLive');
+                  window.__rfmapLiveObserver = new MutationObserver(function () {
+                    window.__rfmapLiveMutations.push(live.textContent);
+                  });
+                  window.__rfmapLiveObserver.observe(live, {
+                    childList: true,
+                    characterData: true,
+                    subtree: true
+                  });
+                }
+                """
+            )
+
+            # Phase 1: 3 polls with unchanged occupancy and ticking sample_age_s (1.2 -> 5.2 -> 9.2)
+            page.click("#bRfmap")
+            page.wait_for_function(
+                "() => { var el = document.querySelector('#rfmapPanel'); return el && el.textContent.indexOf('AGE 9.2s') !== -1; }",
+                timeout=10000,
+            )
+            muts_after_ticks = page.evaluate("() => window.__rfmapLiveMutations.slice()")
+            self.assertEqual(
+                len(muts_after_ticks),
+                1,
+                f"Expected exactly 1 announcement across 3 age-only polls (no LOADING spam), got {muts_after_ticks}",
+            )
+            self.assertIn("Occupied, Living Room", muts_after_ticks[0])
+            self.assertNotIn("LOADING", muts_after_ticks[0])
+
+            # Phase 2: active_room changes -> 1 new mutation
+            state_ctrl["phase"] = "room_change"
+            page.wait_for_function(
+                "() => { var el = document.querySelector('#rfmapPanel'); return el && el.textContent.indexOf('KITCHEN') !== -1; }",
+                timeout=10000,
+            )
+            muts_after_room = page.evaluate("() => window.__rfmapLiveMutations.slice()")
+            self.assertEqual(len(muts_after_room), 2, f"Expected 1 mutation on room change: {muts_after_room}")
+            self.assertIn("Occupied, Kitchen", muts_after_room[-1])
+
+            # Phase 3: overall_state changes to QUIET -> 1 new mutation
+            state_ctrl["phase"] = "quiet"
+            page.wait_for_function(
+                "() => { var el = document.querySelector('#rfmapPanel'); return el && el.textContent.indexOf('QUIET') !== -1; }",
+                timeout=10000,
+            )
+            muts_after_quiet = page.evaluate("() => window.__rfmapLiveMutations.slice()")
+            self.assertEqual(len(muts_after_quiet), 3, f"Expected 1 mutation on QUIET change: {muts_after_quiet}")
+            self.assertIn("Quiet", muts_after_quiet[-1])
+
+            # Phase 4: staleness transition -> 1 new mutation
+            state_ctrl["phase"] = "stale"
+            page.wait_for_function(
+                "() => { var el = document.querySelector('#rfmapPanel'); return el && el.textContent.indexOf('STALE 18.5s') !== -1; }",
+                timeout=10000,
+            )
+            muts_after_stale = page.evaluate("() => window.__rfmapLiveMutations.slice()")
+            self.assertEqual(len(muts_after_stale), 4, f"Expected 1 mutation on stale transition: {muts_after_stale}")
+            self.assertIn("Data stale", muts_after_stale[-1])
+
+            # Phase 5: poll error transition -> 1 new mutation
+            state_ctrl["phase"] = "error"
+            page.wait_for_function(
+                "() => { var el = document.querySelector('#rfmapPanel'); return el && el.textContent.indexOf('HTTP 503') !== -1; }",
+                timeout=10000,
+            )
+            muts_after_err = page.evaluate("() => window.__rfmapLiveMutations.slice()")
+            self.assertEqual(len(muts_after_err), 5, f"Expected 1 mutation on poll error: {muts_after_err}")
+            self.assertIn("HTTP 503", muts_after_err[-1])
+
+            # Toggle OFF -> #rfmapLive text clears cleanly
+            page.click("#bRfmap")
+            self.assertEqual(page.text_content("#rfmapLive"), "")
+
+            browser.close()
+
+        unexpected_console = [m for m in console_errors if "503" not in m]
+        self.assertEqual(unexpected_console, [], f"Unexpected console errors: {unexpected_console}")
         self.assertEqual(page_errors, [], f"Unexpected page errors: {page_errors}")
 
 
