@@ -7497,6 +7497,36 @@ def get_rfmap_snapshot(now=None, out_dir=None, max_stale_s=None):
 # --- END READ-ONLY /api/rfmap STATUS ---
 
 
+CONTROL_IP_TOS = 0x10  # IPTOS_LOWDELAY for control-plane HTB class 1:10
+BULK_IP_TOS = 0x00     # Default TOS for bulk export/ring HTB class 1:20
+
+
+def _set_socket_tos(sock, tos):
+    """Apply IP_TOS on an IPv4 socket; return True on success."""
+    if sock is None:
+        return False
+    try:
+        if getattr(sock, "family", None) == socket.AF_INET:
+            sock.setsockopt(socket.IPPROTO_IP, socket.IP_TOS, int(tos))
+            return True
+    except (OSError, AttributeError):
+        return False
+    return False
+
+
+def _route_response_tos(path_only):
+    """Return IP_TOS value to apply to response sockets for control/bulk routes."""
+    if path_only in ("/api/meta", "/api/health"):
+        return CONTROL_IP_TOS
+    if (
+        path_only.startswith("/api/export/")
+        or path_only.startswith("/api/exportfile")
+        or path_only.startswith("/ring/")
+    ):
+        return BULK_IP_TOS
+    return None
+
+
 class H(BaseHTTPRequestHandler):
     timeout = DEFAULT_REQUEST_TIMEOUT
 
@@ -7504,6 +7534,12 @@ class H(BaseHTTPRequestHandler):
         if self.timeout == DEFAULT_REQUEST_TIMEOUT or "DECK_HTTP_TIMEOUT" in os.environ:
             self.timeout = get_request_timeout()
         super().setup()
+
+    def _apply_response_tos(self, path_only):
+        tos = _route_response_tos(path_only)
+        if tos is not None:
+            return _set_socket_tos(getattr(self, "connection", None), tos)
+        return False
 
     def _is_ha_authorized(self, authed_tok=None):
         if self._client_is_loopback():
@@ -8439,6 +8475,7 @@ class H(BaseHTTPRequestHandler):
                 return
         elif not self._check_host():
             return
+        self._apply_response_tos(path_only)
         if path_only == "/ws":
             self._ws()
             return
