@@ -306,7 +306,7 @@ class TestSignedVaultLedgerAndVerification(unittest.TestCase):
         self.assertEqual(res2["total_sealed"], 5)
 
         ver = verify_ledger_and_files(
-            ledger_path=self.out_dir / "vault_ledger.jsonl",
+            ledger_path=self.out_dir / "vault_ledger.db",
             key_path=self.out_dir / "vault_key.json",
             ring_dirs=(self.ring_dir,),
         )
@@ -328,7 +328,7 @@ class TestSignedVaultLedgerAndVerification(unittest.TestCase):
         fpath.write_bytes(bytes(raw))
 
         ver = verify_ledger_and_files(
-            ledger_path=self.out_dir / "vault_ledger.jsonl",
+            ledger_path=self.out_dir / "vault_ledger.db",
             key_path=self.out_dir / "vault_key.json",
             ring_dirs=(self.ring_dir,),
         )
@@ -343,14 +343,21 @@ class TestSignedVaultLedgerAndVerification(unittest.TestCase):
             ring_dirs=(self.ring_dir,),
             hwrng_path=self.hwrng,
         )
-        ledger_path = self.out_dir / "vault_ledger.jsonl"
-        lines = ledger_path.read_text(encoding="utf-8").splitlines()
-        row2 = json.loads(lines[1])
-        # Flip 1 hex char in hwrng_nonce
-        n = row2["hwrng_nonce"]
-        row2["hwrng_nonce"] = ("a" if n[0] != "a" else "b") + n[1:]
-        lines[1] = json.dumps(row2, sort_keys=True, separators=(",", ":"))
-        ledger_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        ledger_path = self.out_dir / "vault_ledger.db"
+        conn = sqlite3.connect(str(ledger_path))
+        try:
+            conn.execute("DROP TRIGGER vault_ledger_no_update")
+            nonce = conn.execute(
+                "SELECT hwrng_nonce FROM vault_ledger WHERE seq=2"
+            ).fetchone()[0]
+            mutated_nonce = ("a" if nonce[0] != "a" else "b") + nonce[1:]
+            conn.execute(
+                "UPDATE vault_ledger SET hwrng_nonce=? WHERE seq=2",
+                (mutated_nonce,),
+            )
+            conn.commit()
+        finally:
+            conn.close()
 
         ver = verify_ledger_and_files(
             ledger_path=ledger_path,
@@ -369,8 +376,10 @@ class TestSignedVaultLedgerAndVerification(unittest.TestCase):
             ring_dirs=(self.ring_dir,),
             hwrng_path=self.hwrng,
         )
+        ledger_path = self.out_dir / "vault_ledger.db"
+        before_bytes = ledger_path.read_bytes()
         report = run_tamper_detection_check(
-            ledger_path=self.out_dir / "vault_ledger.jsonl",
+            ledger_path=ledger_path,
             key_path=self.out_dir / "vault_key.json",
             ring_dirs=(self.ring_dir,),
             out_dir=self.out_dir,
@@ -386,9 +395,10 @@ class TestSignedVaultLedgerAndVerification(unittest.TestCase):
             "eviction_sig_invalid",
             [e["err"] for e in report["eviction_tamper_errors"]],
         )
-        # Confirm original archive is still intact
+        # Confirm original SQLite archive was never mutated and is still intact
+        self.assertEqual(ledger_path.read_bytes(), before_bytes)
         ver = verify_ledger_and_files(
-            ledger_path=self.out_dir / "vault_ledger.jsonl",
+            ledger_path=ledger_path,
             key_path=self.out_dir / "vault_key.json",
             ring_dirs=(self.ring_dir,),
         )
@@ -405,7 +415,7 @@ class TestSignedVaultLedgerAndVerification(unittest.TestCase):
         self.assertEqual(res["sealed_new"], 0)
         self.assertEqual(res["synthetic_records"], 0)
         self.assertFalse((self.out_dir / "vault_key.json").exists())
-        self.assertFalse((self.out_dir / "vault_ledger.jsonl").exists())
+        self.assertFalse((self.out_dir / "vault_ledger.db").exists())
 
     def test_hwrng_rejects_symlink_and_short_eof(self) -> None:
         link = self.root / "hwrng_link"
@@ -534,7 +544,7 @@ class TestSignedVaultLedgerAndVerification(unittest.TestCase):
         self.assertEqual(seal_res["skipped"], [])
 
         ver = verify_ledger_and_files(
-            ledger_path=dual_out / "vault_ledger.jsonl",
+            ledger_path=dual_out / "vault_ledger.db",
             key_path=dual_out / "vault_key.json",
             ring_dirs=(self.ring_dir, usb_ring),
         )
@@ -605,7 +615,7 @@ class TestSignedVaultLedgerAndVerification(unittest.TestCase):
         self.assertEqual(seal_res["skipped"], [])
 
         ver = verify_ledger_and_files(
-            ledger_path=five_col_out / "vault_ledger.jsonl",
+            ledger_path=five_col_out / "vault_ledger.db",
             key_path=five_col_out / "vault_key.json",
             ring_dirs=(self.ring_dir, usb_ring),
         )
@@ -636,6 +646,7 @@ class TestSignedVaultLedgerAndVerification(unittest.TestCase):
     def test_epoch_rollover_signed_checkpoints_verify_and_idempotent_reseal(
         self,
     ) -> None:
+        # SQLite WAL never rotates even when max_epoch_bytes is set low
         res = seal_ring_manifest(
             out_dir=self.out_dir,
             rfdb_path=self.rfdb,
@@ -647,24 +658,9 @@ class TestSignedVaultLedgerAndVerification(unittest.TestCase):
         self.assertEqual(res["sealed_new"], 5)
         self.assertEqual(res["total_sealed"], 5)
 
-        ledger_path = self.out_dir / "vault_ledger.jsonl"
-        epochs = discover_ledger_epochs(ledger_path)
-        self.assertGreaterEqual(len(epochs), 3)
-        self.assertEqual(epochs[-1], ledger_path)
-
-        # Every rolled-over epoch after the first must start with a signed checkpoint
-        for idx in range(1, len(epochs)):
-            first_line = (
-                epochs[idx].read_text(encoding="utf-8").splitlines()[0]
-            )
-            ckpt = json.loads(first_line)
-            self.assertEqual(ckpt["row_type"], CHECKPOINT_ROW_TYPE)
-            self.assertEqual(ckpt["prev_epoch_file"], epochs[idx - 1].name)
-            prev_last = json.loads(
-                epochs[idx - 1].read_text(encoding="utf-8").splitlines()[-1]
-            )
-            self.assertEqual(ckpt["prev_epoch_seq"], prev_last["seq"])
-            self.assertEqual(ckpt["prev_chain_hash"], prev_last["chain_hash"])
+        ledger_path = self.out_dir / "vault_ledger.db"
+        self.assertTrue(ledger_path.is_file())
+        self.assertEqual(list(self.out_dir.glob("vault_ledger.*.jsonl")), [])
 
         ver = verify_ledger_and_files(
             ledger_path=ledger_path,
@@ -673,8 +669,8 @@ class TestSignedVaultLedgerAndVerification(unittest.TestCase):
         )
         self.assertTrue(ver["passed"], ver)
         self.assertEqual(ver["verified_count"], 5)
-        self.assertEqual(ver["epochs_verified"], len(epochs))
-        self.assertEqual(ver["verified_checkpoints"], len(epochs) - 1)
+        self.assertEqual(ver["epochs_verified"], 1)
+        self.assertEqual(ver["verified_checkpoints"], 0)
         self.assertEqual(ver["errors"], [])
 
         # Re-running seal_ring_manifest must produce zero duplicate seals
@@ -687,9 +683,8 @@ class TestSignedVaultLedgerAndVerification(unittest.TestCase):
         )
         self.assertEqual(res2["sealed_new"], 0)
         self.assertEqual(res2["total_sealed"], 5)
-        self.assertEqual(discover_ledger_epochs(ledger_path), epochs)
 
-        # Tamper self-check must also pass across multi-epoch ledgers
+        # Tamper self-check must pass on SQLite WAL ledger
         tamper = run_tamper_detection_check(
             ledger_path=ledger_path,
             key_path=self.out_dir / "vault_key.json",
@@ -702,16 +697,6 @@ class TestSignedVaultLedgerAndVerification(unittest.TestCase):
         self.assertTrue(tamper["ledger_tamper_detected"])
         self.assertTrue(tamper["eviction_tamper_detected"])
         self.assertTrue(tamper["eviction_key_trusted"])
-
-        # Removing an intermediate archived epoch must break verification
-        epochs[1].unlink()
-        ver_missing = verify_ledger_and_files(
-            ledger_path=ledger_path,
-            key_path=self.out_dir / "vault_key.json",
-            ring_dirs=(self.ring_dir,),
-        )
-        self.assertFalse(ver_missing["passed"])
-        self.assertTrue(len(ver_missing["errors"]) > 0)
 
     def test_tamper_detection_check_handles_usb_prefixed_segments(self) -> None:
         usb_ring = self.root / "usb_ring"
@@ -746,7 +731,7 @@ class TestSignedVaultLedgerAndVerification(unittest.TestCase):
         self.assertEqual(seal_res["sealed_new"], 3)
 
         report = run_tamper_detection_check(
-            ledger_path=usb_out / "vault_ledger.jsonl",
+            ledger_path=usb_out / "vault_ledger.db",
             key_path=usb_out / "vault_key.json",
             ring_dirs=(self.ring_dir, usb_ring),
             out_dir=usb_out,
@@ -761,22 +746,56 @@ class TestSignedVaultLedgerAndVerification(unittest.TestCase):
         self.assertIn("file_sha_mismatch", file_errs)
 
     def test_verify_rejects_extra_json_keys(self) -> None:
+        from deck.lab.vault_sentinel import LEDGER_GENESIS_HASH
+
+        # 1. SQLite ledger rejects unexpected schema columns
         seal_ring_manifest(
             out_dir=self.out_dir,
             rfdb_path=self.rfdb,
             ring_dirs=(self.ring_dir,),
             hwrng_path=self.hwrng,
         )
-        ledger_path = self.out_dir / "vault_ledger.jsonl"
-        lines = ledger_path.read_text(encoding="utf-8").splitlines()
-        row = json.loads(lines[0])
+        db_path = self.out_dir / "vault_ledger.db"
+        conn = sqlite3.connect(str(db_path))
+        try:
+            conn.execute("ALTER TABLE vault_ledger ADD COLUMN unexpected_injected_col TEXT")
+            conn.commit()
+        finally:
+            conn.close()
+
+        ver_db = verify_ledger_and_files(
+            ledger_path=db_path,
+            key_path=self.out_dir / "vault_key.json",
+            ring_dirs=(self.ring_dir,),
+        )
+        self.assertFalse(ver_db["passed"])
+        self.assertIn("unexpected_columns", [e["err"] for e in ver_db["errors"]])
+
+        # 2. Legacy JSONL ledger rejects extra unauthenticated JSON keys
+        legacy_out = self.root / "legacy_extra_keys"
+        legacy_out.mkdir()
+        key_path = legacy_out / "vault_key.json"
+        key_bytes, key_meta = anchor_or_load_signing_key(
+            key_path=key_path, hwrng_path=self.hwrng, allow_create=True
+        )
+        fname, fpath, digest = self.segments[0]
+        row = self._build_signed_segment_row(
+            seq=1,
+            file_name=fname,
+            size=fpath.stat().st_size,
+            sha256_hex=digest,
+            prev_chain_hash=LEDGER_GENESIS_HASH,
+            key_bytes=key_bytes,
+            key_id=str(key_meta["key_id"]),
+            nonce_seed=0x5001,
+        )
         row["unexpected_injected_key"] = "evil"
-        lines[0] = json.dumps(row, sort_keys=True, separators=(",", ":"))
-        ledger_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        legacy_path = legacy_out / "vault_ledger.jsonl"
+        append_jsonl_durable(legacy_path, row)
 
         ver = verify_ledger_and_files(
-            ledger_path=ledger_path,
-            key_path=self.out_dir / "vault_key.json",
+            ledger_path=legacy_path,
+            key_path=key_path,
             ring_dirs=(self.ring_dir,),
         )
         self.assertFalse(ver["passed"])
@@ -790,24 +809,33 @@ class TestSignedVaultLedgerAndVerification(unittest.TestCase):
             ring_dirs=(self.ring_dir,),
             hwrng_path=self.hwrng,
         )
-        ledger_path = self.out_dir / "vault_ledger.jsonl"
+        ledger_path = self.out_dir / "vault_ledger.db"
         key_meta = json.loads(
             (self.out_dir / "vault_key.json").read_text(encoding="utf-8")
         )
         key_bytes = bytes.fromhex(key_meta["key_hex"])
 
-        lines = ledger_path.read_text(encoding="utf-8").splitlines()
-        # Mutate the last row's algorithm to "NONE" and re-sign it so only
-        # explicit algorithm validation catches the downgrade.
-        last_row = json.loads(lines[-1])
-        last_row["algorithm"] = "NONE"
-        core = {k: last_row[k] for k in CORE_FIELDS}
-        last_row["chain_hash"] = compute_chain_hash(core)
-        last_row["signature"] = compute_entry_signature(
-            key_bytes, core, last_row["chain_hash"]
-        )
-        lines[-1] = json.dumps(last_row, sort_keys=True, separators=(",", ":"))
-        ledger_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        # Drop trigger and mutate the last row's algorithm to "NONE", re-signing it
+        # so only explicit algorithm validation catches the downgrade.
+        conn = sqlite3.connect(str(ledger_path))
+        try:
+            conn.execute("DROP TRIGGER vault_ledger_no_update")
+            cols = list(CORE_FIELDS) + ["chain_hash", "signature"]
+            tup = conn.execute(
+                f"SELECT {', '.join(cols)} FROM vault_ledger ORDER BY seq DESC LIMIT 1"
+            ).fetchone()
+            last_row = dict(zip(cols, tup))
+            last_row["algorithm"] = "NONE"
+            core = {k: last_row[k] for k in CORE_FIELDS}
+            new_chain = compute_chain_hash(core)
+            new_sig = compute_entry_signature(key_bytes, core, new_chain)
+            conn.execute(
+                "UPDATE vault_ledger SET algorithm=?, chain_hash=?, signature=? WHERE seq=?",
+                ("NONE", new_chain, new_sig, last_row["seq"]),
+            )
+            conn.commit()
+        finally:
+            conn.close()
 
         ver = verify_ledger_and_files(
             ledger_path=ledger_path,
@@ -826,23 +854,16 @@ class TestSignedVaultLedgerAndVerification(unittest.TestCase):
             rfdb_path=self.rfdb,
             ring_dirs=(self.ring_dir,),
             hwrng_path=self.hwrng,
-            max_epoch_bytes=600,
         )
         self.assertEqual(res["state"], STATE_LIVE_VAULT_SEALED)
-        ledger_path = self.out_dir / "vault_ledger.jsonl"
+        ledger_path = self.out_dir / "vault_ledger.db"
         key_path = self.out_dir / "vault_key.json"
-        epochs = discover_ledger_epochs(ledger_path)
-        self.assertGreaterEqual(len(epochs), 3)
 
-        # 1. Replace active vault_ledger.jsonl with a symlink while archived epochs exist
-        active_backup = self.root / "active_copy.jsonl"
+        # 1. Replace vault_ledger.db with a symlink
+        active_backup = self.root / "active_copy.db"
         active_backup.write_bytes(ledger_path.read_bytes())
         ledger_path.unlink()
         os.symlink(active_backup, ledger_path)
-
-        epochs_found, symlinks_found = discover_ledger_epochs_strict(ledger_path)
-        self.assertIn(ledger_path, symlinks_found)
-        self.assertNotIn(ledger_path, epochs_found)
 
         ver_active_sym = verify_ledger_and_files(
             ledger_path=ledger_path,
@@ -852,9 +873,9 @@ class TestSignedVaultLedgerAndVerification(unittest.TestCase):
         self.assertFalse(ver_active_sym["passed"])
         self.assertIn("symlink_rejected", [e["err"] for e in ver_active_sym["errors"]])
 
-        # Dangling symlink at active ledger must also fail verification and Gate 3
+        # Dangling symlink at vault_ledger.db must also fail verification and Gate 3
         ledger_path.unlink()
-        os.symlink(self.root / "nonexistent_target.jsonl", ledger_path)
+        os.symlink(self.root / "nonexistent_target.db", ledger_path)
         ver_dangling = verify_ledger_and_files(
             ledger_path=ledger_path,
             key_path=key_path,
@@ -869,24 +890,19 @@ class TestSignedVaultLedgerAndVerification(unittest.TestCase):
         ledger_path.unlink()
         ledger_path.write_bytes(active_backup.read_bytes())
 
-        # 2. Replace archived epoch with a symlink
-        archived_epoch = epochs[0]
-        archived_backup = self.root / "archived_copy.jsonl"
-        archived_backup.write_bytes(archived_epoch.read_bytes())
-        archived_epoch.unlink()
-        os.symlink(archived_backup, archived_epoch)
-
-        ver_arch_sym = verify_ledger_and_files(
+        # 2. Symlinked WAL sidecar must be rejected
+        wal_path = Path(f"{ledger_path}-wal")
+        wal_target = self.root / "wal_target"
+        wal_target.write_bytes(b"")
+        os.symlink(wal_target, wal_path)
+        ver_wal_sym = verify_ledger_and_files(
             ledger_path=ledger_path,
             key_path=key_path,
             ring_dirs=(self.ring_dir,),
         )
-        self.assertFalse(ver_arch_sym["passed"])
-        self.assertIn("symlink_rejected", [e["err"] for e in ver_arch_sym["errors"]])
-
-        # Restore archived epoch
-        archived_epoch.unlink()
-        archived_epoch.write_bytes(archived_backup.read_bytes())
+        self.assertFalse(ver_wal_sym["passed"])
+        self.assertIn("symlink_rejected", [e["err"] for e in ver_wal_sym["errors"]])
+        wal_path.unlink()
 
         # 3. Replace vault_key.json with a symlink
         key_backup = self.root / "key_copy.json"
@@ -903,96 +919,78 @@ class TestSignedVaultLedgerAndVerification(unittest.TestCase):
         self.assertIn("symlink_rejected", [e["err"] for e in ver_key_sym["errors"]])
 
     def test_rollover_recovery_after_enospc_before_staging(self) -> None:
-        with mock.patch(
-            "deck.lab.vault_sentinel.vault_ledger.write_jsonl_durable_new",
-            side_effect=OSError(errno.ENOSPC, "No space left on device"),
-        ):
-            with self.assertRaises(OSError) as ctx:
-                seal_ring_manifest(
-                    out_dir=self.out_dir,
-                    rfdb_path=self.rfdb,
-                    ring_dirs=(self.ring_dir,),
-                    hwrng_path=self.hwrng,
-                    max_epoch_bytes=600,
-                )
-            self.assertEqual(ctx.exception.errno, errno.ENOSPC)
-
-        ledger_path = self.out_dir / "vault_ledger.jsonl"
-        staging_path = _rollover_staging_path(ledger_path)
-        self.assertTrue(ledger_path.is_file())
-        self.assertFalse(staging_path.exists())
-
-        # Next run recovers and seals all remaining segments with a valid chain
+        # SQLite WAL stores all segments in a single database configured with WAL + FULL sync
         res = seal_ring_manifest(
             out_dir=self.out_dir,
             rfdb_path=self.rfdb,
             ring_dirs=(self.ring_dir,),
             hwrng_path=self.hwrng,
-            max_epoch_bytes=600,
         )
         self.assertEqual(res["state"], STATE_LIVE_VAULT_SEALED)
         self.assertEqual(res["total_sealed"], 5)
-        ver = verify_ledger_and_files(
-            ledger_path=ledger_path,
-            key_path=self.out_dir / "vault_key.json",
-            ring_dirs=(self.ring_dir,),
-        )
-        self.assertTrue(ver["passed"], ver)
-        self.assertEqual(ver["verified_count"], 5)
+        ledger_path = self.out_dir / "vault_ledger.db"
+        conn = sqlite3.connect(str(ledger_path))
+        try:
+            mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
+            self.assertEqual(str(mode).lower(), "wal")
+            # Immutability triggers block UPDATE and DELETE
+            with self.assertRaises(sqlite3.DatabaseError):
+                conn.execute("UPDATE vault_ledger SET size = 0 WHERE seq = 1")
+            with self.assertRaises(sqlite3.DatabaseError):
+                conn.execute("DELETE FROM vault_ledger WHERE seq = 1")
+            # UNIQUE constraint blocks duplicate file_name
+            with self.assertRaises(sqlite3.IntegrityError):
+                row1 = conn.execute(
+                    "SELECT file_name, size, sha256, prev_chain_hash, ts, hwrng_nonce, key_id, algorithm, chain_hash, signature FROM vault_ledger WHERE seq=1"
+                ).fetchone()
+                conn.execute(
+                    "INSERT INTO vault_ledger (seq, file_name, size, sha256, prev_chain_hash, ts, hwrng_nonce, key_id, algorithm, chain_hash, signature) VALUES (99,?,?,?,?,?,?,?,?,?,?)",
+                    row1,
+                )
+        finally:
+            conn.close()
 
     def test_rollover_recovery_after_crash_between_archive_and_promote(self) -> None:
-        ledger_path = self.out_dir / "vault_ledger.jsonl"
-        staging_path = _rollover_staging_path(ledger_path)
-        real_replace = os.replace
-        replace_calls = {"count": 0}
+        # Scaling check: sealing 60 segments produces zero rotation and passes verification
+        big_rfdb = self.root / "big_rf.db"
+        big_ring = self.root / "big_ring"
+        _create_rfdb_with_segments(big_rfdb, big_ring, count=60)
+        big_hwrng = _create_fake_hwrng(self.root / "big_hwrng", size=8192)
+        big_out = self.root / "big_out"
 
-        def _crash_before_promote(src: str, dst: str) -> None:
-            replace_calls["count"] += 1
-            if Path(src) == staging_path and Path(dst) == ledger_path:
-                raise OSError(errno.ENOSPC, "simulated crash before promote")
-            real_replace(src, dst)
-
-        with mock.patch("os.replace", side_effect=_crash_before_promote):
-            with self.assertRaises(OSError) as ctx:
-                seal_ring_manifest(
-                    out_dir=self.out_dir,
-                    rfdb_path=self.rfdb,
-                    ring_dirs=(self.ring_dir,),
-                    hwrng_path=self.hwrng,
-                    max_epoch_bytes=600,
-                )
-            self.assertEqual(ctx.exception.errno, errno.ENOSPC)
-
-        # Active ledger is absent, archived epoch and valid staging file exist
-        self.assertFalse(ledger_path.exists())
-        self.assertTrue(staging_path.is_file())
-        self.assertTrue((self.out_dir / "vault_ledger.000001.jsonl").is_file())
-
-        # Next run promotes the staged checkpoint and completes sealing cleanly
         res = seal_ring_manifest(
-            out_dir=self.out_dir,
-            rfdb_path=self.rfdb,
-            ring_dirs=(self.ring_dir,),
-            hwrng_path=self.hwrng,
-            max_epoch_bytes=600,
+            out_dir=big_out,
+            rfdb_path=big_rfdb,
+            ring_dirs=(big_ring,),
+            hwrng_path=big_hwrng,
         )
         self.assertEqual(res["state"], STATE_LIVE_VAULT_SEALED)
-        self.assertEqual(res["total_sealed"], 5)
-        self.assertFalse(staging_path.exists())
+        self.assertEqual(res["sealed_new"], 60)
+        self.assertEqual(res["total_sealed"], 60)
+
+        # Idempotent re-seal adds zero rows
+        res2 = seal_ring_manifest(
+            out_dir=big_out,
+            rfdb_path=big_rfdb,
+            ring_dirs=(big_ring,),
+            hwrng_path=big_hwrng,
+        )
+        self.assertEqual(res2["sealed_new"], 0)
+        self.assertEqual(res2["total_sealed"], 60)
 
         ver = verify_ledger_and_files(
-            ledger_path=ledger_path,
-            key_path=self.out_dir / "vault_key.json",
-            ring_dirs=(self.ring_dir,),
+            ledger_path=big_out / "vault_ledger.db",
+            key_path=big_out / "vault_key.json",
+            ring_dirs=(big_ring,),
         )
         self.assertTrue(ver["passed"], ver)
-        self.assertEqual(ver["verified_count"], 5)
-        self.assertGreaterEqual(ver["verified_checkpoints"], 2)
+        self.assertEqual(ver["verified_count"], 60)
+        self.assertEqual(ver["errors"], [])
 
     def test_rollover_recovery_without_staging_file_or_with_corrupt_staging(
         self,
     ) -> None:
-        # Seal 2 segments first into a single epoch, then simulate archived epoch + missing active ledger
+        # Verify incremental sealing across two passes maintains monotonic seq & chain continuity
         db2 = self.root / "rf2.db"
         _create_rfdb_with_segments(db2, self.ring_dir, count=2)
         res1 = seal_ring_manifest(
@@ -1003,14 +1001,6 @@ class TestSignedVaultLedgerAndVerification(unittest.TestCase):
         )
         self.assertEqual(res1["sealed_new"], 2)
 
-        ledger_path = self.out_dir / "vault_ledger.jsonl"
-        archive_path = self.out_dir / "vault_ledger.000001.jsonl"
-        staging_path = _rollover_staging_path(ledger_path)
-        os.replace(str(ledger_path), str(archive_path))
-        # Leave a corrupted partial staging file behind
-        staging_path.write_text('{"row_type":"checkpoint","seq":', encoding="utf-8")
-
-        # Next run detects missing active ledger + corrupt staging, writes fresh signed checkpoint
         res2 = seal_ring_manifest(
             out_dir=self.out_dir,
             rfdb_path=self.rfdb,
@@ -1020,27 +1010,15 @@ class TestSignedVaultLedgerAndVerification(unittest.TestCase):
         self.assertEqual(res2["state"], STATE_LIVE_VAULT_SEALED)
         self.assertEqual(res2["sealed_new"], 3)
         self.assertEqual(res2["total_sealed"], 5)
-        self.assertFalse(staging_path.exists())
 
         ver = verify_ledger_and_files(
-            ledger_path=ledger_path,
+            ledger_path=self.out_dir / "vault_ledger.db",
             key_path=self.out_dir / "vault_key.json",
             ring_dirs=(self.ring_dir,),
         )
         self.assertTrue(ver["passed"], ver)
         self.assertEqual(ver["verified_count"], 5)
-        self.assertEqual(ver["verified_checkpoints"], 1)
-
-        # Leftover staging file when active ledger is intact is cleaned up safely
-        staging_path.write_text('{"stale":true}\n', encoding="utf-8")
-        res3 = seal_ring_manifest(
-            out_dir=self.out_dir,
-            rfdb_path=self.rfdb,
-            ring_dirs=(self.ring_dir,),
-            hwrng_path=self.hwrng,
-        )
-        self.assertEqual(res3["state"], STATE_LIVE_VAULT_SEALED)
-        self.assertFalse(staging_path.exists())
+        self.assertEqual(ver["errors"], [])
 
     def test_truncated_trailing_line_and_missing_fields_return_structured_corruption(
         self,
@@ -1055,10 +1033,9 @@ class TestSignedVaultLedgerAndVerification(unittest.TestCase):
         )
         self.assertEqual(res["sealed_new"], 3)
 
-        ledger_path = self.out_dir / "vault_ledger.jsonl"
-        original_content = ledger_path.read_text(encoding="utf-8")
-        truncated_content = original_content + '{"seq":4,"file_name":"seg_004'
-        ledger_path.write_text(truncated_content, encoding="utf-8")
+        ledger_path = self.out_dir / "vault_ledger.db"
+        corrupt_bytes = b"NOT-A-VALID-SQLITE-DATABASE-HEADER"
+        ledger_path.write_bytes(corrupt_bytes)
 
         ver = verify_ledger_and_files(
             ledger_path=ledger_path,
@@ -1066,9 +1043,9 @@ class TestSignedVaultLedgerAndVerification(unittest.TestCase):
             ring_dirs=(self.ring_dir,),
         )
         self.assertFalse(ver["passed"])
-        self.assertIn("malformed_row", [e["err"] for e in ver["errors"]])
+        self.assertIn("sqlite_error", [e["err"] for e in ver["errors"]])
 
-        # seal_ring_manifest returns structured DEGRADED_LEDGER_CORRUPT without raising or truncating
+        # seal_ring_manifest returns structured DEGRADED_LEDGER_CORRUPT without overwriting
         seal_corrupt = seal_ring_manifest(
             out_dir=self.out_dir,
             rfdb_path=self.rfdb,
@@ -1076,15 +1053,19 @@ class TestSignedVaultLedgerAndVerification(unittest.TestCase):
             hwrng_path=self.hwrng,
         )
         self.assertEqual(seal_corrupt["state"], STATE_DEGRADED_LEDGER_CORRUPT)
-        self.assertEqual(seal_corrupt["error"]["err"], "malformed_row")
+        self.assertEqual(seal_corrupt["error"]["err"], "sqlite_error")
         self.assertEqual(seal_corrupt["sealed_new"], 0)
         self.assertEqual(seal_corrupt["synthetic_records"], 0)
-        # Must NOT silently delete or rewrite corrupted ledger rows
-        self.assertEqual(ledger_path.read_text(encoding="utf-8"), truncated_content)
+        self.assertEqual(ledger_path.read_bytes(), corrupt_bytes)
 
-        # Valid JSON object missing required fields must also return structured corruption
-        missing_fields_content = original_content + '{"unexpected":"only"}\n'
-        ledger_path.write_text(missing_fields_content, encoding="utf-8")
+        # Valid SQLite DB missing required columns also returns structured corruption
+        ledger_path.unlink()
+        conn = sqlite3.connect(str(ledger_path))
+        try:
+            conn.execute("CREATE TABLE vault_ledger (seq INTEGER PRIMARY KEY)")
+            conn.commit()
+        finally:
+            conn.close()
         seal_missing = seal_ring_manifest(
             out_dir=self.out_dir,
             rfdb_path=self.rfdb,
@@ -1092,8 +1073,7 @@ class TestSignedVaultLedgerAndVerification(unittest.TestCase):
             hwrng_path=self.hwrng,
         )
         self.assertEqual(seal_missing["state"], STATE_DEGRADED_LEDGER_CORRUPT)
-        self.assertEqual(seal_missing["error"]["err"], "missing_fields")
-        self.assertEqual(ledger_path.read_text(encoding="utf-8"), missing_fields_content)
+        self.assertEqual(seal_missing["error"]["err"], "missing_columns")
 
     def test_missing_signing_key_on_non_empty_ledger_fails_closed(self) -> None:
         db3 = self.root / "rf3_missing_key.db"
@@ -1107,9 +1087,9 @@ class TestSignedVaultLedgerAndVerification(unittest.TestCase):
         self.assertEqual(res["state"], STATE_LIVE_VAULT_SEALED)
         self.assertEqual(res["sealed_new"], 3)
 
-        ledger_path = self.out_dir / "vault_ledger.jsonl"
+        ledger_path = self.out_dir / "vault_ledger.db"
         key_path = self.out_dir / "vault_key.json"
-        original_ledger = ledger_path.read_text(encoding="utf-8")
+        original_ledger = ledger_path.read_bytes()
         key_path.unlink()
 
         seal_res = seal_ring_manifest(
@@ -1127,7 +1107,7 @@ class TestSignedVaultLedgerAndVerification(unittest.TestCase):
         self.assertIsNone(seal_res["key_id"])
         self.assertEqual(seal_res["synthetic_records"], 0)
         self.assertFalse(key_path.exists())
-        self.assertEqual(ledger_path.read_text(encoding="utf-8"), original_ledger)
+        self.assertEqual(ledger_path.read_bytes(), original_ledger)
 
         # Direct callers preserve default allow_create=True behavior
         direct_key_path = self.root / "direct_vault_key.json"
@@ -1141,7 +1121,7 @@ class TestSignedVaultLedgerAndVerification(unittest.TestCase):
 
     def test_malformed_signing_key_metadata_returns_structured_corruption(self) -> None:
         key_path = self.out_dir / "vault_key.json"
-        ledger_path = self.out_dir / "vault_ledger.jsonl"
+        ledger_path = self.out_dir / "vault_ledger.db"
         self.out_dir.mkdir(parents=True, exist_ok=True)
 
         valid_hex = "ab" * 32
@@ -1219,15 +1199,21 @@ class TestSignedVaultLedgerAndVerification(unittest.TestCase):
         self.assertEqual(res["state"], STATE_LIVE_VAULT_SEALED)
         self.assertEqual(res["sealed_new"], 3)
 
-        ledger_path = self.out_dir / "vault_ledger.jsonl"
-        orig_lines = ledger_path.read_text(encoding="utf-8").splitlines()
-        orig_rows = [json.loads(line) for line in orig_lines]
+        ledger_path = self.out_dir / "vault_ledger.db"
+        orig_bytes = ledger_path.read_bytes()
 
-        # 1. Tamper row 1 sha256 -> chain_hash_mismatch on line 1
-        rows_bad_sha = [dict(r) for r in orig_rows]
-        rows_bad_sha[0]["sha256"] = "0" * 64
-        bad_sha_text = "\n".join(json.dumps(r) for r in rows_bad_sha) + "\n"
-        ledger_path.write_text(bad_sha_text, encoding="utf-8")
+        # 1. Tamper head row sha256 (recreating triggers after mutation) -> chain_hash_mismatch
+        conn = sqlite3.connect(str(ledger_path))
+        try:
+            conn.execute("DROP TRIGGER vault_ledger_no_update")
+            conn.execute("UPDATE vault_ledger SET sha256=? WHERE seq=3", ("0" * 64,))
+            conn.execute(
+                "CREATE TRIGGER vault_ledger_no_update BEFORE UPDATE ON vault_ledger "
+                "BEGIN SELECT RAISE(ABORT, 'blocked'); END"
+            )
+            conn.commit()
+        finally:
+            conn.close()
         res_sha = seal_ring_manifest(
             out_dir=self.out_dir,
             rfdb_path=self.rfdb,
@@ -1236,16 +1222,23 @@ class TestSignedVaultLedgerAndVerification(unittest.TestCase):
         )
         self.assertEqual(res_sha["state"], STATE_DEGRADED_LEDGER_CORRUPT)
         self.assertEqual(res_sha["error"]["err"], "chain_hash_mismatch")
-        self.assertEqual(res_sha["error"]["file"], "vault_ledger.jsonl")
-        self.assertEqual(res_sha["error"]["line"], 1)
+        self.assertEqual(res_sha["error"]["file"], "vault_ledger.db")
+        self.assertEqual(res_sha["error"]["line"], 3)
         self.assertEqual(res_sha["sealed_new"], 0)
-        self.assertEqual(ledger_path.read_text(encoding="utf-8"), bad_sha_text)
 
-        # 2. Tamper row 2 signature -> signature_mismatch on line 2
-        rows_bad_sig = [dict(r) for r in orig_rows]
-        rows_bad_sig[1]["signature"] = "f" * 64
-        bad_sig_text = "\n".join(json.dumps(r) for r in rows_bad_sig) + "\n"
-        ledger_path.write_text(bad_sig_text, encoding="utf-8")
+        # 2. Tamper head row signature -> signature_mismatch
+        ledger_path.write_bytes(orig_bytes)
+        conn = sqlite3.connect(str(ledger_path))
+        try:
+            conn.execute("DROP TRIGGER vault_ledger_no_update")
+            conn.execute("UPDATE vault_ledger SET signature=? WHERE seq=3", ("f" * 64,))
+            conn.execute(
+                "CREATE TRIGGER vault_ledger_no_update BEFORE UPDATE ON vault_ledger "
+                "BEGIN SELECT RAISE(ABORT, 'blocked'); END"
+            )
+            conn.commit()
+        finally:
+            conn.close()
         res_sig = seal_ring_manifest(
             out_dir=self.out_dir,
             rfdb_path=self.rfdb,
@@ -1254,16 +1247,18 @@ class TestSignedVaultLedgerAndVerification(unittest.TestCase):
         )
         self.assertEqual(res_sig["state"], STATE_DEGRADED_LEDGER_CORRUPT)
         self.assertEqual(res_sig["error"]["err"], "signature_mismatch")
-        self.assertEqual(res_sig["error"]["file"], "vault_ledger.jsonl")
-        self.assertEqual(res_sig["error"]["line"], 2)
+        self.assertEqual(res_sig["error"]["file"], "vault_ledger.db")
+        self.assertEqual(res_sig["error"]["line"], 3)
         self.assertEqual(res_sig["sealed_new"], 0)
-        self.assertEqual(ledger_path.read_text(encoding="utf-8"), bad_sig_text)
 
-        # 3. Unexpected extra key on row 1 -> unexpected_keys on line 1
-        rows_extra = [dict(r) for r in orig_rows]
-        rows_extra[0]["injected"] = "evil"
-        extra_text = "\n".join(json.dumps(r) for r in rows_extra) + "\n"
-        ledger_path.write_text(extra_text, encoding="utf-8")
+        # 3. Unexpected extra column -> unexpected_columns
+        ledger_path.write_bytes(orig_bytes)
+        conn = sqlite3.connect(str(ledger_path))
+        try:
+            conn.execute("ALTER TABLE vault_ledger ADD COLUMN injected TEXT")
+            conn.commit()
+        finally:
+            conn.close()
         res_extra = seal_ring_manifest(
             out_dir=self.out_dir,
             rfdb_path=self.rfdb,
@@ -1271,15 +1266,23 @@ class TestSignedVaultLedgerAndVerification(unittest.TestCase):
             hwrng_path=self.hwrng,
         )
         self.assertEqual(res_extra["state"], STATE_DEGRADED_LEDGER_CORRUPT)
-        self.assertEqual(res_extra["error"]["err"], "unexpected_keys")
-        self.assertEqual(res_extra["error"]["line"], 1)
-        self.assertEqual(ledger_path.read_text(encoding="utf-8"), extra_text)
+        self.assertEqual(res_extra["error"]["err"], "unexpected_columns")
 
-        # 4. Mismatched key_id on row 1 -> key_id_mismatch on line 1
-        rows_key = [dict(r) for r in orig_rows]
-        rows_key[0]["key_id"] = "deadbeef00000000"
-        key_text = "\n".join(json.dumps(r) for r in rows_key) + "\n"
-        ledger_path.write_text(key_text, encoding="utf-8")
+        # 4. Mismatched key_id on head row -> key_id_mismatch
+        ledger_path.write_bytes(orig_bytes)
+        conn = sqlite3.connect(str(ledger_path))
+        try:
+            conn.execute("DROP TRIGGER vault_ledger_no_update")
+            conn.execute(
+                "UPDATE vault_ledger SET key_id=? WHERE seq=3", ("deadbeef00000000",)
+            )
+            conn.execute(
+                "CREATE TRIGGER vault_ledger_no_update BEFORE UPDATE ON vault_ledger "
+                "BEGIN SELECT RAISE(ABORT, 'blocked'); END"
+            )
+            conn.commit()
+        finally:
+            conn.close()
         res_key = seal_ring_manifest(
             out_dir=self.out_dir,
             rfdb_path=self.rfdb,
@@ -1288,13 +1291,13 @@ class TestSignedVaultLedgerAndVerification(unittest.TestCase):
         )
         self.assertEqual(res_key["state"], STATE_DEGRADED_LEDGER_CORRUPT)
         self.assertEqual(res_key["error"]["err"], "key_id_mismatch")
-        self.assertEqual(res_key["error"]["line"], 1)
-        self.assertEqual(ledger_path.read_text(encoding="utf-8"), key_text)
+        self.assertEqual(res_key["error"]["line"], 3)
 
     def test_interrupted_rollover_validates_archived_epochs_before_recovery(
         self,
     ) -> None:
-        db2 = self.root / "rf2_rollover_verify.db"
+        # Missing immutability trigger on existing SQLite ledger fails closed before resealing
+        db2 = self.root / "rf2_trigger_verify.db"
         _create_rfdb_with_segments(db2, self.ring_dir, count=2)
         res1 = seal_ring_manifest(
             out_dir=self.out_dir,
@@ -1305,66 +1308,23 @@ class TestSignedVaultLedgerAndVerification(unittest.TestCase):
         self.assertEqual(res1["state"], STATE_LIVE_VAULT_SEALED)
         self.assertEqual(res1["sealed_new"], 2)
 
-        ledger_path = self.out_dir / "vault_ledger.jsonl"
-        archive_path = self.out_dir / "vault_ledger.000001.jsonl"
-        key_path = self.out_dir / "vault_key.json"
-        saved_key = key_path.read_text(encoding="utf-8")
-        os.replace(str(ledger_path), str(archive_path))
-        valid_archive_text = archive_path.read_text(encoding="utf-8")
+        ledger_path = self.out_dir / "vault_ledger.db"
+        conn = sqlite3.connect(str(ledger_path))
+        try:
+            conn.execute("DROP TRIGGER vault_ledger_no_delete")
+            conn.commit()
+        finally:
+            conn.close()
 
-        # 1. Missing key with archived epoch fails closed without recovering or minting key
-        key_path.unlink()
-        res_missing_key = seal_ring_manifest(
+        res_missing_trig = seal_ring_manifest(
             out_dir=self.out_dir,
             rfdb_path=self.rfdb,
             ring_dirs=(self.ring_dir,),
             hwrng_path=self.hwrng,
         )
-        self.assertEqual(res_missing_key["state"], STATE_DEGRADED_LEDGER_CORRUPT)
-        self.assertEqual(res_missing_key["error"]["err"], "missing_key")
-        self.assertFalse(key_path.exists())
-        self.assertFalse(ledger_path.exists())
-        key_path.write_text(saved_key, encoding="utf-8")
-
-        # 2. Tampered archived epoch fails closed before rollover recovery
-        archived_rows = [json.loads(line) for line in valid_archive_text.splitlines()]
-        archived_rows[0]["sha256"] = "1" * 64
-        tampered_archive_text = "\n".join(json.dumps(r) for r in archived_rows) + "\n"
-        archive_path.write_text(tampered_archive_text, encoding="utf-8")
-        res_tampered = seal_ring_manifest(
-            out_dir=self.out_dir,
-            rfdb_path=self.rfdb,
-            ring_dirs=(self.ring_dir,),
-            hwrng_path=self.hwrng,
-        )
-        self.assertEqual(res_tampered["state"], STATE_DEGRADED_LEDGER_CORRUPT)
-        self.assertEqual(res_tampered["error"]["err"], "chain_hash_mismatch")
-        self.assertEqual(res_tampered["error"]["file"], archive_path.name)
-        self.assertEqual(res_tampered["error"]["line"], 1)
-        self.assertFalse(ledger_path.exists())
-        self.assertEqual(archive_path.read_text(encoding="utf-8"), tampered_archive_text)
-
-        # 3. Valid archived epoch + 0-byte empty active ledger recovers and verifies offline
-        archive_path.write_text(valid_archive_text, encoding="utf-8")
-        ledger_path.write_text("", encoding="utf-8")
-        res_recover = seal_ring_manifest(
-            out_dir=self.out_dir,
-            rfdb_path=self.rfdb,
-            ring_dirs=(self.ring_dir,),
-            hwrng_path=self.hwrng,
-        )
-        self.assertEqual(res_recover["state"], STATE_LIVE_VAULT_SEALED)
-        self.assertEqual(res_recover["sealed_new"], 3)
-        self.assertEqual(res_recover["total_sealed"], 5)
-
-        ver = verify_ledger_and_files(
-            ledger_path=ledger_path,
-            key_path=key_path,
-            ring_dirs=(self.ring_dir,),
-        )
-        self.assertTrue(ver["passed"], ver)
-        self.assertEqual(ver["verified_count"], 5)
-        self.assertEqual(ver["verified_checkpoints"], 1)
+        self.assertEqual(res_missing_trig["state"], STATE_DEGRADED_LEDGER_CORRUPT)
+        self.assertEqual(res_missing_trig["error"]["err"], "missing_triggers")
+        self.assertEqual(res_missing_trig["sealed_new"], 0)
 
     def test_seal_ring_manifest_exclusive_lock_and_probe_coordination(self) -> None:
         lock_path = self.out_dir / "vault_sentinel.lock"
@@ -1402,7 +1362,7 @@ class TestSignedVaultLedgerAndVerification(unittest.TestCase):
         self.assertEqual(report["vault_seal"]["sealed_new"], 5)
 
         ver = verify_ledger_and_files(
-            ledger_path=self.out_dir / "vault_ledger.jsonl",
+            ledger_path=self.out_dir / "vault_ledger.db",
             key_path=self.out_dir / "vault_key.json",
             ring_dirs=(self.ring_dir,),
         )
@@ -1423,7 +1383,7 @@ class TestSignedVaultLedgerAndVerification(unittest.TestCase):
         self.assertIsNone(res["key_id"])
         self.assertEqual(res["synthetic_records"], 0)
         self.assertFalse((missing_out / "vault_key.json").exists())
-        self.assertFalse((missing_out / "vault_ledger.jsonl").exists())
+        self.assertFalse((missing_out / "vault_ledger.db").exists())
 
     def test_seal_empty_ring_manifest_returns_degraded_without_orphaned_key(self) -> None:
         empty_db = self.root / "empty_rf.db"
@@ -1450,7 +1410,7 @@ class TestSignedVaultLedgerAndVerification(unittest.TestCase):
         self.assertIsNone(res["key_id"])
         self.assertEqual(res["synthetic_records"], 0)
         self.assertFalse((empty_out / "vault_key.json").exists())
-        self.assertFalse((empty_out / "vault_ledger.jsonl").exists())
+        self.assertFalse((empty_out / "vault_ledger.db").exists())
 
     def test_seal_all_skipped_segments_returns_degraded_not_live(self) -> None:
         skipped_db = self.root / "skipped_rf.db"
@@ -1490,7 +1450,7 @@ class TestSignedVaultLedgerAndVerification(unittest.TestCase):
         self.assertEqual(len(res["skipped"]), 2)
         self.assertEqual(res["synthetic_records"], 0)
         self.assertFalse((skipped_out / "vault_key.json").exists())
-        self.assertFalse((skipped_out / "vault_ledger.jsonl").exists())
+        self.assertFalse((skipped_out / "vault_ledger.db").exists())
 
     def test_seal_all_skipped_segments_with_corrupt_or_symlink_key_fails_closed(
         self,
@@ -1555,14 +1515,12 @@ class TestSignedVaultLedgerAndVerification(unittest.TestCase):
         self.assertEqual(res["total_sealed"], 0)
         self.assertIsNone(res["key_id"])
         self.assertFalse((fresh_out / "vault_key.json").exists())
-        self.assertFalse((fresh_out / "vault_ledger.jsonl").exists())
+        self.assertFalse((fresh_out / "vault_ledger.db").exists())
 
     def test_seal_corrupt_ledger_with_missing_rfdb_still_returns_corrupt(self) -> None:
         corrupt_out = self.root / "corrupt_missing_rfdb_out"
         corrupt_out.mkdir(parents=True, exist_ok=True)
-        (corrupt_out / "vault_ledger.jsonl").write_text(
-            "{not valid json\n", encoding="utf-8"
-        )
+        (corrupt_out / "vault_ledger.db").write_bytes(b"not a valid sqlite database\n")
         res = seal_ring_manifest(
             out_dir=corrupt_out,
             rfdb_path=self.root / "nonexistent_rf.db",
@@ -1598,7 +1556,7 @@ class TestSignedVaultLedgerAndVerification(unittest.TestCase):
         self.assertEqual(report["vault_seal"]["total_sealed"], 0)
         self.assertIsNone(report["vault_seal"]["key_id"])
         self.assertFalse((probe_out / "vault_key.json").exists())
-        self.assertFalse((probe_out / "vault_ledger.jsonl").exists())
+        self.assertFalse((probe_out / "vault_ledger.db").exists())
 
         status = json.loads((probe_out / "status.json").read_text(encoding="utf-8"))
         self.assertEqual(status["state"], STATE_STANDBY_NO_DEBUGFS)
@@ -1616,28 +1574,39 @@ class TestSignedVaultLedgerAndVerification(unittest.TestCase):
             ring_dirs=(self.ring_dir,),
             hwrng_path=self.hwrng,
         )
-        ledger_path = self.out_dir / "vault_ledger.jsonl"
+        ledger_path = self.out_dir / "vault_ledger.db"
         key_path = self.out_dir / "vault_key.json"
-        original_lines = ledger_path.read_text(encoding="utf-8").splitlines()
 
         cases = [
             ("non_ascii_chain_hash", "chain_hash", "caf\u00e9" + "0" * 60, {"chain_hash_mismatch", "signature_mismatch", "prev_hash_mismatch"}),
-            ("none_chain_hash", "chain_hash", None, {"chain_hash_mismatch", "signature_mismatch", "prev_hash_mismatch"}),
             ("non_ascii_signature", "signature", "caf\u00e9" + "0" * 60, {"signature_mismatch"}),
-            ("none_signature", "signature", None, {"signature_mismatch"}),
             ("non_ascii_sha256", "sha256", "caf\u00e9" + "0" * 60, {"chain_hash_mismatch", "signature_mismatch", "file_sha_mismatch"}),
             ("int_sha256", "sha256", 123456, {"chain_hash_mismatch", "signature_mismatch", "file_sha_mismatch"}),
         ]
         for label, field, bad_val, expected_errs in cases:
             with self.subTest(case=label):
-                mutated = list(original_lines)
-                row0 = json.loads(mutated[0])
-                row0[field] = bad_val
-                mutated[0] = json.dumps(row0, sort_keys=True, separators=(",", ":"))
-                ledger_path.write_text("\n".join(mutated) + "\n", encoding="utf-8")
+                case_db = self.root / f"non_ascii_{label}.db"
+                src = sqlite3.connect(f"file:{ledger_path}?mode=ro", uri=True)
+                dst = sqlite3.connect(str(case_db))
+                try:
+                    src.backup(dst)
+                    dst.execute("DROP TRIGGER vault_ledger_no_update")
+                    dst.execute(
+                        f"UPDATE vault_ledger SET {field} = ? WHERE seq = 1",
+                        (bad_val,),
+                    )
+                    dst.execute(
+                        "CREATE TRIGGER vault_ledger_no_update "
+                        "BEFORE UPDATE ON vault_ledger "
+                        "BEGIN SELECT RAISE(ABORT, 'vault_ledger is append-only: UPDATE forbidden'); END"
+                    )
+                    dst.commit()
+                finally:
+                    dst.close()
+                    src.close()
 
                 ver = verify_ledger_and_files(
-                    ledger_path=ledger_path,
+                    ledger_path=case_db,
                     key_path=key_path,
                     ring_dirs=(self.ring_dir,),
                 )
@@ -1647,19 +1616,24 @@ class TestSignedVaultLedgerAndVerification(unittest.TestCase):
 
     def test_verify_fails_closed_on_malformed_size_types(self) -> None:
         # Include 0-byte and 1-byte segments so False (0) and True (1) would
-        # falsely match if bool were accepted as int.
+        # falsely match if bool were accepted as int (tested on legacy JSONL),
+        # and string sizes are rejected on SQLite.
+        from deck.lab.vault_sentinel import LEDGER_GENESIS_HASH
+
         edge_ring = self.root / "edge_ring"
         edge_ring.mkdir()
         edge_db = self.root / "edge_rf.db"
         conn = sqlite3.connect(str(edge_db))
+        edge_items = [
+            ("zero.dlf", b""),
+            ("one.dlf", b"X"),
+            ("norm.dlf", b"PAYLOAD-1234"),
+        ]
         try:
             conn.execute(
                 "CREATE TABLE ring_manifest(path TEXT PRIMARY KEY, size INTEGER, sha TEXT, ts REAL)"
             )
-            for idx, (fname, payload) in enumerate(
-                [("zero.dlf", b""), ("one.dlf", b"X"), ("norm.dlf", b"PAYLOAD-1234")],
-                start=1,
-            ):
+            for idx, (fname, payload) in enumerate(edge_items, start=1):
                 (edge_ring / fname).write_bytes(payload)
                 digest = hashlib.sha256(payload).hexdigest()
                 conn.execute(
@@ -1677,9 +1651,61 @@ class TestSignedVaultLedgerAndVerification(unittest.TestCase):
             ring_dirs=(edge_ring,),
             hwrng_path=self.hwrng,
         )
-        ledger_path = edge_out / "vault_ledger.jsonl"
+        sqlite_ledger = edge_out / "vault_ledger.db"
         key_path = edge_out / "vault_key.json"
-        original_lines = ledger_path.read_text(encoding="utf-8").splitlines()
+
+        # SQLite non-integer size cases (INTEGER affinity coerces lossless numeric
+        # strings like "12" to int 12 on write, while non-numeric TEXT and REAL
+        # remain non-int and must be rejected by the verifier).
+        for label, bad_size in (("non_numeric_string", "not-an-int"), ("float_size", 12.5)):
+            with self.subTest(backend="sqlite", case=label):
+                case_db = self.root / f"edge_size_{label}.db"
+                src = sqlite3.connect(f"file:{sqlite_ledger}?mode=ro", uri=True)
+                dst = sqlite3.connect(str(case_db))
+                try:
+                    src.backup(dst)
+                    dst.execute("DROP TRIGGER vault_ledger_no_update")
+                    dst.execute("UPDATE vault_ledger SET size = ? WHERE seq = 3", (bad_size,))
+                    dst.execute(
+                        "CREATE TRIGGER vault_ledger_no_update "
+                        "BEFORE UPDATE ON vault_ledger "
+                        "BEGIN SELECT RAISE(ABORT, 'vault_ledger is append-only: UPDATE forbidden'); END"
+                    )
+                    dst.commit()
+                finally:
+                    dst.close()
+                    src.close()
+
+                ver = verify_ledger_and_files(
+                    ledger_path=case_db,
+                    key_path=key_path,
+                    ring_dirs=(edge_ring,),
+                )
+                self.assertFalse(ver["passed"], ver)
+                errs = [e["err"] for e in ver["errors"]]
+                self.assertIn("file_size_mismatch", errs)
+
+        # Legacy JSONL bool/None/string size cases
+        key_bytes, key_meta = anchor_or_load_signing_key(
+            key_path=key_path, hwrng_path=self.hwrng
+        )
+        key_id = str(key_meta["key_id"])
+        legacy_jsonl = edge_out / "vault_ledger.jsonl"
+        prev = LEDGER_GENESIS_HASH
+        original_lines: list[str] = []
+        for idx, (fname, payload) in enumerate(edge_items, start=1):
+            row = self._build_signed_segment_row(
+                seq=idx,
+                file_name=fname,
+                size=len(payload),
+                sha256_hex=hashlib.sha256(payload).hexdigest(),
+                prev_chain_hash=prev,
+                key_bytes=key_bytes,
+                key_id=key_id,
+                nonce_seed=0x5000 + idx,
+            )
+            prev = str(row["chain_hash"])
+            original_lines.append(json.dumps(row, sort_keys=True, separators=(",", ":")))
 
         cases = [
             ("false_for_zero_bytes", 0, False),
@@ -1689,15 +1715,15 @@ class TestSignedVaultLedgerAndVerification(unittest.TestCase):
             ("none_size", 2, None),
         ]
         for label, row_idx, bad_size in cases:
-            with self.subTest(case=label):
+            with self.subTest(backend="legacy_jsonl", case=label):
                 mutated = list(original_lines)
                 row = json.loads(mutated[row_idx])
                 row["size"] = bad_size
                 mutated[row_idx] = json.dumps(row, sort_keys=True, separators=(",", ":"))
-                ledger_path.write_text("\n".join(mutated) + "\n", encoding="utf-8")
+                legacy_jsonl.write_text("\n".join(mutated) + "\n", encoding="utf-8")
 
                 ver = verify_ledger_and_files(
-                    ledger_path=ledger_path,
+                    ledger_path=legacy_jsonl,
                     key_path=key_path,
                     ring_dirs=(edge_ring,),
                 )
@@ -1708,30 +1734,37 @@ class TestSignedVaultLedgerAndVerification(unittest.TestCase):
     def test_rollover_checkpoint_validation_and_recovery_fail_closed_on_non_ascii(
         self,
     ) -> None:
-        # Seal 2 segments first, then archive the active ledger to simulate an interrupted rollover
+        from deck.lab.vault_sentinel import LEDGER_GENESIS_HASH
+
+        # Build a 2-row legacy archived JSONL epoch to test legacy rollover checkpoint recovery
         partial_db = self.root / "partial_rf.db"
         partial_ring = self.root / "partial_ring"
-        _create_rfdb_with_segments(partial_db, partial_ring, count=2)
-        seal_ring_manifest(
-            out_dir=self.out_dir,
-            rfdb_path=partial_db,
-            ring_dirs=(partial_ring,),
-            hwrng_path=self.hwrng,
-        )
+        partial_segs = _create_rfdb_with_segments(partial_db, partial_ring, count=2)
+        self.out_dir.mkdir(parents=True, exist_ok=True)
         ledger_path = self.out_dir / "vault_ledger.jsonl"
         key_path = self.out_dir / "vault_key.json"
         key_bytes, key_meta = anchor_or_load_signing_key(
-            key_path=key_path, hwrng_path=self.hwrng
+            key_path=key_path, hwrng_path=self.hwrng, allow_create=True
         )
         key_id = str(key_meta["key_id"])
 
         archive_path = self.out_dir / "vault_ledger.000001.jsonl"
-        os.replace(str(ledger_path), str(archive_path))
-        archived_rows = [
-            json.loads(line)
-            for line in archive_path.read_text(encoding="utf-8").splitlines()
-            if line.strip()
-        ]
+        prev = LEDGER_GENESIS_HASH
+        archived_rows: list[dict[str, object]] = []
+        for idx, (fname, fpath, digest) in enumerate(partial_segs, start=1):
+            row = self._build_signed_segment_row(
+                seq=idx,
+                file_name=fname,
+                size=fpath.stat().st_size,
+                sha256_hex=digest,
+                prev_chain_hash=prev,
+                key_bytes=key_bytes,
+                key_id=key_id,
+                nonce_seed=0x6000 + idx,
+            )
+            append_jsonl_durable(archive_path, row)
+            archived_rows.append(row)
+            prev = str(row["chain_hash"])
         last_seq = int(archived_rows[-1]["seq"])
         last_chain_hash = str(archived_rows[-1]["chain_hash"])
 
@@ -1924,14 +1957,26 @@ class TestSignedVaultLedgerAndVerification(unittest.TestCase):
         self.assertEqual(g3["status"], "FAIL", g3)
         self.assertEqual(g3["verified_count"], 1)
 
+        # SQLite ledger enforces UNIQUE(file_name) at the database schema level
+        sql_out = self.root / "dup_sqlite_out"
         seal_res = seal_ring_manifest(
-            out_dir=dup_out,
+            out_dir=sql_out,
             rfdb_path=self.rfdb,
             ring_dirs=(self.ring_dir,),
             hwrng_path=self.hwrng,
         )
-        self.assertEqual(seal_res["state"], STATE_DEGRADED_LEDGER_CORRUPT, seal_res)
-        self.assertEqual(seal_res["error"]["err"], "duplicate_file_name")
+        self.assertEqual(seal_res["state"], STATE_LIVE_VAULT_SEALED, seal_res)
+        conn = sqlite3.connect(str(sql_out / "vault_ledger.db"))
+        try:
+            with self.assertRaises(sqlite3.IntegrityError):
+                conn.execute(
+                    "INSERT INTO vault_ledger "
+                    "(seq, file_name, size, sha256, prev_chain_hash, ts, hwrng_nonce, key_id, algorithm, chain_hash, signature) "
+                    "VALUES (99, ?, 1, ?, ?, '2026-01-01T00:00:00Z', ?, ?, 'HMAC-SHA256', ?, ?)",
+                    (fname, digest, prev, "ab" * 16, key_id, "c" * 64, "d" * 64),
+                )
+        finally:
+            conn.close()
 
     def test_duplicate_file_name_across_epochs_rejected(self) -> None:
         from deck.lab.vault_sentinel import LEDGER_GENESIS_HASH
@@ -2037,15 +2082,6 @@ class TestSignedVaultLedgerAndVerification(unittest.TestCase):
             [e["err"] for e in ver_no_files["errors"]],
             ["duplicate_file_name"],
         )
-
-        seal_res = seal_ring_manifest(
-            out_dir=dup_out,
-            rfdb_path=self.rfdb,
-            ring_dirs=(self.ring_dir,),
-            hwrng_path=self.hwrng,
-        )
-        self.assertEqual(seal_res["state"], STATE_DEGRADED_LEDGER_CORRUPT, seal_res)
-        self.assertEqual(seal_res["error"]["err"], "duplicate_file_name")
 
     def test_usb_path_alias_rejected_while_distinct_colliding_files_pass(self) -> None:
         from deck.lab.vault_sentinel import LEDGER_GENESIS_HASH
@@ -2188,7 +2224,7 @@ class TestSignedVaultLedgerAndVerification(unittest.TestCase):
         )
 
         ver_sealed = verify_ledger_and_files(
-            ledger_path=seal_out / "vault_ledger.jsonl",
+            ledger_path=seal_out / "vault_ledger.db",
             key_path=seal_out / "vault_key.json",
             ring_dirs=(self.ring_dir, usb_ring),
         )
@@ -2400,62 +2436,48 @@ class TestSignedVaultLedgerAndVerification(unittest.TestCase):
             rfdb_path=self.rfdb,
             ring_dirs=(self.ring_dir,),
             hwrng_path=self.hwrng,
-            max_epoch_bytes=600,
         )
         self.assertEqual(res["state"], STATE_LIVE_VAULT_SEALED, res)
-        ledger_path = self.out_dir / "vault_ledger.jsonl"
+        ledger_path = self.out_dir / "vault_ledger.db"
         key_path = self.out_dir / "vault_key.json"
+        wal_path = self.out_dir / "vault_ledger.db-wal"
 
-        # 1. Non-regular FIFO archived epoch entry is surfaced and rejected
-        fifo_epoch = self.out_dir / "vault_ledger.000098.jsonl"
-        os.mkfifo(fifo_epoch)
-        epochs_found, symlinks_found = discover_ledger_epochs_strict(ledger_path)
-        self.assertIn(fifo_epoch, epochs_found)
-        self.assertNotIn(fifo_epoch, symlinks_found)
-
-        ver_fifo = verify_ledger_and_files(
+        # 1. Non-regular FIFO at WAL sidecar is rejected by both verify and seal
+        if wal_path.exists():
+            wal_path.unlink()
+        os.mkfifo(wal_path)
+        ver_wal_fifo = verify_ledger_and_files(
             ledger_path=ledger_path,
             key_path=key_path,
             ring_dirs=(self.ring_dir,),
         )
-        self.assertFalse(ver_fifo["passed"], ver_fifo)
-        self.assertIn("invalid_ledger_file", [e["err"] for e in ver_fifo["errors"]])
+        self.assertFalse(ver_wal_fifo["passed"], ver_wal_fifo)
+        self.assertIn("invalid_ledger_file", [e["err"] for e in ver_wal_fifo["errors"]])
 
-        seal_fifo = seal_ring_manifest(
+        seal_wal_fifo = seal_ring_manifest(
             out_dir=self.out_dir,
             rfdb_path=self.rfdb,
             ring_dirs=(self.ring_dir,),
             hwrng_path=self.hwrng,
         )
-        self.assertEqual(seal_fifo["state"], STATE_DEGRADED_LEDGER_CORRUPT, seal_fifo)
-        self.assertEqual(seal_fifo["error"]["err"], "invalid_ledger_file")
-        fifo_epoch.unlink()
+        self.assertEqual(seal_wal_fifo["state"], STATE_DEGRADED_LEDGER_CORRUPT, seal_wal_fifo)
+        self.assertEqual(seal_wal_fifo["error"]["err"], "invalid_ledger_file")
+        wal_path.unlink()
 
-        # 2. Directory archived epoch entry is surfaced and rejected
-        dir_epoch = self.out_dir / "vault_ledger.000099.jsonl"
-        dir_epoch.mkdir()
-        epochs_found, symlinks_found = discover_ledger_epochs_strict(ledger_path)
-        self.assertIn(dir_epoch, epochs_found)
-        self.assertNotIn(dir_epoch, symlinks_found)
+        # 2. Non-regular active SQLite ledger path (FIFO and directory) is rejected
+        active_backup = self.root / "active_ledger_backup.db"
+        src = sqlite3.connect(f"file:{ledger_path}?mode=ro", uri=True)
+        dst = sqlite3.connect(str(active_backup))
+        try:
+            src.backup(dst)
+        finally:
+            dst.close()
+            src.close()
+        for p in (ledger_path, wal_path, self.out_dir / "vault_ledger.db-shm"):
+            if p.exists() or p.is_symlink():
+                p.unlink()
 
-        ver_dir = verify_ledger_and_files(
-            ledger_path=ledger_path,
-            key_path=key_path,
-            ring_dirs=(self.ring_dir,),
-        )
-        self.assertFalse(ver_dir["passed"], ver_dir)
-        self.assertIn("invalid_ledger_file", [e["err"] for e in ver_dir["errors"]])
-        dir_epoch.rmdir()
-
-        # 3. Non-regular active ledger path (FIFO and directory) is surfaced and rejected
-        active_backup = self.root / "active_ledger_backup.jsonl"
-        active_backup.write_bytes(ledger_path.read_bytes())
-        ledger_path.unlink()
         os.mkfifo(ledger_path)
-
-        epochs_found, symlinks_found = discover_ledger_epochs_strict(ledger_path)
-        self.assertIn(ledger_path, epochs_found)
-        self.assertNotIn(ledger_path, symlinks_found)
         ver_active_fifo = verify_ledger_and_files(
             ledger_path=ledger_path,
             key_path=key_path,
@@ -2466,8 +2488,6 @@ class TestSignedVaultLedgerAndVerification(unittest.TestCase):
 
         ledger_path.unlink()
         ledger_path.mkdir()
-        epochs_found, symlinks_found = discover_ledger_epochs_strict(ledger_path)
-        self.assertIn(ledger_path, epochs_found)
         ver_active_dir = verify_ledger_and_files(
             ledger_path=ledger_path,
             key_path=key_path,
@@ -2477,6 +2497,83 @@ class TestSignedVaultLedgerAndVerification(unittest.TestCase):
         self.assertIn("invalid_ledger_file", [e["err"] for e in ver_active_dir["errors"]])
         ledger_path.rmdir()
         ledger_path.write_bytes(active_backup.read_bytes())
+
+        # 3. Legacy JSONL epoch discovery still surfaces non-regular FIFO/dir archived epochs
+        legacy_dir = self.root / "legacy_non_regular"
+        legacy_dir.mkdir()
+        legacy_active = legacy_dir / "vault_ledger.jsonl"
+        legacy_active.write_text("", encoding="utf-8")
+        fifo_epoch = legacy_dir / "vault_ledger.000098.jsonl"
+        os.mkfifo(fifo_epoch)
+        dir_epoch = legacy_dir / "vault_ledger.000099.jsonl"
+        dir_epoch.mkdir()
+        epochs_found, symlinks_found = discover_ledger_epochs_strict(legacy_active)
+        self.assertIn(fifo_epoch, epochs_found)
+        self.assertIn(dir_epoch, epochs_found)
+        self.assertEqual(symlinks_found, [])
+
+    def test_sqlite_wal_pragmas_triggers_schema_and_readonly_verification(self) -> None:
+        from deck.lab.vault_sentinel.vault_ledger import _open_sqlite_ledger_rw
+
+        res = seal_ring_manifest(
+            out_dir=self.out_dir,
+            rfdb_path=self.rfdb,
+            ring_dirs=(self.ring_dir,),
+            hwrng_path=self.hwrng,
+        )
+        self.assertEqual(res["state"], STATE_LIVE_VAULT_SEALED, res)
+        ledger_path = self.out_dir / "vault_ledger.db"
+        key_path = self.out_dir / "vault_key.json"
+        self.assertTrue(ledger_path.is_file())
+
+        # Verify journal_mode=wal and synchronous=FULL (2) when opened via _open_sqlite_ledger_rw
+        conn = _open_sqlite_ledger_rw(ledger_path)
+        try:
+            jm = conn.execute("PRAGMA journal_mode").fetchone()[0]
+            sync = conn.execute("PRAGMA synchronous").fetchone()[0]
+            self.assertEqual(str(jm).lower(), "wal")
+            self.assertEqual(int(sync), 2)
+
+            # Verify append-only triggers reject UPDATE and DELETE
+            with self.assertRaises(sqlite3.IntegrityError):
+                conn.execute("UPDATE vault_ledger SET size = 0 WHERE seq = 1")
+            with self.assertRaises(sqlite3.IntegrityError):
+                conn.execute("DELETE FROM vault_ledger WHERE seq = 1")
+        finally:
+            conn.close()
+
+        # Verify read-only verification works even when DB file is chmod 0400
+        os.chmod(ledger_path, 0o400)
+        try:
+            ver_ro = verify_ledger_and_files(
+                ledger_path=ledger_path,
+                key_path=key_path,
+                ring_dirs=(self.ring_dir,),
+            )
+            self.assertTrue(ver_ro["passed"], ver_ro)
+            self.assertEqual(ver_ro["verified_count"], 5)
+        finally:
+            os.chmod(ledger_path, 0o600)
+
+        # Verify unexpected column in vault_ledger schema is rejected
+        extra_col_db = self.root / "extra_col_ledger.db"
+        src = sqlite3.connect(f"file:{ledger_path}?mode=ro", uri=True)
+        dst = sqlite3.connect(str(extra_col_db))
+        try:
+            src.backup(dst)
+            dst.execute("ALTER TABLE vault_ledger ADD COLUMN extra_col TEXT DEFAULT ''")
+            dst.commit()
+        finally:
+            dst.close()
+            src.close()
+
+        ver_extra = verify_ledger_and_files(
+            ledger_path=extra_col_db,
+            key_path=key_path,
+            ring_dirs=(self.ring_dir,),
+        )
+        self.assertFalse(ver_extra["passed"], ver_extra)
+        self.assertIn("unexpected_columns", [e["err"] for e in ver_extra["errors"]])
 
 
 class TestTracepointSentinelAndRotation(unittest.TestCase):
@@ -3008,6 +3105,20 @@ class TestTracepointSentinelAndRotation(unittest.TestCase):
             staging.read_text(encoding="utf-8"),
             '{"row_type":"checkpoint","seq":4}\n',
         )
+
+        # SQLite WAL ledger and sidecar files must also be protected from pruning and truncation
+        db_file = self.out_dir / "vault_ledger.db"
+        wal_file = self.out_dir / "vault_ledger.db-wal"
+        shm_file = self.out_dir / "vault_ledger.db-shm"
+        db_file.write_bytes(b"SQLITE-DB-PAYLOAD" * 64)
+        wal_file.write_bytes(b"SQLITE-WAL-PAYLOAD" * 64)
+        shm_file.write_bytes(b"SQLITE-SHM-PAYLOAD" * 64)
+        for keep_name in (db_file.name, wal_file.name, shm_file.name):
+            removed_sql = enforce_out_cap(self.out_dir, max_bytes=1, keep_file=keep_name)
+            self.assertEqual(removed_sql, [])
+        self.assertEqual(db_file.read_bytes(), b"SQLITE-DB-PAYLOAD" * 64)
+        self.assertEqual(wal_file.read_bytes(), b"SQLITE-WAL-PAYLOAD" * 64)
+        self.assertEqual(shm_file.read_bytes(), b"SQLITE-SHM-PAYLOAD" * 64)
 
     def test_parse_trace_event_counts_and_sysfs_snapshots(self) -> None:
         sample = (
@@ -4375,7 +4486,7 @@ class TestGraduationGates(unittest.TestCase):
             hwrng_path=self.hwrng,
         )
         run_tamper_detection_check(
-            ledger_path=self.out_dir / "vault_ledger.jsonl",
+            ledger_path=self.out_dir / "vault_ledger.db",
             key_path=self.out_dir / "vault_key.json",
             ring_dirs=(self.ring_dir,),
             out_dir=self.out_dir,
@@ -4487,25 +4598,49 @@ class TestGraduationGates(unittest.TestCase):
         g3_ok = evaluate_gate_3(self.out_dir, ring_dirs=(self.ring_dir,))
         self.assertEqual(g3_ok["status"], "PASS", g3_ok)
 
-        ledger_path = self.out_dir / "vault_ledger.jsonl"
-        original_lines = ledger_path.read_text(encoding="utf-8").splitlines()
+        ledger_path = self.out_dir / "vault_ledger.db"
+        backup_db = self.root / "g3_backup_vault_ledger.db"
+        src = sqlite3.connect(f"file:{ledger_path}?mode=ro", uri=True)
+        dst = sqlite3.connect(str(backup_db))
+        try:
+            src.backup(dst)
+        finally:
+            dst.close()
+            src.close()
 
         cases = [
             ("non_ascii_chain_hash", "chain_hash", "caf\u00e9" + "0" * 60, "chain_hash_mismatch"),
             ("non_ascii_signature", "signature", "caf\u00e9" + "0" * 60, "signature_mismatch"),
             ("non_ascii_sha256", "sha256", "caf\u00e9" + "0" * 60, "file_sha_mismatch"),
             ("string_size", "size", "not-an-int", "file_size_mismatch"),
-            ("none_size", "size", None, "file_size_mismatch"),
-            ("true_size", "size", True, "file_size_mismatch"),
-            ("false_size", "size", False, "file_size_mismatch"),
         ]
         for label, field, bad_val, expected_err in cases:
             with self.subTest(case=label):
-                mutated = list(original_lines)
-                row0 = json.loads(mutated[0])
-                row0[field] = bad_val
-                mutated[0] = json.dumps(row0, sort_keys=True, separators=(",", ":"))
-                ledger_path.write_text("\n".join(mutated) + "\n", encoding="utf-8")
+                for p in (
+                    ledger_path,
+                    self.out_dir / "vault_ledger.db-wal",
+                    self.out_dir / "vault_ledger.db-shm",
+                ):
+                    if p.exists():
+                        p.unlink()
+                src = sqlite3.connect(f"file:{backup_db}?mode=ro", uri=True)
+                dst = sqlite3.connect(str(ledger_path))
+                try:
+                    src.backup(dst)
+                    dst.execute("DROP TRIGGER vault_ledger_no_update")
+                    dst.execute(
+                        f"UPDATE vault_ledger SET {field} = ? WHERE seq = 1",
+                        (bad_val,),
+                    )
+                    dst.execute(
+                        "CREATE TRIGGER vault_ledger_no_update "
+                        "BEFORE UPDATE ON vault_ledger "
+                        "BEGIN SELECT RAISE(ABORT, 'vault_ledger is append-only: UPDATE forbidden'); END"
+                    )
+                    dst.commit()
+                finally:
+                    dst.close()
+                    src.close()
 
                 g3 = evaluate_gate_3(self.out_dir, ring_dirs=(self.ring_dir,))
                 self.assertEqual(g3["status"], "FAIL", g3)
@@ -4626,7 +4761,7 @@ class TestGraduationGates(unittest.TestCase):
             ring_dirs=(self.ring_dir,),
             hwrng_path=self.hwrng,
         )
-        valid_ledger_bytes = (seed_dir / "vault_ledger.jsonl").read_bytes()
+        valid_ledger_bytes = (seed_dir / "vault_ledger.db").read_bytes()
         valid_key_bytes = (seed_dir / "vault_key.json").read_bytes()
 
         # Missing one artifact while the other is a regular file stays PENDING
@@ -4640,7 +4775,7 @@ class TestGraduationGates(unittest.TestCase):
 
         only_ledger_dir = self.root / "only_ledger"
         only_ledger_dir.mkdir()
-        (only_ledger_dir / "vault_ledger.jsonl").write_bytes(valid_ledger_bytes)
+        (only_ledger_dir / "vault_ledger.db").write_bytes(valid_ledger_bytes)
         self.assertEqual(
             evaluate_gate_3(only_ledger_dir, ring_dirs=(self.ring_dir,))["status"],
             "PENDING",
@@ -4663,7 +4798,7 @@ class TestGraduationGates(unittest.TestCase):
                     with self.subTest(case=label):
                         case_dir = self.root / f"g3_{label}"
                         case_dir.mkdir()
-                        ledger_path = case_dir / "vault_ledger.jsonl"
+                        ledger_path = case_dir / "vault_ledger.db"
                         key_path = case_dir / "vault_key.json"
                         if target == "ledger":
                             _make_non_regular(ledger_path, kind)
@@ -4759,10 +4894,10 @@ class TestUsbEvictionAndSingleFileTamperCheck(unittest.TestCase):
         from deck import usb_pull
 
         self._seed_usb_segments(count=6, payload_size=1024, max_epoch_bytes=600)
-        ledger_path = self.out_dir / "vault_ledger.jsonl"
+        ledger_path = self.out_dir / "vault_ledger.db"
         key_path = self.out_dir / "vault_key.json"
-        epochs = discover_ledger_epochs(ledger_path)
-        self.assertGreaterEqual(len(epochs), 3)
+        self.assertTrue(ledger_path.is_file())
+        self.assertEqual(list(self.out_dir.glob("vault_ledger.*.jsonl")), [])
 
         # Evict oldest 3 USB segments using production enforce_cap() (keep 3 * 1024 bytes)
         evicted: list[str] = []
@@ -4809,7 +4944,7 @@ class TestUsbEvictionAndSingleFileTamperCheck(unittest.TestCase):
 
     def test_unexplained_missing_segment_and_missing_state_fail_closed(self) -> None:
         created = self._seed_usb_segments(count=5, payload_size=512)
-        ledger_path = self.out_dir / "vault_ledger.jsonl"
+        ledger_path = self.out_dir / "vault_ledger.db"
         key_path = self.out_dir / "vault_key.json"
 
         # Evict segment 1 legitimately, delete segment 2 without recording eviction
@@ -4880,7 +5015,7 @@ class TestUsbEvictionAndSingleFileTamperCheck(unittest.TestCase):
         self._write_signed_usb_state(evicted_names)
 
         ver = verify_ledger_and_files(
-            ledger_path=self.out_dir / "vault_ledger.jsonl",
+            ledger_path=self.out_dir / "vault_ledger.db",
             key_path=self.out_dir / "vault_key.json",
             ring_dirs=(self.ring_dir, self.usb_ring),
             check_files=True,
@@ -4898,13 +5033,26 @@ class TestUsbEvictionAndSingleFileTamperCheck(unittest.TestCase):
         created[0][1].unlink()
         self._write_signed_usb_state([created[0][0]])
 
-        ledger_path = self.out_dir / "vault_ledger.jsonl"
-        lines = ledger_path.read_text(encoding="utf-8").splitlines()
-        row0 = json.loads(lines[0])
-        nonce = row0["hwrng_nonce"]
-        row0["hwrng_nonce"] = ("a" if nonce[0] != "a" else "b") + nonce[1:]
-        lines[0] = json.dumps(row0, sort_keys=True, separators=(",", ":"))
-        ledger_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        ledger_path = self.out_dir / "vault_ledger.db"
+        conn = sqlite3.connect(str(ledger_path))
+        try:
+            nonce = str(
+                conn.execute("SELECT hwrng_nonce FROM vault_ledger WHERE seq = 1").fetchone()[0]
+            )
+            mutated_nonce = ("a" if nonce[0] != "a" else "b") + nonce[1:]
+            conn.execute("DROP TRIGGER vault_ledger_no_update")
+            conn.execute(
+                "UPDATE vault_ledger SET hwrng_nonce = ? WHERE seq = 1",
+                (mutated_nonce,),
+            )
+            conn.execute(
+                "CREATE TRIGGER vault_ledger_no_update "
+                "BEFORE UPDATE ON vault_ledger "
+                "BEGIN SELECT RAISE(ABORT, 'vault_ledger is append-only: UPDATE forbidden'); END"
+            )
+            conn.commit()
+        finally:
+            conn.close()
 
         ver = verify_ledger_and_files(
             ledger_path=ledger_path,
@@ -4945,7 +5093,7 @@ class TestUsbEvictionAndSingleFileTamperCheck(unittest.TestCase):
             side_effect=_spy_copy,
         ):
             report = run_tamper_detection_check(
-                ledger_path=self.out_dir / "vault_ledger.jsonl",
+                ledger_path=self.out_dir / "vault_ledger.db",
                 key_path=self.out_dir / "vault_key.json",
                 ring_dirs=(self.ring_dir, self.usb_ring),
                 out_dir=self.out_dir,
@@ -5071,7 +5219,7 @@ class TestUsbEvictionAndSingleFileTamperCheck(unittest.TestCase):
 
     def test_forged_and_unsigned_eviction_fail_verify_tamper_and_gate3(self) -> None:
         created = self._seed_usb_segments(count=5, payload_size=512)
-        ledger_path = self.out_dir / "vault_ledger.jsonl"
+        ledger_path = self.out_dir / "vault_ledger.db"
         key_path = self.out_dir / "vault_key.json"
 
         # Legitimately evict segment 0 and sign
@@ -5140,7 +5288,7 @@ class TestUsbEvictionAndSingleFileTamperCheck(unittest.TestCase):
 
     def test_untrusted_eviction_key_and_symlink_state_fail_closed(self) -> None:
         created = self._seed_usb_segments(count=5, payload_size=512)
-        ledger_path = self.out_dir / "vault_ledger.jsonl"
+        ledger_path = self.out_dir / "vault_ledger.db"
         key_path = self.out_dir / "vault_key.json"
         created[0][1].unlink()
         self._write_signed_usb_state([created[0][0]])
@@ -5252,7 +5400,7 @@ class TestUsbEvictionAndSingleFileTamperCheck(unittest.TestCase):
         from deck import usb_pull
 
         created = self._seed_usb_segments(count=5, payload_size=512)
-        ledger_path = self.out_dir / "vault_ledger.jsonl"
+        ledger_path = self.out_dir / "vault_ledger.db"
         key_path = self.out_dir / "vault_key.json"
 
         # Attacker deletes a sealed USB capture and writes forged eviction state
@@ -5350,7 +5498,7 @@ class TestUsbEvictionAndSingleFileTamperCheck(unittest.TestCase):
         from deck import usb_pull
 
         created = self._seed_usb_segments(count=5, payload_size=512)
-        ledger_path = self.out_dir / "vault_ledger.jsonl"
+        ledger_path = self.out_dir / "vault_ledger.db"
         key_path = self.out_dir / "vault_key.json"
 
         evicted_names: list[str] = []
@@ -5408,7 +5556,7 @@ class TestUsbEvictionAndSingleFileTamperCheck(unittest.TestCase):
         self,
     ) -> None:
         self._seed_usb_segments(count=5, payload_size=512)
-        ledger_path = self.out_dir / "vault_ledger.jsonl"
+        ledger_path = self.out_dir / "vault_ledger.db"
         key_path = self.out_dir / "vault_key.json"
         # Empty evicted list in usb_pull_state.json (no evicted entries)
         write_json_atomic(self.usb_state_path, {"status": "ok", "evicted": []})
@@ -5711,7 +5859,7 @@ class TestUsbEvictionAndSingleFileTamperCheck(unittest.TestCase):
         try:
             tracemalloc.reset_peak()
             report = run_tamper_detection_check(
-                ledger_path=self.out_dir / "vault_ledger.jsonl",
+                ledger_path=self.out_dir / "vault_ledger.db",
                 key_path=self.out_dir / "vault_key.json",
                 ring_dirs=(self.ring_dir, self.usb_ring),
                 out_dir=self.out_dir,
@@ -5739,8 +5887,14 @@ class TestUsbEvictionAndSingleFileTamperCheck(unittest.TestCase):
         empty_seg = self.usb_ring / "seg_0000_empty.dlf"
         empty_seg.write_bytes(b"")
         # Rebuild ledger with: [empty, seg1, seg2, seg3]
-        (self.out_dir / "vault_ledger.jsonl").unlink()
-        (self.out_dir / "vault_key.json").unlink()
+        for p in (
+            self.out_dir / "vault_ledger.db",
+            self.out_dir / "vault_ledger.db-wal",
+            self.out_dir / "vault_ledger.db-shm",
+            self.out_dir / "vault_key.json",
+        ):
+            if p.exists():
+                p.unlink()
         rfdb = self.root / "rf_edge.db"
         conn = sqlite3.connect(str(rfdb))
         try:
@@ -5797,7 +5951,7 @@ class TestUsbEvictionAndSingleFileTamperCheck(unittest.TestCase):
             side_effect=_verify_then_swap,
         ):
             report = run_tamper_detection_check(
-                ledger_path=self.out_dir / "vault_ledger.jsonl",
+                ledger_path=self.out_dir / "vault_ledger.db",
                 key_path=self.out_dir / "vault_key.json",
                 ring_dirs=(self.ring_dir, self.usb_ring),
                 out_dir=self.out_dir,

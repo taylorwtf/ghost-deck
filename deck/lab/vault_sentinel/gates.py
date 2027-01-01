@@ -52,6 +52,7 @@ from deck.lab.vault_sentinel import (
     DEFAULT_USB_EVICTION_KEY_PATH,
     DEFAULT_USB_RING_DIR,
     DEFAULT_USB_STATE_PATH,
+    LEGACY_LEDGER_JSONL_NAME,
     MIN_SEALED_SEGMENTS,
     MIN_SOAK_DURATION_SEC,
     RSS_BUDGET_MB,
@@ -270,7 +271,20 @@ def evaluate_gate_3(
 ) -> Dict[str, Any]:
     """Gate 3: Offline chain, signature, and ring-file verification."""
     ledger_path = out_dir / DEFAULT_LEDGER_PATH.name
+    legacy_ledger_path = out_dir / LEGACY_LEDGER_JSONL_NAME
     key_path = out_dir / DEFAULT_KEY_PATH.name
+    try:
+        os.lstat(ledger_path)
+    except FileNotFoundError:
+        try:
+            os.lstat(legacy_ledger_path)
+        except FileNotFoundError:
+            pass
+        else:
+            ledger_path = legacy_ledger_path
+    except OSError:
+        pass
+
     has_missing = False
     has_non_regular = False
     for artifact_path in (ledger_path, key_path):
