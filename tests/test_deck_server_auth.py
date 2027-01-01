@@ -257,6 +257,35 @@ class TestDeckServerAuth(unittest.TestCase):
         self.assertIn(f"deck_token={self.token}", cookie)
         self.assertIn("SameSite=Strict", cookie)
 
+    def test_map_redirect_preserves_non_auth_query_params(self):
+        import http.client
+
+        cases = [
+            ("/map", "/map/?kiosk=1"),
+            ("/map?", "/map/?kiosk=1"),
+            ("/map?layout=reset", "/map/?layout=reset&kiosk=1"),
+            ("/map?kiosk=0&edit=1", "/map/?kiosk=0&edit=1"),
+            ("/map?KIOSK=0&edit=1", "/map/?KIOSK=0&edit=1"),
+            ("/map?token=x&deck_token=y&layout=reset", "/map/?layout=reset&kiosk=1"),
+            ("/map?Token=x&DECK_TOKEN=y", "/map/?kiosk=1"),
+        ]
+        for path, expected_location in cases:
+            with self.subTest(path=path):
+                conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+                try:
+                    conn.request("GET", path)
+                    resp = conn.getresponse()
+                    resp.read()
+                    hdrs = dict(resp.getheaders())
+                    self.assertEqual(resp.status, 302)
+                    self.assertEqual(hdrs.get("Location"), expected_location)
+                    self.assertEqual(hdrs.get("Cache-Control"), "no-store")
+                    cookie = hdrs.get("Set-Cookie", "")
+                    self.assertIn(f"deck_token={self.token}", cookie)
+                    self.assertIn("SameSite=Strict", cookie)
+                finally:
+                    conn.close()
+
     def test_non_loopback_unauth_map_and_ham_return_401(self):
         orig_loopback = deck_server.H._client_is_loopback
         try:

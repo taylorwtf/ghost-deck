@@ -188,6 +188,27 @@ class TestHAProxySecurity(unittest.TestCase):
         self.assertNotIn(self.marker_token, location)
         self.assertNotIn(self.marker_token.encode("utf-8"), body)
 
+    def test_map_redirect_strips_token_params_and_preserves_safe_query_params(self):
+        cases = [
+            ("/map?layout=reset", "/map/?layout=reset&kiosk=1"),
+            ("/map?kiosk=0&edit=1", "/map/?kiosk=0&edit=1"),
+            ("/map?token=x&deck_token=y&layout=reset", "/map/?layout=reset&kiosk=1"),
+            (f"/map?Token=secret1&DECK_TOKEN={self.marker_token}", "/map/?kiosk=1"),
+            ("/map?layout=reset%0d%0aX-Injected:1", "/map/?layout=reset%0D%0AX-Injected%3A1&kiosk=1"),
+        ]
+        for path, expected_location in cases:
+            with self.subTest(path=path):
+                status, headers, body = self._request(self.deck_srv.server_port, "GET", path)
+                location = headers.get("Location", "")
+                self.assertEqual(status, 302)
+                self.assertEqual(location, expected_location)
+                self.assertEqual(headers.get("Cache-Control"), "no-store")
+                self.assertNotIn("token=", location.lower())
+                self.assertNotIn("deck_token=", location.lower())
+                self.assertNotIn(self.marker_token, location)
+                self.assertNotIn(self.marker_token.encode("utf-8"), body)
+                self.assertNotIn("X-Injected", headers)
+
     def test_map_script_serves_local_bundle_without_ha_request(self):
         status, headers, body = self._request(
             self.deck_srv.server_port,
