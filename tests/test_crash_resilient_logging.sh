@@ -713,12 +713,15 @@ else
   fail "stage2-service.sh did not rotate stage2-boot.log on startup"
 fi
 
-# 3b. Copy/chmod failure aborts truncation and symlinked .1 is refused in both 99-deck.sh and stage2-service.sh
+# 3b. Copy/chmod failure aborts truncation and symlinked .1 is refused in 99-deck.sh, stage2-service.sh, and deck_watchdog.sh
 FAIL_CP_BIN="$TMPDIR_ROOT/fail_cp_bin"
 FAIL_CHMOD_BIN="$TMPDIR_ROOT/fail_chmod_bin"
 mkdir -p "$FAIL_CP_BIN" "$FAIL_CHMOD_BIN"
 cat > "$FAIL_CP_BIN/cp" <<'EOF'
 #!/bin/sh
+if [ -n "${2:-}" ]; then
+  printf 'PARTIAL_ENOSPC_BYTES' > "$2" 2>/dev/null || true
+fi
 printf 'cp: No space left on device\n' >&2
 exit 1
 EOF
@@ -729,21 +732,24 @@ exit 1
 EOF
 chmod 755 "$FAIL_CP_BIN/cp" "$FAIL_CHMOD_BIN/chmod"
 
-for _rot_script_name in 99-deck stage2-service; do
+for _rot_script_name in 99-deck stage2-service deck_watchdog; do
   _rot_case="$TMPDIR_ROOT/rot_fail_${_rot_script_name}"
   mkdir -p "$_rot_case"
   chmod 700 "$_rot_case"
   if [ "$_rot_script_name" = "99-deck" ]; then
     _rot_src="DECK_BOOT_LIB_ONLY=1; . \"$REPO_ROOT/boot/99-deck.sh\""
-  else
+  elif [ "$_rot_script_name" = "stage2-service" ]; then
     _rot_src="DECK_STAGE2_LIB_ONLY=1; . \"$REPO_ROOT/boot/stage2-service.sh\""
+  else
+    _rot_src="DECK_WATCHDOG_LIB_ONLY=1; . \"$REPO_ROOT/deck/deck_watchdog.sh\""
   fi
 
-  # Simulated ENOSPC during cp leaves live deck.log untruncated and existing .1 intact
+  # Simulated ENOSPC during cp leaves live deck.log untruncated, existing .1/.2 intact, and no stray .tmp file
   _flog="$_rot_case/cp_fail.log"
   printf 'CRITICAL_LIVE_PAYLOAD_%s\n' "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" > "$_flog"
   printf 'EXISTING_BACKUP_1\n' > "${_flog}.1"
-  chmod 600 "$_flog" "${_flog}.1"
+  printf 'EXISTING_BACKUP_2\n' > "${_flog}.2"
+  chmod 600 "$_flog" "${_flog}.1" "${_flog}.2"
   _orig_sz=$(get_size "$_flog")
   PATH="$FAIL_CP_BIN:$_ORIG_PATH" sh -c "$_rot_src; rotate_log \"$_flog\" 32 3"
   _cp_rc=$?
@@ -752,13 +758,26 @@ for _rot_script_name in 99-deck stage2-service; do
   assert_eq "$_rot_script_name cp failure leaves deck.log untruncated" "$_orig_sz" "$_after_sz"
   assert_file_contains "$_rot_script_name cp failure preserves deck.log content" "$_flog" "CRITICAL_LIVE_PAYLOAD_"
   assert_file_contains "$_rot_script_name cp failure preserves existing .1 backup" "${_flog}.1" "EXISTING_BACKUP_1"
+  assert_file_contains "$_rot_script_name cp failure preserves existing .2 backup" "${_flog}.2" "EXISTING_BACKUP_2"
+  if [ ! -e "${_flog}.3" ]; then
+    pass "$_rot_script_name cp failure does not shift backups to .3"
+  else
+    fail "$_rot_script_name cp failure unexpectedly shifted backups to .3"
+  fi
+  _stray_cp_tmp=0
+  for _tf in "${_flog}".1.tmp.*; do
+    if [ -e "$_tf" ] || [ -L "$_tf" ]; then
+      _stray_cp_tmp=1
+    fi
+  done
+  assert_eq "$_rot_script_name cp failure removes stray staging .tmp file" "0" "$_stray_cp_tmp"
   if [ ! -e "${_flog}.rotate.lock" ]; then
     pass "$_rot_script_name cp failure cleans up rotate lock"
   else
     fail "$_rot_script_name cp failure left rotate lock behind"
   fi
 
-  # Simulated chmod failure leaves live deck.log untruncated
+  # Simulated chmod failure leaves live deck.log untruncated and removes staging .tmp file
   _clog="$_rot_case/chmod_fail.log"
   printf 'CHMOD_LIVE_PAYLOAD_%s\n' "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB" > "$_clog"
   chmod 600 "$_clog"
@@ -773,6 +792,13 @@ for _rot_script_name in 99-deck stage2-service; do
   else
     fail "$_rot_script_name chmod failure created .1 backup"
   fi
+  _stray_chmod_tmp=0
+  for _tf in "${_clog}".1.tmp.*; do
+    if [ -e "$_tf" ] || [ -L "$_tf" ]; then
+      _stray_chmod_tmp=1
+    fi
+  done
+  assert_eq "$_rot_script_name chmod failure removes stray staging .tmp file" "0" "$_stray_chmod_tmp"
 
   # Symlinked deck.log.1 is refused without following target or truncating deck.log
   _slog="$_rot_case/sym_b1.log"
@@ -1022,6 +1048,13 @@ _run_boot_rotate_case() {
   else
     fail "$_rb_label: failing cp left partial .1 backup behind"
   fi
+  _rb_stray_tmp=0
+  for _rb_tf in "${_rb_cp_log}".1.tmp.*; do
+    if [ -e "$_rb_tf" ] || [ -L "$_rb_tf" ]; then
+      _rb_stray_tmp=1
+    fi
+  done
+  assert_eq "$_rb_label: failing cp removes partial staging .tmp file" "0" "$_rb_stray_tmp"
   if [ ! -e "${_rb_cp_log}.rotate.lock" ]; then
     pass "$_rb_label: failing cp releases lock"
   else
