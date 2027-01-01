@@ -341,26 +341,6 @@ RAMDISK_SHA_AFTER=$(sha256_file "$UNPACK_DIR/ramdisk.cpio")
 [ "$RAMDISK_SHA_BEFORE" = "$RAMDISK_SHA_AFTER" ] || \
   die "ramdisk.cpio SHA-256 changed unexpectedly during kernel swap"
 
-if [ "$DRY_RUN" -eq 1 ]; then
-  "$PYTHON_BIN" - "$BOOT_IMG_ABS" "$STOCK_SHA256" "$KERNEL_IMG_ABS" "$KERNEL_SHA256" \
-    "$RAMDISK_SHA_BEFORE" "$BACKUP_DIR" "$DTB_JSON" <<'PYEOF'
-import json, sys
-boot_img, stock_sha, kernel_img, kernel_sha, ramdisk_sha, backup_dir, dtb_json = sys.argv[1:8]
-print(json.dumps({
-    "status": "DRY_RUN_PASS",
-    "reason": "OK",
-    "boot_img": boot_img,
-    "stock_boot_sha256": stock_sha,
-    "kernel_img": kernel_img,
-    "kernel_sha256": kernel_sha,
-    "ramdisk_cpio_sha256": ramdisk_sha,
-    "backup_dir": backup_dir,
-    "dtb_verification": json.loads(dtb_json),
-}, separators=(",", ":"), sort_keys=True))
-PYEOF
-  exit 0
-fi
-
 # Step 3: Preflight-validate --backup-dir without creating or modifying files before repacking
 REUSE_EXISTING_BACKUP=0
 if [ -e "$BACKUP_DIR" ]; then
@@ -425,6 +405,26 @@ PYEOF
       REUSE_EXISTING_BACKUP=1
     fi
   fi
+fi
+
+if [ "$DRY_RUN" -eq 1 ]; then
+  "$PYTHON_BIN" - "$BOOT_IMG_ABS" "$STOCK_SHA256" "$KERNEL_IMG_ABS" "$KERNEL_SHA256" \
+    "$RAMDISK_SHA_BEFORE" "$BACKUP_DIR" "$DTB_JSON" <<'PYEOF'
+import json, sys
+boot_img, stock_sha, kernel_img, kernel_sha, ramdisk_sha, backup_dir, dtb_json = sys.argv[1:8]
+print(json.dumps({
+    "status": "DRY_RUN_PASS",
+    "reason": "OK",
+    "boot_img": boot_img,
+    "stock_boot_sha256": stock_sha,
+    "kernel_img": kernel_img,
+    "kernel_sha256": kernel_sha,
+    "ramdisk_cpio_sha256": ramdisk_sha,
+    "backup_dir": backup_dir,
+    "dtb_verification": json.loads(dtb_json),
+}, separators=(",", ":"), sort_keys=True))
+PYEOF
+  exit 0
 fi
 
 # Step 4: Repack boot image into a staged temp file and verify embedded kernel & ramdisk

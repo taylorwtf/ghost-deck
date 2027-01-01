@@ -120,6 +120,64 @@ refuse_non_regular_file() {
   fi
 }
 
+resolve_executable_command() {
+  _rec_cmd="$1"
+  [ -n "$_rec_cmd" ] || return 1
+  case "$_rec_cmd" in
+    */*)
+      _rec_path="$_rec_cmd"
+      ;;
+    *)
+      _rec_path=$(command -v "$_rec_cmd" 2>/dev/null || true)
+      case "$_rec_path" in
+        */*) ;;
+        *) return 1 ;;
+      esac
+      ;;
+  esac
+  [ -f "$_rec_path" ] && [ -x "$_rec_path" ]
+}
+
+write_fail_manifest() {
+  _wfm_reason="$1"
+  _wfm_rc="$2"
+  _wfm_log="$3"
+  _wfm_detail="${4:-}"
+  refuse_non_regular_file "$MANIFEST_PATH" "build_manifest.json"
+  MANIFEST_TMP=$(mktemp "$OUT_DIR_ABS/.build_manifest.json.tmp.XXXXXX")
+  FAIL_MANIFEST_JSON=$("$PYTHON_BIN" - "$MANIFEST_TMP" "$ACTUAL_COMMIT" "$BASE_COMMIT" "$GIT_DIRTY" \
+    "$DEFCONFIG" "$_wfm_reason" "$_wfm_rc" "$_wfm_log" "$_wfm_detail" <<'PYEOF'
+import json, sys
+from pathlib import Path
+manifest_tmp_path, commit, base_commit, git_dirty_s, defconfig, reason, rc_s, log_path, detail = sys.argv[1:10]
+log_tail = ""
+try:
+    lines = Path(log_path).read_text(encoding="utf-8", errors="replace").splitlines()
+    log_tail = "\n".join(lines[-40:])
+except OSError:
+    pass
+payload = {
+    "status": "FAIL",
+    "reason": reason,
+    "build_rc": int(rc_s),
+    "commit": commit,
+    "base_commit": base_commit,
+    "git_dirty": git_dirty_s == "1",
+    "defconfig": defconfig,
+    "build_log": log_path,
+    "diagnostic_tail": log_tail,
+}
+if detail:
+    payload["detail"] = detail
+Path(manifest_tmp_path).write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+print(json.dumps(payload, separators=(",", ":"), sort_keys=True))
+PYEOF
+  )
+  refuse_non_regular_file "$MANIFEST_PATH" "build_manifest.json"
+  atomic_replace_file "$MANIFEST_TMP" "$MANIFEST_PATH" "build_manifest.json"
+  MANIFEST_TMP=""
+}
+
 atomic_replace_file() {
   _ar_src="$1"
   _ar_dst="$2"
@@ -305,23 +363,37 @@ if [ ! -d "$KERNEL_SRC" ]; then
   exit 2
 fi
 
-if ! command -v "$MAKE_BIN" >/dev/null 2>&1; then
+if ! resolve_executable_command "$MAKE_BIN"; then
   emit_json_status "STANDBY" "STANDBY_TOOLCHAIN_MISSING" "make binary not found: $MAKE_BIN"
   [ "$ALLOW_STANDBY" -eq 1 ] && exit 0
   exit 2
 fi
 
-if ! command -v "$GIT_BIN" >/dev/null 2>&1; then
+if ! resolve_executable_command "$GIT_BIN"; then
   emit_json_status "STANDBY" "STANDBY_GIT_MISSING" "git binary not found: $GIT_BIN"
   [ "$ALLOW_STANDBY" -eq 1 ] && exit 0
   exit 2
 fi
 
-if ! command -v "${CROSS_COMPILE}gcc" >/dev/null 2>&1; then
+if ! resolve_executable_command "${CROSS_COMPILE}gcc"; then
   emit_json_status "STANDBY" "STANDBY_TOOLCHAIN_MISSING" "cross-compiler not found: ${CROSS_COMPILE}gcc"
   [ "$ALLOW_STANDBY" -eq 1 ] && exit 0
   exit 2
 fi
+
+case "$CROSS_COMPILE" in
+  */*)
+    _cc_dir="${CROSS_COMPILE%/*}"
+    _cc_base="${CROSS_COMPILE##*/}"
+    [ -n "$_cc_dir" ] || _cc_dir="/"
+    _cc_dir_abs=$(CDPATH= cd -- "$_cc_dir" && pwd)
+    if [ "$_cc_dir_abs" = "/" ]; then
+      CROSS_COMPILE="/$_cc_base"
+    else
+      CROSS_COMPILE="$_cc_dir_abs/$_cc_base"
+    fi
+    ;;
+esac
 
 [ -f "$FRAGMENT_PATH" ] || die "Kconfig fragment not found: $FRAGMENT_PATH"
 [ -f "$KCONFIG_PY" ] || die "missing kconfig validator: $KCONFIG_PY"
@@ -421,14 +493,18 @@ refuse_non_regular_file "$MANIFEST_PATH" "build_manifest.json"
 refuse_non_regular_file "$KO_MANIFEST_PATH" "modules.manifest"
 refuse_non_regular_file "$BUILD_DIR/.config" ".config"
 
+if [ -f "$MANIFEST_PATH" ]; then
+  rm -f "$MANIFEST_PATH"
+fi
+
 # Step 3: Apply pinned defconfig
 set +e
 run_make "$DEFCONFIG_LOG" truncate "" "$DEFCONFIG"
 DEFCONFIG_RC=$?
 set -e
 if [ "$DEFCONFIG_RC" -ne 0 ]; then
-  printf '{"status":"FAIL","reason":"DEFCONFIG_FAILED","build_rc":%d,"log":"%s"}\n' \
-    "$DEFCONFIG_RC" "$DEFCONFIG_LOG"
+  write_fail_manifest "DEFCONFIG_FAILED" "$DEFCONFIG_RC" "$DEFCONFIG_LOG"
+  printf '%s\n' "$FAIL_MANIFEST_JSON"
   exit "$DEFCONFIG_RC"
 fi
 
@@ -439,8 +515,13 @@ if [ -x "$KERNEL_SRC_ABS/scripts/kconfig/merge_config.sh" ]; then
     "$BUILD_DIR/.config" "$FRAGMENT_PATH" >>"$DEFCONFIG_LOG" 2>&1
   MERGE_RC=$?
   set -e
-  [ "$MERGE_RC" -eq 0 ] || die "merge_config.sh failed with RC=$MERGE_RC (see $DEFCONFIG_LOG)"
+  if [ "$MERGE_RC" -ne 0 ]; then
+    write_fail_manifest "MERGE_CONFIG_FAILED" "$MERGE_RC" "$DEFCONFIG_LOG" \
+      "merge_config.sh failed with RC=$MERGE_RC (see $DEFCONFIG_LOG)"
+    die "merge_config.sh failed with RC=$MERGE_RC (see $DEFCONFIG_LOG)"
+  fi
 else
+  printf '\n' >> "$BUILD_DIR/.config"
   cat "$FRAGMENT_PATH" >> "$BUILD_DIR/.config"
 fi
 
@@ -448,11 +529,18 @@ set +e
 run_make "$DEFCONFIG_LOG" append "" olddefconfig
 OLDDEF_RC=$?
 set -e
-[ "$OLDDEF_RC" -eq 0 ] || die "olddefconfig failed with RC=$OLDDEF_RC (see $DEFCONFIG_LOG)"
+if [ "$OLDDEF_RC" -ne 0 ]; then
+  write_fail_manifest "OLDDEFCONFIG_FAILED" "$OLDDEF_RC" "$DEFCONFIG_LOG" \
+    "olddefconfig failed with RC=$OLDDEF_RC (see $DEFCONFIG_LOG)"
+  die "olddefconfig failed with RC=$OLDDEF_RC (see $DEFCONFIG_LOG)"
+fi
 
 # Re-validate merged .config to confirm all six Tier-1 flags survived olddefconfig
-"$PYTHON_BIN" "$KCONFIG_PY" --fragment "$BUILD_DIR/.config" --compact >/dev/null || \
+if ! "$PYTHON_BIN" "$KCONFIG_PY" --fragment "$BUILD_DIR/.config" --compact >/dev/null; then
+  write_fail_manifest "KCONFIG_VALIDATION_FAILED" 1 "$DEFCONFIG_LOG" \
+    "merged .config failed Tier-1 Kconfig validation: $BUILD_DIR/.config"
   die "merged .config failed Tier-1 Kconfig validation: $BUILD_DIR/.config"
+fi
 
 # Step 5: Build Image.gz-dtb and in-tree modules, capturing full diagnostics & BUILD_RC
 set +e
@@ -461,38 +549,8 @@ BUILD_RC=$?
 set -e
 
 if [ "$BUILD_RC" -ne 0 ]; then
-  refuse_non_regular_file "$MANIFEST_PATH" "build_manifest.json"
-  MANIFEST_TMP=$(mktemp "$OUT_DIR_ABS/.build_manifest.json.tmp.XXXXXX")
-  RESULT_JSON=$("$PYTHON_BIN" - "$MANIFEST_TMP" "$ACTUAL_COMMIT" "$BASE_COMMIT" "$GIT_DIRTY" \
-    "$DEFCONFIG" "$BUILD_RC" "$BUILD_LOG" <<'PYEOF'
-import json, sys
-from pathlib import Path
-manifest_tmp_path, commit, base_commit, git_dirty_s, defconfig, rc_s, log_path = sys.argv[1:8]
-log_tail = ""
-try:
-    lines = Path(log_path).read_text(encoding="utf-8", errors="replace").splitlines()
-    log_tail = "\n".join(lines[-40:])
-except OSError:
-    pass
-payload = {
-    "status": "FAIL",
-    "reason": f"BUILD_RC_{rc_s}",
-    "build_rc": int(rc_s),
-    "commit": commit,
-    "base_commit": base_commit,
-    "git_dirty": git_dirty_s == "1",
-    "defconfig": defconfig,
-    "build_log": log_path,
-    "diagnostic_tail": log_tail,
-}
-Path(manifest_tmp_path).write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-print(json.dumps(payload, separators=(",", ":"), sort_keys=True))
-PYEOF
-  )
-  refuse_non_regular_file "$MANIFEST_PATH" "build_manifest.json"
-  atomic_replace_file "$MANIFEST_TMP" "$MANIFEST_PATH" "build_manifest.json"
-  MANIFEST_TMP=""
-  printf '%s\n' "$RESULT_JSON"
+  write_fail_manifest "BUILD_RC_$BUILD_RC" "$BUILD_RC" "$BUILD_LOG"
+  printf '%s\n' "$FAIL_MANIFEST_JSON"
   exit "$BUILD_RC"
 fi
 
@@ -500,19 +558,39 @@ IMAGE_GZ_DTB="$BUILD_DIR/arch/arm64/boot/Image.gz-dtb"
 STANDALONE_DTB="$BUILD_DIR/arch/arm64/boot/dts/qcom/tbx704-msm8953-qrd.dtb"
 KERNEL_RELEASE_FILE="$BUILD_DIR/include/config/kernel.release"
 
-[ -f "$IMAGE_GZ_DTB" ] || die "BUILD_RC=0 but Image.gz-dtb missing: $IMAGE_GZ_DTB"
+refuse_symlink "$IMAGE_GZ_DTB" "Image.gz-dtb"
+if [ ! -f "$IMAGE_GZ_DTB" ]; then
+  write_fail_manifest "IMAGE_GZ_DTB_MISSING" 1 "$BUILD_LOG" \
+    "BUILD_RC=0 but Image.gz-dtb missing: $IMAGE_GZ_DTB"
+  die "BUILD_RC=0 but Image.gz-dtb missing: $IMAGE_GZ_DTB"
+fi
 refuse_symlink "$KERNEL_RELEASE_FILE" "kernel.release"
-[ -f "$KERNEL_RELEASE_FILE" ] || die "BUILD_RC=0 but kernel.release missing: $KERNEL_RELEASE_FILE"
+if [ ! -f "$KERNEL_RELEASE_FILE" ]; then
+  write_fail_manifest "KERNEL_RELEASE_MISSING" 1 "$BUILD_LOG" \
+    "BUILD_RC=0 but kernel.release missing: $KERNEL_RELEASE_FILE"
+  die "BUILD_RC=0 but kernel.release missing: $KERNEL_RELEASE_FILE"
+fi
 KERNEL_RELEASE=$(tr -d '\r\n' < "$KERNEL_RELEASE_FILE")
-[ -n "$KERNEL_RELEASE" ] || die "BUILD_RC=0 but kernel.release is empty: $KERNEL_RELEASE_FILE"
+if [ -z "$KERNEL_RELEASE" ]; then
+  write_fail_manifest "KERNEL_RELEASE_EMPTY" 1 "$BUILD_LOG" \
+    "BUILD_RC=0 but kernel.release is empty: $KERNEL_RELEASE_FILE"
+  die "BUILD_RC=0 but kernel.release is empty: $KERNEL_RELEASE_FILE"
+fi
 
 # Step 6: Verify exact 252,059-byte DTB inside Image.gz-dtb (and standalone DTB if present)
+refuse_non_regular_file "$STANDALONE_DTB" "standalone DTB"
 if [ -f "$STANDALONE_DTB" ]; then
-  DTB_JSON=$("$PYTHON_BIN" "$DTB_VERIFY_PY" --image "$IMAGE_GZ_DTB" --dtb "$STANDALONE_DTB" --compact) || \
+  if ! DTB_JSON=$("$PYTHON_BIN" "$DTB_VERIFY_PY" --image "$IMAGE_GZ_DTB" --dtb "$STANDALONE_DTB" --compact); then
+    write_fail_manifest "DTB_VERIFY_FAILED" 1 "$BUILD_LOG" \
+      "DTB verification failed for $IMAGE_GZ_DTB"
     die "DTB verification failed for $IMAGE_GZ_DTB"
+  fi
 else
-  DTB_JSON=$("$PYTHON_BIN" "$DTB_VERIFY_PY" --image "$IMAGE_GZ_DTB" --compact) || \
+  if ! DTB_JSON=$("$PYTHON_BIN" "$DTB_VERIFY_PY" --image "$IMAGE_GZ_DTB" --compact); then
+    write_fail_manifest "DTB_VERIFY_FAILED" 1 "$BUILD_LOG" \
+      "DTB verification failed for $IMAGE_GZ_DTB"
     die "DTB verification failed for $IMAGE_GZ_DTB"
+  fi
 fi
 
 # Step 7: Collect built in-tree .ko artifacts

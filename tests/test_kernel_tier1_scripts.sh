@@ -126,11 +126,38 @@ done
 
 case "\$TARGET" in
   *lineageos_tbx704_defconfig*)
+    if [ "\${MOCK_DEFCONFIG_RC:-0}" -ne 0 ]; then
+      printf 'Makefile:123: simulated defconfig failure\n' >&2
+      exit "\${MOCK_DEFCONFIG_RC}"
+    fi
+    if [ "\${MOCK_CHECK_CC_IN_CWD:-0}" -eq 1 ]; then
+      _cc_arg=""
+      _c_dir=""
+      _prev=""
+      for arg in "\$@"; do
+        if [ "\$_prev" = "-C" ]; then
+          _c_dir="\$arg"
+        fi
+        case "\$arg" in
+          CROSS_COMPILE=*) _cc_arg="\${arg#CROSS_COMPILE=}" ;;
+        esac
+        _prev="\$arg"
+      done
+      (cd "\$_c_dir" && "\${_cc_arg}gcc" --version >/dev/null 2>&1) || exit 2
+    fi
     mkdir -p "\$OUT_B"
-    printf '# base defconfig\n# CONFIG_MODULES is not set\n' > "\$OUT_B/.config"
+    if [ "\${MOCK_DEFCONFIG_NO_NEWLINE:-0}" -eq 1 ]; then
+      printf '# base defconfig\nCONFIG_ARM64=y' > "\$OUT_B/.config"
+    else
+      printf '# base defconfig\n# CONFIG_MODULES is not set\n' > "\$OUT_B/.config"
+    fi
     exit 0
     ;;
   *olddefconfig*)
+    if [ "\${MOCK_OLDDEF_RC:-0}" -ne 0 ]; then
+      printf 'scripts/kconfig/conf: simulated olddefconfig failure\n' >&2
+      exit "\${MOCK_OLDDEF_RC}"
+    fi
     exit 0
     ;;
   *Image.gz-dtb*)
@@ -139,8 +166,18 @@ case "\$TARGET" in
       exit "\${MOCK_MAKE_RC}"
     fi
     mkdir -p "\$OUT_B/arch/arm64/boot/dts/qcom" "\$OUT_B/drivers/usb/serial" "\$OUT_B/include/config"
-    cp "$VALID_IMG" "\$OUT_B/arch/arm64/boot/Image.gz-dtb"
-    cp "$VALID_DTB" "\$OUT_B/arch/arm64/boot/dts/qcom/tbx704-msm8953-qrd.dtb"
+    if [ "\${MOCK_SYMLINK_IMAGE_GZ_DTB:-0}" -eq 1 ]; then
+      rm -f "\$OUT_B/arch/arm64/boot/Image.gz-dtb"
+      ln -s "$VALID_IMG" "\$OUT_B/arch/arm64/boot/Image.gz-dtb"
+    else
+      cp "$VALID_IMG" "\$OUT_B/arch/arm64/boot/Image.gz-dtb"
+    fi
+    if [ "\${MOCK_BROKEN_STANDALONE_DTB:-0}" -eq 1 ]; then
+      rm -f "\$OUT_B/arch/arm64/boot/dts/qcom/tbx704-msm8953-qrd.dtb"
+      ln -s "$TMPDIR_ROOT/does_not_exist_standalone.dtb" "\$OUT_B/arch/arm64/boot/dts/qcom/tbx704-msm8953-qrd.dtb"
+    else
+      cp "$VALID_DTB" "\$OUT_B/arch/arm64/boot/dts/qcom/tbx704-msm8953-qrd.dtb"
+    fi
     printf 'ELF_KO_SYNTHETIC' > "\$OUT_B/drivers/usb/serial/ftdi_sio.ko"
     printf '%s\n' "\${MOCK_KERNEL_RELEASE:-3.18.140-lineageos-gf21bb40e154a}" > "\$OUT_B/include/config/kernel.release"
     exit 0
@@ -1450,6 +1487,188 @@ OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/rollback_boot.sh" \
 RC=$?
 assert_eq "rollback_boot accepts normal --backup-dir with trailing slash" "0" "$RC"
 assert_contains "rollback_boot trailing-slash normal --backup-dir status READY" "$OUT" '"status":"READY"'
+
+# ==============================================================================
+# 7. Preflight executable checks, relative CROSS_COMPILE, stale manifest
+#    invalidation, newline-less .config, DTB symlinks, and --dry-run backup checks
+# ==============================================================================
+
+# Directory passed as --make-bin or --git-bin must trigger STANDBY (exit 2; 0 with --allow-standby)
+EXEC_DIR="$TMPDIR_ROOT/exec_is_dir"
+mkdir -p "$EXEC_DIR"
+
+OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/build_tier1.sh" \
+  --kernel-src "$KSRC" --out-dir "$TMPDIR_ROOT/bout_dir_make" \
+  --git-bin "$MOCK_BIN/mock_git" --make-bin "$EXEC_DIR" \
+  --cross-compile "$MOCK_BIN/mock_aarch64-linux-gnu-")
+RC=$?
+assert_eq "build_tier1 directory --make-bin exits 2" "2" "$RC"
+assert_contains "build_tier1 directory --make-bin reports STANDBY_TOOLCHAIN_MISSING" "$OUT" "STANDBY_TOOLCHAIN_MISSING"
+
+OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/build_tier1.sh" \
+  --kernel-src "$KSRC" --out-dir "$TMPDIR_ROOT/bout_dir_make_allow" \
+  --git-bin "$MOCK_BIN/mock_git" --make-bin "$EXEC_DIR" \
+  --cross-compile "$MOCK_BIN/mock_aarch64-linux-gnu-" --allow-standby)
+RC=$?
+assert_eq "build_tier1 directory --make-bin with --allow-standby exits 0" "0" "$RC"
+assert_contains "build_tier1 directory --make-bin --allow-standby reports STANDBY_TOOLCHAIN_MISSING" "$OUT" "STANDBY_TOOLCHAIN_MISSING"
+
+OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/build_tier1.sh" \
+  --kernel-src "$KSRC" --out-dir "$TMPDIR_ROOT/bout_dir_git" \
+  --git-bin "$EXEC_DIR" --make-bin "$MOCK_BIN/mock_make" \
+  --cross-compile "$MOCK_BIN/mock_aarch64-linux-gnu-")
+RC=$?
+assert_eq "build_tier1 directory --git-bin exits 2" "2" "$RC"
+assert_contains "build_tier1 directory --git-bin reports STANDBY_GIT_MISSING" "$OUT" "STANDBY_GIT_MISSING"
+
+OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/build_tier1.sh" \
+  --kernel-src "$KSRC" --out-dir "$TMPDIR_ROOT/bout_dir_git_allow" \
+  --git-bin "$EXEC_DIR" --make-bin "$MOCK_BIN/mock_make" \
+  --cross-compile "$MOCK_BIN/mock_aarch64-linux-gnu-" --allow-standby)
+RC=$?
+assert_eq "build_tier1 directory --git-bin with --allow-standby exits 0" "0" "$RC"
+assert_contains "build_tier1 directory --git-bin --allow-standby reports STANDBY_GIT_MISSING" "$OUT" "STANDBY_GIT_MISSING"
+
+# Directory matching ${CROSS_COMPILE}gcc must trigger STANDBY_TOOLCHAIN_MISSING
+mkdir -p "$TMPDIR_ROOT/dir_cc/fake-gcc"
+OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/build_tier1.sh" \
+  --kernel-src "$KSRC" --out-dir "$TMPDIR_ROOT/bout_dir_cc" \
+  --git-bin "$MOCK_BIN/mock_git" --make-bin "$MOCK_BIN/mock_make" \
+  --cross-compile "$TMPDIR_ROOT/dir_cc/fake-")
+RC=$?
+assert_eq "build_tier1 directory cross-compiler exits 2" "2" "$RC"
+assert_contains "build_tier1 directory cross-compiler reports STANDBY_TOOLCHAIN_MISSING" "$OUT" "STANDBY_TOOLCHAIN_MISSING"
+
+# Relative --cross-compile prefix normalized to absolute path while preserving symlinked wrapper name
+REL_CWD="$TMPDIR_ROOT/rel_tc_cwd"
+mkdir -p "$REL_CWD/rel_tc"
+ln -s "$MOCK_BIN/mock_aarch64-linux-gnu-gcc" "$REL_CWD/rel_tc/ccache-aarch64-gcc"
+REL_ARGV_LOG="$TMPDIR_ROOT/make_argv_rel_cc.log"
+: > "$REL_ARGV_LOG"
+OUT=$(cd "$REL_CWD" && DECK_LAB_KERNEL_TIER1=1 MOCK_CHECK_CC_IN_CWD=1 MOCK_MAKE_ARGV_LOG="$REL_ARGV_LOG" \
+  sh "$LAB_DIR/build_tier1.sh" \
+  --kernel-src "$KSRC" --out-dir "$TMPDIR_ROOT/bout_rel_cc" \
+  --git-bin "$MOCK_BIN/mock_git" --make-bin "$MOCK_BIN/mock_make" \
+  --cross-compile "./rel_tc/ccache-aarch64-")
+RC=$?
+EXPECTED_ABS_CC="$REL_CWD/rel_tc/ccache-aarch64-"
+assert_eq "build_tier1 relative --cross-compile exits 0" "0" "$RC"
+assert_contains "build_tier1 relative --cross-compile status PASS" "$OUT" '"status":"PASS"'
+assert_contains "build_tier1 relative --cross-compile preserves wrapper name with abs dir in manifest" \
+  "$OUT" "\"cross_compile\":\"$EXPECTED_ABS_CC\""
+assert_contains "build_tier1 relative --cross-compile passes abs prefix to make" \
+  "$(cat "$REL_ARGV_LOG")" "ARG:CROSS_COMPILE=$EXPECTED_ABS_CC"
+
+# Stale PASS build_manifest.json is invalidated and replaced with FAIL on early failures
+BOUT_STALE="$TMPDIR_ROOT/bout_stale_manifest"
+OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/build_tier1.sh" \
+  --kernel-src "$KSRC" --out-dir "$BOUT_STALE" \
+  --git-bin "$MOCK_BIN/mock_git" --make-bin "$MOCK_BIN/mock_make" \
+  --cross-compile "$MOCK_BIN/mock_aarch64-linux-gnu-")
+RC=$?
+assert_eq "build_tier1 seed PASS build exits 0" "0" "$RC"
+assert_contains "build_tier1 seed manifest has PASS" "$(cat "$BOUT_STALE/build_manifest.json")" '"status": "PASS"'
+
+# Step 3 defconfig failure replaces prior PASS manifest with FAIL manifest
+OUT=$(DECK_LAB_KERNEL_TIER1=1 MOCK_DEFCONFIG_RC=2 sh "$LAB_DIR/build_tier1.sh" \
+  --kernel-src "$KSRC" --out-dir "$BOUT_STALE" \
+  --git-bin "$MOCK_BIN/mock_git" --make-bin "$MOCK_BIN/mock_make" \
+  --cross-compile "$MOCK_BIN/mock_aarch64-linux-gnu-")
+RC=$?
+assert_eq "build_tier1 defconfig failure propagates RC=2" "2" "$RC"
+assert_contains "build_tier1 defconfig failure stdout reports DEFCONFIG_FAILED" "$OUT" '"reason":"DEFCONFIG_FAILED"'
+assert_contains "build_tier1 defconfig failure overwrites stale manifest with FAIL" \
+  "$(cat "$BOUT_STALE/build_manifest.json")" '"status": "FAIL"'
+assert_contains "build_tier1 defconfig failure manifest records DEFCONFIG_FAILED" \
+  "$(cat "$BOUT_STALE/build_manifest.json")" '"reason": "DEFCONFIG_FAILED"'
+assert_eq "build_tier1 defconfig failure leaves no temp manifest files" "" \
+  "$(find "$BOUT_STALE" -maxdepth 1 -name '.*.tmp.*')"
+
+# Re-seed PASS, then verify Step 4 olddefconfig failure replaces prior PASS manifest with FAIL
+OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/build_tier1.sh" \
+  --kernel-src "$KSRC" --out-dir "$BOUT_STALE" \
+  --git-bin "$MOCK_BIN/mock_git" --make-bin "$MOCK_BIN/mock_make" \
+  --cross-compile "$MOCK_BIN/mock_aarch64-linux-gnu-")
+RC=$?
+assert_eq "build_tier1 re-seed PASS build exits 0" "0" "$RC"
+OUT=$(DECK_LAB_KERNEL_TIER1=1 MOCK_OLDDEF_RC=1 sh "$LAB_DIR/build_tier1.sh" \
+  --kernel-src "$KSRC" --out-dir "$BOUT_STALE" \
+  --git-bin "$MOCK_BIN/mock_git" --make-bin "$MOCK_BIN/mock_make" \
+  --cross-compile "$MOCK_BIN/mock_aarch64-linux-gnu-" 2>&1)
+RC=$?
+assert_eq "build_tier1 olddefconfig failure exits 1" "1" "$RC"
+assert_contains "build_tier1 olddefconfig failure overwrites stale manifest with FAIL" \
+  "$(cat "$BOUT_STALE/build_manifest.json")" '"status": "FAIL"'
+assert_contains "build_tier1 olddefconfig failure manifest records OLDDEFCONFIG_FAILED" \
+  "$(cat "$BOUT_STALE/build_manifest.json")" '"reason": "OLDDEFCONFIG_FAILED"'
+
+# Fallback .config merge handles newline-less .config cleanly
+OUT=$(DECK_LAB_KERNEL_TIER1=1 MOCK_DEFCONFIG_NO_NEWLINE=1 sh "$LAB_DIR/build_tier1.sh" \
+  --kernel-src "$KSRC" --out-dir "$TMPDIR_ROOT/bout_no_newline_cfg" \
+  --git-bin "$MOCK_BIN/mock_git" --make-bin "$MOCK_BIN/mock_make" \
+  --cross-compile "$MOCK_BIN/mock_aarch64-linux-gnu-")
+RC=$?
+assert_eq "build_tier1 newline-less .config merge exits 0" "0" "$RC"
+assert_contains "build_tier1 newline-less .config merge status PASS" "$OUT" '"status":"PASS"'
+
+# Broken STANDALONE_DTB symlink is refused and does not leave a stale PASS manifest
+BOUT_BROKEN_DTB="$TMPDIR_ROOT/bout_broken_dtb"
+OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/build_tier1.sh" \
+  --kernel-src "$KSRC" --out-dir "$BOUT_BROKEN_DTB" \
+  --git-bin "$MOCK_BIN/mock_git" --make-bin "$MOCK_BIN/mock_make" \
+  --cross-compile "$MOCK_BIN/mock_aarch64-linux-gnu-")
+RC=$?
+assert_eq "build_tier1 broken DTB test seed PASS exits 0" "0" "$RC"
+OUT=$(DECK_LAB_KERNEL_TIER1=1 MOCK_BROKEN_STANDALONE_DTB=1 sh "$LAB_DIR/build_tier1.sh" \
+  --kernel-src "$KSRC" --out-dir "$BOUT_BROKEN_DTB" \
+  --git-bin "$MOCK_BIN/mock_git" --make-bin "$MOCK_BIN/mock_make" \
+  --cross-compile "$MOCK_BIN/mock_aarch64-linux-gnu-" 2>&1)
+RC=$?
+assert_eq "build_tier1 refuses broken STANDALONE_DTB symlink" "1" "$RC"
+assert_contains "build_tier1 broken STANDALONE_DTB symlink error" "$OUT" "refusing symlink"
+assert_eq "build_tier1 broken STANDALONE_DTB removes stale PASS manifest" "0" \
+  "$([ -e "$BOUT_BROKEN_DTB/build_manifest.json" ] && echo 1 || echo 0)"
+
+# Symlinked Image.gz-dtb is refused
+OUT=$(DECK_LAB_KERNEL_TIER1=1 MOCK_SYMLINK_IMAGE_GZ_DTB=1 sh "$LAB_DIR/build_tier1.sh" \
+  --kernel-src "$KSRC" --out-dir "$TMPDIR_ROOT/bout_sym_image" \
+  --git-bin "$MOCK_BIN/mock_git" --make-bin "$MOCK_BIN/mock_make" \
+  --cross-compile "$MOCK_BIN/mock_aarch64-linux-gnu-" 2>&1)
+RC=$?
+assert_eq "build_tier1 refuses symlinked Image.gz-dtb" "1" "$RC"
+assert_contains "build_tier1 symlinked Image.gz-dtb error" "$OUT" "refusing symlink"
+
+# swap_boot_kernel.sh --dry-run must validate --backup-dir before returning DRY_RUN_PASS
+OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/swap_boot_kernel.sh" \
+  --boot "$STOCK_BOOT" --kernel "$VALID_IMG" --dtb "$VALID_DTB" \
+  --backup-dir "$NONDIR_BAK" --magiskboot "$MOCK_BIN/mock_magiskboot" --dry-run 2>&1)
+RC=$?
+assert_eq "swap_boot_kernel --dry-run fails closed when --backup-dir is a regular file" "1" "$RC"
+assert_contains "swap_boot_kernel --dry-run regular file --backup-dir error" "$OUT" "not a directory"
+assert_eq "swap_boot_kernel --dry-run leaves regular file --backup-dir untouched" "NOT_A_DIRECTORY" "$(cat "$NONDIR_BAK")"
+
+OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/swap_boot_kernel.sh" \
+  --boot "$STOCK_BOOT" --kernel "$VALID_IMG" --dtb "$VALID_DTB" \
+  --backup-dir "$SYM_STOCK_ART_DIR" --magiskboot "$MOCK_BIN/mock_magiskboot" --dry-run 2>&1)
+RC=$?
+assert_eq "swap_boot_kernel --dry-run refuses symlinked stock_boot.img in --backup-dir" "1" "$RC"
+assert_contains "swap_boot_kernel --dry-run symlinked artifact error" "$OUT" "refusing symlink"
+
+OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/swap_boot_kernel.sh" \
+  --boot "$ALT_STOCK_BOOT" --kernel "$VALID_IMG" --dtb "$VALID_DTB" \
+  --backup-dir "$MISMATCH_DIR" --magiskboot "$MOCK_BIN/mock_magiskboot" --dry-run 2>&1)
+RC=$?
+assert_eq "swap_boot_kernel --dry-run refuses mismatched existing backup without --overwrite-backup" "1" "$RC"
+assert_contains "swap_boot_kernel --dry-run mismatch error mentions SHA-256 mismatch" "$OUT" "SHA-256 mismatch"
+
+OUT=$(DECK_LAB_KERNEL_TIER1=1 sh "$LAB_DIR/swap_boot_kernel.sh" \
+  --boot "$ALT_STOCK_BOOT" --kernel "$VALID_IMG" --dtb "$VALID_DTB" \
+  --backup-dir "$MISMATCH_DIR" --magiskboot "$MOCK_BIN/mock_magiskboot" --dry-run --overwrite-backup)
+RC=$?
+assert_eq "swap_boot_kernel --dry-run with --overwrite-backup exits 0 on mismatched backup" "0" "$RC"
+assert_contains "swap_boot_kernel --dry-run with --overwrite-backup reports DRY_RUN_PASS" "$OUT" '"status":"DRY_RUN_PASS"'
+assert_eq "swap_boot_kernel --dry-run with --overwrite-backup leaves existing backup untouched" \
+  "$ORIG_MISMATCH_SHA" "$(cat "$MISMATCH_DIR/stock_boot.sha256")"
 
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
