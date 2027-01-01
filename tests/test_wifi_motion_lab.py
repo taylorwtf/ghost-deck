@@ -4378,6 +4378,441 @@ class TestWifiMotionLabNumericValidation(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, msg=f"stderr:\n{proc.stderr}")
         self.assertIn("--ewma-alpha", proc.stdout)
+        self.assertIn("--lte-state-file", proc.stdout)
+        self.assertIn("--ble-state-file", proc.stdout)
+        self.assertIn("--fuse-lte-state", proc.stdout)
+
+
+class _ScriptedSampler:
+    """Minimal deterministic sampler for daemon-level fusion tests."""
+
+    def __init__(self, readings):
+        self._readings = list(readings)
+        self._idx = 0
+        self.closed = False
+
+    def sample(self):
+        if not self._readings:
+            return None, "NO_LIVE_RSSI"
+        item = self._readings[min(self._idx, len(self._readings) - 1)]
+        self._idx += 1
+        return item
+
+    def close(self):
+        self.closed = True
+
+
+class TestEmbeddedLteBleFusion(unittest.TestCase):
+    def _make_daemon(
+        self,
+        td,
+        readings,
+        *,
+        wall_now=1735700000.0,
+        lte_state_file=None,
+        ble_state_file=None,
+        secondary_max_age_s=15.0,
+        warmup_samples=3,
+        variance_threshold=1.5,
+        z_threshold=2.5,
+    ):
+        clock = {"mono": 100.0, "wall": float(wall_now)}
+
+        def _mono():
+            clock["mono"] += 0.5
+            return clock["mono"]
+
+        def _wall():
+            clock["wall"] += 0.5
+            return clock["wall"]
+
+        cfg = wml.DetectorConfig(
+            warmup_samples=warmup_samples,
+            variance_threshold=variance_threshold,
+            z_threshold=z_threshold,
+        )
+        detector = wml.MotionDetector(cfg)
+        sampler = _ScriptedSampler(readings)
+        state_path = os.path.join(td, "wifi_motion_state.json")
+        events_path = os.path.join(td, "wifi_motion_events.jsonl")
+        writer = wml.RotatingJsonlWriter(events_path)
+        daemon = wml.WifiMotionLabDaemon(
+            sampler=sampler,
+            detector=detector,
+            state_path=state_path,
+            events_writer=writer,
+            poll_hz=2.0,
+            state_heartbeat_s=0.0,
+            monotonic_fn=_mono,
+            wall_time_fn=_wall,
+            sleep_fn=lambda _s: None,
+            lte_state_file=lte_state_file,
+            ble_state_file=ble_state_file,
+            secondary_max_age_s=secondary_max_age_s,
+        )
+        return daemon, state_path, events_path, clock
+
+    def test_cli_flags_defaults_and_zero_impact_when_omitted(self):
+        import contextlib
+        import io
+
+        parser = wml.build_arg_parser()
+        default_args = parser.parse_args([])
+        self.assertIsNone(default_args.lte_state_file)
+        self.assertIsNone(default_args.ble_state_file)
+        self.assertFalse(default_args.fuse_lte_state)
+        self.assertEqual(default_args.secondary_max_age_s, wml.DEFAULT_SECONDARY_MAX_AGE_S)
+
+        parsed = parser.parse_args(
+            [
+                "--fuse-lte-state",
+                "--lte-state-file",
+                "/tmp/custom_lte.json",
+                "--ble-state-file",
+                "/tmp/custom_ble.jsonl",
+                "--secondary-max-age-s",
+                "12.5",
+            ]
+        )
+        self.assertTrue(parsed.fuse_lte_state)
+        self.assertEqual(parsed.lte_state_file, "/tmp/custom_lte.json")
+        self.assertEqual(parsed.ble_state_file, "/tmp/custom_ble.jsonl")
+        self.assertEqual(parsed.secondary_max_age_s, 12.5)
+
+        for bad in ("0", "-1", "nan", "inf"):
+            buf = io.StringIO()
+            with contextlib.redirect_stderr(buf):
+                with self.assertRaises(SystemExit) as cm:
+                    parser.parse_args(["--secondary-max-age-s", bad])
+            self.assertEqual(cm.exception.code, 2)
+
+        td = tempfile.mkdtemp(prefix="mlab_zero_impact_")
+        self.addCleanup(shutil.rmtree, td, True)
+        readings = [
+            ({"rssi_dbm": -55.0, "bssid": "aa:bb:cc:dd:ee:01", "source": "wpa_supplicant"}, None)
+        ] * 5
+        daemon, state_path, events_path, _ = self._make_daemon(td, readings)
+        for _ in range(5):
+            doc = daemon.step()
+        for key in ("radio_sources", "fused_confidence", "fused_state", "lte_variance", "ble_variance"):
+            self.assertNotIn(key, doc)
+        on_disk = wml.read_motion_state(state_path)
+        for key in ("radio_sources", "fused_confidence", "fused_state", "lte_variance", "ble_variance"):
+            self.assertNotIn(key, on_disk)
+        summary = wml.build_summary(state_path=state_path, events_path=events_path)
+        self.assertNotIn("fused_state", summary)
+        self.assertNotIn("Fusion", wml.format_summary(summary))
+
+    def test_lte_inline_variance_corroboration_and_summary(self):
+        td = tempfile.mkdtemp(prefix="mlab_lte_inline_")
+        self.addCleanup(shutil.rmtree, td, True)
+        wall_now = 1735700000.0
+        lte_path = os.path.join(td, "lte_phy_tap_state.json")
+        with open(lte_path, "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "status": "LIVE",
+                    "reason": "streaming",
+                    "ts": wall_now + 2.0,
+                    "frames_0xb112": 40,
+                    "rssi_ant0_dbm": -82.0,
+                    "rssi_var": 3.0,
+                },
+                f,
+            )
+
+        # Wi-Fi has modest variance (~1.2 dB^2, below 1.5 threshold -> STILL),
+        # while fresh LTE 0xB112 variance=3.0 strongly corroborates motion.
+        readings = [
+            ({"rssi_dbm": -55.0, "bssid": "aa:bb:cc:dd:ee:01", "source": "wpa_supplicant"}, None),
+            ({"rssi_dbm": -56.9, "bssid": "aa:bb:cc:dd:ee:01", "source": "wpa_supplicant"}, None),
+            ({"rssi_dbm": -55.0, "bssid": "aa:bb:cc:dd:ee:01", "source": "wpa_supplicant"}, None),
+            ({"rssi_dbm": -56.9, "bssid": "aa:bb:cc:dd:ee:01", "source": "wpa_supplicant"}, None),
+        ]
+        daemon, state_path, events_path, _ = self._make_daemon(
+            td, readings, wall_now=wall_now, lte_state_file=lte_path
+        )
+        doc = None
+        for _ in range(4):
+            doc = daemon.step()
+
+        assert doc is not None
+        # Existing fields remain intact
+        self.assertEqual(doc["state"], "STILL")
+        self.assertEqual(doc["link_status"], "LIVE")
+        self.assertIn("bssid_vectors", doc)
+        # Fusion fields present and corroborate motion
+        self.assertEqual(doc["lte_variance"], 3.0)
+        self.assertIsNone(doc["ble_variance"])
+        self.assertEqual(doc["fused_state"], "MOTION")
+        self.assertIsNotNone(doc["fused_confidence"])
+        self.assertGreaterEqual(doc["fused_confidence"], 0.5)
+        self.assertEqual(doc["radio_sources"]["wifi"]["status"], "LIVE")
+        self.assertEqual(doc["radio_sources"]["lte"]["status"], "LIVE")
+        self.assertTrue(doc["radio_sources"]["lte"]["fresh"])
+        self.assertEqual(doc["radio_sources"]["ble"]["status"], "DISABLED")
+        self.assertAlmostEqual(
+            doc["radio_sources"]["wifi"]["weight"] + doc["radio_sources"]["lte"]["weight"],
+            1.0,
+            places=3,
+        )
+
+        # Verify summary pass-through & formatting
+        summary = wml.build_summary(state_path=state_path, events_path=events_path)
+        self.assertEqual(summary["fused_state"], "MOTION")
+        self.assertEqual(summary["lte_variance"], 3.0)
+        formatted = wml.format_summary(summary)
+        self.assertIn("Fusion", formatted)
+        self.assertIn("MOTION", formatted)
+
+    def test_lte_sibling_phy_tap_0xb112_jsonl_variance(self):
+        td = tempfile.mkdtemp(prefix="mlab_lte_sibling_")
+        self.addCleanup(shutil.rmtree, td, True)
+        wall_now = 1735700000.0
+        lte_path = os.path.join(td, "lte_phy_tap_state.json")
+        phy_dir = os.path.join(td, "phy_tap")
+        os.makedirs(phy_dir, exist_ok=True)
+        with open(lte_path, "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "status": "LIVE",
+                    "reason": "streaming",
+                    "ts": wall_now + 1.0,
+                    "frames_0xb112": 6,
+                },
+                f,
+            )
+        phy_jsonl = os.path.join(phy_dir, "phy_001.jsonl")
+        lte_rssis = [-80.0, -84.0, -79.0, -85.0, -80.0, -84.0]
+        with open(phy_jsonl, "w", encoding="utf-8") as f:
+            for idx, rssi in enumerate(lte_rssis):
+                f.write(
+                    json.dumps(
+                        {
+                            "type": "phy_0xb112",
+                            "log_code": "0xB112",
+                            "rx_ts": wall_now - 2.0 + idx * 0.5,
+                            "rssi_ant0_dbm": rssi,
+                        }
+                    )
+                    + "\n"
+                )
+            # Non-0xB112 record should be ignored
+            f.write(
+                json.dumps(
+                    {
+                        "type": "rrc_0xb0c0",
+                        "log_code": "0xB0C0",
+                        "rx_ts": wall_now + 1.0,
+                    }
+                )
+                + "\n"
+            )
+
+        readings = [
+            ({"rssi_dbm": -55.0, "bssid": "aa:bb:cc:dd:ee:01", "source": "wpa_supplicant"}, None),
+            ({"rssi_dbm": -55.1, "bssid": "aa:bb:cc:dd:ee:01", "source": "wpa_supplicant"}, None),
+            ({"rssi_dbm": -55.0, "bssid": "aa:bb:cc:dd:ee:01", "source": "wpa_supplicant"}, None),
+            ({"rssi_dbm": -55.1, "bssid": "aa:bb:cc:dd:ee:01", "source": "wpa_supplicant"}, None),
+        ]
+        daemon, _, _, _ = self._make_daemon(
+            td, readings, wall_now=wall_now, lte_state_file=lte_path
+        )
+        doc = None
+        for _ in range(4):
+            doc = daemon.step()
+        assert doc is not None
+        self.assertEqual(doc["radio_sources"]["lte"]["status"], "LIVE")
+        self.assertEqual(doc["radio_sources"]["lte"]["sample_count"], 6)
+        self.assertIsNotNone(doc["lte_variance"])
+        self.assertGreater(doc["lte_variance"], 4.0)
+
+    def test_ble_jsonl_per_device_variance_and_multi_radio_fusion(self):
+        td = tempfile.mkdtemp(prefix="mlab_ble_fusion_")
+        self.addCleanup(shutil.rmtree, td, True)
+        wall_now = 1735700000.0
+        lte_path = os.path.join(td, "lte_phy_tap_state.json")
+        ble_path = os.path.join(td, "ble_presence.jsonl")
+
+        with open(lte_path, "w", encoding="utf-8") as f:
+            json.dump(
+                {"status": "LIVE", "reason": "streaming", "ts": wall_now + 1.0, "rssi_var": 3.5},
+                f,
+            )
+
+        # Two BLE devices with distinct baseline RSSIs (-50 vs -85), each perturbed around its own mean
+        ble_lines = [
+            {"ts": wall_now - 1.0, "mac": "11:22:33:44:55:01", "rssi": -50.0},
+            {"ts": wall_now - 0.5, "mac": "11:22:33:44:55:01", "rssi": -55.0},
+            {"ts": wall_now + 0.0, "mac": "11:22:33:44:55:01", "rssi": -49.0},
+            {"ts": wall_now - 1.0, "mac": "11:22:33:44:55:02", "rssi": -85.0},
+            {"ts": wall_now - 0.5, "mac": "11:22:33:44:55:02", "rssi": -89.0},
+            {"ts": wall_now + 0.0, "mac": "11:22:33:44:55:02", "rssi": -84.0},
+        ]
+        with open(ble_path, "w", encoding="utf-8") as f:
+            for rec in ble_lines:
+                f.write(json.dumps(rec) + "\n")
+
+        readings = [
+            ({"rssi_dbm": -55.0, "bssid": "aa:bb:cc:dd:ee:01", "source": "wpa_supplicant"}, None),
+            ({"rssi_dbm": -58.0, "bssid": "aa:bb:cc:dd:ee:01", "source": "wpa_supplicant"}, None),
+            ({"rssi_dbm": -54.0, "bssid": "aa:bb:cc:dd:ee:01", "source": "wpa_supplicant"}, None),
+            ({"rssi_dbm": -59.0, "bssid": "aa:bb:cc:dd:ee:01", "source": "wpa_supplicant"}, None),
+        ]
+        daemon, _, _, _ = self._make_daemon(
+            td,
+            readings,
+            wall_now=wall_now,
+            lte_state_file=lte_path,
+            ble_state_file=ble_path,
+        )
+        doc = None
+        for _ in range(4):
+            doc = daemon.step()
+        assert doc is not None
+        self.assertEqual(doc["fused_state"], "MOTION")
+        self.assertGreater(doc["fused_confidence"], 0.8)
+        self.assertEqual(doc["radio_sources"]["wifi"]["weight"], 0.6)
+        self.assertEqual(doc["radio_sources"]["lte"]["weight"], 0.25)
+        self.assertEqual(doc["radio_sources"]["ble"]["weight"], 0.15)
+        self.assertEqual(doc["radio_sources"]["ble"]["status"], "LIVE")
+        self.assertEqual(doc["radio_sources"]["ble"]["device_count"], 2)
+        self.assertIsNotNone(doc["ble_variance"])
+        # Per-device variance should be ~8-10, NOT ~300 from cross-device offset
+        self.assertLess(doc["ble_variance"], 25.0)
+
+    def test_absent_stale_standby_symlink_and_malformed_secondary_fallback(self):
+        td = tempfile.mkdtemp(prefix="mlab_fallback_")
+        self.addCleanup(shutil.rmtree, td, True)
+        wall_now = 1735700000.0
+
+        readings = [
+            ({"rssi_dbm": -55.0, "bssid": "aa:bb:cc:dd:ee:01", "source": "wpa_supplicant"}, None),
+            ({"rssi_dbm": -55.0, "bssid": "aa:bb:cc:dd:ee:01", "source": "wpa_supplicant"}, None),
+            ({"rssi_dbm": -55.0, "bssid": "aa:bb:cc:dd:ee:01", "source": "wpa_supplicant"}, None),
+            ({"rssi_dbm": -55.0, "bssid": "aa:bb:cc:dd:ee:01", "source": "wpa_supplicant"}, None),
+        ]
+
+        # 1. Missing files
+        missing_lte = os.path.join(td, "does_not_exist_lte.json")
+        missing_ble = os.path.join(td, "does_not_exist_ble.jsonl")
+        daemon, _, _, _ = self._make_daemon(
+            td, readings, wall_now=wall_now, lte_state_file=missing_lte, ble_state_file=missing_ble
+        )
+        for _ in range(4):
+            doc = daemon.step()
+        self.assertEqual(doc["fused_state"], "STILL")
+        self.assertIsNone(doc["lte_variance"])
+        self.assertIsNone(doc["ble_variance"])
+        self.assertEqual(doc["radio_sources"]["wifi"]["weight"], 1.0)
+        self.assertEqual(doc["radio_sources"]["lte"]["status"], "STANDBY")
+        self.assertEqual(doc["radio_sources"]["lte"]["reason"], "LTE_FILE_MISSING")
+        self.assertEqual(doc["radio_sources"]["ble"]["status"], "STANDBY")
+        self.assertEqual(doc["radio_sources"]["ble"]["reason"], "BLE_FILE_MISSING")
+
+        # 2. Stale files (> secondary_max_age_s)
+        stale_lte = os.path.join(td, "stale_lte.json")
+        stale_ble = os.path.join(td, "stale_ble.jsonl")
+        with open(stale_lte, "w", encoding="utf-8") as f:
+            json.dump({"status": "LIVE", "ts": wall_now - 120.0, "rssi_var": 9.0}, f)
+        with open(stale_ble, "w", encoding="utf-8") as f:
+            f.write(json.dumps({"ts": wall_now - 120.0, "mac": "aa:bb", "rssi": -60}) + "\n")
+            f.write(json.dumps({"ts": wall_now - 119.0, "mac": "aa:bb", "rssi": -70}) + "\n")
+        daemon2, _, _, _ = self._make_daemon(
+            td, readings, wall_now=wall_now, lte_state_file=stale_lte, ble_state_file=stale_ble
+        )
+        for _ in range(4):
+            doc2 = daemon2.step()
+        self.assertEqual(doc2["fused_state"], "STILL")
+        self.assertEqual(doc2["radio_sources"]["wifi"]["weight"], 1.0)
+        self.assertEqual(doc2["radio_sources"]["lte"]["reason"], "LTE_STATE_STALE")
+        self.assertEqual(doc2["radio_sources"]["ble"]["reason"], "BLE_STATE_STALE")
+
+        # 3. Symlink refusal and malformed JSON
+        real_target = os.path.join(td, "real_lte.json")
+        with open(real_target, "w", encoding="utf-8") as f:
+            json.dump({"status": "LIVE", "ts": wall_now + 1.0, "rssi_var": 5.0}, f)
+        sym_lte = os.path.join(td, "sym_lte.json")
+        os.symlink(real_target, sym_lte)
+        bad_ble = os.path.join(td, "bad_ble.jsonl")
+        with open(bad_ble, "w", encoding="utf-8") as f:
+            f.write("{not valid json\nNaN\n")
+        daemon3, _, _, _ = self._make_daemon(
+            td, readings, wall_now=wall_now, lte_state_file=sym_lte, ble_state_file=bad_ble
+        )
+        for _ in range(4):
+            doc3 = daemon3.step()
+        self.assertEqual(doc3["radio_sources"]["lte"]["status"], "STANDBY")
+        self.assertEqual(doc3["radio_sources"]["lte"]["reason"], "LTE_NON_REGULAR_FILE")
+        self.assertEqual(doc3["radio_sources"]["ble"]["status"], "STANDBY")
+        self.assertEqual(doc3["radio_sources"]["ble"]["reason"], "BLE_MALFORMED_JSON")
+
+    def test_all_standby_zero_mock_fusion(self):
+        td = tempfile.mkdtemp(prefix="mlab_all_standby_")
+        self.addCleanup(shutil.rmtree, td, True)
+        wall_now = 1735700000.0
+        lte_path = os.path.join(td, "lte_standby.json")
+        with open(lte_path, "w", encoding="utf-8") as f:
+            json.dump({"status": "STANDBY", "reason": "tap_unavailable", "ts": wall_now}, f)
+
+        readings = [(None, "NO_LIVE_RSSI")] * 2
+        daemon, _, _, _ = self._make_daemon(
+            td, readings, wall_now=wall_now, lte_state_file=lte_path
+        )
+        doc = daemon.step()
+        self.assertEqual(doc["state"], "STANDBY")
+        self.assertEqual(doc["fused_state"], "STANDBY")
+        self.assertIsNone(doc["fused_confidence"])
+        self.assertIsNone(doc["lte_variance"])
+        self.assertEqual(doc["radio_sources"]["lte"]["status"], "STANDBY")
+        self.assertEqual(doc["radio_sources"]["lte"]["reason"], "tap_unavailable")
+
+    def test_memory_overhead_and_large_jsonl_tail_cap(self):
+        import tracemalloc
+
+        td = tempfile.mkdtemp(prefix="mlab_mem_budget_")
+        self.addCleanup(shutil.rmtree, td, True)
+        wall_now = 1735700000.0
+        lte_path = os.path.join(td, "lte_phy_tap_state.json")
+        ble_path = os.path.join(td, "ble_large.jsonl")
+
+        with open(lte_path, "w", encoding="utf-8") as f:
+            json.dump({"status": "LIVE", "ts": wall_now + 1.0, "rssi_var": 2.2}, f)
+
+        # Write ~600 KiB JSONL file (larger than 256 KiB tail cap) with fresh records at the tail
+        with open(ble_path, "w", encoding="utf-8") as f:
+            old_line = json.dumps({"ts": wall_now - 3600.0, "mac": "aa:00:00:00:00:01", "rssi": -70}) + "\n"
+            f.write(old_line * 9000)
+            for idx, rssi in enumerate((-62.0, -68.0, -61.0, -69.0)):
+                f.write(
+                    json.dumps({"ts": wall_now - 1.0 + idx * 0.2, "mac": "aa:00:00:00:00:02", "rssi": rssi})
+                    + "\n"
+                )
+        self.assertGreater(os.path.getsize(ble_path), wml.DEFAULT_MAX_SECONDARY_READ_BYTES)
+
+        readings = [
+            ({"rssi_dbm": -55.0, "bssid": "aa:bb:cc:dd:ee:01", "source": "wpa_supplicant"}, None)
+        ] * 5
+
+        tracemalloc.start()
+        try:
+            daemon, _, _, _ = self._make_daemon(
+                td, readings, wall_now=wall_now, lte_state_file=lte_path, ble_state_file=ble_path
+            )
+            snap_before = tracemalloc.take_snapshot()
+            for _ in range(5):
+                doc = daemon.step()
+            current_bytes, peak_bytes = tracemalloc.get_traced_memory()
+            _ = snap_before
+        finally:
+            tracemalloc.stop()
+
+        self.assertEqual(doc["radio_sources"]["lte"]["status"], "LIVE")
+        self.assertEqual(doc["radio_sources"]["ble"]["status"], "LIVE")
+        self.assertIsNotNone(doc["ble_variance"])
+        # Peak traced allocation must stay well below 2 MB RAM overhead budget
+        self.assertLess(peak_bytes, 2 * 1024 * 1024, msg=f"peak_bytes={peak_bytes}")
+        self.assertLess(current_bytes, 2 * 1024 * 1024, msg=f"current_bytes={current_bytes}")
 
 
 if __name__ == "__main__":
